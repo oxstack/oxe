@@ -20,6 +20,7 @@ pub(super) struct Plan {
     c: CandidateTree,
     bin: [Option<usize>; TREE_DP_MAX_CAND],
     sampled: bool,
+    min_reach: Option<f32>,
 }
 
 impl Plan {
@@ -28,7 +29,14 @@ impl Plan {
             c: CandidateTree::root_only(root),
             bin: [None; TREE_DP_MAX_CAND],
             sampled,
+            min_reach: None,
         }
+    }
+    // Spending another draft call only pays when the branch saves enough
+    // target work. Use the root verify price as an optimistic saving, with
+    // two tokens per step as a conservative estimate of current throughput.
+    pub fn price_draft(&mut self, draft_ms: f32, verify_ms: f32) {
+        self.min_reach = Some((2. * draft_ms / verify_ms.max(0.01)).clamp(0.05, 0.5));
     }
     pub fn expand(&mut self, cal: &Calibration, parent: usize, tokens: &[i32], probs: &[f32]) {
         let mut remaining = 1.;
@@ -83,7 +91,9 @@ impl Plan {
         nodes.sort_by(|&i, &j| scores[j].total_cmp(&scores[i]));
         if let Some(&best) = nodes.first() {
             // Spend parallel work on competitive alternatives at ambiguous prefixes.
-            nodes.retain(|&i| scores[i] * 4. >= scores[best]);
+            nodes.retain(|&i| {
+                scores[i] * 4. >= scores[best] && scores[i] >= self.min_reach.unwrap_or(0.)
+            });
         }
         nodes.truncate(cap.min(if depth == 1 { 3 } else { 2 }));
         nodes
@@ -95,8 +105,9 @@ impl Plan {
         cost: impl Fn(usize, usize) -> f64,
     ) -> Option<Tree> {
         let tree = Tree::pack(&self.c, width, depth)?;
-        // Compare nested prefixes after packing. Keep a six-row exploration
-        // floor whenever possible, regardless of the last observed latency.
+        // Resident verification can be cheaper at small widths. Always
+        // explore one child when available. Keep the original floor elsewhere.
+        let floor = if self.min_reach.is_some() { 2 } else { 6 };
         let mut src = [0; model::spec_tree::LANES];
         let mut children = 0u16;
         let mut siblings = 0;
@@ -108,7 +119,7 @@ impl Plan {
             siblings += usize::from(children & (1 << p) != 0);
             children |= 1 << p;
             expected += f64::from(self.c.raw_survivals[src[i]]);
-            if i + 1 >= 6 {
+            if i + 1 >= floor {
                 let rate = expected / cost(i + 1, siblings).max(0.001);
                 if rate > best.0 {
                     best = (rate, i + 1)
@@ -149,6 +160,19 @@ impl Plan {
 mod tests {
     use super::*;
     use crate::sampling::{sample_distribution, Sampler, SamplingParams};
+
+    #[test]
+    fn resident_cost_limits_branches_and_allows_narrow_verification() {
+        let mut plan = Plan::new(0, true);
+        plan.expand(&Calibration::default(), 0, &[1, 2, 3], &[0.5, 0.3, 0.2]);
+        plan.price_draft(5., 40.);
+        assert_eq!(plan.beam(1, 3), [1, 2]);
+        let narrow = plan.pack(10, 5, |n, _| n as f64).unwrap();
+        assert_eq!(narrow.tokens(), &[0, 1]);
+        plan.price_draft(1., 40.);
+        assert_eq!(plan.beam(1, 3), [1, 2, 3]);
+        assert_eq!(plan.pack(10, 5, |_, _| 1.).unwrap().tokens().len(), 4);
+    }
 
     #[test]
     fn branching_and_stall_recovery() {

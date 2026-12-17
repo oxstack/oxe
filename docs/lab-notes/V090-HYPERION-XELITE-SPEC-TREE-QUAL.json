@@ -1,0 +1,1928 @@
+{
+  "base": "d5cca6130529f9c53dc4fd59cc6d03fcb0a6df87",
+  "platform": "Snapdragon X Elite X1E-80-100, 32 GiB, Linux aarch64",
+  "models": {
+    "u": "UD-Q4_K_S reduced device 256",
+    "q": "GSQ-RCO Q3_K_XXS CPU 256",
+    "s": "GSQ-RCO Q3_K_XXS CPU 192",
+    "x": "UD-Q4_K_S stock device 256"
+  },
+  "server_sha256": {
+    "server": "cb299876c4341745c0a25e254f4f6ef754958657b0e6b2e0ef1bc8193a9fb590",
+    "tuned": "c2dbe7bc58292ff010c02a9ac49a8a097e23ec48ac7a5f97084b0cb9782f5bd3",
+    "reduced": "42d10c901bf60a2f1a56acd326d8288850a012ab490f1367777327e4ec500083",
+    "replay": "4a3559e460300650da3d440620d4ca1d2eb30494684cb6615e426fbbbed0c963",
+    "gate": "942513eba5ca90a681368906af69645ddae9ef06342f3749b6e1c6ead525ae6c",
+    "final": "b9f5424642fb2074bc325f6f7a793f5bc5044a32883e78c793c914fb8ab30d8a"
+  },
+  "prompts": {
+    "4K": "range(42,298) repeated 16 times",
+    "Prose": "A lighthouse keeper discovered an old map inside the lantern. The map showed",
+    "Code": "// Rust: compute the greatest common divisor using Euclid’s algorithm.\nfn gcd(mut a: u64, mut b: u64) -> u64 {\n",
+    "Edit": "Rewrite the function using a guard clause. Return only Rust code.\nfn scale(value: i32) -> i32 { if value > 0 { value * 3 } else { 0 } }\n",
+    "Warm Edit": "Rewrite the function using a guard clause. Return only Rust code.\nfn scale(value: i32) -> i32 { if value > 0 { value * 3 } else { 0 } }\nNow rename value to count.\n",
+    "Sampled": "In a quiet village beside the sea, the first sign of spring was",
+    "Control": "In a quiet village beside the sea, the first sign of spring was"
+  },
+  "seed": 42,
+  "temperature": {
+    "Sampled": 0.6,
+    "other": 0
+  },
+  "top_k": 16,
+  "top_p": 1,
+  "min_p": 0,
+  "ignore_eos": true,
+  "context": 5120,
+  "ubatch": 2048,
+  "threads": 12,
+  "swap_max_bytes": 0,
+  "idle_seconds": 3,
+  "arms": {
+    "A": "native default 3",
+    "B": "tree 10 depth 5",
+    "P": "plain",
+    "T": "resident tuning 10 depth 5",
+    "R": "native loaded, speculative=false"
+  },
+  "groups": {
+    "x": {
+      "summary": {
+        "A": {
+          "4K": {
+            "median_tps": 186.75,
+            "steps": 0,
+            "committed": 0,
+            "accepted_per_step": null,
+            "committed_per_step": null,
+            "draft_ms_per_step": null,
+            "verify_ms_per_step": null,
+            "widths": {}
+          },
+          "Prose": {
+            "median_tps": 30.99,
+            "steps": 118,
+            "committed": 287,
+            "accepted_per_step": 1.432,
+            "committed_per_step": 2.432,
+            "draft_ms_per_step": 5.235,
+            "verify_ms_per_step": 72.544,
+            "widths": {"1": 20, "2": 29, "4": 28, "5": 5, "3": 36}
+          },
+          "Code": {
+            "median_tps": 38.84,
+            "steps": 105,
+            "committed": 285,
+            "accepted_per_step": 1.714,
+            "committed_per_step": 2.714,
+            "draft_ms_per_step": 3.965,
+            "verify_ms_per_step": 73.523,
+            "widths": {"4": 62, "2": 14, "5": 3, "1": 12, "3": 14}
+          },
+          "Edit": {
+            "median_tps": 49.45,
+            "steps": 95,
+            "committed": 294,
+            "accepted_per_step": 2.095,
+            "committed_per_step": 3.095,
+            "draft_ms_per_step": 2.936,
+            "verify_ms_per_step": 69.624,
+            "widths": {"3": 19, "2": 24, "4": 30, "7": 3, "5": 10, "1": 7, "10": 1, "16": 1}
+          },
+          "Warm Edit": {
+            "median_tps": 47.88,
+            "steps": 80,
+            "committed": 290,
+            "accepted_per_step": 2.625,
+            "committed_per_step": 3.625,
+            "draft_ms_per_step": 5.956,
+            "verify_ms_per_step": 77.418,
+            "widths": {"4": 33, "2": 8, "5": 26, "1": 3, "3": 3, "9": 3, "6": 2, "10": 1, "7": 1}
+          },
+          "Sampled": {
+            "median_tps": 26.57,
+            "steps": 174,
+            "committed": 285,
+            "accepted_per_step": 0.638,
+            "committed_per_step": 1.638,
+            "draft_ms_per_step": 2.483,
+            "verify_ms_per_step": 57.968,
+            "widths": {"1": 42, "2": 74, "4": 27, "5": 8, "3": 23}
+          },
+          "Control": {
+            "median_tps": 27.77,
+            "steps": 166,
+            "committed": 286,
+            "accepted_per_step": 0.723,
+            "committed_per_step": 1.723,
+            "draft_ms_per_step": 2.571,
+            "verify_ms_per_step": 65.84,
+            "widths": {"2": 67, "3": 26, "5": 9, "4": 20, "1": 44}
+          }
+        },
+        "B": {
+          "4K": {
+            "median_tps": 202.12,
+            "steps": 0,
+            "committed": 0,
+            "accepted_per_step": null,
+            "committed_per_step": null,
+            "draft_ms_per_step": null,
+            "verify_ms_per_step": null,
+            "widths": {}
+          },
+          "Prose": {
+            "median_tps": 37.96,
+            "steps": 83,
+            "committed": 294,
+            "accepted_per_step": 2.542,
+            "committed_per_step": 3.542,
+            "draft_ms_per_step": 10.488,
+            "verify_ms_per_step": 81.15,
+            "widths": {"6": 79, "9": 2, "10": 2}
+          },
+          "Code": {
+            "median_tps": 45.8,
+            "steps": 75,
+            "committed": 285,
+            "accepted_per_step": 2.8,
+            "committed_per_step": 3.8,
+            "draft_ms_per_step": 5.811,
+            "verify_ms_per_step": 76.978,
+            "widths": {"7": 28, "6": 39, "10": 4, "8": 4}
+          },
+          "Edit": {
+            "median_tps": 40.38,
+            "steps": 72,
+            "committed": 300,
+            "accepted_per_step": 3.167,
+            "committed_per_step": 4.167,
+            "draft_ms_per_step": 8.051,
+            "verify_ms_per_step": 100.633,
+            "widths": {"6": 72}
+          },
+          "Warm Edit": {
+            "median_tps": 58.65,
+            "steps": 63,
+            "committed": 297,
+            "accepted_per_step": 3.714,
+            "committed_per_step": 4.714,
+            "draft_ms_per_step": 6.892,
+            "verify_ms_per_step": 92.177,
+            "widths": {"6": 63}
+          },
+          "Sampled": {
+            "median_tps": 19.36,
+            "steps": 144,
+            "committed": 285,
+            "accepted_per_step": 0.979,
+            "committed_per_step": 1.979,
+            "draft_ms_per_step": 10.499,
+            "verify_ms_per_step": 94.775,
+            "widths": {"6": 144}
+          },
+          "Control": {
+            "median_tps": 27.89,
+            "steps": 120,
+            "committed": 285,
+            "accepted_per_step": 1.375,
+            "committed_per_step": 2.375,
+            "draft_ms_per_step": 7.61,
+            "verify_ms_per_step": 82.839,
+            "widths": {"6": 120}
+          }
+        },
+        "T": {
+          "4K": {
+            "median_tps": 208.47,
+            "steps": 0,
+            "committed": 0,
+            "accepted_per_step": null,
+            "committed_per_step": null,
+            "draft_ms_per_step": null,
+            "verify_ms_per_step": null,
+            "widths": {}
+          },
+          "Prose": {
+            "median_tps": 24.67,
+            "steps": 143,
+            "committed": 289,
+            "accepted_per_step": 1.021,
+            "committed_per_step": 2.021,
+            "draft_ms_per_step": 5.812,
+            "verify_ms_per_step": 72.022,
+            "widths": {"2": 125, "3": 2, "6": 5, "5": 9, "9": 1, "10": 1}
+          },
+          "Code": {
+            "median_tps": 40.4,
+            "steps": 87,
+            "committed": 285,
+            "accepted_per_step": 2.276,
+            "committed_per_step": 3.276,
+            "draft_ms_per_step": 6.799,
+            "verify_ms_per_step": 81.238,
+            "widths": {"7": 5, "4": 41, "6": 22, "5": 9, "2": 1, "10": 9}
+          },
+          "Edit": {
+            "median_tps": 36.06,
+            "steps": 71,
+            "committed": 295,
+            "accepted_per_step": 3.155,
+            "committed_per_step": 4.155,
+            "draft_ms_per_step": 8.383,
+            "verify_ms_per_step": 97.941,
+            "widths": {"6": 44, "2": 10, "10": 9, "9": 2, "16": 1, "3": 4, "7": 1}
+          },
+          "Warm Edit": {
+            "median_tps": 50.93,
+            "steps": 62,
+            "committed": 295,
+            "accepted_per_step": 3.758,
+            "committed_per_step": 4.758,
+            "draft_ms_per_step": 6.832,
+            "verify_ms_per_step": 78.85,
+            "widths": {"6": 49, "2": 3, "5": 4, "9": 3, "13": 1, "8": 2}
+          },
+          "Sampled": {
+            "median_tps": 19.04,
+            "steps": 141,
+            "committed": 285,
+            "accepted_per_step": 1.021,
+            "committed_per_step": 2.021,
+            "draft_ms_per_step": 7.91,
+            "verify_ms_per_step": 95.877,
+            "widths": {"3": 14, "2": 8, "6": 80, "10": 2, "4": 17, "9": 2, "8": 16, "5": 1, "7": 1}
+          },
+          "Control": {
+            "median_tps": 24.72,
+            "steps": 137,
+            "committed": 294,
+            "accepted_per_step": 1.146,
+            "committed_per_step": 2.146,
+            "draft_ms_per_step": 7.504,
+            "verify_ms_per_step": 78.275,
+            "widths": {"3": 21, "2": 45, "8": 8, "6": 7, "4": 26, "5": 14, "10": 16}
+          }
+        }
+      },
+      "runs": [
+        {
+          "run": "xA2",
+          "rows": {
+            "4K": {"hash": "b86b1ea11b28136fe5224b9d1e3017b7efb68d4fae0b90c4940e0c0f89b3907a", "count": 1, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 4096, "cache_n": 0, "predicted_n": 1, "prompt_ms": 22238.717096999997, "predicted_ms": 0.070782, "prompt_per_second": 184.18328638896847, "predicted_per_second": 14127.885620638015}},
+            "Prose": {"hash": "6e93dc616f780032fba65382cf789e51bcb7d623fff0c93120928f685218a77f", "count": 96, "widths": {"1": 6, "2": 11, "4": 14, "5": 3, "3": 3}, "steps": 37, "committed": 96, "draft_ns": 178947072, "verify_ns": 2891013737, "accepted": 59, "timing": {"prompt_n": 15, "cache_n": 0, "predicted_n": 96, "prompt_ms": 156.44073799999998, "predicted_ms": 3098.031837, "prompt_per_second": 95.8829534542339, "predicted_per_second": 30.987415575742514}},
+            "Code": {"hash": "f4cdf16938906177c5b0da0434b072ae86e3fd5447e2d44d3b1e9c01601453a4", "count": 96, "widths": {"4": 25, "2": 3, "5": 1, "1": 4, "3": 1}, "steps": 34, "committed": 95, "draft_ns": 102899073, "verify_ns": 2340998722, "accepted": 61, "timing": {"prompt_n": 37, "cache_n": 0, "predicted_n": 96, "prompt_ms": 396.358204, "predicted_ms": 2471.916324, "prompt_per_second": 93.34990326073836, "predicted_per_second": 38.83626604506375}},
+            "Edit": {"hash": "3792d3b22e88dae363f72b6e2bbc3b1fa7bbb574853c4be01fcdd3d3130e2e17", "count": 96, "widths": {"3": 7, "2": 4, "4": 12, "7": 1, "5": 5, "1": 2}, "steps": 31, "committed": 98, "draft_ns": 74086208, "verify_ns": 1831287273, "accepted": 67, "timing": {"prompt_n": 46, "cache_n": 0, "predicted_n": 96, "prompt_ms": 306.26317600000004, "predicted_ms": 1941.504077, "prompt_per_second": 150.19761957931237, "predicted_per_second": 49.4462005706105}},
+            "Warm Edit": {"hash": "aef96fe1e684e949258c011034b7c45a57dce771dd0cc4da0f030e3a69c333b0", "count": 96, "widths": {"4": 16, "2": 3, "5": 8, "1": 1}, "steps": 28, "committed": 97, "draft_ns": 155120100, "verify_ns": 1827428059, "accepted": 69, "timing": {"prompt_n": 7, "cache_n": 46, "predicted_n": 96, "prompt_ms": 116.005305, "predicted_ms": 2004.874701, "prompt_per_second": 60.34206797697743, "predicted_per_second": 47.88329163519132}},
+            "Sampled": {"hash": "eae84a70a8f85aa62f0ccbad264452b7936c9e5b76c854f51968c5fda000deb7", "count": 96, "widths": {"1": 14, "2": 16, "4": 14, "5": 3, "3": 9}, "steps": 56, "committed": 95, "draft_ns": 145966923, "verify_ns": 3191148600, "accepted": 39, "timing": {"prompt_n": 14, "cache_n": 0, "predicted_n": 96, "prompt_ms": 137.116625, "predicted_ms": 3376.813558, "prompt_per_second": 102.10286316484235, "predicted_per_second": 28.429168016269855}},
+            "Control": {"hash": "6005577978492712bbde18eecc21ba7a60752c2d5eaf22162553be993ddbf658", "count": 96, "widths": {"2": 12, "3": 12, "5": 5, "4": 10, "1": 13}, "steps": 52, "committed": 95, "draft_ns": 130539158, "verify_ns": 3285924921, "accepted": 43, "timing": {"prompt_n": 14, "cache_n": 0, "predicted_n": 96, "prompt_ms": 191.217829, "predicted_ms": 3456.472373, "prompt_per_second": 73.21493018310547, "predicted_per_second": 27.77398157436394}}
+          },
+          "idle_ticks": 0,
+          "peak_kib": 22195976,
+          "swap_peak": 0,
+          "min_experts": 256,
+          "idle_cpu_pct": 0.0,
+          "dense_linears": 336,
+          "hot_slots": "10/layer",
+          "binary": "server",
+          "tree_width": null,
+          "depth": 3,
+          "priced": false
+        },
+        {
+          "run": "xB2",
+          "rows": {
+            "4K": {"hash": "b86b1ea11b28136fe5224b9d1e3017b7efb68d4fae0b90c4940e0c0f89b3907a", "count": 1, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 4096, "cache_n": 0, "predicted_n": 1, "prompt_ms": 21440.79368, "predicted_ms": 0.072657, "prompt_per_second": 191.0377041602128, "predicted_per_second": 13763.298787453377}},
+            "Prose": {"hash": "6e93dc616f780032fba65382cf789e51bcb7d623fff0c93120928f685218a77f", "count": 96, "widths": {"6": 23, "9": 2, "10": 2}, "steps": 27, "committed": 98, "draft_ns": 448844851, "verify_ns": 1987234788, "accepted": 71, "timing": {"prompt_n": 15, "cache_n": 0, "predicted_n": 96, "prompt_ms": 130.211079, "predicted_ms": 2468.120451, "prompt_per_second": 115.19757086107856, "predicted_per_second": 38.895994707674824}},
+            "Code": {"hash": "f4cdf16938906177c5b0da0434b072ae86e3fd5447e2d44d3b1e9c01601453a4", "count": 96, "widths": {"7": 5, "6": 15, "10": 2, "8": 4}, "steps": 26, "committed": 95, "draft_ns": 149813163, "verify_ns": 2009986955, "accepted": 69, "timing": {"prompt_n": 37, "cache_n": 0, "predicted_n": 96, "prompt_ms": 284.201476, "predicted_ms": 2189.361375, "prompt_per_second": 130.1893308956636, "predicted_per_second": 43.848403053150605}},
+            "Edit": {"hash": "3792d3b22e88dae363f72b6e2bbc3b1fa7bbb574853c4be01fcdd3d3130e2e17", "count": 96, "widths": {"6": 24}, "steps": 24, "committed": 100, "draft_ns": 167678248, "verify_ns": 2183735894, "accepted": 76, "timing": {"prompt_n": 46, "cache_n": 0, "predicted_n": 96, "prompt_ms": 838.780425, "predicted_ms": 2377.3685370000003, "prompt_per_second": 54.84152780508677, "predicted_per_second": 40.38078173657599}},
+            "Warm Edit": {"hash": "aef96fe1e684e949258c011034b7c45a57dce771dd0cc4da0f030e3a69c333b0", "count": 96, "widths": {"6": 21}, "steps": 21, "committed": 99, "draft_ns": 190290057, "verify_ns": 2819625242, "accepted": 78, "timing": {"prompt_n": 7, "cache_n": 46, "predicted_n": 96, "prompt_ms": 102.44578299999999, "predicted_ms": 3031.835373, "prompt_per_second": 68.32882520894003, "predicted_per_second": 31.663988373157622}},
+            "Sampled": {"hash": "eae84a70a8f85aa62f0ccbad264452b7936c9e5b76c854f51968c5fda000deb7", "count": 96, "widths": {"6": 48}, "steps": 48, "committed": 95, "draft_ns": 379751978, "verify_ns": 3972542036, "accepted": 47, "timing": {"prompt_n": 14, "cache_n": 0, "predicted_n": 96, "prompt_ms": 133.57799, "predicted_ms": 4395.102438, "prompt_per_second": 104.80768575721194, "predicted_per_second": 21.842494311391977}},
+            "Control": {"hash": "6005577978492712bbde18eecc21ba7a60752c2d5eaf22162553be993ddbf658", "count": 96, "widths": {"6": 40}, "steps": 40, "committed": 95, "draft_ns": 371220474, "verify_ns": 3867020435, "accepted": 55, "timing": {"prompt_n": 14, "cache_n": 0, "predicted_n": 96, "prompt_ms": 394.7925, "predicted_ms": 4281.03871, "prompt_per_second": 35.46166657168006, "predicted_per_second": 22.42446436556515}}
+          },
+          "idle_ticks": 0,
+          "peak_kib": 22193824,
+          "swap_peak": 0,
+          "min_experts": 256,
+          "idle_cpu_pct": 0.0,
+          "dense_linears": 336,
+          "hot_slots": "10/layer",
+          "binary": "server",
+          "tree_width": 10,
+          "depth": 5,
+          "priced": false
+        },
+        {
+          "run": "xT1",
+          "rows": {
+            "4K": {"hash": "b86b1ea11b28136fe5224b9d1e3017b7efb68d4fae0b90c4940e0c0f89b3907a", "count": 1, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 4096, "cache_n": 0, "predicted_n": 1, "prompt_ms": 23094.034033, "predicted_ms": 0.074167, "prompt_per_second": 177.36182401684607, "predicted_per_second": 13483.08546927879}},
+            "Prose": {"hash": "6e93dc616f780032fba65382cf789e51bcb7d623fff0c93120928f685218a77f", "count": 96, "widths": {"2": 54}, "steps": 54, "committed": 96, "draft_ns": 311104519, "verify_ns": 4321625900, "accepted": 42, "timing": {"prompt_n": 15, "cache_n": 0, "predicted_n": 96, "prompt_ms": 170.00290700000002, "predicted_ms": 4670.413425, "prompt_per_second": 88.23378531991808, "predicted_per_second": 20.55492549891341}},
+            "Code": {"hash": "f4cdf16938906177c5b0da0434b072ae86e3fd5447e2d44d3b1e9c01601453a4", "count": 96, "widths": {"7": 3, "4": 8, "6": 8, "5": 9, "2": 1}, "steps": 29, "committed": 95, "draft_ns": 182013613, "verify_ns": 2042147824, "accepted": 66, "timing": {"prompt_n": 37, "cache_n": 0, "predicted_n": 96, "prompt_ms": 283.71781899999996, "predicted_ms": 2256.2474030000003, "prompt_per_second": 130.4112661320014, "predicted_per_second": 42.54852542870716}},
+            "Edit": {"hash": "3792d3b22e88dae363f72b6e2bbc3b1fa7bbb574853c4be01fcdd3d3130e2e17", "count": 96, "widths": {"6": 14, "2": 8, "10": 1, "9": 2}, "steps": 25, "committed": 98, "draft_ns": 285929819, "verify_ns": 2738061289, "accepted": 73, "timing": {"prompt_n": 46, "cache_n": 0, "predicted_n": 96, "prompt_ms": 904.479127, "predicted_ms": 3062.879546, "prompt_per_second": 50.858000618072865, "predicted_per_second": 31.343054324605163}},
+            "Warm Edit": {"hash": "aef96fe1e684e949258c011034b7c45a57dce771dd0cc4da0f030e3a69c333b0", "count": 96, "widths": {"6": 17, "2": 1, "5": 3}, "steps": 21, "committed": 97, "draft_ns": 118903353, "verify_ns": 1755865705, "accepted": 76, "timing": {"prompt_n": 7, "cache_n": 46, "predicted_n": 96, "prompt_ms": 92.59182100000001, "predicted_ms": 1894.919586, "prompt_per_second": 75.60062999516987, "predicted_per_second": 50.66178043082404}},
+            "Sampled": {"hash": "eae84a70a8f85aa62f0ccbad264452b7936c9e5b76c854f51968c5fda000deb7", "count": 96, "widths": {"3": 1, "2": 4, "6": 38, "10": 1, "4": 1, "9": 2}, "steps": 47, "committed": 95, "draft_ns": 351809055, "verify_ns": 4649852099, "accepted": 48, "timing": {"prompt_n": 14, "cache_n": 0, "predicted_n": 96, "prompt_ms": 136.124733, "predicted_ms": 5042.968676, "prompt_per_second": 102.84685002834864, "predicted_per_second": 19.03640616624762}},
+            "Control": {"hash": "6005577978492712bbde18eecc21ba7a60752c2d5eaf22162553be993ddbf658", "count": 96, "widths": {"3": 11, "2": 8, "8": 1, "6": 2, "4": 22}, "steps": 44, "committed": 95, "draft_ns": 359968528, "verify_ns": 3752550529, "accepted": 51, "timing": {"prompt_n": 14, "cache_n": 0, "predicted_n": 96, "prompt_ms": 124.238669, "predicted_ms": 4152.269274, "prompt_per_second": 112.68633278741902, "predicted_per_second": 23.11988786496027}}
+          },
+          "idle_ticks": 0,
+          "peak_kib": 22263124,
+          "swap_peak": 0,
+          "min_experts": 256,
+          "idle_cpu_pct": 0.0,
+          "dense_linears": 336,
+          "hot_slots": "9/layer",
+          "binary": "tuned",
+          "tree_width": 10,
+          "depth": 5,
+          "priced": true
+        },
+        {
+          "run": "xT2",
+          "rows": {
+            "4K": {"hash": "b86b1ea11b28136fe5224b9d1e3017b7efb68d4fae0b90c4940e0c0f89b3907a", "count": 1, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 4096, "cache_n": 0, "predicted_n": 1, "prompt_ms": 19392.555375, "predicted_ms": 0.072657, "prompt_per_second": 211.21507304191468, "predicted_per_second": 13763.298787453377}},
+            "Prose": {"hash": "6e93dc616f780032fba65382cf789e51bcb7d623fff0c93120928f685218a77f", "count": 96, "widths": {"2": 54}, "steps": 54, "committed": 96, "draft_ns": 285536685, "verify_ns": 3564874218, "accepted": 42, "timing": {"prompt_n": 15, "cache_n": 0, "predicted_n": 96, "prompt_ms": 504.295163, "predicted_ms": 3891.0454, "prompt_per_second": 29.744485175639092, "predicted_per_second": 24.672032868082187}},
+            "Code": {"hash": "f4cdf16938906177c5b0da0434b072ae86e3fd5447e2d44d3b1e9c01601453a4", "count": 96, "widths": {"7": 1, "4": 2, "6": 14, "10": 9}, "steps": 26, "committed": 95, "draft_ns": 223762226, "verify_ns": 2862429284, "accepted": 69, "timing": {"prompt_n": 37, "cache_n": 0, "predicted_n": 96, "prompt_ms": 344.82716200000004, "predicted_ms": 3117.904349, "prompt_per_second": 107.30013200062237, "predicted_per_second": 30.789911829973207}},
+            "Edit": {"hash": "3792d3b22e88dae363f72b6e2bbc3b1fa7bbb574853c4be01fcdd3d3130e2e17", "count": 96, "widths": {"6": 13, "2": 1, "10": 7, "16": 1}, "steps": 22, "committed": 98, "draft_ns": 131246033, "verify_ns": 1760178064, "accepted": 76, "timing": {"prompt_n": 46, "cache_n": 0, "predicted_n": 96, "prompt_ms": 304.23620800000003, "predicted_ms": 1925.718943, "prompt_per_second": 151.19830838806666, "predicted_per_second": 49.851511483002525}},
+            "Warm Edit": {"hash": "aef96fe1e684e949258c011034b7c45a57dce771dd0cc4da0f030e3a69c333b0", "count": 96, "widths": {"6": 13, "2": 1, "9": 3, "13": 1, "8": 2}, "steps": 20, "committed": 99, "draft_ns": 190498122, "verify_ns": 1674039024, "accepted": 79, "timing": {"prompt_n": 7, "cache_n": 46, "predicted_n": 96, "prompt_ms": 91.62087100000001, "predicted_ms": 1885.122884, "prompt_per_second": 76.40180587237595, "predicted_per_second": 50.925062135100575}},
+            "Sampled": {"hash": "eae84a70a8f85aa62f0ccbad264452b7936c9e5b76c854f51968c5fda000deb7", "count": 96, "widths": {"3": 1, "2": 2, "4": 6, "10": 1, "8": 1, "6": 36}, "steps": 47, "committed": 95, "draft_ns": 328037502, "verify_ns": 4750243593, "accepted": 48, "timing": {"prompt_n": 14, "cache_n": 0, "predicted_n": 96, "prompt_ms": 145.21290100000002, "predicted_ms": 5118.349647, "prompt_per_second": 96.41016675233283, "predicted_per_second": 18.756045721938545}},
+            "Control": {"hash": "6005577978492712bbde18eecc21ba7a60752c2d5eaf22162553be993ddbf658", "count": 96, "widths": {"3": 9, "2": 5, "8": 7, "4": 3, "6": 5, "5": 14}, "steps": 43, "committed": 99, "draft_ns": 319288612, "verify_ns": 3517437549, "accepted": 56, "timing": {"prompt_n": 14, "cache_n": 0, "predicted_n": 96, "prompt_ms": 155.445561, "predicted_ms": 3883.627225, "prompt_per_second": 90.06368473912227, "predicted_per_second": 24.719159290577895}}
+          },
+          "idle_ticks": 0,
+          "peak_kib": 22199140,
+          "swap_peak": 0,
+          "min_experts": 256,
+          "idle_cpu_pct": 0.0,
+          "dense_linears": 336,
+          "hot_slots": "10/layer",
+          "binary": "tuned",
+          "tree_width": 10,
+          "depth": 5,
+          "priced": true
+        },
+        {
+          "run": "xB3",
+          "rows": {
+            "4K": {"hash": "b86b1ea11b28136fe5224b9d1e3017b7efb68d4fae0b90c4940e0c0f89b3907a", "count": 1, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 4096, "cache_n": 0, "predicted_n": 1, "prompt_ms": 20265.240624000002, "predicted_ms": 0.06547, "prompt_per_second": 202.1194850827052, "predicted_per_second": 15274.171376202841}},
+            "Prose": {"hash": "6e93dc616f780032fba65382cf789e51bcb7d623fff0c93120928f685218a77f", "count": 96, "widths": {"6": 28}, "steps": 28, "committed": 98, "draft_ns": 191499019, "verify_ns": 2308913768, "accepted": 70, "timing": {"prompt_n": 15, "cache_n": 0, "predicted_n": 96, "prompt_ms": 135.022373, "predicted_ms": 2528.7150149999998, "prompt_per_second": 111.09270017051175, "predicted_per_second": 37.96394588972692}},
+            "Code": {"hash": "f4cdf16938906177c5b0da0434b072ae86e3fd5447e2d44d3b1e9c01601453a4", "count": 96, "widths": {"7": 15, "6": 8, "10": 1}, "steps": 24, "committed": 95, "draft_ns": 139599040, "verify_ns": 1843187409, "accepted": 71, "timing": {"prompt_n": 37, "cache_n": 0, "predicted_n": 96, "prompt_ms": 283.46291, "predicted_ms": 2007.635826, "prompt_per_second": 130.5285407533564, "predicted_per_second": 47.81743718494492}},
+            "Edit": {"hash": "3792d3b22e88dae363f72b6e2bbc3b1fa7bbb574853c4be01fcdd3d3130e2e17", "count": 96, "widths": {"6": 24}, "steps": 24, "committed": 100, "draft_ns": 142105524, "verify_ns": 1978191445, "accepted": 76, "timing": {"prompt_n": 46, "cache_n": 0, "predicted_n": 96, "prompt_ms": 310.396321, "predicted_ms": 2145.844377, "prompt_per_second": 148.19763279346344, "predicted_per_second": 44.73763383261414}},
+            "Warm Edit": {"hash": "aef96fe1e684e949258c011034b7c45a57dce771dd0cc4da0f030e3a69c333b0", "count": 96, "widths": {"6": 21}, "steps": 21, "committed": 99, "draft_ns": 120445864, "verify_ns": 1494853602, "accepted": 78, "timing": {"prompt_n": 7, "cache_n": 46, "predicted_n": 96, "prompt_ms": 98.952823, "predicted_ms": 1636.479482, "prompt_per_second": 70.74078119024458, "predicted_per_second": 58.66251368008291}},
+            "Sampled": {"hash": "eae84a70a8f85aa62f0ccbad264452b7936c9e5b76c854f51968c5fda000deb7", "count": 96, "widths": {"6": 48}, "steps": 48, "committed": 95, "draft_ns": 484733747, "verify_ns": 4433428433, "accepted": 47, "timing": {"prompt_n": 14, "cache_n": 0, "predicted_n": 96, "prompt_ms": 164.065077, "predicted_ms": 4959.355168, "prompt_per_second": 85.33199298714862, "predicted_per_second": 19.35735529075138}},
+            "Control": {"hash": "6005577978492712bbde18eecc21ba7a60752c2d5eaf22162553be993ddbf658", "count": 96, "widths": {"6": 40}, "steps": 40, "committed": 95, "draft_ns": 263725665, "verify_ns": 3136781466, "accepted": 55, "timing": {"prompt_n": 14, "cache_n": 0, "predicted_n": 96, "prompt_ms": 141.843956, "predicted_ms": 3442.3970590000004, "prompt_per_second": 98.7000108767412, "predicted_per_second": 27.88754416025661}}
+          },
+          "idle_ticks": 0,
+          "peak_kib": 22193816,
+          "swap_peak": 0,
+          "min_experts": 256,
+          "idle_cpu_pct": 0.0,
+          "dense_linears": 336,
+          "hot_slots": "10/layer",
+          "binary": "server",
+          "tree_width": 10,
+          "depth": 5,
+          "priced": false
+        },
+        {
+          "run": "xA3",
+          "rows": {
+            "4K": {"hash": "b86b1ea11b28136fe5224b9d1e3017b7efb68d4fae0b90c4940e0c0f89b3907a", "count": 1, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 4096, "cache_n": 0, "predicted_n": 1, "prompt_ms": 21932.686623999998, "predicted_ms": 0.076147, "prompt_per_second": 186.75322682620757, "predicted_per_second": 13132.493729234244}},
+            "Prose": {"hash": "6e93dc616f780032fba65382cf789e51bcb7d623fff0c93120928f685218a77f", "count": 96, "widths": {"1": 7, "2": 12, "4": 11, "5": 1, "3": 10}, "steps": 41, "committed": 96, "draft_ns": 223297892, "verify_ns": 3002071462, "accepted": 55, "timing": {"prompt_n": 15, "cache_n": 0, "predicted_n": 96, "prompt_ms": 141.118217, "predicted_ms": 3259.644301, "prompt_per_second": 106.29385999115905, "predicted_per_second": 29.451066170179658}},
+            "Code": {"hash": "f4cdf16938906177c5b0da0434b072ae86e3fd5447e2d44d3b1e9c01601453a4", "count": 96, "widths": {"4": 12, "2": 8, "5": 1, "1": 4, "3": 12}, "steps": 37, "committed": 95, "draft_ns": 201198594, "verify_ns": 3273191158, "accepted": 58, "timing": {"prompt_n": 37, "cache_n": 0, "predicted_n": 96, "prompt_ms": 283.584938, "predicted_ms": 3506.318479, "prompt_per_second": 130.4723736773354, "predicted_per_second": 27.379144414565314}},
+            "Edit": {"hash": "3792d3b22e88dae363f72b6e2bbc3b1fa7bbb574853c4be01fcdd3d3130e2e17", "count": 96, "widths": {"3": 8, "2": 3, "4": 11, "7": 1, "5": 3, "1": 3, "10": 1}, "steps": 30, "committed": 98, "draft_ns": 86096952, "verify_ns": 1791702718, "accepted": 68, "timing": {"prompt_n": 46, "cache_n": 0, "predicted_n": 96, "prompt_ms": 311.345857, "predicted_ms": 1918.386252, "prompt_per_second": 147.74566279197347, "predicted_per_second": 50.04206003869966}},
+            "Warm Edit": {"hash": "aef96fe1e684e949258c011034b7c45a57dce771dd0cc4da0f030e3a69c333b0", "count": 96, "widths": {"3": 1, "2": 2, "4": 9, "5": 9, "1": 1, "9": 2, "6": 2}, "steps": 26, "committed": 97, "draft_ns": 89995541, "verify_ns": 1693761834, "accepted": 71, "timing": {"prompt_n": 7, "cache_n": 46, "predicted_n": 96, "prompt_ms": 103.79709199999999, "predicted_ms": 1805.281509, "prompt_per_second": 67.43926891516384, "predicted_per_second": 53.17730200049371}},
+            "Sampled": {"hash": "eae84a70a8f85aa62f0ccbad264452b7936c9e5b76c854f51968c5fda000deb7", "count": 96, "widths": {"1": 14, "2": 41, "4": 3, "5": 2, "3": 2}, "steps": 62, "committed": 95, "draft_ns": 135817954, "verify_ns": 3437232161, "accepted": 33, "timing": {"prompt_n": 14, "cache_n": 0, "predicted_n": 96, "prompt_ms": 380.381173, "predicted_ms": 3613.452004, "prompt_per_second": 36.80518646489373, "predicted_per_second": 26.567393144763074}},
+            "Control": {"hash": "6005577978492712bbde18eecc21ba7a60752c2d5eaf22162553be993ddbf658", "count": 96, "widths": {"2": 13, "3": 13, "5": 4, "4": 10, "1": 12}, "steps": 52, "committed": 95, "draft_ns": 163402150, "verify_ns": 3140924482, "accepted": 43, "timing": {"prompt_n": 14, "cache_n": 0, "predicted_n": 96, "prompt_ms": 131.79291, "predicted_ms": 3346.5663550000004, "prompt_per_second": 106.2272621493827, "predicted_per_second": 28.686118790553607}}
+          },
+          "idle_ticks": 0,
+          "peak_kib": 22192796,
+          "swap_peak": 0,
+          "min_experts": 256,
+          "idle_cpu_pct": 0.0,
+          "dense_linears": 336,
+          "hot_slots": "10/layer",
+          "binary": "server",
+          "tree_width": null,
+          "depth": 3,
+          "priced": false
+        },
+        {
+          "run": "xA4",
+          "rows": {
+            "4K": {"hash": "b86b1ea11b28136fe5224b9d1e3017b7efb68d4fae0b90c4940e0c0f89b3907a", "count": 1, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 4096, "cache_n": 0, "predicted_n": 1, "prompt_ms": 21489.517031, "predicted_ms": 0.068959, "prompt_per_second": 190.604562870876, "predicted_per_second": 14501.370379500862}},
+            "Prose": {"hash": "6e93dc616f780032fba65382cf789e51bcb7d623fff0c93120928f685218a77f", "count": 96, "widths": {"1": 7, "2": 6, "4": 3, "5": 1, "3": 23}, "steps": 40, "committed": 95, "draft_ns": 215442231, "verify_ns": 2667158336, "accepted": 55, "timing": {"prompt_n": 15, "cache_n": 0, "predicted_n": 96, "prompt_ms": 659.2427720000001, "predicted_ms": 2909.799295, "prompt_per_second": 22.753378022626237, "predicted_per_second": 32.991966203634675}},
+            "Code": {"hash": "f4cdf16938906177c5b0da0434b072ae86e3fd5447e2d44d3b1e9c01601453a4", "count": 96, "widths": {"4": 25, "2": 3, "5": 1, "1": 4, "3": 1}, "steps": 34, "committed": 95, "draft_ns": 112240464, "verify_ns": 2105682487, "accepted": 61, "timing": {"prompt_n": 37, "cache_n": 0, "predicted_n": 96, "prompt_ms": 282.051428, "predicted_ms": 2244.884378, "prompt_per_second": 131.1817503012252, "predicted_per_second": 42.763895076648794}},
+            "Edit": {"hash": "3792d3b22e88dae363f72b6e2bbc3b1fa7bbb574853c4be01fcdd3d3130e2e17", "count": 96, "widths": {"3": 4, "2": 17, "4": 7, "7": 1, "5": 2, "1": 2, "16": 1}, "steps": 34, "committed": 98, "draft_ns": 118730792, "verify_ns": 2991307078, "accepted": 64, "timing": {"prompt_n": 46, "cache_n": 0, "predicted_n": 96, "prompt_ms": 313.648326, "predicted_ms": 3150.114131, "prompt_per_second": 146.66107288581543, "predicted_per_second": 30.475086300928695}},
+            "Warm Edit": {"hash": "aef96fe1e684e949258c011034b7c45a57dce771dd0cc4da0f030e3a69c333b0", "count": 96, "widths": {"3": 2, "2": 3, "4": 8, "5": 9, "1": 1, "9": 1, "10": 1, "7": 1}, "steps": 26, "committed": 96, "draft_ns": 231386410, "verify_ns": 2672282241, "accepted": 70, "timing": {"prompt_n": 7, "cache_n": 46, "predicted_n": 96, "prompt_ms": 116.30373300000001, "predicted_ms": 2927.675833, "prompt_per_second": 60.1872340589446, "predicted_per_second": 32.790515574816375}},
+            "Sampled": {"hash": "eae84a70a8f85aa62f0ccbad264452b7936c9e5b76c854f51968c5fda000deb7", "count": 96, "widths": {"1": 14, "2": 17, "4": 10, "5": 3, "3": 12}, "steps": 56, "committed": 95, "draft_ns": 150294250, "verify_ns": 3458011402, "accepted": 39, "timing": {"prompt_n": 14, "cache_n": 0, "predicted_n": 96, "prompt_ms": 220.083115, "predicted_ms": 3646.633348, "prompt_per_second": 63.61233118678823, "predicted_per_second": 26.325651865343495}},
+            "Control": {"hash": "6005577978492712bbde18eecc21ba7a60752c2d5eaf22162553be993ddbf658", "count": 96, "widths": {"2": 42, "3": 1, "1": 19}, "steps": 62, "committed": 96, "draft_ns": 132832031, "verify_ns": 4502667575, "accepted": 34, "timing": {"prompt_n": 14, "cache_n": 0, "predicted_n": 96, "prompt_ms": 371.117529, "predicted_ms": 4678.174434, "prompt_per_second": 37.72389851194552, "predicted_per_second": 20.52082523949769}}
+          },
+          "idle_ticks": 0,
+          "peak_kib": 22196380,
+          "swap_peak": 0,
+          "min_experts": 256,
+          "idle_cpu_pct": 0.0,
+          "dense_linears": 336,
+          "hot_slots": "10/layer",
+          "binary": "server",
+          "tree_width": null,
+          "depth": 3,
+          "priced": false
+        },
+        {
+          "run": "xB4",
+          "rows": {
+            "4K": {"hash": "b86b1ea11b28136fe5224b9d1e3017b7efb68d4fae0b90c4940e0c0f89b3907a", "count": 1, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 4096, "cache_n": 0, "predicted_n": 1, "prompt_ms": 19939.305583, "predicted_ms": 0.07104200000000001, "prompt_per_second": 205.42340268320064, "predicted_per_second": 14076.180287717123}},
+            "Prose": {"hash": "6e93dc616f780032fba65382cf789e51bcb7d623fff0c93120928f685218a77f", "count": 96, "widths": {"6": 28}, "steps": 28, "committed": 98, "draft_ns": 230196503, "verify_ns": 2439283128, "accepted": 70, "timing": {"prompt_n": 15, "cache_n": 0, "predicted_n": 96, "prompt_ms": 136.945461, "predicted_ms": 2701.940183, "prompt_per_second": 109.53265548538334, "predicted_per_second": 35.53002416708201}},
+            "Code": {"hash": "f4cdf16938906177c5b0da0434b072ae86e3fd5447e2d44d3b1e9c01601453a4", "count": 96, "widths": {"7": 8, "6": 16, "10": 1}, "steps": 25, "committed": 95, "draft_ns": 146413376, "verify_ns": 1920173408, "accepted": 70, "timing": {"prompt_n": 37, "cache_n": 0, "predicted_n": 96, "prompt_ms": 284.584265, "predicted_ms": 2096.150223, "prompt_per_second": 130.01421564892212, "predicted_per_second": 45.79824429882953}},
+            "Edit": {"hash": "3792d3b22e88dae363f72b6e2bbc3b1fa7bbb574853c4be01fcdd3d3130e2e17", "count": 96, "widths": {"6": 24}, "steps": 24, "committed": 100, "draft_ns": 269868535, "verify_ns": 3083614847, "accepted": 76, "timing": {"prompt_n": 46, "cache_n": 0, "predicted_n": 96, "prompt_ms": 306.09094999999996, "predicted_ms": 3381.0847160000003, "prompt_per_second": 150.28213019692353, "predicted_per_second": 28.39325484679751}},
+            "Warm Edit": {"hash": "aef96fe1e684e949258c011034b7c45a57dce771dd0cc4da0f030e3a69c333b0", "count": 96, "widths": {"6": 21}, "steps": 21, "committed": 99, "draft_ns": 123437190, "verify_ns": 1492649350, "accepted": 78, "timing": {"prompt_n": 7, "cache_n": 46, "predicted_n": 96, "prompt_ms": 177.183335, "predicted_ms": 1636.900512, "prompt_per_second": 39.50710150026243, "predicted_per_second": 58.647424993902135}},
+            "Sampled": {"hash": "eae84a70a8f85aa62f0ccbad264452b7936c9e5b76c854f51968c5fda000deb7", "count": 96, "widths": {"6": 48}, "steps": 48, "committed": 95, "draft_ns": 647330136, "verify_ns": 5241676913, "accepted": 47, "timing": {"prompt_n": 14, "cache_n": 0, "predicted_n": 96, "prompt_ms": 147.882347, "predicted_ms": 5932.839024, "prompt_per_second": 94.66985264982304, "predicted_per_second": 16.1811233393748}},
+            "Control": {"hash": "6005577978492712bbde18eecc21ba7a60752c2d5eaf22162553be993ddbf658", "count": 96, "widths": {"6": 40}, "steps": 40, "committed": 95, "draft_ns": 278233570, "verify_ns": 2936908286, "accepted": 55, "timing": {"prompt_n": 14, "cache_n": 0, "predicted_n": 96, "prompt_ms": 174.305699, "predicted_ms": 3256.171508, "prompt_per_second": 80.31865900150517, "predicted_per_second": 29.48247651087794}}
+          },
+          "idle_ticks": 0,
+          "peak_kib": 22192960,
+          "swap_peak": 0,
+          "min_experts": 256,
+          "idle_cpu_pct": 0.0,
+          "dense_linears": 336,
+          "hot_slots": "10/layer",
+          "binary": "server",
+          "tree_width": 10,
+          "depth": 5,
+          "priced": false
+        },
+        {
+          "run": "xT3",
+          "rows": {
+            "4K": {"hash": "b86b1ea11b28136fe5224b9d1e3017b7efb68d4fae0b90c4940e0c0f89b3907a", "count": 1, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 4096, "cache_n": 0, "predicted_n": 1, "prompt_ms": 19647.932739, "predicted_ms": 0.072032, "prompt_per_second": 208.46976902917012, "predicted_per_second": 13882.718791648156}},
+            "Prose": {"hash": "6e93dc616f780032fba65382cf789e51bcb7d623fff0c93120928f685218a77f", "count": 96, "widths": {"2": 17, "3": 2, "6": 5, "5": 9, "9": 1, "10": 1}, "steps": 35, "committed": 97, "draft_ns": 234452326, "verify_ns": 2412575941, "accepted": 62, "timing": {"prompt_n": 15, "cache_n": 0, "predicted_n": 96, "prompt_ms": 133.00890700000002, "predicted_ms": 2683.319278, "prompt_per_second": 112.77440239396898, "predicted_per_second": 35.77658491372416}},
+            "Code": {"hash": "f4cdf16938906177c5b0da0434b072ae86e3fd5447e2d44d3b1e9c01601453a4", "count": 96, "widths": {"7": 1, "4": 31}, "steps": 32, "committed": 95, "draft_ns": 185719360, "verify_ns": 2163110076, "accepted": 63, "timing": {"prompt_n": 37, "cache_n": 0, "predicted_n": 96, "prompt_ms": 283.341748, "predicted_ms": 2376.189673, "prompt_per_second": 130.58435709234067, "predicted_per_second": 40.40081525932968}},
+            "Edit": {"hash": "3792d3b22e88dae363f72b6e2bbc3b1fa7bbb574853c4be01fcdd3d3130e2e17", "count": 96, "widths": {"6": 17, "2": 1, "3": 4, "10": 1, "7": 1}, "steps": 24, "committed": 99, "draft_ns": 178046777, "verify_ns": 2455549419, "accepted": 75, "timing": {"prompt_n": 46, "cache_n": 0, "predicted_n": 96, "prompt_ms": 303.911288, "predicted_ms": 2662.5917120000004, "prompt_per_second": 151.3599586995268, "predicted_per_second": 36.05509608076178}},
+            "Warm Edit": {"hash": "aef96fe1e684e949258c011034b7c45a57dce771dd0cc4da0f030e3a69c333b0", "count": 96, "widths": {"6": 19, "2": 1, "5": 1}, "steps": 21, "committed": 99, "draft_ns": 114210896, "verify_ns": 1458775903, "accepted": 78, "timing": {"prompt_n": 7, "cache_n": 46, "predicted_n": 96, "prompt_ms": 192.967667, "predicted_ms": 1593.23821, "prompt_per_second": 36.27550723303298, "predicted_per_second": 60.25464327773058}},
+            "Sampled": {"hash": "eae84a70a8f85aa62f0ccbad264452b7936c9e5b76c854f51968c5fda000deb7", "count": 96, "widths": {"3": 12, "2": 2, "6": 6, "8": 15, "4": 10, "5": 1, "7": 1}, "steps": 47, "committed": 95, "draft_ns": 435503877, "verify_ns": 4118584666, "accepted": 48, "timing": {"prompt_n": 14, "cache_n": 0, "predicted_n": 96, "prompt_ms": 160.73993000000002, "predicted_ms": 4596.599980999999, "prompt_per_second": 87.0972134926275, "predicted_per_second": 20.885002044296883}},
+            "Control": {"hash": "6005577978492712bbde18eecc21ba7a60752c2d5eaf22162553be993ddbf658", "count": 96, "widths": {"3": 1, "2": 32, "4": 1, "10": 16}, "steps": 50, "committed": 100, "draft_ns": 348756138, "verify_ns": 3453625801, "accepted": 50, "timing": {"prompt_n": 14, "cache_n": 0, "predicted_n": 96, "prompt_ms": 126.868008, "predicted_ms": 3854.073685, "prompt_per_second": 110.35090895413128, "predicted_per_second": 24.90870903004025}}
+          },
+          "idle_ticks": 0,
+          "peak_kib": 22193400,
+          "swap_peak": 0,
+          "min_experts": 256,
+          "idle_cpu_pct": 0.0,
+          "dense_linears": 336,
+          "hot_slots": "10/layer",
+          "binary": "tuned",
+          "tree_width": 10,
+          "depth": 5,
+          "priced": true
+        },
+        {
+          "run": "xR",
+          "rows": {
+            "4K": {"hash": "b86b1ea11b28136fe5224b9d1e3017b7efb68d4fae0b90c4940e0c0f89b3907a", "count": 1, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 4096, "cache_n": 0, "predicted_n": 1, "prompt_ms": 21691.787063, "predicted_ms": 0.070678, "prompt_per_second": 188.82722701010687, "predicted_per_second": 14148.674269220974}},
+            "Prose": {"hash": "6e93dc616f780032fba65382cf789e51bcb7d623fff0c93120928f685218a77f", "count": 96, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 15, "cache_n": 0, "predicted_n": 96, "prompt_ms": 149.603717, "predicted_ms": 4737.113773, "prompt_per_second": 100.26488847198897, "predicted_per_second": 20.265504397882232}},
+            "Code": {"hash": "f4cdf16938906177c5b0da0434b072ae86e3fd5447e2d44d3b1e9c01601453a4", "count": 96, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 37, "cache_n": 0, "predicted_n": 96, "prompt_ms": 285.17645200000004, "predicted_ms": 4941.212748, "prompt_per_second": 129.7442328793683, "predicted_per_second": 19.428428787822757}},
+            "Edit": {"hash": "3792d3b22e88dae363f72b6e2bbc3b1fa7bbb574853c4be01fcdd3d3130e2e17", "count": 96, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 46, "cache_n": 0, "predicted_n": 96, "prompt_ms": 307.63642899999996, "predicted_ms": 4174.137188, "prompt_per_second": 149.52715499112753, "predicted_per_second": 22.99876493661617}},
+            "Warm Edit": {"hash": "aef96fe1e684e949258c011034b7c45a57dce771dd0cc4da0f030e3a69c333b0", "count": 96, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 7, "cache_n": 46, "predicted_n": 96, "prompt_ms": 108.423281, "predicted_ms": 3998.714758, "prompt_per_second": 64.5617798634963, "predicted_per_second": 24.007713930566887}},
+            "Sampled": {"hash": "eae84a70a8f85aa62f0ccbad264452b7936c9e5b76c854f51968c5fda000deb7", "count": 96, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 14, "cache_n": 0, "predicted_n": 96, "prompt_ms": 132.896561, "predicted_ms": 5579.084058, "prompt_per_second": 105.34508865131582, "predicted_per_second": 17.20712557867684}},
+            "Control": {"hash": "6005577978492712bbde18eecc21ba7a60752c2d5eaf22162553be993ddbf658", "count": 96, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 14, "cache_n": 0, "predicted_n": 96, "prompt_ms": 133.479692, "predicted_ms": 5575.134687000001, "prompt_per_second": 104.88486892822618, "predicted_per_second": 17.21931493849845}}
+          },
+          "idle_ticks": 0,
+          "peak_kib": 22196152,
+          "swap_peak": 0,
+          "min_experts": 256,
+          "idle_cpu_pct": 0.0,
+          "dense_linears": 336,
+          "hot_slots": "10/layer",
+          "binary": "server",
+          "tree_width": null,
+          "depth": 3,
+          "priced": false
+        },
+        {
+          "run": "xP",
+          "rows": {
+            "4K": {"hash": "b86b1ea11b28136fe5224b9d1e3017b7efb68d4fae0b90c4940e0c0f89b3907a", "count": 1, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 4096, "cache_n": 0, "predicted_n": 1, "prompt_ms": 20246.278163, "predicted_ms": 0.069532, "prompt_per_second": 202.30878816460327, "predicted_per_second": 14381.867341655641}},
+            "Prose": {"hash": "6e93dc616f780032fba65382cf789e51bcb7d623fff0c93120928f685218a77f", "count": 96, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 15, "cache_n": 0, "predicted_n": 96, "prompt_ms": 254.12002700000002, "predicted_ms": 6213.151389, "prompt_per_second": 59.027224957755884, "predicted_per_second": 15.45109622951761}},
+            "Code": {"hash": "f4cdf16938906177c5b0da0434b072ae86e3fd5447e2d44d3b1e9c01601453a4", "count": 96, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 37, "cache_n": 0, "predicted_n": 96, "prompt_ms": 271.660264, "predicted_ms": 4952.030099, "prompt_per_second": 136.19952898227325, "predicted_per_second": 19.385988792633952}},
+            "Edit": {"hash": "3792d3b22e88dae363f72b6e2bbc3b1fa7bbb574853c4be01fcdd3d3130e2e17", "count": 96, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 46, "cache_n": 0, "predicted_n": 96, "prompt_ms": 292.630746, "predicted_ms": 5223.082174, "prompt_per_second": 157.19469204374036, "predicted_per_second": 18.379952066976614}},
+            "Warm Edit": {"hash": "aef96fe1e684e949258c011034b7c45a57dce771dd0cc4da0f030e3a69c333b0", "count": 96, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 7, "cache_n": 46, "predicted_n": 96, "prompt_ms": 79.759331, "predicted_ms": 4386.799904, "prompt_per_second": 87.7640260046815, "predicted_per_second": 21.8838337970384}},
+            "Sampled": {"hash": "eae84a70a8f85aa62f0ccbad264452b7936c9e5b76c854f51968c5fda000deb7", "count": 96, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 14, "cache_n": 0, "predicted_n": 96, "prompt_ms": 142.479942, "predicted_ms": 5588.419563, "prompt_per_second": 98.25944482767967, "predicted_per_second": 17.178380921074734}},
+            "Control": {"hash": "6005577978492712bbde18eecc21ba7a60752c2d5eaf22162553be993ddbf658", "count": 96, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 14, "cache_n": 0, "predicted_n": 96, "prompt_ms": 428.573274, "predicted_ms": 5666.924188999999, "prompt_per_second": 32.666526004605686, "predicted_per_second": 16.940406611816773}}
+          },
+          "idle_ticks": 0,
+          "peak_kib": 21256968,
+          "swap_peak": 0,
+          "min_experts": 256,
+          "idle_cpu_pct": 0.0,
+          "dense_linears": 331,
+          "hot_slots": "11/layer",
+          "binary": "server",
+          "tree_width": null,
+          "depth": 0,
+          "priced": false
+        },
+        {
+          "run": "xA5",
+          "rows": {
+            "4K": {"hash": "b86b1ea11b28136fe5224b9d1e3017b7efb68d4fae0b90c4940e0c0f89b3907a", "count": 1, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 4096, "cache_n": 0, "predicted_n": 1, "prompt_ms": 20113.028857, "predicted_ms": 0.075627, "prompt_per_second": 203.64908881311808, "predicted_per_second": 13222.790802226718}},
+            "Prose": {"hash": "6e93dc616f780032fba65382cf789e51bcb7d623fff0c93120928f685218a77f", "count": 96, "widths": {"1": 8, "2": 27, "4": 5, "5": 3, "3": 3}, "steps": 46, "committed": 96, "draft_ns": 201326412, "verify_ns": 3726456306, "accepted": 50, "timing": {"prompt_n": 15, "cache_n": 0, "predicted_n": 96, "prompt_ms": 132.371955, "predicted_ms": 3959.5292999999997, "prompt_per_second": 113.31705420532619, "predicted_per_second": 24.245306127675327}},
+            "Code": {"hash": "f4cdf16938906177c5b0da0434b072ae86e3fd5447e2d44d3b1e9c01601453a4", "count": 96, "widths": {"4": 20, "2": 12, "1": 4}, "steps": 36, "committed": 95, "draft_ns": 149087911, "verify_ns": 2342372793, "accepted": 59, "timing": {"prompt_n": 37, "cache_n": 0, "predicted_n": 96, "prompt_ms": 347.782503, "predicted_ms": 2520.470675, "prompt_per_second": 106.3883308701128, "predicted_per_second": 38.08812415562026}},
+            "Edit": {"hash": "3792d3b22e88dae363f72b6e2bbc3b1fa7bbb574853c4be01fcdd3d3130e2e17", "count": 96, "widths": {"3": 2, "2": 25, "5": 9, "4": 1, "1": 4}, "steps": 41, "committed": 98, "draft_ns": 94084830, "verify_ns": 2968273417, "accepted": 57, "timing": {"prompt_n": 46, "cache_n": 0, "predicted_n": 96, "prompt_ms": 372.674322, "predicted_ms": 3108.3872119999996, "prompt_per_second": 123.43216928157447, "predicted_per_second": 30.884183163986073}},
+            "Warm Edit": {"hash": "aef96fe1e684e949258c011034b7c45a57dce771dd0cc4da0f030e3a69c333b0", "count": 96, "widths": {"3": 1, "2": 47, "1": 1}, "steps": 49, "committed": 95, "draft_ns": 89152715, "verify_ns": 2666364009, "accepted": 46, "timing": {"prompt_n": 7, "cache_n": 46, "predicted_n": 96, "prompt_ms": 520.727297, "predicted_ms": 2783.289537, "prompt_per_second": 13.44273680355958, "predicted_per_second": 34.49156069600818}},
+            "Sampled": {"hash": "eae84a70a8f85aa62f0ccbad264452b7936c9e5b76c854f51968c5fda000deb7", "count": 96, "widths": {"1": 14, "2": 30, "4": 7, "5": 2, "3": 6}, "steps": 59, "committed": 95, "draft_ns": 183495657, "verify_ns": 3541771358, "accepted": 36, "timing": {"prompt_n": 14, "cache_n": 0, "predicted_n": 96, "prompt_ms": 209.1048, "predicted_ms": 3769.277918, "prompt_per_second": 66.95207379266282, "predicted_per_second": 25.46906916615428}},
+            "Control": {"hash": "6005577978492712bbde18eecc21ba7a60752c2d5eaf22162553be993ddbf658", "count": 96, "widths": {"2": 13, "3": 15, "5": 3, "4": 9, "1": 12}, "steps": 52, "committed": 95, "draft_ns": 114789235, "verify_ns": 2868510350, "accepted": 43, "timing": {"prompt_n": 14, "cache_n": 0, "predicted_n": 96, "prompt_ms": 134.178054, "predicted_ms": 3019.953118, "prompt_per_second": 104.33897036545187, "predicted_per_second": 31.788572950952677}}
+          },
+          "idle_ticks": 0,
+          "peak_kib": 22190900,
+          "swap_peak": 0,
+          "min_experts": 256,
+          "idle_cpu_pct": 0.0,
+          "dense_linears": 336,
+          "hot_slots": "10/layer",
+          "binary": "final",
+          "tree_width": null,
+          "depth": 3,
+          "priced": false
+        },
+        {
+          "run": "xB5",
+          "rows": {
+            "4K": {"hash": "b86b1ea11b28136fe5224b9d1e3017b7efb68d4fae0b90c4940e0c0f89b3907a", "count": 1, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 4096, "cache_n": 0, "predicted_n": 1, "prompt_ms": 21330.463636, "predicted_ms": 0.102867, "prompt_per_second": 192.0258307506767, "predicted_per_second": 9721.290598539863}},
+            "Prose": {"hash": "6e93dc616f780032fba65382cf789e51bcb7d623fff0c93120928f685218a77f", "count": 96, "widths": {"6": 28}, "steps": 28, "committed": 98, "draft_ns": 237010698, "verify_ns": 1998996916, "accepted": 70, "timing": {"prompt_n": 15, "cache_n": 0, "predicted_n": 96, "prompt_ms": 143.18586299999998, "predicted_ms": 2267.7788180000002, "prompt_per_second": 104.75894537158324, "predicted_per_second": 42.33217068526301}},
+            "Code": {"hash": "f4cdf16938906177c5b0da0434b072ae86e3fd5447e2d44d3b1e9c01601453a4", "count": 96, "widths": {"7": 1, "6": 25, "10": 1}, "steps": 27, "committed": 95, "draft_ns": 238204720, "verify_ns": 3160320534, "accepted": 68, "timing": {"prompt_n": 37, "cache_n": 0, "predicted_n": 96, "prompt_ms": 285.851137, "predicted_ms": 3429.229041, "prompt_per_second": 129.4380018505926, "predicted_per_second": 27.994630528384118}},
+            "Edit": {"hash": "3792d3b22e88dae363f72b6e2bbc3b1fa7bbb574853c4be01fcdd3d3130e2e17", "count": 96, "widths": {"6": 24}, "steps": 24, "committed": 100, "draft_ns": 138104052, "verify_ns": 1765281788, "accepted": 76, "timing": {"prompt_n": 46, "cache_n": 0, "predicted_n": 96, "prompt_ms": 306.652982, "predicted_ms": 1929.741066, "prompt_per_second": 150.0066938856639, "predicted_per_second": 49.74760691546582}},
+            "Warm Edit": {"hash": "aef96fe1e684e949258c011034b7c45a57dce771dd0cc4da0f030e3a69c333b0", "count": 96, "widths": {"6": 21}, "steps": 21, "committed": 99, "draft_ns": 203733930, "verify_ns": 1648481130, "accepted": 78, "timing": {"prompt_n": 7, "cache_n": 46, "predicted_n": 96, "prompt_ms": 124.169392, "predicted_ms": 1872.857953, "prompt_per_second": 56.374601560423194, "predicted_per_second": 51.25855906275451}},
+            "Sampled": {"hash": "eae84a70a8f85aa62f0ccbad264452b7936c9e5b76c854f51968c5fda000deb7", "count": 96, "widths": {"6": 48}, "steps": 48, "committed": 95, "draft_ns": 646848186, "verify_ns": 5228674753, "accepted": 47, "timing": {"prompt_n": 14, "cache_n": 0, "predicted_n": 96, "prompt_ms": 542.20669, "predicted_ms": 5925.079014, "prompt_per_second": 25.820411769541245, "predicted_per_second": 16.202315576411316}},
+            "Control": {"hash": "6005577978492712bbde18eecc21ba7a60752c2d5eaf22162553be993ddbf658", "count": 96, "widths": {"6": 40}, "steps": 40, "committed": 95, "draft_ns": 289406774, "verify_ns": 3471397673, "accepted": 55, "timing": {"prompt_n": 14, "cache_n": 0, "predicted_n": 96, "prompt_ms": 169.75919100000002, "predicted_ms": 3805.2650200000003, "prompt_per_second": 82.46976153414869, "predicted_per_second": 25.228203422215252}}
+          },
+          "idle_ticks": 0,
+          "peak_kib": 22264648,
+          "swap_peak": 0,
+          "min_experts": 256,
+          "idle_cpu_pct": 0.0,
+          "dense_linears": 336,
+          "hot_slots": "9/layer",
+          "binary": "final",
+          "tree_width": 10,
+          "depth": 5,
+          "priced": false
+        },
+        {
+          "run": "xT5",
+          "rows": {
+            "4K": {"hash": "b86b1ea11b28136fe5224b9d1e3017b7efb68d4fae0b90c4940e0c0f89b3907a", "count": 1, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 4096, "cache_n": 0, "predicted_n": 1, "prompt_ms": 23427.369347, "predicted_ms": 0.071407, "prompt_per_second": 174.8382389559464, "predicted_per_second": 14004.229277241728}},
+            "Prose": {"hash": "6e93dc616f780032fba65382cf789e51bcb7d623fff0c93120928f685218a77f", "count": 96, "widths": {"2": 54}, "steps": 54, "committed": 96, "draft_ns": 368226896, "verify_ns": 4170422659, "accepted": 42, "timing": {"prompt_n": 15, "cache_n": 0, "predicted_n": 96, "prompt_ms": 234.50012, "predicted_ms": 4577.772634000001, "prompt_per_second": 63.96585212834859, "predicted_per_second": 20.97089735016315}},
+            "Code": {"hash": "f4cdf16938906177c5b0da0434b072ae86e3fd5447e2d44d3b1e9c01601453a4", "count": 96, "widths": {"7": 1, "4": 21, "6": 8}, "steps": 30, "committed": 95, "draft_ns": 170228299, "verify_ns": 2228737949, "accepted": 65, "timing": {"prompt_n": 37, "cache_n": 0, "predicted_n": 96, "prompt_ms": 477.594368, "predicted_ms": 2431.449947, "prompt_per_second": 77.47160033511953, "predicted_per_second": 39.48261411609474}},
+            "Edit": {"hash": "3792d3b22e88dae363f72b6e2bbc3b1fa7bbb574853c4be01fcdd3d3130e2e17", "count": 96, "widths": {"6": 16, "2": 10}, "steps": 26, "committed": 99, "draft_ns": 199198752, "verify_ns": 2803594872, "accepted": 73, "timing": {"prompt_n": 46, "cache_n": 0, "predicted_n": 96, "prompt_ms": 1040.509029, "predicted_ms": 3029.308369, "prompt_per_second": 44.209131029078264, "predicted_per_second": 31.69040200146095}},
+            "Warm Edit": {"hash": "aef96fe1e684e949258c011034b7c45a57dce771dd0cc4da0f030e3a69c333b0", "count": 96, "widths": {"6": 19, "2": 1, "10": 1}, "steps": 21, "committed": 99, "draft_ns": 131637201, "verify_ns": 1756763947, "accepted": 78, "timing": {"prompt_n": 7, "cache_n": 46, "predicted_n": 96, "prompt_ms": 146.682236, "predicted_ms": 1907.6572889999998, "prompt_per_second": 47.72220679810199, "predicted_per_second": 50.323504412222555}},
+            "Sampled": {"hash": "eae84a70a8f85aa62f0ccbad264452b7936c9e5b76c854f51968c5fda000deb7", "count": 96, "widths": {"3": 53, "2": 2, "4": 1}, "steps": 56, "committed": 95, "draft_ns": 410023452, "verify_ns": 4427342891, "accepted": 39, "timing": {"prompt_n": 14, "cache_n": 0, "predicted_n": 96, "prompt_ms": 143.467234, "predicted_ms": 4899.232642, "prompt_per_second": 97.58325723349486, "predicted_per_second": 19.594905368855926}},
+            "Control": {"hash": "6005577978492712bbde18eecc21ba7a60752c2d5eaf22162553be993ddbf658", "count": 96, "widths": {"3": 13, "2": 11, "8": 6, "4": 10, "6": 7, "10": 1}, "steps": 48, "committed": 95, "draft_ns": 365133812, "verify_ns": 4321954982, "accepted": 47, "timing": {"prompt_n": 14, "cache_n": 0, "predicted_n": 96, "prompt_ms": 117.339938, "predicted_ms": 4737.341108, "prompt_per_second": 119.311465802888, "predicted_per_second": 20.264531899103435}}
+          },
+          "idle_ticks": 0,
+          "peak_kib": 22196548,
+          "swap_peak": 0,
+          "min_experts": 256,
+          "idle_cpu_pct": 0.0,
+          "dense_linears": 336,
+          "hot_slots": "10/layer",
+          "binary": "final",
+          "tree_width": 10,
+          "depth": 5,
+          "priced": true
+        }
+      ],
+      "parity": {
+        "A": {
+          "greedy": [18, 18],
+          "sampled": [3, 3]
+        },
+        "B": {
+          "greedy": [18, 18],
+          "sampled": [3, 3]
+        },
+        "T": {
+          "greedy": [18, 18],
+          "sampled": [3, 3]
+        }
+      }
+    },
+    "u": {
+      "summary": {
+        "A": {
+          "4K": {
+            "median_tps": 165.67,
+            "steps": 0,
+            "committed": 0,
+            "accepted_per_step": null,
+            "committed_per_step": null,
+            "draft_ms_per_step": null,
+            "verify_ms_per_step": null,
+            "widths": {}
+          },
+          "Prose": {
+            "median_tps": 37.69,
+            "steps": 126,
+            "committed": 287,
+            "accepted_per_step": 1.278,
+            "committed_per_step": 2.278,
+            "draft_ms_per_step": 3.116,
+            "verify_ms_per_step": 64.481,
+            "widths": {"1": 23, "2": 50, "3": 19, "5": 5, "4": 29}
+          },
+          "Code": {
+            "median_tps": 31.14,
+            "steps": 117,
+            "committed": 285,
+            "accepted_per_step": 1.436,
+            "committed_per_step": 2.436,
+            "draft_ms_per_step": 3.019,
+            "verify_ms_per_step": 78.571,
+            "widths": {"4": 49, "2": 54, "5": 2, "1": 10, "3": 2}
+          },
+          "Edit": {
+            "median_tps": 66.32,
+            "steps": 69,
+            "committed": 323,
+            "accepted_per_step": 3.681,
+            "committed_per_step": 4.681,
+            "draft_ms_per_step": 3.081,
+            "verify_ms_per_step": 74.785,
+            "widths": {"3": 19, "2": 14, "4": 16, "7": 4, "6": 1, "5": 6, "25": 3, "1": 2, "11": 3, "12": 1}
+          },
+          "Warm Edit": {
+            "median_tps": 33.32,
+            "steps": 74,
+            "committed": 293,
+            "accepted_per_step": 2.959,
+            "committed_per_step": 3.959,
+            "draft_ms_per_step": 4.216,
+            "verify_ms_per_step": 101.41,
+            "widths": {"3": 11, "2": 6, "4": 28, "5": 23, "6": 1, "9": 4, "16": 1}
+          },
+          "Sampled": {
+            "median_tps": 22.77,
+            "steps": 173,
+            "committed": 285,
+            "accepted_per_step": 0.647,
+            "committed_per_step": 1.647,
+            "draft_ms_per_step": 3.355,
+            "verify_ms_per_step": 70.503,
+            "widths": {"1": 43, "2": 59, "4": 26, "5": 8, "3": 37}
+          },
+          "Control": {
+            "median_tps": 21.04,
+            "steps": 159,
+            "committed": 286,
+            "accepted_per_step": 0.799,
+            "committed_per_step": 1.799,
+            "draft_ms_per_step": 2.879,
+            "verify_ms_per_step": 74.268,
+            "widths": {"2": 43, "3": 41, "5": 8, "4": 28, "1": 39}
+          }
+        },
+        "B": {
+          "4K": {
+            "median_tps": 159.31,
+            "steps": 0,
+            "committed": 0,
+            "accepted_per_step": null,
+            "committed_per_step": null,
+            "draft_ms_per_step": null,
+            "verify_ms_per_step": null,
+            "widths": {}
+          },
+          "Prose": {
+            "median_tps": 35.13,
+            "steps": 84,
+            "committed": 294,
+            "accepted_per_step": 2.5,
+            "committed_per_step": 3.5,
+            "draft_ms_per_step": 8.52,
+            "verify_ms_per_step": 95.607,
+            "widths": {"6": 84}
+          },
+          "Code": {
+            "median_tps": 39.62,
+            "steps": 85,
+            "committed": 285,
+            "accepted_per_step": 2.353,
+            "committed_per_step": 3.353,
+            "draft_ms_per_step": 7.134,
+            "verify_ms_per_step": 84.594,
+            "widths": {"7": 20, "6": 63, "10": 2}
+          },
+          "Edit": {
+            "median_tps": 62.72,
+            "steps": 51,
+            "committed": 297,
+            "accepted_per_step": 4.824,
+            "committed_per_step": 5.824,
+            "draft_ms_per_step": 8.894,
+            "verify_ms_per_step": 78.618,
+            "widths": {"6": 51}
+          },
+          "Warm Edit": {
+            "median_tps": 64.65,
+            "steps": 58,
+            "committed": 289,
+            "accepted_per_step": 3.983,
+            "committed_per_step": 4.983,
+            "draft_ms_per_step": 9.196,
+            "verify_ms_per_step": 93.553,
+            "widths": {"7": 16, "6": 39, "8": 2, "10": 1}
+          },
+          "Sampled": {
+            "median_tps": 22.9,
+            "steps": 144,
+            "committed": 285,
+            "accepted_per_step": 0.979,
+            "committed_per_step": 1.979,
+            "draft_ms_per_step": 9.179,
+            "verify_ms_per_step": 86.338,
+            "widths": {"6": 144}
+          },
+          "Control": {
+            "median_tps": 19.94,
+            "steps": 120,
+            "committed": 285,
+            "accepted_per_step": 1.375,
+            "committed_per_step": 2.375,
+            "draft_ms_per_step": 9.85,
+            "verify_ms_per_step": 99.983,
+            "widths": {"6": 120}
+          }
+        },
+        "T": {
+          "4K": {
+            "median_tps": 164.93,
+            "steps": 0,
+            "committed": 0,
+            "accepted_per_step": null,
+            "committed_per_step": null,
+            "draft_ms_per_step": null,
+            "verify_ms_per_step": null,
+            "widths": {}
+          },
+          "Prose": {
+            "median_tps": 28.22,
+            "steps": 162,
+            "committed": 288,
+            "accepted_per_step": 0.778,
+            "committed_per_step": 1.778,
+            "draft_ms_per_step": 5.421,
+            "verify_ms_per_step": 57.818,
+            "widths": {"2": 162}
+          },
+          "Code": {
+            "median_tps": 36.54,
+            "steps": 89,
+            "committed": 285,
+            "accepted_per_step": 2.202,
+            "committed_per_step": 3.202,
+            "draft_ms_per_step": 9.754,
+            "verify_ms_per_step": 83.759,
+            "widths": {"7": 24, "4": 18, "6": 42, "5": 1, "3": 3, "2": 1}
+          },
+          "Edit": {
+            "median_tps": 85.5,
+            "steps": 42,
+            "committed": 306,
+            "accepted_per_step": 6.286,
+            "committed_per_step": 7.286,
+            "draft_ms_per_step": 4.056,
+            "verify_ms_per_step": 73.39,
+            "widths": {"6": 27, "4": 2, "8": 1, "10": 3, "16": 2, "2": 1, "12": 4, "15": 1, "9": 1}
+          },
+          "Warm Edit": {
+            "median_tps": 60.94,
+            "steps": 56,
+            "committed": 294,
+            "accepted_per_step": 4.25,
+            "committed_per_step": 5.25,
+            "draft_ms_per_step": 4.792,
+            "verify_ms_per_step": 79.483,
+            "widths": {"7": 7, "6": 31, "8": 13, "16": 1, "15": 1, "14": 1, "2": 1, "5": 1}
+          },
+          "Sampled": {
+            "median_tps": 23.08,
+            "steps": 141,
+            "committed": 285,
+            "accepted_per_step": 1.021,
+            "committed_per_step": 2.021,
+            "draft_ms_per_step": 6.975,
+            "verify_ms_per_step": 82.509,
+            "widths": {"3": 13, "2": 10, "4": 15, "10": 5, "5": 36, "8": 4, "6": 52, "7": 6}
+          },
+          "Control": {
+            "median_tps": 26.81,
+            "steps": 133,
+            "committed": 292,
+            "accepted_per_step": 1.195,
+            "committed_per_step": 2.195,
+            "draft_ms_per_step": 6.322,
+            "verify_ms_per_step": 75.54,
+            "widths": {"3": 40, "2": 16, "8": 7, "4": 19, "6": 38, "5": 2, "10": 10, "7": 1}
+          }
+        }
+      },
+      "runs": [
+        {
+          "run": "uA2",
+          "rows": {
+            "4K": {"hash": "49671524cfdac0ec311ce137e562249d1fdf06cecc436a786fc6c6f9603d9248", "count": 1, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 4096, "cache_n": 0, "predicted_n": 1, "prompt_ms": 24724.181556, "predicted_ms": 0.103439, "prompt_per_second": 165.66776905122643, "predicted_per_second": 9667.533522172487}},
+            "Prose": {"hash": "6e93dc616f780032fba65382cf789e51bcb7d623fff0c93120928f685218a77f", "count": 96, "widths": {"1": 10, "2": 40, "3": 2, "5": 1, "4": 1}, "steps": 54, "committed": 96, "draft_ns": 151349394, "verify_ns": 3587983940, "accepted": 42, "timing": {"prompt_n": 15, "cache_n": 0, "predicted_n": 96, "prompt_ms": 405.101239, "predicted_ms": 3776.090792, "prompt_per_second": 37.027781097455495, "predicted_per_second": 25.42311752762538}},
+            "Code": {"hash": "94774085ff092d5736409b64fcd064d65ba6047c731c08a0aa2264d23d9f9924", "count": 96, "widths": {"4": 24, "2": 4, "5": 1, "1": 4, "3": 1}, "steps": 34, "committed": 95, "draft_ns": 103404859, "verify_ns": 2409952107, "accepted": 61, "timing": {"prompt_n": 37, "cache_n": 0, "predicted_n": 96, "prompt_ms": 231.749295, "predicted_ms": 2541.481832, "prompt_per_second": 159.65528611424685, "predicted_per_second": 37.77323874255419}},
+            "Edit": {"hash": "337f31261a1848f7d5a34fb710a85dedce6fb1f7aee0ba3d4266ae4c3c6aee82", "count": 96, "widths": {"3": 2, "2": 1, "4": 4, "7": 4, "6": 1, "5": 3, "25": 2}, "steps": 17, "committed": 117, "draft_ns": 29307638, "verify_ns": 1196035810, "accepted": 100, "timing": {"prompt_n": 46, "cache_n": 0, "predicted_n": 96, "prompt_ms": 250.647797, "predicted_ms": 1254.929629, "prompt_per_second": 183.52445363802659, "predicted_per_second": 76.4983133568201}},
+            "Warm Edit": {"hash": "81b9a1c9eda89e31fd75b52e2a4faf89bc9888c51e56d9eb713df85fee8a0686", "count": 96, "widths": {"3": 8, "2": 2, "4": 7, "5": 10}, "steps": 27, "committed": 97, "draft_ns": 150856046, "verify_ns": 3234645904, "accepted": 70, "timing": {"prompt_n": 7, "cache_n": 46, "predicted_n": 96, "prompt_ms": 92.791093, "predicted_ms": 3406.2137030000004, "prompt_per_second": 75.43827509392523, "predicted_per_second": 28.183786564961743}},
+            "Sampled": {"hash": "eae84a70a8f85aa62f0ccbad264452b7936c9e5b76c854f51968c5fda000deb7", "count": 96, "widths": {"1": 14, "2": 16, "4": 14, "5": 3, "3": 9}, "steps": 56, "committed": 95, "draft_ns": 176907242, "verify_ns": 4654978562, "accepted": 39, "timing": {"prompt_n": 14, "cache_n": 0, "predicted_n": 96, "prompt_ms": 157.813211, "predicted_ms": 4874.362812, "prompt_per_second": 88.71247160670218, "predicted_per_second": 19.694881916393545}},
+            "Control": {"hash": "6005577978492712bbde18eecc21ba7a60752c2d5eaf22162553be993ddbf658", "count": 96, "widths": {"2": 13, "3": 14, "5": 3, "4": 10, "1": 12}, "steps": 52, "committed": 95, "draft_ns": 140863219, "verify_ns": 2929390056, "accepted": 43, "timing": {"prompt_n": 14, "cache_n": 0, "predicted_n": 96, "prompt_ms": 373.54006899999996, "predicted_ms": 3115.219427, "prompt_per_second": 37.47924563348518, "predicted_per_second": 30.81644880869575}}
+          },
+          "idle_ticks": 0,
+          "peak_kib": 20498596,
+          "swap_peak": 0,
+          "min_experts": 256,
+          "idle_cpu_pct": 0.0,
+          "dense_linears": 16,
+          "hot_slots": "33/layer",
+          "binary": "reduced",
+          "tree_width": null,
+          "depth": 3,
+          "priced": false
+        },
+        {
+          "run": "uB2",
+          "rows": {
+            "4K": {"hash": "49671524cfdac0ec311ce137e562249d1fdf06cecc436a786fc6c6f9603d9248", "count": 1, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 4096, "cache_n": 0, "predicted_n": 1, "prompt_ms": 28610.448194, "predicted_ms": 0.082605, "prompt_per_second": 143.16448215791974, "predicted_per_second": 12105.80473336965}},
+            "Prose": {"hash": "6e93dc616f780032fba65382cf789e51bcb7d623fff0c93120928f685218a77f", "count": 96, "widths": {"6": 28}, "steps": 28, "committed": 98, "draft_ns": 199820662, "verify_ns": 2041849106, "accepted": 70, "timing": {"prompt_n": 15, "cache_n": 0, "predicted_n": 96, "prompt_ms": 604.967885, "predicted_ms": 2274.640258, "prompt_per_second": 24.794704598244913, "predicted_per_second": 42.20447592201193}},
+            "Code": {"hash": "94774085ff092d5736409b64fcd064d65ba6047c731c08a0aa2264d23d9f9924", "count": 96, "widths": {"7": 1, "6": 26, "10": 1}, "steps": 28, "committed": 95, "draft_ns": 250521874, "verify_ns": 2816298736, "accepted": 67, "timing": {"prompt_n": 37, "cache_n": 0, "predicted_n": 96, "prompt_ms": 520.197622, "predicted_ms": 3102.903011, "prompt_per_second": 71.12681495495187, "predicted_per_second": 30.93876916541495}},
+            "Edit": {"hash": "337f31261a1848f7d5a34fb710a85dedce6fb1f7aee0ba3d4266ae4c3c6aee82", "count": 96, "widths": {"6": 17}, "steps": 17, "committed": 99, "draft_ns": 106118109, "verify_ns": 1094125083, "accepted": 82, "timing": {"prompt_n": 46, "cache_n": 0, "predicted_n": 96, "prompt_ms": 275.53794700000003, "predicted_ms": 1217.287973, "prompt_per_second": 166.94615206666978, "predicted_per_second": 78.86383676609282}},
+            "Warm Edit": {"hash": "81b9a1c9eda89e31fd75b52e2a4faf89bc9888c51e56d9eb713df85fee8a0686", "count": 96, "widths": {"7": 2, "6": 16, "8": 1}, "steps": 19, "committed": 96, "draft_ns": 108902363, "verify_ns": 1312882361, "accepted": 77, "timing": {"prompt_n": 7, "cache_n": 46, "predicted_n": 96, "prompt_ms": 353.936359, "predicted_ms": 1442.364753, "prompt_per_second": 19.77756684782984, "predicted_per_second": 66.557366852128}},
+            "Sampled": {"hash": "eae84a70a8f85aa62f0ccbad264452b7936c9e5b76c854f51968c5fda000deb7", "count": 96, "widths": {"6": 48}, "steps": 48, "committed": 95, "draft_ns": 523110567, "verify_ns": 3547862039, "accepted": 47, "timing": {"prompt_n": 14, "cache_n": 0, "predicted_n": 96, "prompt_ms": 172.741229, "predicted_ms": 4113.4237760000005, "prompt_per_second": 81.04608309808887, "predicted_per_second": 23.3382226650503}},
+            "Control": {"hash": "6005577978492712bbde18eecc21ba7a60752c2d5eaf22162553be993ddbf658", "count": 96, "widths": {"6": 40}, "steps": 40, "committed": 95, "draft_ns": 411926195, "verify_ns": 4529972634, "accepted": 55, "timing": {"prompt_n": 14, "cache_n": 0, "predicted_n": 96, "prompt_ms": 183.77698, "predicted_ms": 4987.136384, "prompt_per_second": 76.17929079039169, "predicted_per_second": 19.249523696202168}}
+          },
+          "idle_ticks": 0,
+          "peak_kib": 20510676,
+          "swap_peak": 0,
+          "min_experts": 256,
+          "idle_cpu_pct": 0.0,
+          "dense_linears": 16,
+          "hot_slots": "33/layer",
+          "binary": "reduced",
+          "tree_width": 10,
+          "depth": 5,
+          "priced": false
+        },
+        {
+          "run": "uT1",
+          "rows": {
+            "4K": {"hash": "49671524cfdac0ec311ce137e562249d1fdf06cecc436a786fc6c6f9603d9248", "count": 1, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 4096, "cache_n": 0, "predicted_n": 1, "prompt_ms": 24834.069975, "predicted_ms": 0.072084, "prompt_per_second": 164.93470478755066, "predicted_per_second": 13872.704067476834}},
+            "Prose": {"hash": "6e93dc616f780032fba65382cf789e51bcb7d623fff0c93120928f685218a77f", "count": 96, "widths": {"2": 54}, "steps": 54, "committed": 96, "draft_ns": 323439152, "verify_ns": 2974458423, "accepted": 42, "timing": {"prompt_n": 15, "cache_n": 0, "predicted_n": 96, "prompt_ms": 159.051627, "predicted_ms": 3336.317078, "prompt_per_second": 94.3090006869279, "predicted_per_second": 28.774243501324666}},
+            "Code": {"hash": "94774085ff092d5736409b64fcd064d65ba6047c731c08a0aa2264d23d9f9924", "count": 96, "widths": {"7": 1, "4": 1, "6": 26, "5": 1}, "steps": 29, "committed": 95, "draft_ns": 245038766, "verify_ns": 2239385504, "accepted": 66, "timing": {"prompt_n": 37, "cache_n": 0, "predicted_n": 96, "prompt_ms": 221.423386, "predicted_ms": 2519.6945180000002, "prompt_per_second": 167.10068736822586, "predicted_per_second": 38.09985667476854}},
+            "Edit": {"hash": "337f31261a1848f7d5a34fb710a85dedce6fb1f7aee0ba3d4266ae4c3c6aee82", "count": 96, "widths": {"6": 9, "4": 1, "8": 1, "10": 2, "16": 1}, "steps": 14, "committed": 99, "draft_ns": 56147314, "verify_ns": 985808183, "accepted": 85, "timing": {"prompt_n": 46, "cache_n": 0, "predicted_n": 96, "prompt_ms": 326.52308600000003, "predicted_ms": 1071.794904, "prompt_per_second": 140.87824712032764, "predicted_per_second": 89.56937529906374}},
+            "Warm Edit": {"hash": "81b9a1c9eda89e31fd75b52e2a4faf89bc9888c51e56d9eb713df85fee8a0686", "count": 96, "widths": {"7": 3, "6": 7, "8": 5, "16": 1, "15": 1}, "steps": 17, "committed": 95, "draft_ns": 82644909, "verify_ns": 1361131153, "accepted": 78, "timing": {"prompt_n": 7, "cache_n": 46, "predicted_n": 96, "prompt_ms": 98.88114, "predicted_ms": 1470.2244389999998, "prompt_per_second": 70.79206408825789, "predicted_per_second": 65.29615305898204}},
+            "Sampled": {"hash": "eae84a70a8f85aa62f0ccbad264452b7936c9e5b76c854f51968c5fda000deb7", "count": 96, "widths": {"3": 5, "2": 6, "4": 11, "10": 4, "5": 17, "8": 2, "6": 2}, "steps": 47, "committed": 95, "draft_ns": 317845425, "verify_ns": 3797881963, "accepted": 48, "timing": {"prompt_n": 14, "cache_n": 0, "predicted_n": 96, "prompt_ms": 352.84401199999996, "predicted_ms": 4159.9533710000005, "prompt_per_second": 39.67758988070911, "predicted_per_second": 23.077181746612414}},
+            "Control": {"hash": "6005577978492712bbde18eecc21ba7a60752c2d5eaf22162553be993ddbf658", "count": 96, "widths": {"3": 21, "2": 7, "8": 1, "4": 17, "6": 1}, "steps": 47, "committed": 98, "draft_ns": 311479782, "verify_ns": 3717052975, "accepted": 51, "timing": {"prompt_n": 14, "cache_n": 0, "predicted_n": 96, "prompt_ms": 118.82308699999999, "predicted_ms": 4076.5147180000004, "prompt_per_second": 117.82222086184312, "predicted_per_second": 23.54952861475232}}
+          },
+          "idle_ticks": 0,
+          "peak_kib": 20510196,
+          "swap_peak": 0,
+          "min_experts": 256,
+          "idle_cpu_pct": 0.0,
+          "dense_linears": 16,
+          "hot_slots": "33/layer",
+          "binary": "reduced",
+          "tree_width": 10,
+          "depth": 5,
+          "priced": true
+        },
+        {
+          "run": "uT2",
+          "rows": {
+            "4K": {"hash": "49671524cfdac0ec311ce137e562249d1fdf06cecc436a786fc6c6f9603d9248", "count": 1, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 4096, "cache_n": 0, "predicted_n": 1, "prompt_ms": 25928.729956000003, "predicted_ms": 0.077189, "prompt_per_second": 157.9714859520981, "predicted_per_second": 12955.213825804196}},
+            "Prose": {"hash": "6e93dc616f780032fba65382cf789e51bcb7d623fff0c93120928f685218a77f", "count": 96, "widths": {"2": 54}, "steps": 54, "committed": 96, "draft_ns": 287959230, "verify_ns": 3293945820, "accepted": 42, "timing": {"prompt_n": 15, "cache_n": 0, "predicted_n": 96, "prompt_ms": 165.340484, "predicted_ms": 3622.8330739999997, "prompt_per_second": 90.72188273018482, "predicted_per_second": 26.498598759342123}},
+            "Code": {"hash": "94774085ff092d5736409b64fcd064d65ba6047c731c08a0aa2264d23d9f9924", "count": 96, "widths": {"7": 12, "4": 4, "6": 10, "3": 3}, "steps": 29, "committed": 95, "draft_ns": 298212837, "verify_ns": 2298280264, "accepted": 66, "timing": {"prompt_n": 37, "cache_n": 0, "predicted_n": 96, "prompt_ms": 223.184634, "predicted_ms": 2627.555327, "prompt_per_second": 165.78202243080946, "predicted_per_second": 36.53586244732193}},
+            "Edit": {"hash": "337f31261a1848f7d5a34fb710a85dedce6fb1f7aee0ba3d4266ae4c3c6aee82", "count": 96, "widths": {"6": 8, "2": 1, "10": 1, "12": 1, "15": 1, "16": 1}, "steps": 13, "committed": 101, "draft_ns": 51830904, "verify_ns": 1040173701, "accepted": 88, "timing": {"prompt_n": 46, "cache_n": 0, "predicted_n": 96, "prompt_ms": 253.26054799999997, "predicted_ms": 1122.805894, "prompt_per_second": 181.6311319045239, "predicted_per_second": 85.50008555619499}},
+            "Warm Edit": {"hash": "81b9a1c9eda89e31fd75b52e2a4faf89bc9888c51e56d9eb713df85fee8a0686", "count": 96, "widths": {"7": 2, "6": 6, "8": 8, "14": 1, "2": 1, "5": 1}, "steps": 19, "committed": 102, "draft_ns": 79413981, "verify_ns": 1465190841, "accepted": 83, "timing": {"prompt_n": 7, "cache_n": 46, "predicted_n": 96, "prompt_ms": 99.459833, "predicted_ms": 1575.3798610000001, "prompt_per_second": 70.38017045534352, "predicted_per_second": 60.93768390505025}},
+            "Sampled": {"hash": "eae84a70a8f85aa62f0ccbad264452b7936c9e5b76c854f51968c5fda000deb7", "count": 96, "widths": {"3": 4, "2": 1, "4": 2, "10": 1, "5": 1, "8": 1, "6": 37}, "steps": 47, "committed": 95, "draft_ns": 275153143, "verify_ns": 3547080108, "accepted": 48, "timing": {"prompt_n": 14, "cache_n": 0, "predicted_n": 96, "prompt_ms": 146.579382, "predicted_ms": 3863.743257, "prompt_per_second": 95.51138645133597, "predicted_per_second": 24.846371410956305}},
+            "Control": {"hash": "6005577978492712bbde18eecc21ba7a60752c2d5eaf22162553be993ddbf658", "count": 96, "widths": {"3": 13, "2": 4, "8": 1, "4": 1, "6": 12, "5": 1, "10": 10}, "steps": 42, "committed": 99, "draft_ns": 260975006, "verify_ns": 3270874180, "accepted": 57, "timing": {"prompt_n": 14, "cache_n": 0, "predicted_n": 96, "prompt_ms": 131.940255, "predicted_ms": 3580.691096, "prompt_per_second": 106.10863227450939, "predicted_per_second": 26.810466869717374}}
+          },
+          "idle_ticks": 0,
+          "peak_kib": 20509460,
+          "swap_peak": 0,
+          "min_experts": 256,
+          "idle_cpu_pct": 0.0,
+          "dense_linears": 16,
+          "hot_slots": "33/layer",
+          "binary": "reduced",
+          "tree_width": 10,
+          "depth": 5,
+          "priced": true
+        },
+        {
+          "run": "uB3",
+          "rows": {
+            "4K": {"hash": "49671524cfdac0ec311ce137e562249d1fdf06cecc436a786fc6c6f9603d9248", "count": 1, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 4096, "cache_n": 0, "predicted_n": 1, "prompt_ms": 25710.967987, "predicted_ms": 0.073543, "prompt_per_second": 159.3094434278407, "predicted_per_second": 13597.487184368329}},
+            "Prose": {"hash": "6e93dc616f780032fba65382cf789e51bcb7d623fff0c93120928f685218a77f", "count": 96, "widths": {"6": 28}, "steps": 28, "committed": 98, "draft_ns": 299464226, "verify_ns": 3503832320, "accepted": 70, "timing": {"prompt_n": 15, "cache_n": 0, "predicted_n": 96, "prompt_ms": 149.414195, "predicted_ms": 3840.1132159999997, "prompt_per_second": 100.3920678353218, "predicted_per_second": 24.9992629383977}},
+            "Code": {"hash": "94774085ff092d5736409b64fcd064d65ba6047c731c08a0aa2264d23d9f9924", "count": 96, "widths": {"7": 1, "6": 28}, "steps": 29, "committed": 95, "draft_ns": 185626216, "verify_ns": 2203674183, "accepted": 66, "timing": {"prompt_n": 37, "cache_n": 0, "predicted_n": 96, "prompt_ms": 222.413405, "predicted_ms": 2423.047609, "prompt_per_second": 166.3568794335935, "predicted_per_second": 39.61952693105338}},
+            "Edit": {"hash": "337f31261a1848f7d5a34fb710a85dedce6fb1f7aee0ba3d4266ae4c3c6aee82", "count": 96, "widths": {"6": 17}, "steps": 17, "committed": 99, "draft_ns": 251656077, "verify_ns": 1498000041, "accepted": 82, "timing": {"prompt_n": 46, "cache_n": 0, "predicted_n": 96, "prompt_ms": 252.92963600000002, "predicted_ms": 1765.7338, "prompt_per_second": 181.8687628997339, "predicted_per_second": 54.368331172003394}},
+            "Warm Edit": {"hash": "81b9a1c9eda89e31fd75b52e2a4faf89bc9888c51e56d9eb713df85fee8a0686", "count": 96, "widths": {"7": 12, "6": 7, "10": 1}, "steps": 20, "committed": 97, "draft_ns": 313366985, "verify_ns": 2760887715, "accepted": 77, "timing": {"prompt_n": 7, "cache_n": 46, "predicted_n": 96, "prompt_ms": 112.40653400000001, "predicted_ms": 3094.327428, "prompt_per_second": 62.27395998172135, "predicted_per_second": 31.02451250999285}},
+            "Sampled": {"hash": "eae84a70a8f85aa62f0ccbad264452b7936c9e5b76c854f51968c5fda000deb7", "count": 96, "widths": {"6": 48}, "steps": 48, "committed": 95, "draft_ns": 348889153, "verify_ns": 3802962252, "accepted": 47, "timing": {"prompt_n": 14, "cache_n": 0, "predicted_n": 96, "prompt_ms": 166.046567, "predicted_ms": 4191.713002, "prompt_per_second": 84.31369737382164, "predicted_per_second": 22.902331327119803}},
+            "Control": {"hash": "6005577978492712bbde18eecc21ba7a60752c2d5eaf22162553be993ddbf658", "count": 96, "widths": {"6": 40}, "steps": 40, "committed": 95, "draft_ns": 266614422, "verify_ns": 3201939597, "accepted": 55, "timing": {"prompt_n": 14, "cache_n": 0, "predicted_n": 96, "prompt_ms": 199.76507199999998, "predicted_ms": 3511.101111, "prompt_per_second": 70.08232149812456, "predicted_per_second": 27.34185002512165}}
+          },
+          "idle_ticks": 0,
+          "peak_kib": 20512772,
+          "swap_peak": 0,
+          "min_experts": 256,
+          "idle_cpu_pct": 0.0,
+          "dense_linears": 16,
+          "hot_slots": "33/layer",
+          "binary": "reduced",
+          "tree_width": 10,
+          "depth": 5,
+          "priced": false
+        },
+        {
+          "run": "uA3",
+          "rows": {
+            "4K": {"hash": "49671524cfdac0ec311ce137e562249d1fdf06cecc436a786fc6c6f9603d9248", "count": 1, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 4096, "cache_n": 0, "predicted_n": 1, "prompt_ms": 25367.471939000003, "predicted_ms": 0.085053, "prompt_per_second": 161.46662189474236, "predicted_per_second": 11757.374813351675}},
+            "Prose": {"hash": "6e93dc616f780032fba65382cf789e51bcb7d623fff0c93120928f685218a77f", "count": 96, "widths": {"1": 7, "2": 5, "4": 17, "5": 3, "3": 4}, "steps": 36, "committed": 96, "draft_ns": 103333661, "verify_ns": 2153083282, "accepted": 60, "timing": {"prompt_n": 15, "cache_n": 0, "predicted_n": 96, "prompt_ms": 350.32586799999996, "predicted_ms": 2285.85743, "prompt_per_second": 42.817277769508024, "predicted_per_second": 41.99736988846238}},
+            "Code": {"hash": "94774085ff092d5736409b64fcd064d65ba6047c731c08a0aa2264d23d9f9924", "count": 96, "widths": {"4": 7, "2": 37, "1": 3}, "steps": 47, "committed": 95, "draft_ns": 82310245, "verify_ns": 2968419473, "accepted": 48, "timing": {"prompt_n": 37, "cache_n": 0, "predicted_n": 96, "prompt_ms": 220.219821, "predicted_ms": 3082.6957030000003, "prompt_per_second": 168.013940943127, "predicted_per_second": 31.14157518258298}},
+            "Edit": {"hash": "337f31261a1848f7d5a34fb710a85dedce6fb1f7aee0ba3d4266ae4c3c6aee82", "count": 96, "widths": {"3": 14, "2": 4, "4": 11, "5": 1, "1": 1}, "steps": 31, "committed": 96, "draft_ns": 94438402, "verify_ns": 2635645092, "accepted": 65, "timing": {"prompt_n": 46, "cache_n": 0, "predicted_n": 96, "prompt_ms": 253.81066600000003, "predicted_ms": 2760.917281, "prompt_per_second": 181.23745831863502, "predicted_per_second": 34.77105259931183}},
+            "Warm Edit": {"hash": "81b9a1c9eda89e31fd75b52e2a4faf89bc9888c51e56d9eb713df85fee8a0686", "count": 96, "widths": {"3": 1, "2": 3, "4": 13, "5": 6, "6": 1, "9": 1}, "steps": 25, "committed": 96, "draft_ns": 102836675, "verify_ns": 2753053796, "accepted": 71, "timing": {"prompt_n": 7, "cache_n": 46, "predicted_n": 96, "prompt_ms": 126.489078, "predicted_ms": 2881.043305, "prompt_per_second": 55.340746495124264, "predicted_per_second": 33.32126241677578}},
+            "Sampled": {"hash": "eae84a70a8f85aa62f0ccbad264452b7936c9e5b76c854f51968c5fda000deb7", "count": 96, "widths": {"1": 16, "2": 23, "4": 3, "5": 2, "3": 17}, "steps": 61, "committed": 95, "draft_ns": 201534758, "verify_ns": 3568147935, "accepted": 34, "timing": {"prompt_n": 14, "cache_n": 0, "predicted_n": 96, "prompt_ms": 283.08271099999996, "predicted_ms": 3811.927024, "prompt_per_second": 49.455510548646686, "predicted_per_second": 25.18411275860773}},
+            "Control": {"hash": "6005577978492712bbde18eecc21ba7a60752c2d5eaf22162553be993ddbf658", "count": 96, "widths": {"2": 18, "3": 13, "5": 2, "4": 8, "1": 14}, "steps": 55, "committed": 96, "draft_ns": 151103312, "verify_ns": 4524304420, "accepted": 41, "timing": {"prompt_n": 14, "cache_n": 0, "predicted_n": 96, "prompt_ms": 121.933609, "predicted_ms": 4719.815626, "prompt_per_second": 114.81658022604744, "predicted_per_second": 20.33977756909948}}
+          },
+          "idle_ticks": 0,
+          "peak_kib": 20581328,
+          "swap_peak": 0,
+          "min_experts": 256,
+          "idle_cpu_pct": 0.0,
+          "dense_linears": 16,
+          "hot_slots": "32/layer",
+          "binary": "reduced",
+          "tree_width": null,
+          "depth": 3,
+          "priced": false
+        },
+        {
+          "run": "uA4",
+          "rows": {
+            "4K": {"hash": "49671524cfdac0ec311ce137e562249d1fdf06cecc436a786fc6c6f9603d9248", "count": 1, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 4096, "cache_n": 0, "predicted_n": 1, "prompt_ms": 24567.674466, "predicted_ms": 0.07823000000000001, "prompt_per_second": 166.72314694126166, "predicted_per_second": 12782.819890067747}},
+            "Prose": {"hash": "6e93dc616f780032fba65382cf789e51bcb7d623fff0c93120928f685218a77f", "count": 96, "widths": {"1": 6, "2": 5, "4": 11, "5": 1, "3": 13}, "steps": 36, "committed": 95, "draft_ns": 137988103, "verify_ns": 2383592026, "accepted": 59, "timing": {"prompt_n": 15, "cache_n": 0, "predicted_n": 96, "prompt_ms": 418.18842, "predicted_ms": 2547.064585, "prompt_per_second": 35.86899895506432, "predicted_per_second": 37.690445921692245}},
+            "Code": {"hash": "94774085ff092d5736409b64fcd064d65ba6047c731c08a0aa2264d23d9f9924", "count": 96, "widths": {"4": 18, "2": 13, "5": 1, "1": 3, "3": 1}, "steps": 36, "committed": 95, "draft_ns": 167490104, "verify_ns": 3814395275, "accepted": 59, "timing": {"prompt_n": 37, "cache_n": 0, "predicted_n": 96, "prompt_ms": 241.997806, "predicted_ms": 4010.5667909999997, "prompt_per_second": 152.89394813769508, "predicted_per_second": 23.936766298327434}},
+            "Edit": {"hash": "337f31261a1848f7d5a34fb710a85dedce6fb1f7aee0ba3d4266ae4c3c6aee82", "count": 96, "widths": {"3": 3, "2": 9, "4": 1, "1": 1, "5": 2, "11": 3, "12": 1, "25": 1}, "steps": 21, "committed": 110, "draft_ns": 88853804, "verify_ns": 1328459872, "accepted": 89, "timing": {"prompt_n": 46, "cache_n": 0, "predicted_n": 96, "prompt_ms": 383.695218, "predicted_ms": 1447.529951, "prompt_per_second": 119.88682121130839, "predicted_per_second": 66.31987126323716}},
+            "Warm Edit": {"hash": "81b9a1c9eda89e31fd75b52e2a4faf89bc9888c51e56d9eb713df85fee8a0686", "count": 96, "widths": {"3": 2, "2": 1, "4": 8, "5": 7, "9": 3, "16": 1}, "steps": 22, "committed": 100, "draft_ns": 58281900, "verify_ns": 1516665514, "accepted": 78, "timing": {"prompt_n": 7, "cache_n": 46, "predicted_n": 96, "prompt_ms": 118.87663900000001, "predicted_ms": 1601.610364, "prompt_per_second": 58.88457193006608, "predicted_per_second": 59.93967206870548}},
+            "Sampled": {"hash": "eae84a70a8f85aa62f0ccbad264452b7936c9e5b76c854f51968c5fda000deb7", "count": 96, "widths": {"1": 13, "2": 20, "4": 9, "5": 3, "3": 11}, "steps": 56, "committed": 95, "draft_ns": 201951633, "verify_ns": 3973871646, "accepted": 39, "timing": {"prompt_n": 14, "cache_n": 0, "predicted_n": 96, "prompt_ms": 400.08659800000004, "predicted_ms": 4215.4634590000005, "prompt_per_second": 34.9924243150979, "predicted_per_second": 22.77329668106607}},
+            "Control": {"hash": "6005577978492712bbde18eecc21ba7a60752c2d5eaf22162553be993ddbf658", "count": 96, "widths": {"2": 12, "3": 14, "5": 3, "4": 10, "1": 13}, "steps": 52, "committed": 95, "draft_ns": 165722940, "verify_ns": 4354942025, "accepted": 43, "timing": {"prompt_n": 14, "cache_n": 0, "predicted_n": 96, "prompt_ms": 174.444913, "predicted_ms": 4561.696199, "prompt_per_second": 80.25456150733382, "predicted_per_second": 21.044803470482055}}
+          },
+          "idle_ticks": 0,
+          "peak_kib": 20513064,
+          "swap_peak": 0,
+          "min_experts": 256,
+          "idle_cpu_pct": 0.0,
+          "dense_linears": 16,
+          "hot_slots": "33/layer",
+          "binary": "reduced",
+          "tree_width": null,
+          "depth": 3,
+          "priced": false
+        },
+        {
+          "run": "uB4",
+          "rows": {
+            "4K": {"hash": "49671524cfdac0ec311ce137e562249d1fdf06cecc436a786fc6c6f9603d9248", "count": 1, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 4096, "cache_n": 0, "predicted_n": 1, "prompt_ms": 24082.570861, "predicted_ms": 0.070938, "prompt_per_second": 170.08150930568542, "predicted_per_second": 14096.816938735234}},
+            "Prose": {"hash": "6e93dc616f780032fba65382cf789e51bcb7d623fff0c93120928f685218a77f", "count": 96, "widths": {"6": 28}, "steps": 28, "committed": 98, "draft_ns": 216425055, "verify_ns": 2485312267, "accepted": 70, "timing": {"prompt_n": 15, "cache_n": 0, "predicted_n": 96, "prompt_ms": 519.939103, "predicted_ms": 2732.5646429999997, "prompt_per_second": 28.849532403797678, "predicted_per_second": 35.13183128015757}},
+            "Code": {"hash": "94774085ff092d5736409b64fcd064d65ba6047c731c08a0aa2264d23d9f9924", "count": 96, "widths": {"7": 18, "6": 9, "10": 1}, "steps": 28, "committed": 95, "draft_ns": 170259128, "verify_ns": 2170557513, "accepted": 67, "timing": {"prompt_n": 37, "cache_n": 0, "predicted_n": 96, "prompt_ms": 228.636026, "predicted_ms": 2371.345679, "prompt_per_second": 161.8292648246082, "predicted_per_second": 40.483342791458114}},
+            "Edit": {"hash": "337f31261a1848f7d5a34fb710a85dedce6fb1f7aee0ba3d4266ae4c3c6aee82", "count": 96, "widths": {"6": 17}, "steps": 17, "committed": 99, "draft_ns": 95835647, "verify_ns": 1417388533, "accepted": 82, "timing": {"prompt_n": 46, "cache_n": 0, "predicted_n": 96, "prompt_ms": 253.85047100000003, "predicted_ms": 1530.626037, "prompt_per_second": 181.20903939547938, "predicted_per_second": 62.71943484520772}},
+            "Warm Edit": {"hash": "81b9a1c9eda89e31fd75b52e2a4faf89bc9888c51e56d9eb713df85fee8a0686", "count": 96, "widths": {"7": 2, "6": 16, "8": 1}, "steps": 19, "committed": 96, "draft_ns": 111120244, "verify_ns": 1352312233, "accepted": 77, "timing": {"prompt_n": 7, "cache_n": 46, "predicted_n": 96, "prompt_ms": 98.213797, "predicted_ms": 1484.806047, "prompt_per_second": 71.27308192758295, "predicted_per_second": 64.65490910005703}},
+            "Sampled": {"hash": "eae84a70a8f85aa62f0ccbad264452b7936c9e5b76c854f51968c5fda000deb7", "count": 96, "widths": {"6": 48}, "steps": 48, "committed": 95, "draft_ns": 449804621, "verify_ns": 5081807159, "accepted": 47, "timing": {"prompt_n": 14, "cache_n": 0, "predicted_n": 96, "prompt_ms": 157.811853, "predicted_ms": 5582.518227, "prompt_per_second": 88.7132349938252, "predicted_per_second": 17.1965403598135}},
+            "Control": {"hash": "6005577978492712bbde18eecc21ba7a60752c2d5eaf22162553be993ddbf658", "count": 96, "widths": {"6": 40}, "steps": 40, "committed": 95, "draft_ns": 503502351, "verify_ns": 4266009019, "accepted": 55, "timing": {"prompt_n": 14, "cache_n": 0, "predicted_n": 96, "prompt_ms": 352.520156, "predicted_ms": 4815.616362, "prompt_per_second": 39.71404120222845, "predicted_per_second": 19.935142831878267}}
+          },
+          "idle_ticks": 0,
+          "peak_kib": 20511808,
+          "swap_peak": 0,
+          "min_experts": 256,
+          "idle_cpu_pct": 0.0,
+          "dense_linears": 16,
+          "hot_slots": "33/layer",
+          "binary": "reduced",
+          "tree_width": 10,
+          "depth": 5,
+          "priced": false
+        },
+        {
+          "run": "uT3",
+          "rows": {
+            "4K": {"hash": "49671524cfdac0ec311ce137e562249d1fdf06cecc436a786fc6c6f9603d9248", "count": 1, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 4096, "cache_n": 0, "predicted_n": 1, "prompt_ms": 23493.478494000003, "predicted_ms": 0.07619899999999999, "prompt_per_second": 174.3462553255397, "predicted_per_second": 13123.53180487933}},
+            "Prose": {"hash": "6e93dc616f780032fba65382cf789e51bcb7d623fff0c93120928f685218a77f", "count": 96, "widths": {"2": 54}, "steps": 54, "committed": 96, "draft_ns": 266801018, "verify_ns": 3098135849, "accepted": 42, "timing": {"prompt_n": 15, "cache_n": 0, "predicted_n": 96, "prompt_ms": 137.584539, "predicted_ms": 3402.4231670000004, "prompt_per_second": 109.02387803908694, "predicted_per_second": 28.215185262991714}},
+            "Code": {"hash": "94774085ff092d5736409b64fcd064d65ba6047c731c08a0aa2264d23d9f9924", "count": 96, "widths": {"7": 11, "4": 13, "6": 6, "2": 1}, "steps": 31, "committed": 95, "draft_ns": 324823119, "verify_ns": 2916871494, "accepted": 64, "timing": {"prompt_n": 37, "cache_n": 0, "predicted_n": 96, "prompt_ms": 219.322524, "predicted_ms": 3274.944561, "prompt_per_second": 168.7013231709845, "predicted_per_second": 29.3134733159228}},
+            "Edit": {"hash": "337f31261a1848f7d5a34fb710a85dedce6fb1f7aee0ba3d4266ae4c3c6aee82", "count": 96, "widths": {"6": 10, "4": 1, "9": 1, "12": 3}, "steps": 15, "committed": 106, "draft_ns": 62376524, "verify_ns": 1056404875, "accepted": 91, "timing": {"prompt_n": 46, "cache_n": 0, "predicted_n": 96, "prompt_ms": 337.59565000000003, "predicted_ms": 1145.081846, "prompt_per_second": 136.25767986050766, "predicted_per_second": 83.8368020027103}},
+            "Warm Edit": {"hash": "81b9a1c9eda89e31fd75b52e2a4faf89bc9888c51e56d9eb713df85fee8a0686", "count": 96, "widths": {"7": 2, "6": 18}, "steps": 20, "committed": 97, "draft_ns": 106293881, "verify_ns": 1624739162, "accepted": 77, "timing": {"prompt_n": 7, "cache_n": 46, "predicted_n": 96, "prompt_ms": 101.027521, "predicted_ms": 1753.7089190000002, "prompt_per_second": 69.2880507282763, "predicted_per_second": 54.74112548548885}},
+            "Sampled": {"hash": "eae84a70a8f85aa62f0ccbad264452b7936c9e5b76c854f51968c5fda000deb7", "count": 96, "widths": {"3": 4, "2": 3, "6": 13, "7": 6, "4": 2, "5": 18, "8": 1}, "steps": 47, "committed": 95, "draft_ns": 390415708, "verify_ns": 4288756489, "accepted": 48, "timing": {"prompt_n": 14, "cache_n": 0, "predicted_n": 96, "prompt_ms": 156.037241, "predicted_ms": 4719.838949, "prompt_per_second": 89.72217087586162, "predicted_per_second": 20.33967706045133}},
+            "Control": {"hash": "6005577978492712bbde18eecc21ba7a60752c2d5eaf22162553be993ddbf658", "count": 96, "widths": {"3": 6, "2": 5, "8": 5, "4": 1, "6": 25, "5": 1, "7": 1}, "steps": 44, "committed": 95, "draft_ns": 268406914, "verify_ns": 3058906621, "accepted": 51, "timing": {"prompt_n": 14, "cache_n": 0, "predicted_n": 96, "prompt_ms": 144.74461599999998, "predicted_ms": 3377.9312790000004, "prompt_per_second": 96.72207773172028, "predicted_per_second": 28.419761111427864}}
+          },
+          "idle_ticks": 0,
+          "peak_kib": 20511352,
+          "swap_peak": 0,
+          "min_experts": 256,
+          "idle_cpu_pct": 0.0,
+          "dense_linears": 16,
+          "hot_slots": "33/layer",
+          "binary": "reduced",
+          "tree_width": 10,
+          "depth": 5,
+          "priced": true
+        },
+        {
+          "run": "uP",
+          "rows": {
+            "4K": {"hash": "b86b1ea11b28136fe5224b9d1e3017b7efb68d4fae0b90c4940e0c0f89b3907a", "count": 1, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 4096, "cache_n": 0, "predicted_n": 1, "prompt_ms": 23864.694137000002, "predicted_ms": 0.06724, "prompt_per_second": 171.63429694451983, "predicted_per_second": 14872.099940511602}},
+            "Prose": {"hash": "6e93dc616f780032fba65382cf789e51bcb7d623fff0c93120928f685218a77f", "count": 96, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 15, "cache_n": 0, "predicted_n": 96, "prompt_ms": 191.075484, "predicted_ms": 4990.806461, "prompt_per_second": 78.50300669655769, "predicted_per_second": 19.2353682215849}},
+            "Code": {"hash": "f4cdf16938906177c5b0da0434b072ae86e3fd5447e2d44d3b1e9c01601453a4", "count": 96, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 37, "cache_n": 0, "predicted_n": 96, "prompt_ms": 205.647049, "predicted_ms": 5136.350584, "prompt_per_second": 179.91991706139189, "predicted_per_second": 18.69031298195357}},
+            "Edit": {"hash": "41612f6308ab92cdad600808ff2c9a281bdcc8c4ed6b06a041f99c598411b0c9", "count": 96, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 46, "cache_n": 0, "predicted_n": 96, "prompt_ms": 237.755733, "predicted_ms": 3973.930257, "prompt_per_second": 193.47588139967166, "predicted_per_second": 24.15744459301919}},
+            "Warm Edit": {"hash": "31f60bdc246cc2b397f139f67efe229cc793e5049a37cd55ae8873a41182aa50", "count": 96, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 7, "cache_n": 46, "predicted_n": 96, "prompt_ms": 82.144651, "predicted_ms": 4847.669925, "prompt_per_second": 85.215530345366, "predicted_per_second": 19.803328503229313}},
+            "Sampled": {"hash": "eae84a70a8f85aa62f0ccbad264452b7936c9e5b76c854f51968c5fda000deb7", "count": 96, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 14, "cache_n": 0, "predicted_n": 96, "prompt_ms": 140.739876, "predicted_ms": 5831.822351999999, "prompt_per_second": 99.47429540153921, "predicted_per_second": 16.461406779148064}},
+            "Control": {"hash": "6005577978492712bbde18eecc21ba7a60752c2d5eaf22162553be993ddbf658", "count": 96, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 14, "cache_n": 0, "predicted_n": 96, "prompt_ms": 147.11208100000002, "predicted_ms": 5028.454666, "prompt_per_second": 95.1655357251047, "predicted_per_second": 19.091352388857352}}
+          },
+          "idle_ticks": 0,
+          "peak_kib": 19706684,
+          "swap_peak": 0,
+          "min_experts": 256,
+          "idle_cpu_pct": 0.0,
+          "dense_linears": 16,
+          "hot_slots": "32/layer",
+          "binary": "reduced",
+          "tree_width": null,
+          "depth": 0,
+          "priced": false
+        },
+        {
+          "run": "uR",
+          "rows": {
+            "4K": {"hash": "49671524cfdac0ec311ce137e562249d1fdf06cecc436a786fc6c6f9603d9248", "count": 1, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 4096, "cache_n": 0, "predicted_n": 1, "prompt_ms": 24693.54327, "predicted_ms": 0.06791699999999999, "prompt_per_second": 165.87331980729553, "predicted_per_second": 14723.85411605342}},
+            "Prose": {"hash": "6e93dc616f780032fba65382cf789e51bcb7d623fff0c93120928f685218a77f", "count": 96, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 15, "cache_n": 0, "predicted_n": 96, "prompt_ms": 166.807783, "predicted_ms": 6124.339429, "prompt_per_second": 89.9238616461919, "predicted_per_second": 15.675159927521385}},
+            "Code": {"hash": "94774085ff092d5736409b64fcd064d65ba6047c731c08a0aa2264d23d9f9924", "count": 96, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 37, "cache_n": 0, "predicted_n": 96, "prompt_ms": 222.837447, "predicted_ms": 6346.942009, "prompt_per_second": 166.04031547713794, "predicted_per_second": 15.125394223528662}},
+            "Edit": {"hash": "337f31261a1848f7d5a34fb710a85dedce6fb1f7aee0ba3d4266ae4c3c6aee82", "count": 96, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 46, "cache_n": 0, "predicted_n": 96, "prompt_ms": 252.595214, "predicted_ms": 3906.212122, "prompt_per_second": 182.1095470161996, "predicted_per_second": 24.576238310081205}},
+            "Warm Edit": {"hash": "81b9a1c9eda89e31fd75b52e2a4faf89bc9888c51e56d9eb713df85fee8a0686", "count": 96, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 7, "cache_n": 46, "predicted_n": 96, "prompt_ms": 97.596673, "predicted_ms": 3762.942034, "prompt_per_second": 71.7237564030487, "predicted_per_second": 25.511952916785216}},
+            "Sampled": {"hash": "eae84a70a8f85aa62f0ccbad264452b7936c9e5b76c854f51968c5fda000deb7", "count": 96, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 14, "cache_n": 0, "predicted_n": 96, "prompt_ms": 158.014822, "predicted_ms": 5030.675899, "prompt_per_second": 88.5992834267155, "predicted_per_second": 19.08292283728374}},
+            "Control": {"hash": "6005577978492712bbde18eecc21ba7a60752c2d5eaf22162553be993ddbf658", "count": 96, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 14, "cache_n": 0, "predicted_n": 96, "prompt_ms": 155.928861, "predicted_ms": 5073.083215, "prompt_per_second": 89.7845332173625, "predicted_per_second": 18.923403368615944}}
+          },
+          "idle_ticks": 0,
+          "peak_kib": 20512304,
+          "swap_peak": 0,
+          "min_experts": 256,
+          "idle_cpu_pct": 0.0,
+          "dense_linears": 16,
+          "hot_slots": "33/layer",
+          "binary": "reduced",
+          "tree_width": null,
+          "depth": 3,
+          "priced": false
+        }
+      ],
+      "parity": {
+        "A": {
+          "greedy": [18, 18],
+          "sampled": [3, 3]
+        },
+        "B": {
+          "greedy": [18, 18],
+          "sampled": [3, 3]
+        },
+        "T": {
+          "greedy": [18, 18],
+          "sampled": [3, 3]
+        }
+      }
+    },
+    "q": {
+      "summary": {
+        "A": {
+          "4K": {
+            "median_tps": 155.3,
+            "steps": 0,
+            "committed": 0,
+            "accepted_per_step": null,
+            "committed_per_step": null,
+            "draft_ms_per_step": null,
+            "verify_ms_per_step": null,
+            "widths": {}
+          },
+          "Prose": {
+            "median_tps": 22.75,
+            "steps": 154,
+            "committed": 287,
+            "accepted_per_step": 0.864,
+            "committed_per_step": 1.864,
+            "draft_ms_per_step": 2.31,
+            "verify_ms_per_step": 77.598,
+            "widths": {"1": 53, "2": 44, "3": 49, "4": 8}
+          },
+          "Code": {
+            "median_tps": 22.13,
+            "steps": 125,
+            "committed": 287,
+            "accepted_per_step": 1.296,
+            "committed_per_step": 2.296,
+            "draft_ms_per_step": 2.529,
+            "verify_ms_per_step": 98.032,
+            "widths": {"3": 53, "2": 56, "1": 6, "4": 10}
+          },
+          "Edit": {
+            "median_tps": 42.71,
+            "steps": 59,
+            "committed": 304,
+            "accepted_per_step": 4.153,
+            "committed_per_step": 5.153,
+            "draft_ms_per_step": 2.121,
+            "verify_ms_per_step": 110.502,
+            "widths": {"3": 11, "2": 4, "4": 13, "5": 19, "9": 4, "16": 2, "25": 2, "1": 1, "6": 1, "7": 1, "8": 1}
+          },
+          "Warm Edit": {
+            "median_tps": 37.59,
+            "steps": 79,
+            "committed": 286,
+            "accepted_per_step": 2.62,
+            "committed_per_step": 3.62,
+            "draft_ms_per_step": 2.873,
+            "verify_ms_per_step": 102.168,
+            "widths": {"4": 21, "2": 10, "5": 32, "6": 4, "3": 10, "16": 1, "10": 1}
+          },
+          "Sampled": {
+            "median_tps": 18.13,
+            "steps": 189,
+            "committed": 288,
+            "accepted_per_step": 0.524,
+            "committed_per_step": 1.524,
+            "draft_ms_per_step": 2.818,
+            "verify_ms_per_step": 85.934,
+            "widths": {"1": 64, "2": 62, "3": 50, "4": 11, "5": 2}
+          }
+        },
+        "B": {
+          "4K": {
+            "median_tps": 161.41,
+            "steps": 0,
+            "committed": 0,
+            "accepted_per_step": null,
+            "committed_per_step": null,
+            "draft_ms_per_step": null,
+            "verify_ms_per_step": null,
+            "widths": {}
+          },
+          "Prose": {
+            "median_tps": 23.77,
+            "steps": 96,
+            "committed": 294,
+            "accepted_per_step": 2.062,
+            "committed_per_step": 3.062,
+            "draft_ms_per_step": 6.192,
+            "verify_ms_per_step": 121.26,
+            "widths": {"6": 96}
+          },
+          "Code": {
+            "median_tps": 23.63,
+            "steps": 75,
+            "committed": 285,
+            "accepted_per_step": 2.8,
+            "committed_per_step": 3.8,
+            "draft_ms_per_step": 9.973,
+            "verify_ms_per_step": 155.595,
+            "widths": {"6": 75}
+          },
+          "Edit": {
+            "median_tps": 39.42,
+            "steps": 57,
+            "committed": 291,
+            "accepted_per_step": 4.105,
+            "committed_per_step": 5.105,
+            "draft_ms_per_step": 17.859,
+            "verify_ms_per_step": 146.757,
+            "widths": {"6": 57}
+          },
+          "Warm Edit": {
+            "median_tps": 33.86,
+            "steps": 57,
+            "committed": 285,
+            "accepted_per_step": 4.0,
+            "committed_per_step": 5.0,
+            "draft_ms_per_step": 12.096,
+            "verify_ms_per_step": 126.297,
+            "widths": {"6": 57}
+          },
+          "Sampled": {
+            "median_tps": 13.43,
+            "steps": 138,
+            "committed": 288,
+            "accepted_per_step": 1.087,
+            "committed_per_step": 2.087,
+            "draft_ms_per_step": 11.832,
+            "verify_ms_per_step": 136.385,
+            "widths": {"6": 138}
+          }
+        },
+        "T": {
+          "4K": {
+            "median_tps": 160.86,
+            "steps": 0,
+            "committed": 0,
+            "accepted_per_step": null,
+            "committed_per_step": null,
+            "draft_ms_per_step": null,
+            "verify_ms_per_step": null,
+            "widths": {}
+          },
+          "Prose": {
+            "median_tps": 21.2,
+            "steps": 159,
+            "committed": 285,
+            "accepted_per_step": 0.792,
+            "committed_per_step": 1.792,
+            "draft_ms_per_step": 5.237,
+            "verify_ms_per_step": 81.6,
+            "widths": {"2": 159}
+          },
+          "Code": {
+            "median_tps": 25.21,
+            "steps": 81,
+            "committed": 285,
+            "accepted_per_step": 2.519,
+            "committed_per_step": 3.519,
+            "draft_ms_per_step": 8.104,
+            "verify_ms_per_step": 132.683,
+            "widths": {"4": 35, "2": 6, "6": 25, "10": 2, "3": 8, "5": 5}
+          },
+          "Edit": {
+            "median_tps": 40.5,
+            "steps": 68,
+            "committed": 310,
+            "accepted_per_step": 3.559,
+            "committed_per_step": 4.559,
+            "draft_ms_per_step": 7.994,
+            "verify_ms_per_step": 111.81,
+            "widths": {"6": 20, "3": 20, "4": 24, "2": 2, "25": 2}
+          },
+          "Warm Edit": {
+            "median_tps": 43.5,
+            "steps": 59,
+            "committed": 286,
+            "accepted_per_step": 3.847,
+            "committed_per_step": 4.847,
+            "draft_ms_per_step": 9.233,
+            "verify_ms_per_step": 128.948,
+            "widths": {"6": 33, "3": 5, "4": 3, "2": 4, "8": 2, "10": 5, "7": 6, "16": 1}
+          },
+          "Sampled": {
+            "median_tps": 14.81,
+            "steps": 201,
+            "committed": 288,
+            "accepted_per_step": 0.433,
+            "committed_per_step": 1.433,
+            "draft_ms_per_step": 4.791,
+            "verify_ms_per_step": 93.765,
+            "widths": {"2": 201}
+          }
+        }
+      },
+      "runs": [
+        {
+          "run": "qA2",
+          "rows": {
+            "4K": {"hash": "49671524cfdac0ec311ce137e562249d1fdf06cecc436a786fc6c6f9603d9248", "count": 1, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 4096, "cache_n": 0, "predicted_n": 1, "prompt_ms": 26224.433106, "predicted_ms": 0.072501, "prompt_per_second": 156.19022090749633, "predicted_per_second": 13792.913201197225}},
+            "Prose": {"hash": "1fa056c9c38dd911aff909ea35567bc9827fc81a7186d724b0f04f4c5743f784", "count": 96, "widths": {"1": 17, "2": 8, "3": 23, "4": 1}, "steps": 49, "committed": 96, "draft_ns": 141141274, "verify_ns": 4044217478, "accepted": 47, "timing": {"prompt_n": 15, "cache_n": 0, "predicted_n": 96, "prompt_ms": 347.76318899999995, "predicted_ms": 4220.129278, "prompt_per_second": 43.132799774273984, "predicted_per_second": 22.748118286437006}},
+            "Code": {"hash": "fb08add0d07cf7036787afddfc780e0a551ad6cd45f4184d256ab88bfd1f9324", "count": 96, "widths": {"3": 1, "2": 48, "1": 2}, "steps": 51, "committed": 95, "draft_ns": 118583648, "verify_ns": 5380048535, "accepted": 44, "timing": {"prompt_n": 37, "cache_n": 0, "predicted_n": 96, "prompt_ms": 311.952187, "predicted_ms": 5531.598881, "prompt_per_second": 118.60791987331059, "predicted_per_second": 17.354837555149185}},
+            "Edit": {"hash": "e95f6aa7c70303e33dd0c0dbb32765827b0cec2232c8209fee4544ba4c4f5000", "count": 96, "widths": {"3": 1, "2": 1, "4": 5, "5": 7, "9": 3, "16": 1}, "steps": 18, "committed": 95, "draft_ns": 52550916, "verify_ns": 2168304089, "accepted": 77, "timing": {"prompt_n": 46, "cache_n": 0, "predicted_n": 96, "prompt_ms": 371.35176800000005, "predicted_ms": 2247.958885, "prompt_per_second": 123.87176785973992, "predicted_per_second": 42.7054073989436}},
+            "Warm Edit": {"hash": "5e732805adcc7d50c05b9941f918fa06f819375cd3deea8c492182878ac0ce03", "count": 96, "widths": {"4": 6, "2": 6, "5": 10, "6": 2, "3": 1, "16": 1}, "steps": 26, "committed": 95, "draft_ns": 70082405, "verify_ns": 3211582026, "accepted": 69, "timing": {"prompt_n": 7, "cache_n": 46, "predicted_n": 96, "prompt_ms": 139.699125, "predicted_ms": 3304.825401, "prompt_per_second": 50.10768678758725, "predicted_per_second": 29.04843323067886}},
+            "Sampled": {"hash": "6cb33c9a7808972c9c02d04942b5c2199ad4436480f669751c8bcceb0913007c", "count": 96, "widths": {"1": 21, "2": 14, "3": 17, "4": 7, "5": 2}, "steps": 61, "committed": 96, "draft_ns": 165201425, "verify_ns": 4668748516, "accepted": 35, "timing": {"prompt_n": 14, "cache_n": 0, "predicted_n": 96, "prompt_ms": 275.332424, "predicted_ms": 4880.69913, "prompt_per_second": 50.8476255597125, "predicted_per_second": 19.6693132362781}}
+          },
+          "idle_ticks": 0,
+          "peak_kib": 14946424,
+          "swap_peak": 0,
+          "min_experts": 256,
+          "idle_cpu_pct": 0.0,
+          "binary": "server",
+          "tree_width": null,
+          "depth": 3,
+          "priced": false
+        },
+        {
+          "run": "qB2",
+          "rows": {
+            "4K": {"hash": "49671524cfdac0ec311ce137e562249d1fdf06cecc436a786fc6c6f9603d9248", "count": 1, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 4096, "cache_n": 0, "predicted_n": 1, "prompt_ms": 25376.915663, "predicted_ms": 0.074376, "prompt_per_second": 161.40653396945484, "predicted_per_second": 13445.197375497473}},
+            "Prose": {"hash": "1fa056c9c38dd911aff909ea35567bc9827fc81a7186d724b0f04f4c5743f784", "count": 96, "widths": {"6": 32}, "steps": 32, "committed": 98, "draft_ns": 194766939, "verify_ns": 3774638916, "accepted": 66, "timing": {"prompt_n": 15, "cache_n": 0, "predicted_n": 96, "prompt_ms": 663.065541, "predicted_ms": 4010.82858, "prompt_per_second": 22.622198067144012, "predicted_per_second": 23.935203932350557}},
+            "Code": {"hash": "fb08add0d07cf7036787afddfc780e0a551ad6cd45f4184d256ab88bfd1f9324", "count": 96, "widths": {"6": 25}, "steps": 25, "committed": 95, "draft_ns": 218870675, "verify_ns": 4361200000, "accepted": 70, "timing": {"prompt_n": 37, "cache_n": 0, "predicted_n": 96, "prompt_ms": 334.012717, "predicted_ms": 4605.779797, "prompt_per_second": 110.77422540172324, "predicted_per_second": 20.84337598218007}},
+            "Edit": {"hash": "e95f6aa7c70303e33dd0c0dbb32765827b0cec2232c8209fee4544ba4c4f5000", "count": 96, "widths": {"6": 19}, "steps": 19, "committed": 97, "draft_ns": 215509025, "verify_ns": 2200738147, "accepted": 78, "timing": {"prompt_n": 46, "cache_n": 0, "predicted_n": 96, "prompt_ms": 286.60675200000003, "predicted_ms": 2435.003254, "prompt_per_second": 160.4986612457755, "predicted_per_second": 39.424998649303646}},
+            "Warm Edit": {"hash": "5e732805adcc7d50c05b9941f918fa06f819375cd3deea8c492182878ac0ce03", "count": 96, "widths": {"6": 19}, "steps": 19, "committed": 95, "draft_ns": 240078869, "verify_ns": 2578706733, "accepted": 76, "timing": {"prompt_n": 7, "cache_n": 46, "predicted_n": 96, "prompt_ms": 210.764863, "predicted_ms": 2835.552964, "prompt_per_second": 33.212367091757606, "predicted_per_second": 33.855830315571566}},
+            "Sampled": {"hash": "6cb33c9a7808972c9c02d04942b5c2199ad4436480f669751c8bcceb0913007c", "count": 96, "widths": {"6": 46}, "steps": 46, "committed": 96, "draft_ns": 670642331, "verify_ns": 6649367812, "accepted": 50, "timing": {"prompt_n": 14, "cache_n": 0, "predicted_n": 96, "prompt_ms": 221.044917, "predicted_ms": 7357.621836, "prompt_per_second": 63.33554369856874, "predicted_per_second": 13.047694233248441}}
+          },
+          "idle_ticks": 0,
+          "peak_kib": 14928520,
+          "swap_peak": 0,
+          "min_experts": 256,
+          "idle_cpu_pct": 0.0,
+          "binary": "server",
+          "tree_width": 10,
+          "depth": 5,
+          "priced": false
+        },
+        {
+          "run": "qB3",
+          "rows": {
+            "4K": {"hash": "49671524cfdac0ec311ce137e562249d1fdf06cecc436a786fc6c6f9603d9248", "count": 1, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 4096, "cache_n": 0, "predicted_n": 1, "prompt_ms": 24680.860544000003, "predicted_ms": 0.07099, "prompt_per_second": 165.9585569432566, "predicted_per_second": 14086.49105507818}},
+            "Prose": {"hash": "1fa056c9c38dd911aff909ea35567bc9827fc81a7186d724b0f04f4c5743f784", "count": 96, "widths": {"6": 32}, "steps": 32, "committed": 98, "draft_ns": 204501509, "verify_ns": 3795098371, "accepted": 66, "timing": {"prompt_n": 15, "cache_n": 0, "predicted_n": 96, "prompt_ms": 542.8396260000001, "predicted_ms": 4038.079915, "prompt_per_second": 27.632470589020702, "predicted_per_second": 23.773675118066603}},
+            "Code": {"hash": "fb08add0d07cf7036787afddfc780e0a551ad6cd45f4184d256ab88bfd1f9324", "count": 96, "widths": {"6": 25}, "steps": 25, "committed": 95, "draft_ns": 137803364, "verify_ns": 3897835419, "accepted": 70, "timing": {"prompt_n": 37, "cache_n": 0, "predicted_n": 96, "prompt_ms": 239.65968900000001, "predicted_ms": 4063.1346959999996, "prompt_per_second": 154.3855796291215, "predicted_per_second": 23.62707790477838}},
+            "Edit": {"hash": "e95f6aa7c70303e33dd0c0dbb32765827b0cec2232c8209fee4544ba4c4f5000", "count": 96, "widths": {"6": 19}, "steps": 19, "committed": 97, "draft_ns": 99943751, "verify_ns": 2078645127, "accepted": 78, "timing": {"prompt_n": 46, "cache_n": 0, "predicted_n": 96, "prompt_ms": 390.777463, "predicted_ms": 2197.429491, "prompt_per_second": 117.71405558257591, "predicted_per_second": 43.68740858042849}},
+            "Warm Edit": {"hash": "5e732805adcc7d50c05b9941f918fa06f819375cd3deea8c492182878ac0ce03", "count": 96, "widths": {"6": 19}, "steps": 19, "committed": 95, "draft_ns": 104968595, "verify_ns": 2021554422, "accepted": 76, "timing": {"prompt_n": 7, "cache_n": 46, "predicted_n": 96, "prompt_ms": 363.422958, "predicted_ms": 2143.825855, "prompt_per_second": 19.261303794682117, "predicted_per_second": 44.779756609475164}},
+            "Sampled": {"hash": "6cb33c9a7808972c9c02d04942b5c2199ad4436480f669751c8bcceb0913007c", "count": 96, "widths": {"6": 46}, "steps": 46, "committed": 96, "draft_ns": 600565380, "verify_ns": 6502497502, "accepted": 50, "timing": {"prompt_n": 14, "cache_n": 0, "predicted_n": 96, "prompt_ms": 212.880658, "predicted_ms": 7148.155594000001, "prompt_per_second": 65.76454681946727, "predicted_per_second": 13.430037824103916}}
+          },
+          "idle_ticks": 0,
+          "peak_kib": 14930556,
+          "swap_peak": 0,
+          "min_experts": 256,
+          "idle_cpu_pct": 0.0,
+          "binary": "server",
+          "tree_width": 10,
+          "depth": 5,
+          "priced": false
+        },
+        {
+          "run": "qA3",
+          "rows": {
+            "4K": {"hash": "49671524cfdac0ec311ce137e562249d1fdf06cecc436a786fc6c6f9603d9248", "count": 1, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 4096, "cache_n": 0, "predicted_n": 1, "prompt_ms": 26374.211368, "predicted_ms": 0.06656300000000001, "prompt_per_second": 155.3032218802077, "predicted_per_second": 15023.36132686327}},
+            "Prose": {"hash": "1fa056c9c38dd911aff909ea35567bc9827fc81a7186d724b0f04f4c5743f784", "count": 96, "widths": {"1": 18, "2": 26, "3": 11, "4": 1}, "steps": 56, "committed": 96, "draft_ns": 122564396, "verify_ns": 4584900989, "accepted": 40, "timing": {"prompt_n": 15, "cache_n": 0, "predicted_n": 96, "prompt_ms": 530.094891, "predicted_ms": 4746.051879000001, "prompt_per_second": 28.29682054038133, "predicted_per_second": 20.22733894350673}},
+            "Code": {"hash": "fb08add0d07cf7036787afddfc780e0a551ad6cd45f4184d256ab88bfd1f9324", "count": 96, "widths": {"3": 33, "2": 4, "1": 2}, "steps": 39, "committed": 97, "draft_ns": 119078741, "verify_ns": 4188957790, "accepted": 58, "timing": {"prompt_n": 37, "cache_n": 0, "predicted_n": 96, "prompt_ms": 287.47736499999996, "predicted_ms": 4337.632514, "prompt_per_second": 128.70578523634376, "predicted_per_second": 22.131888695078146}},
+            "Edit": {"hash": "e95f6aa7c70303e33dd0c0dbb32765827b0cec2232c8209fee4544ba4c4f5000", "count": 96, "widths": {"3": 1, "2": 1, "4": 6, "16": 1, "5": 6, "25": 2}, "steps": 17, "committed": 112, "draft_ns": 42042678, "verify_ns": 2110807211, "accepted": 95, "timing": {"prompt_n": 46, "cache_n": 0, "predicted_n": 96, "prompt_ms": 271.401416, "predicted_ms": 2182.1072240000003, "prompt_per_second": 169.49064112473164, "predicted_per_second": 43.99417175477899}},
+            "Warm Edit": {"hash": "5e732805adcc7d50c05b9941f918fa06f819375cd3deea8c492182878ac0ce03", "count": 96, "widths": {"4": 7, "2": 2, "5": 10, "6": 1, "3": 5, "10": 1}, "steps": 26, "committed": 96, "draft_ns": 75468440, "verify_ns": 2454795211, "accepted": 70, "timing": {"prompt_n": 7, "cache_n": 46, "predicted_n": 96, "prompt_ms": 158.803213, "predicted_ms": 2553.946087, "prompt_per_second": 44.07971266928963, "predicted_per_second": 37.58889057551198}},
+            "Sampled": {"hash": "6cb33c9a7808972c9c02d04942b5c2199ad4436480f669751c8bcceb0913007c", "count": 96, "widths": {"1": 22, "2": 31, "3": 9, "4": 4}, "steps": 66, "committed": 96, "draft_ns": 160621202, "verify_ns": 6535467102, "accepted": 30, "timing": {"prompt_n": 14, "cache_n": 0, "predicted_n": 96, "prompt_ms": 276.867254, "predicted_ms": 6745.243503000001, "prompt_per_second": 50.56574873964691, "predicted_per_second": 14.232251208915326}}
+          },
+          "idle_ticks": 0,
+          "peak_kib": 14908276,
+          "swap_peak": 0,
+          "min_experts": 256,
+          "idle_cpu_pct": 0.0,
+          "binary": "server",
+          "tree_width": null,
+          "depth": 3,
+          "priced": false
+        },
+        {
+          "run": "qA4",
+          "rows": {
+            "4K": {"hash": "49671524cfdac0ec311ce137e562249d1fdf06cecc436a786fc6c6f9603d9248", "count": 1, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 4096, "cache_n": 0, "predicted_n": 1, "prompt_ms": 26515.540402, "predicted_ms": 0.09515799999999999, "prompt_per_second": 154.4754486576879, "predicted_per_second": 10508.837932701403}},
+            "Prose": {"hash": "1fa056c9c38dd911aff909ea35567bc9827fc81a7186d724b0f04f4c5743f784", "count": 96, "widths": {"1": 18, "2": 10, "3": 15, "4": 6}, "steps": 49, "committed": 95, "draft_ns": 92103976, "verify_ns": 3320971170, "accepted": 46, "timing": {"prompt_n": 15, "cache_n": 0, "predicted_n": 96, "prompt_ms": 248.17403399999998, "predicted_ms": 3444.0044799999996, "prompt_per_second": 60.44145617587053, "predicted_per_second": 27.874528200381434}},
+            "Code": {"hash": "fb08add0d07cf7036787afddfc780e0a551ad6cd45f4184d256ab88bfd1f9324", "count": 96, "widths": {"3": 19, "2": 4, "1": 2, "4": 10}, "steps": 35, "committed": 95, "draft_ns": 78422689, "verify_ns": 2685034359, "accepted": 60, "timing": {"prompt_n": 37, "cache_n": 0, "predicted_n": 96, "prompt_ms": 479.682789, "predicted_ms": 2789.096483, "prompt_per_second": 77.13430802287968, "predicted_per_second": 34.41974868389664}},
+            "Edit": {"hash": "e95f6aa7c70303e33dd0c0dbb32765827b0cec2232c8209fee4544ba4c4f5000", "count": 96, "widths": {"3": 9, "2": 2, "1": 1, "4": 2, "5": 6, "6": 1, "7": 1, "8": 1, "9": 1}, "steps": 24, "committed": 97, "draft_ns": 30545838, "verify_ns": 2240490425, "accepted": 73, "timing": {"prompt_n": 46, "cache_n": 0, "predicted_n": 96, "prompt_ms": 273.124708, "predicted_ms": 2314.4223890000003, "prompt_per_second": 168.42123269199067, "predicted_per_second": 41.47903185532137}},
+            "Warm Edit": {"hash": "5e732805adcc7d50c05b9941f918fa06f819375cd3deea8c492182878ac0ce03", "count": 96, "widths": {"3": 4, "2": 2, "5": 12, "4": 8, "6": 1}, "steps": 27, "committed": 95, "draft_ns": 81417355, "verify_ns": 2404928376, "accepted": 68, "timing": {"prompt_n": 7, "cache_n": 46, "predicted_n": 96, "prompt_ms": 487.632245, "predicted_ms": 2509.4466989999996, "prompt_per_second": 14.355080230594677, "predicted_per_second": 38.25544493065163}},
+            "Sampled": {"hash": "6cb33c9a7808972c9c02d04942b5c2199ad4436480f669751c8bcceb0913007c", "count": 96, "widths": {"1": 21, "2": 17, "3": 24}, "steps": 62, "committed": 96, "draft_ns": 206833916, "verify_ns": 5037358996, "accepted": 34, "timing": {"prompt_n": 14, "cache_n": 0, "predicted_n": 96, "prompt_ms": 286.881412, "predicted_ms": 5294.806925999999, "prompt_per_second": 48.80065216633833, "predicted_per_second": 18.130972732659}}
+          },
+          "idle_ticks": 1,
+          "peak_kib": 14926740,
+          "swap_peak": 0,
+          "min_experts": 256,
+          "idle_cpu_pct": 0.333,
+          "binary": "server",
+          "tree_width": null,
+          "depth": 3,
+          "priced": false
+        },
+        {
+          "run": "qB4",
+          "rows": {
+            "4K": {"hash": "49671524cfdac0ec311ce137e562249d1fdf06cecc436a786fc6c6f9603d9248", "count": 1, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 4096, "cache_n": 0, "predicted_n": 1, "prompt_ms": 27078.284338999998, "predicted_ms": 0.071876, "prompt_per_second": 151.26512258757327, "predicted_per_second": 13912.84990817519}},
+            "Prose": {"hash": "1fa056c9c38dd911aff909ea35567bc9827fc81a7186d724b0f04f4c5743f784", "count": 96, "widths": {"6": 32}, "steps": 32, "committed": 98, "draft_ns": 195195767, "verify_ns": 4071195520, "accepted": 66, "timing": {"prompt_n": 15, "cache_n": 0, "predicted_n": 96, "prompt_ms": 242.246882, "predicted_ms": 4307.325982, "prompt_per_second": 61.9203016202289, "predicted_per_second": 22.287609621648553}},
+            "Code": {"hash": "fb08add0d07cf7036787afddfc780e0a551ad6cd45f4184d256ab88bfd1f9324", "count": 96, "widths": {"6": 25}, "steps": 25, "committed": 95, "draft_ns": 391288321, "verify_ns": 3410565809, "accepted": 70, "timing": {"prompt_n": 37, "cache_n": 0, "predicted_n": 96, "prompt_ms": 373.65558599999997, "predicted_ms": 3828.1004940000003, "prompt_per_second": 99.02166965061778, "predicted_per_second": 25.0777115570676}},
+            "Edit": {"hash": "e95f6aa7c70303e33dd0c0dbb32765827b0cec2232c8209fee4544ba4c4f5000", "count": 96, "widths": {"6": 19}, "steps": 19, "committed": 97, "draft_ns": 702537109, "verify_ns": 4085786327, "accepted": 78, "timing": {"prompt_n": 46, "cache_n": 0, "predicted_n": 96, "prompt_ms": 442.896666, "predicted_ms": 4808.32099, "prompt_per_second": 103.86169852089155, "predicted_per_second": 19.96538920751212}},
+            "Warm Edit": {"hash": "5e732805adcc7d50c05b9941f918fa06f819375cd3deea8c492182878ac0ce03", "count": 96, "widths": {"6": 19}, "steps": 19, "committed": 95, "draft_ns": 344410488, "verify_ns": 2598666306, "accepted": 76, "timing": {"prompt_n": 7, "cache_n": 46, "predicted_n": 96, "prompt_ms": 484.24428, "predicted_ms": 2960.834373, "prompt_per_second": 14.455514064100043, "predicted_per_second": 32.42329286481841}},
+            "Sampled": {"hash": "6cb33c9a7808972c9c02d04942b5c2199ad4436480f669751c8bcceb0913007c", "count": 96, "widths": {"6": 46}, "steps": 46, "committed": 96, "draft_ns": 361560876, "verify_ns": 5669254088, "accepted": 50, "timing": {"prompt_n": 14, "cache_n": 0, "predicted_n": 96, "prompt_ms": 227.53428, "predicted_ms": 6069.528022, "prompt_per_second": 61.529190238938945, "predicted_per_second": 15.816715838864612}}
+          },
+          "idle_ticks": 0,
+          "peak_kib": 14911864,
+          "swap_peak": 0,
+          "min_experts": 256,
+          "idle_cpu_pct": 0.0,
+          "binary": "server",
+          "tree_width": 10,
+          "depth": 5,
+          "priced": false
+        },
+        {
+          "run": "qP",
+          "rows": {
+            "4K": {"hash": "49671524cfdac0ec311ce137e562249d1fdf06cecc436a786fc6c6f9603d9248", "count": 1, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 4096, "cache_n": 0, "predicted_n": 1, "prompt_ms": 26243.371628999997, "predicted_ms": 0.079219, "prompt_per_second": 156.07750627109792, "predicted_per_second": 12623.234325098778}},
+            "Prose": {"hash": "1fa056c9c38dd911aff909ea35567bc9827fc81a7186d724b0f04f4c5743f784", "count": 96, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 15, "cache_n": 0, "predicted_n": 96, "prompt_ms": 964.5908450000001, "predicted_ms": 9005.656296, "prompt_per_second": 15.550634839375858, "predicted_per_second": 10.659967118958324}},
+            "Code": {"hash": "fb08add0d07cf7036787afddfc780e0a551ad6cd45f4184d256ab88bfd1f9324", "count": 96, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 37, "cache_n": 0, "predicted_n": 96, "prompt_ms": 240.55295199999998, "predicted_ms": 5983.021116, "prompt_per_second": 153.8122882815423, "predicted_per_second": 16.04540551315681}},
+            "Edit": {"hash": "e95f6aa7c70303e33dd0c0dbb32765827b0cec2232c8209fee4544ba4c4f5000", "count": 96, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 46, "cache_n": 0, "predicted_n": 96, "prompt_ms": 251.57806399999998, "predicted_ms": 4192.562943999999, "prompt_per_second": 182.84583031054729, "predicted_per_second": 22.897688426451925}},
+            "Warm Edit": {"hash": "5e732805adcc7d50c05b9941f918fa06f819375cd3deea8c492182878ac0ce03", "count": 96, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 7, "cache_n": 46, "predicted_n": 96, "prompt_ms": 125.831871, "predicted_ms": 4288.0915780000005, "prompt_per_second": 55.62978555726951, "predicted_per_second": 22.387581574173176}},
+            "Sampled": {"hash": "6cb33c9a7808972c9c02d04942b5c2199ad4436480f669751c8bcceb0913007c", "count": 96, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 14, "cache_n": 0, "predicted_n": 96, "prompt_ms": 212.374117, "predicted_ms": 6084.781922, "prompt_per_second": 65.92140416056444, "predicted_per_second": 15.777065017384528}}
+          },
+          "idle_ticks": 0,
+          "peak_kib": 14026420,
+          "swap_peak": 0,
+          "min_experts": 256,
+          "idle_cpu_pct": 0.0,
+          "binary": "server",
+          "tree_width": null,
+          "depth": 0,
+          "priced": false
+        },
+        {
+          "run": "qT1",
+          "rows": {
+            "4K": {"hash": "49671524cfdac0ec311ce137e562249d1fdf06cecc436a786fc6c6f9603d9248", "count": 1, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 4096, "cache_n": 0, "predicted_n": 1, "prompt_ms": 25580.676704999998, "predicted_ms": 0.081876, "prompt_per_second": 160.1208618222127, "predicted_per_second": 12213.591284381258}},
+            "Prose": {"hash": "1fa056c9c38dd911aff909ea35567bc9827fc81a7186d724b0f04f4c5743f784", "count": 96, "widths": {"2": 53}, "steps": 53, "committed": 95, "draft_ns": 231157174, "verify_ns": 3701387995, "accepted": 42, "timing": {"prompt_n": 15, "cache_n": 0, "predicted_n": 96, "prompt_ms": 217.83180299999998, "predicted_ms": 3969.005356, "prompt_per_second": 68.86046845969503, "predicted_per_second": 24.18742011896645}},
+            "Code": {"hash": "fb08add0d07cf7036787afddfc780e0a551ad6cd45f4184d256ab88bfd1f9324", "count": 96, "widths": {"4": 13, "2": 2, "6": 10, "10": 1}, "steps": 26, "committed": 95, "draft_ns": 178497358, "verify_ns": 3600649505, "accepted": 69, "timing": {"prompt_n": 37, "cache_n": 0, "predicted_n": 96, "prompt_ms": 238.007465, "predicted_ms": 3807.549871, "prompt_per_second": 155.4573088705432, "predicted_per_second": 25.213064372755525}},
+            "Edit": {"hash": "e95f6aa7c70303e33dd0c0dbb32765827b0cec2232c8209fee4544ba4c4f5000", "count": 96, "widths": {"6": 5, "3": 3, "4": 16, "2": 1}, "steps": 25, "committed": 98, "draft_ns": 349687948, "verify_ns": 3229967344, "accepted": 73, "timing": {"prompt_n": 46, "cache_n": 0, "predicted_n": 96, "prompt_ms": 265.874367, "predicted_ms": 3600.166275, "prompt_per_second": 173.01404614157482, "predicted_per_second": 26.665435056884977}},
+            "Warm Edit": {"hash": "5e732805adcc7d50c05b9941f918fa06f819375cd3deea8c492182878ac0ce03", "count": 96, "widths": {"6": 12, "3": 3, "4": 1, "2": 1, "8": 2, "10": 1}, "steps": 20, "committed": 95, "draft_ns": 100173265, "verify_ns": 2021142553, "accepted": 75, "timing": {"prompt_n": 7, "cache_n": 46, "predicted_n": 96, "prompt_ms": 158.401895, "predicted_ms": 2137.068615, "prompt_per_second": 44.191390513352125, "predicted_per_second": 44.92134661759561}},
+            "Sampled": {"hash": "6cb33c9a7808972c9c02d04942b5c2199ad4436480f669751c8bcceb0913007c", "count": 96, "widths": {"2": 67}, "steps": 67, "committed": 96, "draft_ns": 347404164, "verify_ns": 5946127951, "accepted": 29, "timing": {"prompt_n": 14, "cache_n": 0, "predicted_n": 96, "prompt_ms": 216.923968, "predicted_ms": 6352.781849, "prompt_per_second": 64.53874197986273, "predicted_per_second": 15.111490097068499}}
+          },
+          "idle_ticks": 0,
+          "peak_kib": 14874220,
+          "swap_peak": 0,
+          "min_experts": 256,
+          "idle_cpu_pct": 0.0,
+          "binary": "tuned",
+          "tree_width": 10,
+          "depth": 5,
+          "priced": true
+        },
+        {
+          "run": "qT2",
+          "rows": {
+            "4K": {"hash": "49671524cfdac0ec311ce137e562249d1fdf06cecc436a786fc6c6f9603d9248", "count": 1, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 4096, "cache_n": 0, "predicted_n": 1, "prompt_ms": 25463.701879, "predicted_ms": 0.07422000000000001, "prompt_per_second": 160.85642297666016, "predicted_per_second": 13473.457289140391}},
+            "Prose": {"hash": "1fa056c9c38dd911aff909ea35567bc9827fc81a7186d724b0f04f4c5743f784", "count": 96, "widths": {"2": 53}, "steps": 53, "committed": 95, "draft_ns": 313633237, "verify_ns": 5069407198, "accepted": 42, "timing": {"prompt_n": 15, "cache_n": 0, "predicted_n": 96, "prompt_ms": 264.59358100000003, "predicted_ms": 5419.5306199999995, "prompt_per_second": 56.69071767844587, "predicted_per_second": 17.713711155302967}},
+            "Code": {"hash": "fb08add0d07cf7036787afddfc780e0a551ad6cd45f4184d256ab88bfd1f9324", "count": 96, "widths": {"4": 5, "2": 2, "6": 13, "3": 5, "10": 1}, "steps": 26, "committed": 95, "draft_ns": 304822396, "verify_ns": 4313137990, "accepted": 69, "timing": {"prompt_n": 37, "cache_n": 0, "predicted_n": 96, "prompt_ms": 253.880738, "predicted_ms": 4646.5469840000005, "prompt_per_second": 145.7377203622277, "predicted_per_second": 20.660503451394774}},
+            "Edit": {"hash": "e95f6aa7c70303e33dd0c0dbb32765827b0cec2232c8209fee4544ba4c4f5000", "count": 96, "widths": {"6": 10, "3": 14}, "steps": 24, "committed": 96, "draft_ns": 111806510, "verify_ns": 2238723326, "accepted": 72, "timing": {"prompt_n": 46, "cache_n": 0, "predicted_n": 96, "prompt_ms": 368.52722700000004, "predicted_ms": 2370.5675250000004, "prompt_per_second": 124.82117094702475, "predicted_per_second": 40.49663170847664}},
+            "Warm Edit": {"hash": "5e732805adcc7d50c05b9941f918fa06f819375cd3deea8c492182878ac0ce03", "count": 96, "widths": {"6": 11, "3": 2, "4": 2, "2": 1, "7": 1, "10": 3}, "steps": 20, "committed": 95, "draft_ns": 96814454, "verify_ns": 2094196713, "accepted": 75, "timing": {"prompt_n": 7, "cache_n": 46, "predicted_n": 96, "prompt_ms": 236.567605, "predicted_ms": 2206.880628, "prompt_per_second": 29.58985022484376, "predicted_per_second": 43.50031387379599}},
+            "Sampled": {"hash": "6cb33c9a7808972c9c02d04942b5c2199ad4436480f669751c8bcceb0913007c", "count": 96, "widths": {"2": 67}, "steps": 67, "committed": 96, "draft_ns": 341908461, "verify_ns": 6748660209, "accepted": 29, "timing": {"prompt_n": 14, "cache_n": 0, "predicted_n": 96, "prompt_ms": 220.24740500000001, "predicted_ms": 7151.389972, "prompt_per_second": 63.56488059416636, "predicted_per_second": 13.4239637854838}}
+          },
+          "idle_ticks": 0,
+          "peak_kib": 14886556,
+          "swap_peak": 0,
+          "min_experts": 256,
+          "idle_cpu_pct": 0.0,
+          "binary": "tuned",
+          "tree_width": 10,
+          "depth": 5,
+          "priced": true
+        },
+        {
+          "run": "qT3",
+          "rows": {
+            "4K": {"hash": "49671524cfdac0ec311ce137e562249d1fdf06cecc436a786fc6c6f9603d9248", "count": 1, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 4096, "cache_n": 0, "predicted_n": 1, "prompt_ms": 24765.907645, "predicted_ms": 0.078751, "prompt_per_second": 165.38864873086706, "predicted_per_second": 12698.251450775228}},
+            "Prose": {"hash": "1fa056c9c38dd911aff909ea35567bc9827fc81a7186d724b0f04f4c5743f784", "count": 96, "widths": {"2": 53}, "steps": 53, "committed": 95, "draft_ns": 287864229, "verify_ns": 4203610973, "accepted": 42, "timing": {"prompt_n": 15, "cache_n": 0, "predicted_n": 96, "prompt_ms": 210.400803, "predicted_ms": 4527.697826, "prompt_per_second": 71.29250357471307, "predicted_per_second": 21.202828388574535}},
+            "Code": {"hash": "fb08add0d07cf7036787afddfc780e0a551ad6cd45f4184d256ab88bfd1f9324", "count": 96, "widths": {"4": 17, "2": 2, "6": 2, "5": 5, "3": 3}, "steps": 29, "committed": 95, "draft_ns": 173116343, "verify_ns": 2833556616, "accepted": 66, "timing": {"prompt_n": 37, "cache_n": 0, "predicted_n": 96, "prompt_ms": 309.45979800000003, "predicted_ms": 3034.003336, "prompt_per_second": 119.56318797829758, "predicted_per_second": 31.64136270415755}},
+            "Edit": {"hash": "e95f6aa7c70303e33dd0c0dbb32765827b0cec2232c8209fee4544ba4c4f5000", "count": 96, "widths": {"6": 5, "3": 3, "4": 8, "2": 1, "25": 2}, "steps": 19, "committed": 116, "draft_ns": 82130149, "verify_ns": 2134384480, "accepted": 97, "timing": {"prompt_n": 46, "cache_n": 0, "predicted_n": 96, "prompt_ms": 314.263707, "predicted_ms": 2247.483124, "prompt_per_second": 146.37388592886418, "predicted_per_second": 42.71444754127551}},
+            "Warm Edit": {"hash": "5e732805adcc7d50c05b9941f918fa06f819375cd3deea8c492182878ac0ce03", "count": 96, "widths": {"6": 10, "2": 2, "10": 1, "16": 1, "7": 5}, "steps": 19, "committed": 96, "draft_ns": 347752748, "verify_ns": 3492586107, "accepted": 77, "timing": {"prompt_n": 7, "cache_n": 46, "predicted_n": 96, "prompt_ms": 153.884913, "predicted_ms": 3861.4760850000002, "prompt_per_second": 45.48853986745276, "predicted_per_second": 24.860959355132195}},
+            "Sampled": {"hash": "6cb33c9a7808972c9c02d04942b5c2199ad4436480f669751c8bcceb0913007c", "count": 96, "widths": {"2": 67}, "steps": 67, "committed": 96, "draft_ns": 273776027, "verify_ns": 6151965025, "accepted": 29, "timing": {"prompt_n": 14, "cache_n": 0, "predicted_n": 96, "prompt_ms": 248.41353999999998, "predicted_ms": 6484.279977, "prompt_per_second": 56.35763654428821, "predicted_per_second": 14.80503623232122}}
+          },
+          "idle_ticks": 0,
+          "peak_kib": 14904392,
+          "swap_peak": 0,
+          "min_experts": 256,
+          "idle_cpu_pct": 0.0,
+          "binary": "tuned",
+          "tree_width": 10,
+          "depth": 5,
+          "priced": true
+        },
+        {
+          "run": "qR",
+          "rows": {
+            "4K": {"hash": "49671524cfdac0ec311ce137e562249d1fdf06cecc436a786fc6c6f9603d9248", "count": 1, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 4096, "cache_n": 0, "predicted_n": 1, "prompt_ms": 24960.716582, "predicted_ms": 0.073699, "prompt_per_second": 164.09785298206387, "predicted_per_second": 13568.705138468637}},
+            "Prose": {"hash": "1fa056c9c38dd911aff909ea35567bc9827fc81a7186d724b0f04f4c5743f784", "count": 96, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 15, "cache_n": 0, "predicted_n": 96, "prompt_ms": 215.54758199999998, "predicted_ms": 6175.857936, "prompt_per_second": 69.59020305781023, "predicted_per_second": 15.544399012224945}},
+            "Code": {"hash": "fb08add0d07cf7036787afddfc780e0a551ad6cd45f4184d256ab88bfd1f9324", "count": 96, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 37, "cache_n": 0, "predicted_n": 96, "prompt_ms": 240.223623, "predicted_ms": 6498.526745, "prompt_per_second": 154.02315366794716, "predicted_per_second": 14.772579042451873}},
+            "Edit": {"hash": "e95f6aa7c70303e33dd0c0dbb32765827b0cec2232c8209fee4544ba4c4f5000", "count": 96, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 46, "cache_n": 0, "predicted_n": 96, "prompt_ms": 266.375929, "predicted_ms": 5977.302451, "prompt_per_second": 172.6882761993108, "predicted_per_second": 16.06075663511711}},
+            "Warm Edit": {"hash": "5e732805adcc7d50c05b9941f918fa06f819375cd3deea8c492182878ac0ce03", "count": 96, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 7, "cache_n": 46, "predicted_n": 96, "prompt_ms": 188.909957, "predicted_ms": 4794.285777, "prompt_per_second": 37.05469055821129, "predicted_per_second": 20.023837640331802}},
+            "Sampled": {"hash": "6cb33c9a7808972c9c02d04942b5c2199ad4436480f669751c8bcceb0913007c", "count": 96, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 14, "cache_n": 0, "predicted_n": 96, "prompt_ms": 685.178254, "predicted_ms": 6608.863622999999, "prompt_per_second": 20.432639124591947, "predicted_per_second": 14.52594658874534}}
+          },
+          "idle_ticks": 0,
+          "peak_kib": 14918076,
+          "swap_peak": 0,
+          "min_experts": 256,
+          "idle_cpu_pct": 0.0,
+          "binary": "server",
+          "tree_width": null,
+          "depth": 3,
+          "priced": false
+        }
+      ],
+      "parity": {
+        "A": {
+          "greedy": [15, 15],
+          "sampled": [3, 3]
+        },
+        "B": {
+          "greedy": [15, 15],
+          "sampled": [3, 3]
+        },
+        "T": {
+          "greedy": [15, 15],
+          "sampled": [3, 3]
+        }
+      }
+    },
+    "s": {
+      "summary": {
+        "A": {
+          "4K": {
+            "median_tps": 152.72,
+            "steps": 0,
+            "committed": 0,
+            "accepted_per_step": null,
+            "committed_per_step": null,
+            "draft_ms_per_step": null,
+            "verify_ms_per_step": null,
+            "widths": {}
+          },
+          "Prose": {
+            "median_tps": 8.02,
+            "steps": 170,
+            "committed": 286,
+            "accepted_per_step": 0.682,
+            "committed_per_step": 1.682,
+            "draft_ms_per_step": 3.413,
+            "verify_ms_per_step": 213.201,
+            "widths": {"1": 56, "2": 85, "3": 29}
+          },
+          "Code": {
+            "median_tps": 11.46,
+            "steps": 118,
+            "committed": 287,
+            "accepted_per_step": 1.432,
+            "committed_per_step": 2.432,
+            "draft_ms_per_step": 3.915,
+            "verify_ms_per_step": 215.87,
+            "widths": {"3": 77, "2": 23, "4": 10, "1": 7, "5": 1}
+          },
+          "Edit": {
+            "median_tps": 18.78,
+            "steps": 66,
+            "committed": 301,
+            "accepted_per_step": 3.561,
+            "committed_per_step": 4.561,
+            "draft_ms_per_step": 4.506,
+            "verify_ms_per_step": 240.349,
+            "widths": {"3": 11, "2": 4, "5": 31, "4": 13, "1": 2, "17": 3, "16": 2}
+          },
+          "Warm Edit": {
+            "median_tps": 22.25,
+            "steps": 84,
+            "committed": 288,
+            "accepted_per_step": 2.429,
+            "committed_per_step": 3.429,
+            "draft_ms_per_step": 4.111,
+            "verify_ms_per_step": 153.207,
+            "widths": {"4": 20, "2": 20, "5": 31, "6": 2, "3": 7, "1": 2, "9": 1, "10": 1}
+          },
+          "Sampled": {
+            "median_tps": 12.1,
+            "steps": 184,
+            "committed": 288,
+            "accepted_per_step": 0.565,
+            "committed_per_step": 1.565,
+            "draft_ms_per_step": 2.513,
+            "verify_ms_per_step": 128.493,
+            "widths": {"1": 54, "2": 66, "3": 56, "4": 7, "5": 1}
+          }
+        },
+        "B": {
+          "4K": {
+            "median_tps": 144.48,
+            "steps": 0,
+            "committed": 0,
+            "accepted_per_step": null,
+            "committed_per_step": null,
+            "draft_ms_per_step": null,
+            "verify_ms_per_step": null,
+            "widths": {}
+          },
+          "Prose": {
+            "median_tps": 8.61,
+            "steps": 96,
+            "committed": 294,
+            "accepted_per_step": 2.062,
+            "committed_per_step": 3.062,
+            "draft_ms_per_step": 8.01,
+            "verify_ms_per_step": 344.967,
+            "widths": {"6": 96}
+          },
+          "Code": {
+            "median_tps": 10.43,
+            "steps": 77,
+            "committed": 287,
+            "accepted_per_step": 2.727,
+            "committed_per_step": 3.727,
+            "draft_ms_per_step": 10.006,
+            "verify_ms_per_step": 361.335,
+            "widths": {"7": 2, "6": 75}
+          },
+          "Edit": {
+            "median_tps": 19.65,
+            "steps": 57,
+            "committed": 289,
+            "accepted_per_step": 4.07,
+            "committed_per_step": 5.07,
+            "draft_ms_per_step": 8.207,
+            "verify_ms_per_step": 255.907,
+            "widths": {"6": 57}
+          },
+          "Warm Edit": {
+            "median_tps": 18.51,
+            "steps": 59,
+            "committed": 289,
+            "accepted_per_step": 3.898,
+            "committed_per_step": 4.898,
+            "draft_ms_per_step": 11.952,
+            "verify_ms_per_step": 236.215,
+            "widths": {"7": 1, "6": 58}
+          },
+          "Sampled": {
+            "median_tps": 8.62,
+            "steps": 140,
+            "committed": 288,
+            "accepted_per_step": 1.057,
+            "committed_per_step": 2.057,
+            "draft_ms_per_step": 9.072,
+            "verify_ms_per_step": 233.578,
+            "widths": {"6": 140}
+          }
+        }
+      },
+      "runs": [
+        {
+          "run": "sA2",
+          "rows": {
+            "4K": {"hash": "49671524cfdac0ec311ce137e562249d1fdf06cecc436a786fc6c6f9603d9248", "count": 1, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 4096, "cache_n": 0, "predicted_n": 1, "prompt_ms": 27483.530542, "predicted_ms": 0.078439, "prompt_per_second": 149.0347098507065, "predicted_per_second": 12748.760183072198}},
+            "Prose": {"hash": "1fa056c9c38dd911aff909ea35567bc9827fc81a7186d724b0f04f4c5743f784", "count": 96, "widths": {"1": 20, "2": 38, "3": 2}, "steps": 60, "committed": 95, "draft_ns": 183913870, "verify_ns": 11413024759, "accepted": 35, "timing": {"prompt_n": 15, "cache_n": 0, "predicted_n": 96, "prompt_ms": 902.497108, "predicted_ms": 11639.003906, "prompt_per_second": 16.620551874388944, "predicted_per_second": 8.248128514718621}},
+            "Code": {"hash": "f17971029cfbc1f05a2d8a922d8560abbedc3a5031be012db5c79e4b21da3209", "count": 96, "widths": {"3": 18, "2": 8, "4": 10, "1": 2}, "steps": 38, "committed": 95, "draft_ns": 162324688, "verify_ns": 7795791597, "accepted": 57, "timing": {"prompt_n": 37, "cache_n": 0, "predicted_n": 96, "prompt_ms": 1054.492887, "predicted_ms": 7990.862456000001, "prompt_per_second": 35.087955979735305, "predicted_per_second": 12.013721989159965}},
+            "Edit": {"hash": "e95f6aa7c70303e33dd0c0dbb32765827b0cec2232c8209fee4544ba4c4f5000", "count": 96, "widths": {"3": 2, "2": 1, "5": 9, "4": 5, "1": 1, "17": 2}, "steps": 20, "committed": 106, "draft_ns": 149193777, "verify_ns": 4741108056, "accepted": 86, "timing": {"prompt_n": 46, "cache_n": 0, "predicted_n": 96, "prompt_ms": 1006.8644760000001, "predicted_ms": 4918.251547, "prompt_per_second": 45.686386893641874, "predicted_per_second": 19.519131765140685}},
+            "Warm Edit": {"hash": "2d38b694d10e66e129ef31fb75b4440d1d59b9b1eb3b83385326e0d0a2694b23", "count": 96, "widths": {"4": 2, "2": 17, "5": 11, "6": 1, "3": 2, "1": 1}, "steps": 34, "committed": 95, "draft_ns": 81555062, "verify_ns": 4752544680, "accepted": 61, "timing": {"prompt_n": 7, "cache_n": 46, "predicted_n": 96, "prompt_ms": 591.669161, "predicted_ms": 4858.025501, "prompt_per_second": 11.830936038932744, "predicted_per_second": 19.761114876864866}},
+            "Sampled": {"hash": "7f1067e63834cec3cf5140d7023807f378d23483ba6b3e846c4a60a9c761e3c5", "count": 96, "widths": {"1": 17, "2": 18, "3": 24, "4": 1}, "steps": 60, "committed": 96, "draft_ns": 134056946, "verify_ns": 7751764744, "accepted": 36, "timing": {"prompt_n": 14, "cache_n": 0, "predicted_n": 96, "prompt_ms": 839.8662959999999, "predicted_ms": 7934.132702, "prompt_per_second": 16.669319946135808, "predicted_per_second": 12.099621169154478}}
+          },
+          "idle_ticks": 0,
+          "peak_kib": 12792424,
+          "swap_peak": 0,
+          "min_experts": 192,
+          "idle_cpu_pct": 0.0,
+          "binary": "server",
+          "tree_width": null,
+          "depth": 3,
+          "priced": false
+        },
+        {
+          "run": "sB2",
+          "rows": {
+            "4K": {"hash": "49671524cfdac0ec311ce137e562249d1fdf06cecc436a786fc6c6f9603d9248", "count": 1, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 4096, "cache_n": 0, "predicted_n": 1, "prompt_ms": 28349.066043, "predicted_ms": 0.08734399999999999, "prompt_per_second": 144.48447768216306, "predicted_per_second": 11448.983330280273}},
+            "Prose": {"hash": "1fa056c9c38dd911aff909ea35567bc9827fc81a7186d724b0f04f4c5743f784", "count": 96, "widths": {"6": 32}, "steps": 32, "committed": 98, "draft_ns": 200942738, "verify_ns": 10645895279, "accepted": 66, "timing": {"prompt_n": 15, "cache_n": 0, "predicted_n": 96, "prompt_ms": 831.311301, "predicted_ms": 10891.605512, "prompt_per_second": 18.043782133066422, "predicted_per_second": 8.81412753098985}},
+            "Code": {"hash": "f17971029cfbc1f05a2d8a922d8560abbedc3a5031be012db5c79e4b21da3209", "count": 96, "widths": {"7": 1, "6": 25}, "steps": 26, "committed": 96, "draft_ns": 156430251, "verify_ns": 9004458914, "accepted": 70, "timing": {"prompt_n": 37, "cache_n": 0, "predicted_n": 96, "prompt_ms": 733.838005, "predicted_ms": 9202.210734, "prompt_per_second": 50.4198470887318, "predicted_per_second": 10.432275762312488}},
+            "Edit": {"hash": "e95f6aa7c70303e33dd0c0dbb32765827b0cec2232c8209fee4544ba4c4f5000", "count": 96, "widths": {"6": 19}, "steps": 19, "committed": 96, "draft_ns": 239244228, "verify_ns": 4622240207, "accepted": 77, "timing": {"prompt_n": 46, "cache_n": 0, "predicted_n": 96, "prompt_ms": 939.769492, "predicted_ms": 4885.111239999999, "prompt_per_second": 48.94817334632097, "predicted_per_second": 19.651548405681755}},
+            "Warm Edit": {"hash": "2d38b694d10e66e129ef31fb75b4440d1d59b9b1eb3b83385326e0d0a2694b23", "count": 96, "widths": {"7": 1, "6": 19}, "steps": 20, "committed": 97, "draft_ns": 196534260, "verify_ns": 5166601880, "accepted": 77, "timing": {"prompt_n": 7, "cache_n": 46, "predicted_n": 96, "prompt_ms": 386.81136599999996, "predicted_ms": 5385.311262, "prompt_per_second": 18.096676094052523, "predicted_per_second": 17.826267662075203}},
+            "Sampled": {"hash": "7f1067e63834cec3cf5140d7023807f378d23483ba6b3e846c4a60a9c761e3c5", "count": 96, "widths": {"6": 47}, "steps": 47, "committed": 96, "draft_ns": 489505184, "verify_ns": 10600471110, "accepted": 49, "timing": {"prompt_n": 14, "cache_n": 0, "predicted_n": 96, "prompt_ms": 691.787568, "predicted_ms": 11137.974076, "prompt_per_second": 20.237426411802762, "predicted_per_second": 8.619161738476288}}
+          },
+          "idle_ticks": 0,
+          "peak_kib": 12727292,
+          "swap_peak": 0,
+          "min_experts": 192,
+          "idle_cpu_pct": 0.0,
+          "binary": "server",
+          "tree_width": 10,
+          "depth": 5,
+          "priced": false
+        },
+        {
+          "run": "sB3",
+          "rows": {
+            "4K": {"hash": "49671524cfdac0ec311ce137e562249d1fdf06cecc436a786fc6c6f9603d9248", "count": 1, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 4096, "cache_n": 0, "predicted_n": 1, "prompt_ms": 25787.907699000003, "predicted_ms": 0.06916699999999999, "prompt_per_second": 158.8341345024604, "predicted_per_second": 14457.76164934145}},
+            "Prose": {"hash": "1fa056c9c38dd911aff909ea35567bc9827fc81a7186d724b0f04f4c5743f784", "count": 96, "widths": {"6": 32}, "steps": 32, "committed": 98, "draft_ns": 327762732, "verify_ns": 11602031031, "accepted": 66, "timing": {"prompt_n": 15, "cache_n": 0, "predicted_n": 96, "prompt_ms": 891.024185, "predicted_ms": 11974.467352, "prompt_per_second": 16.834559883467136, "predicted_per_second": 8.017058060120386}},
+            "Code": {"hash": "fb08add0d07cf7036787afddfc780e0a551ad6cd45f4184d256ab88bfd1f9324", "count": 96, "widths": {"6": 25}, "steps": 25, "committed": 95, "draft_ns": 438666734, "verify_ns": 10347094494, "accepted": 70, "timing": {"prompt_n": 37, "cache_n": 0, "predicted_n": 96, "prompt_ms": 690.172072, "predicted_ms": 10817.338323, "prompt_per_second": 53.60981920462294, "predicted_per_second": 8.87464153690037}},
+            "Edit": {"hash": "e95f6aa7c70303e33dd0c0dbb32765827b0cec2232c8209fee4544ba4c4f5000", "count": 96, "widths": {"6": 19}, "steps": 19, "committed": 97, "draft_ns": 110831970, "verify_ns": 4532865751, "accepted": 78, "timing": {"prompt_n": 46, "cache_n": 0, "predicted_n": 96, "prompt_ms": 1141.907166, "predicted_ms": 4663.586414, "prompt_per_second": 40.28348483102522, "predicted_per_second": 20.585015796385754}},
+            "Warm Edit": {"hash": "5e732805adcc7d50c05b9941f918fa06f819375cd3deea8c492182878ac0ce03", "count": 96, "widths": {"6": 19}, "steps": 19, "committed": 95, "draft_ns": 260612096, "verify_ns": 4908566053, "accepted": 76, "timing": {"prompt_n": 7, "cache_n": 46, "predicted_n": 96, "prompt_ms": 747.836097, "predicted_ms": 5187.044527, "prompt_per_second": 9.360339823232684, "predicted_per_second": 18.507649105438265}},
+            "Sampled": {"hash": "6cb33c9a7808972c9c02d04942b5c2199ad4436480f669751c8bcceb0913007c", "count": 96, "widths": {"6": 46}, "steps": 46, "committed": 96, "draft_ns": 313136644, "verify_ns": 10209079686, "accepted": 50, "timing": {"prompt_n": 14, "cache_n": 0, "predicted_n": 96, "prompt_ms": 721.828538, "predicted_ms": 10569.359365, "prompt_per_second": 19.395187725315456, "predicted_per_second": 9.0828589212228}}
+          },
+          "idle_ticks": 0,
+          "peak_kib": 12703844,
+          "swap_peak": 0,
+          "min_experts": 192,
+          "idle_cpu_pct": 0.0,
+          "binary": "server",
+          "tree_width": 10,
+          "depth": 5,
+          "priced": false
+        },
+        {
+          "run": "sA3",
+          "rows": {
+            "4K": {"hash": "49671524cfdac0ec311ce137e562249d1fdf06cecc436a786fc6c6f9603d9248", "count": 1, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 4096, "cache_n": 0, "predicted_n": 1, "prompt_ms": 26020.375432, "predicted_ms": 0.07437500000000001, "prompt_per_second": 157.41509997441148, "predicted_per_second": 13445.378151260502}},
+            "Prose": {"hash": "1fa056c9c38dd911aff909ea35567bc9827fc81a7186d724b0f04f4c5743f784", "count": 96, "widths": {"1": 17, "2": 7, "3": 26}, "steps": 50, "committed": 96, "draft_ns": 231764974, "verify_ns": 11705388271, "accepted": 46, "timing": {"prompt_n": 15, "cache_n": 0, "predicted_n": 96, "prompt_ms": 1248.491835, "predicted_ms": 11974.614822, "prompt_per_second": 12.014495873735529, "predicted_per_second": 8.016959328297299}},
+            "Code": {"hash": "fb08add0d07cf7036787afddfc780e0a551ad6cd45f4184d256ab88bfd1f9324", "count": 96, "widths": {"3": 33, "2": 3, "1": 2}, "steps": 38, "committed": 97, "draft_ns": 188855940, "verify_ns": 9441980298, "accepted": 59, "timing": {"prompt_n": 37, "cache_n": 0, "predicted_n": 96, "prompt_ms": 1030.860386, "predicted_ms": 9660.662691000001, "prompt_per_second": 35.892348277703626, "predicted_per_second": 9.937206490962037}},
+            "Edit": {"hash": "e95f6aa7c70303e33dd0c0dbb32765827b0cec2232c8209fee4544ba4c4f5000", "count": 96, "widths": {"3": 6, "2": 1, "5": 14, "16": 1, "4": 1}, "steps": 23, "committed": 97, "draft_ns": 84864563, "verify_ns": 6103980740, "accepted": 74, "timing": {"prompt_n": 46, "cache_n": 0, "predicted_n": 96, "prompt_ms": 943.99486, "predicted_ms": 6222.875808000001, "prompt_per_second": 48.729078885026986, "predicted_per_second": 15.426950972825843}},
+            "Warm Edit": {"hash": "5e732805adcc7d50c05b9941f918fa06f819375cd3deea8c492182878ac0ce03", "count": 96, "widths": {"4": 6, "2": 2, "5": 11, "6": 1, "3": 3, "9": 1, "10": 1}, "steps": 25, "committed": 98, "draft_ns": 171280397, "verify_ns": 4122201565, "accepted": 73, "timing": {"prompt_n": 7, "cache_n": 46, "predicted_n": 96, "prompt_ms": 469.74251, "predicted_ms": 4314.487333, "prompt_per_second": 14.901780977838264, "predicted_per_second": 22.250615795237056}},
+            "Sampled": {"hash": "6cb33c9a7808972c9c02d04942b5c2199ad4436480f669751c8bcceb0913007c", "count": 96, "widths": {"1": 20, "2": 26, "3": 17}, "steps": 63, "committed": 96, "draft_ns": 108866010, "verify_ns": 7083970270, "accepted": 33, "timing": {"prompt_n": 14, "cache_n": 0, "predicted_n": 96, "prompt_ms": 680.7833129999999, "predicted_ms": 7240.618693, "prompt_per_second": 20.56454635808619, "predicted_per_second": 13.258535502333487}}
+          },
+          "idle_ticks": 0,
+          "peak_kib": 12736652,
+          "swap_peak": 0,
+          "min_experts": 192,
+          "idle_cpu_pct": 0.0,
+          "binary": "server",
+          "tree_width": null,
+          "depth": 3,
+          "priced": false
+        },
+        {
+          "run": "sA4",
+          "rows": {
+            "4K": {"hash": "49671524cfdac0ec311ce137e562249d1fdf06cecc436a786fc6c6f9603d9248", "count": 1, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 4096, "cache_n": 0, "predicted_n": 1, "prompt_ms": 26821.134886, "predicted_ms": 0.071303, "prompt_per_second": 152.71538722763054, "predicted_per_second": 14024.655344094917}},
+            "Prose": {"hash": "1fa056c9c38dd911aff909ea35567bc9827fc81a7186d724b0f04f4c5743f784", "count": 96, "widths": {"1": 19, "2": 40, "3": 1}, "steps": 60, "committed": 95, "draft_ns": 164493192, "verify_ns": 13125727266, "accepted": 35, "timing": {"prompt_n": 15, "cache_n": 0, "predicted_n": 96, "prompt_ms": 823.528463, "predicted_ms": 13331.492335, "prompt_per_second": 18.214306698468054, "predicted_per_second": 7.200994276384588}},
+            "Code": {"hash": "f17971029cfbc1f05a2d8a922d8560abbedc3a5031be012db5c79e4b21da3209", "count": 96, "widths": {"3": 26, "2": 12, "5": 1, "1": 3}, "steps": 42, "committed": 95, "draft_ns": 110797068, "verify_ns": 8234829699, "accepted": 53, "timing": {"prompt_n": 37, "cache_n": 0, "predicted_n": 96, "prompt_ms": 1410.9811770000001, "predicted_ms": 8377.632092, "prompt_per_second": 26.222887025799064, "predicted_per_second": 11.459085209969137}},
+            "Edit": {"hash": "e95f6aa7c70303e33dd0c0dbb32765827b0cec2232c8209fee4544ba4c4f5000", "count": 96, "widths": {"3": 3, "2": 2, "4": 7, "16": 1, "1": 1, "5": 8, "17": 1}, "steps": 23, "committed": 98, "draft_ns": 63347992, "verify_ns": 5017927419, "accepted": 75, "timing": {"prompt_n": 46, "cache_n": 0, "predicted_n": 96, "prompt_ms": 816.1577580000001, "predicted_ms": 5112.623595, "prompt_per_second": 56.3616525715853, "predicted_per_second": 18.777052176085338}},
+            "Warm Edit": {"hash": "2d38b694d10e66e129ef31fb75b4440d1d59b9b1eb3b83385326e0d0a2694b23", "count": 96, "widths": {"4": 12, "2": 1, "5": 9, "3": 2, "1": 1}, "steps": 25, "committed": 95, "draft_ns": 92493194, "verify_ns": 3994610579, "accepted": 70, "timing": {"prompt_n": 7, "cache_n": 46, "predicted_n": 96, "prompt_ms": 426.150235, "predicted_ms": 4105.45369, "prompt_per_second": 16.426131971979316, "predicted_per_second": 23.38353011601015}},
+            "Sampled": {"hash": "7f1067e63834cec3cf5140d7023807f378d23483ba6b3e846c4a60a9c761e3c5", "count": 96, "widths": {"1": 17, "2": 22, "3": 15, "4": 6, "5": 1}, "steps": 61, "committed": 96, "draft_ns": 219513388, "verify_ns": 8806918274, "accepted": 35, "timing": {"prompt_n": 14, "cache_n": 0, "predicted_n": 96, "prompt_ms": 739.800071, "predicted_ms": 9077.198477, "prompt_per_second": 18.92403170639869, "predicted_per_second": 10.575950304848668}}
+          },
+          "idle_ticks": 0,
+          "peak_kib": 12710712,
+          "swap_peak": 0,
+          "min_experts": 192,
+          "idle_cpu_pct": 0.0,
+          "binary": "server",
+          "tree_width": null,
+          "depth": 3,
+          "priced": false
+        },
+        {
+          "run": "sB4",
+          "rows": {
+            "4K": {"hash": "49671524cfdac0ec311ce137e562249d1fdf06cecc436a786fc6c6f9603d9248", "count": 1, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 4096, "cache_n": 0, "predicted_n": 1, "prompt_ms": 28388.726621, "predicted_ms": 0.078334, "prompt_per_second": 144.2826250956274, "predicted_per_second": 12765.848801286797}},
+            "Prose": {"hash": "1fa056c9c38dd911aff909ea35567bc9827fc81a7186d724b0f04f4c5743f784", "count": 96, "widths": {"6": 32}, "steps": 32, "committed": 98, "draft_ns": 240218865, "verify_ns": 10868942845, "accepted": 66, "timing": {"prompt_n": 15, "cache_n": 0, "predicted_n": 96, "prompt_ms": 786.50363, "predicted_ms": 11151.452836, "prompt_per_second": 19.071749230197447, "predicted_per_second": 8.608743758489048}},
+            "Code": {"hash": "f17971029cfbc1f05a2d8a922d8560abbedc3a5031be012db5c79e4b21da3209", "count": 96, "widths": {"7": 1, "6": 25}, "steps": 26, "committed": 96, "draft_ns": 175381293, "verify_ns": 8471272854, "accepted": 70, "timing": {"prompt_n": 37, "cache_n": 0, "predicted_n": 96, "prompt_ms": 628.598035, "predicted_ms": 8686.47539, "prompt_per_second": 58.86114486501696, "predicted_per_second": 11.051663153333356}},
+            "Edit": {"hash": "e95f6aa7c70303e33dd0c0dbb32765827b0cec2232c8209fee4544ba4c4f5000", "count": 96, "widths": {"6": 19}, "steps": 19, "committed": 96, "draft_ns": 117733918, "verify_ns": 5431618251, "accepted": 77, "timing": {"prompt_n": 46, "cache_n": 0, "predicted_n": 96, "prompt_ms": 1040.0935040000002, "predicted_ms": 5570.482027999999, "prompt_per_second": 44.22679290188125, "predicted_per_second": 17.233697105108046}},
+            "Warm Edit": {"hash": "2d38b694d10e66e129ef31fb75b4440d1d59b9b1eb3b83385326e0d0a2694b23", "count": 96, "widths": {"6": 20}, "steps": 20, "committed": 97, "draft_ns": 248023316, "verify_ns": 3861539924, "accepted": 77, "timing": {"prompt_n": 7, "cache_n": 46, "predicted_n": 96, "prompt_ms": 444.372527, "predicted_ms": 4131.040808, "prompt_per_second": 15.752548986899905, "predicted_per_second": 23.238695636724394}},
+            "Sampled": {"hash": "7f1067e63834cec3cf5140d7023807f378d23483ba6b3e846c4a60a9c761e3c5", "count": 96, "widths": {"6": 47}, "steps": 47, "committed": 96, "draft_ns": 467433162, "verify_ns": 11891389069, "accepted": 49, "timing": {"prompt_n": 14, "cache_n": 0, "predicted_n": 96, "prompt_ms": 664.177234, "predicted_ms": 12407.539321, "prompt_per_second": 21.078711047780356, "predicted_per_second": 7.737231171818101}}
+          },
+          "idle_ticks": 0,
+          "peak_kib": 12712428,
+          "swap_peak": 0,
+          "min_experts": 192,
+          "idle_cpu_pct": 0.0,
+          "binary": "server",
+          "tree_width": 10,
+          "depth": 5,
+          "priced": false
+        },
+        {
+          "run": "sP",
+          "rows": {
+            "4K": {"hash": "49671524cfdac0ec311ce137e562249d1fdf06cecc436a786fc6c6f9603d9248", "count": 1, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 4096, "cache_n": 0, "predicted_n": 1, "prompt_ms": 25398.915908, "predicted_ms": 0.07536499999999999, "prompt_per_second": 161.26672551051152, "predicted_per_second": 13268.758707622905}},
+            "Prose": {"hash": "1fa056c9c38dd911aff909ea35567bc9827fc81a7186d724b0f04f4c5743f784", "count": 96, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 15, "cache_n": 0, "predicted_n": 96, "prompt_ms": 866.2344589999999, "predicted_ms": 14172.423348, "prompt_per_second": 17.31632798043653, "predicted_per_second": 6.773718060965731}},
+            "Code": {"hash": "fb08add0d07cf7036787afddfc780e0a551ad6cd45f4184d256ab88bfd1f9324", "count": 96, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 37, "cache_n": 0, "predicted_n": 96, "prompt_ms": 734.5671110000001, "predicted_ms": 11427.410244, "prompt_per_second": 50.36980208606154, "predicted_per_second": 8.400853557384545}},
+            "Edit": {"hash": "e95f6aa7c70303e33dd0c0dbb32765827b0cec2232c8209fee4544ba4c4f5000", "count": 96, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 46, "cache_n": 0, "predicted_n": 96, "prompt_ms": 919.437841, "predicted_ms": 9511.255792, "prompt_per_second": 50.030570799619724, "predicted_per_second": 10.093304406842515}},
+            "Warm Edit": {"hash": "5e732805adcc7d50c05b9941f918fa06f819375cd3deea8c492182878ac0ce03", "count": 96, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 7, "cache_n": 46, "predicted_n": 96, "prompt_ms": 415.120008, "predicted_ms": 7882.943079000001, "prompt_per_second": 16.862593623769634, "predicted_per_second": 12.178192717862196}},
+            "Sampled": {"hash": "6cb33c9a7808972c9c02d04942b5c2199ad4436480f669751c8bcceb0913007c", "count": 96, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 14, "cache_n": 0, "predicted_n": 96, "prompt_ms": 775.663, "predicted_ms": 9306.015115999999, "prompt_per_second": 18.049075436110783, "predicted_per_second": 10.31590845311926}}
+          },
+          "idle_ticks": 0,
+          "peak_kib": 11999976,
+          "swap_peak": 0,
+          "min_experts": 192,
+          "idle_cpu_pct": 0.0,
+          "binary": "server",
+          "tree_width": null,
+          "depth": 0,
+          "priced": false
+        },
+        {
+          "run": "sP2",
+          "rows": {
+            "4K": {"hash": "49671524cfdac0ec311ce137e562249d1fdf06cecc436a786fc6c6f9603d9248", "count": 1, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 4096, "cache_n": 0, "predicted_n": 1, "prompt_ms": 28900.651410000002, "predicted_ms": 0.07828199999999999, "prompt_per_second": 141.7269092620774, "predicted_per_second": 12774.328709026342}},
+            "Prose": {"hash": "1fa056c9c38dd911aff909ea35567bc9827fc81a7186d724b0f04f4c5743f784", "count": 96, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 15, "cache_n": 0, "predicted_n": 96, "prompt_ms": 929.240363, "predicted_ms": 13147.937551, "prompt_per_second": 16.14221744691906, "predicted_per_second": 7.301525401046529}},
+            "Code": {"hash": "fb08add0d07cf7036787afddfc780e0a551ad6cd45f4184d256ab88bfd1f9324", "count": 96, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 37, "cache_n": 0, "predicted_n": 96, "prompt_ms": 778.162409, "predicted_ms": 10924.968134, "prompt_per_second": 47.54791489805826, "predicted_per_second": 8.787210985195905}},
+            "Edit": {"hash": "e95f6aa7c70303e33dd0c0dbb32765827b0cec2232c8209fee4544ba4c4f5000", "count": 96, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 46, "cache_n": 0, "predicted_n": 96, "prompt_ms": 759.516263, "predicted_ms": 8161.564686000001, "prompt_per_second": 60.56486508702974, "predicted_per_second": 11.76245042383531}},
+            "Warm Edit": {"hash": "5e732805adcc7d50c05b9941f918fa06f819375cd3deea8c492182878ac0ce03", "count": 96, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 7, "cache_n": 46, "predicted_n": 96, "prompt_ms": 311.392284, "predicted_ms": 7866.506385, "prompt_per_second": 22.479683536410295, "predicted_per_second": 12.203638477056929}},
+            "Sampled": {"hash": "6cb33c9a7808972c9c02d04942b5c2199ad4436480f669751c8bcceb0913007c", "count": 96, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 14, "cache_n": 0, "predicted_n": 96, "prompt_ms": 975.98136, "predicted_ms": 9627.407336999999, "prompt_per_second": 14.344536252208751, "predicted_per_second": 9.97153196489914}}
+          },
+          "idle_ticks": 0,
+          "peak_kib": 12024712,
+          "swap_peak": 0,
+          "min_experts": 192,
+          "idle_cpu_pct": 0.0,
+          "binary": "server",
+          "tree_width": null,
+          "depth": 0,
+          "priced": false
+        },
+        {
+          "run": "sP3",
+          "rows": {
+            "4K": {"hash": "49671524cfdac0ec311ce137e562249d1fdf06cecc436a786fc6c6f9603d9248", "count": 1, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 4096, "cache_n": 0, "predicted_n": 1, "prompt_ms": 26071.280801, "predicted_ms": 0.071824, "prompt_per_second": 157.1077397871029, "predicted_per_second": 13922.92269993317}},
+            "Prose": {"hash": "1fa056c9c38dd911aff909ea35567bc9827fc81a7186d724b0f04f4c5743f784", "count": 96, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 15, "cache_n": 0, "predicted_n": 96, "prompt_ms": 1013.361527, "predicted_ms": 13539.503996000001, "prompt_per_second": 14.802219741267125, "predicted_per_second": 7.090363135042572}},
+            "Code": {"hash": "fb08add0d07cf7036787afddfc780e0a551ad6cd45f4184d256ab88bfd1f9324", "count": 96, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 37, "cache_n": 0, "predicted_n": 96, "prompt_ms": 893.2854289999999, "predicted_ms": 12397.376441, "prompt_per_second": 41.420131571406166, "predicted_per_second": 7.7435738486179595}},
+            "Edit": {"hash": "e95f6aa7c70303e33dd0c0dbb32765827b0cec2232c8209fee4544ba4c4f5000", "count": 96, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 46, "cache_n": 0, "predicted_n": 96, "prompt_ms": 903.440791, "predicted_ms": 9653.657790000001, "prompt_per_second": 50.91645236549874, "predicted_per_second": 9.944417140976777}},
+            "Warm Edit": {"hash": "5e732805adcc7d50c05b9941f918fa06f819375cd3deea8c492182878ac0ce03", "count": 96, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 7, "cache_n": 46, "predicted_n": 96, "prompt_ms": 392.790694, "predicted_ms": 7889.862363, "prompt_per_second": 17.821196140660096, "predicted_per_second": 12.167512636240396}},
+            "Sampled": {"hash": "6cb33c9a7808972c9c02d04942b5c2199ad4436480f669751c8bcceb0913007c", "count": 96, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 14, "cache_n": 0, "predicted_n": 96, "prompt_ms": 666.720208, "predicted_ms": 8149.832676000001, "prompt_per_second": 20.99831358343949, "predicted_per_second": 11.779382941530221}}
+          },
+          "idle_ticks": 0,
+          "peak_kib": 12042480,
+          "swap_peak": 0,
+          "min_experts": 192,
+          "idle_cpu_pct": 0.0,
+          "binary": "server",
+          "tree_width": null,
+          "depth": 0,
+          "priced": false
+        },
+        {
+          "run": "sR",
+          "rows": {
+            "4K": {"hash": "49671524cfdac0ec311ce137e562249d1fdf06cecc436a786fc6c6f9603d9248", "count": 1, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 4096, "cache_n": 0, "predicted_n": 1, "prompt_ms": 50807.87736, "predicted_ms": 0.08218800000000001, "prompt_per_second": 80.61742022753143, "predicted_per_second": 12167.226359079183}},
+            "Prose": {"hash": "1fa056c9c38dd911aff909ea35567bc9827fc81a7186d724b0f04f4c5743f784", "count": 96, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 15, "cache_n": 0, "predicted_n": 96, "prompt_ms": 887.811075, "predicted_ms": 12075.287562, "prompt_per_second": 16.895486463716395, "predicted_per_second": 7.950121229585009}},
+            "Code": {"hash": "fb08add0d07cf7036787afddfc780e0a551ad6cd45f4184d256ab88bfd1f9324", "count": 96, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 37, "cache_n": 0, "predicted_n": 96, "prompt_ms": 987.9329100000001, "predicted_ms": 10734.288881999999, "prompt_per_second": 37.45193588094964, "predicted_per_second": 8.94330318992807}},
+            "Edit": {"hash": "e95f6aa7c70303e33dd0c0dbb32765827b0cec2232c8209fee4544ba4c4f5000", "count": 96, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 46, "cache_n": 0, "predicted_n": 96, "prompt_ms": 1133.8622579999999, "predicted_ms": 8487.067953, "prompt_per_second": 40.56930167261992, "predicted_per_second": 11.31132689541693}},
+            "Warm Edit": {"hash": "5e732805adcc7d50c05b9941f918fa06f819375cd3deea8c492182878ac0ce03", "count": 96, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 7, "cache_n": 46, "predicted_n": 96, "prompt_ms": 451.16459599999996, "predicted_ms": 7989.972916, "prompt_per_second": 15.515401833525079, "predicted_per_second": 12.015059501360643}},
+            "Sampled": {"hash": "6cb33c9a7808972c9c02d04942b5c2199ad4436480f669751c8bcceb0913007c", "count": 96, "widths": {}, "steps": 0, "committed": 0, "draft_ns": 0, "verify_ns": 0, "accepted": 0, "timing": {"prompt_n": 14, "cache_n": 0, "predicted_n": 96, "prompt_ms": 713.5545989999999, "predicted_ms": 10162.855376, "prompt_per_second": 19.62008235896746, "predicted_per_second": 9.446164138742734}}
+          },
+          "idle_ticks": 0,
+          "peak_kib": 12671056,
+          "swap_peak": 0,
+          "min_experts": 192,
+          "idle_cpu_pct": 0.0,
+          "binary": "server",
+          "tree_width": null,
+          "depth": 3,
+          "priced": false
+        }
+      ],
+      "parity": {
+        "A": {
+          "greedy": [11, 15],
+          "sampled": [1, 3]
+        },
+        "B": {
+          "greedy": [11, 15],
+          "sampled": [1, 3]
+        }
+      }
+    }
+  },
+  "clock_ticks_per_second": 100,
+  "hardware": "Snapdragon X Elite, Linux aarch64",
+  "run_settings": {
+    "q": {
+      "memory_max_gib": 27,
+      "prefill": "CPU"
+    },
+    "s": {
+      "memory_max_gib": 16,
+      "prefill": "CPU",
+      "expert_ceiling_mib": 8610,
+      "minimum_slots": 192
+    },
+    "u": {
+      "memory_max_gib": 27,
+      "prefill": "device",
+      "dense_budget_mib": 256
+    },
+    "x": {
+      "memory_max_gib": 27,
+      "prefill": "device",
+      "dense_budget_mib": 2560
+    }
+  },
+  "control": "UD only. Repeat Sampled with temperature zero.",
+  "units": {
+    "peak_kib": "process VmHWM KiB",
+    "swap_peak": "cgroup bytes",
+    "draft_ns": "total ns including planning and catch-up",
+    "verify_ns": "total ns including selection",
+    "widths": "row count to steps",
+    "idle_ticks": "process user plus system ticks"
+  },
+  "replay": {
+    "x": {
+      "test": "native_mtp_full_row_replay",
+      "prefill": "2842be0b383bfab59716baf08dc3786871fc329da9ddf878bd18f83447f86185",
+      "width_hashes": {
+        "2": "fffe4c92420f3510fb532a40e02409ef011481b062df4aff4718162bd3414258",
+        "4": "57d48c8f59d9ed16b8091d64fb739ed366b483e88c23d931c968aa8008251600",
+        "8": "dbcee384b80c3ab3e30c98a57efcb5f2ebf9daba43df0ecfe9bd2f2dfde4757c",
+        "25": "d37941d0f4b95b6547d90b82f33863c5b079605977b7f0a9eab11ca864e3165e"
+      },
+      "rows": 39,
+      "vocab": 248320,
+      "max_ulp": 0,
+      "swap_peak": 0
+    },
+    "u": {
+      "test": "native_mtp_full_row_replay",
+      "prefill": "8cb43b89c4b615104e65b76011fdf70f00e8db7339ea8bc1faab530b44450313",
+      "width_hashes": {
+        "2": "90acbde671331daeef8018ba14d99a51f9877047b310f9779a44d54807949136",
+        "4": "4ef25aa05bb4fe66eebf1bc0fb4a5c2998e06b1aa851067eb573bb4b2cc17f93",
+        "8": "c0266bcfb8573e7cf7ad6bf60ca8974d2f8a0a8ae5310b951aaf97946164f3d3",
+        "25": "369f39d419e222b662592acf4a654e4a771a554784793124a115882854352ffb"
+      },
+      "rows": 39,
+      "vocab": 248320,
+      "max_ulp": 0,
+      "swap_peak": 0
+    }
+  },
+  "candidate_commit": "6e893f817104edc33c8e2fd4b0d69eb26830eca0",
+  "comparison": "P for Q3, R for UD. Exclude final switch checks ending in 5 from pooled results."
+}
