@@ -18,7 +18,9 @@ use gpui::{AppContext, Context, Entity, Image, ImageFormat, ScrollHandle, Window
 use gpui_component::input::{InputEvent, InputState};
 use serde_json::{Value as Json, json};
 use std::sync::Arc;
-use theme::{Palette, Settings};
+use theme::{Appearance, Palette, Settings};
+#[path = "../../../../../crates/oxe-cli/src/preferences.rs"]
+mod preferences;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
@@ -43,8 +45,14 @@ enum Mode {
 }
 const RESOLUTIONS: [usize; 4] = [512, 1024, 2048, 4096];
 const QUALITY: [&str; 3] = ["fast", "turbo", "strict"];
-const PRESETS: [(&str, &str, u32, u64); 5] = [
-    ("Qwen4 35B A3B", "qwen4", theme::GREEN, 30),
+const PRESETS: [(&str, &str, u32, u64); 6] = [
+    ("Qwen4 35B A3B · UD-Q4_K_S", "qwen4", theme::GREEN, 32),
+    (
+        "Qwen4 35B A3B · Q3_K_XXS",
+        "qwen4-gsq-q3-k-xxs",
+        theme::CYAN,
+        16,
+    ),
     ("MiniCPM5 15B", "minicpm5", theme::CYAN, 15),
     ("Nanbeige 3B", "nanbeige", theme::GREEN, 8),
     ("FLUX.2 Klein", "flux", theme::MAGENTA, 0),
@@ -82,6 +90,9 @@ fn choices(rows: &[Json]) -> impl Iterator<Item = (&str, Mode)> {
     rows.iter().filter_map(move |row| {
         let id = row["id"].as_str().filter(|id| !id.is_empty())?;
         let mode = kind(row);
+        if mode == Mode::Chat && !oxe_control::catalog::visible_text(id, row["mode"].as_str()) {
+            return None;
+        }
         if mode != Mode::Create {
             return Some((id, mode));
         }
@@ -105,6 +116,7 @@ fn layout(snapshot: Option<&Snapshot>, preset: &str) -> &'static str {
         {
             "Single file · blk.40 MTP + SAM"
         }
+        Some("built-in MTP + SAM, shared BF16 PLE") => "MTP + SAM · shared BF16 PLE",
         Some("DSpark") => "Companion · DSpark",
         Some("DFlash2") => "Companion · DFlash2",
         _ => "Layout unreported",
@@ -141,6 +153,7 @@ struct Desktop {
     login: bool,
     #[cfg(target_os = "macos")]
     terminal_installed: bool,
+    channel_valid: bool,
     checking: bool,
     update: String,
     offer: Option<updater::Offer>,
@@ -156,7 +169,6 @@ struct Fleet {
     address: Option<String>,
     status: &'static str,
     joining: bool,
-    show_qr: bool,
     stopping: bool,
 }
 
@@ -168,6 +180,9 @@ pub struct OxeArcadeView {
     engine: Option<Engine>,
     events: Option<gpui::Task<()>>,
     retry: Option<String>,
+    cli_binary: std::path::PathBuf,
+    cli_on_path: bool,
+    saved: Settings,
     settings: Settings,
     p: Palette,
     page: Page,
@@ -214,13 +229,18 @@ impl OxeArcadeView {
         {
             d.terminal_installed = cli_path::installed();
         }
-        match updater::channel() {
+        let channel = updater::channel();
+        d.channel_valid = channel.is_ok();
+        match channel {
             Ok(dev) if self.settings.dev != dev => {
                 self.settings.dev = dev;
                 d.offer = None;
                 d.update.clear();
             }
-            Err(e) => d.update = e.to_string(),
+            Err(e) => {
+                d.offer = None;
+                d.update = e.to_string();
+            }
             _ => {}
         }
     }
@@ -251,7 +271,7 @@ impl OxeArcadeView {
         let Some(desktop) = &mut self.desktop else {
             return;
         };
-        if desktop.checking {
+        if desktop.checking || !desktop.channel_valid {
             return;
         }
         desktop.checking = true;
@@ -266,7 +286,7 @@ impl OxeArcadeView {
             let _ = this.update(cx, |v, cx| {
                 let Some(d) = &mut v.desktop else { return };
                 d.checking = false;
-                if v.settings.dev != dev {
+                if !d.channel_valid || v.settings.dev != dev {
                     cx.notify();
                     return;
                 }
@@ -288,6 +308,11 @@ impl OxeArcadeView {
             return;
         }
         let Some(d) = &mut self.desktop else { return };
+        if !d.channel_valid || updater::channel().ok() != Some(self.settings.dev) {
+            d.offer = None;
+            d.update = "Release channel changed. Check for updates again.".into();
+            return;
+        }
         let Some(offer) = d.offer.take() else { return };
         d.checking = true;
         d.update = "Installing update…".into();
@@ -371,7 +396,7 @@ impl OxeArcadeView {
         .detach();
     }
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let settings = Settings::load();
+        let settings = preferences::load().unwrap_or_default();
         let mut input = |hint: &'static str, value: String| {
             cx.new(|cx| {
                 InputState::new(window, cx)
@@ -393,6 +418,9 @@ impl OxeArcadeView {
                     .masked(true)
                     .placeholder("Paste Join Key")
             }),
+            cli_binary: terminal::resolve_sibling_oxe(),
+            cli_on_path: terminal::on_path(),
+            saved: settings.clone(),
             p: settings.palette(),
             settings,
             page: Page::Home,
@@ -413,7 +441,7 @@ impl OxeArcadeView {
             wave: vec![],
             png: None,
             resolution: 0,
-            quality: 2,
+            quality: 0,
             seed: None,
             progress: 0.,
             scroll: ScrollHandle::new(),
@@ -525,7 +553,6 @@ impl OxeArcadeView {
             return;
         }
         self.fleet.joining = join;
-        self.fleet.show_qr = false;
         self.overlay = Some(Overlay::Pair);
         let addr = self.mesh.read(cx).value();
         let pin = self.peer.read(cx).value();
@@ -1090,4 +1117,28 @@ fn layouts_need_catalog_evidence() {
     assert!(layout(Some(&s), "qwen4").contains("blk.40"));
     assert!(layout(Some(&s), "minicpm5").contains("DSpark"));
     assert_eq!(layout(Some(&s), "custom"), "Layout unreported");
+}
+
+#[test]
+fn text_choices_hide_legacy_aliases_and_image_modes_stay_addressable() {
+    let mut rows = vec![
+        json!({"id":"qwen4","kind":"text","mode":"strict"}),
+        json!({"id":"qwen4:fast"}),
+        json!({"id":"qwen4:turbo"}),
+        json!({"id":"custom","kind":"text","mode":"fast"}),
+    ];
+    for mode in QUALITY {
+        rows.push(json!({"id":format!("art:{mode}"),"base_id":"art","kind":"image","mode":mode}));
+    }
+    assert_eq!(
+        choices(&rows).map(|(s, _)| s).collect::<Vec<_>>(),
+        ["qwen4", "art"]
+    );
+    for mode in QUALITY {
+        assert_eq!(
+            image_route(&rows, "art", mode).unwrap(),
+            format!("art:{mode}")
+        );
+    }
+    assert_eq!(QUALITY[image_quality(&rows, "art", 0)], "fast");
 }

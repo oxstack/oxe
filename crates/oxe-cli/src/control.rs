@@ -358,7 +358,7 @@ impl Host {
                     .zip(available_bytes)
                     .map(|(t, a)| t.saturating_sub(a)),
                 available_accelerators,
-                active_backend: None,
+                engine: Default::default(),
             },
             model: None,
             state: ModelState::Empty,
@@ -415,17 +415,18 @@ impl Host {
             .filter(|_| state != ModelState::Empty);
         // Only the current child can attest its backend. Accelerator discovery
         // and launch flags say nothing about runtime fallback.
-        snapshot.hardware.active_backend = if matches!(state, ModelState::Ready | ModelState::Busy)
+        snapshot.hardware.engine = if matches!(state, ModelState::Ready | ModelState::Busy)
             && model.as_deref() == status.model
         {
-            self.active_backend
+            self.child_telemetry
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .as_ref()
                 .filter(|(pid, _)| Some(*pid) == status.pid)
                 .map(|(_, backend)| backend.clone())
+                .unwrap_or_default()
         } else {
-            None
+            Default::default()
         };
         snapshot.model = model;
         snapshot.state = state;

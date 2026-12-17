@@ -175,3 +175,22 @@ fn hub_candidates() {
     assert_eq!(c.mlx.unwrap(), "hf:org/model:mlx");
     assert!(inspect("https://huggingface.co/org/model/tree/main", &[]).is_none());
 }
+
+/// Legacy servers omit mode metadata. Keep their plain text routes selectable,
+/// but never treat the missing metadata as confirmation for strict integrations.
+pub fn visible_text(id: &str, mode: Option<&str>) -> bool {
+    !id.is_empty()
+        && matches!(mode, None | Some("strict"))
+        && !id.ends_with(":fast")
+        && !id.ends_with(":turbo")
+}
+
+#[test]
+fn relaxed_text_aliases_are_not_choices() {
+    assert!(visible_text("local", None));
+    assert!(visible_text("local", Some("strict")));
+    for mode in ["fast", "turbo"] {
+        assert!(!visible_text("custom", Some(mode)));
+        assert!(!visible_text(&format!("local:{mode}"), None));
+    }
+}

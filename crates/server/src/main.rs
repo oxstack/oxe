@@ -1816,6 +1816,29 @@ fn main() {
                     std::process::exit(1)
                 }
             };
+            // Snapshot the opened graph, never infer a backend from launch flags.
+            let mut cfg = cfg;
+            let status = cfg
+                .engine_status
+                .get_or_insert_with(|| serde_json::json!({}));
+            let arithmetic = eng.arith_id();
+            let backend = if eng.npu_active() {
+                Some("Hexagon NPU prefill")
+            } else if arithmetic
+                .split_whitespace()
+                .any(|s| s.starts_with("prefill=metal-"))
+            {
+                Some("Metal prefill")
+            } else if arithmetic.split_whitespace().any(|s| s == "gpu=none") {
+                Some("CPU")
+            } else {
+                None
+            };
+            status["active_backend"] = serde_json::json!(backend);
+            if let Some((slots, total)) = eng.expert_residency() {
+                status["expert_slots_per_layer"] = serde_json::json!(slots);
+                status["experts_per_layer"] = serde_json::json!(total);
+            }
             let qwen4_ubatch = if ubatch_set {
                 ubatch
             } else {

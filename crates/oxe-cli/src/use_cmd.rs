@@ -20,7 +20,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
         _ => return Err(HELP.into()),
     };
     let mut requested = None;
-    let mut url = "http://127.0.0.1:8090";
+    let default = crate::preferences::load()
+        .unwrap_or_default()
+        .local_endpoint();
+    let mut url = default.as_str();
     let mut print = false;
     while let Some(arg) = args.next() {
         match arg {
