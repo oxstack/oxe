@@ -526,6 +526,9 @@ jobs:
           cargo test --release --locked -p oxe-cli --test update --test pull_run
           cargo test --release --locked -p server --test startup_check
           cargo test --release --locked --no-fail-fast --lib -p kernels-sys -p int8-gemm -p oxe-metal -p oxe-gpu
+      - name: Flash Qwen4 Metal step parity
+        if: needs.changes.outputs.full_macos == 'true' || needs.changes.outputs.qwen4exp == 'true'
+        run: bash crates/qwen4exp/tests/metal_step.sh
       - name: Flash Qwen4 macOS PR tests (only when qwen4exp/Flash inputs change)
         if: needs.changes.outputs.full_macos != 'true' && needs.changes.outputs.qwen4exp == 'true'
         env:

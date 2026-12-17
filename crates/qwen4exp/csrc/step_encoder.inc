@@ -396,13 +396,13 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             if(!enc) ok=false;
         };
         if(!enc) return false;
-        auto start=[&](const char *name,std::initializer_list<Arg> args,bool independent=false) {
+        auto start=[&](const char *name,std::initializer_list<Arg> args,bool independent=false,unsigned requiredThreads=256) {
             // Default to ordered dispatch. Only independent siblings may
             // share a barrier interval. Diagnostic encoders are serial.
             if(ok && !profile && !independent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
             if(!ok) return;
             auto pipe=chain.pipeline(name);
-            if(pipe.threadExecutionWidth!=32 || pipe.maxTotalThreadsPerThreadgroup<256) {
+            if(pipe.threadExecutionWidth!=32 || pipe.maxTotalThreadsPerThreadgroup<requiredThreads) {
                 fprintf(stderr,"Qwen4 Metal step unavailable pipeline %s\n",name);
                 ok=false; return;
             }
@@ -434,6 +434,9 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
         };
         // A three-row chain needs no duplicate activation or fourth accumulator.
         unsigned group=rows<=4 ? rows : rows<=8 ? 8 : 13;
+        // Mirror metal_step_variants() in qwen4_experts.rs.
+        enum : unsigned { StageGate=1, StageDown=2, SplitGate=4, Tail10=8, QuadQ8=16, LocalHC=32 };
+        const unsigned variants=layers[0].experts.step_variants;
         auto dense=[&](ggml_tensor *t,Buffer x,Arg y,bool independent=false) {
             unsigned dims[]={unsigned(t->ne[0]),unsigned(t->ne[1]),rows,0};
             auto fmt=t->type==GGML_TYPE_BF16 ? "17" : t->type==GGML_TYPE_Q6_K ? "6" : t->type==GGML_TYPE_Q5_K ? "5" : "8";
@@ -441,7 +444,7 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             // can reuse packed cache lines without spilling accumulators.
             unsigned tile=t->type==GGML_TYPE_BF16 ? group : std::min(group,4u);
             if(t->type==GGML_TYPE_Q6_K && rows==6) tile=6;
-            bool small=t->type==GGML_TYPE_Q8_0 && dims[1]<=512;
+            bool small=t->type==GGML_TYPE_Q8_0 && dims[1]<=512 && !(variants&QuadQ8);
             auto name=small ? "step_small_"+std::to_string(tile) : std::string("step_mm")+fmt+"_"+std::to_string(tile);
             if(!small && t->type==GGML_TYPE_Q8_0 && rows>4) name="step_q8_wide";
             const unsigned tiles=(rows+tile-1)/tile;
@@ -471,6 +474,13 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
                 start("hc_silu",{low}); flat(rows*256);
                 dense(raise,low,wide);
                 start("hc_mix",{norm,wide,mixed}); flat(rows*2048);
+                return;
+            }
+            if(variants&LocalHC) {
+                stage(HyperDown);
+                unsigned hasInject=inject!=nullptr;
+                start("step_hc_local",{weight(down),weight(inject ? inject : down),weight(raise),norm,mixed,inj});
+                bytes(6,&hasInject,4); send(rows,1,256);
                 return;
             }
             // A six-row tree fits a single projection without a padded tail.
@@ -670,6 +680,14 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             start(shared.c_str(),{weight(a.shared_gate),weight(a.shared_up),mixed,up},true);
             bytes(4,&rows,4); send((rows+cols-1)/cols,512);
             start("shared_scale",{mixed,weight(a.shared_scale),scale},true); send(rows);
+            bool split=e.gate_format==4 && (variants&SplitGate);
+            bool stagedGate=!split && e.gate_format==4 && (variants&StageGate);
+            bool stagedDown=e.down_format==5 && (variants&StageDown);
+            bool balanced=e.down_format==5 && (variants&Tail10);
+            unsigned gateThreads=split ? 64 : stagedGate ? 128 : expertThreads;
+            unsigned downThreads=stagedDown ? 128 : expertThreads;
+            // Each 32 lanes produce two channels, including the split quad.
+            unsigned widths[]={512*16/gateThreads,2048*16/downThreads};
             stage(Router);
             if(rows<=4) {
                 start("step_route",{low,picks,tiles});
@@ -679,27 +697,46 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
                 start("step_tiles",{picks,counts,tiles});
             }
             bytes(3,e.offsets,sizeof(e.offsets));
-            bytes(4,&routes,4);
+            bytes(4,&routes,4); bytes(6,widths,sizeof(widths));
             unsigned gridOffset=profile ? i*6*sizeof(unsigned) : 0;
             if(ok) [enc setBuffer:grid offset:gridOffset atIndex:5];
             send(1,1,rows<=4 ? rows*32 : 256);
             stage(GateUp);
             auto gateName=e.gate_format==5 ? "step_gate5" : "step_expert"+std::to_string(e.gate_format);
+            if(split) gateName="step_split4";
+            if(stagedGate) gateName="step_staged4";
             start(gateName.c_str(),{l.arena,mixed,norm,tiles});
             bytes(4,&e.gate,4);
             if(ok) [enc dispatchThreadgroupsWithIndirectBuffer:grid indirectBufferOffset:gridOffset
-                       threadsPerThreadgroup:MTLSizeMake(expertThreads,1,1)];
+                       threadsPerThreadgroup:MTLSizeMake(gateThreads,1,1)];
+            if(balanced) {
+                stage(Down);
+                start("step_tail10",{l.arena,norm,picks},false,320);
+                bytes(3,e.offsets,sizeof(e.offsets)); bytes(4,&e.gate,4);
+                auto sharedWeight=weight(a.shared_down);
+                if(ok && !sharedWeight.b) ok=false;
+                if(ok) {
+                    [enc setBuffer:sharedWeight.b offset:sharedWeight.offset atIndex:5];
+                    [enc setBuffer:up offset:0 atIndex:6];
+                    [enc setBuffer:scale offset:0 atIndex:7];
+                    [enc setBuffer:inj offset:0 atIndex:8];
+                    [enc setBuffer:res offset:0 atIndex:9];
+                }
+                send(1024,rows,320);
+                continue;
+            }
             stage(SharedDown);
             dense(a.shared_down,up,out,true);
-            bool fusedDown=rows==1 && e.down_format==5;
+            bool fusedDown=!stagedDown && rows==1 && e.down_format==5;
             if(!fusedDown) {
                 stage(Down);
                 auto downName=e.down_format==5 ? (rows<=4 ? "step_down_small" : "step_expert5")
                                                : "step_down"+std::to_string(e.down_format);
+                if(stagedDown) downName="step_staged5";
                 start(downName.c_str(),{l.arena,norm,proj,tiles});
                 bytes(4,&e.gate,4);
                 if(ok) [enc dispatchThreadgroupsWithIndirectBuffer:grid indirectBufferOffset:gridOffset+12
-                           threadsPerThreadgroup:MTLSizeMake(expertThreads,1,1)];
+                           threadsPerThreadgroup:MTLSizeMake(downThreads,1,1)];
             }
             if(fusedDown) {
                 stage(Down);
