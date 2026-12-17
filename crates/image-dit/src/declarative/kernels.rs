@@ -33,6 +33,55 @@ pub trait ImageKernels: Sized {
         kernel: usize,
     ) -> Result<Rows>;
 }
+/// Same lanes and final FP64 reduction as reference::dot. Separate multiply
+/// and add are intentional. FMA would change strict-mode rounding.
+#[inline]
+pub(super) fn projection_dot(a: &[f32], b: &[f32]) -> f32 {
+    #[cfg(any(
+        target_arch = "x86_64",
+        all(target_arch = "aarch64", target_feature = "neon")
+    ))]
+    if a.len() == b.len() && a.len().is_multiple_of(8) {
+        #[cfg(target_arch = "aarch64")]
+        use std::arch::aarch64::{
+            vaddq_f32 as add, vld1q_f32 as load, vmulq_f32 as mul, vst1q_f32 as store,
+        };
+        #[cfg(target_arch = "x86_64")]
+        use std::arch::x86_64::{
+            _mm_add_ps as add, _mm_loadu_ps as load, _mm_mul_ps as mul, _mm_storeu_ps as store,
+        };
+        let mut lanes = [0f32; 8];
+        // SAFETY: SSE is baseline on x86_64 and NEON is feature gated.
+        // Each unaligned load/store touches four floats within an eight-float array.
+        unsafe {
+            let mut lo = load(lanes.as_ptr());
+            let mut hi = lo;
+            for (x, y) in a.as_chunks::<8>().0.iter().zip(b.as_chunks::<8>().0) {
+                lo = add(lo, mul(load(x.as_ptr()), load(y.as_ptr())));
+                hi = add(hi, mul(load(x[4..].as_ptr()), load(y[4..].as_ptr())));
+            }
+            store(lanes.as_mut_ptr(), lo);
+            store(lanes[4..].as_mut_ptr(), hi);
+        }
+        return lanes.iter().map(|&v| v as f64).sum::<f64>() as f32;
+    }
+    reference::dot(a, b)
+}
+
+#[test]
+fn projection_dot_preserves_reference_order() {
+    let data: Vec<_> = (0..4097)
+        .map(|i| ((i * 367 % 103) as f32 - 51.) / 37.)
+        .collect();
+    for n in [1, 7, 8, 16, 65, 256, 4096] {
+        let (a, b) = (&data[..n], &data[1..=n]);
+        assert_eq!(
+            projection_dot(a, b).to_bits(),
+            reference::dot(a, b).to_bits()
+        );
+    }
+}
+
 pub struct Cpu;
 impl ImageKernels for Cpu {
     fn prepare(_: &Weights, _: Format) -> Result<Self> {
@@ -253,7 +302,7 @@ impl<T: FastProjection> ImageKernels for T {
     }
 }
 
-/// Apple Silicon :fast projections, with the existing OXE_METAL=on opt-in.
+/// Apple Silicon :fast projections, with checkpoint-local resident buffers.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub struct MetalKernels;
 
@@ -272,16 +321,14 @@ impl FastProjection for MetalKernels {
             || x.len() / k < 256
             || k > 16384
             || !(k | o).is_multiple_of(8)
-            || !oxe_gpu::image::metal::forced()
+            || matches!(std::env::var("OXE_METAL").as_deref(), Ok("off" | "sme"))
         {
             return Ok(None);
         }
-        Ok(oxe_gpu::image::metal::project_chunked(
-            x,
-            &w.get(name)?,
-            k,
-            o,
-        ))
+        w.metal
+            .lock()
+            .map_err(|_| "Metal cache poisoned")?
+            .project(name, x, k, o, || w.get(name))
     }
 }
 

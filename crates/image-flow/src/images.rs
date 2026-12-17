@@ -1,5 +1,6 @@
 //! Bounded Images API input shared by the supervisor and inference child.
 mod cache;
+mod universal;
 use crate::ideogram46::{Sampling, Shards, Stats};
 use base64::{engine::general_purpose::STANDARD, Engine};
 pub use cache::ImageStageCache;
@@ -329,6 +330,24 @@ fn open_hmx() -> Result<Box<dyn oxn::Backend>> {
 #[derive(Deserialize)]
 #[serde(tag = "architecture", deny_unknown_fields)]
 pub enum Manifest {
+    #[serde(rename = "z-image-turbo")]
+    ZImageTurbo {
+        transformer: PathBuf,
+        text_encoder: PathBuf,
+        vae: PathBuf,
+    },
+    #[serde(rename = "flux1-schnell")]
+    Schnell {
+        transformer: PathBuf,
+        conditioning: PathBuf,
+        vae: PathBuf,
+    },
+    #[serde(rename = "flux1-dev")]
+    Dev {
+        transformer: PathBuf,
+        conditioning: PathBuf,
+        vae: PathBuf,
+    },
     #[serde(rename = "ideogram-4.6")]
     Ideogram {
         transformer: PathBuf,
@@ -380,6 +399,9 @@ impl Manifest {
     /// for Ideogram. Klein maps the GGUF and expands one block at a time.
     pub fn required(&self) -> Result<u64> {
         let (text, dit, vae) = match self {
+            Self::ZImageTurbo { .. } | Self::Schnell { .. } | Self::Dev { .. } => {
+                return self.pipeline().unwrap().required()
+            }
             Self::Ideogram {
                 text_encoder, vae, ..
             } => (text_encoder, 6 << 30, vae),
@@ -608,6 +630,11 @@ impl Job {
         };
         let encode = (2 << 30) + u64::from(self.biggest_reference) * 1024;
         let dit = match manifest {
+            Manifest::ZImageTurbo { .. } | Manifest::Schnell { .. } | Manifest::Dev { .. } => {
+                self.validate(manifest, mode)?;
+                // Nine live IR registers, including fused QKV/MLP planes and panel copies.
+                base + rows * 3840 * 4 * 40
+            }
             Manifest::Ideogram { .. } => {
                 // x, norm, QKV, output/projection or two FFN planes, plus
                 // probe and three residuals in approximate modes. Allow packing.
@@ -634,6 +661,13 @@ impl Job {
 
     pub fn validate(&self, manifest: &Manifest, mode: &str) -> Result<()> {
         match manifest {
+            Manifest::ZImageTurbo { .. } | Manifest::Schnell { .. } | Manifest::Dev { .. }
+                if !self.refs.is_empty()
+                    || self.width * self.height > 1024 * 1024
+                    || !matches!(mode, "strict" | "fast") =>
+            {
+                Err("declarative generation requires strict or fast, no references and at most 4096 patches".into())
+            }
             Manifest::Ideogram { .. }
                 if mode == "strict" && self.steps.is_some_and(|n| n != 12) =>
             {
@@ -648,6 +682,9 @@ impl Job {
     fn sample_steps(&self, manifest: &Manifest, mode: &str) -> usize {
         self.steps.unwrap_or(match manifest {
             Manifest::Klein { .. } => 4,
+            Manifest::Schnell { .. } | Manifest::ZImageTurbo { .. } | Manifest::Dev { .. } => {
+                manifest.pipeline().unwrap().steps()
+            }
             Manifest::Ideogram { .. }
                 if self.refs.is_empty() && (self.width, self.height) == (512, 512) =>
             {
@@ -709,6 +746,12 @@ impl Job {
             }
             let seed = self.seed.wrapping_add(sample as u64);
             let mut rgb = match manifest {
+                Manifest::ZImageTurbo { .. } | Manifest::Schnell { .. } | Manifest::Dev { .. } => {
+                    manifest
+                        .pipeline()
+                        .unwrap()
+                        .generate(self, mode, seed, threads, cancel, stages)?
+                }
                 Manifest::Ideogram {
                     text_encoder,
                     transformer,
@@ -841,7 +884,7 @@ impl Job {
                     rejected += cache.rejected;
                     drift = cache.last_relative_l1;
                     drop(cache);
-                    let key = (vae_stamp, false, packed_cpu);
+                    let key = (vae_stamp, "ideogram", packed_cpu);
                     let dec = stages
                         .decoder(key.clone(), || {
                             image_vae::VaeDecoder::from_safetensors(&st, 32)
@@ -1054,7 +1097,7 @@ impl Job {
                     let latent =
                         crate::latent::diffusion_to_vae_latents(&nchw, 128, grid.0, grid.1)?;
                     let t = std::time::Instant::now();
-                    let key = (Stamp::read(vae)?, true, packed_cpu);
+                    let key = (Stamp::read(vae)?, "klein", packed_cpu);
                     let dec = stages
                         .decoder(key.clone(), || image_vae::load_decoder(vae))?
                         .with_cancel(cancel.clone());

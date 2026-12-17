@@ -1,5 +1,8 @@
 //! Optional Metal implementations for the existing image dispatch points.
+const SOURCE: &str = concat!(include_str!("image.metal"), "\0");
 unsafe extern "C" {
+    fn oxe_image_prepare(source: *const u8, w: *const f32, bytes: usize) -> usize;
+    fn oxe_image_release(handle: usize);
     fn oxe_image_run(
         source: *const u8,
         shape: *const u32,
@@ -7,6 +10,8 @@ unsafe extern "C" {
         w: *const f32,
         bias: *const f32,
         out: *mut f32,
+        handle: usize,
+        offset: usize,
     ) -> bool;
 }
 
@@ -15,7 +20,25 @@ pub fn forced() -> bool {
 }
 
 fn submit(shape: [u32; 4], x: &[f32], w: &[f32], bias: Option<&[f32]>, out: &mut [f32]) -> bool {
-    const SOURCE: &str = concat!(include_str!("image.metal"), "\0");
+    dispatch(shape, x, w, bias, out, None)
+}
+
+struct Resident(usize, usize);
+impl Drop for Resident {
+    fn drop(&mut self) {
+        // SAFETY: each nonzero retained ARC handle has one owner.
+        unsafe { oxe_image_release(self.0) }
+    }
+}
+
+fn dispatch(
+    shape: [u32; 4],
+    x: &[f32],
+    w: &[f32],
+    bias: Option<&[f32]>,
+    out: &mut [f32],
+    resident: Option<(&Resident, usize)>,
+) -> bool {
     let [h, width, k, n] = shape.map(|v| v as usize);
     if !(1..=8192).contains(&h)
         || !(1..=131072).contains(&width)
@@ -36,10 +59,15 @@ fn submit(shape: [u32; 4], x: &[f32], w: &[f32], bias: Option<&[f32]>, out: &mut
         }
         (1, 320 << 20)
     };
+    let (handle, offset) = match resident {
+        Some((r, start)) if start <= r.1 && taps * k * n <= r.1 - start => (r.0, start * 4),
+        Some(_) => return false,
+        None if w.len() == taps * k * n => (0, 0),
+        None => return false,
+    };
     if x.len() != m * k
-        || w.len() != taps * k * n
         || out.len() != m * n
-        || (x.len() + w.len() + out.len() + n) * 4 > limit
+        || (x.len() + taps * k * n + out.len() + n) * 4 > limit
     {
         return false;
     }
@@ -53,6 +81,8 @@ fn submit(shape: [u32; 4], x: &[f32], w: &[f32], bias: Option<&[f32]>, out: &mut
             w.as_ptr(),
             bias.map_or(std::ptr::null(), |b| b.as_ptr()),
             out.as_mut_ptr(),
+            handle,
+            offset,
         )
     }
 }
@@ -98,15 +128,72 @@ pub fn project(x: &[f32], weights: &[f32], k: usize, n: usize) -> Option<Vec<f32
     }
 }
 
-/// Chunk both token rows and output channels. Include the extra n floats
-/// reserved by submit in the 320 MiB limit, even for bias-free dispatch.
+/// Immutable buffers owned by one checkpoint. Keep a stable subset across
+/// cyclic layer scans. Dropping the cache releases every retained buffer.
+#[derive(Default)]
+pub struct WeightCache {
+    buffers: std::collections::HashMap<String, Resident>,
+    bytes: usize,
+}
+impl WeightCache {
+    pub fn project(
+        &mut self,
+        name: &str,
+        x: &[f32],
+        k: usize,
+        n: usize,
+        load: impl FnOnce() -> Result<Vec<f32>, String>,
+    ) -> Result<Option<Vec<f32>>, String> {
+        if !(8..=16384).contains(&k)
+            || !(8..=65536).contains(&n)
+            || !(k | n).is_multiple_of(8)
+            || !x.len().is_multiple_of(k)
+            || !(256..=5120).contains(&(x.len() / k))
+        {
+            return Ok(None);
+        }
+        if let Some(r) = self.buffers.get(name) {
+            return Ok(chunked(x, &[], k, n, Some(r)));
+        }
+        let w = load()?;
+        if w.len() != k * n {
+            return Err("invalid Metal matrix".into());
+        }
+        let bytes = w.len() * 4;
+        if bytes <= (1 << 30) - self.bytes {
+            // SAFETY: newBufferWithBytes copies the complete validated slice synchronously.
+            let handle = unsafe { oxe_image_prepare(SOURCE.as_ptr(), w.as_ptr(), bytes) };
+            if handle != 0 {
+                self.bytes += bytes;
+                let r = self
+                    .buffers
+                    .entry(name.into())
+                    .or_insert(Resident(handle, w.len()));
+                return Ok(chunked(x, &[], k, n, Some(r)));
+            }
+        }
+        Ok(chunked(x, &w, k, n, None))
+    }
+}
+
 pub fn project_chunked(x: &[f32], weights: &[f32], k: usize, n: usize) -> Option<Vec<f32>> {
-    if !forced()
-        || !(8..=16384).contains(&k)
+    if !forced() {
+        return None;
+    }
+    chunked(x, weights, k, n, None)
+}
+fn chunked(
+    x: &[f32],
+    weights: &[f32],
+    k: usize,
+    n: usize,
+    resident: Option<&Resident>,
+) -> Option<Vec<f32>> {
+    if !(8..=16384).contains(&k)
         || !(8..=65536).contains(&n)
         || !(k | n).is_multiple_of(8)
         || !x.len().is_multiple_of(k)
-        || weights.len() != n * k
+        || resident.map_or(weights.len(), |r| r.1) != n * k
     {
         return None;
     }
@@ -129,11 +216,27 @@ pub fn project_chunked(x: &[f32], weights: &[f32], k: usize, n: usize) -> Option
             &padded
         };
         let channels = (((320 << 20) / 4 - rows * k) / (k + rows + 1)).min(16384) / 8 * 8;
-        for (index, w) in weights.chunks(channels * k).enumerate() {
-            let width = w.len() / k;
-            let panel = project(input, w, k, width)?;
+        for start in (0..n).step_by(channels) {
+            let width = channels.min(n - start);
+            let w = if resident.is_some() {
+                &[][..]
+            } else {
+                &weights[start * k..(start + width) * k]
+            };
+            let mut panel = vec![0.; rows * width];
+            if !dispatch(
+                [1, rows as u32, k as u32, width as u32],
+                input,
+                w,
+                None,
+                &mut panel,
+                resident.map(|r| (r, start * k)),
+            ) || !panel.iter().all(|v| v.is_finite())
+            {
+                return None;
+            }
             for (dst, src) in output.chunks_exact_mut(n).zip(panel.chunks_exact(width)) {
-                dst[index * channels..][..width].copy_from_slice(src);
+                dst[start..][..width].copy_from_slice(src);
             }
         }
     }
@@ -143,6 +246,23 @@ pub fn project_chunked(x: &[f32], weights: &[f32], k: usize, n: usize) -> Option
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn resident_reuse() {
+        let mut cache = WeightCache::default();
+        let input = vec![1.; 256 * 128];
+        let first = cache
+            .project("p", &input, 128, 32, || Ok(vec![0.25; 128 * 32]))
+            .unwrap();
+        if cache.bytes != 0 {
+            let second = cache
+                .project("p", &input, 128, 32, || panic!("resident tensor reloaded"))
+                .unwrap();
+            assert_eq!(first, second);
+            if let Some(panel) = second {
+                assert_eq!(panel, vec![32.; 256 * 32])
+            }
+        }
+    }
     #[test]
     #[ignore = "requires Apple GPU"]
     fn image_parity() {

@@ -259,3 +259,50 @@ fn pointing_to_a_shard_checks_the_other_shards_too() {
     fs::write(dir.path().join(a), [0xff; 8]).unwrap();
     assert!(resolve(pointer.to_str().unwrap()).is_err());
 }
+
+#[test]
+fn local_declarative_manifest_needs_real_companions() {
+    for (variant, arch) in [
+        (Variant::ZImageTurbo, "z-image-turbo"),
+        (Variant::Schnell, "flux1-schnell"),
+        (Variant::Dev, "flux1-dev"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let transformer = dir.path().join("dit.safetensors");
+        let mut header = json!({});
+        let mut offset = 0;
+        for t in families::spec(variant).tensors {
+            let end = offset + 2 * t.primary.shape.iter().product::<u64>();
+            header[t.primary.name] =
+                json!({"shape":t.primary.shape,"dtype":"BF16","data_offsets":[offset,end]});
+            offset = end;
+        }
+        let data = prefix(header);
+        let mut file = fs::File::create(&transformer).unwrap();
+        file.write_all(&data).unwrap();
+        file.set_len(data.len() as u64 + offset).unwrap();
+        let manifest = dir.path().join("manifest.json");
+        let bad = dir.path().join("bad");
+        let mut config = json!({"architecture":arch,"transformer":transformer,"vae":bad});
+        config[if variant == Variant::ZImageTurbo {
+            "text_encoder"
+        } else {
+            "conditioning"
+        }] = json!(bad);
+        fs::write(&manifest, config.to_string()).unwrap();
+        for missing in [true, false] {
+            if !missing {
+                fs::write(&bad, b"invalid").unwrap()
+            }
+            let report = resolve(manifest.to_str().unwrap()).unwrap();
+            assert!(report.manifest.is_none());
+            if variant == Variant::ZImageTurbo {
+                assert!(report.inventory_verified);
+                assert_eq!(report.readiness, Readiness::NeedsSetup);
+            } else {
+                assert_eq!(report.readiness, Readiness::RecognizedPending);
+                assert!(report.next_step.contains("T5"));
+            }
+        }
+    }
+}
