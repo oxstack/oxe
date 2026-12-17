@@ -14,7 +14,21 @@ pub(super) struct Copy {
 }
 
 impl Race {
-    pub fn candidate(&self, source: usize, matched: usize, mut tokens: Vec<u32>) -> Copy {
+    pub fn candidate(&self, source: usize, matched: usize, tokens: Vec<u32>) -> Copy {
+        self.proposal(source, matched, tokens, false)
+    }
+
+    pub fn workspace(&self, matched: usize, tokens: Vec<u32>, wide_greedy: bool) -> Copy {
+        self.proposal(1, matched, tokens, wide_greedy)
+    }
+
+    fn proposal(
+        &self,
+        source: usize,
+        matched: usize,
+        mut tokens: Vec<u32>,
+        wide_greedy: bool,
+    ) -> Copy {
         let (h, m) = self.evidence[source];
         let boost = matched.saturating_sub(8) as f32;
         let confidence =
@@ -32,7 +46,17 @@ impl Race {
             } else {
                 24
             };
-            tokens.truncate(limit.min([4, 8, 16, 24][stage]));
+            // A full query-window match can skip the short ramp on greedy
+            // Metal. Every row still goes through target verification. After
+            // a disagreement, resume the usual confirmation schedule.
+            let full_match =
+                wide_greedy && matched == crate::workspace_sam::SAM_QUERY_WINDOW && m == 0;
+            let confirmed = if full_match {
+                24
+            } else {
+                [4, 8, 16, 24][stage]
+            };
+            tokens.truncate(limit.min(confirmed));
         }
         Copy { tokens, confidence }
     }
@@ -265,4 +289,18 @@ fn simultaneous_scoped_copies_and_prefix_probe() {
         scope.query_tree_branches(&tail, 4, 2, 4)[0].1,
         [54, 55, 56, 57]
     );
+}
+
+#[test]
+fn full_workspace_match_widens_only_until_a_miss() {
+    let mut race = Race::default();
+    let n = crate::workspace_sam::SAM_QUERY_WINDOW;
+    let draft = |race: &Race, matched, wide| race.workspace(matched, vec![1; 26], wide);
+    assert_eq!(draft(&race, n, false).tokens.len(), 4);
+    assert_eq!(draft(&race, n - 1, true).tokens.len(), 4);
+    let copies = [None, Some(draft(&race, n, true))];
+    let selected = Race::confident_copy(&copies);
+    assert_eq!(selected, Some((1, 24)));
+    race.observe(&copies, selected, &[1, 0]);
+    assert_eq!(draft(&race, n, true).tokens.len(), 4);
 }

@@ -751,6 +751,7 @@ impl PromptLookup {
         cap: usize,
         scope: Option<&crate::workspace_sam::WorkspaceSamScope>,
         lex: &crate::workspace_sam::Lexicon,
+        wide_greedy: bool,
     ) -> [Option<native_sam::Copy>; 2] {
         let Some(sam) = self
             .native_sam
@@ -786,7 +787,7 @@ impl PromptLookup {
                 }
             }
             hint.or_else(|| scope.slot_hint(lex, tail, cap))
-                .map(|(l, v)| self.race.candidate(1, l, v))
+                .map(|(l, v)| self.race.workspace(l, v, wide_greedy))
         });
         [local, workspace]
     }
@@ -799,7 +800,7 @@ impl PromptLookup {
         cap: usize,
         scope: Option<&crate::workspace_sam::WorkspaceSamScope>,
     ) -> Option<Vec<i32>> {
-        self.native_copies(pos, anchor, cap, scope, &Default::default())
+        self.native_copies(pos, anchor, cap, scope, &Default::default(), false)
             .into_iter()
             .flatten()
             .next()
@@ -5688,11 +5689,16 @@ impl Qwen4Engine {
             max_draft
         };
         let pl_max = max_draft.min(PL_MAX_DEPTH);
-        let copies =
-            self.lookup
-                .native_copies(pos, token, copy_cap, self.sam_scope.as_ref(), &self.lexicon);
-        let wide_copy = if sampler.is_none() && choose.is_none() && triple.is_none() && metal_steps
-        {
+        let wide_greedy = sampler.is_none() && choose.is_none() && triple.is_none() && metal_steps;
+        let copies = self.lookup.native_copies(
+            pos,
+            token,
+            copy_cap,
+            self.sam_scope.as_ref(),
+            &self.lexicon,
+            wide_greedy,
+        );
+        let wide_copy = if wide_greedy {
             native_sam::Race::confident_copy(&copies)
         } else {
             None
