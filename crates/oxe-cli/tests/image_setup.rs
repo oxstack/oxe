@@ -42,6 +42,7 @@ fn gguf(path: &std::path::Path, arch: &str, tensors: Vec<(String, Vec<u64>)>) {
     bytes.extend(3u32.to_le_bytes());
     bytes.extend((tensors.len() as u64).to_le_bytes());
     let mut metadata = vec![];
+    let with_tok = arch == "qwen3";
     if arch == "qwen3" {
         metadata = vec![
             ("embedding_length", 2560u32),
@@ -52,10 +53,26 @@ fn gguf(path: &std::path::Path, arch: &str, tensors: Vec<(String, Vec<u64>)>) {
             ("feed_forward_length", 9728),
         ];
     }
-    bytes.extend((1 + metadata.len() as u64).to_le_bytes());
+    let tok_entries = if with_tok { 3u64 } else { 0 };
+    bytes.extend((1 + metadata.len() as u64 + tok_entries).to_le_bytes());
     string(&mut bytes, "general.architecture");
     bytes.extend(8u32.to_le_bytes());
     string(&mut bytes, arch);
+    if with_tok {
+        for (key, value) in [
+            ("tokenizer.ggml.model", "gpt2"),
+            ("tokenizer.ggml.pre", "qwen2"),
+        ] {
+            string(&mut bytes, key);
+            bytes.extend(8u32.to_le_bytes());
+            string(&mut bytes, value);
+        }
+        string(&mut bytes, "tokenizer.ggml.tokens");
+        bytes.extend(9u32.to_le_bytes()); // array
+        bytes.extend(8u32.to_le_bytes()); // string
+        bytes.extend(1u64.to_le_bytes());
+        string(&mut bytes, "<|endoftext|>");
+    }
     for (key, n) in metadata {
         string(&mut bytes, &format!("qwen3.{key}"));
         bytes.extend(4u32.to_le_bytes());

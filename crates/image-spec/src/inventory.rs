@@ -148,6 +148,22 @@ impl Inventory {
                             self.config[key] = Value::from(value);
                         }
                     }
+                    for key in ["tokenizer.ggml.model", "tokenizer.ggml.pre"] {
+                        if let Some(value) = header.get(key).and_then(|v| v.as_str()) {
+                            self.config[key] = Value::String(value.into());
+                        }
+                    }
+                    if let Some(count) = match header.get("tokenizer.ggml.tokens") {
+                        Some(gguf::Value::Array(items))
+                            if items.iter().all(|v| v.as_str().is_some()) =>
+                        {
+                            Some(items.len() as u64)
+                        }
+                        Some(gguf::Value::LongArray { item_type: 8, len }) => Some(*len),
+                        _ => None,
+                    } {
+                        self.config["tokenizer.ggml.token_count"] = Value::from(count);
+                    }
                 }
             }
             let mut ranges = Vec::new();

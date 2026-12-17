@@ -1,4 +1,5 @@
 use image_spec::{Dtype, Inventory};
+use std::collections::BTreeMap;
 
 // Match qwen3-te's Mat::from_tensor. Inventory checks row block alignment.
 fn encoder_dtype(dtype: &Dtype) -> bool {
@@ -22,6 +23,31 @@ fn encoder_dims(klein: bool) -> (u64, u64) {
     }
 }
 
+// Match tokenizer::Tokenizer::from_metadata header requirements.
+fn encoder_tokenizer(inv: &Inventory) -> bool {
+    let model = inv.config["tokenizer.ggml.model"].as_str().unwrap_or("");
+    let model_ok = match model {
+        "llama" => true,
+        "gpt2" => matches!(
+            inv.config["tokenizer.ggml.pre"].as_str().unwrap_or(""),
+            "qwen2"
+                | "deepseek-r1-qwen"
+                | "kormo"
+                | "f2llmv2"
+                | "qwen35"
+                | "qwen4"
+                | "llama-bpe"
+                | "llama3"
+                | "minicpm5"
+        ),
+        _ => false,
+    };
+    let tokens_ok = inv.config["tokenizer.ggml.token_count"]
+        .as_u64()
+        .is_some_and(|n| n > 0 && n <= 151_936);
+    model_ok && tokens_ok
+}
+
 fn encoder_config(inv: &Inventory, klein: bool) -> bool {
     let (hidden, ff) = encoder_dims(klein);
     // Mirror Qwen3Config::from_header defaults and its f32 comparisons.
@@ -43,6 +69,7 @@ fn encoder_config(inv: &Inventory, klein: bool) -> bool {
         && head_dim == 128
         && theta == (if klein { 1_000_000. } else { 5_000_000. })
         && eps == 1e-6
+        && encoder_tokenizer(inv)
 }
 
 pub fn encoder(inv: &Inventory, klein: bool) -> bool {
@@ -71,94 +98,142 @@ pub fn encoder(inv: &Inventory, klein: bool) -> bool {
         })
 }
 
-fn float_shape<'a>(inv: &'a Inventory, name: &str) -> Option<&'a [u64]> {
-    let t = inv.tensors.get(name)?;
-    matches!(t.dtype, Dtype::Safe(d) if d.float()).then_some(t.shape.as_slice())
+// Mirror image_vae::decoder::flux_decoder_name so native and Diffusers layouts
+// share one channel-continuity verifier and alias collisions are rejected.
+fn canonical_decoder_name(name: &str) -> String {
+    if name.starts_with("post_quant_conv.") {
+        return format!("decoder.{name}");
+    }
+    let mut key = name
+        .replace("decoder.conv_norm_out.", "decoder.norm_out.")
+        .replace("mid_block.resnets.0.", "mid.block_1.")
+        .replace("mid_block.resnets.1.", "mid.block_2.")
+        .replace("mid_block.attentions.0.", "mid.attn_1.")
+        .replace(".group_norm.", ".norm.")
+        .replace(".to_out.0.", ".proj_out.")
+        .replace(".to_q.", ".q.")
+        .replace(".to_k.", ".k.")
+        .replace(".to_v.", ".v.")
+        .replace(".conv_shortcut.", ".nin_shortcut.")
+        .replace(".upsamplers.0.", ".upsample.")
+        .replace(".resnets.", ".block.");
+    for i in 0..4 {
+        key = key.replace(
+            &format!("decoder.up_blocks.{i}."),
+            &format!("decoder.up.{}.", 3 - i),
+        );
+    }
+    key
 }
 
-fn pair_shape<'a>(inv: &'a Inventory, base: &str) -> Option<&'a [u64]> {
-    let weight = float_shape(inv, &format!("{base}.weight"))?;
-    let bias = float_shape(inv, &format!("{base}.bias"))?;
+fn canonical_pair<'a>(map: &'a BTreeMap<String, &'a [u64]>, base: &str) -> Option<&'a [u64]> {
+    let weight = *map.get(&format!("{base}.weight"))?;
+    let bias = *map.get(&format!("{base}.bias"))?;
     (bias == [*weight.first()?]).then_some(weight)
 }
 
-// Match image_vae::load_resblock, including flattened 1x1 projections.
-fn residual(inv: &Inventory, base: &str, shortcut: &str) -> bool {
-    let shape = |suffix: &str| pair_shape(inv, &format!("{base}.{suffix}"));
-    let Some(&[out, input, 3, 3]) = shape("conv1") else {
-        return false;
-    };
-    if shape("norm1") != Some(&[input])
-        || shape("norm2") != Some(&[out])
-        || shape("conv2") != Some(&[out, out, 3, 3])
-    {
-        return false;
-    }
-    if let Some(w) = shape(shortcut) {
-        return w == [out, input, 1, 1] || w == [out, input];
-    }
-    input == out
-        && !["weight", "bias"].iter().any(|part| {
-            inv.tensors
-                .contains_key(&format!("{base}.{shortcut}.{part}"))
-        })
+fn canonical_norm(map: &BTreeMap<String, &[u64]>, base: &str, expected: u64) -> bool {
+    expected > 0 && expected.is_multiple_of(32) && canonical_pair(map, base) == Some(&[expected])
 }
 
-// Both layouts consumed by image-vae. Check the input/output channels and
-// required decoder stages without unpacking any of their convolution weights.
+fn canonical_conv1x1(map: &BTreeMap<String, &[u64]>, base: &str, out: u64, input: u64) -> bool {
+    canonical_pair(map, base).is_some_and(|w| w == [out, input, 1, 1] || w == [out, input])
+}
+
+fn canonical_conv3x3(map: &BTreeMap<String, &[u64]>, base: &str, out: u64, input: u64) -> bool {
+    canonical_pair(map, base) == Some(&[out, input, 3, 3])
+}
+
+// Match image_vae::load_resblock, returning (in_channels, out_channels).
+fn canonical_residual(map: &BTreeMap<String, &[u64]>, base: &str) -> Option<(u64, u64)> {
+    let &[out, input, 3, 3] = canonical_pair(map, &format!("{base}.conv1"))? else {
+        return None;
+    };
+    if !canonical_norm(map, &format!("{base}.norm1"), input)
+        || !canonical_norm(map, &format!("{base}.norm2"), out)
+        || !canonical_conv3x3(map, &format!("{base}.conv2"), out, out)
+    {
+        return None;
+    }
+    let sc = format!("{base}.nin_shortcut");
+    let has_w = map.contains_key(&format!("{sc}.weight"));
+    let has_b = map.contains_key(&format!("{sc}.bias"));
+    if has_w || has_b {
+        if !canonical_conv1x1(map, &sc, out, input) {
+            return None;
+        }
+    } else if input != out {
+        return None;
+    }
+    Some((input, out))
+}
+
+// Match VaeDecoder::from_safetensors(&st, 32) and VaeDecoder::fits_flux2_budget
+// without unpacking convolution weights.
 pub fn decoder(inv: &Inventory) -> bool {
-    let has = |name: &str| float_shape(inv, name);
-    let pair = |base: &str| pair_shape(inv, base).is_some();
-    let either = |a: &str, b: &str| pair(a) || pair(b);
-    if !["post_quant_conv", "decoder.post_quant_conv"]
-        .iter()
-        .any(|k| {
-            pair(k)
-                && has(&format!("{k}.weight")).is_some_and(|t| t == [32, 32, 1, 1] || t == [32, 32])
-        })
-        || !pair("decoder.conv_in")
-        || !pair("decoder.conv_out")
-        || !has("decoder.conv_in.weight").is_some_and(|t| matches!(t, [_, 32, 3, 3]))
-        || !has("decoder.conv_out.weight").is_some_and(|t| matches!(t, [3, _, 3, 3]))
-        || !either("decoder.norm_out", "decoder.conv_norm_out")
+    let mut map: BTreeMap<String, &[u64]> = BTreeMap::new();
+    for (name, tensor) in &inv.tensors {
+        if !(name.starts_with("decoder.") || name.starts_with("post_quant_conv.")) {
+            continue;
+        }
+        if !matches!(tensor.dtype, Dtype::Safe(d) if d.float()) {
+            return false;
+        }
+        if map
+            .insert(canonical_decoder_name(name), tensor.shape.as_slice())
+            .is_some()
+        {
+            return false;
+        }
+    }
+    if !canonical_conv1x1(&map, "decoder.post_quant_conv", 32, 32) {
+        return false;
+    }
+    let Some(&[mut ch, 32, 3, 3]) = canonical_pair(&map, "decoder.conv_in") else {
+        return false;
+    };
+    if ch == 0 || ch > 512 || !ch.is_multiple_of(32) {
+        return false;
+    }
+    if canonical_residual(&map, "decoder.mid.block_1") != Some((ch, ch))
+        || canonical_residual(&map, "decoder.mid.block_2") != Some((ch, ch))
+        || !canonical_norm(&map, "decoder.mid.attn_1.norm", ch)
+        || !["q", "k", "v", "proj_out"]
+            .iter()
+            .all(|p| canonical_conv1x1(&map, &format!("decoder.mid.attn_1.{p}"), ch, ch))
     {
         return false;
     }
-    let resnet =
-        |a: &str, b: &str| residual(inv, a, "nin_shortcut") || residual(inv, b, "conv_shortcut");
-    (0..2).all(|i| {
-        resnet(
-            &format!("decoder.mid.block_{}", i + 1),
-            &format!("decoder.mid_block.resnets.{i}"),
-        )
-    }) && [
-        ("norm", "group_norm"),
-        ("q", "to_q"),
-        ("k", "to_k"),
-        ("v", "to_v"),
-        ("proj_out", "to_out.0"),
-    ]
-    .iter()
-    .all(|(a, b)| {
-        either(
-            &format!("decoder.mid.attn_1.{a}"),
-            &format!("decoder.mid_block.attentions.0.{b}"),
-        )
-    }) && (0..4).all(|i| {
-        let native = format!("decoder.up.{}", 3 - i);
-        let diff = format!("decoder.up_blocks.{i}");
-        (i == 3
-            || either(
-                &format!("{native}.upsample.conv"),
-                &format!("{diff}.upsamplers.0.conv"),
-            ))
-            && (0..3).all(|j| {
-                resnet(
-                    &format!("{native}.block.{j}"),
-                    &format!("{diff}.resnets.{j}"),
-                )
-            })
-    })
+    // Runner discovers n_levels via decoder.up.{n}.block.0.conv1.weight and requires n_levels == 4.
+    if map.contains_key("decoder.up.4.block.0.conv1.weight") {
+        return false;
+    }
+    for (idx, max_ch) in [512u64, 512, 256, 128].into_iter().enumerate() {
+        let level = 3 - idx;
+        let mut blocks = 0usize;
+        while map.contains_key(&format!("decoder.up.{level}.block.{blocks}.conv1.weight")) {
+            let Some((cin, cout)) =
+                canonical_residual(&map, &format!("decoder.up.{level}.block.{blocks}"))
+            else {
+                return false;
+            };
+            if cin != ch || cout > max_ch {
+                return false;
+            }
+            ch = cout;
+            blocks += 1;
+        }
+        if blocks == 0 {
+            return false;
+        }
+        if level != 0
+            && !canonical_conv3x3(&map, &format!("decoder.up.{level}.upsample.conv"), ch, ch)
+        {
+            return false;
+        }
+    }
+    canonical_norm(&map, "decoder.norm_out", ch)
+        && canonical_conv3x3(&map, "decoder.conv_out", 3, ch)
 }
 
 #[cfg(test)]
@@ -176,10 +251,23 @@ mod tests {
         let mut bytes = b"GGUF".to_vec();
         bytes.extend(3u32.to_le_bytes());
         bytes.extend(1u64.to_le_bytes());
-        bytes.extend(9u64.to_le_bytes());
+        bytes.extend(12u64.to_le_bytes());
         string(&mut bytes, "general.architecture");
         bytes.extend(8u32.to_le_bytes());
         string(&mut bytes, "qwen3");
+        for (key, value) in [
+            ("tokenizer.ggml.model", "gpt2"),
+            ("tokenizer.ggml.pre", "qwen2"),
+        ] {
+            string(&mut bytes, key);
+            bytes.extend(8u32.to_le_bytes());
+            string(&mut bytes, value);
+        }
+        string(&mut bytes, "tokenizer.ggml.tokens");
+        bytes.extend(9u32.to_le_bytes()); // array
+        bytes.extend(8u32.to_le_bytes()); // string
+        bytes.extend(1u64.to_le_bytes());
+        string(&mut bytes, "<|endoftext|>");
         for (key, ty, value) in [
             ("embedding_length", 4u32, 4096),
             ("block_count", 4, 36),
@@ -212,13 +300,22 @@ mod tests {
             (theta, json!(1_000_000)),
             (eps, json!(1e-5)),
             (dim, json!(64)),
+            ("tokenizer.ggml.model", json!("bpe")),
+            ("tokenizer.ggml.pre", json!("unsupported")),
+            ("tokenizer.ggml.token_count", json!(0)),
+            ("tokenizer.ggml.token_count", json!(200_000)),
         ] {
             let original = inv.config[key].take();
-            assert!(original.is_number());
             inv.config[key] = bad;
-            assert!(!encoder_config(&inv, false));
+            assert!(!encoder_config(&inv, false), "{key}");
             inv.config[key] = original;
         }
+        let saved_pre = inv.config["tokenizer.ggml.pre"].take();
+        assert!(!encoder_config(&inv, false));
+        inv.config["tokenizer.ggml.model"] = json!("llama");
+        assert!(encoder_config(&inv, false));
+        inv.config["tokenizer.ggml.model"] = json!("gpt2");
+        inv.config["tokenizer.ggml.pre"] = saved_pre;
         inv.config[eps].take();
         inv.config[dim].take();
         assert!(encoder_config(&inv, false));
@@ -233,48 +330,206 @@ mod tests {
         assert!(!encoder_config(&inv, true));
     }
 
-    #[test]
-    fn residual_requires_matching_shortcut_for_channel_changes() {
-        for (base, shortcut) in [
-            ("decoder.up.1.block.0", "nin_shortcut"),
-            ("decoder.up_blocks.2.resnets.0", "conv_shortcut"),
-        ] {
-            let add = |inv: &mut Inventory, name: &str, shape: &[u64]| {
-                inv.insert(
-                    format!("{base}.{name}"),
-                    Tensor {
-                        shape: shape.to_vec(),
-                        dtype: Dtype::Safe(SafeDtype::F32),
-                        bytes: 4 * shape.iter().product::<u64>(),
-                    },
-                )
-                .unwrap();
-            };
-            let block = |input| {
-                let mut inv = Inventory::default();
-                for (name, shape) in [
-                    ("norm1", &[input][..]),
-                    ("conv1", &[2, input, 3, 3]),
-                    ("norm2", &[2]),
-                    ("conv2", &[2, 2, 3, 3]),
-                ] {
-                    add(&mut inv, &format!("{name}.weight"), shape);
-                    add(&mut inv, &format!("{name}.bias"), &[shape[0]]);
+    fn insert_pair(inv: &mut Inventory, base: &str, shape: &[u64]) {
+        for (suffix, dims) in [("weight", shape), ("bias", &shape[..1])] {
+            inv.insert(
+                format!("{base}.{suffix}"),
+                Tensor {
+                    shape: dims.to_vec(),
+                    dtype: Dtype::Safe(SafeDtype::F32),
+                    bytes: 4 * dims.iter().product::<u64>(),
+                },
+            )
+            .unwrap();
+        }
+    }
+
+    fn valid_vae(diffusers: bool) -> Inventory {
+        let mut inv = Inventory::default();
+        insert_pair(
+            &mut inv,
+            if diffusers {
+                "post_quant_conv"
+            } else {
+                "decoder.post_quant_conv"
+            },
+            &[32, 32, 1, 1],
+        );
+        insert_pair(&mut inv, "decoder.conv_in", &[32, 32, 3, 3]);
+        insert_pair(
+            &mut inv,
+            if diffusers {
+                "decoder.conv_norm_out"
+            } else {
+                "decoder.norm_out"
+            },
+            &[64],
+        );
+        insert_pair(&mut inv, "decoder.conv_out", &[3, 64, 3, 3]);
+        if diffusers {
+            insert_pair(&mut inv, "decoder.mid_block.attentions.0.group_norm", &[32]);
+            for p in ["to_q", "to_k", "to_v", "to_out.0"] {
+                insert_pair(
+                    &mut inv,
+                    &format!("decoder.mid_block.attentions.0.{p}"),
+                    &[32, 32, 1, 1],
+                );
+            }
+        } else {
+            insert_pair(&mut inv, "decoder.mid.attn_1.norm", &[32]);
+            for p in ["q", "k", "v", "proj_out"] {
+                insert_pair(
+                    &mut inv,
+                    &format!("decoder.mid.attn_1.{p}"),
+                    &[32, 32, 1, 1],
+                );
+            }
+        }
+        let mut blocks = if diffusers {
+            vec![
+                "decoder.mid_block.resnets.0".to_owned(),
+                "decoder.mid_block.resnets.1".to_owned(),
+            ]
+        } else {
+            vec![
+                "decoder.mid.block_1".to_owned(),
+                "decoder.mid.block_2".to_owned(),
+            ]
+        };
+        for i in 0..4 {
+            if diffusers {
+                if i < 3 {
+                    insert_pair(
+                        &mut inv,
+                        &format!("decoder.up_blocks.{i}.upsamplers.0.conv"),
+                        &[32, 32, 3, 3],
+                    );
                 }
-                inv
+                for j in 0..3 {
+                    blocks.push(format!("decoder.up_blocks.{i}.resnets.{j}"));
+                }
+            } else {
+                if i > 0 {
+                    insert_pair(
+                        &mut inv,
+                        &format!("decoder.up.{i}.upsample.conv"),
+                        &[32, 32, 3, 3],
+                    );
+                }
+                for j in 0..3 {
+                    blocks.push(format!("decoder.up.{i}.block.{j}"));
+                }
+            }
+        }
+        let widen = if diffusers {
+            "decoder.up_blocks.3.resnets.2"
+        } else {
+            "decoder.up.0.block.2"
+        };
+        for block in blocks {
+            let out = if block == widen { 64 } else { 32 };
+            insert_pair(&mut inv, &format!("{block}.norm1"), &[32]);
+            insert_pair(&mut inv, &format!("{block}.conv1"), &[out, 32, 3, 3]);
+            insert_pair(&mut inv, &format!("{block}.norm2"), &[out]);
+            insert_pair(&mut inv, &format!("{block}.conv2"), &[out, out, 3, 3]);
+            if out != 32 {
+                let sc = if diffusers {
+                    "conv_shortcut"
+                } else {
+                    "nin_shortcut"
+                };
+                insert_pair(&mut inv, &format!("{block}.{sc}"), &[64, 32, 1, 1]);
+            }
+        }
+        inv
+    }
+
+    #[test]
+    fn decoder_checks_channel_continuity_attention_and_group_norm() {
+        for diffusers in [false, true] {
+            let base = valid_vae(diffusers);
+            assert!(decoder(&base), "diffusers={diffusers}");
+
+            // Mid-block channel mismatch (conv_in emits 64 while mid blocks expect 32).
+            let mut mid_bad = base.clone();
+            mid_bad
+                .tensors
+                .get_mut("decoder.conv_in.weight")
+                .unwrap()
+                .shape = vec![64, 32, 3, 3];
+            mid_bad
+                .tensors
+                .get_mut("decoder.conv_in.bias")
+                .unwrap()
+                .shape = vec![64];
+            assert!(!decoder(&mid_bad));
+
+            // Attention projection shape mismatch.
+            let mut attn_bad = base.clone();
+            let q = if diffusers {
+                "decoder.mid_block.attentions.0.to_q.weight"
+            } else {
+                "decoder.mid.attn_1.q.weight"
             };
-            assert!(residual(&block(2), base, shortcut));
-            let mut inv = block(4);
-            assert!(!residual(&inv, base, shortcut));
-            add(&mut inv, &format!("{shortcut}.weight"), &[2, 4, 1, 1]);
-            assert!(!residual(&inv, base, shortcut));
-            add(&mut inv, &format!("{shortcut}.bias"), &[2]);
-            assert!(residual(&inv, base, shortcut));
-            let key = format!("{base}.{shortcut}.weight");
-            inv.tensors.get_mut(&key).unwrap().shape = vec![2, 4];
-            assert!(residual(&inv, base, shortcut));
-            inv.tensors.get_mut(&key).unwrap().shape = vec![2, 3];
-            assert!(!residual(&inv, base, shortcut));
+            attn_bad.tensors.get_mut(q).unwrap().shape = vec![32, 64, 1, 1];
+            assert!(!decoder(&attn_bad));
+
+            // Missing channel-changing shortcut.
+            let mut sc_bad = base.clone();
+            let sc = if diffusers {
+                "decoder.up_blocks.3.resnets.2.conv_shortcut.weight"
+            } else {
+                "decoder.up.0.block.2.nin_shortcut.weight"
+            };
+            sc_bad.tensors.remove(sc);
+            assert!(!decoder(&sc_bad));
+
+            // GroupNorm channels not divisible by 32.
+            let mut gn_bad = base.clone();
+            let norm_out = if diffusers {
+                "decoder.conv_norm_out"
+            } else {
+                "decoder.norm_out"
+            };
+            let widen = if diffusers {
+                "decoder.up_blocks.3.resnets.2"
+            } else {
+                "decoder.up.0.block.2"
+            };
+            let sc_name = if diffusers {
+                "conv_shortcut"
+            } else {
+                "nin_shortcut"
+            };
+            for (k, s) in [
+                (format!("{widen}.conv1.weight"), vec![48, 32, 3, 3]),
+                (format!("{widen}.conv1.bias"), vec![48]),
+                (format!("{widen}.norm2.weight"), vec![48]),
+                (format!("{widen}.norm2.bias"), vec![48]),
+                (format!("{widen}.conv2.weight"), vec![48, 48, 3, 3]),
+                (format!("{widen}.conv2.bias"), vec![48]),
+                (format!("{widen}.{sc_name}.weight"), vec![48, 32, 1, 1]),
+                (format!("{widen}.{sc_name}.bias"), vec![48]),
+                (format!("{norm_out}.weight"), vec![48]),
+                (format!("{norm_out}.bias"), vec![48]),
+                ("decoder.conv_out.weight".into(), vec![3, 48, 3, 3]),
+            ] {
+                gn_bad.tensors.get_mut(&k).unwrap().shape = s;
+            }
+            assert!(!decoder(&gn_bad));
+
+            // Conflicting native + Diffusers aliases.
+            let mut conflict = base.clone();
+            insert_pair(
+                &mut conflict,
+                if diffusers {
+                    "decoder.post_quant_conv"
+                } else {
+                    "post_quant_conv"
+                },
+                &[32, 32, 1, 1],
+            );
+            assert!(!decoder(&conflict));
         }
     }
 }
