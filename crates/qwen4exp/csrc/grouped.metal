@@ -12,7 +12,8 @@ kernel void qwen_pair(device const uchar *arena, device const float *x, device f
     threadgroup PanelScalar a[2048], b[2048];
     auto tile = tiles+p.y;
     if (tile->offset==UINT_MAX) return;
-    uint offset = tile->offset+(p.x/8)*(Q==4 ? 144u : 140u)*4096;
+    constexpr uint bytes=Q==42 ? 72 : Q==2 ? 84 : Q==3 ? 110 : Q==4 ? 144 : Q==5 ? 176 : 140;
+    uint offset = tile->offset+(p.x/8)*bytes*4096;
     auto routes = tiles[p.y].route;
     uint parts = routes[16]==UINT_MAX ? 1 : routes[32]==UINT_MAX ? 2 : routes[48]==UINT_MAX ? 3 : 4;
     switch (parts) {
@@ -23,12 +24,14 @@ kernel void qwen_pair(device const uchar *arena, device const float *x, device f
     }
 }
 
-template [[host_name("qwen_pair4")]] kernel void qwen_pair<4>(
-    device const uchar *, device const float *, device float *, device float *,
-    device const RoutedTile *, constant uint &, uint2, uint);
-template [[host_name("qwen_pair_iq4")]] kernel void qwen_pair<23>(
-    device const uchar *, device const float *, device float *, device float *,
-    device const RoutedTile *, constant uint &, uint2, uint);
+#define PAIR(Q,NAME) template [[host_name(NAME)]] kernel void qwen_pair<Q>(device const uchar *, device const float *, device float *, device float *, device const RoutedTile *, constant uint &, uint2, uint);
+PAIR(2,"qwen_pair2")
+PAIR(3,"qwen_pair3")
+PAIR(4,"qwen_pair4")
+PAIR(5,"qwen_pair5")
+PAIR(23,"qwen_pair_iq4")
+PAIR(42,"qwen_pair42")
+#undef PAIR
 
 kernel void qwen_swish(device float *gate, device const float *up, uint2 pos [[thread_position_in_grid]]) {
     uint i = pos.y*32768+pos.x;
@@ -44,7 +47,8 @@ kernel void qwen_swish_active(device float *gate, device const float *up,
     gate[i] = (g/(1.f+exp(-g)))*up[i];
 }
 
-kernel void qwen_down(device const uchar *arena, device const float *x, device float *y,
+template<uint Q>
+kernel void qwen_down_panel(device const uchar *arena, device const float *x, device float *y,
                       device const RoutedTile *tiles, constant uint &gate_bytes,
                       uint2 p [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
     threadgroup PanelScalar a[2048], b[2048];
@@ -53,12 +57,20 @@ kernel void qwen_down(device const uchar *arena, device const float *x, device f
     auto routes = tiles[p.y].route;
     uint parts = routes[16]==UINT_MAX ? 1 : routes[32]==UINT_MAX ? 2 : routes[48]==UINT_MAX ? 3 : 4;
     switch (parts) {
-        case 1: matrix_tile<1>(arena+offset,x,y,uint4(5,512,2048,UINT_MAX),p,tid,p.y*64+tid/2,a,b); break;
-        case 2: matrix_tile<2>(arena+offset,x,y,uint4(5,512,2048,UINT_MAX),p,tid,p.y*64+tid/2,a,b); break;
-        case 3: matrix_tile<3>(arena+offset,x,y,uint4(5,512,2048,UINT_MAX),p,tid,p.y*64+tid/2,a,b); break;
-        case 4: matrix_tile<4>(arena+offset,x,y,uint4(5,512,2048,UINT_MAX),p,tid,p.y*64+tid/2,a,b); break;
+        case 1: matrix_tile<1>(arena+offset,x,y,uint4(Q,512,2048,UINT_MAX),p,tid,p.y*64+tid/2,a,b); break;
+        case 2: matrix_tile<2>(arena+offset,x,y,uint4(Q,512,2048,UINT_MAX),p,tid,p.y*64+tid/2,a,b); break;
+        case 3: matrix_tile<3>(arena+offset,x,y,uint4(Q,512,2048,UINT_MAX),p,tid,p.y*64+tid/2,a,b); break;
+        case 4: matrix_tile<4>(arena+offset,x,y,uint4(Q,512,2048,UINT_MAX),p,tid,p.y*64+tid/2,a,b); break;
     }
 }
+
+#define DOWN(Q,NAME) template [[host_name(NAME)]] kernel void qwen_down_panel<Q>(device const uchar *, device const float *, device float *, device const RoutedTile *, constant uint &, uint2, uint);
+DOWN(2,"qwen_down2")
+DOWN(3,"qwen_down3")
+DOWN(4,"qwen_down4")
+DOWN(5,"qwen_down")
+DOWN(42,"qwen_down42")
+#undef DOWN
 
 // Restore route-major order directly in the graph output allocation.
 kernel void qwen_scatter(device const float4 *src, device float4 *dest,

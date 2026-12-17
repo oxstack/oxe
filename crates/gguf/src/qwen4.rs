@@ -338,7 +338,7 @@ impl Weights {
             .ok_or("missing PLE table")?;
         if ple.shape.len() != 2
             || ple.shape[0] != 128
-            || !matches!(ple.ty.0, 0 | 1 | 8 | 20 | 30)
+            || !matches!(ple.ty.0, 0 | 1 | 2 | 8 | 20 | 30)
             || vocab.iter().zip(offsets.iter()).any(|(&n, &off)| {
                 n == 0
                     || u64::from(off) + u64::from(n) > ple.shape[1]
