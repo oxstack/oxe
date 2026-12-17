@@ -414,7 +414,7 @@ async fn helper_endpoints() {
     let Some(st) = state(&[], 4096) else { return };
     assert_eq!(
         call(&st, "GET", "/health", Json::Null).await.1,
-        json!({"status":"ok"})
+        json!({"status":"ok","multi_stream":true,"fair_quantum_ms":250})
     );
     let (_, m, _) = call(&st, "GET", "/v1/models", Json::Null).await;
     assert_eq!(m["data"][0]["id"], "ornith");
@@ -1386,7 +1386,7 @@ fn park_precheck_counts_checkpoints_and_hold_counts_reserved() {
     let mut eng = StubEngine::new(1000, 400, 399, vec![]);
     let mut c: PrefixCache<<StubEngine as Engine>::Snapshot> = PrefixCache::new(8);
     live(&mut eng, &mut c);
-    let need = eng.state_size_hint() + c.live_snap_bytes();
+    let need = eng.state_size_hint() + c.live_snap_bytes() + c.tokens.len() * size_of::<u32>();
     c.park_budget = need - 1;
     assert!(c.hold_live(&mut eng).is_none());
     assert_eq!(eng.saves, 0);

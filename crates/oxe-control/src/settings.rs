@@ -32,6 +32,10 @@ pub fn config() -> PathBuf {
         .unwrap_or_else(|| std::env::home_dir().unwrap_or_default().join(".config"))
         .join("oxe/arcade.json")
 }
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -41,6 +45,8 @@ pub struct Settings {
     #[serde(skip)]
     pub dev: bool,
     pub auto_check: bool,
+    #[serde(default = "default_true")]
+    pub multi_stream: bool,
     pub login_hint_dismissed: bool,
 }
 impl Default for Settings {
@@ -51,12 +57,19 @@ impl Default for Settings {
             endpoint: "http://127.0.0.1:8090".into(),
             dev: false,
             auto_check: true,
+            multi_stream: default_true(),
             login_hint_dismissed: false,
         }
     }
 }
 
 impl Settings {
+    /// Override to pass to the local server. Explicit launch options win
+    /// over the preference. None leaves the engine default or existing option intact.
+    pub fn quantum_override(&self, flag: Option<u64>, configured: Option<&str>) -> Option<u64> {
+        flag.or_else(|| (!self.multi_stream && configured.is_none()).then_some(0))
+    }
+
     /// Remote Arcade connections must never silently redirect local CLI clients.
     pub fn local_endpoint(&self) -> String {
         crate::launch::endpoint(&self.endpoint)
@@ -73,7 +86,7 @@ fn local_defaults_and_automatic_checks() {
     };
     assert_eq!(settings.local_endpoint(), "http://127.0.0.1:8090");
     let settings = Settings::default();
-    assert!(settings.auto_check && !settings.dev);
+    assert!(settings.auto_check && settings.multi_stream && !settings.dev);
     assert_eq!(
         crate::launch::endpoint(&settings.endpoint).unwrap().port(),
         8090

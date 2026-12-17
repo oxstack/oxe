@@ -6,7 +6,7 @@ child and optional in-process audio workers. Any client that speaks the OpenAI c
 
 ```
 oxe start [--check] [--model ID] [--config PATH] [--listen 127.0.0.1:8090]
-oxe serve [--allow-empty] [--config PATH] [--listen 127.0.0.1:8090] [--allow-remote] [--api-key-file PATH]
+oxe serve [--fair-quantum-ms N] [--allow-empty] [--config PATH] [--listen 127.0.0.1:8090] [--allow-remote] [--api-key-file PATH]
 ```
 
 `oxe start` runs the router in the foreground. Use `oxe start --check` to probe CPU and RAM,
@@ -194,7 +194,8 @@ Probes send no credentials, so protected listeners can report unavailable.
 When `--session-ram-bytes` is omitted, the server budgets 512 MiB for parked
 sessions at 24 GiB of detected RAM or more, 256 MiB at 16 to under 24 GiB,
 and zero below that or if RAM is unknown. Explicit byte counts win, including
-`0` to disable parking in RAM. Generated Qwen4 arguments explicitly select zero.
+`0` to disable parking in RAM. New Qwen4 profiles include this budget in admission. Existing profiles with
+`--session-ram-bytes 0` still run requests to completion.
 
 ## Endpoints
 
@@ -289,12 +290,35 @@ have a 320 KiB limit including multipart framing and a five-second upload deadli
 
 ### Scheduling
 
-Each text model defaults to one in-flight request. Set `max_concurrent = 2` in its
-`[models.ID]` table to forward two requests to the same child. Mode aliases share
-the limit (1–32). The worker still applies its own batching policy and memory
-limits (see [OXE_BATCH_MAX_SEQS](ENVIRONMENT.md)). Queued work runs in FIFO order.
+By default, two chats or agents can share a text model. Set `max_concurrent`
+in its `[models.ID]` table to change the limit (1–32, shared by mode aliases).
+Use `1` to serialize a particular model. Queued work runs in FIFO order.
 A pending switch, image or audio job blocks later chats until all active streams drain.
 Image and audio jobs can retain a hibernated text child.
+
+```sh
+oxe settings                         # inspect multi_stream
+oxe settings set multi_stream off    # single-stream FIFO
+oxe settings set multi_stream on     # restore concurrent turns
+```
+
+The CLI also accepts `true` and `false`. Arcade’s **Settings → Multi-stream
+concurrency** uses the same `arcade.json` preference. Restart the local router
+to apply changes. The preference defaults to on for older settings files.
+
+For one launch, use `oxe serve --fair-quantum-ms 0` or
+`OXE_FAIR_QUANTUM_MS=0 oxe serve` for FIFO. Positive values set the minimum
+turn in milliseconds (default 250, maximum 600000). The serve flag takes
+precedence over model arguments, then the configured or inherited environment,
+then the preference. Direct `oxe-server` accepts the same flag and environment
+variable and reports `multi_stream` and `fair_quantum_ms` at `/health`.
+See [native HTTP batching](ENVIRONMENT.md) for the separate `OXE_HTTP_BATCH=on` option.
+
+On Snapdragon X and Qwen4 Metal, a lone stream makes no suspension copy.
+With a waiting peer, decode yields at a token boundary after at least 250 ms
+by default or eight times the last switch cost, whichever is longer. Prefill
+runs uninterrupted. Suspended sessions share the parked-session RAM budget.
+If a session cannot fit, it finishes before the next one starts.
 Switching text models waits for in-flight requests,
 stops the old child (TERM, then KILL after the grace period) and admits the new one only after
 memory admission passes. SSE bytes are passed through unchanged: `:` comment lines (prefill
@@ -324,7 +348,7 @@ max_waiters = 8
 HF_HUB_OFFLINE = "1"
 
 [models.ornith]
-max_concurrent = 1
+max_concurrent = 2
 model = "/home/me/models/Ornith-1.0-35B-Q4_K_M.gguf"
 arguments = ["--engine", "oxe", "--ctx-size", "131072", "--oxe-cpus", "0-7"]
 context_window = 131072

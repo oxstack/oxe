@@ -1194,7 +1194,9 @@ pub struct Held<S> {
 impl<S> Held<S> {
     /// RAM the held session takes (its state copy and its checkpoints).
     pub fn bytes(&self) -> usize {
-        self.state.len() + self.snaps.iter().map(|s| s.bytes).sum::<usize>()
+        self.state.capacity()
+            + self.tokens.capacity() * size_of::<u32>()
+            + self.snaps.iter().map(|s| s.bytes).sum::<usize>()
     }
     /// Its length in tokens.
     pub fn len(&self) -> usize {
@@ -2001,25 +2003,81 @@ impl<S> PrefixCache<S> {
         Ok(n)
     }
 
+    /// Reserve room before copying. A spill retains its buffer for disk I/O,
+    /// so don't count spillable evictions as available memory.
+    pub(crate) fn hold_for_slice<E: Engine<Snapshot = S>>(
+        &mut self,
+        eng: &mut E,
+    ) -> Option<Held<S>> {
+        let reserved = self.reserved;
+        let need = reserved
+            .checked_add(self.live_snap_bytes())?
+            .checked_add(self.tokens.len().checked_mul(size_of::<u32>())?)?
+            .checked_add(eng.state_size_hint())?;
+        if need > self.park_budget {
+            return None;
+        }
+        if self.parked_bytes() > self.park_budget - need {
+            if self.spill {
+                return None;
+            }
+            self.reserved = need;
+            self.make_room();
+            self.reserved = reserved;
+        }
+        self.copy_live(eng, self.park_budget.checked_sub(self.parked_bytes())?)
+    }
+
     /// LAN share / fair slicing: take the whole live session out of the engine (state copy and
     /// checkpoints) for [`PrefixCache::restore_held`].
     pub fn hold_live<E: Engine<Snapshot = S>>(&mut self, eng: &mut E) -> Option<Held<S>> {
-        let need = eng
-            .state_size_hint()
-            .saturating_add(self.live_snap_bytes())
-            .saturating_add(self.reserved);
-        if self.tokens.is_empty() || self.park_budget == 0 || need > self.park_budget {
+        self.copy_live(eng, self.park_budget)
+    }
+
+    fn copy_live<E: Engine<Snapshot = S>>(
+        &mut self,
+        eng: &mut E,
+        budget: usize,
+    ) -> Option<Held<S>> {
+        // Some engines only estimate optional draft state. Bound writes as well
+        // as the initial reservation, and avoid Vec's geometric over-allocation.
+        struct StateBuffer(Vec<u8>, usize);
+        impl std::io::Write for StateBuffer {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if buf.len() > self.1 - self.0.len() {
+                    return Err(std::io::Error::other("session exceeds park budget"));
+                }
+                self.0
+                    .try_reserve_exact(buf.len())
+                    .map_err(std::io::Error::other)?;
+                self.0.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let limit = budget
+            .checked_sub(self.reserved)?
+            .checked_sub(self.live_snap_bytes())?
+            .checked_sub(self.tokens.len().checked_mul(size_of::<u32>())?)?;
+        let hint = eng.state_size_hint();
+        if self.tokens.is_empty() || hint > limit {
             return None;
         }
-        let mut state = Vec::with_capacity(eng.state_size_hint());
+        let mut state = StateBuffer(Vec::new(), limit);
+        state.0.try_reserve_exact(hint).ok()?;
         if let Err(e) = eng.save_state(&mut state) {
             eprintln!("oxe-server: hold before a shared request: {}", e.0);
             return None;
         }
+        let mut tokens = Vec::new();
+        tokens.try_reserve_exact(self.tokens.len()).ok()?;
+        tokens.extend_from_slice(&self.tokens);
         let snaps = std::mem::take(&mut self.snaps);
         Some(Held {
-            tokens: self.tokens.clone(),
-            state,
+            tokens,
+            state: state.0,
             snaps,
             clean: self.clean,
             prompt_len: self.prompt_len,

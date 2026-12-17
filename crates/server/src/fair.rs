@@ -1,12 +1,11 @@
 //! Fair time-slicing of the single engine slot between generations (`--fair-quantum-ms N`, env
-//! `OXE_FAIR_QUANTUM_MS`; 0 or unset = off: every request takes today's path, `Worker::generate`
-//! under the worker lock, first come first served).
+//! `OXE_FAIR_QUANTUM_MS`; 250 ms by default, 0 disables slicing).
 //!
 //! With a quantum, every generation takes a ticket in one FIFO turn queue; the ticket at the
 //! front has the turn and takes the worker. A running generation gives the engine away at a token
 //! boundary once its slice lasted the effective quantum and another generation waits: its whole
 //! session (KV, recurrent and MTP state, checkpoints) is held in RAM outside the engine
-//! (`PrefixCache::hold_live`), the worker lock is released, the ticket goes to the back of the
+//! (`PrefixCache::hold_for_slice`), the worker lock is released, the ticket goes to the back of the
 //! queue and the next one runs. When its turn comes back the live session (a generation that ended
 //! meanwhile) is put away as a session switch puts it away, and the held session is loaded back
 //! bit for bit (`restore_held`), never re-prefilled (prefill and decode numerics differ). Output is
@@ -44,6 +43,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use tokenizer::Token;
 
+pub const DEFAULT_FAIR_QUANTUM_MS: u64 = 250;
+
 /// A switch may cost at most 1/SWITCH_FACTOR of a slice (~12 %).
 pub const SWITCH_FACTOR: f64 = 8.0;
 
@@ -56,16 +57,17 @@ pub const SKIP: u64 = 0;
 
 #[derive(Default)]
 struct Queue {
-    /// tickets in turn order; the front has the turn
-    order: VecDeque<u64>,
+    /// FIFO tickets with their shutdown flags. The first ticket fits inline.
+    order: smallvec::SmallVec<[(u64, Arc<AtomicBool>); 1]>,
     next: u64,
-    /// every ticket's cancel flag (SIGTERM)
-    flags: Vec<(u64, Arc<AtomicBool>)>,
 }
 
 pub struct Fair {
     quantum_ms: AtomicU64,
+    explicit: AtomicBool,
     q: Mutex<Queue>,
+    // Published under q. Rotation never changes the count.
+    active_tickets: AtomicUsize,
     cv: Condvar,
     /// generations suspended right now (changed only with the worker held)
     suspended: AtomicUsize,
@@ -83,8 +85,10 @@ pub struct Ticket<'a> {
 impl Drop for Ticket<'_> {
     fn drop(&mut self) {
         let mut q = self.fair.q.lock().unwrap_or_else(|p| p.into_inner());
-        q.order.retain(|&x| x != self.id);
-        q.flags.retain(|x| x.0 != self.id);
+        q.order.retain(|x| x.0 != self.id);
+        self.fair
+            .active_tickets
+            .store(q.order.len(), Ordering::Release);
         drop(q);
         self.fair.cv.notify_all();
     }
@@ -94,22 +98,29 @@ impl Fair {
     pub fn new(quantum_ms: u64) -> Fair {
         Fair {
             quantum_ms: AtomicU64::new(quantum_ms),
+            explicit: AtomicBool::new(false),
             q: Mutex::new(Queue::default()),
+            active_tickets: AtomicUsize::new(0),
             cv: Condvar::new(),
             suspended: AtomicUsize::new(0),
             rebased: Mutex::new(VecDeque::new()),
         }
     }
 
-    /// `OXE_FAIR_QUANTUM_MS` (unset, unparsable or 0: off).
+    /// `OXE_FAIR_QUANTUM_MS` (0 disables slicing).
     pub fn from_env() -> Fair {
-        Fair::new(
-            std::env::var("OXE_FAIR_QUANTUM_MS")
-                .ok()
-                .and_then(|v| v.trim().parse::<u64>().ok())
-                .unwrap_or(0)
-                .min(600_000),
-        )
+        let parsed = std::env::var("OXE_FAIR_QUANTUM_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok());
+        let fair = Fair::new(parsed.unwrap_or(DEFAULT_FAIR_QUANTUM_MS).min(600_000));
+        if parsed.is_some() {
+            fair.explicit.store(true, Ordering::Relaxed);
+        }
+        fair
+    }
+
+    pub fn is_explicit(&self) -> bool {
+        self.explicit.load(Ordering::Relaxed)
     }
 
     /// The configured quantum; None = fair slicing off.
@@ -136,8 +147,8 @@ impl Fair {
         let mut q = self.q.lock().unwrap_or_else(|p| p.into_inner());
         q.next += 1;
         let id = q.next;
-        q.order.push_back(id);
-        q.flags.push((id, cancel));
+        q.order.push((id, cancel));
+        self.active_tickets.store(q.order.len(), Ordering::Release);
         Ticket { fair: self, id }
     }
 
@@ -148,7 +159,7 @@ impl Fair {
             if cancel.load(Ordering::SeqCst) {
                 return false;
             }
-            if q.order.front() == Some(&t.id) {
+            if q.order.first().is_some_and(|x| x.0 == t.id) {
                 return true;
             }
             q = self
@@ -160,16 +171,15 @@ impl Fair {
     }
 
     /// Another ticket is in the queue (queued or suspended).
-    pub fn others_waiting(&self, t: &Ticket) -> bool {
-        let q = self.q.lock().unwrap_or_else(|p| p.into_inner());
-        q.order.iter().any(|&x| x != t.id)
+    pub fn others_waiting(&self, _t: &Ticket) -> bool {
+        self.active_tickets.load(Ordering::Acquire) > 1
     }
 
     /// `t` goes to the back of the queue (it just gave the engine away).
     pub fn rotate(&self, t: &Ticket) {
         let mut q = self.q.lock().unwrap_or_else(|p| p.into_inner());
-        q.order.retain(|&x| x != t.id);
-        q.order.push_back(t.id);
+        debug_assert_eq!(q.order[0].0, t.id);
+        q.order.rotate_left(1);
         drop(q);
         self.cv.notify_all();
     }
@@ -181,7 +191,7 @@ impl Fair {
             .unwrap_or_else(|p| p.into_inner())
             .order
             .iter()
-            .copied()
+            .map(|x| x.0)
             .collect()
     }
 
@@ -192,7 +202,7 @@ impl Fair {
     /// SIGTERM: cancel every queued, suspended and running generation.
     pub fn cancel_all(&self) {
         let q = self.q.lock().unwrap_or_else(|p| p.into_inner());
-        for (_, f) in &q.flags {
+        for (_, f) in &q.order {
             f.store(true, Ordering::SeqCst);
         }
         drop(q);
@@ -286,28 +296,18 @@ pub(crate) fn run_sliced<E: Engine>(
     }
     // queue time: until the generation first holds the worker (the later suspensions are fair_wait_ms)
     gp.queue_ms = crate::generate::ms_since(queued);
-    if gp.ephemeral || gp.n_predict == 0 {
-        let _running = Running::set(st, &flag)?;
+    let mut running = Running::set(st, &flag)?;
+    if gp.ephemeral || gp.n_predict == 0 || w.cache.park_budget == 0 {
         return w.generate(&st.tok, prompt, gp, on_partial);
     }
-    let mut run = {
-        let _running = Running::set(st, &flag)?;
-        w.generate_start(prompt, gp)?
-    };
+    let mut run = w.generate_start(prompt, gp)?;
     loop {
         let r = {
-            let _running = match Running::set(st, &flag) {
-                Ok(guard) => guard,
-                Err(e) => {
-                    w.generate_abort(run);
-                    return Err(e);
-                }
-            };
             let q = fair.quantum();
             let eff = q.map(|q| Fair::effective_quantum(q, run.switch_ms()));
             let t0 = Instant::now();
             let mut want =
-                || eff.is_some_and(|e| t0.elapsed() >= e) && fair.others_waiting(&ticket);
+                || fair.others_waiting(&ticket) && eff.is_some_and(|e| t0.elapsed() >= e);
             w.generate_slice(&st.tok, prompt, gp, &mut run, on_partial, &mut want)?
         };
         if let Some(r) = r {
@@ -328,6 +328,7 @@ pub(crate) fn run_sliced<E: Engine>(
         if let Some(pr) = &gp.progress {
             pr.suspended.store(true, Ordering::Relaxed);
         }
+        drop(running);
         drop(w);
         fair.rotate(&ticket);
         let turn = fair.wait_turn(&ticket, &flag);
@@ -344,12 +345,32 @@ pub(crate) fn run_sliced<E: Engine>(
             w.generate_abort(run);
             return Err(GenError::Cancelled);
         }
+        running = match Running::set(st, &flag) {
+            Ok(guard) => guard,
+            Err(e) => {
+                w.generate_abort(run);
+                return Err(e);
+            }
+        };
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn single_ticket_is_inline_and_never_locks_to_check_for_peers() {
+        let f = Fair::new(DEFAULT_FAIR_QUANTUM_MS);
+        let ticket = f.enter(Arc::default());
+        let q = f.q.lock().unwrap();
+        assert!(!q.order.spilled());
+        assert_eq!(f.active_tickets.load(Ordering::Acquire), 1);
+        assert!(!f.others_waiting(&ticket));
+        drop(q);
+        drop(ticket);
+        assert_eq!(f.active_tickets.load(Ordering::Acquire), 0);
+    }
 
     #[test]
     fn three_tickets_rotate_round_robin_and_leave_on_drop() {

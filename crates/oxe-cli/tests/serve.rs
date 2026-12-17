@@ -31,6 +31,8 @@ if alias == "broken":
     sys.exit("Qwen4 needs --features flash")
 run = os.environ.get("FAKE_RUN_DIR", ".")
 open(os.path.join(run, alias + ".pid"), "w").write(str(os.getpid()))
+with open(os.path.join(run, alias + ".args"), "w") as f:
+    json.dump([args, os.environ.get("OXE_FAIR_QUANTUM_MS")], f)
 mode = "endless" if "endless" in alias else ("slow" if "slow" in alias else "stream")
 
 def mark(suffix):
@@ -662,7 +664,9 @@ fn startup_stderr_reaches_503_and_log() {
 fn a_full_queue_answers_503_with_retry_after() {
     let fixture = Fixture::new(&[("slow", "")]);
     let mut text = std::fs::read_to_string(&fixture.config).unwrap();
-    text = text.replace("max_waiters = 8", "max_waiters = 0");
+    text = text
+        .replace("max_waiters = 8", "max_waiters = 0")
+        .replace("[models.slow]", "[models.slow]\nmax_concurrent = 1");
     std::fs::write(&fixture.config, text).unwrap();
     let _serve = fixture.start();
     let listen = fixture.listen;
@@ -961,7 +965,7 @@ fn shared_streams_fill_slots_then_drain_before_switch() {
     let fixture = Fixture::new(&[("held", ""), ("other", "")]);
     let config = std::fs::read_to_string(&fixture.config)
         .unwrap()
-        .replace("[models.held]", "[models.held]\nmax_concurrent = 2")
+        .replace("[models.other]", "[models.other]\nmax_concurrent = 1")
         .replace("idle_unload_seconds = 600", "idle_unload_seconds = 1");
     std::fs::write(&fixture.config, config).unwrap();
     let _serve = fixture.start();
@@ -1341,4 +1345,62 @@ fn use_fails_closed_without_local_server() {
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("oxe serve"));
     assert!(out.stdout.is_empty());
+}
+
+#[test]
+fn shared_settings_and_explicit_overrides_reach_the_child() {
+    for (setting, env, flag, expected, limit) in [
+        ("off", None, None, Some("0"), 1),
+        ("on", None, None, None, 2),
+        ("false", Some("75"), None, None, 2),
+        ("true", Some("0"), None, None, 1),
+        ("off", Some("0"), Some("45"), Some("45"), 2),
+        ("on", Some("50"), Some("0"), Some("0"), 1),
+    ] {
+        let f = Fixture::new(&[("demo", "")]);
+        let settings = |args: &[&str]| {
+            let out = Command::new(OXE)
+                .env_clear()
+                .env("HOME", &f.root)
+                .arg("settings")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{:?}", out.stderr);
+            serde_json::from_slice::<Value>(&out.stdout).unwrap()
+        };
+        assert_eq!(settings(&[])["multi_stream"], true);
+        settings(&["set", "multi_stream", "off"]);
+        assert_eq!(settings(&[])["multi_stream"], false);
+        settings(&["set", "multi_stream", setting]);
+        assert_eq!(
+            settings(&[])["multi_stream"],
+            matches!(setting, "true" | "on")
+        );
+        let mut cmd = f.command();
+        if let Some(ms) = env {
+            cmd.env("OXE_FAIR_QUANTUM_MS", ms);
+        }
+        if let Some(ms) = flag {
+            cmd.args(["--fair-quantum-ms", ms]);
+        }
+        let _serve = f.start_command(cmd);
+        assert_eq!(chat(f.listen, "demo").0, 200);
+        let (args, forwarded): (Vec<String>, Option<String>) =
+            serde_json::from_slice(&std::fs::read(f.marker("demo", ".args")).unwrap()).unwrap();
+        assert_eq!(forwarded.as_deref(), env);
+        assert_eq!(
+            args.windows(2)
+                .find(|a| a[0] == "--fair-quantum-ms")
+                .map(|a| a[1].as_str()),
+            expected
+        );
+        let mut status = agent()
+            .get(format!("http://127.0.0.1:{}/props", f.listen))
+            .call()
+            .unwrap();
+        let body: Value =
+            serde_json::from_str(&status.body_mut().read_to_string().unwrap()).unwrap();
+        assert_eq!(body["max_concurrent"], limit);
+    }
 }

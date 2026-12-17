@@ -4171,6 +4171,8 @@ mod tests {
             Arc::get_mut(&mut st).unwrap().batch.spec = BatchSpec::On;
             for shared in [false, true] {
                 st.batch.set_max_seqs(1);
+                assert!(!st.uses_native_batch());
+                assert_eq!(st.partial_stall(), st.stream_stall);
                 let request = |i: usize, packed: bool| {
                     rt.spawn(stream(
                         st.clone(),
@@ -4183,6 +4185,12 @@ mod tests {
                     .map(|i| rt.block_on(request(i, false)).unwrap().0)
                     .collect();
                 st.batch.set_max_seqs(8);
+                assert!(st.uses_native_batch());
+                assert_eq!(
+                    st.partial_stall(),
+                    Duration::ZERO,
+                    "native batching must use nonblocking partial delivery even with default fair quantum"
+                );
                 for b in [2, 4, 8] {
                     let mut guard = st.lock_worker();
                     let w = &mut *guard;
