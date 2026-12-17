@@ -55,9 +55,11 @@ Chain &native_chain() {
 // Leave the existing 28 GiB admission budget intact and reserve another
 // 4 GiB for long-chain activations, routing, caches and PLE staging.
 namespace {
+constexpr bool long_enabled(const char *opt) {
+    return !opt || (opt[0]=='1' && opt[1]=='\0');
+}
 constexpr unsigned chain_rows(const char *opt, unsigned long long budget) {
-    const bool enabled=!opt || (opt[0]=='1' && opt[1]=='\0');
-    return enabled && budget>=(32ull<<30) ? 16384u : 6144u;
+    return long_enabled(opt) && budget>=(32ull<<30) ? 16384u : 6144u;
 }
 static_assert(chain_rows(nullptr,32ull<<30)==16384);
 static_assert(chain_rows(nullptr,(32ull<<30)-1)==6144);
@@ -68,8 +70,16 @@ static_assert(chain_rows("invalid",48ull<<30)==6144);
 }
 
 extern "C" unsigned fg_metal_chain_limit() {
-    static const unsigned limit=chain_rows(std::getenv("OXE_METAL_QWEN_LONG"),
-        native_chain().dev.recommendedMaxWorkingSetSize);
+    // CPU and streamed paths also query this limit. Avoid compiling a Metal
+    // library or retaining chain resources just to inspect the device budget.
+    static const unsigned limit=[] {
+        const char *opt=std::getenv("OXE_METAL_QWEN_LONG");
+        if(!long_enabled(opt)) return 6144u;
+        @autoreleasepool {
+            auto dev=MTLCreateSystemDefaultDevice();
+            return chain_rows(opt,dev.recommendedMaxWorkingSetSize);
+        }
+    }();
     return limit;
 }
 
