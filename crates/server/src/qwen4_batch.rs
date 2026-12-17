@@ -1,6 +1,8 @@
 //! Experimental strict CPU forest for one trusted, shared prompt. A live
 //! batch owns the engine, so no cache, snapshot or mode change can race it.
-use super::{Engine, EngineError, FastMode, Qwen4Engine, Result};
+#[cfg(feature = "flash")]
+use super::{Engine, FastMode, Qwen4Engine};
+use crate::engine::{EngineError, Result};
 use crate::sampling::Sampler;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -8,7 +10,9 @@ use std::sync::{
 };
 
 const MAX: usize = 8;
-const WIDTH: usize = qwen4exp::mtp_graph::MAX_VERIFY;
+const WIDTH: usize = 25;
+#[cfg(feature = "flash")]
+const _: () = assert!(WIDTH == qwen4exp::mtp_graph::MAX_VERIFY);
 
 fn error(s: &str) -> EngineError {
     EngineError(s.into())
@@ -36,6 +40,7 @@ fn pages(start: usize, end: usize) -> impl Iterator<Item = (usize, usize)> {
         .map(move |lo| (lo, lo.saturating_add(PAGE).min(end)))
 }
 
+#[cfg(feature = "flash")]
 struct Delta {
     recurrent: Vec<u8>,
     kv: Vec<u8>,
@@ -43,7 +48,9 @@ struct Delta {
 
 pub struct Qwen4SlotState {
     id: Slot,
+    #[cfg(feature = "flash")]
     path: Vec<i32>,
+    #[cfg(feature = "flash")]
     delta: Option<Delta>,
     sampler: Sampler,
 }
@@ -139,6 +146,7 @@ fn admission(
     })
 }
 
+#[cfg(feature = "flash")]
 pub struct Qwen4ForestBatch {
     engine: Qwen4Engine,
     budget: Budget,
@@ -154,6 +162,7 @@ pub struct Qwen4ForestBatch {
     poisoned: bool,
 }
 
+#[cfg(feature = "flash")]
 impl Qwen4ForestBatch {
     /// Headroom covers additional forest state. Reserve model, graph workspace
     /// and caller-owned sampling resources separately. Use a plain CPU engine.
@@ -378,7 +387,10 @@ impl Qwen4ForestBatch {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sampling::{argmax, SamplingParams};
+    #[cfg(feature = "flash")]
+    use crate::sampling::argmax;
+    use crate::sampling::SamplingParams;
+    #[cfg(feature = "flash")]
     use std::time::Instant;
 
     #[test]
@@ -504,7 +516,9 @@ mod tests {
         let lane = || Qwen4SlotState {
             id: Slot(Arc::new(AtomicBool::new(false))),
             sampler: greedy(),
+            #[cfg(feature = "flash")]
             path: Vec::new(),
+            #[cfg(feature = "flash")]
             delta: None,
         };
         let mut lanes: Vec<_> = (0..4).map(|_| lane()).collect();
@@ -521,10 +535,12 @@ mod tests {
         for (h, s) in handles.iter().zip(&lanes) {
             assert!(s.in_use() && Arc::ptr_eq(&h.0, &s.id.0));
         }
+        assert_eq!(lanes[1].sampler.sample(&[0.0, 1.0]), 1);
         handles.clear();
         assert!(lanes.iter().all(|s| !s.in_use()));
     }
 
+    #[cfg(feature = "flash")]
     #[test]
     #[ignore = "Linux ARM, OXE_MODEL_QWEN4 and OXE_QWEN4_MAX_SLOTS=8"]
     fn live_parity_and_throughput() {

@@ -56,7 +56,7 @@ excludes recurrent banks and allocator overhead.
 Run the portable tests with
 
 ```sh
-cargo test --locked -p server --features flash --lib qwen4_batch
+cargo test --locked -p server --lib qwen4_batch
 ```
 
 On Linux aarch64 set `OXE_MODEL_QWEN4` to the target GGUF and run
