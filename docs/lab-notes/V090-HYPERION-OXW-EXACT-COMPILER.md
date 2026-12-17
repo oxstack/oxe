@@ -69,4 +69,8 @@ One loaded x86-64 test-profile run measured the following hot-tile reference cos
 | 4 | 8379 | 53541 |
 | 5 | 1817 | 9630 |
 
-A 473 MiB Q6_K/F32 GGUF copy-path compile took 17.59 s with 12,536 KiB peak child RSS and matching logical inventories. This host had swap enabled. A 20 GB no-swap run, actual Metal and AArch64 kernel execution, and the proposed 230–250 GB/s throughput remain unverified.
+A 473 MiB Q6_K/F32 GGUF copy-path compile took 17.59 s with 12,536 KiB peak child RSS and matching logical inventories. This first run allowed swap.
+
+A separate Linux x86-64 test-profile run compiled and fully validated a 20,233,322,592-byte synthetic GGUF under a cgroup with `MemoryMax=192M` and `MemorySwapMax=0`. The input was one sparse, zero-filled Q4_K tensor of shape [4096, 16384, 536]. The `metal-agx-v1` cache occupied 21,357,404,160 bytes. Compilation took 719.20 s with peak child RSS of 14,552 KiB. The whole job including mapped inspection took 935.66 s and reached 192 MiB of cgroup memory including file cache, with 0 B swap. Sparse input exercises the full transform and digest paths but does not model physical source disk reads. No routing count was supplied, so inspection correctly reported unknown activity.
+
+Actual Metal and AArch64 kernel execution for these layouts and the proposed 230–250 GB/s throughput remain unverified.
