@@ -1277,3 +1277,120 @@ fn mini_model_mtp_guard_changes_drafting_only() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn interactive_overtakes_during_prefill_and_decode_without_changing_tokens() {
+    for prefill in [true, false] {
+        let st = fair_state(600_000, 1500, 1 << 30);
+        let text = if prefill {
+            let mut w = st.lock_worker();
+            w.ubatch = 32;
+            w.engine.prefill_sleep_per_token = Duration::from_micros(400);
+            PA.repeat(100)
+        } else {
+            PA.to_owned()
+        };
+        let a = job(greedy(120));
+        let mut params = greedy(3);
+        params.priority = crate::fair::PriorityClass::Interactive;
+        let b = job(params);
+        let ha = spawn_job(&st, &text, &a);
+        if prefill {
+            wait_for("first prompt chunk", || {
+                a.progress.done.load(Ordering::Relaxed) > 0
+            });
+        } else {
+            wait_for("first decode", || a.first.load(Ordering::SeqCst));
+        }
+        let rb = spawn_job(&st, PB, &b).join().unwrap().unwrap();
+        assert!(!ha.is_finished());
+        if prefill {
+            assert!(!a.first.load(Ordering::SeqCst));
+        }
+        let ra = ha.join().unwrap().unwrap();
+        assert!(ra.timings.fair_yields >= 1);
+        assert_eq!(ra.tokens, alone_text(&text, &a.gp).tokens);
+        assert_eq!(rb.tokens, alone_text(PB, &b.gp).tokens);
+        assert_eq!(st.fair.suspended(), 0);
+        assert!(st.fair.order().is_empty());
+    }
+}
+
+#[test]
+fn priority_is_explicit_and_single_ticket_keeps_the_prefill_schedule() {
+    use crate::fair::PriorityClass;
+    for value in ["interactive", "high", "normal", "unknown"] {
+        let gp = crate::api::gen_params(&json!({"priority":value}), true).unwrap();
+        assert_eq!(
+            gp.priority == PriorityClass::Interactive,
+            matches!(value, "interactive" | "high")
+        );
+    }
+    let st = fair_state(250, 0, 1 << 30);
+    let mut ctrl = stub_worker(&st.tok, 8192);
+    for text in [PA.repeat(20), format!("{} edit", PA.repeat(20))] {
+        let prompt = prompt(&st.tok, &text);
+        let mut gp = greedy(4);
+        gp.priority = PriorityClass::Interactive;
+        let expected = ctrl.generate(&st.tok, &prompt, &gp, &mut |_| true).unwrap();
+        let got =
+            crate::fair::run_sliced(&st, &prompt, &mut gp, Instant::now(), &mut |_| true).unwrap();
+        assert_eq!(got.tokens, expected.tokens);
+        assert_eq!(got.timings.fair_yields, 0);
+        assert_eq!(st.lock_worker().engine.calls, ctrl.engine.calls);
+    }
+}
+
+#[test]
+fn repeated_prefill_handoffs_keep_original_grids_checkpoints_and_tail() {
+    let tok = synthetic_tokenizer();
+    let pr = prompt(&tok, &PA.repeat(24));
+    let gp = GenParams {
+        msg_starts: vec![0, 97, 260, 410],
+        first_user: Some(97),
+        n_probs: 3,
+        ..greedy(8)
+    };
+    for msg_split in [false, true] {
+        for strict_tail in [false, true] {
+            let worker = || {
+                let mut w = stub_worker(&tok, 8192);
+                w.msg_split = msg_split;
+                w.strict_t1_tail = strict_tail;
+                w.ubatch = 32;
+                w
+            };
+            let mut ctrl = worker();
+            let expected = ctrl.generate(&tok, &pr, &gp, &mut |_| true).unwrap();
+            let mut w = worker();
+            let mut run = w.start_fair(&pr, &gp, || true).unwrap();
+            let mut switches = 0;
+            while run.suspended() {
+                switches += 1;
+                assert!(switches < pr.len());
+                w.advance_prefill(&pr, &gp, &mut run, || true).unwrap();
+            }
+            assert!(switches > 1);
+            let got = w
+                .generate_slice(&tok, &pr, &gp, &mut run, &mut |_| true, &mut || false)
+                .unwrap()
+                .unwrap();
+            assert_eq!(got.timings.fair_yields as usize, switches);
+            assert_eq!(got.tokens, expected.tokens);
+            assert_eq!(w.cache.snapshot_info(), ctrl.cache.snapshot_info());
+            let submissions = |w: &Worker<StubEngine>| {
+                w.engine
+                    .calls
+                    .iter()
+                    .copied()
+                    .filter(|c| c.0 == "prefill")
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(submissions(&w), submissions(&ctrl));
+            assert_eq!(
+                state_bytes(&mut w.engine, true),
+                state_bytes(&mut ctrl.engine, true)
+            );
+        }
+    }
+}

@@ -112,6 +112,9 @@ pub(crate) fn translate(b: &Json, count: bool) -> Result<Json, String> {
             .filter(|n| *n > 0)
             .ok_or("max_tokens must be a positive integer")?
             .into();
+        if let Some(priority) = b.get("priority") {
+            chat["priority"] = priority.clone();
+        }
         for key in [
             "temperature",
             "top_p",
