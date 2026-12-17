@@ -14,7 +14,7 @@ use crate::engine::{Engine, EngineError, FastMode, Result};
 use proposal_spans::{Source, Trie};
 use qwen4exp::graph::{FgOptions, GraphCtx, GraphModel};
 use std::collections::{HashMap, HashSet};
-use std::io::{ErrorKind, Read, Write};
+use std::io::{Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
@@ -6882,6 +6882,9 @@ impl Engine for Qwen4Engine {
     }
     fn restore(&mut self, s: &Self::Snapshot) -> Result<()> {
         let prev_pos = self.ctx.pos();
+        self.ctx
+            .restore_recurrent(s.pos, &s.rec)
+            .map_err(EngineError)?;
         self.repair = None;
         self.extent = None;
         self.spec_win.invalidate();
@@ -6889,9 +6892,6 @@ impl Engine for Qwen4Engine {
         if self.sam_scope.is_some() {
             self.sam_scope_new_turn = true;
         }
-        self.ctx
-            .restore_recurrent(s.pos, &s.rec)
-            .map_err(EngineError)?;
         if prev_pos > s.pos.saturating_add(256) || s.pos < 64 {
             self.spec_cost.reset();
         }
@@ -7005,6 +7005,13 @@ impl Engine for Qwen4Engine {
             .mtp
             .as_ref()
             .map(|_| self.ctx.mtp_compact_bytes_at(n_pos));
+        qwen4exp::qwen4_experts::Qwen4Experts::admit_restore(&[
+            expected_rec,
+            16 * n_pos,
+            expected_mtp.unwrap_or_default(),
+            8 * mtp_h_dim.unwrap_or_default(),
+        ])
+        .map_err(EngineError)?;
         let (rec, toks, mtp_opt) = read_qwen4_snap(
             r,
             n_pos,
@@ -7049,9 +7056,10 @@ impl Engine for Qwen4Engine {
             m.pending_catchup = None;
             m.synced = false;
             if let Some((mtp_buf, h)) = mtp_opt {
-                self.ctx
-                    .mtp_load_compact(n_pos, &mtp_buf)
-                    .map_err(EngineError)?;
+                if let Err(e) = self.ctx.mtp_load_compact(n_pos, &mtp_buf) {
+                    self.ctx.poison_restore();
+                    return Err(EngineError(e));
+                }
                 m.pending_h.copy_from_slice(&h);
                 m.synced = true;
             }
@@ -7119,6 +7127,20 @@ impl Engine for Qwen4Engine {
         if u64::from_le_bytes(size) != expected as u64 {
             return Err(EngineError("Qwen4 cache state length mismatch".into()));
         }
+        let mtp_layout = self
+            .mtp
+            .as_ref()
+            .map(|m| (self.ctx.mtp_compact_bytes_at(n_pos), 4 * m.h_dim));
+        let (mtp_len, hidden_len) = mtp_layout.unwrap_or_default();
+        // Token bytes, parsed IDs, lookup IDs and the graph's token vector.
+        qwen4exp::qwen4_experts::Qwen4Experts::admit_restore(&[
+            expected,
+            16 * n_pos,
+            4 * self.logits.len(),
+            mtp_len,
+            hidden_len,
+        ])
+        .map_err(EngineError)?;
         let mut token_bytes = vec![0; 4 * n_pos];
         r.read_exact(&mut token_bytes).map_err(state_io_error)?;
         let tokens = token_bytes
@@ -7132,10 +7154,35 @@ impl Engine for Qwen4Engine {
         r.read_exact(&mut state).map_err(state_io_error)?;
         let mut logits = vec![0; 4 * self.logits.len()];
         r.read_exact(&mut logits).map_err(state_io_error)?;
+        if logits
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|b| f32::from_le_bytes(*b).is_nan())
+        {
+            return Err(EngineError("NaN in checkpoint logits".into()));
+        }
+        drop(token_bytes);
+        let head = read_checkpoint_head(r, mtp_layout)?;
         let prev_pos = self.ctx.pos();
         self.ctx
             .load_compact(&tokens, &state)
             .map_err(EngineError)?;
+        drop(state);
+        if let Some(m) = &mut self.mtp {
+            m.pending_catchup = None;
+            m.synced = false;
+            if let Some(head) = head {
+                if let Err(e) = self.ctx.mtp_load_compact(n_pos, &head.state) {
+                    self.ctx.poison_restore();
+                    return Err(EngineError(e));
+                }
+                for (v, b) in m.pending_h.iter_mut().zip(head.hidden.chunks_exact(4)) {
+                    *v = f32::from_le_bytes(b.try_into().unwrap());
+                }
+                m.synced = true;
+            }
+        }
         for (value, bytes) in self.logits.iter_mut().zip(logits.chunks_exact(4)) {
             *value = f32::from_le_bytes(bytes.try_into().unwrap());
         }
@@ -7167,42 +7214,70 @@ impl Engine for Qwen4Engine {
             df.hot_vocab.reset();
             df.hot_vocab.observe(&u32_toks);
         }
-        if let Some(m) = &mut self.mtp {
-            m.pending_catchup = None;
-            m.synced = false;
-            let mut magic = [0u8; 4];
-            match r.read_exact(&mut magic) {
-                Ok(()) if &magic == MTP_STATE_MAGIC => {
-                    let mut mlen_b = [0u8; 8];
-                    r.read_exact(&mut mlen_b).map_err(state_io_error)?;
-                    let mlen = u64::from_le_bytes(mlen_b) as usize;
-                    let expected_mtp = self.ctx.mtp_compact_bytes_at(n_pos);
-                    if mlen != expected_mtp {
-                        return Err(EngineError(format!(
-                            "Qwen4 MTP cache length mismatch: got {mlen}, expected {expected_mtp}"
-                        )));
-                    }
-                    let mut mtp_buf = vec![0u8; mlen];
-                    r.read_exact(&mut mtp_buf).map_err(state_io_error)?;
-                    let mut h_bytes = vec![0u8; 4 * m.h_dim];
-                    r.read_exact(&mut h_bytes).map_err(state_io_error)?;
-                    self.ctx
-                        .mtp_load_compact(n_pos, &mtp_buf)
-                        .map_err(EngineError)?;
-                    for (v, b) in m.pending_h.iter_mut().zip(h_bytes.chunks_exact(4)) {
-                        *v = f32::from_le_bytes(b.try_into().unwrap());
-                    }
-                    m.synced = true;
-                }
-                Ok(_) => {
-                    return Err(EngineError("Qwen4 cache trailing magic invalid".into()));
-                }
-                Err(e) if e.kind() == ErrorKind::UnexpectedEof => {}
-                Err(e) => return Err(state_io_error(e)),
-            }
-        }
         Ok(())
     }
+}
+
+struct CheckpointHead {
+    state: Vec<u8>,
+    hidden: Vec<u8>,
+}
+
+fn read_checkpoint_head(
+    r: &mut dyn Read,
+    layout: Option<(usize, usize)>,
+) -> Result<Option<CheckpointHead>> {
+    let mut magic = [0; 4];
+    // Only a clean EOF means an older checkpoint without an MTP suffix.
+    if r.read(&mut magic[..1]).map_err(state_io_error)? == 0 {
+        return Ok(None);
+    }
+    r.read_exact(&mut magic[1..]).map_err(state_io_error)?;
+    if &magic != MTP_STATE_MAGIC {
+        return Err(EngineError("Qwen4 cache trailing magic invalid".into()));
+    }
+    let (expected, hidden_len) =
+        layout.ok_or_else(|| EngineError("unexpected MTP state".into()))?;
+    let mut size = [0; 8];
+    r.read_exact(&mut size).map_err(state_io_error)?;
+    if u64::from_le_bytes(size) != expected as u64 {
+        return Err(EngineError("Qwen4 MTP cache length mismatch".into()));
+    }
+    let mut state = vec![0; expected];
+    let mut hidden = vec![0; hidden_len];
+    r.read_exact(&mut state).map_err(state_io_error)?;
+    r.read_exact(&mut hidden).map_err(state_io_error)?;
+    if hidden
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|b| !f32::from_le_bytes(*b).is_finite())
+    {
+        return Err(EngineError("non-finite MTP hidden state".into()));
+    }
+    if r.read(&mut magic[..1]).map_err(state_io_error)? != 0 {
+        return Err(EngineError("trailing Qwen4 checkpoint bytes".into()));
+    }
+    Ok(Some(CheckpointHead { state, hidden }))
+}
+
+#[test]
+fn checkpoint_head_rejects_every_partial_suffix() {
+    let layout = Some((3, 4));
+    let mut data = MTP_STATE_MAGIC.to_vec();
+    data.extend_from_slice(&3u64.to_le_bytes());
+    data.extend_from_slice(&[1; 7]);
+    assert!(read_checkpoint_head(&mut &data[..0], layout)
+        .unwrap()
+        .is_none());
+    for end in 1..data.len() {
+        assert!(read_checkpoint_head(&mut &data[..end], layout).is_err());
+    }
+    assert!(read_checkpoint_head(&mut &data[..], layout)
+        .unwrap()
+        .is_some());
+    data[4] = 4;
+    assert!(read_checkpoint_head(&mut &data[..], layout).is_err());
 }
 
 fn write_f32_le(w: &mut dyn Write, xs: &[f32]) -> std::io::Result<()> {
@@ -8038,7 +8113,7 @@ mod tests {
         engine.prefill(&prompt).unwrap();
         // Graph tracing changes Qwen4 fusion selection. Both arms must
         // run the normal executor with identical graph and prompt settings.
-        let (prefix, checkpoint) = engine.ctx.save_compact();
+        let (prefix, checkpoint) = engine.ctx.save_compact().unwrap();
         for &id in &ids {
             reference.extend_from_slice(engine.prefill(&[id as u32]).unwrap());
         }
@@ -8133,7 +8208,7 @@ mod tests {
                     );
                 }
                 engine.ctx.commit_tree(&path).unwrap();
-                let _ = engine.ctx.save_compact();
+                let _ = engine.ctx.save_compact().unwrap();
                 engine.ctx.rewind(3).unwrap();
                 engine
                     .ctx
@@ -8199,6 +8274,9 @@ mod tests {
         let mut restored = Qwen4Engine::open(path, 256, 4, 6).unwrap();
         assert!(restored.load_state(&mut &checkpoint[..], 257).is_err());
         assert!(restored.load_state(&mut &checkpoint[..8], 4).is_err());
+        let mut malformed = checkpoint.clone();
+        malformed.push(b'M');
+        assert!(restored.load_state(&mut &malformed[..], 4).is_err());
         assert_eq!(restored.n_past(), 0);
         restored.load_state(&mut &checkpoint[..], 4).unwrap();
         assert_eq!(restored.n_past(), 4);

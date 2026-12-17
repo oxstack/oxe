@@ -354,6 +354,7 @@ kernel_decls! {
         pager_ops: *const crate::qsa_kv_pager::FgKvPagerOps,
         pager_ops_load: *const crate::qsa_kv_pager::FgKvPagerOps,
         kv_v_q4: c_int,
+        check_save_failure: extern "C" fn(*mut FgCtx) -> bool,
     ) -> c_int;
     #[allow(dead_code)]
     fn fg_quantize_test_rows(
@@ -419,7 +420,8 @@ kernel_decls! {
     fn fg_ctx_set_tokens(c: *mut FgCtx, toks: *const i32, n: u32);
     fn fg_ctx_recurrent_bytes(c: *const FgCtx) -> usize;
     fn fg_ctx_compact_bytes(c: *mut FgCtx, pos: u32) -> usize;
-    fn fg_ctx_save_compact(c: *mut FgCtx, buf: *mut c_void);
+    fn fg_ctx_poison_restore(c: *mut FgCtx);
+    fn fg_ctx_save_compact(c: *mut FgCtx, buf: *mut c_void) -> c_int;
     fn fg_ctx_save_compact_cb(
         c: *mut FgCtx,
         cb: extern "C" fn(*mut c_void, *const c_char, usize) -> c_int,
@@ -1949,15 +1951,18 @@ impl GraphCtx {
         Ok((toks, extra))
     }
     /// Compact whole state at the current position: (tokens, KV/indexer rows < pos + recurrent bytes).
-    pub fn save_compact(&mut self) -> (Vec<i32>, Vec<u8>) {
+    pub fn save_compact(&mut self) -> Result<(Vec<i32>, Vec<u8>), String> {
         let n = self.pos();
         let mut toks = vec![0i32; n];
         // SAFETY: buffers sized by the context.
         unsafe {
             fg_ctx_get_tokens(self.c, toks.as_mut_ptr());
             let mut b = vec![0u8; fg_ctx_compact_bytes(self.c, n as u32)];
-            fg_ctx_save_compact(self.c, b.as_mut_ptr() as *mut c_void);
-            (toks, b)
+            let rc = fg_ctx_save_compact(self.c, b.as_mut_ptr().cast());
+            if rc != 0 {
+                return Err(format!("compact snapshot failed: {rc}"));
+            }
+            Ok((toks, b))
         }
     }
     /// Bytes `save_compact` produces at the current position (without the token history).
@@ -1978,22 +1983,11 @@ impl GraphCtx {
     /// `save_compact` without its own buffers (FLASH-PREFIX-1: one copy of a ~285 MB state, not two): appends
     /// `u64 compact length`, the token history (i32 LE each) and the compact state to `out`. The bytes equal
     /// `len.to_le_bytes() ++ toks ++ b` of `save_compact`.
-    pub fn save_compact_append(&mut self, out: &mut Vec<u8>) {
-        let n = self.pos();
-        let nb = self.compact_bytes();
-        let mut toks = vec![0i32; n];
-        out.reserve(8 + 4 * n + nb);
-        out.extend_from_slice(&(nb as u64).to_le_bytes());
-        // SAFETY: buffers sized by the context; the compact region is written in full by fg_ctx_save_compact.
-        unsafe {
-            fg_ctx_get_tokens(self.c, toks.as_mut_ptr());
-            for t in &toks {
-                out.extend_from_slice(&t.to_le_bytes());
-            }
-            let at = out.len();
-            out.resize(at + nb, 0);
-            fg_ctx_save_compact(self.c, out[at..].as_mut_ptr() as *mut c_void);
-        }
+    pub fn save_compact_append(&mut self, out: &mut Vec<u8>) -> std::io::Result<()> {
+        let start = out.len();
+        out.reserve(8 + 4 * self.pos() + self.compact_bytes());
+        self.save_compact_to(out)
+            .inspect_err(|_| out.truncate(start))
     }
     /// FP-2: the bytes of [`GraphCtx::save_compact_append`] (u64 compact length, the token ids, the compact state) written
     /// to `w` region by region: no buffer of the whole state (~285 MB at 5.5K tokens).
@@ -2040,15 +2034,23 @@ impl GraphCtx {
         }
         Ok(())
     }
+    /// A companion checkpoint failed after the trunk was installed. Require clear().
+    pub fn poison_restore(&mut self) {
+        // SAFETY: exclusive live context.
+        unsafe { fg_ctx_poison_restore(self.c) }
+    }
     /// Load a state saved by `save_compact` (the context's other cells are left as they are).
     pub fn load_compact(&mut self, toks: &[i32], b: &[u8]) -> Result<(), String> {
         // SAFETY: size checked against the context's layout.
         unsafe {
-            if b.len() != fg_ctx_compact_bytes(self.c, toks.len() as u32) {
+            if toks.len() > u32::MAX as usize
+                || b.len() != fg_ctx_compact_bytes(self.c, toks.len() as u32)
+            {
                 return Err("compact state size does not match this context".into());
             }
-            if fg_ctx_load_compact(self.c, b.as_ptr() as *const c_void, toks.len() as u32) != 0 {
-                return Err("compact state position beyond n_ctx".into());
+            let rc = fg_ctx_load_compact(self.c, b.as_ptr().cast(), toks.len() as u32);
+            if rc != 0 {
+                return Err(format!("compact restore failed: {rc}"));
             }
             fg_ctx_set_tokens(self.c, toks.as_ptr(), toks.len() as u32);
         }
@@ -2080,7 +2082,7 @@ impl GraphCtx {
     pub fn restore_recurrent(&mut self, pos: usize, b: &[u8]) -> Result<(), String> {
         // SAFETY: as save_recurrent.
         unsafe {
-            if b.len() != fg_ctx_recurrent_bytes(self.c) {
+            if pos > u32::MAX as usize || b.len() != fg_ctx_recurrent_bytes(self.c) {
                 return Err("snapshot size".into());
             }
             match fg_ctx_restore_recurrent(self.c, b.as_ptr() as *const c_void, pos as u32) {
@@ -2323,7 +2325,8 @@ impl GraphCtx {
             0 => Ok(()),
             -6 => Err(DECODE_ABORTED.to_string()),
             -7 => Err(
-                "fg_decode: -7 (state dirty: an aborted decode was not rolled back)".to_string(),
+                "fg_decode: -7 (state dirty: incomplete decode or failed restore, reset required)"
+                    .to_string(),
             ),
             r => Err(format!("fg_decode: {r}")),
         }
@@ -2372,7 +2375,8 @@ impl GraphCtx {
             0 => Ok(()),
             -6 => Err(DECODE_ABORTED.to_string()),
             -7 => Err(
-                "fg_decode: -7 (state dirty: an aborted decode was not rolled back)".to_string(),
+                "fg_decode: -7 (state dirty: incomplete decode or failed restore, reset required)"
+                    .to_string(),
             ),
             r => Err(format!("fg_decode_quiet: {r}")),
         }
@@ -2381,7 +2385,7 @@ impl GraphCtx {
     /// Serving cancel: while `flag` is non-zero, a running or new decode stops (between graph nodes) with
     /// `DECODE_ABORTED`. None = off.
     pub fn set_abort(&mut self, flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>) {
-        // AtomicBool has bool's layout (one byte, 0 / 1): the C side reads it as a volatile byte between graph nodes
+        // AtomicBool has bool's layout (one byte, 0 / 1): the C side reads it with a relaxed atomic byte load between graph nodes
         let p = flag
             .as_ref()
             .map_or(std::ptr::null(), |a| a.as_ptr() as *const u8);
@@ -2390,6 +2394,28 @@ impl GraphCtx {
         self.abort = flag;
     }
 }
+// A self-test borrows the native context synchronously. Ownership stays
+// with the native fixture, so the Rust destructor must never run.
+fn test_context(c: *mut FgCtx) -> std::mem::ManuallyDrop<GraphCtx> {
+    std::mem::ManuallyDrop::new(GraphCtx {
+        verify_prewarm: None,
+        c,
+        abort: None,
+        kv_layout: None,
+        kv_pager: None,
+        _ex_pool: None,
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn verify_topk_invalid_shape(ctl: std::sync::Arc<crate::qwen4_experts::PrewarmCtl>) {
+    // Width zero returns before any FFI.
+    let mut ctx = test_context(std::ptr::null_mut());
+    ctx.verify_prewarm = Some(ctl);
+    assert!(ctx.verify_topk(&[], None, 1, 1, &mut []).is_err());
+    ctx.verify_prewarm.take();
+}
+
 impl Drop for GraphCtx {
     fn drop(&mut self) {
         unsafe {
@@ -2425,10 +2451,26 @@ pub fn selftest_qsa_nvme_pager(
     pager_load: &crate::qsa_kv_pager::QsaKvPagerBridge,
     kv_v_q4: bool,
 ) -> bool {
+    extern "C" fn check_save_failure(c: *mut FgCtx) -> bool {
+        let mut ctx = test_context(c);
+        let mut out = vec![123];
+        ctx.save_compact().is_err()
+            && ctx.save_compact_append(&mut out).is_err()
+            && out == [123]
+            && ctx.save_compact_to(&mut std::io::sink()).is_err()
+    }
     let ops = pager.c_ops();
     let ops_load = pager_load.c_ops();
     // SAFETY: `pager` and `pager_load` remain alive for the entire duration of the C selftest.
-    unsafe { fg_selftest_qsa_nvme_pager(nth as c_int, &ops, &ops_load, c_int::from(kv_v_q4)) == 0 }
+    unsafe {
+        fg_selftest_qsa_nvme_pager(
+            nth as c_int,
+            &ops,
+            &ops_load,
+            c_int::from(kv_v_q4),
+            check_save_failure,
+        ) == 0
+    }
 }
 
 /// PREFILL FP-1: process-wide switch of the register-tile attention part op for prefill ubatches (>= 16 rows, mode

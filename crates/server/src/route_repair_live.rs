@@ -166,7 +166,7 @@ fn live_pairs() {
             }
             assert!(committed > 0 && committed == reference.len());
             assert_eq!(engine.n_past(), tokens.len() + committed);
-            let saved = engine.ctx.save_compact();
+            let saved = engine.ctx.save_compact().unwrap();
             let after = engine
                 .decode(anchor)
                 .unwrap()
