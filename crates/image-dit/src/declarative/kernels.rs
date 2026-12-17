@@ -18,6 +18,7 @@ pub enum Normalization<'a> {
 }
 /// Row-major input and output. Backends can retain device resources across steps.
 pub trait ImageKernels: Sized {
+    const FAST_ONLY: bool = false;
     fn prepare(weights: &Weights, format: Format) -> Result<Self>;
     fn linear_group(&self, weights: &Weights, group: &[(&str, &[f32])]) -> Result<Vec<Rows>>;
     fn attention(&self, kind: Attention, d: Dims, q: &[f32], k: &[f32], v: &[f32]) -> Result<Rows>;
@@ -171,4 +172,138 @@ fn convolution_padding_and_channels() {
     assert!(Cpu
         .conv(&input, [2, usize::MAX, 2], &[1.; 18], &[0.], 3)
         .is_err());
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Strict,
+    Fast,
+}
+
+/// Opt-in devices accelerate token projections only. Returning None selects CPU.
+pub trait FastProjection: Sized {
+    fn project(
+        &self,
+        weights: &Weights,
+        name: &str,
+        x: &[f32],
+        k: usize,
+        o: usize,
+    ) -> Result<Option<Vec<f32>>>;
+}
+
+impl<T: FastProjection> ImageKernels for T {
+    const FAST_ONLY: bool = true;
+    fn prepare(_: &Weights, _: Format) -> Result<Self> {
+        Err("use Runner::with_kernels in :fast mode".into())
+    }
+    fn linear_group(&self, w: &Weights, group: &[(&str, &[f32])]) -> Result<Vec<Rows>> {
+        group
+            .iter()
+            .map(|&(path, x)| {
+                let name = format!("{path}.weight");
+                let [o, k] = w
+                    .matrix_shape(&name)
+                    .ok_or_else(|| format!("missing {name}"))?;
+                if !x.len().is_multiple_of(k) {
+                    return Err(format!("invalid input for {path}"));
+                }
+                if k < 128 || x.len() <= k || path.contains("modulation") || path.contains("_mod.")
+                {
+                    return w.linear(path, x);
+                }
+                let Some(mut y) = self.project(w, &name, x, k, o)? else {
+                    return w.linear(path, x);
+                };
+                if (x.len() / k).checked_mul(o) != Some(y.len()) {
+                    return Err("invalid projection result".into());
+                }
+                let bias = format!("{path}.bias");
+                if w.matrix_shape(&bias).is_some() {
+                    let b = w.get(&bias)?;
+                    if b.len() != o {
+                        return Err("invalid projection bias".into());
+                    }
+                    for (v, b) in y.iter_mut().zip(b.iter().cycle()) {
+                        *v += b
+                    }
+                }
+                if !finite(&y) {
+                    return Err(format!("nonfinite projection {path}"));
+                }
+                Ok(y)
+            })
+            .collect()
+    }
+    fn attention(&self, kind: Attention, d: Dims, q: &[f32], k: &[f32], v: &[f32]) -> Result<Rows> {
+        Cpu.attention(kind, d, q, k, v)
+    }
+    fn norm_mod(&self, x: &mut [f32], norm: Normalization<'_>) -> Result<()> {
+        Cpu.norm_mod(x, norm)
+    }
+    fn conv(
+        &self,
+        x: &[f32],
+        shape: [usize; 3],
+        w: &[f32],
+        b: &[f32],
+        kernel: usize,
+    ) -> Result<Rows> {
+        Cpu.conv(x, shape, w, b, kernel)
+    }
+}
+
+/// Apple Silicon :fast projections, with the existing OXE_METAL=on opt-in.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub struct MetalKernels;
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+impl FastProjection for MetalKernels {
+    fn project(
+        &self,
+        w: &Weights,
+        name: &str,
+        x: &[f32],
+        k: usize,
+        o: usize,
+    ) -> Result<Option<Vec<f32>>> {
+        if w.matrix_shape(name) != Some([o, k])
+            || k == 0
+            || x.len() / k < 256
+            || k > 16384
+            || !(k | o).is_multiple_of(8)
+            || !oxe_gpu::image::metal::forced()
+        {
+            return Ok(None);
+        }
+        Ok(oxe_gpu::image::metal::project_chunked(
+            x,
+            &w.get(name)?,
+            k,
+            o,
+        ))
+    }
+}
+
+#[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn metal_projection_parity() {
+    let w = Weights::projection_fixture(128, 32);
+    let x = (0..1025 * 128)
+        .map(|i| ((i % 31) as f32 - 15.) / 32.)
+        .collect::<Vec<_>>();
+    let group = [("p", x.as_slice())];
+    let expected = Cpu.linear_group(&w, &group).unwrap();
+    let actual = MetalKernels.linear_group(&w, &group).unwrap();
+    assert_eq!(actual[0].len(), expected[0].len());
+    assert!(actual[0]
+        .iter()
+        .zip(&expected[0])
+        .all(|(a, b)| (a - b).abs() < 1e-4));
+    if oxe_gpu::image::metal::forced() {
+        assert!(MetalKernels
+            .project(&w, "p.weight", &x, 128, 32)
+            .unwrap()
+            .is_some());
+    }
 }

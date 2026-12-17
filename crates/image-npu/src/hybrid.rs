@@ -872,7 +872,7 @@ impl image_dit::ideogram46::Weights for IdeogramHmx<'_> {
         }
         let mut current = self.current.borrow_mut();
         if current.is_none() {
-            *current = Some(crate::backend::HmxWindow::new(
+            *current = Some(crate::backend::HmxWindow::ideogram(
                 (self.open)()?,
                 self.format,
                 self.cache.take(),

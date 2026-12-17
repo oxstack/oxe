@@ -524,11 +524,11 @@ impl oxn::linear::WeightRows for Rows {
     }
 }
 pub(crate) struct HmxWindow {
-    order: Vec<crate::plan::Linear>,
+    order: Vec<(String, usize, usize)>,
     pub(crate) window: oxn::linear::stream::Window,
 }
 impl HmxWindow {
-    pub fn new(
+    pub fn ideogram(
         dev: Box<dyn oxn::Backend>,
         format: crate::plan::ImageFormat,
         cache: Option<oxn::linear::stream::Cache>,
@@ -536,7 +536,16 @@ impl HmxWindow {
         let order = crate::plan::ideogram46(format, dev.vtcm_bytes() as usize)?
             .into_iter()
             .flat_map(|w| w.members)
+            .map(|l| (l.name, l.in_dim, l.out_dim))
             .collect();
+        Self::new(dev, format, cache, order)
+    }
+    pub fn new(
+        dev: Box<dyn oxn::Backend>,
+        format: crate::plan::ImageFormat,
+        cache: Option<oxn::linear::stream::Cache>,
+        order: Vec<(String, usize, usize)>,
+    ) -> Result<Self, String> {
         Ok(Self {
             order,
             window: if format == crate::plan::ImageFormat::W4A8 {
@@ -559,14 +568,7 @@ impl HmxWindow {
         load: impl FnOnce() -> Result<Vec<f32>, String>,
         cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<Vec<f32>, String> {
-        if let Some(next) = self
-            .order
-            .windows(2)
-            .find(|pair| pair[0].name == key)
-            .map(|pair| &pair[1])
-        {
-            self.window.hint_next(&next.name, next.in_dim, next.out_dim);
-        }
+        self.hint(key);
         self.window.project(
             key,
             x,
@@ -582,6 +584,16 @@ impl HmxWindow {
             cancel,
         )
     }
+    pub fn hint(&mut self, key: &str) {
+        if let Some(next) = self
+            .order
+            .windows(2)
+            .find(|pair| pair[0].0 == key)
+            .map(|pair| &pair[1])
+        {
+            self.window.hint_next(&next.0, next.1, next.2);
+        }
+    }
 }
 #[test]
 fn ideogram_hmx_tail() {
@@ -590,7 +602,7 @@ fn ideogram_hmx_tail() {
         crate::plan::ImageFormat::W8A8,
         crate::plan::ImageFormat::W4A8,
     ] {
-        let mut dev = HmxWindow::new(
+        let mut dev = HmxWindow::ideogram(
             Box::new(oxn::emu::Emu::with_moe_caps(8 << 20, 1, oxn::CAP_GEMM_W8A8)),
             format,
             None,

@@ -156,7 +156,9 @@ impl Window {
             act_bytes: IO_BYTES,
             out_bytes: IO_BYTES,
         };
-        let ctx = NpuCtx::new(dev, cfg)?;
+        let mut ctx = NpuCtx::new(dev, cfg)?;
+        // Count retained slabs too. Reserve three I/O mappings and one batch command.
+        ctx.weight_slot_limit = crate::MAX_SLOTS - 1 - 3;
         if !fp16 && !ctx.supports_w8a8() {
             return Err("dense W8A8 unavailable".into());
         }
