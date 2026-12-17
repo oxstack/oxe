@@ -10135,6 +10135,15 @@ unsafe fn prefetch_expert_head(ptr: *const u8, bytes: usize) {
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub fn metal_chain_limit() -> usize {
+    unsafe extern "C" {
+        fn fg_metal_chain_limit() -> u32;
+    }
+    // SAFETY: immutable device capability, no pointers cross the ABI.
+    unsafe { fg_metal_chain_limit() as usize }
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub fn metal_qwen_enabled() -> bool {
     unsafe extern "C" {
         fn fg_metal_qwen_enabled() -> bool;
@@ -10291,7 +10300,9 @@ unsafe extern "C" fn expert_cb(call: *const FgExpertCall, ud: *mut c_void) {
         }
         if c.kind == FG_EXP_BATCH
             && ((matches!(c.n_tokens, 1..=25) && metal_window_enabled())
-                || ((128..=6144).contains(&c.n_tokens) && metal_qwen_enabled()))
+                || (c.n_tokens >= 128
+                    && metal_qwen_enabled()
+                    && c.n_tokens as usize <= metal_chain_limit()))
         {
             // Worker zero owns the frozen pool during dispatch. All workers
             // must agree on fallback before entering CPU batch barriers.
@@ -10312,7 +10323,7 @@ unsafe extern "C" fn expert_cb(call: *const FgExpertCall, ud: *mut c_void) {
         let c = &*call;
         static AUDIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if c.kind == FG_EXP_BATCH
-            && matches!(c.n_tokens, 1..=25 | 128..=6144)
+            && matches!(c.n_tokens, 1..=25 | 128..=16384)
             && *AUDIT.get_or_init(|| std::env::var("OXE_METAL_GROUPED_AUDIT").as_deref() == Ok("1"))
         {
             // Take a read-only snapshot after all CPU columns are complete.
@@ -10361,6 +10372,15 @@ kernel_decls! {
 }
 
 impl crate::graph::GraphCtx {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub fn set_metal_strict_greedy(&mut self, enabled: bool) {
+        unsafe extern "C" {
+            fn fg_metal_strict_greedy(c: *mut crate::graph::FgCtx, enabled: bool);
+        }
+        // SAFETY: exclusive graph access, only updates the request mode bit.
+        unsafe { fg_metal_strict_greedy(self.c, enabled) };
+    }
+
     pub(crate) fn pause_verify_prewarm(&self) -> Option<PrewarmPauseGuard> {
         self.verify_prewarm.as_ref()?.pause_for_verify()
     }

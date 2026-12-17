@@ -336,7 +336,7 @@ kernel void ple_history(device const float *last,device float *hist,uint i [[thr
 // Select the 512 highest-scoring complete pools. Positive FP32 score bits
 // have the same order as unsigned integers. Count ties in pool order.
 kernel void qsa_indices(device const float4 *q,device const half4 *k,device uint *mask,
-                        uint t [[threadgroup_position_in_grid]],uint tid [[thread_index_in_threadgroup]]) {
+                        device uint *scores,uint t [[threadgroup_position_in_grid]],uint tid [[thread_index_in_threadgroup]]) {
     uint n=(t+1)/4, ntail=(t+1)%4;
     mask+=2052*t;
     if(!tid) mask[0]=4*min(n,512u)+ntail;
@@ -345,7 +345,10 @@ kernel void qsa_indices(device const float4 *q,device const half4 *k,device uint
         for(uint i=tid;i<=t;i+=256) mask[i]=i;
         return;
     }
-    threadgroup uint scores[1536], totals[8], threshold;
+    // wide is dead until the query projection. Give each row its own
+    // 4096-score slice, including the last complete pool at row 16383.
+    scores+=4096*t;
+    threadgroup uint totals[8], threshold;
     for(uint i=tid/32;i<n;i+=8) {
         float4 dots=0;
         uint lane=tid%32;
@@ -355,12 +358,12 @@ kernel void qsa_indices(device const float4 *q,device const half4 *k,device uint
         if(!lane) scores[i]=as_type<uint>(dots.x+dots.y+dots.z+dots.w);
     }
     if(!tid) { threshold=0; }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    uint values[6];
-    for(uint j=0;j<6;++j) values[j]=tid+j*256<n ? scores[tid+j*256] : 0;
+    threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+    uint values[16];
+    for(uint j=0;j<16;++j) values[j]=tid+j*256<n ? scores[tid+j*256] : 0;
     for(int b=30;b>=0;--b) {
         uint test=threshold|(1u<<b), count=0;
-        for(uint j=0;j<6;++j) count+=values[j]>=test;
+        for(uint j=0;j<16;++j) count+=values[j]>=test;
         count=simd_sum(count);
         if(tid%32==0) totals[tid/32]=count;
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -372,7 +375,7 @@ kernel void qsa_indices(device const float4 *q,device const half4 *k,device uint
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     uint above=0;
-    for(uint j=0;j<6;++j) above+=values[j]>threshold;
+    for(uint j=0;j<16;++j) above+=values[j]>threshold;
     above=simd_sum(above);
     if(tid%32==0) totals[tid/32]=above;
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -387,7 +390,7 @@ kernel void qsa_indices(device const float4 *q,device const half4 *k,device uint
             }
         }
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
     for(uint i=tid;i<2048;i+=256) mask[i]=scores[i/4]*4+i%4;
     if(tid<ntail) mask[2048+tid]=n*4+tid;
 }
@@ -417,3 +420,11 @@ kernel void panel_pair(device const uchar *left, device const uchar *right,
 PAIR_PANEL(8)
 PAIR_PANEL(16)
 #undef PAIR_PANEL
+
+// Same unpack4 conversion and panel layout as expand6.
+kernel void expand5(device const uchar *w, device Panel4 *out, constant uint4 &p,
+                    uint2 tile [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    uint n = tile.x*64, k = tile.y*32;
+    for (uint h=0; h<4; ++h)
+        out[(n*p.y+k*64)/4+tid*4+h] = unpack4(w,5,n+tid/2,k+tid%2*16+h*4,p.y);
+}

@@ -12,7 +12,8 @@
 // Compare journal replay against the direct Metal recurrence, including
 // rejected suffixes. Check exact sparse selection with deliberately tied
 // scores, across the first sparse pool and at maximum supported context.
-int main() {
+int main(int argc,char **argv) {
+    bool full=argc==2 && !strcmp(argv[1],"--full-head");
     @autoreleasepool {
         const char *src=
 #include "step_source.h"
@@ -78,6 +79,78 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
             [cmd waitUntilCompleted];
             assert(cmd.status==MTLCommandBufferStatusCompleted);
         };
+        // Exercise exact head replay with deterministic packed weights.
+        // The zero activation forces a lowest-ID tie across every stripe.
+        for(unsigned fmt:{5u,6u,8u}) @autoreleasepool {
+            constexpr unsigned k=2048;
+            unsigned n=full ? 248320 : 1024;
+            unsigned block=fmt==5 ? 1408 : fmt==6 ? 1680 : 136;
+            auto w=buffer(n*(fmt==8 ? 16 : 1)*block/4),x=buffer(25*k);
+            auto norms=buffer(n),bounds=buffer(25*n*2),cut=buffer(25);
+            auto ref=buffer(25*n),actual=buffer(25*n);
+            auto raw=static_cast<unsigned char *>(w.contents);
+            std::mt19937 random(17);
+            for(unsigned i=0;i<w.length;i+=block) {
+                for(unsigned j=0;j<block;j+=4) {
+                    uint32_t bits=random();
+                    memcpy(raw+i+j,&bits,4);
+                }
+                for(unsigned j=0;j<(fmt==5 ? 16 : fmt==6 ? 8 : 4);++j)
+                    reinterpret_cast<__fp16 *>(raw+i)[j]=(1+random()%8)*0.0001f;
+            }
+            auto input=static_cast<float *>(x.contents);
+            for(unsigned i=0;i<25*k;++i)
+                input[i]=i<k ? 0 : float(int(random()%127)-63)/64;
+            // Force a nonempty pruned set while also testing nonzero tails.
+            memset(input+k+1792,0,256*4);
+            size_t skipped=0;
+            for(unsigned rows=1;rows<=25;++rows) {
+                auto cmd=[queue commandBuffer];
+                auto enc=[cmd computeCommandEncoder];
+                auto launch=[&](NSString *name,std::initializer_list<Buffer> args,
+                                unsigned a,unsigned b,unsigned threads,bool dense=false) {
+                    auto fn=[lib newFunctionWithName:name];
+                    auto pipe=[dev newComputePipelineStateWithFunction:fn error:nil];
+                    assert(pipe);
+                    [enc setComputePipelineState:pipe];
+                    unsigned i=0;
+                    for(auto buf:args) [enc setBuffer:buf offset:0 atIndex:i++];
+                    unsigned dims[]={k,n,rows,0};
+                    if(dense) [enc setBytes:dims length:16 atIndex:i];
+                    else if(i>2 || threads==256) [enc setBytes:&n length:4 atIndex:i];
+                    [enc dispatchThreadgroups:MTLSizeMake(a,b,1) threadsPerThreadgroup:MTLSizeMake(threads,1,1)];
+                };
+                unsigned tile=fmt==6 && rows==6 ? 6 : std::min(rows,4u);
+                unsigned tiles=(rows+tile-1)/tile;
+                unsigned channels=fmt==8 ? 4 : fmt==5 || tile<=2 ? 8 : tile==6 ? 2 : 4;
+                bool grouped=fmt==6 && rows>=8;
+                NSString *name=grouped ? @"step_q6_wide" : fmt==8 && rows>4 ? @"step_q8_wide" :
+                    [NSString stringWithFormat:@"step_mm%u_%u",fmt,tile];
+                launch(name,{w,x,ref},grouped ? 1 : tiles,n/channels,grouped ? 32*tiles : 32,true);
+                if(rows==1) launch([NSString stringWithFormat:@"head_norm%u",fmt],{w,norms},n,1,32);
+                launch([NSString stringWithFormat:@"head_bound%u",fmt],{w,x,norms,bounds},n,rows,32);
+                launch(@"head_cut",{bounds,cut},rows,1,256);
+                launch([NSString stringWithFormat:@"head_refine%u",fmt],{w,x,bounds,cut,actual},n,rows,32);
+                [enc endEncoding];
+                [cmd commit];
+                [cmd waitUntilCompleted];
+                assert(cmd.status==MTLCommandBufferStatusCompleted);
+                for(unsigned t=0;t<rows;++t) {
+                    auto a=static_cast<float *>(actual.contents)+t*n;
+                    auto r=static_cast<float *>(ref.contents)+t*n;
+                    auto interval=static_cast<float *>(bounds.contents)+2*t*n;
+                    auto id=std::max_element(r,r+n)-r;
+                    assert(std::max_element(a,a+n)-a==id && !memcmp(r+id,a+id,4));
+                    for(unsigned i=0;i<n;++i) {
+                        assert(interval[2*i]<=r[i] && r[i]<=interval[2*i+1]);
+                        if(a[i]==-INFINITY) ++skipped;
+                        else assert(!memcmp(r+i,a+i,4));
+                    }
+                }
+            }
+            assert(skipped);
+            printf("screen Q%u widths 1..25 vocab=%u exact IDs, scores and bounds, %zu skipped\n",fmt,n,skipped);
+        }
         // Compare co-scheduled Q6_K tiles against independent four-row
         // groups, including each possible partial tile and a guard row.
         {
@@ -248,6 +321,35 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
         memset(q.contents,0,q.length);
         static_cast<float *>(q.contents)[0]=1.f;
         for(unsigned i=0;i<16384;++i) keys[128*i]=i%3==1 ? 2 : 1;
+        // The final prefill group writes all 4096 scores. Compare the
+        // first band crossing, both sides of the second, and all tails.
+        {
+            constexpr unsigned rows=16384;
+            auto queries=buffer(rows*512),masks=buffer(rows*2052),storage=buffer(rows*4096);
+            auto input=static_cast<float *>(queries.contents);
+            memset(input,0,queries.length);
+            for(unsigned i=0;i<rows;++i) input[i*512]=1;
+            auto fn=[lib newFunctionWithName:@"qsa_indices"];
+            auto pipe=[dev newComputePipelineStateWithFunction:fn error:nil];
+            assert(pipe);
+            auto cmd=[queue commandBuffer];
+            auto enc=[cmd computeCommandEncoder];
+            [enc setComputePipelineState:pipe];
+            unsigned slot=0;
+            for(auto b:{queries,pk,masks,storage}) [enc setBuffer:b offset:0 atIndex:slot++];
+            [enc dispatchThreadgroups:MTLSizeMake(rows,1,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
+            [enc endEncoding];
+            [cmd commit];
+            [cmd waitUntilCompleted];
+            assert(cmd.status==MTLCommandBufferStatusCompleted);
+            for(unsigned n:{6144,6145,6148,12287,12288,12289,16381,16382,16383,16384}) {
+                auto maskRow=static_cast<unsigned *>(masks.contents)+(n-1)*2052;
+                assert(maskRow[0]==2048+n%4);
+                for(unsigned i=0;i<2048;++i) assert(maskRow[1+i]==(3*(i/4)+1)*4+i%4);
+                for(unsigned i=0;i<n%4;++i) assert(maskRow[2049+i]==n/4*4+i);
+            }
+            printf("QSA prefill ties and tails through 16384 rows passed\n");
+        }
         for(unsigned n:{1,2048,2051,2052,6145,16387,65536}) {
             run(@"step_indices",{q,pk,mask,scores,paths,pk},n-1);
             auto ids=static_cast<unsigned *>(mask.contents);
