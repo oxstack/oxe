@@ -822,7 +822,14 @@ mod tests {
     #[test]
     fn bare_registration_fits_available_memory_and_leaves_cpu_placement_to_server() {
         let path = std::env::temp_dir().join(format!("oxe-context-{}.gguf", std::process::id()));
-        model::testkit::mini_model_ctx(&path, false, 524288);
+        // Above 128K, auto attention sizes scratch with an ARM-only kernel.
+        // The stub build can still exercise the long-context reserve at 128K.
+        let trained = if cfg!(target_arch = "aarch64") {
+            524288
+        } else {
+            131072
+        };
+        model::testkit::mini_model_ctx(&path, false, trained);
         let mut args = vec![
             "--model".into(),
             path.display().to_string(),
@@ -845,12 +852,12 @@ mod tests {
             .any(|a| a == "--oxe-cpus"));
         assert_eq!(
             super::report_with_memory(&args, (None, Some(32 << 30))).unwrap()["launch"]["context"],
-            524288
+            trained
         );
-        args.extend(["--ctx".into(), "524288".into()]);
+        args.extend(["--ctx".into(), trained.to_string()]);
         assert_eq!(
             super::report_with_memory(&args, memory).unwrap()["launch"]["context"],
-            524288
+            trained
         );
         std::fs::remove_file(path).unwrap();
     }
@@ -869,7 +876,7 @@ mod tests {
         let free = server::cache::cgroup_headroom(32 << 30, "0::/slice/service\n", root);
         assert_eq!(free, Some(2 << 30));
         let path = root.join("target.gguf");
-        model::testkit::mini_model_ctx(&path, false, 524288);
+        model::testkit::mini_model_ctx(&path, false, 131072);
         let args = ["--model".into(), path.display().to_string()];
         let r = super::report_with_memory(&args, (None, free)).unwrap();
         assert_eq!(r["launch"]["context"], 65536);
