@@ -97,6 +97,7 @@ impl ScopeRing {
 }
 #[derive(Clone, Copy)]
 pub enum Link {
+    Online,
     Direct,
     Relay,
     Unknown,
@@ -105,8 +106,9 @@ pub enum Link {
 impl Link {
     pub fn label(self) -> &'static str {
         match self {
+            Self::Online => "ONLINE",
             Self::Direct => "DIRECT P2P",
-            Self::Relay => "HELSINKI RELAY",
+            Self::Relay => "RELAY",
             Self::Unknown => "Route unavailable",
             Self::Streaming => "STREAMING KV",
         }
@@ -127,7 +129,7 @@ pub fn radar(links: Vec<Link>, selected: usize) -> impl IntoElement {
             for (i, link) in links.iter().enumerate() {
                 let end = polar(c, r * 0.82, TAU * (i as f32 / links.len() as f32 - 0.25));
                 let color = match link {
-                    Link::Direct => GREEN,
+                    Link::Online | Link::Direct => GREEN,
                     Link::Relay => AMBER,
                     Link::Streaming => CYAN,
                     Link::Unknown => 0x647B83,
@@ -153,32 +155,4 @@ pub fn radar(links: Vec<Link>, selected: usize) -> impl IntoElement {
     )
     .w_full()
     .h(px(310.))
-}
-pub fn qr(origin: &str) -> impl IntoElement {
-    let code = qrcode::QrCode::new(origin).ok();
-    canvas(
-        |_, _, _| (),
-        move |b, _, w, _| {
-            w.paint_quad(fill(b, rgb(0xffffff)));
-            if let Some(code) = code {
-                let n = code.width();
-                let step = (b.size.width / (n + 8) as f32).floor();
-                let start = b.center() - point(step * n as f32 / 2., step * n as f32 / 2.);
-                for y in 0..n {
-                    for x in 0..n {
-                        if code[(x, y)] == qrcode::Color::Dark {
-                            w.paint_quad(fill(
-                                Bounds::new(
-                                    start + point(step * x as f32, step * y as f32),
-                                    size(step, step),
-                                ),
-                                rgb(0),
-                            ));
-                        }
-                    }
-                }
-            }
-        },
-    )
-    .size(px(232.))
 }

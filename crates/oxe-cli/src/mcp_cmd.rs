@@ -20,7 +20,11 @@ type Result<T> = std::result::Result<T, String>;
 
 pub fn run(args: &[String]) -> Result<()> {
     let mut args = args.iter().map(String::as_str);
-    let mut addr = endpoint("http://127.0.0.1:8090")?;
+    let mut addr = endpoint(
+        &crate::preferences::load()
+            .unwrap_or_default()
+            .local_endpoint(),
+    )?;
     let print_config = args.clone().next() == Some("print-config");
     let mut fleet = false;
     while let Some(arg) = args.next() {
@@ -226,6 +230,16 @@ impl Server {
                     if control["installed"].is_array() {
                         catalog["data"] = control["installed"].clone()
                     }
+                }
+                if let Some(rows) = catalog["data"].as_array_mut() {
+                    rows.retain(|row| {
+                        !matches!(row["kind"].as_str(), None | Some("text"))
+                            || row.get("oxe_hints").is_some()
+                            || oxe_control::catalog::visible_text(
+                                row["id"].as_str().unwrap_or_default(),
+                                row["mode"].as_str(),
+                            )
+                    });
                 }
                 if self.fleet {
                     catalog["fleet"] = self.fleet_catalog().unwrap_or_else(|e| json!({"error":e}))

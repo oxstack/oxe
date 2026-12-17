@@ -2039,7 +2039,7 @@ struct Host {
     auths: BTreeMap<String, ChildAuth>,
     lifecycle: Mutex<Lifecycle>,
     last_status: Mutex<oxe_control::status::ControlStatus>,
-    active_backend: Mutex<Option<(u32, String)>>,
+    child_telemetry: Mutex<Option<(u32, oxe_control::status::EngineTelemetry)>>,
     gate: oxe_supervisor::lifecycle::RequestGate,
     probe: Box<dyn Probe>,
     agent: ureq::Agent,
@@ -2209,7 +2209,7 @@ impl Host {
             auths,
             lifecycle: Mutex::new(lifecycle),
             last_status: Mutex::new(Self::empty_status()),
-            active_backend: Mutex::default(),
+            child_telemetry: Mutex::default(),
             gate,
             probe,
             agent,
@@ -2266,7 +2266,7 @@ impl Host {
     fn clear_healthy(&self) {
         *self.prefix.lock().unwrap() = None;
         *self
-            .active_backend
+            .child_telemetry
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = None;
         *self.last_healthy.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -2759,7 +2759,7 @@ impl Host {
         }
         let before = status.state;
         let backend = self
-            .active_backend
+            .child_telemetry
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
@@ -2783,7 +2783,7 @@ impl Host {
         let changed = before != after.state
             || backend
                 != *self
-                    .active_backend
+                    .child_telemetry
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
         let outcome = if after.state == oxe_supervisor::State::Ready {
@@ -2818,7 +2818,7 @@ impl Host {
     fn health(&self, id: Option<&str>, pid: Option<u32>) -> io::Result<bool> {
         // A failed probe cannot confirm the previously reported backend.
         *self
-            .active_backend
+            .child_telemetry
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = None;
         let Some(id) = id else {
@@ -2841,13 +2841,33 @@ impl Host {
             .map_err(|_| io::Error::other("invalid local health reply"))?;
         let reply = serde_json::from_str::<Value>(&text).unwrap_or_default();
         let ok = reply["status"] == "ok";
-        let backend = reply["active_backend"]
-            .as_str()
-            .filter(|s| ok && !s.is_empty());
+        let sample = pid.filter(|_| ok).map(|pid| {
+            let mut info = serde_json::from_value::<oxe_control::status::EngineTelemetry>(reply)
+                .unwrap_or_default();
+            #[cfg(target_os = "linux")]
+            {
+                // Missing VmSwap is unknown, never a measured zero.
+                info.process_swap_bytes = std::fs::read_to_string(format!("/proc/{pid}/status"))
+                    .ok()
+                    .and_then(|s| {
+                        s.lines().find_map(|line| {
+                            line.strip_prefix("VmSwap:")?
+                                .trim()
+                                .strip_suffix(" kB")?
+                                .trim()
+                                .parse::<u64>()
+                                .ok()?
+                                .checked_mul(1024)
+                        })
+                    });
+            }
+            info.active_backend = info.active_backend.filter(|name| !name.trim().is_empty());
+            (pid, info)
+        });
         *self
-            .active_backend
+            .child_telemetry
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = pid.zip(backend.map(str::to_owned));
+            .unwrap_or_else(|e| e.into_inner()) = sample;
         Ok(ok)
     }
 

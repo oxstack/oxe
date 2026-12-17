@@ -92,6 +92,112 @@ fn copy(p: Palette, name: &'static str, value: String, cx: &Cx) -> Stateful<Div>
         v.note = "Copied".into()
     })
 }
+fn silicon_name(node: &Json) -> String {
+    let chip = node["silicon"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("Silicon unavailable");
+    let family = if chip.starts_with("qcom,x1") || chip.starts_with("qcom,x2") {
+        format!("Snapdragon X · {chip}")
+    } else if chip.starts_with("apple,t") {
+        format!("Apple Silicon · {chip}")
+    } else {
+        chip.to_owned()
+    };
+    match node["platform"].as_str() {
+        Some("linux") => format!("{family} · Linux"),
+        Some("macos") => format!("{family} · macOS"),
+        _ => family,
+    }
+}
+
+fn residency(local: &Json) -> String {
+    let hw = &local["hardware"];
+    let swap = match hw["process_swap_bytes"].as_u64() {
+        Some(n) => format!("{n} B"),
+        None => "unreported".into(),
+    };
+    let experts = match (
+        hw["expert_slots_per_layer"].as_u64(),
+        hw["experts_per_layer"].as_u64(),
+    ) {
+        (Some(n), Some(total)) if n <= total && total > 0 => format!("{n}/{total} slots per layer"),
+        _ => "unreported".into(),
+    };
+    let mut line = format!("Engine swap {swap}   ·   Experts {experts}");
+    if let Some(tokens) = local["warm_kv_tokens"].as_u64() {
+        line.push_str(&format!("   ·   Warm KV {tokens} tokens"));
+    }
+    line
+}
+
+fn node_metrics(node: &Json) -> Vec<String> {
+    let mut lines = Vec::new();
+    if node["healthy"] != true {
+        return lines;
+    }
+    if let Some(ms) = node["rtt_ms"].as_f64().filter(|n| *n >= 0.) {
+        lines.push(format!("RTT {ms:.2} ms"));
+    }
+    if let Some(rate) = node["link_mbps"].as_f64().filter(|n| *n > 0.) {
+        lines.push(format!("Link probe {rate:.1} Mbps"));
+    }
+    let prefix = &node["prefix"];
+    if let Some(model) = prefix["model"].as_str()
+        && prefix["epoch"].is_u64()
+        && prefix["epoch"] == node["cache_epoch"]
+        && prefix["ttl_ms"].as_u64().is_some_and(|ttl| ttl > 0)
+        && prefix["blocks"].as_array().is_some_and(|b| !b.is_empty())
+    {
+        lines.push(format!("Warm prefix hint · {model}"));
+    }
+    lines
+}
+
+fn prefill(plan: &Json) -> Vec<String> {
+    let Some(policy) = plan["policy"].as_str() else {
+        return vec![];
+    };
+    let decision = match plan["last_decision"].as_str() {
+        Some("fallback") => "fallback to local decode",
+        Some(d) => d,
+        None if plan["enabled"] == true => "ready",
+        None => "inactive",
+    };
+    let mut lines = vec![format!("Shared prefill · {policy} · {decision}")];
+    if let Some(helper) = plan["helper_node"].as_str() {
+        let decode = plan["decode_node"].as_str().unwrap_or("—");
+        lines.push(format!("Helper {helper} → decode {decode}"));
+    }
+    if let Some(ms) = plan["predicted_ttft_saving_ms"]
+        .as_f64()
+        .filter(|n| *n > 0.)
+    {
+        lines.push(format!("Predicted TTFT saving {ms:.0} ms"));
+    }
+    if let Some(n) = plan["active_transfers"].as_u64() {
+        lines.push(format!("Active transfers {n}"));
+    }
+    lines
+}
+
+fn mcp_config(claude: bool, binary: &str, endpoint: &str) -> String {
+    let args = ["mcp", "--endpoint", endpoint];
+    if claude {
+        json!({"mcpServers":{"oxe":{"command":binary,"args":args}}}).to_string()
+    } else {
+        format!(
+            "[mcp_servers.oxe]\ncommand = {}\nargs = {}\ntool_timeout_sec = 900",
+            toml::Value::String(binary.into()),
+            toml::Value::Array(
+                args.into_iter()
+                    .map(|s| toml::Value::String(s.into()))
+                    .collect()
+            )
+        )
+    }
+}
+
 fn backend(local: &Json) -> &str {
     local["hardware"]["active_backend"]
         .as_str()
@@ -103,22 +209,32 @@ fn memory(node: &Json) -> (String, f32) {
         return ("Memory unavailable".into(), 0.);
     };
     let gib = free as f32 / 1073741824.;
-    let capacity = node["total_memory_bytes"]
+    let Some(total) = node["total_memory_bytes"]
         .as_u64()
-        .map(|n| n as f32 / 1073741824.)
-        .unwrap_or_else(|| 2_f32.powf(gib.max(32.).log2().ceil()));
+        .filter(|n| *n > 0 && *n >= free)
+    else {
+        return (format!("{gib:.1} GiB available"), 0.);
+    };
+    let capacity = total as f32 / 1073741824.;
     (
-        format!("{gib:.1} GiB available   /   {capacity:.0} GiB scale"),
+        format!("{gib:.1} GiB available of {capacity:.1} GiB"),
         gib / capacity,
     )
 }
-fn link(node: &Json) -> Link {
-    if node["streaming_kv"] == true {
+fn link(node: &Json, plan: &Json) -> Link {
+    if node["healthy"] == false {
+        return Link::Unknown;
+    }
+    if node["name"].is_string()
+        && plan["last_decision"] == "streaming"
+        && (node["name"] == plan["helper_node"] || node["name"] == plan["decode_node"])
+    {
         return Link::Streaming;
     }
     match node["transport"].as_str() {
         Some("direct" | "p2p") => Link::Direct,
         Some("helsinki" | "relay-hel1") => Link::Relay,
+        _ if node["healthy"] == true => Link::Online,
         _ => Link::Unknown,
     }
 }
@@ -213,9 +329,9 @@ impl OxeArcadeView {
             .to_ascii_lowercase()
             .as_str()
         {
-            "empty" => ("EMPTY", NIGHT.muted),
-            "offline" => ("OFFLINE", RED),
-            "loading" | "starting" => ("LOADING", AMBER),
+            "empty" | "stopped" => ("EMPTY", NIGHT.muted),
+            "offline" | "backoff" | "failed" => ("OFFLINE", RED),
+            "loading" | "starting" | "stopping" => ("LOADING", AMBER),
             "ready" => ("READY", self.p.phosphor),
             "busy" => ("BUSY", AMBER),
             "hibernated" => ("HIBERNATED", CYAN),
@@ -287,6 +403,8 @@ impl OxeArcadeView {
                 cx,
                 |v, _, _| {
                     v.sync_desktop();
+                    v.cli_on_path = terminal::on_path();
+                    v.cli_binary = terminal::resolve_sibling_oxe();
                     v.overlay = Some(Overlay::Settings)
                 },
             ))
@@ -324,7 +442,7 @@ impl OxeArcadeView {
                 .map(|p| p.0)
                 .unwrap_or(&self.model)
         };
-        let silicon = local["silicon"].as_str().unwrap_or("Silicon unavailable");
+        let silicon = silicon_name(local);
         let backend = backend(local);
         let active = local["active_model"].as_str().unwrap_or("None");
         let mut keys = row().items_stretch();
@@ -489,7 +607,8 @@ impl OxeArcadeView {
                         WHITE,
                     ))
                     .child(meter(ratio, p.phosphor))
-                    .child(label(ram, NIGHT.secondary)),
+                    .child(label(ram, NIGHT.secondary))
+                    .child(label(residency(local), NIGHT.secondary)),
             ),
         )
         .child(keys)
@@ -530,13 +649,35 @@ impl OxeArcadeView {
         let (name, id, color, ram) = PRESETS[i];
         let found = self
             .models()
-            .find(|(s, _)| s.to_lowercase().contains(id))
+            .find(|(s, mode)| {
+                if ram == 0 {
+                    *mode == Mode::Create && s.to_lowercase().contains(id)
+                } else {
+                    *mode == Mode::Chat && s.eq_ignore_ascii_case(id)
+                }
+            })
             .map(|(s, m)| (s.to_owned(), m));
         let available = self.local()["available_memory_bytes"]
             .as_u64()
             .map(|b| b as f32 / 1073741824.);
         let fit = match available {
             _ if ram == 0 => ("Image model", color),
+            _ if self.snapshot.as_ref().is_some_and(|s| s.control.is_some()) => {
+                let fit = self
+                    .snapshot
+                    .iter()
+                    .flat_map(|s| s.models.iter().chain(&s.curated))
+                    .find(|row| row["id"] == id)
+                    .and_then(|row| row["fit"].as_str());
+                match fit {
+                    Some("FitsComfortably") => ("Fits available RAM", GREEN),
+                    Some("FitsSmallerContext") => ("Fits with shorter context", AMBER),
+                    Some("SwapActiveModel") => ("Unload active model first", AMBER),
+                    Some("ExceedsMemory") => ("Full residency exceeds RAM", AMBER),
+                    _ => ("Check runtime headroom", p.muted),
+                }
+            }
+            _ if id == "qwen4-gsq-q3-k-xxs" => ("Check runtime headroom", p.muted),
             Some(g) if g >= ram as f32 => ("Fits available RAM", GREEN),
             Some(_) => ("Check available RAM", AMBER),
             None => ("Fit unknown", NIGHT.muted),
@@ -554,7 +695,7 @@ impl OxeArcadeView {
                     ))
                     .child(div().w(px(26.)).h(px(9.)).bg(rgb(p.canvas)).rounded_sm()),
             )
-            .child(title(name).text_size(px(if i == 0 { 26. } else { 18. })))
+            .child(title(name).text_size(px(18.)))
             .child(row().child(led(fit.1)).child(label(fit.0, p.secondary)));
         if ram > 0 {
             cart = cart
@@ -567,31 +708,45 @@ impl OxeArcadeView {
                         .child(label(layout(self.snapshot.as_ref(), id), p.secondary)),
                 )
                 .child(meter(available.unwrap_or_default() / ram as f32, color))
-                .child(label(format!("{ram} GiB recommended minimum"), p.muted))
+                .child(label(
+                    match id {
+                        "qwen4" => "34.18 GB · 32 GiB+ recommended".to_owned(),
+                        "qwen4-gsq-q3-k-xxs" => "16 GiB streamed · Preview".to_owned(),
+                        _ => format!("{ram} GiB recommended minimum"),
+                    },
+                    p.muted,
+                ))
+        }
+        if id == "qwen4-gsq-q3-k-xxs" {
+            cart = cart.child(label("14.46 GB + 40.96 GB shared PLE", p.secondary));
         }
         if let Some((model, mode)) = found {
-            cart.child(key(p, format!("Open {id}"), true, cx, move |v, _, cx| {
+            cart.child(key(p, format!("Open {name}"), true, cx, move |v, _, cx| {
                 v.model = model.clone();
                 v.select_mode(mode);
                 v.open(Page::Playground, cx)
             }))
         } else if ram > 0 {
-            cart.child(key(p, format!("Pull {id}"), false, cx, move |v, _, cx| {
-                v.pull(id.into(), false, cx)
-            }))
+            cart.child(key(
+                p,
+                format!("Pull {name}"),
+                false,
+                cx,
+                move |v, _, cx| v.pull(id.into(), false, cx),
+            ))
         } else {
             cart.child(label("Register with oxe models add", p.muted))
         }
     }
     fn cartridges(&self, cx: &Cx) -> Div {
         let p = self.p;
-        let mut grid = col().child(self.cartridge(0, cx));
-        for indices in [1, 2, 3, 4].chunks(3) {
-            let mut r = row().items_stretch();
-            for i in indices {
-                r = r.child(self.cartridge(*i, cx))
+        let mut grid = col();
+        for first in (0..PRESETS.len()).step_by(2) {
+            let mut cards = row().items_stretch().child(self.cartridge(first, cx));
+            if first + 1 < PRESETS.len() {
+                cards = cards.child(self.cartridge(first + 1, cx));
             }
-            grid = grid.child(r.children((indices.len()..3).map(|_| div().flex_1())))
+            grid = grid.child(cards);
         }
         col()
             .child(
@@ -908,8 +1063,15 @@ impl OxeArcadeView {
                 .snapshot
                 .as_ref()
                 .is_some_and(|s| s.cluster["nodes"].is_array());
+        let plan = if self.fleet.topology["nodes"].is_array() {
+            &self.fleet.topology["shared_prefill"]
+        } else {
+            self.snapshot
+                .as_ref()
+                .map_or(&Json::Null, |s| &s.cluster["shared_prefill"])
+        };
         let links = if cluster {
-            nodes.iter().map(link).collect()
+            nodes.iter().map(|n| link(n, plan)).collect()
         } else {
             vec![]
         };
@@ -919,7 +1081,7 @@ impl OxeArcadeView {
             let route = if n["healthy"] == false {
                 "OFFLINE"
             } else if cluster {
-                link(n).label()
+                link(n, plan).label()
             } else if self.fleet.agent.is_some() {
                 "Local engine"
             } else {
@@ -944,7 +1106,6 @@ impl OxeArcadeView {
             "+ Pair Computer"
         };
         let mut actions = row().child(key(p, pairing, true, cx, |v, _, _| {
-            v.fleet.show_qr = false;
             v.overlay = Some(Overlay::Pair)
         }));
         if self.fleet.agent.is_some() {
@@ -976,7 +1137,8 @@ impl OxeArcadeView {
                                 },
                                 p.phosphor,
                             ))
-                            .child(radar(links, self.node)),
+                            .child(radar(links, self.node))
+                            .children(prefill(plan).into_iter().map(|s| label(s, NIGHT.secondary))),
                     )
                     .child(
                         panel(p)
@@ -991,12 +1153,14 @@ impl OxeArcadeView {
                                 ),
                                 p.muted,
                             ))
-                            .child(label(
-                                selected["silicon"].as_str().unwrap_or("—").to_owned(),
-                                p.secondary,
-                            ))
+                            .child(label(silicon_name(selected), p.secondary))
                             .child(meter(value, p.accent))
-                            .child(label(ram, p.muted)),
+                            .child(label(ram, p.muted))
+                            .children(
+                                node_metrics(selected)
+                                    .into_iter()
+                                    .map(|s| label(s, p.secondary)),
+                            ),
                     ),
             )
     }
@@ -1040,14 +1204,43 @@ impl OxeArcadeView {
                     p.secondary,
                 ))
         }));
+        let binary = &self.cli_binary;
+        let local = self.settings.local_endpoint();
+        let path_status = if self.cli_on_path {
+            "oxe available on Arcade’s PATH"
+        } else {
+            "oxe missing from Arcade’s PATH"
+        };
         tools
-            .child(col().p_3().bg(rgb(p.canvas)).rounded_lg()
-                .child(label("Local MCP tools  ·  oxe mcp  ·  stdio", p.accent))
-                .child(label("Models, images, speech and strict chat via 127.0.0.1:8090. Run in a writable workspace.", p.secondary))
-                .child(row().children(["claude", "codex"].map(|client| {
-                    copy(p, if client == "claude" {"Copy Claude setup command"} else {"Copy Codex setup command"},
-                         format!("oxe mcp print-config --client {client}"), cx)
-                }))))
+            .child(label(path_status, p.secondary))
+            .child(
+                col()
+                    .p_3()
+                    .bg(rgb(p.canvas))
+                    .rounded_lg()
+                    .child(label(format!("Local MCP · {local}"), p.accent))
+                    .child(label("oxe_generate_image · oxe_edit_image", p.secondary))
+                    .child(label(
+                        "oxe_speak · oxe_list_models · oxe_local_chat",
+                        p.secondary,
+                    ))
+                    .child(label(
+                        "Merge into .mcp.json or Codex config.toml. Use a writable workspace.",
+                        p.muted,
+                    ))
+                    .child(row().flex_wrap().children([true, false].map(|claude| {
+                        copy(
+                            p,
+                            if claude {
+                                "Copy Claude Code JSON"
+                            } else {
+                                "Copy Codex TOML"
+                            },
+                            mcp_config(claude, &binary.to_string_lossy(), &local),
+                            cx,
+                        )
+                    }))),
+            )
             .child(label(
                 "Default terminal app for Claude Code and Codex",
                 p.secondary,
@@ -1074,7 +1267,7 @@ impl OxeArcadeView {
             .children(self.desktop.as_ref().map(|d| {
                 col().child(title("Startup & Background").text_size(px(18.)))
                     .child(key(p, toggle(Item::Engine.title(), d.background), d.background, cx, |v, _, cx| v.toggle_login(Item::Engine, cx)))
-                    .child(label("Keeps local AI ready in the background at 0% idle CPU when you close this window.", p.secondary))
+                    .child(label("Run in background after closing Arcade. Starts the engine now and at login.", p.secondary))
                     .child(key(p, toggle(Item::Arcade.title(), d.login), d.login, cx, |v, _, cx| v.toggle_login(Item::Arcade, cx)))
             }))
             .child(self.tools(cx))
@@ -1086,7 +1279,7 @@ impl OxeArcadeView {
                     }))
                     .child(label("Release channel", p.secondary))
                     .child(row().children([("Stable (Recommended)", false), ("Dev", true)].map(|(name, dev)| {
-                        key(p, name, self.settings.dev == dev, cx, move |v, _, cx| {
+                        key(p, name, d.channel_valid && self.settings.dev == dev, cx, move |v, _, cx| {
                             if v.desktop.as_ref().is_some_and(|d| !d.checking) {
                                 match updater::save_channel(dev) {
                                     Ok(()) => { v.sync_desktop(); v.check_updates(cx); }
@@ -1102,14 +1295,14 @@ impl OxeArcadeView {
             }))
             .child(title("Appearance & Connection").text_size(px(18.)))
             .child(label("Theme", p.secondary))
-            .children(THEMES.iter().enumerate().map(|(i, name)| {
+            .children(THEMES.iter().enumerate().filter(|(i,_)| *i != 4 || cfg!(target_os="linux")).map(|(i, name)| {
                 key(p, *name, i == self.settings.theme, cx, move |v, _, _| {
                     v.settings.theme = i;
                     v.p = v.settings.palette();
                     v.save()
                 })
             }))
-            .child(label("Engine address", p.secondary)).child(label("Local only (127.0.0.1:8090) by default", p.muted))
+            .child(label("Engine address", p.secondary)).child(label("CLI and MCP share local addresses. Remote addresses apply only to Arcade.", p.muted))
             .child(row().child(field(p, &self.endpoint)).child(key(
                 p,
                 "Apply",
@@ -1123,6 +1316,7 @@ impl OxeArcadeView {
                     match client::endpoint(&v.endpoint.read(cx).value()) {
                         Ok(url) => {
                             if v.settings.endpoint != url {
+                                v.events = None;
                                 v.clear_chat();
                                 v.snapshot = None;
                                 v.model.clear();
@@ -1139,8 +1333,10 @@ impl OxeArcadeView {
             )))
     }
     pub(super) fn save(&mut self) {
-        if let Err(e) = self.settings.save() {
+        if let Err(e) = preferences::save(&self.saved, &self.settings) {
             self.note = e.to_string()
+        } else {
+            self.saved = self.settings.clone();
         }
     }
     fn pair(&self, cx: &Cx) -> Div {
@@ -1211,24 +1407,7 @@ impl OxeArcadeView {
                             Err(e) => e,
                         };
                     },
-                )))
-                .child(
-                    key(
-                        p,
-                        if f.show_qr {
-                            "Hide QR"
-                        } else {
-                            "Show QR for OX Mobile (address only)"
-                        },
-                        false,
-                        cx,
-                        |v, _, _| v.fleet.show_qr = !v.fleet.show_qr,
-                    )
-                    .text_size(px(12.)),
-                );
-            if f.show_qr {
-                modal = modal.child(qr(addr));
-            }
+                )));
         }
         if f.agent.is_some() {
             modal = modal.child(key(p, "Disconnect", false, cx, |v, _, cx| v.disconnect(cx)));
@@ -1406,7 +1585,7 @@ mod tests {
     #[test]
     fn no_assumed_route_or_capacity() {
         assert!(matches!(
-            link(&json!({"iroh_origin":"oxe://abc"})),
+            link(&json!({"iroh_origin":"oxe://abc"}), &Json::Null),
             Link::Unknown
         ));
         assert_eq!(memory(&Json::Null).1, 0.);
@@ -1426,6 +1605,82 @@ mod tests {
         assert_eq!(
             backend(&json!({"hardware":{"active_backend":"Metal"}})),
             "Metal"
+        );
+    }
+}
+
+#[cfg(test)]
+mod alignment {
+    use super::*;
+
+    #[test]
+    fn status_and_child_health_keep_zero_distinct_from_missing() {
+        assert_eq!(
+            silicon_name(&json!({"platform":"linux","silicon":"apple,t8103"})),
+            "Apple Silicon · apple,t8103 · Linux"
+        );
+        assert!(silicon_name(&json!({"silicon":"qcom,x1e80100"})).starts_with("Snapdragon X"));
+        let child: oxe_control::status::EngineTelemetry =
+            serde_json::from_str(r#"{"status":"ok"}"#).unwrap();
+        assert_eq!(child.process_swap_bytes, None);
+        let status = json!({"hardware":{"silicon":"Apple M4","os":"macos","active_backend":"Metal prefill",
+            "available_accelerators":["Metal"], "process_swap_bytes":0,"expert_slots_per_layer":86,"experts_per_layer":256},
+            "state":"Ready","model":"qwen4","active_requests":0,"queued_requests":0});
+        let dto: oxe_control::status::ControlStatus = serde_json::from_value(status).unwrap();
+        let local = control::status(&json!(dto));
+        assert_eq!(backend(&local), "Metal prefill");
+        assert_eq!(local["active_model"], "qwen4");
+        assert!(residency(&local).contains("0 B"));
+        assert!(residency(&local).contains("86/256"));
+        assert!(!residency(&Json::Null).contains("0 B"));
+        assert_eq!(
+            memory(&json!({"total_memory_bytes":0,"available_memory_bytes":1})).1,
+            0.
+        );
+    }
+
+    #[test]
+    fn fleet_shows_measured_links_and_fallback_without_fingerprints() {
+        let fleet: Json = serde_json::from_str(r#"{"nodes":[{"healthy":true,"rtt_ms":2.25,"link_mbps":726.4,"cache_epoch":3,"prefix":{"epoch":3,"blocks":["digest"],"model":"demo","ttl_ms":60000}}],"shared_prefill":{"policy":"auto","enabled":true,"last_decision":"fallback","helper_node":"helper","decode_node":"local","active_transfers":0}}"#).unwrap();
+        let node = &fleet["nodes"][0];
+        assert_eq!(
+            node_metrics(node),
+            [
+                "RTT 2.25 ms",
+                "Link probe 726.4 Mbps",
+                "Warm prefix hint · demo"
+            ]
+        );
+        let plan = prefill(&fleet["shared_prefill"]).join(" ");
+        assert!(
+            plan.contains("auto") && plan.contains("fallback") && plan.contains("Helper helper")
+        );
+        let helper = json!({"name":"worker","healthy":true});
+        let streaming = json!({"last_decision":"streaming","helper_node":"worker"});
+        assert!(matches!(link(&helper, &streaming), Link::Streaming));
+        assert!(matches!(
+            link(&helper, &fleet["shared_prefill"]),
+            Link::Online
+        ));
+        assert!(node_metrics(&Json::Null).is_empty() && prefill(&Json::Null).is_empty());
+    }
+
+    #[test]
+    fn mcp_setup_is_parseable_for_both_clients() {
+        let binary = "/Applications/OXE Arcade.app/Contents/MacOS/oxe";
+        let endpoint = "http://127.0.0.1:9010";
+        let claude: Json = serde_json::from_str(&mcp_config(true, binary, endpoint)).unwrap();
+        let codex: toml::Table = toml::from_str(&mcp_config(false, binary, endpoint)).unwrap();
+        for entry in [
+            &claude["mcpServers"]["oxe"],
+            &json!(codex)["mcp_servers"]["oxe"],
+        ] {
+            assert_eq!(entry["command"], binary);
+            assert_eq!(entry["args"], json!(["mcp", "--endpoint", endpoint]));
+        }
+        assert_eq!(
+            codex["mcp_servers"]["oxe"]["tool_timeout_sec"].as_integer(),
+            Some(900)
         );
     }
 }

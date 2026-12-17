@@ -37,7 +37,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
             .collect::<Vec<_>>()
             .join(" ")
     });
-    let endpoint = endpoint.unwrap_or("127.0.0.1:8090").trim_end_matches('/');
+    let default = crate::preferences::load()
+        .unwrap_or_default()
+        .local_endpoint();
+    let endpoint = endpoint.unwrap_or(&default).trim_end_matches('/');
     let endpoint = endpoint.strip_suffix("/v1").unwrap_or(endpoint);
     let base = if endpoint.contains("://") {
         endpoint.to_owned()

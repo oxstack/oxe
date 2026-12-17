@@ -1,5 +1,5 @@
-use serde::{Deserialize, Serialize};
-use std::{fs, path::PathBuf};
+pub use oxe_control::settings::{Settings, config};
+use std::fs;
 
 pub const THEMES: [&str; 5] = [
     "Cabinet Night",
@@ -44,49 +44,11 @@ pub const NIGHT: Palette = Palette {
     phosphor: GREEN,
 };
 
-pub fn config() -> PathBuf {
-    std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .unwrap_or_else(|| std::env::home_dir().unwrap_or_default().join(".config"))
-        .join("oxe/arcade.json")
+pub trait Appearance {
+    fn palette(&self) -> Palette;
 }
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(default)]
-pub struct Settings {
-    pub theme: usize,
-    pub terminal: usize,
-    pub endpoint: String,
-    #[serde(skip)]
-    pub dev: bool,
-    pub auto_check: bool,
-    pub login_hint_dismissed: bool,
-}
-impl Default for Settings {
-    fn default() -> Self {
-        Self {
-            theme: 0,
-            terminal: 0,
-            endpoint: "http://127.0.0.1:8090".into(),
-            dev: false,
-            auto_check: true,
-            login_hint_dismissed: false,
-        }
-    }
-}
-impl Settings {
-    pub fn load() -> Self {
-        fs::read(config())
-            .ok()
-            .and_then(|v| serde_json::from_slice(&v).ok())
-            .unwrap_or_default()
-    }
-    pub fn save(&self) -> std::io::Result<()> {
-        let path = config();
-        fs::create_dir_all(path.parent().unwrap())?;
-        fs::write(path, serde_json::to_vec_pretty(self)?)
-    }
-    pub fn palette(&self) -> Palette {
+impl Appearance for Settings {
+    fn palette(&self) -> Palette {
         match self.theme {
             1 => Palette {
                 canvas: 0xF3F0E8,

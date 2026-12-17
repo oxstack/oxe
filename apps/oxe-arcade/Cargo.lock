@@ -4500,7 +4500,7 @@ dependencies = [
 
 [[package]]
 name = "oxe-app"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "gpui-component",
  "gpui-kit-assets",
@@ -4510,8 +4510,16 @@ dependencies = [
 ]
 
 [[package]]
-name = "oxe-gpui"
+name = "oxe-control"
 version = "0.8.0"
+dependencies = [
+ "serde",
+ "tokio",
+]
+
+[[package]]
+name = "oxe-gpui"
+version = "0.9.0"
 dependencies = [
  "async-channel",
  "base64 0.22.1",
@@ -4521,7 +4529,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
- "qrcode",
+ "oxe-control",
  "roxmltree 0.21.3",
  "rustix",
  "semver",
@@ -4909,12 +4917,6 @@ checksum = "7f6d64c71eb498fe9eae14ce4ec935c555749aef511cca85b5568910d6e48001"
 dependencies = [
  "bytemuck",
 ]
-
-[[package]]
-name = "qrcode"
-version = "0.14.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d68782463e408eb1e668cf6152704bd856c78c5b6417adaee3203d8f4c1fc9ec"
 
 [[package]]
 name = "quick-error"
