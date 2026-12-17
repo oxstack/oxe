@@ -271,10 +271,17 @@ impl<E: Engine> State<E> {
         })
     }
 
+    /// Whether inference dispatches through the shared continuous-batching driver
+    /// rather than fair time-slicing or FIFO.
+    pub(crate) fn uses_native_batch(&self) -> bool {
+        self.batch.handles_engine::<E>()
+            && (!self.fair.is_explicit() || self.fair.quantum().is_none())
+    }
+
     // Only the async finalizer may await a slow consumer on a shared
     // driver. A full 256-frame lane must never block sibling commits.
-    fn partial_stall(&self) -> std::time::Duration {
-        if self.batch.handles_engine::<E>() && self.fair.quantum().is_none() {
+    pub(crate) fn partial_stall(&self) -> std::time::Duration {
+        if self.uses_native_batch() {
             std::time::Duration::ZERO
         } else {
             self.stream_stall
@@ -1884,7 +1891,7 @@ where
     let r = tokio::task::spawn_blocking(move || {
         let _work = work;
         let mut gp = gp;
-        if st.batch.handles_engine::<E>() && !st.fair.is_explicit() {
+        if st.uses_native_batch() {
             return crate::batch::run_batched(&st, prompt, gp, queued, on_partial);
         }
         if st.fair.quantum().is_some() {
@@ -1896,9 +1903,6 @@ where
                 *st.preload_status.lock().unwrap() = json!({"status": "used"});
             }
             return r;
-        }
-        if st.batch.handles_engine::<E>() {
-            return crate::batch::run_batched(&st, prompt, gp, queued, on_partial);
         }
         let mut w = st.lock_worker();
         if gp.cancelled() {
