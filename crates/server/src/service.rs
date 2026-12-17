@@ -87,6 +87,7 @@ pub struct State<E: Engine> {
     /// included). The cache endpoints take it first, so they see a store with no write in flight;
     /// generation requests never take it. Writes queue behind each other in reply order.
     pub persist_gate: Mutex<()>,
+    pub shutting_down: AtomicBool,
     /// cancel flag of the running generation (SIGTERM cancels it so the bounded shutdown write runs)
     pub running: Mutex<Option<Arc<AtomicBool>>>,
     /// cancel flag of the pending/running preload (P2b; any request raises it)
@@ -136,6 +137,30 @@ pub enum Reply {
 
 fn bad(msg: impl AsRef<str>) -> Reply {
     Reply::Json(400, api::error_json(400, msg.as_ref()))
+}
+
+pub(crate) fn register_running(
+    running: &Mutex<Option<Arc<AtomicBool>>>,
+    shutdown: &AtomicBool,
+    flag: Arc<AtomicBool>,
+) -> Result<(), crate::generate::GenError> {
+    let mut slot = running.lock().unwrap_or_else(|p| p.into_inner());
+    if shutdown.load(Ordering::SeqCst) {
+        return Err(crate::generate::GenError::Cancelled);
+    }
+    *slot = Some(flag);
+    Ok(())
+}
+
+#[test]
+fn shutdown_closes_registration_before_cancelling_current() {
+    let slot = Mutex::new(None);
+    let shutdown = AtomicBool::new(false);
+    let active = Arc::new(AtomicBool::new(false));
+    register_running(&slot, &shutdown, active.clone()).unwrap();
+    shutdown.store(true, Ordering::SeqCst);
+    assert!(register_running(&slot, &shutdown, Arc::new(AtomicBool::new(false))).is_err());
+    assert!(Arc::ptr_eq(slot.lock().unwrap().as_ref().unwrap(), &active));
 }
 
 impl<E: Engine> State<E> {
@@ -215,6 +240,7 @@ impl<E: Engine> State<E> {
             persist: Mutex::new(None),
             persist_done: Default::default(),
             persist_gate: Mutex::new(()),
+            shutting_down: AtomicBool::new(false),
             running: Mutex::new(None),
             preload: Mutex::new(None),
             preload_status: Mutex::new(json!({"status": "idle"})),
@@ -1860,7 +1886,8 @@ where
         }
         gp.queue_ms = crate::generate::ms_since(queued);
         // SIGTERM cancels the running generation (the bounded shutdown write needs the worker)
-        *st.running.lock().unwrap() = gp.cancel.clone();
+        let flag = gp.cancel.get_or_insert_with(Default::default).clone();
+        crate::service::register_running(&st.running, &st.shutting_down, flag)?;
         /// Clears `running` on every exit, unwinding included.
         struct ClearRunning<'a>(&'a Mutex<Option<Arc<AtomicBool>>>);
         impl Drop for ClearRunning<'_> {
