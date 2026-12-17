@@ -749,6 +749,63 @@ impl OxeArcadeView {
             cart.child(label("Register with oxe models add", p.muted))
         }
     }
+    fn image_card(&self, cx: &Cx) -> Div {
+        let p = self.p;
+        let mut card = panel(p)
+            .child(title("Add / Inspect Image Model").text_size(px(17.)))
+            .child(row().child(field(p, &self.image_pointer)).child(key(
+                p,
+                "Inspect Image",
+                false,
+                cx,
+                |v, _, cx| v.image_setup(false, cx),
+            )));
+        if self.image_pending {
+            return card.child(label("Working…", p.secondary));
+        }
+        let Some((_, report)) = self
+            .image_result
+            .as_ref()
+            .filter(|(source, _)| source == self.image_pointer.read(cx).value().trim())
+        else {
+            return card.child(label(
+                "Local checkpoint or Hugging Face repository · headers only",
+                p.muted,
+            ));
+        };
+        if let Some(family) = report["family"].as_str() {
+            let badge = |text: String| {
+                label(text, p.accent)
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .bg(rgb(p.raised))
+            };
+            let mut info = row()
+                .child(badge(format!(
+                    "{} · {}",
+                    family,
+                    report["variant"].as_str().unwrap_or("variant ambiguous")
+                )))
+                .child(badge(
+                    report["readiness"].as_str().unwrap_or("Unknown").into(),
+                ))
+                .child(label(
+                    format!("~{} GiB RAM", report["recommended_ram_gib"]),
+                    p.text,
+                ));
+            if report["local"] == true && report["readiness"] == "RunnableNow" {
+                info = info.child(key(p, "Register", true, cx, |v, _, cx| {
+                    v.image_setup(true, cx)
+                }));
+            }
+            card = card.child(info);
+        }
+        card.child(label(
+            report["next_step"].as_str().unwrap_or_default().to_owned(),
+            p.secondary,
+        ))
+    }
     fn cartridges(&self, cx: &Cx) -> Div {
         let p = self.p;
         let mut grid = col();
@@ -760,6 +817,7 @@ impl OxeArcadeView {
             grid = grid.child(cards);
         }
         col()
+            .child(self.image_card(cx))
             .child(
                 panel(p)
                     .child(

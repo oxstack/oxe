@@ -123,6 +123,16 @@ fn parse(b: &[u8], remaining: &mut usize) -> Result<Header> {
 /// The caller can share a header budget across multiple shards.
 pub fn inspect_header(path: &Path, remaining: &mut usize) -> Result<Vec<TensorMetadata>> {
     let mut file = File::open(path).map_err(|e| e.to_string())?;
+    let length = file.metadata().map_err(|e| e.to_string())?.len();
+    inspect_reader(&mut file, length, remaining)
+}
+
+/// Inspect a bounded stream using the original object length for offset validation.
+pub fn inspect_reader(
+    mut file: impl Read,
+    length: u64,
+    remaining: &mut usize,
+) -> Result<Vec<TensorMetadata>> {
     let mut prefix = [0; 8];
     file.read_exact(&mut prefix).map_err(|e| e.to_string())?;
     let n = usize::try_from(u64::from_le_bytes(prefix)).map_err(|_| "header overflow")?;
@@ -130,8 +140,7 @@ pub fn inspect_header(path: &Path, remaining: &mut usize) -> Result<Vec<TensorMe
         return Err("oversize header".into());
     }
     *remaining = remaining.checked_sub(n).ok_or("oversize headers")?;
-    let len = usize::try_from(file.metadata().map_err(|e| e.to_string())?.len())
-        .map_err(|_| "file too large")?;
+    let len = usize::try_from(length).map_err(|_| "file too large")?;
     let payload = len
         .checked_sub(8)
         .and_then(|v| v.checked_sub(n))

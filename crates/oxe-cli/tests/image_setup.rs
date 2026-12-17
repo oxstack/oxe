@@ -1,0 +1,192 @@
+use std::{fs, process::Command};
+
+#[test]
+fn inspect_json_and_pending_dry_run_are_read_only() {
+    let root = tempfile::tempdir().unwrap();
+    let config = root.path().join("config");
+    let file = root.path().join("model.safetensors");
+    let header = br#"{"noise_refiner.test":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}"#;
+    let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+    bytes.extend(header);
+    bytes.extend([0; 4]);
+    fs::write(&file, bytes).unwrap();
+    let run = |op: &str, flags: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_oxe"))
+            .env("XDG_CONFIG_HOME", &config)
+            .args(["image", op])
+            .arg(&file)
+            .args(flags)
+            .output()
+            .unwrap()
+    };
+    let output = run("inspect", &["--json"]);
+    assert!(output.status.success(), "{:?}", output);
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["family"], "ZImage");
+    assert_eq!(report["readiness"], "RecognizedPending");
+    let dry = run("add", &["--alias", "art", "--dry-run"]);
+    assert!(dry.status.success());
+    assert!(String::from_utf8_lossy(&dry.stdout).contains("registration unavailable"));
+    assert!(!run("add", &[]).status.success());
+    assert!(!config.exists());
+}
+
+// Sparse files keep this integration test independent of model downloads.
+fn gguf(path: &std::path::Path, arch: &str, tensors: Vec<(String, Vec<u64>)>) {
+    use std::io::Write;
+    fn string(out: &mut Vec<u8>, s: &str) {
+        out.extend((s.len() as u64).to_le_bytes());
+        out.extend(s.as_bytes());
+    }
+    let mut bytes = b"GGUF".to_vec();
+    bytes.extend(3u32.to_le_bytes());
+    bytes.extend((tensors.len() as u64).to_le_bytes());
+    let mut metadata = vec![];
+    if arch == "qwen3" {
+        metadata = vec![
+            ("embedding_length", 2560u32),
+            ("block_count", 36),
+            ("attention.head_count", 32),
+            ("attention.head_count_kv", 8),
+            ("feed_forward_length", 9728),
+        ];
+    }
+    bytes.extend((1 + metadata.len() as u64).to_le_bytes());
+    string(&mut bytes, "general.architecture");
+    bytes.extend(8u32.to_le_bytes());
+    string(&mut bytes, arch);
+    for (key, n) in metadata {
+        string(&mut bytes, &format!("qwen3.{key}"));
+        bytes.extend(4u32.to_le_bytes());
+        bytes.extend(n.to_le_bytes());
+    }
+    let mut offset = 0u64;
+    for (name, shape) in tensors {
+        string(&mut bytes, &name);
+        bytes.extend((shape.len() as u32).to_le_bytes());
+        for n in shape.iter().rev() {
+            bytes.extend(n.to_le_bytes());
+        }
+        let elements = shape.iter().product::<u64>();
+        let (ty, size) = if shape.len() == 1 {
+            (0u32, elements * 4)
+        } else {
+            (8, elements / 32 * 34)
+        };
+        bytes.extend(ty.to_le_bytes());
+        bytes.extend(offset.to_le_bytes());
+        offset += size.next_multiple_of(32);
+    }
+    let mut file = fs::File::create(path).unwrap();
+    file.write_all(&bytes).unwrap();
+    file.set_len((bytes.len() as u64).next_multiple_of(32) + offset)
+        .unwrap();
+}
+#[test]
+fn klein_dry_run_then_register_once() {
+    use image_spec::{families, Variant};
+    use std::io::Write;
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    let config = dir.join("config");
+    let dit = dir.join("dit.gguf");
+    gguf(
+        &dit,
+        "flux",
+        families::spec(Variant::Klein4B)
+            .tensors
+            .into_iter()
+            .map(|t| (t.primary.name, t.primary.shape))
+            .collect(),
+    );
+    let run = |dry: bool| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_oxe"));
+        cmd.env("XDG_CONFIG_HOME", &config)
+            .args(["image", "add"])
+            .arg(&dit)
+            .args(["--alias", "art"]);
+        if dry {
+            cmd.arg("--dry-run");
+        }
+        cmd.output().unwrap()
+    };
+    let missing = run(false);
+    assert!(!missing.status.success());
+    assert!(
+        String::from_utf8_lossy(&missing.stdout).contains("missing companions"),
+        "{missing:?}"
+    );
+    let mut text = vec![("token_embd.weight".to_owned(), vec![151936, 2560])];
+    for i in 0..36 {
+        for (name, shape) in [
+            ("attn_q", vec![4096, 2560]),
+            ("attn_k", vec![1024, 2560]),
+            ("attn_v", vec![1024, 2560]),
+            ("attn_output", vec![2560, 4096]),
+            ("attn_q_norm", vec![128]),
+            ("attn_k_norm", vec![128]),
+            ("attn_norm", vec![2560]),
+            ("ffn_norm", vec![2560]),
+            ("ffn_gate", vec![9728, 2560]),
+            ("ffn_up", vec![9728, 2560]),
+            ("ffn_down", vec![2560, 9728]),
+        ] {
+            text.push((format!("blk.{i}.{name}.weight"), shape));
+        }
+    }
+    gguf(&dir.join("qwen3.gguf"), "qwen3", text);
+    let mut vae = fs::File::create(dir.join("vae.safetensors")).unwrap();
+    let mut header = serde_json::json!({});
+    let mut offset = 0u64;
+    let mut pair = |name: &str, shape: &[u64]| {
+        for (suffix, dims) in [("weight", shape), ("bias", &shape[..1])] {
+            let end = offset + 2 * dims.iter().product::<u64>();
+            header[format!("{name}.{suffix}")] =
+                serde_json::json!({"dtype":"F16","shape":dims,"data_offsets":[offset,end]});
+            offset = end;
+        }
+    };
+    pair("post_quant_conv", &[32, 32, 1, 1]);
+    pair("decoder.conv_in", &[32, 32, 3, 3]);
+    pair("decoder.conv_out", &[3, 32, 3, 3]);
+    pair("decoder.norm_out", &[32]);
+    pair("decoder.mid.attn_1.norm", &[32]);
+    for key in ["q", "k", "v", "proj_out"] {
+        pair(&format!("decoder.mid.attn_1.{key}"), &[32, 32, 1, 1]);
+    }
+    let mut blocks = vec![
+        "decoder.mid.block_1".to_owned(),
+        "decoder.mid.block_2".to_owned(),
+    ];
+    for i in 0..4 {
+        if i > 0 {
+            pair(&format!("decoder.up.{i}.upsample.conv"), &[32, 32, 3, 3]);
+        }
+        for j in 0..3 {
+            blocks.push(format!("decoder.up.{i}.block.{j}"));
+        }
+    }
+    for block in blocks {
+        for n in 1..=2 {
+            pair(&format!("{block}.norm{n}"), &[32]);
+            pair(&format!("{block}.conv{n}"), &[32, 32, 3, 3]);
+        }
+    }
+    let header = header.to_string();
+    vae.write_all(&(header.len() as u64).to_le_bytes()).unwrap();
+    vae.write_all(header.as_bytes()).unwrap();
+    vae.set_len(8 + header.len() as u64 + offset).unwrap();
+    let dry = run(true);
+    assert!(
+        String::from_utf8_lossy(&dry.stdout).contains("would register art"),
+        "{dry:?}"
+    );
+    assert!(!config.exists());
+    let add = run(false);
+    assert!(add.status.success(), "{add:?}");
+    let catalog = config.join("oxe/models.toml");
+    let saved = fs::read_to_string(&catalog).unwrap();
+    assert!(saved.contains("art") && saved.contains("manifest.json"));
+    assert!(!run(false).status.success());
+    assert_eq!(saved, fs::read_to_string(catalog).unwrap());
+}

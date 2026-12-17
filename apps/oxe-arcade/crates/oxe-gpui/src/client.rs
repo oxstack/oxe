@@ -281,6 +281,29 @@ fn play(wav: Vec<u8>, tx: &Sender<Event>) -> Result<()> {
     }
     Ok(())
 }
+// Use the sibling CLI so inspection and registration share the runner's
+// manifest checks and the same locked catalogue transaction.
+pub fn image_setup(input: &str, register: bool) -> std::result::Result<Json, String> {
+    let mut cmd = std::process::Command::new(crate::terminal::resolve_sibling_oxe());
+    cmd.arg("image")
+        .arg(if register { "add" } else { "inspect" })
+        .arg(input);
+    if !register {
+        cmd.arg("--json");
+    }
+    let output = cmd.output().map_err(|e| format!("Cannot run oxe · {e}"))?;
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
+    }
+    if register {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let message = stdout.lines().last().unwrap_or("Registered");
+        return Ok(serde_json::json!({"next_step":message}));
+    }
+    serde_json::from_slice(&output.stdout)
+        .map_err(|_| "Update oxe to enable image inspection.".to_owned())
+}
+
 pub fn hf_spec(url: &str) -> Option<String> {
     let path = url
         .trim()
