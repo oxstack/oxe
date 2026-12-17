@@ -68,6 +68,39 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
             [cmd waitUntilCompleted];
             assert(cmd.status==MTLCommandBufferStatusCompleted);
         };
+        // IQ4_NL has 16 low nibbles followed by 16 high nibbles
+        // per block. Include non-monotone and repeated row IDs.
+        {
+            auto table=buffer(32*72/4),out=buffer(16*128);
+            auto data=static_cast<unsigned char *>(table.contents);
+            constexpr int lut[]={-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113};
+            for(unsigned i=0;i<128;++i) {
+                auto b=data+18*i;
+                *reinterpret_cast<__fp16 *>(b)=__fp16((int(i)-64)/128.f);
+                for(unsigned j=0;j<16;++j) b[2+j]=(i+j)%16+16*((i-j)%16);
+            }
+            unsigned ids[]={31,0,17,31,15,7,2,9,1,2,16,3,8,5,11,29};
+            auto fn=[lib newFunctionWithName:@"step_embedding"];
+            auto pipeline=[dev newComputePipelineStateWithFunction:fn error:nil];
+            assert(pipeline);
+            auto cmd=[queue commandBuffer];
+            auto enc=[cmd computeCommandEncoder];
+            [enc setComputePipelineState:pipeline];
+            [enc setBuffer:table offset:0 atIndex:0];
+            [enc setBuffer:out offset:0 atIndex:1];
+            [enc setBytes:ids length:sizeof(ids) atIndex:2];
+            [enc dispatchThreadgroups:MTLSizeMake(16,1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+            [enc endEncoding];
+            [cmd commit];
+            [cmd waitUntilCompleted];
+            assert(cmd.status==MTLCommandBufferStatusCompleted);
+            for(unsigned i=0;i<16*128;++i) {
+                int block=ids[i/128]*4+i%128/32;
+                int code=(block+(i%32<16 ? 1 : -1)*int(i%16))&15;
+                float expected=(block-64)/128.f*lut[code];
+                assert(!memcmp(static_cast<float *>(out.contents)+i,&expected,4));
+            }
+        }
         auto q=buffer(25*2048),k=buffer(25*2048),v=buffer(25*4096),g=buffer(25*64);
         auto state=buffer(524288),ref=buffer(524288),initial=buffer(524288);
         auto y=buffer(25*4096),expected=buffer(25*4096),delta=buffer(25*4096);

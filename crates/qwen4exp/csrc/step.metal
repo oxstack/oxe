@@ -1,3 +1,17 @@
+// Four IQ4_NL blocks per n-gram row. The table exceeds 4 GiB.
+kernel void step_embedding(device const uchar *table,device float *out,constant uint *ids,
+                           uint row [[threadgroup_position_in_grid]],uint lane [[thread_index_in_simdgroup]]) {
+    constexpr char lut[]={-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113};
+    auto block=table+ulong(ids[row])*72+lane/8*18;
+    float scale=float(*(device const half *)block);
+    for(uint j=0;j<2;++j) {
+        uint k=lane%8*2+j;
+        uchar code=block[2+k];
+        out[row*128+lane/8*32+k]=scale*lut[code&15];
+        out[row*128+lane/8*32+k+16]=scale*lut[code>>4];
+    }
+}
+
 // The same SIMD reduction order at every width is essential for replay.
 template<uint W, uint Q, uint Outputs=0, bool Wide=false>
 kernel void step_mm(device const uchar *w,device const float4 *x,device float *y,
