@@ -1,11 +1,25 @@
 use image_spec::{Dtype, Inventory};
 
+// Match qwen3-te's Mat::from_tensor. Inventory checks row block alignment.
+fn encoder_dtype(dtype: &Dtype) -> bool {
+    // F32, F16, Q8_0, Q3_K through Q6_K, BF16.
+    matches!(dtype, Dtype::Ggml(0 | 1 | 8 | 11..=14 | 30))
+}
+
+#[test]
+fn qwen3_encoder_accepts_runner_k_quants() {
+    for id in 11..=14 {
+        assert!(encoder_dtype(&Dtype::Ggml(id)));
+    }
+    assert!(!encoder_dtype(&Dtype::Ggml(10))); // Q2_K
+}
+
 pub fn encoder(inv: &Inventory, klein: bool) -> bool {
     let (hidden, ff) = if klein { (2560, 9728) } else { (4096, 12288) };
     let has = |name: &str, shape: &[u64]| {
         inv.tensors
             .get(name)
-            .is_some_and(|t| t.shape == shape && matches!(t.dtype, Dtype::Ggml(0 | 1 | 8 | 30)))
+            .is_some_and(|t| t.shape == shape && encoder_dtype(&t.dtype))
     };
     inv.config["gguf_architecture"] == "qwen3"
         && inv.config["qwen3.embedding_length"] == hidden

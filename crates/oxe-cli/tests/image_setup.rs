@@ -70,6 +70,10 @@ fn gguf(path: &std::path::Path, arch: &str, tensors: Vec<(String, Vec<u64>)>) {
         let elements = shape.iter().product::<u64>();
         let (ty, size) = if shape.len() == 1 {
             (0u32, elements * 4)
+        } else if arch == "qwen3" && name.ends_with("attn_q.weight") {
+            (12, elements / 256 * 144) // Q4_K
+        } else if arch == "qwen3" && name.ends_with("attn_v.weight") {
+            (14, elements / 256 * 210) // Q6_K
         } else {
             (8, elements / 32 * 34)
         };
