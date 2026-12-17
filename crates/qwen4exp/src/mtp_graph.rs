@@ -81,6 +81,9 @@ kernel_decls! {
     ) -> c_int;
     fn fg_mtp_mark_repacked(m: *mut FgModel, name: *const std::ffi::c_char) -> c_int;
     fn fg_mtp_set_vocab(m: *mut FgModel, ids: *const i32, n: c_int) -> c_int;
+    fn fg_mtp_prefix(m: *mut FgModel, ids:*const i32, n:usize) -> c_int;
+    fn fg_mtp_recent_hits(c:*const FgCtx) -> u32;
+    fn fg_mtp_recent(c:*mut FgCtx, ids:*const u32,n:usize) -> c_int;
     fn fg_mtp_set_vocab_raw(
         m: *mut FgModel,
         ids: *const i32,
@@ -170,7 +173,7 @@ impl GraphModel {
 
     /// Load and attach Qwen4-35B-A3B's built-in `blk.40.*` MTP head from `weights` into an owned
     /// anonymous THP arena, repacking eligible 2D dense matrices (`Q4_K`/`Q5_K`/`Q6_K`/`Q8_0`) and
-    /// building a repacked restricted draft vocabulary (`32,768` rows) from `output.weight`.
+    /// building a restricted draft vocabulary from `output.weight`.
     pub fn attach_qwen4_35b_mtp(
         &mut self,
         weights: &gguf::qwen4::Weights,
@@ -353,13 +356,21 @@ impl GraphModel {
         self._mtp_arena = Some(arena);
         self._mtp_names = names;
 
-        // Build a restricted 16,384-token draft output table directly from the shard's output.weight
+        // Borrow a leading row view on Snapdragon, otherwise build the legacy 16K table
         // (BPE merge-order IDs 0.. + EOS / extra special IDs), repacked to Q5_K_8x8 for ~0.3 ms drafts.
         if let Some((out_shard, out_t)) = weights
             .tensors
             .iter()
             .find(|(_, t)| t.name == "output.weight")
         {
+            if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+                let mut specials = vec![weights.eos];
+                specials.extend_from_slice(extra_vocab_ids);
+                // SAFETY: the model owns output.weight. Native code copies the special IDs.
+                if unsafe { fg_mtp_prefix(self.m, specials.as_ptr(), specials.len()) } == 0 {
+                    return Ok(true);
+                }
+            }
             const DRAFT_VOCAB: usize = 16_384;
             let n_vocab = out_t.shape[1] as usize;
             #[cfg_attr(not(target_arch = "aarch64"), allow(unused_variables))]
@@ -475,6 +486,20 @@ impl GraphModel {
 }
 
 impl GraphCtx {
+    /// Number of top-k entries contributed by dynamic rows since mtp_recent.
+    pub fn mtp_recent_hits(&self) -> u32 {
+        // SAFETY: read-only access to the live graph context.
+        unsafe { fg_mtp_recent_hits(self.c) }
+    }
+
+    /// Replace the context-local draft suffix before a native MTP round.
+    pub fn mtp_recent(&mut self, ids: &[u32]) {
+        // SAFETY: the context copies at most 64 IDs synchronously and checks row bounds.
+        unsafe {
+            fg_mtp_recent(self.c, ids.as_ptr(), ids.len().min(64));
+        }
+    }
+
     /// Width of the pre-head residual `h` for this model (`embedding * HC`: 8192 for Qwen4-35B, 10240 for Flash-125B).
     pub fn h_dim(&self) -> usize {
         // SAFETY: valid context.

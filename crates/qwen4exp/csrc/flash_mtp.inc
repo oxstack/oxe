@@ -33,6 +33,8 @@ struct fg_mtp_model {
     ggml_tensor * out_sub = nullptr;
     void * sub_data = nullptr;
     std::vector<int32_t> sub_ids;
+    bool prefix = false;
+    std::vector<int32_t> specials;
 };
 
 struct fg_mtp_slot {
@@ -40,13 +42,18 @@ struct fg_mtp_slot {
     ggml_tensor * h_in = nullptr;
     ggml_tensor * hrow = nullptr;
     ggml_tensor * out = nullptr;
+    ggml_tensor * draft_x = nullptr;
     void reset() {
         dc.reset();
-        h_in = hrow = out = nullptr;
+        h_in = hrow = out = draft_x = nullptr;
     }
 };
 
 struct fg_mtp_ctx {
+    std::vector<int32_t> extra;
+    uint32_t recent_hits = 0;
+    std::vector<uint8_t> activation;
+    std::vector<float> extra_scores;
     ggml_context * sctx = nullptr;
     ggml_backend_buffer_t sbuf = nullptr;
     ggml_gallocr_t galloc = nullptr; // uncached fallback (large prefill catch-up n > 6)
@@ -60,6 +67,8 @@ static void fg_mtp_sub_free(fg_mtp_model * mm) {
     mm->out_sub = nullptr;
     mm->sub_data = nullptr;
     mm->sub_ids.clear();
+    mm->prefix = false;
+    mm->specials.clear();
 }
 
 static void fg_mtp_model_free(fg_model * m) {
@@ -859,6 +868,52 @@ int fg_mtp_mark_repacked(fg_model * m, const char * name) {
     return 0;
 }
 
+// A separate tensor descriptor borrows whole panels of the immutable target
+// weights. No target shape, row filter, or model-wide session data changes.
+static constexpr int MTP_PREFIX = 49152;
+int fg_mtp_prefix(fg_model * m, const int32_t * ids, size_t n) {
+    auto * w = m->output;
+    if (!m->mtp || !w || !w->data || w->ne[1] < MTP_PREFIX || w->ne[1] > INT32_MAX ||
+        w->ne[0] != m->shape.embedding || w->ne[0] > 16384 || w->ne[0] <= 0 ||
+        !ggml_is_contiguous(w) || n > 1024) return -1;
+    if (!fg_is_repacked(w)) {
+        const auto * t = ggml_get_type_traits_cpu(w->type);
+        if (!t || !t->vec_dot || (t->vec_dot_type != GGML_TYPE_F32 &&
+            !ggml_get_type_traits_cpu(t->vec_dot_type)->from_float)) return -1;
+    }
+    if (fg_is_repacked(w) && (!repack_type_ok(w->type) || w->ne[1] % repack_nr_group(w->type))) return -1;
+    auto & H = *m->mtp;
+    fg_mtp_sub_free(&H);
+    H.sub_ctx = ggml_init({4 * ggml_tensor_overhead(), nullptr, true});
+    if (!H.sub_ctx) return -1;
+    H.out_sub = ggml_new_tensor_2d(H.sub_ctx, w->type, w->ne[0], MTP_PREFIX);
+    H.out_sub->data = w->data;
+    H.out_sub->extra = w->extra;
+    ggml_set_name(H.out_sub, "output_sub.weight");
+    H.prefix = true;
+    for (size_t i = 0; i < n; ++i)
+        if (ids[i] >= MTP_PREFIX && ids[i] < w->ne[1] &&
+            std::find(H.specials.begin(), H.specials.end(), ids[i]) == H.specials.end())
+            H.specials.push_back(ids[i]);
+    return 0;
+}
+
+int fg_mtp_recent(fg_ctx * c, const uint32_t * ids, size_t n) {
+    if (!c->mtp || !c->m->mtp || !c->m->mtp->prefix || n > 64) return -1;
+    c->mtp->recent_hits = 0;
+    auto & extra = c->mtp->extra;
+    extra = c->m->mtp->specials;
+    for (size_t i = 0; i < n; ++i)
+        if (ids[i] >= MTP_PREFIX && ids[i] < c->m->output->ne[1] &&
+            std::find(extra.begin(), extra.end(), ids[i]) == extra.end())
+            extra.push_back((int32_t)ids[i]);
+    return 0;
+}
+
+uint32_t fg_mtp_recent_hits(const fg_ctx * c) {
+    return c->mtp ? c->mtp->recent_hits : 0;
+}
+
 int fg_mtp_set_vocab(fg_model * m, const int32_t * ids, int n) {
     if (!m->mtp) m->mtp = new fg_mtp_model();
     fg_mtp_model & H = *m->mtp;
@@ -906,6 +961,7 @@ int fg_mtp_ctx_init(fg_ctx * c) {
     const int64_t il = c->m->shape.layers;
     if (!c->mtp) {
         c->mtp = new fg_mtp_ctx();
+        c->mtp->extra = c->m->mtp->specials;
         ggml_init_params ip = {8 * ggml_tensor_overhead(), nullptr, true};
         c->mtp->sctx = ggml_init(ip);
         const bool compact_idx = fg_compact_idx(*c->m);
@@ -1003,18 +1059,57 @@ int fg_mtp_load_compact(fg_ctx * c, const void * buf, uint32_t pos) {
     return 0;
 }
 
-static void mtp_extract_topk(const float * l, int64_t nv, const std::vector<int32_t> & sub_ids,
+// Quantize the draft activation once per lane. Packed weights require
+// reading one aligned group per ID, but only the requested logit competes.
+static void mtp_extra_scores(fg_ctx * c, const float * x, float * scores) {
+    const auto * w = c->m->output;
+    const int k = (int)w->ne[0];
+    auto & q = c->mtp->activation;
+    const auto & ids = c->mtp->extra;
+    auto row = [&](int id) { return (const uint8_t *)w->data + (size_t)id * w->nb[1]; };
+    if (fg_is_repacked(w)) {
+        const int group = (int)repack_nr_group(w->type);
+        q.resize(repack_act_row_bytes(w->type, k));
+        repack_quant_row(w->type, x, q.data(), k);
+        for (size_t i = 0; i < ids.size(); ++i) {
+            alignas(64) float panel[8];
+            const int offset = ids[i] % group;
+            repack_gemv(w->type, k, panel, row(ids[i] - offset), q.data(), group);
+            scores[i] = panel[offset];
+        }
+    } else {
+        const auto * traits = ggml_get_type_traits_cpu(w->type);
+        const auto type = traits->vec_dot_type;
+        const void * act = x;
+        if (type != GGML_TYPE_F32) {
+            q.resize(ggml_row_size(type, k));
+            ggml_get_type_traits_cpu(type)->from_float(x, q.data(), k);
+            act = q.data();
+        }
+        for (size_t i = 0; i < ids.size(); ++i)
+            traits->vec_dot(k, scores+i, 0, row(ids[i]), 0, act, 0, 1);
+    }
+}
+
+static void mtp_extract_topk(fg_ctx * c, const ggml_tensor * x, int lane, const float * l, int64_t nv, const std::vector<int32_t> & sub_ids,
                              int k_out, int32_t * toks_out, float * probs_out) {
     if (k_out <= 0 || nv <= 0) return;
     const int k = std::min<int>(k_out, (int) std::min<int64_t>(nv, 8));
+    const auto & ids = c->mtp->extra;
+    auto & extra = c->mtp->extra_scores;
+    extra.resize(ids.size());
+    if (!extra.empty()) {
+        GGML_ASSERT(x && x->type == GGML_TYPE_F32 && ggml_is_contiguous(x) &&
+                    ggml_nelements(x) >= (lane + 1) * c->m->output->ne[0]);
+        mtp_extra_scores(c, (const float *)x->data + lane * c->m->output->ne[0], extra.data());
+    }
     int64_t best_idx[8];
     float best_val[8];
     for (int j = 0; j < k; ++j) {
         best_idx[j] = 0;
         best_val[j] = -INFINITY;
     }
-    for (int64_t i = 0; i < nv; ++i) {
-        const float v = l[i];
+    auto consider = [&](int64_t i, float v) {
         if (v > best_val[k - 1]) {
             int pos = k - 1;
             while (pos > 0 && v > best_val[pos - 1]) {
@@ -1025,7 +1120,9 @@ static void mtp_extract_topk(const float * l, int64_t nv, const std::vector<int3
             best_val[pos] = v;
             best_idx[pos] = i;
         }
-    }
+    };
+    for (int64_t i = 0; i < nv; ++i) consider(i, l[i]);
+    for (size_t j = 0; j < extra.size(); ++j) consider(nv + j, extra[j]);
     const float max_v = best_val[0];
     double sum = 0.0;
     int64_t i = 0;
@@ -1040,9 +1137,16 @@ static void mtp_extract_topk(const float * l, int64_t nv, const std::vector<int3
     sum = (double) vaddvq_f32(vaddq_f32(vsum0, vsum1));
 #endif
     for (; i < nv; ++i) sum += std::exp((double) l[i] - (double) max_v);
+    for (float v : extra) sum += std::exp((double)v - max_v);
     const double inv_sum = 1.0 / sum;
     for (int j = 0; j < k; ++j) {
-        if (toks_out) toks_out[j] = sub_ids.empty() ? (int32_t) best_idx[j] : sub_ids[(size_t) best_idx[j]];
+        if (best_idx[j] >= nv) {
+            const size_t i = (size_t)(best_idx[j] - nv);
+            if (i >= c->m->mtp->specials.size()) ++c->mtp->recent_hits;
+            if (toks_out) toks_out[j] = ids[i];
+        } else if (toks_out) {
+            toks_out[j] = sub_ids.empty() ? (int32_t)best_idx[j] : sub_ids[(size_t)best_idx[j]];
+        }
         if (probs_out) probs_out[j] = (float) (std::exp((double) best_val[j] - (double) max_v) * inv_sum);
     }
 }
@@ -1093,7 +1197,7 @@ static int fg_mtp_step_impl(fg_ctx * c, const int32_t * tokens, const float * h,
     fg_mtp_slot * sl = slot_idx >= 0 ? &c->mtp->slots[slot_idx] : nullptr;
 
     auto build_mtp = [&](std::vector<uint8_t> & meta, ggml_context *& ctx0, ggml_cgraph *& gf, G *& gp,
-                         ggml_tensor *& h_in, ggml_tensor *& hrow, ggml_tensor *& out) {
+                         ggml_tensor *& h_in, ggml_tensor *& hrow, ggml_tensor *& out, ggml_tensor *& draft_x) {
         meta.resize(ggml_tensor_overhead() * graph_size * 2 + ggml_graph_overhead_custom(graph_size, false));
         ggml_init_params ip = {meta.size(), meta.data(), true};
         ctx0 = ggml_init(ip);
@@ -1207,6 +1311,10 @@ static int fg_mtp_step_impl(fg_ctx * c, const int32_t * tokens, const float * h,
             ggml_set_output(hrow);
             ggml_build_forward_expand(gf, hrow);
             G::hc_mix head_mix = g.build_hc_mix(ggml_reshape_3d(ctx0, hrow, embd, HC, 1), H.hc_head_norm, H.hc_head_down, H.hc_head_up, nullptr, il);
+            if (H.prefix) {
+                draft_x = head_mix.cur;
+                ggml_set_output(head_mix.cur);
+            }
             out = g.mm(H.out_sub ? H.out_sub : m.output, head_mix.cur);
             g.cb(out, "result_output", -1);
             ggml_set_output(out);
@@ -1228,13 +1336,14 @@ static int fg_mtp_step_impl(fg_ctx * c, const int32_t * tokens, const float * h,
     ggml_tensor * h_in = nullptr;
     ggml_tensor * hrow = nullptr;
     ggml_tensor * out = nullptr;
+    ggml_tensor * draft_x = nullptr;
 
     if (sl) {
         if (!sl->dc.valid || std::memcmp(sl->dc.key, key, sizeof(key)) != 0) {
             sl->reset();
             if (!sl->dc.galloc) sl->dc.galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(c->backend));
             G * built_g = nullptr;
-            build_mtp(sl->dc.meta, sl->dc.ctx0, sl->dc.gf, built_g, sl->h_in, sl->hrow, sl->out);
+            build_mtp(sl->dc.meta, sl->dc.ctx0, sl->dc.gf, built_g, sl->h_in, sl->hrow, sl->out, sl->draft_x);
             sl->dc.g = built_g;
             sl->dc.del = [](void * p) { delete (G *) p; };
             if (!ggml_gallocr_alloc_graph(sl->dc.galloc, sl->dc.gf)) {
@@ -1249,8 +1358,9 @@ static int fg_mtp_step_impl(fg_ctx * c, const int32_t * tokens, const float * h,
         h_in = sl->h_in;
         hrow = sl->hrow;
         out = sl->out;
+        draft_x = sl->draft_x;
     } else {
-        build_mtp(tmp_meta, tmp_ctx0, gf, gp, h_in, hrow, out);
+        build_mtp(tmp_meta, tmp_ctx0, gf, gp, h_in, hrow, out, draft_x);
         if (!ggml_gallocr_alloc_graph(c->mtp->galloc, gf)) {
             delete gp;
             ggml_free(tmp_ctx0);
@@ -1291,7 +1401,7 @@ static int fg_mtp_step_impl(fg_ctx * c, const int32_t * tokens, const float * h,
     if (want) {
         const float * l = (const float *) out->data;
         const int64_t nv = out->ne[0];
-        mtp_extract_topk(l, nv, H.sub_ids, k_out, toks_out, probs_out);
+        mtp_extract_topk(c, draft_x, 0, l, nv, H.sub_ids, k_out, toks_out, probs_out);
         if (h_out) std::memcpy(h_out, hrow->data, sizeof(float) * (size_t) embd * HC);
     }
     if (!sl) {
@@ -1362,7 +1472,7 @@ int fg_mtp_step_batch_topk(fg_ctx * c, const int32_t * tokens, const float * h, 
     fg_mtp_slot * sl = slot_idx >= 0 ? &c->mtp->slots[slot_idx] : nullptr;
 
     auto build_batch = [&](std::vector<uint8_t> & meta, ggml_context *& ctx0, ggml_cgraph *& gf, G *& gp,
-                           ggml_tensor *& h_in, ggml_tensor *& hrow, ggml_tensor *& out) {
+                           ggml_tensor *& h_in, ggml_tensor *& hrow, ggml_tensor *& out, ggml_tensor *& draft_x) {
         meta.resize(ggml_tensor_overhead() * graph_size * 2 + ggml_graph_overhead_custom(graph_size, false));
         ggml_init_params ip = {meta.size(), meta.data(), true};
         ctx0 = ggml_init(ip);
@@ -1431,6 +1541,10 @@ int fg_mtp_step_batch_topk(fg_ctx * c, const int32_t * tokens, const float * h, 
         ggml_set_output(hrow);
         ggml_build_forward_expand(gf, hrow);
         G::hc_mix head_mix = g.build_hc_mix(res_hc, H.hc_head_norm, H.hc_head_down, H.hc_head_up, nullptr, il);
+        if (H.prefix) {
+            draft_x = head_mix.cur;
+            ggml_set_output(head_mix.cur);
+        }
         out = g.mm(H.out_sub ? H.out_sub : m.output, head_mix.cur);
         ggml_set_output(out);
         ggml_build_forward_expand(gf, out);
@@ -1451,13 +1565,14 @@ int fg_mtp_step_batch_topk(fg_ctx * c, const int32_t * tokens, const float * h, 
     ggml_tensor * h_in = nullptr;
     ggml_tensor * hrow = nullptr;
     ggml_tensor * out = nullptr;
+    ggml_tensor * draft_x = nullptr;
 
     if (sl) {
         if (!sl->dc.valid || std::memcmp(sl->dc.key, key, sizeof(key)) != 0) {
             sl->reset();
             if (!sl->dc.galloc) sl->dc.galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(c->backend));
             G * built_g = nullptr;
-            build_batch(sl->dc.meta, sl->dc.ctx0, sl->dc.gf, built_g, sl->h_in, sl->hrow, sl->out);
+            build_batch(sl->dc.meta, sl->dc.ctx0, sl->dc.gf, built_g, sl->h_in, sl->hrow, sl->out, sl->draft_x);
             sl->dc.g = built_g;
             sl->dc.del = [](void * p) { delete (G *) p; };
             if (!ggml_gallocr_alloc_graph(sl->dc.galloc, sl->dc.gf)) {
@@ -1472,8 +1587,9 @@ int fg_mtp_step_batch_topk(fg_ctx * c, const int32_t * tokens, const float * h, 
         h_in = sl->h_in;
         hrow = sl->hrow;
         out = sl->out;
+        draft_x = sl->draft_x;
     } else {
-        build_batch(tmp_meta, tmp_ctx0, gf, gp, h_in, hrow, out);
+        build_batch(tmp_meta, tmp_ctx0, gf, gp, h_in, hrow, out, draft_x);
         if (!ggml_gallocr_alloc_graph(c->mtp->galloc, gf)) {
             delete gp;
             ggml_free(tmp_ctx0);
@@ -1573,7 +1689,7 @@ int fg_mtp_step_batch_topk(fg_ctx * c, const int32_t * tokens, const float * h, 
     const int64_t nv = out->ne[0];
     for (int j = 0; j < n; ++j) {
         const float * l = (const float *) ((const char *) out->data + (size_t) j * out->nb[1]);
-        mtp_extract_topk(l, nv, H.sub_ids, k_out,
+        mtp_extract_topk(c, draft_x, j, l, nv, H.sub_ids, k_out,
                          toks_out ? (toks_out + (size_t) j * (size_t) k_out) : nullptr,
                          probs_out ? (probs_out + (size_t) j * (size_t) k_out) : nullptr);
     }
