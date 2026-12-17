@@ -8116,6 +8116,20 @@ impl<'a> Engine<'a> {
         } else {
             pf.n_units[0].load(Relaxed)
         };
+        // With a streaming target, overlap reads for the routed experts
+        // with the shared projection and the first gate/up units. Each
+        // split expert has exactly one unit starting at column zero.
+        #[cfg(target_os = "linux")]
+        if self.hint_page != 0 {
+            for i in (tid..nu).step_by(pf.nth) {
+                // SAFETY: PH_MOE_UNITS_BUILD published nu initialized units.
+                // The table stays read-only until the gate/up barrier.
+                let (e, c0, _) = unsafe { *pf.units.p(i) };
+                if c0 == 0 {
+                    self.hint_routed_expert(l, e as usize);
+                }
+            }
+        }
         let sd = self.dense(
             pf,
             n,
