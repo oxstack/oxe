@@ -778,7 +778,6 @@ impl GraphModel {
         let mut dense_reads = Vec::new();
         let mut ple_backing: Option<(std::path::PathBuf, u64, u64, usize, u64)> = None;
         let mut cold_mmap_ranges: Vec<(usize, usize)> = Vec::new();
-        let mut ple_range = None;
         let mut repacked_output: Option<(kernels_sys::QType, usize, usize, usize)> = None;
         let mut dense_off = 0usize;
         for (shard, t) in &weights.tensors {
@@ -797,7 +796,7 @@ impl GraphModel {
                         n_rows,
                     ));
                 }
-                ple_range = Some(((mp.ptr as usize) + off as usize, t.bytes() as usize));
+                cold_mmap_ranges.push(((mp.ptr as usize) + off as usize, t.bytes() as usize));
             } else if t.name == "token_embd.weight" {
                 cold_mmap_ranges.push(((mp.ptr as usize) + off as usize, t.bytes() as usize));
             }
@@ -884,14 +883,10 @@ impl GraphModel {
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         if let Ok(available) = sched::available_memory() {
             // SAFETY: the model owns the checked read-only shard mappings
-            // through fg_model_free, which joins any outstanding warmup.
-            if unsafe { fg_model_prepare_metal_ple(model.m, available) } {
-                // Keep the PLE mapping hot. The token embedding still uses
-                // its bounded cache and normal page release policy.
-                ple_range = None;
-            }
+            // through fg_model_free. Clean pages can still be reclaimed
+            // between requests without invalidating the Metal view.
+            unsafe { fg_model_prepare_metal_ple(model.m, available) };
         }
-        cold_mmap_ranges.extend(ple_range);
         model.cold_mmap_ranges = cold_mmap_ranges;
         model.repacked_output = repacked_output;
         #[cfg(target_arch = "aarch64")]
