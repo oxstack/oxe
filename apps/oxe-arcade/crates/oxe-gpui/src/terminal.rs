@@ -8,6 +8,11 @@ fn executable(path: &Path) -> bool {
     path.metadata()
         .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
+pub fn on_path() -> bool {
+    std::env::var_os("PATH").is_some_and(|paths| {
+        std::env::split_paths(&paths).any(|dir| dir.is_absolute() && executable(&dir.join("oxe")))
+    })
+}
 pub fn resolve_sibling_oxe() -> PathBuf {
     std::env::current_exe()
         .ok()

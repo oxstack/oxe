@@ -10,7 +10,7 @@ gpui.workspace = true
 gpui-component.workspace = true
 async-channel = "2"
 base64 = "0.22"
-qrcode = { version = "0.14", default-features = false }
+oxe-control = { path = "../../../../crates/oxe-control" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.9"

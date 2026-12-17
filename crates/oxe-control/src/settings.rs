@@ -1,0 +1,58 @@
+//! Preferences shared by oxe and the native desktop.
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+pub fn config() -> PathBuf {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| std::env::home_dir().unwrap_or_default().join(".config"))
+        .join("oxe/arcade.json")
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub theme: usize,
+    pub terminal: usize,
+    pub endpoint: String,
+    #[serde(skip)]
+    pub dev: bool,
+    pub auto_check: bool,
+    pub login_hint_dismissed: bool,
+}
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            theme: 0,
+            terminal: 0,
+            endpoint: "http://127.0.0.1:8090".into(),
+            dev: false,
+            auto_check: true,
+            login_hint_dismissed: false,
+        }
+    }
+}
+
+impl Settings {
+    /// Remote Arcade connections must never silently redirect local CLI clients.
+    pub fn local_endpoint(&self) -> String {
+        crate::launch::endpoint(&self.endpoint)
+            .map(|addr| format!("http://{addr}"))
+            .unwrap_or_else(|_| Self::default().endpoint)
+    }
+}
+
+#[test]
+fn local_defaults_and_automatic_checks() {
+    let settings = Settings {
+        endpoint: "https://example.invalid".into(),
+        ..Default::default()
+    };
+    assert_eq!(settings.local_endpoint(), "http://127.0.0.1:8090");
+    let settings = Settings::default();
+    assert!(settings.auto_check && !settings.dev);
+    assert_eq!(
+        crate::launch::endpoint(&settings.endpoint).unwrap().port(),
+        8090
+    );
+}

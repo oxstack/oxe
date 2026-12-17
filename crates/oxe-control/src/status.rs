@@ -8,7 +8,8 @@ pub struct HardwareSnapshot {
     pub used_bytes: Option<u64>,
     pub available_bytes: Option<u64>,
     pub available_accelerators: Vec<String>,
-    pub active_backend: Option<String>,
+    #[serde(flatten)]
+    pub engine: EngineTelemetry,
 }
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -29,4 +30,13 @@ pub struct ControlStatus {
     pub warm_kv_tokens: Option<u64>,
     pub active_requests: usize,
     pub queued_requests: usize,
+}
+
+/// Optional fields attested by a single supervised engine process.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct EngineTelemetry {
+    pub active_backend: Option<String>,
+    pub expert_slots_per_layer: Option<u64>,
+    pub experts_per_layer: Option<u64>,
+    pub process_swap_bytes: Option<u64>,
 }

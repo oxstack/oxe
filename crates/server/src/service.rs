@@ -1116,7 +1116,21 @@ pub(crate) async fn handle_for_tenant<E: Engine>(
         serde_json::from_slice(body).map_err(|e| bad(format!("invalid JSON body: {e}")))
     };
     match (method, path) {
-        ("GET", "/health") | ("GET", "/v1/health") => Reply::Json(200, json!({"status": "ok"})),
+        ("GET", "/health") | ("GET", "/v1/health") => {
+            let mut health = json!({"status":"ok"});
+            if let Some(info) = &st.cfg.engine_status {
+                for field in [
+                    "active_backend",
+                    "expert_slots_per_layer",
+                    "experts_per_layer",
+                ] {
+                    if let Some(value) = info.get(field) {
+                        health[field] = value.clone();
+                    }
+                }
+            }
+            Reply::Json(200, health)
+        }
         ("GET", "/v1/models") | ("GET", "/models") => Reply::Json(200, st.models()),
         ("GET", p)
             if p.strip_prefix("/v1/models/")
