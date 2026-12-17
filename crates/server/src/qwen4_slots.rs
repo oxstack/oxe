@@ -1,0 +1,618 @@
+//! Cooperative multi-root execution on one strict CPU graph.
+use super::{error, pages, Result, Slot, PAGE};
+use std::sync::{atomic::AtomicBool, Arc, Weak};
+
+pub type SlotId = Slot;
+pub const DECODE_STEPS_BETWEEN_CHUNKS: usize = 2;
+pub const PREFILL_CHUNK: usize = 64;
+const LIMIT: usize = 4;
+
+// The graph owns the backing slabs for these immutable ranges. A partial
+// indexer pool becomes private when its fourth position is written.
+struct Prefix {
+    resident: Vec<(usize, usize)>,
+    recurrent: Vec<u8>,
+    tokens: Vec<i32>,
+}
+impl Prefix {
+    fn start(&self) -> usize {
+        self.resident.last().map_or(0, |p| p.1)
+    }
+}
+struct Root {
+    id: SlotId,
+    prefix: Arc<Prefix>,
+    recurrent: Vec<u8>,
+    table: Vec<Vec<u8>>,
+    tail: Vec<i32>,
+    committed: usize,
+    steps: usize,
+    logits: Vec<f32>,
+}
+impl Root {
+    fn ready(&self) -> bool {
+        self.committed == self.tail.len()
+    }
+    fn pos(&self) -> usize {
+        self.prefix.tokens.len() + self.committed
+    }
+    fn matches(&self, id: &SlotId) -> bool {
+        Arc::ptr_eq(&self.id.0, &id.0)
+    }
+    // Only the last, partially filled page can change on append.
+    fn save_pages(
+        &mut self,
+        context: usize,
+        row: usize,
+        mut save: impl FnMut(usize, usize, &mut Vec<u8>) -> Result<()>,
+    ) -> Result<()> {
+        let start = self.prefix.start();
+        let complete = self.table.last().map_or(0, |last| {
+            self.table.len() - usize::from(last.len() / row < PAGE)
+        });
+        for (i, (a, b)) in pages(start + complete * PAGE, self.pos()).enumerate() {
+            let idx = complete + i;
+            if idx == self.table.len() {
+                self.table
+                    .push(Vec::with_capacity((context - a).min(PAGE) * row));
+            }
+            let page = &mut self.table[idx];
+            page.clear();
+            save(a, b, page)?;
+            if page.len() != (b - a) * row {
+                return Err(error("Qwen4 KV page size mismatch"));
+            }
+        }
+        Ok(())
+    }
+}
+trait Graph {
+    fn save(&mut self, r: &mut Root) -> Result<()>;
+    fn load(&mut self, r: &Root) -> Result<()>;
+    fn run(&mut self, tokens: &[i32], logits: &mut [f32]) -> Result<()>;
+}
+struct Coordinator<G> {
+    graph: G,
+    prefix: Arc<Prefix>,
+    roots: Vec<Root>,
+    current: Weak<AtomicBool>,
+    context: usize,
+    vocab: usize,
+    limit: usize,
+    poisoned: bool,
+}
+impl<G: Graph> Coordinator<G> {
+    fn reap(&mut self) {
+        self.roots
+            .retain(|r| r.id.live() && Arc::strong_count(&r.id.0) > 1);
+    }
+    fn join(&mut self, suffix: &[u32]) -> Result<SlotId> {
+        self.reap();
+        let room = self.context - self.prefix.tokens.len();
+        if self.poisoned
+            || self.roots.len() >= self.limit
+            || suffix.len() > room
+            || (self.prefix.tokens.is_empty() && suffix.is_empty())
+            || suffix.iter().any(|&t| t as usize >= self.vocab)
+        {
+            return Err(error("invalid prompt or unavailable Qwen4 slot"));
+        }
+        let id = Slot(Arc::new(AtomicBool::new(false)));
+        let mut tail = Vec::with_capacity(room);
+        tail.extend(suffix.iter().map(|&t| t as i32));
+        self.roots.push(Root {
+            id: id.clone(),
+            prefix: self.prefix.clone(),
+            recurrent: Vec::new(),
+            table: Vec::with_capacity((self.context - self.prefix.start()).div_ceil(PAGE)),
+            tail,
+            committed: 0,
+            steps: 0,
+            logits: vec![0.; self.vocab],
+        });
+        Ok(id)
+    }
+
+    // Save only on a root change. A lone decoder stays resident.
+    fn dispatch(&mut self, i: usize, t: Option<u32>) -> Result<()> {
+        self.poisoned = true;
+        if self.current.as_ptr() != Arc::as_ptr(&self.roots[i].id.0) {
+            if let Some(prev) = self
+                .roots
+                .iter_mut()
+                .find(|r| r.id.live() && self.current.as_ptr() == Arc::as_ptr(&r.id.0))
+            {
+                self.graph.save(prev)?;
+            }
+            self.graph.load(&self.roots[i])?;
+            self.current = Arc::downgrade(&self.roots[i].id.0);
+        }
+        let r = &mut self.roots[i];
+        if let Some(t) = t {
+            r.tail.push(t as i32);
+        }
+        let end = (r.committed + PREFILL_CHUNK).min(r.tail.len());
+        self.graph.run(&r.tail[r.committed..end], &mut r.logits)?;
+        if r.id.live() {
+            r.committed = end;
+        }
+        self.poisoned = false;
+        Ok(())
+    }
+
+    fn tick(&mut self, inputs: &[(SlotId, u32)]) -> Result<Option<SlotId>> {
+        if self.poisoned || inputs.len() > self.limit {
+            return Err(error("invalid Qwen4 round"));
+        }
+        self.reap();
+        let mut plan = [None; LIMIT];
+        for (id, t) in inputs {
+            if !id.live() {
+                continue;
+            }
+            let i = self
+                .roots
+                .iter()
+                .position(|r| r.matches(id))
+                .ok_or_else(|| error("foreign slot"))?;
+            let r = &self.roots[i];
+            if !r.ready()
+                || r.pos() >= self.context
+                || *t as usize >= self.vocab
+                || plan[i].replace(*t).is_some()
+            {
+                return Err(error("invalid decode input"));
+            }
+        }
+        // Start with the resident decoder to avoid a round-boundary
+        // snapshot. Idle roots retain their own cursor and decode credit.
+        let first = self
+            .roots
+            .iter()
+            .position(|r| self.current.as_ptr() == Arc::as_ptr(&r.id.0))
+            .unwrap_or(0);
+        for i in (first..self.roots.len()).chain(0..first) {
+            if let Some(token) = plan[i] {
+                if self.roots[i].id.live() {
+                    self.dispatch(i, Some(token))?;
+                    let r = &mut self.roots[i];
+                    r.steps = (r.steps + 1).min(DECODE_STEPS_BETWEEN_CHUNKS);
+                }
+            }
+        }
+        if self
+            .roots
+            .iter()
+            .any(|r| r.id.live() && r.ready() && r.steps < DECODE_STEPS_BETWEEN_CHUNKS)
+        {
+            return Ok(None);
+        }
+        if let Some(i) = self.roots.iter().position(|r| !r.ready() && r.id.live()) {
+            self.dispatch(i, None)?;
+            for r in &mut self.roots {
+                r.steps = 0;
+            }
+            let id = &self.roots[i].id;
+            return Ok(id.live().then(|| id.clone()));
+        }
+        Ok(None)
+    }
+}
+
+// Reserve even untouched graph KV, one prefix checkpoint and history scratch.
+// Private pages include the incomplete four-position indexer pool.
+fn charge(
+    context: usize,
+    base: usize,
+    row: usize,
+    rec: usize,
+    vocab: usize,
+    slots: usize,
+) -> Option<usize> {
+    let start = base / 4 * 4;
+    let private = context.checked_sub(start)?;
+    let table = private
+        .div_ceil(PAGE)
+        .checked_mul(std::mem::size_of::<Vec<u8>>() + 64)?;
+    let lane = rec
+        .checked_add(private.checked_mul(row)?)?
+        .checked_add(table)?
+        .checked_add(private.checked_add(vocab)?.checked_mul(4)?)?
+        .checked_add(4096)?;
+    context
+        .checked_mul(row)?
+        .checked_add(rec)?
+        .checked_add(
+            context
+                .checked_add(base)?
+                .checked_add(vocab)?
+                .checked_mul(4)?,
+        )?
+        .checked_add(start.div_ceil(PAGE).checked_mul(32)?)?
+        .checked_add(lane.checked_mul(slots)?)?
+        .checked_add(4096)
+}
+
+#[cfg(feature = "flash")]
+mod native {
+    use super::super::{Engine, FastMode, Qwen4Engine};
+    use super::*;
+    use crate::{cow_pool, engine::EngineError};
+
+    struct Cpu {
+        engine: Qwen4Engine,
+        history: Vec<i32>,
+    }
+
+    impl Graph for Cpu {
+        fn save(&mut self, r: &mut Root) -> Result<()> {
+            let ctx = &self.engine.ctx;
+            if ctx.save_recurrent_into(&mut r.recurrent) != r.pos() {
+                return Err(error("Qwen4 cursor mismatch"));
+            }
+            r.save_pages(self.engine.context, ctx.kv_row_bytes(), |a, b, page| {
+                ctx.kv_rows_save(a, b, page)
+                    .map_err(|e| EngineError(e.to_string()))
+            })
+        }
+        fn load(&mut self, r: &Root) -> Result<()> {
+            let ctx = &mut self.engine.ctx;
+            self.history.truncate(r.prefix.tokens.len());
+            self.history.extend_from_slice(&r.tail[..r.committed]);
+            if r.committed != 0 && r.table.len() != (r.pos() - r.prefix.start()).div_ceil(PAGE) {
+                return Err(error("incomplete Qwen4 page table"));
+            }
+            for ((a, b), page) in pages(r.prefix.start(), r.pos()).zip(&r.table) {
+                ctx.kv_rows_load(a, b, &mut page.as_slice())
+                    .map_err(|e| EngineError(e.to_string()))?;
+            }
+            let rec = if r.committed == 0 {
+                &r.prefix.recurrent
+            } else {
+                &r.recurrent
+            };
+            ctx.restore_segmented_snapshot(&self.history, rec)
+                .map_err(EngineError)
+        }
+        fn run(&mut self, tokens: &[i32], logits: &mut [f32]) -> Result<()> {
+            let e = &mut self.engine;
+            let _pause = e._experts.as_ref().map(|x| x.pause_prewarm());
+            let threads = if tokens.len() == 1 {
+                e.threads
+            } else {
+                e.threads_batch
+            };
+            e.ctx
+                .decode(tokens, threads, logits, None)
+                .map_err(EngineError)
+        }
+    }
+
+    /// One trusted prefix and up to four independently advancing CPU roots.
+    pub struct Qwen4MultiRoot(Coordinator<Cpu>);
+    impl Qwen4MultiRoot {
+        /// Caller headroom must exclude weights, graph workspace and external samplers.
+        pub fn new(
+            mut engine: Qwen4Engine,
+            prompt: &[u32],
+            slots: usize,
+            headroom: usize,
+        ) -> Result<Self> {
+            let context = engine.context;
+            let vocab = engine.n_vocab();
+            let row = engine.ctx.kv_row_bytes();
+            if !(2..=LIMIT).contains(&slots)
+                || prompt.len() >= context
+                || row == 0
+                || prompt.iter().any(|&t| t as usize >= vocab)
+                || engine.ctx.is_kv_paged()
+                || engine.sleeping
+                || engine.mtp.is_some()
+                || engine.dflash2.is_some()
+                || engine.npu_active()
+                || engine._gpu.is_some()
+                || !cfg!(all(target_os = "linux", target_arch = "aarch64"))
+            {
+                return Err(error(
+                    "multi-root requires a plain resident Linux ARM CPU graph",
+                ));
+            }
+            let bytes = charge(
+                context,
+                prompt.len(),
+                row,
+                engine.ctx.recurrent_bytes(),
+                vocab,
+                slots,
+            )
+            .ok_or_else(|| error("Qwen4 slot budget overflow"))?;
+            cow_pool::require(
+                cow_pool::headroom().map(|n| n.min(headroom)),
+                &[cow_pool::reserve(context), bytes],
+            )
+            .map_err(EngineError)?;
+            engine.set_cancel(None);
+            engine.set_decode_mode(FastMode::Strict);
+            engine.reset();
+            if !prompt.is_empty() {
+                engine.prefill(prompt)?;
+            }
+            let (_, recurrent) = engine.ctx.save_recurrent();
+            let mut history = Vec::with_capacity(context);
+            history.extend(prompt.iter().map(|&t| t as i32));
+            let prefix = Arc::new(Prefix {
+                resident: pages(0, prompt.len() / 4 * 4).collect(),
+                tokens: history.clone(),
+                recurrent,
+            });
+            Ok(Self(Coordinator {
+                graph: Cpu { engine, history },
+                prefix,
+                roots: Vec::with_capacity(slots),
+                current: Default::default(),
+                context,
+                vocab,
+                limit: slots,
+
+                poisoned: false,
+            }))
+        }
+        pub fn join(&mut self, suffix: &[u32]) -> Result<SlotId> {
+            self.0.join(suffix)
+        }
+        /// Omitted ready lanes stay idle and hold up prefill until they have
+        /// decoded twice or retired. Returns the lane receiving
+        /// one chunk, if any. Read newly committed rows with logits.
+        pub fn tick(&mut self, inputs: &[(SlotId, u32)]) -> Result<Option<SlotId>> {
+            self.0.tick(inputs)
+        }
+        /// Absolute committed position, including the shared prompt.
+        pub fn position(&self, id: &SlotId) -> Option<usize> {
+            if self.0.poisoned || !id.live() {
+                return None;
+            }
+            self.0.roots.iter().find(|r| r.matches(id)).map(Root::pos)
+        }
+
+        /// No row is visible while the suffix is incomplete or after cancellation.
+        pub fn logits(&self, id: &SlotId) -> Option<&[f32]> {
+            let r = self.0.roots.iter().find(|r| r.matches(id))?;
+            if self.0.poisoned || !id.live() || !r.ready() {
+                return None;
+            }
+            Some(if r.committed == 0 {
+                &self.0.graph.engine.logits
+            } else {
+                &r.logits
+            })
+        }
+        pub fn greedy(&self, id: &SlotId, reserved: &[u32]) -> Option<u32> {
+            crate::sampling::argmax_excluding(self.logits(id)?, reserved)
+        }
+    }
+}
+#[cfg(feature = "flash")]
+pub use native::Qwen4MultiRoot;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{cow_pool, sampling::argmax_excluding};
+
+    #[derive(Default)]
+    struct Fixture {
+        state: u8,
+        kv: Vec<u8>,
+        calls: Vec<usize>,
+        saves: usize,
+    }
+    fn transition(state: u8, t: i32) -> u8 {
+        state.wrapping_mul(31).wrapping_add(t as u8)
+    }
+    impl Graph for Fixture {
+        fn save(&mut self, r: &mut Root) -> Result<()> {
+            self.saves += 1;
+            r.recurrent = vec![self.state];
+            assert_eq!(r.pos(), self.kv.len());
+            r.save_pages(512, 1, |a, b, page| {
+                assert!(a >= 128);
+                page.extend_from_slice(&self.kv[a..b]);
+                Ok(())
+            })
+        }
+        fn load(&mut self, r: &Root) -> Result<()> {
+            self.state = r
+                .recurrent
+                .first()
+                .copied()
+                .unwrap_or(r.prefix.recurrent[0]);
+            self.kv.resize(r.prefix.tokens.len(), 17);
+            if r.committed > 0 {
+                self.kv.truncate(r.prefix.start());
+                self.kv.extend(r.table.iter().flatten().copied());
+                assert_eq!(self.kv.len(), r.pos());
+                let mut expected = 17;
+                for (i, &t) in r.tail[..r.committed].iter().enumerate() {
+                    expected = transition(expected, t);
+                    assert_eq!(self.kv[r.prefix.tokens.len() + i], expected);
+                }
+                assert_eq!(expected, self.state);
+            }
+            Ok(())
+        }
+        fn run(&mut self, tokens: &[i32], logits: &mut [f32]) -> Result<()> {
+            self.calls.push(tokens.len());
+            for &t in tokens {
+                self.state = transition(self.state, t);
+                self.kv.push(self.state);
+            }
+            logits[0] = self.state as f32;
+            Ok(())
+        }
+    }
+    fn batch() -> Coordinator<Fixture> {
+        Coordinator {
+            graph: Fixture::default(),
+            prefix: Arc::new(Prefix {
+                resident: pages(0, 128).collect(),
+                tokens: vec![1; 131],
+                recurrent: vec![17],
+            }),
+            roots: Vec::new(),
+            current: Weak::new(),
+            context: 512,
+            vocab: 256,
+            limit: LIMIT,
+            poisoned: false,
+        }
+    }
+
+    #[test]
+    fn divergent_roots_commit_once_across_page_boundaries() {
+        for width in 2..=4 {
+            let mut c = batch();
+            let mut inputs: Vec<_> = (0..width)
+                .map(|i| (c.join(&[]).unwrap(), i as u32 + 1))
+                .collect();
+            let mut states = [17; 4];
+            for round in 0..140 {
+                if round == 33 {
+                    inputs[0].0.cancel();
+                    inputs.remove(0);
+                    inputs.push((c.join(&[]).unwrap(), 9));
+                    states[..width].rotate_left(1);
+                    states[width - 1] = 17;
+                }
+                c.tick(&inputs).unwrap();
+                for (i, (_, t)) in inputs.iter().enumerate() {
+                    states[i] = transition(states[i], *t as i32);
+                    assert_eq!(c.roots[i].logits[0], states[i] as f32);
+                }
+            }
+            assert_eq!(c.graph.calls, vec![1; 140 * width]);
+            assert_eq!(c.roots[0].committed, 140);
+            assert_eq!(c.roots[width - 1].committed, 107);
+        }
+    }
+
+    #[test]
+    fn decode_priority_and_no_credit_for_invalid_rounds() {
+        let mut c = batch();
+        let a = c.join(&[]).unwrap();
+        let b = c.join(&[3; 129]).unwrap();
+        let d = c.join(&[4; 70]).unwrap();
+        assert!(c.tick(&[]).unwrap().is_none());
+        assert!(c.tick(&[(a.clone(), 1), (a.clone(), 1)]).is_err());
+        assert!(c.graph.calls.is_empty());
+        for i in 1..=6 {
+            let chunk = c.tick(&[(a.clone(), 1)]).unwrap();
+            assert_eq!(chunk.is_some(), i % 2 == 0);
+        }
+        assert_eq!(c.graph.calls, [1, 1, 64, 1, 1, 64, 1, 1, 1]);
+        assert!(c.tick(&[(a.clone(), 1)]).unwrap().is_none());
+        assert_eq!(c.roots[1].committed, 129);
+        for _ in 0..2 {
+            c.tick(&[(a.clone(), 1), (b.clone(), 2)]).unwrap();
+        }
+        assert_eq!(&c.graph.calls[10..], &[1, 1, 1, 1, 64]);
+        assert!(c.roots[2].matches(&d));
+        assert_eq!(c.roots[2].committed, 64);
+    }
+
+    #[test]
+    fn prefix_release_and_lone_decoder_stays_resident() {
+        let mut c = batch();
+        let weak = Arc::downgrade(&c.prefix);
+        let a = c.join(&[]).unwrap();
+        let b = c.join(&[]).unwrap();
+        assert_eq!(weak.strong_count(), 3);
+        assert_eq!(c.prefix.start(), 128);
+        drop(b);
+        for _ in 0..32 {
+            c.tick(&[(a.clone(), 5)]).unwrap();
+        }
+        assert_eq!(c.graph.saves, 0);
+        assert_eq!(weak.strong_count(), 2);
+        a.cancel();
+        c.tick(&[]).unwrap();
+        assert_eq!(weak.strong_count(), 1);
+        drop(c);
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn refuses_short_or_unknown_ram_before_dispatch() {
+        let bytes = charge(16384, 8192, 8960, 63 << 20, 250000, 4).unwrap();
+        let reserve = cow_pool::reserve(16384);
+        let check = |free| cow_pool::require(free, &[reserve, bytes]);
+        assert!(check(None).is_err());
+        assert!(check(Some(bytes + reserve - 1)).is_err());
+        assert!(check(Some(bytes + reserve)).is_ok());
+        assert!(charge(16384, 0, usize::MAX, 1, 1, 4).is_none());
+        assert!(charge(16384, 0, 8960, 63 << 20, 250000, 4).unwrap() > bytes + 210 * 1024 * 1024);
+    }
+
+    #[test]
+    fn reserved_winners_are_never_selected() {
+        let scores = [f32::NAN, 5., 4., 4., f32::INFINITY];
+        assert_eq!(argmax_excluding(&scores, &[4, 1, 4]), Some(2));
+        assert_eq!(argmax_excluding(&scores, &[1, 2, 3, 4]), None);
+        assert_eq!(argmax_excluding(&scores, &[]), Some(4));
+        assert_eq!(argmax_excluding(&[f32::NEG_INFINITY], &[]), None);
+    }
+}
+
+#[cfg(feature = "flash")]
+#[test]
+#[ignore = "Linux ARM, OXE_MODEL_QWEN4, plain strict CPU graph"]
+fn live_independent_roots_match_isolated_logits() {
+    use super::super::{Engine, FastMode, Qwen4Engine};
+    let path = std::env::var("OXE_MODEL_QWEN4").unwrap();
+    let open = || Qwen4Engine::open(std::path::Path::new(&path), 2048, 8, 8).unwrap();
+    let prompt: Vec<_> = (1..=515).collect();
+    let digest = |row: &[f32]| {
+        assert!(row.iter().all(|v| v.is_finite()));
+        crate::prefix_store::sha256_hex(
+            &row.iter()
+                .flat_map(|v| v.to_bits().to_le_bytes())
+                .collect::<Vec<_>>(),
+        )
+    };
+    let mut engine = open();
+    let mut reference = Vec::new();
+    for i in 0..4 {
+        engine.reset();
+        engine.set_decode_mode(FastMode::Strict);
+        engine.prefill(&prompt).unwrap();
+        let suffix = vec![100 + i; 65 * i as usize];
+        for chunk in suffix.chunks(PREFILL_CHUNK) {
+            engine.prefill(chunk).unwrap();
+        }
+        reference.push(
+            (0..90)
+                .map(|_| digest(engine.decode(10 + i).unwrap()))
+                .collect::<Vec<_>>(),
+        );
+    }
+    drop(engine);
+    let mut batch = Qwen4MultiRoot::new(open(), &prompt, 4, 2 << 30).unwrap();
+    let ids: Vec<_> = (0..4)
+        .map(|i| batch.join(&vec![100 + i; 65 * i as usize]).unwrap())
+        .collect();
+    let mut cursors = [0; 4];
+    for _ in 0..90 {
+        let inputs: Vec<_> = ids
+            .iter()
+            .enumerate()
+            .filter(|(_, id)| batch.logits(id).is_some())
+            .map(|(i, id)| (id.clone(), 10 + i as u32))
+            .collect();
+        batch.tick(&inputs).unwrap();
+        for (id, t) in inputs {
+            let i = (t - 10) as usize;
+            assert_eq!(digest(batch.logits(&id).unwrap()), reference[i][cursors[i]]);
+            cursors[i] += 1;
+        }
+    }
+    assert!(cursors.iter().all(|&n| n > 64));
+}

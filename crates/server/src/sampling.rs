@@ -86,6 +86,23 @@ pub fn argmax(logits: &[f32]) -> u32 {
     best as u32
 }
 
+/// Greedy selection with sparse reserved IDs. Test membership only for
+/// potential winners. Ties keep the first token. No legal score yields None.
+pub fn argmax_excluding(logits: &[f32], reserved: &[u32]) -> Option<u32> {
+    let mut score = f32::NEG_INFINITY;
+    let mut best = None;
+    for (i, &v) in logits.iter().enumerate() {
+        if v > score {
+            let id = u32::try_from(i).ok()?;
+            if !reserved.contains(&id) {
+                score = v;
+                best = Some(id);
+            }
+        }
+    }
+    best
+}
+
 /// Softmax over all logits, top `n` (id, p) by probability (llama-server `get_token_probabilities`).
 pub fn top_probs(logits: &[f32], n: usize) -> Vec<(u32, f32)> {
     let max = logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
