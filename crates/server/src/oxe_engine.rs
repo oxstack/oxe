@@ -2816,6 +2816,7 @@ impl Engine for OxeEngine {
         self.eng.pos()
     }
     fn release_accelerators(&mut self) {
+        self.eng.release_cert_index();
         #[cfg(feature = "npu-prefill")]
         if let Some(s) = self.eng.npu_prefill_stats() {
             self.cow_pool.clear();

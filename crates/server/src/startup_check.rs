@@ -303,6 +303,7 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_COW_PREFIX_POOL_MB", Kind::Uint(0, u64::MAX)),
     // v0.5.0 Qwen4 / MiniCPM5 / NPU / Vulkan / Speculative / Memory switches
     ("OXE_API_KEY", Kind::Any),
+    ("OXE_ATTN_CERT_ZERO", Kind::Bool01),
     ("OXE_ATTN_FUSED_1LANE_MIN_KV", Kind::Any),
     ("OXE_ATTN_FUSED_MIN_KV", Kind::Any),
     ("OXE_ATTN_OUT", Kind::Word(&["legacy", "pb"])),

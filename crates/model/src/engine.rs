@@ -3555,6 +3555,18 @@ impl<'a> Engine<'a> {
         self.attn_min_kv
     }
 
+    /// Release the optional certification index and report its counters before
+    /// server shutdown, which exits without running engine destructors.
+    pub fn release_cert_index(&mut self) {
+        if self.cert_zero {
+            self.quest_synced_pos.store(0, Release);
+            *self
+                .quest_index
+                .get_mut()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+
     /// Whether decode / prefill use the tiled attention.
     /// Turns the OXE_ATTN_STATS counters on (zeroed) or off (A/B and tests; the environment
     /// variable selects them at construction). Counting never changes a result.

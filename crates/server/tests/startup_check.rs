@@ -82,6 +82,7 @@ fn check_args_clean_env_prints_effective_config() {
         "ca-clean",
         &[
             ("OXE_PF_TILES", "13"),
+            ("OXE_ATTN_CERT_ZERO", "1"),
             ("OXE_VL", "15"),
             ("OXE_KV_VPAD", "32"),
             ("OXE_SPEC_TREE", "on"),
@@ -100,6 +101,7 @@ fn check_args_clean_env_prints_effective_config() {
     let j: serde_json::Value = serde_json::from_str(&t).unwrap();
     assert_eq!(j["ok"], true);
     assert_eq!(j["env"]["OXE_PF_TILES"]["effective"], 13);
+    assert_eq!(j["env"]["OXE_ATTN_CERT_ZERO"]["effective"], true);
     assert_eq!(j["env"]["OXE_VL"]["effective"], 15);
     assert_eq!(j["env"]["OXE_SPEC_TREE"]["effective"], "on");
     assert_eq!(j["flags_not_in_usage"].as_array().unwrap().len(), 0, "{t}");
@@ -141,6 +143,7 @@ fn malformed_env_is_refused_at_start_and_by_check_args() {
         ("OXE_KV_TYPE", "kv", "one of"),
         ("OXE_SPEC_TREE", "yes", "one of"),
         ("OXE_DEC_ATTN_PAD", "O", "0 or 1"),
+        ("OXE_ATTN_CERT_ZERO", "yes", "0 or 1"),
         ("OXE_KV_VPAD", "5000", "outside"),
         ("OXE_STREAM_STALL_SECS", "-1", "positive"),
     ];
