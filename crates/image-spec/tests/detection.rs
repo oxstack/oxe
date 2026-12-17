@@ -116,3 +116,18 @@ fn production_shapes_match_runtime_contracts() {
         [9216, 3072]
     );
 }
+
+#[test]
+fn missing_guidance_in_a_partial_inventory_is_inconclusive() {
+    let mut inv = synthetic(Variant::Dev).unwrap();
+    inv.tensors
+        .retain(|name, _| name == "vector_in.in_layer.weight");
+    assert_eq!(detect(&inv).unwrap().variant, Some(Variant::Dev));
+    inv.config = json!({});
+    assert_eq!(detect(&inv).unwrap().variant, None);
+    inv.model_index = json!({"_class_name":"FluxKontextPipeline"});
+    assert_eq!(detect(&inv).unwrap().variant, Some(Variant::Kontext));
+    inv.model_index = json!({});
+    inv.config = json!({"guidance_embeds":false});
+    assert_eq!(detect(&inv).unwrap().variant, Some(Variant::Schnell));
+}
