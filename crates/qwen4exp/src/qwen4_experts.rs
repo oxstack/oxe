@@ -1000,9 +1000,28 @@ impl Drop for MetalExpertView {
         }
         let view = *self.0.get_mut();
         if !view.is_null() {
-            // SAFETY: fg_metal_grouped transfers one retained buffer into
-            // this initially null slot. No submission outlives its callback.
+            // SAFETY: grouped dispatch and prewarm each transfer one retained
+            // buffer per slot. The pool drops before its CPU arena.
             unsafe { fg_metal_expert_release(view) };
+        }
+    }
+}
+
+// Owned by layer zero until idle eviction or teardown. The expert arena
+// outlives every pool. No command is submitted by the background worker.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[derive(Default)]
+struct MetalResidency(*mut c_void);
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+impl Drop for MetalResidency {
+    fn drop(&mut self) {
+        unsafe extern "C" {
+            fn fg_metal_end_residency(set: *mut c_void);
+        }
+        if !self.0.is_null() {
+            // SAFETY: balance the single retain and residency request from prewarm.
+            unsafe { fg_metal_end_residency(self.0) };
         }
     }
 }
@@ -1010,6 +1029,9 @@ impl Drop for MetalExpertView {
 struct LayerPool {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     metal_view: MetalExpertView,
+    // Layer zero owns the immutable set spanning all resident layers.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    metal_set: MetalResidency,
     slot: usize,
     n: usize,
     hot_n: usize,  // [0..hot_n) = zero-copy rpcmem tier (0 when disabled)
@@ -1117,6 +1139,8 @@ impl LayerPool {
             cpu_base,
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             metal_view: MetalExpertView::default(),
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            metal_set: MetalResidency::default(),
             map: vec![-1; EXPERTS],
             owner: vec![-1; n],
             stamp: vec![0; n],
@@ -1343,6 +1367,7 @@ impl LayerPool {
     fn release_cpu_pages(&mut self) {
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         {
+            self.metal_set = MetalResidency::default();
             self.metal_view = MetalExpertView::default();
         }
         for st in &self.state {
@@ -4110,6 +4135,41 @@ impl Qwen4Experts {
 
         let all_complete = pools.iter_mut().all(|p| p.is_warm_complete());
         if all_complete {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            if pools.len() == LAYERS
+                && pools.iter().all(|p| {
+                    p.all_warm
+                        && p.n == EXPERTS
+                        && p.hot_n == 0
+                        && (p.slot == (2 * LUT4_BLOCK_BYTES + 176) * 4096
+                            || p.slot == (2 * 144 + 176) * 4096)
+                })
+                && pools[0].metal_set.0.is_null()
+                && metal_step_enabled()
+            {
+                unsafe extern "C" {
+                    fn fg_metal_prewarm_experts(
+                        bases: *const *mut u8,
+                        slots: *const usize,
+                        views: *mut *mut c_void,
+                    ) -> *mut c_void;
+                }
+                let bases: [*mut u8; LAYERS] = std::array::from_fn(|i| pools[i].cpu_base);
+                let slots: [usize; LAYERS] = std::array::from_fn(|i| pools[i].slot);
+                let mut views = [std::ptr::null_mut(); LAYERS];
+                // SAFETY: the lock excludes all pool users. Each validated CPU
+                // arena contains 256 slots and outlives its retained no-copy view.
+                // The synchronous call publishes all 40 views or none.
+                let set = unsafe {
+                    fg_metal_prewarm_experts(bases.as_ptr(), slots.as_ptr(), views.as_mut_ptr())
+                };
+                if !set.is_null() {
+                    for (pool, view) in pools.iter_mut().zip(views) {
+                        pool.metal_view = MetalExpertView(UnsafeCell::new(view));
+                    }
+                    pools[0].metal_set = MetalResidency(set);
+                }
+            }
             self.prewarm
                 .resident_ready
                 .store(self.is_fully_resident(), Release);
@@ -9993,6 +10053,15 @@ pub fn metal_qwen_enabled() -> bool {
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub fn metal_step_enabled() -> bool {
+    unsafe extern "C" {
+        fn fg_metal_step_enabled() -> bool;
+    }
+    // SAFETY: a process-wide capability query with no borrowed buffers.
+    unsafe { fg_metal_step_enabled() }
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub fn metal_window_enabled() -> bool {
     // All workers must take the same barriers, including after a failed dispatch.
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -10050,7 +10119,7 @@ unsafe fn metal_grouped(engine: &Qwen4Experts, c: &FgExpertCall, publish: bool) 
     // between the two worker barriers, and the native call is synchronous.
     unsafe {
         fg_metal_grouped(
-            if metal_window_enabled() {
+            if metal_window_enabled() || !(*pool.metal_view.0.get()).is_null() {
                 pool.metal_view.0.get()
             } else {
                 std::ptr::null_mut()
@@ -10078,6 +10147,8 @@ struct ExpertView {
     gate: u32,
     offsets: [u32; 256],
     window_preview: u32,
+    buffer: *mut c_void,
+    residency: *mut c_void,
 }
 
 unsafe extern "C" fn expert_cb(call: *const FgExpertCall, ud: *mut c_void) {
@@ -10124,6 +10195,8 @@ unsafe extern "C" fn expert_cb(call: *const FgExpertCall, ud: *mut c_void) {
                 gate: gate as u32,
                 offsets: std::array::from_fn(|i| pool.map[i] as u32 * g.slot as u32),
                 window_preview: u32::from(metal_window_enabled()),
+                buffer: *pool.metal_view.0.get(),
+                residency: pool.metal_set.0,
             });
             return;
         }

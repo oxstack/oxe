@@ -147,6 +147,7 @@ fn names_read() -> BTreeMap<String, Vec<String>> {
     // Native readers without a Rust wrapper.
     for graph in [
         "qwen4exp/csrc/flash_graph.cpp",
+        "qwen4exp/csrc/chain.inc",
         "qwen4exp/csrc/step_encoder.inc",
         "../npu/oxn/host/oxn_host.c",
     ] {
