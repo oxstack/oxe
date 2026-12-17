@@ -32,8 +32,26 @@ if [[ $mode != --image-only ]]; then
     cp "$1" "$bin/oxe"
     cp "$2" "$bin/oxe-server"
     engine=$(cd "$(dirname "$1")/../.." && pwd)
-    cp "$engine/LICENSE" "$engine/NOTICE" "$engine/THIRD_PARTY_NOTICES" "$app/Contents/Resources/"
-    cp -R "$engine/licenses" "$app/Contents/Resources/"
+    if [[ -d "$engine/licenses" ]]; then
+        cp "$engine/LICENSE" "$engine/NOTICE" "$engine/THIRD_PARTY_NOTICES" "$app/Contents/Resources/"
+        cp -R "$engine/licenses" "$app/Contents/Resources/"
+    else
+        repo=$(cd "$root/../.." && pwd)
+        cp "$repo/LICENSE" "$repo/NOTICE" "$repo/THIRD_PARTY_NOTICES" "$app/Contents/Resources/"
+        mkdir -p "$app/Contents/Resources/licenses"
+        cp "$repo/vendor/ggml-subset/LICENSE" "$app/Contents/Resources/licenses/ggml-subset-LICENSE"
+        if [[ -n ${OXF_GGML_PROD:-} ]]; then
+            "$repo/tools/ci/flash_licenses.sh" package "$OXF_GGML_PROD" "$app/Contents/Resources"
+        fi
+        libomp_lic=$(find -H /opt/homebrew/opt/libomp -maxdepth 3 \( -iname 'LICENSE*' -o -iname 'COPYING*' \) -type f 2>/dev/null | head -n1 || true)
+        if [[ -n $libomp_lic ]]; then
+            cp "$libomp_lic" "$app/Contents/Resources/licenses/libomp-LICENSE"
+        fi
+        (cd "$repo" && tools/ci/crate_licenses.sh oxe-cli "$app/Contents/Resources/licenses/crates/oxe-cli")
+        server_features=()
+        if [[ -n ${OXF_GGML_PROD:-} ]]; then server_features=(--features flash); fi
+        (cd "$repo" && tools/ci/crate_licenses.sh server "$app/Contents/Resources/licenses/crates/server" ${server_features[@]+"${server_features[@]}"})
+    fi
     for exe in "$bin"/*; do
         lipo "$exe" -verify_arch arm64
         if otool -L "$exe" | tail -n +2 | grep -Ev '^[[:space:]]+(/System/Library/|/usr/lib/)'; then
