@@ -31,6 +31,13 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
     uint mismatch=0;
     for(uint h=0;h<2;++h)
         mismatch|=any(as_type<ushort4>(v[h])!=as_type<ushort4>(unpack4(w,q,row,k+4*h,width)));
+    if(q==4 || q==5) {
+        half4 pair[2][2];
+        if(q==4) step_pair<4>(w,row&~1u,k,width,pair);
+        else step_pair<5>(w,row&~1u,k,width,pair);
+        for(uint h=0;h<2;++h)
+            mismatch|=any(as_type<ushort4>(pair[row%2][h])!=as_type<ushort4>(v[h]));
+    }
     errors[i]=mismatch;
 }
 )metal";
@@ -68,6 +75,51 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
             [cmd waitUntilCompleted];
             assert(cmd.status==MTLCommandBufferStatusCompleted);
         };
+        // Verify final and partial stripes, ties across SIMD groups,
+        // watched logits and non-multiple-of-8192 vocabulary length.
+        {
+            constexpr unsigned width=248320,rows=4;
+            auto x=buffer(rows*width),partial=buffer(rows*256);
+            auto ids=buffer(rows),tokens=buffer(rows),watch=buffer(rows);
+            auto data=static_cast<float *>(x.contents);
+            auto input=static_cast<unsigned *>(tokens.contents);
+            for(unsigned i=0;i<rows*width;++i) data[i]=-float(i%100+1);
+            for(unsigned t=0;t<rows;++t) input[t]=t*57;
+            data[width-1]=1;
+            data[width+256]=data[width+8192]=2;
+            data[2*width+8192]=data[2*width+32]=3;
+            std::fill(data+3*width,data+4*width,-1.f);
+            auto cmd=[queue commandBuffer];
+            auto enc=[cmd computeCommandEncoder];
+            auto bind=[&](NSString *name) {
+                auto fn=[lib newFunctionWithName:name];
+                auto pipe=[dev newComputePipelineStateWithFunction:fn error:nil];
+                assert(pipe);
+                [enc setComputePipelineState:pipe];
+            };
+            unsigned dims[]={width,rows};
+            bind(@"step_max_stripe");
+            [enc setBuffer:x offset:0 atIndex:0];
+            [enc setBuffer:partial offset:0 atIndex:1];
+            [enc setBytes:dims length:4 atIndex:2];
+            [enc dispatchThreadgroups:MTLSizeMake(256,rows,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+            bind(@"step_argmax");
+            [enc setBuffer:ids offset:0 atIndex:1];
+            [enc setBuffer:tokens offset:0 atIndex:2];
+            [enc setBuffer:watch offset:0 atIndex:3];
+            [enc setBytes:dims length:8 atIndex:4];
+            [enc setBuffer:partial offset:0 atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(rows,1,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
+            [enc endEncoding];
+            [cmd commit];
+            [cmd waitUntilCompleted];
+            assert(cmd.status==MTLCommandBufferStatusCompleted);
+            for(unsigned t=0;t<rows;++t) {
+                auto row=data+t*width;
+                assert(static_cast<unsigned *>(ids.contents)[t]==std::max_element(row,row+width)-row);
+                assert(static_cast<float *>(watch.contents)[t]==(t+1<rows ? row[input[t+1]] : -INFINITY));
+            }
+        }
         // IQ4_NL has 16 low nibbles followed by 16 high nibbles
         // per block. Include non-monotone and repeated row IDs.
         {
@@ -289,9 +341,11 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
         auto input=static_cast<float *>(streams.contents);
         for(unsigned i=0;i<25*8192;++i) input[i]=(int(rng()%2001)-1000)*.0001f;
         memcpy(q.contents,input,q.length);
-        for(unsigned rows:{1,2,3,4,5,8,9,13,14,25}) {
+        for(unsigned rows:{1,2,3,4,5,6,8,9,13,14,25}) {
             unsigned width=std::min(rows,4u);
             unsigned tilesY=(rows+width-1)/width;
+            unsigned fusedWidth=rows==6 ? 6 : width;
+            unsigned fusedTiles=(rows+fusedWidth-1)/fusedWidth;
             unsigned dims[]={2048,512,rows,0};
             auto cmd=[queue commandBuffer];
             auto enc=[cmd computeCommandEncoder];
@@ -311,9 +365,9 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
             }
             bind(@"shared_act",{product,tmp});
             [enc dispatchThreadgroups:MTLSizeMake(rows*4,1,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
-            bind([NSString stringWithFormat:@"step_shared_%u",width],{gate,raise,q,fused});
+            bind([NSString stringWithFormat:@"step_shared_%u",fusedWidth],{gate,raise,q,fused});
             [enc setBytes:&rows length:4 atIndex:4];
-            [enc dispatchThreadgroups:MTLSizeMake(tilesY,512,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+            [enc dispatchThreadgroups:MTLSizeMake(fusedTiles,512,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
             unsigned shape[]={8192,256,rows,0};
             bind([NSString stringWithFormat:@"step_small_%u",width],{hc,streams,y});
             [enc setBytes:shape length:16 atIndex:3];
@@ -322,18 +376,18 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
             [enc dispatchThreadgroups:MTLSizeMake(2*rows,1,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
             bind(@"hc_inject",{gate,streams,injRef});
             [enc dispatchThreadgroups:MTLSizeMake(4,rows,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
-            bind([NSString stringWithFormat:@"step_hc_%u",width],{hc,gate,streams,expected,inject});
+            bind([NSString stringWithFormat:@"step_hc_%u",fusedWidth],{hc,gate,streams,expected,inject});
             [enc setBytes:&rows length:4 atIndex:5];
-            [enc dispatchThreadgroups:MTLSizeMake(260,tilesY,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+            [enc dispatchThreadgroups:MTLSizeMake(130,fusedTiles,1) threadsPerThreadgroup:MTLSizeMake(64,1,1)];
             unsigned upShape[]={256,8192,rows,0};
             bind([NSString stringWithFormat:@"step_mm8_%u",width],{hc,y,wide});
             [enc setBytes:upShape length:16 atIndex:3];
             [enc dispatchThreadgroups:MTLSizeMake(tilesY,2048,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
             bind(@"hc_mix",{streams,wide,reference});
             [enc dispatchThreadgroups:MTLSizeMake(16*rows,1,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
-            bind([NSString stringWithFormat:@"step_raise_%u",width],{hc,expected,streams,mixed});
+            bind([NSString stringWithFormat:@"step_raise_%u",fusedWidth],{hc,expected,streams,mixed});
             [enc setBytes:&rows length:4 atIndex:4];
-            [enc dispatchThreadgroups:MTLSizeMake(512,tilesY,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+            [enc dispatchThreadgroups:MTLSizeMake(512,fusedTiles,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
             [enc endEncoding];
             [cmd commit];
             [cmd waitUntilCompleted];
@@ -415,7 +469,7 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
             }
         }
         puts("Q4_K, R4 and Q5_K routed tiles matched singleton execution");
-        puts("10 hyperconnection and shared expert widths matched the unfused path");
+        puts("11 hyperconnection and shared expert widths matched the unfused path");
         puts("25 GDN replay widths, 7 QSA contexts and 3 indirect grids passed");
     }
 }

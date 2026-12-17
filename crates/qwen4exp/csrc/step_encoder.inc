@@ -2,8 +2,12 @@
 #include <memory>
 #include <sys/mman.h>
 
-// The model owns the mapping and outlives this no-copy view. Fault in
-// only the pages referenced by the gather, never sweep the whole table.
+static Chain &step_chain() {
+    static Chain chain(true);
+    return chain;
+}
+
+// The model owns the mapping and outlives this diagnostic no-copy view.
 struct MetalPle {
     Arg data;
     size_t rows;
@@ -15,6 +19,16 @@ bool fg_ple_ready(MetalPle *p,const int32_t *ids,unsigned n) {
     return true;
 }
 MetalPle *fg_prepare_metal_ple(ggml_tensor *t,uint64_t available) {
+    @autoreleasepool {
+        auto &chain=step_chain();
+        std::lock_guard guard(chain.lock);
+        for(NSString *name in chain.lib.functionNames)
+            chain.pipeline(name.UTF8String);
+    }
+    // Binding the multi-GiB mapping can stall the first GPU submission
+    // for seconds. Prefer the bounded host gather during encoding.
+    auto view=std::getenv("OXE_METAL_QWEN_PLE");
+    if(!view || strcmp(view,"1")) return nullptr;
     // Admission happens before expert prewarm. Reserve 18.0625 GiB for R4
     // and another 6 GiB for the graph, KV, scratch and other processes.
     if(!t || !t->data || t->type!=GGML_TYPE_IQ4_NL || t->ne[0]!=128 ||
@@ -22,10 +36,8 @@ MetalPle *fg_prepare_metal_ple(ggml_tensor *t,uint64_t available) {
        t->nb[0]!=18 || t->nb[1]!=72) return nullptr;
     const size_t bytes=size_t(t->ne[1])*72;
     constexpr size_t reserve=(18ull<<30)+(64ull<<20)+(6ull<<30);
-    // Only the touched IQ4_NL rows need physical pages. Allow 2 GiB
-    // for sparse faults, but budget the entire view on the Metal device.
-    constexpr size_t active=2ull<<30;
-    if(available<reserve+std::min(bytes,active)) return nullptr;
+    // Sparse access does not guarantee sparse physical residency.
+    if(available<reserve+bytes) return nullptr;
     @autoreleasepool {
         auto dev=MTLCreateSystemDefaultDevice();
         size_t page=getpagesize();
@@ -53,9 +65,9 @@ namespace {
 constexpr unsigned MaxRows=25, Channels=8192;
 // Split only the diagnostic run into timestamped compute passes. Retain
 // one command buffer and one completion wait, even when sampling.
-enum Stage { Hyper, Ple, Dense, Gdn, Qsa, Router, GateUp, Down, Shared, Head, Argmax, StageCount };
+enum Stage { Norm, HyperDown, HyperRaise, Ple, GdnQkv, Z, Conv, Gdn, Index, Query, Key, Value, Rope, Attention, Output, Router, GateUp, Down, Post, Shared, SharedDown, Head, Argmax, StageCount };
 struct StepProfile {
-    static constexpr unsigned Capacity=640;
+    static constexpr unsigned Capacity=1024;
     id<MTLCounterSampleBuffer> samples=nil;
     Stage stages[Capacity];
     unsigned count=0;
@@ -92,9 +104,21 @@ struct StepProfile {
             if(!lo || hi==MTLCounterErrorValue || hi<lo) return false;
             ms[stages[i]]+=double(hi-lo)*1e-6;
         }
-        fprintf(stderr,"metal_step_ms rows=%u wall=%.6f gpu=%.6f gather=%.6f hyper=%.6f ple=%.6f dense=%.6f gdn=%.6f qsa=%.6f router=%.6f gate_up=%.6f down=%.6f shared=%.6f head=%.6f argmax=%.6f\n",
-                rows,wall,gpu,gather,ms[Hyper],ms[Ple],ms[Dense],ms[Gdn],ms[Qsa],ms[Router],
-                ms[GateUp],ms[Down],ms[Shared],ms[Head],ms[Argmax]);
+        static constexpr const char *labels[]={
+            "Norm","HyperDown","HyperRaise","Ple","GdnQkv","Z",
+            "Conv","Gdn","Index","Query","Key","Value",
+            "Rope","Attention","Output","Router","GateUp","Down",
+            "Post","Shared","SharedDown","Head","Argmax"};
+        static_assert(sizeof(labels)/sizeof(*labels)==StageCount);
+        fprintf(stderr,"metal_step_ms rows=%u wall=%.6f gpu=%.6f gather=%.6f",rows,wall,gpu,gather);
+        double accounted=0;
+        for(unsigned i=0;i<StageCount;++i) {
+            fprintf(stderr," %s=%.6f",labels[i],ms[i]);
+            accounted+=ms[i];
+        }
+        // Encoder intervals may overlap. This signed difference includes
+        // gaps as well as overlaps and cannot be interpreted as stall time.
+        fprintf(stderr," pass_sum_less_gpu=%.6f\n",accounted-gpu);
         return true;
     }
 };
@@ -142,7 +166,16 @@ struct MetalStep {
         pending=nil;
         return ready;
     }
-    ~MetalStep() { drain(); }
+    id<MTLResidencySet> resident=nil;
+    bool triedAdvance=false;
+    void detach() {
+        if(resident) [queue removeResidencySet:resident];
+        resident=nil;
+    }
+    ~MetalStep() {
+        drain();
+        detach();
+    }
 };
 void fg_step_free(MetalStep *s) { delete s; }
 void fg_step_accept(MetalStep *s,unsigned n) {
@@ -253,7 +286,7 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             return std::chrono::duration<double,std::milli>(Clock::now()-start).count();
         };
         double history_ms=0,state_ms=0,cache_ms=0;
-        static Chain chain(true);
+        auto &chain=step_chain();
         std::lock_guard guard(chain.lock);
         auto dev=chain.dev;
         unsigned rows=in.rows,base=in.pos;
@@ -278,7 +311,8 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
         auto low=tmp(25*512),up=tmp(25*512),scale=tmp(25),proj=tmp(25*8*2048);
         auto tiles=tmp(200*27),counts=tmp(256),picks=tmp(25*24),emb=tmp(25*2048);
         auto logits=tmp(25*248320),ids=tmp(25),tokens=tmp(25),watch=tmp(25);
-        auto scores=tmp(25*16384),grid=tmp(6);
+        // Keep each indirect grid for the diagnostic expert count.
+        auto scores=tmp(25*16384),grid=tmp(40*6);
         // One depth and up to 25 root-to-node indices per row. Parent
         // bounds and topological order were checked in fg_decode_impl.
         auto paths=tmp(MaxRows*(MaxRows+1));
@@ -299,7 +333,11 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
         if(profile) history_ms+=elapsed(stamp);
         memcpy(mixed.contents,in.embedding,rows*2048*4);
         memcpy(tokens.contents,in.tokens,rows*4);
-        auto cmd=[chain.queue commandBuffer];
+        // Queue residency must not extend a borrowed arena's lifetime
+        // through another context's command buffers.
+        if(!s.queue) s.queue=[dev newCommandQueue];
+        if(!s.queue) return false;
+        auto cmd=[s.queue commandBuffer];
         auto &probe=s.profile;
         if(profile) {
             probe.prepare(dev);
@@ -309,7 +347,7 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
                 profile=false;
             }
         }
-        auto enc=profile ? probe.begin(cmd,Hyper) : [cmd computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        auto enc=profile ? probe.begin(cmd,Norm) : [cmd computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
         auto stage=[&](Stage nextStage) {
             if(!profile || !ok) return;
             [enc endEncoding];
@@ -361,13 +399,14 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             // Keep adjacent four-token tiles on the same output so they
             // can reuse packed cache lines without spilling accumulators.
             unsigned tile=t->type==GGML_TYPE_BF16 ? group : std::min(group,4u);
+            if(t->type==GGML_TYPE_Q6_K && rows==6) tile=6;
             bool small=t->type==GGML_TYPE_Q8_0 && dims[1]<=512;
             auto name=small ? "step_small_"+std::to_string(tile) : std::string("step_mm")+fmt+"_"+std::to_string(tile);
             if(!small && t->type==GGML_TYPE_Q8_0 && rows>4) name="step_q8_wide";
             start(name.c_str(),{weight(t),x,y},independent);
             // Match the output channels per SIMD group in step_mm.
             unsigned channels=small ? 1 : t->type==GGML_TYPE_Q8_0 ? (tile<=4 ? 4 : 2)
-                              : t->type==GGML_TYPE_Q6_K ? (tile<=2 ? 8 : tile<=4 ? 4 : tile==8 ? 2 : 1) : 1;
+                              : t->type==GGML_TYPE_Q6_K ? (tile<=2 ? 8 : tile<=4 ? 4 : tile<=8 ? 2 : 1) : 1;
             bytes(3,dims,16);
             send((rows+tile-1)/tile,dims[1]/channels);
         };
@@ -380,12 +419,14 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             if(post) start("step_post_norm",{res,out,inj,weight(gamma),norm});
             else start("hc_norm",{res,weight(gamma),norm});
             send(rows*4);
-            // Cap the narrow projection at four columns for occupancy.
-            unsigned cols=std::min(group,4u);
+            // A six-row tree fits a single projection without a padded tail.
+            unsigned cols=rows==6 ? 6 : std::min(group,4u);
             auto hc="step_hc_"+std::to_string(cols);
+            stage(HyperDown);
             start(hc.c_str(),{weight(down),weight(inject ? inject : down),norm,low,inj});
-            bytes(5,&rows,4); send(inject ? 260 : 256,(rows+cols-1)/cols);
+            bytes(5,&rows,4); send(inject ? 130 : 128,(rows+cols-1)/cols,64);
             auto upMix="step_raise_"+std::to_string(cols);
+            stage(HyperRaise);
             start(upMix.c_str(),{weight(raise),low,norm,mixed});
             bytes(4,&rows,4); send(512,(rows+cols-1)/cols,128);
         };
@@ -400,8 +441,10 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             auto &a=l.layer=layers[i];
             auto &b=l.bank[next],&old=l.bank[prev];
             auto &e=a.experts;
-            if(!l.arena || l.arena.contents!=e.base || l.arena.length!=size_t(e.slot)*256)
+            if(!l.arena || l.arena.contents!=e.base || l.arena.length!=size_t(e.slot)*256) {
+                s.detach();
                 l.arena=qwen_scratch().borrow(dev,e.base,size_t(e.slot)*256);
+            }
             if(i==1) {
                 stage(Ple);
                 history(s.ple[prev],current,9);
@@ -417,7 +460,7 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
                 start("hc_norm",{proj,weight(ple.cn),Arg(current,9*8192*4)}); send(rows*4);
                 start("step_ple",{current,weight(ple.conv),proj,res,paths}); flat(rows*8192);
             }
-            stage(Hyper);
+            stage(Norm);
             mix(a.norm[0],a.down[0],a.up[0],a.inject[0],false);
             if(!a.query) {
                 alloc(b.conv,28*8192); alloc(b.key,25*2048); alloc(b.delta,25*4096);
@@ -430,21 +473,24 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
                     memcpy(l.state.contents,a.state,524288*4);
                     if(profile) state_ms+=elapsed(stamp);
                 }
-                if(s.live) stage(Gdn);
+                if(s.live) stage(Conv);
                 history(old.conv,b.conv,3);
-                stage(Dense);
+                stage(GdnQkv);
                 // QKV and Z read mixed and write disjoint projections.
                 dense(a.qkv,mixed,Arg(b.conv,3*8192*4));
+                stage(Z);
                 dense(a.z,mixed,wide,true);
-                stage(Gdn);
+                stage(Conv);
                 start("recurrent_conv",{b.conv,weight(a.conv),b.conv,q,b.key,v,paths});
                 // The first threadgroup sees three preceding columns.
                 send(64,rows);
                 start("recurrent_gates",{weight(a.beta),weight(a.alpha),mixed,weight(a.dt),weight(a.a),b.gate},true);
                 send(32,rows);
                 auto &prior=s.live ? old : b;
+                stage(Gdn);
                 start("step_gdn",{q,b.key,v,b.gate,advanced ? l.advanced : l.state,norm,b.delta,prior.key,prior.delta,prior.gate,paths});
                 bytes(11,gdnSpan,8); send(64,32);
+                stage(Norm);
                 start("recurrent_norm",{norm,weight(a.g_norm),wide}); send(rows*32);
             } else {
                 auto cache=[&](ggml_tensor *t,unsigned j) {
@@ -477,7 +523,7 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
                     start("qsa_rope",{x,weight(gamma),dst,paths});
                     bytes(4,shape,16); bytes(5,&pos,4); send(heads,n);
                 };
-                stage(Qsa);
+                stage(Index);
                 dense(a.ik,mixed,low);
                 start("step_tail",{s.live ? old.conv : tail,tail,low}); bytes(3,span,8);
                 flat((32+rows)*128);
@@ -500,24 +546,37 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
                 unsigned indexing[]={base,unsigned(in.parents!=nullptr)};
                 start("step_indices",{up,pk,proj,scores,paths,in.parents ? Arg(l.pools) : pk});
                 bytes(6,indexing,8); send(rows,1,256);
-                stage(Dense);
+                stage(Key);
                 dense(a.key,mixed,low);
+                stage(Value);
                 dense(a.value,mixed,up,true);
+                stage(Query);
                 dense(a.query,mixed,wide,true);
-                stage(Qsa);
+                stage(Rope);
                 start("step_qkv",{wide,low,up,weight(a.q_norm),weight(a.k_norm),v,kc,vc,paths});
                 bytes(9,&base,4); send(20,rows);
                 unsigned shape[]={2052,16,8,0};
+                stage(Attention);
                 start("qsa",{v,kc,vc,proj,norm}); bytes(5,shape,16); send(2,rows);
                 start("qsa_gate",{norm,wide}); flat(rows*4096);
             }
-            stage(Dense);
+            stage(Output);
             dense(a.proj,norm,out);
-            stage(Hyper);
+            stage(Norm);
             mix(a.norm[1],a.down[1],a.up[1],a.inject[1],true);
             stage(Router);
             unsigned routes=rows*8, expertThreads=rows>=8 ? 128 : 32;
             start("expert_scores",{mixed,weight(a.router),low}); send(32,rows);
+            // Shared gate/up and router scores only read mixed. The
+            // route selection barrier joins them before shared down
+            // runs alongside expert gate/up (disjoint out and norm).
+            stage(Shared);
+            unsigned cols=rows==6 ? 6 : std::min(group,4u);
+            auto shared="step_shared_"+std::to_string(cols);
+            start(shared.c_str(),{weight(a.shared_gate),weight(a.shared_up),mixed,up},true);
+            bytes(4,&rows,4); send((rows+cols-1)/cols,512);
+            start("shared_scale",{mixed,weight(a.shared_scale),scale},true); send(rows);
+            stage(Router);
             if(rows<=4) {
                 start("step_route",{low,picks,tiles});
             } else {
@@ -527,27 +586,21 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             }
             bytes(3,e.offsets,sizeof(e.offsets));
             bytes(4,&routes,4);
-            if(ok) [enc setBuffer:grid offset:0 atIndex:5];
+            unsigned gridOffset=profile ? i*6*sizeof(unsigned) : 0;
+            if(ok) [enc setBuffer:grid offset:gridOffset atIndex:5];
             send(1,1,rows<=4 ? rows*32 : 256);
             stage(GateUp);
             start(e.gate==140*4096 ? "step_expert23" : "step_expert4",{l.arena,mixed,norm,tiles});
             bytes(4,&e.gate,4);
-            if(ok) [enc dispatchThreadgroupsWithIndirectBuffer:grid indirectBufferOffset:0
+            if(ok) [enc dispatchThreadgroupsWithIndirectBuffer:grid indirectBufferOffset:gridOffset
                        threadsPerThreadgroup:MTLSizeMake(expertThreads,1,1)];
-            // Routed gate/up writes norm, while shared gate/up writes up.
-            // Both branches read mixed. Join before consuming either result.
-            stage(Shared);
-            unsigned cols=std::min(group,4u);
-            auto shared="step_shared_"+std::to_string(cols);
-            start(shared.c_str(),{weight(a.shared_gate),weight(a.shared_up),mixed,up},true);
-            bytes(4,&rows,4); send((rows+cols-1)/cols,512);
-            start("shared_scale",{mixed,weight(a.shared_scale),scale},true); send(rows);
-            dense(a.shared_down,up,out);
+            stage(SharedDown);
+            dense(a.shared_down,up,out,true);
             if(rows>1) {
                 stage(Down);
-                start("step_expert5",{l.arena,norm,proj,tiles},true);
+                start("step_expert5",{l.arena,norm,proj,tiles});
                 bytes(4,&e.gate,4);
-                if(ok) [enc dispatchThreadgroupsWithIndirectBuffer:grid indirectBufferOffset:12
+                if(ok) [enc dispatchThreadgroupsWithIndirectBuffer:grid indirectBufferOffset:gridOffset+12
                            threadsPerThreadgroup:MTLSizeMake(expertThreads,1,1)];
             }
             if(rows==1) {
@@ -562,27 +615,46 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
                 }
                 send(2048,1,256);
             } else {
-                stage(Down);
+                stage(Post);
                 start("expert_post",{res,proj,picks,out,scale,inj}); flat(rows*512);
             }
         }
-        stage(Hyper);
+        stage(Norm);
         mix(in.norm,in.down,in.up,nullptr,false);
         stage(Head);
         dense(in.head,mixed,logits);
         stage(Argmax);
         unsigned dims[]={248320,rows};
-        start("step_argmax",{logits,ids,tokens,watch}); bytes(4,dims,8); send(rows,1,256);
+        // Reuse the now-dead QSA scores as 256 partial winners per row.
+        start("step_max_stripe",{logits,scores}); bytes(2,dims,4); send(256,rows);
+        start("step_argmax",{logits,ids,tokens,watch}); bytes(4,dims,8);
+        if(ok) [enc setBuffer:scores offset:0 atIndex:5];
+        send(rows,1,256);
         [enc endEncoding];
         if(!ok) return false;
+        if(!s.resident) {
+            auto desc=[MTLResidencySetDescriptor new];
+            desc.initialCapacity=s.weights.size()+40;
+            auto set=[dev newResidencySetWithDescriptor:desc error:nil];
+            if(set) {
+                for(auto &l:s.layers) [set addAllocation:l.arena];
+                for(auto &entry:s.weights) [set addAllocation:entry.second.b];
+                [set commit];
+                [s.queue addResidencySet:set];
+                s.resident=set;
+            }
+        }
         // Shared buffers remain host-owned until commit. Finish the PLE
         // gather here so row misses overlap encoding all forty layers.
         auto ready=profile ? Clock::now() : before;
         if(!in.table && !ple.gather(ple.context,fp(emb))) return false;
         double wait=profile ? elapsed(ready) : 0;
         double encoded=profile ? elapsed(before) : 0;
+        double submit=profile ? NSProcessInfo.processInfo.systemUptime : 0;
         [cmd commit];
+        double commit_ms=profile ? elapsed(before)-encoded : 0;
         [cmd waitUntilCompleted];
+        double wake=profile ? NSProcessInfo.processInfo.systemUptime : 0;
         if(cmd.status!=MTLCommandBufferStatusCompleted) {
             fprintf(stderr,"Qwen4 Metal step failed: %s\n",cmd.error.localizedDescription.UTF8String);
             s.live=false;
@@ -590,8 +662,12 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
         }
         if(profile) {
             double wall=elapsed(before),gpu=(cmd.GPUEndTime-cmd.GPUStartTime)*1000;
-            fprintf(stderr,"metal_step_host_ms rows=%u live=%u history=%.6f state=%.6f cache=%.6f ple_wait=%.6f encode_other=%.6f submit_wait_less_gpu=%.6f\n",
-                    rows,unsigned(s.live),history_ms,state_ms,cache_ms,wait,encoded-history_ms-state_ms-cache_ms-wait,wall-encoded-gpu);
+            unsigned experts=0;
+            auto grids=static_cast<const unsigned *>(grid.contents);
+            for(unsigned i=0;i<40;++i) experts+=grids[6*i+1];
+            fprintf(stderr,"metal_step_host_ms rows=%u live=%u experts=%u history=%.6f state=%.6f cache=%.6f ple_wait=%.6f encode_other=%.6f submit_wait_less_gpu=%.6f commit=%.6f submit_to_gpu=%.6f wake=%.6f\n",
+                    rows,unsigned(s.live),experts,history_ms,state_ms,cache_ms,wait,encoded-history_ms-state_ms-cache_ms-wait,wall-encoded-gpu,
+                    commit_ms,(cmd.GPUStartTime-submit)*1000,(wake-cmd.GPUEndTime)*1000);
             if(!probe.report(rows,wall,gpu,in.gather_ms))
                 fprintf(stderr,"Metal step invalid timestamp samples\n");
         }
@@ -599,8 +675,8 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
         s.bank=next; s.pos=base; s.live=false;
         // Only speculative calls can overlap the next CPU draft. One
         // extra 2 MiB state per recurrent layer, allocated once.
-        if(!s.queue && in.rows>1) {
-            s.queue=chain.queue;
+        if(!s.triedAdvance && in.rows>1) {
+            s.triedAdvance=true;
             bool ready=true;
             for(auto &l:s.layers) if(!l.layer.query) {
                 l.advanced=[dev newBufferWithLength:l.state.length options:MTLResourceStorageModeShared];
