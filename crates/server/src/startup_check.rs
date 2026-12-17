@@ -449,7 +449,6 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_KBENCH_CH", Kind::Any),
 ];
 
-/// `OXE_MTP_GUARD` form check (see `mtp_guard::parse`).
 fn check_mtp_tree(v: &str) -> Result<(), String> {
     match v.parse::<usize>() {
         Ok(0 | 6..=16) => Ok(()),
@@ -457,6 +456,7 @@ fn check_mtp_tree(v: &str) -> Result<(), String> {
     }
 }
 
+/// `OXE_MTP_GUARD` form check (see `mtp_guard::parse`).
 fn check_mtp_guard(v: &str) -> Result<(), String> {
     crate::mtp_guard::parse(v).map(|_| ())
 }
