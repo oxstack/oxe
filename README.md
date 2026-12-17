@@ -6,7 +6,7 @@ Run a local coding assistant on Snapdragon X Linux, Apple M4 Pro with macOS or A
 
 ## What’s new in v0.8.0
 
-- **[Local coding](docs/SERVE.md#use-claude-code-or-codex-locally)** · Start `oxe serve`, then run `oxe use claude` or `oxe use codex`. The launcher selects a strict local model for that client process only.
+- **[Local coding](docs/SERVE.md#use-claude-code-or-codex-locally)** · Start `oxe serve`, then run `oxe use claude` or `oxe use codex`. The launcher selects a strict local model for that client process only. For persistent settings, [connect coding agents](docs/SERVE.md#connect-coding-agents) with `oxe setup` or Arcade.
 - **[OXE Arcade](apps/oxe-arcade/README.md)** ships in v0.8.0 as a native GPUI desktop app for Linux and Apple Silicon macOS. Choose **Use in Claude Code** or **Use in Codex** with one click, try **Playground** (Chat · Talk · Create), or pair computers in **Home Fleet** without a terminal. You can run the engine in the background at login.
   - **Linux** supports Wayland, including Omarchy. Arcade uses `oxe update` to update the engine.
   - **Apple Silicon macOS** · Open the signed, notarized and stapled `.dmg` and drag Arcade to Applications. In Settings, click **Install 'oxe' in Terminal** to add `oxe` to your PATH. Arcade checks for updates automatically. Choose **Install & Restart** to verify and install the update.

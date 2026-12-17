@@ -1,4 +1,11 @@
 use super::*;
+use oxe_control::agent_setup as setup;
+#[derive(Clone, Copy, Debug)]
+enum AgentAction {
+    Connect,
+    Check,
+    Remove,
+}
 use crate::{instruments::*, theme::*};
 #[cfg(test)]
 use core::prelude::v1::test;
@@ -413,7 +420,8 @@ impl OxeArcadeView {
                 "Settings",
                 self.overlay == Some(Overlay::Settings),
                 cx,
-                |v, _, _| {
+                |v, _, cx| {
+                    v.agent_action(None, cx);
                     v.sync_desktop();
                     v.cli_on_path = terminal::on_path();
                     v.cli_binary = terminal::resolve_sibling_oxe();
@@ -1271,6 +1279,101 @@ impl OxeArcadeView {
                 ),
             )
     }
+    fn agent_action(&mut self, action: Option<(setup::Agent, AgentAction)>, cx: &mut Cx) {
+        if self.agent_busy {
+            return;
+        }
+        self.agent_busy = true;
+        self.agent_note = "Reading agent settings…".into();
+        let mut opts = setup::Options {
+            url: self.settings.endpoint.clone(),
+            ..Default::default()
+        };
+        if !self.model.is_empty() {
+            opts.model = self.model.clone();
+        }
+        cx.spawn(async move |this, cx| {
+            let (entries, note) = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut note = String::new();
+                    if let Some((a, op)) = action {
+                        let result = match op {
+                            AgentAction::Connect => setup::apply(a, &opts),
+                            AgentAction::Check => setup::check(a, None, true),
+                            AgentAction::Remove => setup::uninstall(a),
+                        };
+                        note = match result {
+                            Ok(r) => format!("{} · {} OK. {}", a.name(), r.action, r.note),
+                            Err(e) => format!("{} · {e}", a.name()),
+                        };
+                    }
+                    (setup::list(), note)
+                })
+                .await;
+            let _ = this.update(cx, |v, cx| {
+                v.agent_busy = false;
+                match entries {
+                    Ok(entries) => {
+                        v.agents = entries;
+                        v.agent_note = note;
+                    }
+                    Err(e) => v.agent_note = e,
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn agent_settings(&self, cx: &Cx) -> Div {
+        let p = self.p;
+        let model = if self.model.is_empty() {
+            "qwen4"
+        } else {
+            &self.model
+        };
+        col()
+            .child(title("Connect Coding Agents").text_size(px(18.)))
+            .child(label(
+                format!("{model} · {} · MCP enabled", self.settings.endpoint),
+                p.secondary,
+            ))
+            .child(label(
+                "Cursor supports local MCP only. Set its model URL manually.",
+                p.muted,
+            ))
+            .children(self.agents.iter().map(|entry| {
+                let a = entry.agent;
+                let (status, color) = match entry.status {
+                    setup::Status::ConfiguredByOxe => ("Connected", p.accent),
+                    setup::Status::NotConfigured => ("Not configured", p.muted),
+                    setup::Status::Conflict => ("Conflict", p.text),
+                };
+                let action = if entry.status == setup::Status::ConfiguredByOxe {
+                    AgentAction::Remove
+                } else {
+                    AgentAction::Connect
+                };
+                row()
+                    .id(a.id())
+                    .flex_wrap()
+                    .child(label(a.name(), p.text).flex_1())
+                    .child(
+                        label(status, color)
+                            .rounded_full()
+                            .bg(rgb(p.raised))
+                            .px_2()
+                            .py_1(),
+                    )
+                    .children([AgentAction::Check, action].into_iter().map(|op| {
+                        key(p, format!("{op:?}"), false, cx, move |v, _, cx| {
+                            v.agent_action(Some((a, op)), cx)
+                        })
+                    }))
+            }))
+            .child(label(self.agent_note.clone(), p.secondary))
+    }
     fn settings(&self, cx: &Cx) -> Div {
         let p = self.p;
         let toggle = |name: &str, on: bool| format!("{}   {name}", if on { "✓" } else { "○" });
@@ -1286,6 +1389,7 @@ impl OxeArcadeView {
             }))
             .child(label("Let local chats and agents take turns. Applies on the next engine start.", p.secondary))
             .child(self.tools(cx))
+            .child(self.agent_settings(cx))
             .children(self.desktop.as_ref().map(|d| {
                 col().child(title("Updates").text_size(px(18.)))
                     .child(key(p, toggle("Automatic update checks", self.settings.auto_check), self.settings.auto_check, cx, |v, _, _| {
