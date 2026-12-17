@@ -18,6 +18,8 @@ The scalar reference unpacks each row and accumulates in increasing K order. The
 
 Every stage rejects nonfinite results, top-1 changes or absolute error above 1e-4. Projections also require exact bits. The largest observed absolute error was 1.49e-8. Maximum row softmax KL(CPU || GPU) was below 9e-16 using binary64 diagnostics with negative roundoff clamped to zero. These are fixture vectors, including intermediate activations. Only the separate resident control checks full-vocabulary logits. The scalar reference uses the same format specifications as the shaders and does not establish equivalence to optimized CPU inference.
 
+The timed build was [4f012ad9](https://github.com/oxstack/oxe/commit/4f012ad978c211be8d73970cb7aca4bc5485382b). A second run filled every checked output with NaNs before dispatch and kept an independent copy of projection inputs. All 222 comparison records were identical, including the cooperative projection and the short replay. The table retains the first timings.
+
 ## M2 timings
 
 Median of five warm calls on fixed inputs. Vulkan measures submit through fence, excluding recording, compilation and transfers. CPU uses one scalar Rust thread including unpack and result allocation for projections. It is a correctness baseline. The tiny GDN and QSA calls favor CPU. GB/s is logical payload divided by elapsed time. It counts one packed matrix per batch, 2,144 floats per GDN node (state read/write and Q/K/V), and 1,088 floats per QSA query (16 selected K/V pairs, query and output). It excludes metadata, redundant reads and cache effects. No physical DRAM counter was sampled.
@@ -65,7 +67,7 @@ Read VmHWM and SoC die temperature roughly every 50 ms with a 95 °C stop thresh
 
 ## Reproduction
 
-Measured on 16 GiB Linux aarch64 at 47211758 using rustc 1.99.1, glslang 16.6.0 and cached release dependencies. The lab build accepts an optional matching release deps directory with one ash and one gguf rlib. The default builds dependencies from the locked workspace. Use a temporary filesystem with sufficient headroom and monitor die temperature throughout.
+Measured on 16 GiB Linux aarch64 with GPU sources from 47211758 using rustc 1.99.1, glslang 16.6.0 and cached release dependencies. The lab build accepts an optional matching release deps directory with one ash and one gguf rlib. The default builds dependencies from the locked workspace. Use a temporary filesystem with sufficient headroom and monitor die temperature throughout.
 
 ```sh
 export CARGO_TARGET_DIR="$(mktemp -d)"

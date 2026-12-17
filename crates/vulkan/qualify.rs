@@ -90,13 +90,15 @@ fn pack(a: &mut [f32], w: &[u8]) {
 fn matrix(g: &mut Device, a: &mut [f32], q: usize, w: &[u8], source: &str) -> Result<()> {
     assert_eq!(w.len(), bytes(q));
     pack(a, w);
-    g.transfer(a, true)?;
+    let input = a[840000..840000 + 8 * N].to_vec();
     for t in [1, 4, 8, 2, 3, 5, 6, 7] {
         println!("case {} {source} {t}", NAMES[q]);
         let passes = [(0, q as u32, 32, t as u32)];
+        a[860000..860000 + 8 * N].fill(f32::NAN);
+        g.transfer(a, true)?;
         g.run(&passes)?;
         g.transfer(a, false)?;
-        let x = &a[840000..840000 + N * t];
+        let x = &input[..N * t];
         let oracle = project(q, w, x, t);
         compare("dot", &oracle, &a[860000..860000 + t * N], N)?;
         if source == "random" && matches!(t, 1 | 4 | 8) {
@@ -142,12 +144,7 @@ fn hybrid(g: &mut Device, a: &mut [f32], seed: &mut u32) -> Result<()> {
         ]
         .map(|(op, x)| (1, op, x, t as u32));
         schedule[0].0 = 0;
-        // Poison prior snapshots on replay. The immutable root must suffice.
-        a[6024..6024 + 8 * 1024].fill(f32::NAN);
-        g.transfer(a, true)?;
-        g.run(&schedule)?;
-        g.transfer(a, false)?;
-        for (name, base, width) in [
+        let outputs = [
             ("projection", 860000, N),
             ("norm", 2048, 128),
             ("mix", 3072, 32),
@@ -161,7 +158,15 @@ fn hybrid(g: &mut Device, a: &mut [f32], seed: &mut u32) -> Result<()> {
             ("swiglu", 25000, 256),
             ("down", 28000, 32),
             ("residual", 28500, 32),
-        ] {
+        ];
+        // A shorter replay must overwrite every output, including snapshots.
+        for (_, base, width) in outputs {
+            a[base..base + 8 * width].fill(f32::NAN);
+        }
+        g.transfer(a, true)?;
+        g.run(&schedule)?;
+        g.transfer(a, false)?;
+        for (name, base, width) in outputs {
             let range = base..base + width * t;
             compare(name, &oracle[range.clone()], &a[range], width)?;
         }
@@ -177,6 +182,8 @@ fn hybrid(g: &mut Device, a: &mut [f32], seed: &mut u32) -> Result<()> {
         }
         if t == 8 && g.cooperative() {
             println!("case cooperative random 8");
+            a[4096..4352].fill(f32::NAN);
+            g.transfer(a, true)?;
             g.run(&[(2, 0, 4, 1)])?;
             g.transfer(a, false)?;
             compare("query", &oracle[4096..4352], &a[4096..4352], 32)?;
