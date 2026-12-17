@@ -158,7 +158,7 @@ void fg_ctx_set_ex_pool_fn(fg_ctx * c, fg_ex_pool_run_fn fn, void * pool_ud);
 int  fg_selftest_exec_with_pool(int nth, fg_ex_pool_run_fn fn, void * pool_ud);
 // serving cancel: *flag != 0 aborts the running decode between graph nodes -> fg_decode returns -6, positions unchanged,
 // the context then returns -7 until fg_ctx_restore_recurrent / fg_ctx_clear. nullptr = off.
-void fg_ctx_set_abort(fg_ctx * c, const volatile unsigned char * flag); // a Rust AtomicBool
+void fg_ctx_set_abort(fg_ctx * c, const unsigned char * flag); // a Rust AtomicBool
 int fg_selftest_abort(void);
 // S-c fused phases, model-free bitwise tests vs the ggml subgraphs (0 = pass)
 int fg_selftest_fuse_hc(int nth);
@@ -197,7 +197,8 @@ void fg_ctx_set_tokens(fg_ctx * c, const int32_t * toks, uint32_t n);
 size_t fg_ctx_recurrent_bytes(const fg_ctx * c);
 // compact whole state at position pos (KV/indexer rows < pos + recurrent), for persistence
 size_t fg_ctx_compact_bytes(fg_ctx * c, uint32_t pos);
-void fg_ctx_save_compact(fg_ctx * c, void * buf);                    // at the current position
+void fg_ctx_poison_restore(fg_ctx * c);
+int fg_ctx_save_compact(fg_ctx * c, void * buf);                    // at the current position
 int fg_ctx_save_compact_cb(fg_ctx * c, int (*cb)(void * user, const char * data, size_t n), void * user);  // same bytes, streamed
 int fg_ctx_load_compact(fg_ctx * c, const void * buf, uint32_t pos);  // then fg_ctx_set_tokens
 void fg_ctx_save_recurrent(const fg_ctx * c, void * buf);
@@ -370,7 +371,7 @@ int fg_selftest_qsa_nvme_pager(
     int nth,
     const fg_kv_pager_ops * pager_ops,
     const fg_kv_pager_ops * pager_ops_load,
-    int kv_v_q4);
+    int kv_v_q4, bool (*check_save_failure)(fg_ctx *));
 
 #ifdef __cplusplus
 }

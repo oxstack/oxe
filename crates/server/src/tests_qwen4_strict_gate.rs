@@ -256,7 +256,7 @@ fn native_mtp_full_row_replay() {
         let ids: Vec<_> = (300..).take(width).collect();
         let mut hidden = vec![0.0; width * engine.ctx.h_dim()];
         let mut logits = vec![f32::NAN; width * vocab];
-        let (prefix, checkpoint) = engine.ctx.save_compact();
+        let (prefix, checkpoint) = engine.ctx.save_compact().unwrap();
         engine
             .ctx
             .verify(&ids, 12, &mut logits, &mut hidden)
