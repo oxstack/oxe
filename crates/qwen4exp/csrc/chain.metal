@@ -24,14 +24,18 @@ kernel void gate_rows(device const uchar *w,device float4 *weights,
         float4(*(device const char4 *)(w+8+(k/8%4*4+n%4)*8+k%8));
 }
 
-kernel void hc_inject(device const uchar *w,device const float4 *x,device float *inj,
+template<uint Q>
+kernel void hc_inject_impl(device const uchar *w,device const float4 *x,device float *inj,
                       uint2 p [[threadgroup_position_in_grid]],uint lane [[thread_index_in_simdgroup]]) {
     float sum=0;
     for (uint j=lane;j<2048;j+=32)
-        sum+=dot(x[p.y*2048+j],float4(unpack4(w,8,p.x,j*4,8192)));
+        sum+=dot(x[p.y*2048+j],float4(unpack4(w,Q,p.x,j*4,8192)));
     sum=simd_sum(sum);
     if (!lane) inj[p.y*4+p.x]=2.f*logistic(sum*.25f);
 }
+
+template [[host_name("hc_inject")]] kernel void hc_inject_impl<8>(device const uchar *,device const float4 *,device float *,uint2,uint);
+template [[host_name("hc_inject_bf16")]] kernel void hc_inject_impl<17>(device const uchar *,device const float4 *,device float *,uint2,uint);
 
 kernel void hc_silu(device float *y,uint i [[thread_position_in_grid]]) {
     float a=y[i]*.25f;
@@ -81,14 +85,18 @@ kernel void recurrent_conv(device const float *x,device const float4 *w,device c
 kernel void recurrent_history(device const float *tail,device float *hist,uint i [[thread_position_in_grid]]) {
     hist[i]=tail[i%3*8192+i/3];
 }
-kernel void recurrent_gates(device const uchar *beta,device const uchar *alpha,device const float4 *x,
+template<uint Q>
+kernel void recurrent_gate_projection(device const uchar *beta,device const uchar *alpha,device const float4 *x,
                             device const float *dt,device const float *a,device float2 *g,
                             uint2 p [[threadgroup_position_in_grid]],uint lane [[thread_index_in_simdgroup]]) {
     float2 s=0;
     for(uint j=lane;j<512;j+=32) {
         float4 v=x[p.y*512+j];
-        s+=float2(dot(v,float4(unpack4(beta,8,p.x,j*4,2048))),
-                  dot(v,float4(unpack4(alpha,8,p.x,j*4,2048))));
+        if(Q==0) {
+            uint i=p.x*512+j;
+            s+=float2(dot(v,((device const float4 *)beta)[i]),dot(v,((device const float4 *)alpha)[i]));
+        } else s+=float2(dot(v,float4(unpack4(beta,Q,p.x,j*4,2048))),
+                  dot(v,float4(unpack4(alpha,Q,p.x,j*4,2048))));
     }
     s=simd_sum(s);
     if (!lane) {
@@ -96,6 +104,11 @@ kernel void recurrent_gates(device const uchar *beta,device const uchar *alpha,d
         g[p.y*32+p.x]=float2(exp((max(z,0.f)+log(1.f+exp(-abs(z))))*a[p.x]),logistic(s.x));
     }
 }
+#define GATES(Q,NAME) template [[host_name(NAME)]] kernel void recurrent_gate_projection<Q>(device const uchar *,device const uchar *,device const float4 *,device const float *,device const float *,device float2 *,uint2,uint);
+GATES(8,"recurrent_gates")
+GATES(17,"recurrent_bf16")
+GATES(0,"recurrent_f32")
+#undef GATES
 kernel void recurrent_norm(device float4 *y,device const float4 *gamma,device const float4 *z,
                            uint row [[threadgroup_position_in_grid]],uint lane [[thread_index_in_simdgroup]]) {
     uint i=row*32+lane;
@@ -287,16 +300,23 @@ kernel void ple_mix(device const float4 *key,device const float4 *query,device c
     for(uint j=lane;j<512;j+=32) gated[row*512+j]=value[row/4*512+j]*g;
 }
 
-kernel void ple_conv(device const float *values,device const half4 *w,device const float *gated,
+template<bool BF>
+inline float ple_coefficient(ushort v) {
+    return BF ? as_type<float>(uint(v)<<16) : float(as_type<half>(v));
+}
+template<bool BF>
+kernel void ple_conv_apply(device const float *values,device const ushort4 *w,device const float *gated,
                      device float *res,uint i [[thread_position_in_grid]]) {
     uint t=i/8192;
     float sum=0;
     for(uint k=0;k<4;++k) {
         uint lag=9-3*k;
-        if(t>=lag) sum+=values[i-lag*8192]*float(w[i%8192][k]);
+        if(t>=lag) sum+=values[i-lag*8192]*ple_coefficient<BF>(w[i%8192][k]);
     }
     res[i]+=gated[i]+sum*logistic(sum);
 }
+template [[host_name("ple_conv")]] kernel void ple_conv_apply<false>(device const float *,device const ushort4 *,device const float *,device float *,uint);
+template [[host_name("ple_conv_bf16")]] kernel void ple_conv_apply<true>(device const float *,device const ushort4 *,device const float *,device float *,uint);
 
 kernel void ple_history(device const float *last,device float *hist,uint i [[thread_position_in_grid]]) {
     hist[i]=last[i%9*8192+i/9];

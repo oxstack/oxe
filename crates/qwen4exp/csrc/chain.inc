@@ -1,33 +1,53 @@
 // The host gathers the two embedding inputs. The GPU publishes one
 // residual for the final CPU head, plus live decoder state and taps.
 #include "chain.h"
+// Quantized dense matrices must be in the CPU interleave consumed by
+// unpack4. Token and PLE embeddings are checked separately as raw rows.
+static bool chain_tensor(ggml_tensor *t,ggml_type type,int k,int n=1) {
+    return t && t->data && t->type==type && t->ne[0]==k && t->ne[1]==n &&
+           t->ne[2]==1 && t->ne[3]==1 && ggml_is_contiguous(t) &&
+           (type==GGML_TYPE_F32 || type==GGML_TYPE_F16 || type==GGML_TYPE_BF16 || fg_is_repacked(t));
+}
+
+static bool chain_projection(ggml_tensor *t,int k,int n) {
+    return chain_tensor(t,GGML_TYPE_Q8_0,k,n) || chain_tensor(t,GGML_TYPE_BF16,k,n) ||
+           chain_tensor(t,GGML_TYPE_Q5_K,k,n) || chain_tensor(t,GGML_TYPE_Q6_K,k,n);
+}
+
+static bool ple_layout(fg_ctx *c) {
+    auto &a=c->m->layers[1];
+    return chain_projection(a.ple_key,2048,8192) && chain_projection(a.ple_value,2048,2048) &&
+           chain_tensor(a.ple_norm_key,GGML_TYPE_F32,2048,4) && chain_tensor(a.ple_norm_query,GGML_TYPE_F32,2048,4) &&
+           chain_tensor(a.ple_norm_conv,GGML_TYPE_F32,2048,4) &&
+           (chain_tensor(a.ple_conv1d,GGML_TYPE_F16,4,8192) || chain_tensor(a.ple_conv1d,GGML_TYPE_BF16,4,8192)) &&
+           chain_tensor(c->p_l,GGML_TYPE_F32,73728);
+}
+
 static bool chain_layer(fg_ctx *c,int il,RecurrentLayer &r) {
     auto &a=c->m->layers[il];
-    auto check=[](ggml_tensor *t,ggml_type ty,int k,int n=1) {
-        return t && t->data && t->type==ty && t->ne[0]==k && t->ne[1]==n &&
-               t->ne[2]==1 && t->ne[3]==1 && ggml_is_contiguous(t) &&
-               (ty!=GGML_TYPE_Q8_0 || fg_is_repacked(t));
+    if(!chain_tensor(a.hc_attn_norm,GGML_TYPE_F32,2048,4) || !chain_tensor(a.hc_ffn_norm,GGML_TYPE_F32,2048,4) ||
+       !chain_tensor(a.hc_attn_down,GGML_TYPE_Q8_0,8192,256) || !(chain_tensor(a.hc_ffn_down,GGML_TYPE_Q8_0,8192,256) || chain_tensor(a.hc_ffn_down,GGML_TYPE_BF16,8192,256)) ||
+       !chain_tensor(a.hc_attn_up,GGML_TYPE_Q8_0,256,8192) || !chain_tensor(a.hc_ffn_up,a.hc_ffn_down->type,256,8192) ||
+       !chain_tensor(a.hc_attn_inject,GGML_TYPE_Q8_0,8192,4) || !chain_tensor(a.hc_ffn_inject,a.hc_ffn_down->type,8192,4) ||
+       !chain_tensor(a.ffn_gate_inp,GGML_TYPE_F32,2048,256) ||
+       !chain_tensor(a.ffn_gate_inp_shexp,GGML_TYPE_F32,2048) || !chain_tensor(a.ffn_gate_shexp,GGML_TYPE_Q8_0,2048,512) ||
+       !chain_tensor(a.ffn_up_shexp,GGML_TYPE_Q8_0,2048,512) || !chain_tensor(a.ffn_down_shexp,GGML_TYPE_Q8_0,512,2048) ||
+       !chain_projection(is_recr(il) ? a.ssm_out : a.wo,4096,2048)) return false;
+    auto projection=[&](ggml_tensor *t,int n) {
+        return chain_tensor(t,GGML_TYPE_Q8_0,2048,n) || chain_tensor(t,GGML_TYPE_BF16,2048,n);
     };
-    if(!check(a.hc_attn_norm,GGML_TYPE_F32,2048,4) || !check(a.hc_ffn_norm,GGML_TYPE_F32,2048,4) ||
-       !check(a.hc_attn_down,GGML_TYPE_Q8_0,8192,256) || !check(a.hc_ffn_down,GGML_TYPE_Q8_0,8192,256) ||
-       !check(a.hc_attn_up,GGML_TYPE_Q8_0,256,8192) || !check(a.hc_ffn_up,GGML_TYPE_Q8_0,256,8192) ||
-       !check(a.hc_attn_inject,GGML_TYPE_Q8_0,8192,4) || !check(a.hc_ffn_inject,GGML_TYPE_Q8_0,8192,4) ||
-       !check(a.ffn_gate_inp,GGML_TYPE_F32,2048,256) ||
-       !check(a.ffn_gate_inp_shexp,GGML_TYPE_F32,2048) || !check(a.ffn_gate_shexp,GGML_TYPE_Q8_0,2048,512) ||
-       !check(a.ffn_up_shexp,GGML_TYPE_Q8_0,2048,512) || !check(a.ffn_down_shexp,GGML_TYPE_Q8_0,512,2048) ||
-       !check(is_recr(il) ? a.ssm_out : a.wo,GGML_TYPE_Q8_0,4096,2048)) return false;
     if (is_recr(il)) {
-        if (!check(a.wqkv,GGML_TYPE_Q8_0,2048,8192) || !check(a.wqkv_gate,GGML_TYPE_Q8_0,2048,4096) ||
-       !check(a.ssm_conv1d,GGML_TYPE_F32,4,8192) || !check(a.ssm_dt,GGML_TYPE_F32,32) ||
-       !check(a.ssm_a,GGML_TYPE_F32,32) || !check(a.ssm_beta,GGML_TYPE_Q8_0,2048,32) ||
-       !check(a.ssm_alpha,GGML_TYPE_Q8_0,2048,32) || !check(a.ssm_norm,GGML_TYPE_F32,128) ||
-            !check(c->r_l[il],GGML_TYPE_F32,24576) || !check(c->s_l[il],GGML_TYPE_F32,524288)) return false;
-    } else if(!check(a.wq,GGML_TYPE_Q8_0,2048,8192) || !check(a.wk,GGML_TYPE_Q8_0,2048,512) ||
-              !check(a.wv,GGML_TYPE_Q8_0,2048,512) || !check(a.attn_q_norm,GGML_TYPE_F32,256) ||
-              !check(a.attn_k_norm,GGML_TYPE_F32,256) || !check(a.index_k_proj,GGML_TYPE_BF16,2048,128) ||
-              !check(a.index_q_proj,GGML_TYPE_BF16,2048,512) || !check(a.index_q_norm,GGML_TYPE_F32,128) ||
-              !check(a.index_k_norm,GGML_TYPE_F32,128) || !check(c->pk_l[il],GGML_TYPE_F16,128,c->n_ctx/4+1) ||
-              !check(c->ik_tail[il],GGML_TYPE_F16,128,32) ||
+        if (!chain_projection(a.wqkv,2048,8192) || !chain_projection(a.wqkv_gate,2048,4096) ||
+       !chain_tensor(a.ssm_conv1d,GGML_TYPE_F32,4,8192) || !chain_tensor(a.ssm_dt,GGML_TYPE_F32,32) ||
+       !chain_tensor(a.ssm_a,GGML_TYPE_F32,32) || !(projection(a.ssm_beta,32) || chain_tensor(a.ssm_beta,GGML_TYPE_F32,2048,32)) ||
+       !chain_tensor(a.ssm_alpha,a.ssm_beta->type,2048,32) || !chain_tensor(a.ssm_norm,GGML_TYPE_F32,128) ||
+            !chain_tensor(c->r_l[il],GGML_TYPE_F32,24576) || !chain_tensor(c->s_l[il],GGML_TYPE_F32,524288)) return false;
+    } else if(!chain_projection(a.wq,2048,8192) || !projection(a.wk,512) ||
+              !projection(a.wv,512) || !chain_tensor(a.attn_q_norm,GGML_TYPE_F32,256) ||
+              !chain_tensor(a.attn_k_norm,GGML_TYPE_F32,256) || !chain_tensor(a.index_k_proj,GGML_TYPE_BF16,2048,128) ||
+              !chain_tensor(a.index_q_proj,GGML_TYPE_BF16,2048,512) || !chain_tensor(a.index_q_norm,GGML_TYPE_F32,128) ||
+              !chain_tensor(a.index_k_norm,GGML_TYPE_F32,128) || !chain_tensor(c->pk_l[il],GGML_TYPE_F16,128,c->n_ctx/4+1) ||
+              !chain_tensor(c->ik_tail[il],GGML_TYPE_F16,128,32) ||
               c->kv_paged || !c->k_l[il] || !c->v_l[il] ||
               !c->k_l[il]->data || !c->v_l[il]->data ||
               c->k_l[il]->type!=GGML_TYPE_Q8_0 || c->v_l[il]->type!=GGML_TYPE_Q8_0 ||
@@ -77,10 +97,7 @@ static ggml_status chain_compute(fg_ctx *c,ggml_cgraph *gf,int rows,ggml_tensor 
     if(strcmp(embedding->name,"model.input_embed") || !check(embedding,GGML_TYPE_F32,2048,rows) ||
        !check(features,GGML_TYPE_F32,128,rows*16) || (hidden && hidden!=result) ||
        !check(result,GGML_TYPE_F32,2048,4,hidden ? rows : 1) ||
-       !check(a.ple_key,GGML_TYPE_BF16,2048,8192) || !check(a.ple_value,GGML_TYPE_BF16,2048,2048) ||
-       !check(a.ple_norm_key,GGML_TYPE_F32,2048,4) || !check(a.ple_norm_query,GGML_TYPE_F32,2048,4) ||
-       !check(a.ple_norm_conv,GGML_TYPE_F32,2048,4) || !check(a.ple_conv1d,GGML_TYPE_F16,4,8192) ||
-       !check(c->p_l,GGML_TYPE_F32,73728)) return full();
+       !ple_layout(c)) return full();
     for(int il=0;il<40;++il) if(!chain_layer(c,il,layers[il])) return full();
     std::vector<uint8_t> storage(ggml_graph_overhead_custom(nn,false)+1024);
     auto run=[&](int first,int limit) {
@@ -132,37 +149,25 @@ extern "C" bool fg_model_prepare_metal_ple(fg_model *m,uint64_t available) {
     return m->metal_ple!=nullptr;
 }
 
-// Use the dispatch checks themselves for persisted arithmetic admission.
-static bool ple_layout(fg_ctx *c) {
-    auto &a=c->m->layers[1];
-    auto check=[](ggml_tensor *t,ggml_type type,int k,int n=1) {
-        return t && t->data && t->type==type && t->ne[0]==k && t->ne[1]==n &&
-               t->ne[2]==1 && t->ne[3]==1 && ggml_is_contiguous(t) &&
-               (type==GGML_TYPE_F32 || type==GGML_TYPE_F16 || type==GGML_TYPE_BF16 || fg_is_repacked(t));
-    };
-    return check(a.ple_key,GGML_TYPE_BF16,2048,8192) && check(a.ple_value,GGML_TYPE_BF16,2048,2048) &&
-           check(a.ple_norm_key,GGML_TYPE_F32,2048,4) && check(a.ple_norm_query,GGML_TYPE_F32,2048,4) &&
-           check(a.ple_norm_conv,GGML_TYPE_F32,2048,4) && check(a.ple_conv1d,GGML_TYPE_F16,4,8192) &&
-           check(c->p_l,GGML_TYPE_F32,73728);
+static bool step_embedding_layout(ggml_tensor *t,int width) {
+    if(!t || !t->data || t->ne[0]!=width || !ggml_is_contiguous(t)) return false;
+    switch(t->type) {
+        case GGML_TYPE_IQ4_NL: case GGML_TYPE_BF16: case GGML_TYPE_F16:
+        case GGML_TYPE_Q4_0: case GGML_TYPE_Q8_0:
+            return !fg_is_repacked(t) && ggml_get_type_traits(t->type)->to_float;
+        default: return false;
+    }
 }
 
 static bool step_layout(fg_ctx *c) {
     auto &m=*c->m;
-    auto check=[](ggml_tensor *t,ggml_type type,int k,int n=1) {
-        return t && t->data && t->type==type && t->ne[0]==k && t->ne[1]==n &&
-               t->ne[2]==1 && t->ne[3]==1 && ggml_is_contiguous(t) &&
-               (type==GGML_TYPE_F32 || type==GGML_TYPE_F16 || type==GGML_TYPE_BF16 || fg_is_repacked(t));
-    };
-    if(!check(m.hc_head_norm,GGML_TYPE_F32,2048,4) ||
-       !check(m.hc_head_down,GGML_TYPE_Q8_0,8192,256) ||
-       !check(m.hc_head_up,GGML_TYPE_Q8_0,256,8192) ||
-       !check(m.output,GGML_TYPE_Q6_K,2048,N_VOCAB) ||
+    if(!chain_tensor(m.hc_head_norm,GGML_TYPE_F32,2048,4) ||
+       !(chain_tensor(m.hc_head_down,GGML_TYPE_Q8_0,8192,256) || chain_tensor(m.hc_head_down,GGML_TYPE_BF16,8192,256)) ||
+       !chain_tensor(m.hc_head_up,m.hc_head_down->type,256,8192) ||
+       !(chain_tensor(m.output,GGML_TYPE_Q6_K,2048,N_VOCAB) || chain_tensor(m.output,GGML_TYPE_Q5_K,2048,N_VOCAB) ||
+         chain_tensor(m.output,GGML_TYPE_Q8_0,2048,N_VOCAB)) ||
        !ple_layout(c)) return false;
-    auto valid=[](ggml_tensor *t,int width) {
-        return t && t->data && t->type==GGML_TYPE_IQ4_NL && t->ne[0]==width &&
-               ggml_is_contiguous(t) && ggml_get_type_traits(t->type)->to_float;
-    };
-    return valid(m.tok_embd,2048) && valid(m.per_layer_tok_embd,128);
+    return step_embedding_layout(m.tok_embd,2048) && step_embedding_layout(m.per_layer_tok_embd,128);
 }
 
 extern "C" bool fg_metal_chain_prepare();
@@ -188,8 +193,7 @@ static int run_step(fg_ctx *c,const int32_t *tokens,unsigned rows,unsigned base,
     for(int il=0;il<40;++il) if(!chain_layer(c,il,layers[il])) return 1;
     auto table=m.per_layer_tok_embd;
     auto valid=[](ggml_tensor *t,const int32_t *ids,unsigned n,int width) {
-        if(!t || !t->data || t->type!=GGML_TYPE_IQ4_NL || t->ne[0]!=width ||
-           !ggml_is_contiguous(t) || !ggml_get_type_traits(t->type)->to_float) return false;
+        if(!step_embedding_layout(t,width)) return false;
         for(unsigned i=0;i<n;++i) if(ids[i]<0 || ids[i]>=t->ne[1]) return false;
         return true;
     };

@@ -18,7 +18,9 @@ extern "C" void *fg_metal_prewarm_experts(void *const *bases,const size_t *slots
         if(!set) return nullptr;
         Buffer buffers[40]={};
         for(unsigned i=0;i<40;++i) {
-            if(slots[i]!=456*4096 && slots[i]!=464*4096) return nullptr;
+            // Rust has checked both formats. Bound the no-copy extent by
+            // three Q2_0 through three Q5_K matrices, page aligned.
+            if(slots[i]%4096 || slots[i]<216*4096 || slots[i]>528*4096) return nullptr;
             buffers[i]=qwen_scratch().borrow(dev,bases[i],slots[i]*256);
             if(!buffers[i]) return nullptr;
             [set addAllocation:buffers[i]];
@@ -434,7 +436,7 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
         unsigned group=rows<=4 ? rows : rows<=8 ? 8 : 13;
         auto dense=[&](ggml_tensor *t,Buffer x,Arg y,bool independent=false) {
             unsigned dims[]={unsigned(t->ne[0]),unsigned(t->ne[1]),rows,0};
-            auto fmt=t->type==GGML_TYPE_BF16 ? "17" : t->type==GGML_TYPE_Q6_K ? "6" : "8";
+            auto fmt=t->type==GGML_TYPE_BF16 ? "17" : t->type==GGML_TYPE_Q6_K ? "6" : t->type==GGML_TYPE_Q5_K ? "5" : "8";
             // Keep adjacent four-token tiles on the same output so they
             // can reuse packed cache lines without spilling accumulators.
             unsigned tile=t->type==GGML_TYPE_BF16 ? group : std::min(group,4u);
@@ -448,7 +450,7 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             start(name.c_str(),{weight(t),x,y},independent);
             // Match the output channels per SIMD group in step_mm.
             unsigned channels=small ? 1 : t->type==GGML_TYPE_Q8_0 ? (tile<=4 ? 4 : 2)
-                              : t->type==GGML_TYPE_Q6_K ? (tile<=2 ? 8 : tile<=4 ? 4 : tile<=8 ? 2 : 1) : 1;
+                              : t->type==GGML_TYPE_Q5_K ? 8 : t->type==GGML_TYPE_Q6_K ? (tile<=2 ? 8 : tile<=4 ? 4 : tile<=8 ? 2 : 1) : 1;
             bytes(3,dims,16);
             send(grouped ? 1 : tiles,dims[1]/channels,grouped ? 32*tiles : 32);
         };
@@ -461,6 +463,16 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             if(post) start("step_post_norm",{res,out,inj,weight(gamma),norm});
             else start("hc_norm",{res,weight(gamma),norm});
             send(rows*4);
+            if(down->type==GGML_TYPE_BF16) {
+                if(inject) {
+                    start("hc_inject_bf16",{weight(inject),norm,inj}); send(4,rows);
+                }
+                dense(down,norm,low);
+                start("hc_silu",{low}); flat(rows*256);
+                dense(raise,low,wide);
+                start("hc_mix",{norm,wide,mixed}); flat(rows*2048);
+                return;
+            }
             // A six-row tree fits a single projection without a padded tail.
             unsigned cols=rows==6 ? 6 : std::min(group,4u);
             auto hc="step_hc_"+std::to_string(cols);
@@ -540,7 +552,7 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
                 start("hc_norm",{res,weight(ple.qn),wide}); send(rows*4);
                 start("ple_mix",{norm,wide,out,proj}); send(rows*4);
                 start("hc_norm",{proj,weight(ple.cn),Arg(current,9*8192*4)}); send(rows*4);
-                start("step_ple",{current,weight(ple.conv),proj,res,paths}); flat(rows*8192);
+                start(ple.conv->type==GGML_TYPE_BF16 ? "step_ple_bf16" : "step_ple",{current,weight(ple.conv),proj,res,paths}); flat(rows*8192);
             }
             stage(Norm);
             mix(a.norm[0],a.down[0],a.up[0],a.inject[0],false);
@@ -566,7 +578,7 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
                 start("recurrent_conv",{b.conv,weight(a.conv),b.conv,q,b.key,v,paths});
                 // The first threadgroup sees three preceding columns.
                 send(64,rows);
-                start("recurrent_gates",{weight(a.beta),weight(a.alpha),mixed,weight(a.dt),weight(a.a),b.gate},true);
+                start(recurrentGates(a),{weight(a.beta),weight(a.alpha),mixed,weight(a.dt),weight(a.a),b.gate},true);
                 send(32,rows);
                 auto &prior=s.live ? old : b;
                 stage(Gdn);
@@ -672,20 +684,24 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             if(ok) [enc setBuffer:grid offset:gridOffset atIndex:5];
             send(1,1,rows<=4 ? rows*32 : 256);
             stage(GateUp);
-            start(e.gate==140*4096 ? "step_expert23" : "step_expert4",{l.arena,mixed,norm,tiles});
+            auto gateName=e.gate_format==5 ? "step_gate5" : "step_expert"+std::to_string(e.gate_format);
+            start(gateName.c_str(),{l.arena,mixed,norm,tiles});
             bytes(4,&e.gate,4);
             if(ok) [enc dispatchThreadgroupsWithIndirectBuffer:grid indirectBufferOffset:gridOffset
                        threadsPerThreadgroup:MTLSizeMake(expertThreads,1,1)];
             stage(SharedDown);
             dense(a.shared_down,up,out,true);
-            if(rows>1) {
+            bool fusedDown=rows==1 && e.down_format==5;
+            if(!fusedDown) {
                 stage(Down);
-                start(rows<=4 ? "step_down_small" : "step_expert5",{l.arena,norm,proj,tiles});
+                auto downName=e.down_format==5 ? (rows<=4 ? "step_down_small" : "step_expert5")
+                                               : "step_down"+std::to_string(e.down_format);
+                start(downName.c_str(),{l.arena,norm,proj,tiles});
                 bytes(4,&e.gate,4);
                 if(ok) [enc dispatchThreadgroupsWithIndirectBuffer:grid indirectBufferOffset:gridOffset+12
                            threadsPerThreadgroup:MTLSizeMake(expertThreads,1,1)];
             }
-            if(rows==1) {
+            if(fusedDown) {
                 stage(Down);
                 start("step_down_one",{l.arena,norm,picks});
                 bytes(3,e.offsets,sizeof(e.offsets)); bytes(4,&e.gate,4);

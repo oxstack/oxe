@@ -8,11 +8,45 @@ using Panel4 = half4;
 using PanelMatrix = simdgroup_half8x8;
 #endif
 
+#ifdef QWEN_GROUPED
+// Q2_K and Q2_0 retain GGML row order. Q3_K uses the very same 8x8
+// interleave as the CPU arena (make_block_q3_Kx8), never raw GGUF.
+inline float4 low_bit_weights(device const uchar *w,uint q,uint n,uint k,uint stride) {
+    if(q==42) {
+        w+=((n*stride+k)/64)*18;
+        uint code=w[2+k%64/4];
+        return float(*(device const half *)w)*(float4((uint4(code)>>uint4(0,2,4,6))&3)-1.f);
+    }
+    if(q==2) {
+        w+=((n*stride+k)/256)*84;
+        uint sm=w[k%256/16];
+        auto dm=(device const half *)(w+80);
+        uint bits=*(device const uint *)(w+16+k%256/128*32+k%32);
+        uchar4 codes=as_type<uchar4>((bits>>(k%128/32*2))&0x03030303u);
+        return (float(dm[0])*(sm&15))*float4(codes)-float(dm[1])*(sm>>4);
+    }
+    w+=(n/8*(stride/256)+k/256)*880;
+    uint r=n%8, g=k%256/16;
+    uint lo=(w[16+g%8*8+r]>>(g/8*4))&15;
+    uint hi=(w[80+g%4*8+r]>>(g/4*2))&3;
+    float d=float(((device const half *)w)[r])*(int(lo+16*hi)-32);
+    // Six eight-code stripes use the high six bits of X,Y,Z. The
+    // remaining two straddle X/Y and Y/Z in the low two bits.
+    auto p=(device const uint *)(w+112+(g/4*4+r/2)*48+r%2*8+k%8);
+    uint i=k%64/8;
+    uint bits=i<6 ? p[i/2*4]>>(5-i%2*3) :
+              i==6 ? (p[0]&0x03030303u)|((p[4]&0x01010101u)<<2) :
+                     ((p[4]>>1)&0x01010101u)|((p[8]&0x03030303u)<<1);
+    return d*(float4(as_type<uchar4>((bits&0x07070707u)^0x04040404u))-4.f);
+}
+#endif
+
 // Each thread unpacks two aligned eight-code segments from the CPU cache.
 // Keep scales in float until the final conversion to the matrix operand.
 inline Panel4 unpack4(device const uchar *w, uint q, uint n, uint k, uint stride) {
     uint r = n % 8, j = k % 256 / 8;
 #ifdef QWEN_GROUPED
+    if (q==2 || q==3 || q==42) return Panel4(low_bit_weights(w,q,n,k,stride));
     if (q == 17) {
         ushort4 bits=*(device const ushort4 *)(w+(n*stride+k)*2);
         return Panel4(as_type<float4>(uint4(bits)<<16));
@@ -161,6 +195,7 @@ PANEL(6)
 PANEL(8)
 PANEL(16)
 #ifdef QWEN_GROUPED
+PANEL(5)
 PANEL(17)
 #endif
 

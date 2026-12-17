@@ -6,7 +6,7 @@ struct ggml_tensor;
 // No mapping is retained after the graph call returns.
 struct ExpertView {
     void *base;
-    uint32_t slot, gate;
+    uint32_t slot, gate, gate_format, down_format;
     uint32_t offsets[256];
     uint32_t window_preview;
     void *buffer,*residency;
