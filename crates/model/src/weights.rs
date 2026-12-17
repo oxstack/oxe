@@ -174,6 +174,30 @@ impl Mapping {
         // SAFETY: within the mapping.
         unsafe { std::slice::from_raw_parts(self.ptr.add(off), len) }
     }
+    /// Issue bounded, read-only readahead for the selected expert in our file mapping.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn hint_expert(&self, w: &WeightRef, expert: usize, page: usize) {
+        if expert >= w.n_expert || page == 0 {
+            return;
+        }
+        let bytes = w.expert_bytes();
+        let Some(start) = w
+            .ptr
+            .checked_sub(self.ptr as usize)
+            .and_then(|off| off.checked_add(expert * bytes))
+        else {
+            return;
+        };
+        let Some(end) = start.checked_add(bytes).filter(|&end| end <= self.len) else {
+            return;
+        };
+        let off = start - start % page;
+        // SAFETY: expert * bytes <= w.bytes, the page-aligned range is in this
+        // live mapping, and WILLNEED cannot change the mapped contents.
+        unsafe {
+            libc::madvise(self.ptr.add(off).cast(), end - off, libc::MADV_WILLNEED);
+        }
+    }
     fn advise(&self, advice: i32) {
         // SAFETY: advisory on our own mapping.
         unsafe { libc::madvise(self.ptr as *mut libc::c_void, self.len, advice) };
@@ -1500,6 +1524,7 @@ impl WeightStore {
         }
         timing.record("lookup", t);
 
+        let mini_moe = cfg!(target_os = "linux") && g.header.architecture() == Some("minicpm5_moe");
         let built = hdr.is_none();
         let (map, hdr) = match hdr {
             Some((f, h)) => {
@@ -1581,13 +1606,18 @@ impl WeightStore {
 
         let (arena, data_off) = match opt.backing {
             Backing::File => {
-                #[cfg(target_os = "linux")]
-                if opt.thp_collapse {
-                    map.advise(libc::MADV_HUGEPAGE);
-                    map.advise(25 /* MADV_COLLAPSE */);
+                // Compare the actual packed mapping, including tensor padding.
+                // Warming the whole file can evict the pages we are about to read.
+                let oversized =
+                    mini_moe && mem_available_bytes().is_some_and(|free| map.len() as u64 > free);
+                if !oversized {
+                    #[cfg(target_os = "linux")]
+                    if opt.thp_collapse {
+                        map.advise(libc::MADV_HUGEPAGE);
+                        map.advise(25 /* MADV_COLLAPSE */);
+                    }
+                    map.advise(libc::MADV_WILLNEED);
                 }
-                // Warm page-cache readahead on file-backed mmap for faster cold Turn-1 on 16 GiB laptops.
-                map.advise(libc::MADV_WILLNEED);
                 info.backing = "file".into();
                 (map, hdr.data_off as usize)
             }

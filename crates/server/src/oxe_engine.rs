@@ -273,6 +273,52 @@ impl OxeEngine {
         depth: usize,
         cache_dir: Option<std::path::PathBuf>,
     ) -> std::result::Result<OxeEngine, String> {
+        Self::open_with_policy(
+            model,
+            head,
+            cpus,
+            prefill_cpus,
+            ubatch,
+            n_ctx,
+            depth,
+            cache_dir,
+            false,
+        )
+    }
+
+    /// Budget the discovered sidecar before opening either weight arena.
+    /// Leave discovery unchanged when the host cannot report headroom.
+    pub fn tight_moe(model: &Path, draft: &Path, ctx: usize, target_kv: usize) -> bool {
+        fn estimate(model: &Path, draft: &Path, ctx: usize, target_kv: usize) -> Option<bool> {
+            let available = crate::cow_pool::headroom()?;
+            let companion = gguf::Gguf::open(draft).ok()?;
+            let bytes = |path: &Path| usize::try_from(std::fs::metadata(path).ok()?.len()).ok();
+            let draft_kv =
+                usize::try_from(model::dflash::draft_kv_bytes(&companion.header, ctx)?).ok()?;
+            Some(companion_exceeds_budget(
+                available,
+                ctx,
+                bytes(model)?,
+                bytes(draft)?,
+                target_kv,
+                draft_kv,
+            ))
+        }
+        cfg!(target_os = "linux") && estimate(model, draft, ctx, target_kv) == Some(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_with_policy(
+        model: &Path,
+        head: Option<&Path>,
+        cpus: &[usize],
+        prefill_cpus: Option<&[usize]>,
+        ubatch: usize,
+        n_ctx: usize,
+        depth: usize,
+        cache_dir: Option<std::path::PathBuf>,
+        pressure_sam: bool,
+    ) -> std::result::Result<OxeEngine, String> {
         // OXE_WEIGHTS / OXE_WEIGHTS_BACKING=file|anon override; otherwise when OXE_THP != 0 and
         // MemAvailable has >= 2 GiB headroom over the weight file, promote to Backing::Anon
         // (chunked copy + MADV_HUGEPAGE -> 2 MiB AnonHugePages); else Backing::File + thp_collapse.
@@ -281,6 +327,15 @@ impl OxeEngine {
         let source = model::load::source_path(requested);
         let model = source.as_ref();
         let (backing, thp_collapse) = model::weights::resolve_thp_backing(model)?;
+        // Process-wide MemAvailable can exceed the cgroup budget.
+        let backing = if pressure_sam
+            && std::env::var_os("OXE_WEIGHTS").is_none()
+            && std::env::var_os("OXE_WEIGHTS_BACKING").is_none()
+        {
+            model::weights::Backing::File
+        } else {
+            backing
+        };
         let opt = LoadOptions {
             threads: cpus.len().max(1),
             backing,
@@ -502,12 +557,13 @@ impl OxeEngine {
                 (eng, None, Some(drv), None, None)
             }
         } else if depth > 0
-            && ((plan.desc.arch_kind() == model::desc::Arch::Nanbeige
-                && plan.desc.num_loops >= 2
-                && model::engine::nanbeige_spec_env_enabled())
+            && (pressure_sam
+                || (plan.desc.arch_kind() == model::desc::Arch::Nanbeige
+                    && plan.desc.num_loops >= 2
+                    && model::engine::nanbeige_spec_env_enabled())
                 || (plan.desc.transformer.is_some() && model::dflash::sam_enabled_from_env()))
         {
-            let max_sam = if plan.desc.transformer.is_some() {
+            let max_sam = if pressure_sam || plan.desc.transformer.is_some() {
                 depth.min(model::engine::MAX_LANES - 1)
             } else {
                 model::engine::MAX_LANES - 1
@@ -525,6 +581,14 @@ impl OxeEngine {
                 },
                 verify_nthreads,
             )?;
+            #[cfg(target_os = "linux")]
+            let eng = {
+                let mut eng = eng;
+                if pressure_sam {
+                    eng.enable_expert_hints();
+                }
+                eng
+            };
             let mut drv = NanbeigeSpecDriver::new(plan.desc.n_embd, loop1_d, max_sam);
             drv.loop1_enabled &= plan.desc.num_loops >= 2;
             eprintln!(
@@ -4059,6 +4123,41 @@ fn scratch_admission_tracks_writes() {
         server.per_lane_scratch_bytes(1)
     );
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+fn companion_exceeds_budget(
+    free: usize,
+    ctx: usize,
+    target: usize,
+    draft: usize,
+    kv: usize,
+    draft_kv: usize,
+) -> bool {
+    crate::cow_pool::require(
+        Some(free),
+        &[target, draft, kv, draft_kv, crate::cow_pool::reserve(ctx)],
+    )
+    .is_err()
+}
+
+#[test]
+fn companion_pressure_boundary() {
+    let ctx = 16384;
+    let available = (8694 + 823 + 448 + 80 + 512) << 20;
+    let tight =
+        |free| companion_exceeds_budget(free, ctx, 8694 << 20, 823 << 20, 448 << 20, 80 << 20);
+    assert!(tight(7 << 30));
+    assert!(tight(available - 1));
+    assert!(!tight(available));
+    assert!(!tight(24 << 30));
+    assert!(companion_exceeds_budget(
+        usize::MAX,
+        ctx,
+        usize::MAX,
+        1,
+        0,
+        0
+    ));
 }
 
 #[cfg(test)]

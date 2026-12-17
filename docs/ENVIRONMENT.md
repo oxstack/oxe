@@ -87,7 +87,7 @@ The supervisor passes through explicit `OMP_NUM_THREADS`, `KMP_BLOCKTIME`,
 | `OXE_ECHO_COMPACT_BYTES` | server/src/echo.rs | bytes; unset or unparsable: 4194304 | compaction threshold of the echo store (`--echo-compact-bytes`) | option |
 | `OXE_FLASH_PF_PROTECT_HOT` | server/src/flash_engine.rs | `1` enables (after trim); unset or other: off | Flash engine: hot-resident protection in batched prefill ops (`--flash-pf-protect-hot`) | experiment |
 | `OXE_MTP_GUARD` | server/src/mtp_guard.rs | `off`, `0`, `RATIO` or `RATIO:WINDOW:COOLDOWN`; defaults 256 and 512; unset: no guard; read at each call | turns speculative drafting off while the acceptance ratio is below RATIO (`--mtp-guard`) | tuning |
-| `OXE_MTP_FROM` | server/src/oxe_engine.rs | path to a GGUF; unset: sidecar head or the model itself | load the MTP block from another GGUF of the same shape | experiment |
+| `OXE_MTP_FROM` | server/src/main.rs, server/src/oxe_engine.rs | path to a GGUF; unset: sidecar head or the model itself | load the MTP block from another GGUF of the same shape | experiment |
 | `OXE_MTP_DRAFT_VOCAB` | server/src/oxe_engine.rs | path to a ranking file; unset: the sidecar's stored vocabulary | restricted-vocabulary draft head from this ranking | experiment |
 | `OXE_MTP_DRAFT_K` | server/src/oxe_engine.rs | integer; unset or unparsable: none | row count passed with `OXE_MTP_DRAFT_VOCAB` to the draft-vocabulary loader | experiment |
 | `OXE_IDLE_SPIN_US` | server/src/oxe_engine.rs | microseconds; unset or unparsable: 200 | how long idle decode workers spin before sleeping | tuning |
@@ -110,7 +110,7 @@ Switches that select an arithmetic path are part of the state cache identity (`s
 | `OXE_PLANE_HEAD` | kernels-sys/src/lib.rs | auto, `off`, `0` or `false` disables | Exact Q6_K top-two CPU head for Qwen4-35B and MiniCPM5-15B on Linux AArch64. Multi-lane verification prefers the wide GEMV when available. Model load prepares the head (asynchronously for Qwen4, with packed GEMV until ready) using a reclaimable unnamed file under HOME (398 or 210 MiB respectively, removed on model close). Falls back to exhaustive GEMV for full logits, unsupported FP modes or unavailable storage. `OXE_ASM_KERNELS=off` builds the C++ path. | tuning |
 | `OXE_KV_TYPE` | model/src/engine/kv8.rs | `f16` (default except Nanbeige), `k8`, `v8`, `kv8` / `q8_0` (Nanbeige default), `k8v4` / `q4_0` (lossy Q8 keys + Q4 values). Explicit `--oxe-kv-quant` overrides it | KV cache element type; a bad value is an error | experiment |
 | `OXE_KV_VPAD` | model/src/engine.rs | integer, at most 4096; unset or unparsable: 32 | padding of V^T rows off the n_ctx stride | experiment |
-| `OXE_KV_V_THP` | model/src/engine.rs | `0` off; anything else or unset: on | transparent huge page advice on the V cache; no layout or result change | tuning |
+| `OXE_KV_V_THP` | model/src/engine.rs, server/src/main.rs | `0` disables THP. Defaults to on except when the Linux server skips an automatic MiniCPM5 companion under memory pressure | transparent huge page advice on the V cache; no layout or result change | tuning |
 | `OXE_KV8_FUSED` | model/src/engine/kv8.rs | `0` = off; anything else or unset: on | int8 KV: fused reads, or the first-version dequantise-to-scratch path | experiment |
 | `OXE_KV8_PV` | model/src/engine/kv8.rs | `fast` (default), `ref`, `i16`, `i8`; unknown: `fast` with a warning | kernel of the fused V . p for int8 V; `i16` and `i8` are lossy | experiment |
 | `OXE_KV8_PV_MODE` | model/src/engine/fattn.rs | `fast`, `i16` (default in `:fast`/`:turbo`), `i8`; unset/unknown: `i16` in `:fast`/`:turbo`, always `fast` in `:strict` | overrides sink/tail-pinned `i8mm` USMMLA Q8_0 PV mode for `:fast`/`:turbo` decode/verify (`:strict` always stays lossless `fast`) | experiment |
@@ -156,7 +156,7 @@ Switches that select an arithmetic path are part of the state cache identity (`s
 | `OXE_QWEN4_TURBO_GAP_LOCK` | server/src/qwen4_engine.rs | optional top-two logit gap in (0, 4.5), default 4.5 | Tightens the default Qwen4 turbo relaxation taper and lock for both verify walks. Other tiers and explicit nondefault locks are unchanged. Smaller gaps can reduce draft acceptance. | experiment |
 | `OXE_DFLASH2_HYBRID_TREE` | server/src/qwen4_engine.rs | `0` disables; `1` or unset: on | merges SAM (`min>=2`) + N-gram history branches into unified best-first DFlash2 verify trees | experiment |
 | `OXE_DFLASH2_MAX_CTX` | model/src/dflash.rs | integer or `0`/`unlimited`; default `8192` | caps KV ring buffer capacity for full-attention DFlash2 models omitting `sliding_window` | tuning |
-| `OXE_DFLASH2_MODEL` | server/src/oxe_engine.rs, server/src/qwen4_engine.rs | path to a DFlash2 GGUF | default DFlash2 draft model path when `--draft-model` is omitted | option |
+| `OXE_DFLASH2_MODEL` | server/src/main.rs, server/src/oxe_engine.rs, server/src/qwen4_engine.rs | path to a DFlash2 GGUF | default DFlash2 draft model path when `--draft-model` is omitted | option |
 | `OXE_DFLASH_NPU` | model/src/dflash_npu.rs | `auto` (default), `1`/`on`/`w8`/`q4k` (optional `:perop`/`:hold`), or `0`/`off` | Hexagon v73 HMX offload (`OXN_GF_SWIGLU` + fused QKV/O/fc) for DFlash2 / DSpark speculative drafters | experiment |
 | `OXE_DFLASH2_QUANT` | model/src/dflash.rs | `q4_k` (default), `q8_0` or `bf16` | Qwen4 DFlash2 loads BF16 backbone weights as mixed Q4_K/Q8_0 by default. `bf16` keeps the backbone in BF16. Combined with `OXE_METAL=sme`, eligible Apple SME2 draft projections use BFMOPA with BF16-rounded activations. This may change proposals and acceptance. Target verification is unchanged. | experiment |
 | `OXE_DFLASH2_ROPE` | model/src/dflash.rs | `neox` or `norm`; default `neox` | optional RoPE layout override for DFlash2 drafters | experiment |
@@ -173,7 +173,7 @@ Switches that select an arithmetic path are part of the state cache identity (`s
 | `OXE_DSPARK_LOG` | model/src/dflash.rs | any value enables; unset: off | per-request DSpark acceptance and timing summary on stderr | tuning |
 | `OXE_DSPARK_MARKOV` | model/src/dflash.rs | `0` disables; `1` or unset: on | Markov transition hint for DSpark draft confidence calibration | experiment |
 | `OXE_DSPARK_MAX_CTX` | model/src/dflash.rs | integer ring-buffer size; unset: built-in default | caps DSpark draft KV cache ring length | tuning |
-| `OXE_DSPARK_MODEL` | server/src/oxe_engine.rs | path to a DSpark GGUF | default DSpark draft model path when `--draft-model` is omitted | option |
+| `OXE_DSPARK_MODEL` | server/src/main.rs, server/src/oxe_engine.rs | path to a DSpark GGUF | default DSpark draft model path when `--draft-model` is omitted | option |
 | `OXE_DSPARK_OPT_STOP` | model/src/dflash.rs | `0` disables; `1` or unset: on | enables optimal speculative draft-length stopping in DSpark | experiment |
 | `OXE_DSPARK_PROF` | model/src/dflash.rs | any value enables; unset: off | per-phase DSpark draft timing breakdown on stderr | tuning |
 | `OXE_DSPARK_QUANT` | model/src/dflash.rs | `f16`, `q8`, or `auto`; default `q8` | weight precision of the MiniCPM5 DSpark drafter | experiment |
