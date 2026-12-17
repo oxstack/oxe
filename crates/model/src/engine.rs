@@ -1583,6 +1583,8 @@ pub struct Engine<'a> {
     moe_next: AtomicUsize,
     /// L1-fused expert-parallel MoE decode (`OXE_MOE_FUSED=0` disables for A/B; default ON).
     moe_fused: bool,
+    #[cfg(target_os = "linux")]
+    hint_page: usize,
     verify_panels: bool,
     conv_state: Raw<f32>,
     ssm_state: Raw<f32>,
@@ -2680,6 +2682,8 @@ impl<'a> Engine<'a> {
             pf_degrade: 0.0,
             moe_next: AtomicUsize::new(0),
             moe_fused: moe_fused_default(),
+            #[cfg(target_os = "linux")]
+            hint_page: 0,
             #[cfg(feature = "llm-vulkan")]
             vulkan: None,
             #[cfg(all(feature = "llm-vulkan", target_os = "linux"))]
@@ -3488,6 +3492,16 @@ impl<'a> Engine<'a> {
         self.dec_fused_dn
     }
 
+    /// Prefetch only selected experts when the packed target cannot stay resident.
+    #[cfg(target_os = "linux")]
+    pub fn enable_expert_hints(&mut self) {
+        if self.ws.info.backing == "file" {
+            // SAFETY: sysconf takes a numeric selector only.
+            self.hint_page =
+                usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap_or(0);
+        }
+    }
+
     /// L1-fused expert-parallel MoE decode (bit-identical, eliminates 1 barrier per MoE layer).
     /// Default on at construction (`OXE_MOE_FUSED=0` = off).
     pub fn set_moe_fused(&mut self, on: bool) {
@@ -3598,7 +3612,11 @@ impl<'a> Engine<'a> {
             let nt = self.plan.nthreads;
             // Hybrid Wave-1 + Wave-2 cooperative split (k > nt && k % nt != 0) uses 1 internal
             // barrier per MoE layer (net 0 barrier delta vs unfused, full 12-core balance).
-            if d.n_expert_used > nt && d.n_expert_used % nt != 0 {
+            #[cfg(target_os = "linux")]
+            let streaming = self.hint_page != 0;
+            #[cfg(not(target_os = "linux"))]
+            let streaming = false;
+            if !streaming && d.n_expert_used > nt && d.n_expert_used % nt != 0 {
                 0
             } else {
                 (0..d.n_layer).filter(|&il| !d.layer_is_dense(il)).count()
@@ -12012,6 +12030,16 @@ impl<'a> Engine<'a> {
         active
     }
 
+    #[cfg(target_os = "linux")]
+    fn hint_routed_expert(&self, l: usize, expert: usize) {
+        let layer = self.layer(l).moe();
+        for id in [layer.gate_exps, layer.up_exps, layer.down_exps] {
+            self.ws
+                .arena
+                .hint_expert(self.w(id), expert, self.hint_page);
+        }
+    }
+
     /// L1-fused expert-parallel MoE decode (`OXE_MOE_FUSED=1`):
     /// - 1-lane with `k % nt == 0`: static expert partitioning + static `down_shexp` row split.
     /// - 1-lane with `k > nt && k % nt != 0`: hybrid Wave-1 L1-fused (`full = k - k % nt` whole
@@ -12086,8 +12114,14 @@ impl<'a> Engine<'a> {
                 return n;
             }
         }
+        // A cold expert can stall a static partition. Use the existing
+        // shared queue on file-backed, oversubscribed targets even at T=1.
+        #[cfg(target_os = "linux")]
+        let streaming = self.hint_page != 0;
+        #[cfg(not(target_os = "linux"))]
+        let streaming = false;
         let k0 = tss[0].k_eff;
-        if n == 1 && k0 % nt == 0 {
+        if n == 1 && !streaming && k0 % nt == 0 {
             let j0 = k0 * tid / nt;
             let j1 = k0 * (tid + 1) / nt;
             for j in j0..j1 {
@@ -12100,7 +12134,7 @@ impl<'a> Engine<'a> {
             self.moe_fused_shexp_chunk(tss, l, r0..r1, &mut sh_quantized, nt);
             return n;
         }
-        if n == 1 && k0 > nt && k0 % nt != 0 {
+        if n == 1 && !streaming && k0 > nt && k0 % nt != 0 {
             // Wave 1 (no barrier): each of the `nt` threads runs `full / nt` whole L1-fused experts.
             let rem = k0 % nt;
             let full = k0 - rem;
@@ -12332,6 +12366,16 @@ impl<'a> Engine<'a> {
                 }
             }
             t0.moe_tasks = expanded;
+        }
+        // Each worker builds the same ordered list. Stripe the reads across
+        // workers and skip the second half of split experts. No extra barrier.
+        #[cfg(target_os = "linux")]
+        if streaming {
+            for &(expert, half) in tss[0].moe_tasks.iter().skip(tid).step_by(nt) {
+                if half != 2 {
+                    self.hint_routed_expert(l, expert as usize);
+                }
+            }
         }
         let n_exp = tss[0].moe_tasks.len();
         let ng = ne / 8;
@@ -14442,6 +14486,59 @@ mod w4c_oryon_tests {
             trace: false,
             profile: false,
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn file_expert_hints_preserve_plain_verify_and_replay_logits() {
+        let (dir, path) = test_dir("file-hints");
+        let (plan, anon, pool) = build_parts(&path, &dir, 4);
+        let mut plain = Engine::new(&plan, &anon, test_cfg()).unwrap();
+        plain.enable_expert_hints();
+        assert_eq!(plain.hint_page, 0);
+        let tokens = [3, 10, 17, 24, 31, 38, 45, 52];
+        let expected: Vec<_> = tokens
+            .iter()
+            .map(|&t| {
+                plain.step(&pool, t);
+                plain.logits().to_vec()
+            })
+            .collect();
+        let file = WeightStore::load(
+            Gguf::open(&path).unwrap(),
+            &plan,
+            &LoadOptions {
+                cache_dir: Some(dir.join("cache")),
+                backing: Backing::File,
+                sha_from_env: false,
+                ..LoadOptions::default()
+            },
+        )
+        .unwrap();
+        let mut eng = Engine::with_options(
+            &plan,
+            &file,
+            test_cfg(),
+            EngineOptions {
+                verify_lanes: 8,
+                mtp: None,
+                kv_type: None,
+            },
+        )
+        .unwrap();
+        eng.set_moe_fused(true);
+        eng.enable_expert_hints();
+        assert_ne!(eng.hint_page, 0);
+        eng.verify(&pool, &tokens);
+        for (i, row) in expected.iter().enumerate() {
+            assert!(same_bits(eng.logits_lane(i), row), "verify lane {i}");
+        }
+        eng.commit(3);
+        for i in 3..tokens.len() {
+            eng.step(&pool, tokens[i]);
+            assert!(same_bits(eng.logits(), &expected[i]), "replay position {i}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
