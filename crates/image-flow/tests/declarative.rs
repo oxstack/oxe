@@ -554,3 +554,32 @@ fn flux_vae_without_post_quant() {
     assert_eq!((rgb.width, rgb.height), (16, 16));
     assert_eq!(rgb.data, vec![128; 16 * 16 * 3]);
 }
+
+#[test]
+fn additional_ir_profiles() {
+    for variant in [Variant::Klein4B, Variant::QwenImage] {
+        let spec = families::miniature(variant);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model.safetensors");
+        save(&path, &spec, &fixture(&spec));
+        let runner = Runner::open(spec, &path).unwrap();
+        assert_eq!(runner.dit_status(), ExecutionStatus::RecognizedPending);
+        let latent = values(if variant == Variant::Klein4B { 512 } else { 64 }, &mut 5);
+        let run = |context: &[f32]| {
+            runner
+                .velocity(Step {
+                    latent: &latent,
+                    height: 2,
+                    width: 2,
+                    time: 0.4,
+                    context,
+                    pooled: None,
+                    guidance: None,
+                })
+                .unwrap()
+        };
+        let first = run(&values(3 * 256, &mut 1));
+        assert_eq!(first.len(), latent.len());
+        assert_ne!(first, run(&[0.; 3 * 256]));
+    }
+}

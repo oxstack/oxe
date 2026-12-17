@@ -14,17 +14,26 @@ struct Binding {
 }
 
 /// Only the current projection is expanded to FP32.
-pub(super) struct Weights {
+pub struct Weights {
     source: Source,
     bindings: HashMap<String, Binding>,
 }
 
 impl Runner {
-    /// Compile a fixed production or miniature profile against a single local file.
     pub fn open(spec: ArchitectureSpec, path: &Path) -> Result<Self> {
+        Self::with_backend(spec, path)
+    }
+}
+impl<K: ImageKernels> Runner<K> {
+    /// Compile a fixed production or miniature profile against a single local file.
+    pub fn with_backend(spec: ArchitectureSpec, path: &Path) -> Result<Self> {
         if !matches!(
             spec.variant,
-            Variant::ZImageTurbo | Variant::Schnell | Variant::Dev
+            Variant::ZImageTurbo
+                | Variant::Schnell
+                | Variant::Dev
+                | Variant::Klein4B
+                | Variant::QwenImage
         ) || (spec != families::miniature(spec.variant) && spec != families::spec(spec.variant))
         {
             return Err("unsupported DiT profile".into());
@@ -84,17 +93,32 @@ impl Runner {
             head_dim: hd,
             mlp: spec.intermediate as usize,
         };
+        let format = match source {
+            Source::Safe(_) => Format::SafeTensors,
+            Source::Gguf(_) => Format::Gguf,
+        };
+        let w = Weights { source, bindings };
         Ok(Self {
-            plan: Plan::compile(&spec)?,
+            ops: ir::compile(&spec)?,
+            kernels: K::prepare(&w, format)?,
             spec,
             dims,
-            w: Weights { source, bindings },
+            w,
         })
     }
 }
 
 impl Weights {
-    pub(super) fn get(&self, name: &str) -> Result<Vec<f32>> {
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.bindings.keys().map(String::as_str)
+    }
+    /// Logical matrix dimensions without materializing a projection.
+    pub fn matrix_shape(&self, name: &str) -> Option<[usize; 2]> {
+        let binding = self.bindings.get(name)?;
+        let count: usize = binding.pieces.iter().map(|(_, n)| n).sum();
+        Some([count / binding.width, binding.width])
+    }
+    pub fn get(&self, name: &str) -> Result<Vec<f32>> {
         let b = self
             .bindings
             .get(name)
@@ -162,6 +186,9 @@ impl Weights {
         let name = format!("{path}.weight");
         let w = self.get(&name)?;
         let k = self.bindings[&name].width;
+        if !x.len().is_multiple_of(k) {
+            return Err(format!("invalid input for {path}"));
+        }
         let bias = format!("{path}.bias");
         let b = if self.bindings.contains_key(&bias) {
             self.get(&bias)?
@@ -178,5 +205,80 @@ impl Weights {
             }
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn cross_attention_program() {
+        // Two 64-wide image queries, three independent text K/V pairs.
+        // Zero queries give uniform weights. Identity V and output projections
+        // make the update exactly the mean of the three context rows.
+        let mut data = Vec::new();
+        let mut header = serde_json::json!({});
+        let mut bindings = HashMap::new();
+        for (path, n) in [("query", 64), ("memory", 128), ("out", 64)] {
+            let name = format!("{path}.weight");
+            let start = data.len();
+            for i in 0..n * n {
+                data.extend((if i / n == i % n { 1f32 } else { 0. }).to_le_bytes());
+            }
+            header[&name] =
+                serde_json::json!({"dtype":"F32","shape":[n,n],"data_offsets":[start,data.len()]});
+            bindings.insert(
+                name.clone(),
+                Binding {
+                    pieces: vec![(name, n * n)],
+                    width: n,
+                },
+            );
+        }
+        let json = header.to_string();
+        let mut file = (json.len() as u64).to_le_bytes().to_vec();
+        file.extend(json.as_bytes());
+        file.extend(data);
+        let w = Weights {
+            source: Source::Safe(image_vae::SafeTensors::from_bytes(file).unwrap()),
+            bindings,
+        };
+        let mut spec = families::miniature(Variant::QwenImage);
+        spec.text.context_width = 128;
+        let runner = Runner {
+            spec,
+            dims: Dims {
+                hidden: 64,
+                head_dim: 32,
+                heads: 2,
+                mlp: 128,
+            },
+            ops: vec![
+                Op::Patchify(Layout::ChannelFirst),
+                Op::Linear(X, A, "query".into()),
+                Op::Linear(T, B, "memory".into()),
+                Op::Attention(Attention::Cross, A, B),
+                Op::Linear(A, A, "out".into()),
+                Op::Residual(X, A, None),
+                Op::Scheduler { reverse: false },
+            ],
+            kernels: Cpu,
+            w,
+        };
+        let mut context = vec![17.; 3 * 128];
+        for (row, v) in context.chunks_mut(128).zip([1., 3., 8.]) {
+            row[64..].fill(v);
+        }
+        let step = || Step {
+            height: 2,
+            width: 4,
+            latent: &[0.; 128],
+            time: 0.75,
+            context: &context,
+            pooled: None,
+            guidance: None,
+        };
+        assert_eq!(runner.velocity(step()).unwrap(), vec![4.; 128]);
+        assert_eq!(runner.euler(step(), 0.25).unwrap(), vec![-2.; 128]);
     }
 }
