@@ -333,6 +333,8 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_DSPARK_MAX_CTX", Kind::Any),
     ("OXE_DSPARK_MODEL", Kind::Any),
     ("OXE_DSPARK_OPT_STOP", Kind::Any),
+    ("OXE_DSPARK_PLAIN_COOLDOWN", Kind::Any),
+    ("OXE_ELASTIC_TEAM", Kind::Any),
     ("OXE_DSPARK_PROF", Kind::Any),
     ("OXE_DSPARK_QUANT", Kind::Any),
     ("OXE_DSPARK_SAM", Kind::Any),

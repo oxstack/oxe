@@ -476,15 +476,19 @@ impl OxeEngine {
                     verify_nthreads,
                     batch_rows,
                 )?;
-                let drv = DsparkDriver::new(&mut eng, dmodel, depth)?;
+                let mut drv = DsparkDriver::new(&mut eng, dmodel, depth)?;
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                let prefer_plain = std::env::var("OXE_DSPARK_PLAIN_COOLDOWN").as_deref() == Ok("1");
                 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-                let drv = {
-                    let mut drv = drv;
-                    if plan.desc.arch == "minicpm5_moe" && oxe_metal::resident_enabled() {
-                        drv.guard.prefer_plain_cooldown();
-                    }
-                    drv
-                };
+                let prefer_plain = oxe_metal::resident_enabled();
+                #[cfg(not(all(
+                    any(target_os = "linux", target_os = "macos"),
+                    target_arch = "aarch64"
+                )))]
+                let prefer_plain = false;
+                if plan.desc.arch == "minicpm5_moe" && prefer_plain {
+                    drv.guard.prefer_plain_cooldown();
+                }
                 eprintln!(
                     "oxe-server: DSpark speculative decoding on ({} layers, block {}, depth {}, lanes {}, verify_threads {}, quant {}, markov {}, stop {}, sam={}, 2block={}, taps {:?})",
                     drv.model.cfg.n_layer,

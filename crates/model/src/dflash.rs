@@ -9963,7 +9963,6 @@ impl DsparkGuard {
 
     /// Favor single-token target steps when measured neural throughput
     /// falls below plain decode. The exact SAM arm still runs first.
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     pub fn prefer_plain_cooldown(&mut self) {
         self.low_streak_trigger = 1;
         self.cooldown_tiers = [64, 96, 128];
@@ -24520,9 +24519,8 @@ mod tests {
         );
     }
 
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     #[test]
-    fn resident_dspark_restores_neural_drafting_after_a_cooldown() {
+    fn plain_dspark_restores_neural_drafting_after_a_cooldown() {
         let mut guard = DsparkGuard::new();
         guard.prefer_plain_cooldown();
         assert!(!guard.should_bypass_neural());

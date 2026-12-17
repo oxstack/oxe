@@ -143,7 +143,7 @@ fn default_qwen4_thread_tiers_from(
     }
     let dec = total_cpus.saturating_sub(2).clamp(4, 8);
     let batch = if total_cpus >= 10 {
-        (total_cpus - 4).clamp(8, 12)
+        server::cpu_pools::batch_width(total_cpus, (total_cpus - 4).clamp(8, 12))
     } else {
         total_cpus
     };
