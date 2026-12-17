@@ -3931,6 +3931,17 @@ impl Qwen4Engine {
         })
     }
 
+    // A lazy argmax row borrows the last verifier output until the copy succeeds.
+    fn materialize_logits(&mut self) -> Result<()> {
+        if let Some(row) = self.logits_dirty_row {
+            self.ctx
+                .verify_copy_logits_row(row, &mut self.logits)
+                .map_err(EngineError)?;
+            self.logits_dirty_row = None;
+        }
+        Ok(())
+    }
+
     /// Flush any deferred blk.40 prefill/prompt-lookup catch-up pass.
     fn flush_mtp_catchup(&mut self) -> Result<()> {
         #[cfg(feature = "flash-npu")]
@@ -6752,6 +6763,10 @@ impl Engine for Qwen4Engine {
         if self.expert_path.is_none() || self.state_id.is_none() {
             return false;
         }
+        if let Err(err) = self.materialize_logits() {
+            eprintln!("qwen4: skipping hibernation, could not copy logits: {err}");
+            return false;
+        }
         self.release_accelerators();
         self.ctx.release_prefill_scratch();
         self._model.release_weight_pages();
@@ -6846,8 +6861,10 @@ impl Engine for Qwen4Engine {
         Ok(())
     }
     fn release_accelerators(&mut self) {
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        release_metal_scratch();
+        if let Err(err) = self.materialize_logits() {
+            eprintln!("qwen4: could not copy logits before accelerator release: {err}");
+            return;
+        }
         #[cfg(feature = "flash-npu")]
         {
             // Tear down in strict reverse dependency order so Hexagon FastRPC CDSP PDs close
@@ -6866,6 +6883,8 @@ impl Engine for Qwen4Engine {
         unsafe {
             self.ctx.set_expert_fn(None, std::ptr::null_mut());
         }
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        release_metal_scratch();
         // 2. Stop prewarm thread and drop `_experts` BEFORE `_npu` (hot experts hold rpcmem).
         if let Some(mut exp) = self._experts.take() {
             exp.stop_prewarm();
@@ -7025,6 +7044,16 @@ impl Engine for Qwen4Engine {
         self.prefill_inner(tokens, true, None)
     }
     fn on_idle(&mut self) {
+        if let Err(err) = self.materialize_logits() {
+            eprintln!("qwen4: skipping idle eviction, could not copy logits: {err}");
+            return;
+        }
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            // Drain advancement and detach the queue before the pools discard their arenas.
+            self.ctx.release_metal_step();
+            release_metal_scratch();
+        }
         let freed_scratch = self.ctx.release_prefill_scratch();
         self._model.release_cold_mmap_pages();
         if freed_scratch > 0 {
@@ -7039,7 +7068,7 @@ impl Engine for Qwen4Engine {
                 / (1024.0 * 1024.0 * 1024.0);
             let hot_gib = exp.hot_tier_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
             eprintln!(
-                "qwen4-r4: released idle CPU expert arena ({cpu_gib:.2} GiB MADV_DONTNEED; retained {hot_gib:.2} GiB hot rpcmem)"
+                "qwen4-r4: released idle CPU expert arena ({cpu_gib:.2} GiB; retained {hot_gib:.2} GiB hot rpcmem)"
             );
         }
     }
@@ -7466,12 +7495,8 @@ impl Engine for Qwen4Engine {
         base + mtp_extra
     }
     fn save_state(&mut self, w: &mut dyn Write) -> Result<()> {
+        self.materialize_logits()?;
         self.flush_mtp_catchup()?;
-        if let Some(row) = self.logits_dirty_row.take() {
-            self.ctx
-                .verify_copy_logits_row(row, &mut self.logits)
-                .map_err(EngineError)?;
-        }
         self.ctx.save_compact_to(w).map_err(state_io_error)?;
         write_f32_le(w, &self.logits).map_err(state_io_error)?;
         if let Some(m) = &self.mtp {
@@ -8460,6 +8485,107 @@ mod tests {
             r2.timings.cache_n > 0,
             "session state must survive spec_rewind + plain decode without being dropped"
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires resident Qwen4-35B, OXE_MODEL_QWEN4 and Metal"]
+    fn native_metal_owned_kv_radix_replay() {
+        let path = std::env::var_os("OXE_MODEL_QWEN4").unwrap();
+        let mut engine = Qwen4Engine::open_with_mtp(Path::new(&path), 512, 8, 8, 3, &[]).unwrap();
+        engine.ctx.force_owned_kv_for_test();
+        let mut prompt: Vec<u32> = (42..298).collect();
+        engine.prefill(&prompt).unwrap();
+        for token in 298..302 {
+            engine.decode(token).unwrap();
+            prompt.push(token);
+        }
+        assert_ne!(engine.ctx.metal_step_widths() & 2, 0);
+        // The radix tail (including a complete pooled key) is saved before the snapshot.
+        let mut cache = crate::cache::PrefixCache::new(2);
+        cache.park_budget = 512 << 20;
+        cache.adopt(&prompt, false);
+        cache.park_whole(&mut engine).unwrap();
+        assert_eq!(cache.parked_lengths(), [prompt.len()]);
+        let expected = engine.decode(302).unwrap().to_vec();
+        assert!(expected.iter().all(|v| v.is_finite()));
+
+        // Leave a different owned tail live right up to the first load.
+        engine.reset();
+        let mut other = prompt[..256].to_vec();
+        engine.prefill(&other).unwrap();
+        for token in 400..404 {
+            engine.decode(token).unwrap();
+            other.push(token);
+        }
+        cache.adopt(&other, false);
+        cache.skip_park_once = true;
+        prompt.push(302);
+        assert_eq!(cache.prepare(&mut engine, &prompt, true).unwrap(), 260);
+        assert!(engine.decode(302).unwrap() == expected);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires resident Qwen4-35B, OXE_MODEL_QWEN4 and Metal"]
+    fn native_metal_idle_and_hibernate_replay() {
+        fn rss_kib() -> u64 {
+            let out = std::process::Command::new("/bin/ps")
+                .args(["-o", "rss=", "-p", &std::process::id().to_string()])
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            std::str::from_utf8(&out.stdout)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap()
+        }
+        let path = std::env::var_os("OXE_MODEL_QWEN4").unwrap();
+        let mut engine = Qwen4Engine::open_with_mtp(Path::new(&path), 512, 8, 8, 3, &[]).unwrap();
+        let prompt: Vec<u32> = (42..196).collect();
+        engine.prefill(&prompt).unwrap();
+        let first = engine.decode(196).unwrap().to_vec();
+        let second = engine.decode(197).unwrap().to_vec();
+        let third = engine.decode(198).unwrap().to_vec();
+        assert!(first
+            .iter()
+            .chain(&second)
+            .chain(&third)
+            .all(|v| v.is_finite()));
+        engine.reset();
+        engine.prefill(&prompt).unwrap();
+        // Request a lazy verifier row even when the CPU plane head is ineligible.
+        let mut winner = 0;
+        engine
+            .prefill_inner(&[196], false, Some(&mut winner))
+            .unwrap();
+        assert_eq!(winner, crate::sampling::argmax(&first));
+        assert_ne!(engine.ctx.metal_step_widths() & 2, 0);
+        assert_eq!(engine.logits_dirty_row, Some(0));
+        // A failed copy must leave both the marker and the verifier available for retry.
+        engine.logits_dirty_row = Some(1);
+        assert!(!engine.hibernate());
+        assert_eq!(engine.logits_dirty_row, Some(1));
+        engine.logits_dirty_row = Some(0);
+        let before = rss_kib();
+        engine.on_idle();
+        // Require more than incidental scratch savings on this 18 GiB arena.
+        let after = rss_kib();
+        eprintln!("idle RSS KiB {before} -> {after}");
+        assert!(before.saturating_sub(after) >= 1 << 20);
+        assert_eq!(engine.logits_dirty_row, None);
+        assert!(engine.logits == first);
+        engine
+            .prefill_inner(&[197], false, Some(&mut winner))
+            .unwrap();
+        assert_eq!(winner, crate::sampling::argmax(&second));
+        assert_eq!(engine.logits_dirty_row, Some(0));
+        assert!(engine.hibernate());
+        assert_eq!(engine.logits_dirty_row, None);
+        assert!(engine.logits == second);
+        engine.admit_request(198, 1).unwrap();
+        assert!(engine.decode(198).unwrap() == third);
     }
 
     #[cfg(target_os = "macos")]

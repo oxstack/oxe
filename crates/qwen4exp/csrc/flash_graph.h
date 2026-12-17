@@ -191,6 +191,11 @@ int fg_ctx_copy_state(fg_ctx * dst, const fg_ctx * src);
 void fg_head_rows(fg_ctx * c, int lane, const uint32_t * ids, size_t n);
 uint32_t fg_ctx_pos(const fg_ctx * c);
 // raw state (fg_ctx_state_bytes bytes) and the token history: save / load a whole sequence state
+void fg_ctx_finish_state(const fg_ctx *c);
+#ifdef __APPLE__
+void fg_ctx_release_metal_step(fg_ctx *c);
+void fg_ctx_force_owned_kv_for_test(fg_ctx *c);
+#endif
 void * fg_ctx_state_data(fg_ctx * c);
 void fg_ctx_get_tokens(const fg_ctx * c, int32_t * out);
 void fg_ctx_set_tokens(fg_ctx * c, const int32_t * toks, uint32_t n);

@@ -484,13 +484,13 @@ fn parse_u64(s: &str) -> Option<u64> {
 /// Validate one value; Ok(effective) or Err(why).
 fn check_one(name: &str, kind: Kind, v: &str) -> Result<serde_json::Value, String> {
     use serde_json::Value as J;
-    // The native step policy defaults on and compares the raw bytes.
-    // Do not report a padded "1" as enabled when the graph would reject it.
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    if name == "OXE_METAL_QWEN_STEP" && v != v.trim() {
-        return Err(format!("{name}={v:?}: 0 or 1 without whitespace"));
-    }
-    let t = v.trim();
+    // Match metal_option in flash_graph.cpp, including vertical tabs.
+    let t = match name {
+        "OXE_METAL" | "OXE_METAL_RESIDENT" | "OXE_METAL_QWEN_PREFILL" | "OXE_METAL_QWEN_STEP" => {
+            v.trim_matches(|c: char| c.is_ascii_whitespace() || c == '\x0b')
+        }
+        _ => v.trim(),
+    };
     // an empty value is read as unset (the default) by the number and word readers; not by the 0/1 switches
     // (`v != "0"`: empty = ON, which is not the default of OXE_PF_GROUP_UNALIGNED): those must say 0 or 1
     if t.is_empty() && !matches!(kind, Kind::Any | Kind::Bool01) {
@@ -619,17 +619,25 @@ fn m1_baseline_is_sufficient_only_on_macos() {
 
 #[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
 #[test]
-fn qwen_step_accepts_only_native_boolean_values() {
-    let check = |v: &str| check_env(&[("OXE_METAL_QWEN_STEP".into(), v.into())]);
-    for (v, enabled) in [("0", false), ("1", true)] {
-        let report = check(v);
+fn metal_policy_normalizes_case_and_padding() {
+    let check = |key: &str, v: &str| check_env(&[(key.into(), v.into())]);
+    for v in ["AUTO", "  AuTo\t"] {
+        let report = check("OXE_METAL", v);
         assert!(report.errors.is_empty() && report.warnings.is_empty());
-        assert_eq!(
-            report.effective["OXE_METAL_QWEN_STEP"]["effective"],
-            enabled
-        );
+        assert_eq!(report.effective["OXE_METAL"]["effective"], "auto");
     }
-    for v in ["", "auto", "2", " 1"] {
-        assert_eq!(check(v).errors.len(), 1);
+    for key in [
+        "OXE_METAL_QWEN_STEP",
+        "OXE_METAL_QWEN_PREFILL",
+        "OXE_METAL_RESIDENT",
+    ] {
+        for (v, enabled) in [("0", false), ("1", true), (" 1 ", true), ("\t0\n", false)] {
+            let report = check(key, v);
+            assert!(report.errors.is_empty() && report.warnings.is_empty());
+            assert_eq!(report.effective[key]["effective"], enabled);
+        }
+        for v in ["", "auto", "2", "1 0"] {
+            assert_eq!(check(key, v).errors.len(), 1);
+        }
     }
 }
