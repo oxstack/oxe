@@ -206,7 +206,7 @@ fn qwen4_native_default_and_explicit_dflash2() {
         args.next()?.as_str()
     };
     assert_eq!(arg("native", "--spec-type"), Some("mtp"));
-    assert_eq!(arg("native", "--draft"), Some("3"));
+    assert_eq!(arg("native", "--draft"), None);
     assert_eq!(arg("native", "--draft-model"), None);
     assert_eq!(arg("external", "--draft-model"), draft.to_str());
     assert_eq!(arg("external", "--spec-type"), Some("draft-dflash2"));

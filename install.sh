@@ -10,6 +10,9 @@ usage() {
     echo '  --check probes hardware only. --dry-run prints the plan without network or writes.'
     echo '  Installation and scheduled updates require GitHub CLI (gh attestation verify).'
     echo '  Defaults to ~/.local and ~/.local/share/oxe/model.gguf. Weights are opt-in.'
+    echo '  32 GiB: --with-model qwen4 downloads Qwen4-35B-A3B UD-Q4_K_S.'
+    echo '  16 GiB: use --model with a local Qwen4-35B-A3B Q3_K_XXS GGUF.'
+    echo '  Text uses the lossless base alias. Image models default to :fast.'
     echo '  --with-model overrides OXE_WITH_MODEL. auto selects by RAM (8/15/30 GiB).'
     echo '  --model-dir overrides OXE_MODEL_DIR (default ${XDG_DATA_HOME:-$HOME/.local/share}/oxe/models).'
 }
@@ -64,7 +67,7 @@ probe() {
         recommended=minicpm5
     elif [ "$kb" -ge 8388608 ]; then
         recommended=nanbeige
-        echo 'oxe: choose Nanbeige4.3-3B. Allow 16 GiB+ for 15B and 32 GiB+ for 35B.' >&2
+        echo 'oxe: choose Nanbeige4.3-3B. Allow 16 GiB+ for 15B or Qwen4 Q3_K_XXS and 32 GiB+ for UD-Q4_K_S.' >&2
     else
         die 'requires at least 8 GiB RAM'
     fi
@@ -75,6 +78,9 @@ probe() {
         tier=16; limit=13G; ctx=16384; ubatch=2048
     else
         tier=8; limit=6G; ctx=4096; ubatch=512
+    fi
+    if [ "$tier" = 16 ] && [ "$platform" = linux ]; then
+        echo '16 GiB option: --model /path/to/Qwen4-35B-A3B-Q3_K_XXS.gguf. Full residency needs headroom (up to 14.24 GiB measured peak, 0 B swap). The 13G service may stream experts.'
     fi
     if [ "$npu" = none ]; then
         # Two grouped prompt microbatches share the 16 GiB M2 with the
@@ -479,7 +485,7 @@ main() {
     fi
     args="--alias $alias --host 127.0.0.1 --port 8090 --ctx-size $ctx --ubatch-size $ubatch --oxe-npu-prefill $npu"
     if [ -n "$with_model" ] && [ "$preset" = qwen4 ]; then
-        args="$args --spec-type mtp --draft 3"
+        args="$args --spec-type mtp"
     fi
     lib=$prefix/lib/oxe
     units=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user

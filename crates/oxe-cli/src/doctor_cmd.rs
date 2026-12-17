@@ -418,6 +418,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         ..Default::default()
     };
     hardware(&mut r);
+    server::upgrade::doctor(&mut r.tips);
     r.service = svc.join().unwrap_or_default();
     (r.health, r.models) = probe.join().unwrap_or_default();
     if r.service

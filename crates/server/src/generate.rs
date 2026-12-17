@@ -4040,6 +4040,8 @@ impl<E: Engine> Worker<E> {
         want_yield: &mut dyn FnMut() -> bool,
     ) -> Result<bool, GenError> {
         if !run.prefill_only {
+            self.engine
+                .set_strict_greedy(p.sampling.temperature == 0.0 && !p.fast_mode.is_fast());
             self.engine.set_decode_mode(if run.copy_until > 0 {
                 FastMode::Strict
             } else {

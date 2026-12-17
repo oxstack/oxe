@@ -136,7 +136,8 @@ OXE_WITH_MODEL=auto sh install.sh --dry-run --with-model qwen4 --model-dir "my m
 contains out "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf -> $root/my models/qwen4/Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf"
 contains out "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00002-of-00002.gguf -> $root/my models/qwen4/Qwen4-35B-A3B-UD-Q4_K_S-00002-of-00002.gguf"
 if grep -Eq 'DFlash2|--draft-model' out; then exit 1; fi
-contains out '--spec-type mtp --draft 3'
+contains out '--spec-type mtp'
+if grep -q -- '--draft 3' out; then exit 1; fi
 OXE_WITH_MODEL=auto sh install.sh --dry-run --with-model minicpm5 --model-dir "my models" >out
 contains out "https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B-GGUF/resolve/main/MiniCPM5-15B-A2.5B-Q4_K_M.gguf -> $root/my models/minicpm5/MiniCPM5-15B-A2.5B-Q4_K_M.gguf"
 contains out "https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B-DSpark-GGUF/resolve/main/MiniCPM5-15B-A2.5B-DSpark.gguf -> $root/my models/minicpm5/MiniCPM5-15B-A2.5B-DSpark.gguf"
@@ -259,8 +260,8 @@ contains "$dir/Qwen4-35B-A3B-UD-Q4_K_S-00002-of-00002.gguf" fixture
 sh install.sh --with-model auto --model-dir "my models" >out
 if grep -q huggingface network; then exit 1; fi
 contains add.log "models add $first --id qwen4 --ctx 262144"
-contains "$unit" '--spec-type mtp --draft 3'
-if grep -q -- '--draft-model' "$unit"; then exit 1; fi
+contains "$unit" '--spec-type mtp'
+if grep -q -- '--draft' "$unit"; then exit 1; fi
 contains systemctl.log 'restart oxe.service'
 contains systemctl.log 'is-active --quiet oxe.service'
 contains network '127.0.0.1:8090/health'
@@ -285,7 +286,7 @@ rm -f systemctl.log
 os=Darwin arch=arm64 mock_ram=8589934592 sh install.sh --check >out 2>err
 contains out '8 GiB unified RAM'
 contains err 'Nanbeige4.3-3B'
-contains err '16 GiB+ for 15B and 32 GiB+ for 35B'
+contains err '16 GiB+ for 15B or Qwen4 Q3_K_XXS and 32 GiB+ for UD-Q4_K_S'
 agents=$HOME/Library/LaunchAgents
 os=Darwin arch=arm64 sh install.sh --prefix "$root/optout" --model 'my % model.gguf' --no-auto-update >out
 [ ! -e "$agents/eu.oxstack.oxe.update.plist" ]
@@ -312,7 +313,7 @@ contains launchctl.log "bootstrap gui/$(id -u) $agent"
 touch running
 os=Darwin arch=arm64 sh install.sh --with-model qwen4 >out
 contains "$agents/eu.oxstack.oxe.plist" '<string>mtp</string>'
-contains "$agents/eu.oxstack.oxe.plist" '<string>--draft</string>'
+if grep -q -- '<string>--draft</string>' "$agents/eu.oxstack.oxe.plist"; then exit 1; fi
 if grep -q -- '--draft-model' "$agents/eu.oxstack.oxe.plist"; then exit 1; fi
 os=Darwin arch=arm64 mock_ram=8589934592 sh install.sh --with-model auto >out
 contains add.log 'Nanbeige4.3-3B-Q6_K.gguf --id nanbeige --ctx 4096'

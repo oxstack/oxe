@@ -412,7 +412,7 @@ mod service {
             _ => Err("cannot query user systemd, use --no-restart for manual installs".into()),
         }
     }
-    pub fn restart() -> Result<()> {
+    pub fn restart(_changed: bool) -> Result<()> {
         if !Command::new("systemctl")
             .args(["--user", "restart", "oxe.service"])
             .status()?
@@ -444,8 +444,30 @@ mod service {
             .status
             .success())
     }
-    pub fn restart() -> Result<()> {
+    pub fn restart(changed: bool) -> Result<()> {
         let label = target()?;
+        if changed {
+            // kickstart reuses the cached ProgramArguments and environment.
+            let path = server::upgrade::unit_path().ok_or("missing LaunchAgent path")?;
+            let (domain, _) = label.rsplit_once('/').ok_or("invalid launch domain")?;
+            if active()?
+                && !Command::new("launchctl")
+                    .args(["bootout", &label])
+                    .status()?
+                    .success()
+            {
+                return Err("launchctl bootout failed".into());
+            }
+            if !Command::new("launchctl")
+                .args(["bootstrap", domain])
+                .arg(path)
+                .status()?
+                .success()
+            {
+                return Err("launchctl bootstrap failed".into());
+            }
+            return Ok(());
+        }
         // Avoid kickstart -k, allow the old process to terminate gracefully.
         let pid = || -> Result<Option<String>> {
             let out = Command::new("launchctl").args(["print", &label]).output()?;
@@ -544,6 +566,7 @@ fn install(
     };
     let mut changed = Vec::new();
     let mut attempted = false;
+    let mut unit = None;
     let result = (|| -> Result<()> {
         for name in &names {
             let live = prefix.join(name);
@@ -579,9 +602,16 @@ fn install(
             fs::rename(stage.join(name), &live)?;
             changed.push((live, backup));
         }
+        if !names.is_empty() && version(tag.trim_start_matches('v'))?.precedence.0 >= [0, 9, 0] {
+            unit = server::upgrade::migrate_unit()?;
+            if unit.is_some() {
+                server::upgrade::reload()?;
+            }
+            server::upgrade::migrate_models();
+        }
         if let Some(url) = restart {
             attempted = true;
-            service::restart()?;
+            service::restart(unit.is_some())?;
             healthy(url)?;
         }
         if let Some(channel) = save {
@@ -603,8 +633,14 @@ fn install(
                 failures.push(format!("{}: {e}", live.display()))
             }
         }
+        let reload = unit.is_some();
+        if let Some(change) = unit {
+            if let Err(e) = server::upgrade::restore(change) {
+                failures.push(e.to_string());
+            }
+        }
         if attempted {
-            if let Err(e) = service::restart() {
+            if let Err(e) = service::restart(reload) {
                 failures.push(e.to_string())
             }
         }

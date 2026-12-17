@@ -248,7 +248,7 @@ fn cpu_count(flag: &str, list: &str) -> Result<usize, String> {
 fn qwen4_report(model: &Path, args: &[String], parsed: &Parsed) -> Result<Value, String> {
     let mut kv_quant = None;
     let mut ubatch_opt: Option<usize> = None;
-    let mut depth = parsed.draft_n_max;
+    let depth = parsed.draft_n_max;
     let draft_model = parsed.draft_model.as_deref();
     let spec_disabled = parsed.spec_mtp == Some(false);
     let mut npu_prefill: Option<String> = None;
@@ -365,7 +365,6 @@ fn qwen4_report(model: &Path, args: &[String], parsed: &Parsed) -> Result<Value,
             arguments.extend(["--draft-model".into(), draft.display().to_string()]);
         } else if has_mtp {
             arguments.extend(["--spec-type".into(), "mtp".into()]);
-            depth.get_or_insert(3);
         } else if draft_model.is_some() {
             arguments.extend(["--draft-model".into(), "none".into()]);
         }

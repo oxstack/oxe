@@ -12,6 +12,7 @@ pub mod qwen4_batch;
 pub mod route_repair;
 #[path = "spec_tree.rs"]
 mod spec_tree;
+
 use model::dflash::horizon;
 
 use crate::engine::{Engine, EngineError, FastMode, Result};
@@ -21,6 +22,10 @@ use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
+
+pub fn native_mtp_depth(pin: Option<usize>) -> usize {
+    spec_tree::depth(pin, spec_tree::LINUX_ARM && spec_tree::budget().is_some())
+}
 
 // Marginal cost of an extra verify lane in a 256-expert MoE (~6 extra unique experts/layer +
 // draft pass) is ~35-40% of a 1-token decode, so require both per-step confidence >= 0.45 and
@@ -2892,6 +2897,7 @@ pub struct Qwen4Engine {
     state_id: Option<String>,
     arith_id: String,
     spec_enabled: bool,
+    strict_greedy: bool,
     mtp: Option<Qwen4Mtp>,
     dflash2: Option<Qwen4DFlash2>,
     // After a RAM rewind the context owns the authoritative token rows.
@@ -3322,7 +3328,7 @@ impl Qwen4Engine {
                 )
             };
         }
-        let mtp = if mtp_attached {
+        let mut mtp = if mtp_attached {
             match ctx.mtp_init() {
                 Ok(()) => {
                     qwen4exp::mtp_graph::set_verify_cache(true);
@@ -3516,6 +3522,14 @@ impl Qwen4Engine {
         } else {
             None
         };
+        // Residency is known only after admitting expert slabs.
+        if spec_tree::LINUX_ARM && !experts.as_ref().is_some_and(|e| e.is_fully_resident()) {
+            if let Some(m) = &mut mtp {
+                m.budget = None;
+                m.max_depth = m.max_depth.min(3);
+                m.depth = m.max_depth;
+            }
+        }
         // Only overlap shexp ahead of routed experts when residency < 90% (frequent NVMe misses);
         // at >= 90% residency, zero-barrier FG_FUSE_COMB is faster.
         let overlap_shexp = experts.as_ref().is_some_and(|e| e.quota_per_layer < 230);
@@ -3672,6 +3686,7 @@ impl Qwen4Engine {
             state_id: if profile_graph { None } else { state_id },
             arith_id,
             spec_enabled: spec_depth > 0,
+            strict_greedy: false,
             pending_history: false,
             lookup: PromptLookup {
                 native_sam: (mtp.is_some() && model::dflash::sam_enabled_from_env())
@@ -5629,8 +5644,8 @@ impl Qwen4Engine {
             return Err(EngineError(format!("token {token} out of vocab")));
         }
 
-        let cpu_tree = cfg!(all(target_os = "linux", target_arch = "aarch64"))
-            && self.mtp.as_ref().is_some_and(|m| m.budget.is_some());
+        let cpu_tree =
+            spec_tree::LINUX_ARM && self.mtp.as_ref().is_some_and(|m| m.budget.is_some());
         let max_nodes = (1 + max_draft).min(MTP_TREE_MAX_NODES);
         let mtp_info = self
             .mtp
@@ -5768,7 +5783,10 @@ impl Qwen4Engine {
                     self._experts
                         .as_ref()
                         .is_some_and(|e| e.is_fully_resident()),
-                    sampler.is_none() && choose.is_none() && !self.is_fast_mode_active(),
+                    self.strict_greedy
+                        && sampler.is_none()
+                        && choose.is_none()
+                        && !self.is_fast_mode_active(),
                     pl_chosen,
                     self.spec_cost.marginal_verify_ms(6, 6., false),
                     mtp.calibration.expensive_verify(),
@@ -6647,6 +6665,9 @@ impl Engine for Qwen4Engine {
             }
         }
     }
+    fn set_strict_greedy(&mut self, enabled: bool) {
+        self.strict_greedy = enabled;
+    }
     fn set_decode_mode(&mut self, mode: FastMode) {
         self.set_fast_mode(mode);
         if let Some(exp) = &self._experts {
@@ -7014,7 +7035,7 @@ impl Engine for Qwen4Engine {
         if self.dflash2.is_some()
             || self.mtp.is_none()
             || sampler.p.has_fixed_seed()
-            || self.mtp.as_ref().is_some_and(|m| m.budget.is_some())
+            || (!spec_tree::LINUX_ARM && self.mtp.as_ref().is_some_and(|m| m.budget.is_some()))
         {
             let rank = if !sampler.p.adjusts_logits() && sampler.p.temperature > 0.0 {
                 sampler.p.top_k
