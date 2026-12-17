@@ -97,15 +97,15 @@ impl Inventory {
         let name = filename(path)?;
         let mut budget = HEADER_LIMIT;
         if name.ends_with(".gguf") {
-            let g = gguf::Gguf::open(path).map_err(Diagnostic::header)?;
-            if let Some(arch) = g.header.architecture() {
+            let header = gguf_header(path)?;
+            if let Some(arch) = header.architecture() {
                 if self.config.is_null() {
                     self.config = serde_json::json!({});
                 }
                 self.config["gguf_architecture"] = Value::String(arch.into());
             }
             let mut ranges = Vec::new();
-            for t in &g.header.tensors {
+            for t in &header.tensors {
                 let bytes = t.checked_bytes().ok_or_else(Diagnostic::overflow)?;
                 ranges.push((
                     t.offset,
@@ -258,4 +258,51 @@ fn unique_map<'de, D: Deserializer<'de>>(
         }
     }
     d.deserialize_map(Unique)
+}
+
+// Check both table counts before parse_header can reserve memory. Grow the
+// prefix geometrically so small headers need only one bounded read-ahead.
+// Offsets are always validated against the actual file, not the prefix.
+fn gguf_header(path: &Path) -> Result<gguf::Header> {
+    let mut file = fs::File::open(path).map_err(Diagnostic::header)?;
+    let length = file.metadata().map_err(Diagnostic::header)?.len();
+    if length < 24 {
+        return Err(Diagnostic::header("short GGUF header"));
+    }
+    let mut fixed = [0u8; 24];
+    file.read_exact(&mut fixed).map_err(Diagnostic::header)?;
+    let count = |bytes: &[u8]| -> Result<u64> {
+        Ok(u64::from_le_bytes(
+            bytes.try_into().map_err(Diagnostic::header)?,
+        ))
+    };
+    if count(&fixed[8..16])? > 100_000 || count(&fixed[16..])? > 16_384 {
+        return Err(Diagnostic::header(
+            "GGUF tensor or metadata count exceeds inventory limit",
+        ));
+    }
+    let limit = usize::try_from(
+        length.min(u64::try_from(HEADER_LIMIT).map_err(|_| Diagnostic::overflow())?),
+    )
+    .map_err(|_| Diagnostic::overflow())?;
+    let mut prefix = fixed.to_vec();
+    let mut next = 64 * 1024usize;
+    loop {
+        let start = prefix.len();
+        prefix.resize(next.min(limit), 0);
+        file.read_exact(&mut prefix[start..])
+            .map_err(Diagnostic::header)?;
+        match gguf::parse_header(&prefix) {
+            Ok(header) => {
+                gguf::check_bounds(&header, length).map_err(Diagnostic::header)?;
+                return Ok(header);
+            }
+            Err(e) if prefix.len() == limit => {
+                return Err(Diagnostic::header(format!(
+                    "invalid or oversized GGUF header: {e}"
+                )))
+            }
+            Err(_) => next = next.checked_mul(2).ok_or_else(Diagnostic::overflow)?,
+        }
+    }
 }
