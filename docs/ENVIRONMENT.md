@@ -121,6 +121,7 @@ Switches that select an arithmetic path are part of the state cache identity (`s
 | `OXE_ATTN_FUSED_MIN_KV` | model/src/engine.rs | integer; unset or unparsable: 4096 | multi-lane cutoff of the fused attention | experiment |
 | `OXE_ATTN_FUSED_1LANE_MIN_KV` | model/src/engine.rs | integer; unset or unparsable: 16384 | single-lane cutoff of the fused attention | experiment |
 | `OXE_ATTN_FUSED_CH` | model/src/engine/fattn.rs | integer, clamped to 128..=4096 and rounded down to a multiple of 32; default 256 | positions per fused attention work item | experiment |
+| `OXE_ATTN_CERT_ZERO` | model/src/engine.rs | `1` enables, default off | Build the live Quest index from 4096 cached KV8 tokens. For dense fused attention report certified full 64-key pages skipped and positions with zero weights across all columns on engine drop. | experiment |
 | `OXE_ATTN_STATS` | model/src/engine.rs | any value enables; unset: off | counts 32-position probability blocks of the tiled decode attention | tuning |
 | `OXE_DEC_ATTN_PAD` | model/src/engine.rs | `0` = off; anything else or unset: on | column padding of the decode attention scratch | experiment |
 | `OXE_DEC_FUSED_DN` | model/src/engine.rs | `0` = off; anything else or unset: on | fused 4-row delta-net step in decode and verify | experiment |

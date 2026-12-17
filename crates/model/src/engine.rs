@@ -396,6 +396,33 @@ fn first_max(row: &[f32]) -> usize {
     unsafe { ffi::oxe_argmax_first(row.as_ptr(), n) as usize }
 }
 
+// Each partition keeps k plus one witness. A discarded token cannot
+// reach global top-k when k strictly better tokens exist locally. A tie
+// across partitions is harmless since both candidates remain visible.
+fn screened_cutoff(hits: &[kernels_sys::PlaneHit], k: usize) -> bool {
+    hits.chunks_exact(k + 1).all(|lane| {
+        lane.iter().all(|h| h.score.is_finite() && h.id >= 0) && lane[k - 1].score > lane[k].score
+    })
+}
+
+#[test]
+fn sampled_screen_falls_back_at_cutoff() {
+    for k in 8..=64 {
+        let mut hits: Vec<_> = (0..=k)
+            .map(|i| kernels_sys::PlaneHit {
+                id: i as i32,
+                score: (k - i) as f32,
+            })
+            .collect();
+        assert!(screened_cutoff(&hits, k));
+        hits[k].score = hits[k - 1].score;
+        assert!(!screened_cutoff(&hits, k));
+        hits[k - 1].score = 0.;
+        hits[k].score = -0.;
+        assert!(!screened_cutoff(&hits, k));
+    }
+}
+
 /// Merge consecutive head slices in vocabulary order. Only a new winner can
 /// require a second scan. Exclude its position, preserving the earlier id on
 /// equal logits (including signed zeros) and ignoring NaNs like the scalar loop.
@@ -1570,6 +1597,7 @@ pub struct Engine<'a> {
     reject_witness: bool,
     head_live: AtomicU32,
     argmax_scopes: std::sync::Arc<AtomicUsize>,
+    sampled_k: std::sync::Arc<AtomicUsize>,
     pub plan: &'a Plan,
     ws: &'a WeightStore,
     pub cfg: EngineConfig,
@@ -1754,9 +1782,9 @@ pub struct Engine<'a> {
     /// v0.5.15 Rank #6 DuoAttention per-(layer, kv_head) Retrieval vs Streaming head mask
     /// (opt-in via `OXE_DUO_ATTN` or [`Engine::set_duo_mask`]; strictly ignored in `:strict`).
     duo_mask: Option<long_ctx::DuoAttentionMask>,
-    /// v0.5.15 Rank #6 Quest `4×64` sub-page bounding-box index (lazily allocated ONLY when
-    /// `:fast` / `:turbo` runs at `pos0 >= 4096` with `KvType::KV8`; `0 B` in `:strict`).
+    /// Live KV8 boxes for sparse attention and opt-in certified zero weights.
     quest_index: RwLock<Option<long_ctx::QuestEngineIndex>>,
+    cert_zero: bool,
     quest_synced_pos: AtomicUsize,
     quest_dirty_from: AtomicUsize,
     /// Lever A L1-captured candidate logits `logits[parent(ln)][toks[ln]]` (bit-packed f32, 64 B).
@@ -2693,6 +2721,7 @@ impl<'a> Engine<'a> {
             reject_witness: std::env::var("OXE_REJECT_WITNESS").as_deref() == Ok("on"),
             head_live: AtomicU32::new(u32::MAX),
             argmax_scopes: std::sync::Arc::default(),
+            sampled_k: std::sync::Arc::default(),
             conv_state: Raw::new(&kv_arena, conv_state.0, conv_state.1),
             ssm_state: Raw::new(&kv_arena, ssm_state.0, ssm_state.1),
             kcache: Raw::new(&kv_arena, kcache.0, kcache.1),
@@ -2788,6 +2817,7 @@ impl<'a> Engine<'a> {
             fast_vocab_cap: 0,
             duo_mask: long_ctx::DuoAttentionMask::from_env(n_att, d.n_head_kv),
             quest_index: RwLock::new(None),
+            cert_zero: std::env::var("OXE_ATTN_CERT_ZERO").as_deref() == Ok("1"),
             quest_synced_pos: AtomicUsize::new(0),
             quest_dirty_from: AtomicUsize::new(usize::MAX),
             cand_val: std::array::from_fn(|_| AtomicU32::new(f32::NEG_INFINITY.to_bits())),
@@ -2918,9 +2948,12 @@ impl<'a> Engine<'a> {
     }
 
     /// Lazily allocate and incrementally sync the Quest `4×64` sub-page bounding-box index up to
-    /// `pos` when `:fast` / `:turbo` sparse Q8_0 attention is active (`0 B` and `0 ns` in `:strict`).
-    fn sync_quest_index_if_fast(&self, pos: usize) {
-        if self.fast_max_mid_chunks == 0 || self.kv != KvType::KV8 || pos < 4096 || self.n_att == 0
+    /// `pos` for sparse or certified Q8 attention.
+    fn sync_quest_index(&self, pos: usize) {
+        if (self.fast_max_mid_chunks == 0 && !self.cert_zero)
+            || self.kv != KvType::KV8
+            || pos < 4096
+            || self.n_att == 0
         {
             return;
         }
@@ -2932,12 +2965,16 @@ impl<'a> Engine<'a> {
         }
         let mut guard = self.quest_index.write().expect("quest_index lock");
         let idx = guard.get_or_insert_with(|| {
-            long_ctx::QuestEngineIndex::new(
+            let mut index = long_ctx::QuestEngineIndex::new(
                 self.n_att,
                 self.plan.desc.n_head_kv,
                 self.plan.desc.head_dim,
                 self.n_ctx,
-            )
+            );
+            if self.cert_zero {
+                index.enable_cert();
+            }
+            index
         });
         // SAFETY: called on the owner thread before `pool.run_job`; `kcache8` rows `< pos` are
         // complete and read-only.
@@ -4803,6 +4840,22 @@ impl<'a> Engine<'a> {
         }
     }
 
+    /// Limit target rows to candidates for one synchronous top-k draw.
+    /// The caller must not apply masks, bias or penalties, retain the
+    /// row for reuse, or request full-vocabulary log probabilities.
+    #[must_use]
+    pub fn sampled_head_scope(&mut self, k: i32) -> impl Drop + 'static {
+        struct Scope(std::sync::Arc<AtomicUsize>);
+        impl Drop for Scope {
+            fn drop(&mut self) {
+                self.0.store(0, Relaxed);
+            }
+        }
+        self.sampled_k
+            .store(if (8..=64).contains(&k) { k as usize } else { 0 }, Relaxed);
+        Scope(self.sampled_k.clone())
+    }
+
     /// Mark one synchronous greedy server call as consuming only argmax,
     /// runner-up and watched candidates. While held, logits_lane is stale.
     /// The owned guard lets the driver borrow the engine again and restores
@@ -5290,7 +5343,7 @@ impl<'a> Engine<'a> {
         let pos = self.pos.load(Relaxed);
         assert!(pos < self.n_ctx, "context full ({} positions)", self.n_ctx);
         self.note_kv(pos + 1);
-        self.sync_quest_index_if_fast(pos);
+        self.sync_quest_index(pos);
         self.rope_init(0, pos);
         let toks = [token];
         let run = Run {
@@ -5484,7 +5537,7 @@ impl<'a> Engine<'a> {
         self.pend[2].store(n, Relaxed);
         self.pend[3].store(0, Relaxed);
         self.reset_cand_vals();
-        self.sync_quest_index_if_fast(pos);
+        self.sync_quest_index(pos);
         let run_tree = spec.filter(|s| !s.is_all_linear());
         let run = Run {
             phases,
@@ -5600,7 +5653,7 @@ impl<'a> Engine<'a> {
         self.pend[2].store(n, Relaxed);
         self.pend[3].store(0, Relaxed);
         self.reset_cand_vals();
-        self.sync_quest_index_if_fast(pos);
+        self.sync_quest_index(pos);
         let run_tree = spec.filter(|s| !s.is_all_linear());
         let run = Run {
             phases,
@@ -6031,7 +6084,7 @@ impl<'a> Engine<'a> {
             self.n_ctx
         );
         self.note_kv(pos + n);
-        self.sync_quest_index_if_fast(pos);
+        self.sync_quest_index(pos);
         for ln in 0..n {
             let depth = spec.as_ref().map_or(ln, |s| s.depth[ln] as usize);
             self.rope_init(ln, pos + depth);
@@ -6145,7 +6198,7 @@ impl<'a> Engine<'a> {
             self.pend_parents[ln].store(if ln == 0 { -1 } else { (ln - 1) as i32 }, Relaxed);
         }
         self.reset_cand_vals();
-        self.sync_quest_index_if_fast(pos);
+        self.sync_quest_index(pos);
         let run = Run {
             phases,
             toks: tokens,
@@ -6302,7 +6355,7 @@ impl<'a> Engine<'a> {
         self.pend[2].store(n, Relaxed);
         self.pend[3].store(0, Relaxed);
         self.reset_cand_vals();
-        self.sync_quest_index_if_fast(pos);
+        self.sync_quest_index(pos);
         self.head_live.store(u32::MAX, Relaxed);
         let tree = spec.filter(|s| !s.is_all_linear());
         let run = Run {
@@ -10909,7 +10962,7 @@ impl<'a> Engine<'a> {
             } else {
                 None
             };
-            if self.fast_max_mid_chunks > 0 && pos0 >= 4096 {
+            if (self.fast_max_mid_chunks > 0 || self.cert_zero) && pos0 >= 4096 {
                 let q_guard = self.quest_index.read().expect("quest_index read");
                 let quest_fresh = self.quest_synced_pos.load(Acquire) >= pos0
                     && self.quest_dirty_from.load(Acquire) >= pos0;
@@ -13308,9 +13361,14 @@ impl<'a> Engine<'a> {
             return;
         }
         let mut selected = false;
+        let sample_k = self.sampled_k.load(Relaxed);
+        let sampled = sample_k != 0
+            && self.cfg.logits
+            && self.argmax_scopes.load(Relaxed) == 0
+            && d.transformer.as_ref().is_none_or(|t| t.final_cap <= 0.);
         if !alternate
             && d.arch == "minicpm5_moe"
-            && (!self.cfg.logits || self.argmax_scopes.load(Relaxed) != 0)
+            && (sampled || !self.cfg.logits || self.argmax_scopes.load(Relaxed) != 0)
             && self.trace.is_none()
             && !mtp
             && draft.is_none()
@@ -13323,7 +13381,7 @@ impl<'a> Engine<'a> {
             && rows.len() >= 2
             && (1..=16).contains(&mask.count_ones())
             // The wide Q6_K kernel shares each unpack across verify lanes.
-            && (mask.is_power_of_two() || self.dec_vl & VL_HEAD == 0)
+            && (sampled || mask.is_power_of_two() || self.dec_vl & VL_HEAD == 0)
         {
             let head = self.planes.get_or_init(|| {
                 // SAFETY: validated packed output spans w.bytes for the lifetime of self.
@@ -13342,14 +13400,23 @@ impl<'a> Engine<'a> {
                         nl += 1;
                     }
                 }
-                let mut hits = [kernels_sys::PlaneHit::default(); 32];
+                let rank = if sampled { sample_k + 1 } else { 2 };
+                let mut pair = [kernels_sys::PlaneHit::default(); 32];
+                // At most 16 * 65 hits on the heap. Keep greedy allocation free.
+                let mut candidates;
+                let hits = if sampled {
+                    candidates = vec![kernels_sys::PlaneHit::default(); nl * rank];
+                    candidates.as_mut_slice()
+                } else {
+                    &mut pair[..]
+                };
                 let mut watch = [kernels_sys::PlaneHit::default(); MAX_LANES];
                 let mut parents = [0; MAX_LANES];
                 for (j, &(par, _, tok)) in cand_hits[..n_cand_hits].iter().enumerate() {
                     watch[j].id = tok as i32;
                     parents[j] = dense[par as usize] as i32;
                 }
-                // SAFETY: nl <= 16 distinct Q8_K activations, two hits per lane,
+                // SAFETY: nl <= 16 distinct Q8_K activations, rank hits per lane,
                 // and one watch per child at most. No pointers retained.
                 selected = unsafe {
                     ffi::oxe_plane_topk_global(
@@ -13358,18 +13425,30 @@ impl<'a> Engine<'a> {
                         rows.end as i32,
                         acts.as_ptr(),
                         nl as i32,
-                        2,
+                        rank as i32,
                         hits.as_mut_ptr(),
                         watch.as_mut_ptr(),
                         parents.as_ptr(),
                         n_cand_hits as i32,
                     )
                 };
+                if selected && sampled {
+                    selected = screened_cutoff(hits, sample_k);
+                }
                 if selected {
                     self.prof_w(&w, rows.len());
                     for ln in 0..tss.len() {
                         if mask & (1 << ln) != 0 {
-                            let i = dense[ln] * 2;
+                            let i = dense[ln] * rank;
+                            if sampled {
+                                // SAFETY: disjoint vocabulary partition as in the exhaustive head.
+                                let dst =
+                                    unsafe { self.scratch.logits.at(ln + lane_off, rows.clone()) };
+                                dst.fill(f32::NEG_INFINITY);
+                                for hit in &hits[i..i + sample_k] {
+                                    dst[hit.id as usize - rows.start] = hit.score;
+                                }
+                            }
                             best[ln] = (hits[i].score, hits[i].id as u32);
                             best2[ln] = (hits[i + 1].score, hits[i + 1].id as u32);
                         }

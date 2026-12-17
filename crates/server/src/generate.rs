@@ -4675,7 +4675,7 @@ impl<E: Engine> Worker<E> {
                             &mut self.engine,
                             &mut run.sampler,
                             t,
-                            p.n_probs > 0 || self.trace_logits.is_some(),
+                            p.n_probs > 0 || self.trace_logits.is_some() || run.receipt.is_some(),
                         )?
                     } else {
                         None
@@ -4852,7 +4852,18 @@ impl<E: Engine> Worker<E> {
                                 }
                             }
                             None => {
-                                let row = self.engine.decode(t)?;
+                                let row = if !run.greedy
+                                    && (8..=64).contains(&p.sampling.top_k)
+                                    && !p.sampling.adjusts_logits()
+                                    && run.json_state.is_none()
+                                    && p.n_probs == 0
+                                    && self.trace_logits.is_none()
+                                    && run.receipt.is_none()
+                                {
+                                    self.engine.decode_top_k(t, p.sampling.top_k)?
+                                } else {
+                                    self.engine.decode(t)?
+                                };
                                 if diag {
                                     run.dg.engine(lap(&mut run.tk), run.n_decoded);
                                 }

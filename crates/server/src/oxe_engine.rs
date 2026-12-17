@@ -3531,6 +3531,24 @@ impl Engine for OxeEngine {
         }
         Ok(())
     }
+    fn decode_top_k(&mut self, token: u32, k: i32) -> Result<&[f32]> {
+        let _scope = self.eng.sampled_head_scope(k);
+        self.decode(token)
+    }
+
+    fn sample_verified_tree(
+        &mut self,
+        token: u32,
+        retain: bool,
+        sampler: &mut crate::sampling::Sampler,
+    ) -> Result<Option<(Vec<u32>, Vec<Vec<f32>>)>> {
+        let _scope = (!retain && !sampler.p.adjusts_logits() && sampler.p.temperature > 0.)
+            .then(|| self.eng.sampled_head_scope(sampler.p.top_k));
+        self.decode_sampled_tree(token, retain, &mut |_, row, draft| {
+            sampler.tree_draw(row, draft)
+        })
+    }
+
     fn decode_sampled_tree(
         &mut self,
         token: u32,

@@ -1280,24 +1280,20 @@ void oxe_dot_f16_tile_finish_acc(int tail_n, const ggml_fp16_t * x, int64_t xs, 
 // probabilities to p16[0, n_out) (+0 beyond pos). kq is read on [0, pos]; wp/dp scratch >= n4.
 void oxe_attn_softmax_row_f16(const float * kq, int pos, int n_kv, float scale, float * wp, float * dp,
                               ggml_fp16_t * p16, int n_out) {
-    const float slope = 1.0f;
     const int n4 = std::min(n_kv, (pos + 4) & ~3);
-    for (int i = 0; i < n4; i++) {
-        wp[i] = i <= pos ? kq[i] : 0.0f;
-    }
-    ggml_vec_scale_f32(n4, wp, scale);
-    for (int i = 0; i < n4; i++) {
-        const float m = i <= pos ? 0.0f : -INFINITY;
-        wp[i] += slope*m;
-    }
     float max = -INFINITY;
-    ggml_vec_max_f32(n4, &max, wp);
-    ggml_float sum = ggml_vec_soft_max_f32(n4, dp, wp, max);
-    sum = 1.0/sum;
-    ggml_vec_scale_f32(n4, dp, sum);
+    for (int i = 0; i < n4; i++) {
+        const float scaled = (i <= pos ? kq[i] : 0.0f) * scale;
+        const float v = scaled + (i <= pos ? 0.0f : -INFINITY);
+        wp[i] = v;
+        if (v > max) max = v;
+    }
+    // Preserve ggml's vector exponential and reduction order, including the
+    // double reciprocal rounded once to the old scale kernel's float argument.
+    const float inv = (float)(1.0 / ggml_vec_soft_max_f32(n4, dp, wp, max));
     const int nw = std::min(n4, n_out);
     for (int i = 0; i < nw; i++) {
-        p16[i] = GGML_CPU_FP32_TO_FP16(dp[i]);
+        p16[i] = GGML_CPU_FP32_TO_FP16(dp[i] * inv);
     }
     for (int i = nw; i < n_out; i++) {
         p16[i] = 0;

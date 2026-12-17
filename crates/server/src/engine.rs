@@ -313,6 +313,10 @@ pub trait Engine: Send + 'static {
     fn decode(&mut self, token: u32) -> Result<&[f32]> {
         self.prefill(&[token])
     }
+    /// One unadjusted top-k draw. Engines may omit scores outside top-k.
+    fn decode_top_k(&mut self, token: u32, _k: i32) -> Result<&[f32]> {
+        self.decode(token)
+    }
     /// Save the state at the current position.
     fn snapshot(&mut self) -> Result<Self::Snapshot>;
     /// Go back to a saved position; `n_past` becomes the snapshot's position.
