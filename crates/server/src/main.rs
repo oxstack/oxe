@@ -1079,7 +1079,7 @@ fn main() {
     }
     let mut is_nanbeige_looped = false;
     let mut transformer_sam = false;
-    let mut mini_kv = None;
+    let mut tight_mini = None;
     if engine == "oxe" {
         match gguf::Gguf::open(&model) {
             Ok(gguf) => {
@@ -1088,20 +1088,7 @@ fn main() {
                 } else {
                     match model::desc::ModelDesc::from_header(&gguf.header) {
                         Ok(desc) => {
-                            if cfg!(target_os = "linux")
-                                && desc.arch_kind() == model::desc::Arch::MiniCpm5Moe
-                            {
-                                // Estimate FP16 target K and V without changing their precision.
-                                mini_kv = model::engine::validate_n_ctx(n_ctx, desc.n_ctx_train)
-                                    .ok()
-                                    .map(|ctx| {
-                                        desc.n_attention()
-                                            .saturating_mul(desc.n_head_kv)
-                                            .saturating_mul(desc.head_dim)
-                                            .saturating_mul(4)
-                                            .saturating_mul(ctx)
-                                    });
-                            }
+                            tight_mini = model::weights::TightMiniCpm5::detect(&desc, &gguf);
                             transformer_sam = desc.transformer.is_some();
                             is_nanbeige_looped = desc.arch_kind() == model::desc::Arch::Nanbeige
                                 && desc.num_loops >= 2;
@@ -1374,8 +1361,8 @@ fn main() {
                 } else {
                     None
                 };
-            let mut pressure_sam = false;
-            if let (Some(kv), Some(draft)) = (mini_kv, auto_draft.as_deref()) {
+            let mut pressure = None;
+            if let (Some(policy), Some(draft)) = (tight_mini, auto_draft.as_deref()) {
                 if spec_mtp.is_none()
                     && draft_n_max.is_none()
                     && mtp_tune.is_none()
@@ -1384,9 +1371,15 @@ fn main() {
                     && std::env::var_os("OXE_DSPARK_MODEL").is_none()
                     && std::env::var_os("OXE_DFLASH2_MODEL").is_none()
                     && std::env::var_os("OXE_MTP_FROM").is_none()
-                    && server::oxe_engine::OxeEngine::tight_moe(target, draft, n_ctx, kv)
+                    && gguf::Gguf::open(draft)
+                        .ok()
+                        .and_then(|g| model::dflash::draft_kv_bytes(&g.header, n_ctx))
+                        .is_some()
                 {
-                    pressure_sam = model::dflash::sam_enabled_from_env();
+                    let pressure_sam = model::dflash::sam_enabled_from_env();
+                    if pressure_sam {
+                        pressure = Some(policy);
+                    }
                     // A transposed V row touches a page even at the first token.
                     // Avoid faulting huge pages for the entire configured context.
                     if std::env::var_os("OXE_KV_V_THP").is_none() {
@@ -1419,12 +1412,12 @@ fn main() {
                 .map(model::dflash::is_dflash_gguf)
                 .unwrap_or(false);
             let is_self_spec = !is_dspark
-                && (pressure_sam
+                && (pressure.is_some()
                     || (is_nanbeige_looped && model::engine::nanbeige_spec_env_enabled())
                     || (transformer_sam && model::dflash::sam_enabled_from_env()));
             let model_default = if is_dspark {
                 7
-            } else if pressure_sam {
+            } else if pressure.is_some() {
                 15
             } else if is_self_spec {
                 3
@@ -1543,7 +1536,7 @@ fn main() {
                 n_ctx,
                 depth,
                 None,
-                pressure_sam,
+                pressure,
             )
             .unwrap_or_else(|e| {
                 eprintln!("oxe engine: {e}");

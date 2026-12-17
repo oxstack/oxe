@@ -282,29 +282,8 @@ impl OxeEngine {
             n_ctx,
             depth,
             cache_dir,
-            false,
+            None,
         )
-    }
-
-    /// Budget the discovered sidecar before opening either weight arena.
-    /// Leave discovery unchanged when the host cannot report headroom.
-    pub fn tight_moe(model: &Path, draft: &Path, ctx: usize, target_kv: usize) -> bool {
-        fn estimate(model: &Path, draft: &Path, ctx: usize, target_kv: usize) -> Option<bool> {
-            let available = crate::cow_pool::headroom()?;
-            let companion = gguf::Gguf::open(draft).ok()?;
-            let bytes = |path: &Path| usize::try_from(std::fs::metadata(path).ok()?.len()).ok();
-            let draft_kv =
-                usize::try_from(model::dflash::draft_kv_bytes(&companion.header, ctx)?).ok()?;
-            Some(companion_exceeds_budget(
-                available,
-                ctx,
-                bytes(model)?,
-                bytes(draft)?,
-                target_kv,
-                draft_kv,
-            ))
-        }
-        cfg!(target_os = "linux") && estimate(model, draft, ctx, target_kv) == Some(true)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -317,7 +296,7 @@ impl OxeEngine {
         n_ctx: usize,
         depth: usize,
         cache_dir: Option<std::path::PathBuf>,
-        pressure_sam: bool,
+        tight_mini: Option<model::weights::TightMiniCpm5>,
     ) -> std::result::Result<OxeEngine, String> {
         // OXE_WEIGHTS / OXE_WEIGHTS_BACKING=file|anon override; otherwise when OXE_THP != 0 and
         // MemAvailable has >= 2 GiB headroom over the weight file, promote to Backing::Anon
@@ -327,7 +306,11 @@ impl OxeEngine {
         let source = model::load::source_path(requested);
         let model = source.as_ref();
         let (backing, thp_collapse) = model::weights::resolve_thp_backing(model)?;
-        // Process-wide MemAvailable can exceed the cgroup budget.
+        // Only the automatic pressure path needs to check the policy against
+        // the resolved source. Ordinary opens retain the original load path.
+        let tight_mini =
+            tight_mini.filter(|policy| gguf::Gguf::open(model).is_ok_and(|g| policy.matches(&g)));
+        let pressure_sam = tight_mini.is_some();
         let backing = if pressure_sam
             && std::env::var_os("OXE_WEIGHTS").is_none()
             && std::env::var_os("OXE_WEIGHTS_BACKING").is_none()
@@ -337,6 +320,7 @@ impl OxeEngine {
             backing
         };
         let opt = LoadOptions {
+            tight_mini,
             threads: cpus.len().max(1),
             backing,
             thp_collapse,
@@ -581,14 +565,6 @@ impl OxeEngine {
                 },
                 verify_nthreads,
             )?;
-            #[cfg(target_os = "linux")]
-            let eng = {
-                let mut eng = eng;
-                if pressure_sam {
-                    eng.enable_expert_hints();
-                }
-                eng
-            };
             let mut drv = NanbeigeSpecDriver::new(plan.desc.n_embd, loop1_d, max_sam);
             drv.loop1_enabled &= plan.desc.num_loops >= 2;
             eprintln!(
@@ -1239,6 +1215,16 @@ fn team_for<'a>(
     }
 }
 
+// A short local match can hide a longer workspace continuation on repetitive
+// edits. Only the streaming MiniCPM5 verifier uses the DSpark threshold.
+fn local_sam_min_match(streaming: bool) -> usize {
+    if streaming {
+        model::dflash::SAM_MIN_MATCH
+    } else {
+        3
+    }
+}
+
 /// Build the trailing context slice `[..., anchor]` for `WorkspaceSam` queries without heap alloc.
 #[inline]
 fn build_workspace_sam_tail(
@@ -1676,14 +1662,7 @@ impl OxeEngine {
             let Some((copy_src, match_len)) = try_workspace_sam_bypass_reanchored(
                 &d.sam,
                 p,
-                // A short local match in a repetitive edit can hide a longer
-                // workspace continuation. Use the DSpark match threshold for
-                // MiniCPM5 here. Local SAM still runs on a workspace miss.
-                if self.eng.plan.desc.arch_kind() == model::desc::Arch::MiniCpm5Moe {
-                    model::dflash::SAM_MIN_MATCH
-                } else {
-                    3
-                },
+                local_sam_min_match(self.eng.streams_experts()),
                 1,
                 self.sam_scope.as_ref(),
                 &self.indent_table,
@@ -4163,41 +4142,6 @@ fn scratch_admission_tracks_writes() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-fn companion_exceeds_budget(
-    free: usize,
-    ctx: usize,
-    target: usize,
-    draft: usize,
-    kv: usize,
-    draft_kv: usize,
-) -> bool {
-    crate::cow_pool::require(
-        Some(free),
-        &[target, draft, kv, draft_kv, crate::cow_pool::reserve(ctx)],
-    )
-    .is_err()
-}
-
-#[test]
-fn companion_pressure_boundary() {
-    let ctx = 16384;
-    let available = (8694 + 823 + 448 + 80 + 512) << 20;
-    let tight =
-        |free| companion_exceeds_budget(free, ctx, 8694 << 20, 823 << 20, 448 << 20, 80 << 20);
-    assert!(tight(7 << 30));
-    assert!(tight(available - 1));
-    assert!(!tight(available));
-    assert!(!tight(24 << 30));
-    assert!(companion_exceeds_budget(
-        usize::MAX,
-        ctx,
-        usize::MAX,
-        1,
-        0,
-        0
-    ));
-}
-
 #[cfg(test)]
 mod npu_fallback_tests {
     use super::*;
@@ -4456,11 +4400,11 @@ HugePages_Total:       0
         assert!(live.try_draft(106, 3, 1, 15, &mut out));
         assert_eq!(out[0], 999);
         let indent = model::dflash::IndentReanchorTable::from_encoder(|_| None);
-        let mut query = |scope| {
+        let mut query = |scope, streaming| {
             try_workspace_sam_bypass_reanchored(
                 &live,
                 live.len(),
-                model::dflash::SAM_MIN_MATCH,
+                local_sam_min_match(streaming),
                 1,
                 scope,
                 &indent,
@@ -4469,8 +4413,9 @@ HugePages_Total:       0
                 &mut out,
             )
         };
-        assert!(query(None).is_none());
-        assert!(query(Some(&scope)).is_some());
+        assert!(query(Some(&scope), false).is_none());
+        assert!(query(None, true).is_none());
+        assert!(query(Some(&scope), true).is_some());
         assert_eq!(out, prior[7..22]);
     }
 
