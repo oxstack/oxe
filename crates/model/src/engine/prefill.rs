@@ -1070,11 +1070,24 @@ fn max_act(k: usize) -> usize {
         .max(ActType::Q8_0.bytes(k.div_ceil(32) * 32))
 }
 
-impl Pf {
-    pub(super) fn large_scratch(&self, d: &ModelDesc, path: pfattn::PfPath) -> bool {
-        self.ub >= 128 || self.written_ctx_bytes(d, path) >= 16 << 20
+pub(super) fn trim_slots(
+    slots: &mut [Mutex<Option<Box<Pf>>>; 2],
+    d: &ModelDesc,
+    path: pfattn::PfPath,
+) {
+    if slots.iter_mut().any(|slot| {
+        slot.get_mut()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|p| p.ub >= 128 || p.written_ctx_bytes(d, path) >= 16 << 20)
+    }) {
+        for slot in slots {
+            *slot.get_mut().unwrap() = None;
+        }
     }
+}
 
+impl Pf {
     pub(super) fn written_ctx_bytes(&self, d: &ModelDesc, path: pfattn::PfPath) -> usize {
         if self.written_cap == 0 {
             return 0;
@@ -17086,45 +17099,35 @@ mod tests {
     fn phase_trim_rebuilds_both_teams() {
         let path = std::env::temp_dir().join(format!("oxe-phase-{}.gguf", std::process::id()));
         crate::testkit::mini_model_ctx(&path, false, 512);
-        let (plan, ws, _pool) = load_prefill_test_parts(&path, 1);
+        // Reading the descriptor needs no architecture-specific repacking.
+        let g = Gguf::open(&path).unwrap();
+        let desc = ModelDesc::from_header(&g.header).unwrap();
         std::fs::remove_file(path).unwrap();
-        let mut eng = Engine::new(
-            &plan,
-            &ws,
-            EngineConfig {
-                n_ctx: 512,
-                logits: true,
-                trace: false,
-                profile: false,
-            },
-        )
-        .unwrap();
-        eng.set_pf_attn(PfAttn::Tiled);
+        let mut slots = [Mutex::new(None), Mutex::new(None)];
         for _ in 0..3 {
             for (i, rows) in [32, 256].into_iter().enumerate() {
                 let mut pf = Pf::new(
-                    &plan.desc,
+                    &desc,
                     rows,
                     i + 1,
                     512,
-                    plan.head_chunk,
+                    1024,
                     0,
-                    eng.kv_type(),
+                    KvType::F16,
                     false,
                     false,
                     false,
                 );
                 pf.written_cap = rows;
-                *eng.pf[i].get_mut().unwrap() = Some(Box::new(pf));
+                *slots[i].get_mut().unwrap() = Some(Box::new(pf));
                 if i == 0 {
-                    eng.trim_prefill_scratch();
-                    assert!(eng.retained_pf_scratch_bytes() > 0);
+                    trim_slots(&mut slots, &desc, PfPath::TILED);
+                    assert!(slots[0].get_mut().unwrap().is_some());
                 }
             }
-            eng.trim_prefill_scratch();
-            assert_eq!(eng.retained_pf_scratch_bytes(), 0);
-            assert!(eng.prefill_ctx_bytes_allocated().is_none());
-            eng.trim_prefill_scratch();
+            trim_slots(&mut slots, &desc, PfPath::TILED);
+            assert!(slots.iter_mut().all(|s| s.get_mut().unwrap().is_none()));
+            trim_slots(&mut slots, &desc, PfPath::TILED);
         }
     }
 

@@ -5262,6 +5262,32 @@ mod v055_ttft_tests {
     }
 
     #[test]
+    fn phase_finish_once_after_split_prompt_idle_and_cancel() {
+        let tok = synth_tokenizer();
+        let mut w = Worker::new(
+            StubEngine::new(4096, tok.n_vocab(), tok.eos.unwrap(), vec![10, 11]),
+            12,
+        );
+        w.ubatch = 32;
+        let mut p = greedy();
+        p.first_user = Some(64);
+        p.msg_starts = vec![0, 64, 160];
+        w.generate(&tok, &[7; 256], &p, &mut |_| true).unwrap();
+        assert!(w.engine.prefill_fast_modes.len() > 1);
+        assert_eq!(w.engine.prefill_finishes, 1);
+        assert!(w.prefill_idle(&[8; 256], &p).unwrap() > 0);
+        assert_eq!(w.engine.prefill_finishes, 2);
+        p.cancel = Some(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+            true,
+        )));
+        assert!(matches!(
+            w.generate(&tok, &[9; 256], &p, &mut |_| true),
+            Err(GenError::Cancelled)
+        ));
+        assert_eq!(w.engine.prefill_finishes, 3);
+    }
+
+    #[test]
     fn idle_reprefill_works_under_msg_split_with_64_tok_floor_and_keeps_prethink() {
         let tok = synth_tokenizer();
         let mut w = Worker::new(

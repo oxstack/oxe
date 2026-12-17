@@ -515,6 +515,8 @@ pub trait Engine: Send + 'static {
 /// has something to show). It records every call so tests can check the prefix cache.
 pub struct StubEngine {
     #[cfg(test)]
+    pub prefill_finishes: usize,
+    #[cfg(test)]
     pub resident_calls: Option<usize>,
     #[cfg(test)]
     pub resumed: Option<(usize, i64)>,
@@ -565,6 +567,8 @@ pub struct StubSnapshot {
 impl StubEngine {
     pub fn new(n_ctx: usize, n_vocab: usize, eos: u32, default_script: Vec<u32>) -> StubEngine {
         StubEngine {
+            #[cfg(test)]
+            prefill_finishes: 0,
             n_ctx,
             n_vocab,
             eos,
@@ -636,6 +640,10 @@ impl StubEngine {
 }
 
 impl Engine for StubEngine {
+    #[cfg(test)]
+    fn finish_prefill(&mut self) {
+        self.prefill_finishes += 1;
+    }
     #[cfg(test)]
     fn resume_request(&mut self, prompt: usize, predict: i64) {
         self.resumed = Some((prompt, predict));
