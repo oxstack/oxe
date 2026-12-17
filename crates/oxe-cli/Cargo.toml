@@ -22,6 +22,7 @@ nix = { version = "0.30", features = ["user"] }
 oxe-ane = { path = "../oxe-ane" }
 server = {path="../server"}
 image-flow = {path="../image-flow"}
+image-resolver = { path = "../image-resolver" }
 gguf = { path = "../gguf" }
 kernels-sys = { path = "../kernels-sys" }
 sched = { path = "../sched" }
@@ -48,6 +49,7 @@ name = "oxe"
 path = "src/bin/oxe.rs"
 
 [dev-dependencies]
+image-spec = { path = "../image-spec" }
 tokio = { version = "1.54.1", features = ["test-util"] }
 model = { path = "../model", features = ["testkit"] }
 # The serve tests end `oxe serve` with real signals (SIGTERM and SIGKILL), like an operator would.
