@@ -181,6 +181,25 @@ struct StepPath {
         return lag>depth ? history+depth-lag : history+node[depth-lag];
     }
 };
+// Advance into a separate bank while the CPU drafts. Keep the original
+// state and journal available for a shorter commit or checkpoint export.
+kernel void step_advance(device const float *state, device const float *key,
+                         device const float *delta, device const float2 *gate,
+                         device float *next, constant uint &n,
+                         uint2 tile [[threadgroup_position_in_grid]],
+                         uint lane [[thread_index_in_simdgroup]]) {
+    uint h=tile.y, row=2*tile.x+lane/16, col=lane%16;
+    uint offset=(h*128+row)*128+col;
+    float s[8];
+    for(uint i=0;i<8;++i) s[i]=state[offset+i*16];
+    for(uint t=0;t<n;++t) {
+        float d=delta[(t*32+h)*128+row], decay=gate[t*32+h].x;
+        uint j=(t*16+h%16)*128+col;
+        for(uint i=0;i<8;++i) s[i]=fma(key[j+i*16],d,s[i]*decay);
+    }
+    for(uint i=0;i<8;++i) next[offset+i*16]=s[i];
+}
+
 kernel void step_gdn(device const float *q, device const float *k,
                      device const float *v, device const float2 *gate,
                      device float *state, device float *out, device float *delta,

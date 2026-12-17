@@ -58,6 +58,7 @@ const QWEN4_N_EXPERTS_USED: usize = 8;
 /// arbitrates PromptLookup vs `blk.40` MTP trees on measured hardware timings.
 struct Qwen4SpecCost {
     inner: model::dflash::SpecCostModel,
+    metal_hits: MetalDraftHits,
     chain_obs: [u32; qwen4exp::mtp_graph::MAX_VERIFY + 1],
     calibrated: bool,
     draft_calibrated: bool,
@@ -125,6 +126,7 @@ impl Qwen4SpecCost {
     fn new() -> Self {
         Self {
             inner: model::dflash::SpecCostModel::for_model(QWEN4_N_EXPERTS, QWEN4_N_EXPERTS_USED),
+            metal_hits: MetalDraftHits::default(),
             chain_obs: [0; qwen4exp::mtp_graph::MAX_VERIFY + 1],
             calibrated: false,
             draft_calibrated: false,
@@ -2527,6 +2529,58 @@ fn draft_law(ids: &[i32], mass: &[f32], temperature: f32) -> Option<Vec<(u32, f6
         *p /= total;
     }
     Some(q)
+}
+
+// Shrink observed greedy hits toward the restricted-head probability.
+// Each bin estimates a conditional probability, so a missed parent must
+// not count as a miss for its descendants. Reset with the request costs.
+#[derive(Default)]
+struct MetalDraftHits([[(u32, u32); 5]; 4]);
+
+impl MetalDraftHits {
+    fn estimate(&self, depth: usize, p: f32) -> (usize, f32) {
+        let bin = ((p * 5.) as usize).min(4);
+        let (hits, total) = self.0[depth][bin];
+        (bin, (hits as f32 + 8. * p) / (total as f32 + 8.))
+    }
+
+    fn observe(&mut self, bins: &[usize], path: &[i32]) {
+        for (depth, &bin) in bins.iter().enumerate() {
+            let hit = path.get(depth + 1) == Some(&((depth + 1) as i32));
+            let (hits, total) = &mut self.0[depth][bin];
+            *hits = hits.saturating_add(u32::from(hit));
+            *total = total.saturating_add(1);
+            if !hit {
+                break;
+            }
+        }
+    }
+}
+
+// The estimator only sees depths it tried. A costly wide verify can
+// otherwise starve later observations. Reopen depth on confident roots
+// before any draw, including fixed-seed point proposals. Sparse rejection
+// sampling keeps a single child per parent and its collision check.
+fn metal_mtp_plan(
+    estimated: usize,
+    cap: usize,
+    slots: usize,
+    sparse: bool,
+    probs: &[f32; MTP_SPARSE_SUPPORT],
+) -> (usize, bool) {
+    let limit = cap.min(4).min(slots.saturating_sub(1));
+    if !sparse
+        && limit >= 2
+        && slots >= 5
+        && probs[0] >= MTP_PROB_FLOOR
+        && probs[1] >= MTP_SIBLING_PROB_FLOOR
+    {
+        (2, true)
+    } else if probs[0] >= 0.65 {
+        (limit, false)
+    } else {
+        (estimated.min(limit), false)
+    }
 }
 
 fn collision_reach(prefix: f32, q: &[(u32, f64)]) -> f32 {
@@ -5628,6 +5682,8 @@ impl Qwen4Engine {
         let mut laws = Vec::new();
         let mut used_pl = false;
         let mut ran_mtp_root = false;
+        let mut greedy_bins = [0; 4];
+        let mut greedy_len = 0;
         let mut pl_branch_len = 0usize;
         let mut max_tree_depth = 0usize;
 
@@ -5926,6 +5982,20 @@ impl Qwen4Engine {
             )?;
             ran_mtp_root = true;
 
+            let (k_chain, split) = if metal_step_enabled() {
+                metal_mtp_plan(
+                    k_chain,
+                    mtp_info.unwrap().1,
+                    max_nodes,
+                    sampler.is_some(),
+                    &rprobs,
+                )
+            } else {
+                (k_chain, false)
+            };
+            let calibrate = metal_step_enabled() && sampler.is_none() && choose.is_none();
+            let mut second_branch = None;
+
             // Step 1: Build the backbone chain (0..k_chain) using fast cached `slots[0]`
             // `mtp_step_topk` calls, while collecting ZERO-COST runner-up sibling candidates
             // `(tok, parent, cum_p)`. Expert-aware marginal verify cost accounts for both serial
@@ -5946,7 +6016,7 @@ impl Qwen4Engine {
                 }
                 if i > 0 {
                     // Upper-bound check before paying for another serial blk.40 draft call.
-                    if cur_cum_p < MTP_CUM_PROB_FLOOR {
+                    if cur_cum_p < if calibrate { 0.25 } else { MTP_CUM_PROB_FLOOR } {
                         break;
                     }
                     // If only one verify slot remains and a zero-draft-cost sibling already beats
@@ -5982,6 +6052,38 @@ impl Qwen4Engine {
                 }
                 let (toks_i, probs_i) = if i == 0 {
                     (rtoks, rprobs)
+                } else if split {
+                    // Both children attend to the verified history plus the
+                    // root and their own cell. Neither cell is committed.
+                    let m = self.mtp.as_mut().unwrap();
+                    for dst in m.h_batch_in[..2 * h_dim].chunks_exact_mut(h_dim) {
+                        dst.copy_from_slice(&m.h_tree[..h_dim]);
+                    }
+                    let mut ti = [0; MTP_SPARSE_SUPPORT];
+                    let mut pi = [0.; MTP_SPARSE_SUPPORT];
+                    let td = std::time::Instant::now();
+                    self.ctx
+                        .mtp_step_batch_topk(
+                            &rtoks[..2],
+                            &m.h_batch_in[..2 * h_dim],
+                            pos,
+                            pos + 1,
+                            &[(pos + 1) as u32, (pos + 2) as u32],
+                            &[],
+                            &[0, 0],
+                            0,
+                            self.threads,
+                            support,
+                            &mut ti,
+                            &mut pi,
+                            &mut m.h_batch_out[..2 * h_dim],
+                        )
+                        .map_err(EngineError)?;
+                    let dt = td.elapsed().as_secs_f64() * 1e3;
+                    self.spec_cost.observe_draft(dt);
+                    exp_ms += dt as f32;
+                    second_branch = Some((ti[support], rprobs[1] * pi[support]));
+                    (ti, pi)
                 } else {
                     let mut ti = [0i32; MTP_SPARSE_SUPPORT];
                     let mut pi = [0.0f32; MTP_SPARSE_SUPPORT];
@@ -6025,13 +6127,39 @@ impl Qwen4Engine {
                     max_tree_depth = i + 1;
                     continue;
                 }
-                let p0_step = probs_i[0];
+                let (bin, p0_step) = if calibrate {
+                    self.spec_cost.metal_hits.estimate(i, probs_i[0])
+                } else {
+                    (0, probs_i[0])
+                };
                 let next_cum = cur_cum_p * p0_step;
                 let m_depth_ms = self.spec_cost.marginal_verify_ms(n_nodes, cur_n_eff, false);
                 let cur_rate = exp_tokens / exp_ms.max(1e-3);
-                if p0_step < MTP_PROB_FLOOR
+                // First use of a Metal width includes pipeline creation.
+                // A single such sample can imply a required probability
+                // above one, preventing the estimator from ever updating.
+                // Retry strong proposals until the width has warm data.
+                let marginal = cur_rate * m_depth_ms;
+                let required = if metal_step_enabled() && self.spec_cost.chain_obs[n_nodes + 1] < 2
+                {
+                    marginal.min(MTP_PROB_FLOOR)
+                } else {
+                    marginal
+                };
+                if calibrate {
+                    // Let a cheap second or third row compete on its
+                    // estimated survival, including less certain roots.
+                    if !p0_step.is_finite()
+                        || p0_step < 0.30
+                        || next_cum < required.clamp(0.25, 0.35)
+                    {
+                        break;
+                    }
+                    greedy_bins[i] = bin;
+                    greedy_len = i + 1;
+                } else if p0_step < MTP_PROB_FLOOR
                     || next_cum < MTP_CUM_PROB_FLOOR
-                    || (i > 0 && next_cum < cur_rate * m_depth_ms)
+                    || (i > 0 && next_cum < required)
                 {
                     break;
                 }
@@ -6132,6 +6260,25 @@ impl Qwen4Engine {
                     exp_ms += m_sib_ms;
                     cur_n_eff += self.spec_cost.sibling_alpha() as f32;
                     n_nodes += 1;
+                }
+            }
+            // Only expand the runner-up if its parent won a verify
+            // slot. Charge the joint probability against a full new row.
+            if let Some((child, joint)) = second_branch {
+                if n_nodes < max_nodes
+                    && joint
+                        >= (exp_tokens / exp_ms.max(1e-3)
+                            * self.spec_cost.marginal_verify_ms(n_nodes, cur_n_eff, false))
+                        .max(MTP_SIBLING_PROB_FLOOR)
+                {
+                    if let Some(parent) =
+                        (1..n_nodes).find(|&j| parents[j] == 0 && vtoks[j] == rtoks[1])
+                    {
+                        parents[n_nodes] = parent as i32;
+                        vtoks[n_nodes] = child;
+                        n_nodes += 1;
+                        max_tree_depth = max_tree_depth.max(2);
+                    }
                 }
             }
         }
@@ -6311,6 +6458,9 @@ impl Qwen4Engine {
 
         let commit_m = path_len;
         let accepted = commit_m - 1;
+        self.spec_cost
+            .metal_hits
+            .observe(&greedy_bins[..greedy_len], &path[..commit_m]);
         if is_tree {
             self.ctx
                 .commit_tree(&path[..commit_m])
@@ -7806,6 +7956,32 @@ mod tests {
         // ([200, 201, 202]), not the most recent ([300, 301, 302])!
         pl.extend(&[1, 2, 3, 10, 11, 12, 13]);
         assert_eq!(pl.propose(14, 3), vec![200, 201, 202]);
+    }
+
+    #[test]
+    fn metal_mtp_calibrates_only_verified_backbone_edges() {
+        let mut hits = MetalDraftHits::default();
+        let (bin, p) = hits.estimate(0, 0.5);
+        hits.observe(&[bin; 3], &[0, 1, 4, 5]);
+        assert!(hits.estimate(0, p).1 > p);
+        assert!(hits.estimate(1, p).1 < p);
+        assert_eq!(hits.estimate(2, p).1, p);
+        assert_eq!(hits.estimate(0, 1.).1, 1.);
+        hits.observe(&[bin], &[0]);
+        assert_eq!(hits.estimate(0, p).1, p);
+    }
+
+    #[test]
+    fn metal_mtp_reopens_depth_within_limits_and_never_splits_sparse_laws() {
+        let mut p = [0.; MTP_SPARSE_SUPPORT];
+        p[0] = 0.91;
+        assert_eq!(metal_mtp_plan(1, 3, 8, false, &p), (3, false));
+        assert_eq!(metal_mtp_plan(1, 3, 2, false, &p), (1, false));
+        p[..2].copy_from_slice(&[0.52, 0.37]);
+        assert_eq!(metal_mtp_plan(1, 3, 5, false, &p), (2, true));
+        assert_eq!(metal_mtp_plan(1, 3, 4, false, &p), (1, false));
+        assert_eq!(metal_mtp_plan(1, 1, 5, false, &p), (1, false));
+        assert_eq!(metal_mtp_plan(1, 3, 8, true, &p), (1, false));
     }
 
     #[test]
