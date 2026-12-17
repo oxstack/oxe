@@ -33,10 +33,9 @@ use std::cell::UnsafeCell;
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::fs::File;
+use std::os::fd::{AsRawFd, IntoRawFd, OwnedFd};
 use std::os::raw::c_int;
 use std::os::unix::fs::FileExt;
-#[cfg(any(test, target_os = "linux"))]
-use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Condvar, Mutex};
@@ -48,7 +47,7 @@ pub const TOP_K: usize = 8;
 pub const N_EMBD: usize = 2048;
 pub const FF_EXP: usize = 512;
 const MAX_DECODE_TOKENS: usize = 25;
-const SIDECAR_VERSION: u64 = 4;
+const SIDECAR_VERSION: u64 = 5;
 const LFU_AGE: u64 = 1000;
 const WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -2767,11 +2766,11 @@ impl Drop for Qwen4Experts {
     }
 }
 
-fn sidecar_path_for(
+fn sidecar_path_for<T>(
     model_path: &Path,
     total: u64,
-    valid: impl Fn(&Path) -> bool,
-) -> Result<(PathBuf, bool), String> {
+    validate: impl Fn(&Path) -> Option<T>,
+) -> Result<(PathBuf, Option<T>), String> {
     let stem = model_path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -2784,8 +2783,8 @@ fn sidecar_path_for(
     let cached = cache_root.join("oxe/qwen4-r4").join(fname);
     // Reuse a validated sidecar even on a full or read-only volume.
     for path in [&local, &cached] {
-        if valid(path) {
-            return Ok((path.clone(), true));
+        if let Some(file) = validate(path) {
+            return Ok((path.clone(), Some(file)));
         }
     }
     for path in [local, cached] {
@@ -2805,11 +2804,11 @@ fn sidecar_path_for(
                 .saturating_sub(64 << 20)
                 >= total
         }) {
-            return Ok((path, false));
+            return Ok((path, None));
         }
     }
     Err(format!(
-        "no writable volume with space for {total} expert sidecar bytes"
+        "missing or outdated expert sidecar, no writable volume with space for {total} expert sidecar bytes"
     ))
 }
 
@@ -2819,34 +2818,56 @@ fn manifest_path(sidecar: &Path) -> PathBuf {
     PathBuf::from(p)
 }
 
-fn shard_identity(weights: &gguf::qwen4::Weights) -> serde_json::Value {
-    json!(weights
-        .files
-        .iter()
-        .map(|f| {
-            let m = f.file().metadata().ok();
-            json!({
-                "bytes": m.as_ref().map(|m| m.len()),
-                "mtime": m.and_then(|m| m.modified().ok())
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| d.as_secs()),
-            })
-        })
-        .collect::<Vec<_>>())
+// Retain timestamps to catch ordinary edits outside the bounded 16 KiB sample.
+// A same-size substitution with a preserved timestamp must also match the digest.
+fn shard_sample(file: &File, data: u64) -> std::io::Result<serde_json::Value> {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::MetadataExt;
+    let metadata = file.metadata()?;
+    let size = metadata.len();
+    let len = size
+        .checked_sub(data)
+        .ok_or(std::io::ErrorKind::UnexpectedEof)?;
+    let mut hash = Sha256::new();
+    let mut buf = [0; 4096];
+    let span = len.saturating_sub(buf.len() as u64);
+    for offset in [0, data, data + span / 2, data + span] {
+        let n = (size - offset).min(buf.len() as u64) as usize;
+        file.read_exact_at(&mut buf[..n], offset)?;
+        hash.update(offset.to_le_bytes());
+        hash.update(&buf[..n]);
+    }
+    Ok(json!({
+        "bytes": size,
+        "data": data,
+        "mtime": [metadata.mtime(), metadata.mtime_nsec()],
+        "sample_sha256": format!("{:x}", hash.finalize()),
+    }))
 }
 
 fn build_manifest(
     weights: &gguf::qwen4::Weights,
     geom: &[LayerGeom],
     total: u64,
-) -> serde_json::Value {
-    json!({
+) -> Result<serde_json::Value, String> {
+    let shards = weights
+        .files
+        .iter()
+        .map(|f| shard_sample(f.file(), f.header.data_offset))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("fingerprint expert shards: {e}"))?;
+    Ok(json!({
         "version": SIDECAR_VERSION,
         "kind": "qwen4-35b R4 expert sidecar (gate|up|down all R4, 4 KiB stride)",
         "total_bytes": total,
-        "shards": shard_identity(weights),
+        "shards": shards,
+        "shape": [N_EMBD, FF_EXP, EXPERTS],
+        "sources": weights.tensors.iter().filter(|(_, t)| t.name.ends_with("_exps.weight"))
+            .map(|(i, t)| json!([i, t.name, t.offset, t.ty.0])).collect::<Vec<_>>(),
         "layers": geom.iter().enumerate().map(|(l, g)| json!({
             "layer": l,
+            "gate_layout": format!("{:?}", g.gate_layout),
+            "down_layout": format!("{:?}", g.down_layout),
             "gate_type": format!("{:?}", g.gate_w),
             "down_type": format!("{:?}", g.down_w),
             "gate_bytes": g.gate_bytes,
@@ -2855,30 +2876,44 @@ fn build_manifest(
             "slot": g.slot,
             "base": g.base_off,
         })).collect::<Vec<_>>(),
-    })
+    }))
 }
 
-fn check_sidecar(
-    weights: &gguf::qwen4::Weights,
-    geom: &[LayerGeom],
-    total: u64,
-    path: &Path,
-) -> bool {
-    let Ok(bytes) = std::fs::read(manifest_path(path)) else {
-        return false;
-    };
-    let Ok(m): Result<serde_json::Value, _> = serde_json::from_slice(&bytes) else {
-        return false;
-    };
-    let want = build_manifest(weights, geom, total);
-    for k in ["version", "total_bytes", "shards", "layers"] {
-        if m[k] != want[k] {
-            return false;
-        }
+// Pin the inode first. A publisher invalidates the old manifest before replacing
+// data. Check the name still points at the pinned file after reading the manifest.
+fn checked_sidecar(path: &Path, want: &serde_json::Value, total: u64) -> Option<OwnedFd> {
+    use std::io::Read;
+    use std::os::unix::fs::MetadataExt;
+    let file = crate::uring::open_direct_file(path)
+        .or_else(|_| File::open(path))
+        .ok()?;
+    let md = file.metadata().ok()?;
+    if md.len() != total {
+        return None;
     }
-    std::fs::metadata(path)
-        .map(|md| md.len() == total)
-        .unwrap_or(false)
+    let manifest = File::open(manifest_path(path)).ok()?;
+    let got: serde_json::Value =
+        serde_json::from_reader(std::io::BufReader::new(manifest.take(1 << 20))).ok()?;
+    let current = std::fs::metadata(path).ok()?;
+    (got == *want && (md.dev(), md.ino()) == (current.dev(), current.ino())).then(|| file.into())
+}
+
+fn sidecar_lock(out: &Path) -> Result<File, String> {
+    let mut name = out.as_os_str().to_owned();
+    name.push(".lock");
+    let lock = File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(name)
+        .map_err(|e| {
+            format!(
+                "cannot lock mismatched or missing sidecar {}: {e}",
+                out.display()
+            )
+        })?;
+    lock.lock().map_err(|e| format!("sidecar lock: {e}"))?;
+    Ok(lock)
 }
 
 fn build_sidecar(
@@ -2886,36 +2921,36 @@ fn build_sidecar(
     geom: &[LayerGeom],
     total: u64,
     out: &Path,
-) -> Result<(), String> {
+    want: &serde_json::Value,
+) -> Result<OwnedFd, String> {
+    use std::os::unix::fs::OpenOptionsExt;
     let t0 = Instant::now();
-    if let Some(d) = out.parent() {
-        std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
+    let dir = out
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let _lock = sidecar_lock(out)?;
+    if let Some(fd) = checked_sidecar(out, want, total) {
+        return Ok(fd);
     }
-    let mut partial = out.as_os_str().to_owned();
-    partial.push(".partial");
-    let partial = PathBuf::from(partial);
-
-    let wf = {
-        use std::os::unix::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .custom_flags(crate::uring::DIRECT_FLAG)
-            .open(&partial)
-            .or_else(|_| {
-                std::fs::OpenOptions::new()
-                    .write(true)
-                    .create(true)
-                    .truncate(true)
-                    .open(&partial)
-            })
-            .map_err(|e| format!("{}: {e}", partial.display()))?
-    };
+    let wf = tempfile::Builder::new()
+        .prefix(".experts-")
+        .make_in(dir, |path| {
+            let mut opts = File::options();
+            opts.write(true).create_new(true);
+            opts.custom_flags(crate::uring::DIRECT_FLAG)
+                .open(path)
+                .or_else(|_| opts.custom_flags(0).open(path))
+        })
+        .map_err(|e| format!("sidecar temp: {e}"))?;
     // SAFETY: advisory fallocate on our owned fd.
     #[cfg(target_os = "linux")]
     unsafe {
-        libc::posix_fallocate(wf.as_raw_fd(), 0, total as i64)
+        libc::posix_fallocate(
+            wf.as_raw_fd(),
+            0,
+            i64::try_from(total).map_err(|_| "sidecar too large")?,
+        )
     };
 
     const CHUNK: usize = 32;
@@ -3116,23 +3151,37 @@ fn build_sidecar(
 
             // SAFETY: wbuf holds n * g.slot bytes, 4 KiB-aligned.
             let write_slice = unsafe { std::slice::from_raw_parts(wbuf.ptr, n * g.slot) };
-            wf.write_all_at(write_slice, g.base_off + (e0 * g.slot) as u64)
+            wf.as_file()
+                .write_all_at(write_slice, g.base_off + (e0 * g.slot) as u64)
                 .map_err(|e| format!("sidecar write: {e}"))?;
         }
     }
 
-    wf.sync_all().map_err(|e| format!("sidecar sync: {e}"))?;
-    drop(wf);
-    std::fs::rename(&partial, out).map_err(|e| format!("sidecar rename: {e}"))?;
-    let m = build_manifest(weights, geom, total);
-    std::fs::write(manifest_path(out), serde_json::to_vec_pretty(&m).unwrap())
+    wf.as_file()
+        .sync_all()
+        .map_err(|e| format!("sidecar sync: {e}"))?;
+    if build_manifest(weights, geom, total)? != *want {
+        return Err("expert shards changed during build".into());
+    }
+    let manifest = manifest_path(out);
+    let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
+    serde_json::to_writer(&mut tmp, want).map_err(|e| e.to_string())?;
+    tmp.as_file().sync_all().map_err(|e| e.to_string())?;
+    match std::fs::remove_file(&manifest) {
+        Ok(()) => (),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+        Err(e) => return Err(format!("invalidate sidecar manifest: {e}")),
+    }
+    wf.persist(out)
+        .map_err(|e| format!("sidecar rename: {e}"))?;
+    tmp.persist(manifest)
         .map_err(|e| format!("sidecar manifest: {e}"))?;
     eprintln!(
         "qwen4-r4: sidecar built in {:.1} s ({:.2} GB/s)",
         t0.elapsed().as_secs_f64(),
         total as f64 / 1e9 / t0.elapsed().as_secs_f64().max(1e-3)
     );
-    Ok(())
+    checked_sidecar(out, want, total).ok_or_else(|| "published sidecar failed validation".into())
 }
 
 impl Qwen4Experts {
@@ -3216,7 +3265,9 @@ impl Qwen4Experts {
             let gate_bytes = gate_layout.row_bytes(gate_w, N_EMBD) * FF_EXP;
             let down_bytes = down_layout.row_bytes(down_w, FF_EXP) * N_EMBD;
             let record = 2 * gate_bytes + down_bytes;
-            let slot = record.div_ceil(4096) * 4096;
+            let slot = gguf::qwen4::expert_slot_bytes(tg.ty, td.ty)
+                .filter(|&slot| slot == record.div_ceil(4096) * 4096)
+                .ok_or_else(|| format!("layer {l}: inconsistent packed expert layout"))?;
             geom.push(LayerGeom {
                 gate_w,
                 down_w,
@@ -3231,12 +3282,14 @@ impl Qwen4Experts {
             off += (slot * EXPERTS) as u64;
         }
         let total_sidecar_bytes = off;
-        let (path, reuse) = sidecar_path_for(model_path, total_sidecar_bytes, |path| {
-            check_sidecar(weights, &geom, total_sidecar_bytes, path)
+        let want = build_manifest(weights, &geom, total_sidecar_bytes)?;
+        let (path, existing) = sidecar_path_for(model_path, total_sidecar_bytes, |path| {
+            checked_sidecar(path, &want, total_sidecar_bytes)
         })?;
-        if !reuse {
-            build_sidecar(weights, &geom, total_sidecar_bytes, &path)?;
-        }
+        let sidecar = match existing {
+            Some(fd) => fd,
+            None => build_sidecar(weights, &geom, total_sidecar_bytes, &path, &want)?,
+        };
 
         let memory = admission::Memory::read()?;
         let avail = memory.available;
@@ -3570,13 +3623,6 @@ impl Qwen4Experts {
         }
         debug_assert_eq!(aoff, arena_bytes);
 
-        let sidecar_fd = crate::uring::open_direct(&path)
-            .or_else(|_| {
-                use std::os::unix::io::IntoRawFd;
-                File::open(&path).map(|f| f.into_raw_fd())
-            })
-            .map_err(|e| format!("{}: {e}", path.display()))?;
-
         let io = Arc::new(IoQueue::new());
         let io_tuning = match std::env::var("OXF_IO") {
             Ok(_) => {
@@ -3602,7 +3648,7 @@ impl Qwen4Experts {
                 t.sqpoll = crate::uring::sqpoll_env_enabled();
                 t.sqpoll_idle_ms = crate::uring::ROCKET_SQPOLL_IDLE_MS;
                 t.fixed_file = true;
-                t.fixed_fds = vec![sidecar_fd];
+                t.fixed_fds = vec![sidecar.as_raw_fd()];
                 t.defer_taskrun = true;
                 if let Some(ref a) = arena {
                     t.fixed_buf = Some((a.ptr as usize, a.len));
@@ -3709,7 +3755,7 @@ impl Qwen4Experts {
             geom,
             pools: UnsafeCell::new(pools),
             _arena: arena,
-            sidecar_fd,
+            sidecar_fd: sidecar.into_raw_fd(),
             io,
             io_thread: Some(io_thread),
             prewarm: Arc::new(PrewarmCtl::new()),
@@ -4784,7 +4830,9 @@ impl Qwen4Experts {
             // Unregister any `IORING_REGISTER_BUFFERS` pinning `self._arena` BEFORE
             // `MADV_DONTNEED` discards PTEs, so subsequent `O_DIRECT` reads never DMA into
             // orphaned pinned physical pages.
-            self.io.unregister_fixed_buffers();
+            if !self.io.unregister_fixed_buffers() {
+                return;
+            }
             if let Some(ref arena) = self._arena {
                 let ps = libc::sysconf(libc::_SC_PAGESIZE) as usize;
                 let p0 = arena.ptr as usize;
@@ -10817,15 +10865,70 @@ mod mid_verify_tests {
 #[cfg(all(test, target_arch = "aarch64"))]
 mod tests {
     #[test]
+    fn sampled_shard_and_manifest_reject_same_size_replacements() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sidecar");
+        let f = File::create_new(&path).unwrap();
+        let size = 4u64 << 30; // sparse, only four pages are written
+        f.set_len(size).unwrap();
+        let modified = f.metadata().unwrap().modified().unwrap();
+        let start = Instant::now();
+        let old = shard_sample(&f, 8192).unwrap();
+        eprintln!("4 GiB sparse shard sample took {:?}", start.elapsed());
+        std::fs::write(manifest_path(&path), old.to_string()).unwrap();
+        assert!(checked_sidecar(&path, &old, size).is_some());
+        for offset in [0, 8192, size / 2 + 4096, size - 1] {
+            f.write_all_at(&[1], offset).unwrap();
+            f.set_modified(modified).unwrap();
+            let new = shard_sample(&f, 8192).unwrap();
+            assert_eq!(new["mtime"], old["mtime"]);
+            assert!(checked_sidecar(&path, &new, size).is_none());
+            f.write_all_at(&[0], offset).unwrap();
+        }
+    }
+
+    #[test]
+    fn concurrent_sidecar_builders_reuse_one_publication() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sidecar");
+        // Empty geometry exercises the real publication path without model files.
+        let weights = gguf::qwen4::Weights {
+            files: vec![],
+            tensors: vec![],
+            mtp_tensors: vec![],
+            resident_bytes: 0,
+            multipliers: [0; 3],
+            offsets: [0; 16],
+            vocab: [0; 16],
+            eos: 0,
+        };
+        let want = build_manifest(&weights, &[], 0).unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        let build = || {
+            barrier.wait();
+            let fd = build_sidecar(&weights, &[], 0, &path, &want).unwrap();
+            File::from(fd).metadata().unwrap().ino()
+        };
+        std::thread::scope(|scope| {
+            let other = scope.spawn(build);
+            let ino = build();
+            assert_eq!(other.join().unwrap(), ino);
+        });
+        assert!(checked_sidecar(&path, &want, 0).is_some());
+    }
+
+    #[test]
     fn existing_sidecars_need_no_free_disk_space() {
         let model = std::path::Path::new("model.gguf");
         let local = model.with_file_name("model.experts-r4.bin");
         assert_eq!(
-            super::sidecar_path_for(model, u64::MAX, |p| p == local).unwrap(),
-            (local.clone(), true)
+            super::sidecar_path_for(model, u64::MAX, |p| (p == local).then_some(())).unwrap(),
+            (local.clone(), Some(()))
         );
-        let (cached, reuse) = super::sidecar_path_for(model, u64::MAX, |p| p != local).unwrap();
-        assert!(reuse);
+        let (cached, reuse) =
+            super::sidecar_path_for(model, u64::MAX, |p| (p != local).then_some(())).unwrap();
+        assert!(reuse.is_some());
         assert!(cached.ends_with("oxe/qwen4-r4/model.experts-r4.bin"));
     }
 

@@ -19,15 +19,13 @@ libc.workspace = true
 rustix = { version = "1", features = ["fs"] }
 serde_json.workspace = true
 sha2.workspace = true
+tempfile = "3"
 lz4_flex = { version = "0.14.2", default-features = false, features = ["safe-encode", "safe-decode", "std"] }
 
 [features]
 hyperdrive = ["dep:model", "npu-prefill"]
 npu-prefill = ["dep:oxn"]
 npu-device = ["npu-prefill", "oxn/device", "model?/npu-device"]
-
-[dev-dependencies]
-tempfile = "3"
 
 [build-dependencies]
 cc.workspace = true

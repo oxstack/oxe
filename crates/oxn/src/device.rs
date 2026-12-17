@@ -126,7 +126,7 @@ extern "C" {
         errlen: usize,
     ) -> c_int;
     fn oxn_host_failed(h: *const Opaque) -> c_int;
-    fn oxn_host_close(h: *mut Opaque);
+    fn oxn_host_close_device(h: *mut Opaque, held: c_int, imports: c_int) -> c_int;
     fn oxn_host_window_bytes(h: *const Opaque, session: c_int) -> usize;
     fn oxn_host_set_window_limit(
         h: *mut Opaque,
@@ -158,7 +158,6 @@ extern "C" {
         err: *mut c_char,
         errlen: usize,
     ) -> c_int;
-    fn oxn_host_drain_weights(h: *mut Opaque, err: *mut c_char, errlen: usize) -> c_int;
     fn oxn_memory_pool_open(
         out: *mut *mut MemoryPoolOpaque,
         err: *mut c_char,
@@ -579,38 +578,24 @@ impl Device {
         if self.h.is_null() {
             return Ok(());
         }
-        if let Some(sess) = self.held_session.take() {
-            if !self.failed() {
-                let mut err = [0 as c_char; ERR_LEN];
-                let _ = unsafe {
-                    oxn_host_set_resmode(
-                        self.h,
-                        sess as c_int,
-                        crate::RES_PEROP,
-                        err.as_mut_ptr(),
-                        ERR_LEN,
-                    )
-                };
-            }
+        let held = self.held_session.take().map_or(-1, |s| s as c_int);
+        let imports = !self.imports.is_empty();
+        let uncertain = imports && self.failed();
+        // SAFETY: transfer the unique host to C, including on timeout. WeightImports
+        // retains backing storage on every unconfirmed detach.
+        let h = std::mem::replace(&mut self.h, std::ptr::null_mut());
+        let rc = unsafe { oxn_host_close_device(h, held, imports.into()) };
+        if rc != 0 || uncertain {
+            let reason = match rc {
+                -2 => "FastRPC shutdown timed out, owner retained until exit",
+                -3 | 0 => "imported weight detach uncertain",
+                _ => "FastRPC close failed, poisoned owner retained",
+            };
+            eprintln!("oxn: ERROR {reason}");
+            return Err(reason.into());
         }
-        let mut err = [0 as c_char; ERR_LEN];
-        let mut release_error = None;
-        if !self.imports.is_empty() {
-            if self.failed() {
-                release_error = Some("failed device: imported detach uncertain".to_owned());
-            } else if unsafe { oxn_host_drain_weights(self.h, err.as_mut_ptr(), ERR_LEN) } != 0 {
-                release_error = Some(err_text(&err));
-            }
-        }
-        unsafe { oxn_host_close(self.h) };
-        self.h = std::ptr::null_mut();
-        if let Some(e) = release_error {
-            eprintln!("oxn: ERROR {e}; CPU imports retained until process exit");
-            Err(e)
-        } else {
-            self.imports.clear_confirmed();
-            Ok(())
-        }
+        self.imports.clear_confirmed();
+        Ok(())
     }
     /// Vote explicit HMX clock corner on `session` via `OXN_OP_HMXCLK` (`a[0] = enable as u32`).
     /// Returns the firmware `HAP_power_set` return code in `rsp.v[0]` as data (non-zero on

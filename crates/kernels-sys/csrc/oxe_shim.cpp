@@ -3,6 +3,8 @@
 // ggml's repack_<t>_to_<t>_8_bl (minus the ggml_tensor plumbing), and adds small helpers
 // used by the M0 timing runner.
 #include <cstdio>
+#include <cstring>
+#include <cstdint>
 #ifdef M1_PACKED_TILES
 // Retain the packed GEMV-order folds. dotprod.h supplies both matrix
 // intrinsics using SDOT, without enabling the ISA extension in Clang.
@@ -13,23 +15,27 @@
 // NR rows interleaved, blocks of QK values, interleave block IB bytes.
 template <typename SRC, typename DST, DST (*MAKE)(SRC *, unsigned int), int NR, int QK, int IB>
 static int oxe_repack_rows(const void * src_v, void * dst_v, int64_t nrows, int64_t k) {
-    if (nrows % NR != 0 || k % QK != 0) {
+    if (!src_v || !dst_v || nrows <= 0 || k <= 0 || nrows % NR != 0 || k % QK != 0) {
         return -1;
     }
-    const SRC * src = (const SRC *) src_v;
-    DST * dst = (DST *) dst_v;
+    static_assert(sizeof(DST) == NR * sizeof(SRC));
+    const auto * src = static_cast<const unsigned char *>(src_v);
+    auto * dst = static_cast<unsigned char *>(dst_v);
     const int64_t nblocks = k / QK;
+    if (uint64_t(nrows) > PTRDIFF_MAX / sizeof(SRC) / uint64_t(nblocks)) return -1;
     SRC tmp[NR];
     // same loop as repack_q4_K_to_q4_K_8_bl / repack_q6_K_to_q6_K_8_bl / repack_q3_K_to_q3_K_8_bl /
     // repack_q5_K_to_q5_K_8_bl (NR 8, IB 8) and repack_q8_0_to_q8_0_4_bl (NR 4, IB 8)
     for (int64_t b = 0; b < nrows; b += NR) {
         for (int64_t x = 0; x < nblocks; x++) {
             for (int i = 0; i < NR; i++) {
-                tmp[i] = src[x + i * nblocks];
+                std::memcpy(&tmp[i], src + (x + i * nblocks) * sizeof(SRC), sizeof(SRC));
             }
-            *dst++ = MAKE(tmp, IB);
+            const DST block = MAKE(tmp, IB);
+            std::memcpy(dst, &block, sizeof block);
+            dst += sizeof block;
         }
-        src += NR * nblocks;
+        src += NR * nblocks * sizeof(SRC);
     }
     return 0;
 }
