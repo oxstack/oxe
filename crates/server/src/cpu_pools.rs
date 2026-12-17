@@ -1,30 +1,3 @@
-/// Only widen the homogeneous 12-core tier. Explicit pools bypass this policy.
-pub fn batch_width(available: usize, default: usize) -> usize {
-    elastic_width(
-        available,
-        default,
-        cfg!(all(target_os = "linux", target_arch = "aarch64"))
-            && std::env::var("OXE_ELASTIC_TEAM").as_deref() == Ok("1"),
-    )
-}
-
-fn elastic_width(available: usize, default: usize, enabled: bool) -> usize {
-    if enabled && available == 12 {
-        12
-    } else {
-        default
-    }
-}
-
-#[test]
-fn wide_batch_is_opt_in_and_respects_smaller_quotas() {
-    for default in [8, 10] {
-        assert_eq!(elastic_width(12, default, false), default);
-        assert_eq!(elastic_width(12, default, true), 12);
-        assert_eq!(elastic_width(11, default, true), default);
-    }
-}
-
 /// Default CPU pools for `--engine oxe` when `--oxe-cpus` is not explicitly set:
 /// - Queries `sched::placement::select_with_stride` over `sysfs_cpu_root` so heterogeneous hosts
 ///   (e.g. Snapdragon X2 Elite with Prime + Performance cores) filter automatically to the highest
@@ -42,13 +15,10 @@ pub fn default_oxe_cpu_pools_from(
 ) -> (Vec<usize>, Option<Vec<usize>>) {
     const DEFAULT_DECODE_MAX: usize = 8;
     const DEFAULT_PREFILL_MAX: usize = 12;
-    let desktop_prefill = batch_width(
-        all_cpus.len(),
-        all_cpus
-            .len()
-            .saturating_sub(2)
-            .clamp(DEFAULT_DECODE_MAX, 10),
-    );
+    let desktop_prefill = all_cpus
+        .len()
+        .saturating_sub(2)
+        .clamp(DEFAULT_DECODE_MAX, 10);
     if let Ok(data) = sched::placement::read_cpu_tree(sysfs_cpu_root) {
         if !data.is_empty() {
             if let Ok(placed) = sched::placement::select_with_stride(

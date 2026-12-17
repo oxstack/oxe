@@ -3940,6 +3940,11 @@ impl Qwen4Engine {
         })
     }
 
+    /// The 12-core experiment widens only verification at T >= 12.
+    pub fn enable_wide_verify(&mut self, threads: usize) {
+        self.threads_verify = threads.clamp(1, 12);
+    }
+
     pub fn expert_residency(&self) -> Option<(usize, usize)> {
         self._experts.as_ref().map(|e| (e.quota_per_layer, 256))
     }

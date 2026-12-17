@@ -127,6 +127,7 @@ use server::cpu_pools::default_oxe_cpu_pools_from;
 fn default_qwen4_thread_tiers_from(
     total_cpus: usize,
     sysfs_cpu_root: &std::path::Path,
+    elastic: bool,
 ) -> (usize, usize, usize) {
     let all: Vec<usize> = (0..total_cpus).collect();
     if let Ok(data) = sched::placement::read_cpu_tree(sysfs_cpu_root) {
@@ -143,22 +144,17 @@ fn default_qwen4_thread_tiers_from(
     }
     let dec = total_cpus.saturating_sub(2).clamp(4, 8);
     let batch = if total_cpus >= 10 {
-        server::cpu_pools::batch_width(total_cpus, (total_cpus - 4).clamp(8, 12))
+        (total_cpus - 4).clamp(8, 12)
     } else {
         total_cpus
     };
-    (dec, batch, batch)
-}
-
-/// Default `(decode_threads, batch_threads)` for `--engine qwen4` using Prime-core capacity data
-/// when heterogeneous, preserving X1 Elite (`8` / `8`) and X Plus (`6` / `8`) defaults.
-#[cfg(any(test, feature = "flash"))]
-fn default_qwen4_threads_from(
-    total_cpus: usize,
-    sysfs_cpu_root: &std::path::Path,
-) -> (usize, usize) {
-    let (dec, _verify, prefill) = default_qwen4_thread_tiers_from(total_cpus, sysfs_cpu_root);
-    (dec, prefill)
+    // Full-width prefill contends with the desktop even with bounded spins.
+    let verify = if elastic && total_cpus == 12 {
+        12
+    } else {
+        batch
+    };
+    (dec, verify, batch)
 }
 
 /// Set NPU runtime environment defaults only when the user has not overridden them.
@@ -1641,8 +1637,14 @@ fn main() {
             let cpus = std::thread::available_parallelism()
                 .map(|n| n.get())
                 .unwrap_or(8);
-            let (default_qwen4_dec, default_qwen4_batch) =
-                default_qwen4_threads_from(cpus, std::path::Path::new("/sys/devices/system/cpu"));
+            let elastic = cfg!(all(target_os = "linux", target_arch = "aarch64"))
+                && !flash_threads_batch_set
+                && std::env::var("OXE_ELASTIC_TEAM").as_deref() == Ok("1");
+            let (default_qwen4_dec, verify, default_qwen4_batch) = default_qwen4_thread_tiers_from(
+                cpus,
+                std::path::Path::new("/sys/devices/system/cpu"),
+                elastic,
+            );
             let qwen4_threads = if flash_threads_set {
                 flash_threads
             } else {
@@ -1704,7 +1706,7 @@ fn main() {
                 extra_vocab_ids.push(eos as i32);
             }
             let npu_strict = server::oxe_engine::npu_strict_enabled();
-            let eng = match server::qwen4_engine::Qwen4Engine::open_with_dflash(
+            let mut eng = match server::qwen4_engine::Qwen4Engine::open_with_dflash(
                 std::path::Path::new(&model),
                 n_ctx,
                 qwen4_threads,
@@ -1737,6 +1739,9 @@ fn main() {
                     std::process::exit(1)
                 }
             };
+            if verify > default_qwen4_batch {
+                eng.enable_wide_verify(verify);
+            }
             // Snapshot the opened graph, never infer a backend from launch flags.
             let mut cfg = cfg;
             let status = cfg
@@ -2520,7 +2525,7 @@ mod default_pool_tests {
 
     #[test]
     fn x2_elite_heterogeneous_prime_core_placement_filters_perf_cores() {
-        use super::{default_oxe_cpu_pools_from, default_qwen4_threads_from};
+        use super::default_oxe_cpu_pools_from;
 
         let dir =
             std::env::temp_dir().join(format!("oxe-v0511-x2-prime-pools-{}", std::process::id()));
@@ -2552,9 +2557,8 @@ mod default_pool_tests {
         assert!(pf.iter().all(|&c| c >= 6));
 
         // Qwen4 default threads size from the 12 Prime cores -> (dec=8, verify=12 [T>=12], prefill=12).
-        assert_eq!(default_qwen4_threads_from(18, &dir), (8, 12));
         assert_eq!(
-            super::default_qwen4_thread_tiers_from(18, &dir),
+            super::default_qwen4_thread_tiers_from(18, &dir, true),
             (8, 12, 12)
         );
 
@@ -2569,8 +2573,16 @@ mod default_pool_tests {
             std::env::temp_dir().join(format!("oxe-v0515-qwen4-tiers-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&empty);
         // 8-core homogeneous host (X Plus): dec=6, verify=8 (T>=4), prefill=8.
-        assert_eq!(default_qwen4_thread_tiers_from(8, &empty), (6, 8, 8));
+        assert_eq!(default_qwen4_thread_tiers_from(8, &empty, true), (6, 8, 8));
         // 12-core homogeneous host (X1 Elite): leave four cores free.
-        assert_eq!(default_qwen4_thread_tiers_from(12, &empty), (8, 8, 8));
+        assert_eq!(
+            default_qwen4_thread_tiers_from(12, &empty, false),
+            (8, 8, 8)
+        );
+        assert_eq!(
+            default_qwen4_thread_tiers_from(12, &empty, true),
+            (8, 12, 8)
+        );
+        assert_eq!(default_qwen4_thread_tiers_from(11, &empty, true), (8, 8, 8));
     }
 }
