@@ -76,8 +76,11 @@ async fn reload(live: Arc<LiveHost>) -> Response<ServeBody> {
     // model check leaves both the current catalog and its child untouched.
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        let path = live.current.blocking_read().cfg.path.clone();
-        let mut next = match Config::load(&path).and_then(Host::new) {
+        let (path, fair_ms) = {
+            let current = live.current.blocking_read();
+            (current.cfg.path.clone(), current.fair_ms)
+        };
+        let mut next = match Config::load(&path).and_then(|cfg| Host::with_quantum(cfg, fair_ms)) {
             Ok(host) => host,
             Err(e) => return error_body(StatusCode::BAD_REQUEST, &e),
         };

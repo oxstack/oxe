@@ -4,8 +4,9 @@ use oxe_control::settings::{index_help, TERMINALS, THEMES};
 
 fn help() -> String {
     format!(
-        "usage: oxe settings [set endpoint|theme|terminal|auto_check|login_hint_dismissed VALUE]
-endpoint uses a local HTTP origin. {} Switches use true or false.
+        "usage: oxe settings [set endpoint|theme|terminal|multi_stream|auto_check|login_hint_dismissed VALUE]
+endpoint uses a local HTTP origin. {} Switches use true or false. multi_stream also accepts on or off (default on).
+Restart oxe serve to apply concurrency changes.
 Use oxe update --channel stable|dev for release selection.",
         index_help()
     )
@@ -33,6 +34,13 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 "terminal" => new.terminal = index(TERMINALS)?,
                 "endpoint" => {
                     new.endpoint = format!("http://{}", oxe_control::launch::endpoint(value)?)
+                }
+                "multi_stream" => {
+                    new.multi_stream = match value.as_str() {
+                        "true" | "on" => true,
+                        "false" | "off" => false,
+                        _ => return Err(help()),
+                    }
                 }
                 "auto_check" => new.auto_check = value.parse().map_err(|_| help())?,
                 "login_hint_dismissed" => {

@@ -15,6 +15,17 @@ pub enum Item {
 }
 use Item::*;
 
+// Let oxe serve resolve multi_stream at each start. A hard-coded zero in
+// a login file would silently override subsequent CLI and Arcade changes.
+pub fn engine_args(addr: SocketAddr) -> [String; 4] {
+    [
+        "serve".into(),
+        "--allow-empty".into(),
+        "--listen".into(),
+        addr.to_string(),
+    ]
+}
+
 const MARK: &str = "Managed by OXE Arcade";
 impl Item {
     pub fn title(self) -> &'static str {
@@ -127,9 +138,9 @@ fn plist(item: Item, exe: &Path, logs: &Path, addr: SocketAddr) -> Result<String
     }
     let (args, extra) = match item {
         Engine => (
-            format!(
-                "<string>serve</string><string>--allow-empty</string><string>--listen</string><string>{addr}</string>"
-            ),
+            engine_args(addr)
+                .map(|arg| format!("<string>{arg}</string>"))
+                .concat(),
             format!(
                 r#"
 <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
@@ -160,8 +171,9 @@ fn linux_entry(item: Item, exe: &Path, addr: SocketAddr) -> Result<String> {
     let path = literal(exe)?.replace('%', "%%");
     Ok(match item {
         Engine => format!(
-            "# {MARK}\n[Unit]\nDescription=OXE local engine\n[Service]\nExecStart=:\"{}\" serve --allow-empty --listen {addr}\nRestart=on-failure\nRestartSec=5\n[Install]\nWantedBy=default.target\n",
-            path.replace('\\', "\\\\").replace('"', "\\\"")
+            "# {MARK}\n[Unit]\nDescription=OXE local engine\n[Service]\nExecStart=:\"{}\" {}\nRestart=on-failure\nRestartSec=5\n[Install]\nWantedBy=default.target\n",
+            path.replace('\\', "\\\\").replace('"', "\\\""),
+            engine_args(addr).join(" ")
         ),
         Arcade => {
             let escaped = path
@@ -431,6 +443,20 @@ mod tests {
     }
 
     #[test]
+    fn login_and_foreground_follow_the_current_router_preference() {
+        let addr = "127.0.0.1:8090".parse().unwrap();
+        let args = engine_args(addr);
+        assert_eq!(args[0], "serve");
+        assert!(!args.iter().any(|a| a == "--fair-quantum-ms"));
+        let mut settings = oxe_control::settings::Settings::default();
+        assert_eq!(settings.quantum_override(None, None), None);
+        settings.multi_stream = false;
+        assert_eq!(settings.quantum_override(None, None), Some(0));
+        assert_eq!(settings.quantum_override(None, Some("125")), None);
+        assert_eq!(settings.quantum_override(Some(50), None), Some(50));
+    }
+
+    #[test]
     fn login_files_roundtrip_without_touching_home() {
         let tmp = tempfile::tempdir().unwrap();
         let addr: SocketAddr = "[::1]:9012".parse().unwrap();
@@ -473,6 +499,8 @@ mod tests {
         let path = tmp.path().join("My 100% App");
         let unit = linux_entry(Engine, &path, addr).unwrap();
         assert!(matches_address(&unit, addr));
+        assert!(unit.contains(&engine_args(addr).join(" ")));
+        assert!(!unit.contains("--fair-quantum-ms"));
         assert!(!matches_address(&unit, "127.0.0.1:9012".parse().unwrap()));
         let legacy = unit.replace(" --listen [::1]:9012", "");
         assert!(matches_address(&legacy, "127.0.0.1:8090".parse().unwrap()));

@@ -210,6 +210,20 @@ impl<E: Engine> State<E> {
             worker.engine.spec_fallback(),
         );
         let diag = worker.diag;
+        let fair = crate::fair::Fair::from_env();
+        let batch = crate::batch::BatchCoordinator::from_env();
+        // Explicit FIFO must not fall through to automatic multi-slot batching.
+        // Keep explicit native batching available on engines that support it.
+        if fair.quantum().is_none() {
+            batch.set_max_seqs(1);
+        } else if batch.handles_engine::<E>()
+            && std::env::var_os("OXE_FAIR_QUANTUM_MS").is_none()
+            && (std::env::var("OXE_HTTP_BATCH").is_ok_and(|v| v.trim().eq_ignore_ascii_case("on"))
+                || std::env::var("OXE_BATCH_MAX_SEQS")
+                    .is_ok_and(|v| v.trim().parse::<usize>().is_ok_and(|n| n > 1)))
+        {
+            fair.set_quantum_ms(0);
+        }
         Ok(State {
             safetensors: std::path::Path::new(&cfg.model_path).is_dir(),
             diag,
@@ -246,8 +260,8 @@ impl<E: Engine> State<E> {
             preload_status: Mutex::new(json!({"status": "idle"})),
             echo_dir_off: Mutex::new(None),
             work: Default::default(),
-            fair: crate::fair::Fair::from_env(),
-            batch: crate::batch::BatchCoordinator::from_env(),
+            fair,
+            batch,
             memo: std::env::var("OXE_EXACT_MEMO")
                 .is_ok_and(|v| v.trim().eq_ignore_ascii_case("on"))
                 .then(Default::default),
@@ -1143,7 +1157,10 @@ pub(crate) async fn handle_for_tenant<E: Engine>(
     };
     match (method, path) {
         ("GET", "/health") | ("GET", "/v1/health") => {
-            let mut health = json!({"status":"ok"});
+            let quantum = st.fair.quantum();
+            let mut health = json!({"status":"ok",
+                "multi_stream": quantum.is_some() || st.batch.handles_engine::<E>(),
+                "fair_quantum_ms": quantum.map_or(0, |q| q.as_millis())});
             if let Some(info) = &st.cfg.engine_status {
                 for field in [
                     "active_backend",

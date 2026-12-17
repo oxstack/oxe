@@ -48,6 +48,8 @@ pub struct ModelConfig {
     pub long_ctx_1m: bool,
 }
 
+pub const DEFAULT_CHAT_CONCURRENCY: usize = 2;
+
 impl ModelConfig {
     pub fn audio_kind(&self) -> Option<&str> {
         match self.arguments.as_slice() {
@@ -357,6 +359,7 @@ impl Config {
                 id.to_string(),
                 ModelConfig {
                     max_concurrent: match table.get("max_concurrent") {
+                        None if kind == "chat" => DEFAULT_CHAT_CONCURRENCY,
                         None => 1,
                         Some(v) => v
                             .as_integer()
@@ -438,7 +441,7 @@ impl Config {
                 for argument in &model.arguments {
                     arguments.push(argument.as_str());
                 }
-                if model.max_concurrent != 1 {
+                if !model.image() && model.max_concurrent != DEFAULT_CHAT_CONCURRENCY {
                     table["max_concurrent"] = toml_edit::value(model.max_concurrent as i64);
                 }
                 table["arguments"] = toml_edit::value(arguments);
@@ -944,7 +947,7 @@ pub fn model_from_admission(gguf: &Path, report: &Value) -> Result<ModelConfig, 
             .ok_or_else(|| format!("the admission report has no allocation_budget.{key}"))
     };
     Ok(ModelConfig {
-        max_concurrent: 1,
+        max_concurrent: DEFAULT_CHAT_CONCURRENCY,
         model: absolute(gguf)?,
         arguments,
         context_window,
@@ -1186,7 +1189,7 @@ fn import_value(value: &Value) -> Result<Config, String> {
         cfg.models.insert(
             id.clone(),
             ModelConfig {
-                max_concurrent: 1,
+                max_concurrent: DEFAULT_CHAT_CONCURRENCY,
                 model: PathBuf::from(model),
                 arguments,
                 context_window,

@@ -11,6 +11,7 @@ name = "oxe-server"
 path = "src/main.rs"
 
 [dependencies]
+smallvec = "1"
 audio-realtime = { path = "../audio-realtime" }
 tokio-tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }

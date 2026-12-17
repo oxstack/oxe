@@ -436,7 +436,9 @@ fn held_and_parked_sessions_share_one_tight_budget() {
             .checkpoint_with(&mut w.engine, crate::cache::PRIO_TURN, false)
             .unwrap();
         let parked = w.cache.parked_bytes();
-        let need = w.engine.state_size_hint() + w.cache.live_snap_bytes();
+        let need = w.engine.state_size_hint()
+            + w.cache.live_snap_bytes()
+            + w.cache.tokens.len() * size_of::<u32>();
         w.cache.park_budget = budget;
         w.cache.make_room();
         (w, sr, parked, need)
@@ -452,6 +454,16 @@ fn held_and_parked_sessions_share_one_tight_budget() {
     let (w, _, parked, need) = scene(1 << 30);
     assert!(parked > 0, "P was parked when A started");
     assert!(w.cache.live_snap_bytes() > 0, "A has a live checkpoint");
+    // A spilled eviction would still be in memory when the copy starts.
+    let (mut spill, _, _, _) = scene(1 << 30);
+    spill.cache.spill = true;
+    spill.cache.park_budget = need.max(parked);
+    let saves = spill.engine.saves;
+    assert!(spill.cache.hold_for_slice(&mut spill.engine).is_none());
+    assert_eq!(spill.engine.saves, saves);
+    assert_eq!(spill.cache.parked_bytes(), parked);
+    assert_eq!(spill.cache.reserved, 0);
+
     let top = parked + 3 * need;
     let (mut held_any, mut refused_any, mut evicted_any, mut beside_any) =
         (false, false, false, false);
@@ -515,6 +527,12 @@ fn held_and_parked_sessions_share_one_tight_budget() {
 // ---- service level ----
 
 fn fair_state(quantum_ms: u64, decode_us: u64, park_budget: usize) -> Arc<State<StubEngine>> {
+    let st = default_state(decode_us, park_budget);
+    st.fair.set_quantum_ms(quantum_ms);
+    st
+}
+
+fn default_state(decode_us: u64, park_budget: usize) -> Arc<State<StubEngine>> {
     let tok = synthetic_tokenizer();
     let mut eng = stub(&tok, 8192);
     eng.decode_sleep = Duration::from_micros(decode_us);
@@ -534,7 +552,6 @@ fn fair_state(quantum_ms: u64, decode_us: u64, park_budget: usize) -> Arc<State<
     w.cache.park_min = 1;
     let mut st = State::new(cfg, tok, w).unwrap();
     st.sse_keepalive = Duration::from_millis(10);
-    st.fair.set_quantum_ms(quantum_ms);
     Arc::new(st)
 }
 
@@ -630,7 +647,8 @@ async fn control(p: &str, n: i64) -> String {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn service_a_short_request_overtakes_a_long_stream_and_both_stay_exact() {
     let (ca, cb) = (control(PA, 150).await, control(PB, 20).await);
-    let st = fair_state(40, 3000, 1 << 30);
+    let st = default_state(3000, 1 << 30);
+    assert_eq!(st.fair.quantum(), Some(Duration::from_millis(250)));
     let ((ta, fa, frames_a), (tb, fb, _), log) = a_then_b(st.clone()).await;
     assert!(
         logged(&log, "B done").unwrap() < logged(&log, "A done").unwrap(),
@@ -659,6 +677,18 @@ async fn service_a_short_request_overtakes_a_long_stream_and_both_stay_exact() {
     );
     assert_eq!(st.fair.suspended(), 0);
     assert!(st.fair.order().is_empty(), "every ticket left the queue");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn single_default_stream_runs_past_quantum_without_switching() {
+    let st = default_state(3000, 1 << 30);
+    let (text, last, _) = stream(st.clone(), body(PA, 150), "solo", Default::default()).await;
+    assert_eq!(text, control(PA, 150).await);
+    assert!(last["timings"].get("fair_yields").is_none());
+    assert_eq!(st.fair.suspended(), 0);
+    let worker = st.lock_worker();
+    assert_eq!(worker.engine.saves, 0, "no session copy");
+    assert_eq!(worker.cache.reserved, 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

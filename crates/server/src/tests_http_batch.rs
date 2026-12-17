@@ -180,6 +180,7 @@ fn oxe<E: Engine>(worker: &mut Worker<E>) -> &mut crate::oxe_engine::OxeEngine {
 }
 
 fn exercise<E: Engine>(st: &State<E>, port: u16, real: bool) {
+    st.fair.set_quantum_ms(0);
     st.batch.set_max_seqs(1);
     let mut states = vec![];
     let refs: Vec<_> = (0..8)
@@ -310,6 +311,43 @@ fn http_batch_stream_finalizes_held_bytes() {
         );
         assert_eq!(request(port, 0, true, false).0, serial);
     }
+}
+
+#[test]
+fn default_http_streams_take_turns_and_match_serial_logprobs() {
+    let tok = synth_tokenizer_padded(6);
+    let engine = || {
+        StubEngine::new(
+            2048,
+            tok.n_vocab(),
+            tok.eos.unwrap(),
+            tok.encode(&"0123456789".repeat(16), false, true),
+        )
+    };
+    let (serial, ctrl, _control_rt) = start(engine());
+    serial.fair.set_quantum_ms(0);
+    let expected = [
+        request(ctrl, 80, true, false).0,
+        request(ctrl, 1, true, false).0,
+    ];
+
+    let mut slow = engine();
+    slow.decode_sleep = Duration::from_millis(6);
+    let (st, port, _rt) = start(slow);
+    st.lock_worker().cache.park_budget = 1 << 20;
+    let long = std::thread::spawn(move || request(port, 80, true, false).0);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while st.fair.order().is_empty() || st.worker.try_lock().is_ok() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let short = request(port, 1, true, false).0;
+    assert!(
+        !long.is_finished(),
+        "short stream should finish during the long one"
+    );
+    assert_eq!([long.join().unwrap(), short], expected);
+    assert_eq!(st.fair.suspended(), 0);
 }
 
 #[test]
