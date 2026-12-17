@@ -116,11 +116,10 @@ kernel void expert_scores(device const float4 *x,device const float4 *w,device f
         if(!lane) scores[p.y*256+p.x*8+i]=f;
     }
 }
-kernel void expert_choose(device const float *scores,device Pick *picks,device atomic_uint *counts,
-                          uint row [[threadgroup_position_in_grid]],uint lane [[thread_index_in_simdgroup]]) {
+// Both routing paths use the same tie break, mass and reduction order.
+inline void expert_top8(device const float *scores,uint row,uint lane,thread Pick *best8) {
     float s[8];
     for(uint i=0;i<8;++i) s[i]=scores[row*256+i*32+lane];
-    picks+=row*8;
     float peak=0,total=0;
     for(uint i=0;i<8;++i) {
         uint id=lane;
@@ -132,9 +131,19 @@ kernel void expert_choose(device const float *scores,device Pick *picks,device a
         if(!i) peak=best;
         float mass=exp(best-peak);
         total+=mass;
-        if(!lane) picks[i]=Pick{e,atomic_fetch_add_explicit(counts+e,1,memory_order_relaxed),mass};
+        if(!lane) best8[i]=Pick{e,0,mass};
     }
-    if(!lane) for(uint i=0;i<8;++i) picks[i].weight/=total;
+    if(!lane) for(uint i=0;i<8;++i) best8[i].weight/=total;
+}
+kernel void expert_choose(device const float *scores,device Pick *picks,device atomic_uint *counts,
+                          uint row [[threadgroup_position_in_grid]],uint lane [[thread_index_in_simdgroup]]) {
+    Pick best8[8];
+    expert_top8(scores,row,lane,best8);
+    if(!lane) for(uint i=0;i<8;++i) {
+        auto p=best8[i];
+        p.rank=atomic_fetch_add_explicit(counts+p.expert,1,memory_order_relaxed);
+        picks[row*8+i]=p;
+    }
 }
 kernel void expert_reset(device uint *counts,device RoutedTile *tiles,constant uint &limit,
                          uint i [[thread_position_in_grid]]) {
