@@ -1156,12 +1156,12 @@ pub(crate) fn target_distribution(
     if cand.is_empty() {
         return vec![(crate::sampling::argmax(logits), 1.0)];
     }
-    let lg: Vec<f64> = cand
-        .iter()
-        .map(|c| (logits[c.0 as usize] / p.temperature) as f64)
-        .collect();
+    let lg: Vec<f64> = cand.iter().map(|c| logits[c.0 as usize] as f64).collect();
     let m = lg.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-    let w: Vec<f64> = lg.iter().map(|l| (l - m).exp()).collect();
+    let w: Vec<f64> = lg
+        .iter()
+        .map(|l| ((l - m) / f64::from(p.temperature)).exp())
+        .collect();
     let tot: f64 = w.iter().sum();
     if !(tot.is_finite() && tot > 0.0) {
         return vec![(cand[0].0, 1.0)];
@@ -3571,7 +3571,7 @@ impl<E: Engine> Worker<E> {
             )));
         };
         if let Some(s) = sr.held.take() {
-            if let Err(e) = self.resume(p, &mut run, s) {
+            if let Err(e) = self.resume(prompt.len(), p, &mut run, s) {
                 return Err(self.gen_failed(e));
             }
         }
@@ -3698,6 +3698,7 @@ impl<E: Engine> Worker<E> {
     /// cancel flag and the MTP depth is set again at the next verify.
     fn resume(
         &mut self,
+        prompt_len: usize,
         p: &GenParams,
         run: &mut GenRun,
         s: Suspended<E::Snapshot>,
@@ -3743,6 +3744,7 @@ impl<E: Engine> Worker<E> {
         self.snap_why = run.snap_why;
         self.last_resume = run.last_resume;
         self.last_preload_ms = run.last_preload_ms;
+        self.engine.resume_request(prompt_len, p.n_predict);
         self.req_restore_ms = run.restore_ms;
         self.req_ckpt_ms = run.ckpt_ms;
         self.engine.set_cancel(p.cancel.clone());
@@ -4530,6 +4532,7 @@ impl<E: Engine> Worker<E> {
             }
             match run.spec_q.pop_front() {
                 Some((want, row)) if want == t => {
+                    self.engine.consume_spec_token(t);
                     run.spec_used += 1;
                     match row {
                         NextRow::Logits(r) => run.logits = r,
@@ -5531,6 +5534,7 @@ mod v055_ttft_tests {
         use crate::tests_hotfix::synthetic_tokenizer;
 
         struct LeviathanStub {
+            published: Vec<u32>,
             n_vocab: usize,
             target_logits: Vec<f32>,
             q_draft: Vec<f32>,
@@ -5587,6 +5591,9 @@ mod v055_ttft_tests {
             }
             fn spec_counters(&self) -> (u64, u64) {
                 (self.drafted, 0)
+            }
+            fn consume_spec_token(&mut self, t: u32) {
+                self.published.push(t);
             }
             fn decode_spec_probs(
                 &mut self,
@@ -5647,6 +5654,7 @@ mod v055_ttft_tests {
             assert_eq!(expected.len(), 6);
 
             let eng = LeviathanStub {
+                published: vec![],
                 n_vocab,
                 target_logits: target_logits.clone(),
                 q_draft: q_draft.clone(),
@@ -5683,6 +5691,11 @@ mod v055_ttft_tests {
                 assert_eq!(w.engine.tokens, [20, 21, 22, 10, 11, 12]);
                 assert_eq!(w.engine.tokens, w.cache.tokens);
                 assert_eq!((w.engine.spec_calls, w.engine.rewinds), (1, 1));
+                assert_eq!(
+                    w.engine.published,
+                    [11],
+                    "only the consumed suffix reaches WorkspaceSAM"
+                );
                 w.engine.q_draft.clone_from(&q_draft);
             }
 

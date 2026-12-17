@@ -373,6 +373,9 @@ where
 
     let become_driver = {
         let mut q = st.batch.q.lock().unwrap_or_else(|p| p.into_inner());
+        if st.shutting_down.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(GenError::Cancelled);
+        }
         q.cancel_flags.retain(|w| w.strong_count() > 0);
         q.cancel_flags.push(Arc::downgrade(&cancel_flag));
         q.pending.push_back(req);
