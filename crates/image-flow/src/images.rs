@@ -1,6 +1,10 @@
 //! Bounded Images API input shared by the supervisor and inference child.
+mod cache;
 use crate::ideogram46::{Sampling, Shards, Stats};
 use base64::{engine::general_purpose::STANDARD, Engine};
+pub use cache::ImageStageCache;
+use cache::{shard_key, Transformer};
+use cache::{Conditioning, Stages, Stamp, TextKey};
 use image::{ImageReader, RgbaImage};
 use image_dit::ideogram46::Graph;
 #[cfg(debug_assertions)]
@@ -355,15 +359,22 @@ fn bytes(p: &Path) -> Result<u64> {
 }
 impl Manifest {
     pub fn open(p: &Path) -> Result<Self> {
-        if bytes(p)? > 65536 {
+        Self::open_with_bytes(p).map(|(m, _)| m)
+    }
+    pub fn open_with_bytes(p: &Path) -> Result<(Self, Vec<u8>)> {
+        use std::io::Read;
+        let mut raw = vec![];
+        std::fs::File::open(p)
+            .and_then(|f| f.take(65537).read_to_end(&mut raw))
+            .map_err(|e| e.to_string())?;
+        if raw.len() > 65536 {
             return Err("manifest too large".into());
         }
-        let m: Self = serde_json::from_slice(&std::fs::read(p).map_err(|e| e.to_string())?)
-            .map_err(|e| e.to_string())?;
+        let m: Self = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
         if matches!(&m,Self::Ideogram{stats,..} if !stats.valid()) {
             return Err("invalid latent statistics".into());
         }
-        Ok(m)
+        Ok((m, raw))
     }
     /// Peak of disjoint stages. The transformer is read one matrix at a time
     /// for Ideogram. Klein maps the GGUF and expands one block at a time.
@@ -656,6 +667,15 @@ impl Job {
         mode: &str,
         cancel: &std::sync::Arc<AtomicBool>,
     ) -> Result<Value> {
+        self.run_stages(manifest, mode, cancel, &mut Stages::default())
+    }
+    fn run_stages(
+        &self,
+        manifest: &Manifest,
+        mode: &str,
+        cancel: &std::sync::Arc<AtomicBool>,
+        stages: &mut Stages,
+    ) -> Result<Value> {
         self.validate(manifest, mode)?;
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(12));
         let (width, height) = (self.width, self.height);
@@ -729,16 +749,35 @@ impl Job {
                     } else {
                         qwen3_te::TeBackend::CpuF32
                     };
-                    let text = qwen3_te::ideogram46_with_precision(
-                        text_encoder,
-                        &self.prompt,
-                        !refs.is_empty(),
+                    let key = TextKey {
+                        file: Some(Stamp::read(text_encoder)?),
+                        prompt: self.prompt.clone(),
+                        mode: mode.into(),
+                        arithmetic: backend.arith(),
                         threads,
-                        backend,
-                        matches!(hmx, Some(Hmx::W4A8)),
-                    )?;
+                        klein: false,
+                        edit: !refs.is_empty(),
+                        w4: matches!(hmx, Some(Hmx::W4A8)),
+                    };
+                    let text = stages
+                        .conditioning(key, || {
+                            Ok(Conditioning {
+                                ctx: qwen3_te::ideogram46_with_precision(
+                                    text_encoder,
+                                    &self.prompt,
+                                    !refs.is_empty(),
+                                    threads,
+                                    backend,
+                                    matches!(hmx, Some(Hmx::W4A8)),
+                                )?,
+                                n: 0,
+                                ctx_dim: 0,
+                            })
+                        })?
+                        .ctx;
                     let mut packed = vec![];
                     let mut grids = vec![];
+                    let vae_stamp = Stamp::read(vae)?;
                     let st = SafeTensors::streamed(vae)?;
                     for src in &refs {
                         let img = reference_rgb(src);
@@ -752,32 +791,49 @@ impl Job {
                         );
                     }
                     let (z, cache) = {
-                        let source = Shards::open(transformer)?;
-                        let accelerated = hmx.filter(|_| use_hmx).map(|fmt| {
-                            let format = match fmt {
-                                Hmx::W4A8 => image_npu::plan::ImageFormat::W4A8,
-                                Hmx::W8A8 => image_npu::plan::ImageFormat::W8A8,
-                                Hmx::Fp16 => image_npu::plan::ImageFormat::Fp16,
-                            };
-                            let mut hmx =
-                                image_npu::hybrid::IdeogramHmx::new(&source, &open_hmx, format)
-                                    .with_cache(transformer);
-                            hmx.cancel = Some(cancel);
-                            hmx
-                        });
-                        let backend: &dyn image_dit::ideogram46::Weights = match &accelerated {
-                            Some(h) => h,
-                            None => &source,
+                        let start = std::time::Instant::now();
+                        let key = shard_key(transformer)?;
+                        let (source, hit) = match stages.transformer.take() {
+                            Some(Transformer::Streamed(k, source)) if k == key => (*source, true),
+                            _ => (Shards::open(transformer)?, false),
                         };
-                        let weights = Interruptible { backend, cancel };
-                        Sampling {
-                            graph: Graph::native(threads),
-                            weights: &weights,
-                            grid,
-                            steps,
-                            threshold,
+                        stages.record("dit", hit, start);
+                        let result = {
+                            let accelerated = hmx.filter(|_| use_hmx).map(|fmt| {
+                                let format = match fmt {
+                                    Hmx::W4A8 => image_npu::plan::ImageFormat::W4A8,
+                                    Hmx::W8A8 => image_npu::plan::ImageFormat::W8A8,
+                                    Hmx::Fp16 => image_npu::plan::ImageFormat::Fp16,
+                                };
+                                let mut hmx =
+                                    image_npu::hybrid::IdeogramHmx::new(&source, &open_hmx, format)
+                                        .with_cache(transformer);
+                                hmx.cancel = Some(cancel);
+                                hmx
+                            });
+                            let backend: &dyn image_dit::ideogram46::Weights = match &accelerated {
+                                Some(h) => h,
+                                None => &source,
+                            };
+                            let weights = Interruptible { backend, cancel };
+                            Sampling {
+                                graph: Graph::native(threads),
+                                weights: &weights,
+                                grid,
+                                steps,
+                                threshold,
+                            }
+                            .run(text, &packed, &grids, seed)?
+                        };
+                        // Only retain streamed files. Large GGUF mappings and device
+                        // weight caches must remain stage-local.
+                        if stages.can_keep_transformer()
+                            && transformer.extension().is_none_or(|e| e != "gguf")
+                            && !cfg!(all(target_os = "macos", target_arch = "aarch64"))
+                        {
+                            stages.transformer = Some(Transformer::Streamed(key, Box::new(source)));
                         }
-                        .run(text, &packed, &grids, seed)?
+                        result
                     };
                     skips += cache.skips;
                     frozen += cache.frozen;
@@ -785,7 +841,11 @@ impl Job {
                     rejected += cache.rejected;
                     drift = cache.last_relative_l1;
                     drop(cache);
-                    let dec = image_vae::VaeDecoder::from_safetensors(&st, 32)?
+                    let key = (vae_stamp, false, packed_cpu);
+                    let dec = stages
+                        .decoder(key.clone(), || {
+                            image_vae::VaeDecoder::from_safetensors(&st, 32)
+                        })?
                         .with_cancel(cancel.clone());
                     if !dec.fits_flux2_budget() {
                         return Err("VAE shape".into());
@@ -796,6 +856,7 @@ impl Job {
                         image_vae::VaeDecoder::decode
                     };
                     let planes = decode(&dec, &stats.unpack(&z), 128, grid.0, grid.1, threads)?;
+                    stages.keep_decoder(key, dec);
                     if !planes.iter().all(|v| v.is_finite()) {
                         return Err("non-finite Ideogram decode".into());
                     }
@@ -824,34 +885,47 @@ impl Job {
                     }
                     // Keep strict arithmetic unchanged. One bounded placement leaves
                     // CMA room for activation, output and FastRPC command buffers.
-                    let start = std::time::Instant::now();
-                    let backend = if *npu_encoder && packed_cpu {
-                        qwen3_te::TeBackend::NpuGgml {
-                            backend: open_hmx()?,
-                            opts: qwen3_te::npu::NpuOpts {
-                                weights: oxn::wfmt::WFmt::W8,
-                                budget_bytes: 320 << 20,
-                                kc_max: 0,
-                                pack_threads: threads,
-                                io_threads: threads,
-                            },
-                        }
-                    } else if packed_cpu {
-                        qwen3_te::TeBackend::CpuAuto
-                    } else {
-                        qwen3_te::TeBackend::CpuF32
+                    let key = TextKey {
+                        file: Some(Stamp::read(text_encoder)?),
+                        prompt: self.prompt.clone(),
+                        mode: mode.into(),
+                        arithmetic: format!("klein-512-{packed_cpu}-{npu_encoder}"),
+                        threads,
+                        klein: true,
+                        edit: false,
+                        w4: false,
                     };
-                    let te =
-                        qwen3_te::encode_prompt(text_encoder, &self.prompt, backend, threads, 512)
-                            .map_err(|e| format!("klein encoder: {e:?}"))?;
-                    if *npu_encoder && packed_cpu {
-                        eprintln!("klein encoder: {}", te.summary["linears"]);
-                    }
-                    eprintln!(
-                        "klein encoder {:?} prepare_s={}",
-                        start.elapsed(),
-                        te.summary["prepare_s"]
-                    );
+                    let te = stages.conditioning(key, || {
+                        let backend = if *npu_encoder && packed_cpu {
+                            qwen3_te::TeBackend::NpuGgml {
+                                backend: open_hmx()?,
+                                opts: qwen3_te::npu::NpuOpts {
+                                    weights: oxn::wfmt::WFmt::W8,
+                                    budget_bytes: 320 << 20,
+                                    kc_max: 0,
+                                    pack_threads: threads,
+                                    io_threads: threads,
+                                },
+                            }
+                        } else if packed_cpu {
+                            qwen3_te::TeBackend::CpuAuto
+                        } else {
+                            qwen3_te::TeBackend::CpuF32
+                        };
+                        let te = qwen3_te::encode_prompt(
+                            text_encoder,
+                            &self.prompt,
+                            backend,
+                            threads,
+                            512,
+                        )
+                        .map_err(|e| format!("klein encoder: {e:?}"))?;
+                        Ok(Conditioning {
+                            ctx: te.ctx,
+                            n: te.n,
+                            ctx_dim: te.ctx_dim,
+                        })
+                    })?;
                     let inp = crate::FlowInputs {
                         n_img: count,
                         n_txt: te.n,
@@ -887,54 +961,88 @@ impl Job {
                         }
                         let pool = sched::Pool::new(&cpus, std::time::Duration::from_micros(200))
                             .map_err(|e| e.to_string())?;
-                        let g = gguf::Gguf::open(transformer).map_err(|e| e.0)?;
-                        let src = GgufSource(&g);
-                        crate::full_ref::check_klein(&src, te.ctx_dim)?;
-                        // Two 64 MiB inputs and one 128 MiB output. Keep larger grids
-                        // on SMMLA so a device buffer can never overflow at forward.
-                        let device = if *npu_dit && count + te.n <= 2048 {
-                            Some((
-                                open_hmx()?,
-                                image_dit::npu::NpuConfig {
-                                    budget_bytes: 768 << 20,
-                                    kc_max: 3072,
-                                    ycol: true,
-                                    pack_threads: threads,
-                                    cpu_rows_pct: 0,
-                                    weights: oxn::wfmt::WFmt::W8,
-                                    max_blob_bytes: 0,
-                                    audit: false,
-                                    act_bytes: 0,
-                                    out_bytes: 0,
-                                },
-                            ))
-                        } else {
-                            None
+                        let key = Stamp::read(transformer)?;
+                        let cached = match stages.transformer.take() {
+                            Some(Transformer::Packed(k, dim, weights))
+                                if k == key
+                                    && dim == te.ctx_dim
+                                    && !(*npu_dit && count + te.n <= 2048) =>
+                            {
+                                Some(weights)
+                            }
+                            _ => None,
                         };
-                        let mut model = FastModel::from_source_hmx(
-                            &src,
-                            &pool,
-                            Default::default(),
-                            device,
-                            true,
-                        )?
+                        let hit = cached.is_some();
+                        let mut model = if let Some(weights) = cached {
+                            weights.bind(&pool)
+                        } else {
+                            let g = gguf::Gguf::open(transformer).map_err(|e| e.0)?;
+                            let src = GgufSource(&g);
+                            crate::full_ref::check_klein(&src, te.ctx_dim)?;
+                            // Two 64 MiB inputs and one 128 MiB output. Keep larger grids
+                            // on SMMLA so a device buffer can never overflow at forward.
+                            let device = if *npu_dit && count + te.n <= 2048 {
+                                Some((
+                                    open_hmx()?,
+                                    image_dit::npu::NpuConfig {
+                                        budget_bytes: 768 << 20,
+                                        kc_max: 3072,
+                                        ycol: true,
+                                        pack_threads: threads,
+                                        cpu_rows_pct: 0,
+                                        weights: oxn::wfmt::WFmt::W8,
+                                        max_blob_bytes: 0,
+                                        audit: false,
+                                        act_bytes: 0,
+                                        out_bytes: 0,
+                                    },
+                                ))
+                            } else {
+                                None
+                            };
+                            FastModel::from_source_hmx(
+                                &src,
+                                &pool,
+                                Default::default(),
+                                device,
+                                true,
+                            )?
+                        }
                         .with_cancel(cancel.clone());
-                        drop(g);
+                        stages.record("dit", hit, load);
                         let result = sample(&mut model)?;
                         if let Some(stats) = model.npu_stats() {
                             eprintln!("klein DiT HMX linears={} w8a8={} CPU={} bytes={} pack_s={:.3} last_step_calls={} dsp_us={}",
                                 stats.linears,stats.w8a8_linears,stats.cpu_linears,stats.weights_bytes,stats.pack_s,stats.calls,stats.dsp_us);
                         }
+                        if stages.can_keep_transformer() {
+                            stages.transformer = model
+                                .into_cpu_weights()
+                                .map(|w| Transformer::Packed(key, te.ctx_dim, Box::new(w)));
+                        }
                         result
                     } else {
-                        let mut model = crate::RefModel::open(transformer, threads)?;
+                        let key = Stamp::read(transformer)?;
+                        let (mut model, hit) = match stages.transformer.take() {
+                            Some(Transformer::Reference(k, t, m)) if k == key && t == threads => {
+                                (*m, true)
+                            }
+                            _ => (crate::RefModel::open(transformer, threads)?, false),
+                        };
                         let dims = model.dims();
                         if dims.block != image_dit::types::Dims::KLEIN_4B
                             || (dims.ctx_dim, dims.in_ch, dims.out_ch) != (te.ctx_dim, 128, 128)
                         {
                             return Err("klein shape mismatch".into());
                         }
-                        sample(&mut model)?
+                        stages.record("dit", hit, load);
+                        let result = sample(&mut model)?;
+                        if stages.can_keep_transformer() && bytes(transformer)? <= 5 << 30 {
+                            model.clear_prompt();
+                            stages.transformer =
+                                Some(Transformer::Reference(key, threads, Box::new(model)));
+                        }
+                        result
                     };
                     if cancel.load(Ordering::Relaxed) {
                         return Err("image job cancelled".into());
@@ -946,7 +1054,10 @@ impl Job {
                     let latent =
                         crate::latent::diffusion_to_vae_latents(&nchw, 128, grid.0, grid.1)?;
                     let t = std::time::Instant::now();
-                    let dec = image_vae::load_decoder(vae)?.with_cancel(cancel.clone());
+                    let key = (Stamp::read(vae)?, true, packed_cpu);
+                    let dec = stages
+                        .decoder(key.clone(), || image_vae::load_decoder(vae))?
+                        .with_cancel(cancel.clone());
                     eprintln!("vae_load {:?}", t.elapsed());
                     let t = std::time::Instant::now();
                     if !dec.fits_flux2_budget() {
@@ -958,6 +1069,7 @@ impl Job {
                     } else {
                         image_vae::decode_with(&dec, &latent, 128, grid.0, grid.1, threads)?
                     };
+                    stages.keep_decoder(key, dec);
                     eprintln!("vae {:?}", t.elapsed());
                     rgb
                 }
@@ -966,10 +1078,29 @@ impl Job {
                     if count > 256 {
                         return Err("fixture size".into());
                     }
-                    let mut text = vec![0.; 52];
-                    for (i, b) in self.prompt.bytes().enumerate() {
-                        text[i % 52] += b as f32 / 255.
-                    }
+                    let key = TextKey {
+                        file: None,
+                        prompt: self.prompt.clone(),
+                        mode: mode.into(),
+                        arithmetic: "fixture".into(),
+                        threads,
+                        klein: false,
+                        edit: !refs.is_empty(),
+                        w4: false,
+                    };
+                    let text = stages
+                        .conditioning(key, || {
+                            let mut text = vec![0.; 52];
+                            for (i, b) in self.prompt.bytes().enumerate() {
+                                text[i % 52] += b as f32 / 255.
+                            }
+                            Ok(Conditioning {
+                                ctx: text,
+                                n: 1,
+                                ctx_dim: 52,
+                            })
+                        })?
+                        .ctx;
                     let mut patches = vec![];
                     for img in &refs {
                         patches.extend(
@@ -1008,7 +1139,7 @@ impl Job {
             data.push(json!({"b64_json":STANDARD.encode(image_vae::png::encode_png(&rgb)?)}));
         }
         Ok(
-            json!({"created":std::time::UNIX_EPOCH.elapsed().unwrap_or_default().as_secs(),"data":data,"oxe":{"mode":mode,"seed":self.seed,"steps":steps,"skips":skips,"rejected":rejected,"pruned_patches":pruned,"frozen_patches":frozen,"last_relative_l1":drift,"snapback":self.snapback}}),
+            json!({"created":std::time::UNIX_EPOCH.elapsed().unwrap_or_default().as_secs(),"data":data,"oxe":{"stage_cache":std::mem::take(&mut stages.events),"mode":mode,"seed":self.seed,"steps":steps,"skips":skips,"rejected":rejected,"pruned_patches":pruned,"frozen_patches":frozen,"last_relative_l1":drift,"snapback":self.snapback}}),
         )
     }
 }

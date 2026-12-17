@@ -11,6 +11,8 @@ pub struct Detection {
 /// Require structural evidence. Metadata can refine or contradict a match,
 /// but cannot establish an architecture on its own.
 pub fn detect(inv: &Inventory) -> Result<Detection> {
+    let view = inv.comfy_view()?;
+    let inv = view.as_ref().unwrap_or(inv);
     use Family::*;
     let has = |name: &str| inv.tensors.contains_key(name);
     let prefix = |p: &str| {

@@ -131,3 +131,85 @@ fn missing_guidance_in_a_partial_inventory_is_inconclusive() {
     inv.config = json!({"guidance_embeds":false});
     assert_eq!(detect(&inv).unwrap().variant, Some(Variant::Schnell));
 }
+
+#[test]
+fn comfy_physical_names_and_collisions() {
+    for v in Variant::ALL {
+        let mut inv = synthetic(v).unwrap();
+        let spec = miniature(v);
+        let baseline = validate(&spec, &inv).unwrap();
+        inv.tensors = inv
+            .tensors
+            .into_iter()
+            .map(|(name, t)| (format!("model.diffusion_model.{name}"), t))
+            .collect();
+        assert_eq!(detect(&inv).unwrap().variant, Some(v));
+        let checked = validate(&spec, &inv).unwrap();
+        assert_eq!(baseline.weight_bytes, checked.weight_bytes);
+        for (physical, canonical) in checked
+            .mappings
+            .iter()
+            .flatten()
+            .zip(baseline.mappings.iter().flatten())
+        {
+            assert_eq!(physical, &format!("model.diffusion_model.{canonical}"));
+            assert!(inv.tensors.contains_key(physical));
+        }
+        let name = &baseline.mappings[0][0];
+        let tensor = inv.tensors[&checked.mappings[0][0]].clone();
+        for conflict in [
+            tensor,
+            Tensor::new(vec![1], Dtype::Safe(SafeDtype::F32)).unwrap(),
+        ] {
+            inv.tensors.insert(name.clone(), conflict);
+            assert_eq!(detect(&inv).unwrap_err().problem, Problem::Duplicate);
+            assert_eq!(
+                validate(&spec, &inv).unwrap_err().problem,
+                Problem::Duplicate
+            );
+        }
+    }
+}
+
+#[test]
+fn comfy_split_alias_and_malformed_prefixes() {
+    for v in Variant::ALL {
+        let spec = miniature(v);
+        let mut inv = synthetic(v).unwrap();
+        for t in &spec.tensors {
+            let tensor = inv.tensors.remove(&t.primary.name).unwrap();
+            if t.split.is_empty() {
+                let name = t.aliases.first().unwrap_or(&t.primary.name);
+                inv.insert(format!("model.diffusion_model.{name}"), tensor)
+                    .unwrap();
+            } else {
+                for piece in &t.split {
+                    inv.insert(
+                        format!("model.diffusion_model.{}", piece.name),
+                        Tensor::new(piece.shape.clone(), Dtype::Safe(SafeDtype::F16)).unwrap(),
+                    )
+                    .unwrap();
+                }
+            }
+        }
+        let checked = validate(&spec, &inv).unwrap();
+        assert!(checked
+            .mappings
+            .iter()
+            .flatten()
+            .all(|n| inv.tensors.contains_key(n)));
+        for malformed in [
+            "model.diffusion_model.",
+            "model.diffusion_model..x",
+            "model.diffusion_model.model.diffusion_model.x",
+        ] {
+            inv.insert(
+                malformed.to_owned(),
+                Tensor::new(vec![1], Dtype::Safe(SafeDtype::F16)).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(detect(&inv).unwrap_err().problem, Problem::InvalidHeader);
+            inv.tensors.remove(malformed);
+        }
+    }
+}
