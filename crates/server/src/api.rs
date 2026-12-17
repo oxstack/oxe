@@ -247,6 +247,14 @@ pub fn gen_params(body: &Json, chat: bool) -> Result<GenParams, String> {
         logit_bias: logit_bias(body)?,
     };
     check_sampling(body)?;
+    let flag = |key: &str| {
+        body.get(key).map_or(Ok(false), |v| {
+            v.as_bool()
+                .ok_or_else(|| format!("{key} must be a boolean"))
+        })
+    };
+    p.verify = flag("verify")?;
+    p.exactness = flag("exactness")?;
     p.stop = match body.get("stop") {
         Some(Json::String(s)) => vec![s.clone()],
         Some(Json::Array(a)) => a
@@ -320,6 +328,14 @@ pub fn timings_json(t: &Timings) -> Json {
     let per_tok = |ms: f64, n: usize| if n > 0 { ms / n as f64 } else { 0.0 };
     let per_s = |ms: f64, n: usize| if ms > 0.0 { 1e3 / ms * n as f64 } else { 0.0 };
     let mut j = timings_base(t, per_tok, per_s);
+    if let Some(digest) = &t.exactness_sha256 {
+        j["exactness_sha256"] = json!(digest);
+        j["exactness_scope"] = json!("pos_token_top1_f32");
+        j["exactness_tokens"] = json!(t.predicted_n);
+        if let Some(verified) = t.exactness_verified {
+            j["exactness_verified"] = json!(verified);
+        }
+    }
     // request-path timings (ms), always reported: the queue, the route's render and tokenisation, the
     // prefix restore and the checkpoints the request took
     j["queue_ms"] = json!(t.queue_ms);

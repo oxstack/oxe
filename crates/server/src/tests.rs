@@ -560,6 +560,7 @@ fn prefix_cache_logic() {
 /// A stub that speculates like the MTP adapter: `decode_spec` appends the token and up to
 /// `depth` greedy continuations (scripted logits), `spec_rewind` drops the unused tail.
 struct SpecStub {
+    perturb_score: bool,
     inner: StubEngine,
     depth: usize,
     before: Option<crate::engine::StubSnapshot>,
@@ -609,6 +610,10 @@ impl Engine for SpecStub {
             extra.push(d);
             self.appended.push(d);
         }
+        if self.perturb_score {
+            let id = crate::sampling::argmax(&rows[0]) as usize;
+            rows[0][id] = f32::from_bits(rows[0][id].to_bits() + 1);
+        }
         Ok(Some((extra, rows)))
     }
     fn spec_rewind(&mut self, keep: usize) -> crate::engine::Result<()> {
@@ -653,6 +658,7 @@ fn speculative_loop_matches_plain() {
             let inner = StubEngine::new(1024, tok.n_vocab(), tok.eos.unwrap(), script.clone());
             let mut w = Worker::new(
                 SpecStub {
+                    perturb_score: false,
                     inner,
                     depth,
                     before: None,
@@ -698,6 +704,7 @@ fn speculative_loop_matches_plain() {
             let inner = StubEngine::new(1024, tok.n_vocab(), tok.eos.unwrap(), script.clone());
             let mut w = Worker::new(
                 SpecStub {
+                    perturb_score: false,
                     inner,
                     depth,
                     before: None,
@@ -780,6 +787,7 @@ fn greedy_fast_path_streams_identically() {
                     (x, y, wa.engine.tokens.clone(), wb.engine.tokens.clone())
                 } else {
                     let sp = |inner| SpecStub {
+                        perturb_score: false,
                         inner,
                         depth,
                         before: None,
@@ -2571,6 +2579,7 @@ fn mtp_tune_table_and_per_request_off_switch() {
         let inner = StubEngine::new(1024, tok.n_vocab(), tok.eos.unwrap(), script.clone());
         let mut w = Worker::new(
             SpecStub {
+                perturb_score: false,
                 inner,
                 depth: 2,
                 before: None,
@@ -2666,6 +2675,7 @@ fn cancel_during_mtp_speculation_is_consistent() {
         for at in 1..4 {
             let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let spec = SpecStub {
+                perturb_score: false,
                 inner: StubEngine::new(1024, tok.n_vocab(), eos, script.clone()),
                 depth,
                 before: None,
@@ -2928,6 +2938,7 @@ fn ctx_adaptive_mtp_switch_mid_reply_matches_plain() {
         let inner = StubEngine::new(1024, tok.n_vocab(), eos, script.clone());
         let mut w = Worker::new(
             SpecStub {
+                perturb_score: false,
                 inner,
                 depth: 2,
                 before: None,
@@ -3428,4 +3439,82 @@ async fn recovered_parallel_calls_are_emitted_once_per_wire() {
             assert_eq!(args.matches(file).count(), 1, "{path} {wire}");
         }
     }
+}
+
+#[test]
+fn exactness_committed_rows_match_plain_and_detect_one_ulp() {
+    use sha2::{Digest, Sha256};
+    let tok = crate::tests_hotfix::synthetic_tokenizer();
+    let run = |depth, perturb_score, verify| {
+        let inner = StubEngine::new(128, tok.n_vocab(), tok.eos.unwrap(), (1..16).collect());
+        let mut w = Worker::new(
+            SpecStub {
+                perturb_score,
+                inner,
+                depth: 3,
+                before: None,
+                appended: vec![],
+                rewinds: 0,
+                calls: 0,
+                at: vec![],
+            },
+            4,
+        );
+        let gp = GenParams {
+            exactness: true,
+            verify,
+            spec_depth: Some(depth),
+            n_predict: 7,
+            ..greedy()
+        };
+        let r = w.generate(&tok, &[23, 24], &gp, &mut |_| true).unwrap();
+        assert_eq!(r.tokens, (1..=7).collect::<Vec<_>>());
+        assert_eq!(w.engine.calls, if depth == 0 { 0 } else { 2 });
+        if depth > 0 {
+            assert_eq!(w.engine.rewinds, 1);
+        }
+        if verify {
+            assert_eq!(w.engine.n_past(), 0);
+        }
+        r.timings
+    };
+    let plain = run(0, false, false);
+    let mut expected = Sha256::new();
+    for pos in 0u32..7 {
+        expected.update(pos.to_le_bytes());
+        expected.update((pos + 1).to_le_bytes());
+        expected.update(10f32.to_le_bytes());
+    }
+    assert_eq!(
+        plain.exactness_sha256,
+        Some(format!("{:x}", expected.finalize()))
+    );
+    assert_eq!(plain.exactness_verified, None);
+    let spec = run(3, false, true);
+    assert_eq!(spec.exactness_sha256, plain.exactness_sha256);
+    assert_eq!(spec.exactness_verified, Some(true));
+    let changed = run(3, true, true);
+    assert_ne!(changed.exactness_sha256, plain.exactness_sha256);
+    assert_eq!(changed.exactness_verified, Some(false));
+}
+
+/// Portable dispatch gate for the normal greedy path, including x86 stub CI.
+#[test]
+fn fixed_work_greedy_dispatch_budget() {
+    let tok = crate::tests_hotfix::synthetic_tokenizer();
+    let engine = StubEngine::new(128, tok.n_vocab(), tok.eos.unwrap(), (1..=8).collect());
+    let mut w = Worker::new(engine, 4);
+    let gp = GenParams {
+        n_predict: 8,
+        spec_depth: Some(0),
+        ..greedy()
+    };
+    let r = w.generate(&tok, &[42], &gp, &mut |_| true).unwrap();
+    assert_eq!(r.tokens, (1..=8).collect::<Vec<_>>());
+    // The prompt supplies the first winner. The last token needs no decode.
+    let calls = &w.engine.calls;
+    assert_eq!(calls.iter().filter(|c| c.0 == "prefill").count(), 1);
+    assert_eq!(calls.iter().filter(|c| c.0 == "decode").count(), 7);
+    assert_eq!(w.engine.n_evaluated, 8);
+    assert!(r.timings.exactness_sha256.is_none());
 }

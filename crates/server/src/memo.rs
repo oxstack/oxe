@@ -39,6 +39,8 @@ pub(crate) fn key(mut digest: Sha256, gp: &GenParams, prompt: &[u32]) -> Option<
     if gp.fast_mode != FastMode::Strict
         || gp.sampling.temperature != 0.0
         || gp.ephemeral
+        || gp.verify
+        || gp.exactness
         || !gp.cache_prompt
         || gp.snap_keep
         || gp.snap_at.is_some()
@@ -121,6 +123,12 @@ mod tests {
         gp.ephemeral = true;
         assert!(make(&gp, &[1], "one").is_none());
         gp.ephemeral = false;
+        gp.exactness = true;
+        assert!(make(&gp, &[1], "one").is_none());
+        gp.exactness = false;
+        gp.verify = true;
+        assert!(make(&gp, &[1], "one").is_none());
+        gp.verify = false;
         gp.sampling.temperature = 0.1;
         assert!(make(&gp, &[1], "one").is_none());
         gp.sampling.temperature = 0.;

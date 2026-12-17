@@ -368,6 +368,52 @@ disconnect closes the upstream request. An unknown model is a 404 OpenAI-style e
 queue is a 503 with `Retry-After: 1`. The child is unloaded after `idle_unload_seconds`
 (default 600) without a request.
 
+### Strict greedy exactness receipts
+
+On `/v1/chat/completions`, `/v1/completions` and `/completion`, set
+`"exactness": true` to hash the output as it is committed. Set `"verify": true`
+to include the receipt and check it against a second run with speculation disabled.
+Both options default to false. Ordinary requests skip hashing and replay.
+
+For example, the server test fixture accepts this chat request.
+
+```json
+{"messages":[{"role":"user","content":"hi"}],"temperature":0,"max_tokens":3,"verify":true}
+```
+
+The following excerpt shows the fixture's result for token IDs 120, 121, 122
+with winning logits of 10.0. Streams carry the receipt in the final timings frame.
+
+```json
+{
+  "timings": {
+    "exactness_sha256": "3e43f51b07a030830ce57a8e1a93b3742203058650165a3609fa19bb54bedc87",
+    "exactness_scope": "pos_token_top1_f32",
+    "exactness_tokens": 3,
+    "exactness_verified": true
+  }
+}
+```
+
+For each generated token, append three little-endian 32-bit words to SHA-256
+in order — the zero-based output position, token ID and raw IEEE 754 bits of
+the target's winning logit. This includes committed EOG and stop-string tokens
+even when hidden from the rendered text. Rejected drafts and unused lookahead
+are excluded. A one-ULP change affects the digest. Matching receipts cover only
+those records. They cannot establish equality of every logit or authenticate
+a remote server.
+
+Use strict mode and temperature zero without penalties, logit bias, JSON
+constraints or a thinking budget. Unsupported combinations return HTTP 400.
+Receipt requests bypass response memoization and continuous batching.
+Verification requires at most 4,096 rendered prompt tokens and an effective
+output limit of 0–256 tokens. Both passes start cold on the same worker and
+backend. Their KV is discarded. Only the first pass emits text and contributes
+decode timings. Replay delays the final response or stream frame and can
+roughly double the work. A mismatch returns `exactness_verified: false`
+with the original output. Receipt-only requests omit that field. Check
+`draft_n` to see whether the first pass actually drafted tokens.
+
 ## Config
 
 ```toml

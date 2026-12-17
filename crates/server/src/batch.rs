@@ -91,6 +91,8 @@ fn eligible(gp: &GenParams) -> bool {
         // Worker initializes prompt history for repetition penalties.
         && gp.sampling.repetition_penalty == 1.0
         && !gp.ephemeral
+        && !gp.verify
+        && !gp.exactness
         && !gp.snap_keep
         && gp.snap_at.is_none()
         && gp.n_predict != 0
@@ -848,6 +850,8 @@ impl ActiveSlot {
             n_prompt: self.prompt.len(),
             n_decoded: self.n_decoded,
             timings: Timings {
+                exactness_sha256: None,
+                exactness_verified: None,
                 cache_n: self.cache_n,
                 prompt_n: self.prompt_n,
                 prompt_ms: self.prompt_ms,

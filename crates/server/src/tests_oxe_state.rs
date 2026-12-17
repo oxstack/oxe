@@ -1147,3 +1147,29 @@ fn dense_oxe2_preserves_strict_server_state() {
     assert_eq!(baseline, evaluate(&source));
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn exactness_mini_mtp_matches_plain_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = dir.path().join("mini-mtp.gguf");
+    model::testkit::mini_model_ext(&model, true);
+    std::env::set_var("OXE_MODEL_SHA256", "1".repeat(64));
+    let tok = crate::tests_hotfix::synthetic_tokenizer();
+    let mut worker = crate::generate::Worker::new(engine(&model, dir.path(), 2), 4);
+    let mut gp = crate::tests::greedy();
+    gp.n_predict = 16;
+    gp.verify = true;
+    let prompt = [5, 16, 27, 38, 49, 60];
+    let result = worker.generate(&tok, &prompt, &gp, &mut |_| true).unwrap();
+    assert!(result.timings.draft_n > 0);
+    assert_eq!(result.timings.exactness_verified, Some(true));
+    gp.spec_depth = Some(0);
+    gp.n_probs = 1;
+    let rows = worker.generate(&tok, &prompt, &gp, &mut |_| true).unwrap();
+    assert_eq!(rows.timings.exactness_verified, Some(true));
+    assert_eq!(
+        result.timings.exactness_sha256,
+        rows.timings.exactness_sha256
+    );
+}

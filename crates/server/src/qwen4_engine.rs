@@ -7232,6 +7232,28 @@ impl Engine for Qwen4Engine {
             .collect();
         Ok(Some((extra, rows)))
     }
+    fn decode_spec_top1(
+        &mut self,
+        token: u32,
+    ) -> Result<Option<(Vec<u32>, Vec<crate::engine::Top1>)>> {
+        let Some((extra, _, winners)) = self.run_spec_cycle(None, token, true, None, 0, None)?
+        else {
+            return Ok(None);
+        };
+        let width = self.logits.len();
+        let scores = winners
+            .into_iter()
+            .enumerate()
+            .map(|(i, token)| {
+                let lane = self.spec_win.node_at(i);
+                crate::engine::Top1 {
+                    token,
+                    score: self.spec_lbuf[lane * width + token as usize],
+                }
+            })
+            .collect();
+        Ok(Some((extra, scores)))
+    }
     fn plain_final_argmax(&self) -> bool {
         self.dflash2.is_some() && self.extent.is_none()
     }
