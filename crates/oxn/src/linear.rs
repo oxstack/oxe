@@ -428,6 +428,7 @@ impl MoeDispatch {
 }
 
 pub struct NpuCtx {
+    weight_slot_limit: usize,
     full_pass: bool,
     vtcm_ffn: bool,
     backend: Mutex<BackendState>,
@@ -518,6 +519,7 @@ impl NpuCtx {
             .is_ok_and(|v| v.trim().eq_ignore_ascii_case("off"))
             && backend.supports_full_pass();
         Ok(NpuCtx {
+            weight_slot_limit: usize::MAX,
             full_pass,
             vtcm_ffn: std::env::var("OXN_WAVE18_FFN").is_ok_and(|s| s == "1")
                 && backend.supports_vtcm_ffn(),
@@ -2741,7 +2743,7 @@ impl NpuCtx {
                     let (wi, off) = match fit {
                         Some(i) => (i, align_up(s.weights[i].used)),
                         None => {
-                            if s.alloc_full {
+                            if s.alloc_full || s.weights.len() >= self.weight_slot_limit {
                                 last_alloc_err = Some(format!(
                                     "npu: session {session} weight mappings exhausted"
                                 ));

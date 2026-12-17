@@ -1,6 +1,10 @@
 //! Batch-one CPU reference runner. CHW latents (16 channels, or 128 packed channels for Klein).
 //! [Runner::open] compiles a trusted profile once. [Runner::with_backend] selects
-//! a prepared [ImageKernels] implementation. [Runner::program] exposes the
+//! a prepared [ImageKernels] implementation. Both default to [Mode::Strict].
+//! For accelerated projections, pass [Mode::Fast] to [Runner::with_kernels]
+//! and construct the device from the validated weights and compiled program.
+//! Attention, normalization, RoPE and one-row conditioning remain on CPU.
+//! [Runner::program] exposes the
 //! instruction stream for inspection. Only the compiler creates runnable programs.
 //! Klein and Qwen-Image are experimental and have miniature smoke coverage.
 //! Cross-attention is exercised with synthetic projections.
