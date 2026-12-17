@@ -66,10 +66,13 @@ fn env1(k: &str, v: &str) -> crate::startup_check::EnvReport {
 
 #[test]
 fn known_l1_knobs_accept_the_values_their_readers_accept() {
-    let ok: &[(&str, &[&str])] = &[(
-        "OXE_MTP_GUARD",
-        &["off", "0", "0.45", "1", "0.5:128:64", " 0.5:16:0 ", ""],
-    )];
+    let ok: &[(&str, &[&str])] = &[
+        (
+            "OXE_MTP_GUARD",
+            &["off", "0", "0.45", "1", "0.5:128:64", " 0.5:16:0 ", ""],
+        ),
+        ("OXE_MTP_TREE", &["0", "6", " 10 ", "16"]),
+    ];
     for (k, vs) in ok {
         for v in *vs {
             let r = env1(k, v);
@@ -85,10 +88,13 @@ fn known_l1_knobs_accept_the_values_their_readers_accept() {
 #[test]
 fn known_l1_knobs_refuse_what_their_readers_refuse_and_name_the_variable() {
     // the readers match exactly (trimmed): case and near-miss words are refused, as the engine would ignore them
-    let bad: &[(&str, &[&str])] = &[(
-        "OXE_MTP_GUARD",
-        &["1.5", "x", "0.5:0:1", "0.5:8:1:9", "0.5:8:-1", "nan"],
-    )];
+    let bad: &[(&str, &[&str])] = &[
+        (
+            "OXE_MTP_GUARD",
+            &["1.5", "x", "0.5:0:1", "0.5:8:1:9", "0.5:8:-1", "nan"],
+        ),
+        ("OXE_MTP_TREE", &["1", "5", "17", "x"]),
+    ];
     for (k, vs) in bad {
         for v in *vs {
             let r = env1(k, v);

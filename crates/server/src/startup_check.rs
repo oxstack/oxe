@@ -206,7 +206,7 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_PF_PFG_MK", Kind::Word(&["ld1r", "elem"])),
     ("OXE_PF_ATTN_AUTO_MIN_KV", Kind::Any),
     // v0.2.0: the MTP acceptance guard (`mtp_guard::parse`)
-    ("OXE_MTP_TREE", Kind::Uint(6, 16)),
+    ("OXE_MTP_TREE", Kind::Check(check_mtp_tree)),
     ("OXE_MTP_TREE_RESIDENT", Kind::Bool01),
     ("OXE_MTP_TREE_TRACE", Kind::Any),
     ("OXE_MTP_GUARD", Kind::Check(check_mtp_guard)),
@@ -448,6 +448,13 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_KBENCH_CTX", Kind::Any),
     ("OXE_KBENCH_CH", Kind::Any),
 ];
+
+fn check_mtp_tree(v: &str) -> Result<(), String> {
+    match v.parse::<usize>() {
+        Ok(0 | 6..=16) => Ok(()),
+        _ => Err("expected 0 or a width in 6..=16".into()),
+    }
+}
 
 /// `OXE_MTP_GUARD` form check (see `mtp_guard::parse`).
 fn check_mtp_guard(v: &str) -> Result<(), String> {
