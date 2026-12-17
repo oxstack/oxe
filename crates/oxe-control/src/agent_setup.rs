@@ -112,7 +112,7 @@ fn specs(agent: Agent, o: &Options) -> Result<Vec<Spec>> {
     let base = format!("http://{}", endpoint(&o.url)?);
     let api = format!("{base}/v1");
     let model = select(&[&o.model], Some(&o.model), None)?;
-    let server = json!({"command":"oxe","args":["mcp","--endpoint",base]});
+    let mut server = json!({"command":"oxe","args":["mcp","--endpoint",base]});
     let mut add = match agent {
         Agent::ClaudeCode => {
             json!({"env":{"ANTHROPIC_BASE_URL":base,"ANTHROPIC_API_KEY":"oxe-local","ANTHROPIC_MODEL":model}})
@@ -136,7 +136,10 @@ fn specs(agent: Agent, o: &Options) -> Result<Vec<Spec>> {
                 add: json!({"mcpServers":{"oxe":server}}),
             }),
             Agent::Cursor => add["mcpServers"] = json!({"oxe":server}),
-            Agent::Codex => add["mcp_servers"] = json!({"oxe":server}),
+            Agent::Codex => {
+                server["tool_timeout_sec"] = json!(900);
+                add["mcp_servers"] = json!({"oxe":server});
+            }
             Agent::Opencode => {
                 add["mcp"] =
                     json!({"oxe":{"type":"local","command":["oxe","mcp","--endpoint",base]}})
@@ -607,6 +610,17 @@ pub fn check(a: Agent, expected: Option<&Options>, live: bool) -> Result<Report>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_config_allows_long_local_calls() {
+        let spec = specs(Agent::Codex, &Options::default()).unwrap().remove(0);
+        let raw = codex("", &spec.add, "", false).unwrap();
+        let doc = raw.parse::<toml_edit::DocumentMut>().unwrap();
+        assert_eq!(
+            doc["mcp_servers"]["oxe"]["tool_timeout_sec"].as_integer(),
+            Some(900)
+        );
+    }
 
     #[test]
     fn invalid_endpoint_and_alias_never_reach_output() {

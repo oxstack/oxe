@@ -12,6 +12,17 @@ use core::prelude::v1::test;
 use gpui::*;
 use gpui_component::input::Input;
 
+fn agent_model<'a>(
+    models: impl Iterator<Item = (&'a str, Mode)>,
+    selected: &str,
+    active: Option<&str>,
+) -> Option<&'a str> {
+    models
+        .filter(|(_, mode)| *mode == Mode::Chat)
+        .map(|(id, _)| id)
+        .min_by_key(|&id| (id != selected, Some(id) != active))
+}
+
 fn commit_settings(
     current: &mut Settings,
     edit: impl FnOnce(&mut Settings),
@@ -1289,8 +1300,17 @@ impl OxeArcadeView {
             url: self.settings.endpoint.clone(),
             ..Default::default()
         };
-        if !self.model.is_empty() {
-            opts.model = self.model.clone();
+        if matches!(action, Some((_, AgentAction::Connect))) {
+            let Some(model) = agent_model(
+                self.models(),
+                &self.model,
+                self.local()["active_model"].as_str(),
+            ) else {
+                self.agent_busy = false;
+                self.agent_note = "Connect requires a local text model.".into();
+                return;
+            };
+            opts.model = model.to_owned();
         }
         cx.spawn(async move |this, cx| {
             let (entries, note) = cx
@@ -1758,6 +1778,31 @@ mod tests {
 #[cfg(test)]
 mod alignment {
     use super::*;
+
+    #[test]
+    fn agent_connect_uses_only_catalog_text_models() {
+        let rows = [
+            json!({"id":"flux:strict","kind":"image","base_id":"flux","mode":"strict"}),
+            json!({"id":"voice","kind":"speech"}),
+            json!({"id":"first","kind":"text","mode":"strict"}),
+            json!({"id":"active","kind":"text","mode":"strict"}),
+        ];
+        for selected in ["flux", "voice"] {
+            assert_eq!(
+                agent_model(choices(&rows), selected, Some("active")),
+                Some("active")
+            );
+            assert_eq!(
+                agent_model(choices(&rows), selected, Some("voice")),
+                Some("first")
+            );
+            assert_eq!(agent_model(choices(&rows[..2]), selected, None), None);
+        }
+        assert_eq!(
+            agent_model(choices(&rows), "first", Some("active")),
+            Some("first")
+        );
+    }
 
     #[test]
     fn status_and_child_health_keep_zero_distinct_from_missing() {
