@@ -9,7 +9,7 @@
 //!
 //! This API does not enable model registration or certify a production checkpoint.
 pub use image_dit::declarative::{Runner, Step};
-use image_spec::Variant;
+
 use qwen3_te::{
     config::{KleinSpec, Qwen3Config},
     encoder::{CpuLinears, CpuMode, Encoder},
@@ -60,29 +60,8 @@ pub fn z_caption(path: &Path, user: &str, threads: usize) -> Result<Vec<f32>, St
 }
 
 /// Euler update in scheduler sigma coordinates. Z-Image predicts the reverse direction.
-pub fn euler(runner: &Runner, mut step: Step<'_>, next_sigma: f32) -> Result<Vec<f32>, String> {
-    let sigma = step.time;
-    if !(0.0..=sigma).contains(&next_sigma) {
-        return Err("expected descending sigmas".into());
-    }
-    let z = runner.spec().variant == Variant::ZImageTurbo;
-    if z {
-        step.time = 1. - sigma
-    }
-    let x = step.latent;
-    let dt = if z {
-        sigma - next_sigma
-    } else {
-        next_sigma - sigma
-    };
-    let mut v = runner.velocity(step)?;
-    for (a, b) in v.iter_mut().zip(x) {
-        *a = *b + dt * *a
-    }
-    if !v.iter().all(|a| a.is_finite()) {
-        return Err("non-finite Euler update".into());
-    }
-    Ok(v)
+pub fn euler(runner: &Runner, step: Step<'_>, next_sigma: f32) -> Result<Vec<f32>, String> {
+    runner.euler(step, next_sigma)
 }
 
 /// Load a native or Diffusers FLUX.1 decoder. FLUX.1 normally has no
