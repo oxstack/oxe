@@ -31,6 +31,10 @@ extern "C" bool fg_metal_chain(RecurrentLayer *, unsigned, unsigned, const PleVi
                                 const float *, float *, bool, float *, unsigned, unsigned, unsigned);
 
 struct MetalStep;
+struct MetalPle;
+MetalPle *fg_prepare_metal_ple(ggml_tensor *,uint64_t);
+void fg_free_metal_ple(MetalPle *);
+bool fg_ple_ready(MetalPle *,const int32_t *,unsigned);
 struct StepIn {
     unsigned pos, rows;
     const int32_t *tokens;
@@ -38,6 +42,8 @@ struct StepIn {
     ggml_tensor *norm,*down,*up,*head;
     double gather_ms;
     const int32_t *parents;
+    MetalPle *table;
+    const int32_t *pleRows;
 };
 struct StepOut {
     const float *logits, *hidden, *watched;

@@ -332,6 +332,8 @@ kernel_decls! {
     fn fg_set_vk_qsa_hybrid(mode: c_int);
     fn fg_model_mark_gpu(m: *mut FgModel, name: *const c_char) -> c_int;
     fn fg_ctx_set_gpu_mm_fn(c: *mut FgCtx, f: Option<NpuMmFn>, ud: *mut c_void, min_tokens: c_int);
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn fg_model_prepare_metal_ple(m: *mut FgModel, available: u64) -> bool;
     fn fg_model_set_ple_fn(m: *mut FgModel, f: Option<crate::ple_io::PleIoFn>, ud: *mut c_void);
     fn fg_selftest_ple_conv(nth: c_int) -> c_int;
     #[allow(dead_code)]
@@ -778,6 +780,7 @@ impl GraphModel {
         let mut dense_reads = Vec::new();
         let mut ple_backing: Option<(std::path::PathBuf, u64, u64, usize, u64)> = None;
         let mut cold_mmap_ranges: Vec<(usize, usize)> = Vec::new();
+        let mut ple_range = None;
         let mut repacked_output: Option<(kernels_sys::QType, usize, usize, usize)> = None;
         let mut dense_off = 0usize;
         for (shard, t) in &weights.tensors {
@@ -796,7 +799,7 @@ impl GraphModel {
                         n_rows,
                     ));
                 }
-                cold_mmap_ranges.push(((mp.ptr as usize) + off as usize, t.bytes() as usize));
+                ple_range = Some(((mp.ptr as usize) + off as usize, t.bytes() as usize));
             } else if t.name == "token_embd.weight" {
                 cold_mmap_ranges.push(((mp.ptr as usize) + off as usize, t.bytes() as usize));
             }
@@ -880,6 +883,17 @@ impl GraphModel {
             qwen4_35b: 1,
         };
         let mut model = Self::from_refs(maps, dense_arena, names, &refs, &regions, &ple)?;
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if let Ok(available) = sched::available_memory() {
+            // SAFETY: the model owns the checked read-only shard mappings
+            // through fg_model_free, which joins any outstanding warmup.
+            if unsafe { fg_model_prepare_metal_ple(model.m, available) } {
+                // Keep the PLE mapping hot. The token embedding still uses
+                // its bounded cache and normal page release policy.
+                ple_range = None;
+            }
+        }
+        cold_mmap_ranges.extend(ple_range);
         model.cold_mmap_ranges = cold_mmap_ranges;
         model.repacked_output = repacked_output;
         #[cfg(target_arch = "aarch64")]

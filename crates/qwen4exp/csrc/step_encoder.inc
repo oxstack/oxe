@@ -1,4 +1,64 @@
 #include <chrono>
+#include <memory>
+#include <atomic>
+#include <thread>
+#include <sys/mman.h>
+
+// The model owns both the read-only mapping and this no-copy view. Stop
+// warmup before dropping either. The backing file remains reclaimable.
+struct MetalPle {
+    Arg data;
+    size_t rows;
+    std::atomic<bool> stop{false},ready{false};
+    std::thread worker;
+    ~MetalPle() {
+        stop.store(true);
+        if(worker.joinable()) worker.join();
+    }
+};
+void fg_free_metal_ple(MetalPle *p) { delete p; }
+bool fg_ple_ready(MetalPle *p,const int32_t *ids,unsigned n) {
+    if(!p || !p->ready.load()) return false;
+    for(unsigned i=0;i<n;++i) if(size_t(ids[i])>=p->rows) return false;
+    return true;
+}
+MetalPle *fg_prepare_metal_ple(ggml_tensor *t,uint64_t available) {
+    // Admission happens before expert prewarm. Reserve 18.0625 GiB for R4
+    // and another 6 GiB for the graph, KV, scratch and other processes.
+    if(!t || !t->data || t->type!=GGML_TYPE_IQ4_NL || t->ne[0]!=128 ||
+       t->ne[1]<=0 || t->ne[1]>INT32_MAX || t->ne[2]!=1 || t->ne[3]!=1 ||
+       t->nb[0]!=18 || t->nb[1]!=72) return nullptr;
+    const size_t bytes=size_t(t->ne[1])*72;
+    constexpr size_t reserve=(18ull<<30)+(64ull<<20)+(6ull<<30);
+    if(available<bytes+reserve) return nullptr;
+    @autoreleasepool {
+        auto dev=MTLCreateSystemDefaultDevice();
+        size_t page=getpagesize();
+        if(bytes<=page || !dev.hasUnifiedMemory || dev.maxBufferLength<bytes+page ||
+           dev.recommendedMaxWorkingSetSize<bytes+reserve) return nullptr;
+        auto p=std::unique_ptr<MetalPle>(new(std::nothrow) MetalPle);
+        if(!p) return nullptr;
+        // The final file page may be partial. Borrow complete pages only,
+        // falling back for the entire batch if any ID reaches the tail.
+        p->data.b=qwen_scratch().view(dev,t,bytes-page,p->data.offset);
+        if(!p->data.b) return nullptr;
+        p->rows=(p->data.b.length-p->data.offset)/72;
+        auto base=static_cast<uint8_t *>(p->data.b.contents);
+        auto size=p->data.b.length;
+        if(!base) return nullptr;
+        try {
+            p->worker=std::thread([base,size,page,ctx=p.get()] {
+                madvise(base,size,MADV_SEQUENTIAL);
+                for(size_t i=0;i<size && !ctx->stop.load();i+=page)
+                    (void)*reinterpret_cast<volatile const uint8_t *>(base+i);
+                madvise(base,size,MADV_RANDOM);
+                ctx->ready.store(true);
+            });
+        } catch(...) { return nullptr; }
+        fprintf(stderr,"Qwen4 Metal PLE prewarm bytes=%zu available=%llu\n",size,available);
+        return p.release();
+    }
+}
 // Context-owned storage. No borrowed graph allocation is cached. Expert
 // arenas are revalidated at every submission under the resident pool pause.
 #include <arm_neon.h>
@@ -301,8 +361,9 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             auto hc="step_hc_"+std::to_string(cols);
             start(hc.c_str(),{weight(down),weight(inject ? inject : down),norm,low,inj});
             bytes(5,&rows,4); send(inject ? 260 : 256,(rows+cols-1)/cols);
-            dense(raise,low,wide);
-            start("hc_mix",{norm,wide,mixed}); flat(rows*2048);
+            auto upMix="step_raise_"+std::to_string(cols);
+            start(upMix.c_str(),{weight(raise),low,norm,mixed});
+            bytes(4,&rows,4); send(512,(rows+cols-1)/cols,128);
         };
         start("hc_init",{mixed,res}); flat(rows*2048);
         unsigned span[]={s.live ? s.accepted : 0,rows};
@@ -316,6 +377,11 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             if(i==1) {
                 stage(Ple);
                 history(s.ple[prev],current,9);
+                if(in.table) {
+                    start("step_embedding",{in.table->data,emb});
+                    bytes(2,in.pleRows,rows*16*sizeof(int32_t));
+                    send(rows*16);
+                }
                 dense(ple.key,emb,wide); dense(ple.value,emb,out,true);
                 start("hc_norm",{wide,weight(ple.kn),norm}); send(rows*4);
                 start("hc_norm",{res,weight(ple.qn),wide}); send(rows*4);
@@ -484,7 +550,7 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
         // Shared buffers remain host-owned until commit. Finish the PLE
         // gather here so row misses overlap encoding all forty layers.
         auto ready=profile ? Clock::now() : before;
-        if(!ple.gather(ple.context,fp(emb))) return false;
+        if(!in.table && !ple.gather(ple.context,fp(emb))) return false;
         double wait=profile ? elapsed(ready) : 0;
         double encoded=profile ? elapsed(before) : 0;
         [cmd commit];

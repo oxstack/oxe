@@ -1,3 +1,17 @@
+// Four IQ4_NL blocks per n-gram row. The table exceeds 4 GiB.
+kernel void step_embedding(device const uchar *table,device float *out,constant uint *ids,
+                           uint row [[threadgroup_position_in_grid]],uint lane [[thread_index_in_simdgroup]]) {
+    constexpr char lut[]={-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113};
+    auto block=table+ulong(ids[row])*72+lane/8*18;
+    float scale=float(*(device const half *)block);
+    for(uint j=0;j<2;++j) {
+        uint k=lane%8*2+j;
+        uchar code=block[2+k];
+        out[row*128+lane/8*32+k]=scale*lut[code&15];
+        out[row*128+lane/8*32+k+16]=scale*lut[code>>4];
+    }
+}
+
 // The same SIMD reduction order at every width is essential for replay.
 template<uint W, uint Q, uint Outputs=0, bool Wide=false>
 kernel void step_mm(device const uchar *w,device const float4 *x,device float *y,
@@ -55,6 +69,19 @@ SMALL(1) SMALL(2) SMALL(4) SMALL(8) SMALL(13)
 #undef WIDTHS
 #undef MM
 
+// Each lane fetches a scale for one of the next 32 blocks. Each
+// eight-lane subgroup consumes one block per iteration in the original
+// dot order. Reuse these scales across eight successive K stripes.
+template<uint W>
+inline float4 step_q8(device const uchar *w,uint row,uint j,uint width,uint lane) {
+    if(W!=4) return float4(unpack4(w,8,row,j*4,width));
+    w+=row/4*(width/32)*136;
+    float scale=float(((device const half *)(w+(j/256*32+lane)*136))[row%4]);
+    scale=simd_shuffle(scale,j/8%32);
+    auto codes=*(device const char4 *)(w+j/8*136+8+j%8/2*32+row%4*8+j%2*4);
+    return float4(half4(scale*float4(codes)));
+}
+
 // Down and injection both consume the four normalized streams. Append
 // four groups for injection and apply the pointwise functions at writeback.
 template<uint W>
@@ -66,8 +93,9 @@ kernel void step_hc(device const uchar *down,device const uchar *inject,
     bool scale=p.x>=256;
     auto w=scale ? inject : down;
     float sum[W]={};
+    #pragma unroll 8
     for(uint j=lane;j<2048;j+=32) {
-        float4 a=float4(unpack4(w,8,p.x%256,j*4,8192));
+        float4 a=step_q8<W>(w,p.x%256,j,8192,lane);
         #pragma unroll
         for(uint t=0;t<W;++t)
             sum[t]+=dot(a,x[min(first+t,rows-1)*2048+j]);
@@ -84,6 +112,40 @@ kernel void step_hc(device const uchar *down,device const uchar *inject,
 HC(1) HC(2) HC(4)
 #undef HC
 
+// Four SIMD groups project four adjacent features each, one group
+// per stream. Keep all gates local until the four-way reduction.
+template<uint W>
+kernel void step_raise(device const uchar *w,device const float4 *low,
+                       device const float *norm,device float *mixed,constant uint &rows,
+                       uint2 p [[threadgroup_position_in_grid]],uint tid [[thread_index_in_threadgroup]]) {
+    uint first=p.y*W,lane=tid%32,r=tid/32;
+    threadgroup float gates[4][W][4];
+    float sums[4][W]={};
+    for(uint j=lane;j<64;j+=32) {
+        for(uint h=0;h<4;++h) {
+            float4 a=float4(unpack4(w,8,p.x*4+h+r*2048,j*4,256));
+            for(uint t=0;t<W;++t)
+                sums[h][t]+=dot(a,low[min(first+t,rows-1)*64+j]);
+        }
+    }
+    for(uint t=0;t<W;++t) for(uint h=0;h<4;++h) {
+        float gate=simd_sum(sums[h][t]);
+        if(!lane) gates[r][t][h]=gate;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint t=tid/4;
+    if(t<W && first+t<rows) {
+        float v=0;
+        uint col=p.x*4+tid%4;
+        for(uint i=0;i<4;++i)
+            v+=norm[(first+t)*8192+i*2048+col]*logistic(gates[i][t][tid%4]);
+        mixed[(first+t)*2048+col]=v*.25f;
+    }
+}
+#define RAISE(W) template [[host_name("step_raise_" #W)]] kernel void step_raise<W>(device const uchar *,device const float4 *,device const float *,device float *,constant uint &,uint2,uint);
+RAISE(1) RAISE(2) RAISE(4)
+#undef RAISE
+
 // One SIMD group per shared channel. Both projections consume the same
 // FP32 input, and only the activated product goes to device memory.
 template<uint W>
@@ -93,14 +155,21 @@ kernel void step_shared(device const uchar *gate,device const uchar *up,
     p=p.yx;
     uint first=p.y*W;
     float g[W]={},u[W]={};
-    for(uint j=lane;j<512;j+=32) {
-        float4 a=float4(unpack4(gate,8,p.x,j*4,2048));
-        float4 b=float4(unpack4(up,8,p.x,j*4,2048));
+    // Keep the original packed reader on this dual projection. Long
+    // unrolls help narrow windows, but increase register pressure at T4.
+    constexpr uint U=W<=2 ? 8 : 1;
+    for(uint base=lane;base<512;base+=32*U) {
         #pragma unroll
-        for(uint t=0;t<W;++t) {
-            float4 v=x[min(first+t,rows-1)*512+j];
-            g[t]+=dot(a,v);
-            u[t]+=dot(b,v);
+        for(uint h=0;h<U;++h) {
+            uint j=base+h*32;
+            float4 a=float4(unpack4(gate,8,p.x,j*4,2048));
+            float4 b=float4(unpack4(up,8,p.x,j*4,2048));
+            #pragma unroll
+            for(uint t=0;t<W;++t) {
+                float4 v=x[min(first+t,rows-1)*512+j];
+                g[t]+=dot(a,v);
+                u[t]+=dot(b,v);
+            }
         }
     }
     for(uint t=0;t<W;++t) if(first+t<rows) {
