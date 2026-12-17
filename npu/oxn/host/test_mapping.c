@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT
  * cc -I/usr/include/fastrpc -I../common test_mapping.c -ldl -pthread && ./a.out
  * Fake transport only. Never opens a device. */
+#define OXN_CLOSE_SECONDS 1
 #define dlopen fake_dlopen
 #define dlclose fake_dlclose
 #define dlsym fake_dlsym
@@ -46,6 +47,11 @@ static int invoke(remote_handle64 handle, uint32_t op, remote_arg *args) {
     rsp->op = cmd->op;
     return lost_reply ? -1 : 0;
 }
+static int stall(remote_handle64 handle) {
+    (void)handle;
+    nanosleep(&(struct timespec){ .tv_sec = 5 }, NULL);
+    return -1;
+}
 static int finish(remote_handle64 handle) { (void)handle; if (close_error) return -1; closed++; return 0; }
 static void release(void *p) { assert(closed == 1); freed++; free(p); }
 
@@ -76,11 +82,27 @@ int main(void) {
         assert(h->failed && !freed && h->s[0].nbuf == 1);
         assert(h->s[0].bufs[0].pending == lost_reply);
         assert(oxn_host_window_bytes(h, 0) == 4096);
+        g_host = h;
         close_error = 1;
-        oxn_host_close(h);
+        assert(oxn_host_close(h) == -1);
+        assert(g_host == h && h->failed);
+        assert(oxn_host_open(&partial, 1, NULL, 0) == -2 && !partial);
         assert(!freed && loader_refs == 1);
         close_error = 0;
-        oxn_host_close(h);
+        assert(!oxn_host_close(h) && !g_host);
         assert(freed == 1 && !loader_refs);
     }
+
+    /* A stuck driver must not stall process shutdown or release the reservation.
+     * Run last: only process exit can recover this owner. */
+    struct oxn_host *h = calloc(1, sizeof *h);
+    h->n = h->s[0].handle_open = 1;
+    h->invoke = invoke;
+    h->close_ = stall;
+    g_host = h;
+    const double start = now_s();
+    assert(oxn_host_close(h) == -2);
+    assert(now_s() - start < 3 && g_host == h);
+    assert(oxn_host_open(&partial, 1, NULL, 0) == -2 && !partial);
+    assert(oxn_host_close(h) == -1);
 }

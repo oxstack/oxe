@@ -432,16 +432,15 @@ impl Weights {
     ///
     /// On aarch64, `Qwen4Experts` streams supported Q8_K-activation routed
     /// experts (`blk.0..39.ffn_{gate,up,down}_exps.weight`) through an
-    /// auto-sized THP LFU cache whose floor is `max(2 GiB, 1/8 of experts)`.
+    /// auto-sized THP LFU cache with 32 packed slots per layer.
     /// All dense backbone tensors and any built-in `blk.40` MTP head tensors
     /// stay resident. On other targets or unsupported expert types, all
     /// backbone weights are counted as resident.
     pub fn admission_resident_bytes(&self) -> u64 {
         let mtp_bytes: u64 = self.mtp_tensors.iter().map(|(_, t)| t.bytes()).sum();
         if cfg!(target_arch = "aarch64") {
-            if let Some(exp_bytes) = streamed_expert_bytes(&self.tensors) {
+            if let Some((exp_bytes, min_cache)) = streamed_expert_bytes(&self.tensors) {
                 let dense_bytes = self.resident_bytes.saturating_sub(exp_bytes);
-                let min_cache = (exp_bytes / 8).max(2u64 << 30).min(exp_bytes);
                 return dense_bytes
                     .saturating_add(mtp_bytes)
                     .saturating_add(min_cache);
@@ -452,10 +451,29 @@ impl Weights {
 }
 
 fn is_streamed_expert_type(ty: u32) -> bool {
-    matches!(ty, 10..=14 | 18 | 21..=23 | 42)
+    matches!(ty, 10..=14 | 16 | 18 | 21..=23 | 42)
 }
 
-fn streamed_expert_bytes(tensors: &[(usize, TensorInfo)]) -> Option<u64> {
+/// Physical bytes of a Qwen4 gate/up/down record, including sidecar page padding.
+pub fn expert_slot_bytes(gate: GgmlType, down: GgmlType) -> Option<usize> {
+    fn matrix(ty: GgmlType) -> Option<usize> {
+        if !is_streamed_expert_type(ty.0) {
+            return None;
+        }
+        // AArch64 transcodes IQ3_XXS, IQ3_S and IQ4_XS to block_lut4.
+        let (_, block, bytes) = ty.info()?;
+        let bytes = if cfg!(target_arch = "aarch64") && matches!(ty.0, 18 | 21 | 23) {
+            140
+        } else {
+            bytes
+        };
+        usize::try_from(2048 * 512 / block * bytes).ok()
+    }
+    Some((2 * matrix(gate)? + matrix(down)?).div_ceil(4096) * 4096)
+}
+
+// Source bytes to subtract from resident weights and minimum packed arena to add.
+fn streamed_expert_bytes(tensors: &[(usize, TensorInfo)]) -> Option<(u64, u64)> {
     let mut gate_ty = [None::<u32>; 40];
     let mut up_ty = [None::<u32>; 40];
     let mut down_ty = [None::<u32>; 40];
@@ -489,15 +507,17 @@ fn streamed_expert_bytes(tensors: &[(usize, TensorInfo)]) -> Option<u64> {
             _ => {}
         }
     }
+    let mut slots = 0u64;
     for l in 0..40 {
         let g = gate_ty[l]?;
         let u = up_ty[l]?;
         let d = down_ty[l]?;
-        if g != u || !is_streamed_expert_type(g) || !is_streamed_expert_type(d) {
+        if g != u {
             return None;
         }
+        slots += expert_slot_bytes(GgmlType(g), GgmlType(d))? as u64;
     }
-    Some(total)
+    Some((total, (32 * slots).div_ceil(2 << 20) * (2 << 20)))
 }
 
 #[cfg(test)]
@@ -588,11 +608,19 @@ mod tests {
                 ));
             }
         }
-        let exp = streamed_expert_bytes(&tensors).expect("Q4_K/Q5_K/IQ4_XS experts stream");
+        let (exp, cache) =
+            streamed_expert_bytes(&tensors).expect("Q4_K/Q5_K/IQ4_XS experts stream");
+        let iq = if cfg!(target_arch = "aarch64") {
+            140u64
+        } else {
+            136
+        };
+        let packed = 32 * (8 * (2 * iq + 176) + 32 * (2 * 144 + 176)) * 4096;
+        assert_eq!(cache, packed.div_ceil(2 << 20) * (2 << 20));
         assert!(exp > (16u64 << 30), "expected ~18 GiB, got {exp}");
 
-        for gate in [10, 11, 12, 13, 23, 42] {
-            for down in [10, 11, 12, 13, 23, 42] {
+        for gate in [10, 11, 12, 13, 14, 16, 18, 21, 22, 23, 42] {
+            for down in [10, 11, 12, 13, 14, 16, 18, 21, 22, 23, 42] {
                 tensors[0].1.ty = GgmlType(gate);
                 tensors[1].1.ty = GgmlType(gate);
                 tensors[2].1.ty = GgmlType(down);
