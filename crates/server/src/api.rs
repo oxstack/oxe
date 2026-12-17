@@ -187,6 +187,12 @@ pub fn gen_params(body: &Json, chat: bool) -> Result<GenParams, String> {
         Json::as_i64,
         -1,
     );
+    if matches!(
+        body.get("priority").and_then(Json::as_str),
+        Some("high" | "interactive")
+    ) {
+        p.priority = crate::fair::PriorityClass::Interactive;
+    }
     if let Some(v) = body.get("n_predict").and_then(Json::as_i64) {
         p.n_predict = v;
     }

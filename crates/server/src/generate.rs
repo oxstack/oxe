@@ -13,6 +13,7 @@ use tokenizer::{StreamDecoder, Token, Tokenizer};
 
 #[derive(Clone, Debug)]
 pub struct GenParams {
+    pub priority: crate::fair::PriorityClass,
     /// -1 = until EOG or context full
     pub n_predict: i64,
     /// Optional generated thinking-text token cap; closing marker counts against total output.
@@ -240,6 +241,7 @@ fn chunk_ubatches(left: usize, u: usize) -> usize {
 impl Default for GenParams {
     fn default() -> Self {
         GenParams {
+            priority: Default::default(),
             n_predict: -1,
             thinking_budget: None,
             thinking_markers: None,
@@ -2421,12 +2423,16 @@ impl<E: Engine> Worker<E> {
         u: usize,
         prompt_len: usize,
         p: &GenParams,
-    ) -> Result<(), GenError> {
+        pause: &mut impl FnMut(&mut Self) -> bool,
+    ) -> Result<bool, GenError> {
         let mut i = 0;
         p.note_progress(self.cache.tokens.len(), None);
         while i < seg.len() {
             if p.cancelled() {
                 return Err(GenError::Cancelled);
+            }
+            if pause(self) {
+                return Ok(true);
             }
             let step = u * chunk_ubatches(seg.len() - i, u);
             let cur = self.cache.tokens.len();
@@ -2490,7 +2496,7 @@ impl<E: Engine> Worker<E> {
             p.note_progress(self.cache.tokens.len(), None);
             self.persist_progress(p);
         }
-        Ok(())
+        Ok(false)
     }
 
     /// As [`Worker::prefill_chunks`], but evaluates the final chunk with [`Engine::prefill`] to
@@ -2503,13 +2509,17 @@ impl<E: Engine> Worker<E> {
         u: usize,
         prompt_len: usize,
         p: &GenParams,
-    ) -> Result<(Vec<f32>, usize), GenError> {
+        pause: &mut impl FnMut(&mut Self) -> bool,
+    ) -> Result<Option<(Vec<f32>, usize)>, GenError> {
         let mut i = 0;
         let mut out_logits: Option<(Vec<f32>, usize)> = None;
         p.note_progress(self.cache.tokens.len(), None);
         while i < seg.len() {
             if p.cancelled() {
                 return Err(GenError::Cancelled);
+            }
+            if pause(self) {
+                return Ok(None);
             }
             let step = u * chunk_ubatches(seg.len() - i, u);
             let cur = self.cache.tokens.len();
@@ -2579,7 +2589,9 @@ impl<E: Engine> Worker<E> {
             p.note_progress(self.cache.tokens.len(), None);
             self.persist_progress(p);
         }
-        out_logits.ok_or_else(|| GenError::Engine(EngineError("empty folded prefill".into())))
+        out_logits
+            .map(Some)
+            .ok_or_else(|| GenError::Engine(EngineError("empty folded prefill".into())))
     }
 
     /// Write parked sessions evicted from RAM to the session cache.
@@ -2902,6 +2914,23 @@ impl<E: Engine> Worker<E> {
         p: &GenParams,
         fold_tail: bool,
     ) -> Result<(usize, Option<Vec<f32>>), GenError> {
+        match self.plan_prompt(prompt, p, fold_tail)? {
+            PromptStart::Evaluate(mut plan) => {
+                let logits =
+                    self.execute_prompt(prompt, p, fold_tail, &mut plan, &mut |_| false)?;
+                Ok((plan.cached, logits))
+            }
+            PromptStart::Repeat(logits) => Ok((prompt.len(), Some(logits))),
+        }
+    }
+
+    // An exact repeat already has logits and needs no plan.
+    fn plan_prompt(
+        &mut self,
+        prompt: &[Token],
+        p: &GenParams,
+        fold_tail: bool,
+    ) -> Result<PromptStart, GenError> {
         if let Some(st) = &self.states {
             self.cache.set_radix_identity(st.ident.hash.clone());
         }
@@ -2947,7 +2976,7 @@ impl<E: Engine> Worker<E> {
                         }
                     }
                 }
-                return Ok((n, Some(logits)));
+                return Ok(PromptStart::Repeat(logits));
             }
         }
         let park_ms = self.park_to_states(prompt, p);
@@ -3192,19 +3221,48 @@ impl<E: Engine> Worker<E> {
         } else {
             n_cached
         };
+        Ok(PromptStart::Evaluate(PrefillPlan {
+            cached: n_cached,
+            grid_base,
+            segment_start: n_cached,
+            aligned,
+            off_grid: false,
+            splits: splits.into_iter(),
+        }))
+    }
+
+    fn execute_prompt(
+        &mut self,
+        prompt: &[Token],
+        p: &GenParams,
+        fold_tail: bool,
+        plan: &mut PrefillPlan,
+        pause: &mut impl FnMut(&mut Self) -> bool,
+    ) -> Result<Option<Vec<f32>>, GenError> {
+        let n = prompt.len();
+        let u = self.ubatch.max(1);
+        let msg_split = self.msg_split;
+        let aligned = plan.aligned;
+        let grid_base = plan.grid_base;
         // past an exact point off the lattice the state is no longer that of a cold grid prefill
-        let mut off_grid = false;
-        for (pos, prio) in splits {
+        while let Some(&(pos, prio)) = plan.splits.as_slice().first() {
             let start = self.cache.tokens.len();
             let seg = &prompt[start..pos];
-            if !seg.is_empty() {
-                self.prefill_chunks(seg, if msg_split { start } else { grid_base }, u, n, p)?;
+            let base = if msg_split {
+                plan.segment_start
+            } else {
+                grid_base
+            };
+            if !seg.is_empty() && self.prefill_chunks(seg, base, u, n, p, pause)? {
+                return Ok(None);
             }
-            let clean = aligned && !off_grid && self.cache.prefill_taint_pos.is_none();
+            let clean = aligned && !plan.off_grid && self.cache.prefill_taint_pos.is_none();
             self.cache.clean = clean;
             if !msg_split && (pos.saturating_sub(grid_base)) % u != 0 {
-                off_grid = true;
+                plan.off_grid = true;
             }
+            plan.splits.next();
+            plan.segment_start = pos;
             let Some(prio) = prio else { continue };
             self.timed_checkpoint(prio, clean)?;
             if prio == crate::cache::PRIO_ANCHOR
@@ -3246,18 +3304,25 @@ impl<E: Engine> Worker<E> {
         // Fold the final `T=1` prompt pass into the last batched prefill chunk when eligible
         // (`n - start >= 2`, not `OXE_STRICT_T1_TAIL=1`, and no client H4 snap pinned at `n - 1`).
         let start = self.cache.tokens.len();
-        let can_fold = fold_tail && n.saturating_sub(start) >= 2 && self.snap_chosen != Some(n - 1);
+        let base = if msg_split {
+            plan.segment_start
+        } else {
+            grid_base
+        };
+        let can_fold = fold_tail
+            && n.saturating_sub(plan.segment_start) >= 2
+            && self.snap_chosen != Some(n - 1);
         if can_fold {
             let tail = &prompt[start..n];
-            let (logits, last_len) = self.prefill_chunks_logits(
-                tail,
-                if msg_split { start } else { grid_base },
-                u,
-                n,
-                p,
-            )?;
-            let clean =
-                aligned && !off_grid && last_len >= 2 && self.cache.prefill_taint_pos.is_none();
+            let Some((logits, last_len)) =
+                self.prefill_chunks_logits(tail, base, u, n, p, pause)?
+            else {
+                return Ok(None);
+            };
+            let clean = aligned
+                && !plan.off_grid
+                && last_len >= 2
+                && self.cache.prefill_taint_pos.is_none();
             self.cache.clean = clean;
             self.cache.prompt_len = n;
             if self.cache.strict_taint_pos().is_none() {
@@ -3272,14 +3337,16 @@ impl<E: Engine> Worker<E> {
                 crate::cache::PRIO_TAIL
             };
             self.timed_checkpoint(prio, clean)?;
-            return Ok((n_cached, Some(logits)));
+            return Ok(Some(logits));
         }
         // Strict T=1 tail path (or n - start <= 1, or H4 snap at n - 1, or prefill_idle):
         // evaluate up to the last prompt token, checkpoint at len-1, then the last token.
         let head = &prompt[start..n - 1];
         if !head.is_empty() {
-            self.prefill_chunks(head, if msg_split { start } else { grid_base }, u, n, p)?;
-            let clean = aligned && !off_grid && self.cache.prefill_taint_pos.is_none();
+            if self.prefill_chunks(head, base, u, n, p, pause)? {
+                return Ok(None);
+            }
+            let clean = aligned && !plan.off_grid && self.cache.prefill_taint_pos.is_none();
             self.cache.clean = clean;
             // H4: the end of the last message is the prompt's last-but-one position (a 1-token opener)
             let prio = if self.snap_chosen == Some(n - 1) {
@@ -3289,7 +3356,7 @@ impl<E: Engine> Worker<E> {
             };
             self.timed_checkpoint(prio, clean)?;
         }
-        Ok((n_cached, None))
+        Ok(None)
     }
 
     /// v0.1.3 (lane B item 3): this request is about to cut the live session back (its prompt does
@@ -3408,7 +3475,7 @@ impl<E: Engine> Worker<E> {
                 let start = self.cache.tokens.len();
                 let seg = &hist[start..x];
                 if !seg.is_empty() {
-                    self.prefill_chunks(seg, start, u, 0, p)?;
+                    self.prefill_chunks(seg, start, u, 0, p, &mut |_| false)?;
                 }
                 self.cache.clean = canonical;
                 if let Some(prio) = prio {
@@ -3418,7 +3485,7 @@ impl<E: Engine> Worker<E> {
             let start = self.cache.tokens.len();
             let tail = &hist[start..];
             if !tail.is_empty() {
-                self.prefill_chunks(tail, start, u, 0, p)?;
+                self.prefill_chunks(tail, start, u, 0, p, &mut |_| false)?;
                 self.cache.clean = canonical;
                 self.timed_checkpoint(crate::cache::PRIO_TAIL, canonical)?;
             }
@@ -3522,6 +3589,15 @@ impl<E: Engine> Worker<E> {
         prompt: &[Token],
         p: &GenParams,
     ) -> Result<SlicedRun<E::Snapshot>, GenError> {
+        self.start_fair(prompt, p, || false)
+    }
+
+    pub(crate) fn start_fair(
+        &mut self,
+        prompt: &[Token],
+        p: &GenParams,
+        want: impl FnMut() -> bool,
+    ) -> Result<SlicedRun<E::Snapshot>, GenError> {
         let qos = sched::CpuDmaLatencyGuard::acquire(sched::CpuDmaLatencyGuard::DEFAULT_US);
         let n_ctx = self.engine.n_ctx();
         if prompt.is_empty() {
@@ -3540,14 +3616,107 @@ impl<E: Engine> Worker<E> {
         self.engine.set_cancel(p.cancel.clone());
         self.engine.set_fast_mode(FastMode::Strict);
         self.engine.set_sam_scope(p.sam_scope.clone());
-        match self.gen_begin(prompt, p) {
-            Ok(run) => Ok(SlicedRun {
-                first_qos: Some(qos),
-                run: Some(run),
-                held: None,
-            }),
-            Err(e) => Err(self.gen_failed(e)),
+        let mut sr = SlicedRun {
+            first_qos: Some(qos),
+            prefill: None,
+            run: None,
+            held: None,
+        };
+        self.advance_prefill(prompt, p, &mut sr, want)?;
+        Ok(sr)
+    }
+
+    pub(crate) fn advance_prefill(
+        &mut self,
+        prompt: &[Token],
+        p: &GenParams,
+        sr: &mut SlicedRun<E::Snapshot>,
+        mut want: impl FnMut() -> bool,
+    ) -> Result<(), GenError> {
+        let _qos = sr
+            .held
+            .is_some()
+            .then(|| sched::CpuDmaLatencyGuard::acquire(sched::CpuDmaLatencyGuard::DEFAULT_US));
+        let fold = !self.strict_t1_tail;
+        let (mut plan, started, stats, yields, wait_ms) = if let Some(mut pf) = sr.prefill.take() {
+            let held = sr.held.take().expect("paused prefill");
+            pf.wait_ms += ms_since(held.at);
+            self.resume_session(&mut pf.stats, held)
+                .map_err(|e| self.gen_failed(e))?;
+            self.engine.resume_request(prompt.len(), p.n_predict);
+            self.engine.set_cancel(p.cancel.clone());
+            self.engine.set_fast_mode(FastMode::Strict);
+            self.engine.set_sam_scope(p.sam_scope.clone());
+            self.snap_chosen = pf.snap;
+            self.snap_why = pf.why;
+            self.cache.last_src = pf.source;
+            self.last_resume = pf.resume;
+            self.last_preload_ms = pf.preload;
+            self.req_restore_ms = pf.restore_ms;
+            self.req_ckpt_ms = pf.ckpt_ms;
+            (pf.plan, pf.started, pf.stats, pf.yields, pf.wait_ms)
+        } else {
+            let started = Instant::now();
+            let stats = self.cache.stats.clone();
+            match self
+                .plan_prompt(prompt, p, fold)
+                .map_err(|e| self.gen_failed(e))?
+            {
+                PromptStart::Repeat(logits) => {
+                    sr.run = Some(
+                        self.begin_decode(
+                            prompt,
+                            p,
+                            (started, 0.0),
+                            stats,
+                            prompt.len(),
+                            Some(logits),
+                        )
+                        .map_err(|e| self.gen_failed(e))?,
+                    );
+                    return Ok(());
+                }
+                PromptStart::Evaluate(plan) => (plan, started, stats, 0, 0.0),
+            }
+        };
+        // Always complete at least one original engine submission per turn.
+        let initial = self.cache.tokens.len();
+        let mut enabled = true;
+        let logits = self
+            .execute_prompt(prompt, p, fold, &mut plan, &mut |w| {
+                if enabled && w.cache.tokens.len() > initial && want() {
+                    enabled = false;
+                    if w.can_hold() {
+                        sr.held = w.suspend_session();
+                    }
+                }
+                sr.held.is_some()
+            })
+            .map_err(|e| self.gen_failed(e))?;
+        if sr.held.is_some() {
+            sr.first_qos = None;
+            sr.prefill = Some(PrefillRun {
+                plan,
+                started,
+                stats,
+                yields: yields + 1,
+                wait_ms,
+                snap: self.snap_chosen,
+                why: self.snap_why,
+                source: self.cache.last_src,
+                resume: self.last_resume,
+                preload: self.last_preload_ms,
+                restore_ms: self.req_restore_ms,
+                ckpt_ms: self.req_ckpt_ms,
+            });
+        } else {
+            let mut run = self
+                .begin_decode(prompt, p, (started, wait_ms), stats, plan.cached, logits)
+                .map_err(|e| self.gen_failed(e))?;
+            run.fair_yields = yields;
+            sr.run = Some(run);
         }
+        Ok(())
     }
 
     /// Decode one slice of a [`Worker::generate_start`]ed generation: resume it first when it is
@@ -3659,6 +3828,16 @@ impl<E: Engine> Worker<E> {
     /// leave an empty engine. On failure the live session stays in place.
     fn suspend(&mut self, run: &mut GenRun) -> Option<Suspended<E::Snapshot>> {
         let t = Instant::now();
+        let s = self.suspend_session()?;
+        let c = self.engine.spec_counters();
+        run.draft_acc.0 += c.0.saturating_sub(run.spec0.0);
+        run.draft_acc.1 += c.1.saturating_sub(run.spec0.1);
+        run.fair_yields += 1;
+        run.switch_ms = t.elapsed().as_secs_f64() * 1e3;
+        Some(s)
+    }
+
+    fn suspend_session(&mut self) -> Option<Suspended<E::Snapshot>> {
         let held = self.cache.hold_for_slice(&mut self.engine)?;
         let bytes = held.bytes();
         self.held_bytes += bytes;
@@ -3683,11 +3862,6 @@ impl<E: Engine> Worker<E> {
         self.engine.set_fast_mode(FastMode::Strict);
         self.engine.set_sam_scope(None);
         self.engine.set_cancel(None);
-        let c = self.engine.spec_counters();
-        run.draft_acc.0 += c.0.saturating_sub(run.spec0.0);
-        run.draft_acc.1 += c.1.saturating_sub(run.spec0.1);
-        run.fair_yields += 1;
-        run.switch_ms = t.elapsed().as_secs_f64() * 1e3;
         Some(Suspended {
             local,
             persisted_head,
@@ -3697,28 +3871,20 @@ impl<E: Engine> Worker<E> {
         })
     }
 
-    /// Bring a suspended run back: whatever is live now is put away as a session switch does (its
-    /// unwritten state to the state store, then the whole session to the RAM park), the held
-    /// session is loaded back bit for bit with its worker fields, the engine gets the request's
-    /// cancel flag and the MTP depth is set again at the next verify.
-    fn resume(
+    fn resume_session(
         &mut self,
-        prompt_len: usize,
-        p: &GenParams,
-        run: &mut GenRun,
+        stats0: &mut crate::cache::CacheStats,
         s: Suspended<E::Snapshot>,
     ) -> Result<(), GenError> {
-        let t = Instant::now();
-        run.fair_wait_ms += t.duration_since(s.at).as_secs_f64() * 1e3;
         self.held_bytes = self.held_bytes.saturating_sub(s.bytes);
         self.cache.reserved = self.held_bytes;
         // the cache's park counters moved for other requests meanwhile: not this one's
         let now = &self.cache.stats;
-        run.stats0.parks += now.parks - s.stats.parks;
-        run.stats0.unparks += now.unparks - s.stats.unparks;
-        run.stats0.park_evictions += now.park_evictions - s.stats.park_evictions;
-        run.stats0.park_ms += now.park_ms - s.stats.park_ms;
-        run.stats0.unpark_ms += now.unpark_ms - s.stats.unpark_ms;
+        stats0.parks += now.parks - s.stats.parks;
+        stats0.unparks += now.unparks - s.stats.unparks;
+        stats0.park_evictions += now.park_evictions - s.stats.park_evictions;
+        stats0.park_ms += now.park_ms - s.stats.park_ms;
+        stats0.unpark_ms += now.unpark_ms - s.stats.unpark_ms;
         if !self.cache.tokens.is_empty() {
             let local = GenParams {
                 cache_prompt: true,
@@ -3744,6 +3910,23 @@ impl<E: Engine> Worker<E> {
         self.last_first_user = l.last_first_user;
         self.live_hint = l.live_hint;
         self.persisted_head = s.persisted_head;
+        Ok(())
+    }
+
+    /// Bring a suspended run back: whatever is live now is put away as a session switch does (its
+    /// unwritten state to the state store, then the whole session to the RAM park), the held
+    /// session is loaded back bit for bit with its worker fields, the engine gets the request's
+    /// cancel flag and the MTP depth is set again at the next verify.
+    fn resume(
+        &mut self,
+        prompt_len: usize,
+        p: &GenParams,
+        run: &mut GenRun,
+        s: Suspended<E::Snapshot>,
+    ) -> Result<(), GenError> {
+        let t = Instant::now();
+        run.fair_wait_ms += t.duration_since(s.at).as_secs_f64() * 1e3;
+        self.resume_session(&mut run.stats0, s)?;
         // the worker's view of "the last request" is this one again
         self.snap_chosen = run.snap_chosen;
         self.snap_why = run.snap_why;
@@ -3845,6 +4028,18 @@ impl<E: Engine> Worker<E> {
         let stats0 = self.cache.stats.clone();
         let fold_tail = !self.strict_t1_tail;
         let (n_cached, folded_logits) = self.prefill_prompt(prompt, p, fold_tail)?;
+        self.begin_decode(prompt, p, (t0, 0.0), stats0, n_cached, folded_logits)
+    }
+
+    fn begin_decode(
+        &mut self,
+        prompt: &[Token],
+        p: &GenParams,
+        (t0, prefill_wait_ms): (Instant, f64),
+        stats0: crate::cache::CacheStats,
+        n_cached: usize,
+        folded_logits: Option<Vec<f32>>,
+    ) -> Result<GenRun, GenError> {
         self.state_dirty = true;
         self.snaps_pending = true;
         let n = prompt.len();
@@ -3870,7 +4065,7 @@ impl<E: Engine> Worker<E> {
             }
             logits
         };
-        let prompt_ms = t0.elapsed().as_secs_f64() * 1e3;
+        let prompt_ms = t0.elapsed().as_secs_f64() * 1e3 - prefill_wait_ms;
         let fresh = n.saturating_sub(n_cached);
         if !p.ephemeral && fresh >= 256 {
             let sample = (prompt_ms - self.req_restore_ms) / fresh as f64;
@@ -4013,7 +4208,8 @@ impl<E: Engine> Worker<E> {
             guard: self.mtp_guard.clone(),
             draft_acc: (0, 0),
             fair_yields: 0,
-            fair_wait_ms: 0.0,
+            fair_wait_ms: prefill_wait_ms,
+            prefill_wait_ms,
             switch_ms: 0.0,
             no_yield: false,
             json_state: None,
@@ -4837,7 +5033,8 @@ impl<E: Engine> Worker<E> {
             run.generated.push_str(&tail);
         }
         // active time only: the time suspended is fair_wait_ms
-        let loop_ms = run.t1.elapsed().as_secs_f64() * 1e3 - run.fair_wait_ms;
+        let loop_ms =
+            run.t1.elapsed().as_secs_f64() * 1e3 - (run.fair_wait_ms - run.prefill_wait_ms);
         // after the warm-up cut, like `oxe bench`: loop ms per engine call and per produced token
         let (loop_ms_warm, tokens_warm) = run
             .dg
@@ -4859,7 +5056,8 @@ impl<E: Engine> Worker<E> {
         }
         let checkpoint_ms = tc.elapsed().as_secs_f64() * 1e3;
         let ckpt_ms = run.ckpt_ms + checkpoint_ms;
-        let predicted_ms = run.t1.elapsed().as_secs_f64() * 1e3 - run.fair_wait_ms;
+        let predicted_ms =
+            run.t1.elapsed().as_secs_f64() * 1e3 - (run.fair_wait_ms - run.prefill_wait_ms);
         let prompt_ms = run.prompt_ms;
         let stats0 = &run.stats0;
         if !p.ephemeral {
@@ -5059,6 +5257,7 @@ pub struct GenRun {
     draft_acc: (u64, u64),
     fair_yields: u32,
     fair_wait_ms: f64,
+    prefill_wait_ms: f64,
     /// the request's restore phase and the checkpoints it took before the loop (`timings`)
     restore_ms: f64,
     ckpt_ms: f64,
@@ -5096,6 +5295,7 @@ impl GenRun {
 pub struct SlicedRun<S> {
     // Keep the prefill guard for the first decode slice. Suspended runs release it.
     first_qos: Option<sched::CpuDmaLatencyGuard>,
+    prefill: Option<PrefillRun>,
     run: Option<GenRun>,
     held: Option<Suspended<S>>,
 }
@@ -5113,6 +5313,37 @@ impl<S> SlicedRun<S> {
     pub fn switch_ms(&self) -> f64 {
         self.run.as_ref().map_or(0.0, |r| r.switch_ms)
     }
+}
+
+// Keep the original checkpoint and batching schedule across worker switches.
+// In particular, a resumed message must still use its original grid origin.
+enum PromptStart {
+    Repeat(Vec<f32>),
+    Evaluate(PrefillPlan),
+}
+
+struct PrefillPlan {
+    cached: usize,
+    grid_base: usize,
+    segment_start: usize,
+    aligned: bool,
+    off_grid: bool,
+    splits: std::vec::IntoIter<(usize, Option<u8>)>,
+}
+
+struct PrefillRun {
+    plan: PrefillPlan,
+    started: Instant,
+    stats: crate::cache::CacheStats,
+    yields: u32,
+    wait_ms: f64,
+    snap: Option<usize>,
+    why: Option<&'static str>,
+    source: &'static str,
+    resume: (&'static str, f64),
+    preload: Option<f64>,
+    restore_ms: f64,
+    ckpt_ms: f64,
 }
 
 /// A suspended run's session: the held state with the worker fields that describe it.
