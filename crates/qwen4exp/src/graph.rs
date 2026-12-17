@@ -1138,6 +1138,10 @@ impl GraphModel {
             self.repacked_output,
             Some((kernels_sys::QType::Q6K, _, 2048, 248320))
         ) && kernels_sys::plane_head_enabled()
+            || (matches!(
+                self.repacked_output,
+                Some((kernels_sys::QType::Q5K, _, 2048, 248320))
+            ) && kernels_sys::plane_verify_enabled())
     }
 
     /// Zero-copy view of repacked `output.weight` in `_dense_arena`, if available.

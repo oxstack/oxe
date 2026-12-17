@@ -51,6 +51,9 @@ struct Arrival {
 
 /// Centralised sense-reversing spin barrier for a fixed team size.
 pub struct Barrier {
+    spin: Duration,
+    #[cfg(test)]
+    yielded: AtomicU64,
     n: u32,
     arrival: Padded<Arrival>,
     sense: Padded<AtomicU32>,
@@ -60,6 +63,15 @@ impl Barrier {
     pub fn new(n: usize) -> Barrier {
         assert!(n >= 1);
         Barrier {
+            spin: Duration::from_micros(
+                std::env::var("OXE_BARRIER_SPIN_US")
+                    .ok()
+                    .filter(|v| v.bytes().all(|b| b.is_ascii_digit()))
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .unwrap_or(40) as u64,
+            ),
+            #[cfg(test)]
+            yielded: AtomicU64::new(0),
             n: n as u32,
             arrival: Padded::default(),
             sense: Padded::default(),
@@ -86,9 +98,27 @@ impl Barrier {
             self.arrival.arrived.store(0, Relaxed);
             self.arrival.episodes.fetch_add(1, Relaxed);
             self.sense.store(s, Release);
-        } else {
+        } else if self.sense.load(Acquire) != s {
+            // Amortize the clock over short bursts. Once expired, yield
+            // on every miss until this generation completes.
+            if !self.spin.is_zero() {
+                let start = Instant::now();
+                loop {
+                    for _ in 0..32 {
+                        spin_loop();
+                        if self.sense.load(Acquire) == s {
+                            return;
+                        }
+                    }
+                    if start.elapsed() >= self.spin {
+                        break;
+                    }
+                }
+            }
             while self.sense.load(Acquire) != s {
-                spin_loop();
+                std::thread::yield_now();
+                #[cfg(test)]
+                self.yielded.fetch_add(1, Relaxed);
             }
         }
     }

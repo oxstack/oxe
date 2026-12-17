@@ -88,6 +88,13 @@ fn plane_policy(mode: Option<&str>) -> bool {
     })
 }
 
+/// Experimental packed Q5_K and multi-lane Q6_K greedy verification.
+pub fn plane_verify_enabled() -> bool {
+    static VERIFY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    plane_head_enabled()
+        && *VERIFY.get_or_init(|| std::env::var("OXE_PLANE_HEAD").as_deref() == Ok("verify"))
+}
+
 /// Both engines read the process switch once, before the first conversion.
 pub fn plane_head_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -110,7 +117,8 @@ fn plane_head_default_and_opt_out() {
 /// Apply the shared model policy once on the first eligible CPU head call.
 ///
 /// # Safety
-/// `packed` must point to `bytes` of immutable Q6_K 8x8 data. The caller owns
+/// `packed` must point to `bytes` of immutable Q6_K or Q5_K 8x8 data.
+/// Keep the Q5_K source live until close. The caller owns
 /// the returned mapping and must close it after all workers have finished.
 pub unsafe extern "C" fn open_plane_head(
     packed: *const u8,

@@ -205,5 +205,6 @@ fn main() {
     println!("cargo:rerun-if-changed={}", vendor.display());
     println!("cargo:rerun-if-changed={}", csrc.display());
     println!("cargo:rerun-if-changed=../qwen4exp/csrc/plane_head.inc");
+    println!("cargo:rerun-if-changed=../qwen4exp/csrc/q5_screen.inc");
     println!("cargo:rustc-env=OXE_KERNEL_CFLAGS=ggml-cpu: -O3 -DNDEBUG {CPU_ARCH}; ggml-base: -O3 -DNDEBUG");
 }

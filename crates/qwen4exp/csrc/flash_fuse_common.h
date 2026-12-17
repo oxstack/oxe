@@ -10,6 +10,9 @@
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
+#include <thread>
+#include <charconv>
+#include <cstring>
 #include <cstdint>
 #if defined(__linux__)
 #include <sched.h>
@@ -52,19 +55,32 @@ struct FuseBarrier {
 
     int layer_idx = -1;                           // transformer layer index (for layer-adaptive MoE pruning)
 
-    static inline void spin_pause(uint32_t & spins) {
+    void wait_generation(uint32_t g) {
+        if (gen.load(std::memory_order_acquire) != g) return;
+        static const auto budget = [] {
+            const char *v = std::getenv("OXE_BARRIER_SPIN_US");
+            uint32_t us = 40;
+            if (v) {
+                const char *end = v + std::strlen(v);
+                auto result = std::from_chars(v, end, us);
+                if (result.ec != std::errc{} || result.ptr != end) us = 40;
+            }
+            return std::chrono::microseconds(us);
+        }();
+        if (budget.count()) {
+            const auto start = std::chrono::steady_clock::now();
+            do {
+                for (int i = 0; i < 32; ++i) {
 #if defined(__aarch64__)
-        __asm__ __volatile__("isb" ::: "memory");
+                    __asm__ __volatile__("yield" ::: "memory");
 #elif defined(__x86_64__) || defined(__i386__)
-        __asm__ __volatile__("pause");
+                    __asm__ __volatile__("pause");
 #endif
-        if ((++spins & 65535u) == 0u) {
-#if defined(__linux__)
-            sched_yield();
-#else
-            std::this_thread::yield();
-#endif
+                    if (gen.load(std::memory_order_acquire) != g) return;
+                }
+            } while (std::chrono::steady_clock::now() - start < budget);
         }
+        while (gen.load(std::memory_order_acquire) == g) std::this_thread::yield();
     }
 
     void wait(int ith, int nth) {
@@ -93,10 +109,7 @@ struct FuseBarrier {
             count.store(0, std::memory_order_relaxed);
             gen.fetch_add(1, std::memory_order_release);
         } else {
-            uint32_t spins = 0;
-            while (gen.load(std::memory_order_acquire) == g) {
-                spin_pause(spins);
-            }
+            wait_generation(g);
         }
     }
 
@@ -124,10 +137,7 @@ struct FuseBarrier {
                 return;
             }
         }
-        uint32_t spins = 0;
-        while (gen.load(std::memory_order_acquire) == g) {
-            spin_pause(spins);
-        }
+        wait_generation(g);
     }
 };
 

@@ -82,7 +82,7 @@ int qemu_plugin_install(qemu_plugin_id_t id, const qemu_info_t *, int, char **) 
     return 0;
 }
 #else
-#include "../csrc/plane_head.inc"
+#include "../csrc/q5_screen.inc"
 #include "../csrc/async_plane.h"
 #include <future>
 #include "../../kernels-sys/csrc/oxe_plane_head.h"
@@ -98,7 +98,7 @@ int qemu_plugin_install(qemu_plugin_id_t id, const qemu_info_t *, int, char **) 
 #include <unistd.h>
 #include <vector>
 #ifdef __aarch64__
-#define OXE_VL_ONLY 6
+#define KERNELS_SYS_Q4K_ASM
 #define KERNELS_SYS_Q6K_ASM
 #include "oxe_shim.cpp"
 #endif
@@ -428,6 +428,8 @@ static Activation quant(const float *x) {
     return a;
 }
 
+#include "verify_head.inc"
+
 struct Result {
     uint64_t bytes;
     double full_ms, split_ms, bounds_ms;
@@ -664,12 +666,17 @@ static void async_test() {
 // Args provided by plane_survival.py. Raw post-norm hidden states are read
 // in bounded batches. Shape and memory caps also apply to direct invocation.
 int main(int argc, char **argv) {
+    if (argc == 4 && !std::strcmp(argv[1], "verify")) {
+        verify_heads(argv[2], argv[3]);
+        return 0;
+    }
     if (argc == 2 && !std::strcmp(argv[1], "production")) {
         production();
         return 0;
     }
     if (argc == 1) {
         async_test();
+        verify_heads();
         test();
         return 0;
     }

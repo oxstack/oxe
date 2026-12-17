@@ -2,7 +2,8 @@
 #include <cstddef>
 #include <cstdint>
 
-// Immutable per-model mapping. Source is the existing Q6_K 8x8 repack.
+// Immutable per-model mapping. Source is Q6_K or Q5_K 8x8 repack.
+// Q5_K borrows the source until close. Both have exactly 2048 columns.
 // A null handle or failed selection always means use exhaustive GEMV.
 struct OxePlane;
 struct OxeHit { float score; int id; };
