@@ -362,6 +362,98 @@ impl IoQueue {
         Promote::Moved
     }
 
+    // A bounce awaiting a free buffer remains promotable. Skip only
+    // blocked bounces, never a runnable demand in the same queue.
+    fn next_part(
+        queues: &mut [VecDeque<Part>; 3],
+        allow_prefetch: bool,
+        bounce_free: bool,
+    ) -> Option<Part> {
+        let classes = if allow_prefetch { 3 } else { 2 };
+        for queue in &mut queues[..classes] {
+            if bounce_free {
+                if let Some(part) = queue.pop_front() {
+                    return Some(part);
+                }
+            } else if let Some(i) = queue.iter().position(|part| part.bounce_dst.is_none()) {
+                return queue.remove(i);
+            }
+        }
+        None
+    }
+
+    #[cfg(test)]
+    pub(crate) fn simulate_completion(&self, worker: usize, result: i32) -> (u64, ReqClass) {
+        let f = Self::next_part(&mut self.q.lock().unwrap()[worker], true, true).unwrap();
+        let key = (f.off, f.class);
+        self.complete_part(worker, f, result);
+        key
+    }
+
+    #[cfg(test)]
+    pub(crate) fn configure_test_stripes(&self) {
+        self.configure(&IoTuning {
+            cpus: vec![usize::MAX; 2],
+            split: 2,
+            split_min: 4096,
+            split_prefetch: true,
+            ..IoTuning::default()
+        });
+    }
+
+    // Called by the owning worker after the CQE (and any bounce copy).
+    // A retry consumes no join count. Put it back in its priority class so
+    // a short prefetch cannot jump ahead of demand or escape promotion.
+    // Returns true when this worker must revisit its queue.
+    fn complete_part(&self, wi: usize, mut f: Part, result: i32) -> bool {
+        let c = &self.counters;
+        if u32::try_from(result) != Ok(f.len) {
+            if !f.retried {
+                c.retried.fetch_add(1, Relaxed);
+                f.retried = true;
+                self.q.lock().unwrap()[wi][f.class as usize].push_front(f);
+                return true;
+            }
+            c.failed.fetch_add(1, Relaxed);
+            self.error.lock().unwrap().get_or_insert_with(|| {
+                format!(
+                    "expert/N-gram read failed twice: res {} (wanted {} bytes) at offset {}",
+                    result, f.len, f.off
+                )
+            });
+            f.join.failed.store(true, Release);
+        }
+        // Acquire all sibling completions before publishing either terminal
+        // state. A failed or cancelled stripe cannot release a live writer.
+        let j = &f.join;
+        if j.left.fetch_sub(1, AcqRel) == 1 {
+            // last part of the request
+            if j.failed.load(Acquire) {
+                // SAFETY: as below.
+                unsafe { (*j.state).store(FAILED, Release) };
+                return false;
+            }
+            let k = j.class as usize;
+            let ns = j.t0.elapsed().as_nanos() as u64;
+            if j.push_ns != 0 && self.trace_on.load(Relaxed) {
+                let done = now_ns();
+                self.stamps.lock().unwrap().push(ReadStamp {
+                    class: j.class as u8,
+                    push_ns: j.push_ns,
+                    submit_ns: j.submit_ns.load(Acquire).max(j.push_ns),
+                    done_ns: done,
+                });
+            }
+            c.completed[k].fetch_add(1, Relaxed);
+            c.bytes[k].fetch_add(j.len as u64, Relaxed);
+            c.lat_ns[k].fetch_add(ns, Relaxed);
+            c.lat_max_ns[k].fetch_max(ns, Relaxed);
+            // SAFETY: the state word lives in the cache / page table, which outlives the IO threads.
+            unsafe { (*j.state).store(READY, Release) };
+        }
+        false
+    }
+
     pub fn stop(&self) {
         self.stop.store(true, SeqCst);
         for wi in 0..MAX_WORKERS {
@@ -650,7 +742,7 @@ struct Flight {
     part: Part,
 }
 
-#[expect(clippy::manual_is_multiple_of, clippy::needless_range_loop)]
+#[expect(clippy::manual_is_multiple_of)]
 fn io_loop(q: &IoQueue, wi: usize, cfg: &IoConfig, t: &IoTuning) {
     struct AliveGuard<'a>(&'a WorkerQ);
     impl Drop for AliveGuard<'_> {
@@ -762,13 +854,11 @@ fn io_loop(q: &IoQueue, wi: usize, cfg: &IoConfig, t: &IoTuning) {
     let mut free: Vec<usize> = (0..flights.len()).rev().collect();
     let mut pf_inflight = 0u32;
     let mut idle = 0u32;
-    let mut retry_q: Vec<Part> = Vec::new();
     // Lazy async io_uring bounce pool for VM_PFNMAP dma-buf mappings (FastRPC rpcmem hot slabs)
     // that return -EFAULT on direct O_DIRECT reads. Allocated only on first -EFAULT (0 B otherwise).
     struct BouncePool {
         arena: crate::uring::Arena,
         slot_bytes: usize,
-        n_slots: usize,
         free: Vec<usize>,
     }
     impl BouncePool {
@@ -778,7 +868,6 @@ fn io_loop(q: &IoQueue, wi: usize, cfg: &IoConfig, t: &IoTuning) {
             Some(Self {
                 arena,
                 slot_bytes: sb,
-                n_slots,
                 free: (0..n_slots).rev().collect(),
             })
         }
@@ -790,7 +879,6 @@ fn io_loop(q: &IoQueue, wi: usize, cfg: &IoConfig, t: &IoTuning) {
     }
     let bounce_slots = if t.workers() > 1 { 4usize } else { 8usize };
     let mut bounce_pool: Option<BouncePool> = None;
-    let mut bounce_wait: VecDeque<Part> = VecDeque::new();
     let mut efault_bounce: Option<crate::uring::Arena> = None;
     loop {
         let want_unreg_gen = q.fixed_buf_gen.load(Acquire);
@@ -805,48 +893,12 @@ fn io_loop(q: &IoQueue, wi: usize, cfg: &IoConfig, t: &IoTuning) {
             }
         }
         let p = me.pushed.load(Acquire);
-        let busy0 = if p != seen
-            || ring.inflight > 0
-            || !batch.is_empty()
-            || !bounce_wait.is_empty()
-            || (backlog && cap_changed)
-        {
-            Some(Instant::now())
-        } else {
-            None
-        };
-        // Promote any waiting async bounce parts into free bounce slots ahead of new reads.
-        while let Some(front) = bounce_wait.front() {
-            let need = front.len as usize;
-            let need_grow = match bounce_pool {
-                Some(ref bp) => need > bp.slot_bytes,
-                None => true,
+        let busy0 =
+            if p != seen || ring.inflight > 0 || !batch.is_empty() || (backlog && cap_changed) {
+                Some(Instant::now())
+            } else {
+                None
             };
-            if need_grow {
-                let all_idle = bounce_pool
-                    .as_ref()
-                    .map(|bp| bp.free.len() == bp.n_slots)
-                    .unwrap_or(true);
-                if !all_idle {
-                    break;
-                }
-                if let Some(bp) = BouncePool::new(need, bounce_slots) {
-                    bounce_pool = Some(bp);
-                } else {
-                    break;
-                }
-            }
-            let Some(ref mut bp) = bounce_pool else {
-                break;
-            };
-            let Some(bslot) = bp.free.pop() else {
-                break;
-            };
-            let mut part = bounce_wait.pop_front().unwrap();
-            part.buf = bp.slot_ptr(bslot);
-            part.bounce_slot = Some(bslot);
-            batch.push_front(part);
-        }
         // take from the shared queues only what fits the ring now: demand, then N-gram, then prefetch (capped);
         // what stays queued stays promotable
         if batch.is_empty() && (p != seen || (backlog && cap_changed)) {
@@ -858,17 +910,24 @@ fn io_loop(q: &IoQueue, wi: usize, cfg: &IoConfig, t: &IoTuning) {
                 seen = p;
                 let mut g = q.q.lock().unwrap();
                 let qs = &mut g[wi];
-                for class in 0..3 {
-                    while room > 0 && !(class == 2 && pf_inflight >= cfg.prefetch_qd) {
-                        let Some(part) = qs[class].pop_front() else {
-                            break;
-                        };
-                        if part.class == ReqClass::Prefetch {
-                            pf_inflight += 1;
-                        }
-                        batch.push_back(part);
-                        room -= 1;
+                while room > 0 {
+                    let bounce_free = bounce_pool.as_ref().is_none_or(|bp| !bp.free.is_empty());
+                    let Some(mut part) =
+                        IoQueue::next_part(qs, pf_inflight < cfg.prefetch_qd, bounce_free)
+                    else {
+                        break;
+                    };
+                    if part.bounce_dst.is_some() {
+                        let bp = bounce_pool.as_mut().expect("queued bounce has a pool");
+                        let slot = bp.free.pop().expect("reserved bounce slot");
+                        part.buf = bp.slot_ptr(slot);
+                        part.bounce_slot = Some(slot);
                     }
+                    if part.class == ReqClass::Prefetch {
+                        pf_inflight += 1;
+                    }
+                    batch.push_back(part);
+                    room -= 1;
                 }
                 backlog = qs.iter().any(|d| !d.is_empty());
             }
@@ -911,9 +970,13 @@ fn io_loop(q: &IoQueue, wi: usize, cfg: &IoConfig, t: &IoTuning) {
             let id = cq.user_data as usize;
             let mut f = flights[id].take().expect("known completion").part;
             free.push(id);
+            let mut result = cq.res;
             if let Some(bslot) = f.bounce_slot.take() {
-                let dst = f.bounce_dst.take().expect("bounce_dst set with bounce_slot");
-                let ok_bounce = cq.res == f.len as i32;
+                let dst = f
+                    .bounce_dst
+                    .take()
+                    .expect("bounce_dst set with bounce_slot");
+                let ok_bounce = u32::try_from(cq.res) == Ok(f.len);
                 if ok_bounce {
                     // SAFETY: `f.buf` is the completed bounce slot and `dst` is the reserved PENDING slot.
                     unsafe { std::ptr::copy_nonoverlapping(f.buf, dst, f.len as usize) };
@@ -922,40 +985,29 @@ fn io_loop(q: &IoQueue, wi: usize, cfg: &IoConfig, t: &IoTuning) {
                     bp.free.push(bslot);
                 }
                 f.buf = dst;
-                if !ok_bounce {
-                    if !f.retried {
-                        c.retried.fetch_add(1, Relaxed);
-                        f.retried = true;
-                        retry_q.push(f);
-                        return;
-                    }
-                    c.failed.fetch_add(1, Relaxed);
-                    let mut e = q.error.lock().unwrap();
-                    if e.is_none() {
-                        *e = Some(format!(
-                            "expert/N-gram bounce read failed twice: res {} (wanted {} bytes) at offset {}",
-                            cq.res, f.len, f.off
-                        ));
-                    }
-                    f.join.failed.store(true, Release);
-                }
-            } else if cq.res != f.len as i32 {
+            } else if u32::try_from(cq.res) != Ok(f.len) {
                 // `O_DIRECT` `get_user_pages` returns `-EFAULT` on `VM_PFNMAP` `dma-buf` mappings
                 // (e.g. FastRPC `rpcmem` system-heap hot-expert slabs). Queue onto the async
                 // `io_uring` bounce pool so multiple dma-buf reads stay in flight at full QD
                 // without blocking the worker in synchronous `pread`.
                 if cq.res == -libc::EFAULT && (f.len as usize) % 4096 == 0 && f.bounce_dst.is_none()
                 {
-                    let can_async = bounce_pool.is_some()
-                        || BouncePool::new(f.len as usize, bounce_slots)
-                            .map(|bp| {
-                                bounce_pool = Some(bp);
-                                true
-                            })
-                            .unwrap_or(false);
-                    if can_async {
+                    let need = f.len as usize;
+                    if bounce_pool
+                        .as_ref()
+                        .is_none_or(|bp| bp.slot_bytes < need && bp.free.len() == bounce_slots)
+                    {
+                        if let Some(bp) = BouncePool::new(need, bounce_slots) {
+                            bounce_pool = Some(bp);
+                        }
+                    }
+                    if bounce_pool.as_ref().is_some_and(|bp| bp.slot_bytes >= need) {
                         f.bounce_dst = Some(f.buf);
-                        bounce_wait.push_back(f);
+                        if f.class == ReqClass::Prefetch {
+                            pf_inflight -= 1;
+                        }
+                        q.q.lock().unwrap()[wi][f.class as usize].push_front(f);
+                        backlog = true;
                         return;
                     }
                 }
@@ -972,7 +1024,7 @@ fn io_loop(q: &IoQueue, wi: usize, cfg: &IoConfig, t: &IoTuning) {
                             efault_bounce = Some(a);
                         }
                     }
-                    if let Some(ref b) = efault_bounce {
+                    if let Some(b) = efault_bounce.as_ref().filter(|b| b.len >= need) {
                         let mut done = 0usize;
                         let mut ok = true;
                         while done < need {
@@ -1004,58 +1056,15 @@ fn io_loop(q: &IoQueue, wi: usize, cfg: &IoConfig, t: &IoTuning) {
                         }
                     }
                 }
-                if !bounced_ok {
-                    if !f.retried {
-                        // retry once, ahead of everything else this worker holds
-                        c.retried.fetch_add(1, Relaxed);
-                        f.retried = true;
-                        retry_q.push(f);
-                        return;
-                    }
-                    c.failed.fetch_add(1, Relaxed);
-                    let mut e = q.error.lock().unwrap();
-                    if e.is_none() {
-                        *e = Some(format!(
-                            "expert/N-gram read failed twice: res {} (wanted {} bytes) at offset {}",
-                            cq.res, f.len, f.off
-                        ));
-                    }
-                    f.join.failed.store(true, Release);
+                if bounced_ok {
+                    result = f.len as i32;
                 }
             }
             if f.class == ReqClass::Prefetch {
                 pf_inflight -= 1;
             }
-            let j = &f.join;
-            if j.left.fetch_sub(1, AcqRel) == 1 {
-                // last part of the request
-                if j.failed.load(Acquire) {
-                    // SAFETY: as below.
-                    unsafe { (*j.state).store(FAILED, Release) };
-                    return;
-                }
-                let k = j.class as usize;
-                let ns = j.t0.elapsed().as_nanos() as u64;
-                if j.push_ns != 0 && q.trace_on.load(Relaxed) {
-                    let done = now_ns();
-                    q.stamps.lock().unwrap().push(ReadStamp {
-                        class: j.class as u8,
-                        push_ns: j.push_ns,
-                        submit_ns: j.submit_ns.load(Acquire).max(j.push_ns),
-                        done_ns: done,
-                    });
-                }
-                c.completed[k].fetch_add(1, Relaxed);
-                c.bytes[k].fetch_add(j.len as u64, Relaxed);
-                c.lat_ns[k].fetch_add(ns, Relaxed);
-                c.lat_max_ns[k].fetch_max(ns, Relaxed);
-                // SAFETY: the state word lives in the cache / page table, which outlives the IO threads.
-                unsafe { (*j.state).store(READY, Release) };
-            }
+            backlog |= q.complete_part(wi, f, result);
         });
-        for f in retry_q.drain(..) {
-            batch.push_front(f);
-        }
         if n > 0 {
             cap_changed = true;
         }
@@ -1067,7 +1076,6 @@ fn io_loop(q: &IoQueue, wi: usize, cfg: &IoConfig, t: &IoTuning) {
         }
         let idle_now = ring.inflight == 0
             && batch.is_empty()
-            && bounce_wait.is_empty()
             && !backlog
             && q.fixed_buf_gen.load(Acquire) == unreg_gen
             && me.pushed.load(SeqCst) == seen;

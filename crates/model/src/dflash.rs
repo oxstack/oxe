@@ -24,7 +24,7 @@
 //!    - ALL 5 dense draft layers + `output_norm` + 2-slice `Q4_K_8x8` `lm_head` + parallel Top-64
 //!      candidate extraction + NEON `vbfdotq_f32` Markov rerank execute inside **ONE persistent
 //!      `pool.run_job`** synchronized with `ctx.barrier()`.
-//!    - All scratch buffers are preallocated once to `m_pad = 8` (ZERO per-step heap allocations,
+//!    - Projection and FFN scratch is leased at the high-water size (no steady-state allocations,
 //!      ZERO `pad_out` copies), with fused QKV and Gate+Up activation quantization and L1-hot
 //!      fused SwiGLU + residual adds.
 //!
@@ -1974,8 +1974,115 @@ struct AttnThreadScratch {
     blk_probs: Vec<f32>,
 }
 
+/// One idle allocation per engine. Move ownership out under a short lock so
+/// parallel callers get independent storage and no worker runs under the lock.
+#[derive(Clone, Default)]
+pub(crate) struct SpecScratchPool(std::sync::Arc<std::sync::Mutex<Vec<f32>>>);
+
+pub(crate) struct SpecScratchLease {
+    pool: SpecScratchPool,
+    pub(crate) data: Vec<f32>,
+}
+
+impl SpecScratchPool {
+    pub(crate) fn lease(&self, n: usize) -> SpecScratchLease {
+        let mut data = std::mem::take(&mut *self.0.lock().unwrap());
+        if data.len() < n {
+            // No contents survive a handoff. Avoid doubling a large prefill allocation.
+            drop(data);
+            data = vec![0.0; n];
+        }
+        SpecScratchLease {
+            pool: self.clone(),
+            data,
+        }
+    }
+}
+
+impl Drop for SpecScratchLease {
+    fn drop(&mut self) {
+        let mut idle = self.pool.0.lock().unwrap();
+        if self.data.len() > idle.len() {
+            std::mem::swap(&mut *idle, &mut self.data);
+        }
+    }
+}
+
+// Injection can be fused into the forward job. Its rows must be disjoint
+// from FFN activations until the entire team has joined. Logits, u_norm,
+// pending taps, KV and sampled probabilities never enter this layout.
+struct DraftLayout {
+    sizes: [usize; 10],
+    len: usize,
+}
+
+struct DraftTemps<'a> {
+    inj_in: &'a mut [f32],
+    inj_fc: &'a mut [f32],
+    inj_g: &'a mut [f32],
+    inj_k: &'a mut [f32],
+    inj_v: &'a mut [f32],
+    inj_rope: &'a mut [f32],
+    proj_out: &'a mut [f32],
+    gate: &'a mut [f32],
+    up: &'a mut [f32],
+    swiglu: &'a mut [f32],
+}
+
+impl DraftLayout {
+    fn new(
+        chunk: usize,
+        rows: usize,
+        fc: usize,
+        de: usize,
+        kv: usize,
+        hd: usize,
+        ff: usize,
+    ) -> Self {
+        let sizes = [
+            (chunk, fc),
+            (chunk, de),
+            (chunk, de),
+            (chunk, kv),
+            (chunk, kv),
+            (chunk, hd),
+            (rows, de),
+            (rows, ff),
+            (rows, ff),
+            (rows, ff),
+        ]
+        .map(|(m, k)| m.checked_mul(k).expect("draft scratch dimension overflow"));
+        let len = sizes
+            .iter()
+            .copied()
+            .try_fold(0usize, usize::checked_add)
+            .expect("draft scratch size overflow");
+        Self { sizes, len }
+    }
+
+    fn split<'a>(&self, lease: &'a mut SpecScratchLease) -> DraftTemps<'a> {
+        let mut rest = &mut lease.data[..self.len];
+        let [inj_in, inj_fc, inj_g, inj_k, inj_v, inj_rope, proj_out, gate, up, swiglu] =
+            self.sizes.map(|n| rest.split_off_mut(..n).unwrap());
+        DraftTemps {
+            inj_in,
+            inj_fc,
+            inj_g,
+            inj_k,
+            inj_v,
+            inj_rope,
+            proj_out,
+            gate,
+            up,
+            swiglu,
+        }
+    }
+}
+
 /// Reusable `m_pad = 8` scratch buffers for `DsparkModel` — ZERO per-step heap allocations.
 struct DraftScratch {
+    workspace: SpecScratchPool,
+    layout: DraftLayout,
     max_m_pad: usize,
     // Block forward buffers sized to `max_m_pad` (padded rows zeroed once; ZERO pad_out copies!)
     h: Vec<f32>,
@@ -1984,10 +2091,6 @@ struct DraftScratch {
     k_blk: Vec<f32>,
     v_blk: Vec<f32>,
     attn_out: Vec<f32>,
-    proj_out: Vec<f32>,
-    gate: Vec<f32>,
-    up: Vec<f32>,
-    swiglu: Vec<f32>,
     u_norm: Vec<f32>,
     logits: Vec<f32>,
     rope_cache: Vec<f32>,
@@ -1995,12 +2098,6 @@ struct DraftScratch {
     act4: Vec<u8>,
     act1: Vec<u8>,
     // Injection buffers (preallocated for chunk_max = 64 so both lazy <=8 and prefill are zero-alloc)
-    inj_in: Vec<f32>,
-    inj_fc: Vec<f32>,
-    inj_g: Vec<f32>,
-    inj_k: Vec<f32>,
-    inj_v: Vec<f32>,
-    inj_rope: Vec<f32>,
     inj_tmp16: Vec<u16>,
     // Per-thread attention scratch (resized lazily to `nth`, never shrunk)
     attn: Vec<AttnThreadScratch>,
@@ -2027,6 +2124,8 @@ impl DraftScratch {
         let act4_m = Self::INJ_CHUNK_MAX.max(max_m_pad);
 
         Self {
+            workspace: SpecScratchPool::default(),
+            layout: DraftLayout::new(Self::INJ_CHUNK_MAX, max_m_pad, fc_k, de, kv_dim, hd, ff),
             max_m_pad,
             h: vec![0.0; max_m_pad * de],
             norm: vec![0.0; max_m_pad * de],
@@ -2034,21 +2133,11 @@ impl DraftScratch {
             k_blk: vec![0.0; max_m_pad * kv_dim],
             v_blk: vec![0.0; max_m_pad * kv_dim],
             attn_out: vec![0.0; max_m_pad * q_dim],
-            proj_out: vec![0.0; max_m_pad * de],
-            gate: vec![0.0; max_m_pad * ff],
-            up: vec![0.0; max_m_pad * ff],
-            swiglu: vec![0.0; max_m_pad * ff],
             u_norm: vec![0.0; max_m_pad * de],
             logits: vec![0.0; max_m_pad * vocab_cap],
             rope_cache: vec![0.0; max_m_pad * hd],
             act4: vec![0u8; act4_m * max_act_rb],
             act1: vec![0u8; MAX_LANES * max_act_rb],
-            inj_in: vec![0.0; Self::INJ_CHUNK_MAX * fc_k],
-            inj_fc: vec![0.0; Self::INJ_CHUNK_MAX * de],
-            inj_g: vec![0.0; Self::INJ_CHUNK_MAX * de],
-            inj_k: vec![0.0; Self::INJ_CHUNK_MAX * kv_dim],
-            inj_v: vec![0.0; Self::INJ_CHUNK_MAX * kv_dim],
-            inj_rope: vec![0.0; Self::INJ_CHUNK_MAX * hd],
             inj_tmp16: vec![0u16; Self::INJ_CHUNK_MAX * cfg.n_head_kv * hd],
             attn: Vec::new(),
             top64_partials: Vec::new(),
@@ -2964,6 +3053,8 @@ impl DsparkModel {
             self.kv.n_ctx
         );
 
+        let mut lease = self.scratch.workspace.lease(self.scratch.layout.len);
+        let tmp = self.scratch.layout.split(&mut lease);
         let chunk_max = DraftScratch::INJ_CHUNK_MAX;
         let nth = pool.nthreads();
         let mut off = 0usize;
@@ -2972,10 +3063,10 @@ impl DsparkModel {
             let x_in = &tapped_x2[off * in_dim..(off + n) * in_dim];
             let (m4, rem) = split_m_pad(n);
             let m_pad = if m4 > 0 { m4 } else { n };
-            self.scratch.inj_in[..n * in_dim].copy_from_slice(x_in);
+            tmp.inj_in[..n * in_dim].copy_from_slice(x_in);
             if n < m_pad {
-                self.scratch.inj_in[n * in_dim..m_pad * in_dim].fill(0.0);
-                self.scratch.inj_g[n * de..m_pad * de].fill(0.0);
+                tmp.inj_in[n * in_dim..m_pad * in_dim].fill(0.0);
+                tmp.inj_g[n * de..m_pad * de].fill(0.0);
             }
 
             let cfg = &self.cfg;
@@ -2987,15 +3078,6 @@ impl DsparkModel {
             let kv_n_ctx = self.kv.n_ctx;
             let kv_v_stride = self.kv.v_stride;
 
-            let inj_in_ptr = self.scratch.inj_in.as_ptr() as usize;
-            let inj_fc_ptr = self.scratch.inj_fc.as_mut_ptr() as usize;
-            let inj_g_ptr = self.scratch.inj_g.as_mut_ptr() as usize;
-            let inj_k_ptr = self.scratch.inj_k.as_mut_ptr() as usize;
-            let inj_v_ptr = self.scratch.inj_v.as_mut_ptr() as usize;
-            let inj_rope_ptr = self.scratch.inj_rope.as_mut_ptr() as usize;
-            let inj_tmp16_ptr = self.scratch.inj_tmp16.as_mut_ptr() as usize;
-            let act4_ptr = self.scratch.act4.as_mut_ptr() as usize;
-            let act1_ptr = self.scratch.act1.as_mut_ptr() as usize;
             let chunk_start_pos = start_pos + off;
 
             #[cfg(feature = "npu-prefill")]
@@ -3006,18 +3088,14 @@ impl DsparkModel {
                 let n_layer = cfg.n_layer;
                 let mut all_kv_buf = vec![0.0f32; n * n_layer * 2 * kv_dim];
                 let ok = npu
-                    .run_fc(
-                        &self.scratch.inj_in[..n * in_dim],
-                        n,
-                        &mut self.scratch.inj_fc[..n * de],
-                    )
+                    .run_fc(&tmp.inj_in[..n * in_dim], n, &mut tmp.inj_fc[..n * de])
                     .is_ok();
                 if ok {
                     for t in 0..n {
                         rms_norm_mul_slice(
-                            &self.scratch.inj_fc[t * de..(t + 1) * de],
+                            &tmp.inj_fc[t * de..(t + 1) * de],
                             enc_norm,
-                            &mut self.scratch.inj_g[t * de..(t + 1) * de],
+                            &mut tmp.inj_g[t * de..(t + 1) * de],
                             cfg.rms_eps,
                         );
                         rope_neox_cache_init(
@@ -3025,11 +3103,11 @@ impl DsparkModel {
                             cfg.head_dim,
                             cfg.rope_freq_base,
                             cfg.n_ctx_train,
-                            &mut self.scratch.inj_rope[t * cfg.head_dim..(t + 1) * cfg.head_dim],
+                            &mut tmp.inj_rope[t * cfg.head_dim..(t + 1) * cfg.head_dim],
                         );
                     }
                     if npu
-                        .run_all_kv(&self.scratch.inj_g[..n * de], n, &mut all_kv_buf)
+                        .run_all_kv(&tmp.inj_g[..n * de], n, &mut all_kv_buf)
                         .is_ok()
                     {
                         let hd = cfg.head_dim;
@@ -3037,6 +3115,7 @@ impl DsparkModel {
                         let eps = cfg.rms_eps;
                         let row_stride = n_layer * 2 * kv_dim;
                         let all_kv_ptr = all_kv_buf.as_mut_ptr() as usize;
+                        let inj_rope_ptr = tmp.inj_rope.as_ptr() as usize;
                         let total_items = n_layer * n * n_head_kv;
                         pool.run_job(&|ctx: &mut Ctx| {
                             let tid = ctx.tid;
@@ -3094,6 +3173,15 @@ impl DsparkModel {
             let npu_inj_done = false;
 
             if !npu_inj_done {
+                let inj_in_ptr = tmp.inj_in.as_ptr() as usize;
+                let inj_fc_ptr = tmp.inj_fc.as_mut_ptr() as usize;
+                let inj_g_ptr = tmp.inj_g.as_mut_ptr() as usize;
+                let inj_k_ptr = tmp.inj_k.as_mut_ptr() as usize;
+                let inj_v_ptr = tmp.inj_v.as_mut_ptr() as usize;
+                let inj_rope_ptr = tmp.inj_rope.as_mut_ptr() as usize;
+                let inj_tmp16_ptr = self.scratch.inj_tmp16.as_mut_ptr() as usize;
+                let act4_ptr = self.scratch.act4.as_mut_ptr() as usize;
+                let act1_ptr = self.scratch.act1.as_mut_ptr() as usize;
                 pool.run_job(&|ctx: &mut Ctx| {
                     // SAFETY: all pointers are live for the duration of `run_job`, and every phase
                     // writes strictly disjoint slices separated by `ctx.barrier()`.
@@ -3312,6 +3400,8 @@ impl DsparkModel {
             self.flush_pending(pool);
         }
 
+        let mut lease = self.scratch.workspace.lease(self.scratch.layout.len);
+        let tmp = self.scratch.layout.split(&mut lease);
         let n_pend = self.pending_count;
         let pend_start_pos = self.kv.len;
         let kv_end_after_pend = pend_start_pos + n_pend;
@@ -3319,11 +3409,10 @@ impl DsparkModel {
         let (pend_m4, pend_rem) = if n_pend > 0 {
             let (m4, rem) = split_m_pad(n_pend);
             let m_pad = if m4 > 0 { m4 } else { n_pend };
-            self.scratch.inj_in[..n_pend * fc_k]
-                .copy_from_slice(&self.pending_taps[..n_pend * fc_k]);
+            tmp.inj_in[..n_pend * fc_k].copy_from_slice(&self.pending_taps[..n_pend * fc_k]);
             if n_pend < m_pad {
-                self.scratch.inj_in[n_pend * fc_k..m_pad * fc_k].fill(0.0);
-                self.scratch.inj_g[n_pend * self.cfg.n_embd..m_pad * self.cfg.n_embd].fill(0.0);
+                tmp.inj_in[n_pend * fc_k..m_pad * fc_k].fill(0.0);
+                tmp.inj_g[n_pend * self.cfg.n_embd..m_pad * self.cfg.n_embd].fill(0.0);
             }
             (m4, rem)
         } else {
@@ -3421,22 +3510,22 @@ impl DsparkModel {
             let k_blk_ptr = self.scratch.k_blk.as_mut_ptr() as usize;
             let v_blk_ptr = self.scratch.v_blk.as_mut_ptr() as usize;
             let attn_out_ptr = self.scratch.attn_out.as_mut_ptr() as usize;
-            let proj_out_ptr = self.scratch.proj_out.as_mut_ptr() as usize;
-            let gate_ptr = self.scratch.gate.as_mut_ptr() as usize;
-            let up_ptr = self.scratch.up.as_mut_ptr() as usize;
-            let swiglu_ptr = self.scratch.swiglu.as_mut_ptr() as usize;
+            let proj_out_ptr = tmp.proj_out.as_mut_ptr() as usize;
+            let gate_ptr = tmp.gate.as_mut_ptr() as usize;
+            let up_ptr = tmp.up.as_mut_ptr() as usize;
+            let swiglu_ptr = tmp.swiglu.as_mut_ptr() as usize;
             let u_norm_ptr = self.scratch.u_norm.as_mut_ptr() as usize;
             let logits_ptr = self.scratch.logits.as_mut_ptr() as usize;
             let rope_ptr = self.scratch.rope_cache.as_mut_ptr() as usize;
             let act4_ptr = self.scratch.act4.as_mut_ptr() as usize;
             let act1_ptr = self.scratch.act1.as_mut_ptr() as usize;
 
-            let inj_in_ptr = self.scratch.inj_in.as_ptr() as usize;
-            let inj_fc_ptr = self.scratch.inj_fc.as_mut_ptr() as usize;
-            let inj_g_ptr = self.scratch.inj_g.as_mut_ptr() as usize;
-            let inj_k_ptr = self.scratch.inj_k.as_mut_ptr() as usize;
-            let inj_v_ptr = self.scratch.inj_v.as_mut_ptr() as usize;
-            let inj_rope_ptr = self.scratch.inj_rope.as_mut_ptr() as usize;
+            let inj_in_ptr = tmp.inj_in.as_ptr() as usize;
+            let inj_fc_ptr = tmp.inj_fc.as_mut_ptr() as usize;
+            let inj_g_ptr = tmp.inj_g.as_mut_ptr() as usize;
+            let inj_k_ptr = tmp.inj_k.as_mut_ptr() as usize;
+            let inj_v_ptr = tmp.inj_v.as_mut_ptr() as usize;
+            let inj_rope_ptr = tmp.inj_rope.as_mut_ptr() as usize;
             let inj_tmp16_ptr = self.scratch.inj_tmp16.as_mut_ptr() as usize;
 
             let attn_scratch_ptr = self.scratch.attn.as_mut_ptr() as usize;
@@ -10192,7 +10281,7 @@ pub mod horizon;
 mod sampled_tree;
 
 impl DsparkDriver {
-    pub fn new(eng: &mut Engine, model: DsparkModel, depth: usize) -> Result<Self, String> {
+    pub fn new(eng: &mut Engine, mut model: DsparkModel, depth: usize) -> Result<Self, String> {
         let max_d = model.cfg.max_draft_tokens();
         let depth = if depth == 0 { max_d } else { depth.min(max_d) };
         if depth + 1 > eng.verify_lanes() {
@@ -10202,6 +10291,7 @@ impl DsparkDriver {
                 eng.verify_lanes()
             ));
         }
+        model.scratch.workspace = eng.spec_scratch.clone();
         eng.set_hidden_tap(&model.cfg.tap_layers);
         let tap_dim = model.cfg.tap_layers.len() * model.cfg.n_embd;
         let use_optimal_stop = optimal_stop_from_env();
@@ -14887,6 +14977,8 @@ struct DFlash2Layer {
 }
 
 struct DFlash2Scratch {
+    workspace: SpecScratchPool,
+    layout: DraftLayout,
     h: Vec<f32>,
     norm: Vec<f32>,
     conv_d: Vec<f32>,  // [max_m_pad * 4 * n_groups]
@@ -14895,10 +14987,6 @@ struct DFlash2Scratch {
     k_blk: Vec<f32>,
     v_blk: Vec<f32>,
     attn_out: Vec<f32>,
-    proj_out: Vec<f32>,
-    gate: Vec<f32>,
-    up: Vec<f32>,
-    swiglu: Vec<f32>,
     u_norm: Vec<f32>,     // [DFLASH2_MAX_DRAFT * de]
     sel_g: Vec<f32>,      // [DFLASH2_MAX_DRAFT * rank]
     logits: Vec<f32>,     // [DFLASH2_MAX_DRAFT * max_vocab_rows]
@@ -14906,12 +14994,6 @@ struct DFlash2Scratch {
     act4: Vec<u8>,
     act1: Vec<u8>,
     // Injection chunk buffers
-    inj_in: Vec<f32>,
-    inj_fc: Vec<f32>,
-    inj_g: Vec<f32>,
-    inj_k: Vec<f32>,
-    inj_v: Vec<f32>,
-    inj_rope: Vec<f32>,
     inj_tmp16: Vec<u16>,
     // Attention + Top-K per-thread scratch
     attn: Vec<AttnThreadScratch>,
@@ -14937,6 +15019,8 @@ impl DFlash2Scratch {
         let act4_cap = Self::INJ_CHUNK_MAX * max_act_rb;
         let act1_cap = DFLASH2_MAX_BLOCK * max_act_rb;
         Self {
+            workspace: SpecScratchPool::default(),
+            layout: DraftLayout::new(Self::INJ_CHUNK_MAX, max_m_pad, fc_k, de, kv_dim, hd, ff),
             h: vec![0.0; max_m_pad * de],
             norm: vec![0.0; max_m_pad * de],
             conv_d: vec![0.0; max_m_pad * 4 * n_groups],
@@ -14945,22 +15029,12 @@ impl DFlash2Scratch {
             k_blk: vec![0.0; max_m_pad * kv_dim],
             v_blk: vec![0.0; max_m_pad * kv_dim],
             attn_out: vec![0.0; max_m_pad * q_dim],
-            proj_out: vec![0.0; max_m_pad * de],
-            gate: vec![0.0; max_m_pad * ff],
-            up: vec![0.0; max_m_pad * ff],
-            swiglu: vec![0.0; max_m_pad * ff],
             u_norm: vec![0.0; DFLASH2_MAX_DRAFT * de],
             sel_g: vec![0.0; DFLASH2_MAX_DRAFT * cfg.selector_rank],
             logits: vec![0.0; DFLASH2_MAX_DRAFT * max_vocab_rows],
             rope_cache: vec![0.0; max_m_pad * hd],
             act4: vec![0u8; act4_cap],
             act1: vec![0u8; act1_cap],
-            inj_in: vec![0.0; Self::INJ_CHUNK_MAX * fc_k],
-            inj_fc: vec![0.0; Self::INJ_CHUNK_MAX * de],
-            inj_g: vec![0.0; Self::INJ_CHUNK_MAX * de],
-            inj_k: vec![0.0; Self::INJ_CHUNK_MAX * kv_dim],
-            inj_v: vec![0.0; Self::INJ_CHUNK_MAX * kv_dim],
-            inj_rope: vec![0.0; Self::INJ_CHUNK_MAX * hd],
             inj_tmp16: vec![0u16; Self::INJ_CHUNK_MAX * cfg.n_head_kv * hd],
             attn: Vec::new(),
             topk_partials: Vec::new(),
@@ -15988,6 +16062,8 @@ impl DFlash2Model {
         }
 
         let de = self.cfg.n_embd;
+        let mut lease = self.scratch.workspace.lease(self.scratch.layout.len);
+        let tmp = self.scratch.layout.split(&mut lease);
         let chunk_max = DFlash2Scratch::INJ_CHUNK_MAX;
         let nth = pool.nthreads();
         let mut off = 0usize;
@@ -15996,10 +16072,10 @@ impl DFlash2Model {
             let x_in = &eff_taps[off * in_dim..(off + n) * in_dim];
             let (m4, rem) = split_m_pad(n);
             let m_pad = if m4 > 0 { m4 } else { n };
-            self.scratch.inj_in[..n * in_dim].copy_from_slice(x_in);
+            tmp.inj_in[..n * in_dim].copy_from_slice(x_in);
             if n < m_pad {
-                self.scratch.inj_in[n * in_dim..m_pad * in_dim].fill(0.0);
-                self.scratch.inj_g[n * de..m_pad * de].fill(0.0);
+                tmp.inj_in[n * in_dim..m_pad * in_dim].fill(0.0);
+                tmp.inj_g[n * de..m_pad * de].fill(0.0);
             }
 
             let cfg = &self.cfg;
@@ -16010,15 +16086,6 @@ impl DFlash2Model {
             let kv_vt_ptr = self.kv.vt.as_u16_mut_ptr() as usize;
             let kv_cap = self.kv.cap;
             let kv_v_stride = self.kv.v_stride;
-            let inj_in_ptr = self.scratch.inj_in.as_ptr() as usize;
-            let inj_fc_ptr = self.scratch.inj_fc.as_mut_ptr() as usize;
-            let inj_g_ptr = self.scratch.inj_g.as_mut_ptr() as usize;
-            let inj_k_ptr = self.scratch.inj_k.as_mut_ptr() as usize;
-            let inj_v_ptr = self.scratch.inj_v.as_mut_ptr() as usize;
-            let inj_rope_ptr = self.scratch.inj_rope.as_mut_ptr() as usize;
-            let inj_tmp16_ptr = self.scratch.inj_tmp16.as_mut_ptr() as usize;
-            let act4_ptr = self.scratch.act4.as_mut_ptr() as usize;
-            let act1_ptr = self.scratch.act1.as_mut_ptr() as usize;
             let chunk_start = eff_start + off;
 
             #[cfg(feature = "npu-prefill")]
@@ -16029,18 +16096,14 @@ impl DFlash2Model {
                 let n_layer = cfg.n_layer;
                 let mut all_kv_buf = vec![0.0f32; n * n_layer * 2 * kv_dim];
                 let ok = npu
-                    .run_fc(
-                        &self.scratch.inj_in[..n * in_dim],
-                        n,
-                        &mut self.scratch.inj_fc[..n * de],
-                    )
+                    .run_fc(&tmp.inj_in[..n * in_dim], n, &mut tmp.inj_fc[..n * de])
                     .is_ok();
                 if ok {
                     for t in 0..n {
                         rms_norm_mul_slice(
-                            &self.scratch.inj_fc[t * de..(t + 1) * de],
+                            &tmp.inj_fc[t * de..(t + 1) * de],
                             enc_norm,
-                            &mut self.scratch.inj_g[t * de..(t + 1) * de],
+                            &mut tmp.inj_g[t * de..(t + 1) * de],
                             cfg.rms_eps,
                         );
                         rope_neox_cache_init(
@@ -16048,11 +16111,11 @@ impl DFlash2Model {
                             cfg.head_dim,
                             cfg.rope_freq_base,
                             cfg.n_ctx_train,
-                            &mut self.scratch.inj_rope[t * cfg.head_dim..(t + 1) * cfg.head_dim],
+                            &mut tmp.inj_rope[t * cfg.head_dim..(t + 1) * cfg.head_dim],
                         );
                     }
                     if npu
-                        .run_all_kv(&self.scratch.inj_g[..n * de], n, &mut all_kv_buf)
+                        .run_all_kv(&tmp.inj_g[..n * de], n, &mut all_kv_buf)
                         .is_ok()
                     {
                         let hd = cfg.head_dim;
@@ -16061,6 +16124,7 @@ impl DFlash2Model {
                         let rope_neox = cfg.rope_neox;
                         let row_stride = n_layer * 2 * kv_dim;
                         let all_kv_ptr = all_kv_buf.as_mut_ptr() as usize;
+                        let inj_rope_ptr = tmp.inj_rope.as_ptr() as usize;
                         let total_items = n_layer * n * n_head_kv;
                         pool.run_job(&|ctx: &mut Ctx| {
                             let tid = ctx.tid;
@@ -16119,6 +16183,15 @@ impl DFlash2Model {
             let npu_inj_done = false;
 
             if !npu_inj_done {
+                let inj_in_ptr = tmp.inj_in.as_ptr() as usize;
+                let inj_fc_ptr = tmp.inj_fc.as_mut_ptr() as usize;
+                let inj_g_ptr = tmp.inj_g.as_mut_ptr() as usize;
+                let inj_k_ptr = tmp.inj_k.as_mut_ptr() as usize;
+                let inj_v_ptr = tmp.inj_v.as_mut_ptr() as usize;
+                let inj_rope_ptr = tmp.inj_rope.as_mut_ptr() as usize;
+                let inj_tmp16_ptr = self.scratch.inj_tmp16.as_mut_ptr() as usize;
+                let act4_ptr = self.scratch.act4.as_mut_ptr() as usize;
+                let act1_ptr = self.scratch.act1.as_mut_ptr() as usize;
                 pool.run_job(&|ctx: &mut Ctx| {
                     // SAFETY: all pointers remain live for `run_job`; phases write disjoint slices.
                     unsafe {
@@ -16432,17 +16505,18 @@ impl DFlash2Model {
         if self.pending_count > DFLASH2_MAX_BLOCK {
             self.flush_pending(pool);
         }
+        let mut lease = self.scratch.workspace.lease(self.scratch.layout.len);
+        let tmp = self.scratch.layout.split(&mut lease);
         let n_pend = self.pending_count;
         let pend_start_pos = self.pending_start_pos;
         let fc_k = self.fc.k();
         let (pend_m4, pend_rem) = if n_pend > 0 {
             let (m4, rem) = split_m_pad(n_pend);
             let m_pad = if m4 > 0 { m4 } else { n_pend };
-            self.scratch.inj_in[..n_pend * fc_k]
-                .copy_from_slice(&self.pending_taps[..n_pend * fc_k]);
+            tmp.inj_in[..n_pend * fc_k].copy_from_slice(&self.pending_taps[..n_pend * fc_k]);
             if n_pend < m_pad {
-                self.scratch.inj_in[n_pend * fc_k..m_pad * fc_k].fill(0.0);
-                self.scratch.inj_g[n_pend * self.cfg.n_embd..m_pad * self.cfg.n_embd].fill(0.0);
+                tmp.inj_in[n_pend * fc_k..m_pad * fc_k].fill(0.0);
+                tmp.inj_g[n_pend * self.cfg.n_embd..m_pad * self.cfg.n_embd].fill(0.0);
             }
             (m4, rem)
         } else {
@@ -16457,6 +16531,11 @@ impl DFlash2Model {
         let ff = self.cfg.n_ff;
         let hd = self.cfg.head_dim;
         let eps = self.cfg.rms_eps;
+        // The last GEMM tile may read padded SwiGLU rows left dirty by
+        // target prefill or a wider draft. Only active rows are produced.
+        if m4 > n_blk {
+            tmp.swiglu[n_blk * ff..m4 * ff].fill(0.0);
+        }
         let rank = self.cfg.selector_rank;
         let top_k = self.cfg.selector_top_k;
         let n_groups = self.cfg.n_conv_groups();
@@ -16564,10 +16643,10 @@ impl DFlash2Model {
             let k_blk_ptr = self.scratch.k_blk.as_mut_ptr() as usize;
             let v_blk_ptr = self.scratch.v_blk.as_mut_ptr() as usize;
             let attn_out_ptr = self.scratch.attn_out.as_mut_ptr() as usize;
-            let proj_out_ptr = self.scratch.proj_out.as_mut_ptr() as usize;
-            let gate_ptr = self.scratch.gate.as_mut_ptr() as usize;
-            let up_ptr = self.scratch.up.as_mut_ptr() as usize;
-            let swiglu_ptr = self.scratch.swiglu.as_mut_ptr() as usize;
+            let proj_out_ptr = tmp.proj_out.as_mut_ptr() as usize;
+            let gate_ptr = tmp.gate.as_mut_ptr() as usize;
+            let up_ptr = tmp.up.as_mut_ptr() as usize;
+            let swiglu_ptr = tmp.swiglu.as_mut_ptr() as usize;
             let u_norm_ptr = self.scratch.u_norm.as_mut_ptr() as usize;
             let sel_g_ptr = self.scratch.sel_g.as_mut_ptr() as usize;
             let logits_ptr = self.scratch.logits.as_mut_ptr() as usize;
@@ -16575,12 +16654,12 @@ impl DFlash2Model {
             let act4_ptr = self.scratch.act4.as_mut_ptr() as usize;
             let act1_ptr = self.scratch.act1.as_mut_ptr() as usize;
 
-            let inj_in_ptr = self.scratch.inj_in.as_ptr() as usize;
-            let inj_fc_ptr = self.scratch.inj_fc.as_mut_ptr() as usize;
-            let inj_g_ptr = self.scratch.inj_g.as_mut_ptr() as usize;
-            let inj_k_ptr = self.scratch.inj_k.as_mut_ptr() as usize;
-            let inj_v_ptr = self.scratch.inj_v.as_mut_ptr() as usize;
-            let inj_rope_ptr = self.scratch.inj_rope.as_mut_ptr() as usize;
+            let inj_in_ptr = tmp.inj_in.as_ptr() as usize;
+            let inj_fc_ptr = tmp.inj_fc.as_mut_ptr() as usize;
+            let inj_g_ptr = tmp.inj_g.as_mut_ptr() as usize;
+            let inj_k_ptr = tmp.inj_k.as_mut_ptr() as usize;
+            let inj_v_ptr = tmp.inj_v.as_mut_ptr() as usize;
+            let inj_rope_ptr = tmp.inj_rope.as_mut_ptr() as usize;
             let inj_tmp16_ptr = self.scratch.inj_tmp16.as_mut_ptr() as usize;
 
             let attn_scratch_ptr = self.scratch.attn.as_mut_ptr() as usize;
@@ -19067,7 +19146,7 @@ pub struct DFlash2Driver {
 }
 
 impl DFlash2Driver {
-    pub fn new(eng: &mut Engine, model: DFlash2Model, depth: usize) -> Result<Self, String> {
+    pub fn new(eng: &mut Engine, mut model: DFlash2Model, depth: usize) -> Result<Self, String> {
         let max_d = model.cfg.max_draft_tokens();
         let depth = if depth == 0 { max_d } else { depth.min(max_d) };
         if depth + 1 > eng.verify_lanes() {
@@ -19077,6 +19156,7 @@ impl DFlash2Driver {
                 eng.verify_lanes()
             ));
         }
+        model.scratch.workspace = eng.spec_scratch.clone();
         eng.set_hidden_tap(&model.cfg.tap_layers);
         let tap_dim = model.cfg.tap_layers.len() * model.cfg.n_embd;
         let de = model.cfg.n_embd;
@@ -20907,6 +20987,64 @@ impl DFlash2Driver {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn spec_scratch_exclusive_and_returned_on_unwind() {
+        let pool = SpecScratchPool::default();
+        let mut outer = pool.lease(32);
+        outer.data.fill(4.0);
+        let addr = outer.data.as_ptr();
+        let result = std::panic::catch_unwind(|| {
+            let mut inner = pool.lease(64);
+            assert_ne!(addr, inner.data.as_ptr());
+            inner.data.fill(9.0);
+            panic!("simulated early exit");
+        });
+        assert!(result.is_err());
+        assert_eq!(outer.data, [4.0; 32]);
+        drop(outer);
+        assert_eq!(pool.lease(16).data, [9.0; 64]);
+    }
+
+    #[test]
+    fn spec_scratch_dspark_dflash2_reuse_is_bit_exact() {
+        let pool = SpecScratchPool::default();
+        let ds = DraftLayout::new(DraftScratch::INJ_CHUNK_MAX, 8, 128, 64, 32, 16, 128);
+        let df = DraftLayout::new(
+            DFlash2Scratch::INJ_CHUNK_MAX,
+            DFLASH2_MAX_BLOCK,
+            256,
+            64,
+            32,
+            16,
+            128,
+        );
+        let mut target = pool.lease(ds.len.max(df.len));
+        let addr = target.data.as_ptr();
+        target.data.fill(f32::NAN);
+        drop(target);
+        for layout in [&ds, &df, &ds] {
+            let mut lease = pool.lease(layout.len);
+            assert_eq!(addr, lease.data.as_ptr());
+            let tmp = layout.split(&mut lease);
+            let input: Vec<_> = (0..64).map(|i| (i as f32 - 31.0) / 32.0).collect();
+            let mut norm = [0.0; 64];
+            let mut reference = [0.0; 64];
+            rms_norm_mul_slice(&input, &[1.0; 64], &mut norm, 1e-5);
+            swiglu_slice(&norm, &input, &mut reference);
+            tmp.inj_fc[..64].copy_from_slice(&input);
+            rms_norm_mul_slice(&tmp.inj_fc[..64], &[1.0; 64], &mut tmp.inj_g[..64], 1e-5);
+            tmp.gate[..64].copy_from_slice(&tmp.inj_g[..64]);
+            tmp.up[..64].copy_from_slice(&tmp.inj_fc[..64]);
+            swiglu_slice(&tmp.gate[..64], &tmp.up[..64], &mut tmp.swiglu[..64]);
+            tmp.proj_out[..64].copy_from_slice(&tmp.swiglu[..64]);
+            assert!(tmp.proj_out[..64]
+                .iter()
+                .zip(reference)
+                .all(|(v, r)| v.to_bits() == r.to_bits()));
+            assert_eq!(&tmp.inj_fc[..64], input);
+        }
+    }
+
+    #[test]
     fn draft_kv_backend_identity_tracks_partial_offload() {
         assert_eq!(kv_projection_suffix([false; 3].into_iter()), "");
         let k = kv_projection_suffix([false, true, false].into_iter());
@@ -21464,6 +21602,15 @@ mod tests {
             }
             let mut step_out = Vec::new();
             while gen_toks.len() < n_gen {
+                // Dirty the actual target allocation between serial steps.
+                assert!(std::sync::Arc::ptr_eq(
+                    &eng.spec_scratch.0,
+                    &driver.model.scratch.workspace.0
+                ));
+                eng.spec_scratch
+                    .lease(driver.model.scratch.layout.len)
+                    .data
+                    .fill(f32::NAN);
                 driver.step(&eng, &pool, next, &mut step_out);
                 assert!(!step_out.is_empty());
                 for &t in &step_out {
@@ -23552,6 +23699,15 @@ mod tests {
             got_logits.push(eng.logits().to_vec());
             let mut step_out = Vec::new();
             while got_toks.len() < n_gen {
+                // Dirty the actual target allocation between serial steps.
+                assert!(std::sync::Arc::ptr_eq(
+                    &eng.spec_scratch.0,
+                    &drv.model.scratch.workspace.0
+                ));
+                eng.spec_scratch
+                    .lease(drv.model.scratch.layout.len)
+                    .data
+                    .fill(f32::NAN);
                 drv.step(&eng, &pool, cur, &mut step_out);
                 let path = drv.last_path();
                 assert_eq!(path.len(), step_out.len());
@@ -24669,6 +24825,7 @@ mod tests {
             DsparkQuant::Q4K,
         )
         .unwrap();
+        model.scratch.workspace = eng.spec_scratch.clone();
         eng.set_hidden_tap(&model.cfg.tap_layers);
 
         // Prefill p = 8 prompt tokens and materialize DSpark KV strictly for [0..8).

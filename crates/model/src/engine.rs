@@ -1763,6 +1763,7 @@ pub struct Engine<'a> {
     cand_val: [AtomicU32; MAX_LANES],
     mtp: Option<MtpRt<'a>>,
     hidden_tap: HiddenTap,
+    pub(crate) spec_scratch: crate::dflash::SpecScratchPool,
     conv_len_all: usize,
     ssm_len_all: usize,
     /// batched-prefill scratch, allocated on the first [`Engine::prefill`]
@@ -2792,6 +2793,7 @@ impl<'a> Engine<'a> {
             quest_dirty_from: AtomicUsize::new(usize::MAX),
             cand_val: std::array::from_fn(|_| AtomicU32::new(f32::NEG_INFINITY.to_bits())),
             mtp,
+            spec_scratch: Default::default(),
             hidden_tap: HiddenTap::empty(d.n_layer, d.n_embd),
             conv_len_all: n_rec * conv_len,
             ssm_len_all: n_rec * ssm_len,
