@@ -598,10 +598,6 @@ async fn audio(request: Request<Incoming>, host: Arc<Host>) -> Response<ServeBod
             "wrong_modality",
         );
     }
-    let Ok(Ok(lease)) = tokio::time::timeout(Duration::from_secs(2), host.exclusive()).await else {
-        return busy_response(false);
-    };
-    let activity = Activity::new(&host, 1);
     let full = host.cfg.models[&model].model == Path::new("s2-q8-fixture-v1");
     let path = &host.cfg.models[&model].model;
     let real = path.is_absolute().then(|| path.clone());
@@ -617,30 +613,67 @@ async fn audio(request: Request<Incoming>, host: Arc<Host>) -> Response<ServeBod
     }
     let needs_model =
         (full || real.is_some()) && !matches!(job, server::realtime::Job::Transcript(..));
+    let required = if real.is_some() {
+        8u64 << 30
+    } else if needs_model {
+        6u64 << 30
+    } else {
+        256 << 20
+    };
+    // A shared group must never admit multiple audio allocations.
+    static AUDIO: Semaphore = Semaphore::const_new(1);
+    let acquire = async {
+        let slot = AUDIO.acquire().await.map_err(|_| ServeError::Busy)?;
+        let h = host.clone();
+        let shared = tokio::task::spawn_blocking(move || h.try_audio_group(required))
+            .await
+            .map_err(|_| ServeError::Busy)?;
+        let (lease, limit) = match shared {
+            Some(group) => {
+                let limit = host.cfg.models[&group.id].max_concurrent;
+                (AudioAdmission::Shared(group), limit)
+            }
+            None => (AudioAdmission::Exclusive(host.exclusive().await?), 1),
+        };
+        Ok::<_, ServeError>((slot, lease, limit))
+    };
+    let Ok(Ok((slot, lease, limit))) = tokio::time::timeout(Duration::from_secs(2), acquire).await
+    else {
+        return busy_response(false);
+    };
+    let activity = Activity::new(&host, limit);
     let audio_id = model.clone();
     let admitted = tokio::task::spawn_blocking(move || -> io::Result<_> {
-        let required = if real.is_some() {
-            8u64 << 30
-        } else if needs_model {
-            6u64 << 30
-        } else {
-            256 << 20
-        };
         host.evict_image()?;
         let mut resident = host.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
-        if host.observe_lifecycle(&resident).pid.is_some() {
-            host.pool.clear();
-            host.clear_healthy();
-            let released = host.hibernate(&resident);
-            resident
-                .transient(&lease, required, released, Instant::now())?
-                .finish_transient()?;
+        if let AudioAdmission::Exclusive(ref exclusive) = lease {
+            if host.observe_lifecycle(&resident).pid.is_some() {
+                host.pool.clear();
+                host.clear_healthy();
+                let released = host.hibernate(&resident);
+                resident
+                    .transient(exclusive, required, released, Instant::now())?
+                    .finish_transient()?;
+            }
         }
         let sample = host.probe.host()?;
-        if sample
-            .available_bytes
-            .min(oxe_supervisor::memory::image_headroom()?)
-            < required
+        let headroom = oxe_supervisor::memory::image_headroom()?;
+        if let AudioAdmission::Shared(group) = &lease {
+            let status = resident.status();
+            if status.pid != Some(group.pid)
+                || status.state != oxe_supervisor::State::Ready
+                || !audio_fits(
+                    server::cache::meminfo().0.unwrap_or_default(),
+                    headroom,
+                    sample,
+                    host.models[&group.id].required_available_bytes,
+                    required,
+                )
+            {
+                return Err(io::Error::other("audio admission changed"));
+            }
+        }
+        if sample.available_bytes.min(headroom) < required
             || (needs_model
                 && cfg!(target_os = "linux")
                 && (!sample.swap_limit_zero || sample.swap_current_bytes != 0))
@@ -655,6 +688,7 @@ async fn audio(request: Request<Incoming>, host: Arc<Host>) -> Response<ServeBod
             needs_model,
             real,
             AudioLease {
+                _slot: slot,
                 activity,
                 _lease: lease,
             },
@@ -2061,9 +2095,28 @@ fn sample() -> MemorySample {
     }
 }
 
+enum AudioAdmission {
+    Exclusive(RequestLease),
+    Shared(Arc<ChatGroup>),
+}
+
+fn audio_fits(total: u64, headroom: u64, sample: MemorySample, llm: u64, audio: u64) -> bool {
+    // Reserve the full launch budget even if file-backed weights are
+    // reclaimable and hence counted in MemAvailable.
+    total >= 24 << 30
+        && llm > 0
+        && sample.swap_limit_zero
+        && sample.swap_current_bytes == 0
+        && llm
+            .checked_add(audio)
+            .and_then(|n| n.checked_add(1 << 30))
+            .is_some_and(|needed| needed <= sample.available_bytes.min(headroom))
+}
+
 struct AudioLease {
     activity: Activity,
-    _lease: RequestLease,
+    _lease: AudioAdmission,
+    _slot: tokio::sync::SemaphorePermit<'static>,
 }
 impl Drop for AudioLease {
     fn drop(&mut self) {
@@ -2699,6 +2752,47 @@ impl Host {
         changed = QueueChange(&self.jobs);
         changed.0.notify(Event::Status);
         future.await
+    }
+
+    // Join only a ready text child. Never bypass a queued switch or
+    // occupy a chat slot. An idle child needs a new group to pin its PID.
+    fn try_audio_group(&self, audio: u64) -> Option<Arc<ChatGroup>> {
+        if std::env::var("OXE_AUDIO_EXCLUSIVE").as_deref() == Ok("1") {
+            return None;
+        }
+        let total = server::cache::meminfo().0?;
+        let headroom = oxe_supervisor::memory::image_headroom().ok()?;
+        let sample = self.probe.host().ok()?;
+        self.audio_group(|llm| audio_fits(total, headroom, sample, llm, audio))
+    }
+
+    fn audio_group(&self, fits: impl FnOnce(u64) -> bool) -> Option<Arc<ChatGroup>> {
+        let mut turn = self.turn.try_lock().ok()?;
+        let lc = self.lifecycle.try_lock().ok()?;
+        let status = lc.status();
+        let id = status.model?;
+        let pid = status.pid?;
+        let cfg = self.cfg.models.get(id)?;
+        if status.state != oxe_supervisor::State::Ready
+            || cfg.image()
+            || cfg.audio_kind().is_some()
+            || cfg.max_concurrent < 2
+            || self.sleeping.lock().ok()?.is_some()
+            || !fits(self.models.get(id)?.required_available_bytes)
+        {
+            return None;
+        }
+        if let Some(group) = turn.upgrade() {
+            return (group.pid == pid && group.id == id).then_some(group);
+        }
+        let group = Arc::new(ChatGroup {
+            id: id.to_owned(),
+            pid,
+            _lease: self.gate.try_acquire().ok()?,
+            slots: Arc::new(Semaphore::new(cfg.max_concurrent)),
+        });
+        *turn = Arc::downgrade(&group);
+        Some(group)
     }
 
     async fn exclusive(&self) -> Result<RequestLease, ServeError> {
@@ -3476,7 +3570,7 @@ fn silicon() -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::inject_npu_env_if_needed;
+    use super::{audio_fits, inject_npu_env_if_needed};
     use model::dflash::NpuDeviceInfo;
     use std::collections::BTreeMap;
     use std::ffi::OsString;
@@ -4153,19 +4247,62 @@ margin_bytes = 1
                 assert_eq!(host.discovery()["queued_requests"], 1);
             }
             assert_eq!(host.discovery()["queued_requests"], 0);
-            // Audio and image jobs need the exclusive supervisor lease.
+            assert!(host
+                .audio_group(|llm| audio_fits(16 << 30, 12 << 30, sample(), llm, 8 << 30))
+                .is_none());
+            let audio = host
+                .audio_group(|llm| audio_fits(32 << 30, 26 << 30, sample(), llm, 8 << 30))
+                .expect("audio shares a busy group");
+            assert_eq!(audio.pid, pid);
+            // Exclusive fallback waits for audio as well as both chats.
             let mut writer = std::pin::pin!(host.exclusive());
             assert!(futures_util::FutureExt::now_or_never(writer.as_mut()).is_none());
             drop(active);
             assert!(futures_util::FutureExt::now_or_never(writer.as_mut()).is_none());
             drop(second);
+            assert!(futures_util::FutureExt::now_or_never(writer.as_mut()).is_none());
+            drop(audio);
             assert!(futures_util::FutureExt::now_or_never(writer.as_mut())
                 .unwrap()
                 .is_ok());
             assert_eq!(host.active_requests.load(Ordering::SeqCst), 0);
+            let idle = host.audio_group(|_| true).expect("pin idle child");
+            let chat = host.acquire("demo").await.unwrap();
+            assert_eq!(chat.pid, idle.pid);
+            drop(chat);
+            drop(idle);
         });
 
         let _ = host.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audio_requires_both_budgets_margin_and_no_swap() {
+        use super::{sample, MemorySample};
+        let gib = 1u64 << 30;
+        let fits = |total: u64, headroom: u64, s| {
+            audio_fits(total * gib, headroom * gib, s, 12 * gib, 8 * gib)
+        };
+        assert!(fits(32, 21, sample()));
+        assert!(!fits(16, 21, sample()));
+        assert!(!fits(32, 20, sample()));
+        assert!(!fits(
+            32,
+            32,
+            MemorySample {
+                available_bytes: 20 * gib,
+                ..sample()
+            }
+        ));
+        assert!(!fits(
+            32,
+            32,
+            MemorySample {
+                swap_limit_zero: false,
+                ..sample()
+            }
+        ));
+        assert!(!audio_fits(32 * gib, u64::MAX, sample(), u64::MAX, 1));
     }
 }

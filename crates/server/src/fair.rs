@@ -1,7 +1,7 @@
 //! Fair time-slicing of the single engine slot between generations (`--fair-quantum-ms N`, env
 //! `OXE_FAIR_QUANTUM_MS`; 250 ms by default, 0 disables slicing).
 //!
-//! With a quantum, every generation takes a ticket in one FIFO turn queue; the ticket at the
+//! With a quantum, every generation takes a ticket in a two-class turn queue; the ticket at the
 //! front has the turn and takes the worker. A running generation gives the engine away at a token
 //! boundary once its slice lasted the effective quantum and another generation waits: its whole
 //! session (KV, recurrent and MTP state, checkpoints) is held in RAM outside the engine
@@ -12,10 +12,12 @@
 //! therefore identical to an unsliced run: same tokens, text, stop, probability rows and cache
 //! state. See `Worker::generate_slice` for the yield point.
 //!
-//! - Effective quantum = max(configured, 8 x the last measured suspend + resume of this run), so a
-//!   switch costs at most ~12 % of a slice.
-//! - Not sliced: prefill (a waiting request waits for a running prefill), ephemeral (LAN share)
-//!   and prefill-only (`max_tokens: 0`) requests. These take a ticket too (FIFO) but never yield.
+//! - Within one class, only decode rotates, after max(configured, 8 x last switch cost).
+//! - With both classes queued, normal yields after one safe decode step or original
+//!   prefill submission. Interactive yields at a safe boundary after at most 64 ms
+//!   of quantum. Keep the original batching grid for strict numerical identity.
+//! - Not sliced: ephemeral (LAN share)
+//!   and prefill-only (`max_tokens: 0`) requests. These take a ticket too but never yield.
 //! - A run whose session cannot be held (no park budget, a state larger than it, or other
 //!   suspended runs already hold that RAM) does not yield: it keeps the engine to its end.
 //! - Cancel: a queued request leaves the queue at once; a suspended one is dropped and its session
@@ -55,11 +57,28 @@ const POLL_MS: u64 = 20;
 /// never run.
 pub const SKIP: u64 = 0;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PriorityClass {
+    #[default]
+    Normal,
+    Interactive,
+}
+
 #[derive(Default)]
 struct Queue {
     /// FIFO tickets with their shutdown flags. The first ticket fits inline.
-    order: smallvec::SmallVec<[(u64, Arc<AtomicBool>); 1]>,
+    order: smallvec::SmallVec<[(u64, Arc<AtomicBool>, PriorityClass); 1]>,
     next: u64,
+}
+
+impl Queue {
+    // Alternate classes when both are runnable. Moving just the selected
+    // ticket preserves FIFO within each class, including suspended requests.
+    fn handoff(&mut self, previous: PriorityClass) {
+        if let Some(i) = self.order.iter().position(|x| x.2 != previous) {
+            self.order[..=i].rotate_right(1);
+        }
+    }
 }
 
 pub struct Fair {
@@ -85,7 +104,11 @@ pub struct Ticket<'a> {
 impl Drop for Ticket<'_> {
     fn drop(&mut self) {
         let mut q = self.fair.q.lock().unwrap_or_else(|p| p.into_inner());
+        let front = (q.order[0].0, q.order[0].2);
         q.order.retain(|x| x.0 != self.id);
+        if front.0 == self.id && q.order.len() > 1 {
+            q.handoff(front.1);
+        }
         self.fair
             .active_tickets
             .store(q.order.len(), Ordering::Release);
@@ -144,10 +167,14 @@ impl Fair {
 
     /// Join the back of the queue.
     pub fn enter(&self, cancel: Arc<AtomicBool>) -> Ticket<'_> {
+        self.enter_class(cancel, PriorityClass::Normal)
+    }
+
+    pub fn enter_class(&self, cancel: Arc<AtomicBool>, class: PriorityClass) -> Ticket<'_> {
         let mut q = self.q.lock().unwrap_or_else(|p| p.into_inner());
         q.next += 1;
         let id = q.next;
-        q.order.push((id, cancel));
+        q.order.push((id, cancel, class));
         self.active_tickets.store(q.order.len(), Ordering::Release);
         Ticket { fair: self, id }
     }
@@ -175,11 +202,25 @@ impl Fair {
         self.active_tickets.load(Ordering::Acquire) > 1
     }
 
+    // The single-ticket decode path still uses only others_waiting.
+    fn due(&self, start: Instant, quantum: Duration, prefill: bool) -> bool {
+        let q = self.q.lock().unwrap_or_else(|p| p.into_inner());
+        let class = q.order[0].2;
+        if q.order.iter().any(|x| x.2 != class) {
+            class == PriorityClass::Normal
+                || start.elapsed() >= quantum.min(Duration::from_millis(64))
+        } else {
+            !prefill && q.order.len() > 1 && start.elapsed() >= quantum
+        }
+    }
+
     /// `t` goes to the back of the queue (it just gave the engine away).
     pub fn rotate(&self, t: &Ticket) {
         let mut q = self.q.lock().unwrap_or_else(|p| p.into_inner());
         debug_assert_eq!(q.order[0].0, t.id);
+        let class = q.order[0].2;
         q.order.rotate_left(1);
+        q.handoff(class);
         drop(q);
         self.cv.notify_all();
     }
@@ -202,7 +243,7 @@ impl Fair {
     /// SIGTERM: cancel every queued, suspended and running generation.
     pub fn cancel_all(&self) {
         let q = self.q.lock().unwrap_or_else(|p| p.into_inner());
-        for (_, f) in &q.order {
+        for (_, f, _) in &q.order {
             f.store(true, Ordering::SeqCst);
         }
         drop(q);
@@ -282,7 +323,7 @@ pub(crate) fn run_sliced<E: Engine>(
         pr.fair.store(true, Ordering::Relaxed);
     }
     gp.cancel = Some(flag.clone());
-    let ticket = fair.enter(flag.clone());
+    let ticket = fair.enter_class(flag.clone(), gp.priority);
     // Registration precedes this check, so shutdown either sees our ticket or closes entry.
     if st.shutting_down.load(Ordering::SeqCst) {
         return Err(GenError::Cancelled);
@@ -300,14 +341,23 @@ pub(crate) fn run_sliced<E: Engine>(
     if gp.ephemeral || gp.verify || gp.n_predict == 0 || w.cache.park_budget == 0 {
         return w.generate(&st.tok, prompt, gp, on_partial);
     }
-    let mut run = w.generate_start(prompt, gp)?;
+    // A relaxed hint suffices here. The queue lock verifies contention.
+    let prefill_due = |start| {
+        fair.active_tickets.load(Ordering::Relaxed) > 1
+            && fair.quantum().is_some_and(|q| fair.due(start, q, true))
+    };
+    let start = Instant::now();
+    let mut run = w.start_fair(prompt, gp, || prefill_due(start))?;
+    let mut prefilling = run.suspended();
     loop {
-        let r = {
+        let r = if prefilling {
+            None
+        } else {
             let q = fair.quantum();
             let eff = q.map(|q| Fair::effective_quantum(q, run.switch_ms()));
             let t0 = Instant::now();
             let mut want =
-                || fair.others_waiting(&ticket) && eff.is_some_and(|e| t0.elapsed() >= e);
+                || fair.others_waiting(&ticket) && eff.is_some_and(|e| fair.due(t0, e, false));
             w.generate_slice(&st.tok, prompt, gp, &mut run, on_partial, &mut want)?
         };
         if let Some(r) = r {
@@ -352,6 +402,11 @@ pub(crate) fn run_sliced<E: Engine>(
                 return Err(e);
             }
         };
+        if prefilling {
+            let start = Instant::now();
+            w.advance_prefill(prompt, gp, &mut run, || prefill_due(start))?;
+            prefilling = run.suspended();
+        }
     }
 }
 
@@ -370,6 +425,27 @@ mod tests {
         drop(q);
         drop(ticket);
         assert_eq!(f.active_tickets.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn priority_alternates_classes_and_preserves_fifo() {
+        let f = Fair::new(600_000);
+        let a = f.enter(Arc::default());
+        let b = f.enter(Arc::default());
+        let x = f.enter_class(Arc::default(), PriorityClass::Interactive);
+        let y = f.enter_class(Arc::default(), PriorityClass::Interactive);
+        let quantum = f.quantum().unwrap();
+        for t in [&a, &x, &b, &y, &a, &x] {
+            assert_eq!(f.order()[0], t.id);
+            let normal = t.id == a.id || t.id == b.id;
+            assert_eq!(f.due(Instant::now(), quantum, true), normal);
+            assert!(f.due(Instant::now() - Duration::from_millis(65), quantum, false));
+            f.rotate(t);
+        }
+        drop(b);
+        assert_eq!(f.order()[0], y.id);
+        drop(y);
+        assert_eq!(f.order()[0], a.id);
     }
 
     #[test]
