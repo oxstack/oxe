@@ -187,6 +187,25 @@ fn klein_dtype(name: &str, rank: usize, dtype: &Dtype) -> bool {
     }
 }
 
+fn ideogram_supported(profile: &image_spec::ImageSpec, inv: &Inventory) -> bool {
+    let is_float = |name: &str| {
+        inv.tensors
+            .get(name)
+            .is_some_and(|t| matches!(t.dtype, Dtype::Safe(d) if d.float()))
+    };
+    profile.tensors.iter().all(|t| {
+        if t.primary.name.ends_with(".feed_forward.gate_up.weight") {
+            !inv.tensors.contains_key(&t.primary.name)
+                && !t.split.is_empty()
+                && t.split.iter().all(|p| is_float(&p.name))
+        } else {
+            is_float(&t.primary.name)
+                || t.aliases.iter().any(|a| is_float(a))
+                || (!t.split.is_empty() && t.split.iter().all(|p| is_float(&p.name)))
+        }
+    })
+}
+
 fn prepare_manifest(
     profile: &image_spec::ImageSpec,
     inv: &Inventory,
@@ -220,6 +239,7 @@ fn prepare_manifest(
         || !transformer.is_dir()
         || !(transformer.join("model.safetensors").is_file()
             || transformer.join("model.safetensors.index.json").is_file())
+        || !ideogram_supported(profile, inv)
     {
         return Err(
             "Run tools/prepare_ideogram46.py and inspect its manifest.json (see docs/IMAGES.md)."
@@ -301,4 +321,67 @@ fn klein_only_quantizes_block_matrices() {
         assert!(klein_dtype(name, 2, &Dtype::Ggml(8)));
         assert!(!klein_dtype(name, 2, &Dtype::Ggml(1)));
     }
+}
+
+#[test]
+fn ideogram_requires_split_feed_forward_and_float_safetensors() {
+    use image_spec::{SafeDtype, Tensor};
+    let profile = families::spec(Variant::Ideogram46);
+    let mut split = Inventory::default();
+    for spec in &profile.tensors {
+        if spec.primary.name.ends_with(".feed_forward.gate_up.weight") {
+            for p in &spec.split {
+                split
+                    .insert(
+                        p.name.clone(),
+                        Tensor {
+                            shape: p.shape.clone(),
+                            dtype: Dtype::Safe(SafeDtype::BF16),
+                            bytes: 2 * p.shape.iter().product::<u64>(),
+                        },
+                    )
+                    .unwrap();
+            }
+        } else {
+            split
+                .insert(
+                    spec.primary.name.clone(),
+                    Tensor {
+                        shape: spec.primary.shape.clone(),
+                        dtype: Dtype::Safe(SafeDtype::BF16),
+                        bytes: 2 * spec.primary.shape.iter().product::<u64>(),
+                    },
+                )
+                .unwrap();
+        }
+    }
+    assert!(ideogram_supported(&profile, &split));
+
+    let mut fused = split.clone();
+    fused.tensors.remove("layers.0.feed_forward.w1.weight");
+    fused.tensors.remove("layers.0.feed_forward.w3.weight");
+    let gate_up = profile
+        .tensors
+        .iter()
+        .find(|t| t.primary.name == "layers.0.feed_forward.gate_up.weight")
+        .unwrap();
+    fused
+        .insert(
+            gate_up.primary.name.clone(),
+            Tensor {
+                shape: gate_up.primary.shape.clone(),
+                dtype: Dtype::Safe(SafeDtype::BF16),
+                bytes: 2 * gate_up.primary.shape.iter().product::<u64>(),
+            },
+        )
+        .unwrap();
+    assert!(!ideogram_supported(&profile, &fused));
+
+    let mut non_float = split.clone();
+    non_float
+        .tensors
+        .get_mut("input_proj.weight")
+        .unwrap()
+        .dtype = Dtype::Safe(SafeDtype::I8);
+    assert!(!ideogram_supported(&profile, &non_float));
 }
