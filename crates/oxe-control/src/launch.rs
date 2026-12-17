@@ -36,7 +36,7 @@ pub struct LaunchPlan {
     command: String,
 }
 
-fn resolve(binary: &str) -> Option<PathBuf> {
+pub(crate) fn resolve(binary: &str) -> Option<PathBuf> {
     env::split_paths(&env::var_os("PATH")?)
         .filter(|p| p.is_absolute())
         .map(|p| p.join(binary))

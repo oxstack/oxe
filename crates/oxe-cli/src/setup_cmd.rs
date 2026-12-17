@@ -1,0 +1,114 @@
+use oxe_control::agent_setup::{self as setup, Options, Status, AGENTS};
+use serde_json::json;
+
+const HELP: &str = "usage: oxe setup --list [--json]
+       oxe setup <claude-code|codex|cursor|opencode|continue>
+         [--apply] [--dry-run] [--check [--live]] [--no-mcp]
+         [--url http://127.0.0.1:8090] [--model qwen4] [--json]
+       oxe setup <agent> --uninstall [--json]
+Preview by default. --dry-run prevents writes even with --apply.
+--live adds a local /health probe to --check.";
+
+pub fn run(args: &[String]) {
+    let machine = args.iter().any(|s| s == "--json");
+    if let Err(error) = execute(args, machine) {
+        if machine {
+            println!("{}", json!({"error":error}))
+        } else {
+            eprintln!("oxe setup: {error}")
+        }
+        std::process::exit(1);
+    }
+}
+
+fn execute(args: &[String], machine: bool) -> Result<(), String> {
+    let mut args = args.iter().map(String::as_str).filter(|s| *s != "--json");
+    let name = args.next().ok_or(HELP)?;
+    match name {
+        "--help" | "-h" => {
+            println!("{HELP}");
+            return Ok(());
+        }
+        "--list" if args.next().is_none() => {
+            let entries = setup::list()?;
+            if machine {
+                println!("{}", json!(entries))
+            } else {
+                for e in entries {
+                    let status = match e.status {
+                        Status::NotConfigured => "not configured",
+                        Status::Conflict => "conflict",
+                        Status::ConfiguredByOxe => "connected",
+                    };
+                    println!("{:<14} {status:<16} {}", e.agent.name(), e.path.display())
+                }
+            }
+            return Ok(());
+        }
+        _ => {}
+    }
+    let agent = AGENTS.into_iter().find(|a| a.id() == name).ok_or(HELP)?;
+    let mut opts = Options::default();
+    let (mut apply, mut dry, mut remove, mut check, mut live, mut explicit) =
+        (false, false, false, false, false, false);
+    while let Some(flag) = args.next() {
+        match flag {
+            "--apply" => apply = true,
+            "--dry-run" => dry = true,
+            "--uninstall" => remove = true,
+            "--check" => check = true,
+            "--live" => live = true,
+            "--no-mcp" => {
+                opts.mcp = false;
+                explicit = true
+            }
+            "--model" | "--url" => {
+                let value = args.next().filter(|s| !s.starts_with("--")).ok_or(HELP)?;
+                if flag == "--model" {
+                    opts.model = value.into()
+                } else {
+                    opts.url = value.into()
+                }
+                explicit = true;
+            }
+            _ => return Err(HELP.into()),
+        }
+    }
+    if (remove && (apply || check || dry || explicit)) || (live && !check) || (dry && check) {
+        return Err(HELP.into());
+    }
+    let mut report = if remove {
+        setup::uninstall(agent)?
+    } else if apply && !dry {
+        setup::apply(agent, &opts)?
+    } else if check {
+        setup::check(agent, explicit.then_some(&opts), live)?
+    } else {
+        setup::plan(agent, &opts)?
+    };
+    if apply && check {
+        setup::check(agent, Some(&opts), live)
+            .map_err(|e| format!("applied, check failed: {e}"))?;
+        report.action = "connect and check";
+    }
+    if machine {
+        println!("{}", json!(report))
+    } else {
+        println!("{} — {} OK", agent.name(), report.action);
+        for change in &report.changes {
+            println!(
+                "{} {}\n{}",
+                if remove { "-" } else { "+" },
+                change.path.display(),
+                serde_json::to_string_pretty(&change.additions).unwrap()
+            );
+        }
+        if report.changes.is_empty() && !check {
+            println!("No changes.")
+        }
+        if !report.note.is_empty() {
+            println!("{}", report.note)
+        }
+    }
+    Ok(())
+}
