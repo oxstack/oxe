@@ -1,0 +1,263 @@
+//! Request-local native MTP planning. Scores never enter the target sampler.
+use model::dflash::{CandidateTree, TREE_DP_MAX_CAND};
+use model::spec_tree::Tree;
+
+pub(super) fn budget() -> Option<usize> {
+    std::env::var("OXE_MTP_TREE")
+        .ok()?
+        .parse()
+        .ok()
+        .filter(|n| (6..=16).contains(n))
+}
+
+#[derive(Default)]
+pub(super) struct Calibration {
+    // Separate by sampling mode, rank and confidence quintile.
+    bins: [[(u32, u32); 15]; 2],
+}
+
+pub(super) struct Plan {
+    c: CandidateTree,
+    bin: [Option<usize>; TREE_DP_MAX_CAND],
+    sampled: bool,
+}
+
+impl Plan {
+    pub fn new(root: u32, sampled: bool) -> Self {
+        Self {
+            c: CandidateTree::root_only(root),
+            bin: [None; TREE_DP_MAX_CAND],
+            sampled,
+        }
+    }
+    pub fn expand(&mut self, cal: &Calibration, parent: usize, tokens: &[i32], probs: &[f32]) {
+        let mut remaining = 1.;
+        for (rank, (&token, &p)) in tokens.iter().zip(probs).take(3).enumerate() {
+            if token < 0 || !p.is_finite() || p <= 0. {
+                continue;
+            }
+            let b = rank * 5 + ((p * 5.) as usize).min(4);
+            let (hit, n) = cal.bins[self.sampled as usize][b];
+            let q = ((hit as f32 + 8. * p) / (n as f32 + 8.)).min(remaining);
+            if q <= 0. {
+                break;
+            }
+            if let Some(i) = self
+                .c
+                .push(parent, token as u32, self.c.raw_survivals[parent] * q)
+            {
+                self.bin[i] = Some(b);
+                remaining -= q;
+            }
+        }
+    }
+    pub fn hint(&mut self, chain: &[u32], confidence: f32, depth: usize) {
+        let mut parent = 0;
+        for &t in chain.iter().take(depth) {
+            if let Some(i) = self.child(parent, t) {
+                parent = i
+            } else if let Some(i) =
+                self.c
+                    .push(parent, t, self.c.raw_survivals[parent] * confidence)
+            {
+                parent = i
+            } else {
+                break;
+            }
+        }
+    }
+    fn child(&self, p: usize, t: u32) -> Option<usize> {
+        (1..self.c.len).find(|&i| self.parent(i) == p && self.token(i) == t)
+    }
+    pub fn parent(&self, i: usize) -> usize {
+        self.c.parents[i] as usize
+    }
+    pub fn token(&self, i: usize) -> u32 {
+        self.c.tokens[i]
+    }
+    pub fn beam(&self, depth: usize, cap: usize) -> Vec<usize> {
+        let mut nodes: Vec<_> = (1..self.c.len)
+            .filter(|&i| self.c.depth[i] as usize == depth && self.bin[i].is_some())
+            .collect();
+        let scores = &self.c.raw_survivals;
+        nodes.sort_by(|&i, &j| scores[j].total_cmp(&scores[i]));
+        if let Some(&best) = nodes.first() {
+            // Spend parallel work on competitive alternatives at ambiguous prefixes.
+            nodes.retain(|&i| scores[i] * 4. >= scores[best]);
+        }
+        nodes.truncate(cap.min(if depth == 1 { 3 } else { 2 }));
+        nodes
+    }
+    pub fn pack(
+        &self,
+        width: usize,
+        depth: usize,
+        cost: impl Fn(usize, usize) -> f64,
+    ) -> Option<Tree> {
+        let tree = Tree::pack(&self.c, width, depth)?;
+        // Compare nested prefixes after packing. Keep a six-row exploration
+        // floor whenever possible, regardless of the last observed latency.
+        let mut src = [0; model::spec_tree::LANES];
+        let mut children = 0u16;
+        let mut siblings = 0;
+        let mut expected = 1.;
+        let mut best = (0., tree.tokens().len());
+        for i in 1..tree.tokens().len() {
+            let p = tree.parents()[i] as usize;
+            src[i] = self.child(src[p], tree.tokens()[i])?;
+            siblings += usize::from(children & (1 << p) != 0);
+            children |= 1 << p;
+            expected += f64::from(self.c.raw_survivals[src[i]]);
+            if i + 1 >= 6 {
+                let rate = expected / cost(i + 1, siblings).max(0.001);
+                if rate > best.0 {
+                    best = (rate, i + 1)
+                }
+            }
+        }
+        Tree::pack(&self.c, best.1, depth)
+    }
+    // Only visited parents have an observed target. Include unselected alternatives
+    // at those parents, never count an unreachable descendant as a rejection.
+    pub fn observe(&self, cal: &mut Calibration, output: &[u32]) -> [i8; 5] {
+        let mut curve = [-1; 5];
+        let mut p = 0;
+        for (&token, result) in output.iter().zip(&mut curve) {
+            for i in 1..self.c.len {
+                if self.parent(i) != p {
+                    continue;
+                }
+                if let Some(b) = self.bin[i] {
+                    let (hit, n) = &mut cal.bins[self.sampled as usize][b];
+                    *hit += u32::from(self.token(i) == token);
+                    *n += 1;
+                    if b < 5 {
+                        *result = i8::from(self.token(i) == token)
+                    }
+                }
+            }
+            let Some(next) = self.child(p, token) else {
+                break;
+            };
+            p = next;
+        }
+        curve
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sampling::{sample_distribution, Sampler, SamplingParams};
+
+    #[test]
+    fn branching_and_stall_recovery() {
+        let mut cal = Calibration::default();
+        let mut p = Plan::new(0, false);
+        p.expand(&cal, 0, &[1, 2, 3], &[0.4, 0.35, 0.25]);
+        assert_eq!(p.beam(1, 3), [1, 2, 3]);
+        for i in 1..=3 {
+            p.expand(&cal, i, &[4, 5, 6], &[0.95, 0.04, 0.01]);
+        }
+        p.hint(&[2, 4, 7, 8, 9], 0.9, 5);
+        let narrow = p.pack(12, 5, |n, _| if n > 6 { 1e6 } else { 1. }).unwrap();
+        assert_eq!(narrow.tokens().len(), 6);
+        let wide = p.pack(12, 5, |_, _| 1.).unwrap();
+        assert_eq!(wide.tokens().len(), 12);
+        assert_eq!(
+            wide.walk(|i, _| match wide.tokens()[i] {
+                0 => 2,
+                2 => 4,
+                4 => 7,
+                7 => 8,
+                8 => 9,
+                _ => 0,
+            })
+            .lanes()
+            .len(),
+            6
+        );
+        assert_eq!(p.observe(&mut cal, &[2, 4, 7]), [0, 1, -1, -1, -1]);
+        assert_eq!(cal.bins[0][4], (1, 1));
+        assert_eq!(cal.bins[1], [(0, 0); 15]);
+    }
+
+    #[test]
+    fn target_cdf_reuses_siblings_and_preserves_rng() {
+        let rows = [
+            [1., 0.9, 0.8, 0.7],
+            [0., 1., -1., 0.],
+            [1., 2., 3., 4.],
+            [1., 0., 0., 1.],
+        ];
+        let p = SamplingParams {
+            temperature: 0.6,
+            seed: 42,
+            top_k: 4,
+            top_p: 1.,
+            min_p: 0.,
+            ..Default::default()
+        };
+        let mut serial = Sampler::new(p.clone());
+        let mut spec = Sampler::new(p.clone());
+        let tree = Tree::from_graph(&[3, 0, 1, 2], &[-1, 0, 0, 2]).unwrap();
+        let mut hist = [0; 4];
+        let mut deep = 0;
+        for _ in 0..50000 {
+            let path = tree.walk(|i, point| {
+                let t = spec.tree_draw(&rows[i], point);
+                assert_eq!(t, serial.sample(&rows[i]));
+                serial.accept(t);
+                t
+            });
+            hist[path.output()[0] as usize] += 1;
+            deep += usize::from(path.lanes().len() == 3);
+        }
+        assert!(deep > 100);
+        let tv = sample_distribution(&rows[0], &p)
+            .into_iter()
+            .map(|(i, q)| (f64::from(hist[i as usize]) / 50000. - q).abs())
+            .sum::<f64>()
+            / 2.;
+        eprintln!("synthetic TV={tv}");
+        assert!(tv < 0.01, "TV={tv}");
+    }
+
+    #[test]
+    fn measured_prose_top_eight() {
+        // IQ3_S lighthouse prompt, first plain target row. Log probabilities
+        // differ from logits by a constant. Renumber the eight retained IDs.
+        let row = [
+            -0.7689679, -1.8261254, -2.4465954, -3.1392834, -3.1835225, -3.8456185, -3.993501,
+            -4.605368,
+        ];
+        let params = SamplingParams {
+            temperature: 0.6,
+            seed: 42,
+            top_k: 8,
+            top_p: 1.,
+            min_p: 0.,
+            ..Default::default()
+        };
+        let mut serial = Sampler::new(params.clone());
+        let mut spec = Sampler::new(params.clone());
+        let tree = Tree::from_graph(&[7, 2, 1, 0], &[-1, 0, 0, 0]).unwrap();
+        let mut counts = [0_u32; 8];
+        for _ in 0..50000 {
+            let path = tree.walk(|_, point| {
+                let t = spec.tree_draw(&row, point);
+                assert_eq!(t, serial.sample(&row));
+                serial.accept(t);
+                t
+            });
+            counts[path.output()[0] as usize] += 1;
+        }
+        let tv = sample_distribution(&row, &params)
+            .into_iter()
+            .map(|(i, q)| (f64::from(counts[i as usize]) / 50000. - q).abs())
+            .sum::<f64>()
+            / 2.;
+        eprintln!("measured TV={tv}");
+        assert!(tv < 0.01);
+    }
+}
