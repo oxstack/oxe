@@ -1,0 +1,261 @@
+use crate::*;
+use serde::{
+    de::{Error, MapAccess, Visitor},
+    Deserialize, Deserializer, Serialize,
+};
+use serde_json::Value;
+use std::io::Read;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::Path,
+};
+
+const HEADER_LIMIT: usize = 16 << 20;
+#[derive(Default, Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Inventory {
+    pub tensors: BTreeMap<String, Tensor>,
+    pub config: Value,
+    pub model_index: Value,
+}
+impl Inventory {
+    pub fn insert(&mut self, name: String, tensor: Tensor) -> Result<()> {
+        if name.trim().is_empty() || name.len() > 4096 || self.tensors.len() >= 100_000 {
+            return Err(Diagnostic::header("invalid name or excessive tensor count"));
+        }
+        tensor.check(&name)?;
+        match self.tensors.entry(name) {
+            std::collections::btree_map::Entry::Occupied(e) => Err(Diagnostic::new(
+                Problem::Duplicate,
+                format!("duplicate tensor {}", e.key()),
+            )),
+            std::collections::btree_map::Entry::Vacant(e) => {
+                e.insert(tensor);
+                Ok(())
+            }
+        }
+    }
+    /// Total encoded weight bytes without container overhead.
+    pub fn weight_bytes(&self) -> Result<u64> {
+        self.tensors.iter().try_fold(0u64, |total, (name, t)| {
+            t.check(name)?;
+            total.checked_add(t.bytes).ok_or_else(Diagnostic::overflow)
+        })
+    }
+    /// Open a tensor file, shard index, metadata JSON or Diffusers directory.
+    /// Directory selection rejects ambiguous weights and never scans companion trees.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let p = path.as_ref();
+        let mut inv = Self::default();
+        if p.is_dir() {
+            let model = p.join("model_index.json");
+            if model.exists() {
+                inv.model_index = metadata(&model)?;
+            }
+            let dir = if p.join("transformer").is_dir() {
+                p.join("transformer")
+            } else {
+                p.to_owned()
+            };
+            let config = dir.join("config.json");
+            if config.exists() {
+                inv.config = metadata(&config)?;
+            }
+            let mut index = None;
+            let mut weights = None;
+            let mut multiple = false;
+            for entry in fs::read_dir(&dir).map_err(Diagnostic::header)? {
+                let file = entry.map_err(Diagnostic::header)?.path();
+                let name = filename(&file)?;
+                if name.ends_with(".safetensors.index.json") {
+                    if index.replace(file).is_some() {
+                        return Err(Diagnostic::header("multiple shard indexes"));
+                    }
+                } else if name.ends_with(".safetensors") || name.ends_with(".gguf") {
+                    multiple |= weights.replace(file).is_some();
+                }
+            }
+            if index.is_none() && multiple {
+                return Err(Diagnostic::header(
+                    "ambiguous weights, specify a file or shard index",
+                ));
+            }
+            let source = index.or(weights).ok_or_else(|| {
+                Diagnostic::new(Problem::MissingComponent, "no transformer weights")
+            })?;
+            inv.read_weights(&source)?;
+        } else {
+            match filename(p)? {
+                "model_index.json" => inv.model_index = metadata(p)?,
+                "config.json" => inv.config = metadata(p)?,
+                _ => inv.read_weights(p)?,
+            }
+        }
+        Ok(inv)
+    }
+    fn read_weights(&mut self, path: &Path) -> Result<()> {
+        let name = filename(path)?;
+        let mut budget = HEADER_LIMIT;
+        if name.ends_with(".gguf") {
+            let g = gguf::Gguf::open(path).map_err(Diagnostic::header)?;
+            if let Some(arch) = g.header.architecture() {
+                if self.config.is_null() {
+                    self.config = serde_json::json!({});
+                }
+                self.config["gguf_architecture"] = Value::String(arch.into());
+            }
+            let mut ranges = Vec::new();
+            for t in &g.header.tensors {
+                let bytes = t.checked_bytes().ok_or_else(Diagnostic::overflow)?;
+                ranges.push((
+                    t.offset,
+                    t.offset
+                        .checked_add(bytes)
+                        .ok_or_else(Diagnostic::overflow)?,
+                ));
+                self.insert(
+                    t.name.clone(),
+                    Tensor {
+                        shape: t.shape.iter().rev().copied().collect(),
+                        dtype: Dtype::Ggml(t.ty.0),
+                        bytes,
+                    },
+                )?;
+            }
+            ranges.sort_unstable();
+            if ranges.windows(2).any(|w| w[0].1 > w[1].0) {
+                return Err(Diagnostic::header("overlapping GGUF tensors"));
+            }
+        } else if name.ends_with(".safetensors.index.json") {
+            let index = ShardIndex::read(path)?;
+            let map = &index.weight_map;
+            let mut shards = BTreeSet::new();
+            for v in map.values() {
+                let file = v.as_str();
+                if !file.ends_with(".safetensors")
+                    || file.contains(['/', '\\', ':'])
+                    || file.len() > 255
+                {
+                    return Err(Diagnostic::header("invalid shard path"));
+                }
+                shards.insert(file);
+                if shards.len() > 1024 {
+                    return Err(Diagnostic::header("too many shards"));
+                }
+            }
+            for file in shards {
+                let shard = path.with_file_name(file);
+                if shard.is_symlink() {
+                    return Err(Diagnostic::header("symlinked shard"));
+                }
+                self.shard(&shard, &mut budget, Some(map))?;
+            }
+            if self.tensors.len() != map.len() {
+                return Err(Diagnostic::header("missing indexed tensor"));
+            }
+            if let Some(total) = index.metadata.get("total_size") {
+                if total.as_u64() != Some(self.weight_bytes()?) {
+                    return Err(Diagnostic::header("index total_size mismatch"));
+                }
+            }
+        } else if name.ends_with(".safetensors") {
+            self.shard(path, &mut budget, None)?;
+        } else {
+            return Err(Diagnostic::header("unsupported inventory format"));
+        }
+        if self.tensors.is_empty() {
+            return Err(Diagnostic::header("empty tensor inventory"));
+        }
+        Ok(())
+    }
+    fn shard(
+        &mut self,
+        path: &Path,
+        budget: &mut usize,
+        map: Option<&BTreeMap<String, String>>,
+    ) -> Result<()> {
+        let file = filename(path)?;
+        for t in oxe_safetensors::inspect_header(path, budget)
+            .map_err(|e| Diagnostic::header(format!("{file}: {e}")))?
+        {
+            if map.is_some_and(|m| m.get(&t.name).map(String::as_str) != Some(file)) {
+                return Err(Diagnostic::header(format!("wrong shard for {}", t.name)));
+            }
+            let convert = |v| u64::try_from(v).map_err(|_| Diagnostic::overflow());
+            self.insert(
+                t.name,
+                Tensor {
+                    shape: t.shape.into_iter().map(convert).collect::<Result<_>>()?,
+                    dtype: Dtype::Safe(t.dtype),
+                    bytes: convert(t.bytes)?,
+                },
+            )?;
+        }
+        Ok(())
+    }
+}
+fn filename(p: &Path) -> Result<&str> {
+    p.file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| Diagnostic::header("invalid filename"))
+}
+fn metadata(p: &Path) -> Result<Value> {
+    let value = oxe_safetensors::json(p, HEADER_LIMIT).map_err(Diagnostic::header)?;
+    if !value.is_object() {
+        return Err(Diagnostic::header(format!(
+            "{}: expected JSON object",
+            p.display()
+        )));
+    }
+    Ok(value)
+}
+
+// Deserializing weight_map into Value directly would silently discard duplicate keys.
+#[derive(Deserialize)]
+struct ShardIndex {
+    #[serde(default)]
+    metadata: Value,
+    #[serde(deserialize_with = "unique_map")]
+    weight_map: BTreeMap<String, String>,
+}
+impl ShardIndex {
+    fn read(path: &Path) -> Result<Self> {
+        let file = fs::File::open(path).map_err(Diagnostic::header)?;
+        let limit = u64::try_from(HEADER_LIMIT).map_err(|_| Diagnostic::overflow())?;
+        let mut data = Vec::new();
+        file.take(limit.checked_add(1).ok_or_else(Diagnostic::overflow)?)
+            .read_to_end(&mut data)
+            .map_err(Diagnostic::header)?;
+        if data.len() > HEADER_LIMIT {
+            return Err(Diagnostic::header("oversize shard index"));
+        }
+        serde_json::from_slice(&data).map_err(Diagnostic::header)
+    }
+}
+fn unique_map<'de, D: Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<BTreeMap<String, String>, D::Error> {
+    struct Unique;
+    impl<'de> Visitor<'de> for Unique {
+        type Value = BTreeMap<String, String>;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("tensor to shard map")
+        }
+        fn visit_map<A: MapAccess<'de>>(
+            self,
+            mut entries: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            let mut map = BTreeMap::new();
+            while let Some((key, value)) = entries.next_entry::<String, String>()? {
+                if map.len() >= 100_000 {
+                    return Err(A::Error::custom("too many indexed tensors"));
+                }
+                if map.insert(key, value).is_some() {
+                    return Err(A::Error::custom("duplicate indexed tensor"));
+                }
+            }
+            Ok(map)
+        }
+    }
+    d.deserialize_map(Unique)
+}

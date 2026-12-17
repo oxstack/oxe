@@ -14,7 +14,7 @@ use std::{
 pub mod affine;
 type Result<T> = std::result::Result<T, String>;
 
-#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Deserialize, serde::Serialize, PartialEq, Eq)]
 pub enum Dtype {
     F32,
     F16,
@@ -25,7 +25,7 @@ pub enum Dtype {
     I8,
 }
 impl Dtype {
-    fn size(self) -> usize {
+    pub fn size(self) -> usize {
         match self {
             Self::U8 | Self::I8 => 1,
             Self::F16 | Self::BF16 => 2,
@@ -112,9 +112,56 @@ fn parse(b: &[u8], remaining: &mut usize) -> Result<Header> {
     ))
     .map_err(|_| "header overflow")?;
     *remaining = remaining.checked_sub(n).ok_or("oversize header")?;
-    let start = n + 8;
-    let h: Header = serde_json::from_slice(b.get(8..start).ok_or("short header")?)
-        .map_err(|e| e.to_string())?;
+    let start = n.checked_add(8).ok_or("header overflow")?;
+    validate_header(
+        b.get(8..start).ok_or("short header")?,
+        b.len().checked_sub(start).ok_or("short header")?,
+    )
+}
+
+/// Inspect a single file without mapping or reading tensor payloads.
+/// The caller can share a header budget across multiple shards.
+pub fn inspect_header(path: &Path, remaining: &mut usize) -> Result<Vec<TensorMetadata>> {
+    let mut file = File::open(path).map_err(|e| e.to_string())?;
+    let mut prefix = [0; 8];
+    file.read_exact(&mut prefix).map_err(|e| e.to_string())?;
+    let n = usize::try_from(u64::from_le_bytes(prefix)).map_err(|_| "header overflow")?;
+    if n > LIMIT {
+        return Err("oversize header".into());
+    }
+    *remaining = remaining.checked_sub(n).ok_or("oversize headers")?;
+    let len = usize::try_from(file.metadata().map_err(|e| e.to_string())?.len())
+        .map_err(|_| "file too large")?;
+    let payload = len
+        .checked_sub(8)
+        .and_then(|v| v.checked_sub(n))
+        .ok_or("short header")?;
+    let mut header = vec![0; n];
+    file.read_exact(&mut header).map_err(|e| e.to_string())?;
+    validate_header(&header, payload)?
+        .0
+        .into_iter()
+        .map(|(name, entry)| {
+            let [lo, hi] = entry.data_offsets;
+            Ok(TensorMetadata {
+                name,
+                dtype: entry.dtype,
+                shape: entry.shape,
+                bytes: hi.checked_sub(lo).ok_or("invalid tensor range")?,
+            })
+        })
+        .collect()
+}
+
+pub struct TensorMetadata {
+    pub name: String,
+    pub dtype: Dtype,
+    pub shape: Vec<usize>,
+    pub bytes: usize,
+}
+
+fn validate_header(json: &[u8], payload: usize) -> Result<Header> {
+    let h: Header = serde_json::from_slice(json).map_err(|e| e.to_string())?;
     let mut ranges = Vec::new();
     for t in h.0.values() {
         let [lo, hi] = t.data_offsets;
@@ -127,7 +174,7 @@ fn parse(b: &[u8], remaining: &mut usize) -> Result<Header> {
                 .try_fold(size, |s, &d| s.checked_mul(d))
                 .and_then(|s| s.checked_add(lo))
                 != Some(hi)
-            || hi > b.len() - start
+            || hi > payload
         {
             return Err("invalid tensor range".into());
         }
@@ -141,7 +188,7 @@ fn parse(b: &[u8], remaining: &mut usize) -> Result<Header> {
         }
         pos = hi;
     }
-    if pos != b.len() - start {
+    if pos != payload {
         return Err("trailing bytes".into());
     }
     Ok(h)
