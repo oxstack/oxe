@@ -1064,6 +1064,12 @@ Qwen4 processed 4,096 and 16,384 uncached tokens at **177.21** and **200.79 tok/
 
 #### Apple M4 Pro · macOS · 48 GiB
 
+**Wave 15A preview · Qwen4 on M4 Pro.** On [this development build](https://github.com/oxstack/oxe/commit/d1b652d53e2fc2e79bbcafafe6c49818bdb139e6), default Metal beat CPU steps on all seven three-run medians. A fully cached 985-token edit generated 192 tokens at **145.00 vs 141.38 tok/s**. Cold edit reached 116.65 vs 70.49, prose 67.58 vs 66.16, code 71.92 vs 65.50 and sampled prose 79.64 vs 63.22 tok/s. Uncached 4,096 and 16,384-token requests including 64 generated tokens took **7.67 vs 8.72 s** and **39.14 vs 41.01 s**. CPU won one warm-edit pair and had a faster median 16K decode tail. Metal peak RSS reached 19.02 GiB vs 20.90 GiB. Both measured 0.00% median idle CPU.
+
+Both arms used strict Qwen4-35B-A3B-UD-Q4_K_S on macOS 27.3, 48 GiB, 16 GPU cores, 256/256 experts per layer, Q8 KV, context 18,432, ubatch 2,048, native MTP depth three and automatic Metal prefill. Set `OXE_METAL_QWEN_STEP=0` before startup for CPU steps. Pretokenized prose, code and sampled prose used 44 → 128, 53 → 160 and 44 → 48 tokens. All 36 greedy and six seeded responses (T=0.6, seed 42) matched their own backend’s plain output. Separately, llama.cpp Metal and oxe Metal agreed on 64/64 teacher-forced top choices with 0.001506 decode KL. [Method and trade-offs](https://github.com/oxstack/oxe/blob/fe318b3de75463612a5bb586d52ec93d8134a9b4/docs/lab-notes/V090-WAVE15A-METAL-7FOR7-SWEEP.md) · [Timings and hashes](https://github.com/oxstack/oxe/blob/fe318b3de75463612a5bb586d52ec93d8134a9b4/docs/lab-notes/V090-WAVE15A-METAL-7FOR7-SWEEP.json)
+
+**Historical v0.8.0 measurements**
+
 **Qwen4 warm prefill reached [609.2 tok/s](https://github.com/oxstack/oxe/blob/378d3080116341f27cac091e72476c787ef80723/docs/lab-notes/V080-QWEN4-NATIVE-MTP-SAM-SWEEP-M4-PRO.md)** on 5,548 uncached tokens through the 40-layer Metal chain. The [native MTP sweep](https://github.com/oxstack/oxe/blob/378d3080116341f27cac091e72476c787ef80723/docs/lab-notes/V080-QWEN4-NATIVE-MTP-SAM-SWEEP-M4-PRO.json) used three passes with 64 output tokens each. The median includes the entire prompt after server prewarm.
 
 Automatic Metal · pretokenized GGUF requests. Peak RSS includes weight packing. [Protocol](https://github.com/oxstack/oxe/blob/11dfaf04cbbd576764fb7dd88dbfaa7c8d8a961c/docs/lab-notes/V080-BENCH-M4-PRO.md) · [Raw timings and hashes](https://github.com/oxstack/oxe/blob/11dfaf04cbbd576764fb7dd88dbfaa7c8d8a961c/docs/lab-notes/V080-BENCH-M4-PRO.json)

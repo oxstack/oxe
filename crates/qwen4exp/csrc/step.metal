@@ -15,9 +15,12 @@ kernel void step_embedding(device const uchar *table,device float *out,constant 
 // The same SIMD reduction order at every width is essential for replay.
 template<uint W, uint Q, uint Outputs=0, bool Wide=false>
 kernel void step_mm(device const uchar *w,device const float4 *x,device float *y,
-                    constant uint3 &dims,uint2 p [[threadgroup_position_in_grid]],
+                    constant uint3 &dims,uint2 p [[thread_position_in_grid]],
                     uint lane [[thread_index_in_simdgroup]]) {
-    p=p.yx;
+    // A SIMD group owns one tile. Wide Q6 dispatches put adjacent
+    // token tiles for the same packed outputs in one threadgroup.
+    p=uint2(p.y,p.x/32);
+    if(Wide && Q==6 && p.y*W>=dims.z) return;
     uint first=p.y*W, width=dims.x/4;
     // Adjacent quantized outputs reuse each activation. Keep the lane's K
     // sequence and the half rounding of unpack4 identical at every width.
@@ -60,6 +63,8 @@ template [[host_name("step_q8_wide")]] kernel void step_mm<4,8,0,true>(
     device const uchar *,device const float4 *,device float *,constant uint3 &,uint2,uint);
 WIDTHS(17)
 WIDTHS(6)
+template [[host_name("step_q6_wide")]] kernel void step_mm<4,6,0,true>(
+    device const uchar *,device const float4 *,device float *,constant uint3 &,uint2,uint);
 // The common split tree has six nodes. Two output channels keep all
 // six accumulators per output resident in a single Q6_K pass.
 template [[host_name("step_mm6_6")]] kernel void step_mm<6,6,2>(
@@ -394,7 +399,7 @@ inline void step_routes(device const uchar *w,device const float4 *x,device floa
     }
 }
 
-template<uint Q>
+template<uint Q,uint Tile=8>
 kernel void step_expert(device const uchar *arena, device const float4 *x,device float *out,
                         device const StepTile *tiles,constant uint &bytes,
                         uint2 p [[thread_position_in_grid]],uint lane [[thread_index_in_simdgroup]]) {
@@ -405,12 +410,12 @@ kernel void step_expert(device const uchar *arena, device const float4 *x,device
     uint count=tile->count;
     if(!count) return;
     auto w=arena+tile->offset+(down ? 2*bytes : 0);
-    for(uint first=0;first<count;first+=8) {
-        uint n=min(8u,count-first);
+    for(uint first=0;first<count;first+=Tile) {
+        uint n=min(Tile,count-first);
         auto ids=tile->route+first;
         if(n==1) step_routes<Q,1>(w,x,out,ids,n,bytes,2*p.x,lane);
         else if(n==2) step_routes<Q,2>(w,x,out,ids,n,bytes,2*p.x,lane);
-        else if(n<=4) step_routes<Q,4>(w,x,out,ids,n,bytes,2*p.x,lane);
+        else if(Tile==4 || n<=4) step_routes<Q,4>(w,x,out,ids,n,bytes,2*p.x,lane);
         else step_routes<Q,8>(w,x,out,ids,n,bytes,2*p.x,lane);
     }
 }
@@ -419,6 +424,10 @@ EXPERT(4)
 EXPERT(23)
 EXPERT(5)
 #undef EXPERT
+// An expert appears at most once per token. Keep the eight-route
+// accumulator path out of the common one-to-four-row down projection.
+template [[host_name("step_down_small")]] kernel void step_expert<5,4>(
+    device const uchar *,device const float4 *,device float *,device const StepTile *,constant uint &,uint2,uint);
 
 // Histories are token-major in the record banks, channel-major in ggml.
 kernel void step_history(device const float *prev,device float *next,constant uint &accepted,

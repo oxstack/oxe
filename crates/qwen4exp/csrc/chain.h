@@ -9,6 +9,7 @@ struct ExpertView {
     uint32_t slot, gate;
     uint32_t offsets[256];
     uint32_t window_preview;
+    void *buffer,*residency;
 };
 struct RecurrentLayer {
     ggml_tensor *norm[2], *down[2], *up[2], *inject[2];
@@ -31,6 +32,7 @@ extern "C" bool fg_metal_chain(RecurrentLayer *, unsigned, unsigned, const PleVi
                                 const float *, float *, bool, float *, unsigned, unsigned, unsigned);
 
 struct MetalStep;
+bool fg_metal_step_supported();
 struct MetalPle;
 MetalPle *fg_prepare_metal_ple(ggml_tensor *,uint64_t);
 void fg_free_metal_ple(MetalPle *);
@@ -49,7 +51,7 @@ struct StepOut {
     const float *logits, *hidden, *watched;
     const int32_t *winners;
 };
-bool fg_metal_step(MetalStep *&,RecurrentLayer *,const PleView &,const StepIn &,StepOut &);
+bool fg_metal_step(MetalStep *&,RecurrentLayer *,const PleView &,const StepIn &,StepOut &,bool &submitted);
 void fg_step_free(MetalStep *);
 void fg_step_compact(MetalStep *,const int32_t *,unsigned);
 void fg_step_accept(MetalStep *,unsigned);
