@@ -18,7 +18,7 @@ The scalar reference unpacks each row and accumulates in increasing K order. The
 
 Every stage rejects nonfinite results, top-1 changes or absolute error above 1e-4. Projections also require exact bits. The largest observed absolute error was 1.49e-8. Maximum row softmax KL(CPU || GPU) was below 9e-16 using binary64 diagnostics with negative roundoff clamped to zero. These are fixture vectors, including intermediate activations. Only the separate resident control checks full-vocabulary logits. The scalar reference uses the same format specifications as the shaders and does not establish equivalence to optimized CPU inference.
 
-The timed build was [4f012ad9](https://github.com/oxstack/oxe/commit/4f012ad978c211be8d73970cb7aca4bc5485382b). A second run filled every checked output with NaNs before dispatch and kept an independent copy of projection inputs. All 222 comparison records were identical, including the cooperative projection and the short replay. The table retains the first timings.
+The timed build was [4f012ad9](https://github.com/oxstack/oxe/commit/4f012ad978c211be8d73970cb7aca4bc5485382b). A second run filled every checked output with NaNs before dispatch and kept an independent copy of projection inputs. All 222 comparison records were identical, including the cooperative projection and the short replay. The table retains the first timings. The timed modules used SPIR-V 1.6 with literal LocalSize. Pinning SPIR-V 1.5 for compiler portability reproduced all 222 records again on Vulkan 1.4.
 
 ## M2 timings
 

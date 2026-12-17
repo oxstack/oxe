@@ -2,6 +2,7 @@
   "base": "47211758418f94fb0f35ea99f03a3333deddb519",
   "timed_commit": "4f012ad978c211be8d73970cb7aca4bc5485382b",
   "poisoned_rerun": {"identical_check_records": 222, "sampled_peak_rss_kib": 50080, "cgroup_peak_bytes": 48447488, "sampled_max_die_c": 55.552, "peak_swap_bytes": 0, "idle_cpu_ticks_in_2s": 0},
+  "spirv_1_5_rerun": {"identical_check_records": 222, "sampled_peak_rss_kib": 62144, "cgroup_peak_bytes": 67796992, "sampled_max_die_c": 50.296, "peak_swap_bytes": 0, "idle_cpu_ticks_in_2s": 0},
   "platform": "Apple M2 Linux aarch64 16 GiB",
   "api": "Vulkan 1.4",
   "heap_bytes": 8201961472,

@@ -13,7 +13,8 @@ ash=("$deps"/libash-*.rlib)
 gguf=("$deps"/libgguf-*.rlib)
 [[ ${#ash[@]} == 1 && ${#gguf[@]} == 1 && -f ${ash[0]} && -f ${gguf[0]} ]]
 for shader in quant step coop; do
-  glslangValidator -V --target-env vulkan1.4 "crates/vulkan/$shader.comp" -o "$OUT_DIR/$shader.spv"
+  # Match gpu/build.rs. Some SPIR-V 1.6 emitters use LocalSizeId, which requires maintenance4.
+  glslangValidator -V --target-env vulkan1.4 --target-env spirv1.5 "crates/vulkan/$shader.comp" -o "$OUT_DIR/$shader.spv"
   spirv-val --target-env vulkan1.4 "$OUT_DIR/$shader.spv"
 done
 for name in qualify control; do
