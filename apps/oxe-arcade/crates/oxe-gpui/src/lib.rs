@@ -222,6 +222,9 @@ pub struct OxeArcadeView {
     agent_note: String,
     endpoint: Entity<InputState>,
     prompt: Entity<InputState>,
+    image_pointer: Entity<InputState>,
+    image_result: Option<(String, Json)>,
+    image_pending: bool,
     hub: Entity<InputState>,
     mesh: Entity<InputState>,
     source: Entity<InputState>,
@@ -434,6 +437,9 @@ impl OxeArcadeView {
             fleet: Fleet::default(),
             mesh: input("oxe://… or http://IP:port", String::new()),
             peer: input("Master oxe:// ID", String::new()),
+            image_pointer: input("Path or owner/repository", String::new()),
+            image_result: None,
+            image_pending: false,
             hub: input("https://huggingface.co/owner/repository", String::new()),
             source: input("Optional edit source · local PNG path", String::new()),
             join_key: cx.new(|cx| {
@@ -1091,6 +1097,35 @@ impl OxeArcadeView {
         self.work(label, cx, move |tx| {
             client::submit(&base, master.as_deref(), path, payload, tx)
         });
+    }
+    fn image_setup(&mut self, register: bool, cx: &mut Context<Self>) {
+        let input = self.image_pointer.read(cx).value().trim().to_owned();
+        if self.image_pending || input.is_empty() {
+            return;
+        }
+        if register
+            && !self.image_result.as_ref().is_some_and(|(source, r)| {
+                source == &input && r["local"] == true && r["readiness"] == "RunnableNow"
+            })
+        {
+            return;
+        }
+        self.image_pending = true;
+        self.image_result = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let source = input.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move { client::image_setup(&input, register) })
+                .await;
+            let _ = this.update(cx, |v, cx| {
+                v.image_pending = false;
+                v.image_result = Some((source, result.unwrap_or_else(|e| json!({"next_step": e}))));
+                cx.notify()
+            });
+        })
+        .detach()
     }
     fn export(&mut self, cx: &mut Context<Self>) {
         let Some(image) = self.png.clone() else {

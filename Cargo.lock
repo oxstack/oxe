@@ -1580,6 +1580,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "image-resolver"
+version = "0.8.0"
+dependencies = [
+ "image-spec",
+ "oxe-safetensors",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "ureq",
+]
+
+[[package]]
 name = "image-spec"
 version = "0.9.0"
 dependencies = [
@@ -2636,6 +2648,8 @@ dependencies = [
  "hyper",
  "hyper-util",
  "image-flow",
+ "image-resolver",
+ "image-spec",
  "iroh",
  "kernels-sys",
  "model",
