@@ -5760,7 +5760,8 @@ impl Qwen4Engine {
         };
 
         let experiment = mtp_info.and_then(|(_, depth)| {
-            let mut width = self.mtp.as_ref()?.budget?;
+            let mtp = self.mtp.as_ref()?;
+            let mut width = mtp.budget?;
             if cpu_tree {
                 width = spec_tree::cpu_width(
                     width,
@@ -5770,8 +5771,14 @@ impl Qwen4Engine {
                     sampler.is_none() && choose.is_none() && !self.is_fast_mode_active(),
                     pl_chosen,
                     self.spec_cost.marginal_verify_ms(6, 6., false),
+                    mtp.calibration.expensive_verify(),
                 )?;
             }
+            let depth = if cpu_tree {
+                depth.min(width - 1)
+            } else {
+                depth
+            };
             Some((width.min(1 + max_draft), depth))
         });
         let mut planned = None;
@@ -6460,8 +6467,13 @@ impl Qwen4Engine {
                     mean_unique,
                 );
             }
-            self.spec_cost
-                .observe_verify_tree(n, n_siblings, tv.elapsed().as_secs_f64() * 1e3);
+            let verify_ms = tv.elapsed().as_secs_f64() * 1e3;
+            self.spec_cost.observe_verify_tree(n, n_siblings, verify_ms);
+            if cpu_tree && planned.is_some() {
+                if let Some(m) = &mut self.mtp {
+                    m.calibration.observe_verify(n, verify_ms);
+                }
+            }
             path_len = walk_verified_tree_path_relaxed_v2(
                 vslice,
                 &parents[..n],
