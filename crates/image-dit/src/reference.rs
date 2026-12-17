@@ -256,7 +256,15 @@ fn lin1_stage(
 const TOKEN_GROUP: usize = 8;
 
 /// Attention output rows `[s, e)` (query tokens); keys and values run over all `n` tokens.
-fn attn_stage(d: Dims, q: &[f32], k: &[f32], v: &[f32], n: usize, s: usize, e: usize) -> Vec<f32> {
+pub(crate) fn attn_stage(
+    d: Dims,
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    n: usize,
+    s: usize,
+    e: usize,
+) -> Vec<f32> {
     let (h, hd) = (d.hidden, d.head_dim);
     let sqrt_hd = (hd as f32).sqrt();
     let mut out = vec![0f32; (e - s) * h];
@@ -363,8 +371,11 @@ pub(crate) fn layer_norm_modulate(x: &[f32], shift: &[f32], scale: &[f32], out: 
 
 /// In place: `x / sqrt(mean(x^2) + 1e-6)` over the slice (mean in f64), then times `scale[d]`.
 pub(crate) fn rms_norm_scale(x: &mut [f32], scale: &[f32]) {
+    rms_with_eps(x, scale, 1e-6)
+}
+pub(crate) fn rms_with_eps(x: &mut [f32], scale: &[f32], eps: f64) {
     let ms = x.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>() / x.len() as f64;
-    let denom = (ms + 1e-6).sqrt();
+    let denom = (ms + eps).sqrt();
     for (v, &sc) in x.iter_mut().zip(scale) {
         *v = ((*v as f64 / denom) as f32) * sc;
     }

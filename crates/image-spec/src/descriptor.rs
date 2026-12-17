@@ -98,7 +98,7 @@ pub struct VaeContract {
     pub packed_width: u64,
     pub reference_width: Option<u64>,
 }
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ImageSpec {
     pub variant: Variant,
     pub family: Family,
@@ -141,3 +141,6 @@ impl Family {
         }
     }
 }
+
+/// Transformer architecture, including canonical roles and alternate layouts.
+pub type ArchitectureSpec = ImageSpec;
