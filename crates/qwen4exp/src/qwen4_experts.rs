@@ -2579,6 +2579,29 @@ impl PrewarmCtl {
     }
 }
 
+#[test]
+fn verify_topk_nests_pause_and_waits_for_active_fill() {
+    let ctl = Arc::new(PrewarmCtl::new());
+    let outer = ctl.pause();
+    let fill = ctl.lock.lock().unwrap();
+    let worker = Arc::clone(&ctl);
+    let join = std::thread::spawn(move || crate::graph::verify_topk_invalid_shape(worker));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while ctl.pauses.load(SeqCst) == 1
+        && !join.is_finished()
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::yield_now();
+    }
+    let nested = ctl.pauses.load(SeqCst);
+    drop(fill);
+    join.join().unwrap();
+    assert_eq!(nested, 2);
+    assert_eq!(ctl.pauses.load(SeqCst), 1);
+    drop(outer);
+    assert_eq!(ctl.pauses.load(SeqCst), 0);
+}
+
 /// RAII guard pausing background pre-warm for the duration of an inference or mutation call.
 /// Holds an `Arc<PrewarmCtl>` so callers do not keep `&Qwen4Experts` borrowed across `&mut self`.
 pub struct PrewarmPauseGuard {
@@ -10800,9 +10823,9 @@ mod tests {
                 bytes
             };
             let raw = blocks(ROWS * (k / 64), 18);
-            let acts: Vec<_> = (0..9).map(|_| blocks(k / 32, 34)).collect();
+            let acts: Vec<_> = (0..25).map(|_| blocks(k / 32, 34)).collect();
             let inputs: Vec<_> = acts.iter().map(|a| a.as_ptr()).collect();
-            let mut expected = [[0f32; ROWS]; 9];
+            let mut expected = [[0f32; ROWS]; 25];
             for (lane, act) in acts.iter().enumerate() {
                 for (row, weights) in raw.chunks_exact(stride).enumerate() {
                     let mut sum = 0f32;
@@ -10824,8 +10847,8 @@ mod tests {
                     expected[lane][row] = sum;
                 }
             }
-            for lanes in 1..=9 {
-                let mut actual = [[f32::NAN; ROWS]; 9];
+            for lanes in 1..=25 {
+                let mut actual = [[f32::NAN; ROWS]; 25];
                 let outs: Vec<_> = actual[..lanes].iter_mut().map(|a| a.as_mut_ptr()).collect();
                 // SAFETY: complete native rows, one full Q8_0 activation
                 // per lane and disjoint ROWS-element output buffers.
@@ -10912,7 +10935,13 @@ mod tests {
                             &outs,
                         );
                     }
-                    assert_eq!(refs[..width], actual[..width]);
+                    for lane in 0..width {
+                        assert_eq!(
+                            refs[lane].map(f32::to_bits),
+                            actual[lane].map(f32::to_bits),
+                            "{w:?} k={k} width={width} lane={lane}"
+                        );
+                    }
                 }
             }
         }

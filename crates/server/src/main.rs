@@ -1765,7 +1765,7 @@ fn main() {
             let qwen4_spec_depth = match spec_mtp {
                 Some(false) => 0,
                 _ if qwen4_is_dflash2 => draft_n_max.unwrap_or(7).clamp(1, 7),
-                _ => draft_n_max.unwrap_or(3).min(4),
+                _ => draft_n_max.unwrap_or(3).min(5),
             };
             let mut extra_vocab_ids = Vec::<i32>::new();
             for name in [
@@ -2033,6 +2033,46 @@ struct PrefixOpts {
     /// `--prefix-cache-save-floor-mib` in bytes (0 = off)
     save_floor_bytes: u64,
     model: std::path::PathBuf,
+}
+
+// Only persistence has a deadline. Device owners must finish unwinding
+// before teardown, including when the worker panicked while holding the lock.
+fn shutdown_worker<W>(
+    worker: &std::sync::Mutex<W>,
+    deadline: std::time::Instant,
+    persist: impl FnOnce(&mut W),
+    release: impl FnOnce(&mut W),
+) -> std::sync::MutexGuard<'_, W> {
+    let lock = worker.lock();
+    let clean = lock.is_ok();
+    let mut w = lock.unwrap_or_else(|p| p.into_inner());
+    if clean && std::time::Instant::now() < deadline {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| persist(&mut w)));
+    }
+    release(&mut w);
+    w
+}
+
+#[test]
+fn shutdown_waits_for_busy_worker_after_write_deadline() {
+    let worker = std::sync::Mutex::new(0);
+    std::thread::scope(|scope| {
+        let mut busy = worker.lock().unwrap();
+        let shutdown = scope.spawn(|| {
+            let w = shutdown_worker(
+                &worker,
+                std::time::Instant::now(),
+                |_| panic!("late write"),
+                |n| *n += 1,
+            );
+            assert_eq!(*w, 2);
+            assert!(worker.try_lock().is_err());
+        });
+        *busy = 1;
+        drop(busy);
+        shutdown.join().unwrap();
+    });
+    assert_eq!(worker.into_inner().unwrap(), 2);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2352,8 +2392,11 @@ fn serve<E: Engine>(
         // acquiring the worker so shutdown flushes state and releases accelerators cleanly.
         st_term.fair.cancel_all();
         st_term.batch.cancel_all();
-        loop {
-            if let Ok(mut w) = st_term.worker.try_lock() {
+        // Hold the worker through exit so a queued request cannot reopen a device.
+        let _worker = shutdown_worker(
+            &st_term.worker,
+            deadline,
+            |w| {
                 if session_cache || warm_file || state_cache {
                     for l in w.shutdown_writes(state_cache, session_cache, t0, deadline, &mut |w| {
                         w.persist_sessions()
@@ -2361,15 +2404,9 @@ fn serve<E: Engine>(
                         eprintln!("oxe-server: {l}");
                     }
                 }
-                w.engine.release_accelerators();
-                break;
-            }
-            if std::time::Instant::now() >= deadline {
-                eprintln!("oxe-server: shutdown: worker still busy after 2.5 s, exiting cleanly (last checkpointed state stays valid)");
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
+            },
+            |w| w.engine.release_accelerators(),
+        );
         std::process::exit(0);
     });
     let rt = tokio::runtime::Builder::new_multi_thread()

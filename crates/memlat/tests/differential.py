@@ -64,6 +64,9 @@ def execute(root, args):
                '--ro-bind', str(root/'modules'), '/usr/lib/modules',
                '--bind', str(root/'locks'), '/run/lock', '--unshare-net',
                '--setenv', 'HOME', FIXTURE+'/home', '--setenv', 'PATH', FIXTURE+'/bin:/usr/bin:/bin']
+    # The private tmpfs hides Cargo executables built under /tmp. Expose only the test binary.
+    if Path(RUST).is_relative_to('/tmp'):
+        command += ['--ro-bind', RUST, RUST]
     command += [RUST] + args + ([] if args in (['--help'], ['bogus'], ['enable','extra'], ['--policy']) else ['--policy', '/boot/policy.json'])
     return subprocess.run(command, capture_output=True, timeout=30)
 

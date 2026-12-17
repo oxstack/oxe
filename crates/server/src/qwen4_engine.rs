@@ -6,15 +6,19 @@ pub mod extent_tree;
 mod native_sam;
 #[path = "proposal_spans.rs"]
 pub mod proposal_spans;
+#[path = "qwen4_batch.rs"]
+pub mod qwen4_batch;
 #[path = "route_repair.rs"]
 pub mod route_repair;
+#[path = "spec_tree.rs"]
+mod spec_tree;
 use model::dflash::horizon;
 
 use crate::engine::{Engine, EngineError, FastMode, Result};
 use proposal_spans::{Source, Trie};
 use qwen4exp::graph::{FgOptions, GraphCtx, GraphModel};
 use std::collections::{HashMap, HashSet};
-use std::io::{ErrorKind, Read, Write};
+use std::io::{Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
@@ -203,7 +207,6 @@ impl Qwen4SpecCost {
     }
 
     #[inline]
-    #[cfg(test)]
     fn predict_verify_tree_ms(&self, width: usize, n_siblings: usize) -> f64 {
         self.inner.predict_verify_tree_ms(width, n_siblings)
     }
@@ -1022,6 +1025,9 @@ impl SpecRewindWindow {
 }
 
 struct Qwen4Mtp {
+    calibration: spec_tree::Calibration,
+    budget: Option<usize>,
+    trace_tree: bool,
     h_dim: usize,
     depth: usize,
     max_depth: usize,
@@ -1038,8 +1044,17 @@ struct Qwen4Mtp {
 
 impl Qwen4Mtp {
     fn new(h_dim: usize, depth: usize, max_depth: usize) -> Self {
+        let budget = spec_tree::budget();
+        let slots = if budget.is_some() {
+            10
+        } else {
+            MTP_TREE_MAX_NODES
+        };
         Self {
             h_dim,
+            calibration: Default::default(),
+            budget,
+            trace_tree: std::env::var_os("OXE_MTP_TREE_TRACE").is_some(),
             depth: depth.clamp(1, max_depth),
             max_depth,
             pending_h: vec![0.0; h_dim],
@@ -1047,7 +1062,7 @@ impl Qwen4Mtp {
             synced: true,
             pending_catchup: None,
             last_toks: Vec::new(),
-            h_tree: vec![0.0; MTP_TREE_MAX_NODES * h_dim],
+            h_tree: vec![0.0; slots * h_dim],
             h_batch_in: vec![0.0; 3 * h_dim],
             h_batch_out: vec![0.0; 3 * h_dim],
             cum_accept: MTP_CUM_PRIOR,
@@ -3309,7 +3324,7 @@ impl Qwen4Engine {
                 Ok(()) => {
                     qwen4exp::mtp_graph::set_verify_cache(true);
                     let h_dim = ctx.h_dim();
-                    let d = spec_depth.clamp(1, 4);
+                    let d = spec_depth.clamp(1, if spec_tree::budget().is_some() { 5 } else { 4 });
                     eprintln!(
                         "qwen4-mtp: enabled built-in blk.40 head (depth={d}, h_dim={h_dim}, draft_vocab=16384)"
                     );
@@ -5730,12 +5745,114 @@ impl Qwen4Engine {
             res.map_err(EngineError)
         };
 
+        let experiment = mtp_info.and_then(|(_, depth)| {
+            self.mtp
+                .as_ref()?
+                .budget
+                .map(|w| (w.min(1 + max_draft), depth))
+        });
+        let mut planned = None;
         if let Some(block) = triple {
             for i in 1..16 {
                 vtoks[i] = block[i] as i32;
                 parents[i] = (i - 1) as i32;
             }
             n_nodes = 16;
+        } else if let Some((width, depth)) = experiment {
+            let started = std::time::Instant::now();
+            let mut ids = [0; 3];
+            let mut probs = [0.; 3];
+            run_mtp_root(self, token as i32, &mut ids, &mut probs)?;
+            ran_mtp_root = true;
+            let m = self.mtp.as_mut().unwrap();
+            let h = m.h_dim;
+            let mut plan = spec_tree::Plan::new(token, choose.is_some() || sampler.is_some());
+            plan.expand(&m.calibration, 0, &ids, &probs);
+            // Scratch KV cells are distinct even when two siblings share a position.
+            // Slot zero is the committed root. At most 3+2+2+2 temporary slots.
+            let mut slot = [0usize; model::dflash::TREE_DP_MAX_CAND];
+            let mut used = 0;
+            for d in 1..depth {
+                let beam = plan.beam(d, avail - used);
+                let count = beam.len();
+                if count == 0 {
+                    break;
+                }
+                let mut inputs = [0; 3];
+                let mut cells = [0; 3];
+                let mut ancestors = [0; 9];
+                let mut outputs = [0; 9];
+                let mut scores = [0.; 9];
+                for (j, &node) in beam.iter().enumerate() {
+                    inputs[j] = plan.token(node) as i32;
+                    let mut p = plan.parent(node);
+                    let start = slot[p] * h;
+                    m.h_batch_in[j * h..][..h].copy_from_slice(&m.h_tree[start..][..h]);
+                    for a in (0..d - 1).rev() {
+                        ancestors[j * (d - 1) + a] = (pos + slot[p]) as u32;
+                        p = plan.parent(p);
+                    }
+                    used += 1;
+                    slot[node] = used;
+                    cells[j] = (pos + used) as u32;
+                }
+                let td = std::time::Instant::now();
+                self.ctx
+                    .mtp_step_batch_topk(
+                        &inputs[..count],
+                        &m.h_batch_in,
+                        pos,
+                        pos + d,
+                        &cells[..count],
+                        &ancestors,
+                        &[(d - 1) as i32; 3][..count],
+                        d - 1,
+                        self.threads,
+                        3,
+                        &mut outputs,
+                        &mut scores,
+                        &mut m.h_batch_out,
+                    )
+                    .map_err(EngineError)?;
+                self.spec_cost
+                    .observe_draft(td.elapsed().as_secs_f64() * 1e3);
+                for (j, &node) in beam.iter().enumerate() {
+                    m.h_tree[slot[node] * h..][..h].copy_from_slice(&m.h_batch_out[j * h..][..h]);
+                    plan.expand(&m.calibration, node, &outputs[j * 3..], &scores[j * 3..]);
+                }
+            }
+            for copy in copies.iter().flatten() {
+                plan.hint(&copy.tokens, copy.confidence, depth);
+            }
+            let mut tail = [0; crate::workspace_sam::SAM_QUERY_WINDOW];
+            let len = build_workspace_sam_tail(&self.lookup.toks, token, &mut tail);
+            if let Some(v) = self
+                .lexicon
+                .prompt_hint(&self.lookup.toks, &tail[..len], depth)
+            {
+                plan.hint(&v, 0.55, depth);
+            }
+            if let Some(scope) = &self.sam_scope {
+                if let Some((len, v)) = scope.slot_hint(&self.lexicon, &tail[..len], depth) {
+                    plan.hint(
+                        &v,
+                        self.lookup.race.candidate(1, len, Vec::new()).confidence,
+                        depth,
+                    );
+                }
+            }
+            let draft_ms = started.elapsed().as_secs_f64() * 1e3;
+            let tree = plan
+                .pack(width, depth, |n, s| {
+                    draft_ms + self.spec_cost.predict_verify_tree_ms(n, s)
+                })
+                .ok_or_else(|| EngineError("invalid native MTP tree".into()))?;
+            n_nodes = tree.tokens().len();
+            parents[..n_nodes].copy_from_slice(tree.parents());
+            for (dst, &id) in vtoks.iter_mut().zip(tree.tokens()) {
+                *dst = id as i32
+            }
+            planned = Some(plan);
         } else if let Some(pl_n) = pl_chosen {
             // Fast path: high-confidence verbatim copy streak -> pure zero-cost PromptLookup chain.
             if selected.is_some()
@@ -6379,6 +6496,9 @@ impl Qwen4Engine {
             self.lookup.observe(pl_branch_len, pl_acc);
         }
         if let Some(m) = &mut self.mtp {
+            if m.trace_tree && planned.is_none() {
+                eprintln!("mtp-tree {n} {commit_m} [-1, -1, -1, -1, -1]");
+            }
             if !ran_mtp_root {
                 if m.synced {
                     let append_existing = matches!(
@@ -6404,7 +6524,12 @@ impl Qwen4Engine {
                     }
                 }
             } else {
-                if !used_pl {
+                if let Some(plan) = planned {
+                    let curve = plan.observe(&mut m.calibration, &argmaxes);
+                    if m.trace_tree {
+                        eprintln!("mtp-tree {n} {commit_m} {curve:?}");
+                    }
+                } else if !used_pl {
                     m.observe(max_tree_depth.max(accepted), accepted);
                 }
                 // Position `pos` was already written by draft step i=0 from exact `(token, pending_h)`.
@@ -6690,6 +6815,7 @@ impl Engine for Qwen4Engine {
             m.pending_h.fill(0.0);
             m.pending_catchup = None;
             m.cum_accept = MTP_CUM_PRIOR;
+            m.calibration = Default::default();
             m.synced = self.ctx.mtp_init().is_ok();
         }
         if let Some(df) = &mut self.dflash2 {
@@ -6837,7 +6963,11 @@ impl Engine for Qwen4Engine {
         // the selected tree. With a fixed seed, keep the serial target RNG
         // stream independent of timing and session history. Point proposals
         // use the target CDF for both acceptance and residual sampling.
-        if self.dflash2.is_some() || self.mtp.is_none() || sampler.p.has_fixed_seed() {
+        if self.dflash2.is_some()
+            || self.mtp.is_none()
+            || sampler.p.has_fixed_seed()
+            || self.mtp.as_ref().is_some_and(|m| m.budget.is_some())
+        {
             let rank = if !sampler.p.adjusts_logits() && sampler.p.temperature > 0.0 {
                 sampler.p.top_k
             } else {
@@ -7019,6 +7149,9 @@ impl Engine for Qwen4Engine {
     fn set_sam_scope(&mut self, scope: Option<crate::workspace_sam::WorkspaceSamScope>) {
         self.tree_budget = Default::default();
         self.lookup.race = Default::default();
+        if let Some(m) = &mut self.mtp {
+            m.calibration = Default::default();
+        }
         self.sam_scope_new_turn = scope.is_some();
         self.sam_scope = scope;
     }
@@ -7032,6 +7165,9 @@ impl Engine for Qwen4Engine {
     }
     fn restore(&mut self, s: &Self::Snapshot) -> Result<()> {
         let prev_pos = self.ctx.pos();
+        self.ctx
+            .restore_recurrent(s.pos, &s.rec)
+            .map_err(EngineError)?;
         self.repair = None;
         self.extent = None;
         self.spec_win.invalidate();
@@ -7039,9 +7175,6 @@ impl Engine for Qwen4Engine {
         if self.sam_scope.is_some() {
             self.sam_scope_new_turn = true;
         }
-        self.ctx
-            .restore_recurrent(s.pos, &s.rec)
-            .map_err(EngineError)?;
         if prev_pos > s.pos.saturating_add(256) || s.pos < 64 {
             self.spec_cost.reset();
         }
@@ -7155,6 +7288,13 @@ impl Engine for Qwen4Engine {
             .mtp
             .as_ref()
             .map(|_| self.ctx.mtp_compact_bytes_at(n_pos));
+        qwen4exp::qwen4_experts::Qwen4Experts::admit_restore(&[
+            expected_rec,
+            16 * n_pos,
+            expected_mtp.unwrap_or_default(),
+            8 * mtp_h_dim.unwrap_or_default(),
+        ])
+        .map_err(EngineError)?;
         let (rec, toks, mtp_opt) = read_qwen4_snap(
             r,
             n_pos,
@@ -7199,9 +7339,10 @@ impl Engine for Qwen4Engine {
             m.pending_catchup = None;
             m.synced = false;
             if let Some((mtp_buf, h)) = mtp_opt {
-                self.ctx
-                    .mtp_load_compact(n_pos, &mtp_buf)
-                    .map_err(EngineError)?;
+                if let Err(e) = self.ctx.mtp_load_compact(n_pos, &mtp_buf) {
+                    self.ctx.poison_restore();
+                    return Err(EngineError(e));
+                }
                 m.pending_h.copy_from_slice(&h);
                 m.synced = true;
             }
@@ -7269,6 +7410,20 @@ impl Engine for Qwen4Engine {
         if u64::from_le_bytes(size) != expected as u64 {
             return Err(EngineError("Qwen4 cache state length mismatch".into()));
         }
+        let mtp_layout = self
+            .mtp
+            .as_ref()
+            .map(|m| (self.ctx.mtp_compact_bytes_at(n_pos), 4 * m.h_dim));
+        let (mtp_len, hidden_len) = mtp_layout.unwrap_or_default();
+        // Token bytes, parsed IDs, lookup IDs and the graph's token vector.
+        qwen4exp::qwen4_experts::Qwen4Experts::admit_restore(&[
+            expected,
+            16 * n_pos,
+            4 * self.logits.len(),
+            mtp_len,
+            hidden_len,
+        ])
+        .map_err(EngineError)?;
         let mut token_bytes = vec![0; 4 * n_pos];
         r.read_exact(&mut token_bytes).map_err(state_io_error)?;
         let tokens = token_bytes
@@ -7282,10 +7437,35 @@ impl Engine for Qwen4Engine {
         r.read_exact(&mut state).map_err(state_io_error)?;
         let mut logits = vec![0; 4 * self.logits.len()];
         r.read_exact(&mut logits).map_err(state_io_error)?;
+        if logits
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|b| f32::from_le_bytes(*b).is_nan())
+        {
+            return Err(EngineError("NaN in checkpoint logits".into()));
+        }
+        drop(token_bytes);
+        let head = read_checkpoint_head(r, mtp_layout)?;
         let prev_pos = self.ctx.pos();
         self.ctx
             .load_compact(&tokens, &state)
             .map_err(EngineError)?;
+        drop(state);
+        if let Some(m) = &mut self.mtp {
+            m.pending_catchup = None;
+            m.synced = false;
+            if let Some(head) = head {
+                if let Err(e) = self.ctx.mtp_load_compact(n_pos, &head.state) {
+                    self.ctx.poison_restore();
+                    return Err(EngineError(e));
+                }
+                for (v, b) in m.pending_h.iter_mut().zip(head.hidden.chunks_exact(4)) {
+                    *v = f32::from_le_bytes(b.try_into().unwrap());
+                }
+                m.synced = true;
+            }
+        }
         for (value, bytes) in self.logits.iter_mut().zip(logits.chunks_exact(4)) {
             *value = f32::from_le_bytes(bytes.try_into().unwrap());
         }
@@ -7317,42 +7497,70 @@ impl Engine for Qwen4Engine {
             df.hot_vocab.reset();
             df.hot_vocab.observe(&u32_toks);
         }
-        if let Some(m) = &mut self.mtp {
-            m.pending_catchup = None;
-            m.synced = false;
-            let mut magic = [0u8; 4];
-            match r.read_exact(&mut magic) {
-                Ok(()) if &magic == MTP_STATE_MAGIC => {
-                    let mut mlen_b = [0u8; 8];
-                    r.read_exact(&mut mlen_b).map_err(state_io_error)?;
-                    let mlen = u64::from_le_bytes(mlen_b) as usize;
-                    let expected_mtp = self.ctx.mtp_compact_bytes_at(n_pos);
-                    if mlen != expected_mtp {
-                        return Err(EngineError(format!(
-                            "Qwen4 MTP cache length mismatch: got {mlen}, expected {expected_mtp}"
-                        )));
-                    }
-                    let mut mtp_buf = vec![0u8; mlen];
-                    r.read_exact(&mut mtp_buf).map_err(state_io_error)?;
-                    let mut h_bytes = vec![0u8; 4 * m.h_dim];
-                    r.read_exact(&mut h_bytes).map_err(state_io_error)?;
-                    self.ctx
-                        .mtp_load_compact(n_pos, &mtp_buf)
-                        .map_err(EngineError)?;
-                    for (v, b) in m.pending_h.iter_mut().zip(h_bytes.chunks_exact(4)) {
-                        *v = f32::from_le_bytes(b.try_into().unwrap());
-                    }
-                    m.synced = true;
-                }
-                Ok(_) => {
-                    return Err(EngineError("Qwen4 cache trailing magic invalid".into()));
-                }
-                Err(e) if e.kind() == ErrorKind::UnexpectedEof => {}
-                Err(e) => return Err(state_io_error(e)),
-            }
-        }
         Ok(())
     }
+}
+
+struct CheckpointHead {
+    state: Vec<u8>,
+    hidden: Vec<u8>,
+}
+
+fn read_checkpoint_head(
+    r: &mut dyn Read,
+    layout: Option<(usize, usize)>,
+) -> Result<Option<CheckpointHead>> {
+    let mut magic = [0; 4];
+    // Only a clean EOF means an older checkpoint without an MTP suffix.
+    if r.read(&mut magic[..1]).map_err(state_io_error)? == 0 {
+        return Ok(None);
+    }
+    r.read_exact(&mut magic[1..]).map_err(state_io_error)?;
+    if &magic != MTP_STATE_MAGIC {
+        return Err(EngineError("Qwen4 cache trailing magic invalid".into()));
+    }
+    let (expected, hidden_len) =
+        layout.ok_or_else(|| EngineError("unexpected MTP state".into()))?;
+    let mut size = [0; 8];
+    r.read_exact(&mut size).map_err(state_io_error)?;
+    if u64::from_le_bytes(size) != expected as u64 {
+        return Err(EngineError("Qwen4 MTP cache length mismatch".into()));
+    }
+    let mut state = vec![0; expected];
+    let mut hidden = vec![0; hidden_len];
+    r.read_exact(&mut state).map_err(state_io_error)?;
+    r.read_exact(&mut hidden).map_err(state_io_error)?;
+    if hidden
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|b| !f32::from_le_bytes(*b).is_finite())
+    {
+        return Err(EngineError("non-finite MTP hidden state".into()));
+    }
+    if r.read(&mut magic[..1]).map_err(state_io_error)? != 0 {
+        return Err(EngineError("trailing Qwen4 checkpoint bytes".into()));
+    }
+    Ok(Some(CheckpointHead { state, hidden }))
+}
+
+#[test]
+fn checkpoint_head_rejects_every_partial_suffix() {
+    let layout = Some((3, 4));
+    let mut data = MTP_STATE_MAGIC.to_vec();
+    data.extend_from_slice(&3u64.to_le_bytes());
+    data.extend_from_slice(&[1; 7]);
+    assert!(read_checkpoint_head(&mut &data[..0], layout)
+        .unwrap()
+        .is_none());
+    for end in 1..data.len() {
+        assert!(read_checkpoint_head(&mut &data[..end], layout).is_err());
+    }
+    assert!(read_checkpoint_head(&mut &data[..], layout)
+        .unwrap()
+        .is_some());
+    data[4] = 4;
+    assert!(read_checkpoint_head(&mut &data[..], layout).is_err());
 }
 
 fn write_f32_le(w: &mut dyn Write, xs: &[f32]) -> std::io::Result<()> {
@@ -8214,7 +8422,7 @@ mod tests {
         engine.prefill(&prompt).unwrap();
         // Graph tracing changes Qwen4 fusion selection. Both arms must
         // run the normal executor with identical graph and prompt settings.
-        let (prefix, checkpoint) = engine.ctx.save_compact();
+        let (prefix, checkpoint) = engine.ctx.save_compact().unwrap();
         for &id in &ids {
             reference.extend_from_slice(engine.prefill(&[id as u32]).unwrap());
         }
@@ -8309,7 +8517,7 @@ mod tests {
                     );
                 }
                 engine.ctx.commit_tree(&path).unwrap();
-                let _ = engine.ctx.save_compact();
+                let _ = engine.ctx.save_compact().unwrap();
                 engine.ctx.rewind(3).unwrap();
                 engine
                     .ctx
@@ -8375,6 +8583,9 @@ mod tests {
         let mut restored = Qwen4Engine::open(path, 256, 4, 6).unwrap();
         assert!(restored.load_state(&mut &checkpoint[..], 257).is_err());
         assert!(restored.load_state(&mut &checkpoint[..8], 4).is_err());
+        let mut malformed = checkpoint.clone();
+        malformed.push(b'M');
+        assert!(restored.load_state(&mut &malformed[..], 4).is_err());
         assert_eq!(restored.n_past(), 0);
         restored.load_state(&mut &checkpoint[..], 4).unwrap();
         assert_eq!(restored.n_past(), 4);

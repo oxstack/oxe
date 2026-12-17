@@ -495,10 +495,12 @@ struct fg_ctx {
     double ex_stats[3] = {};           // graphs scheduled, nodes, barriers (last schedule)
     // serving abort (fg_ctx_set_abort): checked by ggml between graph nodes; an aborted decode leaves the recurrent
     // state half-updated, so the context refuses decodes (rs_dirty) until fg_ctx_restore_recurrent / fg_ctx_clear
-    const volatile unsigned char * abort_flag = nullptr; // a Rust AtomicBool (one byte)
+    const unsigned char * abort_flag = nullptr; // a Rust AtomicBool (one byte)
     // tokens the per-token expert op may take (FG_EXP_CAP query at each graph build; wider -> batched op)
     int per_tok_cap = 1 << 30;
     bool rs_dirty = false;
+    bool restore_failed = false; // unlike decode cancellation, only clear can recover
+
     bool ple_prelaunched = false;
     // FD-1 trace (fg_ctx_set_trace; executor runs only): per node kind {calls, work ms, graph-barrier wait ms, nodes}
     // summed per token over threads / nth; fused-phase counters of the last graph build
@@ -15204,8 +15206,9 @@ void fg_ctx_clear(fg_ctx * c) {
     if (c->pk_sbuf) {
         fg_madvise_dontneed(ggml_backend_buffer_get_base(c->pk_sbuf), ggml_backend_buffer_get_size(c->pk_sbuf));
     }
+    c->restore_failed = false;
     if (c->kv_paged && c->kv_pager.truncate_to) {
-        c->kv_pager.truncate_to(0, c->kv_pager.userdata);
+        c->restore_failed = c->kv_pager.truncate_to(0, c->kv_pager.userdata) != 0;
     }
     c->toks.clear();
     c->fresh = true;
@@ -15237,11 +15240,15 @@ size_t fg_ctx_release_prefill_scratch(fg_ctx * c) {
     return freed;
 }
 
-static bool fg_abort_cb(void * d) { return *(const volatile unsigned char *) d != 0; }
+// Same size and alignment as Rust AtomicBool. The flag carries no payload.
+static bool fg_cancelled(const unsigned char * flag) {
+    return flag && __atomic_load_n(flag, __ATOMIC_RELAXED) != 0;
+}
+static bool fg_abort_cb(void * d) { return fg_cancelled((const unsigned char *) d); }
 
 // serving cancel: ggml checks *flag between graph nodes (a routed-expert node can run for a while in prefill, so the
 // latency is up to one node, ~1 layer). nullptr = off.
-void fg_ctx_set_abort(fg_ctx * c, const volatile unsigned char * flag) {
+void fg_ctx_set_abort(fg_ctx * c, const unsigned char * flag) {
     c->abort_flag = flag;
     ggml_backend_cpu_set_abort_callback(c->backend, flag ? fg_abort_cb : nullptr, (void *) flag);
 }
@@ -15257,7 +15264,7 @@ int fg_selftest_abort(void) {
     for (int i = 0; i < 64; ++i) y = ggml_scale(ctx, y, 1.0f);
     ggml_cgraph * gf = ggml_new_graph(ctx);
     ggml_build_forward_expand(gf, y);
-    volatile unsigned char flag = 0;
+    unsigned char flag = 0;
     ggml_backend_cpu_set_abort_callback(be, fg_abort_cb, (void *) &flag);
     const ggml_status s0 = ggml_backend_graph_compute(be, gf);
     flag = 1;
@@ -15331,6 +15338,7 @@ void fg_ctx_set_dual_microbatch(fg_ctx * c, int on) {
 size_t fg_ctx_state_bytes(const fg_ctx * c) { return ggml_backend_buffer_get_size(c->sbuf); }
 
 int fg_ctx_copy_state(fg_ctx * dst, const fg_ctx * src) {
+    if (dst->restore_failed || src->restore_failed || src->rs_dirty) return -7;
     if (dst->m != src->m || dst->n_ctx != src->n_ctx) return -1;
     if (dst->kv_k_type != src->kv_k_type || dst->kv_v_type != src->kv_v_type) return -2;
     if (!dst->kv_paged && !src->kv_paged &&
@@ -15338,6 +15346,7 @@ int fg_ctx_copy_state(fg_ctx * dst, const fg_ctx * src) {
     if (dst->kv_sbuf_off != src->kv_sbuf_off) return -2;
     src->finish_recurrent();
     dst->finish_recurrent();
+    dst->restore_failed = true;
     dst->pend.rewind_ok = false;
     const uint32_t pos = (uint32_t) src->toks.size();
     // Copy recurrent state in full, and only active [0..pos) rows of each KV/indexer tensor so
@@ -15431,6 +15440,7 @@ int fg_ctx_copy_state(fg_ctx * dst, const fg_ctx * src) {
     }
     dst->toks = src->toks;
     dst->fresh = src->fresh;
+    dst->restore_failed = false;
     return 0;
 }
 
@@ -15488,15 +15498,17 @@ void fg_ctx_save_recurrent(const fg_ctx * c, void * buf) {
 #pragma omp parallel for schedule(static) num_threads(nv < 6 ? (nv > 0 ? nv : 1) : 6)
     for (int i = 0; i < nv; ++i) std::memcpy((char *) buf + offs[i], v[i].first, v[i].second);
 }
+void fg_ctx_poison_restore(fg_ctx * c) { c->restore_failed = true; }
 int fg_ctx_restore_recurrent(fg_ctx * c, const void * buf, uint32_t pos) {
+    if (c->restore_failed) return -7;
     c->finish_recurrent();
     if (pos > c->toks.size()) return -1;
+    if (c->kv_paged && c->kv_pager.truncate_to) {
+        if (c->kv_pager.truncate_to(pos, c->kv_pager.userdata) != 0) { c->restore_failed = true; return -2; }
+    }
     c->gdn_bank = 0;
     const char * p = (const char *) buf;
     for (const auto & e : recurrent_slices(c)) { std::memcpy(e.first, p, e.second); p += e.second; }
-    if (c->kv_paged && c->kv_pager.truncate_to) {
-        if (c->kv_pager.truncate_to(pos, c->kv_pager.userdata) != 0) return -2;
-    }
     c->toks.resize(pos);
     c->fresh = pos == 0;
     c->rs_dirty = false;
@@ -15989,7 +16001,8 @@ size_t fg_ctx_compact_bytes(fg_ctx * c, uint32_t pos) {
     compact_walk(c, pos, [&](char *, size_t b) { n += b; });
     return n;
 }
-void fg_ctx_save_compact(fg_ctx * c, void * buf) {
+int fg_ctx_save_compact(fg_ctx * c, void * buf) {
+    if (c->restore_failed || c->rs_dirty) return -7;
     c->finish_recurrent();
     char * p = (char *) buf;
     if (c->kv_paged) {
@@ -16001,14 +16014,15 @@ void fg_ctx_save_compact(fg_ctx * c, void * buf) {
             }
             return 0;
         };
-        fg_ctx_save_compact_cb(c, cb, &p);
-        return;
+        return fg_ctx_save_compact_cb(c, cb, &p);
     }
     compact_walk(c, (uint32_t) c->toks.size(), [&](char * d, size_t b) { std::memcpy(p, d, b); p += b; });
+    return 0;
 }
 // FP-2 (v0.1.3): the bytes of fg_ctx_save_compact region by region through `cb` (no buffer of the whole state);
 // stops at the first non-zero return of `cb` and returns it.
 int fg_ctx_save_compact_cb(fg_ctx * c, int (*cb)(void * user, const char * data, size_t n), void * user) {
+    if (c->restore_failed || c->rs_dirty) return -7;
     c->finish_recurrent();
     int rc = 0;
     if (c->kv_paged) {
@@ -16064,9 +16078,12 @@ int fg_ctx_save_compact_cb(fg_ctx * c, int (*cb)(void * user, const char * data,
     return rc;
 }
 int fg_ctx_load_compact(fg_ctx * c, const void * buf, uint32_t pos) {
+    if (c->restore_failed) return -7;
+    if (pos > c->n_ctx || !buf) return -1;
     c->finish_recurrent();
+    c->restore_failed = true;
+    c->pend.active = false;
     c->invalidate_bounds();
-    if (pos > c->n_ctx) return -1;
     c->pend.rewind_ok = false;
     c->gdn_bank = 0;
     const char * p = (const char *) buf;
@@ -16130,6 +16147,8 @@ int fg_ctx_load_compact(fg_ctx * c, const void * buf, uint32_t pos) {
             std::memcpy(pk_base + (size_t) ip * pk_nb1, ik_base + rep * ik_nb1 + off_pool, pk_nb1);
         }
     }
+    c->restore_failed = false;
+    c->rs_dirty = false;
     return 0;
 }
 
@@ -16245,9 +16264,20 @@ decltype(fg_q2_grouped) fg_q2_0_1, fg_q2_0_2, fg_q2_0_3, fg_q2_0_4,
 void fg_q2_rows(int type, size_t k, const uint8_t * weights, size_t rows, const uint8_t * const * acts,
                 float * const * outs, size_t lanes) {
 #if defined(__linux__) && defined(__aarch64__)
+    // FG_Q2_WIDE is a lab build only. See V090-Q2-WIDE-TILING-AND-STREAM-GOVERNOR.
     // Constant lane counts let the compiler keep each dot in registers.
     // Reuse the grouped block loop and its ordered FP fold.
     if (type == GGML_TYPE_Q2_K) {
+#if defined(FG_Q2_WIDE) && defined(__GNUC__) && !defined(__clang__)
+        // Preserve the grouped tile boundaries and finish in the same
+        // fixed-width dispatcher as a standalone tail.
+        while (lanes > 8) {
+            fg_q2_tile(GGML_TYPE_Q2_K, k, weights, rows, acts, outs, 8, true);
+            acts += 8;
+            outs += 8;
+            lanes -= 8;
+        }
+#endif
         switch (lanes) {
             case 1: return fg_q2_tile(GGML_TYPE_Q2_K, k, weights, rows, acts, outs, 1);
 #if defined(__GNUC__) && !defined(__clang__)
@@ -16262,14 +16292,21 @@ void fg_q2_rows(int type, size_t k, const uint8_t * weights, size_t rows, const 
         }
     }
 #ifdef FG_Q2_0_ASM
-    // Both assembly loops count down from a positive trip count. Leave
-    // larger batches on the existing multi-tile path.
-    if (type == GGML_TYPE_Q2_0 && lanes >= 1 && lanes <= 8 && rows && k && k % 64 == 0) {
+    // Both assembly loops count down from a positive trip count.
+    if (type == GGML_TYPE_Q2_0 && lanes && rows && k && k % 64 == 0) {
         static decltype(&fg_q2_grouped) const kernels[] = {
             fg_q2_0_1, fg_q2_0_2, fg_q2_0_3, fg_q2_0_4,
             fg_q2_0_5, fg_q2_0_6, fg_q2_0_7, fg_q2_0_8,
         };
-        return kernels[lanes - 1](type, k, weights, rows, acts, outs, lanes);
+        if (lanes <= 8) return kernels[lanes - 1](type, k, weights, rows, acts, outs, lanes);
+#ifdef FG_Q2_WIDE
+        for (size_t off = 0; off < lanes;) {
+            const size_t chunk = std::min<size_t>(8, lanes - off);
+            kernels[chunk - 1](type, k, weights, rows, acts + off, outs + off, chunk);
+            off += chunk;
+        }
+        return;
+#endif
     }
 #endif
     fg_q2_grouped(type, k, weights, rows, acts, outs, lanes);
@@ -16688,7 +16725,7 @@ static void ex_run_worker(int ith, int nth, fg_ex_barrier_fn barrier, void * bct
     ggml_compute_params p = {ith, nth, job->wsize, job->wdata, job->tp, false};
     for (int k = 0; k < n; ++k) {
         if (d.ex_barrier[k]) {
-            if (ith == 0 && c->abort_flag && *c->abort_flag) {
+            if (ith == 0 && fg_cancelled(c->abort_flag)) {
                 job->aborted.store(true, std::memory_order_relaxed);
             }
             if (tr) {
@@ -16776,7 +16813,7 @@ static bool ex_run(fg_ctx * c, ggml_cgraph * gf) {
             ggml_compute_params p = {ith, nth, wsize, wdata, tp, false};
             for (int k = 0; k < n; ++k) {
                 if (d.ex_barrier[k]) {
-                    if (ith == 0 && c->abort_flag && *c->abort_flag) {
+                    if (ith == 0 && fg_cancelled(c->abort_flag)) {
                         job.aborted.store(true, std::memory_order_relaxed);
                     }
                     if (tr) {
@@ -17097,8 +17134,8 @@ static int fg_decode_impl(fg_ctx * c, const int32_t * tokens, int n_tokens, int 
     fg_model & m = *c->m;
     const uint32_t p0 = (uint32_t) c->toks.size();
     if (n_tokens <= 0 || p0 + n_tokens > c->n_ctx) return -1;
-    if (c->rs_dirty) return -7;                          // an aborted decode was not rolled back
-    if (c->abort_flag && *c->abort_flag) return -6;      // cancelled before it started: nothing touched
+    if (c->restore_failed || c->rs_dirty) return -7; // failed restore or incomplete decode
+    if (fg_cancelled(c->abort_flag)) return -6;      // cancelled before it started: nothing touched
     if (c->pend.active) return -4; // a verify must be committed first
     c->pend.rewind_ok = false;
     c->pend.committed = 0;

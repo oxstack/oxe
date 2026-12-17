@@ -3,6 +3,12 @@
 use super::MAX_SPEC_PREFETCH_VERIFY;
 
 impl super::Qwen4Experts {
+    /// Recheck at restore time. A paged checkpoint can exceed the entire
+    /// machine's RAM, so reserving the maximum at startup is impractical.
+    pub fn admit_restore(parts: &[usize]) -> Result<(), String> {
+        check_restore(Memory::read()?.headroom(), parts)
+    }
+
     /// Additional bytes that must remain available after arena admission.
     /// The graph zeroes the GDN prefix at creation, so RSS and memory.current
     /// already include it. The untouched KV tail can fault in later.
@@ -127,6 +133,28 @@ fn hierarchy_free(root: &std::path::Path, group: &str) -> Option<u64> {
     Some(free)
 }
 
+// Keep room for pager activity, allocator overhead and lookup rebuilds.
+fn check_restore(headroom: u64, parts: &[usize]) -> Result<(), String> {
+    let needed = parts
+        .iter()
+        .try_fold(160u64 << 20, |sum, &n| sum.checked_add(n as u64))
+        .ok_or("checkpoint scratch size overflow")?;
+    if needed > headroom {
+        return Err(format!(
+            "checkpoint restore needs {needed} bytes including reserve, {headroom} available"
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn restore_accounts_for_simultaneous_buffers() {
+    let free = (160 << 20) + 1024;
+    assert!(check_restore(free, &[768, 256]).is_ok());
+    assert!(check_restore(free, &[768, 256, 1]).is_err());
+    assert!(check_restore(u64::MAX, &[usize::MAX, usize::MAX]).is_err());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -150,6 +178,30 @@ mod tests {
         std::fs::write(leaf.join("memory.current"), "501").unwrap();
         assert_eq!(hierarchy_free(root, group), Some(0));
     }
+    #[test]
+    fn sixteen_gib_q3_arena_tracks_live_headroom() {
+        // X Elite, 16 GiB cgroup, 4608-token MTP graph. The old 86-slot
+        // benchmark ceiling must not enter production admission.
+        let slot = 10_548_674_560 / 256;
+        let reserve = 3_240_749_568;
+        let mut m = Memory {
+            total: 32 << 30,
+            available: 23_725_469_696,
+            resident: 3_152_461_824,
+            cgroup_free: 13_887_758_336,
+        };
+        assert!(m.experts(reserve, slot).unwrap() >= 256 * slot);
+        // A physical 16 GiB host can have less free than the service limit.
+        // Check the unweighted quota before the per-layer redistribution.
+        m.total = 16 << 30;
+        for (mib, quota) in [(7546, 192), (8608, 219), (9158, 233), (9510, 242)] {
+            m.available = reserve + (mib << 20);
+            let bytes = m.experts(reserve, slot).unwrap();
+            assert_eq!(bytes / slot, quota);
+            assert!(bytes + reserve <= m.available);
+        }
+    }
+
     #[test]
     fn pressure_sheds_staging_first() {
         let gib = 1 << 30;

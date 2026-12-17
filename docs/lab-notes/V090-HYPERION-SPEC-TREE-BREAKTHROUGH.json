@@ -1,0 +1,245 @@
+{
+  "platform": "Snapdragon X Plus Linux aarch64",
+  "model": "Qwen4-35B-A3B UD-IQ3_S",
+  "base": "47211758",
+  "context": 1024,
+  "seed": 42,
+  "top_k": 16,
+  "top_p": 1,
+  "min_p": 0,
+  "temperature": {
+    "Sampled": 0.6,
+    "other": 0
+  },
+  "output_limit": 12,
+  "expert_limit_mib": 4096,
+  "order": "PABBAAB",
+  "prompts": {
+    "Prose": "A lighthouse keeper discovered an old map inside the lantern. The map showed",
+    "Code": "// Rust: compute the greatest common divisor using Euclid’s algorithm.\nfn gcd(mut a: u64, mut b: u64) -> u64 {\n",
+    "Edit": "Rewrite the function using a guard clause. Return only Rust code.\nfn scale(value: i32) -> i32 { if value > 0 { value * 3 } else { 0 } }\n",
+    "Warm Edit": "Rewrite the function using a guard clause. Return only Rust code.\nfn scale(value: i32) -> i32 { if value > 0 { value * 3 } else { 0 } }\nNow rename value to count.\n",
+    "Sampled": "In a quiet village beside the sea, the first sign of spring was"
+  },
+  "summary": {
+    "Prose": {
+      "A": {
+        "steps": 27,
+        "committed_per_step": 1.2592592592592593,
+        "accepted_per_step": 0.25925925925925924,
+        "median_tps": 2.396960765447784,
+        "matches": 3,
+        "depth": [[0, 0], [0, 0], [0, 0], [0, 0], [0, 0]]
+      },
+      "B": {
+        "steps": 24,
+        "committed_per_step": 1.625,
+        "accepted_per_step": 0.625,
+        "median_tps": 1.2361669289411135,
+        "matches": 3,
+        "depth": [[9, 24], [6, 9], [3, 3], [0, 0], [0, 0]]
+      }
+    },
+    "Code": {
+      "A": {
+        "steps": 12,
+        "committed_per_step": 3.0,
+        "accepted_per_step": 2.0,
+        "median_tps": 2.1706350577660825,
+        "matches": 3,
+        "depth": [[0, 0], [0, 0], [0, 0], [0, 0], [0, 0]]
+      },
+      "B": {
+        "steps": 12,
+        "committed_per_step": 3.0,
+        "accepted_per_step": 2.0,
+        "median_tps": 2.142157241177126,
+        "matches": 3,
+        "depth": [[12, 12], [6, 12], [6, 6], [0, 0], [0, 0]]
+      }
+    },
+    "Edit": {
+      "A": {
+        "steps": 11,
+        "committed_per_step": 3.3636363636363638,
+        "accepted_per_step": 2.3636363636363638,
+        "median_tps": 2.573242009880756,
+        "matches": 3,
+        "depth": [[0, 0], [0, 0], [0, 0], [0, 0], [0, 0]]
+      },
+      "B": {
+        "steps": 9,
+        "committed_per_step": 4.0,
+        "accepted_per_step": 3.0,
+        "median_tps": 2.677978665167051,
+        "matches": 3,
+        "depth": [[9, 9], [9, 9], [9, 9], [0, 0], [0, 0]]
+      }
+    },
+    "Warm Edit": {
+      "A": {
+        "steps": 12,
+        "committed_per_step": 2.9166666666666665,
+        "accepted_per_step": 1.9166666666666667,
+        "median_tps": 2.716368744065379,
+        "matches": 3,
+        "depth": [[0, 0], [0, 0], [0, 0], [0, 0], [0, 0]]
+      },
+      "B": {
+        "steps": 12,
+        "committed_per_step": 3.25,
+        "accepted_per_step": 2.25,
+        "median_tps": 2.1989630336095645,
+        "matches": 3,
+        "depth": [[9, 12], [9, 9], [9, 9], [0, 0], [0, 0]]
+      }
+    },
+    "Sampled": {
+      "A": {
+        "steps": 24,
+        "committed_per_step": 1.375,
+        "accepted_per_step": 0.375,
+        "median_tps": 2.7566095997352074,
+        "matches": 3,
+        "depth": [[0, 0], [0, 0], [0, 0], [0, 0], [0, 0]]
+      },
+      "B": {
+        "steps": 18,
+        "committed_per_step": 1.8333333333333333,
+        "accepted_per_step": 0.8333333333333334,
+        "median_tps": 1.7611321422478479,
+        "matches": 3,
+        "depth": [[12, 18], [0, 12], [0, 3], [0, 0], [0, 0]]
+      }
+    }
+  },
+  "runs": [
+    {"mode": "P", "name": "Prose", "output": 12, "sha256": "facf983c109e81cdb35b0711f2ec7011400791b2d4a47cdd4c98d7c731e83f79", "tps": 2.504474647282141, "cached": 0, "prompt": 15, "steps": 0, "rows": 0, "committed": 0, "accepted": 0, "depth": [[0, 0], [0, 0], [0, 0], [0, 0], [0, 0]]},
+    {"mode": "P", "name": "Code", "output": 12, "sha256": "847b7103d119581fe0450b13dc207cc6d2b397ca7db8eeae8b95dbd0d43655f5", "tps": 1.3221267515021364, "cached": 0, "prompt": 37, "steps": 0, "rows": 0, "committed": 0, "accepted": 0, "depth": [[0, 0], [0, 0], [0, 0], [0, 0], [0, 0]]},
+    {"mode": "P", "name": "Edit", "output": 12, "sha256": "9d2e34ea6efd731f613cea69e2d81e604b7a2f8633ca3ea79ca7d873e75260d0", "tps": 1.570793555376004, "cached": 0, "prompt": 46, "steps": 0, "rows": 0, "committed": 0, "accepted": 0, "depth": [[0, 0], [0, 0], [0, 0], [0, 0], [0, 0]]},
+    {"mode": "P", "name": "Warm Edit", "output": 12, "sha256": "34bf3f284a925a2cfdedc408743df31f9a24c168e5ead6496aa7a00dd706f759", "tps": 1.8035819753954596, "cached": 46, "prompt": 7, "steps": 0, "rows": 0, "committed": 0, "accepted": 0, "depth": [[0, 0], [0, 0], [0, 0], [0, 0], [0, 0]]},
+    {"mode": "P", "name": "Sampled", "output": 12, "sha256": "73996e6d79b1536afbb9cd4b412ea17212451c05bb8ac1ced106bf814e9c36c7", "tps": 3.063994627798129, "cached": 0, "prompt": 14, "steps": 0, "rows": 0, "committed": 0, "accepted": 0, "depth": [[0, 0], [0, 0], [0, 0], [0, 0], [0, 0]]},
+    {"mode": "A", "name": "Prose", "output": 12, "sha256": "facf983c109e81cdb35b0711f2ec7011400791b2d4a47cdd4c98d7c731e83f79", "tps": 2.3819454574935666, "cached": 0, "prompt": 15, "steps": 9, "rows": 14, "committed": 11, "accepted": 2, "depth": [[0, 0], [0, 0], [0, 0], [0, 0], [0, 0]]},
+    {"mode": "A", "name": "Code", "output": 12, "sha256": "847b7103d119581fe0450b13dc207cc6d2b397ca7db8eeae8b95dbd0d43655f5", "tps": 2.1706350577660825, "cached": 0, "prompt": 37, "steps": 4, "rows": 13, "committed": 12, "accepted": 8, "depth": [[0, 0], [0, 0], [0, 0], [0, 0], [0, 0]]},
+    {"mode": "A", "name": "Edit", "output": 12, "sha256": "9d2e34ea6efd731f613cea69e2d81e604b7a2f8633ca3ea79ca7d873e75260d0", "tps": 2.573242009880756, "cached": 0, "prompt": 46, "steps": 4, "rows": 14, "committed": 14, "accepted": 10, "depth": [[0, 0], [0, 0], [0, 0], [0, 0], [0, 0]]},
+    {"mode": "A", "name": "Warm Edit", "output": 12, "sha256": "34bf3f284a925a2cfdedc408743df31f9a24c168e5ead6496aa7a00dd706f759", "tps": 2.716368744065379, "cached": 46, "prompt": 7, "steps": 4, "rows": 14, "committed": 12, "accepted": 8, "depth": [[0, 0], [0, 0], [0, 0], [0, 0], [0, 0]]},
+    {"mode": "A", "name": "Sampled", "output": 12, "sha256": "73996e6d79b1536afbb9cd4b412ea17212451c05bb8ac1ced106bf814e9c36c7", "tps": 2.7566095997352074, "cached": 0, "prompt": 14, "steps": 8, "rows": 12, "committed": 11, "accepted": 3, "depth": [[0, 0], [0, 0], [0, 0], [0, 0], [0, 0]]},
+    {"mode": "B", "name": "Prose", "output": 12, "sha256": "facf983c109e81cdb35b0711f2ec7011400791b2d4a47cdd4c98d7c731e83f79", "tps": 1.2719681247815213, "cached": 0, "prompt": 15, "steps": 8, "rows": 32, "committed": 13, "accepted": 5, "depth": [[3, 8], [2, 3], [1, 1], [0, 0], [0, 0]]},
+    {"mode": "B", "name": "Code", "output": 12, "sha256": "847b7103d119581fe0450b13dc207cc6d2b397ca7db8eeae8b95dbd0d43655f5", "tps": 2.142157241177126, "cached": 0, "prompt": 37, "steps": 4, "rows": 16, "committed": 12, "accepted": 8, "depth": [[4, 4], [2, 4], [2, 2], [0, 0], [0, 0]]},
+    {"mode": "B", "name": "Edit", "output": 12, "sha256": "9d2e34ea6efd731f613cea69e2d81e604b7a2f8633ca3ea79ca7d873e75260d0", "tps": 2.677978665167051, "cached": 0, "prompt": 46, "steps": 3, "rows": 12, "committed": 12, "accepted": 9, "depth": [[3, 3], [3, 3], [3, 3], [0, 0], [0, 0]]},
+    {"mode": "B", "name": "Warm Edit", "output": 12, "sha256": "34bf3f284a925a2cfdedc408743df31f9a24c168e5ead6496aa7a00dd706f759", "tps": 1.9479491580003807, "cached": 46, "prompt": 7, "steps": 4, "rows": 16, "committed": 13, "accepted": 9, "depth": [[3, 4], [3, 3], [3, 3], [0, 0], [0, 0]]},
+    {"mode": "B", "name": "Sampled", "output": 12, "sha256": "73996e6d79b1536afbb9cd4b412ea17212451c05bb8ac1ced106bf814e9c36c7", "tps": 0.9627572926764105, "cached": 0, "prompt": 14, "steps": 6, "rows": 24, "committed": 11, "accepted": 5, "depth": [[4, 6], [0, 4], [0, 1], [0, 0], [0, 0]]},
+    {"mode": "B", "name": "Prose", "output": 12, "sha256": "facf983c109e81cdb35b0711f2ec7011400791b2d4a47cdd4c98d7c731e83f79", "tps": 1.1498396791135739, "cached": 0, "prompt": 15, "steps": 8, "rows": 32, "committed": 13, "accepted": 5, "depth": [[3, 8], [2, 3], [1, 1], [0, 0], [0, 0]]},
+    {"mode": "B", "name": "Code", "output": 12, "sha256": "847b7103d119581fe0450b13dc207cc6d2b397ca7db8eeae8b95dbd0d43655f5", "tps": 1.5850553558762113, "cached": 0, "prompt": 37, "steps": 4, "rows": 16, "committed": 12, "accepted": 8, "depth": [[4, 4], [2, 4], [2, 2], [0, 0], [0, 0]]},
+    {"mode": "B", "name": "Edit", "output": 12, "sha256": "9d2e34ea6efd731f613cea69e2d81e604b7a2f8633ca3ea79ca7d873e75260d0", "tps": 2.036659860171478, "cached": 0, "prompt": 46, "steps": 3, "rows": 12, "committed": 12, "accepted": 9, "depth": [[3, 3], [3, 3], [3, 3], [0, 0], [0, 0]]},
+    {"mode": "B", "name": "Warm Edit", "output": 12, "sha256": "34bf3f284a925a2cfdedc408743df31f9a24c168e5ead6496aa7a00dd706f759", "tps": 2.1989630336095645, "cached": 46, "prompt": 7, "steps": 4, "rows": 16, "committed": 13, "accepted": 9, "depth": [[3, 4], [3, 3], [3, 3], [0, 0], [0, 0]]},
+    {"mode": "B", "name": "Sampled", "output": 12, "sha256": "73996e6d79b1536afbb9cd4b412ea17212451c05bb8ac1ced106bf814e9c36c7", "tps": 1.7611321422478479, "cached": 0, "prompt": 14, "steps": 6, "rows": 24, "committed": 11, "accepted": 5, "depth": [[4, 6], [0, 4], [0, 1], [0, 0], [0, 0]]},
+    {"mode": "A", "name": "Prose", "output": 12, "sha256": "facf983c109e81cdb35b0711f2ec7011400791b2d4a47cdd4c98d7c731e83f79", "tps": 3.1492739177347233, "cached": 0, "prompt": 15, "steps": 9, "rows": 14, "committed": 11, "accepted": 2, "depth": [[0, 0], [0, 0], [0, 0], [0, 0], [0, 0]]},
+    {"mode": "A", "name": "Code", "output": 12, "sha256": "847b7103d119581fe0450b13dc207cc6d2b397ca7db8eeae8b95dbd0d43655f5", "tps": 3.083360631095841, "cached": 0, "prompt": 37, "steps": 4, "rows": 13, "committed": 12, "accepted": 8, "depth": [[0, 0], [0, 0], [0, 0], [0, 0], [0, 0]]},
+    {"mode": "A", "name": "Edit", "output": 12, "sha256": "9d2e34ea6efd731f613cea69e2d81e604b7a2f8633ca3ea79ca7d873e75260d0", "tps": 3.2324510057784908, "cached": 0, "prompt": 46, "steps": 4, "rows": 12, "committed": 12, "accepted": 8, "depth": [[0, 0], [0, 0], [0, 0], [0, 0], [0, 0]]},
+    {"mode": "A", "name": "Warm Edit", "output": 12, "sha256": "34bf3f284a925a2cfdedc408743df31f9a24c168e5ead6496aa7a00dd706f759", "tps": 3.209052057245949, "cached": 46, "prompt": 7, "steps": 4, "rows": 14, "committed": 12, "accepted": 8, "depth": [[0, 0], [0, 0], [0, 0], [0, 0], [0, 0]]},
+    {"mode": "A", "name": "Sampled", "output": 12, "sha256": "73996e6d79b1536afbb9cd4b412ea17212451c05bb8ac1ced106bf814e9c36c7", "tps": 3.34932156450806, "cached": 0, "prompt": 14, "steps": 8, "rows": 12, "committed": 11, "accepted": 3, "depth": [[0, 0], [0, 0], [0, 0], [0, 0], [0, 0]]},
+    {"mode": "A", "name": "Prose", "output": 12, "sha256": "facf983c109e81cdb35b0711f2ec7011400791b2d4a47cdd4c98d7c731e83f79", "tps": 2.396960765447784, "cached": 0, "prompt": 15, "steps": 9, "rows": 15, "committed": 12, "accepted": 3, "depth": [[0, 0], [0, 0], [0, 0], [0, 0], [0, 0]]},
+    {"mode": "A", "name": "Code", "output": 12, "sha256": "847b7103d119581fe0450b13dc207cc6d2b397ca7db8eeae8b95dbd0d43655f5", "tps": 1.849470278699136, "cached": 0, "prompt": 37, "steps": 4, "rows": 13, "committed": 12, "accepted": 8, "depth": [[0, 0], [0, 0], [0, 0], [0, 0], [0, 0]]},
+    {"mode": "A", "name": "Edit", "output": 12, "sha256": "9d2e34ea6efd731f613cea69e2d81e604b7a2f8633ca3ea79ca7d873e75260d0", "tps": 2.4553550510097346, "cached": 0, "prompt": 46, "steps": 3, "rows": 11, "committed": 11, "accepted": 8, "depth": [[0, 0], [0, 0], [0, 0], [0, 0], [0, 0]]},
+    {"mode": "A", "name": "Warm Edit", "output": 12, "sha256": "34bf3f284a925a2cfdedc408743df31f9a24c168e5ead6496aa7a00dd706f759", "tps": 2.642513308148449, "cached": 46, "prompt": 7, "steps": 4, "rows": 13, "committed": 11, "accepted": 7, "depth": [[0, 0], [0, 0], [0, 0], [0, 0], [0, 0]]},
+    {"mode": "A", "name": "Sampled", "output": 12, "sha256": "73996e6d79b1536afbb9cd4b412ea17212451c05bb8ac1ced106bf814e9c36c7", "tps": 2.59632576510979, "cached": 0, "prompt": 14, "steps": 8, "rows": 12, "committed": 11, "accepted": 3, "depth": [[0, 0], [0, 0], [0, 0], [0, 0], [0, 0]]},
+    {"mode": "B", "name": "Prose", "output": 12, "sha256": "facf983c109e81cdb35b0711f2ec7011400791b2d4a47cdd4c98d7c731e83f79", "tps": 1.2361669289411135, "cached": 0, "prompt": 15, "steps": 8, "rows": 32, "committed": 13, "accepted": 5, "depth": [[3, 8], [2, 3], [1, 1], [0, 0], [0, 0]]},
+    {"mode": "B", "name": "Code", "output": 12, "sha256": "847b7103d119581fe0450b13dc207cc6d2b397ca7db8eeae8b95dbd0d43655f5", "tps": 2.927193993094474, "cached": 0, "prompt": 37, "steps": 4, "rows": 16, "committed": 12, "accepted": 8, "depth": [[4, 4], [2, 4], [2, 2], [0, 0], [0, 0]]},
+    {"mode": "B", "name": "Edit", "output": 12, "sha256": "9d2e34ea6efd731f613cea69e2d81e604b7a2f8633ca3ea79ca7d873e75260d0", "tps": 3.3883330012042263, "cached": 0, "prompt": 46, "steps": 3, "rows": 12, "committed": 12, "accepted": 9, "depth": [[3, 3], [3, 3], [3, 3], [0, 0], [0, 0]]},
+    {"mode": "B", "name": "Warm Edit", "output": 12, "sha256": "34bf3f284a925a2cfdedc408743df31f9a24c168e5ead6496aa7a00dd706f759", "tps": 2.9165877103839897, "cached": 46, "prompt": 7, "steps": 4, "rows": 16, "committed": 13, "accepted": 9, "depth": [[3, 4], [3, 3], [3, 3], [0, 0], [0, 0]]},
+    {"mode": "B", "name": "Sampled", "output": 12, "sha256": "73996e6d79b1536afbb9cd4b412ea17212451c05bb8ac1ced106bf814e9c36c7", "tps": 2.180194041114068, "cached": 0, "prompt": 14, "steps": 6, "rows": 24, "committed": 11, "accepted": 5, "depth": [[4, 6], [0, 4], [0, 1], [0, 0], [0, 0]]}
+  ],
+  "processes": [
+    {"mode": "P", "idle_ticks": 0, "swap_peak": 0, "hwm_kib": 7152984},
+    {"mode": "A", "idle_ticks": 0, "swap_peak": 0, "hwm_kib": 7165880},
+    {"mode": "B", "idle_ticks": 0, "swap_peak": 0, "hwm_kib": 7193568},
+    {"mode": "B", "idle_ticks": 0, "swap_peak": 0, "hwm_kib": 7188956},
+    {"mode": "A", "idle_ticks": 0, "swap_peak": 0, "hwm_kib": 7171284},
+    {"mode": "A", "idle_ticks": 0, "swap_peak": 0, "hwm_kib": 7223340},
+    {"mode": "B", "idle_ticks": 0, "swap_peak": 0, "hwm_kib": 7187372}
+  ],
+  "diagnostic": {
+    "build": "T2B_BENCH=6",
+    "expert_limit_mib": 4608,
+    "runs": [
+      {"mode": "B", "name": "Prose", "output": 12, "sha256": "facf983c109e81cdb35b0711f2ec7011400791b2d4a47cdd4c98d7c731e83f79", "tps": 1.7424067825072778, "cached": 0, "prompt": 15, "steps": 6, "rows": 36, "committed": 13, "accepted": 7, "depth": [[3, 6], [3, 4], [1, 2], [0, 1], [0, 0]]},
+      {"mode": "B", "name": "Code", "output": 12, "sha256": "847b7103d119581fe0450b13dc207cc6d2b397ca7db8eeae8b95dbd0d43655f5", "tps": 5.4381009561245985, "cached": 0, "prompt": 37, "steps": 2, "rows": 12, "committed": 12, "accepted": 10, "depth": [[2, 2], [2, 2], [2, 2], [2, 2], [2, 2]]},
+      {"mode": "B", "name": "Edit", "output": 12, "sha256": "9d2e34ea6efd731f613cea69e2d81e604b7a2f8633ca3ea79ca7d873e75260d0", "tps": 5.494698961245751, "cached": 0, "prompt": 46, "steps": 2, "rows": 12, "committed": 12, "accepted": 10, "depth": [[2, 2], [2, 2], [2, 2], [2, 2], [2, 2]]},
+      {"mode": "B", "name": "Warm Edit", "output": 12, "sha256": "34bf3f284a925a2cfdedc408743df31f9a24c168e5ead6496aa7a00dd706f759", "tps": 3.713238383022322, "cached": 46, "prompt": 7, "steps": 3, "rows": 18, "committed": 13, "accepted": 10, "depth": [[2, 3], [2, 2], [2, 2], [2, 2], [2, 2]]},
+      {"mode": "B", "name": "Sampled", "output": 12, "sha256": "73996e6d79b1536afbb9cd4b412ea17212451c05bb8ac1ced106bf814e9c36c7", "tps": 2.3545577396377557, "cached": 0, "prompt": 14, "steps": 6, "rows": 36, "committed": 11, "accepted": 5, "depth": [[4, 6], [0, 4], [0, 1], [0, 0], [0, 0]]}
+    ],
+    "processes": [
+      {"mode": "B", "idle_ticks": 0, "swap_peak": 0, "hwm_kib": 7683216}
+    ],
+    "series_order": "ABBAAB",
+    "series_summary": {
+      "Prose": {
+        "A": {"steps": 27, "committed_per_step": 1.2222222222222223, "accepted_per_step": 0.2222222222222222, "median_tps": 2.629334497276611, "matches": 3, "depth": [[0, 0], [0, 0], [0, 0], [0, 0], [0, 0]]},
+        "B": {"steps": 18, "committed_per_step": 2.1666666666666665, "accepted_per_step": 1.1666666666666667, "median_tps": 1.6849120503851158, "matches": 3, "depth": [[9, 18], [9, 12], [3, 6], [0, 3], [0, 0]]}
+      },
+      "Code": {
+        "A": {"steps": 13, "committed_per_step": 2.769230769230769, "accepted_per_step": 1.7692307692307692, "median_tps": 3.2549095472232445, "matches": 3, "depth": [[0, 0], [0, 0], [0, 0], [0, 0], [0, 0]]},
+        "B": {"steps": 6, "committed_per_step": 6.0, "accepted_per_step": 5.0, "median_tps": 5.546923099984765, "matches": 3, "depth": [[6, 6], [6, 6], [6, 6], [6, 6], [6, 6]]}
+      },
+      "Edit": {
+        "A": {"steps": 13, "committed_per_step": 3.076923076923077, "accepted_per_step": 2.076923076923077, "median_tps": 3.646814667893026, "matches": 3, "depth": [[0, 0], [0, 0], [0, 0], [0, 0], [0, 0]]},
+        "B": {"steps": 6, "committed_per_step": 6.0, "accepted_per_step": 5.0, "median_tps": 4.64670554826447, "matches": 3, "depth": [[6, 6], [6, 6], [6, 6], [6, 6], [6, 6]]}
+      },
+      "Warm Edit": {
+        "A": {"steps": 15, "committed_per_step": 2.466666666666667, "accepted_per_step": 1.4666666666666666, "median_tps": 3.6435867003041937, "matches": 3, "depth": [[0, 0], [0, 0], [0, 0], [0, 0], [0, 0]]},
+        "B": {"steps": 9, "committed_per_step": 4.333333333333333, "accepted_per_step": 3.3333333333333335, "median_tps": 3.5344250493308396, "matches": 3, "depth": [[6, 9], [6, 6], [6, 6], [6, 6], [6, 6]]}
+      },
+      "Sampled": {
+        "A": {"steps": 24, "committed_per_step": 1.375, "accepted_per_step": 0.375, "median_tps": 4.688473797839246, "matches": 3, "depth": [[0, 0], [0, 0], [0, 0], [0, 0], [0, 0]]},
+        "B": {"steps": 18, "committed_per_step": 1.8333333333333333, "accepted_per_step": 0.8333333333333334, "median_tps": 2.4442937067074046, "matches": 3, "depth": [[12, 18], [0, 12], [0, 3], [0, 0], [0, 0]]}
+      }
+    },
+    "series_runs": [
+      {"mode": "A", "name": "Prose", "output": 12, "sha256": "facf983c109e81cdb35b0711f2ec7011400791b2d4a47cdd4c98d7c731e83f79", "tps": 2.3173885519585746, "cached": 0, "prompt": 15, "steps": 9, "rows": 14, "committed": 11, "accepted": 2, "depth": [[0, 0], [0, 0], [0, 0], [0, 0], [0, 0]]},
+      {"mode": "A", "name": "Code", "output": 12, "sha256": "847b7103d119581fe0450b13dc207cc6d2b397ca7db8eeae8b95dbd0d43655f5", "tps": 2.8849414003310097, "cached": 0, "prompt": 37, "steps": 4, "rows": 15, "committed": 12, "accepted": 8, "depth": [[0, 0], [0, 0], [0, 0], [0, 0], [0, 0]]},
+      {"mode": "A", "name": "Edit", "output": 12, "sha256": "9d2e34ea6efd731f613cea69e2d81e604b7a2f8633ca3ea79ca7d873e75260d0", "tps": 3.390301934747165, "cached": 0, "prompt": 46, "steps": 4, "rows": 13, "committed": 13, "accepted": 9, "depth": [[0, 0], [0, 0], [0, 0], [0, 0], [0, 0]]},
+      {"mode": "A", "name": "Warm Edit", "output": 12, "sha256": "34bf3f284a925a2cfdedc408743df31f9a24c168e5ead6496aa7a00dd706f759", "tps": 3.152530145151995, "cached": 46, "prompt": 7, "steps": 4, "rows": 16, "committed": 13, "accepted": 9, "depth": [[0, 0], [0, 0], [0, 0], [0, 0], [0, 0]]},
+      {"mode": "A", "name": "Sampled", "output": 12, "sha256": "73996e6d79b1536afbb9cd4b412ea17212451c05bb8ac1ced106bf814e9c36c7", "tps": 3.1120394699447305, "cached": 0, "prompt": 14, "steps": 8, "rows": 12, "committed": 11, "accepted": 3, "depth": [[0, 0], [0, 0], [0, 0], [0, 0], [0, 0]]},
+      {"mode": "B", "name": "Prose", "output": 12, "sha256": "facf983c109e81cdb35b0711f2ec7011400791b2d4a47cdd4c98d7c731e83f79", "tps": 1.6849120503851158, "cached": 0, "prompt": 15, "steps": 6, "rows": 36, "committed": 13, "accepted": 7, "depth": [[3, 6], [3, 4], [1, 2], [0, 1], [0, 0]]},
+      {"mode": "B", "name": "Code", "output": 12, "sha256": "847b7103d119581fe0450b13dc207cc6d2b397ca7db8eeae8b95dbd0d43655f5", "tps": 3.7046246287937183, "cached": 0, "prompt": 37, "steps": 2, "rows": 12, "committed": 12, "accepted": 10, "depth": [[2, 2], [2, 2], [2, 2], [2, 2], [2, 2]]},
+      {"mode": "B", "name": "Edit", "output": 12, "sha256": "9d2e34ea6efd731f613cea69e2d81e604b7a2f8633ca3ea79ca7d873e75260d0", "tps": 3.399756259177994, "cached": 0, "prompt": 46, "steps": 2, "rows": 12, "committed": 12, "accepted": 10, "depth": [[2, 2], [2, 2], [2, 2], [2, 2], [2, 2]]},
+      {"mode": "B", "name": "Warm Edit", "output": 12, "sha256": "34bf3f284a925a2cfdedc408743df31f9a24c168e5ead6496aa7a00dd706f759", "tps": 2.4523748086662795, "cached": 46, "prompt": 7, "steps": 3, "rows": 18, "committed": 13, "accepted": 10, "depth": [[2, 3], [2, 2], [2, 2], [2, 2], [2, 2]]},
+      {"mode": "B", "name": "Sampled", "output": 12, "sha256": "73996e6d79b1536afbb9cd4b412ea17212451c05bb8ac1ced106bf814e9c36c7", "tps": 1.6307770969020057, "cached": 0, "prompt": 14, "steps": 6, "rows": 36, "committed": 11, "accepted": 5, "depth": [[4, 6], [0, 4], [0, 1], [0, 0], [0, 0]]},
+      {"mode": "B", "name": "Prose", "output": 12, "sha256": "facf983c109e81cdb35b0711f2ec7011400791b2d4a47cdd4c98d7c731e83f79", "tps": 1.1782663772053303, "cached": 0, "prompt": 15, "steps": 6, "rows": 36, "committed": 13, "accepted": 7, "depth": [[3, 6], [3, 4], [1, 2], [0, 1], [0, 0]]},
+      {"mode": "B", "name": "Code", "output": 12, "sha256": "847b7103d119581fe0450b13dc207cc6d2b397ca7db8eeae8b95dbd0d43655f5", "tps": 5.6371371252870635, "cached": 0, "prompt": 37, "steps": 2, "rows": 12, "committed": 12, "accepted": 10, "depth": [[2, 2], [2, 2], [2, 2], [2, 2], [2, 2]]},
+      {"mode": "B", "name": "Edit", "output": 12, "sha256": "9d2e34ea6efd731f613cea69e2d81e604b7a2f8633ca3ea79ca7d873e75260d0", "tps": 4.64670554826447, "cached": 0, "prompt": 46, "steps": 2, "rows": 12, "committed": 12, "accepted": 10, "depth": [[2, 2], [2, 2], [2, 2], [2, 2], [2, 2]]},
+      {"mode": "B", "name": "Warm Edit", "output": 12, "sha256": "34bf3f284a925a2cfdedc408743df31f9a24c168e5ead6496aa7a00dd706f759", "tps": 3.5344250493308396, "cached": 46, "prompt": 7, "steps": 3, "rows": 18, "committed": 13, "accepted": 10, "depth": [[2, 3], [2, 2], [2, 2], [2, 2], [2, 2]]},
+      {"mode": "B", "name": "Sampled", "output": 12, "sha256": "73996e6d79b1536afbb9cd4b412ea17212451c05bb8ac1ced106bf814e9c36c7", "tps": 2.4442937067074046, "cached": 0, "prompt": 14, "steps": 6, "rows": 36, "committed": 11, "accepted": 5, "depth": [[4, 6], [0, 4], [0, 1], [0, 0], [0, 0]]},
+      {"mode": "A", "name": "Prose", "output": 12, "sha256": "facf983c109e81cdb35b0711f2ec7011400791b2d4a47cdd4c98d7c731e83f79", "tps": 2.629334497276611, "cached": 0, "prompt": 15, "steps": 9, "rows": 14, "committed": 11, "accepted": 2, "depth": [[0, 0], [0, 0], [0, 0], [0, 0], [0, 0]]},
+      {"mode": "A", "name": "Code", "output": 12, "sha256": "847b7103d119581fe0450b13dc207cc6d2b397ca7db8eeae8b95dbd0d43655f5", "tps": 3.438187474091377, "cached": 0, "prompt": 37, "steps": 4, "rows": 15, "committed": 12, "accepted": 8, "depth": [[0, 0], [0, 0], [0, 0], [0, 0], [0, 0]]},
+      {"mode": "A", "name": "Edit", "output": 12, "sha256": "9d2e34ea6efd731f613cea69e2d81e604b7a2f8633ca3ea79ca7d873e75260d0", "tps": 3.646814667893026, "cached": 0, "prompt": 46, "steps": 4, "rows": 16, "committed": 15, "accepted": 11, "depth": [[0, 0], [0, 0], [0, 0], [0, 0], [0, 0]]},
+      {"mode": "A", "name": "Warm Edit", "output": 12, "sha256": "34bf3f284a925a2cfdedc408743df31f9a24c168e5ead6496aa7a00dd706f759", "tps": 3.6435867003041937, "cached": 46, "prompt": 7, "steps": 5, "rows": 13, "committed": 11, "accepted": 6, "depth": [[0, 0], [0, 0], [0, 0], [0, 0], [0, 0]]},
+      {"mode": "A", "name": "Sampled", "output": 12, "sha256": "73996e6d79b1536afbb9cd4b412ea17212451c05bb8ac1ced106bf814e9c36c7", "tps": 4.688473797839246, "cached": 0, "prompt": 14, "steps": 8, "rows": 11, "committed": 11, "accepted": 3, "depth": [[0, 0], [0, 0], [0, 0], [0, 0], [0, 0]]},
+      {"mode": "A", "name": "Prose", "output": 12, "sha256": "facf983c109e81cdb35b0711f2ec7011400791b2d4a47cdd4c98d7c731e83f79", "tps": 3.002724289924011, "cached": 0, "prompt": 15, "steps": 9, "rows": 14, "committed": 11, "accepted": 2, "depth": [[0, 0], [0, 0], [0, 0], [0, 0], [0, 0]]},
+      {"mode": "A", "name": "Code", "output": 12, "sha256": "847b7103d119581fe0450b13dc207cc6d2b397ca7db8eeae8b95dbd0d43655f5", "tps": 3.2549095472232445, "cached": 0, "prompt": 37, "steps": 5, "rows": 18, "committed": 12, "accepted": 7, "depth": [[0, 0], [0, 0], [0, 0], [0, 0], [0, 0]]},
+      {"mode": "A", "name": "Edit", "output": 12, "sha256": "9d2e34ea6efd731f613cea69e2d81e604b7a2f8633ca3ea79ca7d873e75260d0", "tps": 5.169243095251166, "cached": 0, "prompt": 46, "steps": 5, "rows": 12, "committed": 12, "accepted": 7, "depth": [[0, 0], [0, 0], [0, 0], [0, 0], [0, 0]]},
+      {"mode": "A", "name": "Warm Edit", "output": 12, "sha256": "34bf3f284a925a2cfdedc408743df31f9a24c168e5ead6496aa7a00dd706f759", "tps": 4.124545317599926, "cached": 46, "prompt": 7, "steps": 6, "rows": 14, "committed": 13, "accepted": 7, "depth": [[0, 0], [0, 0], [0, 0], [0, 0], [0, 0]]},
+      {"mode": "A", "name": "Sampled", "output": 12, "sha256": "73996e6d79b1536afbb9cd4b412ea17212451c05bb8ac1ced106bf814e9c36c7", "tps": 4.794945057677471, "cached": 0, "prompt": 14, "steps": 8, "rows": 12, "committed": 11, "accepted": 3, "depth": [[0, 0], [0, 0], [0, 0], [0, 0], [0, 0]]},
+      {"mode": "B", "name": "Prose", "output": 12, "sha256": "facf983c109e81cdb35b0711f2ec7011400791b2d4a47cdd4c98d7c731e83f79", "tps": 1.8118495612666756, "cached": 0, "prompt": 15, "steps": 6, "rows": 36, "committed": 13, "accepted": 7, "depth": [[3, 6], [3, 4], [1, 2], [0, 1], [0, 0]]},
+      {"mode": "B", "name": "Code", "output": 12, "sha256": "847b7103d119581fe0450b13dc207cc6d2b397ca7db8eeae8b95dbd0d43655f5", "tps": 5.546923099984765, "cached": 0, "prompt": 37, "steps": 2, "rows": 12, "committed": 12, "accepted": 10, "depth": [[2, 2], [2, 2], [2, 2], [2, 2], [2, 2]]},
+      {"mode": "B", "name": "Edit", "output": 12, "sha256": "9d2e34ea6efd731f613cea69e2d81e604b7a2f8633ca3ea79ca7d873e75260d0", "tps": 5.761110677614204, "cached": 0, "prompt": 46, "steps": 2, "rows": 12, "committed": 12, "accepted": 10, "depth": [[2, 2], [2, 2], [2, 2], [2, 2], [2, 2]]},
+      {"mode": "B", "name": "Warm Edit", "output": 12, "sha256": "34bf3f284a925a2cfdedc408743df31f9a24c168e5ead6496aa7a00dd706f759", "tps": 3.8154319610993865, "cached": 46, "prompt": 7, "steps": 3, "rows": 18, "committed": 13, "accepted": 10, "depth": [[2, 3], [2, 2], [2, 2], [2, 2], [2, 2]]},
+      {"mode": "B", "name": "Sampled", "output": 12, "sha256": "73996e6d79b1536afbb9cd4b412ea17212451c05bb8ac1ced106bf814e9c36c7", "tps": 2.5913439611829525, "cached": 0, "prompt": 14, "steps": 6, "rows": 36, "committed": 11, "accepted": 5, "depth": [[4, 6], [0, 4], [0, 1], [0, 0], [0, 0]]}
+    ],
+    "series_processes": [
+      {"mode": "A", "idle_ticks": 0, "swap_peak": 0, "hwm_kib": 7653592},
+      {"mode": "B", "idle_ticks": 0, "swap_peak": 0, "hwm_kib": 7682256},
+      {"mode": "B", "idle_ticks": 0, "swap_peak": 0, "hwm_kib": 7682256},
+      {"mode": "A", "idle_ticks": 0, "swap_peak": 0, "hwm_kib": 7689288},
+      {"mode": "A", "idle_ticks": 0, "swap_peak": 0, "hwm_kib": 7668072},
+      {"mode": "B", "idle_ticks": 0, "swap_peak": 0, "hwm_kib": 7690332}
+    ]
+  },
+  "distribution": {
+    "walks_per_test": 50000,
+    "seed": 42,
+    "synthetic_tv": 0.0014695094067069814,
+    "measured_top8_tv": 0.0034796961471585943
+  }
+}

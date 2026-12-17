@@ -232,6 +232,7 @@ impl RowCache {
 }
 
 struct BatchState {
+    route: Option<Box<crate::silicon_router::PleRoute>>,
     req_gen: u64,
     done_gen: u64,
     stop: bool,
@@ -662,6 +663,7 @@ impl PleIo {
             batch_err_atomic: AtomicBool::new(false),
             raw_ptr_atomic: AtomicUsize::new(0),
             mu: Mutex::new(BatchState {
+                route: crate::silicon_router::PleRoute::from_env(),
                 req_gen: 0,
                 done_gen: 0,
                 stop: false,
@@ -731,6 +733,9 @@ impl PleIo {
                     );
 
                     let mut st = w_shared.mu.lock().unwrap();
+                    if let Some(route) = &mut st.route {
+                        route.finish(scratch.miss_rows.is_empty(), err);
+                    }
                     st.req_rows = req_rows;
                     st.raw_buf = raw_buf;
                     st.cache = Some(cache);
@@ -778,6 +783,16 @@ impl PleIo {
         }))
     }
 
+    pub fn gather_measurements(&self) -> Option<crate::silicon_router::Measurements> {
+        self.shared
+            .mu
+            .lock()
+            .unwrap()
+            .route
+            .as_ref()
+            .map(|r| r.measurements())
+    }
+
     pub fn stats(&self) -> PleStats {
         PleStats {
             lookups: self.shared.lookups.load(Relaxed),
@@ -820,7 +835,8 @@ impl PleIo {
         if bs.raw_buf.len() < need_bytes {
             bs.raw_buf.resize(need_bytes, 0);
         }
-        if rows.len() <= INLINE_HIT_MAX_ROWS {
+        let probe = bs.route.as_mut().is_none_or(|r| r.begin(rows.len()));
+        if rows.len() <= INLINE_HIT_MAX_ROWS && probe {
             let mut all_hit = false;
             if let Some(cache) = bs.cache.as_mut() {
                 if cache.capacity() > 0 {
@@ -837,6 +853,9 @@ impl PleIo {
                 }
             }
             if all_hit {
+                if let Some(route) = &mut bs.route {
+                    route.finish(true, false);
+                }
                 let n = rows.len() as u64;
                 self.shared.lookups.fetch_add(n, Relaxed);
                 self.shared.hits.fetch_add(n, Relaxed);

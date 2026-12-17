@@ -1670,7 +1670,7 @@ fn yoga_strict_pairs() {
             }
             assert_eq!(committed, reference.len());
             assert_eq!(engine.n_past(), tokens.len() + committed);
-            let compact = engine.ctx.save_compact();
+            let compact = engine.ctx.save_compact().unwrap();
             let after = engine
                 .decode(anchor)
                 .unwrap()

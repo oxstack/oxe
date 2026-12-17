@@ -551,6 +551,7 @@ impl GraphCtx {
         k: i32,
         hidden: &mut [f32],
     ) -> Result<[i32; MAX_VERIFY], String> {
+        let _pause = self.pause_verify_prewarm();
         let n = tokens.len();
         if !(1..=MAX_VERIFY).contains(&n)
             || parents.is_some_and(|p| p.len() != n)
@@ -811,7 +812,7 @@ impl GraphCtx {
     /// Restore the MTP head's KV / indexer cells for positions `[0..pos)` and rebuild `pk_l`.
     pub fn mtp_load_compact(&mut self, pos: usize, buf: &[u8]) -> Result<(), String> {
         let expect = self.mtp_compact_bytes_at(pos);
-        if expect != 0 && buf.len() != expect {
+        if pos > u32::MAX as usize || buf.len() != expect {
             return Err(format!(
                 "mtp compact state size mismatch: got {}, expected {expect}",
                 buf.len()
