@@ -988,7 +988,7 @@ pub fn set_verify_cache(on: bool) {
 }
 
 /// Model-free self-test of the T2 graph pieces: (a) `mm_cols` (per-column one-token kernels) vs a one-column
-/// `ggml_mul_mat` graph per column, bitwise, for F32 / BF16 / Q8_0 / Q4_K / Q5_0 / Q6_K weights at widths 2-4;
+/// `ggml_mul_mat` graph per column, bitwise, for F32 / BF16 / Q8_0 / Q3_K / Q4_K / Q4_0 / Q5_0 / Q6_K weights at widths 2-4;
 /// (b) the GDN snapshot commit: slot n - m of a K = n pass equals an m-token K = 1 pass, bitwise;
 /// (c) the conv-state window of an m-token commit equals the m-token graph's own state write.
 pub fn selftest_mtp(nth: usize) -> bool {

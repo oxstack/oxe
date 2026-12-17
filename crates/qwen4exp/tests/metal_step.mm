@@ -7,7 +7,7 @@
 #include <initializer_list>
 #include <random>
 #include <vector>
-#include "repack_subset.cpp"
+#include "metal_dense.mm"
 
 // Compare journal replay against the direct Metal recurrence, including
 // rejected suffixes. Check exact sparse selection with deliberately tied
@@ -51,6 +51,7 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
         NSError *err=nil;
         auto lib=[dev newLibraryWithSource:[NSString stringWithUTF8String:src] options:opt error:&err];
         if(!lib) { NSLog(@"%@",err); return 1; }
+        check_dense(dev,lib,false);
         using Buffer=id<MTLBuffer>;
         auto buffer=[&](size_t words) {
             auto b=[dev newBufferWithLength:words*4 options:MTLResourceStorageModeShared];

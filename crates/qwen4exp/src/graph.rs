@@ -525,6 +525,28 @@ impl DenseRead {
     }
 }
 
+// Metal dense projections and the production CPU graph share this layout.
+// In particular, Q3_K expert slots are packed, but dense Q3_K stays raw.
+fn dense_repack_eligible(ty: u32, k: usize, rows: usize) -> bool {
+    match ty {
+        12..=14 => k.is_multiple_of(256) && rows.is_multiple_of(8),
+        8 => k.is_multiple_of(32) && rows.is_multiple_of(4),
+        _ => false,
+    }
+}
+
+#[test]
+fn dense_low_bit_layout_matches_metal() {
+    for k in [256, 512, 2048, 4096, 8192] {
+        for rows in [4, 32, 128, 256, 512, 2048, 8192, 248320] {
+            assert!(!dense_repack_eligible(11, k, rows));
+            assert!(!dense_repack_eligible(2, k, rows));
+            assert_eq!(dense_repack_eligible(12, k, rows), rows != 4);
+        }
+    }
+    assert!(!dense_repack_eligible(12, 128, 8));
+}
+
 // Both initial load and wake use exactly the same layout and kernels.
 fn repack_dense(arena: &crate::uring::Arena, repack_jobs: &[RepackJob]) {
     #[cfg(not(target_arch = "aarch64"))]
@@ -836,12 +858,7 @@ impl GraphModel {
                 if cfg!(target_arch = "aarch64") && t.shape.len() == 2 {
                     let k = ne[0] as usize;
                     let r = ne[1] as usize;
-                    let eligible = match t.ty.0 {
-                        12..=14 => k.is_multiple_of(256) && r.is_multiple_of(8),
-                        8 => k.is_multiple_of(32) && r.is_multiple_of(4),
-                        _ => false,
-                    };
-                    if eligible {
+                    if dense_repack_eligible(t.ty.0, k, r) {
                         repack_jobs.push((names.len(), t.ty.0, dense_off, k, r));
                         if t.name == "output.weight" {
                             let qt = match t.ty.0 {
@@ -2839,6 +2856,19 @@ mod s1_tests {
     #[test]
     fn gdn_scalar_delta_replay_is_bit_exact() {
         run_cpp_test(&["-DFG_GDN_REPLAY_SELFTEST", "csrc/flash_graph.cpp"]);
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    #[ignore = "requires a Metal device with a 24 GiB working set and OXF_GGML_PROD"]
+    fn metal_dense_raw_dots_and_replay_widths_1_to_25() {
+        for script in ["tests/metal_step.sh", "tests/metal_window.sh"] {
+            let status = std::process::Command::new("bash")
+                .arg(script)
+                .status()
+                .unwrap();
+            assert!(status.success(), "{script} failed with {status}");
+        }
     }
 
     #[cfg(unix)]

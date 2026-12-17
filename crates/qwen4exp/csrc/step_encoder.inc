@@ -436,6 +436,14 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
         unsigned group=rows<=4 ? rows : rows<=8 ? 8 : 13;
         auto dense=[&](ggml_tensor *t,Buffer x,Arg y,bool independent=false) {
             unsigned dims[]={unsigned(t->ne[0]),unsigned(t->ne[1]),rows,0};
+            if(auto format=denseLowFormat(t)) {
+                unsigned width=rows<=4 ? rows : rows<=8 ? 8 : rows<=16 ? 16 : 25;
+                auto name="step_mm"+std::to_string(format)+"_"+std::to_string(width);
+                start(name.c_str(),{weight(t),x,y},independent);
+                bytes(3,dims,16);
+                send(dims[1]);
+                return;
+            }
             auto fmt=t->type==GGML_TYPE_BF16 ? "17" : t->type==GGML_TYPE_Q6_K ? "6" : t->type==GGML_TYPE_Q5_K ? "5" : "8";
             // Keep adjacent four-token tiles on the same output so they
             // can reuse packed cache lines without spilling accumulators.
@@ -463,9 +471,9 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             if(post) start("step_post_norm",{res,out,inj,weight(gamma),norm});
             else start("hc_norm",{res,weight(gamma),norm});
             send(rows*4);
-            if(down->type==GGML_TYPE_BF16) {
+            if(down->type!=GGML_TYPE_Q8_0 || raise->type!=GGML_TYPE_Q8_0 || (inject && inject->type!=GGML_TYPE_Q8_0)) {
                 if(inject) {
-                    start("hc_inject_bf16",{weight(inject),norm,inj}); send(4,rows);
+                    start(injectKernel(inject),{weight(inject),norm,inj}); send(4,rows);
                 }
                 dense(down,norm,low);
                 start("hc_silu",{low}); flat(rows*256);
@@ -665,10 +673,17 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             // route selection barrier joins them before shared down
             // runs alongside expert gate/up (disjoint out and norm).
             stage(Shared);
-            unsigned cols=rows==6 ? 6 : std::min(group,4u);
-            auto shared="step_shared_"+std::to_string(cols);
-            start(shared.c_str(),{weight(a.shared_gate),weight(a.shared_up),mixed,up},true);
-            bytes(4,&rows,4); send((rows+cols-1)/cols,512);
+            if(a.shared_gate->type==GGML_TYPE_Q8_0 && a.shared_up->type==GGML_TYPE_Q8_0) {
+                unsigned cols=rows==6 ? 6 : std::min(group,4u);
+                auto shared="step_shared_"+std::to_string(cols);
+                start(shared.c_str(),{weight(a.shared_gate),weight(a.shared_up),mixed,up},true);
+                bytes(4,&rows,4); send((rows+cols-1)/cols,512);
+            } else {
+                // low still holds router scores. wide is free until the next HC mix.
+                dense(a.shared_gate,mixed,up,true);
+                dense(a.shared_up,mixed,wide,true);
+                start("shared_act",{up,wide}); flat(rows*512);
+            }
             start("shared_scale",{mixed,weight(a.shared_scale),scale},true); send(rows);
             stage(Router);
             if(rows<=4) {

@@ -76,7 +76,26 @@ extern "C" void fg_metal_chain_release() {
     }
 }
 
+static unsigned denseLowFormat(ggml_tensor *t) {
+    return t->type==GGML_TYPE_Q3_K ? 3 : t->type==GGML_TYPE_Q4_K ? 4 :
+           t->type==GGML_TYPE_Q4_0 ? 40 : 0;
+}
+
+static const char *injectKernel(ggml_tensor *t) {
+    switch(denseLowFormat(t)) {
+        case 3: return "hc_inject3";
+        case 4: return "hc_inject4";
+        case 40: return "hc_inject40";
+        default: return t->type==GGML_TYPE_BF16 ? "hc_inject_bf16" : "hc_inject";
+    }
+}
+
 static const char *recurrentGates(const RecurrentLayer &a) {
+    switch(denseLowFormat(a.beta)) {
+        case 3: return "recurrent3";
+        case 4: return "recurrent4";
+        case 40: return "recurrent40";
+    }
     return a.beta->type==GGML_TYPE_F32 ? "recurrent_f32" :
            a.beta->type==GGML_TYPE_BF16 ? "recurrent_bf16" : "recurrent_gates";
 }
@@ -184,7 +203,9 @@ extern "C" bool fg_metal_chain(RecurrentLayer *layers,unsigned count,unsigned ro
         auto dense=[&](ggml_tensor *t,Buffer x,Buffer dest) {
             unsigned width=t->ne[0], n=t->ne[1], shape[]={8,width,n,rows};
             auto w=weight(t);
-            if(t->type==GGML_TYPE_BF16) {
+            if(auto fmt=denseLowFormat(t)) {
+                start(fmt==3 ? "panel3" : fmt==4 ? "panel4" : "panel40",{w,x,dest});
+            } else if(t->type==GGML_TYPE_BF16) {
                 start("panel17",{w,x,dest});
             } else if(t->type==GGML_TYPE_Q5_K || t->type==GGML_TYPE_Q6_K) {
                 start(t->type==GGML_TYPE_Q5_K ? "panel5" : "panel6",{w,x,dest});
@@ -227,7 +248,7 @@ extern "C" bool fg_metal_chain(RecurrentLayer *layers,unsigned count,unsigned ro
             };
             auto mix=[&](unsigned i) {
                 start("hc_norm",{res,weight(a.norm[i]),norm}); send(rows*4);
-                start(a.inject[i]->type==GGML_TYPE_BF16 ? "hc_inject_bf16" : "hc_inject",{weight(a.inject[i]),norm,inj}); send(4,rows);
+                start(injectKernel(a.inject[i]),{weight(a.inject[i]),norm,inj}); send(4,rows);
                 dense(a.down[i],norm,low);
                 start("hc_silu",{low}); flat(rows*256);
                 dense(a.up[i],low,wide);
@@ -347,7 +368,7 @@ extern "C" bool fg_metal_chain(RecurrentLayer *layers,unsigned count,unsigned ro
             auto downName=e.down_format==5 ? "qwen_down" : "qwen_down"+std::to_string(e.down_format);
             start(downName.c_str(),{arena,act,proj,tiles});
             [enc setBytes:&e.gate length:4 atIndex:4]; send(32,groups,128);
-            if(preview) pair(a.shared_gate,a.shared_up,low,up);
+            if(preview && a.shared_gate->type==GGML_TYPE_Q8_0 && a.shared_up->type==GGML_TYPE_Q8_0) pair(a.shared_gate,a.shared_up,low,up);
             else {
                 dense(a.shared_gate,mixed,low);
                 dense(a.shared_up,mixed,up);
