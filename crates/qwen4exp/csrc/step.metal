@@ -130,6 +130,40 @@ kernel void step_post_norm(device float4 *res, device const float4 *out,
 // One compact descriptor per active expert. Lanes for each expert are
 // contiguous. A token visits an expert at most once, hence <=25 entries.
 struct StepTile { uint offset, count, route[25]; };
+// Up to four tokens fit all routes in one SIMD group. Each token's
+// SIMD group selects eight experts. Group zero then compacts the first
+// occurrences and writes the complete tile for each distinct expert.
+kernel void step_route(device const float *scores,device Pick *picks,
+                       device StepTile *tiles,constant uint *map,constant uint &routes,device uint *grid,
+                       uint row [[simdgroup_index_in_threadgroup]],uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup uint ids[32];
+    Pick best8[8];
+    expert_top8(scores,row,lane,best8);
+    if(!lane) for(uint i=0;i<8;++i) {
+        uint r=row*8+i;
+        ids[r]=best8[i].expert;
+        best8[i].rank=r;
+        picks[r]=best8[i];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if(row) return;
+    uint expert=ids[min(lane,routes-1)];
+    uint first=lane<routes;
+    for(uint i=0;i<routes;++i) if(i<lane && ids[i]==expert) first=0;
+    uint slot=simd_prefix_exclusive_sum(first);
+    uint count=simd_sum(first);
+    if(!lane) {
+        grid[0]=256; grid[3]=1024;
+        grid[1]=grid[4]=count;
+        grid[2]=grid[5]=1;
+    }
+    if(first) {
+        uint n=0;
+        for(uint i=lane;i<routes;++i) if(ids[i]==expert) tiles[slot].route[n++]=i;
+        tiles[slot].offset=map[expert];
+        tiles[slot].count=n;
+    }
+}
 kernel void step_tiles(device Pick *picks,device const uint *counts,
                        device StepTile *tiles,constant uint *map,constant uint &routes,device uint *grid,
                        uint tid [[thread_index_in_threadgroup]]) {

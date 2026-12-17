@@ -215,7 +215,6 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
         if(!s.live) import_history(current,ple.hist,9);
         if(profile) history_ms+=elapsed(stamp);
         memcpy(mixed.contents,in.embedding,rows*2048*4);
-        memcpy(emb.contents,in.features,rows*2048*4);
         memcpy(tokens.contents,in.tokens,rows*4);
         auto cmd=[chain.queue commandBuffer];
         auto &probe=s.profile;
@@ -317,7 +316,7 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             if(i==1) {
                 stage(Ple);
                 history(s.ple[prev],current,9);
-                dense(ple.key,emb,wide); dense(ple.value,emb,out);
+                dense(ple.key,emb,wide); dense(ple.value,emb,out,true);
                 start("hc_norm",{wide,weight(ple.kn),norm}); send(rows*4);
                 start("hc_norm",{res,weight(ple.qn),wide}); send(rows*4);
                 start("ple_mix",{norm,wide,out,proj}); send(rows*4);
@@ -340,19 +339,18 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
                 if(s.live) stage(Gdn);
                 history(old.conv,b.conv,3);
                 stage(Dense);
+                // QKV and Z read mixed and write disjoint projections.
                 dense(a.qkv,mixed,Arg(b.conv,3*8192*4));
+                dense(a.z,mixed,wide,true);
                 stage(Gdn);
                 start("recurrent_conv",{b.conv,weight(a.conv),b.conv,q,b.key,v,paths});
                 // The first threadgroup sees three preceding columns.
                 send(64,rows);
-                start("recurrent_gates",{weight(a.beta),weight(a.alpha),mixed,weight(a.dt),weight(a.a),b.gate});
+                start("recurrent_gates",{weight(a.beta),weight(a.alpha),mixed,weight(a.dt),weight(a.a),b.gate},true);
                 send(32,rows);
                 auto &prior=s.live ? old : b;
                 start("step_gdn",{q,b.key,v,b.gate,l.state,norm,b.delta,prior.key,prior.delta,prior.gate,paths});
                 bytes(11,span,8); send(64,32);
-                stage(Dense);
-                dense(a.z,mixed,wide);
-                stage(Gdn);
                 start("recurrent_norm",{norm,weight(a.g_norm),wide}); send(rows*32);
             } else {
                 auto cache=[&](ggml_tensor *t,unsigned j) {
@@ -425,13 +423,18 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             mix(a.norm[1],a.down[1],a.up[1],a.inject[1],true);
             stage(Router);
             unsigned routes=rows*8, expertThreads=rows>=8 ? 128 : 32;
-            start("step_reset",{counts}); flat(256);
-            start("expert_scores",{mixed,weight(a.router),low},true); send(32,rows);
-            start("expert_choose",{low,picks,counts}); send(rows);
-            start("step_tiles",{picks,counts,tiles}); bytes(3,e.offsets,sizeof(e.offsets));
+            start("expert_scores",{mixed,weight(a.router),low}); send(32,rows);
+            if(rows<=4) {
+                start("step_route",{low,picks,tiles});
+            } else {
+                start("step_reset",{counts},true); flat(256);
+                start("expert_choose",{low,picks,counts}); send(rows);
+                start("step_tiles",{picks,counts,tiles});
+            }
+            bytes(3,e.offsets,sizeof(e.offsets));
             bytes(4,&routes,4);
             if(ok) [enc setBuffer:grid offset:0 atIndex:5];
-            send(1,1,256);
+            send(1,1,rows<=4 ? rows*32 : 256);
             stage(GateUp);
             start(e.gate==140*4096 ? "step_expert23" : "step_expert4",{l.arena,mixed,norm,tiles});
             bytes(4,&e.gate,4);
@@ -478,6 +481,11 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
         start("step_argmax",{logits,ids,tokens,watch}); bytes(4,dims,8); send(rows,1,256);
         [enc endEncoding];
         if(!ok) return false;
+        // Shared buffers remain host-owned until commit. Finish the PLE
+        // gather here so row misses overlap encoding all forty layers.
+        auto ready=profile ? Clock::now() : before;
+        if(!ple.gather(ple.context,fp(emb))) return false;
+        double wait=profile ? elapsed(ready) : 0;
         double encoded=profile ? elapsed(before) : 0;
         [cmd commit];
         [cmd waitUntilCompleted];
@@ -488,8 +496,8 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
         }
         if(profile) {
             double wall=elapsed(before),gpu=(cmd.GPUEndTime-cmd.GPUStartTime)*1000;
-            fprintf(stderr,"metal_step_host_ms rows=%u live=%u history=%.6f state=%.6f cache=%.6f encode_other=%.6f submit_wait_less_gpu=%.6f\n",
-                    rows,unsigned(s.live),history_ms,state_ms,cache_ms,encoded-history_ms-state_ms-cache_ms,wall-encoded-gpu);
+            fprintf(stderr,"metal_step_host_ms rows=%u live=%u history=%.6f state=%.6f cache=%.6f ple_wait=%.6f encode_other=%.6f submit_wait_less_gpu=%.6f\n",
+                    rows,unsigned(s.live),history_ms,state_ms,cache_ms,wait,encoded-history_ms-state_ms-cache_ms-wait,wall-encoded-gpu);
             if(!probe.report(rows,wall,gpu,in.gather_ms))
                 fprintf(stderr,"Metal step invalid timestamp samples\n");
         }

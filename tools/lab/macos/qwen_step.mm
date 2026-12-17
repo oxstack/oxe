@@ -5,17 +5,60 @@
 #import <Metal/Metal.h>
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 
 int main(int argc,char **argv) {
     // Compare the production four-column grid to a single register tile.
     bool wide=argc==2 && !strcmp(argv[1],"--tile8");
-    if(argc!=1 && !wide) return 1;
+    bool panels=argc==2 && !strcmp(argv[1],"--panels");
+    if(argc!=1 && !wide && !panels) return 1;
     @autoreleasepool {
         const char *src=
 #include "step_source.h"
         R"metal(
+// One SIMD group owns 32 output channels. Each 32-element weight
+// stripe is staged once for all eight-token panels. This intentionally
+// rounds activations to half, so it cannot replace the strict verifier.
+template<uint Q,uint Panels>
+kernel void lab_panel(device const uchar *w,device const float *x,device float *y,
+                    constant uint3 &dims,uint row [[threadgroup_position_in_grid]],
+                    uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup half a[Panels][256],b[1024];
+    simdgroup_float8x8 c[Panels][4];
+    for(uint p=0;p<Panels;++p) for(uint i=0;i<4;++i) c[p][i]=make_filled_simdgroup_matrix<float,8,8>(0.f);
+    for(uint k=0;k<dims.x;k+=32) {
+        half4 v[8];
+        for(uint j=0;j<8;++j) v[j]=unpack4(w,Q,row*32+tid,k+j*4,dims.x);
+        half4 l[Panels][2];
+        for(uint p=0;p<Panels;++p) {
+            uint token=p*8+tid/4;
+            for(uint j=0;j<2;++j)
+                l[p][j]=token<dims.z ? half4(*(device const float4 *)(x+token*dims.x+k+tid%4*8+4*j)) : half4(0);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for(uint j=0;j<8;++j) *(threadgroup half4 *)(b+j/2*256+tid*8+j%2*4)=v[j];
+        for(uint p=0;p<Panels;++p) for(uint j=0;j<2;++j)
+            *(threadgroup half4 *)(a[p]+tid*8+j*4)=l[p][j];
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for(uint p=0;p<Panels;++p) for(uint j=0;j<4;++j) {
+            simdgroup_half8x8 lhs,rhs;
+            simdgroup_load(lhs,a[p]+j*8,32);
+            for(uint i=0;i<4;++i) {
+                simdgroup_load(rhs,b+j*256+i*64,8,ulong2(0),true);
+                simdgroup_multiply_accumulate(c[p][i],lhs,rhs,c[p][i]);
+            }
+        }
+    }
+    // The lab allocates complete panels, including the last partial one.
+    for(uint p=0;p<Panels;++p) for(uint i=0;i<4;++i)
+        simdgroup_store(c[p][i],y+p*8*dims.y+row*32+i*8,dims.y);
+}
+#define LAB_PANEL(Q,P) template [[host_name("panel" #Q "_" #P)]] kernel void lab_panel<Q,P>(device const uchar *,device const float *,device float *,constant uint3 &,uint,uint);
+LAB_PANEL(6,1) LAB_PANEL(6,2) LAB_PANEL(6,4)
+LAB_PANEL(8,1) LAB_PANEL(8,2) LAB_PANEL(8,4)
+#undef LAB_PANEL
 // Match the reference's 2048 -> 8192 shapes. Q4_0 and IQ4_NL are
 // comparison-only GGUF layouts. The other formats use resident unpack4.
 template<uint Q>
@@ -119,14 +162,16 @@ kernel void integer8(device const uchar *w,device const Activation *x,device flo
             memset(b.contents,0x21,n);
             return b;
         };
-        auto weights=alloc(420u<<20),x=alloc(2<<20),out=alloc(8<<20),tiles=alloc(27*8*4);
+        auto weights=alloc(420u<<20),x=alloc(2<<20),out=alloc((panels ? 32 : 8)<<20),tiles=alloc(27*8*4);
         auto quant=alloc(8*64*36);
         auto pack=[dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"quantize"] error:&err];
         if(!pack) return 1;
-        for(unsigned i=0;i<8*2048;++i) static_cast<float *>(x.contents)[i]=float(int(i%127)-63)/64;
-        for(unsigned rows:{1,4,8}) {
+        for(unsigned i=0;i<32*2048;++i) static_cast<float *>(x.contents)[i]=float(int(i%127)-63)/64;
+        for(unsigned rows:{1,4,8,16,25}) {
+            if(!panels && rows>8) continue;
             for(NSString *kind in @[@"mm8",@"lab0",@"lab1",@"lab4",@"lab5",@"lab6",
                                   @"short_panel",@"integer8",@"small",@"split_k",@"shared",@"mm6",@"expert4",@"expert23",@"expert5"]) {
+                if(panels && ![kind isEqual:@"mm8"] && ![kind isEqual:@"mm6"]) continue;
                 bool routed=[kind hasPrefix:@"expert"],down=[kind isEqual:@"expert5"];
                 bool lab=[kind hasPrefix:@"lab"];
                 bool split=[kind isEqual:@"split_k"];
@@ -138,6 +183,7 @@ kernel void integer8(device const uchar *w,device const Activation *x,device flo
                 if(!wide && rows>4 && [kind isEqual:@"mm8"]) name=@"step_q8_wide";
                 bool packed=lab && ![kind isEqual:@"lab0"] && ![kind isEqual:@"lab1"];
                 if(packed) name=[NSString stringWithFormat:@"%@_%u",[kind isEqual:@"lab6"] ? @"step_mm6" : kind,tile];
+                if(panels) name=[NSString stringWithFormat:@"panel%u_%u",head ? 6 : 8,(rows+7)/8];
                 auto pipe=[dev newComputePipelineStateWithFunction:[lib newFunctionWithName:name] error:&err];
                 if(!pipe) { NSLog(@"%@",err); return 1; }
                 unsigned n=head ? 248320 : small || shared ? 512 : 8192;
@@ -187,6 +233,7 @@ kernel void integer8(device const uchar *w,device const Activation *x,device flo
                         MTLSize grid=routed ? MTLSizeMake((down ? 1024 : 256)/groups,8,1) : MTLSizeMake(n/channels,1,1);
                         if(!routed && !split && (!lab || packed))
                             grid=MTLSizeMake((rows+tile-1)/tile,n/channels,1);
+                        if(panels) grid=MTLSizeMake(n/32,1,1);
                         if(matrix || integer) grid=MTLSizeMake(matrix ? n/64 : n,1,1);
                         [enc dispatchThreadgroups:grid threadsPerThreadgroup:MTLSizeMake(matrix || split ? 128 : 32*groups,1,1)];
                     }
@@ -196,8 +243,36 @@ kernel void integer8(device const uchar *w,device const Activation *x,device flo
                     if(cmd.status!=MTLCommandBufferStatusCompleted) return 2;
                     if(sample>=0) ms[sample]=(cmd.GPUEndTime-cmd.GPUStartTime)*1000/copies;
                 }
+                if(panels) {
+                    // Every packed byte is 0x21. Decode this fixture independently
+                    // and check every output, including zero-padded token rows.
+                    __fp16 scale;
+                    memcpy(&scale,weights.contents,sizeof(scale));
+                    auto input=static_cast<const float *>(x.contents);
+                    auto output=static_cast<const float *>(out.contents);
+                    for(unsigned t=0;t<(rows+7)/8*8;++t) {
+                        double expected=0,magnitude=0;
+                        for(unsigned k=0;t<rows && k<2048;++k) {
+                            int lo=(0x21>>(k/64%2*4))&15;
+                            int hi=(0x21>>(k/32%4*2))&3;
+                            int code=head ? lo+16*hi-32 : 1;
+                            auto w=static_cast<__fp16>(float(scale)*33*code);
+                            double term=double(w)*input[t*2048+k];
+                            expected+=term;
+                            magnitude+=std::abs(term);
+                        }
+                        // Allow FP32 accumulation error on cancellation-heavy
+                        // dots. A padded row must still produce exactly zero.
+                        for(unsigned i=0;i<n;++i) {
+                            if(!(std::abs(output[t*n+i]-expected)<=2.e-6*magnitude)) {
+                                fprintf(stderr,"panel mismatch at row %u column %u\n",t,i);
+                                return 3;
+                            }
+                        }
+                    }
+                }
                 std::sort(ms.begin(),ms.end());
-                printf("%u %s %u %.6f %.2f\n",rows,kind.UTF8String,bytes,ms[3],bytes/ms[3]/1e6);
+                printf("%u %s %u %.6f %.2f\n",rows,(panels ? name : kind).UTF8String,bytes,ms[3],bytes/ms[3]/1e6);
             }
         }
     }

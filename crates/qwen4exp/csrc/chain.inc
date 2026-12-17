@@ -144,28 +144,43 @@ static int run_step(fg_ctx *c,const int32_t *tokens,unsigned rows,unsigned base,
     std::vector<RecurrentLayer> layers(40);
     c->deferred.finish();
     for(int il=0;il<40;++il) if(!chain_layer(c,il,layers[il])) return 1;
-    std::vector<float> input(rows*4096);
-    auto gather=[](ggml_tensor *t,const int32_t *ids,unsigned n,int width,float *out) {
+    auto table=m.per_layer_tok_embd;
+    auto valid=[](ggml_tensor *t,const int32_t *ids,unsigned n,int width) {
         if(!t || !t->data || t->type!=GGML_TYPE_IQ4_NL || t->ne[0]!=width ||
-           !ggml_is_contiguous(t)) return false;
-        auto convert=ggml_get_type_traits(t->type)->to_float;
-        if(!convert) return false;
-        for(unsigned i=0;i<n;++i) {
-            if(ids[i]<0 || ids[i]>=t->ne[1]) return false;
-            convert(static_cast<const char *>(t->data)+size_t(ids[i])*t->nb[1],out+i*width,width);
-        }
+           !ggml_is_contiguous(t) || !ggml_get_type_traits(t->type)->to_float) return false;
+        for(unsigned i=0;i<n;++i) if(ids[i]<0 || ids[i]>=t->ne[1]) return false;
         return true;
+    };
+    unsigned count=rows*16;
+    if(!valid(m.tok_embd,tokens,rows,2048) || !valid(table,pleRows,count,128)) return 1;
+    auto gather=[](ggml_tensor *t,const int32_t *ids,unsigned n,float *dst,const uint8_t *raw) {
+        auto convert=ggml_get_type_traits(t->type)->to_float;
+        for(unsigned i=0;i<n;++i) {
+            auto src=raw ? raw+i*t->nb[1] : static_cast<const uint8_t *>(t->data)+size_t(ids[i])*t->nb[1];
+            convert(src,dst+i*t->ne[0],t->ne[0]);
+        }
     };
     static const bool profile=[] {
         auto v=std::getenv("OXE_METAL_STEP_PROFILE");
         return v && !strcmp(v,"1");
     }();
     auto before=profile ? ggml_time_us() : 0;
-    if(!gather(m.tok_embd,tokens,rows,2048,input.data()) ||
-       !gather(m.per_layer_tok_embd,pleRows,rows*16,128,input.data()+rows*2048)) return 1;
+    // Use the same bounded row cache and worker as prefill. A launch
+    // copies the IDs and drains any abandoned batch before buffer reuse.
+    std::vector<float> input(rows*2048);
+    bool pending=m.ple_fn && !m.ple_fn(FG_PLE_LAUNCH,pleRows,count,nullptr,0,1,m.ple_ud);
+    gather(m.tok_embd,tokens,rows,input.data(),nullptr);
+    auto finish=[&](float *dst) {
+        const uint8_t *raw=nullptr;
+        if(pending && m.ple_fn(FG_PLE_WAIT,pleRows,count,&raw,0,1,m.ple_ud)) raw=nullptr;
+        gather(table,pleRows,count,dst,raw);
+        return true;
+    };
     PleView ple={a.ple_key,a.ple_value,a.ple_norm_key,a.ple_norm_query,a.ple_norm_conv,
-                 a.ple_conv1d,c->p_l,nullptr,nullptr};
-    StepIn in={base,rows,tokens,input.data(),input.data()+rows*2048,
+                 a.ple_conv1d,c->p_l,&finish,[](void *ctx,float *dst) {
+                     return (*static_cast<decltype(finish) *>(ctx))(dst);
+                 }};
+    StepIn in={base,rows,tokens,input.data(),
                m.hc_head_norm,m.hc_head_down,m.hc_head_up,m.output,profile ? (ggml_time_us()-before)*.001 : -1.,
                ext ? ext->tree_parent : nullptr};
     StepOut out{};
@@ -193,7 +208,12 @@ static int run_step(fg_ctx *c,const int32_t *tokens,unsigned rows,unsigned base,
         }
     }
     if(ext && ext->vmode==1) {
-        if(ext->logits_all) memcpy(ext->logits_all,out.logits,rows*N_VOCAB*4);
+        if(ext->logits_all) {
+            auto start=profile ? ggml_time_us() : 0;
+            memcpy(ext->logits_all,out.logits,rows*N_VOCAB*4);
+            if(profile) fprintf(stderr,"metal_step_logits_ms rows=%u copy=%.6f\n",
+                                rows,(ggml_time_us()-start)*.001);
+        }
         auto &p=c->pend;
         p.gdn.clear(); p.gdn_layers.clear(); p.conv.clear();
         p.two_bank=false;
