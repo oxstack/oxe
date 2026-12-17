@@ -334,9 +334,9 @@ fn qwen4_report(model: &Path, args: &[String], parsed: &Parsed) -> Result<Value,
     let weights_note = if has_dflash2 && !has_mtp {
         "DFlash2 adds 160 MiB to the workspace budget. This model has no MTP head."
     } else if has_dflash2 {
-        "oxe serve counts dense backbone tensors plus the minimum auto-sized routed-expert LFU cache; DFlash2 skips blk.40 MTP (-593 MiB) and adds +160 MiB DFlash2 (net -433 MiB RSS)"
+        "oxe serve counts dense backbone tensors plus the minimum routed-expert LFU cache (32 page-rounded packed slots per layer); DFlash2 skips blk.40 MTP (-593 MiB) and adds +160 MiB DFlash2 (net -433 MiB RSS)"
     } else if admission_weights < weights.resident_bytes {
-        "oxe serve counts dense backbone + any MTP tensors plus the minimum auto-sized routed-expert LFU cache; remaining routed experts stream via O_DIRECT and the n-gram table is read by row"
+        "oxe serve counts dense backbone + any MTP tensors plus the minimum routed-expert LFU cache (32 page-rounded packed slots per layer); remaining routed experts stream via O_DIRECT and the n-gram table is read by row"
     } else {
         "oxe serve counts the backbone tensors across all shards; the n-gram table is read by row"
     };
