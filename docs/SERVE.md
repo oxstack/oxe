@@ -334,8 +334,30 @@ have a 320 KiB limit including multipart framing and a five-second upload deadli
 By default, two chats or agents can share a text model. Set `max_concurrent`
 in its `[models.ID]` table to change the limit (1–32, shared by mode aliases).
 Use `1` to serialize a particular model. Queued work runs in FIFO order.
-A pending switch, image or audio job blocks later chats until all active streams drain.
-Image and audio jobs can retain a hibernated text child.
+A pending switch, image or exclusive audio job blocks later chats until active streams drain.
+
+With fair scheduling enabled, set `"priority": "interactive"` (or `"high"`) on
+a completion, chat completion or Messages request for latency-sensitive turns.
+Other values and omitted priority use normal scheduling. This applies once the
+request reaches the engine, after supervisor admission. A normal generation yields
+at the next safe decode step or prefill submission boundary. Classes alternate
+under contention, with FIFO rotation within a class and a 64 ms cap on the
+interactive quantum. Each turn can complete at least one submission. With
+`--ubatch-size 32` the ordinary two-ubatch prefill boundary is 64 tokens.
+Larger batches, grouped or resident graphs and speculative verification can
+take longer. The scheduler preserves the original batch schedule. Ephemeral
+and prefill-only requests, and sessions that cannot fit the park budget, run
+to completion.
+
+One audio worker can share a ready text child with `max_concurrent >= 2`
+without taking a chat slot. This requires at least 24 GiB physical memory,
+zero swap use and a zero swap limit in the service cgroup. Both MemAvailable
+and cgroup-aware image headroom must cover the full text launch budget, the
+audio reservation (8 GiB for a real model, 6 GiB for the full fixture, 256 MiB
+otherwise) and another 1 GiB. Set `OXE_AUDIO_EXCLUSIVE=1` to force the
+exclusive path. On insufficient or unknown headroom the router also uses the
+exclusive path, which can hibernate the text child. A lease timeout (2 seconds)
+or failed final memory check returns busy.
 
 ```sh
 oxe settings                         # inspect multi_stream
