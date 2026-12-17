@@ -971,7 +971,7 @@ int fg_mtp_save_compact(const fg_ctx * c, void * buf, uint32_t pos) {
 
 int fg_mtp_load_compact(fg_ctx * c, const void * buf, uint32_t pos) {
     if (!c || pos > c->n_ctx) return -1;
-    if (!c->mtp && fg_mtp_ctx_init(c) != 0) return -2;
+    if (!c->mtp || c->restore_failed) return -2;
     const size_t total = fg_mtp_compact_bytes(c, pos);
     if (!buf && total > 0) return -1;
     const int il = (int) c->m->shape.layers;
@@ -1050,6 +1050,7 @@ static void mtp_extract_topk(const float * l, int64_t nv, const std::vector<int3
 static int fg_mtp_step_impl(fg_ctx * c, const int32_t * tokens, const float * h, int n, uint32_t pos0, int n_threads,
                             int want, int k_out, int32_t * toks_out, float * probs_out, float * h_out) {
     fg_model & m = *c->m;
+    if (c->restore_failed) return -7;
     if (!m.mtp || !m.mtp->eh_proj || !c->mtp) return -1;
     if (n <= 0 || pos0 + (uint32_t) n > c->n_ctx) return -2;
     fg_mtp_model & H = *m.mtp;
@@ -1318,6 +1319,7 @@ int fg_mtp_step_batch_topk(fg_ctx * c, const int32_t * tokens, const float * h, 
                            const uint32_t * cells, const uint32_t * anc_cells, const int32_t * anc_cnt, int max_anc,
                            int n_threads, int k_out, int32_t * toks_out, float * probs_out, float * h_out) {
     fg_model & m = *c->m;
+    if (c->restore_failed) return -7;
     if (!m.mtp || !m.mtp->eh_proj || !c->mtp) return -1;
     if (n <= 0 || n > 3 || k_out <= 0 || k_out > 8 || !tokens || !h || !cells) return -2;
     uint32_t max_cell = base_p0;
@@ -2678,7 +2680,7 @@ int fg_selftest_qsa_nvme_pager(
     int nth,
     const fg_kv_pager_ops * pager_ops,
     const fg_kv_pager_ops * pager_ops_load,
-    int kv_v_q4
+    int kv_v_q4, bool (*check_save_failure)(fg_ctx *)
 ) {
     if (nth < 1) nth = 1;
     if (!pager_ops || !pager_ops_load) return 1;
@@ -2934,6 +2936,47 @@ int fg_selftest_qsa_nvme_pager(
         check_bit_exact(l_ram, l_rload, "checkpoint_ram_alt_decode");
         check_bit_exact(l_ram, l_rcopy, "copy_state_alt_decode");
     }
+
+    // Inject I/O faults after parity checks. A failed load must survive even
+    // a recurrent rollback attempt, since KV may already be overwritten.
+    const auto saved_ops = ctx_load->kv_pager;
+    ctx_load->kv_pager.read_range = [](int, uint32_t, size_t, uint8_t *, uint8_t *, void *) { return -1; };
+    if (!check_save_failure(ctx_load)) ok = false;
+    ctx_load->kv_pager = saved_ops;
+    ctx_load->kv_pager.write_rows = [](int, const uint32_t *, const uint8_t *, const uint8_t *, size_t, void *) { return -1; };
+    if (fg_ctx_load_compact(ctx_load, snap_nvme.data(), 131) != -3 ||
+        fg_ctx_restore_recurrent(ctx_load, rec_nvme.data(), 131) != -7 ||
+        fg_decode(ctx_load, toks.data(), 1, nth, l_load.data(), nullptr) != -7) ok = false;
+    ctx_load->kv_pager = saved_ops;
+    fg_ctx_clear(ctx_load);
+    if (fg_decode(ctx_load, toks.data(), 1, nth, l_load.data(), nullptr) != 0) ok = false;
+    ctx_load->kv_pager.truncate_to = [](uint32_t, void *) { return -1; };
+    if (fg_ctx_restore_recurrent(ctx_load, rec_nvme.data(), 0) != -2 ||
+        fg_decode(ctx_load, toks.data(), 1, nth, l_load.data(), nullptr) != -7) ok = false;
+    ctx_load->kv_pager = saved_ops;
+
+    // Synchronize cancellation with the first between-node poll. No sleeps
+    // or assumptions about how fast a synthetic model can finish.
+    struct Cancel { unsigned char flag = 0, polling = 0; } cancel;
+    ctx_ram->force_ggml_compute = true;
+    fg_ctx_set_abort(ctx_ram, &cancel.flag);
+    ggml_backend_cpu_set_abort_callback(ctx_ram->backend, [](void * p) {
+        auto & test = *(Cancel *) p;
+        __atomic_store_n(&test.polling, 1, __ATOMIC_RELEASE);
+        while (!fg_abort_cb(&test.flag)) std::this_thread::yield();
+        return true;
+    }, &cancel);
+    std::thread writer([&] {
+        while (!__atomic_load_n(&cancel.polling, __ATOMIC_ACQUIRE)) std::this_thread::yield();
+        __atomic_store_n(&cancel.flag, 1, __ATOMIC_RELAXED);
+    });
+    const int aborted = fg_decode(ctx_ram, toks.data(), 37, nth, l_ram.data(), nullptr);
+    __atomic_store_n(&cancel.polling, 1, __ATOMIC_RELEASE);
+    writer.join();
+    fg_ctx_set_abort(ctx_ram, nullptr);
+    if (aborted != -6 || fg_decode(ctx_ram, toks.data(), 1, nth, l_ram.data(), nullptr) != -7) ok = false;
+    fg_ctx_clear(ctx_ram);
+    if (fg_decode(ctx_ram, toks.data(), 1, nth, l_ram.data(), nullptr) != 0) ok = false;
 
     fg_ctx_free(ctx_ram_copy);
     fg_ctx_free(ctx_ram_load);

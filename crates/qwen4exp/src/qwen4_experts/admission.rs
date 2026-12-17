@@ -3,6 +3,12 @@
 use super::MAX_SPEC_PREFETCH_VERIFY;
 
 impl super::Qwen4Experts {
+    /// Recheck at restore time. A paged checkpoint can exceed the entire
+    /// machine's RAM, so reserving the maximum at startup is impractical.
+    pub fn admit_restore(parts: &[usize]) -> Result<(), String> {
+        check_restore(Memory::read()?.headroom(), parts)
+    }
+
     /// Additional bytes that must remain available after arena admission.
     /// The graph zeroes the GDN prefix at creation, so RSS and memory.current
     /// already include it. The untouched KV tail can fault in later.
@@ -125,6 +131,28 @@ fn hierarchy_free(root: &std::path::Path, group: &str) -> Option<u64> {
         }
     }
     Some(free)
+}
+
+// Keep room for pager activity, allocator overhead and lookup rebuilds.
+fn check_restore(headroom: u64, parts: &[usize]) -> Result<(), String> {
+    let needed = parts
+        .iter()
+        .try_fold(160u64 << 20, |sum, &n| sum.checked_add(n as u64))
+        .ok_or("checkpoint scratch size overflow")?;
+    if needed > headroom {
+        return Err(format!(
+            "checkpoint restore needs {needed} bytes including reserve, {headroom} available"
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn restore_accounts_for_simultaneous_buffers() {
+    let free = (160 << 20) + 1024;
+    assert!(check_restore(free, &[768, 256]).is_ok());
+    assert!(check_restore(free, &[768, 256, 1]).is_err());
+    assert!(check_restore(u64::MAX, &[usize::MAX, usize::MAX]).is_err());
 }
 
 #[cfg(test)]

@@ -930,7 +930,9 @@ impl Engine for FlashEngine {
         // SAFETY: engine thread, no compute in progress.
         let hot = hot_bytes(&unsafe { self.st.hot_list() });
         let mut out = Vec::with_capacity(self.state_size_hint() + hot.len());
-        self.ctx.save_compact_append(&mut out);
+        self.ctx
+            .save_compact_append(&mut out)
+            .map_err(|e| EngineError(e.to_string()))?;
         out.reserve_exact(N_VOCAB * 4 + hot.len());
         for x in &self.logits {
             out.extend_from_slice(&x.to_le_bytes());
@@ -999,6 +1001,18 @@ impl Engine for FlashEngine {
             )));
         }
         let n = expect;
+        let head_len = self
+            .spec
+            .as_ref()
+            .map(|_| self.ctx.mtp_compact_bytes_at(n_pos));
+        qwen4exp::qwen4_experts::Qwen4Experts::admit_restore(&[
+            n,
+            16 * n_pos,
+            N_VOCAB * 4,
+            head_len.unwrap_or_default(),
+            4 * H_DIM,
+        ])
+        .map_err(EngineError)?;
         let mut tb = vec![0u8; n_pos * 4];
         r.read_exact(&mut tb).map_err(e)?;
         let toks: Vec<i32> = tb
@@ -1012,26 +1026,32 @@ impl Engine for FlashEngine {
         r.read_exact(&mut b).map_err(e)?;
         let mut lb = vec![0u8; N_VOCAB * 4];
         r.read_exact(&mut lb).map_err(e)?;
+        let head = if let Some(len) = head_len {
+            let mut cells = vec![0u8; len];
+            r.read_exact(&mut cells).map_err(e)?;
+            let mut pending = vec![0; 4 * H_DIM];
+            r.read_exact(&mut pending).map_err(e)?;
+            Some((cells, pending))
+        } else {
+            None
+        };
+        let hot = read_hot(r)?;
         self.ctx.clear();
         self.ctx.load_compact(&toks, &b).map_err(EngineError)?;
-        for (x, c) in self.logits.iter_mut().zip(lb.chunks(4)) {
-            *x = f32::from_le_bytes(c.try_into().unwrap());
-        }
         drop(b);
-        if let Some(spec) = &mut self.spec {
-            let mut cells = vec![0u8; self.ctx.mtp_compact_bytes_at(n_pos)];
-            r.read_exact(&mut cells).map_err(e)?;
-            self.ctx
-                .mtp_load_compact(n_pos, &cells)
-                .map_err(EngineError)?;
-            let pending = &mut lb[..4 * H_DIM];
-            r.read_exact(pending).map_err(e)?;
+        if let (Some(spec), Some((cells, pending))) = (&mut self.spec, head) {
+            if let Err(e) = self.ctx.mtp_load_compact(n_pos, &cells) {
+                self.ctx.poison_restore();
+                return Err(EngineError(e));
+            }
             for (x, c) in spec.pending.iter_mut().zip(pending.as_chunks::<4>().0) {
                 *x = f32::from_le_bytes(*c);
             }
             spec.rebuild(&self.ctx.tokens_u32());
         }
-        let hot = read_hot(r)?;
+        for (x, c) in self.logits.iter_mut().zip(lb.chunks(4)) {
+            *x = f32::from_le_bytes(c.try_into().unwrap());
+        }
         if !self.warmup {
             // read (the state format carries it) but not queued: no warm-up reads without --flash-warmup 1
             return Ok(());
