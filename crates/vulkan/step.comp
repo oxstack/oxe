@@ -1,0 +1,116 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x=32) in;
+layout(buffer_reference,std430,buffer_reference_align=4) buffer Arena {float a[];};
+layout(push_constant) uniform Params {Arena data; Arena unused; uint op; uint tokens;};
+#define A data.a
+// Qualification layer: D=32, 4 residual streams, 256 router logits.
+// q/k/v are projected inputs. Parent 0 denotes the immutable root.
+// All offsets are float indices, mirrored in reference.rs.
+void main(){
+    uint j=gl_LocalInvocationID.x, t=gl_WorkGroupID.y;
+    uint i=t*32+j, group=gl_WorkGroupID.x;
+    if(op==0){
+        uint r=t*4+group, at=r*32;
+        precise float sum=0.;
+        for(uint l=0;l<32;l++){
+            float val=A[at+l]+A[860000+t*2048+l]*A[1280+r];
+            sum+=val*val;
+        }
+        float v=A[at+j]+A[860000+t*2048+j]*A[1280+r];
+        A[2048+at+j]=v*inversesqrt(sum/32.+1e-6)*A[1024+group*32+j];
+    }else if(op==1){
+        precise float v=0.;
+        for(uint h=0;h<4;h++) v+=A[2048+t*128+h*32+j]*A[1400+t*4+h];
+        A[3072+i]=v;
+    }else if(op==2){
+        if(t!=0) return;
+        // One invocation owns a value column across the causal tree.
+        for(uint n=0;n<tokens;n++){
+            uint parent=uint(A[4900+n]);
+            if(parent>n) return;
+            uint src=5000+parent*1024+j, dst=6024+n*1024+j;
+            float decay=A[4910+n], beta=A[4920+n];
+            precise float pred=0., outv=0.;
+            for(uint l=0;l<32;l++) pred+=A[src+l*32]*decay*A[4352+n*32+l];
+            float delta=beta*(A[4608+n*32+j]-pred);
+            for(uint l=0;l<32;l++){
+                float state=A[src+l*32]*decay+delta*A[4352+n*32+l];
+                A[dst+l*32]=state;
+                outv+=state*A[4096+n*32+l];
+            }
+            A[15000+n*32+j]=outv;
+            memoryBarrierBuffer();
+        }
+    }else if(op==3){
+        // Online softmax over the supplied sparse selection, 16 of 64 keys.
+        precise float peak=-3.4e38, denom=0., acc=0.;
+        for(uint n=0;n<16;n++){
+            uint b=(uint(A[20500+t*16+n])&63)*32;
+            precise float score=0.;
+            for(uint l=0;l<32;l++) score+=A[4096+t*32+l]*A[16000+b+l];
+            score*=inversesqrt(32.);
+            float next=max(score,peak), old=exp(peak-next), mass=exp(score-next);
+            denom=denom*old+mass;
+            acc=acc*old+mass*A[18048+b+j];
+            peak=next;
+        }
+        A[21000+i]=acc/denom;
+    }else if(op==4){
+        uint e=group*32+j;
+        precise float score=0.;
+        for(uint l=0;l<32;l++) score+=A[820000+e*32+l]*A[21000+t*32+l];
+        A[21500+t*256+e]=score;
+    }else if(op==5){
+        // For smaller subgroups use the scalar election path.
+        if(gl_SubgroupSize<32 && j!=0) return;
+        uint stride=gl_SubgroupSize<32?1:32;
+        float peak=0.,total=0.;
+        uint ids[8]; float masses[8];
+        for(uint n=0;n<8;n++){
+            float best=-3.4e38; uint id=256;
+            for(uint e=j;e<256;e+=stride){
+                bool used=false;
+                for(uint h=0;h<n;h++) used=used||ids[h]==e;
+                float score=A[21500+t*256+e];
+                if(!used && score>best){best=score;id=e;}
+            }
+            float winner=subgroupMax(best);
+            ids[n]=subgroupMin(best==winner?id:256u);
+            if(n==0) peak=winner;
+            masses[n]=exp(winner-peak);
+            total+=masses[n];
+        }
+        if(j==0) for(uint n=0;n<8;n++){
+            A[24000+t*8+n]=float(ids[n]);
+            A[24100+t*8+n]=masses[n]/total;
+        }
+    }else if(op==6){
+        uint e=uint(A[24000+t*8+group])&255;
+        uint b=30000+e*3072+j*32;
+        precise float gate=0.,up=0.;
+        for(uint l=0;l<32;l++){
+            gate+=A[b+l]*A[21000+t*32+l];
+            up+=A[b+1024+l]*A[21000+t*32+l];
+        }
+        A[25000+t*256+group*32+j]=(gate/(1.+exp(-gate)))*up;
+    }else if(op==7){
+        precise float acc=0.;
+        for(uint n=0;n<8;n++){
+            uint e=uint(A[24000+t*8+n])&255;
+            uint b=30000+e*3072+2048+j*32;
+            precise float val=0.;
+            for(uint l=0;l<32;l++) val+=A[b+l]*A[25000+t*256+n*32+l];
+            acc+=val*A[24100+t*8+n];
+        }
+        A[28000+i]=acc;
+    }else if(op==8){
+        // Connect the mixed stream to a query projection.
+        precise float sum=0.;
+        for(uint l=0;l<32;l++) sum+=A[830000+j*32+l]*A[3072+t*32+l];
+        A[4096+i]=sum;
+    }else if(op==9){
+        A[28500+i]=A[3072+i]+A[15000+i]+A[28000+i];
+    }
+}

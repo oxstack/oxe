@@ -1,0 +1,58 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+layout(local_size_x=64) in;
+layout(buffer_reference, std430, buffer_reference_align=4) readonly buffer Packed { uint w[]; };
+layout(buffer_reference, std430, buffer_reference_align=4) buffer Arena { float a[]; };
+layout(push_constant) uniform Params { Packed weights; Arena data; uint format; uint tokens; };
+uint byteAt(uint i) { return (weights.w[i/4] >> (8*(i%4))) & 255; }
+float scale(uint i) { return float(float16_t(unpackHalf2x16(weights.w[i/4])[i%4/2])); }
+float signedByte(uint i) { return float(int8_t(byteAt(i))); }
+
+// Each row has eight superblocks. Ordinary GGUF rows are contiguous.
+// IQ4_XS_R4 interleaves four rows and stores binary32 superblock scales.
+float weight(uint row, uint k) {
+    uint p=row*2048+k;
+    if(format==0) {
+        uint b=p/32*34;
+        return scale(b)*signedByte(b+2+p%32);
+    }
+    if(format==5) {
+        uint b=p/64*18;
+        return scale(b)*(float((byteAt(b+2+p%64/4)>>(p%4*2))&3)-1.);
+    }
+    uint j=k%256, s=j/32, l=j%32;
+    if(format==6) {
+        const int lut[16]=int[16](-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113);
+        uint b=(row/4*8+k/256)*560, r=row%4;
+        uint bits=byteAt(b+48+s*64+l/8*16+r%2*8+l%8);
+        return uintBitsToFloat(weights.w[b/4+r])*signedByte(b+16+s*4+r)*lut[(bits>>(r/2*4))&15];
+    }
+    uint block=p/256;
+    if(format==1) {
+        uint b=block*210;
+        uint lo=byteAt(b+j/128*64+j%64)>>(s%4/2*4);
+        uint hi=byteAt(b+128+j/128*32+l)>>(s%4*2);
+        return scale(b+208)*signedByte(b+192+j/16)*(float((lo&15)|((hi&3)<<4))-32.);
+    }
+    if(format==4) {
+        uint b=block*84, z=byteAt(b+j/16);
+        uint q=(byteAt(b+16+j/128*32+l)>>(s%4*2))&3;
+        return scale(b+80)*(z&15)*q-scale(b+82)*(z>>4);
+    }
+    uint b=block*(format==2?144:176);
+    uint x=byteAt(b+4+s%4), y=byteAt(b+8+s%4), z=byteAt(b+12+s%4);
+    uint d=s<4?x&63:(z&15)|((x>>6)<<4);
+    uint m=s<4?y&63:(z>>4)|((y>>6)<<4);
+    uint q=(byteAt(b+(format==2?16:48)+j/64*32+l)>>(s%2*4))&15;
+    if(format==3) q|=((byteAt(b+16+l)>>s)&1)<<4;
+    precise float v=scale(b)*d*q-scale(b+2)*m;
+    return v;
+}
+void main() {
+    uint r=gl_GlobalInvocationID.x, t=gl_GlobalInvocationID.y;
+    precise float sum=0.;
+    for(uint k=0;k<2048;k++) sum+=weight(r,k)*data.a[840000+t*2048+k];
+    data.a[860000+t*2048+r]=sum;
+}
