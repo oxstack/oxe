@@ -8565,6 +8565,24 @@ mod tests {
             engine.ctx.commit(1).unwrap();
         }
         if metal_step_enabled() {
+            // Keep the banks live across consecutive submissions. Rejected
+            // suffixes must never leak across the command buffer boundary.
+            engine.ctx.load_compact(&prefix, &checkpoint).unwrap();
+            let mut start = 0;
+            for (width, keep) in [(4, 2), (6, 3), (12, 8), (12, 12)] {
+                let end = start + width;
+                engine
+                    .ctx
+                    .verify(&ids[start..end], 8, &mut logits, &mut hidden)
+                    .unwrap();
+                assert!(
+                    logits[..width * vocab] == reference[start * vocab..end * vocab],
+                    "resident window {start}..{end}"
+                );
+                engine.ctx.commit(keep).unwrap();
+                start += keep;
+            }
+
             // The noncontiguous path crosses a four-token QSA pool.
             // Poison the other branch and check every selected row, then
             // export, rewind and continue from the compacted journal.

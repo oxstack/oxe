@@ -435,6 +435,8 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
             auto name=[NSString stringWithFormat:@"step_expert%u",format];
             auto pipe=[dev newComputePipelineStateWithFunction:[lib newFunctionWithName:name] error:nil];
             assert(pipe);
+            auto small=down ? [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"step_down_small"] error:nil] : nil;
+            assert(!down || small);
             auto project=[&](unsigned width,Buffer result) {
                 auto desc=static_cast<unsigned *>(tiles.contents);
                 unsigned count=0;
@@ -447,7 +449,7 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
                 memset(result.contents,0xff,result.length);
                 auto cmd=[queue commandBuffer];
                 auto enc=[cmd computeCommandEncoder];
-                [enc setComputePipelineState:pipe];
+                [enc setComputePipelineState:down && width>=2 && width<=4 ? small : pipe];
                 unsigned index=0;
                 for(auto b:{arena,down ? selected : q,result,tiles})
                     [enc setBuffer:b offset:0 atIndex:index++];
