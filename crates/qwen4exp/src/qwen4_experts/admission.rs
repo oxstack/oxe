@@ -151,6 +151,30 @@ mod tests {
         assert_eq!(hierarchy_free(root, group), Some(0));
     }
     #[test]
+    fn sixteen_gib_q3_arena_tracks_live_headroom() {
+        // X Elite, 16 GiB cgroup, 4608-token MTP graph. The old 86-slot
+        // benchmark ceiling must not enter production admission.
+        let slot = 10_548_674_560 / 256;
+        let reserve = 3_240_749_568;
+        let mut m = Memory {
+            total: 32 << 30,
+            available: 23_725_469_696,
+            resident: 3_152_461_824,
+            cgroup_free: 13_887_758_336,
+        };
+        assert!(m.experts(reserve, slot).unwrap() >= 256 * slot);
+        // A physical 16 GiB host can have less free than the service limit.
+        // Check the unweighted quota before the per-layer redistribution.
+        m.total = 16 << 30;
+        for (mib, quota) in [(7546, 192), (8608, 219), (9158, 233), (9510, 242)] {
+            m.available = reserve + (mib << 20);
+            let bytes = m.experts(reserve, slot).unwrap();
+            assert_eq!(bytes / slot, quota);
+            assert!(bytes + reserve <= m.available);
+        }
+    }
+
+    #[test]
     fn pressure_sheds_staging_first() {
         let gib = 1 << 30;
         let mut m = Memory {
