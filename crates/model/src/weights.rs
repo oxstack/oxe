@@ -1306,6 +1306,18 @@ impl Sidecar {
 }
 
 impl WeightStore {
+    /// Request dense tensors up front while preserving fault readahead for prefill.
+    /// Routed expert reads are issued separately after each router decision.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn warm_dense(&self, page: usize) {
+        if page == 0 || self.info.backing != "file" {
+            return;
+        }
+        for w in self.refs.iter().flatten().filter(|w| w.n_expert == 1) {
+            self.arena.hint_expert(w, 0, page);
+        }
+    }
+
     fn ids(plan: &Plan) -> Vec<Tid> {
         let mut ids: Vec<Tid> = plan.tensors();
         ids.sort_unstable();
