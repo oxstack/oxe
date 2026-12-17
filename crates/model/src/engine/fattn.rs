@@ -27,7 +27,7 @@ use std::sync::{
 };
 
 use super::kv8::PvMode;
-use super::long_ctx::{DuoLayerMask, PreparedQuestQuery, QuestSubPageIndex};
+use super::long_ctx::{CertifiedQuery, DuoLayerMask, PreparedQuestQuery, QuestSubPageIndex};
 use super::MAX_LANES;
 
 /// v0.5.14 Track D (backport of v0.6.0): leading attention-sink positions (`pos < 4`) pinned to
@@ -179,6 +179,17 @@ pub struct FaScratch {
     sparse_scores: Vec<f32>,
     /// v0.5.15 Quest `4×64` sub-page query dequantization scratch.
     quest_q_deq: Vec<f32>,
+    cert_queries: Vec<CertifiedQuery>,
+    cert_bounds: Vec<f32>,
+}
+
+// Bound both split and fused scale/subtract. Compare the difference in
+// f64 so that subtracting 18 cannot round back to a large chunk maximum.
+// The product of two finite f32 operands is exact in f64.
+fn cert_zero(upper: f32, scale: f32, lower: f32) -> bool {
+    let fused = f64::from(upper) * f64::from(scale);
+    let split = f64::from(upper * scale);
+    lower.is_finite() && fused.max(split) - f64::from(lower) <= -18.
 }
 
 /// One attention layer's fused attention for a run of `nl` lanes at positions pos0..pos0+nl
@@ -1015,8 +1026,8 @@ impl FaQ8 {
     /// naive stride-128 landmarks) and [`DuoLayerMask`] (Retrieval vs Streaming `sink + local`
     /// head split).
     ///
-    /// **Strict Isolation Invariant**: when `fast_max_mid_chunks == 0` (`:strict`), both `quest`
-    /// and `duo` are ignored completely and 100% of heads attend to 100% of chunks bit-identically.
+    /// **Strict Isolation Invariant**: when `fast_max_mid_chunks == 0` (`:strict`), all heads attend to every chunk.
+    /// Only proven zero weights may be elided with an explicitly enabled live index.
     ///
     /// # Safety
     /// As [`Self::chunks_stats`].
@@ -1094,6 +1105,17 @@ impl FaQ8 {
             scr.sparse_kvh = usize::MAX;
         }
         let tail_start = (pos0 + 1).saturating_sub(Q8_PV_PIN_TAIL);
+        let cert = quest.filter(|q| {
+            q.cert.is_some()
+                && !sparse
+                && tree.is_none()
+                && ss.is_multiple_of(64)
+                && hd <= 256
+                && ncol <= 64
+                && self.scale.is_finite()
+                && self.scale > 0.
+        });
+        let mut prepared_head = None;
         let s = scr.s.as_mut_ptr();
         let mut cur_kvh = 0usize;
         for it in items * tid / nth..items * (tid + 1) / nth {
@@ -1129,19 +1151,82 @@ impl FaQ8 {
             // [1] Q8_0 K . Q scores into L1 scratch `s`
             let ce = e.min(pos0);
             let n_cached = ce.saturating_sub(s0);
-            if n_cached > 0 {
+            let score = |offset: usize, count: usize| {
                 ffi::oxe_dot_q8_tile(
                     hd as i32,
-                    self.k.add((kvh * self.n_ctx + s0) * rb),
+                    self.k.add((kvh * self.n_ctx + s0 + offset) * rb),
                     rb as i64,
-                    n_cached as i32,
+                    count as i32,
                     qc,
                     rb as i64,
                     ncol as i32,
-                    s,
+                    s.add(offset),
                     1,
                     ss as i64,
                 );
+            };
+            // Whole cached chunks only. Splitting at multiples of 64 keeps
+            // the same microkernel and reduction order, even on short tails.
+            let indexed = cert.filter(|_| n_cached == ss && ss >= 128);
+            if let Some(index) = indexed {
+                if prepared_head != Some(kvh) {
+                    prepared_head = Some(kvh);
+                    scr.cert_queries.clear();
+                    scr.quest_q_deq.resize(hd, 0.);
+                    for c in 0..ncol {
+                        let row = std::slice::from_raw_parts(qc.add(c * rb), rb);
+                        super::kv8::deq_f32(row, hd, &mut scr.quest_q_deq);
+                        scr.cert_queries.push(CertifiedQuery::new(&scr.quest_q_deq));
+                    }
+                }
+                let pages = ss / 64;
+                let mut peak = f32::NEG_INFINITY;
+                let mut first = 0;
+                scr.cert_bounds.clear();
+                for page in 0..pages {
+                    for q in &scr.cert_queries {
+                        let u = q.score_subpage(index, kvh, s0 / 64 + page);
+                        scr.cert_bounds.push(u);
+                        if u > peak {
+                            peak = u;
+                            first = page;
+                        }
+                    }
+                }
+                score(first * 64, 64);
+                let mut lower = [f32::NEG_INFINITY; 64];
+                for (c, m) in lower[..ncol].iter_mut().enumerate() {
+                    let start = c * ss + first * 64;
+                    *m = std::slice::from_raw_parts(s.add(start), 64)
+                        .iter()
+                        .copied()
+                        .fold(f32::NEG_INFINITY, f32::max)
+                        * self.scale;
+                }
+                let mut skipped = 0;
+                for (page, bounds) in scr.cert_bounds.chunks_exact(ncol).enumerate() {
+                    if page == first {
+                        continue;
+                    }
+                    if bounds
+                        .iter()
+                        .zip(lower.iter())
+                        .all(|(&u, &m)| cert_zero(u, self.scale, m))
+                    {
+                        for c in 0..ncol {
+                            std::slice::from_raw_parts_mut(s.add(c * ss + page * 64), 64)
+                                .fill(f32::NEG_INFINITY);
+                        }
+                        skipped += 1;
+                    } else {
+                        score(page * 64, 64);
+                    }
+                }
+                let counts = index.cert.as_ref().unwrap();
+                counts.pages.fetch_add(pages as u64, Relaxed);
+                counts.skipped.fetch_add(skipped, Relaxed);
+            } else if n_cached > 0 {
+                score(0, n_cached);
             }
             let pin_head = if pv_bits != 0 {
                 Q8_PV_PIN_HEAD.saturating_sub(s0).min(n_cached) as i32
@@ -1283,6 +1368,17 @@ impl FaQ8 {
                 pin_head,
                 pin_tail,
             );
+            if let Some(index) = indexed {
+                let zeros = (0..len)
+                    .filter(|&p| (0..ncol).all(|c| scr.p[c * len + p] == 0))
+                    .count();
+                index
+                    .cert
+                    .as_ref()
+                    .unwrap()
+                    .zeros
+                    .fetch_add(zeros as u64, Relaxed);
+            }
             if let Some(st) = stats {
                 let (mut full, mut z, mut t) = (0u64, 0u64, 0u64);
                 for c in 0..ncol {
@@ -1434,6 +1530,104 @@ mod tests {
     use super::*;
     use crate::engine::kv8;
 
+    #[test]
+    fn cert_zero_margin_bitwise() {
+        // Exercise the real vector exponential, fp16 rounding, normalizer and P.V.
+        let run = |m: f32, v: f32| {
+            let mut scores = [v; 128];
+            scores[0] = m;
+            let mut prob = [0; 128];
+            let mut ml = [0.; 2];
+            let mut out = [0.; 32];
+            let mut scratch = [0.; 1024];
+            let mut values = [1u8; 34 * 128];
+            for block in values.as_chunks_mut::<34>().0 {
+                block[..2].copy_from_slice(&0x3c00_u16.to_le_bytes());
+            }
+            // SAFETY: one column, 128 full cached Q8 rows, no local rows.
+            unsafe {
+                ffi::oxe_attn_fchunk_q8(
+                    scores.as_mut_ptr(),
+                    128,
+                    1,
+                    &128,
+                    128,
+                    1.,
+                    values.as_ptr(),
+                    128,
+                    std::ptr::null(),
+                    0,
+                    0,
+                    34,
+                    32,
+                    prob.as_mut_ptr(),
+                    scratch.as_mut_ptr(),
+                    out.as_mut_ptr(),
+                    ml.as_mut_ptr(),
+                );
+            }
+            (prob, ml.map(f32::to_bits), out.map(f32::to_bits))
+        };
+        for m in [-32., -0., f32::from_bits(1), 32.] {
+            for gap in [0., 17.32, 17.33, 17.5, 17.999, 18., 18.001, 32.] {
+                let v = m - gap;
+                let original = run(m, v);
+                assert_eq!(original.0[1] == 0, gap >= 17.33);
+                if cert_zero(v, 1., m) {
+                    assert_eq!(original, run(m, f32::NEG_INFINITY));
+                }
+                assert_eq!(cert_zero(v, 1., m), gap >= 18.);
+            }
+        }
+        assert!(!cert_zero(1e30, 1., 1e30));
+        assert!(!cert_zero(f32::NAN, 1., 0.));
+    }
+
+    #[test]
+    fn cert_zero_random_q8_bound() {
+        let mut seed = 41u64;
+        for hd in [32, 64, 128, 256] {
+            let rb = kv8::row_bytes(hd);
+            let mut rows = vec![0; rb * 65];
+            for round in 0..64 {
+                for block in rows.as_chunks_mut::<34>().0 {
+                    for byte in block.iter_mut() {
+                        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                        *byte = (seed >> 56) as u8;
+                    }
+                    // Signed half subnormal through largest finite scale.
+                    block[1] &= 0xfb;
+                    if round == 0 {
+                        block[..2].copy_from_slice(&1u16.to_le_bytes());
+                    }
+                }
+                let (keys, q) = rows.split_at(rb * 64);
+                let mut index = QuestSubPageIndex::new(1, hd, 64);
+                let mut scores = [0.; 64];
+                // SAFETY: 64 contiguous rows of keys and one query of the same size.
+                unsafe {
+                    index.sync_from_q8_cache(keys.as_ptr(), 64, 0, 64);
+                    ffi::oxe_dot_q8_tile(
+                        hd as i32,
+                        keys.as_ptr(),
+                        rb as i64,
+                        64,
+                        q.as_ptr(),
+                        rb as i64,
+                        1,
+                        scores.as_mut_ptr(),
+                        1,
+                        64,
+                    );
+                }
+                let mut values = vec![0.; hd];
+                kv8::deq_f32(q, hd, &mut values);
+                let u = CertifiedQuery::new(&values).score_subpage(&index, 0, 0);
+                assert!(u.is_finite() && scores.iter().all(|&x| x <= u));
+            }
+        }
+    }
+
     /// Direct model-free parity test of `FaQ8` against reference tiled Q8_0 attention
     /// (`oxe_dot_q8_tile` + `oxe_attn_softmax_row_f16` + `oxe_pv_q8`) across chunk boundaries,
     /// multiple lanes, and multiple threads.
@@ -1460,6 +1654,7 @@ mod tests {
             (127, 4),
             (128, 2),
             (260, 4),
+            (261, 1),
             (130, 12),
             (260, 16),
         ] {
@@ -1478,6 +1673,11 @@ mod tests {
                 for p in 0..=last {
                     for x in &mut row_f32 {
                         *x = next_f32() * 1.5;
+                    }
+                    if n == 261 {
+                        for x in &mut row_f32 {
+                            *x += if p % 128 < 64 { -4. } else { 4. };
+                        }
                     }
                     let mut qk = vec![0u8; rb];
                     kv8::quant_row(&row_f32, &mut qk);
@@ -1512,7 +1712,7 @@ mod tests {
             let mut gate = vec![0f32; nkv * cpk * hd];
             for c in 0..nkv * cpk {
                 for x in &mut row_f32 {
-                    *x = next_f32() * 2.0;
+                    *x = next_f32() * 2.0 + if n == 261 { 2. } else { 0. };
                 }
                 kv8::quant_row(&row_f32, &mut q8[c * rb..(c + 1) * rb]);
                 for d in 0..hd {
@@ -1595,6 +1795,12 @@ mod tests {
                 vraw[i] = vraw_buf[i].as_ptr();
             }
 
+            let mut index = QuestSubPageIndex::new(nkv, hd, n_ctx);
+            index.cert = Some(Default::default());
+            // SAFETY: only the complete cached prefix is indexed.
+            unsafe {
+                index.sync_from_q8_cache(kcache.as_ptr(), n_ctx, 0, pos0);
+            }
             let mut out1: Option<Vec<f32>> = None;
             for nth in [1usize, 2, 4] {
                 let mut part = vec![0f32; part_len(n_ctx, nkv, group, hd, nl)];
@@ -1624,7 +1830,21 @@ mod tests {
                 };
                 let mut scrs = (0..nth).map(|_| FaScratch::default()).collect::<Vec<_>>();
                 for (tid, scr) in scrs.iter_mut().enumerate() {
-                    unsafe { fa.chunks_stats(tid, nth, scr, None) };
+                    unsafe {
+                        fa.chunks_stats_tree_long_ctx(
+                            tid,
+                            nth,
+                            scr,
+                            None,
+                            None,
+                            fa.effective_pv_mode(),
+                            (nth > 1).then_some(&index),
+                            None,
+                        )
+                    };
+                }
+                if n == 261 && nth > 1 {
+                    assert!(index.cert.as_ref().unwrap().skipped.load(Relaxed) > 0);
                 }
                 for (tid, scr) in scrs.iter_mut().enumerate() {
                     unsafe { fa.merge(tid, nth, scr) };

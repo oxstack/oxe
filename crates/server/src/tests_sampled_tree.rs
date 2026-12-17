@@ -384,3 +384,39 @@ fn magic3_signature_argmax_and_state() {
     assert!(state(&spec) == state(&serial));
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn sampled_partition_hits_preserve_distribution_and_tree_draws() {
+    use crate::sampling::{sample_distribution, Sampler};
+    // Deliberate ties across partitions. Every partition has unique local scores.
+    let full: Vec<_> = (0..512).map(|i| ((i * 71) % 128) as f32 / 16.).collect();
+    for k in 8..=64usize {
+        let mut screened = full.clone();
+        for part in screened.chunks_mut(128) {
+            let mut order = part.to_vec();
+            order.sort_by(|a, b| b.total_cmp(a));
+            for v in part {
+                if *v < order[k - 1] {
+                    *v = f32::NEG_INFINITY;
+                }
+            }
+        }
+        let p = SamplingParams {
+            top_k: k as i32,
+            seed: 12345,
+            ..Default::default()
+        };
+        assert_eq!(
+            sample_distribution(&full, &p),
+            sample_distribution(&screened, &p)
+        );
+        let mut a = Sampler::new(p.clone());
+        let mut b = Sampler::new(p);
+        for proposal in [None, Some(0), Some(9), Some(110), None] {
+            assert_eq!(
+                a.tree_draw(&full, proposal),
+                b.tree_draw(&screened, proposal)
+            );
+        }
+    }
+}

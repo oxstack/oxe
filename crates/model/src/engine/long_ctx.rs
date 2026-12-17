@@ -40,6 +40,72 @@ pub struct PreparedQuestQuery {
     pub q_scale: f32,
 }
 
+/// A bound for live Q8 cache rows, never for a disk-supplied box.
+#[derive(Debug)]
+pub(super) struct CertifiedQuery {
+    q: PreparedQuestQuery,
+    pad: f64,
+}
+
+impl CertifiedQuery {
+    pub(super) fn new(values: &[f32]) -> Self {
+        let q = PreparedQuestQuery::from_f32(values);
+        let mut pad = 0.;
+        for (i, &v) in values.iter().enumerate() {
+            let approx = f64::from(q.q_pos_i8[i] + q.q_neg_i8[i]) * f64::from(q.q_scale);
+            // Each key coordinate is bounded in magnitude by 127*scale.
+            // Charge its full magnitude for the measured query residual.
+            // For hd <= 256, Q8 half scales times i8 are exact f32, as are
+            // block integer dots. At most eight block accumulations and two
+            // products cost gamma(10) < 7e-7 times the absolute product sum.
+            // Reciprocal + multiply before box floor/ceil cost < 2e-7
+            // (the 1e-6 scale nudge prevents clipping). 1e-5 covers both,
+            // including f64 summation and cancellation in the bound itself.
+            pad += (f64::from(v) - approx).abs() + 1e-5 * (f64::from(v).abs() + approx.abs());
+        }
+        Self { q, pad: pad * 127. }
+    }
+
+    pub(super) fn score_subpage(&self, idx: &QuestSubPageIndex, head: usize, sp: usize) -> f32 {
+        let b = head * idx.max_subpages + sp;
+        if idx.counts[b] != 64 || idx.invalid[b] || !self.pad.is_finite() || idx.hd > 256 {
+            return f32::INFINITY;
+        }
+        let r = b * idx.hd..(b + 1) * idx.hd;
+        let dot = quest_box_dot_i8(
+            &self.q.q_pos_i8,
+            &self.q.q_neg_i8,
+            &idx.k_max[r.clone()],
+            &idx.k_min[r],
+        );
+        (((f64::from(dot) * f64::from(self.q.q_scale) + self.pad) * f64::from(idx.scales[b]))
+            as f32)
+            .next_up()
+    }
+}
+
+#[derive(Debug, Default)]
+pub(super) struct CertStats {
+    pub pages: std::sync::atomic::AtomicU64,
+    pub skipped: std::sync::atomic::AtomicU64,
+    pub zeros: std::sync::atomic::AtomicU64,
+}
+
+impl Drop for CertStats {
+    fn drop(&mut self) {
+        let pages = *self.pages.get_mut();
+        if pages > 0 {
+            eprintln!(
+                "[cert-zero] skipped_pages={}/{} any_p_zero={}/{}",
+                self.skipped.get_mut(),
+                pages,
+                self.zeros.get_mut(),
+                pages * 64
+            );
+        }
+    }
+}
+
 impl PreparedQuestQuery {
     /// Prepare a query vector `q` (`len == hd`) for fast Quest upper-bound scoring.
     pub fn from_f32(q: &[f32]) -> Self {
@@ -227,6 +293,8 @@ pub struct QuestSubPageIndex {
     scales: Vec<f32>,
     /// Number of tokens folded into each sub-page (`0..=64`).
     counts: Vec<u16>,
+    invalid: Vec<bool>,
+    pub(super) cert: Option<std::sync::Arc<CertStats>>,
     /// Exact `f32` staging for the currently open sub-page of each KV head (zero incremental drift).
     open_sp: Vec<usize>,
     open_min: Vec<f32>,
@@ -247,6 +315,8 @@ impl QuestSubPageIndex {
             k_max: vec![0i8; total_boxes * hd],
             scales: vec![0.0f32; total_boxes],
             counts: vec![0u16; total_boxes],
+            invalid: vec![false; total_boxes],
+            cert: None,
             open_sp: vec![usize::MAX; nkv],
             open_min: vec![f32::INFINITY; nkv * hd],
             open_max: vec![f32::NEG_INFINITY; nkv * hd],
@@ -329,6 +399,10 @@ impl QuestSubPageIndex {
         }
         let hd = self.hd;
         let box_idx = kvh * self.max_subpages + sp;
+        if self.counts[box_idx] == 0 {
+            self.invalid[box_idx] = false;
+        }
+        self.invalid[box_idx] |= k_row.iter().any(|v| !v.is_finite());
         let box_off = box_idx * hd;
         let open_off = kvh * hd;
 
@@ -596,8 +670,8 @@ impl QuestSubPageIndex {
     }
 }
 
-/// Multi-layer `QuestSubPageIndex` container owned by `model::Engine`, lazily allocated ONLY when
-/// `:fast` / `:turbo` sparse attention activates (`0 B` overhead in `:strict` mode).
+/// Multi-layer `QuestSubPageIndex` container owned by `model::Engine`, allocated for
+/// sparse attention or explicit certified-zero scoring.
 #[derive(Debug)]
 pub struct QuestEngineIndex {
     layers: Vec<QuestSubPageIndex>,
@@ -611,6 +685,14 @@ impl QuestEngineIndex {
                 .map(|_| QuestSubPageIndex::new(nkv, hd, n_ctx))
                 .collect(),
             synced_pos: 0,
+        }
+    }
+
+    #[inline]
+    pub(super) fn enable_cert(&mut self) {
+        let stats = std::sync::Arc::new(CertStats::default());
+        for layer in &mut self.layers {
+            layer.cert = Some(stats.clone());
         }
     }
 
