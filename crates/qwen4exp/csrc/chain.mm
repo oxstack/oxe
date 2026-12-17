@@ -74,6 +74,15 @@ extern "C" void fg_metal_chain_release() {
     }
 }
 
+// Pool-owned views are valid only while the synchronous caller has paused
+// eviction. Preserve the ordinary borrow path for an unwarmed context.
+static Buffer expertBuffer(id<MTLDevice> dev,const ExpertView &e) {
+    auto b=(__bridge Buffer)e.buffer;
+    size_t bytes=size_t(e.slot)*256;
+    if(b && b.device==dev && b.contents==e.base && b.length==bytes) return b;
+    return qwen_scratch().borrow(dev,e.base,bytes);
+}
+
 // Encode an entire sequence of recurrent blocks. Only the final residual,
 // draft taps and recurrent banks are published. Failure leaves the caller
 // responsible for retrying from a fresh context.
@@ -301,7 +310,7 @@ extern "C" bool fg_metal_chain(RecurrentLayer *layers,unsigned count,unsigned ro
             start("hc_post",{res,out,inj}); flat(rows*2048);
             mix(1);
             auto &e=a.experts;
-            auto arena=qwen_scratch().borrow(dev,e.base,size_t(e.slot)*256);
+            auto arena=expertBuffer(dev,e);
             start("expert_reset",{counts,tiles}); [enc setBytes:&groups length:4 atIndex:2];
             send((groups+127)/128,1,128);
             start("expert_scores",{mixed,weight(a.router),low}); send(32,rows);

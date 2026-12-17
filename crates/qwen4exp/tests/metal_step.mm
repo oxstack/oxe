@@ -75,6 +75,44 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
             [cmd waitUntilCompleted];
             assert(cmd.status==MTLCommandBufferStatusCompleted);
         };
+        // Compare co-scheduled Q6_K tiles against independent four-row
+        // groups, including each possible partial tile and a guard row.
+        {
+            constexpr unsigned k=2048,n=64;
+            auto weights=buffer(n/8*(k/256)*1680/4),x=buffer(25*k);
+            auto ref=buffer(26*n),actual=buffer(26*n);
+            auto bytes=static_cast<unsigned char *>(weights.contents);
+            for(unsigned i=0;i<weights.length;++i)
+                bytes[i]=i%1680<16 ? (i%2 ? 0x20 : i%256) : (i*37+11)%256;
+            auto input=static_cast<float *>(x.contents);
+            for(unsigned i=0;i<25*k;++i) input[i]=float(int(i%127)-63)/64;
+            for(unsigned rows=8;rows<=25;++rows) {
+                unsigned dims[]={k,n,rows,0},tiles=(rows+3)/4;
+                auto cmd=[queue commandBuffer];
+                auto enc=[cmd computeCommandEncoder];
+                for(bool grouped:{false,true}) {
+                    auto fn=[lib newFunctionWithName:grouped ? @"step_q6_wide" : @"step_mm6_4"];
+                    auto pipe=[dev newComputePipelineStateWithFunction:fn error:nil];
+                    assert(pipe);
+                    [enc setComputePipelineState:pipe];
+                    [enc setBuffer:weights offset:0 atIndex:0];
+                    [enc setBuffer:x offset:0 atIndex:1];
+                    [enc setBuffer:grouped ? actual : ref offset:0 atIndex:2];
+                    [enc setBytes:dims length:16 atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake(grouped ? 1 : tiles,n/4,1)
+                         threadsPerThreadgroup:MTLSizeMake(grouped ? tiles*32 : 32,1,1)];
+                }
+                [enc endEncoding];
+                memset(actual.contents,0xa5,actual.length);
+                [cmd commit];
+                [cmd waitUntilCompleted];
+                assert(cmd.status==MTLCommandBufferStatusCompleted);
+                assert(!memcmp(ref.contents,actual.contents,rows*n*4));
+                auto result=static_cast<unsigned *>(actual.contents);
+                for(unsigned i=rows*n;i<(rows+1)*n;++i) assert(result[i]==0xa5a5a5a5);
+            }
+            puts("18 grouped Q6_K widths matched independent tiles");
+        }
         // Verify final and partial stripes, ties across SIMD groups,
         // watched logits and non-multiple-of-8192 vocabulary length.
         {

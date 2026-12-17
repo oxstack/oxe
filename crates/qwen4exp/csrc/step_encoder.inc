@@ -7,6 +7,36 @@ static Chain &step_chain() {
     return chain;
 }
 
+// Called once under the prewarm lock before publishing resident_ready.
+// Request residency without blocking an arriving request on a GPU fence.
+extern "C" void *fg_metal_prewarm_experts(void *const *bases,const size_t *slots,void **views) {
+    @autoreleasepool {
+        auto dev=step_chain().dev;
+        auto desc=[MTLResidencySetDescriptor new];
+        desc.initialCapacity=40;
+        auto set=[dev newResidencySetWithDescriptor:desc error:nil];
+        if(!set) return nullptr;
+        Buffer buffers[40]={};
+        for(unsigned i=0;i<40;++i) {
+            if(slots[i]!=456*4096 && slots[i]!=464*4096) return nullptr;
+            buffers[i]=qwen_scratch().borrow(dev,bases[i],slots[i]*256);
+            if(!buffers[i]) return nullptr;
+            [set addAllocation:buffers[i]];
+        }
+        [set commit];
+        [set requestResidency];
+        for(unsigned i=0;i<40;++i) views[i]=(__bridge_retained void *)buffers[i];
+        return (__bridge_retained void *)set;
+    }
+}
+
+extern "C" void fg_metal_end_residency(void *handle) {
+    @autoreleasepool {
+        auto set=(__bridge_transfer id<MTLResidencySet>)handle;
+        [set endResidency];
+    }
+}
+
 // The model owns the mapping and outlives this diagnostic no-copy view.
 struct MetalPle {
     Arg data;
@@ -171,9 +201,13 @@ struct MetalStep {
         pending=nil;
         return ready;
     }
-    id<MTLResidencySet> resident=nil;
+    // The pool set is shared and immutable. Keep context-specific dense
+    // weights in a separate set so they can be released independently.
+    id<MTLResidencySet> warmed=nil,resident=nil;
     bool triedAdvance=false;
     void detach() {
+        if(warmed) [queue removeResidencySet:warmed];
+        warmed=nil;
         if(resident) [queue removeResidencySet:resident];
         resident=nil;
     }
@@ -408,12 +442,15 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             bool small=t->type==GGML_TYPE_Q8_0 && dims[1]<=512;
             auto name=small ? "step_small_"+std::to_string(tile) : std::string("step_mm")+fmt+"_"+std::to_string(tile);
             if(!small && t->type==GGML_TYPE_Q8_0 && rows>4) name="step_q8_wide";
+            const unsigned tiles=(rows+tile-1)/tile;
+            bool grouped=t->type==GGML_TYPE_Q6_K && rows>=8;
+            if(grouped) name="step_q6_wide";
             start(name.c_str(),{weight(t),x,y},independent);
             // Match the output channels per SIMD group in step_mm.
             unsigned channels=small ? 1 : t->type==GGML_TYPE_Q8_0 ? (tile<=4 ? 4 : 2)
                               : t->type==GGML_TYPE_Q6_K ? (tile<=2 ? 8 : tile<=4 ? 4 : tile<=8 ? 2 : 1) : 1;
             bytes(3,dims,16);
-            send((rows+tile-1)/tile,dims[1]/channels);
+            send(grouped ? 1 : tiles,dims[1]/channels,grouped ? 32*tiles : 32);
         };
         auto history=[&](Buffer old,Buffer dst,unsigned n) {
             if(!s.live) return;
@@ -446,13 +483,18 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             auto &l=s.layers[i];
             l.layer=layers[i];
             auto &e=l.layer.experts;
-            if(!l.arena || l.arena.contents!=e.base || l.arena.length!=size_t(e.slot)*256) {
+            if(!l.arena || l.arena.contents!=e.base || l.arena.length!=size_t(e.slot)*256 ||
+               (e.buffer && l.arena!=(__bridge Buffer)e.buffer)) {
                 s.detach();
-                l.arena=qwen_scratch().borrow(dev,e.base,size_t(e.slot)*256);
+                l.arena=expertBuffer(dev,e);
             }
             if(!l.arena) return false;
         }
-        // Start the first five layers while encoding the remaining 35.
+        if(!s.warmed && layers[0].experts.residency) {
+            s.warmed=(__bridge id<MTLResidencySet>)layers[0].experts.residency;
+            [s.queue addResidencySet:s.warmed];
+        }
+        // Three layers cover the remaining host encoding on small windows.
         // Both buffers use the same queue and tracked resources. Gather
         // before the first commit since layer one reads the PLE buffer.
         id<MTLCommandBuffer> prefix=nil;
@@ -473,7 +515,7 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             return true;
         };
         for(unsigned i=0;i<40 && ok;++i) {
-            if(i==5 && s.live && s.resident) {
+            if(i==3 && (s.warmed || s.resident)) {
                 [enc endEncoding];
                 if(!submitStep()) return false;
                 prefix=cmd;
@@ -681,7 +723,7 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             desc.initialCapacity=s.weights.size()+40;
             auto set=[dev newResidencySetWithDescriptor:desc error:nil];
             if(set) {
-                for(auto &l:s.layers) [set addAllocation:l.arena];
+                if(!s.warmed) for(auto &l:s.layers) [set addAllocation:l.arena];
                 for(auto &entry:s.weights) [set addAllocation:entry.second.b];
                 [set commit];
                 [s.queue addResidencySet:set];
