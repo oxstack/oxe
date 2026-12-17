@@ -115,77 +115,14 @@ fn build_version() -> &'static str {
     }
 }
 
-/// Default CPU pools for `--engine oxe` when `--oxe-cpus` is not explicitly set:
-/// - Queries `sched::placement::select_with_stride` over `sysfs_cpu_root` so heterogeneous hosts
-///   (e.g. Snapdragon X2 Elite with Prime + Performance cores) filter automatically to the highest
-///   `cpu_capacity` Prime class (exact no-op on homogeneous X1 Elite / X Plus).
-/// - On `> 8`-core homogeneous hosts (e.g. 12-core X Elite): decode defaults to 8
-///   L2-cluster-strided cores (`[0, 4, 8, 1, 5, 9, 2, 6]` on 3x4 Oryon clusters) and prefill
-///   defaults to all available cores (`0-11`).
-/// - On `<= 8`-core homogeneous hosts (e.g. 8-core IdeaCentre Mini): decode uses `0..n` (`0-7`)
-///   and prefill shares the decode pool.
-fn default_oxe_cpu_pools_from(
-    all_cpus: &[usize],
-    sysfs_cpu_root: &std::path::Path,
-    cluster_stride: bool,
-    apple: bool,
-) -> (Vec<usize>, Option<Vec<usize>>) {
-    const DEFAULT_DECODE_MAX: usize = 8;
-    const DEFAULT_PREFILL_MAX: usize = 12;
-    if let Ok(data) = sched::placement::read_cpu_tree(sysfs_cpu_root) {
-        if !data.is_empty() {
-            if let Ok(placed) = sched::placement::select_with_stride(
-                &data,
-                None,
-                Some(all_cpus),
-                all_cpus.len(),
-                cluster_stride,
-            ) {
-                let heterogeneous = placed.cpus.len() < all_cpus.len();
-                if apple {
-                    return (placed.cpus, heterogeneous.then(|| all_cpus.to_vec()));
-                }
-                if heterogeneous {
-                    // Heterogeneous host (e.g. X2 Elite): keep decode & prefill on Prime cores.
-                    let prime = placed.cpus;
-                    if prime.len() > DEFAULT_DECODE_MAX {
-                        let decode = prime[..DEFAULT_DECODE_MAX].to_vec();
-                        let prefill = prime[..prime.len().min(DEFAULT_PREFILL_MAX)].to_vec();
-                        return (decode, Some(prefill));
-                    } else {
-                        return (prime, None);
-                    }
-                }
-                // Homogeneous host (exact no-op vs v0.5.10 X1 Elite / X Plus):
-                if all_cpus.len() > DEFAULT_DECODE_MAX {
-                    let decode = placed.cpus[..DEFAULT_DECODE_MAX].to_vec();
-                    let prefill = all_cpus[..all_cpus.len().min(DEFAULT_PREFILL_MAX)].to_vec();
-                    return (decode, Some(prefill));
-                } else {
-                    return (all_cpus.to_vec(), None);
-                }
-            }
-        }
-    }
-    if all_cpus.len() > DEFAULT_DECODE_MAX {
-        let mut decode =
-            sched::placement::cluster_strided_cpus_from(sysfs_cpu_root, all_cpus, cluster_stride);
-        decode.truncate(DEFAULT_DECODE_MAX);
-        let prefill = all_cpus[..all_cpus.len().min(DEFAULT_PREFILL_MAX)].to_vec();
-        (decode, Some(prefill))
-    } else {
-        (all_cpus.to_vec(), None)
-    }
-}
+#[cfg(test)]
+use server::cpu_pools::default_oxe_cpu_pools_from;
 
 /// Default `(dec_t1, verify_threads, prefill_threads)` for `--engine qwen4`:
 /// - Keeps barrier-sensitive single-token `T=1` decode at `dec_t1` (`6` on 8c, `8` on 12c / 12-Prime X2 Elite).
 /// - Empirically verified across 8c Purwa and 12c Snapdragon X Elite:
 ///   - On 8c Purwa, unclamping `verify_threads` from `6` -> `8` boosts edit/code verify by `+33%..+38%`.
-///   - On 12c X Elite, keeping `verify_threads` clamped at `8` (matching Qwen4's top-8 routed experts
-///     across 2 L2 clusters instead of spilling barriers across 3 clusters) beats 12c by `+7%..+72%`
-///     on every single workload (`74.9 vs 52.4 tok/s` prewarmed code, `113.7 vs 106.2 tok/s` warm edit),
-///     while `prefill_threads` stays unclamped at `12` (`16` cap) for max prefill throughput.
+///   - On 12c X Elite, keep both verify and prefill at eight to avoid spin-barrier contention.
 #[cfg(any(test, feature = "flash"))]
 fn default_qwen4_thread_tiers_from(
     total_cpus: usize,
@@ -205,12 +142,16 @@ fn default_qwen4_thread_tiers_from(
         }
     }
     let dec = total_cpus.saturating_sub(2).clamp(4, 8);
-    let batch = total_cpus.min(16);
+    let batch = if total_cpus >= 10 {
+        (total_cpus - 4).clamp(8, 12)
+    } else {
+        total_cpus
+    };
     (dec, batch, batch)
 }
 
 /// Default `(decode_threads, batch_threads)` for `--engine qwen4` using Prime-core capacity data
-/// when heterogeneous, preserving exact X1 Elite (`8` / `12`) and X Plus (`6` / `8`) defaults.
+/// when heterogeneous, preserving X1 Elite (`8` / `8`) and X Plus (`6` / `8`) defaults.
 #[cfg(any(test, feature = "flash"))]
 fn default_qwen4_threads_from(
     total_cpus: usize,
@@ -218,15 +159,6 @@ fn default_qwen4_threads_from(
 ) -> (usize, usize) {
     let (dec, _verify, prefill) = default_qwen4_thread_tiers_from(total_cpus, sysfs_cpu_root);
     (dec, prefill)
-}
-
-fn default_oxe_cpu_pools(all_cpus: &[usize]) -> (Vec<usize>, Option<Vec<usize>>) {
-    default_oxe_cpu_pools_from(
-        all_cpus,
-        std::path::Path::new("/sys/devices/system/cpu"),
-        sched::placement::cluster_stride_enabled(),
-        sched::is_apple_silicon(),
-    )
 }
 
 /// Set NPU runtime environment defaults only when the user has not overridden them.
@@ -1399,18 +1331,7 @@ fn main() {
                     });
                     (clamp("--oxe-cpus", parsed), None)
                 }
-                None => {
-                    let n = std::thread::available_parallelism()
-                        .map(|c| c.get())
-                        .unwrap_or(8)
-                        .clamp(1, 32);
-                    let all = if sched::is_apple_silicon() {
-                        sched::online_allowed_cpus()
-                    } else {
-                        clamp("--oxe-cpus", (0..n).collect())
-                    };
-                    default_oxe_cpu_pools(&all)
-                }
+                None => server::cpu_pools::default_oxe_cpu_pools(),
             };
             let pcpus = match oxe_prefill_cpus.as_deref() {
                 Some(l) => {
@@ -2486,7 +2407,7 @@ mod default_pool_tests {
     }
 
     #[test]
-    fn splits_12core_3x4_into_8_cluster_strided_decode_and_12_prefill() {
+    fn splits_12core_3x4_into_8_cluster_strided_decode_and_10_prefill() {
         let dir = std::env::temp_dir().join(format!("oxe-v051-cpu-pools-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         for (cluster, range) in [(0, 0..4), (4, 4..8), (8, 8..12)] {
@@ -2500,12 +2421,12 @@ mod default_pool_tests {
         let all12: Vec<usize> = (0..12).collect();
         let (dec, pf) = default_oxe_cpu_pools_from(&all12, &dir, true, false);
         assert_eq!(dec, vec![0, 4, 8, 1, 5, 9, 2, 6]);
-        assert_eq!(pf, Some(all12.clone()));
+        assert_eq!(pf, Some(all12[..10].to_vec()));
 
-        // Cluster-stride disabled falls back to 0..8 decode + 0..12 prefill
+        // Cluster-stride disabled falls back to 0..8 decode + 0..10 prefill
         let (dec_off, pf_off) = default_oxe_cpu_pools_from(&all12, &dir, false, false);
         assert_eq!(dec_off, vec![0, 1, 2, 3, 4, 5, 6, 7]);
-        assert_eq!(pf_off, Some(all12));
+        assert_eq!(pf_off, Some(all12[..10].to_vec()));
 
         // 8-core host keeps 0..8 decode and no separate prefill pool
         let all8: Vec<usize> = (0..8).collect();
@@ -2641,7 +2562,7 @@ mod default_pool_tests {
     }
 
     #[test]
-    fn qwen4_thread_tiers_unclamp_verify_on_8c_and_12c_hosts() {
+    fn qwen4_thread_tiers_leave_headroom_on_x_elite() {
         use super::default_qwen4_thread_tiers_from;
 
         let empty =
@@ -2649,7 +2570,7 @@ mod default_pool_tests {
         let _ = std::fs::remove_dir_all(&empty);
         // 8-core homogeneous host (X Plus): dec=6, verify=8 (T>=4), prefill=8.
         assert_eq!(default_qwen4_thread_tiers_from(8, &empty), (6, 8, 8));
-        // 12-core homogeneous host (X1 Elite): dec=8 (T<12), verify=12 (T>=12), prefill=12.
-        assert_eq!(default_qwen4_thread_tiers_from(12, &empty), (8, 12, 12));
+        // 12-core homogeneous host (X1 Elite): leave four cores free.
+        assert_eq!(default_qwen4_thread_tiers_from(12, &empty), (8, 8, 8));
     }
 }

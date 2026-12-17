@@ -57,27 +57,9 @@ pub(crate) fn headroom() -> Option<usize> {
 }
 #[cfg(target_os = "linux")]
 pub(crate) fn headroom() -> Option<usize> {
-    let mut free = usize::try_from(crate::prefix_store::proc_mem_available()?).ok()?;
-    let groups = std::fs::read_to_string("/proc/self/cgroup").ok()?;
-    let group = groups.lines().find_map(|l| l.strip_prefix("0::/"))?;
-    let root = std::path::Path::new("/sys/fs/cgroup");
-    let dir = root.join(group);
-    for parent in dir.ancestors().take_while(|p| p.starts_with(root)) {
-        if parent == root && !parent.join("memory.max").exists() {
-            break;
-        }
-        let max = std::fs::read_to_string(parent.join("memory.max")).ok()?;
-        if max.trim() != "max" {
-            let used = std::fs::read_to_string(parent.join("memory.current")).ok()?;
-            free = free.min(
-                max.trim()
-                    .parse::<usize>()
-                    .ok()?
-                    .saturating_sub(used.trim().parse().ok()?),
-            );
-        }
-    }
-    Some(free)
+    crate::cache::launch_available_memory(crate::prefix_store::proc_mem_available()?)?
+        .try_into()
+        .ok()
 }
 
 pub(crate) fn resident(eng: &Engine<'_>, n: usize) -> usize {

@@ -430,6 +430,16 @@ fn qwen4_workspace_bytes(ctx: usize, has_dflash2: bool, has_mtp: bool) -> u64 {
 
 /// The whole command on an argument list (after `admission`): the report as JSON, or why not.
 pub fn report_json(args: &[String]) -> Result<Value, String> {
+    let (total, available) = meminfo();
+    #[cfg(target_os = "linux")]
+    let available = available.and_then(server::cache::launch_available_memory);
+    report_with_memory(args, (total, available))
+}
+
+fn report_with_memory(
+    args: &[String],
+    (mem_total, mem_available): (Option<u64>, Option<u64>),
+) -> Result<Value, String> {
     let p = parse(args)?;
     let model = PathBuf::from(p.model.as_deref().ok_or("--model is required")?);
     if model.is_dir() {
@@ -481,12 +491,23 @@ pub fn report_json(args: &[String]) -> Result<Value, String> {
     if p.engine.as_deref() == Some("qwen4") {
         return Err("--engine qwen4 requires Qwen4-35B-A3B GGUF".into());
     }
-    let cpus_arg = p.cpus.unwrap_or_else(default_cpu_list);
-    let decode = cpu_count("--oxe-cpus", &cpus_arg)?;
+    // Leave placement to the server unless the caller supplied a CPU list.
+    let (decode, default_prefill) = match &p.cpus {
+        Some(list) => {
+            let count = cpu_count("--oxe-cpus", list)?;
+            (count, count)
+        }
+        None => {
+            let (decode, prefill) = server::cpu_pools::default_oxe_cpu_pools();
+            (
+                decode.len(),
+                prefill.as_ref().map_or(decode.len(), Vec::len),
+            )
+        }
+    };
     let prefill = match &p.prefill_cpus {
-        // a separate prefill team exists only when its list differs (oxe_engine::open_cache)
-        Some(l) if *l != cpus_arg => cpu_count("--oxe-prefill-cpus", l)?,
-        _ => decode,
+        Some(list) => cpu_count("--oxe-prefill-cpus", list)?,
+        None => default_prefill,
     };
     let cache_k = p.cache_k.unwrap_or_else(|| "f16".into());
     let cache_v = p.cache_v.unwrap_or_else(|| "f16".into());
@@ -498,8 +519,7 @@ pub fn report_json(args: &[String]) -> Result<Value, String> {
         None => kv_type(&cache_k, &cache_v)?,
     };
 
-    // no --ctx: the model's own context_length (stated in the report), never a made-up size
-    let (ctx, ctx_source) = match p.ctx {
+    let (ctx, mut ctx_source) = match p.ctx {
         Some(c) => (c, "requested"),
         None => (
             admission::trained_context(&g.header)?,
@@ -539,7 +559,7 @@ pub fn report_json(args: &[String]) -> Result<Value, String> {
         }
         _ => None,
     };
-    let rq = Request {
+    let mut rq = Request {
         n_ctx: ctx,
         kv,
         mtp_depth: depth,
@@ -551,7 +571,7 @@ pub fn report_json(args: &[String]) -> Result<Value, String> {
         prefill_threads: prefill,
         margin_bytes: p.margin.unwrap_or(DEFAULT_MARGIN_BYTES),
     };
-    let r = admission::report(&g.header, &rq)?;
+    let mut r = admission::report(&g.header, &rq)?;
 
     let companion_draft = if p.mtp_head.is_none()
         && !(p.spec_mtp == Some(true) && p.draft_model.is_none() && r.mtp_depth > 0)
@@ -565,12 +585,58 @@ pub fn report_json(args: &[String]) -> Result<Value, String> {
         None
     };
 
+    let session_ram = p
+        .session_ram
+        .unwrap_or_else(|| default_session_ram_bytes(mem_total));
+    let draft = companion_draft
+        .as_ref()
+        .filter(|_| p.ctx.is_none())
+        .map(|path| gguf::Gguf::open(path).map_err(|e| format!("draft {}: {e}", path.display())))
+        .transpose()?;
+    let required = |report: &admission::Report| -> Result<u64, String> {
+        let base = file_bytes
+            .saturating_add(report.engine.total(decode, prefill) as u64)
+            .saturating_add(session_ram);
+        if p.ctx.is_some() {
+            return Ok(base.saturating_add(rq.margin_bytes));
+        }
+        let reserve = server::cache::launch_reserve(report.n_ctx_requested);
+        let draft_bytes = if let Some(g) = &draft {
+            let kv = model::dflash::draft_kv_bytes(&g.header, report.n_ctx_capacity)
+                .ok_or_else(|| format!("invalid draft KV dimensions in {}", g.path.display()))?;
+            g.file_bytes.saturating_add(kv)
+        } else {
+            0
+        };
+        Ok(base
+            .saturating_add(draft_bytes)
+            .saturating_add(report.mtp_head_file_bytes)
+            .saturating_add(rq.margin_bytes.max(reserve)))
+    };
+    if let (None, Some(available)) = (p.ctx, mem_available) {
+        // Try the trained length first. If nothing fits, warn at the smallest
+        // candidate and leave the final admission check to the server.
+        for smaller in [262_144, 131_072, 65_536, 32_768, 16_384, 8_192] {
+            if smaller >= ctx {
+                continue;
+            }
+            if required(&r)? <= available {
+                break;
+            }
+            rq.n_ctx = smaller;
+            ctx_source = "available memory";
+            r = admission::report(&g.header, &rq)?;
+        }
+    }
+
     let mut arguments: Vec<String> = ["--engine", "oxe", "--ctx-size"]
         .into_iter()
         .map(String::from)
         .collect();
-    arguments.push(ctx.to_string());
-    arguments.extend(["--oxe-cpus".into(), cpus_arg.clone()]);
+    arguments.push(r.n_ctx_requested.to_string());
+    if let Some(list) = p.cpus {
+        arguments.extend(["--oxe-cpus".into(), list]);
+    }
     if let Some(l) = &p.prefill_cpus {
         arguments.extend(["--oxe-prefill-cpus".into(), l.clone()]);
     }
@@ -635,10 +701,6 @@ pub fn report_json(args: &[String]) -> Result<Value, String> {
     // Cache capacity of the product launch (owner values win). Without it the engine keeps no
     // parked session: any other request (a subagent child, a worker) resets the live sequence and
     // the parent re-prefills its whole context.
-    let (mem_total, mem_available) = meminfo();
-    let session_ram = p
-        .session_ram
-        .unwrap_or_else(|| default_session_ram_bytes(mem_total));
     arguments.extend([
         "--state-cache".into(),
         p.state_cache.unwrap_or_else(|| "default".into()),
@@ -651,10 +713,7 @@ pub fn report_json(args: &[String]) -> Result<Value, String> {
     ]);
     let mut warnings: Vec<String> = Vec::new();
     {
-        let need = r.engine.total(r.decode_threads, r.prefill_threads) as u64
-            + file_bytes
-            + session_ram
-            + r.budget.margin_bytes;
+        let need = required(&r)?;
         if let Some(avail) = mem_available.filter(|a| *a < need) {
             warnings.push(format!(
                 "memory is low: {} MiB available, the weights, engine allocations, {} MiB of session RAM and the margin need {} MiB; the parked-session RAM may be paged out or the load may fail (set --session-ram-bytes to change it)",
@@ -758,6 +817,112 @@ mod tests {
         assert_eq!(ram(Some((24 << 30) - 1)), 256 << 20);
         assert_eq!(ram(Some(24 << 30)), 512 << 20);
         assert_eq!(ram(Some(64 << 30)), 512 << 20);
+    }
+
+    #[test]
+    fn bare_registration_fits_available_memory_and_leaves_cpu_placement_to_server() {
+        let path = std::env::temp_dir().join(format!("oxe-context-{}.gguf", std::process::id()));
+        // Above 128K, auto attention sizes scratch with an ARM-only kernel.
+        // The stub build can still exercise the long-context reserve at 128K.
+        let trained = if cfg!(target_arch = "aarch64") {
+            524288
+        } else {
+            131072
+        };
+        model::testkit::mini_model_ctx(&path, false, trained);
+        let mut args = vec![
+            "--model".into(),
+            path.display().to_string(),
+            "--json".into(),
+        ];
+        let memory = (None, Some(2 << 30));
+        let r = super::report_with_memory(&args, memory).unwrap();
+        let (decode, prefill) = server::cpu_pools::default_oxe_cpu_pools();
+        assert_eq!(r["launch"]["decode_threads"], decode.len());
+        assert_eq!(
+            r["launch"]["prefill_threads"],
+            prefill.as_ref().map_or(decode.len(), Vec::len)
+        );
+        assert_eq!(r["launch"]["context"], 65536);
+        assert_eq!(r["launch"]["context_source"], "available memory");
+        assert!(!r["arguments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a == "--oxe-cpus"));
+        assert_eq!(
+            super::report_with_memory(&args, (None, Some(32 << 30))).unwrap()["launch"]["context"],
+            trained
+        );
+        args.extend(["--ctx".into(), trained.to_string()]);
+        assert_eq!(
+            super::report_with_memory(&args, memory).unwrap()["launch"]["context"],
+            trained
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn finite_ancestor_limits_automatic_context() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let parent = root.join("slice");
+        let leaf = parent.join("service");
+        std::fs::create_dir_all(&leaf).unwrap();
+        std::fs::write(leaf.join("memory.max"), "max").unwrap();
+        std::fs::write(parent.join("memory.max"), (10u64 << 30).to_string()).unwrap();
+        std::fs::write(parent.join("memory.current"), (8u64 << 30).to_string()).unwrap();
+        let free = server::cache::cgroup_headroom(32 << 30, "0::/slice/service\n", root);
+        assert_eq!(free, Some(2 << 30));
+        let path = root.join("target.gguf");
+        model::testkit::mini_model_ctx(&path, false, 131072);
+        let args = ["--model".into(), path.display().to_string()];
+        let r = super::report_with_memory(&args, (None, free)).unwrap();
+        assert_eq!(r["launch"]["context"], 65536);
+    }
+
+    #[test]
+    fn dspark_kv_changes_automatic_context_at_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.gguf");
+        let draft = dir.path().join("dspark.gguf");
+        model::testkit::mini_model_ctx(&target, false, 65536);
+        model::testkit::mini_dspark_model(&draft);
+        let args = [
+            "--model".into(),
+            target.display().to_string(),
+            "--draft-model".into(),
+            draft.display().to_string(),
+        ];
+        let report = |free| super::report_with_memory(&args, (None, Some(free))).unwrap();
+        let r = report(u64::MAX);
+        // Two layers, two KV heads, 64 FP16 elements each for K and V.
+        let need = target.metadata().unwrap().len()
+            + draft.metadata().unwrap().len()
+            + r["engine_allocation"]["total_bytes"].as_u64().unwrap()
+            + super::DEFAULT_MARGIN_BYTES
+            + 2 * 2 * 64 * 4 * 65536;
+        assert_eq!(report(need)["launch"]["context"], 65536);
+        assert_eq!(report(need - 1)["launch"]["context"], 32768);
+    }
+
+    #[test]
+    fn dflash2_charges_fixed_window_and_padded_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("draft.gguf");
+        model::testkit::mini_dspark_model(&path);
+        let mut h = gguf::Gguf::open(&path).unwrap().header;
+        h.tensors[0].name = "blk.0.attn_conv_base".into();
+        h.tensors[1].name = "selector_hidden.weight".into();
+        h.metadata.push((
+            "dflash.attention.sliding_window".into(),
+            gguf::Value::U32(257),
+        ));
+        let bytes = 2 * 2 * 64 * 2 * (257 + 272);
+        for ctx in [8192, 65536] {
+            assert_eq!(model::dflash::draft_kv_bytes(&h, ctx), Some(bytes));
+        }
     }
 
     #[test]

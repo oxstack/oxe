@@ -1,23 +1,28 @@
 # oxe · Multi-Silicon Local AI Engine
 
-Run a local coding assistant on Snapdragon X Linux, Apple M4 Pro with macOS or Apple M2 with Omarchy Linux. On [X Elite](docs/lab-notes/V080-BENCH-X-ELITE.md), MiniCPM5 decoded a repeated 192-token edit at **194.92 tok/s** with all 983 input tokens cached. Use the base model ID for strict, lossless decoding.
+Run a local coding assistant on **Snapdragon X with Linux**. On [X Elite](docs/lab-notes/V090-SNAPDRAGON-X-ELITE-FINAL.md), Qwen4-35B-A3B UD-Q4_K_S decoded a cold edit at **82.75 tok/s** from 985 uncached input tokens to 192 output tokens. You can also run oxe on Apple Silicon with macOS or Linux.
 
 [Install](#quick-start) · [Compare four chips](#multi-silicon-benchmarks) · [Generate images](#local-images-and-deep-hibernation) · [Serve models](docs/SERVE.md) · [MCP setup](docs/AI_SETUP.md)
 
-## What’s new in v0.8.0
+## What’s new in v0.9.0
 
-- **[Local coding](docs/SERVE.md#use-claude-code-or-codex-locally)** · Start `oxe serve`, then run `oxe use claude` or `oxe use codex`. The launcher selects a strict local model for that client process only.
-- **[OXE Arcade](apps/oxe-arcade/README.md)** ships in v0.8.0 as a native GPUI desktop app for Linux and Apple Silicon macOS. Choose **Use in Claude Code** or **Use in Codex** with one click, try **Playground** (Chat · Talk · Create), or pair computers in **Home Fleet** without a terminal. You can run the engine in the background at login.
-  - **Linux** supports Wayland, including Omarchy. Arcade uses `oxe update` to update the engine.
-  - **Apple Silicon macOS** · Open the signed, notarized and stapled `.dmg` and drag Arcade to Applications. In Settings, click **Install 'oxe' in Terminal** to add `oxe` to your PATH. Arcade checks for updates automatically. Choose **Install & Restart** to verify and install the update.
-- **[Home Fleet](docs/CLUSTER.md)** connects machines over `oxe://` with automatic Helsinki relay enrollment. iroh 1.7.0 prefers hybrid post-quantum `X25519MLKEM768`. Experimental **Shared Prefill** streams KV data back while the worker processes the prompt. [Streaming versus batch handoff](docs/lab-notes/V080-MESH-STREAMING-KV-HANDOFF.md) reduced exposed fetch wait by 92.9%–98.4% at 2K–8K on emulated links on one X Elite. Total time sometimes rose.
-- **Qwen4-35B-A3B** drafts with its own `blk.40` native MTP head and widened SAM. The default uses one checkpoint (two GGUF shards) and skips the 3.5 GB DFlash2 download. In earlier controlled sweeps, native drafting beat DFlash2 on [four of five X Elite decode medians](docs/lab-notes/V080-QWEN4-NATIVE-MTP-SAM-SWEEP-X-ELITE.md). On M4 Pro, [warm prefill reached **609.2 tok/s**](docs/lab-notes/V080-QWEN4-NATIVE-MTP-SAM-SWEEP-M4-PRO.md) on 5,548 fresh tokens through the 40-layer Metal chain, up 52.3% over the earlier native build.
-- **Release archives** pair Zero-SDK Open-LLVM Hexagon v73 on `linux-aarch64` with [Apple Developer ID signing and notarization](https://github.com/oxstack/oxe/issues/198) on `darwin-aarch64`. Both use Sigstore attestations for SLSA build provenance.
-- **Sampling and model support** include unified lossless rejection sampling at T > 0, Qwen3.8-Flash-Next readiness with `blk.48` MTP, opt-in MLX-4bit on Metal (`OXE_METAL=on`), a [persistent M4 Core ML W8 cache](docs/lab-notes/V080-M4-ANE-PERSISTENT-IMAGE-FFN.md) for experimental image projections and experimental [M2 Linux H14 ANE drafting and Honeykrisp Vulkan](docs/lab-notes/V080-M2-ANE-AND-VULKAN-FUSION.md).
+- **Snapdragon X Linux** uses calibrated native MTP trees by default for greedy Qwen4 requests when all experts are resident. Partial residency and sampling use the narrower path. For a 16 GiB budget, try `oxe pull qwen4-gsq-q3-k-xxs --dry-run` and check the shard requirements [below](#multi-silicon-benchmarks).
+- **Desktop headroom** comes from RAM-aware context sizing with `oxe models add` and smaller CPU pools. On the 12-core X Elite, MiniCPM5 and Nanbeige used eight decode threads and ten prefill and verification threads.
+- **Apple Silicon macOS** defaults to Pure Metal prefill and decode for eligible resident Qwen4 UD-Q4_K_S and Q3_K_XXS models. Host work includes embedding lookup and MTP drafting. You can [release expert RAM on idle](#apple-m4-pro--macos--48-gib).
+- **[OXE Arcade v0.9.0](apps/oxe-arcade/README.md)** and the CLI share [multi-stream chat settings](docs/SERVE.md#scheduling). Concurrent chat is on by default with a 250 ms quantum. Use Arcade’s **Settings → Multi-stream concurrency** or `oxe settings set multi_stream off` for FIFO, then restart the router.
+- **Upgrading from v0.8 to v0.9** with `oxe update` automatically removes legacy draft-depth pins from installer-managed Qwen4 services and generated native MTP catalog entries. Run `oxe doctor` to check overrides.
+
+Use the base model ID for **strict, lossless LLM decoding**. Greedy verification keeps the target’s choice. Sampling uses rejection sampling to preserve the target distribution. The [0-ULP checks](docs/lab-notes/V080-MESH-REAL-MODEL-SHARDING.md) cover specific logit comparisons. The release benchmarks below check generated outputs against plain decoding on the same backend.
+
+Start `oxe serve`, then run [`oxe use claude` or `oxe use codex`](docs/SERVE.md#use-claude-code-or-codex-locally). In Arcade, choose **Use in Claude Code** or **Use in Codex**, try **Playground**, or pair machines in [Home Fleet](docs/CLUSTER.md).
 
 ## Quick start
 
-The installer selects the [latest stable release](https://github.com/oxstack/oxe/releases). Install GitHub CLI (`gh` with `attestation verify`) first. The installer checks the archive with `sha256sum` or `shasum -a 256` and verifies its build provenance before extraction. Use v0.8.0 or later for the commands below.
+**Desktop app** · Download [OXE Arcade](https://github.com/oxstack/oxe/releases) for Linux Wayland or Apple Silicon macOS. On macOS, drag Arcade from the signed disk image into Applications. In Settings, choose **Install 'oxe' in Terminal** to add the CLI to your PATH.
+
+**Command line**
+
+The installer selects the [latest stable release](https://github.com/oxstack/oxe/releases). Install GitHub CLI (`gh` with `attestation verify`) first. The installer checks the archive with `sha256sum` or `shasum -a 256` and verifies its build provenance before extraction. Use v0.9.0 or later for the commands below.
 
 **One-command install (engine + recommended model)**
 
@@ -36,13 +41,13 @@ curl -fsSL https://raw.githubusercontent.com/oxstack/oxe/main/install.sh | sh -s
 
 **Switch channels** on an existing channel-aware install with `oxe update --channel dev`. Return with `oxe update --channel stable`, even if stable is older. Manual and scheduled updates remember your choice.
 
-- **Linux aarch64** · To supply a GGUF, replace the final `sh` in the stable command with `sh -s -- --model /path/to/model.gguf` or append `--model /path/to/model.gguf` to the dev command. The user service listens on loopback port 8090. The v0.7.0 package includes the open LLVM v73 skeleton for Snapdragon. The device still needs firmware, the matching shell and FastRPC.
+- **Linux aarch64** · To supply a GGUF, replace the final `sh` in the stable command with `sh -s -- --model /path/to/model.gguf` or append `--model /path/to/model.gguf` to the dev command. The user service listens on loopback port 8090. The Linux package includes the open LLVM v73 skeleton for Snapdragon. The device still needs firmware, the matching shell and FastRPC.
 - **macOS 15+ arm64** · The native macos-15 workflow builds the Sigstore-attested `darwin-aarch64` archive with static OpenMP and no Homebrew runtime dependencies. Supply `--model /path/to/model.gguf` for a user LaunchAgent or use the printed foreground command.
 - For MiniCPM5 and Nanbeige, place a matching draft beside your GGUF for automatic speculation. Check available aliases with `curl -fsS http://127.0.0.1:8090/v1/models`.
 
-Starting with v0.7.1, run `oxe update --check` to check for releases or `oxe update` to install one. Service installs schedule [idle updates](docs/SERVE.md#updates) every six hours. Both manual and scheduled updates require `gh attestation verify` and the release provenance bundle before extraction. Pass `--no-auto-update` to skip scheduling or `--no-service` to skip both services.
+Run `oxe update --check` to check for releases or `oxe update` to install one. Service installs schedule [idle updates](docs/SERVE.md#updates) every six hours. Both manual and scheduled updates require `gh attestation verify` and the release provenance bundle before extraction. Pass `--no-auto-update` to skip scheduling or `--no-service` to skip both services.
 
-### Pull and chat in v0.8.0
+### Pull and chat in v0.9.0
 
 Use `oxe pull auto` to register a model and any required drafter, then `oxe run auto` to chat. Run `oxe start --check` to probe hardware and time a short reply. The `oxe serve` router handles concurrent requests and supports native Anthropic `/v1/messages` alongside OpenAI routes. Universal GGUF expands architecture support. Compatible Hugging Face safetensors and MLX-4bit checkpoints can also load from local directories.
 
@@ -79,7 +84,7 @@ For another public repo, use `oxe pull hf:owner/repo[:quant_or_file]`. For examp
 <details>
 <summary>Manual downloads with the optional Hugging Face CLI</summary>
 
-Run the block for your model. For MiniCPM5 and Nanbeige, keep the chat drafter beside the target so `oxe models add` auto-pairs it without draft flags. Pass shard 1 for Qwen4. Run `oxe doctor` (v0.7.1) to check that the configured drafter file exists and is nonempty.
+Run the block for your model. For MiniCPM5 and Nanbeige, keep the chat drafter beside the target so `oxe models add` auto-pairs it without draft flags. Pass shard 1 for Qwen4. Run `oxe doctor` to check that the configured drafter file exists and is nonempty.
 
 ```sh
 hf download unsloth/Qwen4-35B-A3B-GGUF UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf --local-dir qwen4
@@ -122,7 +127,7 @@ hf download fishaudio/s2-pro --revision 1de9996b6be38b745688de084d87a5633f714e4e
 | Platform | Serving path | Engineering notes |
 |---|---|---|
 | Snapdragon X · Linux | Oryon ARM64 assembly and 45 TOPS Hexagon v73 HMX NPU prefill | [Zero-SDK Open LLVM](docs/lab-notes/ZERO-SDK-OPEN-LLVM-HEXAGON.md) and [live Rust Hexagon JIT tile tests](docs/lab-notes/MAGIC1-LIVE-RUST-HEXAGON-HMX-JIT.md) |
-| Apple Silicon · macOS | Resident Metal prefill by default for eligible MiniCPM5, Nanbeige and Qwen4 prompts | [Wave 5A](https://github.com/oxstack/oxe/blob/4d0b7a45d958ce4e1eb744de9bfbf04400331f86/docs/lab-notes/V071-APPLE-M4-PRO-METAL-PREFILL-WAVE5.md) · [v0.7.0 CPU with eligible SME2](docs/lab-notes/V070-APPLE-M4-PRO-VS-LLAMACPP.md) |
+| Apple Silicon · macOS | Resident Metal prefill for eligible MiniCPM5, Nanbeige and Qwen4 prompts, plus default Metal decode for eligible Qwen4 models | [Wave 5A](https://github.com/oxstack/oxe/blob/4d0b7a45d958ce4e1eb744de9bfbf04400331f86/docs/lab-notes/V071-APPLE-M4-PRO-METAL-PREFILL-WAVE5.md) · [v0.7.0 CPU with eligible SME2](docs/lab-notes/V070-APPLE-M4-PRO-VS-LLAMACPP.md) |
 | Apple Silicon · Linux | ARM64 assembly with performance cores for decode | [Pure-Rust direct SPIR-V 1.6 JIT](docs/lab-notes/MOONSHOT-SPIRV-JIT-V2.md) runs separately from strict inference |
 
 Use the OpenAI-compatible `/v1/chat/completions`, `/v1/responses` (for modern Codex CLI `wire_api = "responses"`), `/v1/images/generations` and `/v1/images/edits` routes. [`oxe serve`](docs/SERVE.md#endpoints) adds experimental Fish speech at `/v1/audio/speech`, WebSocket sessions at `/v1/realtime` and fixture-only `/v1/audio/transcriptions`. Inspect the catalog and resident state at `/props` or `/_local/status`.
@@ -137,86 +142,63 @@ ANTHROPIC_BASE_URL=http://127.0.0.1:8090 ANTHROPIC_API_KEY=local-only claude --m
 
 ## Multi-silicon benchmarks
 
-The v0.8.0 candidate used [ff74bc3](https://github.com/oxstack/oxe/commit/ff74bc36b5f5317011fa4bbc28d2b5c160bc0087) before the version bump. M2 reported the previous package version. The other three builds used the release stamp.
+These v0.9.0 results are medians across three fresh servers. **Prefill** measures the entire uncached input in tok/s. **Decode** measures generated tokens per second. Cold edits start fresh. Warm edits reuse the full prompt. A dash means the workload was not measured.
 
-**202/202 strict greedy SHA-256 parity checks passed** across the four chips. X Elite matched 43/43 and X Plus 48/48. M4 Pro matched 48 GGUF and nine MLX requests against plain decoding, plus three cold-start Metal token replays and three streamed MLX text replays. M2 matched 24 default and 24 loaded H14 cases against the corresponding plain controls. Linux benchmark scopes recorded **0 B peak swap** under `MemorySwapMax=0`. Other processes used swap.
-
-Rates are medians of three runs in tok/s. Prefill covers the whole uncached edit prompt. Cold and warm decode measure sustained generation on the first edit and its fully cached repeat. Snapdragon used Hexagon v73 prefill. M4 Pro received token IDs directly. M2 used one CPU server per configuration for three passes. Peak GiB is maximum process RSS across the measured workload and excludes separate DSP allocations.
-
-Qwen4-35B-A3B UD-Q4_K_S uses built-in MTP and SAM, MiniCPM5-15B-A2.5B Q4_K_M uses DSpark and Nanbeige4.3-3B Q6_K uses DFlash2 Q4_K_M. Prose and code inputs respectively used 44/53, 32/44 and 54/65 tokens. Output limits were 128 for prose and 160 for code, or 64 for both on M2. Sampled prose used 128 tokens on Snapdragon, 48 on M4 Pro and 64 on M2. It measures speed only.
-
-Median loopback HTTP time beyond server prefill and decode was 1.44 ms on X Elite, 1.142–1.397 ms by model on X Plus and 0.99 ms on M4 Pro. These nonstreaming measurements include client work and exclude proxy overhead. M4 Pro also excludes tokenization. Idle CPU samples were zero on X Plus, M4 Pro and M2. On X Elite, Qwen4 used two CPU ticks in five seconds and the other models used zero.
-
-Response hashes check the measured outputs. Separate **0-ULP** tests compared finite FP32 logits against unsharded references for the [scalar mesh decoder (109,440/109,440)](docs/lab-notes/V080-CREATIVE-SHARED-INFERENCE-MVP.md), [MLX shards (58,799,232 per configuration)](docs/lab-notes/V080-MESH-REAL-MODEL-SHARDING.md), [GGUF shards (418,043,904)](docs/lab-notes/V080-MESH-GGUF-SHARDING.md) and [streaming and batch KV handoff (103,403,520)](docs/lab-notes/V080-MESH-STREAMING-KV-HANDOFF.md).
+Qwen4-35B-A3B uses native MTP, MiniCPM5-15B-A2.5B uses DSpark and Nanbeige4.3-3B uses DFlash2. On Snapdragon and M4 Pro, prose, code and edits generate 128, 160 and 192 tokens respectively. Edit prompts contain 985, 983 and 1,066 tokens in model order. Both Q3_K_XXS tests paired the GSQ-RCO first shard with the UD-Q4_K_S n-gram shard. The pull preset downloads a BF16 table instead. Its performance was outside these tests.
 
 ### Snapdragon X Elite · Linux · 32 GiB
 
-12 cores · Hexagon v73. Qwen4 kept all 256 experts per layer resident for chat. [Protocol](docs/lab-notes/V080-BENCH-X-ELITE.md) · [Raw timings and hashes](https://github.com/oxstack/oxe/blob/7e7028569e4eba532e97a19b812963df3762b102/docs/lab-notes/V080-BENCH-X-ELITE.json)
+[Report and raw data](docs/lab-notes/V090-SNAPDRAGON-X-ELITE-FINAL.md) · Preview at `c720bd72` on PR #305. The registered defaults matched plain decoding in **57/57 greedy comparisons**. Each 4,096-token Hexagon prefill test requested 16 outputs. Q4 kept all 256 experts per layer resident. Q4 prefill rose from 326.74 tok/s in v0.8.0, while prose fell from 40.38 tok/s. The earlier run used explicit tuning and one prefill measurement.
 
-| Model | Edit in → out | Prefill | Cold decode | Warm decode | Prose | Code | Prose T=0.6 | Peak GiB |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| Qwen4 | 985 → 192 | 267.04 | 81.92 | 119.30 | 40.38 | 47.90 | 40.13 | 21.79 |
-| MiniCPM5 | 983 → 192 | 644.84 | 60.55 | 194.92 | 54.75 | 65.25 | 49.01 | 11.17 |
-| Nanbeige | 1,066 → 192 | 281.47 | 26.44 | 72.49 | 26.30 | 21.19 | 19.22 | 7.48 |
+| Model | 4,096 prefill | Prose | Code | Cold edit | Warm edit | Peak GiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Qwen4 UD-Q4_K_S | 348.85 | 35.32 | 41.24 | 82.75 | 116.66 | 21.45 |
+| Qwen4 Q3_K_XXS · 16 GiB | — | 22.80 | 28.28 | 49.50 | 54.86 | 12.55 |
+| MiniCPM5 Q4_K_M | 563.00 | 63.88 | 55.97 | 70.31 | 161.27 | 17.00 |
+| Nanbeige Q6_K | 256.10 | 22.93 | 21.21 | 39.76 | 70.27 | 8.31 |
+
+The **16 GiB** row used a process group limit on the same 32 GiB laptop. Q3 admitted 199, 217 and 223 minimum expert slots per layer. The group peaked at 14.00 GiB. The table shows maximum server VmHWM, excluding separate DSP allocations. Text servers recorded zero swap and 0.00% idle CPU. Median direct HTTP overhead was 1.15 ms, excluding chat rendering, proxying and SSE.
 
 ### Snapdragon X Plus · Linux · 32 GiB
 
-8 cores · Hexagon v73. Qwen4 kept 223, 224 and 229 of 256 experts per layer resident. Other experts may require storage reads. [Protocol](docs/lab-notes/V080-BENCH-X-PLUS.md) · [Raw timings and hashes](https://github.com/oxstack/oxe/blob/eb2f5070e3863a4a893ab2f6372ace4af09b1c8e/docs/lab-notes/V080-BENCH-X-PLUS.json)
+[Report and raw data](docs/lab-notes/V090-SNAPDRAGON-X-PLUS-FINAL.md) · Eight cores, Hexagon prefill, 64 outputs per prefill test. At `5ca5967b`, the automatic batching configuration matched **48/48 greedy comparisons**. Qwen4 was partially resident. Median tokenization took 0.039 ms and the HTTP residual was 1.308 ms for Qwen4. Direct nonstreaming chat excluded proxy and SSE.
 
-| Model | Edit in → out | Prefill | Cold decode | Warm decode | Prose | Code | Prose T=0.6 | Peak GiB |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| Qwen4 | 985 → 192 | 153.27 | 36.48 | 66.50 | 30.44 | 28.49 | 26.31 | 19.86 |
-| MiniCPM5 | 983 → 192 | 629.67 | 68.92 | 187.76 | 58.13 | 67.14 | 54.13 | 10.84 |
-| Nanbeige | 1,066 → 192 | 337.81 | 44.50 | 83.00 | 28.54 | 24.21 | 23.97 | 7.21 |
+| Model | Prefill input | Prefill | Prose | Code | Cold edit | Repeat edit | Cached on repeat |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Qwen4 UD-Q4_K_S | 4096 | 184.86 | 29.75 | 28.37 | 35.69 | 55.36 | 985 |
+| MiniCPM5 Q4_K_M | 2129 | 507.22 | 60.07 | 65.77 | 57.86 | 180.96 | 0 |
+| Nanbeige Q6_K | 2414 | 320.55 | 28.51 | 23.45 | 40.98 | 64.47 | 0 |
 
-Qwen4 processed 4,096 and 16,384 uncached tokens at **177.21** and **200.79 tok/s** respectively on X Plus, with 64 output tokens each.
+**Repeat edits missed the cache** for MiniCPM5 and Nanbeige. Median HTTP times rose from 1,024 to 2,769 ms and 2,315 to 5,909 ms respectively versus v0.8.0. The single-sequence control restored reuse. These runs predate the [batching change](https://github.com/oxstack/oxe/pull/302). Its effect on these rates remains unmeasured.
 
 ### Apple M4 Pro · macOS · 48 GiB
 
-**Wave 15A preview · Qwen4 on M4 Pro.** On [this development build](https://github.com/oxstack/oxe/commit/d1b652d53e2fc2e79bbcafafe6c49818bdb139e6), default Metal beat CPU steps on all seven three-run medians. A fully cached 985-token edit generated 192 tokens at **145.00 vs 141.38 tok/s**. Cold edit reached 116.65 vs 70.49, prose 67.58 vs 66.16, code 71.92 vs 65.50 and sampled prose 79.64 vs 63.22 tok/s. Uncached 4,096 and 16,384-token requests including 64 generated tokens took **7.67 vs 8.72 s** and **39.14 vs 41.01 s**. CPU won one warm-edit pair and had a faster median 16K decode tail. Metal peak RSS reached 19.02 GiB vs 20.90 GiB. Both measured 0.00% median idle CPU.
+[Report and raw data](docs/lab-notes/V090-APPLE-M4-PRO-FINAL.md) · `5ca5967b` · Both Qwen4 Metal configurations matched **21/21** same-backend plain requests each, including three seeded samples. CPU steps retained automatic prefill. The longer workload used 16,320 input and 64 output tokens at the context boundary. Peak RSS is the median process high-water mark.
 
-Both arms used strict Qwen4-35B-A3B-UD-Q4_K_S on macOS 27.3, 48 GiB, 16 GPU cores, 256/256 experts per layer, Q8 KV, context 18,432, ubatch 2,048, native MTP depth three and automatic Metal prefill. Set `OXE_METAL_QWEN_STEP=0` before startup for CPU steps. Pretokenized prose, code and sampled prose used 44 → 128, 53 → 160 and 44 → 48 tokens. All 36 greedy and six seeded responses (T=0.6, seed 42) matched their own backend’s plain output. Separately, llama.cpp Metal and oxe Metal agreed on 64/64 teacher-forced top choices with 0.001506 decode KL. [Method and trade-offs](https://github.com/oxstack/oxe/blob/fe318b3de75463612a5bb586d52ec93d8134a9b4/docs/lab-notes/V090-WAVE15A-METAL-7FOR7-SWEEP.md) · [Timings and hashes](https://github.com/oxstack/oxe/blob/fe318b3de75463612a5bb586d52ec93d8134a9b4/docs/lab-notes/V090-WAVE15A-METAL-7FOR7-SWEEP.json)
+| Model / steps | 4,096 prefill | 16,320 prefill | Prose | Code | Cold edit | Warm edit | Peak GiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| UD-Q4_K_S Metal | 589.08 | 398.99 | 68.39 | 72.20 | 117.09 | 143.52 | 14.95 |
+| Q3_K_XXS Metal | 659.89 | 249.44 | 62.11 | 72.46 | 114.62 | 145.17 | 15.14 |
+| UD-Q4_K_S CPU steps | 567.59 | 406.11 | 49.99 | 70.02 | 69.83 | 144.96 | 19.51 |
+| MiniCPM5-15B-A2.5B Q4_K_M | 267.41 | — | 110.29 | 114.50 | 107.07 | 232.91 | 17.02 |
+| Nanbeige4.3-3B Q6_K | 125.36 | — | 41.14 | 40.41 | 59.34 | 92.80 | 6.98 |
 
-**Historical v0.8.0 measurements**
-
-**Qwen4 warm prefill reached [609.2 tok/s](docs/lab-notes/V080-QWEN4-NATIVE-MTP-SAM-SWEEP-M4-PRO.md)** on 5,548 uncached tokens through the 40-layer Metal chain. The [native MTP sweep](docs/lab-notes/V080-QWEN4-NATIVE-MTP-SAM-SWEEP-M4-PRO.json) used three passes with 64 output tokens each. The median includes the entire prompt after server prewarm.
-
-Automatic Metal · pretokenized GGUF requests. Peak RSS includes weight packing. [Protocol](docs/lab-notes/V080-BENCH-M4-PRO.md) · [Raw timings and hashes](https://github.com/oxstack/oxe/blob/11dfaf04cbbd576764fb7dd88dbfaa7c8d8a961c/docs/lab-notes/V080-BENCH-M4-PRO.json)
-
-| Model | Edit in → out | Prefill | Cold decode | Warm decode | Prose | Code | Prose T=0.6 | Peak GiB |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| Qwen4 | 985 → 192 | 441.45 | 139.27 | 156.65 | 65.48 | 66.96 | 70.57 | 19.56 |
-| MiniCPM5 | 983 → 192 | 864.86 | 130.81 | 203.48 | 112.89 | 114.30 | 78.40 | 17.02 |
-| Nanbeige | 1,066 → 192 | 367.21 | 48.56 | 84.26 | 37.32 | 35.67 | 47.28 | 6.98 |
-
-In the separate release sweep, Qwen4 measured **346.8 tok/s** on the cold first request (4K, 4,096 tokens, including first-use work) and **390.2 tok/s** on the mixed-tail run (16K, 16,384 tokens, starting with 4,096 on Metal). Both prompts were uncached and generated 64 tokens each. With `OXE_METAL=on`, Qwen2.5-3B-Instruct-4bit MLX with SAM decoded a 278 → 128 copy task at **130.97 tok/s**. SAM slowed short prose and long-input decode versus plain MLX.
+**Idle reclamation is opt-in.** In a separate Q4 test with `--oxe-idle-release-secs 4`, median RSS fell from 14.28 to 3.69 GiB after eight seconds. All three uncached replays matched plain decoding. All six concurrent chat responses matched serial messages.
 
 ### Apple M2 · Linux · 16 GiB
 
-Omarchy · CPU. MiniCPM5 incurred millions of major page faults. Evicted weights can return from disk even with swap disabled. [Protocol](docs/lab-notes/V080-BENCH-M2-LINUX.md) · [Raw timings and hashes](https://github.com/oxstack/oxe/blob/dab835d62b4a08766f93c87655c4843d9d03f3f4/docs/lab-notes/V080-BENCH-M2-LINUX.json)
+[Report and raw data](docs/lab-notes/V090-APPLE-M2-LINUX-FINAL.md) · `5ca5967b` · CPU defaults matched **780/780 output IDs** and **12/12 concurrent responses**. Prefill generated two tokens. Decode used 32 outputs per request. MiniCPM5 saw heavy paging. Several medians fell below FIFO, with file residency varying across runs.
 
-| Model | Edit in → out | Prefill | Cold decode | Warm decode | Prose | Code | Prose T=0.6 | Peak GiB |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| MiniCPM5 | 983 → 64 | 32.46 | 4.53 | 17.52 | 4.47 | 7.74 | 5.53 | 8.24 |
-| Nanbeige | 1,066 → 64 | 65.79 | 10.07 | 27.29 | 16.28 | 13.00 | 19.07 | 5.61 |
-
-With H14 loaded, MiniCPM5 code decode reached **6.51 tok/s**. Nanbeige needed file-backed weights for H14 and reached **11.51 tok/s** versus **14.34** with file-backed CPU drafting. The release sweep did not benchmark Vulkan.
+| Model | 128 prefill | Prose | Code | Cold edit | Warm edit | Max GiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| MiniCPM5 Q4_K_M | 38.44 | 5.75 | 4.22 | 5.67 | 37.69 | 8.22 |
+| Nanbeige Q6_K | 45.62 | 8.58 | 18.52 | 8.99 | 38.06 | 5.12 |
 
 ## Local images and deep hibernation
 
-FLUX.2 Klein and Ideogram 4.6 default to `:fast`. Choose `:turbo` for speed or `:strict` for reference rendering. Accelerated modes can change pixels. The [X Elite image checks](docs/lab-notes/V080-BENCH-X-ELITE.md#image-sanity-checks) used one 512×512 request per mode at seed 7. The strict Ideogram request was cancelled. [Image setup](docs/IMAGES.md#register-and-serve)
+FLUX.2 Klein and Ideogram 4.6 default to `:fast`. Choose `:turbo` for speed or `:strict` for reference rendering. Accelerated image modes can change pixels. [Image setup](docs/IMAGES.md#register-and-serve) · [Chat hibernation](docs/SERVE.md#scheduling)
 
-### Historical handoff measurements
-
-On a 32 GiB Snapdragon X Plus, one chat process put Qwen4 to sleep, made a FLUX.2 Klein image and reused **39/39** live positions without recomputing a previous token.
-
-| Chat RSS before → asleep | Sleep | 256×256 HTTP including sleep | Wake admission | Full second turn including wake |
-|---|---|---|---|---|
-| 17.369 → **0.997 GiB** | 1,435.01 ms | **19.4799 s** | 1,927.09 ms | 8.1166 s |
-
-The four-step request was **17.91× faster** than the earlier 348.7998 s run with compiler load and a different expert quota. A separate 512×512 request took **22.5335 s** on an already listening image server, excluding the handoff. [Handoff timings and reproduction](docs/lab-notes/WAVE-HMX-IMAGE-10X.md) · [Image setup](docs/IMAGES.md)
-
-The project also reports **1.54 GiB** asleep with **10,560** live KV positions in a [separate long session](docs/lab-notes/V071-FISH-AUDIO-REALTIME1-MINI-BLUEPRINT.md). The timed table above covers the short HTTP test.
+For FLUX.2 Klein 4B at 512×512, [X Elite](docs/lab-notes/V090-SNAPDRAGON-X-ELITE-FINAL.md) took 30.41 s by default and 26.65 s with Turbo running second. [X Plus](docs/lab-notes/V090-SNAPDRAGON-X-PLUS-FINAL.md) took 23.230 s by default and 22.009 s for standalone Turbo. Both image tests used `5ca5967b` and timed loopback HTTP.
 
 ## Platform setup
 
@@ -237,7 +219,7 @@ sudo omarchy-boot-cmdline set oxe-cma cma=2G@0x0-0x1000000000 && sudo omarchy-bo
 
 ## macOS arm64
 
-On Darwin, v0.8.0 sets `OMP_NUM_THREADS` to the performance-core count (up to eight) when unset. It defaults to `KMP_BLOCKTIME=0` unless you set a block time or `OMP_WAIT_POLICY`.
+On Darwin, oxe sets `OMP_NUM_THREADS` to the performance-core count (up to eight) when unset. It defaults to `KMP_BLOCKTIME=0` unless you set a block time or `OMP_WAIT_POLICY`.
 
 Apple Silicon M1–M4 requires macOS 15+ arm64. M1, M1 Pro, M1 Max and M1 Ultra use
 NEON DotProd and Metal V3 for eligible prompts. M2–M4 use I8MM, BF16 and SME2
@@ -262,7 +244,7 @@ for the optional Flash build, scheduling behavior and test scope.
 ## Apple Silicon Linux preview
 
 On a 16 GiB Apple M2 running Linux aarch64, build this checkout to try the
-[measured CPU paths](docs/lab-notes/V070-APPLE-M2-FIRST-CLASS.md) before release.
+[measured CPU paths](docs/lab-notes/V090-APPLE-M2-LINUX-FINAL.md).
 The installer downloads the latest stable release. Use its hardware probe to
 check compatibility first.
 
@@ -288,37 +270,12 @@ is the Apple Linux default because forced Vulkan attention changed greedy output
 
 ### Snapdragon X Hardware Sizing (16 GiB vs 32 GiB Shared RAM)
 
-| Machine RAM | Recommended setup | Memory planning |
-|---|---|---|
-| 32 GiB | Qwen4 UD-Q4_K_S with built-in MTP and widened SAM | Check expert residency after prewarm. The X Plus runs kept fewer experts in memory than X Elite. |
-| 16 GiB | MiniCPM5 Q4_K_M with DSpark or Nanbeige Q6_K with DFlash2 | Choose Nanbeige for more desktop headroom. See the historical capacity tests below for SSD-streamed Qwen4. |
+| RAM | Suggested starting point |
+|---|---|
+| 32 GiB | Qwen4 UD-Q4_K_S with built-in MTP. Check expert residency after prewarm. |
+| 16 GiB | Start with Nanbeige for desktop headroom. For Qwen4, review the [capped Q3_K_XXS test](docs/lab-notes/V090-SNAPDRAGON-X-ELITE-FINAL.md) before downloading. |
 
-### 1M-token context with 868.7 MiB of resident cache
-
-[Capacity and memory evidence from v0.5.18](https://github.com/oxstack/oxe/blob/b019b8c8db4b0bbfcad5f2d2afaafa4f710d8d26/README.md#L88-L96). The bit-exact test covers paged attention against its in-memory reference. The llama.cpp totals are estimates.
-
-With `OXE_QWEN4_NVME_KV=auto`, `oxe` keeps Qwen4-35B-A3B's tiny Indexer-K (`610.4 MiB`) + a bounded `256 MiB` Clock hot cache in RAM while streaming cold 4 KiB-aligned K/V pages from NVMe via `io_uring READ_FIXED` (`0.89–0.94 ms` steady gather, **bit-exact `memcmp == 0`**):
-
-| Engine / KV Configuration (`Qwen4-35B-A3B` `UD-Q4_K_S`, `1M` configured ctx) | KV Cache RAM | Total RAM Needed (Model + KV + Runtime) | Fits in 16 / 32 GiB RAM (`MemorySwapMax=0`)? |
-|---|---:|---:|---|
-| **Standard `llama.cpp` default (`FP16` KV)** | **~19.7 GiB** (`19.07 GiB` K/V + `0.60 GiB` Indexer-K) | **~41–43 GiB** | **No** (exceeds both 16 GiB and 32 GiB) |
-| **`llama.cpp` quantized KV (`-ctk q8_0 -ctv q4_0`)** | **8.34 GiB** (`7.75 GiB` K/V + `0.60 GiB` Indexer-K) | **~30–31 GiB** | No on 16 GiB; barely / OOMs with desktop on 32 GiB |
-| **`oxe` 32 GiB Resident + NVMe-Paged QSA (bit-exact)** | **`868.7 MiB` (`0.85 GiB`)** | **~22–23 GiB** *(256/256 experts in RAM)* | **Yes on 32 GiB** — ~9 GiB free headroom, zero swap |
-| **`oxe` 16 GiB SSD-Streamed + NVMe-Paged QSA *(verified `v0.5.18`, `1,048,576` configured ctx)*** | **`898.32 MiB` (`0.88 GiB`)** *(index + hot cache + DMA buf at `1,048,576` pos)* | **`9.10 GiB` Peak `VmHWM`** *(`8.98 GiB` `VmRSS`, `86/256` experts + `4× io_uring`)* | **Yes on 16 GiB** — ~6.9 GiB free (`MemoryMax=13G, MemorySwapMax=0`, `UD-Q4_K_S` + `DFlash2-BF16`, strict mode, Hexagon device prefill, **1,306 uncached Rust input → 75 output tokens** at `88.5` prefill / `16.1` decode tok/s, generated Rust compiled & passed `729/729` tests) |
-
-### Verified 16 GiB Context Capacity (`MiniCPM5-15B-A2.5B` `Q4_K_M` + `DSpark`, `v0.5.18`)
-
-Measured on **12-core Snapdragon X Elite (`X1E80100`)** with the signed `v0.5.18` binary in fresh page-cache-evicted `MemorySwapMax=0` cgroups (strict mode, Hexagon device prefill, **248 uncached input tokens → 19–25 output tokens**, verifying configured context capacity with zero OOM and zero swap):
-
-| Configured Context (`--ctx-size`) | KV Type | Cgroup Cap (`MemorySwapMax=0`) | Peak `VmHWM` / `VmRSS` | Cgroup Peak | Memory-Limit Events |
-|---:|---|---:|---:|---:|---:|
-| **`65,536` (`64K`)** | `F16` *(default lossless)* | `13 GiB` | **`10.99 GiB`** (`11,524,632 KiB`) | `11.87 GiB` | `0` *(~4.1–5.0 GiB free on 16 GiB)* |
-| **`131,072` (`128K`)** | `OXE_KV_TYPE=kv8` | `13 GiB` | **`11.64 GiB`** (`12,204,592 KiB`) | `12.51 GiB` | `0` *(~3.5–4.4 GiB free on 16 GiB)* |
-| **`262,144` (`256K`)** | `OXE_KV_TYPE=kv8` | `14 GiB` | **`13.26 GiB`** (`13,903,248 KiB`) | `14.00 GiB` | `79` *(fits w/ 0 OOM, 0 swap; tight desktop)* |
-
-This repository is the engine, split out of [oxstack/ox-llm](https://github.com/oxstack/ox-llm)
-at tag `final-monorepo`. History before the split is in oxstack/ox-llm and, earlier,
-oxstack/snapdragon-engine.
+For a separate [1M-token context](docs/SERVE.md#optional-1m-token-context), use the NVMe-backed worker. This is a capacity setting. The release benchmarks above used shorter prompts.
 
 ## What is in the repository
 
