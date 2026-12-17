@@ -3499,6 +3499,7 @@ impl<'a> Engine<'a> {
             // SAFETY: sysconf takes a numeric selector only.
             self.hint_page =
                 usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap_or(0);
+            self.ws.warm_dense(self.hint_page);
         }
     }
 
