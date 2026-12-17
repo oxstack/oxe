@@ -13,6 +13,10 @@ The [request data and counters](V091-AIR-RESIDENCY.json) include the measured [p
 | Nanbeige v0.9.0 | 76.79 | 8.93 | 18.54 | 7.76 | 37.74 | 4646.1 | 5.100 |
 | Nanbeige llama.cpp | 32.90 | 7.25 | 7.24 | 7.11 | 6.92 | 5952.0 | 7.709 |
 
+## Scope after the preview
+
+The revised Linux server checks the MiniCPM5 MoE GGUF size against `MemAvailable` once at startup. It reserves the usual 2 GiB THP margin plus 1 GiB for the automatic companion and its KV. Equality keeps the normal path. Only a target over that budget with an eligible automatic draft can switch to pressure SAM. Only its file-backed weights use selective warming, routed reads, the single-token queue and the longer local match threshold. The measurements above predate this change.
+
 ## Individual preview passes
 
 | Model and build | Prefill | Prose | Code | Cold edit | Warm edit | Anon MiB | Total GiB |

@@ -1583,8 +1583,6 @@ pub struct Engine<'a> {
     moe_next: AtomicUsize,
     /// L1-fused expert-parallel MoE decode (`OXE_MOE_FUSED=0` disables for A/B; default ON).
     moe_fused: bool,
-    #[cfg(target_os = "linux")]
-    hint_page: usize,
     verify_panels: bool,
     conv_state: Raw<f32>,
     ssm_state: Raw<f32>,
@@ -2682,8 +2680,6 @@ impl<'a> Engine<'a> {
             pf_degrade: 0.0,
             moe_next: AtomicUsize::new(0),
             moe_fused: moe_fused_default(),
-            #[cfg(target_os = "linux")]
-            hint_page: 0,
             #[cfg(feature = "llm-vulkan")]
             vulkan: None,
             #[cfg(all(feature = "llm-vulkan", target_os = "linux"))]
@@ -3492,14 +3488,15 @@ impl<'a> Engine<'a> {
         self.dec_fused_dn
     }
 
-    /// Prefetch only selected experts when the packed target cannot stay resident.
-    #[cfg(target_os = "linux")]
-    pub fn enable_expert_hints(&mut self) {
-        if self.ws.info.backing == "file" {
-            // SAFETY: sysconf takes a numeric selector only.
-            self.hint_page =
-                usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap_or(0);
-            self.ws.warm_dense(self.hint_page);
+    /// Only a pressure-selected, file-backed MiniCPM5 load uses routed reads.
+    pub fn streams_experts(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.ws.info.hint_page != 0
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
         }
     }
 
@@ -3613,10 +3610,7 @@ impl<'a> Engine<'a> {
             let nt = self.plan.nthreads;
             // Hybrid Wave-1 + Wave-2 cooperative split (k > nt && k % nt != 0) uses 1 internal
             // barrier per MoE layer (net 0 barrier delta vs unfused, full 12-core balance).
-            #[cfg(target_os = "linux")]
-            let streaming = self.hint_page != 0;
-            #[cfg(not(target_os = "linux"))]
-            let streaming = false;
+            let streaming = self.streams_experts();
             if !streaming && d.n_expert_used > nt && d.n_expert_used % nt != 0 {
                 0
             } else {
@@ -12037,7 +12031,7 @@ impl<'a> Engine<'a> {
         for id in [layer.gate_exps, layer.up_exps, layer.down_exps] {
             self.ws
                 .arena
-                .hint_expert(self.w(id), expert, self.hint_page);
+                .hint_expert(self.w(id), expert, self.ws.info.hint_page);
         }
     }
 
@@ -12117,10 +12111,7 @@ impl<'a> Engine<'a> {
         }
         // A cold expert can stall a static partition. Use the existing
         // shared queue on file-backed, oversubscribed targets even at T=1.
-        #[cfg(target_os = "linux")]
-        let streaming = self.hint_page != 0;
-        #[cfg(not(target_os = "linux"))]
-        let streaming = false;
+        let streaming = self.streams_experts();
         let k0 = tss[0].k_eff;
         if n == 1 && !streaming && k0 % nt == 0 {
             let j0 = k0 * tid / nt;
@@ -14459,6 +14450,7 @@ mod w4c_oryon_tests {
             thp_collapse: false,
             mlock: false,
             sha_from_env: false,
+            tight_mini: None,
             fault_in: None,
             cancel: None,
         };
@@ -14494,9 +14486,8 @@ mod w4c_oryon_tests {
     fn file_expert_hints_preserve_plain_verify_and_replay_logits() {
         let (dir, path) = test_dir("file-hints");
         let (plan, anon, pool) = build_parts(&path, &dir, 4);
-        let mut plain = Engine::new(&plan, &anon, test_cfg()).unwrap();
-        plain.enable_expert_hints();
-        assert_eq!(plain.hint_page, 0);
+        let plain = Engine::new(&plan, &anon, test_cfg()).unwrap();
+        assert!(!plain.streams_experts());
         let tokens = [3, 10, 17, 24, 31, 38, 45, 52];
         let expected: Vec<_> = tokens
             .iter()
@@ -14505,17 +14496,38 @@ mod w4c_oryon_tests {
                 plain.logits().to_vec()
             })
             .collect();
-        let file = WeightStore::load(
-            Gguf::open(&path).unwrap(),
-            &plan,
-            &LoadOptions {
-                cache_dir: Some(dir.join("cache")),
-                backing: Backing::File,
-                sha_from_env: false,
-                ..LoadOptions::default()
-            },
-        )
-        .unwrap();
+        let load_file = |available| {
+            let g = Gguf::open(&path).unwrap();
+            let tight_mini = crate::weights::TightMiniCpm5::select(
+                plan.desc.arch_kind(),
+                plan.desc.n_expert,
+                g.file_bytes,
+                || Some(available),
+            );
+            WeightStore::load(
+                g,
+                &plan,
+                &LoadOptions {
+                    cache_dir: Some(dir.join("cache")),
+                    backing: Backing::File,
+                    tight_mini,
+                    sha_from_env: false,
+                    ..LoadOptions::default()
+                },
+            )
+            .unwrap()
+        };
+        // The same file-backed cache must retain the normal dispatch with ample RAM.
+        {
+            let resident = load_file(20 << 30);
+            let control = Engine::new(&plan, &resident, test_cfg()).unwrap();
+            assert!(!control.streams_experts());
+            for (&token, row) in tokens.iter().zip(&expected) {
+                control.step(&pool, token);
+                assert!(same_bits(control.logits(), row));
+            }
+        }
+        let file = load_file(1);
         let mut eng = Engine::with_options(
             &plan,
             &file,
@@ -14528,8 +14540,7 @@ mod w4c_oryon_tests {
         )
         .unwrap();
         eng.set_moe_fused(true);
-        eng.enable_expert_hints();
-        assert_ne!(eng.hint_page, 0);
+        assert!(eng.streams_experts());
         eng.verify(&pool, &tokens);
         for (i, row) in expected.iter().enumerate() {
             assert!(same_bits(eng.logits_lane(i), row), "verify lane {i}");
@@ -15642,6 +15653,7 @@ mod w5c_tests {
             thp_collapse: false,
             mlock: false,
             sha_from_env: false,
+            tight_mini: None,
             fault_in: None,
             cancel: None,
         };
@@ -16622,6 +16634,7 @@ mod w5c_tests {
             // and AttnOut::Pb + PfKernel::Pfg beyond 1024 when F16 KV is requested!
             if std::env::var_os("OXE_KV_TYPE").is_none() && std::env::var_os("OXE_ATTN").is_none() {
                 let def_eng = Engine::new(&plan, &ws, cfg512()).unwrap();
+                assert!(!def_eng.streams_experts());
                 assert_eq!(def_eng.kv_type(), KvType::KV8);
                 assert!(def_eng.attn_fused());
                 assert_eq!(def_eng.attn_fused_min_kv(), (1024, 1024));
@@ -16969,6 +16982,7 @@ mod w5c_tests {
             thp_collapse: false,
             mlock: false,
             sha_from_env: false,
+            tight_mini: None,
             fault_in: None,
             cancel: None,
         };

@@ -1062,8 +1062,48 @@ pub enum Verify {
     None,
 }
 
+/// One launch-time decision for the automatic MiniCPM5 companion and its target.
+/// Keep the normal 2 GiB THP margin plus 1 GiB for the companion and its KV
+/// (823 + 80 MiB on the measured Air). A large context alone cannot opt in.
+#[derive(Clone, Copy, Debug)]
+pub struct TightMiniCpm5(u64);
+
+impl TightMiniCpm5 {
+    pub fn detect(desc: &crate::desc::ModelDesc, target: &Gguf) -> Option<Self> {
+        if !cfg!(target_os = "linux") || desc.is_dense() {
+            return None;
+        }
+        Self::select(
+            desc.arch_kind(),
+            desc.n_expert,
+            target.file_bytes,
+            mem_available_bytes,
+        )
+    }
+
+    /// A launch decision must never apply to a different architecture or size.
+    pub fn matches(self, target: &Gguf) -> bool {
+        self.0 == target.file_bytes && target.header.architecture() == Some("minicpm5_moe")
+    }
+
+    pub(crate) fn select(
+        arch: crate::desc::Arch,
+        experts: usize,
+        file: u64,
+        available: impl FnOnce() -> Option<u64>,
+    ) -> Option<Self> {
+        if arch != crate::desc::Arch::MiniCpm5Moe || experts == 0 {
+            return None;
+        }
+        let budget = available()?.saturating_sub(AUTO_THP_HEADROOM_BYTES + (1 << 30));
+        (file > budget).then_some(Self(file))
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct LoadOptions {
+    /// Only the pressure-selected target skips whole-file readahead.
+    pub tight_mini: Option<TightMiniCpm5>,
     pub backing: Backing,
     pub verify: Verify,
     pub threads: usize,
@@ -1096,6 +1136,7 @@ impl Default for LoadOptions {
             thp_collapse: false,
             mlock: false,
             sha_from_env: true,
+            tight_mini: None,
             fault_in: None,
             cancel: None,
         }
@@ -1104,6 +1145,8 @@ impl Default for LoadOptions {
 
 #[derive(Clone, Debug, Default)]
 pub struct LoadInfo {
+    #[cfg(target_os = "linux")]
+    pub(crate) hint_page: usize,
     pub cache_path: String,
     pub cache_hit: bool,
     pub built_seconds: f64,
@@ -1309,10 +1352,7 @@ impl WeightStore {
     /// Request dense tensors up front while preserving fault readahead for prefill.
     /// Routed expert reads are issued separately after each router decision.
     #[cfg(target_os = "linux")]
-    pub(crate) fn warm_dense(&self, page: usize) {
-        if page == 0 || self.info.backing != "file" {
-            return;
-        }
+    fn warm_dense(&self, page: usize) {
         for w in self.refs.iter().flatten().filter(|w| w.n_expert == 1) {
             self.arena.hint_expert(w, 0, page);
         }
@@ -1536,7 +1576,7 @@ impl WeightStore {
         }
         timing.record("lookup", t);
 
-        let mini_moe = cfg!(target_os = "linux") && g.header.architecture() == Some("minicpm5_moe");
+        let streaming = opt.tight_mini.is_some_and(|policy| policy.matches(&g));
         let built = hdr.is_none();
         let (map, hdr) = match hdr {
             Some((f, h)) => {
@@ -1618,11 +1658,7 @@ impl WeightStore {
 
         let (arena, data_off) = match opt.backing {
             Backing::File => {
-                // Compare the actual packed mapping, including tensor padding.
-                // Warming the whole file can evict the pages we are about to read.
-                let oversized =
-                    mini_moe && mem_available_bytes().is_some_and(|free| map.len() as u64 > free);
-                if !oversized {
+                if !streaming {
                     #[cfg(target_os = "linux")]
                     if opt.thp_collapse {
                         map.advise(libc::MADV_HUGEPAGE);
@@ -1688,7 +1724,13 @@ impl WeightStore {
         }
         timing.record("ready", t);
         info.timing = timing.finish();
-        Ok(WeightStore {
+        #[cfg(target_os = "linux")]
+        if streaming && info.backing == "file" {
+            // SAFETY: sysconf takes a numeric selector only.
+            info.hint_page =
+                usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap_or(0);
+        }
+        let store = WeightStore {
             refs,
             arena,
             data_off,
@@ -1700,7 +1742,12 @@ impl WeightStore {
             info,
             sidecar: None,
             shared_experts: Vec::new(),
-        })
+        };
+        #[cfg(target_os = "linux")]
+        if store.info.hint_page != 0 {
+            store.warm_dense(store.info.hint_page);
+        }
+        Ok(store)
     }
 
     /// Exact CPU-owned DMA bytes. Imported DSP views must NOT add these again.
@@ -2186,6 +2233,31 @@ mod s1_tests {
             shape: shape.to_vec(),
             ty,
             offset: 0,
+        }
+    }
+
+    #[test]
+    fn tight_mini_requires_oversized_minicpm5_moe() {
+        use crate::desc::Arch::*;
+        let file = 8704 << 20;
+        let tight = |free| TightMiniCpm5::select(MiniCpm5Moe, 32, file, || Some(free)).is_some();
+        for gib in [20, 24, 32] {
+            assert!(!tight(gib << 30));
+        }
+        for gib in 7..=11 {
+            assert!(tight(gib << 30));
+        }
+        assert!(!tight(file + (3 << 30)));
+        assert!(tight(file + (3 << 30) - 1));
+        assert!(TightMiniCpm5::select(MiniCpm5Moe, 32, file, || None).is_none());
+        for mib in [2560, 3072, 4096] {
+            assert!(TightMiniCpm5::select(Nanbeige, 0, mib << 20, || Some(7 << 30)).is_none());
+        }
+        for (arch, experts) in [(Nanbeige, 0), (MiniCpm5Moe, 0), (Qwen35Moe, 32)] {
+            assert!(TightMiniCpm5::select(arch, experts, file, || panic!(
+                "unexpected memory probe"
+            ))
+            .is_none());
         }
     }
 

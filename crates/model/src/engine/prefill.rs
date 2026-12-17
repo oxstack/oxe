@@ -8120,7 +8120,7 @@ impl<'a> Engine<'a> {
         // with the shared projection and the first gate/up units. Each
         // split expert has exactly one unit starting at column zero.
         #[cfg(target_os = "linux")]
-        if self.hint_page != 0 {
+        if self.streams_experts() {
             for i in (tid..nu).step_by(pf.nth) {
                 // SAFETY: PH_MOE_UNITS_BUILD published nu initialized units.
                 // The table stays read-only until the gate/up barrier.
@@ -17080,6 +17080,7 @@ mod tests {
             thp_collapse: false,
             mlock: false,
             sha_from_env: false,
+            tight_mini: None,
             fault_in: None,
             cancel: None,
         };
