@@ -51,6 +51,7 @@ pub mod qsa_kv_pager;
 pub mod qsa_shared_scan;
 pub mod qwen4_experts;
 pub mod sidecar;
+pub mod silicon_router;
 pub mod stream;
 pub mod trace;
 #[cfg(feature = "hyperdrive")]
