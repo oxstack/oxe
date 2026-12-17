@@ -177,3 +177,55 @@ fn horizon_paired_qwen4() {
     .unwrap();
     live(&mut e, Qwen4Engine::set_test_horizon, Path::new(&target));
 }
+
+/// Audit the active DSpark or DFlash2 policy against plain target steps.
+#[test]
+#[ignore = "requires OXE_TEST_MODEL and OXE_TEST_DRAFT"]
+fn strict_companion_full_row_replay() {
+    let target = std::env::var("OXE_TEST_MODEL").unwrap();
+    let draft = std::env::var("OXE_TEST_DRAFT").unwrap();
+    let (decode, batch) = crate::cpu_pools::default_oxe_cpu_pools();
+    let mut e = OxeEngine::open_cache(
+        Path::new(&target),
+        Some(Path::new(&draft)),
+        &decode,
+        batch.as_deref(),
+        256,
+        2048,
+        7,
+        None,
+    )
+    .unwrap();
+    let tok = tokenizer::Tokenizer::from_gguf(&target).unwrap();
+    let prompt = tok.encode("fn gcd(mut a: u64, mut b: u64) -> u64 {\n", false, false);
+    e.set_fast_mode(FastMode::Strict);
+    let vocab = e.n_vocab();
+    assert!(vocab <= 262144);
+    let mut token = argmax(e.prefill(&prompt).unwrap());
+    let mut reference = Vec::with_capacity(96);
+    for _ in 0..96 {
+        let row = e.decode(token).unwrap();
+        assert_eq!(row.len(), vocab);
+        assert!(row.iter().all(|x| x.is_finite()));
+        token = argmax(row);
+        reference.push(row.to_vec());
+    }
+    e.reset();
+    token = argmax(e.prefill(&prompt).unwrap());
+    let mut pos = 0;
+    while pos < reference.len() {
+        let (extra, rows) = e.decode_spec(token).unwrap().unwrap();
+        assert_eq!(rows.len(), extra.len() + 1);
+        for row in rows.iter().take(reference.len() - pos) {
+            assert!(
+                row.iter()
+                    .map(|x| x.to_bits())
+                    .eq(reference[pos].iter().map(|x| x.to_bits())),
+                "row {pos}"
+            );
+            token = argmax(row);
+            pos += 1;
+        }
+    }
+    println!("{pos} rows x {vocab} logits identical");
+}
