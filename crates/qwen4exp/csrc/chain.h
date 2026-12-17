@@ -37,6 +37,7 @@ struct StepIn {
     const float *embedding, *features;
     ggml_tensor *norm,*down,*up,*head;
     double gather_ms;
+    const int32_t *parents;
 };
 struct StepOut {
     const float *logits, *hidden, *watched;
@@ -44,5 +45,6 @@ struct StepOut {
 };
 bool fg_metal_step(MetalStep *&,RecurrentLayer *,const PleView &,const StepIn &,StepOut &);
 void fg_step_free(MetalStep *);
+void fg_step_compact(MetalStep *,const int32_t *,unsigned);
 void fg_step_accept(MetalStep *,unsigned);
 void fg_step_finish(MetalStep *,ggml_tensor *const *bank0);

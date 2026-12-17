@@ -1,5 +1,5 @@
 // The same SIMD reduction order at every width is essential for replay.
-template<uint W, uint Q, uint Outputs=0>
+template<uint W, uint Q, uint Outputs=0, bool Wide=false>
 kernel void step_mm(device const uchar *w,device const float4 *x,device float *y,
                     constant uint3 &dims,uint2 p [[threadgroup_position_in_grid]],
                     uint lane [[thread_index_in_simdgroup]]) {
@@ -13,7 +13,8 @@ kernel void step_mm(device const uchar *w,device const float4 *x,device float *y
     // One 256-code K block per SIMD group iteration. Two adjacent
     // float4s per lane share scale, minimum and high-bit addressing.
     constexpr uint V=Q==8 || Q==17 ? 1 : 2;
-    constexpr bool skipTail=W>8 || (Q==8 && W==8);
+    // Predicate the partial Q8 tile instead of repeating its last activation.
+    constexpr bool skipTail=Wide || W>8 || (Q==8 && W==8);
     for(uint j=lane*V;j<width;j+=32*V) {
         #pragma unroll
         for(uint h=0;h<V;++h) {
@@ -40,6 +41,9 @@ kernel void step_mm(device const uchar *w,device const float4 *x,device float *y
 #define MM(W,Q) template [[host_name("step_mm" #Q "_" #W)]] kernel void step_mm<W,Q>(device const uchar *,device const float4 *,device float *,constant uint3 &,uint2,uint);
 #define WIDTHS(Q) MM(1,Q) MM(2,Q) MM(4,Q) MM(8,Q) MM(13,Q)
 WIDTHS(8)
+// Keep T4 on the branch-free pipeline.
+template [[host_name("step_q8_wide")]] kernel void step_mm<4,8,0,true>(
+    device const uchar *,device const float4 *,device float *,constant uint3 &,uint2,uint);
 WIDTHS(17)
 WIDTHS(6)
 MM(25,6)
@@ -141,7 +145,9 @@ kernel void step_tiles(device Pick *picks,device const uint *counts,
     // MTLDispatchThreadgroupsIndirectArguments is three tightly packed
     // uints. The last prefix plus its own flag counts all live experts.
     if(tid==255) {
-        grid[0]=256; grid[3]=1024;
+        // At eight or more tokens, bundle four adjacent channel pairs.
+        uint groups=routes>=64 ? 4 : 1;
+        grid[0]=256/groups; grid[3]=1024/groups;
         grid[1]=grid[4]=n+(counts[tid]!=0);
         grid[2]=grid[5]=1;
     }
@@ -197,7 +203,9 @@ inline void step_routes(device const uchar *w,device const float4 *x,device floa
 template<uint Q>
 kernel void step_expert(device const uchar *arena, device const float4 *x,device float *out,
                         device const StepTile *tiles,constant uint &bytes,
-                        uint2 p [[threadgroup_position_in_grid]],uint lane [[thread_index_in_simdgroup]]) {
+                        uint2 p [[thread_position_in_grid]],uint lane [[thread_index_in_simdgroup]]) {
+    // One SIMD group per channel pair, independent of dispatch width.
+    p.x/=32;
     constexpr bool down=Q==5;
     auto tile=tiles+p.y;
     uint count=tile->count;
@@ -224,15 +232,22 @@ kernel void step_history(device const float *prev,device float *next,constant ui
     next[i]=prev[accepted*8192+i];
 }
 kernel void step_ple(device const float *x,device const half4 *w,device const float *gated,
-                     device float *res,uint i [[thread_position_in_grid]]) {
+                     device float *res,device const StepPath *paths,uint i [[thread_position_in_grid]]) {
     float s=0;
-    for(uint j=0;j<4;++j) s+=x[i+j*3*8192]*float(w[i%8192][j]);
+    for(uint j=0;j<4;++j) s+=x[paths[i/8192].tap(9,9-j*3)*8192+i%8192]*float(w[i%8192][j]);
     res[i]+=gated[i]+s*logistic(s);
 }
 kernel void step_tail(device const half *prev,device half *tail,device const float *raw,
                       constant uint2 &span,uint i [[thread_position_in_grid]]) {
     uint t=i/128;
     tail[i]=t<32 ? prev[span.x*128+i] : half(raw[i-32*128]);
+}
+// Only nodes ending a complete group of four are read by QSA or commit.
+kernel void step_tree_pool(device const half *tail,device float *avg,device const StepPath *paths,
+                           uint i [[thread_position_in_grid]]) {
+    float s=0;
+    for(uint j=0;j<4;++j) s+=float(tail[paths[i/128].tap(32,3-j)*128+i%128]);
+    avg[i]=s*.25f;
 }
 kernel void step_pool(device const half *tail,device float *avg,constant uint &offset,
                       uint i [[thread_position_in_grid]]) {
@@ -262,13 +277,16 @@ kernel void step_argmax(device const float *x,device uint *ids,device const uint
 }
 kernel void step_reset(device uint *counts,uint i [[thread_position_in_grid]]) { counts[i]=0; }
 kernel void step_indices(device const float4 *q,device const half4 *k,device uint *mask,
-                        device uint *storage,constant uint &base,uint t [[threadgroup_position_in_grid]],uint tid [[thread_index_in_threadgroup]]) {
-    uint n=(base+t+1)/4, ntail=(base+t+1)%4;
+                        device uint *storage,device const StepPath *paths,device const half4 *pools,
+                        constant uint2 &indexing,uint t [[threadgroup_position_in_grid]],uint tid [[thread_index_in_threadgroup]]) {
+    auto path=paths+t;
+    uint base=indexing.x, end=base+path->depth+1;
+    uint n=end/4, ntail=end%4;
     mask+=2052*t;
     if(!tid) mask[0]=4*min(n,512u)+ntail;
     mask++;
     if(n<=512) {
-        for(uint i=tid;i<=base+t;i+=256) mask[i]=i;
+        for(uint i=tid;i<end;i+=256) mask[i]=path->physical(base,i);
         return;
     }
     device uint *scores=storage+t*16384;
@@ -276,7 +294,8 @@ kernel void step_indices(device const float4 *q,device const half4 *k,device uin
     for(uint i=tid/32;i<n;i+=8) {
         float4 dots=0;
         uint lane=tid%32;
-        float4 key=float4(k[i*32+lane]);
+        float4 key=indexing.y && i>=base/4 ?
+            float4(pools[path->node[4*i+3-base]*32+lane]) : float4(k[i*32+lane]);
         for(uint h=0;h<4;++h) dots[h]=dot(key,q[t*128+h*32+lane]);
         dots=max(simd_sum(dots),float4(0.f));
         if(!lane) scores[i]=as_type<uint>(dots.x+dots.y+dots.z+dots.w);
@@ -313,8 +332,8 @@ kernel void step_indices(device const float4 *q,device const half4 *k,device uin
         }
     }
     threadgroup_barrier(mem_flags::mem_device|mem_flags::mem_threadgroup);
-    for(uint i=tid;i<2048;i+=256) mask[i]=scores[i/4]*4+i%4;
-    if(tid<ntail) mask[2048+tid]=n*4+tid;
+    for(uint i=tid;i<2048;i+=256) mask[i]=path->physical(base,scores[i/4]*4+i%4);
+    if(tid<ntail) mask[2048+tid]=path->physical(base,n*4+tid);
 }
 
 
@@ -347,10 +366,10 @@ kernel void step_down_one(device const uchar *arena,device const float4 *x,
 // query stays in the projection buffer until the attention output.
 kernel void step_qkv(device const float *query,device const float *key,device const float *value,
                      device const float *qn,device const float *kn,device float *q,
-                     device QsaBlock *kc,device QsaBlock *vc,constant uint &base,
+                     device QsaBlock *kc,device QsaBlock *vc,device const StepPath *paths,constant uint &base,
                      uint2 p [[threadgroup_position_in_grid]],uint lane [[thread_index_in_simdgroup]]) {
-    uint pos=base+p.y,head=p.x%2;
-    uint block=(pos*2+head)*8;
+    uint pos=base+paths[p.y].depth,head=p.x%2;
+    uint block=((base+p.y)*2+head)*8;
     if(p.x>=18) {
         for(uint i=0;i<8;++i) qsa_append(value[(p.y*2+head)*256+i*32+lane],vc,block+i,lane);
         return;

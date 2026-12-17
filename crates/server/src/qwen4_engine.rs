@@ -5577,7 +5577,14 @@ impl Qwen4Engine {
         let copies =
             self.lookup
                 .native_copies(pos, token, copy_cap, self.sam_scope.as_ref(), &self.lexicon);
-        let selected = native_sam::Race::select(&copies, &self.spec_cost, mtp_best);
+        let wide_copy =
+            if sampler.is_none() && choose.is_none() && triple.is_none() && metal_step_enabled() {
+                native_sam::Race::confident_copy(&copies)
+            } else {
+                None
+            };
+        let selected =
+            wide_copy.or_else(|| native_sam::Race::select(&copies, &self.spec_cost, mtp_best));
         let hit = self.lookup.hit_ewma;
         let (pl_drafts, pl_chosen) = if let Some((source, k)) = selected {
             let draft = copies[source].as_ref().unwrap().tokens[..k]
@@ -6012,15 +6019,7 @@ impl Qwen4Engine {
             }
         }
 
-        // A sibling would switch the target back to CPU arithmetic. Keep
-        // the contiguous draft prefix, including any widened SAM match.
-        let n = if metal_step_enabled() {
-            (1..n_nodes)
-                .find(|&i| parents[i] != i as i32 - 1)
-                .unwrap_or(n_nodes)
-        } else {
-            n_nodes
-        };
+        let n = n_nodes;
         let is_tree = (1..n).any(|i| parents[i] != (i as i32) - 1);
         let n_siblings = Qwen4SpecCost::count_tree_siblings(&parents[..n]);
         let n_drafts = n - 1;
@@ -8113,6 +8112,36 @@ mod tests {
             engine.ctx.commit(1).unwrap();
         }
         if metal_step_enabled() {
+            // The noncontiguous path crosses a four-token QSA pool.
+            // Poison the other branch and check every selected row, then
+            // export, rewind and continue from the compacted journal.
+            for poison in [300, 400] {
+                engine.ctx.load_compact(&prefix, &checkpoint).unwrap();
+                let tree = [196, poison, 197, poison + 1, 198, 199];
+                let parents = [-1, 0, 0, 1, 2, 4];
+                let path = [0, 2, 4, 5];
+                engine
+                    .ctx
+                    .verify_tree(&tree, &parents, 8, &mut logits, &mut hidden)
+                    .unwrap();
+                for (depth, &node) in path.iter().enumerate() {
+                    let start = node as usize * vocab;
+                    assert!(
+                        logits[start..start + vocab]
+                            == reference[depth * vocab..(depth + 1) * vocab],
+                        "tree row {node}"
+                    );
+                }
+                engine.ctx.commit_tree(&path).unwrap();
+                let _ = engine.ctx.save_compact();
+                engine.ctx.rewind(3).unwrap();
+                engine
+                    .ctx
+                    .verify(&ids[3..5], 8, &mut logits, &mut hidden)
+                    .unwrap();
+                assert!(logits[..2 * vocab] == reference[3 * vocab..5 * vocab]);
+                engine.ctx.commit(2).unwrap();
+            }
             assert_eq!(engine.ctx.metal_step_widths(), (1 << 26) - 2);
         }
         assert!(failures.is_empty(), "{failures:?}");
