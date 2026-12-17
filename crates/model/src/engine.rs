@@ -14539,6 +14539,12 @@ mod w4c_oryon_tests {
             eng.step(&pool, tokens[i]);
             assert!(same_bits(eng.logits(), &expected[i]), "replay position {i}");
         }
+        plain.reset();
+        eng.reset();
+        let prompt = tokens.repeat(4);
+        plain.prefill(&pool, &prompt, 32);
+        eng.prefill(&pool, &prompt, 32);
+        assert!(same_bits(eng.logits(), plain.logits()), "prefill");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
