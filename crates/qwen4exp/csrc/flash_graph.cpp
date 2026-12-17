@@ -472,7 +472,7 @@ struct fg_ctx {
             std::fill(pool_mask_nv, pool_mask_nv + FG_GRAPH_SLOTS, 0u);
             bars.clear();
         }
-        // per-slot allocator (used only by dcs[0] plain T=1; verify slots share fg_ctx::verify_galloc) and fused barriers
+        // plain T=1 allocator (verify and MTP each share a separate context allocator) and fused barriers
         ggml_gallocr_t galloc = nullptr;
         std::deque<FuseBarrier> bars;
     } dcs[2 * FG_GRAPH_SLOTS]; // [0, SLOTS) plain widths, [SLOTS, 2 SLOTS) T2 verify widths (g_mtp_verify_cache)

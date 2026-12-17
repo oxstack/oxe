@@ -956,6 +956,53 @@ thread_local! {
     static PENDING_ONCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+// Chunks in a worker's deferred list are disjoint. Wait for any terminal
+// entry, then leave error reporting to wait_ready before touching its bytes.
+fn next_completed_chunk(units: &[u16], entry: impl Fn(u16) -> Entry) -> usize {
+    let mut waiting = None;
+    loop {
+        if let Some(i) = units.iter().position(|&u| {
+            let e = entry(u);
+            e.ready() || e.failed()
+        }) {
+            return i;
+        }
+        if waiting.get_or_insert_with(Instant::now).elapsed() > WAIT_TIMEOUT {
+            panic!("qwen4_experts: timed out waiting for expert read");
+        }
+        std::thread::yield_now();
+    }
+}
+
+// Do not pin a worker to the first pending read. A completed expert
+// writes its original router slots, so completion order never enters the sum.
+fn claim_completed(entries: &[Entry], claimed: &[AtomicU8], hint: usize) -> Option<usize> {
+    let mut waiting = None;
+    loop {
+        let mut pending = false;
+        for off in 0..entries.len() {
+            let idx = (hint + off) % entries.len();
+            if claimed[idx].load(Relaxed) != 0 {
+                continue;
+            }
+            if !entries[idx].ready() && !entries[idx].failed() {
+                pending = true;
+                continue;
+            }
+            if claimed[idx].compare_exchange(0, 1, AcqRel, Relaxed).is_ok() {
+                return Some(idx);
+            }
+        }
+        if !pending {
+            return None;
+        }
+        if waiting.get_or_insert_with(Instant::now).elapsed() > WAIT_TIMEOUT {
+            panic!("qwen4_experts: timed out waiting for expert read");
+        }
+        std::thread::yield_now();
+    }
+}
+
 impl Entry {
     const EMPTY: Self = Self {
         ptr: std::ptr::null(),
@@ -1747,6 +1794,30 @@ impl LayerPool {
         swaps
     }
 
+    // On saturation the first unpinned slot can still have a slow
+    // stripe in flight. Recycle whichever eligible slot finishes first.
+    fn wait_recyclable(&self, start: usize, min_keep_stamp: u64) -> Option<usize> {
+        let mut waiting = None;
+        loop {
+            let mut eligible = false;
+            for s in start..self.n {
+                if self.stamp[s] < min_keep_stamp {
+                    if self.state[s].load(Acquire) != PENDING {
+                        return Some(s);
+                    }
+                    eligible = true;
+                }
+            }
+            if !eligible {
+                return None;
+            }
+            if waiting.get_or_insert_with(Instant::now).elapsed() > WAIT_TIMEOUT {
+                panic!("qwen4_experts: timed out waiting for evictable expert");
+            }
+            std::thread::yield_now();
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn lookup(
         &mut self,
@@ -1811,8 +1882,13 @@ impl LayerPool {
         } else if is_demand && bypass {
             self.tick += 1;
         }
-        // Both scheduled waves contain known routed experts, even when
-        // wave two uses the lower-priority Prefetch queue.
+        // A routed lookahead wave is demand for I/O purposes. Keep its
+        // original admission and LFU policy independent of queue priority.
+        let class = if self.n < EXPERTS {
+            ReqClass::Demand
+        } else {
+            class
+        };
         if self.n < EXPERTS {
             self.traffic.demand += self.slot as u64;
         }
@@ -1829,7 +1905,7 @@ impl LayerPool {
                 return self.make_entry(s);
             }
             if st == PENDING {
-                if is_demand {
+                if class == ReqClass::Demand {
                     io.promote(&self.state[s] as *const AtomicU8);
                 }
                 return self.make_entry(s);
@@ -1858,6 +1934,14 @@ impl LayerPool {
         // Fast direct-mapped slot when the entire layer fits in RAM (n == EXPERTS).
         // When `hot_n > 0`, allocate slots sequentially from 0 so the hottest cold-start experts
         // fill the zero-copy `rpcmem` tier `[0..hot_n)` first.
+        let wait_any = || {
+            self.wait_recyclable(0, min_keep_stamp).unwrap_or_else(|| {
+                panic!(
+                    "qwen4_experts: layer pool exhausted (n={}, min_keep_stamp={})",
+                    self.n, min_keep_stamp
+                )
+            })
+        };
         let victim = if self.n == EXPERTS {
             if self.hot_n == 0 {
                 e
@@ -1930,33 +2014,9 @@ impl LayerPool {
                     // Prefill bypass: stream misses through Window [main_n..n) without evicting Main hotset.
                     pick_range(self.main_n, self.n, verify)
                         .map(|(s, _)| s)
-                        .or_else(|| {
-                            // Wait for oldest un-protected Window slot before ever touching Main.
-                            for s in self.main_n..self.n {
-                                if self.stamp[s] < min_keep_stamp {
-                                    while self.state[s].load(Acquire) == PENDING {
-                                        std::hint::spin_loop();
-                                    }
-                                    return Some(s);
-                                }
-                            }
-                            None
-                        })
+                        .or_else(|| self.wait_recyclable(self.main_n, min_keep_stamp))
                         .or_else(|| pick_range(0, self.main_n, true).map(|(s, _)| s))
-                        .unwrap_or_else(|| {
-                            for s in 0..self.n {
-                                if self.stamp[s] < min_keep_stamp {
-                                    while self.state[s].load(Acquire) == PENDING {
-                                        std::hint::spin_loop();
-                                    }
-                                    return s;
-                                }
-                            }
-                            panic!(
-                                "qwen4_experts: layer pool exhausted (n={}, min_keep_stamp={})",
-                                self.n, min_keep_stamp
-                            );
-                        })
+                        .unwrap_or_else(wait_any)
                 } else {
                     // Decode / verify W-TinyLFU admission: admit into Main iff cnt[e] >= cnt[victim_main];
                     // otherwise place cold 1-hit wonders in Window [main_n..n) to protect hot Main residents.
@@ -1972,24 +2032,7 @@ impl LayerPool {
                         }
                         (Some((ms, _)), None) => ms,
                         (None, Some((ws, _))) => ws,
-                        (None, None) => {
-                            let mut waited = None;
-                            for s in 0..self.n {
-                                if self.stamp[s] < min_keep_stamp {
-                                    while self.state[s].load(Acquire) == PENDING {
-                                        std::hint::spin_loop();
-                                    }
-                                    waited = Some(s);
-                                    break;
-                                }
-                            }
-                            waited.unwrap_or_else(|| {
-                                panic!(
-                                    "qwen4_experts: layer pool exhausted (n={}, min_keep_stamp={})",
-                                    self.n, min_keep_stamp
-                                )
-                            })
-                        }
+                        (None, None) => wait_any(),
                     }
                 }
             }
@@ -2015,20 +2058,7 @@ impl LayerPool {
                     best = Some(s);
                 }
             }
-            best.unwrap_or_else(|| {
-                for s in 0..self.n {
-                    if self.stamp[s] < min_keep_stamp {
-                        while self.state[s].load(Acquire) == PENDING {
-                            std::hint::spin_loop();
-                        }
-                        return s;
-                    }
-                }
-                panic!(
-                    "qwen4_experts: layer pool exhausted (n={}, min_keep_stamp={})",
-                    self.n, min_keep_stamp
-                );
-            })
+            best.unwrap_or_else(wait_any)
         };
 
         let old = self.owner[victim];
@@ -7319,8 +7349,13 @@ impl Qwen4Experts {
                             n_def += 1;
                         }
                     }
-                    for &du in &deferred[..n_def] {
-                        let u = du as usize;
+                    // Drain completed chunks before waiting for any earlier miss.
+                    for i in 0..n_def {
+                        let next = next_completed_chunk(&deferred[i..n_def], |du| {
+                            *entries_ptr.add(dec_order[du as usize / GU_PER_EXP] as usize)
+                        });
+                        deferred.swap(i, i + next);
+                        let u = deferred[i] as usize;
                         let s = dec_order[u / GU_PER_EXP] as usize;
                         let ent = *entries_ptr.add(s);
                         self.wait_ready(ent, c);
@@ -8186,7 +8221,7 @@ impl Qwen4Experts {
                             }
                         }
 
-                        // Issue wave 0 (Demand) and prefetch wave 1 (Prefetch) with disjoint stamps.
+                        // Issue both routed waves with disjoint stamps. Partial pools prioritize both.
                         // On partial-residency verify batches, experts touched ONLY by low-survival
                         // speculative lanes (`surv[t] < 0.70`) stream through the Window ring
                         // (`bypass = true, count_lfu = false`) so rejected drafts never pollute Main LFU.
@@ -8742,8 +8777,13 @@ impl Qwen4Experts {
                             n_def += 1;
                         }
                     }
-                    for &du in &deferred[..n_def] {
-                        let u = du as usize;
+                    // Drain completed chunks before waiting for any earlier miss.
+                    for i in 0..n_def {
+                        let next = next_completed_chunk(&deferred[i..n_def], |du| {
+                            entries[du as usize / GU_PER_EXP]
+                        });
+                        deferred.swap(i, i + next);
+                        let u = deferred[i] as usize;
                         let e_idx = u / GU_PER_EXP;
                         let ent = entries[e_idx];
                         self.wait_ready(ent, c);
@@ -8837,37 +8877,10 @@ impl Qwen4Experts {
                             }
                             (idx, 0, usize::MAX)
                         } else {
-                            let mut picked = None;
-                            // Pass 1: claim any unclaimed READY expert first
-                            for off in 0..w_len {
-                                let idx = (scan_hint + off) % w_len;
-                                if claimed[idx].load(Relaxed) == 0
-                                    && entries[idx].ready()
-                                    && claimed[idx].compare_exchange(0, 1, AcqRel, Relaxed).is_ok()
-                                {
-                                    scan_hint = (idx + 1) % w_len;
-                                    picked = Some(idx);
-                                    break;
-                                }
-                            }
-                            // Pass 2: if none are READY yet, claim the first unclaimed pending expert
-                            if picked.is_none() {
-                                for off in 0..w_len {
-                                    let idx = (scan_hint + off) % w_len;
-                                    if claimed[idx].load(Relaxed) == 0
-                                        && claimed[idx]
-                                            .compare_exchange(0, 1, AcqRel, Relaxed)
-                                            .is_ok()
-                                    {
-                                        scan_hint = (idx + 1) % w_len;
-                                        picked = Some(idx);
-                                        break;
-                                    }
-                                }
-                            }
-                            let Some(idx) = picked else {
+                            let Some(idx) = claim_completed(entries, claimed, scan_hint) else {
                                 break;
                             };
+                            scan_hint = (idx + 1) % w_len;
                             (idx, 0, usize::MAX)
                         };
                         let e_idx = w_start + local;
@@ -10900,6 +10913,108 @@ mod mid_verify_tests {
         drop(request);
         drop(exp);
         let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+#[cfg(test)]
+mod streaming_tests {
+    use super::*;
+
+    const SLOT: usize = 8192;
+    fn geometry() -> LayerGeom {
+        LayerGeom {
+            gate_w: W::Iq3S,
+            down_w: W::Iq3S,
+            gate_layout: ExpertLayout::Raw,
+            down_layout: ExpertLayout::Raw,
+            gate_bytes: 16,
+            down_bytes: 16,
+            record: 48,
+            slot: SLOT,
+            base_off: 0,
+        }
+    }
+
+    #[test]
+    fn routed_waves_pass_predictions_and_retries_without_reordering_slots() {
+        let mut backing = vec![0; SLOT * 51];
+        let mut pool = LayerPool::new(SLOT, 51, backing.as_mut_ptr());
+        let io = IoQueue::new();
+        let g = geometry();
+        let mut reqs = Vec::new();
+        for e in [0, 1, 2] {
+            assert!(pool.try_speculative_prefetch(e, -1, &g, &mut reqs));
+        }
+        io.push_batch(&mut reqs);
+        assert_eq!(io.simulate_completion(0, 1), (0, ReqClass::Prefetch));
+        let routed =
+            [2, 3].map(|e| pool.lookup(e, 1, 1, ReqClass::Prefetch, false, false, -1, &g, &io));
+        assert_eq!(
+            io.simulate_completion(0, SLOT as i32),
+            (2 * SLOT as u64, ReqClass::Demand)
+        );
+        assert_eq!(
+            io.simulate_completion(0, SLOT as i32),
+            (3 * SLOT as u64, ReqClass::Demand)
+        );
+        let entries = [pool.make_entry(pool.map[0] as usize), routed[0], routed[1]];
+        let claims = [const { AtomicU8::new(0) }; 3];
+        assert_eq!(next_completed_chunk(&[0, 1, 2], |u| entries[u as usize]), 1);
+        assert_eq!(claim_completed(&entries, &claims, 0), Some(1));
+        assert_eq!(claim_completed(&entries, &claims, 0), Some(2));
+        assert_eq!(
+            io.simulate_completion(0, SLOT as i32),
+            (0, ReqClass::Prefetch)
+        );
+        assert_eq!(claim_completed(&entries, &claims, 0), Some(0));
+        assert_eq!(claim_completed(&entries, &claims, 0), None);
+        assert_eq!(
+            io.simulate_completion(0, SLOT as i32),
+            (SLOT as u64, ReqClass::Prefetch)
+        );
+    }
+
+    #[test]
+    fn recycling_skips_pinned_slots_and_live_writers() {
+        let mut backing = vec![0; SLOT * 3];
+        let mut pool = LayerPool::new(SLOT, 3, backing.as_mut_ptr());
+        pool.stamp[0] = 9;
+        pool.state[0].store(READY, Release);
+        pool.state[1].store(PENDING, Release);
+        pool.state[2].store(FAILED, Release);
+        assert_eq!(pool.wait_recyclable(0, 9), Some(2));
+        pool.stamp[1] = 9;
+        pool.stamp[2] = 9;
+        assert_eq!(pool.wait_recyclable(0, 9), None);
+    }
+
+    #[test]
+    fn split_failure_drains_siblings_before_slot_reuse() {
+        for failure in [4095, -libc::ECANCELED, -libc::EIO] {
+            let mut backing = vec![0; SLOT * 51];
+            let mut pool = LayerPool::new(SLOT, 51, backing.as_mut_ptr());
+            let io = IoQueue::new();
+            io.configure_test_stripes();
+            let g = geometry();
+            let lookup =
+                |p: &mut LayerPool| p.lookup(7, 1, 1, ReqClass::Demand, false, true, -1, &g, &io);
+            let e = lookup(&mut pool);
+            for _ in 0..2 {
+                io.simulate_completion(0, failure);
+                assert!(!e.ready() && !e.failed());
+            }
+            assert_eq!(lookup(&mut pool).ptr, e.ptr);
+            assert_eq!(io.counters.parts.load(Relaxed), 2);
+            io.simulate_completion(1, 4096);
+            assert!(e.failed());
+            let retry = lookup(&mut pool);
+            assert_eq!(retry.ptr, e.ptr);
+            io.simulate_completion(1, 4096);
+            assert!(!retry.ready() && !retry.failed());
+            io.simulate_completion(0, 4096);
+            assert!(retry.ready());
+            assert_eq!(io.counters.completed[0].load(Relaxed), 1);
+        }
     }
 }
 

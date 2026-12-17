@@ -523,6 +523,22 @@ struct Sb<T> {
 // SAFETY: accesses follow the step ownership rules documented at each use.
 unsafe impl<T> Send for Sb<T> {}
 unsafe impl<T> Sync for Sb<T> {}
+// The normalized projection input is temporary for the entire prefill
+// (including all worker and accelerator joins). Restore an empty Sb before
+// returning storage to the draft pool, including on unwinding.
+struct PrefillWorkspace<'a> {
+    pf: &'a mut Pf,
+    lease: crate::dflash::SpecScratchLease,
+}
+
+impl Drop for PrefillWorkspace<'_> {
+    fn drop(&mut self) {
+        self.lease.data = std::mem::take(&mut self.pf.xn._v);
+        self.pf.xn.ptr = self.pf.xn._v.as_mut_ptr();
+        self.pf.xn.len = 0;
+    }
+}
+
 impl<T: Clone + Default> Sb<T> {
     fn new(n: usize) -> Sb<T> {
         let mut v = vec![T::default(); n.max(1)];
@@ -1125,7 +1141,7 @@ impl Pf {
             attn_nth: AtomicUsize::new(nth),
             x: Sb::new(ub * d.n_embd),
             x1: Sb::new(ub * d.n_embd),
-            xn: Sb::new(ub * d.n_embd),
+            xn: Sb::new(0), // bound for the duration of prefill
             act_k: Sb::new(ub * ActType::Q8K.bytes(wide)),
             act_0: Sb::new(ub * ActType::Q8_0.bytes(wide)),
             actr: Sb::new(ub * max_act(d.n_embd)),
@@ -2894,6 +2910,18 @@ impl<'a> Engine<'a> {
             )));
         }
         let pf = guard.as_deref_mut().unwrap();
+        let len = pf
+            .ub
+            .checked_mul(self.plan.desc.n_embd)
+            .expect("prefill projection overflow");
+        let mut workspace = PrefillWorkspace {
+            pf,
+            lease: self.spec_scratch.lease(len),
+        };
+        let pf = &mut *workspace.pf;
+        pf.xn._v = std::mem::take(&mut workspace.lease.data);
+        pf.xn.ptr = pf.xn._v.as_mut_ptr();
+        pf.xn.len = len;
         pf.mask.store(mask, Relaxed);
         pf.fa2x.store(
             self.pf_fa2x().map_or(0, |xp| xp.fold << 16 | xp.ch),

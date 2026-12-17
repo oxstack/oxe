@@ -40,7 +40,11 @@ struct fg_mtp_slot {
     ggml_tensor * h_in = nullptr;
     ggml_tensor * hrow = nullptr;
     ggml_tensor * out = nullptr;
+    // Only tensors born unbound in this graph's no_alloc context. Weight and
+    // KV tensors belong to other contexts and must retain their bindings.
+    std::vector<ggml_tensor *> scratch;
     void reset() {
+        scratch.clear();
         dc.reset();
         h_in = hrow = out = nullptr;
     }
@@ -49,8 +53,43 @@ struct fg_mtp_slot {
 struct fg_mtp_ctx {
     ggml_context * sctx = nullptr;
     ggml_backend_buffer_t sbuf = nullptr;
-    ggml_gallocr_t galloc = nullptr; // uncached fallback (large prefill catch-up n > 6)
+    ggml_gallocr_t galloc = nullptr; // shared by all serial widths and uncached catch-up
+    fg_mtp_slot * owner = nullptr;
+    std::vector<uint8_t> idle_work; // executor work resides in the active slot while bound
     fg_mtp_slot slots[15];           // [0..5]: want==1, n==1..6; [6..11]: want==0, n==1..6; [12..14]: want==2 (batch), n==1..3
+
+    // Results are extracted/copied before the next step. Detach the old
+    // bindings BEFORE reserve can move the buffer, retaining graph topology.
+    void detach() {
+        if (!owner) return;
+        for (auto * t : owner->scratch) {
+            t->data = nullptr;
+            t->buffer = nullptr;
+        }
+        // ex_build derives barriers from actual allocation ranges.
+        owner->dc.ex_built = owner->dc.ex_ok = false;
+        idle_work.swap(owner->dc.ex_work);
+        owner->dc.pool_init = false;
+        owner = nullptr;
+    }
+
+    bool bind(fg_mtp_slot * slot, ggml_cgraph * gf) {
+        if (slot && owner == slot) return true;
+        detach();
+        if (slot && slot->scratch.empty()) {
+            for (auto * t = ggml_get_first_tensor(slot->dc.ctx0); t; t = ggml_get_next_tensor(slot->dc.ctx0, t)) {
+                if (!t->data && !t->buffer) slot->scratch.push_back(t);
+            }
+        }
+        // Even equal-sized graphs can have different view and lifetime plans.
+        if (!galloc || !ggml_gallocr_reserve(galloc, gf) || !ggml_gallocr_alloc_graph(galloc, gf)) {
+            if (slot) slot->reset();
+            return false;
+        }
+        if (slot) idle_work.swap(slot->dc.ex_work);
+        owner = slot;
+        return true;
+    }
 };
 
 static void fg_mtp_sub_free(fg_mtp_model * mm) {
@@ -81,7 +120,6 @@ static void fg_mtp_ctx_free(fg_ctx * c) {
     if (!c->mtp) return;
     for (auto & sl : c->mtp->slots) {
         sl.reset();
-        if (sl.dc.galloc) ggml_gallocr_free(sl.dc.galloc);
     }
     if (c->mtp->galloc) ggml_gallocr_free(c->mtp->galloc);
     if (c->mtp->sbuf) ggml_backend_buffer_free(c->mtp->sbuf);
@@ -94,8 +132,10 @@ static void fg_mtp_ctx_free(fg_ctx * c) {
 
 static size_t fg_mtp_release_prefill_scratch(fg_ctx * c) {
     if (!c || !c->mtp || !c->mtp->galloc) return 0;
-    const size_t sz = ggml_gallocr_get_buffer_size(c->mtp->galloc, 0);
+    c->mtp->detach();
+    const size_t sz = ggml_gallocr_get_buffer_size(c->mtp->galloc, 0) + c->mtp->idle_work.capacity();
     if (sz == 0) return 0;
+    std::vector<uint8_t>().swap(c->mtp->idle_work);
     ggml_gallocr_free(c->mtp->galloc);
     c->mtp->galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(c->backend));
     return sz;
@@ -1231,19 +1271,16 @@ static int fg_mtp_step_impl(fg_ctx * c, const int32_t * tokens, const float * h,
 
     if (sl) {
         if (!sl->dc.valid || std::memcmp(sl->dc.key, key, sizeof(key)) != 0) {
+            if (c->mtp->owner == sl) c->mtp->detach();
             sl->reset();
-            if (!sl->dc.galloc) sl->dc.galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(c->backend));
             G * built_g = nullptr;
             build_mtp(sl->dc.meta, sl->dc.ctx0, sl->dc.gf, built_g, sl->h_in, sl->hrow, sl->out);
             sl->dc.g = built_g;
             sl->dc.del = [](void * p) { delete (G *) p; };
-            if (!ggml_gallocr_alloc_graph(sl->dc.galloc, sl->dc.gf)) {
-                sl->reset();
-                return -3;
-            }
             std::memcpy(sl->dc.key, key, sizeof(key));
             sl->dc.valid = true;
         }
+        if (!c->mtp->bind(sl, sl->dc.gf)) return -3;
         gf = sl->dc.gf;
         gp = (G *) sl->dc.g;
         h_in = sl->h_in;
@@ -1251,7 +1288,7 @@ static int fg_mtp_step_impl(fg_ctx * c, const int32_t * tokens, const float * h,
         out = sl->out;
     } else {
         build_mtp(tmp_meta, tmp_ctx0, gf, gp, h_in, hrow, out);
-        if (!ggml_gallocr_alloc_graph(c->mtp->galloc, gf)) {
+        if (!c->mtp->bind(nullptr, gf)) {
             delete gp;
             ggml_free(tmp_ctx0);
             return -3;
@@ -1454,19 +1491,16 @@ int fg_mtp_step_batch_topk(fg_ctx * c, const int32_t * tokens, const float * h, 
 
     if (sl) {
         if (!sl->dc.valid || std::memcmp(sl->dc.key, key, sizeof(key)) != 0) {
+            if (c->mtp->owner == sl) c->mtp->detach();
             sl->reset();
-            if (!sl->dc.galloc) sl->dc.galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(c->backend));
             G * built_g = nullptr;
             build_batch(sl->dc.meta, sl->dc.ctx0, sl->dc.gf, built_g, sl->h_in, sl->hrow, sl->out);
             sl->dc.g = built_g;
             sl->dc.del = [](void * p) { delete (G *) p; };
-            if (!ggml_gallocr_alloc_graph(sl->dc.galloc, sl->dc.gf)) {
-                sl->reset();
-                return -3;
-            }
             std::memcpy(sl->dc.key, key, sizeof(key));
             sl->dc.valid = true;
         }
+        if (!c->mtp->bind(sl, sl->dc.gf)) return -3;
         gf = sl->dc.gf;
         gp = (G *) sl->dc.g;
         h_in = sl->h_in;
@@ -1474,7 +1508,7 @@ int fg_mtp_step_batch_topk(fg_ctx * c, const int32_t * tokens, const float * h, 
         out = sl->out;
     } else {
         build_batch(tmp_meta, tmp_ctx0, gf, gp, h_in, hrow, out);
-        if (!ggml_gallocr_alloc_graph(c->mtp->galloc, gf)) {
+        if (!c->mtp->bind(nullptr, gf)) {
             delete gp;
             ggml_free(tmp_ctx0);
             return -3;
@@ -1823,6 +1857,66 @@ int fg_selftest_tree(int nth) {
     return ok ? 0 : 1;
 }
 
+// Exercise cached views across growth, fallback and a scratch release.
+static bool fg_mtp_scratch_test() {
+    fg_mtp_ctx mtp;
+    mtp.galloc = ggml_gallocr_new(ggml_backend_cpu_buffer_type());
+    auto * backend = ggml_backend_cpu_init();
+    ggml_backend_cpu_set_n_threads(backend, 1);
+    bool ok = true;
+    for (int i : {0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 0, -1, 14, 5, 0}) {
+        fg_mtp_slot tmp;
+        auto & sl = i < 0 ? tmp : mtp.slots[i];
+        const int n = i < 0 ? 32768 : 256 * (i + 1);
+        if (!sl.dc.ctx0) {
+            sl.dc.ctx0 = ggml_init({65536, nullptr, true});
+            auto * ctx = sl.dc.ctx0;
+            sl.dc.gf = ggml_new_graph_custom(ctx, 32, false);
+            sl.h_in = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n + 1);
+            ggml_set_input(sl.h_in);
+            sl.hrow = ggml_view_1d(ctx, sl.h_in, n, sizeof(float));
+            sl.out = ggml_sqr(ctx, sl.hrow);
+            ggml_set_output(sl.out);
+            ggml_build_forward_expand(sl.dc.gf, sl.out);
+        }
+        auto * prev = mtp.owner;
+        if (!mtp.bind(i < 0 ? nullptr : &sl, sl.dc.gf)) {
+            tmp.reset();
+            ok = false;
+            break;
+        }
+        if (prev && prev != &sl) {
+            ok &= !prev->h_in->data && !prev->hrow->data && !prev->out->data;
+            ok &= !prev->dc.ex_built && prev->dc.ex_work.empty();
+        }
+        if (i >= 0) {
+            if (i != 0 && i != 12) ok &= sl.dc.ex_work.size() == 64;
+            sl.dc.ex_work.resize(64);
+            sl.dc.ex_built = true;
+        }
+        float * in = (float *) sl.h_in->data;
+        ok &= sl.hrow->data == in + 1;
+        for (int j = 0; j <= n; ++j) in[j] = (float) (j % 127);
+        ok &= ggml_backend_graph_compute(backend, sl.dc.gf) == GGML_STATUS_SUCCESS;
+        for (int j = 0; j < n; ++j) {
+            float x = (float) ((j + 1) % 127);
+            ok &= ((float *) sl.out->data)[j] == x * x;
+        }
+        if (i < 0) tmp.reset();
+        if (i == 11) {
+            mtp.detach();
+            std::vector<uint8_t>().swap(mtp.idle_work);
+            ggml_gallocr_free(mtp.galloc);
+            mtp.galloc = ggml_gallocr_new(ggml_backend_cpu_buffer_type());
+        }
+        if (!ok) break;
+    }
+    for (auto & sl : mtp.slots) sl.reset();
+    ggml_gallocr_free(mtp.galloc);
+    ggml_backend_free(backend);
+    return ok;
+}
+
 // Model-free self-test, 0 = pass:
 // (a) mm_cols_op vs a one-column ggml_mul_mat graph per column (bitwise) for F32 / BF16 / Q8_0 / Q4_K / Q5_0 / Q6_K
 //     weights at widths 2, 3, 4 (width 2 and 4 are where ggml's own multi-column mul_mat is allowed to differ;
@@ -1831,6 +1925,7 @@ int fg_selftest_tree(int nth) {
 //     m tokens, and the first m score rows agree (bitwise), for the model's GDN shape;
 // (c) the conv-state window rule of fg_commit == the state write of an m-token graph (bitwise).
 int fg_selftest_mtp(int nth) {
+    if (!fg_mtp_scratch_test()) return -1;
     const size_t mem = 512u << 20;
     std::vector<uint8_t> buf(mem);
     ggml_init_params ip = {mem, buf.data(), false};
