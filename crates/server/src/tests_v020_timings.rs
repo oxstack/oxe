@@ -347,3 +347,20 @@ async fn exactness_receipt_only_and_empty_output() {
         "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn native_stream_returns_committed_ids_once_on_request() {
+    for requested in [false, true] {
+        let st = srv(false, &["xyz"], None);
+        let body = json!({"prompt":"hi","n_predict":3,"temperature":0,"stream":true,"return_tokens":requested});
+        let (response, _) = send(&st, "/completion", body).await;
+        for frame in response.as_array().unwrap() {
+            if requested && frame["stop"] == true {
+                assert_eq!(frame["tokens"], json!([120, 121, 122]));
+            } else {
+                assert_eq!(frame["tokens"], json!([]));
+            }
+        }
+        assert_eq!(response.as_array().unwrap().last().unwrap()["stop"], true);
+    }
+}

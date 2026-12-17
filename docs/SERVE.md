@@ -656,3 +656,60 @@ listener. An HTTP 503 with an admission error gives the available and required m
 
 The service tests use `OXE_SERVE_FAKE_MEMORY=1` with a fake child; that hook is internal and
 must not be set in a real service.
+
+## Matched Qwen4 agent turns
+
+Run [bench_agent_ttft.py](../tools/bench_agent_ttft.py) from the repository root
+on each idle host (Yoga and J2GDHHGP9T). Use Python 3.11+, both Qwen4 UD-Q4_K_S
+shards in the README layout, and a `llama-server` built from the
+[llama.cpp v1.2.0 tag](https://github.com/ggml-org/llama.cpp/tree/v1.2.0)
+on PATH. Use this branch's server for streaming IDs. On Linux with systemd,
+run the Python command under `systemd-run --user --scope -p MemorySwapMax=0`
+to reproduce a no-swap deployment. Allow room under home for temporary KV.
+
+```sh
+export TMPDIR=/var/tmp CARGO_TARGET_DIR=/var/tmp/oxe-target-agentbench
+cargo build --release --locked -p server --bin oxe-server --features flash
+python3 tools/bench_agent_ttft.py \
+  --model qwen4/UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf \
+  --oxe "$CARGO_TARGET_DIR/release/oxe-server" --llama "$(command -v llama-server)" \
+  --tokens 64 --exactness --output "agent-$(hostname -s)"
+rm -rf /var/tmp/oxe-target-agentbench
+```
+
+The runner starts one loopback server at a time with a 20,480-token context.
+Each size starts with an empty KV directory. Cold means zero cached prompt
+tokens. The OS file cache can be warm, including from hashing weights.
+The fixture fits whole Python functions within 32 tokens below 8,192 and
+16,384, including instructions, repo content, shell schema and test history.
+It appends a pytest call and result, edits a helper around the midpoint
+and continues, then restarts each server and adds another exchange.
+Prior answers are scripted so later turns stay comparable after divergence.
+
+Both OpenAI-compatible servers receive the same token arrays through native
+`/completion`, rendered once by oxe `/apply-template` with thinking disabled.
+This isolates generation and prefix reuse. Chat rendering, echo splicing,
+model startup and health checks are outside the measurement. With
+`return_tokens: true`, oxe returns committed IDs in the final native stream
+frame. The runner collects llama.cpp IDs from partial frames. Compare the
+arrays directly, including hidden end tokens, and compare SHA-256 of the
+concatenated UTF-8 content separately. Optional `--exactness` requests oxe's
+logit receipt only. Cross-engine equality is separate from strict verification
+against the same backend.
+
+Read the Markdown scoreboard alongside the JSON (commands, host, file and
+prompt hashes, IDs and server timings) and server log. Each row is one
+observation. TTFT runs from HTTP dispatch to the first nonempty content
+frame, wall time through stream completion. Rates use each server's reported
+prompt evaluation and decode counters. Linux peak RSS is the process high
+water mark through each turn. macOS reports the whole process peak for
+every turn in that process. Neither measures separate accelerator allocations.
+
+oxe enables state and prefix stores. llama.cpp explicitly saves slot zero
+after turn three (save time in JSON) and restores it before turn four.
+Use **Restore + TTFT** for restart comparisons. oxe's in-request restore is
+already included. Inspect cached counts and resume source where available.
+Zero cached tokens after restart means a miss. Check the binary hashes
+against the builds used and retain the log for device settings before
+publishing. Run the model-free tests with
+`python3 -m unittest discover -s tools -p test_bench_agent_ttft.py -v`.
