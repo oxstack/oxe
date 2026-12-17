@@ -87,6 +87,19 @@ fn ephemeral_request_reuses_nothing_writes_nothing_and_the_local_session_comes_b
         assert_eq!(w.cache.tokens, live);
         assert_eq!(w.cache.parked_lengths(), parked);
     }
+    // An ordinary local verification also runs both passes cold and leaves
+    // the held live conversation and its disk checkpoint unchanged.
+    let mut check = local_params();
+    check.sampling.temperature = 0.0;
+    check.verify = true;
+    let verified = gen(&mut w, &remote, &check);
+    assert_eq!(verified.timings.cache_n, 0);
+    assert_eq!(verified.timings.exactness_verified, Some(true));
+    assert_eq!(w.engine.tokens, kv);
+    assert_eq!(w.cache.tokens, live);
+    assert_eq!(w.cache.parked_lengths(), parked);
+    assert_eq!(listing(&dir), disk);
+
     // the local conversation continues from RAM, as if nothing had happened
     let mut next = live.clone();
     next.extend([5, 6, 7, 8]);

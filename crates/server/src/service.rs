@@ -2423,6 +2423,7 @@ async fn completion<E: Engine>(
     if !api::has_length_field(&b) {
         gp.n_predict = st.default_max_tokens;
     }
+    let ephemeral = ephemeral || gp.verify;
     let (fast_mode, model) = st.resolve_request_mode(&b, header_mode);
     gp.fast_mode = fast_mode;
     gp.ephemeral = ephemeral;
@@ -2442,6 +2443,9 @@ async fn completion<E: Engine>(
     };
     gp.tokenize_ms = crate::generate::ms_since(t_tok);
     if let Err(e) = st.check_tokens(&prompt) {
+        return bad(e);
+    }
+    if let Err(e) = gp.check_exactness(prompt.len()) {
         return bad(e);
     }
     if prompt.len() >= st.n_ctx {
@@ -2658,6 +2662,7 @@ async fn v1_completion<E: Engine>(
     if !api::has_length_field(&b) {
         gp.n_predict = st.default_max_tokens;
     }
+    let ephemeral = ephemeral || gp.verify;
     let (fast_mode, model) = st.resolve_request_mode(&b, header_mode);
     gp.fast_mode = fast_mode;
     gp.ephemeral = ephemeral;
@@ -2682,6 +2687,9 @@ async fn v1_completion<E: Engine>(
             400,
             api::error_json_with(400, &e, "invalid_value", Some("prompt")),
         );
+    }
+    if let Err(e) = gp.check_exactness(prompt.len()) {
+        return bad(e);
     }
     if prompt.len() >= st.n_ctx {
         return Reply::Json(400, api::exceed_context_json(prompt.len(), st.n_ctx));
@@ -2841,6 +2849,7 @@ async fn chat_completion<E: Engine>(
     if !api::has_length_field(&b) {
         gp.n_predict = st.default_max_tokens;
     }
+    let ephemeral = ephemeral || gp.verify;
     let (fast_mode, model) = st.resolve_request_mode(&b, header_mode);
     gp.fast_mode = fast_mode;
     // v0.2.0 H6 (`max_tokens: 0`): prefill only. The prompt is the conversation itself, without the
@@ -2911,6 +2920,9 @@ async fn chat_completion<E: Engine>(
     });
     gp.echo = echo_json.clone();
     if let Err(e) = st.check_tokens(&prompt) {
+        return bad(e);
+    }
+    if let Err(e) = gp.check_exactness(prompt.len()) {
         return bad(e);
     }
     if prompt.len() >= st.n_ctx {

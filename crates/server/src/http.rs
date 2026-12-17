@@ -858,6 +858,9 @@ async fn try_handle_json_schema_request<E: Engine>(
         }
     };
 
+    if let Err(msg) = gp.check_exactness(prompt.len()) {
+        return Some(Reply::Json(400, crate::api::error_json(400, msg)));
+    }
     if prompt.len() >= st.n_ctx {
         return Some(Reply::Json(
             400,

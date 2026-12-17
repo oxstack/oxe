@@ -260,3 +260,90 @@ fn ledger_line_carries_restore_and_checkpoint_times() {
     }
     let _ = std::fs::remove_dir(&dir);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn exactness_openai_and_streaming() {
+    for stream in [false, true] {
+        for (verify, scripts, expected) in [
+            (true, ["xyz", "xyz"], json!(true)),
+            (true, ["xyz", "xyw"], json!(false)),
+            (false, ["xyz", "xyz"], Json::Null),
+        ] {
+            let st = srv(false, &scripts, None);
+            let body = json!({"messages":[{"role":"user","content":"hi"}],"max_tokens":3,"temperature":0,"stream":stream,"verify":verify});
+            let (response, _) = send(&st, "/v1/chat/completions", body).await;
+            let t = timings_of(&response);
+            assert_eq!(t["exactness_verified"], expected);
+            if verify {
+                assert_eq!(t["exactness_scope"], "pos_token_top1_f32");
+                assert_eq!(t["exactness_tokens"], 3);
+                assert_eq!(
+                    t["exactness_sha256"],
+                    "3e43f51b07a030830ce57a8e1a93b3742203058650165a3609fa19bb54bedc87"
+                );
+            } else {
+                assert!(t.get("exactness_sha256").is_none());
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn exactness_rejects_unbounded_or_unsupported_work() {
+    let st = srv(false, &[], None);
+    for (prompt, limit, temp, verify) in [
+        ("z".repeat(4097), 1, 0, json!(true)),
+        ("z".into(), 257, 0, json!(true)),
+        ("z".into(), -1, 0, json!(true)),
+        ("z".into(), 2, 1, json!(true)),
+        ("z".into(), 2, 0, json!("true")),
+    ] {
+        let body = json!({"prompt":prompt,"max_tokens":limit,"temperature":temp,"verify":verify});
+        assert!(
+            matches!(
+                handle(
+                    st.clone(),
+                    "POST",
+                    "/v1/completions",
+                    "",
+                    &serde_json::to_vec(&body).unwrap()
+                )
+                .await,
+                Reply::Json(400, _)
+            ),
+            "{body}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn exactness_receipt_only_and_empty_output() {
+    let st = srv(false, &["xyz"], None);
+    let (r, _) = send(
+        &st,
+        "/v1/completions",
+        json!({
+            "prompt":"hi","temperature":0,"max_tokens":3,"exactness":true,"speculative":false
+        }),
+    )
+    .await;
+    assert_eq!(
+        r["timings"]["exactness_sha256"],
+        "3e43f51b07a030830ce57a8e1a93b3742203058650165a3609fa19bb54bedc87"
+    );
+    assert!(r["timings"].get("exactness_verified").is_none());
+    let (empty, _) = send(
+        &st,
+        "/completion",
+        json!({
+            "prompt":"hi","temperature":0,"n_predict":0,"verify":true
+        }),
+    )
+    .await;
+    assert_eq!(empty["timings"]["exactness_tokens"], 0);
+    assert_eq!(empty["timings"]["exactness_verified"], true);
+    assert_eq!(
+        empty["timings"]["exactness_sha256"],
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+}

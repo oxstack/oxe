@@ -13,6 +13,9 @@ use tokenizer::{StreamDecoder, Token, Tokenizer};
 
 #[derive(Clone, Debug)]
 pub struct GenParams {
+    /// Request a committed-token digest, optionally with an isolated plain replay.
+    pub exactness: bool,
+    pub verify: bool,
     /// -1 = until EOG or context full
     pub n_predict: i64,
     /// Optional generated thinking-text token cap; closing marker counts against total output.
@@ -108,6 +111,26 @@ pub struct Progress {
 }
 
 impl GenParams {
+    pub(crate) fn check_exactness(&self, prompt_len: usize) -> Result<(), &'static str> {
+        if !(self.exactness || self.verify) {
+            return Ok(());
+        }
+        if self.fast_mode.is_fast()
+            || self.sampling.temperature != 0.0
+            || self.sampling.adjusts_logits()
+            || self.json_schema.is_some()
+            || self.thinking_budget.is_some()
+        {
+            return Err("exactness requires strict temperature 0 without penalties, bias, schema or thinking budget");
+        }
+        if self.verify && (prompt_len > 4096 || !(0..=256).contains(&self.n_predict)) {
+            return Err(
+                "verify requires at most 4096 prompt tokens and an output limit of 0..=256",
+            );
+        }
+        Ok(())
+    }
+
     pub fn cancelled(&self) -> bool {
         self.cancel
             .as_ref()
@@ -240,6 +263,8 @@ fn chunk_ubatches(left: usize, u: usize) -> usize {
 impl Default for GenParams {
     fn default() -> Self {
         GenParams {
+            exactness: false,
+            verify: false,
             n_predict: -1,
             thinking_budget: None,
             thinking_markers: None,
@@ -489,6 +514,8 @@ pub struct Partial {
 
 #[derive(Clone, Debug, Default)]
 pub struct Timings {
+    pub exactness_sha256: Option<String>,
+    pub exactness_verified: Option<bool>,
     pub cache_n: usize,
     pub prompt_n: usize,
     pub prompt_ms: f64,
@@ -1103,6 +1130,7 @@ pub(crate) fn sample_tree<E: Engine>(
 /// What the decode loop holds for the next position: the logits row, or (greedy fast path)
 /// only its argmax.
 enum NextRow {
+    Winner(crate::engine::Top1),
     Logits(Vec<f32>),
     Argmax(u32),
     /// Chosen token and optional verified logits for probabilities and tracing.
@@ -3469,17 +3497,20 @@ impl<E: Engine> Worker<E> {
         if prompt.len() >= n_ctx {
             return Err(GenError::ExceedContext(prompt.len(), n_ctx));
         }
+        p.check_exactness(prompt.len())
+            .map_err(|e| GenError::Engine(EngineError(e.into())))?;
         self.engine.admit_request(prompt.len(), p.n_predict)?;
         p.note_progress(0, Some(prompt.len()));
         // F4: the engine may stop inside a prefill call on this flag; cleared again whatever happens
         self.engine.set_cancel(p.cancel.clone());
         // v0.5.10: prompt prefill ALWAYS runs under FastMode::Strict so strict and fast share 100% of prompt KV.
         self.engine.set_fast_mode(FastMode::Strict);
-        if p.ephemeral {
+        if p.ephemeral || p.verify {
             self.engine.set_sam_scope(None);
             let local = self.enter_ephemeral();
             // nothing of the request may name or find a stored conversation
             let q = GenParams {
+                ephemeral: true,
                 cache_prompt: false,
                 session: None,
                 turn_kind: None,
@@ -3488,7 +3519,33 @@ impl<E: Engine> Worker<E> {
                 sam_scope: None,
                 ..p.clone()
             };
-            let r = self.generate_inner(tok, prompt, &q, on_partial);
+            let r = self
+                .generate_inner(tok, prompt, &q, on_partial)
+                .and_then(|mut result| {
+                    if q.verify {
+                        if q.cancelled() {
+                            return Err(GenError::Cancelled);
+                        }
+                        // Both runs start cold, inside the same ephemeral scope.
+                        // Never emit replay deltas, persist its KV or reuse speculative rows.
+                        self.cache.reset(&mut self.engine);
+                        self.engine.set_fast_mode(FastMode::Strict);
+                        let plain = GenParams {
+                            spec_depth: Some(0),
+                            progress: None,
+                            n_probs: 0,
+                            ..q
+                        };
+                        let reference = self.generate_inner(tok, prompt, &plain, &mut |_| true)?;
+                        result.timings.exactness_verified = Some(
+                            result.tokens == reference.tokens
+                                && result.timings.exactness_sha256.is_some()
+                                && result.timings.exactness_sha256
+                                    == reference.timings.exactness_sha256,
+                        );
+                    }
+                    Ok(result)
+                });
             self.engine.set_fast_mode(FastMode::Strict);
             self.engine.set_sam_scope(None);
             self.engine.set_cancel(None);
@@ -3530,11 +3587,13 @@ impl<E: Engine> Worker<E> {
         if prompt.len() >= n_ctx {
             return Err(GenError::ExceedContext(prompt.len(), n_ctx));
         }
-        if p.ephemeral {
+        if p.ephemeral || p.verify {
             return Err(GenError::Engine(EngineError(
-                "an ephemeral request is not sliced".into(),
+                "ephemeral and verification requests cannot be sliced".into(),
             )));
         }
+        p.check_exactness(prompt.len())
+            .map_err(|e| GenError::Engine(EngineError(e.into())))?;
         self.engine.admit_request(prompt.len(), p.n_predict)?;
         p.note_progress(0, Some(prompt.len()));
         self.engine.set_cancel(p.cancel.clone());
@@ -3920,8 +3979,14 @@ impl<E: Engine> Worker<E> {
         let audit = fast
             && !p.fast_mode.is_fast()
             && std::env::var("OXE_TRIPLE_AUDIT").as_deref() == Ok("1");
-        let fast = fast && !audit;
+        // Argmax-only engines discard the score. Request verified rows as for
+        // logprobs, retaining speculation and consuming rows only at commit.
+        let receipt = p.exactness || p.verify;
+        let fast = fast && !audit && !receipt;
         Ok(GenRun {
+            receipt: receipt.then(Box::default),
+            next_score: None,
+            compact_scores: receipt && !audit && p.n_probs == 0 && self.trace_logits.is_none(),
             audit: audit.then(Default::default),
             auto_horizon: !prefill_only
                 && (fast || audit)
@@ -4430,6 +4495,18 @@ impl<E: Engine> Worker<E> {
             });
             run.sampler.accept(t);
             let is_eog = tok.is_eog(t) && !p.ignore_eos;
+            if let Some(hash) = run.receipt.as_mut() {
+                let pos = u32::try_from(run.tokens.len()).map_err(|_| {
+                    GenError::Engine(EngineError("receipt position overflow".into()))
+                })?;
+                let score = run
+                    .next_score
+                    .take()
+                    .or_else(|| run.logits.get(t as usize).copied())
+                    .ok_or_else(|| GenError::Engine(EngineError("missing target score".into())))?;
+                let record = [pos.to_le_bytes(), t.to_le_bytes(), score.to_le_bytes()];
+                hash.update(record.as_flattened());
+            }
             run.tokens.push(t);
             if let Some(pp) = probs {
                 run.probs_all.push(pp);
@@ -4539,14 +4616,7 @@ impl<E: Engine> Worker<E> {
                 Some((want, row)) if want == t => {
                     self.engine.consume_spec_token(t);
                     run.spec_used += 1;
-                    match row {
-                        NextRow::Logits(r) => run.logits = r,
-                        NextRow::Argmax(g) => run.next_tok = Some(g),
-                        NextRow::Sampled(g, r) => {
-                            run.logits = r;
-                            run.next_tok = Some(g);
-                        }
-                    }
+                    run.set_next_row(row);
                 }
                 popped => {
                     // MTP guard: the last verify is over here (all of its drafts consumed, or the rest
@@ -4696,6 +4766,10 @@ impl<E: Engine> Worker<E> {
                                 self.engine.decode_spec_argmax(t)?.map(|(e, g)| {
                                     (e, g.into_iter().map(NextRow::Argmax).collect::<Vec<_>>())
                                 })
+                            } else if run.compact_scores {
+                                self.engine.decode_spec_top1(t)?.map(|(e, winners)| {
+                                    (e, winners.into_iter().map(NextRow::Winner).collect())
+                                })
                             } else {
                                 self.engine.decode_spec(t)?.map(|(e, r)| {
                                     (e, r.into_iter().map(NextRow::Logits).collect::<Vec<_>>())
@@ -4754,18 +4828,19 @@ impl<E: Engine> Worker<E> {
                         match spec {
                             Some((extra, rows)) => {
                                 let mut rows = rows.into_iter();
-                                match rows.next().expect("decode_spec returned no rows") {
-                                    NextRow::Logits(r) => run.logits = r,
-                                    NextRow::Argmax(g) => run.next_tok = Some(g),
-                                    NextRow::Sampled(g, r) => {
-                                        run.logits = r;
-                                        run.next_tok = Some(g);
-                                    }
-                                }
+                                run.set_next_row(
+                                    rows.next().expect("decode_spec returned no rows"),
+                                );
                                 run.spec_q = extra.into_iter().zip(rows).collect();
                                 run.spec_used = 0;
                                 run.last_drafted =
                                     self.engine.spec_counters().0.saturating_sub(drafted0);
+                                if diag {
+                                    run.dg.engine(lap(&mut run.tk), run.n_decoded);
+                                }
+                            }
+                            None if run.compact_scores => {
+                                run.set_next_row(NextRow::Winner(self.engine.decode_top1(t)?));
                                 if diag {
                                     run.dg.engine(lap(&mut run.tk), run.n_decoded);
                                 }
@@ -4929,6 +5004,8 @@ impl<E: Engine> Worker<E> {
             n_prompt: prompt.len(),
             n_decoded,
             timings: Timings {
+                exactness_sha256: run.receipt.map(|hash| hash.hex()),
+                exactness_verified: None,
                 cache_n: n_cached,
                 prompt_n: prompt.len() - n_cached,
                 prompt_ms,
@@ -5001,6 +5078,9 @@ fn edit_candidate(cached: usize, prompt: usize) -> bool {
 /// stop at a token boundary and go on later with exactly the state an uninterrupted loop has.
 pub struct GenRun {
     triple: Option<model::triple::Lookahead>,
+    receipt: Option<Box<crate::prefix_store::Sha256>>,
+    next_score: Option<f32>,
+    compact_scores: bool,
     audit: Option<crate::prefix_store::Sha256>,
     auto_horizon: bool,
     t0: Instant,
@@ -5075,6 +5155,21 @@ pub struct GenRun {
 }
 
 impl GenRun {
+    fn set_next_row(&mut self, row: NextRow) {
+        match row {
+            NextRow::Logits(r) => self.logits = r,
+            NextRow::Winner(w) => {
+                self.next_tok = Some(w.token);
+                self.next_score = Some(w.score);
+            }
+            NextRow::Argmax(g) => self.next_tok = Some(g),
+            NextRow::Sampled(g, r) => {
+                self.logits = r;
+                self.next_tok = Some(g);
+            }
+        }
+    }
+
     /// F82 context-adaptive MTP: the depth is decided at every new verify from the context the
     /// verify starts at (request override, else the tune table's bucket, else the engine's depth;
     /// 0 at or beyond --mtp-max-ctx). Drafts only: the output is identical at any depth, and with

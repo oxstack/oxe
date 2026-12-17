@@ -4742,3 +4742,44 @@ fn phi3_longrope_attention_factor() {
     }
     std::fs::remove_dir_all(tmp).unwrap();
 }
+
+/// Fixed work on a private pool. Each dispatch includes a join barrier.
+/// Count the entire run so even one extra synchronization trips the gate.
+#[test]
+#[cfg(target_arch = "aarch64")]
+fn fixed_work_decode_dispatch_budget() {
+    let (dir, _, plan, ws, mw, pool) = mtp_setup("dispatch_budget", 2);
+    let mut engine = Engine::with_options(
+        &plan,
+        &ws,
+        EngineConfig {
+            n_ctx: 512,
+            logits: true,
+            trace: false,
+            profile: false,
+        },
+        crate::engine::EngineOptions {
+            verify_lanes: 4,
+            mtp: Some(&mw),
+            kv_type: None,
+        },
+    )
+    .unwrap();
+    engine.set_moe_fused(true);
+    engine.set_attn_fused(false);
+    engine.set_attn_tiled_min_kv(512);
+    let before = pool.barrier_episodes();
+    for token in [3, 14, 25, 36, 47, 58, 5, 16] {
+        engine.step(&pool, token);
+    }
+    let episodes = pool.barrier_episodes() - before;
+    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(engine.pos(), 8);
+    // Three recurrent layers × 5 phases, one attention layer × 6,
+    // minus four fused MoE barriers, plus one join = 18 per step.
+    eprintln!("eight decode steps used {episodes} barrier episodes");
+    assert!(
+        (8..=144).contains(&episodes),
+        "eight decode steps used {episodes} barrier episodes"
+    );
+}
