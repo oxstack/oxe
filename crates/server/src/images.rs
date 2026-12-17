@@ -1,9 +1,9 @@
-//! Stateless image child. The owned permit follows blocking work on disconnect.
+//! Single-slot image child. The owned permit follows blocking work on disconnect.
 use crate::http::Access;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{body::Incoming, Request, Response};
-use image_flow::images::{parse, Manifest};
+use image_flow::images::{parse, ImageStageCache, Manifest};
 use serde_json::{json, Value};
 use std::{convert::Infallible, sync::Arc};
 use tokio::sync::Semaphore;
@@ -20,6 +20,8 @@ struct Service {
     access: Access,
     models: Vec<(String, &'static str)>,
     manifest: Manifest,
+    cache: ImageStageCache,
+    last_use: std::sync::Mutex<Option<std::time::Instant>>,
     slot: Arc<Semaphore>,
 }
 type Reply = Response<Full<Bytes>>;
@@ -37,6 +39,17 @@ fn error(status: u16, msg: &str) -> Reply {
     )
 }
 impl Service {
+    fn reclaim_idle(&self) {
+        let mut last = self.last_use.lock().unwrap();
+        if last.is_some_and(|t| {
+            t.elapsed().as_secs() >= 30
+                || oxe_supervisor::memory::image_headroom().unwrap_or(0) < 2 << 30
+        }) {
+            self.cache.evict_all();
+            *last = None;
+        }
+    }
+
     async fn answer(self: Arc<Self>, req: Request<Incoming>) -> Reply {
         let path = req.uri().path();
         if let Err((status, msg)) = self
@@ -97,13 +110,23 @@ impl Service {
             let Ok(required) = job.required(&self.manifest, mode) else {
                 return error(503, "image weights unavailable");
             };
-            let Ok(available) = oxe_supervisor::memory::image_headroom() else {
+            *self.last_use.lock().unwrap() = None;
+            let mut headroom = oxe_supervisor::memory::image_headroom();
+            if !matches!(headroom,Ok(n) if n>=required) {
+                self.cache.evict_all();
+                headroom = oxe_supervisor::memory::image_headroom();
+            }
+            let Ok(available) = headroom else {
                 return error(503, "image memory headroom unavailable");
             };
             if available < required {
                 return error(503, &format!("insufficient image memory: required {:.3} GiB ({required} bytes), available {:.3} GiB ({available} bytes)",required as f64/1073741824.,available as f64/1073741824.));
             }
-            match job.run(&self.manifest, mode, &cancel) {
+            let result = self
+                .cache
+                .run(&job, &self.manifest, mode, &cancel, available - required);
+            *self.last_use.lock().unwrap() = Some(std::time::Instant::now());
+            match result {
                 Ok(v) => response(200, v),
                 Err(e) => {
                     eprintln!("image worker: {e}");
@@ -145,15 +168,26 @@ pub fn serve(
                 access,
                 models,
                 manifest,
+                cache: ImageStageCache::default(),
+                last_use: Default::default(),
                 slot: Arc::new(Semaphore::new(1)),
             });
+            let mut reclaim = tokio::time::interval(std::time::Duration::from_secs(1));
             loop {
                 let (stream, _) = tokio::select! {
                 accept=listener.accept()=>accept.map_err(|e|e.to_string())?,
+                _=reclaim.tick()=>{
+                    if state.slot.available_permits()>0 {
+                        let worker=state.clone();
+                        tokio::task::spawn_blocking(move || worker.reclaim_idle());
+                    }
+                    continue;
+                }
                 _=term.recv()=>{
                     state.stopping.send_replace(true);
                     // A disconnected request still holds the slot in spawn_blocking.
                     let _drained = state.slot.acquire().await;
+                    state.cache.evict_all();
                     return Ok(())
                 }
                 };

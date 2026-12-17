@@ -227,6 +227,10 @@ impl RefModel {
         })
     }
 
+    pub(crate) fn clear_prompt(&mut self) {
+        self.txt_cache = None;
+    }
+
     pub fn dims(&self) -> ModelDims {
         self.dims
     }

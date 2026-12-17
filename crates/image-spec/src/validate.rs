@@ -9,6 +9,15 @@ pub struct VerifiedInventory {
     pub mappings: Vec<Vec<String>>,
 }
 pub fn validate(spec: &ImageSpec, inv: &Inventory) -> Result<VerifiedInventory> {
+    if let Some(view) = inv.comfy_view()? {
+        let mut checked = validate(spec, &view)?;
+        for name in checked.mappings.iter_mut().flatten() {
+            if !inv.tensors.contains_key(name) {
+                name.insert_str(0, crate::inventory::COMFY);
+            }
+        }
+        return Ok(checked);
+    }
     let detected = detect(inv)?;
     if detected.family != spec.family || detected.variant.is_some_and(|v| v != spec.variant) {
         return Err(Diagnostic::new(

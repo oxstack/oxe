@@ -96,6 +96,10 @@ async fn reload(live: Arc<LiveHost>) -> Response<ServeBody> {
                 return error_body(StatusCode::CONFLICT, "engine busy, retry reload when idle");
             }
         };
+        if let Err(e) = old.evict_image() {
+            *current = Arc::new(old);
+            return error_body(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+        }
         let resident = old
             .lifecycle
             .get_mut()
