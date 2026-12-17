@@ -1,0 +1,30 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#pragma use_vulkan_memory_model
+layout(local_size_x=32) in;
+layout(buffer_reference,std430,buffer_reference_align=4) buffer Arena {float a[];};
+layout(push_constant) uniform Params {Arena data;};
+shared float x[64], w[64], outTile[64];
+// T=8 alternative to step op 8. Keep it out of strict replay.
+void main(){
+    uint j=gl_LocalInvocationID.x, col=gl_WorkGroupID.x*8;
+    coopmat<float,gl_ScopeSubgroup,8,8,gl_MatrixUseA> lhs;
+    coopmat<float,gl_ScopeSubgroup,8,8,gl_MatrixUseB> rhs;
+    coopmat<float,gl_ScopeSubgroup,8,8,gl_MatrixUseAccumulator> acc=coopmat<float,gl_ScopeSubgroup,8,8,gl_MatrixUseAccumulator>(0.);
+    for(uint k=0;k<32;k+=8){
+        for(uint i=j;i<64;i+=32){
+            x[i]=data.a[3072+i/8*32+k+i%8];
+            w[i]=data.a[830000+(col+i%8)*32+k+i/8];
+        }
+        barrier();
+        coopMatLoad(lhs,x,0,8,gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(rhs,w,0,8,gl_CooperativeMatrixLayoutRowMajor);
+        acc=coopMatMulAdd(lhs,rhs,acc);
+        barrier();
+    }
+    coopMatStore(acc,outTile,0,8,gl_CooperativeMatrixLayoutRowMajor);
+    barrier();
+    for(uint i=j;i<64;i+=32) data.a[4096+i/8*32+col+i%8]=outTile[i];
+}
