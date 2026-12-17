@@ -15,6 +15,7 @@
 pub mod arith;
 pub mod attn_float;
 pub mod backend;
+pub mod declarative;
 pub mod dump;
 pub mod fast;
 pub mod fast_model;
