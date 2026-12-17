@@ -9455,6 +9455,11 @@ static std::string metal_option(const char *raw) {
     for (char &ch : s) if (ch >= 'A' && ch <= 'Z') ch += 'a' - 'A';
     return s;
 }
+// Keep newly admitted dense layouts opt-in pending live qualification.
+static bool metal_low_dense_enabled() {
+    static const bool enabled=metal_option(std::getenv(QWEN_METAL_ENV))=="1";
+    return enabled;
+}
 extern "C" bool fg_metal_qwen_enabled() {
     static const bool enabled = [] {
         const char *s = std::getenv(QWEN_METAL_ENV);
@@ -11017,6 +11022,26 @@ struct G {
                 return ggml_custom_4d(ctx0, GGML_TYPE_F32, R, x->ne[1], x->ne[2], x->ne[3], a, 2, gpu_mm_op, GGML_N_TASKS_MAX, &c);
             }
         }
+#if defined(__APPLE__)
+        // Continuation chunks cannot start the fresh-state resident chain.
+        // Keep eligible raw projections on Metal with a raw CPU fallback.
+        if (!cols_exact && (w->type==GGML_TYPE_Q3_K || w->type==GGML_TYPE_Q4_0) &&
+            !fg_is_repacked(w) && ggml_is_contiguous(w) && w->ne[2]==1 && w->ne[3]==1 &&
+            x->type==GGML_TYPE_F32 && ggml_is_contiguous(x) && x->ne[0]==w->ne[0] &&
+            x->ne[2]==1 && x->ne[3]==1 && x->ne[1]>=128 && x->ne[1]<=6144 &&
+            w->ne[0]>=256 && w->ne[0]<=8192 && w->ne[0]%256==0 &&
+            w->ne[1]>=64 && w->ne[1]<=16384 && w->ne[1]%64==0 &&
+            m.shape.layers==qwen4_35b_shape.layers && fg_metal_qwen_enabled() && metal_low_dense_enabled()) {
+            ggml_tensor *a[2]={w,x};
+            auto op=[](ggml_tensor *dst,int ith,int,void *) {
+                auto w=dst->src[0];
+                unsigned fmt=w->type==GGML_TYPE_Q3_K ? 3 : 40;
+                if(!ith && !fg_metal_dense(dst,fmt,w->ne[0],w->ne[1],dst->ne[1]))
+                    mm_cols_op(dst,0,1,nullptr);
+            };
+            return ggml_custom_4d(ctx0,GGML_TYPE_F32,w->ne[1],x->ne[1],1,1,a,2,op,1,nullptr);
+        }
+#endif
         if (fg_is_repacked(w) && g_repack_ops.gemv_q4k && repack_type_ok(w->type) &&
             x->type == GGML_TYPE_F32 && ggml_is_contiguous(x) && w->ne[2] == 1 && w->ne[3] == 1) {
             const int64_t K = w->ne[0], R = w->ne[1];

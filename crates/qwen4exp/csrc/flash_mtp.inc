@@ -1824,7 +1824,7 @@ int fg_selftest_tree(int nth) {
 }
 
 // Model-free self-test, 0 = pass:
-// (a) mm_cols_op vs a one-column ggml_mul_mat graph per column (bitwise) for F32 / BF16 / Q8_0 / Q4_K / Q5_0 / Q6_K
+// (a) mm_cols_op vs a one-column ggml_mul_mat graph per column (bitwise) for F32 / BF16 / Q8_0 / Q3_K / Q4_K / Q4_0 / Q5_0 / Q6_K
 //     weights at widths 2, 3, 4 (width 2 and 4 are where ggml's own multi-column mul_mat is allowed to differ;
 //     its difference from the one-column result is reported, not required);
 // (b) GDN: snapshot slot n - m of a K = n pass over n tokens == the final state of a K = 1 pass over the first
@@ -1841,7 +1841,8 @@ int fg_selftest_mtp(int nth) {
     bool ok = true;
     ggml_tensor * xin = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, W);
     for (int64_t i = 0; i < K * W; ++i) ((float *) xin->data)[i] = rnd() * 2.0f;
-    const ggml_type types[] = {GGML_TYPE_F32, GGML_TYPE_BF16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_Q5_0, GGML_TYPE_Q6_K};
+    const ggml_type types[] = {GGML_TYPE_F32, GGML_TYPE_BF16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_Q5_0, GGML_TYPE_Q6_K,
+                               GGML_TYPE_Q3_K, GGML_TYPE_Q4_0};
     for (ggml_type ty : types) {
         std::vector<float> wf(K * M);
         for (auto & v : wf) v = rnd() * 0.05f;

@@ -12,6 +12,40 @@ kernel void step_embedding(device const uchar *table,device float *out,constant 
     }
 }
 
+// One SIMD threadgroup per output, including wide verification. Each lane
+// owns eight consecutive codes per block. Reuse its two float4s across
+// every live row in registers, with identical dot and reduction order.
+template<uint Q,uint W>
+kernel void step_dense(device const uchar *w,device const float4 *x,device float *y,
+                       constant uint3 &dims,uint n [[threadgroup_position_in_grid]],
+                       uint lane [[thread_index_in_simdgroup]]) {
+    float sums[W]={};
+    uint width=dims.x/4;
+    for(uint j=lane*2;j<width;j+=64) {
+        float4 a=dense_weights(w,Q,n,j*4,dims.x);
+        float4 b=dense_weights(w,Q,n,j*4+4,dims.x);
+        #pragma unroll
+        for(uint t=0;t<W;++t) {
+            if(W>4 && t>=dims.z) continue;
+            sums[t]+=dot(a,x[t*width+j]);
+            sums[t]+=dot(b,x[t*width+j+1]);
+        }
+    }
+    #pragma unroll
+    for(uint t=0;t<W;++t) {
+        if(W>4 && t>=dims.z) continue;
+        float sum=simd_sum(sums[t]);
+        if(!lane) y[t*dims.y+n]=sum;
+    }
+}
+#define DENSE_STEP(Q,W) template [[host_name("step_mm" #Q "_" #W)]] kernel void step_dense<Q,W>(device const uchar *,device const float4 *,device float *,constant uint3 &,uint,uint);
+#define DENSE_WIDTHS(Q) DENSE_STEP(Q,1) DENSE_STEP(Q,2) DENSE_STEP(Q,3) DENSE_STEP(Q,4) DENSE_STEP(Q,8) DENSE_STEP(Q,16) DENSE_STEP(Q,25)
+DENSE_WIDTHS(3)
+DENSE_WIDTHS(4)
+DENSE_WIDTHS(40)
+#undef DENSE_WIDTHS
+#undef DENSE_STEP
+
 // The same SIMD reduction order at every width is essential for replay.
 template<uint W, uint Q, uint Outputs=0, bool Wide=false>
 kernel void step_mm(device const uchar *w,device const float4 *x,device float *y,

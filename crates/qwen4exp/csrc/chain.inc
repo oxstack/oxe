@@ -1,16 +1,36 @@
 // The host gathers the two embedding inputs. The GPU publishes one
 // residual for the final CPU head, plus live decoder state and taps.
 #include "chain.h"
-// Quantized dense matrices must be in the CPU interleave consumed by
-// unpack4. Token and PLE embeddings are checked separately as raw rows.
+// Mirror graph.rs packing. Q3_K, Q4_0 and four-output Q4_K injections
+// retain raw GGUF rows. Never bind expert Q3_K x8 to a dense shader.
 static bool chain_tensor(ggml_tensor *t,ggml_type type,int k,int n=1) {
+    bool raw=type==GGML_TYPE_Q3_K || type==GGML_TYPE_Q4_0 || (type==GGML_TYPE_Q4_K && n==4);
     return t && t->data && t->type==type && t->ne[0]==k && t->ne[1]==n &&
            t->ne[2]==1 && t->ne[3]==1 && ggml_is_contiguous(t) &&
-           (type==GGML_TYPE_F32 || type==GGML_TYPE_F16 || type==GGML_TYPE_BF16 || fg_is_repacked(t));
+           (type==GGML_TYPE_F32 || type==GGML_TYPE_F16 || type==GGML_TYPE_BF16 || (raw ? !fg_is_repacked(t) : fg_is_repacked(t)));
+}
+
+static bool low_projection(ggml_tensor *t,int k,int n) {
+    return metal_low_dense_enabled() &&
+           (chain_tensor(t,GGML_TYPE_Q3_K,k,n) || chain_tensor(t,GGML_TYPE_Q4_K,k,n) ||
+            chain_tensor(t,GGML_TYPE_Q4_0,k,n));
+}
+
+static bool byte_or_low(ggml_tensor *t,int k,int n) {
+    return chain_tensor(t,GGML_TYPE_Q8_0,k,n) || low_projection(t,k,n);
+}
+
+static bool mix_projection(ggml_tensor *t,int k,int n) {
+    return byte_or_low(t,k,n) || chain_tensor(t,GGML_TYPE_BF16,k,n);
+}
+
+// Preserve the original matched HC layouts outside the preview.
+static bool mix_partner(ggml_tensor *t,ggml_tensor *down,int k,int n) {
+    return (t && (t->type==down->type || metal_low_dense_enabled())) && mix_projection(t,k,n);
 }
 
 static bool chain_projection(ggml_tensor *t,int k,int n) {
-    return chain_tensor(t,GGML_TYPE_Q8_0,k,n) || chain_tensor(t,GGML_TYPE_BF16,k,n) ||
+    return mix_projection(t,k,n) ||
            chain_tensor(t,GGML_TYPE_Q5_K,k,n) || chain_tensor(t,GGML_TYPE_Q6_K,k,n);
 }
 
@@ -26,26 +46,26 @@ static bool ple_layout(fg_ctx *c) {
 static bool chain_layer(fg_ctx *c,int il,RecurrentLayer &r) {
     auto &a=c->m->layers[il];
     if(!chain_tensor(a.hc_attn_norm,GGML_TYPE_F32,2048,4) || !chain_tensor(a.hc_ffn_norm,GGML_TYPE_F32,2048,4) ||
-       !chain_tensor(a.hc_attn_down,GGML_TYPE_Q8_0,8192,256) || !(chain_tensor(a.hc_ffn_down,GGML_TYPE_Q8_0,8192,256) || chain_tensor(a.hc_ffn_down,GGML_TYPE_BF16,8192,256)) ||
-       !chain_tensor(a.hc_attn_up,GGML_TYPE_Q8_0,256,8192) || !chain_tensor(a.hc_ffn_up,a.hc_ffn_down->type,256,8192) ||
-       !chain_tensor(a.hc_attn_inject,GGML_TYPE_Q8_0,8192,4) || !chain_tensor(a.hc_ffn_inject,a.hc_ffn_down->type,8192,4) ||
+       !byte_or_low(a.hc_attn_down,8192,256) || !mix_projection(a.hc_ffn_down,8192,256) ||
+       !byte_or_low(a.hc_attn_up,256,8192) || !mix_partner(a.hc_ffn_up,a.hc_ffn_down,256,8192) ||
+       !byte_or_low(a.hc_attn_inject,8192,4) || !mix_partner(a.hc_ffn_inject,a.hc_ffn_down,8192,4) ||
        !chain_tensor(a.ffn_gate_inp,GGML_TYPE_F32,2048,256) ||
-       !chain_tensor(a.ffn_gate_inp_shexp,GGML_TYPE_F32,2048) || !chain_tensor(a.ffn_gate_shexp,GGML_TYPE_Q8_0,2048,512) ||
-       !chain_tensor(a.ffn_up_shexp,GGML_TYPE_Q8_0,2048,512) || !chain_tensor(a.ffn_down_shexp,GGML_TYPE_Q8_0,512,2048) ||
+       !chain_tensor(a.ffn_gate_inp_shexp,GGML_TYPE_F32,2048) || !byte_or_low(a.ffn_gate_shexp,2048,512) ||
+       !byte_or_low(a.ffn_up_shexp,2048,512) || !byte_or_low(a.ffn_down_shexp,512,2048) ||
        !chain_projection(is_recr(il) ? a.ssm_out : a.wo,4096,2048)) return false;
-    auto projection=[&](ggml_tensor *t,int n) {
-        return chain_tensor(t,GGML_TYPE_Q8_0,2048,n) || chain_tensor(t,GGML_TYPE_BF16,2048,n);
+    auto index_projection=[](ggml_tensor *t,int n) {
+        return chain_tensor(t,GGML_TYPE_BF16,2048,n) || low_projection(t,2048,n);
     };
     if (is_recr(il)) {
         if (!chain_projection(a.wqkv,2048,8192) || !chain_projection(a.wqkv_gate,2048,4096) ||
        !chain_tensor(a.ssm_conv1d,GGML_TYPE_F32,4,8192) || !chain_tensor(a.ssm_dt,GGML_TYPE_F32,32) ||
-       !chain_tensor(a.ssm_a,GGML_TYPE_F32,32) || !(projection(a.ssm_beta,32) || chain_tensor(a.ssm_beta,GGML_TYPE_F32,2048,32)) ||
+       !chain_tensor(a.ssm_a,GGML_TYPE_F32,32) || !(mix_projection(a.ssm_beta,2048,32) || chain_tensor(a.ssm_beta,GGML_TYPE_F32,2048,32)) ||
        !chain_tensor(a.ssm_alpha,a.ssm_beta->type,2048,32) || !chain_tensor(a.ssm_norm,GGML_TYPE_F32,128) ||
             !chain_tensor(c->r_l[il],GGML_TYPE_F32,24576) || !chain_tensor(c->s_l[il],GGML_TYPE_F32,524288)) return false;
-    } else if(!chain_projection(a.wq,2048,8192) || !projection(a.wk,512) ||
-              !projection(a.wv,512) || !chain_tensor(a.attn_q_norm,GGML_TYPE_F32,256) ||
-              !chain_tensor(a.attn_k_norm,GGML_TYPE_F32,256) || !chain_tensor(a.index_k_proj,GGML_TYPE_BF16,2048,128) ||
-              !chain_tensor(a.index_q_proj,GGML_TYPE_BF16,2048,512) || !chain_tensor(a.index_q_norm,GGML_TYPE_F32,128) ||
+    } else if(!chain_projection(a.wq,2048,8192) || !mix_projection(a.wk,2048,512) ||
+              !mix_projection(a.wv,2048,512) || !chain_tensor(a.attn_q_norm,GGML_TYPE_F32,256) ||
+              !chain_tensor(a.attn_k_norm,GGML_TYPE_F32,256) || !index_projection(a.index_k_proj,128) ||
+              !index_projection(a.index_q_proj,512) || !chain_tensor(a.index_q_norm,GGML_TYPE_F32,128) ||
               !chain_tensor(a.index_k_norm,GGML_TYPE_F32,128) || !chain_tensor(c->pk_l[il],GGML_TYPE_F16,128,c->n_ctx/4+1) ||
               !chain_tensor(c->ik_tail[il],GGML_TYPE_F16,128,32) ||
               c->kv_paged || !c->k_l[il] || !c->v_l[il] ||
@@ -152,9 +172,12 @@ extern "C" bool fg_model_prepare_metal_ple(fg_model *m,uint64_t available) {
 static bool step_embedding_layout(ggml_tensor *t,int width) {
     if(!t || !t->data || t->ne[0]!=width || !ggml_is_contiguous(t)) return false;
     switch(t->type) {
+        case GGML_TYPE_Q3_K: case GGML_TYPE_Q4_K:
+            if(!metal_low_dense_enabled()) return false;
+            [[fallthrough]];
         case GGML_TYPE_IQ4_NL: case GGML_TYPE_BF16: case GGML_TYPE_F16:
         case GGML_TYPE_Q4_0: case GGML_TYPE_Q8_0:
-            return !fg_is_repacked(t) && ggml_get_type_traits(t->type)->to_float;
+            return width%ggml_blck_size(t->type)==0 && !fg_is_repacked(t) && ggml_get_type_traits(t->type)->to_float;
         default: return false;
     }
 }
@@ -162,10 +185,10 @@ static bool step_embedding_layout(ggml_tensor *t,int width) {
 static bool step_layout(fg_ctx *c) {
     auto &m=*c->m;
     if(!chain_tensor(m.hc_head_norm,GGML_TYPE_F32,2048,4) ||
-       !(chain_tensor(m.hc_head_down,GGML_TYPE_Q8_0,8192,256) || chain_tensor(m.hc_head_down,GGML_TYPE_BF16,8192,256)) ||
-       !chain_tensor(m.hc_head_up,m.hc_head_down->type,256,8192) ||
+       !mix_projection(m.hc_head_down,8192,256) ||
+       !mix_partner(m.hc_head_up,m.hc_head_down,256,8192) ||
        !(chain_tensor(m.output,GGML_TYPE_Q6_K,2048,N_VOCAB) || chain_tensor(m.output,GGML_TYPE_Q5_K,2048,N_VOCAB) ||
-         chain_tensor(m.output,GGML_TYPE_Q8_0,2048,N_VOCAB)) ||
+         byte_or_low(m.output,2048,N_VOCAB)) ||
        !ple_layout(c)) return false;
     return step_embedding_layout(m.tok_embd,2048) && step_embedding_layout(m.per_layer_tok_embd,128);
 }

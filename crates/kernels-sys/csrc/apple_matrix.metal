@@ -9,6 +9,50 @@ using PanelMatrix = simdgroup_half8x8;
 #endif
 
 #ifdef QWEN_GROUPED
+// Dense Q3_K and Q4_0 stay in GGUF order. Neither 110 nor 18 is a
+// multiple of four, so load two aligned byte pairs per vector.
+inline uchar4 dense_bytes(device const uchar *p) {
+    auto v=(device const uchar2 *)p;
+    return uchar4(v[0],v[1]);
+}
+inline float4 dense_weights(device const uchar *w,uint q,uint n,uint k,uint stride) {
+    if(q==40) {
+        w+=((n*stride+k)/32)*18;
+        uchar4 codes=(dense_bytes(w+2+k%16)>>(k%32/16*4))&15;
+        return float(*(device const half *)w)*(float4(codes)-8.f);
+    }
+    if(q==3) {
+        w+=((n*stride+k)/256)*110;
+        uint g=k%256/16;
+        uint lo=(w[96+g%8]>>(g/8*4))&15;
+        uint hi=(w[104+g%4]>>(g/4*2))&3;
+        float d=float(*(device const half *)(w+108))*(int(lo+16*hi)-32);
+        uchar4 codes=(dense_bytes(w+32+k%256/128*32+k%32)>>(k%128/32*2))&3;
+        uchar4 high=(dense_bytes(w+k%32)>>(k%256/32))&1;
+        return d*(float4(codes)+float4(high)*4.f-4.f);
+    }
+    // Only the four-row HC injection cannot be interleaved by eight.
+    if(q==34) {
+        w+=((n*stride+k)/256)*144;
+        uint g=k%256/32;
+        auto s=w+4+g%4;
+        uint sc=g<4 ? s[0]&63 : (s[8]&15)|((s[0]>>6)<<4);
+        uint bias=g<4 ? s[4]&63 : (s[8]>>4)|((s[4]>>6)<<4);
+        uchar4 codes=(dense_bytes(w+16+g/2*32+k%32)>>(g%2*4))&15;
+        auto dm=(device const half *)w;
+        return (float(dm[0])*sc)*float4(codes)-float(dm[1])*bias;
+    }
+    // Packed Q4_K. Keep the dequantized vector in float for step dots.
+    w+=(n/8*(stride/256)+k/256)*1152;
+    uint r=n%8,g=k%256/32;
+    auto s=w+32+g*12+r%4;
+    uint sc=r<4 ? s[0]&63 : (s[8]&15)|((s[0]>>6)<<4);
+    uint bias=r<4 ? s[4]&63 : (s[8]>>4)|((s[4]>>6)<<4);
+    auto dm=(device const half *)w;
+    uchar4 codes=*(device const uchar4 *)(w+128+g/2*256+k%32/8*64+r*8+k%8);
+    return (float(dm[r])*sc)*float4((codes>>(g%2*4))&15)-float(dm[8+r])*bias;
+}
+
 // Q2_K and Q2_0 retain GGML row order. Q3_K uses the very same 8x8
 // interleave as the CPU arena (make_block_q3_Kx8), never raw GGUF.
 inline float4 low_bit_weights(device const uchar *w,uint q,uint n,uint k,uint stride) {
@@ -46,6 +90,8 @@ inline float4 low_bit_weights(device const uchar *w,uint q,uint n,uint k,uint st
 inline Panel4 unpack4(device const uchar *w, uint q, uint n, uint k, uint stride) {
     uint r = n % 8, j = k % 256 / 8;
 #ifdef QWEN_GROUPED
+    // Internal panel selector 33 distinguishes raw dense from packed expert Q3_K.
+    if (q==33 || q==40) return Panel4(dense_weights(w,q==33 ? 3 : 40,n,k,stride));
     if (q==2 || q==3 || q==42) return Panel4(low_bit_weights(w,q,n,k,stride));
     if (q == 17) {
         ushort4 bits=*(device const ushort4 *)(w+(n*stride+k)*2);
@@ -195,6 +241,8 @@ PANEL(6)
 PANEL(8)
 PANEL(16)
 #ifdef QWEN_GROUPED
+template [[host_name("panel3")]] kernel void resident_matrix<33>(device const uchar *, device const float *, device float *, constant uint4 &, uint2, uint);
+PANEL(40)
 PANEL(5)
 PANEL(17)
 #endif
