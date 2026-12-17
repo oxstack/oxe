@@ -2625,6 +2625,162 @@ impl OxeBatchSlot {
     }
 }
 
+impl OxeEngine {
+    // Select only the verified path. Receipt requests need one scalar per
+    // lane, so project before copying any vocabulary rows.
+    fn project_spec<T>(
+        &mut self,
+        token: u32,
+        project: impl Fn(&[f32], u32) -> T,
+    ) -> Result<Option<(Vec<u32>, Vec<T>)>> {
+        if self.mtp.is_none()
+            && self.dspark.is_none()
+            && self.dflash2.is_none()
+            && self.nanbeige_spec.is_none()
+        {
+            return Ok(None);
+        }
+        if token as usize >= self.n_vocab {
+            return Err(EngineError(format!("token {token} out of vocab")));
+        }
+        if self.eng.pos() + 1 > self.eng.n_ctx {
+            return Err(EngineError("context full".into()));
+        }
+        let mut out = Vec::new();
+        if self.try_ws_sam_step(token, &mut out, None) {
+            let rows: Vec<T> = (0..out.len())
+                .map(|i| project(self.eng.logits_lane(i), out[i]))
+                .collect();
+            out.pop(); // the bonus token is not in the state yet
+            return Ok(Some((out, rows)));
+        }
+        self.ws_last_step = None;
+        let rows: Vec<T> = if let Some(d) = &mut self.dspark {
+            let pending = d
+                .model
+                .kv_len()
+                .saturating_sub(d.model.materialized_kv_len());
+            if pending > 8 {
+                let team = team_for(&self.prefill_pool, &self.pool, pending);
+                d.flush_pending(team);
+            }
+            let ws_branches = if d.sam_enabled {
+                self.sam_scope
+                    .as_ref()
+                    .map(|scope| {
+                        let mut tail_buf = [0u32; crate::workspace_sam::SAM_QUERY_WINDOW];
+                        let tlen = build_workspace_sam_tail(d.sam.tokens(), token, &mut tail_buf);
+                        scope.query_tree_branches(
+                            &tail_buf[..tlen],
+                            4,
+                            2,
+                            self.eng.verify_lanes().saturating_sub(1),
+                        )
+                    })
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let hint_refs: Vec<(usize, &[u32])> = ws_branches
+                .iter()
+                .map(|(ml, v)| (*ml, v.as_slice()))
+                .collect();
+            d.episodic.clear_rejected_edges();
+            d.step_with_hints_and_verify_pool(
+                &self.eng,
+                &self.pool,
+                verify_pool(&self.prefill_pool),
+                token,
+                &hint_refs,
+                &mut out,
+            );
+            if d.horizon {
+                if let Some(scope) = &self.sam_scope {
+                    scope.reject_edges(d.episodic.rejected_edges());
+                }
+            }
+            let path = d.last_path();
+            debug_assert_eq!(path.len(), out.len());
+            path.iter()
+                .zip(&out)
+                .map(|(&ln, &id)| project(self.eng.logits_lane(ln), id))
+                .collect()
+        } else if let Some(d) = &mut self.dflash2 {
+            let pending = d
+                .model
+                .kv_len()
+                .saturating_sub(d.model.materialized_kv_len());
+            if pending > 8 {
+                let team = team_for(&self.prefill_pool, &self.pool, pending);
+                d.flush_pending(team);
+            }
+            let ws_branches = if d.sam_enabled {
+                self.sam_scope
+                    .as_ref()
+                    .map(|scope| {
+                        let mut tail_buf = [0u32; crate::workspace_sam::SAM_QUERY_WINDOW];
+                        let tlen = build_workspace_sam_tail(d.sam.tokens(), token, &mut tail_buf);
+                        scope.query_tree_branches(
+                            &tail_buf[..tlen],
+                            4,
+                            2,
+                            self.eng.verify_lanes().saturating_sub(1),
+                        )
+                    })
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let hint_refs: Vec<(usize, &[u32])> = ws_branches
+                .iter()
+                .map(|(ml, v)| (*ml, v.as_slice()))
+                .collect();
+            d.episodic.clear_rejected_edges();
+            d.step_with_hints_and_verify_pool(
+                &self.eng,
+                &self.pool,
+                verify_pool(&self.prefill_pool),
+                token,
+                &hint_refs,
+                &mut out,
+            );
+            if d.horizon {
+                if let Some(scope) = &self.sam_scope {
+                    scope.reject_edges(d.episodic.rejected_edges());
+                }
+            }
+            let path = d.last_path();
+            debug_assert_eq!(path.len(), out.len());
+            path.iter()
+                .zip(&out)
+                .map(|(&ln, &id)| project(self.eng.logits_lane(ln), id))
+                .collect()
+        } else if let Some(d) = &mut self.nanbeige_spec {
+            d.step_with_verify_pool(
+                &self.eng,
+                &self.pool,
+                verify_pool(&self.prefill_pool),
+                token,
+                &mut out,
+            );
+            (0..out.len())
+                .map(|i| project(self.eng.logits_lane(i), out[i]))
+                .collect()
+        } else if let Some(d) = &mut self.mtp {
+            d.step(&self.eng, &self.pool, token, &mut out);
+            (0..out.len())
+                .map(|i| project(self.eng.logits_lane(i), out[i]))
+                .collect()
+        } else {
+            unreachable!()
+        };
+        out.pop(); // the bonus token is not in the state yet
+        self.observe_sam_scope(&[token]);
+        self.observe_sam_scope(&out);
+        Ok(Some((out, rows)))
+    }
+}
+
 impl Engine for OxeEngine {
     type Snapshot = OxeSnapshot;
 
@@ -3438,149 +3594,24 @@ impl Engine for OxeEngine {
     }
 
     fn decode_spec(&mut self, token: u32) -> Result<Option<(Vec<u32>, Vec<Vec<f32>>)>> {
-        if self.mtp.is_none()
-            && self.dspark.is_none()
-            && self.dflash2.is_none()
-            && self.nanbeige_spec.is_none()
-        {
-            return Ok(None);
+        self.project_spec(token, |row, _| row.to_vec())
+    }
+    fn decode_spec_top1(
+        &mut self,
+        token: u32,
+    ) -> Result<Option<(Vec<u32>, Vec<crate::engine::Top1>)>> {
+        self.project_spec(token, |row, token| crate::engine::Top1 {
+            token,
+            score: row[token as usize],
+        })
+    }
+    fn decode_top1(&mut self, token: u32) -> Result<crate::engine::Top1> {
+        let next = self.decode_argmax(token)?;
+        let (token, score) = self.eng.gather_argmax_val(0);
+        if token != next {
+            return Err(EngineError("target winner and logit disagree".into()));
         }
-        if token as usize >= self.n_vocab {
-            return Err(EngineError(format!("token {token} out of vocab")));
-        }
-        if self.eng.pos() + 1 > self.eng.n_ctx {
-            return Err(EngineError("context full".into()));
-        }
-        let mut out = Vec::new();
-        if self.try_ws_sam_step(token, &mut out, None) {
-            let rows: Vec<Vec<f32>> = (0..out.len())
-                .map(|i| self.eng.logits_lane(i).to_vec())
-                .collect();
-            out.pop(); // the bonus token is not in the state yet
-            return Ok(Some((out, rows)));
-        }
-        self.ws_last_step = None;
-        let rows: Vec<Vec<f32>> = if let Some(d) = &mut self.dspark {
-            let pending = d
-                .model
-                .kv_len()
-                .saturating_sub(d.model.materialized_kv_len());
-            if pending > 8 {
-                let team = team_for(&self.prefill_pool, &self.pool, pending);
-                d.flush_pending(team);
-            }
-            let ws_branches = if d.sam_enabled {
-                self.sam_scope
-                    .as_ref()
-                    .map(|scope| {
-                        let mut tail_buf = [0u32; crate::workspace_sam::SAM_QUERY_WINDOW];
-                        let tlen = build_workspace_sam_tail(d.sam.tokens(), token, &mut tail_buf);
-                        scope.query_tree_branches(
-                            &tail_buf[..tlen],
-                            4,
-                            2,
-                            self.eng.verify_lanes().saturating_sub(1),
-                        )
-                    })
-                    .unwrap_or_default()
-            } else {
-                Vec::new()
-            };
-            let hint_refs: Vec<(usize, &[u32])> = ws_branches
-                .iter()
-                .map(|(ml, v)| (*ml, v.as_slice()))
-                .collect();
-            d.episodic.clear_rejected_edges();
-            d.step_with_hints_and_verify_pool(
-                &self.eng,
-                &self.pool,
-                verify_pool(&self.prefill_pool),
-                token,
-                &hint_refs,
-                &mut out,
-            );
-            if d.horizon {
-                if let Some(scope) = &self.sam_scope {
-                    scope.reject_edges(d.episodic.rejected_edges());
-                }
-            }
-            let path = d.last_path();
-            debug_assert_eq!(path.len(), out.len());
-            path.iter()
-                .map(|&ln| self.eng.logits_lane(ln).to_vec())
-                .collect()
-        } else if let Some(d) = &mut self.dflash2 {
-            let pending = d
-                .model
-                .kv_len()
-                .saturating_sub(d.model.materialized_kv_len());
-            if pending > 8 {
-                let team = team_for(&self.prefill_pool, &self.pool, pending);
-                d.flush_pending(team);
-            }
-            let ws_branches = if d.sam_enabled {
-                self.sam_scope
-                    .as_ref()
-                    .map(|scope| {
-                        let mut tail_buf = [0u32; crate::workspace_sam::SAM_QUERY_WINDOW];
-                        let tlen = build_workspace_sam_tail(d.sam.tokens(), token, &mut tail_buf);
-                        scope.query_tree_branches(
-                            &tail_buf[..tlen],
-                            4,
-                            2,
-                            self.eng.verify_lanes().saturating_sub(1),
-                        )
-                    })
-                    .unwrap_or_default()
-            } else {
-                Vec::new()
-            };
-            let hint_refs: Vec<(usize, &[u32])> = ws_branches
-                .iter()
-                .map(|(ml, v)| (*ml, v.as_slice()))
-                .collect();
-            d.episodic.clear_rejected_edges();
-            d.step_with_hints_and_verify_pool(
-                &self.eng,
-                &self.pool,
-                verify_pool(&self.prefill_pool),
-                token,
-                &hint_refs,
-                &mut out,
-            );
-            if d.horizon {
-                if let Some(scope) = &self.sam_scope {
-                    scope.reject_edges(d.episodic.rejected_edges());
-                }
-            }
-            let path = d.last_path();
-            debug_assert_eq!(path.len(), out.len());
-            path.iter()
-                .map(|&ln| self.eng.logits_lane(ln).to_vec())
-                .collect()
-        } else if let Some(d) = &mut self.nanbeige_spec {
-            d.step_with_verify_pool(
-                &self.eng,
-                &self.pool,
-                verify_pool(&self.prefill_pool),
-                token,
-                &mut out,
-            );
-            (0..out.len())
-                .map(|i| self.eng.logits_lane(i).to_vec())
-                .collect()
-        } else if let Some(d) = &mut self.mtp {
-            d.step(&self.eng, &self.pool, token, &mut out);
-            (0..out.len())
-                .map(|i| self.eng.logits_lane(i).to_vec())
-                .collect()
-        } else {
-            unreachable!()
-        };
-        out.pop(); // the bonus token is not in the state yet
-        self.observe_sam_scope(&[token]);
-        self.observe_sam_scope(&out);
-        Ok(Some((out, rows)))
+        Ok(crate::engine::Top1 { token, score })
     }
     fn decode_argmax(&mut self, token: u32) -> Result<u32> {
         if token as usize >= self.n_vocab {

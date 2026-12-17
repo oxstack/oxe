@@ -21,6 +21,23 @@ impl std::error::Error for EngineError {}
 
 pub type Result<T> = std::result::Result<T, EngineError>;
 
+/// A strict greedy winner and its raw target logit before any sampling transforms.
+#[derive(Clone, Copy, Debug)]
+pub struct Top1 {
+    pub token: u32,
+    pub score: f32,
+}
+
+impl Top1 {
+    pub fn from_row(row: &[f32]) -> Self {
+        let token = crate::sampling::argmax(row);
+        Self {
+            token,
+            score: row[token as usize],
+        }
+    }
+}
+
 /// Target-verified linear path. Winners include the uncommitted bonus.
 /// Full rows in commit order are only retained for the logit audit.
 pub struct VerifiedBlock {
@@ -331,6 +348,17 @@ pub trait Engine: Send + 'static {
     fn decode_spec(&mut self, _token: u32) -> Result<Option<(Vec<u32>, Vec<Vec<f32>>)>> {
         Ok(None)
     }
+    /// Score-bearing counterparts to the argmax hooks for exactness receipts.
+    fn decode_top1(&mut self, token: u32) -> Result<Top1> {
+        self.decode(token).map(Top1::from_row)
+    }
+
+    fn decode_spec_top1(&mut self, token: u32) -> Result<Option<(Vec<u32>, Vec<Top1>)>> {
+        Ok(self
+            .decode_spec(token)?
+            .map(|(extra, rows)| (extra, rows.iter().map(|r| Top1::from_row(r)).collect())))
+    }
+
     /// Walk a verified tree with the request sampler. Each reached row supplies its
     /// original lane, logits and deterministic proposal. Return chosen tokens (including
     /// the bonus) and corresponding rows in path order. Only the anchor and outputs

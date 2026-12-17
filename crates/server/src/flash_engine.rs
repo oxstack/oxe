@@ -684,6 +684,19 @@ impl Engine for FlashEngine {
             .burst(token, None)?
             .map(|(out, rows)| (out, rows.logits.clone())))
     }
+    fn decode_spec_top1(
+        &mut self,
+        token: u32,
+    ) -> Result<Option<(Vec<u32>, Vec<crate::engine::Top1>)>> {
+        Ok(self.burst(token, None)?.map(|(out, rows)| {
+            let winners = rows
+                .logits
+                .iter()
+                .map(|r| crate::engine::Top1::from_row(r))
+                .collect();
+            (out, winners)
+        }))
+    }
     fn decode_spec_argmax(&mut self, token: u32) -> Result<Option<(Vec<u32>, Vec<u32>)>> {
         Ok(self.burst(token, None)?.map(|(out, rows)| {
             let mut winners = out.clone();

@@ -297,7 +297,7 @@ pub(crate) fn run_sliced<E: Engine>(
     // queue time: until the generation first holds the worker (the later suspensions are fair_wait_ms)
     gp.queue_ms = crate::generate::ms_since(queued);
     let mut running = Running::set(st, &flag)?;
-    if gp.ephemeral || gp.n_predict == 0 || w.cache.park_budget == 0 {
+    if gp.ephemeral || gp.verify || gp.n_predict == 0 || w.cache.park_budget == 0 {
         return w.generate(&st.tok, prompt, gp, on_partial);
     }
     let mut run = w.generate_start(prompt, gp)?;
