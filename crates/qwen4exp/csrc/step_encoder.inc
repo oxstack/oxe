@@ -56,7 +56,7 @@ struct Records {
 };
 struct LayerBuffers {
     Records bank[2];
-    Buffer state, arena;
+    Buffer state, arena, pools;
     Arg cache[3];
     bool owned[3]={};
     RecurrentLayer layer{};
@@ -88,6 +88,34 @@ struct MetalStep {
 };
 void fg_step_free(MetalStep *s) { delete s; }
 void fg_step_accept(MetalStep *s,unsigned n) { s->accepted=n; s->live=true; }
+
+// Parents precede children, so forward compaction never destroys a
+// later source. Keep the prefix and the pre-verify GDN state untouched.
+void fg_step_compact(MetalStep *s,const int32_t *path,unsigned n) {
+    auto compact=[&](Buffer buf,size_t start,size_t stride) {
+        auto base=static_cast<char *>(buf.contents)+start;
+        for(unsigned r=1;r<n;++r)
+            if(unsigned(path[r])!=r) memcpy(base+r*stride,base+path[r]*stride,stride);
+    };
+    compact(s->ple[s->bank],9*8192*4,8192*4);
+    for(auto &l:s->layers) {
+        auto &b=l.bank[s->bank];
+        if(!l.layer.query) {
+            compact(b.conv,3*8192*4,8192*4);
+            compact(b.key,0,2048*4);
+            compact(b.delta,0,4096*4);
+            compact(b.gate,0,64*4);
+            continue;
+        }
+        compact(b.conv,32*256,256);
+        for(unsigned j=0;j<2;++j)
+            compact(l.cache[j].b,l.cache[j].offset+s->pos*544,544);
+        auto pk=static_cast<char *>(l.cache[2].b.contents)+l.cache[2].offset;
+        auto pools=static_cast<char *>(l.pools.contents);
+        for(unsigned r=0;r<n;++r)
+            if((s->pos+r)%4==3) memcpy(pk+(s->pos+r)/4*256,pools+path[r]*256,256);
+    }
+}
 
 // Checkpoint/backend boundary. The GPU base stays intact so rewind after
 // serialization can publish a shorter prefix from the very same records.
@@ -168,6 +196,18 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
         auto tiles=tmp(200*27),counts=tmp(256),picks=tmp(25*24),emb=tmp(25*2048);
         auto logits=tmp(25*248320),ids=tmp(25),tokens=tmp(25),watch=tmp(25);
         auto scores=tmp(25*16384),grid=tmp(6);
+        // One depth and up to 25 root-to-node indices per row. Parent
+        // bounds and topological order were checked in fg_decode_impl.
+        auto paths=tmp(MaxRows*(MaxRows+1));
+        if(!ok) return false;
+        auto path=static_cast<unsigned *>(paths.contents);
+        for(unsigned t=0;t<rows;++t) {
+            auto dst=path+26*t;
+            int parent=in.parents ? in.parents[t] : int(t)-1;
+            dst[0]=parent<0 ? 0 : path[26*parent]+1;
+            if(parent>=0) memcpy(dst+1,path+26*parent+1,dst[0]*4);
+            dst[1+dst[0]]=t;
+        }
         auto current=alloc(s.ple[next],34*8192);
         s.pleHist=ple.hist;
         if(!ok) return false;
@@ -240,6 +280,7 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             unsigned tile=t->type==GGML_TYPE_BF16 ? group : std::min(group,4u);
             bool small=t->type==GGML_TYPE_Q8_0 && dims[1]<=512;
             auto name=small ? "step_small_"+std::to_string(tile) : std::string("step_mm")+fmt+"_"+std::to_string(tile);
+            if(!small && t->type==GGML_TYPE_Q8_0 && rows>4) name="step_q8_wide";
             start(name.c_str(),{weight(t),x,y},independent);
             // Match the output channels per SIMD group in step_mm.
             unsigned channels=small ? 1 : t->type==GGML_TYPE_Q8_0 ? (tile<=4 ? 4 : 2)
@@ -281,7 +322,7 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
                 start("hc_norm",{res,weight(ple.qn),wide}); send(rows*4);
                 start("ple_mix",{norm,wide,out,proj}); send(rows*4);
                 start("hc_norm",{proj,weight(ple.cn),Arg(current,9*8192*4)}); send(rows*4);
-                start("step_ple",{current,weight(ple.conv),proj,res}); flat(rows*8192);
+                start("step_ple",{current,weight(ple.conv),proj,res,paths}); flat(rows*8192);
             }
             stage(Hyper);
             mix(a.norm[0],a.down[0],a.up[0],a.inject[0],false);
@@ -301,16 +342,14 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
                 stage(Dense);
                 dense(a.qkv,mixed,Arg(b.conv,3*8192*4));
                 stage(Gdn);
-                unsigned fresh=1;
-                start("recurrent_conv",{b.conv,weight(a.conv),b.conv,q,b.key,v});
-                bytes(6,&fresh,4);
+                start("recurrent_conv",{b.conv,weight(a.conv),b.conv,q,b.key,v,paths});
                 // The first threadgroup sees three preceding columns.
                 send(64,rows);
                 start("recurrent_gates",{weight(a.beta),weight(a.alpha),mixed,weight(a.dt),weight(a.a),b.gate});
                 send(32,rows);
                 auto &prior=s.live ? old : b;
-                start("step_gdn",{q,b.key,v,b.gate,l.state,norm,b.delta,prior.key,prior.delta,prior.gate});
-                bytes(10,span,8); send(64,32);
+                start("step_gdn",{q,b.key,v,b.gate,l.state,norm,b.delta,prior.key,prior.delta,prior.gate,paths});
+                bytes(11,span,8); send(64,32);
                 stage(Dense);
                 dense(a.z,mixed,wide);
                 stage(Gdn);
@@ -343,15 +382,21 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
                 auto rope=[&](Buffer x,ggml_tensor *gamma,Buffer dst,unsigned d,unsigned heads,
                               unsigned stride,unsigned step,unsigned pos,unsigned n) {
                     unsigned shape[]={d,heads,stride,step};
-                    start("qsa_rope",{x,weight(gamma),dst});
-                    bytes(3,shape,16); bytes(4,&pos,4); send(heads,n);
+                    start("qsa_rope",{x,weight(gamma),dst,paths});
+                    bytes(4,shape,16); bytes(5,&pos,4); send(heads,n);
                 };
                 stage(Qsa);
                 dense(a.ik,mixed,low);
                 start("step_tail",{s.live ? old.conv : tail,tail,low}); bytes(3,span,8);
                 flat((32+rows)*128);
                 unsigned off=base%4,pools=(off+rows)/4;
-                if(pools) {
+                if(in.parents) {
+                    // Each node can end a distinct pool even at equal depth.
+                    alloc(l.pools,25*64);
+                    start("step_tree_pool",{tail,up,paths}); flat(rows*128);
+                    rope(up,a.ik_norm,low,128,1,128,0,base,rows);
+                    start("qsa_pool_store",{low,l.pools}); flat(rows*128);
+                } else if(pools) {
                     start("step_pool",{tail,up}); bytes(2,&off,4); flat(pools*128);
                     rope(up,a.ik_norm,low,128,1,128,4,base-off,pools);
                     start("qsa_pool_store",{low,Arg(pk.b,pk.offset+base/4*256)}); flat(pools*128);
@@ -360,14 +405,16 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
                     dense(a.iq,mixed,low);
                     rope(low,a.iq_norm,up,128,4,128,1,base,rows);
                 }
-                start("step_indices",{up,pk,proj,scores}); bytes(4,&base,4); send(rows,1,256);
+                unsigned indexing[]={base,unsigned(in.parents!=nullptr)};
+                start("step_indices",{up,pk,proj,scores,paths,in.parents ? Arg(l.pools) : pk});
+                bytes(6,indexing,8); send(rows,1,256);
                 stage(Dense);
                 dense(a.key,mixed,low);
                 dense(a.value,mixed,up,true);
                 dense(a.query,mixed,wide,true);
                 stage(Qsa);
-                start("step_qkv",{wide,low,up,weight(a.q_norm),weight(a.k_norm),v,kc,vc});
-                bytes(8,&base,4); send(20,rows);
+                start("step_qkv",{wide,low,up,weight(a.q_norm),weight(a.k_norm),v,kc,vc,paths});
+                bytes(9,&base,4); send(20,rows);
                 unsigned shape[]={2052,16,8,0};
                 start("qsa",{v,kc,vc,proj,norm}); bytes(5,shape,16); send(2,rows);
                 start("qsa_gate",{norm,wide}); flat(rows*4096);
@@ -377,7 +424,7 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             stage(Hyper);
             mix(a.norm[1],a.down[1],a.up[1],a.inject[1],true);
             stage(Router);
-            unsigned routes=rows*8;
+            unsigned routes=rows*8, expertThreads=rows>=8 ? 128 : 32;
             start("step_reset",{counts}); flat(256);
             start("expert_scores",{mixed,weight(a.router),low},true); send(32,rows);
             start("expert_choose",{low,picks,counts}); send(rows);
@@ -389,7 +436,7 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             start(e.gate==140*4096 ? "step_expert23" : "step_expert4",{l.arena,mixed,norm,tiles});
             bytes(4,&e.gate,4);
             if(ok) [enc dispatchThreadgroupsWithIndirectBuffer:grid indirectBufferOffset:0
-                       threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+                       threadsPerThreadgroup:MTLSizeMake(expertThreads,1,1)];
             // Routed gate/up writes norm, while shared gate/up writes up.
             // Both branches read mixed. Join before consuming either result.
             stage(Shared);
@@ -404,7 +451,7 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
                 start("step_expert5",{l.arena,norm,proj,tiles},true);
                 bytes(4,&e.gate,4);
                 if(ok) [enc dispatchThreadgroupsWithIndirectBuffer:grid indirectBufferOffset:12
-                           threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+                           threadsPerThreadgroup:MTLSizeMake(expertThreads,1,1)];
             }
             if(rows==1) {
                 stage(Down);

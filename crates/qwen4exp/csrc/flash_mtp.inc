@@ -669,6 +669,18 @@ int fg_commit_tree(fg_ctx * c, const int32_t * path, int m) {
     for (int r = 1; r < m; ++r) {
         if (path[r] <= path[r - 1] || path[r] >= max_active) return -2;
     }
+#ifdef __APPLE__
+    if(c->stepVerify && p.tree_mode) {
+        for(int r=1;r<m;++r)
+            if(c->tree.parent[path[r]]!=path[r-1]) return -2;
+        fg_step_compact(c->step,path,m);
+        for(int r=0;r<m;++r) c->toks[p.p0+r]=c->toks[p.p0+path[r]];
+        // The journal now contains a linear path. Reuse linear rewind,
+        // including after a checkpoint exported the accepted prefix.
+        p.tree_mode=false;
+        return fg_commit(c,m);
+    }
+#endif
     if (!p.two_bank) return -3;
 #if defined(__ARM_NEON)
     bool need_replay = (path[m - 1] != p.tree_primary_leaf);

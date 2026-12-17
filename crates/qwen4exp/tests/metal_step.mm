@@ -52,6 +52,12 @@ int main() {
         auto q=buffer(25*2048),k=buffer(25*2048),v=buffer(25*4096),g=buffer(25*64);
         auto state=buffer(524288),ref=buffer(524288),initial=buffer(524288);
         auto y=buffer(25*4096),expected=buffer(25*4096),delta=buffer(25*4096);
+        auto paths=buffer(25*26);
+        auto path=static_cast<unsigned *>(paths.contents);
+        for(unsigned t=0;t<25;++t) {
+            path[26*t]=t;
+            for(unsigned i=0;i<=t;++i) path[26*t+1+i]=i;
+        }
         std::mt19937 rng(42);
         for(auto data:{q,k,v,initial,g}) {
             auto x=static_cast<float *>(data.contents);
@@ -61,15 +67,30 @@ int main() {
         for(unsigned n=1;n<=25;++n) {
             memcpy(state.contents,initial.contents,state.length);
             memcpy(ref.contents,initial.contents,ref.length);
-            run(@"step_gdn",{q,k,v,g,state,y,delta,k,delta,g},0,n);
+            run(@"step_gdn",{q,k,v,g,state,y,delta,k,delta,g,paths},0,n);
             assert(!memcmp(state.contents,initial.contents,state.length));
             run(@"gdn_prefill",{q,k,v,g,ref,expected},n);
             assert(!memcmp(y.contents,expected.contents,n*4096*4));
             unsigned keep=(n+1)/2;
             memcpy(ref.contents,initial.contents,ref.length);
             run(@"gdn_prefill",{q,k,v,g,ref,expected},keep);
-            run(@"step_gdn",{q,k,v,g,state,y,expected,k,delta,g},keep,1);
+            run(@"step_gdn",{q,k,v,g,state,y,expected,k,delta,g,paths},keep,1);
             assert(!memcmp(state.contents,ref.contents,state.length));
+        }
+        // A sibling of row 1 with identical inputs must produce the same
+        // state update, even after evaluating the other branch.
+        for(auto data:{q,k,v,g}) {
+            auto stride=data.length/25;
+            auto bytes=static_cast<char *>(data.contents);
+            memcpy(bytes+2*stride,bytes+stride,stride);
+        }
+        path[52]=1;
+        path[54]=2;
+        memcpy(state.contents,initial.contents,state.length);
+        run(@"step_gdn",{q,k,v,g,state,y,delta,k,delta,g,paths},0,3);
+        for(auto data:{y,delta}) {
+            auto bytes=static_cast<char *>(data.contents);
+            assert(!memcmp(bytes+4096*4,bytes+8192*4,4096*4));
         }
         auto pk=buffer(16384*64),mask=buffer(2052),scores=buffer(16384);
         auto keys=static_cast<__fp16 *>(pk.contents);
@@ -77,7 +98,7 @@ int main() {
         static_cast<float *>(q.contents)[0]=1.f;
         for(unsigned i=0;i<16384;++i) keys[128*i]=i%3==1 ? 2 : 1;
         for(unsigned n:{1,2048,2051,2052,6145,16387,65536}) {
-            run(@"step_indices",{q,pk,mask,scores},n-1);
+            run(@"step_indices",{q,pk,mask,scores,paths,pk},n-1);
             auto ids=static_cast<unsigned *>(mask.contents);
             unsigned pools=n/4, count=0, high=(pools+1)/3;
             unsigned ties=high>=512 ? 0 : 512-high;
@@ -91,6 +112,19 @@ int main() {
             for(unsigned j=0;j<n%4;++j) { ++count; assert(ids[count]==4*pools+j); }
             assert(ids[0]==count);
         }
+        // A new high-scoring pool straddles the prefix and a fork.
+        // Feed just the leaf's path to the selector. It must skip row 1
+        // and use row 2 for both the pool score and the final KV index.
+        auto pools=buffer(25*64);
+        static_cast<__fp16 *>(pools.contents)[2*128]=10;
+        path[0]=1;
+        path[1]=0;
+        path[2]=2;
+        run(@"step_indices",{q,pk,mask,scores,paths,pools},2050,1);
+        auto chosen=static_cast<unsigned *>(mask.contents);
+        assert(chosen[0]==2048);
+        assert(chosen[2045]==2048 && chosen[2046]==2049);
+        assert(chosen[2047]==2050 && chosen[2048]==2052);
         // Reuse the same buffers as the grid shrinks. Include expert 255
         // and routes that cross every SIMD prefix boundary.
         auto picks=buffer(200*3),counts=buffer(256),tiles=buffer(200*27);
@@ -121,7 +155,7 @@ int main() {
             [cmd commit];
             [cmd waitUntilCompleted];
             assert(cmd.status==MTLCommandBufferStatusCompleted);
-            unsigned expectedGrid[]={256,distinct,1,1024,distinct,1};
+            unsigned expectedGrid[]={64,distinct,1,256,distinct,1};
             assert(!memcmp(grid.contents,expectedGrid,sizeof(expectedGrid)));
             for(unsigned i=0;i<distinct;++i) {
                 unsigned e=256-distinct+i;
@@ -225,7 +259,9 @@ int main() {
                 for(auto b:{arena,down ? selected : q,result,tiles})
                     [enc setBuffer:b offset:0 atIndex:index++];
                 [enc setBytes:&bytes length:4 atIndex:index];
-                [enc dispatchThreadgroups:MTLSizeMake(stride/2,count,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+                unsigned groups=width>=8 ? 4 : 1;
+                [enc dispatchThreadgroups:MTLSizeMake(stride/2/groups,count,1)
+                     threadsPerThreadgroup:MTLSizeMake(32*groups,1,1)];
                 [enc endEncoding];
                 [cmd commit];
                 [cmd waitUntilCompleted];

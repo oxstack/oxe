@@ -37,6 +37,25 @@ impl Race {
         Copy { tokens, confidence }
     }
 
+    // A cold cost model sees only short MTP windows. Let confident
+    // greedy copies exercise wider Metal windows, subject to the source's
+    // existing streak, match length and context limits.
+    pub fn confident_copy(copies: &[Option<Copy>; 2]) -> Option<(usize, usize)> {
+        copies
+            .iter()
+            .enumerate()
+            .filter_map(|(source, copy)| {
+                let copy = copy.as_ref()?;
+                (copy.confidence >= 0.9 && copy.tokens.len() >= 4).then_some((source, copy))
+            })
+            .max_by(|a, b| {
+                a.1.confidence
+                    .total_cmp(&b.1.confidence)
+                    .then_with(|| a.1.tokens.len().cmp(&b.1.tokens.len()))
+            })
+            .map(|(source, copy)| (source, copy.tokens.len()))
+    }
+
     pub fn select(
         copies: &[Option<Copy>; 2],
         cost: &Qwen4SpecCost,
@@ -115,6 +134,11 @@ fn workspace_wins_shadow_and_confirmation_resets() {
             Some(r.candidate(1, 96, vec![1; 24])),
         ]
     };
+    assert_eq!(Race::confident_copy(&copies(&race)), Some((1, 4)));
+    assert_eq!(
+        Race::confident_copy(&[Some(race.candidate(0, 4, vec![1; 4])), None]),
+        None
+    );
     let cost = Qwen4SpecCost::new();
     assert!(Race::select(&copies(&race), &cost, Some((1, 1e6))).is_none());
     race.observe(&copies(&race), None, &[1, 1, 1]);

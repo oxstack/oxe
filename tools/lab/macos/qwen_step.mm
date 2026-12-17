@@ -135,6 +135,7 @@ kernel void integer8(device const uchar *w,device const Activation *x,device flo
                 unsigned tile=wide ? rows : std::min(rows,4u);
                 NSString *name=lab || matrix || integer || split ? kind : routed ? [@"step_" stringByAppendingString:kind] :
                     [NSString stringWithFormat:@"step_%@_%u",kind,tile];
+                if(!wide && rows>4 && [kind isEqual:@"mm8"]) name=@"step_q8_wide";
                 bool packed=lab && ![kind isEqual:@"lab0"] && ![kind isEqual:@"lab1"];
                 if(packed) name=[NSString stringWithFormat:@"%@_%u",[kind isEqual:@"lab6"] ? @"step_mm6" : kind,tile];
                 auto pipe=[dev newComputePipelineStateWithFunction:[lib newFunctionWithName:name] error:&err];
@@ -182,11 +183,12 @@ kernel void integer8(device const uchar *w,device const Activation *x,device flo
                             [enc setBytes:&gate length:4 atIndex:j];
                         } else if(shared) [enc setBytes:&rows length:4 atIndex:j];
                         else [enc setBytes:dims length:16 atIndex:j];
-                        MTLSize grid=routed ? MTLSizeMake(down ? 1024 : 256,8,1) : MTLSizeMake(n/channels,1,1);
+                        unsigned groups=routed && rows>=8 ? 4 : 1;
+                        MTLSize grid=routed ? MTLSizeMake((down ? 1024 : 256)/groups,8,1) : MTLSizeMake(n/channels,1,1);
                         if(!routed && !split && (!lab || packed))
                             grid=MTLSizeMake((rows+tile-1)/tile,n/channels,1);
                         if(matrix || integer) grid=MTLSizeMake(matrix ? n/64 : n,1,1);
-                        [enc dispatchThreadgroups:grid threadsPerThreadgroup:MTLSizeMake(matrix || split ? 128 : 32,1,1)];
+                        [enc dispatchThreadgroups:grid threadsPerThreadgroup:MTLSizeMake(matrix || split ? 128 : 32*groups,1,1)];
                     }
                     [enc endEncoding];
                     [cmd commit];

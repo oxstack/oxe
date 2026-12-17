@@ -170,11 +170,22 @@ kernel void gdn_wy(device const float *q, device const float *k, device const fl
 #ifdef QWEN_STEP
 // Each record contains the rounded delta actually used by the update.
 // Keep the state immediately BEFORE this window for arbitrary rejection.
+// Logical positions map to physical proposal rows only after the prefix.
+struct StepPath {
+    uint depth;
+    uint node[25];
+    uint physical(uint base,uint pos) const device {
+        return pos<base ? pos : base+node[pos-base];
+    }
+    uint tap(uint history,uint lag) const device {
+        return lag>depth ? history+depth-lag : history+node[depth-lag];
+    }
+};
 kernel void step_gdn(device const float *q, device const float *k,
                      device const float *v, device const float2 *gate,
                      device float *state, device float *out, device float *delta,
                      device const float *oldK, device const float *oldDelta,
-                     device const float2 *oldGate, constant uint2 &span,
+                     device const float2 *oldGate, device const StepPath *paths, constant uint2 &span,
                      uint2 tile [[threadgroup_position_in_grid]],
                      uint lane [[thread_index_in_simdgroup]]) {
     uint h=tile.y, row=2*tile.x+lane/16, col=lane%16;
@@ -188,6 +199,18 @@ kernel void step_gdn(device const float *q, device const float *k,
     }
     if(span.x) for(uint i=0;i<8;++i) state[i*16]=s[i];
     for(uint t=0;t<span.y;++t) {
+        // Contiguous children inherit the register state. At a fork,
+        // replay only the ancestors from the immutable verification base.
+        auto path=paths+t;
+        if(t && path->node[path->depth-1]!=t-1) {
+            simdgroup_barrier(mem_flags::mem_device);
+            for(uint i=0;i<8;++i) s[i]=state[i*16];
+            for(uint a=0;a<path->depth;++a) {
+                uint u=path->node[a], j=(u*16+h%16)*128+col;
+                float d=delta[(u*32+h)*128+row], decay=gate[u*32+h].x;
+                for(uint i=0;i<8;++i) s[i]=fma(k[j+i*16],d,s[i]*decay);
+            }
+        }
         uint j=(t*16+h%16)*128+col, r=(t*32+h)*128+row;
         float2 g=gate[t*32+h];
         float sum=0;

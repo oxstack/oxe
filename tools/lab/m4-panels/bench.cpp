@@ -81,7 +81,7 @@ static void bench(int k, int n) {
     double setup = chrono::duration<double, micro>(Clock::now() - start).count();
     for (int t = 1; t <= 25; ++t) {
         if (t == 2 || t == 3) continue;
-        for (int threads : {1, 4, 8}) {
+        for (int threads : {1, 2, 4, 8}) {
             vector<float> ref(t * n, NAN), out(t * n, NAN);
             vector<float> scratch(threads * (16 * n / threads + 256));
             auto run = [&](bool use_sme) {

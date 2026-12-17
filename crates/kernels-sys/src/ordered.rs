@@ -299,18 +299,25 @@ unsafe extern "C" fn oxe_router_run(
             std::slice::from_raw_parts_mut(y, m * 256),
         )
     };
-    // A Burst-24 verification has 25 rows. Reuse the same bounded scratch
-    // for the tail. On failure the caller recomputes the entire projection.
-    x.chunks(16 * 2048)
-        .zip(y.chunks_mut(16 * 256))
-        .all(|(x, y)| {
-            panel.with_output(
-                0,
-                256,
-                x.as_chunks::<2048>().0.iter().map(|r| r.as_slice()),
-                |lane, row| y[lane * 256..(lane + 1) * 256].copy_from_slice(row),
-            )
-        })
+    // One streaming worker owns the entire 256-row panel. Write directly
+    // into the fused graph's contiguous logits, including the Burst-24 tail.
+    // On failure the caller recomputes every row before releasing the barrier.
+    thread_local! {
+        static SCRATCH: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    SCRATCH.with_borrow_mut(|scratch| {
+        scratch.resize(16 * 2048 + 256, 0.);
+        x.chunks(16 * 2048)
+            .zip(y.chunks_mut(16 * 256))
+            .all(|(x, y)| {
+                let inputs = x.as_chunks::<2048>().0;
+                let mut lanes = [&[][..]; 16];
+                for (dst, src) in lanes.iter_mut().zip(inputs) {
+                    *dst = src;
+                }
+                panel.project(0, 256, &lanes[..inputs.len()], y, scratch)
+            })
+    })
 }
 #[cfg(test)]
 mod tests {
@@ -368,7 +375,7 @@ mod tests {
         let panel = Router::pack(&w, 2048).unwrap();
         let x = data(25 * 2048);
         let mut y = vec![f32::INFINITY; 25 * 256 + 1];
-        for m in 17..=25 {
+        for m in 1..=25 {
             // SAFETY: the panel and both buffers span every active row.
             assert!(unsafe { oxe_router_run(&panel, x.as_ptr(), y.as_mut_ptr(), m) });
             assert_eq!(y[m * 256], f32::INFINITY);
