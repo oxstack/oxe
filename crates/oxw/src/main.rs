@@ -2,8 +2,12 @@ use oxw::{compile, inspect, Result};
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.as_slice() {
-        [cmd, flag, p, input, out] if cmd == "compile-fast-dense" && flag == "--profile" => dense(input,out,p.parse()?),
-        [cmd,input,out] if cmd=="compile-fast-dense" => dense(input,out,oxw::DensePrecisionProfile::Q4K),
+        [cmd, flag, p, input, out] if cmd == "compile-fast-dense" && flag == "--profile" => {
+            dense(input, out, p.parse()?)
+        }
+        [cmd, input, out] if cmd == "compile-fast-dense" => {
+            dense(input, out, oxw::DensePrecisionProfile::Q4K)
+        }
         [cmd, path] if cmd == "inspect" => {
             println!("class\tformat\tstored_bytes\tlogical_GGUF_bytes/token\tpayload_bytes/token");
             // SAFETY: CLI requires immutable input files for the duration of the command.

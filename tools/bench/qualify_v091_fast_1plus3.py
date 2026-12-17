@@ -123,7 +123,7 @@ def run(args, sidecar=None):
                 "prose": f"Chapter {i+1}. The history of navigation begins",
                 "code": f"# Example {i}\n# Implement a Python LRU cache with tests\nclass LRUCache:",
                 "cold_edit": edit + "# Rewrite f99 to multiply instead\n",
-                "warm_edit": edit + "# Rewrite f98 to multiply instead\n",
+                "warm_edit": edit + "# Rewrite f99 to multiply instead\n# Also update f98\n",
                 "sampled": f"Story {i}. A traveler arrived at the harbor",
                 "prefill4k": ids,
             }
@@ -134,7 +134,7 @@ def run(args, sidecar=None):
                 if name == "prefill4k" and (t["prompt_n"] != 4096 or t["cache_n"]):
                     raise RuntimeError("expected cold 4K prefill")
                 if name == "warm_edit" and t["cache_n"] < 256:
-                    raise RuntimeError("warm edit missed prefix")
+                    raise RuntimeError(f"warm edit missed prefix {t}")
                 if name == "cold_edit" and t["cache_n"] > 8:
                     raise RuntimeError("unexpected cold edit cache hit")
                 result["rows"].setdefault(name, []).append(dict(t, tokens=r["tokens"]))
