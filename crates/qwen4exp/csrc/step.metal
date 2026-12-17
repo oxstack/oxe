@@ -22,7 +22,7 @@ kernel void step_mm(device const uchar *w,device const float4 *x,device float *y
     // Adjacent quantized outputs reuse each activation. Keep the lane's K
     // sequence and the half rounding of unpack4 identical at every width.
     constexpr uint N=Outputs ? Outputs : Q==8 ? (W<=4 ? 4 : 2) : Q==17 ? 1 :
-                     W<=2 ? 8 : W==4 ? (Q==6 ? 4 : 8) : W==8 ? 2 : 1;
+                     W<=2 ? 8 : W<=4 ? (Q==6 ? 4 : 8) : W==8 ? 2 : 1;
     float sums[N][W]={};
     // One 256-code K block per SIMD group iteration. Two adjacent
     // float4s per lane share scale, minimum and high-bit addressing.
@@ -53,7 +53,7 @@ kernel void step_mm(device const uchar *w,device const float4 *x,device float *y
     }
 }
 #define MM(W,Q) template [[host_name("step_mm" #Q "_" #W)]] kernel void step_mm<W,Q>(device const uchar *,device const float4 *,device float *,constant uint3 &,uint2,uint);
-#define WIDTHS(Q) MM(1,Q) MM(2,Q) MM(4,Q) MM(8,Q) MM(13,Q)
+#define WIDTHS(Q) MM(1,Q) MM(2,Q) MM(3,Q) MM(4,Q) MM(8,Q) MM(13,Q)
 WIDTHS(8)
 // Keep T4 on the branch-free pipeline.
 template [[host_name("step_q8_wide")]] kernel void step_mm<4,8,0,true>(
@@ -64,23 +64,10 @@ MM(25,6)
 // The 8192 -> 256 hyperconnection and 2048 -> 512 K/V
 // projections need more independent groups than a four-output tile gives.
 #define SMALL(W) template [[host_name("step_small_" #W)]] kernel void step_mm<W,8,1>(device const uchar *,device const float4 *,device float *,constant uint3 &,uint2,uint);
-SMALL(1) SMALL(2) SMALL(4) SMALL(8) SMALL(13)
+SMALL(1) SMALL(2) SMALL(3) SMALL(4) SMALL(8) SMALL(13)
 #undef SMALL
 #undef WIDTHS
 #undef MM
-
-// Each lane fetches a scale for one of the next 32 blocks. Each
-// eight-lane subgroup consumes one block per iteration in the original
-// dot order. Reuse these scales across eight successive K stripes.
-template<uint W>
-inline float4 step_q8(device const uchar *w,uint row,uint j,uint width,uint lane) {
-    if(W!=4) return float4(unpack4(w,8,row,j*4,width));
-    w+=row/4*(width/32)*136;
-    float scale=float(((device const half *)(w+(j/256*32+lane)*136))[row%4]);
-    scale=simd_shuffle(scale,j/8%32);
-    auto codes=*(device const char4 *)(w+j/8*136+8+j%8/2*32+row%4*8+j%2*4);
-    return float4(half4(scale*float4(codes)));
-}
 
 // Down and injection both consume the four normalized streams. Append
 // four groups for injection and apply the pointwise functions at writeback.
@@ -93,12 +80,23 @@ kernel void step_hc(device const uchar *down,device const uchar *inject,
     bool scale=p.x>=256;
     auto w=scale ? inject : down;
     float sum[W]={};
-    #pragma unroll 8
-    for(uint j=lane;j<2048;j+=32) {
-        float4 a=step_q8<W>(w,p.x%256,j,8192,lane);
+    // R4 stores four half scales and four interleaved rows per block.
+    // Load one scale per lane for 32 blocks, then broadcast within
+    // each eight-lane subgroup. Preserve the original per-lane dot order.
+    w+=(p.x%256)/4*256*136;
+    uint row=p.x%4;
+    for(uint base=0;base<256;base+=32) {
+        float d=float(((device const half *)(w+(base+lane)*136))[row]);
         #pragma unroll
-        for(uint t=0;t<W;++t)
-            sum[t]+=dot(a,x[min(first+t,rows-1)*2048+j]);
+        for(uint k=0;k<32;k+=4) {
+            uint block=base+k+lane/8;
+            float scale=simd_shuffle(d,k+lane/8);
+            auto codes=*(device const char4 *)(w+block*136+8+lane%8/2*32+row*8+lane%2*4);
+            float4 a=float4(half4(scale*float4(codes)));
+            #pragma unroll
+            for(uint t=0;t<W;++t)
+                sum[t]+=dot(a,x[min(first+t,rows-1)*2048+(base+k)*8+lane]);
+        }
     }
     for(uint t=0;t<W;++t) if(first+t<rows) {
         float v=simd_sum(sum[t])*.25f;
@@ -109,7 +107,7 @@ kernel void step_hc(device const uchar *down,device const uchar *inject,
     }
 }
 #define HC(W) template [[host_name("step_hc_" #W)]] kernel void step_hc<W>(device const uchar *,device const uchar *,device const float4 *,device float *,device float *,constant uint &,uint2,uint);
-HC(1) HC(2) HC(4)
+HC(1) HC(2) HC(3) HC(4)
 #undef HC
 
 // Four SIMD groups project four adjacent features each, one group
@@ -121,9 +119,14 @@ kernel void step_raise(device const uchar *w,device const float4 *low,
     uint first=p.y*W,lane=tid%32,r=tid/32;
     threadgroup float gates[4][W][4];
     float sums[4][W]={};
+    // Eight blocks of four scales exactly fill one SIMD group.
+    w+=(p.x+r*512)*8*136;
+    float d=float(((device const half *)(w+lane/4*136))[lane%4]);
     for(uint j=lane;j<64;j+=32) {
         for(uint h=0;h<4;++h) {
-            float4 a=float4(unpack4(w,8,p.x*4+h+r*2048,j*4,256));
+            float scale=simd_shuffle(d,j/8*4+h);
+            auto codes=*(device const char4 *)(w+j/8*136+8+j%8/2*32+h*8+j%2*4);
+            float4 a=float4(half4(scale*float4(codes)));
             for(uint t=0;t<W;++t)
                 sums[h][t]+=dot(a,low[min(first+t,rows-1)*64+j]);
         }
@@ -143,7 +146,7 @@ kernel void step_raise(device const uchar *w,device const float4 *low,
     }
 }
 #define RAISE(W) template [[host_name("step_raise_" #W)]] kernel void step_raise<W>(device const uchar *,device const float4 *,device const float *,device float *,constant uint &,uint2,uint);
-RAISE(1) RAISE(2) RAISE(4)
+RAISE(1) RAISE(2) RAISE(3) RAISE(4)
 #undef RAISE
 
 // One SIMD group per shared channel. Both projections consume the same
@@ -178,7 +181,7 @@ kernel void step_shared(device const uchar *gate,device const uchar *up,
     }
 }
 #define SHARED(W) template [[host_name("step_shared_" #W)]] kernel void step_shared<W>(device const uchar *,device const uchar *,device const float4 *,device float *,constant uint &,uint2,uint);
-SHARED(1) SHARED(2) SHARED(4) SHARED(8) SHARED(13)
+SHARED(1) SHARED(2) SHARED(3) SHARED(4) SHARED(8) SHARED(13)
 #undef SHARED
 
 kernel void step_post_norm(device float4 *res, device const float4 *out,

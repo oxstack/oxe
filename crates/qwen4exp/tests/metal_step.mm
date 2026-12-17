@@ -104,6 +104,7 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
         auto q=buffer(25*2048),k=buffer(25*2048),v=buffer(25*4096),g=buffer(25*64);
         auto state=buffer(524288),ref=buffer(524288),initial=buffer(524288);
         auto y=buffer(25*4096),expected=buffer(25*4096),delta=buffer(25*4096);
+        auto advanced=buffer(524288);
         auto paths=buffer(25*26);
         auto path=static_cast<unsigned *>(paths.contents);
         for(unsigned t=0;t<25;++t) {
@@ -123,6 +124,9 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
             assert(!memcmp(state.contents,initial.contents,state.length));
             run(@"gdn_prefill",{q,k,v,g,ref,expected},n);
             assert(!memcmp(y.contents,expected.contents,n*4096*4));
+            run(@"step_advance",{state,k,delta,g,advanced},n);
+            assert(!memcmp(advanced.contents,ref.contents,state.length));
+            assert(!memcmp(state.contents,initial.contents,state.length));
             unsigned keep=(n+1)/2;
             memcpy(ref.contents,initial.contents,ref.length);
             run(@"gdn_prefill",{q,k,v,g,ref,expected},keep);
@@ -286,7 +290,7 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
         for(unsigned i=0;i<25*8192;++i) input[i]=(int(rng()%2001)-1000)*.0001f;
         memcpy(q.contents,input,q.length);
         for(unsigned rows:{1,2,3,4,5,8,9,13,14,25}) {
-            unsigned width=rows<=2 ? rows : 4;
+            unsigned width=std::min(rows,4u);
             unsigned tilesY=(rows+width-1)/width;
             unsigned dims[]={2048,512,rows,0};
             auto cmd=[queue commandBuffer];
