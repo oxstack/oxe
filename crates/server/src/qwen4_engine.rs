@@ -1049,7 +1049,20 @@ struct Qwen4Mtp {
     cum_accept: [f32; 4],
 }
 
+#[test]
+fn failed_mtp_window_discards_deferred_rows() {
+    let mut m = Qwen4Mtp::new(1, 1, 1);
+    m.pending_catchup = Some((0, vec![1], vec![0.]));
+    m.invalidate();
+    assert!(!m.synced && m.pending_catchup.is_none());
+}
+
 impl Qwen4Mtp {
+    fn invalidate(&mut self) {
+        self.synced = false;
+        self.pending_catchup = None;
+    }
+
     fn new(h_dim: usize, depth: usize, max_depth: usize) -> Self {
         let budget = spec_tree::budget();
         let slots = if budget.is_some() {
@@ -2818,6 +2831,82 @@ fn qwen4_metal_tag(kv_v_q4: bool, profile: bool, native: bool, window: bool) -> 
     format!(" prefill=metal-qsa-wy-grouped-v10:{layout}:profile={profile}:window={window}{capture}")
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct MetalAdmission {
+    grouped: bool,
+    resident: bool,
+    step: bool,
+}
+
+impl MetalAdmission {
+    fn tag(self, kv_v_q4: bool, native: bool) -> String {
+        if !self.grouped {
+            return String::new();
+        }
+        let profile = std::env::var("OXE_METAL_RESIDENT_PROFILE").as_deref() == Ok("1");
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let window = qwen4exp::qwen4_experts::metal_window_enabled();
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        let window = false;
+        let mut tag = qwen4_metal_tag(kv_v_q4, profile, native, window);
+        tag.push_str(if self.resident {
+            ":resident"
+        } else {
+            ":fallback"
+        });
+        if self.step {
+            tag.push_str(":step-v2");
+        }
+        tag
+    }
+}
+
+fn metal_admission(
+    _ctx: &mut GraphCtx,
+    _experts: Option<&qwen4exp::qwen4_experts::Qwen4Experts>,
+) -> Result<MetalAdmission> {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if qwen4exp::qwen4_experts::metal_qwen_enabled() {
+        // The grouped kernels can run independently of the full resident chain.
+        let mut admission = MetalAdmission {
+            grouped: true,
+            ..Default::default()
+        };
+        if let Some(exp) = _experts.filter(|e| e.is_fully_resident()) {
+            let _pause = exp.pause_for_resident_prefill().map_err(EngineError)?;
+            (admission.resident, admission.step) = _ctx.metal_admission();
+        }
+        return Ok(admission);
+    }
+    Ok(MetalAdmission::default())
+}
+
+#[test]
+fn admitted_namespaces_separate_streamed_resident_and_step() {
+    let mut a = MetalAdmission {
+        grouped: true,
+        ..Default::default()
+    };
+    let fallback = a.tag(false, true);
+    assert!(!fallback.contains(":step-v2"));
+    a.resident = true;
+    let resident = a.tag(false, true);
+    assert_ne!(fallback, resident);
+    a.step = true;
+    assert_eq!(a.tag(false, true), resident + ":step-v2");
+}
+
+fn wide_copy_eligible(strict_greedy: bool, metal_steps: bool, special_verifier: bool) -> bool {
+    strict_greedy && metal_steps && !special_verifier
+}
+
+#[test]
+fn sampled_fallback_without_sampler_never_widens() {
+    assert!(!wide_copy_eligible(false, true, false));
+    assert!(wide_copy_eligible(true, true, false));
+    assert!(!wide_copy_eligible(true, true, true));
+}
+
 fn greedy_verify_end(context: usize, prompt: usize, predict: i64) -> usize {
     usize::try_from(predict).map_or(context, |n| {
         prompt.saturating_add(n.saturating_sub(1)).min(context)
@@ -2877,7 +2966,7 @@ pub struct Qwen4Engine {
     // Fields drop in order: ctx first (before experts / npu / gpu / model backing buffers are freed).
     ctx: GraphCtx,
     profile_graph: Option<FgOptions>,
-    metal_steps: bool,
+    admission: MetalAdmission,
     _experts: Option<Box<qwen4exp::qwen4_experts::Qwen4Experts>>,
     #[cfg(feature = "flash-npu")]
     _npu: Option<Box<qwen4exp::npu_prefill::Qwen4NpuPrefill>>,
@@ -2968,6 +3057,9 @@ impl Drop for Qwen4Engine {
     }
 }
 
+type TreeChoice<'a> = &'a mut dyn FnMut(usize, &[f32], Option<u32>) -> u32;
+type SpecCycle = (Vec<u32>, usize, Vec<u32>);
+
 impl Qwen4Engine {
     #[cfg(feature = "flash-npu")]
     fn attach_npu(ctx: &mut GraphCtx, npu: &Option<Box<qwen4exp::npu_prefill::Qwen4NpuPrefill>>) {
@@ -3032,14 +3124,6 @@ impl Qwen4Engine {
         if qwen4exp::qwen4_experts::Qwen4Experts::prewarm_enabled_from_env() {
             exp.bind_verify_prewarm(ctx);
             qwen4exp::qwen4_experts::Qwen4Experts::start_background_prewarm(&mut exp);
-        }
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        if qwen4exp::qwen4_experts::metal_qwen_enabled() {
-            unsafe extern "C" {
-                fn fg_metal_chain_prepare();
-            }
-            // SAFETY: only initializes process-owned, mutex-protected pipelines.
-            unsafe { fg_metal_chain_prepare() };
         }
         Ok(exp)
     }
@@ -3563,7 +3647,7 @@ impl Qwen4Engine {
         #[cfg(not(feature = "flash-npu"))]
         let (qsa_attn_tag, w4a8_moe_active, w8a8_dense_tag) = ("qsa-off", false, "off");
         let has_mtp = usize::from(mtp.is_some());
-        let prefix = format_qwen4_state_id_prefix(
+        let mut prefix = format_qwen4_state_id_prefix(
             context,
             threads,
             threads_batch,
@@ -3572,31 +3656,12 @@ impl Qwen4Engine {
             w4a8_moe_active,
             w8a8_dense_tag,
         );
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        let metal = qwen4exp::qwen4_experts::metal_qwen_enabled();
-        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-        let metal = false;
-        let metal_steps = metal_step_enabled()
-            && !profile_graph
-            && !kv_v_q4
-            && !ctx.is_kv_paged()
-            && padded_ctx <= 65536;
-        let tag = if metal {
-            let profile = std::env::var("OXE_METAL_RESIDENT_PROFILE").as_deref() == Ok("1");
-            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-            let window = qwen4exp::qwen4_experts::metal_window_enabled();
-            #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-            let window = false;
-            let mut tag = qwen4_metal_tag(kv_v_q4, profile, mtp.is_some(), window);
-            // Keep the policy identity stable when residency changes on wake.
-            if metal_steps {
-                // Paired K stripes change the FP32 lane reduction order.
-                tag.push_str(":step-v2");
-            }
-            tag
-        } else {
-            String::new()
-        };
+        let admission = metal_admission(&mut ctx, experts.as_deref())?;
+        let gpu_mode = gpu.as_ref().map(|_| "vulkan");
+        let tag = admission.tag(kv_v_q4, mtp.is_some());
+        if gpu_mode.is_some() {
+            prefix.push_str(" gpu=vulkan");
+        }
         // Admission compares the tail of the identity with the live shard
         // metadata on wake, so the backend tag belongs before all shards.
         let prefix = if std::env::var("OXE_GDN_WY_CHUNK").as_deref() == Ok("32") {
@@ -3676,7 +3741,7 @@ impl Qwen4Engine {
                     w8a8_dense_tag,
                 )
             }),
-            metal_steps,
+            admission,
             _experts: experts,
             #[cfg(feature = "flash-npu")]
             _npu: npu,
@@ -3958,6 +4023,7 @@ impl Qwen4Engine {
         }
         // Bound each catch-up call to 1024 tokens so blk.40.nextn.eh_proj (4*n rows x 4096)
         // stays <= 32 MiB in oxn's 64 MiB activation buffer and peak scratch remains bounded.
+        m.invalidate();
         let mut off = 0usize;
         let start = std::time::Instant::now();
         while off < ids.len() {
@@ -3979,6 +4045,7 @@ impl Qwen4Engine {
                 .map_err(EngineError)?;
             off += chunk;
         }
+        m.synced = true;
         let ms = start.elapsed().as_secs_f32() * 1000. / ids.len() as f32;
         self.spec_cost.catchup_per_token = Some(self.spec_cost.catchup_ms() * 0.8 + ms * 0.2);
         Ok(())
@@ -3994,7 +4061,7 @@ impl Qwen4Engine {
     }
 
     fn use_metal_steps(&self) -> bool {
-        self.metal_steps
+        self.admission.step
             && self
                 ._experts
                 .as_ref()
@@ -5563,7 +5630,7 @@ impl Qwen4Engine {
                 df.sam_accepted += accepted as u64;
             }
         }
-        self.observe_workspace_sam(&committed_toks[..commit_m]);
+        self.observe_workspace_sam(&committed_toks[..1]);
 
         self.cold_mmap_tick += 1;
         if self.cold_mmap_tick % 256 == 0 {
@@ -5618,16 +5685,32 @@ impl Qwen4Engine {
     /// Arbitrate between live or workspace SAM, prompt lookup,
     /// hybrid PromptLookup + MTP trees, and EAGLE-2 dynamic best-first `blk.40` MTP trees
     /// (with batched sibling `blk.40` calls and exact GDN+QSA tree verification).
-    #[expect(clippy::type_complexity)]
     fn run_spec_cycle(
         &mut self,
         triple: Option<&[u32; 16]>,
         token: u32,
         need_all_logits: bool,
-        mut choose: Option<&mut dyn FnMut(usize, &[f32], Option<u32>) -> u32>,
+        choose: Option<TreeChoice<'_>>,
+        rank: i32,
+        sampler: Option<&mut crate::sampling::Sampler>,
+    ) -> Result<Option<SpecCycle>> {
+        self.run_spec_cycle_inner(triple, token, need_all_logits, choose, rank, sampler)
+            .inspect_err(|_| {
+                if let Some(m) = &mut self.mtp {
+                    m.invalidate();
+                }
+            })
+    }
+
+    fn run_spec_cycle_inner(
+        &mut self,
+        triple: Option<&[u32; 16]>,
+        token: u32,
+        need_all_logits: bool,
+        mut choose: Option<TreeChoice<'_>>,
         rank: i32,
         mut sampler: Option<&mut crate::sampling::Sampler>,
-    ) -> Result<Option<(Vec<u32>, usize, Vec<u32>)>> {
+    ) -> Result<Option<SpecCycle>> {
         self.bind_lookup();
         let trace_start = self
             .mtp
@@ -5700,7 +5783,11 @@ impl Qwen4Engine {
             max_draft
         };
         let pl_max = max_draft.min(PL_MAX_DEPTH);
-        let wide_greedy = sampler.is_none() && choose.is_none() && triple.is_none() && metal_steps;
+        let wide_greedy = wide_copy_eligible(
+            self.strict_greedy,
+            metal_steps,
+            sampler.is_some() || choose.is_some() || triple.is_some(),
+        );
         let copies = self.lookup.native_copies(
             pos,
             token,
@@ -6568,14 +6655,13 @@ impl Qwen4Engine {
         }
 
         let mut committed_toks = [0i32; qwen4exp::mtp_graph::MAX_VERIFY];
-        let mut committed_u32 = [0u32; qwen4exp::mtp_graph::MAX_VERIFY];
         for r in 0..commit_m {
             let idx = path[r] as usize;
             committed_toks[r] = vtoks[idx];
-            committed_u32[r] = vtoks[idx] as u32;
             self.lookup.push(vtoks[idx] as u32);
         }
-        self.observe_workspace_sam(&committed_u32[..commit_m]);
+        // The generation queue stages the suffix until consume_spec_token.
+        self.observe_workspace_sam(&[token]);
         self.lookup
             .race
             .observe(&copies, selected.filter(|_| triple.is_none()), &argmaxes);
@@ -6697,6 +6783,9 @@ impl Engine for Qwen4Engine {
             }
         }
     }
+    fn consume_spec_token(&mut self, token: u32) {
+        self.observe_workspace_sam(&[token]);
+    }
     fn set_strict_greedy(&mut self, enabled: bool) {
         self.strict_greedy = enabled;
     }
@@ -6778,10 +6867,13 @@ impl Engine for Qwen4Engine {
         self.sleeping = true;
         true
     }
-    fn admit_request(&mut self, prompt: usize, predict: i64) -> Result<()> {
+    fn resume_request(&mut self, prompt: usize, predict: i64) {
         if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
             self.verify_end = greedy_verify_end(self.context, prompt, predict);
         }
+    }
+    fn admit_request(&mut self, prompt: usize, predict: i64) -> Result<()> {
+        self.resume_request(prompt, predict);
         if !self.sleeping {
             return Ok(());
         }
@@ -6813,46 +6905,59 @@ impl Engine for Qwen4Engine {
                 "Qwen4 weights changed during hibernation".into(),
             ));
         }
-        let dense_start = std::time::Instant::now();
-        self._model.restore_dense(&weights).map_err(EngineError)?;
-        let dense_ms = dense_start.elapsed().as_secs_f64() * 1000.;
-        #[cfg(feature = "flash-npu")]
-        let npu = if let Some((mode, mtp, qsa, moe, dense)) = &self.npu_profile {
-            let n = qwen4exp::npu_prefill::Qwen4NpuPrefill::open_with_mtp(
-                &weights,
-                mode,
-                qwen4exp::npu_prefill::DEFAULT_MIN_TOKENS,
-                *mtp,
-            )
-            .map_err(EngineError)?;
-            if (
-                n.qsa_attn_identity(),
-                n.moe_w4a8_active(),
-                n.w8a8_identity(),
-            ) != (*qsa, *moe, *dense)
+        let result = (|| -> Result<f64> {
+            let dense_start = std::time::Instant::now();
+            self._model.restore_dense(&weights).map_err(EngineError)?;
+            let dense_ms = dense_start.elapsed().as_secs_f64() * 1000.;
+            #[cfg(feature = "flash-npu")]
+            let npu = if let Some((mode, mtp, qsa, moe, dense)) = &self.npu_profile {
+                let n = qwen4exp::npu_prefill::Qwen4NpuPrefill::open_with_mtp(
+                    &weights,
+                    mode,
+                    qwen4exp::npu_prefill::DEFAULT_MIN_TOKENS,
+                    *mtp,
+                )
+                .map_err(EngineError)?;
+                if (
+                    n.qsa_attn_identity(),
+                    n.moe_w4a8_active(),
+                    n.w8a8_identity(),
+                ) != (*qsa, *moe, *dense)
+                {
+                    return Err(EngineError("Qwen4 accelerator profile changed".into()));
+                }
+                Some(n)
+            } else {
+                None
+            };
+            self._experts = Some(
+                Self::open_experts(
+                    &mut self.ctx,
+                    &weights,
+                    path,
+                    self.mtp.is_some(),
+                    #[cfg(feature = "flash-npu")]
+                    npu.as_deref(),
+                )
+                .map_err(EngineError)?,
+            );
+            #[cfg(feature = "flash-npu")]
             {
-                return Err(EngineError("Qwen4 accelerator profile changed".into()));
+                self._npu = npu;
+                Self::attach_npu(&mut self.ctx, &self._npu);
             }
-            Some(n)
-        } else {
-            None
-        };
-        self._experts = Some(
-            Self::open_experts(
-                &mut self.ctx,
-                &weights,
-                path,
-                self.mtp.is_some(),
-                #[cfg(feature = "flash-npu")]
-                npu.as_deref(),
-            )
-            .map_err(EngineError)?,
-        );
-        #[cfg(feature = "flash-npu")]
-        {
-            self._npu = npu;
-            Self::attach_npu(&mut self.ctx, &self._npu);
-        }
+            if metal_admission(&mut self.ctx, self._experts.as_deref())? != self.admission {
+                return Err(EngineError(
+                    "Qwen4 resident arithmetic changed during wake".into(),
+                ));
+            }
+            Ok(dense_ms)
+        })();
+        let dense_ms = result.inspect_err(|_| {
+            self.release_accelerators();
+            // SAFETY: still asleep, no graph users, including after a partial replay.
+            unsafe { self._model.discard_dense() };
+        })?;
         self.sleeping = false;
         eprintln!(
             "qwen4: wake_ms={:.2} dense_restore_ms={dense_ms:.2}",
@@ -7326,7 +7431,8 @@ impl Engine for Qwen4Engine {
         }
         if let (Some(m), Some((synced, h))) = (&mut self.mtp, &s.mtp) {
             m.pending_catchup = None;
-            m.synced = *synced;
+            // A recurrent-only snapshot cannot repair invalidated draft KV.
+            m.synced &= *synced;
             if h.len() == m.h_dim {
                 m.pending_h.copy_from_slice(h);
             }
@@ -7359,7 +7465,7 @@ impl Engine for Qwen4Engine {
     }
     fn snap_save(&mut self, s: &Self::Snapshot, w: &mut dyn Write) -> Result<()> {
         if self.mtp.is_some() {
-            if s.pos == self.ctx.pos() {
+            if s.pos == self.ctx.pos() && self.mtp.as_ref().is_some_and(|m| m.synced) {
                 if let Some((true, ref h)) = s.mtp {
                     self.flush_mtp_catchup()?;
                     let mtp_buf = self.ctx.mtp_save_compact(s.pos).map_err(EngineError)?;
@@ -7893,6 +7999,46 @@ mod qwen4_strict_gate;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    #[ignore = "requires OXE_MODEL_QWEN4 and resident expert budget"]
+    fn changed_wake_admission_discards_dense_replay() {
+        let path = std::env::var_os("OXE_MODEL_QWEN4").unwrap();
+        let mut engine = Qwen4Engine::open(Path::new(&path), 512, 8, 8).unwrap();
+        assert!(engine.hibernate());
+        assert!(engine._model.dense_discarded());
+        engine.admission.step = true; // inject a namespace mismatch after replay
+        assert!(engine.admit_request(16, 16).is_err());
+        assert!(engine.sleeping && engine._model.dense_discarded());
+        assert!(engine._experts.is_none());
+        engine.admission.step = false;
+        engine.admit_request(16, 16).unwrap();
+        assert!(!engine.sleeping && !engine._model.dense_discarded());
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    #[ignore = "requires OXE_MODEL_QWEN4 with native MTP"]
+    fn cancelled_native_catchup_invalidates_mtp_and_allows_reset() {
+        let path = std::env::var_os("OXE_MODEL_QWEN4").unwrap();
+        let mut engine = Qwen4Engine::open_with_mtp(Path::new(&path), 512, 8, 8, 3, &[]).unwrap();
+        let prompt = [42, 43, 44, 45];
+        engine.prefill(&prompt).unwrap();
+        assert!(engine.mtp.as_ref().unwrap().pending_catchup.is_some());
+        engine.set_cancel(Some(std::sync::Arc::new(
+            std::sync::atomic::AtomicBool::new(true),
+        )));
+        let completed = engine.ctx.mtp_stats()[3];
+        assert!(engine.flush_mtp_catchup().is_err());
+        assert_eq!(engine.ctx.mtp_stats()[3], completed);
+        assert!(!engine.mtp.as_ref().unwrap().synced);
+        engine.set_cancel(None);
+        engine.reset();
+        engine.prefill(&prompt).unwrap();
+        engine.flush_mtp_catchup().unwrap();
+        assert!(engine.mtp.as_ref().unwrap().synced);
+    }
 
     #[test]
     fn horizon_copy_cap_is_local_and_recovers() {
@@ -10006,19 +10152,22 @@ mod tests {
         //    (`entry_prob <= 0.35`, branching path enters Wave B), and high-entry single-wave
         //    fallback (`entry_prob > 0.35`) are 100% bitwise exact vs single-wave full `T = 14`
         //    at both single-threaded (`nth = 1`) and multi-threaded (`nth = 8`)!
-        extern "C" {
-            fn fg_selftest_two_wave_head(nth: std::os::raw::c_int) -> std::os::raw::c_int;
+        #[cfg(target_arch = "aarch64")]
+        {
+            extern "C" {
+                fn fg_selftest_two_wave_head(nth: std::os::raw::c_int) -> std::os::raw::c_int;
+            }
+            assert_eq!(
+                unsafe { fg_selftest_two_wave_head(1) },
+                0,
+                "Qwen4 Two-Wave Conditional Head selftest failed at nth=1"
+            );
+            assert_eq!(
+                unsafe { fg_selftest_two_wave_head(8) },
+                0,
+                "Qwen4 Two-Wave Conditional Head selftest failed at nth=8"
+            );
         }
-        assert_eq!(
-            unsafe { fg_selftest_two_wave_head(1) },
-            0,
-            "Qwen4 Two-Wave Conditional Head selftest failed at nth=1"
-        );
-        assert_eq!(
-            unsafe { fg_selftest_two_wave_head(8) },
-            0,
-            "Qwen4 Two-Wave Conditional Head selftest failed at nth=8"
-        );
 
         // 2. Cost-gated 2-block chaining on Qwen4 (`256E/top-8`, `draft_ms = 6.5 ms`):
         //    rejects negative-EV borderline `S_7 = 0.56` Block 2 while allowing high-yield `S_7 = 0.90`!
@@ -10140,19 +10289,22 @@ mod tests {
     fn qwen4_lever_a_verify_relax_cpp_and_rust_walk() {
         // 1. C++ Lever A selftest: L1 cand_val capture, strict_toks lock, relax_delta == 0.0
         //    bit-exactness, and Two-Wave Conditional Head Wave-A/Wave-B synchronization!
-        extern "C" {
-            fn fg_selftest_verify_relax(nth: std::os::raw::c_int) -> std::os::raw::c_int;
+        #[cfg(target_arch = "aarch64")]
+        {
+            extern "C" {
+                fn fg_selftest_verify_relax(nth: std::os::raw::c_int) -> std::os::raw::c_int;
+            }
+            assert_eq!(
+                unsafe { fg_selftest_verify_relax(1) },
+                0,
+                "Lever A verify_relax C++ selftest failed at nth=1"
+            );
+            assert_eq!(
+                unsafe { fg_selftest_verify_relax(8) },
+                0,
+                "Lever A verify_relax C++ selftest failed at nth=8"
+            );
         }
-        assert_eq!(
-            unsafe { fg_selftest_verify_relax(1) },
-            0,
-            "Lever A verify_relax C++ selftest failed at nth=1"
-        );
-        assert_eq!(
-            unsafe { fg_selftest_verify_relax(8) },
-            0,
-            "Lever A verify_relax C++ selftest failed at nth=8"
-        );
 
         // 2. Rust `walk_verified_tree_path_relaxed` semantics:
         // Tree: 0 -> 1 -> 2, plus sibling 0 -> 3 -> 4.

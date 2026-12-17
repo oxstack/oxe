@@ -130,6 +130,7 @@ struct WorkerQ {
     sleeping: AtomicBool,
     alive: AtomicBool,
     fixed_buf_ack: AtomicU64,
+    fixed_buf_failed: AtomicU64,
     cv: Condvar,
     #[cfg(test)]
     pthread: AtomicUsize,
@@ -370,11 +371,10 @@ impl IoQueue {
 
     /// Synchronously unregister fixed buffers on every live IO worker before the arena owner
     /// calls `madvise(MADV_DONTNEED)` (preventing `IORING_OP_READ_FIXED` from writing into
-    /// orphaned pinned pages after PTEs are discarded). No-op when no fixed buffers are active.
-    pub fn unregister_fixed_buffers(&self) {
-        if self.counters.fixed_buf_bytes.load(Acquire) == 0 {
-            return;
-        }
+    /// orphaned pinned pages after PTEs are discarded).
+    #[must_use]
+    pub fn unregister_fixed_buffers(&self) -> bool {
+        // A zero byte count may mean registration is still in progress.
         let n = self.workers.load(Acquire).min(MAX_WORKERS);
         let target = self.fixed_buf_gen.fetch_add(1, SeqCst) + 1;
         for wi in 0..n {
@@ -383,15 +383,23 @@ impl IoQueue {
         }
         let deadline = Instant::now() + std::time::Duration::from_secs(2);
         while Instant::now() < deadline {
-            let all_done = (0..n).all(|wi| {
-                !self.w[wi].alive.load(Acquire) || self.w[wi].fixed_buf_ack.load(Acquire) >= target
-            });
-            if all_done || self.stop.load(Acquire) {
-                break;
+            if self.stop.load(Acquire)
+                || self.w[..n]
+                    .iter()
+                    .any(|w| !w.alive.load(Acquire) || w.fixed_buf_failed.load(Acquire) >= target)
+            {
+                return false;
+            }
+            if self.w[..n]
+                .iter()
+                .all(|w| w.fixed_buf_ack.load(Acquire) >= target)
+            {
+                self.counters.fixed_buf_bytes.store(0, Release);
+                return true;
             }
             std::thread::sleep(std::time::Duration::from_micros(200));
         }
-        self.counters.fixed_buf_bytes.store(0, Release);
+        false
     }
     fn wake(&self, wi: usize) {
         if self.w[wi].sleeping.load(SeqCst) {
@@ -647,7 +655,6 @@ fn io_loop(q: &IoQueue, wi: usize, cfg: &IoConfig, t: &IoTuning) {
     struct AliveGuard<'a>(&'a WorkerQ);
     impl Drop for AliveGuard<'_> {
         fn drop(&mut self) {
-            self.0.fixed_buf_ack.store(u64::MAX, Release);
             self.0.alive.store(false, Release);
         }
     }
@@ -740,8 +747,9 @@ fn io_loop(q: &IoQueue, wi: usize, cfg: &IoConfig, t: &IoTuning) {
         c.fixed_buf_bytes.fetch_max(fbl, Release);
     }
     let mut file_registered = ring.has_fixed_file();
-    let mut unreg_gen = q.fixed_buf_gen.load(Acquire);
-    me.fixed_buf_ack.store(unreg_gen, Release);
+    // Registration may have raced any generation since queue creation.
+    // Process the latest request before allowing the first submission.
+    let mut unreg_gen = 0;
     #[cfg(test)]
     // SAFETY: `pthread_self()` is always safe to call on the running thread.
     me.pthread
@@ -787,9 +795,14 @@ fn io_loop(q: &IoQueue, wi: usize, cfg: &IoConfig, t: &IoTuning) {
     loop {
         let want_unreg_gen = q.fixed_buf_gen.load(Acquire);
         if want_unreg_gen > unreg_gen && ring.inflight == 0 {
-            let _ = ring.unregister_buffers();
             unreg_gen = want_unreg_gen;
-            me.fixed_buf_ack.store(unreg_gen, Release);
+            match ring.unregister_buffers() {
+                Ok(()) => me.fixed_buf_ack.store(unreg_gen, Release),
+                Err(e) => {
+                    eprintln!("oxf-io{wi}: unregister fixed buffers: {e}");
+                    me.fixed_buf_failed.store(unreg_gen, Release);
+                }
+            }
         }
         let p = me.pushed.load(Acquire);
         let busy0 = if p != seen
@@ -1097,6 +1110,30 @@ fn ring_cap(cfg: &IoConfig) -> usize {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn eviction_requires_every_worker_even_during_startup() {
+        let q = IoQueue::new();
+        q.workers.store(2, Release);
+        for w in &q.w[..2] {
+            w.alive.store(true, Release);
+        }
+        std::thread::scope(|scope| {
+            let request = scope.spawn(|| q.unregister_fixed_buffers());
+            while q.fixed_buf_gen.load(Acquire) == 0 {
+                std::thread::yield_now();
+            }
+            q.counters.fixed_buf_bytes.store(4096, Release);
+            q.w[0].fixed_buf_ack.store(1, Release);
+            q.w[1].fixed_buf_failed.store(1, Release);
+            assert!(!request.join().unwrap());
+        });
+        assert_eq!(q.counters.fixed_buf_bytes.load(Acquire), 4096);
+        for w in &q.w[..2] {
+            w.fixed_buf_ack.store(2, Release);
+        }
+        assert!(q.unregister_fixed_buffers());
+    }
+
     use super::*;
     use crate::cache::{FAILED, PENDING, READY};
     use crate::uring::{open_direct, Arena};
@@ -1745,7 +1782,7 @@ mod tests {
         }
         // Unregister fixed buffers synchronously BEFORE `MADV_DONTNEED`, then verify a subsequent
         // read populates the freshly faulted anonymous pages bit-exact (no stale pinned pages!).
-        q.unregister_fixed_buffers();
+        assert!(q.unregister_fixed_buffers());
         assert_eq!(q.counters.fixed_buf_bytes.load(Acquire), 0);
         unsafe {
             libc::madvise(

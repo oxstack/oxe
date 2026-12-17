@@ -38,6 +38,7 @@ pub fn status(value: &Json) -> Json {
 }
 
 pub enum Update {
+    Catalog,
     Snapshot(Json, Json),
     Status(Json),
     Jobs(Json),
@@ -118,6 +119,7 @@ async fn listen(addr: SocketAddr, tx: &Sender<Update>) -> Result<()> {
                         value["jobs"].clone(),
                     )),
                     "status" => Some(Update::Status(status(&value))),
+                    "catalog" => Some(Update::Catalog),
                     "jobs" => Some(Update::Jobs(value)),
                     _ => None,
                 };
@@ -152,10 +154,11 @@ fn dropping_subscription_closes_idle_stream() {
     }
     stream
         .write_all(
-            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\nevent: jobs\ndata: []\n\n",
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\nevent: jobs\ndata: []\n\nevent: catalog\ndata: {}\n\n",
         )
         .unwrap();
     assert!(matches!(sub.updates.recv_blocking(), Ok(Update::Jobs(_))));
+    assert!(matches!(sub.updates.recv_blocking(), Ok(Update::Catalog)));
     drop(sub);
     assert_eq!(stream.read(&mut [0]).unwrap(), 0);
 }

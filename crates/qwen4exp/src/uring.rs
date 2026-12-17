@@ -511,10 +511,10 @@ impl Ring {
                 0u32,
             )
         };
-        self.fixed_buf = None;
         if r < 0 {
             return Err(io::Error::last_os_error());
         }
+        self.fixed_buf = None;
         Ok(())
     }
 
@@ -1023,6 +1023,15 @@ mod tests {
             assert_eq!(&got_rocket[CHUNK..], &data1[..]);
         }
 
+        if ring_rocket.fixed_buf_len() != 0 {
+            // Force a real unregister failure on the empty ring. The original
+            // ring and its pin remain live for a successful retry.
+            std::mem::swap(&mut ring_rocket.fd, &mut ring_std.fd);
+            let result = ring_rocket.unregister_buffers();
+            std::mem::swap(&mut ring_rocket.fd, &mut ring_std.fd);
+            assert!(result.is_err());
+            assert_eq!(ring_rocket.fixed_buf_len(), reg_len);
+        }
         // Unregister fixed buffers cleanly and verify standard IORING_OP_READ still works.
         ring_rocket.unregister_buffers().unwrap();
         assert_eq!(ring_rocket.fixed_buf_len(), 0);

@@ -824,7 +824,13 @@ fn save_model(path: &Path, id: &str, mut model: ModelConfig) -> Result<ModelConf
     update_catalogue(path, |cfg| {
         if let Some(previous) = cfg.models.get(id) {
             // Reinstalling a preset should keep the user's explicit alias choices.
-            if previous.image() == model.image() && previous.audio_kind().is_none() {
+            if previous.image() == model.image()
+                && previous.audio_kind().is_none()
+                && model.audio_kind().is_none()
+            {
+                if !model.image() {
+                    model.long_ctx_1m = previous.long_ctx_1m;
+                }
                 model.max_concurrent = previous.max_concurrent;
                 model.fast_mode = previous.fast_mode;
                 model.turbo_mode = previous.turbo_mode;
@@ -1221,6 +1227,33 @@ fn fail(message: &str) -> ! {
 #[cfg(test)]
 mod fast_alias_tests {
     use super::*;
+
+    #[test]
+    fn reinstall_keeps_long_context_route() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("models.toml");
+        std::fs::write(
+            &path,
+            r#"[models.qwen]
+model="/old"
+long_ctx_1m=true
+arguments=["--engine","qwen4"]
+context_window=16384
+max_output=1024
+[models.qwen.allocation_budget]
+kv_bytes_per_position=1
+scratch_bytes=1
+mtp_state_bytes=0
+margin_bytes=1
+"#,
+        )
+        .unwrap();
+        let mut model = Config::load(&path).unwrap().models["qwen"].clone();
+        model.model = "/new".into();
+        model.long_ctx_1m = false;
+        save_model(&path, "qwen", model).unwrap();
+        assert!(Config::load(&path).unwrap().models["qwen"].long_ctx_1m);
+    }
 
     #[test]
     fn invalid_catalogue_never_replaces_live_file() {

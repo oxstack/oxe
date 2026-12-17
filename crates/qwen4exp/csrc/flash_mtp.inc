@@ -1270,7 +1270,7 @@ static int fg_mtp_step_impl(fg_ctx * c, const int32_t * tokens, const float * h,
         c->cur_dc = &sl->dc;
         if (!sl->dc.ex_built) ex_build(c, gf, n_threads);
         if (sl->dc.ex_ok && sl->dc.ex_nth == n_threads) {
-            ex_run(c, gf);
+            if (!ex_run(c, gf)) st = GGML_STATUS_ABORTED;
         } else {
             ggml_backend_cpu_set_n_threads(c->backend, n_threads);
             st = ggml_backend_graph_compute(c->backend, gf);
@@ -1552,7 +1552,7 @@ int fg_mtp_step_batch_topk(fg_ctx * c, const int32_t * tokens, const float * h, 
         c->cur_dc = &sl->dc;
         if (!sl->dc.ex_built) ex_build(c, gf, n_threads);
         if (sl->dc.ex_ok && sl->dc.ex_nth == n_threads) {
-            ex_run(c, gf);
+            if (!ex_run(c, gf)) st = GGML_STATUS_ABORTED;
         } else {
             ggml_backend_cpu_set_n_threads(c->backend, n_threads);
             st = ggml_backend_graph_compute(c->backend, gf);

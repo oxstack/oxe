@@ -106,6 +106,7 @@ jobs:
         if: runner.os == 'macOS'
         run: |
           brew install ninja libomp
+          export OXF_GGML_PROD="$RUNNER_TEMP/ggml-prod"
           tools/ci/build_ggml_prod.sh "$RUNNER_TEMP/ggml-source"
           export OX_BUILD_VERSION=$(awk -F'"' '/^version = / {print $2; exit}' Cargo.toml)
           export FILE_VERSION="v$OX_BUILD_VERSION"
@@ -117,8 +118,11 @@ jobs:
           "$RUNNER_TEMP/dmg-venv/bin/pip" check
           export DMG_PYTHON="$RUNNER_TEMP/dmg-venv/bin/python"
           export DMGBUILD_BIN="$RUNNER_TEMP/dmg-venv/bin/dmgbuild"
+          tools/ci/package.sh oxe "$FILE_VERSION" "$RUNNER_TEMP" target oxe oxe-server
+          tar -xzf "$RUNNER_TEMP/oxe-$FILE_VERSION-darwin-aarch64.tar.gz" -C "$RUNNER_TEMP"
+          bin="$RUNNER_TEMP/oxe-$FILE_VERSION-darwin-aarch64/usr/bin"
           cd apps/oxe-arcade
-          packaging/macos/build_dmg.sh ../../target/release/oxe ../../target/release/oxe-server
+          packaging/macos/build_dmg.sh "$bin/oxe" "$bin/oxe-server"
           packaging/macos/verify_dmg.sh "dist/OXE-Arcade-$FILE_VERSION-darwin-aarch64.dmg"
 
   fmt:

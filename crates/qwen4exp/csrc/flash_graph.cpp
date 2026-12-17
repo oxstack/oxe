@@ -145,6 +145,7 @@ extern "C" bool ggml_cpu_extra_compute_forward(ggml_compute_params *, ggml_tenso
 #include <array>
 #include <deque>
 #include <thread>
+#include "ex_abort.h"
 #include <omp.h>
 #include <unordered_map>
 
@@ -16701,7 +16702,7 @@ struct ExRunJob {
     void * wdata;
     size_t wsize;
     bool tr;
-    std::atomic<bool> aborted{false};
+    ExAbort abort_at;
     uint64_t * work;
     uint64_t * waitv;
 };
@@ -16747,7 +16748,7 @@ static void ex_run_worker(int ith, int nth, fg_ex_barrier_fn barrier, void * bct
     for (int k = 0; k < n; ++k) {
         if (d.ex_barrier[k]) {
             if (ith == 0 && fg_cancelled(c->abort_flag)) {
-                job->aborted.store(true, std::memory_order_relaxed);
+                job->abort_at.publish(k);
             }
             if (tr) {
                 const auto b0 = std::chrono::steady_clock::now();
@@ -16756,7 +16757,7 @@ static void ex_run_worker(int ith, int nth, fg_ex_barrier_fn barrier, void * bct
             } else {
                 barrier(bctx);
             }
-            if (job->aborted.load(std::memory_order_relaxed)) break;
+            if (job->abort_at.at(k)) break;
         }
         ggml_tensor * t = ggml_graph_node(gf, d.ex_node[k]);
         const auto w0 = tr ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -16835,7 +16836,7 @@ static bool ex_run(fg_ctx * c, ggml_cgraph * gf) {
             for (int k = 0; k < n; ++k) {
                 if (d.ex_barrier[k]) {
                     if (ith == 0 && fg_cancelled(c->abort_flag)) {
-                        job.aborted.store(true, std::memory_order_relaxed);
+                        job.abort_at.publish(k);
                     }
                     if (tr) {
                         const auto b0 = std::chrono::steady_clock::now();
@@ -16844,7 +16845,7 @@ static bool ex_run(fg_ctx * c, ggml_cgraph * gf) {
                     } else {
 #pragma omp barrier
                     }
-                    if (job.aborted.load(std::memory_order_relaxed)) break;
+                    if (job.abort_at.at(k)) break;
                 }
                 ggml_tensor * t = ggml_graph_node(gf, d.ex_node[k]);
                 const auto w0 = tr ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -16874,7 +16875,7 @@ static bool ex_run(fg_ctx * c, ggml_cgraph * gf) {
         }
         c->tr_tokens += 1;
     }
-    return !job.aborted.load(std::memory_order_relaxed);
+    return !job.abort_at.cancelled();
 }
 
 
@@ -16936,8 +16937,26 @@ int fg_selftest_exec_with_pool(int nth, fg_ex_pool_run_fn pool_fn, void * pool_u
     ex_build(&tmp, gf, nth);
     bool same = tmp.dcs[0].ex_ok;
     if (same) {
+        // Both the pinned pool and OpenMP exercise concurrent cancellation.
+        // The final forced abort and three clean replays are timing-independent.
+        unsigned char flag = 0;
+        tmp.abort_flag = &flag;
+        if (nth > 1 && nth <= 8) {
+            for (int rep = 0; rep < 8; ++rep) {
+                std::thread cancel([&, rep] {
+                    for (int i = 0; i < rep * 8; ++i) std::this_thread::yield();
+                    __atomic_store_n(&flag, 1, __ATOMIC_RELAXED);
+                });
+                ex_run(&tmp, gf);
+                cancel.join();
+                flag = 0;
+            }
+        }
+        flag = 1;
+        same &= !ex_run(&tmp, gf);
+        tmp.abort_flag = nullptr;
         for (int rep = 0; rep < 3; ++rep) {
-            ex_run(&tmp, gf);
+            same &= ex_run(&tmp, gf);
             same &= std::memcmp(ref_out.data(), out->data, ref_out.size() * 4) == 0 &&
                     std::memcmp(ref_keep.data(), keep->data, ref_keep.size() * 4) == 0 &&
                     std::memcmp(ref_logits.data(), logits->data, ref_logits.size() * 4) == 0;

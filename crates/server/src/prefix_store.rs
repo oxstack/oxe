@@ -1018,6 +1018,21 @@ pub fn inside_dir_of(dir: &Path, file: Option<&Path>) -> Option<PathBuf> {
     full.starts_with(&side).then_some(side)
 }
 
+pub fn engine_identity(model: &Path, state_id: &str, ubatch: usize, arith: &str) -> String {
+    version_identity(identity(model, state_id, ubatch), arith)
+}
+
+fn version_identity(base: String, arith: &str) -> String {
+    format!("{base} prefix-v2 arith={arith}")
+}
+
+#[test]
+fn prefix_namespace_isolates_arithmetic_and_legacy_entries() {
+    let cpu = version_identity("same".into(), "cpu");
+    assert_ne!(cpu, "same");
+    assert_ne!(cpu, version_identity("same".into(), "metal"));
+}
+
 /// Identity string for a model file and engine (see the module docs).
 pub fn identity(model: &Path, state_id: &str, ubatch: usize) -> String {
     let model_id = model_id(model);

@@ -63,7 +63,8 @@ class Node(BaseHTTPRequestHandler):
             return self.reply(dict(active_model="qwen4" if warm else None,active_requests=0,queued_requests=0,available_memory_bytes=800))
         if self.path=="/v1/models":
             window, output = (8192, 2048) if name=="a" else (32768, 1024)
-            models = [dict(id="qwen4", context_window=window, context_length=window, max_output=output)]
+            models = [dict(id="qwen4", kind="text", mode="strict", base_id="qwen4", context_window=window, context_length=window, max_output=output)]
+            models.append(dict(id="conflict",kind="text",base_id="qwen4",mode="strict" if name=="a" else "fast"))
             models.append("partial" if name=="a" else dict(id="partial", context_length=4096))
             if name=="b": models.append(dict(id="minicpm5"))
             return self.reply(dict(data=models))
@@ -388,6 +389,10 @@ fn catalog_uses_smallest_advertised_limits() {
     assert_eq!(data.len(), 3);
     let shared = data.iter().find(|m| m["id"] == "qwen4").unwrap();
     assert_eq!(shared["nodes"], json!(["a", "b"]));
+    assert_eq!(shared["kind"], "text");
+    assert_eq!(shared["mode"], "strict");
+    assert_eq!(shared["base_id"], "qwen4");
+    assert!(!data.iter().any(|m| m["id"] == "conflict"));
     assert_eq!(shared["context_window"], 8192);
     assert_eq!(shared["context_length"], 8192);
     assert_eq!(shared["max_output"], 1024);

@@ -1,13 +1,19 @@
 use crate::preferences;
 
-const HELP: &str =
-    "usage: oxe settings [set endpoint|theme|terminal|auto_check|login_hint_dismissed VALUE]
-endpoint uses a local HTTP origin. Theme and terminal use indices 0–4. Switches use true or false.
-Use oxe update --channel stable|dev for release selection.";
+use oxe_control::settings::{index_help, TERMINALS, THEMES};
+
+fn help() -> String {
+    format!(
+        "usage: oxe settings [set endpoint|theme|terminal|auto_check|login_hint_dismissed VALUE]
+endpoint uses a local HTTP origin. {} Switches use true or false.
+Use oxe update --channel stable|dev for release selection.",
+        index_help()
+    )
+}
 
 pub fn run(args: &[String]) -> Result<(), String> {
     if matches!(args, [flag] if flag == "--help" || flag == "-h") {
-        println!("{HELP}");
+        println!("{}", help());
         return Ok(());
     }
     let old = preferences::load().map_err(|e| e.to_string())?;
@@ -15,22 +21,28 @@ pub fn run(args: &[String]) -> Result<(), String> {
     match args {
         [] => {}
         [set, key, value] if set == "set" => {
-            let index = || value.parse::<usize>().ok().filter(|n| *n < 5).ok_or(HELP);
+            let index = |valid: &[usize]| {
+                value
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|n| valid.contains(n))
+                    .ok_or_else(help)
+            };
             match key.as_str() {
-                "theme" => new.theme = index()?,
-                "terminal" => new.terminal = index()?,
+                "theme" => new.theme = index(THEMES)?,
+                "terminal" => new.terminal = index(TERMINALS)?,
                 "endpoint" => {
                     new.endpoint = format!("http://{}", oxe_control::launch::endpoint(value)?)
                 }
-                "auto_check" => new.auto_check = value.parse().map_err(|_| HELP)?,
+                "auto_check" => new.auto_check = value.parse().map_err(|_| help())?,
                 "login_hint_dismissed" => {
-                    new.login_hint_dismissed = value.parse().map_err(|_| HELP)?
+                    new.login_hint_dismissed = value.parse().map_err(|_| help())?
                 }
-                _ => return Err(HELP.into()),
+                _ => return Err(help()),
             }
             preferences::save(&old, &new).map_err(|e| e.to_string())?;
         }
-        _ => return Err(HELP.into()),
+        _ => return Err(help()),
     }
     println!(
         "{}",

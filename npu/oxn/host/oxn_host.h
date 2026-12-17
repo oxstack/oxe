@@ -74,8 +74,12 @@ int      oxn_host_free_last(struct oxn_host * h, int session, uint32_t slot, cha
 int      oxn_host_failed(const struct oxn_host * h);
 /* Teardown, always allowed: sessions in reverse order (last opened first). Per session: MUNMAP + fastrpc_munmap +
  * rpcmem_free of every buffer in reverse order, STOP, close, each on that session's own handle and domain id.
- * Frees h. NULL is a no-op. Also called at process exit (atexit) for a still-live object. */
-void     oxn_host_close(struct oxn_host * h);
+ * 0 frees h (NULL is a no-op), -1 retains a poisoned owner for retry,
+ * -2 retains a timed-out owner until exit. Do not use the device after close. */
+int oxn_host_close(struct oxn_host *h);
+/* Also release held resource mode and drain imports within the same deadline.
+ * -3 means the host closed but imported detach was uncertain. */
+int oxn_host_close_device(struct oxn_host *h, int held, int imports);
 
 /* Remove DSP/host mappings while retaining the allocation and CPU pointer.
  * Remap imports that same fd/slot; neither operation allocates or copies. */

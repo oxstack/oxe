@@ -172,6 +172,31 @@ struct Fleet {
     stopping: bool,
 }
 
+#[derive(Default)]
+struct Chat {
+    turns: Vec<Json>,
+    retry: Option<String>,
+    timings: Json,
+    ttft: Option<u128>,
+    // Dropping the task closes the callback receiver, including queued failures.
+    generation: Option<gpui::Task<()>>,
+}
+
+impl Chat {
+    fn leave_fleet(&mut self, fleet: &mut Fleet, busy: &mut Option<&'static str>) {
+        if std::mem::take(&mut fleet.route_chat) {
+            self.clear(busy);
+        }
+    }
+
+    fn clear(&mut self, busy: &mut Option<&'static str>) {
+        *self = Self::default();
+        if *busy == Some("Generating") {
+            *busy = None;
+        }
+    }
+}
+
 pub struct OxeArcadeView {
     fleet: Fleet,
     join_key: Entity<InputState>,
@@ -179,10 +204,9 @@ pub struct OxeArcadeView {
     desktop: Option<Desktop>,
     engine: Option<Engine>,
     events: Option<gpui::Task<()>>,
-    retry: Option<String>,
+    chat: Chat,
     cli_binary: std::path::PathBuf,
     cli_on_path: bool,
-    saved: Settings,
     settings: Settings,
     p: Palette,
     page: Page,
@@ -198,10 +222,7 @@ pub struct OxeArcadeView {
     hub: Entity<InputState>,
     mesh: Entity<InputState>,
     source: Entity<InputState>,
-    turns: Vec<Json>,
     temperature: u8,
-    timings: Json,
-    ttft: Option<u128>,
     wave: Vec<f32>,
     png: Option<Arc<Image>>,
     resolution: usize,
@@ -348,6 +369,7 @@ impl OxeArcadeView {
         if self.desktop.is_none() {
             return;
         }
+        let addr = control::address(&self.settings.endpoint);
         let enable = !item.enabled();
         self.busy = Some("Changing login settings");
         let mut child = if item == Item::Engine && enable {
@@ -359,7 +381,7 @@ impl OxeArcadeView {
             let (result, child) = cx
                 .background_executor()
                 .spawn(async move {
-                    let result = autostart::change(item, enable, &mut child);
+                    let result = autostart::change(item, enable, addr, &mut child);
                     (result, child)
                 })
                 .await;
@@ -376,10 +398,8 @@ impl OxeArcadeView {
                             Item::Arcade => d.login = enable,
                             Item::Engine => {
                                 d.background = enable;
-                                v.settings.login_hint_dismissed = true;
-                                v.save();
-                                if enable && let Some(addr) = control::address(&v.settings.endpoint)
-                                {
+                                let _ = v.save(|s| s.login_hint_dismissed = true);
+                                if enable && let Some(addr) = addr {
                                     v.snapshot = None;
                                     v.wait_for_engine(addr, false, cx);
                                 } else {
@@ -420,7 +440,6 @@ impl OxeArcadeView {
             }),
             cli_binary: terminal::resolve_sibling_oxe(),
             cli_on_path: terminal::on_path(),
-            saved: settings.clone(),
             p: settings.palette(),
             settings,
             page: Page::Home,
@@ -428,16 +447,13 @@ impl OxeArcadeView {
             mode: Mode::Chat,
             engine: None,
             events: None,
-            retry: None,
+            chat: Chat::default(),
             snapshot: None,
             model: String::new(),
             node: 0,
             busy: None,
             note: String::new(),
-            turns: vec![],
             temperature: 6,
-            timings: Json::Null,
-            ttft: None,
             wave: vec![],
             png: None,
             resolution: 0,
@@ -544,7 +560,7 @@ impl OxeArcadeView {
         self.fleet.polling = None;
         self.fleet.master = None;
         self.fleet.topology = Json::Null;
-        self.fleet.route_chat = false;
+        self.chat.leave_fleet(&mut self.fleet, &mut self.busy);
         self.node = 0;
     }
 
@@ -636,7 +652,7 @@ impl OxeArcadeView {
         let Some(addr) = control::address(&self.settings.endpoint) else {
             return;
         };
-        if self.desktop.is_some() && Item::Engine.enabled() && addr.port() == 8090 {
+        if self.desktop.is_some() && Item::Engine.enabled() && autostart::configured(addr) {
             self.wait_for_engine(addr, true, cx);
             return;
         }
@@ -674,7 +690,7 @@ impl OxeArcadeView {
         let url = self.settings.endpoint.clone();
         self.work("Starting", cx, move |tx| {
             if background {
-                autostart::start_background()?;
+                autostart::start_background(addr)?;
             }
             for _ in 0..50 {
                 if std::net::TcpStream::connect_timeout(
@@ -696,6 +712,38 @@ impl OxeArcadeView {
         let sub = control::subscribe(addr);
         self.events = Some(cx.spawn(async move |this, cx| {
             while let Ok(update) = sub.updates.recv().await {
+                // Serialize refreshes with this subscription. Switching endpoints
+                // drops the task, so an old response cannot replace the new catalog.
+                if matches!(update, control::Update::Catalog) {
+                    let result = cx
+                        .background_executor()
+                        .spawn(async move { client::catalog(addr) })
+                        .await;
+                    if this
+                        .update(cx, |v, cx| {
+                            let Some(s) = &mut v.snapshot else {
+                                return;
+                            };
+                            match result {
+                                Ok((models, integrations)) => {
+                                    s.models = models;
+                                    s.integrations = integrations;
+                                    let previous = v.model.clone();
+                                    v.select_mode(v.mode);
+                                    if v.model != previous {
+                                        v.clear_chat();
+                                    }
+                                }
+                                Err(e) => v.note = format!("Catalog refresh failed: {e}"),
+                            }
+                            cx.notify();
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                    continue;
+                }
                 if this
                     .update(cx, |v, cx| {
                         let Some(s) = &mut v.snapshot else {
@@ -706,6 +754,7 @@ impl OxeArcadeView {
                                 s.local = local;
                                 s.jobs = jobs;
                             }
+                            control::Update::Catalog => unreachable!(),
                             control::Update::Status(local) => s.local = local,
                             control::Update::Jobs(jobs) => s.jobs = jobs,
                             control::Update::Disconnected(e) => {
@@ -778,7 +827,7 @@ impl OxeArcadeView {
                 let _ = tx.send_blocking(Event::Failed(e.to_string()));
             }
         });
-        cx.spawn(async move |this, cx| {
+        let callbacks = cx.spawn(async move |this, cx| {
             let mut follow_up = None;
             while let Ok(event) = rx.recv().await {
                 if matches!(event, Event::Registered | Event::Offline) {
@@ -803,8 +852,12 @@ impl OxeArcadeView {
                 }
                 cx.notify()
             });
-        })
-        .detach();
+        });
+        if label == "Generating" {
+            self.chat.generation = Some(callbacks);
+        } else {
+            callbacks.detach();
+        }
     }
     fn receive(&mut self, event: Event, cx: &mut Context<Self>) {
         match event {
@@ -849,8 +902,9 @@ impl OxeArcadeView {
             }
             Event::Failed(msg) => {
                 if self.busy == Some("Generating") {
-                    self.turns.pop();
-                    self.retry = self
+                    self.chat.turns.pop();
+                    self.chat.retry = self
+                        .chat
                         .turns
                         .pop()
                         .and_then(|t| t["content"].as_str().map(str::to_owned));
@@ -882,15 +936,18 @@ impl OxeArcadeView {
                 self.note = msg
             }
             Event::Delta(text, ms) => {
-                self.ttft.get_or_insert(ms);
-                if let Some(Json::String(s)) =
-                    self.turns.last_mut().and_then(|t| t.get_mut("content"))
+                self.chat.ttft.get_or_insert(ms);
+                if let Some(Json::String(s)) = self
+                    .chat
+                    .turns
+                    .last_mut()
+                    .and_then(|t| t.get_mut("content"))
                 {
                     s.push_str(&text)
                 }
                 self.chat_scroll.scroll_to_bottom();
             }
-            Event::Timings(t) => self.timings = t,
+            Event::Timings(t) => self.chat.timings = t,
             Event::Wave(samples) => self.wave = samples,
             Event::Image(png) => {
                 self.png = Some(Arc::new(Image::from_bytes(ImageFormat::Png, png)))
@@ -956,22 +1013,26 @@ impl OxeArcadeView {
         let model = &self.model;
         let (path, payload, label) = match self.mode {
             Mode::Chat => {
-                self.ttft = None;
-                self.timings = Json::Null;
-                if self.turns.len() >= 64 {
+                self.chat.ttft = None;
+                self.chat.timings = Json::Null;
+                if self.chat.turns.len() >= 64 {
                     self.note = "Start a new chat after 32 turns.".into();
                     return;
                 }
-                self.retry = None;
-                self.turns.push(json!({"role":"user","content":prompt}));
+                self.chat.retry = None;
+                self.chat
+                    .turns
+                    .push(json!({"role":"user","content":prompt}));
                 let mut body = json!({
-                    "model":model,"messages":self.turns,"temperature":self.temperature as f32/10.,
+                    "model":model,"messages":self.chat.turns,"temperature":self.temperature as f32/10.,
                     "stream":true,"stream_options":{"include_usage":true}
                 });
                 if self.selected()["mode"] == "strict" {
                     body["oxe_mode"] = json!("strict");
                 }
-                self.turns.push(json!({"role":"assistant","content":""}));
+                self.chat
+                    .turns
+                    .push(json!({"role":"assistant","content":""}));
                 if let Some(window) = composer {
                     self.prompt.update(cx, |s, cx| s.set_value("", window, cx));
                 }
@@ -1049,6 +1110,28 @@ impl OxeArcadeView {
         })
         .detach()
     }
+}
+
+#[test]
+fn chat_reset_invalidates_generation_and_retry() {
+    let mut chat = Chat {
+        turns: vec![json!("private")],
+        retry: Some("private".into()),
+        generation: Some(gpui::Task::ready(())),
+        ..Default::default()
+    };
+    let mut busy = Some("Generating");
+    let mut fleet = Fleet::default();
+    chat.leave_fleet(&mut fleet, &mut busy);
+    assert!(chat.generation.is_some() && !chat.turns.is_empty());
+    fleet.route_chat = true;
+    chat.leave_fleet(&mut fleet, &mut busy);
+    assert!(!fleet.route_chat);
+    assert!(chat.turns.is_empty() && chat.retry.is_none() && chat.generation.is_none());
+    assert!(busy.is_none());
+    busy = Some("Connecting");
+    chat.clear(&mut busy);
+    assert_eq!(busy, Some("Connecting"));
 }
 
 #[test]

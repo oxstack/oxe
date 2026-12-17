@@ -362,6 +362,25 @@ fn worker_interleaved_equals_alone_stop_strings_and_context_end() {
 }
 
 #[test]
+fn resumed_request_recovers_original_verify_budget() {
+    let tok = synthetic_tokenizer();
+    let mut w = stub_worker(&tok, 4096);
+    let a = prompt(&tok, "A: long reply");
+    let mut run = w.generate_start(&a, &greedy(50)).unwrap();
+    assert!(w
+        .generate_slice(&tok, &a, &greedy(50), &mut run, &mut |_| true, &mut || true)
+        .unwrap()
+        .is_none());
+    w.generate(&tok, &prompt(&tok, "B"), &greedy(2), &mut |_| true)
+        .unwrap();
+    w.generate_slice(&tok, &a, &greedy(50), &mut run, &mut |_| true, &mut || {
+        false
+    })
+    .unwrap();
+    assert_eq!(w.engine.resumed, Some((a.len(), 50)));
+}
+
+#[test]
 fn without_a_park_budget_a_run_never_yields_and_stays_exact() {
     let tok = synthetic_tokenizer();
     let a = prompt(&tok, "A: no room to hold me. ");

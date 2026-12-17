@@ -252,6 +252,12 @@ pub trait Engine: Send + 'static {
     /// Request policy stays fixed even when copy verification temporarily
     /// switches to strict or sampling falls back to lazy row verification.
     fn set_strict_greedy(&mut self, _enabled: bool) {}
+
+    /// Restore request-local decode bounds after a fair scheduling switch.
+    fn resume_request(&mut self, _prompt: usize, _predict: i64) {}
+
+    /// Publish a verified suffix token only when the output loop consumes its row.
+    fn consume_spec_token(&mut self, _token: u32) {}
     /// Limit automatic proposals to workloads measured on the current backend.
     fn auto_horizon_eligible(&self, _short_edit: bool) -> bool {
         false
@@ -508,6 +514,8 @@ pub trait Engine: Send + 'static {
 pub struct StubEngine {
     #[cfg(test)]
     pub resident_calls: Option<usize>,
+    #[cfg(test)]
+    pub resumed: Option<(usize, i64)>,
     pub n_ctx: usize,
     pub n_vocab: usize,
     pub eos: u32,
@@ -581,6 +589,8 @@ impl StubEngine {
             released_accelerators: 0,
             #[cfg(test)]
             resident_calls: None,
+            #[cfg(test)]
+            resumed: None,
         }
     }
 
@@ -624,6 +634,10 @@ impl StubEngine {
 }
 
 impl Engine for StubEngine {
+    #[cfg(test)]
+    fn resume_request(&mut self, prompt: usize, predict: i64) {
+        self.resumed = Some((prompt, predict));
+    }
     #[cfg(test)]
     fn resident_prompt(&self, rows: usize) -> bool {
         self.resident_calls.is_some() && rows >= 128 && self.n_past() == 0

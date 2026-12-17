@@ -750,11 +750,17 @@ impl QType {
     }
     /// Bytes of one row of `k` columns.
     pub const fn row_bytes(self, k: usize) -> usize {
-        k / self.qk() * self.block_bytes()
+        (k / self.qk())
+            .checked_mul(self.block_bytes())
+            .expect("row size overflow")
     }
     /// Byte offset of interleaved row group containing `row` (a multiple of nr()).
     pub const fn group_offset(self, row: usize, k: usize) -> usize {
-        row / self.nr() * (k / self.qk()) * self.block_x_bytes()
+        (row / self.nr())
+            .checked_mul(k / self.qk())
+            .expect("group overflow")
+            .checked_mul(self.block_x_bytes())
+            .expect("group size overflow")
     }
 }
 
@@ -762,7 +768,12 @@ impl QType {
 /// expect (exactly ggml's `repack_<t>_to_<t>_<n>_bl` loop).
 #[expect(clippy::manual_is_multiple_of)]
 pub fn repack(ty: QType, src: &[u8], dst: &mut [u8], nrows: usize, k: usize) {
-    let bytes = nrows * ty.row_bytes(k);
+    assert!(k > 0 && nrows > 0);
+    let n = i64::try_from(nrows).expect("repack rows");
+    let kk = i64::try_from(k).expect("repack columns");
+    let bytes = nrows
+        .checked_mul(ty.row_bytes(k))
+        .expect("repack size overflow");
     assert!(
         nrows % ty.nr() == 0 && k % ty.qk() == 0,
         "repack needs nrows % {} == 0 and k % {} == 0",
@@ -772,7 +783,7 @@ pub fn repack(ty: QType, src: &[u8], dst: &mut [u8], nrows: usize, k: usize) {
     assert!(src.len() >= bytes && dst.len() >= bytes);
     // SAFETY: both buffers hold at least nrows*k worth of blocks (checked above).
     let rc = unsafe {
-        let (s, d, n, kk) = (src.as_ptr(), dst.as_mut_ptr(), nrows as i64, k as i64);
+        let (s, d) = (src.as_ptr(), dst.as_mut_ptr());
         match ty {
             QType::Q3K => ffi::oxe_repack_q3_K_8x8(s, d, n, kk),
             QType::Q4K => ffi::oxe_repack_q4_K_8x8(s, d, n, kk),
@@ -807,7 +818,10 @@ pub fn quantize_q8k(x: &[f32], y: &mut [BlockQ8K]) {
 #[expect(clippy::manual_is_multiple_of)]
 pub unsafe fn gemv_raw(ty: QType, k: usize, out: *mut f32, w: *const u8, a: *const u8, nc: usize) {
     debug_assert!(nc % ty.nr() == 0 && k % ty.qk() == 0);
-    let (k, nc) = (k as c_int, nc as c_int);
+    let (k, nc) = (
+        c_int::try_from(k).expect("columns"),
+        c_int::try_from(nc).expect("rows"),
+    );
     match ty {
         QType::Q3K => ffi::ggml_gemv_q3_K_8x8_q8_K(k, out, 0, w, a, 1, nc),
         QType::Q4K => ffi::ggml_gemv_q4_K_8x8_q8_K(k, out, 0, w, a, 1, nc),
@@ -934,7 +948,10 @@ pub unsafe fn gemv_1lane_raw(
     if wave6_decode(ty, k, out, w, a, nc) {
         return;
     }
-    let (k_i, nc_i) = (k as c_int, nc as c_int);
+    let (k_i, nc_i) = (
+        c_int::try_from(k).expect("columns"),
+        c_int::try_from(nc).expect("rows"),
+    );
     match ty {
         QType::Q4K => ffi::oxe_vl_q4k_1lane(k_i, out, w, a, nc_i),
         QType::Q5K => ffi::oxe_vl_q5k_1lane(k_i, out, w, a, nc_i),
@@ -1461,7 +1478,9 @@ pub fn gemv_lanes_top1(
 pub fn gemv(ty: QType, k: usize, out: &mut [f32], w: &[u8], a: &[u8]) {
     let nc = out.len();
     assert!(nc % ty.nr() == 0 && k % ty.qk() == 0);
-    assert!(w.len() >= nc * ty.row_bytes(k) && a.len() >= ty.act().bytes(k));
+    assert!(k > 0 && nc > 0 && c_int::try_from(k).is_ok() && c_int::try_from(nc).is_ok());
+    let bytes = nc.checked_mul(ty.row_bytes(k)).expect("gemv size overflow");
+    assert!(w.len() >= bytes && a.len() >= ty.act().bytes(k));
     // SAFETY: sizes checked above.
     unsafe { gemv_raw(ty, k, out.as_mut_ptr(), w.as_ptr(), a.as_ptr(), nc) }
 }
@@ -1471,8 +1490,13 @@ pub fn gemv(ty: QType, k: usize, out: &mut [f32], w: &[u8], a: &[u8]) {
 pub fn gemv_generic(ty: QType, k: usize, out: &mut [f32], w: &[u8], a: &[u8]) {
     let nc = out.len();
     assert!(nc % ty.nr() == 0 && k % ty.qk() == 0);
-    assert!(w.len() >= nc * ty.row_bytes(k) && a.len() >= ty.act().bytes(k));
-    let (kk, ncc) = (k as c_int, nc as c_int);
+    assert!(k > 0 && nc > 0 && c_int::try_from(k).is_ok() && c_int::try_from(nc).is_ok());
+    let bytes = nc.checked_mul(ty.row_bytes(k)).expect("gemv size overflow");
+    assert!(w.len() >= bytes && a.len() >= ty.act().bytes(k));
+    let (kk, ncc) = (
+        c_int::try_from(k).expect("columns"),
+        c_int::try_from(nc).expect("rows"),
+    );
     let (o, wp, ap) = (out.as_mut_ptr(), w.as_ptr(), a.as_ptr());
     // SAFETY: sizes checked above.
     unsafe {
@@ -1489,9 +1513,11 @@ pub fn gemv_generic(ty: QType, k: usize, out: &mut [f32], w: &[u8], a: &[u8]) {
 /// Row-major reference: dot of one un-repacked weight row with an activation row.
 #[expect(clippy::manual_is_multiple_of)]
 pub fn vec_dot_generic(ty: QType, k: usize, row: &[u8], a: &[u8]) -> f32 {
-    assert!(k % ty.qk() == 0 && row.len() >= ty.row_bytes(k) && a.len() >= ty.act().bytes(k));
+    let kk = c_int::try_from(k).expect("columns");
+    assert!(
+        k > 0 && k % ty.qk() == 0 && row.len() >= ty.row_bytes(k) && a.len() >= ty.act().bytes(k)
+    );
     let mut s = 0f32;
-    let kk = k as c_int;
     let (r, ap) = (row.as_ptr(), a.as_ptr());
     // SAFETY: sizes checked above; nrc = 1 writes one float.
     unsafe {
@@ -2407,4 +2433,31 @@ mod native_expert_tests {
             assert!(out[0].is_finite());
         }
     }
+}
+
+#[test]
+fn repack_unaligned_slices() {
+    for ty in [QType::Q3K, QType::Q4K, QType::Q5K, QType::Q6K, QType::Q8_0] {
+        let bytes = ty.row_bytes(512) * 16;
+        let input: Vec<_> = (0..bytes).map(|i| i as u8).collect();
+        let mut expected = vec![0; bytes];
+        repack(ty, &input, &mut expected, 16, 512);
+        let mut offset = vec![0];
+        offset.extend_from_slice(&input);
+        let mut out = vec![0; bytes + 1];
+        repack(ty, &offset[1..], &mut out[1..], 16, 512);
+        assert_eq!(&out[1..], expected);
+    }
+}
+
+#[test]
+#[should_panic(expected = "repack size overflow")]
+fn oversized_repack() {
+    repack(QType::Q4K, &[], &mut [], 1usize << (usize::BITS - 4), 256);
+}
+
+#[test]
+#[should_panic]
+fn oversized_gemv() {
+    gemv(QType::Q8_0, 1usize << 31, &mut [0.; 4], &[], &[]);
 }

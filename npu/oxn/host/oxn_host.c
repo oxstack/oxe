@@ -7,6 +7,7 @@
 #include <limits.h>
 #include <pthread.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -71,6 +72,7 @@ struct oxn_sess {
 };
 
 struct oxn_host {
+    int closing, close_held, close_imports, detach_error;
     uint64_t invoke_count;
     size_t window_limit; /* opt-in per-PD mapped VA cap; zero preserves legacy probes */
     void * lib;
@@ -90,8 +92,19 @@ struct oxn_host {
     struct oxn_sess s[OXN_HOST_MAX_SESSIONS];
 };
 
-static struct oxn_host * g_host;   /* the live object: one per process; the atexit handler closes it */
+static _Atomic(struct oxn_host *) g_host;   /* the live object: one per process; the atexit handler closes it */
 static int g_atexit_set;
+
+/* Never cancel a thread inside FastRPC. A timed-out owner remains registered. */
+#ifndef OXN_CLOSE_SECONDS
+#define OXN_CLOSE_SECONDS 10
+#endif
+static int bounded_join(pthread_t thread, int seconds) {
+    struct timespec until;
+    if (clock_gettime(CLOCK_MONOTONIC, &until)) return -1;
+    until.tv_sec += seconds;
+    return pthread_clockjoin_np(thread, NULL, CLOCK_MONOTONIC, &until);
+}
 
 static double now_s(void) {
     struct timespec t;
@@ -179,13 +192,14 @@ static void *stream_rpc(void *arg) {
 }
 
 static int stream_join(struct oxn_sess *s) {
-    pthread_join(s->thread, NULL);
+    if (bounded_join(s->thread, 2)) return -1;
     s->running = 0;
     return s->error ? -1 : 0;
 }
 
 static int stream_cmd(struct oxn_sess *s, const struct oxn_cmd *cmd, struct oxn_rsp *rsp) {
     const int stop = cmd->op == OXN_OP_STOP;
+    const double deadline = now_s() + (stop ? 2.0 : 30.0);
     if (s->running && __atomic_load_n(&s->done, __ATOMIC_ACQUIRE)) {
         if (stream_join(s) || s->last != s->seq) return -1;
     }
@@ -231,6 +245,7 @@ static int stream_cmd(struct oxn_sess *s, const struct oxn_cmd *cmd, struct oxn_
                 break;
             }
             if (++spins == 4096) {
+                if (now_s() >= deadline) return -1;
                 nanosleep(&(struct timespec){ .tv_nsec = 10000 }, NULL);
                 spins = 0;
             }
@@ -242,7 +257,7 @@ static int stream_stop(struct oxn_sess *s) {
     struct oxn_cmd stop = { .op = OXN_OP_STOP, .ver = OXN_PROTO_VER };
     struct oxn_rsp rsp = { .magic = OXN_MAGIC, .op = OXN_OP_STOP };
     int rc = stream_cmd(s, &stop, &rsp);
-    if (s->running) stream_join(s);
+    if (s->running && stream_join(s)) return -1;
     if (rsp.magic != OXN_MAGIC || rsp.op != OXN_OP_STOP || rsp.status) return -1;
     return rc;
 }
@@ -292,7 +307,7 @@ static int raw_cmd(struct oxn_host * h, int si, uint32_t op, const uint32_t * a,
 #endif
     {
 #ifdef __aarch64__
-        if (s->running && stream_stop(s) && check) return fail(h, err, errlen, "stream stop failed");
+        if (s->running && stream_stop(s)) return fail(h, err, errlen, "stream stop failed");
 #endif
         __atomic_fetch_add(&h->invoke_count, 1, __ATOMIC_RELAXED);
         rc = h->invoke(s->handle, OXN_SC_CMD, ra);
@@ -569,7 +584,8 @@ static int session_start(struct oxn_host * h, int si, int n_sessions, char * err
 }
 
 static void oxn_host_atexit(void) {
-    if (g_host) oxn_host_close(g_host);
+    struct oxn_host *h = g_host;
+    if (h && !h->closing) oxn_host_close(h);
 }
 
 int oxn_host_open(struct oxn_host ** out, int n_sessions, char * err, size_t errlen) {
@@ -584,10 +600,15 @@ int oxn_host_open(struct oxn_host ** out, int n_sessions, char * err, size_t err
         set_err(err, errlen, "device run refused: OXN_ATTENDED=1 not set (attended tickets only)");
         return -2;
     }
-    if (g_host) { set_err(err, errlen, "a session is already open in this process"); return -2; }
     struct oxn_host * h = calloc(1, sizeof *h);
     if (!h) { set_err(err, errlen, "out of memory"); return -1; }
 
+    struct oxn_host *expected = NULL;
+    if (!atomic_compare_exchange_strong(&g_host, &expected, h)) {
+        free(h);
+        set_err(err, errlen, "FastRPC session already open or poisoned after incomplete shutdown");
+        return -2;
+    }
     int rc = load_lib(h, err, errlen);
     for (int si = 0; !rc && si < n_sessions; si++) {
         h->n = si + 1;   /* counted before the attempt, so a partial session is torn down by oxn_host_close */
@@ -602,7 +623,6 @@ int oxn_host_open(struct oxn_host ** out, int n_sessions, char * err, size_t err
         oxn_host_close(h);
         return rc;
     }
-    g_host = h;
     *out = h;
     return 0;
 }
@@ -791,14 +811,17 @@ int oxn_host_free_last(struct oxn_host * h, int session, uint32_t slot, char * e
     return 0;
 }
 
-void oxn_host_close(struct oxn_host * h) {
-    if (!h) return;
-    if (g_host == h) g_host = NULL;
-    /* teardown is allowed after a failure: direct invokes, errors ignored. Sessions in reverse order. */
+static void *close_worker(void *arg) {
+    struct oxn_host *h = arg;
+    if (h->close_held >= 0 && !h->failed)
+        oxn_host_set_resmode(h, h->close_held, OXN_RES_PEROP, NULL, 0);
+    if (h->close_imports && oxn_host_drain_weights(h, NULL, 0))
+        h->detach_error = 1;
     for (int si = h->n - 1; si >= 0; si--) {
         struct oxn_sess * s = &h->s[si];
 #ifdef __aarch64__
-        if (s->ring && s->running) stream_stop(s);
+        /* A live invoke can still access the ring and every mapping. */
+        if (s->running && stream_stop(s) && s->running) return NULL;
 #endif
         for (int i = (int) s->nbuf - 1; i >= 0; i--) {
             struct oxn_buf * b = &s->bufs[i];
@@ -828,13 +851,46 @@ void oxn_host_close(struct oxn_host * h) {
             b->p = NULL;
         }
 #ifdef __aarch64__
-        if (!s->handle_open && s->ring) h->free_(s->ring);
+        if (!s->handle_open && s->ring) { h->free_(s->ring); s->ring = NULL; }
 #endif
     }
-    for (int i = 0; i < h->n; i++) if (h->s[i].handle_open) return;
-    /* Balance load_lib even after partial symbol lookup. Unconfirmed sessions retain their reference above. */
+    return NULL;
+}
+
+/* The whole driver sequence, including synchronous STOP, unmap and remote
+ * close, runs under one deadline. No pointers into the caller's stack escape. */
+int oxn_host_close_device(struct oxn_host *h, int held, int imports) {
+    if (!h) return 0;
+    if (h != g_host || h->closing) return -1;
+    h->closing = 1;
+    h->close_held = held;
+    h->close_imports = imports;
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, close_worker, h)) {
+        h->failed = 1;
+        h->closing = 0;
+        return -1;
+    }
+    if (bounded_join(thread, OXN_CLOSE_SECONDS)) {
+        pthread_detach(thread);
+        return -2; /* No further access to worker-owned fields. */
+    }
+    for (int i = 0; i < h->n; i++) {
+        if (h->s[i].handle_open || h->s[i].running) {
+            h->failed = 1;
+            h->closing = 0; /* explicit retry or atexit can recover */
+            return -1;
+        }
+    }
+    const int status = h->detach_error ? -3 : 0;
     if (h->lib) dlclose(h->lib);
+    g_host = NULL;
     free(h);
+    return status;
+}
+
+int oxn_host_close(struct oxn_host *h) {
+    return oxn_host_close_device(h, -1, 0);
 }
 
 /* Independent CPU allocation pool. No remote session, DSP map, or power call.

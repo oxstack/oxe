@@ -239,9 +239,9 @@ impl Fair {
 struct Running<'a>(&'a Mutex<Option<Arc<AtomicBool>>>);
 
 impl<'a> Running<'a> {
-    fn set(m: &'a Mutex<Option<Arc<AtomicBool>>>, f: &Arc<AtomicBool>) -> Running<'a> {
-        *m.lock().unwrap_or_else(|p| p.into_inner()) = Some(f.clone());
-        Running(m)
+    fn set<E: Engine>(st: &'a State<E>, f: &Arc<AtomicBool>) -> Result<Self, GenError> {
+        crate::service::register_running(&st.running, &st.shutting_down, f.clone())?;
+        Ok(Running(&st.running))
     }
 }
 
@@ -271,27 +271,38 @@ pub(crate) fn run_sliced<E: Engine>(
     if let Some(pr) = &gp.progress {
         pr.fair.store(true, Ordering::Relaxed);
     }
+    gp.cancel = Some(flag.clone());
     let ticket = fair.enter(flag.clone());
+    // Registration precedes this check, so shutdown either sees our ticket or closes entry.
+    if st.shutting_down.load(Ordering::SeqCst) {
+        return Err(GenError::Cancelled);
+    }
     if !fair.wait_turn(&ticket, &flag) {
         return Err(GenError::Cancelled); // the client left while queued
     }
     let mut w = st.lock_worker();
-    if gp.cancelled() {
+    if gp.cancelled() || st.shutting_down.load(Ordering::SeqCst) {
         return Err(GenError::Cancelled);
     }
     // queue time: until the generation first holds the worker (the later suspensions are fair_wait_ms)
     gp.queue_ms = crate::generate::ms_since(queued);
     if gp.ephemeral || gp.n_predict == 0 {
-        let _running = Running::set(&st.running, &flag);
+        let _running = Running::set(st, &flag)?;
         return w.generate(&st.tok, prompt, gp, on_partial);
     }
     let mut run = {
-        let _running = Running::set(&st.running, &flag);
+        let _running = Running::set(st, &flag)?;
         w.generate_start(prompt, gp)?
     };
     loop {
         let r = {
-            let _running = Running::set(&st.running, &flag);
+            let _running = match Running::set(st, &flag) {
+                Ok(guard) => guard,
+                Err(e) => {
+                    w.generate_abort(run);
+                    return Err(e);
+                }
+            };
             let q = fair.quantum();
             let eff = q.map(|q| Fair::effective_quantum(q, run.switch_ms()));
             let t0 = Instant::now();
