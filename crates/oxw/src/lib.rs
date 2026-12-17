@@ -1,4 +1,6 @@
 //! OXW1. Inputs and mapped cache inodes must remain immutable during use.
+pub mod dense;
+pub use dense::{is_fast_dense_backbone_tensor, DensePrecisionProfile};
 mod layout;
 mod source;
 use gguf::GgmlType;
@@ -250,7 +252,7 @@ fn check_padding(data: &[u8], end: u64) -> Result<u64> {
 }
 
 fn validate(data: &[u8], target: &str, sha: &[u8; 32]) -> Result<(Vec<Entry>, Activity)> {
-    ensure(TARGETS.contains(&target) && data.len() >= PAGE)?;
+    ensure((TARGETS.contains(&target) || dense::profile(target).is_some()) && data.len() >= PAGE)?;
     let count = get(data, 64);
     let used = Activity {
         experts: get(data, 72),

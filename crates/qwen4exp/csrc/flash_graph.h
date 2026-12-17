@@ -146,6 +146,7 @@ void fg_ctx_profile_reset(fg_ctx * c);
 // per-stage wall time of fg_decode since the last reset, ms: graph build, gallocr, inputs, compute; [4] = calls
 void fg_ctx_timing(fg_ctx * c, double * out5, int reset);
 // one-token decodes reuse the previous call's graph + allocation while the shape is unchanged (default on)
+void fg_ctx_set_dense(fg_ctx * c, int on);
 void fg_ctx_set_graph_reuse(fg_ctx * c, int on);
 // S-b executor: model-free bitwise check vs ggml_graph_compute (0 = pass); stats = graphs scheduled, nodes, barriers
 int fg_selftest_exec(int nth);

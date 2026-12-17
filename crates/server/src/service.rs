@@ -167,7 +167,7 @@ impl<E: Engine> State<E> {
     pub fn new(cfg: Config, tok: Tokenizer, mut worker: Worker<E>) -> Result<State<E>, String> {
         let strict_tokens = crate::generate::collect_strict_tokens(&tok);
         worker.engine.set_strict_tokens(&strict_tokens);
-        let lock_tiers = crate::generate::build_token_lock_tiers(&tok);
+        let lock_tiers = crate::generate::build_lock_table(&tok, worker.engine.hard_lock_syntax());
         worker.engine.set_token_lock_tiers(&lock_tiers);
         let bos = tok
             .bos

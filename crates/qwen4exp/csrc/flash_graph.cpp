@@ -378,6 +378,8 @@ static_assert(sizeof(FgQsaEnvelope) == 1028);
 extern "C" bool fg_qsa_exact_enabled();
 
 struct fg_ctx {
+    std::vector<Layer> dense_layers;
+    bool dense_active = false;
 #ifdef __APPLE__
     MetalStep *step=nullptr;
     bool stepVerify=false;
@@ -10917,6 +10919,7 @@ struct G {
     uint32_t n_pool;      // kpool_pad(n_pool_real)
     uint32_t n_new_g;     // new pools to (re)pool, padded
     uint32_t n_sel;
+    const Layer *projection_layers = c.dense_active ? c.dense_layers.data() : m.layers;
     // inputs
     ggml_tensor *inp_tokens, *inp_pos, *inp_pos_last = nullptr, *inp_out_ids, *ple_rows, *k_idxs, *v_idxs, *idx_k_idxs, *s_copy;
     ggml_tensor *pool_cells, *pool_idxs, *pool_mask, *tail_idxs, *new_pool_idxs, *new_pool_flat, *new_pool_rep, *new_pool_pos;
@@ -11635,7 +11638,7 @@ struct G {
 
     ggml_tensor * build_ple(ggml_tensor * emb, ggml_tensor * hidden, int il) {
         const int64_t hc_dim = HC * m.shape.embedding;
-        const Layer & L = m.layers[il];
+        const Layer & L = projection_layers[il];
         ggml_tensor * key = mm(L.ple_key, emb);
         cb(key, "ple_key_mm", il);
         ggml_tensor * value = mm(L.ple_value, emb);
@@ -11692,7 +11695,7 @@ struct G {
     // and newly-completed pool representatives; returns either the `qsa_pool_write` dependency token (when `use_pk`)
     // or the legacy `pooled_st` view `[IDX_D, n_cells]` for downstream scoring.
     ggml_tensor * build_qsa_kv_update(ggml_tensor * cur, int il, ggml_tensor * k_raw_pre = nullptr) {
-        const Layer & L = m.layers[il];
+        const Layer & L = projection_layers[il];
         ggml_tensor * k_raw = k_raw_pre ? k_raw_pre : mm(L.index_k_proj, cur);
         cb(k_raw, "indexer_k_raw", il);
         if (fg_compact_idx(m) && c.ik_tail[il] && c.pk_l[il] &&
@@ -11770,7 +11773,7 @@ struct G {
     }
 
     ggml_tensor * build_qsa_sel(ggml_tensor * cur, int il, ggml_tensor * k_raw_pre = nullptr, ggml_tensor * iq_3d_pre = nullptr) {
-        const Layer & L = m.layers[il];
+        const Layer & L = projection_layers[il];
         ggml_tensor * kv_upd = build_qsa_kv_update(cur, il, k_raw_pre);
         const bool use_pk = (kv_upd->op == GGML_OP_CUSTOM && c.pk_l[il] != nullptr);
         ggml_tensor * pooled_st = use_pk ? c.pk_l[il] : kv_upd;
@@ -11903,7 +11906,7 @@ struct G {
     // KV- and indexer-cache-only attention update for MTP catch-up (`want == 0`):
     // skips Q projection, indexer query/scoring/top-k, attention, gating, and Wo.
     void build_layer_attn_kv_only(ggml_tensor * cur, int il) {
-        const Layer & L = m.layers[il];
+        const Layer & L = projection_layers[il];
         int sections[4] = {11, 11, 10, 0};
         build_qsa_kv_update(cur, il);
         ggml_tensor * Kcur = mm(L.wk, cur);
@@ -11922,7 +11925,7 @@ struct G {
     // positions, then crops to the last row (`n_tokens - 1`) BEFORE Wq, indexer Q, QSA top-k,
     // attention, gating, and Wo — returning `[embd, 1]` directly (up to 6x less attn compute).
     ggml_tensor * build_layer_attn_q_last_only(ggml_tensor * cur, int il) {
-        const Layer & L = m.layers[il];
+        const Layer & L = projection_layers[il];
         int sections[4] = {11, 11, 10, 0};
         // 1. Update indexer KV + pooled keys and attention K/V cache for all `n_tokens` positions.
         ggml_tensor * kv_upd = build_qsa_kv_update(cur, il);
@@ -12037,7 +12040,7 @@ struct G {
     }
 
     ggml_tensor * build_layer_attn(ggml_tensor * cur, int il) {
-        const Layer & L = m.layers[il];
+        const Layer & L = projection_layers[il];
         // S-c P7 (fuse bit 32): Q/K/V projections, q/k norms and the gate split in one node; rope, KV writes, the
         // indexer and the fixed-chunk attention stay; POST = sigmoid(gate) * attention, wo (bitwise, model-free tested)
         ggml_tensor * fpre = nullptr;
@@ -12192,7 +12195,7 @@ struct G {
     }
 
     ggml_tensor * build_layer_attn_linear(ggml_tensor * cur, int il) {
-        const Layer & L = m.layers[il];
+        const Layer & L = projection_layers[il];
         const int64_t n_seqs = 1, n_seq_tokens = n_tokens;
         const int64_t head_k_dim = SSM_D, num_k_heads = SSM_KH, num_v_heads = m.shape.value_heads, head_v_dim = SSM_D;
         if ((c.opts.fuse & FG_FUSE_GDN) && c.opts.rs_view && rs_z < 0) {
@@ -12606,7 +12609,7 @@ struct G {
     }
 
     ggml_tensor * build_moe_ffn(ggml_tensor * cur, int il) {
-        const Layer & L = m.layers[il];
+        const Layer & L = projection_layers[il];
         ggml_tensor * cur_in = cur;
         fused_ffn_out = nullptr;
         FuseBarrier * rbar = (c.opts.fuse & FG_FUSE_ROUTER) ? c.fuse_barrier() : nullptr;
@@ -12766,7 +12769,7 @@ struct G {
         ggml_tensor * cur, int il,
         ggml_tensor * hc_res = nullptr, ggml_tensor * hc_inj = nullptr, bool * did_hc = nullptr) {
         if (did_hc) *did_hc = false;
-        const Layer & L = m.layers[il];
+        const Layer & L = projection_layers[il];
         shexp_pre = nullptr;
         // Overlap Hexagon HMX fused [ffn_gate_shexp || ffn_up_shexp] with CPU routed MoE across all 40 layers
         // during prefill (when P6 shexp_combine is inactive).
@@ -12855,7 +12858,7 @@ struct G {
     }
 
     ggml_tensor * build_shexp(ggml_tensor * cur, int il) {
-        const Layer & L = m.layers[il];
+        const Layer & L = projection_layers[il];
         // shared expert: build_ffn(SILU, PAR)
         ggml_tensor * tmp = mm(L.ffn_up_shexp, cur);
         cb(tmp, "ffn_up", il);
@@ -13351,7 +13354,7 @@ struct G {
     }
 
     std::pair<ggml_tensor *, ggml_tensor *> build_router_slice(ggml_tensor * cur, int64_t nt, int il) {
-        const Layer & L = m.layers[il];
+        const Layer & L = projection_layers[il];
         FuseBarrier * rbar = (c.opts.fuse & FG_FUSE_ROUTER) ? c.fuse_barrier() : nullptr;
         if (rbar) rbar->layer_idx = il;
         ggml_tensor * fr = rbar
@@ -13416,7 +13419,7 @@ struct G {
     }
 
     ggml_tensor * build_moe_sync_slice(ggml_tensor * cur3, ggml_tensor * selected_experts, int64_t nt, int il) {
-        const Layer & L = m.layers[il];
+        const Layer & L = projection_layers[il];
         ggml_tensor * experts = nullptr;
         if (c.expert_fn && ((c.opts.batch_min_tokens > 0 && nt >= c.opts.batch_min_tokens) || nt > c.per_tok_cap)) {
             c.calls[il] = {&c, il};
@@ -13459,7 +13462,7 @@ struct G {
     }
 
     ggml_tensor * build_qsa_kv_update_slice(ggml_tensor * cur, const MicroSlice & s, int il, ggml_tensor * k_raw_pre = nullptr) {
-        const Layer & L = m.layers[il];
+        const Layer & L = projection_layers[il];
         ggml_tensor * k_raw = k_raw_pre ? k_raw_pre : mm(L.index_k_proj, cur);
         cb(k_raw, "indexer_k_raw", il);
         if (fg_compact_idx(m) && c.ik_tail[il] && c.pk_l[il] &&
@@ -13538,7 +13541,7 @@ struct G {
     ggml_tensor * build_qsa_sel_slice(
         ggml_tensor * cur, const MicroSlice & s, int il,
         ggml_tensor * k_raw_pre = nullptr, ggml_tensor * iq_3d_pre = nullptr) {
-        const Layer & L = m.layers[il];
+        const Layer & L = projection_layers[il];
         ggml_tensor * kv_upd = build_qsa_kv_update_slice(cur, s, il, k_raw_pre);
         const bool use_pk = (kv_upd->op == GGML_OP_CUSTOM && c.pk_l[il] != nullptr);
         ggml_tensor * pooled_st = use_pk ? c.pk_l[il] : kv_upd;
@@ -13657,7 +13660,7 @@ struct G {
     ggml_tensor * build_gdn_cpu_slice(
         ggml_tensor * qkv_mixed, ggml_tensor * z, ggml_tensor * beta, ggml_tensor * gate,
         const MicroSlice & s, int il) {
-        const Layer & L = m.layers[il];
+        const Layer & L = projection_layers[il];
         const int64_t n_seqs = 1, n_seq_tokens = s.nt;
         const int64_t head_k_dim = SSM_D, num_k_heads = SSM_KH, num_v_heads = m.shape.value_heads, head_v_dim = SSM_D;
         ggml_tensor * conv_states_all = c.r_l[il];
@@ -13798,7 +13801,7 @@ struct G {
         ggml_tensor ** out_cur_opt = nullptr, ggml_tensor ** out_inj_opt = nullptr,
         PreHcNorm * next_hc_out = nullptr, ggml_tensor * next_w_norm = nullptr,
         ggml_tensor * next_w_inject = nullptr, int next_il = -1) {
-        const Layer & L = m.layers[il];
+        const Layer & L = projection_layers[il];
         const int64_t hc_dim = HC * m.shape.embedding;
         ggml_tensor * xn = nullptr;
         ggml_tensor * inject = nullptr;
@@ -13934,8 +13937,8 @@ struct G {
         }
         ggml_tensor * out = nullptr;
         const bool next_direct_ok = next_hc_out && next_il >= 0 && next_il < m.shape.layers &&
-                                    can_npu_hc_chain_weights(m.layers[next_il].hc_ffn_down, m.layers[next_il].hc_ffn_up, s.nt) &&
-                                    can_npu_hc_chain_weights(m.layers[next_il].hc_attn_down, m.layers[next_il].hc_attn_up, n_b);
+                                    can_npu_hc_chain_weights(projection_layers[next_il].hc_ffn_down, projection_layers[next_il].hc_ffn_up, s.nt) &&
+                                    can_npu_hc_chain_weights(projection_layers[next_il].hc_attn_down, projection_layers[next_il].hc_attn_up, n_b);
         if (next_hc_out && next_w_norm && next_w_inject &&
             try_build_hc_combine_norm_inject(res, attn_out, inject, next_w_norm, next_w_inject,
                                              s.nt, il, next_il, out, next_hc_out->xn, next_hc_out->inject,
@@ -13954,7 +13957,7 @@ struct G {
 
     // Single-slice FFN (used for Epilogue Layer last B when vmode == 2).
     ggml_tensor * build_single_slice_ffn(ggml_tensor * res, const MicroSlice & s, int il, PreHcNorm * pre_hc = nullptr) {
-        const Layer & L = m.layers[il];
+        const Layer & L = projection_layers[il];
         const int64_t hc_dim = HC * m.shape.embedding;
         ggml_tensor * xn = nullptr;
         ggml_tensor * inject = nullptr;
@@ -14039,8 +14042,8 @@ struct G {
         ggml_tensor * next_attn_w_inject = nullptr,
         int next_attn_il = -1,
         PendingFfnPost * defer_ffn_post_out = nullptr) {
-        const Layer & Lf = m.layers[il_ffn];
-        const Layer & La = m.layers[il_attn];
+        const Layer & Lf = projection_layers[il_ffn];
+        const Layer & La = projection_layers[il_attn];
         const int64_t hc_dim = HC * m.shape.embedding;
 
         // ---- Phase 1a: Interleaved HC-mix (FFN & Attn) + Router(FFN) ----
@@ -14410,11 +14413,11 @@ struct G {
         // Next half-step's FFN HC chain eligibility for Direct-to-NpuAct on M_attn's hc_post_norm_inject:
         const bool next_direct_ok =
             next_attn_hc_out && next_attn_il >= 0 && next_attn_il < m.shape.layers &&
-            can_npu_hc_chain_weights(m.layers[next_attn_il].hc_ffn_down, m.layers[next_attn_il].hc_ffn_up, s_attn.nt) &&
+            can_npu_hc_chain_weights(projection_layers[next_attn_il].hc_ffn_down, projection_layers[next_attn_il].hc_ffn_up, s_attn.nt) &&
             (next_attn_il == m.shape.layers - 1 ||
-             (can_npu_hc_chain_weights(m.layers[next_attn_il].hc_attn_down, m.layers[next_attn_il].hc_attn_up, s_ffn.nt) &&
+             (can_npu_hc_chain_weights(projection_layers[next_attn_il].hc_attn_down, projection_layers[next_attn_il].hc_attn_up, s_ffn.nt) &&
               (next_attn_il + 1 >= m.shape.layers ||
-               can_npu_hc_chain_weights(m.layers[next_attn_il + 1].hc_attn_down, m.layers[next_attn_il + 1].hc_attn_up, s_ffn.nt))));
+               can_npu_hc_chain_weights(projection_layers[next_attn_il + 1].hc_attn_down, projection_layers[next_attn_il + 1].hc_attn_up, s_ffn.nt))));
 
         if (!shexp_dn) {
             // Legacy 2-op shexp: HMX ffn_down_shexp(M_ffn) || CPU fused hc_post + next_hc_norm_inject(M_attn)
@@ -14555,7 +14558,7 @@ struct G {
 
         const int full_end = dual_mb ? (PLE_LAYER + 1) : (int) m.shape.layers;
         for (int il = 0; il < full_end; ++il) {
-            const Layer & L = m.layers[il];
+            const Layer & L = projection_layers[il];
             if (il == PLE_LAYER) res_hc = build_ple(ple_emb, res_hc, il);
             hc_mix attn_mix = build_hc_mix(res_hc, L.hc_attn_norm, L.hc_attn_down, L.hc_attn_up, L.hc_attn_inject, il, /*is_attn=*/true);
             ggml_tensor * cur = attn_mix.cur;
@@ -14622,7 +14625,7 @@ struct G {
             // Prologue: A enters Layer `l_start` Attention (fused with Layer `l_start` FFN hc_norm_inject)
             res_A = build_single_slice_attn(
                 res_A, sA, l_start, nullptr, nullptr,
-                &pre_hc_A, m.layers[l_start].hc_ffn_norm, m.layers[l_start].hc_ffn_inject, l_start);
+                &pre_hc_A, projection_layers[l_start].hc_ffn_norm, projection_layers[l_start].hc_ffn_inject, l_start);
 
             // Steady-state staggered DualPipe loop across Layers l_start .. l_last - 1
             for (int il = l_start; il < l_last; ++il) {
@@ -14631,7 +14634,7 @@ struct G {
                 build_dual_halfstep(
                     res_A, il, sA, res_B, il, sB,
                     &pre_hc_A, &pend_ffn_B,
-                    &pre_hc_B, m.layers[il].hc_ffn_norm, m.layers[il].hc_ffn_inject, il,
+                    &pre_hc_B, projection_layers[il].hc_ffn_norm, projection_layers[il].hc_ffn_inject, il,
                     (tap_slot >= 0) ? nullptr : &pend_ffn_A);
 #if defined(__ARM_NEON)
                 if (tap_slot >= 0) {
@@ -14648,8 +14651,8 @@ struct G {
                     res_B, il, sB, res_A, il + 1, sA,
                     &pre_hc_B, &pend_ffn_A,
                     need_next_A_ffn ? &pre_hc_A : nullptr,
-                    need_next_A_ffn ? m.layers[il + 1].hc_ffn_norm : nullptr,
-                    need_next_A_ffn ? m.layers[il + 1].hc_ffn_inject : nullptr,
+                    need_next_A_ffn ? projection_layers[il + 1].hc_ffn_norm : nullptr,
+                    need_next_A_ffn ? projection_layers[il + 1].hc_ffn_inject : nullptr,
                     il + 1,
                     defer_B_post ? &pend_ffn_B : nullptr);
 #if defined(__ARM_NEON)
@@ -14668,7 +14671,7 @@ struct G {
                 build_dual_halfstep(
                     res_A, l_last, sA, res_B, l_last, sB,
                     &pre_hc_A, &pend_ffn_B,
-                    &pre_hc_B, m.layers[l_last].hc_ffn_norm, m.layers[l_last].hc_ffn_inject, l_last,
+                    &pre_hc_B, projection_layers[l_last].hc_ffn_norm, projection_layers[l_last].hc_ffn_inject, l_last,
                     nullptr);
                 res_B = build_single_slice_ffn(res_B, sB, l_last, &pre_hc_B);
                 res_hc = ggml_concat(ctx0, res_A, res_B, 2);
@@ -14682,7 +14685,7 @@ struct G {
                 ggml_tensor * inj_last = ggml_cont(ctx0, ggml_view_2d(ctx0, inj_B, inj_B->ne[0], 1, inj_B->nb[1], (size_t) (n_b - 1) * inj_B->nb[1]));
                 ggml_tensor * res_last = ggml_cont(ctx0, ggml_view_3d(ctx0, res_B, m.shape.embedding, HC, 1, res_B->nb[1], res_B->nb[2], (size_t) (n_b - 1) * res_B->nb[2]));
                 n_tokens = n_outputs; // 1
-                const Layer & L = m.layers[l_last];
+                const Layer & L = projection_layers[l_last];
                 res_hc = build_hc_combine(res_last, cur_last, inj_last, l_last);
                 hc_mix ffn_mix = build_hc_mix(res_hc, L.hc_ffn_norm, L.hc_ffn_down, L.hc_ffn_up, L.hc_ffn_inject, l_last);
                 ggml_tensor * cur = build_layer_ffn(ffn_mix.cur, l_last);
@@ -18023,6 +18026,27 @@ int fg_decode_argmax(fg_ctx * c, int32_t token, int n_threads, float * fallback,
 
 int fg_decode(fg_ctx * c, const int32_t * tokens, int n_tokens, int n_threads, float * logits, const fg_dump * dump) {
     return fg_decode_impl(c, tokens, n_tokens, n_threads, logits, dump, nullptr);
+}
+
+// Context-local views keep sibling contexts on the immutable source.
+void fg_ctx_set_dense(fg_ctx *c, int on) {
+    if (c->dense_active == bool(on)) return;
+    if (on && c->dense_layers.empty()) {
+        const auto &m = *c->m;
+        c->dense_layers.assign(m.layers, m.layers + m.shape.layers + 1);
+        for (auto &l : c->dense_layers) {
+            for (auto slot : {&l.wq, &l.wk, &l.wv, &l.wo, &l.wqkv, &l.wqkv_gate,
+                              &l.ssm_out, &l.ffn_gate_shexp, &l.ffn_up_shexp, &l.ffn_down_shexp}) {
+                if (!*slot) continue;
+                auto it = m.by_name.find(std::string("fast.") + ggml_get_name(*slot));
+                if (it != m.by_name.end()) *slot = it->second;
+            }
+        }
+    }
+    // Invalidate without freeing the last lazy verifier logits. The next
+    // graph build resets the slot and derives activation packing from scratch.
+    for (auto &d : c->dcs) d.valid = false;
+    c->dense_active = on;
 }
 
 void fg_ctx_set_graph_reuse(fg_ctx * c, int on) {

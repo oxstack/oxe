@@ -112,3 +112,18 @@ pub fn lease_free(path: &Path) -> bool {
         Err(_) => true,
     }
 }
+
+/// Verify against the same open shards the Qwen graph uses, including PLE
+/// and expert shards. As with GGUF, configured files must remain immutable.
+pub fn fast_dense(
+    weights: &gguf::qwen4::Weights,
+) -> Result<Option<(oxw::DensePrecisionProfile, oxw::Cache)>, String> {
+    let Some(path) = std::env::var_os("OXE_FAST_DENSE_OXW") else {
+        return Ok(None);
+    };
+    let files: Vec<_> = weights.files.iter().map(|f| f.file()).collect();
+    // SAFETY: OXW is an immutable input published by atomic rename.
+    unsafe { oxw::dense::open(Path::new(&path), &files) }
+        .map(Some)
+        .map_err(|e| format!("fast dense OXW: {e}"))
+}

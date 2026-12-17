@@ -2962,7 +2962,48 @@ fn graph_passes(tokens: &[u32], npu: bool) -> std::slice::Chunks<'_, u32> {
     tokens.chunks(width)
 }
 
+fn all_eight(mut cfg: crate::engine::FastConfig, delta: Option<&str>) -> crate::engine::FastConfig {
+    cfg.moe_prune_tau = 0.;
+    cfg.moe_prune_tau_solo = 0.;
+    cfg.moe_min_k = 8;
+    cfg.qsa_top_k = 0;
+    cfg.fast_vocab_cap = 0;
+    cfg.relax_delta = delta
+        .and_then(|v| v.parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+        .unwrap_or(cfg.relax_delta.min(0.20))
+        .clamp(0., 0.35);
+    cfg.gap_lock = 1.;
+    cfg
+}
+
+fn dense_id(base: &str, profile: &str, delta: f32) -> String {
+    format!(
+        "{base} fast=1+3 dense={profile} delta={:08x}",
+        delta.to_bits()
+    )
+}
+
+#[test]
+fn fast_dense_isolated() {
+    let cfg = all_eight(crate::engine::FastConfig::default_near_lossless(), None);
+    assert_eq!(
+        (cfg.moe_min_k, cfg.moe_prune_tau, cfg.moe_prune_tau_solo),
+        (8, 0., 0.)
+    );
+    assert_eq!(cfg.relax_delta, 0.20);
+    assert_eq!(all_eight(cfg, Some("10")).relax_delta, 0.35);
+    let mut ids = std::collections::HashSet::from(["strict".to_string()]);
+    for p in ["source", "dense-q4k-v1", "dense-q6k-v1"] {
+        for d in [0., 0.2, 0.3] {
+            assert!(ids.insert(dense_id("strict", p, d)));
+        }
+    }
+}
+
 pub struct Qwen4Engine {
+    dense_profile: Option<&'static str>,
+    all_eight_active: bool,
     // Fields drop in order: ctx first (before experts / npu / gpu / model backing buffers are freed).
     ctx: GraphCtx,
     profile_graph: Option<FgOptions>,
@@ -3279,7 +3320,14 @@ impl Qwen4Engine {
         }
         let use_dflash2 = spec_depth > 0 && draft_model.is_some_and(model::dflash::is_dflash2_gguf);
         let weights = gguf::qwen4::Weights::open(path).map_err(EngineError)?;
-        let mut model = GraphModel::qwen4_35b_from_weights(&weights).map_err(EngineError)?;
+        let dense = model::load::fast_dense(&weights).map_err(EngineError)?;
+        let dense_profile = dense.as_ref().map(|(p, _)| p.target());
+        let mut model = GraphModel::qwen4_with_dense(&weights, dense.as_ref().map(|(_, c)| c))
+            .map_err(EngineError)?;
+        drop(dense);
+        if let Some(p) = dense_profile {
+            eprintln!("qwen4: verified fast dense {p}");
+        }
         // Drop clean mmap PTEs for `token_embd.weight` (already shadowed by `fg_tok_cache`)
         // and cold PLE shard pages right after loading.
         model.release_cold_mmap_pages();
@@ -3758,6 +3806,8 @@ impl Qwen4Engine {
             // Per-node dispatch bypasses the normal executor. Keep diagnostic KV private.
             state_id: if profile_graph { None } else { state_id },
             arith_id,
+            dense_profile,
+            all_eight_active: false,
             spec_enabled: spec_depth > 0,
             strict_greedy: false,
             pending_history: false,
@@ -3805,7 +3855,8 @@ impl Qwen4Engine {
 
     #[inline]
     fn is_fast_mode_active(&self) -> bool {
-        self.fast_relax_delta > 0.0
+        self.all_eight_active
+            || self.fast_relax_delta > 0.0
             || self.fast_moe_prune_tau > 0.0
             || self.fast_moe_prune_tau_solo > 0.0
             || self.fast_qsa_top_k > 0
@@ -4471,11 +4522,7 @@ impl Qwen4Engine {
             mut raw_surv_arr,
             neural_draft_ms,
         ) = {
-            let fast_active = self.fast_relax_delta > 0.0
-                || self.fast_moe_prune_tau > 0.0
-                || self.fast_moe_prune_tau_solo > 0.0
-                || self.fast_qsa_top_k > 0
-                || self.fast_vocab_cap > 0;
+            let fast_active = self.is_fast_mode_active();
             let fast_vocab_cap = self.fast_vocab_cap;
             let df = self.dflash2.as_mut().unwrap();
             df.model.observe_tokens(&[token]);
@@ -6792,10 +6839,17 @@ impl Engine for Qwen4Engine {
     fn set_decode_mode(&mut self, mode: FastMode) {
         self.set_fast_mode(mode);
         if let Some(exp) = &self._experts {
-            exp.set_lowrank_decode(mode.is_fast().then_some(mode.is_turbo()));
+            exp.set_lowrank_decode(mode.is_turbo().then_some(true));
         }
     }
+    fn hard_lock_syntax(&self) -> bool {
+        true
+    }
     fn set_fast_mode(&mut self, mode: FastMode) {
+        self.all_eight_active = mode.is_fast() && !mode.is_turbo();
+        if self.dense_profile.is_some() {
+            self.ctx.set_dense(self.all_eight_active);
+        }
         if let Some(exp) = &self._experts {
             exp.set_lowrank_decode(None);
         }
@@ -6804,6 +6858,11 @@ impl Engine for Qwen4Engine {
                 self.configure_fast_mode_v2(0.0, 0.0, 0.0, 0.0, 0, 0, 0, 0, 0);
             }
             FastMode::NearLossless(cfg) => {
+                let cfg = if cfg.turbo {
+                    cfg
+                } else {
+                    all_eight(cfg, std::env::var("OXE_FAST_DENSE_DELTA").ok().as_deref())
+                };
                 let min_k = if cfg.moe_min_k > 0 {
                     cfg.moe_min_k
                 } else if cfg.turbo {
@@ -7452,7 +7511,15 @@ impl Engine for Qwen4Engine {
         self.state_id.clone()
     }
     fn arith_id(&self) -> String {
-        self.arith_id.clone()
+        if self.all_eight_active {
+            dense_id(
+                &self.arith_id,
+                self.dense_profile.unwrap_or("source"),
+                self.fast_relax_delta,
+            )
+        } else {
+            self.arith_id.clone()
+        }
     }
     fn kv_row_bytes(&self) -> usize {
         self.ctx.kv_row_bytes()
