@@ -63,9 +63,30 @@ fn command(text: &str, mac: bool) -> Option<(&str, Vec<String>)> {
     }
 }
 
+fn external(flag: &str) -> bool {
+    matches!(
+        flag.split('=').next(),
+        Some("--draft-model" | "-md" | "--oxe-dspark")
+    )
+}
+
 fn legacy_pin(args: &[String]) -> Option<usize> {
-    args.windows(2)
-        .position(|p| PINS.contains(&p[0].as_str()) && p[1] == "3")
+    // The installer emitted a single native MTP option immediately
+    // followed by the depth. Leave manual or ambiguous overrides alone.
+    if args.iter().any(|a| external(a))
+        || args.iter().filter(|a| a.as_str() == "--spec-type").count() != 1
+        || args.iter().filter(|a| PINS.contains(&a.as_str())).count() != 1
+    {
+        return None;
+    }
+    args.windows(4)
+        .position(|p| {
+            p[0] == "--spec-type"
+                && matches!(p[1].as_str(), "mtp" | "draft-mtp")
+                && PINS.contains(&p[2].as_str())
+                && p[3] == "3"
+        })
+        .map(|i| i + 2)
 }
 
 fn qwen(args: &[String]) -> bool {
@@ -188,57 +209,90 @@ pub fn restore((path, old, new): (PathBuf, String, String)) -> io::Result<()> {
     reload()
 }
 
+// Only the managed server that matched this exact command may commit its plan.
+struct Plan {
+    original: String,
+    updated: Option<String>,
+}
+static PENDING: std::sync::OnceLock<Plan> = std::sync::OnceLock::new();
+
+fn plan(text: String, args: &mut Vec<String>, mac: bool, large: bool) -> Option<Plan> {
+    if !managed(&text, mac) {
+        return None;
+    }
+    let (_, cmd) = command(&text, mac)?;
+    if cmd.get(1..)? != args {
+        // launchd may still have the previous plist cached.
+        if !mac || !qwen(&cmd) {
+            return None;
+        }
+        let i = legacy_pin(args)?;
+        let mut clean = args.clone();
+        clean.drain(i..i + 2);
+        if cmd.get(1..)? != clean {
+            return None;
+        }
+        *args = clean;
+    }
+    let updated = rewrite(&text, mac, large);
+    if let Some(new) = &updated {
+        *args = command(new, mac)?.1.into_iter().skip(1).collect();
+    }
+    Some(Plan {
+        original: text,
+        updated,
+    })
+}
+
+impl Plan {
+    fn auto_pager(&self) -> bool {
+        let text = self.updated.as_ref().unwrap_or(&self.original);
+        text.contains(&format!("<key>{PAGER}</key><string>auto</string>"))
+            || text
+                .lines()
+                .any(|l| l == format!("Environment={PAGER}=auto"))
+    }
+}
+
 pub fn first_launch(mut args: Vec<String>) -> Vec<String> {
-    // The previous updater already handed the old argument vector to the
-    // service manager. A manual --draft invocation must still win.
     let service = if MAC {
         std::env::var("XPC_SERVICE_NAME").as_deref() == Ok("eu.oxstack.oxe")
     } else {
         std::env::var_os("INVOCATION_ID").is_some()
     };
-    if !service {
-        return args;
-    }
-    let Some(text) = unit_path().and_then(|p| read(&p)) else {
-        return args;
-    };
-    if !managed(&text, MAC) {
-        return args;
-    }
-    let Some((_, cmd)) = command(&text, MAC) else {
-        return args;
-    };
-    if cmd.get(1..) != Some(args.as_slice()) {
-        // launchd can keep the pre-upgrade argv cached until the next login.
-        if MAC && qwen(&cmd) {
-            if let Some(i) = legacy_pin(&args) {
-                let mut clean = args.clone();
-                clean.drain(i..i + 2);
-                if cmd.get(1..) == Some(clean.as_slice()) {
-                    return clean;
+    if service {
+        if let Some(text) = unit_path().and_then(|p| read(&p)) {
+            let large = crate::cache::meminfo().0.is_some_and(|n| n >= 28 << 30);
+            if let Some(plan) = plan(text, &mut args, MAC, large) {
+                if plan.auto_pager() && std::env::var_os(PAGER).is_none() {
+                    // Before server threads start, including cached launchd restarts.
+                    std::env::set_var(PAGER, "auto");
                 }
+                let _ = PENDING.set(plan);
             }
         }
-        return args;
-    }
-    migrate_models();
-    match migrate_unit() {
-        Ok(Some((_, _, new))) => {
-            if let Some(i) = legacy_pin(&args) {
-                args.drain(i..i + 2);
-            }
-            if !text.contains(PAGER) && new.contains(PAGER) && std::env::var_os(PAGER).is_none() {
-                // Called before server threads start.
-                std::env::set_var(PAGER, "auto");
-            }
-            if let Err(e) = reload() {
-                eprintln!("oxe: {e}");
-            }
-        }
-        Err(e) => eprintln!("oxe: service migration: {e}"),
-        _ => {}
     }
     args
+}
+
+fn commit_unit(path: &Path, plan: &Plan, reload: impl Fn() -> io::Result<()>) -> io::Result<()> {
+    if let Some(new) = &plan.updated {
+        replace(path, &plan.original, new)?;
+        if let Err(e) = reload() {
+            // Restore the old unit so the next managed start retries.
+            replace(path, new, &plan.original)?;
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
+pub fn ready() -> io::Result<()> {
+    if let (Some(plan), Some(path)) = (PENDING.get(), unit_path()) {
+        commit_unit(&path, plan, reload)?;
+        migrate_models()?;
+    }
+    Ok(())
 }
 
 pub fn doctor(tips: &mut Vec<String>) {
@@ -279,8 +333,12 @@ fn diagnose(text: &str, mac: bool, tips: &mut Vec<String>) {
 
 // fast_mode / turbo_mode and *_alias expose optional routes. They do not
 // select the base route, so retain those explicit compatibility settings.
+#[cfg(test)]
 fn strict_defaults(text: &str) -> Option<String> {
-    let mut doc = text.parse::<toml_edit::DocumentMut>().ok()?;
+    migrate_defaults(text.parse().unwrap())
+}
+
+fn migrate_defaults(mut doc: toml_edit::DocumentMut) -> Option<String> {
     if doc
         .get("version")
         .is_some_and(|v| v.as_integer() != Some(1))
@@ -308,6 +366,7 @@ fn strict_defaults(text: &str) -> Option<String> {
         if let Some(a) = table.get_mut("arguments").and_then(|a| a.as_array_mut()) {
             let args = a.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>();
             if args.len() == a.len()
+                && !args.iter().any(|a| external(a))
                 && args.starts_with(&["--engine", "qwen4", "--ctx-size"])
                 && args
                     .windows(4)
@@ -352,25 +411,67 @@ fn strict_defaults(text: &str) -> Option<String> {
     changed.then(|| doc.to_string())
 }
 
-pub fn migrate_models() {
-    let Some(root) = config_home() else { return };
-    let path = root.join("oxe/models.toml");
-    let Some(old) = read(&path) else { return };
-    let Some(new) = strict_defaults(&old) else {
-        return;
-    };
-    let write = || -> io::Result<()> {
-        let lock = fs::File::options()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(path.with_added_extension("lock"))?;
-        lock.lock()?;
-        replace(&path, &old, &new)
-    };
-    if let Err(e) = write() {
-        eprintln!("oxe: {}: {e}", path.display());
+pub struct CatalogueChange {
+    path: PathBuf,
+    old: String,
+    new: String,
+}
+
+fn catalogue_lock(path: &Path) -> io::Result<fs::File> {
+    let lock = fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path.with_added_extension("lock"))?;
+    lock.lock()?;
+    Ok(lock)
+}
+
+impl CatalogueChange {
+    pub fn migrated(&self) -> &str {
+        &self.new
     }
+
+    pub fn apply(&self) -> io::Result<()> {
+        let _lock = catalogue_lock(&self.path)?;
+        replace(&self.path, &self.old, &self.new)
+    }
+
+    pub fn restore(self) -> io::Result<()> {
+        let _lock = catalogue_lock(&self.path)?;
+        replace(&self.path, &self.new, &self.old)
+    }
+}
+
+pub fn migrate_models() -> io::Result<Option<CatalogueChange>> {
+    let change = prepare_models()?;
+    if let Some(change) = &change {
+        change.apply()?;
+    }
+    Ok(change)
+}
+
+pub fn prepare_models() -> io::Result<Option<CatalogueChange>> {
+    let Some(root) = config_home() else {
+        return Ok(None);
+    };
+    prepare_catalogue(root.join("oxe/models.toml"))
+}
+
+fn prepare_catalogue(path: PathBuf) -> io::Result<Option<CatalogueChange>> {
+    if !path.try_exists()? {
+        return Ok(None);
+    }
+    let meta = path.symlink_metadata()?;
+    if !meta.is_file() || meta.len() > 1024 * 1024 {
+        return Err(io::Error::other("invalid or oversized models.toml"));
+    }
+    let old = fs::read_to_string(&path)?;
+    let doc = old.parse().map_err(io::Error::other)?;
+    let Some(new) = migrate_defaults(doc) else {
+        return Ok(None);
+    };
+    Ok(Some(CatalogueChange { path, old, new }))
 }
 
 #[cfg(test)]
@@ -378,10 +479,57 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reversible_catalogue_requires_unchanged_bytes() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("models.toml");
+        let old = "[models.chat]\nmode='fast'\n";
+        fs::write(&path, old).unwrap();
+        let migrate = || {
+            let change = prepare_catalogue(path.clone()).unwrap().unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), old);
+            assert!(change.migrated().contains("strict"));
+            change.apply().unwrap();
+            change
+        };
+        migrate().restore().unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), old);
+        let change = migrate();
+        fs::write(&path, "edited").unwrap();
+        assert!(change.restore().is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "edited");
+        assert!(prepare_catalogue(path).is_err());
+    }
+
+    #[test]
+    fn managed_start_defers_writes_and_retries_reload() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("unit");
+        let unit = "# Managed by oxe install.sh\nExecStart=server --engine qwen4 --spec-type mtp --draft 3";
+        fs::write(&path, unit).unwrap();
+        let mut args = command(unit, false).unwrap().1[1..].to_vec();
+        let pending = plan(unit.into(), &mut args, false, true).unwrap();
+        assert!(!args.contains(&"--draft".into()));
+        assert_eq!(fs::read_to_string(&path).unwrap(), unit);
+        assert!(commit_unit(&path, &pending, || Err(io::Error::other("failed"))).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), unit);
+        commit_unit(&path, &pending, || Ok(())).unwrap();
+        assert!(!fs::read_to_string(&path).unwrap().contains("--draft"));
+        for flag in ["--draft-model", "-md", "--oxe-dspark"] {
+            let external = format!("{unit} {flag} model");
+            assert!(rewrite(&external, false, false).is_none());
+            assert!(rewrite(&external, false, true)
+                .unwrap()
+                .contains("--draft 3"));
+        }
+        assert!(rewrite(&unit.replace("--spec-type mtp ", ""), false, false).is_none());
+        assert!(rewrite(&unit.replace("--draft", "--custom x --draft"), false, false).is_none());
+    }
+
+    #[test]
     fn doctor_reports_unmanaged_overrides() {
         let mut tips = vec![];
         diagnose(
-            "Environment=OXE_MTP_TREE=0\nExecStart=/bin/oxe-server --engine qwen4 --draft 3",
+            "Environment=OXE_MTP_TREE=0\nExecStart=/bin/oxe-server --engine qwen4 --spec-type mtp --draft 3",
             false,
             &mut tips,
         );
@@ -428,11 +576,28 @@ mod tests {
 
     #[test]
     fn launchd_preserves_environment_and_arguments() {
-        let plist = "<plist><dict><key>ProgramArguments</key><array><string>oxe-server</string><string>--alias</string><string>qwen4</string><string>--spec-draft-n-max</string>\n<string>3</string><string>--custom</string></array><key>EnvironmentVariables</key><dict><key>PATH</key><string>/bin</string></dict></dict></plist>";
+        let plist = "<plist><dict><key>ProgramArguments</key><array><string>oxe-server</string><string>--alias</string><string>qwen4</string><string>--spec-type</string><string>mtp</string><string>--spec-draft-n-max</string>\n<string>3</string><string>--custom</string></array><key>EnvironmentVariables</key><dict><key>PATH</key><string>/bin</string></dict></dict></plist>";
         assert_eq!(rewrite(plist, true, true), None);
         let managed = format!("<!-- Managed by oxe install.sh -->\n{plist}");
         let new = rewrite(&managed, true, true).unwrap();
         assert!(!new.contains("--spec-draft-n-max"));
+        let mut cached = command(&managed, true).unwrap().1[1..].to_vec();
+        assert!(plan(new.clone(), &mut cached, true, true)
+            .unwrap()
+            .auto_pager());
+        assert_eq!(cached, command(&new, true).unwrap().1[1..]);
+        let mut external = cached.clone();
+        external.extend([
+            "--draft-model".into(),
+            "file".into(),
+            "--draft".into(),
+            "3".into(),
+        ]);
+        let custom = new.replace(
+            "</array>",
+            "<string>--draft-model</string><string>file</string></array>",
+        );
+        assert!(plan(custom, &mut external, true, true).is_none());
         assert!(new.contains("<string>--custom</string>"));
         assert!(new.contains("<key>OXE_QWEN4_NVME_KV</key><string>auto</string><key>PATH</key>"));
         assert_eq!(rewrite(&new, true, true), None);

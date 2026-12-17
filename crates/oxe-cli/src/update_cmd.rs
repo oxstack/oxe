@@ -567,6 +567,7 @@ fn install(
     let mut changed = Vec::new();
     let mut attempted = false;
     let mut unit = None;
+    let mut catalogue = None;
     let result = (|| -> Result<()> {
         for name in &names {
             let live = prefix.join(name);
@@ -603,11 +604,13 @@ fn install(
             changed.push((live, backup));
         }
         if !names.is_empty() && version(tag.trim_start_matches('v'))?.precedence.0 >= [0, 9, 0] {
-            unit = server::upgrade::migrate_unit()?;
+            if restart.is_some() {
+                unit = server::upgrade::migrate_unit()?;
+            }
             if unit.is_some() {
                 server::upgrade::reload()?;
             }
-            server::upgrade::migrate_models();
+            catalogue = server::upgrade::migrate_models()?;
         }
         if let Some(url) = restart {
             attempted = true;
@@ -631,6 +634,11 @@ fn install(
             };
             if let Err(e) = r {
                 failures.push(format!("{}: {e}", live.display()))
+            }
+        }
+        if let Some(change) = catalogue {
+            if let Err(e) = change.restore() {
+                failures.push(format!("models.toml: {e}"));
             }
         }
         let reload = unit.is_some();
@@ -849,6 +857,51 @@ pub fn run(args: &[String]) -> Result<()> {
     )?;
     println!("Installed {tag}");
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn catalogue_rollback_and_deferred_unit() {
+    // Isolate XDG and the service manager from other tests.
+    if env::var_os("TEST_UPDATER_CHILD").is_none() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(std::process::Command::new(env::current_exe().unwrap())
+            .arg("catalogue_rollback_and_deferred_unit")
+            .env("TEST_UPDATER_CHILD", "1")
+            .env("XDG_CONFIG_HOME", dir.path())
+            .env("PATH", dir.path())
+            .status()
+            .unwrap()
+            .success());
+        return;
+    }
+    let root = PathBuf::from(env::var_os("XDG_CONFIG_HOME").unwrap());
+    assert!(root.is_absolute() && fs::read_dir(&root).unwrap().next().is_none());
+    let models = root.join("oxe/models.toml");
+    let unit = server::upgrade::unit_path().unwrap();
+    fs::create_dir_all(models.parent().unwrap()).unwrap();
+    fs::create_dir_all(unit.parent().unwrap()).unwrap();
+    let original = "[models.chat]\nmode='fast'\n";
+    let service =
+        "# Managed by oxe install.sh\nExecStart=server --engine qwen4 --spec-type mtp --draft 3";
+    fs::write(&models, original).unwrap();
+    fs::write(&unit, service).unwrap();
+    let stage = root.join("stage");
+    fs::create_dir_all(&stage).unwrap();
+    let run = |channel| {
+        fs::write(stage.join("exe"), "new").unwrap();
+        install(&root, &stage, &["exe"], "v0.9.0", None, channel)
+    };
+    fs::create_dir(root.join("oxe/update-channel")).unwrap();
+    assert!(run(Some(Channel::Dev))
+        .unwrap_err()
+        .to_string()
+        .contains("rolled back"));
+    assert_eq!(fs::read_to_string(&models).unwrap(), original);
+    assert!(!root.join("exe").exists());
+    run(None).unwrap();
+    assert!(fs::read_to_string(&models).unwrap().contains("strict"));
+    assert_eq!(fs::read_to_string(unit).unwrap(), service);
 }
 
 #[test]

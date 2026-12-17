@@ -18,6 +18,11 @@ trap '/usr/bin/hdiutil detach "$mountpoint"' EXIT
         exe="$app/Contents/MacOS/$name"
         test -f "$exe" && test -x "$exe" || { echo "Missing executable: $exe" >&2; exit 1; }
     done
+    for notice in LICENSE NOTICE THIRD_PARTY_NOTICES licenses/ggml-subset-LICENSE \
+        licenses/BigMoeOnEdge-LICENSE licenses/llama.cpp-LICENSE licenses/libomp-LICENSE \
+        licenses/crates/oxe-cli/INDEX.txt licenses/crates/server/INDEX.txt; do
+        test -s "$app/Contents/Resources/$notice" || { echo "Missing notice: $notice" >&2; exit 1; }
+    done
     cmp .VolumeIcon.icns "$app/Contents/Resources/OXEArcade.icns"
     for exe in "$app/Contents/MacOS/"*; do
         lipo "$exe" -verify_arch arm64

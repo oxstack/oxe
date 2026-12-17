@@ -31,6 +31,9 @@ if [[ $mode != --image-only ]]; then
     cp "${CARGO_TARGET_DIR:-$root/target}/release/oxe-app" "$bin/OXE Arcade"
     cp "$1" "$bin/oxe"
     cp "$2" "$bin/oxe-server"
+    engine=$(cd "$(dirname "$1")/../.." && pwd)
+    cp "$engine/LICENSE" "$engine/NOTICE" "$engine/THIRD_PARTY_NOTICES" "$app/Contents/Resources/"
+    cp -R "$engine/licenses" "$app/Contents/Resources/"
     for exe in "$bin"/*; do
         lipo "$exe" -verify_arch arm64
         if otool -L "$exe" | tail -n +2 | grep -Ev '^[[:space:]]+(/System/Library/|/usr/lib/)'; then

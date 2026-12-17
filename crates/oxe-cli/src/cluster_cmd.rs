@@ -604,6 +604,8 @@ struct Report {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     sizes: BTreeMap<String, Size>,
     #[serde(skip)]
+    routes: BTreeMap<String, Value>,
+    #[serde(skip)]
     limits: BTreeMap<String, BTreeMap<&'static str, u64>>,
 }
 fn healthy_response(h: &Value) -> bool {
@@ -693,7 +695,7 @@ async fn probe(node: &Node) -> Report {
                         .or_insert(value);
                 }
             }
-            r.models.push(m);
+            r.record_route(m, row);
         }
     }
     r.origin = "static".into();
@@ -957,6 +959,30 @@ fn reply(status: StatusCode, value: Value) -> Response<Body> {
         )
         .unwrap()
 }
+impl Report {
+    fn record_route(&mut self, id: String, row: &Value) {
+        let mut metadata = json!({});
+        for field in ["kind", "mode", "base_id"] {
+            if let Some(value) = row.get(field) {
+                if !value.is_string() {
+                    metadata = Value::Null;
+                    break;
+                }
+                metadata[field] = value.clone();
+            }
+        }
+        self.routes
+            .entry(id.clone())
+            .and_modify(|current| {
+                if *current != metadata {
+                    *current = Value::Null;
+                }
+            })
+            .or_insert(metadata);
+        self.models.push(id);
+    }
+}
+
 fn catalog(reports: &[Report]) -> Value {
     let mut models = BTreeMap::<_, Vec<_>>::new();
     for r in reports.iter().filter(|r| r.healthy) {
@@ -966,10 +992,19 @@ fn catalog(reports: &[Report]) -> Value {
     }
     let data = models
         .into_iter()
-        .map(|(id, replicas)| {
+        .filter_map(|(id, replicas)| {
+            let route = replicas.first()?.routes.get(id);
+            if replicas.iter().any(|r| r.routes.get(id) != route) {
+                return None;
+            }
             let nodes: Vec<_> = replicas.iter().map(|r| &r.name).collect();
             let mut row =
                 json!({"id":id,"object":"model","owned_by":"oxe","created":0,"nodes":nodes});
+            if let Some(metadata) = route {
+                for (field, value) in metadata.as_object()? {
+                    row[field] = value.clone();
+                }
+            }
             for key in MODEL_LIMITS {
                 if let Some(limit) = replicas
                     .iter()
@@ -979,7 +1014,7 @@ fn catalog(reports: &[Report]) -> Value {
                     row[key] = json!(limit);
                 }
             }
-            row
+            Some(row)
         })
         .collect::<Vec<_>>();
     json!({"object":"list","data":data})
@@ -1665,6 +1700,26 @@ mod tests {
             throughput: speed,
             models: vec!["test".into()],
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn fleet_catalog_requires_consistent_route_identity() {
+        for (kind, mode) in [("image", "fast"), ("audio", "strict"), ("text", "turbo")] {
+            let row = json!({"kind":kind,"mode":mode,"base_id":"base"});
+            let mut a = node("one", 0, 1);
+            a.models.clear();
+            a.record_route("custom".into(), &row);
+            let mut b = a.clone();
+            let result = catalog(&[a.clone(), b.clone()]);
+            for key in ["kind", "mode", "base_id"] {
+                assert_eq!(result["data"][0][key], row[key]);
+                b.routes.get_mut("custom").unwrap()[key] = json!("different");
+                assert_eq!(catalog(&[a.clone(), b.clone()])["data"], json!([]));
+                b = a.clone();
+            }
+            b.record_route("custom".into(), &json!({}));
+            assert_eq!(catalog(&[b])["data"], json!([]));
         }
     }
 

@@ -196,6 +196,14 @@ units=$XDG_CONFIG_HOME/systemd/user
 if grep -q oxe-update systemctl.log; then exit 1; fi
 sh <install.sh >out
 contains systemctl.log 'enable --now oxe-update.timer'
+sh install.sh --no-auto-update >out
+contains systemctl.log 'disable --now oxe-update.timer'
+mv "$units/oxe-update.timer" managed.timer
+echo custom > "$units/oxe-update.timer"
+: >systemctl.log
+sh install.sh --no-auto-update >out
+if grep -q oxe-update systemctl.log; then exit 1; fi
+mv managed.timer "$units/oxe-update.timer"
 contains "$units/oxe-update.service" 'Type=oneshot'
 contains "$units/oxe-update.service" '/bin/oxe" update --if-idle'
 for item in OnBootSec=10m OnUnitActiveSec=6h RandomizedDelaySec=15m Persistent=true; do
@@ -311,6 +319,16 @@ for item in 21600 "$root/darwin/bin/oxe" '<string>update</string>' '--if-idle' S
 done
 contains launchctl.log "bootstrap gui/$(id -u) $agent"
 touch running
+os=Darwin arch=arm64 sh install.sh --prefix "$root/darwin" --no-auto-update >out
+contains launchctl.log "disable gui/$(id -u)/eu.oxstack.oxe.update"
+contains launchctl.log "bootout gui/$(id -u)/eu.oxstack.oxe.update"
+mv "$agent" managed.plist
+echo custom > "$agent"
+: >launchctl.log
+os=Darwin arch=arm64 sh install.sh --prefix "$root/darwin" --no-auto-update >out
+if grep -q oxe.update launchctl.log; then exit 1; fi
+mv managed.plist "$agent"
+touch running
 os=Darwin arch=arm64 sh install.sh --with-model qwen4 >out
 contains "$agents/eu.oxstack.oxe.plist" '<string>mtp</string>'
 if grep -q -- '<string>--draft</string>' "$agents/eu.oxstack.oxe.plist"; then exit 1; fi
@@ -340,8 +358,10 @@ done
 saved=$HOME/.local/lib/oxe/update-channel
 (attest=1 reject --channel dev --no-service)
 contains "$saved" stable
+contains "$XDG_CONFIG_HOME/oxe/update-channel" stable
 OXE_CHANNEL=dev sh install.sh --no-service >out
 contains "$saved" dev
+contains "$XDG_CONFIG_HOME/oxe/update-channel" dev
 contains network "/download/dev/oxe-$tag-linux-aarch64.tar.gz"
 contains network "--bundle $bundle --repo oxstack/oxe --signer-workflow oxstack/oxe/.github/workflows/dev-build.yml"
 [ "$(readlink "$HOME/.local/bin/oxe")" = "$HOME/.local/lib/oxe/$tag/oxe" ]
@@ -353,4 +373,5 @@ contains "$root/darwin/lib/oxe/update-channel" dev
 (cd dist && sha256sum oxe-v1.2.3-linux-aarch64.tar.gz > SHA256SUMS)
 sh install.sh --channel stable --no-service >out
 contains "$saved" stable
+contains "$XDG_CONFIG_HOME/oxe/update-channel" stable
 echo 'installer tests passed'

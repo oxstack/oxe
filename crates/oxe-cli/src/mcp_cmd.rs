@@ -231,18 +231,11 @@ impl Server {
                         catalog["data"] = control["installed"].clone()
                     }
                 }
-                if let Some(rows) = catalog["data"].as_array_mut() {
-                    rows.retain(|row| {
-                        !matches!(row["kind"].as_str(), None | Some("text"))
-                            || row.get("oxe_hints").is_some()
-                            || oxe_control::catalog::visible_text(
-                                row["id"].as_str().unwrap_or_default(),
-                                row["mode"].as_str(),
-                            )
-                    });
-                }
+                filter_catalog(&mut catalog);
                 if self.fleet {
-                    catalog["fleet"] = self.fleet_catalog().unwrap_or_else(|e| json!({"error":e}))
+                    let mut fleet = self.fleet_catalog().unwrap_or_else(|e| json!({"error":e}));
+                    filter_catalog(&mut fleet);
+                    catalog["fleet"] = fleet;
                 }
                 Ok(catalog)
             }
@@ -466,4 +459,30 @@ mod tests {
         assert_eq!(replies[1]["error"]["code"], -32700);
         assert_eq!(replies[2]["id"], 7);
     }
+}
+
+fn filter_catalog(catalog: &mut Value) {
+    if let Some(rows) = catalog["data"].as_array_mut() {
+        rows.retain(|row| {
+            matches!(
+                row["kind"].as_str(),
+                Some("image" | "audio" | "speech" | "realtime" | "tts")
+            ) || row["oxe_hints"]["speech"] == true
+                || oxe_control::catalog::visible_text(
+                    row["id"].as_str().unwrap_or_default(),
+                    row["mode"].as_str(),
+                )
+        });
+    }
+}
+
+#[test]
+fn fleet_and_local_hide_relaxed_text_only() {
+    let mut catalog = json!({"data":[{"id":"custom","kind":"text","mode":"fast"},
+        {"id":"alias","mode":"turbo"},{"id":"legacy:fast"},{"id":"art","kind":"image","mode":"fast"},
+        {"id":"voice","kind":"audio"},{"id":"ok","mode":"strict"}]});
+    filter_catalog(&mut catalog);
+    assert_eq!(catalog["data"].as_array().unwrap().len(), 3);
+    assert_eq!(catalog["data"][0]["id"], "art");
+    assert_eq!(catalog["data"][2]["id"], "ok");
 }

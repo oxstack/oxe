@@ -2,6 +2,29 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+pub const THEMES: &[usize] = if cfg!(target_os = "linux") {
+    &[0, 1, 2, 3, 4]
+} else {
+    &[0, 1, 2, 3]
+};
+pub const TERMINALS: &[usize] = if cfg!(target_os = "macos") {
+    &[0, 1, 2, 3, 4]
+} else {
+    &[0, 2, 3, 4]
+};
+
+pub fn index_help() -> String {
+    format!("Theme indices {THEMES:?}. Terminal indices {TERMINALS:?}.")
+}
+
+#[test]
+fn platform_indices() {
+    assert_eq!(THEMES.contains(&4), cfg!(target_os = "linux"));
+    assert_eq!(TERMINALS.contains(&1), cfg!(target_os = "macos"));
+    assert!(!THEMES.contains(&5) && !TERMINALS.contains(&5));
+    assert!(index_help().contains(&format!("{TERMINALS:?}")));
+}
+
 pub fn config() -> PathBuf {
     std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
