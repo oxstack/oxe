@@ -52,13 +52,15 @@ Chain &native_chain() {
 }
 }
 
-extern "C" void fg_metal_chain_prepare() {
+extern "C" bool fg_metal_chain_prepare() {
     @autoreleasepool {
         auto &chain=native_chain();
         std::lock_guard guard(chain.lock);
-        if(!chain.lib) return;
+        if(!chain.queue || !chain.lib || !chain.dev.hasUnifiedMemory ||
+           chain.dev.recommendedMaxWorkingSetSize<(28ull<<30)) return false;
         for (NSString *name in chain.lib.functionNames)
-            chain.pipeline(name.UTF8String);
+            if(!chain.pipeline(name.UTF8String)) return false;
+        return true;
     }
 }
 

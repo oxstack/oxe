@@ -632,7 +632,8 @@ where
             return Err(crate::generate::GenError::Cancelled);
         }
         gp.queue_ms = crate::generate::ms_since(queued);
-        *st.running.lock().unwrap() = gp.cancel.clone();
+        let flag = gp.cancel.get_or_insert_with(Default::default).clone();
+        crate::service::register_running(&st.running, &st.shutting_down, flag)?;
         struct ClearRunning<'a>(&'a std::sync::Mutex<Option<Arc<AtomicBool>>>);
         impl Drop for ClearRunning<'_> {
             fn drop(&mut self) {
