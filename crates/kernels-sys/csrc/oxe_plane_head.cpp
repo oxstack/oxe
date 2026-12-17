@@ -1,5 +1,5 @@
 #include "oxe_plane_head.h"
-#include "../../qwen4exp/csrc/plane_head.inc"
+#include "../../qwen4exp/csrc/q5_screen.inc"
 #include <cstdlib>
 #include <memory>
 #include <mutex>
@@ -15,6 +15,7 @@ using namespace plane_head;
 struct OxePlane {
     Head w;
     size_t bytes;
+    const uint8_t *q5 = nullptr;
     // One active batch per immutable mapping. A concurrent different
     // batch simply uses local thresholds. No keys survive the last user.
     mutable std::mutex lock;
@@ -83,8 +84,15 @@ static bool convert(int fd, const uint8_t *src, int rows) {
 
 OxePlane *oxe_plane_open(const void *packed, size_t bytes, int rows) {
 #if defined(__linux__) && defined(O_TMPFILE)
-    if (!packed || (rows != 130560 && rows != 248320) || bytes != size_t(rows) * 1680 || !supported())
+    if (!packed || (rows != 130560 && rows != 248320) || !supported())
         return nullptr;
+    if (bytes == size_t(rows) * q5_panel) {
+        const char *mode = std::getenv("OXE_PLANE_HEAD");
+        if (!mode || std::strcmp(mode, "verify")) return nullptr;
+        return new (std::nothrow) OxePlane{{nullptr, nullptr, rows, 8}, bytes,
+                                         static_cast<const uint8_t *>(packed)};
+    }
+    if (bytes != size_t(rows) * 1680) return nullptr;
     const char *home = std::getenv("HOME");
     if (!home) return nullptr;
     int fd = open(home, O_TMPFILE | O_RDWR | O_CLOEXEC, 0600);
@@ -108,7 +116,7 @@ OxePlane *oxe_plane_open(const void *packed, size_t bytes, int rows) {
 
 void oxe_plane_close(OxePlane *head) {
 #ifdef __linux__
-    if (head) munmap(const_cast<High *>(head->w.high), head->bytes);
+    if (head && !head->q5) munmap(const_cast<High *>(head->w.high), head->bytes);
 #endif
     delete head;
 }
@@ -145,16 +153,22 @@ static bool topk(bool global, const OxePlane *head, int begin, int end, const vo
         const char *v = std::getenv("OXE_PLANE_V2");
         return v && !std::strcmp(v, "1");
     }();
-    if (global && (k == 2 || (v2 && (k == 8 || k == 16 || k == 32 || k == 64))))
-        batch.join(head, work->x, work->lanes, nl, k);
-    if (global && k == 2 && !v2) {
-        // Each lane refines its own survivors. Taking the union across
-        // lanes would load and score many unrelated residuals.
-        for (int i = 0; i < nl; ++i)
-            if (!plane_head::select(head->w, begin, end, work->lanes + i, 1, k, work->scratch, traffic))
-                return false;
-    } else if (!plane_head::select(head->w, begin, end, work->lanes, nl, k, work->scratch, traffic)) {
-        return false;
+    if (head->q5) {
+        Q5Traffic q5;
+        if (k != 2 || !select_q5(head->q5, head->w.rows, begin, end, work->lanes, nl, q5))
+            return false;
+    } else {
+        if (global && (k == 2 || (v2 && (k == 8 || k == 16 || k == 32 || k == 64))))
+            batch.join(head, work->x, work->lanes, nl, k);
+        if (global && k == 2 && !v2) {
+            // Each lane refines its own survivors. Taking the union across
+            // lanes would load and score many unrelated residuals.
+            for (int i = 0; i < nl; ++i)
+                if (!plane_head::select(head->w, begin, end, work->lanes + i, 1, k, work->scratch, traffic))
+                    return false;
+        } else if (!plane_head::select(head->w, begin, end, work->lanes, nl, k, work->scratch, traffic)) {
+            return false;
+        }
     }
     for (int i = 0; i < nl; ++i)
         for (int j = 0; j < k; ++j) {

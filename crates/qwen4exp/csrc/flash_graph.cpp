@@ -885,6 +885,14 @@ static inline int32_t fg_row_argmax_neon(const float * row, int64_t n) {
 static fg_repack_ops g_repack_ops = {};
 static int g_repack_tag = 0;
 
+static bool verify_planes_enabled() {
+    static const bool enabled = [] {
+        const char *v = std::getenv("OXE_PLANE_HEAD");
+        return v && !std::strcmp(v, "verify");
+    }();
+    return enabled;
+}
+
 static inline bool fg_is_repacked(const ggml_tensor * w) {
     return w != nullptr && w->extra == (void *) &g_repack_tag;
 }
@@ -4762,10 +4770,12 @@ void repack_mm_op(ggml_tensor * dst, int ith, int nth, void * ud) {
             // the original repack for full logits and lazy fg_verify_copy_row.
             auto *model = am_ctx->m;
             const int64_t prefix = (probe || am.sample_k) ? 0 : mixed_prefix(qbuf.data(), strip_buf, strip_sz, std::min(strip_sz, nc), t_cnt);
-            if (!prefix && !write_y && model && w == model->output && wty == GGML_TYPE_Q6_K &&
+            const bool screen = !am.sample_k && t_cnt <= 8 && verify_planes_enabled();
+            if (!prefix && !write_y && model && w == model->output &&
+                (wty == GGML_TYPE_Q6_K || (screen && wty == GGML_TYPE_Q5_K)) &&
                 K == 2048 && R == 248320 && t_cnt <= (v2 ? FG_GRAPH_SLOTS : 16) && act_rb == 8 * 292 &&
-                // Keep the shared weight unpack for multi-lane verification.
-                (v2 || t_cnt == 1 || !g_repack_ops.vl_gemv) &&
+                // Prefer shared unpack unless screening was explicitly requested.
+                (v2 || t_cnt == 1 || !g_repack_ops.vl_gemv || screen) &&
                 g_repack_ops.plane_open && g_repack_ops.plane_close && g_repack_ops.plane_topk) {
                 auto *head = model->planes.get();
                 const void *acts[FG_GRAPH_SLOTS];
@@ -16709,7 +16719,7 @@ struct ExRunJob {
 
 // Intercepts GOMP_barrier inside liboxf_flash_graph.a (via `ld -r --wrap=GOMP_barrier` in build.rs)
 // so that ggml ops calling ggml_barrier / GOMP_barrier (e.g. mul_mat) synchronize on our pinned
-// sched::Pool's ~200 ns spin barrier when running inside ex_run_worker, and delegate unchanged to
+// sched::Pool's bounded spin barrier when running inside ex_run_worker, and delegate unchanged to
 // libgomp's GOMP_barrier when running under OpenMP.
 extern "C" void __real_GOMP_barrier(void);
 static thread_local fg_ex_barrier_fn g_tl_ex_barrier = nullptr;
@@ -18046,7 +18056,8 @@ int fg_model_mark_repacked(fg_model * m, const char * name) {
     // GraphModel has joined all repackers and retains the dense arena until
     // fg_model_free returns. No conversion or file I/O on the decode team.
     auto *w = it->second;
-    if (w == m->output && w->type == GGML_TYPE_Q6_K && w->ne[0] == 2048 &&
+    if (w == m->output && (w->type == GGML_TYPE_Q6_K ||
+        (w->type == GGML_TYPE_Q5_K && verify_planes_enabled())) && w->ne[0] == 2048 &&
         w->ne[1] == 248320 && w->ne[2] == 1 && w->ne[3] == 1 && g_repack_ops.plane_topk) {
         m->planes.start(w->data, ggml_nbytes(w), 248320, g_repack_ops.plane_open, g_repack_ops.plane_close);
     }

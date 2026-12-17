@@ -13314,7 +13314,9 @@ impl<'a> Engine<'a> {
             && self.trace.is_none()
             && !mtp
             && draft.is_none()
-            && w.layout == crate::weights::Layout::Packed(QType::Q6K)
+            && (w.layout == crate::weights::Layout::Packed(QType::Q6K)
+                || (w.layout == crate::weights::Layout::Packed(QType::Q5K)
+                    && mask.count_ones() <= 8 && kernels_sys::plane_verify_enabled()))
             && w.k == 2048
             && w.rows == 130560
             && !self.ws.streams(&w, self.n_slots)
@@ -13323,7 +13325,8 @@ impl<'a> Engine<'a> {
             && rows.len() >= 2
             && (1..=16).contains(&mask.count_ones())
             // The wide Q6_K kernel shares each unpack across verify lanes.
-            && (mask.is_power_of_two() || self.dec_vl & VL_HEAD == 0)
+            && (mask.is_power_of_two() || self.dec_vl & VL_HEAD == 0
+                || (mask.count_ones() <= 8 && kernels_sys::plane_verify_enabled()))
         {
             let head = self.planes.get_or_init(|| {
                 // SAFETY: validated packed output spans w.bytes for the lifetime of self.
@@ -13338,7 +13341,7 @@ impl<'a> Engine<'a> {
                 for (ln, ts) in tss.iter_mut().enumerate() {
                     if mask & (1 << ln) != 0 {
                         dense[ln] = nl;
-                        acts[nl] = ts.acts.get(QType::Q6K, &ts.xn);
+                        acts[nl] = ts.acts.get(w.qtype(), &ts.xn);
                         nl += 1;
                     }
                 }

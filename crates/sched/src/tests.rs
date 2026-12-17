@@ -451,3 +451,71 @@ fn workers_delayed_until_after_first_publish() {
     });
     assert_eq!(mask.load(Relaxed), 7);
 }
+
+#[test]
+fn bounded_barrier_under_contention() {
+    let cpus = online_allowed_cpus();
+    let n = cpus.len().clamp(2, 4);
+    for us in [40, 0] {
+        let mut barrier = Barrier::new(n);
+        barrier.spin = Duration::from_micros(us);
+        let b = &barrier;
+        let stop = &AtomicBool::new(false);
+        let ready = &AtomicBool::new(false);
+        let observed = &AtomicBool::new(false);
+        let start = Instant::now();
+        std::thread::scope(|scope| {
+            let cpu = cpus[0];
+            scope.spawn(move || {
+                let _ = pin_current_thread(cpu);
+                ready.store(true, Release);
+                while !stop.load(Acquire) {
+                    spin_loop();
+                }
+            });
+            for i in 0..n {
+                let cpu = cpus[i % cpus.len()];
+                // Two peers share a run queue. The spinner competes with
+                // the team even if all other CPUs are idle.
+                let busy = if i == 1 { cpus[0] } else { cpu };
+                scope.spawn(move || {
+                    let _ = pin_current_thread(busy);
+                    let mut sense = 0;
+                    // Hold the oversubscribed worker back until a peer
+                    // actually yielded. A deadline lets failures unwind.
+                    if i == 0 {
+                        while (!ready.load(Acquire) || b.yielded.load(Relaxed) == 0)
+                            && start.elapsed() < Duration::from_secs(2) {
+                            std::thread::yield_now();
+                        }
+                        observed.store(b.yielded.load(Relaxed) > 0, Release);
+                    }
+                    b.wait(&mut sense);
+                    let busy_start = Instant::now();
+                    for _ in 0..32 {
+                        b.wait(&mut sense);
+                    }
+                    let contention = busy_start.elapsed();
+                    if i == 0 {
+                        stop.store(true, Release);
+                    }
+                    let _ = pin_current_thread(cpu);
+                    b.wait(&mut sense);
+                    let t = Instant::now();
+                    for _ in 0..4096 {
+                        b.wait(&mut sense);
+                    }
+                    if i == 0 {
+                        eprintln!(
+                            "spin={us}us workers={n} contended(32)={contention:?} post-contention={:?}/barrier",
+                            t.elapsed() / 4096
+                        );
+                    }
+                });
+            }
+        });
+        assert!(ready.load(Acquire));
+        assert!(observed.load(Acquire));
+        assert_eq!(b.episodes(), 4130);
+    }
+}
