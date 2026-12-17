@@ -14,7 +14,7 @@ Run a local coding assistant on **Snapdragon X with Linux**. On [X Elite](docs/l
 
 Use the base model ID for **strict, lossless LLM decoding**. Greedy verification keeps the target’s choice. Sampling uses rejection sampling to preserve the target distribution. The [0-ULP checks](docs/lab-notes/V080-MESH-REAL-MODEL-SHARDING.md) cover specific logit comparisons. The release benchmarks below check generated outputs against plain decoding on the same backend.
 
-Start `oxe serve`, then run [`oxe use claude` or `oxe use codex`](docs/SERVE.md#use-claude-code-or-codex-locally). In Arcade, choose **Use in Claude Code** or **Use in Codex**, try **Playground**, or pair machines in [Home Fleet](docs/CLUSTER.md).
+Start `oxe serve`, then run [`oxe use claude` or `oxe use codex`](docs/SERVE.md#use-claude-code-or-codex-locally). In Arcade, choose **Use in Claude Code** or **Use in Codex**, try **Playground**, or pair machines in [Home Fleet](docs/CLUSTER.md). For persistent settings, [connect coding agents](docs/SERVE.md#connect-coding-agents) with `oxe setup` or Arcade.
 
 ## Quick start
 

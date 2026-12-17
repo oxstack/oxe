@@ -28,6 +28,47 @@ With a key file, send `Authorization: Bearer KEY` on every route, including heal
 even on loopback. The Anthropic routes also accept `x-api-key: KEY`. The child uses a separate supervisor-generated key. Use a TLS proxy
 for remote traffic because the listener speaks plain HTTP.
 
+## Connect coding agents
+
+For persistent user settings, close the agent and preview the changes first.
+Use a model alias served by your local instance. The defaults are `qwen4` and
+`http://127.0.0.1:8090`. Setup accepts HTTP loopback origins only.
+
+```sh
+oxe setup --list
+oxe setup codex --dry-run --model qwen4
+oxe setup codex --apply --model qwen4
+oxe setup codex --check --live
+oxe setup codex --uninstall
+```
+
+Append `--json` for scripts. The preview shows the exact settings to add with
+API keys masked. Omit `--apply` to preview or add `--dry-run` to prevent writes.
+`--no-mcp` skips the local tool server. `--check` compares installed settings and
+looks for an executable `oxe` on PATH when MCP is enabled. `--live` also checks
+`/health`. Neither check runs the agent or tests generation.
+
+In **Arcade → Settings → Connect Coding Agents**, Connect uses the displayed
+model and endpoint with MCP enabled. Check includes the live probe. Remove
+undoes setup. Restart the agent to load changes.
+
+| Agent | User settings under HOME | Behavior |
+| --- | --- | --- |
+| `claude-code` | `.claude/settings.json` and `.claude.json` | Sets Anthropic origin for Messages, model and dummy API key. Check for inherited authentication or routing overrides before use. |
+| `codex` | `.codex/config.toml` | Selects the OXE Responses provider and model. Existing model or provider selections cause a conflict. |
+| `cursor` | `.cursor/mcp.json` | Local MCP only. Setup displays the URL for Override OpenAI Base URL. [Cursor cloud cannot reach loopback](https://forum.cursor.com/t/add-an-option-to-add-local-model-in-the-same-machine-or-lan-with-just-the-ip-and-http/148311). With `--no-mcp` there is nothing to install. |
+| `opencode` | `.config/opencode/opencode.json` | Select the OXE model in the agent. Uses [V2](https://opencode.ai/docs/migrate-v1) for new configs and preserves V1 provider layouts. |
+| `continue` | `.continue/config.yaml` | Select the OXE OpenAI-compatible model. |
+
+Setup targets these standard paths. Check custom config locations and JSONC
+files separately. Files are replaced individually by atomic rename with mode
+`0600`. A private rollback snapshot under `~/.local/state/oxe/setup/` contains
+the original files, which may include credentials. Keep it private until
+uninstall. JSON and YAML formatting may change and YAML comments may disappear.
+Uninstall restores unchanged files byte for byte or removes owned entries
+from files with unrelated edits. Conflicting entries stop setup. To change
+the model or URL, uninstall before applying new settings.
+
 ## Use Claude Code or Codex locally
 
 Start `oxe serve` with a local text model, then run one of these in another terminal.
