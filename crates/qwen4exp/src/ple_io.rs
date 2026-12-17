@@ -280,6 +280,10 @@ struct WorkerScratch {
     dup_next: Vec<u32>,
     page_refs: Vec<(u64, u32)>,
     unique_pages: Vec<UniquePage>,
+    #[cfg(target_os = "macos")]
+    read_rows: Vec<u8>,
+    #[cfg(target_os = "macos")]
+    parallel_pages: usize,
     free_slots: Vec<u16>,
     inflight_page: [u32; DMA_QD],
     inflight_retried: [bool; DMA_QD],
@@ -293,6 +297,14 @@ impl WorkerScratch {
             dup_next: Vec::with_capacity(16384),
             page_refs: Vec::with_capacity(16384),
             unique_pages: Vec::with_capacity(16384),
+            #[cfg(target_os = "macos")]
+            read_rows: Vec::new(),
+            #[cfg(target_os = "macos")]
+            parallel_pages: if std::env::var("OXE_METAL_QWEN_STEP").as_deref() == Ok("1") {
+                8
+            } else {
+                512
+            },
             free_slots: (0..DMA_QD as u16).rev().collect(),
             inflight_page: [0; DMA_QD],
             inflight_retried: [false; DMA_QD],
@@ -396,11 +408,16 @@ impl WorkerScratch {
             .fetch_add(self.unique_pages.len() as u64, Relaxed);
 
         // Darwin's compatibility ring executes each pread synchronously.
-        // Overlap independent n-gram misses with layer zero, keeping the
-        // small decode path and the bounded row cache unchanged.
+        // Decode misses are scattered across the n-gram table too. Read
+        // them concurrently while the caller encodes the Metal step. Keep
+        // the inline all-hit path and avoid spawning for just a few misses.
+        // Scratch is reused and capped at 8 MiB per worker.
         #[cfg(target_os = "macos")]
-        if self.unique_pages.len() >= 512 && self.miss_rows.len() <= (8 << 20) / row_bytes {
-            let mut data = vec![0u8; self.miss_rows.len() * row_bytes];
+        if self.unique_pages.len() >= self.parallel_pages
+            && self.miss_rows.len() <= (8 << 20) / row_bytes
+        {
+            let data = &mut self.read_rows;
+            data.resize(self.miss_rows.len() * row_bytes, 0);
             let block = self.miss_rows.len().div_ceil(16);
             self.miss_rows.sort_unstable_by_key(|r| r.row_id);
             let failed = AtomicBool::new(false);
