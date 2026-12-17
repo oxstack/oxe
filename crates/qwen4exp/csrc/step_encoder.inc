@@ -22,7 +22,10 @@ MetalPle *fg_prepare_metal_ple(ggml_tensor *t,uint64_t available) {
        t->nb[0]!=18 || t->nb[1]!=72) return nullptr;
     const size_t bytes=size_t(t->ne[1])*72;
     constexpr size_t reserve=(18ull<<30)+(64ull<<20)+(6ull<<30);
-    if(available<bytes+reserve) return nullptr;
+    // Only the touched IQ4_NL rows need physical pages. Allow 2 GiB
+    // for sparse faults, but budget the entire view on the Metal device.
+    constexpr size_t active=2ull<<30;
+    if(available<reserve+std::min(bytes,active)) return nullptr;
     @autoreleasepool {
         auto dev=MTLCreateSystemDefaultDevice();
         size_t page=getpagesize();
@@ -100,7 +103,7 @@ struct Records {
 };
 struct LayerBuffers {
     Records bank[2];
-    Buffer state, arena, pools;
+    Buffer state, advanced, arena, pools;
     Arg cache[3];
     bool owned[3]={};
     RecurrentLayer layer{};
@@ -129,13 +132,48 @@ struct MetalStep {
     ggml_tensor *pleHist=nullptr;
     unsigned bank=0,accepted=0,pos=0;
     bool live=false;
+    id<MTLCommandQueue> queue=nil;
+    id<MTLComputePipelineState> advance=nil;
+    id<MTLCommandBuffer> pending=nil;
+    bool drain() {
+        if(!pending) return false;
+        [pending waitUntilCompleted];
+        bool ready=pending.status==MTLCommandBufferStatusCompleted;
+        pending=nil;
+        return ready;
+    }
+    ~MetalStep() { drain(); }
 };
 void fg_step_free(MetalStep *s) { delete s; }
-void fg_step_accept(MetalStep *s,unsigned n) { s->accepted=n; s->live=true; }
+void fg_step_accept(MetalStep *s,unsigned n) {
+    s->drain(); // A shorter re-commit supersedes any previous advance.
+    s->accepted=n;
+    s->live=true;
+    if(!s->advance || !n) return;
+    @autoreleasepool {
+        auto cmd=[s->queue commandBuffer];
+        auto enc=[cmd computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        if(!enc) return;
+        [enc setComputePipelineState:s->advance];
+        [enc setBytes:&n length:4 atIndex:5];
+        for(auto &l:s->layers) {
+            if(l.layer.query) continue;
+            auto &b=l.bank[s->bank];
+            unsigned i=0;
+            for(auto buf:{l.state,b.key,b.delta,b.gate,l.advanced})
+                [enc setBuffer:buf offset:0 atIndex:i++];
+            [enc dispatchThreadgroups:MTLSizeMake(64,32,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+        }
+        [enc endEncoding];
+        [cmd commit];
+        s->pending=cmd;
+    }
+}
 
 // Parents precede children, so forward compaction never destroys a
 // later source. Keep the prefix and the pre-verify GDN state untouched.
 void fg_step_compact(MetalStep *s,const int32_t *path,unsigned n) {
+    s->drain();
     auto compact=[&](Buffer buf,size_t start,size_t stride) {
         auto base=static_cast<char *>(buf.contents)+start;
         for(unsigned r=1;r<n;++r)
@@ -165,6 +203,7 @@ void fg_step_compact(MetalStep *s,const int32_t *path,unsigned n) {
 // serialization can publish a shorter prefix from the very same records.
 void fg_step_finish(MetalStep *s,ggml_tensor *const *bank0) {
     if(!s || !s->live) return;
+    s->drain();
     unsigned n=s->accepted;
     export_history(s->pleHist,s->ple[s->bank],9,n);
     for(unsigned i=0;i<40;++i) {
@@ -314,7 +353,8 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             }
             return a;
         };
-        unsigned group=rows<=2 ? rows : rows<=4 ? 4 : rows<=8 ? 8 : 13;
+        // A three-row chain needs no duplicate activation or fourth accumulator.
+        unsigned group=rows<=4 ? rows : rows<=8 ? 8 : 13;
         auto dense=[&](ggml_tensor *t,Buffer x,Arg y,bool independent=false) {
             unsigned dims[]={unsigned(t->ne[0]),unsigned(t->ne[1]),rows,0};
             auto fmt=t->type==GGML_TYPE_BF16 ? "17" : t->type==GGML_TYPE_Q6_K ? "6" : "8";
@@ -327,7 +367,7 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             start(name.c_str(),{weight(t),x,y},independent);
             // Match the output channels per SIMD group in step_mm.
             unsigned channels=small ? 1 : t->type==GGML_TYPE_Q8_0 ? (tile<=4 ? 4 : 2)
-                              : t->type==GGML_TYPE_Q6_K ? (tile<=2 ? 8 : tile==4 ? 4 : tile==8 ? 2 : 1) : 1;
+                              : t->type==GGML_TYPE_Q6_K ? (tile<=2 ? 8 : tile<=4 ? 4 : tile==8 ? 2 : 1) : 1;
             bytes(3,dims,16);
             send((rows+tile-1)/tile,dims[1]/channels);
         };
@@ -350,7 +390,11 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             bytes(4,&rows,4); send(512,(rows+cols-1)/cols,128);
         };
         start("hc_init",{mixed,res}); flat(rows*2048);
+        // Consume a completed advance only at the next verification.
+        // If it failed, inline replay still has the untouched base.
+        bool advanced=s.drain() && s.live;
         unsigned span[]={s.live ? s.accepted : 0,rows};
+        unsigned gdnSpan[]={advanced ? 0 : span[0],rows};
         for(unsigned i=0;i<40 && ok;++i) {
             auto &l=s.layers[i];
             auto &a=l.layer=layers[i];
@@ -399,8 +443,8 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
                 start("recurrent_gates",{weight(a.beta),weight(a.alpha),mixed,weight(a.dt),weight(a.a),b.gate},true);
                 send(32,rows);
                 auto &prior=s.live ? old : b;
-                start("step_gdn",{q,b.key,v,b.gate,l.state,norm,b.delta,prior.key,prior.delta,prior.gate,paths});
-                bytes(11,span,8); send(64,32);
+                start("step_gdn",{q,b.key,v,b.gate,advanced ? l.advanced : l.state,norm,b.delta,prior.key,prior.delta,prior.gate,paths});
+                bytes(11,gdnSpan,8); send(64,32);
                 start("recurrent_norm",{norm,weight(a.g_norm),wide}); send(rows*32);
             } else {
                 auto cache=[&](ggml_tensor *t,unsigned j) {
@@ -551,7 +595,20 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             if(!probe.report(rows,wall,gpu,in.gather_ms))
                 fprintf(stderr,"Metal step invalid timestamp samples\n");
         }
+        if(advanced) for(auto &l:s.layers) if(!l.layer.query) std::swap(l.state,l.advanced);
         s.bank=next; s.pos=base; s.live=false;
+        // Only speculative calls can overlap the next CPU draft. One
+        // extra 2 MiB state per recurrent layer, allocated once.
+        if(!s.queue && in.rows>1) {
+            s.queue=chain.queue;
+            bool ready=true;
+            for(auto &l:s.layers) if(!l.layer.query) {
+                l.advanced=[dev newBufferWithLength:l.state.length options:MTLResourceStorageModeShared];
+                if(!l.advanced) { ready=false; break; }
+            }
+            if(ready) s.advance=chain.pipeline("step_advance");
+            if(!s.advance) for(auto &l:s.layers) l.advanced=nil;
+        }
         result={fp(logits),fp(res),fp(watch),static_cast<const int32_t *>(ids.contents)};
         return true;
     }

@@ -22,7 +22,7 @@ kernel void step_mm(device const uchar *w,device const float4 *x,device float *y
     // Adjacent quantized outputs reuse each activation. Keep the lane's K
     // sequence and the half rounding of unpack4 identical at every width.
     constexpr uint N=Outputs ? Outputs : Q==8 ? (W<=4 ? 4 : 2) : Q==17 ? 1 :
-                     W<=2 ? 8 : W==4 ? (Q==6 ? 4 : 8) : W==8 ? 2 : 1;
+                     W<=2 ? 8 : W<=4 ? (Q==6 ? 4 : 8) : W==8 ? 2 : 1;
     float sums[N][W]={};
     // One 256-code K block per SIMD group iteration. Two adjacent
     // float4s per lane share scale, minimum and high-bit addressing.
@@ -53,7 +53,7 @@ kernel void step_mm(device const uchar *w,device const float4 *x,device float *y
     }
 }
 #define MM(W,Q) template [[host_name("step_mm" #Q "_" #W)]] kernel void step_mm<W,Q>(device const uchar *,device const float4 *,device float *,constant uint3 &,uint2,uint);
-#define WIDTHS(Q) MM(1,Q) MM(2,Q) MM(4,Q) MM(8,Q) MM(13,Q)
+#define WIDTHS(Q) MM(1,Q) MM(2,Q) MM(3,Q) MM(4,Q) MM(8,Q) MM(13,Q)
 WIDTHS(8)
 // Keep T4 on the branch-free pipeline.
 template [[host_name("step_q8_wide")]] kernel void step_mm<4,8,0,true>(
@@ -64,7 +64,7 @@ MM(25,6)
 // The 8192 -> 256 hyperconnection and 2048 -> 512 K/V
 // projections need more independent groups than a four-output tile gives.
 #define SMALL(W) template [[host_name("step_small_" #W)]] kernel void step_mm<W,8,1>(device const uchar *,device const float4 *,device float *,constant uint3 &,uint2,uint);
-SMALL(1) SMALL(2) SMALL(4) SMALL(8) SMALL(13)
+SMALL(1) SMALL(2) SMALL(3) SMALL(4) SMALL(8) SMALL(13)
 #undef SMALL
 #undef WIDTHS
 #undef MM
@@ -107,7 +107,7 @@ kernel void step_hc(device const uchar *down,device const uchar *inject,
     }
 }
 #define HC(W) template [[host_name("step_hc_" #W)]] kernel void step_hc<W>(device const uchar *,device const uchar *,device const float4 *,device float *,device float *,constant uint &,uint2,uint);
-HC(1) HC(2) HC(4)
+HC(1) HC(2) HC(3) HC(4)
 #undef HC
 
 // Four SIMD groups project four adjacent features each, one group
@@ -146,7 +146,7 @@ kernel void step_raise(device const uchar *w,device const float4 *low,
     }
 }
 #define RAISE(W) template [[host_name("step_raise_" #W)]] kernel void step_raise<W>(device const uchar *,device const float4 *,device const float *,device float *,constant uint &,uint2,uint);
-RAISE(1) RAISE(2) RAISE(4)
+RAISE(1) RAISE(2) RAISE(3) RAISE(4)
 #undef RAISE
 
 // One SIMD group per shared channel. Both projections consume the same
@@ -181,7 +181,7 @@ kernel void step_shared(device const uchar *gate,device const uchar *up,
     }
 }
 #define SHARED(W) template [[host_name("step_shared_" #W)]] kernel void step_shared<W>(device const uchar *,device const uchar *,device const float4 *,device float *,constant uint &,uint2,uint);
-SHARED(1) SHARED(2) SHARED(4) SHARED(8) SHARED(13)
+SHARED(1) SHARED(2) SHARED(3) SHARED(4) SHARED(8) SHARED(13)
 #undef SHARED
 
 kernel void step_post_norm(device float4 *res, device const float4 *out,

@@ -54,6 +54,7 @@ const QWEN4_N_EXPERTS_USED: usize = 8;
 /// arbitrates PromptLookup vs `blk.40` MTP trees on measured hardware timings.
 struct Qwen4SpecCost {
     inner: model::dflash::SpecCostModel,
+    metal_hits: MetalDraftHits,
     chain_obs: [u32; qwen4exp::mtp_graph::MAX_VERIFY + 1],
     calibrated: bool,
     draft_calibrated: bool,
@@ -121,6 +122,7 @@ impl Qwen4SpecCost {
     fn new() -> Self {
         Self {
             inner: model::dflash::SpecCostModel::for_model(QWEN4_N_EXPERTS, QWEN4_N_EXPERTS_USED),
+            metal_hits: MetalDraftHits::default(),
             chain_obs: [0; qwen4exp::mtp_graph::MAX_VERIFY + 1],
             calibrated: false,
             draft_calibrated: false,
@@ -2512,6 +2514,32 @@ fn draft_law(ids: &[i32], mass: &[f32], temperature: f32) -> Option<Vec<(u32, f6
         *p /= total;
     }
     Some(q)
+}
+
+// Shrink observed greedy hits toward the restricted-head probability.
+// Each bin estimates a conditional probability, so a missed parent must
+// not count as a miss for its descendants. Reset with the request costs.
+#[derive(Default)]
+struct MetalDraftHits([[(u32, u32); 5]; 4]);
+
+impl MetalDraftHits {
+    fn estimate(&self, depth: usize, p: f32) -> (usize, f32) {
+        let bin = ((p * 5.) as usize).min(4);
+        let (hits, total) = self.0[depth][bin];
+        (bin, (hits as f32 + 8. * p) / (total as f32 + 8.))
+    }
+
+    fn observe(&mut self, bins: &[usize], path: &[i32]) {
+        for (depth, &bin) in bins.iter().enumerate() {
+            let hit = path.get(depth + 1) == Some(&((depth + 1) as i32));
+            let (hits, total) = &mut self.0[depth][bin];
+            *hits = hits.saturating_add(u32::from(hit));
+            *total = total.saturating_add(1);
+            if !hit {
+                break;
+            }
+        }
+    }
 }
 
 // The estimator only sees depths it tried. A costly wide verify can
@@ -5639,6 +5667,8 @@ impl Qwen4Engine {
         let mut laws = Vec::new();
         let mut used_pl = false;
         let mut ran_mtp_root = false;
+        let mut greedy_bins = [0; 4];
+        let mut greedy_len = 0;
         let mut pl_branch_len = 0usize;
         let mut max_tree_depth = 0usize;
 
@@ -5846,6 +5876,7 @@ impl Qwen4Engine {
             } else {
                 (k_chain, false)
             };
+            let calibrate = metal_step_enabled() && sampler.is_none() && choose.is_none();
             let mut second_branch = None;
 
             // Step 1: Build the backbone chain (0..k_chain) using fast cached `slots[0]`
@@ -5868,7 +5899,7 @@ impl Qwen4Engine {
                 }
                 if i > 0 {
                     // Upper-bound check before paying for another serial blk.40 draft call.
-                    if cur_cum_p < MTP_CUM_PROB_FLOOR {
+                    if cur_cum_p < if calibrate { 0.25 } else { MTP_CUM_PROB_FLOOR } {
                         break;
                     }
                     // If only one verify slot remains and a zero-draft-cost sibling already beats
@@ -5979,7 +6010,11 @@ impl Qwen4Engine {
                     max_tree_depth = i + 1;
                     continue;
                 }
-                let p0_step = probs_i[0];
+                let (bin, p0_step) = if calibrate {
+                    self.spec_cost.metal_hits.estimate(i, probs_i[0])
+                } else {
+                    (0, probs_i[0])
+                };
                 let next_cum = cur_cum_p * p0_step;
                 let m_depth_ms = self.spec_cost.marginal_verify_ms(n_nodes, cur_n_eff, false);
                 let cur_rate = exp_tokens / exp_ms.max(1e-3);
@@ -5994,7 +6029,18 @@ impl Qwen4Engine {
                 } else {
                     marginal
                 };
-                if p0_step < MTP_PROB_FLOOR
+                if calibrate {
+                    // Let a cheap second or third row compete on its
+                    // estimated survival, including less certain roots.
+                    if !p0_step.is_finite()
+                        || p0_step < 0.30
+                        || next_cum < required.clamp(0.25, 0.35)
+                    {
+                        break;
+                    }
+                    greedy_bins[i] = bin;
+                    greedy_len = i + 1;
+                } else if p0_step < MTP_PROB_FLOOR
                     || next_cum < MTP_CUM_PROB_FLOOR
                     || (i > 0 && next_cum < required)
                 {
@@ -6295,6 +6341,9 @@ impl Qwen4Engine {
 
         let commit_m = path_len;
         let accepted = commit_m - 1;
+        self.spec_cost
+            .metal_hits
+            .observe(&greedy_bins[..greedy_len], &path[..commit_m]);
         if is_tree {
             self.ctx
                 .commit_tree(&path[..commit_m])
@@ -7699,6 +7748,19 @@ mod tests {
         // ([200, 201, 202]), not the most recent ([300, 301, 302])!
         pl.extend(&[1, 2, 3, 10, 11, 12, 13]);
         assert_eq!(pl.propose(14, 3), vec![200, 201, 202]);
+    }
+
+    #[test]
+    fn metal_mtp_calibrates_only_verified_backbone_edges() {
+        let mut hits = MetalDraftHits::default();
+        let (bin, p) = hits.estimate(0, 0.5);
+        hits.observe(&[bin; 3], &[0, 1, 4, 5]);
+        assert!(hits.estimate(0, p).1 > p);
+        assert!(hits.estimate(1, p).1 < p);
+        assert_eq!(hits.estimate(2, p).1, p);
+        assert_eq!(hits.estimate(0, 1.).1, 1.);
+        hits.observe(&[bin], &[0]);
+        assert_eq!(hits.estimate(0, p).1, p);
     }
 
     #[test]
