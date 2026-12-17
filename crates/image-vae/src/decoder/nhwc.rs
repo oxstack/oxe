@@ -32,8 +32,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
 use super::{
-    exp_fast, winograd, Attn, Conv, DecodeTimes, Norm, ResBlock, VaeDecoder, GC, GN_EPS, I8_CHUNK,
-    PATCH,
+    exp_fast, Attn, Conv, DecodeTimes, Norm, ResBlock, VaeDecoder, GC, GN_EPS, I8_CHUNK, PATCH,
 };
 
 /// Channel-last feature map; `d` may be longer than `c*h*w` (pooled buffer).
@@ -2150,6 +2149,7 @@ fn upsample_conv(conv: &Conv, x: F, cx: &Ctx) -> F {
 }
 
 pub(super) struct DecodeOptions {
+    pub winograd: bool,
     pub int8: bool,
     pub vulkan: bool,
     pub stream: bool,
@@ -2171,7 +2171,7 @@ impl VaeDecoder {
             threads,
             self.groups,
             options.int8,
-            !options.int8 && winograd(),
+            !options.int8 && options.winograd,
         );
         cx.par.cancel = self.cancel.clone();
         let check = || cx.par.check().map_err(|e| e.to_string());

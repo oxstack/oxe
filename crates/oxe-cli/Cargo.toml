@@ -10,7 +10,7 @@ build = "build.rs"
 [features]
 f32-reference = ["model/f32-reference"]
 npu-prefill = ["model/npu-prefill", "dep:oxn"]
-npu-device = ["npu-prefill", "model/npu-device", "oxn/device"]
+npu-device = ["image-flow/npu-device", "npu-prefill", "model/npu-device", "oxn/device"]
 
 [dependencies]
 oxe-control = { path = "../oxe-control" }

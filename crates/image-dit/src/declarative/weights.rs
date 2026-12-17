@@ -3,6 +3,15 @@ use image_spec::{families, validate, Dtype, Inventory, SafeDtype};
 use kernels_sys::QType;
 use std::{collections::HashMap, path::Path};
 
+use std::sync::{Arc, Mutex};
+
+/// Keep the first panels that fit. LRU would thrash on a cyclic model scan.
+#[derive(Default)]
+struct Prepared {
+    matrices: HashMap<String, Arc<Vec<f32>>>,
+    used: usize,
+}
+
 enum Source {
     Safe(image_vae::SafeTensors),
     Gguf(gguf::Gguf),
@@ -13,8 +22,11 @@ struct Binding {
     width: usize,
 }
 
-/// Only the current projection is expanded to FP32.
+/// Prepared data belongs to this checkpoint, including device fallback paths.
 pub struct Weights {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub(super) metal: Mutex<oxe_gpu::image::metal::WeightCache>,
+    prepared: Mutex<Prepared>,
     source: Source,
     bindings: HashMap<String, Binding>,
 }
@@ -112,7 +124,13 @@ impl<K: ImageKernels> Runner<K> {
             Source::Safe(_) => Format::SafeTensors,
             Source::Gguf(_) => Format::Gguf,
         };
-        let w = Weights { source, bindings };
+        let w = Weights {
+            source,
+            bindings,
+            prepared: Default::default(),
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            metal: Default::default(),
+        };
         let ops = ir::compile(&spec)?;
         Ok(Self {
             kernels: build(&w, format, &ops)?,
@@ -198,36 +216,94 @@ impl Weights {
         Ok(out)
     }
 
+    fn prepared(&self, name: &str) -> Result<Arc<Vec<f32>>> {
+        let mut cache = self
+            .prepared
+            .lock()
+            .map_err(|_| "projection cache poisoned")?;
+        if let Some(matrix) = cache.matrices.get(name) {
+            return Ok(matrix.clone());
+        }
+        let matrix = Arc::new(self.get(name)?);
+        let bytes = matrix.capacity() * 4;
+        if bytes <= (256 << 20) - cache.used {
+            cache.used += bytes;
+            cache.matrices.insert(name.into(), matrix.clone());
+        }
+        Ok(matrix)
+    }
+
     pub(super) fn linear(&self, path: &str, x: &[f32]) -> Result<Vec<f32>> {
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(12));
+        self.linear_threads(path, x, threads)
+    }
+
+    fn linear_threads(&self, path: &str, x: &[f32], threads: usize) -> Result<Vec<f32>> {
         let name = format!("{path}.weight");
-        let w = self.get(&name)?;
-        let k = self.bindings[&name].width;
+        let [o, k] = self.matrix_shape(&name).ok_or("missing matrix")?;
         if !x.len().is_multiple_of(k) {
             return Err(format!("invalid input for {path}"));
         }
+        let m = x.len() / k;
+        let len = m
+            .checked_mul(o)
+            .filter(|&n| n <= 5120 * 65536)
+            .ok_or("projection too large")?;
+        let w = self.prepared(&name)?;
         let bias = format!("{path}.bias");
         let b = if self.bindings.contains_key(&bias) {
-            self.get(&bias)?
+            Some(self.prepared(&bias)?)
         } else {
-            vec![0.; w.len() / k]
+            None
         };
-        // Reuse a weight row across a small token group, as in the native reference.
-        let mut out = vec![0.; x.len() / k * b.len()];
-        for (inputs, outputs) in x.chunks(8 * k).zip(out.chunks_mut(8 * b.len())) {
-            for (i, r) in w.chunks(k).enumerate() {
-                for (row, dst) in inputs.chunks(k).zip(outputs.chunks_mut(b.len())) {
-                    dst[i] = reference::dot(r, row) + b[i];
+        if b.as_ref().is_some_and(|v| v.len() != o) {
+            return Err("invalid bias".into());
+        }
+        let mut out = vec![0.; len];
+        // Disjoint output slices. Preserve the eight SIMD lanes and FP64
+        // reduction of reference::dot even for a single conditioning row.
+        let compute = |start: usize, dst: &mut [f32]| {
+            if m == 1 {
+                for (i, y) in dst.iter_mut().enumerate() {
+                    let j = start + i;
+                    *y = kernels::projection_dot(&w[j * k..][..k], x)
+                        + b.as_ref().map_or(0., |v| v[j]);
+                }
+            } else {
+                for (inputs, outputs) in x[start / o * k..].chunks(8 * k).zip(dst.chunks_mut(8 * o))
+                {
+                    for (i, r) in w.chunks_exact(k).enumerate() {
+                        let bias = b.as_ref().map_or(0., |v| v[i]);
+                        for (row, y) in inputs.chunks_exact(k).zip(outputs.chunks_exact_mut(o)) {
+                            y[i] = kernels::projection_dot(r, row) + bias;
+                        }
+                    }
                 }
             }
+        };
+        if threads == 1 || len.saturating_mul(k) < 524288 {
+            compute(0, &mut out)
+        } else {
+            let chunk = if m == 1 {
+                o.div_ceil(threads)
+            } else {
+                m.div_ceil(threads) * o
+            };
+            std::thread::scope(|scope| -> Result<()> {
+                for (i, part) in out.chunks_mut(chunk).enumerate() {
+                    let f = &compute;
+                    std::thread::Builder::new()
+                        .spawn_scoped(scope, move || f(i * chunk, part))
+                        .map_err(|e| e.to_string())?;
+                }
+                Ok(())
+            })?;
         }
         Ok(out)
     }
 }
 
-#[cfg(any(
-    feature = "test-fixtures",
-    all(test, target_os = "macos", target_arch = "aarch64")
-))]
+#[cfg(any(feature = "test-fixtures", test))]
 impl Weights {
     /// Deterministic biased projection for device parity tests.
     pub fn projection_fixture(k: usize, o: usize) -> Self {
@@ -264,6 +340,9 @@ impl Weights {
         Self {
             source: Source::Safe(image_vae::SafeTensors::from_bytes(file).unwrap()),
             bindings,
+            prepared: Default::default(),
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            metal: Default::default(),
         }
     }
 }
@@ -271,6 +350,36 @@ impl Weights {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn parallel_parity() {
+        let w = Weights::projection_fixture(512, 1024);
+        for rows in [1, 19] {
+            let x: Vec<_> = (0..rows * 512).map(|i| (i % 23) as f32 / 17.).collect();
+            let serial = w.linear_threads("p", &x, 1).unwrap();
+            assert_eq!(serial, w.linear_threads("p", &x, 4).unwrap());
+        }
+        assert_eq!(w.prepared.lock().unwrap().matrices.len(), 2);
+    }
+    #[test]
+    #[ignore = "manual CPU timing"]
+    fn projection_timing() {
+        use std::time::Instant;
+        let w = Weights::projection_fixture(1024, 1024);
+        let x = vec![0.25; 128 * 1024];
+        for (threads, cold) in [(1, true), (1, false), (4, false)] {
+            let mut samples = Vec::new();
+            for _ in 0..11 {
+                if cold {
+                    *w.prepared.lock().unwrap() = Prepared::default()
+                }
+                let start = Instant::now();
+                std::hint::black_box(w.linear_threads("p", &x, threads).unwrap());
+                samples.push(start.elapsed());
+            }
+            samples.sort();
+            eprintln!("threads={threads} cold={cold} median={:?}", samples[5]);
+        }
+    }
     #[test]
     fn cross_attention_program() {
         // Two 64-wide image queries, three independent text K/V pairs.
@@ -302,6 +411,9 @@ mod tests {
         let w = Weights {
             source: Source::Safe(image_vae::SafeTensors::from_bytes(file).unwrap()),
             bindings,
+            prepared: Default::default(),
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            metal: Default::default(),
         };
         let mut spec = families::miniature(Variant::QwenImage);
         spec.text.context_width = 128;

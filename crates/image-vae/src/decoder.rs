@@ -1614,8 +1614,16 @@ impl VaeDecoder {
 
     /// Channel ceilings used by Images API memory admission (direct f32).
     pub fn fits_flux2_budget(&self) -> bool {
-        self.latent_channels() == 128
-            && self.out_channels() == 3
+        self.latent_channels() == 128 && self.fits_decoder_budget()
+    }
+
+    /// Same four-level channel bounds for 16-channel FLUX.1 latents.
+    pub fn fits_flux1_budget(&self) -> bool {
+        self.latent_channels() == 64 && self.fits_decoder_budget()
+    }
+
+    fn fits_decoder_budget(&self) -> bool {
+        self.out_channels() == 3
             && self.up.len() == 4
             && self.conv_in.cout <= 512
             && self
@@ -1668,11 +1676,38 @@ impl VaeDecoder {
             w,
             threads,
             nhwc::DecodeOptions {
+                winograd: winograd(),
                 int8: int8_conv(),
                 vulkan: oxe_gpu::image::enabled(),
                 stream: h * w > 8192 && self.fits_flux2_budget(),
             },
         )
+    }
+
+    /// Direct CPU decode independent of process-wide acceleration switches.
+    pub fn decode_cpu(
+        &self,
+        z: &[f32],
+        channels: usize,
+        h: usize,
+        w: usize,
+        threads: usize,
+    ) -> Result<Vec<f32>, String> {
+        self.check_latent(z, channels, h, w)?;
+        self.decode_nhwc(
+            z,
+            channels,
+            h,
+            w,
+            threads,
+            nhwc::DecodeOptions {
+                winograd: false,
+                int8: false,
+                vulkan: false,
+                stream: false,
+            },
+        )
+        .map(|(out, _)| out)
     }
 
     /// Select packed convolutions for this decode only. Keep the bounded streaming
@@ -1696,6 +1731,7 @@ impl VaeDecoder {
             w,
             threads,
             nhwc::DecodeOptions {
+                winograd: winograd(),
                 int8: true,
                 vulkan: false,
                 stream: false,
@@ -1929,6 +1965,7 @@ mod tests {
                     l,
                     8,
                     nhwc::DecodeOptions {
+                        winograd: winograd(),
                         int8: int8_conv(),
                         vulkan: false,
                         stream: false,
@@ -1944,6 +1981,7 @@ mod tests {
                     l,
                     8,
                     nhwc::DecodeOptions {
+                        winograd: winograd(),
                         int8: int8_conv(),
                         vulkan: true,
                         stream: side == 64,

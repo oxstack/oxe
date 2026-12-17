@@ -1,4 +1,4 @@
-//! Explicit CPU reference path for one image. No automatic dispatch.
+//! CPU reference helpers shared with Images serving.
 //!
 //! Open a single transformer file with [Runner::open] and an image-spec profile.
 //! Supply [z_caption] rows for Turbo, or external T5 rows and a pooled CLIP
@@ -20,6 +20,19 @@ use std::path::Path;
 
 /// Z-Image takes the penultimate residual stream without Qwen's final RMSNorm.
 pub fn z_caption(path: &Path, user: &str, threads: usize) -> Result<Vec<f32>, String> {
+    caption(path, user, threads, false)
+}
+
+/// Exercise tokenizer and weight binding without executing the encoder.
+pub fn validate_z_encoder(path: &Path) -> Result<(), String> {
+    caption(path, "test", 1, true).map(drop)
+}
+fn caption(
+    path: &Path,
+    user: &str,
+    threads: usize,
+    validate_only: bool,
+) -> Result<Vec<f32>, String> {
     if user.len() > 65536 || !(1..=64).contains(&threads) {
         return Err("invalid prompt or thread count".into());
     }
@@ -48,6 +61,9 @@ pub fn z_caption(path: &Path, user: &str, threads: usize) -> Result<Vec<f32>, St
     }
     let w = TeWeights::from_gguf(&g, spec.layers_needed())?;
     let encoder = Encoder::new(&w, spec, threads)?;
+    if validate_only {
+        return Ok(Vec::new());
+    }
     let (rows, _) = encoder.encode(
         &CpuLinears {
             w: &w,
@@ -116,7 +132,7 @@ pub fn load_decoder(path: &Path) -> Result<image_vae::VaeDecoder, String> {
         );
     }
     let dec = image_vae::VaeDecoder::from_tensors(tensors, DEFAULT_GROUPS)?;
-    if dec.z_channels() != 16 || dec.out_channels() != 3 || dec.output_size(1, 1) != (16, 16) {
+    if !dec.fits_flux1_budget() || dec.output_size(1, 1) != (16, 16) {
         return Err("expected a FLUX.1 VAE".into());
     }
     Ok(dec)
@@ -158,5 +174,83 @@ pub fn decode(
     if !packed.iter().all(|a| a.is_finite()) {
         return Err("invalid VAE latent".into());
     }
-    image_vae::decode_with(dec, &packed, 64, h / 2, w / 2, threads)
+    let pixels = dec.decode_cpu(&packed, 64, h / 2, w / 2, threads)?;
+    if pixels.len() != 3 * 64 * h * w || !pixels.iter().all(|v| v.is_finite()) {
+        return Err("invalid decoder output".into());
+    }
+    Ok(image_vae::to_rgb(&pixels, 8 * h, 8 * w))
+}
+
+/// Seeded batch-one Euler sampling with externally supplied conditioning.
+/// Height and width are unpacked latent dimensions.
+pub struct Sample<'a> {
+    pub height: usize,
+    pub width: usize,
+    pub seed: u64,
+    pub steps: usize,
+    pub context: &'a [f32],
+    pub pooled: Option<&'a [f32]>,
+}
+impl Sample<'_> {
+    pub fn run<K: image_dit::declarative::ImageKernels>(
+        &self,
+        runner: &Runner<K>,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<Vec<f32>, String> {
+        use image_spec::Variant;
+        use std::sync::atomic::Ordering;
+        let Self {
+            height,
+            width,
+            seed,
+            steps,
+            context,
+            pooled,
+        } = *self;
+        let variant = runner.spec().variant;
+        if !matches!(
+            variant,
+            Variant::Schnell | Variant::Dev | Variant::ZImageTurbo
+        ) || !(1..=32).contains(&steps)
+            || height > 1024
+            || width > 1024
+            || height * width > 16384
+            || height == 0
+            || width == 0
+            || !(height | width).is_multiple_of(2)
+        {
+            return Err("invalid sample dimensions, variant or steps".into());
+        }
+        let mut latent = crate::noise::philox_randn(seed, height * width * 16);
+        let sigma = |i: usize| {
+            let t = 1. - i as f32 / steps as f32;
+            match variant {
+                Variant::ZImageTurbo => 3. * t / (1. + 2. * t),
+                Variant::Dev if i < steps => crate::schedule::flux_time_shift(
+                    0.5 + 0.65 * (height as f32 * width as f32 / 4. - 256.) / 3840.,
+                    t,
+                ),
+                _ => t,
+            }
+        };
+        for i in 0..steps {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("image job cancelled".into());
+            }
+            latent = runner.euler(
+                Step {
+                    latent: &latent,
+                    height,
+                    width,
+                    time: sigma(i),
+                    context,
+                    pooled,
+                    guidance: (variant == Variant::Dev).then_some(3.5),
+                },
+                sigma(i + 1),
+            )?;
+        }
+
+        Ok(latent)
+    }
 }

@@ -778,7 +778,9 @@ pub fn image_setup(args: &[String]) -> Result<(), String> {
         }
         return Err(report.next_step);
     };
-    let id = alias.unwrap_or(if report.family == "Flux2Klein" {
+    let id = alias.unwrap_or(if report.family == "ZImage" {
+        "z-image-turbo"
+    } else if report.family == "Flux2Klein" {
         "flux2-klein"
     } else {
         "ideogram-46"
