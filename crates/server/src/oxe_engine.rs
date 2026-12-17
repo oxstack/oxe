@@ -1676,7 +1676,14 @@ impl OxeEngine {
             let Some((copy_src, match_len)) = try_workspace_sam_bypass_reanchored(
                 &d.sam,
                 p,
-                3,
+                // A short local match in a repetitive edit can hide a longer
+                // workspace continuation. Use the DSpark match threshold for
+                // MiniCPM5 here. Local SAM still runs on a workspace miss.
+                if self.eng.plan.desc.arch_kind() == model::desc::Arch::MiniCpm5Moe {
+                    model::dflash::SAM_MIN_MATCH
+                } else {
+                    3
+                },
                 1,
                 self.sam_scope.as_ref(),
                 &self.indent_table,
