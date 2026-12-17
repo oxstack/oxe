@@ -64,7 +64,7 @@ MetalPle *fg_prepare_metal_ple(ggml_tensor *t,uint64_t available) {
 namespace {
 constexpr unsigned MaxRows=25, Channels=8192;
 // Split only the diagnostic run into timestamped compute passes. Retain
-// one command buffer and one completion wait, even when sampling.
+// the production submission boundary and one final completion wait.
 enum Stage { Norm, HyperDown, HyperRaise, Ple, GdnQkv, Z, Conv, Gdn, Index, Query, Key, Value, Rope, Attention, Output, Router, GateUp, Down, Post, Shared, SharedDown, Head, Argmax, StageCount };
 struct StepProfile {
     static constexpr unsigned Capacity=1024;
@@ -436,15 +436,49 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
         bool advanced=s.drain() && s.live;
         unsigned span[]={s.live ? s.accepted : 0,rows};
         unsigned gdnSpan[]={advanced ? 0 : span[0],rows};
-        for(unsigned i=0;i<40 && ok;++i) {
+        // Validate all borrowed arenas before submitting any GPU work.
+        for(unsigned i=0;i<40;++i) {
             auto &l=s.layers[i];
-            auto &a=l.layer=layers[i];
-            auto &b=l.bank[next],&old=l.bank[prev];
-            auto &e=a.experts;
+            l.layer=layers[i];
+            auto &e=l.layer.experts;
             if(!l.arena || l.arena.contents!=e.base || l.arena.length!=size_t(e.slot)*256) {
                 s.detach();
                 l.arena=qwen_scratch().borrow(dev,e.base,size_t(e.slot)*256);
             }
+            if(!l.arena) return false;
+        }
+        // Start the first five layers while encoding the remaining 35.
+        // Both buffers use the same queue and tracked resources. Gather
+        // before the first commit since layer one reads the PLE buffer.
+        id<MTLCommandBuffer> prefix=nil;
+        double wait=0,submit=0,commit_ms=0;
+        auto submitStep=[&]() {
+            auto ready=profile ? Clock::now() : before;
+            if(!prefix) {
+                if(!in.table && !ple.gather(ple.context,fp(emb))) return false;
+                if(profile) {
+                    wait=elapsed(ready);
+                    submit=NSProcessInfo.processInfo.systemUptime;
+                }
+            }
+            auto start=profile ? Clock::now() : before;
+            [cmd commit];
+            if(profile) commit_ms+=elapsed(start);
+            return true;
+        };
+        for(unsigned i=0;i<40 && ok;++i) {
+            if(i==5 && s.live && s.resident) {
+                [enc endEncoding];
+                if(!submitStep()) return false;
+                prefix=cmd;
+                cmd=[s.queue commandBuffer];
+                enc=profile ? probe.begin(cmd,Norm) : [cmd computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                if(!enc) { ok=false; break; }
+            }
+            auto &l=s.layers[i];
+            auto &a=l.layer;
+            auto &b=l.bank[next],&old=l.bank[prev];
+            auto &e=a.experts;
             if(i==1) {
                 stage(Ple);
                 history(s.ple[prev],current,9);
@@ -598,7 +632,7 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             dense(a.shared_down,up,out,true);
             if(rows>1) {
                 stage(Down);
-                start("step_expert5",{l.arena,norm,proj,tiles});
+                start(rows<=4 ? "step_down_small" : "step_expert5",{l.arena,norm,proj,tiles});
                 bytes(4,&e.gate,4);
                 if(ok) [enc dispatchThreadgroupsWithIndirectBuffer:grid indirectBufferOffset:gridOffset+12
                            threadsPerThreadgroup:MTLSizeMake(expertThreads,1,1)];
@@ -631,7 +665,11 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
         if(ok) [enc setBuffer:scores offset:0 atIndex:5];
         send(rows,1,256);
         [enc endEncoding];
-        if(!ok) return false;
+        if(!ok) {
+            // No fallback may reuse scratch or release the pool mid-flight.
+            [prefix waitUntilCompleted];
+            return false;
+        }
         if(!s.resident) {
             auto desc=[MTLResidencySetDescriptor new];
             desc.initialCapacity=s.weights.size()+40;
@@ -644,30 +682,30 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
                 s.resident=set;
             }
         }
-        // Shared buffers remain host-owned until commit. Finish the PLE
-        // gather here so row misses overlap encoding all forty layers.
-        auto ready=profile ? Clock::now() : before;
-        if(!in.table && !ple.gather(ple.context,fp(emb))) return false;
-        double wait=profile ? elapsed(ready) : 0;
-        double encoded=profile ? elapsed(before) : 0;
-        double submit=profile ? NSProcessInfo.processInfo.systemUptime : 0;
-        [cmd commit];
-        double commit_ms=profile ? elapsed(before)-encoded : 0;
+        if(!submitStep()) return false;
+        double encoded=profile ? elapsed(before)-commit_ms : 0;
         [cmd waitUntilCompleted];
         double wake=profile ? NSProcessInfo.processInfo.systemUptime : 0;
+        if(prefix && prefix.status!=MTLCommandBufferStatusCompleted) {
+            [prefix waitUntilCompleted];
+            if(prefix.status!=MTLCommandBufferStatusCompleted) cmd=prefix;
+        }
         if(cmd.status!=MTLCommandBufferStatusCompleted) {
             fprintf(stderr,"Qwen4 Metal step failed: %s\n",cmd.error.localizedDescription.UTF8String);
             s.live=false;
             return false;
         }
         if(profile) {
-            double wall=elapsed(before),gpu=(cmd.GPUEndTime-cmd.GPUStartTime)*1000;
+            double first=prefix ? prefix.GPUStartTime : cmd.GPUStartTime;
+            double wall=elapsed(before),gpu=(cmd.GPUEndTime-first)*1000;
+            // Buffer timestamps can overlap even on the same queue.
+            double gap=prefix ? (cmd.GPUStartTime-prefix.GPUEndTime)*1000 : 0;
             unsigned experts=0;
             auto grids=static_cast<const unsigned *>(grid.contents);
             for(unsigned i=0;i<40;++i) experts+=grids[6*i+1];
-            fprintf(stderr,"metal_step_host_ms rows=%u live=%u experts=%u history=%.6f state=%.6f cache=%.6f ple_wait=%.6f encode_other=%.6f submit_wait_less_gpu=%.6f commit=%.6f submit_to_gpu=%.6f wake=%.6f\n",
-                    rows,unsigned(s.live),experts,history_ms,state_ms,cache_ms,wait,encoded-history_ms-state_ms-cache_ms-wait,wall-encoded-gpu,
-                    commit_ms,(cmd.GPUStartTime-submit)*1000,(wake-cmd.GPUEndTime)*1000);
+            fprintf(stderr,"metal_step_host_ms rows=%u live=%u experts=%u history=%.6f state=%.6f cache=%.6f ple_wait=%.6f encode_other=%.6f buffer_gap=%.6f commit=%.6f submit_to_gpu=%.6f wake=%.6f\n",
+                    rows,unsigned(s.live),experts,history_ms,state_ms,cache_ms,wait,encoded-history_ms-state_ms-cache_ms-wait,gap,
+                    commit_ms,(first-submit)*1000,(wake-cmd.GPUEndTime)*1000);
             if(!probe.report(rows,wall,gpu,in.gather_ms))
                 fprintf(stderr,"Metal step invalid timestamp samples\n");
         }

@@ -394,7 +394,7 @@ inline void step_routes(device const uchar *w,device const float4 *x,device floa
     }
 }
 
-template<uint Q>
+template<uint Q,uint Tile=8>
 kernel void step_expert(device const uchar *arena, device const float4 *x,device float *out,
                         device const StepTile *tiles,constant uint &bytes,
                         uint2 p [[thread_position_in_grid]],uint lane [[thread_index_in_simdgroup]]) {
@@ -405,12 +405,12 @@ kernel void step_expert(device const uchar *arena, device const float4 *x,device
     uint count=tile->count;
     if(!count) return;
     auto w=arena+tile->offset+(down ? 2*bytes : 0);
-    for(uint first=0;first<count;first+=8) {
-        uint n=min(8u,count-first);
+    for(uint first=0;first<count;first+=Tile) {
+        uint n=min(Tile,count-first);
         auto ids=tile->route+first;
         if(n==1) step_routes<Q,1>(w,x,out,ids,n,bytes,2*p.x,lane);
         else if(n==2) step_routes<Q,2>(w,x,out,ids,n,bytes,2*p.x,lane);
-        else if(n<=4) step_routes<Q,4>(w,x,out,ids,n,bytes,2*p.x,lane);
+        else if(Tile==4 || n<=4) step_routes<Q,4>(w,x,out,ids,n,bytes,2*p.x,lane);
         else step_routes<Q,8>(w,x,out,ids,n,bytes,2*p.x,lane);
     }
 }
@@ -419,6 +419,10 @@ EXPERT(4)
 EXPERT(23)
 EXPERT(5)
 #undef EXPERT
+// An expert appears at most once per token. Keep the eight-route
+// accumulator path out of the common one-to-four-row down projection.
+template [[host_name("step_down_small")]] kernel void step_expert<5,4>(
+    device const uchar *,device const float4 *,device float *,device const StepTile *,constant uint &,uint2,uint);
 
 // Histories are token-major in the record banks, channel-major in ggml.
 kernel void step_history(device const float *prev,device float *next,constant uint &accepted,
