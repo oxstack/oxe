@@ -1884,6 +1884,9 @@ where
     let r = tokio::task::spawn_blocking(move || {
         let _work = work;
         let mut gp = gp;
+        if st.batch.handles_engine::<E>() && !st.fair.is_explicit() {
+            return crate::batch::run_batched(&st, prompt, gp, queued, on_partial);
+        }
         if st.fair.quantum().is_some() {
             // fair time-slicing between generations (fair.rs)
             let r = crate::fair::run_sliced(&st, &prompt, &mut gp, queued, &mut on_partial);

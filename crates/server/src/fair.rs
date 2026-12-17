@@ -64,6 +64,7 @@ struct Queue {
 
 pub struct Fair {
     quantum_ms: AtomicU64,
+    explicit: AtomicBool,
     q: Mutex<Queue>,
     // Published under q. Rotation never changes the count.
     active_tickets: AtomicUsize,
@@ -97,6 +98,7 @@ impl Fair {
     pub fn new(quantum_ms: u64) -> Fair {
         Fair {
             quantum_ms: AtomicU64::new(quantum_ms),
+            explicit: AtomicBool::new(false),
             q: Mutex::new(Queue::default()),
             active_tickets: AtomicUsize::new(0),
             cv: Condvar::new(),
@@ -107,13 +109,18 @@ impl Fair {
 
     /// `OXE_FAIR_QUANTUM_MS` (0 disables slicing).
     pub fn from_env() -> Fair {
-        Fair::new(
-            std::env::var("OXE_FAIR_QUANTUM_MS")
-                .ok()
-                .and_then(|v| v.trim().parse::<u64>().ok())
-                .unwrap_or(DEFAULT_FAIR_QUANTUM_MS)
-                .min(600_000),
-        )
+        let parsed = std::env::var("OXE_FAIR_QUANTUM_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok());
+        let fair = Fair::new(parsed.unwrap_or(DEFAULT_FAIR_QUANTUM_MS).min(600_000));
+        if parsed.is_some() {
+            fair.explicit.store(true, Ordering::Relaxed);
+        }
+        fair
+    }
+
+    pub fn is_explicit(&self) -> bool {
+        self.explicit.load(Ordering::Relaxed)
     }
 
     /// The configured quantum; None = fair slicing off.
