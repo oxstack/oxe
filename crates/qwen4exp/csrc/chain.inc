@@ -180,6 +180,10 @@ extern "C" unsigned fg_ctx_metal_admission(fg_ctx *c) {
     return flags;
 }
 
+extern "C" void fg_metal_strict_greedy(fg_ctx *c,bool enabled) {
+    c->strictGreedy=enabled;
+}
+
 // Called after token append, before any CPU graph allocation or PLE launch.
 // Gather token embeddings on the host. The optional PLE view consumes
 // the same checked n-gram IDs as the bounded host worker.
@@ -227,9 +231,14 @@ static int run_step(fg_ctx *c,const int32_t *tokens,unsigned rows,unsigned base,
                  a.ple_conv1d,c->p_l,&finish,[](void *ctx,float *dst) {
                      return (*static_cast<decltype(finish) *>(ctx))(dst);
                  }};
+    // Sampled top-k also uses argmax_out. Greedy replay can still
+    // materialize any row, so the sparse head is a shadow check only.
+    static const bool audit=metal_option(std::getenv("OXE_METAL_HEAD_AUDIT"))=="1";
     StepIn in={base,rows,tokens,input.data(),
                m.hc_head_norm,m.hc_head_down,m.hc_head_up,m.output,profile ? (ggml_time_us()-before)*.001 : -1.,
-               ext ? ext->tree_parent : nullptr,gpu,pleRows,c->forceOwnedKv};
+               ext ? ext->tree_parent : nullptr,gpu,pleRows,c->forceOwnedKv,
+               audit && c->strictGreedy && !c->fused_am.sample_k && ext &&
+               ext->argmax_out && !ext->logits_all && ext->vmode==1};
     StepOut out{};
     // Before submission the CPU graph can resume from the last accepted
     // bank. A failed command may have written KV, so fail closed after commit.
