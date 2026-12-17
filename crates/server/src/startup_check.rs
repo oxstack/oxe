@@ -334,12 +334,12 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_DSPARK_MODEL", Kind::Any),
     ("OXE_DSPARK_OPT_STOP", Kind::Any),
     ("OXE_DSPARK_PLAIN_COOLDOWN", Kind::Any),
-    ("OXE_ELASTIC_TEAM", Kind::Any),
     ("OXE_DSPARK_PROF", Kind::Any),
     ("OXE_DSPARK_QUANT", Kind::Any),
     ("OXE_DSPARK_SAM", Kind::Any),
     ("OXE_DSPARK_TRACE", Kind::Any),
     ("OXE_DSPARK_TREE", Kind::Any),
+    ("OXE_ELASTIC_TEAM", Kind::Any),
     (
         "OXE_EPISODIC_DRAFT",
         Kind::Word(&["auto", "on", "off", "1", "0", "true", "false", "yes", "no"]),
