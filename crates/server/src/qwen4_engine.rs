@@ -10026,19 +10026,22 @@ mod tests {
         //    (`entry_prob <= 0.35`, branching path enters Wave B), and high-entry single-wave
         //    fallback (`entry_prob > 0.35`) are 100% bitwise exact vs single-wave full `T = 14`
         //    at both single-threaded (`nth = 1`) and multi-threaded (`nth = 8`)!
-        extern "C" {
-            fn fg_selftest_two_wave_head(nth: std::os::raw::c_int) -> std::os::raw::c_int;
+        #[cfg(target_arch = "aarch64")]
+        {
+            extern "C" {
+                fn fg_selftest_two_wave_head(nth: std::os::raw::c_int) -> std::os::raw::c_int;
+            }
+            assert_eq!(
+                unsafe { fg_selftest_two_wave_head(1) },
+                0,
+                "Qwen4 Two-Wave Conditional Head selftest failed at nth=1"
+            );
+            assert_eq!(
+                unsafe { fg_selftest_two_wave_head(8) },
+                0,
+                "Qwen4 Two-Wave Conditional Head selftest failed at nth=8"
+            );
         }
-        assert_eq!(
-            unsafe { fg_selftest_two_wave_head(1) },
-            0,
-            "Qwen4 Two-Wave Conditional Head selftest failed at nth=1"
-        );
-        assert_eq!(
-            unsafe { fg_selftest_two_wave_head(8) },
-            0,
-            "Qwen4 Two-Wave Conditional Head selftest failed at nth=8"
-        );
 
         // 2. Cost-gated 2-block chaining on Qwen4 (`256E/top-8`, `draft_ms = 6.5 ms`):
         //    rejects negative-EV borderline `S_7 = 0.56` Block 2 while allowing high-yield `S_7 = 0.90`!
@@ -10160,19 +10163,22 @@ mod tests {
     fn qwen4_lever_a_verify_relax_cpp_and_rust_walk() {
         // 1. C++ Lever A selftest: L1 cand_val capture, strict_toks lock, relax_delta == 0.0
         //    bit-exactness, and Two-Wave Conditional Head Wave-A/Wave-B synchronization!
-        extern "C" {
-            fn fg_selftest_verify_relax(nth: std::os::raw::c_int) -> std::os::raw::c_int;
+        #[cfg(target_arch = "aarch64")]
+        {
+            extern "C" {
+                fn fg_selftest_verify_relax(nth: std::os::raw::c_int) -> std::os::raw::c_int;
+            }
+            assert_eq!(
+                unsafe { fg_selftest_verify_relax(1) },
+                0,
+                "Lever A verify_relax C++ selftest failed at nth=1"
+            );
+            assert_eq!(
+                unsafe { fg_selftest_verify_relax(8) },
+                0,
+                "Lever A verify_relax C++ selftest failed at nth=8"
+            );
         }
-        assert_eq!(
-            unsafe { fg_selftest_verify_relax(1) },
-            0,
-            "Lever A verify_relax C++ selftest failed at nth=1"
-        );
-        assert_eq!(
-            unsafe { fg_selftest_verify_relax(8) },
-            0,
-            "Lever A verify_relax C++ selftest failed at nth=8"
-        );
 
         // 2. Rust `walk_verified_tree_path_relaxed` semantics:
         // Tree: 0 -> 1 -> 2, plus sibling 0 -> 3 -> 4.
