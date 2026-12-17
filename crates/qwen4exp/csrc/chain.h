@@ -23,7 +23,7 @@ struct RecurrentLayer {
 };
 struct PleView {
     ggml_tensor *key,*value,*kn,*qn,*cn,*conv,*hist;
-    // Synchronous callback drains PLE I/O after the graph starts layer 0.
+    // Synchronous callback drains PLE I/O at layer zero or before step submission.
     void *context;
     bool (*gather)(void *,float *);
 };
@@ -34,7 +34,7 @@ struct MetalStep;
 struct StepIn {
     unsigned pos, rows;
     const int32_t *tokens;
-    const float *embedding, *features;
+    const float *embedding;
     ggml_tensor *norm,*down,*up,*head;
     double gather_ms;
     const int32_t *parents;

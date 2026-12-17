@@ -183,6 +183,57 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
                 for(unsigned j=0;j<freq[e];++j) assert(tile[2+j]==255-e+j*distinct);
             }
         }
+        // Cross-check compact routes against the full-width selector.
+        // Include tied winners, disjoint tokens and partial overlap.
+        auto oracle=buffer(32*3);
+        auto offsets=static_cast<unsigned *>(map.contents);
+        for(unsigned e=0;e<256;++e) offsets[e]=4096*e;
+        for(unsigned rows:{4,3,2,1}) for(unsigned spacing:{8,3,0}) {
+            unsigned routes=rows*8;
+            auto values=static_cast<float *>(scores.contents);
+            for(unsigned t=0;t<rows;++t) for(unsigned e=0;e<256;++e)
+                values[t*256+e]=spacing ? -float((255-e+256-t*spacing)%256)/4 : 0.f;
+            memset(counts.contents,0,counts.length);
+            auto cmd=[queue commandBuffer];
+            auto enc=[cmd computeCommandEncoder];
+            auto bind=[&](NSString *name,std::initializer_list<Buffer> args) {
+                auto pipeline=[dev newComputePipelineStateWithFunction:[lib newFunctionWithName:name] error:nil];
+                assert(pipeline);
+                [enc setComputePipelineState:pipeline];
+                unsigned i=0;
+                for(auto b:args) [enc setBuffer:b offset:0 atIndex:i++];
+            };
+            bind(@"expert_choose",{scores,oracle,counts});
+            [enc dispatchThreadgroups:MTLSizeMake(rows,1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+            bind(@"step_route",{scores,picks,tiles,map});
+            [enc setBytes:&routes length:4 atIndex:4];
+            [enc setBuffer:grid offset:0 atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(rows*32,1,1)];
+            [enc endEncoding];
+            [cmd commit];
+            [cmd waitUntilCompleted];
+            assert(cmd.status==MTLCommandBufferStatusCompleted);
+            unsigned distinct=8+(rows-1)*spacing;
+            unsigned expectedGrid[]={256,distinct,1,1024,distinct,1};
+            assert(!memcmp(grid.contents,expectedGrid,sizeof(expectedGrid)));
+            auto refPick=static_cast<unsigned *>(oracle.contents);
+            auto pick=static_cast<unsigned *>(picks.contents);
+            bool seen[32]={};
+            for(unsigned i=0;i<distinct;++i) {
+                auto tile=static_cast<unsigned *>(tiles.contents)+27*i;
+                assert(tile[1]>0 && tile[1]<=rows);
+                for(unsigned j=0;j<tile[1];++j) {
+                    auto r=tile[2+j];
+                    assert(r<routes && !seen[r]);
+                    seen[r]=true;
+                    unsigned e=pick[3*r];
+                    assert(e==(spacing ? 255-r/8*spacing-r%8 : r%8));
+                    assert(tile[0]==offsets[e] && e==refPick[3*r]);
+                    assert(pick[3*r+1]==r && pick[3*r+2]==refPick[3*r+2]);
+                }
+            }
+            for(unsigned i=0;i<routes;++i) assert(seen[i]);
+        }
         // Compare the fused path to the old gate + up + activation
         // sequence, including partial tiles and seven consecutive tiles.
         auto gate=buffer(512*64*34/4),raise=buffer(512*64*34/4);
