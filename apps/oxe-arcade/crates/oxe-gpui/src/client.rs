@@ -85,19 +85,31 @@ pub fn topology(master: &Master) -> Result<Json> {
     Ok(serde_json::from_slice(&data)?)
 }
 
+pub fn catalog(addr: std::net::SocketAddr) -> Result<(Vec<Json>, Json)> {
+    let http = agent(5);
+    let mut catalog = get_json(&http, &format!("http://{addr}/_control/v1/models"))?;
+    let models = catalog["installed"]
+        .as_array_mut()
+        .ok_or("Invalid model catalog")?;
+    let integrations = get_json(&http, &format!("http://{addr}/_control/v1/integrations"))?;
+    Ok((std::mem::take(models), integrations))
+}
+
+fn get_json(http: &ureq::Agent, url: &str) -> Result<Json> {
+    let data = http
+        .get(url)
+        .call()?
+        .body_mut()
+        .with_config()
+        .limit(4 << 20)
+        .read_to_vec()?;
+    Ok(serde_json::from_slice(&data)?)
+}
+
 pub fn discover(base: &str) -> Result<Snapshot> {
     let base = endpoint(base)?;
     let http = agent(5);
-    let get = |path: &str| -> Result<Json> {
-        let data = http
-            .get(format!("{base}{path}"))
-            .call()?
-            .body_mut()
-            .with_config()
-            .limit(4 << 20)
-            .read_to_vec()?;
-        Ok(serde_json::from_slice(&data)?)
-    };
+    let get = |path: &str| get_json(&http, &format!("{base}{path}"));
     let launcher = crate::terminal::use_launcher();
     if let Some(addr) = crate::control::address(&base)
         && let Ok(caps) = get("/_control/v1/capabilities")
@@ -435,6 +447,24 @@ mod http_tests {
         .unwrap();
         assert_eq!(fleet.join().unwrap()[0]["model"], "demo");
         engine.join().unwrap();
+    }
+
+    #[test]
+    fn refreshes_models_and_integrations_together() {
+        let (base, worker) = server(vec![
+            (
+                "GET /_control/v1/models",
+                json!({"installed":[{"id":"new"}]}).to_string(),
+            ),
+            (
+                "GET /_control/v1/integrations",
+                json!({"claude":{"available":true}}).to_string(),
+            ),
+        ]);
+        let (models, integrations) = catalog(crate::control::address(&base).unwrap()).unwrap();
+        assert_eq!(models[0]["id"], "new");
+        assert_eq!(integrations["claude"]["available"], true);
+        worker.join().unwrap();
     }
 
     #[test]

@@ -269,6 +269,12 @@ release() {
     done
     printf '%s\n' "$channel" > "$tmp/update-channel"
     replace_file "$tmp/update-channel" "$lib/update-channel"
+    case ${XDG_CONFIG_HOME:-} in /*) config=$XDG_CONFIG_HOME ;; *) config=$HOME/.config ;; esac
+    [ ! -L "$config" ] && [ ! -L "$config/oxe" ] && [ ! -L "$config/oxe/update-channel" ] || die 'refusing symlink in update channel path'
+    mkdir -p "$config/oxe"
+    choice=$(mktemp "$config/oxe/.update-channel.XXXXXXXX")
+    printf '%s\n' "$channel" > "$choice"
+    replace_file "$choice" "$config/oxe/update-channel"
     echo "Installed oxe and oxe-server $tag in $dest"
 }
 
@@ -407,6 +413,11 @@ install_agents() {
     fi
     if [ "$auto_update" = yes ]; then
         load_agent eu.oxstack.oxe.update "$prefix/bin/oxe" update --if-idle
+    elif [ -f "$agents/eu.oxstack.oxe.update.plist" ] && [ ! -L "$agents/eu.oxstack.oxe.update.plist" ] &&
+        grep -Fqx '<!-- Managed by oxe install.sh -->' "$agents/eu.oxstack.oxe.update.plist"; then
+        target=$domain/eu.oxstack.oxe.update
+        launchctl disable "$target"
+        if launchctl print "$target" >/dev/null 2>&1; then launchctl bootout "$target"; fi
     fi
 }
 
@@ -547,7 +558,12 @@ main() {
         replace_file "$tmp/oxe.service" "$unit"
         if [ "$auto_update" = yes ]; then write_updates; fi
         systemctl --user daemon-reload
-        if [ "$auto_update" = yes ]; then systemctl --user enable --now oxe-update.timer; fi
+        if [ "$auto_update" = yes ]; then
+            systemctl --user enable --now oxe-update.timer
+        elif [ -f "$units/oxe-update.timer" ] && [ ! -L "$units/oxe-update.timer" ] &&
+            grep -Fqx '# Managed by oxe install.sh' "$units/oxe-update.timer"; then
+            systemctl --user disable --now oxe-update.timer
+        fi
         systemctl --user enable oxe.service
         if [ -f "$model" ]; then
             systemctl --user restart oxe.service

@@ -175,15 +175,21 @@ pub fn run(args: &[String]) -> ! {
         }
         i += 1;
     }
-    if config == models_cmd::default_config_path() {
-        server::upgrade::migrate_models();
-    }
+    let migration = if config == models_cmd::default_config_path() {
+        server::upgrade::prepare_models()
+            .unwrap_or_else(|e| fail(&format!("{}: {e}", config.display())))
+    } else {
+        None
+    };
     let load = if allow_empty {
         models_cmd::load_or_empty
     } else {
         Config::load
     };
-    let mut cfg = load(&config).unwrap_or_else(|e| {
+    let mut cfg = match &migration {
+        Some(change) => Config::parse(&config, change.migrated()),
+        None => load(&config),
+    }.unwrap_or_else(|e| {
         if config.exists() {
             fail(&e)
         } else {
@@ -228,7 +234,8 @@ pub fn run(args: &[String]) -> ! {
             .unwrap_or_else(|e| fail(&e.to_string()));
         host.mesh_worker.set(Arc::new(worker)).ok();
     }
-    if let Err(error) = runtime.block_on(serve(host, address, keys, RunMode::Foreground)) {
+    if let Err(error) = runtime.block_on(serve(host, address, keys, RunMode::Foreground(migration)))
+    {
         fail(&format!("serve: {error}"));
     }
     std::process::exit(0)
@@ -251,7 +258,7 @@ pub fn check(
 }
 
 enum RunMode {
-    Foreground,
+    Foreground(Option<server::upgrade::CatalogueChange>),
     Check(Option<String>),
 }
 
@@ -280,9 +287,15 @@ pub fn temporary(
                 .await
                 .unwrap_or_else(|_| Err("chat thread stopped".into()));
         };
-        serve_listener(host, listener, Vec::new(), RunMode::Foreground, finished)
-            .await
-            .map_err(|e| e.to_string())?;
+        serve_listener(
+            host,
+            listener,
+            Vec::new(),
+            RunMode::Foreground(None),
+            finished,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
         result
     })
 }
@@ -320,6 +333,9 @@ async fn serve_listener(
         host.binary.display()
     );
     let host = LiveHost::new(host);
+    if let RunMode::Foreground(Some(change)) = &mode {
+        change.apply()?;
+    }
     let checking = matches!(mode, RunMode::Check(_));
     let client = access.clone();
     let verification = async move {

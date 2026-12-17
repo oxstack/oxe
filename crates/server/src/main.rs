@@ -2449,6 +2449,12 @@ fn serve<E: Engine>(
             "oxe-server listening on http://{host}:{} (engine {engine}, n_ctx {n_ctx})",
             access.port
         );
+        // Model loaded and health listener bound. Keep migration I/O off the accept loop.
+        tokio::task::spawn_blocking(|| {
+            if let Err(e) = server::upgrade::ready() {
+                eprintln!("oxe: managed migration: {e}");
+            }
+        });
         server::http::serve_with(st, l, access).await.unwrap();
     });
 }

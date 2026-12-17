@@ -3,6 +3,7 @@ use crate::{Engine as OwnedChild, client::Result, terminal::resolve_sibling_oxe}
 use std::{
     fs,
     io::Write,
+    net::SocketAddr,
     path::{Path, PathBuf},
     process::Command,
 };
@@ -115,7 +116,7 @@ fn literal(path: &Path) -> Result<&str> {
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn plist(item: Item, exe: &Path, logs: &Path) -> Result<String> {
+fn plist(item: Item, exe: &Path, logs: &Path, addr: SocketAddr) -> Result<String> {
     fn xml(p: &Path) -> Result<String> {
         Ok(literal(p)?
             .replace('&', "&amp;")
@@ -126,7 +127,9 @@ fn plist(item: Item, exe: &Path, logs: &Path) -> Result<String> {
     }
     let (args, extra) = match item {
         Engine => (
-            "<string>serve</string><string>--allow-empty</string>",
+            format!(
+                "<string>serve</string><string>--allow-empty</string><string>--listen</string><string>{addr}</string>"
+            ),
             format!(
                 r#"
 <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
@@ -136,7 +139,7 @@ fn plist(item: Item, exe: &Path, logs: &Path) -> Result<String> {
                 xml(logs)?
             ),
         ),
-        Arcade => ("", String::new()),
+        Arcade => (String::new(), String::new()),
     };
     Ok(format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -153,11 +156,11 @@ fn plist(item: Item, exe: &Path, logs: &Path) -> Result<String> {
 }
 
 #[cfg(any(not(target_os = "macos"), test))]
-fn linux_entry(item: Item, exe: &Path) -> Result<String> {
+fn linux_entry(item: Item, exe: &Path, addr: SocketAddr) -> Result<String> {
     let path = literal(exe)?.replace('%', "%%");
     Ok(match item {
         Engine => format!(
-            "# {MARK}\n[Unit]\nDescription=OXE local engine\n[Service]\nExecStart=:\"{}\" serve --allow-empty\nRestart=on-failure\nRestartSec=5\n[Install]\nWantedBy=default.target\n",
+            "# {MARK}\n[Unit]\nDescription=OXE local engine\n[Service]\nExecStart=:\"{}\" serve --allow-empty --listen {addr}\nRestart=on-failure\nRestartSec=5\n[Install]\nWantedBy=default.target\n",
             path.replace('\\', "\\\\").replace('"', "\\\"")
         ),
         Arcade => {
@@ -279,8 +282,28 @@ fn disable(path: &Path, stop: impl FnOnce() -> Result<()>) -> Result<()> {
     Ok(())
 }
 
-pub fn start_background() -> Result<()> {
-    if !owned(&Engine.path()?)? {
+fn matches_address(text: &str, addr: SocketAddr) -> bool {
+    let default = addr == SocketAddr::from(([127, 0, 0, 1], 8090));
+    text.lines().any(|line| {
+        (line.starts_with("ExecStart=")
+            && (line.ends_with(&format!(" serve --allow-empty --listen {addr}"))
+                || (default && line.ends_with(" serve --allow-empty"))))
+            || (line.starts_with("<key>ProgramArguments</key>")
+                && (line.ends_with(&format!(
+                    "<string>--listen</string><string>{addr}</string></array>"
+                )) || (default && line.ends_with("<string>--allow-empty</string></array>"))))
+    })
+}
+
+pub fn configured(addr: SocketAddr) -> bool {
+    Engine.path().is_ok_and(|path| {
+        owned(&path).unwrap_or(false)
+            && fs::read_to_string(path).is_ok_and(|text| matches_address(&text, addr))
+    })
+}
+
+pub fn start_background(addr: SocketAddr) -> Result<()> {
+    if !configured(addr) {
         return Err("The background engine is managed outside Arcade.".into());
     }
     #[cfg(target_os = "macos")]
@@ -296,17 +319,34 @@ pub fn start_background() -> Result<()> {
     run(Command::new("systemctl").args(["--user", "start", "oxe.service"]))
 }
 
-pub fn change(item: Item, enable: bool, child: &mut Option<OwnedChild>) -> Result<()> {
+pub fn change(
+    item: Item,
+    enable: bool,
+    addr: Option<SocketAddr>,
+    child: &mut Option<OwnedChild>,
+) -> Result<()> {
     let path = item.path()?;
     if !enable && !owned(&path)? && item.enabled() {
         return Err("This login service is managed outside Arcade.".into());
     }
+    let addr = if enable && item == Engine {
+        addr.filter(|a| a.ip().is_loopback() && a.port() != 0)
+            .ok_or("Choose a loopback engine address first.")?
+    } else {
+        SocketAddr::from(([127, 0, 0, 1], 8090))
+    };
     if owned(&path)? == enable {
-        if enable && item == Engine && !item.enabled() {
-            drop(child.take());
-            return service(true, &path);
+        if !enable || item != Engine {
+            return Ok(());
         }
-        return Ok(());
+        if configured(addr) {
+            if !item.enabled() {
+                drop(child.take());
+                return service(true, &path);
+            }
+            return Ok(());
+        }
+        disable(&path, || service(false, &path))?;
     }
     if !enable {
         if item == Engine {
@@ -334,10 +374,10 @@ pub fn change(item: Item, enable: bool, child: &mut Option<OwnedChild>) -> Resul
         if item == Engine {
             fs::create_dir_all(&logs)?;
         }
-        plist(item, &exe, &logs)?
+        plist(item, &exe, &logs, addr)?
     };
     #[cfg(not(target_os = "macos"))]
-    let body = linux_entry(item, &exe)?;
+    let body = linux_entry(item, &exe, addr)?;
     write_new(&path, &body)?;
     // RunAtLoad for the GUI takes effect at next login, avoiding a second window now.
     if item == Engine {
@@ -393,18 +433,21 @@ mod tests {
     #[test]
     fn login_files_roundtrip_without_touching_home() {
         let tmp = tempfile::tempdir().unwrap();
+        let addr: SocketAddr = "[::1]:9012".parse().unwrap();
         for item in [Engine, Arcade] {
             let bin = tmp
                 .path()
                 .join("A & <B> 'test'/OXE Arcade.app/Contents/MacOS")
                 .join(if item == Engine { "oxe" } else { "OXE Arcade" });
             let file = tmp.path().join(item.label());
-            write_new(&file, &plist(item, &bin, tmp.path()).unwrap()).unwrap();
+            write_new(&file, &plist(item, &bin, tmp.path(), addr).unwrap()).unwrap();
             assert!(owned(&file).unwrap());
             assert!(write_new(&file, "overwrite").is_err());
             #[cfg(target_os = "macos")]
             run(Command::new("/usr/bin/plutil").arg("-lint").arg(&file)).unwrap();
             let data = fs::read_to_string(file).unwrap();
+            assert_eq!(matches_address(&data, addr), item == Engine);
+            assert!(!matches_address(&data, "127.0.0.1:9012".parse().unwrap()));
             let doc = roxmltree::Document::parse(&data).unwrap();
             let args: Vec<_> = doc
                 .descendants()
@@ -417,7 +460,7 @@ mod tests {
             assert_eq!(
                 &args[1..],
                 if item == Engine {
-                    &["serve", "--allow-empty"][..]
+                    &["serve", "--allow-empty", "--listen", "[::1]:9012"][..]
                 } else {
                     &[]
                 }
@@ -428,12 +471,17 @@ mod tests {
             );
         }
         let path = tmp.path().join("My 100% App");
-        let unit = linux_entry(Engine, &path).unwrap();
+        let unit = linux_entry(Engine, &path, addr).unwrap();
+        assert!(matches_address(&unit, addr));
+        assert!(!matches_address(&unit, "127.0.0.1:9012".parse().unwrap()));
+        let legacy = unit.replace(" --listen [::1]:9012", "");
+        assert!(matches_address(&legacy, "127.0.0.1:8090".parse().unwrap()));
+        assert!(!matches_address(&legacy, "[::1]:8090".parse().unwrap()));
         assert!(unit.contains("My 100%% App\" serve --allow-empty"));
         assert!(unit.contains("WantedBy=default.target"));
-        let desktop = linux_entry(Arcade, &path).unwrap();
+        let desktop = linux_entry(Arcade, &path, addr).unwrap();
         assert!(desktop.contains("Exec=\"/") && desktop.contains("My 100%% App\""));
-        assert!(linux_entry(Engine, Path::new("/bad\nExecStart=")).is_err());
+        assert!(linux_entry(Engine, Path::new("/bad\nExecStart="), addr).is_err());
         let foreign = tmp.path().join("oxe.service");
         fs::write(&foreign, "custom").unwrap();
         assert!(owned(&foreign).is_err());
