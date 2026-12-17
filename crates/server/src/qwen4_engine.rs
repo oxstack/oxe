@@ -6654,6 +6654,14 @@ impl Qwen4Engine {
             };
             if let (Some(w), Some(gate)) = (&window, &mut self.paired) {
                 w.observe(gate, &path[..path_len], verify_ms);
+                if trace_start.is_some() {
+                    let extra = n - n_nodes;
+                    let hits = path[..path_len]
+                        .iter()
+                        .filter(|&&row| row as usize >= n_nodes)
+                        .count();
+                    eprintln!("mtp-pair {extra} {hits}");
+                }
             }
             let last_node = path[path_len - 1] as usize;
             self.logits_dirty_row = Some(last_node);
