@@ -3346,6 +3346,7 @@ impl<E: Engine> Worker<E> {
     /// tokens newly evaluated.
     pub fn prefill_idle(&mut self, hist: &[Token], p: &GenParams) -> Result<usize, GenError> {
         let r = self.prefill_idle_inner(hist, p);
+        self.engine.finish_prefill();
         if let Err(GenError::Engine(e)) = &r {
             // same as `generate`: a failed call may have left the engine ahead of the cache
             eprintln!(
@@ -3841,6 +3842,12 @@ impl<E: Engine> Worker<E> {
     /// Everything before the decode loop: the prompt into the engine (cache restore, prefill,
     /// checkpoints), the last prompt token's logits, and the loop's state.
     fn gen_begin(&mut self, prompt: &[Token], p: &GenParams) -> Result<GenRun, GenError> {
+        let result = self.gen_begin_inner(prompt, p);
+        self.engine.finish_prefill();
+        result
+    }
+
+    fn gen_begin_inner(&mut self, prompt: &[Token], p: &GenParams) -> Result<GenRun, GenError> {
         let t0 = Instant::now();
         let stats0 = self.cache.stats.clone();
         let fold_tail = !self.strict_t1_tail;

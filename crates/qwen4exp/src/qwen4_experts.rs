@@ -17,6 +17,7 @@
 //!        tiles (`pf_expert_{iq2s,iq3,iq3s}_rows`) for gate, up, AND down.
 
 mod admission;
+pub mod phase_pool;
 mod residency;
 mod vault;
 

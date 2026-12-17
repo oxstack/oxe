@@ -28,6 +28,7 @@ struct PleView {
     void *context;
     bool (*gather)(void *,float *);
 };
+extern "C" void qwen4_metal_trim_prefill_scratch();
 extern "C" bool fg_metal_chain(RecurrentLayer *, unsigned, unsigned, const PleView *,
                                 const float *, float *, bool, float *, unsigned, unsigned, unsigned);
 

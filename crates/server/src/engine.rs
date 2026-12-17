@@ -240,6 +240,8 @@ pub trait Engine: Send + 'static {
     /// (Flash) aborts it when the flag rises, rolls its state back to the call's start and returns an error whose
     /// text starts with [`CANCELLED_MARK`]; generate() then reports a cancel with engine and cache in step.
     fn set_cancel(&mut self, _flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>) {}
+    /// End of the entire prompt, including cancellation and idle prefill.
+    fn finish_prefill(&mut self) {}
     /// v0.5.4: active tenant-scoped cross-turn Suffix Automaton handle (`None` for ephemeral
     /// requests or when `WorkspaceSam` is disabled). Default no-op so engines without cross-turn
     /// SAM (`StubEngine`, etc.) need no changes.

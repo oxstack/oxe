@@ -4051,7 +4051,24 @@ impl<'a> Engine<'a> {
             .sum()
     }
 
-    /// Estimated prefill scratch bytes written and retained across calls,
+    /// Drop both teams' activations and thread-local tiles when either
+    /// allocation is large. Exclusive access excludes a running prefill.
+    /// The next prefill rebuilds each slot lazily using its own team size.
+    pub fn trim_prefill_scratch(&mut self) {
+        let path = self.pf_path();
+        if self.pf.iter_mut().any(|slot| {
+            slot.get_mut()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|p| p.large_scratch(&self.plan.desc, path))
+        }) {
+            for slot in &mut self.pf {
+                *slot.get_mut().unwrap() = None;
+            }
+        }
+    }
+
+    /// Estimated context-sized prefill thread scratch written and retained across calls,
     /// based on the furthest position reached in each scratch slot.
     pub fn retained_pf_scratch_bytes(&self) -> usize {
         let d = &self.plan.desc;

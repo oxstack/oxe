@@ -70,6 +70,14 @@ static bool chain_layer(fg_ctx *c,int il,RecurrentLayer &r) {
     return r.experts.base!=nullptr;
 }
 
+static bool trim_chain_after_prefill(int rows) {
+    static const bool enabled=[] {
+        const char *v=std::getenv("OXE_PHASE_SCRATCH_TRIM");
+        return v && std::strcmp(v,"1")==0;
+    }();
+    return enabled && rows>=2048;
+}
+
 static ggml_status chain_compute(fg_ctx *c,ggml_cgraph *gf,int rows,ggml_tensor *hidden) {
     auto &t=c->dflash_taps;
     if (t.active && (t.embd!=2048 || t.n_taps<1 || t.n_taps>8 ||
