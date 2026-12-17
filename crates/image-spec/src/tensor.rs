@@ -18,13 +18,13 @@ pub enum Role {
     Embedding,
     Bias,
 }
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Mapping {
     pub name: String,
     pub shape: Vec<u64>,
 }
 /// Exactly one representation must be present. Split pieces are in row order.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct TensorSpec {
     pub role: Role,
     pub primary: Mapping,
