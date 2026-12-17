@@ -579,7 +579,7 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
                     auto &view=l.cache[j];
                     if(!view.b) {
                         size_t size=t->nb[1]*t->ne[1];
-                        view.b=qwen_scratch().view(dev,t,size,view.offset);
+                        if(!in.forceOwnedKv) view.b=qwen_scratch().view(dev,t,size,view.offset);
                         if(!view.b) {
                             view.b=[dev newBufferWithLength:size options:MTLResourceStorageModeShared];
                             l.owned[j]=true;

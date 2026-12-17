@@ -1363,7 +1363,7 @@ impl LayerPool {
 
     /// Drain any in-flight `PENDING` reads and clear only CPU-arena slots `[hot_n..n)`,
     /// preserving already-resident `READY` zero-copy `rpcmem` hot slots `[0..hot_n)` intact
-    /// (since `MADV_DONTNEED` only releases `self._arena` backing `[hot_n..n)`).
+    /// (only the CPU arena backing `[hot_n..n)` is discarded).
     fn release_cpu_pages(&mut self) {
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         {
@@ -4761,7 +4761,7 @@ impl Qwen4Experts {
         true
     }
 
-    /// Drop physical pages backing the anonymous CPU expert arena via `MADV_DONTNEED` when idle,
+    /// Discard pages backing the anonymous CPU expert arena when idle,
     /// preserving any already-resident zero-copy `rpcmem` hot tier `[0..hot_n)` intact while
     /// resetting CPU-arena slots `[hot_n..n)` so the next request re-streams only cold CPU experts.
     /// Must only be called when no inference callback is active on this engine.
@@ -4786,6 +4786,22 @@ impl Qwen4Experts {
             // orphaned pinned physical pages.
             self.io.unregister_fixed_buffers();
             if let Some(ref arena) = self._arena {
+                // Arena::new owns a page-aligned, private anonymous mapping.
+                // Darwin advice alone can leave Metal-backed pages resident. Replace
+                // exactly that mapping after draining readers and dropping every view.
+                // Preserve all slot addresses and the arena's sole munmap ownership.
+                #[cfg(target_os = "macos")]
+                if libc::mmap(
+                    arena.ptr.cast(),
+                    arena.len,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_FIXED | libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                    -1,
+                    0,
+                ) != libc::MAP_FAILED
+                {
+                    return;
+                }
                 let ps = libc::sysconf(libc::_SC_PAGESIZE) as usize;
                 let p0 = arena.ptr as usize;
                 let p1 = p0 + arena.len;

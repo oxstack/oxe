@@ -118,7 +118,7 @@ extern "C" bool fg_metal_step_enabled() {
     static const bool enabled=[] {
 #if defined(__aarch64__) && TARGET_OS_OSX
         auto v=std::getenv("OXE_METAL_QWEN_STEP");
-        return (!v || !strcmp(v,"1")) && fg_metal_qwen_enabled() && fg_metal_step_supported();
+        return (!v || metal_option(v)=="1") && fg_metal_qwen_enabled() && fg_metal_step_supported();
 #else
         return false;
 #endif
@@ -194,7 +194,7 @@ static int run_step(fg_ctx *c,const int32_t *tokens,unsigned rows,unsigned base,
                  }};
     StepIn in={base,rows,tokens,input.data(),
                m.hc_head_norm,m.hc_head_down,m.hc_head_up,m.output,profile ? (ggml_time_us()-before)*.001 : -1.,
-               ext ? ext->tree_parent : nullptr,gpu,pleRows};
+               ext ? ext->tree_parent : nullptr,gpu,pleRows,c->forceOwnedKv};
     StepOut out{};
     // Before submission the CPU graph can resume from the last accepted
     // bank. A failed command may have written KV, so fail closed after commit.
