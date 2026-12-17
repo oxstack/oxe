@@ -3488,9 +3488,12 @@ dependencies = [
  "sched",
  "serde_json",
  "sha2 0.10.9",
+ "shlex",
+ "tempfile",
  "tokenizer",
  "tokio",
  "tokio-tungstenite",
+ "toml_edit",
 ]
 
 [[package]]

@@ -2,13 +2,22 @@
 use model::dflash::{CandidateTree, TREE_DP_MAX_CAND};
 use model::spec_tree::Tree;
 
+pub(super) const LINUX_ARM: bool = cfg!(all(target_os = "linux", target_arch = "aarch64"));
+
+fn configured_width(value: Option<&str>, linux_arm: bool) -> Option<usize> {
+    match value {
+        None => linux_arm.then_some(10),
+        Some(v) => v.trim().parse().ok().filter(|n| (6..=16).contains(n)),
+    }
+}
+
 pub(super) fn budget() -> Option<usize> {
-    std::env::var("OXE_MTP_TREE")
-        .ok()?
-        .trim()
-        .parse()
-        .ok()
-        .filter(|n| (6..=16).contains(n))
+    let value = std::env::var_os("OXE_MTP_TREE");
+    configured_width(value.as_ref().map(|v| v.to_str().unwrap_or("")), LINUX_ARM)
+}
+
+pub(super) fn depth(pin: Option<usize>, calibrated: bool) -> usize {
+    pin.unwrap_or(if calibrated { 5 } else { 3 }).min(5)
 }
 
 /// A selected copy has already beaten the linear MTP rate estimate.
@@ -19,9 +28,15 @@ pub(super) fn cpu_width(
     greedy: bool,
     copy: Option<usize>,
     marginal_ms: f32,
+    expensive: bool,
 ) -> Option<usize> {
     if !resident || !greedy || copy.is_some_and(|k| k >= 2) {
         return None;
+    }
+    if expensive {
+        // The six-row spine alone is over budget. Keep the anchor and
+        // four proposals, or take even a short winning copy.
+        return copy.is_none().then_some(requested.min(5));
     }
     let extra = (40.0 / marginal_ms.max(0.1)) as usize;
     Some(requested.min(6 + extra.min(4)))
@@ -29,8 +44,25 @@ pub(super) fn cpu_width(
 
 #[derive(Default)]
 pub(super) struct Calibration {
+    // Measure only full spines. A smaller width amortizes fixed work
+    // across fewer rows and would bias its own cost estimate upward.
+    wide_ms_per_row: Option<f64>,
     // Separate by sampling mode, rank and confidence quintile.
     bins: [[(u32, u32); 15]; 2],
+}
+
+impl Calibration {
+    pub fn observe_verify(&mut self, rows: usize, ms: f64) {
+        if rows >= 6 {
+            let sample = ms / rows as f64;
+            self.wide_ms_per_row =
+                Some(self.wide_ms_per_row.map_or(sample, |v| (v + sample) * 0.5));
+        }
+    }
+
+    pub fn expensive_verify(&self) -> bool {
+        self.wide_ms_per_row.is_some_and(|ms| ms >= 16.)
+    }
 }
 
 pub(super) struct Plan {
@@ -192,13 +224,51 @@ mod tests {
     }
 
     #[test]
+    fn linux_arm_defaults_require_resident_strict_greedy() {
+        let plan = |value, slots, temperature, strict| {
+            let width = configured_width(value, true)?;
+            cpu_width(
+                width,
+                slots == 256,
+                temperature == 0.0 && strict,
+                None,
+                4.,
+                false,
+            )
+        };
+        assert_eq!(plan(None, 256, 0., true), Some(10));
+        assert_eq!(plan(None, 255, 0., true), None);
+        assert_eq!(plan(None, 256, 0.7, true), None);
+        assert_eq!(plan(None, 256, 0., false), None);
+        assert_eq!(plan(Some("0"), 256, 0., true), None);
+        assert_eq!(plan(Some("7"), 256, 0., true), Some(7));
+        assert_eq!(configured_width(None, false), None);
+        assert_eq!(depth(None, true), 5);
+        assert_eq!(depth(Some(3), true), 3);
+        assert_eq!(depth(None, false), 3);
+    }
+
+    #[test]
     fn cpu_tree_requires_resident_greedy_and_defers_to_copy() {
-        assert_eq!(cpu_width(10, false, true, None, 5.), None);
-        assert_eq!(cpu_width(10, true, false, None, 5.), None);
-        assert_eq!(cpu_width(10, true, true, Some(2), 5.), None);
-        assert_eq!(cpu_width(10, true, true, None, 5.), Some(10));
-        assert_eq!(cpu_width(10, true, true, None, 18.), Some(8));
-        assert_eq!(cpu_width(6, true, true, None, 5.), Some(6));
+        assert_eq!(cpu_width(10, false, true, None, 5., false), None);
+        assert_eq!(cpu_width(10, true, false, None, 5., false), None);
+        assert_eq!(cpu_width(10, true, true, Some(2), 5., false), None);
+        assert_eq!(cpu_width(10, true, true, None, 5., false), Some(10));
+        assert_eq!(cpu_width(10, true, true, None, 18., false), Some(8));
+        assert_eq!(cpu_width(6, true, true, None, 5., false), Some(6));
+    }
+
+    #[test]
+    fn expensive_spine_limits_drafting_until_calibration_reset() {
+        let mut cal = Calibration::default();
+        cal.observe_verify(6, 72.);
+        assert!(!cal.expensive_verify());
+        cal.observe_verify(6, 120.);
+        cal.observe_verify(5, 40.);
+        assert!(cal.expensive_verify());
+        assert_eq!(cpu_width(10, true, true, None, 6., true), Some(5));
+        assert_eq!(cpu_width(10, true, true, Some(1), 6., true), None);
+        assert!(!Calibration::default().expensive_verify());
     }
 
     #[test]

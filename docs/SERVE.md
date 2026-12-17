@@ -378,7 +378,20 @@ oxe models add "$model" --id qwen4-35b-a3b-local --ctx 65536
 ```
 
 Qwen4 checkpoints with a built-in `blk.40` head default to native MTP and widened SAM
-(`--spec-type mtp --draft 3`). A nearby DFlash2 file is ignored. To use it, pass
+(`--spec-type mtp`). On Linux AArch64 with all 256 experts resident, strict
+greedy requests use a calibrated tree with a ten-row budget and up to five
+draft levels. Partial residency and sampling keep the narrow path. Set
+`OXE_MTP_TREE=0` for the depth-three fallback. A depth flag still pins the
+maximum. [H7C measurements](lab-notes/V090-HYPERION-XELITE-H7C-VERIFY-PROMOTE.md)
+showed faster prose and code on both tested quants, with slower UD cold edits
+and Q3 warm edits.
+
+`oxe update` removes legacy depth-three pins in installer-managed Qwen4
+services and generated native MTP catalog arguments. Remove the installer
+marker to manage a service yourself. `oxe doctor` reports overrides that can
+disable the defaults.
+
+A nearby DFlash2 file is ignored. To use it, pass
 `--draft-model /path/to/Qwen4-35B-A3B-DFlash2-BF16.gguf` to `oxe models add`.
 Existing explicit draft paths in `models.toml` continue to work.
 
