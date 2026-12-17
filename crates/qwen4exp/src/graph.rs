@@ -1474,21 +1474,6 @@ impl ExPoolCache {
             }
             let mut cpus = sched::placement::cluster_strided_cpus(&base);
             cpus.truncate(nth);
-            // Select across L2s first. For complete four-core clusters, assign
-            // consecutive worker IDs to siblings as FuseBarrier expects.
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            if matches!(nth, 8 | 12) && nth == base.len() {
-                let root = std::path::Path::new("/sys/devices/system/cpu");
-                let mut groups = std::collections::BTreeMap::<usize, Vec<usize>>::new();
-                for &cpu in &cpus {
-                    if let Some(id) = sched::placement::read_l2_cluster_from_sysfs(root, cpu) {
-                        groups.entry(id).or_default().push(cpu);
-                    }
-                }
-                if groups.len() == nth / 4 && groups.values().all(|g| g.len() == 4) {
-                    cpus = groups.into_values().flatten().collect();
-                }
-            }
             let cpu0 = cpus[0];
             // Save caller affinity before `Pool::new` (which pins caller to `cpus[0]`), and restore immediately.
             #[cfg(target_os = "linux")]
