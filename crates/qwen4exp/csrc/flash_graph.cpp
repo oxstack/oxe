@@ -16239,9 +16239,20 @@ decltype(fg_q2_grouped) fg_q2_0_1, fg_q2_0_2, fg_q2_0_3, fg_q2_0_4,
 void fg_q2_rows(int type, size_t k, const uint8_t * weights, size_t rows, const uint8_t * const * acts,
                 float * const * outs, size_t lanes) {
 #if defined(__linux__) && defined(__aarch64__)
+    // FG_Q2_WIDE is a lab build only. See V090-Q2-WIDE-TILING-AND-STREAM-GOVERNOR.
     // Constant lane counts let the compiler keep each dot in registers.
     // Reuse the grouped block loop and its ordered FP fold.
     if (type == GGML_TYPE_Q2_K) {
+#if defined(FG_Q2_WIDE) && defined(__GNUC__) && !defined(__clang__)
+        // Preserve the grouped tile boundaries and finish in the same
+        // fixed-width dispatcher as a standalone tail.
+        while (lanes > 8) {
+            fg_q2_tile(GGML_TYPE_Q2_K, k, weights, rows, acts, outs, 8, true);
+            acts += 8;
+            outs += 8;
+            lanes -= 8;
+        }
+#endif
         switch (lanes) {
             case 1: return fg_q2_tile(GGML_TYPE_Q2_K, k, weights, rows, acts, outs, 1);
 #if defined(__GNUC__) && !defined(__clang__)
@@ -16256,14 +16267,21 @@ void fg_q2_rows(int type, size_t k, const uint8_t * weights, size_t rows, const 
         }
     }
 #ifdef FG_Q2_0_ASM
-    // Both assembly loops count down from a positive trip count. Leave
-    // larger batches on the existing multi-tile path.
-    if (type == GGML_TYPE_Q2_0 && lanes >= 1 && lanes <= 8 && rows && k && k % 64 == 0) {
+    // Both assembly loops count down from a positive trip count.
+    if (type == GGML_TYPE_Q2_0 && lanes && rows && k && k % 64 == 0) {
         static decltype(&fg_q2_grouped) const kernels[] = {
             fg_q2_0_1, fg_q2_0_2, fg_q2_0_3, fg_q2_0_4,
             fg_q2_0_5, fg_q2_0_6, fg_q2_0_7, fg_q2_0_8,
         };
-        return kernels[lanes - 1](type, k, weights, rows, acts, outs, lanes);
+        if (lanes <= 8) return kernels[lanes - 1](type, k, weights, rows, acts, outs, lanes);
+#ifdef FG_Q2_WIDE
+        for (size_t off = 0; off < lanes;) {
+            const size_t chunk = std::min<size_t>(8, lanes - off);
+            kernels[chunk - 1](type, k, weights, rows, acts + off, outs + off, chunk);
+            off += chunk;
+        }
+        return;
+#endif
     }
 #endif
     fg_q2_grouped(type, k, weights, rows, acts, outs, lanes);
