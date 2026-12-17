@@ -47,6 +47,7 @@ pub(super) struct Calibration {
     // Measure only full spines. A smaller width amortizes fixed work
     // across fewer rows and would bias its own cost estimate upward.
     wide_ms_per_row: Option<f64>,
+    narrow_windows: u8,
     // Separate by sampling mode, rank and confidence quintile.
     bins: [[(u32, u32); 15]; 2],
 }
@@ -54,15 +55,35 @@ pub(super) struct Calibration {
 impl Calibration {
     pub fn observe_verify(&mut self, rows: usize, ms: f64) {
         if rows >= 6 {
+            self.narrow_windows = 0;
             let sample = ms / rows as f64;
             self.wide_ms_per_row =
                 Some(self.wide_ms_per_row.map_or(sample, |v| (v + sample) * 0.5));
+        } else if self.expensive_verify() {
+            self.narrow_windows += 1;
+            if self.narrow_windows == 8 {
+                // Forget a cold outlier and measure the next eligible full spine.
+                self.wide_ms_per_row = None;
+            }
         }
     }
 
     pub fn expensive_verify(&self) -> bool {
         self.wide_ms_per_row.is_some_and(|ms| ms >= 16.)
     }
+}
+
+#[test]
+fn retry_wide_after_cold_spine() {
+    let mut c = Calibration::default();
+    c.observe_verify(6, 600.);
+    for _ in 0..8 {
+        assert!(c.expensive_verify());
+        c.observe_verify(5, 90.);
+    }
+    assert!(!c.expensive_verify());
+    c.observe_verify(6, 30.);
+    assert!(!c.expensive_verify());
 }
 
 pub(super) struct Plan {

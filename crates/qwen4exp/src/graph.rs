@@ -267,6 +267,8 @@ kernel_decls! {
     fn fg_ctx_set_options(c: *mut FgCtx, o: *const FgOptions);
     fn fg_ctx_profile_text(c: *const FgCtx, buf: *mut c_char, cap: usize) -> usize;
     #[cfg(target_os = "macos")]
+    fn fg_ctx_metal_admission(c: *mut FgCtx) -> u32;
+    #[cfg(target_os = "macos")]
     fn fg_ctx_metal_step_widths(c: *const FgCtx) -> u32;
     fn fg_ctx_profile_reset(c: *mut FgCtx);
     fn fg_ctx_timing(c: *mut FgCtx, out5: *mut f64, reset: c_int);
@@ -1054,6 +1056,12 @@ impl GraphModel {
         }
     }
 
+    /// Whether the arena still requires replay before use.
+    #[cfg(target_os = "linux")]
+    pub fn dense_discarded(&self) -> bool {
+        self.dense_discarded
+    }
+
     /// Replay the original reads after checking shard identity. A failed read leaves
     /// the graph asleep and retryable, including after a partial restore.
     pub fn restore_dense(&mut self, weights: &gguf::qwen4::Weights) -> Result<(), String> {
@@ -1771,6 +1779,14 @@ impl GraphCtx {
         };
         // SAFETY: valid context and slice.
         unsafe { fg_ctx_set_verify_survival(self.c, ptr, surv.len() as c_int, witness) };
+    }
+
+    /// Check resident prefill and step dispatch layouts while prewarm is paused.
+    #[cfg(target_os = "macos")]
+    pub fn metal_admission(&mut self) -> (bool, bool) {
+        // SAFETY: exclusive graph owner, synchronous query, no retained views.
+        let flags = unsafe { fg_ctx_metal_admission(self.c) };
+        (flags & 1 != 0, flags & 2 != 0)
     }
 
     /// Bit n means this context completed a resident Metal step of width n.
@@ -2796,14 +2812,25 @@ mod s1_tests {
     #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
     #[test]
     fn gdn_scalar_delta_replay_is_bit_exact() {
+        run_cpp_test(&["-DFG_GDN_REPLAY_SELFTEST", "csrc/flash_graph.cpp"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn executor_cancel_generation_survives_late_reader() {
+        run_cpp_test(&["-pthread", "tests/ex_abort.cpp"]);
+    }
+
+    #[cfg(unix)]
+    fn run_cpp_test(args: &[&str]) {
         use std::process::Command;
         let dir = Command::new("mktemp").arg("-d").output().unwrap();
         assert!(dir.status.success());
         let dir = std::path::PathBuf::from(String::from_utf8(dir.stdout).unwrap().trim_end());
         let exe = dir.join("replay");
         let build = Command::new("c++")
-            .args(["-std=c++17", "-O3", "-DFG_GDN_REPLAY_SELFTEST"])
-            .arg("csrc/flash_graph.cpp")
+            .args(["-std=c++17", "-O3"])
+            .args(args)
             .arg("-o")
             .arg(&exe)
             .status()

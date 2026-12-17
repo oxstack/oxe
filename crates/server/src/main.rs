@@ -2178,8 +2178,12 @@ fn serve<E: Engine>(
     if let Some(dir) = &sess.dir {
         match w.engine.state_id() {
             Some(sid) => {
-                let id =
-                    server::prefix_store::identity(&sess.model, &format!("{sid}{sched}"), ubatch);
+                let id = server::prefix_store::engine_identity(
+                    &sess.model,
+                    &format!("{sid}{sched}"),
+                    ubatch,
+                    &w.engine.arith_id(),
+                );
                 match server::prefix_store::PrefixStore::open(
                     dir,
                     id,
@@ -2230,7 +2234,12 @@ fn serve<E: Engine>(
     if let Some(p) = prefix {
         match w.engine.state_id() {
             Some(sid) => {
-                let id = server::prefix_store::identity(&p.model, &format!("{sid}{sched}"), ubatch);
+                let id = server::prefix_store::engine_identity(
+                    &p.model,
+                    &format!("{sid}{sched}"),
+                    ubatch,
+                    &w.engine.arith_id(),
+                );
                 match server::prefix_store::PrefixStore::open(&p.dir, id, p.max_bytes, p.min_tokens)
                 {
                     Ok(mut s) => {
@@ -2401,6 +2410,9 @@ fn serve<E: Engine>(
         // (FastRPC/DSP/Vulkan) before exiting.
         let t0 = std::time::Instant::now();
         let deadline = t0 + std::time::Duration::from_millis(2500);
+        st_term
+            .shutting_down
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         for f in [
             &st_term.running,
             &st_term.idle,

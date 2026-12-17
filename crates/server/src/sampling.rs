@@ -91,11 +91,16 @@ pub fn top_probs(logits: &[f32], n: usize) -> Vec<(u32, f32)> {
     let max = logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
     let mut sum = 0.0f64;
     for &l in logits {
+        if l.is_nan() {
+            continue;
+        }
         sum += ((l - max) as f64).exp();
     }
     let n = n.min(logits.len());
     // partial selection of the n largest
-    let mut idx: Vec<u32> = (0..logits.len() as u32).collect();
+    let mut idx: Vec<u32> = (0..logits.len() as u32)
+        .filter(|&i| !logits[i as usize].is_nan())
+        .collect();
     if n < idx.len() && n > 0 {
         idx.select_nth_unstable_by(n - 1, |&a, &b| {
             logits[b as usize]
@@ -118,7 +123,14 @@ pub fn top_probs(logits: &[f32], n: usize) -> Vec<(u32, f32)> {
 /// Probability of one token under the full softmax.
 pub fn token_prob(logits: &[f32], tok: u32) -> f32 {
     let max = logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-    let sum: f64 = logits.iter().map(|&l| ((l - max) as f64).exp()).sum();
+    let sum: f64 = logits
+        .iter()
+        .filter(|l| !l.is_nan())
+        .map(|&l| ((l - max) as f64).exp())
+        .sum();
+    if logits[tok as usize].is_nan() {
+        return 0.;
+    }
     (((logits[tok as usize] - max) as f64).exp() / sum) as f32
 }
 
@@ -174,21 +186,31 @@ fn select_top_k_logits(logits: &[f32], k: usize, out: &mut Vec<(u32, f32)>) {
     }
     if k == n {
         out.reserve(n.saturating_sub(out.capacity()));
-        out.extend(logits.iter().enumerate().map(|(i, &l)| (i as u32, l)));
+        out.extend(
+            logits
+                .iter()
+                .enumerate()
+                .filter(|(_, l)| !l.is_nan())
+                .map(|(i, &l)| (i as u32, l)),
+        );
         out.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
         return;
     }
     if k <= 512 {
         out.reserve(k.saturating_sub(out.capacity()));
-        for (i, &l) in logits.iter().enumerate().take(k) {
+        let mut valid = logits.iter().enumerate().filter(|(_, l)| !l.is_nan());
+        for (i, &l) in valid.by_ref().take(k) {
             out.push((i as u32, l));
         }
-        for i in (0..k / 2).rev() {
+        if out.is_empty() {
+            return;
+        }
+        for i in (0..out.len() / 2).rev() {
             sift_down_worst(out, i);
         }
         let mut worst = out[0];
-        for (i, &v) in logits.iter().enumerate().skip(k) {
-            // Fast reject: finite `v < worst.1` cannot enter top-k (NaNs fail `<` and fall through).
+        for (i, &v) in valid {
+            // Fast reject: finite `v < worst.1` cannot enter top-k.
             if v < worst.1 {
                 continue;
             }
@@ -203,7 +225,17 @@ fn select_top_k_logits(logits: &[f32], k: usize, out: &mut Vec<(u32, f32)>) {
         return;
     }
     out.reserve(n.saturating_sub(out.capacity()));
-    out.extend(logits.iter().enumerate().map(|(i, &l)| (i as u32, l)));
+    out.extend(
+        logits
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| !l.is_nan())
+            .map(|(i, &l)| (i as u32, l)),
+    );
+    let k = k.min(out.len());
+    if k == 0 {
+        return;
+    }
     out.select_nth_unstable_by(k - 1, |a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
     out.truncate(k);
     out.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
@@ -288,7 +320,7 @@ fn build_filtered_candidates(logits: &[f32], p: &SamplingParams, cand: &mut Vec<
             // Small safety margin below `max_l + ln(min_p)` so boundary rounding is exact.
             let pre_floor = max_l + log_min_p - 1e-4;
             for (i, &l) in logits.iter().enumerate() {
-                if !(l < pre_floor) {
+                if l >= pre_floor {
                     cand.push((i as u32, l));
                 }
             }
@@ -308,7 +340,7 @@ fn build_filtered_candidates(logits: &[f32], p: &SamplingParams, cand: &mut Vec<
             let span = (60.0f64 * p.temperature as f64).min(1e30) as f32;
             let floor = max_l - span;
             for (i, &l) in logits.iter().enumerate() {
-                if !(l < floor) {
+                if l >= floor {
                     cand.push((i as u32, l));
                 }
             }
@@ -326,10 +358,10 @@ fn build_filtered_candidates(logits: &[f32], p: &SamplingParams, cand: &mut Vec<
             let nuc_floor = max_l - 16.0;
             let mut sum_all = 0.0f64;
             for (i, &l) in logits.iter().enumerate() {
-                if !(l < exp_floor) {
+                if l >= exp_floor {
                     sum_all += ((l - max_l) as f64).exp();
                 }
-                if !(l < nuc_floor) {
+                if l >= nuc_floor {
                     cand.push((i as u32, l));
                 }
             }
@@ -361,7 +393,11 @@ fn build_filtered_candidates(logits: &[f32], p: &SamplingParams, cand: &mut Vec<
     // Full fallback (degenerate NaN/inf rows or ultra-flat distributions across the full vocab).
     select_top_k_logits(logits, n, cand);
     let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    let sum: f64 = logits.iter().map(|&l| ((l - max) as f64).exp()).sum();
+    let sum: f64 = logits
+        .iter()
+        .filter(|l| !l.is_nan())
+        .map(|&l| ((l - max) as f64).exp())
+        .sum();
     for c in cand.iter_mut() {
         c.1 = (((c.1 - max) as f64).exp() / sum) as f32;
     }
@@ -419,17 +455,18 @@ fn filtered_weights(
     weights.clear();
     let m = cand
         .iter()
-        .map(|&(id, _)| (logits[id as usize] / p.temperature) as f64)
+        .map(|&(id, _)| logits[id as usize] as f64)
         .fold(f64::NEG_INFINITY, f64::max);
     let mut total = 0.;
     for &(id, _) in cand.iter() {
-        let w = ((logits[id as usize] / p.temperature) as f64 - m).exp();
+        let w = ((logits[id as usize] as f64 - m) / p.temperature as f64).exp();
         total += w;
         weights.push(w);
     }
     if total > 0. && total.is_finite() {
         return total;
     }
+    // No usable mass (including all-NaN rows): argmax defaults to token zero.
     let token = cand.first().map_or_else(|| argmax(logits), |c| c.0);
     cand.clear();
     cand.push((token, 0.));
@@ -802,6 +839,54 @@ mod tests {
         assert_eq!(s.sample(&[0.5, 2.0, 1.0]), 1);
     }
 
+    #[test]
+    fn nan_rows_and_subnormal_temperature() {
+        for (top_k, top_p, min_p) in [
+            (1, 1., 0.),
+            (4, 1., 0.),
+            (0, 0.9, 0.),
+            (0, 1., 0.1),
+            (0, 1., 0.),
+            (513, 1., 0.),
+        ] {
+            let p = SamplingParams {
+                temperature: f32::from_bits(1),
+                top_k,
+                top_p,
+                min_p,
+                ..Default::default()
+            };
+            let mut row = vec![f32::NAN; 520];
+            assert_eq!(sample_distribution(&row, &p), vec![(0, 1.)]);
+            row[519] = 3.;
+            row[2] = 1.;
+            let mut s = Sampler::new(p.clone());
+            assert_eq!(s.sample(&row), 519);
+            assert_eq!(s.verify(&row, Proposal::Point { token: 0 }).token, 519);
+            assert_eq!(
+                s.verify(
+                    &row,
+                    Proposal::Sparse {
+                        token: 0,
+                        probs: &[(0, 1.)]
+                    }
+                )
+                .token,
+                519
+            );
+            row[3] = 3.;
+            if top_k != 1 {
+                assert_eq!(
+                    sample_distribution(&row, &p)
+                        .into_iter()
+                        .filter(|&(_, w)| w > 0.)
+                        .collect::<Vec<_>>(),
+                    vec![(3, 0.5), (519, 0.5)]
+                );
+            }
+        }
+    }
+
     /// NaN logits or a vanishing temperature (REVIEW N7) never panic and pick a candidate.
     #[test]
     fn degenerate_inputs_do_not_panic() {
@@ -935,12 +1020,12 @@ mod tests {
         if cand.is_empty() {
             return argmax(logits);
         }
-        let lg: Vec<f64> = cand
-            .iter()
-            .map(|c| (logits[c.0 as usize] / p.temperature) as f64)
-            .collect();
+        let lg: Vec<f64> = cand.iter().map(|c| logits[c.0 as usize] as f64).collect();
         let m = lg.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-        let w: Vec<f64> = lg.iter().map(|l| (l - m).exp()).collect();
+        let w: Vec<f64> = lg
+            .iter()
+            .map(|l| ((l - m) / f64::from(p.temperature)).exp())
+            .collect();
         let tot: f64 = w.iter().sum();
         if !(tot.is_finite() && tot > 0.0) {
             return cand[0].0;

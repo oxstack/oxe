@@ -132,13 +132,22 @@ extern "C" bool fg_model_prepare_metal_ple(fg_model *m,uint64_t available) {
     return m->metal_ple!=nullptr;
 }
 
-// Called after token append, before any CPU graph allocation or PLE launch.
-// Gather token embeddings on the host. The optional PLE view consumes
-// the same checked n-gram IDs as the bounded host worker.
-static int run_step(fg_ctx *c,const int32_t *tokens,unsigned rows,unsigned base,
-                    const int32_t *pleRows,const fg_ext *ext,float *logits) {
+// Use the dispatch checks themselves for persisted arithmetic admission.
+static bool ple_layout(fg_ctx *c) {
+    auto &a=c->m->layers[1];
+    auto check=[](ggml_tensor *t,ggml_type type,int k,int n=1) {
+        return t && t->data && t->type==type && t->ne[0]==k && t->ne[1]==n &&
+               t->ne[2]==1 && t->ne[3]==1 && ggml_is_contiguous(t) &&
+               (type==GGML_TYPE_F32 || type==GGML_TYPE_F16 || type==GGML_TYPE_BF16 || fg_is_repacked(t));
+    };
+    return check(a.ple_key,GGML_TYPE_BF16,2048,8192) && check(a.ple_value,GGML_TYPE_BF16,2048,2048) &&
+           check(a.ple_norm_key,GGML_TYPE_F32,2048,4) && check(a.ple_norm_query,GGML_TYPE_F32,2048,4) &&
+           check(a.ple_norm_conv,GGML_TYPE_F32,2048,4) && check(a.ple_conv1d,GGML_TYPE_F16,4,8192) &&
+           check(c->p_l,GGML_TYPE_F32,73728);
+}
+
+static bool step_layout(fg_ctx *c) {
     auto &m=*c->m;
-    auto &a=m.layers[1];
     auto check=[](ggml_tensor *t,ggml_type type,int k,int n=1) {
         return t && t->data && t->type==type && t->ne[0]==k && t->ne[1]==n &&
                t->ne[2]==1 && t->ne[3]==1 && ggml_is_contiguous(t) &&
@@ -148,10 +157,32 @@ static int run_step(fg_ctx *c,const int32_t *tokens,unsigned rows,unsigned base,
        !check(m.hc_head_down,GGML_TYPE_Q8_0,8192,256) ||
        !check(m.hc_head_up,GGML_TYPE_Q8_0,256,8192) ||
        !check(m.output,GGML_TYPE_Q6_K,2048,N_VOCAB) ||
-       !check(a.ple_key,GGML_TYPE_BF16,2048,8192) || !check(a.ple_value,GGML_TYPE_BF16,2048,2048) ||
-       !check(a.ple_norm_key,GGML_TYPE_F32,2048,4) || !check(a.ple_norm_query,GGML_TYPE_F32,2048,4) ||
-       !check(a.ple_norm_conv,GGML_TYPE_F32,2048,4) || !check(a.ple_conv1d,GGML_TYPE_F16,4,8192) ||
-       !check(c->p_l,GGML_TYPE_F32,73728)) return 1;
+       !ple_layout(c)) return false;
+    auto valid=[](ggml_tensor *t,int width) {
+        return t && t->data && t->type==GGML_TYPE_IQ4_NL && t->ne[0]==width &&
+               ggml_is_contiguous(t) && ggml_get_type_traits(t->type)->to_float;
+    };
+    return valid(m.tok_embd,2048) && valid(m.per_layer_tok_embd,128);
+}
+
+extern "C" bool fg_metal_chain_prepare();
+extern "C" unsigned fg_ctx_metal_admission(fg_ctx *c) {
+    if(!c->expert_fn || c->m->shape.layers!=40 || c->kv_paged || c->opts.profile || !ple_layout(c)) return 0;
+    RecurrentLayer layer{};
+    for(int il=0;il<40;++il) if(!chain_layer(c,il,layer)) return 0;
+    unsigned flags=fg_metal_chain_prepare() ? 1u : 0u;
+    if(c->n_ctx<=65536 && step_layout(c) && fg_metal_step_enabled()) flags|=2u;
+    return flags;
+}
+
+// Called after token append, before any CPU graph allocation or PLE launch.
+// Gather token embeddings on the host. The optional PLE view consumes
+// the same checked n-gram IDs as the bounded host worker.
+static int run_step(fg_ctx *c,const int32_t *tokens,unsigned rows,unsigned base,
+                    const int32_t *pleRows,const fg_ext *ext,float *logits) {
+    auto &m=*c->m;
+    auto &a=m.layers[1];
+    if(!step_layout(c)) return 1;
     std::vector<RecurrentLayer> layers(40);
     c->deferred.finish();
     for(int il=0;il<40;++il) if(!chain_layer(c,il,layers[il])) return 1;
