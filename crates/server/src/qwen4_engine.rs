@@ -469,6 +469,7 @@ impl Qwen4SpecCost {
 /// persistent 32K-token cross-turn 5-gram history ring that survives `reset()`.
 /// Proposes up to `PL_MAX_DEPTH` tokens without a neural draft call.
 struct PromptLookup {
+    track_high: bool,
     high: model::dflash::CommittedDraftIds,
     race: native_sam::Race,
     native_sam: Option<model::dflash::SuffixAutomaton>,
@@ -486,6 +487,8 @@ struct PromptLookup {
 impl PromptLookup {
     fn new() -> Self {
         Self {
+            track_high: spec_tree::LINUX_ARM
+                && std::env::var("OXE_MTP_HIGH_IDS").as_deref() == Ok("1"),
             high: Default::default(),
             race: Default::default(),
             native_sam: None,
@@ -687,7 +690,7 @@ impl PromptLookup {
         if let Some(sam) = &mut self.native_sam {
             sam.extend(t);
         }
-        if cfg!(test) || spec_tree::LINUX_ARM {
+        if self.track_high {
             self.high.commit(t);
         }
         self.toks.push(t);
@@ -741,7 +744,7 @@ impl PromptLookup {
         } else if len < self.toks.len() {
             self.toks.truncate(len);
             self.high = Default::default();
-            if cfg!(test) || spec_tree::LINUX_ARM {
+            if self.track_high {
                 for &id in &self.toks {
                     self.high.commit(id);
                 }
@@ -1048,6 +1051,7 @@ struct Qwen4Mtp {
     budget: Option<usize>,
     trace_tree: bool,
     price_resident_tree: bool,
+    sam_first: bool,
     h_dim: usize,
     depth: usize,
     max_depth: usize,
@@ -1089,7 +1093,8 @@ impl Qwen4Mtp {
             budget,
             trace_tree: std::env::var_os("OXE_MTP_TREE_TRACE").is_some(),
             price_resident_tree: budget.is_some()
-                && std::env::var("OXE_MTP_TREE_RESIDENT").as_deref() != Ok("0"),
+                && std::env::var("OXE_MTP_TREE_RESIDENT").as_deref() == Ok("1"),
+            sam_first: std::env::var("OXE_MTP_SAM_FIRST").as_deref() == Ok("1"),
             depth: depth.clamp(1, max_depth),
             max_depth,
             pending_h: vec![0.0; h_dim],
@@ -5810,6 +5815,7 @@ impl Qwen4Engine {
             wide_greedy,
         );
         let cpu_copy = cpu_tree
+            && self.mtp.as_ref().is_some_and(|m| m.sam_first)
             && self.strict_greedy
             && !self.is_fast_mode_active()
             && choose.is_none()
@@ -5861,7 +5867,7 @@ impl Qwen4Engine {
                             toks_out: &mut [i32],
                             probs_out: &mut [f32]|
          -> Result<()> {
-            if spec_tree::LINUX_ARM {
+            if this.lookup.track_high {
                 this.ctx.mtp_recent(this.lookup.high.ids());
             }
             let fused_i0 = {
@@ -6719,7 +6725,7 @@ impl Qwen4Engine {
             if !ran_mtp_root && used_pl && mtp_best.is_some() && triple.is_none() {
                 cal.bypassed += 1;
             }
-            if ran_mtp_root && spec_tree::LINUX_ARM {
+            if ran_mtp_root && self.lookup.track_high {
                 cal.high_hits += u64::from(self.ctx.mtp_recent_hits());
             }
             if m.trace_tree {
@@ -8047,6 +8053,7 @@ mod qwen4_strict_gate;
 #[test]
 fn adaptive_mtp_rewind_and_sam_bypass() {
     let mut lookup = PromptLookup::new();
+    lookup.track_high = true;
     lookup.native_sam = Some(model::dflash::SuffixAutomaton::new());
     lookup.extend(&[50000, 2, 60000, 50000, 70000]);
     lookup.truncate(3);

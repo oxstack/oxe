@@ -363,7 +363,9 @@ impl GraphModel {
             .iter()
             .find(|(_, t)| t.name == "output.weight")
         {
-            if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+            if cfg!(all(target_os = "linux", target_arch = "aarch64"))
+                && std::env::var("OXE_MTP_HIGH_IDS").as_deref() == Ok("1")
+            {
                 let mut specials = vec![weights.eos];
                 specials.extend_from_slice(extra_vocab_ids);
                 // SAFETY: the model owns output.weight. Native code copies the special IDs.
