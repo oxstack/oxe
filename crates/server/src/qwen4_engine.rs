@@ -4,6 +4,8 @@
 pub mod extent_tree;
 #[path = "native_sam.rs"]
 mod native_sam;
+#[path = "paired_window.rs"]
+mod paired_window;
 #[path = "proposal_spans.rs"]
 pub mod proposal_spans;
 #[path = "qwen4_batch.rs"]
@@ -2999,6 +3001,7 @@ pub struct Qwen4Engine {
     spec_win: SpecRewindWindow,
     spec_drafted: u64,
     spec_accepted: u64,
+    paired: Option<paired_window::Gate>,
     spec_cost: ModeSpecCost,
     horizon: bool,
     auto_horizon: bool,
@@ -3773,6 +3776,8 @@ impl Qwen4Engine {
             spec_win: SpecRewindWindow::new(),
             spec_drafted: 0,
             spec_accepted: 0,
+            paired: (std::env::var("OXE_PAIRED_WINDOW_SPEC").as_deref() == Ok("1"))
+                .then(paired_window::Gate::default),
             spec_cost,
             horizon: horizon::enabled(),
             auto_horizon: false,
@@ -6456,7 +6461,20 @@ impl Qwen4Engine {
             }
         }
 
-        let n = n_nodes;
+        let window = if self.paired.is_some()
+            && self.strict_greedy
+            && !self.is_fast_mode_active()
+            && !need_all_logits
+            && choose.is_none()
+            && sampler.is_none()
+            && triple.is_none()
+            && self.extent.is_none()
+        {
+            self.plan_pair(&mut vtoks, &mut parents, n_nodes, 1 + max_draft)
+        } else {
+            None
+        };
+        let n = window.as_ref().map_or(n_nodes, |w| w.width);
         let is_tree = (1..n).any(|i| parents[i] != (i as i32) - 1);
         let n_siblings = Qwen4SpecCost::count_tree_siblings(&parents[..n]);
         let n_drafts = n - 1;
@@ -6611,25 +6629,32 @@ impl Qwen4Engine {
                     m.calibration.observe_verify(n, verify_ms);
                 }
             }
-            path_len = walk_verified_tree_path_relaxed_v2(
-                vslice,
-                &parents[..n],
-                n,
-                |cur| am[cur] as u32,
-                if triple.is_some() || used_pl {
-                    0.0
-                } else {
-                    self.fast_relax_delta
-                },
-                self.fast_gap_lock,
-                &self.strict_tokens,
-                &self.token_lock_tiers,
-                |cur| self.ctx.verify_max_val(cur),
-                |cur| self.ctx.verify_second_val(cur),
-                |ln| self.ctx.verify_cand_val(ln),
-                &mut path,
-                &mut argmaxes,
-            );
+            path_len = if let Some(w) = window.as_ref().filter(|w| w.paired()) {
+                w.walk(vslice, &parents[..n], &am[..n], &mut path, &mut argmaxes)
+            } else {
+                walk_verified_tree_path_relaxed_v2(
+                    vslice,
+                    &parents[..n],
+                    n,
+                    |cur| am[cur] as u32,
+                    if triple.is_some() || used_pl {
+                        0.0
+                    } else {
+                        self.fast_relax_delta
+                    },
+                    self.fast_gap_lock,
+                    &self.strict_tokens,
+                    &self.token_lock_tiers,
+                    |cur| self.ctx.verify_max_val(cur),
+                    |cur| self.ctx.verify_second_val(cur),
+                    |ln| self.ctx.verify_cand_val(ln),
+                    &mut path,
+                    &mut argmaxes,
+                )
+            };
+            if let (Some(w), Some(gate)) = (&window, &mut self.paired) {
+                w.observe(gate, &path[..path_len], verify_ms);
+            }
             let last_node = path[path_len - 1] as usize;
             self.logits_dirty_row = Some(last_node);
         }
@@ -6714,7 +6739,16 @@ impl Qwen4Engine {
                         eprintln!("mtp-tree {n} {commit_m} {curve:?}");
                     }
                 } else if !used_pl {
-                    m.observe(max_tree_depth.max(accepted), accepted);
+                    // Only credit MTP for proposals from the original tree.
+                    let base_hits = if n > n_nodes {
+                        path[1..commit_m]
+                            .iter()
+                            .take_while(|&&row| (row as usize) < n_nodes)
+                            .count()
+                    } else {
+                        accepted
+                    };
+                    m.observe(max_tree_depth.max(base_hits), base_hits);
                 }
                 // Position `pos` was already written by draft step i=0 from exact `(token, pending_h)`.
                 // Defer catch-up for committed positions `pos + 1 .. pos + commit_m` using each token's
@@ -7371,6 +7405,9 @@ impl Engine for Qwen4Engine {
         self.ctx.set_abort(flag);
     }
     fn set_sam_scope(&mut self, scope: Option<crate::workspace_sam::WorkspaceSamScope>) {
+        if let Some(gate) = &mut self.paired {
+            *gate = Default::default();
+        }
         self.tree_budget = Default::default();
         self.lookup.race = Default::default();
         if let Some(m) = &mut self.mtp {

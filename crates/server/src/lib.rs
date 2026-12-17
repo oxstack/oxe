@@ -22,6 +22,8 @@ mod memo;
 pub mod mlx;
 pub mod mtp_guard;
 pub mod oxe_engine;
+#[cfg(all(test, not(feature = "flash")))]
+mod paired_window;
 pub mod prefix_store;
 #[cfg(all(test, not(feature = "flash")))]
 mod qwen4_batch;
