@@ -216,12 +216,7 @@ impl<E: Engine> State<E> {
         // Keep explicit native batching available on engines that support it.
         if fair.quantum().is_none() {
             batch.set_max_seqs(1);
-        } else if batch.handles_engine::<E>()
-            && std::env::var_os("OXE_FAIR_QUANTUM_MS").is_none()
-            && (std::env::var("OXE_HTTP_BATCH").is_ok_and(|v| v.trim().eq_ignore_ascii_case("on"))
-                || std::env::var("OXE_BATCH_MAX_SEQS")
-                    .is_ok_and(|v| v.trim().parse::<usize>().is_ok_and(|n| n > 1)))
-        {
+        } else if batch.handles_engine::<E>() && batch.is_explicit() && !fair.is_explicit() {
             fair.set_quantum_ms(0);
         }
         Ok(State {
@@ -275,7 +270,8 @@ impl<E: Engine> State<E> {
     /// rather than fair time-slicing or FIFO.
     pub(crate) fn uses_native_batch(&self) -> bool {
         self.batch.handles_engine::<E>()
-            && (!self.fair.is_explicit() || self.fair.quantum().is_none())
+            && (self.fair.quantum().is_none()
+                || (self.batch.is_explicit() && !self.fair.is_explicit()))
     }
 
     // Only the async finalizer may await a slow consumer on a shared
@@ -1166,7 +1162,7 @@ pub(crate) async fn handle_for_tenant<E: Engine>(
         ("GET", "/health") | ("GET", "/v1/health") => {
             let quantum = st.fair.quantum();
             let mut health = json!({"status":"ok",
-                "multi_stream": quantum.is_some() || st.batch.handles_engine::<E>(),
+                "multi_stream": quantum.is_some() || st.uses_native_batch(),
                 "fair_quantum_ms": quantum.map_or(0, |q| q.as_millis())});
             if let Some(info) = &st.cfg.engine_status {
                 for field in [
