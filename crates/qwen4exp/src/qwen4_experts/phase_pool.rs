@@ -276,6 +276,24 @@ mod tests {
     }
 
     #[test]
+    fn phase_mapping_cannot_cross_layers_or_survive_failed_reads() {
+        let mut left = PhaseExpertPool::new(MIB).unwrap();
+        let mut right = PhaseExpertPool::new(MIB).unwrap();
+        left.begin_decode(budget()).unwrap();
+        right.begin_decode(budget()).unwrap();
+        let mapping = left.submit(0, 1).unwrap().complete();
+        let peer = right.submit(0, 1).unwrap().complete();
+        assert!(left.resolve(peer).is_none());
+        assert!(right.resolve(mapping).is_none());
+        drop(left.submit(0, 2).unwrap());
+        assert!(left.resolve(mapping).is_none());
+        assert!(left.submit(0, 2).is_some());
+        left.generation = u64::MAX;
+        assert!(left.submit(0, 2).is_none());
+        assert!(left.try_begin_prefill());
+    }
+
+    #[test]
     fn phase_budget_rounds_down_and_never_credits_reclaim() {
         assert!(PhaseExpertPool::new(usize::MAX).is_err());
         assert!(PhaseExpertPool::new(0).is_err());

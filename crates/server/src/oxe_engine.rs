@@ -4015,7 +4015,7 @@ fn scratch_admission_tracks_writes() {
     let total = core.ctx_mem().decode_scratch;
     assert_eq!(core.touched_decode_scratch_bytes(), 0);
     assert_eq!(core.retained_pf_scratch_bytes(), 0);
-    core.prefill(&server.pool, &[7; 256], 32).unwrap();
+    core.prefill(&server.pool, &[7; 256], 128).unwrap();
     assert_eq!(core.touched_decode_scratch_bytes(), 0);
     let short = ctx_mem_with(&core.plan.desc, 256, core.kv_type(), 1, 1, 1, PfAttn::Tiled)
         .prefill_per_thread;

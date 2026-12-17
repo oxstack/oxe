@@ -4056,16 +4056,7 @@ impl<'a> Engine<'a> {
     /// The next prefill rebuilds each slot lazily using its own team size.
     pub fn trim_prefill_scratch(&mut self) {
         let path = self.pf_path();
-        if self.pf.iter_mut().any(|slot| {
-            slot.get_mut()
-                .unwrap()
-                .as_ref()
-                .is_some_and(|p| p.large_scratch(&self.plan.desc, path))
-        }) {
-            for slot in &mut self.pf {
-                *slot.get_mut().unwrap() = None;
-            }
-        }
+        prefill::trim_slots(&mut self.pf, &self.plan.desc, path);
     }
 
     /// Estimated context-sized prefill thread scratch written and retained across calls,
