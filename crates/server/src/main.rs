@@ -1765,7 +1765,7 @@ fn main() {
             let qwen4_spec_depth = match spec_mtp {
                 Some(false) => 0,
                 _ if qwen4_is_dflash2 => draft_n_max.unwrap_or(7).clamp(1, 7),
-                _ => draft_n_max.unwrap_or(3).min(4),
+                _ => draft_n_max.unwrap_or(3).min(5),
             };
             let mut extra_vocab_ids = Vec::<i32>::new();
             for name in [

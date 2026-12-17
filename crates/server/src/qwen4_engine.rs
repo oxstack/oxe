@@ -8,6 +8,8 @@ mod native_sam;
 pub mod proposal_spans;
 #[path = "route_repair.rs"]
 pub mod route_repair;
+#[path = "spec_tree.rs"]
+mod spec_tree;
 use model::dflash::horizon;
 
 use crate::engine::{Engine, EngineError, FastMode, Result};
@@ -201,7 +203,6 @@ impl Qwen4SpecCost {
     }
 
     #[inline]
-    #[cfg(test)]
     fn predict_verify_tree_ms(&self, width: usize, n_siblings: usize) -> f64 {
         self.inner.predict_verify_tree_ms(width, n_siblings)
     }
@@ -1020,6 +1021,9 @@ impl SpecRewindWindow {
 }
 
 struct Qwen4Mtp {
+    calibration: spec_tree::Calibration,
+    budget: Option<usize>,
+    trace_tree: bool,
     h_dim: usize,
     depth: usize,
     max_depth: usize,
@@ -1036,8 +1040,17 @@ struct Qwen4Mtp {
 
 impl Qwen4Mtp {
     fn new(h_dim: usize, depth: usize, max_depth: usize) -> Self {
+        let budget = spec_tree::budget();
+        let slots = if budget.is_some() {
+            10
+        } else {
+            MTP_TREE_MAX_NODES
+        };
         Self {
             h_dim,
+            calibration: Default::default(),
+            budget,
+            trace_tree: std::env::var_os("OXE_MTP_TREE_TRACE").is_some(),
             depth: depth.clamp(1, max_depth),
             max_depth,
             pending_h: vec![0.0; h_dim],
@@ -1045,7 +1058,7 @@ impl Qwen4Mtp {
             synced: true,
             pending_catchup: None,
             last_toks: Vec::new(),
-            h_tree: vec![0.0; MTP_TREE_MAX_NODES * h_dim],
+            h_tree: vec![0.0; slots * h_dim],
             h_batch_in: vec![0.0; 3 * h_dim],
             h_batch_out: vec![0.0; 3 * h_dim],
             cum_accept: MTP_CUM_PRIOR,
@@ -3255,7 +3268,7 @@ impl Qwen4Engine {
                 Ok(()) => {
                     qwen4exp::mtp_graph::set_verify_cache(true);
                     let h_dim = ctx.h_dim();
-                    let d = spec_depth.clamp(1, 4);
+                    let d = spec_depth.clamp(1, if spec_tree::budget().is_some() { 5 } else { 4 });
                     eprintln!(
                         "qwen4-mtp: enabled built-in blk.40 head (depth={d}, h_dim={h_dim}, draft_vocab=16384)"
                     );
@@ -5674,12 +5687,114 @@ impl Qwen4Engine {
             res.map_err(EngineError)
         };
 
+        let experiment = mtp_info.and_then(|(_, depth)| {
+            self.mtp
+                .as_ref()?
+                .budget
+                .map(|w| (w.min(1 + max_draft), depth))
+        });
+        let mut planned = None;
         if let Some(block) = triple {
             for i in 1..16 {
                 vtoks[i] = block[i] as i32;
                 parents[i] = (i - 1) as i32;
             }
             n_nodes = 16;
+        } else if let Some((width, depth)) = experiment {
+            let started = std::time::Instant::now();
+            let mut ids = [0; 3];
+            let mut probs = [0.; 3];
+            run_mtp_root(self, token as i32, &mut ids, &mut probs)?;
+            ran_mtp_root = true;
+            let m = self.mtp.as_mut().unwrap();
+            let h = m.h_dim;
+            let mut plan = spec_tree::Plan::new(token, choose.is_some() || sampler.is_some());
+            plan.expand(&m.calibration, 0, &ids, &probs);
+            // Scratch KV cells are distinct even when two siblings share a position.
+            // Slot zero is the committed root. At most 3+2+2+2 temporary slots.
+            let mut slot = [0usize; model::dflash::TREE_DP_MAX_CAND];
+            let mut used = 0;
+            for d in 1..depth {
+                let beam = plan.beam(d, avail - used);
+                let count = beam.len();
+                if count == 0 {
+                    break;
+                }
+                let mut inputs = [0; 3];
+                let mut cells = [0; 3];
+                let mut ancestors = [0; 9];
+                let mut outputs = [0; 9];
+                let mut scores = [0.; 9];
+                for (j, &node) in beam.iter().enumerate() {
+                    inputs[j] = plan.token(node) as i32;
+                    let mut p = plan.parent(node);
+                    let start = slot[p] * h;
+                    m.h_batch_in[j * h..][..h].copy_from_slice(&m.h_tree[start..][..h]);
+                    for a in (0..d - 1).rev() {
+                        ancestors[j * (d - 1) + a] = (pos + slot[p]) as u32;
+                        p = plan.parent(p);
+                    }
+                    used += 1;
+                    slot[node] = used;
+                    cells[j] = (pos + used) as u32;
+                }
+                let td = std::time::Instant::now();
+                self.ctx
+                    .mtp_step_batch_topk(
+                        &inputs[..count],
+                        &m.h_batch_in,
+                        pos,
+                        pos + d,
+                        &cells[..count],
+                        &ancestors,
+                        &[(d - 1) as i32; 3][..count],
+                        d - 1,
+                        self.threads,
+                        3,
+                        &mut outputs,
+                        &mut scores,
+                        &mut m.h_batch_out,
+                    )
+                    .map_err(EngineError)?;
+                self.spec_cost
+                    .observe_draft(td.elapsed().as_secs_f64() * 1e3);
+                for (j, &node) in beam.iter().enumerate() {
+                    m.h_tree[slot[node] * h..][..h].copy_from_slice(&m.h_batch_out[j * h..][..h]);
+                    plan.expand(&m.calibration, node, &outputs[j * 3..], &scores[j * 3..]);
+                }
+            }
+            for copy in copies.iter().flatten() {
+                plan.hint(&copy.tokens, copy.confidence, depth);
+            }
+            let mut tail = [0; crate::workspace_sam::SAM_QUERY_WINDOW];
+            let len = build_workspace_sam_tail(&self.lookup.toks, token, &mut tail);
+            if let Some(v) = self
+                .lexicon
+                .prompt_hint(&self.lookup.toks, &tail[..len], depth)
+            {
+                plan.hint(&v, 0.55, depth);
+            }
+            if let Some(scope) = &self.sam_scope {
+                if let Some((len, v)) = scope.slot_hint(&self.lexicon, &tail[..len], depth) {
+                    plan.hint(
+                        &v,
+                        self.lookup.race.candidate(1, len, Vec::new()).confidence,
+                        depth,
+                    );
+                }
+            }
+            let draft_ms = started.elapsed().as_secs_f64() * 1e3;
+            let tree = plan
+                .pack(width, depth, |n, s| {
+                    draft_ms + self.spec_cost.predict_verify_tree_ms(n, s)
+                })
+                .ok_or_else(|| EngineError("invalid native MTP tree".into()))?;
+            n_nodes = tree.tokens().len();
+            parents[..n_nodes].copy_from_slice(tree.parents());
+            for (dst, &id) in vtoks.iter_mut().zip(tree.tokens()) {
+                *dst = id as i32
+            }
+            planned = Some(plan);
         } else if let Some(pl_n) = pl_chosen {
             // Fast path: high-confidence verbatim copy streak -> pure zero-cost PromptLookup chain.
             if selected.is_some()
@@ -6229,6 +6344,9 @@ impl Qwen4Engine {
             self.lookup.observe(pl_branch_len, pl_acc);
         }
         if let Some(m) = &mut self.mtp {
+            if m.trace_tree && planned.is_none() {
+                eprintln!("mtp-tree {n} {commit_m} [-1, -1, -1, -1, -1]");
+            }
             if !ran_mtp_root {
                 if m.synced {
                     let append_existing = matches!(
@@ -6254,7 +6372,12 @@ impl Qwen4Engine {
                     }
                 }
             } else {
-                if !used_pl {
+                if let Some(plan) = planned {
+                    let curve = plan.observe(&mut m.calibration, &argmaxes);
+                    if m.trace_tree {
+                        eprintln!("mtp-tree {n} {commit_m} {curve:?}");
+                    }
+                } else if !used_pl {
                     m.observe(max_tree_depth.max(accepted), accepted);
                 }
                 // Position `pos` was already written by draft step i=0 from exact `(token, pending_h)`.
@@ -6540,6 +6663,7 @@ impl Engine for Qwen4Engine {
             m.pending_h.fill(0.0);
             m.pending_catchup = None;
             m.cum_accept = MTP_CUM_PRIOR;
+            m.calibration = Default::default();
             m.synced = self.ctx.mtp_init().is_ok();
         }
         if let Some(df) = &mut self.dflash2 {
@@ -6687,7 +6811,11 @@ impl Engine for Qwen4Engine {
         // the selected tree. With a fixed seed, keep the serial target RNG
         // stream independent of timing and session history. Point proposals
         // use the target CDF for both acceptance and residual sampling.
-        if self.dflash2.is_some() || self.mtp.is_none() || sampler.p.has_fixed_seed() {
+        if self.dflash2.is_some()
+            || self.mtp.is_none()
+            || sampler.p.has_fixed_seed()
+            || self.mtp.as_ref().is_some_and(|m| m.budget.is_some())
+        {
             let rank = if !sampler.p.adjusts_logits() && sampler.p.temperature > 0.0 {
                 sampler.p.top_k
             } else {
@@ -6869,6 +6997,9 @@ impl Engine for Qwen4Engine {
     fn set_sam_scope(&mut self, scope: Option<crate::workspace_sam::WorkspaceSamScope>) {
         self.tree_budget = Default::default();
         self.lookup.race = Default::default();
+        if let Some(m) = &mut self.mtp {
+            m.calibration = Default::default();
+        }
         self.sam_scope_new_turn = scope.is_some();
         self.sam_scope = scope;
     }

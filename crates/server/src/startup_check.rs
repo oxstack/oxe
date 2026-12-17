@@ -206,6 +206,8 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_PF_PFG_MK", Kind::Word(&["ld1r", "elem"])),
     ("OXE_PF_ATTN_AUTO_MIN_KV", Kind::Any),
     // v0.2.0: the MTP acceptance guard (`mtp_guard::parse`)
+    ("OXE_MTP_TREE", Kind::Uint(6, 16)),
+    ("OXE_MTP_TREE_TRACE", Kind::Any),
     ("OXE_MTP_GUARD", Kind::Check(check_mtp_guard)),
     ("OXE_SMALL_PREFILL", Kind::Uint(0, u64::MAX)),
     (

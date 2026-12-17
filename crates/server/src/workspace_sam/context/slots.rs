@@ -68,6 +68,31 @@ pub(super) fn build(tok: &tokenizer::Tokenizer) -> Vec<Piece> {
 }
 
 impl Lexicon {
+    /// Bounded fallback for cold prompts, including requests without a workspace.
+    /// Search only the active sequence. A shape hit must pass full role rebinding.
+    #[cfg(any(feature = "flash", test))]
+    pub(crate) fn prompt_hint(
+        &self,
+        history: &[u32],
+        tail: &[u32],
+        depth: usize,
+    ) -> Option<Vec<u32>> {
+        let shape = self.shape(tail)?;
+        for end in (WIDTH.max(history.len().saturating_sub(512))..history.len()).rev() {
+            if self.shape(&history[..end]) != Some(shape) {
+                continue;
+            }
+            let next = &history[end..history.len().min(end + depth)];
+            for n in (WIDTH..=end.min(tail.len()).min(32)).rev() {
+                if let Some(v) = self.rebind(&history[end - n..end], &tail[tail.len() - n..], next)
+                {
+                    return Some(v);
+                }
+            }
+        }
+        None
+    }
+
     fn rebind(&self, old: &[u32], live: &[u32], next: &[u32]) -> Option<Vec<u32>> {
         let piece = |id: u32| self.1.get(id as usize).copied();
         let mut bindings = [(0, 0); 32];
@@ -236,6 +261,12 @@ fn rename_and_stop_on_unbound_or_ambiguous_pieces() {
     let next = [7, 1, 8, 9, 10, 11, 4, 0, 12, 13, 14, 0];
     let expected = [7, 3, 8, 9, 10, 11, 4, 2, 12, 13];
     assert_eq!(lex.rebind(&old, &live, &next).unwrap(), expected);
+    assert_eq!(
+        lex.prompt_hint(&[&old[..], &next[..]].concat(), &live, 5)
+            .unwrap(),
+        expected[..5]
+    );
+    assert!(lex.prompt_hint(&[], &live, 5).is_none());
     assert!(lex.rebind(&old, &live, &[14]).is_none());
     assert!(lex.rebind(&[0, 15, 5, 6], &[2, 15, 5, 6], &next).is_none());
     assert!(lex.rebind(&[0, 5], &[18, 5], &next).is_none());
