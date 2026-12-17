@@ -396,6 +396,41 @@ fn is_dflash2_header(h: &gguf::Header) -> bool {
         && h.tensor("selector_hidden.weight").is_some()
 }
 
+fn dflash2_window(h: &gguf::Header, max_ctx: Option<usize>, n_ctx_train: usize) -> usize {
+    match h
+        .get("dflash.attention.sliding_window")
+        .and_then(Value::as_u64)
+    {
+        Some(sw) if sw > 0 => sw as usize,
+        _ => {
+            let cap = dflash2_max_ctx_from_env();
+            max_ctx.unwrap_or(2048).min(cap).min(n_ctx_train).max(8)
+        }
+    }
+}
+
+/// Estimate the draft KV charged by server admission without loading weights.
+pub fn draft_kv_bytes(h: &gguf::Header, n_ctx: usize) -> Option<u64> {
+    let field = |key: &str| h.get(key).and_then(Value::as_u64);
+    let dim = field("dflash.attention.key_length").or_else(|| {
+        field("dflash.embedding_length")?.checked_div(field("dflash.attention.head_count")?)
+    })?;
+    let plane = field("dflash.block_count")?
+        .checked_mul(field("dflash.attention.head_count_kv")?)?
+        .checked_mul(dim)?
+        .checked_mul(2)?; // FP16
+    let rows = if is_dflash2_header(h) {
+        let train = usize::try_from(field("dflash.context_length").unwrap_or(1_048_576)).ok()?;
+        let cap = dflash2_window(h, Some(n_ctx), train).max(8) as u64;
+        // DFlash2 charges the allocated ring, including the padded V stride.
+        cap.checked_add(cap.checked_add(15)? & !7)?
+    } else {
+        // DSpark charges one K and one V row per context position.
+        (n_ctx as u64).checked_mul(2)?
+    };
+    plane.checked_mul(rows)
+}
+
 /// Returns `true` if `path` is a DFlash2 GGUF (`general.architecture == "dflash"` with
 /// `blk.0.attn_conv_base` and `selector_hidden.weight` present, e.g. `Qwen4-35B-A3B-DFlash2`).
 pub fn is_dflash2_gguf(path: &Path) -> bool {
@@ -15101,16 +15136,7 @@ impl DFlash2Model {
             "0" | "false" | "off" | "no" => false,
             _ => causal_default,
         };
-        let sliding_window = match h
-            .get("dflash.attention.sliding_window")
-            .and_then(Value::as_u64)
-        {
-            Some(sw) if sw > 0 => sw as usize,
-            _ => {
-                let cap = dflash2_max_ctx_from_env();
-                max_ctx.unwrap_or(2048).min(cap).min(n_ctx_train).max(8)
-            }
-        };
+        let sliding_window = dflash2_window(h, max_ctx, n_ctx_train);
         let block_size = h
             .get("dflash.block_size")
             .and_then(Value::as_u64)

@@ -430,7 +430,10 @@ fn qwen4_workspace_bytes(ctx: usize, has_dflash2: bool, has_mtp: bool) -> u64 {
 
 /// The whole command on an argument list (after `admission`): the report as JSON, or why not.
 pub fn report_json(args: &[String]) -> Result<Value, String> {
-    report_with_memory(args, meminfo())
+    let (total, available) = meminfo();
+    #[cfg(target_os = "linux")]
+    let available = available.and_then(server::cache::launch_available_memory);
+    report_with_memory(args, (total, available))
 }
 
 fn report_with_memory(
@@ -585,22 +588,30 @@ fn report_with_memory(
     let session_ram = p
         .session_ram
         .unwrap_or_else(|| default_session_ram_bytes(mem_total));
-    let draft_bytes = companion_draft
+    let draft = companion_draft
         .as_ref()
         .filter(|_| p.ctx.is_none())
-        .and_then(|path| std::fs::metadata(path).ok())
-        .map_or(0, |m| m.len());
-    let required = |report: &admission::Report| {
+        .map(|path| gguf::Gguf::open(path).map_err(|e| format!("draft {}: {e}", path.display())))
+        .transpose()?;
+    let required = |report: &admission::Report| -> Result<u64, String> {
         let base = file_bytes
             .saturating_add(report.engine.total(decode, prefill) as u64)
             .saturating_add(session_ram);
         if p.ctx.is_some() {
-            return base.saturating_add(rq.margin_bytes);
+            return Ok(base.saturating_add(rq.margin_bytes));
         }
         let reserve = server::cache::launch_reserve(report.n_ctx_requested);
-        base.saturating_add(draft_bytes)
+        let draft_bytes = if let Some(g) = &draft {
+            let kv = model::dflash::draft_kv_bytes(&g.header, report.n_ctx_capacity)
+                .ok_or_else(|| format!("invalid draft KV dimensions in {}", g.path.display()))?;
+            g.file_bytes.saturating_add(kv)
+        } else {
+            0
+        };
+        Ok(base
+            .saturating_add(draft_bytes)
             .saturating_add(report.mtp_head_file_bytes)
-            .saturating_add(rq.margin_bytes.max(reserve))
+            .saturating_add(rq.margin_bytes.max(reserve)))
     };
     if let (None, Some(available)) = (p.ctx, mem_available) {
         // Try the trained length first. If nothing fits, warn at the smallest
@@ -609,7 +620,7 @@ fn report_with_memory(
             if smaller >= ctx {
                 continue;
             }
-            if required(&r) <= available {
+            if required(&r)? <= available {
                 break;
             }
             rq.n_ctx = smaller;
@@ -702,7 +713,7 @@ fn report_with_memory(
     ]);
     let mut warnings: Vec<String> = Vec::new();
     {
-        let need = required(&r);
+        let need = required(&r)?;
         if let Some(avail) = mem_available.filter(|a| *a < need) {
             warnings.push(format!(
                 "memory is low: {} MiB available, the weights, engine allocations, {} MiB of session RAM and the margin need {} MiB; the parked-session RAM may be paged out or the load may fail (set --session-ram-bytes to change it)",
@@ -842,6 +853,69 @@ mod tests {
             524288
         );
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn finite_ancestor_limits_automatic_context() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let parent = root.join("slice");
+        let leaf = parent.join("service");
+        std::fs::create_dir_all(&leaf).unwrap();
+        std::fs::write(leaf.join("memory.max"), "max").unwrap();
+        std::fs::write(parent.join("memory.max"), (10u64 << 30).to_string()).unwrap();
+        std::fs::write(parent.join("memory.current"), (8u64 << 30).to_string()).unwrap();
+        let free = server::cache::cgroup_headroom(32 << 30, "0::/slice/service\n", root);
+        assert_eq!(free, Some(2 << 30));
+        let path = root.join("target.gguf");
+        model::testkit::mini_model_ctx(&path, false, 524288);
+        let args = ["--model".into(), path.display().to_string()];
+        let r = super::report_with_memory(&args, (None, free)).unwrap();
+        assert_eq!(r["launch"]["context"], 65536);
+    }
+
+    #[test]
+    fn dspark_kv_changes_automatic_context_at_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.gguf");
+        let draft = dir.path().join("dspark.gguf");
+        model::testkit::mini_model_ctx(&target, false, 65536);
+        model::testkit::mini_dspark_model(&draft);
+        let args = [
+            "--model".into(),
+            target.display().to_string(),
+            "--draft-model".into(),
+            draft.display().to_string(),
+        ];
+        let report = |free| super::report_with_memory(&args, (None, Some(free))).unwrap();
+        let r = report(u64::MAX);
+        // Two layers, two KV heads, 64 FP16 elements each for K and V.
+        let need = target.metadata().unwrap().len()
+            + draft.metadata().unwrap().len()
+            + r["engine_allocation"]["total_bytes"].as_u64().unwrap()
+            + super::DEFAULT_MARGIN_BYTES
+            + 2 * 2 * 64 * 4 * 65536;
+        assert_eq!(report(need)["launch"]["context"], 65536);
+        assert_eq!(report(need - 1)["launch"]["context"], 32768);
+    }
+
+    #[test]
+    fn dflash2_charges_fixed_window_and_padded_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("draft.gguf");
+        model::testkit::mini_dspark_model(&path);
+        let mut h = gguf::Gguf::open(&path).unwrap().header;
+        h.tensors[0].name = "blk.0.attn_conv_base".into();
+        h.tensors[1].name = "selector_hidden.weight".into();
+        h.metadata.push((
+            "dflash.attention.sliding_window".into(),
+            gguf::Value::U32(257),
+        ));
+        let bytes = 2 * 2 * 64 * 2 * (257 + 272);
+        for ctx in [8192, 65536] {
+            assert_eq!(model::dflash::draft_kv_bytes(&h, ctx), Some(bytes));
+        }
     }
 
     #[test]

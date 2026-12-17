@@ -3120,6 +3120,36 @@ pub fn meminfo() -> (Option<u64>, Option<u64>) {
     (field("MemTotal:"), field("MemAvailable:"))
 }
 
+/// Clamp host availability to the remaining allowance of every finite cgroup.
+#[cfg(target_os = "linux")]
+pub fn launch_available_memory(available: u64) -> Option<u64> {
+    let groups = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    cgroup_headroom(available, &groups, std::path::Path::new("/sys/fs/cgroup"))
+}
+
+/// Resolve a cgroup v2 membership snapshot against its controller mount.
+#[cfg(target_os = "linux")]
+pub fn cgroup_headroom(mut free: u64, groups: &str, root: &std::path::Path) -> Option<u64> {
+    let group = groups.lines().find_map(|l| l.strip_prefix("0::/"))?;
+    let dir = root.join(group);
+    for parent in dir.ancestors().take_while(|p| p.starts_with(root)) {
+        if parent == root && !parent.join("memory.max").exists() {
+            break;
+        }
+        let max = std::fs::read_to_string(parent.join("memory.max")).ok()?;
+        if max.trim() != "max" {
+            let used = std::fs::read_to_string(parent.join("memory.current")).ok()?;
+            free = free.min(
+                max.trim()
+                    .parse::<u64>()
+                    .ok()?
+                    .saturating_sub(used.trim().parse().ok()?),
+            );
+        }
+    }
+    Some(free)
+}
+
 /// Reserve applied by the runtime when admitting long contexts.
 pub fn launch_reserve(ctx: usize) -> u64 {
     if ctx >= crate::cow_pool::LONG_CTX {
