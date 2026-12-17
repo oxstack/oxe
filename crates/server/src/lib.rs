@@ -7,6 +7,7 @@ pub mod api;
 pub mod batch;
 pub mod cache;
 mod cow_pool;
+pub mod cpu_pools;
 pub mod defaults;
 pub mod echo;
 pub mod engine;
