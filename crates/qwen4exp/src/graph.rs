@@ -419,6 +419,11 @@ kernel_decls! {
     fn fg_ctx_copy_state(dst: *mut FgCtx, src: *const FgCtx) -> c_int;
     fn fg_head_rows(c: *mut FgCtx, lane: c_int, ids: *const u32, n: usize);
     fn fg_ctx_pos(c: *const FgCtx) -> u32;
+    fn fg_ctx_finish_state(c: *const FgCtx);
+    #[cfg(target_os = "macos")]
+    fn fg_ctx_release_metal_step(c: *mut FgCtx);
+    #[cfg(target_os = "macos")]
+    fn fg_ctx_force_owned_kv_for_test(c: *mut FgCtx);
     fn fg_ctx_state_data(c: *mut FgCtx) -> *mut c_void;
     fn fg_ctx_get_tokens(c: *const FgCtx, out: *mut i32);
     fn fg_ctx_set_tokens(c: *mut FgCtx, toks: *const i32, n: u32);
@@ -1781,6 +1786,21 @@ impl GraphCtx {
         unsafe { fg_ctx_set_verify_survival(self.c, ptr, surv.len() as c_int, witness) };
     }
 
+    /// Publish accepted state and release the queue and borrowed arena views.
+    /// The caller must copy deferred logits before dropping their backing buffers.
+    #[cfg(target_os = "macos")]
+    pub fn release_metal_step(&mut self) {
+        // SAFETY: exclusive access to the live context.
+        unsafe { fg_ctx_release_metal_step(self.c) }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[doc(hidden)]
+    pub fn force_owned_kv_for_test(&mut self) {
+        // SAFETY: only changes allocation policy for future views on this context.
+        unsafe { fg_ctx_force_owned_kv_for_test(self.c) }
+    }
+
     /// Check resident prefill and step dispatch layouts while prewarm is paused.
     #[cfg(target_os = "macos")]
     pub fn metal_admission(&mut self) -> (bool, bool) {
@@ -2148,6 +2168,9 @@ impl GraphCtx {
         let Some(ref lay) = self.kv_layout else {
             return Err(std::io::Error::other("GraphCtx has no segmented KV layout"));
         };
+        // Publish owned Metal KV before borrowing the CPU slab.
+        // SAFETY: live context, no outstanding slab borrow.
+        unsafe { fg_ctx_finish_state(self.c) };
         // SAFETY: `lay.sbuf_base..+lay.sbuf_len` is `c->sbuf`, valid for the lifetime of `self`.
         let slab = unsafe { std::slice::from_raw_parts(lay.sbuf_base, lay.sbuf_len) };
         kv_slab_save(slab, lay.n_ctx, &lay.tensors, a, b, w)
@@ -2162,6 +2185,9 @@ impl GraphCtx {
         let Some(ref lay) = self.kv_layout else {
             return Err(std::io::Error::other("GraphCtx has no segmented KV layout"));
         };
+        // Finish first so a later snapshot restore cannot overwrite loaded rows.
+        // SAFETY: live context, no outstanding slab borrow.
+        unsafe { fg_ctx_finish_state(self.c) };
         // SAFETY: `&mut self` grants exclusive access to `c->sbuf`.
         let slab = unsafe { std::slice::from_raw_parts_mut(lay.sbuf_base, lay.sbuf_len) };
         kv_slab_load(slab, lay.n_ctx, &lay.tensors, a, b, r)

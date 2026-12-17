@@ -381,6 +381,7 @@ struct fg_ctx {
 #ifdef __APPLE__
     MetalStep *step=nullptr;
     bool stepVerify=false;
+    bool forceOwnedKv=false;
     unsigned stepWidths=0;
 #endif
     void finish_recurrent() const {
@@ -9445,19 +9446,28 @@ static void fg_gdn_chunked_head_128(
 //     for normal decode/prefill, or writes final state to alt bank + saves (q,k,v,g,b) for verify).
 #if defined(__APPLE__)
 extern "C" bool fg_metal_wy(const ggml_tensor *, const float *, float *, int, bool);
+// Match startup_check's ASCII whitespace and case rules once at startup.
+static std::string metal_option(const char *raw) {
+    std::string s(raw ? raw : "");
+    constexpr auto spaces = " \t\r\n\f\v";
+    s.erase(0, s.find_first_not_of(spaces));
+    if (!s.empty()) s.erase(s.find_last_not_of(spaces) + 1);
+    for (char &ch : s) if (ch >= 'A' && ch <= 'Z') ch += 'a' - 'A';
+    return s;
+}
 extern "C" bool fg_metal_qwen_enabled() {
     static const bool enabled = [] {
         const char *s = std::getenv(QWEN_METAL_ENV);
-        const char *backend = std::getenv("OXE_METAL");
+        const auto backend = metal_option(std::getenv("OXE_METAL"));
         const char *resident = std::getenv("OXE_METAL_RESIDENT");
 #if defined(__aarch64__) && TARGET_OS_OSX
-        const bool requested = !s || !std::strcmp(s, "1");
+        const bool requested = !s || metal_option(s) == "1";
 #else
-        const bool requested = s && !std::strcmp(s, "1");
+        const bool requested = s && metal_option(s) == "1";
 #endif
         return requested &&
-            (!backend || !std::strcmp(backend,"auto")) &&
-            (!resident || !std::strcmp(resident,"1"));
+            (backend.empty() || backend == "auto") &&
+            (!resident || metal_option(resident) == "1");
     }();
     return enabled;
 }
@@ -15281,6 +15291,7 @@ void fg_ctx_set_options(fg_ctx * c, const fg_options * o) {
     c->opts = *o;
 }
 #ifdef __APPLE__
+void fg_ctx_force_owned_kv_for_test(fg_ctx *c) { c->forceOwnedKv=true; }
 uint32_t fg_ctx_metal_step_widths(const fg_ctx *c) { return c->stepWidths; }
 #endif
 void fg_ctx_profile_reset(fg_ctx * c) { c->prof.clear(); }
@@ -15305,8 +15316,12 @@ size_t fg_ctx_profile_text(const fg_ctx * c, char * buf, size_t cap) {
 }
 void fg_vec_swiglu(int n, float * y, const float * g, const float * u) { ggml_vec_swiglu_f32(n, y, g, u); }
 
-void fg_ctx_set_expert_fn(fg_ctx * c, fg_expert_fn fn, void * ud) {
+void fg_ctx_finish_state(const fg_ctx *c) {
+    c->finish_recurrent();
+}
+
 #ifdef __APPLE__
+void fg_ctx_release_metal_step(fg_ctx *c) {
     if(c->step) {
         fg_step_finish(c->step,c->gdn_bank ? nullptr : c->s_l);
         fg_step_free(c->step);
@@ -15316,6 +15331,12 @@ void fg_ctx_set_expert_fn(fg_ctx * c, fg_expert_fn fn, void * ud) {
         c->last_verify_logits=nullptr;
         c->last_verify_n=0;
     }
+}
+#endif
+
+void fg_ctx_set_expert_fn(fg_ctx * c, fg_expert_fn fn, void * ud) {
+#ifdef __APPLE__
+    fg_ctx_release_metal_step(c);
 #endif
     c->expert_fn = fn;
     c->expert_ud = ud;
