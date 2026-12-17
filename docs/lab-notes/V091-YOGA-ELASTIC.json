@@ -1,0 +1,5189 @@
+{
+ "models": [
+  "Qwen4-35B-A3B-UD-Q4_K_S",
+  "MiniCPM5-15B-A2.5B-Q4_K_M",
+  "Nanbeige4.3-3B-Q6_K"
+ ],
+ "prompts": {
+  "4K": "range(42,298) repeated 16 times",
+  "Prose": "A lighthouse keeper discovered an old map inside the lantern. The map showed",
+  "Code": "// Rust: compute the greatest common divisor using Euclid\u2019s algorithm.\nfn gcd(mut a: u64, mut b: u64) -> u64 {\n",
+  "Edit": "Rewrite the function using a guard clause. Return only Rust code.\nfn scale(value: i32) -> i32 { if value > 0 { value * 3 } else { 0 } }\n",
+  "Warm Edit": "Rewrite the function using a guard clause. Return only Rust code.\nfn scale(value: i32) -> i32 { if value > 0 { value * 3 } else { 0 } }\nNow rename value to count.\n",
+  "Sampled": "In a quiet village beside the sea, the first sign of spring was",
+  "Greedy": "In a quiet village beside the sea, the first sign of spring was"
+ },
+ "binaries": {
+  "final": "11c6e515c38231652284401d334ee00fa352229c55d18a639c5791481fac9ed3",
+  "new": "05d6413144773857a20d500e0de9993c1a5584596ffbd6e738417a35a7fa99ee",
+  "old": "0e2e50935dfb2cf77ace95d9747764abced699735f019ae9480f9d9f8ed0b8ea",
+  "llama": "8e5d3ab49ae3eff6e8a2a1317e4cb6778781def43d4b83def85acf0b741f966c",
+  "pr": "ee3d1e581fc5bd540521fdc3606fe67c694f2507962a2ef245fb795ff9d0ce7c"
+ },
+ "arms": {
+  "llama": "llama.cpp v1.2.0",
+  "old": "v0.9.0",
+  "pr": "#307",
+  "new": "12-thread pilot",
+  "final": "#312 opt-in",
+  "plain": "v0.9.0 plain"
+ },
+ "fields": [
+  "input_ids_sha256",
+  "output_ids_sha256",
+  "cache_n",
+  "prompt_tok_s",
+  "decode_tok_s"
+ ],
+ "runs": {
+  "0-busy-final-1": {
+   "rows": {
+    "4K": [
+     "980d4524c059cc28cf5fc713f2a4aa1b570b8a39e180785079015aaa8b57b0b1",
+     "725daa7f539396a990ca6a7ba15ced31a3fc2984235a546f55cc8d9dfbef5914",
+     0,
+     204.94375764509235,
+     37.019736994111476
+    ],
+    "Prose": [
+     "11200d06cfbb775ad149cf21f41803234ed6362d57bb04eb35f369814a9d6bb8",
+     "6e93dc616f780032fba65382cf789e51bcb7d623fff0c93120928f685218a77f",
+     0,
+     14.941833355302476,
+     17.613835264243235
+    ],
+    "Code": [
+     "9d27d241c1b8f0c508e78ccc2638fe186b4381b4dc7243f095d5644e10af0b28",
+     "f4cdf16938906177c5b0da0434b072ae86e3fd5447e2d44d3b1e9c01601453a4",
+     0,
+     18.791189360214872,
+     20.543987506543793
+    ],
+    "Edit": [
+     "0d34bd04bdc2467e123b0e6908509b2e61e36af76a5bae38ebe55aa3de2b308d",
+     "337f31261a1848f7d5a34fb710a85dedce6fb1f7aee0ba3d4266ae4c3c6aee82",
+     0,
+     32.51719378254827,
+     14.833415001583898
+    ],
+    "Warm Edit": [
+     "fd1a950c469c1b67ca30d0ba5f17ea388b0ae02b1166ea95bed9b07da091c957",
+     "81b9a1c9eda89e31fd75b52e2a4faf89bc9888c51e56d9eb713df85fee8a0686",
+     46,
+     25.23805152132613,
+     45.59229978199253
+    ],
+    "Sampled": [
+     "391c84c9683cbb7b52ab7af535953e106014f86de1527d5b9b95a0f9dbe45a68",
+     "eae84a70a8f85aa62f0ccbad264452b7936c9e5b76c854f51968c5fda000deb7",
+     0,
+     28.49887259376054,
+     22.747425007128047
+    ],
+    "Greedy": [
+     "391c84c9683cbb7b52ab7af535953e106014f86de1527d5b9b95a0f9dbe45a68",
+     "6005577978492712bbde18eecc21ba7a60752c2d5eaf22162553be993ddbf658",
+     0,
+     79.93197651772095,
+     26.279954536861247
+    ]
+   },
+   "slots": 224,
+   "idle_ticks": 0,
+   "swap_peak": 0,
+   "swap_max": 0,
+   "exit": 0
+  },
+  "0-busy-final-2": {
+   "rows": {
+    "4K": [
+     "980d4524c059cc28cf5fc713f2a4aa1b570b8a39e180785079015aaa8b57b0b1",
+     "725daa7f539396a990ca6a7ba15ced31a3fc2984235a546f55cc8d9dfbef5914",
+     0,
+     199.21694346602075,
+     35.854189803309986
+    ],
+    "Prose": [
+     "11200d06cfbb775ad149cf21f41803234ed6362d57bb04eb35f369814a9d6bb8",
+     "6e93dc616f780032fba65382cf789e51bcb7d623fff0c93120928f685218a77f",
+     0,
+     14.394195620072168,
+     14.458983728079911
+    ],
+    "Code": [
+     "9d27d241c1b8f0c508e78ccc2638fe186b4381b4dc7243f095d5644e10af0b28",
+     "f4cdf16938906177c5b0da0434b072ae86e3fd5447e2d44d3b1e9c01601453a4",
+     0,
+     16.246382634780105,
+     18.41807069897882
+    ],
+    "Edit": [
+     "0d34bd04bdc2467e123b0e6908509b2e61e36af76a5bae38ebe55aa3de2b308d",
+     "337f31261a1848f7d5a34fb710a85dedce6fb1f7aee0ba3d4266ae4c3c6aee82",
+     0,
+     25.178761199311143,
+     22.96731374183878
+    ],
+    "Warm Edit": [
+     "fd1a950c469c1b67ca30d0ba5f17ea388b0ae02b1166ea95bed9b07da091c957",
+     "81b9a1c9eda89e31fd75b52e2a4faf89bc9888c51e56d9eb713df85fee8a0686",
+     46,
+     27.78690721024791,
+     48.51086613638017
+    ],
+    "Sampled": [
+     "391c84c9683cbb7b52ab7af535953e106014f86de1527d5b9b95a0f9dbe45a68",
+     "eae84a70a8f85aa62f0ccbad264452b7936c9e5b76c854f51968c5fda000deb7",
+     0,
+     25.038884179899465,
+     21.17556770718204
+    ],
+    "Greedy": [
+     "391c84c9683cbb7b52ab7af535953e106014f86de1527d5b9b95a0f9dbe45a68",
+     "6005577978492712bbde18eecc21ba7a60752c2d5eaf22162553be993ddbf658",
+     0,
+     63.86644948789281,
+     24.368044403491126
+    ]
+   },
+   "slots": 224,
+   "idle_ticks": 0,
+   "swap_peak": 0,
+   "swap_max": 0,
+   "exit": 0
+  },
+  "0-busy-final-3": {
+   "rows": {
+    "4K": [
+     "980d4524c059cc28cf5fc713f2a4aa1b570b8a39e180785079015aaa8b57b0b1",
+     "725daa7f539396a990ca6a7ba15ced31a3fc2984235a546f55cc8d9dfbef5914",
+     0,
+     209.77514010267802,
+     31.501072468778325
+    ],
+    "Prose": [
+     "11200d06cfbb775ad149cf21f41803234ed6362d57bb04eb35f369814a9d6bb8",
+     "6e93dc616f780032fba65382cf789e51bcb7d623fff0c93120928f685218a77f",
+     0,
+     11.98325879309641,
+     16.53863430218839
+    ],
+    "Code": [
+     "9d27d241c1b8f0c508e78ccc2638fe186b4381b4dc7243f095d5644e10af0b28",
+     "f4cdf16938906177c5b0da0434b072ae86e3fd5447e2d44d3b1e9c01601453a4",
+     0,
+     15.821498501459287,
+     21.542019043412765
+    ],
+    "Edit": [
+     "0d34bd04bdc2467e123b0e6908509b2e61e36af76a5bae38ebe55aa3de2b308d",
+     "337f31261a1848f7d5a34fb710a85dedce6fb1f7aee0ba3d4266ae4c3c6aee82",
+     0,
+     30.549384159347905,
+     29.671789010836704
+    ],
+    "Warm Edit": [
+     "fd1a950c469c1b67ca30d0ba5f17ea388b0ae02b1166ea95bed9b07da091c957",
+     "81b9a1c9eda89e31fd75b52e2a4faf89bc9888c51e56d9eb713df85fee8a0686",
+     46,
+     29.931253042832562,
+     38.90712391935503
+    ],
+    "Sampled": [
+     "391c84c9683cbb7b52ab7af535953e106014f86de1527d5b9b95a0f9dbe45a68",
+     "eae84a70a8f85aa62f0ccbad264452b7936c9e5b76c854f51968c5fda000deb7",
+     0,
+     18.069973307603345,
+     22.163866485621863
+    ],
+    "Greedy": [
+     "391c84c9683cbb7b52ab7af535953e106014f86de1527d5b9b95a0f9dbe45a68",
+     "6005577978492712bbde18eecc21ba7a60752c2d5eaf22162553be993ddbf658",
+     0,
+     105.60232556837926,
+     27.34313539583124
+    ]
+   },
+   "slots": 224,
+   "idle_ticks": 0,
+   "swap_peak": 0,
+   "swap_max": 0,
+   "exit": 0
+  },
+  "0-busy-llama-1": {
+   "rows": {
+    "4K": [
+     "980d4524c059cc28cf5fc713f2a4aa1b570b8a39e180785079015aaa8b57b0b1",
+     "725daa7f539396a990ca6a7ba15ced31a3fc2984235a546f55cc8d9dfbef5914",
+     0,
+     61.932081976666424,
+     12.019904962618094
+    ],
+    "Prose": [
+     "11200d06cfbb775ad149cf21f41803234ed6362d57bb04eb35f369814a9d6bb8",
+     "c9a4f838651b0c043f9c4544fdda065ca41f990e45042660c7db9bd3b9f0d411",
+     0,
+     12.34135192105484,
+     16.454541644020022
+    ],
+    "Code": [
+     "9d27d241c1b8f0c508e78ccc2638fe186b4381b4dc7243f095d5644e10af0b28",
+     "2462816a6f643b2f1f1eb093a530624d865dd7dcf90545d83da2b400b4405a64",
+     0,
+     61.74704073135197,
+     17.828222263508632
+    ],
+    "Edit": [
+     "0d34bd04bdc2467e123b0e6908509b2e61e36af76a5bae38ebe55aa3de2b308d",
+     "337f31261a1848f7d5a34fb710a85dedce6fb1f7aee0ba3d4266ae4c3c6aee82",
+     0,
+     50.02332609445056,
+     13.935425876883006
+    ],
+    "Warm Edit": [
+     "fd1a950c469c1b67ca30d0ba5f17ea388b0ae02b1166ea95bed9b07da091c957",
+     "31f60bdc246cc2b397f139f67efe229cc793e5049a37cd55ae8873a41182aa50",
+     42,
+     26.020167995666455,
+     12.18313118526349
+    ],
+    "Sampled": [
+     "391c84c9683cbb7b52ab7af535953e106014f86de1527d5b9b95a0f9dbe45a68",
+     "c7435c7f31f0a472df4f21db041d5966f7eeb10516c2a02aeb150b161643c85c",
+     0,
+     37.15853956322791,
+     16.974264156714984
+    ],
+    "Greedy": [
+     "391c84c9683cbb7b52ab7af535953e106014f86de1527d5b9b95a0f9dbe45a68",
+     "2a34b05f4bdcc104eaf2b6a122f3e68191b770cf041981c57e15cdc3d2e70d8a",
+     0,
+     39.87672395622675,
+     17.54733022911826
+    ]
+   },
+   "slots": null,
+   "idle_ticks": 0,
+   "swap_peak": 0,
+   "swap_max": 0,
+   "exit": 0
+  },
+  "0-busy-llama-2": {
+   "rows": {
+    "4K": [
+     "980d4524c059cc28cf5fc713f2a4aa1b570b8a39e180785079015aaa8b57b0b1",
+     "725daa7f539396a990ca6a7ba15ced31a3fc2984235a546f55cc8d9dfbef5914",
+     0,
+     57.42828243644311,
+     13.982650327473669
+    ],
+    "Prose": [
+     "11200d06cfbb775ad149cf21f41803234ed6362d57bb04eb35f369814a9d6bb8",
+     "c9a4f838651b0c043f9c4544fdda065ca41f990e45042660c7db9bd3b9f0d411",
+     0,
+     10.25465031300611,
+     7.589904819397815
+    ],
+    "Code": [
+     "9d27d241c1b8f0c508e78ccc2638fe186b4381b4dc7243f095d5644e10af0b28",
+     "2462816a6f643b2f1f1eb093a530624d865dd7dcf90545d83da2b400b4405a64",
+     0,
+     35.744199054614235,
+     10.082741096117074
+    ],
+    "Edit": [
+     "0d34bd04bdc2467e123b0e6908509b2e61e36af76a5bae38ebe55aa3de2b308d",
+     "337f31261a1848f7d5a34fb710a85dedce6fb1f7aee0ba3d4266ae4c3c6aee82",
+     0,
+     50.77217861210938,
+     16.92935984031515
+    ],
+    "Warm Edit": [
+     "fd1a950c469c1b67ca30d0ba5f17ea388b0ae02b1166ea95bed9b07da091c957",
+     "31f60bdc246cc2b397f139f67efe229cc793e5049a37cd55ae8873a41182aa50",
+     42,
+     32.93955591489617,
+     16.75354112544646
+    ],
+    "Sampled": [
+     "391c84c9683cbb7b52ab7af535953e106014f86de1527d5b9b95a0f9dbe45a68",
+     "c7435c7f31f0a472df4f21db041d5966f7eeb10516c2a02aeb150b161643c85c",
+     0,
+     18.041934610874133,
+     10.365385286826577
+    ],
+    "Greedy": [
+     "391c84c9683cbb7b52ab7af535953e106014f86de1527d5b9b95a0f9dbe45a68",
+     "2a34b05f4bdcc104eaf2b6a122f3e68191b770cf041981c57e15cdc3d2e70d8a",
+     0,
+     42.809789987401686,
+     14.575345021430362
+    ]
+   },
+   "slots": null,
+   "idle_ticks": 0,
+   "swap_peak": 0,
+   "swap_max": 0,
+   "exit": 0
+  },
+  "0-busy-llama-3": {
+   "rows": {
+    "4K": [
+     "980d4524c059cc28cf5fc713f2a4aa1b570b8a39e180785079015aaa8b57b0b1",
+     "725daa7f539396a990ca6a7ba15ced31a3fc2984235a546f55cc8d9dfbef5914",
+     0,
+     62.8411695576264,
+     12.736300834822064
+    ],
+    "Prose": [
+     "11200d06cfbb775ad149cf21f41803234ed6362d57bb04eb35f369814a9d6bb8",
+     "c9a4f838651b0c043f9c4544fdda065ca41f990e45042660c7db9bd3b9f0d411",
+     0,
+     36.111251543756005,
+     13.091815520609135
+    ],
+    "Code": [
+     "9d27d241c1b8f0c508e78ccc2638fe186b4381b4dc7243f095d5644e10af0b28",
+     "2462816a6f643b2f1f1eb093a530624d865dd7dcf90545d83da2b400b4405a64",
+     0,
+     59.98168127031474,
+     16.58782792171453
+    ],
+    "Edit": [
+     "0d34bd04bdc2467e123b0e6908509b2e61e36af76a5bae38ebe55aa3de2b308d",
+     "337f31261a1848f7d5a34fb710a85dedce6fb1f7aee0ba3d4266ae4c3c6aee82",
+     0,
+     60.32842268715909,
+     15.528919916215756
+    ],
+    "Warm Edit": [
+     "fd1a950c469c1b67ca30d0ba5f17ea388b0ae02b1166ea95bed9b07da091c957",
+     "31f60bdc246cc2b397f139f67efe229cc793e5049a37cd55ae8873a41182aa50",
+     42,
+     33.89694711768096,
+     11.623500858976714
+    ],
+    "Sampled": [
+     "391c84c9683cbb7b52ab7af535953e106014f86de1527d5b9b95a0f9dbe45a68",
+     "c7435c7f31f0a472df4f21db041d5966f7eeb10516c2a02aeb150b161643c85c",
+     0,
+     45.534378455734085,
+     11.86410430321054
+    ],
+    "Greedy": [
+     "391c84c9683cbb7b52ab7af535953e106014f86de1527d5b9b95a0f9dbe45a68",
+     "2a34b05f4bdcc104eaf2b6a122f3e68191b770cf041981c57e15cdc3d2e70d8a",
+     0,
+     33.46432225186205,
+     12.89864448823949
+    ]
+   },
+   "slots": null,
+   "idle_ticks": 0,
+   "swap_peak": 0,
+   "swap_max": 0,
+   "exit": 0
+  },
+  "0-busy-new-1": {
+   "rows": {
+    "4K": [
+     "980d4524c059cc28cf5fc713f2a4aa1b570b8a39e180785079015aaa8b57b0b1",
+     "725daa7f539396a990ca6a7ba15ced31a3fc2984235a546f55cc8d9dfbef5914",
+     0,
+     41.973185016082816,
+     30.77069699294248
+    ],
+    "Prose": [
+     "11200d06cfbb775ad149cf21f41803234ed6362d57bb04eb35f369814a9d6bb8",
+     "6e93dc616f780032fba65382cf789e51bcb7d623fff0c93120928f685218a77f",
+     0,
+     10.313200698192684,
+     10.604765151315018
+    ],
+    "Code": [
+     "9d27d241c1b8f0c508e78ccc2638fe186b4381b4dc7243f095d5644e10af0b28",
+     "f4cdf16938906177c5b0da0434b072ae86e3fd5447e2d44d3b1e9c01601453a4",
+     0,
+     2.2950715230615386,
+     13.770757622075504
+    ],
+    "Edit": [
+     "0d34bd04bdc2467e123b0e6908509b2e61e36af76a5bae38ebe55aa3de2b308d",
+     "337f31261a1848f7d5a34fb710a85dedce6fb1f7aee0ba3d4266ae4c3c6aee82",
+     0,
+     3.241606604369017,
+     27.08044589783229
+    ],
+    "Warm Edit": [
+     "fd1a950c469c1b67ca30d0ba5f17ea388b0ae02b1166ea95bed9b07da091c957",
+     "81b9a1c9eda89e31fd75b52e2a4faf89bc9888c51e56d9eb713df85fee8a0686",
+     46,
+     21.40056263424344,
+     39.030314775963745
+    ],
+    "Sampled": [
+     "391c84c9683cbb7b52ab7af535953e106014f86de1527d5b9b95a0f9dbe45a68",
+     "eae84a70a8f85aa62f0ccbad264452b7936c9e5b76c854f51968c5fda000deb7",
+     0,
+     20.133783323965876,
+     21.53959030412251
+    ],
+    "Greedy": [
+     "391c84c9683cbb7b52ab7af535953e106014f86de1527d5b9b95a0f9dbe45a68",
+     "6005577978492712bbde18eecc21ba7a60752c2d5eaf22162553be993ddbf658",
+     0,
+     48.36918022800859,
+     29.948009105067005
+    ]
+   },
+   "slots": 224,
+   "idle_ticks": 0,
+   "swap_peak": 0,
+   "swap_max": 0,
+   "exit": 0
+  },
+  "0-busy-old-1": {
+   "rows": {
+    "4K": [
+     "980d4524c059cc28cf5fc713f2a4aa1b570b8a39e180785079015aaa8b57b0b1",
+     "725daa7f539396a990ca6a7ba15ced31a3fc2984235a546f55cc8d9dfbef5914",
+     0,
+     208.16126381582345,
+     32.82178078481543
+    ],
+    "Prose": [
+     "11200d06cfbb775ad149cf21f41803234ed6362d57bb04eb35f369814a9d6bb8",
+     "6e93dc616f780032fba65382cf789e51bcb7d623fff0c93120928f685218a77f",
+     0,
+     21.072371881173062,
+     17.255585919766727
+    ],
+    "Code": [
+     "9d27d241c1b8f0c508e78ccc2638fe186b4381b4dc7243f095d5644e10af0b28",
+     "f4cdf16938906177c5b0da0434b072ae86e3fd5447e2d44d3b1e9c01601453a4",
+     0,
+     20.726316232120574,
+     20.275115265070436
+    ],
+    "Edit": [
+     "0d34bd04bdc2467e123b0e6908509b2e61e36af76a5bae38ebe55aa3de2b308d",
+     "337f31261a1848f7d5a34fb710a85dedce6fb1f7aee0ba3d4266ae4c3c6aee82",
+     0,
+     21.28670258639466,
+     27.664180232816605
+    ],
+    "Warm Edit": [
+     "fd1a950c469c1b67ca30d0ba5f17ea388b0ae02b1166ea95bed9b07da091c957",
+     "81b9a1c9eda89e31fd75b52e2a4faf89bc9888c51e56d9eb713df85fee8a0686",
+     46,
+     23.946083927904333,
+     42.51052208043633
+    ],
+    "Sampled": [
+     "391c84c9683cbb7b52ab7af535953e106014f86de1527d5b9b95a0f9dbe45a68",
+     "eae84a70a8f85aa62f0ccbad264452b7936c9e5b76c854f51968c5fda000deb7",
+     0,
+     25.193266091906292,
+     20.987488343584495
+    ],
+    "Greedy": [
+     "391c84c9683cbb7b52ab7af535953e106014f86de1527d5b9b95a0f9dbe45a68",
+     "6005577978492712bbde18eecc21ba7a60752c2d5eaf22162553be993ddbf658",
+     0,
+     76.55571925659433,
+     28.109841762339457
+    ]
+   },
+   "slots": 224,
+   "idle_ticks": 0,
+   "swap_peak": 0,
+   "swap_max": 0,
+   "exit": 0
+  },
+  "0-busy-old-2": {
+   "rows": {
+    "4K": [
+     "980d4524c059cc28cf5fc713f2a4aa1b570b8a39e180785079015aaa8b57b0b1",
+     "725daa7f539396a990ca6a7ba15ced31a3fc2984235a546f55cc8d9dfbef5914",
+     0,
+     207.13493363491898,
+     23.98516887875708
+    ],
+    "Prose": [
+     "11200d06cfbb775ad149cf21f41803234ed6362d57bb04eb35f369814a9d6bb8",
+     "6e93dc616f780032fba65382cf789e51bcb7d623fff0c93120928f685218a77f",
+     0,
+     13.274188575533495,
+     16.16382950962206
+    ],
+    "Code": [
+     "9d27d241c1b8f0c508e78ccc2638fe186b4381b4dc7243f095d5644e10af0b28",
+     "f4cdf16938906177c5b0da0434b072ae86e3fd5447e2d44d3b1e9c01601453a4",
+     0,
+     18.431893747102794,
+     20.961306901955922
+    ],
+    "Edit": [
+     "0d34bd04bdc2467e123b0e6908509b2e61e36af76a5bae38ebe55aa3de2b308d",
+     "337f31261a1848f7d5a34fb710a85dedce6fb1f7aee0ba3d4266ae4c3c6aee82",
+     0,
+     21.18404438905398,
+     42.72115446123321
+    ],
+    "Warm Edit": [
+     "fd1a950c469c1b67ca30d0ba5f17ea388b0ae02b1166ea95bed9b07da091c957",
+     "81b9a1c9eda89e31fd75b52e2a4faf89bc9888c51e56d9eb713df85fee8a0686",
+     46,
+     30.02211351681928,
+     31.872439622806716
+    ],
+    "Sampled": [
+     "391c84c9683cbb7b52ab7af535953e106014f86de1527d5b9b95a0f9dbe45a68",
+     "eae84a70a8f85aa62f0ccbad264452b7936c9e5b76c854f51968c5fda000deb7",
+     0,
+     29.16580177911974,
+     21.415173455514527
+    ],
+    "Greedy": [
+     "391c84c9683cbb7b52ab7af535953e106014f86de1527d5b9b95a0f9dbe45a68",
+     "6005577978492712bbde18eecc21ba7a60752c2d5eaf22162553be993ddbf658",
+     0,
+     107.07566061017155,
+     27.15366260468211
+    ]
+   },
+   "slots": 224,
+   "idle_ticks": 0,
+   "swap_peak": 0,
+   "swap_max": 0,
+   "exit": 0
+  },
+  "0-busy-old-3": {
+   "rows": {
+    "4K": [
+     "980d4524c059cc28cf5fc713f2a4aa1b570b8a39e180785079015aaa8b57b0b1",
+     "725daa7f539396a990ca6a7ba15ced31a3fc2984235a546f55cc8d9dfbef5914",
+     0,
+     205.49587519279984,
+     27.51833231311123
+    ],
+    "Prose": [
+     "11200d06cfbb775ad149cf21f41803234ed6362d57bb04eb35f369814a9d6bb8",
+     "6e93dc616f780032fba65382cf789e51bcb7d623fff0c93120928f685218a77f",
+     0,
+     17.275827608455185,
+     16.436663508894824
+    ],
+    "Code": [
+     "9d27d241c1b8f0c508e78ccc2638fe186b4381b4dc7243f095d5644e10af0b28",
+     "f4cdf16938906177c5b0da0434b072ae86e3fd5447e2d44d3b1e9c01601453a4",
+     0,
+     17.549201313129142,
+     20.632265467722398
+    ],
+    "Edit": [
+     "0d34bd04bdc2467e123b0e6908509b2e61e36af76a5bae38ebe55aa3de2b308d",
+     "337f31261a1848f7d5a34fb710a85dedce6fb1f7aee0ba3d4266ae4c3c6aee82",
+     0,
+     28.43057346267071,
+     46.15157190201114
+    ],
+    "Warm Edit": [
+     "fd1a950c469c1b67ca30d0ba5f17ea388b0ae02b1166ea95bed9b07da091c957",
+     "81b9a1c9eda89e31fd75b52e2a4faf89bc9888c51e56d9eb713df85fee8a0686",
+     46,
+     28.29464892973752,
+     42.809745874993915
+    ],
+    "Sampled": [
+     "391c84c9683cbb7b52ab7af535953e106014f86de1527d5b9b95a0f9dbe45a68",
+     "eae84a70a8f85aa62f0ccbad264452b7936c9e5b76c854f51968c5fda000deb7",
+     0,
+     16.4326360763177,
+     18.662647843785475
+    ],
+    "Greedy": [
+     "391c84c9683cbb7b52ab7af535953e106014f86de1527d5b9b95a0f9dbe45a68",
+     "6005577978492712bbde18eecc21ba7a60752c2d5eaf22162553be993ddbf658",
+     0,
+     35.676107546665904,
+     23.353339513295133
+    ]
+   },
+   "slots": 224,
+   "idle_ticks": 0,
+   "swap_peak": 0,
+   "swap_max": 0,
+   "exit": 0
+  },
+  "0-busy-plain-1": {
+   "rows": {
+    "4K": [
+     "980d4524c059cc28cf5fc713f2a4aa1b570b8a39e180785079015aaa8b57b0b1",
+     "725daa7f539396a990ca6a7ba15ced31a3fc2984235a546f55cc8d9dfbef5914",
+     0,
+     216.4836801460406,
+     16.357253222524314
+    ],
+    "Prose": [
+     "11200d06cfbb775ad149cf21f41803234ed6362d57bb04eb35f369814a9d6bb8",
+     "6e93dc616f780032fba65382cf789e51bcb7d623fff0c93120928f685218a77f",
+     0,
+     13.840008375677813,
+     11.293149650086445
+    ],
+    "Code": [
+     "9d27d241c1b8f0c508e78ccc2638fe186b4381b4dc7243f095d5644e10af0b28",
+     "f4cdf16938906177c5b0da0434b072ae86e3fd5447e2d44d3b1e9c01601453a4",
+     0,
+     16.485385151129815,
+     17.006170355344494
+    ],
+    "Edit": [
+     "0d34bd04bdc2467e123b0e6908509b2e61e36af76a5bae38ebe55aa3de2b308d",
+     "337f31261a1848f7d5a34fb710a85dedce6fb1f7aee0ba3d4266ae4c3c6aee82",
+     0,
+     25.538350212949393,
+     17.58433949275379
+    ],
+    "Warm Edit": [
+     "fd1a950c469c1b67ca30d0ba5f17ea388b0ae02b1166ea95bed9b07da091c957",
+     "81b9a1c9eda89e31fd75b52e2a4faf89bc9888c51e56d9eb713df85fee8a0686",
+     46,
+     52.80208999723995,
+     20.152625738896518
+    ],
+    "Sampled": [
+     "391c84c9683cbb7b52ab7af535953e106014f86de1527d5b9b95a0f9dbe45a68",
+     "eae84a70a8f85aa62f0ccbad264452b7936c9e5b76c854f51968c5fda000deb7",
+     0,
+     33.235249228415796,
+     20.439955669687876
+    ],
+    "Greedy": [
+     "391c84c9683cbb7b52ab7af535953e106014f86de1527d5b9b95a0f9dbe45a68",
+     "6005577978492712bbde18eecc21ba7a60752c2d5eaf22162553be993ddbf658",
+     0,
+     108.32687150648742,
+     23.83049280507639
+    ]
+   },
+   "slots": 224,
+   "idle_ticks": 0,
+   "swap_peak": 0,
+   "swap_max": 0,
+   "exit": 0
+  },
+  "0-busy-pr-1": {
+   "rows": {
+    "4K": [
+     "980d4524c059cc28cf5fc713f2a4aa1b570b8a39e180785079015aaa8b57b0b1",
+     "725daa7f539396a990ca6a7ba15ced31a3fc2984235a546f55cc8d9dfbef5914",
+     0,
+     195.53975547822702,
+     26.764041072920424
+    ],
+    "Prose": [
+     "11200d06cfbb775ad149cf21f41803234ed6362d57bb04eb35f369814a9d6bb8",
+     "6e93dc616f780032fba65382cf789e51bcb7d623fff0c93120928f685218a77f",
+     0,
+     18.900109655790207,
+     18.692080081769177
+    ],
+    "Code": [
+     "9d27d241c1b8f0c508e78ccc2638fe186b4381b4dc7243f095d5644e10af0b28",
+     "f4cdf16938906177c5b0da0434b072ae86e3fd5447e2d44d3b1e9c01601453a4",
+     0,
+     19.371316579819133,
+     19.717223374770036
+    ],
+    "Edit": [
+     "0d34bd04bdc2467e123b0e6908509b2e61e36af76a5bae38ebe55aa3de2b308d",
+     "337f31261a1848f7d5a34fb710a85dedce6fb1f7aee0ba3d4266ae4c3c6aee82",
+     0,
+     24.517454456849627,
+     35.230677468235314
+    ],
+    "Warm Edit": [
+     "fd1a950c469c1b67ca30d0ba5f17ea388b0ae02b1166ea95bed9b07da091c957",
+     "81b9a1c9eda89e31fd75b52e2a4faf89bc9888c51e56d9eb713df85fee8a0686",
+     46,
+     26.96720169569148,
+     32.343366864076856
+    ],
+    "Sampled": [
+     "391c84c9683cbb7b52ab7af535953e106014f86de1527d5b9b95a0f9dbe45a68",
+     "eae84a70a8f85aa62f0ccbad264452b7936c9e5b76c854f51968c5fda000deb7",
+     0,
+     24.50687120591513,
+     17.76347333297442
+    ],
+    "Greedy": [
+     "391c84c9683cbb7b52ab7af535953e106014f86de1527d5b9b95a0f9dbe45a68",
+     "6005577978492712bbde18eecc21ba7a60752c2d5eaf22162553be993ddbf658",
+     0,
+     101.81719030387042,
+     27.02648716685882
+    ]
+   },
+   "slots": 224,
+   "idle_ticks": 0,
+   "swap_peak": 0,
+   "swap_max": 0,
+   "exit": 0
+  },
+  "0-busy-pr-2": {
+   "rows": {
+    "4K": [
+     "980d4524c059cc28cf5fc713f2a4aa1b570b8a39e180785079015aaa8b57b0b1",
+     "725daa7f539396a990ca6a7ba15ced31a3fc2984235a546f55cc8d9dfbef5914",
+     0,
+     194.69819830759263,
+     25.541184128980834
+    ],
+    "Prose": [
+     "11200d06cfbb775ad149cf21f41803234ed6362d57bb04eb35f369814a9d6bb8",
+     "6e93dc616f780032fba65382cf789e51bcb7d623fff0c93120928f685218a77f",
+     0,
+     8.41507726296457,
+     8.926683899028003
+    ],
+    "Code": [
+     "9d27d241c1b8f0c508e78ccc2638fe186b4381b4dc7243f095d5644e10af0b28",
+     "f4cdf16938906177c5b0da0434b072ae86e3fd5447e2d44d3b1e9c01601453a4",
+     0,
+     13.943998875245393,
+     12.999688154272445
+    ],
+    "Edit": [
+     "0d34bd04bdc2467e123b0e6908509b2e61e36af76a5bae38ebe55aa3de2b308d",
+     "337f31261a1848f7d5a34fb710a85dedce6fb1f7aee0ba3d4266ae4c3c6aee82",
+     0,
+     22.626626585637347,
+     23.897298307643045
+    ],
+    "Warm Edit": [
+     "fd1a950c469c1b67ca30d0ba5f17ea388b0ae02b1166ea95bed9b07da091c957",
+     "81b9a1c9eda89e31fd75b52e2a4faf89bc9888c51e56d9eb713df85fee8a0686",
+     46,
+     22.49514561184881,
+     28.834822532022322
+    ],
+    "Sampled": [
+     "391c84c9683cbb7b52ab7af535953e106014f86de1527d5b9b95a0f9dbe45a68",
+     "eae84a70a8f85aa62f0ccbad264452b7936c9e5b76c854f51968c5fda000deb7",
+     0,
+     22.218597452019807,
+     16.852822046613223
+    ],
+    "Greedy": [
+     "391c84c9683cbb7b52ab7af535953e106014f86de1527d5b9b95a0f9dbe45a68",
+     "6005577978492712bbde18eecc21ba7a60752c2d5eaf22162553be993ddbf658",
+     0,
+     32.2532287613007,
+     20.889682440246027
+    ]
+   },
+   "slots": 224,
+   "idle_ticks": 0,
+   "swap_peak": 0,
+   "swap_max": 0,
+   "exit": 0
+  },
+  "0-busy-pr-3": {
+   "rows": {
+    "4K": [
+     "980d4524c059cc28cf5fc713f2a4aa1b570b8a39e180785079015aaa8b57b0b1",
+     "725daa7f539396a990ca6a7ba15ced31a3fc2984235a546f55cc8d9dfbef5914",
+     0,
+     205.41234604558363,
+     13.023469642667097
+    ],
+    "Prose": [
+     "11200d06cfbb775ad149cf21f41803234ed6362d57bb04eb35f369814a9d6bb8",
+     "6e93dc616f780032fba65382cf789e51bcb7d623fff0c93120928f685218a77f",
+     0,
+     10.157465692049076,
+     12.976402301169706
+    ],
+    "Code": [
+     "9d27d241c1b8f0c508e78ccc2638fe186b4381b4dc7243f095d5644e10af0b28",
+     "f4cdf16938906177c5b0da0434b072ae86e3fd5447e2d44d3b1e9c01601453a4",
+     0,
+     14.673678271523062,
+     19.517394563796916
+    ],
+    "Edit": [
+     "0d34bd04bdc2467e123b0e6908509b2e61e36af76a5bae38ebe55aa3de2b308d",
+     "337f31261a1848f7d5a34fb710a85dedce6fb1f7aee0ba3d4266ae4c3c6aee82",
+     0,
+     25.588483085690875,
+     47.22675957141047
+    ],
+    "Warm Edit": [
+     "fd1a950c469c1b67ca30d0ba5f17ea388b0ae02b1166ea95bed9b07da091c957",
+     "81b9a1c9eda89e31fd75b52e2a4faf89bc9888c51e56d9eb713df85fee8a0686",
+     46,
+     18.225786400308216,
+     25.86916165267005
+    ],
+    "Sampled": [
+     "391c84c9683cbb7b52ab7af535953e106014f86de1527d5b9b95a0f9dbe45a68",
+     "eae84a70a8f85aa62f0ccbad264452b7936c9e5b76c854f51968c5fda000deb7",
+     0,
+     19.03772077969997,
+     15.83094864759104
+    ],
+    "Greedy": [
+     "391c84c9683cbb7b52ab7af535953e106014f86de1527d5b9b95a0f9dbe45a68",
+     "6005577978492712bbde18eecc21ba7a60752c2d5eaf22162553be993ddbf658",
+     0,
+     80.55600444749702,
+     27.676490766779754
+    ]
+   },
+   "slots": 224,
+   "idle_ticks": 0,
+   "swap_peak": 0,
+   "swap_max": 0,
+   "exit": 0
+  },
+  "0-clean-final-1": {
+   "rows": {
+    "4K": [
+     "980d4524c059cc28cf5fc713f2a4aa1b570b8a39e180785079015aaa8b57b0b1",
+     "725daa7f539396a990ca6a7ba15ced31a3fc2984235a546f55cc8d9dfbef5914",
+     0,
+     211.84909729553442,
+     39.18725630424986
+    ],
+    "Prose": [
+     "11200d06cfbb775ad149cf21f41803234ed6362d57bb04eb35f369814a9d6bb8",
+     "6e93dc616f780032fba65382cf789e51bcb7d623fff0c93120928f685218a77f",
+     0,
+     16.00935219394404,
+     17.563417756944773
+    ],
+    "Code": [
+     "9d27d241c1b8f0c508e78ccc2638fe186b4381b4dc7243f095d5644e10af0b28",
+     "f4cdf16938906177c5b0da0434b072ae86e3fd5447e2d44d3b1e9c01601453a4",
+     0,
+     19.568259586532154,
+     19.283194806323447
+    ],
+    "Edit": [
+     "0d34bd04bdc2467e123b0e6908509b2e61e36af76a5bae38ebe55aa3de2b308d",
+     "337f31261a1848f7d5a34fb710a85dedce6fb1f7aee0ba3d4266ae4c3c6aee82",
+     0,
+     33.249162884741835,
+     25.16011491556455
+    ],
+    "Warm Edit": [
+     "fd1a950c469c1b67ca30d0ba5f17ea388b0ae02b1166ea95bed9b07da091c957",
+     "81b9a1c9eda89e31fd75b52e2a4faf89bc9888c51e56d9eb713df85fee8a0686",
+     46,
+     35.055716153024974,
+     52.03310879287159
+    ],
+    "Sampled": [
+     "391c84c9683cbb7b52ab7af535953e106014f86de1527d5b9b95a0f9dbe45a68",
+     "eae84a70a8f85aa62f0ccbad264452b7936c9e5b76c854f51968c5fda000deb7",
+     0,
+     26.791938063178378,
+     23.58972189526431
+    ],
+    "Greedy": [
+     "391c84c9683cbb7b52ab7af535953e106014f86de1527d5b9b95a0f9dbe45a68",
+     "6005577978492712bbde18eecc21ba7a60752c2d5eaf22162553be993ddbf658",
+     0,
+     75.28594678100954,
+     29.451312775040993
+    ]
+   },
+   "slots": 224,
+   "idle_ticks": 0,
+   "swap_peak": 0,
+   "swap_max": 0,
+   "exit": 0
+  },
+  "0-clean-final-2": {
+   "rows": {
+    "4K": [
+     "980d4524c059cc28cf5fc713f2a4aa1b570b8a39e180785079015aaa8b57b0b1",
+     "725daa7f539396a990ca6a7ba15ced31a3fc2984235a546f55cc8d9dfbef5914",
+     0,
+     212.35640584912122,
+     38.586947432048895
+    ],
+    "Prose": [
+     "11200d06cfbb775ad149cf21f41803234ed6362d57bb04eb35f369814a9d6bb8",
+     "6e93dc616f780032fba65382cf789e51bcb7d623fff0c93120928f685218a77f",
+     0,
+     15.894910380394387,
+     16.235153313146775
+    ],
+    "Code": [
+     "9d27d241c1b8f0c508e78ccc2638fe186b4381b4dc7243f095d5644e10af0b28",
+     "f4cdf16938906177c5b0da0434b072ae86e3fd5447e2d44d3b1e9c01601453a4",
+     0,
+     15.16800676874188,
+     23.888499389947697
+    ],
+    "Edit": [
+     "0d34bd04bdc2467e123b0e6908509b2e61e36af76a5bae38ebe55aa3de2b308d",
+     "337f31261a1848f7d5a34fb710a85dedce6fb1f7aee0ba3d4266ae4c3c6aee82",
+     0,
+     24.216711072612856,
+     51.75263793586518
+    ],
+    "Warm Edit": [
+     "fd1a950c469c1b67ca30d0ba5f17ea388b0ae02b1166ea95bed9b07da091c957",
+     "81b9a1c9eda89e31fd75b52e2a4faf89bc9888c51e56d9eb713df85fee8a0686",
+     46,
+     29.39199365032165,
+     38.6472723907721
+    ],
+    "Sampled": [
+     "391c84c9683cbb7b52ab7af535953e106014f86de1527d5b9b95a0f9dbe45a68",
+     "eae84a70a8f85aa62f0ccbad264452b7936c9e5b76c854f51968c5fda000deb7",
+     0,
+     26.199115847957835,
+     24.51098098433295
+    ],
+    "Greedy": [
+     "391c84c9683cbb7b52ab7af535953e106014f86de1527d5b9b95a0f9dbe45a68",
+     "6005577978492712bbde18eecc21ba7a60752c2d5eaf22162553be993ddbf658",
+     0,
+     78.42265862738816,
+     29.50354235310813
+    ]
+   },
+   "slots": 224,
+   "idle_ticks": 0,
+   "swap_peak": 0,
+   "swap_max": 0,
+   "exit": 0
+  },
+  "0-clean-final-3": {
+   "rows": {
+    "4K": [
+     "980d4524c059cc28cf5fc713f2a4aa1b570b8a39e180785079015aaa8b57b0b1",
+     "725daa7f539396a990ca6a7ba15ced31a3fc2984235a546f55cc8d9dfbef5914",
+     0,
+     211.32582751029838,
+     34.53711072879825
+    ],
+    "Prose": [
+     "11200d06cfbb775ad149cf21f41803234ed6362d57bb04eb35f369814a9d6bb8",
+     "6e93dc616f780032fba65382cf789e51bcb7d623fff0c93120928f685218a77f",
+     0,
+     19.359242849996956,
+     19.49100191379346
+    ],
+    "Code": [
+     "9d27d241c1b8f0c508e78ccc2638fe186b4381b4dc7243f095d5644e10af0b28",
+     "f4cdf16938906177c5b0da0434b072ae86e3fd5447e2d44d3b1e9c01601453a4",
+     0,
+     17.77947685933501,
+     22.80339104582052
+    ],
+    "Edit": [
+     "0d34bd04bdc2467e123b0e6908509b2e61e36af76a5bae38ebe55aa3de2b308d",
+     "337f31261a1848f7d5a34fb710a85dedce6fb1f7aee0ba3d4266ae4c3c6aee82",
+     0,
+     31.87585285533389,
+     33.85661936125763
+    ],
+    "Warm Edit": [
+     "fd1a950c469c1b67ca30d0ba5f17ea388b0ae02b1166ea95bed9b07da091c957",
+     "81b9a1c9eda89e31fd75b52e2a4faf89bc9888c51e56d9eb713df85fee8a0686",
+     46,
+     17.16773054970257,
+     44.354620547094456
+    ],
+    "Sampled": [
+     "391c84c9683cbb7b52ab7af535953e106014f86de1527d5b9b95a0f9dbe45a68",
+     "eae84a70a8f85aa62f0ccbad264452b7936c9e5b76c854f51968c5fda000deb7",
+     0,
+     28.9111633570251,
+     21.539787007895267
+    ],
+    "Greedy": [
+     "391c84c9683cbb7b52ab7af535953e106014f86de1527d5b9b95a0f9dbe45a68",
+     "6005577978492712bbde18eecc21ba7a60752c2d5eaf22162553be993ddbf658",
+     0,
+     104.21226185739584,
+     24.481442519180703
+    ]
+   },
+   "slots": 224,
+   "idle_ticks": 0,
+   "swap_peak": 0,
+   "swap_max": 0,
+   "exit": 0
+  },
+  "0-clean-llama-1": {
+   "rows": {
+    "4K": [
+     "980d4524c059cc28cf5fc713f2a4aa1b570b8a39e180785079015aaa8b57b0b1",
+     "725daa7f539396a990ca6a7ba15ced31a3fc2984235a546f55cc8d9dfbef5914",
+     0,
+     68.11500973274687,
+     14.519084368463387
+    ],
+    "Prose": [
+     "11200d06cfbb775ad149cf21f41803234ed6362d57bb04eb35f369814a9d6bb8",
+     "c9a4f838651b0c043f9c4544fdda065ca41f990e45042660c7db9bd3b9f0d411",
+     0,
+     42.528338049253485,
+     16.142041811966283
+    ],
+    "Code": [
+     "9d27d241c1b8f0c508e78ccc2638fe186b4381b4dc7243f095d5644e10af0b28",
+     "2462816a6f643b2f1f1eb093a530624d865dd7dcf90545d83da2b400b4405a64",
+     0,
+     68.13720254427997,
+     17.01891643604542
+    ],
+    "Edit": [
+     "0d34bd04bdc2467e123b0e6908509b2e61e36af76a5bae38ebe55aa3de2b308d",
+     "337f31261a1848f7d5a34fb710a85dedce6fb1f7aee0ba3d4266ae4c3c6aee82",
+     0,
+     63.350061422016076,
+     19.10651115709635
+    ],
+    "Warm Edit": [
+     "fd1a950c469c1b67ca30d0ba5f17ea388b0ae02b1166ea95bed9b07da091c957",
+     "31f60bdc246cc2b397f139f67efe229cc793e5049a37cd55ae8873a41182aa50",
+     42,
+     47.51435149389441,
+     15.810663477017869
+    ],
+    "Sampled": [
+     "391c84c9683cbb7b52ab7af535953e106014f86de1527d5b9b95a0f9dbe45a68",
+     "c7435c7f31f0a472df4f21db041d5966f7eeb10516c2a02aeb150b161643c85c",
+     0,
+     12.497322002428051,
+     16.12711562293106
+    ],
+    "Greedy": [
+     "391c84c9683cbb7b52ab7af535953e106014f86de1527d5b9b95a0f9dbe45a68",
+     "2a34b05f4bdcc104eaf2b6a122f3e68191b770cf041981c57e15cdc3d2e70d8a",
+     0,
+     54.97051224664484,
+     18.49202409802719
+    ]
+   },
+   "slots": null,
+   "idle_ticks": 0,
+   "swap_peak": 0,
+   "swap_max": 0,
+   "exit": 0
+  },
+  "0-clean-llama-2": {
+   "rows": {
+    "4K": [
+     "980d4524c059cc28cf5fc713f2a4aa1b570b8a39e180785079015aaa8b57b0b1",
+     "725daa7f539396a990ca6a7ba15ced31a3fc2984235a546f55cc8d9dfbef5914",
+     0,
+     68.0548380435251,
+     15.35287037264487
+    ],
+    "Prose": [
+     "11200d06cfbb775ad149cf21f41803234ed6362d57bb04eb35f369814a9d6bb8",
+     "c9a4f838651b0c043f9c4544fdda065ca41f990e45042660c7db9bd3b9f0d411",
+     0,
+     29.671418709214162,
+     17.345955589606376
+    ],
+    "Code": [
+     "9d27d241c1b8f0c508e78ccc2638fe186b4381b4dc7243f095d5644e10af0b28",
+     "2462816a6f643b2f1f1eb093a530624d865dd7dcf90545d83da2b400b4405a64",
+     0,
+     64.57208775521245,
+     18.883522655555996
+    ],
+    "Edit": [
+     "0d34bd04bdc2467e123b0e6908509b2e61e36af76a5bae38ebe55aa3de2b308d",
+     "337f31261a1848f7d5a34fb710a85dedce6fb1f7aee0ba3d4266ae4c3c6aee82",
+     0,
+     64.61418309412039,
+     19.050766482522622
+    ],
+    "Warm Edit": [
+     "fd1a950c469c1b67ca30d0ba5f17ea388b0ae02b1166ea95bed9b07da091c957",
+     "31f60bdc246cc2b397f139f67efe229cc793e5049a37cd55ae8873a41182aa50",
+     42,
+     39.93175300395687,
+     18.418537812385672
+    ],
+    "Sampled": [
+     "391c84c9683cbb7b52ab7af535953e106014f86de1527d5b9b95a0f9dbe45a68",
+     "c7435c7f31f0a472df4f21db041d5966f7eeb10516c2a02aeb150b161643c85c",
+     0,
+     46.45097928618117,
+     12.199926749071395
+    ],
+    "Greedy": [
+     "391c84c9683cbb7b52ab7af535953e106014f86de1527d5b9b95a0f9dbe45a68",
+     "2a34b05f4bdcc104eaf2b6a122f3e68191b770cf041981c57e15cdc3d2e70d8a",
+     0,
+     48.27519620419029,
+     17.72568623594866
+    ]
+   },
+   "slots": null,
+   "idle_ticks": 0,
+   "swap_peak": 0,
+   "swap_max": 0,
+   "exit": 0
+  },
+  "0-clean-llama-3": {
+   "rows": {
+    "4K": [
+     "980d4524c059cc28cf5fc713f2a4aa1b570b8a39e180785079015aaa8b57b0b1",
+     "725daa7f539396a990ca6a7ba15ced31a3fc2984235a546f55cc8d9dfbef5914",
+     0,
+     66.3021022266402,
+     11.609071483244625
+    ],
+    "Prose": [
+     "11200d06cfbb775ad149cf21f41803234ed6362d57bb04eb35f369814a9d6bb8",
+     "c9a4f838651b0c043f9c4544fdda065ca41f990e45042660c7db9bd3b9f0d411",
+     0,
+     42.57275684144202,
+     13.805051457239434
+    ],
+    "Code": [
+     "9d27d241c1b8f0c508e78ccc2638fe186b4381b4dc7243f095d5644e10af0b28",
+     "2462816a6f643b2f1f1eb093a530624d865dd7dcf90545d83da2b400b4405a64",
+     0,
+     61.40742498751106,
+     16.68205220147775
+    ],
+    "Edit": [
+     "0d34bd04bdc2467e123b0e6908509b2e61e36af76a5bae38ebe55aa3de2b308d",
+     "337f31261a1848f7d5a34fb710a85dedce6fb1f7aee0ba3d4266ae4c3c6aee82",
+     0,
+     61.25248005965459,
+     20.17296512646432
+    ],
+    "Warm Edit": [
+     "fd1a950c469c1b67ca30d0ba5f17ea388b0ae02b1166ea95bed9b07da091c957",
+     "31f60bdc246cc2b397f139f67efe229cc793e5049a37cd55ae8873a41182aa50",
+     42,
+     41.883700386853086,
+     19.77041758659807
+    ],
+    "Sampled": [
+     "391c84c9683cbb7b52ab7af535953e106014f86de1527d5b9b95a0f9dbe45a68",
+     "c7435c7f31f0a472df4f21db041d5966f7eeb10516c2a02aeb150b161643c85c",
+     0,
+     22.913969501506593,
+     19.015181721086115
+    ],
+    "Greedy": [
+     "391c84c9683cbb7b52ab7af535953e106014f86de1527d5b9b95a0f9dbe45a68",
+     "2a34b05f4bdcc104eaf2b6a122f3e68191b770cf041981c57e15cdc3d2e70d8a",
+     0,
+     39.62671633215113,
+     15.473691222980289
+    ]
+   },
+   "slots": null,
+   "idle_ticks": 0,
+   "swap_peak": 0,
+   "swap_max": 0,
+   "exit": 0
+  },
+  "0-clean-new-1": {
+   "rows": {
+    "4K": [
+     "980d4524c059cc28cf5fc713f2a4aa1b570b8a39e180785079015aaa8b57b0b1",
+     "725daa7f539396a990ca6a7ba15ced31a3fc2984235a546f55cc8d9dfbef5914",
+     0,
+     51.54801925655147,
+     33.151140466777505
+    ],
+    "Prose": [
+     "11200d06cfbb775ad149cf21f41803234ed6362d57bb04eb35f369814a9d6bb8",
+     "6e93dc616f780032fba65382cf789e51bcb7d623fff0c93120928f685218a77f",
+     0,
+     24.073990968279574,
+     26.191481536074047
+    ],
+    "Code": [
+     "9d27d241c1b8f0c508e78ccc2638fe186b4381b4dc7243f095d5644e10af0b28",
+     "f4cdf16938906177c5b0da0434b072ae86e3fd5447e2d44d3b1e9c01601453a4",
+     0,
+     6.047144211263049,
+     22.210042317274848
+    ],
+    "Edit": [
+     "0d34bd04bdc2467e123b0e6908509b2e61e36af76a5bae38ebe55aa3de2b308d",
+     "337f31261a1848f7d5a34fb710a85dedce6fb1f7aee0ba3d4266ae4c3c6aee82",
+     0,
+     8.472483049659399,
+     19.978958805739673
+    ],
+    "Warm Edit": [
+     "fd1a950c469c1b67ca30d0ba5f17ea388b0ae02b1166ea95bed9b07da091c957",
+     "81b9a1c9eda89e31fd75b52e2a4faf89bc9888c51e56d9eb713df85fee8a0686",
+     46,
+     26.26105866310833,
+     44.0182376141992
+    ],
+    "Sampled": [
+     "391c84c9683cbb7b52ab7af535953e106014f86de1527d5b9b95a0f9dbe45a68",
+     "eae84a70a8f85aa62f0ccbad264452b7936c9e5b76c854f51968c5fda000deb7",
+     0,
+     25.17539468199027,
+     18.773745058417116
+    ],
+    "Greedy": [
+     "391c84c9683cbb7b52ab7af535953e106014f86de1527d5b9b95a0f9dbe45a68",
+     "6005577978492712bbde18eecc21ba7a60752c2d5eaf22162553be993ddbf658",
+     0,
+     53.23286618451379,
+     30.532732162453545
+    ]
+   },
+   "slots": 224,
+   "idle_ticks": 0,
+   "swap_peak": 0,
+   "swap_max": 0,
+   "exit": 0
+  },
+  "0-clean-old-1": {
+   "rows": {
+    "4K": [
+     "980d4524c059cc28cf5fc713f2a4aa1b570b8a39e180785079015aaa8b57b0b1",
+     "725daa7f539396a990ca6a7ba15ced31a3fc2984235a546f55cc8d9dfbef5914",
+     0,
+     248.58629078088683,
+     39.589729652128504
+    ],
+    "Prose": [
+     "11200d06cfbb775ad149cf21f41803234ed6362d57bb04eb35f369814a9d6bb8",
+     "6e93dc616f780032fba65382cf789e51bcb7d623fff0c93120928f685218a77f",
+     0,
+     31.09888649358815,
+     21.089306549014207
+    ],
+    "Code": [
+     "9d27d241c1b8f0c508e78ccc2638fe186b4381b4dc7243f095d5644e10af0b28",
+     "f4cdf16938906177c5b0da0434b072ae86e3fd5447e2d44d3b1e9c01601453a4",
+     0,
+     26.771803097356234,
+     19.51276009964228
+    ],
+    "Edit": [
+     "0d34bd04bdc2467e123b0e6908509b2e61e36af76a5bae38ebe55aa3de2b308d",
+     "337f31261a1848f7d5a34fb710a85dedce6fb1f7aee0ba3d4266ae4c3c6aee82",
+     0,
+     46.66984727763236,
+     46.77682624514836
+    ],
+    "Warm Edit": [
+     "fd1a950c469c1b67ca30d0ba5f17ea388b0ae02b1166ea95bed9b07da091c957",
+     "81b9a1c9eda89e31fd75b52e2a4faf89bc9888c51e56d9eb713df85fee8a0686",
+     46,
+     15.573499098962952,
+     35.585611228698596
+    ],
+    "Sampled": [
+     "391c84c9683cbb7b52ab7af535953e106014f86de1527d5b9b95a0f9dbe45a68",
+     "eae84a70a8f85aa62f0ccbad264452b7936c9e5b76c854f51968c5fda000deb7",
+     0,
+     33.1563648672657,
+     25.83924978246817
+    ],
+    "Greedy": [
+     "391c84c9683cbb7b52ab7af535953e106014f86de1527d5b9b95a0f9dbe45a68",
+     "6005577978492712bbde18eecc21ba7a60752c2d5eaf22162553be993ddbf658",
+     0,
+     109.7333083998355,
+     32.003235079021195
+    ]
+   },
+   "slots": 224,
+   "idle_ticks": 0,
+   "swap_peak": 0,
+   "swap_max": 0,
+   "exit": 0
+  },
+  "0-clean-old-2": {
+   "rows": {
+    "4K": [
+     "980d4524c059cc28cf5fc713f2a4aa1b570b8a39e180785079015aaa8b57b0b1",
+     "725daa7f539396a990ca6a7ba15ced31a3fc2984235a546f55cc8d9dfbef5914",
+     0,
+     206.7564117882021,
+     33.67854069081385
+    ],
+    "Prose": [
+     "11200d06cfbb775ad149cf21f41803234ed6362d57bb04eb35f369814a9d6bb8",
+     "6e93dc616f780032fba65382cf789e51bcb7d623fff0c93120928f685218a77f",
+     0,
+     15.281866306684307,
+     17.525871939070434
+    ],
+    "Code": [
+     "9d27d241c1b8f0c508e78ccc2638fe186b4381b4dc7243f095d5644e10af0b28",
+     "f4cdf16938906177c5b0da0434b072ae86e3fd5447e2d44d3b1e9c01601453a4",
+     0,
+     16.748466584862264,
+     27.256650897372932
+    ],
+    "Edit": [
+     "0d34bd04bdc2467e123b0e6908509b2e61e36af76a5bae38ebe55aa3de2b308d",
+     "337f31261a1848f7d5a34fb710a85dedce6fb1f7aee0ba3d4266ae4c3c6aee82",
+     0,
+     30.639708605021156,
+     50.12595658202111
+    ],
+    "Warm Edit": [
+     "fd1a950c469c1b67ca30d0ba5f17ea388b0ae02b1166ea95bed9b07da091c957",
+     "81b9a1c9eda89e31fd75b52e2a4faf89bc9888c51e56d9eb713df85fee8a0686",
+     46,
+     37.09458133113343,
+     50.36938057317684
+    ],
+    "Sampled": [
+     "391c84c9683cbb7b52ab7af535953e106014f86de1527d5b9b95a0f9dbe45a68",
+     "eae84a70a8f85aa62f0ccbad264452b7936c9e5b76c854f51968c5fda000deb7",
+     0,
+     25.78836154075985,
+     19.070161711725415
+    ],
+    "Greedy": [
+     "391c84c9683cbb7b52ab7af535953e106014f86de1527d5b9b95a0f9dbe45a68",
+     "6005577978492712bbde18eecc21ba7a60752c2d5eaf22162553be993ddbf658",
+     0,
+     107.27871112597857,
+     28.042642614504558
+    ]
+   },
+   "slots": 224,
+   "idle_ticks": 0,
+   "swap_peak": 0,
+   "swap_max": 0,
+   "exit": 0
+  },
+  "0-clean-old-3": {
+   "rows": {
+    "4K": [
+     "980d4524c059cc28cf5fc713f2a4aa1b570b8a39e180785079015aaa8b57b0b1",
+     "725daa7f539396a990ca6a7ba15ced31a3fc2984235a546f55cc8d9dfbef5914",
+     0,
+     220.46575397756493,
+     33.66371463942374
+    ],
+    "Prose": [
+     "11200d06cfbb775ad149cf21f41803234ed6362d57bb04eb35f369814a9d6bb8",
+     "6e93dc616f780032fba65382cf789e51bcb7d623fff0c93120928f685218a77f",
+     0,
+     12.772515258340494,
+     18.40658876591439
+    ],
+    "Code": [
+     "9d27d241c1b8f0c508e78ccc2638fe186b4381b4dc7243f095d5644e10af0b28",
+     "f4cdf16938906177c5b0da0434b072ae86e3fd5447e2d44d3b1e9c01601453a4",
+     0,
+     18.643875937205788,
+     22.88072254762978
+    ],
+    "Edit": [
+     "0d34bd04bdc2467e123b0e6908509b2e61e36af76a5bae38ebe55aa3de2b308d",
+     "337f31261a1848f7d5a34fb710a85dedce6fb1f7aee0ba3d4266ae4c3c6aee82",
+     0,
+     31.865756318628087,
+     48.56880348831103
+    ],
+    "Warm Edit": [
+     "fd1a950c469c1b67ca30d0ba5f17ea388b0ae02b1166ea95bed9b07da091c957",
+     "81b9a1c9eda89e31fd75b52e2a4faf89bc9888c51e56d9eb713df85fee8a0686",
+     46,
+     30.687828572388536,
+     50.581725220903394
+    ],
+    "Sampled": [
+     "391c84c9683cbb7b52ab7af535953e106014f86de1527d5b9b95a0f9dbe45a68",
+     "eae84a70a8f85aa62f0ccbad264452b7936c9e5b76c854f51968c5fda000deb7",
+     0,
+     26.49798378260933,
+     17.47808004524364
+    ],
+    "Greedy": [
+     "391c84c9683cbb7b52ab7af535953e106014f86de1527d5b9b95a0f9dbe45a68",
+     "6005577978492712bbde18eecc21ba7a60752c2d5eaf22162553be993ddbf658",
+     0,
+     92.62403637012461,
+     24.432494072148202
+    ]
+   },
+   "slots": 224,
+   "idle_ticks": 0,
+   "swap_peak": 0,
+   "swap_max": 0,
+   "exit": 0
+  },
+  "0-clean-plain-1": {
+   "rows": {
+    "4K": [
+     "980d4524c059cc28cf5fc713f2a4aa1b570b8a39e180785079015aaa8b57b0b1",
+     "725daa7f539396a990ca6a7ba15ced31a3fc2984235a546f55cc8d9dfbef5914",
+     0,
+     228.1027002944068,
+     14.904065242709542
+    ],
+    "Prose": [
+     "11200d06cfbb775ad149cf21f41803234ed6362d57bb04eb35f369814a9d6bb8",
+     "6e93dc616f780032fba65382cf789e51bcb7d623fff0c93120928f685218a77f",
+     0,
+     20.858665429267596,
+     12.807696711908228
+    ],
+    "Code": [
+     "9d27d241c1b8f0c508e78ccc2638fe186b4381b4dc7243f095d5644e10af0b28",
+     "f4cdf16938906177c5b0da0434b072ae86e3fd5447e2d44d3b1e9c01601453a4",
+     0,
+     19.625224919199777,
+     18.77514672378682
+    ],
+    "Edit": [
+     "0d34bd04bdc2467e123b0e6908509b2e61e36af76a5bae38ebe55aa3de2b308d",
+     "337f31261a1848f7d5a34fb710a85dedce6fb1f7aee0ba3d4266ae4c3c6aee82",
+     0,
+     39.142208807113214,
+     22.220462680482715
+    ],
+    "Warm Edit": [
+     "fd1a950c469c1b67ca30d0ba5f17ea388b0ae02b1166ea95bed9b07da091c957",
+     "81b9a1c9eda89e31fd75b52e2a4faf89bc9888c51e56d9eb713df85fee8a0686",
+     46,
+     24.666735576129017,
+     20.033321895927283
+    ],
+    "Sampled": [
+     "391c84c9683cbb7b52ab7af535953e106014f86de1527d5b9b95a0f9dbe45a68",
+     "eae84a70a8f85aa62f0ccbad264452b7936c9e5b76c854f51968c5fda000deb7",
+     0,
+     20.534051789688846,
+     19.387682573602316
+    ],
+    "Greedy": [
+     "391c84c9683cbb7b52ab7af535953e106014f86de1527d5b9b95a0f9dbe45a68",
+     "6005577978492712bbde18eecc21ba7a60752c2d5eaf22162553be993ddbf658",
+     0,
+     110.64766337307299,
+     25.04465510267945
+    ]
+   },
+   "slots": 224,
+   "idle_ticks": 0,
+   "swap_peak": 0,
+   "swap_max": 0,
+   "exit": 0
+  },
+  "0-clean-pr-1": {
+   "rows": {
+    "4K": [
+     "980d4524c059cc28cf5fc713f2a4aa1b570b8a39e180785079015aaa8b57b0b1",
+     "725daa7f539396a990ca6a7ba15ced31a3fc2984235a546f55cc8d9dfbef5914",
+     0,
+     208.49292318772441,
+     27.737880736977115
+    ],
+    "Prose": [
+     "11200d06cfbb775ad149cf21f41803234ed6362d57bb04eb35f369814a9d6bb8",
+     "6e93dc616f780032fba65382cf789e51bcb7d623fff0c93120928f685218a77f",
+     0,
+     18.042758009397694,
+     21.67246760776722
+    ],
+    "Code": [
+     "9d27d241c1b8f0c508e78ccc2638fe186b4381b4dc7243f095d5644e10af0b28",
+     "f4cdf16938906177c5b0da0434b072ae86e3fd5447e2d44d3b1e9c01601453a4",
+     0,
+     19.276017849244518,
+     15.100266973648129
+    ],
+    "Edit": [
+     "0d34bd04bdc2467e123b0e6908509b2e61e36af76a5bae38ebe55aa3de2b308d",
+     "337f31261a1848f7d5a34fb710a85dedce6fb1f7aee0ba3d4266ae4c3c6aee82",
+     0,
+     26.452744989443822,
+     32.498815534120084
+    ],
+    "Warm Edit": [
+     "fd1a950c469c1b67ca30d0ba5f17ea388b0ae02b1166ea95bed9b07da091c957",
+     "81b9a1c9eda89e31fd75b52e2a4faf89bc9888c51e56d9eb713df85fee8a0686",
+     46,
+     28.288694729477513,
+     45.40054994849541
+    ],
+    "Sampled": [
+     "391c84c9683cbb7b52ab7af535953e106014f86de1527d5b9b95a0f9dbe45a68",
+     "eae84a70a8f85aa62f0ccbad264452b7936c9e5b76c854f51968c5fda000deb7",
+     0,
+     27.104639487782414,
+     24.211131800887912
+    ],
+    "Greedy": [
+     "391c84c9683cbb7b52ab7af535953e106014f86de1527d5b9b95a0f9dbe45a68",
+     "6005577978492712bbde18eecc21ba7a60752c2d5eaf22162553be993ddbf658",
+     0,
+     68.7452854544615,
+     28.9990077904904
+    ]
+   },
+   "slots": 224,
+   "idle_ticks": 0,
+   "swap_peak": 0,
+   "swap_max": 0,
+   "exit": 0
+  },
+  "0-clean-pr-2": {
+   "rows": {
+    "4K": [
+     "980d4524c059cc28cf5fc713f2a4aa1b570b8a39e180785079015aaa8b57b0b1",
+     "725daa7f539396a990ca6a7ba15ced31a3fc2984235a546f55cc8d9dfbef5914",
+     0,
+     211.2168839962022,
+     26.34816773161899
+    ],
+    "Prose": [
+     "11200d06cfbb775ad149cf21f41803234ed6362d57bb04eb35f369814a9d6bb8",
+     "6e93dc616f780032fba65382cf789e51bcb7d623fff0c93120928f685218a77f",
+     0,
+     14.750968326086516,
+     17.395106974933984
+    ],
+    "Code": [
+     "9d27d241c1b8f0c508e78ccc2638fe186b4381b4dc7243f095d5644e10af0b28",
+     "f4cdf16938906177c5b0da0434b072ae86e3fd5447e2d44d3b1e9c01601453a4",
+     0,
+     17.136337490270403,
+     23.77674641467413
+    ],
+    "Edit": [
+     "0d34bd04bdc2467e123b0e6908509b2e61e36af76a5bae38ebe55aa3de2b308d",
+     "337f31261a1848f7d5a34fb710a85dedce6fb1f7aee0ba3d4266ae4c3c6aee82",
+     0,
+     27.297061281163774,
+     27.200457188004464
+    ],
+    "Warm Edit": [
+     "fd1a950c469c1b67ca30d0ba5f17ea388b0ae02b1166ea95bed9b07da091c957",
+     "81b9a1c9eda89e31fd75b52e2a4faf89bc9888c51e56d9eb713df85fee8a0686",
+     46,
+     36.91353119748935,
+     47.750140679997145
+    ],
+    "Sampled": [
+     "391c84c9683cbb7b52ab7af535953e106014f86de1527d5b9b95a0f9dbe45a68",
+     "eae84a70a8f85aa62f0ccbad264452b7936c9e5b76c854f51968c5fda000deb7",
+     0,
+     30.35599645751592,
+     24.56904265093005
+    ],
+    "Greedy": [
+     "391c84c9683cbb7b52ab7af535953e106014f86de1527d5b9b95a0f9dbe45a68",
+     "6005577978492712bbde18eecc21ba7a60752c2d5eaf22162553be993ddbf658",
+     0,
+     76.58364893363888,
+     30.52777404098743
+    ]
+   },
+   "slots": 224,
+   "idle_ticks": 0,
+   "swap_peak": 0,
+   "swap_max": 0,
+   "exit": 0
+  },
+  "0-clean-pr-3": {
+   "rows": {
+    "4K": [
+     "980d4524c059cc28cf5fc713f2a4aa1b570b8a39e180785079015aaa8b57b0b1",
+     "725daa7f539396a990ca6a7ba15ced31a3fc2984235a546f55cc8d9dfbef5914",
+     0,
+     214.71698971120057,
+     26.28151846006465
+    ],
+    "Prose": [
+     "11200d06cfbb775ad149cf21f41803234ed6362d57bb04eb35f369814a9d6bb8",
+     "6e93dc616f780032fba65382cf789e51bcb7d623fff0c93120928f685218a77f",
+     0,
+     17.468134692743323,
+     19.490889317874384
+    ],
+    "Code": [
+     "9d27d241c1b8f0c508e78ccc2638fe186b4381b4dc7243f095d5644e10af0b28",
+     "f4cdf16938906177c5b0da0434b072ae86e3fd5447e2d44d3b1e9c01601453a4",
+     0,
+     20.683939353721584,
+     23.806896117460354
+    ],
+    "Edit": [
+     "0d34bd04bdc2467e123b0e6908509b2e61e36af76a5bae38ebe55aa3de2b308d",
+     "337f31261a1848f7d5a34fb710a85dedce6fb1f7aee0ba3d4266ae4c3c6aee82",
+     0,
+     32.28938415452256,
+     34.704111440836236
+    ],
+    "Warm Edit": [
+     "fd1a950c469c1b67ca30d0ba5f17ea388b0ae02b1166ea95bed9b07da091c957",
+     "81b9a1c9eda89e31fd75b52e2a4faf89bc9888c51e56d9eb713df85fee8a0686",
+     46,
+     26.221068623394686,
+     34.465254517652696
+    ],
+    "Sampled": [
+     "391c84c9683cbb7b52ab7af535953e106014f86de1527d5b9b95a0f9dbe45a68",
+     "eae84a70a8f85aa62f0ccbad264452b7936c9e5b76c854f51968c5fda000deb7",
+     0,
+     28.534536909229864,
+     21.51005019755378
+    ],
+    "Greedy": [
+     "391c84c9683cbb7b52ab7af535953e106014f86de1527d5b9b95a0f9dbe45a68",
+     "6005577978492712bbde18eecc21ba7a60752c2d5eaf22162553be993ddbf658",
+     0,
+     18.593879117058705,
+     30.032123889473493
+    ]
+   },
+   "slots": 224,
+   "idle_ticks": 0,
+   "swap_peak": 0,
+   "swap_max": 0,
+   "exit": 0
+  },
+  "1-busy-final-1": {
+   "rows": {
+    "4K": [
+     "980d4524c059cc28cf5fc713f2a4aa1b570b8a39e180785079015aaa8b57b0b1",
+     "2cb8eff139522d992ff6ce652a3af799672321bbce312aff0445c1cd3601ebf4",
+     0,
+     292.9754494172439,
+     35.38158923471097
+    ],
+    "Prose": [
+     "bb39b15b05603ac6ac7f51a74f960ea96a7c296eb4273cc99063cda96097ab86",
+     "da8b540cfef12c5bf3f3468421208bdcc3237262fc8ee0cb35c7f7390b33cb84",
+     0,
+     167.94898314508393,
+     58.61504678840785
+    ],
+    "Code": [
+     "e183d05453afebb400efb18ff1b0d583e005c41e102a21ce2d01a4e62baf636b",
+     "63fd4962c7169a4b9d3a10873e1901e700aed479d5afa8da774aa5051d4fa213",
+     0,
+     159.06577604099803,
+     63.79027725830693
+    ],
+    "Edit": [
+     "ce75a4447f3f1d428b491eada73176c92ea1795c757d78cf3dbf75d992f1610e",
+     "65d1a90b5a2a7c24e6fb699f947f0954562e7c4441097182c9e3d92f7219889e",
+     0,
+     147.14569771047215,
+     83.1099294422065
+    ],
+    "Warm Edit": [
+     "fd698626a3f38ea0f661856820c6505a5a6bce50b4415b472ffa71a8484ff3bb",
+     "357a2eae4a014f8ce394998e2605561511d878a2a9df9e6aafd54d48f97d1718",
+     42,
+     107.80779637953391,
+     58.12627785399579
+    ],
+    "Sampled": [
+     "c1f6c1619d50da6a7dd8b5c96c5cee32980fbc2350d5614ccb2beb3073732578",
+     "e280c6a541b15f0d7eefdb5adff8e3361f349ef14fa0895858718efd5e487568",
+     0,
+     91.62910587814525,
+     48.9605372449544
+    ],
+    "Greedy": [
+     "c1f6c1619d50da6a7dd8b5c96c5cee32980fbc2350d5614ccb2beb3073732578",
+     "b3c244f8ea51173c64886007fade301281b4697cf408674b3a3e1dc0dab6b0cd",
+     0,
+     165.98389389512778,
+     52.66040985773624
+    ]
+   },
+   "slots": null,
+   "idle_ticks": 0,
+   "swap_peak": 0,
+   "swap_max": 0,
+   "exit": 0
+  },
+  "1-busy-final-2": {
+   "rows": {
+    "4K": [
+     "980d4524c059cc28cf5fc713f2a4aa1b570b8a39e180785079015aaa8b57b0b1",
+     "2cb8eff139522d992ff6ce652a3af799672321bbce312aff0445c1cd3601ebf4",
+     0,
+     275.6707625351838,
+     36.56889365751326
+    ],
+    "Prose": [
+     "bb39b15b05603ac6ac7f51a74f960ea96a7c296eb4273cc99063cda96097ab86",
+     "da8b540cfef12c5bf3f3468421208bdcc3237262fc8ee0cb35c7f7390b33cb84",
+     0,
+     170.28822486238982,
+     56.72632150421517
+    ],
+    "Code": [
+     "e183d05453afebb400efb18ff1b0d583e005c41e102a21ce2d01a4e62baf636b",
+     "63fd4962c7169a4b9d3a10873e1901e700aed479d5afa8da774aa5051d4fa213",
+     0,
+     159.87354448339426,
+     63.208476363608035
+    ],
+    "Edit": [
+     "ce75a4447f3f1d428b491eada73176c92ea1795c757d78cf3dbf75d992f1610e",
+     "65d1a90b5a2a7c24e6fb699f947f0954562e7c4441097182c9e3d92f7219889e",
+     0,
+     178.4924964878095,
+     59.47264836980149
+    ],
+    "Warm Edit": [
+     "fd698626a3f38ea0f661856820c6505a5a6bce50b4415b472ffa71a8484ff3bb",
+     "357a2eae4a014f8ce394998e2605561511d878a2a9df9e6aafd54d48f97d1718",
+     42,
+     82.52817130075415,
+     71.91399000498615
+    ],
+    "Sampled": [
+     "c1f6c1619d50da6a7dd8b5c96c5cee32980fbc2350d5614ccb2beb3073732578",
+     "e280c6a541b15f0d7eefdb5adff8e3361f349ef14fa0895858718efd5e487568",
+     0,
+     166.9717060838562,
+     49.97114728419744
+    ],
+    "Greedy": [
+     "c1f6c1619d50da6a7dd8b5c96c5cee32980fbc2350d5614ccb2beb3073732578",
+     "b3c244f8ea51173c64886007fade301281b4697cf408674b3a3e1dc0dab6b0cd",
+     0,
+     168.04227674815343,
+     55.378372133437935
+    ]
+   },
+   "slots": null,
+   "idle_ticks": 0,
+   "swap_peak": 0,
+   "swap_max": 0,
+   "exit": 0
+  },
+  "1-busy-final-3": {
+   "rows": {
+    "4K": [
+     "980d4524c059cc28cf5fc713f2a4aa1b570b8a39e180785079015aaa8b57b0b1",
+     "2cb8eff139522d992ff6ce652a3af799672321bbce312aff0445c1cd3601ebf4",
+     0,
+     290.3945136870524,
+     35.68250073027583
+    ],
+    "Prose": [
+     "bb39b15b05603ac6ac7f51a74f960ea96a7c296eb4273cc99063cda96097ab86",
+     "da8b540cfef12c5bf3f3468421208bdcc3237262fc8ee0cb35c7f7390b33cb84",
+     0,
+     118.98823016022548,
+     58.414938216056285
+    ],
+    "Code": [
+     "e183d05453afebb400efb18ff1b0d583e005c41e102a21ce2d01a4e62baf636b",
+     "63fd4962c7169a4b9d3a10873e1901e700aed479d5afa8da774aa5051d4fa213",
+     0,
+     121.65685712405246,
+     48.84228006453695
+    ],
+    "Edit": [
+     "ce75a4447f3f1d428b491eada73176c92ea1795c757d78cf3dbf75d992f1610e",
+     "65d1a90b5a2a7c24e6fb699f947f0954562e7c4441097182c9e3d92f7219889e",
+     0,
+     158.5327405326116,
+     88.05528645085455
+    ],
+    "Warm Edit": [
+     "fd698626a3f38ea0f661856820c6505a5a6bce50b4415b472ffa71a8484ff3bb",
+     "357a2eae4a014f8ce394998e2605561511d878a2a9df9e6aafd54d48f97d1718",
+     42,
+     86.1142482611488,
+     75.63252532695739
+    ],
+    "Sampled": [
+     "c1f6c1619d50da6a7dd8b5c96c5cee32980fbc2350d5614ccb2beb3073732578",
+     "e280c6a541b15f0d7eefdb5adff8e3361f349ef14fa0895858718efd5e487568",
+     0,
+     161.05389249772315,
+     48.605065972058554
+    ],
+    "Greedy": [
+     "c1f6c1619d50da6a7dd8b5c96c5cee32980fbc2350d5614ccb2beb3073732578",
+     "b3c244f8ea51173c64886007fade301281b4697cf408674b3a3e1dc0dab6b0cd",
+     0,
+     165.22894470739647,
+     54.74077619760018
+    ]
+   },
+   "slots": null,
+   "idle_ticks": 0,
+   "swap_peak": 0,
+   "swap_max": 0,
+   "exit": 0
+  },
+  "1-busy-llama-1": {
+   "rows": {
+    "4K": [
+     "980d4524c059cc28cf5fc713f2a4aa1b570b8a39e180785079015aaa8b57b0b1",
+     "f396d2b4b9d464a67ef12c3a6df5c9224134da776a4c1c1dab013608f8b65adc",
+     0,
+     94.4005711234553,
+     19.637594735029932
+    ],
+    "Prose": [
+     "bb39b15b05603ac6ac7f51a74f960ea96a7c296eb4273cc99063cda96097ab86",
+     "45aa6a80f7bc4a7f4248c7aac0d40821aaaf2de6d85db763e849c5860bc33099",
+     0,
+     62.749597730257406,
+     46.047478343143865
+    ],
+    "Code": [
+     "e183d05453afebb400efb18ff1b0d583e005c41e102a21ce2d01a4e62baf636b",
+     "334c38ad539708200046f961660ed9be0f5db43d3c93b00fc2c4fa4eb84bae0a",
+     0,
+     108.18430671890111,
+     42.5173873736786
+    ],
+    "Edit": [
+     "ce75a4447f3f1d428b491eada73176c92ea1795c757d78cf3dbf75d992f1610e",
+     "e8cced81bcebdabd3d2b470b9dd1875dafbdf64776ab84a4d8d3d2b248af7b18",
+     0,
+     86.93168411509755,
+     42.81663124153808
+    ],
+    "Warm Edit": [
+     "fd698626a3f38ea0f661856820c6505a5a6bce50b4415b472ffa71a8484ff3bb",
+     "25fc38636c8ac46c79cd4c448cb4b02667ac086df4a790be6d2beed1a7975c9f",
+     42,
+     77.87353338178798,
+     41.378631464921156
+    ],
+    "Sampled": [
+     "c1f6c1619d50da6a7dd8b5c96c5cee32980fbc2350d5614ccb2beb3073732578",
+     "f69a5e459553dcace30fdee1a6a74d78daef9e8f0e722b59c49582a0a12ccaef",
+     0,
+     55.885769487168226,
+     43.398455380449136
+    ],
+    "Greedy": [
+     "c1f6c1619d50da6a7dd8b5c96c5cee32980fbc2350d5614ccb2beb3073732578",
+     "f654fc4ca7ac1935b3523c1b20fcb9336d7e87a6a3e8f861d959de1270addcad",
+     0,
+     77.74970149668175,
+     39.4544979581259
+    ]
+   },
+   "slots": null,
+   "idle_ticks": 0,
+   "swap_peak": 0,
+   "swap_max": 0,
+   "exit": 0
+  },
+  "1-busy-llama-2": {
+   "rows": {
+    "4K": [
+     "980d4524c059cc28cf5fc713f2a4aa1b570b8a39e180785079015aaa8b57b0b1",
+     "f396d2b4b9d464a67ef12c3a6df5c9224134da776a4c1c1dab013608f8b65adc",
+     0,
+     95.95978160622009,
+     18.036563721977192
+    ],
+    "Prose": [
+     "bb39b15b05603ac6ac7f51a74f960ea96a7c296eb4273cc99063cda96097ab86",
+     "45aa6a80f7bc4a7f4248c7aac0d40821aaaf2de6d85db763e849c5860bc33099",
+     0,
+     103.29358989493566,
+     45.84150035852878
+    ],
+    "Code": [
+     "e183d05453afebb400efb18ff1b0d583e005c41e102a21ce2d01a4e62baf636b",
+     "334c38ad539708200046f961660ed9be0f5db43d3c93b00fc2c4fa4eb84bae0a",
+     0,
+     41.45884895159365,
+     42.23162579756648
+    ],
+    "Edit": [
+     "ce75a4447f3f1d428b491eada73176c92ea1795c757d78cf3dbf75d992f1610e",
+     "e8cced81bcebdabd3d2b470b9dd1875dafbdf64776ab84a4d8d3d2b248af7b18",
+     0,
+     89.96272972625626,
+     44.59042986113132
+    ],
+    "Warm Edit": [
+     "fd698626a3f38ea0f661856820c6505a5a6bce50b4415b472ffa71a8484ff3bb",
+     "25fc38636c8ac46c79cd4c448cb4b02667ac086df4a790be6d2beed1a7975c9f",
+     42,
+     28.024287716020552,
+     45.13192775090977
+    ],
+    "Sampled": [
+     "c1f6c1619d50da6a7dd8b5c96c5cee32980fbc2350d5614ccb2beb3073732578",
+     "f69a5e459553dcace30fdee1a6a74d78daef9e8f0e722b59c49582a0a12ccaef",
+     0,
+     87.00461745934088,
+     46.89135027345061
+    ],
+    "Greedy": [
+     "c1f6c1619d50da6a7dd8b5c96c5cee32980fbc2350d5614ccb2beb3073732578",
+     "f654fc4ca7ac1935b3523c1b20fcb9336d7e87a6a3e8f861d959de1270addcad",
+     0,
+     96.26028781826058,
+     44.478445745191884
+    ]
+   },
+   "slots": null,
+   "idle_ticks": 0,
+   "swap_peak": 0,
+   "swap_max": 0,
+   "exit": 0
+  },
+  "1-busy-llama-3": {
+   "rows": {
+    "4K": [
+     "980d4524c059cc28cf5fc713f2a4aa1b570b8a39e180785079015aaa8b57b0b1",
+     "f396d2b4b9d464a67ef12c3a6df5c9224134da776a4c1c1dab013608f8b65adc",
+     0,
+     94.27778281211522,
+     18.492583241281363
+    ],
+    "Prose": [
+     "bb39b15b05603ac6ac7f51a74f960ea96a7c296eb4273cc99063cda96097ab86",
+     "45aa6a80f7bc4a7f4248c7aac0d40821aaaf2de6d85db763e849c5860bc33099",
+     0,
+     93.36694543368947,
+     45.021754985922406
+    ],
+    "Code": [
+     "e183d05453afebb400efb18ff1b0d583e005c41e102a21ce2d01a4e62baf636b",
+     "334c38ad539708200046f961660ed9be0f5db43d3c93b00fc2c4fa4eb84bae0a",
+     0,
+     98.8219228949433,
+     36.419816980835506
+    ],
+    "Edit": [
+     "ce75a4447f3f1d428b491eada73176c92ea1795c757d78cf3dbf75d992f1610e",
+     "e8cced81bcebdabd3d2b470b9dd1875dafbdf64776ab84a4d8d3d2b248af7b18",
+     0,
+     108.95054682798266,
+     42.338134626354815
+    ],
+    "Warm Edit": [
+     "fd698626a3f38ea0f661856820c6505a5a6bce50b4415b472ffa71a8484ff3bb",
+     "25fc38636c8ac46c79cd4c448cb4b02667ac086df4a790be6d2beed1a7975c9f",
+     42,
+     58.41121495327103,
+     43.88002922871841
+    ],
+    "Sampled": [
+     "c1f6c1619d50da6a7dd8b5c96c5cee32980fbc2350d5614ccb2beb3073732578",
+     "f69a5e459553dcace30fdee1a6a74d78daef9e8f0e722b59c49582a0a12ccaef",
+     0,
+     69.88399257232993,
+     45.821445883666584
+    ],
+    "Greedy": [
+     "c1f6c1619d50da6a7dd8b5c96c5cee32980fbc2350d5614ccb2beb3073732578",
+     "f654fc4ca7ac1935b3523c1b20fcb9336d7e87a6a3e8f861d959de1270addcad",
+     0,
+     88.65978075702787,
+     43.08190732220097
+    ]
+   },
+   "slots": null,
+   "idle_ticks": 0,
+   "swap_peak": 0,
+   "swap_max": 0,
+   "exit": 0
+  },
+  "1-busy-new-1": {
+   "rows": {
+    "4K": [
+     "980d4524c059cc28cf5fc713f2a4aa1b570b8a39e180785079015aaa8b57b0b1",
+     "2cb8eff139522d992ff6ce652a3af799672321bbce312aff0445c1cd3601ebf4",
+     0,
+     96.06798367271978,
+     12.054358575495701
+    ],
+    "Prose": [
+     "bb39b15b05603ac6ac7f51a74f960ea96a7c296eb4273cc99063cda96097ab86",
+     "da8b540cfef12c5bf3f3468421208bdcc3237262fc8ee0cb35c7f7390b33cb84",
+     0,
+     11.486611730469216,
+     52.29147795559685
+    ],
+    "Code": [
+     "e183d05453afebb400efb18ff1b0d583e005c41e102a21ce2d01a4e62baf636b",
+     "63fd4962c7169a4b9d3a10873e1901e700aed479d5afa8da774aa5051d4fa213",
+     0,
+     9.41383185851194,
+     68.23678649965203
+    ],
+    "Edit": [
+     "ce75a4447f3f1d428b491eada73176c92ea1795c757d78cf3dbf75d992f1610e",
+     "65d1a90b5a2a7c24e6fb699f947f0954562e7c4441097182c9e3d92f7219889e",
+     0,
+     13.391057215671099,
+     17.918254310012376
+    ],
+    "Warm Edit": [
+     "fd698626a3f38ea0f661856820c6505a5a6bce50b4415b472ffa71a8484ff3bb",
+     "357a2eae4a014f8ce394998e2605561511d878a2a9df9e6aafd54d48f97d1718",
+     42,
+     2.835649302482778,
+     15.512692990860367
+    ],
+    "Sampled": [
+     "c1f6c1619d50da6a7dd8b5c96c5cee32980fbc2350d5614ccb2beb3073732578",
+     "e280c6a541b15f0d7eefdb5adff8e3361f349ef14fa0895858718efd5e487568",
+     0,
+     15.704828026468155,
+     50.55575933066639
+    ],
+    "Greedy": [
+     "c1f6c1619d50da6a7dd8b5c96c5cee32980fbc2350d5614ccb2beb3073732578",
+     "b3c244f8ea51173c64886007fade301281b4697cf408674b3a3e1dc0dab6b0cd",
+     0,
+     8.31629572837426,
+     26.311604558163392
+    ]
+   },
+   "slots": null,
+   "idle_ticks": 0,
+   "swap_peak": 0,
+   "swap_max": 0,
+   "exit": 0
+  },
+  "1-busy-old-1": {
+   "rows": {
+    "4K": [
+     "980d4524c059cc28cf5fc713f2a4aa1b570b8a39e180785079015aaa8b57b0b1",
+     "2cb8eff139522d992ff6ce652a3af799672321bbce312aff0445c1cd3601ebf4",
+     0,
+     272.0895366547516,
+     34.37079361232291
+    ],
+    "Prose": [
+     "bb39b15b05603ac6ac7f51a74f960ea96a7c296eb4273cc99063cda96097ab86",
+     "da8b540cfef12c5bf3f3468421208bdcc3237262fc8ee0cb35c7f7390b33cb84",
+     0,
+     170.33114040506618,
+     52.46710246271911
+    ],
+    "Code": [
+     "e183d05453afebb400efb18ff1b0d583e005c41e102a21ce2d01a4e62baf636b",
+     "63fd4962c7169a4b9d3a10873e1901e700aed479d5afa8da774aa5051d4fa213",
+     0,
+     110.78110464438534,
+     68.47191974880454
+    ],
+    "Edit": [
+     "ce75a4447f3f1d428b491eada73176c92ea1795c757d78cf3dbf75d992f1610e",
+     "65d1a90b5a2a7c24e6fb699f947f0954562e7c4441097182c9e3d92f7219889e",
+     0,
+     180.41238973323604,
+     87.28934414840306
+    ],
+    "Warm Edit": [
+     "fd698626a3f38ea0f661856820c6505a5a6bce50b4415b472ffa71a8484ff3bb",
+     "357a2eae4a014f8ce394998e2605561511d878a2a9df9e6aafd54d48f97d1718",
+     42,
+     107.41141252702785,
+     77.64284205790435
+    ],
+    "Sampled": [
+     "c1f6c1619d50da6a7dd8b5c96c5cee32980fbc2350d5614ccb2beb3073732578",
+     "e280c6a541b15f0d7eefdb5adff8e3361f349ef14fa0895858718efd5e487568",
+     0,
+     165.11507831013068,
+     49.008096721080975
+    ],
+    "Greedy": [
+     "c1f6c1619d50da6a7dd8b5c96c5cee32980fbc2350d5614ccb2beb3073732578",
+     "b3c244f8ea51173c64886007fade301281b4697cf408674b3a3e1dc0dab6b0cd",
+     0,
+     166.720005159746,
+     52.43108472151211
+    ]
+   },
+   "slots": null,
+   "idle_ticks": 0,
+   "swap_peak": 0,
+   "swap_max": 0,
+   "exit": 0
+  },
+  "1-busy-old-2": {
+   "rows": {
+    "4K": [
+     "980d4524c059cc28cf5fc713f2a4aa1b570b8a39e180785079015aaa8b57b0b1",
+     "2cb8eff139522d992ff6ce652a3af799672321bbce312aff0445c1cd3601ebf4",
+     0,
+     311.7160680021759,
+     34.22170088312735
+    ],
+    "Prose": [
+     "bb39b15b05603ac6ac7f51a74f960ea96a7c296eb4273cc99063cda96097ab86",
+     "da8b540cfef12c5bf3f3468421208bdcc3237262fc8ee0cb35c7f7390b33cb84",
+     0,
+     169.77940840389397,
+     29.564637076576698
+    ],
+    "Code": [
+     "e183d05453afebb400efb18ff1b0d583e005c41e102a21ce2d01a4e62baf636b",
+     "63fd4962c7169a4b9d3a10873e1901e700aed479d5afa8da774aa5051d4fa213",
+     0,
+     152.0544617428256,
+     67.78333492780683
+    ],
+    "Edit": [
+     "ce75a4447f3f1d428b491eada73176c92ea1795c757d78cf3dbf75d992f1610e",
+     "65d1a90b5a2a7c24e6fb699f947f0954562e7c4441097182c9e3d92f7219889e",
+     0,
+     182.09202694322073,
+     97.77556883755857
+    ],
+    "Warm Edit": [
+     "fd698626a3f38ea0f661856820c6505a5a6bce50b4415b472ffa71a8484ff3bb",
+     "357a2eae4a014f8ce394998e2605561511d878a2a9df9e6aafd54d48f97d1718",
+     42,
+     104.20421998608457,
+     63.212975362924595
+    ],
+    "Sampled": [
+     "c1f6c1619d50da6a7dd8b5c96c5cee32980fbc2350d5614ccb2beb3073732578",
+     "e280c6a541b15f0d7eefdb5adff8e3361f349ef14fa0895858718efd5e487568",
+     0,
+     165.44241446470593,
+     49.92008088850227
+    ],
+    "Greedy": [
+     "c1f6c1619d50da6a7dd8b5c96c5cee32980fbc2350d5614ccb2beb3073732578",
+     "b3c244f8ea51173c64886007fade301281b4697cf408674b3a3e1dc0dab6b0cd",
+     0,
+     162.09878466667766,
+     51.659599698899214
+    ]
+   },
+   "slots": null,
+   "idle_ticks": 0,
+   "swap_peak": 0,
+   "swap_max": 0,
+   "exit": 0
+  },
+  "1-busy-old-3": {
+   "rows": {
+    "4K": [
+     "980d4524c059cc28cf5fc713f2a4aa1b570b8a39e180785079015aaa8b57b0b1",
+     "2cb8eff139522d992ff6ce652a3af799672321bbce312aff0445c1cd3601ebf4",
+     0,
+     296.7620702905545,
+     33.14405845635819
+    ],
+    "Prose": [
+     "bb39b15b05603ac6ac7f51a74f960ea96a7c296eb4273cc99063cda96097ab86",
+     "da8b540cfef12c5bf3f3468421208bdcc3237262fc8ee0cb35c7f7390b33cb84",
+     0,
+     121.05460035453608,
+     53.20422530000907
+    ],
+    "Code": [
+     "e183d05453afebb400efb18ff1b0d583e005c41e102a21ce2d01a4e62baf636b",
+     "63fd4962c7169a4b9d3a10873e1901e700aed479d5afa8da774aa5051d4fa213",
+     0,
+     129.8718599616134,
+     45.04839063631979
+    ],
+    "Edit": [
+     "ce75a4447f3f1d428b491eada73176c92ea1795c757d78cf3dbf75d992f1610e",
+     "65d1a90b5a2a7c24e6fb699f947f0954562e7c4441097182c9e3d92f7219889e",
+     0,
+     109.75326921540378,
+     61.14342815514554
+    ],
+    "Warm Edit": [
+     "fd698626a3f38ea0f661856820c6505a5a6bce50b4415b472ffa71a8484ff3bb",
+     "357a2eae4a014f8ce394998e2605561511d878a2a9df9e6aafd54d48f97d1718",
+     42,
+     108.03221499044574,
+     67.43976077194822
+    ],
+    "Sampled": [
+     "c1f6c1619d50da6a7dd8b5c96c5cee32980fbc2350d5614ccb2beb3073732578",
+     "e280c6a541b15f0d7eefdb5adff8e3361f349ef14fa0895858718efd5e487568",
+     0,
+     164.47535562949508,
+     47.84951180204769
+    ],
+    "Greedy": [
+     "c1f6c1619d50da6a7dd8b5c96c5cee32980fbc2350d5614ccb2beb3073732578",
+     "b3c244f8ea51173c64886007fade301281b4697cf408674b3a3e1dc0dab6b0cd",
+     0,
+     165.16481708615873,
+     48.55170165235445
+    ]
+   },
+   "slots": null,
+   "idle_ticks": 0,
+   "swap_peak": 0,
+   "swap_max": 0,
+   "exit": 0
+  },
+  "1-busy-plain-1": {
+   "rows": {
+    "4K": [
+     "980d4524c059cc28cf5fc713f2a4aa1b570b8a39e180785079015aaa8b57b0b1",
+     "2cb8eff139522d992ff6ce652a3af799672321bbce312aff0445c1cd3601ebf4",
+     0,
+     304.75099850822056,
+     49.84908438946511
+    ],
+    "Prose": [
+     "bb39b15b05603ac6ac7f51a74f960ea96a7c296eb4273cc99063cda96097ab86",
+     "da8b540cfef12c5bf3f3468421208bdcc3237262fc8ee0cb35c7f7390b33cb84",
+     0,
+     169.53217004314,
+     59.083781340464824
+    ],
+    "Code": [
+     "e183d05453afebb400efb18ff1b0d583e005c41e102a21ce2d01a4e62baf636b",
+     "63fd4962c7169a4b9d3a10873e1901e700aed479d5afa8da774aa5051d4fa213",
+     0,
+     133.47061878507714,
+     57.90344138645071
+    ],
+    "Edit": [
+     "ce75a4447f3f1d428b491eada73176c92ea1795c757d78cf3dbf75d992f1610e",
+     "65d1a90b5a2a7c24e6fb699f947f0954562e7c4441097182c9e3d92f7219889e",
+     0,
+     165.5074283378942,
+     58.39187225477265
+    ],
+    "Warm Edit": [
+     "fd698626a3f38ea0f661856820c6505a5a6bce50b4415b472ffa71a8484ff3bb",
+     "357a2eae4a014f8ce394998e2605561511d878a2a9df9e6aafd54d48f97d1718",
+     42,
+     111.9543199505565,
+     58.31960684186966
+    ],
+    "Sampled": [
+     "c1f6c1619d50da6a7dd8b5c96c5cee32980fbc2350d5614ccb2beb3073732578",
+     "e280c6a541b15f0d7eefdb5adff8e3361f349ef14fa0895858718efd5e487568",
+     0,
+     74.98288328231872,
+     57.89189399780733
+    ],
+    "Greedy": [
+     "c1f6c1619d50da6a7dd8b5c96c5cee32980fbc2350d5614ccb2beb3073732578",
+     "b3c244f8ea51173c64886007fade301281b4697cf408674b3a3e1dc0dab6b0cd",
+     0,
+     170.62651814944525,
+     51.85458809363043
+    ]
+   },
+   "slots": null,
+   "idle_ticks": 0,
+   "swap_peak": 0,
+   "swap_max": 0,
+   "exit": 0
+  },
+  "1-busy-plain-2": {
+   "rows": {
+    "4K": [
+     "980d4524c059cc28cf5fc713f2a4aa1b570b8a39e180785079015aaa8b57b0b1",
+     "2cb8eff139522d992ff6ce652a3af799672321bbce312aff0445c1cd3601ebf4",
+     0,
+     309.8714820087332,
+     49.566074267507055
+    ],
+    "Prose": [
+     "bb39b15b05603ac6ac7f51a74f960ea96a7c296eb4273cc99063cda96097ab86",
+     "da8b540cfef12c5bf3f3468421208bdcc3237262fc8ee0cb35c7f7390b33cb84",
+     0,
+     171.0154615933904,
+     58.612391917375575
+    ],
+    "Code": [
+     "e183d05453afebb400efb18ff1b0d583e005c41e102a21ce2d01a4e62baf636b",
+     "63fd4962c7169a4b9d3a10873e1901e700aed479d5afa8da774aa5051d4fa213",
+     0,
+     161.25983375293714,
+     44.64370037815209
+    ],
+    "Edit": [
+     "ce75a4447f3f1d428b491eada73176c92ea1795c757d78cf3dbf75d992f1610e",
+     "65d1a90b5a2a7c24e6fb699f947f0954562e7c4441097182c9e3d92f7219889e",
+     0,
+     158.32688710438737,
+     57.216656241861436
+    ],
+    "Warm Edit": [
+     "fd698626a3f38ea0f661856820c6505a5a6bce50b4415b472ffa71a8484ff3bb",
+     "357a2eae4a014f8ce394998e2605561511d878a2a9df9e6aafd54d48f97d1718",
+     42,
+     111.11586645865529,
+     29.0347947133568
+    ],
+    "Sampled": [
+     "c1f6c1619d50da6a7dd8b5c96c5cee32980fbc2350d5614ccb2beb3073732578",
+     "e280c6a541b15f0d7eefdb5adff8e3361f349ef14fa0895858718efd5e487568",
+     0,
+     165.80461295435703,
+     57.180208991197965
+    ],
+    "Greedy": [
+     "c1f6c1619d50da6a7dd8b5c96c5cee32980fbc2350d5614ccb2beb3073732578",
+     "b3c244f8ea51173c64886007fade301281b4697cf408674b3a3e1dc0dab6b0cd",
+     0,
+     165.4751255959158,
+     55.84550632932143
+    ]
+   },
+   "slots": null,
+   "idle_ticks": 0,
+   "swap_peak": 0,
+   "swap_max": 0,
+   "exit": 0
+  },
+  "1-busy-plain-3": {
+   "rows": {
+    "4K": [
+     "980d4524c059cc28cf5fc713f2a4aa1b570b8a39e180785079015aaa8b57b0b1",
+     "2cb8eff139522d992ff6ce652a3af799672321bbce312aff0445c1cd3601ebf4",
+     0,
+     300.4826672451005,
+     48.717824948128374
+    ],
+    "Prose": [
+     "bb39b15b05603ac6ac7f51a74f960ea96a7c296eb4273cc99063cda96097ab86",
+     "da8b540cfef12c5bf3f3468421208bdcc3237262fc8ee0cb35c7f7390b33cb84",
+     0,
+     170.9810268460974,
+     57.147175836573936
+    ],
+    "Code": [
+     "e183d05453afebb400efb18ff1b0d583e005c41e102a21ce2d01a4e62baf636b",
+     "63fd4962c7169a4b9d3a10873e1901e700aed479d5afa8da774aa5051d4fa213",
+     0,
+     161.7277740766894,
+     58.70385028225793
+    ],
+    "Edit": [
+     "ce75a4447f3f1d428b491eada73176c92ea1795c757d78cf3dbf75d992f1610e",
+     "65d1a90b5a2a7c24e6fb699f947f0954562e7c4441097182c9e3d92f7219889e",
+     0,
+     182.58852438340844,
+     47.11570393989727
+    ],
+    "Warm Edit": [
+     "fd698626a3f38ea0f661856820c6505a5a6bce50b4415b472ffa71a8484ff3bb",
+     "357a2eae4a014f8ce394998e2605561511d878a2a9df9e6aafd54d48f97d1718",
+     42,
+     102.62884645433157,
+     58.50610732273299
+    ],
+    "Sampled": [
+     "c1f6c1619d50da6a7dd8b5c96c5cee32980fbc2350d5614ccb2beb3073732578",
+     "e280c6a541b15f0d7eefdb5adff8e3361f349ef14fa0895858718efd5e487568",
+     0,
+     169.95852247238324,
+     57.5720797866146
+    ],
+    "Greedy": [
+     "c1f6c1619d50da6a7dd8b5c96c5cee32980fbc2350d5614ccb2beb3073732578",
+     "b3c244f8ea51173c64886007fade301281b4697cf408674b3a3e1dc0dab6b0cd",
+     0,
+     168.06958551435133,
+     50.30899135284707
+    ]
+   },
+   "slots": null,
+   "idle_ticks": 0,
+   "swap_peak": 0,
+   "swap_max": 0,
+   "exit": 0
+  },
+  "1-busy-pr-1": {
+   "rows": {
+    "4K": [
+     "980d4524c059cc28cf5fc713f2a4aa1b570b8a39e180785079015aaa8b57b0b1",
+     "2cb8eff139522d992ff6ce652a3af799672321bbce312aff0445c1cd3601ebf4",
+     0,
+     327.4028776656767,
+     21.953196742253724
+    ],
+    "Prose": [
+     "bb39b15b05603ac6ac7f51a74f960ea96a7c296eb4273cc99063cda96097ab86",
+     "da8b540cfef12c5bf3f3468421208bdcc3237262fc8ee0cb35c7f7390b33cb84",
+     0,
+     106.30153769046683,
+     56.3040959967101
+    ],
+    "Code": [
+     "e183d05453afebb400efb18ff1b0d583e005c41e102a21ce2d01a4e62baf636b",
+     "63fd4962c7169a4b9d3a10873e1901e700aed479d5afa8da774aa5051d4fa213",
+     0,
+     156.50379402188517,
+     67.08229018217547
+    ],
+    "Edit": [
+     "ce75a4447f3f1d428b491eada73176c92ea1795c757d78cf3dbf75d992f1610e",
+     "65d1a90b5a2a7c24e6fb699f947f0954562e7c4441097182c9e3d92f7219889e",
+     0,
+     166.4424112764163,
+     75.56015553189074
+    ],
+    "Warm Edit": [
+     "fd698626a3f38ea0f661856820c6505a5a6bce50b4415b472ffa71a8484ff3bb",
+     "357a2eae4a014f8ce394998e2605561511d878a2a9df9e6aafd54d48f97d1718",
+     42,
+     110.8660499200628,
+     80.85638834840208
+    ],
+    "Sampled": [
+     "c1f6c1619d50da6a7dd8b5c96c5cee32980fbc2350d5614ccb2beb3073732578",
+     "e280c6a541b15f0d7eefdb5adff8e3361f349ef14fa0895858718efd5e487568",
+     0,
+     148.93253720949127,
+     50.95057484396952
+    ],
+    "Greedy": [
+     "c1f6c1619d50da6a7dd8b5c96c5cee32980fbc2350d5614ccb2beb3073732578",
+     "b3c244f8ea51173c64886007fade301281b4697cf408674b3a3e1dc0dab6b0cd",
+     0,
+     162.09644238138384,
+     44.45500361917909
+    ]
+   },
+   "slots": null,
+   "idle_ticks": 0,
+   "swap_peak": 0,
+   "swap_max": 0,
+   "exit": 0
+  },
+  "1-busy-pr-2": {
+   "rows": {
+    "4K": [
+     "980d4524c059cc28cf5fc713f2a4aa1b570b8a39e180785079015aaa8b57b0b1",
+     "2cb8eff139522d992ff6ce652a3af799672321bbce312aff0445c1cd3601ebf4",
+     0,
+     326.0445380349347,
+     34.908613384647886
+    ],
+    "Prose": [
+     "bb39b15b05603ac6ac7f51a74f960ea96a7c296eb4273cc99063cda96097ab86",
+     "da8b540cfef12c5bf3f3468421208bdcc3237262fc8ee0cb35c7f7390b33cb84",
+     0,
+     175.48347012144487,
+     55.05242781765802
+    ],
+    "Code": [
+     "e183d05453afebb400efb18ff1b0d583e005c41e102a21ce2d01a4e62baf636b",
+     "63fd4962c7169a4b9d3a10873e1901e700aed479d5afa8da774aa5051d4fa213",
+     0,
+     102.91076743945979,
+     68.13892298760912
+    ],
+    "Edit": [
+     "ce75a4447f3f1d428b491eada73176c92ea1795c757d78cf3dbf75d992f1610e",
+     "65d1a90b5a2a7c24e6fb699f947f0954562e7c4441097182c9e3d92f7219889e",
+     0,
+     181.4247218613226,
+     65.82115124093765
+    ],
+    "Warm Edit": [
+     "fd698626a3f38ea0f661856820c6505a5a6bce50b4415b472ffa71a8484ff3bb",
+     "357a2eae4a014f8ce394998e2605561511d878a2a9df9e6aafd54d48f97d1718",
+     42,
+     110.4317289793342,
+     68.10704317855786
+    ],
+    "Sampled": [
+     "c1f6c1619d50da6a7dd8b5c96c5cee32980fbc2350d5614ccb2beb3073732578",
+     "e280c6a541b15f0d7eefdb5adff8e3361f349ef14fa0895858718efd5e487568",
+     0,
+     169.0821174356465,
+     42.11045648534929
+    ],
+    "Greedy": [
+     "c1f6c1619d50da6a7dd8b5c96c5cee32980fbc2350d5614ccb2beb3073732578",
+     "b3c244f8ea51173c64886007fade301281b4697cf408674b3a3e1dc0dab6b0cd",
+     0,
+     83.31270005052974,
+     34.15154619202582
+    ]
+   },
+   "slots": null,
+   "idle_ticks": 0,
+   "swap_peak": 0,
+   "swap_max": 0,
+   "exit": 0
+  },
+  "1-busy-pr-3": {
+   "rows": {
+    "4K": [
+     "980d4524c059cc28cf5fc713f2a4aa1b570b8a39e180785079015aaa8b57b0b1",
+     "2cb8eff139522d992ff6ce652a3af799672321bbce312aff0445c1cd3601ebf4",
+     0,
+     312.93093950978334,
+     32.9619906880069
+    ],
+    "Prose": [
+     "bb39b15b05603ac6ac7f51a74f960ea96a7c296eb4273cc99063cda96097ab86",
+     "da8b540cfef12c5bf3f3468421208bdcc3237262fc8ee0cb35c7f7390b33cb84",
+     0,
+     158.67761161360534,
+     55.81614534296796
+    ],
+    "Code": [
+     "e183d05453afebb400efb18ff1b0d583e005c41e102a21ce2d01a4e62baf636b",
+     "63fd4962c7169a4b9d3a10873e1901e700aed479d5afa8da774aa5051d4fa213",
+     0,
+     152.00102509491325,
+     36.713637440446306
+    ],
+    "Edit": [
+     "ce75a4447f3f1d428b491eada73176c92ea1795c757d78cf3dbf75d992f1610e",
+     "65d1a90b5a2a7c24e6fb699f947f0954562e7c4441097182c9e3d92f7219889e",
+     0,
+     155.69309021832584,
+     85.88804635767221
+    ],
+    "Warm Edit": [
+     "fd698626a3f38ea0f661856820c6505a5a6bce50b4415b472ffa71a8484ff3bb",
+     "357a2eae4a014f8ce394998e2605561511d878a2a9df9e6aafd54d48f97d1718",
+     42,
+     108.30625195673295,
+     69.37771912826298
+    ],
+    "Sampled": [
+     "c1f6c1619d50da6a7dd8b5c96c5cee32980fbc2350d5614ccb2beb3073732578",
+     "e280c6a541b15f0d7eefdb5adff8e3361f349ef14fa0895858718efd5e487568",
+     0,
+     165.79056812010563,
+     39.088656937603915
+    ],
+    "Greedy": [
+     "c1f6c1619d50da6a7dd8b5c96c5cee32980fbc2350d5614ccb2beb3073732578",
+     "b3c244f8ea51173c64886007fade301281b4697cf408674b3a3e1dc0dab6b0cd",
+     0,
+     159.8195883426405,
+     39.14603904265925
+    ]
+   },
+   "slots": null,
+   "idle_ticks": 0,
+   "swap_peak": 0,
+   "swap_max": 0,
+   "exit": 0
+  },
+  "1-clean-final-1": {
+   "rows": {
+    "4K": [
+     "980d4524c059cc28cf5fc713f2a4aa1b570b8a39e180785079015aaa8b57b0b1",
+     "2cb8eff139522d992ff6ce652a3af799672321bbce312aff0445c1cd3601ebf4",
+     0,
+     299.2187809129239,
+     37.01639508423939
+    ],
+    "Prose": [
+     "bb39b15b05603ac6ac7f51a74f960ea96a7c296eb4273cc99063cda96097ab86",
+     "da8b540cfef12c5bf3f3468421208bdcc3237262fc8ee0cb35c7f7390b33cb84",
+     0,
+     171.38171217087793,
+     47.43151064889514
+    ],
+    "Code": [
+     "e183d05453afebb400efb18ff1b0d583e005c41e102a21ce2d01a4e62baf636b",
+     "63fd4962c7169a4b9d3a10873e1901e700aed479d5afa8da774aa5051d4fa213",
+     0,
+     154.4643807876136,
+     65.13166595250813
+    ],
+    "Edit": [
+     "ce75a4447f3f1d428b491eada73176c92ea1795c757d78cf3dbf75d992f1610e",
+     "65d1a90b5a2a7c24e6fb699f947f0954562e7c4441097182c9e3d92f7219889e",
+     0,
+     180.42621078542095,
+     91.85319158735066
+    ],
+    "Warm Edit": [
+     "fd698626a3f38ea0f661856820c6505a5a6bce50b4415b472ffa71a8484ff3bb",
+     "357a2eae4a014f8ce394998e2605561511d878a2a9df9e6aafd54d48f97d1718",
+     42,
+     107.96702924454335,
+     78.2500853851075
+    ],
+    "Sampled": [
+     "c1f6c1619d50da6a7dd8b5c96c5cee32980fbc2350d5614ccb2beb3073732578",
+     "e280c6a541b15f0d7eefdb5adff8e3361f349ef14fa0895858718efd5e487568",
+     0,
+     167.51398430671563,
+     49.77828250006409
+    ],
+    "Greedy": [
+     "c1f6c1619d50da6a7dd8b5c96c5cee32980fbc2350d5614ccb2beb3073732578",
+     "b3c244f8ea51173c64886007fade301281b4697cf408674b3a3e1dc0dab6b0cd",
+     0,
+     168.10379602506325,
+     54.70542810581553
+    ]
+   },
+   "slots": null,
+   "idle_ticks": 0,
+   "swap_peak": 0,
+   "swap_max": 0,
+   "exit": 0
+  },
+  "1-clean-final-2": {
+   "rows": {
+    "4K": [
+     "980d4524c059cc28cf5fc713f2a4aa1b570b8a39e180785079015aaa8b57b0b1",
+     "2cb8eff139522d992ff6ce652a3af799672321bbce312aff0445c1cd3601ebf4",
+     0,
+     304.075627970261,
+     36.40287684473114
+    ],
+    "Prose": [
+     "bb39b15b05603ac6ac7f51a74f960ea96a7c296eb4273cc99063cda96097ab86",
+     "da8b540cfef12c5bf3f3468421208bdcc3237262fc8ee0cb35c7f7390b33cb84",
+     0,
+     168.0049944524751,
+     59.604586932827175
+    ],
+    "Code": [
+     "e183d05453afebb400efb18ff1b0d583e005c41e102a21ce2d01a4e62baf636b",
+     "63fd4962c7169a4b9d3a10873e1901e700aed479d5afa8da774aa5051d4fa213",
+     0,
+     160.62669097315185,
+     62.081445078488485
+    ],
+    "Edit": [
+     "ce75a4447f3f1d428b491eada73176c92ea1795c757d78cf3dbf75d992f1610e",
+     "65d1a90b5a2a7c24e6fb699f947f0954562e7c4441097182c9e3d92f7219889e",
+     0,
+     177.75500632691435,
+     85.82116800993361
+    ],
+    "Warm Edit": [
+     "fd698626a3f38ea0f661856820c6505a5a6bce50b4415b472ffa71a8484ff3bb",
+     "357a2eae4a014f8ce394998e2605561511d878a2a9df9e6aafd54d48f97d1718",
+     42,
+     106.34132648504644,
+     76.77277606651572
+    ],
+    "Sampled": [
+     "c1f6c1619d50da6a7dd8b5c96c5cee32980fbc2350d5614ccb2beb3073732578",
+     "e280c6a541b15f0d7eefdb5adff8e3361f349ef14fa0895858718efd5e487568",
+     0,
+     166.4343085210847,
+     49.319518439598255
+    ],
+    "Greedy": [
+     "c1f6c1619d50da6a7dd8b5c96c5cee32980fbc2350d5614ccb2beb3073732578",
+     "b3c244f8ea51173c64886007fade301281b4697cf408674b3a3e1dc0dab6b0cd",
+     0,
+     168.427240623072,
+     55.27686247450696
+    ]
+   },
+   "slots": null,
+   "idle_ticks": 0,
+   "swap_peak": 0,
+   "swap_max": 0,
+   "exit": 0
+  },
+  "1-clean-final-3": {
+   "rows": {
+    "4K": [
+     "980d4524c059cc28cf5fc713f2a4aa1b570b8a39e180785079015aaa8b57b0b1",
+     "2cb8eff139522d992ff6ce652a3af799672321bbce312aff0445c1cd3601ebf4",
+     0,
+     317.7873941210463,
+     36.386337220554715
+    ],
+    "Prose": [
+     "bb39b15b05603ac6ac7f51a74f960ea96a7c296eb4273cc99063cda96097ab86",
+     "da8b540cfef12c5bf3f3468421208bdcc3237262fc8ee0cb35c7f7390b33cb84",
+     0,
+     169.76054038951264,
+     40.48732960596827
+    ],
+    "Code": [
+     "e183d05453afebb400efb18ff1b0d583e005c41e102a21ce2d01a4e62baf636b",
+     "63fd4962c7169a4b9d3a10873e1901e700aed479d5afa8da774aa5051d4fa213",
+     0,
+     157.88767117995909,
+     63.03282235670835
+    ],
+    "Edit": [
+     "ce75a4447f3f1d428b491eada73176c92ea1795c757d78cf3dbf75d992f1610e",
+     "65d1a90b5a2a7c24e6fb699f947f0954562e7c4441097182c9e3d92f7219889e",
+     0,
+     179.85714024432025,
+     49.556490190386974
+    ],
+    "Warm Edit": [
+     "fd698626a3f38ea0f661856820c6505a5a6bce50b4415b472ffa71a8484ff3bb",
+     "357a2eae4a014f8ce394998e2605561511d878a2a9df9e6aafd54d48f97d1718",
+     42,
+     105.93959522034447,
+     68.29495989050878
+    ],
+    "Sampled": [
+     "c1f6c1619d50da6a7dd8b5c96c5cee32980fbc2350d5614ccb2beb3073732578",
+     "e280c6a541b15f0d7eefdb5adff8e3361f349ef14fa0895858718efd5e487568",
+     0,
+     163.05178529359546,
+     47.770678743633
+    ],
+    "Greedy": [
+     "c1f6c1619d50da6a7dd8b5c96c5cee32980fbc2350d5614ccb2beb3073732578",
+     "b3c244f8ea51173c64886007fade301281b4697cf408674b3a3e1dc0dab6b0cd",
+     0,
+     157.55617409358524,
+     53.71379212162421
+    ]
+   },
+   "slots": null,
+   "idle_ticks": 0,
+   "swap_peak": 0,
+   "swap_max": 0,
+   "exit": 0
+  },
+  "1-clean-llama-1": {
+   "rows": {
+    "4K": [
+     "980d4524c059cc28cf5fc713f2a4aa1b570b8a39e180785079015aaa8b57b0b1",
+     "f396d2b4b9d464a67ef12c3a6df5c9224134da776a4c1c1dab013608f8b65adc",
+     0,
+     99.88239676882398,
+     19.30536714947245
+    ],
+    "Prose": [
+     "bb39b15b05603ac6ac7f51a74f960ea96a7c296eb4273cc99063cda96097ab86",
+     "45aa6a80f7bc4a7f4248c7aac0d40821aaaf2de6d85db763e849c5860bc33099",
+     0,
+     68.17495641672429,
+     46.27791593494786
+    ],
+    "Code": [
+     "e183d05453afebb400efb18ff1b0d583e005c41e102a21ce2d01a4e62baf636b",
+     "334c38ad539708200046f961660ed9be0f5db43d3c93b00fc2c4fa4eb84bae0a",
+     0,
+     112.08896467159632,
+     45.37248421515154
+    ],
+    "Edit": [
+     "ce75a4447f3f1d428b491eada73176c92ea1795c757d78cf3dbf75d992f1610e",
+     "e8cced81bcebdabd3d2b470b9dd1875dafbdf64776ab84a4d8d3d2b248af7b18",
+     0,
+     114.22976501305483,
+     44.41834412153607
+    ],
+    "Warm Edit": [
+     "fd698626a3f38ea0f661856820c6505a5a6bce50b4415b472ffa71a8484ff3bb",
+     "25fc38636c8ac46c79cd4c448cb4b02667ac086df4a790be6d2beed1a7975c9f",
+     42,
+     81.49959250203749,
+     44.51035099925738
+    ],
+    "Sampled": [
+     "c1f6c1619d50da6a7dd8b5c96c5cee32980fbc2350d5614ccb2beb3073732578",
+     "f69a5e459553dcace30fdee1a6a74d78daef9e8f0e722b59c49582a0a12ccaef",
+     0,
+     86.30893667390018,
+     43.95978651276731
+    ],
+    "Greedy": [
+     "c1f6c1619d50da6a7dd8b5c96c5cee32980fbc2350d5614ccb2beb3073732578",
+     "f654fc4ca7ac1935b3523c1b20fcb9336d7e87a6a3e8f861d959de1270addcad",
+     0,
+     98.65338134464558,
+     40.481085745331356
+    ]
+   },
+   "slots": null,
+   "idle_ticks": 0,
+   "swap_peak": 0,
+   "swap_max": 0,
+   "exit": 0
+  },
+  "1-clean-llama-2": {
+   "rows": {
+    "4K": [
+     "980d4524c059cc28cf5fc713f2a4aa1b570b8a39e180785079015aaa8b57b0b1",
+     "f396d2b4b9d464a67ef12c3a6df5c9224134da776a4c1c1dab013608f8b65adc",
+     0,
+     101.04127025256444,
+     20.37730620162937
+    ],
+    "Prose": [
+     "bb39b15b05603ac6ac7f51a74f960ea96a7c296eb4273cc99063cda96097ab86",
+     "45aa6a80f7bc4a7f4248c7aac0d40821aaaf2de6d85db763e849c5860bc33099",
+     0,
+     103.63998430594523,
+     46.50550306960797
+    ],
+    "Code": [
+     "e183d05453afebb400efb18ff1b0d583e005c41e102a21ce2d01a4e62baf636b",
+     "334c38ad539708200046f961660ed9be0f5db43d3c93b00fc2c4fa4eb84bae0a",
+     0,
+     119.72615363405157,
+     36.62828536441674
+    ],
+    "Edit": [
+     "ce75a4447f3f1d428b491eada73176c92ea1795c757d78cf3dbf75d992f1610e",
+     "e8cced81bcebdabd3d2b470b9dd1875dafbdf64776ab84a4d8d3d2b248af7b18",
+     0,
+     113.80787604696471,
+     47.88738500096531
+    ],
+    "Warm Edit": [
+     "fd698626a3f38ea0f661856820c6505a5a6bce50b4415b472ffa71a8484ff3bb",
+     "25fc38636c8ac46c79cd4c448cb4b02667ac086df4a790be6d2beed1a7975c9f",
+     42,
+     84.23771884257374,
+     47.11238286993759
+    ],
+    "Sampled": [
+     "c1f6c1619d50da6a7dd8b5c96c5cee32980fbc2350d5614ccb2beb3073732578",
+     "f69a5e459553dcace30fdee1a6a74d78daef9e8f0e722b59c49582a0a12ccaef",
+     0,
+     88.01599376343816,
+     45.937082637426826
+    ],
+    "Greedy": [
+     "c1f6c1619d50da6a7dd8b5c96c5cee32980fbc2350d5614ccb2beb3073732578",
+     "f654fc4ca7ac1935b3523c1b20fcb9336d7e87a6a3e8f861d959de1270addcad",
+     0,
+     74.87872321079965,
+     46.27457971721847
+    ]
+   },
+   "slots": null,
+   "idle_ticks": 0,
+   "swap_peak": 0,
+   "swap_max": 0,
+   "exit": 0
+  },
+  "1-clean-llama-3": {
+   "rows": {
+    "4K": [
+     "980d4524c059cc28cf5fc713f2a4aa1b570b8a39e180785079015aaa8b57b0b1",
+     "f396d2b4b9d464a67ef12c3a6df5c9224134da776a4c1c1dab013608f8b65adc",
+     0,
+     102.82050243830939,
+     19.629602487463227
+    ],
+    "Prose": [
+     "bb39b15b05603ac6ac7f51a74f960ea96a7c296eb4273cc99063cda96097ab86",
+     "45aa6a80f7bc4a7f4248c7aac0d40821aaaf2de6d85db763e849c5860bc33099",
+     0,
+     102.24426154082103,
+     45.55452565031483
+    ],
+    "Code": [
+     "e183d05453afebb400efb18ff1b0d583e005c41e102a21ce2d01a4e62baf636b",
+     "334c38ad539708200046f961660ed9be0f5db43d3c93b00fc2c4fa4eb84bae0a",
+     0,
+     113.55307573990153,
+     43.75664122179596
+    ],
+    "Edit": [
+     "ce75a4447f3f1d428b491eada73176c92ea1795c757d78cf3dbf75d992f1610e",
+     "e8cced81bcebdabd3d2b470b9dd1875dafbdf64776ab84a4d8d3d2b248af7b18",
+     0,
+     67.13780353880166,
+     45.301258135152246
+    ],
+    "Warm Edit": [
+     "fd698626a3f38ea0f661856820c6505a5a6bce50b4415b472ffa71a8484ff3bb",
+     "25fc38636c8ac46c79cd4c448cb4b02667ac086df4a790be6d2beed1a7975c9f",
+     42,
+     73.48528457176451,
+     45.43767481547522
+    ],
+    "Sampled": [
+     "c1f6c1619d50da6a7dd8b5c96c5cee32980fbc2350d5614ccb2beb3073732578",
+     "f69a5e459553dcace30fdee1a6a74d78daef9e8f0e722b59c49582a0a12ccaef",
+     0,
+     96.77865339416563,
+     47.20210749957021
+    ],
+    "Greedy": [
+     "c1f6c1619d50da6a7dd8b5c96c5cee32980fbc2350d5614ccb2beb3073732578",
+     "f654fc4ca7ac1935b3523c1b20fcb9336d7e87a6a3e8f861d959de1270addcad",
+     0,
+     97.59293984789443,
+     45.65084408410712
+    ]
+   },
+   "slots": null,
+   "idle_ticks": 0,
+   "swap_peak": 0,
+   "swap_max": 0,
+   "exit": 0
+  },
+  "1-clean-new-1": {
+   "rows": {
+    "4K": [
+     "980d4524c059cc28cf5fc713f2a4aa1b570b8a39e180785079015aaa8b57b0b1",
+     "2cb8eff139522d992ff6ce652a3af799672321bbce312aff0445c1cd3601ebf4",
+     0,
+     109.5444385372713,
+     9.239314413258533
+    ],
+    "Prose": [
+     "bb39b15b05603ac6ac7f51a74f960ea96a7c296eb4273cc99063cda96097ab86",
+     "da8b540cfef12c5bf3f3468421208bdcc3237262fc8ee0cb35c7f7390b33cb84",
+     0,
+     7.6644803267541395,
+     55.19029405275992
+    ],
+    "Code": [
+     "e183d05453afebb400efb18ff1b0d583e005c41e102a21ce2d01a4e62baf636b",
+     "63fd4962c7169a4b9d3a10873e1901e700aed479d5afa8da774aa5051d4fa213",
+     0,
+     26.215999005177512,
+     48.090796626300374
+    ],
+    "Edit": [
+     "ce75a4447f3f1d428b491eada73176c92ea1795c757d78cf3dbf75d992f1610e",
+     "65d1a90b5a2a7c24e6fb699f947f0954562e7c4441097182c9e3d92f7219889e",
+     0,
+     11.28640890003382,
+     23.925255998949467
+    ],
+    "Warm Edit": [
+     "fd698626a3f38ea0f661856820c6505a5a6bce50b4415b472ffa71a8484ff3bb",
+     "357a2eae4a014f8ce394998e2605561511d878a2a9df9e6aafd54d48f97d1718",
+     42,
+     9.020932772296867,
+     21.941186297698714
+    ],
+    "Sampled": [
+     "c1f6c1619d50da6a7dd8b5c96c5cee32980fbc2350d5614ccb2beb3073732578",
+     "e280c6a541b15f0d7eefdb5adff8e3361f349ef14fa0895858718efd5e487568",
+     0,
+     17.81627960640148,
+     50.572641393677486
+    ],
+    "Greedy": [
+     "c1f6c1619d50da6a7dd8b5c96c5cee32980fbc2350d5614ccb2beb3073732578",
+     "b3c244f8ea51173c64886007fade301281b4697cf408674b3a3e1dc0dab6b0cd",
+     0,
+     8.703732968278878,
+     35.87612474150249
+    ]
+   },
+   "slots": null,
+   "idle_ticks": 0,
+   "swap_peak": 0,
+   "swap_max": 0,
+   "exit": 0
+  },
+  "1-clean-old-1": {
+   "rows": {
+    "4K": [
+     "980d4524c059cc28cf5fc713f2a4aa1b570b8a39e180785079015aaa8b57b0b1",
+     "2cb8eff139522d992ff6ce652a3af799672321bbce312aff0445c1cd3601ebf4",
+     0,
+     295.09866051924786,
+     32.914308675307446
+    ],
+    "Prose": [
+     "bb39b15b05603ac6ac7f51a74f960ea96a7c296eb4273cc99063cda96097ab86",
+     "da8b540cfef12c5bf3f3468421208bdcc3237262fc8ee0cb35c7f7390b33cb84",
+     0,
+     168.12352708028698,
+     56.6862969009954
+    ],
+    "Code": [
+     "e183d05453afebb400efb18ff1b0d583e005c41e102a21ce2d01a4e62baf636b",
+     "63fd4962c7169a4b9d3a10873e1901e700aed479d5afa8da774aa5051d4fa213",
+     0,
+     156.23302297406605,
+     68.73933544564775
+    ],
+    "Edit": [
+     "ce75a4447f3f1d428b491eada73176c92ea1795c757d78cf3dbf75d992f1610e",
+     "65d1a90b5a2a7c24e6fb699f947f0954562e7c4441097182c9e3d92f7219889e",
+     0,
+     181.9756758573352,
+     87.66088889182309
+    ],
+    "Warm Edit": [
+     "fd698626a3f38ea0f661856820c6505a5a6bce50b4415b472ffa71a8484ff3bb",
+     "357a2eae4a014f8ce394998e2605561511d878a2a9df9e6aafd54d48f97d1718",
+     42,
+     104.44126378246082,
+     79.0440901759682
+    ],
+    "Sampled": [
+     "c1f6c1619d50da6a7dd8b5c96c5cee32980fbc2350d5614ccb2beb3073732578",
+     "e280c6a541b15f0d7eefdb5adff8e3361f349ef14fa0895858718efd5e487568",
+     0,
+     163.55420101523933,
+     43.796398882982146
+    ],
+    "Greedy": [
+     "c1f6c1619d50da6a7dd8b5c96c5cee32980fbc2350d5614ccb2beb3073732578",
+     "b3c244f8ea51173c64886007fade301281b4697cf408674b3a3e1dc0dab6b0cd",
+     0,
+     146.99024609474475,
+     53.09690728883254
+    ]
+   },
+   "slots": null,
+   "idle_ticks": 0,
+   "swap_peak": 0,
+   "swap_max": 0,
+   "exit": 0
+  },
+  "1-clean-old-2": {
+   "rows": {
+    "4K": [
+     "980d4524c059cc28cf5fc713f2a4aa1b570b8a39e180785079015aaa8b57b0b1",
+     "2cb8eff139522d992ff6ce652a3af799672321bbce312aff0445c1cd3601ebf4",
+     0,
+     308.02444664446875,
+     35.06590615144974
+    ],
+    "Prose": [
+     "bb39b15b05603ac6ac7f51a74f960ea96a7c296eb4273cc99063cda96097ab86",
+     "da8b540cfef12c5bf3f3468421208bdcc3237262fc8ee0cb35c7f7390b33cb84",
+     0,
+     171.40848445307293,
+     46.53804627514898
+    ],
+    "Code": [
+     "e183d05453afebb400efb18ff1b0d583e005c41e102a21ce2d01a4e62baf636b",
+     "63fd4962c7169a4b9d3a10873e1901e700aed479d5afa8da774aa5051d4fa213",
+     0,
+     129.33318287834337,
+     65.30885702412155
+    ],
+    "Edit": [
+     "ce75a4447f3f1d428b491eada73176c92ea1795c757d78cf3dbf75d992f1610e",
+     "65d1a90b5a2a7c24e6fb699f947f0954562e7c4441097182c9e3d92f7219889e",
+     0,
+     181.48280944273031,
+     63.66082412645075
+    ],
+    "Warm Edit": [
+     "fd698626a3f38ea0f661856820c6505a5a6bce50b4415b472ffa71a8484ff3bb",
+     "357a2eae4a014f8ce394998e2605561511d878a2a9df9e6aafd54d48f97d1718",
+     42,
+     105.63771587595427,
+     72.6669262031538
+    ],
+    "Sampled": [
+     "c1f6c1619d50da6a7dd8b5c96c5cee32980fbc2350d5614ccb2beb3073732578",
+     "e280c6a541b15f0d7eefdb5adff8e3361f349ef14fa0895858718efd5e487568",
+     0,
+     166.53630640767594,
+     50.476625563170145
+    ],
+    "Greedy": [
+     "c1f6c1619d50da6a7dd8b5c96c5cee32980fbc2350d5614ccb2beb3073732578",
+     "b3c244f8ea51173c64886007fade301281b4697cf408674b3a3e1dc0dab6b0cd",
+     0,
+     168.8297984594281,
+     46.278121242638356
+    ]
+   },
+   "slots": null,
+   "idle_ticks": 0,
+   "swap_peak": 0,
+   "swap_max": 0,
+   "exit": 0
+  },
+  "1-clean-old-3": {
+   "rows": {
+    "4K": [
+     "980d4524c059cc28cf5fc713f2a4aa1b570b8a39e180785079015aaa8b57b0b1",
+     "2cb8eff139522d992ff6ce652a3af799672321bbce312aff0445c1cd3601ebf4",
+     0,
+     322.44254926638916,
+     12.168051477495423
+    ],
+    "Prose": [
+     "bb39b15b05603ac6ac7f51a74f960ea96a7c296eb4273cc99063cda96097ab86",
+     "da8b540cfef12c5bf3f3468421208bdcc3237262fc8ee0cb35c7f7390b33cb84",
+     0,
+     29.100431296245077,
+     55.907911316488
+    ],
+    "Code": [
+     "e183d05453afebb400efb18ff1b0d583e005c41e102a21ce2d01a4e62baf636b",
+     "63fd4962c7169a4b9d3a10873e1901e700aed479d5afa8da774aa5051d4fa213",
+     0,
+     159.43080150521226,
+     69.01204305871853
+    ],
+    "Edit": [
+     "ce75a4447f3f1d428b491eada73176c92ea1795c757d78cf3dbf75d992f1610e",
+     "65d1a90b5a2a7c24e6fb699f947f0954562e7c4441097182c9e3d92f7219889e",
+     0,
+     180.9450935426034,
+     89.89103164752444
+    ],
+    "Warm Edit": [
+     "fd698626a3f38ea0f661856820c6505a5a6bce50b4415b472ffa71a8484ff3bb",
+     "357a2eae4a014f8ce394998e2605561511d878a2a9df9e6aafd54d48f97d1718",
+     42,
+     109.53551974019928,
+     75.34450480171512
+    ],
+    "Sampled": [
+     "c1f6c1619d50da6a7dd8b5c96c5cee32980fbc2350d5614ccb2beb3073732578",
+     "e280c6a541b15f0d7eefdb5adff8e3361f349ef14fa0895858718efd5e487568",
+     0,
+     166.5225790403287,
+     50.447610003828956
+    ],
+    "Greedy": [
+     "c1f6c1619d50da6a7dd8b5c96c5cee32980fbc2350d5614ccb2beb3073732578",
+     "b3c244f8ea51173c64886007fade301281b4697cf408674b3a3e1dc0dab6b0cd",
+     0,
+     169.39976653324177,
+     50.42713983118729
+    ]
+   },
+   "slots": null,
+   "idle_ticks": 0,
+   "swap_peak": 0,
+   "swap_max": 0,
+   "exit": 0
+  },
+  "1-clean-plain-1": {
+   "rows": {
+    "4K": [
+     "980d4524c059cc28cf5fc713f2a4aa1b570b8a39e180785079015aaa8b57b0b1",
+     "2cb8eff139522d992ff6ce652a3af799672321bbce312aff0445c1cd3601ebf4",
+     0,
+     244.46832238515603,
+     29.158193052780586
+    ],
+    "Prose": [
+     "bb39b15b05603ac6ac7f51a74f960ea96a7c296eb4273cc99063cda96097ab86",
+     "da8b540cfef12c5bf3f3468421208bdcc3237262fc8ee0cb35c7f7390b33cb84",
+     0,
+     131.51995127599153,
+     31.7109930910896
+    ],
+    "Code": [
+     "e183d05453afebb400efb18ff1b0d583e005c41e102a21ce2d01a4e62baf636b",
+     "63fd4962c7169a4b9d3a10873e1901e700aed479d5afa8da774aa5051d4fa213",
+     0,
+     112.69243026437036,
+     36.97102510055784
+    ],
+    "Edit": [
+     "ce75a4447f3f1d428b491eada73176c92ea1795c757d78cf3dbf75d992f1610e",
+     "65d1a90b5a2a7c24e6fb699f947f0954562e7c4441097182c9e3d92f7219889e",
+     0,
+     149.29164685901236,
+     36.36997717985104
+    ],
+    "Warm Edit": [
+     "fd698626a3f38ea0f661856820c6505a5a6bce50b4415b472ffa71a8484ff3bb",
+     "357a2eae4a014f8ce394998e2605561511d878a2a9df9e6aafd54d48f97d1718",
+     42,
+     116.68969764746373,
+     60.66038147983174
+    ],
+    "Sampled": [
+     "c1f6c1619d50da6a7dd8b5c96c5cee32980fbc2350d5614ccb2beb3073732578",
+     "e280c6a541b15f0d7eefdb5adff8e3361f349ef14fa0895858718efd5e487568",
+     0,
+     176.2870208567567,
+     58.52728116976653
+    ],
+    "Greedy": [
+     "c1f6c1619d50da6a7dd8b5c96c5cee32980fbc2350d5614ccb2beb3073732578",
+     "b3c244f8ea51173c64886007fade301281b4697cf408674b3a3e1dc0dab6b0cd",
+     0,
+     169.9514807945358,
+     59.33839139962707
+    ]
+   },
+   "slots": null,
+   "idle_ticks": 0,
+   "swap_peak": 0,
+   "swap_max": 0,
+   "exit": 0
+  },
+  "1-clean-plain-2": {
+   "rows": {
+    "4K": [
+     "980d4524c059cc28cf5fc713f2a4aa1b570b8a39e180785079015aaa8b57b0b1",
+     "2cb8eff139522d992ff6ce652a3af799672321bbce312aff0445c1cd3601ebf4",
+     0,
+     264.11562661789964,
+     28.438980166155773
+    ],
+    "Prose": [
+     "bb39b15b05603ac6ac7f51a74f960ea96a7c296eb4273cc99063cda96097ab86",
+     "da8b540cfef12c5bf3f3468421208bdcc3237262fc8ee0cb35c7f7390b33cb84",
+     0,
+     68.06851008022919,
+     22.115727856176992
+    ],
+    "Code": [
+     "e183d05453afebb400efb18ff1b0d583e005c41e102a21ce2d01a4e62baf636b",
+     "63fd4962c7169a4b9d3a10873e1901e700aed479d5afa8da774aa5051d4fa213",
+     0,
+     104.59674185776726,
+     36.39574061906222
+    ],
+    "Edit": [
+     "ce75a4447f3f1d428b491eada73176c92ea1795c757d78cf3dbf75d992f1610e",
+     "65d1a90b5a2a7c24e6fb699f947f0954562e7c4441097182c9e3d92f7219889e",
+     0,
+     148.45538901244836,
+     36.64284585489761
+    ],
+    "Warm Edit": [
+     "fd698626a3f38ea0f661856820c6505a5a6bce50b4415b472ffa71a8484ff3bb",
+     "357a2eae4a014f8ce394998e2605561511d878a2a9df9e6aafd54d48f97d1718",
+     42,
+     88.84577565360692,
+     36.71560563555495
+    ],
+    "Sampled": [
+     "c1f6c1619d50da6a7dd8b5c96c5cee32980fbc2350d5614ccb2beb3073732578",
+     "e280c6a541b15f0d7eefdb5adff8e3361f349ef14fa0895858718efd5e487568",
+     0,
+     133.80655614850446,
+     33.02034588029453
+    ],
+    "Greedy": [
+     "c1f6c1619d50da6a7dd8b5c96c5cee32980fbc2350d5614ccb2beb3073732578",
+     "b3c244f8ea51173c64886007fade301281b4697cf408674b3a3e1dc0dab6b0cd",
+     0,
+     79.01582270967009,
+     36.463695007907
+    ]
+   },
+   "slots": null,
+   "idle_ticks": 0,
+   "swap_peak": 0,
+   "swap_max": 0,
+   "exit": 0
+  },
+  "1-clean-plain-3": {
+   "rows": {
+    "4K": [
+     "980d4524c059cc28cf5fc713f2a4aa1b570b8a39e180785079015aaa8b57b0b1",
+     "2cb8eff139522d992ff6ce652a3af799672321bbce312aff0445c1cd3601ebf4",
+     0,
+     290.8906930644274,
+     49.24459696207434
+    ],
+    "Prose": [
+     "bb39b15b05603ac6ac7f51a74f960ea96a7c296eb4273cc99063cda96097ab86",
+     "da8b540cfef12c5bf3f3468421208bdcc3237262fc8ee0cb35c7f7390b33cb84",
+     0,
+     160.41749432067644,
+     60.30960713307958
+    ],
+    "Code": [
+     "e183d05453afebb400efb18ff1b0d583e005c41e102a21ce2d01a4e62baf636b",
+     "63fd4962c7169a4b9d3a10873e1901e700aed479d5afa8da774aa5051d4fa213",
+     0,
+     149.6145636412137,
+     59.231553517288106
+    ],
+    "Edit": [
+     "ce75a4447f3f1d428b491eada73176c92ea1795c757d78cf3dbf75d992f1610e",
+     "65d1a90b5a2a7c24e6fb699f947f0954562e7c4441097182c9e3d92f7219889e",
+     0,
+     164.82908854148874,
+     60.27855905104208
+    ],
+    "Warm Edit": [
+     "fd698626a3f38ea0f661856820c6505a5a6bce50b4415b472ffa71a8484ff3bb",
+     "357a2eae4a014f8ce394998e2605561511d878a2a9df9e6aafd54d48f97d1718",
+     42,
+     112.2877852093369,
+     59.35237147945984
+    ],
+    "Sampled": [
+     "c1f6c1619d50da6a7dd8b5c96c5cee32980fbc2350d5614ccb2beb3073732578",
+     "e280c6a541b15f0d7eefdb5adff8e3361f349ef14fa0895858718efd5e487568",
+     0,
+     167.89488571311185,
+     56.48044772803988
+    ],
+    "Greedy": [
+     "c1f6c1619d50da6a7dd8b5c96c5cee32980fbc2350d5614ccb2beb3073732578",
+     "b3c244f8ea51173c64886007fade301281b4697cf408674b3a3e1dc0dab6b0cd",
+     0,
+     155.63271133682696,
+     59.07476926536622
+    ]
+   },
+   "slots": null,
+   "idle_ticks": 0,
+   "swap_peak": 0,
+   "swap_max": 0,
+   "exit": 0
+  },
+  "1-clean-pr-1": {
+   "rows": {
+    "4K": [
+     "980d4524c059cc28cf5fc713f2a4aa1b570b8a39e180785079015aaa8b57b0b1",
+     "2cb8eff139522d992ff6ce652a3af799672321bbce312aff0445c1cd3601ebf4",
+     0,
+     328.39775380208135,
+     34.68126498795573
+    ],
+    "Prose": [
+     "bb39b15b05603ac6ac7f51a74f960ea96a7c296eb4273cc99063cda96097ab86",
+     "da8b540cfef12c5bf3f3468421208bdcc3237262fc8ee0cb35c7f7390b33cb84",
+     0,
+     172.95631360715512,
+     50.0851734111715
+    ],
+    "Code": [
+     "e183d05453afebb400efb18ff1b0d583e005c41e102a21ce2d01a4e62baf636b",
+     "63fd4962c7169a4b9d3a10873e1901e700aed479d5afa8da774aa5051d4fa213",
+     0,
+     132.33860207662764,
+     68.45039926918247
+    ],
+    "Edit": [
+     "ce75a4447f3f1d428b491eada73176c92ea1795c757d78cf3dbf75d992f1610e",
+     "65d1a90b5a2a7c24e6fb699f947f0954562e7c4441097182c9e3d92f7219889e",
+     0,
+     164.67194766204824,
+     86.89583428666059
+    ],
+    "Warm Edit": [
+     "fd698626a3f38ea0f661856820c6505a5a6bce50b4415b472ffa71a8484ff3bb",
+     "357a2eae4a014f8ce394998e2605561511d878a2a9df9e6aafd54d48f97d1718",
+     42,
+     111.16582940269487,
+     84.24597022126099
+    ],
+    "Sampled": [
+     "c1f6c1619d50da6a7dd8b5c96c5cee32980fbc2350d5614ccb2beb3073732578",
+     "e280c6a541b15f0d7eefdb5adff8e3361f349ef14fa0895858718efd5e487568",
+     0,
+     174.3924450601826,
+     51.99266480552568
+    ],
+    "Greedy": [
+     "c1f6c1619d50da6a7dd8b5c96c5cee32980fbc2350d5614ccb2beb3073732578",
+     "b3c244f8ea51173c64886007fade301281b4697cf408674b3a3e1dc0dab6b0cd",
+     0,
+     174.48924815948118,
+     49.055397317407134
+    ]
+   },
+   "slots": null,
+   "idle_ticks": 0,
+   "swap_peak": 0,
+   "swap_max": 0,
+   "exit": 0
+  },
+  "1-clean-pr-2": {
+   "rows": {
+    "4K": [
+     "980d4524c059cc28cf5fc713f2a4aa1b570b8a39e180785079015aaa8b57b0b1",
+     "2cb8eff139522d992ff6ce652a3af799672321bbce312aff0445c1cd3601ebf4",
+     0,
+     325.41213348987515,
+     34.63971137690205
+    ],
+    "Prose": [
+     "bb39b15b05603ac6ac7f51a74f960ea96a7c296eb4273cc99063cda96097ab86",
+     "da8b540cfef12c5bf3f3468421208bdcc3237262fc8ee0cb35c7f7390b33cb84",
+     0,
+     172.31576198737676,
+     55.129095346033985
+    ],
+    "Code": [
+     "e183d05453afebb400efb18ff1b0d583e005c41e102a21ce2d01a4e62baf636b",
+     "63fd4962c7169a4b9d3a10873e1901e700aed479d5afa8da774aa5051d4fa213",
+     0,
+     147.50941417373707,
+     65.63620872869548
+    ],
+    "Edit": [
+     "ce75a4447f3f1d428b491eada73176c92ea1795c757d78cf3dbf75d992f1610e",
+     "65d1a90b5a2a7c24e6fb699f947f0954562e7c4441097182c9e3d92f7219889e",
+     0,
+     180.33519108063518,
+     50.834838363149174
+    ],
+    "Warm Edit": [
+     "fd698626a3f38ea0f661856820c6505a5a6bce50b4415b472ffa71a8484ff3bb",
+     "357a2eae4a014f8ce394998e2605561511d878a2a9df9e6aafd54d48f97d1718",
+     42,
+     22.58181640483452,
+     66.72495842440821
+    ],
+    "Sampled": [
+     "c1f6c1619d50da6a7dd8b5c96c5cee32980fbc2350d5614ccb2beb3073732578",
+     "e280c6a541b15f0d7eefdb5adff8e3361f349ef14fa0895858718efd5e487568",
+     0,
+     163.12013205833043,
+     49.91431511090565
+    ],
+    "Greedy": [
+     "c1f6c1619d50da6a7dd8b5c96c5cee32980fbc2350d5614ccb2beb3073732578",
+     "b3c244f8ea51173c64886007fade301281b4697cf408674b3a3e1dc0dab6b0cd",
+     0,
+     133.48890511732577,
+     41.60423952331932
+    ]
+   },
+   "slots": null,
+   "idle_ticks": 0,
+   "swap_peak": 0,
+   "swap_max": 0,
+   "exit": 0
+  },
+  "1-clean-pr-3": {
+   "rows": {
+    "4K": [
+     "980d4524c059cc28cf5fc713f2a4aa1b570b8a39e180785079015aaa8b57b0b1",
+     "2cb8eff139522d992ff6ce652a3af799672321bbce312aff0445c1cd3601ebf4",
+     0,
+     335.20292939057896,
+     35.545507630448604
+    ],
+    "Prose": [
+     "bb39b15b05603ac6ac7f51a74f960ea96a7c296eb4273cc99063cda96097ab86",
+     "da8b540cfef12c5bf3f3468421208bdcc3237262fc8ee0cb35c7f7390b33cb84",
+     0,
+     171.84498830846488,
+     55.66572036778237
+    ],
+    "Code": [
+     "e183d05453afebb400efb18ff1b0d583e005c41e102a21ce2d01a4e62baf636b",
+     "63fd4962c7169a4b9d3a10873e1901e700aed479d5afa8da774aa5051d4fa213",
+     0,
+     158.79485904242313,
+     40.95291604976378
+    ],
+    "Edit": [
+     "ce75a4447f3f1d428b491eada73176c92ea1795c757d78cf3dbf75d992f1610e",
+     "65d1a90b5a2a7c24e6fb699f947f0954562e7c4441097182c9e3d92f7219889e",
+     0,
+     174.75838560949578,
+     90.30949368279636
+    ],
+    "Warm Edit": [
+     "fd698626a3f38ea0f661856820c6505a5a6bce50b4415b472ffa71a8484ff3bb",
+     "357a2eae4a014f8ce394998e2605561511d878a2a9df9e6aafd54d48f97d1718",
+     42,
+     111.38340227656536,
+     83.77612952063292
+    ],
+    "Sampled": [
+     "c1f6c1619d50da6a7dd8b5c96c5cee32980fbc2350d5614ccb2beb3073732578",
+     "e280c6a541b15f0d7eefdb5adff8e3361f349ef14fa0895858718efd5e487568",
+     0,
+     168.35651917268692,
+     41.60722033255783
+    ],
+    "Greedy": [
+     "c1f6c1619d50da6a7dd8b5c96c5cee32980fbc2350d5614ccb2beb3073732578",
+     "b3c244f8ea51173c64886007fade301281b4697cf408674b3a3e1dc0dab6b0cd",
+     0,
+     170.2399898673158,
+     40.38770070641046
+    ]
+   },
+   "slots": null,
+   "idle_ticks": 0,
+   "swap_peak": 0,
+   "swap_max": 0,
+   "exit": 0
+  },
+  "2-busy-final-1": {
+   "rows": {
+    "4K": [
+     "980d4524c059cc28cf5fc713f2a4aa1b570b8a39e180785079015aaa8b57b0b1",
+     "66dd8940c8e29d176e506252ae465b29198804331e60561aac5d87abbe0e5b1f",
+     0,
+     183.62566978255433,
+     11.352901211837484
+    ],
+    "Prose": [
+     "c3d5fcc7455c7ca35d8cd0a9a12fc97152ff94addde2a4b8df0b469e29905e3e",
+     "44154a8b3be54c752ea2fb0ddca8d3a1d279b8e93c4aa3a97e9ac7ccf86728b8",
+     0,
+     76.43143716291485,
+     24.867387970536598
+    ],
+    "Code": [
+     "af08a2c29d70b64556e57aa1f2e417114dedca3bb87a95f9781f37241328b9d3",
+     "cee01fd80359b74a600e9f49a6e2176ea8e2ce6cc2d1681527d8df52338b8a05",
+     0,
+     51.68103810254168,
+     21.757958074816326
+    ],
+    "Edit": [
+     "3f88a1a68d5faa6f745ea6dd06bdb9c585136a904abdf87d8600ee1769aef2e3",
+     "447d1146833e62f6a93229871030bcd3cc52f67b09bd1fc8dc30753c892e90f5",
+     0,
+     56.518878473876654,
+     20.153851013701864
+    ],
+    "Warm Edit": [
+     "0d0d5a209d96f196c9e3e07ec632bb5738289db639f2fb204a0b1429396e41b1",
+     "f6036f75fc0f573bcc5f7c62f08eca127a881ee6ad961122af6e7e0a0b066ea4",
+     46,
+     41.54027962411957,
+     22.152646906673464
+    ],
+    "Sampled": [
+     "7118b658b2a55716ad608b8fee0584de626f9ecfc0a81cedc16dbafcbb0a1663",
+     "c19100dd72dd28a0169f58fda707956feff944ce0b38091d4db939768f8a5c30",
+     0,
+     79.22531629589889,
+     15.454144133837671
+    ],
+    "Greedy": [
+     "7118b658b2a55716ad608b8fee0584de626f9ecfc0a81cedc16dbafcbb0a1663",
+     "a8031d18999a544ebbf0a4bb5ab958100dc4170b4af941b760dcb7525a1ef764",
+     0,
+     79.40222060900857,
+     14.148505104506144
+    ]
+   },
+   "slots": null,
+   "idle_ticks": 0,
+   "swap_peak": 0,
+   "swap_max": 0,
+   "exit": 0
+  },
+  "2-busy-final-2": {
+   "rows": {
+    "4K": [
+     "980d4524c059cc28cf5fc713f2a4aa1b570b8a39e180785079015aaa8b57b0b1",
+     "66dd8940c8e29d176e506252ae465b29198804331e60561aac5d87abbe0e5b1f",
+     0,
+     189.64708943623882,
+     11.839248358087715
+    ],
+    "Prose": [
+     "c3d5fcc7455c7ca35d8cd0a9a12fc97152ff94addde2a4b8df0b469e29905e3e",
+     "44154a8b3be54c752ea2fb0ddca8d3a1d279b8e93c4aa3a97e9ac7ccf86728b8",
+     0,
+     76.47956060525814,
+     24.936556387263945
+    ],
+    "Code": [
+     "af08a2c29d70b64556e57aa1f2e417114dedca3bb87a95f9781f37241328b9d3",
+     "cee01fd80359b74a600e9f49a6e2176ea8e2ce6cc2d1681527d8df52338b8a05",
+     0,
+     49.17519468284874,
+     20.18891555653961
+    ],
+    "Edit": [
+     "3f88a1a68d5faa6f745ea6dd06bdb9c585136a904abdf87d8600ee1769aef2e3",
+     "447d1146833e62f6a93229871030bcd3cc52f67b09bd1fc8dc30753c892e90f5",
+     0,
+     26.63975893492187,
+     21.96754157976797
+    ],
+    "Warm Edit": [
+     "0d0d5a209d96f196c9e3e07ec632bb5738289db639f2fb204a0b1429396e41b1",
+     "f6036f75fc0f573bcc5f7c62f08eca127a881ee6ad961122af6e7e0a0b066ea4",
+     46,
+     30.492706952553686,
+     25.210985644135757
+    ],
+    "Sampled": [
+     "7118b658b2a55716ad608b8fee0584de626f9ecfc0a81cedc16dbafcbb0a1663",
+     "c19100dd72dd28a0169f58fda707956feff944ce0b38091d4db939768f8a5c30",
+     0,
+     79.92629014833857,
+     14.726524403537201
+    ],
+    "Greedy": [
+     "7118b658b2a55716ad608b8fee0584de626f9ecfc0a81cedc16dbafcbb0a1663",
+     "a8031d18999a544ebbf0a4bb5ab958100dc4170b4af941b760dcb7525a1ef764",
+     0,
+     62.9933132912908,
+     13.725173025439418
+    ]
+   },
+   "slots": null,
+   "idle_ticks": 0,
+   "swap_peak": 0,
+   "swap_max": 0,
+   "exit": 0
+  },
+  "2-busy-final-3": {
+   "rows": {
+    "4K": [
+     "980d4524c059cc28cf5fc713f2a4aa1b570b8a39e180785079015aaa8b57b0b1",
+     "66dd8940c8e29d176e506252ae465b29198804331e60561aac5d87abbe0e5b1f",
+     0,
+     173.77529558950062,
+     7.415557527404829
+    ],
+    "Prose": [
+     "c3d5fcc7455c7ca35d8cd0a9a12fc97152ff94addde2a4b8df0b469e29905e3e",
+     "44154a8b3be54c752ea2fb0ddca8d3a1d279b8e93c4aa3a97e9ac7ccf86728b8",
+     0,
+     75.45805993328635,
+     25.61422315462928
+    ],
+    "Code": [
+     "af08a2c29d70b64556e57aa1f2e417114dedca3bb87a95f9781f37241328b9d3",
+     "cee01fd80359b74a600e9f49a6e2176ea8e2ce6cc2d1681527d8df52338b8a05",
+     0,
+     52.28108654318292,
+     19.20319145904198
+    ],
+    "Edit": [
+     "3f88a1a68d5faa6f745ea6dd06bdb9c585136a904abdf87d8600ee1769aef2e3",
+     "447d1146833e62f6a93229871030bcd3cc52f67b09bd1fc8dc30753c892e90f5",
+     0,
+     56.56643901589364,
+     20.34206794700042
+    ],
+    "Warm Edit": [
+     "0d0d5a209d96f196c9e3e07ec632bb5738289db639f2fb204a0b1429396e41b1",
+     "f6036f75fc0f573bcc5f7c62f08eca127a881ee6ad961122af6e7e0a0b066ea4",
+     46,
+     40.90869956690778,
+     26.11114749944307
+    ],
+    "Sampled": [
+     "7118b658b2a55716ad608b8fee0584de626f9ecfc0a81cedc16dbafcbb0a1663",
+     "c19100dd72dd28a0169f58fda707956feff944ce0b38091d4db939768f8a5c30",
+     0,
+     78.64128132846065,
+     11.448726684287529
+    ],
+    "Greedy": [
+     "7118b658b2a55716ad608b8fee0584de626f9ecfc0a81cedc16dbafcbb0a1663",
+     "a8031d18999a544ebbf0a4bb5ab958100dc4170b4af941b760dcb7525a1ef764",
+     0,
+     62.456875757891886,
+     15.440702655668018
+    ]
+   },
+   "slots": null,
+   "idle_ticks": 0,
+   "swap_peak": 0,
+   "swap_max": 0,
+   "exit": 0
+  },
+  "2-busy-llama-1": {
+   "rows": {
+    "4K": [
+     "980d4524c059cc28cf5fc713f2a4aa1b570b8a39e180785079015aaa8b57b0b1",
+     "266ca944f9f722d13d27388157bb163c9a25c8e21323e5efec91dcdd5f30e1e0",
+     0,
+     51.4116450338196,
+     5.679668943456624
+    ],
+    "Prose": [
+     "c3d5fcc7455c7ca35d8cd0a9a12fc97152ff94addde2a4b8df0b469e29905e3e",
+     "44154a8b3be54c752ea2fb0ddca8d3a1d279b8e93c4aa3a97e9ac7ccf86728b8",
+     0,
+     39.015254964691195,
+     11.301501089167298
+    ],
+    "Code": [
+     "af08a2c29d70b64556e57aa1f2e417114dedca3bb87a95f9781f37241328b9d3",
+     "d401d8ae38a6663c29080864ace3f7122c932220fa3b39296741d3a2fc5730e5",
+     0,
+     34.60976578296398,
+     11.099580529326143
+    ],
+    "Edit": [
+     "3f88a1a68d5faa6f745ea6dd06bdb9c585136a904abdf87d8600ee1769aef2e3",
+     "9ff35f18f4007efc019058c6fd6b0ec818ede14fa9cb4830c240cb9b1adbc405",
+     0,
+     63.23649900746191,
+     12.859728919621684
+    ],
+    "Warm Edit": [
+     "0d0d5a209d96f196c9e3e07ec632bb5738289db639f2fb204a0b1429396e41b1",
+     "f6036f75fc0f573bcc5f7c62f08eca127a881ee6ad961122af6e7e0a0b066ea4",
+     46,
+     28.205334837617855,
+     10.207202997522444
+    ],
+    "Sampled": [
+     "7118b658b2a55716ad608b8fee0584de626f9ecfc0a81cedc16dbafcbb0a1663",
+     "a857debea8850026ef6dc493bb9107284878ec40c95c720f893ebb24b3c4b84f",
+     0,
+     28.990008800538384,
+     11.264193476632846
+    ],
+    "Greedy": [
+     "7118b658b2a55716ad608b8fee0584de626f9ecfc0a81cedc16dbafcbb0a1663",
+     "2febf30f8960d9f4c9c6aa4d1023ec0bb75e5d6c1bc184bce8db664a1873638f",
+     0,
+     33.50813409955266,
+     11.374365819240495
+    ]
+   },
+   "slots": null,
+   "idle_ticks": 0,
+   "swap_peak": 0,
+   "swap_max": 0,
+   "exit": 0
+  },
+  "2-busy-llama-2": {
+   "rows": {
+    "4K": [
+     "980d4524c059cc28cf5fc713f2a4aa1b570b8a39e180785079015aaa8b57b0b1",
+     "266ca944f9f722d13d27388157bb163c9a25c8e21323e5efec91dcdd5f30e1e0",
+     0,
+     55.97295981294537,
+     5.17013893197338
+    ],
+    "Prose": [
+     "c3d5fcc7455c7ca35d8cd0a9a12fc97152ff94addde2a4b8df0b469e29905e3e",
+     "44154a8b3be54c752ea2fb0ddca8d3a1d279b8e93c4aa3a97e9ac7ccf86728b8",
+     0,
+     52.1753389533627,
+     12.86588198329602
+    ],
+    "Code": [
+     "af08a2c29d70b64556e57aa1f2e417114dedca3bb87a95f9781f37241328b9d3",
+     "d401d8ae38a6663c29080864ace3f7122c932220fa3b39296741d3a2fc5730e5",
+     0,
+     55.580664364457036,
+     12.4269215258219
+    ],
+    "Edit": [
+     "3f88a1a68d5faa6f745ea6dd06bdb9c585136a904abdf87d8600ee1769aef2e3",
+     "9ff35f18f4007efc019058c6fd6b0ec818ede14fa9cb4830c240cb9b1adbc405",
+     0,
+     59.331335845026544,
+     11.599779286725909
+    ],
+    "Warm Edit": [
+     "0d0d5a209d96f196c9e3e07ec632bb5738289db639f2fb204a0b1429396e41b1",
+     "f6036f75fc0f573bcc5f7c62f08eca127a881ee6ad961122af6e7e0a0b066ea4",
+     46,
+     27.95973797731267,
+     10.422189741559315
+    ],
+    "Sampled": [
+     "7118b658b2a55716ad608b8fee0584de626f9ecfc0a81cedc16dbafcbb0a1663",
+     "a857debea8850026ef6dc493bb9107284878ec40c95c720f893ebb24b3c4b84f",
+     0,
+     24.071030171316963,
+     12.484461773169421
+    ],
+    "Greedy": [
+     "7118b658b2a55716ad608b8fee0584de626f9ecfc0a81cedc16dbafcbb0a1663",
+     "2febf30f8960d9f4c9c6aa4d1023ec0bb75e5d6c1bc184bce8db664a1873638f",
+     0,
+     39.01427643844244,
+     12.527350833207292
+    ]
+   },
+   "slots": null,
+   "idle_ticks": 0,
+   "swap_peak": 0,
+   "swap_max": 0,
+   "exit": 0
+  },
+  "2-busy-llama-3": {
+   "rows": {
+    "4K": [
+     "980d4524c059cc28cf5fc713f2a4aa1b570b8a39e180785079015aaa8b57b0b1",
+     "266ca944f9f722d13d27388157bb163c9a25c8e21323e5efec91dcdd5f30e1e0",
+     0,
+     50.421682091442136,
+     4.987362024629589
+    ],
+    "Prose": [
+     "c3d5fcc7455c7ca35d8cd0a9a12fc97152ff94addde2a4b8df0b469e29905e3e",
+     "44154a8b3be54c752ea2fb0ddca8d3a1d279b8e93c4aa3a97e9ac7ccf86728b8",
+     0,
+     44.10323938293267,
+     10.959245450182731
+    ],
+    "Code": [
+     "af08a2c29d70b64556e57aa1f2e417114dedca3bb87a95f9781f37241328b9d3",
+     "d401d8ae38a6663c29080864ace3f7122c932220fa3b39296741d3a2fc5730e5",
+     0,
+     56.278787340234885,
+     11.04771274551361
+    ],
+    "Edit": [
+     "3f88a1a68d5faa6f745ea6dd06bdb9c585136a904abdf87d8600ee1769aef2e3",
+     "9ff35f18f4007efc019058c6fd6b0ec818ede14fa9cb4830c240cb9b1adbc405",
+     0,
+     55.4176806495916,
+     11.65894660312909
+    ],
+    "Warm Edit": [
+     "0d0d5a209d96f196c9e3e07ec632bb5738289db639f2fb204a0b1429396e41b1",
+     "f6036f75fc0f573bcc5f7c62f08eca127a881ee6ad961122af6e7e0a0b066ea4",
+     46,
+     23.115126538806997,
+     11.336606151863027
+    ],
+    "Sampled": [
+     "7118b658b2a55716ad608b8fee0584de626f9ecfc0a81cedc16dbafcbb0a1663",
+     "a857debea8850026ef6dc493bb9107284878ec40c95c720f893ebb24b3c4b84f",
+     0,
+     42.509648171933314,
+     13.05995412519272
+    ],
+    "Greedy": [
+     "7118b658b2a55716ad608b8fee0584de626f9ecfc0a81cedc16dbafcbb0a1663",
+     "2febf30f8960d9f4c9c6aa4d1023ec0bb75e5d6c1bc184bce8db664a1873638f",
+     0,
+     50.41102993334942,
+     8.265335002292979
+    ]
+   },
+   "slots": null,
+   "idle_ticks": 0,
+   "swap_peak": 0,
+   "swap_max": 0,
+   "exit": 0
+  },
+  "2-busy-new-1": {
+   "rows": {
+    "4K": [
+     "980d4524c059cc28cf5fc713f2a4aa1b570b8a39e180785079015aaa8b57b0b1",
+     "66dd8940c8e29d176e506252ae465b29198804331e60561aac5d87abbe0e5b1f",
+     0,
+     100.65260784261906,
+     3.1039664412495425
+    ],
+    "Prose": [
+     "c3d5fcc7455c7ca35d8cd0a9a12fc97152ff94addde2a4b8df0b469e29905e3e",
+     "44154a8b3be54c752ea2fb0ddca8d3a1d279b8e93c4aa3a97e9ac7ccf86728b8",
+     0,
+     5.8888811197254185,
+     7.115374690007066
+    ],
+    "Code": [
+     "af08a2c29d70b64556e57aa1f2e417114dedca3bb87a95f9781f37241328b9d3",
+     "cee01fd80359b74a600e9f49a6e2176ea8e2ce6cc2d1681527d8df52338b8a05",
+     0,
+     7.358114094414085,
+     5.420593206800477
+    ],
+    "Edit": [
+     "3f88a1a68d5faa6f745ea6dd06bdb9c585136a904abdf87d8600ee1769aef2e3",
+     "447d1146833e62f6a93229871030bcd3cc52f67b09bd1fc8dc30753c892e90f5",
+     0,
+     9.872496221960953,
+     5.802011141935611
+    ],
+    "Warm Edit": [
+     "0d0d5a209d96f196c9e3e07ec632bb5738289db639f2fb204a0b1429396e41b1",
+     "f6036f75fc0f573bcc5f7c62f08eca127a881ee6ad961122af6e7e0a0b066ea4",
+     46,
+     3.5939654393758165,
+     5.980363849074306
+    ],
+    "Sampled": [
+     "7118b658b2a55716ad608b8fee0584de626f9ecfc0a81cedc16dbafcbb0a1663",
+     "c19100dd72dd28a0169f58fda707956feff944ce0b38091d4db939768f8a5c30",
+     0,
+     6.572683354091244,
+     8.147028259403772
+    ],
+    "Greedy": [
+     "7118b658b2a55716ad608b8fee0584de626f9ecfc0a81cedc16dbafcbb0a1663",
+     "a8031d18999a544ebbf0a4bb5ab958100dc4170b4af941b760dcb7525a1ef764",
+     0,
+     5.43792514257123,
+     6.65265215498774
+    ]
+   },
+   "slots": null,
+   "idle_ticks": 0,
+   "swap_peak": 0,
+   "swap_max": 0,
+   "exit": 0
+  },
+  "2-busy-old-1": {
+   "rows": {
+    "4K": [
+     "980d4524c059cc28cf5fc713f2a4aa1b570b8a39e180785079015aaa8b57b0b1",
+     "66dd8940c8e29d176e506252ae465b29198804331e60561aac5d87abbe0e5b1f",
+     0,
+     191.64049635869964,
+     8.280069423496876
+    ],
+    "Prose": [
+     "c3d5fcc7455c7ca35d8cd0a9a12fc97152ff94addde2a4b8df0b469e29905e3e",
+     "44154a8b3be54c752ea2fb0ddca8d3a1d279b8e93c4aa3a97e9ac7ccf86728b8",
+     0,
+     76.5086898843216,
+     24.93002647958344
+    ],
+    "Code": [
+     "af08a2c29d70b64556e57aa1f2e417114dedca3bb87a95f9781f37241328b9d3",
+     "cee01fd80359b74a600e9f49a6e2176ea8e2ce6cc2d1681527d8df52338b8a05",
+     0,
+     53.46249873026565,
+     23.177537614579535
+    ],
+    "Edit": [
+     "3f88a1a68d5faa6f745ea6dd06bdb9c585136a904abdf87d8600ee1769aef2e3",
+     "447d1146833e62f6a93229871030bcd3cc52f67b09bd1fc8dc30753c892e90f5",
+     0,
+     58.37918861017156,
+     17.6405091489307
+    ],
+    "Warm Edit": [
+     "0d0d5a209d96f196c9e3e07ec632bb5738289db639f2fb204a0b1429396e41b1",
+     "f6036f75fc0f573bcc5f7c62f08eca127a881ee6ad961122af6e7e0a0b066ea4",
+     46,
+     41.497040351052156,
+     19.243238155227058
+    ],
+    "Sampled": [
+     "7118b658b2a55716ad608b8fee0584de626f9ecfc0a81cedc16dbafcbb0a1663",
+     "c19100dd72dd28a0169f58fda707956feff944ce0b38091d4db939768f8a5c30",
+     0,
+     58.35928230188151,
+     17.100418685689203
+    ],
+    "Greedy": [
+     "7118b658b2a55716ad608b8fee0584de626f9ecfc0a81cedc16dbafcbb0a1663",
+     "a8031d18999a544ebbf0a4bb5ab958100dc4170b4af941b760dcb7525a1ef764",
+     0,
+     79.43122387056701,
+     16.753297341881446
+    ]
+   },
+   "slots": null,
+   "idle_ticks": 0,
+   "swap_peak": 0,
+   "swap_max": 0,
+   "exit": 0
+  },
+  "2-busy-old-2": {
+   "rows": {
+    "4K": [
+     "980d4524c059cc28cf5fc713f2a4aa1b570b8a39e180785079015aaa8b57b0b1",
+     "66dd8940c8e29d176e506252ae465b29198804331e60561aac5d87abbe0e5b1f",
+     0,
+     189.41903849733924,
+     7.920888416032973
+    ],
+    "Prose": [
+     "c3d5fcc7455c7ca35d8cd0a9a12fc97152ff94addde2a4b8df0b469e29905e3e",
+     "44154a8b3be54c752ea2fb0ddca8d3a1d279b8e93c4aa3a97e9ac7ccf86728b8",
+     0,
+     75.6134025209649,
+     19.239293976166056
+    ],
+    "Code": [
+     "af08a2c29d70b64556e57aa1f2e417114dedca3bb87a95f9781f37241328b9d3",
+     "cee01fd80359b74a600e9f49a6e2176ea8e2ce6cc2d1681527d8df52338b8a05",
+     0,
+     49.7390183888227,
+     13.231612823313533
+    ],
+    "Edit": [
+     "3f88a1a68d5faa6f745ea6dd06bdb9c585136a904abdf87d8600ee1769aef2e3",
+     "447d1146833e62f6a93229871030bcd3cc52f67b09bd1fc8dc30753c892e90f5",
+     0,
+     58.26400991715259,
+     18.453832283129582
+    ],
+    "Warm Edit": [
+     "0d0d5a209d96f196c9e3e07ec632bb5738289db639f2fb204a0b1429396e41b1",
+     "f6036f75fc0f573bcc5f7c62f08eca127a881ee6ad961122af6e7e0a0b066ea4",
+     46,
+     42.59410487487645,
+     22.00252287023762
+    ],
+    "Sampled": [
+     "7118b658b2a55716ad608b8fee0584de626f9ecfc0a81cedc16dbafcbb0a1663",
+     "c19100dd72dd28a0169f58fda707956feff944ce0b38091d4db939768f8a5c30",
+     0,
+     80.6011913903903,
+     14.94727267819868
+    ],
+    "Greedy": [
+     "7118b658b2a55716ad608b8fee0584de626f9ecfc0a81cedc16dbafcbb0a1663",
+     "a8031d18999a544ebbf0a4bb5ab958100dc4170b4af941b760dcb7525a1ef764",
+     0,
+     78.39180862042018,
+     17.95266423489676
+    ]
+   },
+   "slots": null,
+   "idle_ticks": 0,
+   "swap_peak": 0,
+   "swap_max": 0,
+   "exit": 0
+  },
+  "2-busy-old-3": {
+   "rows": {
+    "4K": [
+     "980d4524c059cc28cf5fc713f2a4aa1b570b8a39e180785079015aaa8b57b0b1",
+     "66dd8940c8e29d176e506252ae465b29198804331e60561aac5d87abbe0e5b1f",
+     0,
+     186.6906616892464,
+     9.53549238069491
+    ],
+    "Prose": [
+     "c3d5fcc7455c7ca35d8cd0a9a12fc97152ff94addde2a4b8df0b469e29905e3e",
+     "44154a8b3be54c752ea2fb0ddca8d3a1d279b8e93c4aa3a97e9ac7ccf86728b8",
+     0,
+     69.28039184435383,
+     24.370549062400585
+    ],
+    "Code": [
+     "af08a2c29d70b64556e57aa1f2e417114dedca3bb87a95f9781f37241328b9d3",
+     "cee01fd80359b74a600e9f49a6e2176ea8e2ce6cc2d1681527d8df52338b8a05",
+     0,
+     51.53461687556713,
+     20.62170234330152
+    ],
+    "Edit": [
+     "3f88a1a68d5faa6f745ea6dd06bdb9c585136a904abdf87d8600ee1769aef2e3",
+     "447d1146833e62f6a93229871030bcd3cc52f67b09bd1fc8dc30753c892e90f5",
+     0,
+     59.947215824866035,
+     22.484058240605954
+    ],
+    "Warm Edit": [
+     "0d0d5a209d96f196c9e3e07ec632bb5738289db639f2fb204a0b1429396e41b1",
+     "f6036f75fc0f573bcc5f7c62f08eca127a881ee6ad961122af6e7e0a0b066ea4",
+     46,
+     41.26690482544176,
+     18.01090197757908
+    ],
+    "Sampled": [
+     "7118b658b2a55716ad608b8fee0584de626f9ecfc0a81cedc16dbafcbb0a1663",
+     "c19100dd72dd28a0169f58fda707956feff944ce0b38091d4db939768f8a5c30",
+     0,
+     54.355630213445046,
+     12.605869593138625
+    ],
+    "Greedy": [
+     "7118b658b2a55716ad608b8fee0584de626f9ecfc0a81cedc16dbafcbb0a1663",
+     "a8031d18999a544ebbf0a4bb5ab958100dc4170b4af941b760dcb7525a1ef764",
+     0,
+     80.59414139195533,
+     15.608746282740695
+    ]
+   },
+   "slots": null,
+   "idle_ticks": 0,
+   "swap_peak": 0,
+   "swap_max": 0,
+   "exit": 0
+  },
+  "2-busy-plain-1": {
+   "rows": {
+    "4K": [
+     "980d4524c059cc28cf5fc713f2a4aa1b570b8a39e180785079015aaa8b57b0b1",
+     "66dd8940c8e29d176e506252ae465b29198804331e60561aac5d87abbe0e5b1f",
+     0,
+     205.17052576187967,
+     13.360898280514435
+    ],
+    "Prose": [
+     "c3d5fcc7455c7ca35d8cd0a9a12fc97152ff94addde2a4b8df0b469e29905e3e",
+     "44154a8b3be54c752ea2fb0ddca8d3a1d279b8e93c4aa3a97e9ac7ccf86728b8",
+     0,
+     81.15973316650756,
+     12.857638981771007
+    ],
+    "Code": [
+     "af08a2c29d70b64556e57aa1f2e417114dedca3bb87a95f9781f37241328b9d3",
+     "cee01fd80359b74a600e9f49a6e2176ea8e2ce6cc2d1681527d8df52338b8a05",
+     0,
+     52.38163172082853,
+     15.10491884655304
+    ],
+    "Edit": [
+     "3f88a1a68d5faa6f745ea6dd06bdb9c585136a904abdf87d8600ee1769aef2e3",
+     "447d1146833e62f6a93229871030bcd3cc52f67b09bd1fc8dc30753c892e90f5",
+     0,
+     57.34554450687814,
+     16.59638856489113
+    ],
+    "Warm Edit": [
+     "0d0d5a209d96f196c9e3e07ec632bb5738289db639f2fb204a0b1429396e41b1",
+     "f6036f75fc0f573bcc5f7c62f08eca127a881ee6ad961122af6e7e0a0b066ea4",
+     46,
+     41.95764166285926,
+     16.558430210809558
+    ],
+    "Sampled": [
+     "7118b658b2a55716ad608b8fee0584de626f9ecfc0a81cedc16dbafcbb0a1663",
+     "c19100dd72dd28a0169f58fda707956feff944ce0b38091d4db939768f8a5c30",
+     0,
+     81.24076136590023,
+     15.83899159515708
+    ],
+    "Greedy": [
+     "7118b658b2a55716ad608b8fee0584de626f9ecfc0a81cedc16dbafcbb0a1663",
+     "a8031d18999a544ebbf0a4bb5ab958100dc4170b4af941b760dcb7525a1ef764",
+     0,
+     77.49258526035898,
+     13.981130660607654
+    ]
+   },
+   "slots": null,
+   "idle_ticks": 0,
+   "swap_peak": 0,
+   "swap_max": 0,
+   "exit": 0
+  },
+  "2-busy-pr-1": {
+   "rows": {
+    "4K": [
+     "980d4524c059cc28cf5fc713f2a4aa1b570b8a39e180785079015aaa8b57b0b1",
+     "66dd8940c8e29d176e506252ae465b29198804331e60561aac5d87abbe0e5b1f",
+     0,
+     203.31111874480607,
+     10.008729801796813
+    ],
+    "Prose": [
+     "c3d5fcc7455c7ca35d8cd0a9a12fc97152ff94addde2a4b8df0b469e29905e3e",
+     "44154a8b3be54c752ea2fb0ddca8d3a1d279b8e93c4aa3a97e9ac7ccf86728b8",
+     0,
+     77.03960694788738,
+     17.037503667049798
+    ],
+    "Code": [
+     "af08a2c29d70b64556e57aa1f2e417114dedca3bb87a95f9781f37241328b9d3",
+     "cee01fd80359b74a600e9f49a6e2176ea8e2ce6cc2d1681527d8df52338b8a05",
+     0,
+     48.32799151749128,
+     16.053400255357023
+    ],
+    "Edit": [
+     "3f88a1a68d5faa6f745ea6dd06bdb9c585136a904abdf87d8600ee1769aef2e3",
+     "447d1146833e62f6a93229871030bcd3cc52f67b09bd1fc8dc30753c892e90f5",
+     0,
+     61.522703742755226,
+     22.761574490081472
+    ],
+    "Warm Edit": [
+     "0d0d5a209d96f196c9e3e07ec632bb5738289db639f2fb204a0b1429396e41b1",
+     "f6036f75fc0f573bcc5f7c62f08eca127a881ee6ad961122af6e7e0a0b066ea4",
+     46,
+     41.9518355171611,
+     24.555634673980997
+    ],
+    "Sampled": [
+     "7118b658b2a55716ad608b8fee0584de626f9ecfc0a81cedc16dbafcbb0a1663",
+     "c19100dd72dd28a0169f58fda707956feff944ce0b38091d4db939768f8a5c30",
+     0,
+     80.55066505937404,
+     14.619533402451108
+    ],
+    "Greedy": [
+     "7118b658b2a55716ad608b8fee0584de626f9ecfc0a81cedc16dbafcbb0a1663",
+     "a8031d18999a544ebbf0a4bb5ab958100dc4170b4af941b760dcb7525a1ef764",
+     0,
+     80.08480065134113,
+     13.206094396644408
+    ]
+   },
+   "slots": null,
+   "idle_ticks": 0,
+   "swap_peak": 0,
+   "swap_max": 0,
+   "exit": 0
+  },
+  "2-busy-pr-2": {
+   "rows": {
+    "4K": [
+     "980d4524c059cc28cf5fc713f2a4aa1b570b8a39e180785079015aaa8b57b0b1",
+     "66dd8940c8e29d176e506252ae465b29198804331e60561aac5d87abbe0e5b1f",
+     0,
+     203.43527677279135,
+     6.477695388109587
+    ],
+    "Prose": [
+     "c3d5fcc7455c7ca35d8cd0a9a12fc97152ff94addde2a4b8df0b469e29905e3e",
+     "44154a8b3be54c752ea2fb0ddca8d3a1d279b8e93c4aa3a97e9ac7ccf86728b8",
+     0,
+     77.23236751812061,
+     25.804528641393446
+    ],
+    "Code": [
+     "af08a2c29d70b64556e57aa1f2e417114dedca3bb87a95f9781f37241328b9d3",
+     "cee01fd80359b74a600e9f49a6e2176ea8e2ce6cc2d1681527d8df52338b8a05",
+     0,
+     40.1991672395524,
+     18.21462806025299
+    ],
+    "Edit": [
+     "3f88a1a68d5faa6f745ea6dd06bdb9c585136a904abdf87d8600ee1769aef2e3",
+     "447d1146833e62f6a93229871030bcd3cc52f67b09bd1fc8dc30753c892e90f5",
+     0,
+     56.7483304132308,
+     23.0553233979219
+    ],
+    "Warm Edit": [
+     "0d0d5a209d96f196c9e3e07ec632bb5738289db639f2fb204a0b1429396e41b1",
+     "f6036f75fc0f573bcc5f7c62f08eca127a881ee6ad961122af6e7e0a0b066ea4",
+     46,
+     41.253344010798855,
+     26.43283444137444
+    ],
+    "Sampled": [
+     "7118b658b2a55716ad608b8fee0584de626f9ecfc0a81cedc16dbafcbb0a1663",
+     "c19100dd72dd28a0169f58fda707956feff944ce0b38091d4db939768f8a5c30",
+     0,
+     61.08056244343121,
+     15.328477691962732
+    ],
+    "Greedy": [
+     "7118b658b2a55716ad608b8fee0584de626f9ecfc0a81cedc16dbafcbb0a1663",
+     "a8031d18999a544ebbf0a4bb5ab958100dc4170b4af941b760dcb7525a1ef764",
+     0,
+     73.57524442760413,
+     10.004905352985688
+    ]
+   },
+   "slots": null,
+   "idle_ticks": 0,
+   "swap_peak": 0,
+   "swap_max": 0,
+   "exit": 0
+  },
+  "2-busy-pr-3": {
+   "rows": {
+    "4K": [
+     "980d4524c059cc28cf5fc713f2a4aa1b570b8a39e180785079015aaa8b57b0b1",
+     "66dd8940c8e29d176e506252ae465b29198804331e60561aac5d87abbe0e5b1f",
+     0,
+     192.7849142233581,
+     9.970412613623834
+    ],
+    "Prose": [
+     "c3d5fcc7455c7ca35d8cd0a9a12fc97152ff94addde2a4b8df0b469e29905e3e",
+     "44154a8b3be54c752ea2fb0ddca8d3a1d279b8e93c4aa3a97e9ac7ccf86728b8",
+     0,
+     59.661050994955204,
+     26.532619011109055
+    ],
+    "Code": [
+     "af08a2c29d70b64556e57aa1f2e417114dedca3bb87a95f9781f37241328b9d3",
+     "cee01fd80359b74a600e9f49a6e2176ea8e2ce6cc2d1681527d8df52338b8a05",
+     0,
+     48.48462745062343,
+     20.370442225297758
+    ],
+    "Edit": [
+     "3f88a1a68d5faa6f745ea6dd06bdb9c585136a904abdf87d8600ee1769aef2e3",
+     "447d1146833e62f6a93229871030bcd3cc52f67b09bd1fc8dc30753c892e90f5",
+     0,
+     57.15235089380605,
+     21.866046838218928
+    ],
+    "Warm Edit": [
+     "0d0d5a209d96f196c9e3e07ec632bb5738289db639f2fb204a0b1429396e41b1",
+     "f6036f75fc0f573bcc5f7c62f08eca127a881ee6ad961122af6e7e0a0b066ea4",
+     46,
+     40.837844860212726,
+     23.53106378956935
+    ],
+    "Sampled": [
+     "7118b658b2a55716ad608b8fee0584de626f9ecfc0a81cedc16dbafcbb0a1663",
+     "c19100dd72dd28a0169f58fda707956feff944ce0b38091d4db939768f8a5c30",
+     0,
+     78.6164541801489,
+     12.104903720896282
+    ],
+    "Greedy": [
+     "7118b658b2a55716ad608b8fee0584de626f9ecfc0a81cedc16dbafcbb0a1663",
+     "a8031d18999a544ebbf0a4bb5ab958100dc4170b4af941b760dcb7525a1ef764",
+     0,
+     78.66880337130436,
+     15.29762027699644
+    ]
+   },
+   "slots": null,
+   "idle_ticks": 0,
+   "swap_peak": 0,
+   "swap_max": 0,
+   "exit": 0
+  },
+  "2-clean-final-1": {
+   "rows": {
+    "4K": [
+     "980d4524c059cc28cf5fc713f2a4aa1b570b8a39e180785079015aaa8b57b0b1",
+     "66dd8940c8e29d176e506252ae465b29198804331e60561aac5d87abbe0e5b1f",
+     0,
+     202.0672811792474,
+     12.049542682802844
+    ],
+    "Prose": [
+     "c3d5fcc7455c7ca35d8cd0a9a12fc97152ff94addde2a4b8df0b469e29905e3e",
+     "44154a8b3be54c752ea2fb0ddca8d3a1d279b8e93c4aa3a97e9ac7ccf86728b8",
+     0,
+     77.38402250650176,
+     27.318481623914153
+    ],
+    "Code": [
+     "af08a2c29d70b64556e57aa1f2e417114dedca3bb87a95f9781f37241328b9d3",
+     "cee01fd80359b74a600e9f49a6e2176ea8e2ce6cc2d1681527d8df52338b8a05",
+     0,
+     58.0045640494349,
+     22.762701487190974
+    ],
+    "Edit": [
+     "3f88a1a68d5faa6f745ea6dd06bdb9c585136a904abdf87d8600ee1769aef2e3",
+     "447d1146833e62f6a93229871030bcd3cc52f67b09bd1fc8dc30753c892e90f5",
+     0,
+     68.21221255290219,
+     20.09937361457844
+    ],
+    "Warm Edit": [
+     "0d0d5a209d96f196c9e3e07ec632bb5738289db639f2fb204a0b1429396e41b1",
+     "f6036f75fc0f573bcc5f7c62f08eca127a881ee6ad961122af6e7e0a0b066ea4",
+     46,
+     42.783240223047116,
+     25.98886652389006
+    ],
+    "Sampled": [
+     "7118b658b2a55716ad608b8fee0584de626f9ecfc0a81cedc16dbafcbb0a1663",
+     "c19100dd72dd28a0169f58fda707956feff944ce0b38091d4db939768f8a5c30",
+     0,
+     80.24214419664625,
+     16.84043866539492
+    ],
+    "Greedy": [
+     "7118b658b2a55716ad608b8fee0584de626f9ecfc0a81cedc16dbafcbb0a1663",
+     "a8031d18999a544ebbf0a4bb5ab958100dc4170b4af941b760dcb7525a1ef764",
+     0,
+     80.01334211049215,
+     16.969984051688535
+    ]
+   },
+   "slots": null,
+   "idle_ticks": 0,
+   "swap_peak": 0,
+   "swap_max": 0,
+   "exit": 0
+  },
+  "2-clean-final-2": {
+   "rows": {
+    "4K": [
+     "980d4524c059cc28cf5fc713f2a4aa1b570b8a39e180785079015aaa8b57b0b1",
+     "66dd8940c8e29d176e506252ae465b29198804331e60561aac5d87abbe0e5b1f",
+     0,
+     197.55169917573778,
+     11.70587189477751
+    ],
+    "Prose": [
+     "c3d5fcc7455c7ca35d8cd0a9a12fc97152ff94addde2a4b8df0b469e29905e3e",
+     "44154a8b3be54c752ea2fb0ddca8d3a1d279b8e93c4aa3a97e9ac7ccf86728b8",
+     0,
+     74.29544462363562,
+     25.34505896542885
+    ],
+    "Code": [
+     "af08a2c29d70b64556e57aa1f2e417114dedca3bb87a95f9781f37241328b9d3",
+     "cee01fd80359b74a600e9f49a6e2176ea8e2ce6cc2d1681527d8df52338b8a05",
+     0,
+     54.88239577093936,
+     20.75638261678927
+    ],
+    "Edit": [
+     "3f88a1a68d5faa6f745ea6dd06bdb9c585136a904abdf87d8600ee1769aef2e3",
+     "447d1146833e62f6a93229871030bcd3cc52f67b09bd1fc8dc30753c892e90f5",
+     0,
+     31.91551340832017,
+     21.433542221048675
+    ],
+    "Warm Edit": [
+     "0d0d5a209d96f196c9e3e07ec632bb5738289db639f2fb204a0b1429396e41b1",
+     "f6036f75fc0f573bcc5f7c62f08eca127a881ee6ad961122af6e7e0a0b066ea4",
+     46,
+     36.1876547645832,
+     28.839564213708638
+    ],
+    "Sampled": [
+     "7118b658b2a55716ad608b8fee0584de626f9ecfc0a81cedc16dbafcbb0a1663",
+     "c19100dd72dd28a0169f58fda707956feff944ce0b38091d4db939768f8a5c30",
+     0,
+     77.33640815526786,
+     16.629953731202097
+    ],
+    "Greedy": [
+     "7118b658b2a55716ad608b8fee0584de626f9ecfc0a81cedc16dbafcbb0a1663",
+     "a8031d18999a544ebbf0a4bb5ab958100dc4170b4af941b760dcb7525a1ef764",
+     0,
+     77.84684912459355,
+     18.086049620371416
+    ]
+   },
+   "slots": null,
+   "idle_ticks": 0,
+   "swap_peak": 0,
+   "swap_max": 0,
+   "exit": 0
+  },
+  "2-clean-final-3": {
+   "rows": {
+    "4K": [
+     "980d4524c059cc28cf5fc713f2a4aa1b570b8a39e180785079015aaa8b57b0b1",
+     "66dd8940c8e29d176e506252ae465b29198804331e60561aac5d87abbe0e5b1f",
+     0,
+     201.75454513204494,
+     8.323995098450863
+    ],
+    "Prose": [
+     "c3d5fcc7455c7ca35d8cd0a9a12fc97152ff94addde2a4b8df0b469e29905e3e",
+     "44154a8b3be54c752ea2fb0ddca8d3a1d279b8e93c4aa3a97e9ac7ccf86728b8",
+     0,
+     74.62869717762158,
+     28.055299247423406
+    ],
+    "Code": [
+     "af08a2c29d70b64556e57aa1f2e417114dedca3bb87a95f9781f37241328b9d3",
+     "cee01fd80359b74a600e9f49a6e2176ea8e2ce6cc2d1681527d8df52338b8a05",
+     0,
+     56.67641823220954,
+     24.484652567314832
+    ],
+    "Edit": [
+     "3f88a1a68d5faa6f745ea6dd06bdb9c585136a904abdf87d8600ee1769aef2e3",
+     "447d1146833e62f6a93229871030bcd3cc52f67b09bd1fc8dc30753c892e90f5",
+     0,
+     70.26955713748148,
+     24.0172024173002
+    ],
+    "Warm Edit": [
+     "0d0d5a209d96f196c9e3e07ec632bb5738289db639f2fb204a0b1429396e41b1",
+     "f6036f75fc0f573bcc5f7c62f08eca127a881ee6ad961122af6e7e0a0b066ea4",
+     46,
+     38.36265702678129,
+     27.266638059229553
+    ],
+    "Sampled": [
+     "7118b658b2a55716ad608b8fee0584de626f9ecfc0a81cedc16dbafcbb0a1663",
+     "c19100dd72dd28a0169f58fda707956feff944ce0b38091d4db939768f8a5c30",
+     0,
+     79.25005850777087,
+     14.319822972513085
+    ],
+    "Greedy": [
+     "7118b658b2a55716ad608b8fee0584de626f9ecfc0a81cedc16dbafcbb0a1663",
+     "a8031d18999a544ebbf0a4bb5ab958100dc4170b4af941b760dcb7525a1ef764",
+     0,
+     79.03328919399401,
+     15.643630387463794
+    ]
+   },
+   "slots": null,
+   "idle_ticks": 0,
+   "swap_peak": 0,
+   "swap_max": 0,
+   "exit": 0
+  },
+  "2-clean-llama-1": {
+   "rows": {
+    "4K": [
+     "980d4524c059cc28cf5fc713f2a4aa1b570b8a39e180785079015aaa8b57b0b1",
+     "266ca944f9f722d13d27388157bb163c9a25c8e21323e5efec91dcdd5f30e1e0",
+     0,
+     52.93721819105823,
+     5.935800753371831
+    ],
+    "Prose": [
+     "c3d5fcc7455c7ca35d8cd0a9a12fc97152ff94addde2a4b8df0b469e29905e3e",
+     "44154a8b3be54c752ea2fb0ddca8d3a1d279b8e93c4aa3a97e9ac7ccf86728b8",
+     0,
+     47.803432286438166,
+     12.717926694138283
+    ],
+    "Code": [
+     "af08a2c29d70b64556e57aa1f2e417114dedca3bb87a95f9781f37241328b9d3",
+     "d401d8ae38a6663c29080864ace3f7122c932220fa3b39296741d3a2fc5730e5",
+     0,
+     64.08699641112821,
+     11.463511522156432
+    ],
+    "Edit": [
+     "3f88a1a68d5faa6f745ea6dd06bdb9c585136a904abdf87d8600ee1769aef2e3",
+     "9ff35f18f4007efc019058c6fd6b0ec818ede14fa9cb4830c240cb9b1adbc405",
+     0,
+     64.61382005332044,
+     10.79142247760155
+    ],
+    "Warm Edit": [
+     "0d0d5a209d96f196c9e3e07ec632bb5738289db639f2fb204a0b1429396e41b1",
+     "f6036f75fc0f573bcc5f7c62f08eca127a881ee6ad961122af6e7e0a0b066ea4",
+     46,
+     24.487854024403898,
+     11.755428192709333
+    ],
+    "Sampled": [
+     "7118b658b2a55716ad608b8fee0584de626f9ecfc0a81cedc16dbafcbb0a1663",
+     "a857debea8850026ef6dc493bb9107284878ec40c95c720f893ebb24b3c4b84f",
+     0,
+     46.02628758539521,
+     11.955035977107743
+    ],
+    "Greedy": [
+     "7118b658b2a55716ad608b8fee0584de626f9ecfc0a81cedc16dbafcbb0a1663",
+     "2febf30f8960d9f4c9c6aa4d1023ec0bb75e5d6c1bc184bce8db664a1873638f",
+     0,
+     48.46974103309791,
+     11.519866980702282
+    ]
+   },
+   "slots": null,
+   "idle_ticks": 0,
+   "swap_peak": 0,
+   "swap_max": 0,
+   "exit": 0
+  },
+  "2-clean-llama-2": {
+   "rows": {
+    "4K": [
+     "980d4524c059cc28cf5fc713f2a4aa1b570b8a39e180785079015aaa8b57b0b1",
+     "266ca944f9f722d13d27388157bb163c9a25c8e21323e5efec91dcdd5f30e1e0",
+     0,
+     56.44490891450873,
+     5.82729075655716
+    ],
+    "Prose": [
+     "c3d5fcc7455c7ca35d8cd0a9a12fc97152ff94addde2a4b8df0b469e29905e3e",
+     "44154a8b3be54c752ea2fb0ddca8d3a1d279b8e93c4aa3a97e9ac7ccf86728b8",
+     0,
+     49.41095087845612,
+     12.007704648890293
+    ],
+    "Code": [
+     "af08a2c29d70b64556e57aa1f2e417114dedca3bb87a95f9781f37241328b9d3",
+     "d401d8ae38a6663c29080864ace3f7122c932220fa3b39296741d3a2fc5730e5",
+     0,
+     58.346461287122935,
+     13.144442619596095
+    ],
+    "Edit": [
+     "3f88a1a68d5faa6f745ea6dd06bdb9c585136a904abdf87d8600ee1769aef2e3",
+     "9ff35f18f4007efc019058c6fd6b0ec818ede14fa9cb4830c240cb9b1adbc405",
+     0,
+     58.83579313846748,
+     10.616217803665457
+    ],
+    "Warm Edit": [
+     "0d0d5a209d96f196c9e3e07ec632bb5738289db639f2fb204a0b1429396e41b1",
+     "f6036f75fc0f573bcc5f7c62f08eca127a881ee6ad961122af6e7e0a0b066ea4",
+     46,
+     9.386536220631875,
+     10.042043393043674
+    ],
+    "Sampled": [
+     "7118b658b2a55716ad608b8fee0584de626f9ecfc0a81cedc16dbafcbb0a1663",
+     "a857debea8850026ef6dc493bb9107284878ec40c95c720f893ebb24b3c4b84f",
+     0,
+     34.88244615645275,
+     11.159976143495209
+    ],
+    "Greedy": [
+     "7118b658b2a55716ad608b8fee0584de626f9ecfc0a81cedc16dbafcbb0a1663",
+     "2febf30f8960d9f4c9c6aa4d1023ec0bb75e5d6c1bc184bce8db664a1873638f",
+     0,
+     37.30309295930766,
+     10.567167698726712
+    ]
+   },
+   "slots": null,
+   "idle_ticks": 0,
+   "swap_peak": 0,
+   "swap_max": 0,
+   "exit": 0
+  },
+  "2-clean-llama-3": {
+   "rows": {
+    "4K": [
+     "980d4524c059cc28cf5fc713f2a4aa1b570b8a39e180785079015aaa8b57b0b1",
+     "266ca944f9f722d13d27388157bb163c9a25c8e21323e5efec91dcdd5f30e1e0",
+     0,
+     59.37751346021982,
+     5.636813351581577
+    ],
+    "Prose": [
+     "c3d5fcc7455c7ca35d8cd0a9a12fc97152ff94addde2a4b8df0b469e29905e3e",
+     "44154a8b3be54c752ea2fb0ddca8d3a1d279b8e93c4aa3a97e9ac7ccf86728b8",
+     0,
+     52.97532106828519,
+     13.429082218354333
+    ],
+    "Code": [
+     "af08a2c29d70b64556e57aa1f2e417114dedca3bb87a95f9781f37241328b9d3",
+     "d401d8ae38a6663c29080864ace3f7122c932220fa3b39296741d3a2fc5730e5",
+     0,
+     63.216172693275134,
+     13.128667994366555
+    ],
+    "Edit": [
+     "3f88a1a68d5faa6f745ea6dd06bdb9c585136a904abdf87d8600ee1769aef2e3",
+     "9ff35f18f4007efc019058c6fd6b0ec818ede14fa9cb4830c240cb9b1adbc405",
+     0,
+     62.56111609031105,
+     12.09631416394351
+    ],
+    "Warm Edit": [
+     "0d0d5a209d96f196c9e3e07ec632bb5738289db639f2fb204a0b1429396e41b1",
+     "f6036f75fc0f573bcc5f7c62f08eca127a881ee6ad961122af6e7e0a0b066ea4",
+     46,
+     28.434478836623608,
+     11.386312286274423
+    ],
+    "Sampled": [
+     "7118b658b2a55716ad608b8fee0584de626f9ecfc0a81cedc16dbafcbb0a1663",
+     "a857debea8850026ef6dc493bb9107284878ec40c95c720f893ebb24b3c4b84f",
+     0,
+     43.77325454147516,
+     11.867822934080614
+    ],
+    "Greedy": [
+     "7118b658b2a55716ad608b8fee0584de626f9ecfc0a81cedc16dbafcbb0a1663",
+     "2febf30f8960d9f4c9c6aa4d1023ec0bb75e5d6c1bc184bce8db664a1873638f",
+     0,
+     42.22399831104006,
+     12.287444986198611
+    ]
+   },
+   "slots": null,
+   "idle_ticks": 0,
+   "swap_peak": 0,
+   "swap_max": 0,
+   "exit": 0
+  },
+  "2-clean-new-1": {
+   "rows": {
+    "4K": [
+     "980d4524c059cc28cf5fc713f2a4aa1b570b8a39e180785079015aaa8b57b0b1",
+     "66dd8940c8e29d176e506252ae465b29198804331e60561aac5d87abbe0e5b1f",
+     0,
+     94.93336376919227,
+     5.06573094434969
+    ],
+    "Prose": [
+     "c3d5fcc7455c7ca35d8cd0a9a12fc97152ff94addde2a4b8df0b469e29905e3e",
+     "44154a8b3be54c752ea2fb0ddca8d3a1d279b8e93c4aa3a97e9ac7ccf86728b8",
+     0,
+     8.500061126671724,
+     9.921738589990312
+    ],
+    "Code": [
+     "af08a2c29d70b64556e57aa1f2e417114dedca3bb87a95f9781f37241328b9d3",
+     "cee01fd80359b74a600e9f49a6e2176ea8e2ce6cc2d1681527d8df52338b8a05",
+     0,
+     18.614247520515978,
+     9.635556388246062
+    ],
+    "Edit": [
+     "3f88a1a68d5faa6f745ea6dd06bdb9c585136a904abdf87d8600ee1769aef2e3",
+     "447d1146833e62f6a93229871030bcd3cc52f67b09bd1fc8dc30753c892e90f5",
+     0,
+     11.118984243622931,
+     8.621269293857473
+    ],
+    "Warm Edit": [
+     "0d0d5a209d96f196c9e3e07ec632bb5738289db639f2fb204a0b1429396e41b1",
+     "f6036f75fc0f573bcc5f7c62f08eca127a881ee6ad961122af6e7e0a0b066ea4",
+     46,
+     3.863907552364281,
+     8.362114874744375
+    ],
+    "Sampled": [
+     "7118b658b2a55716ad608b8fee0584de626f9ecfc0a81cedc16dbafcbb0a1663",
+     "c19100dd72dd28a0169f58fda707956feff944ce0b38091d4db939768f8a5c30",
+     0,
+     6.665197942691437,
+     12.489030950789132
+    ],
+    "Greedy": [
+     "7118b658b2a55716ad608b8fee0584de626f9ecfc0a81cedc16dbafcbb0a1663",
+     "a8031d18999a544ebbf0a4bb5ab958100dc4170b4af941b760dcb7525a1ef764",
+     0,
+     10.46455120721096,
+     9.164549841808126
+    ]
+   },
+   "slots": null,
+   "idle_ticks": 0,
+   "swap_peak": 0,
+   "swap_max": 0,
+   "exit": 0
+  },
+  "2-clean-old-1": {
+   "rows": {
+    "4K": [
+     "980d4524c059cc28cf5fc713f2a4aa1b570b8a39e180785079015aaa8b57b0b1",
+     "66dd8940c8e29d176e506252ae465b29198804331e60561aac5d87abbe0e5b1f",
+     0,
+     212.48334141302712,
+     9.193215338590667
+    ],
+    "Prose": [
+     "c3d5fcc7455c7ca35d8cd0a9a12fc97152ff94addde2a4b8df0b469e29905e3e",
+     "44154a8b3be54c752ea2fb0ddca8d3a1d279b8e93c4aa3a97e9ac7ccf86728b8",
+     0,
+     76.79274065496935,
+     27.74266965409752
+    ],
+    "Code": [
+     "af08a2c29d70b64556e57aa1f2e417114dedca3bb87a95f9781f37241328b9d3",
+     "cee01fd80359b74a600e9f49a6e2176ea8e2ce6cc2d1681527d8df52338b8a05",
+     0,
+     55.28090651504235,
+     19.32397536787514
+    ],
+    "Edit": [
+     "3f88a1a68d5faa6f745ea6dd06bdb9c585136a904abdf87d8600ee1769aef2e3",
+     "447d1146833e62f6a93229871030bcd3cc52f67b09bd1fc8dc30753c892e90f5",
+     0,
+     57.68782600903216,
+     23.764673052097834
+    ],
+    "Warm Edit": [
+     "0d0d5a209d96f196c9e3e07ec632bb5738289db639f2fb204a0b1429396e41b1",
+     "f6036f75fc0f573bcc5f7c62f08eca127a881ee6ad961122af6e7e0a0b066ea4",
+     46,
+     42.757430870411866,
+     25.493814794223248
+    ],
+    "Sampled": [
+     "7118b658b2a55716ad608b8fee0584de626f9ecfc0a81cedc16dbafcbb0a1663",
+     "c19100dd72dd28a0169f58fda707956feff944ce0b38091d4db939768f8a5c30",
+     0,
+     77.42464611752038,
+     18.044619112380953
+    ],
+    "Greedy": [
+     "7118b658b2a55716ad608b8fee0584de626f9ecfc0a81cedc16dbafcbb0a1663",
+     "a8031d18999a544ebbf0a4bb5ab958100dc4170b4af941b760dcb7525a1ef764",
+     0,
+     59.06057423769484,
+     20.519113176778593
+    ]
+   },
+   "slots": null,
+   "idle_ticks": 0,
+   "swap_peak": 0,
+   "swap_max": 0,
+   "exit": 0
+  },
+  "2-clean-old-2": {
+   "rows": {
+    "4K": [
+     "980d4524c059cc28cf5fc713f2a4aa1b570b8a39e180785079015aaa8b57b0b1",
+     "66dd8940c8e29d176e506252ae465b29198804331e60561aac5d87abbe0e5b1f",
+     0,
+     198.01706797800824,
+     11.402665021604182
+    ],
+    "Prose": [
+     "c3d5fcc7455c7ca35d8cd0a9a12fc97152ff94addde2a4b8df0b469e29905e3e",
+     "44154a8b3be54c752ea2fb0ddca8d3a1d279b8e93c4aa3a97e9ac7ccf86728b8",
+     0,
+     62.72199048487691,
+     27.85691904296531
+    ],
+    "Code": [
+     "af08a2c29d70b64556e57aa1f2e417114dedca3bb87a95f9781f37241328b9d3",
+     "cee01fd80359b74a600e9f49a6e2176ea8e2ce6cc2d1681527d8df52338b8a05",
+     0,
+     58.3000444682055,
+     24.590659331651068
+    ],
+    "Edit": [
+     "3f88a1a68d5faa6f745ea6dd06bdb9c585136a904abdf87d8600ee1769aef2e3",
+     "447d1146833e62f6a93229871030bcd3cc52f67b09bd1fc8dc30753c892e90f5",
+     0,
+     67.44261981173345,
+     26.605872255952335
+    ],
+    "Warm Edit": [
+     "0d0d5a209d96f196c9e3e07ec632bb5738289db639f2fb204a0b1429396e41b1",
+     "f6036f75fc0f573bcc5f7c62f08eca127a881ee6ad961122af6e7e0a0b066ea4",
+     46,
+     42.025219081819685,
+     20.306895999711365
+    ],
+    "Sampled": [
+     "7118b658b2a55716ad608b8fee0584de626f9ecfc0a81cedc16dbafcbb0a1663",
+     "c19100dd72dd28a0169f58fda707956feff944ce0b38091d4db939768f8a5c30",
+     0,
+     78.59140446146226,
+     14.758718261365232
+    ],
+    "Greedy": [
+     "7118b658b2a55716ad608b8fee0584de626f9ecfc0a81cedc16dbafcbb0a1663",
+     "a8031d18999a544ebbf0a4bb5ab958100dc4170b4af941b760dcb7525a1ef764",
+     0,
+     71.98935121175845,
+     20.46833290614643
+    ]
+   },
+   "slots": null,
+   "idle_ticks": 0,
+   "swap_peak": 0,
+   "swap_max": 0,
+   "exit": 0
+  },
+  "2-clean-old-3": {
+   "rows": {
+    "4K": [
+     "980d4524c059cc28cf5fc713f2a4aa1b570b8a39e180785079015aaa8b57b0b1",
+     "66dd8940c8e29d176e506252ae465b29198804331e60561aac5d87abbe0e5b1f",
+     0,
+     202.65124571747253,
+     11.952926292405524
+    ],
+    "Prose": [
+     "c3d5fcc7455c7ca35d8cd0a9a12fc97152ff94addde2a4b8df0b469e29905e3e",
+     "44154a8b3be54c752ea2fb0ddca8d3a1d279b8e93c4aa3a97e9ac7ccf86728b8",
+     0,
+     47.102040720474555,
+     26.93529852665339
+    ],
+    "Code": [
+     "af08a2c29d70b64556e57aa1f2e417114dedca3bb87a95f9781f37241328b9d3",
+     "cee01fd80359b74a600e9f49a6e2176ea8e2ce6cc2d1681527d8df52338b8a05",
+     0,
+     55.45182642862707,
+     24.804769789591635
+    ],
+    "Edit": [
+     "3f88a1a68d5faa6f745ea6dd06bdb9c585136a904abdf87d8600ee1769aef2e3",
+     "447d1146833e62f6a93229871030bcd3cc52f67b09bd1fc8dc30753c892e90f5",
+     0,
+     69.3030125221052,
+     27.04297155391908
+    ],
+    "Warm Edit": [
+     "0d0d5a209d96f196c9e3e07ec632bb5738289db639f2fb204a0b1429396e41b1",
+     "f6036f75fc0f573bcc5f7c62f08eca127a881ee6ad961122af6e7e0a0b066ea4",
+     46,
+     42.47830546466227,
+     21.914561476828798
+    ],
+    "Sampled": [
+     "7118b658b2a55716ad608b8fee0584de626f9ecfc0a81cedc16dbafcbb0a1663",
+     "c19100dd72dd28a0169f58fda707956feff944ce0b38091d4db939768f8a5c30",
+     0,
+     79.60526342723585,
+     14.860309719525615
+    ],
+    "Greedy": [
+     "7118b658b2a55716ad608b8fee0584de626f9ecfc0a81cedc16dbafcbb0a1663",
+     "a8031d18999a544ebbf0a4bb5ab958100dc4170b4af941b760dcb7525a1ef764",
+     0,
+     79.30845429765631,
+     20.406574966568957
+    ]
+   },
+   "slots": null,
+   "idle_ticks": 0,
+   "swap_peak": 0,
+   "swap_max": 0,
+   "exit": 0
+  },
+  "2-clean-plain-1": {
+   "rows": {
+    "4K": [
+     "980d4524c059cc28cf5fc713f2a4aa1b570b8a39e180785079015aaa8b57b0b1",
+     "66dd8940c8e29d176e506252ae465b29198804331e60561aac5d87abbe0e5b1f",
+     0,
+     215.68309610401894,
+     13.585340067005633
+    ],
+    "Prose": [
+     "c3d5fcc7455c7ca35d8cd0a9a12fc97152ff94addde2a4b8df0b469e29905e3e",
+     "44154a8b3be54c752ea2fb0ddca8d3a1d279b8e93c4aa3a97e9ac7ccf86728b8",
+     0,
+     82.85420227695894,
+     16.562404235822875
+    ],
+    "Code": [
+     "af08a2c29d70b64556e57aa1f2e417114dedca3bb87a95f9781f37241328b9d3",
+     "cee01fd80359b74a600e9f49a6e2176ea8e2ce6cc2d1681527d8df52338b8a05",
+     0,
+     59.48599715281233,
+     13.547919551788162
+    ],
+    "Edit": [
+     "3f88a1a68d5faa6f745ea6dd06bdb9c585136a904abdf87d8600ee1769aef2e3",
+     "447d1146833e62f6a93229871030bcd3cc52f67b09bd1fc8dc30753c892e90f5",
+     0,
+     71.94293728943417,
+     15.593043833215045
+    ],
+    "Warm Edit": [
+     "0d0d5a209d96f196c9e3e07ec632bb5738289db639f2fb204a0b1429396e41b1",
+     "f6036f75fc0f573bcc5f7c62f08eca127a881ee6ad961122af6e7e0a0b066ea4",
+     46,
+     43.154336911604645,
+     16.49893993279748
+    ],
+    "Sampled": [
+     "7118b658b2a55716ad608b8fee0584de626f9ecfc0a81cedc16dbafcbb0a1663",
+     "c19100dd72dd28a0169f58fda707956feff944ce0b38091d4db939768f8a5c30",
+     0,
+     82.68843539742136,
+     16.561407815803317
+    ],
+    "Greedy": [
+     "7118b658b2a55716ad608b8fee0584de626f9ecfc0a81cedc16dbafcbb0a1663",
+     "a8031d18999a544ebbf0a4bb5ab958100dc4170b4af941b760dcb7525a1ef764",
+     0,
+     81.49869202167042,
+     16.012572602305198
+    ]
+   },
+   "slots": null,
+   "idle_ticks": 0,
+   "swap_peak": 0,
+   "swap_max": 0,
+   "exit": 0
+  },
+  "2-clean-pr-1": {
+   "rows": {
+    "4K": [
+     "980d4524c059cc28cf5fc713f2a4aa1b570b8a39e180785079015aaa8b57b0b1",
+     "66dd8940c8e29d176e506252ae465b29198804331e60561aac5d87abbe0e5b1f",
+     0,
+     207.7561336040124,
+     9.616265671052691
+    ],
+    "Prose": [
+     "c3d5fcc7455c7ca35d8cd0a9a12fc97152ff94addde2a4b8df0b469e29905e3e",
+     "44154a8b3be54c752ea2fb0ddca8d3a1d279b8e93c4aa3a97e9ac7ccf86728b8",
+     0,
+     79.44368537894582,
+     25.93361660696592
+    ],
+    "Code": [
+     "af08a2c29d70b64556e57aa1f2e417114dedca3bb87a95f9781f37241328b9d3",
+     "cee01fd80359b74a600e9f49a6e2176ea8e2ce6cc2d1681527d8df52338b8a05",
+     0,
+     35.976028838733114,
+     24.013583025092125
+    ],
+    "Edit": [
+     "3f88a1a68d5faa6f745ea6dd06bdb9c585136a904abdf87d8600ee1769aef2e3",
+     "447d1146833e62f6a93229871030bcd3cc52f67b09bd1fc8dc30753c892e90f5",
+     0,
+     63.93827854496993,
+     25.587350589599467
+    ],
+    "Warm Edit": [
+     "0d0d5a209d96f196c9e3e07ec632bb5738289db639f2fb204a0b1429396e41b1",
+     "f6036f75fc0f573bcc5f7c62f08eca127a881ee6ad961122af6e7e0a0b066ea4",
+     46,
+     42.990386999402354,
+     27.75151679687525
+    ],
+    "Sampled": [
+     "7118b658b2a55716ad608b8fee0584de626f9ecfc0a81cedc16dbafcbb0a1663",
+     "c19100dd72dd28a0169f58fda707956feff944ce0b38091d4db939768f8a5c30",
+     0,
+     81.83065892133244,
+     16.04096866069436
+    ],
+    "Greedy": [
+     "7118b658b2a55716ad608b8fee0584de626f9ecfc0a81cedc16dbafcbb0a1663",
+     "a8031d18999a544ebbf0a4bb5ab958100dc4170b4af941b760dcb7525a1ef764",
+     0,
+     81.91323718322448,
+     16.994141041340207
+    ]
+   },
+   "slots": null,
+   "idle_ticks": 0,
+   "swap_peak": 0,
+   "swap_max": 0,
+   "exit": 0
+  },
+  "2-clean-pr-2": {
+   "rows": {
+    "4K": [
+     "980d4524c059cc28cf5fc713f2a4aa1b570b8a39e180785079015aaa8b57b0b1",
+     "66dd8940c8e29d176e506252ae465b29198804331e60561aac5d87abbe0e5b1f",
+     0,
+     201.41304581484934,
+     8.99260531208326
+    ],
+    "Prose": [
+     "c3d5fcc7455c7ca35d8cd0a9a12fc97152ff94addde2a4b8df0b469e29905e3e",
+     "44154a8b3be54c752ea2fb0ddca8d3a1d279b8e93c4aa3a97e9ac7ccf86728b8",
+     0,
+     77.23928777696878,
+     27.494214155520854
+    ],
+    "Code": [
+     "af08a2c29d70b64556e57aa1f2e417114dedca3bb87a95f9781f37241328b9d3",
+     "cee01fd80359b74a600e9f49a6e2176ea8e2ce6cc2d1681527d8df52338b8a05",
+     0,
+     56.98721973267305,
+     19.39234420321111
+    ],
+    "Edit": [
+     "3f88a1a68d5faa6f745ea6dd06bdb9c585136a904abdf87d8600ee1769aef2e3",
+     "447d1146833e62f6a93229871030bcd3cc52f67b09bd1fc8dc30753c892e90f5",
+     0,
+     70.17058606763318,
+     25.887202956871704
+    ],
+    "Warm Edit": [
+     "0d0d5a209d96f196c9e3e07ec632bb5738289db639f2fb204a0b1429396e41b1",
+     "f6036f75fc0f573bcc5f7c62f08eca127a881ee6ad961122af6e7e0a0b066ea4",
+     46,
+     41.5817680817279,
+     32.50366114213574
+    ],
+    "Sampled": [
+     "7118b658b2a55716ad608b8fee0584de626f9ecfc0a81cedc16dbafcbb0a1663",
+     "c19100dd72dd28a0169f58fda707956feff944ce0b38091d4db939768f8a5c30",
+     0,
+     79.68985255829016,
+     16.649161062353542
+    ],
+    "Greedy": [
+     "7118b658b2a55716ad608b8fee0584de626f9ecfc0a81cedc16dbafcbb0a1663",
+     "a8031d18999a544ebbf0a4bb5ab958100dc4170b4af941b760dcb7525a1ef764",
+     0,
+     79.59443044567924,
+     12.58809028551904
+    ]
+   },
+   "slots": null,
+   "idle_ticks": 0,
+   "swap_peak": 0,
+   "swap_max": 0,
+   "exit": 0
+  },
+  "2-clean-pr-3": {
+   "rows": {
+    "4K": [
+     "980d4524c059cc28cf5fc713f2a4aa1b570b8a39e180785079015aaa8b57b0b1",
+     "66dd8940c8e29d176e506252ae465b29198804331e60561aac5d87abbe0e5b1f",
+     0,
+     201.37140854309794,
+     11.894062567150579
+    ],
+    "Prose": [
+     "c3d5fcc7455c7ca35d8cd0a9a12fc97152ff94addde2a4b8df0b469e29905e3e",
+     "44154a8b3be54c752ea2fb0ddca8d3a1d279b8e93c4aa3a97e9ac7ccf86728b8",
+     0,
+     77.99992720378224,
+     27.441813350155254
+    ],
+    "Code": [
+     "af08a2c29d70b64556e57aa1f2e417114dedca3bb87a95f9781f37241328b9d3",
+     "cee01fd80359b74a600e9f49a6e2176ea8e2ce6cc2d1681527d8df52338b8a05",
+     0,
+     54.32095523822919,
+     23.738026733423485
+    ],
+    "Edit": [
+     "3f88a1a68d5faa6f745ea6dd06bdb9c585136a904abdf87d8600ee1769aef2e3",
+     "447d1146833e62f6a93229871030bcd3cc52f67b09bd1fc8dc30753c892e90f5",
+     0,
+     70.36363755036221,
+     27.120945931268032
+    ],
+    "Warm Edit": [
+     "0d0d5a209d96f196c9e3e07ec632bb5738289db639f2fb204a0b1429396e41b1",
+     "f6036f75fc0f573bcc5f7c62f08eca127a881ee6ad961122af6e7e0a0b066ea4",
+     46,
+     42.18496775314774,
+     29.149927332282797
+    ],
+    "Sampled": [
+     "7118b658b2a55716ad608b8fee0584de626f9ecfc0a81cedc16dbafcbb0a1663",
+     "c19100dd72dd28a0169f58fda707956feff944ce0b38091d4db939768f8a5c30",
+     0,
+     78.86500015457541,
+     13.71748157198991
+    ],
+    "Greedy": [
+     "7118b658b2a55716ad608b8fee0584de626f9ecfc0a81cedc16dbafcbb0a1663",
+     "a8031d18999a544ebbf0a4bb5ab958100dc4170b4af941b760dcb7525a1ef764",
+     0,
+     80.17806035275208,
+     17.612670647436744
+    ]
+   },
+   "slots": null,
+   "idle_ticks": 0,
+   "swap_peak": 0,
+   "swap_max": 0,
+   "exit": 0
+  }
+ },
+ "replay": {
+  "replay-0-final": [
+   "prefill (42, Some(\"7ea57aa246b1aefae718a7262069b3da8dfe1a385183a4409aefee5b6cedc829\")) experts Some((224, 256))",
+   "state e482edf2dc4d06fe08f34a33711c275a5e79da66f22a8331904b1a6705f6c924",
+   "width 2 17fc19dfe3b13b9e4cb7e50452328b3b0351492731ec6dd3381293b508773693",
+   "width 4 ad17ce0a474ab14913fc64b6e18db26fa8dd47fe6026a3dc81ea93ddc6a719a5",
+   "width 8 1b237d8e4d5b1709fa852c9b977b3ae7d6e84e2987b6d9a1aef967f28fce3c70",
+   "width 25 4e94b587142ed67707adc985b938e3949cbc9936c517a785485f56d6755eefae",
+   "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 606 filtered out; finished in 166.62s"
+  ],
+  "replay-0-old": [
+   "prefill (42, Some(\"7ea57aa246b1aefae718a7262069b3da8dfe1a385183a4409aefee5b6cedc829\")) experts Some((224, 256))",
+   "state e482edf2dc4d06fe08f34a33711c275a5e79da66f22a8331904b1a6705f6c924",
+   "width 2 17fc19dfe3b13b9e4cb7e50452328b3b0351492731ec6dd3381293b508773693",
+   "width 4 ad17ce0a474ab14913fc64b6e18db26fa8dd47fe6026a3dc81ea93ddc6a719a5",
+   "width 8 1b237d8e4d5b1709fa852c9b977b3ae7d6e84e2987b6d9a1aef967f28fce3c70",
+   "width 25 4e94b587142ed67707adc985b938e3949cbc9936c517a785485f56d6755eefae",
+   "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 605 filtered out; finished in 165.90s"
+  ],
+  "replay-0-pr": [
+   "prefill (42, Some(\"7ea57aa246b1aefae718a7262069b3da8dfe1a385183a4409aefee5b6cedc829\")) experts Some((224, 256))",
+   "state e482edf2dc4d06fe08f34a33711c275a5e79da66f22a8331904b1a6705f6c924",
+   "width 2 17fc19dfe3b13b9e4cb7e50452328b3b0351492731ec6dd3381293b508773693",
+   "width 4 ad17ce0a474ab14913fc64b6e18db26fa8dd47fe6026a3dc81ea93ddc6a719a5",
+   "width 8 1b237d8e4d5b1709fa852c9b977b3ae7d6e84e2987b6d9a1aef967f28fce3c70",
+   "width 25 4e94b587142ed67707adc985b938e3949cbc9936c517a785485f56d6755eefae",
+   "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 605 filtered out; finished in 174.44s"
+  ],
+  "replay-1-audit": [
+   "96 rows x 130560 logits identical",
+   "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 606 filtered out; finished in 6.92s"
+  ],
+  "replay-1-final": [
+   "96 rows x 130560 logits identical",
+   "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 606 filtered out; finished in 7.34s"
+  ],
+  "replay-2-audit": [
+   "96 rows x 166144 logits identical",
+   "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 606 filtered out; finished in 12.28s"
+  ],
+  "replay-2-final": [
+   "96 rows x 166144 logits identical",
+   "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 606 filtered out; finished in 15.12s"
+  ]
+ }
+}
