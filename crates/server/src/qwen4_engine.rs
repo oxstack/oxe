@@ -469,6 +469,7 @@ impl Qwen4SpecCost {
 /// persistent 32K-token cross-turn 5-gram history ring that survives `reset()`.
 /// Proposes up to `PL_MAX_DEPTH` tokens without a neural draft call.
 struct PromptLookup {
+    high: model::dflash::CommittedDraftIds,
     race: native_sam::Race,
     native_sam: Option<model::dflash::SuffixAutomaton>,
     toks: Vec<u32>,
@@ -485,6 +486,7 @@ struct PromptLookup {
 impl PromptLookup {
     fn new() -> Self {
         Self {
+            high: Default::default(),
             race: Default::default(),
             native_sam: None,
             toks: Vec::new(),
@@ -618,6 +620,7 @@ impl PromptLookup {
         self.history_owner = key.cloned();
         self.hist_toks.clear();
         self.hist_idx5.clear();
+        self.high = Default::default();
         self.toks.clear();
         true
     }
@@ -671,6 +674,7 @@ impl PromptLookup {
         if let Some(sam) = &mut self.native_sam {
             sam.reset();
         }
+        self.high = Default::default();
         self.toks.clear();
         self.idx5.clear();
         self.idx4.clear();
@@ -682,6 +686,9 @@ impl PromptLookup {
     fn push(&mut self, t: u32) {
         if let Some(sam) = &mut self.native_sam {
             sam.extend(t);
+        }
+        if cfg!(test) || spec_tree::LINUX_ARM {
+            self.high.commit(t);
         }
         self.toks.push(t);
         let n = self.toks.len();
@@ -733,6 +740,12 @@ impl PromptLookup {
             self.clear();
         } else if len < self.toks.len() {
             self.toks.truncate(len);
+            self.high = Default::default();
+            if cfg!(test) || spec_tree::LINUX_ARM {
+                for &id in &self.toks {
+                    self.high.commit(id);
+                }
+            }
             if let Some(sam) = &mut self.native_sam {
                 sam.rewind(len);
             }
@@ -1076,7 +1089,7 @@ impl Qwen4Mtp {
             budget,
             trace_tree: std::env::var_os("OXE_MTP_TREE_TRACE").is_some(),
             price_resident_tree: budget.is_some()
-                && std::env::var("OXE_MTP_TREE_RESIDENT").as_deref() == Ok("1"),
+                && std::env::var("OXE_MTP_TREE_RESIDENT").as_deref() != Ok("0"),
             depth: depth.clamp(1, max_depth),
             max_depth,
             pending_h: vec![0.0; h_dim],
@@ -3420,7 +3433,7 @@ impl Qwen4Engine {
                     let h_dim = ctx.h_dim();
                     let d = spec_depth.clamp(1, if spec_tree::budget().is_some() { 5 } else { 4 });
                     eprintln!(
-                        "qwen4-mtp: enabled built-in blk.40 head (depth={d}, h_dim={h_dim}, draft_vocab=16384)"
+                        "qwen4-mtp: enabled built-in blk.40 head (depth={d}, h_dim={h_dim}, restricted draft vocab)"
                     );
                     Some(Qwen4Mtp::new(h_dim, d, d))
                 }
@@ -5796,7 +5809,13 @@ impl Qwen4Engine {
             &self.lexicon,
             wide_greedy,
         );
-        let wide_copy = if wide_greedy {
+        let cpu_copy = cpu_tree
+            && self.strict_greedy
+            && !self.is_fast_mode_active()
+            && choose.is_none()
+            && sampler.is_none()
+            && triple.is_none();
+        let wide_copy = if wide_greedy || cpu_copy {
             native_sam::Race::confident_copy(&copies)
         } else {
             None
@@ -5842,6 +5861,9 @@ impl Qwen4Engine {
                             toks_out: &mut [i32],
                             probs_out: &mut [f32]|
          -> Result<()> {
+            if spec_tree::LINUX_ARM {
+                this.ctx.mtp_recent(this.lookup.high.ids());
+            }
             let fused_i0 = {
                 let m = this.mtp.as_mut().unwrap();
                 let can_fuse = matches!(
@@ -5935,11 +5957,10 @@ impl Qwen4Engine {
             let m = self.mtp.as_mut().unwrap();
             let h = m.h_dim;
             let mut plan = spec_tree::Plan::new(token, choose.is_some() || sampler.is_some());
-            if cpu_tree && self.threads >= 12 && m.price_resident_tree {
-                plan.price_draft(
-                    self.spec_cost.mtp_draft_ms(),
-                    self.spec_cost.predict_verify_ms(1) as f32,
-                );
+            let pricing = cpu_tree && m.price_resident_tree;
+            let explore = pricing && m.calibration.explore();
+            if pricing && !explore {
+                plan.allow_narrow();
             }
             plan.expand(&m.calibration, 0, &ids, &probs);
             // Scratch KV cells are distinct even when two siblings share a position.
@@ -5947,7 +5968,20 @@ impl Qwen4Engine {
             let mut slot = [0usize; model::dflash::TREE_DP_MAX_CAND];
             let mut used = 0;
             for d in 1..depth {
-                let beam = plan.beam(d, avail - used);
+                let mut beam = plan.beam(d, avail - used);
+                if pricing && !explore && !beam.is_empty() {
+                    plan.trim_beam(
+                        &mut beam,
+                        &m.calibration,
+                        width,
+                        started.elapsed().as_secs_f64() * 1e3,
+                        f64::from(self.spec_cost.mtp_draft_ms()),
+                        |n, s| self.spec_cost.predict_verify_tree_ms(n, s),
+                    );
+                    if beam.is_empty() {
+                        m.calibration.skipped_depths += (depth - d) as u64;
+                    }
+                }
                 let count = beam.len();
                 if count == 0 {
                     break;
@@ -5988,8 +6022,9 @@ impl Qwen4Engine {
                         &mut m.h_batch_out,
                     )
                     .map_err(EngineError)?;
-                self.spec_cost
-                    .observe_draft(td.elapsed().as_secs_f64() * 1e3);
+                let ms = td.elapsed().as_secs_f64() * 1e3;
+                m.calibration.observe_batch(count, ms);
+                self.spec_cost.observe_draft(ms);
                 for (j, &node) in beam.iter().enumerate() {
                     m.h_tree[slot[node] * h..][..h].copy_from_slice(&m.h_batch_out[j * h..][..h]);
                     plan.expand(&m.calibration, node, &outputs[j * 3..], &scores[j * 3..]);
@@ -6680,6 +6715,19 @@ impl Qwen4Engine {
             self.lookup.observe(pl_branch_len, pl_acc);
         }
         if let Some(m) = &mut self.mtp {
+            let cal = &mut m.calibration;
+            if !ran_mtp_root && used_pl && mtp_best.is_some() && triple.is_none() {
+                cal.bypassed += 1;
+            }
+            if ran_mtp_root && spec_tree::LINUX_ARM {
+                cal.high_hits += u64::from(self.ctx.mtp_recent_hits());
+            }
+            if m.trace_tree {
+                eprintln!(
+                    "mtp-adaptive bypassed={} skipped_depths={} high_hits={}",
+                    cal.bypassed, cal.skipped_depths, cal.high_hits
+                );
+            }
             if m.trace_tree && planned.is_none() {
                 eprintln!("mtp-tree {n} {commit_m} [-1, -1, -1, -1, -1]");
             }
@@ -7995,6 +8043,30 @@ impl Qwen4Engine {
 #[cfg(all(test, feature = "flash-npu"))]
 #[path = "tests_qwen4_strict_gate.rs"]
 mod qwen4_strict_gate;
+
+#[test]
+fn adaptive_mtp_rewind_and_sam_bypass() {
+    let mut lookup = PromptLookup::new();
+    lookup.native_sam = Some(model::dflash::SuffixAutomaton::new());
+    lookup.extend(&[50000, 2, 60000, 50000, 70000]);
+    lookup.truncate(3);
+    assert_eq!(lookup.high.ids(), &[50000, 60000]);
+    lookup.clear();
+    assert!(lookup.high.ids().is_empty());
+    let race = native_sam::Race::default();
+    let short = race.candidate(0, 8, vec![1; 8]);
+    assert!(native_sam::Race::confident_copy(&[Some(short), None]).is_none());
+    for source in 0..2 {
+        let mut copies = [None, None];
+        copies[source] = Some(race.candidate(source, 64, vec![2; 4]));
+        let (winner, k) = native_sam::Race::confident_copy(&copies).unwrap();
+        assert_eq!((winner, k), (source, 4));
+        assert_eq!(
+            spec_tree::cpu_width(10, true, true, Some(k), 4., false),
+            None
+        );
+    }
+}
 
 #[cfg(test)]
 mod tests {

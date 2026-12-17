@@ -48,11 +48,25 @@ pub(super) struct Calibration {
     // across fewer rows and would bias its own cost estimate upward.
     wide_ms_per_row: Option<f64>,
     narrow_windows: u8,
+    lane_ms: [Option<f64>; 3],
+    rounds: u32,
+    pub bypassed: u64,
+    pub skipped_depths: u64,
+    pub high_hits: u64,
     // Separate by sampling mode, rank and confidence quintile.
     bins: [[(u32, u32); 15]; 2],
 }
 
 impl Calibration {
+    pub fn observe_batch(&mut self, lanes: usize, ms: f64) {
+        let v = &mut self.lane_ms[lanes - 1];
+        *v = Some(v.map_or(ms, |old| old * 0.8 + ms * 0.2));
+    }
+    pub fn explore(&mut self) -> bool {
+        self.rounds = self.rounds.wrapping_add(1);
+        self.rounds.is_multiple_of(16)
+    }
+
     pub fn observe_verify(&mut self, rows: usize, ms: f64) {
         if rows >= 6 {
             self.narrow_windows = 0;
@@ -90,7 +104,7 @@ pub(super) struct Plan {
     c: CandidateTree,
     bin: [Option<usize>; TREE_DP_MAX_CAND],
     sampled: bool,
-    min_reach: Option<f32>,
+    narrow: bool,
 }
 
 impl Plan {
@@ -99,14 +113,11 @@ impl Plan {
             c: CandidateTree::root_only(root),
             bin: [None; TREE_DP_MAX_CAND],
             sampled,
-            min_reach: None,
+            narrow: false,
         }
     }
-    // Spending another draft call only pays when the branch saves enough
-    // target work. Use the root verify price as an optimistic saving, with
-    // two tokens per step as a conservative estimate of current throughput.
-    pub fn price_draft(&mut self, draft_ms: f32, verify_ms: f32) {
-        self.min_reach = Some((2. * draft_ms / verify_ms.max(0.01)).clamp(0.05, 0.5));
+    pub fn allow_narrow(&mut self) {
+        self.narrow = true;
     }
     pub fn expand(&mut self, cal: &Calibration, parent: usize, tokens: &[i32], probs: &[f32]) {
         let mut remaining = 1.;
@@ -161,12 +172,51 @@ impl Plan {
         nodes.sort_by(|&i, &j| scores[j].total_cmp(&scores[i]));
         if let Some(&best) = nodes.first() {
             // Spend parallel work on competitive alternatives at ambiguous prefixes.
-            nodes.retain(|&i| {
-                scores[i] * 4. >= scores[best] && scores[i] >= self.min_reach.unwrap_or(0.)
-            });
+            nodes.retain(|&i| scores[i] * 4. >= scores[best]);
         }
         nodes.truncate(cap.min(if depth == 1 { 3 } else { 2 }));
         nodes
+    }
+    /// Project a single continuation per lane using the calibrated conditional
+    /// probability of its incoming edge. Repack to charge for displaced rows
+    /// and changed sibling counts even when the verify budget is already full.
+    pub fn trim_beam(
+        &self,
+        beam: &mut Vec<usize>,
+        cal: &Calibration,
+        width: usize,
+        spent: f64,
+        prior: f64,
+        verify: impl Fn(usize, usize) -> f64,
+    ) {
+        let Some((_, mut best)) = Self::priced(&self.c, width, 5, 2, |n, s| spent + verify(n, s))
+        else {
+            beam.clear();
+            return;
+        };
+        let mut keep = 0;
+        let mut projected = self.c;
+        for (j, &i) in beam.iter().enumerate() {
+            let reach = self.c.raw_survivals[i];
+            let conditional = reach / self.c.raw_survivals[self.parent(i)];
+            if j == 0 && conditional < 0.6 {
+                break;
+            }
+            if projected.push(i, u32::MAX, reach * conditional).is_none() {
+                break;
+            }
+            let extra = cal.lane_ms[j].unwrap_or(prior * (1. + 0.25 * j as f64));
+            // R_next > R_current iff delta_expected > R_current * delta_ms.
+            if let Some((_, rate)) =
+                Self::priced(&projected, width, 5, 2, |n, s| spent + extra + verify(n, s))
+            {
+                if rate > best {
+                    best = rate;
+                    keep = j + 1;
+                }
+            }
+        }
+        beam.truncate(keep);
     }
     pub fn pack(
         &self,
@@ -174,29 +224,35 @@ impl Plan {
         depth: usize,
         cost: impl Fn(usize, usize) -> f64,
     ) -> Option<Tree> {
-        let tree = Tree::pack(&self.c, width, depth)?;
-        // Resident verification can be cheaper at small widths. Always
-        // explore one child when available. Keep the original floor elsewhere.
-        let floor = if self.min_reach.is_some() { 2 } else { 6 };
-        let mut src = [0; model::spec_tree::LANES];
+        let floor = if self.narrow { 2 } else { 6 };
+        let (n, _) = Self::priced(&self.c, width, depth, floor, cost)?;
+        Tree::pack(&self.c, n, depth)
+    }
+    fn priced(
+        c: &CandidateTree,
+        width: usize,
+        depth: usize,
+        floor: usize,
+        cost: impl Fn(usize, usize) -> f64,
+    ) -> Option<(usize, f64)> {
+        let (tree, src) = Tree::pack_ordered(c, width, depth)?;
         let mut children = 0u16;
         let mut siblings = 0;
         let mut expected = 1.;
-        let mut best = (0., tree.tokens().len());
-        for i in 1..tree.tokens().len() {
+        let mut best = (tree.tokens().len(), 0.);
+        for (i, &node) in src.iter().enumerate().take(tree.tokens().len()).skip(1) {
             let p = tree.parents()[i] as usize;
-            src[i] = self.child(src[p], tree.tokens()[i])?;
             siblings += usize::from(children & (1 << p) != 0);
             children |= 1 << p;
-            expected += f64::from(self.c.raw_survivals[src[i]]);
+            expected += f64::from(c.raw_survivals[node]);
             if i + 1 >= floor {
                 let rate = expected / cost(i + 1, siblings).max(0.001);
-                if rate > best.0 {
-                    best = (rate, i + 1)
+                if rate > best.1 {
+                    best = (i + 1, rate)
                 }
             }
         }
-        Tree::pack(&self.c, best.1, depth)
+        Some(best)
     }
     // Only visited parents have an observed target. Include unselected alternatives
     // at those parents, never count an unreachable descendant as a rejection.
@@ -226,6 +282,67 @@ impl Plan {
     }
 }
 
+#[test]
+fn adaptive_mtp_lane_prices_and_calibration() {
+    let mut cal = Calibration::default();
+    let mut plan = Plan::new(0, false);
+    plan.expand(&cal, 0, &[1, 2, 3], &[0.62, 0.20, 0.18]);
+    for lanes in 1..=3 {
+        cal.observe_batch(lanes, 1.);
+    }
+    let pick = |cal: &Calibration| {
+        let mut beam = plan.beam(1, 3);
+        plan.trim_beam(&mut beam, cal, 10, 1., 1., |_, siblings| {
+            40. + siblings as f64
+        });
+        beam.len()
+    };
+    assert_eq!(pick(&cal), 3);
+    cal.observe_batch(3, 100.);
+    assert_eq!(pick(&cal), 2);
+    cal.observe_batch(2, 100.);
+    assert_eq!(pick(&cal), 1);
+    for _ in 0..8 {
+        plan.observe(&mut cal, &[4]);
+    }
+    let mut calibrated = Plan::new(0, false);
+    calibrated.expand(&cal, 0, &[1], &[0.62]);
+    let mut b = calibrated.beam(1, 3);
+    calibrated.trim_beam(&mut b, &cal, 10, 1., 1., |_, _| 40.);
+    assert!(b.is_empty());
+}
+
+#[test]
+fn adaptive_mtp_margins() {
+    let mut cal = Calibration::default();
+    for _ in 0..15 {
+        assert!(!cal.explore())
+    }
+    assert!(cal.explore());
+    for (p, expected) in [(0.55, 1), (0.98, 5)] {
+        let mut plan = Plan::new(0, false);
+        plan.allow_narrow();
+        for d in 1..=5 {
+            plan.expand(&cal, d - 1, &[d as i32], &[p]);
+            let mut b = plan.beam(d, 3);
+            plan.trim_beam(&mut b, &cal, 10, 2. * d as f64, 2., |n, _| {
+                40. + n as f64 * 3.
+            });
+            if b.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(plan.c.len, expected + 1);
+    }
+    let mut plan = Plan::new(0, false);
+    plan.expand(&cal, 0, &[1, 2], &[0.7, 0.3]);
+    cal.observe_batch(1, 100.);
+    cal.observe_batch(2, 120.);
+    let mut b = plan.beam(1, 3);
+    plan.trim_beam(&mut b, &cal, 10, 2., 2., |_, _| 40.);
+    assert!(b.is_empty());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -235,11 +352,12 @@ mod tests {
     fn resident_cost_limits_branches_and_allows_narrow_verification() {
         let mut plan = Plan::new(0, true);
         plan.expand(&Calibration::default(), 0, &[1, 2, 3], &[0.5, 0.3, 0.2]);
-        plan.price_draft(5., 40.);
-        assert_eq!(plan.beam(1, 3), [1, 2]);
+        plan.allow_narrow();
+        let mut beam = plan.beam(1, 3);
+        plan.trim_beam(&mut beam, &Calibration::default(), 10, 2., 2., |_, _| 40.);
+        assert!(beam.is_empty());
         let narrow = plan.pack(10, 5, |n, _| n as f64).unwrap();
         assert_eq!(narrow.tokens(), &[0, 1]);
-        plan.price_draft(1., 40.);
         assert_eq!(plan.beam(1, 3), [1, 2, 3]);
         assert_eq!(plan.pack(10, 5, |_, _| 1.).unwrap().tokens().len(), 4);
     }

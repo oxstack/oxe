@@ -24,6 +24,15 @@ impl Tree {
     /// by parent mass (merged hints can be overconfident). Recompute depth.
     /// Width must already account for available context and scratch lanes.
     pub fn pack(c: &CandidateTree, width: usize, max_depth: usize) -> Option<Self> {
+        Self::pack_ordered(c, width, max_depth).map(|(tree, _)| tree)
+    }
+
+    /// Return original candidate indices alongside lanes for marginal pricing.
+    pub fn pack_ordered(
+        c: &CandidateTree,
+        width: usize,
+        max_depth: usize,
+    ) -> Option<(Self, [usize; LANES])> {
         if !(1..=TREE_DP_MAX_CAND).contains(&c.len) || width == 0 || c.parents[0] != -1 {
             return None;
         }
@@ -69,7 +78,7 @@ impl Tree {
                 tree.children[p] |= 1 << i;
             }
         }
-        Some(tree)
+        Some((tree, order))
     }
 
     /// Import the topology already chosen by the Qwen4 graph cost model.
@@ -287,6 +296,28 @@ fn categorical(weights: impl Iterator<Item = (u32, f64)>, total: f64, uniform: f
         }
     }
     last.expect("empty categorical distribution")
+}
+
+#[test]
+fn adaptive_mtp_strict_target_bits() {
+    // A single ULP separates the winner from the repeated high-ID proposal.
+    let logits = [1.0f32, f32::from_bits(1.0f32.to_bits() + 1)];
+    let bits = logits.map(f32::to_bits);
+    for proposed in [49152, 49153] {
+        let mut candidates = CandidateTree::root_only(3);
+        candidates.push(0, proposed, 0.99).unwrap();
+        let tree = Tree::pack(&candidates, 2, 1).unwrap();
+        let path = tree.walk(|lane, _| {
+            if lane == 0 {
+                49152 + u32::from(logits[1] > logits[0])
+            } else {
+                7
+            }
+        });
+        assert_eq!(path.output()[0], 49153);
+        assert_eq!(path.lanes().len(), if proposed == 49153 { 2 } else { 1 });
+        assert_eq!(logits.map(f32::to_bits), bits);
+    }
 }
 
 #[cfg(test)]

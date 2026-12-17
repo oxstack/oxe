@@ -20904,6 +20904,49 @@ impl DFlash2Driver {
     }
 }
 
+/// Distinct high IDs in least-to-most recently committed order. Rebuild
+/// from the retained prefix after rewind, never from proposed tree rows.
+#[derive(Default)]
+pub struct CommittedDraftIds {
+    ids: Vec<u32>,
+}
+
+impl CommittedDraftIds {
+    pub const PREFIX: u32 = 49_152;
+
+    pub fn commit(&mut self, id: u32) {
+        if id < Self::PREFIX || id > i32::MAX as u32 {
+            return;
+        }
+        if let Some(i) = self.ids.iter().position(|&old| old == id) {
+            self.ids.remove(i);
+        } else if self.ids.len() == 64 {
+            self.ids.remove(0);
+        }
+        self.ids.push(id);
+    }
+
+    pub fn ids(&self) -> &[u32] {
+        &self.ids
+    }
+}
+
+#[test]
+fn adaptive_mtp_committed_ids() {
+    let mut ids = CommittedDraftIds::default();
+    ids.commit(49151);
+    ids.commit(u32::MAX);
+    assert!(ids.ids().is_empty());
+    for t in 49152..49216 {
+        ids.commit(t);
+    }
+    ids.commit(49152);
+    ids.commit(49216);
+    assert_eq!(ids.ids().len(), 64);
+    assert_eq!(ids.ids()[0], 49154);
+    assert_eq!(&ids.ids()[62..], &[49152, 49216]);
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -20929,6 +20972,80 @@ mod tests {
     use crate::testkit::{mini_minicpm5_model, GgufWriter};
     use crate::weights::LoadOptions;
     use sched::Pool;
+
+    #[test]
+    #[cfg_attr(not(target_arch = "aarch64"), ignore = "needs native target kernels")]
+    fn adaptive_mtp_target_replay_bits() {
+        use crate::spec_tree::Tree;
+        let file =
+            std::env::temp_dir().join(format!("oxe-adaptive-mtp-{}.gguf", std::process::id()));
+        mini_minicpm5_model(&file);
+        let g = gguf::Gguf::open(&file).unwrap();
+        let desc = crate::desc::ModelDesc::from_header(&g.header).unwrap();
+        let plan = crate::plan::Plan::build(&g.header, &desc, 2, 128).unwrap();
+        let ws = crate::weights::WeightStore::load(
+            g,
+            &plan,
+            &LoadOptions {
+                backing: crate::weights::Backing::Anon,
+                verify: crate::weights::Verify::None,
+                threads: 2,
+                progress: false,
+                sha_from_env: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        std::fs::remove_file(file).unwrap();
+        let pool = Pool::new(&[0, 1], std::time::Duration::from_micros(50)).unwrap();
+        let make = || {
+            Engine::with_options(
+                &plan,
+                &ws,
+                EngineConfig {
+                    n_ctx: 128,
+                    logits: true,
+                    trace: false,
+                    profile: false,
+                },
+                EngineOptions {
+                    verify_lanes: 8,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+        let serial = make();
+        let target = make();
+        let mut root = 3;
+        for width in [2, 6, 2, 6] {
+            let winner = serial.step(&pool, root);
+            let mut c = CandidateTree::root_only(root);
+            c.push(0, (winner + 1) % 64, 0.95).unwrap();
+            c.push(0, winner, 0.05).unwrap();
+            for i in 2..5 {
+                c.push(i, 7, 0.01).unwrap();
+            }
+            let tree = Tree::pack(&c, width, 5).unwrap();
+            let winners = target.verify_tree(&pool, tree.tokens(), tree.parents());
+            let path = tree.walk(|lane, _| winners[lane]);
+            for (i, &lane) in path.lanes().iter().enumerate() {
+                let expected = if i == 0 {
+                    winner
+                } else {
+                    serial.step(&pool, tree.tokens()[lane])
+                };
+                assert_eq!(path.output()[i], expected);
+                assert!(target
+                    .logits_lane(lane)
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .eq(serial.logits().iter().map(|v| v.to_bits())));
+            }
+            target.commit_tree(path.lanes());
+            root = *path.output().last().unwrap();
+        }
+    }
 
     fn f32_to_bf16(v: f32) -> u16 {
         let bits = v.to_bits();
