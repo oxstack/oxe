@@ -1,6 +1,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include "metal_scratch.h"
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <unistd.h>
@@ -17,6 +18,18 @@ extern "C" void fg_metal_expert_release(void *view) {
 extern "C" bool fg_metal_grouped(void **view, void *base, uint32_t slot, const int32_t *map,
                                   const float *x, const int32_t *ids, size_t id_stride,
                                   float *ref, unsigned rows, unsigned layer, bool iq4, bool publish) {
+    // Keep the standalone audit and fallback within the same projection
+    // budget as the resident chain. All strides below are in bytes.
+    if (rows>6144) {
+        if (rows>16384 || !x || !ids || !ref || id_stride<32 || id_stride>4096 || id_stride%4)
+            return false;
+        for (unsigned first=0; first<rows; first+=6144) {
+            if (!fg_metal_grouped(view,base,slot,map,x+first*2048,ids+first*(id_stride/4),
+                                  id_stride,ref+first*8*2048,std::min(rows-first,6144u),
+                                  layer,iq4,publish)) return false;
+        }
+        return true;
+    }
     @autoreleasepool {
         auto dev = MTLCreateSystemDefaultDevice();
         const unsigned bytes = (iq4 ? 140 : 144)*4096;

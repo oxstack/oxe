@@ -27,7 +27,7 @@ extern "C" bool fg_metal_wy(const ggml_tensor *dst, const float *initial, float 
         static id<MTLComputePipelineState> gram = pipeline(@"gdn_gram"), wy = pipeline(@"gdn_wy");
         if (gram.threadExecutionWidth != 32 || wy.threadExecutionWidth != 32) return false;
         const unsigned heads = 32, rows = dst->src[2]->ne[2], chunks = (rows+7)/8;
-        if (!rows || rows > 6144) return false;
+        if (!rows || rows > 16384) return false;
         auto &pool = qwen_scratch();
         std::lock_guard guard(pool.lock);
         unsigned slot_index=0;

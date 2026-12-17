@@ -102,7 +102,7 @@ namespace {
 constexpr unsigned MaxRows=25, Channels=8192;
 // Split only the diagnostic run into timestamped compute passes. Retain
 // the production submission boundary and one final completion wait.
-enum Stage { Norm, HyperDown, HyperRaise, Ple, GdnQkv, Z, Conv, Gdn, Index, Query, Key, Value, Rope, Attention, Output, Router, GateUp, Down, Post, Shared, SharedDown, Head, Argmax, StageCount };
+enum Stage { Norm, HyperDown, HyperRaise, Ple, GdnQkv, Z, Conv, Gdn, Index, Query, Key, Value, Rope, Attention, Output, Router, GateUp, Down, Post, Shared, SharedDown, Head, Argmax, Screen, StageCount };
 struct StepProfile {
     static constexpr unsigned Capacity=1024;
     id<MTLCounterSampleBuffer> samples=nil;
@@ -145,7 +145,7 @@ struct StepProfile {
             "Norm","HyperDown","HyperRaise","Ple","GdnQkv","Z",
             "Conv","Gdn","Index","Query","Key","Value",
             "Rope","Attention","Output","Router","GateUp","Down",
-            "Post","Shared","SharedDown","Head","Argmax"};
+            "Post","Shared","SharedDown","Head","Argmax","Screen"};
         static_assert(sizeof(labels)/sizeof(*labels)==StageCount);
         fprintf(stderr,"metal_step_ms rows=%u wall=%.6f gpu=%.6f gather=%.6f",rows,wall,gpu,gather);
         double accounted=0;
@@ -189,6 +189,8 @@ struct MetalStep {
     StepProfile profile;
     LayerBuffers layers[40];
     std::map<ggml_tensor *,Arg> weights;
+    Buffer headNorm=nil, bounds=nil, sparse=nil;
+    bool normReady=false;
     Buffer scratch[24]={}, ple[2]={};
     ggml_tensor *pleHist=nullptr;
     unsigned bank=0,accepted=0,pos=0;
@@ -357,6 +359,11 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
         // One depth and up to 25 root-to-node indices per row. Parent
         // bounds and topological order were checked in fg_decode_impl.
         auto paths=tmp(MaxRows*(MaxRows+1));
+        if(in.auditHead) {
+            alloc(s.headNorm,248320);
+            alloc(s.bounds,2*MaxRows*248320);
+            alloc(s.sparse,MaxRows*248320);
+        }
         if(!ok) return false;
         auto path=static_cast<unsigned *>(paths.contents);
         for(unsigned t=0;t<rows;++t) {
@@ -728,6 +735,24 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
         start("step_argmax",{logits,ids,tokens,watch}); bytes(4,dims,8);
         if(ok) [enc setBuffer:scores offset:0 atIndex:5];
         send(rows,1,256);
+        if(in.auditHead) {
+            stage(Screen);
+            auto fmt=in.head->type==GGML_TYPE_Q6_K ? "6" : in.head->type==GGML_TYPE_Q5_K ? "5" : "8";
+            auto w=weight(in.head);
+            if(!s.normReady) {
+                start((std::string("head_norm")+fmt).c_str(),{w,s.headNorm});
+                send(dims[0]);
+            }
+            start((std::string("head_bound")+fmt).c_str(),{w,mixed,s.headNorm,s.bounds});
+            bytes(4,dims,4); send(dims[0],rows);
+            start("head_cut",{s.bounds,scale}); bytes(2,dims,4); send(rows,1,256);
+            start((std::string("head_refine")+fmt).c_str(),{w,mixed,s.bounds,scale,s.sparse});
+            bytes(5,dims,4); send(dims[0],rows);
+            start("step_max_stripe",{s.sparse,scores}); bytes(2,dims,4); send(256,rows);
+            start("step_argmax",{s.sparse,counts,tokens,inj}); bytes(4,dims,8);
+            if(ok) [enc setBuffer:scores offset:0 atIndex:5];
+            send(rows,1,256);
+        }
         [enc endEncoding];
         if(!ok) {
             // No fallback may reuse scratch or release the pool mid-flight.
@@ -772,6 +797,18 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
                     commit_ms,(first-submit)*1000,(wake-cmd.GPUEndTime)*1000);
             if(!probe.report(rows,wall,gpu,in.gather_ms))
                 fprintf(stderr,"Metal step invalid timestamp samples\n");
+        }
+        if(in.auditHead) {
+            s.normReady=true;
+            for(unsigned t=0;t<rows;++t) {
+                auto id=static_cast<unsigned *>(ids.contents)[t];
+                if(id>=248320 || id!=static_cast<unsigned *>(counts.contents)[t] ||
+                   memcmp(fp(logits)+t*248320+id,fp(s.sparse)+t*248320+id,4)) {
+                    fprintf(stderr,"Metal head mismatch rows=%u row=%u\n",rows,t);
+                    return false;
+                }
+            }
+            fprintf(stderr,"Metal head exact rows=%u\n",rows);
         }
         if(advanced) for(auto &l:s.layers) if(!l.layer.query) std::swap(l.state,l.advanced);
         s.bank=next; s.pos=base; s.live=false;
