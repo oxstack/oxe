@@ -64,12 +64,10 @@ pub fn detect(inv: &Inventory) -> Result<Detection> {
     let mut variant = match family {
         Flux2Klein => Some(Variant::Klein4B),
         Ideogram46 => Some(Variant::Ideogram46),
-        Flux1
-            if !prefix("guidance_in.")
-                && !prefix("time_text_embed.guidance_embedder.")
-                && (has("vector_in.in_layer.weight")
-                    || has("time_text_embed.text_embedder.linear_1.weight")) =>
-        {
+        Flux1 if inv.config["guidance_embeds"].as_bool() == Some(false) => {
+            if prefix("guidance_in.") || prefix("time_text_embed.guidance_embedder.") {
+                return Err(mixed());
+            }
             Some(Variant::Schnell)
         }
         _ => None,

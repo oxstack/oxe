@@ -170,3 +170,21 @@ fn duplicate_index_keys_are_never_overwritten() {
         .message
         .contains("duplicate"));
 }
+
+#[test]
+fn gguf_rejects_excessive_counts_before_parsing_tables() {
+    let dir = Temp::new();
+    let path = dir.0.join("oversize.gguf");
+    for (tensors, metadata) in [(100_001u64, 0u64), (1, 16_385)] {
+        let mut f = File::create(&path).unwrap();
+        f.write_all(b"GGUF").unwrap();
+        f.write_all(&3u32.to_le_bytes()).unwrap();
+        f.write_all(&tensors.to_le_bytes()).unwrap();
+        f.write_all(&metadata.to_le_bytes()).unwrap();
+        f.set_len(1 << 32).unwrap();
+        assert!(Inventory::open(&path)
+            .unwrap_err()
+            .message
+            .contains("count exceeds"));
+    }
+}
