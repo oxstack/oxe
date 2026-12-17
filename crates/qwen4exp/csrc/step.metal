@@ -155,15 +155,21 @@ kernel void step_shared(device const uchar *gate,device const uchar *up,
     p=p.yx;
     uint first=p.y*W;
     float g[W]={},u[W]={};
-    #pragma unroll 8
-    for(uint j=lane;j<512;j+=32) {
-        float4 a=step_q8<W>(gate,p.x,j,2048,lane);
-        float4 b=step_q8<W>(up,p.x,j,2048,lane);
+    // Keep the original packed reader on this dual projection. Long
+    // unrolls help narrow windows, but increase register pressure at T4.
+    constexpr uint U=W<=2 ? 8 : 1;
+    for(uint base=lane;base<512;base+=32*U) {
         #pragma unroll
-        for(uint t=0;t<W;++t) {
-            float4 v=x[min(first+t,rows-1)*512+j];
-            g[t]+=dot(a,v);
-            u[t]+=dot(b,v);
+        for(uint h=0;h<U;++h) {
+            uint j=base+h*32;
+            float4 a=float4(unpack4(gate,8,p.x,j*4,2048));
+            float4 b=float4(unpack4(up,8,p.x,j*4,2048));
+            #pragma unroll
+            for(uint t=0;t<W;++t) {
+                float4 v=x[min(first+t,rows-1)*512+j];
+                g[t]+=dot(a,v);
+                u[t]+=dot(b,v);
+            }
         }
     }
     for(uint t=0;t<W;++t) if(first+t<rows) {
