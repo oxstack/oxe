@@ -238,10 +238,16 @@ fn config_tips(cfg: &Config) -> Vec<String> {
                 tips.push(format!("{id} companion drafter {status}"));
             }
         }
-        if m.arguments
-            .windows(2)
-            .any(|p| p[0] == "--ctx-checkpoints" && p[1].parse::<usize>().is_ok_and(|n| n < 8))
-        {
+        let compact = m.arguments.windows(2).any(|p| p == ["--engine", "qwen4"])
+            && m.arguments
+                .windows(2)
+                .any(|p| p == ["--session-ram-bytes", "0"]);
+        if m.arguments.windows(2).any(|p| {
+            p[0] == "--ctx-checkpoints"
+                && p[1]
+                    .parse::<usize>()
+                    .is_ok_and(|n| n < 8 && !(compact && n == 2))
+        }) {
             tips.push(format!("{id} uses fewer than 8 checkpoints. Consider --ctx-checkpoints 8 if memory permits."));
         }
         if m.context_window > 65536
@@ -523,6 +529,13 @@ margin_bytes=1
         assert_eq!(config_tips(&c).len(), 2);
         c.environment
             .insert("OXE_QWEN4_NVME_KV".into(), "auto".into());
+        c.models.get_mut("qwen4").unwrap().arguments.extend([
+            "--engine".into(),
+            "qwen4".into(),
+            "--session-ram-bytes".into(),
+            "0".into(),
+        ]);
+        assert!(config_tips(&c).is_empty());
         c.models.get_mut("qwen4").unwrap().arguments[1] = "8".into();
         assert!(config_tips(&c).is_empty());
         let args = &mut c.models.get_mut("qwen4").unwrap().arguments;

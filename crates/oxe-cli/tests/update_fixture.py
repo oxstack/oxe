@@ -107,7 +107,22 @@ def exercise(server, prefix, case, *args, error=None):
         channel.write_text("dev\n")
         server.routes["/latest"] = json.dumps({"tag_name": f"v{VERSION}"}).encode()
     config = prefix / "oxe/models.toml"
-    config.write_text(f'listen = "{address}"\n')
+    original = f'listen = "{address}"\n'
+    if case in ("rollback", "dev-rollback"):
+        original += """default_model='chat:turbo'
+[models.chat]
+mode='fast'
+model='/srv/weights.gguf'
+arguments=['--engine', 'stub']
+context_window=4096
+max_output=64
+[models.chat.allocation_budget]
+kv_bytes_per_position=1
+scratch_bytes=1
+mtp_state_bytes=0
+margin_bytes=1
+"""
+    config.write_text(original)
     for name in ("gh", "systemctl", "launchctl"):
         if name == "gh" and case == "no-gh":
             continue
@@ -146,7 +161,7 @@ def exercise(server, prefix, case, *args, error=None):
         assert channel.read_text() == "stable\n"
     dest = prefix / "lib/oxe" / ("v" + version.replace("+", "."))
     assert not list(prefix.glob(".oxe-update-*"))
-    assert config.read_text() == f'listen = "{address}"\n'
+    assert config.read_text() == original
     for path in FILES:
         old = prefix / path
         if managed and path.startswith("bin/"):

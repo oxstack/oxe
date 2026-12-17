@@ -122,6 +122,7 @@ async fn reload(live: Arc<LiveHost>) -> Response<ServeBody> {
             return error_body(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
         }
         let catalog = current.catalog();
+        current.jobs.notify(Event::Catalog);
         current.jobs.notify(Event::Status);
         json_response(StatusCode::OK, catalog)
     })
@@ -175,6 +176,7 @@ fn events(live: Arc<LiveHost>, jobs: &Arc<Jobs>) -> Response<ServeBody> {
                     "snapshot",
                     json!({"status":live.event_status().await,"jobs":jobs.list()}),
                 ),
+                Some(Event::Catalog) => ("catalog", json!({})),
                 Some(Event::Status) => ("status", live.event_status().await),
                 Some(Event::Jobs) => ("jobs", json!(jobs.list())),
             };
@@ -460,6 +462,8 @@ mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         assert!(body.frame().await.unwrap().is_ok());
+        let frame = body.frame().await.unwrap().unwrap().into_data().unwrap();
+        assert!(frame.starts_with(b"event: catalog\n"));
     }
 
     #[tokio::test]

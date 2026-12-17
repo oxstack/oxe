@@ -5,6 +5,18 @@ use core::prelude::v1::test;
 use gpui::*;
 use gpui_component::input::Input;
 
+fn commit_settings(
+    current: &mut Settings,
+    edit: impl FnOnce(&mut Settings),
+    persist: impl FnOnce(&Settings, &Settings) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let mut next = current.clone();
+    edit(&mut next);
+    persist(current, &next)?;
+    *current = next;
+    Ok(())
+}
+
 type Cx<'a> = Context<'a, OxeArcadeView>;
 fn col() -> Div {
     div().flex().flex_col().gap_3()
@@ -552,8 +564,7 @@ impl OxeArcadeView {
                             v.toggle_login(Item::Engine, cx)
                         }))
                         .child(key(p, "Dismiss", false, cx, |v, _, _| {
-                            v.settings.login_hint_dismissed = true;
-                            v.save()
+                            let _ = v.save(|s| s.login_hint_dismissed = true);
                         })),
                 );
             }
@@ -801,14 +812,14 @@ impl OxeArcadeView {
             .overflow_y_scroll()
             .h(px(294.))
             .p_3();
-        if self.turns.is_empty() {
+        if self.chat.turns.is_empty() {
             transcript = transcript
                 .items_center()
                 .justify_center()
                 .child(title("What are you exploring?"))
                 .child(label("Conversations stay in this window.", p.muted));
         }
-        for turn in &self.turns {
+        for turn in &self.chat.turns {
             let user = turn["role"] == "user";
             transcript = transcript.child(
                 col()
@@ -821,7 +832,7 @@ impl OxeArcadeView {
                     .child(turn["content"].as_str().unwrap_or_default().to_owned()),
             )
         }
-        if let Some(prompt) = &self.retry {
+        if let Some(prompt) = &self.chat.retry {
             let prompt = prompt.clone();
             transcript = transcript.child(
                 row()
@@ -833,12 +844,16 @@ impl OxeArcadeView {
                     })),
             );
         }
-        let t = &self.timings;
+        let t = &self.chat.timings;
         let speed = t["predicted_per_second"]
             .as_f64()
             .map(|n| format!("{n:.1}"))
             .unwrap_or("—".into());
-        let ttft = self.ttft.map(|n| format!("{n} ms")).unwrap_or("—".into());
+        let ttft = self
+            .chat
+            .ttft
+            .map(|n| format!("{n} ms"))
+            .unwrap_or("—".into());
         let cached = t["cache_n"].as_u64().unwrap_or_default();
         let total = cached.saturating_add(t["prompt_n"].as_u64().unwrap_or_default());
         col()
@@ -860,7 +875,7 @@ impl OxeArcadeView {
                                 .child(meter(cached as f32 / total.max(1) as f32, p.phosphor)),
                         )
                         .child(label(
-                            match self.timings["mode"].as_str() {
+                            match self.chat.timings["mode"].as_str() {
                                 Some("fast") => "FAST",
                                 Some("turbo") => "TURBO",
                                 _ => route_badge(self.selected()),
@@ -889,11 +904,8 @@ impl OxeArcadeView {
                     })),
             )
     }
-    fn clear_chat(&mut self) {
-        self.turns.clear();
-        self.retry = None;
-        self.timings = Json::Null;
-        self.ttft = None
+    pub(super) fn clear_chat(&mut self) {
+        self.chat.clear(&mut self.busy);
     }
     fn studio(&self, cx: &Cx) -> Div {
         let p = self.p;
@@ -1250,11 +1262,10 @@ impl OxeArcadeView {
                     terminal::TERMINALS
                         .iter()
                         .enumerate()
-                        .filter(|(i, _)| *i != 1 || cfg!(target_os = "macos"))
+                        .filter(|(i, _)| oxe_control::settings::TERMINALS.contains(i))
                         .map(|(i, name)| {
                             key(p, *name, self.settings.terminal == i, cx, move |v, _, _| {
-                                v.settings.terminal = i;
-                                v.save()
+                                let _ = v.save(|s| s.terminal = i);
                             })
                         }),
                 ),
@@ -1274,8 +1285,7 @@ impl OxeArcadeView {
             .children(self.desktop.as_ref().map(|d| {
                 col().child(title("Updates").text_size(px(18.)))
                     .child(key(p, toggle("Automatic update checks", self.settings.auto_check), self.settings.auto_check, cx, |v, _, _| {
-                        v.settings.auto_check = !v.settings.auto_check;
-                        v.save()
+                        let _ = v.save(|s| s.auto_check = !s.auto_check);
                     }))
                     .child(label("Release channel", p.secondary))
                     .child(row().children([("Stable (Recommended)", false), ("Dev", true)].map(|(name, dev)| {
@@ -1295,11 +1305,11 @@ impl OxeArcadeView {
             }))
             .child(title("Appearance & Connection").text_size(px(18.)))
             .child(label("Theme", p.secondary))
-            .children(THEMES.iter().enumerate().filter(|(i,_)| *i != 4 || cfg!(target_os="linux")).map(|(i, name)| {
+            .children(THEMES.iter().enumerate().filter(|(i,_)| oxe_control::settings::THEMES.contains(i)).map(|(i, name)| {
                 key(p, *name, i == self.settings.theme, cx, move |v, _, _| {
-                    v.settings.theme = i;
-                    v.p = v.settings.palette();
-                    v.save()
+                    if v.save(|s| s.theme = i).is_ok() {
+                        v.p = v.settings.palette();
+                    }
                 })
             }))
             .child(label("Engine address", p.secondary)).child(label("CLI and MCP share local addresses. Remote addresses apply only to Arcade.", p.muted))
@@ -1315,15 +1325,15 @@ impl OxeArcadeView {
                     }
                     match client::endpoint(&v.endpoint.read(cx).value()) {
                         Ok(url) => {
-                            if v.settings.endpoint != url {
+                            let changed = v.settings.endpoint != url;
+                            if v.save(|s| s.endpoint = url).is_err() { return; }
+                            if changed {
                                 v.events = None;
                                 v.clear_chat();
                                 v.snapshot = None;
                                 v.model.clear();
                                 v.png = None
                             }
-                            v.settings.endpoint = url;
-                            v.save();
                             v.overlay = None;
                             v.refresh(cx)
                         }
@@ -1332,12 +1342,9 @@ impl OxeArcadeView {
                 },
             )))
     }
-    pub(super) fn save(&mut self) {
-        if let Err(e) = preferences::save(&self.saved, &self.settings) {
-            self.note = e.to_string()
-        } else {
-            self.saved = self.settings.clone();
-        }
+    pub(super) fn save(&mut self, edit: impl FnOnce(&mut Settings)) -> std::io::Result<()> {
+        commit_settings(&mut self.settings, edit, preferences::save)
+            .inspect_err(|e| self.note = e.to_string())
     }
     fn pair(&self, cx: &Cx) -> Div {
         let p = self.p;
@@ -1573,6 +1580,21 @@ impl Render for OxeArcadeView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn failed_save_keeps_live_endpoint() {
+        let mut settings = Settings::default();
+        let edit = |s: &mut Settings| s.endpoint = "http://[::1]:8123".into();
+        assert!(
+            commit_settings(&mut settings, edit, |_, _| Err(std::io::Error::other(
+                "read-only"
+            )))
+            .is_err()
+        );
+        assert_eq!(settings, Settings::default());
+        commit_settings(&mut settings, edit, |_, _| Ok(())).unwrap();
+        assert_eq!(settings.endpoint, "http://[::1]:8123");
+    }
+
     #[test]
     fn pairing_only_encodes_public_origins() {
         use crate::fleet::mesh_address;

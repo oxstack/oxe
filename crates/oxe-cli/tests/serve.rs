@@ -386,6 +386,30 @@ fn wait_for(path: &Path, timeout: Duration) -> bool {
 }
 
 #[test]
+fn default_catalogue_is_only_migrated_after_bind() {
+    let mut f = Fixture::new(&[("tiny", "")]);
+    let text = std::fs::read_to_string(&f.config)
+        .unwrap()
+        .replace("[models.tiny]", "[models.tiny]\nmode='fast'");
+    f.config = f.root.join(".config/oxe/models.toml");
+    std::fs::create_dir_all(f.config.parent().unwrap()).unwrap();
+    std::fs::write(&f.config, &text).unwrap();
+    let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
+    let output = f
+        .command()
+        .arg("--listen")
+        .arg(occupied.local_addr().unwrap().to_string())
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert_eq!(std::fs::read_to_string(&f.config).unwrap(), text);
+    let _serve = f.start();
+    assert!(std::fs::read_to_string(&f.config)
+        .unwrap()
+        .contains("strict"));
+}
+
+#[test]
 fn allow_empty_without_config() {
     let f = Fixture::new(&[]);
     std::fs::remove_file(&f.config).unwrap();

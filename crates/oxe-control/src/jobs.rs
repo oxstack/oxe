@@ -37,6 +37,7 @@ pub struct DownloadJob {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Event {
+    Catalog,
     Status,
     Jobs,
 }
