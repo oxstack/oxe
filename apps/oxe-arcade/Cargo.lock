@@ -4511,7 +4511,7 @@ dependencies = [
 
 [[package]]
 name = "oxe-control"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "serde",
  "tokio",
