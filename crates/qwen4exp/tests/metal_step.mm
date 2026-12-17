@@ -14,7 +14,26 @@ int main() {
     @autoreleasepool {
         const char *src=
 #include "step_source.h"
-        ;
+        R"metal(
+// Compare the vector loads against the original unpacker independently
+// of the routed kernel. Cover every row, stripe and high-bit position.
+kernel void check_stripes(device const uchar *w,device uint *errors,
+                          constant uint &q,uint i [[thread_position_in_grid]]) {
+    uint width=q==5 ? 512 : 2048;
+    uint row=i/(width/8), k=i*8%width;
+    half4 v[2];
+    if(q==23) {
+        half4 pair[2][2];
+        step_r4_pair(w,row,k,pair);
+        for(uint h=0;h<2;++h) v[h]=pair[row/2%2][h];
+    } else if(q==4) step_stripe<4>(w,row,k,width,v);
+    else step_stripe<5>(w,row,k,width,v);
+    uint mismatch=0;
+    for(uint h=0;h<2;++h)
+        mismatch|=any(as_type<ushort4>(v[h])!=as_type<ushort4>(unpack4(w,q,row,k+4*h,width)));
+    errors[i]=mismatch;
+}
+)metal";
         auto dev=MTLCreateSystemDefaultDevice();
         auto queue=[dev newCommandQueue];
         auto opt=[MTLCompileOptions new];
@@ -239,6 +258,27 @@ int main() {
             unsigned block=down ? 1408 : format==23 ? 560 : 1152;
             for(unsigned i=0;i<arena.length;++i)
                 data[i]=i%block<(format==23 ? 16 : 32) ? 0x21 : rng();
+            {
+                constexpr unsigned stripes=2048*512/8;
+                auto errors=buffer(stripes);
+                auto fn=[lib newFunctionWithName:@"check_stripes"];
+                auto check=[dev newComputePipelineStateWithFunction:fn error:nil];
+                assert(check);
+                auto cmd=[queue commandBuffer];
+                auto enc=[cmd computeCommandEncoder];
+                [enc setComputePipelineState:check];
+                [enc setBuffer:arena offset:0 atIndex:0];
+                [enc setBuffer:errors offset:0 atIndex:1];
+                [enc setBytes:&format length:4 atIndex:2];
+                [enc dispatchThreadgroups:MTLSizeMake(stripes/128,1,1)
+                     threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+                [enc endEncoding];
+                [cmd commit];
+                [cmd waitUntilCompleted];
+                assert(cmd.status==MTLCommandBufferStatusCompleted);
+                for(unsigned i=0;i<stripes;++i)
+                    assert(!static_cast<unsigned *>(errors.contents)[i]);
+            }
             auto name=[NSString stringWithFormat:@"step_expert%u",format];
             auto pipe=[dev newComputePipelineStateWithFunction:[lib newFunctionWithName:name] error:nil];
             assert(pipe);

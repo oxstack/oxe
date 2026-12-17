@@ -163,6 +163,41 @@ kernel void step_tiles(device Pick *picks,device const uint *counts,
     }
 }
 
+// One aligned load covers eight K values in both R4 rows. Each 2048-wide
+// gate/up row has eight 256-value blocks. Keep unpack4's final half rounding.
+inline void step_r4_pair(device const uchar *w,uint n,uint k,thread half4 (&v)[2][2]) {
+    constexpr char lut[]={-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113};
+    w+=(n/4*8+k/256)*560;
+    uint sub=k%256/32;
+    uint2 bits=*(device const uint2 *)(w+48+sub*64+k%32/8*16+n%2*8);
+    for(uint r=0;r<2;++r) {
+        uint i=n%2+r*2;
+        float d=((device const float *)w)[i]*char(w[16+sub*4+i]);
+        for(uint h=0;h<2;++h) {
+            uchar4 c=as_type<uchar4>((bits[h]>>(r*4))&0x0f0f0f0fu);
+            v[r][h]=half4(d*float4(lut[c.x],lut[c.y],lut[c.z],lut[c.w]));
+        }
+    }
+}
+
+// Adjacent float4 dots share the scale, minimum and packed K stripe.
+// In Q5_K the matching high bits come from the first four stripes.
+template<uint Q>
+inline void step_stripe(device const uchar *w,uint n,uint k,uint width,thread half4 *v) {
+    uint r=n%8,j=k%256/8;
+    w+=(n/8*(width/256)+k/256)*(Q==4 ? 1152 : 1408);
+    auto a=w+32+j/4*12+r%4;
+    uint sc=r<4 ? a[0]&63 : (a[8]&15) | ((a[0]>>6)<<4);
+    uint bias=r<4 ? a[4]&63 : (a[8]>>4) | ((a[4]>>6)<<4);
+    float d=float(((device const half *)w)[r])*sc;
+    float m=float(((device const half *)w)[r+8])*bias;
+    auto stripe=w+128+j%4*64+r*8;
+    uint2 lo=*(device const uint2 *)(stripe+(Q==5 ? 256 : 0)+j/8*256);
+    uint2 code=(lo>>(j/4%2*4))&0x0f0f0f0fu;
+    if(Q==5) code|=((*(device const uint2 *)stripe>>(j/4))&0x01010101u)<<4;
+    for(uint h=0;h<2;++h) v[h]=half4(d*float4(as_type<uchar4>(code[h]))-m);
+}
+
 // Specialize common route counts so the K loop has no per-token
 // condition. A partial final tile repeats the last valid input only.
 template<uint Q,uint W>
@@ -170,16 +205,35 @@ inline void step_routes(device const uchar *w,device const float4 *x,device floa
                         device const uint *ids,uint n,uint bytes,uint row,uint lane) {
     constexpr bool down=Q==5;
     constexpr uint width=down ? 512 : 2048;
+    // R4 stores channel pairs (0,2) and (1,3) in the same bytes.
+    constexpr uint delta=Q==23 ? 2 : 1;
+    if(Q==23) row=row/4*4+row%4/2;
+    // At eight routes the gate/up kernel already holds 32 accumulators.
+    // Decode four values at a time there to limit register pressure.
+    constexpr bool paired=down || W<=4;
     uint routes[W];
     float2 g[W]={},u[W]={};
     for(uint t=0;t<W;++t) routes[t]=ids[min(t,n-1)];
     for(uint j=lane*2;j<width/4;j+=64) {
+        half4 va[2][2],vb[2][2];
+        if(paired && Q==23) {
+            step_r4_pair(w,row,j*4,va);
+            step_r4_pair(w+bytes,row,j*4,vb);
+        } else if(paired) for(uint r=0;r<2;++r) {
+            step_stripe<Q>(w,row+r,j*4,width,va[r]);
+            if(!down) step_stripe<Q>(w+bytes,row+r,j*4,width,vb[r]);
+        }
         #pragma unroll
         for(uint h=0;h<2;++h) {
             float4 a[2],b[2];
             for(uint r=0;r<2;++r) {
-                a[r]=float4(unpack4(w,Q,row+r,(j+h)*4,width));
-                if(!down) b[r]=float4(unpack4(w+bytes,Q,row+r,(j+h)*4,width));
+                if(!paired) {
+                    a[r]=float4(unpack4(w,Q,row+r*delta,(j+h)*4,width));
+                    b[r]=float4(unpack4(w+bytes,Q,row+r*delta,(j+h)*4,width));
+                    continue;
+                }
+                a[r]=float4(va[r][h]);
+                if(!down) b[r]=float4(vb[r][h]);
             }
             #pragma unroll
             for(uint t=0;t<W;++t) {
@@ -196,7 +250,11 @@ inline void step_routes(device const uchar *w,device const float4 *x,device floa
             float2 z=simd_sum(u[t]);
             for(uint r=0;r<2;++r) v[r]=v[r]*logistic(v[r])*z[r];
         }
-        if(!lane) *(device float2 *)(out+routes[t]*(down ? 2048 : 512)+row)=v;
+        if(!lane) {
+            auto dst=out+routes[t]*(down ? 2048 : 512)+row;
+            dst[0]=v.x;
+            dst[delta]=v.y;
+        }
     }
 }
 
@@ -349,8 +407,11 @@ kernel void step_down_one(device const uchar *arena,device const float4 *x,
     threadgroup float values[8];
     auto w=arena+map[picks[group].expert]+2*bytes;
     float s=0;
-    for(uint j=lane*2;j<128;j+=64) for(uint h=0;h<2;++h)
-        s+=dot(float4(unpack4(w,5,row,(j+h)*4,512)),x[group*128+j+h]);
+    for(uint j=lane*2;j<128;j+=64) {
+        half4 v[2];
+        step_stripe<5>(w,row,j*4,512,v);
+        for(uint h=0;h<2;++h) s+=dot(float4(v[h]),x[group*128+j+h]);
+    }
     s=simd_sum(s);
     if(!lane) values[group]=s;
     threadgroup_barrier(mem_flags::mem_threadgroup);
