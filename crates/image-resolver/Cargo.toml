@@ -6,6 +6,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+image-flow = { path = "../image-flow" }
 image-spec = { path = "../image-spec" }
 oxe-safetensors = { path = "../oxe-safetensors" }
 serde = { version = "1", features = ["derive"] }

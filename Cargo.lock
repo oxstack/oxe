@@ -1589,6 +1589,7 @@ dependencies = [
 name = "image-resolver"
 version = "0.9.0"
 dependencies = [
+ "image-flow",
  "image-spec",
  "oxe-safetensors",
  "serde",
