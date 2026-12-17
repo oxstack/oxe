@@ -324,7 +324,7 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
             [enc dispatchThreadgroups:MTLSizeMake(4,rows,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
             bind([NSString stringWithFormat:@"step_hc_%u",width],{hc,gate,streams,expected,inject});
             [enc setBytes:&rows length:4 atIndex:5];
-            [enc dispatchThreadgroups:MTLSizeMake(260,tilesY,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+            [enc dispatchThreadgroups:MTLSizeMake(130,tilesY,1) threadsPerThreadgroup:MTLSizeMake(64,1,1)];
             unsigned upShape[]={256,8192,rows,0};
             bind([NSString stringWithFormat:@"step_mm8_%u",width],{hc,y,wide});
             [enc setBytes:upShape length:16 atIndex:3];

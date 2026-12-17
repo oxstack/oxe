@@ -75,7 +75,11 @@ template<uint W>
 kernel void step_hc(device const uchar *down,device const uchar *inject,
                     device const float4 *x,device float *low,device float *inj,
                     constant uint &rows,uint2 p [[threadgroup_position_in_grid]],
-                    uint lane [[thread_index_in_simdgroup]]) {
+                    uint lane [[thread_index_in_simdgroup]],
+                    uint group [[simdgroup_index_in_threadgroup]]) {
+    // Two independent outputs share a threadgroup. Keep the reduction
+    // within each SIMD group and preserve the lane order at every width.
+    p.x=p.x*2+group;
     uint first=p.y*W;
     bool scale=p.x>=256;
     auto w=scale ? inject : down;
@@ -92,10 +96,10 @@ kernel void step_hc(device const uchar *down,device const uchar *inject,
             uint block=base+k+lane/8;
             float scale=simd_shuffle(d,k+lane/8);
             auto codes=*(device const char4 *)(w+block*136+8+lane%8/2*32+row*8+lane%2*4);
-            float4 a=float4(half4(scale*float4(codes)));
+            half4 a=half(scale)*half4(codes);
             #pragma unroll
             for(uint t=0;t<W;++t)
-                sum[t]+=dot(a,x[min(first+t,rows-1)*2048+(base+k)*8+lane]);
+                sum[t]+=dot(float4(a),x[min(first+t,rows-1)*2048+(base+k)*8+lane]);
         }
     }
     for(uint t=0;t<W;++t) if(first+t<rows) {
@@ -106,7 +110,7 @@ kernel void step_hc(device const uchar *down,device const uchar *inject,
         }
     }
 }
-#define HC(W) template [[host_name("step_hc_" #W)]] kernel void step_hc<W>(device const uchar *,device const uchar *,device const float4 *,device float *,device float *,constant uint &,uint2,uint);
+#define HC(W) template [[host_name("step_hc_" #W)]] kernel void step_hc<W>(device const uchar *,device const uchar *,device const float4 *,device float *,device float *,constant uint &,uint2,uint,uint);
 HC(1) HC(2) HC(3) HC(4)
 #undef HC
 
@@ -126,9 +130,9 @@ kernel void step_raise(device const uchar *w,device const float4 *low,
         for(uint h=0;h<4;++h) {
             float scale=simd_shuffle(d,j/8*4+h);
             auto codes=*(device const char4 *)(w+j/8*136+8+j%8/2*32+h*8+j%2*4);
-            float4 a=float4(half4(scale*float4(codes)));
+            half4 a=half(scale)*half4(codes);
             for(uint t=0;t<W;++t)
-                sums[h][t]+=dot(a,low[min(first+t,rows-1)*64+j]);
+                sums[h][t]+=dot(float4(a),low[min(first+t,rows-1)*64+j]);
         }
     }
     for(uint t=0;t<W;++t) for(uint h=0;h<4;++h) {
@@ -331,22 +335,22 @@ inline void step_routes(device const uchar *w,device const float4 *x,device floa
         }
         #pragma unroll
         for(uint h=0;h<2;++h) {
-            float4 a[2],b[2];
+            half4 a[2],b[2];
             for(uint r=0;r<2;++r) {
                 if(!paired) {
-                    a[r]=float4(unpack4(w,Q,row+r*delta,(j+h)*4,width));
-                    b[r]=float4(unpack4(w+bytes,Q,row+r*delta,(j+h)*4,width));
+                    a[r]=half4(unpack4(w,Q,row+r*delta,(j+h)*4,width));
+                    b[r]=half4(unpack4(w+bytes,Q,row+r*delta,(j+h)*4,width));
                     continue;
                 }
-                a[r]=float4(va[r][h]);
-                if(!down) b[r]=float4(vb[r][h]);
+                a[r]=va[r][h];
+                if(!down) b[r]=vb[r][h];
             }
             #pragma unroll
             for(uint t=0;t<W;++t) {
                 uint route=routes[t];
                 float4 v=x[(down ? route : route/8)*(width/4)+j+h];
-                g[t]+=float2(dot(a[0],v),dot(a[1],v));
-                if(!down) u[t]+=float2(dot(b[0],v),dot(b[1],v));
+                g[t]+=float2(dot(float4(a[0]),v),dot(float4(a[1]),v));
+                if(!down) u[t]+=float2(dot(float4(b[0]),v),dot(float4(b[1]),v));
             }
         }
     }

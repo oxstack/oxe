@@ -2,8 +2,12 @@
 #include <memory>
 #include <sys/mman.h>
 
-// The model owns the mapping and outlives this no-copy view. Fault in
-// only the pages referenced by the gather, never sweep the whole table.
+static Chain &step_chain() {
+    static Chain chain(true);
+    return chain;
+}
+
+// The model owns the mapping and outlives this diagnostic no-copy view.
 struct MetalPle {
     Arg data;
     size_t rows;
@@ -15,6 +19,16 @@ bool fg_ple_ready(MetalPle *p,const int32_t *ids,unsigned n) {
     return true;
 }
 MetalPle *fg_prepare_metal_ple(ggml_tensor *t,uint64_t available) {
+    @autoreleasepool {
+        auto &chain=step_chain();
+        std::lock_guard guard(chain.lock);
+        for(NSString *name in chain.lib.functionNames)
+            chain.pipeline(name.UTF8String);
+    }
+    // Binding the multi-GiB mapping can stall the first GPU submission
+    // for seconds. Prefer the bounded host gather during encoding.
+    auto view=std::getenv("OXE_METAL_QWEN_PLE");
+    if(!view || strcmp(view,"1")) return nullptr;
     // Admission happens before expert prewarm. Reserve 18.0625 GiB for R4
     // and another 6 GiB for the graph, KV, scratch and other processes.
     if(!t || !t->data || t->type!=GGML_TYPE_IQ4_NL || t->ne[0]!=128 ||
@@ -22,10 +36,8 @@ MetalPle *fg_prepare_metal_ple(ggml_tensor *t,uint64_t available) {
        t->nb[0]!=18 || t->nb[1]!=72) return nullptr;
     const size_t bytes=size_t(t->ne[1])*72;
     constexpr size_t reserve=(18ull<<30)+(64ull<<20)+(6ull<<30);
-    // Only the touched IQ4_NL rows need physical pages. Allow 2 GiB
-    // for sparse faults, but budget the entire view on the Metal device.
-    constexpr size_t active=2ull<<30;
-    if(available<reserve+std::min(bytes,active)) return nullptr;
+    // Sparse access does not guarantee sparse physical residency.
+    if(available<reserve+bytes) return nullptr;
     @autoreleasepool {
         auto dev=MTLCreateSystemDefaultDevice();
         size_t page=getpagesize();
@@ -142,7 +154,16 @@ struct MetalStep {
         pending=nil;
         return ready;
     }
-    ~MetalStep() { drain(); }
+    id<MTLResidencySet> resident=nil;
+    bool triedAdvance=false;
+    void detach() {
+        if(resident) [queue removeResidencySet:resident];
+        resident=nil;
+    }
+    ~MetalStep() {
+        drain();
+        detach();
+    }
 };
 void fg_step_free(MetalStep *s) { delete s; }
 void fg_step_accept(MetalStep *s,unsigned n) {
@@ -253,7 +274,7 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             return std::chrono::duration<double,std::milli>(Clock::now()-start).count();
         };
         double history_ms=0,state_ms=0,cache_ms=0;
-        static Chain chain(true);
+        auto &chain=step_chain();
         std::lock_guard guard(chain.lock);
         auto dev=chain.dev;
         unsigned rows=in.rows,base=in.pos;
@@ -299,7 +320,11 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
         if(profile) history_ms+=elapsed(stamp);
         memcpy(mixed.contents,in.embedding,rows*2048*4);
         memcpy(tokens.contents,in.tokens,rows*4);
-        auto cmd=[chain.queue commandBuffer];
+        // Queue residency must not extend a borrowed arena's lifetime
+        // through another context's command buffers.
+        if(!s.queue) s.queue=[dev newCommandQueue];
+        if(!s.queue) return false;
+        auto cmd=[s.queue commandBuffer];
         auto &probe=s.profile;
         if(profile) {
             probe.prepare(dev);
@@ -384,7 +409,7 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             unsigned cols=std::min(group,4u);
             auto hc="step_hc_"+std::to_string(cols);
             start(hc.c_str(),{weight(down),weight(inject ? inject : down),norm,low,inj});
-            bytes(5,&rows,4); send(inject ? 260 : 256,(rows+cols-1)/cols);
+            bytes(5,&rows,4); send(inject ? 130 : 128,(rows+cols-1)/cols,64);
             auto upMix="step_raise_"+std::to_string(cols);
             start(upMix.c_str(),{weight(raise),low,norm,mixed});
             bytes(4,&rows,4); send(512,(rows+cols-1)/cols,128);
@@ -400,8 +425,10 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             auto &a=l.layer=layers[i];
             auto &b=l.bank[next],&old=l.bank[prev];
             auto &e=a.experts;
-            if(!l.arena || l.arena.contents!=e.base || l.arena.length!=size_t(e.slot)*256)
+            if(!l.arena || l.arena.contents!=e.base || l.arena.length!=size_t(e.slot)*256) {
+                s.detach();
                 l.arena=qwen_scratch().borrow(dev,e.base,size_t(e.slot)*256);
+            }
             if(i==1) {
                 stage(Ple);
                 history(s.ple[prev],current,9);
@@ -575,6 +602,18 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
         start("step_argmax",{logits,ids,tokens,watch}); bytes(4,dims,8); send(rows,1,256);
         [enc endEncoding];
         if(!ok) return false;
+        if(!s.resident) {
+            auto desc=[MTLResidencySetDescriptor new];
+            desc.initialCapacity=s.weights.size()+40;
+            auto set=[dev newResidencySetWithDescriptor:desc error:nil];
+            if(set) {
+                for(auto &l:s.layers) [set addAllocation:l.arena];
+                for(auto &entry:s.weights) [set addAllocation:entry.second.b];
+                [set commit];
+                [s.queue addResidencySet:set];
+                s.resident=set;
+            }
+        }
         // Shared buffers remain host-owned until commit. Finish the PLE
         // gather here so row misses overlap encoding all forty layers.
         auto ready=profile ? Clock::now() : before;
@@ -599,8 +638,8 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
         s.bank=next; s.pos=base; s.live=false;
         // Only speculative calls can overlap the next CPU draft. One
         // extra 2 MiB state per recurrent layer, allocated once.
-        if(!s.queue && in.rows>1) {
-            s.queue=chain.queue;
+        if(!s.triedAdvance && in.rows>1) {
+            s.triedAdvance=true;
             bool ready=true;
             for(auto &l:s.layers) if(!l.layer.query) {
                 l.advanced=[dev newBufferWithLength:l.state.length options:MTLResourceStorageModeShared];
