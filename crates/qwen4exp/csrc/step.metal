@@ -60,6 +60,10 @@ template [[host_name("step_q8_wide")]] kernel void step_mm<4,8,0,true>(
     device const uchar *,device const float4 *,device float *,constant uint3 &,uint2,uint);
 WIDTHS(17)
 WIDTHS(6)
+// The common split tree has six nodes. Two output channels keep all
+// six accumulators per output resident in a single Q6_K pass.
+template [[host_name("step_mm6_6")]] kernel void step_mm<6,6,2>(
+    device const uchar *,device const float4 *,device float *,constant uint3 &,uint2,uint);
 MM(25,6)
 // The 8192 -> 256 hyperconnection and 2048 -> 512 K/V
 // projections need more independent groups than a four-output tile gives.
@@ -111,7 +115,7 @@ kernel void step_hc(device const uchar *down,device const uchar *inject,
     }
 }
 #define HC(W) template [[host_name("step_hc_" #W)]] kernel void step_hc<W>(device const uchar *,device const uchar *,device const float4 *,device float *,device float *,constant uint &,uint2,uint,uint);
-HC(1) HC(2) HC(3) HC(4)
+HC(1) HC(2) HC(3) HC(4) HC(6)
 #undef HC
 
 // Four SIMD groups project four adjacent features each, one group
@@ -150,7 +154,7 @@ kernel void step_raise(device const uchar *w,device const float4 *low,
     }
 }
 #define RAISE(W) template [[host_name("step_raise_" #W)]] kernel void step_raise<W>(device const uchar *,device const float4 *,device const float *,device float *,constant uint &,uint2,uint);
-RAISE(1) RAISE(2) RAISE(3) RAISE(4)
+RAISE(1) RAISE(2) RAISE(3) RAISE(4) RAISE(6)
 #undef RAISE
 
 // One SIMD group per shared channel. Both projections consume the same
@@ -162,9 +166,9 @@ kernel void step_shared(device const uchar *gate,device const uchar *up,
     p=p.yx;
     uint first=p.y*W;
     float g[W]={},u[W]={};
-    // Keep the original packed reader on this dual projection. Long
-    // unrolls help narrow windows, but increase register pressure at T4.
-    constexpr uint U=W<=2 ? 8 : 1;
+    // Two independent packed loads per iteration at four rows. Keep
+    // the FP32 dot sequence identical on partial and complete tiles.
+    constexpr uint U=W<=2 ? 8 : W==4 ? 2 : 1;
     for(uint base=lane;base<512;base+=32*U) {
         #pragma unroll
         for(uint h=0;h<U;++h) {
@@ -185,7 +189,7 @@ kernel void step_shared(device const uchar *gate,device const uchar *up,
     }
 }
 #define SHARED(W) template [[host_name("step_shared_" #W)]] kernel void step_shared<W>(device const uchar *,device const uchar *,device const float4 *,device float *,constant uint &,uint2,uint);
-SHARED(1) SHARED(2) SHARED(3) SHARED(4) SHARED(8) SHARED(13)
+SHARED(1) SHARED(2) SHARED(3) SHARED(4) SHARED(6) SHARED(8) SHARED(13)
 #undef SHARED
 
 kernel void step_post_norm(device float4 *res, device const float4 *out,
@@ -292,20 +296,39 @@ inline void step_r4_pair(device const uchar *w,uint n,uint k,thread half4 (&v)[2
 
 // Adjacent float4 dots share the scale, minimum and packed K stripe.
 // In Q5_K the matching high bits come from the first four stripes.
-template<uint Q>
-inline void step_stripe(device const uchar *w,uint n,uint k,uint width,thread half4 *v) {
-    uint r=n%8,j=k%256/8;
-    w+=(n/8*(width/256)+k/256)*(Q==4 ? 1152 : 1408);
+template<uint Q,typename Codes>
+inline Codes step_codes(device const uchar *stripe,uint j) {
+    Codes lo=*(device const Codes *)(stripe+(Q==5 ? 256 : 0)+j/8*256);
+    Codes code=(lo>>(j/4%2*4))&0x0f0f0f0fu;
+    if(Q==5) code|=((*(device const Codes *)stripe>>(j/4))&0x01010101u)<<4;
+    return code;
+}
+
+inline void step_unpack(device const uchar *w,uint r,uint j,uint2 code,thread half4 *v) {
     auto a=w+32+j/4*12+r%4;
     uint sc=r<4 ? a[0]&63 : (a[8]&15) | ((a[0]>>6)<<4);
     uint bias=r<4 ? a[4]&63 : (a[8]>>4) | ((a[4]>>6)<<4);
     float d=float(((device const half *)w)[r])*sc;
     float m=float(((device const half *)w)[r+8])*bias;
-    auto stripe=w+128+j%4*64+r*8;
-    uint2 lo=*(device const uint2 *)(stripe+(Q==5 ? 256 : 0)+j/8*256);
-    uint2 code=(lo>>(j/4%2*4))&0x0f0f0f0fu;
-    if(Q==5) code|=((*(device const uint2 *)stripe>>(j/4))&0x01010101u)<<4;
     for(uint h=0;h<2;++h) v[h]=half4(d*float4(as_type<uchar4>(code[h]))-m);
+}
+
+template<uint Q>
+inline void step_stripe(device const uchar *w,uint n,uint k,uint width,thread half4 *v) {
+    uint r=n%8,j=k%256/8;
+    w+=(n/8*(width/256)+k/256)*(Q==4 ? 1152 : 1408);
+    step_unpack(w,r,j,step_codes<Q,uint2>(w+128+j%4*64+r*8,j),v);
+}
+
+// Every pair starts on an even channel in an eight-channel block.
+// A single aligned uint4 loads both adjacent eight-code stripes.
+template<uint Q>
+inline void step_pair(device const uchar *w,uint n,uint k,uint width,thread half4 v[2][2]) {
+    uint r=n%8,j=k%256/8;
+    w+=(n/8*(width/256)+k/256)*(Q==4 ? 1152 : 1408);
+    uint4 code=step_codes<Q,uint4>(w+128+j%4*64+r*8,j);
+    step_unpack(w,r,j,code.xy,v[0]);
+    step_unpack(w,r+1,j,code.zw,v[1]);
 }
 
 // Specialize common route counts so the K loop has no per-token
@@ -329,6 +352,9 @@ inline void step_routes(device const uchar *w,device const float4 *x,device floa
         if(paired && Q==23) {
             step_r4_pair(w,row,j*4,va);
             step_r4_pair(w+bytes,row,j*4,vb);
+        } else if(paired && W<=2) {
+            step_pair<Q>(w,row,j*4,width,va);
+            if(!down) step_pair<Q>(w+bytes,row,j*4,width,vb);
         } else if(paired) for(uint r=0;r<2;++r) {
             step_stripe<Q>(w,row+r,j*4,width,va[r]);
             if(!down) step_stripe<Q>(w+bytes,row+r,j*4,width,vb[r]);
@@ -423,15 +449,27 @@ kernel void step_pool(device const half *tail,device float *avg,constant uint &o
     for(uint j=0;j<4;++j) s+=float(tail[(32-offset+4*(i/128)+j)*128+i%128]);
     avg[i]=s*.25f;
 }
+// Spread each vocabulary row over 256 SIMD groups. Both levels choose
+// the lowest token ID on ties, including ties between separate stripes.
+kernel void step_max_stripe(device const float *x,device uint *partial,constant uint &width,
+                            uint2 p [[threadgroup_position_in_grid]],uint lane [[thread_index_in_simdgroup]]) {
+    x+=p.y*width;
+    float v=-INFINITY;
+    uint id=UINT_MAX;
+    for(uint i=p.x*32+lane;i<width;i+=256*32) if(x[i]>v) { v=x[i]; id=i; }
+    float high=simd_max(v);
+    uint winner=simd_min(v==high ? id : UINT_MAX);
+    if(!lane) partial[p.y*256+p.x]=winner;
+}
+
 kernel void step_argmax(device const float *x,device uint *ids,device const uint *tokens,
-                        device float *watched,constant uint2 &dims,
+                        device float *watched,constant uint2 &dims,device const uint *partial,
                         uint t [[threadgroup_position_in_grid]],uint tid [[thread_index_in_threadgroup]]) {
     threadgroup float best[8];
     threadgroup uint index[8];
     x+=t*dims.x;
-    float v=-INFINITY;
-    uint id=UINT_MAX;
-    for(uint i=tid;i<dims.x;i+=256) if(x[i]>v) { v=x[i]; id=i; }
+    uint id=partial[t*256+tid];
+    float v=id==UINT_MAX ? -INFINITY : x[id];
     float high=simd_max(v);
     uint winner=simd_min(v==high ? id : UINT_MAX);
     if(tid%32==0) { best[tid/32]=high; index[tid/32]=winner; }
