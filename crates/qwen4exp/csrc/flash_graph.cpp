@@ -16131,7 +16131,7 @@ int fg_ctx_load_compact(fg_ctx * c, const void * buf, uint32_t pos) {
 // routed tokens. Both singleton and grouped calls use the same FP reduction.
 static inline __attribute__((always_inline))
 void fg_q2_tile(int type, size_t k, const uint8_t * weights, size_t rows, const uint8_t * const * acts,
-                float * const * outs, size_t lanes) {
+                float * const * outs, size_t lanes, bool fixed = false) {
     const bool block_k = type == GGML_TYPE_Q2_K;
     const size_t blocks = k / (block_k ? 256 : 64);
     const auto half = [](const uint8_t * p) {
@@ -16148,7 +16148,7 @@ void fg_q2_tile(int type, size_t k, const uint8_t * weights, size_t rows, const 
                 if (block_k) {
                     int32x4_t dot[8] = {};
                     const float d = half(w + 80), dm = half(w + 82);
-                    for (int j = 0; j < 16; ++j) {
+                    const auto group = [&](int j) __attribute__((always_inline)) {
                         const auto packed = vld1q_u8(w + 16 + 32 * (j / 8) + 16 * (j % 2));
                         const auto q = vandq_u8(vshlq_u8(packed, vdupq_n_s8(-(j & 6))), vdupq_n_u8(3));
                         // Scale fits exactly in the unpacked byte (3 * 15).
@@ -16161,6 +16161,15 @@ void fg_q2_tile(int type, size_t k, const uint8_t * weights, size_t rows, const 
                             dot[i] = vdotq_s32(dot[i], vreinterpretq_s8_u8(x), vreinterpretq_s8_u8(vld1q_u8(y)));
 #endif
                         }
+                    };
+                    if (fixed) {
+                        // Constant shifts and offsets expose paired loads and independent dots.
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC unroll 16
+#endif
+                        for (int j = 0; j < 16; ++j) group(j);
+                    } else {
+                        for (int j = 0; j < 16; ++j) group(j);
                     }
                     const auto mins = vshrq_n_u8(vld1q_u8(w), 4);
                     for (size_t i = 0; i < n; ++i) {
@@ -16171,7 +16180,16 @@ void fg_q2_tile(int type, size_t k, const uint8_t * weights, size_t rows, const 
                         const auto sums_hi = vreinterpretq_s16_u8(vld1q_u8(y + 276));
                         auto m = vmulq_s16(sums, vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(mins))));
                         auto mh = vmulq_s16(sums_hi, vreinterpretq_s16_u16(vmovl_high_u8(mins)));
-                        sum[i] += scale * (d * vaddvq_s32(dot[i]) - dm * (vaddlvq_s16(m) + vaddlvq_s16(mh)));
+                        const float dot_sum = vaddvq_s32(dot[i]);
+                        const float min_sum = vaddlvq_s16(m) + vaddlvq_s16(mh);
+                        if (fixed) {
+                            // Match the grouped GCC fold. Contracting dm instead of d
+                            // changes low bits when eight lanes are vectorized.
+                            const float value = __builtin_fmaf(d, dot_sum, -(dm * min_sum));
+                            sum[i] = __builtin_fmaf(scale, value, sum[i]);
+                        } else {
+                            sum[i] += scale * (d * dot_sum - dm * min_sum);
+                        }
                     }
                     w += 84;
                 } else {
@@ -16204,7 +16222,7 @@ void fg_q2_tile(int type, size_t k, const uint8_t * weights, size_t rows, const 
 }
 
 #if defined(__linux__) && defined(__aarch64__)
-// Isolate the variable-width loop from the singleton register allocation.
+// Isolate the variable-width loop from fixed-width register allocation.
 static __attribute__((noinline))
 void fg_q2_grouped(int type, size_t k, const uint8_t * weights, size_t rows, const uint8_t * const * acts,
                    float * const * outs, size_t lanes) {
@@ -16221,9 +16239,22 @@ decltype(fg_q2_grouped) fg_q2_0_1, fg_q2_0_2, fg_q2_0_3, fg_q2_0_4,
 void fg_q2_rows(int type, size_t k, const uint8_t * weights, size_t rows, const uint8_t * const * acts,
                 float * const * outs, size_t lanes) {
 #if defined(__linux__) && defined(__aarch64__)
-    // Constant lane count keeps the singleton Q2_K accumulator in registers.
-    // Share the block loop so the FP fold stays identical to grouped verify.
-    if (lanes == 1 && type == GGML_TYPE_Q2_K) return fg_q2_tile(GGML_TYPE_Q2_K, k, weights, rows, acts, outs, 1);
+    // Constant lane counts let the compiler keep each dot in registers.
+    // Reuse the grouped block loop and its ordered FP fold.
+    if (type == GGML_TYPE_Q2_K) {
+        switch (lanes) {
+            case 1: return fg_q2_tile(GGML_TYPE_Q2_K, k, weights, rows, acts, outs, 1);
+#if defined(__GNUC__) && !defined(__clang__)
+            case 2: return fg_q2_tile(GGML_TYPE_Q2_K, k, weights, rows, acts, outs, 2, true);
+            case 3: return fg_q2_tile(GGML_TYPE_Q2_K, k, weights, rows, acts, outs, 3, true);
+            case 4: return fg_q2_tile(GGML_TYPE_Q2_K, k, weights, rows, acts, outs, 4, true);
+            case 5: return fg_q2_tile(GGML_TYPE_Q2_K, k, weights, rows, acts, outs, 5, true);
+            case 6: return fg_q2_tile(GGML_TYPE_Q2_K, k, weights, rows, acts, outs, 6, true);
+            case 7: return fg_q2_tile(GGML_TYPE_Q2_K, k, weights, rows, acts, outs, 7, true);
+            case 8: return fg_q2_tile(GGML_TYPE_Q2_K, k, weights, rows, acts, outs, 8, true);
+#endif
+        }
+    }
 #ifdef FG_Q2_0_ASM
     // Both assembly loops count down from a positive trip count. Leave
     // larger batches on the existing multi-tile path.
