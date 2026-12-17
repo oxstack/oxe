@@ -79,6 +79,12 @@ pub fn batch_max_seqs_from_env() -> usize {
     )
 }
 
+pub(crate) fn explicit_batch_from_env() -> bool {
+    std::env::var("OXE_HTTP_BATCH").is_ok_and(|v| v.trim().eq_ignore_ascii_case("on"))
+        || std::env::var("OXE_BATCH_MAX_SEQS")
+            .is_ok_and(|v| v.trim().parse::<usize>().is_ok_and(|n| n > 1))
+}
+
 fn eligible(gp: &GenParams) -> bool {
     (gp.fast_mode == FastMode::Strict
         || (model::engine::batch_npu_enabled() && gp.sampling.temperature == 0.0))
@@ -156,6 +162,7 @@ impl BatchSpec {
 pub struct BatchCoordinator {
     spec: BatchSpec,
     max_seqs: AtomicUsize,
+    explicit: AtomicBool,
     pending_count: AtomicUsize,
     q: Mutex<BatchQueue>,
     arrivals: std::sync::Condvar,
@@ -175,6 +182,7 @@ impl BatchCoordinator {
         Self {
             spec: BatchSpec::Auto,
             max_seqs: AtomicUsize::new(max_seqs.clamp(1, MAX_BATCH_SEQS)),
+            explicit: AtomicBool::new(false),
             pending_count: AtomicUsize::new(0),
             q: Mutex::new(BatchQueue::default()),
             arrivals: std::sync::Condvar::new(),
@@ -192,6 +200,9 @@ impl BatchCoordinator {
 
     pub fn from_env() -> Self {
         let mut batch = Self::new(batch_max_seqs_from_env());
+        batch
+            .explicit
+            .store(explicit_batch_from_env(), Ordering::Relaxed);
         batch.spec = BatchSpec::parse(&std::env::var("OXE_BATCH_SPEC").unwrap_or_default());
         let micros = std::env::var("OXE_HTTP_BATCH_US")
             .ok()
@@ -207,9 +218,15 @@ impl BatchCoordinator {
         self.max_seqs.load(Ordering::Relaxed)
     }
 
+    #[inline]
+    pub fn is_explicit(&self) -> bool {
+        self.explicit.load(Ordering::Relaxed)
+    }
+
     pub fn set_max_seqs(&self, n: usize) {
-        self.max_seqs
-            .store(n.clamp(1, MAX_BATCH_SEQS), Ordering::Relaxed);
+        let clamped = n.clamp(1, MAX_BATCH_SEQS);
+        self.max_seqs.store(clamped, Ordering::Relaxed);
+        self.explicit.store(clamped > 1, Ordering::Relaxed);
     }
 
     #[inline]
@@ -4168,6 +4185,10 @@ mod tests {
             .unwrap();
         for dspark in [false, true] {
             let (mut st, dir) = make_minicpm5_state("batch-sse", dspark, 1);
+            // Default auto-batch with default 250 ms fair slicing keeps solo
+            // OxeEngine traffic on the zero-overhead fair/Worker::generate path.
+            assert!(!st.uses_native_batch());
+            assert_eq!(st.partial_stall(), st.stream_stall);
             Arc::get_mut(&mut st).unwrap().batch.spec = BatchSpec::On;
             for shared in [false, true] {
                 st.batch.set_max_seqs(1);
