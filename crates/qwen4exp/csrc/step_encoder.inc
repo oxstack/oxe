@@ -1,24 +1,16 @@
 #include <chrono>
 #include <memory>
-#include <atomic>
-#include <thread>
 #include <sys/mman.h>
 
-// The model owns both the read-only mapping and this no-copy view. Stop
-// warmup before dropping either. The backing file remains reclaimable.
+// The model owns the mapping and outlives this no-copy view. Fault in
+// only the pages referenced by the gather, never sweep the whole table.
 struct MetalPle {
     Arg data;
     size_t rows;
-    std::atomic<bool> stop{false},ready{false};
-    std::thread worker;
-    ~MetalPle() {
-        stop.store(true);
-        if(worker.joinable()) worker.join();
-    }
 };
 void fg_free_metal_ple(MetalPle *p) { delete p; }
 bool fg_ple_ready(MetalPle *p,const int32_t *ids,unsigned n) {
-    if(!p || !p->ready.load()) return false;
+    if(!p) return false;
     for(unsigned i=0;i<n;++i) if(size_t(ids[i])>=p->rows) return false;
     return true;
 }
@@ -46,16 +38,8 @@ MetalPle *fg_prepare_metal_ple(ggml_tensor *t,uint64_t available) {
         auto base=static_cast<uint8_t *>(p->data.b.contents);
         auto size=p->data.b.length;
         if(!base) return nullptr;
-        try {
-            p->worker=std::thread([base,size,page,ctx=p.get()] {
-                madvise(base,size,MADV_SEQUENTIAL);
-                for(size_t i=0;i<size && !ctx->stop.load();i+=page)
-                    (void)*reinterpret_cast<volatile const uint8_t *>(base+i);
-                madvise(base,size,MADV_RANDOM);
-                ctx->ready.store(true);
-            });
-        } catch(...) { return nullptr; }
-        fprintf(stderr,"Qwen4 Metal PLE prewarm bytes=%zu available=%llu\n",size,available);
+        madvise(base,size,MADV_RANDOM);
+        fprintf(stderr,"Qwen4 Metal PLE lazy view bytes=%zu available=%llu\n",size,available);
         return p.release();
     }
 }
