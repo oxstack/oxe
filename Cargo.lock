@@ -2743,6 +2743,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxw"
+version = "0.8.0"
+dependencies = [
+ "gguf",
+ "half",
+ "memmap2",
+ "sha2 0.10.9",
+ "tempfile",
+]
+
+[[package]]
 name = "papaya"
 version = "0.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
