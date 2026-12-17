@@ -648,7 +648,8 @@ pub fn completion_final(
     );
     o.insert(
         "tokens".into(),
-        if return_tokens && !stream {
+        // Streaming partials carry text only. Return committed IDs once on request.
+        if return_tokens {
             r.tokens.iter().map(|&t| Json::from(t)).collect()
         } else {
             Json::Array(vec![])
