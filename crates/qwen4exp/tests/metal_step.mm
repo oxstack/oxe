@@ -68,6 +68,39 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
             [cmd waitUntilCompleted];
             assert(cmd.status==MTLCommandBufferStatusCompleted);
         };
+        // IQ4_NL has 16 low nibbles followed by 16 high nibbles
+        // per block. Include non-monotone and repeated row IDs.
+        {
+            auto table=buffer(32*72/4),out=buffer(16*128);
+            auto data=static_cast<unsigned char *>(table.contents);
+            constexpr int lut[]={-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113};
+            for(unsigned i=0;i<128;++i) {
+                auto b=data+18*i;
+                *reinterpret_cast<__fp16 *>(b)=__fp16((int(i)-64)/128.f);
+                for(unsigned j=0;j<16;++j) b[2+j]=(i+j)%16+16*((i-j)%16);
+            }
+            unsigned ids[]={31,0,17,31,15,7,2,9,1,2,16,3,8,5,11,29};
+            auto fn=[lib newFunctionWithName:@"step_embedding"];
+            auto pipeline=[dev newComputePipelineStateWithFunction:fn error:nil];
+            assert(pipeline);
+            auto cmd=[queue commandBuffer];
+            auto enc=[cmd computeCommandEncoder];
+            [enc setComputePipelineState:pipeline];
+            [enc setBuffer:table offset:0 atIndex:0];
+            [enc setBuffer:out offset:0 atIndex:1];
+            [enc setBytes:ids length:sizeof(ids) atIndex:2];
+            [enc dispatchThreadgroups:MTLSizeMake(16,1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+            [enc endEncoding];
+            [cmd commit];
+            [cmd waitUntilCompleted];
+            assert(cmd.status==MTLCommandBufferStatusCompleted);
+            for(unsigned i=0;i<16*128;++i) {
+                int block=ids[i/128]*4+i%128/32;
+                int code=(block+(i%32<16 ? 1 : -1)*int(i%16))&15;
+                float expected=(block-64)/128.f*lut[code];
+                assert(!memcmp(static_cast<float *>(out.contents)+i,&expected,4));
+            }
+        }
         auto q=buffer(25*2048),k=buffer(25*2048),v=buffer(25*4096),g=buffer(25*64);
         auto state=buffer(524288),ref=buffer(524288),initial=buffer(524288);
         auto y=buffer(25*4096),expected=buffer(25*4096),delta=buffer(25*4096);
@@ -240,14 +273,15 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
         for(auto b:{gate,raise}) {
             auto data=static_cast<unsigned char *>(b.contents);
             for(unsigned i=0;i<b.length;++i)
-                data[i]=i%136<8 ? (i%2 ? 0x20 : 0) : rng();
+                data[i]=i%136<8 && i%2 ? 0x18+rng()%10 : rng();
         }
         auto product=buffer(25*512),tmp=buffer(25*512),fused=buffer(25*512);
+        auto wide=buffer(25*8192),mixed=buffer(25*2048),reference=buffer(25*2048);
         auto hc=buffer(256*256*34/4),streams=buffer(25*8192);
         auto inject=buffer(25*4),injRef=buffer(25*4);
         auto packed=static_cast<unsigned char *>(hc.contents);
         for(unsigned i=0;i<hc.length;++i)
-            packed[i]=i%136<8 ? (i%2 ? 0x20 : 0) : rng();
+            packed[i]=i%136<8 && i%2 ? 0x18+rng()%10 : rng();
         auto input=static_cast<float *>(streams.contents);
         for(unsigned i=0;i<25*8192;++i) input[i]=(int(rng()%2001)-1000)*.0001f;
         memcpy(q.contents,input,q.length);
@@ -287,11 +321,21 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
             bind([NSString stringWithFormat:@"step_hc_%u",width],{hc,gate,streams,expected,inject});
             [enc setBytes:&rows length:4 atIndex:5];
             [enc dispatchThreadgroups:MTLSizeMake(260,tilesY,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+            unsigned upShape[]={256,8192,rows,0};
+            bind([NSString stringWithFormat:@"step_mm8_%u",width],{hc,y,wide});
+            [enc setBytes:upShape length:16 atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(tilesY,2048,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+            bind(@"hc_mix",{streams,wide,reference});
+            [enc dispatchThreadgroups:MTLSizeMake(16*rows,1,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+            bind([NSString stringWithFormat:@"step_raise_%u",width],{hc,expected,streams,mixed});
+            [enc setBytes:&rows length:4 atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(512,tilesY,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
             [enc endEncoding];
             [cmd commit];
             [cmd waitUntilCompleted];
             assert(cmd.status==MTLCommandBufferStatusCompleted);
             assert(!memcmp(y.contents,expected.contents,rows*256*4));
+            assert(!memcmp(mixed.contents,reference.contents,rows*2048*4));
             assert(!memcmp(inject.contents,injRef.contents,rows*4*4));
             assert(!memcmp(product.contents,fused.contents,rows*512*4));
         }

@@ -269,6 +269,9 @@ struct fg_model {
     fg_tok_cache * tok_cache = nullptr;
     ggml_tensor *tok_embd = nullptr, *output = nullptr, *hc_head_norm = nullptr, *hc_head_down = nullptr, *hc_head_up = nullptr;
     ggml_tensor * per_layer_tok_embd = nullptr;
+#ifdef __APPLE__
+    struct MetalPle *metal_ple = nullptr;
+#endif
     fg_ple_io_fn ple_fn = nullptr;
     void * ple_ud = nullptr;
     std::unordered_set<const ggml_tensor *> npu_tensors;
@@ -14873,6 +14876,9 @@ extern "C" void fg_set_prefill_target(fg_model *m, const void *target) {
 void fg_model_free(fg_model * m) {
     if (!m) return;
     m->planes.finish(); // before releasing any source buffers
+#ifdef __APPLE__
+    fg_free_metal_ple(m->metal_ple);
+#endif
     delete m->tok_cache;
     m->tok_cache = nullptr;
     fg_mtp_model_free(m);

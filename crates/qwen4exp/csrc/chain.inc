@@ -122,8 +122,15 @@ static bool step_enabled() {
     return enabled;
 }
 
+extern "C" bool fg_model_prepare_metal_ple(fg_model *m,uint64_t available) {
+    if(!step_enabled() || m->metal_ple) return false;
+    m->metal_ple=fg_prepare_metal_ple(m->per_layer_tok_embd,available);
+    return m->metal_ple!=nullptr;
+}
+
 // Called after token append, before any CPU graph allocation or PLE launch.
-// The two sparse IQ4_NL embedding tables remain host-gathered.
+// Gather token embeddings on the host. The optional PLE view consumes
+// the same checked n-gram IDs as the bounded host worker.
 static int run_step(fg_ctx *c,const int32_t *tokens,unsigned rows,unsigned base,
                     const int32_t *pleRows,const fg_ext *ext,float *logits) {
     auto &m=*c->m;
@@ -168,7 +175,8 @@ static int run_step(fg_ctx *c,const int32_t *tokens,unsigned rows,unsigned base,
     // Use the same bounded row cache and worker as prefill. A launch
     // copies the IDs and drains any abandoned batch before buffer reuse.
     std::vector<float> input(rows*2048);
-    bool pending=m.ple_fn && !m.ple_fn(FG_PLE_LAUNCH,pleRows,count,nullptr,0,1,m.ple_ud);
+    auto gpu=fg_ple_ready(m.metal_ple,pleRows,count) ? m.metal_ple : nullptr;
+    bool pending=!gpu && m.ple_fn && !m.ple_fn(FG_PLE_LAUNCH,pleRows,count,nullptr,0,1,m.ple_ud);
     gather(m.tok_embd,tokens,rows,input.data(),nullptr);
     auto finish=[&](float *dst) {
         const uint8_t *raw=nullptr;
@@ -182,7 +190,7 @@ static int run_step(fg_ctx *c,const int32_t *tokens,unsigned rows,unsigned base,
                  }};
     StepIn in={base,rows,tokens,input.data(),
                m.hc_head_norm,m.hc_head_down,m.hc_head_up,m.output,profile ? (ggml_time_us()-before)*.001 : -1.,
-               ext ? ext->tree_parent : nullptr};
+               ext ? ext->tree_parent : nullptr,gpu,pleRows};
     StepOut out{};
     if(!fg_metal_step(c->step,layers.data(),ple,in,out)) return -3;
     if(!(c->stepWidths&(1u<<rows))) {
