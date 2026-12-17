@@ -5629,6 +5629,8 @@ impl Qwen4Engine {
             return Err(EngineError(format!("token {token} out of vocab")));
         }
 
+        let cpu_tree = cfg!(all(target_os = "linux", target_arch = "aarch64"))
+            && self.mtp.as_ref().is_some_and(|m| m.budget.is_some());
         let max_nodes = (1 + max_draft).min(MTP_TREE_MAX_NODES);
         let mtp_info = self
             .mtp
@@ -5638,7 +5640,11 @@ impl Qwen4Engine {
         let mtp_best = mtp_info.and_then(|(_, cap)| {
             if cap > 0 {
                 let m = self.mtp.as_ref().unwrap();
-                Some(self.spec_cost.best_mtp(&m.cum_accept, cap))
+                // Keep fallback and copy pricing at the default chain depth.
+                Some(
+                    self.spec_cost
+                        .best_mtp(&m.cum_accept, if cpu_tree { cap.min(3) } else { cap }),
+                )
             } else {
                 None
             }
@@ -5753,27 +5759,20 @@ impl Qwen4Engine {
             res.map_err(EngineError)
         };
 
-        let resident_tree = cfg!(all(target_os = "linux", target_arch = "aarch64"))
-            && self.threads >= 12
-            && self.mtp.as_ref().is_some_and(|m| m.price_resident_tree)
-            && self
-                ._experts
-                .as_ref()
-                .is_some_and(|e| e.is_fully_resident());
         let experiment = mtp_info.and_then(|(_, depth)| {
-            // Keep long, already selected greedy copies intact instead of
-            // trimming them to the draft depth and paying for blk.40 too.
-            if resident_tree
-                && sampler.is_none()
-                && choose.is_none()
-                && selected.is_some_and(|(_, k)| k > depth)
-            {
-                return None;
+            let mut width = self.mtp.as_ref()?.budget?;
+            if cpu_tree {
+                width = spec_tree::cpu_width(
+                    width,
+                    self._experts
+                        .as_ref()
+                        .is_some_and(|e| e.is_fully_resident()),
+                    sampler.is_none() && choose.is_none() && !self.is_fast_mode_active(),
+                    pl_chosen,
+                    self.spec_cost.marginal_verify_ms(6, 6., false),
+                )?;
             }
-            self.mtp
-                .as_ref()?
-                .budget
-                .map(|w| (w.min(1 + max_draft), depth))
+            Some((width.min(1 + max_draft), depth))
         });
         let mut planned = None;
         if let Some(block) = triple {
@@ -5791,7 +5790,7 @@ impl Qwen4Engine {
             let m = self.mtp.as_mut().unwrap();
             let h = m.h_dim;
             let mut plan = spec_tree::Plan::new(token, choose.is_some() || sampler.is_some());
-            if resident_tree {
+            if cpu_tree && self.threads >= 12 && m.price_resident_tree {
                 plan.price_draft(
                     self.spec_cost.mtp_draft_ms(),
                     self.spec_cost.predict_verify_ms(1) as f32,

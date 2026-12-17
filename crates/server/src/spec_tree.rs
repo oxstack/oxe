@@ -5,9 +5,26 @@ use model::spec_tree::Tree;
 pub(super) fn budget() -> Option<usize> {
     std::env::var("OXE_MTP_TREE")
         .ok()?
+        .trim()
         .parse()
         .ok()
         .filter(|n| (6..=16).contains(n))
+}
+
+/// A selected copy has already beaten the linear MTP rate estimate.
+/// Budget about 40 ms for extra verify rows beyond the six-row spine.
+pub(super) fn cpu_width(
+    requested: usize,
+    resident: bool,
+    greedy: bool,
+    copy: Option<usize>,
+    marginal_ms: f32,
+) -> Option<usize> {
+    if !resident || !greedy || copy.is_some_and(|k| k >= 2) {
+        return None;
+    }
+    let extra = (40.0 / marginal_ms.max(0.1)) as usize;
+    Some(requested.min(6 + extra.min(4)))
 }
 
 #[derive(Default)]
@@ -172,6 +189,16 @@ mod tests {
         plan.price_draft(1., 40.);
         assert_eq!(plan.beam(1, 3), [1, 2, 3]);
         assert_eq!(plan.pack(10, 5, |_, _| 1.).unwrap().tokens().len(), 4);
+    }
+
+    #[test]
+    fn cpu_tree_requires_resident_greedy_and_defers_to_copy() {
+        assert_eq!(cpu_width(10, false, true, None, 5.), None);
+        assert_eq!(cpu_width(10, true, false, None, 5.), None);
+        assert_eq!(cpu_width(10, true, true, Some(2), 5.), None);
+        assert_eq!(cpu_width(10, true, true, None, 5.), Some(10));
+        assert_eq!(cpu_width(10, true, true, None, 18.), Some(8));
+        assert_eq!(cpu_width(6, true, true, None, 5.), Some(6));
     }
 
     #[test]

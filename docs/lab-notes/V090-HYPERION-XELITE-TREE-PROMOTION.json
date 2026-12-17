@@ -1,0 +1,604 @@
+{
+  "platform": "Snapdragon X Elite X1E-80-100, 32 GiB, Linux aarch64",
+  "prompts": {"4K": "range(42,298) repeated 16 times", "Prose": "A lighthouse keeper discovered an old map inside the lantern. The map showed", "Code": "// Rust: compute the greatest common divisor using Euclid’s algorithm.\nfn gcd(mut a: u64, mut b: u64) -> u64 {\n", "Edit": "Rewrite the function using a guard clause. Return only Rust code.\nfn scale(value: i32) -> i32 { if value > 0 { value * 3 } else { 0 } }\n", "Warm Edit": "Rewrite the function using a guard clause. Return only Rust code.\nfn scale(value: i32) -> i32 { if value > 0 { value * 3 } else { 0 } }\nNow rename value to count.\n", "Sampled": "In a quiet village beside the sea, the first sign of spring was", "Greedy": "In a quiet village beside the sea, the first sign of spring was"},
+  "seed": 42,
+  "temperature": {"Sampled": 0.6, "other": 0},
+  "top_k": 16,
+  "top_p": 1,
+  "min_p": 0,
+  "ignore_eos": true,
+  "context": 5120,
+  "ubatch": 2048,
+  "threads": 12,
+  "swap_max_bytes": 0,
+  "idle_seconds": 3,
+  "clock_ticks_per_second": 100,
+  "base": "bcbffcd5",
+  "server_sha256": "30b9e64e37f3dc82f074fe1dc4b74b26bf7f8248c22f6a605d74e30b765833a3",
+  "units": {"phase_ms": "mean draft and verify milliseconds per step, in that order", "widths": "step counts by number of rows including anchor", "tps": "prefill for 4K, decode otherwise", "idle_ticks": "process user + system", "planned": "steps with a recorded calibrated top-1 observation", "swap_peak": "cgroup bytes", "hash": "sha256 of token ID array via json.dumps"},
+  "arms": {"A": "tree=0, default depth", "B": "tree=10, depth 5 adaptive", "R": "speculative false", "P": "spec-type none", "C": "tree=6, depth 4 adaptive"},
+  "u": {
+    "model": "UD-Q4_K_S stock device 256",
+    "summary": {
+      "4K": {
+        "A": {"median": 196.68, "steps": 0, "accepted": 0, "phase_ms": []},
+        "B": {"median": 195.724, "steps": 0, "accepted": 0, "phase_ms": []},
+        "delta_pct": -0.49
+      },
+      "Prose": {
+        "A": {"median": 42.564, "steps": 125, "accepted": 163, "phase_ms": [3.109, 66.381]},
+        "B": {"median": 36.985, "steps": 84, "accepted": 210, "phase_ms": [8.524, 85.838]},
+        "delta_pct": -13.11
+      },
+      "Code": {
+        "A": {"median": 35.822, "steps": 111, "accepted": 174, "phase_ms": [3.58, 70.435]},
+        "B": {"median": 46.015, "steps": 76, "accepted": 209, "phase_ms": [6.08, 79.987]},
+        "delta_pct": 28.45
+      },
+      "Edit": {
+        "A": {"median": 41.476, "steps": 95, "accepted": 194, "phase_ms": [3.471, 73.548]},
+        "B": {"median": 48.209, "steps": 71, "accepted": 217, "phase_ms": [6.468, 81.79]},
+        "delta_pct": 16.23
+      },
+      "Warm Edit": {
+        "A": {"median": 37.001, "steps": 91, "accepted": 200, "phase_ms": [4.226, 78.374]},
+        "B": {"median": 59.977, "steps": 64, "accepted": 233, "phase_ms": [5.174, 72.864]},
+        "delta_pct": 62.1
+      },
+      "Sampled": {
+        "A": {"median": 18.835, "steps": 175, "accepted": 110, "phase_ms": [3.884, 81.606]},
+        "B": {"median": 22.297, "steps": 168, "accepted": 117, "phase_ms": [4.412, 68.913]},
+        "delta_pct": 18.38
+      },
+      "Greedy": {
+        "A": {"median": 24.903, "steps": 167, "accepted": 119, "phase_ms": [5.231, 87.782]},
+        "B": {"median": 22.044, "steps": 121, "accepted": 171, "phase_ms": [11.097, 92.246]},
+        "delta_pct": -11.48
+      }
+    },
+    "parity": {
+      "A": {"greedy": [18, 18], "seeded": [3, 3]},
+      "B": {"greedy": [18, 18], "seeded": [3, 3]}
+    },
+    "runs": {
+      "uA1": {
+        "rows": {
+          "4K": {"tps": 189.96, "cache": 0, "prompt": 4096, "hash": "b86b1ea11b28136fe5224b9d1e3017b7efb68d4fae0b90c4940e0c0f89b3907a", "steps": 0, "accepted": 0, "widths": {}, "planned": 0, "phase_ms": []},
+          "Prose": {"tps": 22.275, "cache": 0, "prompt": 15, "hash": "6e93dc616f780032fba65382cf789e51bcb7d623fff0c93120928f685218a77f", "steps": 55, "accepted": 41, "widths": {"1": 10, "2": 44, "4": 1}, "planned": 0, "phase_ms": [2.077, 75.622]},
+          "Code": {"tps": 42.104, "cache": 0, "prompt": 37, "hash": "f4cdf16938906177c5b0da0434b072ae86e3fd5447e2d44d3b1e9c01601453a4", "steps": 34, "accepted": 61, "widths": {"4": 25, "2": 3, "5": 1, "1": 4, "3": 1}, "planned": 0, "phase_ms": [3.044, 63.146]},
+          "Edit": {"tps": 41.476, "cache": 0, "prompt": 46, "hash": "3792d3b22e88dae363f72b6e2bbc3b1fa7bbb574853c4be01fcdd3d3130e2e17", "steps": 32, "accepted": 66, "widths": {"3": 6, "2": 4, "4": 11, "7": 1, "5": 6, "1": 3, "13": 1}, "planned": 0, "phase_ms": [3.256, 67.877]},
+          "Warm Edit": {"tps": 37.001, "cache": 46, "prompt": 7, "hash": "aef96fe1e684e949258c011034b7c45a57dce771dd0cc4da0f030e3a69c333b0", "steps": 28, "accepted": 69, "widths": {"4": 21, "2": 2, "1": 1, "5": 3, "3": 1}, "planned": 0, "phase_ms": [3.727, 88.181]},
+          "Sampled": {"tps": 18.117, "cache": 0, "prompt": 14, "hash": "eae84a70a8f85aa62f0ccbad264452b7936c9e5b76c854f51968c5fda000deb7", "steps": 58, "accepted": 37, "widths": {"1": 15, "2": 17, "4": 4, "5": 2, "3": 20}, "planned": 0, "phase_ms": [4.453, 86.215]},
+          "Greedy": {"tps": 11.355, "cache": 0, "prompt": 14, "hash": "6005577978492712bbde18eecc21ba7a60752c2d5eaf22162553be993ddbf658", "steps": 62, "accepted": 34, "widths": {"2": 42, "3": 1, "1": 19}, "planned": 0, "phase_ms": [9.755, 125.908]}
+        },
+        "idle_ticks": 0,
+        "hwm_kib": 22202740,
+        "swap_peak": 0,
+        "cache": "18.06 GiB (256/256 min experts/layer, 100% resident, hot_rpcmem=10/layer [0.71 GiB], cpu_arena=17.36 GiB, MemAvailable 20.86 GiB)"
+      },
+      "uB1": {
+        "rows": {
+          "4K": {"tps": 195.724, "cache": 0, "prompt": 4096, "hash": "b86b1ea11b28136fe5224b9d1e3017b7efb68d4fae0b90c4940e0c0f89b3907a", "steps": 0, "accepted": 0, "widths": {}, "planned": 0, "phase_ms": []},
+          "Prose": {"tps": 38.075, "cache": 0, "prompt": 15, "hash": "6e93dc616f780032fba65382cf789e51bcb7d623fff0c93120928f685218a77f", "steps": 28, "accepted": 70, "widths": {"6": 28}, "planned": 28, "phase_ms": [6.716, 82.172]},
+          "Code": {"tps": 46.669, "cache": 0, "prompt": 37, "hash": "f4cdf16938906177c5b0da0434b072ae86e3fd5447e2d44d3b1e9c01601453a4", "steps": 24, "accepted": 71, "widths": {"7": 13, "6": 10, "10": 1}, "planned": 24, "phase_ms": [6.395, 78.27]},
+          "Edit": {"tps": 36.659, "cache": 0, "prompt": 46, "hash": "3792d3b22e88dae363f72b6e2bbc3b1fa7bbb574853c4be01fcdd3d3130e2e17", "steps": 23, "accepted": 73, "widths": {"6": 18, "3": 4, "4": 1}, "planned": 18, "phase_ms": [6.669, 105.615]},
+          "Warm Edit": {"tps": 60.912, "cache": 46, "prompt": 7, "hash": "aef96fe1e684e949258c011034b7c45a57dce771dd0cc4da0f030e3a69c333b0", "steps": 21, "accepted": 78, "widths": {"6": 17, "3": 1, "9": 2, "7": 1}, "planned": 16, "phase_ms": [5.182, 68.84]},
+          "Sampled": {"tps": 26.09, "cache": 0, "prompt": 14, "hash": "eae84a70a8f85aa62f0ccbad264452b7936c9e5b76c854f51968c5fda000deb7", "steps": 56, "accepted": 39, "widths": {"1": 14, "2": 16, "4": 14, "5": 3, "3": 9}, "planned": 0, "phase_ms": [2.588, 62.392]},
+          "Greedy": {"tps": 22.044, "cache": 0, "prompt": 14, "hash": "6005577978492712bbde18eecc21ba7a60752c2d5eaf22162553be993ddbf658", "steps": 39, "accepted": 59, "widths": {"6": 15, "3": 1, "7": 1, "10": 12, "9": 10}, "planned": 38, "phase_ms": [9.721, 100.766]}
+        },
+        "idle_ticks": 0,
+        "hwm_kib": 22191452,
+        "swap_peak": 0,
+        "cache": "18.06 GiB (256/256 min experts/layer, 100% resident, hot_rpcmem=10/layer [0.71 GiB], cpu_arena=17.36 GiB, MemAvailable 21.36 GiB)"
+      },
+      "uB2": {
+        "rows": {
+          "4K": {"tps": 190.565, "cache": 0, "prompt": 4096, "hash": "b86b1ea11b28136fe5224b9d1e3017b7efb68d4fae0b90c4940e0c0f89b3907a", "steps": 0, "accepted": 0, "widths": {}, "planned": 0, "phase_ms": []},
+          "Prose": {"tps": 36.985, "cache": 0, "prompt": 15, "hash": "6e93dc616f780032fba65382cf789e51bcb7d623fff0c93120928f685218a77f", "steps": 28, "accepted": 70, "widths": {"6": 28}, "planned": 28, "phase_ms": [7.111, 84.358]},
+          "Code": {"tps": 46.015, "cache": 0, "prompt": 37, "hash": "f4cdf16938906177c5b0da0434b072ae86e3fd5447e2d44d3b1e9c01601453a4", "steps": 25, "accepted": 70, "widths": {"7": 8, "6": 16, "10": 1}, "planned": 25, "phase_ms": [6.11, 76.156]},
+          "Edit": {"tps": 48.209, "cache": 0, "prompt": 46, "hash": "3792d3b22e88dae363f72b6e2bbc3b1fa7bbb574853c4be01fcdd3d3130e2e17", "steps": 24, "accepted": 72, "widths": {"6": 19, "3": 2, "4": 3}, "planned": 18, "phase_ms": [8.011, 73.529]},
+          "Warm Edit": {"tps": 59.977, "cache": 46, "prompt": 7, "hash": "aef96fe1e684e949258c011034b7c45a57dce771dd0cc4da0f030e3a69c333b0", "steps": 21, "accepted": 78, "widths": {"6": 20, "3": 1}, "planned": 17, "phase_ms": [5.291, 69.956]},
+          "Sampled": {"tps": 21.537, "cache": 0, "prompt": 14, "hash": "eae84a70a8f85aa62f0ccbad264452b7936c9e5b76c854f51968c5fda000deb7", "steps": 56, "accepted": 39, "widths": {"1": 14, "2": 18, "4": 14, "5": 3, "3": 7}, "planned": 0, "phase_ms": [4.855, 73.99]},
+          "Greedy": {"tps": 26.635, "cache": 0, "prompt": 14, "hash": "6005577978492712bbde18eecc21ba7a60752c2d5eaf22162553be993ddbf658", "steps": 41, "accepted": 54, "widths": {"6": 24, "3": 1, "7": 16}, "planned": 40, "phase_ms": [6.9, 79.963]}
+        },
+        "idle_ticks": 0,
+        "hwm_kib": 22195784,
+        "swap_peak": 0,
+        "cache": "18.06 GiB (256/256 min experts/layer, 100% resident, hot_rpcmem=10/layer [0.71 GiB], cpu_arena=17.36 GiB, MemAvailable 21.23 GiB)"
+      },
+      "uA2": {
+        "rows": {
+          "4K": {"tps": 196.68, "cache": 0, "prompt": 4096, "hash": "b86b1ea11b28136fe5224b9d1e3017b7efb68d4fae0b90c4940e0c0f89b3907a", "steps": 0, "accepted": 0, "widths": {}, "planned": 0, "phase_ms": []},
+          "Prose": {"tps": 43.298, "cache": 0, "prompt": 15, "hash": "6e93dc616f780032fba65382cf789e51bcb7d623fff0c93120928f685218a77f", "steps": 35, "accepted": 61, "widths": {"1": 6, "2": 5, "4": 17, "5": 4, "3": 3}, "planned": 0, "phase_ms": [2.978, 59.552]},
+          "Code": {"tps": 35.822, "cache": 0, "prompt": 37, "hash": "f4cdf16938906177c5b0da0434b072ae86e3fd5447e2d44d3b1e9c01601453a4", "steps": 39, "accepted": 56, "widths": {"4": 10, "2": 4, "5": 1, "1": 5, "3": 19}, "planned": 0, "phase_ms": [4.295, 63.627]},
+          "Edit": {"tps": 46.57, "cache": 0, "prompt": 46, "hash": "3792d3b22e88dae363f72b6e2bbc3b1fa7bbb574853c4be01fcdd3d3130e2e17", "steps": 32, "accepted": 64, "widths": {"3": 3, "2": 7, "4": 15, "1": 3, "5": 4}, "planned": 0, "phase_ms": [2.667, 60.718]},
+          "Warm Edit": {"tps": 30.75, "cache": 46, "prompt": 7, "hash": "aef96fe1e684e949258c011034b7c45a57dce771dd0cc4da0f030e3a69c333b0", "steps": 36, "accepted": 61, "widths": {"4": 6, "2": 4, "3": 23, "1": 1, "6": 1, "12": 1}, "planned": 0, "phase_ms": [5.176, 80.762]},
+          "Sampled": {"tps": 18.835, "cache": 0, "prompt": 14, "hash": "eae84a70a8f85aa62f0ccbad264452b7936c9e5b76c854f51968c5fda000deb7", "steps": 58, "accepted": 37, "widths": {"1": 14, "2": 19, "4": 13, "5": 4, "3": 8}, "planned": 0, "phase_ms": [3.65, 83.497]},
+          "Greedy": {"tps": 28.647, "cache": 0, "prompt": 14, "hash": "6005577978492712bbde18eecc21ba7a60752c2d5eaf22162553be993ddbf658", "steps": 52, "accepted": 43, "widths": {"2": 13, "3": 14, "5": 4, "4": 9, "1": 12}, "planned": 0, "phase_ms": [2.443, 61.203]}
+        },
+        "idle_ticks": 0,
+        "hwm_kib": 22202484,
+        "swap_peak": 0,
+        "cache": "18.06 GiB (256/256 min experts/layer, 100% resident, hot_rpcmem=10/layer [0.71 GiB], cpu_arena=17.36 GiB, MemAvailable 21.11 GiB)"
+      },
+      "uA3": {
+        "rows": {
+          "4K": {"tps": 201.633, "cache": 0, "prompt": 4096, "hash": "b86b1ea11b28136fe5224b9d1e3017b7efb68d4fae0b90c4940e0c0f89b3907a", "steps": 0, "accepted": 0, "widths": {}, "planned": 0, "phase_ms": []},
+          "Prose": {"tps": 42.564, "cache": 0, "prompt": 15, "hash": "6e93dc616f780032fba65382cf789e51bcb7d623fff0c93120928f685218a77f", "steps": 35, "accepted": 61, "widths": {"1": 6, "2": 5, "4": 17, "5": 4, "3": 3}, "planned": 0, "phase_ms": [4.86, 58.689]},
+          "Code": {"tps": 28.693, "cache": 0, "prompt": 37, "hash": "f4cdf16938906177c5b0da0434b072ae86e3fd5447e2d44d3b1e9c01601453a4", "steps": 38, "accepted": 57, "widths": {"4": 12, "2": 9, "5": 1, "1": 5, "3": 11}, "planned": 0, "phase_ms": [3.327, 83.943]},
+          "Edit": {"tps": 31.561, "cache": 0, "prompt": 46, "hash": "3792d3b22e88dae363f72b6e2bbc3b1fa7bbb574853c4be01fcdd3d3130e2e17", "steps": 31, "accepted": 64, "widths": {"3": 4, "2": 3, "4": 15, "16": 1, "1": 5, "5": 3}, "planned": 0, "phase_ms": [4.524, 92.646]},
+          "Warm Edit": {"tps": 51.283, "cache": 46, "prompt": 7, "hash": "aef96fe1e684e949258c011034b7c45a57dce771dd0cc4da0f030e3a69c333b0", "steps": 27, "accepted": 70, "widths": {"4": 10, "2": 2, "5": 10, "1": 1, "10": 2, "6": 2}, "planned": 0, "phase_ms": [3.476, 65.021]},
+          "Sampled": {"tps": 20.467, "cache": 0, "prompt": 14, "hash": "eae84a70a8f85aa62f0ccbad264452b7936c9e5b76c854f51968c5fda000deb7", "steps": 59, "accepted": 36, "widths": {"1": 15, "2": 20, "4": 2, "5": 2, "3": 20}, "planned": 0, "phase_ms": [3.556, 75.216]},
+          "Greedy": {"tps": 24.903, "cache": 0, "prompt": 14, "hash": "6005577978492712bbde18eecc21ba7a60752c2d5eaf22162553be993ddbf658", "steps": 53, "accepted": 42, "widths": {"2": 14, "3": 18, "5": 2, "4": 6, "1": 13}, "planned": 0, "phase_ms": [2.674, 69.26]}
+        },
+        "idle_ticks": 0,
+        "hwm_kib": 22303560,
+        "swap_peak": 0,
+        "cache": "18.06 GiB (256/256 min experts/layer, 100% resident, hot_rpcmem=9/layer [0.64 GiB], cpu_arena=17.43 GiB, MemAvailable 21.26 GiB)"
+      },
+      "uB3": {
+        "rows": {
+          "4K": {"tps": 209.08, "cache": 0, "prompt": 4096, "hash": "b86b1ea11b28136fe5224b9d1e3017b7efb68d4fae0b90c4940e0c0f89b3907a", "steps": 0, "accepted": 0, "widths": {}, "planned": 0, "phase_ms": []},
+          "Prose": {"tps": 32.997, "cache": 0, "prompt": 15, "hash": "6e93dc616f780032fba65382cf789e51bcb7d623fff0c93120928f685218a77f", "steps": 28, "accepted": 70, "widths": {"6": 28}, "planned": 28, "phase_ms": [11.746, 90.983]},
+          "Code": {"tps": 38.695, "cache": 0, "prompt": 37, "hash": "f4cdf16938906177c5b0da0434b072ae86e3fd5447e2d44d3b1e9c01601453a4", "steps": 27, "accepted": 68, "widths": {"7": 1, "6": 26}, "planned": 27, "phase_ms": [5.772, 85.061]},
+          "Edit": {"tps": 54.638, "cache": 0, "prompt": 46, "hash": "3792d3b22e88dae363f72b6e2bbc3b1fa7bbb574853c4be01fcdd3d3130e2e17", "steps": 24, "accepted": 72, "widths": {"6": 16, "3": 5, "5": 1, "4": 2}, "planned": 16, "phase_ms": [4.731, 67.218]},
+          "Warm Edit": {"tps": 51.038, "cache": 46, "prompt": 7, "hash": "aef96fe1e684e949258c011034b7c45a57dce771dd0cc4da0f030e3a69c333b0", "steps": 22, "accepted": 77, "widths": {"6": 19, "3": 1, "5": 2}, "planned": 17, "phase_ms": [5.055, 79.481]},
+          "Sampled": {"tps": 22.297, "cache": 0, "prompt": 14, "hash": "eae84a70a8f85aa62f0ccbad264452b7936c9e5b76c854f51968c5fda000deb7", "steps": 56, "accepted": 39, "widths": {"1": 14, "2": 16, "4": 12, "5": 3, "3": 11}, "planned": 0, "phase_ms": [5.792, 70.356]},
+          "Greedy": {"tps": 20.511, "cache": 0, "prompt": 14, "hash": "6005577978492712bbde18eecc21ba7a60752c2d5eaf22162553be993ddbf658", "steps": 41, "accepted": 58, "widths": {"6": 14, "3": 1, "7": 9, "8": 17}, "planned": 40, "phase_ms": [16.604, 96.424]}
+        },
+        "idle_ticks": 0,
+        "hwm_kib": 22196796,
+        "swap_peak": 0,
+        "cache": "18.06 GiB (256/256 min experts/layer, 100% resident, hot_rpcmem=10/layer [0.71 GiB], cpu_arena=17.36 GiB, MemAvailable 21.27 GiB)"
+      },
+      "uR": {
+        "rows": {
+          "4K": {"tps": 199.79, "cache": 0, "prompt": 4096, "hash": "b86b1ea11b28136fe5224b9d1e3017b7efb68d4fae0b90c4940e0c0f89b3907a", "steps": 0, "accepted": 0, "widths": {}, "planned": 0, "phase_ms": []},
+          "Prose": {"tps": 20.277, "cache": 0, "prompt": 15, "hash": "6e93dc616f780032fba65382cf789e51bcb7d623fff0c93120928f685218a77f", "steps": 0, "accepted": 0, "widths": {}, "planned": 0, "phase_ms": []},
+          "Code": {"tps": 17.219, "cache": 0, "prompt": 37, "hash": "f4cdf16938906177c5b0da0434b072ae86e3fd5447e2d44d3b1e9c01601453a4", "steps": 0, "accepted": 0, "widths": {}, "planned": 0, "phase_ms": []},
+          "Edit": {"tps": 23.829, "cache": 0, "prompt": 46, "hash": "3792d3b22e88dae363f72b6e2bbc3b1fa7bbb574853c4be01fcdd3d3130e2e17", "steps": 0, "accepted": 0, "widths": {}, "planned": 0, "phase_ms": []},
+          "Warm Edit": {"tps": 20.63, "cache": 46, "prompt": 7, "hash": "aef96fe1e684e949258c011034b7c45a57dce771dd0cc4da0f030e3a69c333b0", "steps": 0, "accepted": 0, "widths": {}, "planned": 0, "phase_ms": []},
+          "Sampled": {"tps": 19.611, "cache": 0, "prompt": 14, "hash": "eae84a70a8f85aa62f0ccbad264452b7936c9e5b76c854f51968c5fda000deb7", "steps": 0, "accepted": 0, "widths": {}, "planned": 0, "phase_ms": []},
+          "Greedy": {"tps": 17.818, "cache": 0, "prompt": 14, "hash": "6005577978492712bbde18eecc21ba7a60752c2d5eaf22162553be993ddbf658", "steps": 0, "accepted": 0, "widths": {}, "planned": 0, "phase_ms": []}
+        },
+        "idle_ticks": 0,
+        "hwm_kib": 22193100,
+        "swap_peak": 0,
+        "cache": "18.06 GiB (256/256 min experts/layer, 100% resident, hot_rpcmem=10/layer [0.71 GiB], cpu_arena=17.36 GiB, MemAvailable 21.31 GiB)"
+      },
+      "uA4": {
+        "rows": {
+          "4K": {"tps": 194.097, "cache": 0, "prompt": 4096, "hash": "b86b1ea11b28136fe5224b9d1e3017b7efb68d4fae0b90c4940e0c0f89b3907a", "steps": 0, "accepted": 0, "widths": {}, "planned": 0, "phase_ms": []},
+          "Prose": {"tps": 38.492, "cache": 0, "prompt": 15, "hash": "6e93dc616f780032fba65382cf789e51bcb7d623fff0c93120928f685218a77f", "steps": 35, "accepted": 61, "widths": {"1": 6, "2": 5, "4": 17, "5": 4, "3": 3}, "planned": 0, "phase_ms": [2.932, 67.46]},
+          "Code": {"tps": 29.678, "cache": 0, "prompt": 37, "hash": "f4cdf16938906177c5b0da0434b072ae86e3fd5447e2d44d3b1e9c01601453a4", "steps": 36, "accepted": 59, "widths": {"4": 20, "2": 11, "5": 1, "1": 3, "3": 1}, "planned": 0, "phase_ms": [4.837, 84.203]},
+          "Edit": {"tps": 34.687, "cache": 0, "prompt": 46, "hash": "3792d3b22e88dae363f72b6e2bbc3b1fa7bbb574853c4be01fcdd3d3130e2e17", "steps": 39, "accepted": 58, "widths": {"3": 27, "2": 6, "4": 2, "1": 4}, "planned": 0, "phase_ms": [3.821, 66.361]},
+          "Warm Edit": {"tps": 31.985, "cache": 46, "prompt": 7, "hash": "aef96fe1e684e949258c011034b7c45a57dce771dd0cc4da0f030e3a69c333b0", "steps": 44, "accepted": 51, "widths": {"3": 10, "2": 32, "4": 1, "1": 1}, "planned": 0, "phase_ms": [2.053, 65.274]},
+          "Sampled": {"tps": 21.693, "cache": 0, "prompt": 14, "hash": "eae84a70a8f85aa62f0ccbad264452b7936c9e5b76c854f51968c5fda000deb7", "steps": 62, "accepted": 33, "widths": {"1": 15, "2": 35, "4": 3, "5": 2, "3": 7}, "planned": 0, "phase_ms": [2.044, 68.632]},
+          "Greedy": {"tps": 26.253, "cache": 0, "prompt": 14, "hash": "6005577978492712bbde18eecc21ba7a60752c2d5eaf22162553be993ddbf658", "steps": 56, "accepted": 40, "widths": {"2": 19, "3": 14, "5": 2, "4": 6, "1": 15}, "planned": 0, "phase_ms": [2.342, 62.187]}
+        },
+        "idle_ticks": 0,
+        "hwm_kib": 22200528,
+        "swap_peak": 0,
+        "cache": "18.06 GiB (256/256 min experts/layer, 100% resident, hot_rpcmem=10/layer [0.71 GiB], cpu_arena=17.36 GiB, MemAvailable 21.20 GiB)"
+      },
+      "uC1": {
+        "rows": {
+          "4K": {"tps": 202.585, "cache": 0, "prompt": 4096, "hash": "b86b1ea11b28136fe5224b9d1e3017b7efb68d4fae0b90c4940e0c0f89b3907a", "steps": 0, "accepted": 0, "widths": {}, "planned": 0, "phase_ms": []},
+          "Prose": {"tps": 35.44, "cache": 0, "prompt": 15, "hash": "6e93dc616f780032fba65382cf789e51bcb7d623fff0c93120928f685218a77f", "steps": 30, "accepted": 67, "widths": {"6": 30}, "planned": 30, "phase_ms": [6.877, 82.455]},
+          "Code": {"tps": 30.032, "cache": 0, "prompt": 37, "hash": "f4cdf16938906177c5b0da0434b072ae86e3fd5447e2d44d3b1e9c01601453a4", "steps": 27, "accepted": 68, "widths": {"6": 27}, "planned": 27, "phase_ms": [9.072, 108.361]},
+          "Edit": {"tps": 33.543, "cache": 0, "prompt": 46, "hash": "3792d3b22e88dae363f72b6e2bbc3b1fa7bbb574853c4be01fcdd3d3130e2e17", "steps": 28, "accepted": 69, "widths": {"6": 22, "3": 6}, "planned": 21, "phase_ms": [4.461, 96.483]},
+          "Warm Edit": {"tps": 43.248, "cache": 46, "prompt": 7, "hash": "aef96fe1e684e949258c011034b7c45a57dce771dd0cc4da0f030e3a69c333b0", "steps": 28, "accepted": 70, "widths": {"6": 18, "3": 10}, "planned": 18, "phase_ms": [4.665, 73.776]},
+          "Sampled": {"tps": 24.844, "cache": 0, "prompt": 14, "hash": "eae84a70a8f85aa62f0ccbad264452b7936c9e5b76c854f51968c5fda000deb7", "steps": 61, "accepted": 34, "widths": {"1": 15, "2": 27, "4": 4, "5": 2, "3": 13}, "planned": 0, "phase_ms": [2.047, 60.601]},
+          "Greedy": {"tps": 23.941, "cache": 0, "prompt": 14, "hash": "6005577978492712bbde18eecc21ba7a60752c2d5eaf22162553be993ddbf658", "steps": 41, "accepted": 54, "widths": {"6": 40, "3": 1}, "planned": 40, "phase_ms": [7.547, 89.294]}
+        },
+        "idle_ticks": 0,
+        "hwm_kib": 22265848,
+        "swap_peak": 0,
+        "cache": "18.06 GiB (256/256 min experts/layer, 100% resident, hot_rpcmem=9/layer [0.64 GiB], cpu_arena=17.43 GiB, MemAvailable 21.34 GiB)"
+      },
+      "uC2": {
+        "rows": {
+          "4K": {"tps": 204.729, "cache": 0, "prompt": 4096, "hash": "b86b1ea11b28136fe5224b9d1e3017b7efb68d4fae0b90c4940e0c0f89b3907a", "steps": 0, "accepted": 0, "widths": {}, "planned": 0, "phase_ms": []},
+          "Prose": {"tps": 40.8, "cache": 0, "prompt": 15, "hash": "6e93dc616f780032fba65382cf789e51bcb7d623fff0c93120928f685218a77f", "steps": 30, "accepted": 67, "widths": {"6": 30}, "planned": 30, "phase_ms": [5.432, 71.949]},
+          "Code": {"tps": 37.498, "cache": 0, "prompt": 37, "hash": "f4cdf16938906177c5b0da0434b072ae86e3fd5447e2d44d3b1e9c01601453a4", "steps": 27, "accepted": 68, "widths": {"6": 27}, "planned": 27, "phase_ms": [5.198, 88.654]},
+          "Edit": {"tps": 45.922, "cache": 0, "prompt": 46, "hash": "3792d3b22e88dae363f72b6e2bbc3b1fa7bbb574853c4be01fcdd3d3130e2e17", "steps": 29, "accepted": 68, "widths": {"6": 21, "3": 8}, "planned": 21, "phase_ms": [3.812, 67.129]},
+          "Warm Edit": {"tps": 35.65, "cache": 46, "prompt": 7, "hash": "aef96fe1e684e949258c011034b7c45a57dce771dd0cc4da0f030e3a69c333b0", "steps": 26, "accepted": 72, "widths": {"6": 16, "3": 3, "5": 7}, "planned": 16, "phase_ms": [16.478, 86.165]},
+          "Sampled": {"tps": 22.95, "cache": 0, "prompt": 14, "hash": "eae84a70a8f85aa62f0ccbad264452b7936c9e5b76c854f51968c5fda000deb7", "steps": 56, "accepted": 39, "widths": {"1": 14, "2": 16, "4": 14, "5": 1, "3": 11}, "planned": 0, "phase_ms": [3.027, 70.934]},
+          "Greedy": {"tps": 22.908, "cache": 0, "prompt": 14, "hash": "6005577978492712bbde18eecc21ba7a60752c2d5eaf22162553be993ddbf658", "steps": 41, "accepted": 54, "widths": {"6": 40, "3": 1}, "planned": 40, "phase_ms": [6.242, 94.923]}
+        },
+        "idle_ticks": 0,
+        "hwm_kib": 22195700,
+        "swap_peak": 0,
+        "cache": "18.06 GiB (256/256 min experts/layer, 100% resident, hot_rpcmem=10/layer [0.71 GiB], cpu_arena=17.36 GiB, MemAvailable 21.36 GiB)"
+      },
+      "uA5": {
+        "rows": {
+          "4K": {"tps": 204.299, "cache": 0, "prompt": 4096, "hash": "b86b1ea11b28136fe5224b9d1e3017b7efb68d4fae0b90c4940e0c0f89b3907a", "steps": 0, "accepted": 0, "widths": {}, "planned": 0, "phase_ms": []},
+          "Prose": {"tps": 24.19, "cache": 0, "prompt": 15, "hash": "6e93dc616f780032fba65382cf789e51bcb7d623fff0c93120928f685218a77f", "steps": 45, "accepted": 51, "widths": {"1": 9, "2": 22, "4": 12, "3": 2}, "planned": 0, "phase_ms": [3.48, 83.936]},
+          "Code": {"tps": 43.606, "cache": 0, "prompt": 37, "hash": "f4cdf16938906177c5b0da0434b072ae86e3fd5447e2d44d3b1e9c01601453a4", "steps": 34, "accepted": 61, "widths": {"4": 25, "2": 3, "5": 1, "1": 4, "3": 1}, "planned": 0, "phase_ms": [3.15, 60.769]},
+          "Edit": {"tps": 36.097, "cache": 0, "prompt": 46, "hash": "3792d3b22e88dae363f72b6e2bbc3b1fa7bbb574853c4be01fcdd3d3130e2e17", "steps": 40, "accepted": 58, "widths": {"3": 25, "2": 7, "4": 2, "8": 2, "1": 4}, "planned": 0, "phase_ms": [2.246, 63.386]},
+          "Warm Edit": {"tps": 40.735, "cache": 46, "prompt": 7, "hash": "aef96fe1e684e949258c011034b7c45a57dce771dd0cc4da0f030e3a69c333b0", "steps": 26, "accepted": 71, "widths": {"3": 1, "2": 2, "4": 9, "5": 10, "1": 1, "9": 2, "10": 1}, "planned": 0, "phase_ms": [3.631, 86.1]},
+          "Sampled": {"tps": 27.077, "cache": 0, "prompt": 14, "hash": "eae84a70a8f85aa62f0ccbad264452b7936c9e5b76c854f51968c5fda000deb7", "steps": 57, "accepted": 38, "widths": {"1": 14, "2": 21, "4": 11, "5": 2, "3": 9}, "planned": 0, "phase_ms": [2.921, 58.505]},
+          "Greedy": {"tps": 28.767, "cache": 0, "prompt": 14, "hash": "6005577978492712bbde18eecc21ba7a60752c2d5eaf22162553be993ddbf658", "steps": 52, "accepted": 43, "widths": {"2": 13, "3": 20, "5": 1, "4": 6, "1": 12}, "planned": 0, "phase_ms": [2.28, 61.076]}
+        },
+        "idle_ticks": 0,
+        "hwm_kib": 22198436,
+        "swap_peak": 0,
+        "cache": "18.06 GiB (256/256 min experts/layer, 100% resident, hot_rpcmem=10/layer [0.71 GiB], cpu_arena=17.36 GiB, MemAvailable 21.36 GiB)"
+      },
+      "uA6": {
+        "rows": {
+          "4K": {"tps": 189.195, "cache": 0, "prompt": 4096, "hash": "b86b1ea11b28136fe5224b9d1e3017b7efb68d4fae0b90c4940e0c0f89b3907a", "steps": 0, "accepted": 0, "widths": {}, "planned": 0, "phase_ms": []},
+          "Prose": {"tps": 23.987, "cache": 0, "prompt": 15, "hash": "6e93dc616f780032fba65382cf789e51bcb7d623fff0c93120928f685218a77f", "steps": 38, "accepted": 58, "widths": {"1": 7, "2": 9, "4": 17, "5": 2, "3": 3}, "planned": 0, "phase_ms": [4.19, 100.288]},
+          "Code": {"tps": 39.068, "cache": 0, "prompt": 37, "hash": "f4cdf16938906177c5b0da0434b072ae86e3fd5447e2d44d3b1e9c01601453a4", "steps": 34, "accepted": 61, "widths": {"4": 25, "2": 3, "1": 4, "3": 2}, "planned": 0, "phase_ms": [3.098, 68.363]},
+          "Edit": {"tps": 50.378, "cache": 0, "prompt": 46, "hash": "3792d3b22e88dae363f72b6e2bbc3b1fa7bbb574853c4be01fcdd3d3130e2e17", "steps": 31, "accepted": 67, "widths": {"3": 3, "2": 5, "4": 15, "1": 4, "5": 2, "8": 1, "9": 1}, "planned": 0, "phase_ms": [2.507, 57.872]},
+          "Warm Edit": {"tps": 54.327, "cache": 46, "prompt": 7, "hash": "aef96fe1e684e949258c011034b7c45a57dce771dd0cc4da0f030e3a69c333b0", "steps": 26, "accepted": 71, "widths": {"4": 10, "2": 2, "5": 9, "1": 1, "8": 2, "10": 1, "6": 1}, "planned": 0, "phase_ms": [3.465, 63.585]},
+          "Sampled": {"tps": 20.83, "cache": 0, "prompt": 14, "hash": "eae84a70a8f85aa62f0ccbad264452b7936c9e5b76c854f51968c5fda000deb7", "steps": 57, "accepted": 38, "widths": {"1": 15, "2": 22, "4": 13, "5": 2, "3": 5}, "planned": 0, "phase_ms": [3.144, 76.992]},
+          "Greedy": {"tps": 28.49, "cache": 0, "prompt": 14, "hash": "6005577978492712bbde18eecc21ba7a60752c2d5eaf22162553be993ddbf658", "steps": 52, "accepted": 43, "widths": {"2": 13, "3": 14, "5": 2, "4": 11, "1": 12}, "planned": 0, "phase_ms": [3.348, 60.733]}
+        },
+        "idle_ticks": 0,
+        "hwm_kib": 22228320,
+        "swap_peak": 0,
+        "cache": "18.06 GiB (256/256 min experts/layer, 100% resident, hot_rpcmem=10/layer [0.71 GiB], cpu_arena=17.36 GiB, MemAvailable 21.35 GiB)"
+      },
+      "uC3": {
+        "rows": {
+          "4K": {"tps": 198.832, "cache": 0, "prompt": 4096, "hash": "b86b1ea11b28136fe5224b9d1e3017b7efb68d4fae0b90c4940e0c0f89b3907a", "steps": 0, "accepted": 0, "widths": {}, "planned": 0, "phase_ms": []},
+          "Prose": {"tps": 32.815, "cache": 0, "prompt": 15, "hash": "6e93dc616f780032fba65382cf789e51bcb7d623fff0c93120928f685218a77f", "steps": 30, "accepted": 67, "widths": {"6": 30}, "planned": 30, "phase_ms": [7.539, 89.025]},
+          "Code": {"tps": 44.752, "cache": 0, "prompt": 37, "hash": "f4cdf16938906177c5b0da0434b072ae86e3fd5447e2d44d3b1e9c01601453a4", "steps": 27, "accepted": 68, "widths": {"6": 27}, "planned": 27, "phase_ms": [5.039, 73.506]},
+          "Edit": {"tps": 34.185, "cache": 0, "prompt": 46, "hash": "3792d3b22e88dae363f72b6e2bbc3b1fa7bbb574853c4be01fcdd3d3130e2e17", "steps": 29, "accepted": 68, "widths": {"6": 21, "3": 8}, "planned": 21, "phase_ms": [4.271, 91.447]},
+          "Warm Edit": {"tps": 50.521, "cache": 46, "prompt": 7, "hash": "aef96fe1e684e949258c011034b7c45a57dce771dd0cc4da0f030e3a69c333b0", "steps": 25, "accepted": 73, "widths": {"6": 18, "3": 1, "5": 6}, "planned": 18, "phase_ms": [6.402, 68.737]},
+          "Sampled": {"tps": 19.051, "cache": 0, "prompt": 14, "hash": "eae84a70a8f85aa62f0ccbad264452b7936c9e5b76c854f51968c5fda000deb7", "steps": 57, "accepted": 38, "widths": {"1": 14, "2": 25, "3": 6, "4": 10, "5": 2}, "planned": 0, "phase_ms": [3.543, 84.01]},
+          "Greedy": {"tps": 24.171, "cache": 0, "prompt": 14, "hash": "6005577978492712bbde18eecc21ba7a60752c2d5eaf22162553be993ddbf658", "steps": 41, "accepted": 54, "widths": {"6": 40, "3": 1}, "planned": 40, "phase_ms": [7.031, 88.812]}
+        },
+        "idle_ticks": 0,
+        "hwm_kib": 22196336,
+        "swap_peak": 0,
+        "cache": "18.06 GiB (256/256 min experts/layer, 100% resident, hot_rpcmem=10/layer [0.71 GiB], cpu_arena=17.36 GiB, MemAvailable 21.34 GiB)"
+      }
+    },
+    "short_summary": {
+      "4K": {
+        "A": {"median": 194.097, "steps": 0, "accepted": 0, "phase_ms": []},
+        "C": {"median": 202.585, "steps": 0, "accepted": 0, "phase_ms": []},
+        "delta_pct": 4.37
+      },
+      "Prose": {
+        "A": {"median": 24.19, "steps": 118, "accepted": 170, "phase_ms": [3.546, 84.315]},
+        "C": {"median": 35.44, "steps": 90, "accepted": 201, "phase_ms": [6.616, 81.143]},
+        "delta_pct": 46.51
+      },
+      "Code": {
+        "A": {"median": 39.068, "steps": 104, "accepted": 181, "phase_ms": [3.717, 71.363]},
+        "C": {"median": 37.498, "steps": 81, "accepted": 204, "phase_ms": [6.436, 90.174]},
+        "delta_pct": -4.02
+      },
+      "Edit": {
+        "A": {"median": 36.097, "steps": 110, "accepted": 183, "phase_ms": [2.878, 62.887]},
+        "C": {"median": 34.185, "steps": 86, "accepted": 205, "phase_ms": [4.178, 84.886]},
+        "delta_pct": -5.3
+      },
+      "Warm Edit": {
+        "A": {"median": 40.735, "steps": 96, "accepted": 193, "phase_ms": [2.863, 70.457]},
+        "C": {"median": 43.248, "steps": 79, "accepted": 215, "phase_ms": [9.103, 76.259]},
+        "delta_pct": 6.17
+      },
+      "Sampled": {
+        "A": {"median": 21.693, "steps": 176, "accepted": 109, "phase_ms": [2.684, 68.06]},
+        "C": {"median": 22.95, "steps": 174, "accepted": 111, "phase_ms": [2.852, 71.595]},
+        "delta_pct": 5.79
+      },
+      "Greedy": {
+        "A": {"median": 28.49, "steps": 160, "accepted": 126, "phase_ms": [2.649, 61.353]},
+        "C": {"median": 23.941, "steps": 123, "accepted": 162, "phase_ms": [6.94, 91.01]},
+        "delta_pct": -15.97
+      }
+    },
+    "short_parity": {
+      "A": {"greedy": [18, 18], "seeded": [3, 3]},
+      "C": {"greedy": [18, 18], "seeded": [3, 3]}
+    }
+  },
+  "q": {
+    "model": "GSQ-RCO Q3_K_XXS CPU 256",
+    "summary": {
+      "4K": {
+        "A": {"median": 151.596, "steps": 0, "accepted": 0, "phase_ms": []},
+        "B": {"median": 147.301, "steps": 0, "accepted": 0, "phase_ms": []},
+        "delta_pct": -2.83
+      },
+      "Prose": {
+        "A": {"median": 22.149, "steps": 159, "accepted": 127, "phase_ms": [2.361, 78.145]},
+        "B": {"median": 23.331, "steps": 96, "accepted": 198, "phase_ms": [7.885, 124.67]},
+        "delta_pct": 5.34
+      },
+      "Code": {
+        "A": {"median": 25.993, "steps": 136, "accepted": 151, "phase_ms": [1.984, 86.282]},
+        "B": {"median": 27.093, "steps": 75, "accepted": 210, "phase_ms": [8.855, 136.339]},
+        "delta_pct": 4.23
+      },
+      "Edit": {
+        "A": {"median": 40.936, "steps": 77, "accepted": 218, "phase_ms": [2.632, 86.114]},
+        "B": {"median": 38.317, "steps": 51, "accepted": 271, "phase_ms": [4.195, 133.732]},
+        "delta_pct": -6.4
+      },
+      "Warm Edit": {
+        "A": {"median": 35.528, "steps": 89, "accepted": 199, "phase_ms": [5.007, 104.461]},
+        "B": {"median": 40.718, "steps": 65, "accepted": 223, "phase_ms": [6.48, 101.542]},
+        "delta_pct": 14.61
+      },
+      "Sampled": {
+        "A": {"median": 18.412, "steps": 193, "accepted": 95, "phase_ms": [2.647, 78.073]},
+        "B": {"median": 18.524, "steps": 186, "accepted": 102, "phase_ms": [3.696, 78.486]},
+        "delta_pct": 0.61
+      }
+    },
+    "parity": {
+      "A": {"greedy": [15, 15], "seeded": [3, 3]},
+      "B": {"greedy": [15, 15], "seeded": [3, 3]}
+    },
+    "runs": {
+      "qA1": {
+        "rows": {
+          "4K": {"tps": 151.476, "cache": 0, "prompt": 4096, "hash": "49671524cfdac0ec311ce137e562249d1fdf06cecc436a786fc6c6f9603d9248", "steps": 0, "accepted": 0, "widths": {}, "planned": 0, "phase_ms": []},
+          "Prose": {"tps": 22.149, "cache": 0, "prompt": 15, "hash": "1fa056c9c38dd911aff909ea35567bc9827fc81a7186d724b0f04f4c5743f784", "steps": 50, "accepted": 46, "widths": {"1": 18, "2": 11, "3": 18, "4": 2, "5": 1}, "planned": 0, "phase_ms": [3.515, 82.463]},
+          "Code": {"tps": 28.214, "cache": 0, "prompt": 37, "hash": "fb08add0d07cf7036787afddfc780e0a551ad6cd45f4184d256ab88bfd1f9324", "steps": 43, "accepted": 54, "widths": {"3": 23, "2": 16, "1": 2, "4": 2}, "planned": 0, "phase_ms": [1.889, 76.542]},
+          "Edit": {"tps": 49.67, "cache": 0, "prompt": 46, "hash": "e95f6aa7c70303e33dd0c0dbb32765827b0cec2232c8209fee4544ba4c4f5000", "steps": 20, "accepted": 84, "widths": {"3": 2, "2": 2, "4": 7, "5": 6, "9": 1, "8": 1, "25": 1}, "planned": 0, "phase_ms": [1.769, 93.487]},
+          "Warm Edit": {"tps": 40.889, "cache": 46, "prompt": 7, "hash": "5e732805adcc7d50c05b9941f918fa06f819375cd3deea8c492182878ac0ce03", "steps": 25, "accepted": 72, "widths": {"4": 12, "2": 2, "5": 8, "6": 2, "3": 1}, "planned": 0, "phase_ms": [5.417, 87.678]},
+          "Sampled": {"tps": 18.412, "cache": 0, "prompt": 14, "hash": "6cb33c9a7808972c9c02d04942b5c2199ad4436480f669751c8bcceb0913007c", "steps": 68, "accepted": 28, "widths": {"1": 23, "2": 42, "3": 3}, "planned": 0, "phase_ms": [2.244, 73.7]}
+        },
+        "idle_ticks": 0,
+        "hwm_kib": 14457876,
+        "swap_peak": 0,
+        "cache": "9.82 GiB (256/256 min experts/layer, 100% resident, hot_rpcmem=0/layer [0.00 GiB], cpu_arena=9.82 GiB, MemAvailable 22.36 GiB)"
+      },
+      "qB1": {
+        "rows": {
+          "4K": {"tps": 149.371, "cache": 0, "prompt": 4096, "hash": "49671524cfdac0ec311ce137e562249d1fdf06cecc436a786fc6c6f9603d9248", "steps": 0, "accepted": 0, "widths": {}, "planned": 0, "phase_ms": []},
+          "Prose": {"tps": 18.931, "cache": 0, "prompt": 15, "hash": "1fa056c9c38dd911aff909ea35567bc9827fc81a7186d724b0f04f4c5743f784", "steps": 32, "accepted": 66, "widths": {"6": 32}, "planned": 32, "phase_ms": [11.989, 145.226]},
+          "Code": {"tps": 29.775, "cache": 0, "prompt": 37, "hash": "fb08add0d07cf7036787afddfc780e0a551ad6cd45f4184d256ab88bfd1f9324", "steps": 25, "accepted": 70, "widths": {"6": 25}, "planned": 25, "phase_ms": [9.92, 118.06]},
+          "Edit": {"tps": 45.336, "cache": 0, "prompt": 46, "hash": "e95f6aa7c70303e33dd0c0dbb32765827b0cec2232c8209fee4544ba4c4f5000", "steps": 16, "accepted": 98, "widths": {"6": 13, "3": 1, "25": 2}, "planned": 11, "phase_ms": [3.374, 127.061]},
+          "Warm Edit": {"tps": 43.997, "cache": 46, "prompt": 7, "hash": "5e732805adcc7d50c05b9941f918fa06f819375cd3deea8c492182878ac0ce03", "steps": 21, "accepted": 75, "widths": {"6": 17, "3": 1, "4": 3}, "planned": 16, "phase_ms": [6.856, 95.993]},
+          "Sampled": {"tps": 18.524, "cache": 0, "prompt": 14, "hash": "6cb33c9a7808972c9c02d04942b5c2199ad4436480f669751c8bcceb0913007c", "steps": 61, "accepted": 35, "widths": {"1": 21, "2": 16, "3": 18, "4": 5, "5": 1}, "planned": 0, "phase_ms": [3.208, 80.999]}
+        },
+        "idle_ticks": 0,
+        "hwm_kib": 14493912,
+        "swap_peak": 0,
+        "cache": "9.82 GiB (256/256 min experts/layer, 100% resident, hot_rpcmem=0/layer [0.00 GiB], cpu_arena=9.82 GiB, MemAvailable 23.68 GiB)"
+      },
+      "qB2": {
+        "rows": {
+          "4K": {"tps": 145.778, "cache": 0, "prompt": 4096, "hash": "49671524cfdac0ec311ce137e562249d1fdf06cecc436a786fc6c6f9603d9248", "steps": 0, "accepted": 0, "widths": {}, "planned": 0, "phase_ms": []},
+          "Prose": {"tps": 26.255, "cache": 0, "prompt": 15, "hash": "1fa056c9c38dd911aff909ea35567bc9827fc81a7186d724b0f04f4c5743f784", "steps": 32, "accepted": 66, "widths": {"6": 32}, "planned": 32, "phase_ms": [5.889, 107.246]},
+          "Code": {"tps": 22.873, "cache": 0, "prompt": 37, "hash": "fb08add0d07cf7036787afddfc780e0a551ad6cd45f4184d256ab88bfd1f9324", "steps": 25, "accepted": 70, "widths": {"6": 25}, "planned": 25, "phase_ms": [9.138, 157.757]},
+          "Edit": {"tps": 38.317, "cache": 0, "prompt": 46, "hash": "e95f6aa7c70303e33dd0c0dbb32765827b0cec2232c8209fee4544ba4c4f5000", "steps": 17, "accepted": 84, "widths": {"6": 15, "3": 1, "25": 1}, "planned": 12, "phase_ms": [4.544, 140.582]},
+          "Warm Edit": {"tps": 37.588, "cache": 46, "prompt": 7, "hash": "5e732805adcc7d50c05b9941f918fa06f819375cd3deea8c492182878ac0ce03", "steps": 22, "accepted": 74, "widths": {"6": 17, "3": 5}, "planned": 16, "phase_ms": [5.696, 109.32]},
+          "Sampled": {"tps": 19.188, "cache": 0, "prompt": 14, "hash": "6cb33c9a7808972c9c02d04942b5c2199ad4436480f669751c8bcceb0913007c", "steps": 64, "accepted": 32, "widths": {"1": 21, "2": 25, "3": 13, "4": 4, "5": 1}, "planned": 0, "phase_ms": [3.515, 73.92]}
+        },
+        "idle_ticks": 0,
+        "hwm_kib": 14517384,
+        "swap_peak": 0,
+        "cache": "9.82 GiB (256/256 min experts/layer, 100% resident, hot_rpcmem=0/layer [0.00 GiB], cpu_arena=9.82 GiB, MemAvailable 23.33 GiB)"
+      },
+      "qA2": {
+        "rows": {
+          "4K": {"tps": 154.043, "cache": 0, "prompt": 4096, "hash": "49671524cfdac0ec311ce137e562249d1fdf06cecc436a786fc6c6f9603d9248", "steps": 0, "accepted": 0, "widths": {}, "planned": 0, "phase_ms": []},
+          "Prose": {"tps": 20.336, "cache": 0, "prompt": 15, "hash": "1fa056c9c38dd911aff909ea35567bc9827fc81a7186d724b0f04f4c5743f784", "steps": 49, "accepted": 46, "widths": {"1": 17, "2": 7, "3": 23, "4": 2}, "planned": 0, "phase_ms": [2.532, 92.979]},
+          "Code": {"tps": 19.204, "cache": 0, "prompt": 37, "hash": "fb08add0d07cf7036787afddfc780e0a551ad6cd45f4184d256ab88bfd1f9324", "steps": 43, "accepted": 52, "widths": {"3": 3, "2": 31, "4": 7, "1": 2}, "planned": 0, "phase_ms": [2.939, 112.678]},
+          "Edit": {"tps": 40.936, "cache": 0, "prompt": 46, "hash": "e95f6aa7c70303e33dd0c0dbb32765827b0cec2232c8209fee4544ba4c4f5000", "steps": 27, "accepted": 68, "widths": {"3": 11, "2": 11, "4": 1, "11": 1, "9": 3}, "planned": 0, "phase_ms": [1.292, 84.664]},
+          "Warm Edit": {"tps": 35.528, "cache": 46, "prompt": 7, "hash": "5e732805adcc7d50c05b9941f918fa06f819375cd3deea8c492182878ac0ce03", "steps": 37, "accepted": 59, "widths": {"3": 32, "2": 3, "4": 1, "1": 1}, "planned": 0, "phase_ms": [1.911, 70.388]},
+          "Sampled": {"tps": 16.094, "cache": 0, "prompt": 14, "hash": "6cb33c9a7808972c9c02d04942b5c2199ad4436480f669751c8bcceb0913007c", "steps": 63, "accepted": 33, "widths": {"1": 21, "2": 23, "3": 19}, "planned": 0, "phase_ms": [2.434, 91.406]}
+        },
+        "idle_ticks": 0,
+        "hwm_kib": 14547068,
+        "swap_peak": 0,
+        "cache": "9.82 GiB (256/256 min experts/layer, 100% resident, hot_rpcmem=0/layer [0.00 GiB], cpu_arena=9.82 GiB, MemAvailable 23.67 GiB)"
+      },
+      "qA3": {
+        "rows": {
+          "4K": {"tps": 151.596, "cache": 0, "prompt": 4096, "hash": "49671524cfdac0ec311ce137e562249d1fdf06cecc436a786fc6c6f9603d9248", "steps": 0, "accepted": 0, "widths": {}, "planned": 0, "phase_ms": []},
+          "Prose": {"tps": 24.877, "cache": 0, "prompt": 15, "hash": "1fa056c9c38dd911aff909ea35567bc9827fc81a7186d724b0f04f4c5743f784", "steps": 60, "accepted": 35, "widths": {"1": 19, "2": 40, "3": 1}, "planned": 0, "phase_ms": [1.26, 62.432]},
+          "Code": {"tps": 25.993, "cache": 0, "prompt": 37, "hash": "fb08add0d07cf7036787afddfc780e0a551ad6cd45f4184d256ab88bfd1f9324", "steps": 50, "accepted": 45, "widths": {"3": 3, "2": 45, "1": 2}, "planned": 0, "phase_ms": [1.244, 71.958]},
+          "Edit": {"tps": 36.382, "cache": 0, "prompt": 46, "hash": "e95f6aa7c70303e33dd0c0dbb32765827b0cec2232c8209fee4544ba4c4f5000", "steps": 30, "accepted": 66, "widths": {"3": 13, "2": 7, "4": 9, "10": 1}, "planned": 0, "phase_ms": [4.413, 82.503]},
+          "Warm Edit": {"tps": 20.141, "cache": 46, "prompt": 7, "hash": "5e732805adcc7d50c05b9941f918fa06f819375cd3deea8c492182878ac0ce03", "steps": 27, "accepted": 68, "widths": {"3": 9, "2": 3, "5": 3, "4": 4, "6": 8}, "planned": 0, "phase_ms": [8.871, 166.692]},
+          "Sampled": {"tps": 21.119, "cache": 0, "prompt": 14, "hash": "6cb33c9a7808972c9c02d04942b5c2199ad4436480f669751c8bcceb0913007c", "steps": 62, "accepted": 34, "widths": {"1": 21, "2": 23, "3": 13, "4": 4, "5": 1}, "planned": 0, "phase_ms": [3.304, 69.322]}
+        },
+        "idle_ticks": 0,
+        "hwm_kib": 14519528,
+        "swap_peak": 0,
+        "cache": "9.82 GiB (256/256 min experts/layer, 100% resident, hot_rpcmem=0/layer [0.00 GiB], cpu_arena=9.82 GiB, MemAvailable 23.65 GiB)"
+      },
+      "qB3": {
+        "rows": {
+          "4K": {"tps": 147.301, "cache": 0, "prompt": 4096, "hash": "49671524cfdac0ec311ce137e562249d1fdf06cecc436a786fc6c6f9603d9248", "steps": 0, "accepted": 0, "widths": {}, "planned": 0, "phase_ms": []},
+          "Prose": {"tps": 23.331, "cache": 0, "prompt": 15, "hash": "1fa056c9c38dd911aff909ea35567bc9827fc81a7186d724b0f04f4c5743f784", "steps": 32, "accepted": 66, "widths": {"6": 32}, "planned": 32, "phase_ms": [5.777, 121.538]},
+          "Code": {"tps": 27.093, "cache": 0, "prompt": 37, "hash": "fb08add0d07cf7036787afddfc780e0a551ad6cd45f4184d256ab88bfd1f9324", "steps": 25, "accepted": 70, "widths": {"6": 25}, "planned": 25, "phase_ms": [7.506, 133.201]},
+          "Edit": {"tps": 38.122, "cache": 0, "prompt": 46, "hash": "e95f6aa7c70303e33dd0c0dbb32765827b0cec2232c8209fee4544ba4c4f5000", "steps": 18, "accepted": 89, "widths": {"6": 16, "3": 1, "25": 1}, "planned": 13, "phase_ms": [4.594, 133.193]},
+          "Warm Edit": {"tps": 40.718, "cache": 46, "prompt": 7, "hash": "5e732805adcc7d50c05b9941f918fa06f819375cd3deea8c492182878ac0ce03", "steps": 22, "accepted": 74, "widths": {"6": 17, "3": 4, "4": 1}, "planned": 16, "phase_ms": [6.906, 99.06]},
+          "Sampled": {"tps": 18.319, "cache": 0, "prompt": 14, "hash": "6cb33c9a7808972c9c02d04942b5c2199ad4436480f669751c8bcceb0913007c", "steps": 61, "accepted": 35, "widths": {"1": 21, "2": 16, "3": 20, "4": 4}, "planned": 0, "phase_ms": [4.373, 80.763]}
+        },
+        "idle_ticks": 0,
+        "hwm_kib": 14533028,
+        "swap_peak": 0,
+        "cache": "9.82 GiB (256/256 min experts/layer, 100% resident, hot_rpcmem=0/layer [0.00 GiB], cpu_arena=9.82 GiB, MemAvailable 23.66 GiB)"
+      },
+      "qP": {
+        "rows": {
+          "4K": {"tps": 151.544, "cache": 0, "prompt": 4096, "hash": "49671524cfdac0ec311ce137e562249d1fdf06cecc436a786fc6c6f9603d9248", "steps": 0, "accepted": 0, "widths": {}, "planned": 0, "phase_ms": []},
+          "Prose": {"tps": 10.913, "cache": 0, "prompt": 15, "hash": "1fa056c9c38dd911aff909ea35567bc9827fc81a7186d724b0f04f4c5743f784", "steps": 0, "accepted": 0, "widths": {}, "planned": 0, "phase_ms": []},
+          "Code": {"tps": 16.755, "cache": 0, "prompt": 37, "hash": "fb08add0d07cf7036787afddfc780e0a551ad6cd45f4184d256ab88bfd1f9324", "steps": 0, "accepted": 0, "widths": {}, "planned": 0, "phase_ms": []},
+          "Edit": {"tps": 18.701, "cache": 0, "prompt": 46, "hash": "e95f6aa7c70303e33dd0c0dbb32765827b0cec2232c8209fee4544ba4c4f5000", "steps": 0, "accepted": 0, "widths": {}, "planned": 0, "phase_ms": []},
+          "Warm Edit": {"tps": 20.957, "cache": 46, "prompt": 7, "hash": "5e732805adcc7d50c05b9941f918fa06f819375cd3deea8c492182878ac0ce03", "steps": 0, "accepted": 0, "widths": {}, "planned": 0, "phase_ms": []},
+          "Sampled": {"tps": 11.936, "cache": 0, "prompt": 14, "hash": "6cb33c9a7808972c9c02d04942b5c2199ad4436480f669751c8bcceb0913007c", "steps": 0, "accepted": 0, "widths": {}, "planned": 0, "phase_ms": []}
+        },
+        "idle_ticks": 0,
+        "hwm_kib": 13770636,
+        "swap_peak": 0,
+        "cache": "9.82 GiB (256/256 min experts/layer, 100% resident, hot_rpcmem=0/layer [0.00 GiB], cpu_arena=9.82 GiB, MemAvailable 24.03 GiB)"
+      },
+      "qA4": {
+        "rows": {
+          "4K": {"tps": 143.89, "cache": 0, "prompt": 4096, "hash": "49671524cfdac0ec311ce137e562249d1fdf06cecc436a786fc6c6f9603d9248", "steps": 0, "accepted": 0, "widths": {}, "planned": 0, "phase_ms": []},
+          "Prose": {"tps": 21.144, "cache": 0, "prompt": 15, "hash": "1fa056c9c38dd911aff909ea35567bc9827fc81a7186d724b0f04f4c5743f784", "steps": 50, "accepted": 45, "widths": {"1": 18, "2": 15, "3": 8, "4": 7, "5": 2}, "planned": 0, "phase_ms": [2.979, 87.185]},
+          "Code": {"tps": 19.293, "cache": 0, "prompt": 37, "hash": "fb08add0d07cf7036787afddfc780e0a551ad6cd45f4184d256ab88bfd1f9324", "steps": 41, "accepted": 56, "widths": {"3": 31, "2": 8, "1": 2}, "planned": 0, "phase_ms": [3.277, 117.351]},
+          "Edit": {"tps": 39.833, "cache": 0, "prompt": 46, "hash": "e95f6aa7c70303e33dd0c0dbb32765827b0cec2232c8209fee4544ba4c4f5000", "steps": 20, "accepted": 90, "widths": {"3": 10, "2": 1, "1": 1, "4": 1, "5": 2, "8": 1, "9": 1, "10": 1, "11": 1, "25": 1}, "planned": 0, "phase_ms": [2.078, 117.091]},
+          "Warm Edit": {"tps": 30.726, "cache": 46, "prompt": 7, "hash": "5e732805adcc7d50c05b9941f918fa06f819375cd3deea8c492182878ac0ce03", "steps": 26, "accepted": 70, "widths": {"3": 6, "2": 2, "4": 6, "5": 9, "6": 2, "9": 1}, "planned": 0, "phase_ms": [5.289, 113.988]},
+          "Sampled": {"tps": 17.63, "cache": 0, "prompt": 14, "hash": "6cb33c9a7808972c9c02d04942b5c2199ad4436480f669751c8bcceb0913007c", "steps": 62, "accepted": 34, "widths": {"1": 21, "2": 15, "3": 19, "4": 6, "5": 1}, "planned": 0, "phase_ms": [3.353, 83.667]}
+        },
+        "idle_ticks": 0,
+        "hwm_kib": 14928832,
+        "swap_peak": 0,
+        "cache": "9.82 GiB (256/256 min experts/layer, 100% resident, hot_rpcmem=0/layer [0.00 GiB], cpu_arena=9.82 GiB, MemAvailable 23.85 GiB)"
+      },
+      "qC1": {
+        "rows": {
+          "4K": {"tps": 148.548, "cache": 0, "prompt": 4096, "hash": "49671524cfdac0ec311ce137e562249d1fdf06cecc436a786fc6c6f9603d9248", "steps": 0, "accepted": 0, "widths": {}, "planned": 0, "phase_ms": []},
+          "Prose": {"tps": 19.341, "cache": 0, "prompt": 15, "hash": "1fa056c9c38dd911aff909ea35567bc9827fc81a7186d724b0f04f4c5743f784", "steps": 33, "accepted": 65, "widths": {"6": 33}, "planned": 33, "phase_ms": [5.759, 143.634]},
+          "Code": {"tps": 25.649, "cache": 0, "prompt": 37, "hash": "fb08add0d07cf7036787afddfc780e0a551ad6cd45f4184d256ab88bfd1f9324", "steps": 25, "accepted": 70, "widths": {"6": 25}, "planned": 25, "phase_ms": [6.794, 142.038]},
+          "Edit": {"tps": 27.189, "cache": 0, "prompt": 46, "hash": "e95f6aa7c70303e33dd0c0dbb32765827b0cec2232c8209fee4544ba4c4f5000", "steps": 24, "accepted": 93, "widths": {"6": 12, "3": 11, "25": 1}, "planned": 12, "phase_ms": [2.991, 142.969]},
+          "Warm Edit": {"tps": 21.93, "cache": 46, "prompt": 7, "hash": "5e732805adcc7d50c05b9941f918fa06f819375cd3deea8c492182878ac0ce03", "steps": 22, "accepted": 75, "widths": {"6": 22}, "planned": 22, "phase_ms": [5.608, 192.409]},
+          "Sampled": {"tps": 21.511, "cache": 0, "prompt": 14, "hash": "6cb33c9a7808972c9c02d04942b5c2199ad4436480f669751c8bcceb0913007c", "steps": 62, "accepted": 34, "widths": {"1": 22, "2": 14, "3": 26}, "planned": 0, "phase_ms": [2.373, 68.83]}
+        },
+        "idle_ticks": 0,
+        "hwm_kib": 14916904,
+        "swap_peak": 0,
+        "cache": "9.82 GiB (256/256 min experts/layer, 100% resident, hot_rpcmem=0/layer [0.00 GiB], cpu_arena=9.82 GiB, MemAvailable 22.57 GiB)"
+      },
+      "qC2": {
+        "rows": {
+          "4K": {"tps": 145.364, "cache": 0, "prompt": 4096, "hash": "49671524cfdac0ec311ce137e562249d1fdf06cecc436a786fc6c6f9603d9248", "steps": 0, "accepted": 0, "widths": {}, "planned": 0, "phase_ms": []},
+          "Prose": {"tps": 22.734, "cache": 0, "prompt": 15, "hash": "1fa056c9c38dd911aff909ea35567bc9827fc81a7186d724b0f04f4c5743f784", "steps": 33, "accepted": 65, "widths": {"6": 33}, "planned": 33, "phase_ms": [4.883, 122.085]},
+          "Code": {"tps": 26.43, "cache": 0, "prompt": 37, "hash": "fb08add0d07cf7036787afddfc780e0a551ad6cd45f4184d256ab88bfd1f9324", "steps": 25, "accepted": 70, "widths": {"6": 25}, "planned": 25, "phase_ms": [6.405, 137.947]},
+          "Edit": {"tps": 41.629, "cache": 0, "prompt": 46, "hash": "e95f6aa7c70303e33dd0c0dbb32765827b0cec2232c8209fee4544ba4c4f5000", "steps": 16, "accepted": 99, "widths": {"6": 10, "3": 3, "7": 1, "25": 2}, "planned": 10, "phase_ms": [2.755, 139.711]},
+          "Warm Edit": {"tps": 26.539, "cache": 46, "prompt": 7, "hash": "5e732805adcc7d50c05b9941f918fa06f819375cd3deea8c492182878ac0ce03", "steps": 22, "accepted": 75, "widths": {"6": 22}, "planned": 22, "phase_ms": [5.027, 158.293]},
+          "Sampled": {"tps": 18.128, "cache": 0, "prompt": 14, "hash": "6cb33c9a7808972c9c02d04942b5c2199ad4436480f669751c8bcceb0913007c", "steps": 61, "accepted": 35, "widths": {"1": 21, "2": 14, "3": 17, "4": 8, "5": 1}, "planned": 0, "phase_ms": [3.375, 82.567]}
+        },
+        "idle_ticks": 0,
+        "hwm_kib": 14912492,
+        "swap_peak": 0,
+        "cache": "9.82 GiB (256/256 min experts/layer, 100% resident, hot_rpcmem=0/layer [0.00 GiB], cpu_arena=9.82 GiB, MemAvailable 22.96 GiB)"
+      },
+      "qA5": {
+        "rows": {
+          "4K": {"tps": 143.912, "cache": 0, "prompt": 4096, "hash": "49671524cfdac0ec311ce137e562249d1fdf06cecc436a786fc6c6f9603d9248", "steps": 0, "accepted": 0, "widths": {}, "planned": 0, "phase_ms": []},
+          "Prose": {"tps": 25.127, "cache": 0, "prompt": 15, "hash": "1fa056c9c38dd911aff909ea35567bc9827fc81a7186d724b0f04f4c5743f784", "steps": 48, "accepted": 50, "widths": {"1": 16, "2": 7, "3": 18, "4": 6, "5": 1}, "planned": 0, "phase_ms": [2.294, 76.525]},
+          "Code": {"tps": 24.226, "cache": 0, "prompt": 37, "hash": "fb08add0d07cf7036787afddfc780e0a551ad6cd45f4184d256ab88bfd1f9324", "steps": 39, "accepted": 58, "widths": {"3": 32, "2": 5, "1": 2}, "planned": 0, "phase_ms": [3.044, 97.79]},
+          "Edit": {"tps": 44.471, "cache": 0, "prompt": 46, "hash": "e95f6aa7c70303e33dd0c0dbb32765827b0cec2232c8209fee4544ba4c4f5000", "steps": 25, "accepted": 74, "widths": {"3": 3, "2": 2, "4": 6, "1": 1, "5": 12, "7": 1}, "planned": 0, "phase_ms": [1.381, 83.724]},
+          "Warm Edit": {"tps": 33.897, "cache": 46, "prompt": 7, "hash": "5e732805adcc7d50c05b9941f918fa06f819375cd3deea8c492182878ac0ce03", "steps": 31, "accepted": 65, "widths": {"4": 4, "2": 2, "5": 8, "6": 1, "3": 16}, "planned": 0, "phase_ms": [2.535, 87.996]},
+          "Sampled": {"tps": 18.536, "cache": 0, "prompt": 14, "hash": "6cb33c9a7808972c9c02d04942b5c2199ad4436480f669751c8bcceb0913007c", "steps": 62, "accepted": 34, "widths": {"1": 22, "2": 15, "3": 19, "4": 5, "5": 1}, "planned": 0, "phase_ms": [2.613, 80.047]}
+        },
+        "idle_ticks": 0,
+        "hwm_kib": 14901156,
+        "swap_peak": 0,
+        "cache": "9.82 GiB (256/256 min experts/layer, 100% resident, hot_rpcmem=0/layer [0.00 GiB], cpu_arena=9.82 GiB, MemAvailable 22.80 GiB)"
+      },
+      "qA6": {
+        "rows": {
+          "4K": {"tps": 134.598, "cache": 0, "prompt": 4096, "hash": "49671524cfdac0ec311ce137e562249d1fdf06cecc436a786fc6c6f9603d9248", "steps": 0, "accepted": 0, "widths": {}, "planned": 0, "phase_ms": []},
+          "Prose": {"tps": 21.248, "cache": 0, "prompt": 15, "hash": "1fa056c9c38dd911aff909ea35567bc9827fc81a7186d724b0f04f4c5743f784", "steps": 46, "accepted": 49, "widths": {"1": 17, "2": 8, "3": 7, "4": 14}, "planned": 0, "phase_ms": [3.828, 93.683]},
+          "Code": {"tps": 29.419, "cache": 0, "prompt": 37, "hash": "fb08add0d07cf7036787afddfc780e0a551ad6cd45f4184d256ab88bfd1f9324", "steps": 37, "accepted": 60, "widths": {"3": 28, "2": 3, "4": 4, "1": 2}, "planned": 0, "phase_ms": [2.184, 85.261]},
+          "Edit": {"tps": 38.894, "cache": 0, "prompt": 46, "hash": "e95f6aa7c70303e33dd0c0dbb32765827b0cec2232c8209fee4544ba4c4f5000", "steps": 21, "accepted": 90, "widths": {"3": 3, "2": 2, "4": 6, "1": 1, "5": 4, "7": 1, "8": 1, "9": 1, "10": 1, "25": 1}, "planned": 0, "phase_ms": [2.156, 113.852]},
+          "Warm Edit": {"tps": 40.937, "cache": 46, "prompt": 7, "hash": "5e732805adcc7d50c05b9941f918fa06f819375cd3deea8c492182878ac0ce03", "steps": 25, "accepted": 73, "widths": {"4": 7, "2": 2, "5": 13, "3": 2, "9": 1}, "planned": 0, "phase_ms": [3.015, 89.967]},
+          "Sampled": {"tps": 19.866, "cache": 0, "prompt": 14, "hash": "6cb33c9a7808972c9c02d04942b5c2199ad4436480f669751c8bcceb0913007c", "steps": 63, "accepted": 33, "widths": {"1": 20, "2": 19, "3": 18, "4": 5, "5": 1}, "planned": 0, "phase_ms": [3.067, 72.906]}
+        },
+        "idle_ticks": 0,
+        "hwm_kib": 14912020,
+        "swap_peak": 0,
+        "cache": "9.82 GiB (256/256 min experts/layer, 100% resident, hot_rpcmem=0/layer [0.00 GiB], cpu_arena=9.82 GiB, MemAvailable 22.63 GiB)"
+      },
+      "qC3": {
+        "rows": {
+          "4K": {"tps": 146.842, "cache": 0, "prompt": 4096, "hash": "49671524cfdac0ec311ce137e562249d1fdf06cecc436a786fc6c6f9603d9248", "steps": 0, "accepted": 0, "widths": {}, "planned": 0, "phase_ms": []},
+          "Prose": {"tps": 18.115, "cache": 0, "prompt": 15, "hash": "1fa056c9c38dd911aff909ea35567bc9827fc81a7186d724b0f04f4c5743f784", "steps": 33, "accepted": 65, "widths": {"6": 33}, "planned": 33, "phase_ms": [13.725, 145.791]},
+          "Code": {"tps": 29.464, "cache": 0, "prompt": 37, "hash": "fb08add0d07cf7036787afddfc780e0a551ad6cd45f4184d256ab88bfd1f9324", "steps": 25, "accepted": 70, "widths": {"6": 25}, "planned": 25, "phase_ms": [8.924, 120.577]},
+          "Edit": {"tps": 44.439, "cache": 0, "prompt": 46, "hash": "e95f6aa7c70303e33dd0c0dbb32765827b0cec2232c8209fee4544ba4c4f5000", "steps": 16, "accepted": 95, "widths": {"6": 10, "3": 4, "25": 2}, "planned": 10, "phase_ms": [2.515, 131.048]},
+          "Warm Edit": {"tps": 25.404, "cache": 46, "prompt": 7, "hash": "5e732805adcc7d50c05b9941f918fa06f819375cd3deea8c492182878ac0ce03", "steps": 22, "accepted": 75, "widths": {"6": 22}, "planned": 22, "phase_ms": [8.827, 161.967]},
+          "Sampled": {"tps": 20.29, "cache": 0, "prompt": 14, "hash": "6cb33c9a7808972c9c02d04942b5c2199ad4436480f669751c8bcceb0913007c", "steps": 66, "accepted": 30, "widths": {"1": 23, "2": 30, "3": 12, "4": 1}, "planned": 0, "phase_ms": [1.559, 69.381]}
+        },
+        "idle_ticks": 0,
+        "hwm_kib": 14883876,
+        "swap_peak": 0,
+        "cache": "9.82 GiB (256/256 min experts/layer, 100% resident, hot_rpcmem=0/layer [0.00 GiB], cpu_arena=9.82 GiB, MemAvailable 22.62 GiB)"
+      }
+    },
+    "short_summary": {
+      "4K": {
+        "A": {"median": 143.89, "steps": 0, "accepted": 0, "phase_ms": []},
+        "C": {"median": 146.842, "steps": 0, "accepted": 0, "phase_ms": []},
+        "delta_pct": 2.05
+      },
+      "Prose": {
+        "A": {"median": 21.248, "steps": 144, "accepted": 144, "phase_ms": [3.022, 85.707]},
+        "C": {"median": 19.341, "steps": 99, "accepted": 195, "phase_ms": [8.122, 137.17]},
+        "delta_pct": -8.97
+      },
+      "Code": {
+        "A": {"median": 24.226, "steps": 117, "accepted": 174, "phase_ms": [2.854, 100.683]},
+        "C": {"median": 26.43, "steps": 75, "accepted": 210, "phase_ms": [7.374, 133.521]},
+        "delta_pct": 9.1
+      },
+      "Edit": {
+        "A": {"median": 39.833, "steps": 66, "accepted": 254, "phase_ms": [1.839, 103.421]},
+        "C": {"median": 41.629, "steps": 56, "accepted": 287, "phase_ms": [2.788, 138.632]},
+        "delta_pct": 4.51
+      },
+      "Warm Edit": {
+        "A": {"median": 33.897, "steps": 82, "accepted": 208, "phase_ms": [3.555, 96.838]},
+        "C": {"median": 25.404, "steps": 66, "accepted": 225, "phase_ms": [6.487, 170.89]},
+        "delta_pct": -25.06
+      },
+      "Sampled": {
+        "A": {"median": 18.536, "steps": 187, "accepted": 101, "phase_ms": [3.011, 78.841]},
+        "C": {"median": 20.29, "steps": 189, "accepted": 99, "phase_ms": [2.412, 73.456]},
+        "delta_pct": 9.46
+      }
+    },
+    "short_parity": {
+      "A": {"greedy": [15, 15], "seeded": [3, 3]},
+      "C": {"greedy": [15, 15], "seeded": [3, 3]}
+    }
+  },
+  "memory_max_gib": 27,
+  "output_tokens": {"4K": 1, "other": 96},
+  "source": "83356133cf6d372461793412c50e5954fe4e38c0 before rebase",
+  "default_enabled": false,
+  "replay": {
+    "rows": 39,
+    "vocabulary": 248320,
+    "max_ulp": 0,
+    "swap_peak": 0,
+    "sha256": "d0f605400f0cee3a0b8f2d4603d7b449a6a58be65f6675c34a532017d8a4259b",
+    "width_hashes": {"2": "fffe4c92420f3510fb532a40e02409ef011481b062df4aff4718162bd3414258", "4": "57d48c8f59d9ed16b8091d64fb739ed366b483e88c23d931c968aa8008251600", "8": "dbcee384b80c3ab3e30c98a57efcb5f2ebf9daba43df0ecfe9bd2f2dfde4757c", "25": "d37941d0f4b95b6547d90b82f33863c5b079605977b7f0a9eab11ca864e3165e"}
+  },
+  "rebased_check": {
+    "base": "3ff787e46056c06628b5969b3e9db83d758c007d",
+    "server_sha256": "07c0b9821e03825330bb22a5c61c1c955c4afa2ea282a65f1871afdf1dc0e6e3",
+    "uB4": {
+      "rows": {
+        "4K": {"tps": 182.157, "cache": 0, "prompt": 4096, "hash": "b86b1ea11b28136fe5224b9d1e3017b7efb68d4fae0b90c4940e0c0f89b3907a", "steps": 0, "accepted": 0, "widths": {}, "planned": 0, "phase_ms": []},
+        "Prose": {"tps": 41.452, "cache": 0, "prompt": 15, "hash": "6e93dc616f780032fba65382cf789e51bcb7d623fff0c93120928f685218a77f", "steps": 28, "accepted": 70, "widths": {"6": 28}, "planned": 28, "phase_ms": [6.934, 74.599]},
+        "Code": {"tps": 40.414, "cache": 0, "prompt": 37, "hash": "f4cdf16938906177c5b0da0434b072ae86e3fd5447e2d44d3b1e9c01601453a4", "steps": 24, "accepted": 71, "widths": {"7": 9, "6": 13, "10": 2}, "planned": 24, "phase_ms": [10.134, 87.693]},
+        "Edit": {"tps": 55.743, "cache": 0, "prompt": 46, "hash": "3792d3b22e88dae363f72b6e2bbc3b1fa7bbb574853c4be01fcdd3d3130e2e17", "steps": 21, "accepted": 77, "widths": {"6": 14, "3": 1, "10": 2, "7": 2, "8": 1, "5": 1}, "planned": 16, "phase_ms": [7.847, 72.718]},
+        "Warm Edit": {"tps": 33.994, "cache": 46, "prompt": 7, "hash": "aef96fe1e684e949258c011034b7c45a57dce771dd0cc4da0f030e3a69c333b0", "steps": 21, "accepted": 78, "widths": {"6": 20, "3": 1}, "planned": 18, "phase_ms": [12.771, 120.632]},
+        "Sampled": {"tps": 18.747, "cache": 0, "prompt": 14, "hash": "eae84a70a8f85aa62f0ccbad264452b7936c9e5b76c854f51968c5fda000deb7", "steps": 56, "accepted": 39, "widths": {"1": 14, "2": 16, "4": 11, "5": 3, "3": 12}, "planned": 0, "phase_ms": [3.508, 87.193]},
+        "Greedy": {"tps": 19.866, "cache": 0, "prompt": 14, "hash": "6005577978492712bbde18eecc21ba7a60752c2d5eaf22162553be993ddbf658", "steps": 41, "accepted": 54, "widths": {"6": 11, "3": 1, "7": 28, "8": 1}, "planned": 40, "phase_ms": [10.077, 106.786]}
+      },
+      "idle_ticks": 0,
+      "hwm_kib": 22187700,
+      "swap_peak": 0
+    },
+    "qB4": {
+      "rows": {
+        "4K": {"tps": 160.908, "cache": 0, "prompt": 4096, "hash": "49671524cfdac0ec311ce137e562249d1fdf06cecc436a786fc6c6f9603d9248", "steps": 0, "accepted": 0, "widths": {}, "planned": 0, "phase_ms": []},
+        "Prose": {"tps": 17.304, "cache": 0, "prompt": 15, "hash": "1fa056c9c38dd911aff909ea35567bc9827fc81a7186d724b0f04f4c5743f784", "steps": 32, "accepted": 66, "widths": {"6": 32}, "planned": 32, "phase_ms": [8.996, 163.016]},
+        "Code": {"tps": 29.034, "cache": 0, "prompt": 37, "hash": "fb08add0d07cf7036787afddfc780e0a551ad6cd45f4184d256ab88bfd1f9324", "steps": 25, "accepted": 70, "widths": {"6": 25}, "planned": 25, "phase_ms": [8.428, 122.777]},
+        "Edit": {"tps": 44.509, "cache": 0, "prompt": 46, "hash": "e95f6aa7c70303e33dd0c0dbb32765827b0cec2232c8209fee4544ba4c4f5000", "steps": 16, "accepted": 98, "widths": {"6": 13, "3": 1, "25": 2}, "planned": 11, "phase_ms": [3.379, 129.519]},
+        "Warm Edit": {"tps": 32.18, "cache": 46, "prompt": 7, "hash": "5e732805adcc7d50c05b9941f918fa06f819375cd3deea8c492182878ac0ce03", "steps": 22, "accepted": 74, "widths": {"6": 17, "3": 5}, "planned": 16, "phase_ms": [4.86, 129.688]},
+        "Sampled": {"tps": 16.534, "cache": 0, "prompt": 14, "hash": "6cb33c9a7808972c9c02d04942b5c2199ad4436480f669751c8bcceb0913007c", "steps": 63, "accepted": 33, "widths": {"1": 21, "2": 24, "3": 11, "4": 6, "5": 1}, "planned": 0, "phase_ms": [3.129, 88.274]}
+      },
+      "idle_ticks": 0,
+      "hwm_kib": 14323716,
+      "swap_peak": 0
+    }
+  }
+}
