@@ -6100,9 +6100,20 @@ impl Qwen4Engine {
                 let next_cum = cur_cum_p * p0_step;
                 let m_depth_ms = self.spec_cost.marginal_verify_ms(n_nodes, cur_n_eff, false);
                 let cur_rate = exp_tokens / exp_ms.max(1e-3);
+                // First use of a Metal width includes pipeline creation.
+                // A single such sample can imply a required probability
+                // above one, preventing the estimator from ever updating.
+                // Retry strong proposals until the width has warm data.
+                let marginal = cur_rate * m_depth_ms;
+                let required = if metal_step_enabled() && self.spec_cost.chain_obs[n_nodes + 1] < 2
+                {
+                    marginal.min(MTP_PROB_FLOOR)
+                } else {
+                    marginal
+                };
                 if p0_step < MTP_PROB_FLOOR
                     || next_cum < MTP_CUM_PROB_FLOOR
-                    || (i > 0 && next_cum < cur_rate * m_depth_ms)
+                    || (i > 0 && next_cum < required)
                 {
                     break;
                 }
