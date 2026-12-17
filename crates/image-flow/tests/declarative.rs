@@ -402,6 +402,39 @@ fn parity(variant: Variant) {
         }
     );
     let actual = runner.velocity(input()).unwrap();
+    use image_dit::declarative::{Cpu, Mode};
+    use image_npu::{declarative::HmxKernels, plan::ImageFormat};
+    let strict = Runner::with_kernels(runner.spec().clone(), &path, Mode::Strict, |_, _, _| {
+        Ok(Cpu)
+    })
+    .unwrap();
+    assert!(actual
+        .iter()
+        .zip(strict.velocity(input()).unwrap())
+        .all(|(a, b)| a.to_bits() == b.to_bits()));
+    assert!(Runner::<HmxKernels>::with_kernels(
+        runner.spec().clone(),
+        &path,
+        Mode::Strict,
+        |_, _, _| unreachable!()
+    )
+    .is_err());
+    let fast = Runner::with_kernels(
+        runner.spec().clone(),
+        &path,
+        Mode::Fast,
+        |weights, _, ops| {
+            let device = Box::new(oxn::emu::Emu::with_moe_caps(8 << 20, 1, oxn::CAP_GEMM_W8A8));
+            HmxKernels::new(device, ImageFormat::Fp16, None, weights, ops)
+        },
+    )
+    .unwrap();
+    let accelerated = fast.velocity(input()).unwrap();
+    assert_eq!(accelerated.len(), actual.len());
+    assert!(actual
+        .iter()
+        .zip(accelerated)
+        .all(|(a, b)| (a - b).abs() < 0.01));
     assert_eq!(actual.len(), x.len());
     assert!(actual.iter().all(|v| v.is_finite()));
     let native = dir.path().join("native.gguf");

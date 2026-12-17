@@ -24,3 +24,6 @@ path = "src/bin/oxi-block.rs"
 
 [target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
 oxe-ane = { path = "../oxe-ane" }
+
+[features]
+test-fixtures = []

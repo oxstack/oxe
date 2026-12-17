@@ -6,5 +6,6 @@
 //! - `hybrid`: `HybridModel`, the whole DiT with block linears on a device.
 
 pub mod backend;
+pub mod declarative;
 pub mod hybrid;
 pub mod plan;

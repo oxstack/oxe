@@ -11,6 +11,7 @@ serde_json.workspace = true
 image-dit = { path = "../image-dit" }
 
 [dev-dependencies]
+image-dit = { path = "../image-dit", features = ["test-fixtures"] }
 image-flow = { path = "../image-flow" }
 
 [features]

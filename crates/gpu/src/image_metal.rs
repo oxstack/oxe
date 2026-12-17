@@ -10,7 +10,7 @@ unsafe extern "C" {
     ) -> bool;
 }
 
-pub(super) fn forced() -> bool {
+pub fn forced() -> bool {
     std::env::var("OXE_METAL").as_deref() == Ok("on")
 }
 
@@ -96,6 +96,48 @@ pub fn project(x: &[f32], weights: &[f32], k: usize, n: usize) -> Option<Vec<f32
     } else {
         None
     }
+}
+
+/// Chunk both token rows and output channels. Include the extra n floats
+/// reserved by submit in the 320 MiB limit, even for bias-free dispatch.
+pub fn project_chunked(x: &[f32], weights: &[f32], k: usize, n: usize) -> Option<Vec<f32>> {
+    if !forced()
+        || !(8..=16384).contains(&k)
+        || !(8..=65536).contains(&n)
+        || !(k | n).is_multiple_of(8)
+        || !x.len().is_multiple_of(k)
+        || weights.len() != n * k
+    {
+        return None;
+    }
+    let m = x.len() / k;
+    // The declarative runner admits 4096 image patches plus 1024 text tokens.
+    if !(256..=5120).contains(&m) {
+        return None;
+    }
+    let mut out = Vec::new();
+    out.try_reserve_exact(m * n).ok()?;
+    out.resize(m * n, 0.);
+    for (input, output) in x.chunks(1024 * k).zip(out.chunks_mut(1024 * n)) {
+        let rows = (input.len() / k).max(256).next_multiple_of(8);
+        let mut padded;
+        let input = if input.len() == rows * k {
+            input
+        } else {
+            padded = input.to_vec();
+            padded.resize(rows * k, 0.);
+            &padded
+        };
+        let channels = (((320 << 20) / 4 - rows * k) / (k + rows + 1)).min(16384) / 8 * 8;
+        for (index, w) in weights.chunks(channels * k).enumerate() {
+            let width = w.len() / k;
+            let panel = project(input, w, k, width)?;
+            for (dst, src) in output.chunks_exact_mut(n).zip(panel.chunks_exact(width)) {
+                dst[index * channels..][..width].copy_from_slice(src);
+            }
+        }
+    }
+    Some(out)
 }
 
 #[cfg(test)]
