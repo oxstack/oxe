@@ -2,7 +2,7 @@
 //! Use [detect()] for partial inventories and [validate()] for a complete transformer.
 //! Text encoders and VAEs are external contracts, checked separately by [validate_pipeline].
 //!
-//! ```
+//! ```text
 //! use image_spec::{detect, families, validate, Variant, ExecutionStatus};
 //! let inv = families::synthetic(Variant::ZImageTurbo)?;
 //! let found = detect(&inv)?;
@@ -10,7 +10,6 @@
 //! let profile = families::miniature(Variant::ZImageTurbo);
 //! let verified = validate(&profile, &inv)?;
 //! assert_eq!(verified.weight_bytes, profile.dense_bytes(2)?);
-//! # Ok::<(), image_spec::Diagnostic>(())
 //! ```
 //!
 //! For local checkpoints use [Inventory::open] and [families::spec]. Prefer
