@@ -1,0 +1,3741 @@
+{
+  "hardware": "Yoga X1E-80-100 Linux aarch64 32 GiB",
+  "partial": "adf991cc5bc3d12ec1784b67fc50c339b2d22710",
+  "rebased_code": "e71b00e262fe5d0d61599d7768b440a781ad60fd",
+  "resident": "72fc18c839c9912394baa79a1704fdeeebaa270b",
+  "sha256": {
+    "partial": "c5a32dfa9ac7530bf60e11c7538be28b53634f77bb1a5b8295f874edbffc8432",
+    "resident": "d88131846e68dca4e56039f140816d4e91682b9bd5707caf1658ce4193f13250",
+    "replay": "a7319b8becadecdf2239e61c1b5da609866f1508cf3bdb1d5742a2dff45fd066"
+  },
+  "prompts": {
+    "4K": "range(42,298) repeated 16 times",
+    "Prose": "A lighthouse keeper discovered an old map inside the lantern. The map showed",
+    "Code": "// Rust: compute the greatest common divisor using Euclid\u2019s algorithm.\nfn gcd(mut a: u64, mut b: u64) -> u64 {\n",
+    "Edit": "Rewrite the function using a guard clause. Return only Rust code.\nfn scale(value: i32) -> i32 { if value > 0 { value * 3 } else { 0 } }\n",
+    "Warm Edit": "Rewrite the function using a guard clause. Return only Rust code.\nfn scale(value: i32) -> i32 { if value > 0 { value * 3 } else { 0 } }\nNow rename value to count.\n",
+    "Sampled": "In a quiet village beside the sea, the first sign of spring was",
+    "Greedy": "In a quiet village beside the sea, the first sign of spring was"
+  },
+  "summary": {
+    "sA": {
+      "greedy": 15,
+      "seeded": 3,
+      "idle_ticks_median": 0,
+      "rows": {
+        "4K": {
+          "median": 146.621,
+          "steps": 0,
+          "planned": 0
+        },
+        "Prose": {
+          "median": 8.489,
+          "steps": 174,
+          "planned": 0,
+          "pooled_verify_ms": 189.745
+        },
+        "Code": {
+          "median": 10.627,
+          "steps": 149,
+          "planned": 0,
+          "pooled_verify_ms": 182.745
+        },
+        "Edit": {
+          "median": 16.356,
+          "steps": 119,
+          "planned": 0,
+          "pooled_verify_ms": 154.298
+        },
+        "Warm Edit": {
+          "median": 13.798,
+          "steps": 124,
+          "planned": 0,
+          "pooled_verify_ms": 152.646
+        },
+        "Sampled": {
+          "median": 11.558,
+          "steps": 195,
+          "planned": 0,
+          "pooled_verify_ms": 122.415
+        }
+      }
+    },
+    "uA": {
+      "greedy": 30,
+      "seeded": 5,
+      "idle_ticks_median": 0,
+      "rows": {
+        "4K": {
+          "median": 195.291,
+          "steps": 0,
+          "planned": 0
+        },
+        "Prose": {
+          "median": 29.325,
+          "steps": 193,
+          "planned": 0,
+          "pooled_verify_ms": 71.941
+        },
+        "Code": {
+          "median": 30.42,
+          "steps": 207,
+          "planned": 0,
+          "pooled_verify_ms": 71.928
+        },
+        "Edit": {
+          "median": 40.48,
+          "steps": 189,
+          "planned": 0,
+          "pooled_verify_ms": 61.648
+        },
+        "Warm Edit": {
+          "median": 37.712,
+          "steps": 182,
+          "planned": 0,
+          "pooled_verify_ms": 68.913
+        },
+        "Sampled": {
+          "median": 21.573,
+          "steps": 291,
+          "planned": 0,
+          "pooled_verify_ms": 73.325
+        },
+        "Greedy": {
+          "median": 26.454,
+          "steps": 286,
+          "planned": 0,
+          "pooled_verify_ms": 66.532
+        }
+      }
+    },
+    "uB": {
+      "greedy": 30,
+      "seeded": 5,
+      "idle_ticks_median": 0,
+      "rows": {
+        "4K": {
+          "median": 198.529,
+          "steps": 0,
+          "planned": 0,
+          "delta_pct": 1.66
+        },
+        "Prose": {
+          "median": 36.16,
+          "steps": 153,
+          "planned": 151,
+          "pooled_verify_ms": 85.071,
+          "delta_pct": 23.31
+        },
+        "Code": {
+          "median": 41.306,
+          "steps": 137,
+          "planned": 137,
+          "pooled_verify_ms": 75.428,
+          "delta_pct": 35.79
+        },
+        "Edit": {
+          "median": 37.464,
+          "steps": 133,
+          "planned": 97,
+          "pooled_verify_ms": 83.707,
+          "delta_pct": -7.45
+        },
+        "Warm Edit": {
+          "median": 48.47,
+          "steps": 119,
+          "planned": 75,
+          "pooled_verify_ms": 86.254,
+          "delta_pct": 28.53
+        },
+        "Sampled": {
+          "median": 23.355,
+          "steps": 296,
+          "planned": 0,
+          "pooled_verify_ms": 68.358,
+          "delta_pct": 8.26
+        },
+        "Greedy": {
+          "median": 23.74,
+          "steps": 208,
+          "planned": 203,
+          "pooled_verify_ms": 82.079,
+          "delta_pct": -10.26
+        }
+      }
+    },
+    "qA": {
+      "greedy": 25,
+      "seeded": 5,
+      "idle_ticks_median": 0,
+      "rows": {
+        "4K": {
+          "median": 146.094,
+          "steps": 0,
+          "planned": 0
+        },
+        "Prose": {
+          "median": 20.69,
+          "steps": 261,
+          "planned": 0,
+          "pooled_verify_ms": 84.882
+        },
+        "Code": {
+          "median": 24.276,
+          "steps": 186,
+          "planned": 0,
+          "pooled_verify_ms": 96.977
+        },
+        "Edit": {
+          "median": 40.173,
+          "steps": 114,
+          "planned": 0,
+          "pooled_verify_ms": 103.94
+        },
+        "Warm Edit": {
+          "median": 32.867,
+          "steps": 159,
+          "planned": 0,
+          "pooled_verify_ms": 83.958
+        },
+        "Sampled": {
+          "median": 18.219,
+          "steps": 317,
+          "planned": 0,
+          "pooled_verify_ms": 80.076
+        }
+      }
+    },
+    "qB": {
+      "greedy": 25,
+      "seeded": 5,
+      "idle_ticks_median": 0,
+      "rows": {
+        "4K": {
+          "median": 145.346,
+          "steps": 0,
+          "planned": 0,
+          "delta_pct": -0.51
+        },
+        "Prose": {
+          "median": 23.607,
+          "steps": 170,
+          "planned": 170,
+          "pooled_verify_ms": 118.833,
+          "delta_pct": 14.1
+        },
+        "Code": {
+          "median": 25.763,
+          "steps": 121,
+          "planned": 120,
+          "pooled_verify_ms": 135.827,
+          "delta_pct": 6.13
+        },
+        "Edit": {
+          "median": 44.221,
+          "steps": 77,
+          "planned": 37,
+          "pooled_verify_ms": 142.353,
+          "delta_pct": 10.08
+        },
+        "Warm Edit": {
+          "median": 29.577,
+          "steps": 102,
+          "planned": 63,
+          "pooled_verify_ms": 144.721,
+          "delta_pct": -10.01
+        },
+        "Sampled": {
+          "median": 17.086,
+          "steps": 321,
+          "planned": 0,
+          "pooled_verify_ms": 82.734,
+          "delta_pct": -6.22
+        }
+      }
+    }
+  },
+  "replay": [
+    "prefill (42, Some(\"2842be0b383bfab59716baf08dc3786871fc329da9ddf878bd18f83447f86185\")) experts Some((256, 256))",
+    "state 7f9f5e270d2951c3ed286c73c0750c5c1845db062313090798013facd1e9ec2c",
+    "width 2 fffe4c92420f3510fb532a40e02409ef011481b062df4aff4718162bd3414258",
+    "width 4 57d48c8f59d9ed16b8091d64fb739ed366b483e88c23d931c968aa8008251600",
+    "width 8 dbcee384b80c3ab3e30c98a57efcb5f2ebf9daba43df0ecfe9bd2f2dfde4757c",
+    "width 25 d37941d0f4b95b6547d90b82f33863c5b079605977b7f0a9eab11ca864e3165e",
+    "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 583 filtered out; finished in 37.91s",
+    "swap_peak 0"
+  ],
+  "runs": {
+    "sP0": {
+      "rows": {
+        "4K": {
+          "tps": 166.519,
+          "cache": 0,
+          "prompt": 4096,
+          "hash": "49671524cfdac0ec311ce137e562249d1fdf06cecc436a786fc6c6f9603d9248",
+          "steps": 0,
+          "accepted": 0,
+          "widths": {},
+          "planned": 0,
+          "phase_ms": [],
+          "planned_widths": {}
+        },
+        "Prose": {
+          "tps": 6.327,
+          "cache": 0,
+          "prompt": 15,
+          "hash": "1fa056c9c38dd911aff909ea35567bc9827fc81a7186d724b0f04f4c5743f784",
+          "steps": 0,
+          "accepted": 0,
+          "widths": {},
+          "planned": 0,
+          "phase_ms": [],
+          "planned_widths": {}
+        },
+        "Code": {
+          "tps": 7.662,
+          "cache": 0,
+          "prompt": 37,
+          "hash": "fb08add0d07cf7036787afddfc780e0a551ad6cd45f4184d256ab88bfd1f9324",
+          "steps": 0,
+          "accepted": 0,
+          "widths": {},
+          "planned": 0,
+          "phase_ms": [],
+          "planned_widths": {}
+        },
+        "Edit": {
+          "tps": 12.261,
+          "cache": 0,
+          "prompt": 46,
+          "hash": "e95f6aa7c70303e33dd0c0dbb32765827b0cec2232c8209fee4544ba4c4f5000",
+          "steps": 0,
+          "accepted": 0,
+          "widths": {},
+          "planned": 0,
+          "phase_ms": [],
+          "planned_widths": {}
+        },
+        "Warm Edit": {
+          "tps": 13.19,
+          "cache": 46,
+          "prompt": 7,
+          "hash": "5e732805adcc7d50c05b9941f918fa06f819375cd3deea8c492182878ac0ce03",
+          "steps": 0,
+          "accepted": 0,
+          "widths": {},
+          "planned": 0,
+          "phase_ms": [],
+          "planned_widths": {}
+        },
+        "Sampled": {
+          "tps": 11.185,
+          "cache": 0,
+          "prompt": 14,
+          "hash": "6cb33c9a7808972c9c02d04942b5c2199ad4436480f669751c8bcceb0913007c",
+          "steps": 0,
+          "accepted": 0,
+          "widths": {},
+          "planned": 0,
+          "phase_ms": [],
+          "planned_widths": {}
+        }
+      },
+      "idle_ticks": 0,
+      "hwm_kib": 11964732,
+      "cpu_end_mC": 68800,
+      "swap_peak": 0,
+      "min_slots": 192,
+      "hot_rpcmem_per_layer": 0
+    },
+    "sR0": {
+      "rows": {
+        "4K": {
+          "tps": 142.998,
+          "cache": 0,
+          "prompt": 4096,
+          "hash": "49671524cfdac0ec311ce137e562249d1fdf06cecc436a786fc6c6f9603d9248",
+          "steps": 0,
+          "accepted": 0,
+          "widths": {},
+          "planned": 0,
+          "phase_ms": [],
+          "planned_widths": {}
+        },
+        "Prose": {
+          "tps": 7.198,
+          "cache": 0,
+          "prompt": 15,
+          "hash": "1fa056c9c38dd911aff909ea35567bc9827fc81a7186d724b0f04f4c5743f784",
+          "steps": 0,
+          "accepted": 0,
+          "widths": {},
+          "planned": 0,
+          "phase_ms": [],
+          "planned_widths": {}
+        },
+        "Code": {
+          "tps": 9.112,
+          "cache": 0,
+          "prompt": 37,
+          "hash": "fb08add0d07cf7036787afddfc780e0a551ad6cd45f4184d256ab88bfd1f9324",
+          "steps": 0,
+          "accepted": 0,
+          "widths": {},
+          "planned": 0,
+          "phase_ms": [],
+          "planned_widths": {}
+        },
+        "Edit": {
+          "tps": 11.643,
+          "cache": 0,
+          "prompt": 46,
+          "hash": "e95f6aa7c70303e33dd0c0dbb32765827b0cec2232c8209fee4544ba4c4f5000",
+          "steps": 0,
+          "accepted": 0,
+          "widths": {},
+          "planned": 0,
+          "phase_ms": [],
+          "planned_widths": {}
+        },
+        "Warm Edit": {
+          "tps": 12.603,
+          "cache": 46,
+          "prompt": 7,
+          "hash": "5e732805adcc7d50c05b9941f918fa06f819375cd3deea8c492182878ac0ce03",
+          "steps": 0,
+          "accepted": 0,
+          "widths": {},
+          "planned": 0,
+          "phase_ms": [],
+          "planned_widths": {}
+        },
+        "Sampled": {
+          "tps": 8.615,
+          "cache": 0,
+          "prompt": 14,
+          "hash": "6cb33c9a7808972c9c02d04942b5c2199ad4436480f669751c8bcceb0913007c",
+          "steps": 0,
+          "accepted": 0,
+          "widths": {},
+          "planned": 0,
+          "phase_ms": [],
+          "planned_widths": {}
+        }
+      },
+      "idle_ticks": 0,
+      "hwm_kib": 12659144,
+      "cpu_end_mC": 77300,
+      "swap_peak": 0,
+      "min_slots": 192,
+      "hot_rpcmem_per_layer": 0
+    },
+    "sA1": {
+      "rows": {
+        "4K": {
+          "tps": 150.539,
+          "cache": 0,
+          "prompt": 4096,
+          "hash": "49671524cfdac0ec311ce137e562249d1fdf06cecc436a786fc6c6f9603d9248",
+          "steps": 0,
+          "accepted": 0,
+          "widths": {},
+          "planned": 0,
+          "phase_ms": [],
+          "planned_widths": {}
+        },
+        "Prose": {
+          "tps": 8.605,
+          "cache": 0,
+          "prompt": 15,
+          "hash": "1fa056c9c38dd911aff909ea35567bc9827fc81a7186d724b0f04f4c5743f784",
+          "steps": 54,
+          "accepted": 41,
+          "widths": {
+            "1": 19,
+            "2": 20,
+            "3": 15
+          },
+          "planned": 0,
+          "phase_ms": [
+            3.859,
+            202.018
+          ],
+          "planned_widths": {}
+        },
+        "Code": {
+          "tps": 9.017,
+          "cache": 0,
+          "prompt": 37,
+          "hash": "fb08add0d07cf7036787afddfc780e0a551ad6cd45f4184d256ab88bfd1f9324",
+          "steps": 48,
+          "accepted": 49,
+          "widths": {
+            "3": 13,
+            "2": 33,
+            "1": 2
+          },
+          "planned": 0,
+          "phase_ms": [
+            2.88,
+            216.895
+          ],
+          "planned_widths": {}
+        },
+        "Edit": {
+          "tps": 13.165,
+          "cache": 0,
+          "prompt": 46,
+          "hash": "e95f6aa7c70303e33dd0c0dbb32765827b0cec2232c8209fee4544ba4c4f5000",
+          "steps": 49,
+          "accepted": 47,
+          "widths": {
+            "3": 1,
+            "2": 46,
+            "1": 2
+          },
+          "planned": 0,
+          "phase_ms": [
+            1.879,
+            145.813
+          ],
+          "planned_widths": {}
+        },
+        "Warm Edit": {
+          "tps": 13.798,
+          "cache": 46,
+          "prompt": 7,
+          "hash": "5e732805adcc7d50c05b9941f918fa06f819375cd3deea8c492182878ac0ce03",
+          "steps": 46,
+          "accepted": 52,
+          "widths": {
+            "2": 38,
+            "1": 1,
+            "16": 1,
+            "4": 6
+          },
+          "planned": 0,
+          "phase_ms": [
+            2.106,
+            147.33
+          ],
+          "planned_widths": {}
+        },
+        "Sampled": {
+          "tps": 12.343,
+          "cache": 0,
+          "prompt": 14,
+          "hash": "6cb33c9a7808972c9c02d04942b5c2199ad4436480f669751c8bcceb0913007c",
+          "steps": 62,
+          "accepted": 34,
+          "widths": {
+            "1": 22,
+            "2": 16,
+            "3": 22,
+            "4": 2
+          },
+          "planned": 0,
+          "phase_ms": [
+            2.026,
+            122.349
+          ],
+          "planned_widths": {}
+        }
+      },
+      "idle_ticks": 0,
+      "hwm_kib": 12724836,
+      "cpu_end_mC": 61400,
+      "swap_peak": 0,
+      "min_slots": 192,
+      "hot_rpcmem_per_layer": 0
+    },
+    "sA2": {
+      "rows": {
+        "4K": {
+          "tps": 92.776,
+          "cache": 0,
+          "prompt": 4096,
+          "hash": "49671524cfdac0ec311ce137e562249d1fdf06cecc436a786fc6c6f9603d9248",
+          "steps": 0,
+          "accepted": 0,
+          "widths": {},
+          "planned": 0,
+          "phase_ms": [],
+          "planned_widths": {}
+        },
+        "Prose": {
+          "tps": 8.473,
+          "cache": 0,
+          "prompt": 15,
+          "hash": "1fa056c9c38dd911aff909ea35567bc9827fc81a7186d724b0f04f4c5743f784",
+          "steps": 60,
+          "accepted": 35,
+          "widths": {
+            "1": 20,
+            "2": 37,
+            "3": 3
+          },
+          "planned": 0,
+          "phase_ms": [
+            3.993,
+            184.12
+          ],
+          "planned_widths": {}
+        },
+        "Code": {
+          "tps": 10.627,
+          "cache": 0,
+          "prompt": 37,
+          "hash": "fb08add0d07cf7036787afddfc780e0a551ad6cd45f4184d256ab88bfd1f9324",
+          "steps": 50,
+          "accepted": 45,
+          "widths": {
+            "3": 3,
+            "2": 45,
+            "1": 2
+          },
+          "planned": 0,
+          "phase_ms": [
+            6.969,
+            172.968
+          ],
+          "planned_widths": {}
+        },
+        "Edit": {
+          "tps": 17.011,
+          "cache": 0,
+          "prompt": 46,
+          "hash": "e95f6aa7c70303e33dd0c0dbb32765827b0cec2232c8209fee4544ba4c4f5000",
+          "steps": 22,
+          "accepted": 84,
+          "widths": {
+            "3": 1,
+            "2": 12,
+            "5": 2,
+            "4": 1,
+            "11": 1,
+            "10": 4,
+            "17": 1
+          },
+          "planned": 0,
+          "phase_ms": [
+            2.08,
+            252.942
+          ],
+          "planned_widths": {}
+        },
+        "Warm Edit": {
+          "tps": 20.117,
+          "cache": 46,
+          "prompt": 7,
+          "hash": "5e732805adcc7d50c05b9941f918fa06f819375cd3deea8c492182878ac0ce03",
+          "steps": 33,
+          "accepted": 63,
+          "widths": {
+            "3": 25,
+            "2": 2,
+            "4": 2,
+            "5": 2,
+            "11": 1,
+            "9": 1
+          },
+          "planned": 0,
+          "phase_ms": [
+            2.874,
+            140.919
+          ],
+          "planned_widths": {}
+        },
+        "Sampled": {
+          "tps": 11.558,
+          "cache": 0,
+          "prompt": 14,
+          "hash": "6cb33c9a7808972c9c02d04942b5c2199ad4436480f669751c8bcceb0913007c",
+          "steps": 67,
+          "accepted": 29,
+          "widths": {
+            "1": 23,
+            "2": 31,
+            "3": 13
+          },
+          "planned": 0,
+          "phase_ms": [
+            2.331,
+            120.935
+          ],
+          "planned_widths": {}
+        }
+      },
+      "idle_ticks": 0,
+      "hwm_kib": 12804280,
+      "cpu_end_mC": 68000,
+      "swap_peak": 0,
+      "min_slots": 192,
+      "hot_rpcmem_per_layer": 0
+    },
+    "sA3": {
+      "rows": {
+        "4K": {
+          "tps": 146.621,
+          "cache": 0,
+          "prompt": 4096,
+          "hash": "49671524cfdac0ec311ce137e562249d1fdf06cecc436a786fc6c6f9603d9248",
+          "steps": 0,
+          "accepted": 0,
+          "widths": {},
+          "planned": 0,
+          "phase_ms": [],
+          "planned_widths": {}
+        },
+        "Prose": {
+          "tps": 8.489,
+          "cache": 0,
+          "prompt": 15,
+          "hash": "1fa056c9c38dd911aff909ea35567bc9827fc81a7186d724b0f04f4c5743f784",
+          "steps": 60,
+          "accepted": 36,
+          "widths": {
+            "1": 19,
+            "2": 39,
+            "3": 2
+          },
+          "planned": 0,
+          "phase_ms": [
+            3.446,
+            184.325
+          ],
+          "planned_widths": {}
+        },
+        "Code": {
+          "tps": 11.445,
+          "cache": 0,
+          "prompt": 37,
+          "hash": "fb08add0d07cf7036787afddfc780e0a551ad6cd45f4184d256ab88bfd1f9324",
+          "steps": 51,
+          "accepted": 44,
+          "widths": {
+            "3": 1,
+            "2": 48,
+            "1": 2
+          },
+          "planned": 0,
+          "phase_ms": [
+            3.218,
+            160.19
+          ],
+          "planned_widths": {}
+        },
+        "Edit": {
+          "tps": 16.356,
+          "cache": 0,
+          "prompt": 46,
+          "hash": "e95f6aa7c70303e33dd0c0dbb32765827b0cec2232c8209fee4544ba4c4f5000",
+          "steps": 48,
+          "accepted": 47,
+          "widths": {
+            "3": 1,
+            "2": 46,
+            "1": 1
+          },
+          "planned": 0,
+          "phase_ms": [
+            3.912,
+            117.747
+          ],
+          "planned_widths": {}
+        },
+        "Warm Edit": {
+          "tps": 12.519,
+          "cache": 46,
+          "prompt": 7,
+          "hash": "5e732805adcc7d50c05b9941f918fa06f819375cd3deea8c492182878ac0ce03",
+          "steps": 45,
+          "accepted": 53,
+          "widths": {
+            "2": 35,
+            "1": 1,
+            "16": 1,
+            "5": 4,
+            "4": 4
+          },
+          "planned": 0,
+          "phase_ms": [
+            2.457,
+            166.679
+          ],
+          "planned_widths": {}
+        },
+        "Sampled": {
+          "tps": 11.324,
+          "cache": 0,
+          "prompt": 14,
+          "hash": "6cb33c9a7808972c9c02d04942b5c2199ad4436480f669751c8bcceb0913007c",
+          "steps": 66,
+          "accepted": 30,
+          "widths": {
+            "1": 23,
+            "2": 31,
+            "3": 12
+          },
+          "planned": 0,
+          "phase_ms": [
+            3.688,
+            123.979
+          ],
+          "planned_widths": {}
+        }
+      },
+      "idle_ticks": 0,
+      "hwm_kib": 12778476,
+      "cpu_end_mC": 65500,
+      "swap_peak": 0,
+      "min_slots": 192,
+      "hot_rpcmem_per_layer": 0
+    },
+    "uR0": {
+      "rows": {
+        "4K": {
+          "tps": 187.025,
+          "cache": 0,
+          "prompt": 4096,
+          "hash": "b86b1ea11b28136fe5224b9d1e3017b7efb68d4fae0b90c4940e0c0f89b3907a",
+          "steps": 0,
+          "accepted": 0,
+          "widths": {},
+          "planned": 0,
+          "phase_ms": [],
+          "planned_widths": {}
+        },
+        "Prose": {
+          "tps": 19.918,
+          "cache": 0,
+          "prompt": 15,
+          "hash": "6e93dc616f780032fba65382cf789e51bcb7d623fff0c93120928f685218a77f",
+          "steps": 0,
+          "accepted": 0,
+          "widths": {},
+          "planned": 0,
+          "phase_ms": [],
+          "planned_widths": {}
+        },
+        "Code": {
+          "tps": 15.386,
+          "cache": 0,
+          "prompt": 37,
+          "hash": "f4cdf16938906177c5b0da0434b072ae86e3fd5447e2d44d3b1e9c01601453a4",
+          "steps": 0,
+          "accepted": 0,
+          "widths": {},
+          "planned": 0,
+          "phase_ms": [],
+          "planned_widths": {}
+        },
+        "Edit": {
+          "tps": 16.84,
+          "cache": 0,
+          "prompt": 46,
+          "hash": "3792d3b22e88dae363f72b6e2bbc3b1fa7bbb574853c4be01fcdd3d3130e2e17",
+          "steps": 0,
+          "accepted": 0,
+          "widths": {},
+          "planned": 0,
+          "phase_ms": [],
+          "planned_widths": {}
+        },
+        "Warm Edit": {
+          "tps": 21.422,
+          "cache": 46,
+          "prompt": 7,
+          "hash": "aef96fe1e684e949258c011034b7c45a57dce771dd0cc4da0f030e3a69c333b0",
+          "steps": 0,
+          "accepted": 0,
+          "widths": {},
+          "planned": 0,
+          "phase_ms": [],
+          "planned_widths": {}
+        },
+        "Sampled": {
+          "tps": 19.335,
+          "cache": 0,
+          "prompt": 14,
+          "hash": "eae84a70a8f85aa62f0ccbad264452b7936c9e5b76c854f51968c5fda000deb7",
+          "steps": 0,
+          "accepted": 0,
+          "widths": {},
+          "planned": 0,
+          "phase_ms": [],
+          "planned_widths": {}
+        },
+        "Greedy": {
+          "tps": 14.046,
+          "cache": 0,
+          "prompt": 14,
+          "hash": "6005577978492712bbde18eecc21ba7a60752c2d5eaf22162553be993ddbf658",
+          "steps": 0,
+          "accepted": 0,
+          "widths": {},
+          "planned": 0,
+          "phase_ms": [],
+          "planned_widths": {}
+        }
+      },
+      "idle_ticks": 0,
+      "hwm_kib": 22188128,
+      "cpu_end_mC": 70800,
+      "swap_peak": 0,
+      "min_slots": 256,
+      "hot_rpcmem_per_layer": 10
+    },
+    "uA1": {
+      "rows": {
+        "4K": {
+          "tps": 200.216,
+          "cache": 0,
+          "prompt": 4096,
+          "hash": "b86b1ea11b28136fe5224b9d1e3017b7efb68d4fae0b90c4940e0c0f89b3907a",
+          "steps": 0,
+          "accepted": 0,
+          "widths": {},
+          "planned": 0,
+          "phase_ms": [],
+          "planned_widths": {}
+        },
+        "Prose": {
+          "tps": 38.279,
+          "cache": 0,
+          "prompt": 15,
+          "hash": "6e93dc616f780032fba65382cf789e51bcb7d623fff0c93120928f685218a77f",
+          "steps": 35,
+          "accepted": 61,
+          "widths": {
+            "1": 6,
+            "2": 5,
+            "4": 17,
+            "5": 4,
+            "3": 3
+          },
+          "planned": 0,
+          "phase_ms": [
+            2.965,
+            67.906
+          ],
+          "planned_widths": {}
+        },
+        "Code": {
+          "tps": 28.397,
+          "cache": 0,
+          "prompt": 37,
+          "hash": "f4cdf16938906177c5b0da0434b072ae86e3fd5447e2d44d3b1e9c01601453a4",
+          "steps": 44,
+          "accepted": 51,
+          "widths": {
+            "4": 1,
+            "2": 15,
+            "3": 23,
+            "1": 5
+          },
+          "planned": 0,
+          "phase_ms": [
+            3.338,
+            72.718
+          ],
+          "planned_widths": {}
+        },
+        "Edit": {
+          "tps": 33.295,
+          "cache": 0,
+          "prompt": 46,
+          "hash": "3792d3b22e88dae363f72b6e2bbc3b1fa7bbb574853c4be01fcdd3d3130e2e17",
+          "steps": 51,
+          "accepted": 44,
+          "widths": {
+            "3": 1,
+            "2": 46,
+            "1": 4
+          },
+          "planned": 0,
+          "phase_ms": [
+            1.272,
+            54.647
+          ],
+          "planned_widths": {}
+        },
+        "Warm Edit": {
+          "tps": 41.089,
+          "cache": 46,
+          "prompt": 7,
+          "hash": "aef96fe1e684e949258c011034b7c45a57dce771dd0cc4da0f030e3a69c333b0",
+          "steps": 36,
+          "accepted": 61,
+          "widths": {
+            "2": 20,
+            "1": 2,
+            "3": 2,
+            "4": 5,
+            "5": 5,
+            "8": 1,
+            "9": 1
+          },
+          "planned": 0,
+          "phase_ms": [
+            2.065,
+            62.057
+          ],
+          "planned_widths": {}
+        },
+        "Sampled": {
+          "tps": 21.818,
+          "cache": 0,
+          "prompt": 14,
+          "hash": "eae84a70a8f85aa62f0ccbad264452b7936c9e5b76c854f51968c5fda000deb7",
+          "steps": 63,
+          "accepted": 32,
+          "widths": {
+            "1": 14,
+            "2": 41,
+            "4": 2,
+            "5": 2,
+            "3": 4
+          },
+          "planned": 0,
+          "phase_ms": [
+            2.558,
+            66.546
+          ],
+          "planned_widths": {}
+        },
+        "Greedy": {
+          "tps": 17.761,
+          "cache": 0,
+          "prompt": 14,
+          "hash": "6005577978492712bbde18eecc21ba7a60752c2d5eaf22162553be993ddbf658",
+          "steps": 63,
+          "accepted": 33,
+          "widths": {
+            "2": 39,
+            "1": 21,
+            "5": 2,
+            "4": 1
+          },
+          "planned": 0,
+          "phase_ms": [
+            2.368,
+            82.674
+          ],
+          "planned_widths": {}
+        }
+      },
+      "idle_ticks": 0,
+      "hwm_kib": 22205732,
+      "cpu_end_mC": 64700,
+      "swap_peak": 0,
+      "min_slots": 256,
+      "hot_rpcmem_per_layer": 10
+    },
+    "uB1": {
+      "rows": {
+        "4K": {
+          "tps": 198.529,
+          "cache": 0,
+          "prompt": 4096,
+          "hash": "b86b1ea11b28136fe5224b9d1e3017b7efb68d4fae0b90c4940e0c0f89b3907a",
+          "steps": 0,
+          "accepted": 0,
+          "widths": {},
+          "planned": 0,
+          "phase_ms": [],
+          "planned_widths": {}
+        },
+        "Prose": {
+          "tps": 38.955,
+          "cache": 0,
+          "prompt": 15,
+          "hash": "6e93dc616f780032fba65382cf789e51bcb7d623fff0c93120928f685218a77f",
+          "steps": 31,
+          "accepted": 66,
+          "widths": {
+            "6": 9,
+            "5": 22
+          },
+          "planned": 30,
+          "phase_ms": [
+            6.767,
+            71.664
+          ],
+          "planned_widths": {
+            "6": 9,
+            "5": 21
+          }
+        },
+        "Code": {
+          "tps": 41.306,
+          "cache": 0,
+          "prompt": 37,
+          "hash": "f4cdf16938906177c5b0da0434b072ae86e3fd5447e2d44d3b1e9c01601453a4",
+          "steps": 27,
+          "accepted": 68,
+          "widths": {
+            "7": 1,
+            "6": 10,
+            "5": 16
+          },
+          "planned": 27,
+          "phase_ms": [
+            7.282,
+            77.803
+          ],
+          "planned_widths": {
+            "7": 1,
+            "6": 10,
+            "5": 16
+          }
+        },
+        "Edit": {
+          "tps": 37.464,
+          "cache": 0,
+          "prompt": 46,
+          "hash": "3792d3b22e88dae363f72b6e2bbc3b1fa7bbb574853c4be01fcdd3d3130e2e17",
+          "steps": 27,
+          "accepted": 71,
+          "widths": {
+            "6": 4,
+            "5": 23
+          },
+          "planned": 19,
+          "phase_ms": [
+            5.393,
+            88.098
+          ],
+          "planned_widths": {
+            "6": 4,
+            "5": 15
+          }
+        },
+        "Warm Edit": {
+          "tps": 48.47,
+          "cache": 46,
+          "prompt": 7,
+          "hash": "aef96fe1e684e949258c011034b7c45a57dce771dd0cc4da0f030e3a69c333b0",
+          "steps": 24,
+          "accepted": 74,
+          "widths": {
+            "6": 7,
+            "5": 17
+          },
+          "planned": 15,
+          "phase_ms": [
+            4.116,
+            77.449
+          ],
+          "planned_widths": {
+            "6": 7,
+            "5": 8
+          }
+        },
+        "Sampled": {
+          "tps": 23.355,
+          "cache": 0,
+          "prompt": 14,
+          "hash": "eae84a70a8f85aa62f0ccbad264452b7936c9e5b76c854f51968c5fda000deb7",
+          "steps": 59,
+          "accepted": 36,
+          "widths": {
+            "1": 15,
+            "2": 21,
+            "4": 7,
+            "5": 2,
+            "3": 14
+          },
+          "planned": 0,
+          "phase_ms": [
+            5.425,
+            63.534
+          ],
+          "planned_widths": {}
+        },
+        "Greedy": {
+          "tps": 23.611,
+          "cache": 0,
+          "prompt": 14,
+          "hash": "6005577978492712bbde18eecc21ba7a60752c2d5eaf22162553be993ddbf658",
+          "steps": 41,
+          "accepted": 54,
+          "widths": {
+            "6": 13,
+            "3": 1,
+            "7": 1,
+            "5": 26
+          },
+          "planned": 40,
+          "phase_ms": [
+            11.928,
+            86.137
+          ],
+          "planned_widths": {
+            "6": 13,
+            "7": 1,
+            "5": 26
+          }
+        }
+      },
+      "idle_ticks": 0,
+      "hwm_kib": 22195828,
+      "cpu_end_mC": 62600,
+      "swap_peak": 0,
+      "min_slots": 256,
+      "hot_rpcmem_per_layer": 10
+    },
+    "uB2": {
+      "rows": {
+        "4K": {
+          "tps": 191.152,
+          "cache": 0,
+          "prompt": 4096,
+          "hash": "b86b1ea11b28136fe5224b9d1e3017b7efb68d4fae0b90c4940e0c0f89b3907a",
+          "steps": 0,
+          "accepted": 0,
+          "widths": {},
+          "planned": 0,
+          "phase_ms": [],
+          "planned_widths": {}
+        },
+        "Prose": {
+          "tps": 28.661,
+          "cache": 0,
+          "prompt": 15,
+          "hash": "6e93dc616f780032fba65382cf789e51bcb7d623fff0c93120928f685218a77f",
+          "steps": 31,
+          "accepted": 66,
+          "widths": {
+            "6": 8,
+            "5": 23
+          },
+          "planned": 31,
+          "phase_ms": [
+            10.199,
+            96.713
+          ],
+          "planned_widths": {
+            "6": 8,
+            "5": 23
+          }
+        },
+        "Code": {
+          "tps": 40.733,
+          "cache": 0,
+          "prompt": 37,
+          "hash": "f4cdf16938906177c5b0da0434b072ae86e3fd5447e2d44d3b1e9c01601453a4",
+          "steps": 27,
+          "accepted": 68,
+          "widths": {
+            "7": 1,
+            "6": 5,
+            "5": 21
+          },
+          "planned": 27,
+          "phase_ms": [
+            5.708,
+            80.512
+          ],
+          "planned_widths": {
+            "7": 1,
+            "6": 5,
+            "5": 21
+          }
+        },
+        "Edit": {
+          "tps": 53.059,
+          "cache": 0,
+          "prompt": 46,
+          "hash": "3792d3b22e88dae363f72b6e2bbc3b1fa7bbb574853c4be01fcdd3d3130e2e17",
+          "steps": 25,
+          "accepted": 71,
+          "widths": {
+            "6": 10,
+            "3": 2,
+            "4": 2,
+            "5": 11
+          },
+          "planned": 21,
+          "phase_ms": [
+            4.895,
+            66.313
+          ],
+          "planned_widths": {
+            "6": 10,
+            "5": 11
+          }
+        },
+        "Warm Edit": {
+          "tps": 34.685,
+          "cache": 46,
+          "prompt": 7,
+          "hash": "aef96fe1e684e949258c011034b7c45a57dce771dd0cc4da0f030e3a69c333b0",
+          "steps": 23,
+          "accepted": 75,
+          "widths": {
+            "6": 17,
+            "5": 5,
+            "25": 1
+          },
+          "planned": 15,
+          "phase_ms": [
+            7.95,
+            111.324
+          ],
+          "planned_widths": {
+            "6": 10,
+            "5": 5
+          }
+        },
+        "Sampled": {
+          "tps": 26.297,
+          "cache": 0,
+          "prompt": 14,
+          "hash": "eae84a70a8f85aa62f0ccbad264452b7936c9e5b76c854f51968c5fda000deb7",
+          "steps": 56,
+          "accepted": 39,
+          "widths": {
+            "1": 14,
+            "2": 18,
+            "4": 13,
+            "5": 3,
+            "3": 8
+          },
+          "planned": 0,
+          "phase_ms": [
+            2.801,
+            61.653
+          ],
+          "planned_widths": {}
+        },
+        "Greedy": {
+          "tps": 29.751,
+          "cache": 0,
+          "prompt": 14,
+          "hash": "6005577978492712bbde18eecc21ba7a60752c2d5eaf22162553be993ddbf658",
+          "steps": 42,
+          "accepted": 53,
+          "widths": {
+            "6": 3,
+            "3": 1,
+            "5": 38
+          },
+          "planned": 41,
+          "phase_ms": [
+            5.705,
+            70.095
+          ],
+          "planned_widths": {
+            "6": 3,
+            "5": 38
+          }
+        }
+      },
+      "idle_ticks": 0,
+      "hwm_kib": 22192288,
+      "cpu_end_mC": 70800,
+      "swap_peak": 0,
+      "min_slots": 256,
+      "hot_rpcmem_per_layer": 10
+    },
+    "uA2": {
+      "rows": {
+        "4K": {
+          "tps": 191.911,
+          "cache": 0,
+          "prompt": 4096,
+          "hash": "b86b1ea11b28136fe5224b9d1e3017b7efb68d4fae0b90c4940e0c0f89b3907a",
+          "steps": 0,
+          "accepted": 0,
+          "widths": {},
+          "planned": 0,
+          "phase_ms": [],
+          "planned_widths": {}
+        },
+        "Prose": {
+          "tps": 27.84,
+          "cache": 0,
+          "prompt": 15,
+          "hash": "6e93dc616f780032fba65382cf789e51bcb7d623fff0c93120928f685218a77f",
+          "steps": 50,
+          "accepted": 45,
+          "widths": {
+            "1": 10,
+            "2": 31,
+            "3": 3,
+            "4": 6
+          },
+          "planned": 0,
+          "phase_ms": [
+            2.169,
+            66.149
+          ],
+          "planned_widths": {}
+        },
+        "Code": {
+          "tps": 35.11,
+          "cache": 0,
+          "prompt": 37,
+          "hash": "f4cdf16938906177c5b0da0434b072ae86e3fd5447e2d44d3b1e9c01601453a4",
+          "steps": 40,
+          "accepted": 55,
+          "widths": {
+            "4": 13,
+            "2": 21,
+            "5": 1,
+            "1": 4,
+            "3": 1
+          },
+          "planned": 0,
+          "phase_ms": [
+            3.039,
+            64.512
+          ],
+          "planned_widths": {}
+        },
+        "Edit": {
+          "tps": 44.686,
+          "cache": 0,
+          "prompt": 46,
+          "hash": "3792d3b22e88dae363f72b6e2bbc3b1fa7bbb574853c4be01fcdd3d3130e2e17",
+          "steps": 37,
+          "accepted": 61,
+          "widths": {
+            "3": 3,
+            "2": 13,
+            "1": 5,
+            "4": 9,
+            "5": 6,
+            "9": 1
+          },
+          "planned": 0,
+          "phase_ms": [
+            1.912,
+            55.001
+          ],
+          "planned_widths": {}
+        },
+        "Warm Edit": {
+          "tps": 27.755,
+          "cache": 46,
+          "prompt": 7,
+          "hash": "aef96fe1e684e949258c011034b7c45a57dce771dd0cc4da0f030e3a69c333b0",
+          "steps": 36,
+          "accepted": 60,
+          "widths": {
+            "3": 24,
+            "2": 6,
+            "4": 4,
+            "5": 1,
+            "1": 1
+          },
+          "planned": 0,
+          "phase_ms": [
+            3.704,
+            91.607
+          ],
+          "planned_widths": {}
+        },
+        "Sampled": {
+          "tps": 21.573,
+          "cache": 0,
+          "prompt": 14,
+          "hash": "eae84a70a8f85aa62f0ccbad264452b7936c9e5b76c854f51968c5fda000deb7",
+          "steps": 56,
+          "accepted": 39,
+          "widths": {
+            "1": 14,
+            "2": 17,
+            "4": 10,
+            "5": 3,
+            "3": 12
+          },
+          "planned": 0,
+          "phase_ms": [
+            3.236,
+            75.515
+          ],
+          "planned_widths": {}
+        },
+        "Greedy": {
+          "tps": 28.732,
+          "cache": 0,
+          "prompt": 14,
+          "hash": "6005577978492712bbde18eecc21ba7a60752c2d5eaf22162553be993ddbf658",
+          "steps": 53,
+          "accepted": 42,
+          "widths": {
+            "2": 13,
+            "3": 16,
+            "5": 2,
+            "4": 9,
+            "1": 13
+          },
+          "planned": 0,
+          "phase_ms": [
+            2.276,
+            60.003
+          ],
+          "planned_widths": {}
+        }
+      },
+      "idle_ticks": 0,
+      "hwm_kib": 22275268,
+      "cpu_end_mC": 66900,
+      "swap_peak": 0,
+      "min_slots": 256,
+      "hot_rpcmem_per_layer": 9
+    },
+    "uA3": {
+      "rows": {
+        "4K": {
+          "tps": 198.08,
+          "cache": 0,
+          "prompt": 4096,
+          "hash": "b86b1ea11b28136fe5224b9d1e3017b7efb68d4fae0b90c4940e0c0f89b3907a",
+          "steps": 0,
+          "accepted": 0,
+          "widths": {},
+          "planned": 0,
+          "phase_ms": [],
+          "planned_widths": {}
+        },
+        "Prose": {
+          "tps": 43.448,
+          "cache": 0,
+          "prompt": 15,
+          "hash": "6e93dc616f780032fba65382cf789e51bcb7d623fff0c93120928f685218a77f",
+          "steps": 35,
+          "accepted": 61,
+          "widths": {
+            "1": 6,
+            "2": 5,
+            "4": 19,
+            "5": 2,
+            "3": 3
+          },
+          "planned": 0,
+          "phase_ms": [
+            2.993,
+            59.281
+          ],
+          "planned_widths": {}
+        },
+        "Code": {
+          "tps": 26.928,
+          "cache": 0,
+          "prompt": 37,
+          "hash": "f4cdf16938906177c5b0da0434b072ae86e3fd5447e2d44d3b1e9c01601453a4",
+          "steps": 50,
+          "accepted": 45,
+          "widths": {
+            "4": 4,
+            "2": 43,
+            "1": 3
+          },
+          "planned": 0,
+          "phase_ms": [
+            2.223,
+            68.352
+          ],
+          "planned_widths": {}
+        },
+        "Edit": {
+          "tps": 32.967,
+          "cache": 0,
+          "prompt": 46,
+          "hash": "3792d3b22e88dae363f72b6e2bbc3b1fa7bbb574853c4be01fcdd3d3130e2e17",
+          "steps": 31,
+          "accepted": 67,
+          "widths": {
+            "3": 5,
+            "2": 5,
+            "4": 10,
+            "7": 2,
+            "1": 3,
+            "5": 5,
+            "16": 1
+          },
+          "planned": 0,
+          "phase_ms": [
+            3.626,
+            89.009
+          ],
+          "planned_widths": {}
+        },
+        "Warm Edit": {
+          "tps": 32.014,
+          "cache": 46,
+          "prompt": 7,
+          "hash": "aef96fe1e684e949258c011034b7c45a57dce771dd0cc4da0f030e3a69c333b0",
+          "steps": 33,
+          "accepted": 63,
+          "widths": {
+            "4": 11,
+            "2": 2,
+            "1": 1,
+            "5": 1,
+            "3": 18
+          },
+          "planned": 0,
+          "phase_ms": [
+            4.391,
+            85.682
+          ],
+          "planned_widths": {}
+        },
+        "Sampled": {
+          "tps": 23.781,
+          "cache": 0,
+          "prompt": 14,
+          "hash": "eae84a70a8f85aa62f0ccbad264452b7936c9e5b76c854f51968c5fda000deb7",
+          "steps": 58,
+          "accepted": 37,
+          "widths": {
+            "1": 13,
+            "2": 27,
+            "4": 10,
+            "5": 4,
+            "3": 4
+          },
+          "planned": 0,
+          "phase_ms": [
+            2.695,
+            66.176
+          ],
+          "planned_widths": {}
+        },
+        "Greedy": {
+          "tps": 26.454,
+          "cache": 0,
+          "prompt": 14,
+          "hash": "6005577978492712bbde18eecc21ba7a60752c2d5eaf22162553be993ddbf658",
+          "steps": 60,
+          "accepted": 36,
+          "widths": {
+            "2": 38,
+            "3": 2,
+            "5": 1,
+            "4": 3,
+            "1": 16
+          },
+          "planned": 0,
+          "phase_ms": [
+            2.728,
+            57.015
+          ],
+          "planned_widths": {}
+        }
+      },
+      "idle_ticks": 0,
+      "hwm_kib": 22221464,
+      "cpu_end_mC": 72400,
+      "swap_peak": 0,
+      "min_slots": 256,
+      "hot_rpcmem_per_layer": 10
+    },
+    "uB3": {
+      "rows": {
+        "4K": {
+          "tps": 202.778,
+          "cache": 0,
+          "prompt": 4096,
+          "hash": "b86b1ea11b28136fe5224b9d1e3017b7efb68d4fae0b90c4940e0c0f89b3907a",
+          "steps": 0,
+          "accepted": 0,
+          "widths": {},
+          "planned": 0,
+          "phase_ms": [],
+          "planned_widths": {}
+        },
+        "Prose": {
+          "tps": 37.449,
+          "cache": 0,
+          "prompt": 15,
+          "hash": "6e93dc616f780032fba65382cf789e51bcb7d623fff0c93120928f685218a77f",
+          "steps": 29,
+          "accepted": 68,
+          "widths": {
+            "6": 24,
+            "5": 5
+          },
+          "planned": 29,
+          "phase_ms": [
+            9.064,
+            78.227
+          ],
+          "planned_widths": {
+            "6": 24,
+            "5": 5
+          }
+        },
+        "Code": {
+          "tps": 41.099,
+          "cache": 0,
+          "prompt": 37,
+          "hash": "f4cdf16938906177c5b0da0434b072ae86e3fd5447e2d44d3b1e9c01601453a4",
+          "steps": 29,
+          "accepted": 66,
+          "widths": {
+            "7": 1,
+            "6": 1,
+            "5": 27
+          },
+          "planned": 29,
+          "phase_ms": [
+            4.957,
+            74.557
+          ],
+          "planned_widths": {
+            "7": 1,
+            "6": 1,
+            "5": 27
+          }
+        },
+        "Edit": {
+          "tps": 34.2,
+          "cache": 0,
+          "prompt": 46,
+          "hash": "3792d3b22e88dae363f72b6e2bbc3b1fa7bbb574853c4be01fcdd3d3130e2e17",
+          "steps": 27,
+          "accepted": 69,
+          "widths": {
+            "6": 9,
+            "3": 6,
+            "5": 12
+          },
+          "planned": 20,
+          "phase_ms": [
+            6.732,
+            95.809
+          ],
+          "planned_widths": {
+            "6": 8,
+            "5": 12
+          }
+        },
+        "Warm Edit": {
+          "tps": 52.032,
+          "cache": 46,
+          "prompt": 7,
+          "hash": "aef96fe1e684e949258c011034b7c45a57dce771dd0cc4da0f030e3a69c333b0",
+          "steps": 24,
+          "accepted": 74,
+          "widths": {
+            "6": 8,
+            "5": 16
+          },
+          "planned": 16,
+          "phase_ms": [
+            5.224,
+            70.691
+          ],
+          "planned_widths": {
+            "6": 8,
+            "5": 8
+          }
+        },
+        "Sampled": {
+          "tps": 25.428,
+          "cache": 0,
+          "prompt": 14,
+          "hash": "eae84a70a8f85aa62f0ccbad264452b7936c9e5b76c854f51968c5fda000deb7",
+          "steps": 58,
+          "accepted": 37,
+          "widths": {
+            "1": 15,
+            "2": 17,
+            "4": 12,
+            "5": 1,
+            "3": 13
+          },
+          "planned": 0,
+          "phase_ms": [
+            2.359,
+            61.975
+          ],
+          "planned_widths": {}
+        },
+        "Greedy": {
+          "tps": 22.621,
+          "cache": 0,
+          "prompt": 14,
+          "hash": "6005577978492712bbde18eecc21ba7a60752c2d5eaf22162553be993ddbf658",
+          "steps": 42,
+          "accepted": 53,
+          "widths": {
+            "6": 7,
+            "3": 1,
+            "5": 34
+          },
+          "planned": 41,
+          "phase_ms": [
+            7.459,
+            92.501
+          ],
+          "planned_widths": {
+            "6": 7,
+            "5": 34
+          }
+        }
+      },
+      "idle_ticks": 0,
+      "hwm_kib": 22194860,
+      "cpu_end_mC": 67500,
+      "swap_peak": 0,
+      "min_slots": 256,
+      "hot_rpcmem_per_layer": 10
+    },
+    "uB4": {
+      "rows": {
+        "4K": {
+          "tps": 198.168,
+          "cache": 0,
+          "prompt": 4096,
+          "hash": "b86b1ea11b28136fe5224b9d1e3017b7efb68d4fae0b90c4940e0c0f89b3907a",
+          "steps": 0,
+          "accepted": 0,
+          "widths": {},
+          "planned": 0,
+          "phase_ms": [],
+          "planned_widths": {}
+        },
+        "Prose": {
+          "tps": 26.526,
+          "cache": 0,
+          "prompt": 15,
+          "hash": "6e93dc616f780032fba65382cf789e51bcb7d623fff0c93120928f685218a77f",
+          "steps": 31,
+          "accepted": 66,
+          "widths": {
+            "6": 4,
+            "5": 27
+          },
+          "planned": 31,
+          "phase_ms": [
+            12.612,
+            103.111
+          ],
+          "planned_widths": {
+            "6": 4,
+            "5": 27
+          }
+        },
+        "Code": {
+          "tps": 45.614,
+          "cache": 0,
+          "prompt": 37,
+          "hash": "f4cdf16938906177c5b0da0434b072ae86e3fd5447e2d44d3b1e9c01601453a4",
+          "steps": 27,
+          "accepted": 68,
+          "widths": {
+            "7": 1,
+            "6": 5,
+            "5": 21
+          },
+          "planned": 27,
+          "phase_ms": [
+            5.211,
+            71.671
+          ],
+          "planned_widths": {
+            "7": 1,
+            "6": 5,
+            "5": 21
+          }
+        },
+        "Edit": {
+          "tps": 53.485,
+          "cache": 0,
+          "prompt": 46,
+          "hash": "3792d3b22e88dae363f72b6e2bbc3b1fa7bbb574853c4be01fcdd3d3130e2e17",
+          "steps": 24,
+          "accepted": 74,
+          "widths": {
+            "6": 18,
+            "3": 5,
+            "5": 1
+          },
+          "planned": 16,
+          "phase_ms": [
+            6.816,
+            66.47
+          ],
+          "planned_widths": {
+            "6": 16
+          }
+        },
+        "Warm Edit": {
+          "tps": 49.201,
+          "cache": 46,
+          "prompt": 7,
+          "hash": "aef96fe1e684e949258c011034b7c45a57dce771dd0cc4da0f030e3a69c333b0",
+          "steps": 25,
+          "accepted": 73,
+          "widths": {
+            "6": 1,
+            "5": 24
+          },
+          "planned": 13,
+          "phase_ms": [
+            7.594,
+            69.441
+          ],
+          "planned_widths": {
+            "6": 1,
+            "5": 12
+          }
+        },
+        "Sampled": {
+          "tps": 20.991,
+          "cache": 0,
+          "prompt": 14,
+          "hash": "eae84a70a8f85aa62f0ccbad264452b7936c9e5b76c854f51968c5fda000deb7",
+          "steps": 59,
+          "accepted": 36,
+          "widths": {
+            "1": 14,
+            "2": 28,
+            "4": 7,
+            "5": 3,
+            "3": 7
+          },
+          "planned": 0,
+          "phase_ms": [
+            2.646,
+            74.17
+          ],
+          "planned_widths": {}
+        },
+        "Greedy": {
+          "tps": 27.05,
+          "cache": 0,
+          "prompt": 14,
+          "hash": "6005577978492712bbde18eecc21ba7a60752c2d5eaf22162553be993ddbf658",
+          "steps": 41,
+          "accepted": 54,
+          "widths": {
+            "6": 12,
+            "3": 1,
+            "7": 2,
+            "5": 26
+          },
+          "planned": 40,
+          "phase_ms": [
+            11.093,
+            74.414
+          ],
+          "planned_widths": {
+            "6": 12,
+            "7": 2,
+            "5": 26
+          }
+        }
+      },
+      "idle_ticks": 0,
+      "hwm_kib": 22193776,
+      "cpu_end_mC": 77300,
+      "swap_peak": 0,
+      "min_slots": 256,
+      "hot_rpcmem_per_layer": 10
+    },
+    "uA4": {
+      "rows": {
+        "4K": {
+          "tps": 188.033,
+          "cache": 0,
+          "prompt": 4096,
+          "hash": "b86b1ea11b28136fe5224b9d1e3017b7efb68d4fae0b90c4940e0c0f89b3907a",
+          "steps": 0,
+          "accepted": 0,
+          "widths": {},
+          "planned": 0,
+          "phase_ms": [],
+          "planned_widths": {}
+        },
+        "Prose": {
+          "tps": 29.325,
+          "cache": 0,
+          "prompt": 15,
+          "hash": "6e93dc616f780032fba65382cf789e51bcb7d623fff0c93120928f685218a77f",
+          "steps": 36,
+          "accepted": 61,
+          "widths": {
+            "1": 6,
+            "2": 6,
+            "4": 13,
+            "5": 4,
+            "3": 7
+          },
+          "planned": 0,
+          "phase_ms": [
+            6.618,
+            83.545
+          ],
+          "planned_widths": {}
+        },
+        "Code": {
+          "tps": 33.371,
+          "cache": 0,
+          "prompt": 37,
+          "hash": "f4cdf16938906177c5b0da0434b072ae86e3fd5447e2d44d3b1e9c01601453a4",
+          "steps": 34,
+          "accepted": 61,
+          "widths": {
+            "4": 24,
+            "2": 4,
+            "1": 4,
+            "3": 2
+          },
+          "planned": 0,
+          "phase_ms": [
+            4.542,
+            79.214
+          ],
+          "planned_widths": {}
+        },
+        "Edit": {
+          "tps": 40.48,
+          "cache": 0,
+          "prompt": 46,
+          "hash": "3792d3b22e88dae363f72b6e2bbc3b1fa7bbb574853c4be01fcdd3d3130e2e17",
+          "steps": 39,
+          "accepted": 57,
+          "widths": {
+            "3": 24,
+            "2": 7,
+            "4": 4,
+            "1": 4
+          },
+          "planned": 0,
+          "phase_ms": [
+            2.986,
+            57.043
+          ],
+          "planned_widths": {}
+        },
+        "Warm Edit": {
+          "tps": 37.712,
+          "cache": 46,
+          "prompt": 7,
+          "hash": "aef96fe1e684e949258c011034b7c45a57dce771dd0cc4da0f030e3a69c333b0",
+          "steps": 49,
+          "accepted": 46,
+          "widths": {
+            "3": 1,
+            "2": 47,
+            "1": 1
+          },
+          "planned": 0,
+          "phase_ms": [
+            1.36,
+            50.006
+          ],
+          "planned_widths": {}
+        },
+        "Sampled": {
+          "tps": 20.483,
+          "cache": 0,
+          "prompt": 14,
+          "hash": "eae84a70a8f85aa62f0ccbad264452b7936c9e5b76c854f51968c5fda000deb7",
+          "steps": 57,
+          "accepted": 38,
+          "widths": {
+            "1": 14,
+            "2": 26,
+            "4": 8,
+            "5": 1,
+            "3": 8
+          },
+          "planned": 0,
+          "phase_ms": [
+            3.637,
+            77.824
+          ],
+          "planned_widths": {}
+        },
+        "Greedy": {
+          "tps": 27.77,
+          "cache": 0,
+          "prompt": 14,
+          "hash": "6005577978492712bbde18eecc21ba7a60752c2d5eaf22162553be993ddbf658",
+          "steps": 57,
+          "accepted": 38,
+          "widths": {
+            "2": 19,
+            "3": 17,
+            "5": 1,
+            "4": 3,
+            "1": 17
+          },
+          "planned": 0,
+          "phase_ms": [
+            1.936,
+            57.978
+          ],
+          "planned_widths": {}
+        }
+      },
+      "idle_ticks": 0,
+      "hwm_kib": 22194832,
+      "cpu_end_mC": 68000,
+      "swap_peak": 0,
+      "min_slots": 256,
+      "hot_rpcmem_per_layer": 10
+    },
+    "uA5": {
+      "rows": {
+        "4K": {
+          "tps": 195.291,
+          "cache": 0,
+          "prompt": 4096,
+          "hash": "b86b1ea11b28136fe5224b9d1e3017b7efb68d4fae0b90c4940e0c0f89b3907a",
+          "steps": 0,
+          "accepted": 0,
+          "widths": {},
+          "planned": 0,
+          "phase_ms": [],
+          "planned_widths": {}
+        },
+        "Prose": {
+          "tps": 29.234,
+          "cache": 0,
+          "prompt": 15,
+          "hash": "6e93dc616f780032fba65382cf789e51bcb7d623fff0c93120928f685218a77f",
+          "steps": 37,
+          "accepted": 59,
+          "widths": {
+            "1": 8,
+            "2": 6,
+            "4": 19,
+            "5": 1,
+            "3": 3
+          },
+          "planned": 0,
+          "phase_ms": [
+            3.697,
+            84.268
+          ],
+          "planned_widths": {}
+        },
+        "Code": {
+          "tps": 30.42,
+          "cache": 0,
+          "prompt": 37,
+          "hash": "f4cdf16938906177c5b0da0434b072ae86e3fd5447e2d44d3b1e9c01601453a4",
+          "steps": 39,
+          "accepted": 56,
+          "widths": {
+            "4": 11,
+            "2": 4,
+            "5": 1,
+            "3": 18,
+            "1": 5
+          },
+          "planned": 0,
+          "phase_ms": [
+            3.262,
+            76.873
+          ],
+          "planned_widths": {}
+        },
+        "Edit": {
+          "tps": 48.935,
+          "cache": 0,
+          "prompt": 46,
+          "hash": "3792d3b22e88dae363f72b6e2bbc3b1fa7bbb574853c4be01fcdd3d3130e2e17",
+          "steps": 31,
+          "accepted": 67,
+          "widths": {
+            "3": 6,
+            "2": 5,
+            "4": 11,
+            "8": 3,
+            "5": 3,
+            "1": 3
+          },
+          "planned": 0,
+          "phase_ms": [
+            2.606,
+            59.529
+          ],
+          "planned_widths": {}
+        },
+        "Warm Edit": {
+          "tps": 51.473,
+          "cache": 46,
+          "prompt": 7,
+          "hash": "aef96fe1e684e949258c011034b7c45a57dce771dd0cc4da0f030e3a69c333b0",
+          "steps": 28,
+          "accepted": 69,
+          "widths": {
+            "4": 19,
+            "2": 2,
+            "5": 2,
+            "1": 1,
+            "7": 2,
+            "6": 2
+          },
+          "planned": 0,
+          "phase_ms": [
+            3.935,
+            61.871
+          ],
+          "planned_widths": {}
+        },
+        "Sampled": {
+          "tps": 19.398,
+          "cache": 0,
+          "prompt": 14,
+          "hash": "eae84a70a8f85aa62f0ccbad264452b7936c9e5b76c854f51968c5fda000deb7",
+          "steps": 57,
+          "accepted": 38,
+          "widths": {
+            "1": 14,
+            "2": 24,
+            "3": 10,
+            "4": 7,
+            "5": 2
+          },
+          "planned": 0,
+          "phase_ms": [
+            4.631,
+            81.44
+          ],
+          "planned_widths": {}
+        },
+        "Greedy": {
+          "tps": 23.217,
+          "cache": 0,
+          "prompt": 14,
+          "hash": "6005577978492712bbde18eecc21ba7a60752c2d5eaf22162553be993ddbf658",
+          "steps": 53,
+          "accepted": 42,
+          "widths": {
+            "2": 14,
+            "3": 12,
+            "5": 4,
+            "4": 10,
+            "1": 13
+          },
+          "planned": 0,
+          "phase_ms": [
+            3.339,
+            73.847
+          ],
+          "planned_widths": {}
+        }
+      },
+      "idle_ticks": 0,
+      "hwm_kib": 22201860,
+      "cpu_end_mC": 66600,
+      "swap_peak": 0,
+      "min_slots": 256,
+      "hot_rpcmem_per_layer": 10
+    },
+    "uB5": {
+      "rows": {
+        "4K": {
+          "tps": 200.825,
+          "cache": 0,
+          "prompt": 4096,
+          "hash": "b86b1ea11b28136fe5224b9d1e3017b7efb68d4fae0b90c4940e0c0f89b3907a",
+          "steps": 0,
+          "accepted": 0,
+          "widths": {},
+          "planned": 0,
+          "phase_ms": [],
+          "planned_widths": {}
+        },
+        "Prose": {
+          "tps": 36.16,
+          "cache": 0,
+          "prompt": 15,
+          "hash": "6e93dc616f780032fba65382cf789e51bcb7d623fff0c93120928f685218a77f",
+          "steps": 31,
+          "accepted": 66,
+          "widths": {
+            "6": 9,
+            "5": 22
+          },
+          "planned": 30,
+          "phase_ms": [
+            9.466,
+            75.198
+          ],
+          "planned_widths": {
+            "6": 9,
+            "5": 21
+          }
+        },
+        "Code": {
+          "tps": 44.92,
+          "cache": 0,
+          "prompt": 37,
+          "hash": "f4cdf16938906177c5b0da0434b072ae86e3fd5447e2d44d3b1e9c01601453a4",
+          "steps": 27,
+          "accepted": 68,
+          "widths": {
+            "7": 1,
+            "6": 10,
+            "5": 16
+          },
+          "planned": 27,
+          "phase_ms": [
+            5.393,
+            72.664
+          ],
+          "planned_widths": {
+            "7": 1,
+            "6": 10,
+            "5": 16
+          }
+        },
+        "Edit": {
+          "tps": 30.457,
+          "cache": 0,
+          "prompt": 46,
+          "hash": "3792d3b22e88dae363f72b6e2bbc3b1fa7bbb574853c4be01fcdd3d3130e2e17",
+          "steps": 30,
+          "accepted": 67,
+          "widths": {
+            "6": 4,
+            "3": 9,
+            "5": 17
+          },
+          "planned": 21,
+          "phase_ms": [
+            6.502,
+            97.149
+          ],
+          "planned_widths": {
+            "6": 4,
+            "5": 17
+          }
+        },
+        "Warm Edit": {
+          "tps": 35.796,
+          "cache": 46,
+          "prompt": 7,
+          "hash": "aef96fe1e684e949258c011034b7c45a57dce771dd0cc4da0f030e3a69c333b0",
+          "steps": 23,
+          "accepted": 75,
+          "widths": {
+            "6": 18,
+            "3": 1,
+            "8": 1,
+            "5": 3
+          },
+          "planned": 16,
+          "phase_ms": [
+            10.589,
+            104.887
+          ],
+          "planned_widths": {
+            "6": 13,
+            "5": 3
+          }
+        },
+        "Sampled": {
+          "tps": 17.757,
+          "cache": 0,
+          "prompt": 14,
+          "hash": "eae84a70a8f85aa62f0ccbad264452b7936c9e5b76c854f51968c5fda000deb7",
+          "steps": 64,
+          "accepted": 31,
+          "widths": {
+            "1": 14,
+            "2": 48,
+            "4": 1,
+            "5": 1
+          },
+          "planned": 0,
+          "phase_ms": [
+            4.699,
+            79.098
+          ],
+          "planned_widths": {}
+        },
+        "Greedy": {
+          "tps": 23.74,
+          "cache": 0,
+          "prompt": 14,
+          "hash": "6005577978492712bbde18eecc21ba7a60752c2d5eaf22162553be993ddbf658",
+          "steps": 42,
+          "accepted": 53,
+          "widths": {
+            "6": 23,
+            "3": 1,
+            "7": 1,
+            "5": 17
+          },
+          "planned": 41,
+          "phase_ms": [
+            8.024,
+            87.16
+          ],
+          "planned_widths": {
+            "6": 23,
+            "7": 1,
+            "5": 17
+          }
+        }
+      },
+      "idle_ticks": 0,
+      "hwm_kib": 22195952,
+      "cpu_end_mC": 95600,
+      "swap_peak": 0,
+      "min_slots": 256,
+      "hot_rpcmem_per_layer": 10
+    },
+    "qP0": {
+      "rows": {
+        "4K": {
+          "tps": 167.164,
+          "cache": 0,
+          "prompt": 4096,
+          "hash": "49671524cfdac0ec311ce137e562249d1fdf06cecc436a786fc6c6f9603d9248",
+          "steps": 0,
+          "accepted": 0,
+          "widths": {},
+          "planned": 0,
+          "phase_ms": [],
+          "planned_widths": {}
+        },
+        "Prose": {
+          "tps": 10.622,
+          "cache": 0,
+          "prompt": 15,
+          "hash": "1fa056c9c38dd911aff909ea35567bc9827fc81a7186d724b0f04f4c5743f784",
+          "steps": 0,
+          "accepted": 0,
+          "widths": {},
+          "planned": 0,
+          "phase_ms": [],
+          "planned_widths": {}
+        },
+        "Code": {
+          "tps": 16.146,
+          "cache": 0,
+          "prompt": 37,
+          "hash": "fb08add0d07cf7036787afddfc780e0a551ad6cd45f4184d256ab88bfd1f9324",
+          "steps": 0,
+          "accepted": 0,
+          "widths": {},
+          "planned": 0,
+          "phase_ms": [],
+          "planned_widths": {}
+        },
+        "Edit": {
+          "tps": 22.866,
+          "cache": 0,
+          "prompt": 46,
+          "hash": "e95f6aa7c70303e33dd0c0dbb32765827b0cec2232c8209fee4544ba4c4f5000",
+          "steps": 0,
+          "accepted": 0,
+          "widths": {},
+          "planned": 0,
+          "phase_ms": [],
+          "planned_widths": {}
+        },
+        "Warm Edit": {
+          "tps": 18.688,
+          "cache": 46,
+          "prompt": 7,
+          "hash": "5e732805adcc7d50c05b9941f918fa06f819375cd3deea8c492182878ac0ce03",
+          "steps": 0,
+          "accepted": 0,
+          "widths": {},
+          "planned": 0,
+          "phase_ms": [],
+          "planned_widths": {}
+        },
+        "Sampled": {
+          "tps": 15.0,
+          "cache": 0,
+          "prompt": 14,
+          "hash": "6cb33c9a7808972c9c02d04942b5c2199ad4436480f669751c8bcceb0913007c",
+          "steps": 0,
+          "accepted": 0,
+          "widths": {},
+          "planned": 0,
+          "phase_ms": [],
+          "planned_widths": {}
+        }
+      },
+      "idle_ticks": 0,
+      "hwm_kib": 14030416,
+      "cpu_end_mC": 68600,
+      "swap_peak": 0,
+      "min_slots": 256,
+      "hot_rpcmem_per_layer": 0
+    },
+    "qA1": {
+      "rows": {
+        "4K": {
+          "tps": 131.748,
+          "cache": 0,
+          "prompt": 4096,
+          "hash": "49671524cfdac0ec311ce137e562249d1fdf06cecc436a786fc6c6f9603d9248",
+          "steps": 0,
+          "accepted": 0,
+          "widths": {},
+          "planned": 0,
+          "phase_ms": [],
+          "planned_widths": {}
+        },
+        "Prose": {
+          "tps": 25.51,
+          "cache": 0,
+          "prompt": 15,
+          "hash": "1fa056c9c38dd911aff909ea35567bc9827fc81a7186d724b0f04f4c5743f784",
+          "steps": 47,
+          "accepted": 49,
+          "widths": {
+            "1": 15,
+            "2": 7,
+            "3": 17,
+            "4": 7,
+            "5": 1
+          },
+          "planned": 0,
+          "phase_ms": [
+            3.298,
+            76.016
+          ],
+          "planned_widths": {}
+        },
+        "Code": {
+          "tps": 24.276,
+          "cache": 0,
+          "prompt": 37,
+          "hash": "fb08add0d07cf7036787afddfc780e0a551ad6cd45f4184d256ab88bfd1f9324",
+          "steps": 40,
+          "accepted": 57,
+          "widths": {
+            "3": 26,
+            "2": 12,
+            "1": 2
+          },
+          "planned": 0,
+          "phase_ms": [
+            2.348,
+            95.768
+          ],
+          "planned_widths": {}
+        },
+        "Edit": {
+          "tps": 44.948,
+          "cache": 0,
+          "prompt": 46,
+          "hash": "e95f6aa7c70303e33dd0c0dbb32765827b0cec2232c8209fee4544ba4c4f5000",
+          "steps": 22,
+          "accepted": 83,
+          "widths": {
+            "3": 6,
+            "2": 2,
+            "4": 5,
+            "5": 7,
+            "8": 1,
+            "25": 1
+          },
+          "planned": 0,
+          "phase_ms": [
+            1.632,
+            94.227
+          ],
+          "planned_widths": {}
+        },
+        "Warm Edit": {
+          "tps": 32.867,
+          "cache": 46,
+          "prompt": 7,
+          "hash": "5e732805adcc7d50c05b9941f918fa06f819375cd3deea8c492182878ac0ce03",
+          "steps": 44,
+          "accepted": 52,
+          "widths": {
+            "4": 1,
+            "2": 31,
+            "3": 12
+          },
+          "planned": 0,
+          "phase_ms": [
+            2.948,
+            62.731
+          ],
+          "planned_widths": {}
+        },
+        "Sampled": {
+          "tps": 20.701,
+          "cache": 0,
+          "prompt": 14,
+          "hash": "6cb33c9a7808972c9c02d04942b5c2199ad4436480f669751c8bcceb0913007c",
+          "steps": 61,
+          "accepted": 35,
+          "widths": {
+            "1": 21,
+            "2": 14,
+            "3": 18,
+            "4": 7,
+            "5": 1
+          },
+          "planned": 0,
+          "phase_ms": [
+            2.8,
+            72.442
+          ],
+          "planned_widths": {}
+        }
+      },
+      "idle_ticks": 0,
+      "hwm_kib": 14926424,
+      "cpu_end_mC": 63900,
+      "swap_peak": 0,
+      "min_slots": 256,
+      "hot_rpcmem_per_layer": 0
+    },
+    "qB1": {
+      "rows": {
+        "4K": {
+          "tps": 143.487,
+          "cache": 0,
+          "prompt": 4096,
+          "hash": "49671524cfdac0ec311ce137e562249d1fdf06cecc436a786fc6c6f9603d9248",
+          "steps": 0,
+          "accepted": 0,
+          "widths": {},
+          "planned": 0,
+          "phase_ms": [],
+          "planned_widths": {}
+        },
+        "Prose": {
+          "tps": 20.209,
+          "cache": 0,
+          "prompt": 15,
+          "hash": "1fa056c9c38dd911aff909ea35567bc9827fc81a7186d724b0f04f4c5743f784",
+          "steps": 34,
+          "accepted": 63,
+          "widths": {
+            "6": 1,
+            "5": 33
+          },
+          "planned": 34,
+          "phase_ms": [
+            10.46,
+            128.165
+          ],
+          "planned_widths": {
+            "6": 1,
+            "5": 33
+          }
+        },
+        "Code": {
+          "tps": 25.53,
+          "cache": 0,
+          "prompt": 37,
+          "hash": "fb08add0d07cf7036787afddfc780e0a551ad6cd45f4184d256ab88bfd1f9324",
+          "steps": 25,
+          "accepted": 70,
+          "widths": {
+            "6": 1,
+            "5": 24
+          },
+          "planned": 24,
+          "phase_ms": [
+            6.865,
+            142.377
+          ],
+          "planned_widths": {
+            "6": 1,
+            "5": 23
+          }
+        },
+        "Edit": {
+          "tps": 44.221,
+          "cache": 0,
+          "prompt": 46,
+          "hash": "e95f6aa7c70303e33dd0c0dbb32765827b0cec2232c8209fee4544ba4c4f5000",
+          "steps": 18,
+          "accepted": 101,
+          "widths": {
+            "6": 1,
+            "5": 7,
+            "3": 2,
+            "4": 6,
+            "25": 2
+          },
+          "planned": 8,
+          "phase_ms": [
+            1.989,
+            117.013
+          ],
+          "planned_widths": {
+            "6": 1,
+            "5": 7
+          }
+        },
+        "Warm Edit": {
+          "tps": 33.244,
+          "cache": 46,
+          "prompt": 7,
+          "hash": "5e732805adcc7d50c05b9941f918fa06f819375cd3deea8c492182878ac0ce03",
+          "steps": 21,
+          "accepted": 74,
+          "widths": {
+            "6": 7,
+            "5": 12,
+            "25": 1,
+            "16": 1
+          },
+          "planned": 11,
+          "phase_ms": [
+            3.706,
+            132.753
+          ],
+          "planned_widths": {
+            "6": 1,
+            "5": 10
+          }
+        },
+        "Sampled": {
+          "tps": 18.121,
+          "cache": 0,
+          "prompt": 14,
+          "hash": "6cb33c9a7808972c9c02d04942b5c2199ad4436480f669751c8bcceb0913007c",
+          "steps": 67,
+          "accepted": 29,
+          "widths": {
+            "1": 23,
+            "2": 38,
+            "3": 6
+          },
+          "planned": 0,
+          "phase_ms": [
+            1.751,
+            76.615
+          ],
+          "planned_widths": {}
+        }
+      },
+      "idle_ticks": 0,
+      "hwm_kib": 14916364,
+      "cpu_end_mC": 68600,
+      "swap_peak": 0,
+      "min_slots": 256,
+      "hot_rpcmem_per_layer": 0
+    },
+    "qB2": {
+      "rows": {
+        "4K": {
+          "tps": 145.346,
+          "cache": 0,
+          "prompt": 4096,
+          "hash": "49671524cfdac0ec311ce137e562249d1fdf06cecc436a786fc6c6f9603d9248",
+          "steps": 0,
+          "accepted": 0,
+          "widths": {},
+          "planned": 0,
+          "phase_ms": [],
+          "planned_widths": {}
+        },
+        "Prose": {
+          "tps": 24.343,
+          "cache": 0,
+          "prompt": 15,
+          "hash": "1fa056c9c38dd911aff909ea35567bc9827fc81a7186d724b0f04f4c5743f784",
+          "steps": 34,
+          "accepted": 63,
+          "widths": {
+            "6": 1,
+            "5": 33
+          },
+          "planned": 34,
+          "phase_ms": [
+            5.032,
+            109.973
+          ],
+          "planned_widths": {
+            "6": 1,
+            "5": 33
+          }
+        },
+        "Code": {
+          "tps": 25.331,
+          "cache": 0,
+          "prompt": 37,
+          "hash": "fb08add0d07cf7036787afddfc780e0a551ad6cd45f4184d256ab88bfd1f9324",
+          "steps": 24,
+          "accepted": 71,
+          "widths": {
+            "6": 1,
+            "5": 23
+          },
+          "planned": 24,
+          "phase_ms": [
+            5.852,
+            150.941
+          ],
+          "planned_widths": {
+            "6": 1,
+            "5": 23
+          }
+        },
+        "Edit": {
+          "tps": 42.149,
+          "cache": 0,
+          "prompt": 46,
+          "hash": "e95f6aa7c70303e33dd0c0dbb32765827b0cec2232c8209fee4544ba4c4f5000",
+          "steps": 13,
+          "accepted": 82,
+          "widths": {
+            "6": 1,
+            "5": 10,
+            "16": 1,
+            "25": 1
+          },
+          "planned": 8,
+          "phase_ms": [
+            2.984,
+            170.285
+          ],
+          "planned_widths": {
+            "6": 1,
+            "5": 7
+          }
+        },
+        "Warm Edit": {
+          "tps": 38.168,
+          "cache": 46,
+          "prompt": 7,
+          "hash": "5e732805adcc7d50c05b9941f918fa06f819375cd3deea8c492182878ac0ce03",
+          "steps": 20,
+          "accepted": 75,
+          "widths": {
+            "6": 6,
+            "5": 11,
+            "16": 1,
+            "4": 1,
+            "3": 1
+          },
+          "planned": 12,
+          "phase_ms": [
+            3.806,
+            120.94
+          ],
+          "planned_widths": {
+            "6": 1,
+            "5": 11
+          }
+        },
+        "Sampled": {
+          "tps": 17.086,
+          "cache": 0,
+          "prompt": 14,
+          "hash": "6cb33c9a7808972c9c02d04942b5c2199ad4436480f669751c8bcceb0913007c",
+          "steps": 68,
+          "accepted": 28,
+          "widths": {
+            "1": 22,
+            "2": 45,
+            "3": 1
+          },
+          "planned": 0,
+          "phase_ms": [
+            1.84,
+            80.085
+          ],
+          "planned_widths": {}
+        }
+      },
+      "idle_ticks": 0,
+      "hwm_kib": 14910060,
+      "cpu_end_mC": 68800,
+      "swap_peak": 0,
+      "min_slots": 256,
+      "hot_rpcmem_per_layer": 0
+    },
+    "qA2": {
+      "rows": {
+        "4K": {
+          "tps": 150.092,
+          "cache": 0,
+          "prompt": 4096,
+          "hash": "49671524cfdac0ec311ce137e562249d1fdf06cecc436a786fc6c6f9603d9248",
+          "steps": 0,
+          "accepted": 0,
+          "widths": {},
+          "planned": 0,
+          "phase_ms": [],
+          "planned_widths": {}
+        },
+        "Prose": {
+          "tps": 16.838,
+          "cache": 0,
+          "prompt": 15,
+          "hash": "1fa056c9c38dd911aff909ea35567bc9827fc81a7186d724b0f04f4c5743f784",
+          "steps": 56,
+          "accepted": 39,
+          "widths": {
+            "1": 18,
+            "2": 29,
+            "3": 7,
+            "4": 2
+          },
+          "planned": 0,
+          "phase_ms": [
+            2.503,
+            98.661
+          ],
+          "planned_widths": {}
+        },
+        "Code": {
+          "tps": 26.632,
+          "cache": 0,
+          "prompt": 37,
+          "hash": "fb08add0d07cf7036787afddfc780e0a551ad6cd45f4184d256ab88bfd1f9324",
+          "steps": 38,
+          "accepted": 59,
+          "widths": {
+            "3": 29,
+            "2": 5,
+            "1": 2,
+            "4": 2
+          },
+          "planned": 0,
+          "phase_ms": [
+            2.388,
+            91.703
+          ],
+          "planned_widths": {}
+        },
+        "Edit": {
+          "tps": 45.157,
+          "cache": 0,
+          "prompt": 46,
+          "hash": "e95f6aa7c70303e33dd0c0dbb32765827b0cec2232c8209fee4544ba4c4f5000",
+          "steps": 21,
+          "accepted": 80,
+          "widths": {
+            "3": 7,
+            "2": 3,
+            "4": 2,
+            "1": 1,
+            "5": 3,
+            "7": 3,
+            "8": 1,
+            "25": 1
+          },
+          "planned": 0,
+          "phase_ms": [
+            1.517,
+            97.875
+          ],
+          "planned_widths": {}
+        },
+        "Warm Edit": {
+          "tps": 31.578,
+          "cache": 46,
+          "prompt": 7,
+          "hash": "5e732805adcc7d50c05b9941f918fa06f819375cd3deea8c492182878ac0ce03",
+          "steps": 25,
+          "accepted": 72,
+          "widths": {
+            "3": 3,
+            "2": 2,
+            "4": 12,
+            "5": 6,
+            "6": 2
+          },
+          "planned": 0,
+          "phase_ms": [
+            5.761,
+            114.995
+          ],
+          "planned_widths": {}
+        },
+        "Sampled": {
+          "tps": 15.147,
+          "cache": 0,
+          "prompt": 14,
+          "hash": "6cb33c9a7808972c9c02d04942b5c2199ad4436480f669751c8bcceb0913007c",
+          "steps": 62,
+          "accepted": 34,
+          "widths": {
+            "1": 22,
+            "2": 14,
+            "3": 26
+          },
+          "planned": 0,
+          "phase_ms": [
+            2.503,
+            98.929
+          ],
+          "planned_widths": {}
+        }
+      },
+      "idle_ticks": 0,
+      "hwm_kib": 14933004,
+      "cpu_end_mC": 68200,
+      "swap_peak": 0,
+      "min_slots": 256,
+      "hot_rpcmem_per_layer": 0
+    },
+    "qA3": {
+      "rows": {
+        "4K": {
+          "tps": 154.178,
+          "cache": 0,
+          "prompt": 4096,
+          "hash": "49671524cfdac0ec311ce137e562249d1fdf06cecc436a786fc6c6f9603d9248",
+          "steps": 0,
+          "accepted": 0,
+          "widths": {},
+          "planned": 0,
+          "phase_ms": [],
+          "planned_widths": {}
+        },
+        "Prose": {
+          "tps": 20.69,
+          "cache": 0,
+          "prompt": 15,
+          "hash": "1fa056c9c38dd911aff909ea35567bc9827fc81a7186d724b0f04f4c5743f784",
+          "steps": 49,
+          "accepted": 46,
+          "widths": {
+            "1": 16,
+            "2": 14,
+            "3": 5,
+            "4": 14
+          },
+          "planned": 0,
+          "phase_ms": [
+            3.726,
+            90.266
+          ],
+          "planned_widths": {}
+        },
+        "Code": {
+          "tps": 23.108,
+          "cache": 0,
+          "prompt": 37,
+          "hash": "fb08add0d07cf7036787afddfc780e0a551ad6cd45f4184d256ab88bfd1f9324",
+          "steps": 39,
+          "accepted": 58,
+          "widths": {
+            "3": 29,
+            "2": 8,
+            "1": 2
+          },
+          "planned": 0,
+          "phase_ms": [
+            2.629,
+            103.062
+          ],
+          "planned_widths": {}
+        },
+        "Edit": {
+          "tps": 37.64,
+          "cache": 0,
+          "prompt": 46,
+          "hash": "e95f6aa7c70303e33dd0c0dbb32765827b0cec2232c8209fee4544ba4c4f5000",
+          "steps": 19,
+          "accepted": 98,
+          "widths": {
+            "3": 4,
+            "2": 1,
+            "4": 6,
+            "1": 1,
+            "5": 4,
+            "10": 1,
+            "25": 2
+          },
+          "planned": 0,
+          "phase_ms": [
+            1.839,
+            130.319
+          ],
+          "planned_widths": {}
+        },
+        "Warm Edit": {
+          "tps": 41.448,
+          "cache": 46,
+          "prompt": 7,
+          "hash": "5e732805adcc7d50c05b9941f918fa06f819375cd3deea8c492182878ac0ce03",
+          "steps": 26,
+          "accepted": 72,
+          "widths": {
+            "4": 19,
+            "2": 2,
+            "5": 5
+          },
+          "planned": 0,
+          "phase_ms": [
+            3.215,
+            85.144
+          ],
+          "planned_widths": {}
+        },
+        "Sampled": {
+          "tps": 18.219,
+          "cache": 0,
+          "prompt": 14,
+          "hash": "6cb33c9a7808972c9c02d04942b5c2199ad4436480f669751c8bcceb0913007c",
+          "steps": 62,
+          "accepted": 34,
+          "widths": {
+            "1": 22,
+            "2": 14,
+            "3": 26
+          },
+          "planned": 0,
+          "phase_ms": [
+            2.062,
+            82.117
+          ],
+          "planned_widths": {}
+        }
+      },
+      "idle_ticks": 0,
+      "hwm_kib": 14895192,
+      "cpu_end_mC": 66900,
+      "swap_peak": 0,
+      "min_slots": 256,
+      "hot_rpcmem_per_layer": 0
+    },
+    "qB3": {
+      "rows": {
+        "4K": {
+          "tps": 150.531,
+          "cache": 0,
+          "prompt": 4096,
+          "hash": "49671524cfdac0ec311ce137e562249d1fdf06cecc436a786fc6c6f9603d9248",
+          "steps": 0,
+          "accepted": 0,
+          "widths": {},
+          "planned": 0,
+          "phase_ms": [],
+          "planned_widths": {}
+        },
+        "Prose": {
+          "tps": 19.893,
+          "cache": 0,
+          "prompt": 15,
+          "hash": "1fa056c9c38dd911aff909ea35567bc9827fc81a7186d724b0f04f4c5743f784",
+          "steps": 34,
+          "accepted": 63,
+          "widths": {
+            "6": 1,
+            "5": 33
+          },
+          "planned": 34,
+          "phase_ms": [
+            8.612,
+            132.111
+          ],
+          "planned_widths": {
+            "6": 1,
+            "5": 33
+          }
+        },
+        "Code": {
+          "tps": 31.982,
+          "cache": 0,
+          "prompt": 37,
+          "hash": "fb08add0d07cf7036787afddfc780e0a551ad6cd45f4184d256ab88bfd1f9324",
+          "steps": 24,
+          "accepted": 71,
+          "widths": {
+            "6": 1,
+            "5": 23
+          },
+          "planned": 24,
+          "phase_ms": [
+            4.413,
+            119.704
+          ],
+          "planned_widths": {
+            "6": 1,
+            "5": 23
+          }
+        },
+        "Edit": {
+          "tps": 35.901,
+          "cache": 0,
+          "prompt": 46,
+          "hash": "e95f6aa7c70303e33dd0c0dbb32765827b0cec2232c8209fee4544ba4c4f5000",
+          "steps": 18,
+          "accepted": 100,
+          "widths": {
+            "6": 10,
+            "5": 6,
+            "16": 1,
+            "25": 1
+          },
+          "planned": 7,
+          "phase_ms": [
+            2.093,
+            144.841
+          ],
+          "planned_widths": {
+            "6": 1,
+            "5": 6
+          }
+        },
+        "Warm Edit": {
+          "tps": 27.924,
+          "cache": 46,
+          "prompt": 7,
+          "hash": "5e732805adcc7d50c05b9941f918fa06f819375cd3deea8c492182878ac0ce03",
+          "steps": 20,
+          "accepted": 75,
+          "widths": {
+            "6": 5,
+            "5": 12,
+            "16": 1,
+            "4": 1,
+            "3": 1
+          },
+          "planned": 13,
+          "phase_ms": [
+            19.808,
+            151.011
+          ],
+          "planned_widths": {
+            "6": 1,
+            "5": 12
+          }
+        },
+        "Sampled": {
+          "tps": 15.505,
+          "cache": 0,
+          "prompt": 14,
+          "hash": "6cb33c9a7808972c9c02d04942b5c2199ad4436480f669751c8bcceb0913007c",
+          "steps": 62,
+          "accepted": 34,
+          "widths": {
+            "1": 22,
+            "2": 14,
+            "3": 18,
+            "4": 7,
+            "5": 1
+          },
+          "planned": 0,
+          "phase_ms": [
+            2.857,
+            96.176
+          ],
+          "planned_widths": {}
+        }
+      },
+      "idle_ticks": 0,
+      "hwm_kib": 14922508,
+      "cpu_end_mC": 66900,
+      "swap_peak": 0,
+      "min_slots": 256,
+      "hot_rpcmem_per_layer": 0
+    },
+    "qB4": {
+      "rows": {
+        "4K": {
+          "tps": 146.058,
+          "cache": 0,
+          "prompt": 4096,
+          "hash": "49671524cfdac0ec311ce137e562249d1fdf06cecc436a786fc6c6f9603d9248",
+          "steps": 0,
+          "accepted": 0,
+          "widths": {},
+          "planned": 0,
+          "phase_ms": [],
+          "planned_widths": {}
+        },
+        "Prose": {
+          "tps": 23.607,
+          "cache": 0,
+          "prompt": 15,
+          "hash": "1fa056c9c38dd911aff909ea35567bc9827fc81a7186d724b0f04f4c5743f784",
+          "steps": 34,
+          "accepted": 63,
+          "widths": {
+            "6": 1,
+            "5": 33
+          },
+          "planned": 34,
+          "phase_ms": [
+            5.024,
+            113.504
+          ],
+          "planned_widths": {
+            "6": 1,
+            "5": 33
+          }
+        },
+        "Code": {
+          "tps": 32.231,
+          "cache": 0,
+          "prompt": 37,
+          "hash": "fb08add0d07cf7036787afddfc780e0a551ad6cd45f4184d256ab88bfd1f9324",
+          "steps": 24,
+          "accepted": 71,
+          "widths": {
+            "6": 1,
+            "5": 23
+          },
+          "planned": 24,
+          "phase_ms": [
+            4.155,
+            119.003
+          ],
+          "planned_widths": {
+            "6": 1,
+            "5": 23
+          }
+        },
+        "Edit": {
+          "tps": 47.522,
+          "cache": 0,
+          "prompt": 46,
+          "hash": "e95f6aa7c70303e33dd0c0dbb32765827b0cec2232c8209fee4544ba4c4f5000",
+          "steps": 14,
+          "accepted": 95,
+          "widths": {
+            "6": 1,
+            "5": 11,
+            "25": 2
+          },
+          "planned": 7,
+          "phase_ms": [
+            2.638,
+            139.489
+          ],
+          "planned_widths": {
+            "6": 1,
+            "5": 6
+          }
+        },
+        "Warm Edit": {
+          "tps": 29.577,
+          "cache": 46,
+          "prompt": 7,
+          "hash": "5e732805adcc7d50c05b9941f918fa06f819375cd3deea8c492182878ac0ce03",
+          "steps": 22,
+          "accepted": 73,
+          "widths": {
+            "6": 5,
+            "5": 16,
+            "16": 1
+          },
+          "planned": 14,
+          "phase_ms": [
+            5.41,
+            141.145
+          ],
+          "planned_widths": {
+            "6": 1,
+            "5": 13
+          }
+        },
+        "Sampled": {
+          "tps": 20.035,
+          "cache": 0,
+          "prompt": 14,
+          "hash": "6cb33c9a7808972c9c02d04942b5c2199ad4436480f669751c8bcceb0913007c",
+          "steps": 62,
+          "accepted": 34,
+          "widths": {
+            "1": 21,
+            "2": 17,
+            "3": 16,
+            "4": 8
+          },
+          "planned": 0,
+          "phase_ms": [
+            4.012,
+            72.531
+          ],
+          "planned_widths": {}
+        }
+      },
+      "idle_ticks": 0,
+      "hwm_kib": 14909840,
+      "cpu_end_mC": 67100,
+      "swap_peak": 0,
+      "min_slots": 256,
+      "hot_rpcmem_per_layer": 0
+    },
+    "qA4": {
+      "rows": {
+        "4K": {
+          "tps": 144.104,
+          "cache": 0,
+          "prompt": 4096,
+          "hash": "49671524cfdac0ec311ce137e562249d1fdf06cecc436a786fc6c6f9603d9248",
+          "steps": 0,
+          "accepted": 0,
+          "widths": {},
+          "planned": 0,
+          "phase_ms": [],
+          "planned_widths": {}
+        },
+        "Prose": {
+          "tps": 22.905,
+          "cache": 0,
+          "prompt": 15,
+          "hash": "1fa056c9c38dd911aff909ea35567bc9827fc81a7186d724b0f04f4c5743f784",
+          "steps": 56,
+          "accepted": 39,
+          "widths": {
+            "1": 18,
+            "2": 27,
+            "3": 7,
+            "4": 4
+          },
+          "planned": 0,
+          "phase_ms": [
+            1.909,
+            72.259
+          ],
+          "planned_widths": {}
+        },
+        "Code": {
+          "tps": 32.693,
+          "cache": 0,
+          "prompt": 37,
+          "hash": "fb08add0d07cf7036787afddfc780e0a551ad6cd45f4184d256ab88bfd1f9324",
+          "steps": 34,
+          "accepted": 61,
+          "widths": {
+            "3": 18,
+            "2": 2,
+            "4": 12,
+            "1": 2
+          },
+          "planned": 0,
+          "phase_ms": [
+            2.37,
+            83.23
+          ],
+          "planned_widths": {}
+        },
+        "Edit": {
+          "tps": 31.62,
+          "cache": 0,
+          "prompt": 46,
+          "hash": "e95f6aa7c70303e33dd0c0dbb32765827b0cec2232c8209fee4544ba4c4f5000",
+          "steps": 33,
+          "accepted": 62,
+          "widths": {
+            "3": 31,
+            "2": 2
+          },
+          "planned": 0,
+          "phase_ms": [
+            2.943,
+            88.425
+          ],
+          "planned_widths": {}
+        },
+        "Warm Edit": {
+          "tps": 30.369,
+          "cache": 46,
+          "prompt": 7,
+          "hash": "5e732805adcc7d50c05b9941f918fa06f819375cd3deea8c492182878ac0ce03",
+          "steps": 40,
+          "accepted": 55,
+          "widths": {
+            "3": 15,
+            "2": 20,
+            "5": 4,
+            "4": 1
+          },
+          "planned": 0,
+          "phase_ms": [
+            1.686,
+            76.656
+          ],
+          "planned_widths": {}
+        },
+        "Sampled": {
+          "tps": 20.457,
+          "cache": 0,
+          "prompt": 14,
+          "hash": "6cb33c9a7808972c9c02d04942b5c2199ad4436480f669751c8bcceb0913007c",
+          "steps": 65,
+          "accepted": 31,
+          "widths": {
+            "1": 22,
+            "2": 26,
+            "3": 16,
+            "4": 1
+          },
+          "planned": 0,
+          "phase_ms": [
+            1.658,
+            69.797
+          ],
+          "planned_widths": {}
+        }
+      },
+      "idle_ticks": 0,
+      "hwm_kib": 14911712,
+      "cpu_end_mC": 69100,
+      "swap_peak": 0,
+      "min_slots": 256,
+      "hot_rpcmem_per_layer": 0
+    },
+    "qA5": {
+      "rows": {
+        "4K": {
+          "tps": 146.094,
+          "cache": 0,
+          "prompt": 4096,
+          "hash": "49671524cfdac0ec311ce137e562249d1fdf06cecc436a786fc6c6f9603d9248",
+          "steps": 0,
+          "accepted": 0,
+          "widths": {},
+          "planned": 0,
+          "phase_ms": [],
+          "planned_widths": {}
+        },
+        "Prose": {
+          "tps": 20.19,
+          "cache": 0,
+          "prompt": 15,
+          "hash": "1fa056c9c38dd911aff909ea35567bc9827fc81a7186d724b0f04f4c5743f784",
+          "steps": 53,
+          "accepted": 43,
+          "widths": {
+            "1": 18,
+            "2": 16,
+            "3": 18,
+            "4": 1
+          },
+          "planned": 0,
+          "phase_ms": [
+            2.476,
+            86.543
+          ],
+          "planned_widths": {}
+        },
+        "Code": {
+          "tps": 23.91,
+          "cache": 0,
+          "prompt": 37,
+          "hash": "fb08add0d07cf7036787afddfc780e0a551ad6cd45f4184d256ab88bfd1f9324",
+          "steps": 35,
+          "accepted": 60,
+          "widths": {
+            "3": 17,
+            "2": 5,
+            "1": 2,
+            "4": 11
+          },
+          "planned": 0,
+          "phase_ms": [
+            3.276,
+            110.656
+          ],
+          "planned_widths": {}
+        },
+        "Edit": {
+          "tps": 40.173,
+          "cache": 0,
+          "prompt": 46,
+          "hash": "e95f6aa7c70303e33dd0c0dbb32765827b0cec2232c8209fee4544ba4c4f5000",
+          "steps": 19,
+          "accepted": 100,
+          "widths": {
+            "3": 1,
+            "2": 2,
+            "5": 8,
+            "4": 5,
+            "7": 1,
+            "25": 2
+          },
+          "planned": 0,
+          "phase_ms": [
+            1.835,
+            122.461
+          ],
+          "planned_widths": {}
+        },
+        "Warm Edit": {
+          "tps": 37.879,
+          "cache": 46,
+          "prompt": 7,
+          "hash": "5e732805adcc7d50c05b9941f918fa06f819375cd3deea8c492182878ac0ce03",
+          "steps": 24,
+          "accepted": 74,
+          "widths": {
+            "4": 8,
+            "2": 2,
+            "5": 11,
+            "6": 1,
+            "3": 1,
+            "8": 1
+          },
+          "planned": 0,
+          "phase_ms": [
+            3.35,
+            101.432
+          ],
+          "planned_widths": {}
+        },
+        "Sampled": {
+          "tps": 17.962,
+          "cache": 0,
+          "prompt": 14,
+          "hash": "6cb33c9a7808972c9c02d04942b5c2199ad4436480f669751c8bcceb0913007c",
+          "steps": 67,
+          "accepted": 29,
+          "widths": {
+            "1": 22,
+            "2": 43,
+            "3": 2
+          },
+          "planned": 0,
+          "phase_ms": [
+            1.396,
+            77.666
+          ],
+          "planned_widths": {}
+        }
+      },
+      "idle_ticks": 0,
+      "hwm_kib": 14903716,
+      "cpu_end_mC": 68600,
+      "swap_peak": 0,
+      "min_slots": 256,
+      "hot_rpcmem_per_layer": 0
+    },
+    "qB5": {
+      "rows": {
+        "4K": {
+          "tps": 145.198,
+          "cache": 0,
+          "prompt": 4096,
+          "hash": "49671524cfdac0ec311ce137e562249d1fdf06cecc436a786fc6c6f9603d9248",
+          "steps": 0,
+          "accepted": 0,
+          "widths": {},
+          "planned": 0,
+          "phase_ms": [],
+          "planned_widths": {}
+        },
+        "Prose": {
+          "tps": 23.616,
+          "cache": 0,
+          "prompt": 15,
+          "hash": "1fa056c9c38dd911aff909ea35567bc9827fc81a7186d724b0f04f4c5743f784",
+          "steps": 34,
+          "accepted": 63,
+          "widths": {
+            "6": 1,
+            "5": 33
+          },
+          "planned": 34,
+          "phase_ms": [
+            8.094,
+            110.413
+          ],
+          "planned_widths": {
+            "6": 1,
+            "5": 33
+          }
+        },
+        "Code": {
+          "tps": 25.763,
+          "cache": 0,
+          "prompt": 37,
+          "hash": "fb08add0d07cf7036787afddfc780e0a551ad6cd45f4184d256ab88bfd1f9324",
+          "steps": 24,
+          "accepted": 71,
+          "widths": {
+            "6": 1,
+            "5": 23
+          },
+          "planned": 24,
+          "phase_ms": [
+            7.359,
+            146.836
+          ],
+          "planned_widths": {
+            "6": 1,
+            "5": 23
+          }
+        },
+        "Edit": {
+          "tps": 44.843,
+          "cache": 0,
+          "prompt": 46,
+          "hash": "e95f6aa7c70303e33dd0c0dbb32765827b0cec2232c8209fee4544ba4c4f5000",
+          "steps": 14,
+          "accepted": 103,
+          "widths": {
+            "6": 1,
+            "5": 8,
+            "9": 3,
+            "25": 2
+          },
+          "planned": 7,
+          "phase_ms": [
+            2.541,
+            148.661
+          ],
+          "planned_widths": {
+            "6": 1,
+            "5": 6
+          }
+        },
+        "Warm Edit": {
+          "tps": 27.055,
+          "cache": 46,
+          "prompt": 7,
+          "hash": "5e732805adcc7d50c05b9941f918fa06f819375cd3deea8c492182878ac0ce03",
+          "steps": 19,
+          "accepted": 78,
+          "widths": {
+            "6": 6,
+            "5": 12,
+            "16": 1
+          },
+          "planned": 13,
+          "phase_ms": [
+            5.153,
+            180.503
+          ],
+          "planned_widths": {
+            "6": 1,
+            "5": 12
+          }
+        },
+        "Sampled": {
+          "tps": 16.799,
+          "cache": 0,
+          "prompt": 14,
+          "hash": "6cb33c9a7808972c9c02d04942b5c2199ad4436480f669751c8bcceb0913007c",
+          "steps": 62,
+          "accepted": 34,
+          "widths": {
+            "1": 22,
+            "2": 14,
+            "3": 22,
+            "5": 2,
+            "4": 2
+          },
+          "planned": 0,
+          "phase_ms": [
+            2.365,
+            89.013
+          ],
+          "planned_widths": {}
+        }
+      },
+      "idle_ticks": 0,
+      "hwm_kib": 14899036,
+      "cpu_end_mC": 69200,
+      "swap_peak": 0,
+      "min_slots": 256,
+      "hot_rpcmem_per_layer": 0
+    }
+  }
+}
