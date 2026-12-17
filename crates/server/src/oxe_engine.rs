@@ -2304,6 +2304,7 @@ impl OxeEngine {
             }
         }
         self.eng.swap_slot_kv(&mut slot.kv);
+        self.finish_prefill();
         if res.is_err() {
             slot.reset();
         }
@@ -2699,6 +2700,12 @@ impl Engine for OxeEngine {
         }
         self.sam_scope_new_turn = scope.is_some();
         self.sam_scope = scope;
+    }
+    fn finish_prefill(&mut self) {
+        static TRIM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *TRIM.get_or_init(|| std::env::var("OXE_PHASE_SCRATCH_TRIM").as_deref() == Ok("1")) {
+            self.eng.trim_prefill_scratch();
+        }
     }
     fn set_decode_mode(&mut self, mode: FastMode) {
         // This dense model gains nothing from router pruning. Substitutions
@@ -4057,6 +4064,12 @@ fn scratch_admission_tracks_writes() {
     assert_eq!(
         server.additional_scratch_bytes(1),
         server.per_lane_scratch_bytes(1)
+    );
+    server.eng.trim_prefill_scratch();
+    assert_eq!(server.eng.retained_pf_scratch_bytes(), 0);
+    assert_eq!(
+        server.additional_scratch_bytes(1),
+        server.prefill_scratch_bytes() + server.per_lane_scratch_bytes(1)
     );
     std::fs::remove_dir_all(dir).unwrap();
 }

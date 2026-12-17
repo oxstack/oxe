@@ -92,6 +92,7 @@ The supervisor passes through explicit `OMP_NUM_THREADS`, `KMP_BLOCKTIME`,
 | `OXE_MTP_DRAFT_K` | server/src/oxe_engine.rs | integer; unset or unparsable: none | row count passed with `OXE_MTP_DRAFT_VOCAB` to the draft-vocabulary loader | experiment |
 | `OXE_IDLE_SPIN_US` | server/src/oxe_engine.rs | microseconds; unset or unparsable: 200 | how long idle decode workers spin before sleeping | tuning |
 | `OXE_SMALL_PREFILL` | server/src/oxe_engine.rs | integer N; unset or unparsable: 63 on Apple Silicon, 0 elsewhere | prompt segments of at most N tokens run on the decode team instead of the prefill team | tuning |
+| `OXE_PHASE_SCRATCH_TRIM` | server/src/oxe_engine.rs, qwen4exp/csrc/chain.inc | `1` enables, off by default | After a prompt, drop both CPU prefill teams’ scratch if either retained at least 128 activation rows or 16 MiB of written context tiles. After a 2048+ row Qwen4 Metal chain, release row buffers of at least 1 MiB. Trades allocation time on the next prompt for decode and idle memory headroom. | experiment |
 | `OXE_PREFILL_QUIET` | server/src/oxe_engine.rs | `1` enables; unset or other: off | silences the prefill progress output | tuning |
 | `OXE_LOOKUP_LANES` | server/src/service.rs | integer; unset or unparsable: off | a value above 1 makes `/props.speculative` report `lookup` when no MTP depth is active | tuning |
 | `OXE_SERVER_LEGACY` | server/src/generate.rs | any value enables; unset: off | A/B diagnostic: the pre-fast-path decode loop with a full re-parse of the reply | experiment |

@@ -17841,12 +17841,16 @@ static int fg_decode_impl(fg_ctx * c, const int32_t * tokens, int n_tokens, int 
             }
         }
     } else {
-        const ggml_status st =
+        ggml_status st;
 #if defined(__APPLE__)
-            metal_chain ?
-            chain_compute(c,gf,n_tokens,g.h_src) :
+        if (metal_chain) {
+            st = chain_compute(c, gf, n_tokens, g.h_src);
+            if (trim_chain_after_prefill(n_tokens)) qwen4_metal_trim_prefill_scratch();
+        } else
 #endif
-            ggml_backend_graph_compute(c->backend,gf);
+        {
+            st = ggml_backend_graph_compute(c->backend, gf);
+        }
         if (st != GGML_STATUS_SUCCESS) {
             c->fused_am.active = false;
             // positions back to before the call; attention cells past p0 are dead (overwritten later); the recurrent

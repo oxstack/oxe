@@ -24,6 +24,9 @@ struct Chain {
     id<MTLLibrary> lib;
     std::map<std::string,id<MTLComputePipelineState>> pipes;
     Buffer scratch[25]={};
+    // Prefix of scratch occupied by row-dependent activations, including
+    // the optional owned tap buffer. Fixed workspaces follow this prefix.
+    unsigned rowSlots=0;
     explicit Chain(bool step=false) {
         const char *source = step ?
 #include "step_source.h"
@@ -61,6 +64,20 @@ extern "C" bool fg_metal_chain_prepare() {
         for (NSString *name in chain.lib.functionNames)
             if(!chain.pipeline(name.UTF8String)) return false;
         return true;
+    }
+}
+
+// The submission lock covers commit, completion (including error paths)
+// and copy-out. Only ARC-owned activation buffers can be cleared here.
+// MetalStep, borrowed views, hybrid scratch and KV have separate owners.
+extern "C" void qwen4_metal_trim_prefill_scratch() {
+    @autoreleasepool {
+        auto &chain=native_chain();
+        std::lock_guard guard(chain.lock);
+        for(unsigned i=0;i<chain.rowSlots;++i) {
+            auto &b=chain.scratch[i];
+            if(b.length>=(1u<<20)) b=nil;
+        }
     }
 }
 
@@ -115,6 +132,7 @@ extern "C" bool fg_metal_chain(RecurrentLayer *layers,unsigned count,unsigned ro
         };
         // The hyper-connection norm dies at hc_mix. During attention its
         // storage holds the result, then the routed SwiGLU tile after mix(1).
+        // Keep the activation boundary valid even on an early return.
         auto res=alloc(capacity*8192), wide=alloc(capacity*8192);
         auto norm=alloc(std::max(capacity*8192,groups*64*512));
         auto mixed=alloc(capacity*2048), inj=alloc(capacity*4), out=alloc(capacity*2048);
@@ -125,6 +143,7 @@ extern "C" bool fg_metal_chain(RecurrentLayer *layers,unsigned count,unsigned ro
         auto low=alloc(capacity*512), up=alloc(capacity*512), scale=alloc(capacity);
         auto proj=alloc(groups*64*2048), act=norm, tiles=alloc(groups*65);
         auto picks=alloc(capacity*24), counts=alloc(256), starts=alloc(256);
+        chain.rowSlots=next+1;
         unsigned tapMask=0;
         for(unsigned l=0;l<count;++l) {
             if(layers[l].tap>=0 && unsigned(layers[l].tap)<ntaps)
@@ -134,6 +153,7 @@ extern "C" bool fg_metal_chain(RecurrentLayer *layers,unsigned count,unsigned ro
         const size_t tapWords=size_t(rows-skip)*2048*ntaps;
         auto taps=qwen_scratch().borrow(dev,tapData,tapWords*sizeof(float));
         if(!taps) taps=alloc(tapWords ? tapWords : 1);
+        else ++next; // reserve the owned tap slot even when borrowing
         auto packed=alloc(8192*2048/2);
         auto pstate=alloc(9*8192);
         id<MTLSharedEvent> ready=nil, done=nil;

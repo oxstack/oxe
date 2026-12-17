@@ -1071,6 +1071,10 @@ fn max_act(k: usize) -> usize {
 }
 
 impl Pf {
+    pub(super) fn large_scratch(&self, d: &ModelDesc, path: pfattn::PfPath) -> bool {
+        self.ub >= 128 || self.written_ctx_bytes(d, path) >= 16 << 20
+    }
+
     pub(super) fn written_ctx_bytes(&self, d: &ModelDesc, path: pfattn::PfPath) -> usize {
         if self.written_cap == 0 {
             return 0;
@@ -17076,6 +17080,95 @@ mod tests {
         let cpus: Vec<usize> = (0..nth).map(|i| avail - 1 - (i % avail)).collect();
         let pool = Pool::new(&cpus, Duration::from_micros(50)).unwrap();
         (plan, ws, pool)
+    }
+
+    #[test]
+    fn phase_trim_rebuilds_both_teams() {
+        let path = std::env::temp_dir().join(format!("oxe-phase-{}.gguf", std::process::id()));
+        crate::testkit::mini_model_ctx(&path, false, 512);
+        let (plan, ws, _pool) = load_prefill_test_parts(&path, 1);
+        std::fs::remove_file(path).unwrap();
+        let mut eng = Engine::new(
+            &plan,
+            &ws,
+            EngineConfig {
+                n_ctx: 512,
+                logits: true,
+                trace: false,
+                profile: false,
+            },
+        )
+        .unwrap();
+        eng.set_pf_attn(PfAttn::Tiled);
+        for _ in 0..3 {
+            for (i, rows) in [32, 256].into_iter().enumerate() {
+                let mut pf = Pf::new(
+                    &plan.desc,
+                    rows,
+                    i + 1,
+                    512,
+                    plan.head_chunk,
+                    0,
+                    eng.kv_type(),
+                    false,
+                    false,
+                    false,
+                );
+                pf.written_cap = rows;
+                *eng.pf[i].get_mut().unwrap() = Some(Box::new(pf));
+                if i == 0 {
+                    eng.trim_prefill_scratch();
+                    assert!(eng.retained_pf_scratch_bytes() > 0);
+                }
+            }
+            eng.trim_prefill_scratch();
+            assert_eq!(eng.retained_pf_scratch_bytes(), 0);
+            assert!(eng.prefill_ctx_bytes_allocated().is_none());
+            eng.trim_prefill_scratch();
+        }
+    }
+
+    #[test]
+    #[cfg_attr(
+        not(target_arch = "aarch64"),
+        ignore = "requires ARM attention kernels"
+    )]
+    fn phase_trim_preserves_decode_logits() {
+        let path =
+            std::env::temp_dir().join(format!("oxe-phase-logits-{}.gguf", std::process::id()));
+        crate::testkit::mini_model_ctx(&path, false, 512);
+        let (plan, ws, pool) = load_prefill_test_parts(&path, 1);
+        std::fs::remove_file(path).unwrap();
+        let mut eng = Engine::new(
+            &plan,
+            &ws,
+            EngineConfig {
+                n_ctx: 512,
+                logits: true,
+                trace: false,
+                profile: false,
+            },
+        )
+        .unwrap();
+        let mut reference = None;
+        for trim in [false, true, true] {
+            eng.reset();
+            eng.prefill(&pool, &[7; 256], 256).unwrap();
+            assert!(eng.retained_pf_scratch_bytes() > 0);
+            if trim {
+                eng.trim_prefill_scratch();
+                assert_eq!(eng.retained_pf_scratch_bytes(), 0);
+            }
+            assert_eq!(eng.pos(), 256);
+            eng.step(&pool, 3);
+            let bits: Vec<_> = eng.logits().iter().map(|v| v.to_bits()).collect();
+            assert!(!bits.is_empty());
+            if let Some(expected) = &reference {
+                assert_eq!(&bits, expected);
+            } else {
+                reference = Some(bits);
+            }
+        }
     }
 
     fn snapshot_pf_o(eng: &Engine<'_>, n: usize) -> Vec<f32> {
