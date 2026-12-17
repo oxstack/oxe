@@ -6,5 +6,6 @@ Exec=oxe-arcade
 Icon=eu.oxstack.oxe-arcade
 StartupWMClass=eu.oxstack.oxe-arcade
 Terminal=false
-Categories=Graphics;
+Categories=Development;
+StartupNotify=true
 Keywords=AI;Chat;Speech;Image;Fleet;MCP;
