@@ -1356,7 +1356,7 @@ fn load_attn(t: &mut Tensors, base: &str) -> Result<Attn, String> {
 
 /// FLUX.2 Diffusers stores upsampling levels in execution order and the
 /// post-quantization convolution outside the decoder namespace.
-fn flux_decoder_name(name: &str) -> String {
+pub fn flux_decoder_name(name: &str) -> String {
     if name.starts_with("post_quant_conv.") {
         return format!("decoder.{name}");
     }
