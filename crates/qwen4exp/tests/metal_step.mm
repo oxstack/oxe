@@ -44,6 +44,10 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
 }
 )metal";
         auto dev=MTLCreateSystemDefaultDevice();
+        if(!dev) {
+            puts("SKIP metal_step because the runner has no Metal device");
+            return 0;
+        }
         auto queue=[dev newCommandQueue];
         auto opt=[MTLCompileOptions new];
         opt.mathMode=MTLMathModeSafe;
@@ -56,6 +60,18 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
             auto b=[dev newBufferWithLength:words*4 options:MTLResourceStorageModeShared];
             assert(b);
             return b;
+        };
+        auto parity=[](Buffer ref,Buffer got,unsigned rows,unsigned width,unsigned offset=0) {
+            auto a=static_cast<const float *>(ref.contents)+offset;
+            auto b=static_cast<const float *>(got.contents)+offset;
+            for(unsigned t=0;t<rows;++t,a+=width,b+=width) {
+                for(unsigned i=0;i<width;++i) {
+                    assert(std::isfinite(a[i]) && std::isfinite(b[i]));
+                    assert(std::abs(a[i]-b[i])<1.e-4f);
+                }
+                assert(std::max_element(a,a+width)-a==std::max_element(b,b+width)-b);
+                assert(!memcmp(a,b,width*sizeof(float)));
+            }
         };
         auto run=[&](NSString *name,std::initializer_list<Buffer> args,unsigned a,unsigned b=0) {
             auto fn=[lib newFunctionWithName:name];
@@ -299,6 +315,8 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
             unsigned index=0,routes=200;
             for(auto b:{picks,counts,tiles,map}) [enc setBuffer:b offset:0 atIndex:index++];
             [enc setBytes:&routes length:4 atIndex:4];
+            unsigned widths[]={64,256};
+            [enc setBytes:widths length:8 atIndex:6];
             [enc setBuffer:grid offset:0 atIndex:5];
             [enc dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
             [enc endEncoding];
@@ -338,6 +356,8 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
             [enc dispatchThreadgroups:MTLSizeMake(rows,1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
             bind(@"step_route",{scores,picks,tiles,map});
             [enc setBytes:&routes length:4 atIndex:4];
+            unsigned widths[]={256,1024};
+            [enc setBytes:widths length:8 atIndex:6];
             [enc setBuffer:grid offset:0 atIndex:5];
             [enc dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(rows*32,1,1)];
             [enc endEncoding];
@@ -377,6 +397,7 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
         auto wide=buffer(25*8192),mixed=buffer(25*2048),reference=buffer(25*2048);
         auto hc=buffer(256*256*34/4),streams=buffer(25*8192);
         auto inject=buffer(25*4),injRef=buffer(25*4);
+        auto local=buffer(25*2048),localInj=buffer(25*4),quad=buffer(25*256);
         auto packed=static_cast<unsigned char *>(hc.contents);
         for(unsigned i=0;i<hc.length;++i)
             packed[i]=i%136<8 && i%2 ? 0x18+rng()%10 : rng();
@@ -430,10 +451,22 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
             bind([NSString stringWithFormat:@"step_raise_%u",fusedWidth],{hc,expected,streams,mixed});
             [enc setBytes:&rows length:4 atIndex:4];
             [enc dispatchThreadgroups:MTLSizeMake(512,fusedTiles,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+            bind([NSString stringWithFormat:@"step_mm8_%u",width],{hc,streams,quad});
+            [enc setBytes:shape length:16 atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(tilesY,64,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+            unsigned hasInject=rows!=3;
+            bind(@"step_hc_local",{hc,gate,hc,streams,local,localInj});
+            [enc setBytes:&hasInject length:4 atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake(rows,1,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
+            bind(@"hc_silu",{quad});
+            [enc dispatchThreadgroups:MTLSizeMake(2*rows,1,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
             [enc endEncoding];
             [cmd commit];
             [cmd waitUntilCompleted];
             assert(cmd.status==MTLCommandBufferStatusCompleted);
+            parity(y,quad,rows,256);
+            parity(reference,local,rows,2048);
+            if(hasInject) parity(injRef,localInj,rows,4);
             assert(!memcmp(y.contents,expected.contents,rows*256*4));
             assert(!memcmp(mixed.contents,reference.contents,rows*2048*4));
             assert(!memcmp(inject.contents,injRef.contents,rows*4*4));
@@ -621,7 +654,7 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
             assert(pipe);
             auto small=down ? [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"step_down_small"] error:nil] : nil;
             assert(!down || small);
-            auto project=[&](unsigned width,Buffer result) {
+            auto project=[&](unsigned width,Buffer result,NSString *variant=nil) {
                 auto desc=static_cast<unsigned *>(tiles.contents);
                 unsigned count=0;
                 for(unsigned i=0;i<25;) {
@@ -633,12 +666,15 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
                 memset(result.contents,0xff,result.length);
                 auto cmd=[queue commandBuffer];
                 auto enc=[cmd computeCommandEncoder];
-                [enc setComputePipelineState:down && width>=2 && width<=4 ? small : pipe];
+                auto pipeline=down && width>=2 && width<=4 ? small : pipe;
+                if(variant) pipeline=[dev newComputePipelineStateWithFunction:[lib newFunctionWithName:variant] error:nil];
+                assert(pipeline);
+                [enc setComputePipelineState:pipeline];
                 unsigned index=0;
                 for(auto b:{arena,down ? selected : q,result,tiles})
                     [enc setBuffer:b offset:0 atIndex:index++];
                 [enc setBytes:&bytes length:4 atIndex:index];
-                unsigned groups=width>=8 ? 4 : 1;
+                unsigned groups=variant ? ([variant isEqualToString:@"step_split4"] ? 2 : 4) : width>=8 ? 4 : 1;
                 [enc dispatchThreadgroups:MTLSizeMake(stride/2/groups,count,1)
                      threadsPerThreadgroup:MTLSizeMake(32*groups,1,1)];
                 [enc endEncoding];
@@ -652,6 +688,64 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
                 assert(!memcmp(one.contents,many.contents,one.length));
                 for(unsigned i=0;i<25;++i)
                     assert(std::isfinite(static_cast<float *>(many.contents)[(8*i+i%8)*stride]));
+            }
+            if(format==23) continue;
+            for(NSString *variant : down ? std::vector<NSString *>{@"step_staged5"}
+                                         : std::vector<NSString *>{@"step_staged4",@"step_split4"}) {
+                for(unsigned width:{1,2,3,4,5,8,9,25}) {
+                    project(width,many,variant);
+                    for(unsigned i=0;i<25;++i) parity(one,many,1,stride,(8*i+i%8)*stride);
+                }
+            }
+            if(down) {
+                // Four tokens, eight experts each. Compare the complete
+                // residual update to separate routed/shared down and post.
+                constexpr unsigned rows=4;
+                auto scales=buffer(rows),res=buffer(rows*8192),ref=buffer(rows*8192);
+                auto desc=static_cast<unsigned *>(tiles.contents);
+                struct TestPick { unsigned expert,rank; float weight; };
+                auto pick=static_cast<TestPick *>(picks.contents);
+                memset(map.contents,0,map.length);
+                for(unsigned i=0;i<8;++i) {
+                    desc[i*27]=0;
+                    desc[i*27+1]=rows;
+                    for(unsigned t=0;t<rows;++t) {
+                        unsigned rank=t*8+i;
+                        desc[i*27+2+t]=rank;
+                        pick[rank]={i,rank,float(i+1)/36.f};
+                    }
+                }
+                for(unsigned t=0;t<rows;++t) static_cast<float *>(scales.contents)[t]=.1f*(t+1);
+                memcpy(res.contents,input,res.length);
+                memcpy(ref.contents,input,ref.length);
+                auto cmd=[queue commandBuffer];
+                auto enc=[cmd computeCommandEncoder];
+                auto bind=[&](NSString *name,std::initializer_list<Buffer> args) {
+                    auto pipeline=[dev newComputePipelineStateWithFunction:[lib newFunctionWithName:name] error:nil];
+                    assert(pipeline);
+                    [enc setComputePipelineState:pipeline];
+                    unsigned i=0;
+                    for(auto b:args) [enc setBuffer:b offset:0 atIndex:i++];
+                };
+                bind(@"step_down_small",{arena,selected,many,tiles});
+                [enc setBytes:&bytes length:4 atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(1024,8,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+                unsigned dims[]={512,2048,rows,0};
+                bind(@"step_mm8_4",{gate,product,y});
+                [enc setBytes:dims length:16 atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(1,512,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+                bind(@"expert_post",{ref,many,picks,y,scales,inject});
+                [enc dispatchThreadgroups:MTLSizeMake(rows*4,1,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+                bind(@"step_tail10",{arena,selected,picks,map});
+                [enc setBytes:&bytes length:4 atIndex:4];
+                unsigned index=5;
+                for(auto b:{gate,product,scales,inject,res}) [enc setBuffer:b offset:0 atIndex:index++];
+                [enc dispatchThreadgroups:MTLSizeMake(1024,rows,1) threadsPerThreadgroup:MTLSizeMake(320,1,1)];
+                [enc endEncoding];
+                [cmd commit];
+                [cmd waitUntilCompleted];
+                assert(cmd.status==MTLCommandBufferStatusCompleted);
+                parity(ref,res,rows,8192);
             }
         }
         puts("Q4_K, R4 and Q5_K routed tiles matched singleton execution");

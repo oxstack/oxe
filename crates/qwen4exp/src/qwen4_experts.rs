@@ -10240,8 +10240,30 @@ struct ExpertView {
     down_format: u32,
     offsets: [u32; 256],
     window_preview: u32,
+    step_variants: u32,
     buffer: *mut c_void,
     residency: *mut c_void,
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn metal_step_variants() -> u32 {
+    static FLAGS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *FLAGS.get_or_init(|| {
+        std::env::var("OXE_METAL_QWEN_KERNELS")
+            .unwrap_or_default()
+            .split(',')
+            .fold(0, |bits, name| {
+                bits | match name {
+                    "gate" => 1,
+                    "down" => 2,
+                    "split" => 4,
+                    "tail" => 8,
+                    "q8" => 16,
+                    "hc" => 32,
+                    _ => 0,
+                }
+            })
+    })
 }
 
 unsafe extern "C" fn expert_cb(call: *const FgExpertCall, ud: *mut c_void) {
@@ -10284,6 +10306,7 @@ unsafe extern "C" fn expert_cb(call: *const FgExpertCall, ud: *mut c_void) {
                 down_format,
                 offsets: std::array::from_fn(|i| pool.map[i] as u32 * g.slot as u32),
                 window_preview: u32::from(metal_window_enabled()),
+                step_variants: metal_step_variants(),
                 buffer: *pool.metal_view.0.get(),
                 residency: pool.metal_set.0,
             });

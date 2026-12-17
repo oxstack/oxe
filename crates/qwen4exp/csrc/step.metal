@@ -220,7 +220,7 @@ struct StepTile { uint offset, count, route[25]; };
 // SIMD group selects eight experts. Group zero then compacts the first
 // occurrences and writes the complete tile for each distinct expert.
 kernel void step_route(device const float *scores,device Pick *picks,
-                       device StepTile *tiles,constant uint *map,constant uint &routes,device uint *grid,
+                       device StepTile *tiles,constant uint *map,constant uint &routes,device uint *grid,constant uint2 &widths,
                        uint row [[simdgroup_index_in_threadgroup]],uint lane [[thread_index_in_simdgroup]]) {
     threadgroup uint ids[32];
     Pick best8[8];
@@ -239,7 +239,7 @@ kernel void step_route(device const float *scores,device Pick *picks,
     uint slot=simd_prefix_exclusive_sum(first);
     uint count=simd_sum(first);
     if(!lane) {
-        grid[0]=256; grid[3]=1024;
+        grid[0]=widths.x; grid[3]=widths.y;
         grid[1]=grid[4]=count;
         grid[2]=grid[5]=1;
     }
@@ -251,7 +251,7 @@ kernel void step_route(device const float *scores,device Pick *picks,
     }
 }
 kernel void step_tiles(device Pick *picks,device const uint *counts,
-                       device StepTile *tiles,constant uint *map,constant uint &routes,device uint *grid,
+                       device StepTile *tiles,constant uint *map,constant uint &routes,device uint *grid,constant uint2 &widths,
                        uint tid [[thread_index_in_threadgroup]]) {
     threadgroup uint start[256];
     threadgroup uint sizes[8];
@@ -265,9 +265,7 @@ kernel void step_tiles(device Pick *picks,device const uint *counts,
     // MTLDispatchThreadgroupsIndirectArguments is three tightly packed
     // uints. The last prefix plus its own flag counts all live experts.
     if(tid==255) {
-        // At eight or more tokens, bundle four adjacent channel pairs.
-        uint groups=routes>=64 ? 4 : 1;
-        grid[0]=256/groups; grid[3]=1024/groups;
+        grid[0]=widths.x; grid[3]=widths.y;
         grid[1]=grid[4]=n+(counts[tid]!=0);
         grid[2]=grid[5]=1;
     }
@@ -302,20 +300,24 @@ inline void step_r4_pair(device const uchar *w,uint n,uint k,thread half4 (&v)[2
 
 // Adjacent float4 dots share the scale, minimum and packed K stripe.
 // In Q5_K the matching high bits come from the first four stripes.
-template<uint Q,typename Codes>
-inline Codes step_codes(device const uchar *stripe,uint j) {
-    Codes lo=*(device const Codes *)(stripe+(Q==5 ? 256 : 0)+j/8*256);
+template<typename T> inline T step_load(device const uchar *p) { return *(device const T *)p; }
+template<typename T> inline T step_load(threadgroup const uchar *p) { return *(threadgroup const T *)p; }
+
+template<uint Q,typename Codes,typename Ptr>
+inline Codes step_codes(Ptr stripe,uint j) {
+    Codes lo=step_load<Codes>(stripe+(Q==5 ? 256 : 0)+j/8*256);
     Codes code=(lo>>(j/4%2*4))&0x0f0f0f0fu;
-    if(Q==5) code|=((*(device const Codes *)stripe>>(j/4))&0x01010101u)<<4;
+    if(Q==5) code|=((step_load<Codes>(stripe)>>(j/4))&0x01010101u)<<4;
     return code;
 }
 
-inline void step_unpack(device const uchar *w,uint r,uint j,uint2 code,thread half4 *v) {
+template<typename Ptr>
+inline void step_unpack(Ptr w,uint r,uint j,uint2 code,thread half4 *v) {
     auto a=w+32+j/4*12+r%4;
     uint sc=r<4 ? a[0]&63 : (a[8]&15) | ((a[0]>>6)<<4);
     uint bias=r<4 ? a[4]&63 : (a[8]>>4) | ((a[4]>>6)<<4);
-    float d=float(((device const half *)w)[r])*sc;
-    float m=float(((device const half *)w)[r+8])*bias;
+    float d=float(step_load<half>(w+2*r))*sc;
+    float m=float(step_load<half>(w+2*r+16))*bias;
     for(uint h=0;h<2;++h) v[h]=half4(d*float4(as_type<uchar4>(code[h]))-m);
 }
 
@@ -443,6 +445,116 @@ PROJECT(42,true,"step_down42")
 // accumulator path out of the common one-to-four-row down projection.
 template [[host_name("step_down_small")]] kernel void step_expert<5,4>(
     device const uchar *,device const float4 *,device float *,device const StepTile *,constant uint &,uint2,uint);
+
+// Stage exactly one R8 block per projection. All four SIMD groups visit
+// the same route tiles and K blocks, including the partial final tile.
+template<uint Q,uint W>
+inline void staged_routes(device const uchar *w,device const float4 *x,device float *out,
+                          device const uint *ids,uint n,uint bytes,uint base,uint tid,
+                          threadgroup uint4 *packed) {
+    constexpr bool down=Q==5;
+    constexpr uint blocks=down ? 2 : 8, vectors=down ? 88 : 72;
+    uint pair=tid/32*2,lane=tid%32;
+    float2 g[W]={},u[W]={};
+    uint routes[W];
+    for(uint t=0;t<W;++t) routes[t]=ids[min(t,n-1)];
+    for(uint k=0;k<blocks;++k) {
+        auto src=w+(base*blocks+k)*vectors*16;
+        for(uint i=tid;i<vectors*(down ? 1 : 2);i+=128)
+            packed[i]=((device const uint4 *)(src+(i/vectors)*bytes))[i%vectors];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        half4 a[2][2],b[2][2];
+        for(uint m=0;m<(down ? 1u : 2u);++m) {
+            auto block=(threadgroup const uchar *)(packed+m*vectors);
+            uint4 codes=step_codes<Q,uint4>(block+128+lane%4*64+pair*8,lane);
+            if(!m) {
+                step_unpack(block,pair,lane,codes.xy,a[0]);
+                step_unpack(block,pair+1,lane,codes.zw,a[1]);
+            } else {
+                step_unpack(block,pair,lane,codes.xy,b[0]);
+                step_unpack(block,pair+1,lane,codes.zw,b[1]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for(uint h=0;h<2;++h) for(uint t=0;t<W;++t) {
+            uint r=down ? routes[t] : routes[t]/8;
+            float4 v=x[(r*blocks+k)*64+lane*2+h];
+            g[t]+=float2(dot(float4(a[0][h]),v),dot(float4(a[1][h]),v));
+            if(!down) u[t]+=float2(dot(float4(b[0][h]),v),dot(float4(b[1][h]),v));
+        }
+    }
+    for(uint t=0;t<n;++t) {
+        float2 v=simd_sum(g[t]);
+        if(!down) {
+            float2 z=simd_sum(u[t]);
+            for(uint i=0;i<2;++i) v[i]=v[i]*logistic(v[i])*z[i];
+        }
+        if(!lane) ((device float2 *)out)[routes[t]*(down ? 1024 : 256)+base*4+pair/2]=v;
+    }
+}
+
+template<uint Q>
+kernel void step_staged(device const uchar *arena,device const float4 *x,device float *out,
+                        device const StepTile *tiles,constant uint &bytes,
+                        uint2 p [[threadgroup_position_in_grid]],uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup uint4 packed[Q==5 ? 88 : 144];
+    auto tile=tiles+p.y;
+    auto w=arena+tile->offset+(Q==5 ? 2*bytes : 0);
+    for(uint first=0;first<tile->count;first+=8) {
+        uint n=min(8u,tile->count-first);
+        auto ids=tile->route+first;
+        if(n==1) staged_routes<Q,1>(w,x,out,ids,n,bytes,p.x,tid,packed);
+        else if(n==2) staged_routes<Q,2>(w,x,out,ids,n,bytes,p.x,tid,packed);
+        else if(n<=4) staged_routes<Q,4>(w,x,out,ids,n,bytes,p.x,tid,packed);
+        else staged_routes<Q,8>(w,x,out,ids,n,bytes,p.x,tid,packed);
+    }
+}
+#define STAGED(Q) template [[host_name("step_staged" #Q)]] kernel void step_staged<Q>(device const uchar *,device const float4 *,device float *,device const StepTile *,constant uint &,uint2,uint);
+STAGED(4)
+STAGED(5)
+#undef STAGED
+
+template<uint W>
+inline void ExpertFrontLanes(device const uchar *w,device const float4 *x,device const uint *ids,
+                             uint n,uint row,uint lane,threadgroup float4 *dst) {
+    float4 sum[W]={};
+    for(uint j=lane*2;j<512;j+=64) {
+        for(uint pair=0;pair<4;pair+=2) {
+            half4 a[2][2];
+            step_pair<4>(w,row+pair,j*4,2048,a);
+            for(uint h=0;h<2;++h) for(uint t=0;t<W;++t) {
+                float4 v=x[ids[min(t,n-1)]/8*512+j+h];
+                for(uint r=0;r<2;++r) sum[t][pair+r]+=dot(float4(a[r][h]),v);
+            }
+        }
+    }
+    for(uint t=0;t<n;++t) {
+        float4 v=simd_sum(sum[t]);
+        if(!lane) dst[t]=v;
+    }
+}
+
+kernel void step_split4(device const uchar *arena,device const float4 *x,device float *out,
+                        device const StepTile *tiles,constant uint &bytes,
+                        uint2 p [[threadgroup_position_in_grid]],uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float4 parts[2][25];
+    auto tile=tiles+p.y;
+    auto w=arena+tile->offset+tid/32*bytes;
+    for(uint first=0;first<tile->count;first+=8) {
+        uint n=min(8u,tile->count-first);
+        auto ids=tile->route+first;
+        auto dst=parts[tid/32]+first;
+        if(n==1) ExpertFrontLanes<1>(w,x,ids,n,p.x*4,tid%32,dst);
+        else if(n==2) ExpertFrontLanes<2>(w,x,ids,n,p.x*4,tid%32,dst);
+        else if(n<=4) ExpertFrontLanes<4>(w,x,ids,n,p.x*4,tid%32,dst);
+        else ExpertFrontLanes<8>(w,x,ids,n,p.x*4,tid%32,dst);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for(uint t=tid/4;t<tile->count;t+=16) {
+        float g=parts[0][t][tid%4];
+        out[tile->route[t]*512+p.x*4+tid%4]=g*logistic(g)*parts[1][t][tid%4];
+    }
+}
 
 // Histories are token-major in the record banks, channel-major in ggml.
 kernel void step_history(device const float *prev,device float *next,constant uint &accepted,
@@ -627,5 +739,85 @@ kernel void step_qkv(device const float *query,device const float *key,device co
     for(uint i=0;i<8;++i) {
         if(isKey) qsa_append(a[i],kc,block+i,lane);
         else q[(p.y*16+p.x)*256+i*32+lane]=a[i];
+    }
+}
+
+// One token per threadgroup. Keep the SiLU bottleneck local and let each
+// SIMD group finish all four streams for an adjacent quad of features.
+kernel void step_hc_local(device const uchar *down,device const uchar *inject,
+                          device const uchar *raise,device const float4 *norm,
+                          device float4 *mixed,device float *inj,constant uint &hasInject,
+                          uint token [[threadgroup_position_in_grid]],
+                          uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float4 low[64];
+    uint lane=tid%32,sg=tid/32;
+    norm+=token*2048;
+    for(uint r=sg;r<256+4*hasInject;r+=8) {
+        auto w=r<256 ? down : inject;
+        float s=0;
+        for(uint j=lane;j<2048;j+=32)
+            s+=dot(float4(unpack4(w,8,r%256,j*4,8192)),norm[j]);
+        float v=simd_sum(s)*.25f;
+        if(!lane) {
+            if(r<256) ((threadgroup float *)low)[r]=v*logistic(v);
+            else inj[token*4+r-256]=2.f*logistic(v);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for(uint col=sg;col<512;col+=8) {
+        float4 result=0;
+        for(uint stream=0;stream<4;++stream) {
+            uint quad=stream*512+col;
+            float4 sums=0;
+            for(uint j=lane;j<64;j+=32) {
+                float4 v=low[j];
+                for(uint h=0;h<4;++h)
+                    sums[h]+=dot(float4(unpack4(raise,8,quad*4+h,j*4,256)),v);
+            }
+            float4 gates=simd_sum(sums);
+            if(!lane) for(uint h=0;h<4;++h) result[h]+=norm[quad][h]*logistic(gates[h]);
+        }
+        if(!lane) mixed[token*512+col]=result*.25f;
+    }
+}
+
+// Eight routed pairs and two independent shared rows. Splitting shared K
+// would change the SIMD reduction tree, so each group owns a complete row.
+kernel void step_tail10(device const uchar *arena,device const float4 *x,
+                        device const Pick *picks,constant uint *map,constant uint &bytes,
+                        device const uchar *shared,device const float4 *up,
+                        device const float *scale,device const float *inject,device float *res,
+                        uint2 p [[threadgroup_position_in_grid]],uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float2 routed[8];
+    threadgroup float common[2];
+    uint sg=tid/32,lane=tid%32,row=p.x*2;
+    picks+=p.y*8;
+    if(sg<8) {
+        auto w=arena+map[picks[sg].expert]+2*bytes;
+        float2 sum=0;
+        for(uint j=lane*2;j<128;j+=64) {
+            half4 a[2][2];
+            step_pair<5>(w,row,j*4,512,a);
+            for(uint h=0;h<2;++h) {
+                float4 v=x[picks[sg].rank*128+j+h];
+                sum+=float2(dot(float4(a[0][h]),v),dot(float4(a[1][h]),v));
+            }
+        }
+        sum=simd_sum(sum);
+        if(!lane) routed[sg]=sum;
+    } else {
+        float s=0;
+        for(uint j=lane;j<128;j+=32)
+            s+=dot(float4(unpack4(shared,8,row+sg-8,j*4,512)),up[p.y*128+j]);
+        s=simd_sum(s);
+        if(!lane) common[sg-8]=s;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if(tid<8) {
+        uint h=tid%2,stream=p.y*4+tid/2;
+        float v=0;
+        for(uint i=0;i<8;++i) v+=routed[i][h]*picks[i].weight;
+        v+=common[h]*scale[p.y];
+        res[stream*2048+row+h]+=v*inject[stream];
     }
 }
