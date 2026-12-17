@@ -76,6 +76,11 @@ extern "C" void fg_metal_chain_release() {
     }
 }
 
+static const char *recurrentGates(const RecurrentLayer &a) {
+    return a.beta->type==GGML_TYPE_F32 ? "recurrent_f32" :
+           a.beta->type==GGML_TYPE_BF16 ? "recurrent_bf16" : "recurrent_gates";
+}
+
 // Pool-owned views are valid only while the synchronous caller has paused
 // eviction. Preserve the ordinary borrow path for an unwarmed context.
 static Buffer expertBuffer(id<MTLDevice> dev,const ExpertView &e) {
@@ -134,7 +139,15 @@ extern "C" bool fg_metal_chain(RecurrentLayer *layers,unsigned count,unsigned ro
         id<MTLSharedEvent> ready=nil, done=nil;
         Buffer weights=nil;
         if (@available(macOS 12.0, *)) {
-            if(rows>=768) {
+            // Preserve the existing Q4_K_S overlap schedule. Low-bit
+            // expert chains keep the recurrent Z projection on Metal.
+            bool overlap=rows>=768;
+            for(unsigned l=0;l<count;++l) {
+                auto &a=layers[l];
+                if(a.experts.down_format!=5 || (!a.query && a.z->type!=GGML_TYPE_Q8_0))
+                    overlap=false;
+            }
+            if(overlap) {
                 ready=[dev newSharedEvent];
                 done=[dev newSharedEvent];
                 weights=alloc(2048*4096);
@@ -173,6 +186,8 @@ extern "C" bool fg_metal_chain(RecurrentLayer *layers,unsigned count,unsigned ro
             auto w=weight(t);
             if(t->type==GGML_TYPE_BF16) {
                 start("panel17",{w,x,dest});
+            } else if(t->type==GGML_TYPE_Q5_K || t->type==GGML_TYPE_Q6_K) {
+                start(t->type==GGML_TYPE_Q5_K ? "panel5" : "panel6",{w,x,dest});
             } else if(rows>=1024) {
                 start("expand8",{w,packed});
                 [enc setBytes:shape length:16 atIndex:2];
@@ -212,7 +227,7 @@ extern "C" bool fg_metal_chain(RecurrentLayer *layers,unsigned count,unsigned ro
             };
             auto mix=[&](unsigned i) {
                 start("hc_norm",{res,weight(a.norm[i]),norm}); send(rows*4);
-                start("hc_inject",{weight(a.inject[i]),norm,inj}); send(4,rows);
+                start(a.inject[i]->type==GGML_TYPE_BF16 ? "hc_inject_bf16" : "hc_inject",{weight(a.inject[i]),norm,inj}); send(4,rows);
                 dense(a.down[i],norm,low);
                 start("hc_silu",{low}); flat(rows*256);
                 dense(a.up[i],low,wide);
@@ -229,7 +244,7 @@ extern "C" bool fg_metal_chain(RecurrentLayer *layers,unsigned count,unsigned ro
                 start("hc_norm",{res,weight(ple->qn),wide}); send(rows*4);
                 start("ple_mix",{norm,wide,out,proj}); send(rows*4);
                 start("hc_norm",{proj,weight(ple->cn),norm}); send(rows*4);
-                start("ple_conv",{norm,weight(ple->conv),proj,res}); flat(rows*8192);
+                start(ple->conv->type==GGML_TYPE_BF16 ? "ple_conv_bf16" : "ple_conv",{norm,weight(ple->conv),proj,res}); flat(rows*8192);
                 start("ple_history",{Arg(norm,size_t(rows-9)*8192*4),pstate}); flat(9*8192);
             }
             mix(0);
@@ -264,12 +279,13 @@ extern "C" bool fg_metal_chain(RecurrentLayer *layers,unsigned count,unsigned ro
                 rope(low,a.iq_norm,up,128,4,128,1);
                 start("qsa_indices",{up,pk,proj});
                 send(rows,1,256);
-                if(preview) pair(a.key,a.value,low,v);
+                bool pairKV=preview && a.key->type==GGML_TYPE_Q8_0 && a.value->type==GGML_TYPE_Q8_0;
+                if(pairKV) pair(a.key,a.value,low,v);
                 else dense(a.key,mixed,low);
                 rope(low,a.k_norm,up,256,2,256,1);
                 start("qsa_cache",{up,kc,k});send(rows*16);
-                if(!preview) dense(a.value,mixed,low);
-                start("qsa_cache",{preview ? v : low,vc,q});send(rows*16);
+                if(!pairKV) dense(a.value,mixed,low);
+                start("qsa_cache",{pairKV ? v : low,vc,q});send(rows*16);
                 dense(a.query,mixed,wide);
                 rope(wide,a.q_norm,v,256,16,512,1);
                 unsigned dims[]={2052,16,8,0};
@@ -294,7 +310,7 @@ extern "C" bool fg_metal_chain(RecurrentLayer *layers,unsigned count,unsigned ro
                 start("recurrent_conv",{wide,weight(a.conv),history[l],q,k,v});
                 [enc setBytes:&one length:4 atIndex:6]; send(64,rows);
                 start("recurrent_history",{Arg(wide,size_t(rows-3)*8192*4),history[l]}); flat(24576);
-                start("recurrent_gates",{weight(a.beta),weight(a.alpha),mixed,weight(a.dt),weight(a.a),gate});
+                start(recurrentGates(a),{weight(a.beta),weight(a.alpha),mixed,weight(a.dt),weight(a.a),gate});
                 send(32,rows);
                 start("gdn_gram",{q,k,gate,wy});
                 [enc setBytes:&rows length:4 atIndex:4]; send((rows+7)/8,32);
@@ -322,12 +338,14 @@ extern "C" bool fg_metal_chain(RecurrentLayer *layers,unsigned count,unsigned ro
             unsigned routes=rows*8;
             start("expert_assign",{picks,starts,tiles});
             [enc setBytes:&routes length:4 atIndex:3]; send((routes+127)/128,1,128);
-            start(e.gate==140*4096 ? "qwen_pair_iq4" : "qwen_pair4",{arena,mixed,act,proj,tiles});
+            auto gateName=e.gate_format==23 ? "qwen_pair_iq4" : "qwen_pair"+std::to_string(e.gate_format);
+            start(gateName.c_str(),{arena,mixed,act,proj,tiles});
             [enc setBytes:&rows length:4 atIndex:5]; send(16,groups,128);
             if(preview) start("qwen_swish_active",{act,proj,tiles});
             else start("qwen_swish",{act,proj});
             send(256,groups,128);
-            start("qwen_down",{arena,act,proj,tiles});
+            auto downName=e.down_format==5 ? "qwen_down" : "qwen_down"+std::to_string(e.down_format);
+            start(downName.c_str(),{arena,act,proj,tiles});
             [enc setBytes:&e.gate length:4 atIndex:4]; send(32,groups,128);
             if(preview) pair(a.shared_gate,a.shared_up,low,up);
             else {

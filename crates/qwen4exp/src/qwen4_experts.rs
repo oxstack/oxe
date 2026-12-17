@@ -903,6 +903,32 @@ struct LayerGeom {
     base_off: u64,
 }
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+impl LayerGeom {
+    fn metal_formats(self) -> Option<(u32, u32)> {
+        // Metal consumes the already transformed CPU slot. Check the
+        // layout as well as the logical type before borrowing its bytes.
+        let format = |w, layout, bytes| {
+            if layout != ExpertLayout::for_weight(w) {
+                return None;
+            }
+            let (id, block) = match w {
+                W::Q2_0 => (42, 72),
+                W::Q2K => (2, 84),
+                W::Q3K => (3, 110),
+                W::Q4K => (4, 144),
+                W::Q5K => (5, 176),
+                W::Iq4Xs => (23, 140),
+                _ => return None,
+            };
+            (bytes == 4096 * block).then_some(id)
+        };
+        let gate = format(self.gate_w, self.gate_layout, self.gate_bytes)?;
+        let down = format(self.down_w, self.down_layout, self.down_bytes)?;
+        (down != 23).then_some((gate, down))
+    }
+}
+
 const NO_NPU_SLOT: u32 = u32::MAX;
 const HOT_SCORE_AGE_INTERVAL: u64 = 64;
 const MAX_PROMOTES_PER_LAYER: usize = 2;
@@ -4183,12 +4209,13 @@ impl Qwen4Experts {
         if all_complete {
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             if pools.len() == LAYERS
-                && pools.iter().all(|p| {
+                && self.geom.len() == LAYERS
+                && pools.iter().zip(&self.geom).all(|(p, g)| {
                     p.all_warm
                         && p.n == EXPERTS
                         && p.hot_n == 0
-                        && (p.slot == (2 * LUT4_BLOCK_BYTES + 176) * 4096
-                            || p.slot == (2 * 144 + 176) * 4096)
+                        && p.slot == g.slot
+                        && g.metal_formats().is_some()
                 })
                 && pools[0].metal_set.0.is_null()
                 && metal_step_enabled()
@@ -10209,6 +10236,8 @@ struct ExpertView {
     base: *mut u8,
     slot: u32,
     gate: u32,
+    gate_format: u32,
+    down_format: u32,
     offsets: [u32; 256],
     window_preview: u32,
     buffer: *mut c_void,
@@ -10237,26 +10266,22 @@ unsafe extern "C" fn expert_cb(call: *const FgExpertCall, ud: *mut c_void) {
                 || pool.hot_n != 0
                 || pool.map.len() != 256
                 || pool.slot != g.slot
-                || g.down_layout != ExpertLayout::Repack8x8(kernels_sys::QType::Q5K)
-                || g.down_bytes != 4096 * 176
                 || g.slot != g.gate_bytes * 2 + g.down_bytes
+                || pool.map.iter().any(|&v| !(0..256).contains(&v))
             {
                 return;
             }
-            let gate = match g.gate_layout {
-                ExpertLayout::Lut4(0) => 4096 * 140,
-                ExpertLayout::Repack8x8(kernels_sys::QType::Q4K) => 4096 * 144,
-                _ => return,
-            };
-            if g.gate_bytes != gate || pool.map.iter().any(|&v| !(0..256).contains(&v)) {
+            let Some((gate_format, down_format)) = g.metal_formats() else {
                 return;
-            }
+            };
             // SAFETY: the matching graph call supplies one aligned C++
             // ExpertView. Slot and offset products are below 512 MiB.
             c.dst.cast::<ExpertView>().write(ExpertView {
                 base: pool.cpu_base,
                 slot: g.slot as u32,
-                gate: gate as u32,
+                gate: g.gate_bytes as u32,
+                gate_format,
+                down_format,
                 offsets: std::array::from_fn(|i| pool.map[i] as u32 * g.slot as u32),
                 window_preview: u32::from(metal_window_enabled()),
                 buffer: *pool.metal_view.0.get(),
@@ -13047,6 +13072,34 @@ mod tests {
         for (i, (a, b)) in out.iter().zip(&verify).enumerate() {
             assert_eq!(a.to_bits(), b.to_bits(), "element {i}: T=1 {a}, verify {b}");
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn metal_expert_formats_require_matching_sidecar_layouts() {
+        use W::*;
+        for (gate, down, expected) in [
+            (Q2_0, Q2K, (42, 2)),
+            (Q2_0, Q2_0, (42, 42)),
+            (Q2_0, Q4K, (42, 4)),
+            (Q2K, Q3K, (2, 3)),
+            (Q2K, Q2K, (2, 2)),
+            (Q3K, Q3K, (3, 3)),
+            (Q5K, Q2K, (5, 2)),
+            (Iq4Xs, Q5K, (23, 5)),
+        ] {
+            let mut g = gsq_engine(gate, down).geom[0];
+            assert_eq!(g.metal_formats(), Some(expected));
+            g.down_bytes -= 1;
+            assert_eq!(g.metal_formats(), None);
+        }
+        let mut g = gsq_engine(Q3K, Q2K).geom[0];
+        g.gate_layout = ExpertLayout::Raw;
+        assert_eq!(g.metal_formats(), None);
+        // IQ3_S has the same 110-byte GGUF block size as Q3_K.
+        g.gate_w = Iq3S;
+        g.gate_layout = ExpertLayout::for_weight(Iq3S);
+        assert_eq!(g.metal_formats(), None);
     }
 
     #[test]

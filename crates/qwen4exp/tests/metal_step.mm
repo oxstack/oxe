@@ -6,6 +6,8 @@
 #include <cstring>
 #include <initializer_list>
 #include <random>
+#include <vector>
+#include "repack_subset.cpp"
 
 // Compare journal replay against the direct Metal recurrence, including
 // rejected suffixes. Check exact sparse selection with deliberately tied
@@ -161,7 +163,7 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
         // IQ4_NL has 16 low nibbles followed by 16 high nibbles
         // per block. Include non-monotone and repeated row IDs.
         {
-            auto table=buffer(32*72/4),out=buffer(16*128);
+            auto table=buffer(32*72/4),out=buffer(25*16*128);
             auto data=static_cast<unsigned char *>(table.contents);
             constexpr int lut[]={-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113};
             for(unsigned i=0;i<128;++i) {
@@ -169,7 +171,9 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
                 *reinterpret_cast<__fp16 *>(b)=__fp16((int(i)-64)/128.f);
                 for(unsigned j=0;j<16;++j) b[2+j]=(i+j)%16+16*((i-j)%16);
             }
-            unsigned ids[]={31,0,17,31,15,7,2,9,1,2,16,3,8,5,11,29};
+            unsigned pattern[]={31,0,17,31,15,7,2,9,1,2,16,3,8,5,11,29};
+            unsigned ids[25*16];
+            for(unsigned i=0;i<25*16;++i) ids[i]=pattern[i%16];
             auto fn=[lib newFunctionWithName:@"step_embedding"];
             auto pipeline=[dev newComputePipelineStateWithFunction:fn error:nil];
             assert(pipeline);
@@ -179,12 +183,12 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
             [enc setBuffer:table offset:0 atIndex:0];
             [enc setBuffer:out offset:0 atIndex:1];
             [enc setBytes:ids length:sizeof(ids) atIndex:2];
-            [enc dispatchThreadgroups:MTLSizeMake(16,1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+            [enc dispatchThreadgroups:MTLSizeMake(25*16,1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
             [enc endEncoding];
             [cmd commit];
             [cmd waitUntilCompleted];
             assert(cmd.status==MTLCommandBufferStatusCompleted);
-            for(unsigned i=0;i<16*128;++i) {
+            for(unsigned i=0;i<25*16*128;++i) {
                 int block=ids[i/128]*4+i%128/32;
                 int code=(block+(i%32<16 ? 1 : -1)*int(i%16))&15;
                 float expected=(block-64)/128.f*lut[code];
@@ -434,6 +438,148 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
             assert(!memcmp(mixed.contents,reference.contents,rows*2048*4));
             assert(!memcmp(inject.contents,injRef.contents,rows*4*4));
             assert(!memcmp(product.contents,fused.contents,rows*512*4));
+        }
+        // Generate ordinary GGUF blocks, using the CPU packer only for
+        // the device input. Compare against independent raw row dots.
+        for(unsigned format:{2,3,42,4,5}) for(unsigned mode:{0,1,2}) {
+            bool down=mode==1, dense=mode==2;
+            if((dense && format!=5) || (down && format==5) || (!mode && format==4)) continue;
+            unsigned width=down ? 512 : 2048, stride=dense ? 16 : down ? 2048 : 512;
+            unsigned block=format==2 ? 84 : format==3 ? 110 : format==42 ? 72 : format==4 ? 144 : 176;
+            unsigned bytes=block*4096;
+            auto weights=buffer(3*bytes/4),input=buffer(200*width),result=buffer(200*stride);
+            auto x=static_cast<float *>(input.contents);
+            for(unsigned i=0;i<200*width;++i) x[i]=(int(rng()%257)-128)/1024.f;
+            std::vector<float> ref(2*16*width);
+            for(unsigned matrix=0;matrix<(mode ? 1 : 2);++matrix) {
+                auto w=static_cast<unsigned char *>(weights.contents)+(down ? 2 : matrix)*bytes;
+                for(unsigned row=0;row<16;row+=8) for(unsigned k=0;k<width;k+=256) {
+                    alignas(16) unsigned char raw[8*176];
+                    for(auto &v:raw) v=rng();
+                    for(unsigned r=0;r<8;++r) {
+                        auto b=raw+r*block;
+                        auto dst=ref.data()+((matrix*16+row+r)*width+k);
+                        auto scale=[&](unsigned off,float d) {
+                            __fp16 h=d;
+                            memcpy(b+off,&h,2);
+                        };
+                        if(format==42) {
+                            for(unsigned i=0;i<4;++i) scale(i*18,(i+1)/128.f);
+                            for(unsigned j=0;j<256;++j)
+                                dst[j]=((int(b[j/64*18+2+j%64/4]>>(2*(j%4)))&3)-1)*(j/64+1.f)/128.f;
+                        } else if(format==2) {
+                            scale(80,1.f/1024); scale(82,1.f/2048);
+                            for(unsigned j=0;j<256;++j) {
+                                int code=(b[16+j/128*32+j%32]>>(2*(j/32%4)))&3;
+                                dst[j]=code*(b[j/16]&15)/1024.f-(b[j/16]>>4)/2048.f;
+                            }
+                        } else if(format==3) {
+                            scale(108,(int(r)-4)/4096.f);
+                            dequantize_row_q3_K((block_q3_K *)b,dst,256);
+                        } else {
+                            scale(0,1.f/8192); scale(2,1.f/4096);
+                            if(format==4) dequantize_row_q4_K((block_q4_K *)b,dst,256);
+                            else dequantize_row_q5_K((block_q5_K *)b,dst,256);
+                        }
+                    }
+                    auto packed=w+(row*width/256+k/256*8)*block;
+                    if(format==3) *(block_q3_Kx8 *)packed=make_block_q3_Kx8((block_q3_K *)raw,8);
+                    else if(format==4) *(block_q4_Kx8 *)packed=make_block_q4_Kx8((block_q4_K *)raw,8);
+                    else if(format==5) *(block_q5_Kx8 *)packed=make_block_q5_Kx8((block_q5_K *)raw,8);
+                    else for(unsigned r=0;r<8;++r)
+                        memcpy(w+((row+r)*width+k)/256*block,raw+r*block,block);
+                }
+            }
+            // Exercise the separate 64-row prefill panels and their
+            // matrix offsets on the same raw fixture, including a tail.
+            if(!dense) {
+                auto second=buffer(64*stride);
+                auto tile=static_cast<unsigned *>(tiles.contents);
+                tile[0]=0;
+                NSString *name=[NSString stringWithFormat:down ? @"qwen_down%u" : @"qwen_pair%u",format];
+                auto pipe=[dev newComputePipelineStateWithFunction:[lib newFunctionWithName:name] error:nil];
+                assert(pipe);
+                float panelError=0;
+                for(unsigned rows:{1,17,33,49,64}) {
+                    for(unsigned i=0;i<64;++i) tile[i+1]=i<rows ? (63-i)*8 : UINT_MAX;
+                    auto cmd=[queue commandBuffer];
+                    auto enc=[cmd computeCommandEncoder];
+                    [enc setComputePipelineState:pipe];
+                    unsigned index=0;
+                    for(auto b:{weights,input,result}) [enc setBuffer:b offset:0 atIndex:index++];
+                    if(!down) [enc setBuffer:second offset:0 atIndex:index++];
+                    [enc setBuffer:tiles offset:0 atIndex:index++];
+                    unsigned arg=down ? bytes : 64;
+                    [enc setBytes:&arg length:4 atIndex:index];
+                    [enc dispatchThreadgroups:MTLSizeMake(down ? 1 : 9,1,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+                    [enc endEncoding];
+                    [cmd commit]; [cmd waitUntilCompleted];
+                    assert(cmd.status==MTLCommandBufferStatusCompleted);
+                    for(unsigned m=0;m<(down ? 1 : 2);++m) {
+                        auto out=static_cast<float *>((m ? second : result).contents);
+                        for(unsigned i=0;i<rows;++i) for(unsigned r=0;r<16;++r) {
+                            double target=0;
+                            for(unsigned j=0;j<width;++j)
+                                target+=double(x[(down ? i : 63-i)*width+j])*ref[(m*16+r)*width+j];
+                            float actual=out[i*stride+r];
+                            assert(std::isfinite(actual));
+                            panelError=std::max(panelError,float(std::abs(target-actual)));
+                        }
+                    }
+                }
+                printf("format %u %s panel max absolute error %.9g\n",format,down ? "down" : "gate/up",panelError);
+                assert(panelError<2.e-6f);
+            }
+            float error=0;
+            for(unsigned rows=1;rows<=25;++rows) {
+                unsigned tile=std::min(rows,4u);
+                NSString *name=dense ? [NSString stringWithFormat:@"step_mm5_%u",tile] :
+                    down ? [NSString stringWithFormat:@"step_down%u",format] :
+                    format==5 ? @"step_gate5" : [NSString stringWithFormat:@"step_expert%u",format];
+                auto pipe=[dev newComputePipelineStateWithFunction:[lib newFunctionWithName:name] error:nil];
+                assert(pipe);
+                for(unsigned routes=1;routes<=(dense ? 1 : std::min(rows,8u));++routes) {
+                    unsigned count=0;
+                    for(unsigned i=0;i<rows;) {
+                        auto t=static_cast<unsigned *>(tiles.contents)+27*count++;
+                        t[0]=0; t[1]=std::min(routes,rows-i);
+                        for(unsigned j=0;j<t[1];++j,++i) t[2+j]=i*8+i%8;
+                    }
+                    memset(result.contents,0xff,result.length);
+                    auto cmd=[queue commandBuffer];
+                    auto enc=[cmd computeCommandEncoder];
+                    [enc setComputePipelineState:pipe];
+                    unsigned index=0;
+                    for(auto b:{weights,input,result}) [enc setBuffer:b offset:0 atIndex:index++];
+                    if(dense) {
+                        unsigned dims[]={width,stride,rows,0};
+                        [enc setBytes:dims length:16 atIndex:3];
+                        [enc dispatchThreadgroups:MTLSizeMake((rows+tile-1)/tile,2,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+                    } else {
+                        [enc setBuffer:tiles offset:0 atIndex:3];
+                        [enc setBytes:&bytes length:4 atIndex:4];
+                        [enc dispatchThreadgroups:MTLSizeMake(2,count,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+                    }
+                    [enc endEncoding];
+                    [cmd commit]; [cmd waitUntilCompleted];
+                    assert(cmd.status==MTLCommandBufferStatusCompleted);
+                    for(unsigned i=0;i<rows;++i) for(unsigned r=0;r<16;++r) {
+                        unsigned route=i*8+i%8;
+                        auto dot=[&](unsigned m) {
+                            double sum=0;
+                            for(unsigned j=0;j<width;++j)
+                                sum+=double(x[(down ? route : i)*width+j])*ref[(m*16+r)*width+j];
+                            return sum;
+                        };
+                        double g=dot(0), target=mode ? g : g/(1+exp(-g))*dot(1);
+                        float actual=static_cast<float *>(result.contents)[(dense ? i : route)*stride+r];
+                        assert(std::isfinite(actual));
+                        error=std::max(error,float(std::abs(target-actual)));
+                    }
+                }
+            }
+            printf("format %u %s max absolute error %.9g\n",format,dense ? "head" : down ? "down" : "gate/up",error);
+            assert(error<2.e-6f);
         }
         // Compare contiguous tiles to 25 singleton experts sharing one
         // matrix. Sparse route IDs exercise both activation strides.

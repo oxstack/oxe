@@ -63,6 +63,7 @@ template [[host_name("step_q8_wide")]] kernel void step_mm<4,8,0,true>(
     device const uchar *,device const float4 *,device float *,constant uint3 &,uint2,uint);
 WIDTHS(17)
 WIDTHS(6)
+MM(1,5) MM(2,5) MM(3,5) MM(4,5)
 template [[host_name("step_q6_wide")]] kernel void step_mm<4,6,0,true>(
     device const uchar *,device const float4 *,device float *,constant uint3 &,uint2,uint);
 // The common split tree has six nodes. Two output channels keep all
@@ -338,17 +339,17 @@ inline void step_pair(device const uchar *w,uint n,uint k,uint width,thread half
 
 // Specialize common route counts so the K loop has no per-token
 // condition. A partial final tile repeats the last valid input only.
-template<uint Q,uint W>
+template<uint Q,uint W,bool down>
 inline void step_routes(device const uchar *w,device const float4 *x,device float *out,
                         device const uint *ids,uint n,uint bytes,uint row,uint lane) {
-    constexpr bool down=Q==5;
     constexpr uint width=down ? 512 : 2048;
     // R4 stores channel pairs (0,2) and (1,3) in the same bytes.
     constexpr uint delta=Q==23 ? 2 : 1;
     if(Q==23) row=row/4*4+row%4/2;
     // At eight routes the gate/up kernel already holds 32 accumulators.
     // Decode four values at a time there to limit register pressure.
-    constexpr bool paired=down || W<=4;
+    constexpr bool low=Q==2 || Q==3 || Q==42;
+    constexpr bool paired=!low && (down || W<=4);
     uint routes[W];
     float2 g[W]={},u[W]={};
     for(uint t=0;t<W;++t) routes[t]=ids[min(t,n-1)];
@@ -366,15 +367,20 @@ inline void step_routes(device const uchar *w,device const float4 *x,device floa
         }
         #pragma unroll
         for(uint h=0;h<2;++h) {
-            half4 a[2],b[2];
+            float4 a[2],b[2];
             for(uint r=0;r<2;++r) {
-                if(!paired) {
-                    a[r]=half4(unpack4(w,Q,row+r*delta,(j+h)*4,width));
-                    b[r]=half4(unpack4(w+bytes,Q,row+r*delta,(j+h)*4,width));
+                if(low) {
+                    a[r]=low_bit_weights(w,Q,row+r,(j+h)*4,width);
+                    if(!down) b[r]=low_bit_weights(w+bytes,Q,row+r,(j+h)*4,width);
                     continue;
                 }
-                a[r]=va[r][h];
-                if(!down) b[r]=vb[r][h];
+                if(!paired) {
+                    a[r]=float4(unpack4(w,Q,row+r*delta,(j+h)*4,width));
+                    b[r]=float4(unpack4(w+bytes,Q,row+r*delta,(j+h)*4,width));
+                    continue;
+                }
+                a[r]=float4(va[r][h]);
+                if(!down) b[r]=float4(vb[r][h]);
             }
             #pragma unroll
             for(uint t=0;t<W;++t) {
@@ -399,13 +405,12 @@ inline void step_routes(device const uchar *w,device const float4 *x,device floa
     }
 }
 
-template<uint Q,uint Tile=8>
+template<uint Q,uint Tile=8,bool down=(Q==5)>
 kernel void step_expert(device const uchar *arena, device const float4 *x,device float *out,
                         device const StepTile *tiles,constant uint &bytes,
                         uint2 p [[thread_position_in_grid]],uint lane [[thread_index_in_simdgroup]]) {
     // One SIMD group per channel pair, independent of dispatch width.
     p.x/=32;
-    constexpr bool down=Q==5;
     auto tile=tiles+p.y;
     uint count=tile->count;
     if(!count) return;
@@ -413,17 +418,27 @@ kernel void step_expert(device const uchar *arena, device const float4 *x,device
     for(uint first=0;first<count;first+=Tile) {
         uint n=min(Tile,count-first);
         auto ids=tile->route+first;
-        if(n==1) step_routes<Q,1>(w,x,out,ids,n,bytes,2*p.x,lane);
-        else if(n==2) step_routes<Q,2>(w,x,out,ids,n,bytes,2*p.x,lane);
-        else if(Tile==4 || n<=4) step_routes<Q,4>(w,x,out,ids,n,bytes,2*p.x,lane);
-        else step_routes<Q,8>(w,x,out,ids,n,bytes,2*p.x,lane);
+        if(n==1) step_routes<Q,1,down>(w,x,out,ids,n,bytes,2*p.x,lane);
+        else if(n==2) step_routes<Q,2,down>(w,x,out,ids,n,bytes,2*p.x,lane);
+        else if(Tile==4 || n<=4) step_routes<Q,4,down>(w,x,out,ids,n,bytes,2*p.x,lane);
+        else step_routes<Q,8,down>(w,x,out,ids,n,bytes,2*p.x,lane);
     }
 }
 #define EXPERT(Q) template [[host_name("step_expert" #Q)]] kernel void step_expert<Q>(device const uchar *,device const float4 *,device float *,device const StepTile *,constant uint &,uint2,uint);
+EXPERT(2)
+EXPERT(3)
+EXPERT(42)
 EXPERT(4)
 EXPERT(23)
 EXPERT(5)
 #undef EXPERT
+#define PROJECT(Q,D,NAME) template [[host_name(NAME)]] kernel void step_expert<Q,8,D>(device const uchar *,device const float4 *,device float *,device const StepTile *,constant uint &,uint2,uint);
+PROJECT(5,false,"step_gate5")
+PROJECT(2,true,"step_down2")
+PROJECT(3,true,"step_down3")
+PROJECT(4,true,"step_down4")
+PROJECT(42,true,"step_down42")
+#undef PROJECT
 // An expert appears at most once per token. Keep the eight-route
 // accumulator path out of the common one-to-four-row down projection.
 template [[host_name("step_down_small")]] kernel void step_expert<5,4>(
@@ -434,12 +449,15 @@ kernel void step_history(device const float *prev,device float *next,constant ui
                          uint i [[thread_position_in_grid]]) {
     next[i]=prev[accepted*8192+i];
 }
-kernel void step_ple(device const float *x,device const half4 *w,device const float *gated,
+template<bool BF>
+kernel void step_ple_apply(device const float *x,device const ushort4 *w,device const float *gated,
                      device float *res,device const StepPath *paths,uint i [[thread_position_in_grid]]) {
     float s=0;
-    for(uint j=0;j<4;++j) s+=x[paths[i/8192].tap(9,9-j*3)*8192+i%8192]*float(w[i%8192][j]);
+    for(uint j=0;j<4;++j) s+=x[paths[i/8192].tap(9,9-j*3)*8192+i%8192]*ple_coefficient<BF>(w[i%8192][j]);
     res[i]+=gated[i]+s*logistic(s);
 }
+template [[host_name("step_ple")]] kernel void step_ple_apply<false>(device const float *,device const ushort4 *,device const float *,device float *,device const StepPath *,uint);
+template [[host_name("step_ple_bf16")]] kernel void step_ple_apply<true>(device const float *,device const ushort4 *,device const float *,device float *,device const StepPath *,uint);
 kernel void step_tail(device const half *prev,device half *tail,device const float *raw,
                       constant uint2 &span,uint i [[thread_position_in_grid]]) {
     uint t=i/128;
