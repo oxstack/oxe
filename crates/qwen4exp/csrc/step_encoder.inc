@@ -301,8 +301,9 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             auto hc="step_hc_"+std::to_string(cols);
             start(hc.c_str(),{weight(down),weight(inject ? inject : down),norm,low,inj});
             bytes(5,&rows,4); send(inject ? 260 : 256,(rows+cols-1)/cols);
-            dense(raise,low,wide);
-            start("hc_mix",{norm,wide,mixed}); flat(rows*2048);
+            auto upMix="step_raise_"+std::to_string(cols);
+            start(upMix.c_str(),{weight(raise),low,norm,mixed});
+            bytes(4,&rows,4); send(512,(rows+cols-1)/cols,128);
         };
         start("hc_init",{mixed,res}); flat(rows*2048);
         unsigned span[]={s.live ? s.accepted : 0,rows};
