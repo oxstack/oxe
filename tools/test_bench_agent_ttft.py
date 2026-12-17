@@ -51,6 +51,26 @@ class Handler(BaseHTTPRequestHandler):
         if self.fault == "error":
             emit({"error": "bad prompt"})
             return
+        if self.fault == "unicode":
+            # Simulate llama.cpp v1.2.0 omitting intermediate byte-fallback token IDs
+            # for a 3-token multi-byte UTF-8 character while emitting 1 frame and final stop.
+            emit({"content": "—", "tokens": [999]})
+            timings = {
+                "cache_n": 0,
+                "prompt_per_second": 55,
+                "predicted_per_second": 11,
+                "predicted_n": 3,
+            }
+            emit(
+                {
+                    "stop": True,
+                    "content": "",
+                    "tokens": [],
+                    "tokens_evaluated": len(body["prompt"]),
+                    "timings": timings,
+                }
+            )
+            return
         oxe = body.get("exactness", False)
         emit({"content": ""})
         if self.fault != "empty":
@@ -183,3 +203,15 @@ server.serve_forever()
         self.assertEqual(append[:3], edit[:3])
         self.assertIn("return x -", edit[3]["content"])
         self.assertEqual(restart[: len(edit)], edit)
+
+    def test_llama_multibyte_unicode_stream(self):
+        with patch.object(Handler, "fault", "unicode"):
+            llama_row = bench.measure(
+                self.url, [1], 8, False, require_complete_ids=False
+            )
+            with self.assertRaises(ValueError):
+                bench.measure(self.url, [1], 8, False, require_complete_ids=True)
+        self.assertFalse(llama_row["token_ids_complete"])
+        self.assertEqual(llama_row["token_ids"], [999])
+        self.assertEqual(llama_row["timings"]["predicted_n"], 3)
+        self.assertEqual(llama_row["output_sha256"], bench.digest("—".encode()))

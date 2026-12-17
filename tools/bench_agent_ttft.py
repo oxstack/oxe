@@ -90,7 +90,7 @@ def prompts(url, size):
     return result
 
 
-def measure(url, tokens, limit, exactness):
+def measure(url, tokens, limit, exactness, require_complete_ids=True):
     payload = {
         "prompt": tokens,
         "n_predict": limit,
@@ -130,16 +130,20 @@ def measure(url, tokens, limit, exactness):
     t = final["timings"]
     if final["tokens_evaluated"] != len(tokens) or t.get("mode", "strict") != "strict":
         raise ValueError("unexpected prompt length or mode")
+    predicted_n = t.get("predicted_n")
     if (
-        not ids
-        or len(ids) > limit
-        or len(ids) != t["predicted_n"]
-        or any(type(i) != int or i < 0 for i in ids)
+        type(predicted_n) is not int
+        or not 1 <= predicted_n <= limit
+        or len(ids) > predicted_n
+        or any(type(i) is not int or i < 0 for i in ids)
     ):
+        raise ValueError("invalid generated token IDs or predicted_n")
+    ids_complete = len(ids) == predicted_n
+    if require_complete_ids and not ids_complete:
         raise ValueError("incomplete generated token IDs")
     if exactness and (
         not re.fullmatch("[0-9a-f]{64}", t.get("exactness_sha256", ""))
-        or t.get("exactness_tokens") != len(ids)
+        or t.get("exactness_tokens") != predicted_n
     ):
         raise ValueError("invalid exactness receipt")
     for key in ("prompt_per_second", "predicted_per_second"):
@@ -152,6 +156,7 @@ def measure(url, tokens, limit, exactness):
         "prompt_sha256": digest(json.dumps(tokens).encode()),
         "output_sha256": digest("".join(parts).encode()),
         "token_ids": ids,
+        "token_ids_complete": ids_complete,
         "timings": t,
     }
 
@@ -245,6 +250,7 @@ def run(args):
                                 inputs[i],
                                 args.tokens,
                                 engine == "oxe" and args.exactness,
+                                require_complete_ids=(engine == "oxe"),
                             )
                             if i == 0 and row["timings"]["cache_n"]:
                                 raise ValueError("cold turn reused KV")
@@ -263,13 +269,18 @@ def run(args):
                             if engine == "oxe":
                                 reference.append(row)
                             else:
-                                for key, field in (
-                                    ("id_match", "token_ids"),
-                                    ("text_match", "output_sha256"),
+                                if (
+                                    row["token_ids_complete"]
+                                    and reference[i]["token_ids_complete"]
                                 ):
-                                    row[key] = reference[i][key] = (
-                                        row[field] == reference[i][field]
+                                    row["id_match"] = reference[i]["id_match"] = (
+                                        row["token_ids"] == reference[i]["token_ids"]
                                     )
+                                else:
+                                    row["id_match"] = reference[i]["id_match"] = None
+                                row["text_match"] = reference[i]["text_match"] = (
+                                    row["output_sha256"] == reference[i]["output_sha256"]
+                                )
                             rows.append(row)
                     if platform.system() == "Darwin":
                         for row in rows[-len(turns) :]:
@@ -316,14 +327,14 @@ def report(args):
             r["engine"],
             r["prompt_tokens"],
             t["cache_n"],
-            len(r["token_ids"]),
+            t["predicted_n"],
             r["ttft_ms"],
             round(r["slot_restore_ms"] + r["ttft_ms"], 3),
             r["wall_ms"],
             round(t["prompt_per_second"], 2),
             round(t["predicted_per_second"], 2),
             round(r["peak_rss_mib"], 1),
-            r["id_match"],
+            "n/a" if r["id_match"] is None else r["id_match"],
             r["text_match"],
         ]
         lines.append(" | ".join(map(str, cells)))
