@@ -696,6 +696,145 @@ fn flash_probe_requires_explicit_negative_report() {
     assert!(!flash_missing(b"usage: --engine flash"));
 }
 
+fn image_config(model_path: PathBuf) -> ModelConfig {
+    ModelConfig {
+        max_concurrent: 1,
+        model: model_path,
+        arguments: vec!["--engine".into(), "image".into()],
+        context_window: 1,
+        max_output: 1,
+        allocation_budget: Budget {
+            margin_bytes: 256 << 20,
+            ..Default::default()
+        },
+        fast_alias: None,
+        fast_mode: true,
+        turbo_alias: None,
+        turbo_mode: true,
+        long_ctx_1m: false,
+    }
+}
+pub fn image_setup(args: &[String]) -> Result<(), String> {
+    let usage = concat!(
+        "usage: oxe image inspect PATH_OR_REPO [--json] | ",
+        "oxe image add PATH_OR_REPO [--alias NAME] [--dry-run]"
+    );
+    let [command, input, flags @ ..] = args else {
+        return Err(usage.into());
+    };
+    let inspect = command == "inspect";
+    let mut json = false;
+    let mut dry = false;
+    let mut alias = None;
+    let mut flags = flags.iter();
+    while let Some(arg) = flags.next() {
+        match arg.as_str() {
+            "--json" if inspect => json = true,
+            "--dry-run" if !inspect => dry = true,
+            "--alias" if !inspect && alias.is_none() => {
+                alias = Some(flags.next().ok_or(usage)?.as_str())
+            }
+            _ => return Err(usage.into()),
+        }
+    }
+    let mut report = image_resolver::resolve(input)?;
+    if let Some(m) = &report.manifest {
+        let checked = if let Some(path) = &report.manifest_path {
+            image_flow::images::Manifest::open(path)
+        } else {
+            serde_json::from_value(m.clone()).map_err(|e| e.to_string())
+        };
+        if let Err(e) = checked.and_then(|m| m.required()) {
+            report.needs_setup(e)
+        }
+    }
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
+    println!(
+        "{} · {} · {:?}\nTransformer {:.2} GiB · recommended RAM ~{} GiB\nText encoder {} · VAE {}",
+        report.family,
+        report.variant.as_deref().unwrap_or("variant ambiguous"),
+        report.readiness,
+        report.weight_bytes as f64 / 1073741824.,
+        report.recommended_ram_gib,
+        report.text_encoder,
+        report.vae
+    );
+    if inspect || report.manifest.is_none() {
+        println!("{}", report.next_step);
+    }
+    if inspect {
+        return Ok(());
+    }
+    let Some(manifest) = report.manifest else {
+        if dry {
+            println!("Dry run · registration unavailable");
+            return Ok(());
+        }
+        return Err(report.next_step);
+    };
+    let id = alias.unwrap_or(if report.family == "Flux2Klein" {
+        "flux2-klein"
+    } else {
+        "ideogram-46"
+    });
+    if matches!(id, "" | "." | "..")
+        || id.len() > 128
+        || !id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+    {
+        return Err("Use a short alias with letters, numbers, dots, underscores or hyphens".into());
+    }
+    let path = default_config_path();
+    let dir = path
+        .parent()
+        .ok_or("missing config directory")?
+        .join("images")
+        .join(id);
+    let generated = report.manifest_path.is_none();
+    let model_path = report
+        .manifest_path
+        .unwrap_or_else(|| dir.join("manifest.json"));
+    let insert = |cfg: &mut Config| -> Result<(), String> {
+        if cfg.models.contains_key(id) {
+            return Err(format!("{id} already exists, choose another --alias"));
+        }
+        cfg.models
+            .insert(id.into(), image_config(model_path.clone()));
+        cfg.candidate()?;
+        if generated {
+            if model_path.exists() {
+                return Err("Manifest exists, choose another --alias".into());
+            }
+            if !dry {
+                use std::io::Write;
+                std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+                let mut tmp = tempfile::NamedTempFile::new_in(&dir).map_err(|e| e.to_string())?;
+                tmp.write_all(manifest.to_string().as_bytes())
+                    .map_err(|e| e.to_string())?;
+                tmp.as_file().sync_all().map_err(|e| e.to_string())?;
+                tmp.persist_noclobber(&model_path)
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    };
+    if dry {
+        insert(&mut load_or_empty(&path)?)?;
+        println!("Dry run · would register {id} in {}", path.display());
+    } else {
+        update_catalogue(&path, insert)?;
+        println!("Registered {id} in {}. Restart oxe serve.", path.display());
+    }
+    Ok(())
+}
+
 fn add(args: &[String]) -> ! {
     let mut model_path = None;
     let mut id = None;
@@ -769,22 +908,7 @@ fn add(args: &[String]) -> ! {
             usage("image models use manifest options");
         }
         image_flow::images::Manifest::open(&model_path).unwrap_or_else(|e| fail(&e));
-        let model = ModelConfig {
-            max_concurrent: 1,
-            model: model_path,
-            arguments: vec!["--engine".into(), "image".into()],
-            context_window: 1,
-            max_output: 1,
-            allocation_budget: Budget {
-                margin_bytes: 256 << 20,
-                ..Default::default()
-            },
-            fast_alias: None,
-            fast_mode: true,
-            turbo_alias: None,
-            turbo_mode: true,
-            long_ctx_1m: false,
-        };
+        let model = image_config(model_path);
         save_model(&path, &id, model)
     } else {
         register(

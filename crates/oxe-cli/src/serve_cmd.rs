@@ -75,8 +75,11 @@ Use one key per line.
 SIGTERM and SIGINT stop the listener, stop the engine child (TERM, grace, KILL, wait) and exit 0.";
 
 pub fn image(args: &[String]) -> Result<(), String> {
+    if matches!(args.first().map(String::as_str), Some("inspect" | "add")) {
+        return models_cmd::image_setup(args);
+    }
     let usage =
-        "usage: oxe image [--api-key-file PATH] [--listen HOST:PORT] MODEL PROMPT OUTPUT.png [WIDTHxHEIGHT|2k|4k]";
+        "usage: oxe image inspect PATH_OR_REPO [--json]\n       oxe image add PATH_OR_REPO [--alias NAME] [--dry-run]\n       oxe image [--api-key-file PATH] [--listen HOST:PORT] MODEL PROMPT OUTPUT.png [WIDTHxHEIGHT|2k|4k]";
     let mut api_key_file: Option<String> = None;
     let mut listen = "127.0.0.1:8090".to_string();
     let mut pos: Vec<&str> = Vec::new();

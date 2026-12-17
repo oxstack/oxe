@@ -4,6 +4,28 @@ One loopback listener routes chat and images by model ID. A Qwen4 conversation c
 
 Choose `4k` for a square **4096×4096** image or `3840x2160` for UHD. For a first run, try 512×512. Attention still has quadratic compute cost, and a large request can take hours. The [Snapdragon X Plus lab note](lab-notes/V070-IMAGE-HYPERDRIVE-4K.md) reports measured synthetic blocks and separate projections. Full checkpoint generation, quality and peak memory at 4K remain unverified. Use matching client and server builds.
 
+## Inspect and add an image model
+
+In **Arcade → Models → Add / Inspect Image Model**, paste a local path or Hugging Face repository and choose **Inspect Image**. Arcade runs the matching `oxe` CLI in the background. **Register** appears for local checkpoints that pass the header and manifest checks. Restart the local server to pick up changes.
+
+```sh
+oxe image inspect Tongyi-MAI/Z-Image-Turbo --json
+oxe image inspect /srv/oxe/klein/dit.gguf
+oxe image add /srv/oxe/klein/dit.gguf --alias art --dry-run
+oxe image add /srv/oxe/klein/dit.gguf --alias art
+oxe image add "$HOME/.local/share/oxe/ideogram46/manifest.json"
+```
+
+For Klein, put `qwen3.gguf` and `vae.safetensors` beside the native Q8_0 transformer, or supply an existing manifest with absolute paths. For Ideogram, prepare the manifest below first. Registration uses the same locked `models.toml` as `oxe models add`. A new Klein manifest goes under `images/<alias>/` next to the catalogue. Existing aliases are protected. A dry run prints the plan or explains what is missing without writing files.
+
+Inspection accepts a GGUF, safetensors file, shard index, Diffusers directory, prepared manifest, public Hugging Face repository or HTTPS file URL. For multiple quantizations, point at one file. For sharded weights use the index or pipeline root. Remote inspection reads at most 8 MiB across repository metadata, JSON and header ranges. A GGUF prefix can include limited read-ahead. Servers must honor byte ranges for weights. Gated repositories may require a local copy.
+
+- **RunnableNow** means a supported runner, verified transformer inventory and matching local companion headers. Inspection does not execute weights or verify their contents.
+- **NeedsSetup** means a supported family needs local files, compatible storage, or preparation.
+- **RecognizedPending** means no runner is available. Shared tensor layouts can leave the exact variant unresolved.
+
+The weight figure counts encoded transformer tensors. The RAM suggestion rounds that figure up to GiB and adds 8 GiB for the other stages and working space. It is a planning estimate. Streaming, image size, backend and encoder choice affect actual peak memory.
+
 ## Prepare the local model
 
 Obtain the base [Ideogram-4.6-dev snapshot](https://huggingface.co/ideogram-ai/Ideogram-4.6-dev) under its applicable terms. Keep `transformer/`, `text_encoder/`, `tokenizer/` and `vae/` together. Only use trusted local files. The preparation script executes the specified upstream Python checkout. It does not fetch weights or request access.
