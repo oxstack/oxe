@@ -647,7 +647,7 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
                 assert(cmd.status==MTLCommandBufferStatusCompleted);
             };
             project(1,one);
-            for(unsigned width:{2,3,4,5,7,8,9,25}) {
+            for(unsigned width=2;width<=25;++width) {
                 project(width,many);
                 assert(!memcmp(one.contents,many.contents,one.length));
                 for(unsigned i=0;i<25;++i)
