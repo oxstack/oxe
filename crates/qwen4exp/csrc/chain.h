@@ -46,6 +46,7 @@ struct StepIn {
     const int32_t *parents;
     MetalPle *table;
     const int32_t *pleRows;
+    bool forceOwnedKv;
 };
 struct StepOut {
     const float *logits, *hidden, *watched;
