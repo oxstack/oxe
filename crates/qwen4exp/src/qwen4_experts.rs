@@ -2423,7 +2423,6 @@ struct Shared {
     b_bypass: bool,
     b_w0_all_ready: bool,
     b_next_idx: AtomicUsize,
-    b_next_dn: AtomicUsize,
     b_claimed: Vec<AtomicU8>, // [EXPERTS] ready-first claim bitmap for prefill waves
     b_io_reqs: Vec<Req>,      // reusable batch buffer for single-lock IoQueue::push_batch
     // Overlap handshake when FG_EXP_FETCH runs ahead of shexp + FG_EXP_BATCH (shexp_first)
@@ -3687,7 +3686,6 @@ impl Qwen4Experts {
                 b_bypass: false,
                 b_w0_all_ready: false,
                 b_next_idx: AtomicUsize::new(0),
-                b_next_dn: AtomicUsize::new(0),
                 b_claimed: (0..EXPERTS).map(|_| AtomicU8::new(0)).collect(),
                 b_io_reqs: Vec::with_capacity(EXPERTS),
                 fetched_layer: usize::MAX,
@@ -8226,7 +8224,6 @@ impl Qwen4Experts {
                         // let a ready worker recompute those slots on the CPU.
                         sh.b_next_idx
                             .store(if sh.b_work.is_empty() { npu_moe_e } else { 0 }, Relaxed);
-                        sh.b_next_dn.store(0, Relaxed);
                         if !w0_all_ready {
                             let w0_len = sh.b_wave_entries[0].len();
                             for (idx, f) in sh.b_claimed[..w0_len].iter().enumerate() {
@@ -8454,7 +8451,7 @@ impl Qwen4Experts {
                 // Fused L1-resident chunked path for small verify batches (nt in 2..=16, single wave):
                 // splits each unique expert into 2 Q8_K-block-aligned halves (256 rows each), computing
                 // gate + up -> SwiGLU -> Q8_K quantize completely in L1 stack buffers without writing
-                // intermediate f32 gate/up matrices to DRAM, cutting 4 barriers/layer down to 2.
+                // intermediate f32 gate/up matrices to DRAM or a mid-expert barrier.
                 if !is_tail_only && nt <= MAX_DECODE_TOKENS && n_waves == 1 && nd > 0 {
                     let entries = &(&(*self.sh.get()).b_wave_entries)[0];
                     let t1_aq = (*self.sh.get()).t1_aq.as_mut_ptr();
@@ -8465,8 +8462,7 @@ impl Qwen4Experts {
                     const GU_PER_EXP: usize = FF_EXP / GU_CHUNK; // 2
                     let half_bytes = g.down_w.act().unwrap().bytes(GU_CHUNK);
                     debug_assert_eq!(aq_rb, GU_PER_EXP * half_bytes);
-                    let gu_total = nd * GU_PER_EXP;
-                    let mut deferred = [0u16; EXPERTS * GU_PER_EXP];
+                    let mut deferred = [0u16; EXPERTS];
                     let mut n_def = 0usize;
                     let mut g_buf = std::mem::MaybeUninit::<[[f32; GU_CHUNK]; 8]>::uninit();
                     let mut u_buf = std::mem::MaybeUninit::<[[f32; GU_CHUNK]; 8]>::uninit();
@@ -8541,67 +8537,58 @@ impl Qwen4Experts {
                             }
                         }
                     };
+                    // One worker owns both activation halves and every down row for
+                    // this expert. Each (token, rank) still has its own destination.
+                    // The graph combines ranks in its original order after the node.
+                    let run_expert = |e_idx: usize| {
+                        let ent = entries[e_idx];
+                        let pairs = &(&(*self.sh.get()).b_pairs)[e_idx];
+                        for half in 0..GU_PER_EXP {
+                            run_gu_chunk(ent, half, pairs);
+                        }
+                        const DN_CHUNK: usize = 512;
+                        for r0 in (0..N_EMBD).step_by(DN_CHUNK) {
+                            for grp in pairs.chunks(8) {
+                                let np = grp.len();
+                                let mut acts = [std::ptr::null::<u8>(); 8];
+                                let mut outs = [std::ptr::null_mut::<f32>(); 8];
+                                for (i, &(tok, slot)) in grp.iter().enumerate() {
+                                    let p_idx = tok as usize * TOP_K + slot as usize;
+                                    acts[i] = t1_aq.add(p_idx * aq_rb);
+                                    outs[i] = ((c.dst as *mut u8)
+                                        .add(tok as usize * c.dst_nb2 + slot as usize * c.dst_nb1)
+                                        as *mut f32)
+                                        .add(r0);
+                                }
+                                Self::matvec_chunk_lanes(
+                                    g.down_w,
+                                    g.down_layout,
+                                    FF_EXP,
+                                    ent.ptr.add(2 * g.gate_bytes),
+                                    r0,
+                                    DN_CHUNK,
+                                    &acts[..np],
+                                    &outs[..np],
+                                );
+                            }
+                        }
+                    };
                     loop {
-                        let u = (*self.sh.get()).b_next_idx.fetch_add(1, Relaxed);
-                        if u >= gu_total {
+                        let idx = (*self.sh.get()).b_next_idx.fetch_add(1, Relaxed);
+                        if idx >= nd {
                             break;
                         }
-                        let e_idx = u / GU_PER_EXP;
-                        let ent = entries[e_idx];
-                        if ent.ready() {
-                            let pairs = &(&(*self.sh.get()).b_pairs)[e_idx];
-                            run_gu_chunk(ent, u % GU_PER_EXP, pairs);
+                        if entries[idx].ready() {
+                            run_expert(idx);
                         } else {
-                            deferred[n_def] = u as u16;
+                            deferred[n_def] = idx as u16;
                             n_def += 1;
                         }
                     }
-                    for &du in &deferred[..n_def] {
-                        let u = du as usize;
-                        let e_idx = u / GU_PER_EXP;
-                        let ent = entries[e_idx];
-                        self.wait_ready(ent, c);
-                        let pairs = &(&(*self.sh.get()).b_pairs)[e_idx];
-                        run_gu_chunk(ent, u % GU_PER_EXP, pairs);
-                    }
-                    self.barrier.wait(nth);
-
-                    // Step 2: 4 chunks of 512 rows per unique expert for down (dynamic work-stealing)
-                    const DN_CHUNK: usize = 512;
-                    const DN_PER_EXP: usize = N_EMBD / DN_CHUNK; // 4
-                    let dn_total = nd * DN_PER_EXP;
-                    loop {
-                        let u = (*self.sh.get()).b_next_dn.fetch_add(1, Relaxed);
-                        if u >= dn_total {
-                            break;
-                        }
-                        let e_idx = u / DN_PER_EXP;
-                        let r0 = (u % DN_PER_EXP) * DN_CHUNK;
-                        let ent = entries[e_idx];
-                        let pairs = &(&(*self.sh.get()).b_pairs)[e_idx];
-                        for grp in pairs.chunks(8) {
-                            let np = grp.len();
-                            let mut acts = [std::ptr::null::<u8>(); 8];
-                            let mut outs = [std::ptr::null_mut::<f32>(); 8];
-                            for (i, &(tok, slot)) in grp.iter().enumerate() {
-                                let p_idx = tok as usize * TOP_K + slot as usize;
-                                acts[i] = t1_aq.add(p_idx * aq_rb);
-                                outs[i] = ((c.dst as *mut u8)
-                                    .add(tok as usize * c.dst_nb2 + slot as usize * c.dst_nb1)
-                                    as *mut f32)
-                                    .add(r0);
-                            }
-                            Self::matvec_chunk_lanes(
-                                g.down_w,
-                                g.down_layout,
-                                FF_EXP,
-                                ent.ptr.add(2 * g.gate_bytes),
-                                r0,
-                                DN_CHUNK,
-                                &acts[..np],
-                                &outs[..np],
-                            );
-                        }
+                    for &idx in &deferred[..n_def] {
+                        let idx = usize::from(idx);
+                        self.wait_ready(entries[idx], c);
+                        run_expert(idx);
                     }
                     return;
                 }
@@ -10600,7 +10587,6 @@ mod mid_verify_tests {
                 b_bypass: false,
                 b_w0_all_ready: false,
                 b_next_idx: AtomicUsize::new(0),
-                b_next_dn: AtomicUsize::new(0),
                 b_claimed: (0..EXPERTS).map(|_| AtomicU8::new(0)).collect(),
                 b_io_reqs: Vec::new(),
                 fetched_layer: usize::MAX,
@@ -12197,7 +12183,6 @@ mod tests {
                 b_bypass: false,
                 b_w0_all_ready: false,
                 b_next_idx: AtomicUsize::new(0),
-                b_next_dn: AtomicUsize::new(0),
                 b_claimed: Vec::new(),
                 b_io_reqs: Vec::new(),
                 fetched_layer: usize::MAX,
@@ -12615,7 +12600,6 @@ mod tests {
                 b_bypass: false,
                 b_w0_all_ready: false,
                 b_next_idx: AtomicUsize::new(0),
-                b_next_dn: AtomicUsize::new(0),
                 b_claimed: (0..EXPERTS).map(|_| AtomicU8::new(0)).collect(),
                 b_io_reqs: Vec::new(),
                 fetched_layer: usize::MAX,
@@ -13655,7 +13639,6 @@ mod tests {
                 b_bypass: false,
                 b_w0_all_ready: false,
                 b_next_idx: AtomicUsize::new(0),
-                b_next_dn: AtomicUsize::new(0),
                 b_claimed: Vec::new(),
                 b_io_reqs: Vec::new(),
                 fetched_layer: usize::MAX,
@@ -14600,7 +14583,6 @@ mod tests {
                 b_bypass: false,
                 b_w0_all_ready: false,
                 b_next_idx: AtomicUsize::new(0),
-                b_next_dn: AtomicUsize::new(0),
                 b_claimed: (0..EXPERTS).map(|_| AtomicU8::new(0)).collect(),
                 b_io_reqs: Vec::new(),
                 fetched_layer: usize::MAX,
