@@ -54,12 +54,22 @@ Chain &native_chain() {
 
 // Leave the existing 28 GiB admission budget intact and reserve another
 // 4 GiB for long-chain activations, routing, caches and PLE staging.
+namespace {
+constexpr unsigned chain_rows(const char *opt, unsigned long long budget) {
+    const bool enabled=!opt || (opt[0]=='1' && opt[1]=='\0');
+    return enabled && budget>=(32ull<<30) ? 16384u : 6144u;
+}
+static_assert(chain_rows(nullptr,32ull<<30)==16384);
+static_assert(chain_rows(nullptr,(32ull<<30)-1)==6144);
+static_assert(chain_rows("1",(32ull<<30)-1)==6144);
+static_assert(chain_rows("1",32ull<<30)==16384);
+static_assert(chain_rows("0",48ull<<30)==6144);
+static_assert(chain_rows("invalid",48ull<<30)==6144);
+}
+
 extern "C" unsigned fg_metal_chain_limit() {
-    static const unsigned limit=[] {
-        const char *opt=std::getenv("OXE_METAL_QWEN_LONG");
-        return opt && !strcmp(opt,"1") &&
-            native_chain().dev.recommendedMaxWorkingSetSize>=(32ull<<30) ? 16384u : 6144u;
-    }();
+    static const unsigned limit=chain_rows(std::getenv("OXE_METAL_QWEN_LONG"),
+        native_chain().dev.recommendedMaxWorkingSetSize);
     return limit;
 }
 
