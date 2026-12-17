@@ -9993,6 +9993,15 @@ pub fn metal_qwen_enabled() -> bool {
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub fn metal_step_enabled() -> bool {
+    unsafe extern "C" {
+        fn fg_metal_step_enabled() -> bool;
+    }
+    // SAFETY: a process-wide capability query with no borrowed buffers.
+    unsafe { fg_metal_step_enabled() }
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub fn metal_window_enabled() -> bool {
     // All workers must take the same barriers, including after a failed dispatch.
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

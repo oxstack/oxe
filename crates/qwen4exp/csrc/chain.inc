@@ -114,16 +114,20 @@ static ggml_status chain_compute(fg_ctx *c,ggml_cgraph *gf,int rows,ggml_tensor 
     return run(limit,nn);
 }
 
-static bool step_enabled() {
+extern "C" bool fg_metal_step_enabled() {
     static const bool enabled=[] {
+#if defined(__aarch64__) && TARGET_OS_OSX
         auto v=std::getenv("OXE_METAL_QWEN_STEP");
-        return v && !strcmp(v,"1") && fg_metal_qwen_enabled();
+        return (!v || !strcmp(v,"1")) && fg_metal_qwen_enabled() && fg_metal_step_supported();
+#else
+        return false;
+#endif
     }();
     return enabled;
 }
 
 extern "C" bool fg_model_prepare_metal_ple(fg_model *m,uint64_t available) {
-    if(!step_enabled() || m->metal_ple) return false;
+    if(!fg_metal_step_enabled() || m->metal_ple) return false;
     m->metal_ple=fg_prepare_metal_ple(m->per_layer_tok_embd,available);
     return m->metal_ple!=nullptr;
 }
@@ -192,7 +196,10 @@ static int run_step(fg_ctx *c,const int32_t *tokens,unsigned rows,unsigned base,
                m.hc_head_norm,m.hc_head_down,m.hc_head_up,m.output,profile ? (ggml_time_us()-before)*.001 : -1.,
                ext ? ext->tree_parent : nullptr,gpu,pleRows};
     StepOut out{};
-    if(!fg_metal_step(c->step,layers.data(),ple,in,out)) return -3;
+    // Before submission the CPU graph can resume from the last accepted
+    // bank. A failed command may have written KV, so fail closed after commit.
+    bool submitted=false;
+    if(!fg_metal_step(c->step,layers.data(),ple,in,out,submitted)) return submitted ? -3 : 1;
     if(!(c->stepWidths&(1u<<rows))) {
         fprintf(stderr,"Qwen4 Metal step layers=40 rows=%u\n",rows);
         c->stepWidths|=1u<<rows;

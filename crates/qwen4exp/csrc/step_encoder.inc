@@ -18,13 +18,18 @@ bool fg_ple_ready(MetalPle *p,const int32_t *ids,unsigned n) {
     for(unsigned i=0;i<n;++i) if(size_t(ids[i])>=p->rows) return false;
     return true;
 }
-MetalPle *fg_prepare_metal_ple(ggml_tensor *t,uint64_t available) {
+bool fg_metal_step_supported() {
     @autoreleasepool {
         auto &chain=step_chain();
         std::lock_guard guard(chain.lock);
+        if(!chain.dev.hasUnifiedMemory || chain.dev.recommendedMaxWorkingSetSize<(28ull<<30) ||
+           !chain.queue || !chain.lib) return false;
         for(NSString *name in chain.lib.functionNames)
-            chain.pipeline(name.UTF8String);
+            if(!chain.pipeline(name.UTF8String)) return false;
+        return true;
     }
+}
+MetalPle *fg_prepare_metal_ple(ggml_tensor *t,uint64_t available) {
     // Binding the multi-GiB mapping can stall the first GPU submission
     // for seconds. Prefer the bounded host gather during encoding.
     auto view=std::getenv("OXE_METAL_QWEN_PLE");
@@ -277,7 +282,7 @@ void fg_step_finish(MetalStep *s,ggml_tensor *const *bank0) {
 }
 
 bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
-                   const StepIn &in,StepOut &result) {
+                   const StepIn &in,StepOut &result,bool &submitted) {
     @autoreleasepool {
         bool profile=in.gather_ms>=0;
         using Clock=std::chrono::steady_clock;
@@ -463,6 +468,7 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             }
             auto start=profile ? Clock::now() : before;
             [cmd commit];
+            submitted=true;
             if(profile) commit_ms+=elapsed(start);
             return true;
         };

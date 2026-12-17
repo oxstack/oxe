@@ -299,8 +299,10 @@ impl WorkerScratch {
             unique_pages: Vec::with_capacity(16384),
             #[cfg(target_os = "macos")]
             read_rows: Vec::new(),
-            #[cfg(target_os = "macos")]
-            parallel_pages: if std::env::var("OXE_METAL_QWEN_STEP").as_deref() == Ok("1") {
+            #[cfg(all(target_os = "macos", not(target_arch = "aarch64")))]
+            parallel_pages: 512,
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            parallel_pages: if crate::qwen4_experts::metal_step_enabled() {
                 8
             } else {
                 512

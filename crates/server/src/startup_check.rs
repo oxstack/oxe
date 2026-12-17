@@ -484,6 +484,12 @@ fn parse_u64(s: &str) -> Option<u64> {
 /// Validate one value; Ok(effective) or Err(why).
 fn check_one(name: &str, kind: Kind, v: &str) -> Result<serde_json::Value, String> {
     use serde_json::Value as J;
+    // The native step policy defaults on and compares the raw bytes.
+    // Do not report a padded "1" as enabled when the graph would reject it.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if name == "OXE_METAL_QWEN_STEP" && v != v.trim() {
+        return Err(format!("{name}={v:?}: 0 or 1 without whitespace"));
+    }
     let t = v.trim();
     // an empty value is read as unset (the default) by the number and word readers; not by the 0/1 switches
     // (`v != "0"`: empty = ON, which is not the default of OXE_PF_GROUP_UNALIGNED): those must say 0 or 1
@@ -608,5 +614,22 @@ fn m1_baseline_is_sufficient_only_on_macos() {
     assert_eq!(missing, ["i8mm", "bf16"]);
     for required in ["dotprod", "fp16"] {
         assert_eq!(missing_cpu_features(&|f| f != required), [required]);
+    }
+}
+
+#[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn qwen_step_accepts_only_native_boolean_values() {
+    let check = |v: &str| check_env(&[("OXE_METAL_QWEN_STEP".into(), v.into())]);
+    for (v, enabled) in [("0", false), ("1", true)] {
+        let report = check(v);
+        assert!(report.errors.is_empty() && report.warnings.is_empty());
+        assert_eq!(
+            report.effective["OXE_METAL_QWEN_STEP"]["effective"],
+            enabled
+        );
+    }
+    for v in ["", "auto", "2", " 1"] {
+        assert_eq!(check(v).errors.len(), 1);
     }
 }
