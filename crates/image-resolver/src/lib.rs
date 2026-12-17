@@ -179,6 +179,14 @@ pub fn resolve_with(input: &str, reader: &dyn RemoteReader) -> Result<ResolvedIm
     Ok(report)
 }
 
+fn klein_dtype(name: &str, rank: usize, dtype: &Dtype) -> bool {
+    if rank == 2 && (name.starts_with("single_blocks.") || name.starts_with("double_blocks.")) {
+        matches!(dtype, Dtype::Ggml(8))
+    } else {
+        matches!(dtype, Dtype::Ggml(0 | 1 | 30))
+    }
+}
+
 fn prepare_manifest(
     profile: &image_spec::ImageSpec,
     inv: &Inventory,
@@ -190,15 +198,9 @@ fn prepare_manifest(
         if !transformer.is_file()
             || transformer.extension().is_none_or(|s| s != "gguf")
             || profile.tensors.iter().any(|t| {
-                inv.tensors.get(&t.primary.name).is_none_or(|v| {
-                    let block = t.primary.name.starts_with("single_blocks.")
-                        || t.primary.name.starts_with("double_blocks.");
-                    if block && t.primary.shape.len() == 2 {
-                        v.dtype != Dtype::Ggml(8)
-                    } else {
-                        !matches!(v.dtype, Dtype::Ggml(0 | 1 | 8 | 30))
-                    }
-                })
+                inv.tensors
+                    .get(&t.primary.name)
+                    .is_none_or(|v| !klein_dtype(&t.primary.name, t.primary.shape.len(), &v.dtype))
             })
         {
             return Err(
@@ -276,4 +278,27 @@ fn component(m: &Value, key: &str) -> Result<PathBuf, String> {
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .ok_or_else(|| format!("Expected absolute {key} path in manifest"))
+}
+
+#[test]
+fn klein_only_quantizes_block_matrices() {
+    for (name, rank) in [
+        ("img_in.weight", 2),
+        ("time_in.in_layer.weight", 2),
+        ("single_stream_modulation.lin.weight", 2),
+        ("final_layer.linear.weight", 2),
+        ("single_blocks.0.norm.query_norm.scale", 1),
+    ] {
+        assert!(!klein_dtype(name, rank, &Dtype::Ggml(8)), "{name}");
+        for ty in [0, 1, 30] {
+            assert!(klein_dtype(name, rank, &Dtype::Ggml(ty)));
+        }
+    }
+    for name in [
+        "single_blocks.0.linear1.weight",
+        "double_blocks.0.img_attn.qkv.weight",
+    ] {
+        assert!(klein_dtype(name, 2, &Dtype::Ggml(8)));
+        assert!(!klein_dtype(name, 2, &Dtype::Ggml(1)));
+    }
 }

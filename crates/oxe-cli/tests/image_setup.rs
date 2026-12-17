@@ -48,6 +48,7 @@ fn gguf(path: &std::path::Path, arch: &str, tensors: Vec<(String, Vec<u64>)>) {
             ("block_count", 36),
             ("attention.head_count", 32),
             ("attention.head_count_kv", 8),
+            ("attention.key_length", 128),
             ("feed_forward_length", 9728),
         ];
     }
@@ -70,6 +71,11 @@ fn gguf(path: &std::path::Path, arch: &str, tensors: Vec<(String, Vec<u64>)>) {
         let elements = shape.iter().product::<u64>();
         let (ty, size) = if shape.len() == 1 {
             (0u32, elements * 4)
+        } else if arch == "flux"
+            && !name.starts_with("double_blocks.")
+            && !name.starts_with("single_blocks.")
+        {
+            (1, elements * 2) // F16 embeddings, modulation and output
         } else if arch == "qwen3" && name.ends_with("attn_q.weight") {
             (12, elements / 256 * 144) // Q4_K
         } else if arch == "qwen3" && name.ends_with("attn_v.weight") {
@@ -139,7 +145,6 @@ fn klein_dry_run_then_register_once() {
         }
     }
     gguf(&dir.join("qwen3.gguf"), "qwen3", text);
-    let mut vae = fs::File::create(dir.join("vae.safetensors")).unwrap();
     let mut header = serde_json::json!({});
     let mut offset = 0u64;
     let mut pair = |name: &str, shape: &[u64]| {
@@ -152,8 +157,8 @@ fn klein_dry_run_then_register_once() {
     };
     pair("post_quant_conv", &[32, 32, 1, 1]);
     pair("decoder.conv_in", &[32, 32, 3, 3]);
-    pair("decoder.conv_out", &[3, 32, 3, 3]);
-    pair("decoder.norm_out", &[32]);
+    pair("decoder.conv_out", &[3, 64, 3, 3]);
+    pair("decoder.norm_out", &[64]);
     pair("decoder.mid.attn_1.norm", &[32]);
     for key in ["q", "k", "v", "proj_out"] {
         pair(&format!("decoder.mid.attn_1.{key}"), &[32, 32, 1, 1]);
@@ -171,15 +176,32 @@ fn klein_dry_run_then_register_once() {
         }
     }
     for block in blocks {
+        let out = if block == "decoder.up.0.block.2" {
+            64
+        } else {
+            32
+        };
+        let mut input = 32;
         for n in 1..=2 {
-            pair(&format!("{block}.norm{n}"), &[32]);
-            pair(&format!("{block}.conv{n}"), &[32, 32, 3, 3]);
+            pair(&format!("{block}.norm{n}"), &[input]);
+            pair(&format!("{block}.conv{n}"), &[out, input, 3, 3]);
+            input = out;
         }
     }
+    pair("decoder.up.0.block.2.nin_shortcut", &[64, 32, 1, 1]);
+    let write_vae = |header: &str| {
+        let mut vae = fs::File::create(dir.join("vae.safetensors")).unwrap();
+        vae.write_all(&(header.len() as u64).to_le_bytes()).unwrap();
+        vae.write_all(header.as_bytes()).unwrap();
+        vae.set_len(8 + header.len() as u64 + offset).unwrap();
+    };
     let header = header.to_string();
-    vae.write_all(&(header.len() as u64).to_le_bytes()).unwrap();
-    vae.write_all(header.as_bytes()).unwrap();
-    vae.set_len(8 + header.len() as u64 + offset).unwrap();
+    write_vae(&header.replace("nin_shortcut", "unused"));
+    let incomplete = run(false);
+    assert!(!incomplete.status.success());
+    assert!(String::from_utf8_lossy(&incomplete.stdout).contains("NeedsSetup"));
+    assert!(!config.exists());
+    write_vae(&header);
     let dry = run(true);
     assert!(
         String::from_utf8_lossy(&dry.stdout).contains("would register art"),

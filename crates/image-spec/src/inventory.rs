@@ -129,10 +129,22 @@ impl Inventory {
                         "block_count",
                         "attention.head_count",
                         "attention.head_count_kv",
+                        "attention.key_length",
                         "feed_forward_length",
                     ] {
                         let key = format!("qwen3.{field}");
                         if let Some(value) = header.get(&key).and_then(|v| v.as_u64()) {
+                            self.config[key] = Value::from(value);
+                        }
+                    }
+                    for key in [
+                        "qwen3.rope.freq_base",
+                        "qwen3.attention.layer_norm_rms_epsilon",
+                    ] {
+                        if let Some(value) = header.get(key).and_then(|v| v.as_f64()) {
+                            if !value.is_finite() {
+                                return Err(Diagnostic::header(format!("non-finite {key}")));
+                            }
                             self.config[key] = Value::from(value);
                         }
                     }
