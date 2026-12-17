@@ -142,6 +142,7 @@ pub fn resolve_with(input: &str, reader: &dyn RemoteReader) -> Result<ResolvedIm
     if variant.is_none()
         && found.family == Family::ZImage
         && (inv.config["is_turbo"] == true
+            || manifest["architecture"] == "z-image-turbo"
             || input.trim_end_matches('/').ends_with("/Z-Image-Turbo"))
     {
         variant = Some(Variant::ZImageTurbo)
@@ -157,7 +158,14 @@ pub fn resolve_with(input: &str, reader: &dyn RemoteReader) -> Result<ResolvedIm
     report.vae = format!("{:?}", profile.vae.model);
     let verified = validate(&profile, &inv);
     report.inventory_verified = variant.is_some() && verified.is_ok();
-    if found.execution == ExecutionStatus::RecognizedPending {
+    if found.family == Family::Flux1 {
+        report.next_step="Registration requires a local T5 and CLIP prompt encoder runner. Fixed-prompt conditioning cannot register a model.".into();
+        return Ok(report);
+    }
+    let explicit_z = local
+        && variant == Some(Variant::ZImageTurbo)
+        && manifest["architecture"] == "z-image-turbo";
+    if found.execution == ExecutionStatus::RecognizedPending && !explicit_z {
         return Ok(report);
     }
     let setup = verified
@@ -165,6 +173,18 @@ pub fn resolve_with(input: &str, reader: &dyn RemoteReader) -> Result<ResolvedIm
         .and_then(|_| {
             if !local {
                 return Err("Inspect a local checkpoint with its companion files.".into());
+            }
+            if explicit_z {
+                use image_flow::{declarative, images::Manifest};
+                let text = component(&manifest, "text_encoder")?;
+                let vae = component(&manifest, "vae")?;
+                let parsed: Manifest =
+                    serde_json::from_value(manifest.clone()).map_err(|e| e.to_string())?;
+                parsed.required()?;
+                declarative::Runner::open(profile, &transformer)?;
+                declarative::validate_z_encoder(&text)?;
+                declarative::load_decoder(&vae)?;
+                return Ok(manifest);
             }
             prepare_manifest(&profile, &inv, &transformer, manifest)
         });

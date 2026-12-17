@@ -546,7 +546,14 @@ fn corrupt_checkpoint() {
 #[test]
 fn flux_vae_without_post_quant() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("vae.safetensors");
+    let dec = mini_decoder(dir.path());
+    assert_eq!(dec.z_channels(), 16);
+    let rgb = image_flow::declarative::decode(&dec, &[0.; 64], 2, 2, 1).unwrap();
+    assert_eq!((rgb.width, rgb.height), (16, 16));
+    assert_eq!(rgb.data, vec![128; 16 * 16 * 3]);
+}
+fn mini_decoder(dir: &Path) -> image_vae::VaeDecoder {
+    let path = dir.join("vae.safetensors");
     let mut header = serde_json::json!({});
     let mut size = 0;
     let mut layer = |path: &str, shape: &[usize]| {
@@ -581,11 +588,35 @@ fn flux_vae_without_post_quant() {
     file.extend(json.as_bytes());
     file.resize(file.len() + size, 0);
     fs::write(&path, file).unwrap();
-    let dec = image_flow::declarative::load_decoder(&path).unwrap();
-    assert_eq!(dec.z_channels(), 16);
-    let rgb = image_flow::declarative::decode(&dec, &[0.; 64], 2, 2, 1).unwrap();
-    assert_eq!((rgb.width, rgb.height), (16, 16));
-    assert_eq!(rgb.data, vec![128; 16 * 16 * 3]);
+    image_flow::declarative::load_decoder(&path).unwrap()
+}
+
+#[test]
+fn miniature_generation_through_vae() {
+    use std::sync::atomic::AtomicBool;
+    let dir = tempfile::tempdir().unwrap();
+    let dec = mini_decoder(dir.path());
+    for variant in [Variant::ZImageTurbo, Variant::Schnell, Variant::Dev] {
+        let spec = families::miniature(variant);
+        let path = dir.path().join("transformer.safetensors");
+        save(&path, &spec, &fixture(&spec));
+        let runner = Runner::open(spec, &path).unwrap();
+        let sample = image_flow::declarative::Sample {
+            height: 4,
+            width: 4,
+            steps: 2,
+            seed: 37,
+            context: &[0.25; 768],
+            pooled: (variant != Variant::ZImageTurbo).then_some(&[0.5; 128]),
+        };
+        assert!(sample.run(&runner, &AtomicBool::new(true)).is_err());
+        let generate = || sample.run(&runner, &AtomicBool::new(false)).unwrap();
+        let latent = generate();
+        assert_eq!(latent, generate());
+        let rgb = image_flow::declarative::decode(&dec, &latent, 4, 4, 2).unwrap();
+        let png = image_vae::png::encode_png(&rgb).unwrap();
+        assert_eq!(image::load_from_memory(&png).unwrap().width(), 32);
+    }
 }
 
 #[test]

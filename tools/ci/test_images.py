@@ -54,6 +54,12 @@ with tempfile.TemporaryDirectory() as home:
     root = Path(home).resolve()
     stub(root / "stub.gguf")
     (root / "image.json").write_text('{"architecture":"test-fixture"}')
+    for arch in ("z-image-turbo", "flux1-schnell", "flux1-dev"):
+        companion = "text_encoder" if arch == "z-image-turbo" else "conditioning"
+        (root / (arch + ".json")).write_text(json.dumps({
+            "architecture": arch, "transformer": str(root / "stub.gguf"),
+            companion: str(root / "stub.gguf"), "vae": str(root / "stub.gguf"),
+        }))
     (root / "ideogram.json").write_text(json.dumps({
         "architecture": "ideogram-4.6", "transformer": str(root / "stub.gguf"),
         "text_encoder": str(root / "stub.gguf"), "vae": str(root / "stub.gguf"),
@@ -96,6 +102,15 @@ fast_mode=false
 kind="image"
 model="{root}/image.json"
 fast_mode=true
+[models.z-image-turbo]
+kind="image"
+model="{root}/z-image-turbo.json"
+[models.flux1-schnell]
+kind="image"
+model="{root}/flux1-schnell.json"
+[models.flux1-dev]
+kind="image"
+model="{root}/flux1-dev.json"
 [models.art]
 kind="image"
 model="{root}/image.json"
@@ -131,6 +146,9 @@ model="{root}/image.json"
         request(gen, dict(job, model="oom"), status=503)
         invalid = request(gen, dict(job, model="ideogram:strict"), status=400)
         assert "requires 12 steps" in invalid["error"]["message"]
+        for arch in ("z-image-turbo", "flux1-schnell", "flux1-dev"):
+            invalid = request(gen, dict(job, model=arch + ":strict", size="2048x2048"), status=400)
+            assert "4096 patches" in invalid["error"]["message"]
         cold = request(gen, job)
         raw = png(cold, "fast")
         assert cold["oxe"]["stage_cache"][0]["hit"] is False

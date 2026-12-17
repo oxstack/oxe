@@ -43,6 +43,7 @@ pub(super) struct Conditioning {
 }
 
 pub(super) enum Transformer {
+    Universal(Stamp, image_spec::Variant, bool, universal::Engine),
     Packed(Stamp, usize, Box<image_dit::fast_model::PackedKlein>),
     Reference(Stamp, usize, Box<crate::RefModel>),
     Streamed(Vec<Stamp>, Box<Shards>),
@@ -65,10 +66,12 @@ pub(super) fn shard_key(path: &Path) -> Result<Vec<Stamp>> {
     Ok(stamps)
 }
 
+type DecoderKey = (Stamp, &'static str, bool);
+
 #[derive(Default)]
 pub(super) struct Stages {
     text: VecDeque<(TextKey, Conditioning)>,
-    decoder: Option<((Stamp, bool, bool), Box<image_vae::VaeDecoder>)>,
+    decoder: Option<(DecoderKey, Box<image_vae::VaeDecoder>)>,
     pub transformer: Option<Transformer>,
     pub budget: u64,
     pub events: Vec<Value>,
@@ -113,7 +116,7 @@ impl Stages {
     }
     pub fn decoder(
         &mut self,
-        key: (Stamp, bool, bool),
+        key: DecoderKey,
         load: impl FnOnce() -> Result<image_vae::VaeDecoder>,
     ) -> Result<image_vae::VaeDecoder> {
         let start = Instant::now();
@@ -126,7 +129,7 @@ impl Stages {
         self.record("vae", hit, start);
         Ok(value)
     }
-    pub fn keep_decoder(&mut self, key: (Stamp, bool, bool), value: image_vae::VaeDecoder) {
+    pub fn keep_decoder(&mut self, key: DecoderKey, value: image_vae::VaeDecoder) {
         if self.budget >= TEXT + VAE {
             self.decoder = value
                 .into_resident(VAE as usize)

@@ -20,11 +20,23 @@ For Klein, put `qwen3.gguf` and `vae.safetensors` beside the native Q8_0 transfo
 
 Inspection accepts a GGUF, safetensors file, shard index, Diffusers directory, prepared manifest, public Hugging Face repository or HTTPS file URL. For multiple quantizations, point at one file. For sharded weights use the index or pipeline root. Remote inspection reads at most 8 MiB across repository metadata, JSON and header ranges. A GGUF prefix can include limited read-ahead. Servers must honor byte ranges for weights. Gated repositories may require a local copy.
 
-- **RunnableNow** means a supported runner, verified transformer inventory and matching local companion headers. Inspection does not execute weights or verify their contents.
+- **RunnableNow** means a supported runner, verified transformer inventory and matching local companion headers. Inspection does not generate an image. Local Z-Image validation binds the Qwen3 weights and reads the decoder tensors.
 - **NeedsSetup** means a supported family needs local files, compatible storage, or preparation.
 - **RecognizedPending** means no runner is available. Shared tensor layouts can leave the exact variant unresolved.
 
 The weight figure counts encoded transformer tensors. The RAM suggestion rounds that figure up to GiB and adds 8 GiB for the other stages and working space. It is a planning estimate. Streaming, image size, backend and encoder choice affect actual peak memory.
+
+## Declarative generation preview
+
+Use an explicit local manifest for Z-Image Turbo. Run `oxe image inspect /srv/z/manifest.json` before registration. The transformer must be one GGUF or safetensors file. The runtime checks a Qwen3-4B GGUF with its tokenizer and a 16-channel FLUX.1 decoder.
+
+```json
+{"architecture":"z-image-turbo","transformer":"/srv/z/dit.gguf","text_encoder":"/srv/z/qwen3.gguf","vae":"/srv/z/vae.safetensors"}
+```
+
+For fixed-prompt testing only, a manually configured image model can use `flux1-schnell` or `flux1-dev`. Replace `text_encoder` with `conditioning` pointing to a safetensors file of at most 32 MiB. Include the exact prompt in `__metadata__.prompt`, a `t5` tensor of shape [1–1024, 4096] and a pooled `clip` vector of length 768. Automatic registration stays disabled until a CLIP and T5 prompt runner exists.
+
+These paths accept generations up to 4096 patches (1024×1024 square). Use `:strict` for CPU execution or `:fast` for optional FP16 HMX or Apple Silicon Metal projections with CPU fallback. Turbo mode and edits are unavailable. The Euler defaults are nine steps with shift 3 for Z-Image, four unshifted steps for Schnell and 28 steps with resolution-dependent shift and guidance 3.5 for Dev. Coverage uses miniature checkpoints. Production image quality and latency remain unverified.
 
 ## Prepare the local model
 
@@ -127,7 +139,7 @@ After a successful response, `oxe serve` can keep one image worker for up to 30 
 
 To check reuse, repeat the same prompt and mode and inspect `oxe.stage_cache` in the JSON response. Each sample reports `stage`, `hit` and elapsed `ms` for prompt conditioning, transformer preparation and VAE decoder preparation. The worker still runs denoising and decoding with the requested seed. Prompt text and embeddings can remain in worker memory during the reuse window.
 
-The worker checks spare headroom **above** the cold admission estimate on every request. At 256 MiB it can keep up to eight prompt entries in least-recently-used order. At 2.25 GiB it can also keep one decoder with its convolution packs. At 8.25 GiB it can additionally keep one transformer, either packed Klein CPU weights, a Klein reference mapping up to 5 GiB, or streamed Ideogram safetensors handles outside Apple Silicon. Accelerator sessions finish within their stage. Ideogram GGUF files reopen each time. A cache miss can therefore be expected on smaller machines or larger jobs.
+The worker checks spare headroom **above** the cold admission estimate on every request. At 256 MiB it can keep up to eight prompt entries in least-recently-used order. At 2.25 GiB it can also keep one decoder with its convolution packs. At 8.25 GiB it can additionally keep one transformer, either packed Klein CPU weights, a Klein reference mapping up to 5 GiB, or streamed Ideogram safetensors handles outside Apple Silicon. Declarative CPU and Metal runners can occupy the transformer slot for streamed safetensors or GGUF mappings up to 4 GiB. They retain up to 256 MiB of CPU projections and 1 GiB of Metal weights. HMX sessions finish within their stage. Ideogram GGUF files reopen each time. A cache miss can therefore be expected on smaller machines or larger jobs.
 
 ## Returning to Qwen4 after an image
 
