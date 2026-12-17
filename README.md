@@ -400,6 +400,11 @@ threadpool rather than OpenMP (`crates/qwen4exp/build.rs` links Homebrew's stati
 automatically; add `LIBRARY_PATH=/opt/homebrew/opt/libomp/lib` only if your linker cannot find it).
 Check `target/release/oxe-server --help` for `Compiled flash: yes`.
 On Apple Silicon, Qwen4 defaults to a prefill microbatch of 2048.
+Eligible Qwen4-35B models also use Metal for strict decode and speculative
+verification with fully resident experts and compact Q8 KV. Set
+`OXE_METAL_QWEN_STEP=0` before startup to keep Metal prefill and use CPU steps.
+See the [M4 Pro results and trade-offs](docs/lab-notes/V090-WAVE14A-METAL-DEFAULT-CROWN.md)
+and [eligibility requirements](docs/ENVIRONMENT.md).
 
 ### Linux aarch64
 

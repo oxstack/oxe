@@ -2798,8 +2798,7 @@ fn metal_step_enabled() -> bool {
     *STEP.get_or_init(|| {
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         {
-            qwen4exp::qwen4_experts::metal_qwen_enabled()
-                && std::env::var("OXE_METAL_QWEN_STEP").as_deref() == Ok("1")
+            qwen4exp::qwen4_experts::metal_step_enabled()
         }
         #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
         false
@@ -2872,6 +2871,7 @@ pub struct Qwen4Engine {
     // Fields drop in order: ctx first (before experts / npu / gpu / model backing buffers are freed).
     ctx: GraphCtx,
     profile_graph: Option<FgOptions>,
+    metal_steps: bool,
     _experts: Option<Box<qwen4exp::qwen4_experts::Qwen4Experts>>,
     #[cfg(feature = "flash-npu")]
     _npu: Option<Box<qwen4exp::npu_prefill::Qwen4NpuPrefill>>,
@@ -3561,6 +3561,11 @@ impl Qwen4Engine {
         let metal = qwen4exp::qwen4_experts::metal_qwen_enabled();
         #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
         let metal = false;
+        let metal_steps = metal_step_enabled()
+            && !profile_graph
+            && !kv_v_q4
+            && !ctx.is_kv_paged()
+            && padded_ctx <= 65536;
         let tag = if metal {
             let profile = std::env::var("OXE_METAL_RESIDENT_PROFILE").as_deref() == Ok("1");
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -3568,7 +3573,8 @@ impl Qwen4Engine {
             #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
             let window = false;
             let mut tag = qwen4_metal_tag(kv_v_q4, profile, mtp.is_some(), window);
-            if metal_step_enabled() {
+            // Keep the policy identity stable when residency changes on wake.
+            if metal_steps {
                 // Paired K stripes change the FP32 lane reduction order.
                 tag.push_str(":step-v2");
             }
@@ -3655,6 +3661,7 @@ impl Qwen4Engine {
                     w8a8_dense_tag,
                 )
             }),
+            metal_steps,
             _experts: experts,
             #[cfg(feature = "flash-npu")]
             _npu: npu,
@@ -3959,6 +3966,14 @@ impl Qwen4Engine {
         }
     }
 
+    fn use_metal_steps(&self) -> bool {
+        self.metal_steps
+            && self
+                ._experts
+                .as_ref()
+                .is_some_and(|e| e.is_fully_resident())
+    }
+
     fn prefill_inner(
         &mut self,
         tokens: &[u32],
@@ -3979,7 +3994,7 @@ impl Qwen4Engine {
             .as_ref()
             .map(|exp| {
                 if (tokens.len() >= 128 && qwen4exp::qwen4_experts::metal_qwen_enabled())
-                    || metal_step_enabled()
+                    || self.use_metal_steps()
                     || qwen4exp::qwen4_experts::metal_window_enabled()
                 {
                     exp.pause_for_resident_prefill().map_err(EngineError)
@@ -5629,6 +5644,7 @@ impl Qwen4Engine {
             return Err(EngineError(format!("token {token} out of vocab")));
         }
 
+        let metal_steps = self.use_metal_steps();
         let cpu_tree = cfg!(all(target_os = "linux", target_arch = "aarch64"))
             && self.mtp.as_ref().is_some_and(|m| m.budget.is_some());
         let max_nodes = (1 + max_draft).min(MTP_TREE_MAX_NODES);
@@ -5660,12 +5676,12 @@ impl Qwen4Engine {
         let copies =
             self.lookup
                 .native_copies(pos, token, copy_cap, self.sam_scope.as_ref(), &self.lexicon);
-        let wide_copy =
-            if sampler.is_none() && choose.is_none() && triple.is_none() && metal_step_enabled() {
-                native_sam::Race::confident_copy(&copies)
-            } else {
-                None
-            };
+        let wide_copy = if sampler.is_none() && choose.is_none() && triple.is_none() && metal_steps
+        {
+            native_sam::Race::confident_copy(&copies)
+        } else {
+            None
+        };
         let selected =
             wide_copy.or_else(|| native_sam::Race::select(&copies, &self.spec_cost, mtp_best));
         let hit = self.lookup.hit_ewma;
@@ -6011,7 +6027,7 @@ impl Qwen4Engine {
             )?;
             ran_mtp_root = true;
 
-            let (k_chain, split) = if metal_step_enabled() {
+            let (k_chain, split) = if metal_steps {
                 metal_mtp_plan(
                     k_chain,
                     mtp_info.unwrap().1,
@@ -6022,7 +6038,7 @@ impl Qwen4Engine {
             } else {
                 (k_chain, false)
             };
-            let calibrate = metal_step_enabled() && sampler.is_none() && choose.is_none();
+            let calibrate = metal_steps && sampler.is_none() && choose.is_none();
             let mut second_branch = None;
 
             // Step 1: Build the backbone chain (0..k_chain) using fast cached `slots[0]`
@@ -6169,8 +6185,7 @@ impl Qwen4Engine {
                 // above one, preventing the estimator from ever updating.
                 // Retry strong proposals until the width has warm data.
                 let marginal = cur_rate * m_depth_ms;
-                let required = if metal_step_enabled() && self.spec_cost.chain_obs[n_nodes + 1] < 2
-                {
+                let required = if metal_steps && self.spec_cost.chain_obs[n_nodes + 1] < 2 {
                     marginal.min(MTP_PROB_FLOOR)
                 } else {
                     marginal
@@ -8465,7 +8480,15 @@ mod tests {
         assert!(reference.iter().all(|v| v.is_finite()));
         let _pause = engine._experts.as_ref().map(|e| e.pause_prewarm());
         let mut failures = Vec::new();
-        let widths = (2..=25).filter(|w| metal_step_enabled() || [2, 4, 8, 16, 25].contains(w));
+        let metal_steps = engine.use_metal_steps();
+        if std::env::var_os("OXE_METAL_QWEN_STEP").is_none() {
+            assert!(
+                metal_steps,
+                "eligible resident model should default to Metal steps"
+            );
+        }
+        assert_eq!(engine.state_id().unwrap().contains(":step-v2"), metal_steps);
+        let widths = (2..=25).filter(|w| metal_steps || [2, 4, 8, 16, 25].contains(w));
         for width in widths {
             engine.ctx.load_compact(&prefix, &checkpoint).unwrap();
             engine
@@ -8485,7 +8508,7 @@ mod tests {
                 .zip(reference.chunks_exact(vocab))
                 .enumerate()
             {
-                if metal_step_enabled() && actual != plain {
+                if metal_steps && actual != plain {
                     failures.push(format!("width {width} full logits row {row}"));
                 }
                 if winner(actual) != winner(plain) {
@@ -8531,7 +8554,7 @@ mod tests {
             }
             engine.ctx.commit(1).unwrap();
         }
-        if metal_step_enabled() {
+        if metal_steps {
             // Keep the banks live across consecutive submissions. Rejected
             // suffixes must never leak across the command buffer boundary.
             engine.ctx.load_compact(&prefix, &checkpoint).unwrap();
@@ -8581,6 +8604,8 @@ mod tests {
                 engine.ctx.commit(2).unwrap();
             }
             assert_eq!(engine.ctx.metal_step_widths(), (1 << 26) - 2);
+        } else {
+            assert_eq!(engine.ctx.metal_step_widths(), 0);
         }
         assert!(failures.is_empty(), "{failures:?}");
     }
