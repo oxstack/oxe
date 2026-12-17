@@ -17170,6 +17170,15 @@ void fg_bench_dense(int nth, int copies, int reps) {
 // tree_parent: optional [n] parent indices (parent[0] = -1, 0 <= parent[i] < i) for speculative tree verification.
 struct fg_ext { int vmode; float * logits_all; float * h_all; int32_t * argmax_out; const int32_t * tree_parent; };
 
+// chain_layer reads the source weights directly. A zero margin disables
+// relaxed acceptance but leaves context-local dense projections active.
+static constexpr bool fg_metal_step_compatible(bool dense_active, float relax_delta) {
+    return !dense_active && relax_delta <= 0.0f;
+}
+static_assert(fg_metal_step_compatible(false, 0.0f));
+static_assert(!fg_metal_step_compatible(true, 0.0f));
+static_assert(!fg_metal_step_compatible(false, 0.1f));
+
 #if defined(__APPLE__)
 #include "chain.inc"
 #endif
@@ -17292,7 +17301,8 @@ static int fg_decode_impl(fg_ctx * c, const int32_t * tokens, int n_tokens, int 
     if(fg_metal_step_enabled() && !c->fresh && !dump && !c->opts.profile &&
        !c->dflash_taps.active && c->head_rows.empty() && c->expert_fn &&
        !c->kv_paged && m.shape.layers==40 && c->n_ctx<=65536 &&
-       (vmode==1 || (vmode==0 && n_tokens==1)) && c->fused_am.relax_delta<=0) {
+       (vmode==1 || (vmode==0 && n_tokens==1)) &&
+       fg_metal_step_compatible(c->dense_active, c->fused_am.relax_delta)) {
         int rc=run_step(c,tokens,n_tokens,p0,ple_pre_rows,ext,logits);
         if(rc<=0) {
             if(rc<0) { c->toks.resize(p0); c->rs_dirty=true; }
