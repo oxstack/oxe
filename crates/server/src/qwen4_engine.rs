@@ -1028,6 +1028,7 @@ struct Qwen4Mtp {
     calibration: spec_tree::Calibration,
     budget: Option<usize>,
     trace_tree: bool,
+    price_resident_tree: bool,
     h_dim: usize,
     depth: usize,
     max_depth: usize,
@@ -1055,6 +1056,8 @@ impl Qwen4Mtp {
             calibration: Default::default(),
             budget,
             trace_tree: std::env::var_os("OXE_MTP_TREE_TRACE").is_some(),
+            price_resident_tree: budget.is_some()
+                && std::env::var("OXE_MTP_TREE_RESIDENT").as_deref() == Ok("1"),
             depth: depth.clamp(1, max_depth),
             max_depth,
             pending_h: vec![0.0; h_dim],
@@ -5584,6 +5587,11 @@ impl Qwen4Engine {
         mut sampler: Option<&mut crate::sampling::Sampler>,
     ) -> Result<Option<(Vec<u32>, usize, Vec<u32>)>> {
         self.bind_lookup();
+        let trace_start = self
+            .mtp
+            .as_ref()
+            .filter(|m| m.trace_tree)
+            .map(|_| std::time::Instant::now());
         let _prewarm_pause = self._experts.as_ref().map(|e| e.pause_prewarm());
         self.spec_win.invalidate();
         if !self.spec_enabled {
@@ -5745,7 +5753,23 @@ impl Qwen4Engine {
             res.map_err(EngineError)
         };
 
+        let resident_tree = cfg!(all(target_os = "linux", target_arch = "aarch64"))
+            && self.threads >= 12
+            && self.mtp.as_ref().is_some_and(|m| m.price_resident_tree)
+            && self
+                ._experts
+                .as_ref()
+                .is_some_and(|e| e.is_fully_resident());
         let experiment = mtp_info.and_then(|(_, depth)| {
+            // Keep long, already selected greedy copies intact instead of
+            // trimming them to the draft depth and paying for blk.40 too.
+            if resident_tree
+                && sampler.is_none()
+                && choose.is_none()
+                && selected.is_some_and(|(_, k)| k > depth)
+            {
+                return None;
+            }
             self.mtp
                 .as_ref()?
                 .budget
@@ -5767,6 +5791,12 @@ impl Qwen4Engine {
             let m = self.mtp.as_mut().unwrap();
             let h = m.h_dim;
             let mut plan = spec_tree::Plan::new(token, choose.is_some() || sampler.is_some());
+            if resident_tree {
+                plan.price_draft(
+                    self.spec_cost.mtp_draft_ms(),
+                    self.spec_cost.predict_verify_ms(1) as f32,
+                );
+            }
             plan.expand(&m.calibration, 0, &ids, &probs);
             // Scratch KV cells are distinct even when two siblings share a position.
             // Slot zero is the committed root. At most 3+2+2+2 temporary slots.
@@ -6456,6 +6486,13 @@ impl Qwen4Engine {
             self.logits_dirty_row = Some(last_node);
         }
 
+        if let Some(start) = trace_start {
+            eprintln!(
+                "mtp-time {} {}",
+                tv.duration_since(start).as_nanos(),
+                tv.elapsed().as_nanos()
+            );
+        }
         let commit_m = path_len;
         let accepted = commit_m - 1;
         self.spec_cost
