@@ -29,13 +29,18 @@ kernel void hc_inject_impl(device const uchar *w,device const float4 *x,device f
                       uint2 p [[threadgroup_position_in_grid]],uint lane [[thread_index_in_simdgroup]]) {
     float sum=0;
     for (uint j=lane;j<2048;j+=32)
-        sum+=dot(x[p.y*2048+j],float4(unpack4(w,Q,p.x,j*4,8192)));
+        sum+=dot(x[p.y*2048+j],Q==3 || Q==34 || Q==40 ?
+            dense_weights(w,Q,p.x,j*4,8192) : float4(unpack4(w,Q,p.x,j*4,8192)));
     sum=simd_sum(sum);
     if (!lane) inj[p.y*4+p.x]=2.f*logistic(sum*.25f);
 }
 
 template [[host_name("hc_inject")]] kernel void hc_inject_impl<8>(device const uchar *,device const float4 *,device float *,uint2,uint);
 template [[host_name("hc_inject_bf16")]] kernel void hc_inject_impl<17>(device const uchar *,device const float4 *,device float *,uint2,uint);
+
+template [[host_name("hc_inject3")]] kernel void hc_inject_impl<3>(device const uchar *,device const float4 *,device float *,uint2,uint);
+template [[host_name("hc_inject4")]] kernel void hc_inject_impl<34>(device const uchar *,device const float4 *,device float *,uint2,uint);
+template [[host_name("hc_inject40")]] kernel void hc_inject_impl<40>(device const uchar *,device const float4 *,device float *,uint2,uint);
 
 kernel void hc_silu(device float *y,uint i [[thread_position_in_grid]]) {
     float a=y[i]*.25f;
@@ -95,6 +100,9 @@ kernel void recurrent_gate_projection(device const uchar *beta,device const ucha
         if(Q==0) {
             uint i=p.x*512+j;
             s+=float2(dot(v,((device const float4 *)beta)[i]),dot(v,((device const float4 *)alpha)[i]));
+        } else if(Q==3 || Q==4 || Q==40) {
+            s+=float2(dot(v,dense_weights(beta,Q,p.x,j*4,2048)),
+                      dot(v,dense_weights(alpha,Q,p.x,j*4,2048)));
         } else s+=float2(dot(v,float4(unpack4(beta,Q,p.x,j*4,2048))),
                   dot(v,float4(unpack4(alpha,Q,p.x,j*4,2048))));
     }
@@ -108,6 +116,9 @@ kernel void recurrent_gate_projection(device const uchar *beta,device const ucha
 GATES(8,"recurrent_gates")
 GATES(17,"recurrent_bf16")
 GATES(0,"recurrent_f32")
+GATES(3,"recurrent3")
+GATES(4,"recurrent4")
+GATES(40,"recurrent40")
 #undef GATES
 kernel void recurrent_norm(device float4 *y,device const float4 *gamma,device const float4 *z,
                            uint row [[threadgroup_position_in_grid]],uint lane [[thread_index_in_simdgroup]]) {

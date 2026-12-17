@@ -10,7 +10,22 @@ extern "C" bool fg_metal_extent(const ggml_tensor *, size_t, uintptr_t *, size_t
     return false;
 }
 
+void check_dense(id<MTLDevice>,id<MTLLibrary>,bool);
+
 int main() {
+    @autoreleasepool {
+        auto dev=MTLCreateSystemDefaultDevice();
+        const char *source=
+#include "grouped_source.h"
+        ;
+        auto opt=[MTLCompileOptions new];
+        opt.mathMode=MTLMathModeSafe;
+        opt.mathFloatingPointFunctions=MTLMathFloatingPointFunctionsPrecise;
+        NSError *error=nil;
+        auto lib=[dev newLibraryWithSource:[NSString stringWithUTF8String:source] options:opt error:&error];
+        if(!lib) { NSLog(@"%@",error); return 1; }
+        check_dense(dev,lib,true);
+    }
     std::mt19937 rng(123);
     for (bool iq : {false, true}) {
         const unsigned gate = (iq ? 140 : 144)*4096;

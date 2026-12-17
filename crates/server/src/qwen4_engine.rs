@@ -2834,6 +2834,7 @@ fn qwen4_metal_tag(kv_v_q4: bool, profile: bool, native: bool, window: bool) -> 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct MetalAdmission {
     grouped: bool,
+    low_dense: bool,
     resident: bool,
     step: bool,
 }
@@ -2849,6 +2850,10 @@ impl MetalAdmission {
         #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
         let window = false;
         let mut tag = qwen4_metal_tag(kv_v_q4, profile, native, window);
+        // Continuation chunks can use individual panels even on fallback.
+        if self.low_dense {
+            tag.push_str(":dense-low-v1");
+        }
         tag.push_str(if self.resident {
             ":resident"
         } else {
@@ -2870,6 +2875,7 @@ fn metal_admission(
         // The grouped kernels can run independently of the full resident chain.
         let mut admission = MetalAdmission {
             grouped: true,
+            low_dense: std::env::var("OXE_METAL_QWEN_PREFILL").is_ok_and(|v| v.trim_ascii() == "1"),
             ..Default::default()
         };
         if let Some(exp) = _experts.filter(|e| e.is_fully_resident()) {
@@ -2889,6 +2895,14 @@ fn admitted_namespaces_separate_streamed_resident_and_step() {
     };
     let fallback = a.tag(false, true);
     assert!(!fallback.contains(":step-v2"));
+    assert_ne!(
+        fallback,
+        MetalAdmission {
+            low_dense: true,
+            ..a
+        }
+        .tag(false, true)
+    );
     a.resident = true;
     let resident = a.tag(false, true);
     assert_ne!(fallback, resident);

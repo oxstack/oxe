@@ -160,7 +160,7 @@ extern "C" bool fg_metal_dense(const ggml_tensor *dst,
                                unsigned format, unsigned k, unsigned n, unsigned rows) {
     @autoreleasepool {
         auto dev = MTLCreateSystemDefaultDevice();
-        unsigned bytes = format==4 ? 144 : format==6 ? 210 : format==8 ? 272 : format==17 ? 512 : 0;
+        unsigned bytes = format==3 ? 110 : (format==4 || format==40) ? 144 : format==6 ? 210 : format==8 ? 272 : format==17 ? 512 : 0;
         if (!bytes || k<256 || k>8192 || k%256 || !n || n>16384 || n%64 ||
             rows<128 || rows>6144 || !dev.hasUnifiedMemory ||
             dev.recommendedMaxWorkingSetSize<(24ull<<30)) return false;
@@ -181,10 +181,10 @@ extern "C" bool fg_metal_dense(const ggml_tensor *dst,
         ;
         static id<MTLLibrary> lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:source]
             options:[] { auto opt=[MTLCompileOptions new]; opt.mathMode=MTLMathModeSafe; return opt; }() error:nil];
-        static id<MTLComputePipelineState> pipelines[5];
+        static id<MTLComputePipelineState> pipelines[7];
         auto expanded=format==8 && rows>=1024 ? pool.get(dev,6,size_t(k)*n*2) : nil;
         unsigned kind=expanded ? 16 : format;
-        auto &pipeline=pipelines[kind==16 ? 4 : kind==17 ? 3 : (kind-4)/2];
+        auto &pipeline=pipelines[kind==3 ? 5 : kind==40 ? 6 : kind==16 ? 4 : kind==17 ? 3 : (kind-4)/2];
         if (!pipeline) {
             auto fn=[lib newFunctionWithName:[NSString stringWithFormat:@"panel%u",kind]];
             if (!fn) return false;
