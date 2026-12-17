@@ -3120,6 +3120,15 @@ pub fn meminfo() -> (Option<u64>, Option<u64>) {
     (field("MemTotal:"), field("MemAvailable:"))
 }
 
+/// Reserve applied by the runtime when admitting long contexts.
+pub fn launch_reserve(ctx: usize) -> u64 {
+    if ctx >= crate::cow_pool::LONG_CTX {
+        crate::cow_pool::reserve(ctx) as u64
+    } else {
+        0
+    }
+}
+
 /// Budget for inactive sessions when no explicit byte count was supplied.
 pub fn default_session_ram_bytes(total: Option<u64>) -> u64 {
     match total.unwrap_or(0) >> 30 {
