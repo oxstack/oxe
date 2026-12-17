@@ -2,6 +2,11 @@
 // #included by flash_graph.cpp after struct G and fg_ctx (N_EMBD, N_EXPERT, N_USED, FuseBarrier, fuse_split and
 // ggml_vec_swiglu_f32 are visible there). Plain C++, no includes of its own.
 //
+#if defined(__APPLE__) && defined(__aarch64__)
+extern "C" uint32_t oxe_silicon_begin(uint32_t width);
+extern "C" void oxe_silicon_end(bool success);
+#endif
+
 // Replaces, per layer (results/m3/sc-op-inventory.md, sections P5 and P6):
 //   P5: FFN.01-FFN.12 of build_moe_ffn (logits mm, soft_max, argsort_top_k, get_rows, sum_rows, clamp, div)
 //   P6: FFN.S1-FFN.S7 (build_shexp), FFN.18 (weighted MUL), FFN.19-37 (10 VIEW + 9 ADD), FFN.38 (ffn_out ADD)
@@ -761,9 +766,15 @@ void fuse_router_op(ggml_tensor * dst, int ith, int nth, void * ud) {
         ctx->m->layers[bar->layer_idx].ffn_gate_inp == w && ctx->m->ordered[bar->layer_idx] &&
         nt >= 1 && nt <= 25 && embd == 2048 && n_exp == 256 &&
         cur->type == GGML_TYPE_F32 && ggml_is_contiguous(cur)) {
-        if (ith == 0 && !oxe_router_run(ctx->m->ordered[bar->layer_idx].get(),
-                                      static_cast<const float *>(cur->data), logit, nt))
-            fuse_matvec_rows(w, (const char *)cur->data, cur->nb[1], nt, logit, n_exp, 0, n_exp);
+        if (ith == 0) {
+            const auto route = oxe_silicon_begin(static_cast<uint32_t>(nt));
+            const bool neon = route == 2;
+            const bool projected = !neon && oxe_router_run(ctx->m->ordered[bar->layer_idx].get(),
+                                                          static_cast<const float *>(cur->data), logit, nt);
+            if (!projected)
+                fuse_matvec_rows(w, (const char *)cur->data, cur->nb[1], nt, logit, n_exp, 0, n_exp);
+            if (route) oxe_silicon_end(neon || projected);
+        }
         bar->wait(ith, nth);
         for (int64_t t = ith; t < nt; t += nth)
             fuse_router_token_fast(logit + t*n_exp, prob + t*n_exp, ids + t*n_used, wout + t*n_used,
