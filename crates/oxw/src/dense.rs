@@ -111,7 +111,7 @@ fn pack(x: &[f32; 256], p: DensePrecisionProfile, b: &mut [u8]) {
     match p {
         Q4K => {
             let mut ranges = [(0., 0.); 8];
-            for (r, g) in ranges.iter_mut().zip(x.chunks_exact(32)) {
+            for (r, g) in ranges.iter_mut().zip(x.as_chunks::<32>().0.iter()) {
                 let m = -g.iter().copied().fold(0., f32::min);
                 *r = ((g.iter().copied().fold(0., f32::max) + m) / 15., m);
             }
@@ -121,7 +121,7 @@ fn pack(x: &[f32; 256], p: DensePrecisionProfile, b: &mut [u8]) {
                 ranges.iter().map(|r| r.1).fold(0., f32::max),
                 63.,
             );
-            for (j, (&(s, m), g)) in ranges.iter().zip(x.chunks_exact(32)).enumerate() {
+            for (j, (&(s, m), g)) in ranges.iter().zip(x.as_chunks::<32>().0.iter()).enumerate() {
                 let a = code(s, d, 63);
                 let c = code(m, dm, 63);
                 let mut best = (f32::INFINITY, 0, 0);
@@ -159,7 +159,7 @@ fn pack(x: &[f32; 256], p: DensePrecisionProfile, b: &mut [u8]) {
         Q6K => {
             let peak = x.iter().map(|v| v.abs()).fold(0., f32::max);
             let d = shared(&mut b[208..], peak / 31., 127.);
-            for (j, g) in x.chunks_exact(16).enumerate() {
+            for (j, g) in x.as_chunks::<16>().0.iter().enumerate() {
                 let max = g.iter().map(|v| v.abs()).fold(0., f32::max);
                 let a = code(max / 31., d, 127);
                 let mut best = (f32::INFINITY, 0);
@@ -362,7 +362,7 @@ mod tests {
             [0.5; 256]
         );
         assert!(unpack(&f32::NAN.to_le_bytes().repeat(256), 0).is_err());
-        let mut q = vec![0; 34];
+        let mut q = [0; 34];
         q[..2].copy_from_slice(&f16::from_f32(-0.25).to_le_bytes());
         q[2..].fill(254);
         assert_eq!(unpack(&q.repeat(8), 8).unwrap(), [0.5; 256]);

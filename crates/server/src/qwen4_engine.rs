@@ -6861,15 +6861,16 @@ impl Engine for Qwen4Engine {
                 let cfg = if cfg.turbo {
                     cfg
                 } else {
-                    all_eight(cfg, std::env::var("OXE_FAST_DENSE_DELTA").ok().as_deref())
+                    let mut profile =
+                        all_eight(cfg, std::env::var("OXE_FAST_DENSE_DELTA").ok().as_deref());
+                    // Direct engine users may not have installed a tokenizer.
+                    // Without a complete tier table no relaxation is safe.
+                    if self.token_lock_tiers.len() < self.n_vocab().div_ceil(4) {
+                        profile.relax_delta = 0.;
+                    }
+                    profile
                 };
-                let min_k = if cfg.moe_min_k > 0 {
-                    cfg.moe_min_k
-                } else if cfg.turbo {
-                    5
-                } else {
-                    6
-                };
+                let min_k = if cfg.moe_min_k == 0 { 5 } else { cfg.moe_min_k };
                 // Qwen4 already adapts a 32K hot prefix. Cutting it a second
                 // time lost useful code proposals and increased verification.
                 let draft_cap = if cfg.fast_vocab_cap

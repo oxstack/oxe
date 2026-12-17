@@ -396,16 +396,14 @@ Read only by tests, ignored tests and benches, never by a serving process.
 
 ### Experimental Qwen4-35B fast decode (1 + 3)
 
-- `OXE_FAST_DENSE_OXW` selects an immutable local OXW1 sidecar. Build with
-  `oxw compile-fast-dense --profile q4k MODEL.gguf NEW.oxw` (or `q6k`).
-  The printed SHA-256 identifies the source, target and hashed directory.
-  Use the first shard. Keep all files immutable until shutdown. Loading
-  hashes every shard and reserves an extra resident arena (2 GiB cap).
-  Strict prefill and strict decode always select source tensors.
-  Leave unset for source precision. Enable the experimental alias explicitly
-  with `--fast-alias demo:fast` and request it by name.
-- `OXE_FAST_DENSE_DELTA` overrides the Qwen4 fast greedy margin (default
-  0.20 logits, clamped to 0–0.35, Gap12 cutoff 1.0). Zero disables
-  relaxation. Both winners and candidates must pass the syntax locks.
-  Both MoE pruning thresholds are zero. These are sweep defaults pending
-  live qualification. No speed or quality guarantee is implied.
+| Variable | Source | Values | Purpose | Status |
+|---|---|---|---|---|
+| `OXE_FAST_DENSE_OXW` | model/src/load.rs | immutable OXW1 path, unset by default | Verify every source shard and reserve an additional resident arena (2 GiB cap). Only fast decode selects these projections. | experiment |
+| `OXE_FAST_DENSE_DELTA` | server/src/qwen4_engine.rs | 0–0.35 logits, default 0.20 | Read at fast mode selection. Zero disables greedy relaxation. Gap12 cutoff 1.0. Both tokens must pass syntax locks. Both MoE pruning thresholds remain zero. | experiment |
+
+Build with `oxw compile-fast-dense --profile q4k MODEL.gguf NEW.oxw` (or `q6k`).
+Use the first shard. The printed SHA-256 identifies the source, target and
+hashed directory. Keep all files immutable until shutdown. Strict prefill
+and strict decode always select source tensors. Enable the experimental
+alias explicitly with `--fast-alias demo:fast` and request it by name.
+These sweep defaults await live qualification.

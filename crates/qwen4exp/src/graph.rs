@@ -272,7 +272,7 @@ kernel_decls! {
     fn fg_ctx_metal_step_widths(c: *const FgCtx) -> u32;
     fn fg_ctx_profile_reset(c: *mut FgCtx);
     fn fg_ctx_timing(c: *mut FgCtx, out5: *mut f64, reset: c_int);
-    fn fg_ctx_set_dense(c:*mut FgCtx,on:c_int);
+    fn fg_ctx_set_dense(c: *mut FgCtx, on: c_int);
     fn fg_ctx_set_graph_reuse(c: *mut FgCtx, on: c_int);
     fn fg_selftest_exec(nth: c_int) -> c_int;
     fn fg_ctx_set_ex_pool_fn(c: *mut FgCtx, f: Option<FgExPoolRunFn>, pool_ud: *mut c_void);
@@ -914,6 +914,7 @@ impl GraphModel {
             });
             // SAFETY: fresh, uniquely owned arena sized by checked summation.
             let dst = unsafe { std::slice::from_raw_parts_mut(arena.ptr, total) };
+            let base = dst.as_mut_ptr();
             let mut off = 0;
             for (e, b) in cache.tensors() {
                 if !matches!(e.ty, 12 | 14)
@@ -939,7 +940,7 @@ impl GraphModel {
                         name: key.as_ptr(),
                         ty: e.ty as i32,
                         ne: [k as i64, rows as i64, 1, 1],
-                        data: dst[offset..].as_mut_ptr().cast(),
+                        data: base.wrapping_add(offset).cast(),
                         region,
                     });
                     names.push(key);
