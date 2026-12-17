@@ -8,7 +8,7 @@
 // switch on, supported shapes), bitwise equal to attn_part_tiled; false = not taken, the caller continues.
 bool fg_pf_attn_part(ggml_tensor * dst, int ith, int nth);
 // the part op of flash_graph.cpp (for the model-free check in pf_attn.cpp)
-ggml_custom_op_t fg_attn_part_op_ptr();
+ggml_custom_op_t fg_attn_part_op_ptr(bool scalar_ref);
 // the merge op of flash_graph.cpp (reference of the fused op's check)
 ggml_custom_op_t fg_attn_merge_op_ptr();
 // W4-I (FP-8): attention output without the partial tensor. fused_ok: switch == 2 and the node is supported;
@@ -23,6 +23,7 @@ extern "C" {
 // runs), 2 = 1 + the fused part+merge node for prefill ubatches (read when a graph is built)
 void fg_pf_set_attn(int on);
 int fg_pf_get_attn(void);
+int fg_selftest_expf(uint32_t start, uint32_t stride, uint32_t count);
 // units (8-row tile x kv head x block) taken by the tile path since the last reset
 long fg_pf_attn_units(int reset);
 // model-free bitwise check (switch off vs on) + timing of the part op; 0 = equal; out2 = ms off, ms on

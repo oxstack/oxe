@@ -103,6 +103,8 @@ jobs:
         run: tools/ci/build_ggml_prod.sh "$RUNNER_TEMP/ggml-source"
       - name: Fetch pinned BSD-3 FastRPC ABI headers
         run: tools/ci/fetch_fastrpc_inc.sh "$RUNNER_TEMP/fastrpc"
+      - name: Check batched expf and bitwise Qwen4 attention patterns
+        run: cargo test --release --locked -p qwen4exp --lib graph::exact_expf
       - name: Check native Qwen4 attention
         run: cargo test --release --locked -p qwen4exp --lib graph::s1_tests::qwen4_grouped_attention_matches_f64_with_a_sparse_mask -- --exact
       - name: Build the release binaries

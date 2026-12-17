@@ -100,6 +100,7 @@ static inline void fg_gdn_delta_replay(
 #include "flash_graph.h"
 #include "flash_dense.h"
 #include "pf_attn.h"
+#include "oxe_expf_exact.h"
 #include "flash_fuse_common.h"
 #include <map>
 #include <memory>
@@ -1615,14 +1616,9 @@ static inline void qwen4_attn_block_gqa(
 #endif
     }
     for (int64_t q = 0; q < groups; ++q) {
-        float S = 0.0f;
         float * sq = sco.data() + (size_t) q * (size_t) nc;
         const float mq = M[q];
-        for (int64_t j = 0; j < nc; ++j) {
-            const float w = expf(sq[j] - mq);
-            sq[j] = w;
-            S += w;
-        }
+        const float S = oxe_exp::weights(sq, nc, mq);
         out_M[q] = mq;
         out_S[q] = S;
     }
@@ -4205,8 +4201,8 @@ static void attn_pv_accum(float * acc, const float * p, const int64_t * cells, i
 // in cell order starting from 0), so every output equals the untiled unit's bit for bit: thread-count, batch and
 // tiling independent (decode == verify).
 constexpr int64_t AT_ROWS = 8;
-static void attn_part_tiled(ggml_tensor * dst, int ith, int nth) {
-    if (fg_pf_attn_part(dst, ith, nth)) return; // PREFILL FP-1 (pf_attn.cpp, --attn-tile): mode 1 in register tiles, same bits
+static void attn_part_tiled(ggml_tensor * dst, int ith, int nth, bool scalar_ref = false) {
+    if (!scalar_ref && fg_pf_attn_part(dst, ith, nth)) return; // PREFILL FP-1 (pf_attn.cpp, --attn-tile): mode 1 in register tiles, same bits
     const ggml_tensor * q = dst->src[0];
     const ggml_tensor * k = dst->src[1];
     const ggml_tensor * v = dst->src[2];
@@ -4276,6 +4272,33 @@ static void attn_part_tiled(ggml_tensor * dst, int ith, int nth) {
             std::vector<float> & vf = attn_vf(DV);
             std::vector<float> Mq(nq, -INFINITY), Sq(nq, 0.0f);
             for (int64_t qi = 0; qi < nq; ++qi) std::fill(outp(qi) + 2, outp(qi) + 2 + DV, 0.0f);
+            // Compact active cells per query. Tag rescale events in the
+            // existing mask, then replay weights in the original cell order.
+            float args[FG_ATTN_BLOCK];
+            for (int64_t qi = 0; qi < nq; ++qi) {
+                float & M = Mq[qi];
+                int n = 0;
+                for (int64_t j = 0; j < ncell; ++j) {
+                    const auto i = j * QM + qi;
+                    if (!on[i]) continue;
+                    const float s = pv[i];
+                    if (s > M) {
+                        args[n++] = M - s;
+                        M = s;
+                        on[i] = 2;
+                    } else {
+                        args[n++] = s - M;
+                    }
+                }
+                if (scalar_ref) {
+                    for (int i = 0; i < n; ++i) args[i] = expf(args[i]);
+                } else {
+                    oxe_exp::batch(args, n);
+                }
+                n = 0;
+                for (int64_t j = 0; j < ncell; ++j)
+                    if (on[j * QM + qi]) pv[j * QM + qi] = args[n++];
+            }
             for (int64_t j = 0; j < ncell; ++j) {
                 bool conv = false;
                 for (int64_t qi = 0; qi < nq; ++qi) {
@@ -4284,18 +4307,12 @@ static void attn_part_tiled(ggml_tensor * dst, int ith, int nth) {
                         ggml_fp16_to_fp32_row((const ggml_fp16_t *) ((const char *) v->data + (c0 + j) * v->nb[1] + g * v->nb[2]), vf.data(), DV);
                         conv = true;
                     }
-                    const float s = pv[j * QM + qi];
                     float * acc = outp(qi) + 2;
-                    float & M = Mq[qi];
                     float & S = Sq[qi];
-                    const float Mold = M;
-                    float ms = 1.0f, vs = 1.0f;
-                    if (s > M) {
-                        M = s;
-                        ms = expf(Mold - M);
-                    } else {
-                        vs = expf(s - M);
-                    }
+                    const bool raised = on[j * QM + qi] == 2;
+                    const float w = pv[j * QM + qi];
+                    const float ms = raised ? w : 1.f;
+                    const float vs = raised ? 1.f : w;
                     if (ms != 1.0f) for (int64_t i = 0; i < DV; ++i) acc[i] *= ms;
                     for (int64_t i = 0; i < DV; ++i) acc[i] += vf[i] * vs;
                     S = S * ms + vs;
@@ -4325,12 +4342,14 @@ static void attn_part_tiled(ggml_tensor * dst, int ith, int nth) {
                     Mb = firstm ? ps(j) : std::max(Mb, ps(j));
                     firstm = false;
                 }
-            float Sb = 0.0f;
+            float args[FG_ATTN_BLOCK];
+            int n = 0;
             for (int64_t j = 0; j < ncell; ++j)
-                if (os(j)) {
-                    ps(j) = expf(ps(j) - Mb);
-                    Sb += ps(j);
-                }
+                if (os(j)) args[n++] = ps(j);
+            const float Sb = oxe_exp::weights(args, n, Mb);
+            n = 0;
+            for (int64_t j = 0; j < ncell; ++j)
+                if (os(j)) ps(j) = args[n++];
             out[0] = Mb;
             out[1] = Sb;
         }
@@ -4472,11 +4491,7 @@ void attn_part_op(ggml_tensor * dst, int ith, int nth, void *) {
         // pass 2: block max, p = exp(s - M), S = sum p (cell order)
         float Mb = sco[0];
         for (int j = 1; j < nc; ++j) Mb = std::max(Mb, sco[j]);
-        float Sb = 0.0f;
-        for (int j = 0; j < nc; ++j) {
-            sco[j] = expf(sco[j] - Mb);
-            Sb += sco[j];
-        }
+        const float Sb = oxe_exp::weights(sco, nc, Mb);
         // pass 3: acc = sum p * V (f16 V converted on the fly)
         attn_pv_accum(acc, sco, cell, nc, (const char *) v->data + (h / rv) * v->nb[2], v->nb[1], DV);
         out[0] = Mb;
@@ -14761,7 +14776,13 @@ static ggml_tensor * fg_mtp_find_tensor(const fg_model * m, const char * name); 
 static void fg_mtp_ctx_free(fg_ctx * c);
 static size_t fg_mtp_release_prefill_scratch(fg_ctx * c); // flash_mtp.inc
 // PREFILL FP-1: the part op, for the model-free off-vs-on check in pf_attn.cpp
-ggml_custom_op_t fg_attn_part_op_ptr() { return attn_part_op; }
+ggml_custom_op_t fg_attn_part_op_ptr(bool scalar_ref) {
+    if (!scalar_ref) return attn_part_op;
+    return [](ggml_tensor * dst, int ith, int nth, void * ud) {
+        if (dst->src[0]->ne[1] >= 2 * AT_ROWS) attn_part_tiled(dst, ith, nth, true);
+        else attn_part_op(dst, ith, nth, ud);
+    };
+}
 ggml_custom_op_t fg_attn_merge_op_ptr() { return attn_merge_op; }
 
 

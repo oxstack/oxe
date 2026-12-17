@@ -3642,3 +3642,60 @@ mod s1_tests {
         }
     }
 }
+
+#[cfg(all(test, target_arch = "aarch64"))]
+mod exact_expf {
+    unsafe extern "C" {
+        fn fg_selftest_expf(start: u32, stride: u32, count: u32) -> i32;
+    }
+
+    fn check(start: u32, stride: u32, count: u32) {
+        // SAFETY: the fixture owns its scratch and takes only integer values.
+        let rc = unsafe { fg_selftest_expf(start, stride, count) };
+        assert_ne!(rc, -2, "glibc or FPCR guard disabled NEON");
+        assert_eq!(
+            rc,
+            -1,
+            "expf mismatch at bits {:#010x}",
+            start.wrapping_add(stride.wrapping_mul(rc as u32))
+        );
+    }
+
+    #[test]
+    fn boundaries_and_sample() {
+        for x in [
+            -0.0_f32,
+            -2_f32.powi(-25),
+            -87.33655,
+            -103.97208,
+            -104.,
+            80.,
+            f32::NEG_INFINITY,
+            f32::NAN,
+        ] {
+            check(x.to_bits() - 512, 1, 1027);
+        }
+        check(0, 0x9e37_79b9, 1 << 22);
+        check(0xbc00_0000, 53, 1 << 21);
+    }
+
+    #[test]
+    fn attention_patterns() {
+        for pattern in 0..3 {
+            assert!(
+                super::selftest_attn_tile(513, 17, 3, pattern, 1).0,
+                "pattern {pattern}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "sweeps every sign-bit-set f32 against host libm"]
+    fn exhaustive() {
+        std::thread::scope(|s| {
+            for i in 0..8 {
+                s.spawn(move || check(0x8000_0000 + (i << 28), 1, 1 << 28));
+            }
+        });
+    }
+}

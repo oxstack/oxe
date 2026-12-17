@@ -376,12 +376,14 @@ void fuse_attn_post_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     // S0: gated[t][j] = att[t][j] * sigmoid(gate[t][j]) (graph order: cur * gate_sigmoid), element split
     fuse_split(nt * qd, ith, nth, 1, lo, hi);
     for (int64_t e = lo; e < hi; ++e) {
-        const int64_t t = e / qd;
-        const int64_t j = e % qd;
-        const float x  = *(const float *) ((const char *) att->data + t * att->nb[1] + j * att->nb[0]);
-        const float gv = *(const float *) ((const char *) gt->data + t * gt->nb[1] + j * gt->nb[0]);
-        const float sig = 1.f / (1.f + expf(-gv));
-        g_attn_gated[e] = x * sig;
+        const int64_t t = e / qd, j = e % qd;
+        g_attn_gated[e] = -*(const float *) ((const char *) gt->data + t * gt->nb[1] + j * gt->nb[0]);
+    }
+    if (hi > lo) oxe_exp::batch(&g_attn_gated[lo], hi - lo);
+    for (int64_t e = lo; e < hi; ++e) {
+        const int64_t t = e / qd, j = e % qd;
+        const float x = *(const float *) ((const char *) att->data + t * att->nb[1] + j * att->nb[0]);
+        g_attn_gated[e] = x * (1.f / (1.f + g_attn_gated[e]));
     }
     bar->wait(ith, nth); // barrier 1
 

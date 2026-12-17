@@ -9,7 +9,7 @@
 //      accumulator j takes elements [i + 8j, i + 8j + 8) of every 32-step, vfmaq_f16, ggml's reduce (16 independent
 //      FMA chains per pass instead of one call per pair); then `s * scale + mask` as the reference writes it
 //   3. per query the online softmax scalars in cell order, the reference's expressions: M, S, and per cell
-//      (ms = rescale when the max grows, vs = weight); expf from libm as before
+//      (ms = rescale when the max grows, vs = weight); libm-compatible batched expf
 //   4. P.V: per 32-dim chunk the block's V rows are converted to f32 once (32 KB, L1); 3 heads of a row at a time keep
 //      their 3 x 32 accumulators in registers over the row's active cells: acc = fma(v, vs, acc) per (cell, dim) in
 //      cell order, `acc *= ms` before the cell's FMA where the reference does it (ms != 1; rare, handled as breaks)
@@ -23,6 +23,7 @@
 #include "ggml.h"
 
 #include "pf_attn.h"
+#include "oxe_expf_exact.h"
 #include "pf_phase.h"
 
 #include <arm_neon.h>
@@ -262,7 +263,7 @@ static bool attn_core(ggml_tensor * dst, int ith, int nth, bool fused) {
                 }
             }
             for (int64_t h = 0; h < rk; ++h) {
-                const float * sq = sco + h * BLK;
+                float * sq = sco + h * BLK;
                 float * vsq = S_.vs.data() + ((size_t) ri * MAXH + h) * BLK;
                 uint16_t * ek = S_.evk.data() + ((size_t) ri * MAXH + h) * BLK;
                 float * em = S_.evm.data() + ((size_t) ri * MAXH + h) * BLK;
@@ -270,14 +271,16 @@ static bool attn_core(ggml_tensor * dst, int ith, int nth, bool fused) {
                 float M = -INFINITY, S = 0.0f;
                 for (int kk = 0; kk < na; ++kk) {
                     const float s = sq[kk];
-                    const float Mold = M;
-                    float ms = 1.0f, vs = 1.0f;
-                    if (s > M) {
-                        M = s;
-                        ms = expf(Mold - M);
-                    } else {
-                        vs = expf(s - M);
-                    }
+                    const bool raised = s > M;
+                    sq[kk] = raised ? M - s : s - M;
+                    if (raised) M = s;
+                    vsq[kk] = raised ? 1.f : 0.f;
+                }
+                oxe_exp::batch(sq, na);
+                for (int kk = 0; kk < na; ++kk) {
+                    const bool raised = vsq[kk] != 0.f;
+                    const float ms = raised ? sq[kk] : 1.f;
+                    const float vs = raised ? 1.f : sq[kk];
                     if (ms != 1.0f) {
                         ek[ne] = (uint16_t) kk;
                         em[ne] = ms;
@@ -344,7 +347,18 @@ static bool attn_core(ggml_tensor * dst, int ith, int nth, bool fused) {
                 for (int64_t b = 0; b < nb; ++b) M = std::max(M, rec(b)[0]);
                 float32x4_t acc[CH / 4];
                 float S = 0.0f;
-                // (w is recomputed per dim chunk below: the same expf of the same floats, so the same value)
+                // The fused records are private and their maxima are dead.
+                // Cache each weight in its record for all dimension chunks.
+                for (int64_t b = 0; b < nb; b += BLK) {
+                    const int64_t n = std::min(BLK, nb - b);
+                    float * w = S_.sco.data();
+                    for (int64_t j = 0; j < n; ++j) {
+                        const float * pb = rec(b + j);
+                        w[j] = pb[1] == 0.f ? 0.f : pb[0] - M;
+                    }
+                    oxe_exp::batch(w, n);
+                    for (int64_t j = 0; j < n; ++j) rec(b + j)[0] = w[j];
+                }
                 // dim chunks outer so that the output accumulators stay in registers; per element the blocks are
                 // still added in block order, as in the reference; S and w do not depend on the chunk
                 for (int64_t i0 = 0; i0 < DV; i0 += CH) {
@@ -352,7 +366,7 @@ static bool attn_core(ggml_tensor * dst, int ith, int nth, bool fused) {
                     for (int64_t b = 0; b < nb; ++b) {
                         const float * pb = rec(b);
                         if (pb[1] == 0.0f) continue; // fully masked block
-                        const float w = expf(pb[0] - M);
+                        const float w = pb[0];
                         if (i0 == 0) S = __builtin_fmaf(pb[1], w, S);   // reference: S += pb[1] * w (fmadd)
                         const float32x4_t wv = vdupq_n_f32(w);
                         for (int i = 0; i < CH / 4; ++i) acc[i] = vfmaq_f32(acc[i], vld1q_f32(pb + 2 + i0 + 4 * i), wv);
@@ -389,6 +403,28 @@ extern "C" {
 
 void fg_pf_set_attn(int on) { g_on.store(on, std::memory_order_relaxed); }
 int fg_pf_get_attn(void) { return g_on.load(std::memory_order_relaxed); }
+
+// Return the first mismatch offset, or -1 on success. A disabled kernel
+// must not silently pass qualification by comparing scalar libm to itself.
+int fg_selftest_expf(uint32_t start, uint32_t stride, uint32_t count) {
+#if defined(__aarch64__) && defined(__linux__) && defined(__GLIBC__)
+    if (!oxe_exp::compatible()) return -2;
+#endif
+    float (*volatile host)(float) = expf;
+    float x[256], ref[256];
+    for (uint32_t i = 0; i < count;) {
+        const uint32_t n = std::min(256u, count - i);
+        for (uint32_t j = 0; j < n; ++j, start += stride) {
+            std::memcpy(x + j, &start, sizeof(float));
+            ref[j] = host(x[j]);
+        }
+        oxe_exp::batch(x, n);
+        for (uint32_t j = 0; j < n; ++j)
+            if (std::memcmp(x + j, ref + j, sizeof(float))) return (int)(i + j);
+        i += n;
+    }
+    return -1;
+}
 long fg_pf_attn_units(int reset) {
     const long u = g_units.load();
     if (reset) g_units.store(0);
@@ -441,7 +477,7 @@ int fg_pf_selftest_attn(int n_kv, int n_rows, int nth, int pattern, int reps, do
     ggml_tensor * part[2];
     for (int w = 0; w < 2; ++w) {
         ggml_tensor * pa[4] = {q, k, v, mask};
-        part[w] = ggml_custom_4d(ctx, GGML_TYPE_F32, 2 + DK, nb, NH, n_rows, pa, 4, fg_attn_part_op_ptr(), GGML_N_TASKS_MAX, nullptr);
+        part[w] = ggml_custom_4d(ctx, GGML_TYPE_F32, 2 + DK, nb, NH, n_rows, pa, 4, fg_attn_part_op_ptr(w == 0), GGML_N_TASKS_MAX, nullptr);
         ((float *) part[w]->op_params)[GGML_MAX_OP_PARAMS / sizeof(float) - 1] = scale;
         ((float *) part[w]->op_params)[GGML_MAX_OP_PARAMS / sizeof(float) - 2] = 1.0f;
     }
