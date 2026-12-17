@@ -27,6 +27,21 @@ impl Runner {
 impl<K: ImageKernels> Runner<K> {
     /// Compile a fixed production or miniature profile against a single local file.
     pub fn with_backend(spec: ArchitectureSpec, path: &Path) -> Result<Self> {
+        Self::with_kernels(spec, path, Mode::Strict, |w, format, _| {
+            K::prepare(w, format)
+        })
+    }
+
+    /// Bind device resources after checkpoint validation and IR compilation.
+    pub fn with_kernels(
+        spec: ArchitectureSpec,
+        path: &Path,
+        mode: Mode,
+        build: impl FnOnce(&Weights, Format, &[Op]) -> Result<K>,
+    ) -> Result<Self> {
+        if K::FAST_ONLY && mode != Mode::Fast {
+            return Err("accelerated image projections require :fast".into());
+        }
         if !matches!(
             spec.variant,
             Variant::ZImageTurbo
@@ -98,9 +113,10 @@ impl<K: ImageKernels> Runner<K> {
             Source::Gguf(_) => Format::Gguf,
         };
         let w = Weights { source, bindings };
+        let ops = ir::compile(&spec)?;
         Ok(Self {
-            ops: ir::compile(&spec)?,
-            kernels: K::prepare(&w, format)?,
+            kernels: build(&w, format, &ops)?,
+            ops,
             spec,
             dims,
             w,
@@ -205,6 +221,50 @@ impl Weights {
             }
         }
         Ok(out)
+    }
+}
+
+#[cfg(any(
+    feature = "test-fixtures",
+    all(test, target_os = "macos", target_arch = "aarch64")
+))]
+impl Weights {
+    /// Deterministic biased projection for device parity tests.
+    pub fn projection_fixture(k: usize, o: usize) -> Self {
+        let mut header = serde_json::json!({});
+        let mut data = Vec::new();
+        let mut bindings = HashMap::new();
+        for (name, shape, width, count) in [
+            ("p.weight", vec![o, k], k, k * o),
+            ("p.bias", vec![o], o, o),
+        ] {
+            let start = data.len();
+            for i in 0..count {
+                let v = if name == "p.bias" {
+                    (i % 13) as f32 / 32.
+                } else {
+                    (((i * 31 + i / k) % 15) as f32 - 7.) / 128.
+                };
+                data.extend(v.to_le_bytes());
+            }
+            header[name] =
+                serde_json::json!({"dtype":"F32","shape":shape,"data_offsets":[start,data.len()]});
+            bindings.insert(
+                name.into(),
+                Binding {
+                    pieces: vec![(name.into(), count)],
+                    width,
+                },
+            );
+        }
+        let json = header.to_string();
+        let mut file = (json.len() as u64).to_le_bytes().to_vec();
+        file.extend(json.as_bytes());
+        file.extend(data);
+        Self {
+            source: Source::Safe(image_vae::SafeTensors::from_bytes(file).unwrap()),
+            bindings,
+        }
     }
 }
 
