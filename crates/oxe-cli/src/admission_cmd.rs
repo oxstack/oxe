@@ -489,16 +489,22 @@ fn report_with_memory(
         return Err("--engine qwen4 requires Qwen4-35B-A3B GGUF".into());
     }
     // Leave placement to the server unless the caller supplied a CPU list.
-    let available = std::thread::available_parallelism().map_or(8, usize::from);
-    let decode = match &p.cpus {
-        Some(list) => cpu_count("--oxe-cpus", list)?,
-        None => available.min(8),
+    let (decode, default_prefill) = match &p.cpus {
+        Some(list) => {
+            let count = cpu_count("--oxe-cpus", list)?;
+            (count, count)
+        }
+        None => {
+            let (decode, prefill) = server::cpu_pools::default_oxe_cpu_pools();
+            (
+                decode.len(),
+                prefill.as_ref().map_or(decode.len(), Vec::len),
+            )
+        }
     };
     let prefill = match &p.prefill_cpus {
         Some(list) => cpu_count("--oxe-prefill-cpus", list)?,
-        // Allow for a separate team of up to twelve Prime cores on X2.
-        None if p.cpus.is_none() => available.min(12),
-        None => decode,
+        None => default_prefill,
     };
     let cache_k = p.cache_k.unwrap_or_else(|| "f16".into());
     let cache_v = p.cache_v.unwrap_or_else(|| "f16".into());
@@ -813,6 +819,12 @@ mod tests {
         ];
         let memory = (None, Some(2 << 30));
         let r = super::report_with_memory(&args, memory).unwrap();
+        let (decode, prefill) = server::cpu_pools::default_oxe_cpu_pools();
+        assert_eq!(r["launch"]["decode_threads"], decode.len());
+        assert_eq!(
+            r["launch"]["prefill_threads"],
+            prefill.as_ref().map_or(decode.len(), Vec::len)
+        );
         assert_eq!(r["launch"]["context"], 65536);
         assert_eq!(r["launch"]["context_source"], "available memory");
         assert!(!r["arguments"]

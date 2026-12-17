@@ -115,72 +115,8 @@ fn build_version() -> &'static str {
     }
 }
 
-/// Default CPU pools for `--engine oxe` when `--oxe-cpus` is not explicitly set:
-/// - Queries `sched::placement::select_with_stride` over `sysfs_cpu_root` so heterogeneous hosts
-///   (e.g. Snapdragon X2 Elite with Prime + Performance cores) filter automatically to the highest
-///   `cpu_capacity` Prime class (exact no-op on homogeneous X1 Elite / X Plus).
-/// - On `> 8`-core homogeneous hosts (e.g. 12-core X Elite): decode defaults to 8
-///   L2-cluster-strided cores (`[0, 4, 8, 1, 5, 9, 2, 6]` on 3x4 Oryon clusters) and prefill
-///   leaves room for desktop and FastRPC work.
-/// - On `<= 8`-core homogeneous hosts (e.g. 8-core IdeaCentre Mini): decode uses `0..n` (`0-7`)
-///   and prefill shares the decode pool.
-fn default_oxe_cpu_pools_from(
-    all_cpus: &[usize],
-    sysfs_cpu_root: &std::path::Path,
-    cluster_stride: bool,
-    apple: bool,
-) -> (Vec<usize>, Option<Vec<usize>>) {
-    const DEFAULT_DECODE_MAX: usize = 8;
-    const DEFAULT_PREFILL_MAX: usize = 12;
-    let desktop_prefill = all_cpus
-        .len()
-        .saturating_sub(2)
-        .clamp(DEFAULT_DECODE_MAX, 10);
-    if let Ok(data) = sched::placement::read_cpu_tree(sysfs_cpu_root) {
-        if !data.is_empty() {
-            if let Ok(placed) = sched::placement::select_with_stride(
-                &data,
-                None,
-                Some(all_cpus),
-                all_cpus.len(),
-                cluster_stride,
-            ) {
-                let heterogeneous = placed.cpus.len() < all_cpus.len();
-                if apple {
-                    return (placed.cpus, heterogeneous.then(|| all_cpus.to_vec()));
-                }
-                if heterogeneous {
-                    // Heterogeneous host (e.g. X2 Elite): keep decode & prefill on Prime cores.
-                    let prime = placed.cpus;
-                    if prime.len() > DEFAULT_DECODE_MAX {
-                        let decode = prime[..DEFAULT_DECODE_MAX].to_vec();
-                        let prefill = prime[..prime.len().min(DEFAULT_PREFILL_MAX)].to_vec();
-                        return (decode, Some(prefill));
-                    } else {
-                        return (prime, None);
-                    }
-                }
-                // Leave headroom for desktop tasks during spin barriers.
-                if all_cpus.len() > DEFAULT_DECODE_MAX {
-                    let decode = placed.cpus[..DEFAULT_DECODE_MAX].to_vec();
-                    let prefill = all_cpus[..desktop_prefill].to_vec();
-                    return (decode, Some(prefill));
-                } else {
-                    return (all_cpus.to_vec(), None);
-                }
-            }
-        }
-    }
-    if all_cpus.len() > DEFAULT_DECODE_MAX {
-        let mut decode =
-            sched::placement::cluster_strided_cpus_from(sysfs_cpu_root, all_cpus, cluster_stride);
-        decode.truncate(DEFAULT_DECODE_MAX);
-        let prefill = all_cpus[..desktop_prefill].to_vec();
-        (decode, Some(prefill))
-    } else {
-        (all_cpus.to_vec(), None)
-    }
-}
+#[cfg(test)]
+use server::cpu_pools::default_oxe_cpu_pools_from;
 
 /// Default `(dec_t1, verify_threads, prefill_threads)` for `--engine qwen4`:
 /// - Keeps barrier-sensitive single-token `T=1` decode at `dec_t1` (`6` on 8c, `8` on 12c / 12-Prime X2 Elite).
@@ -223,15 +159,6 @@ fn default_qwen4_threads_from(
 ) -> (usize, usize) {
     let (dec, _verify, prefill) = default_qwen4_thread_tiers_from(total_cpus, sysfs_cpu_root);
     (dec, prefill)
-}
-
-fn default_oxe_cpu_pools(all_cpus: &[usize]) -> (Vec<usize>, Option<Vec<usize>>) {
-    default_oxe_cpu_pools_from(
-        all_cpus,
-        std::path::Path::new("/sys/devices/system/cpu"),
-        sched::placement::cluster_stride_enabled(),
-        sched::is_apple_silicon(),
-    )
 }
 
 /// Set NPU runtime environment defaults only when the user has not overridden them.
@@ -1404,18 +1331,7 @@ fn main() {
                     });
                     (clamp("--oxe-cpus", parsed), None)
                 }
-                None => {
-                    let n = std::thread::available_parallelism()
-                        .map(|c| c.get())
-                        .unwrap_or(8)
-                        .clamp(1, 32);
-                    let all = if sched::is_apple_silicon() {
-                        sched::online_allowed_cpus()
-                    } else {
-                        clamp("--oxe-cpus", (0..n).collect())
-                    };
-                    default_oxe_cpu_pools(&all)
-                }
+                None => server::cpu_pools::default_oxe_cpu_pools(),
             };
             let pcpus = match oxe_prefill_cpus.as_deref() {
                 Some(l) => {
