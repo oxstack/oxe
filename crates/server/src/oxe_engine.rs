@@ -4442,6 +4442,39 @@ HugePages_Total:       0
     }
 
     #[test]
+    fn longer_workspace_copy_can_displace_short_local_edit_match() {
+        use crate::workspace_sam::{WorkspaceSamKey, WorkspaceSamScope, WorkspaceSamStore};
+
+        let store = std::sync::Arc::new(WorkspaceSamStore::with_limits(true, 8, 4096));
+        let scope = WorkspaceSamScope::new(WorkspaceSamKey::new(7, "edit"), store);
+        let prior: Vec<u32> = (100..140).collect();
+        scope.observe_tokens(&prior);
+        let mut live = model::dflash::SuffixAutomaton::new();
+        live.extend_slice(&[104, 105, 106, 999]);
+        live.extend_slice(&prior[..6]);
+        let mut out = Vec::new();
+        assert!(live.try_draft(106, 3, 1, 15, &mut out));
+        assert_eq!(out[0], 999);
+        let indent = model::dflash::IndentReanchorTable::from_encoder(|_| None);
+        let mut query = |scope| {
+            try_workspace_sam_bypass_reanchored(
+                &live,
+                live.len(),
+                model::dflash::SAM_MIN_MATCH,
+                1,
+                scope,
+                &indent,
+                106,
+                15,
+                &mut out,
+            )
+        };
+        assert!(query(None).is_none());
+        assert!(query(Some(&scope)).is_some());
+        assert_eq!(out, prior[7..22]);
+    }
+
+    #[test]
     fn v0512_workspace_sam_indent_reanchor_recovers_reindented_turn() {
         use crate::workspace_sam::{WorkspaceSamKey, WorkspaceSamScope, WorkspaceSamStore};
 
