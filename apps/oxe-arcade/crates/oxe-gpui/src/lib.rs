@@ -667,9 +667,7 @@ impl OxeArcadeView {
             }
         }
         match std::process::Command::new(terminal::resolve_sibling_oxe())
-            .args(["serve", "--allow-empty"])
-            .arg("--listen")
-            .arg(addr.to_string())
+            .args(autostart::engine_args(addr))
             .spawn()
         {
             Ok(child) => self.engine = Some(Engine(child)),

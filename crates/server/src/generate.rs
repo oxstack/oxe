@@ -3522,7 +3522,7 @@ impl<E: Engine> Worker<E> {
         prompt: &[Token],
         p: &GenParams,
     ) -> Result<SlicedRun<E::Snapshot>, GenError> {
-        let _qos = sched::CpuDmaLatencyGuard::acquire(sched::CpuDmaLatencyGuard::DEFAULT_US);
+        let qos = sched::CpuDmaLatencyGuard::acquire(sched::CpuDmaLatencyGuard::DEFAULT_US);
         let n_ctx = self.engine.n_ctx();
         if prompt.is_empty() {
             return Err(GenError::Engine(EngineError("empty prompt".into())));
@@ -3542,6 +3542,7 @@ impl<E: Engine> Worker<E> {
         self.engine.set_sam_scope(p.sam_scope.clone());
         match self.gen_begin(prompt, p) {
             Ok(run) => Ok(SlicedRun {
+                first_qos: Some(qos),
                 run: Some(run),
                 held: None,
             }),
@@ -3564,7 +3565,9 @@ impl<E: Engine> Worker<E> {
         on_partial: &mut dyn FnMut(Partial) -> bool,
         want_yield: &mut dyn FnMut() -> bool,
     ) -> Result<Option<GenResult>, GenError> {
-        let _qos = sched::CpuDmaLatencyGuard::acquire(sched::CpuDmaLatencyGuard::DEFAULT_US);
+        let _qos = sr.first_qos.take().unwrap_or_else(|| {
+            sched::CpuDmaLatencyGuard::acquire(sched::CpuDmaLatencyGuard::DEFAULT_US)
+        });
         let Some(mut run) = sr.run.take() else {
             return Err(GenError::Engine(EngineError(
                 "generation already finished".into(),
@@ -3576,7 +3579,9 @@ impl<E: Engine> Worker<E> {
             }
         }
         loop {
-            let can = !run.no_yield && self.can_hold();
+            // Defer state sizing and identity (which can allocate) until a peer
+            // actually needs the slot. Recheck the live size at that boundary.
+            let can = !run.no_yield && self.cache.park_budget > 0;
             let done =
                 match self.gen_steps(tok, p, &mut run, on_partial, &mut || can && want_yield()) {
                     Ok(d) => d,
@@ -3651,10 +3656,10 @@ impl<E: Engine> Worker<E> {
     }
 
     /// Take the live session (this run's) out whole, with the worker fields that describe it, and
-    /// leave an empty engine. None: the copy failed; nothing changed.
+    /// leave an empty engine. On failure the live session stays in place.
     fn suspend(&mut self, run: &mut GenRun) -> Option<Suspended<E::Snapshot>> {
         let t = Instant::now();
-        let held = self.cache.hold_live(&mut self.engine)?;
+        let held = self.cache.hold_for_slice(&mut self.engine)?;
         let bytes = held.bytes();
         self.held_bytes += bytes;
         // the held session counts against the park budget: parked sessions make room for it
@@ -5089,6 +5094,8 @@ impl GenRun {
 /// A generation that runs in slices (fair slicing, `fair.rs`): [`Worker::generate_start`],
 /// [`Worker::generate_slice`] until it returns a result, or [`Worker::generate_abort`].
 pub struct SlicedRun<S> {
+    // Keep the prefill guard for the first decode slice. Suspended runs release it.
+    first_qos: Option<sched::CpuDmaLatencyGuard>,
     run: Option<GenRun>,
     held: Option<Suspended<S>>,
 }

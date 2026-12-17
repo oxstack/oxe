@@ -1281,6 +1281,10 @@ impl OxeArcadeView {
                     .child(label("Run in background after closing Arcade. Starts the engine now and at login.", p.secondary))
                     .child(key(p, toggle(Item::Arcade.title(), d.login), d.login, cx, |v, _, cx| v.toggle_login(Item::Arcade, cx)))
             }))
+            .child(key(p, toggle("Multi-stream concurrency", self.settings.multi_stream), self.settings.multi_stream, cx, |v, _, _| {
+                let _ = v.save(|s| s.multi_stream = !s.multi_stream);
+            }))
+            .child(label("Let local chats and agents take turns. Applies on the next engine start.", p.secondary))
             .child(self.tools(cx))
             .children(self.desktop.as_ref().map(|d| {
                 col().child(title("Updates").text_size(px(18.)))
@@ -1580,6 +1584,22 @@ impl Render for OxeArcadeView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn concurrency_toggle_commits_to_shared_preferences() {
+        let mut settings = Settings::default();
+        commit_settings(
+            &mut settings,
+            |s| s.multi_stream = !s.multi_stream,
+            |old, next| {
+                assert!(old.multi_stream);
+                assert_eq!(serde_json::to_value(next).unwrap()["multi_stream"], false);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(!settings.multi_stream);
+    }
+
     #[test]
     fn failed_save_keeps_live_endpoint() {
         let mut settings = Settings::default();

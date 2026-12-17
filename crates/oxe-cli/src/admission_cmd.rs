@@ -260,9 +260,23 @@ fn qwen4_report(model: &Path, args: &[String], parsed: &Parsed) -> Result<Value,
                 Some(v @ ("q8_0" | "q4_0")) => kv_quant = Some(v),
                 _ => return Err("Qwen4 KV requires q8_0 or q4_0".into()),
             },
-            "--model" | "-m" | "--ctx" | "--ctx-size" | "-c" | "--engine" | "--margin-bytes"
-            | "--oxe-npu-go-file" | "--draft-model" | "-md" | "--oxe-dspark" | "--spec-type"
-            | "--spec-draft-n-max" | "--draft" | "--draft-max" | "--draft-n" => {
+            "--model"
+            | "-m"
+            | "--ctx"
+            | "--ctx-size"
+            | "-c"
+            | "--engine"
+            | "--margin-bytes"
+            | "--oxe-npu-go-file"
+            | "--draft-model"
+            | "-md"
+            | "--oxe-dspark"
+            | "--spec-type"
+            | "--spec-draft-n-max"
+            | "--draft"
+            | "--draft-max"
+            | "--draft-n"
+            | "--session-ram-bytes" => {
                 options.next();
             }
             "--ubatch-size" | "-ub" => {
@@ -282,13 +296,9 @@ fn qwen4_report(model: &Path, args: &[String], parsed: &Parsed) -> Result<Value,
                 validate_npu_prefill_mode(raw)?;
                 npu_prefill = Some(raw.clone());
             }
-            "--ctx-checkpoints" | "--session-ram-bytes" => {
-                let expected = match flag.as_str() {
-                    "--ctx-checkpoints" => "2",
-                    _ => "0",
-                };
-                if options.next().map(String::as_str) != Some(expected) {
-                    return Err(format!("the Qwen4 profile requires {flag} {expected}"));
+            "--ctx-checkpoints" => {
+                if options.next().map(String::as_str) != Some("2") {
+                    return Err("the Qwen4 profile requires --ctx-checkpoints 2".into());
                 }
             }
             _ => return Err(format!("unsupported Qwen4 admission option {flag}")),
@@ -329,7 +339,12 @@ fn qwen4_report(model: &Path, args: &[String], parsed: &Parsed) -> Result<Value,
     let v_block = if kv_quant == Some("q4_0") { 18 } else { 34 };
     let kv = 10 * (2 * 256 / 32 * (34 + v_block) + 128 * 2 / 4);
     let has_mtp = !weights.mtp_tensors.is_empty();
-    let workspace = qwen4_workspace_bytes(ctx, has_dflash2, has_mtp);
+    let session_ram = parsed
+        .session_ram
+        .unwrap_or_else(|| default_session_ram_bytes(meminfo().0));
+    let workspace = qwen4_workspace_bytes(ctx, has_dflash2, has_mtp)
+        .checked_add(session_ram)
+        .ok_or("Qwen4 session budget overflow")?;
     let admission_weights = weights.admission_resident_bytes();
     let weights_note = if has_dflash2 && !has_mtp {
         "DFlash2 adds 160 MiB to the workspace budget. This model has no MTP head."
@@ -350,7 +365,7 @@ fn qwen4_report(model: &Path, args: &[String], parsed: &Parsed) -> Result<Value,
         "--ctx-checkpoints".to_string(),
         "2".to_string(),
         "--session-ram-bytes".to_string(),
-        "0".to_string(),
+        session_ram.to_string(),
     ];
     if let Some(v) = kv_quant {
         arguments.extend(["--oxe-kv-quant".into(), v.into()]);

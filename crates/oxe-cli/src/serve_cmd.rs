@@ -57,8 +57,9 @@ pub(crate) const FORWARD_HEADERS: &[(&str, &str)] = &[
 ];
 
 const USAGE: &str = "\
-usage: oxe serve [--mesh-gguf MODEL@IP] [--allow-empty] [--config PATH] [--listen 127.0.0.1:8090] [--allow-remote] [--api-key-file PATH]
+usage: oxe serve [--fair-quantum-ms N] [--mesh-gguf MODEL@IP] [--allow-empty] [--config PATH] [--listen 127.0.0.1:8090] [--allow-remote] [--api-key-file PATH]
 
+Concurrent chats take turns every 250 ms by default. Use --fair-quantum-ms 0 for FIFO.
 Serve every model in ~/.config/oxe/models.toml behind one OpenAI-compatible listener.
 Use --allow-empty to start before installing models. POST /_control/v1/reload refreshes the local catalog.
 GET /health, GET /v1/models, POST /v1/chat/completions, POST /v1/completions,
@@ -143,6 +144,7 @@ pub fn run(args: &[String]) -> ! {
     let mut config = models_cmd::default_config_path();
     let mut listen: Option<String> = None;
     let mut mesh_spec = None;
+    let mut fair_ms = None;
     let mut allow_empty = false;
     let mut allow_remote = false;
     let mut api_key_file = None;
@@ -160,6 +162,16 @@ pub fn run(args: &[String]) -> ! {
             "--api-key-file" => {
                 i += 1;
                 api_key_file = Some(value(args, i, "--api-key-file").to_owned());
+            }
+            "--fair-quantum-ms" => {
+                i += 1;
+                fair_ms = Some(
+                    value(args, i, "--fair-quantum-ms")
+                        .parse::<u64>()
+                        .ok()
+                        .filter(|n| *n <= 600_000)
+                        .unwrap_or_else(|| fail("--fair-quantum-ms expects 0..=600000")),
+                );
             }
             "--mesh-gguf" => {
                 i += 1;
@@ -220,7 +232,7 @@ pub fn run(args: &[String]) -> ! {
             address
         ));
     }
-    let host = Arc::new(Host::new(cfg).unwrap_or_else(|e| fail(&e)));
+    let host = Arc::new(Host::with_quantum(cfg, fair_ms).unwrap_or_else(|e| fail(&e)));
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -2069,13 +2081,18 @@ struct Host {
     last_healthy: Mutex<Option<(u32, Instant)>>,
     turn: tokio::sync::Mutex<Weak<ChatGroup>>,
     waiters: Semaphore,
+    fair_ms: Option<u64>,
     active_limit: AtomicUsize,
     active_requests: AtomicUsize,
     ticker: AtomicBool,
 }
 
 impl Host {
-    fn new(mut cfg: Config) -> Result<Host, String> {
+    fn new(cfg: Config) -> Result<Host, String> {
+        Self::with_quantum(cfg, None)
+    }
+
+    fn with_quantum(mut cfg: Config, fair_ms: Option<u64>) -> Result<Host, String> {
         // Unlike mode aliases, a different context needs its own launch and lifecycle identity.
         let mut sisters = BTreeSet::new();
         let parents: Vec<_> = cfg
@@ -2175,6 +2192,7 @@ impl Host {
             "OXN_ATTENDED",
             "FASTRPC_LIB",
             "DSP_LIBRARY_PATH",
+            "OXE_FAIR_QUANTUM_MS",
             "OXE_QWEN4_NVME_KV",
             "OXE_QWEN4_NVME_KV_CACHE_MB",
             "OXE_QWEN4_KV_PAGE_DIR",
@@ -2184,6 +2202,34 @@ impl Host {
             }
         }
         base_environment.extend(cfg.environment.clone());
+        // Resolve once per catalog, never on the request path. Arcade and login
+        // services both start this router, so neither needs a frozen settings copy.
+        let settings = crate::preferences::load().unwrap_or_default();
+        for model in cfg.models.values_mut() {
+            if !model.image() && model.audio_kind().is_none() {
+                let flag = "--fair-quantum-ms";
+                let configured = model
+                    .arguments
+                    .windows(2)
+                    .rev()
+                    .find(|a| a[0] == flag)
+                    .map(|a| a[1].as_str())
+                    .or_else(|| {
+                        base_environment
+                            .get("OXE_FAIR_QUANTUM_MS")
+                            .map(String::as_str)
+                    });
+                let override_ms = settings.quantum_override(fair_ms, configured);
+                let effective =
+                    override_ms.or_else(|| configured.and_then(|s| s.trim().parse().ok()));
+                if effective == Some(0) {
+                    model.max_concurrent = 1;
+                }
+                if let Some(ms) = override_ms {
+                    model.arguments.extend([flag.into(), ms.to_string()]);
+                }
+            }
+        }
         for (id, model) in &cfg.models {
             if model.audio_kind().is_some() {
                 continue;
@@ -2239,6 +2285,7 @@ impl Host {
             epoch_key: Default::default(),
             prefix: Mutex::default(),
             last_healthy: Mutex::new(None),
+            fair_ms,
             active_limit: AtomicUsize::new(1),
             active_requests: AtomicUsize::new(0),
             ticker: AtomicBool::new(false),
@@ -3411,10 +3458,10 @@ mod tests {
     }
 
     #[test]
-    fn concurrency_is_opt_in_bounded_and_persisted() {
+    fn concurrency_defaults_to_two_is_bounded_and_persisted() {
         use crate::models_cmd::Config;
         let cfg = long_context_config();
-        assert_eq!(cfg.models["demo"].max_concurrent, 1);
+        assert_eq!(cfg.models["demo"].max_concurrent, 2);
         let parse = |value: &str| {
             Config::parse(
                 &cfg.path,
@@ -3427,9 +3474,9 @@ mod tests {
         for bad in ["0", "-1", "33", "true"] {
             assert!(parse(bad).is_err(), "{bad}");
         }
-        let two = parse("2").unwrap();
-        assert_eq!(two.models["demo"].max_concurrent, 2);
-        assert_eq!(Config::parse(&two.path, &two.to_toml()).unwrap(), two);
+        let one = parse("1").unwrap();
+        assert_eq!(one.models["demo"].max_concurrent, 1);
+        assert_eq!(Config::parse(&one.path, &one.to_toml()).unwrap(), one);
     }
 
     fn long_context_config() -> crate::models_cmd::Config {

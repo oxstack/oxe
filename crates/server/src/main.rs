@@ -53,7 +53,7 @@ const USAGE: &str = "usage: oxe-server --model PATH [--alias NAME] [--image-stri
   [--sse-keepalive SECS (15; env OXE_SSE_KEEPALIVE_SECS; 0 = off: a streamed request that waits or prefills sends an SSE
    comment \": prefill DONE/TOTAL Ns\" this often until its first token; SSE parsers ignore comments)]
   [--repeat-watchdog N (stop a generation that ends in a token loop within the last N tokens; 0 = off)]
-  [--fair-quantum-ms N (env OXE_FAIR_QUANTUM_MS; 0 = off, the default: concurrent generations take turns of at least N ms
+  [--fair-quantum-ms N (env OXE_FAIR_QUANTUM_MS; default 250, 0 = off: concurrent generations take turns of at least N ms
    of decoding, the waiting ones held whole in RAM within the park budget; output identical; prefill is not sliced)]
   [--mtp-head GGUF (MTP block from a sidecar; default <model>.mtp-head.gguf if present)]
   [--mtp-tune FILE (measured MTP depth per context bucket; default <model>.mtp-tune.json if present)]

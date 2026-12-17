@@ -356,9 +356,9 @@ deleted and the request continues cold. Size: ~22 KiB per token (11 attention la
 f16) + 63 MiB recurrent state, ~180 MiB for a 5.5K-token OpenCode prefix. The controller's
 `/slots` save/restore protocol is not needed: pass `--prefix-cache default` in the oxe args.
 
-### Fair time-slicing between generations (v0.2.0, off by default)
+### Fair time-slicing between generations
 
-`--fair-quantum-ms N` (env `OXE_FAIR_QUANTUM_MS`, 0..600000; 0 or unset = off: every request takes
+`--fair-quantum-ms N` (env `OXE_FAIR_QUANTUM_MS`, 0..600000; default 250 ms, 0 = off: every request takes
 the unchanged path, first come first served on the one engine slot). With N > 0 concurrent
 generations take turns: every generation takes a ticket in one FIFO queue; the front ticket holds
 the engine. A generation gives the engine away at a token boundary once its slice lasted

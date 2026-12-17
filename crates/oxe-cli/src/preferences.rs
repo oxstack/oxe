@@ -43,9 +43,12 @@ fn write(path: &Path, previous: &Settings, next: &Settings) -> io::Result<()> {
 fn cli_and_desktop_round_trip() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("arcade.json");
+    fs::write(&path, r#"{"theme":0,"auto_check":true}"#).unwrap();
     let original = read(&path).unwrap();
+    assert!(original.multi_stream);
     assert_eq!(original, Settings::default());
     let mut cli = original.clone();
+    cli.multi_stream = false;
     cli.endpoint = "http://127.0.0.1:9010".into();
     write(&path, &original, &cli).unwrap();
     let mut gui = original.clone();
@@ -55,6 +58,7 @@ fn cli_and_desktop_round_trip() {
     write(&path, &original, &gui).unwrap();
     gui.dev = false;
     gui.endpoint = cli.endpoint;
+    gui.multi_stream = false;
     assert_eq!(read(&path).unwrap(), gui);
     assert!(!fs::read_to_string(path).unwrap().contains("dev"));
 }

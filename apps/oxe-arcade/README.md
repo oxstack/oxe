@@ -20,6 +20,13 @@ Choose **▶ Start local engine** on Home or connect to a running `oxe serve`. O
 - **Home Fleet** pairs two computers directly in Arcade. Start each local engine on Home. On the host, choose **Start as Fleet Master** and copy the address and Join Key separately. On the other machine, choose **+ Pair Computer → Join a Fleet**, paste both and select **Connect to Fleet**. Connected means the master accepted membership. Use **Chat via Local** in Playground to switch chat routing to the Fleet. **Disconnect** or quitting Arcade stops its agent. Select a healthy node for measured RTT, link throughput and warm-prefix hints. The master reports the automatic prefill decision, helper and fallback when available.
 - Arcade saves the active join credential in `~/.config/oxe/cluster-join.key` (or the XDG config directory) with mode `0600`. The master has a separate private inference key in `cluster-api.key`. While joining another fleet, Arcade preserves its own host key in `cluster-host.key`. Share the Join Key through a private channel and clear your clipboard after pasting. Prefer `oxe://`. HTTP requires a loopback or private IPv4 address, explicit port and pinned master mesh ID, and transmits credentials in clear text.
 
+**Settings → Multi-stream concurrency** lets local chats and agents take turns.
+It defaults to on, with two requests per text model and a 250 ms minimum turn.
+Turn it off for single-stream FIFO. Restart the local engine to apply changes.
+Foreground and login launches read the same preference as
+`oxe settings set multi_stream on` or `off`. Explicit quantum overrides and
+session memory limits still apply. See [Scheduling](../../docs/SERVE.md#scheduling).
+
 Use `oxe settings` to inspect the same preferences or `oxe settings set endpoint http://127.0.0.1:8091` to change the local default. Restart an open Arcade window to apply CLI edits. `oxe run`, `oxe use` and `oxe mcp` honor explicit endpoint arguments first. Remote addresses saved in Arcade never redirect CLI defaults.
 
 **Settings → Command Line & Tools** copies Claude Code JSON or Codex TOML with the local executable and endpoint. Merge the entry into the client configuration and reload the client. Copy it again after changing ports.
