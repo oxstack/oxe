@@ -451,9 +451,9 @@ const KNOWN: &[(&str, Kind)] = &[
 ];
 
 fn check_mtp_tree(v: &str) -> Result<(), String> {
-    match v.parse::<usize>() {
+    match v.trim().parse::<usize>() {
         Ok(0 | 6..=16) => Ok(()),
-        _ => Err("expected 0 or a width in 6..=16".into()),
+        _ => Err("expected 0 (disable) or 6..=16 (resident Linux arm64 greedy default 10)".into()),
     }
 }
 

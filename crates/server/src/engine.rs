@@ -248,6 +248,10 @@ pub trait Engine: Send + 'static {
     /// runs under `FastMode::Strict`; decode/verify sets the request's mode and always resets back
     /// to `FastMode::Strict` on completion, cancel, or error.
     fn set_fast_mode(&mut self, _mode: FastMode) {}
+
+    /// Request policy stays fixed even when copy verification temporarily
+    /// switches to strict or sampling falls back to lazy row verification.
+    fn set_strict_greedy(&mut self, _enabled: bool) {}
     /// Limit automatic proposals to workloads measured on the current backend.
     fn auto_horizon_eligible(&self, _short_edit: bool) -> bool {
         false
