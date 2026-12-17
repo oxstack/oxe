@@ -1,4 +1,4 @@
-//! Experimental strict CPU forest for one trusted, shared prompt. A live
+//! Experimental strict CPU forest and multi-root coordinator for one trusted, shared prompt. A live
 //! batch owns the engine, so no cache, snapshot or mode change can race it.
 #[cfg(feature = "flash")]
 use super::{Engine, FastMode, Qwen4Engine};
@@ -8,6 +8,11 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
 };
+
+#[path = "qwen4_slots.rs"]
+mod slots;
+#[cfg(feature = "flash")]
+pub use slots::*;
 
 const MAX: usize = 8;
 const WIDTH: usize = 25;
