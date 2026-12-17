@@ -1,6 +1,6 @@
 # M4 Pro preview for v0.9.1
 
-The opt-in build led [llama.cpp v1.2.0](https://github.com/ggml-org/llama.cpp/commit/7b923e60af99239b876f33c192b736623ab573cf) on all seven workloads. It led oxe v0.9.0 on five. Prose and code fell by 0.18 and 0.24 tok/s. These three passes cannot establish the cause of such small differences. The zero-regression gate remains unmet, so the long chain stays off by default.
+The opt-in build led [llama.cpp v1.2.0](https://github.com/ggml-org/llama.cpp/commit/7b923e60af99239b876f33c192b736623ab573cf) on all seven workloads. It led oxe v0.9.0 on five. Prose and code fell by 0.18 and 0.24 tok/s. These three passes cannot establish the cause of such small differences. The long chain was opt-in for this sweep. The [subsequent agent-turn run](V091-M4-PRO-AGENT-TTFT.md) used the new automatic default on eligible Macs. Neither short prompt reaches the 6,145-row threshold for the extended path.
 
 ## Three-pass medians
 
