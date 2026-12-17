@@ -1410,6 +1410,70 @@ impl VaeDecoder {
         self
     }
 
+    /// Detach the previous request and count retained weight buffers,
+    /// including all convolution packs initialized by the last decode.
+    pub fn into_resident(mut self, limit: usize) -> Option<Self> {
+        fn packed(p: &int8_gemm::Packed) -> usize {
+            if p.sub.is_some() {
+                return usize::MAX;
+            }
+            p.data().len() + std::mem::size_of_val(p.scales())
+        }
+        fn conv(c: &Conv) -> usize {
+            let floats = c.w.capacity()
+                + c.b.capacity()
+                + [&c.wp, &c.wup, &c.wwin]
+                    .iter()
+                    .filter_map(|v| v.get())
+                    .map(Vec::capacity)
+                    .sum::<usize>();
+            c.wq.get()
+                .into_iter()
+                .chain(c.wq_up.get().into_iter().flatten())
+                .map(packed)
+                .fold(floats * 4, usize::saturating_add)
+        }
+        fn norm(n: &Norm) -> usize {
+            (n.w.capacity() + n.b.capacity()) * 4
+        }
+        fn block(b: &ResBlock) -> usize {
+            conv(&b.conv1)
+                .saturating_add(conv(&b.conv2))
+                .saturating_add(b.shortcut.as_ref().map_or(0, conv))
+                .saturating_add(norm(&b.norm1) + norm(&b.norm2))
+        }
+        let a = &self.mid_attn;
+        let mut used = [
+            &self.post_quant,
+            &self.conv_in,
+            &self.conv_out,
+            &a.q,
+            &a.k,
+            &a.v,
+            &a.proj,
+        ]
+        .into_iter()
+        .map(conv)
+        .chain([
+            norm(&self.norm_out),
+            norm(&a.norm),
+            block(&self.mid1),
+            block(&self.mid2),
+        ])
+        .fold(std::mem::size_of::<Self>(), usize::saturating_add);
+        for level in &self.up {
+            used = used.saturating_add(level.blocks.capacity() * std::mem::size_of::<ResBlock>());
+            used = level
+                .blocks
+                .iter()
+                .map(block)
+                .chain(level.upsample.iter().map(conv))
+                .fold(used, usize::saturating_add);
+        }
+        self.cancel = None;
+        (used <= limit).then_some(self)
+    }
+
     /// Builds the decoder from `decoder.*` tensors of a safetensors file.
     /// `groups` is the GroupNorm group count (sd.cpp uses 32).
     pub fn from_safetensors(st: &SafeTensors, groups: usize) -> Result<VaeDecoder, String> {

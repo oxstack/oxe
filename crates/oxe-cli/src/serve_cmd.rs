@@ -623,6 +623,7 @@ async fn audio(request: Request<Incoming>, host: Arc<Host>) -> Response<ServeBod
         } else {
             256 << 20
         };
+        host.evict_image()?;
         let mut resident = host.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
         if host.observe_lifecycle(&resident).pid.is_some() {
             host.pool.clear();
@@ -789,7 +790,7 @@ async fn chat(request: Request<Incoming>, host: Arc<Host>, path: String) -> Resp
     } else {
         host.acquire(&base_id).await
     };
-    let active = match acquired {
+    let mut active = match acquired {
         Ok(active) => active,
         Err(error @ (ServeError::Busy | ServeError::InvalidImage(_))) => {
             return error_response(messages, error)
@@ -862,6 +863,7 @@ async fn chat(request: Request<Incoming>, host: Arc<Host>, path: String) -> Resp
         *host.sleeping.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
     let status = opened.status;
+    active.cacheable = image && (200..300).contains(&status);
     let content_type = opened.content_type;
     let prefix = (!image && (200..300).contains(&status))
         .then(|| {
@@ -1397,6 +1399,9 @@ impl UpstreamStream {
             *self.host.prefix.lock().unwrap() = self.prefix.take();
         }
         self.host.record_healthy(self.pid, Instant::now());
+        if let Some(active) = self.active.as_mut() {
+            active.clean = true;
+        }
         self.active.take();
     }
 
@@ -1946,7 +1951,9 @@ struct Active {
     activity: Option<Activity>,
     _slot: Option<(OwnedSemaphorePermit, Arc<ChatGroup>)>,
     lease: Option<RequestLease>,
-    image: Option<Lifecycle>,
+    image: Option<ImageChild>,
+    cacheable: bool,
+    clean: bool,
     pid: u32,
 }
 
@@ -1957,6 +1964,8 @@ impl Active {
             lease: Some(lease),
             _slot: None,
             image: None,
+            cacheable: false,
+            clean: false,
             pid,
         }
     }
@@ -1964,16 +1973,24 @@ impl Active {
 
 impl Drop for Active {
     fn drop(&mut self) {
-        if let Some(image) = self.image.take() {
+        if let Some(mut image) = self.image.take() {
+            let park = self.clean && self.cacheable;
             let activity = self.activity.take().expect("active image");
             let lease = self.lease.take();
             // Even on disconnect, finish TERM and reap before admitting the next turn.
             tokio::task::spawn_blocking(move || {
                 activity.0.pool.clear();
                 activity.0.clear_healthy();
-                if let Err(e) = image.finish_transient() {
+                let host = &activity.0;
+                let mut idle = host.idle_image.lock().unwrap_or_else(|e| e.into_inner());
+                if park && !host.closing.load(Ordering::Acquire) {
+                    image.since = Instant::now();
+                    *idle = Some(image);
+                    host.start_ticker();
+                } else if let Err(e) = image.child.finish_transient() {
                     eprintln!("oxe serve: image shutdown: {e}");
                 }
+                drop(idle);
                 *activity
                     .0
                     .image_active
@@ -2056,7 +2073,15 @@ impl Drop for AudioLease {
     }
 }
 
+struct ImageChild {
+    child: Lifecycle,
+    since: Instant,
+    manifest: Vec<u8>,
+}
+
 struct Host {
+    idle_image: Mutex<Option<ImageChild>>,
+    closing: AtomicBool,
     mesh_worker: std::sync::OnceLock<Arc<mesh_worker::Worker>>,
     jobs: Arc<Jobs>,
     image_active: Mutex<Option<String>>,
@@ -2264,6 +2289,8 @@ impl Host {
         Ok(Host {
             jobs: Arc::default(),
             image_active: Mutex::default(),
+            idle_image: Mutex::default(),
+            closing: AtomicBool::new(false),
             turn: tokio::sync::Mutex::default(),
             waiters: Semaphore::new(cfg.max_waiters),
             cfg,
@@ -2533,6 +2560,35 @@ impl Host {
         Some((before, after, sample))
     }
 
+    // Hold this lock through TERM and reap so even an idle tick racing an
+    // incoming chat cannot overlap its allocation with the old image child.
+    fn evict_image(&self) -> io::Result<()> {
+        let mut idle = self.idle_image.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(image) = idle.take() {
+            image.child.finish_transient()?;
+        }
+        Ok(())
+    }
+
+    // Drive the normal supervisor pressure guard while an image child is parked.
+    fn reusable_image(&self, image: &mut ImageChild, required: u64) -> Option<u32> {
+        if image.since.elapsed() >= Duration::from_secs(self.cfg.idle_unload_seconds.min(30))
+            || oxe_supervisor::memory::image_headroom().ok()? < required.max(2 << 30)
+        {
+            return None;
+        }
+        let pid = image.child.status().pid?;
+        let sample = self.probe.child(pid).ok()?;
+        if sample.available_bytes < required {
+            return None;
+        }
+        let status = image
+            .child
+            .poll(Instant::now(), Ok(sample), || Ok(true))
+            .ok()?;
+        (status.state == oxe_supervisor::State::Ready && status.pid == Some(pid)).then_some(pid)
+    }
+
     async fn acquire_image(
         self: &Arc<Self>,
         id: &str,
@@ -2544,13 +2600,37 @@ impl Host {
         let id = id.to_owned();
         tokio::task::spawn_blocking(move || {
             let mut model = host.models[&id].clone();
-            let manifest = image_flow::images::Manifest::open(&host.cfg.models[&id].model)
-                .map_err(ServeError::Engine)?;
+            let (manifest, manifest_bytes) =
+                image_flow::images::Manifest::open_with_bytes(&host.cfg.models[&id].model)
+                    .map_err(ServeError::Engine)?;
             let (_, mode) = host.routes.get(&job.model).ok_or(ServeError::Unknown)?;
             job.validate(&manifest, mode)
                 .map_err(ServeError::InvalidImage)?;
             let needed = job.required(&manifest, mode).map_err(ServeError::Engine)?;
             model.required_available_bytes = model.required_available_bytes.max(needed);
+            let previous = host
+                .idle_image
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some(mut image) = previous {
+                let same =
+                    image.child.status().model == Some(&id) && image.manifest == manifest_bytes;
+                if let Some(pid) = host
+                    .reusable_image(&mut image, model.required_available_bytes)
+                    .filter(|pid| same && host.health(Some(&id), Some(*pid)).unwrap_or(false))
+                {
+                    let mut active = Active::new(lease, pid, activity);
+                    *host.image_active.lock().unwrap_or_else(|e| e.into_inner()) = Some(id);
+                    active.image = Some(image);
+                    host.jobs.notify(Event::Status);
+                    return Ok(active);
+                }
+                image
+                    .child
+                    .finish_transient()
+                    .map_err(|e| ServeError::Engine(e.to_string()))?;
+            }
             let mut resident = host.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
             host.pool.clear();
             host.clear_healthy();
@@ -2582,7 +2662,11 @@ impl Host {
             let mut active = Active::new(lease, pid, activity);
             *host.image_active.lock().unwrap_or_else(|e| e.into_inner()) = Some(id);
             host.jobs.notify(Event::Status);
-            active.image = Some(image);
+            active.image = Some(ImageChild {
+                child: image,
+                since: Instant::now(),
+                manifest: manifest_bytes,
+            });
             Ok(active)
         })
         .await
@@ -2682,6 +2766,8 @@ impl Host {
             _slot: Some((permit, group)),
             lease: None,
             image: None,
+            cacheable: false,
+            clean: false,
         })
     }
 
@@ -2690,6 +2776,18 @@ impl Host {
         id: &str,
         lease: RequestLease,
     ) -> Result<(RequestLease, u32), ServeError> {
+        let image_pending = self.idle_image.try_lock().map_or(true, |v| v.is_some());
+        if image_pending {
+            let host = self.clone();
+            let id = id.to_owned();
+            return tokio::task::spawn_blocking(move || {
+                host.evict_image()
+                    .map_err(|e| ServeError::Engine(e.to_string()))?;
+                host.install(&id, lease)
+            })
+            .await
+            .map_err(|e| ServeError::Engine(e.to_string()))?;
+        }
         // Hot path: when the requested base model is already resident and was confirmed healthy
         // within HEALTH_FRESHNESS (1000 ms), skip spawn_blocking, /proc reads, and GET /health.
         {
@@ -2807,6 +2905,15 @@ impl Host {
     /// One memory/health poll while a child exists. Runs on `spawn_blocking`, never on a Tokio
     /// worker thread. Clears `ticker` under the lifecycle lock before returning `Stop`.
     fn tick(&self) -> TickOutcome {
+        let mut idle = self.idle_image.lock().unwrap_or_else(|e| e.into_inner());
+        if idle
+            .as_mut()
+            .is_some_and(|image| self.reusable_image(image, 0).is_none())
+        {
+            if let Err(e) = idle.take().unwrap().child.finish_transient() {
+                eprintln!("oxe serve: idle image shutdown: {e}");
+            }
+        }
         let mut lifecycle = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
         let status = self.observe_lifecycle(&lifecycle);
         if status.state == oxe_supervisor::State::Ready && self.gate.active() > 0 {
@@ -2820,6 +2927,9 @@ impl Host {
         {
             self.pool.clear();
             self.clear_healthy();
+            if idle.is_some() {
+                return TickOutcome::Ready;
+            }
             self.ticker.store(false, Ordering::SeqCst);
             return TickOutcome::Stop;
         }
@@ -2867,6 +2977,9 @@ impl Host {
         {
             self.pool.clear();
             self.clear_healthy();
+            if idle.is_some() {
+                return TickOutcome::Ready;
+            }
             self.ticker.store(false, Ordering::SeqCst);
             TickOutcome::Stop
         } else {
@@ -2941,6 +3054,8 @@ impl Host {
     /// stop path (TERM, grace, KILL, wait) to completion. The deadline bounds a child that
     /// refuses to die, so the parent-death signal is the last resort, never the first.
     fn shutdown(&self) -> io::Result<()> {
+        self.closing.store(true, Ordering::Release);
+        self.evict_image()?;
         self.pool.clear();
         self.clear_healthy();
         let deadline = Instant::now() + Duration::from_secs(10);

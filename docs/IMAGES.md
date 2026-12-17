@@ -99,9 +99,17 @@ with urllib.request.urlopen(req, timeout=7200) as response:
 pathlib.Path("green.png").write_bytes(base64.b64decode(result["data"][0]["b64_json"]))
 ```
 
+## Repeating an image request
+
+After a successful response, `oxe serve` can keep one image worker for up to 30 idle seconds or the configured `idle_unload_seconds`, whichever is shorter. A chat or audio lease, model or manifest change, memory pressure, reload or shutdown reclaims the worker. A disconnected or failed job also releases it. Keep weights immutable during a request.
+
+To check reuse, repeat the same prompt and mode and inspect `oxe.stage_cache` in the JSON response. Each sample reports `stage`, `hit` and elapsed `ms` for prompt conditioning, transformer preparation and VAE decoder preparation. The worker still runs denoising and decoding with the requested seed. Prompt text and embeddings can remain in worker memory during the reuse window.
+
+The worker checks spare headroom **above** the cold admission estimate on every request. At 256 MiB it can keep up to eight prompt entries in least-recently-used order. At 2.25 GiB it can also keep one decoder with its convolution packs. At 8.25 GiB it can additionally keep one transformer, either packed Klein CPU weights, a Klein reference mapping up to 5 GiB, or streamed Ideogram safetensors handles outside Apple Silicon. Accelerator sessions finish within their stage. Ideogram GGUF files reopen each time. A cache miss can therefore be expected on smaller machines or larger jobs.
+
 ## Returning to Qwen4 after an image
 
-One request lease covers the switch, inference, response and image worker shutdown. On a generation or edit request, the supervisor sends `POST /internal/hibernate` on the chat child's private loopback port using its bearer key. The public proxy does not route that path. A standalone server without a configured key refuses it.
+One request lease covers the switch, inference, response and release or parking of the image worker. Before launching an image worker, the supervisor sends `POST /internal/hibernate` on the chat child's private loopback port using its bearer key. The public proxy does not route that path. A standalone server without a configured key refuses it.
 
 At a request boundary Qwen4 joins expert prewarming, drops the expert cache and FastRPC resources, releases prefill scratch and advises the kernel to discard read-only shard pages with `MADV_DONTNEED`. The graph, repacked dense weights, draft model, KV, recurrent state, session history and WorkspaceSam remain in the original process. The supervisor checks the change in RSS, available memory and no-swap policy before retaining that child. Consecutive image jobs can share the sleeping child. Unsupported engines, failed release or insufficient headroom use the ordinary stop path. A configured prefix cache may help on restart, subject to its existing save thresholds and strict-mode limits.
 

@@ -1168,6 +1168,86 @@ pub struct FastModel<'p> {
     legacy_delivery: bool,
 }
 
+/// CPU weights only. Worker affinity, cancellation, accelerator sessions and
+/// per-prompt state belong to a single invocation.
+pub struct PackedKlein {
+    cfg: FastConfig,
+    hidden: usize,
+    heads: usize,
+    hd: usize,
+    mlp: usize,
+    img_in: Mat,
+    txt_in: Mat,
+    time_in: Mat,
+    time_out: Mat,
+    mod_img: Mat,
+    mod_txt: Mat,
+    mod_single: Mat,
+    final_ada: Mat,
+    final_lin: Mat,
+    doubles: Vec<Double>,
+    singles: Vec<Single>,
+}
+
+impl FastModel<'_> {
+    pub fn into_cpu_weights(self) -> Option<PackedKlein> {
+        if self.npu.is_some() {
+            return None;
+        }
+        Some(PackedKlein {
+            cfg: self.cfg,
+            hidden: self.hidden,
+            heads: self.heads,
+            hd: self.hd,
+            mlp: self.mlp,
+            img_in: self.img_in,
+            txt_in: self.txt_in,
+            time_in: self.time_in,
+            time_out: self.time_out,
+            mod_img: self.mod_img,
+            mod_txt: self.mod_txt,
+            mod_single: self.mod_single,
+            final_ada: self.final_ada,
+            final_lin: self.final_lin,
+            doubles: self.doubles,
+            singles: self.singles,
+        })
+    }
+}
+
+impl PackedKlein {
+    pub fn bind(self, pool: &Pool) -> FastModel<'_> {
+        FastModel {
+            pool,
+            cfg: self.cfg,
+            hidden: self.hidden,
+            heads: self.heads,
+            hd: self.hd,
+            mlp: self.mlp,
+            img_in: self.img_in,
+            txt_in: self.txt_in,
+            time_in: self.time_in,
+            time_out: self.time_out,
+            mod_img: self.mod_img,
+            mod_txt: self.mod_txt,
+            mod_single: self.mod_single,
+            final_ada: self.final_ada,
+            final_lin: self.final_lin,
+            doubles: self.doubles,
+            singles: self.singles,
+            txt_cache: None,
+            clk: StageClock::default(),
+            tune: LinTune::from_cfg(&self.cfg),
+            last_times: ModelTimes::default(),
+            npu: None,
+            npu_check: false,
+            cancel: None,
+            #[cfg(test)]
+            legacy_delivery: false,
+        }
+    }
+}
+
 fn count_blocks(src: &dyn WeightSource, prefix: &str, suffix: &str) -> usize {
     let mut n = 0;
     while src.has(&format!("{prefix}.{n}.{suffix}")) {
@@ -2316,6 +2396,48 @@ mod tests {
             Some((Box::new(oxn::emu::Emu::new(8 << 20, 1)), ncfg)),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn packed_rebind_is_bit_exact_and_discards_request_state() {
+        let cpus = sched::online_allowed_cpus();
+        let pool = Pool::new(&cpus[..cpus.len().min(2)], Duration::ZERO).unwrap();
+        let src = tiny_source();
+        let mut model = FastModel::from_source(
+            &src,
+            &pool,
+            FastConfig {
+                chunk1: 32,
+                chunk2: 32,
+                attn_prec: crate::attn_float::AttnPrec::F32,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let inp = ModelInput {
+            n_img: 3,
+            n_txt: 1,
+            timestep: 0.6,
+            img: vec![0.25; 3 * 128],
+            txt: vec![-0.125; 64],
+            pe: [1., 0., 0., 1.].repeat(4 * 16),
+        };
+        let want = model.forward(&inp);
+        assert!(want.iter().all(|x| x.is_finite()));
+        let packed = model
+            .with_cancel(Arc::new(AtomicBool::new(true)))
+            .into_cpu_weights()
+            .unwrap();
+        drop(pool);
+        let pool = Pool::new(&cpus[..1], Duration::ZERO).unwrap();
+        let mut warm = packed.bind(&pool);
+        assert!(warm.txt_cache.is_none() && !warm.cancelled());
+        let got = warm.forward(&inp);
+        assert_eq!(
+            want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            got.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
+        assert!(tiny_npu(&src, &pool, 0, false).into_cpu_weights().is_none());
     }
 
     #[test]

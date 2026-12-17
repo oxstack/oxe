@@ -755,6 +755,13 @@ fn miniature_flux2_posterior_roundtrip() {
         assert!(fast.iter().all(|v| v.is_finite()));
         assert_eq!(fast, dec.decode_fast(&z, 128, 2, 2, 1).unwrap());
     }
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let dec = dec
+        .with_cancel(cancel)
+        .into_resident(2 << 30)
+        .unwrap()
+        .with_cancel(Default::default());
     // A packed request must not change the next reference decode.
     assert_eq!(result, dec.decode(&z, 128, 2, 2, 1).unwrap());
+    assert!(dec.into_resident(0).is_none());
 }

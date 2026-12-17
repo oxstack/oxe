@@ -1,0 +1,289 @@
+use super::*;
+use std::{collections::VecDeque, os::unix::fs::MetadataExt, sync::Mutex, time::Instant};
+
+// Reserve independently of the cold peak (which assumes disjoint stages).
+// Klein's validated 5+20 blocks pack ~4B int8 weights plus scales and
+// float embedders. Decoder reserve includes lazy convolution packs.
+const TEXT: u64 = 256 << 20;
+const VAE: u64 = 2 << 30;
+const DIT: u64 = 6 << 30;
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct Stamp(PathBuf, u64, u64, u64, i64, i64);
+impl Stamp {
+    pub(super) fn read(path: &Path) -> Result<Self> {
+        let m = path.metadata().map_err(|e| e.to_string())?;
+        Ok(Self(
+            path.into(),
+            m.dev(),
+            m.ino(),
+            m.len(),
+            m.ctime(),
+            m.ctime_nsec(),
+        ))
+    }
+}
+
+#[derive(PartialEq, Eq)]
+pub(super) struct TextKey {
+    pub file: Option<Stamp>,
+    pub prompt: String,
+    pub mode: String,
+    pub arithmetic: String,
+    pub threads: usize,
+    pub klein: bool,
+    pub edit: bool,
+    pub w4: bool,
+}
+#[derive(Clone)]
+pub(super) struct Conditioning {
+    pub ctx: Vec<f32>,
+    pub n: usize,
+    pub ctx_dim: usize,
+}
+
+pub(super) enum Transformer {
+    Packed(Stamp, usize, Box<image_dit::fast_model::PackedKlein>),
+    Reference(Stamp, usize, Box<crate::RefModel>),
+    Streamed(Vec<Stamp>, Box<Shards>),
+}
+
+pub(super) fn shard_key(path: &Path) -> Result<Vec<Stamp>> {
+    let mut stamps = vec![Stamp::read(path)?];
+    if path.is_dir() {
+        for entry in std::fs::read_dir(path).map_err(|e| e.to_string())? {
+            let file = entry.map_err(|e| e.to_string())?.path();
+            if file.extension().is_some_and(|e| e == "safetensors") {
+                if stamps.len() > 32 {
+                    return Err("too many shards".into());
+                }
+                stamps.push(Stamp::read(&file)?);
+            }
+        }
+        stamps[1..].sort_by(|a, b| a.0.cmp(&b.0));
+    }
+    Ok(stamps)
+}
+
+#[derive(Default)]
+pub(super) struct Stages {
+    text: VecDeque<(TextKey, Conditioning)>,
+    decoder: Option<((Stamp, bool, bool), Box<image_vae::VaeDecoder>)>,
+    pub transformer: Option<Transformer>,
+    pub budget: u64,
+    pub events: Vec<Value>,
+}
+
+impl Stages {
+    pub fn record(&mut self, stage: &str, hit: bool, start: Instant) {
+        self.events
+            .push(json!({"stage":stage,"hit":hit,"ms":start.elapsed().as_secs_f64()*1000.}));
+    }
+    pub fn conditioning(
+        &mut self,
+        key: TextKey,
+        load: impl FnOnce() -> Result<Conditioning>,
+    ) -> Result<Conditioning> {
+        let start = Instant::now();
+        if let Some(i) = self.text.iter().position(|(k, _)| *k == key) {
+            let entry = self.text.remove(i).unwrap();
+            let value = entry.1.clone();
+            self.text.push_front(entry);
+            self.record("encoder", true, start);
+            return Ok(value);
+        }
+        let value = load()?;
+        let size = |k: &TextKey, v: &Conditioning| {
+            v.ctx.len() * 4
+                + k.prompt.len()
+                + k.file.as_ref().map_or(0, |f| f.0.as_os_str().len())
+                + 1024
+        };
+        let bytes = size(&key, &value);
+        if self.budget >= TEXT && bytes <= TEXT as usize {
+            while self.text.len() >= 8
+                || self.text.iter().map(|(k, v)| size(k, v)).sum::<usize>() + bytes > TEXT as usize
+            {
+                self.text.pop_back();
+            }
+            self.text.push_front((key, value.clone()));
+        }
+        self.record("encoder", false, start);
+        Ok(value)
+    }
+    pub fn decoder(
+        &mut self,
+        key: (Stamp, bool, bool),
+        load: impl FnOnce() -> Result<image_vae::VaeDecoder>,
+    ) -> Result<image_vae::VaeDecoder> {
+        let start = Instant::now();
+        let cached = self.decoder.take().filter(|(k, _)| *k == key);
+        let hit = cached.is_some();
+        let value = match cached {
+            Some((_, v)) => *v,
+            None => load()?,
+        };
+        self.record("vae", hit, start);
+        Ok(value)
+    }
+    pub fn keep_decoder(&mut self, key: (Stamp, bool, bool), value: image_vae::VaeDecoder) {
+        if self.budget >= TEXT + VAE {
+            self.decoder = value
+                .into_resident(VAE as usize)
+                .map(|v| (key, Box::new(v)));
+        }
+    }
+    pub fn can_keep_transformer(&self) -> bool {
+        self.budget >= TEXT + VAE + DIT
+    }
+}
+
+/// One cache per image worker. Serialize admission, checkout and eviction.
+/// Failed or cancelled runs drop their entire working set.
+#[derive(Default)]
+pub struct ImageStageCache(Mutex<Stages>);
+impl ImageStageCache {
+    pub fn evict_all(&self) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Stages::default();
+    }
+    pub fn run(
+        &self,
+        job: &Job,
+        manifest: &Manifest,
+        mode: &str,
+        cancel: &std::sync::Arc<AtomicBool>,
+        surplus: u64,
+    ) -> Result<Value> {
+        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stages = std::mem::take(&mut *guard);
+        stages.budget = surplus;
+        if surplus < TEXT {
+            stages.text.clear();
+        }
+        if surplus < TEXT + VAE {
+            stages.decoder = None;
+        }
+        if !stages.can_keep_transformer() {
+            stages.transformer = None;
+        }
+        let result = job.run_stages(manifest, mode, cancel, &mut stages)?;
+        if !cancel.load(Ordering::Relaxed) {
+            *guard = stages;
+        }
+        Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn conditioning_is_bounded_promoted_and_isolated() {
+        fn shared<T: Send + Sync>() {}
+        shared::<ImageStageCache>();
+        let cache = ImageStageCache::default();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("encoder");
+        std::fs::write(&path, b"one").unwrap();
+        let key = |i: usize| TextKey {
+            file: Some(Stamp::read(&path).unwrap()),
+            prompt: i.to_string(),
+            mode: "strict".into(),
+            arithmetic: "cpu-f32".into(),
+            threads: 4,
+            klein: true,
+            edit: false,
+            w4: false,
+        };
+        let value = || {
+            Ok(Conditioning {
+                ctx: vec![-0., 1.],
+                n: 1,
+                ctx_dim: 2,
+            })
+        };
+        let mut stages = cache.0.lock().unwrap();
+        stages.conditioning(key(0), value).unwrap();
+        assert!(stages.text.is_empty());
+        stages.budget = TEXT;
+        for i in 0..8 {
+            stages.conditioning(key(i), value).unwrap();
+        }
+        let mut hit = stages
+            .conditioning(key(0), || panic!("unexpected miss"))
+            .unwrap();
+        assert_eq!(hit.ctx[0].to_bits(), (-0f32).to_bits());
+        hit.ctx[0] = 42.;
+        assert_eq!(stages.text[0].1.ctx[0].to_bits(), (-0f32).to_bits());
+        stages.conditioning(key(8), value).unwrap();
+        assert_eq!(stages.text.len(), 8);
+        assert!(!stages.text.iter().any(|(k, _)| *k == key(1)));
+        assert!(stages.text.iter().any(|(k, _)| *k == key(0)));
+        for k in [
+            TextKey {
+                mode: "fast".into(),
+                ..key(0)
+            },
+            TextKey {
+                edit: true,
+                ..key(0)
+            },
+            TextKey { w4: true, ..key(0) },
+            TextKey {
+                threads: 8,
+                ..key(0)
+            },
+            TextKey {
+                arithmetic: "cpu-auto".into(),
+                ..key(0)
+            },
+        ] {
+            stages.conditioning(k, value).unwrap();
+            assert_eq!(stages.events.last().unwrap()["hit"], false);
+        }
+        let replacement = dir.path().join("other");
+        std::fs::write(&replacement, b"two").unwrap();
+        std::fs::rename(replacement, &path).unwrap();
+        stages.conditioning(key(0), value).unwrap();
+        assert_eq!(stages.events.last().unwrap()["hit"], false);
+        drop(stages);
+        cache.evict_all();
+        assert!(cache.0.lock().unwrap().text.is_empty());
+    }
+}
+
+#[cfg(all(test, debug_assertions))]
+#[test]
+fn pressure_and_cancellation_discard_warm_entries() {
+    let job = parse(
+        "application/json",
+        br#"{"model":"art","prompt":"blue","size":"256x256","seed":17,"steps":1}"#,
+        false,
+    )
+    .unwrap();
+    let cache = ImageStageCache::default();
+    let run = |surplus, cancel| {
+        cache.run(
+            &job,
+            &Manifest::Test,
+            "fast",
+            &std::sync::Arc::new(AtomicBool::new(cancel)),
+            surplus,
+        )
+    };
+    let cold = run(TEXT, false).unwrap();
+    let warm = run(TEXT, false).unwrap();
+    assert_eq!(cold["data"], warm["data"]);
+    assert_eq!(warm["oxe"]["stage_cache"][0]["hit"], true);
+    assert!(run(TEXT, true).is_err());
+    assert_eq!(
+        run(TEXT, false).unwrap()["oxe"]["stage_cache"][0]["hit"],
+        false
+    );
+    assert_eq!(
+        run(0, false).unwrap()["oxe"]["stage_cache"][0]["hit"],
+        false
+    );
+    assert!(cache.0.lock().unwrap().text.is_empty());
+}

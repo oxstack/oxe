@@ -100,7 +100,7 @@ fast_mode=true
 kind="image"
 model="{root}/image.json"
 """)
-    process = subprocess.Popen(["target/debug/oxe", "serve", "--config", config],
+    process = subprocess.Popen([Path(os.environ.get("CARGO_TARGET_DIR", "target")) / "debug/oxe", "serve", "--config", config],
                                env=dict(os.environ, HOME=str(root), OXE_SERVE_FAKE_MEMORY="1"))
     try:
         for _ in range(100):
@@ -131,8 +131,17 @@ model="{root}/image.json"
         request(gen, dict(job, model="oom"), status=503)
         invalid = request(gen, dict(job, model="ideogram:strict"), status=400)
         assert "requires 12 steps" in invalid["error"]["message"]
-        raw = png(request(gen, job), "fast")
-        assert png(request(gen, dict(job, model="art:fast")), "fast") == raw
+        cold = request(gen, job)
+        raw = png(cold, "fast")
+        assert cold["oxe"]["stage_cache"][0]["hit"] is False
+        warm = request(gen, dict(job, model="art:fast"))
+        assert png(warm, "fast") == raw
+        assert warm["oxe"]["stage_cache"][0]["hit"] is True
+        assert request(gen, dict(job, model="art:strict"))["oxe"]["stage_cache"][0]["hit"] is False
+        assert request("completions", chat)["timings"]["mode"] == "strict"
+        after_chat = request(gen, job)
+        assert png(after_chat, "fast") == raw
+        assert after_chat["oxe"]["stage_cache"][0]["hit"] is False
         png(request(gen, dict(job, model="enabled")), "fast")
         strict = png(request(gen, dict(job, model="art:strict")), "strict")
         assert png(request(gen, dict(job, model="reference")), "strict") == strict

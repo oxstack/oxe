@@ -306,3 +306,27 @@ fn gguf_header(path: &Path) -> Result<gguf::Header> {
         }
     }
 }
+
+pub(crate) const COMFY: &str = "model.diffusion_model.";
+
+impl Inventory {
+    // Keep the raw index intact for shard checks and physical tensor lookups.
+    pub(crate) fn comfy_view(&self) -> Result<Option<Self>> {
+        if !self.tensors.keys().any(|k| k.starts_with(COMFY)) {
+            return Ok(None);
+        }
+        let mut view = Self {
+            config: self.config.clone(),
+            model_index: self.model_index.clone(),
+            ..Self::default()
+        };
+        for (key, tensor) in &self.tensors {
+            let name = key.strip_prefix(COMFY).unwrap_or(key);
+            if name.starts_with(COMFY) || name.starts_with('.') {
+                return Err(Diagnostic::header("invalid ComfyUI tensor prefix"));
+            }
+            view.insert(name.into(), tensor.clone())?;
+        }
+        Ok(Some(view))
+    }
+}
