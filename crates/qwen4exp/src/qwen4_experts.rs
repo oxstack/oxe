@@ -925,6 +925,12 @@ struct Entry {
 unsafe impl Send for Entry {}
 unsafe impl Sync for Entry {}
 
+#[cfg(all(test, target_arch = "aarch64"))]
+thread_local! {
+    // Simulate completion immediately after the scheduler observes a pending read.
+    static PENDING_ONCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 impl Entry {
     const EMPTY: Self = Self {
         ptr: std::ptr::null(),
@@ -938,6 +944,10 @@ impl Entry {
     }
     #[inline]
     fn ready(&self) -> bool {
+        #[cfg(all(test, target_arch = "aarch64"))]
+        if PENDING_ONCE.replace(false) {
+            return false;
+        }
         // SAFETY: points into LayerPool::state which outlives every Entry.
         !self.state.is_null() && unsafe { (*self.state).load(Acquire) == READY }
     }
@@ -7020,24 +7030,26 @@ impl Qwen4Experts {
                             sh.b_io_reqs.sort_unstable_by_key(|r| r.off);
                         }
                         self.io.push_batch(&mut sh.b_io_reqs);
-                        // Order active slots resident-first so all threads crunch resident chunks while misses stream from NVMe.
-                        let mut ord_n = 0usize;
-                        for s in 0..TOP_K {
-                            let ent = sh.dec_entries[s];
-                            if !ent.is_empty() && ent.ready() {
-                                sh.dec_order[ord_n] = s as u8;
-                                ord_n += 1;
+                        // Classify each slot once. A read can complete during this scan;
+                        // checking readiness again could omit it and reuse a stale slot.
+                        let mut pending = [0u8; TOP_K];
+                        let (mut ready, mut deferred) = (0, 0);
+                        for (s, ent) in sh.dec_entries.iter().enumerate() {
+                            if ent.is_empty() {
+                                continue;
+                            }
+                            if ent.ready() {
+                                sh.dec_order[ready] = s as u8;
+                                ready += 1;
+                            } else {
+                                pending[deferred] = s as u8;
+                                deferred += 1;
                             }
                         }
+                        debug_assert_eq!(ready + deferred, n_active);
+                        sh.dec_order[ready..n_active].copy_from_slice(&pending[..deferred]);
                         sh.dec_active = n_active;
-                        sh.dec_all_ready = ord_n == n_active;
-                        for s in 0..TOP_K {
-                            let ent = sh.dec_entries[s];
-                            if !ent.is_empty() && !ent.ready() {
-                                sh.dec_order[ord_n] = s as u8;
-                                ord_n += 1;
-                            }
-                        }
+                        sh.dec_all_ready = deferred == 0;
                         if !pre_fetched
                             && l + 1 < pools.len()
                             && l + 1 < self.geom.len()
@@ -12749,8 +12761,7 @@ mod tests {
         scheduled_outputs(exp, ids, src, &[FG_EXP_BATCH])
     }
 
-    #[test]
-    fn gsq_mixed_verify_matches_single_token() {
+    fn gsq_engine(gate_w: W, down_w: W) -> Box<Qwen4Experts> {
         use W::*;
         fn matrix(w: W, rows: usize, k: usize, seed: usize) -> Vec<u8> {
             let mut raw: Vec<_> = (0..rows * w.row_bytes(k))
@@ -12791,6 +12802,64 @@ mod tests {
             }
             out
         }
+        let mut data = matrix(gate_w, FF_EXP, N_EMBD, 11);
+        let gate_bytes = data.len();
+        data.extend(matrix(gate_w, FF_EXP, N_EMBD, 37));
+        let down = matrix(down_w, N_EMBD, FF_EXP, 83);
+        let down_bytes = down.len();
+        data.extend(down);
+        let g = LayerGeom {
+            gate_w,
+            down_w,
+            gate_layout: ExpertLayout::for_weight(gate_w),
+            down_layout: ExpertLayout::for_weight(down_w),
+            gate_bytes,
+            down_bytes,
+            slot: data.len(),
+            record: data.len(),
+            base_off: 0,
+        };
+        test_engine(g, &data.repeat(TOP_K))
+    }
+
+    #[test]
+    fn t1_completion_during_scheduling_matches_q3k_verify() {
+        let exp = gsq_engine(W::Q3K, W::Q3K);
+        let ids: Vec<_> = (0..TOP_K as i32).collect();
+        let src: Vec<_> = (0..2 * N_EMBD)
+            .map(|i| ((i * 97 % 251) as f32 - 128.) / 128.)
+            .collect();
+        let verify = batch_outputs(&exp, &ids.repeat(2), &src);
+        let mut out = vec![f32::NAN; TOP_K * N_EMBD];
+        // One worker makes even a broken plan with duplicate slots race-free.
+        let call = FgExpertCall {
+            router: std::ptr::null(),
+            kind: FG_EXP_BATCH,
+            il: 0,
+            ith: 0,
+            nth: 1,
+            n_tokens: 1,
+            ids: ids.as_ptr(),
+            ids_nb1: TOP_K * 4,
+            src: src.as_ptr(),
+            src_nb1: N_EMBD * 4,
+            src_nb2: N_EMBD * 4,
+            dst: out.as_mut_ptr(),
+            dst_nb1: N_EMBD * 4,
+            dst_nb2: TOP_K * N_EMBD * 4,
+        };
+        PENDING_ONCE.set(true);
+        // SAFETY: one synchronous worker owns the output and all rows above.
+        unsafe { exp.run(&call) };
+        assert!(!PENDING_ONCE.get());
+        for (i, (a, b)) in out.iter().zip(&verify).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "element {i}: T=1 {a}, verify {b}");
+        }
+    }
+
+    #[test]
+    fn gsq_mixed_verify_matches_single_token() {
+        use W::*;
         // Union of gate/up and down pairs in the three pinned GGUF headers.
         for (gate_w, down_w) in [
             (Q2K, Q2K),
@@ -12811,24 +12880,7 @@ mod tests {
             (Q3K, Q4K),
             (Q4K, Iq4Xs),
         ] {
-            let mut data = matrix(gate_w, FF_EXP, N_EMBD, 11);
-            let gate_bytes = data.len();
-            data.extend(matrix(gate_w, FF_EXP, N_EMBD, 37));
-            let down = matrix(down_w, N_EMBD, FF_EXP, 83);
-            let down_bytes = down.len();
-            data.extend(down);
-            let g = LayerGeom {
-                gate_w,
-                down_w,
-                gate_layout: ExpertLayout::for_weight(gate_w),
-                down_layout: ExpertLayout::for_weight(down_w),
-                gate_bytes,
-                down_bytes,
-                slot: data.len(),
-                record: data.len(),
-                base_off: 0,
-            };
-            let mut exp = test_engine(g, &data.repeat(TOP_K));
+            let mut exp = gsq_engine(gate_w, down_w);
             let ids: Vec<_> = (0..TOP_K as i32).collect();
             let src: Vec<_> = (0..N_EMBD * MAX_DECODE_TOKENS)
                 .map(|i| ((i * 97 % 251) as f32 - 128.) / 128.)
