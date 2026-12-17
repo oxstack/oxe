@@ -175,6 +175,9 @@ pub fn run(args: &[String]) -> ! {
         }
         i += 1;
     }
+    if config == models_cmd::default_config_path() {
+        server::upgrade::migrate_models();
+    }
     let load = if allow_empty {
         models_cmd::load_or_empty
     } else {

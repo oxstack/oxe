@@ -2,13 +2,22 @@
 use model::dflash::{CandidateTree, TREE_DP_MAX_CAND};
 use model::spec_tree::Tree;
 
+pub(super) const LINUX_ARM: bool = cfg!(all(target_os = "linux", target_arch = "aarch64"));
+
+fn configured_width(value: Option<&str>, linux_arm: bool) -> Option<usize> {
+    match value {
+        None => linux_arm.then_some(10),
+        Some(v) => v.trim().parse().ok().filter(|n| (6..=16).contains(n)),
+    }
+}
+
 pub(super) fn budget() -> Option<usize> {
-    std::env::var("OXE_MTP_TREE")
-        .ok()?
-        .trim()
-        .parse()
-        .ok()
-        .filter(|n| (6..=16).contains(n))
+    let value = std::env::var_os("OXE_MTP_TREE");
+    configured_width(value.as_ref().map(|v| v.to_str().unwrap_or("")), LINUX_ARM)
+}
+
+pub(super) fn depth(pin: Option<usize>, calibrated: bool) -> usize {
+    pin.unwrap_or(if calibrated { 5 } else { 3 }).min(5)
 }
 
 /// A selected copy has already beaten the linear MTP rate estimate.
@@ -212,6 +221,31 @@ mod tests {
         plan.price_draft(1., 40.);
         assert_eq!(plan.beam(1, 3), [1, 2, 3]);
         assert_eq!(plan.pack(10, 5, |_, _| 1.).unwrap().tokens().len(), 4);
+    }
+
+    #[test]
+    fn linux_arm_defaults_require_resident_strict_greedy() {
+        let plan = |value, slots, temperature, strict| {
+            let width = configured_width(value, true)?;
+            cpu_width(
+                width,
+                slots == 256,
+                temperature == 0.0 && strict,
+                None,
+                4.,
+                false,
+            )
+        };
+        assert_eq!(plan(None, 256, 0., true), Some(10));
+        assert_eq!(plan(None, 255, 0., true), None);
+        assert_eq!(plan(None, 256, 0.7, true), None);
+        assert_eq!(plan(None, 256, 0., false), None);
+        assert_eq!(plan(Some("0"), 256, 0., true), None);
+        assert_eq!(plan(Some("7"), 256, 0., true), Some(7));
+        assert_eq!(configured_width(None, false), None);
+        assert_eq!(depth(None, true), 5);
+        assert_eq!(depth(Some(3), true), 3);
+        assert_eq!(depth(None, false), 3);
     }
 
     #[test]
