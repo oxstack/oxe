@@ -22,6 +22,8 @@ pub mod mlx;
 pub mod mtp_guard;
 pub mod oxe_engine;
 pub mod prefix_store;
+#[cfg(all(test, not(feature = "flash")))]
+mod qwen4_batch;
 #[cfg(feature = "flash")]
 pub mod qwen4_engine;
 pub mod responses;

@@ -6,6 +6,8 @@ pub mod extent_tree;
 mod native_sam;
 #[path = "proposal_spans.rs"]
 pub mod proposal_spans;
+#[path = "qwen4_batch.rs"]
+pub mod qwen4_batch;
 #[path = "route_repair.rs"]
 pub mod route_repair;
 use model::dflash::horizon;
