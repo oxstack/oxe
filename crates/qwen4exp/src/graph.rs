@@ -272,6 +272,7 @@ kernel_decls! {
     fn fg_ctx_metal_step_widths(c: *const FgCtx) -> u32;
     fn fg_ctx_profile_reset(c: *mut FgCtx);
     fn fg_ctx_timing(c: *mut FgCtx, out5: *mut f64, reset: c_int);
+    fn fg_ctx_set_dense(c:*mut FgCtx,on:c_int);
     fn fg_ctx_set_graph_reuse(c: *mut FgCtx, on: c_int);
     fn fg_selftest_exec(nth: c_int) -> c_int;
     fn fg_ctx_set_ex_pool_fn(c: *mut FgCtx, f: Option<FgExPoolRunFn>, pool_ud: *mut c_void);
@@ -611,6 +612,7 @@ pub struct GraphModel {
     _triple: Option<std::sync::Arc<::model::QwenTarget>>,
     pub(crate) m: *mut FgModel,
     pub maps: Vec<Mapped>,
+    _fast_arena: Option<crate::uring::Arena>,
     _dense_arena: Option<crate::uring::Arena>,
     dense_reads: Vec<DenseRead>,
     dense_repack: Vec<RepackJob>,
@@ -730,6 +732,13 @@ impl GraphModel {
     }
 
     pub fn qwen4_35b_from_weights(weights: &gguf::qwen4::Weights) -> Result<Self, String> {
+        Self::qwen4_with_dense(weights, None)
+    }
+
+    pub fn qwen4_with_dense(
+        weights: &gguf::qwen4::Weights,
+        dense: Option<&oxw::Cache>,
+    ) -> Result<Self, String> {
         use std::os::unix::fs::FileExt;
         // Shard holding the 11.5 GiB PLE n-gram table stays MADV_RANDOM (16 tiny rows/tok);
         // Keep mmap'd shards on MADV_RANDOM so uncached expert or PLE lookups do not trigger
@@ -881,6 +890,79 @@ impl GraphModel {
             repack_dense(arena, &repack_jobs);
         }
 
+        // Separate lifetime from the replayable source arena. Never replay
+        // a GGUF range into a smaller K-block allocation on wake.
+        let mut fast_jobs = Vec::new();
+        let mut fast_arena = None;
+        if let Some(cache) = dense {
+            let total = cache
+                .tensors()
+                .try_fold(0usize, |sum, (_, b)| sum.checked_add(b.len()))
+                .ok_or("dense size overflow")?;
+            if total == 0
+                || total > 2 << 30
+                || crate::pf_plan::mem_available_bytes()
+                    .is_none_or(|n| n < total as u64 + (3 << 30))
+            {
+                return Err("insufficient memory for additional fast dense arena".into());
+            }
+            let arena = crate::uring::Arena::new(total, false).map_err(|e| e.to_string())?;
+            let region = regions.len() as i32;
+            regions.push(FgRegion {
+                base: arena.ptr.cast(),
+                size: arena.len,
+            });
+            // SAFETY: fresh, uniquely owned arena sized by checked summation.
+            let dst = unsafe { std::slice::from_raw_parts_mut(arena.ptr, total) };
+            let mut off = 0;
+            for (e, b) in cache.tensors() {
+                if !matches!(e.ty, 12 | 14)
+                    || e.layout != oxw::Layout::Raw
+                    || e.dims[2..] != [1, 1]
+                    || !e.dims[1].is_multiple_of(8)
+                {
+                    return Err("invalid fast projection".into());
+                }
+                dst[off..off + b.len()].copy_from_slice(b);
+                let mut add = |name: &str, rows: u64, offset: usize| -> Result<(), String> {
+                    let k = e.dims[0];
+                    if !weights.tensors.iter().any(|(_, t)| {
+                        t.name == name
+                            && t.shape == [k, rows]
+                            && oxw::is_fast_dense_backbone_tensor(name, &[k, rows, 1, 1], t.ty)
+                    }) {
+                        return Err(format!("unmatched fast projection: {name}"));
+                    }
+                    let key = CString::new(format!("fast.{name}")).map_err(|e| e.to_string())?;
+                    fast_jobs.push((names.len(), e.ty, offset, k as usize, rows as usize));
+                    refs.push(FgTensorRef {
+                        name: key.as_ptr(),
+                        ty: e.ty as i32,
+                        ne: [k as i64, rows as i64, 1, 1],
+                        data: dst[offset..].as_mut_ptr().cast(),
+                        region,
+                    });
+                    names.push(key);
+                    Ok(())
+                };
+                if let Some(prefix) = e.name.strip_suffix("attn_qkv_gate.weight") {
+                    if e.dims != [2048, 12288, 1, 1] {
+                        return Err("invalid fused QKV".into());
+                    }
+                    add(&format!("{prefix}attn_qkv.weight"), 8192, off)?;
+                    add(
+                        &format!("{prefix}attn_gate.weight"),
+                        4096,
+                        off + b.len() / 3 * 2,
+                    )?;
+                } else {
+                    add(&e.name, e.dims[1], off)?
+                }
+                off += b.len();
+            }
+            repack_dense(&arena, &fast_jobs);
+            fast_arena = Some(arena);
+        }
         let ple = FgPle {
             mult: weights.multipliers,
             head_offsets: weights.offsets,
@@ -896,10 +978,11 @@ impl GraphModel {
             // between requests without invalidating the Metal view.
             unsafe { fg_model_prepare_metal_ple(model.m, available) };
         }
+        model._fast_arena = fast_arena;
         model.cold_mmap_ranges = cold_mmap_ranges;
         model.repacked_output = repacked_output;
         #[cfg(target_arch = "aarch64")]
-        for (name_idx, _, _, _, _) in &repack_jobs {
+        for (name_idx, _, _, _, _) in repack_jobs.iter().chain(&fast_jobs) {
             // SAFETY: valid model and CString owned by model._names.
             let rc = unsafe { fg_model_mark_repacked(model.m, model._names[*name_idx].as_ptr()) };
             assert_eq!(rc, 0, "fg_model_mark_repacked failed");
@@ -1033,6 +1116,7 @@ impl GraphModel {
             },
             m,
             maps,
+            _fast_arena: None,
             _dense_arena: dense_arena,
             dense_reads: Vec::new(),
             dense_repack: Vec::new(),
@@ -1580,6 +1664,11 @@ pub struct Dump {
 }
 
 impl GraphCtx {
+    pub fn set_dense(&mut self, on: bool) {
+        // SAFETY: exclusive idle context, both weight sets owned by GraphModel.
+        unsafe { fg_ctx_set_dense(self.c, on as c_int) }
+    }
+
     /// A context of `n_ctx` positions; panics when the C side cannot allocate it (CLI tools). Servers use
     /// [`GraphCtx::try_new`].
     pub fn new(m: &GraphModel, n_ctx: u32) -> GraphCtx {

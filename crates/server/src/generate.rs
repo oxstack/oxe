@@ -316,6 +316,32 @@ pub fn collect_strict_tokens(tok: &Tokenizer) -> Vec<u32> {
 /// - `1` (`TOKEN_LOCK_TIGHT`): identifiers with `_`, CamelCase, or capitalized tokens.
 /// - `2` (`TOKEN_LOCK_NORMAL`): lowercase prose / whitespace.
 pub fn build_token_lock_tiers(tok: &Tokenizer) -> Vec<u8> {
+    build_lock_table(tok, false)
+}
+
+fn prose_tier(piece: &[u8]) -> u8 {
+    // Only ordinary letter pieces with optional spaces can relax. Reject
+    // incomplete UTF-8, punctuation, controls, numbers and whitespace alone.
+    if std::str::from_utf8(piece)
+        .is_ok_and(|s| !s.trim().is_empty() && s.chars().all(|c| c == ' ' || c.is_alphabetic()))
+    {
+        classify_token_piece_tier(piece)
+    } else {
+        TOKEN_LOCK_HARD
+    }
+}
+
+#[test]
+fn dense_syntax_locks() {
+    for s in [
+        "12", "foo.bar", "{", "}", ":", "=>", "!", "\n", "’", "</think>", " return", "null",
+    ] {
+        assert_eq!(prose_tier(s.as_bytes()), TOKEN_LOCK_HARD);
+    }
+    assert_eq!(prose_tier(b" calm"), TOKEN_LOCK_NORMAL);
+}
+
+pub(crate) fn build_lock_table(tok: &Tokenizer, syntax: bool) -> Vec<u8> {
     let n_vocab = tok.n_vocab();
     let mut table = vec![0u8; n_vocab.div_ceil(4)];
     let strict = collect_strict_tokens(tok);
@@ -359,7 +385,13 @@ pub fn build_token_lock_tiers(tok: &Tokenizer) -> Vec<u8> {
                 } else {
                     buf.extend_from_slice(raw.as_bytes());
                 }
-                classify_token_piece_tier(&buf)
+                if syntax {
+                    prose_tier(&buf)
+                } else {
+                    classify_token_piece_tier(&buf)
+                }
+            } else if syntax {
+                TOKEN_LOCK_HARD
             } else {
                 TOKEN_LOCK_NORMAL
             }

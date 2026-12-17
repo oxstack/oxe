@@ -393,3 +393,19 @@ Read only by tests, ignored tests and benches, never by a serving process.
 |---|---|---|---|---|
 | `OXE_CONSTRAINED_TREE` | server/src/json_ff.rs | `auto` (default), `on`, `off` | Auto and on enable legal-row projection and up to 16 provisional lanes for strict JSON Schema decoding with JSON fast-forward. Off retains full-head masking. Unsupported engines fall back. | experiment |
 | `OXE_CONSTRAINED_ROWS` | server/src/json_ff.rs | 0–2048 (default 2048) | Maximum legal set size per decision. Zero disables projection. Unrestricted string bodies use full logits. | experiment |
+
+### Experimental Qwen4-35B fast decode (1 + 3)
+
+- `OXE_FAST_DENSE_OXW` selects an immutable local OXW1 sidecar. Build with
+  `oxw compile-fast-dense --profile q4k MODEL.gguf NEW.oxw` (or `q6k`).
+  The printed SHA-256 identifies the source, target and hashed directory.
+  Use the first shard. Keep all files immutable until shutdown. Loading
+  hashes every shard and reserves an extra resident arena (2 GiB cap).
+  Strict prefill and strict decode always select source tensors.
+  Leave unset for source precision. Enable the experimental alias explicitly
+  with `--fast-alias demo:fast` and request it by name.
+- `OXE_FAST_DENSE_DELTA` overrides the Qwen4 fast greedy margin (default
+  0.20 logits, clamped to 0–0.35, Gap12 cutoff 1.0). Zero disables
+  relaxation. Both winners and candidates must pass the syntax locks.
+  Both MoE pruning thresholds are zero. These are sweep defaults pending
+  live qualification. No speed or quality guarantee is implied.

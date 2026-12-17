@@ -8,6 +8,7 @@ description = "Qwen3.8-Flash-Next (qwen4exp) M0 timing prototype: multi-shard GG
 build = "build.rs"
 
 [dependencies]
+oxw = { path = "../oxw" }
 model = { path = "../model", optional = true, features = ["hyperdrive"] }
 gguf = { path = "../gguf" }
 oxe2 = { path = "../../tools/oxe2" }

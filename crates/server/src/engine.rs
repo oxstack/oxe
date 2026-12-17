@@ -280,6 +280,9 @@ pub trait Engine: Send + 'static {
     /// v0.5.11: 2-bit packed token lock tier table (`ceil(n_vocab / 4)` bytes, <= 64 KiB for
     /// 256K vocab): `0` = HARD_LOCK, `1` = TIGHT, `2` = NORMAL. Passed once at worker startup.
     fn set_token_lock_tiers(&mut self, _tiers: &[u8]) {}
+    fn hard_lock_syntax(&self) -> bool {
+        false
+    }
     /// W2 opt-in backend teardown while the worker owns its engine exclusively.
     /// Must complete before the process exits; ordinary engines own no devices.
     fn release_accelerators(&mut self) {}

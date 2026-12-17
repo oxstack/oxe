@@ -162,6 +162,44 @@ pub(super) struct Streams<'a> {
     pub silent_groups: u64,
 }
 
+impl Kind {
+    /// Reference GGML row order for one complete K superblock.
+    pub fn dequant_block(self, b: &[u8]) -> Option<[f32; 256]> {
+        if b.len() != self.size() {
+            return None;
+        }
+        let mut out = [0.; 256];
+        for g in 0..self.groups() {
+            let (lo, s, hi, t) = self.coords(g);
+            match self {
+                Self::Q4 => {
+                    let a = &b[4..16];
+                    let (sc, m) = if g < 4 {
+                        (a[g] & 63, a[g + 4] & 63)
+                    } else {
+                        (
+                            (a[g + 4] & 15) | ((a[g - 4] >> 6) << 4),
+                            (a[g + 4] >> 4) | ((a[g] >> 6) << 4),
+                        )
+                    };
+                    for i in 0..32 {
+                        out[32 * g + i] =
+                            half(b[0], b[1]) * sc as f32 * ((b[lo + i] >> s) & 15) as f32
+                                - half(b[2], b[3]) * m as f32;
+                    }
+                }
+                Self::Q6 => {
+                    for i in 0..16 {
+                        let q = ((b[lo + i] >> s) & 15) | (((b[hi + i] >> t) & 3) << 4);
+                        out[16 * g + i] =
+                            half(b[208], b[209]) * b[192 + g] as i8 as f32 * (q as f32 - 32.);
+                    }
+                }
+            }
+        }
+        Some(out)
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
