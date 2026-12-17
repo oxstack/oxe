@@ -1,7 +1,7 @@
 [workspace]
 exclude = ["apps/oxe-arcade"]
 resolver = "2"
-members = ["crates/oxw", "crates/oxe-control", "crates/oxe-safetensors", "crates/oxe-ane", "crates/audio-realtime", "crates/metal", "crates/gpu", "tools/oxe2", "crates/kernels-sys", "crates/int8-gemm", "crates/image-dit", "crates/image-flow", "crates/image-vae", "crates/image-npu", "crates/gguf", "crates/sched", "crates/model", "crates/oxe-cli", "crates/tokenizer", "crates/chat", "crates/server", "crates/qwen4exp", "crates/oxn", "crates/qwen3-te", "crates/memlat", "crates/supervisor", "crates/oxe-mesh"]
+members = ["crates/oxw", "crates/oxe-control", "crates/oxe-safetensors", "crates/oxe-ane", "crates/audio-realtime", "crates/metal", "crates/gpu", "tools/oxe2", "crates/kernels-sys", "crates/int8-gemm", "crates/image-spec", "crates/image-dit", "crates/image-flow", "crates/image-vae", "crates/image-npu", "crates/gguf", "crates/sched", "crates/model", "crates/oxe-cli", "crates/tokenizer", "crates/chat", "crates/server", "crates/qwen4exp", "crates/oxn", "crates/qwen3-te", "crates/memlat", "crates/supervisor", "crates/oxe-mesh"]
 
 [workspace.package]
 version = "0.9.0"
