@@ -10,9 +10,16 @@ pub enum Mode {
 }
 impl Mode {
     pub fn from_env() -> Self {
-        match std::env::var("OXE_SILICON_ROUTER").as_deref() {
-            Ok("auto") => Self::Auto,
-            Ok("strict") => Self::Strict,
+        Self::parse(
+            std::env::var("OXE_SILICON_ROUTER")
+                .as_deref()
+                .unwrap_or_default(),
+        )
+    }
+    fn parse(value: &str) -> Self {
+        match value.trim() {
+            s if s.eq_ignore_ascii_case("auto") => Self::Auto,
+            s if s.eq_ignore_ascii_case("strict") => Self::Strict,
             _ => Self::Off,
         }
     }
@@ -263,6 +270,7 @@ impl VulkanAdmission {
 pub struct SiliconProfile {
     platform: Platform,
     budget: f64,
+    reserved_host_worker: bool,
     rows: Vec<Row>,
 }
 impl SiliconProfile {
@@ -274,8 +282,15 @@ impl SiliconProfile {
             } else {
                 0.
             },
+            reserved_host_worker: false,
             rows: Vec::new(),
         }
+    }
+    /// The caller has excluded one host worker from the verification team
+    /// and measured both jobs with that placement.
+    pub fn with_reserved_host_worker(mut self) -> Self {
+        self.reserved_host_worker = true;
+        self
     }
     fn index(&self, step: Step) -> Result<usize, usize> {
         self.rows.binary_search_by_key(&step, |r| r.step)
@@ -481,11 +496,14 @@ impl SiliconRouter {
         };
         for (i, job) in jobs.iter().take(64).enumerate() {
             use Stage::*;
+            let separate_host = self.profile.reserved_host_worker
+                && job.unit.lane() == 0
+                && matches!(job.step.stage, HostPrep | PleGather);
             if !matches!(
                 job.step.stage,
                 HostPrep | Draft | PleGather | Router | BackgroundPrefill
             ) || (job.step.stage == BackgroundPrefill && self.mode == Mode::Strict)
-                || foreground.unit.lane() == job.unit.lane()
+                || (foreground.unit.lane() == job.unit.lane() && !separate_host)
             {
                 continue;
             }
@@ -970,6 +988,32 @@ mod tests {
         assert_eq!(r.counters.get(BackgroundPrefill, HexagonHmx).actual_ms, 22.);
     }
 
+    #[test]
+    fn reserved_host_prep_and_modes() {
+        for (value, expected) in [
+            ("  AUTO ", Mode::Auto),
+            ("Strict", Mode::Strict),
+            ("off", Mode::Off),
+            ("", Mode::Off),
+            ("invalid", Mode::Off),
+        ] {
+            assert_eq!(Mode::parse(value), expected);
+        }
+        let mut p = SiliconProfile::new(Platform::Snapdragon, 100.);
+        let verify = step(Verify, 1, 256, Resident);
+        let prep = step(HostPrep, 1, 256, Resident);
+        add(&mut p, verify, OryonCpu, cost(25., 90.));
+        add(&mut p, prep, OryonCpu, cost(0.5, 5.));
+        let a = Session::new(OryonCpu, OryonCpu, OryonCpu, OryonCpu, 1, 1).unwrap();
+        let mut r = SiliconRouter::new(p, Mode::Strict);
+        let x = r.plan_step(&a, verify).unwrap();
+        let y = r.plan_step(&a, prep).unwrap();
+        assert_eq!(r.plan_concurrent_overlap(&x, &[y]).mask, 0);
+        let mut reserved = SiliconRouter::new(r.profile.with_reserved_host_worker(), Mode::Strict);
+        assert_eq!(reserved.plan_concurrent_overlap(&x, &[y]).mask, 1);
+        reserved.observe(x, cost(25., 96.));
+        assert_eq!(reserved.plan_concurrent_overlap(&x, &[y]).mask, 0);
+    }
     #[test]
     fn capability_and_table_limits() {
         let mut p = SiliconProfile::new(Platform::Snapdragon, 100.);

@@ -66,7 +66,9 @@ overlap and known peak demand only increases within a profile.
 `plan_concurrent_overlap` returns a bit mask over the first 64 independent
 jobs in priority order. One side lane executes them serially. Each job must
 fit in the remaining verification window, use a different execution lane,
-and fit the shared GB/s budget together with verification. Replan before
+and fit the shared GB/s budget together with verification. CPU verification
+may overlap host prep or PLE only with a separately reserved worker and
+timings for that placement. Replan before
 each submission. A spike can withdraw the next admission, never cancel an
 in-flight device command. The caller must enforce dependencies, disjoint
 state, memory headroom and existing device leases. Saved ms is a prediction
