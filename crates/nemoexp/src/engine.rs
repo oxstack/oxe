@@ -300,7 +300,7 @@ impl NemoSession {
         }
         let s = self.graph.s;
         let mut jobs = vec![];
-        let sidecar = {
+        let (sidecar, readers) = {
             let arena = self.graph.shared.lock()?;
             let mut remaining = arena.cache.limits();
             let mut seen = vec![false; 41 * s.experts];
@@ -320,7 +320,7 @@ impl NemoSession {
                     jobs.push((k, expert.clone()));
                 }
             }
-            arena.cache.sidecar.clone()
+            (arena.cache.sidecar.clone(), arena.cache.readers.clone())
         };
         // The separate producer may block on a full queue without delaying
         // demand I/O. Dropping the receiver cancels outstanding warmup.
@@ -329,13 +329,35 @@ impl NemoSession {
         let worker = std::thread::Builder::new()
             .name("nano-warm".into())
             .spawn(move || {
-                for (k, expert) in jobs {
-                    let Ok(bytes) = crate::cache::load_hint(k, &expert, s, sidecar.as_deref())
-                    else {
-                        break;
-                    };
-                    if tx.send((k, bytes)).is_err() {
-                        break;
+                use rayon::prelude::*;
+                // One wave in flight. Keep blocking sends off the demand pool
+                // and publish in hint order, even when reads finish out of order.
+                let Some(sidecar) = sidecar else {
+                    // Raw conversion stays on the producer, leaving demand workers free.
+                    for (k, expert) in jobs {
+                        let Ok(bytes) = crate::cache::load_hint(k, &expert, s, None) else {
+                            return;
+                        };
+                        if tx.send((k, bytes)).is_err() {
+                            return;
+                        }
+                    }
+                    return;
+                };
+                for chunk in jobs.chunks(readers.current_num_threads()) {
+                    let loaded = readers.install(|| {
+                        chunk
+                            .par_iter()
+                            .map(|(k, expert)| {
+                                crate::cache::load_hint(*k, expert, s, Some(&sidecar))
+                            })
+                            .collect::<Vec<_>>()
+                    });
+                    for ((k, _), result) in chunk.iter().zip(loaded) {
+                        let Ok(bytes) = result else { return };
+                        if tx.send((*k, bytes)).is_err() {
+                            return;
+                        }
                     }
                 }
             })
