@@ -19,7 +19,7 @@ impl Source {
         let file = File::open(path).map_err(|e| e.to_string())?;
         Self::from_file(path, file)
     }
-    pub fn from_file(path: &Path, file: File) -> Result<Arc<Self>> {
+    pub fn from_file(_path: &Path, file: File) -> Result<Arc<Self>> {
         let size = file.metadata().map_err(|e| e.to_string())?.len();
         #[cfg(target_os = "linux")]
         let direct = {
@@ -27,7 +27,7 @@ impl Source {
             File::options()
                 .read(true)
                 .custom_flags(libc::O_DIRECT)
-                .open(path)
+                .open(_path)
                 .ok()
                 .filter(|f| {
                     let a = f.metadata().ok();
