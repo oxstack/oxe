@@ -1999,6 +1999,17 @@ fn env_usize(key: &str) -> Option<usize> {
     std::env::var(key).ok().and_then(|v| v.trim().parse().ok())
 }
 
+// Fused selection is monotone in both position and width. Only scan
+// back near a cutoff or when the one-lane cutoff is higher.
+fn fused_stable_width(pos: usize, mut n: usize, fused_at: impl Fn(usize, usize) -> bool) -> usize {
+    if n > 1 && !fused_at(pos, 1) {
+        while n > 1 && fused_at(pos + n - 1, n) {
+            n -= 1;
+        }
+    }
+    n
+}
+
 pub fn padded_n_kv(pos: usize, n_ctx: usize) -> usize {
     n_ctx.min(256usize.max((pos + 1).div_ceil(256) * 256))
 }
@@ -3824,6 +3835,19 @@ impl<'a> Engine<'a> {
     /// Tokens one `verify` run may carry.
     pub fn verify_lanes(&self) -> usize {
         self.n_slots
+    }
+
+    /// Safe width for the next speculative decode, including the root. Attention
+    /// uses the last position for every lane. Bound the longest possible chain
+    /// before drafting so even a narrower tree selects the plain step's kernel.
+    pub fn speculative_lanes(&self) -> usize {
+        self.speculative_lanes_at(self.pos(), self.verify_lanes())
+    }
+
+    /// Packed sequences have independent positions and lane budgets.
+    pub fn speculative_lanes_at(&self, pos: usize, budget: usize) -> usize {
+        let n = budget.min(MAX_LANES).min(self.n_ctx.saturating_sub(pos));
+        fused_stable_width(pos, n, |last, lanes| self.fused_at(last, lanes))
     }
 
     /// Lanes one `mtp_run` may carry (0 without an MTP head).
@@ -14187,8 +14211,7 @@ impl NanbeigeSpecDriver {
         out.clear();
         let pos0 = eng.pos();
         self.sync(pos0);
-        let rem = eng.n_ctx.saturating_sub(pos0 + 1);
-        let max_lanes_draft = eng.n_slots.saturating_sub(1).min(rem);
+        let max_lanes_draft = eng.speculative_lanes().saturating_sub(1);
         if max_lanes_draft == 0 {
             let g = eng.step(pool, token0);
             self.sam.extend(token0);
@@ -16490,6 +16513,91 @@ mod w5c_tests {
             assert!(same_bits(eng_lo.logits(), ref2.logits()));
         }
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn split_loop_attn_invariant_widths() {
+        for single in [1024, 1280] {
+            let fused = |last, n| {
+                let kv = padded_n_kv(last, 2048);
+                kv >= 1024 && (n > 1 || kv >= single)
+            };
+            for pos in 736..1056 {
+                for budget in 1..=MAX_LANES {
+                    let width = fused_stable_width(pos, budget, fused);
+                    assert!((1..=budget).contains(&width));
+                    for n in 1..=width {
+                        let last = pos + n - 1;
+                        assert_eq!(fused(last, n), fused(pos, 1));
+                        assert_eq!(fused(last, n), fused(last, 1));
+                    }
+                    if width < budget {
+                        assert_ne!(fused(pos + width, width + 1), fused(pos, 1));
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn split_loop_attn_invariant_nanbeige_speculative_boundary() {
+        let dir = std::env::temp_dir().join(format!("oxe-nb-boundary-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("nanbeige.gguf");
+        write_nanbeige_mini_model(&path, false);
+        let (plan, ws, pool) = load_test_parts(&path, 2);
+        let make = || {
+            let mut eng = Engine::with_options(
+                &plan,
+                &ws,
+                EngineConfig {
+                    n_ctx: 1024,
+                    ..cfg512()
+                },
+                EngineOptions {
+                    verify_lanes: 12,
+                    mtp: None,
+                    kv_type: Some(KvType::KV8),
+                },
+            )
+            .unwrap();
+            eng.set_kv8_fused(true);
+            eng.set_attn_fused(true);
+            eng.set_attn_fused_min_kv(1024, 1024);
+            eng.prefill(&pool, &[2; 762], 128).unwrap();
+            eng
+        };
+        let plain = make();
+        let batch = make();
+        assert!(!batch.split_loop_attn_invariant(762, 11, 12));
+        for (pos, width) in [(762, 6), (767, 1), (768, 12)] {
+            assert_eq!(batch.pos(), pos);
+            assert_eq!(batch.speculative_lanes(), width);
+            assert!(batch.split_loop_attn_invariant(pos, width - 1, width));
+            for n in 1..=width {
+                let fused = batch.fused_at(pos + n - 1, n);
+                for lane in pos..pos + n {
+                    assert_eq!(fused, plain.fused_at(lane, 1));
+                    assert_eq!(fused, lane >= 768);
+                }
+            }
+            let (_, active) =
+                batch.verify_with_survivals(&pool, &[7; 12][..width], None, &[1.; 12][..width]);
+            assert_eq!(active, width);
+            // Simulate partial acceptance, then the final plain step before fusion.
+            let keep = if pos == 762 { 5 } else { width };
+            for lane in 0..keep {
+                plain.step(&pool, 7);
+                assert!(
+                    same_bits(batch.logits_lane(lane), plain.logits()),
+                    "position {}",
+                    pos + lane
+                );
+            }
+            batch.commit(keep);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

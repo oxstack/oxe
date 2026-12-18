@@ -1050,8 +1050,7 @@ impl MtpDriver {
         let k = self
             .depth
             .min(4)
-            .min(eng.verify_lanes() - 1)
-            .min(eng.n_ctx.saturating_sub(p + 1));
+            .min(eng.speculative_lanes().saturating_sub(1));
         self.flush(eng, pool, eng.mtp_lanes() - 1);
         if k == 0 {
             let g = eng.step(pool, x);
