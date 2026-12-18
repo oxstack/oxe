@@ -239,6 +239,9 @@ impl NemoSession {
         self.graph.shared.arena.lock().unwrap().cache.profile()
     }
     pub fn preload(&mut self, profile: &[u8]) -> Result<usize> {
+        self.preload_owned(profile, |_| true)
+    }
+    fn preload_owned(&mut self, profile: &[u8], local: impl Fn(usize) -> bool) -> Result<usize> {
         let mut arena = self.graph.shared.lock()?;
         let data = profile
             .strip_prefix(b"NEMOLF01")
@@ -265,7 +268,7 @@ impl NemoSession {
             if std::mem::replace(&mut seen[k], true) {
                 return Err("duplicate Nano expert".into());
             }
-            if jobs.len() < arena.cache.capacity() {
+            if local(k / n) && jobs.len() < arena.cache.capacity() {
                 jobs.push((k, u32::from_le_bytes(*count), expert.clone()))
             }
         }

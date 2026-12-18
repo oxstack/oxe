@@ -265,6 +265,11 @@ impl Cache {
     pub fn hidden(&self) -> usize {
         self.s.hidden
     }
+    #[cfg(test)]
+    pub(crate) fn touched(&self, b: usize) -> bool {
+        (b * self.s.experts..(b + 1) * self.s.experts)
+            .any(|k| self.count[k] != 0 || self.age[k] != 0 || self.slots.contains_key(&k))
+    }
     pub fn resident(&self, b: usize, id: usize) -> bool {
         self.slots.contains_key(&(b * self.s.experts + id))
     }

@@ -370,14 +370,14 @@ fn moe(
     mixer: impl FnOnce(&mut Stats) -> Batch + Send,
 ) -> Result<Batch> {
     // Block 40 is proposal-only. Teacher forcing ends at KV append.
-    // Fleet partitions pin all experts across the two peers. Filtering
-    // against just the local cache would drop the remote draft routes.
+    // Fleet drafts evaluate every route, including cold local MTP experts.
     let resident_only = b == 40 && remote.is_none();
     if resident_only {
         assert_eq!(r.len(), 1);
     }
-    let distributed = remote.is_some();
-    let route = || -> Result<_> {
+    let streaming = remote.as_ref().is_some_and(|peer| peer.streams(b));
+    let distributed = remote.is_some() && !streaming;
+    let mut route = || -> Result<_> {
         let bias = &w.v["exp_probs_b.bias"];
         let mut ids = vec![];
         let mut weights = vec![];
@@ -413,7 +413,7 @@ fn moe(
     };
     let project = || w.m["ffn_latent_down"].apply(&r);
     let shared_expert = |timing: &mut Stats| ffn(w, &mixer(timing), true);
-    let (mut shared, sum) = if let Some(peer) = remote {
+    let (mut shared, sum) = if let Some(peer) = remote.as_mut().filter(|_| distributed) {
         // Send the latent rows before computing the shared and local experts.
         let (routes, latent) = rayon::join(route, project);
         let (ids, weights, _) = routes?;
@@ -428,9 +428,13 @@ fn moe(
         })?
     } else {
         let mut timing = Stats::default();
-        let (routes, (latent, shared)) = rayon::join(route, || {
-            rayon::join(project, || shared_expert(&mut timing))
-        });
+        let mix = || rayon::join(project, || shared_expert(&mut timing));
+        // Launch local fleet reads before entering the mixer.
+        let (routes, (latent, shared)) = if streaming {
+            (route(), mix())
+        } else {
+            rayon::join(route, mix)
+        };
         stats.gdp += timing.gdp;
         stats.dsa += timing.dsa;
         let (ids, weights, pending) = routes?;
