@@ -177,14 +177,25 @@ fn redact(v: &mut Value) {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Action {
+    Install,
+    Check,
+    Remove,
+}
+
 // Only touch named children and named array members. A pre-existing identical
 // entry is still unowned. Never adopt it on install or delete it on removal.
-fn edit(root: &mut Value, add: &Value, original: &Value, remove: bool) -> Result<()> {
+fn edit(root: &mut Value, add: &Value, original: &Value, action: Action) -> Result<()> {
+    let remove = action != Action::Install;
     let obj = root.as_object_mut().ok_or(INVALID)?;
     for (key, entries) in add.as_object().ok_or(INVALID)? {
+        if action == Action::Remove && !obj.contains_key(key) {
+            continue;
+        }
         if key == "mcp" && entries.get("servers").is_some() {
             let group = obj.entry(key).or_insert(json!({}));
-            edit(group, entries, &original[key], remove)?;
+            edit(group, entries, &original[key], action)?;
             if remove
                 && group.as_object().is_some_and(|m| m.is_empty())
                 && original.get(key).is_none()
@@ -215,7 +226,12 @@ fn edit(root: &mut Value, add: &Value, original: &Value, remove: bool) -> Result
                     .enumerate()
                     .filter(|(_, v)| v["name"] == item["name"]);
                 if remove {
-                    let (i, v) = matches.next().ok_or(CONFLICT)?;
+                    let Some((i, v)) = matches.next() else {
+                        if action == Action::Remove {
+                            continue;
+                        }
+                        return Err(CONFLICT.into());
+                    };
                     if v != item || matches.next().is_some() {
                         return Err(CONFLICT.into());
                     }
@@ -235,6 +251,9 @@ fn edit(root: &mut Value, add: &Value, original: &Value, remove: bool) -> Result
                 .ok_or(CONFLICT)?;
             for (name, item) in entries.as_object().ok_or(INVALID)? {
                 if remove {
+                    if action == Action::Remove && !map.contains_key(name) {
+                        continue;
+                    }
                     if map.remove(name).as_ref() != Some(item) {
                         return Err(CONFLICT.into());
                     }
@@ -251,20 +270,31 @@ fn edit(root: &mut Value, add: &Value, original: &Value, remove: bool) -> Result
     Ok(())
 }
 
-fn codex(raw: &str, add: &Value, original: &str, remove: bool) -> Result<String> {
+fn codex(raw: &str, add: &Value, original: &str, action: Action) -> Result<String> {
+    let remove = action != Action::Install;
     use toml_edit::{DocumentMut, Item, Table};
     let mut doc = raw.parse::<DocumentMut>().map_err(|_| INVALID)?;
     let before = original.parse::<DocumentMut>().map_err(|_| INVALID)?;
     let expected = toml_edit::ser::to_document(add).map_err(|_| INVALID)?;
     for (key, value) in expected.iter() {
+        if action == Action::Remove && !doc.contains_key(key) {
+            continue;
+        }
         if value.is_str() {
+            let conflict = || {
+                let advice = match action {
+                    Action::Install => "Back up the file, remove the existing top-level setting and retry setup.",
+                    Action::Check | Action::Remove => "Restore the installed setting or remove the key and run `oxe setup codex --uninstall`.",
+                };
+                format!("conflict: `{key}` in ~/.codex/config.toml. {advice}")
+            };
             if remove {
                 if doc.get(key).and_then(Item::as_str) != value.as_str() {
-                    return Err(CONFLICT.into());
+                    return Err(conflict());
                 }
                 doc.remove(key);
             } else if doc.insert(key, value.clone()).is_some() {
-                return Err(CONFLICT.into());
+                return Err(conflict());
             }
         } else {
             let group = doc
@@ -273,6 +303,9 @@ fn codex(raw: &str, add: &Value, original: &str, remove: bool) -> Result<String>
                 .as_table_like_mut()
                 .ok_or(CONFLICT)?;
             if remove {
+                if action == Action::Remove && !group.contains_key("oxe") {
+                    continue;
+                }
                 let actual = group.remove("oxe").ok_or(CONFLICT)?;
                 let mut one = DocumentMut::new();
                 one.insert("oxe", actual);
@@ -291,8 +324,13 @@ fn codex(raw: &str, add: &Value, original: &str, remove: bool) -> Result<String>
     Ok(doc.to_string())
 }
 
+fn empty_yaml(raw: &str) -> bool {
+    raw.lines()
+        .all(|line| line.trim().is_empty() || line.trim_start().starts_with('#'))
+}
+
 fn parse(raw: &str, yaml: bool) -> Result<Value> {
-    if raw.trim().is_empty() {
+    if raw.trim().is_empty() || (yaml && empty_yaml(raw)) {
         Ok(json!({}))
     } else if yaml {
         serde_yaml_ng::from_str(raw).map_err(|_| INVALID.into())
@@ -301,16 +339,102 @@ fn parse(raw: &str, yaml: bool) -> Result<Value> {
     }
 }
 
-fn render(spec: &Spec, raw: &str, before: &str, remove: bool) -> Result<String> {
+// Keep existing block sequences in place. A JSON object is a YAML flow mapping,
+// so each owned item can be inserted and removed as one complete line. Always
+// verify the result against the structural edit before writing it.
+fn continue_yaml(raw: &str, add: &Value, expected: &Value, action: Action) -> Result<String> {
+    let newline = if raw.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut candidate = raw.to_owned();
+    if !candidate.is_empty() && !candidate.ends_with('\n') {
+        candidate.push_str(newline);
+    }
+    for (key, value) in add.as_object().ok_or(INVALID)? {
+        let header = format!("{key}:");
+        let mut start = 0;
+        let mut lines = candidate.split_inclusive('\n');
+        let Some(line) = lines.find(|line| {
+            if line.starts_with(&header) {
+                return true;
+            }
+            start += line.len();
+            false
+        }) else {
+            if action == Action::Install {
+                candidate.push_str(&header);
+                if value.is_string() {
+                    candidate.push_str(&format!(" {value}{newline}"));
+                } else {
+                    candidate.push_str(&format!("{newline}  - {}{newline}", value[0]));
+                }
+            }
+            continue;
+        };
+        let mut end = start + line.len();
+        if value.is_string() {
+            if action == Action::Remove && !line.contains('#') {
+                candidate.replace_range(start..end, "");
+            }
+            continue;
+        }
+        let item = format!("- {}", value[0]);
+        let mut indent = None;
+        let mut owned = None;
+        for row in lines {
+            let text = row.trim_start();
+            if text.starts_with("- ") {
+                indent.get_or_insert(row.len() - text.len());
+                if text.trim_end() == item {
+                    owned = Some(end..end + row.len());
+                }
+            } else if text == row && !text.starts_with('#') {
+                break;
+            }
+            end += row.len();
+        }
+        if action == Action::Install {
+            let rest = line[header.len()..].trim_start();
+            let empty = rest.starts_with("[]").then_some(end - rest.len());
+            candidate.insert_str(
+                end,
+                &format!("{}{item}{newline}", " ".repeat(indent.unwrap_or(2))),
+            );
+            if let Some(pos) = empty {
+                candidate.replace_range(pos..pos + 2, "");
+            }
+        } else if let Some(range) = owned {
+            let remove_header = expected.get(key).is_none() && line.trim() == header;
+            let header_end = start + line.len();
+            candidate.replace_range(range, "");
+            if remove_header {
+                candidate.replace_range(start..header_end, "");
+            } else if expected[key] == json!([]) {
+                candidate.insert_str(start + header.len(), " []");
+            }
+        }
+    }
+    if parse(&candidate, true).as_ref() == Ok(expected) {
+        return Ok(candidate);
+    }
+    if raw.contains('#') {
+        return Err("cannot preserve comments in ~/.continue/config.yaml. Use block lists for models and mcpServers or move comments aside before retrying.".into());
+    }
+    serde_yaml_ng::to_string(expected).map_err(|_| INVALID.into())
+}
+
+fn render(spec: &Spec, raw: &str, before: &str, action: Action) -> Result<String> {
     if spec.file.ends_with(".toml") {
-        return codex(raw, &spec.add, before, remove);
+        return codex(raw, &spec.add, before, action);
     }
     let yaml = spec.file.ends_with(".yaml");
     let mut root = parse(raw, yaml)?;
     let original = parse(before, yaml)?;
-    edit(&mut root, &spec.add, &original, remove)?;
+    let initial = (action == Action::Remove).then(|| root.clone());
+    edit(&mut root, &spec.add, &original, action)?;
+    if action == Action::Check || initial.as_ref() == Some(&root) {
+        return Ok(raw.to_owned());
+    }
     if yaml {
-        serde_yaml_ng::to_string(&root).map_err(|_| INVALID.into())
+        continue_yaml(raw, &spec.add, &root, action)
     } else {
         Ok(format!(
             "{}\n",
@@ -445,7 +569,7 @@ fn prepare(dir: &Path, a: Agent, requested: Option<&Options>, remove: bool) -> R
         let before = snapshot
             .as_ref()
             .map_or(current, |s| s.originals[i].as_deref().unwrap_or_default());
-        if a == Agent::Continue && before.trim().is_empty() {
+        if a == Agent::Continue && empty_yaml(before) {
             spec.add["name"] = json!("Local Config");
             spec.add["version"] = json!("1.0.0");
             spec.add["schema"] = json!("v1");
@@ -473,21 +597,38 @@ fn prepare(dir: &Path, a: Agent, requested: Option<&Options>, remove: bool) -> R
         }
         let new = if let Some(s) = &snapshot {
             let prior = &s.originals[i];
-            let expected = render(&spec, before, before, false)?;
-            let restored = render(&spec, current, before, true)?;
             if !remove {
+                render(&spec, current, before, Action::Check)?;
                 continue;
             }
-            if current == expected {
+            if old.is_none() || current == before {
+                continue;
+            }
+            // Older Continue installs serialized the whole document. Recognize
+            // their exact output too, so the snapshot restores original comments.
+            let legacy_yaml = if a == Agent::Continue && !current.contains('#') {
+                let mut root = parse(before, true)?;
+                edit(&mut root, &spec.add, &Value::Null, Action::Install)?;
+                Some(serde_yaml_ng::to_string(&root).map_err(|_| INVALID)?)
+            } else {
+                None
+            };
+            if legacy_yaml.as_deref() == Some(current)
+                || render(&spec, before, before, Action::Install)? == current
+            {
                 prior.clone()
             } else {
+                let restored = render(&spec, current, before, Action::Remove)?;
+                if restored == current {
+                    continue;
+                }
                 Some(restored)
             }
         } else {
             if remove {
                 continue;
             }
-            let data = render(&spec, current, current, false)?;
+            let data = render(&spec, current, current, Action::Install)?;
             if data.len() as u64 > LIMIT {
                 return Err("result exceeds size limit".into());
             }
@@ -588,23 +729,60 @@ pub fn check(a: Agent, expected: Option<&Options>, live: bool) -> Result<Report>
         return Err("MCP command oxe is missing from PATH".into());
     }
     if live {
-        let addr = endpoint(&tx.options.url)?;
-        let client = ureq::Agent::config_builder()
-            .proxy(None)
-            .max_redirects(0)
-            .timeout_global(Some(Duration::from_secs(3)))
-            .build()
-            .new_agent();
-        if !client
-            .get(format!("http://{addr}/health"))
-            .call()
-            .is_ok_and(|r| r.status().is_success())
-        {
-            return Err("local /health check failed".into());
-        }
+        check_live(&tx.options)?;
     }
     tx.report.action = "check";
     Ok(tx.report)
+}
+
+fn check_live(options: &Options) -> Result<()> {
+    let addr = endpoint(&options.url)?;
+    let client = ureq::Agent::config_builder()
+        .proxy(None)
+        .max_redirects(0)
+        .timeout_global(Some(Duration::from_secs(3)))
+        .build()
+        .new_agent();
+    if !client
+        .get(format!("http://{addr}/health"))
+        .call()
+        .is_ok_and(|r| r.status().is_success())
+    {
+        return Err("local /health check failed".into());
+    }
+
+    let mut res = client
+        .get(format!("http://{addr}/v1/models"))
+        .call()
+        .ok()
+        .filter(|r| r.status().is_success())
+        .ok_or("server reachable but /v1/models request failed")?;
+    let bytes = res
+        .body_mut()
+        .with_config()
+        .limit(LIMIT)
+        .read_to_vec()
+        .map_err(|_| "could not read /v1/models response (4 MiB limit)")?;
+    check_model(&bytes, &options.model)
+}
+
+fn check_model(bytes: &[u8], model: &str) -> Result<()> {
+    #[derive(Deserialize)]
+    struct Models {
+        data: Vec<Model>,
+    }
+    #[derive(Deserialize)]
+    struct Model {
+        id: String,
+    }
+    let models: Models =
+        serde_json::from_slice(bytes).map_err(|_| "invalid /v1/models response")?;
+    if !models.data.iter().any(|m| m.id == model) {
+        return Err(format!(
+            "server is reachable but /v1/models does not advertise configured model `{model}`"
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -612,9 +790,152 @@ mod tests {
     use super::*;
 
     #[test]
+    fn codex_conflict_names_key_and_resolution_without_disclosing_value() {
+        let spec = specs(Agent::Codex, &Options::default()).unwrap().remove(0);
+        for key in ["model", "model_provider"] {
+            let raw = format!("{key} = \"PRIVATE\"\n");
+            let error = render(&spec, &raw, &raw, Action::Install).unwrap_err();
+            assert!(error.contains(&format!("`{key}`")));
+            assert!(error.contains("~/.codex/config.toml") && error.contains("remove"));
+            assert!(!error.contains("PRIVATE"));
+        }
+    }
+
+    #[test]
+    fn manually_deleted_file_does_not_prevent_uninstall() {
+        for agent in AGENTS {
+            let dir = tempfile::tempdir().unwrap();
+            let dir = dir.path();
+            prepare(dir, agent, Some(&Options::default()), false)
+                .unwrap()
+                .commit()
+                .unwrap();
+            let path = dir.join(agent.path());
+            fs::remove_file(&path).unwrap();
+            assert!(prepare(dir, agent, None, false).is_err());
+            for _ in 0..2 {
+                prepare(dir, agent, None, true).unwrap().commit().unwrap();
+            }
+            assert!(!path.exists() && !marker(dir, agent).exists());
+            assert!(!dir.join(".claude.json").exists());
+        }
+    }
+
+    #[test]
+    fn partial_cleanup_removes_only_remaining_owned_entries() {
+        for (agent, cleaned) in [
+            (Agent::Codex, "keep = 42\nmodel_provider = 'oxe'\n"),
+            (Agent::Continue, "keep: 42 # local\nschema: v1\n"),
+            (
+                Agent::ClaudeCode,
+                r#"{"keep":42,"env":{"ANTHROPIC_MODEL":"qwen4"}}"#,
+            ),
+            (Agent::Cursor, r#"{"keep":42,"mcpServers":{"other":{}}}"#),
+            (
+                Agent::Opencode,
+                r#"{"keep":42,"mcp":{"servers":{"other":{}}}}"#,
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let dir = dir.path();
+            prepare(dir, agent, Some(&Options::default()), false)
+                .unwrap()
+                .commit()
+                .unwrap();
+            let path = dir.join(agent.path());
+            fs::write(&path, cleaned).unwrap();
+            assert!(prepare(dir, agent, None, false).is_err());
+            prepare(dir, agent, None, true).unwrap().commit().unwrap();
+            let result = fs::read_to_string(path).unwrap();
+            assert!(
+                result.contains("42")
+                    && !result.contains("oxe")
+                    && !result.contains("qwen4")
+                    && !result.contains("schema")
+            );
+            if cleaned.contains("other") {
+                assert_eq!(result, cleaned);
+            }
+            assert!(!marker(dir, agent).exists());
+        }
+    }
+
+    #[test]
+    fn continue_keeps_comments_and_unrelated_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let agent = Agent::Continue;
+        let path = dir.join(agent.path());
+        let raw = "# personal\nname: 'Mine' # quoted\nmodels: # existing\n    - name: Local # keep\n      model: other\n";
+        write(&path, Some(raw)).unwrap();
+        prepare(dir, agent, Some(&Options::default()), false)
+            .unwrap()
+            .commit()
+            .unwrap();
+        let installed = fs::read_to_string(&path).unwrap();
+        assert!(installed.starts_with(raw));
+        assert!(installed.contains("qwen4"));
+        fs::write(&path, format!("{installed}extra: true # later\n")).unwrap();
+        prepare(dir, agent, None, true).unwrap().commit().unwrap();
+        assert_eq!(
+            fs::read_to_string(path).unwrap(),
+            format!("{raw}extra: true # later\n")
+        );
+    }
+
+    #[test]
+    fn continue_restores_comments_from_previously_serialized_install() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path();
+        let agent = Agent::Continue;
+        let path = dir.join(agent.path());
+        let raw = "name: Mine # from before setup\nmodels: []\n";
+        write(&path, Some(raw)).unwrap();
+        prepare(dir, agent, Some(&Options::default()), false)
+            .unwrap()
+            .commit()
+            .unwrap();
+        let installed = fs::read_to_string(&path).unwrap();
+        assert!(installed.contains("# from before setup"));
+        let legacy = serde_yaml_ng::to_string(&parse(&installed, true).unwrap()).unwrap();
+        fs::write(&path, legacy).unwrap();
+        prepare(dir, agent, None, true).unwrap().commit().unwrap();
+        assert_eq!(fs::read_to_string(path).unwrap(), raw);
+    }
+
+    #[test]
+    fn continue_refuses_lossy_comment_rewrite() {
+        let spec = specs(Agent::Continue, &Options::default())
+            .unwrap()
+            .remove(0);
+        let raw = "models: [{name: Local}] # keep\n";
+        assert!(render(&spec, raw, raw, Action::Install)
+            .unwrap_err()
+            .contains("preserve comments"));
+    }
+
+    #[test]
+    fn live_check_requires_exact_advertised_id() {
+        let body = br#"{"data":[{"id":"other"},{"id":"qwen4-large"}]}"#;
+        check_model(body, "qwen4-large").unwrap();
+        let err = check_model(body, "qwen4").unwrap_err();
+        assert!(err.contains("reachable") && err.contains("/v1/models") && err.contains("`qwen4`"));
+        for invalid in [
+            r#"{"data":{}}"#,
+            r#"{"data":[{"name":"qwen4"}]}"#,
+            "not json",
+        ] {
+            assert_eq!(
+                check_model(invalid.as_bytes(), "qwen4").unwrap_err(),
+                "invalid /v1/models response"
+            );
+        }
+    }
+
+    #[test]
     fn codex_config_allows_long_local_calls() {
         let spec = specs(Agent::Codex, &Options::default()).unwrap().remove(0);
-        let raw = codex("", &spec.add, "", false).unwrap();
+        let raw = codex("", &spec.add, "", Action::Install).unwrap();
         let doc = raw.parse::<toml_edit::DocumentMut>().unwrap();
         assert_eq!(
             doc["mcp_servers"]["oxe"]["tool_timeout_sec"].as_integer(),

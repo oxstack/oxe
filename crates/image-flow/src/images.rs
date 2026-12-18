@@ -75,6 +75,10 @@ struct Fields {
     model: String,
     prompt: String,
     size: Option<String>,
+    // SDK compatibility only. These hints do not change local inference.
+    #[serde(rename = "user")]
+    _user: Option<String>,
+    style: Option<String>,
     quality: Option<String>,
     response_format: Option<String>,
     output_format: Option<String>,
@@ -212,14 +216,23 @@ pub fn parse(ct: &str, body: &[u8], edit: bool) -> Result<Job> {
     {
         return Err("model and non-empty prompt required".into());
     }
-    if f.response_format.as_deref().unwrap_or("b64_json") != "b64_json"
-        || f.output_format.as_deref().unwrap_or("png") != "png"
-        || !matches!(
-            f.quality.as_deref().unwrap_or("auto"),
-            "auto" | "standard" | "low" | "medium" | "high" | "hd"
-        )
-    {
-        return Err("unsupported output options".into());
+    if f.response_format.as_deref().unwrap_or("b64_json") != "b64_json" {
+        return Err(
+            "unsupported response_format: local oxe returns b64_json and does not host image URLs"
+                .into(),
+        );
+    }
+    if f.output_format.as_deref().unwrap_or("png") != "png" {
+        return Err("unsupported output_format: use png".into());
+    }
+    if !matches!(f.style.as_deref(), None | Some("natural" | "vivid")) {
+        return Err("unsupported style: use natural or vivid".into());
+    }
+    if !matches!(
+        f.quality.as_deref().unwrap_or("auto"),
+        "auto" | "standard" | "low" | "medium" | "high" | "hd"
+    ) {
+        return Err("unsupported quality".into());
     }
     let n = f.n.unwrap_or(1);
     if !(1..=4).contains(&n) || f.steps.is_some_and(|s| !(1..=32).contains(&s)) {

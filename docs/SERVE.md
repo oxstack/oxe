@@ -46,7 +46,8 @@ Append `--json` for scripts. The preview shows the exact settings to add with
 API keys masked. Omit `--apply` to preview or add `--dry-run` to prevent writes.
 `--no-mcp` skips the local tool server. `--check` compares installed settings and
 looks for an executable `oxe` on PATH when MCP is enabled. `--live` also checks
-`/health`. Neither check runs the agent or tests generation.
+`/health` and verifies the exact configured model ID in `/v1/models`.
+Neither check runs the agent or tests generation.
 
 In **Arcade → Settings → Connect Coding Agents**, Connect uses the displayed
 model and endpoint with MCP enabled. Check includes the live probe. Remove
@@ -64,9 +65,11 @@ Setup targets these standard paths. Check custom config locations and JSONC
 files separately. Files are replaced individually by atomic rename with mode
 `0600`. A private rollback snapshot under `~/.local/state/oxe/setup/` contains
 the original files, which may include credentials. Keep it private until
-uninstall. JSON and YAML formatting may change and YAML comments may disappear.
+uninstall. JSON and YAML formatting may change. Setup preserves Continue
+comments in block lists and stops if it cannot preserve comments safely.
 Uninstall restores unchanged files byte for byte or removes owned entries
-from files with unrelated edits. Conflicting entries stop setup. To change
+from files with unrelated edits. It skips missing files and entries.
+Changes to owned values still block removal. To change
 the model or URL, uninstall before applying new settings.
 
 ## Use Claude Code or Codex locally

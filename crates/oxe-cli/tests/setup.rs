@@ -141,19 +141,30 @@ fn live_check_uses_installed_origin() {
     let url = format!("http://{}/v1", listener.local_addr().unwrap());
     run(
         home.path(),
-        &["codex", "--apply", "--url", &url, "--no-mcp"],
+        &[
+            "codex", "--apply", "--url", &url, "--model", "custom", "--no-mcp",
+        ],
         true,
     );
     let probe = std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        let mut request = String::new();
-        std::io::BufReader::new(&stream)
-            .read_line(&mut request)
+        for (path, body) in [
+            ("/health", ""),
+            ("/v1/models", r#"{"data":[{"id":"custom"}]}"#),
+        ] {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut lines = std::io::BufReader::new(&stream).lines();
+            assert_eq!(
+                lines.next().unwrap().unwrap(),
+                format!("GET {path} HTTP/1.1")
+            );
+            while !lines.next().unwrap().unwrap().is_empty() {}
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
             .unwrap();
-        assert!(request.starts_with("GET /health "));
-        stream
-            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
-            .unwrap();
+        }
     });
     run(home.path(), &["codex", "--check", "--live"], true);
     probe.join().unwrap();

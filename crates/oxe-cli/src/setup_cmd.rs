@@ -7,7 +7,7 @@ const HELP: &str = "usage: oxe setup --list [--json]
          [--url http://127.0.0.1:8090] [--model qwen4] [--json]
        oxe setup <agent> --uninstall [--json]
 Preview by default. --dry-run prevents writes even with --apply.
---live adds a local /health probe to --check.";
+--live checks local /health and confirms the configured model in /v1/models.";
 
 pub fn run(args: &[String]) {
     let machine = args.iter().any(|s| s == "--json");
