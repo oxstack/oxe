@@ -11,7 +11,7 @@ mod rotation;
 mod stats;
 mod weights;
 pub use engine::{Engine, NemoSession, NemoShared, Snapshot};
-pub use weights::{backend_id, inspect, is_directory, KV_BYTES, RESERVE};
+pub use weights::{backend_id, inspect, inspect_with_env, is_directory, KV_BYTES, RESERVE};
 
 type Result<T> = std::result::Result<T, String>;
 type Row = Vec<f32>;

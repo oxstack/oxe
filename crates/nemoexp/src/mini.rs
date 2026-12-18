@@ -969,6 +969,41 @@ fn production_sidecar_geometry_and_slot_reuse() {
     }
 }
 #[test]
+fn child_quantization_controls_admission() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    write_st(path, fixtures().0);
+    let (files, desc) = weights::Files::open(path).unwrap();
+    let mut env = BTreeMap::new();
+    let default = weights::inspect_child(path, S, &env).unwrap();
+    assert_eq!(
+        default,
+        files.plan(&desc, S, true, BF).unwrap().resident_bytes()
+    );
+    for (mode, backend) in [
+        ("q8_0", Backend { dense: Q8, ..BF }),
+        ("mixed4", MODES[2]),
+        ("mixed4_agg", MODES[3]),
+    ] {
+        env.insert("OXE_NEMO_DENSE_QUANT".into(), mode.into());
+        let estimate = weights::inspect_child(path, S, &env).unwrap();
+        assert_ne!(estimate, default, "{mode}");
+        assert_eq!(
+            estimate,
+            files
+                .plan(&desc, S, true, backend)
+                .unwrap()
+                .resident_bytes(),
+            "{mode}"
+        );
+    }
+    env.insert("OXE_NEMO_EXPERT_INPUT_QUANT".into(), "invalid".into());
+    assert!(weights::inspect_child(path, S, &env)
+        .unwrap_err()
+        .contains("OXE_NEMO_EXPERT_INPUT_QUANT"));
+}
+
+#[test]
 fn mixed_streaming_layout_and_budget() {
     let dir = tempfile::tempdir().unwrap();
     let gg = dir.path().join("mini.gguf");

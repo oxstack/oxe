@@ -2287,6 +2287,8 @@ impl Host {
             "FASTRPC_LIB",
             "DSP_LIBRARY_PATH",
             "OXE_FAIR_QUANTUM_MS",
+            "OXE_NEMO_DENSE_QUANT",
+            "OXE_NEMO_EXPERT_INPUT_QUANT",
             "OXE_QWEN4_NVME_KV",
             "OXE_QWEN4_NVME_KV_CACHE_MB",
             "OXE_QWEN4_KV_PAGE_DIR",
@@ -3310,7 +3312,7 @@ fn prepare_model(
                     && gguf::Gguf::open(&model.model)
                         .is_ok_and(|g| g.header.architecture() == Some("nemochonk")))))
     {
-        nemoexp::inspect(&model.model)?
+        nemoexp::inspect_with_env(&model.model, environment)?
     } else if qwen4 {
         gguf::qwen4::Weights::open(&model.model)
             .map_err(|e| format!("models.{id}: {e}"))?

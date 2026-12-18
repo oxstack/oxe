@@ -8,7 +8,12 @@ use super::{
 use half::{bf16, f16};
 use rayon::prelude::*;
 use serde_json::Value;
-use std::{collections::HashMap, fs::File, io::Read, path::Path};
+use std::{
+    collections::{BTreeMap, HashMap},
+    fs::File,
+    io::Read,
+    path::Path,
+};
 
 pub const KV_BYTES: u64 = 9 * (256 * 2 + 128) * 2 + 512;
 pub const RESERVE: u64 = 3 << 30;
@@ -253,7 +258,12 @@ pub(crate) struct Backend {
 }
 impl Backend {
     pub(crate) fn from_env() -> Result<Self> {
-        use std::env::{var, VarError::NotPresent};
+        Self::from_lookup(|key| std::env::var(key))
+    }
+    fn from_lookup(
+        var: impl Fn(&str) -> std::result::Result<String, std::env::VarError>,
+    ) -> Result<Self> {
+        use std::env::VarError::NotPresent;
         let dense = match var("OXE_NEMO_DENSE_QUANT").as_deref() {
             Ok("bf16") | Err(NotPresent) => DenseQuantMode::Bf16,
             Ok("q8_0") => DenseQuantMode::Q8,
@@ -908,8 +918,30 @@ impl Files {
     }
 }
 pub fn inspect(path: &Path) -> Result<u64> {
+    inspect_with_backend(path, NANO, Backend::from_env()?)
+}
+/// Inspect with the complete environment forwarded to an env_clear child.
+pub fn inspect_with_env(path: &Path, environment: &BTreeMap<String, String>) -> Result<u64> {
+    inspect_child(path, NANO, environment)
+}
+
+pub(crate) fn inspect_child(
+    path: &Path,
+    shape: Shape,
+    environment: &BTreeMap<String, String>,
+) -> Result<u64> {
+    let backend = Backend::from_lookup(|key| {
+        environment
+            .get(key)
+            .cloned()
+            .ok_or(std::env::VarError::NotPresent)
+    })?;
+    inspect_with_backend(path, shape, backend)
+}
+
+fn inspect_with_backend(path: &Path, shape: Shape, backend: Backend) -> Result<u64> {
     let (files, desc) = Files::open(path)?;
-    Ok(files.plan(&desc, NANO, false, Backend::from_env()?)?.bytes)
+    Ok(files.plan(&desc, shape, false, backend)?.bytes)
 }
 pub(crate) const CHUNK: usize = 8192;
 pub(crate) fn initial(ctx: usize, grow: bool) -> usize {
