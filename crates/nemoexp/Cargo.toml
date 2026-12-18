@@ -11,6 +11,7 @@ testkit = ["dep:tempfile"]
 [dependencies]
 tempfile = { version = "3", optional = true }
 gguf = { path = "../gguf" }
+sched = { path = "../sched" }
 serde_json.workspace = true
 half = "2.7"
 rayon = "1.11"
