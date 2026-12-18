@@ -164,43 +164,58 @@ impl PackedW2 {
             codes,
         })
     }
+    pub(crate) fn store(&self, dst: &mut [u8]) {
+        let (a, b) = dst.split_at_mut(self.scales.len());
+        a.copy_from_slice(&self.scales);
+        b.copy_from_slice(&self.codes);
+    }
     pub fn apply(&self, a: &[f32], y: &mut [f32]) -> Result<(), &'static str> {
-        if a.len() != self.hidden || y.len() != self.outputs {
-            return Err("invalid w2 buffers");
+        apply(self.hidden, self.outputs, &self.scales, &self.codes, a, y)
+    }
+}
+pub(crate) fn apply(
+    hidden: usize,
+    outputs: usize,
+    scales: &[u8],
+    codes: &[u8],
+    a: &[f32],
+    y: &mut [f32],
+) -> Result<(), &'static str> {
+    if a.len() != hidden || y.len() != outputs {
+        return Err("invalid w2 buffers");
+    }
+    y.fill(0.);
+    for (b, values) in a.chunks(32).enumerate() {
+        // Iterate set bits from least to most significant to preserve
+        // dense addition order without rescanning zeros for each tile.
+        let active = values
+            .iter()
+            .enumerate()
+            .fold(0u32, |mask, (j, &v)| mask | (u32::from(v != 0.) << j));
+        if active == 0 {
+            continue;
         }
-        y.fill(0.);
-        for (b, values) in a.chunks(32).enumerate() {
-            // Iterate set bits from least to most significant to preserve
-            // dense addition order without rescanning zeros for each tile.
-            let active = values
-                .iter()
-                .enumerate()
-                .fold(0u32, |mask, (j, &v)| mask | (u32::from(v != 0.) << j));
-            if active == 0 {
-                continue;
-            }
-            for (tile, out) in y.as_chunks_mut::<32>().0.iter_mut().enumerate() {
-                let start = b * self.outputs + tile * 32;
-                let scales: [f32; 32] = std::array::from_fn(|i| scale(self.scales[start + i]));
-                let mut remaining = active;
-                while remaining != 0 {
-                    let j = remaining.trailing_zeros() as usize;
-                    remaining &= remaining - 1;
-                    let v = values[j];
-                    let p = (b * 32 + j) * (self.outputs / 2) + tile * 16;
-                    let code = &self.codes[p..p + 16];
-                    #[cfg(target_arch = "aarch64")]
-                    neon::axpy(code, &scales, v, out);
-                    #[cfg(not(target_arch = "aarch64"))]
-                    for i in 0..32 {
-                        let c = (code[i % 16] >> (4 * (i / 16))) & 15;
-                        out[i] += LUT[c as usize] as f32 * scales[i] * v;
-                    }
+        for (tile, out) in y.as_chunks_mut::<32>().0.iter_mut().enumerate() {
+            let start = b * outputs + tile * 32;
+            let scales: [f32; 32] = std::array::from_fn(|i| scale(scales[start + i]));
+            let mut remaining = active;
+            while remaining != 0 {
+                let j = remaining.trailing_zeros() as usize;
+                remaining &= remaining - 1;
+                let v = values[j];
+                let p = (b * 32 + j) * (outputs / 2) + tile * 16;
+                let code = &codes[p..p + 16];
+                #[cfg(target_arch = "aarch64")]
+                neon::axpy(code, &scales, v, out);
+                #[cfg(not(target_arch = "aarch64"))]
+                for i in 0..32 {
+                    let c = (code[i % 16] >> (4 * (i / 16))) & 15;
+                    out[i] += LUT[c as usize] as f32 * scales[i] * v;
                 }
             }
         }
-        Ok(())
     }
+    Ok(())
 }
 
 #[cfg(target_arch = "aarch64")]

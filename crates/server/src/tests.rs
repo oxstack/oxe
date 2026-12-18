@@ -3518,3 +3518,72 @@ fn fixed_work_greedy_dispatch_budget() {
     assert_eq!(w.engine.n_evaluated, 8);
     assert!(r.timings.exactness_sha256.is_none());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nano_reasoning_on_both_chat_apis() {
+    use crate::tests_echo::{state_with_tokenizer, tokenizer_with_specials};
+    let tok = tokenizer_with_specials(
+        0,
+        chat::template::NEMOCHONK,
+        &[
+            ("<|endoftext|>", 3),
+            ("<|im_end|>", 3),
+            ("[THINK]", 3),
+            ("[/THINK]", 3),
+        ],
+    );
+    let script = tok.encode("[THINK]plan[/THINK]Answer", false, true);
+    let st = state_with_tokenizer(tok, vec![script; 4], true);
+    for path in ["/v1/chat/completions", "/v1/messages"] {
+        let anthropic = path == "/v1/messages";
+        let mut body = json!({"model":"synth","max_tokens":64,"temperature":0,
+            "messages":[{"role":"user","content":"hi"}]});
+        if anthropic {
+            body["thinking"] = json!({"type":"enabled","budget_tokens":32});
+        }
+        let (code, reply, _) = call(&st, "POST", path, body.clone()).await;
+        assert_eq!(code, 200, "{reply}");
+        if anthropic {
+            assert_eq!(
+                reply["content"],
+                json!([
+                    {"type":"thinking","thinking":"plan"}, {"type":"text","text":"Answer"}
+                ])
+            );
+        } else {
+            let msg = &reply["choices"][0]["message"];
+            assert_eq!(msg["reasoning_content"], "plan");
+            assert_eq!(msg["content"], "Answer");
+            assert_eq!(
+                reply["usage"]["completion_tokens_details"]["reasoning_tokens"],
+                6
+            );
+        }
+        body["stream"] = true.into();
+        let (code, reply, frames) = call(&st, "POST", path, body).await;
+        assert_eq!(code, 200, "{reply}");
+        let mut reasoning = String::new();
+        let mut answer = String::new();
+        for data in frames
+            .iter()
+            .flat_map(|f| f.lines())
+            .filter_map(|l| l.strip_prefix("data: "))
+        {
+            if data == "[DONE]" {
+                continue;
+            }
+            let event: Json = serde_json::from_str(data).unwrap();
+            if anthropic {
+                let delta = &event["delta"];
+                reasoning += delta["thinking"].as_str().unwrap_or_default();
+                answer += delta["text"].as_str().unwrap_or_default();
+            } else {
+                let delta = &event["choices"][0]["delta"];
+                reasoning += delta["reasoning_content"].as_str().unwrap_or_default();
+                answer += delta["content"].as_str().unwrap_or_default();
+            }
+        }
+        assert_eq!(reasoning, "plan", "{path}");
+        assert_eq!(answer, "Answer", "{path}");
+    }
+}

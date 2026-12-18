@@ -1,0 +1,580 @@
+//! Translate Megatron stage names and GGML block names into one checked plan.
+//! Shapes below are always in file row-major order (GGML dimensions reversed).
+use super::{
+    cache::{Expert, Source, Span},
+    descriptor::{Block, Descriptor, Ffn, Mixer},
+    Batch, Result, Row, Shape, NANO,
+};
+use half::{bf16, f16};
+use rayon::prelude::*;
+use serde_json::Value;
+use std::{collections::HashMap, fs::File, io::Read, path::Path};
+
+pub const KV_BYTES: u64 = 9 * (256 * 2 + 128) * 2 + 512;
+pub const RESERVE: u64 = 3 << 30;
+pub fn is_directory(path: &Path) -> bool {
+    path.join("params.json").is_file() && path.join("tekken.json").is_file()
+}
+fn json(path: &Path, max: u64) -> Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    File::open(path)
+        .and_then(|f| f.take(max + 1).read_to_end(&mut buf))
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if buf.len() as u64 > max {
+        return Err("oversize metadata".into());
+    }
+    Ok(buf)
+}
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Float,
+    Bfloat,
+    Half,
+    Fp8,
+    Byte,
+    Mx,
+}
+struct Tensor {
+    span: Span,
+    kind: Kind,
+    shape: Vec<usize>,
+}
+pub(crate) struct Files {
+    st: bool,
+    map: HashMap<String, Tensor>,
+}
+impl Files {
+    pub(crate) fn open(path: &Path) -> Result<(Self, Descriptor)> {
+        if path.is_dir() {
+            let desc = Descriptor::from_params(&json(&path.join("params.json"), 1 << 20)?)?;
+            let index: Value = serde_json::from_slice(&json(
+                &path.join("consolidated.safetensors.index.json"),
+                12 << 20,
+            )?)
+            .map_err(|e| e.to_string())?;
+            let names = index["weight_map"]
+                .as_object()
+                .ok_or("missing weight map")?;
+            let mut map = HashMap::new();
+            for i in 1..=4 {
+                let name = format!("consolidated-{i:05}-of-00004.safetensors");
+                let src = Source::open(&path.join(&name))?;
+                let mut file = &src.file;
+                let mut len = [0; 8];
+                file.read_exact(&mut len).map_err(|e| e.to_string())?;
+                let n = u64::from_le_bytes(len);
+                if n > 8 << 20 {
+                    return Err("oversize safetensors header".into());
+                }
+                let mut buf = vec![0; n as usize];
+                file.read_exact(&mut buf).map_err(|e| e.to_string())?;
+                let h: Value = serde_json::from_slice(&buf).map_err(|e| e.to_string())?;
+                for (k, v) in h.as_object().ok_or("invalid shard")? {
+                    if k == "__metadata__" {
+                        continue;
+                    }
+                    if names.get(k).and_then(Value::as_str) != Some(&name[..]) {
+                        return Err(format!("bad index entry {k}"));
+                    }
+                    let num = |x: &Value| {
+                        x.as_u64()
+                            .and_then(|x| usize::try_from(x).ok())
+                            .ok_or("bad tensor extent")
+                    };
+                    let shape = v["shape"]
+                        .as_array()
+                        .filter(|a| a.len() <= 8)
+                        .ok_or("bad shape")?
+                        .iter()
+                        .map(num)
+                        .collect::<std::result::Result<Vec<_>, _>>()?;
+                    let start = num(&v["data_offsets"][0])?;
+                    let end = num(&v["data_offsets"][1])?;
+                    let kind = match v["dtype"].as_str() {
+                        Some("BF16") => Kind::Bfloat,
+                        Some("F32") => Kind::Float,
+                        Some("F16") => Kind::Half,
+                        Some("F8_E4M3" | "F8_E4M3FN") => Kind::Fp8,
+                        Some("U8" | "F8_E8M0") => Kind::Byte,
+                        _ => return Err(format!("unsupported dtype {k}")),
+                    };
+                    let span = Span::new(
+                        &src,
+                        (8 + n).checked_add(start as u64).ok_or("offset overflow")?,
+                        end.checked_sub(start).ok_or("bad range")?,
+                    )?;
+                    if map
+                        .insert(k.clone(), Tensor { span, kind, shape })
+                        .is_some()
+                    {
+                        return Err("duplicate tensor".into());
+                    }
+                }
+            }
+            if map.len() != names.len() {
+                return Err("incomplete shards".into());
+            }
+            Ok((Self { st: true, map }, desc))
+        } else {
+            let g = gguf::Gguf::open(path).map_err(|e| e.to_string())?;
+            let desc = Descriptor::from_gguf(&g.header)?;
+            let source = Source::open(path)?;
+            let mut map = HashMap::new();
+            for t in &g.header.tensors {
+                let kind = match t.ty.0 {
+                    0 => Kind::Float,
+                    1 => Kind::Half,
+                    30 => Kind::Bfloat,
+                    39 => Kind::Mx,
+                    _ => return Err(format!("unsupported type {}", t.name)),
+                };
+                let shape = t
+                    .shape
+                    .iter()
+                    .rev()
+                    .map(|&x| usize::try_from(x).map_err(|_| "bad shape"))
+                    .collect::<std::result::Result<_, _>>()?;
+                let span = Span::new(
+                    &source,
+                    g.header
+                        .data_offset
+                        .checked_add(t.offset)
+                        .ok_or("offset overflow")?,
+                    usize::try_from(t.checked_bytes().ok_or("size overflow")?)
+                        .map_err(|_| "size overflow")?,
+                )?;
+                if map
+                    .insert(t.name.clone(), Tensor { span, kind, shape })
+                    .is_some()
+                {
+                    return Err("duplicate tensor".into());
+                }
+            }
+            Ok((Self { st: false, map }, desc))
+        }
+    }
+    fn get(&self, k: &str, shape: &[usize]) -> Result<&Tensor> {
+        let t = self.map.get(k).ok_or_else(|| format!("missing {k}"))?;
+        let n = shape.iter().product::<usize>();
+        let bytes = match t.kind {
+            Kind::Float => 4 * n,
+            Kind::Bfloat | Kind::Half => 2 * n,
+            Kind::Mx => n / 32 * 17,
+            _ => n,
+        };
+        if t.shape != shape || t.span.len != bytes {
+            return Err(format!("invalid shape or length for {k}"));
+        }
+        Ok(t)
+    }
+    fn experts(&self, p: &str, b: usize, s: Shape) -> Result<Vec<Expert>> {
+        let matrix = |id, up| -> Result<_> {
+            let (proj, gg, r, c) = if up {
+                ("w1", "up", s.hidden, s.latent)
+            } else {
+                ("w2", "down", s.latent, s.hidden)
+            };
+            if self.st {
+                let k = format!("{p}experts.{id}.{proj}.weight");
+                let a = self.get(&k, &[r, c / 2])?;
+                let scale = self.get(&format!("{k}_scale"), &[r, c / 32])?;
+                if a.kind != Kind::Byte || scale.kind != Kind::Byte {
+                    return Err(format!("invalid packed {k}"));
+                }
+                Ok((a.span.clone(), Some(scale.span.clone())))
+            } else {
+                let t = self.get(&format!("blk.{b}.ffn_{gg}_exps.weight"), &[s.experts, r, c])?;
+                if t.kind != Kind::Mx {
+                    return Err("expected MXFP4".into());
+                }
+                let len = r * c / 32 * 17;
+                Ok((t.span.part(id * len, len), None))
+            }
+        };
+        (0..s.experts)
+            .map(|id| Ok(Expert([matrix(id, true)?, matrix(id, false)?])))
+            .collect()
+    }
+}
+
+pub(crate) struct Matrix {
+    kind: Kind,
+    data: Vec<u8>,
+    scales: Vec<u8>,
+    cols: usize,
+    rows: usize,
+}
+impl Matrix {
+    fn row(&self, i: usize, out: &mut [f32]) {
+        let start = i * self.cols;
+        match self.kind {
+            Kind::Fp8 => {
+                for (j, x) in out.iter_mut().enumerate() {
+                    *x = crate::fp8_e4m3::dequant(
+                        self.data[start + j],
+                        self.scales[(start + j) / 32],
+                    )
+                }
+            }
+            Kind::Float => {
+                for (x, b) in out
+                    .iter_mut()
+                    .zip(self.data[start * 4..].as_chunks::<4>().0)
+                {
+                    *x = f32::from_le_bytes(*b)
+                }
+            }
+            Kind::Bfloat => {
+                for (x, b) in out
+                    .iter_mut()
+                    .zip(self.data[start * 2..].as_chunks::<2>().0)
+                {
+                    *x = bf16::from_le_bytes(*b).to_f32()
+                }
+            }
+            Kind::Half => {
+                for (x, b) in out
+                    .iter_mut()
+                    .zip(self.data[start * 2..].as_chunks::<2>().0)
+                {
+                    *x = f16::from_le_bytes(*b).to_f32()
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+    pub fn embed(&self, id: u32) -> Row {
+        let mut row = vec![0.; self.cols];
+        self.row(id as usize, &mut row);
+        row
+    }
+    // One expansion per weight row for all lanes. The reduction order is
+    // independent of batch width, worker count and scheduling.
+    pub fn apply(&self, x: &Batch) -> Batch {
+        let mut out = vec![0.; self.rows * x.len()];
+        out.par_chunks_mut(x.len())
+            .with_min_len(16)
+            .enumerate()
+            .for_each_init(
+                || vec![0.; self.cols],
+                |w, (i, y)| {
+                    self.row(i, w);
+                    for (dst, v) in y.iter_mut().zip(x) {
+                        let mut a = [0.; 8];
+                        for (l, r) in w.as_chunks::<8>().0.iter().zip(v.as_chunks::<8>().0) {
+                            for j in 0..8 {
+                                a[j] += l[j] * r[j]
+                            }
+                        }
+                        *dst = a.iter().sum();
+                    }
+                },
+            );
+        (0..x.len())
+            .map(|i| out[i..].iter().step_by(x.len()).copied().collect())
+            .collect()
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Weights {
+    pub m: HashMap<String, Matrix>,
+    pub v: HashMap<String, Row>,
+    pub experts: Vec<Expert>,
+}
+pub(crate) struct Plan {
+    pub blocks: Vec<(Block, Weights)>,
+    pub root: Weights,
+    pub bytes: u64,
+}
+#[derive(Clone, Copy)]
+enum Transform {
+    Plain,
+    Read,
+    Write,
+    Mix,
+    A,
+    Rank,
+}
+use Transform::*;
+impl Files {
+    pub(crate) fn plan(&self, desc: &Descriptor, s: Shape, load: bool) -> Result<Plan> {
+        let mut plan = Plan {
+            blocks: vec![],
+            root: Weights::default(),
+            bytes: 0,
+        };
+        let d = s.d;
+        for (b, &block) in desc
+            .trunk
+            .iter()
+            .chain([&desc.mtp])
+            .enumerate()
+            .chain([(41, &desc.mtp)])
+        {
+            let draft = b == 40;
+            let root = b == 41;
+            let stage = b + desc.trunk[..b.min(40)]
+                .iter()
+                .filter(|l| l.ffn != Ffn::None)
+                .count();
+            let p = if root {
+                String::new()
+            } else if draft {
+                "mtp_layers.0.".into()
+            } else {
+                format!("layers.{stage}.")
+            };
+            let mut w = Weights::default();
+            let mut add = |key: &str, raw: &str, r: usize, c: usize, op: Transform| -> Result<()> {
+                let gg = format!(
+                    "{}{}{}",
+                    if root {
+                        String::new()
+                    } else {
+                        format!("blk.{b}.")
+                    },
+                    key,
+                    if key.ends_with(".bias") {
+                        ""
+                    } else {
+                        ".weight"
+                    }
+                );
+                let raw = if block.ffn == Ffn::Dense && raw.starts_with("ffn") {
+                    format!("layers.{}.{raw}", stage + 1)
+                } else if raw.starts_with("mtp_") {
+                    raw.to_owned()
+                } else {
+                    format!("{p}{raw}")
+                };
+                let name = if self.st { &raw } else { &gg };
+                let shape = if matches!(op, Mix) && !self.st {
+                    vec![3, 3]
+                } else if r == 0 {
+                    vec![c]
+                } else {
+                    vec![r, c]
+                };
+                let t = self.get(name, &shape)?;
+                if matches!(t.kind, Kind::Mx | Kind::Byte) {
+                    return Err(format!("invalid dense {name}"));
+                }
+                let scale = if t.kind == Kind::Fp8 {
+                    if r == 0 || !c.is_multiple_of(32) {
+                        return Err("bad FP8 tensor".into());
+                    }
+                    let q = self.get(&raw.replace(".weight", ".qscale_weight"), &[r, c / 32])?;
+                    if q.kind != Kind::Byte {
+                        return Err("expected UE8M0".into());
+                    }
+                    Some(q)
+                } else {
+                    None
+                };
+                plan.bytes += (t.span.len + scale.map_or(0, |q| q.span.len)) as u64;
+                if !load {
+                    return Ok(());
+                }
+                let mut m = Matrix {
+                    kind: t.kind,
+                    data: t.span.read(false)?,
+                    scales: if let Some(q) = scale {
+                        q.span.read(false)?
+                    } else {
+                        vec![]
+                    },
+                    cols: c,
+                    rows: r,
+                };
+                if self.st && matches!(op, Rank) {
+                    for data in [&mut m.data, &mut m.scales] {
+                        if data.is_empty() {
+                            continue;
+                        }
+                        let n = data.len() / (3 * s.heads);
+                        let old = data.clone();
+                        for (i, row) in data.chunks_exact_mut(n).enumerate() {
+                            let j = (i % s.heads) * 3 + i / s.heads;
+                            row.copy_from_slice(&old[j * n..][..n]);
+                        }
+                    }
+                }
+                if r == 0 || key.contains("conv") {
+                    let mut v = vec![0.; shape.iter().product()];
+                    for (i, row) in v.chunks_mut(c).enumerate() {
+                        m.row(i, row)
+                    }
+                    if self.st {
+                        for x in &mut v {
+                            *x = match op {
+                                Read => 1. / (1. + (-*x).exp()),
+                                Write => 2. / (1. + (-*x).exp()),
+                                Mix => 1. - 0.1 / (1. + x.exp()),
+                                A => -x.exp(),
+                                _ => *x,
+                            }
+                        }
+                    } else if matches!(op, Mix) {
+                        if v.iter().enumerate().any(|(i, &x)| i % 4 != 0 && x != 0.) {
+                            return Err("non-diagonal retention".into());
+                        }
+                        v = vec![v[0], v[4], v[8]];
+                    }
+                    w.v.insert(key.into(), v);
+                } else {
+                    w.m.insert(key.into(), m);
+                }
+                Ok(())
+            };
+            if root {
+                add("token_embd", "tok_embeddings.weight", s.vocab, d, Plain)?;
+                add("output", "output.weight", s.vocab, d, Plain)?;
+                add("output_norm", "norm.weight", 0, d, Plain)?;
+                add(
+                    "hc_head_read",
+                    "wide_residual_readout.read_logit",
+                    0,
+                    3,
+                    Read,
+                )?;
+                plan.root = w;
+                break;
+            }
+            if draft {
+                add("nextn.eh_proj", "mtp_linear.weight", d, 2 * d, Plain)?;
+                add("nextn.enorm", "mtp_norm_e.weight", 0, d, Plain)?;
+                add("nextn.hnorm", "mtp_norm_h.weight", 0, d, Plain)?;
+                add("nextn.shared_head_norm", "mtp_norm.weight", 0, d, Plain)?;
+            } else {
+                for (k, a) in [("attn", "attention"), ("ffn", "ffn")] {
+                    if k == "ffn" && block.ffn == Ffn::None {
+                        continue;
+                    }
+                    for (suffix, src, op) in [
+                        ("read", "reader.read_logit", Read),
+                        ("write", "writer.write_logit", Write),
+                        ("mix", "writer.discount.retention_logit", Mix),
+                    ] {
+                        add(
+                            &format!("hc_{k}_{suffix}"),
+                            &format!("{a}_connection.{src}"),
+                            0,
+                            3,
+                            op,
+                        )?;
+                    }
+                }
+            }
+            add("attn_norm", "attention_norm.weight", 0, d, Plain)?;
+            let h = s.heads;
+            let k = h * s.dk;
+            let v = h * s.dv;
+            if block.mixer == Mixer::Gdp {
+                for (key, src, r, c, op) in [
+                    ("attn_q", "wq.weight", k, d, Plain),
+                    ("attn_k", "wk.weight", 3 * k, d, Rank),
+                    ("attn_v", "wv.weight", 3 * v, d, Rank),
+                    ("attn_output", "wo.weight", d, v, Plain),
+                    ("attn_gate", "wo_gate.weight", v, d, Plain),
+                    ("ssm_alpha", "w_decay.weight", h, d, Plain),
+                    ("ssm_beta", "w_beta.weight", 3 * h, d, Rank),
+                    ("ssm_a", "decay.A_log", 0, h, A),
+                    ("ssm_dt.bias", "decay.dt_bias", 0, h, Plain),
+                    ("ssm_norm", "o_norm.weight", 0, v, Plain),
+                ] {
+                    add(key, &format!("attention.{src}"), r, c, op)?;
+                }
+                if self.st {
+                    for (a, r, op) in [("q", k, Plain), ("k", 3 * k, Rank), ("v", 3 * v, Rank)] {
+                        add(
+                            &format!("{a}_conv"),
+                            &format!("attention.{a}_conv1d.weight"),
+                            r,
+                            4,
+                            op,
+                        )?;
+                    }
+                } else {
+                    add("ssm_conv1d", "", 4 * k + 3 * v, 4, Plain)?
+                }
+            } else {
+                for (key, src, r, c) in [
+                    ("attn_q", "wq.weight", s.att * s.q, d),
+                    ("attn_k", "wk.weight", s.att, d),
+                    ("attn_v", "wv.weight", s.att, d),
+                    ("attn_output", "wo.weight", d, s.att * s.q),
+                    ("indexer.proj", "indexer.weights_proj.weight", s.ih, d),
+                    ("indexer.attn_q_b", "indexer.wq_b.weight", s.ih * s.idx, d),
+                    ("indexer.attn_k", "indexer.wk.weight", s.idx, d),
+                    ("indexer.k_norm", "indexer.k_norm.weight", 0, s.idx),
+                    ("indexer.k_norm.bias", "indexer.k_norm.bias", 0, s.idx),
+                    ("indexer.q_norm", "indexer.q_input_norm.weight", 0, d),
+                    ("indexer.q_norm.bias", "indexer.q_input_norm.bias", 0, d),
+                ] {
+                    add(key, &format!("attention.{src}"), r, c, Plain)?;
+                }
+            }
+            if block.ffn != Ffn::None {
+                add("ffn_norm", "ffn_norm.weight", 0, d, Plain)?
+            }
+            match block.ffn {
+                Ffn::Dense => {
+                    add("ffn_up", "ffn.ffn.w1.weight", s.dense, d, Plain)?;
+                    add("ffn_down", "ffn.ffn.w2.weight", d, s.dense, Plain)?
+                }
+                Ffn::Moe => {
+                    if !draft {
+                        add("hc_moe_read", "shortcut_moe_reader.read_logit", 0, 3, Read)?
+                    }
+                    for (key, src, r, c) in [
+                        ("ffn_pre_exp_norm", "shortcut_moe_pre_norm.weight", 0, d),
+                        ("ffn_gate_inp", "gate.weight", s.experts, d),
+                        ("exp_probs_b.bias", "router_biases", 0, s.experts),
+                        (
+                            "ffn_latent_down",
+                            "routed_expert_down_proj.weight",
+                            s.latent,
+                            d,
+                        ),
+                        ("ffn_latent_up", "routed_expert_up_proj.weight", d, s.latent),
+                        ("ffn_routed_norm", "routed_expert_norm.weight", 0, s.latent),
+                        ("ffn_up_shexp", "shared_experts.w1.weight", s.hidden, d),
+                        ("ffn_down_shexp", "shared_experts.w2.weight", d, s.hidden),
+                    ] {
+                        add(key, src, r, c, Plain)?;
+                    }
+                    w.experts = self.experts(&p, b, s)?;
+                }
+                Ffn::None => {}
+            }
+            if load && self.st && block.mixer == Mixer::Gdp {
+                let conv = ["q_conv", "k_conv", "v_conv"]
+                    .into_iter()
+                    .flat_map(|k| w.v.remove(k).unwrap())
+                    .collect();
+                w.v.insert("ssm_conv1d".into(), conv);
+            }
+            plan.blocks.push((block, w));
+        }
+        Ok(plan)
+    }
+}
+pub fn inspect(path: &Path) -> Result<u64> {
+    let (files, desc) = Files::open(path)?;
+    Ok(files.plan(&desc, NANO, false)?.bytes)
+}
+pub(crate) fn load(path: &Path, ctx: usize, avail: u64) -> Result<(Plan, usize)> {
+    if !(1..=1048576).contains(&ctx) {
+        return Err("invalid context".into());
+    }
+    let (files, desc) = Files::open(path)?;
+    let bytes = files.plan(&desc, NANO, false)?.bytes;
+    let slots = (avail.saturating_sub(bytes + ctx as u64 * KV_BYTES + RESERVE)
+        / Descriptor::expert_bytes(1).unwrap() as u64)
+        .min(29 * 512) as usize;
+    if slots < 80 {
+        return Err("insufficient memory for Nano and context".into());
+    }
+    Ok((files.plan(&desc, NANO, true)?, slots))
+}

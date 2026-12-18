@@ -1,8 +1,54 @@
-# NemoChonk Nano foundation
+# NemoChonk Nano preview
 
-This crate provides metadata checks and single-token math for the
-[Nano 95B preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview).
-Execution, tensor admission, cache policy and scheduling belong to the engine.
+This experimental CPU engine runs the text trunk and the native MTP layer.
+It accepts the Mistral preview directory with four indexed consolidated
+safetensors shards and Tekken, or the ggml-org 41-block MXFP4 GGUF.
+The vision encoder and projector are unused.
+
+```sh
+oxe models add /models/NemoChonk-Nano-95B-A7B-Preview --id nano
+oxe run nano "What is a delta rule?"
+oxe serve --model /models/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf --listen 127.0.0.1:8087
+```
+
+Direct paths also work with `oxe run`. A direct launch uses the temporary
+model alias `local`. The default context is 8192. Use `--ctx-size` on
+oxe-server to change it. Pass `--spec-type none` for plain decode or
+`--flash-hotset /path/to/nano-hotset.bin` to persist expert IDs for the
+next launch. Give Nano its own hotset file.
+
+## Storage and memory
+
+The official shard headers describe BF16 text matrices, F32 router biases,
+and U8 packed routed weights with separate exponent bytes. As in the
+[upstream converter](https://github.com/ggml-org/llama.cpp/blob/master/conversion/nemochonk.py),
+BF16 tensors with training scales are used directly. The loader also
+supports E4M3FN matrices with one UE8M0 scale per 32 input columns.
+FP32 arithmetic is used for the head and recurrent state.
+
+The checked dense plan includes embeddings and output weights. It totals
+10,154,430,910 bytes for the Mistral headers and 10,251,125,308 bytes for
+the GGUF headers. Admission subtracts these bytes, the context budget
+(11,520 bytes per position for nine FP16 attention/indexer caches plus
+512 bytes for bookkeeping), and 3 GiB of headroom from available memory.
+Linux considers finite cgroup limits. Each expert slot uses 3,342,336 bytes.
+The minimum of 80 slots covers eight disjoint top-ten routes. Cold reads
+run on three workers using page-aligned direct preadv on Linux with a
+buffered fallback. Only expert IDs are persisted.
+
+## Verification
+
+Use temperature zero and `"verify": true` to compare the committed rows
+with plain decoding on the same engine. The server limits replay to 4096
+prompt and 256 output tokens. `"exactness": true` requests just the digest.
+Both protocols report receipts under `timings`.
+
+The unit fixture retains the stage pattern and scales down tensor widths,
+expert count, vocabulary and DSA top-k inside the test. It checks the two
+weight encodings, cache eviction, multi-position verification, MTP and
+rollback. Production descriptor checks stay fixed to the preview geometry.
+The fixture cannot establish full-checkpoint numerical parity with
+llama.cpp or live throughput.
 
 ## Input contracts
 

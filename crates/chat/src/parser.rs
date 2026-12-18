@@ -345,7 +345,7 @@ pub struct ParserConfig {
     pub tool_choice: ToolChoice,
     pub parallel_tool_calls: bool,
     pub reasoning_format: ReasoningFormat,
-    /// template contains `<think>`
+    /// template contains a reasoning opener
     pub supports_thinking: bool,
     /// Lenient tool calls (the server; the llama.cpp parity tests run without): parameters in any
     /// order (llama.cpp: required first); on the FINAL parse, a call whose required parameters are
@@ -653,16 +653,6 @@ pub(crate) enum Tail {
 /// Parameter value close tag (Qwen3-Coder format).
 const PARAM_CLOSE: &str = "\n</parameter>\n";
 const PARAM_CLOSE_SLICE: &[&str] = &[PARAM_CLOSE];
-const REASONING_ENDS_QWEN3_CODER: &[&str] = &["\n</think>", "</think>", "<tool_call>"];
-const REASONING_ENDS_PLAIN: &[&str] = &["</think>"];
-
-pub(crate) fn reasoning_ends(cfg: &ParserConfig) -> &'static [&'static str] {
-    if cfg.format == Format::Qwen3Coder {
-        REASONING_ENDS_QWEN3_CODER
-    } else {
-        REASONING_ENDS_PLAIN
-    }
-}
 
 pub(crate) fn content_ends(cfg: &ParserConfig) -> Vec<String> {
     if cfg.format == Format::MiniCpmXml {
@@ -720,7 +710,7 @@ pub(crate) fn parse_step_in_place<'a>(
 ) -> Option<StepDelta<'a>> {
     match tail {
         Tail::Reasoning { end } => {
-            let (e, hit) = until_one_of(s, *end, reasoning_ends(cfg), true);
+            let (e, hit) = until_one_of(s, *end, cfg.format.reasoning_ends(), true);
             if hit.is_some() {
                 return None;
             }
@@ -769,9 +759,16 @@ pub(crate) fn parse_step_in_place<'a>(
 /// may instead render a Llama header, a Gemma turn, a Phi role, or no marker.
 /// Never send this parser boundary to the model or expose it as output.
 pub(crate) fn parser_prefix<'a>(cfg: &ParserConfig, prompt: &'a str) -> &'a str {
-    if cfg.format == Format::ContentOnly && !prompt.starts_with(GEN_PREFIX) {
-        if cfg.supports_thinking && prompt.trim_end().ends_with("<think>") {
-            "<|im_start|>assistant\n<think>"
+    if matches!(cfg.format, Format::ContentOnly | Format::Nano) && !prompt.starts_with(GEN_PREFIX) {
+        if cfg.supports_thinking
+            && prompt
+                .trim_end()
+                .ends_with(cfg.format.thinking_markers()[0])
+        {
+            match cfg.format {
+                Format::Nano => "<|im_start|>assistant\n[THINK]",
+                _ => "<|im_start|>assistant\n<think>",
+            }
         } else {
             GEN_PREFIX
         }
@@ -825,10 +822,15 @@ pub(crate) fn parse_full_with_delims(
     }
 
     let extract = cfg.reasoning_format != ReasoningFormat::None;
-    // reasoning: optional("<think>" space reasoning(until) close)
+    // Optional leading reasoning block.
     if cfg.supports_thinking && extract {
-        let ends = reasoning_ends(cfg);
-        let (st, q) = lit(s, p, "<think>", partial);
+        let ends = cfg.format.reasoning_ends();
+        let start = if cfg.format == Format::Nano {
+            skip_space(s, p)
+        } else {
+            p
+        };
+        let (st, q) = lit(s, start, cfg.format.thinking_markers()[0], partial);
         match st {
             St::Ok => {
                 let q = skip_space(s, q);
@@ -837,7 +839,7 @@ pub(crate) fn parse_full_with_delims(
                 match hit {
                     Some(k) => {
                         msg.reasoning_content = body.to_string();
-                        // close: "\n</think>" | "</think>" | peek("<tool_call>")
+                        // A Qwen tool opener ends reasoning without being consumed.
                         p = if ends[k] == "<tool_call>" {
                             end
                         } else {
@@ -863,7 +865,7 @@ pub(crate) fn parse_full_with_delims(
     }
 
     p = skip_space(s, p);
-    let tools_active = cfg.format != Format::ContentOnly
+    let tools_active = !matches!(cfg.format, Format::ContentOnly | Format::Nano)
         && !cfg.tools.is_empty()
         && cfg.tool_choice != ToolChoice::None;
     if !tools_active {
@@ -1165,7 +1167,7 @@ fn parse_xml(
         };
         if ends[index] == "<think>" {
             let start = skip_space(s, end + "<think>".len());
-            let (stop, close) = until_one_of(s, start, reasoning_ends(cfg), partial);
+            let (stop, close) = until_one_of(s, start, cfg.format.reasoning_ends(), partial);
             msg.reasoning_content.push_str(&s[start..stop]);
             if close.is_none() {
                 tail = (partial && start < s.len()).then_some(Tail::Reasoning { end: stop });

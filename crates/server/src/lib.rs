@@ -21,6 +21,7 @@ pub mod http;
 mod memo;
 pub mod mlx;
 pub mod mtp_guard;
+pub mod nemo;
 pub mod oxe_engine;
 pub mod prefix_store;
 #[cfg(all(test, not(feature = "flash")))]
