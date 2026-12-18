@@ -9,6 +9,8 @@ mod pack_cache;
 mod q8;
 mod stats;
 mod weights;
+#[cfg(feature = "testkit")]
+pub use engine::mini::mini_engine;
 pub use engine::{Engine, NemoSession, NemoShared, Snapshot};
 pub use weights::{inspect, is_directory, KV_BYTES, RESERVE};
 

@@ -140,7 +140,7 @@ fn winner(row: &[f32]) -> u32 {
 }
 impl NemoSession {
     pub fn open(path: &Path, ctx: usize, available: u64) -> Result<Self> {
-        Self::open_with_memory(path, ctx, available, false, system_available)
+        Self::open_with_memory(path, ctx, available, false, INITIAL_DEPTH, system_available)
     }
     /// Supply a live memory probe that includes any process or cgroup limit.
     /// A missing reading refuses growth and additional sessions.
@@ -149,17 +149,18 @@ impl NemoSession {
         ctx: usize,
         available: u64,
         grow: bool,
+        max_depth: usize,
         probe: fn() -> Option<u64>,
     ) -> Result<Self> {
         let pool = pool()?;
-        let (plan, slots) = pool.install(|| weights::load(path, ctx, available, grow))?;
-        Self::new(plan, NANO, ctx, slots, pool, grow, probe)
+        let loaded = pool.install(|| weights::load(path, ctx, available, grow))?;
+        Self::new(loaded, NANO, ctx, max_depth, pool, grow, probe)
     }
     pub(crate) fn new(
-        plan: Plan,
+        (plan, slots): (Plan, usize),
         s: Shape,
         ctx: usize,
-        slots: usize,
+        max_depth: usize,
         pool: Arc<rayon::ThreadPool>,
         grow: bool,
         available: fn() -> Option<u64>,
@@ -169,7 +170,7 @@ impl NemoSession {
             s,
             slots,
             Some(&plan),
-            crate::cache::MtpSlots::configured(INITIAL_DEPTH)?,
+            crate::cache::MtpSlots::configured(max_depth)?,
         )?;
         let shared = Arc::new(NemoShared {
             plan,
@@ -633,6 +634,6 @@ impl Drop for NemoSession {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "testkit"))]
 #[path = "mini.rs"]
-mod mini;
+pub(crate) mod mini;

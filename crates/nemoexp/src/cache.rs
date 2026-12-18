@@ -251,13 +251,14 @@ pub struct Pending {
 }
 #[derive(Clone, Copy)]
 pub(crate) enum MtpSlots {
+    Disabled,
     Auto,
     Fixed(usize),
 }
 impl MtpSlots {
     pub fn configured(depth: usize) -> Result<Self> {
         if depth == 0 {
-            return Ok(Self::Fixed(0));
+            return Ok(Self::Disabled);
         }
         match std::env::var("OXE_NEMO_MTP_SLOTS").as_deref() {
             Ok("auto") | Err(std::env::VarError::NotPresent) => Ok(Self::Auto),
@@ -271,6 +272,7 @@ impl MtpSlots {
     }
     fn limits(self, total: usize) -> [usize; 2] {
         let mtp = match self {
+            Self::Disabled => 0,
             Self::Auto if total < 512 => 16.min(total / 4),
             Self::Auto => 192.min(total / 16),
             Self::Fixed(n) => n.min(total / 2),
@@ -361,10 +363,14 @@ impl Cache {
     pub fn limits(&self) -> [usize; 2] {
         self.policy.limits(self.capacity)
     }
-    // Zero slots preserves legacy warm hints in the shared arena. Draft
-    // routing then only reads resident entries and never submits demand I/O.
+    // An explicit zero-slot override allows resident-only drafts in the shared
+    // arena. With drafting disabled, route MTP hints to the empty partition
+    // so neither replay format can consume trunk slots.
     pub fn partition(&self, key: usize) -> usize {
-        usize::from(key >= 40 * self.s.experts && self.limits()[1] != 0)
+        usize::from(
+            key >= 40 * self.s.experts
+                && (matches!(self.policy, MtpSlots::Disabled) || self.limits()[1] != 0),
+        )
     }
     pub fn hint(&self) -> Vec<u8> {
         let mut ids: Vec<_> = self.slots.iter().flat_map(|m| m.keys().copied()).collect();

@@ -42,6 +42,7 @@ toml_edit = "0.25"
 oxe-metal = { path = "../metal" }
 
 [dev-dependencies]
+nemoexp = { path = "../nemoexp", features = ["testkit"] }
 sha2.workspace = true
 model = { path = "../model", features = ["testkit"] }
 

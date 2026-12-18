@@ -2,7 +2,7 @@
 //! checkpoint and a GGUF. Keep the real stage metadata for descriptor checks,
 //! substituting small tensor dimensions only in the internal test plan.
 use super::*;
-use crate::descriptor::{self, Descriptor, Ffn, Mixer};
+use crate::descriptor::{Descriptor, Ffn, Mixer};
 use serde_json::json;
 use std::{collections::BTreeMap, fs};
 
@@ -339,9 +339,10 @@ fn write_st(dir: &Path, map: Map) {
     )
     .unwrap();
 }
+#[cfg(test)]
 fn write_gg(path: &Path, map: Map) {
     use gguf::Value::*;
-    let metadata = descriptor::tests::header().metadata;
+    let metadata = crate::descriptor::tests::header().metadata;
     let mut buf = b"GGUF".to_vec();
     macro_rules! put {
         ($x:expr) => {
@@ -411,19 +412,30 @@ fn write_gg(path: &Path, map: Map) {
     buf.extend(data);
     fs::write(path, buf).unwrap();
 }
+#[cfg(feature = "testkit")]
+pub fn mini_engine() -> Engine {
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    model(dir.path(), 80, false)
+}
+
 fn model(path: &Path, slots: usize, compact: bool) -> Engine {
+    model_with_depth(path, slots, compact, INITIAL_DEPTH)
+}
+fn model_with_depth(path: &Path, slots: usize, compact: bool, max_depth: usize) -> Engine {
     let (f, d) = weights::Files::open(path).unwrap();
     Engine::new(
-        f.plan(&d, S, true, compact).unwrap(),
+        (f.plan(&d, S, true, compact).unwrap(), slots),
         S,
         32,
-        slots,
+        max_depth,
         pool().unwrap(),
         false,
         || Some(u64::MAX),
     )
     .unwrap()
 }
+#[cfg(test)]
 fn bits(row: &Row) -> Vec<u32> {
     row.iter().map(|x| x.to_bits()).collect()
 }
@@ -644,10 +656,10 @@ fn kv_reservations_and_growth() {
     write_st(dir.path(), fixtures().0);
     let (f, d) = weights::Files::open(dir.path()).unwrap();
     let mut session = Engine::new(
-        f.plan(&d, S, true, false).unwrap(),
+        (f.plan(&d, S, true, false).unwrap(), 116),
         S,
         CHUNK + 1,
-        116,
+        INITIAL_DEPTH,
         pool().unwrap(),
         true,
         || Some(u64::MAX),
@@ -930,6 +942,7 @@ fn production_sidecar_geometry_and_slot_reuse() {
     }
 }
 
+#[cfg(test)]
 fn partitioned_model(path: &Path, slots: usize, policy: crate::cache::MtpSlots) -> Engine {
     let e = model(path, slots, true);
     e.shared().lock().unwrap().cache = Cache::init(S, slots, None, policy).unwrap();
@@ -1048,4 +1061,34 @@ fn mtp_slots_zero_preserves_resident_only_fallback() {
     let stats = &e.graph.stats;
     assert_eq!(counters, (stats.routes, stats.misses, stats.activations));
     assert_eq!(before, cache.profile());
+}
+
+#[test]
+fn zero_depth_keeps_all_slots_for_trunk_on_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    let mut e = model_with_depth(dir.path(), 80, false, 0);
+    assert_eq!(e.shared().lock().unwrap().cache.limits(), [80, 0]);
+    let mtp = (40 * S.experts) as u32;
+    let mut profile = b"NEMOLF01".to_vec();
+    for key in std::iter::once(mtp).chain(
+        (0..40)
+            .flat_map(|b| {
+                (0..e.graph.shared.plan.blocks[b].1.experts.len())
+                    .map(move |id| (b * S.experts + id) as u32)
+            })
+            .take(80),
+    ) {
+        profile.extend(key.to_le_bytes());
+        profile.extend(1u32.to_le_bytes());
+    }
+    assert_eq!(e.preload(&profile).unwrap(), 80);
+    assert!(e
+        .hint()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .all(|id| u32::from_le_bytes(*id) < mtp));
+    e.warm(&mtp.to_le_bytes()).unwrap();
+    assert!(e.graph.warm.take().unwrap().into_iter().next().is_none());
 }
