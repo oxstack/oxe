@@ -33,10 +33,7 @@ fn response(status: u16, v: Value) -> Reply {
         .unwrap()
 }
 fn error(status: u16, msg: &str) -> Reply {
-    response(
-        status,
-        json!({"error":{"message":msg,"type":if status>=500{"server_error"}else{"invalid_request_error"},"code":status,"param":null}}),
-    )
+    response(status, crate::api::error_json(status, msg))
 }
 impl Service {
     fn reclaim_idle(&self) {
@@ -240,6 +237,82 @@ async fn upload<T, E>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sdk_hints_work_for_generations_and_multipart_edits() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let fields = json!({"model":"local","prompt":"trees","user":"client","quality":"hd","style":"vivid"});
+        assert!(parse(
+            "application/json",
+            &serde_json::to_vec(&fields).unwrap(),
+            false
+        )
+        .is_ok());
+
+        let mut body = Vec::new();
+        for (key, value) in fields.as_object().unwrap() {
+            body.extend_from_slice(
+                format!(
+                    "--b\r\nContent-Disposition: form-data; name=\"{key}\"\r\n\r\n{}\r\n",
+                    value.as_str().unwrap()
+                )
+                .as_bytes(),
+            );
+        }
+        body.extend_from_slice(b"--b\r\nContent-Disposition: form-data; name=\"image\"; filename=\"black.png\"\r\n\r\n");
+        // 256x256 monochrome PNG.
+        body.extend(STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAQAAAAEAAQAAAAB0CZXLAAAAH0lEQVR4nO3BAQ0AAADCoPdPbQ43oAAAAAAAAAAAvg0hAAAB8Wch7gAAAABJRU5ErkJggg==").unwrap());
+        body.extend_from_slice(b"\r\n--b--\r\n");
+        assert!(parse("multipart/form-data; boundary=b", &body, true).is_ok());
+    }
+
+    #[test]
+    fn image_options_name_unsupported_values_and_reject_unknown_fields() {
+        for (key, value) in [
+            ("quality", "bad"),
+            ("style", "bad"),
+            ("output_format", "gif"),
+            ("response_format", "url"),
+        ] {
+            let body = json!({"model":"local","prompt":"trees",(key):value});
+            for edit in [false, true] {
+                let err = parse(
+                    "application/json",
+                    &serde_json::to_vec(&body).unwrap(),
+                    edit,
+                )
+                .err()
+                .unwrap();
+                assert!(err.contains(key));
+                if value == "url" {
+                    assert!(err.contains("b64_json") && err.contains("does not host"));
+                }
+            }
+        }
+        assert!(parse(
+            "application/json",
+            br#"{"model":"local","prompt":"trees","typo":true}"#,
+            false
+        )
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn image_error_codes_match_chat() {
+        for (status, code) in [
+            (400, "invalid_request"),
+            (404, "not_found"),
+            (503, "unavailable"),
+        ] {
+            let reply = error(status, "message");
+            assert_eq!(reply.status(), status);
+            let body = reply.into_body().collect().await.unwrap().to_bytes();
+            let value: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(value["error"]["code"], code);
+            assert_eq!(value, crate::api::error_json(status, "message"));
+        }
+    }
+
     #[tokio::test]
     async fn incomplete_body_releases_admission() {
         let (_tx, mut stop) = tokio::sync::watch::channel(false);
