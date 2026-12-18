@@ -455,6 +455,9 @@ impl Matrix {
     pub fn prefix(&self, x: &Batch, rows: usize) -> Batch {
         self.project(&q8::Shared::new(x), rows, &mut Buffers::default())
     }
+    pub fn shared_buffered(&self, x: &q8::Shared<'_>, buffers: &mut Buffers) -> Batch {
+        self.project(x, self.rows, buffers)
+    }
     pub fn shared(&self, x: &q8::Shared<'_>) -> Batch {
         self.project(x, self.rows, &mut Buffers::default())
     }
@@ -683,6 +686,7 @@ impl Files {
                 if m.rotated {
                     let stride = c / 32 * crate::q4::BYTES;
                     let mut data = vec![0; bytes];
+                    crate::advise_hugepage(&mut data);
                     repack(t, scale, rank, &m, &mut data, stride, crate::q4::pack_row)?;
                     crate::q4::interleave(&mut data, c);
                     m.data = data;
@@ -724,6 +728,7 @@ impl Files {
                 } else {
                     if expand_router {
                         let mut data = Vec::with_capacity(r * c * 4);
+                        crate::advise_hugepage(data.spare_capacity_mut());
                         let mut row = vec![0.; c];
                         for i in 0..r {
                             m.row(i, &mut row);
