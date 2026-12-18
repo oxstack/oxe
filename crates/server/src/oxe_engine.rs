@@ -1313,15 +1313,11 @@ impl OxeEngine {
         let p = self.eng.pos();
         let adaptive = self.dspark.as_ref().is_some_and(|d| d.horizon)
             || self.dflash2.as_ref().is_some_and(|d| d.horizon);
-        let max_verify = self
-            .eng
-            .verify_lanes()
-            .min(if adaptive {
-                model::dflash::SPEC_TREE_MAX_VERIFY
-            } else {
-                model::engine::MAX_LANES
-            })
-            .min(self.eng.n_ctx.saturating_sub(p));
+        let max_verify = self.eng.speculative_lanes().min(if adaptive {
+            model::dflash::SPEC_TREE_MAX_VERIFY
+        } else {
+            model::engine::MAX_LANES
+        });
         if max_verify < 5 {
             return false;
         }
@@ -2344,6 +2340,10 @@ impl OxeEngine {
         out_drafts: &mut Vec<u32>,
     ) {
         out_drafts.clear();
+        let max_drafts = self
+            .eng
+            .speculative_lanes_at(pos, max_drafts.saturating_add(1))
+            .saturating_sub(1);
         if max_drafts == 0 {
             return;
         }
@@ -2986,7 +2986,7 @@ impl Engine for OxeEngine {
         {
             0
         } else {
-            self.eng.verify_lanes().min(16)
+            self.eng.speculative_lanes().min(16)
         }
     }
     fn verify_constrained(&mut self, tree: &mut crate::json_ff::DecisionTree) -> Result<()> {

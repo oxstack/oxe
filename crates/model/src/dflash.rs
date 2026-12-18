@@ -10924,10 +10924,7 @@ impl DsparkDriver {
     ) {
         out.clear();
         let p = eng.pos();
-        let max_verify = eng
-            .verify_lanes()
-            .min(MAX_LANES)
-            .min(eng.n_ctx.saturating_sub(p));
+        let max_verify = eng.speculative_lanes().min(MAX_LANES);
         let single_cap = self.model.cfg.max_draft_tokens();
         let sam_k_max = if self.depth >= single_cap {
             max_verify.saturating_sub(1)
@@ -11419,8 +11416,7 @@ impl DsparkDriver {
             } else {
                 MAX_LANES - 1
             })
-            .min(eng.verify_lanes().saturating_sub(1))
-            .min(eng.n_ctx.saturating_sub(p + 1));
+            .min(eng.speculative_lanes().saturating_sub(1));
         if k_max == 0 || self.model.kv_len() != p {
             self.step_plain(eng, pool, x, out);
             return;
@@ -11654,8 +11650,7 @@ impl DsparkDriver {
         let k_max = self
             .depth
             .min(self.model.cfg.max_draft_tokens())
-            .min(eng.verify_lanes().saturating_sub(1))
-            .min(eng.n_ctx.saturating_sub(p + 1));
+            .min(eng.speculative_lanes().saturating_sub(1));
         if k_max == 0 || self.model.kv_len() != p {
             eng.step(pool, x);
             let tok = sample_softmax(eng.logits(), temp, rng_u01());
@@ -20134,10 +20129,7 @@ impl DFlash2Driver {
     ) {
         out.clear();
         let p = eng.pos();
-        let max_verify = eng
-            .verify_lanes()
-            .min(MAX_LANES)
-            .min(eng.n_ctx.saturating_sub(p));
+        let max_verify = eng.speculative_lanes().min(MAX_LANES);
         // A short dense prompt provides little copy history. Avoid paying
         // for wide, mostly rejected trees until the history has grown.
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
