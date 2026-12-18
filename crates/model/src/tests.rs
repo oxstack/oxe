@@ -227,6 +227,7 @@ fn mini_opts(dir: &std::path::Path) -> LoadOptions {
         thp_collapse: false,
         mlock: false,
         sha_from_env: true,
+        tight_mini: None,
         fault_in: None,
         cancel: None,
     }

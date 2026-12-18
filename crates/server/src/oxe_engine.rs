@@ -273,6 +273,31 @@ impl OxeEngine {
         depth: usize,
         cache_dir: Option<std::path::PathBuf>,
     ) -> std::result::Result<OxeEngine, String> {
+        Self::open_with_policy(
+            model,
+            head,
+            cpus,
+            prefill_cpus,
+            ubatch,
+            n_ctx,
+            depth,
+            cache_dir,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_with_policy(
+        model: &Path,
+        head: Option<&Path>,
+        cpus: &[usize],
+        prefill_cpus: Option<&[usize]>,
+        ubatch: usize,
+        n_ctx: usize,
+        depth: usize,
+        cache_dir: Option<std::path::PathBuf>,
+        tight_mini: Option<model::weights::TightMiniCpm5>,
+    ) -> std::result::Result<OxeEngine, String> {
         // OXE_WEIGHTS / OXE_WEIGHTS_BACKING=file|anon override; otherwise when OXE_THP != 0 and
         // MemAvailable has >= 2 GiB headroom over the weight file, promote to Backing::Anon
         // (chunked copy + MADV_HUGEPAGE -> 2 MiB AnonHugePages); else Backing::File + thp_collapse.
@@ -281,7 +306,21 @@ impl OxeEngine {
         let source = model::load::source_path(requested);
         let model = source.as_ref();
         let (backing, thp_collapse) = model::weights::resolve_thp_backing(model)?;
+        // Only the automatic pressure path needs to check the policy against
+        // the resolved source. Ordinary opens retain the original load path.
+        let tight_mini =
+            tight_mini.filter(|policy| gguf::Gguf::open(model).is_ok_and(|g| policy.matches(&g)));
+        let pressure_sam = tight_mini.is_some();
+        let backing = if pressure_sam
+            && std::env::var_os("OXE_WEIGHTS").is_none()
+            && std::env::var_os("OXE_WEIGHTS_BACKING").is_none()
+        {
+            model::weights::Backing::File
+        } else {
+            backing
+        };
         let opt = LoadOptions {
+            tight_mini,
             threads: cpus.len().max(1),
             backing,
             thp_collapse,
@@ -502,12 +541,13 @@ impl OxeEngine {
                 (eng, None, Some(drv), None, None)
             }
         } else if depth > 0
-            && ((plan.desc.arch_kind() == model::desc::Arch::Nanbeige
-                && plan.desc.num_loops >= 2
-                && model::engine::nanbeige_spec_env_enabled())
+            && (pressure_sam
+                || (plan.desc.arch_kind() == model::desc::Arch::Nanbeige
+                    && plan.desc.num_loops >= 2
+                    && model::engine::nanbeige_spec_env_enabled())
                 || (plan.desc.transformer.is_some() && model::dflash::sam_enabled_from_env()))
         {
-            let max_sam = if plan.desc.transformer.is_some() {
+            let max_sam = if pressure_sam || plan.desc.transformer.is_some() {
                 depth.min(model::engine::MAX_LANES - 1)
             } else {
                 model::engine::MAX_LANES - 1
@@ -1175,6 +1215,16 @@ fn team_for<'a>(
     }
 }
 
+// A short local match can hide a longer workspace continuation on repetitive
+// edits. Only the streaming MiniCPM5 verifier uses the DSpark threshold.
+fn local_sam_min_match(streaming: bool) -> usize {
+    if streaming {
+        model::dflash::SAM_MIN_MATCH
+    } else {
+        3
+    }
+}
+
 /// Build the trailing context slice `[..., anchor]` for `WorkspaceSam` queries without heap alloc.
 #[inline]
 fn build_workspace_sam_tail(
@@ -1608,7 +1658,7 @@ impl OxeEngine {
             let Some((copy_src, match_len)) = try_workspace_sam_bypass_reanchored(
                 &d.sam,
                 p,
-                3,
+                local_sam_min_match(self.eng.streams_experts()),
                 1,
                 self.sam_scope.as_ref(),
                 &self.indent_table,
@@ -4333,6 +4383,40 @@ HugePages_Total:       0
             8,
             &mut out,
         ));
+    }
+
+    #[test]
+    fn longer_workspace_copy_can_displace_short_local_edit_match() {
+        use crate::workspace_sam::{WorkspaceSamKey, WorkspaceSamScope, WorkspaceSamStore};
+
+        let store = std::sync::Arc::new(WorkspaceSamStore::with_limits(true, 8, 4096));
+        let scope = WorkspaceSamScope::new(WorkspaceSamKey::new(7, "edit"), store);
+        let prior: Vec<u32> = (100..140).collect();
+        scope.observe_tokens(&prior);
+        let mut live = model::dflash::SuffixAutomaton::new();
+        live.extend_slice(&[104, 105, 106, 999]);
+        live.extend_slice(&prior[..6]);
+        let mut out = Vec::new();
+        assert!(live.try_draft(106, 3, 1, 15, &mut out));
+        assert_eq!(out[0], 999);
+        let indent = model::dflash::IndentReanchorTable::from_encoder(|_| None);
+        let mut query = |scope, streaming| {
+            try_workspace_sam_bypass_reanchored(
+                &live,
+                live.len(),
+                local_sam_min_match(streaming),
+                1,
+                scope,
+                &indent,
+                106,
+                15,
+                &mut out,
+            )
+        };
+        assert!(query(Some(&scope), false).is_none());
+        assert!(query(None, true).is_none());
+        assert!(query(Some(&scope), true).is_some());
+        assert_eq!(out, prior[7..22]);
     }
 
     #[test]

@@ -26414,6 +26414,7 @@ mod tests {
                 thp_collapse: false,
                 mlock: false,
                 sha_from_env: false,
+                tight_mini: None,
                 fault_in: None,
                 cancel: None,
             },

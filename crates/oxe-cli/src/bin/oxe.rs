@@ -305,6 +305,7 @@ impl Args {
     }
     fn load_opts(&self) -> LoadOptions {
         LoadOptions {
+            tight_mini: None,
             backing: match self.get("weights").unwrap_or("file") {
                 "file" => Backing::File,
                 "anon" => Backing::Anon,
