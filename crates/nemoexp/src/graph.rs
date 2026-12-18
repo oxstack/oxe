@@ -51,7 +51,7 @@ fn softmax(x: &mut [f32]) {
         *v /= sum
     }
 }
-type Streams = Vec<[Row; 3]>;
+pub(crate) type Streams = Vec<[Row; 3]>;
 fn read(streams: &[[Row; 3]], a: &Row, r: Option<&Row>) -> (Batch, Batch) {
     let mut x = vec![];
     let mut short = vec![];
@@ -1247,6 +1247,7 @@ fn moe(
     w: &Weights,
     b: usize,
     cache: &mut Cache,
+    remote: &mut Option<crate::mesh_fleet::Remote>,
     r: Batch,
     compact: bool,
     stats: &mut Stats,
@@ -1268,6 +1269,30 @@ fn moe(
         assert_eq!(r.len(), 1);
     }
     let input = crate::q8::Shared::new(&r);
+    if let Some(peer) = remote {
+        let (routes, latent) = rayon::join(
+            || route(w, &input, cache, b, false),
+            || w.m["ffn_latent_down"].shared(&input),
+        );
+        let (ids, weights) = routes?;
+        let (mut shared, sum) = peer.evaluate(b, &ids, &weights, &latent, |first| {
+            let shared = ffn(w, &mixer(stats), true, stats);
+            let rows = if first == 0 {
+                vec![]
+            } else {
+                fleet_routed(cache, b, &ids, &latent, compact, stats, 0..first)
+            };
+            (shared, rows)
+        })?;
+        add(
+            &mut shared,
+            w.m["ffn_latent_up"].apply(&normalized(
+                weighted_routed_sum(sum, &weights),
+                &w.v["ffn_routed_norm"],
+            )),
+        );
+        return Ok(shared);
+    }
     let mut timing = Stats {
         detail: stats.detail,
         ..Default::default()
@@ -1392,6 +1417,73 @@ fn moe(
     Ok(shared)
 }
 
+// Accumulate in router rank order on either peer. Never reduce per core.
+pub(crate) fn weighted_routed_sum(outputs: Batch, weights: &[f32]) -> Batch {
+    assert_eq!(outputs.len(), weights.len());
+    let mut sum = vec![vec![0.; outputs[0].len()]; weights.len().div_ceil(10)];
+    for (i, (y, &p)) in outputs.into_iter().zip(weights).enumerate() {
+        for (a, v) in sum[i / 10].iter_mut().zip(y) {
+            *a += v * p
+        }
+    }
+    sum
+}
+
+pub(crate) fn fleet_routed(
+    cache: &Cache,
+    b: usize,
+    ids: &[usize],
+    latent: &Batch,
+    compact: bool,
+    stats: &mut Stats,
+    owned: std::ops::Range<usize>,
+) -> Batch {
+    stats.activations += (ids.len() * cache.shape().hidden) as u64;
+    let x: Vec<_> = latent
+        .iter()
+        .map(|v| mxfp4::Input::new(v, compact))
+        .collect();
+    let order: Vec<_> = (0..ids.len())
+        .filter(|&i| owned.contains(&ids[i]))
+        .collect();
+    let mut outputs = vec![vec![]; ids.len()];
+    evaluate_order(cache, b, ids, &x, stats, order, &mut outputs);
+    outputs
+}
+
+fn evaluate_order(
+    cache: &Cache,
+    b: usize,
+    ids: &[usize],
+    x: &[mxfp4::Input<'_>],
+    stats: &mut Stats,
+    mut order: Vec<usize>,
+    outputs: &mut Batch,
+) {
+    order.sort_unstable_by_key(|&i| ids[i]);
+    if order.is_empty() {
+        return;
+    }
+    let groups: Vec<_> = order
+        .chunk_by(|&i, &j| ids[i] == ids[j])
+        .flat_map(|g| g.chunks(8))
+        .collect();
+    let jobs: Vec<_> = groups
+        .iter()
+        .map(|g| {
+            let (up, down) = cache.weights(b, ids[g[0]]);
+            let inputs = g.iter().map(|&i| &x[i / 10]).collect();
+            mxfp4::Expert { up, down, inputs }
+        })
+        .collect();
+    let (results, zeros) = mxfp4::evaluate(&mut Default::default(), &jobs, cache.shape(), stats);
+    stats.zeros += zeros as u64;
+    for (group, rows) in groups.into_iter().zip(results) {
+        for (&i, row) in group.iter().zip(rows) {
+            outputs[i] = row
+        }
+    }
+}
 pub(crate) fn routed(
     cache: &mut Cache,
     b: usize,
@@ -1412,33 +1504,10 @@ pub(crate) fn routed(
     // Repeated experts always belong to the same phase.
     let cold = pending.as_ref().map_or(0, |p| p.cold);
     let mut evaluate = |cache: &Cache, is_cold: bool, stats: &mut Stats| {
-        let mut order: Vec<_> = (0..ids.len())
+        let order: Vec<_> = (0..ids.len())
             .filter(|&i| (cold & (1 << i) != 0) == is_cold)
             .collect();
-        order.sort_unstable_by_key(|&i| ids[i]);
-        if order.is_empty() {
-            return;
-        }
-        let groups: Vec<_> = order
-            .chunk_by(|&i, &j| ids[i] == ids[j])
-            .flat_map(|g| g.chunks(8))
-            .collect();
-        let jobs: Vec<_> = groups
-            .iter()
-            .map(|g| {
-                let (up, down) = cache.weights(b, ids[g[0]]);
-                let inputs = g.iter().map(|&i| &x[i / 10]).collect();
-                mxfp4::Expert { up, down, inputs }
-            })
-            .collect();
-        let (results, zeros) =
-            mxfp4::evaluate(&mut Default::default(), &jobs, cache.shape(), stats);
-        stats.zeros += zeros as u64;
-        for (group, rows) in groups.into_iter().zip(results) {
-            for (&i, row) in group.iter().zip(rows) {
-                outputs[i] = row
-            }
-        }
+        evaluate_order(cache, b, ids, &x, stats, order, &mut outputs);
     };
     evaluate(cache, false, stats);
     stats.expert += start.elapsed();
@@ -1464,6 +1533,7 @@ pub(crate) struct Graph {
     pub s: Shape,
     pub kv: Vec<Kv>,
     pub embeddings: Vec<(u32, Row)>,
+    pub remote: Option<crate::mesh_fleet::Remote>,
     pub warm: Option<std::sync::mpsc::Receiver<(usize, crate::cache::Image)>>,
 }
 // Trunk, draft and teacher forcing revisit the same IDs. Retain at
@@ -1491,22 +1561,41 @@ impl Graph {
         base: Option<&[Gdp]>,
         prefilling: bool,
     ) -> Result<Batch> {
-        let start = Instant::now();
-        self.stats.tokens += tokens.len() as u64;
         self.stats.prefilling = prefilling;
         if !prefilling {
             self.stats.decode_tokens += tokens.len() as u64;
         }
+        let start = Instant::now();
+        let mut streams = self.embed(tokens)?;
+        self.stats.backbone += start.elapsed();
+        self.layers(cache, 0..40, &mut streams, gdp, journal, base)?;
+        Ok(self.readout(&streams))
+    }
+    pub fn embed(&mut self, tokens: &[u32]) -> Result<Streams> {
         let root = &self.shared.plan.root;
-        let mut streams: Streams = tokens
+        tokens
             .iter()
             .map(|&t| {
                 let e = embedding(&mut self.embeddings, root, t)?;
                 Ok([e.clone(), e.clone(), e])
             })
-            .collect::<Result<_>>()?;
+            .collect()
+    }
+    pub fn layers(
+        &mut self,
+        cache: &mut Cache,
+        range: std::ops::Range<usize>,
+        streams: &mut Streams,
+        gdp: &mut [Gdp],
+        journal: &mut Journal,
+        base: Option<&[Gdp]>,
+    ) -> Result<()> {
         let s = self.s;
-        for (b, (block, w)) in self.shared.plan.blocks[..40].iter().enumerate() {
+        let start = Instant::now();
+        let prefilling = self.stats.prefilling;
+        self.stats.tokens += streams.len() as u64;
+        for b in range {
+            let (block, w) = &self.shared.plan.blocks[b];
             if let Some(rx) = &self.warm {
                 for (k, bytes) in rx.try_iter().take(8) {
                     cache.admit_image(k, bytes)?;
@@ -1693,9 +1782,9 @@ impl Graph {
                 }
                 continue;
             }
-            let (x, r) = read(&streams, &v["hc_attn_read"], v.get("hc_moe_read"));
+            let (x, r) = read(streams, &v["hc_attn_read"], v.get("hc_moe_read"));
             let mixer =
-                |stats: &mut Stats| mix(&mut streams, x, stats).expect("CPU mixer is infallible");
+                |stats: &mut Stats| mix(streams, x, stats).expect("CPU mixer is infallible");
             let y = match block.ffn {
                 Ffn::None => {
                     mixer(&mut self.stats);
@@ -1713,19 +1802,24 @@ impl Graph {
                     w,
                     b,
                     cache,
+                    &mut self.remote,
                     normalized(r, &v["ffn_pre_exp_norm"]),
                     compact,
                     &mut self.stats,
                     mixer,
                 )?,
             };
-            write(&mut streams, y, &v["hc_ffn_mix"], &v["hc_ffn_write"]);
+            write(streams, y, &v["hc_ffn_mix"], &v["hc_ffn_write"]);
         }
         self.stats.backbone += start.elapsed();
-        Ok(normalized(
-            read(&streams, &root.v["hc_head_read"], None).0,
+        Ok(())
+    }
+    pub fn readout(&self, streams: &Streams) -> Batch {
+        let root = &self.shared.plan.root;
+        normalized(
+            read(streams, &root.v["hc_head_read"], None).0,
             &root.v["output_norm"],
-        ))
+        )
     }
     // Teacher forcing needs only the MTP input and its K/V projections.
     pub fn mtp(
@@ -1760,6 +1854,7 @@ impl Graph {
             w,
             40,
             cache,
+            &mut self.remote,
             r,
             self.shared.plan.dense != crate::weights::DenseQuantMode::Bf16,
             &mut self.stats,

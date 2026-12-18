@@ -208,6 +208,15 @@ fn winner(row: &[f32]) -> u32 {
     }
     best as u32
 }
+struct DraftProposal {
+    tokens: Vec<u32>,
+    mtp: usize,
+    attempts: usize,
+    episodic: bool,
+    draft_ms: f64,
+    verify_start: std::time::Instant,
+}
+
 impl NemoSession {
     pub fn open(path: &Path, ctx: usize, available: u64) -> Result<Self> {
         Self::open_with_memory(path, ctx, available, false, INITIAL_DEPTH, system_available)
@@ -255,7 +264,11 @@ impl NemoSession {
             s,
             slots,
             Some(&plan),
-            crate::cache::MtpSlots::configured(max_depth)?,
+            if plan.fleet {
+                crate::cache::MtpSlots::Fixed(0)
+            } else {
+                crate::cache::MtpSlots::configured(max_depth)?
+            },
         )?;
         #[cfg(feature = "npu-prefill")]
         let mut plan = plan;
@@ -294,9 +307,9 @@ impl NemoSession {
         let ctx = shared.ctx;
         let reserved = weights::initial(ctx, shared.grow);
         let mut kv = Vec::new();
-        for (block, _) in &shared.plan.blocks {
+        for (block, w) in &shared.plan.blocks {
             let mut cache = super::graph::Kv::default();
-            if block.mixer == super::descriptor::Mixer::Dsa {
+            if !w.m.is_empty() && block.mixer == super::descriptor::Mixer::Dsa {
                 cache.reserve(s, reserved)?
             }
             kv.push(cache);
@@ -325,6 +338,7 @@ impl NemoSession {
                 kv,
                 warm: None,
                 embeddings: Vec::with_capacity(8),
+                remote: None,
             },
             route_path,
             ctx,
@@ -889,14 +903,26 @@ impl NemoSession {
             .pool
             .install(|| self.burst_inner(cache, token, proposal, room, tail))
     }
-    fn burst_inner(
+    fn propose(
+        &mut self,
+        cache: &mut Cache,
+        token: u32,
+        copy: &[u32],
+        room: usize,
+    ) -> Result<Vec<u32>> {
+        self.propose_with_tail(cache, token, (copy, false), room, |_, _| {
+            (Vec::new(), false)
+        })
+        .map(|draft| draft.tokens)
+    }
+    fn propose_with_tail(
         &mut self,
         cache: &mut Cache,
         token: u32,
         proposal: (&[u32], bool),
         room: usize,
         tail: impl FnOnce(&[u32], usize) -> (Vec<u32>, bool),
-    ) -> Result<(Vec<u32>, Batch)> {
+    ) -> Result<DraftProposal> {
         let base = self.tokens.len();
         let mut t = Vec::with_capacity(1 + room);
         t.push(token);
@@ -964,6 +990,33 @@ impl NemoSession {
         let draft_ms = draft_start.elapsed().as_secs_f64() * 1000.;
         let verify_start = std::time::Instant::now();
         self.check(&t)?;
+        Ok(DraftProposal {
+            tokens: t,
+            mtp,
+            attempts,
+            episodic,
+            draft_ms,
+            verify_start,
+        })
+    }
+    fn burst_inner(
+        &mut self,
+        cache: &mut Cache,
+        token: u32,
+        proposal: (&[u32], bool),
+        room: usize,
+        tail: impl FnOnce(&[u32], usize) -> (Vec<u32>, bool),
+    ) -> Result<(Vec<u32>, Batch)> {
+        let base = self.tokens.len();
+        let copy = proposal.0;
+        let DraftProposal {
+            tokens: t,
+            mtp,
+            attempts,
+            episodic,
+            draft_ms,
+            verify_start,
+        } = self.propose_with_tail(cache, token, proposal, room, tail)?;
         self.window = None;
 
         let mut journal = Journal::new();
@@ -1126,6 +1179,8 @@ impl Drop for NemoSession {
     }
 }
 
+#[path = "mesh_fleet.rs"]
+pub mod mesh_fleet;
 #[cfg(any(test, feature = "testkit"))]
 #[path = "mini.rs"]
 pub(crate) mod mini;
