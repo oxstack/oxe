@@ -1327,6 +1327,11 @@ int fg_mtp_step_batch_topk(fg_ctx * c, const int32_t * tokens, const float * h, 
         if (cells[j] <= base_p0 || cells[j] >= c->n_ctx) return -2;
         if (cells[j] > max_cell) max_cell = cells[j];
     }
+    struct MtTreeGuard {
+        Qwen4AttnShared * sh;
+        ~MtTreeGuard() { if (sh) sh->tree_active = false; }
+    } mt_guard{c->qwen4_attn};
+    if (c->qwen4_attn && !qwen4_mtp_tree_map(*c->qwen4_attn, base_p0, pos_d, n, cells, anc_cells, anc_cnt, max_anc)) return -2;
     fg_mtp_model & H = *m.mtp;
     const int il = (int) m.shape.layers;
     const int64_t embd = m.shape.embedding;
@@ -1518,13 +1523,8 @@ int fg_mtp_step_batch_topk(fg_ctx * c, const int32_t * tokens, const float * h, 
     ggml_fp16_t * pm = (ggml_fp16_t *) g.pool_mask->data;
     const ggml_fp16_t keep = ggml_fp32_to_fp16(0.0f), drop = ggml_fp32_to_fp16(-INFINITY);
     int32_t * tidx = (int32_t *) g.tail_idxs->data;
-    struct MtTreeGuard {
-        Qwen4AttnShared * sh;
-        ~MtTreeGuard() { if (sh) sh->tree_active = false; }
-    } mt_guard{c->qwen4_attn};
     const uint32_t pre_start = n_pool_real * KPOOL;
     if (c->qwen4_attn) {
-        c->qwen4_attn->tree_active = true;
         c->qwen4_attn->tree_pre_start = pre_start;
     }
     for (int j = 0; j < n; ++j) {
