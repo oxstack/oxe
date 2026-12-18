@@ -241,7 +241,12 @@ fn kv_growth_rss() {
                 e.read_kv_rows(prev, end, &mut std::io::repeat(0)).unwrap();
                 prev = end;
                 pagemap.read_exact_at(&mut entries, offset).unwrap();
-                let present = entries.chunks_exact(8).filter(|x| x[7] & 128 != 0).count();
+                let present = entries
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
+                    .filter(|x| x[7] & 128 != 0)
+                    .count();
                 println!(
                     "ctx={n_ctx} grow={grow} rows={end} resident_bytes={}",
                     present * page
