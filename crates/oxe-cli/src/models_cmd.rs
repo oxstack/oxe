@@ -696,7 +696,10 @@ fn flash_probe_requires_explicit_negative_report() {
     assert!(!flash_missing(b"usage: --engine flash"));
 }
 
-fn image_config(model_path: PathBuf) -> ModelConfig {
+pub(super) fn image_config(
+    model_path: PathBuf,
+    manifest: &image_flow::images::Manifest,
+) -> ModelConfig {
     ModelConfig {
         max_concurrent: 1,
         model: model_path,
@@ -710,7 +713,7 @@ fn image_config(model_path: PathBuf) -> ModelConfig {
         fast_alias: None,
         fast_mode: true,
         turbo_alias: None,
-        turbo_mode: true,
+        turbo_mode: !manifest.is_declarative(),
         long_ctx_1m: false,
     }
 }
@@ -803,12 +806,13 @@ pub fn image_setup(args: &[String]) -> Result<(), String> {
     let model_path = report
         .manifest_path
         .unwrap_or_else(|| dir.join("manifest.json"));
+    let parsed = serde_json::from_value(manifest.clone()).map_err(|e| e.to_string())?;
     let insert = |cfg: &mut Config| -> Result<(), String> {
         if cfg.models.contains_key(id) {
             return Err(format!("{id} already exists, choose another --alias"));
         }
         cfg.models
-            .insert(id.into(), image_config(model_path.clone()));
+            .insert(id.into(), image_config(model_path.clone(), &parsed));
         cfg.candidate()?;
         if generated {
             if model_path.exists() {
@@ -909,8 +913,8 @@ fn add(args: &[String]) -> ! {
         if ctx.is_some() || npu_prefill.is_some() || draft_model.is_some() || spec_type.is_some() {
             usage("image models use manifest options");
         }
-        image_flow::images::Manifest::open(&model_path).unwrap_or_else(|e| fail(&e));
-        let model = image_config(model_path);
+        let manifest = image_flow::images::Manifest::open(&model_path).unwrap_or_else(|e| fail(&e));
+        let model = image_config(model_path, &manifest);
         save_model(&path, &id, model)
     } else {
         register(
@@ -962,9 +966,11 @@ fn save_model(path: &Path, id: &str, mut model: ModelConfig) -> Result<ModelConf
                 }
                 model.max_concurrent = previous.max_concurrent;
                 model.fast_mode = previous.fast_mode;
-                model.turbo_mode = previous.turbo_mode;
                 model.fast_alias.clone_from(&previous.fast_alias);
-                model.turbo_alias.clone_from(&previous.turbo_alias);
+                if !model.image() || model.turbo_mode {
+                    model.turbo_mode = previous.turbo_mode;
+                    model.turbo_alias.clone_from(&previous.turbo_alias);
+                }
             }
             eprintln!("oxe models: replacing existing model {id}");
         }

@@ -67,7 +67,8 @@ pub fn resolve_with(input: &str, reader: &dyn RemoteReader) -> Result<ResolvedIm
     let mut manifest = Value::Null;
     let mut transformer = PathBuf::new();
     let inv = if local {
-        let path = path.canonicalize().map_err(|e| e.to_string())?;
+        // Preserve the snapshot filename even when its target is an extensionless blob.
+        let path = std::path::absolute(path).map_err(|e| e.to_string())?;
         let file = if path.is_dir() {
             path.join("manifest.json")
         } else {

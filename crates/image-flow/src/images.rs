@@ -404,6 +404,9 @@ fn bytes(p: &Path) -> Result<u64> {
         .map_err(|e| e.to_string())
 }
 impl Manifest {
+    pub fn is_declarative(&self) -> bool {
+        self.pipeline().is_some()
+    }
     pub fn open(p: &Path) -> Result<Self> {
         Self::open_with_bytes(p).map(|(m, _)| m)
     }

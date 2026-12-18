@@ -22,16 +22,25 @@ pub enum Dtype {
     U32,
     I32,
     I64,
+    U64,
+    F64,
+    I16,
+    U16,
+    BOOL,
+    #[serde(rename = "F8_E4M3")]
+    F8E4M3,
+    #[serde(rename = "F8_E5M2")]
+    F8E5M2,
     U8,
     I8,
 }
 impl Dtype {
     pub fn size(self) -> usize {
         match self {
-            Self::U8 | Self::I8 => 1,
-            Self::F16 | Self::BF16 => 2,
-            Self::I64 => 8,
-            _ => 4,
+            Self::U8 | Self::I8 | Self::BOOL | Self::F8E4M3 | Self::F8E5M2 => 1,
+            Self::F16 | Self::BF16 | Self::I16 | Self::U16 => 2,
+            Self::I64 | Self::U64 | Self::F64 => 8,
+            Self::F32 | Self::I32 | Self::U32 => 4,
         }
     }
     pub fn float(self) -> bool {
@@ -278,6 +287,33 @@ impl Checkpoint {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn inspection_types_have_exact_widths() {
+        for (name, size) in [
+            ("F8_E4M3", 1),
+            ("F8_E5M2", 1),
+            ("BOOL", 1),
+            ("I16", 2),
+            ("U16", 2),
+            ("I64", 8),
+            ("U64", 8),
+            ("F64", 8),
+        ] {
+            let h = serde_json::json!({"w":{"dtype":name,"shape":[2],"data_offsets":[0,2*size]}})
+                .to_string();
+            let bytes = [
+                (h.len() as u64).to_le_bytes().as_slice(),
+                h.as_bytes(),
+                &vec![0; 2 * size],
+            ]
+            .concat();
+            let mut budget = LIMIT;
+            let dtype = parse(&bytes, &mut budget).unwrap().0["w"].dtype;
+            assert_eq!(dtype.size(), size);
+            assert!(!dtype.float());
+            assert_eq!(serde_json::to_value(dtype).unwrap(), name);
+        }
+    }
     #[test]
     fn unpadded_mlx_header() {
         let mut h = br#"{"w":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}"#.to_vec();
