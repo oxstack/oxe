@@ -142,7 +142,11 @@ jobs:
         if: always()
         run: tools/ci/sign_notarize_macos.sh --cleanup
       - name: Verify mounted Arcade bundle and Finder layout
-        run: DMG_PYTHON="$RUNNER_TEMP/dmg-venv/bin/python" apps/oxe-arcade/packaging/macos/verify_dmg.sh dist/*.dmg
+        run: |
+          set -euo pipefail
+          image="dist/OXE-Arcade-$FILE_VERSION-darwin-aarch64.dmg"
+          DMG_PYTHON="$RUNNER_TEMP/dmg-venv/bin/python" apps/oxe-arcade/packaging/macos/verify_dmg.sh "$image"
+          cp "$image" dist/OXE-Arcade-darwin-aarch64.dmg
       - name: Verify signed versions and repack macOS archive
         run: |
           set -euo pipefail
@@ -212,7 +216,10 @@ jobs:
           archives=(*.tar.gz)
           test "${#archives[@]}" -eq 3
           test -s "oxe-arcade-$FILE_VERSION-linux-aarch64.tar.gz"
-          sha256sum -- "${archives[@]}" "OXE-Arcade-v${FILE_VERSION#v}-darwin-aarch64.dmg" > SHA256SUMS
+          image="OXE-Arcade-$FILE_VERSION-darwin-aarch64.dmg"
+          alias_image=OXE-Arcade-darwin-aarch64.dmg
+          cmp "$image" "$alias_image"
+          sha256sum -- "${archives[@]}" "$image" "$alias_image" > SHA256SUMS
           sha256sum -c SHA256SUMS
           cat SHA256SUMS
       - name: Build provenance
@@ -243,12 +250,13 @@ jobs:
             echo "| \`oxe-arcade-$TAG-linux-aarch64.tar.gz\` | Linux ARM64 Arcade with engine, XDG launcher and icons |"
             echo "| \`oxe-$TAG-darwin-aarch64.tar.gz\` | Apple Developer ID signed and notarized for Apple Silicon M1–M4 (macOS 15+ arm64, M1 NEON DotProd + Metal V3, runtime I8MM/BF16/SME2 where available): \`usr/bin/oxe\`, \`usr/bin/oxe-server\`, licences and README.txt |"
             echo "| \`OXE-Arcade-v${FILE_VERSION#v}-darwin-aarch64.dmg\` | Signed and notarized OXE Arcade for Apple Silicon. Drag into Applications. |"
-            echo "| \`SHA256SUMS\` | SHA-256 sums for all three tarballs and the disk image |"
+            echo "| \`OXE-Arcade-darwin-aarch64.dmg\` | Identical copy for the permanent latest download link. |"
+            echo "| \`SHA256SUMS\` | SHA-256 sums for all three tarballs and both disk image names |"
             echo "| \`oxe-$FILE_VERSION.provenance.jsonl\` | Sigstore SLSA build provenance attestation bundle |"
             echo
             echo "Includes native Qwen4-35B-A3B text inference on Snapdragon. See [model registration](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_SHA/docs/SERVE.md#qwen4-35b-a3b-on-snapdragon)."
             echo
-            echo "Verify after downloading all three archives, the disk image and SHA256SUMS (on macOS substitute shasum -a 256 for sha256sum and darwin for linux):"
+            echo "Verify after downloading all three archives, both disk images and SHA256SUMS (on macOS substitute shasum -a 256 for sha256sum and darwin for linux):"
             echo
             echo '```sh'
             echo "sha256sum -c SHA256SUMS"

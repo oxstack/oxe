@@ -145,12 +145,16 @@ mod stable {
             );
         }
         #[test]
-        fn exact_assets_only() {
+        fn exact_assets_only_with_dmg_alias() {
             let release = Release {
                 version: Version::new(0, 8, 1),
             };
-            let assets = [release.image(), "SHA256SUMS".into()]
-                .map(|name| json!({"name":name,"browser_download_url":release.url(&name)}));
+            let assets = [
+                release.image(),
+                "SHA256SUMS".into(),
+                "OXE-Arcade-darwin-aarch64.dmg".into(),
+            ]
+            .map(|name| json!({"name":name,"browser_download_url":release.url(&name)}));
             let good =
                 json!({"tag_name":"v0.8.1","draft":false,"prerelease":false,"assets":assets});
             assert_eq!(
