@@ -479,8 +479,8 @@ impl<E: Engine> State<E> {
     fn props(&self) -> Json {
         json!({
             "default_generation_settings": {"params": api::generation_settings(&GenParams { n_predict: self.default_max_tokens, ..GenParams::default() }), "n_ctx": self.n_ctx, "max_output_tokens": self.max_output_json()},
-            "thinking_budget": self.tmpl.as_ref().is_some_and(|t| t.supports_thinking)
-                && self.tok.token_id("<think>").is_some() && self.tok.token_id("</think>").is_some(),
+            "thinking_budget": self.tmpl.as_ref().is_some_and(|t| t.supports_thinking
+                && t.format.thinking_markers().iter().all(|m| self.tok.token_id(m).is_some())),
             "total_slots": 1,
             "model_alias": self.cfg.model_name,
             "model_path": self.cfg.model_path,
@@ -2195,16 +2195,25 @@ fn purge_session<E: Engine>(
 /// `<think>` .. `</think>` block the model wrote itself; a think block cut by the limit counts to the
 /// end. 0 for a template without single-token think markers.
 pub fn reasoning_tokens(tok: &Tokenizer, tokens: &[Token], generation_prompt: &str) -> usize {
-    let Some(end) = tok.token_id("</think>") else {
+    reasoning_tokens_with_markers(tok, tokens, generation_prompt, ["<think>", "</think>"])
+}
+
+fn reasoning_tokens_with_markers(
+    tok: &Tokenizer,
+    tokens: &[Token],
+    generation_prompt: &str,
+    [open, close]: [&str; 2],
+) -> usize {
+    let Some(end) = tok.token_id(close) else {
         return 0;
     };
     let opened = generation_prompt
-        .rfind("<think>")
-        .is_some_and(|i| !generation_prompt[i..].contains("</think>"));
+        .rfind(open)
+        .is_some_and(|i| !generation_prompt[i..].contains(close));
     let start = if opened {
         Some(0)
     } else {
-        tok.token_id("<think>")
+        tok.token_id(open)
             .and_then(|b| tokens.iter().position(|&t| t == b))
     };
     let Some(start) = start else { return 0 };
@@ -2879,12 +2888,10 @@ async fn chat_completion<E: Engine>(
             .iter()
             .filter_map(|s| st.tok.token_id(s)),
     );
+    let markers = pc.applied.format.thinking_markers();
     if pc.applied.thinking_start.is_some() {
-        gp.preserved_tokens.extend(
-            ["<think>", "</think>"]
-                .into_iter()
-                .filter_map(|s| st.tok.token_id(s)),
-        );
+        gp.preserved_tokens
+            .extend(markers.into_iter().filter_map(|s| st.tok.token_id(s)));
     }
     let t_tok = std::time::Instant::now();
     // Ephemeral requests must never read or populate the shared tokenization prefix cache.
@@ -2953,8 +2960,11 @@ async fn chat_completion<E: Engine>(
                 "thinking_budget needs at least two output tokens (closing marker and answer)",
             );
         }
-        let Some((start, end)) = st.tok.token_id("<think>").zip(st.tok.token_id("</think>")) else {
-            return bad("thinking_budget requires single-token <think> and </think> markers");
+        let [open, close] = markers;
+        let Some((start, end)) = st.tok.token_id(open).zip(st.tok.token_id(close)) else {
+            return bad(format!(
+                "thinking_budget requires single-token {open} and {close} markers"
+            ));
         };
         if !st.tmpl.as_ref().is_some_and(|t| t.supports_thinking) {
             return bad("thinking_budget requires a thinking-capable chat template");
@@ -2967,8 +2977,8 @@ async fn chat_completion<E: Engine>(
         let opened = pc
             .applied
             .generation_prompt
-            .rfind("<think>")
-            .is_some_and(|i| !pc.applied.generation_prompt[i..].contains("</think>"));
+            .rfind(open)
+            .is_some_and(|i| !pc.applied.generation_prompt[i..].contains(close));
         gp.thinking_markers = pc
             .inputs
             .enable_thinking
@@ -3027,7 +3037,10 @@ async fn chat_completion<E: Engine>(
     // The response parser expects a ChatML opener. Other HF templates already
     // rendered their own opener into the input. Only adapt the parser prefix.
     let opener = "<|im_start|>assistant\n";
-    let gen_prompt = if st.safetensors && !pc.applied.generation_prompt.starts_with(opener) {
+    let gen_prompt = if st.safetensors
+        && pc.applied.format != chat::Format::Nano
+        && !pc.applied.generation_prompt.starts_with(opener)
+    {
         opener.to_owned()
     } else {
         pc.applied.generation_prompt.clone()
@@ -3038,7 +3051,8 @@ async fn chat_completion<E: Engine>(
             Ok(r) => r,
             Err(e) => return gen_error_reply(e),
         };
-        r.reasoning_tokens = reasoning_tokens(&st.tok, &r.tokens, &gen_prompt);
+        r.reasoning_tokens =
+            reasoning_tokens_with_markers(&st.tok, &r.tokens, &gen_prompt, markers);
         let mut sess = Session::new(pcfg, gen_prompt, Box::new(chat::random_string));
         sess.incremental = !st.diag.legacy;
         if !prefill_only {
@@ -3176,7 +3190,8 @@ async fn chat_completion<E: Engine>(
                 return;
             }
         };
-        r.reasoning_tokens = reasoning_tokens(&tok_r, &r.tokens, &gen_prompt_r);
+        r.reasoning_tokens =
+            reasoning_tokens_with_markers(&tok_r, &r.tokens, &gen_prompt_r, markers);
         // the rows of tokens after the last partial (a held-back UTF-8 tail, a stop word): every row
         // of the reply is streamed, in order, exactly once
         {

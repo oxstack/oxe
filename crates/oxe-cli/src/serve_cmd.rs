@@ -57,7 +57,7 @@ pub(crate) const FORWARD_HEADERS: &[(&str, &str)] = &[
 ];
 
 const USAGE: &str = "\
-usage: oxe serve [--fair-quantum-ms N] [--mesh-gguf MODEL@IP] [--allow-empty] [--config PATH] [--listen 127.0.0.1:8090] [--allow-remote] [--api-key-file PATH]
+usage: oxe serve [--model GGUF_OR_CHECKPOINT] [--fair-quantum-ms N] [--mesh-gguf MODEL@IP] [--allow-empty] [--config PATH] [--listen 127.0.0.1:8090] [--allow-remote] [--api-key-file PATH]
 
 Concurrent chats take turns every 250 ms by default. Use --fair-quantum-ms 0 for FIFO.
 Serve every model in ~/.config/oxe/models.toml behind one OpenAI-compatible listener.
@@ -150,6 +150,7 @@ pub fn run(args: &[String]) -> ! {
     let mut listen: Option<String> = None;
     let mut mesh_spec = None;
     let mut fair_ms = None;
+    let mut direct = None;
     let mut allow_empty = false;
     let mut allow_remote = false;
     let mut api_key_file = None;
@@ -178,6 +179,10 @@ pub fn run(args: &[String]) -> ! {
                         .unwrap_or_else(|| fail("--fair-quantum-ms expects 0..=600000")),
                 );
             }
+            "--model" => {
+                i += 1;
+                direct = Some(value(args, i, "--model"));
+            }
             "--mesh-gguf" => {
                 i += 1;
                 mesh_spec = Some(value(args, i, "--mesh-gguf"));
@@ -192,7 +197,7 @@ pub fn run(args: &[String]) -> ! {
         }
         i += 1;
     }
-    let migration = if config == models_cmd::default_config_path() {
+    let migration = if direct.is_none() && config == models_cmd::default_config_path() {
         server::upgrade::prepare_models()
             .unwrap_or_else(|e| fail(&format!("{}: {e}", config.display())))
     } else {
@@ -203,19 +208,24 @@ pub fn run(args: &[String]) -> ! {
     } else {
         Config::load
     };
-    let mut cfg = match &migration {
-        Some(change) => Config::parse(&config, change.migrated()),
-        None => load(&config),
-    }.unwrap_or_else(|e| {
-        if config.exists() {
-            fail(&e)
-        } else {
-            fail(&format!(
-                "no config at {}; run `oxe models add <model.gguf>` (or `oxe import-oxa`) first\n{e}",
-                config.display()
-            ))
-        }
-    });
+    let mut cfg = if let Some(path) = direct {
+        models_cmd::direct_config(path).unwrap_or_else(|e| fail(&e))
+    } else {
+        let loaded = match &migration {
+            Some(change) => Config::parse(&config, change.migrated()),
+            None => load(&config),
+        };
+        loaded.unwrap_or_else(|e| {
+            if config.exists() {
+                fail(&e)
+            } else {
+                fail(&format!(
+                    "no config at {}; run `oxe models add <model.gguf>` (or `oxe import-oxa`) first\n{e}",
+                    config.display()
+                ))
+            }
+        })
+    };
     if let Some(listen) = listen {
         cfg.listen = listen;
     }
@@ -3293,6 +3303,14 @@ fn prepare_model(
             && gguf::Gguf::open(&model.model).is_ok_and(|g| gguf::qwen4::is_35b(&g.header)));
     let resident_bytes = if let Some(bytes) = image_bytes {
         bytes
+    } else if engine == "nemochonk"
+        || (engine == "oxe"
+            && (nemoexp::is_directory(&model.model)
+                || (weights.is_file()
+                    && gguf::Gguf::open(&model.model)
+                        .is_ok_and(|g| g.header.architecture() == Some("nemochonk")))))
+    {
+        nemoexp::inspect(&model.model)?
     } else if qwen4 {
         gguf::qwen4::Weights::open(&model.model)
             .map_err(|e| format!("models.{id}: {e}"))?

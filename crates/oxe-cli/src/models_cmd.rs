@@ -977,6 +977,15 @@ fn add(args: &[String]) -> ! {
     std::process::exit(0)
 }
 
+pub fn direct_config(path: &str) -> Result<Config, String> {
+    let path = absolute(Path::new(path))?;
+    let report = admission_report_with_opts(&path, None, Some("auto"), None, None)?;
+    let mut cfg = Config::empty(default_config_path());
+    cfg.models
+        .insert("local".into(), model_from_admission(&path, &report)?);
+    Ok(cfg)
+}
+
 pub fn register(
     path: &Path,
     id: &str,

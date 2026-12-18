@@ -429,7 +429,14 @@ pub fn chat_inputs(
             // unknown word are not passed on (a template that lists its efforts raises on any other)
             // Qwen4 has low, high (its default), xhigh and off. Let its template
             // choose the default for medium and resolve off from the explicit switch.
-            if tmpl.qwen4_efforts && (!enable_thinking || re == "medium") {
+            if tmpl.source.contains("[MODEL_SETTINGS]") && tmpl.source.contains("[INST]") {
+                let effort = match re.as_str() {
+                    "max" | "xhigh" => "max",
+                    "low" => "low",
+                    _ => "high",
+                };
+                kwargs.insert("reasoning_effort".into(), Json::String(effort.into()));
+            } else if tmpl.qwen4_efforts && (!enable_thinking || re == "medium") {
                 kwargs.remove("reasoning_effort");
             } else if matches!(re.as_str(), "low" | "medium" | "high" | "xhigh") {
                 kwargs.insert("reasoning_effort".into(), Json::String(re.clone()));
@@ -918,20 +925,17 @@ pub fn apply(tmpl: &ChatTemplate, inp: &ChatInputs) -> Result<Applied, minijinja
 }
 
 fn thinking_marks(tmpl: &ChatTemplate) -> (Option<String>, Vec<String>) {
-    if tmpl.format == Format::Qwen3Coder && tmpl.supports_thinking {
-        (
-            Some("<think>".to_string()),
-            vec![
-                "\n</think>".to_string(),
-                "</think>".to_string(),
-                "<tool_call>".to_string(),
-            ],
-        )
-    } else if tmpl.supports_thinking {
-        (Some("<think>".to_string()), vec!["</think>".to_string()])
-    } else {
-        (None, vec![])
+    if !tmpl.supports_thinking {
+        return (None, vec![]);
     }
+    (
+        Some(tmpl.format.thinking_markers()[0].into()),
+        tmpl.format
+            .reasoning_ends()
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+    )
 }
 
 /// Turn delimiters of ChatML templates (Qwen3.x, Ornith).

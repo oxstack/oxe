@@ -1736,3 +1736,40 @@ fn recovered_calls_match_at_every_two_chunk_boundary() {
         assert_eq!(calls, [0, 1], "split {split}");
     }
 }
+
+#[test]
+fn nano_reasoning_matches_character_stream() {
+    let tmpl = ChatTemplate::new(template::NEMOCHONK, "<s>", "</s>").unwrap();
+    assert!(tmpl.supports_thinking);
+    let body = json!({"messages":[{"role":"user","content":"hi"}]});
+    let inputs = chat_inputs(&body, &ServerChatOptions::default(), &tmpl).unwrap();
+    let applied = apply(&tmpl, &inputs).unwrap();
+    assert_eq!(applied.thinking_start.as_deref(), Some("[THINK]"));
+    assert_eq!(applied.thinking_end, ["[/THINK]"]);
+    let cfg = ParserConfig {
+        format: applied.format,
+        supports_thinking: tmpl.supports_thinking,
+        reasoning_format: inputs.reasoning_format,
+        ..cfg_with(vec![], true)
+    };
+    for (prompt, output, reasoning, answer) in [
+        (
+            applied.generation_prompt.as_str(),
+            "[THINK]plan[/THINK]Answer",
+            "plan",
+            "Answer",
+        ),
+        ("", " \n[THINK]plan[/THINK] Answer", "plan", "Answer"),
+        ("[THINK]", "plan[/THINK]Answer", "plan", "Answer"),
+        ("", "[THINK]unfinished", "unfinished", ""),
+        ("", "[THIS] is literal", "", "[THIS] is literal"),
+    ] {
+        let msg = parser::parse(&cfg, prompt, output, false).unwrap();
+        assert_eq!(msg.reasoning_content, reasoning);
+        assert_eq!(msg.content, answer);
+        // Every prefix of both delimiters lands on a chunk boundary.
+        let (deltas, final_msg) = stream_all(&cfg, prompt, output);
+        assert_eq!(deltas, msg_view(&msg));
+        assert_eq!(final_msg, msg);
+    }
+}
