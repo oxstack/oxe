@@ -60,6 +60,7 @@ kernel void rms(device const float *x, device const float *w, device float *y,
 
 // Quantize on device into the existing decode or interleaved four- or eight-row layout.
 kernel void pack_act(device const float *x, device char *a, constant uint4 &shape,
+                     device atomic_uint *invalid,
                      uint2 pos [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
     bool q8 = shape.x == 8;
     uint width = shape.w > 8 ? 4 : shape.w;
@@ -68,8 +69,23 @@ kernel void pack_act(device const float *x, device char *a, constant uint4 &shap
     x += (pos.y * shape.y + pos.x) * len;
     a += (pos.y / width * shape.y + pos.x) * (q8 ? 34 : 292) * width;
     float peak = 0;
-    for (uint j = lane; j < len; j += 32)
+    bool bad = false;
+    for (uint j = lane; j < len; j += 32) {
+        bad |= !isfinite(x[j]);
         peak = max(peak, abs(x[j]));
+    }
+    // Keep the failure across projections, even for discarded prompt rows.
+    // Zero the block so no nonfinite value reaches an integer conversion.
+    if (simd_any(bad)) {
+        if (!lane) {
+            atomic_store_explicit(invalid, 1u, memory_order_relaxed);
+            if (q8) ((device half *)a)[t] = 0;
+            else ((device float *)a)[t] = 0;
+        }
+        for (uint j = lane; j < len; j += 32)
+            a[(q8 ? 2 : 4) * width + (j / 8 * width + t) * 8 + j % 8] = 0;
+        return;
+    }
     peak = simd_max(peak);
     uint first = len;
     for (uint j = lane; j < len; j += 32)
@@ -92,7 +108,11 @@ kernel void pack_act(device const float *x, device char *a, constant uint4 &shap
 // One SIMD group packs a 32-code block. Both attention operands and
 // resident K/V use signed codes and a binary16 scale.
 struct Block { half scale; char code[32]; };
-inline void pack_block(device Block &dst, float x, uint lane) {
+inline void pack_block(device Block &dst, float x, uint lane, device atomic_uint *invalid) {
+    if (simd_any(!isfinite(x))) {
+        if (!lane) atomic_store_explicit(invalid, 1u, memory_order_relaxed);
+        x = 0;
+    }
     float d = quotient(simd_max(abs(x)),127.f);
     if (lane == 0) dst.scale = half(d);
     dst.code[lane] = d == 0 ? 0 : char(clamp(rint(x * quotient(1.f,d)), -127.f, 127.f));
@@ -105,17 +125,18 @@ inline float rotate_pair(float x, float2 angle, uint lane) {
 // b = {prefix, layer, capacity, attention SIMD groups}. Rotate adjacent pairs.
 kernel void rotate_cache(device const float *q, device const float *k, device const float *v,
                          device Block *kv, constant uint4 &b, device Block *query, device const float2 *rope,
+                         device atomic_uint *invalid,
                          uint2 p [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
     uint token = b.x + p.y;
     uint index = p.x * 32 + lane;
     float2 angle = rope[token * 64 + index % 128 / 2];
-    pack_block(query[p.y * 192 + p.x], rotate_pair(q[p.y * 6144 + index], angle, lane), lane);
+    pack_block(query[p.y * 192 + p.x], rotate_pair(q[p.y * 6144 + index], angle, lane), lane, invalid);
     if (p.x < 32) {
         // Separate planes, each [layer][head][position][4 blocks].
         uint slot = ((b.y * 8 + p.x / 4) * b.z + token) * 4 + p.x % 4;
         uint j = p.y * 1024 + index;
-        pack_block(kv[slot], rotate_pair(k[j], angle, lane), lane);
-        pack_block(kv[slot + 44 * 32 * b.z], v[j], lane);
+        pack_block(kv[slot], rotate_pair(k[j], angle, lane), lane, invalid);
+        pack_block(kv[slot + 44 * 32 * b.z], v[j], lane, invalid);
     }
 }
 
@@ -196,13 +217,16 @@ kernel void swiglu(device float *gate, device const float *up, uint i [[thread_p
 kernel void winner(device const float *logits, device uint *ids,
                    uint t [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
     float best = -INFINITY;
-    uint id = 0;
+    uint id = 166144;
+    bool bad = false;
     for (uint i = lane; i < 166144; i += 32) {
         float v = logits[t * 166144 + i];
+        bad |= !isfinite(v);
         if (v > best) { best = v; id = i; }
     }
     float peak = simd_max(best);
-    uint result = simd_min(best == peak ? id : 0xffffffffu);
+    uint result = simd_min(best == peak ? id : 166144u);
+    if (simd_any(bad)) result = 166144u;
     if (lane == 0) ids[t] = result;
 }
 

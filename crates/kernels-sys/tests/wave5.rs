@@ -488,7 +488,8 @@ fn streaming_at(q6: bool, pattern: u8, rows: usize, bench: bool, record: &mut Ve
                             x[i] = -4.;
                             x[i + 1] = 4.;
                         }
-                        2 => x.fill(0.),
+                        // Exercise all three SDOT accumulators before the zero lane.
+                        3 => x.fill(0.),
                         _ => {}
                     }
                 }
@@ -575,6 +576,13 @@ fn streaming_at(q6: bool, pattern: u8, rows: usize, bench: bool, record: &mut Ve
                                 ..*c
                             };
                             assert!(stream_lanes(&shifted, &a, &mut y[..m], mm));
+                            if m == 3 {
+                                let mut single = vec![0.; c.rows.len()];
+                                for (input, lane) in a.iter().zip(&y[..m]) {
+                                    assert!(stream_gemv(c, input, &mut single));
+                                    assert_eq!(bits(&single), bits(lane));
+                                }
+                            }
                             assert!(!stream_lanes(c, &a[1..], &mut y[..m], mm));
                             let mut short = a.clone();
                             short[0] = &short[0][1..];

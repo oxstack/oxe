@@ -138,8 +138,10 @@ struct Graph {
         unsigned shape[] = {in, out, count, a.format};
         [enc setBytes:shape length:sizeof(shape) atIndex:5];
         [enc setBuffer:a.bias offset:0 atIndex:6];
+        // One group per full eight rows, then up to two four-row groups.
+        unsigned groups = count / 8 + (count % 8 + 3) / 4;
         MTLSize grid = tile ? MTLSizeMake(out / 32, (count + 31) / 32, 1)
-                            : MTLSizeMake((out + 3) / 4, (count + 3) / 4, 1);
+                            : MTLSizeMake((out + 3) / 4, groups, 1);
         [enc dispatchThreadgroups:grid threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     }
 
