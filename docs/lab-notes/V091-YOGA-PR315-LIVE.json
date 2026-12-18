@@ -1,0 +1,850 @@
+{
+  "fifo": {
+    "single": [
+      {
+        "n": 64,
+        "priority": "normal",
+        "ttft_ms": 170.42,
+        "total_ms": 3945.42,
+        "start_ms": 1117.277,
+        "prompt": "Write a long story about a lighthouse.\nOnce upon a time",
+        "sha256": "1c65222dbe17134e0c6b3a6cf2d278c8cc005ea9d8e6a5f454acad7a458a230a",
+        "timings": {
+          "cache_n": 0,
+          "prompt_n": 14,
+          "prompt_ms": 168.82308600000002,
+          "prompt_per_token_ms": 12.05879185714286,
+          "prompt_per_second": 82.92704707459262,
+          "predicted_n": 64,
+          "predicted_ms": 3775.8803510000002,
+          "predicted_per_token_ms": 58.998130484375004,
+          "predicted_per_second": 16.9496896221964,
+          "queue_ms": 0.006353999999999999,
+          "render_ms": 0.0,
+          "tokenize_ms": 0.039532,
+          "restore_ms": 0.047448,
+          "ckpt_ms": 0.004739999999999999,
+          "mode": "strict",
+          "resume_src": "cold",
+          "resume_ms": 0.0
+        },
+        "ids_sha256": "5a490e42950278544eab9ada266add0c7c39a751f12e6b58ff5062034fcee23f"
+      },
+      {
+        "n": 64,
+        "priority": "normal",
+        "ttft_ms": 172.749,
+        "total_ms": 3975.553,
+        "start_ms": 5062.755,
+        "prompt": "Write a long story about a lighthouse.\nOnce upon a time",
+        "sha256": "1c65222dbe17134e0c6b3a6cf2d278c8cc005ea9d8e6a5f454acad7a458a230a",
+        "timings": {
+          "cache_n": 0,
+          "prompt_n": 14,
+          "prompt_ms": 171.98224100000002,
+          "prompt_per_token_ms": 12.284445785714286,
+          "prompt_per_second": 81.40375377478654,
+          "predicted_n": 64,
+          "predicted_ms": 3802.8507889999996,
+          "predicted_per_token_ms": 59.419543578124994,
+          "predicted_per_second": 16.82947965908215,
+          "queue_ms": 0.013802,
+          "render_ms": 0.0,
+          "tokenize_ms": 0.037501,
+          "restore_ms": 0.086407,
+          "ckpt_ms": 0.0039570000000000004,
+          "mode": "strict",
+          "resume_src": "cold",
+          "resume_ms": 0.0
+        },
+        "ids_sha256": "5a490e42950278544eab9ada266add0c7c39a751f12e6b58ff5062034fcee23f"
+      },
+      {
+        "n": 64,
+        "priority": "normal",
+        "ttft_ms": 174.856,
+        "total_ms": 3962.395,
+        "start_ms": 9038.368,
+        "prompt": "Write a long story about a lighthouse.\nOnce upon a time",
+        "sha256": "1c65222dbe17134e0c6b3a6cf2d278c8cc005ea9d8e6a5f454acad7a458a230a",
+        "timings": {
+          "cache_n": 0,
+          "prompt_n": 14,
+          "prompt_ms": 174.072684,
+          "prompt_per_token_ms": 12.433763142857144,
+          "prompt_per_second": 80.42617416067417,
+          "predicted_n": 64,
+          "predicted_ms": 3787.598542,
+          "predicted_per_token_ms": 59.18122721875,
+          "predicted_per_second": 16.897250141564765,
+          "queue_ms": 0.011980000000000001,
+          "render_ms": 0.0,
+          "tokenize_ms": 0.03724,
+          "restore_ms": 0.111512,
+          "ckpt_ms": 0.004426,
+          "mode": "strict",
+          "resume_src": "cold",
+          "resume_ms": 0.0
+        },
+        "ids_sha256": "5a490e42950278544eab9ada266add0c7c39a751f12e6b58ff5062034fcee23f"
+      }
+    ],
+    "memory.swap.max": 0,
+    "memory.swap.peak": 0,
+    "memory.peak": 4201578496,
+    "exit": 0
+  },
+  "fair": {
+    "single": [
+      {
+        "n": 64,
+        "priority": "normal",
+        "ttft_ms": 176.408,
+        "total_ms": 3936.158,
+        "start_ms": 1101.891,
+        "prompt": "Write a long story about a lighthouse.\nOnce upon a time",
+        "sha256": "1c65222dbe17134e0c6b3a6cf2d278c8cc005ea9d8e6a5f454acad7a458a230a",
+        "timings": {
+          "cache_n": 0,
+          "prompt_n": 14,
+          "prompt_ms": 175.72327700000002,
+          "prompt_per_token_ms": 12.551662642857144,
+          "prompt_per_second": 79.67072000370217,
+          "predicted_n": 64,
+          "predicted_ms": 3759.5418409999997,
+          "predicted_per_token_ms": 58.742841265624996,
+          "predicted_per_second": 17.023350904634874,
+          "queue_ms": 0.014376,
+          "render_ms": 0.0,
+          "tokenize_ms": 0.037031,
+          "restore_ms": 0.043125,
+          "ckpt_ms": 0.0036969999999999998,
+          "mode": "strict",
+          "resume_src": "cold",
+          "resume_ms": 0.0
+        },
+        "ids_sha256": "5a490e42950278544eab9ada266add0c7c39a751f12e6b58ff5062034fcee23f"
+      },
+      {
+        "n": 64,
+        "priority": "normal",
+        "ttft_ms": 232.271,
+        "total_ms": 5383.828,
+        "start_ms": 5038.11,
+        "prompt": "Write a long story about a lighthouse.\nOnce upon a time",
+        "sha256": "1c65222dbe17134e0c6b3a6cf2d278c8cc005ea9d8e6a5f454acad7a458a230a",
+        "timings": {
+          "cache_n": 0,
+          "prompt_n": 14,
+          "prompt_ms": 231.631638,
+          "prompt_per_token_ms": 16.545117,
+          "prompt_per_second": 60.44079349816625,
+          "predicted_n": 64,
+          "predicted_ms": 5151.5532410000005,
+          "predicted_per_token_ms": 80.49301939062501,
+          "predicted_per_second": 12.42343755484056,
+          "queue_ms": 0.008906,
+          "render_ms": 0.0,
+          "tokenize_ms": 0.050156,
+          "restore_ms": 0.094009,
+          "ckpt_ms": 0.005105,
+          "mode": "strict",
+          "resume_src": "cold",
+          "resume_ms": 0.0
+        },
+        "ids_sha256": "5a490e42950278544eab9ada266add0c7c39a751f12e6b58ff5062034fcee23f"
+      },
+      {
+        "n": 64,
+        "priority": "normal",
+        "ttft_ms": 180.902,
+        "total_ms": 3927.292,
+        "start_ms": 10421.993,
+        "prompt": "Write a long story about a lighthouse.\nOnce upon a time",
+        "sha256": "1c65222dbe17134e0c6b3a6cf2d278c8cc005ea9d8e6a5f454acad7a458a230a",
+        "timings": {
+          "cache_n": 0,
+          "prompt_n": 14,
+          "prompt_ms": 180.039584,
+          "prompt_per_token_ms": 12.859970285714285,
+          "prompt_per_second": 77.76067734082301,
+          "predicted_n": 64,
+          "predicted_ms": 3746.4516799999997,
+          "predicted_per_token_ms": 58.538307499999995,
+          "predicted_per_second": 17.082830760011298,
+          "queue_ms": 0.013281000000000001,
+          "render_ms": 0.0,
+          "tokenize_ms": 0.03953,
+          "restore_ms": 0.10077900000000001,
+          "ckpt_ms": 0.004895,
+          "mode": "strict",
+          "resume_src": "cold",
+          "resume_ms": 0.0
+        },
+        "ids_sha256": "5a490e42950278544eab9ada266add0c7c39a751f12e6b58ff5062034fcee23f"
+      }
+    ],
+    "memory.swap.max": 0,
+    "memory.swap.peak": 0,
+    "memory.peak": 4227612672,
+    "pairs": [
+      [
+        {
+          "n": 192,
+          "priority": "normal",
+          "ttft_ms": 182.827,
+          "total_ms": 16883.472,
+          "start_ms": 14351.175,
+          "prompt": "List all countries and their capitals in alphabetical order.\n1.",
+          "sha256": "6f1fa10ea1a7fb10589fefe706ed7b94df7e070bd39f088d8d024bfd199f2191",
+          "timings": {
+            "cache_n": 0,
+            "prompt_n": 14,
+            "prompt_ms": 181.73225000000002,
+            "prompt_per_token_ms": 12.980875000000001,
+            "prompt_per_second": 77.03640933296099,
+            "predicted_n": 192,
+            "predicted_ms": 12090.037671999999,
+            "predicted_per_token_ms": 62.96894620833333,
+            "predicted_per_second": 15.880843816116773,
+            "queue_ms": 0.015000000000000001,
+            "render_ms": 0.0,
+            "tokenize_ms": 0.046562,
+            "restore_ms": 0.095624,
+            "ckpt_ms": 0.005156,
+            "mode": "strict",
+            "resume_src": "cold",
+            "resume_ms": 0.0,
+            "fair_yields": 15,
+            "fair_wait_ms": 4610.734613
+          },
+          "ids_sha256": "4ad099cff0cee9efb0ae137841b68ec63152e22627b408442bb2ff433f277a20"
+        },
+        {
+          "n": 64,
+          "priority": "normal",
+          "ttft_ms": 461.916,
+          "total_ms": 9014.477,
+          "start_ms": 14551.658,
+          "prompt": "Write a long story about a lighthouse.\nOnce upon a time",
+          "sha256": "1c65222dbe17134e0c6b3a6cf2d278c8cc005ea9d8e6a5f454acad7a458a230a",
+          "timings": {
+            "cache_n": 0,
+            "prompt_n": 14,
+            "prompt_ms": 183.13889799999998,
+            "prompt_per_token_ms": 13.081349857142856,
+            "prompt_per_second": 76.44471028759823,
+            "predicted_n": 64,
+            "predicted_ms": 4425.688345999999,
+            "predicted_per_token_ms": 69.15138040624998,
+            "predicted_per_second": 14.461027301627356,
+            "queue_ms": 277.629558,
+            "render_ms": 0.0,
+            "tokenize_ms": 0.036926,
+            "restore_ms": 0.0022400000000000002,
+            "ckpt_ms": 0.004376,
+            "mode": "strict",
+            "resume_src": "cold",
+            "resume_ms": 0.0,
+            "fair_yields": 14,
+            "fair_wait_ms": 4126.943938
+          },
+          "ids_sha256": "5a490e42950278544eab9ada266add0c7c39a751f12e6b58ff5062034fcee23f"
+        }
+      ],
+      [
+        {
+          "n": 192,
+          "priority": "normal",
+          "ttft_ms": 183.835,
+          "total_ms": 16238.203,
+          "start_ms": 31235.208,
+          "prompt": "List all countries and their capitals in alphabetical order.\n1.",
+          "sha256": "6f1fa10ea1a7fb10589fefe706ed7b94df7e070bd39f088d8d024bfd199f2191",
+          "timings": {
+            "cache_n": 0,
+            "prompt_n": 14,
+            "prompt_ms": 182.903778,
+            "prompt_per_token_ms": 13.06455557142857,
+            "prompt_per_second": 76.54297878964535,
+            "predicted_n": 192,
+            "predicted_ms": 12089.513149999999,
+            "predicted_per_token_ms": 62.96621432291666,
+            "predicted_per_second": 15.88153283079063,
+            "queue_ms": 0.013229,
+            "render_ms": 0.0,
+            "tokenize_ms": 0.044374,
+            "restore_ms": 0.169685,
+            "ckpt_ms": 0.004739999999999999,
+            "mode": "strict",
+            "resume_src": "cold",
+            "resume_ms": 0.0,
+            "fair_yields": 32,
+            "fair_wait_ms": 3964.8563040000004
+          },
+          "ids_sha256": "4ad099cff0cee9efb0ae137841b68ec63152e22627b408442bb2ff433f277a20"
+        },
+        {
+          "n": 64,
+          "priority": "interactive",
+          "ttft_ms": 226.523,
+          "total_ms": 5878.063,
+          "start_ms": 31435.298,
+          "prompt": "Write a long story about a lighthouse.\nOnce upon a time",
+          "sha256": "1c65222dbe17134e0c6b3a6cf2d278c8cc005ea9d8e6a5f454acad7a458a230a",
+          "timings": {
+            "cache_n": 0,
+            "prompt_n": 14,
+            "prompt_ms": 183.027371,
+            "prompt_per_token_ms": 13.073383642857141,
+            "prompt_per_second": 76.49129156753281,
+            "predicted_n": 64,
+            "predicted_ms": 3778.370746000001,
+            "predicted_per_token_ms": 59.037042906250015,
+            "predicted_per_second": 16.938517763973813,
+            "queue_ms": 42.276808,
+            "render_ms": 0.0,
+            "tokenize_ms": 0.037759999999999995,
+            "restore_ms": 0.00125,
+            "ckpt_ms": 0.004687,
+            "mode": "strict",
+            "resume_src": "cold",
+            "resume_ms": 0.0,
+            "fair_yields": 31,
+            "fair_wait_ms": 1873.2984929999998
+          },
+          "ids_sha256": "5a490e42950278544eab9ada266add0c7c39a751f12e6b58ff5062034fcee23f"
+        }
+      ]
+    ],
+    "exit": 0
+  },
+  "B": {
+    "warm": {
+      "prompt": "Count from one to twenty.",
+      "ttft_ms": 1121.305,
+      "total_ms": 1999.423,
+      "output_sha256": "8ab2adbc93f8f4a1cdcdfa5df44b3df687543c0c9a162cab7b3e7e0e2604118d"
+    },
+    "before": {
+      "oxe": {
+        "pid": 1337824,
+        "start_ticks": 4298693,
+        "VmHWM_KiB": 45148,
+        "VmRSS_KiB": 45148
+      },
+      "oxe-server": {
+        "pid": 1337840,
+        "start_ticks": 4298704,
+        "VmHWM_KiB": 4082764,
+        "VmRSS_KiB": 4082764
+      }
+    },
+    "before_props": {
+      "available_memory_bytes": 17776193536,
+      "state": "ready",
+      "model": "nan",
+      "cache_epoch": 14370068747691458707,
+      "audio_active": null,
+      "hibernated_models": []
+    },
+    "memory.swap.max": 0,
+    "memory.swap.peak": 0,
+    "memory.peak": 12285288448,
+    "samples": 99,
+    "during": {
+      "oxe": {
+        "pid": 1337824,
+        "start_ticks": 4298693,
+        "VmHWM_KiB": 2909568,
+        "VmRSS_KiB": 2885164
+      },
+      "oxe-server": {
+        "pid": 1337840,
+        "start_ticks": 4298704,
+        "VmHWM_KiB": 4082764,
+        "VmRSS_KiB": 4082764
+      }
+    },
+    "status": {
+      "available_memory_bytes": 16032866304,
+      "state": "ready",
+      "model": "nan",
+      "cache_epoch": null,
+      "audio_active": "fish",
+      "active_model": "fish",
+      "hibernated_models": []
+    },
+    "second": {
+      "prompt": "Count from twenty to forty.",
+      "ttft_ms": 440.99,
+      "total_ms": 1317.827,
+      "output_sha256": "a909ba56e557d39ddfd13a6df8104d19e3f3618f5bbd904cac66069605f95a5d"
+    },
+    "audio": {
+      "ms": 15063.397,
+      "bytes": 71374,
+      "header": "RIFF",
+      "sha256": "cef70cc1b80cb97cdcbba996fc35da7e90ee6038f86eca2e251cd8a4b98e6d87"
+    },
+    "after": {
+      "oxe": {
+        "pid": 1337824,
+        "start_ticks": 4298693,
+        "VmHWM_KiB": 2909568,
+        "VmRSS_KiB": 59128
+      },
+      "oxe-server": {
+        "pid": 1337840,
+        "start_ticks": 4298704,
+        "VmHWM_KiB": 4084128,
+        "VmRSS_KiB": 4084128
+      }
+    },
+    "after_props": {
+      "available_memory_bytes": 18820636672,
+      "state": "ready",
+      "model": "nan",
+      "cache_epoch": 14370068747691458707,
+      "audio_active": null,
+      "hibernated_models": []
+    },
+    "exit": 0,
+    "server_listen_count": 1,
+    "hibernate_count": 0
+  },
+  "fallback": {
+    "warm": {
+      "prompt": "Count from one to twenty.",
+      "ttft_ms": 22536.074,
+      "total_ms": 42691.068,
+      "output_sha256": "8ab2adbc93f8f4a1cdcdfa5df44b3df687543c0c9a162cab7b3e7e0e2604118d"
+    },
+    "before": {
+      "oxe": {
+        "pid": 1331965,
+        "start_ticks": 4281131,
+        "VmHWM_KiB": 45272,
+        "VmRSS_KiB": 45272
+      },
+      "oxe-server": {
+        "pid": 1331981,
+        "start_ticks": 4281142,
+        "VmHWM_KiB": 4748656,
+        "VmRSS_KiB": 3971888
+      }
+    },
+    "before_props": {
+      "state": "ready",
+      "model": "nan",
+      "cache_epoch": 9993779938266619704,
+      "audio_active": null,
+      "hibernated_models": []
+    },
+    "memory.swap.max": 0,
+    "memory.swap.peak": 0,
+    "memory.peak": 11438501888,
+    "samples": 107,
+    "during": {
+      "oxe": {
+        "pid": 1331965,
+        "start_ticks": 4281131,
+        "VmHWM_KiB": 2939028,
+        "VmRSS_KiB": 2939028
+      }
+    },
+    "status": {
+      "state": "stopped",
+      "model": "nan",
+      "cache_epoch": null,
+      "audio_active": "fish",
+      "active_model": "fish",
+      "hibernated_models": []
+    },
+    "second": {
+      "prompt": "Count from twenty to forty.",
+      "ttft_ms": 14113.366,
+      "total_ms": 45106.916,
+      "output_sha256": "a909ba56e557d39ddfd13a6df8104d19e3f3618f5bbd904cac66069605f95a5d"
+    },
+    "audio": {
+      "ms": 16340.33,
+      "bytes": 71374,
+      "header": "RIFF",
+      "sha256": "cef70cc1b80cb97cdcbba996fc35da7e90ee6038f86eca2e251cd8a4b98e6d87"
+    },
+    "after": {
+      "oxe": {
+        "pid": 1331965,
+        "start_ticks": 4281131,
+        "VmHWM_KiB": 2938216,
+        "VmRSS_KiB": 56508
+      },
+      "oxe-server": {
+        "pid": 1336312,
+        "start_ticks": 4287066,
+        "VmHWM_KiB": 4100776,
+        "VmRSS_KiB": 4100776
+      }
+    },
+    "after_props": {
+      "state": "ready",
+      "model": "nan",
+      "cache_epoch": 6627392579093937931,
+      "audio_active": null,
+      "hibernated_models": []
+    },
+    "exit": 0,
+    "server_listen_count": 2,
+    "hibernate_count": 0
+  },
+  "busy_fifo": {
+    "single": [
+      {
+        "n": 64,
+        "priority": "normal",
+        "ttft_ms": 167.543,
+        "total_ms": 4323.126,
+        "start_ms": 1201.883,
+        "prompt": "Write a long story about a lighthouse.\nOnce upon a time",
+        "sha256": "1c65222dbe17134e0c6b3a6cf2d278c8cc005ea9d8e6a5f454acad7a458a230a",
+        "timings": {
+          "cache_n": 0,
+          "prompt_n": 14,
+          "prompt_ms": 166.388124,
+          "prompt_per_token_ms": 11.884866,
+          "prompt_per_second": 84.14062051688255,
+          "predicted_n": 64,
+          "predicted_ms": 4155.584912,
+          "predicted_per_token_ms": 64.93101425,
+          "predicted_per_second": 15.400960720400265,
+          "queue_ms": 0.013125000000000001,
+          "render_ms": 0.0,
+          "tokenize_ms": 0.039063,
+          "restore_ms": 0.070886,
+          "ckpt_ms": 0.005938,
+          "mode": "strict",
+          "resume_src": "cold",
+          "resume_ms": 0.0
+        },
+        "ids_sha256": "5a490e42950278544eab9ada266add0c7c39a751f12e6b58ff5062034fcee23f"
+      },
+      {
+        "n": 64,
+        "priority": "normal",
+        "ttft_ms": 170.316,
+        "total_ms": 4051.937,
+        "start_ms": 5525.074,
+        "prompt": "Write a long story about a lighthouse.\nOnce upon a time",
+        "sha256": "1c65222dbe17134e0c6b3a6cf2d278c8cc005ea9d8e6a5f454acad7a458a230a",
+        "timings": {
+          "cache_n": 0,
+          "prompt_n": 14,
+          "prompt_ms": 169.298943,
+          "prompt_per_token_ms": 12.092781642857144,
+          "prompt_per_second": 82.69395987900526,
+          "predicted_n": 64,
+          "predicted_ms": 3881.585093,
+          "predicted_per_token_ms": 60.649767078125,
+          "predicted_per_second": 16.48810948790399,
+          "queue_ms": 0.015522000000000001,
+          "render_ms": 0.0,
+          "tokenize_ms": 0.036563000000000005,
+          "restore_ms": 0.092658,
+          "ckpt_ms": 0.005155999999999999,
+          "mode": "strict",
+          "resume_src": "cold",
+          "resume_ms": 0.0
+        },
+        "ids_sha256": "5a490e42950278544eab9ada266add0c7c39a751f12e6b58ff5062034fcee23f"
+      },
+      {
+        "n": 64,
+        "priority": "normal",
+        "ttft_ms": 172.526,
+        "total_ms": 4018.051,
+        "start_ms": 9577.075,
+        "prompt": "Write a long story about a lighthouse.\nOnce upon a time",
+        "sha256": "1c65222dbe17134e0c6b3a6cf2d278c8cc005ea9d8e6a5f454acad7a458a230a",
+        "timings": {
+          "cache_n": 0,
+          "prompt_n": 14,
+          "prompt_ms": 171.31652,
+          "prompt_per_token_ms": 12.236894285714286,
+          "prompt_per_second": 81.7200816360267,
+          "predicted_n": 64,
+          "predicted_ms": 3845.867154,
+          "predicted_per_token_ms": 60.09167428125,
+          "predicted_per_second": 16.641240437396554,
+          "queue_ms": 0.055678,
+          "render_ms": 0.0,
+          "tokenize_ms": 0.038333,
+          "restore_ms": 0.09698,
+          "ckpt_ms": 0.005468000000000001,
+          "mode": "strict",
+          "resume_src": "cold",
+          "resume_ms": 0.0
+        },
+        "ids_sha256": "5a490e42950278544eab9ada266add0c7c39a751f12e6b58ff5062034fcee23f"
+      }
+    ],
+    "memory.swap.max": 0,
+    "memory.swap.peak": 0,
+    "memory.peak": 4200869888,
+    "exit": 0
+  },
+  "busy_fair": {
+    "single": [
+      {
+        "n": 64,
+        "priority": "normal",
+        "ttft_ms": 176.197,
+        "total_ms": 4385.877,
+        "start_ms": 1179.431,
+        "prompt": "Write a long story about a lighthouse.\nOnce upon a time",
+        "sha256": "1c65222dbe17134e0c6b3a6cf2d278c8cc005ea9d8e6a5f454acad7a458a230a",
+        "timings": {
+          "cache_n": 0,
+          "prompt_n": 14,
+          "prompt_ms": 175.03537,
+          "prompt_per_token_ms": 12.502526428571429,
+          "prompt_per_second": 79.98383412449724,
+          "predicted_n": 64,
+          "predicted_ms": 4209.638777,
+          "predicted_per_token_ms": 65.775605890625,
+          "predicted_per_second": 15.203204690548203,
+          "queue_ms": 0.16494999999999999,
+          "render_ms": 0.0,
+          "tokenize_ms": 0.037135999999999995,
+          "restore_ms": 0.068803,
+          "ckpt_ms": 0.005522,
+          "mode": "strict",
+          "resume_src": "cold",
+          "resume_ms": 0.0
+        },
+        "ids_sha256": "5a490e42950278544eab9ada266add0c7c39a751f12e6b58ff5062034fcee23f"
+      },
+      {
+        "n": 64,
+        "priority": "normal",
+        "ttft_ms": 455.189,
+        "total_ms": 4385.783,
+        "start_ms": 5565.371,
+        "prompt": "Write a long story about a lighthouse.\nOnce upon a time",
+        "sha256": "1c65222dbe17134e0c6b3a6cf2d278c8cc005ea9d8e6a5f454acad7a458a230a",
+        "timings": {
+          "cache_n": 0,
+          "prompt_n": 14,
+          "prompt_ms": 454.016268,
+          "prompt_per_token_ms": 32.42973342857143,
+          "prompt_per_second": 30.83589947486199,
+          "predicted_n": 64,
+          "predicted_ms": 3930.8592620000004,
+          "predicted_per_token_ms": 61.419675968750006,
+          "predicted_per_second": 16.2814274778785,
+          "queue_ms": 0.008854,
+          "render_ms": 0.0,
+          "tokenize_ms": 0.039687999999999994,
+          "restore_ms": 0.086563,
+          "ckpt_ms": 0.005885,
+          "mode": "strict",
+          "resume_src": "cold",
+          "resume_ms": 0.0
+        },
+        "ids_sha256": "5a490e42950278544eab9ada266add0c7c39a751f12e6b58ff5062034fcee23f"
+      },
+      {
+        "n": 64,
+        "priority": "normal",
+        "ttft_ms": 180.238,
+        "total_ms": 3997.309,
+        "start_ms": 9951.549,
+        "prompt": "Write a long story about a lighthouse.\nOnce upon a time",
+        "sha256": "1c65222dbe17134e0c6b3a6cf2d278c8cc005ea9d8e6a5f454acad7a458a230a",
+        "timings": {
+          "cache_n": 0,
+          "prompt_n": 14,
+          "prompt_ms": 179.22083999999998,
+          "prompt_per_token_ms": 12.80148857142857,
+          "prompt_per_second": 78.11591553750112,
+          "predicted_n": 64,
+          "predicted_ms": 3817.201191,
+          "predicted_per_token_ms": 59.643768609375,
+          "predicted_per_second": 16.7662108434043,
+          "queue_ms": 0.010729,
+          "render_ms": 0.0,
+          "tokenize_ms": 0.038489999999999996,
+          "restore_ms": 0.317036,
+          "ckpt_ms": 0.005052,
+          "mode": "strict",
+          "resume_src": "cold",
+          "resume_ms": 0.0
+        },
+        "ids_sha256": "5a490e42950278544eab9ada266add0c7c39a751f12e6b58ff5062034fcee23f"
+      }
+    ],
+    "memory.swap.max": 0,
+    "memory.swap.peak": 0,
+    "memory.peak": 4225523712,
+    "pairs": [
+      [
+        {
+          "n": 192,
+          "priority": "normal",
+          "ttft_ms": 180.649,
+          "total_ms": 15952.264,
+          "start_ms": 13951.393,
+          "prompt": "List all countries and their capitals in alphabetical order.\n1.",
+          "sha256": "6f1fa10ea1a7fb10589fefe706ed7b94df7e070bd39f088d8d024bfd199f2191",
+          "timings": {
+            "cache_n": 0,
+            "prompt_n": 14,
+            "prompt_ms": 179.32308,
+            "prompt_per_token_ms": 12.808791428571428,
+            "prompt_per_second": 78.07137820742317,
+            "predicted_n": 192,
+            "predicted_ms": 11748.461513,
+            "predicted_per_token_ms": 61.18990371354167,
+            "predicted_per_second": 16.342565346751712,
+            "queue_ms": 0.015937999999999997,
+            "render_ms": 0.0,
+            "tokenize_ms": 0.05099,
+            "restore_ms": 0.09765700000000001,
+            "ckpt_ms": 0.005157,
+            "mode": "strict",
+            "resume_src": "cold",
+            "resume_ms": 0.0,
+            "fair_yields": 13,
+            "fair_wait_ms": 4023.4706889999998
+          },
+          "ids_sha256": "4ad099cff0cee9efb0ae137841b68ec63152e22627b408442bb2ff433f277a20"
+        },
+        {
+          "n": 64,
+          "priority": "normal",
+          "ttft_ms": 459.741,
+          "total_ms": 7870.696,
+          "start_ms": 14151.764,
+          "prompt": "Write a long story about a lighthouse.\nOnce upon a time",
+          "sha256": "1c65222dbe17134e0c6b3a6cf2d278c8cc005ea9d8e6a5f454acad7a458a230a",
+          "timings": {
+            "cache_n": 0,
+            "prompt_n": 14,
+            "prompt_ms": 180.16673699999998,
+            "prompt_per_token_ms": 12.869052642857142,
+            "prompt_per_second": 77.7057976023621,
+            "predicted_n": 64,
+            "predicted_ms": 3841.0879810000006,
+            "predicted_per_token_ms": 60.01699970312501,
+            "predicted_per_second": 16.66194586444699,
+            "queue_ms": 277.523012,
+            "render_ms": 0.0,
+            "tokenize_ms": 0.048907,
+            "restore_ms": 0.001041,
+            "ckpt_ms": 0.005313,
+            "mode": "strict",
+            "resume_src": "cold",
+            "resume_ms": 0.0,
+            "fair_yields": 12,
+            "fair_wait_ms": 3569.5389059999998
+          },
+          "ids_sha256": "5a490e42950278544eab9ada266add0c7c39a751f12e6b58ff5062034fcee23f"
+        }
+      ],
+      [
+        {
+          "n": 192,
+          "priority": "normal",
+          "ttft_ms": 231.518,
+          "total_ms": 19287.517,
+          "start_ms": 29904.228,
+          "prompt": "List all countries and their capitals in alphabetical order.\n1.",
+          "sha256": "6f1fa10ea1a7fb10589fefe706ed7b94df7e070bd39f088d8d024bfd199f2191",
+          "timings": {
+            "cache_n": 0,
+            "prompt_n": 14,
+            "prompt_ms": 230.92948099999998,
+            "prompt_per_token_ms": 16.49496292857143,
+            "prompt_per_second": 60.62456789568587,
+            "predicted_n": 192,
+            "predicted_ms": 13321.937499999998,
+            "predicted_per_token_ms": 69.38509114583333,
+            "predicted_per_second": 14.412318028064615,
+            "queue_ms": 0.014062,
+            "render_ms": 0.0,
+            "tokenize_ms": 0.052344,
+            "restore_ms": 0.163857,
+            "ckpt_ms": 0.005156,
+            "mode": "strict",
+            "resume_src": "cold",
+            "resume_ms": 0.0,
+            "fair_yields": 45,
+            "fair_wait_ms": 5733.871058999999
+          },
+          "ids_sha256": "4ad099cff0cee9efb0ae137841b68ec63152e22627b408442bb2ff433f277a20"
+        },
+        {
+          "n": 64,
+          "priority": "interactive",
+          "ttft_ms": 552.422,
+          "total_ms": 9197.272,
+          "start_ms": 30104.292,
+          "prompt": "Write a long story about a lighthouse.\nOnce upon a time",
+          "sha256": "1c65222dbe17134e0c6b3a6cf2d278c8cc005ea9d8e6a5f454acad7a458a230a",
+          "timings": {
+            "cache_n": 0,
+            "prompt_n": 14,
+            "prompt_ms": 380.34904,
+            "prompt_per_token_ms": 27.16778857142857,
+            "prompt_per_second": 36.80829587475756,
+            "predicted_n": 64,
+            "predicted_ms": 5345.379201000002,
+            "predicted_per_token_ms": 83.52155001562502,
+            "predicted_per_second": 11.97295787509837,
+            "queue_ms": 168.652832,
+            "render_ms": 0.0,
+            "tokenize_ms": 0.039636,
+            "restore_ms": 0.001094,
+            "ckpt_ms": 0.004011,
+            "mode": "strict",
+            "resume_src": "cold",
+            "resume_ms": 0.0,
+            "fair_yields": 44,
+            "fair_wait_ms": 3298.383459999999
+          },
+          "ids_sha256": "5a490e42950278544eab9ada266add0c7c39a751f12e6b58ff5062034fcee23f"
+        }
+      ]
+    ],
+    "exit": 0
+  },
+  "setup": {
+    "--help": 0,
+    "claude-code --dry-run": 0,
+    "claude-code --apply": 0,
+    "claude-code --check": 0,
+    "claude-code --uninstall": 0,
+    "codex --dry-run": 0,
+    "codex --apply": 0,
+    "codex --check": 0,
+    "codex --uninstall": 0,
+    "cursor --dry-run": 0,
+    "cursor --apply": 0,
+    "cursor --check": 0,
+    "cursor --uninstall": 0,
+    "opencode --dry-run": 0,
+    "opencode --apply": 0,
+    "opencode --check": 0,
+    "opencode --uninstall": 0,
+    "continue --dry-run": 0,
+    "continue --apply": 0,
+    "continue --check": 0,
+    "continue --uninstall": 0
+  },
+  "commit": "58aa4fd6f8f57309541a3590b28bdcb2055e2409",
+  "host": "Yoga Slim 7x X1E80100",
+  "memtotal_KiB": 32213172,
+  "model": "Nanbeige4.3-3B-Q6_K.gguf",
+  "audio_model": "s2-pro-1de9996",
+  "server_sha256": "8316165e685476afc6994b7e728652af3efe32851857b35b2606bb9672919c0f"
+}
