@@ -20,7 +20,26 @@ struct Window {
     journal: Journal,
     hidden: Batch,
 }
+fn pool() -> Result<std::sync::Arc<rayon::ThreadPool>> {
+    let n = match std::env::var("OXE_NEMO_THREADS") {
+        Ok(v) => v
+            .parse()
+            .ok()
+            .filter(|n| (1..=64).contains(n))
+            .ok_or("expected OXE_NEMO_THREADS=1..64")?,
+        Err(_) => std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(64),
+    };
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(n)
+        .thread_name(|i| format!("nano-cpu-{i}"))
+        .build()
+        .map(std::sync::Arc::new)
+        .map_err(|e| e.to_string())
+}
 pub struct Engine {
+    pool: std::sync::Arc<rayon::ThreadPool>,
     graph: Graph,
     ctx: usize,
     tokens: Vec<u32>,
@@ -42,10 +61,17 @@ fn winner(row: &[f32]) -> u32 {
 }
 impl Engine {
     pub fn open(path: &Path, ctx: usize, available: u64) -> Result<Self> {
-        let (plan, slots) = weights::load(path, ctx, available)?;
-        Self::new(plan, NANO, ctx, slots)
+        let pool = pool()?;
+        let (plan, slots) = pool.install(|| weights::load(path, ctx, available))?;
+        Self::new(plan, NANO, ctx, slots, pool)
     }
-    pub(crate) fn new(plan: Plan, s: Shape, ctx: usize, slots: usize) -> Result<Self> {
+    pub(crate) fn new(
+        plan: Plan,
+        s: Shape,
+        ctx: usize,
+        slots: usize,
+        pool: std::sync::Arc<rayon::ThreadPool>,
+    ) -> Result<Self> {
         let mut kv = Vec::new();
         for (block, _) in &plan.blocks {
             let mut cache = super::graph::Kv::default();
@@ -55,7 +81,9 @@ impl Engine {
             kv.push(cache);
         }
         Ok(Self {
+            pool,
             graph: Graph {
+                stats: Default::default(),
                 plan,
                 s,
                 kv,
@@ -80,6 +108,41 @@ impl Engine {
     }
     pub fn counters(&self) -> (u64, u64) {
         self.counts
+    }
+    pub fn profile(&self) -> Vec<u8> {
+        self.graph.cache.profile()
+    }
+    pub fn preload(&mut self, profile: &[u8]) -> Result<usize> {
+        let data = profile
+            .strip_prefix(b"NEMOLF01")
+            .ok_or("unknown Nano profile")?;
+        let n = self.graph.s.experts;
+        if !data.len().is_multiple_of(8) || data.len() > 41 * n * 8 {
+            return Err("bad Nano profile size".into());
+        }
+        let mut jobs = vec![];
+        let mut seen = vec![false; 41 * n];
+        for record in data.as_chunks::<8>().0 {
+            let [key, count] = record.as_chunks::<4>().0 else {
+                unreachable!()
+            };
+            let k = u32::from_le_bytes(*key) as usize;
+            let expert = self
+                .graph
+                .plan
+                .blocks
+                .get(k / n)
+                .and_then(|(_, w)| w.experts.get(k % n))
+                .ok_or("invalid Nano expert")?;
+            if std::mem::replace(&mut seen[k], true) {
+                return Err("duplicate Nano expert".into());
+            }
+            if jobs.len() < self.graph.cache.capacity() {
+                jobs.push((k, u32::from_le_bytes(*count), expert.clone()))
+            }
+        }
+        self.graph.cache.preload(&jobs)?;
+        Ok(jobs.len())
     }
     pub fn hint(&self) -> Vec<u8> {
         self.graph.cache.hint()
@@ -162,8 +225,24 @@ impl Engine {
         }
         Ok(())
     }
-    fn head(&self, h: &Batch) -> Result<Batch> {
+    pub fn begin_request(&mut self) {
+        self.graph.stats = Default::default()
+    }
+    pub fn stats(&self) -> String {
+        format!(
+            "dense={} {}",
+            if self.graph.plan.compact {
+                "q8_0"
+            } else {
+                "bf16"
+            },
+            self.graph.stats
+        )
+    }
+    fn head(&mut self, h: &Batch) -> Result<Batch> {
+        let start = std::time::Instant::now();
         let y = self.graph.plan.root.m["output"].apply(h);
+        self.graph.stats.head += start.elapsed();
         if y.iter().flatten().any(|v| !v.is_finite()) {
             return Err("nonfinite Nano logits".into());
         }
@@ -185,6 +264,9 @@ impl Engine {
         Ok(())
     }
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<Row> {
+        self.pool.clone().install(|| self.prefill_inner(tokens))
+    }
+    fn prefill_inner(&mut self, tokens: &[u32]) -> Result<Row> {
         self.check(tokens)?;
         self.window = None;
         for t in tokens.chunks(8) {
@@ -203,6 +285,11 @@ impl Engine {
             .map(|mut rows| rows.pop().unwrap())
     }
     pub fn burst(&mut self, token: u32, copy: &[u32], limit: usize) -> Result<(Vec<u32>, Batch)> {
+        self.pool
+            .clone()
+            .install(|| self.burst_inner(token, copy, limit))
+    }
+    fn burst_inner(&mut self, token: u32, copy: &[u32], limit: usize) -> Result<(Vec<u32>, Batch)> {
         self.check(&[token])?;
         let base = self.tokens.len();
         let room = (self.ctx - base - 1).min(7).min(limit);
@@ -254,6 +341,8 @@ impl Engine {
         self.counts.0 += (t.len() - 1) as u64;
         self.counts.1 += (keep - 1) as u64;
         if copy.is_empty() {
+            self.graph.stats.drafted += (t.len() - 1) as u64;
+            self.graph.stats.accepted += (keep - 1) as u64;
             self.depth = if keep < t.len() {
                 keep.min(3)
             } else {
@@ -284,6 +373,9 @@ impl Engine {
         Ok((t[1..keep].to_vec(), rows))
     }
     pub fn rewind(&mut self, keep: usize) -> Result<()> {
+        self.pool.clone().install(|| self.rewind_inner(keep))
+    }
+    fn rewind_inner(&mut self, keep: usize) -> Result<()> {
         let w = self.window.take().ok_or("no provisional Nano burst")?;
         if keep == 0 || keep > self.tokens.len() - w.base {
             return Err("invalid burst length".into());
