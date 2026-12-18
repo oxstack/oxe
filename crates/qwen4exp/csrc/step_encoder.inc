@@ -522,7 +522,7 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
                 s.detach();
                 l.arena=expertBuffer(dev,e);
             }
-            if(!l.arena) return false;
+            if(!l.arena) { [enc endEncoding]; return false; }
         }
         if(!s.warmed && layers[0].experts.residency) {
             s.warmed=(__bridge id<MTLResidencySet>)layers[0].experts.residency;
