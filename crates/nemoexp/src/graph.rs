@@ -100,76 +100,155 @@ pub(crate) struct Delta {
     decay: Row,
     beta: Row,
 }
+// Each lane is an independent original [dv][dk] row. Accumulate dk in
+// increasing order, including the negative-zero identity of f32::sum.
+fn project(state: &[f32], key: &[f32], out: &mut [f32]) {
+    #[cfg(target_arch = "aarch64")]
+    if out.len() == 64 && std::arch::is_aarch64_feature_detected!("dotprod") {
+        use std::arch::aarch64::*;
+        // SAFETY: dotprod implies NEON. Each row and output has 16 complete vectors.
+        unsafe {
+            let mut sums = [vdupq_n_f32(-0.); 16];
+            for (row, &k) in state.as_chunks::<64>().0.iter().zip(key) {
+                for (sum, x) in sums.iter_mut().zip(row.as_chunks::<4>().0) {
+                    *sum = vaddq_f32(*sum, vmulq_n_f32(vld1q_f32(x.as_ptr()), k));
+                }
+            }
+            for (o, v) in out.as_chunks_mut::<4>().0.iter_mut().zip(sums) {
+                vst1q_f32(o.as_mut_ptr(), v)
+            }
+        }
+        return;
+    }
+    out.fill(-0.);
+    for (row, k) in state.chunks_exact(out.len()).zip(key) {
+        for (dst, x) in out.iter_mut().zip(row) {
+            *dst += x * k
+        }
+    }
+}
+fn reflect(state: &mut [f32], key: &[f32], diff: &[f32]) {
+    #[cfg(target_arch = "aarch64")]
+    if diff.len() == 64 && std::arch::is_aarch64_feature_detected!("dotprod") {
+        use std::arch::aarch64::*;
+        // SAFETY: dotprod implies NEON. Fixed four-lane chunks cover both buffers.
+        unsafe {
+            let d = diff.as_chunks::<64>().0[0].as_chunks::<4>().0;
+            let values: [_; 16] = std::array::from_fn(|i| vld1q_f32(d[i].as_ptr()));
+            for (row, &k) in state.as_chunks_mut::<64>().0.iter_mut().zip(key) {
+                for (x, v) in row.as_chunks_mut::<4>().0.iter_mut().zip(values) {
+                    vst1q_f32(
+                        x.as_mut_ptr(),
+                        vaddq_f32(vld1q_f32(x.as_ptr()), vmulq_n_f32(v, k)),
+                    );
+                }
+            }
+        }
+        return;
+    }
+    for (row, k) in state.chunks_exact_mut(diff.len()).zip(key) {
+        for (x, d) in row.iter_mut().zip(diff) {
+            *x += d * k
+        }
+    }
+}
 impl Gdp {
-    fn step(&mut self, w: &Weights, s: Shape, delta: &Delta, base: Option<&Gdp>) -> Row {
-        let n = delta.raw.len();
+    fn step_batch(&mut self, w: &Weights, s: Shape, deltas: &[Delta], base: Option<&Gdp>) -> Batch {
+        if deltas.is_empty() {
+            return vec![];
+        }
+        let n = deltas[0].raw.len();
         if base.is_some_and(|g| g.state.is_empty()) {
             self.conv.clear();
-            self.state.clear();
+            self.state.clear()
         }
         let base = base.filter(|g| !g.state.is_empty());
         self.conv.resize(3 * n, 0.);
         self.state.resize(s.heads * s.dk * s.dv, 0.);
-        let mut mixed = vec![0.; n];
         let kernel = &w.v["ssm_conv1d"];
-        // First speculative step reads the committed bank directly. Subsequent
-        // steps operate in place. Never reverse rounded GDP updates.
         let conv = base.map_or(&self.conv, |g| &g.conv);
-        mixed
-            .par_iter_mut()
-            .with_min_len(512)
-            .enumerate()
-            .for_each(|(i, dst)| {
-                let c = &kernel[4 * i..];
-                let v = conv[i] * c[0]
-                    + conv[n + i] * c[1]
-                    + conv[2 * n + i] * c[2]
-                    + delta.raw[i] * c[3];
-                *dst = v * sig(v);
-            });
-        if let Some(g) = base {
-            self.conv[..2 * n].copy_from_slice(&g.conv[n..]);
-        } else {
-            self.conv.copy_within(n.., 0);
-        }
-        self.conv[2 * n..].copy_from_slice(&delta.raw);
-        let (qk, val) = mixed.split_at_mut(4 * s.heads * s.dk);
-        for x in qk.chunks_mut(s.dk) {
-            let r = (dot(x, x) + 1e-6).sqrt().recip();
-            for a in x {
-                *a *= r
+        let history = |i: usize| {
+            if i < 3 {
+                &conv[i * n..][..n]
+            } else {
+                &deltas[i - 3].raw[..]
             }
+        };
+        let mut mixed = vec![0.; n * deltas.len()];
+        mixed.par_chunks_mut(n).enumerate().for_each(|(t, row)| {
+            let [a, b, c, d] = [t, t + 1, t + 2, t + 3].map(history);
+            row.par_iter_mut()
+                .with_min_len(512)
+                .enumerate()
+                .for_each(|(i, dst)| {
+                    let k = &kernel[4 * i..];
+                    let v = a[i] * k[0] + b[i] * k[1] + c[i] * k[2] + d[i] * k[3];
+                    *dst = v * sig(v)
+                });
+            for x in row[..4 * s.heads * s.dk].chunks_mut(s.dk) {
+                let r = (dot(x, x) + 1e-6).sqrt().recip();
+                for a in x {
+                    *a *= r
+                }
+            }
+        });
+        let keep = 3.min(deltas.len());
+        if let Some(g) = base {
+            self.conv[..(3 - keep) * n].copy_from_slice(&g.conv[keep * n..])
+        } else {
+            self.conv.copy_within(keep * n.., 0)
         }
-        let mut out = vec![0.; s.heads * s.dv];
+        for (dst, d) in self.conv[(3 - keep) * n..]
+            .chunks_mut(n)
+            .zip(&deltas[deltas.len() - keep..])
+        {
+            dst.copy_from_slice(&d.raw)
+        }
+        let size = s.dk * s.dv;
+        let mut heads = vec![0.; s.heads * s.dv * deltas.len()];
         self.state
-            .par_chunks_mut(s.dk * s.dv)
-            .zip(out.par_chunks_mut(s.dv))
+            .par_chunks_mut(size)
+            .zip(heads.par_chunks_mut(s.dv * deltas.len()))
             .enumerate()
-            .for_each(|(h, (state, out))| {
-                let q = &qk[h * s.dk..][..s.dk];
-                for (i, row) in state.chunks_mut(s.dk).enumerate() {
-                    if let Some(g) = base {
-                        let start = (h * s.dv + i) * s.dk;
-                        for (dst, src) in row.iter_mut().zip(&g.state[start..]) {
-                            *dst = *src * delta.decay[h];
+            .for_each(|(h, (state, output))| {
+                for (t, ((delta, row), out)) in deltas
+                    .iter()
+                    .zip(mixed.chunks_exact(n))
+                    .zip(output.chunks_exact_mut(s.dv))
+                    .enumerate()
+                {
+                    if let Some(g) = base.filter(|_| t == 0) {
+                        for (dst, src) in state.iter_mut().zip(&g.state[h * size..]) {
+                            *dst = src * delta.decay[h]
                         }
                     } else {
-                        for a in &mut *row {
-                            *a *= delta.decay[h]
+                        for v in &mut *state {
+                            *v *= delta.decay[h]
                         }
                     }
-                    for t in 0..3 {
-                        let j = t * s.heads + h;
+                    let (qk, val) = row.split_at(4 * s.heads * s.dk);
+                    for i in 0..3 {
+                        let j = i * s.heads + h;
                         let key = &qk[(s.heads + j) * s.dk..][..s.dk];
-                        let diff = (val[j * s.dv + i] - dot(row, key)) * delta.beta[j];
-                        for (a, b) in row.iter_mut().zip(key) {
-                            *a += diff * b
+                        project(state, key, out);
+                        for (d, v) in out.iter_mut().zip(&val[j * s.dv..]) {
+                            *d = (v - *d) * delta.beta[j]
                         }
+                        reflect(state, key, out);
                     }
-                    out[i] = dot(row, q) / (s.dk as f32).sqrt();
+                    project(state, &qk[h * s.dk..][..s.dk], out);
+                    for x in out {
+                        *x /= (s.dk as f32).sqrt()
+                    }
                 }
             });
-        out
+        let mut result = vec![vec![0.; s.heads * s.dv]; deltas.len()];
+        for (h, head) in heads.chunks_exact(s.dv * deltas.len()).enumerate() {
+            for (dst, src) in result.iter_mut().zip(head.chunks_exact(s.dv)) {
+                dst[h * s.dv..][..s.dv].copy_from_slice(src)
+            }
+        }
+        result
     }
     fn run(
         &mut self,
@@ -177,9 +256,10 @@ impl Gdp {
         s: Shape,
         x: &Batch,
         journal: &mut Vec<Delta>,
-        mut base: Option<&Gdp>,
+        base: Option<&Gdp>,
     ) -> Batch {
-        let mm = |k: &str| w.m[k].apply(x);
+        let input = crate::q8::Shared::new(x);
+        let mm = |k: &str| w.m[k].shared(&input);
         let ((mut raw, k), ((v, gate), (alpha, beta))) = rayon::join(
             || rayon::join(|| mm("attn_q"), || mm("attn_k")),
             || {
@@ -194,8 +274,8 @@ impl Gdp {
                 r.extend(v)
             }
         }
-        let mut y = vec![];
-        for (((raw, mut decay), mut beta), gate) in raw.into_iter().zip(alpha).zip(beta).zip(gate) {
+        let start = journal.len();
+        for ((raw, mut decay), mut beta) in raw.into_iter().zip(alpha).zip(beta) {
             for (i, v) in decay.iter_mut().enumerate() {
                 let t = *v + w.v["ssm_dt.bias"][i];
                 *v = ((t.max(0.) + (-t.abs()).exp().ln_1p()) * w.v["ssm_a"][i]).exp()
@@ -204,15 +284,16 @@ impl Gdp {
                 *v = sig(*v)
             }
             let delta = Delta { raw, decay, beta };
-            let mut out = self.step(w, s, &delta, base.take());
             journal.push(delta);
+        }
+        let mut y = self.step_batch(w, s, &journal[start..], base);
+        for (out, gate) in y.iter_mut().zip(gate) {
             for (a, g) in out.iter_mut().zip(gate) {
                 *a *= g * sig(g)
             }
             for (o, scale) in out.chunks_mut(s.dv).zip(w.v["ssm_norm"].chunks(s.dv)) {
                 norm(o, scale, None)
             }
-            y.push(out);
         }
         w.m["attn_output"].apply(&y)
     }
@@ -228,10 +309,7 @@ pub(crate) fn replay(
 ) {
     for (((state, (_, w)), deltas), old) in gdp.iter_mut().zip(&plan.blocks).zip(journal).zip(base)
     {
-        let mut src = Some(old);
-        for delta in deltas.iter().take(keep) {
-            state.step(w, s, delta, src.take());
-        }
+        state.step_batch(w, s, &deltas[..keep.min(deltas.len())], Some(old));
     }
 }
 
@@ -254,15 +332,15 @@ impl Kv {
         self.rows.truncate(n * 2 * s.att);
         self.index.truncate(n * s.idx)
     }
-    fn append(&mut self, w: &Weights, x: &Batch) {
-        let mut idx = w.m["indexer.attn_k"].apply(x);
+    fn append(&mut self, w: &Weights, input: &crate::q8::Shared<'_>) {
+        let mut idx = w.m["indexer.attn_k"].shared(input);
         for k in &mut idx {
             norm(k, &w.v["indexer.k_norm"], Some(&w.v["indexer.k_norm.bias"]))
         }
         for ((k, v), i) in w.m["attn_k"]
-            .apply(x)
+            .shared(input)
             .into_iter()
-            .zip(w.m["attn_v"].apply(x))
+            .zip(w.m["attn_v"].shared(input))
             .zip(idx)
         {
             self.rows.extend(k.into_iter().chain(v).map(f16::from_f32));
@@ -270,10 +348,11 @@ impl Kv {
         }
     }
     fn run(&mut self, w: &Weights, s: Shape, x: &Batch) -> Batch {
-        self.append(w, x);
+        let input = crate::q8::Shared::new(x);
+        self.append(w, &input);
         let stride = 2 * s.att;
         let end = self.rows.len() / stride;
-        let mut q = w.m["attn_q"].apply(x);
+        let mut q = w.m["attn_q"].shared(&input);
         let mut iq = vec![];
         let mut proj = vec![];
         if end > s.top {
@@ -282,7 +361,7 @@ impl Kv {
                 norm(a, &w.v["indexer.q_norm"], Some(&w.v["indexer.q_norm.bias"]))
             }
             iq = w.m["indexer.attn_q_b"].apply(&nq);
-            proj = w.m["indexer.proj"].apply(x);
+            proj = w.m["indexer.proj"].shared(&input);
         }
         for (t, row) in q.iter_mut().enumerate() {
             let n = end - x.len() + t + 1;
@@ -372,13 +451,14 @@ fn moe(
     if resident_only {
         assert_eq!(r.len(), 1);
     }
+    let input = crate::q8::Shared::new(&r);
     let mut timing = Stats::default();
     let (routes, (latent, mut shared)) = rayon::join(
         || -> Result<_> {
             let bias = &w.v["exp_probs_b.bias"];
             let mut ids = vec![];
             let mut weights = vec![];
-            for logits in w.m["ffn_gate_inp"].apply(&r) {
+            for logits in w.m["ffn_gate_inp"].shared(&input) {
                 let p: Row = logits.into_iter().map(sig).collect();
                 let mut rank: Vec<_> = (0..p.len()).collect();
                 let score = |i: usize| p[i] + bias[i];
@@ -412,7 +492,7 @@ fn moe(
         },
         || {
             rayon::join(
-                || w.m["ffn_latent_down"].apply(&r),
+                || w.m["ffn_latent_down"].shared(&input),
                 || ffn(w, &mixer(&mut timing), true),
             )
         },
@@ -426,7 +506,7 @@ fn moe(
     }
     if let Some(pending) = pending {
         let wait = Instant::now();
-        cache.finish(pending)?;
+        cache.finish(pending, stats)?;
         stats.wait += wait.elapsed();
     }
     let start = Instant::now();
@@ -484,7 +564,7 @@ pub(crate) struct Graph {
     pub s: Shape,
     pub kv: Vec<Kv>,
     pub embeddings: Vec<(u32, Row)>,
-    pub warm: Option<std::sync::mpsc::Receiver<(usize, Vec<u8>)>>,
+    pub warm: Option<std::sync::mpsc::Receiver<(usize, crate::cache::Image)>>,
 }
 // Trunk, draft and teacher forcing revisit the same IDs. Retain at
 // most one verify batch of immutable rows per session (96 KiB on Nano).
@@ -524,7 +604,7 @@ impl Graph {
         for (b, (block, w)) in self.shared.plan.blocks[..40].iter().enumerate() {
             if let Some(rx) = &self.warm {
                 for (k, bytes) in rx.try_iter().take(8) {
-                    cache.admit_hint(k, &bytes);
+                    cache.admit_image(k, bytes)?;
                 }
             }
             let v = &w.v;
@@ -593,7 +673,7 @@ impl Graph {
         let a = normalized(x.clone(), &v["attn_norm"]);
         let kv = &mut self.kv[40];
         if !draft {
-            kv.append(w, &a);
+            kv.append(w, &crate::q8::Shared::new(&a));
             return Ok(vec![]);
         }
         let r = normalized(x.clone(), &v["ffn_pre_exp_norm"]);
@@ -714,6 +794,104 @@ mod bench {
                 let mut state = Gdp::default();
                 measure("GDP B=1", || state.run(&w, NANO, &one, &mut vec![], None));
             });
+        }
+    }
+}
+
+#[test]
+fn ordered_gdp_matches_every_commit_prefix() {
+    use crate::gdp_ref::{self, DK, DV};
+    let s = Shape {
+        heads: 1,
+        ..crate::NANO
+    };
+    let n = 4 * DK + 3 * DV;
+    let mut w = Weights::default();
+    let mut seed = 42u32;
+    let mut gen = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        seed as i32 as f32 / 2147483648.
+    };
+    let kernel: Row = (0..4 * n).map(|_| gen()).collect();
+    w.v.insert("ssm_conv1d".into(), kernel.clone());
+    let deltas: Vec<_> = (0..8)
+        .map(|_| {
+            let mut raw: Row = (0..n).map(|_| gen()).collect();
+            for row in raw[4 * DK..].chunks_mut(DV) {
+                row[..2].copy_from_slice(&[0., -0.])
+            }
+            Delta {
+                raw,
+                decay: vec![0.95],
+                beta: vec![0.2, 0.7, 0.4],
+            }
+        })
+        .collect();
+    let mut state = [[0.; DK]; DV];
+    state[1].fill(-0.);
+    for x in state[2..].iter_mut().flatten() {
+        *x = gen()
+    }
+    let transpose = |a: &gdp_ref::State| -> Row {
+        (0..DK)
+            .flat_map(|j| a.iter().map(move |row| row[j]))
+            .collect()
+    };
+    let base = Gdp {
+        conv: vec![0.; 3 * n],
+        state: transpose(&state),
+    };
+    let mut conv = base.conv.clone();
+    let mut expected = vec![];
+    let mut prefixes = vec![];
+    for d in &deltas {
+        let mut mixed: Row = (0..n)
+            .map(|i| {
+                let c = &kernel[i * 4..];
+                let v =
+                    conv[i] * c[0] + conv[n + i] * c[1] + conv[2 * n + i] * c[2] + d.raw[i] * c[3];
+                v * sig(v)
+            })
+            .collect();
+        conv.copy_within(n.., 0);
+        conv[2 * n..].copy_from_slice(&d.raw);
+        for x in mixed[..4 * DK].chunks_mut(DK) {
+            let r = (dot(x, x) + 1e-6).sqrt().recip();
+            for a in x {
+                *a *= r
+            }
+        }
+        let mut out = [0.; DV];
+        gdp_ref::step(
+            &mut state,
+            &gdp_ref::Step {
+                query: mixed[..DK].try_into().unwrap(),
+                keys: mixed[DK..4 * DK].as_chunks::<DK>().0.try_into().unwrap(),
+                values: mixed[4 * DK..].as_chunks::<DV>().0.try_into().unwrap(),
+                decay: d.decay[0],
+                beta: d.beta[..].try_into().unwrap(),
+            },
+            &mut out,
+        );
+        expected.push(out.map(f32::to_bits));
+        prefixes.push(Gdp {
+            conv: conv.clone(),
+            state: transpose(&state),
+        });
+    }
+    for b in 1..=8 {
+        let mut scratch = base.clone();
+        let out = scratch.step_batch(&w, s, &deltas[..b], None);
+        assert!(scratch == prefixes[b - 1]);
+        for (row, reference) in out.iter().zip(&expected) {
+            assert!(row
+                .iter()
+                .map(|x| x.to_bits())
+                .eq(reference.iter().copied()))
+        }
+        for keep in 1..b {
+            scratch.step_batch(&w, s, &deltas[..keep], Some(&base));
+            assert!(scratch == prefixes[keep - 1]);
         }
     }
 }
