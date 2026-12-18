@@ -51,7 +51,12 @@ pub fn interleave(data: &mut [u8], cols: usize) {
         || vec![0; 4 * stride],
         |tmp, group| {
             tmp.copy_from_slice(group);
-            for (j, tile) in group.chunks_exact_mut(4 * BYTES).enumerate() {
+            for (j, tile) in group
+                .as_chunks_mut::<{ 4 * BYTES }>()
+                .0
+                .iter_mut()
+                .enumerate()
+            {
                 for r in 0..4 {
                     let src = &tmp[r * stride + j * BYTES..][..BYTES];
                     tile[2 * r..][..2].copy_from_slice(&src[..2]);
@@ -204,7 +209,7 @@ mod tests {
     fn scalar_parity() {
         const K: usize = 4;
         let mut data = vec![0; 11 * K * BYTES];
-        for (j, b) in data.chunks_exact_mut(BYTES).enumerate() {
+        for (j, b) in data.as_chunks_mut::<BYTES>().0.iter_mut().enumerate() {
             b[..2].copy_from_slice(&bf16::from_f32((j as f32 - 22.) / 31.).to_le_bytes());
             for (i, v) in b[2..].iter_mut().enumerate() {
                 *v = (j * 17 + i * 31) as u8;
