@@ -369,10 +369,11 @@ fn continue_yaml(raw: &str, add: &Value, expected: &Value, action: Action) -> Re
             }
             continue;
         };
-        let mut end = start + line.len();
+        let header_end = start + line.len();
+        let mut end = header_end;
         if value.is_string() {
             if action == Action::Remove && !line.contains('#') {
-                candidate.replace_range(start..end, "");
+                candidate.replace_range(start..header_end, "");
             }
             continue;
         }
@@ -393,7 +394,7 @@ fn continue_yaml(raw: &str, add: &Value, expected: &Value, action: Action) -> Re
         }
         if action == Action::Install {
             let rest = line[header.len()..].trim_start();
-            let empty = rest.starts_with("[]").then_some(end - rest.len());
+            let empty = rest.starts_with("[]").then_some(header_end - rest.len());
             candidate.insert_str(
                 end,
                 &format!("{}{item}{newline}", " ".repeat(indent.unwrap_or(2))),
@@ -403,7 +404,6 @@ fn continue_yaml(raw: &str, add: &Value, expected: &Value, action: Action) -> Re
             }
         } else if let Some(range) = owned {
             let remove_header = expected.get(key).is_none() && line.trim() == header;
-            let header_end = start + line.len();
             candidate.replace_range(range, "");
             if remove_header {
                 candidate.replace_range(start..header_end, "");
@@ -614,7 +614,8 @@ fn prepare(dir: &Path, a: Agent, requested: Option<&Options>, remove: bool) -> R
                 None
             };
             if legacy_yaml.as_deref() == Some(current)
-                || render(&spec, before, before, Action::Install)? == current
+                || render(&spec, before, before, Action::Install)
+                    .is_ok_and(|installed| installed == current)
             {
                 prior.clone()
             } else {
@@ -901,6 +902,48 @@ mod tests {
         fs::write(&path, legacy).unwrap();
         prepare(dir, agent, None, true).unwrap().commit().unwrap();
         assert_eq!(fs::read_to_string(path).unwrap(), raw);
+    }
+
+    #[test]
+    fn continue_expands_empty_list_before_unicode_comment() {
+        let spec = specs(Agent::Continue, &Options::default())
+            .unwrap()
+            .remove(0);
+        let raw = "models: []\n# existing models 🦀\n\n";
+        let installed = render(&spec, raw, raw, Action::Install).unwrap();
+        assert!(installed.starts_with("models: \n# existing models 🦀\n\n  - "));
+    }
+
+    #[test]
+    fn continue_removes_edited_legacy_install_with_commented_flow_snapshot() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path();
+        let agent = Agent::Continue;
+        let path = dir.join(agent.path());
+        let raw = "models: [{name: Local}] # keep\n";
+        let options = Options::default();
+        let spec = specs(agent, &options).unwrap().remove(0);
+        let snapshot = Snapshot {
+            options,
+            originals: vec![Some(raw.into())],
+        };
+        write(
+            &marker(dir, agent),
+            Some(&serde_json::to_string(&snapshot).unwrap()),
+        )
+        .unwrap();
+
+        let mut legacy = parse(raw, true).unwrap();
+        edit(&mut legacy, &spec.add, &Value::Null, Action::Install).unwrap();
+        legacy["extra"] = json!(true);
+        write(&path, Some(&serde_yaml_ng::to_string(&legacy).unwrap())).unwrap();
+
+        prepare(dir, agent, None, true).unwrap().commit().unwrap();
+        assert_eq!(
+            parse(&fs::read_to_string(path).unwrap(), true).unwrap(),
+            json!({"models": [{"name": "Local"}], "extra": true})
+        );
+        assert!(!marker(dir, agent).exists());
     }
 
     #[test]
