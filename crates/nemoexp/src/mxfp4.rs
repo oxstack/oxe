@@ -211,38 +211,48 @@ pub(crate) fn apply(
     y.par_chunks_mut(32)
         .with_min_len(3)
         .enumerate()
-        .for_each(|(tile, dst)| {
-            #[cfg(target_arch = "aarch64")]
-            let mut acc = neon::zero_tile();
-            #[cfg(not(target_arch = "aarch64"))]
-            let mut acc = [0.; 32];
-            for (b, &active) in masks.iter().enumerate() {
-                if active == 0 {
-                    continue;
-                }
-                let start = b * outputs + tile * 32;
-                let factors = scales[start..].first_chunk::<32>().unwrap().map(scale);
-                let mut mask = active;
-                while mask != 0 {
-                    let j = b * 32 + mask.trailing_zeros() as usize;
-                    mask &= mask - 1;
-                    let p = j * (outputs / 2) + tile * 16;
-                    let code = &codes[p..p + 16];
-                    #[cfg(target_arch = "aarch64")]
-                    neon::axpy(code, &factors, a[j], &mut acc);
-                    #[cfg(not(target_arch = "aarch64"))]
-                    for i in 0..32 {
-                        let c = (code[i % 16] >> (4 * (i / 16))) & 15;
-                        acc[i] += LUT[c as usize] as f32 * factors[i] * a[j];
-                    }
-                }
-            }
-            #[cfg(target_arch = "aarch64")]
-            neon::store_tile(acc, dst);
-            #[cfg(not(target_arch = "aarch64"))]
-            dst.copy_from_slice(&acc);
-        });
+        .for_each(|(tile, dst)| single_tile(outputs, scales, codes, a, &masks, tile, dst));
     Ok(zeros)
+}
+
+fn single_tile(
+    outputs: usize,
+    scales: &[u8],
+    codes: &[u8],
+    a: &[f32],
+    masks: &[u32],
+    tile: usize,
+    dst: &mut [f32],
+) {
+    #[cfg(target_arch = "aarch64")]
+    let mut acc = neon::zero_tile();
+    #[cfg(not(target_arch = "aarch64"))]
+    let mut acc = [0.; 32];
+    for (b, &active) in masks.iter().enumerate() {
+        if active == 0 {
+            continue;
+        }
+        let start = b * outputs + tile * 32;
+        let factors = scales[start..].first_chunk::<32>().unwrap().map(scale);
+        let mut mask = active;
+        while mask != 0 {
+            let j = b * 32 + mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let p = j * (outputs / 2) + tile * 16;
+            let code = &codes[p..p + 16];
+            #[cfg(target_arch = "aarch64")]
+            neon::axpy(code, &factors, a[j], &mut acc);
+            #[cfg(not(target_arch = "aarch64"))]
+            for i in 0..32 {
+                let c = (code[i % 16] >> (4 * (i / 16))) & 15;
+                acc[i] += LUT[c as usize] as f32 * factors[i] * a[j];
+            }
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    neon::store_tile(acc, dst);
+    #[cfg(not(target_arch = "aarch64"))]
+    dst.copy_from_slice(&acc);
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -436,181 +446,249 @@ impl<'a> Input<'a> {
     }
 }
 
+// Split every lane at identical boundaries. Tasks own disjoint destination
+// slices, so neither phase needs locks or a parallel iterator inside a job.
+fn chunks(rows: &mut crate::Batch, width: usize) -> impl Iterator<Item = [&mut [f32]; 8]> {
+    let count = rows[0].len().div_ceil(width);
+    let mut rows = rows.iter_mut();
+    let mut lanes: [_; 8] = std::array::from_fn(|_| rows.next().map(|r| r.chunks_mut(width)));
+    (0..count).map(move |_| {
+        std::array::from_fn(|i| {
+            lanes[i]
+                .as_mut()
+                .and_then(Iterator::next)
+                .unwrap_or_default()
+        })
+    })
+}
+
+fn up_rows(up: &[u8], stride: usize, inputs: &[&Input<'_>], a: &mut [&mut [f32]]) {
+    #[cfg(target_arch = "aarch64")]
+    let dotprod = std::arch::is_aarch64_feature_detected!("dotprod");
+    if let [x] = inputs {
+        a[0].chunks_mut(4).enumerate().for_each(|(i, dst)| {
+            let rows: [&[u8]; 4] = std::array::from_fn(|k| &up[(4 * i + k) * stride..][..stride]);
+            let sums = if x.blocks.is_empty() {
+                #[cfg(target_arch = "aarch64")]
+                {
+                    neon::four_float(rows, x.x)
+                }
+                #[cfg(not(target_arch = "aarch64"))]
+                {
+                    let mut acc = [[0.; 4]; 4];
+                    for (j, &v) in x.x.iter().enumerate() {
+                        for (sum, row) in acc.iter_mut().zip(rows) {
+                            let b = &row[j / 32 * 17..];
+                            sum[j % 4] += dequant(b[0], nibble(b, j % 32)) * v;
+                        }
+                    }
+                    acc.map(|[a, b, c, d]| (a + b) + (c + d))
+                }
+            } else {
+                #[cfg(target_arch = "aarch64")]
+                if dotprod {
+                    // SAFETY: runtime feature check and complete MX and activation blocks.
+                    let sums = unsafe { neon::batch_dot::<1>(rows, inputs)[0] };
+                    dst.copy_from_slice(&sums.map(squared_relu));
+                    return;
+                }
+                let mut sums = [0.; 4];
+                for (j, v) in x.blocks.iter().enumerate() {
+                    for (sum, row) in sums.iter_mut().zip(rows) {
+                        let b = &row.as_chunks::<17>().0[j];
+                        *sum += (integer_ref(b, &v.values) as f32 * scale(b[0])) * v.scale;
+                    }
+                }
+                sums
+            };
+            dst.copy_from_slice(&sums.map(squared_relu));
+        });
+    } else if !inputs[0].blocks.is_empty() {
+        let sums = up.chunks_exact(4 * stride).map(|tile| {
+            let rows: [&[u8]; 4] = std::array::from_fn(|i| &tile[i * stride..][..stride]);
+            #[cfg(target_arch = "aarch64")]
+            if dotprod {
+                // SAFETY: runtime dotprod check, four complete rows and at most eight lanes.
+                return unsafe { neon::batch_dot::<8>(rows, inputs) };
+            }
+            let mut sums = [[0.; 4]; 8];
+            for (i, row) in rows.into_iter().enumerate() {
+                let mut col = [0.; 8];
+                batch_scalar(row, inputs, &mut col);
+                for (dst, v) in sums.iter_mut().zip(col) {
+                    dst[i] = v
+                }
+            }
+            sums
+        });
+        for (i, tile) in sums.enumerate() {
+            for (lane, v) in a.iter_mut().zip(tile) {
+                lane[i * 4..][..4].copy_from_slice(&v.map(squared_relu))
+            }
+        }
+    } else {
+        let sums = up.chunks_exact(stride).map(|row| {
+            let mut sums = [0.; 8];
+            {
+                #[cfg(target_arch = "aarch64")]
+                neon::shared_row(row, inputs, &mut sums);
+                #[cfg(not(target_arch = "aarch64"))]
+                for (dst, v) in sums.iter_mut().zip(inputs) {
+                    *dst = scalar(row, v.x)
+                }
+            }
+            for v in &mut sums[..inputs.len()] {
+                *v = squared_relu(*v);
+            }
+            sums
+        });
+        for (i, row) in sums.enumerate() {
+            for (lane, v) in a.iter_mut().zip(row) {
+                lane[i] = v;
+            }
+        }
+    }
+}
+
+fn grouped_tile(
+    latent: usize,
+    scales: &[u8],
+    codes: &[u8],
+    a: &crate::Batch,
+    masks: &[u32],
+    tile: usize,
+) -> [[f32; 32]; 8] {
+    let mut acc = [[0.; 32]; 8];
+    for (b, &active) in masks.iter().enumerate() {
+        if active == 0 {
+            continue;
+        }
+        let sc = &scales.as_chunks::<32>().0[b * latent / 32 + tile];
+        let factors = sc.map(scale);
+        let mut mask = active;
+        while mask != 0 {
+            let j = b * 32 + mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let code = &codes[j * latent / 2 + tile * 16..][..16];
+            let weights: [f32; 32] = std::array::from_fn(|i| {
+                let c = (code[i % 16] >> (4 * (i / 16))) & 15;
+                LUT[c as usize] as f32 * factors[i]
+            });
+            for (lane, y) in a.iter().zip(&mut acc) {
+                if lane[j] != 0. {
+                    for (dst, w) in y.iter_mut().zip(weights) {
+                        *dst += w * lane[j]
+                    }
+                }
+            }
+        }
+    }
+    acc
+}
+
+pub(crate) struct Expert<'a> {
+    pub up: &'a [u8],
+    pub down: &'a [u8],
+    pub inputs: Vec<&'a Input<'a>>,
+}
+
+pub(crate) fn evaluate(jobs: &[Expert<'_>], s: crate::Shape) -> (Vec<crate::Batch>, usize) {
+    const ROWS: usize = 256;
+    const TILES: usize = 3;
+    let stride = s.latent / 32 * 17;
+    let mut hidden: Vec<_> = jobs
+        .iter()
+        .map(|job| {
+            assert!((1..=8).contains(&job.inputs.len()));
+            (
+                vec![vec![0.; s.hidden]; job.inputs.len()],
+                vec![0u32; s.hidden / 32],
+            )
+        })
+        .collect();
+    let mut tasks = Vec::with_capacity(jobs.len() * s.hidden.div_ceil(ROWS));
+    for (slot, (a, masks)) in hidden.iter_mut().enumerate() {
+        for (i, (rows, mask)) in chunks(a, ROWS).zip(masks.chunks_mut(ROWS / 32)).enumerate() {
+            tasks.push((slot, i, rows, mask));
+        }
+    }
+    // Build the lane union while the hidden rows are still hot. Count
+    // zeros per lane even when multiple lanes activate the same neuron.
+    let zeros = tasks
+        .into_par_iter()
+        .map(|(slot, i, mut rows, masks)| {
+            let job = &jobs[slot];
+            let a = &mut rows[..job.inputs.len()];
+            let up = &job.up[i * ROWS * stride..][..a[0].len() * stride];
+            up_rows(up, stride, &job.inputs, a);
+            let mut zeros = 0;
+            for lane in a {
+                for (active, values) in masks.iter_mut().zip(lane.as_chunks::<32>().0) {
+                    let mut mask = 0u32;
+                    for (j, &v) in values.iter().enumerate() {
+                        mask |= u32::from(v != 0.) << j;
+                    }
+                    zeros += mask.count_zeros() as usize;
+                    *active |= mask;
+                }
+            }
+            zeros
+        })
+        .sum();
+
+    let mut outputs: Vec<_> = jobs
+        .iter()
+        .map(|job| vec![vec![0.; s.latent]; job.inputs.len()])
+        .collect();
+    let mut tasks = Vec::with_capacity(jobs.len() * s.latent.div_ceil(TILES * 32));
+    for (slot, out) in outputs.iter_mut().enumerate() {
+        for (i, rows) in chunks(out, TILES * 32).enumerate() {
+            tasks.push((slot, i, rows));
+        }
+    }
+    tasks.into_par_iter().for_each(|(slot, i, mut rows)| {
+        let (a, masks) = &hidden[slot];
+        let (scales, codes) = jobs[slot].down.split_at(s.hidden * s.latent / 32);
+        for t in 0..rows[0].len() / 32 {
+            let tile = i * TILES + t;
+            if a.len() == 1 {
+                single_tile(
+                    s.latent,
+                    scales,
+                    codes,
+                    &a[0],
+                    masks,
+                    tile,
+                    &mut rows[0][t * 32..][..32],
+                );
+            } else {
+                let values = grouped_tile(s.latent, scales, codes, a, masks, tile);
+                for (dst, v) in rows[..a.len()].iter_mut().zip(values) {
+                    dst[t * 32..][..32].copy_from_slice(&v);
+                }
+            }
+        }
+    });
+    (outputs, zeros)
+}
+
+#[cfg(test)]
 pub(crate) fn expert(
     up: &[u8],
     down: &[u8],
     inputs: &[&Input<'_>],
     s: crate::Shape,
 ) -> (crate::Batch, usize) {
-    if inputs.len() > 8 {
-        let mut rows = Vec::with_capacity(inputs.len());
-        let mut total = 0;
-        for lanes in inputs.chunks(8) {
-            let (batch, zeros) = expert(up, down, lanes, s);
-            rows.extend(batch);
-            total += zeros;
-        }
-        return (rows, total);
-    }
-    let mut zeros = inputs.len() * s.hidden;
-    let stride = s.latent / 32 * 17;
-    let mut a = vec![vec![0.; s.hidden]; inputs.len()];
-    #[cfg(target_arch = "aarch64")]
-    let dotprod = std::arch::is_aarch64_feature_detected!("dotprod");
-    if let [x] = inputs {
-        a[0].par_chunks_mut(4)
-            .with_min_len(64)
-            .enumerate()
-            .for_each(|(i, dst)| {
-                let rows: [&[u8]; 4] =
-                    std::array::from_fn(|k| &up[(4 * i + k) * stride..][..stride]);
-                let sums = if x.blocks.is_empty() {
-                    #[cfg(target_arch = "aarch64")]
-                    {
-                        neon::four_float(rows, x.x)
-                    }
-                    #[cfg(not(target_arch = "aarch64"))]
-                    {
-                        let mut acc = [[0.; 4]; 4];
-                        for (j, &v) in x.x.iter().enumerate() {
-                            for (sum, row) in acc.iter_mut().zip(rows) {
-                                let b = &row[j / 32 * 17..];
-                                sum[j % 4] += dequant(b[0], nibble(b, j % 32)) * v;
-                            }
-                        }
-                        acc.map(|[a, b, c, d]| (a + b) + (c + d))
-                    }
-                } else {
-                    #[cfg(target_arch = "aarch64")]
-                    if dotprod {
-                        // SAFETY: runtime feature check and complete MX and activation blocks.
-                        let sums = unsafe { neon::batch_dot::<1>(rows, inputs)[0] };
-                        dst.copy_from_slice(&sums.map(squared_relu));
-                        return;
-                    }
-                    let mut sums = [0.; 4];
-                    for (j, v) in x.blocks.iter().enumerate() {
-                        for (sum, row) in sums.iter_mut().zip(rows) {
-                            let b = &row.as_chunks::<17>().0[j];
-                            *sum += (integer_ref(b, &v.values) as f32 * scale(b[0])) * v.scale;
-                        }
-                    }
-                    sums
-                };
-                dst.copy_from_slice(&sums.map(squared_relu));
-            });
-    } else if !inputs[0].blocks.is_empty() {
-        let sums: Vec<_> = up
-            .par_chunks_exact(4 * stride)
-            .with_min_len(64)
-            .map(|tile| {
-                let rows: [&[u8]; 4] = std::array::from_fn(|i| &tile[i * stride..][..stride]);
-                #[cfg(target_arch = "aarch64")]
-                if dotprod {
-                    // SAFETY: runtime dotprod check, four complete rows and at most eight lanes.
-                    return unsafe { neon::batch_dot::<8>(rows, inputs) };
-                }
-                let mut sums = [[0.; 4]; 8];
-                for (i, row) in rows.into_iter().enumerate() {
-                    let mut col = [0.; 8];
-                    batch_scalar(row, inputs, &mut col);
-                    for (dst, v) in sums.iter_mut().zip(col) {
-                        dst[i] = v
-                    }
-                }
-                sums
-            })
-            .collect();
-        for (i, tile) in sums.into_iter().enumerate() {
-            for (lane, v) in a.iter_mut().zip(tile) {
-                lane[i * 4..][..4].copy_from_slice(&v.map(squared_relu))
-            }
-        }
-    } else {
-        let sums: Vec<_> = up
-            .par_chunks_exact(stride)
-            .with_min_len(256)
-            .map(|row| {
-                let mut sums = [0.; 8];
-                {
-                    #[cfg(target_arch = "aarch64")]
-                    neon::shared_row(row, inputs, &mut sums);
-                    #[cfg(not(target_arch = "aarch64"))]
-                    for (dst, v) in sums.iter_mut().zip(inputs) {
-                        *dst = scalar(row, v.x)
-                    }
-                }
-                for v in &mut sums[..inputs.len()] {
-                    *v = squared_relu(*v);
-                }
-                sums
-            })
-            .collect();
-        for (i, row) in sums.into_iter().enumerate() {
-            for (lane, v) in a.iter_mut().zip(row) {
-                lane[i] = v;
-            }
-        }
-    }
-    let mut out = vec![vec![0.; s.latent]; inputs.len()];
-    let (scales, codes) = down.split_at(s.hidden * s.latent / 32);
-    if inputs.len() == 1 {
-        zeros = apply(s.hidden, s.latent, scales, codes, &a[0], &mut out[0]).unwrap();
-    } else {
-        // Visit the union of nonzero neurons once, in increasing order.
-        let masks: Vec<_> = (0..s.hidden / 32)
-            .map(|b| {
-                let mut active = 0u32;
-                for lane in &a {
-                    let mut mask = 0u32;
-                    for (j, &v) in lane[b * 32..][..32].iter().enumerate() {
-                        mask |= u32::from(v != 0.) << j;
-                    }
-                    zeros -= mask.count_ones() as usize;
-                    active |= mask;
-                }
-                active
-            })
-            .collect();
-        let tiles: Vec<_> = (0..s.latent / 32)
-            .into_par_iter()
-            .with_min_len(3)
-            .map(|tile| {
-                let mut acc = [[0.; 32]; 8];
-                for (b, &active) in masks.iter().enumerate() {
-                    if active == 0 {
-                        continue;
-                    }
-                    let sc = &scales.as_chunks::<32>().0[b * s.latent / 32 + tile];
-                    let factors = sc.map(scale);
-                    let mut mask = active;
-                    while mask != 0 {
-                        let j = b * 32 + mask.trailing_zeros() as usize;
-                        mask &= mask - 1;
-                        let code = &codes[j * s.latent / 2 + tile * 16..][..16];
-                        let weights: [f32; 32] = std::array::from_fn(|i| {
-                            let c = (code[i % 16] >> (4 * (i / 16))) & 15;
-                            LUT[c as usize] as f32 * factors[i]
-                        });
-                        for (lane, y) in a.iter().zip(&mut acc) {
-                            if lane[j] != 0. {
-                                for (dst, w) in y.iter_mut().zip(weights) {
-                                    *dst += w * lane[j]
-                                }
-                            }
-                        }
-                    }
-                }
-                acc
-            })
-            .collect();
-        for (tile, values) in tiles.into_iter().enumerate() {
-            for (dst, v) in out.iter_mut().zip(values) {
-                dst[tile * 32..][..32].copy_from_slice(&v);
-            }
-        }
-    }
-    (out, zeros)
+    let jobs: Vec<_> = inputs
+        .chunks(8)
+        .map(|lanes| Expert {
+            up,
+            down,
+            inputs: lanes.to_vec(),
+        })
+        .collect();
+    let (outputs, zeros) = evaluate(&jobs, s);
+    (outputs.into_iter().flatten().collect(), zeros)
 }
 fn batch_scalar(row: &[u8], inputs: &[&Input<'_>], sums: &mut [f32; 8]) {
     for (j, b) in row.as_chunks::<17>().0.iter().enumerate() {
@@ -646,6 +724,81 @@ mod tests {
                 })
             })
             .collect()
+    }
+    #[test]
+    fn routed_matches_nested_experts_bitwise() {
+        // Cross both task boundaries, leaving short final chunks.
+        let s = crate::Shape {
+            latent: 128,
+            hidden: 288,
+            ..crate::NANO
+        };
+        let mut cache = crate::cache::Cache::new(s, 80).unwrap();
+        let down = weights(s.hidden, s.latent);
+        let packed = PackedW2::pack(&down, s.hidden, s.latent).unwrap();
+        for id in 0..40 {
+            let mut data = weights(s.latent, s.hidden);
+            // Vary the expert and force a mix of empty and sparse blocks.
+            for (i, block) in data.as_chunks_mut::<17>().0.iter_mut().enumerate() {
+                if id == 0 || i / 4 % 3 == 0 {
+                    block[1..].fill(0);
+                } else {
+                    block[1] ^= id as u8;
+                }
+            }
+            let half = data.len();
+            data.resize(2 * half, 0);
+            packed.store(&mut data[half..]);
+            cache.admit_hint(id, &data);
+        }
+        for (width, unique) in [(1, 10), (4, 40), (4, 13)] {
+            let ids: Vec<_> = (0..10 * width).map(|i| i * 7 % unique).collect();
+            let x: crate::Batch = (0..width).map(|i| acts(s.latent, i * 35)).collect();
+            for compact in [false, true] {
+                // Original nested scheduling, with an independent W1
+                // reference and the single-lane sparse W2 for each route.
+                let expected: Vec<_> = ids
+                    .par_iter()
+                    .enumerate()
+                    .map(|(i, &id)| {
+                        let (up, _) = cache.weights(0, id);
+                        let input = Input::new(&x[i / 10], compact);
+                        let mut a = vec![0.; s.hidden];
+                        if compact {
+                            let bytes: Vec<_> =
+                                input.blocks.iter().flat_map(|b| b.values).collect();
+                            let scales: Vec<_> = input.blocks.iter().map(|b| b.scale).collect();
+                            gemv_i8(up, &bytes, &scales, &mut a).unwrap();
+                        } else {
+                            gemv_ref(up, input.x, &mut a).unwrap();
+                        }
+                        for v in &mut a {
+                            *v = squared_relu(*v);
+                        }
+                        let mut row = vec![0.; s.latent];
+                        let zeros = a.iter().filter(|&&v| v == 0.).count();
+                        packed.apply(&a, &mut row).unwrap();
+                        (row, zeros)
+                    })
+                    .collect();
+                let mut stats = crate::stats::Stats::default();
+                let got = crate::graph::routed(&mut cache, 0, &ids, &x, compact, &mut stats, None)
+                    .unwrap();
+                assert_eq!(got.len(), expected.len());
+                assert_eq!(
+                    stats.zeros,
+                    expected.iter().map(|(_, n)| *n as u64).sum::<u64>()
+                );
+                assert_eq!(expected[0].1, s.hidden);
+                assert!(stats.zeros > 0 && stats.zeros < stats.activations);
+                for (row, (reference, _)) in got.iter().zip(expected) {
+                    assert!(row
+                        .iter()
+                        .map(|v| v.to_bits())
+                        .eq(reference.into_iter().map(f32::to_bits)));
+                }
+            }
+        }
     }
     #[test]
     fn grouped_experts_match_independent_rows() {

@@ -16,7 +16,7 @@ impl Reads {
     pub(super) fn packed(span: Span, slot: Option<MmapMut>) -> Option<Self> {
         let data = match slot {
             Some(slot) => slot,
-            None => MmapMut::map_anon(span.len).ok()?,
+            None => super::mapping(span.len).ok()?,
         };
         if data.len() != span.len || !span.len.is_multiple_of(PAGE) {
             return None;
@@ -46,7 +46,7 @@ impl Reads {
         let mut regions = vec![];
         for span in ranges {
             let skip = (span.off % PAGE as u64) as usize;
-            let data = MmapMut::map_anon((skip + span.len).next_multiple_of(PAGE)).ok()?;
+            let data = super::mapping((skip + span.len).next_multiple_of(PAGE)).ok()?;
             regions.push(Region { span, data, skip })
         }
         Some(Self(regions))

@@ -106,7 +106,12 @@ pub fn pack(bytes: &[u8], cols: usize) -> Result<Packed> {
     if cols == 0 || !cols.is_multiple_of(32) || !tail.is_empty() {
         return Err("partial BF16 block".into());
     }
-    let (codes, peaks): (Vec<_>, Vec<_>) = blocks
+    // Reserve and advise before Rayon faults in the packed weights.
+    let mut codes = Vec::with_capacity(blocks.len());
+    let mut peaks = Vec::with_capacity(blocks.len());
+    crate::advise_hugepage(codes.spare_capacity_mut());
+    crate::advise_hugepage(peaks.spare_capacity_mut());
+    blocks
         .par_iter()
         .with_min_len(1024)
         .map(|b| {
@@ -122,7 +127,7 @@ pub fn pack(bytes: &[u8], cols: usize) -> Result<Packed> {
             };
             (block.values, peak)
         })
-        .unzip();
+        .unzip_into_vecs(&mut codes, &mut peaks);
     if peaks.contains(&u16::MAX) {
         return Err("nonfinite BF16 projection".into());
     }

@@ -51,3 +51,30 @@ const NANO: Shape = Shape {
     dense: 12288,
     experts: 512,
 };
+
+// Advise only complete OS pages owned by this allocation. Keeping the
+// whole page-aligned interior lets adjacent anonymous slots coalesce.
+fn advise_hugepage<T>(_data: &mut [T]) {
+    #[cfg(target_os = "linux")]
+    {
+        let bytes = std::mem::size_of_val(_data);
+        if bytes < 2 << 20 {
+            return;
+        }
+        // SAFETY: sysconf has no pointer arguments.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+        if !page.is_power_of_two() {
+            return;
+        }
+        let ptr = _data.as_mut_ptr().cast::<u8>();
+        let skip = ptr.align_offset(page);
+        let len = bytes.saturating_sub(skip) / page * page;
+        if len != 0 {
+            // SAFETY: start and end are page aligned and inside the
+            // exclusive slice. MADV_HUGEPAGE leaves its contents intact.
+            unsafe {
+                libc::madvise(ptr.add(skip).cast(), len, libc::MADV_HUGEPAGE);
+            }
+        }
+    }
+}

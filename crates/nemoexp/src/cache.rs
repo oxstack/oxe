@@ -1,6 +1,6 @@
 //! Single-owner LFU. Reserve a whole batch before parallel reads, publish
 //! each slot only after both matrices have arrived. No reader can observe a recycled slot.
-use super::{mxfp4, Batch, Result, Shape};
+use super::{mxfp4, Result, Shape};
 use crate::pack_cache::PackCache;
 use memmap2::MmapMut;
 use std::borrow::Cow;
@@ -9,6 +9,13 @@ use std::time::Instant;
 mod ring;
 
 use std::{collections::HashMap, fs::File, os::unix::fs::FileExt, path::Path, sync::Arc};
+
+fn mapping(bytes: usize) -> std::io::Result<MmapMut> {
+    let mut map = MmapMut::map_anon(bytes)?;
+    crate::advise_hugepage(&mut map[..]);
+    Ok(map)
+}
+
 pub struct Source {
     pub file: File,
     direct: Option<File>,
@@ -70,7 +77,7 @@ impl Span {
         if let (true, Some(f)) = (cold, &self.src.direct) {
             let skip = (self.off % 4096) as usize;
             let n = (skip + self.len).next_multiple_of(4096);
-            let mut buf = MmapMut::map_anon(n).map_err(|e| e.to_string())?;
+            let mut buf = mapping(n).map_err(|e| e.to_string())?;
             if rustix::io::preadv(
                 f,
                 &mut [std::io::IoSliceMut::new(&mut buf)],
@@ -82,6 +89,7 @@ impl Span {
             }
         }
         let mut buf = vec![0; self.len];
+        crate::advise_hugepage(&mut buf);
         self.src
             .file
             .read_exact_at(&mut buf, self.off)
@@ -101,6 +109,7 @@ impl Expert {
         mut read: impl FnMut(&Span) -> Result<Cow<'a, [u8]>>,
     ) -> Result<Vec<u8>> {
         let mut bytes = Vec::with_capacity(s.latent * s.hidden / 32 * 34);
+        crate::advise_hugepage(bytes.spare_capacity_mut());
         for (i, (codes, scale)) in self.0.iter().enumerate() {
             let mut data = read(codes)?;
             if let Some(scale) = scale {
@@ -186,7 +195,7 @@ impl Job {
                 .slot
                 .take()
                 .map(Ok)
-                .unwrap_or_else(|| MmapMut::map_anon(span.len));
+                .unwrap_or_else(|| mapping(span.len));
             if let Ok(mut slot) = slot {
                 let direct = span
                     .src
@@ -334,10 +343,8 @@ impl Cache {
                 .checked_mul(stride)
                 .and_then(|n| n.checked_add(align))
                 .ok_or("expert arena overflow")?;
-            let arena = MmapMut::map_anon(bytes).map_err(|e| e.to_string())?;
+            let arena = mapping(bytes).map_err(|e| e.to_string())?;
             let base = arena.as_ptr().align_offset(align);
-            #[cfg(target_os = "linux")]
-            let _ = arena.advise(memmap2::Advice::HugePage);
             (Some(arena), base)
         };
         let n = s.experts * 41;
@@ -480,9 +487,6 @@ impl Cache {
         }
         // Auto changes tiers at 512 slots.
         self.trim(self.capacity);
-    }
-    pub fn hidden(&self) -> usize {
-        self.s.hidden
     }
     pub fn resident(&self, b: usize, id: usize) -> bool {
         let k = b * self.s.experts + id;
@@ -675,7 +679,7 @@ impl Cache {
             }
             Image::Slot(mapping) => self.images[slot] = Some(mapping),
             Image::Converted(bytes) => {
-                let mut mapping = MmapMut::map_anon(self.stride).map_err(|e| e.to_string())?;
+                let mut mapping = mapping(self.stride).map_err(|e| e.to_string())?;
                 mapping.copy_from_slice(&bytes);
                 self.images[slot] = Some(mapping);
             }
@@ -689,15 +693,22 @@ impl Cache {
         self.admit_image(k, Image::Converted(bytes.to_vec()))
             .unwrap();
     }
-    pub fn eval(&self, b: usize, id: usize, inputs: &[&mxfp4::Input<'_>]) -> (Batch, usize) {
+    #[cfg(test)]
+    pub fn eval(&self, b: usize, id: usize, inputs: &[&mxfp4::Input<'_>]) -> (crate::Batch, usize) {
+        let (up, down) = self.weights(b, id);
+        mxfp4::expert(up, down, inputs, self.s)
+    }
+    pub fn shape(&self) -> Shape {
+        self.s
+    }
+    pub fn weights(&self, b: usize, id: usize) -> (&[u8], &[u8]) {
         let k = b * self.s.experts + id;
         let slot = self.slots[self.partition(k)][&k];
         let off = self.base + slot * self.stride;
         let data = self.images[slot]
             .as_deref()
             .unwrap_or_else(|| &self.arena.as_ref().unwrap()[off..][..self.stride]);
-        let (up, down) = data.split_at(self.stride / 2);
-        mxfp4::expert(up, down, inputs, self.s)
+        data.split_at(self.stride / 2)
     }
 }
 
