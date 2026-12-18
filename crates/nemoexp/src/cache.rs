@@ -262,6 +262,12 @@ impl Cache {
             self.capacity += 1;
         }
     }
+    pub fn hidden(&self) -> usize {
+        self.s.hidden
+    }
+    pub fn resident(&self, b: usize, id: usize) -> bool {
+        self.slots.contains_key(&(b * self.s.experts + id))
+    }
     pub fn submit(
         &mut self,
         b: usize,
@@ -277,7 +283,6 @@ impl Cache {
             }
         }
         stats.routes += ids.len() as u64;
-        stats.activations += (ids.len() * self.s.hidden) as u64;
         let mut missing = vec![];
         for &id in ids {
             let k = start + id;
@@ -363,7 +368,13 @@ impl Cache {
         // Drain even on errors so retries cannot accumulate background work.
         let mut result = Ok(());
         for _ in 0..pending.count {
-            let (k, bytes) = pending.rx.recv().map_err(|e| e.to_string())?;
+            let (k, bytes) = match pending.rx.recv() {
+                Ok(pair) => pair,
+                Err(e) => {
+                    result = Err(e.to_string());
+                    break;
+                }
+            };
             let bytes = match bytes {
                 Ok(bytes) => bytes,
                 Err(e) => {
@@ -431,4 +442,39 @@ fn retiring_a_slot_discards_only_its_pages() {
     assert_eq!(cache.arena[start], 0);
     assert_eq!(cache.arena[end - 1], 0);
     assert_eq!(cache.arena[end], 3);
+}
+
+#[test]
+fn disconnected_reader_restores_ring() {
+    let mut cache = Cache::new(
+        Shape {
+            latent: 32,
+            hidden: 32,
+            ..crate::NANO
+        },
+        80,
+    )
+    .unwrap();
+    #[cfg(target_os = "linux")]
+    let (tx, ring) = std::sync::mpsc::channel();
+    #[cfg(target_os = "linux")]
+    let available = if let Some(r) = cache.ring.take() {
+        tx.send(r).unwrap();
+        true
+    } else {
+        false
+    };
+    #[cfg(target_os = "linux")]
+    drop(tx);
+    let rx = std::sync::mpsc::channel().1;
+    assert!(cache
+        .finish(Pending {
+            rx,
+            count: 1,
+            #[cfg(target_os = "linux")]
+            ring: Some(ring)
+        })
+        .is_err());
+    #[cfg(target_os = "linux")]
+    assert_eq!(cache.ring.is_some(), available);
 }

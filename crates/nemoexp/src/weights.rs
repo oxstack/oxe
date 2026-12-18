@@ -198,6 +198,7 @@ impl Files {
 }
 
 pub(crate) struct Matrix {
+    disk: Option<Span>,
     packed: Vec<q8::Block>,
     kind: Kind,
     data: Vec<u8>,
@@ -244,20 +245,39 @@ impl Matrix {
             _ => unreachable!(),
         }
     }
-    pub fn embed(&self, id: u32) -> Row {
+    pub fn embed(&self, id: u32) -> Result<Row> {
+        if id as usize >= self.rows {
+            return Err("invalid embedding id".into());
+        }
+        if let Some(span) = &self.disk {
+            let len = self.cols * 2;
+            let data = span.part(id as usize * len, len).read(false)?;
+            return Ok(data
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|b| bf16::from_le_bytes(*b).to_f32())
+                .collect());
+        }
         let mut row = vec![0.; self.cols];
         self.row(id as usize, &mut row);
-        row
+        Ok(row)
     }
     // One expansion per weight row for all lanes. The reduction order is
     // independent of batch width, worker count and scheduling.
     pub fn apply(&self, x: &Batch) -> Batch {
+        self.prefix(x, self.rows)
+    }
+    pub fn prefix(&self, x: &Batch, rows: usize) -> Batch {
+        let rows = rows.min(self.rows);
         if !self.packed.is_empty() {
-            return q8::apply(&self.packed, x);
+            return q8::apply(&self.packed[..rows * (self.cols / 32)], x);
         }
-        let mut out = vec![0.; self.rows * x.len()];
+        let mut out = vec![0.; rows * x.len()];
+        // GDP alpha and beta already run inside the Q/K/V projection
+        // scope. Keep these small projections on their current worker.
         out.par_chunks_mut(x.len())
-            .with_min_len(16)
+            .with_min_len(if rows <= 72 { rows.max(1) } else { 16 })
             .enumerate()
             .for_each_init(
                 || vec![0.; self.cols],
@@ -393,7 +413,10 @@ impl Files {
                         key,
                         "token_embd" | "ffn_gate_inp" | "ssm_alpha" | "ssm_beta"
                     );
-                plan.bytes += if pack {
+                let disk = key == "token_embd" && t.kind == Kind::Bfloat;
+                plan.bytes += if disk {
+                    0
+                } else if pack {
                     r * c / 32 * std::mem::size_of::<q8::Block>()
                 } else if vector || key == "ffn_gate_inp" {
                     shape.iter().product::<usize>() * 4
@@ -406,7 +429,8 @@ impl Files {
                 let mut m = Matrix {
                     kind: t.kind,
                     packed: vec![],
-                    data: t.span.read(false)?,
+                    disk: disk.then(|| t.span.clone()),
+                    data: if disk { vec![] } else { t.span.read(false)? },
                     scales: if let Some(q) = scale {
                         q.span.read(false)?
                     } else {
@@ -654,6 +678,7 @@ pub(crate) fn bench_matrix(rows: usize, cols: usize) -> Matrix {
         })
         .collect();
     Matrix {
+        disk: None,
         packed,
         kind: Kind::Bfloat,
         data: vec![],
@@ -665,6 +690,7 @@ pub(crate) fn bench_matrix(rows: usize, cols: usize) -> Matrix {
 #[cfg(test)]
 pub(crate) fn bench_decay(rows: usize, cols: usize) -> Matrix {
     Matrix {
+        disk: None,
         packed: vec![],
         kind: Kind::Bfloat,
         data: vec![0x3a; rows * cols * 2],
