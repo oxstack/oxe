@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 const USAGE: &str = "usage: oxe-server --model PATH [--alias NAME] [--image-strict-default] [--no-image-turbo] [--fast-alias NAME] [--turbo-alias NAME] [--host 127.0.0.1 (non-loopback needs an API key)] [--port 8080]
   [--ctx-size N] [--ctx-checkpoints N (12)] [--chat-template-kwargs JSON] [--reasoning-format none|auto|deepseek]
-  [--reasoning on|off] [--slots] [--idle-reprefill [on|off] | --no-idle-reprefill (SX-2, on by default)] [--engine oxe|stub|flash|qwen4|image (default oxe: HF/MLX checkpoint directory or GGUF (Llama/Mistral/Mixtral/Qwen2/3/3.5/Gemma2/3/Phi3/MiniCPM5/Nanbeige) and, with feature flash, Qwen4-35B-A3B; stub: tokenizer + template only, no weights, explicit only)] [--stub-reply TEXT] [--stub-prefill-us N (stub only, test aid: wall time per prefilled token, default 0)] [--stub-decode-us N (stub only, test aid: wall time per decoded token, default 0)] [--echo on|off (CACHE-PERFECT ECHO, default on)] [--echo-max-tokens 4194304] [--echo-ttl-secs 604800] [--oxe-cpus 0-7]
+  [--reasoning on|off] [--slots] [--idle-reprefill [on|off] | --no-idle-reprefill (SX-2, on by default)] [--engine oxe|stub|flash|qwen4|nemochonk|image (default oxe: HF/MLX checkpoint directory or GGUF (Llama/Mistral/Mixtral/Qwen2/3/3.5/Gemma2/3/Phi3/MiniCPM5/Nanbeige) and, with feature flash, Qwen4-35B-A3B; stub: tokenizer + template only, no weights, explicit only)] [--stub-reply TEXT] [--stub-prefill-us N (stub only, test aid: wall time per prefilled token, default 0)] [--stub-decode-us N (stub only, test aid: wall time per decoded token, default 0)] [--echo on|off (CACHE-PERFECT ECHO, default on)] [--echo-max-tokens 4194304] [--echo-ttl-secs 604800] [--oxe-cpus 0-7]
   [--oxe-prefill-cpus LIST (default: --oxe-cpus)] [--ubatch-size 256 (oxe prefill ubatch)]
   [--oxe-npu-prefill auto|device|emu|none --oxe-npu-go-file PATH (auto probes CDSP + skel; falls back to CPU cleanly on init/CMA error unless OXE_NPU_STRICT=1; off by default)]
   [--oxe-gpu-prefill vulkan|auto (zero-copy Vulkan 1.2 FP16 dense prefill offload; off by default)]
@@ -1075,7 +1075,12 @@ fn main() {
     // the tokenizer, the engine or any weight mapping. The stub stays available only when the
     // caller asks for it with --engine stub.
     if engine == "oxe" && std::path::Path::new(&model).is_dir() {
-        engine = "mlx".into();
+        engine = if nemoexp::is_directory(model.as_ref()) {
+            "nemochonk"
+        } else {
+            "mlx"
+        }
+        .into();
     }
     let mut is_nanbeige_looped = false;
     let mut transformer_sam = false;
@@ -1083,7 +1088,9 @@ fn main() {
     if engine == "oxe" {
         match gguf::Gguf::open(&model) {
             Ok(gguf) => {
-                if gguf::qwen4::is_35b(&gguf.header) {
+                if gguf.header.architecture() == Some("nemochonk") {
+                    engine = "nemochonk".into()
+                } else if gguf::qwen4::is_35b(&gguf.header) {
                     engine = "qwen4".to_owned();
                 } else {
                     match model::desc::ModelDesc::from_header(&gguf.header) {
@@ -1166,10 +1173,18 @@ fn main() {
     if let Some(Json::Bool(b)) = kwargs.get("enable_thinking") {
         enable_thinking = *b;
     }
-    let tok = tokenizer::Tokenizer::from_gguf(&model).unwrap_or_else(|e| {
+    let mut tok = tokenizer::Tokenizer::from_gguf(&model).unwrap_or_else(|e| {
         eprintln!("tokenizer: {e}");
         std::process::exit(1)
     });
+    if engine == "nemochonk" {
+        if tok.n_vocab() != nemoexp::descriptor::Descriptor::VOCAB {
+            eprintln!("wrong Nano tokenizer size");
+            std::process::exit(1)
+        }
+        tok.chat_template
+            .get_or_insert_with(|| chat::template::NEMOCHONK.into());
+    }
     let model_name = alias.unwrap_or_else(|| {
         std::path::Path::new(&model)
             .file_name()
@@ -1255,6 +1270,35 @@ fn main() {
         turbo_alias,
     };
     match engine.as_str() {
+        "nemochonk" => {
+            let n_ctx = if context_explicit { n_ctx } else { 8192 };
+            let depth = if spec_mtp == Some(false) {
+                0
+            } else {
+                draft_n_max.unwrap_or(7).min(7)
+            };
+            let eng = server::nemo::Nano::open(model.as_ref(), n_ctx, depth).unwrap_or_else(|e| {
+                eprintln!("Nano: {e}");
+                std::process::exit(1)
+            });
+            serve(
+                cfg,
+                tok,
+                eng,
+                sess,
+                ubatch,
+                prefix,
+                host,
+                port,
+                engine,
+                n_ctx,
+                repeat_watchdog,
+                None,
+                None,
+                false,
+                access,
+            )
+        }
         "mlx" => {
             let weights =
                 model::mlx::Model::open(std::path::Path::new(&model)).unwrap_or_else(|e| {

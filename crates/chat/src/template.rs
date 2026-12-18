@@ -457,6 +457,36 @@ impl ChatTemplate {
     }
 }
 
+/// Text-only fallback for Mistral directories without embedded Jinja.
+pub const NEMOCHONK: &str = r#"{{ bos_token }}
+{%- set ns = namespace(first=true) -%}
+{%- for m in messages -%}
+{%- if m.role == 'system' -%}
+{{ '[SYSTEM_PROMPT]' ~ m.content ~ '[/SYSTEM_PROMPT]' }}
+{%- elif m.role == 'user' -%}
+{%- if ns.first -%}
+{%- set effort = reasoning_effort | default('high', true) -%}
+{%- if effort not in ['low','high','max'] -%}{{ raise_exception('Invalid reasoning effort') }}{%- endif -%}
+{{ '[MODEL_SETTINGS]' ~ ({'reasoning_effort': effort} | tojson) ~ '[/MODEL_SETTINGS]' }}
+{%- set ns.first = false -%}
+{%- endif -%}
+{{ '[INST]' ~ m.content ~ '[/INST]' }}
+{%- elif m.role == 'assistant' -%}
+{%- if m.reasoning_content -%}{{ '[THINK]' ~ m.reasoning_content ~ '[/THINK]' }}{%- endif -%}
+{{ m.content ~ eos_token }}
+{%- else -%}{{ raise_exception('Unsupported Nano message role') }}
+{%- endif -%}
+{%- endfor -%}"#;
+#[test]
+fn nano_text_turns() {
+    let t = ChatTemplate::new(NEMOCHONK, "<s>", "</s>").unwrap();
+    let result=t.render_ctx(&serde_json::json!({"messages":[{"role":"system","content":"S"},{"role":"user","content":"A"},{"role":"assistant","content":"B"},{"role":"user","content":"C"}],"reasoning_effort":"low"})).unwrap();
+    assert_eq!(
+        result,
+        r#"<s>[SYSTEM_PROMPT]S[/SYSTEM_PROMPT][MODEL_SETTINGS]{"reasoning_effort": "low"}[/MODEL_SETTINGS][INST]A[/INST]B</s>[INST]C[/INST]"#
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

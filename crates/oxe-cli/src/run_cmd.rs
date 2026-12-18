@@ -3,7 +3,7 @@ use serde_json::{json, Value};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener};
 
-const HELP: &str = "usage: oxe run <model> [prompt] [--endpoint URL] [--config PATH]
+const HELP: &str = "usage: oxe run <model|GGUF|checkpoint-directory> [prompt] [--endpoint URL] [--config PATH]
 Use a registered model or auto, qwen4, minicpm5, nanbeige. Missing local presets download automatically.
 With no prompt, chat using /clear, /model, /stats, /exit or Ctrl-D.
 Default: http://127.0.0.1:8090 (starts a temporary local server if needed).";
@@ -53,6 +53,17 @@ pub fn run(args: &[String]) -> Result<(), String> {
         .strip_prefix("http://")
         .and_then(|s| s.parse::<SocketAddr>().ok())
         .filter(|a| a.ip().is_loopback());
+    // A direct path is local to this process. Never send it as a model
+    // alias to an existing (possibly remote) endpoint.
+    if std::path::Path::new(&model).is_file() || nemoexp::is_directory(model.as_ref()) {
+        let cfg = models_cmd::direct_config(&model)?;
+        let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+        let url = format!(
+            "http://{}",
+            listener.local_addr().map_err(|e| e.to_string())?
+        );
+        return serve_cmd::temporary(cfg, listener, move || chat(&url, "local", prompt));
+    }
     let listener = match local.map(TcpListener::bind).transpose() {
         Ok(listener) => listener,
         Err(e) if e.kind() == io::ErrorKind::AddrInUse => None,

@@ -174,6 +174,16 @@ impl Descriptor {
                 return Err(format!("invalid {key}"));
             }
         }
+        if p.pointer("/gdp/decay/lower_bound")
+            .is_some_and(|v| !v.is_null())
+            || ["/nope", "/mtp/nope"]
+                .iter()
+                .any(|key| p.pointer(key).is_some_and(|v| v != "nope"))
+            || p.pointer("/gdp/decay/activation")
+                .is_some_and(|v| v != "softplus")
+        {
+            return Err("unsupported attention or GDP decay".into());
+        }
         layout(
             p["hybrid_layer_pattern"]
                 .as_str()
@@ -185,6 +195,9 @@ impl Descriptor {
             return Err("expected nemochonk".into());
         }
         let get = |k: &str| h.get(&format!("nemochonk.{k}"));
+        if get("ssm.decay_min").is_some_and(|v| v.as_f64() != Some(0.)) {
+            return Err("unsupported GDP decay clamp".into());
+        }
         for &(key, n) in GGUF {
             if get(key).and_then(Value::as_u64) != Some(n) {
                 return Err(format!("invalid {key}"));
@@ -245,10 +258,10 @@ impl Descriptor {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     const NANO: &[u8] = include_bytes!("../tests/nano.json");
-    fn header() -> Header {
+    pub(crate) fn header() -> Header {
         let mut metadata = vec![(
             "general.architecture".into(),
             Value::Str("nemochonk".into()),

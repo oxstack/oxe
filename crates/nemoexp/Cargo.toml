@@ -8,3 +8,12 @@ publish.workspace = true
 [dependencies]
 gguf = { path = "../gguf" }
 serde_json.workspace = true
+half = "2.7"
+rayon = "1.11"
+rustix = "1.1"
+memmap2.workspace = true
+libc.workspace = true
+
+[dev-dependencies]
+model = { path = "../model" }
+tempfile = "3"

@@ -1,0 +1,97 @@
+//! Keep SAM on the same committed prefix as the target. Sampled requests
+//! use the server's standard sampler over the verified target rows.
+use crate::engine::{Engine, EngineError, Result};
+use model::dflash::SuffixAutomaton;
+pub struct Nano {
+    max_depth: usize,
+    depth: usize,
+    inner: nemoexp::Engine,
+    sam: SuffixAutomaton,
+    logits: Vec<f32>,
+}
+impl Nano {
+    pub fn open(path: &std::path::Path, ctx: usize, max_depth: usize) -> Result<Self> {
+        let available = crate::cache::meminfo().1;
+        #[cfg(target_os = "linux")]
+        let available = available.and_then(crate::cache::launch_available_memory);
+        let available = available
+            .ok_or_else(|| EngineError("cannot determine available memory for Nano".into()))?;
+        Ok(Self {
+            max_depth,
+            depth: max_depth,
+            inner: nemoexp::Engine::open(path, ctx, available).map_err(EngineError)?,
+            sam: SuffixAutomaton::new(),
+            logits: vec![],
+        })
+    }
+}
+impl Engine for Nano {
+    type Snapshot = nemoexp::Snapshot;
+    fn n_ctx(&self) -> usize {
+        self.inner.context()
+    }
+    fn n_vocab(&self) -> usize {
+        nemoexp::descriptor::Descriptor::VOCAB
+    }
+    fn n_past(&self) -> usize {
+        self.inner.tokens().len()
+    }
+    fn reset(&mut self) {
+        self.inner.reset();
+        self.sam.reset();
+        self.logits.clear()
+    }
+    fn prefill(&mut self, tokens: &[u32]) -> Result<&[f32]> {
+        self.logits = self.inner.prefill(tokens).map_err(EngineError)?;
+        self.sam.extend_slice(tokens);
+        Ok(&self.logits)
+    }
+    fn snapshot(&mut self) -> Result<Self::Snapshot> {
+        Ok(self.inner.snapshot())
+    }
+    fn restore(&mut self, s: &Self::Snapshot) -> Result<()> {
+        self.inner.restore(s).map_err(EngineError)?;
+        self.sam.rewind(s.tokens().len());
+        Ok(())
+    }
+    fn snapshot_size_hint(&self) -> usize {
+        32 << 20
+    }
+    fn snapshot_bytes(_: &Self::Snapshot) -> usize {
+        32 << 20
+    }
+    fn spec_max_depth(&self) -> usize {
+        self.max_depth
+    }
+    fn spec_set_depth(&mut self, depth: usize) {
+        self.depth = depth.min(self.max_depth)
+    }
+    fn spec_counters(&self) -> (u64, u64) {
+        self.inner.counters()
+    }
+    fn decode_spec(&mut self, token: u32) -> Result<Option<(Vec<u32>, Vec<Vec<f32>>)>> {
+        let mut draft = vec![];
+        if self.depth < 4 || !self.sam.try_draft(token, 5, 4, self.depth, &mut draft) {
+            draft.clear()
+        }
+        let (extra, rows) = self
+            .inner
+            .burst(token, &draft, self.depth)
+            .map_err(EngineError)?;
+        self.sam.extend(token);
+        self.sam.extend_slice(&extra);
+        Ok(Some((extra, rows)))
+    }
+    fn spec_rewind(&mut self, keep: usize) -> Result<()> {
+        self.inner.rewind(keep).map_err(EngineError)?;
+        self.sam.rewind(self.n_past());
+        Ok(())
+    }
+    fn warm_hint(&mut self) -> Option<Vec<u8>> {
+        Some(self.inner.hint())
+    }
+    fn apply_warm_hint(&mut self, hint: &[u8]) -> Result<String> {
+        self.inner.warm(hint).map_err(EngineError)?;
+        Ok("Nano expert warmup queued".into())
+    }
+}
