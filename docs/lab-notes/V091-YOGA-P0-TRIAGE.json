@@ -1,0 +1,304 @@
+{
+  "host": "Yoga",
+  "base": "8f76eb438b2f25e3846583c85bf917a7427e8146",
+  "fix": "d7fcbbeff8b535a17bfe64b7de9fff20dea4f267",
+  "receipt": "6d09d53ef9e952e95dee2e8b54281a08486249b5",
+  "id_digest": "SHA-256 of json.dumps(ids).encode()",
+  "mini": {
+    "plain": {
+      "edit": {
+        "output_ids_sha256": "3fbc6846cd71eb31b7ba27d519385063e4963557e40f122647614de1e916e18c",
+        "output_count": 192,
+        "cache_n": 0,
+        "prompt_n": 983,
+        "prompt_ms": 1670.950669,
+        "predicted_ms": 3800.269942
+      },
+      "ids_30_to_34": [
+        103010,
+        350,
+        220,
+        1746,
+        67235
+      ],
+      "log": [
+        "oxe-server: MTP speculative decoding off (model default 0)",
+        "oxe: npu-prefill ready (W8, 29 dense + 29 fused linears, native_quant=58, w8a8=false, batch=true, swiglu=1, gather=true, attn=1/1 (16 MiB kv, mode=auto, v2=true), MoE sess=1/1 Q4K/Q6K=true W4A8=0, host_bank=false, hot=1 slots/layer in 2 slabs, window=1x40 slots, PD0 800.02/3584.00 MiB, 18/32 slots)",
+        "oxe-server: npu-prefill {\"fmt\":\"w8\",\"prepared\":58,\"calls\":0,\"verify_calls\":0,\"rows\":0,\"vtcm_ffn_submissions\":0,\"moe_w4a8_layers\":0,\"moe_enabled\":true,\"moe_calls\":0,\"moe_experts\":0,\"moe_zero_copy_experts\":0,\"moe_hot_slots_per_layer\":1,\"moe_hot_slabs\":2,\"reserved_dma_bytes\":838877184,\"pd_used_slots\":18,\"first_error\":null}",
+        "oxe-server: npu-prefill {\"fmt\":\"w8\",\"prepared\":58,\"calls\":57,\"verify_calls\":0,\"rows\":1824,\"vtcm_ffn_submissions\":0,\"moe_w4a8_layers\":0,\"moe_enabled\":true,\"moe_calls\":52,\"moe_experts\":1045,\"moe_zero_copy_experts\":26,\"moe_hot_slots_per_layer\":1,\"moe_hot_slabs\":2,\"reserved_dma_bytes\":838877184,\"pd_used_slots\":18,\"first_error\":null}",
+        "oxe-server: npu-prefill {\"fmt\":\"w8\",\"prepared\":58,\"calls\":114,\"verify_calls\":0,\"rows\":3648,\"vtcm_ffn_submissions\":0,\"moe_w4a8_layers\":0,\"moe_enabled\":true,\"moe_calls\":104,\"moe_experts\":2059,\"moe_zero_copy_experts\":52,\"moe_hot_slots_per_layer\":1,\"moe_hot_slabs\":2,\"reserved_dma_bytes\":838877184,\"pd_used_slots\":18,\"first_error\":null}",
+        "oxe-server: npu-prefill {\"fmt\":\"w8\",\"prepared\":58,\"calls\":228,\"verify_calls\":0,\"rows\":59679,\"vtcm_ffn_submissions\":0,\"moe_w4a8_layers\":0,\"moe_enabled\":true,\"moe_calls\":258,\"moe_experts\":4646,\"moe_zero_copy_experts\":1003,\"moe_hot_slots_per_layer\":1,\"moe_hot_slabs\":2,\"reserved_dma_bytes\":838877184,\"pd_used_slots\":18,\"first_error\":null}"
+      ]
+    },
+    "spec": {
+      "edit": {
+        "output_ids_sha256": "3fbc6846cd71eb31b7ba27d519385063e4963557e40f122647614de1e916e18c",
+        "output_count": 192,
+        "cache_n": 0,
+        "prompt_n": 983,
+        "prompt_ms": 1529.97954,
+        "predicted_ms": 1309.7362349999999
+      },
+      "ids_30_to_34": [
+        103010,
+        350,
+        220,
+        1746,
+        67235
+      ],
+      "log": [
+        "oxe-server: DSpark speculative decoding on (5 layers, block 7, depth 7, lanes 32, verify_threads 10, quant q8_0, markov top64, stop fixed(0.65), sam=true, 2block=true, taps [1, 7, 13, 19, 25])",
+        "oxe: npu-prefill ready (W8, 29 dense + 29 fused linears, native_quant=58, w8a8=false, batch=true, swiglu=1, gather=true, attn=1/1 (16 MiB kv, mode=auto, v2=true), MoE sess=1/1 Q4K/Q6K=true W4A8=0, host_bank=false, hot=1 slots/layer in 2 slabs, window=1x40 slots, PD0 800.02/3584.00 MiB, 18/32 slots)",
+        "oxe-server: npu-prefill {\"fmt\":\"w8\",\"prepared\":58,\"calls\":0,\"verify_calls\":0,\"rows\":0,\"vtcm_ffn_submissions\":0,\"moe_w4a8_layers\":0,\"moe_enabled\":true,\"moe_calls\":0,\"moe_experts\":0,\"moe_zero_copy_experts\":0,\"moe_hot_slots_per_layer\":1,\"moe_hot_slabs\":2,\"reserved_dma_bytes\":838877184,\"pd_used_slots\":18,\"first_error\":null}",
+        "oxe-server: npu-prefill {\"fmt\":\"w8\",\"prepared\":58,\"calls\":57,\"verify_calls\":0,\"rows\":1824,\"vtcm_ffn_submissions\":0,\"moe_w4a8_layers\":0,\"moe_enabled\":true,\"moe_calls\":52,\"moe_experts\":1045,\"moe_zero_copy_experts\":26,\"moe_hot_slots_per_layer\":1,\"moe_hot_slabs\":2,\"reserved_dma_bytes\":838877184,\"pd_used_slots\":18,\"first_error\":null}",
+        "oxe-server: npu-prefill {\"fmt\":\"w8\",\"prepared\":58,\"calls\":114,\"verify_calls\":0,\"rows\":3648,\"vtcm_ffn_submissions\":0,\"moe_w4a8_layers\":0,\"moe_enabled\":true,\"moe_calls\":104,\"moe_experts\":2059,\"moe_zero_copy_experts\":52,\"moe_hot_slots_per_layer\":1,\"moe_hot_slabs\":2,\"reserved_dma_bytes\":838877184,\"pd_used_slots\":18,\"first_error\":null}",
+        "oxe-server: npu-prefill {\"fmt\":\"w8\",\"prepared\":58,\"calls\":228,\"verify_calls\":0,\"rows\":59679,\"vtcm_ffn_submissions\":0,\"moe_w4a8_layers\":0,\"moe_enabled\":true,\"moe_calls\":263,\"moe_experts\":4646,\"moe_zero_copy_experts\":1003,\"moe_hot_slots_per_layer\":1,\"moe_hot_slabs\":2,\"reserved_dma_bytes\":838877184,\"pd_used_slots\":18,\"first_error\":null}"
+      ]
+    },
+    "plaincpu": {
+      "edit": {
+        "output_ids_sha256": "16a8e683a18cf212ea57cd0b39785eb543e58793ca073f03b663a2583523759f",
+        "output_count": 192,
+        "cache_n": 0,
+        "prompt_n": 983,
+        "prompt_ms": 3106.5671589999997,
+        "predicted_ms": 3773.488124
+      },
+      "ids_30_to_34": [
+        103010,
+        35,
+        2789,
+        559,
+        15810
+      ],
+      "log": [
+        "oxe-server: WARNING: unknown environment variable OXE_NPU_PREFILL (not read by this build; a typo?)",
+        "oxe-server: MTP speculative decoding off (model default 0)"
+      ]
+    },
+    "speccpu": {
+      "edit": {
+        "output_ids_sha256": "16a8e683a18cf212ea57cd0b39785eb543e58793ca073f03b663a2583523759f",
+        "output_count": 192,
+        "cache_n": 0,
+        "prompt_n": 983,
+        "prompt_ms": 3365.205595,
+        "predicted_ms": 2738.409174
+      },
+      "ids_30_to_34": [
+        103010,
+        35,
+        2789,
+        559,
+        15810
+      ],
+      "log": [
+        "oxe-server: WARNING: unknown environment variable OXE_NPU_PREFILL (not read by this build; a typo?)",
+        "oxe-server: DSpark speculative decoding on (5 layers, block 7, depth 7, lanes 32, verify_threads 10, quant q8_0, markov top64, stop fixed(0.65), sam=true, 2block=true, taps [1, 7, 13, 19, 25])"
+      ]
+    },
+    "plainsolo1": {
+      "edit": {
+        "output_ids_sha256": "3fbc6846cd71eb31b7ba27d519385063e4963557e40f122647614de1e916e18c",
+        "output_count": 192,
+        "cache_n": 0,
+        "prompt_n": 983,
+        "prompt_ms": 1709.912543,
+        "predicted_ms": 3888.154785
+      },
+      "ids_30_to_34": [
+        103010,
+        350,
+        220,
+        1746,
+        67235
+      ],
+      "log": [
+        "oxe-server: MTP speculative decoding off (model default 0)",
+        "oxe: npu-prefill ready (W8, 29 dense + 29 fused linears, native_quant=58, w8a8=false, batch=true, swiglu=1, gather=true, attn=1/1 (16 MiB kv, mode=auto, v2=true), MoE sess=1/1 Q4K/Q6K=true W4A8=0, host_bank=false, hot=1 slots/layer in 2 slabs, window=1x40 slots, PD0 800.02/3584.00 MiB, 18/32 slots)",
+        "oxe-server: npu-prefill {\"fmt\":\"w8\",\"prepared\":58,\"calls\":0,\"verify_calls\":0,\"rows\":0,\"vtcm_ffn_submissions\":0,\"moe_w4a8_layers\":0,\"moe_enabled\":true,\"moe_calls\":0,\"moe_experts\":0,\"moe_zero_copy_experts\":0,\"moe_hot_slots_per_layer\":1,\"moe_hot_slabs\":2,\"reserved_dma_bytes\":838877184,\"pd_used_slots\":18,\"first_error\":null}",
+        "oxe-server: npu-prefill {\"fmt\":\"w8\",\"prepared\":58,\"calls\":114,\"verify_calls\":0,\"rows\":56031,\"vtcm_ffn_submissions\":0,\"moe_w4a8_layers\":0,\"moe_enabled\":true,\"moe_calls\":159,\"moe_experts\":2587,\"moe_zero_copy_experts\":951,\"moe_hot_slots_per_layer\":1,\"moe_hot_slabs\":2,\"reserved_dma_bytes\":838877184,\"pd_used_slots\":18,\"first_error\":null}"
+      ]
+    },
+    "specsolo1": {
+      "edit": {
+        "output_ids_sha256": "0a62ec373d336de27d05f4bf360b20e3b8f8a3f66ffea0464929d5d77a307631",
+        "output_count": 192,
+        "cache_n": 0,
+        "prompt_n": 983,
+        "prompt_ms": 1738.434306,
+        "predicted_ms": 1798.851143
+      },
+      "ids_30_to_34": [
+        103010,
+        35,
+        4816,
+        285,
+        5018
+      ],
+      "log": [
+        "oxe-server: DSpark speculative decoding on (5 layers, block 7, depth 7, lanes 32, verify_threads 10, quant q8_0, markov top64, stop fixed(0.65), sam=true, 2block=true, taps [1, 7, 13, 19, 25])",
+        "oxe: npu-prefill ready (W8, 29 dense + 29 fused linears, native_quant=58, w8a8=false, batch=true, swiglu=1, gather=true, attn=1/1 (16 MiB kv, mode=auto, v2=true), MoE sess=1/1 Q4K/Q6K=true W4A8=0, host_bank=false, hot=1 slots/layer in 2 slabs, window=1x48 slots, PD0 816.02/3584.00 MiB, 19/32 slots)",
+        "oxe-server: npu-prefill {\"fmt\":\"w8\",\"prepared\":58,\"calls\":0,\"verify_calls\":0,\"rows\":0,\"vtcm_ffn_submissions\":0,\"moe_w4a8_layers\":0,\"moe_enabled\":true,\"moe_calls\":0,\"moe_experts\":0,\"moe_zero_copy_experts\":0,\"moe_hot_slots_per_layer\":1,\"moe_hot_slabs\":2,\"reserved_dma_bytes\":855654400,\"pd_used_slots\":19,\"first_error\":null}",
+        "oxe-server: npu-prefill {\"fmt\":\"w8\",\"prepared\":58,\"calls\":114,\"verify_calls\":0,\"rows\":56031,\"vtcm_ffn_submissions\":0,\"moe_w4a8_layers\":0,\"moe_enabled\":true,\"moe_calls\":140,\"moe_experts\":2575,\"moe_zero_copy_experts\":995,\"moe_hot_slots_per_layer\":1,\"moe_hot_slabs\":2,\"reserved_dma_bytes\":855654400,\"pd_used_slots\":19,\"first_error\":null}"
+      ]
+    },
+    "plainsolo2": {
+      "edit": {
+        "output_ids_sha256": "0a62ec373d336de27d05f4bf360b20e3b8f8a3f66ffea0464929d5d77a307631",
+        "output_count": 192,
+        "cache_n": 0,
+        "prompt_n": 983,
+        "prompt_ms": 1167.1510139999998,
+        "predicted_ms": 3862.391052
+      },
+      "ids_30_to_34": [
+        103010,
+        35,
+        4816,
+        285,
+        5018
+      ],
+      "log": [
+        "oxe-server: MTP speculative decoding off (model default 0)",
+        "oxe: npu-prefill ready (W8, 29 dense + 29 fused linears, native_quant=58, w8a8=false, batch=true, swiglu=1, gather=true, attn=1/1 (16 MiB kv, mode=auto, v2=true), MoE sess=1/1 Q4K/Q6K=true W4A8=0, host_bank=false, hot=1 slots/layer in 2 slabs, window=1x48 slots, PD0 816.02/3584.00 MiB, 19/32 slots)",
+        "oxe-server: npu-prefill {\"fmt\":\"w8\",\"prepared\":58,\"calls\":0,\"verify_calls\":0,\"rows\":0,\"vtcm_ffn_submissions\":0,\"moe_w4a8_layers\":0,\"moe_enabled\":true,\"moe_calls\":0,\"moe_experts\":0,\"moe_zero_copy_experts\":0,\"moe_hot_slots_per_layer\":1,\"moe_hot_slabs\":2,\"reserved_dma_bytes\":855654400,\"pd_used_slots\":19,\"first_error\":null}",
+        "oxe-server: npu-prefill {\"fmt\":\"w8\",\"prepared\":58,\"calls\":114,\"verify_calls\":0,\"rows\":56031,\"vtcm_ffn_submissions\":0,\"moe_w4a8_layers\":0,\"moe_enabled\":true,\"moe_calls\":140,\"moe_experts\":2575,\"moe_zero_copy_experts\":995,\"moe_hot_slots_per_layer\":1,\"moe_hot_slabs\":2,\"reserved_dma_bytes\":855654400,\"pd_used_slots\":19,\"first_error\":null}"
+      ]
+    },
+    "specsolo2": {
+      "edit": {
+        "output_ids_sha256": "0a62ec373d336de27d05f4bf360b20e3b8f8a3f66ffea0464929d5d77a307631",
+        "output_count": 192,
+        "cache_n": 0,
+        "prompt_n": 983,
+        "prompt_ms": 1472.027413,
+        "predicted_ms": 1698.8790979999999
+      },
+      "ids_30_to_34": [
+        103010,
+        35,
+        4816,
+        285,
+        5018
+      ],
+      "log": [
+        "oxe-server: DSpark speculative decoding on (5 layers, block 7, depth 7, lanes 32, verify_threads 10, quant q8_0, markov top64, stop fixed(0.65), sam=true, 2block=true, taps [1, 7, 13, 19, 25])",
+        "oxe: npu-prefill ready (W8, 29 dense + 29 fused linears, native_quant=58, w8a8=false, batch=true, swiglu=1, gather=true, attn=1/1 (16 MiB kv, mode=auto, v2=true), MoE sess=1/1 Q4K/Q6K=true W4A8=0, host_bank=false, hot=1 slots/layer in 2 slabs, window=1x48 slots, PD0 816.02/3584.00 MiB, 19/32 slots)",
+        "oxe-server: npu-prefill {\"fmt\":\"w8\",\"prepared\":58,\"calls\":0,\"verify_calls\":0,\"rows\":0,\"vtcm_ffn_submissions\":0,\"moe_w4a8_layers\":0,\"moe_enabled\":true,\"moe_calls\":0,\"moe_experts\":0,\"moe_zero_copy_experts\":0,\"moe_hot_slots_per_layer\":1,\"moe_hot_slabs\":2,\"reserved_dma_bytes\":855654400,\"pd_used_slots\":19,\"first_error\":null}",
+        "oxe-server: npu-prefill {\"fmt\":\"w8\",\"prepared\":58,\"calls\":114,\"verify_calls\":0,\"rows\":56031,\"vtcm_ffn_submissions\":0,\"moe_w4a8_layers\":0,\"moe_enabled\":true,\"moe_calls\":136,\"moe_experts\":2575,\"moe_zero_copy_experts\":995,\"moe_hot_slots_per_layer\":1,\"moe_hot_slabs\":2,\"reserved_dma_bytes\":855654400,\"pd_used_slots\":19,\"first_error\":null}"
+      ]
+    }
+  },
+  "qwen": {
+    "qplain": {
+      "log": [
+        "qwen4-npu: active across 4 CDSP session(s) (32 MiB slabs, 1.86 GiB placed \u2014 no reboot needed)",
+        "qwen4-npu: enabled device prefill (331 dense linears, 1.86 GiB W8, min_tokens=32)",
+        "qwen4-r4: cache 14.75 GiB (209/256 min experts/layer, 82% resident, hot_rpcmem=6..11/layer (avg 9, 390 total) [0.69 GiB], cpu_arena=14.06 GiB, MemAvailable 17.38 GiB)",
+        "qwen4-prewarm: complete (0/40 layers all_warm, quota=209/256, 5.32s)"
+      ],
+      "requests": [
+        {
+          "session": "prose",
+          "input_ids_sha256": "2c39052852192b8ff4e222e4d57d09b4b3fc54057e2409129e9befb8d35adf47",
+          "matches_original_plain": true,
+          "output_ids_sha256": "6da20bf82ee9e07baa7762e10707cf5e737a3e68f7870616ba719008b439f9ce",
+          "output_count": 128,
+          "cache_n": 0,
+          "prompt_n": 44,
+          "prompt_ms": 2889.535698,
+          "predicted_ms": 7161.257354
+        },
+        {
+          "session": "code",
+          "input_ids_sha256": "8a35da73dda95e9cf44806e592d529f719900dcb87bed7096164850616bc65f9",
+          "matches_original_plain": true,
+          "output_ids_sha256": "897deeff026f9b8905bdf67c3830e1459562b535903eca49c36776a72ebaa6d3",
+          "output_count": 160,
+          "cache_n": 0,
+          "prompt_n": 53,
+          "prompt_ms": 1187.564548,
+          "predicted_ms": 8140.980184
+        },
+        {
+          "session": "edit",
+          "input_ids_sha256": "26095bcdb80277ac31ee7040a01696c48e21d595241caae530295c6907497f30",
+          "matches_original_plain": true,
+          "output_ids_sha256": "0d684ac638a418fd692c58dd928a2e99c5d4975393f4955b452d86af891aeafd",
+          "output_count": 192,
+          "cache_n": 0,
+          "prompt_n": 985,
+          "prompt_ms": 7076.851516,
+          "predicted_ms": 10272.298322999999
+        },
+        {
+          "session": "edit",
+          "input_ids_sha256": "26095bcdb80277ac31ee7040a01696c48e21d595241caae530295c6907497f30",
+          "matches_original_plain": true,
+          "output_ids_sha256": "0d684ac638a418fd692c58dd928a2e99c5d4975393f4955b452d86af891aeafd",
+          "output_count": 192,
+          "cache_n": 985,
+          "prompt_n": 0,
+          "prompt_ms": 6.340936999999999,
+          "predicted_ms": 6871.830207
+        }
+      ]
+    },
+    "qfix": {
+      "log": [
+        "qwen4-npu: active across 4 CDSP session(s) (32 MiB slabs, 1.87 GiB placed \u2014 no reboot needed)",
+        "qwen4-npu: enabled device prefill (336 dense linears, 1.87 GiB W8, min_tokens=32)",
+        "qwen4-mtp: enabled built-in blk.40 head (depth=5, h_dim=8192, draft_vocab=16384)",
+        "qwen4-r4: cache 13.97 GiB (198/256 min experts/layer, 77% resident, hot_rpcmem=5..11/layer (avg 9, 370 total) [0.65 GiB], cpu_arena=13.32 GiB, MemAvailable 16.63 GiB)",
+        "qwen4-prewarm: complete (0/40 layers all_warm, quota=198/256, 4.46s)"
+      ],
+      "requests": [
+        {
+          "session": "prose",
+          "input_ids_sha256": "2c39052852192b8ff4e222e4d57d09b4b3fc54057e2409129e9befb8d35adf47",
+          "matches_original_plain": true,
+          "output_ids_sha256": "6da20bf82ee9e07baa7762e10707cf5e737a3e68f7870616ba719008b439f9ce",
+          "output_count": 128,
+          "cache_n": 0,
+          "prompt_n": 44,
+          "prompt_ms": 2972.5237070000003,
+          "predicted_ms": 6694.793677
+        },
+        {
+          "session": "code",
+          "input_ids_sha256": "8a35da73dda95e9cf44806e592d529f719900dcb87bed7096164850616bc65f9",
+          "matches_original_plain": true,
+          "output_ids_sha256": "897deeff026f9b8905bdf67c3830e1459562b535903eca49c36776a72ebaa6d3",
+          "output_count": 160,
+          "cache_n": 0,
+          "prompt_n": 53,
+          "prompt_ms": 1492.7445750000002,
+          "predicted_ms": 6873.087896999999
+        },
+        {
+          "session": "edit",
+          "input_ids_sha256": "26095bcdb80277ac31ee7040a01696c48e21d595241caae530295c6907497f30",
+          "matches_original_plain": true,
+          "output_ids_sha256": "0d684ac638a418fd692c58dd928a2e99c5d4975393f4955b452d86af891aeafd",
+          "output_count": 192,
+          "cache_n": 0,
+          "prompt_n": 985,
+          "prompt_ms": 7887.202838,
+          "predicted_ms": 8822.771254
+        },
+        {
+          "session": "edit",
+          "input_ids_sha256": "26095bcdb80277ac31ee7040a01696c48e21d595241caae530295c6907497f30",
+          "matches_original_plain": true,
+          "output_ids_sha256": "0d684ac638a418fd692c58dd928a2e99c5d4975393f4955b452d86af891aeafd",
+          "output_count": 192,
+          "cache_n": 985,
+          "prompt_n": 0,
+          "prompt_ms": 7.968559999999999,
+          "predicted_ms": 2209.15255
+        }
+      ]
+    }
+  }
+}
