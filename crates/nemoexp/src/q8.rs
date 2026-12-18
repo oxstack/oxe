@@ -77,7 +77,7 @@ unsafe fn sdot<const B: usize>(row: &[Block], x: &[[Block; B]]) -> [f32; B] {
     sum
 }
 
-fn multiply<const B: usize>(w: &[Block], x: &Batch) -> Batch {
+fn multiply<const B: usize>(w: &[Block], x: &[crate::Row]) -> Batch {
     let k = x[0].len() / 32;
     let lanes: Vec<[Block; B]> = (0..k)
         .map(|j| std::array::from_fn(|i| Block::quant(&x[i].as_chunks::<32>().0[j])))
@@ -98,7 +98,7 @@ fn multiply<const B: usize>(w: &[Block], x: &Batch) -> Batch {
         .collect();
     (0..B).map(|i| out.iter().map(|a| a[i]).collect()).collect()
 }
-pub fn apply(w: &[Block], x: &Batch) -> Batch {
+pub fn apply(w: &[Block], x: &[crate::Row]) -> Batch {
     match x.len() {
         1 => multiply::<1>(w, x),
         2 => multiply::<2>(w, x),
@@ -108,7 +108,7 @@ pub fn apply(w: &[Block], x: &Batch) -> Batch {
         6 => multiply::<6>(w, x),
         7 => multiply::<7>(w, x),
         8 => multiply::<8>(w, x),
-        _ => unreachable!("Nano schedules at most eight positions"),
+        _ => x.chunks(8).flat_map(|rows| apply(w, rows)).collect(),
     }
 }
 
@@ -124,12 +124,13 @@ fn accuracy_and_width() {
         .collect();
     let bytes: Vec<_> = w.iter().flat_map(|v| v.to_le_bytes()).collect();
     let packed = pack(&bytes).unwrap();
-    let x: Batch = (0..8)
+    let x: Batch = (0..32)
         .map(|_| (0..3072).map(|_| value()).collect())
         .collect();
-    let full = apply(&packed, &x);
-    for b in 1..=8 {
-        let y = apply(&packed, &x[..b].to_vec());
+    let full: Batch = x.chunks(1).flat_map(|row| apply(&packed, row)).collect();
+    for b in 1..=32 {
+        let y = apply(&packed, &x[..b]);
+        assert_eq!(y.len(), b);
         assert!(y
             .iter()
             .flatten()
@@ -152,7 +153,7 @@ fn accuracy_and_width() {
         }
     }
     let cos = ab / (aa * bb).sqrt();
-    println!("BF16 128x3072 B=8 max_abs={max:.8} cosine={cos:.9}");
+    println!("BF16 128x3072 B=32 max_abs={max:.8} cosine={cos:.9}");
     assert!(cos > 0.9999 && max < 0.015);
     assert_eq!(Block::quant(&[0.; 32]).values, [0; 32]);
     assert!(pack(&[255; 64]).is_err());

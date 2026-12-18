@@ -374,6 +374,16 @@ pub(crate) fn expert(
     inputs: &[&Input<'_>],
     s: crate::Shape,
 ) -> (crate::Batch, usize) {
+    if inputs.len() > 8 {
+        let mut rows = Vec::with_capacity(inputs.len());
+        let mut total = 0;
+        for lanes in inputs.chunks(8) {
+            let (batch, zeros) = expert(up, down, lanes, s);
+            rows.extend(batch);
+            total += zeros;
+        }
+        return (rows, total);
+    }
     let mut a = vec![vec![0.; s.hidden]; inputs.len()];
     let mut zeros = inputs.len() * s.hidden;
     let compact = !inputs[0].blocks.is_empty();
@@ -502,14 +512,20 @@ mod tests {
         let down = weights(96, 64);
         let mut packed = vec![0; down.len()];
         PackedW2::pack(&down, 96, 64).unwrap().store(&mut packed);
-        let x: crate::Batch = (0..8).map(|i| acts(64, i * 14)).collect();
+        let x: crate::Batch = (0..32).map(|i| acts(64, i * 3)).collect();
         for compact in [false, true] {
             let inputs: Vec<_> = x.iter().map(|v| Input::new(v, compact)).collect();
             let refs: Vec<_> = inputs.iter().collect();
-            for n in 1..=8 {
+            for n in 1..=32 {
                 let (out, zeros) = expert(&up, &packed, &refs[..n], s);
+                assert_eq!(out.len(), n);
                 let mut expected = 0;
                 for (input, y) in refs.iter().zip(out) {
+                    let (single, _) = expert(&up, &packed, &[*input], s);
+                    assert!(single[0]
+                        .iter()
+                        .zip(&y)
+                        .all(|(a, b)| a.to_bits() == b.to_bits()));
                     let mut a = vec![0.; 96];
                     if compact {
                         let bytes: Vec<_> = input.blocks.iter().flat_map(|b| b.values).collect();

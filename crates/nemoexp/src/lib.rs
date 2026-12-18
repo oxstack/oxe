@@ -8,7 +8,7 @@ pub mod mxfp4;
 mod q8;
 mod stats;
 mod weights;
-pub use engine::{Engine, Snapshot};
+pub use engine::{Engine, NemoSession, NemoShared, Snapshot};
 pub use weights::{inspect, is_directory, KV_BYTES, RESERVE};
 
 type Result<T> = std::result::Result<T, String>;

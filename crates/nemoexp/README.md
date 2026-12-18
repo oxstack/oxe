@@ -52,6 +52,22 @@ for bookkeeping and 3 GiB of headroom. Linux considers finite cgroup
 limits. Each expert slot uses 3,342,336 bytes. The minimum of 80 slots
 covers eight disjoint top-ten routes.
 
+By default the arena budget covers the entire configured context. With
+`oxe-server --kv-grow --ctx-size 131072`, Nano initially budgets 8192
+positions, capped by the context size. This leaves room for about 442
+additional expert slots before the slot limit. Before prefill or a burst
+crosses that reservation, Nano rounds the required capacity up to the next
+8192 positions, checks available memory and retires free slots followed by
+the least frequently used experts. Growth fails before decoding if the
+remaining arena or memory headroom is insufficient.
+
+Library callers can use `session.shared().new_session()` to start another
+empty sequence sharing the weights, compute pool and expert cache. Each
+additional session is charged for its own KV and 128 MiB for recurrent
+state and workspace. The cache lock serializes prefill and burst calls.
+Dropping a session releases its reservation. Resetting a sequence retains
+its allocated capacity for reuse.
+
 Linux submits one io_uring batch before the mixer. With one or two misses
 an aligned contiguous 816-page record uses four 204-page reads. GGUF
 usually stores w1 and w2 separately, so each 408-page matrix uses two

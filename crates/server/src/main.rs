@@ -8,7 +8,7 @@ use server::service::{Config, State};
 use std::sync::Arc;
 
 const USAGE: &str = "usage: oxe-server --model PATH [--alias NAME] [--image-strict-default] [--no-image-turbo] [--fast-alias NAME] [--turbo-alias NAME] [--host 127.0.0.1 (non-loopback needs an API key)] [--port 8080]
-  [--ctx-size N] [--ctx-checkpoints N (12)] [--chat-template-kwargs JSON] [--reasoning-format none|auto|deepseek]
+  [--ctx-size N] [--kv-grow (Nano, reserve KV in 8192-position chunks)] [--ctx-checkpoints N (12)] [--chat-template-kwargs JSON] [--reasoning-format none|auto|deepseek]
   [--reasoning on|off] [--slots] [--idle-reprefill [on|off] | --no-idle-reprefill (SX-2, on by default)] [--engine oxe|stub|flash|qwen4|nemochonk|image (default oxe: HF/MLX checkpoint directory or GGUF (Llama/Mistral/Mixtral/Qwen2/3/3.5/Gemma2/3/Phi3/MiniCPM5/Nanbeige) and, with feature flash, Qwen4-35B-A3B; stub: tokenizer + template only, no weights, explicit only)] [--stub-reply TEXT] [--stub-prefill-us N (stub only, test aid: wall time per prefilled token, default 0)] [--stub-decode-us N (stub only, test aid: wall time per decoded token, default 0)] [--echo on|off (CACHE-PERFECT ECHO, default on)] [--echo-max-tokens 4194304] [--echo-ttl-secs 604800] [--oxe-cpus 0-7]
   [--oxe-prefill-cpus LIST (default: --oxe-cpus)] [--ubatch-size 256 (oxe prefill ubatch)]
   [--oxe-npu-prefill auto|device|emu|none --oxe-npu-go-file PATH (auto probes CDSP + skel; falls back to CPU cleanly on init/CMA error unless OXE_NPU_STRICT=1; off by default)]
@@ -241,6 +241,7 @@ fn main() {
     let mut port: u16 = 8080;
     let mut n_ctx: usize = 16384;
     let mut context_explicit = false;
+    let mut kv_grow = false;
     let mut checkpoints: usize = DEFAULT_CTX_CHECKPOINTS;
     let mut kwargs = Map::new();
     let mut reasoning_format = chat::ReasoningFormat::Deepseek;
@@ -395,6 +396,7 @@ fn main() {
             }
             "--host" => host = need(i),
             "--port" => port = need(i).parse().expect("--port"),
+            "--kv-grow" => kv_grow = true,
             "--ctx-size" | "-c" => {
                 context_explicit = true;
                 n_ctx = need(i).parse().expect("--ctx-size")
@@ -1296,10 +1298,11 @@ fn main() {
             } else {
                 draft_n_max.unwrap_or(7).min(7)
             };
-            let eng = server::nemo::Nano::open(model.as_ref(), n_ctx, depth).unwrap_or_else(|e| {
-                eprintln!("Nano: {e}");
-                std::process::exit(1)
-            });
+            let eng = server::nemo::Nano::open(model.as_ref(), n_ctx, depth, kv_grow)
+                .unwrap_or_else(|e| {
+                    eprintln!("Nano: {e}");
+                    std::process::exit(1)
+                });
             serve(
                 cfg,
                 tok,
