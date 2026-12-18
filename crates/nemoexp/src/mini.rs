@@ -718,14 +718,14 @@ fn draft_never_mutates_cache() {
     let cache = &mut arena.cache;
     let x = vec![e.last.clone()];
     for n in [0, 8, 16] {
-        let mut jobs = vec![];
-        for id in 0..n {
-            jobs.push((
-                40 * S.experts + id,
-                1,
-                shared.plan.blocks[40].1.experts[id].clone(),
-            ));
-        }
+        let jobs: Vec<_> = shared.plan.blocks[40]
+            .1
+            .experts
+            .iter()
+            .take(n)
+            .enumerate()
+            .map(|(id, expert)| (40 * S.experts + id, 1, expert.clone()))
+            .collect();
         if n > 0 {
             *cache = Cache::new(S, 80).unwrap();
             cache.preload(&jobs).unwrap();
