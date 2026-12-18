@@ -163,6 +163,7 @@ impl NemoSession {
         available: fn() -> Option<u64>,
     ) -> Result<Self> {
         let initial = weights::initial(ctx, grow) as u64 * KV_BYTES + SESSION;
+        let cache = Cache::init(s, slots, Some(&plan))?;
         let shared = Arc::new(NemoShared {
             plan,
             pool,
@@ -170,7 +171,7 @@ impl NemoSession {
             ctx,
             grow,
             arena: Mutex::new(Arena {
-                cache: Cache::new(s, slots)?,
+                cache,
                 budget: slots as u64 * SLOT + initial,
                 charged: initial,
             }),
@@ -280,7 +281,10 @@ impl NemoSession {
         }
         let s = self.graph.s;
         let mut jobs = vec![];
-        let capacity = self.graph.shared.lock()?.cache.capacity();
+        let (capacity, sidecar) = {
+            let arena = self.graph.shared.lock()?;
+            (arena.cache.capacity(), arena.cache.sidecar.clone())
+        };
         for bytes in hint.as_chunks::<4>().0.iter().take(capacity) {
             let k = u32::from_le_bytes(*bytes) as usize;
             let expert = self
@@ -300,7 +304,10 @@ impl NemoSession {
             .name("nano-warm".into())
             .spawn(move || {
                 for (k, expert) in jobs {
-                    let Ok(bytes) = expert.load(s) else { break };
+                    let Ok(bytes) = crate::cache::load_hint(k, &expert, s, sidecar.as_deref())
+                    else {
+                        break;
+                    };
                     if tx.send((k, bytes)).is_err() {
                         break;
                     }

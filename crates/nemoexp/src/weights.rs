@@ -39,12 +39,24 @@ struct Tensor {
     kind: Kind,
     shape: Vec<usize>,
 }
+fn identify(hash: &mut blake3::Hasher, path: &Path, file: &File) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let path = path.canonicalize().map_err(|e| e.to_string())?;
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    hash.update(path.as_os_str().as_encoded_bytes());
+    hash.update(&meta.len().to_le_bytes());
+    hash.update(&meta.mtime().to_le_bytes());
+    hash.update(&meta.mtime_nsec().to_le_bytes());
+    Ok(())
+}
 pub(crate) struct Files {
+    fingerprint: [u8; 32],
     st: bool,
     map: HashMap<String, Tensor>,
 }
 impl Files {
     pub(crate) fn open(path: &Path) -> Result<(Self, Descriptor)> {
+        let mut hash = blake3::Hasher::new();
         if path.is_dir() {
             let desc = Descriptor::from_params(&json(&path.join("params.json"), 1 << 20)?)?;
             let index: Value = serde_json::from_slice(&json(
@@ -59,6 +71,7 @@ impl Files {
             for i in 1..=4 {
                 let name = format!("consolidated-{i:05}-of-00004.safetensors");
                 let src = Source::open(&path.join(&name))?;
+                identify(&mut hash, &path.join(&name), &src.file)?;
                 let mut file = &src.file;
                 let mut len = [0; 8];
                 file.read_exact(&mut len).map_err(|e| e.to_string())?;
@@ -68,6 +81,7 @@ impl Files {
                 }
                 let mut buf = vec![0; n as usize];
                 file.read_exact(&mut buf).map_err(|e| e.to_string())?;
+                hash.update(&buf);
                 let h: Value = serde_json::from_slice(&buf).map_err(|e| e.to_string())?;
                 for (k, v) in h.as_object().ok_or("invalid shard")? {
                     if k == "__metadata__" {
@@ -114,11 +128,27 @@ impl Files {
             if map.len() != names.len() {
                 return Err("incomplete shards".into());
             }
-            Ok((Self { st: true, map }, desc))
+            Ok((
+                Self {
+                    fingerprint: *hash.finalize().as_bytes(),
+                    st: true,
+                    map,
+                },
+                desc,
+            ))
         } else {
             let g = gguf::Gguf::open(path).map_err(|e| e.to_string())?;
             let desc = Descriptor::from_gguf(&g.header)?;
             let source = Source::open(path)?;
+            identify(&mut hash, path, &source.file)?;
+            if std::env::var_os("OXE_NEMO_PACK_CACHE").is_some() {
+                let len = g.header.data_offset;
+                let got = std::io::copy(&mut (&source.file).take(len), &mut hash)
+                    .map_err(|e| e.to_string())?;
+                if got != len {
+                    return Err("short GGUF header".into());
+                }
+            }
             let mut map = HashMap::new();
             for t in &g.header.tensors {
                 let kind = match t.ty.0 {
@@ -150,7 +180,14 @@ impl Files {
                     return Err("duplicate tensor".into());
                 }
             }
-            Ok((Self { st: false, map }, desc))
+            Ok((
+                Self {
+                    fingerprint: *hash.finalize().as_bytes(),
+                    st: false,
+                    map,
+                },
+                desc,
+            ))
         }
     }
     fn get(&self, k: &str, shape: &[usize]) -> Result<&Tensor> {
@@ -199,7 +236,7 @@ impl Files {
 
 pub(crate) struct Matrix {
     disk: Option<Span>,
-    packed: Vec<q8::Block>,
+    packed: q8::Packed,
     kind: Kind,
     data: Vec<u8>,
     scales: Vec<u8>,
@@ -269,9 +306,16 @@ impl Matrix {
         self.prefix(x, self.rows)
     }
     pub fn prefix(&self, x: &Batch, rows: usize) -> Batch {
+        self.project(&q8::Shared::new(x), rows)
+    }
+    pub fn shared(&self, x: &q8::Shared<'_>) -> Batch {
+        self.project(x, self.rows)
+    }
+    fn project(&self, input: &q8::Shared<'_>, rows: usize) -> Batch {
+        let x = input.rows;
         let rows = rows.min(self.rows);
-        if !self.packed.is_empty() {
-            return q8::apply(&self.packed[..rows * (self.cols / 32)], x);
+        if !self.packed.codes.is_empty() {
+            return input.apply(&self.packed, rows);
         }
         let mut out = vec![0.; rows * x.len()];
         // GDP alpha and beta already run inside the Q/K/V projection
@@ -307,6 +351,7 @@ pub(crate) struct Weights {
     pub experts: Vec<Expert>,
 }
 pub(crate) struct Plan {
+    pub fingerprint: [u8; 32],
     pub blocks: Vec<(Block, Weights)>,
     pub root: Weights,
     pub bytes: u64,
@@ -331,6 +376,7 @@ impl Files {
         compact: bool,
     ) -> Result<Plan> {
         let mut plan = Plan {
+            fingerprint: self.fingerprint,
             blocks: vec![],
             root: Weights::default(),
             bytes: 0,
@@ -417,7 +463,7 @@ impl Files {
                 plan.bytes += if disk {
                     0
                 } else if pack {
-                    r * c / 32 * std::mem::size_of::<q8::Block>()
+                    r * c / 32 * 34
                 } else if vector || key == "ffn_gate_inp" {
                     shape.iter().product::<usize>() * 4
                 } else {
@@ -428,7 +474,7 @@ impl Files {
                 }
                 let mut m = Matrix {
                     kind: t.kind,
-                    packed: vec![],
+                    packed: Default::default(),
                     disk: disk.then(|| t.span.clone()),
                     data: if disk { vec![] } else { t.span.read(false)? },
                     scales: if let Some(q) = scale {
@@ -671,12 +717,13 @@ pub(crate) fn bench_matrix(rows: usize, cols: usize) -> Matrix {
     let packed = (0..rows * cols / 32)
         .map(|_| {
             seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-            q8::Block {
-                scale: 0.0001,
-                values: std::array::from_fn(|j| seed.rotate_left(j as u32) as i8),
-            }
+            std::array::from_fn(|j| seed.rotate_left(j as u32) as i8)
         })
         .collect();
+    let packed = q8::Packed {
+        codes: packed,
+        peaks: vec![0x3c50; rows * cols / 32],
+    };
     Matrix {
         disk: None,
         packed,
@@ -691,7 +738,7 @@ pub(crate) fn bench_matrix(rows: usize, cols: usize) -> Matrix {
 pub(crate) fn bench_decay(rows: usize, cols: usize) -> Matrix {
     Matrix {
         disk: None,
-        packed: vec![],
+        packed: Default::default(),
         kind: Kind::Bfloat,
         data: vec![0x3a; rows * cols * 2],
         scales: vec![],
