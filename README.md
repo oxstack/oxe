@@ -85,7 +85,7 @@ curl -fsSL https://raw.githubusercontent.com/oxstack/oxe/main/install.sh | sh -s
 - **macOS 15+ arm64** · The native macos-15 workflow builds the Sigstore-attested `darwin-aarch64` archive with static OpenMP and no Homebrew runtime dependencies. Supply `--model /path/to/model.gguf` for a user LaunchAgent or use the printed foreground command.
 - For MiniCPM5 and Nanbeige, place a matching draft beside your GGUF for automatic speculation. Check available aliases with `curl -fsS http://127.0.0.1:8090/v1/models`.
 
-Run `oxe update --check` to check for releases or `oxe update` to install one. Service installs schedule [idle updates](docs/SERVE.md#updates) every six hours. Both manual and scheduled updates require `gh attestation verify` and the release provenance bundle before extraction. Pass `--no-auto-update` to skip scheduling or `--no-service` to skip both services.
+Run `oxe update --check` to check for releases or `oxe update` to install one. Service installs schedule [idle updates](docs/SERVE.md#updates) every six hours. Both use `gh attestation verify` and the release provenance bundle by default. Starting with v0.9.2, standalone stable macOS installs without `gh` verify both binaries against the installed CLI’s Apple Developer ID team. Dev updates and `--require-attestation` always require `gh`. Pass `--no-auto-update` to skip scheduling or `--no-service` to skip both services.
 
 ### Pull and chat
 

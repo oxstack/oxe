@@ -1,4 +1,4 @@
-//! Release downloads use the same curl and gh tools as install.sh.
+//! Release verification precedes execution of any staged binary.
 use sha2::{Digest, Sha256};
 use std::{
     env,
@@ -20,6 +20,8 @@ const USAGE: &str = "oxe update [--channel stable|dev] [--check] [--if-idle] [--
 Default: saved channel or stable. --check never saves a selection.
 A successful --channel switch is saved, even when switching to an older release. --force allows reinstalls and downgrades.
 Provenance requires a release bundle and gh attestation verify by default.
+Stable macOS updates without gh verify Apple Developer ID signatures unless --require-attestation is set.
+Dev updates always require gh. Only stable Linux mirrors support --allow-unverified-provenance.
 Only use a trusted mirror. SHA256SUMS is always required.";
 
 #[path = "update_path.rs"]
@@ -216,13 +218,102 @@ fn download(root: &str, name: &str, stage: &Path, optional: bool) -> Result<bool
     .into())
 }
 
+fn arcade_cli(exe: &Path) -> bool {
+    exe.ends_with("OXE Arcade.app/Contents/MacOS/oxe")
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Verification {
+    Attested,
+    Apple,
+    ChecksumOnly,
+}
+
+fn without_gh(
+    channel: Channel,
+    require: bool,
+    allow_unverified: bool,
+    macos: bool,
+) -> Result<Verification> {
+    if channel == Channel::Stable && !require {
+        if macos {
+            return Ok(Verification::Apple);
+        }
+        if allow_unverified {
+            return Ok(Verification::ChecksumOnly);
+        }
+    }
+    Err("gh unavailable, install GitHub CLI for gh attestation verify".into())
+}
+
+fn signing_team<'a>(info: &'a str, expected: Option<&str>) -> Result<&'a str> {
+    let mut teams = info
+        .lines()
+        .filter_map(|l| l.strip_prefix("TeamIdentifier="));
+    let team = teams
+        .next()
+        .filter(|s| s.len() == 10 && s.bytes().all(|c| c.is_ascii_alphanumeric()))
+        .ok_or("missing or invalid Apple signing team")?;
+    if teams.next().is_some()
+        || !info.lines().any(|l| {
+            l.strip_prefix("Authority=Developer ID Application: ")
+                .is_some_and(|s| !s.trim().is_empty())
+        })
+    {
+        return Err("expected a Developer ID Application signature".into());
+    }
+    if let Some(expected) = expected {
+        if team != expected {
+            return Err("Apple signing team changed".into());
+        }
+        if !info.lines().any(|l| {
+            l.strip_prefix("Timestamp=")
+                .is_some_and(|s| !s.trim().is_empty())
+        }) {
+            return Err("missing secure timestamp".into());
+        }
+        if !info.lines().any(|l| {
+            l.split_whitespace()
+                .any(|f| f.starts_with("flags=") && f.ends_with("(runtime)"))
+        }) {
+            return Err("missing hardened runtime".into());
+        }
+    }
+    Ok(team)
+}
+
+fn codesign(path: &Path, expected: Option<&str>) -> Result<String> {
+    // Require an Apple trust anchor in addition to checking the displayed identity.
+    let status = Command::new("/usr/bin/codesign")
+        .args([
+            "--verify",
+            "--strict",
+            "--verbose=2",
+            "-R=anchor apple generic",
+        ])
+        .arg(path)
+        .status()?;
+    if !status.success() {
+        return Err(format!("invalid signature on {}", path.display()).into());
+    }
+    let details = Command::new("/usr/bin/codesign")
+        .arg("-dvvv")
+        .arg(path)
+        .output()?;
+    if !details.status.success() {
+        return Err(format!("cannot inspect signature on {}", path.display()).into());
+    }
+    Ok(signing_team(std::str::from_utf8(&details.stderr)?, expected)?.to_owned())
+}
+
 fn verify(
     channel: Channel,
     stage: &Path,
     asset: &str,
     bundle: Option<&str>,
+    require: bool,
     allow_unverified: bool,
-) -> Result<()> {
+) -> Result<Verification> {
     let manifest = fs::read_to_string(stage.join("SHA256SUMS"))?;
     let mut matches = manifest.lines().filter_map(|line| {
         let mut f = line.split_whitespace();
@@ -252,21 +343,23 @@ fn verify(
             ])
             .status()
         {
-            Ok(s) if s.success() => (),
-            Err(e) if e.kind() == io::ErrorKind::NotFound && allow_unverified => {
-                eprintln!("gh unavailable, verified SHA-256 only")
-            }
-            _ => return Err("gh attestation verification failed or gh unavailable".into()),
+            Ok(s) if s.success() => Ok(Verification::Attested),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => without_gh(
+                channel,
+                require,
+                allow_unverified,
+                cfg!(target_os = "macos"),
+            ),
+            _ => Err("gh attestation verification failed".into()),
         }
-    } else if !allow_unverified {
-        return Err("release provenance missing".into());
+    } else if allow_unverified && channel == Channel::Stable && cfg!(target_os = "linux") {
+        Ok(Verification::ChecksumOnly)
     } else {
-        eprintln!("release provenance unavailable, verified SHA-256 only")
+        Err("release provenance missing".into())
     }
-    Ok(())
 }
 
-fn extract(stage: &Path, stem: &str, expected: &str) -> Result<Vec<&'static str>> {
+fn extract(stage: &Path, stem: &str) -> Result<Vec<&'static str>> {
     let gz = flate2::read::GzDecoder::new(File::open(stage.join(format!("{stem}.tar.gz")))?);
     let mut archive = tar::Archive::new(gz.take(1024 * 1024 * 1024));
     let root = Path::new(stem).join("usr");
@@ -312,6 +405,10 @@ fn extract(stage: &Path, stem: &str, expected: &str) -> Result<Vec<&'static str>
     if gz.limit() == 0 {
         return Err("archive too large".into());
     }
+    Ok(files)
+}
+
+fn check_versions(stage: &Path, expected: &str) -> Result<()> {
     for exe in ["oxe", "oxe-server"] {
         let out = Command::new(stage.join("bin").join(exe))
             .arg("--version")
@@ -322,7 +419,7 @@ fn extract(stage: &Path, stem: &str, expected: &str) -> Result<Vec<&'static str>
             return Err(format!("staged {exe} --version failed or mismatched").into());
         }
     }
-    Ok(files)
+    Ok(())
 }
 
 struct Stage(PathBuf);
@@ -708,8 +805,14 @@ pub fn run(args: &[String]) -> Result<()> {
         }
         eprintln!("Warning: trusting a custom release source for downloads and checksums");
     }
-    let exe = env::current_exe()?;
-    let bundled = prefix.is_none() && exe.ends_with("OXE Arcade.app/Contents/MacOS/oxe");
+    let exe = env::current_exe()?.canonicalize()?;
+    if cfg!(target_os = "macos") && arcade_cli(&exe) {
+        let guidance = "Update this bundled CLI from OXE Arcade → Settings → Install & Restart";
+        if !check {
+            return Err(guidance.into());
+        }
+        eprintln!("{guidance}");
+    }
     let prefix = match prefix {
         Some(p) => p,
         None => update_path::prefix(&exe)?,
@@ -776,9 +879,6 @@ pub fn run(args: &[String]) -> Result<()> {
     if check || (!force && equal && selection.is_none()) {
         return Ok(());
     }
-    if bundled && (force || !equal) {
-        return Err("Update the bundled oxe in OXE Arcade Settings → Updates".into());
-    }
     if !update && !equal && !force {
         return Err("downgrade requires --force".into());
     }
@@ -813,11 +913,12 @@ pub fn run(args: &[String]) -> Result<()> {
     download(&root, "SHA256SUMS", &stage.0, false)?;
     download(&root, &asset, &stage.0, false)?;
     let present = download(&root, &bundle, &stage.0, true)?;
-    verify(
+    let verification = verify(
         channel,
         &stage.0,
         &asset,
         present.then_some(bundle.as_str()),
+        require,
         allow_unverified,
     )?;
     // CI uses '+' for build metadata and '.' in GitHub asset names.
@@ -828,7 +929,26 @@ pub fn run(args: &[String]) -> Result<()> {
             format!("{pre}+{sha}")
         }
     };
-    let files = extract(&stage.0, &stem, &expected)?;
+    let files = extract(&stage.0, &stem)?;
+    match verification {
+        Verification::Attested => {}
+        Verification::ChecksumOnly => {
+            eprintln!("release provenance unavailable, verified SHA-256 only")
+        }
+        Verification::Apple => {
+            let team = codesign(&exe, None).map_err(|e| format!(
+                "gh unavailable, updates require gh attestation verify or a Developer ID signed install ({e})"
+            ))?;
+            for file in &files {
+                codesign(&stage.0.join(file), Some(&team))?;
+            }
+            eprintln!(
+                "gh unavailable, verified SHA-256 and matching Apple Developer ID signatures"
+            );
+        }
+    }
+    // Both executables must be authenticated before either version probe runs.
+    check_versions(&stage.0, &expected)?;
     let restart = !no_restart && service::active()?;
     let _admission = if if_idle {
         let bin = File::open(prefix.join("bin"))?;
@@ -962,5 +1082,76 @@ fn discover_dev_assets() {
     json["assets"][1] = json["assets"][0].clone();
     for platform in ["linux", "darwin"] {
         assert!(release_tag(&json, Channel::Dev, platform).is_err());
+    }
+}
+
+#[test]
+fn arcade_terminal_link_resolves_to_bundle() {
+    let tmp = tempfile::tempdir().unwrap();
+    let exe = tmp
+        .path()
+        .join("Applications/OXE Arcade.app/Contents/MacOS/oxe");
+    fs::create_dir_all(exe.parent().unwrap()).unwrap();
+    fs::write(&exe, "").unwrap();
+    let link = tmp.path().join("oxe");
+    symlink(&exe, &link).unwrap();
+    assert!(arcade_cli(&link.canonicalize().unwrap()));
+    for other in [
+        "/Applications/Other OXE Arcade.app/Contents/MacOS/oxe",
+        "/Applications/OXE Arcade.app/Contents/MacOS/oxe-server",
+        "/Users/test/.local/lib/oxe/v0.9.2/oxe",
+    ] {
+        assert!(!arcade_cli(Path::new(other)));
+    }
+}
+
+#[test]
+fn missing_gh_policy() {
+    for macos in [false, true] {
+        for allow in [false, true] {
+            assert!(without_gh(Channel::Dev, false, allow, macos).is_err());
+            assert!(without_gh(Channel::Stable, true, allow, macos).is_err());
+        }
+    }
+    assert!(without_gh(Channel::Stable, false, false, false).is_err());
+    assert_eq!(
+        without_gh(Channel::Stable, false, false, true).unwrap(),
+        Verification::Apple
+    );
+    assert_eq!(
+        without_gh(Channel::Stable, false, true, true).unwrap(),
+        Verification::Apple
+    );
+    assert_eq!(
+        without_gh(Channel::Stable, false, true, false).unwrap(),
+        Verification::ChecksumOnly
+    );
+}
+
+#[test]
+fn developer_id_requires_matching_team_and_release_signing_options() {
+    let identity = "Authority=Developer ID Application: Example\nTeamIdentifier=TEST123456";
+    let team = signing_team(identity, None).unwrap();
+    let signed = format!("CodeDirectory v=20500 flags=0x10000(runtime) hashes=5+2\n{identity}\nTimestamp=Dec 1, 2026");
+    assert_eq!(signing_team(&signed, Some(team)).unwrap(), team);
+    assert!(signing_team(&signed, Some("OTHER12345")).is_err());
+    for invalid in [
+        signed.replace("Timestamp=Dec 1, 2026", ""),
+        signed.replace("Dec 1, 2026", ""),
+        signed.replace("(runtime)", ""),
+        signed.replace("flags=", "other="),
+    ] {
+        assert!(signing_team(&invalid, Some(team)).is_err());
+    }
+    for invalid in [
+        "Signature=adhoc\nTeamIdentifier=not set".into(),
+        signed.replace("Developer ID Application", "Apple Development"),
+        signed.replace(team, "SHORT"),
+        signed.replace(team, "TEST12345!"),
+        signed.replace("TeamIdentifier=", ""),
+        format!("{signed}\nTeamIdentifier={team}"),
+    ] {
+        assert!(signing_team(&invalid, None).is_err());
+        assert!(signing_team(&invalid, Some(team)).is_err());
     }
 }
