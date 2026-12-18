@@ -6,6 +6,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+oxe-mesh = { path = "../oxe-mesh" }
 gguf = { path = "../gguf" }
 serde_json.workspace = true
 half = "2.7"

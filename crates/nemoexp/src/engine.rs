@@ -47,9 +47,9 @@ impl Engine {
     }
     pub(crate) fn new(plan: Plan, s: Shape, ctx: usize, slots: usize) -> Result<Self> {
         let mut kv = Vec::new();
-        for (block, _) in &plan.blocks {
+        for (block, w) in &plan.blocks {
             let mut cache = super::graph::Kv::default();
-            if block.mixer == super::descriptor::Mixer::Dsa {
+            if !w.m.is_empty() && block.mixer == super::descriptor::Mixer::Dsa {
                 cache.reserve(s, ctx)?
             }
             kv.push(cache);
@@ -61,6 +61,7 @@ impl Engine {
                 kv,
                 cache: Cache::new(s, slots)?,
                 warm: None,
+                remote: None,
             },
             ctx,
             tokens: vec![],
@@ -202,10 +203,8 @@ impl Engine {
         self.head(&vec![self.last.clone()])
             .map(|mut rows| rows.pop().unwrap())
     }
-    pub fn burst(&mut self, token: u32, copy: &[u32], limit: usize) -> Result<(Vec<u32>, Batch)> {
-        self.check(&[token])?;
+    fn propose(&mut self, token: u32, copy: &[u32], room: usize) -> Result<Vec<u32>> {
         let base = self.tokens.len();
-        let room = (self.ctx - base - 1).min(7).min(limit);
         let mut t = vec![token];
         if !copy.is_empty() {
             t.extend_from_slice(&copy[..copy.len().min(room)])
@@ -231,6 +230,13 @@ impl Engine {
             result?;
         }
         self.check(&t)?;
+        Ok(t)
+    }
+    pub fn burst(&mut self, token: u32, copy: &[u32], limit: usize) -> Result<(Vec<u32>, Batch)> {
+        self.check(&[token])?;
+        let base = self.tokens.len();
+        let room = (self.ctx - base - 1).min(7).min(limit);
+        let t = self.propose(token, copy, room)?;
         self.window = None;
         self.scratch.clone_from(&self.bank);
         let mut journal = Journal::new();
@@ -305,3 +311,6 @@ impl Engine {
 #[cfg(test)]
 #[path = "mini.rs"]
 mod mini;
+
+#[path = "mesh_fleet.rs"]
+pub mod mesh_fleet;

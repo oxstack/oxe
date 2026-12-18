@@ -490,3 +490,87 @@ fn formats_streaming_and_rollback() {
             );
         });
 }
+
+fn fleet_parity(mode: mesh_fleet::Mode) {
+    use mesh_fleet::Node;
+    use oxe_mesh::nemo::Link;
+    use std::net::{TcpListener, TcpStream};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fleet.gguf");
+    write_gg(&path, fixtures().1);
+    let mut reference = model(&path, 464);
+    for (b, (_, w)) in reference.graph.plan.blocks.iter().enumerate() {
+        for (i, expert) in w.experts.iter().enumerate() {
+            reference
+                .graph
+                .cache
+                .admit_hint(b * S.experts + i, &expert.load(S).unwrap());
+        }
+    }
+    assert!(Node::load(&path, 32, 0, mode, false, S).is_err());
+    let node = |worker| Node::load(&path, 32, 32 << 30, mode, worker, S).unwrap();
+    let a = node(false);
+    let b = node(true);
+    // Any fallback to checkpoint reads after startup must fail.
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(0)
+        .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let server = listener.accept().unwrap().0;
+    for socket in [&client, &server] {
+        socket.set_nodelay(true).unwrap();
+        socket
+            .set_read_timeout(Some(std::time::Duration::from_secs(30)))
+            .unwrap();
+    }
+    let worker = std::thread::spawn(move || b.serve(Link::new(server, [7; 32], true)));
+    let mut fleet = a.connect(Link::new(client, [7; 32], false)).unwrap();
+    let prompt = [1, 3, 4, 6, 3, 2, 1, 6, 5];
+    assert_eq!(
+        bits(&fleet.prefill(&prompt).unwrap()),
+        bits(&reference.prefill(&prompt).unwrap())
+    );
+    for keep in [2, 0, 4] {
+        let t = fleet.propose(0).unwrap();
+        assert_eq!(t, reference.propose(0, &[], 3).unwrap());
+        assert_eq!(t.len(), 4);
+        let rows = fleet.verify(&t).unwrap();
+        assert!(fleet.commit(5).is_err());
+        let snapshot = reference.snapshot();
+        for (row, &id) in rows.iter().zip(&t) {
+            let expected = reference.prefill(&[id]).unwrap();
+            assert_eq!(bits(row), bits(&expected));
+            assert_eq!(winner(row), winner(&expected));
+        }
+        reference.restore(&snapshot).unwrap();
+        if keep > 0 {
+            reference.prefill(&t[..keep]).unwrap();
+        }
+        fleet.commit(keep).unwrap();
+        assert_eq!(fleet.tokens(), reference.tokens());
+        assert_eq!(
+            bits(&fleet.prefill(&[5]).unwrap()),
+            bits(&reference.prefill(&[5]).unwrap())
+        );
+    }
+    let (extra, rows) = reference.burst(0, &[0, 1, 0], 3).unwrap();
+    assert_eq!(
+        fleet.greedy(&[0, 0, 1, 0]).unwrap(),
+        (extra.len() + 1, winner(rows.last().unwrap()))
+    );
+    assert_eq!(fleet.tokens(), reference.tokens());
+    fleet.close().unwrap();
+    worker.join().unwrap().unwrap();
+}
+#[test]
+fn layer_split_bitwise() {
+    fleet_parity(mesh_fleet::Mode::LayerSplit { split: 20 })
+}
+#[test]
+fn latent_expert_parallel_bitwise() {
+    fleet_parity(mesh_fleet::Mode::LatentExpertParallel { first_remote: 8 })
+}

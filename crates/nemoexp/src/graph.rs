@@ -49,7 +49,7 @@ fn softmax(x: &mut [f32]) {
         *v /= sum
     }
 }
-type Streams = Vec<[Row; 3]>;
+pub(crate) type Streams = Vec<[Row; 3]>;
 fn read(streams: &Streams, a: &Row, r: Option<&Row>) -> (Batch, Batch) {
     let mut x = vec![];
     let mut short = vec![];
@@ -295,6 +295,7 @@ fn moe(
     w: &Weights,
     b: usize,
     cache: &mut Cache,
+    remote: &mut Option<crate::mesh_fleet::Remote>,
     r: Batch,
     mixer: impl FnOnce() -> Batch,
 ) -> Result<Batch> {
@@ -319,14 +320,19 @@ fn moe(
         ids.extend(rank);
     }
     let latent = w.m["ffn_latent_down"].apply(&r);
-    let pending = cache.submit(b, &w.experts, &ids)?;
-    let mut shared = ffn(w, &mixer(), true);
-    cache.finish(pending)?;
-    let outputs: Batch = ids
-        .par_iter()
-        .enumerate()
-        .map(|(i, &id)| cache.eval(b, id, &latent[i / 10]))
-        .collect();
+    let (mut shared, outputs) = if let Some(peer) = remote {
+        peer.evaluate(b, cache, &ids, &weights, &latent, || ffn(w, &mixer(), true))?
+    } else {
+        let pending = cache.submit(b, &w.experts, &ids)?;
+        let shared = ffn(w, &mixer(), true);
+        cache.finish(pending)?;
+        let outputs: Batch = ids
+            .par_iter()
+            .enumerate()
+            .map(|(i, &id)| cache.eval(b, id, &latent[i / 10]))
+            .collect();
+        (shared, outputs)
+    };
     let mut sum = vec![vec![0.; latent[0].len()]; r.len()];
     for (i, (y, p)) in outputs.into_iter().zip(weights).enumerate() {
         for (a, v) in sum[i / 10].iter_mut().zip(y) {
@@ -345,6 +351,7 @@ pub(crate) struct Graph {
     pub s: Shape,
     pub kv: Vec<Kv>,
     pub cache: Cache,
+    pub remote: Option<crate::mesh_fleet::Remote>,
     pub warm: Option<std::sync::mpsc::Receiver<(usize, Vec<u8>)>>,
 }
 impl Graph {
@@ -354,34 +361,48 @@ impl Graph {
         gdp: &mut [Gdp],
         journal: &mut Journal,
     ) -> Result<Batch> {
+        let mut streams = self.embed(tokens);
+        self.layers(0..40, &mut streams, gdp, journal)?;
+        Ok(self.readout(&streams))
+    }
+    pub fn embed(&self, tokens: &[u32]) -> Streams {
         let root = &self.plan.root;
-        let mut streams: Streams = tokens
+        tokens
             .iter()
             .map(|&t| {
                 let e = root.m["token_embd"].embed(t);
                 [e.clone(), e.clone(), e]
             })
-            .collect();
+            .collect()
+    }
+    pub fn layers(
+        &mut self,
+        range: std::ops::Range<usize>,
+        streams: &mut Streams,
+        gdp: &mut [Gdp],
+        journal: &mut Journal,
+    ) -> Result<()> {
         let s = self.s;
-        for (b, (block, w)) in self.plan.blocks[..40].iter().enumerate() {
+        for b in range {
+            let (block, w) = &self.plan.blocks[b];
             if let Some(rx) = &self.warm {
                 for (k, bytes) in rx.try_iter().take(8) {
                     self.cache.admit_hint(k, &bytes);
                 }
             }
             let v = &w.v;
-            let (x, r) = read(&streams, &v["hc_attn_read"], v.get("hc_moe_read"));
+            let (x, r) = read(streams, &v["hc_attn_read"], v.get("hc_moe_read"));
             let x = normalized(x, &v["attn_norm"]);
             let mut mixer = || {
                 let y = match block.mixer {
                     Mixer::Gdp => gdp[b].run(w, s, &x, &mut journal[b]),
                     Mixer::Dsa => self.kv[b].run(w, s, &x),
                 };
-                write(&mut streams, y, &v["hc_attn_mix"], &v["hc_attn_write"]);
+                write(streams, y, &v["hc_attn_mix"], &v["hc_attn_write"]);
                 if block.ffn == Ffn::None {
                     return vec![];
                 }
-                normalized(read(&streams, &v["hc_ffn_read"], None).0, &v["ffn_norm"])
+                normalized(read(streams, &v["hc_ffn_read"], None).0, &v["ffn_norm"])
             };
             let y = match block.ffn {
                 Ffn::None => {
@@ -393,16 +414,21 @@ impl Graph {
                     w,
                     b,
                     &mut self.cache,
+                    &mut self.remote,
                     normalized(r, &v["ffn_pre_exp_norm"]),
                     mixer,
                 )?,
             };
-            write(&mut streams, y, &v["hc_ffn_mix"], &v["hc_ffn_write"]);
+            write(streams, y, &v["hc_ffn_mix"], &v["hc_ffn_write"]);
         }
-        Ok(normalized(
-            read(&streams, &root.v["hc_head_read"], None).0,
+        Ok(())
+    }
+    pub fn readout(&self, streams: &Streams) -> Batch {
+        let root = &self.plan.root;
+        normalized(
+            read(streams, &root.v["hc_head_read"], None).0,
             &root.v["output_norm"],
-        ))
+        )
     }
     // Teacher forcing needs only the MTP input and its K/V projections.
     pub fn mtp(&mut self, tokens: &[u32], prev: &[Row], draft: bool) -> Result<Batch> {
@@ -426,7 +452,7 @@ impl Graph {
         }
         let r = normalized(x.clone(), &v["ffn_pre_exp_norm"]);
         let s = self.s;
-        let y = moe(w, 40, &mut self.cache, r, || {
+        let y = moe(w, 40, &mut self.cache, &mut self.remote, r, || {
             add(&mut x, kv.run(w, s, &a));
             normalized(x.clone(), &v["ffn_norm"])
         })?;

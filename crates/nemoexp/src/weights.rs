@@ -299,6 +299,15 @@ enum Transform {
 use Transform::*;
 impl Files {
     pub(crate) fn plan(&self, desc: &Descriptor, s: Shape, load: bool) -> Result<Plan> {
+        self.partition(desc, s, load, 0..41)
+    }
+    pub(crate) fn partition(
+        &self,
+        desc: &Descriptor,
+        s: Shape,
+        load: bool,
+        layers: std::ops::Range<usize>,
+    ) -> Result<Plan> {
         let mut plan = Plan {
             blocks: vec![],
             root: Weights::default(),
@@ -312,6 +321,10 @@ impl Files {
             .enumerate()
             .chain([(41, &desc.mtp)])
         {
+            if b < 41 && !layers.contains(&b) && !layers.is_empty() {
+                plan.blocks.push((block, Weights::default()));
+                continue;
+            }
             let draft = b == 40;
             let root = b == 41;
             let stage = b + desc.trunk[..b.min(40)]
@@ -327,6 +340,11 @@ impl Files {
             };
             let mut w = Weights::default();
             let mut add = |key: &str, raw: &str, r: usize, c: usize, op: Transform| -> Result<()> {
+                // Empty range denotes an expert-only worker. The first
+                // stage needs the embedding but never the vocabulary head.
+                if layers.is_empty() || (root && layers.end <= 40 && key != "token_embd") {
+                    return Ok(());
+                }
                 let gg = format!(
                     "{}{}{}",
                     if root {
@@ -548,7 +566,7 @@ impl Files {
                 }
                 Ffn::None => {}
             }
-            if load && self.st && block.mixer == Mixer::Gdp {
+            if load && !layers.is_empty() && self.st && block.mixer == Mixer::Gdp {
                 let conv = ["q_conv", "k_conv", "v_conv"]
                     .into_iter()
                     .flat_map(|k| w.v.remove(k).unwrap())
