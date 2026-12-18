@@ -591,6 +591,116 @@ pub(crate) fn pack_w4a8_record_row(rec: &mut [u8], nl: usize, src: &[f32]) {
     rec[meta + 128..meta + 132].copy_from_slice(&(-128 * sum).to_le_bytes());
 }
 
+/// The scalar record writer remains the independent reference for worker output.
+pub(crate) fn pack_w8a8_worker_row(
+    rec: &mut [u8],
+    nl: usize,
+    src: &[f32; 512],
+    scratch: &mut [f32; 512],
+) {
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ))]
+    // SAFETY: the build target enables NEON (cfg above).
+    unsafe {
+        pack_512_neon(rec, nl, src, scratch);
+    }
+    #[cfg(not(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    )))]
+    pack_w8a8_record_row(rec, nl, src, 512, true, scratch);
+}
+
+/// Default Klein block. Four adjacent K values occupy one word every 128 bytes.
+/// Preserve each butterfly, the normalization, and the separate multiply and
+/// signed half adjustment before truncation (a fused multiply-add can change a byte).
+#[cfg(all(
+    target_arch = "aarch64",
+    target_feature = "neon",
+    target_endian = "little"
+))]
+#[target_feature(enable = "neon")]
+fn pack_512_neon(rec: &mut [u8], nl: usize, src: &[f32; 512], scratch: &mut [f32; 512]) {
+    use std::arch::aarch64::*;
+    let mut peak = vdupq_n_f32(0.);
+    for (input, output) in src
+        .as_chunks::<64>()
+        .0
+        .iter()
+        .zip(scratch.as_chunks_mut::<64>().0)
+    {
+        // Deinterleave groups of four for strides 1 and 2, then operate
+        // on consecutive vectors for strides 4, 8, 16 and 32.
+        let mut lanes = [vdupq_n_f32(0.); 16];
+        for (x, y) in input
+            .as_chunks::<16>()
+            .0
+            .iter()
+            .zip(lanes.as_chunks_mut::<4>().0)
+        {
+            // SAFETY: x contains exactly 16 floats.
+            let float32x4x4_t(a, b, c, d) = unsafe { vld4q_f32(x.as_ptr()) };
+            let (p, q) = (vaddq_f32(a, b), vsubq_f32(a, b));
+            let (r, s) = (vaddq_f32(c, d), vsubq_f32(c, d));
+            let (a, b, c, d) = (
+                vaddq_f32(p, r),
+                vaddq_f32(q, s),
+                vsubq_f32(p, r),
+                vsubq_f32(q, s),
+            );
+            // Transpose back to consecutive lanes without a store/reload.
+            let (ab, cd) = (vzip1q_f32(a, b), vzip1q_f32(c, d));
+            y[0] = vcombine_f32(vget_low_f32(ab), vget_low_f32(cd));
+            y[1] = vcombine_f32(vget_high_f32(ab), vget_high_f32(cd));
+            let (ab, cd) = (vzip2q_f32(a, b), vzip2q_f32(c, d));
+            y[2] = vcombine_f32(vget_low_f32(ab), vget_low_f32(cd));
+            y[3] = vcombine_f32(vget_high_f32(ab), vget_high_f32(cd));
+        }
+        for stride in [1, 2, 4, 8] {
+            for pair in lanes.chunks_exact_mut(2 * stride) {
+                let (lo, hi) = pair.split_at_mut(stride);
+                for (l, h) in lo.iter_mut().zip(hi) {
+                    (*l, *h) = (vaddq_f32(*l, *h), vsubq_f32(*l, *h));
+                }
+            }
+        }
+        for (v, lane) in output.as_chunks_mut::<4>().0.iter_mut().zip(lanes) {
+            // SAFETY: v contains exactly one vector.
+            unsafe {
+                let a = vmulq_n_f32(lane, 0.125);
+                vst1q_f32(v.as_mut_ptr(), a);
+                peak = vmaxnmq_f32(peak, vabsq_f32(a));
+            }
+        }
+    }
+    let amax = vmaxvq_f32(peak);
+    let inv = if amax > 0. { 127. / amax } else { 0. };
+    let mut sum = vdupq_n_s32(0);
+    let (tiles, meta) = rec.split_at_mut(512 * TILE);
+    for (v, tile) in scratch
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(tiles.as_chunks_mut::<128>().0)
+    {
+        // SAFETY: v contains exactly four floats.
+        let x = vmulq_n_f32(unsafe { vld1q_f32(v.as_ptr()) }, inv);
+        let half = vbslq_f32(vcgezq_f32(x), vdupq_n_f32(0.5), vdupq_n_f32(-0.5));
+        let q = vcvtq_s32_f32(vaddq_f32(x, half));
+        let q = vmaxq_s32(vdupq_n_s32(-127), vminq_s32(q, vdupq_n_s32(127)));
+        sum = vaddq_s32(sum, q);
+        let bytes = vmovn_s16(vcombine_s16(vmovn_s32(q), vdup_n_s16(0)));
+        let word = vget_lane_u32::<0>(vreinterpret_u32_s8(bytes));
+        tile[nl * 4..nl * 4 + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    meta[nl * 4..nl * 4 + 4].copy_from_slice(&(amax * (1. / 127.)).to_le_bytes());
+    meta[128 + nl * 4..132 + nl * 4].copy_from_slice(&(-128 * vaddvq_s32(sum)).to_le_bytes());
+}
+
 /// Pack one logical output row (`nl in 0..32`) across one `k_blk` slice (`src.len() == k_blk`)
 /// into a single W8A8 record (`rec.len() == w8a8_kblk_col_bytes(k_blk as u32)`), using caller-owned
 /// scratch `blk_buf` (`blk_buf.len() == k_blk`). Matches `oxn_w8a8_pack_wt_from_f32` bit-for-bit.
@@ -1354,6 +1464,31 @@ mod tests {
         for (a, b) in orig.iter().zip(&rot) {
             assert!((a - b).abs() < 1e-4, "involutory mismatch: {a} vs {b}");
         }
+    }
+
+    #[test]
+    fn worker_writes_every_record_byte_like_scalar() {
+        let mut rng = Rng(0x0512_0064);
+        let mut expected = vec![0; w8a8_kblk_col_bytes(512)];
+        let mut actual = vec![0xff; expected.len()];
+        let mut scratch = [0.; 512];
+        for row in 0..TILE {
+            let mut data = [0.; 512];
+            match row {
+                0 => {}
+                1 => data.fill(-0.),
+                2 => data.fill(65504. * 127.),
+                3 => data[0] = f32::from_bits(0x3380_0000),
+                _ => {
+                    for x in &mut data {
+                        *x = rng.sym();
+                    }
+                }
+            }
+            pack_w8a8_record_row(&mut expected, row, &data, 512, true, &mut scratch);
+            pack_w8a8_worker_row(&mut actual, row, &data, &mut scratch);
+        }
+        assert_eq!(actual, expected);
     }
 
     #[test]
