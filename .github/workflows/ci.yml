@@ -326,13 +326,6 @@ jobs:
           cargo build --release --locked -p oxe-cli --bin oxe
           ./target/release/oxe --version
           ./target/release/oxe-server --help > help.txt && head -n 3 help.txt
-      - name: Qwen4 CPU multi-chat parity (Linux AArch64)
-        if: needs.changes.outputs.qwen4exp == 'true'
-        run: |
-          export OXF_GGML_PROD="$RUNNER_TEMP/ggml-prod"
-          tools/ci/build_ggml_prod.sh "$RUNNER_TEMP/ggml-source"
-          cargo test --locked -p qwen4exp --lib multi_chat_full_logit_parity
-          cargo test --locked -p server --features flash --lib qwen4_driver
       - uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
         # Only main seeds caches: PR and merge-group refs cannot share theirs.
         if: github.ref == 'refs/heads/main' && github.event_name != 'merge_group' && steps.rust-cache.outputs.cache-matched-key != format('{0}main', steps.rust-key.outputs.prefix)
@@ -551,6 +544,7 @@ jobs:
         run: |
           ulimit -c 0
           cargo test --release --locked --no-fail-fast --lib -p qwen4exp
+          cargo test --release --locked --no-fail-fast -p server --features flash --lib qwen4_driver
       - name: Model-free tests on native Apple Silicon (full main suite)
         if: needs.changes.outputs.full_macos == 'true'
         env:
