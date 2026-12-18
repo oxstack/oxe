@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/oxe-app", "crates/oxe-gpui"]
 
 [workspace.package]
-version = "0.9.0"
+version = "0.9.1"
 edition = "2024"
 license = "MIT"
 publish = false
