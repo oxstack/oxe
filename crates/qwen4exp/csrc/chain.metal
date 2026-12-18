@@ -447,3 +447,38 @@ kernel void expand5(device const uchar *w, device Panel4 *out, constant uint4 &p
     for (uint h=0; h<4; ++h)
         out[(n*p.y+k*64)/4+tid*4+h] = unpack4(w,5,n+tid/2,k+tid%2*16+h*4,p.y);
 }
+// One SIMD per short continuation tile. Same FP16 inputs and ascending
+// FP32 MMA sequence as panel8, without threadgroup panel staging.
+kernel void qwen_short8(device const uchar *w,device const float *x,device float *y,
+                   constant uint4 &p,uint2 tile [[threadgroup_position_in_grid]],
+                   uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint U=2,V=2;
+    uint r=lane/16*4+lane/2%4, c=lane/8%2*4+lane%2*2;
+    uint m=tile.y*8*U, n=tile.x*8*V;
+    simdgroup_float8x8 acc[U][V];
+    for(uint i=0;i<U;i++) for(uint j=0;j<V;j++)
+        acc[i][j]=make_filled_simdgroup_matrix<float,8,8>(0.f);
+    for(uint k=0;k<p.y;k+=32) {
+        for(uint t=0;t<4;t++) {
+            simdgroup_half8x8 a[U], b[V];
+            for(uint i=0;i<U;i++) {
+                uint row=m+i*8+r;
+                half2 h=row<p.w ? half2(*(device const float2 *)(x+row*p.y+k+t*8+c)) : half2(0);
+                a[i].thread_elements()[0]=h.x;
+                a[i].thread_elements()[1]=h.y;
+            }
+            for(uint j=0;j<V;j++) {
+                device const uchar *block=w+((n+j*8+c)/4*(p.y/32)+k/32)*136;
+                device const char *q=(device const char *)(block+8+t*32+c%4*8+r);
+                float2 scale=float2(((device const half2 *)block)[c%4/2]);
+                half2 h=half2(float2(q[0],q[8])*scale);
+                b[j].thread_elements()[0]=h.x;
+                b[j].thread_elements()[1]=h.y;
+            }
+            for(uint i=0;i<U;i++) for(uint j=0;j<V;j++)
+                simdgroup_multiply_accumulate(acc[i][j],a[i],b[j],acc[i][j]);
+        }
+    }
+    for(uint i=0;i<U;i++) for(uint j=0;j<V;j++)
+        simdgroup_store(acc[i][j],y+(m+i*8)*p.z+n+j*8,p.z);
+}

@@ -59,6 +59,36 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
             assert(b);
             return b;
         };
+        // Short Q8 projection must agree bitwise with the padded panel,
+        // including the final partial tile of the restart suffix.
+        for(unsigned rows : {24u,25u,31u,32u}) {
+            constexpr unsigned k=256,n=128;
+            Buffer w=buffer(k*n/32*34/4), x=buffer(k*rows);
+            Buffer ref=buffer(64*n), out=buffer(32*n);
+            std::mt19937 random(rows);
+            for(unsigned i=0;i<w.length;i++) ((uint8_t *)w.contents)[i]=random()%56;
+            for(unsigned i=0;i<rows*k;i++) ((float *)x.contents)[i]=float(int(random()%201)-100);
+            for(bool small : {false,true}) {
+                auto fn=[lib newFunctionWithName:small ? @"qwen_short8" : @"panel8"];
+                auto pipeline=[dev newComputePipelineStateWithFunction:fn error:nil];
+                assert(pipeline);
+                auto cmd=[queue commandBuffer];
+                auto enc=[cmd computeCommandEncoder];
+                [enc setComputePipelineState:pipeline];
+                [enc setBuffer:w offset:0 atIndex:0];
+                [enc setBuffer:x offset:0 atIndex:1];
+                [enc setBuffer:small ? out : ref offset:0 atIndex:2];
+                unsigned shape[]={8,k,n,rows};
+                [enc setBytes:shape length:16 atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(small ? n/16 : n/64,small ? 2 : 1,1)
+                    threadsPerThreadgroup:MTLSizeMake(small ? 32 : 128,1,1)];
+                [enc endEncoding];
+                [cmd commit];
+                [cmd waitUntilCompleted];
+                assert(cmd.status==MTLCommandBufferStatusCompleted);
+            }
+            assert(!memcmp(ref.contents,out.contents,rows*n*4));
+        }
         auto run=[&](NSString *name,std::initializer_list<Buffer> args,unsigned a,unsigned b=0) {
             auto fn=[lib newFunctionWithName:name];
             auto pipeline=[dev newComputePipelineStateWithFunction:fn error:nil];

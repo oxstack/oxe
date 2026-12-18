@@ -268,6 +268,11 @@ extern "C" bool fg_metal_chain(RecurrentLayer *layers,unsigned count,unsigned ro
                 [enc setBytes:shape length:16 atIndex:2];
                 send(n/64,width/32,128);
                 start("panel16",{packed,x,dest});
+            } else if(rows<=32 && t->type==GGML_TYPE_Q8_0) {
+                start("qwen_short8",{w,x,dest});
+                [enc setBytes:shape length:16 atIndex:3];
+                send(n/16,(rows+15)/16,32);
+                return;
             } else start("panel8",{w,x,dest});
             [enc setBytes:shape length:16 atIndex:3];
             send(n/64,capacity/64,128);
