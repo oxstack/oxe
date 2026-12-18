@@ -463,8 +463,9 @@ fn moe(
     }
     let input = crate::q8::Shared::new(&r);
     let mut timing = Stats::default();
-    let (routes, (latent, mut shared)) = rayon::join(
+    let (routes, ((latent, down_ns), (mut shared, shared_ns))) = rayon::join(
         || -> Result<_> {
+            let start = Instant::now();
             let bias = &w.v["exp_probs_b.bias"];
             let mut ids = vec![];
             let mut weights = vec![];
@@ -493,6 +494,9 @@ fn moe(
                 weights.extend(rank.iter().map(|&i| p[i] / sum * 3.16));
                 ids.extend(rank);
             }
+            if b < 40 {
+                stats.router_ns += start.elapsed().as_nanos();
+            }
             let pending = if resident_only {
                 None
             } else {
@@ -502,11 +506,25 @@ fn moe(
         },
         || {
             rayon::join(
-                || w.m["ffn_latent_down"].shared(&input),
-                || ffn(w, &mixer(&mut timing), true),
+                || {
+                    let start = Instant::now();
+                    (
+                        w.m["ffn_latent_down"].shared(&input),
+                        start.elapsed().as_nanos(),
+                    )
+                },
+                || {
+                    let x = mixer(&mut timing);
+                    let start = Instant::now();
+                    (ffn(w, &x, true), start.elapsed().as_nanos())
+                },
             )
         },
     );
+    if b < 40 {
+        stats.shared_ffn_ns += shared_ns;
+        stats.latent_proj_ns += down_ns;
+    }
     stats.gdp += timing.gdp;
     stats.dsa += timing.dsa;
     let (ids, weights, pending) = routes?;
@@ -543,10 +561,13 @@ fn moe(
             }
         }
     }
-    add(
-        &mut shared,
-        w.m["ffn_latent_up"].apply(&normalized(sum, &w.v["ffn_routed_norm"])),
-    );
+    let sum = normalized(sum, &w.v["ffn_routed_norm"]);
+    let start = Instant::now();
+    let up = w.m["ffn_latent_up"].apply(&sum);
+    if b < 40 {
+        stats.latent_proj_ns += start.elapsed().as_nanos();
+    }
+    add(&mut shared, up);
     Ok(shared)
 }
 
@@ -656,13 +677,19 @@ impl Graph {
                     mixer(&mut self.stats);
                     continue;
                 }
-                Ffn::Dense => ffn(w, &mixer(&mut self.stats), false),
+                Ffn::Dense => {
+                    let x = mixer(&mut self.stats);
+                    let start = Instant::now();
+                    let y = ffn(w, &x, false);
+                    self.stats.dense_ffn_ns += start.elapsed().as_nanos();
+                    y
+                }
                 Ffn::Moe => moe(
                     w,
                     b,
                     cache,
                     normalized(r, &v["ffn_pre_exp_norm"]),
-                    self.shared.plan.compact,
+                    self.shared.plan.dense != crate::weights::DenseQuantMode::Bf16,
                     &mut self.stats,
                     mixer,
                 )?,
@@ -708,7 +735,7 @@ impl Graph {
             40,
             cache,
             r,
-            self.shared.plan.compact,
+            self.shared.plan.dense != crate::weights::DenseQuantMode::Bf16,
             &mut self.stats,
             |stats| {
                 let begin = Instant::now();

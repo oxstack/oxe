@@ -168,8 +168,12 @@ enum Kind {
 
 /// Every `OXE_*` variable the engine, server and tools read (`grep -rhoE '"OXE_[A-Z0-9_]+"' crates`), with its form.
 const KNOWN: &[(&str, Kind)] = &[
-    ("OXE_NEMO_DENSE_QUANT", Kind::Word(&["bf16", "q8_0"])),
+    (
+        "OXE_NEMO_DENSE_QUANT",
+        Kind::Word(&["bf16", "q8_0", "q4_had", "q4_had_agg"]),
+    ),
     ("OXE_NEMO_THREADS", Kind::Uint(1, 64)),
+    ("OXE_NEMO_IO_CPUS", Kind::Any),
     ("OXE_PF_TILES", Kind::Mask(PF_TILES_KNOWN)),
     ("OXE_VL", Kind::Mask(VL_KNOWN)),
     ("OXE_PF_GROUP", Kind::Uint(0, 16)),

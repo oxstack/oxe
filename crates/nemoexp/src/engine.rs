@@ -96,23 +96,39 @@ struct Window {
     hidden: Batch,
     previous: Row,
 }
-fn pool() -> Result<Arc<rayon::ThreadPool>> {
+fn pool(cpus: Option<&str>) -> Result<Arc<rayon::ThreadPool>> {
+    #[cfg(target_os = "linux")]
+    let mask = cpus
+        .map(crate::affinity::Mask::parse)
+        .transpose()
+        .map_err(|e| format!("--oxe-cpus: {e}"))?;
+    #[cfg(target_os = "linux")]
+    let count = mask.map(crate::affinity::Mask::count);
+    #[cfg(not(target_os = "linux"))]
+    let count = {
+        let _ = cpus;
+        None::<usize>
+    };
     let n = match std::env::var("OXE_NEMO_THREADS") {
         Ok(v) => v
             .parse()
             .ok()
             .filter(|n| (1..=64).contains(n))
             .ok_or("expected OXE_NEMO_THREADS=1..64")?,
-        Err(_) => std::thread::available_parallelism()
-            .map_or(1, usize::from)
+        Err(_) => count
+            .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from))
             .min(64),
     };
-    rayon::ThreadPoolBuilder::new()
+    let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(n)
         .thread_name(|i| format!("nano-cpu-{i}"))
         .build()
-        .map(Arc::new)
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    #[cfg(target_os = "linux")]
+    if let Some(mask) = mask {
+        mask.bind(&pool)?;
+    }
+    Ok(Arc::new(pool))
 }
 /// One independent sequence, including tentative MTP and replay state.
 pub struct NemoSession {
@@ -152,7 +168,18 @@ impl NemoSession {
         max_depth: usize,
         probe: fn() -> Option<u64>,
     ) -> Result<Self> {
-        let pool = pool()?;
+        Self::open_with_cpus(path, ctx, available, grow, max_depth, probe, None)
+    }
+    pub fn open_with_cpus(
+        path: &Path,
+        ctx: usize,
+        available: u64,
+        grow: bool,
+        max_depth: usize,
+        probe: fn() -> Option<u64>,
+        cpus: Option<&str>,
+    ) -> Result<Self> {
+        let pool = pool(cpus)?;
         let loaded = pool.install(|| weights::load(path, ctx, available, grow))?;
         Self::new(loaded, NANO, ctx, max_depth, pool, grow, probe)
     }
@@ -326,10 +353,19 @@ impl NemoSession {
         // demand I/O. Dropping the receiver cancels outstanding warmup.
         let (tx, rx) = std::sync::mpsc::sync_channel(8);
         self.stop_warmup();
+        #[cfg(target_os = "linux")]
+        let io_mask = crate::affinity::Mask::io()?;
         let worker = std::thread::Builder::new()
             .name("nano-warm".into())
             .spawn(move || {
                 use rayon::prelude::*;
+                #[cfg(target_os = "linux")]
+                if let Some(mask) = io_mask {
+                    if let Err(e) = mask.pin() {
+                        eprintln!("Nano warmup skipped: {e}");
+                        return;
+                    }
+                }
                 // One wave in flight. Keep blocking sends off the demand pool
                 // and publish in hint order, even when reads finish out of order.
                 let Some(sidecar) = sidecar else {
@@ -411,11 +447,7 @@ impl NemoSession {
     pub fn stats(&self) -> String {
         format!(
             "dense={} {}",
-            if self.graph.shared.plan.compact {
-                "q8_0"
-            } else {
-                "bf16"
-            },
+            self.graph.shared.plan.dense.name(),
             self.graph.stats
         )
     }

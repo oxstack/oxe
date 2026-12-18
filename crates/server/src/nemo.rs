@@ -21,19 +21,21 @@ impl Nano {
         ctx: usize,
         max_depth: usize,
         kv_grow: bool,
+        cpus: Option<&str>,
     ) -> Result<Self> {
         let available = available_memory()
             .ok_or_else(|| EngineError("cannot determine available memory for Nano".into()))?;
         Ok(Self {
             max_depth,
             depth: max_depth,
-            inner: nemoexp::Engine::open_with_memory(
+            inner: nemoexp::Engine::open_with_cpus(
                 path,
                 ctx,
                 available,
                 kv_grow,
                 max_depth,
                 available_memory,
+                cpus,
             )
             .map_err(EngineError)?,
             sam: SuffixAutomaton::new(),

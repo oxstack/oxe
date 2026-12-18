@@ -1305,11 +1305,17 @@ fn main() {
             } else {
                 draft_n_max.unwrap_or(7).min(7)
             };
-            let eng = server::nemo::Nano::open(model.as_ref(), n_ctx, depth, kv_grow)
-                .unwrap_or_else(|e| {
-                    eprintln!("Nano: {e}");
-                    std::process::exit(1)
-                });
+            let eng = server::nemo::Nano::open(
+                model.as_ref(),
+                n_ctx,
+                depth,
+                kv_grow,
+                oxe_cpus.as_deref(),
+            )
+            .unwrap_or_else(|e| {
+                eprintln!("Nano: {e}");
+                std::process::exit(1)
+            });
             serve(
                 cfg,
                 tok,

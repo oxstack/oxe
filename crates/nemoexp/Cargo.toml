@@ -14,7 +14,7 @@ gguf = { path = "../gguf" }
 serde_json.workspace = true
 half = "2.7"
 rayon = "1.11"
-rustix = "1.1"
+rustix = { version = "1.1", features = ["thread"] }
 memmap2.workspace = true
 libc.workspace = true
 blake3 = "1.8"

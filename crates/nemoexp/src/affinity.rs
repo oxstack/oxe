@@ -1,0 +1,72 @@
+//! Set affinity only on Nano's dedicated threads. The process and callers
+//! keep their masks, so sibling pools can select disjoint clusters.
+use crate::Result;
+use rustix::thread::{sched_getaffinity, sched_setaffinity, CpuSet};
+
+#[derive(Clone, Copy)]
+pub(crate) struct Mask(CpuSet);
+impl Mask {
+    pub fn io() -> Result<Option<Self>> {
+        match std::env::var("OXE_NEMO_IO_CPUS") {
+            Ok(v) => Self::parse(&v)
+                .map(Some)
+                .map_err(|e| format!("OXE_NEMO_IO_CPUS: {e}")),
+            Err(std::env::VarError::NotPresent) => Ok(None),
+            Err(e) => Err(format!("OXE_NEMO_IO_CPUS: {e}")),
+        }
+    }
+    pub fn parse(s: &str) -> Result<Self> {
+        let mut set = CpuSet::new();
+        let id = |v: &str| {
+            v.parse::<usize>()
+                .ok()
+                .filter(|i| *i < CpuSet::MAX_CPU)
+                .ok_or("invalid CPU number")
+        };
+        for part in s.split(',') {
+            let (a, b) = part.split_once('-').unwrap_or((part, part));
+            let (a, b) = (id(a)?, id(b)?);
+            if a > b {
+                return Err("descending CPU range".into());
+            }
+            for i in a..=b {
+                set.set(i);
+            }
+        }
+        Ok(Self(set))
+    }
+    pub fn count(self) -> usize {
+        self.0.count() as usize
+    }
+    pub fn pin(self) -> Result<()> {
+        sched_setaffinity(None, &self.0).map_err(|e| format!("CPU affinity {:?}: {e}", self.0))?;
+        if sched_getaffinity(None).map_err(|e| e.to_string())? != self.0 {
+            return Err(format!("unavailable CPUs in {:?}", self.0));
+        }
+        Ok(())
+    }
+    pub fn bind(self, pool: &rayon::ThreadPool) -> Result<()> {
+        pool.broadcast(|_| self.pin()).into_iter().collect()
+    }
+}
+
+#[test]
+fn dedicated_workers() {
+    for bad in ["", "0,", "1--2", "3-2", "0-999999999"] {
+        assert!(Mask::parse(bad).is_err());
+    }
+    assert_eq!(Mask::parse("0,2-4,4").unwrap().count(), 4);
+    let before = sched_getaffinity(None).unwrap();
+    let cpu = (0..CpuSet::MAX_CPU).find(|&i| before.is_set(i)).unwrap();
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(3)
+        .build()
+        .unwrap();
+    let mask = Mask::parse(&cpu.to_string()).unwrap();
+    mask.bind(&pool).unwrap();
+    assert!(pool
+        .broadcast(|_| sched_getaffinity(None).unwrap())
+        .iter()
+        .all(|m| *m == mask.0));
+    assert_eq!(before, sched_getaffinity(None).unwrap());
+}

@@ -20,16 +20,26 @@ oxe-server to change it. Pass `--spec-type none` for plain decode. Set
 
 Set `OXE_NEMO_THREADS=8` for eight persistent compute workers. The default
 uses the available CPU count, capped at 64. A separate three-worker pool
-handles cold expert conversion and fallback reads.
+handles cold expert conversion and fallback reads. On Linux, use
+`--oxe-cpus 0-7` and `OXE_NEMO_IO_CPUS=8-11` on a 12-core X Elite to
+isolate compute from cold readers and the warmup producer. Compute
+defaults to the selected CPU count when a mask is supplied. The caller
+still submits io_uring requests before the mixer.
 
 - `OXE_NEMO_DENSE_QUANT=bf16` is the default. It retains checkpoint precision
   and uses FP32 activations for routed w1.
 - `OXE_NEMO_DENSE_QUANT=q8_0` packs BF16 projections and the output head at
-  load time. Each 32-value block uses 32 signed bytes and one FP32 scale.
-  The internal layout takes 36 bytes per block. Inputs use the same format,
+  load time. Each 32-value block uses 32 signed bytes and a BF16 peak
+  (34 bytes). Input blocks use an FP32 scale (36 bytes),
   including routed w1 inputs. AArch64 CPUs with dotprod use SDOT. Embeddings
   and GDP decay and beta projections retain checkpoint precision. Routers,
   norms, residual weights and recurrent state use FP32.
+- `q4_had` applies the same signed Walsh-Hadamard transform to weights
+  and inputs of GDP Q, gate, output and shared and dense FFN projections.
+  Each 32 weights use 16 packed bytes and one BF16 scale. GDP K, V,
+  latent projections and the LM head retain the Wave 4 Q8 policy.
+- `q4_had_agg` extends Q4 to GDP V, latent projections and the LM head.
+  Both Q4 modes preserve native DSA attention and use Q8 routed W1 inputs.
 
 Quantization changes logits. Use the same token IDs and prompt schedule
 when comparing backends. Test speculative parity separately within each
@@ -89,10 +99,16 @@ on prompt similarity and memory. Profiles contain no prompt text or KV.
 The Nano server log reports resident hits per routed selection, distinct
 cold loads per trunk position evaluated (including rejected positions),
 routed activation sparsity and MTP acceptance excluding SAM. Timings are
-wall-clock milliseconds. Backbone time includes trunk mixers, FFNs and
+wall-clock milliseconds except for four trunk-only nanosecond counters.
+`router_ns` covers scoring and selection before cache submission,
+`latent_proj_ns` combines both latent projections, and `shared_ffn_ns`
+and `dense_ffn_ns` start after the mixer returns. Backbone time includes trunk mixers, FFNs and
 exposed waits. Mixer and expert totals also include draft work. Head time
 includes target and draft projections. NVMe wait includes remaining
 conversion and admission after overlap. These counters overlap.
+In particular, the router and latent down projection can run concurrently
+with attention and the shared FFN. Their sum cannot be subtracted from
+backbone time to measure unexplained latency.
 
 ## Verification
 
