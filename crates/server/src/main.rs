@@ -1305,11 +1305,24 @@ fn main() {
             } else {
                 draft_n_max.unwrap_or(7).min(7)
             };
-            let eng = server::nemo::Nano::open(model.as_ref(), n_ctx, depth, kv_grow)
-                .unwrap_or_else(|e| {
-                    eprintln!("Nano: {e}");
-                    std::process::exit(1)
+            let mut cpus = Vec::new();
+            if let Some(spec) = oxe_cpus.as_deref() {
+                let parsed = sched::parse_cpu_list(spec).unwrap_or_else(|e| {
+                    eprintln!("--oxe-cpus: {e}");
+                    std::process::exit(2)
                 });
+                cpus = sched::clamp_to_allowed(&parsed).0;
+                if cpus.is_empty() {
+                    eprintln!("--oxe-cpus: no selected CPU available");
+                    std::process::exit(2)
+                }
+            }
+            let eng =
+                server::nemo::Nano::open_with_cpus(model.as_ref(), n_ctx, depth, kv_grow, &cpus)
+                    .unwrap_or_else(|e| {
+                        eprintln!("Nano: {e}");
+                        std::process::exit(1)
+                    });
             serve(
                 cfg,
                 tok,

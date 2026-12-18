@@ -1,6 +1,17 @@
 use std::time::Duration;
 #[derive(Default)]
 pub(crate) struct Stats {
+    pub detail: bool,
+    pub shared_ffn: [u64; 2],
+    pub dense_ffn: [u64; 2],
+    pub proposals: [u64; 3],
+    pub accepts: [u64; 3],
+    pub first_reject_outside_draft_vocab: u64,
+    pub outside: Duration,
+    pub sampling: Duration,
+    pub teacher: Duration,
+    pub draft: Duration,
+    pub committed: u64,
     pub tokens: u64,
     pub routes: u64,
     pub hits: u64,
@@ -42,6 +53,29 @@ impl std::fmt::Display for Stats {
             ms(self.expert_pack),
             ms(self.pack_verify),
             ms(self.head)
-        )
+        )?;
+        if self.detail {
+            let pct = |[zeros, total]: [u64; 2]| 100. * ratio(zeros, total);
+            let ns = |d: Duration| d.as_nanos() / u128::from(self.committed.max(1));
+            write!(
+                f,
+                " shared_ffn_zero_pct={:.2} dense_ffn_zero_pct={:.2} \
+                 outside_backbone_ns={} outside_backbone_head_ns={} sampling_ns={} \
+                 mtp_draft_ns={} mtp_teacher_ns={} committed={} first_reject_outside_draft_vocab={}",
+                pct(self.shared_ffn),
+                pct(self.dense_ffn),
+                ns(self.outside),
+                ns(self.outside.saturating_sub(self.head)),
+                ns(self.sampling),
+                ns(self.draft),
+                ns(self.teacher),
+                self.committed,
+                self.first_reject_outside_draft_vocab
+            )?;
+            for i in 0..3 {
+                write!(f, " d{}={}/{}", i + 1, self.accepts[i], self.proposals[i])?;
+            }
+        }
+        Ok(())
     }
 }

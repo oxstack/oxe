@@ -16,6 +16,7 @@ pub struct NemoShared {
     pub(crate) plan: Plan,
     pool: Arc<rayon::ThreadPool>,
     shape: Shape,
+    mtp_enabled: bool,
     ctx: usize,
     grow: bool,
     arena: Mutex<Arena>,
@@ -96,7 +97,7 @@ struct Window {
     hidden: Batch,
     previous: Row,
 }
-fn pool() -> Result<Arc<rayon::ThreadPool>> {
+fn pool(cpus: &[usize]) -> Result<Arc<rayon::ThreadPool>> {
     let n = match std::env::var("OXE_NEMO_THREADS") {
         Ok(v) => v
             .parse()
@@ -105,14 +106,19 @@ fn pool() -> Result<Arc<rayon::ThreadPool>> {
             .ok_or("expected OXE_NEMO_THREADS=1..64")?,
         Err(_) => std::thread::available_parallelism()
             .map_or(1, usize::from)
-            .min(64),
+            .min(8),
     };
-    rayon::ThreadPoolBuilder::new()
-        .num_threads(n)
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(if cpus.is_empty() { n } else { cpus.len() })
         .thread_name(|i| format!("nano-cpu-{i}"))
         .build()
-        .map(Arc::new)
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    if !cpus.is_empty() {
+        for result in pool.broadcast(|ctx| sched::pin_current_thread(cpus[ctx.index()])) {
+            result.map_err(|e| format!("Nano worker placement: {e}"))?;
+        }
+    }
+    Ok(Arc::new(pool))
 }
 /// One independent sequence, including tentative MTP and replay state.
 pub struct NemoSession {
@@ -126,9 +132,27 @@ pub struct NemoSession {
     scratch: Vec<Gdp>,
     window: Option<Window>,
     draft_vocab: usize,
+    draft_conf: f32,
+    logits: weights::Buffers,
+    draft_logits: weights::Buffers,
     depth: usize,
     counts: (u64, u64),
 }
+fn confident(chain: &mut f32, mass: f32, threshold: f32) -> bool {
+    *chain *= 1. / mass;
+    mass <= 5. && *chain >= threshold
+}
+
+#[test]
+fn cumulative_gate_and_legacy_floor() {
+    let mut chain = 1.;
+    assert!(confident(&mut chain, 2., 0.4));
+    assert!(!confident(&mut chain, 2., 0.4));
+    assert!(confident(&mut chain, 5., 0.));
+    assert!(!confident(&mut chain, 5.01, 0.));
+    assert!(confident(&mut 1., 2.5, 0.4));
+}
+
 fn winner(row: &[f32]) -> u32 {
     let mut best = 0;
     for i in 1..row.len() {
@@ -152,7 +176,18 @@ impl NemoSession {
         max_depth: usize,
         probe: fn() -> Option<u64>,
     ) -> Result<Self> {
-        let pool = pool()?;
+        Self::open_with_cpus(path, ctx, available, grow, max_depth, probe, &[])
+    }
+    pub fn open_with_cpus(
+        path: &Path,
+        ctx: usize,
+        available: u64,
+        grow: bool,
+        max_depth: usize,
+        probe: fn() -> Option<u64>,
+        cpus: &[usize],
+    ) -> Result<Self> {
+        let pool = pool(cpus)?;
         let loaded = pool.install(|| weights::load(path, ctx, available, grow))?;
         Self::new(loaded, NANO, ctx, max_depth, pool, grow, probe)
     }
@@ -176,6 +211,7 @@ impl NemoSession {
             plan,
             pool,
             shape: s,
+            mtp_enabled: max_depth > 0,
             ctx,
             grow,
             arena: Mutex::new(Arena {
@@ -206,7 +242,10 @@ impl NemoSession {
         Ok(Self {
             warm_worker: None,
             graph: Graph {
-                stats: Default::default(),
+                stats: crate::stats::Stats {
+                    detail: std::env::var("OXE_NEMO_STATS").as_deref() != Ok("0"),
+                    ..Default::default()
+                },
                 shared,
                 s,
                 kv,
@@ -219,6 +258,17 @@ impl NemoSession {
             last: vec![],
             bank: vec![Gdp::default(); 40],
             scratch: vec![Gdp::default(); 40],
+            logits: Default::default(),
+            draft_logits: Default::default(),
+            draft_conf: match std::env::var("OXE_NEMO_DRAFT_CONF") {
+                Ok(v) => v
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|v| (0.0..=1.0).contains(v))
+                    .ok_or("expected OXE_NEMO_DRAFT_CONF=0..1")?,
+                Err(std::env::VarError::NotPresent) => 0.40,
+                Err(_) => return Err("invalid OXE_NEMO_DRAFT_CONF".into()),
+            },
             draft_vocab: match std::env::var("OXE_NEMO_DRAFT_VOCAB").as_deref() {
                 Ok(v) => match v
                     .parse::<usize>()
@@ -249,21 +299,32 @@ impl NemoSession {
     }
     pub fn preload(&mut self, profile: &[u8]) -> Result<usize> {
         let mut arena = self.graph.shared.lock()?;
-        let data = profile
-            .strip_prefix(b"NEMOLF01")
-            .ok_or("unknown Nano profile")?;
         let n = self.graph.s.experts;
-        if !data.len().is_multiple_of(8) || data.len() > 41 * n * 8 {
+        let keys = 41 * n;
+        let (data, counts, stride) = if let Some(bytes) = profile.strip_prefix(b"NEMOLF02") {
+            let (table, ids) = bytes
+                .split_at_checked(keys * 4)
+                .ok_or("short Nano count table")?;
+            let counts: Vec<_> = table
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|v| u32::from_le_bytes(*v))
+                .collect();
+            (ids, Some(counts), 4)
+        } else if let Some(records) = profile.strip_prefix(b"NEMOLF01") {
+            (records, None, 8)
+        } else {
+            (profile, None, 4)
+        };
+        if !data.len().is_multiple_of(stride) || data.len() > keys * stride {
             return Err("bad Nano profile size".into());
         }
         let mut jobs = vec![];
-        let mut seen = vec![false; 41 * n];
+        let mut seen = vec![false; keys];
         let mut remaining = arena.cache.limits();
-        for record in data.as_chunks::<8>().0 {
-            let [key, count] = record.as_chunks::<4>().0 else {
-                unreachable!()
-            };
-            let k = u32::from_le_bytes(*key) as usize;
+        for record in data.chunks_exact(stride) {
+            let k = u32::from_le_bytes(record[..4].try_into().unwrap()) as usize;
             let expert = self
                 .graph
                 .shared
@@ -278,10 +339,20 @@ impl NemoSession {
             let budget = &mut remaining[arena.cache.partition(k)];
             if *budget > 0 {
                 *budget -= 1;
-                jobs.push((k, u32::from_le_bytes(*count), expert.clone()))
+                let count = if let Some(table) = &counts {
+                    table[k]
+                } else if stride == 8 {
+                    u32::from_le_bytes(record[4..].try_into().unwrap())
+                } else {
+                    1
+                };
+                jobs.push((k, count, expert.clone()))
             }
         }
         arena.cache.preload(&jobs)?;
+        if let Some(table) = counts {
+            arena.cache.restore_counts(&table);
+        }
         Ok(jobs.len())
     }
     pub fn hint(&self) -> Vec<u8> {
@@ -406,7 +477,31 @@ impl NemoSession {
         Ok(())
     }
     pub fn begin_request(&mut self) {
-        self.graph.stats = Default::default()
+        self.graph.stats = crate::stats::Stats {
+            detail: self.graph.stats.detail,
+            ..Default::default()
+        }
+    }
+    pub fn detailed_stats(&self) -> bool {
+        self.graph.stats.detail
+    }
+    pub fn record_sampling(&mut self, elapsed: std::time::Duration) {
+        self.graph.stats.sampling += elapsed;
+        self.graph.stats.outside += elapsed;
+    }
+    fn timed<T>(&mut self, run: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        if !self.graph.stats.detail {
+            return run(self);
+        }
+        let base = self.tokens.len();
+        let before = self.graph.stats.backbone;
+        let start = std::time::Instant::now();
+        let result = run(self)?;
+        self.graph.stats.outside += start
+            .elapsed()
+            .saturating_sub(self.graph.stats.backbone - before);
+        self.graph.stats.committed += (self.tokens.len() - base) as u64;
+        Ok(result)
     }
     pub fn stats(&self) -> String {
         format!(
@@ -419,9 +514,23 @@ impl NemoSession {
             self.graph.stats
         )
     }
-    fn head(&mut self, h: &Batch, rows: usize) -> Result<Batch> {
+    pub fn recycle_logits(&mut self, row: Row) {
+        if row.len() == self.graph.s.vocab && row.capacity() <= self.graph.s.vocab * 2 {
+            self.logits.recycle(row);
+        }
+    }
+    fn head(&mut self, h: &Batch, draft: bool) -> Result<Batch> {
         let start = std::time::Instant::now();
-        let y = self.graph.shared.plan.root.m["output"].prefix(h, rows);
+        let (rows, buffers) = if draft {
+            (self.draft_vocab, &mut self.draft_logits)
+        } else {
+            (self.graph.s.vocab, &mut self.logits)
+        };
+        let y = self.graph.shared.plan.root.m["output"].project(
+            &crate::q8::Shared::new(h),
+            rows,
+            buffers,
+        );
         self.graph.stats.head += start.elapsed();
         if y.iter().flatten().any(|v| !v.is_finite()) {
             return Err("nonfinite Nano logits".into());
@@ -448,21 +557,30 @@ impl NemoSession {
         Ok(())
     }
     fn catch_up(&mut self, cache: &mut Cache, tokens: &[u32], h: &[Row]) -> Result<()> {
-        let mut prev = Vec::with_capacity(tokens.len());
-        let first = self.last.is_empty();
-        if !first {
-            prev.push(self.last.clone())
-        }
-        prev.extend_from_slice(&h[..tokens.len() - 1]);
-        if !prev.is_empty() {
-            self.graph
-                .mtp(cache, &tokens[usize::from(first)..], &prev, false)?;
+        if self.graph.shared.mtp_enabled {
+            let start = self.detailed_stats().then(std::time::Instant::now);
+            let mut prev = Vec::with_capacity(tokens.len());
+            let first = self.last.is_empty();
+            if !first {
+                prev.push(self.last.clone())
+            }
+            prev.extend_from_slice(&h[..tokens.len() - 1]);
+            if !prev.is_empty() {
+                self.graph
+                    .mtp(cache, &tokens[usize::from(first)..], &prev, false)?;
+            }
+            if let Some(start) = start {
+                self.graph.stats.teacher += start.elapsed();
+            }
         }
         self.last.clone_from(&h[tokens.len() - 1]);
         self.tokens.extend_from_slice(tokens);
         Ok(())
     }
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<Row> {
+        self.timed(|this| this.prefill_checked(tokens))
+    }
+    fn prefill_checked(&mut self, tokens: &[u32]) -> Result<Row> {
         self.check(tokens)?;
         let shared = self.graph.shared.clone();
         let mut arena = shared.lock()?;
@@ -490,14 +608,22 @@ impl NemoSession {
                 return Err(e);
             }
         }
-        self.head(&vec![self.last.clone()], self.graph.s.vocab)
+        self.head(&vec![self.last.clone()], false)
             .map(|mut rows| rows.pop().unwrap())
     }
     pub fn burst(&mut self, token: u32, copy: &[u32], limit: usize) -> Result<(Vec<u32>, Batch)> {
+        self.timed(|this| this.burst_checked(token, copy, limit))
+    }
+    fn burst_checked(
+        &mut self,
+        token: u32,
+        copy: &[u32],
+        limit: usize,
+    ) -> Result<(Vec<u32>, Batch)> {
         self.check(&[token])?;
         let room = (self.ctx - self.tokens.len() - 1).min(7).min(limit);
         let draft = if copy.is_empty() {
-            if self.last.is_empty() {
+            if !self.graph.shared.mtp_enabled || self.last.is_empty() {
                 0
             } else {
                 self.depth
@@ -524,18 +650,24 @@ impl NemoSession {
         let mut t = vec![token];
         if !copy.is_empty() {
             t.extend_from_slice(&copy[..copy.len().min(room)])
-        } else if !self.last.is_empty() {
+        } else if self.graph.shared.mtp_enabled && room > 0 && !self.last.is_empty() {
             let mut h = vec![self.last.clone()];
             let result = (|| -> Result<()> {
+                let mut chain = 1.;
                 for _ in 0..room.min(self.depth) {
+                    let start = self.detailed_stats().then(std::time::Instant::now);
                     h = self.graph.mtp(cache, &t[t.len() - 1..], &h, true)?;
-                    let row = self.head(&h, self.draft_vocab)?.pop().unwrap();
+                    if let Some(start) = start {
+                        self.graph.stats.draft += start.elapsed();
+                    }
+                    let row = self.head(&h, true)?.pop().unwrap();
                     let best = winner(&row);
                     let mass = row
                         .iter()
                         .map(|x| (*x - row[best as usize]).exp())
                         .sum::<f32>();
-                    if mass > 5. {
+                    self.draft_logits.recycle(row);
+                    if !confident(&mut chain, mass, self.draft_conf) {
                         break;
                     }
                     t.push(best);
@@ -553,7 +685,7 @@ impl NemoSession {
         let verified = self
             .graph
             .trunk(cache, &t, &mut self.scratch, &mut journal, Some(&self.bank))
-            .and_then(|h| Ok((self.head(&h, self.graph.s.vocab)?, h)));
+            .and_then(|h| Ok((self.head(&h, false)?, h)));
         let (mut rows, h) = match verified {
             Ok(v) => v,
             Err(e) => {
@@ -561,14 +693,32 @@ impl NemoSession {
                 return Err(e);
             }
         };
+        let mut rejected = None;
         let keep = 1 + t[1..]
             .iter()
             .zip(&rows)
-            .take_while(|(id, row)| **id == winner(row))
+            .take_while(|(id, row)| {
+                let target = winner(row);
+                if **id != target {
+                    rejected = Some(target);
+                    false
+                } else {
+                    true
+                }
+            })
             .count();
         self.counts.0 += (t.len() - 1) as u64;
         self.counts.1 += (keep - 1) as u64;
         if copy.is_empty() {
+            let stats = &mut self.graph.stats;
+            if stats.detail {
+                for i in 1..t.len() {
+                    stats.proposals[i - 1] += 1;
+                    stats.accepts[i - 1] += u64::from(i < keep);
+                }
+                stats.first_reject_outside_draft_vocab +=
+                    u64::from(rejected.is_some_and(|v| v as usize >= self.draft_vocab));
+            }
             self.graph.stats.drafted += (t.len() - 1) as u64;
             self.graph.stats.accepted += (keep - 1) as u64;
             self.depth = if keep < t.len() {
@@ -603,7 +753,9 @@ impl NemoSession {
             hidden: h,
             previous,
         });
-        rows.truncate(keep);
+        for row in rows.drain(keep..) {
+            self.logits.recycle(row);
+        }
         Ok((t[1..keep].to_vec(), rows))
     }
     pub fn rewind(&mut self, keep: usize) -> Result<()> {
@@ -614,6 +766,11 @@ impl NemoSession {
         if keep > self.tokens.len() - w.base {
             return Err("invalid burst length".into());
         }
+        self.graph.stats.committed = self
+            .graph
+            .stats
+            .committed
+            .saturating_sub((self.tokens.len() - w.base - keep) as u64);
         self.truncate(w.base + keep);
         if keep == 0 {
             std::mem::swap(&mut self.bank, &mut self.scratch);

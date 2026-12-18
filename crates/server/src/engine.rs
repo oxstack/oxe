@@ -202,6 +202,10 @@ pub trait Engine: Send + 'static {
     fn n_ctx(&self) -> usize;
     /// Emit backend-specific request timing, when available.
     fn report_stats(&self) {}
+    fn time_sampling(&self) -> bool {
+        false
+    }
+    fn record_sampling(&mut self, _elapsed: std::time::Duration) {}
     /// Check remaining memory commitments before mutating the primary slot.
     fn admit_request(&mut self, _prompt: usize, _predict: i64) -> Result<()> {
         Ok(())
@@ -320,6 +324,12 @@ pub trait Engine: Send + 'static {
     fn decode(&mut self, token: u32) -> Result<&[f32]> {
         self.prefill(&[token])
     }
+    /// Engines with owned output buffers can replace the caller's last row
+    /// directly. False leaves the token unconsumed for standard decode.
+    fn decode_reusing(&mut self, _token: u32, _row: &mut Vec<f32>) -> Result<bool> {
+        Ok(false)
+    }
+    fn recycle_logits(&mut self, _row: Vec<f32>) {}
     /// Save the state at the current position.
     fn snapshot(&mut self) -> Result<Self::Snapshot>;
     /// Go back to a saved position; `n_past` becomes the snapshot's position.

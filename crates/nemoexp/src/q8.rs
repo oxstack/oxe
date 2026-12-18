@@ -141,7 +141,11 @@ impl<'a> Shared<'a> {
             blocks: Default::default(),
         }
     }
+    #[cfg(test)]
     pub fn apply(&self, w: &Packed, rows: usize) -> Batch {
+        self.project(w, rows, &mut Default::default())
+    }
+    pub fn project(&self, w: &Packed, rows: usize, buffers: &mut crate::weights::Buffers) -> Batch {
         if self.rows.is_empty() {
             return vec![];
         }
@@ -158,7 +162,7 @@ impl<'a> Shared<'a> {
                 macro_rules! run {
                     ($b:literal) => {
                         QuantizedBatch::<$b>(std::array::from_fn(|i| &x[i * k..][..k]))
-                            .multiply(w, rows)
+                            .multiply(w, rows, buffers)
                     };
                 }
                 match x.len() / k {
@@ -208,10 +212,11 @@ impl<const B: usize> QuantizedBatch<'_, B> {
         }
         sum
     }
-    fn multiply(&self, w: &Packed, rows: usize) -> Batch {
+    fn multiply(&self, w: &Packed, rows: usize, buffers: &mut crate::weights::Buffers) -> Batch {
         #[cfg(target_arch = "aarch64")]
         let neon = use_dotprod();
-        let mut out = vec![[0.; B]; rows];
+        let mut flat = buffers.output(B, rows);
+        let out = flat.as_chunks_mut::<B>().0;
         out.par_chunks_mut(4)
             .with_min_len(4)
             .enumerate()
@@ -226,10 +231,7 @@ impl<const B: usize> QuantizedBatch<'_, B> {
                     *row = self.scalar(w, 4 * i + j)
                 }
             });
-        if B == 1 {
-            return vec![out.into_flattened()];
-        }
-        (0..B).map(|i| out.iter().map(|a| a[i]).collect()).collect()
+        buffers.finish(flat, B)
     }
     #[cfg(target_arch = "aarch64")]
     #[target_feature(enable = "dotprod")]
