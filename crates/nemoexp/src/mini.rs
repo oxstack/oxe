@@ -631,6 +631,30 @@ fn profile_roundtrip() {
 }
 
 #[test]
+fn snapshots_require_matching_dense_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    let modes = [Bf16, Q8, Q4Had, Q4HadAgg];
+    let snapshots = modes.map(|mode| {
+        let mut engine = model(dir.path(), 80, mode);
+        engine.prefill(&[1, 2]).unwrap();
+        engine.snapshot()
+    });
+    for (i, mode) in modes.into_iter().enumerate() {
+        let mut engine = model(dir.path(), 80, mode);
+        engine.prefill(&[1, 2, 3]).unwrap();
+        for (j, snapshot) in snapshots.iter().enumerate() {
+            if i != j {
+                assert!(engine.restore(snapshot).is_err());
+                assert_eq!(engine.tokens(), &[1, 2, 3]);
+            }
+        }
+        engine.restore(&snapshots[i]).unwrap();
+        assert_eq!(engine.tokens(), &[1, 2]);
+    }
+}
+
+#[test]
 fn shared_sessions_isolate_sequences() {
     let dir = tempfile::tempdir().unwrap();
     write_st(dir.path(), fixtures().0);
@@ -944,9 +968,9 @@ fn sidecar_matches_safetensors_and_recovers_corruption() {
     let mut broken = original.clone();
     broken[100] ^= 1;
     assert!(!old.valid(k, &broken));
-    plan.fingerprint[0] ^= 1;
+    plan.checkpoint_fingerprint[0] ^= 1;
     assert!(PackCache::open(&path, &plan, S).is_err());
-    plan.fingerprint[0] ^= 1;
+    plan.checkpoint_fingerprint[0] ^= 1;
     for offset in [0, 8, 12, 16, 24] {
         let byte = fs::read(&path).unwrap()[offset];
         file.write_all_at(&[byte ^ 1], offset as u64).unwrap();

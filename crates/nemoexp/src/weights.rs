@@ -525,6 +525,8 @@ pub(crate) struct Weights {
     pub experts: Vec<Expert>,
 }
 pub(crate) struct Plan {
+    // Routed expert packs are independent of dense quantization, unlike snapshots.
+    pub checkpoint_fingerprint: [u8; 32],
     pub fingerprint: [u8; 32],
     pub blocks: Vec<(Block, Weights)>,
     pub root: Weights,
@@ -549,8 +551,13 @@ impl Files {
         load: bool,
         dense: DenseQuantMode,
     ) -> Result<Plan> {
+        let mut hash = blake3::Hasher::new();
+        hash.update(b"Nano plan v1");
+        hash.update(&self.fingerprint);
+        hash.update(dense.name().as_bytes());
         let mut plan = Plan {
-            fingerprint: self.fingerprint,
+            checkpoint_fingerprint: self.fingerprint,
+            fingerprint: *hash.finalize().as_bytes(),
             blocks: vec![],
             root: Weights::default(),
             bytes: 0,

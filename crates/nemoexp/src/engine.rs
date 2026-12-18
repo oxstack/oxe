@@ -82,6 +82,7 @@ impl Arena {
 pub type Engine = NemoSession;
 
 pub struct Snapshot {
+    fingerprint: [u8; 32],
     gdp: Vec<Gdp>,
     tokens: Vec<u32>,
     last: Row,
@@ -461,12 +462,16 @@ impl NemoSession {
     }
     pub fn snapshot(&self) -> Snapshot {
         Snapshot {
+            fingerprint: self.graph.shared.plan.fingerprint,
             gdp: self.bank.clone(),
             tokens: self.tokens.clone(),
             last: self.last.clone(),
         }
     }
     pub fn restore(&mut self, s: &Snapshot) -> Result<()> {
+        if s.fingerprint != self.graph.shared.plan.fingerprint {
+            return Err("Nano snapshot model or dense quantization mismatch".into());
+        }
         if !self.tokens.starts_with(&s.tokens) {
             return Err("Nano snapshot no longer matches KV prefix".into());
         }
