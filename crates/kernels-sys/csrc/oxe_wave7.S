@@ -16,8 +16,10 @@
 .if \m >= 2
     \op 1,9,1,9,17
 .endif
-.if \m >= 4
+.if \m >= 3
     \op 2,10,2,10,18
+.endif
+.if \m >= 4
     \op 3,11,3,11,19
 .endif
 .if \m == 8
@@ -330,11 +332,13 @@ finish \name
 .endm
 w7_kernel oxe_w7_q4_m2_dot,4,2,0
 w7_kernel oxe_w7_q4_m2_mm,4,2,1
+w7_kernel oxe_w7_q4_m3_dot,4,3,0
 w7_kernel oxe_w7_q4_m4_dot,4,4,0
 w7_kernel oxe_w7_q4_m4_mm,4,4,1
 w7_kernel oxe_w7_q4_m8_dot,4,8,0
 w7_kernel oxe_w7_q6_m2_dot,6,2,0
 w7_kernel oxe_w7_q6_m2_mm,6,2,1
+w7_kernel oxe_w7_q6_m3_dot,6,3,0
 w7_kernel oxe_w7_q6_m4_dot,6,4,0
 w7_kernel oxe_w7_q6_m4_mm,6,4,1
 w7_kernel oxe_w7_q6_m8_dot,6,8,0

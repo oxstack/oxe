@@ -15,11 +15,13 @@ macro_rules! kernels {
 kernels!(
     oxe_w7_q4_m2_dot,
     oxe_w7_q4_m2_mm,
+    oxe_w7_q4_m3_dot,
     oxe_w7_q4_m4_dot,
     oxe_w7_q4_m4_mm,
     oxe_w7_q4_m8_dot,
     oxe_w7_q6_m2_dot,
     oxe_w7_q6_m2_mm,
+    oxe_w7_q6_m3_dot,
     oxe_w7_q6_m4_dot,
     oxe_w7_q6_m4_mm,
     oxe_w7_q6_m8_dot,
@@ -135,13 +137,13 @@ pub(super) fn run(c: &Chunk<'_>, acts: &[&[u8]], outs: &mut [&mut [f32]], mm: bo
         return false;
     }
     let q4 = matches!(c.kind, Kind::Q4);
-    let width = m.next_multiple_of(2);
     let mut ap = [std::ptr::null(); 16];
     let mut yp = [std::ptr::null_mut(); 16];
     for i in 0..m {
         ap[i] = acts[i].as_ptr();
         yp[i] = outs[i].as_mut_ptr();
     }
+    let width = if m == 3 { 3 } else { m.next_multiple_of(2) };
     // Pad odd widths by duplicating the final lane. Both stores issue
     // identical bits to the same address in this single-threaded leaf.
     if width != m {
@@ -153,6 +155,18 @@ pub(super) fn run(c: &Chunk<'_>, acts: &[&[u8]], outs: &mut [&mut [f32]], mm: bo
         // kernel consumes exactly width pointers and r/4 whole panels.
         unsafe { kernel(data.as_ptr(), ap.as_ptr(), yp.as_ptr(), n, r / 4, packed) }
     };
+    // Three SDOT lanes need neither a duplicate store nor paired scratch.
+    if width == 3 {
+        call(
+            if q4 {
+                oxe_w7_q4_m3_dot
+            } else {
+                oxe_w7_q6_m3_dot
+            },
+            std::ptr::null(),
+        );
+        return true;
+    }
     let dot = if q4 { Q4 } else { Q6 }[width / 2 - 1];
     let mixed = q4 && width >= 6;
     // Bound worker scratch to 32 KiB, including for atypically large K.

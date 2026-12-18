@@ -67,7 +67,14 @@ kernel void verify_rows(device const uint *w, device const ushort *s, device con
                         device const float *bias, uint2 t [[threadgroup_position_in_grid]],
                         uint lane [[thread_index_in_simdgroup]],
                         uint sg [[simdgroup_index_in_threadgroup]]) {
-    dot_rows<4>(w, s, b, x, y, p, bias, t, lane, sg);
+    uint full = p.m / 8;
+    if (t.y < full) {
+        dot_rows<8>(w, s, b, x, y, p, bias, t, lane, sg);
+    } else {
+        // Each preceding full group spans two four-row tiles.
+        t.y += full;
+        dot_rows<4>(w, s, b, x, y, p, bias, t, lane, sg);
+    }
 }
 
 // 32x32 output tile, four SIMD groups. Scratch rows are padded to 32.

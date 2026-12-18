@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <initializer_list>
+#include <iterator>
 #include <map>
 #include <string>
 
@@ -117,24 +118,82 @@ static unsigned denseLowFormat(ggml_tensor *t) {
            t->type==GGML_TYPE_Q4_0 ? 40 : 0;
 }
 
-static const char *injectKernel(ggml_tensor *t) {
+// One spelling defines both the slot and its Metal host name.
+#define STEP_KERNELS(X) \
+    X(expert_choose) X(expert_post) X(expert_scores) X(hc_init) X(hc_inject) X(hc_inject3)\
+    X(hc_inject4) X(hc_inject40) X(hc_inject_bf16) X(hc_mix) X(hc_norm) X(hc_silu)\
+    X(head_bound5) X(head_bound6) X(head_bound8) X(head_cut) X(head_norm5) X(head_norm6)\
+    X(head_norm8) X(head_refine5) X(head_refine6) X(head_refine8) X(ple_mix) X(qsa)\
+    X(qsa_gate) X(qsa_pool_store) X(qsa_rope) X(recurrent3) X(recurrent4) X(recurrent40)\
+    X(recurrent_bf16) X(recurrent_conv) X(recurrent_f32) X(recurrent_gates) X(recurrent_norm)\
+    X(shared_act) X(shared_scale) X(step_advance) X(step_argmax) X(step_down2) X(step_down3)\
+    X(step_down4) X(step_down42) X(step_down_one) X(step_down_small) X(step_embedding)\
+    X(step_expert2) X(step_expert23) X(step_expert3) X(step_expert4) X(step_expert42)\
+    X(step_expert5) X(step_gate5) X(step_gdn) X(step_hc_1) X(step_hc_2) X(step_hc_3)\
+    X(step_hc_4) X(step_hc_6) X(step_history) X(step_indices) X(step_max_stripe) X(step_mm17_1)\
+    X(step_mm17_13) X(step_mm17_2) X(step_mm17_3) X(step_mm17_4) X(step_mm17_8) X(step_mm3_1)\
+    X(step_mm3_16) X(step_mm3_2) X(step_mm3_25) X(step_mm3_3) X(step_mm3_4) X(step_mm3_8)\
+    X(step_mm40_1) X(step_mm40_16) X(step_mm40_2) X(step_mm40_25) X(step_mm40_3) X(step_mm40_4)\
+    X(step_mm40_8) X(step_mm4_1) X(step_mm4_16) X(step_mm4_2) X(step_mm4_25) X(step_mm4_3)\
+    X(step_mm4_4) X(step_mm4_8) X(step_mm5_1) X(step_mm5_2) X(step_mm5_3) X(step_mm5_4)\
+    X(step_mm6_1) X(step_mm6_2) X(step_mm6_3) X(step_mm6_4) X(step_mm6_6) X(step_mm8_1)\
+    X(step_mm8_2) X(step_mm8_3) X(step_mm8_4) X(step_ple) X(step_ple_bf16) X(step_pool)\
+    X(step_post_norm) X(step_q6_wide) X(step_q8_wide) X(step_qkv) X(step_raise_1)\
+    X(step_raise_2) X(step_raise_3) X(step_raise_4) X(step_raise_6) X(step_reset) X(step_route)\
+    X(step_shared_1) X(step_shared_2) X(step_shared_3) X(step_shared_4) X(step_shared_6)\
+    X(step_small_1) X(step_small_2) X(step_small_3) X(step_small_4) X(step_tail) X(step_tiles)\
+    X(step_tree_pool)
+#define STEP_SLOT(name) name,
+enum class StepOp { STEP_KERNELS(STEP_SLOT) Count };
+#undef STEP_SLOT
+#define STEP_NAME(name) #name,
+static constexpr const char *stepNames[]={STEP_KERNELS(STEP_NAME)};
+#undef STEP_NAME
+#undef STEP_KERNELS
+static_assert(std::size(stepNames)==size_t(StepOp::Count));
+static constexpr const char *stepName(StepOp op) { return stepNames[size_t(op)]; }
+
+struct StepPipelines {
+    id<MTLComputePipelineState> slots[std::size(stepNames)]={};
+    bool ready=false;
+    explicit StepPipelines(id<MTLLibrary> lib) {
+        for(size_t i=0;i<std::size(stepNames);++i) {
+            NSString *name=[NSString stringWithUTF8String:stepNames[i]];
+            auto fn=[lib newFunctionWithName:name];
+            if(!fn || ![fn.name isEqualToString:name]) {
+                fprintf(stderr,"Qwen4 Metal step missing or mismatched kernel %s\n",stepNames[i]);
+                return;
+            }
+            auto pipe=[lib.device newComputePipelineStateWithFunction:fn error:nil];
+            if(pipe.threadExecutionWidth!=32 || pipe.maxTotalThreadsPerThreadgroup<256) {
+                fprintf(stderr,"Qwen4 Metal step unavailable pipeline %s\n",stepNames[i]);
+                return;
+            }
+            slots[i]=pipe;
+        }
+        ready=true;
+    }
+    id<MTLComputePipelineState> operator[](StepOp op) const { return slots[size_t(op)]; }
+};
+static const StepPipelines &stepPipelines();
+
+static StepOp injectKernel(ggml_tensor *t) {
     switch(denseLowFormat(t)) {
-        case 3: return "hc_inject3";
-        case 4: return "hc_inject4";
-        case 40: return "hc_inject40";
-        default: return t->type==GGML_TYPE_BF16 ? "hc_inject_bf16" : "hc_inject";
+        case 3: return StepOp::hc_inject3;
+        case 4: return StepOp::hc_inject4;
+        case 40: return StepOp::hc_inject40;
+        default: return t->type==GGML_TYPE_BF16 ? StepOp::hc_inject_bf16 : StepOp::hc_inject;
     }
 }
-static Chain &step_chain();
 
-static const char *recurrentGates(const RecurrentLayer &a) {
+static StepOp recurrentGates(const RecurrentLayer &a) {
     switch(denseLowFormat(a.beta)) {
-        case 3: return "recurrent3";
-        case 4: return "recurrent4";
-        case 40: return "recurrent40";
+        case 3: return StepOp::recurrent3;
+        case 4: return StepOp::recurrent4;
+        case 40: return StepOp::recurrent40;
     }
-    return a.beta->type==GGML_TYPE_F32 ? "recurrent_f32" :
-           a.beta->type==GGML_TYPE_BF16 ? "recurrent_bf16" : "recurrent_gates";
+    return a.beta->type==GGML_TYPE_F32 ? StepOp::recurrent_f32 :
+           a.beta->type==GGML_TYPE_BF16 ? StepOp::recurrent_bf16 : StepOp::recurrent_gates;
 }
 
 // Pool-owned views are valid only while the synchronous caller has paused
@@ -229,16 +288,8 @@ extern "C" bool fg_metal_chain(RecurrentLayer *layers,unsigned count,unsigned ro
         auto cmd=[chain.queue commandBuffer];
         auto enc=[cmd computeCommandEncoder];
         if(!enc) return false;
-        auto start=[&](const char *name,std::initializer_list<Arg> args) {
-            if (!ok) return;
-            // Short suffix projections use the same compiled kernels as
-            // decode. Only the pipeline lookup needs the step pool lock.
-            id<MTLComputePipelineState> pipe;
-            if(!strncmp(name,"step_",5)) {
-                auto &step=step_chain();
-                std::lock_guard stepGuard(step.lock);
-                pipe=step.pipeline(name);
-            } else pipe=chain.pipeline(name);
+        auto bind=[&](id<MTLComputePipelineState> pipe,std::initializer_list<Arg> args) {
+            if(!ok) return;
             if(pipe.threadExecutionWidth!=32 || pipe.maxTotalThreadsPerThreadgroup<256) {ok=false;return;}
             [enc setComputePipelineState:pipe];
             unsigned i=0;
@@ -246,6 +297,9 @@ extern "C" bool fg_metal_chain(RecurrentLayer *layers,unsigned count,unsigned ro
                 if(!arg.b) {ok=false;return;}
                 [enc setBuffer:arg.b offset:arg.offset atIndex:i++];
             }
+        };
+        auto start=[&](const char *name,std::initializer_list<Arg> args) {
+            if(ok) bind(chain.pipeline(name),args);
         };
         auto send=[&](unsigned width,unsigned height=1,unsigned threads=32) {
             if(ok) [enc dispatchThreadgroups:MTLSizeMake(width,height,1) threadsPerThreadgroup:MTLSizeMake(threads,1,1)];
@@ -313,7 +367,7 @@ extern "C" bool fg_metal_chain(RecurrentLayer *layers,unsigned count,unsigned ro
             };
             auto mix=[&](unsigned i) {
                 start("hc_norm",{res,weight(a.norm[i]),norm}); send(rows*4);
-                start(injectKernel(a.inject[i]),{weight(a.inject[i]),norm,inj}); send(4,rows);
+                start(stepName(injectKernel(a.inject[i])),{weight(a.inject[i]),norm,inj}); send(4,rows);
                 dense(a.down[i],norm,low);
                 start("hc_silu",{low}); flat(rows*256);
                 dense(a.up[i],low,wide);
@@ -409,7 +463,7 @@ extern "C" bool fg_metal_chain(RecurrentLayer *layers,unsigned count,unsigned ro
                 start("recurrent_conv",{wide,weight(a.conv),history[l],q,k,v});
                 [enc setBytes:&fresh length:4 atIndex:6]; send(64,rows);
                 start("recurrent_history",{Arg(wide,size_t(rows-3)*8192*4),history[l]}); flat(24576);
-                start(recurrentGates(a),{weight(a.beta),weight(a.alpha),mixed,weight(a.dt),weight(a.a),gate});
+                start(stepName(recurrentGates(a)),{weight(a.beta),weight(a.alpha),mixed,weight(a.dt),weight(a.a),gate});
                 send(32,rows);
                 start("gdn_gram",{q,k,gate,wy});
                 [enc setBytes:&rows length:4 atIndex:4]; send((rows+7)/8,32);
@@ -451,18 +505,20 @@ extern "C" bool fg_metal_chain(RecurrentLayer *layers,unsigned count,unsigned ro
                 if(window) {
                     // At most 256 + floor(127*8/25) StepTiles (27
                     // words each) fit in the ordinary RoutedTile buffer.
-                    start("step_tiles",{picks,counts,tiles});
+                    const auto &pipes=stepPipelines();
+                    if(!pipes.ready) { ok=false; break; }
+                    bind(pipes[StepOp::step_tiles],{picks,counts,tiles});
                     [enc setBytes:e.offsets length:sizeof(e.offsets) atIndex:3];
                     [enc setBytes:&routes length:4 atIndex:4];
                     [enc setBuffer:grid offset:0 atIndex:5]; send(1,1,256);
-                    auto project=[&](const char *name,Arg input,Buffer output,unsigned offset) {
-                        start(name,{arena,input,output,tiles});
+                    auto project=[&](StepOp op,Arg input,Buffer output,unsigned offset) {
+                        bind(pipes[op],{arena,input,output,tiles});
                         [enc setBytes:&e.gate length:4 atIndex:4];
                         if(ok) [enc dispatchThreadgroupsWithIndirectBuffer:grid indirectBufferOffset:offset
                             threadsPerThreadgroup:MTLSizeMake(128,1,1)];
                     };
-                    project(e.gate_format==4 ? "step_expert4" : "step_expert23",x,act,0);
-                    project("step_expert5",act,proj,12);
+                    project(e.gate_format==4 ? StepOp::step_expert4 : StepOp::step_expert23,x,act,0);
+                    project(StepOp::step_expert5,act,proj,12);
                 } else {
                     start("expert_tiles",{counts,starts,tiles});
                     [enc setBytes:e.offsets length:sizeof(e.offsets) atIndex:3]; flat(256);
