@@ -9,6 +9,7 @@
 
 pub mod gguf_meta;
 mod hf;
+mod tekken;
 pub mod unicode;
 #[allow(clippy::all)]
 mod unicode_data;
@@ -37,6 +38,7 @@ pub mod attr {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PreType {
+    TekkenNum3,
     Qwen2,
     Qwen35,
     Qwen4,
@@ -148,6 +150,9 @@ impl Tokenizer {
         if path.as_ref().is_dir() {
             return Self::from_hf(path.as_ref());
         }
+        if path.as_ref().ends_with("tekken.json") {
+            return Self::from_tekken(path);
+        }
         let md = gguf_meta::read_metadata(path).map_err(|x| e(x.to_string()))?;
         Self::from_metadata(&md)
     }
@@ -166,13 +171,14 @@ impl Tokenizer {
                 .unwrap_or("")
             {
                 "qwen2" | "deepseek-r1-qwen" | "kormo" | "f2llmv2" => PreType::Qwen2,
+                "tekken-num3" => PreType::TekkenNum3,
                 "qwen35" => PreType::Qwen35,
                 "qwen4" => PreType::Qwen4,
                 "llama-bpe" | "llama3" => PreType::Llama3,
                 "minicpm5" => PreType::MiniCpm5,
                 p => {
                     return Err(e(format!(
-                        "unsupported pre-tokenizer '{p}' (expected llama-bpe/llama3/qwen2/qwen35/qwen4/minicpm5)"
+                        "unsupported pre-tokenizer '{p}' (expected llama-bpe/llama3/qwen2/qwen35/qwen4/minicpm5/tekken-num3)"
                     )))
                 }
             }
@@ -186,7 +192,9 @@ impl Tokenizer {
             .and_then(Meta::as_array)
             .ok_or_else(|| e("missing tokens"))?;
         let mut fp = 0xcbf29ce484222325u64;
-        if pre == PreType::Qwen4 {
+        if pre == PreType::TekkenNum3 {
+            fnv(&mut fp, b"tekken-num3");
+        } else if pre == PreType::Qwen4 {
             fnv(&mut fp, b"qwen4-ignore-merges");
         } else if pre == PreType::Llama3 {
             fnv(&mut fp, b"llama3-ignore-merges");
@@ -251,7 +259,12 @@ impl Tokenizer {
                 .and_then(|v| v.as_bool().or_else(|| v.as_i64().map(|x| x != 0)))
                 .unwrap_or(true)
         } else {
-            if let Some(merges) = md.get("tokenizer.ggml.merges").and_then(Meta::as_array) {
+            if pre == PreType::TekkenNum3 {
+                // Tekken ranks the concatenated byte string directly by token ID.
+                for a in &attrs {
+                    fnv(&mut fp, &a.to_le_bytes());
+                }
+            } else if let Some(merges) = md.get("tokenizer.ggml.merges").and_then(Meta::as_array) {
                 ranks.reserve(merges.len());
                 for (i, m) in merges.iter().enumerate() {
                     let w = m.as_str().unwrap_or("");
@@ -292,7 +305,7 @@ impl Tokenizer {
         let add_bos = md
             .get("tokenizer.ggml.add_bos_token")
             .and_then(|v| v.as_bool().or_else(|| v.as_i64().map(|x| x != 0)))
-            .unwrap_or(pre == PreType::Llama3);
+            .unwrap_or(matches!(pre, PreType::Llama3 | PreType::TekkenNum3));
         let add_eos = md
             .get("tokenizer.ggml.add_eos_token")
             .and_then(|v| v.as_bool().or_else(|| v.as_i64().map(|x| x != 0)))
@@ -654,6 +667,9 @@ impl Tokenizer {
 
     #[inline]
     fn rank_syms(&self, word: &str, a: BpeSym, b: BpeSym) -> Option<u32> {
+        if self.pre == PreType::TekkenNum3 {
+            return self.tekken_rank(&word[a.start..b.start + b.n]);
+        }
         if a.id != u32::MAX && b.id != u32::MAX {
             self.ranks.get(&(a.id, b.id)).copied()
         } else if !self.ranks_str.is_empty() {
@@ -793,7 +809,9 @@ impl Tokenizer {
     ) {
         scratch.cpts.clear();
         scratch.cpts.extend(text.chars().map(|c| c as u32));
-        let lens = if matches!(self.pre, PreType::MiniCpm5 | PreType::Llama3) {
+        let lens = if self.pre == PreType::TekkenNum3 {
+            tekken::split(text)
+        } else if matches!(self.pre, PreType::MiniCpm5 | PreType::Llama3) {
             unicode::split_minicpm5(&scratch.cpts)
         } else {
             unicode::split_qwen(&scratch.cpts, self.pre != PreType::Qwen2)
@@ -841,13 +859,18 @@ impl Tokenizer {
             }
             // Qwen4 and MiniCPM5 set ignore_merges = true: prefer a complete pre-token
             // already in the vocabulary over running BPE merges.
-            let whole = matches!(
-                self.pre,
-                PreType::Qwen4 | PreType::MiniCpm5 | PreType::Llama3
-            )
-            .then(|| self.token_to_id.get(&scratch.word))
-            .flatten();
-            if let Some(&id) = whole {
+            let whole = if self.pre == PreType::TekkenNum3 {
+                self.tekken_rank(&scratch.word)
+            } else {
+                matches!(
+                    self.pre,
+                    PreType::Qwen4 | PreType::MiniCpm5 | PreType::Llama3
+                )
+                .then(|| self.token_to_id.get(&scratch.word))
+                .flatten()
+                .copied()
+            };
+            if let Some(id) = whole {
                 out.push(id);
             } else {
                 self.bpe_word(scratch, out);
