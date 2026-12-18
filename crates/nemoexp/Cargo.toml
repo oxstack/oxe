@@ -6,6 +6,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+oxe-mesh = { path = "../oxe-mesh" }
 gguf = { path = "../gguf" }
 serde_json.workspace = true
 half = "2.7"
@@ -16,6 +17,7 @@ libc.workspace = true
 blake3 = "1.8"
 
 [dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 model = { path = "../model" }
 tempfile = "3"
 
