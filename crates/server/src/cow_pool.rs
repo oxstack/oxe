@@ -63,20 +63,27 @@ pub(crate) fn headroom() -> Option<usize> {
 }
 
 pub(crate) fn resident(eng: &Engine<'_>, n: usize) -> usize {
-    let mem = eng.ctx_mem();
-    let d = &eng.plan.desc;
+    resident_bytes(eng.ctx_mem(), &eng.plan.desc, eng.n_att(), eng.kv_type(), n)
+}
+
+pub(crate) fn resident_bytes(
+    mem: model::engine::CtxMem,
+    d: &model::desc::ModelDesc,
+    n_att: usize,
+    kv: model::engine::KvType,
+    n: usize,
+) -> usize {
     // SAFETY: sysconf has no pointer arguments or caller preconditions.
     let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })
         .unwrap_or(65536)
         .max(4096);
-    let rows =
-        eng.n_att()
-            .saturating_mul(d.n_head_kv)
-            .saturating_mul(if eng.kv_type().packed_v() {
-                2
-            } else {
-                d.head_dim.saturating_add(1)
-            });
+    let rows = n_att
+        .saturating_mul(d.n_head_kv)
+        .saturating_mul(if kv.packed_v() {
+            2
+        } else {
+            d.head_dim.saturating_add(1)
+        });
     // Both ends of each strided row can be partial pages. Recurrent
     // state is two contiguous ranges. Include alignment between arenas.
     mem.kv_per_pos

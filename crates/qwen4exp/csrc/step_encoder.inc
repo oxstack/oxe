@@ -7,6 +7,11 @@ static Chain &step_chain() {
     return chain;
 }
 
+static const StepPipelines &stepPipelines() {
+    static const StepPipelines pipes(step_chain().lib);
+    return pipes;
+}
+
 // Called once under the prewarm lock before publishing resident_ready.
 // Request residency without blocking an arriving request on a GPU fence.
 extern "C" void *fg_metal_prewarm_experts(void *const *bases,const size_t *slots,void **views) {
@@ -56,9 +61,7 @@ bool fg_metal_step_supported() {
         std::lock_guard guard(chain.lock);
         if(!chain.dev.hasUnifiedMemory || chain.dev.recommendedMaxWorkingSetSize<(28ull<<30) ||
            !chain.queue || !chain.lib) return false;
-        for(NSString *name in chain.lib.functionNames)
-            if(!chain.pipeline(name.UTF8String)) return false;
-        return true;
+        return stepPipelines().ready;
     }
 }
 MetalPle *fg_prepare_metal_ple(ggml_tensor *t,uint64_t available) {
@@ -342,6 +345,8 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
         unsigned rows=in.rows,base=in.pos;
         if(!chain.lib || !rows || rows>MaxRows || !dev.hasUnifiedMemory ||
            dev.recommendedMaxWorkingSetSize<(28ull<<30)) return false;
+        const auto &pipes=stepPipelines();
+        if(!pipes.ready) return false;
         if(!ctx) ctx=new(std::nothrow) MetalStep;
         if(!ctx) return false;
         auto &s=*ctx;
@@ -410,21 +415,18 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             if(!enc) ok=false;
         };
         if(!enc) return false;
-        auto start=[&](const char *name,std::initializer_list<Arg> args,bool independent=false) {
+        auto start=[&](StepOp op,std::initializer_list<Arg> args,bool independent=false) {
             // Default to ordered dispatch. Only independent siblings may
             // share a barrier interval. Diagnostic encoders are serial.
             if(ok && !profile && !independent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
             if(!ok) return;
-            auto pipe=chain.pipeline(name);
-            if(pipe.threadExecutionWidth!=32 || pipe.maxTotalThreadsPerThreadgroup<256) {
-                fprintf(stderr,"Qwen4 Metal step unavailable pipeline %s\n",name);
-                ok=false; return;
-            }
+            if(op==StepOp::Count) { ok=false; return; }
+            auto pipe=pipes[op];
             [enc setComputePipelineState:pipe];
             unsigned i=0;
             for(auto a:args) {
                 if(!a.b) {
-                    fprintf(stderr,"Qwen4 Metal step missing %s buffer %u\n",name,i);
+                    fprintf(stderr,"Qwen4 Metal step missing %s buffer %u\n",stepName(op),i);
                     ok=false; return;
                 }
                 [enc setBuffer:a.b offset:a.offset atIndex:i++];
@@ -451,25 +453,43 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
         auto dense=[&](ggml_tensor *t,Buffer x,Arg y,bool independent=false) {
             unsigned dims[]={unsigned(t->ne[0]),unsigned(t->ne[1]),rows,0};
             if(auto format=denseLowFormat(t)) {
-                unsigned width=rows<=4 ? rows : rows<=8 ? 8 : rows<=16 ? 16 : 25;
-                auto name="step_mm"+std::to_string(format)+"_"+std::to_string(width);
-                start(name.c_str(),{weight(t),x,y},independent);
+                static constexpr StepOp low[][7]={
+                    {StepOp::step_mm3_1,StepOp::step_mm3_2,StepOp::step_mm3_3,StepOp::step_mm3_4,StepOp::step_mm3_8,StepOp::step_mm3_16,StepOp::step_mm3_25},
+                    {StepOp::step_mm4_1,StepOp::step_mm4_2,StepOp::step_mm4_3,StepOp::step_mm4_4,StepOp::step_mm4_8,StepOp::step_mm4_16,StepOp::step_mm4_25},
+                    {StepOp::step_mm40_1,StepOp::step_mm40_2,StepOp::step_mm40_3,StepOp::step_mm40_4,StepOp::step_mm40_8,StepOp::step_mm40_16,StepOp::step_mm40_25},
+                };
+                unsigned col=rows<=4 ? rows-1 : rows<=8 ? 4 : rows<=16 ? 5 : 6;
+                start(low[format==3 ? 0 : format==4 ? 1 : 2][col],{weight(t),x,y},independent);
                 bytes(3,dims,16);
                 send(dims[1]);
                 return;
             }
-            auto fmt=t->type==GGML_TYPE_BF16 ? "17" : t->type==GGML_TYPE_Q6_K ? "6" : t->type==GGML_TYPE_Q5_K ? "5" : "8";
             // Keep adjacent four-token tiles on the same output so they
             // can reuse packed cache lines without spilling accumulators.
             unsigned tile=t->type==GGML_TYPE_BF16 ? group : std::min(group,4u);
             if(t->type==GGML_TYPE_Q6_K && rows==6) tile=6;
             bool small=t->type==GGML_TYPE_Q8_0 && dims[1]<=512;
-            auto name=small ? "step_small_"+std::to_string(tile) : std::string("step_mm")+fmt+"_"+std::to_string(tile);
-            if(!small && t->type==GGML_TYPE_Q8_0 && rows>4) name="step_q8_wide";
             const unsigned tiles=(rows+tile-1)/tile;
             bool grouped=t->type==GGML_TYPE_Q6_K && rows>=8;
-            if(grouped) name="step_q6_wide";
-            start(name.c_str(),{weight(t),x,y},independent);
+            static constexpr StepOp dense4[][4]={
+                {StepOp::step_small_1,StepOp::step_small_2,StepOp::step_small_3,StepOp::step_small_4},
+                {StepOp::step_mm8_1,StepOp::step_mm8_2,StepOp::step_mm8_3,StepOp::step_mm8_4},
+                {StepOp::step_mm5_1,StepOp::step_mm5_2,StepOp::step_mm5_3,StepOp::step_mm5_4},
+                {StepOp::step_mm6_1,StepOp::step_mm6_2,StepOp::step_mm6_3,StepOp::step_mm6_4},
+                {StepOp::step_mm17_1,StepOp::step_mm17_2,StepOp::step_mm17_3,StepOp::step_mm17_4},
+            };
+            StepOp op;
+            if(grouped) op=StepOp::step_q6_wide;
+            else if(tile==6) op=StepOp::step_mm6_6;
+            else if(tile==8) op=StepOp::step_mm17_8;
+            else if(tile==13) op=StepOp::step_mm17_13;
+            else if(!small && t->type==GGML_TYPE_Q8_0 && rows>4) op=StepOp::step_q8_wide;
+            else {
+                unsigned family=small ? 0 : t->type==GGML_TYPE_Q8_0 ? 1 :
+                    t->type==GGML_TYPE_Q5_K ? 2 : t->type==GGML_TYPE_Q6_K ? 3 : 4;
+                op=dense4[family][tile-1];
+            }
+            start(op,{weight(t),x,y},independent);
             // Match the output channels per SIMD group in step_mm.
             unsigned channels=small ? 1 : t->type==GGML_TYPE_Q8_0 ? (tile<=4 ? 4 : 2)
                               : t->type==GGML_TYPE_Q5_K ? 8 : t->type==GGML_TYPE_Q6_K ? (tile<=2 ? 8 : tile<=4 ? 4 : tile<=8 ? 2 : 1) : 1;
@@ -478,35 +498,35 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
         };
         auto history=[&](Buffer old,Buffer dst,unsigned n) {
             if(!s.live) return;
-            start("step_history",{old,dst}); bytes(2,&s.accepted,4); flat(n*8192);
+            start(StepOp::step_history,{old,dst}); bytes(2,&s.accepted,4); flat(n*8192);
         };
         auto mix=[&](ggml_tensor *gamma,ggml_tensor *down,ggml_tensor *raise,
                      ggml_tensor *inject,bool post) {
-            if(post) start("step_post_norm",{res,out,inj,weight(gamma),norm});
-            else start("hc_norm",{res,weight(gamma),norm});
+            if(post) start(StepOp::step_post_norm,{res,out,inj,weight(gamma),norm});
+            else start(StepOp::hc_norm,{res,weight(gamma),norm});
             send(rows*4);
             if(down->type!=GGML_TYPE_Q8_0 || raise->type!=GGML_TYPE_Q8_0 || (inject && inject->type!=GGML_TYPE_Q8_0)) {
                 if(inject) {
                     start(injectKernel(inject),{weight(inject),norm,inj}); send(4,rows);
                 }
                 dense(down,norm,low);
-                start("hc_silu",{low}); flat(rows*256);
+                start(StepOp::hc_silu,{low}); flat(rows*256);
                 dense(raise,low,wide);
-                start("hc_mix",{norm,wide,mixed}); flat(rows*2048);
+                start(StepOp::hc_mix,{norm,wide,mixed}); flat(rows*2048);
                 return;
             }
             // A six-row tree fits a single projection without a padded tail.
             unsigned cols=rows==6 ? 6 : std::min(group,4u);
-            auto hc="step_hc_"+std::to_string(cols);
+            static constexpr StepOp hc[]={StepOp::step_hc_1,StepOp::step_hc_2,StepOp::step_hc_3,StepOp::step_hc_4,StepOp::step_hc_6};
             stage(HyperDown);
-            start(hc.c_str(),{weight(down),weight(inject ? inject : down),norm,low,inj});
+            start(hc[cols==6 ? 4 : cols-1],{weight(down),weight(inject ? inject : down),norm,low,inj});
             bytes(5,&rows,4); send(inject ? 130 : 128,(rows+cols-1)/cols,64);
-            auto upMix="step_raise_"+std::to_string(cols);
+            static constexpr StepOp upMix[]={StepOp::step_raise_1,StepOp::step_raise_2,StepOp::step_raise_3,StepOp::step_raise_4,StepOp::step_raise_6};
             stage(HyperRaise);
-            start(upMix.c_str(),{weight(raise),low,norm,mixed});
+            start(upMix[cols==6 ? 4 : cols-1],{weight(raise),low,norm,mixed});
             bytes(4,&rows,4); send(512,(rows+cols-1)/cols,128);
         };
-        start("hc_init",{mixed,res}); flat(rows*2048);
+        start(StepOp::hc_init,{mixed,res}); flat(rows*2048);
         // Consume a completed advance only at the next verification.
         // If it failed, inline replay still has the untouched base.
         bool advanced=s.drain() && s.live;
@@ -565,16 +585,16 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
                 stage(Ple);
                 history(s.ple[prev],current,9);
                 if(in.table) {
-                    start("step_embedding",{in.table->data,emb});
+                    start(StepOp::step_embedding,{in.table->data,emb});
                     bytes(2,in.pleRows,rows*16*sizeof(int32_t));
                     send(rows*16);
                 }
                 dense(ple.key,emb,wide); dense(ple.value,emb,out,true);
-                start("hc_norm",{wide,weight(ple.kn),norm}); send(rows*4);
-                start("hc_norm",{res,weight(ple.qn),wide}); send(rows*4);
-                start("ple_mix",{norm,wide,out,proj}); send(rows*4);
-                start("hc_norm",{proj,weight(ple.cn),Arg(current,9*8192*4)}); send(rows*4);
-                start(ple.conv->type==GGML_TYPE_BF16 ? "step_ple_bf16" : "step_ple",{current,weight(ple.conv),proj,res,paths}); flat(rows*8192);
+                start(StepOp::hc_norm,{wide,weight(ple.kn),norm}); send(rows*4);
+                start(StepOp::hc_norm,{res,weight(ple.qn),wide}); send(rows*4);
+                start(StepOp::ple_mix,{norm,wide,out,proj}); send(rows*4);
+                start(StepOp::hc_norm,{proj,weight(ple.cn),Arg(current,9*8192*4)}); send(rows*4);
+                start(ple.conv->type==GGML_TYPE_BF16 ? StepOp::step_ple_bf16 : StepOp::step_ple,{current,weight(ple.conv),proj,res,paths}); flat(rows*8192);
             }
             stage(Norm);
             mix(a.norm[0],a.down[0],a.up[0],a.inject[0],false);
@@ -597,17 +617,17 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
                 stage(Z);
                 dense(a.z,mixed,wide,true);
                 stage(Conv);
-                start("recurrent_conv",{b.conv,weight(a.conv),b.conv,q,b.key,v,paths});
+                start(StepOp::recurrent_conv,{b.conv,weight(a.conv),b.conv,q,b.key,v,paths});
                 // The first threadgroup sees three preceding columns.
                 send(64,rows);
                 start(recurrentGates(a),{weight(a.beta),weight(a.alpha),mixed,weight(a.dt),weight(a.a),b.gate},true);
                 send(32,rows);
                 auto &prior=s.live ? old : b;
                 stage(Gdn);
-                start("step_gdn",{q,b.key,v,b.gate,advanced ? l.advanced : l.state,norm,b.delta,prior.key,prior.delta,prior.gate,paths});
+                start(StepOp::step_gdn,{q,b.key,v,b.gate,advanced ? l.advanced : l.state,norm,b.delta,prior.key,prior.delta,prior.gate,paths});
                 bytes(11,gdnSpan,8); send(64,32);
                 stage(Norm);
-                start("recurrent_norm",{norm,weight(a.g_norm),wide}); send(rows*32);
+                start(StepOp::recurrent_norm,{norm,weight(a.g_norm),wide}); send(rows*32);
             } else {
                 auto cache=[&](ggml_tensor *t,unsigned j) {
                     auto &view=l.cache[j];
@@ -636,31 +656,31 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
                 auto rope=[&](Buffer x,ggml_tensor *gamma,Buffer dst,unsigned d,unsigned heads,
                               unsigned stride,unsigned step,unsigned pos,unsigned n) {
                     unsigned shape[]={d,heads,stride,step};
-                    start("qsa_rope",{x,weight(gamma),dst,paths});
+                    start(StepOp::qsa_rope,{x,weight(gamma),dst,paths});
                     bytes(4,shape,16); bytes(5,&pos,4); send(heads,n);
                 };
                 stage(Index);
                 dense(a.ik,mixed,low);
-                start("step_tail",{s.live ? old.conv : tail,tail,low}); bytes(3,span,8);
+                start(StepOp::step_tail,{s.live ? old.conv : tail,tail,low}); bytes(3,span,8);
                 flat((32+rows)*128);
                 unsigned off=base%4,pools=(off+rows)/4;
                 if(in.parents) {
                     // Each node can end a distinct pool even at equal depth.
                     alloc(l.pools,25*64);
-                    start("step_tree_pool",{tail,up,paths}); flat(rows*128);
+                    start(StepOp::step_tree_pool,{tail,up,paths}); flat(rows*128);
                     rope(up,a.ik_norm,low,128,1,128,0,base,rows);
-                    start("qsa_pool_store",{low,l.pools}); flat(rows*128);
+                    start(StepOp::qsa_pool_store,{low,l.pools}); flat(rows*128);
                 } else if(pools) {
-                    start("step_pool",{tail,up}); bytes(2,&off,4); flat(pools*128);
+                    start(StepOp::step_pool,{tail,up}); bytes(2,&off,4); flat(pools*128);
                     rope(up,a.ik_norm,low,128,1,128,4,base-off,pools);
-                    start("qsa_pool_store",{low,Arg(pk.b,pk.offset+base/4*256)}); flat(pools*128);
+                    start(StepOp::qsa_pool_store,{low,Arg(pk.b,pk.offset+base/4*256)}); flat(pools*128);
                 }
                 if(base+rows>=2052) {
                     dense(a.iq,mixed,low);
                     rope(low,a.iq_norm,up,128,4,128,1,base,rows);
                 }
                 unsigned indexing[]={base,unsigned(in.parents!=nullptr)};
-                start("step_indices",{up,pk,proj,scores,paths,in.parents ? Arg(l.pools) : pk});
+                start(StepOp::step_indices,{up,pk,proj,scores,paths,in.parents ? Arg(l.pools) : pk});
                 bytes(6,indexing,8); send(rows,1,256);
                 stage(Key);
                 dense(a.key,mixed,low);
@@ -669,12 +689,12 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
                 stage(Query);
                 dense(a.query,mixed,wide,true);
                 stage(Rope);
-                start("step_qkv",{wide,low,up,weight(a.q_norm),weight(a.k_norm),v,kc,vc,paths});
+                start(StepOp::step_qkv,{wide,low,up,weight(a.q_norm),weight(a.k_norm),v,kc,vc,paths});
                 bytes(9,&base,4); send(20,rows);
                 unsigned shape[]={2052,16,8,0};
                 stage(Attention);
-                start("qsa",{v,kc,vc,proj,norm}); bytes(5,shape,16); send(2,rows);
-                start("qsa_gate",{norm,wide}); flat(rows*4096);
+                start(StepOp::qsa,{v,kc,vc,proj,norm}); bytes(5,shape,16); send(2,rows);
+                start(StepOp::qsa_gate,{norm,wide}); flat(rows*4096);
             }
             stage(Output);
             dense(a.proj,norm,out);
@@ -682,30 +702,30 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             mix(a.norm[1],a.down[1],a.up[1],a.inject[1],true);
             stage(Router);
             unsigned routes=rows*8, expertThreads=rows>=8 ? 128 : 32;
-            start("expert_scores",{mixed,weight(a.router),low}); send(32,rows);
+            start(StepOp::expert_scores,{mixed,weight(a.router),low}); send(32,rows);
             // Shared gate/up and router scores only read mixed. The
             // route selection barrier joins them before shared down
             // runs alongside expert gate/up (disjoint out and norm).
             stage(Shared);
             if(a.shared_gate->type==GGML_TYPE_Q8_0 && a.shared_up->type==GGML_TYPE_Q8_0) {
                 unsigned cols=rows==6 ? 6 : std::min(group,4u);
-                auto shared="step_shared_"+std::to_string(cols);
-                start(shared.c_str(),{weight(a.shared_gate),weight(a.shared_up),mixed,up},true);
+                static constexpr StepOp shared[]={StepOp::step_shared_1,StepOp::step_shared_2,StepOp::step_shared_3,StepOp::step_shared_4,StepOp::step_shared_6};
+                start(shared[cols==6 ? 4 : cols-1],{weight(a.shared_gate),weight(a.shared_up),mixed,up},true);
                 bytes(4,&rows,4); send((rows+cols-1)/cols,512);
             } else {
                 // low still holds router scores. wide is free until the next HC mix.
                 dense(a.shared_gate,mixed,up,true);
                 dense(a.shared_up,mixed,wide,true);
-                start("shared_act",{up,wide}); flat(rows*512);
+                start(StepOp::shared_act,{up,wide}); flat(rows*512);
             }
-            start("shared_scale",{mixed,weight(a.shared_scale),scale},true); send(rows);
+            start(StepOp::shared_scale,{mixed,weight(a.shared_scale),scale},true); send(rows);
             stage(Router);
             if(rows<=4) {
-                start("step_route",{low,picks,tiles});
+                start(StepOp::step_route,{low,picks,tiles});
             } else {
-                start("step_reset",{counts},true); flat(256);
-                start("expert_choose",{low,picks,counts}); send(rows);
-                start("step_tiles",{picks,counts,tiles});
+                start(StepOp::step_reset,{counts},true); flat(256);
+                start(StepOp::expert_choose,{low,picks,counts}); send(rows);
+                start(StepOp::step_tiles,{picks,counts,tiles});
             }
             bytes(3,e.offsets,sizeof(e.offsets));
             bytes(4,&routes,4);
@@ -713,8 +733,13 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             if(ok) [enc setBuffer:grid offset:gridOffset atIndex:5];
             send(1,1,rows<=4 ? rows*32 : 256);
             stage(GateUp);
-            auto gateName=e.gate_format==5 ? "step_gate5" : "step_expert"+std::to_string(e.gate_format);
-            start(gateName.c_str(),{l.arena,mixed,norm,tiles});
+            auto gateName=e.gate_format==2 ? StepOp::step_expert2 :
+                e.gate_format==3 ? StepOp::step_expert3 :
+                e.gate_format==4 ? StepOp::step_expert4 :
+                e.gate_format==5 ? StepOp::step_gate5 :
+                e.gate_format==23 ? StepOp::step_expert23 :
+                e.gate_format==42 ? StepOp::step_expert42 : StepOp::Count;
+            start(gateName,{l.arena,mixed,norm,tiles});
             bytes(4,&e.gate,4);
             if(ok) [enc dispatchThreadgroupsWithIndirectBuffer:grid indirectBufferOffset:gridOffset
                        threadsPerThreadgroup:MTLSizeMake(expertThreads,1,1)];
@@ -723,16 +748,19 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             bool fusedDown=rows==1 && e.down_format==5;
             if(!fusedDown) {
                 stage(Down);
-                auto downName=e.down_format==5 ? (rows<=4 ? "step_down_small" : "step_expert5")
-                                               : "step_down"+std::to_string(e.down_format);
-                start(downName.c_str(),{l.arena,norm,proj,tiles});
+                auto downName=e.down_format==2 ? StepOp::step_down2 :
+                    e.down_format==3 ? StepOp::step_down3 :
+                    e.down_format==4 ? StepOp::step_down4 :
+                    e.down_format==5 ? (rows<=4 ? StepOp::step_down_small : StepOp::step_expert5) :
+                    e.down_format==42 ? StepOp::step_down42 : StepOp::Count;
+                start(downName,{l.arena,norm,proj,tiles});
                 bytes(4,&e.gate,4);
                 if(ok) [enc dispatchThreadgroupsWithIndirectBuffer:grid indirectBufferOffset:gridOffset+12
                            threadsPerThreadgroup:MTLSizeMake(expertThreads,1,1)];
             }
             if(fusedDown) {
                 stage(Down);
-                start("step_down_one",{l.arena,norm,picks});
+                start(StepOp::step_down_one,{l.arena,norm,picks});
                 bytes(3,e.offsets,sizeof(e.offsets)); bytes(4,&e.gate,4);
                 if(ok) {
                     [enc setBuffer:out offset:0 atIndex:5];
@@ -743,7 +771,7 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
                 send(2048,1,256);
             } else {
                 stage(Post);
-                start("expert_post",{res,proj,picks,out,scale,inj}); flat(rows*512);
+                start(StepOp::expert_post,{res,proj,picks,out,scale,inj}); flat(rows*512);
             }
         }
         stage(Norm);
@@ -753,25 +781,28 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
         stage(Argmax);
         unsigned dims[]={248320,rows};
         // Reuse the now-dead QSA scores as 256 partial winners per row.
-        start("step_max_stripe",{logits,scores}); bytes(2,dims,4); send(256,rows);
-        start("step_argmax",{logits,ids,tokens,watch}); bytes(4,dims,8);
+        start(StepOp::step_max_stripe,{logits,scores}); bytes(2,dims,4); send(256,rows);
+        start(StepOp::step_argmax,{logits,ids,tokens,watch}); bytes(4,dims,8);
         if(ok) [enc setBuffer:scores offset:0 atIndex:5];
         send(rows,1,256);
         if(in.auditHead) {
             stage(Screen);
-            auto fmt=in.head->type==GGML_TYPE_Q6_K ? "6" : in.head->type==GGML_TYPE_Q5_K ? "5" : "8";
+            unsigned fmt=in.head->type==GGML_TYPE_Q6_K ? 1 : in.head->type==GGML_TYPE_Q5_K ? 0 : 2;
+            static constexpr StepOp headNorm[]={StepOp::head_norm5,StepOp::head_norm6,StepOp::head_norm8};
+            static constexpr StepOp bound[]={StepOp::head_bound5,StepOp::head_bound6,StepOp::head_bound8};
+            static constexpr StepOp refine[]={StepOp::head_refine5,StepOp::head_refine6,StepOp::head_refine8};
             auto w=weight(in.head);
             if(!s.normReady) {
-                start((std::string("head_norm")+fmt).c_str(),{w,s.headNorm});
+                start(headNorm[fmt],{w,s.headNorm});
                 send(dims[0]);
             }
-            start((std::string("head_bound")+fmt).c_str(),{w,mixed,s.headNorm,s.bounds});
+            start(bound[fmt],{w,mixed,s.headNorm,s.bounds});
             bytes(4,dims,4); send(dims[0],rows);
-            start("head_cut",{s.bounds,scale}); bytes(2,dims,4); send(rows,1,256);
-            start((std::string("head_refine")+fmt).c_str(),{w,mixed,s.bounds,scale,s.sparse});
+            start(StepOp::head_cut,{s.bounds,scale}); bytes(2,dims,4); send(rows,1,256);
+            start(refine[fmt],{w,mixed,s.bounds,scale,s.sparse});
             bytes(5,dims,4); send(dims[0],rows);
-            start("step_max_stripe",{s.sparse,scores}); bytes(2,dims,4); send(256,rows);
-            start("step_argmax",{s.sparse,counts,tokens,inj}); bytes(4,dims,8);
+            start(StepOp::step_max_stripe,{s.sparse,scores}); bytes(2,dims,4); send(256,rows);
+            start(StepOp::step_argmax,{s.sparse,counts,tokens,inj}); bytes(4,dims,8);
             if(ok) [enc setBuffer:scores offset:0 atIndex:5];
             send(rows,1,256);
         }
@@ -843,7 +874,7 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
                 l.advanced=[dev newBufferWithLength:l.state.length options:MTLResourceStorageModeShared];
                 if(!l.advanced) { ready=false; break; }
             }
-            if(ready) s.advance=chain.pipeline("step_advance");
+            if(ready) s.advance=pipes[StepOp::step_advance];
             if(!s.advance) for(auto &l:s.layers) l.advanced=nil;
         }
         result={fp(logits),fp(res),fp(watch),static_cast<const int32_t *>(ids.contents)};

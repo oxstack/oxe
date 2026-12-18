@@ -21,6 +21,7 @@ use model::dflash::{
     embed_token_from_weights, is_dflash2_gguf, is_dflash_gguf, DFlash2Driver, DFlash2Model,
     DsparkDriver, DsparkModel, DsparkSnapshot,
 };
+use model::engine::kv_growth::{KvGrowth, KV_CHUNK};
 use model::engine::{
     Engine as Core, EngineConfig, EngineOptions, NanbeigeSpecDriver, RecurrentSnapshot,
 };
@@ -34,6 +35,7 @@ pub struct OxeEngine {
     #[cfg(test)]
     pub(crate) http_states: Option<std::collections::BTreeMap<u64, Vec<u8>>>,
     eng: Core<'static>,
+    kv_growth: Option<KvGrowth>,
     pub(crate) cow_pool: crate::cow_pool::Pool,
     pool: DetachedPool,
     /// prefill team when it differs from the decode cpus
@@ -694,6 +696,7 @@ impl OxeEngine {
             http_states: None,
             n_vocab: plan.desc.n_vocab,
             cow_pool: crate::cow_pool::Pool::new(),
+            kv_growth: None,
             eng,
             pool,
             prefill_pool,
@@ -1735,6 +1738,55 @@ impl OxeEngine {
     pub fn ctx_mem(&self) -> model::engine::CtxMem {
         self.eng.ctx_mem()
     }
+    pub fn enable_kv_growth(&mut self) -> std::result::Result<(), String> {
+        #[cfg(all(feature = "resident", target_os = "linux", target_arch = "aarch64"))]
+        if self.eng.has_spirv() {
+            return Err("--kv-grow cannot use a resident SPIR-V arena".into());
+        }
+        self.kv_growth = Some(self.eng.enable_kv_growth()?);
+        Ok(())
+    }
+
+    #[inline]
+    fn ensure_kv(&mut self, end: usize) -> Result<()> {
+        if let Some(mut growth) = self.kv_growth {
+            if end <= growth.admitted() {
+                return Ok(());
+            }
+            growth
+                .ensure(end, |limit| self.admit_kv(limit))
+                .map_err(EngineError)?;
+            self.kv_growth = Some(growth);
+        }
+        Ok(())
+    }
+
+    fn ensure_verify(&mut self) -> Result<()> {
+        // Budget every scratch lane, including uncommitted siblings.
+        if self.kv_growth.is_none() {
+            return Ok(());
+        }
+        let pos = self.eng.pos();
+        if pos >= self.eng.n_ctx {
+            return Err(EngineError("context full".into()));
+        }
+        self.ensure_kv((pos + self.eng.lanes()).min(self.eng.n_ctx))
+    }
+
+    fn admit_kv(&mut self, limit: usize) -> std::result::Result<(), String> {
+        let ctx = self.eng.n_ctx;
+        // Reuse already charged anonymous pages. Shared images may remain
+        // pinned across a reset, so their private replacement costs full price.
+        let growth = crate::cow_pool::resident(
+            &self.eng,
+            limit.saturating_sub(self.eng.private_kv_positions()),
+        );
+        let scratch = self.additional_scratch_bytes(1);
+        let floor = crate::cow_pool::reserve(ctx);
+        self.cow_pool
+            .trim_for(growth.saturating_add(scratch).saturating_add(floor));
+        crate::cow_pool::require(crate::cow_pool::headroom(), &[growth, scratch, floor]).map(|_| ())
+    }
     /// Sample before loading weights so already faulted pages are not billed twice.
     pub fn launch_headroom(
         path: &Path,
@@ -1742,6 +1794,7 @@ impl OxeEngine {
         park: usize,
         dec: usize,
         pf: usize,
+        grow: bool,
     ) -> std::result::Result<Option<usize>, String> {
         use model::engine::{ctx_mem, validate_n_ctx, KvType};
         if validate_n_ctx(ctx, 0)? < crate::cow_pool::LONG_CTX {
@@ -1756,16 +1809,18 @@ impl OxeEngine {
         // Estimate the single lane before repacking. Recheck with the actual
         // verify lanes, draft and arena lengths before accepting HTTP traffic.
         let base = ctx_mem(&d, capacity, kv, d.n_attention(), 1, 1);
+        let mut context = base.total(dec, pf);
+        if grow {
+            let initial = crate::cow_pool::resident_bytes(base, &d, d.n_attention(), kv, KV_CHUNK);
+            context = context
+                .saturating_sub(base.kv + base.recurrent)
+                .saturating_add(initial);
+        }
         let file = std::fs::metadata(&source).map_err(|e| e.to_string())?.len();
         let weights = usize::try_from(file).map_err(|_| "weight size overflow")?;
         crate::cow_pool::require(
             free,
-            &[
-                weights,
-                base.total(dec, pf),
-                park,
-                crate::cow_pool::reserve(capacity),
-            ],
+            &[weights, context, park, crate::cow_pool::reserve(capacity)],
         )?;
         Ok(free)
     }
@@ -1800,7 +1855,12 @@ impl OxeEngine {
         };
         let scratch = self.batch_scratch_bytes(1).saturating_sub(m.decode_scratch);
         let floor = crate::cow_pool::reserve(m.n_ctx);
-        let arenas = self.eng.arena_bytes();
+        let mut arenas = self.eng.arena_bytes();
+        if self.kv_growth.is_some() {
+            arenas = arenas
+                .saturating_sub(m.kv + m.recurrent)
+                .saturating_add(crate::cow_pool::resident(&self.eng, KV_CHUNK));
+        }
         let required =
             crate::cow_pool::require(free, &[weights, draft, arenas, scratch, park, floor])?;
         eprintln!("oxe-server: long context admission bytes weights={weights} draft={draft} arenas={arenas} scratch={scratch} park={park} reserve={floor} total={required}");
@@ -2050,7 +2110,7 @@ impl OxeEngine {
         // As with live cache reuse, only newly evaluated suffix tokens
         // are appended to WorkspaceSam. Replaying a whole prompt here
         // would evict useful history and make checkout linear in context.
-        self.eng.swap_slot_kv(&mut kv);
+        self.swap_primary_with_slot(&mut kv);
     }
 
     pub(crate) fn fork_batch(&mut self, count: usize) -> Option<Vec<OxeBatchSlot>> {
@@ -2251,6 +2311,9 @@ impl OxeEngine {
         slot.reset();
         // Always prefill strictly lossless.
         self.set_fast_mode(FastMode::Strict);
+        // The batch scheduler admitted the peer's full request separately.
+        // Its prefill must never advance the primary's admission watermark.
+        let primary_growth = self.kv_growth.take();
         self.eng.swap_slot_kv(&mut slot.kv);
         let res = (|| -> std::result::Result<Vec<f32>, crate::generate::GenError> {
             // Reset drafter scratch cleanly for this isolated slot's prefill.
@@ -2350,6 +2413,7 @@ impl OxeEngine {
             }
         }
         self.eng.swap_slot_kv(&mut slot.kv);
+        self.kv_growth = primary_growth;
         if res.is_err() {
             slot.reset();
         }
@@ -2591,6 +2655,9 @@ impl OxeEngine {
     #[inline]
     pub fn swap_primary_with_slot(&mut self, slot: &mut model::engine::SlotKv) {
         self.eng.swap_slot_kv(slot);
+        if let Some(growth) = &mut self.kv_growth {
+            growth.begin_request();
+        }
     }
 }
 
@@ -2696,6 +2763,7 @@ impl OxeEngine {
         if self.eng.pos() + 1 > self.eng.n_ctx {
             return Err(EngineError("context full".into()));
         }
+        self.ensure_verify()?;
         let mut out = Vec::new();
         if self.try_ws_sam_step(token, &mut out, None) {
             let rows: Vec<T> = (0..out.len())
@@ -2836,25 +2904,17 @@ impl Engine for OxeEngine {
 
     fn admit_request(&mut self, prompt: usize, predict: i64) -> Result<()> {
         let ctx = self.eng.n_ctx;
+        if let Some(growth) = &mut self.kv_growth {
+            growth.begin_request();
+            return self.ensure_kv(prompt.max(1));
+        }
         if ctx < crate::cow_pool::LONG_CTX {
             return Ok(());
         }
         let limit = prompt
             .saturating_add(usize::try_from(predict).unwrap_or(ctx))
             .min(ctx);
-        // Reuse already charged anonymous pages. Shared images may remain
-        // pinned across a reset, so their private replacement costs full price.
-        let growth = crate::cow_pool::resident(
-            &self.eng,
-            limit.saturating_sub(self.eng.private_kv_positions()),
-        );
-        let scratch = self.additional_scratch_bytes(1);
-        let floor = crate::cow_pool::reserve(ctx);
-        self.cow_pool
-            .trim_for(growth.saturating_add(scratch).saturating_add(floor));
-        crate::cow_pool::require(crate::cow_pool::headroom(), &[growth, scratch, floor])
-            .map(|_| ())
-            .map_err(EngineError)
+        self.admit_kv(limit).map_err(EngineError)
     }
     fn n_ctx(&self) -> usize {
         self.eng.n_ctx
@@ -3015,6 +3075,7 @@ impl Engine for OxeEngine {
         {
             return Err(EngineError("invalid constrained segment".into()));
         }
+        self.ensure_kv(self.eng.pos() + tokens.len())?;
         self.ws_last_step = None;
         let team = team_for(&self.prefill_pool, &self.pool, tokens.len());
         self.eng.with_head_rows(&[ids.to_vec()], |eng| {
@@ -3040,6 +3101,7 @@ impl Engine for OxeEngine {
         }
     }
     fn verify_constrained(&mut self, tree: &mut crate::json_ff::DecisionTree) -> Result<()> {
+        self.ensure_kv(self.eng.pos() + tree.tokens.len())?;
         self.ws_last_step = None;
         self.eng.with_head_rows(&tree.legal, |eng| {
             eng.verify_tree(&self.pool, &tree.tokens, &tree.parents)
@@ -3127,6 +3189,7 @@ impl Engine for OxeEngine {
         if let Some(&t) = tokens.iter().find(|&&t| t as usize >= self.n_vocab) {
             return Err(EngineError(format!("token {t} out of vocab")));
         }
+        self.ensure_kv(self.eng.pos() + tokens.len())?;
         self.ws_last_step = None;
         let team = team_for(&self.prefill_pool, &self.pool, tokens.len());
         if let Some(d) = &mut self.dspark {
@@ -3187,6 +3250,7 @@ impl Engine for OxeEngine {
         if let Some(&t) = tokens.iter().find(|&&t| t as usize >= self.n_vocab) {
             return Err(EngineError(format!("token {t} out of vocab")));
         }
+        self.ensure_kv(self.eng.pos() + tokens.len())?;
         self.ws_last_step = None;
         let team = team_for(&self.prefill_pool, &self.pool, tokens.len());
         if let Some(d) = &mut self.dspark {
@@ -3359,6 +3423,8 @@ impl Engine for OxeEngine {
         Ok(())
     }
     fn kv_rows_load(&mut self, a: usize, b: usize, r: &mut dyn std::io::Read) -> Result<()> {
+        self.ensure_kv(b)?;
+
         self.eng
             .read_kv_rows(a, b, r)
             .map_err(|e| EngineError(format!("load kv rows: {e}")))?;
@@ -3408,6 +3474,8 @@ impl Engine for OxeEngine {
         }
     }
     fn snap_load(&mut self, r: &mut dyn std::io::Read, n_pos: usize) -> Result<()> {
+        self.ensure_kv(n_pos)?;
+
         let e = |e: std::io::Error| EngineError(format!("load snapshot: {e}"));
         let rec =
             model::engine::RecurrentSnapshot::read_from(r, self.eng.recurrent_lens()).map_err(e)?;
@@ -3543,6 +3611,8 @@ impl Engine for OxeEngine {
         Ok(())
     }
     fn load_state(&mut self, r: &mut dyn std::io::Read, n_pos: usize) -> Result<()> {
+        self.ensure_kv(n_pos)?;
+
         let e = |e: std::io::Error| EngineError(format!("load state: {e}"));
         self.ws_last_step = None;
         if self.sam_scope.is_some() {
@@ -3587,6 +3657,7 @@ impl Engine for OxeEngine {
         retain_logits: bool,
         choose: &mut dyn FnMut(usize, &[f32], Option<u32>) -> u32,
     ) -> Result<Option<(Vec<u32>, Vec<Vec<f32>>)>> {
+        self.ensure_verify()?;
         let Some(d) = &mut self.dspark else {
             // Native MTP, DFlash2 and workspace SAM expose a committed linear
             // path. Only visit its accepted prefix and the first bonus row.
@@ -3670,6 +3741,7 @@ impl Engine for OxeEngine {
         if self.eng.pos() + 1 > self.eng.n_ctx {
             return Err(EngineError("context full".into()));
         }
+        self.ensure_kv(self.eng.pos() + 1)?;
         let _head = self.eng.argmax_head_scope();
         self.ws_last_step = None;
         // the head's argmax (model::Engine::step): first maximum in row order, the same
@@ -3710,6 +3782,7 @@ impl Engine for OxeEngine {
         if !self.triple_capable() || block.iter().any(|&t| t as usize >= self.n_vocab) {
             return Ok(None);
         }
+        self.ensure_verify()?;
         let mut out = Vec::new();
         if !self.try_ws_sam_step(block[0], &mut out, Some(block)) {
             return Ok(None);
@@ -3743,6 +3816,7 @@ impl Engine for OxeEngine {
         if self.eng.pos() + 1 > self.eng.n_ctx {
             return Err(EngineError("context full".into()));
         }
+        self.ensure_verify()?;
         let _head = self.eng.argmax_head_scope();
         let mut out = Vec::new();
         if self.try_ws_sam_step(token, &mut out, None) {
@@ -4500,3 +4574,50 @@ mod tests_sampled_tree;
 #[cfg(all(test, target_arch = "aarch64"))]
 #[path = "tests_horizon.rs"]
 mod tests_horizon;
+
+#[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
+#[test]
+fn kv_growth_server_restore_prefill_decode_and_limit() {
+    let dir = std::env::temp_dir().join(format!("oxe-growing-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("cache")).unwrap();
+    let path = dir.join("mini.gguf");
+    model::testkit::mini_model_ctx(&path, false, 8192);
+    let open = || {
+        OxeEngine::open_cache(
+            &path,
+            None,
+            &[0],
+            None,
+            32,
+            8192,
+            0,
+            Some(dir.join("cache")),
+        )
+        .unwrap()
+    };
+    let mut plain = open();
+    let mut grow = open();
+    grow.enable_kv_growth().unwrap();
+    let bits = |xs: &[f32]| xs.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+    for segment in [&[3, 4, 5][..], &[3][..]] {
+        grow.admit_request(4095, -1).unwrap();
+        assert_eq!(grow.kv_growth.unwrap().admitted(), 4096);
+        for e in [&mut plain, &mut grow] {
+            e.load_state(&mut std::io::repeat(0), 4095).unwrap();
+        }
+        assert_eq!(
+            bits(plain.prefill(segment).unwrap()),
+            bits(grow.prefill(segment).unwrap())
+        );
+        assert_eq!(
+            bits(plain.decode(6).unwrap()),
+            bits(grow.decode(6).unwrap())
+        );
+    }
+    assert_eq!(grow.kv_growth.unwrap().admitted(), 8192);
+    grow.load_state(&mut std::io::repeat(0), 8192).unwrap();
+    assert!(grow.decode(5).is_err());
+    assert!(grow.load_state(&mut std::io::empty(), 8193).is_err());
+    assert_eq!(grow.n_past(), 8192);
+    std::fs::remove_dir_all(dir).unwrap();
+}
