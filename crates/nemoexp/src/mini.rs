@@ -936,17 +936,21 @@ fn fleet_parity(mode: mesh_fleet::Mode, compact: bool, quic: bool) {
     } else {
         model(&path, 464, false)
     };
-    assert!(Node::load(&path, 32, 0, mode, false, S, compact).is_err());
-    let node = |worker| Node::load(&path, 32, 32 << 30, mode, worker, S, compact).unwrap();
-    let a = node(false);
-    let b = node(true);
+    assert!(Node::load(&path, 32, 0, mode.clone(), false, S, compact).is_err());
+    let node = |worker| Node::load(&path, 32, 32 << 30, mode.clone(), worker, S, compact).unwrap();
+    let mut a = node(false);
+    let mut b = node(true);
     // Any fleet fallback to checkpoint reads after startup must fail.
     for (block, (_, w)) in reference.graph.shared.plan.blocks.iter().enumerate() {
         let mut arena = reference.graph.shared.lock().unwrap();
         for (id, expert) in w.experts.iter().enumerate() {
             arena
                 .cache
-                .admit_hint(block * S.experts + id, &expert.load(S).unwrap());
+                .admit_image(
+                    block * S.experts + id,
+                    crate::cache::Image::Converted(expert.load(S).unwrap()),
+                )
+                .unwrap();
         }
     }
     for file in fs::read_dir(dir.path()).unwrap() {
@@ -1069,4 +1073,111 @@ fn latent_expert_parallel_q8_bitwise() {
             quic,
         )
     }
+}
+
+fn check_windows(mode: mesh_fleet::Mode, sizes: &[usize]) {
+    use std::io::{self, Read, Write};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    // Link flushes once per complete frame. Count only traffic inside verify.
+    struct Counted(UnixStream, Arc<AtomicUsize>);
+    impl Read for Counted {
+        fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+            self.0.read(b)
+        }
+    }
+    impl Write for Counted {
+        fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+            self.0.write(b)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            self.1.fetch_add(1, Ordering::Relaxed);
+            self.0.flush()
+        }
+    }
+    use mesh_fleet::Node;
+    use oxe_mesh::nemo::Link;
+    use std::os::unix::net::UnixStream;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("windows.gguf");
+    write_gg(&path, fixtures().1);
+    let mut reference = model(&path, 464, false);
+    let node = |worker| Node::load(&path, 32, 32 << 30, mode.clone(), worker, S, false).unwrap();
+    let mut a = node(false);
+    let mut b = node(true);
+    let (client, server) = UnixStream::pair().unwrap();
+    let worker = std::thread::spawn(move || b.serve(Link::new(server, [3; 32], true)));
+    let count = Arc::new(AtomicUsize::new(0));
+    let client = Counted(client, count.clone());
+    let mut fleet = a.connect(Link::new(client, [3; 32], false)).unwrap();
+    for &size in sizes {
+        let tokens = &[1, 3, 4, 6, 3, 2, 1, 6][..size];
+        count.store(0, Ordering::Relaxed);
+        let rows = fleet.verify(tokens).unwrap();
+        // With 16 fixture experts and a cut at 8, every top-10
+        // necessarily includes at least two remote experts.
+        if matches!(mode, mesh_fleet::Mode::LatentExpertParallel { .. }) {
+            assert_eq!(count.load(Ordering::Relaxed), 28);
+        }
+        assert_eq!(rows.len(), size);
+        for (row, &id) in rows.iter().zip(tokens) {
+            assert_eq!(bits(row), bits(&reference.prefill(&[id]).unwrap()));
+        }
+        fleet.commit(size).unwrap();
+    }
+    fleet.close().unwrap();
+    worker.join().unwrap().unwrap();
+}
+
+#[test]
+fn batched_remote_preserves_expert_order() {
+    check_windows(
+        mesh_fleet::Mode::LatentExpertParallel { first_remote: 8 },
+        &[1, 2, 4, 8],
+    );
+}
+
+#[test]
+fn whole_layer_remote_matches_local_bits() {
+    use mesh_fleet::{ExpertOwnership::*, FleetPlan, Mode};
+    let mut plan = FleetPlan([Local; 41]);
+    plan.0[..16].fill(RemoteWholeLayer);
+    plan.0[20..25].fill(SplitAt(8));
+    plan.0[40] = RemoteWholeLayer;
+    let mode = Mode::Planned(Arc::new(plan));
+    check_windows(mode.clone(), &[1, 4]);
+    fleet_parity(mode, true, false);
+}
+
+#[test]
+fn worker_survives_client_reconnect_keeping_weights() {
+    reconnect(mesh_fleet::Mode::LatentExpertParallel { first_remote: 8 });
+    reconnect(mesh_fleet::Mode::LayerSplit { split: 20 });
+}
+
+fn reconnect(mode: mesh_fleet::Mode) {
+    use mesh_fleet::Node;
+    use oxe_mesh::nemo::Link;
+    use std::os::unix::net::UnixStream;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("reconnect.gguf");
+    write_gg(&path, fixtures().1);
+    let node = |worker| Node::load(&path, 32, 32 << 30, mode.clone(), worker, S, false).unwrap();
+    let mut a = node(false);
+    let mut b = node(true);
+    fs::File::create(path).unwrap();
+    let (first, peer) = UnixStream::pair().unwrap();
+    let (second, reconnected) = UnixStream::pair().unwrap();
+    let worker = std::thread::spawn(move || {
+        assert!(b.serve(Link::new(peer, [4; 32], true)).is_err());
+        b.serve(Link::new(reconnected, [4; 32], true))
+    });
+    let mut fleet = a.connect(Link::new(first, [4; 32], false)).unwrap();
+    let expected = fleet.prefill(&[1, 3, 2]).unwrap();
+    fleet.verify(&[6]).unwrap();
+    drop(fleet);
+    let mut fleet = a.connect(Link::new(second, [4; 32], false)).unwrap();
+    assert!(fleet.tokens().is_empty());
+    assert_eq!(bits(&expected), bits(&fleet.prefill(&[1, 3, 2]).unwrap()));
+    fleet.close().unwrap();
+    worker.join().unwrap().unwrap();
 }
