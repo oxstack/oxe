@@ -1079,6 +1079,7 @@ fn main() {
     }
     let mut is_nanbeige_looped = false;
     let mut transformer_sam = false;
+    let mut tight_mini = None;
     if engine == "oxe" {
         match gguf::Gguf::open(&model) {
             Ok(gguf) => {
@@ -1087,6 +1088,7 @@ fn main() {
                 } else {
                     match model::desc::ModelDesc::from_header(&gguf.header) {
                         Ok(desc) => {
+                            tight_mini = model::weights::TightMiniCpm5::detect(&desc, &gguf);
                             transformer_sam = desc.transformer.is_some();
                             is_nanbeige_looped = desc.arch_kind() == model::desc::Arch::Nanbeige
                                 && desc.num_loops >= 2;
@@ -1352,19 +1354,50 @@ fn main() {
                     pc
                 );
             }
-            let auto_draft =
+            let target = std::path::Path::new(&model);
+            let mut auto_draft =
                 if draft_model.is_none() && mtp_head.is_none() && spec_mtp != Some(false) {
-                    let found = model::dflash::find_companion_draft(std::path::Path::new(&model));
-                    if let Some(ref p) = found {
-                        eprintln!(
-                            "oxe-server: auto-discovered companion draft {}",
-                            p.display()
-                        );
-                    }
-                    found
+                    model::dflash::find_companion_draft(target)
                 } else {
                     None
                 };
+            let mut pressure = None;
+            if let (Some(policy), Some(draft)) = (tight_mini, auto_draft.as_deref()) {
+                if spec_mtp.is_none()
+                    && draft_n_max.is_none()
+                    && mtp_tune.is_none()
+                    && !target.with_extension("mtp-tune.json").exists()
+                    && !target.with_extension("mtp-head.gguf").exists()
+                    && std::env::var_os("OXE_DSPARK_MODEL").is_none()
+                    && std::env::var_os("OXE_DFLASH2_MODEL").is_none()
+                    && std::env::var_os("OXE_MTP_FROM").is_none()
+                    && gguf::Gguf::open(draft)
+                        .ok()
+                        .and_then(|g| model::dflash::draft_kv_bytes(&g.header, n_ctx))
+                        .is_some()
+                {
+                    let pressure_sam = model::dflash::sam_enabled_from_env();
+                    if pressure_sam {
+                        pressure = Some(policy);
+                    }
+                    // A transposed V row touches a page even at the first token.
+                    // Avoid faulting huge pages for the entire configured context.
+                    if std::env::var_os("OXE_KV_V_THP").is_none() {
+                        model::engine::set_kv_v_thp(false);
+                    }
+                    eprintln!(
+                        "oxe-server: skipping automatic draft {} under memory pressure (SAM={pressure_sam})",
+                        draft.display()
+                    );
+                    auto_draft = None;
+                }
+            }
+            if let Some(ref p) = auto_draft {
+                eprintln!(
+                    "oxe-server: auto-discovered companion draft {}",
+                    p.display()
+                );
+            }
             let explicit_draft = draft_model
                 .as_deref()
                 .filter(|v| !v.trim().eq_ignore_ascii_case("none"));
@@ -1379,10 +1412,13 @@ fn main() {
                 .map(model::dflash::is_dflash_gguf)
                 .unwrap_or(false);
             let is_self_spec = !is_dspark
-                && ((is_nanbeige_looped && model::engine::nanbeige_spec_env_enabled())
+                && (pressure.is_some()
+                    || (is_nanbeige_looped && model::engine::nanbeige_spec_env_enabled())
                     || (transformer_sam && model::dflash::sam_enabled_from_env()));
             let model_default = if is_dspark {
                 7
+            } else if pressure.is_some() {
+                15
             } else if is_self_spec {
                 3
             } else {
@@ -1491,7 +1527,7 @@ fn main() {
                 std::process::exit(1)
             });
             #[allow(unused_mut)]
-            let mut eng = server::oxe_engine::OxeEngine::open_head(
+            let mut eng = server::oxe_engine::OxeEngine::open_with_policy(
                 std::path::Path::new(&requested_model),
                 head.as_deref(),
                 &cpus,
@@ -1499,6 +1535,8 @@ fn main() {
                 ubatch,
                 n_ctx,
                 depth,
+                None,
+                pressure,
             )
             .unwrap_or_else(|e| {
                 eprintln!("oxe engine: {e}");
