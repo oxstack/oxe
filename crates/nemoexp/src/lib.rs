@@ -7,6 +7,7 @@ mod graph;
 pub mod mxfp4;
 mod pack_cache;
 mod q8;
+mod spin;
 mod stats;
 mod weights;
 #[cfg(feature = "testkit")]

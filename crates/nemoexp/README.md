@@ -18,8 +18,11 @@ oxe-server to change it. Pass `--spec-type none` for plain decode. Set
 
 ## CPU backends
 
-Set `OXE_NEMO_THREADS=8` for eight persistent compute workers. The default
-uses the available CPU count, capped at 64. A separate three-worker pool
+Set `OXE_NEMO_THREADS=8` for eight compute threads including the caller.
+The default uses the available CPU count, capped at eight. On Linux,
+workers spin for up to 1000 µs between jobs before parking. Set
+`OXE_NEMO_SPIN_US=0` to use Rayon, the default on other platforms.
+A separate three-worker pool
 handles cold expert conversion and fallback reads.
 
 - `OXE_NEMO_DENSE_QUANT=bf16` is the default. It retains checkpoint precision

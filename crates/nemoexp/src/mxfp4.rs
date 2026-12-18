@@ -1,4 +1,5 @@
 //! GGML MXFP4 rows. A partial final block still occupies 17 bytes.
+#[cfg(test)]
 use rayon::prelude::*;
 const LUT: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
 
@@ -208,10 +209,9 @@ pub(crate) fn apply(
         })
         .collect();
     let zeros = hidden - masks.iter().map(|m| m.count_ones() as usize).sum::<usize>();
-    y.par_chunks_mut(32)
-        .with_min_len(3)
-        .enumerate()
-        .for_each(|(tile, dst)| single_tile(outputs, scales, codes, a, &masks, tile, dst));
+    crate::spin::par_for(y, 32, 3, |tile, dst| {
+        single_tile(outputs, scales, codes, a, &masks, tile, dst)
+    });
     Ok(zeros)
 }
 
@@ -609,32 +609,32 @@ pub(crate) fn evaluate(jobs: &[Expert<'_>], s: crate::Shape) -> (Vec<crate::Batc
     let mut tasks = Vec::with_capacity(jobs.len() * s.hidden.div_ceil(ROWS));
     for (slot, (a, masks)) in hidden.iter_mut().enumerate() {
         for (i, (rows, mask)) in chunks(a, ROWS).zip(masks.chunks_mut(ROWS / 32)).enumerate() {
-            tasks.push((slot, i, rows, mask));
+            tasks.push((slot, i, rows, mask, 0usize));
         }
     }
     // Build the lane union while the hidden rows are still hot. Count
     // zeros per lane even when multiple lanes activate the same neuron.
-    let zeros = tasks
-        .into_par_iter()
-        .map(|(slot, i, mut rows, masks)| {
-            let job = &jobs[slot];
-            let a = &mut rows[..job.inputs.len()];
-            let up = &job.up[i * ROWS * stride..][..a[0].len() * stride];
-            up_rows(up, stride, &job.inputs, a);
-            let mut zeros = 0;
-            for lane in a {
-                for (active, values) in masks.iter_mut().zip(lane.as_chunks::<32>().0) {
-                    let mut mask = 0u32;
-                    for (j, &v) in values.iter().enumerate() {
-                        mask |= u32::from(v != 0.) << j;
-                    }
-                    zeros += mask.count_zeros() as usize;
-                    *active |= mask;
+    crate::spin::par_for(&mut tasks, 1, 1, |_, task| {
+        let (slot, i, rows, masks, count) = &mut task[0];
+        let (slot, i) = (*slot, *i);
+        let job = &jobs[slot];
+        let a = &mut rows[..job.inputs.len()];
+        let up = &job.up[i * ROWS * stride..][..a[0].len() * stride];
+        up_rows(up, stride, &job.inputs, a);
+        let mut zeros = 0;
+        for lane in a {
+            for (active, values) in masks.iter_mut().zip(lane.as_chunks::<32>().0) {
+                let mut mask = 0u32;
+                for (j, &v) in values.iter().enumerate() {
+                    mask |= u32::from(v != 0.) << j;
                 }
+                zeros += mask.count_zeros() as usize;
+                *active |= mask;
             }
-            zeros
-        })
-        .sum();
+        }
+        *count = zeros;
+    });
+    let zeros = tasks.into_iter().map(|t| t.4).sum();
 
     let mut outputs: Vec<_> = jobs
         .iter()
@@ -646,7 +646,9 @@ pub(crate) fn evaluate(jobs: &[Expert<'_>], s: crate::Shape) -> (Vec<crate::Batc
             tasks.push((slot, i, rows));
         }
     }
-    tasks.into_par_iter().for_each(|(slot, i, mut rows)| {
+    crate::spin::par_for(&mut tasks, 1, 1, |_, task| {
+        let (slot, i, rows) = &mut task[0];
+        let (slot, i) = (*slot, *i);
         let (a, masks) = &hidden[slot];
         let (scales, codes) = jobs[slot].down.split_at(s.hidden * s.latent / 32);
         for t in 0..rows[0].len() / 32 {
@@ -781,9 +783,26 @@ mod tests {
                         (row, zeros)
                     })
                     .collect();
+                let other = crate::spin::test_pool(1000).install(|| {
+                    crate::graph::routed(
+                        &mut cache,
+                        0,
+                        &ids,
+                        &x,
+                        compact,
+                        &mut crate::stats::Stats::default(),
+                        None,
+                    )
+                    .unwrap()
+                });
                 let mut stats = crate::stats::Stats::default();
                 let got = crate::graph::routed(&mut cache, 0, &ids, &x, compact, &mut stats, None)
                     .unwrap();
+                assert!(got
+                    .iter()
+                    .flatten()
+                    .map(|v| v.to_bits())
+                    .eq(other.iter().flatten().map(|v| v.to_bits())));
                 assert_eq!(got.len(), expected.len());
                 assert_eq!(
                     stats.zeros,

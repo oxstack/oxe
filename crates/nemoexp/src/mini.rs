@@ -429,7 +429,7 @@ fn model_with_depth(path: &Path, slots: usize, compact: bool, max_depth: usize) 
         S,
         32,
         max_depth,
-        pool(&[]).unwrap(),
+        crate::spin::Pool::new(pool(&[]).unwrap(), &[], crate::spin::budget().unwrap()).unwrap(),
         false,
         || Some(u64::MAX),
     )
@@ -564,7 +564,7 @@ fn streaming_mtp_both_backends() {
             }
         }
         assert_eq!(plain.preload(&profile).unwrap(), 464);
-        Arc::get_mut(&mut plain.graph.shared).unwrap().pool = Arc::new(
+        Arc::get_mut(&mut plain.graph.shared).unwrap().pool = crate::spin::Pool::Rayon(
             rayon::ThreadPoolBuilder::new()
                 .num_threads(1)
                 .build()
@@ -660,7 +660,7 @@ fn kv_reservations_and_growth() {
         S,
         CHUNK + 1,
         INITIAL_DEPTH,
-        pool(&[]).unwrap(),
+        crate::spin::Pool::new(pool(&[]).unwrap(), &[], crate::spin::budget().unwrap()).unwrap(),
         true,
         || Some(u64::MAX),
     )
@@ -1306,5 +1306,33 @@ fn zero_depth_skips_mtp_and_recycles_logits() {
         assert_eq!(spec.graph.stats.accepts, [1; 3]);
         spec.rewind(1).unwrap();
         assert_eq!(spec.graph.stats.committed, 5);
+    }
+}
+
+#[test]
+fn spin_matches_rayon_through_verify_and_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    for compact in [false, true] {
+        let run = |us| {
+            let mut e = model(dir.path(), 80, compact);
+            Arc::get_mut(&mut e.graph.shared).unwrap().pool = crate::spin::test_pool(us);
+            if std::env::var_os("OXE_NEMO_DRAFT_CONF").is_none() {
+                assert_eq!(e.draft_conf, 0.0)
+            }
+            let prompt = bits(&e.prefill(&[1, 3, 4, 6]).unwrap());
+            let (extra, rows) = e.burst(0, &[], 3).unwrap();
+            assert_eq!(extra.len(), 3);
+            let verified: Vec<_> = rows.iter().map(bits).collect();
+            e.rewind(1).unwrap();
+            let replay = bits(&e.prefill(&[0, 0, 0, 2]).unwrap());
+            let kv: Vec<_> = e.graph.kv.iter().map(|entry| entry.bits()).collect();
+            assert!(kv.iter().any(|row| !row.is_empty()));
+            ((prompt, extra, verified, replay, kv), e.bank.clone())
+        };
+        let (reference, bank) = run(0);
+        let (actual, spin_bank) = run(1000);
+        assert_eq!(reference, actual);
+        assert!(bank == spin_bank);
     }
 }
