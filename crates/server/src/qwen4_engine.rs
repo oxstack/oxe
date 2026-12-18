@@ -2986,6 +2986,8 @@ pub struct Qwen4Engine {
     // Fields drop in order: ctx first (before experts / npu / gpu / model backing buffers are freed).
     ctx: GraphCtx,
     profile_graph: Option<FgOptions>,
+    graph_options: FgOptions,
+    kv_v_q4: bool,
     admission: MetalAdmission,
     _experts: Option<Box<qwen4exp::qwen4_experts::Qwen4Experts>>,
     #[cfg(feature = "flash-npu")]
@@ -3775,6 +3777,8 @@ impl Qwen4Engine {
             logits: vec![0.; qwen4exp::model::N_VOCAB],
             logits_dirty_row: None,
             profile_graph: profile_graph.then_some(graph_options),
+            graph_options,
+            kv_v_q4,
             // Per-node dispatch bypasses the normal executor. Keep diagnostic KV private.
             state_id: if profile_graph { None } else { state_id },
             arith_id,

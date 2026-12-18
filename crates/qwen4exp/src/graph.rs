@@ -339,6 +339,8 @@ kernel_decls! {
     fn fg_model_set_ple_fn(m: *mut FgModel, f: Option<crate::ple_io::PleIoFn>, ud: *mut c_void);
     fn fg_selftest_ple_conv(nth: c_int) -> c_int;
     #[allow(dead_code)]
+    fn fg_selftest_multi(nth: c_int, solo: *mut f32, packed: *mut f32, capacity: usize) -> c_int;
+    #[allow(dead_code)]
     fn fg_selftest_dual_microbatch(nth: c_int) -> c_int;
     #[allow(dead_code)]
     fn fg_selftest_hc_norm_inject(nth: c_int) -> c_int;
@@ -439,6 +441,7 @@ kernel_decls! {
     fn fg_ctx_load_compact(c: *mut FgCtx, buf: *const c_void, pos: u32) -> c_int;
     fn fg_ctx_save_recurrent(c: *const FgCtx, buf: *mut c_void);
     fn fg_ctx_restore_recurrent(c: *mut FgCtx, buf: *const c_void, pos: u32) -> c_int;
+    fn fg_step_multi(ctxs: *mut *mut FgCtx, tokens: *const i32, count: c_int, nth: c_int, logits: *mut *mut f32) -> c_int;
     fn fg_decode_argmax(c: *mut FgCtx, token: i32, n_threads: c_int, fallback: *mut f32, winner: *mut i32) -> c_int;
     fn fg_decode(
         c: *mut FgCtx,
@@ -2350,6 +2353,43 @@ impl GraphCtx {
     pub unsafe fn set_gpu_mm_fn(&mut self, f: Option<NpuMmFn>, ud: *mut c_void, min_tokens: usize) {
         fg_ctx_set_gpu_mm_fn(self.c, f, ud, min_tokens as c_int)
     }
+    /// Commit one independent strict CPU row per context, in caller order.
+    pub fn step_multi(
+        rows: &mut [(&mut GraphCtx, u32, &mut [f32])],
+        threads: usize,
+    ) -> Result<(), String> {
+        let mut contexts = [std::ptr::null_mut(); 8];
+        let mut tokens = [0; 8];
+        let mut outputs = [std::ptr::null_mut(); 8];
+        if !(1..=8).contains(&rows.len()) || !(1..=i32::MAX as usize).contains(&threads) {
+            return Err("invalid Qwen4 multi-chat dimensions".into());
+        }
+        for (i, (ctx, token, out)) in rows.iter_mut().enumerate() {
+            if *token as usize >= crate::model::N_VOCAB || out.len() < crate::model::N_VOCAB {
+                return Err("invalid Qwen4 multi-chat row".into());
+            }
+            contexts[i] = ctx.c;
+            tokens[i] = *token as i32;
+            outputs[i] = out.as_mut_ptr();
+        }
+        // SAFETY: exclusive borrows cover all contexts and full vocabulary outputs.
+        // Native code validates common weights and retains no peer pointers.
+        let rc = unsafe {
+            fg_step_multi(
+                contexts.as_mut_ptr(),
+                tokens.as_ptr(),
+                rows.len() as i32,
+                threads as i32,
+                outputs.as_mut_ptr(),
+            )
+        };
+        match rc {
+            0 => Ok(()),
+            -6 => Err(DECODE_ABORTED.into()),
+            _ => Err(format!("fg_step_multi: {rc}")),
+        }
+    }
+
     pub fn decode(
         &mut self,
         tokens: &[i32],
@@ -3175,11 +3215,49 @@ mod s1_tests {
     }
 
     #[test]
+    #[cfg(target_arch = "aarch64")]
     fn fuse_barrier_hierarchical_stress_selftest() {
         assert!(super::selftest_fuse_barrier());
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
+    #[cfg(target_arch = "aarch64")]
+    fn multi_chat_full_logit_parity() {
+        use sha2::{Digest, Sha256};
+        let vocab = crate::model::N_VOCAB;
+        let mut solo = vec![f32::NAN; 20 * vocab];
+        let mut packed = solo.clone();
+        // SAFETY: the fixture writes 1 + 2 + 4 + 4 + 8 + 1 full vocabulary rows to each buffer.
+        assert_eq!(
+            unsafe {
+                super::fg_selftest_multi(4, solo.as_mut_ptr(), packed.as_mut_ptr(), solo.len())
+            },
+            0
+        );
+        let signature = |row: &[f32]| {
+            let mut hash = Sha256::new();
+            let mut best = 0;
+            for (i, &v) in row.iter().enumerate() {
+                assert!(v.is_finite());
+                if v > row[best] {
+                    best = i;
+                }
+                hash.update(v.to_le_bytes());
+            }
+            (best, hash.finalize())
+        };
+        for (i, (a, b)) in solo
+            .chunks_exact(vocab)
+            .zip(packed.chunks_exact(vocab))
+            .enumerate()
+        {
+            assert_eq!(signature(a), signature(b), "row {i}");
+        }
+    }
+
+    #[test]
+    #[cfg(target_arch = "aarch64")]
     fn dual_microbatch_parity_1t_and_8t() {
         assert_eq!(
             unsafe { super::fg_selftest_dual_microbatch(1) },
@@ -3194,6 +3272,7 @@ mod s1_tests {
     }
 
     #[test]
+    #[cfg(target_arch = "aarch64")]
     fn compact_idx_and_scratch_release_1t_and_8t() {
         assert_eq!(
             unsafe { super::fg_selftest_compact_idx(1) },
@@ -3428,6 +3507,7 @@ mod s1_tests {
     }
 
     #[test]
+    #[cfg(target_arch = "aarch64")]
     fn ex_pool_executor_bitwise_parity_and_affinity_preservation() {
         let allowed = sched::allowed_cpus().max(1);
         #[cfg(target_os = "linux")]
@@ -3474,6 +3554,7 @@ mod s1_tests {
     }
 
     #[test]
+    #[cfg(target_arch = "aarch64")]
     fn selftest_qsa_skip_iq_short_ctx_boundary_tree_rewind() {
         assert_eq!(
             unsafe { super::fg_selftest_qsa_skip_iq(1) },
@@ -3488,6 +3569,7 @@ mod s1_tests {
     }
 
     #[test]
+    #[cfg(target_arch = "aarch64")]
     fn v0517_qwen4_0ulp_parity() {
         for nth in [1, 4, 8] {
             assert_eq!(
@@ -3499,6 +3581,7 @@ mod s1_tests {
     }
 
     #[test]
+    #[cfg(target_arch = "aarch64")]
     fn v0518_qsa_position_bucket_0ulp_parity() {
         for nth in [1, 4, 8] {
             assert_eq!(
@@ -3510,6 +3593,7 @@ mod s1_tests {
     }
 
     #[test]
+    #[cfg(target_arch = "aarch64")]
     fn v0517_pf_expert_lut4_vl_16lane_0ulp_parity() {
         use crate::ffi::{pf_expert_lut4_vl, pf_expert_lut4_vl_gate_up, pf_lut4_transcode_rows, W};
         use std::ffi::c_int;

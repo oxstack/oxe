@@ -1874,6 +1874,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_arch = "aarch64")]
     fn v0516_qsa_nvme_pager_0ulp_parity_end_to_end() {
         let dir = preferred_nvme_test_dir();
         for &(kv_v_q4, nth) in &[(true, 1usize), (true, 4usize), (false, 4usize)] {
@@ -2289,6 +2290,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_arch = "aarch64")]
     fn v0519_qsa_4k_pool_aligned_0ulp_parity_end_to_end() {
         assert_eq!(DEFAULT_TOKENS_PER_PAGE, QWEN4_KPOOL);
         assert_eq!(

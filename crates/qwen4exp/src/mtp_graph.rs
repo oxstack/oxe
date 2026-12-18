@@ -1002,7 +1002,7 @@ pub fn selftest_tree(nth: usize) -> bool {
     unsafe { fg_selftest_tree(nth as c_int) == 0 }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_arch = "aarch64"))]
 mod tests {
     #[test]
     fn mtp_selftest_two_bank_gdn_bitwise() {
