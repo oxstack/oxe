@@ -1796,3 +1796,163 @@ fn cancel_between_mixer_tiles() {
         reference.reset();
     }
 }
+
+#[cfg(test)]
+fn fleet_parity(mode: mesh_fleet::Mode, compact: bool, quic: bool) {
+    use mesh_fleet::Node;
+    use oxe_mesh::nemo::{Link, Quic};
+    use oxe_mesh::wire::{endpoint, Network, ALPN};
+    use std::net::{TcpListener, TcpStream};
+    let dir = tempfile::tempdir().unwrap();
+    let path = if compact {
+        write_st(dir.path(), fixtures().0);
+        dir.path().to_owned()
+    } else {
+        let path = dir.path().join("fleet.gguf");
+        write_gg(&path, fixtures().1);
+        path
+    };
+    // The standalone reference can read BF16 embeddings on demand.
+    // Give it an independent checkpoint so only the fleet loses access.
+    let reference_dir = tempfile::tempdir().unwrap();
+    let mut reference = if compact {
+        write_st(reference_dir.path(), fixtures().0);
+        model(reference_dir.path(), 464, Q8)
+    } else {
+        model(&path, 464, Bf16)
+    };
+    let compact = if compact { Q8 } else { Bf16 };
+    assert!(Node::load(&path, 32, 0, mode, false, S, compact).is_err());
+    let node = |worker| Node::load(&path, 32, 32 << 30, mode, worker, S, compact).unwrap();
+    let a = node(false);
+    let b = node(true);
+    // Any fleet fallback to checkpoint reads after startup must fail.
+    for (block, (_, w)) in reference.graph.shared.plan.blocks.iter().enumerate() {
+        let mut arena = reference.graph.shared.lock().unwrap();
+        for (id, expert) in w.experts.iter().enumerate() {
+            arena
+                .cache
+                .admit_hint(block * S.experts + id, &expert.load(S).unwrap());
+        }
+    }
+    for file in fs::read_dir(dir.path()).unwrap() {
+        fs::OpenOptions::new()
+            .write(true)
+            .open(file.unwrap().path())
+            .unwrap()
+            .set_len(0)
+            .unwrap();
+    }
+    let runtime;
+    let endpoints;
+    let connections;
+    let (link, worker) = if quic {
+        runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        endpoints = runtime.block_on(async {
+            (
+                endpoint(&Network::Local).await.unwrap(),
+                endpoint(&Network::Local).await.unwrap(),
+            )
+        });
+        let (client, server) = runtime.block_on(async {
+            tokio::join!(endpoints.0.connect(endpoints.1.addr(), ALPN), async {
+                endpoints.1.accept().await.unwrap().await
+            })
+        });
+        connections = (client.unwrap(), server.unwrap());
+        let server = connections.1.clone();
+        let (tx, rx) = runtime.block_on(connections.0.open_bi()).unwrap();
+        let handle = runtime.handle().clone();
+        let link = Link::new(Quic(handle.clone(), tx, rx), [7; 32], false);
+        // QUIC exposes the incoming stream only after the first write.
+        let worker = std::thread::spawn(move || {
+            let (tx, rx) = handle.block_on(server.accept_bi()).unwrap();
+            b.serve(Link::new(Quic(handle, tx, rx), [7; 32], true))
+        });
+        (link, worker)
+    } else {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let server = listener.accept().unwrap().0;
+        for socket in [&client, &server] {
+            socket.set_nodelay(true).unwrap();
+            socket
+                .set_read_timeout(Some(std::time::Duration::from_secs(30)))
+                .unwrap();
+        }
+        let worker = std::thread::spawn(move || b.serve(Link::new(server, [7; 32], true)));
+        (Link::new(client, [7; 32], false), worker)
+    };
+    let mut fleet = a.connect(link).unwrap();
+    let prompt = [1, 3, 4, 6, 3, 2, 1, 6, 5];
+    assert_eq!(
+        bits(&fleet.prefill(&prompt).unwrap()),
+        bits(&reference.prefill(&prompt).unwrap())
+    );
+    for keep in [2, 0, 4] {
+        let t = fleet.propose(0).unwrap();
+        assert_eq!(
+            t,
+            mesh_fleet::compute(&mut reference, |e, cache| e.propose(cache, 0, &[], 3)).unwrap()
+        );
+        assert_eq!(t.len(), 4);
+        let rows = fleet.verify(&t).unwrap();
+        assert!(fleet.commit(5).is_err());
+        let snapshot = reference.snapshot();
+        for (row, &id) in rows.iter().zip(&t) {
+            let expected = reference.prefill(&[id]).unwrap();
+            assert_eq!(bits(row), bits(&expected));
+            assert_eq!(winner(row), winner(&expected));
+        }
+        reference.restore(&snapshot).unwrap();
+        if keep > 0 {
+            reference.prefill(&t[..keep]).unwrap();
+        }
+        fleet.commit(keep).unwrap();
+        assert_eq!(fleet.tokens(), reference.tokens());
+        assert_eq!(
+            bits(&fleet.prefill(&[5]).unwrap()),
+            bits(&reference.prefill(&[5]).unwrap())
+        );
+    }
+    let (extra, rows) = reference.burst(0, &[0, 1, 0], 3).unwrap();
+    assert_eq!(
+        fleet.greedy(&[0, 0, 1, 0]).unwrap(),
+        (extra.len() + 1, winner(rows.last().unwrap()))
+    );
+    assert_eq!(fleet.tokens(), reference.tokens());
+    fleet.close().unwrap();
+    worker.join().unwrap().unwrap();
+}
+#[test]
+fn layer_split_bitwise() {
+    for quic in [false, true] {
+        fleet_parity(mesh_fleet::Mode::LayerSplit { split: 20 }, false, quic)
+    }
+}
+
+#[test]
+fn latent_expert_parallel_bitwise() {
+    for quic in [false, true] {
+        fleet_parity(
+            mesh_fleet::Mode::LatentExpertParallel { first_remote: 8 },
+            false,
+            quic,
+        )
+    }
+}
+
+#[test]
+fn latent_expert_parallel_q8_bitwise() {
+    for quic in [false, true] {
+        fleet_parity(
+            mesh_fleet::Mode::LatentExpertParallel { first_remote: 8 },
+            true,
+            quic,
+        )
+    }
+}

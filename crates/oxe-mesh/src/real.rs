@@ -55,6 +55,7 @@ impl GgufWorker {
     }
 }
 pub struct ModelStage {
+    context: usize,
     backend: Backend,
     range: LayerRange,
     total: usize,
@@ -134,6 +135,18 @@ pub fn layer_count(path: &Path) -> Result<usize> {
 }
 impl ModelStage {
     pub fn open(path: &Path, layers: Range<usize>, greedy: bool) -> Result<Self> {
+        Self::open_with_context(path, layers, greedy, CONTEXT)
+    }
+    /// Both peers must select the same context. Keep the small default for existing callers.
+    pub fn open_with_context(
+        path: &Path,
+        layers: Range<usize>,
+        greedy: bool,
+        context: usize,
+    ) -> Result<Self> {
+        if !(1..=1_048_576).contains(&context) {
+            return Err("invalid mesh context".into());
+        }
         let range = LayerRange::new(layers.start, layers.end, layer_count(path)?);
         // Only the driver needs to interpret token IDs. Workers authenticate
         // the original checkpoint bytes without expanding the vocabulary.
@@ -143,9 +156,9 @@ impl ModelStage {
             Err("edge draft requires an embedding stage".into())
         };
         if is_gguf(path) {
-            return Self::gguf(path, range, greedy, tokenizer);
+            return Self::gguf(path, range, greedy, tokenizer, context);
         }
-        let shard = LayerShard::open(path, range, CONTEXT)?;
+        let shard = LayerShard::open(path, range, context)?;
         if wire::frame_rows(shard.width()) < 16 || wire::frame_rows(shard.vocab()) == 0 {
             return Err("unsupported mesh dimensions".into());
         }
@@ -182,6 +195,7 @@ impl ModelStage {
             tokenizer,
             backend: Backend::Mlx(Box::new(shard)),
             greedy,
+            context,
         })
     }
     fn gguf(
@@ -189,6 +203,7 @@ impl ModelStage {
         range: LayerRange,
         greedy: bool,
         tokenizer: Result<TokenizerIdentity>,
+        context: usize,
     ) -> Result<Self> {
         use std::sync::mpsc::sync_channel;
         let path = path.to_owned();
@@ -201,7 +216,7 @@ impl ModelStage {
             .name("gguf-stage".into())
             .spawn(move || {
                 let run = || -> Result<()> {
-                    let weights = GgufWeights::open(&path, range, CONTEXT)?;
+                    let weights = GgufWeights::open(&path, range, context)?;
                     let mut stage = weights.stage()?;
                     let width = stage.desc().n_embd;
                     let vocab = stage.desc().n_vocab;
@@ -294,6 +309,7 @@ impl ModelStage {
             tokenizer,
             fingerprint,
             greedy,
+            context,
         })
     }
     pub fn tokens(&mut self, ids: &[u32]) -> Result<Vec<f32>> {
@@ -397,7 +413,7 @@ impl Worker for ModelStage {
             model: self.fingerprint.clone(),
             tokenizer: self.prepare_tokenizer.clone(),
             layers,
-            context: CONTEXT,
+            context: self.context,
             strict: true,
             backend: if matches!(self.backend, Backend::Gguf(_)) {
                 format!(
@@ -587,6 +603,7 @@ impl ModelMesh {
 /// Optional edge model. Its logits only propose tokens. The target always
 /// supplies the first mismatch and the bonus token after a fully accepted draft.
 pub struct EdgeDraft {
+    context: usize,
     backend: DraftBackend,
 }
 enum DraftBackend {
@@ -603,7 +620,7 @@ impl EdgeDraft {
         let backend = if is_gguf(path) {
             let total = layer_count(path)?;
             let range = LayerRange::new(0, total, total);
-            let stage = ModelStage::gguf(path, range, false, Ok(draft))?;
+            let stage = ModelStage::gguf(path, range, false, Ok(draft), target.context)?;
             if stage.vocab != target.vocab {
                 return Err("draft vocabulary mismatch".into());
             }
@@ -613,10 +630,13 @@ impl EdgeDraft {
             if model.desc.n_vocab != target.vocab {
                 return Err("draft vocabulary mismatch".into());
             }
-            let cache = model.cache(CONTEXT)?;
+            let cache = model.cache(target.context)?;
             DraftBackend::Mlx(Box::new(model), cache)
         };
-        Ok(Self { backend })
+        Ok(Self {
+            backend,
+            context: target.context,
+        })
     }
     fn pos(&self) -> usize {
         match &self.backend {
@@ -637,21 +657,17 @@ impl EdgeDraft {
         }
     }
     pub fn prefill(&mut self, prompt: &[u32]) -> Result<()> {
-        if prompt.is_empty() || prompt.len() > CONTEXT {
+        if prompt.is_empty() || prompt.len() > self.context {
             return Err("invalid draft prompt length".into());
         }
         self.rewind(0)?;
-        let batch = match self.backend {
-            DraftBackend::Mlx(..) => CONTEXT,
-            DraftBackend::Gguf(_) => 16,
-        };
-        for chunk in prompt.chunks(batch) {
+        for chunk in prompt.chunks(16) {
             self.forward(chunk)?;
         }
         Ok(())
     }
     pub fn propose(&mut self, base: usize, seed: u32, k: usize) -> Result<Vec<u32>> {
-        if self.pos() != base || k > 15 || k >= CONTEXT - base {
+        if self.pos() != base || k > 15 || k >= self.context.saturating_sub(base) {
             return Err("invalid draft position or width".into());
         }
         let mut input = vec![seed];

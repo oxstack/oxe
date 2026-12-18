@@ -10,6 +10,7 @@ testkit = ["dep:tempfile"]
 
 [dependencies]
 tempfile = { version = "3", optional = true }
+oxe-mesh = { path = "../oxe-mesh" }
 gguf = { path = "../gguf" }
 int8-gemm = { path = "../int8-gemm" }
 sched = { path = "../sched" }
@@ -24,6 +25,7 @@ bytemuck = "1"
 crc32fast = "1.5"
 
 [dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 model = { path = "../model" }
 tempfile = "3"
 

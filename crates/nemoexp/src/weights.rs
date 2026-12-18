@@ -551,6 +551,7 @@ pub(crate) struct Weights {
     pub experts: Vec<Expert>,
 }
 pub(crate) struct Plan {
+    pub fleet: bool,
     // Routed expert packs are independent of dense quantization, unlike snapshots.
     pub checkpoint_fingerprint: [u8; 32],
     pub fingerprint: [u8; 32],
@@ -577,11 +578,26 @@ impl Files {
         load: bool,
         dense: DenseQuantMode,
     ) -> Result<Plan> {
+        self.partition(desc, s, load, dense, None)
+    }
+    pub(crate) fn partition(
+        &self,
+        desc: &Descriptor,
+        s: Shape,
+        load: bool,
+        dense: DenseQuantMode,
+        fleet_layers: Option<std::ops::Range<usize>>,
+    ) -> Result<Plan> {
+        // A fleet partition must remain usable after the checkpoint goes
+        // offline. Charge its embedding table during admission as well.
+        let fleet = fleet_layers.is_some();
+        let layers = fleet_layers.unwrap_or(0..41);
         let mut hash = blake3::Hasher::new();
         hash.update(b"Nano plan v1");
         hash.update(&self.fingerprint);
         hash.update(dense.name().as_bytes());
         let mut plan = Plan {
+            fleet,
             checkpoint_fingerprint: self.fingerprint,
             fingerprint: *hash.finalize().as_bytes(),
             blocks: vec![],
@@ -597,6 +613,10 @@ impl Files {
             .enumerate()
             .chain([(41, &desc.mtp)])
         {
+            if b < 41 && !layers.contains(&b) && !layers.is_empty() {
+                plan.blocks.push((block, Weights::default()));
+                continue;
+            }
             let draft = b == 40;
             let root = b == 41;
             let stage = b + desc.trunk[..b.min(40)]
@@ -612,6 +632,11 @@ impl Files {
             };
             let mut w = Weights::default();
             let mut add = |key: &str, raw: &str, r: usize, c: usize, op: Transform| -> Result<()> {
+                // Empty range denotes an expert-only worker. The first
+                // stage needs the embedding but never the vocabulary head.
+                if layers.is_empty() || (root && layers.end <= 40 && key != "token_embd") {
+                    return Ok(());
+                }
                 let gg = format!(
                     "{}{}{}",
                     if root {
@@ -667,7 +692,7 @@ impl Files {
                 } else {
                     dense.policy(key, block.mixer, t.kind, c)
                 };
-                let disk = key == "token_embd" && t.kind == Kind::Bfloat;
+                let disk = !fleet && key == "token_embd" && t.kind == Kind::Bfloat;
                 let blocks = r.checked_mul(c / 32).ok_or("block count overflow")?;
                 let bytes = match policy {
                     MatrixPolicy::Rotated => blocks.checked_mul(crate::q4::BYTES),
@@ -895,7 +920,7 @@ impl Files {
                 }
                 Ffn::None => {}
             }
-            if load && self.st && block.mixer == Mixer::Gdp {
+            if load && !layers.is_empty() && self.st && block.mixer == Mixer::Gdp {
                 let conv = ["q_conv", "k_conv", "v_conv"]
                     .into_iter()
                     .flat_map(|k| w.v.remove(k).unwrap())
@@ -920,7 +945,7 @@ fn dense_mode(value: Option<&str>) -> Result<DenseQuantMode> {
     }
 }
 
-fn compact() -> Result<DenseQuantMode> {
+pub(crate) fn compact() -> Result<DenseQuantMode> {
     let value = std::env::var_os("OXE_NEMO_DENSE_QUANT");
     dense_mode(value.as_deref().map(|v| v.to_str().unwrap_or_default()))
 }
