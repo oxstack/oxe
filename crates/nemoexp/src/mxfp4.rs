@@ -263,21 +263,27 @@ mod neon {
         }
     }
     #[inline]
-    pub(super) fn axpy(code: &[u8], s: &[f32; 32], v: f32, out: &mut [f32]) {
+    pub(super) fn axpy(code: &[u8], s: &[f32; 32], v: f32, out: &mut [f32; 32]) {
         assert_eq!(code.len(), 16);
         // SAFETY: one complete code tile and four floats per scale/output slice.
         unsafe {
-            for ((q, scale), y) in unpack(code.as_ptr())
-                .into_iter()
-                .zip(s.as_chunks::<4>().0.iter())
-                .zip(out.as_chunks_mut::<4>().0.iter_mut())
-            {
-                let weight = vmulq_f32(q, vld1q_f32(scale.as_ptr()));
-                vst1q_f32(
-                    y.as_mut_ptr(),
-                    vaddq_f32(vld1q_f32(y.as_ptr()), vmulq_n_f32(weight, v)),
-                );
-            }
+            let q = unpack(code.as_ptr());
+            // Spell out all eight groups so LLVM retains the decoded tile in
+            // registers even when this loop is inlined into a sparse walk.
+            let mut update = |i: usize| {
+                let scale = vld1q_f32(s[i * 4..].as_ptr());
+                let y = out[i * 4..].as_mut_ptr();
+                let weight = vmulq_f32(q[i], scale);
+                vst1q_f32(y, vaddq_f32(vld1q_f32(y), vmulq_n_f32(weight, v)));
+            };
+            update(0);
+            update(1);
+            update(2);
+            update(3);
+            update(4);
+            update(5);
+            update(6);
+            update(7);
         }
     }
 }
