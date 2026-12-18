@@ -519,7 +519,8 @@ impl NpuCtx {
             .is_ok_and(|v| v.trim().eq_ignore_ascii_case("off"))
             && backend.supports_full_pass();
         Ok(NpuCtx {
-            weight_slot_limit: usize::MAX,
+            // Keep one slot spare after two inputs, one output and a batch command.
+            weight_slot_limit: crate::MAX_SLOTS - 1 - 3 - 1,
             full_pass,
             vtcm_ffn: std::env::var("OXN_WAVE18_FFN").is_ok_and(|s| s == "1")
                 && backend.supports_vtcm_ffn(),
@@ -2527,6 +2528,17 @@ impl NpuCtx {
         preferred_session: Option<usize>,
         blob_lens: &[usize],
     ) -> Result<Option<usize>, String> {
+        self.reserve_blobs(preferred_session, blob_lens, None)
+    }
+
+    // Single linears can fall back to CPU. Record the simulated best-fit choices
+    // so a later, smaller slab cannot change placement when packing begins.
+    fn reserve_blobs(
+        &mut self,
+        preferred_session: Option<usize>,
+        blob_lens: &[usize],
+        mut placement: Option<&mut Vec<usize>>,
+    ) -> Result<Option<usize>, String> {
         if self.packing_failed {
             return Err("npu: discard context after packing failure".into());
         }
@@ -2564,6 +2576,9 @@ impl NpuCtx {
         'session_try: for &session in &cand_sessions {
             let mut be = self.backend.lock().expect("npu backend");
             let s = &mut self.sess[session];
+            if let Some(plan) = &mut placement {
+                plan.clear();
+            }
             let saved_slab = s.weight_slab_bytes;
             let mut sim_used: Vec<(usize, usize)> =
                 s.weights.iter().map(|w| (w.used, w.buf.len)).collect();
@@ -2580,10 +2595,13 @@ impl NpuCtx {
                     .min_by_key(|&(slack, wi)| (slack, wi))
                     .map(|(_, wi)| wi);
                 if let Some(wi) = fit {
+                    if let Some(plan) = &mut placement {
+                        plan.push(wi);
+                    }
                     sim_used[wi].0 = align_up(sim_used[wi].0) + len;
                     continue;
                 }
-                if s.alloc_full {
+                if s.alloc_full || s.weights.len() >= self.weight_slot_limit {
                     failed = Some((
                         format!("npu: session {session} weight mappings exhausted"),
                         16 << 20,
@@ -2622,6 +2640,9 @@ impl NpuCtx {
                 match got {
                     Some(buf) => {
                         s.weights.push(WeightBuf { buf, used: 0 });
+                        if let Some(plan) = &mut placement {
+                            plan.push(sim_used.len());
+                        }
                         sim_used.push((len, buf.len));
                         newly_allocated += 1;
                     }
@@ -2650,6 +2671,9 @@ impl NpuCtx {
                 continue 'session_try;
             }
             return Ok(Some(session));
+        }
+        if placement.is_some() {
+            return Ok(None);
         }
         Err(last_alloc_err.unwrap_or_else(|| "npu: weight mappings exhausted".into()))
     }
@@ -2691,125 +2715,33 @@ impl NpuCtx {
                 blob_lens.push(nt * strip);
             }
         }
-        let cap = self.cfg.budget_bytes / self.sess.len();
-        let mut cand_sessions: Vec<usize> = self
-            .sess
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| bytes <= cap.saturating_sub(s.weight_bytes))
-            .map(|(i, _)| i)
-            .collect();
-        cand_sessions.sort_by_key(|&i| {
-            let s = &self.sess[i];
-            let not_pref = usize::from(preferred_session != Some(i));
-            let blocked = usize::from(s.alloc_full && !Self::blobs_fit_existing(s, &blob_lens));
-            let tie = if preferred_session.is_some() {
-                i
-            } else {
-                s.weight_bytes
-            };
-            (blocked, not_pref, tie)
-        });
-        if cand_sessions.is_empty() {
-            return self.stay_on_cpu();
-        }
-        let threads = self.pack_threads();
-        self.packing_failed = true; // cleared only after all allocations and workers succeed
         let t_pack = Instant::now();
+        let mut plan = Vec::with_capacity(blob_lens.len());
+        let Some(session) = self.reserve_blobs(preferred_session, &blob_lens, Some(&mut plan))?
+        else {
+            return self.stay_on_cpu();
+        };
+        let threads = self.pack_threads();
+        self.packing_failed = true;
         let mut workers_used = 0;
-        let mut blobs = Vec::with_capacity(nchunks * parts.len());
-        let mut chosen_session = cand_sessions[0];
-        let ns = self.sess.len();
-        let mut last_alloc_err: Option<String> = None;
-        'session_try: for &session in &cand_sessions {
-            chosen_session = session;
-            blobs.clear();
-            let mut be = self.backend.lock().expect("npu backend");
+        let mut blobs = Vec::with_capacity(plan.len());
+        {
+            let _backend = self.backend.lock().expect("npu backend");
             let s = &mut self.sess[session];
             for c in 0..nchunks {
                 for &(ot0, nt) in &parts {
                     let len = nt * strip;
-                    // best fit over this session's weight buffers (reclaims slack pockets), else a new buffer
-                    let fit = s
-                        .weights
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(i, w)| {
-                            let off = align_up(w.used);
-                            w.buf.len.checked_sub(off + len).map(|slack| (slack, i))
-                        })
-                        .min_by_key(|&(slack, i)| (slack, i))
-                        .map(|(_, i)| i);
-                    let (wi, off) = match fit {
-                        Some(i) => (i, align_up(s.weights[i].used)),
-                        None => {
-                            if s.alloc_full || s.weights.len() >= self.weight_slot_limit {
-                                last_alloc_err = Some(format!(
-                                    "npu: session {session} weight mappings exhausted"
-                                ));
-                                if blobs.is_empty() {
-                                    continue 'session_try;
-                                }
-                                return Err(last_alloc_err.unwrap());
-                            }
-                            let min_slab = align_up_page(len)
-                                .max(16 << 20)
-                                .next_power_of_two()
-                                .min(WEIGHT_BYTES);
-                            let mut slab = s.weight_slab_bytes.max(min_slab).min(WEIGHT_BYTES);
-                            let mut got = None;
-                            let mut err_msg = String::new();
-                            loop {
-                                match be.be.alloc(session, slab) {
-                                    Ok(buf) => {
-                                        // On single-session (`ns == 1`), do not permanently latch
-                                        // slab size below 64 MiB after a transient single-slab failure.
-                                        s.weight_slab_bytes = if ns == 1 {
-                                            slab.max((64 << 20).min(s.weight_slab_bytes))
-                                        } else {
-                                            slab
-                                        };
-                                        got = Some(buf);
-                                        break;
-                                    }
-                                    Err(e) => {
-                                        err_msg = e;
-                                        if slab <= min_slab {
-                                            break;
-                                        }
-                                        slab = (slab / 2).max(min_slab);
-                                    }
-                                }
-                            }
-                            match got {
-                                Some(buf) => {
-                                    s.weights.push(WeightBuf { buf, used: 0 });
-                                    (s.weights.len() - 1, 0)
-                                }
-                                None => {
-                                    s.alloc_full = true;
-                                    last_alloc_err = Some(err_msg);
-                                    if blobs.is_empty() {
-                                        continue 'session_try;
-                                    }
-                                    return Err(last_alloc_err.unwrap());
-                                }
-                            }
-                        }
-                    };
-                    let w = &mut s.weights[wi];
+                    let w = &mut s.weights[plan[blobs.len()]];
+                    let off = align_up(w.used);
+                    if len > w.buf.len.saturating_sub(off) {
+                        return Err("npu: invalid reserved weight range".into());
+                    }
                     w.used = off + len;
                     // SAFETY: [off, off + len) lies inside the buffer (checked by the fit test) and is ours. The
                     // slice is the only reference to these bytes while it lives (this loop iteration only), and
                     // nothing else touches the backend buffers: the backend lock is held.
                     let dst = unsafe { std::slice::from_raw_parts_mut(w.buf.ptr.add(off), len) };
-                    let packed_workers = match pack(dst, kc, c, ot0, threads, &self.pack_cpus) {
-                        Ok(n) => n,
-                        Err(e) => {
-                            self.packing_failed = true;
-                            return Err(e);
-                        }
-                    };
+                    let packed_workers = pack(dst, kc, c, ot0, threads, &self.pack_cpus)?;
                     workers_used = workers_used.max(packed_workers);
                     blobs.push(NpuBlob {
                         slot: w.buf.slot,
@@ -2822,13 +2754,7 @@ impl NpuCtx {
                     });
                 }
             }
-            last_alloc_err = None;
-            break 'session_try;
         }
-        if let Some(e) = last_alloc_err {
-            return Err(e);
-        }
-        let session = chosen_session;
         self.sess[session].weight_bytes += bytes;
         self.packing_failed = false;
         let mut st = self.stats.lock().expect("npu stats");
@@ -5976,6 +5902,47 @@ mod tests {
         let lx = leg_ctx.act_zero_pad(0, 0, t, k, k).unwrap();
         let lm = leg_ctx.act_zero_pad(0, 1, t, ff, ff).unwrap();
         assert!(leg_ctx.run_swiglu_and_down(&l_gu, &l_dn, &lx, &lm).is_err());
+    }
+
+    #[test]
+    fn weight_slots_leave_batch_and_spare() {
+        let mut ctx = emu_ctx(512 << 20, 1);
+        assert_eq!(ctx.weight_slot_limit, 27);
+        assert!(ctx.weight_slot_limit + 3 + 1 < crate::MAX_SLOTS);
+        for _ in 0..ctx.weight_slot_limit {
+            let buf = ctx.alloc_aux_buf(0, 4096).unwrap();
+            ctx.sess[0].weights.push(WeightBuf { buf, used: buf.len });
+        }
+        assert!(ctx
+            .add_linear("limited", &[0; 34 * 32], 32, 32, None)
+            .unwrap()
+            .is_none());
+        assert_eq!(ctx.sess[0].weights.len(), 27);
+        assert_eq!(ctx.stats().cpu_linears, 1);
+        assert_eq!(ctx.alloc_batch_cmd_buf(0).unwrap().slot, 30);
+    }
+
+    #[test]
+    fn slab_failure_before_second_chunk_preserves_first_chunk_space() {
+        let mut ctx = emu_ctx(512 << 20, 1);
+        let mut be = ctx.backend.lock().unwrap();
+        let buf = be.be.alloc(0, 4096).unwrap();
+        ctx.sess[0].weights.push(WeightBuf { buf, used: 0 });
+        // Force all subsequent slab requests to fail inside the emulator.
+        for _ in 4..crate::MAX_SLOTS {
+            be.be.alloc(0, 4096).unwrap();
+        }
+        drop(be);
+        assert!(ctx
+            .add_linear("large", &[0; 34 * 32 * 4], 32, 128, None)
+            .unwrap()
+            .is_none());
+        assert_eq!(ctx.sess[0].weights[0].used, 0);
+        assert_eq!(ctx.stats().cpu_linears, 1);
+        assert!(ctx
+            .add_linear("small", &[0; 34 * 32], 32, 32, None)
+            .unwrap()
+            .is_some());
     }
 
     #[test]
