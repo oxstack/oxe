@@ -1,5 +1,7 @@
 # Qwen4 agent turns on Apple M4 Pro
 
+The [rebased release check](V091-M4-PRO-REBASE.md) supersedes the cold-edit diagnosis and reports two three-pass sweeps plus a balancing pair. The original agent timings below remain historical.
+
 [Preview 1fd35988](https://github.com/oxstack/oxe/commit/1fd359888007377d817b326b36ebff35b542557c) won **5 of 8** agent turns against llama.cpp v1.2.0. Both edits used recurrent checkpoints. Both appends still lost and the 8K restart trailed by 25 ms. The requested 8/8 and zero-regression gates remain open. [Raw timings, hashes and per-pass results](V091-M4-PRO-AGENT-8FOR8.json) include the unsuccessful comparisons.
 
 ## Agent turns
