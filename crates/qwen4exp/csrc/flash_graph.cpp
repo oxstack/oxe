@@ -312,6 +312,7 @@ struct Qwen4LaneBucket {
 
 #if defined(__APPLE__)
 extern "C" bool fg_metal_qwen_enabled();
+extern "C" unsigned fg_metal_chain_limit();
 extern "C" bool fg_metal_qsa(ggml_tensor *);
 #endif
 struct Qwen4AttnShared {
@@ -381,6 +382,7 @@ struct fg_ctx {
 #ifdef __APPLE__
     MetalStep *step=nullptr;
     bool stepVerify=false;
+    bool strictGreedy=false;
     bool forceOwnedKv=false;
     unsigned stepWidths=0;
 #endif
@@ -9763,7 +9765,7 @@ static void fg_gdn_x4_cpu(ggml_tensor * dst, int ith, int nth, void * ud) {
 static void fg_gdn_x4_op(ggml_tensor * dst, int ith, int nth, void * ud) {
 #if defined(__APPLE__)
     const auto *v = dst->src[2];
-    if (v->ne[2] >= 128 && v->ne[2] <= 6144 && v->ne[0] == 128 && v->ne[1] == 32 &&
+    if (v->ne[2] >= 128 && v->ne[2] <= fg_metal_chain_limit() && v->ne[0] == 128 && v->ne[1] == 32 &&
         v->ne[3] == 1 && dst->src[0]->ne[1] == 16 && (uintptr_t)ud > 64u) {
         const auto *gu = static_cast<const fg_ctx::GdnOpUd *>(ud);
         const char *audit = std::getenv(WY_AUDIT_ENV);
@@ -17777,7 +17779,8 @@ static int fg_decode_impl(fg_ctx * c, const int32_t * tokens, int n_tokens, int 
     ggml_backend_cpu_set_n_threads(c->backend, n_threads);
     bool metal_chain=false;
 #if defined(__APPLE__)
-    metal_chain=p0==0 && c->fresh && (vmode==0 || vmode==2) && !dump && n_tokens>=128 && n_tokens<=6144 &&
+    metal_chain=(vmode==0 || vmode==2) && !dump && n_cells<=fg_metal_chain_limit() &&
+                ((p0==0 && c->fresh && n_tokens>=128) || (p0>0 && !c->fresh && n_tokens>=24 && fg_metal_chain_limit()>16384)) &&
                 c->expert_fn && m.shape.layers==40 && fg_metal_qwen_enabled();
 #endif
     if (c->opts.profile) {
@@ -17829,7 +17832,7 @@ static int fg_decode_impl(fg_ctx * c, const int32_t * tokens, int n_tokens, int 
             e.first += 64;
             e.second += ms;
         }
-    } else if (c->opts.executor && dslot && (dslot->ex_built ? dslot->ex_ok && dslot->ex_nth == n_threads : true) &&
+    } else if (!metal_chain && c->opts.executor && dslot && (dslot->ex_built ? dslot->ex_ok && dslot->ex_nth == n_threads : true) &&
                (dslot->ex_built || (ex_build(c, gf, n_threads), dslot->ex_ok))) {
         if (!ex_run(c, gf)) {
             c->fused_am.active = false;
@@ -17869,7 +17872,7 @@ static int fg_decode_impl(fg_ctx * c, const int32_t * tokens, int n_tokens, int 
         const ggml_status st =
 #if defined(__APPLE__)
             metal_chain ?
-            chain_compute(c,gf,n_tokens,g.h_src) :
+            chain_compute(c,gf,n_tokens,p0,g.h_src) :
 #endif
             ggml_backend_graph_compute(c->backend,gf);
         if (st != GGML_STATUS_SUCCESS) {

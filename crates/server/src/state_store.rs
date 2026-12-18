@@ -823,6 +823,39 @@ fn open_checked(
     Ok((r, len, sum))
 }
 
+// A cold restore has no live prefix to skip. Keep at most four 4 MiB
+// readers in flight. Each checksum covers the exact bytes later consumed
+// by the engine. A short read or unavailable worker takes the ordinary
+// checked path, which also owns error reporting and bad-file eviction.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn prefetch_blocks(
+    dir: &Path,
+    id: &str,
+    blocks: &[(String, String)],
+    first: usize,
+    expected: usize,
+) -> [Option<BufReader<fs::File>>; 4] {
+    std::thread::scope(|scope| {
+        let jobs: [_; 4] = std::array::from_fn(|offset| {
+            let i = first + offset;
+            let (h, c) = blocks.get(i)?;
+            std::thread::Builder::new()
+                .spawn_scoped(scope, move || {
+                    let path = block_path_in(dir, h, c);
+                    let (reader, len, sum) =
+                        open_checked(&path, MAGIC_BLOCK, id, (i * BLOCK) as u64).ok()?;
+                    (len == expected as u64
+                        && reader.buffer().len() == expected
+                        && format!("{sum:016x}") == *c
+                        && check64(reader.buffer()) == sum)
+                        .then_some(reader)
+                })
+                .ok()
+        });
+        jobs.map(|job| job?.join().ok().flatten())
+    })
+}
+
 impl StateStore {
     /// Open the store of identity `ident` under `root` (created 0700). `root` must lie inside the
     /// user's home (the encrypted home, design sec. 6) unless `allow_anywhere` (tests).
@@ -1177,11 +1210,21 @@ impl StateStore {
         let expected_blk_bytes = BLOCK * eng.kv_row_bytes();
         let mut from_ram = 0usize;
         let mut from_disk = 0usize;
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let mut batch = [const { None }; 4];
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let read_ahead = live_blocks.is_empty()
+            && plan.blocks.len() >= 16
+            && expected_blk_bytes <= (4 << 20) - HDR as usize;
         for (i, (h, c)) in plan.blocks.iter().enumerate().skip(skip) {
             if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
                 return Err("state cache: load cancelled".into());
             }
             let a = i * BLOCK;
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            if i % 4 == 0 {
+                batch = [const { None }; 4];
+            }
             if let Some(arc) = ram_block(i, h, c) {
                 if arc.len() == expected_blk_bytes {
                     let sum = check64(&arc);
@@ -1191,6 +1234,22 @@ impl StateStore {
                         from_ram += 1;
                         continue;
                     }
+                }
+            }
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            if read_ahead {
+                if i % batch.len() == 0 {
+                    batch = prefetch_blocks(&self.dir, &id, &plan.blocks, i, expected_blk_bytes);
+                }
+                if let Some(reader) = batch[i % 4].take() {
+                    let mut bytes = reader.buffer();
+                    eng.kv_rows_load(a, a + BLOCK, &mut bytes)
+                        .map_err(|e| format!("state cache: block {i}: {}", e.0))?;
+                    if !bytes.is_empty() {
+                        return Err(format!("state cache: short load of block {i}"));
+                    }
+                    from_disk += 1;
+                    continue;
                 }
             }
             let p = self.block_path(h, c);

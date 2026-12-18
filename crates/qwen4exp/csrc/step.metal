@@ -289,7 +289,9 @@ kernel void step_tiles(device Pick *picks,device const uint *counts,
                        uint tid [[thread_index_in_threadgroup]]) {
     threadgroup uint start[256];
     threadgroup uint sizes[8];
-    uint live=counts[tid]!=0;
+    // Continuation prefill can have more than 25 hits on one
+    // expert. Keep the existing StepTile layout and split its routes.
+    uint live=(counts[tid]+24)/25;
     uint size=simd_sum(live);
     if(tid%32==0) sizes[tid/32]=size;
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -302,18 +304,18 @@ kernel void step_tiles(device Pick *picks,device const uint *counts,
         // At eight or more tokens, bundle four adjacent channel pairs.
         uint groups=routes>=64 ? 4 : 1;
         grid[0]=256/groups; grid[3]=1024/groups;
-        grid[1]=grid[4]=n+(counts[tid]!=0);
+        grid[1]=grid[4]=n+live;
         grid[2]=grid[5]=1;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if(counts[tid]) {
-        tiles[n].offset=map[tid];
-        tiles[n].count=counts[tid];
+    for(uint j=0;j<live;++j) {
+        tiles[n+j].offset=map[tid];
+        tiles[n+j].count=min(25u,counts[tid]-25*j);
     }
-    if(tid<routes) {
-        Pick p=picks[tid];
-        tiles[start[p.expert]].route[p.rank]=tid;
-        picks[tid].rank=tid;
+    for(uint i=tid;i<routes;i+=256) {
+        Pick p=picks[i];
+        tiles[start[p.expert]+p.rank/25].route[p.rank%25]=i;
+        picks[i].rank=i;
     }
 }
 
@@ -663,3 +665,81 @@ kernel void step_qkv(device const float *query,device const float *key,device co
         else q[(p.y*16+p.x)*256+i*32+lane]=a[i];
     }
 }
+
+// Diagnostic head screen. Keep the same 32-lane order as step_mm, including
+// the two consecutive float4s per lane in the K formats. The last 256
+// weights are represented by their L2 norm, computed once per model.
+template<uint Q>
+kernel void head_norm(device const uchar *w,device float *norms,
+                      uint r [[threadgroup_position_in_grid]],uint lane [[thread_index_in_simdgroup]]) {
+    float s=0;
+    for(uint j=448+lane;j<512;j+=32) {
+        float4 a=float4(unpack4(w,Q,r,j*4,2048));
+        s+=dot(a,a);
+    }
+    float n=sqrt(simd_sum(s));
+    if(!lane) norms[r]=n;
+}
+
+template<uint Q>
+kernel void head_bound(device const uchar *w,device const float4 *x,device const float *norms,
+                       device float2 *bounds,constant uint &width,
+                       uint2 p [[threadgroup_position_in_grid]],uint lane [[thread_index_in_simdgroup]]) {
+    x+=p.y*512;
+    constexpr uint V=Q==8 ? 1 : 2;
+    float sum=0,mag=0,tail=0;
+    for(uint j=lane*V;j<448;j+=32*V) for(uint h=0;h<V;++h) {
+        float4 a=float4(unpack4(w,Q,p.x,(j+h)*4,2048));
+        sum+=dot(a,x[j+h]);
+        mag+=dot(abs(a),abs(x[j+h]));
+    }
+    for(uint j=448+lane;j<512;j+=32) tail+=dot(x[j],x[j]);
+    float mid=simd_sum(sum);
+    // Cauchy-Schwarz bounds the omitted dot. Inflate both terms by
+    // 2^-12, over 30x gamma(128) for FP32 dot, sum and norm rounding.
+    // The absolute floor covers a flushed squared activation times the
+    // maximum finite half norm (16 * 65504). Never prune on overflow.
+    float radius=sqrt(simd_sum(tail))*norms[p.x];
+    radius+=(simd_sum(mag)+radius)*0x1p-12f+1.e-10f;
+    float2 b=float2(mid-radius,mid+radius);
+    if(!lane) bounds[p.y*width+p.x]=all(isfinite(b)) ? b : float2(-INFINITY,INFINITY);
+}
+
+kernel void head_cut(device const float2 *bounds,device float *cut,constant uint &width,
+                     uint t [[threadgroup_position_in_grid]],uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float stripe[8];
+    float best=-INFINITY;
+    for(uint i=tid;i<width;i+=256) best=max(best,bounds[t*width+i].x);
+    best=simd_max(best);
+    if(tid%32==0) stripe[tid/32]=best;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if(!tid) {
+        for(uint j=0;j<8;++j) best=max(best,stripe[j]);
+        cut[t]=best;
+    }
+}
+
+template<uint Q>
+kernel void head_refine(device const uchar *w,device const float4 *x,device const float2 *bounds,
+                        device const float *cut,device float *result,constant uint &width,
+                        uint2 p [[threadgroup_position_in_grid]],uint lane [[thread_index_in_simdgroup]]) {
+    uint i=p.y*width+p.x;
+    if(bounds[i].y<cut[p.y]) {
+        if(!lane) result[i]=-INFINITY;
+        return;
+    }
+    constexpr uint V=Q==8 ? 1 : 2;
+    float sum=0;
+    for(uint j=lane*V;j<512;j+=32*V) for(uint h=0;h<V;++h)
+        sum+=dot(float4(unpack4(w,Q,p.x,(j+h)*4,2048)),x[p.y*512+j+h]);
+    float score=simd_sum(sum);
+    if(!lane) result[i]=score;
+}
+#define SCREEN(Q) \
+template [[host_name("head_norm" #Q)]] kernel void head_norm<Q>(device const uchar *,device float *,uint,uint); \
+template [[host_name("head_bound" #Q)]] kernel void head_bound<Q>(device const uchar *,device const float4 *,device const float *,device float2 *,constant uint &,uint2,uint); \
+template [[host_name("head_refine" #Q)]] kernel void head_refine<Q>(device const uchar *,device const float4 *,device const float2 *,device const float *,device float *,constant uint &,uint2,uint);
+SCREEN(5)
+SCREEN(6)
+SCREEN(8)
+#undef SCREEN

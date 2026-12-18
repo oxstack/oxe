@@ -2828,7 +2828,7 @@ fn qwen4_metal_tag(kv_v_q4: bool, profile: bool, native: bool, window: bool) -> 
     let layout = if kv_v_q4 { "q80k_q40v" } else { "q80k_q80v" };
     // Earlier native servers tagged CPU prefill as Metal despite bypassing the chain.
     let capture = if native { ":mtp-all-rows" } else { "" };
-    format!(" prefill=metal-qsa-wy-grouped-v10:{layout}:profile={profile}:window={window}{capture}")
+    format!(" prefill=metal-qsa-wy-grouped-v12:{layout}:profile={profile}:window={window}{capture}")
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -2854,6 +2854,11 @@ impl MetalAdmission {
         if self.low_dense {
             tag.push_str(":dense-low-v1");
         }
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        tag.push_str(&format!(
+            ":rows={}",
+            qwen4exp::qwen4_experts::metal_chain_limit()
+        ));
         tag.push_str(if self.resident {
             ":resident"
         } else {
@@ -2894,6 +2899,7 @@ fn admitted_namespaces_separate_streamed_resident_and_step() {
         ..Default::default()
     };
     let fallback = a.tag(false, true);
+    assert!(fallback.contains("grouped-v12:"));
     assert!(!fallback.contains(":step-v2"));
     assert_ne!(
         fallback,
@@ -2940,7 +2946,7 @@ fn greedy_verify_budget_accounts_for_prefill_and_context() {
 #[test]
 fn qwen4_metal_identity_separates_layout_and_profile() {
     let tag = qwen4_metal_tag(false, false, false, false);
-    assert!(tag.contains("grouped-v10:"));
+    assert!(tag.contains("grouped-v12:"));
     assert_ne!(tag, qwen4_metal_tag(false, false, false, true));
     assert_ne!(tag, qwen4_metal_tag(false, false, true, false));
     assert_ne!(tag, qwen4_metal_tag(true, false, false, false));
@@ -4101,7 +4107,8 @@ impl Qwen4Engine {
             ._experts
             .as_ref()
             .map(|exp| {
-                if (tokens.len() >= 128 && qwen4exp::qwen4_experts::metal_qwen_enabled())
+                if ((tokens.len() >= 128 || (tokens.len() >= 24 && self.admission.resident))
+                    && qwen4exp::qwen4_experts::metal_qwen_enabled())
                     || self.use_metal_steps()
                     || qwen4exp::qwen4_experts::metal_window_enabled()
                 {
@@ -6802,6 +6809,8 @@ impl Engine for Qwen4Engine {
     }
     fn set_strict_greedy(&mut self, enabled: bool) {
         self.strict_greedy = enabled;
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        self.ctx.set_metal_strict_greedy(enabled);
     }
     fn set_decode_mode(&mut self, mode: FastMode) {
         self.set_fast_mode(mode);
@@ -7147,8 +7156,20 @@ impl Engine for Qwen4Engine {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     fn strict_resident_prompt(&self, rows: usize) -> bool {
         self.ctx.pos() == 0
-            && (128..=6144).contains(&rows)
+            && (rows <= 6144 || self.admission.resident)
+            && (128..=qwen4exp::qwen4_experts::metal_chain_limit()).contains(&rows)
             && qwen4exp::qwen4_experts::metal_qwen_enabled()
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn resident_checkpoint(&self, rows: usize) -> Option<usize> {
+        // Keep only one additional recurrent snapshot. KV and complete
+        // index pools before the split are immutable and remain in place.
+        (self.admission.resident
+            && self.dflash2.is_none()
+            && qwen4exp::qwen4_experts::metal_chain_limit() > 16384
+            && (8192..=qwen4exp::qwen4_experts::metal_chain_limit()).contains(&rows))
+        .then(|| ((rows / 2 + 2048) / 4096) * 4096)
     }
 
     fn prefill(&mut self, tokens: &[u32]) -> Result<&[f32]> {

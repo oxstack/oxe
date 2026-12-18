@@ -12,7 +12,8 @@
 // Compare journal replay against the direct Metal recurrence, including
 // rejected suffixes. Check exact sparse selection with deliberately tied
 // scores, across the first sparse pool and at maximum supported context.
-int main() {
+int main(int argc,char **argv) {
+    bool full=argc==2 && !strcmp(argv[1],"--full-head");
     @autoreleasepool {
         const char *src=
 #include "step_source.h"
@@ -58,6 +59,36 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
             assert(b);
             return b;
         };
+        // Short Q8 projection must agree bitwise with the padded panel,
+        // including the final partial tile of the restart suffix.
+        for(unsigned rows : {24u,25u,31u,32u}) {
+            constexpr unsigned k=256,n=128;
+            Buffer w=buffer(k*n/32*34/4), x=buffer(k*rows);
+            Buffer ref=buffer(64*n), out=buffer(32*n);
+            std::mt19937 random(rows);
+            for(unsigned i=0;i<w.length;i++) ((uint8_t *)w.contents)[i]=random()%56;
+            for(unsigned i=0;i<rows*k;i++) ((float *)x.contents)[i]=float(int(random()%201)-100);
+            for(bool small : {false,true}) {
+                auto fn=[lib newFunctionWithName:small ? @"qwen_short8" : @"panel8"];
+                auto pipeline=[dev newComputePipelineStateWithFunction:fn error:nil];
+                assert(pipeline);
+                auto cmd=[queue commandBuffer];
+                auto enc=[cmd computeCommandEncoder];
+                [enc setComputePipelineState:pipeline];
+                [enc setBuffer:w offset:0 atIndex:0];
+                [enc setBuffer:x offset:0 atIndex:1];
+                [enc setBuffer:small ? out : ref offset:0 atIndex:2];
+                unsigned shape[]={8,k,n,rows};
+                [enc setBytes:shape length:16 atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(small ? n/16 : n/64,small ? 2 : 1,1)
+                    threadsPerThreadgroup:MTLSizeMake(small ? 32 : 128,1,1)];
+                [enc endEncoding];
+                [cmd commit];
+                [cmd waitUntilCompleted];
+                assert(cmd.status==MTLCommandBufferStatusCompleted);
+            }
+            assert(!memcmp(ref.contents,out.contents,rows*n*4));
+        }
         auto run=[&](NSString *name,std::initializer_list<Buffer> args,unsigned a,unsigned b=0) {
             auto fn=[lib newFunctionWithName:name];
             auto pipeline=[dev newComputePipelineStateWithFunction:fn error:nil];
@@ -71,13 +102,88 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
             [enc setBytes:dims length:8 atIndex:i];
             if([name isEqualToString:@"step_indices"])
                 [enc dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
-            else
+            else if([name isEqualToString:@"qsa_pool"] || [name isEqualToString:@"qsa_tail"]) {
+                unsigned groups=[name isEqualToString:@"qsa_tail"] ? 32 : (a%4+b)/4;
+                [enc dispatchThreadgroups:MTLSizeMake(groups,1,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+            } else
                 [enc dispatchThreadgroups:MTLSizeMake(64,32,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
             [enc endEncoding];
             [cmd commit];
             [cmd waitUntilCompleted];
             assert(cmd.status==MTLCommandBufferStatusCompleted);
         };
+        // Exercise exact head replay with deterministic packed weights.
+        // The zero activation forces a lowest-ID tie across every stripe.
+        for(unsigned fmt:{5u,6u,8u}) @autoreleasepool {
+            constexpr unsigned k=2048;
+            unsigned n=full ? 248320 : 1024;
+            unsigned block=fmt==5 ? 1408 : fmt==6 ? 1680 : 136;
+            auto w=buffer(n*(fmt==8 ? 16 : 1)*block/4),x=buffer(25*k);
+            auto norms=buffer(n),bounds=buffer(25*n*2),cut=buffer(25);
+            auto ref=buffer(25*n),actual=buffer(25*n);
+            auto raw=static_cast<unsigned char *>(w.contents);
+            std::mt19937 random(17);
+            for(unsigned i=0;i<w.length;i+=block) {
+                for(unsigned j=0;j<block;j+=4) {
+                    uint32_t bits=random();
+                    memcpy(raw+i+j,&bits,4);
+                }
+                for(unsigned j=0;j<(fmt==5 ? 16 : fmt==6 ? 8 : 4);++j)
+                    reinterpret_cast<__fp16 *>(raw+i)[j]=(1+random()%8)*0.0001f;
+            }
+            auto input=static_cast<float *>(x.contents);
+            for(unsigned i=0;i<25*k;++i)
+                input[i]=i<k ? 0 : float(int(random()%127)-63)/64;
+            // Force a nonempty pruned set while also testing nonzero tails.
+            memset(input+k+1792,0,256*4);
+            size_t skipped=0;
+            for(unsigned rows=1;rows<=25;++rows) {
+                auto cmd=[queue commandBuffer];
+                auto enc=[cmd computeCommandEncoder];
+                auto launch=[&](NSString *name,std::initializer_list<Buffer> args,
+                                unsigned a,unsigned b,unsigned threads,bool dense=false) {
+                    auto fn=[lib newFunctionWithName:name];
+                    auto pipe=[dev newComputePipelineStateWithFunction:fn error:nil];
+                    assert(pipe);
+                    [enc setComputePipelineState:pipe];
+                    unsigned i=0;
+                    for(auto buf:args) [enc setBuffer:buf offset:0 atIndex:i++];
+                    unsigned dims[]={k,n,rows,0};
+                    if(dense) [enc setBytes:dims length:16 atIndex:i];
+                    else if(i>2 || threads==256) [enc setBytes:&n length:4 atIndex:i];
+                    [enc dispatchThreadgroups:MTLSizeMake(a,b,1) threadsPerThreadgroup:MTLSizeMake(threads,1,1)];
+                };
+                unsigned tile=fmt==6 && rows==6 ? 6 : std::min(rows,4u);
+                unsigned tiles=(rows+tile-1)/tile;
+                unsigned channels=fmt==8 ? 4 : fmt==5 || tile<=2 ? 8 : tile==6 ? 2 : 4;
+                bool grouped=fmt==6 && rows>=8;
+                NSString *name=grouped ? @"step_q6_wide" : fmt==8 && rows>4 ? @"step_q8_wide" :
+                    [NSString stringWithFormat:@"step_mm%u_%u",fmt,tile];
+                launch(name,{w,x,ref},grouped ? 1 : tiles,n/channels,grouped ? 32*tiles : 32,true);
+                if(rows==1) launch([NSString stringWithFormat:@"head_norm%u",fmt],{w,norms},n,1,32);
+                launch([NSString stringWithFormat:@"head_bound%u",fmt],{w,x,norms,bounds},n,rows,32);
+                launch(@"head_cut",{bounds,cut},rows,1,256);
+                launch([NSString stringWithFormat:@"head_refine%u",fmt],{w,x,bounds,cut,actual},n,rows,32);
+                [enc endEncoding];
+                [cmd commit];
+                [cmd waitUntilCompleted];
+                assert(cmd.status==MTLCommandBufferStatusCompleted);
+                for(unsigned t=0;t<rows;++t) {
+                    auto a=static_cast<float *>(actual.contents)+t*n;
+                    auto r=static_cast<float *>(ref.contents)+t*n;
+                    auto interval=static_cast<float *>(bounds.contents)+2*t*n;
+                    auto id=std::max_element(r,r+n)-r;
+                    assert(std::max_element(a,a+n)-a==id && !memcmp(r+id,a+id,4));
+                    for(unsigned i=0;i<n;++i) {
+                        assert(interval[2*i]<=r[i] && r[i]<=interval[2*i+1]);
+                        if(a[i]==-INFINITY) ++skipped;
+                        else assert(!memcmp(r+i,a+i,4));
+                    }
+                }
+            }
+            assert(skipped);
+            printf("screen Q%u widths 1..25 vocab=%u exact IDs, scores and bounds, %zu skipped\n",fmt,n,skipped);
+        }
         // Compare co-scheduled Q6_K tiles against independent four-row
         // groups, including each possible partial tile and a guard row.
         {
@@ -225,6 +331,23 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
             unsigned keep=(n+1)/2;
             memcpy(ref.contents,initial.contents,ref.length);
             run(@"gdn_prefill",{q,k,v,g,ref,expected},keep);
+            // Recommit a shorter path after publishing a full checkpoint.
+            // The GPU export must also match the fallback CPU recurrence.
+            run(@"step_advance",{state,k,delta,g,advanced},keep);
+            assert(!memcmp(advanced.contents,ref.contents,state.length));
+            auto values=static_cast<const float *>(advanced.contents);
+            auto keys=static_cast<const float *>(k.contents);
+            auto gates=static_cast<const float *>(g.contents);
+            auto deltas=static_cast<const float *>(delta.contents);
+            for(unsigned i=0;i<524288;++i) {
+                unsigned h=i/(128*128), r=i/128%128, col=i%128;
+                float value=static_cast<const float *>(initial.contents)[i];
+                for(unsigned t=0;t<keep;++t)
+                    value=std::fma(keys[(16*t+h%16)*128+col],deltas[(32*t+h)*128+r],
+                                   value*gates[(32*t+h)*2]);
+                assert(!memcmp(&value,values+i,sizeof(value)));
+            }
+            assert(!memcmp(state.contents,initial.contents,state.length));
             run(@"step_gdn",{q,k,v,g,state,y,expected,k,delta,g,paths},keep,1);
             assert(!memcmp(state.contents,ref.contents,state.length));
         }
@@ -243,11 +366,59 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
             auto bytes=static_cast<char *>(data.contents);
             assert(!memcmp(bytes+4096*4,bytes+8192*4,4096*4));
         }
+        // A continuation can finish an old pool and overwrite the same
+        // ring slots. Compare both outputs to a single contiguous stream.
+        for(unsigned base:{32,33,34,35}) for(unsigned rows:{24,26,54,127,128}) {
+            auto raw=buffer(rows*128),avg=buffer((rows+3)/4*128),tail=buffer(32*64);
+            auto ring=static_cast<__fp16 *>(tail.contents);
+            for(unsigned t=base-32;t<base;++t)
+                for(unsigned j=0;j<128;++j) ring[t%32*128+j]=t+j;
+            for(unsigned i=0;i<rows*128;++i)
+                static_cast<float *>(raw.contents)[i]=base+i/128+i%128;
+            run(@"qsa_pool",{raw,avg,tail},base,rows);
+            run(@"qsa_tail",{raw,tail},base,rows);
+            for(unsigned i=0;i<(base%4+rows)/4*128;++i)
+                assert(static_cast<float *>(avg.contents)[i]==base/4*4+i/128*4+i%128+1.5f);
+            for(unsigned t=base+rows-32;t<base+rows;++t)
+                for(unsigned j=0;j<128;++j) assert(ring[t%32*128+j]==t+j);
+        }
+        printf("QSA continuation pools and ring passed at all four offsets\n");
         auto pk=buffer(16384*64),mask=buffer(2052),scores=buffer(16384);
         auto keys=static_cast<__fp16 *>(pk.contents);
         memset(q.contents,0,q.length);
         static_cast<float *>(q.contents)[0]=1.f;
         for(unsigned i=0;i<16384;++i) keys[128*i]=i%3==1 ? 2 : 1;
+        // The final prefill group writes all 6144 scores. Compare the
+        // first band crossing, both sides of the second, and all tails.
+        {
+            constexpr unsigned rows=24576;
+            auto queries=buffer(rows*512),masks=buffer(rows*2052),storage=buffer(rows*6144);
+            auto input=static_cast<float *>(queries.contents);
+            memset(input,0,queries.length);
+            for(unsigned i=0;i<rows;++i) input[i*512]=1;
+            auto fn=[lib newFunctionWithName:@"qsa_indices_long"];
+            auto pipe=[dev newComputePipelineStateWithFunction:fn error:nil];
+            assert(pipe);
+            auto cmd=[queue commandBuffer];
+            auto enc=[cmd computeCommandEncoder];
+            [enc setComputePipelineState:pipe];
+            unsigned slot=0;
+            for(auto b:{queries,pk,masks,storage}) [enc setBuffer:b offset:0 atIndex:slot++];
+            unsigned base=0;
+            [enc setBytes:&base length:4 atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(rows,1,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
+            [enc endEncoding];
+            [cmd commit];
+            [cmd waitUntilCompleted];
+            assert(cmd.status==MTLCommandBufferStatusCompleted);
+            for(unsigned n:{6144,6145,6148,12287,12288,12289,16381,16382,16383,16384,16385,16456,24573,24574,24575,24576}) {
+                auto maskRow=static_cast<unsigned *>(masks.contents)+(n-1)*2052;
+                assert(maskRow[0]==2048+n%4);
+                for(unsigned i=0;i<2048;++i) assert(maskRow[1+i]==(3*(i/4)+1)*4+i%4);
+                for(unsigned i=0;i<n%4;++i) assert(maskRow[2049+i]==n/4*4+i);
+            }
+            printf("QSA prefill ties and tails through 24576 rows passed\n");
+        }
         for(unsigned n:{1,2048,2051,2052,6145,16387,65536}) {
             run(@"step_indices",{q,pk,mask,scores,paths,pk},n-1);
             auto ids=static_cast<unsigned *>(mask.contents);
@@ -278,17 +449,17 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
         assert(chosen[2047]==2050 && chosen[2048]==2052);
         // Reuse the same buffers as the grid shrinks. Include expert 255
         // and routes that cross every SIMD prefix boundary.
-        auto picks=buffer(200*3),counts=buffer(256),tiles=buffer(200*27);
+        auto picks=buffer(1016*3),counts=buffer(256),tiles=buffer(297*27);
         auto map=buffer(256),grid=buffer(6);
         auto fn=[lib newFunctionWithName:@"step_tiles"];
         auto pipe=[dev newComputePipelineStateWithFunction:fn error:nil];
         assert(pipe && pipe.threadExecutionWidth==32);
-        for(unsigned distinct:{200u,37u,8u}) {
+        for(unsigned routes:{200u,432u,1016u}) for(unsigned distinct:{200u,37u,8u}) {
             memset(counts.contents,0,counts.length);
             auto freq=static_cast<unsigned *>(counts.contents);
             auto pick=static_cast<unsigned *>(picks.contents);
             auto offsets=static_cast<unsigned *>(map.contents);
-            for(unsigned i=0;i<200;++i) {
+            for(unsigned i=0;i<routes;++i) {
                 unsigned e=255-i%distinct;
                 offsets[e]=e*4096;
                 pick[3*i]=e;
@@ -297,7 +468,7 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
             auto cmd=[queue commandBuffer];
             auto enc=[cmd computeCommandEncoder];
             [enc setComputePipelineState:pipe];
-            unsigned index=0,routes=200;
+            unsigned index=0;
             for(auto b:{picks,counts,tiles,map}) [enc setBuffer:b offset:0 atIndex:index++];
             [enc setBytes:&routes length:4 atIndex:4];
             [enc setBuffer:grid offset:0 atIndex:5];
@@ -306,14 +477,20 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
             [cmd commit];
             [cmd waitUntilCompleted];
             assert(cmd.status==MTLCommandBufferStatusCompleted);
-            unsigned expectedGrid[]={64,distinct,1,256,distinct,1};
-            assert(!memcmp(grid.contents,expectedGrid,sizeof(expectedGrid)));
-            for(unsigned i=0;i<distinct;++i) {
-                unsigned e=256-distinct+i;
-                auto tile=static_cast<unsigned *>(tiles.contents)+27*i;
-                assert(tile[0]==offsets[e] && tile[1]==freq[e]);
-                for(unsigned j=0;j<freq[e];++j) assert(tile[2+j]==255-e+j*distinct);
+            unsigned n=0;
+            for(unsigned e=256-distinct;e<256;++e) {
+                for(unsigned first=0;first<freq[e];first+=25) {
+                    auto tile=static_cast<unsigned *>(tiles.contents)+27*n++;
+                    unsigned count=std::min(25u,freq[e]-first);
+                    assert(tile[0]==offsets[e] && tile[1]==count);
+                    for(unsigned j=0;j<count;++j) {
+                        unsigned id=255-e+(first+j)*distinct;
+                        assert(tile[2+j]==id && pick[3*id+1]==id);
+                    }
+                }
             }
+            unsigned expectedGrid[]={64,n,1,256,n,1};
+            assert(!memcmp(grid.contents,expectedGrid,sizeof(expectedGrid)));
         }
         // Cross-check compact routes against the full-width selector.
         // Include tied winners, disjoint tokens and partial overlap.
@@ -657,6 +834,6 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
         }
         puts("Q4_K, R4 and Q5_K routed tiles matched singleton execution");
         puts("11 hyperconnection and shared expert widths matched the unfused path");
-        puts("25 GDN replay widths, 7 QSA contexts and 3 indirect grids passed");
+        puts("25 GDN replay widths, 7 QSA contexts and 9 indirect grids passed");
     }
 }

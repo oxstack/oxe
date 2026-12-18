@@ -28,7 +28,7 @@ struct PleView {
     void *context;
     bool (*gather)(void *,float *);
 };
-extern "C" bool fg_metal_chain(RecurrentLayer *, unsigned, unsigned, const PleView *,
+extern "C" bool fg_metal_chain(RecurrentLayer *, unsigned, unsigned, unsigned, const PleView *,
                                 const float *, float *, bool, float *, unsigned, unsigned, unsigned);
 
 struct MetalStep;
@@ -46,7 +46,7 @@ struct StepIn {
     const int32_t *parents;
     MetalPle *table;
     const int32_t *pleRows;
-    bool forceOwnedKv;
+    bool forceOwnedKv, auditHead;
 };
 struct StepOut {
     const float *logits, *hidden, *watched;
