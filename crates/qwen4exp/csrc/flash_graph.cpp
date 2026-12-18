@@ -15558,6 +15558,7 @@ int fg_ctx_restore_recurrent(fg_ctx * c, const void * buf, uint32_t pos) {
     c->gdn_bank = 0;
     const char * p = (const char *) buf;
     for (const auto & e : recurrent_slices(c)) { std::memcpy(e.first, p, e.second); p += e.second; }
+    c->invalidate_bounds();
     c->toks.resize(pos);
     c->fresh = pos == 0;
     c->rs_dirty = false;

@@ -90,9 +90,6 @@ extern "C" bool fg_metal_grouped(void **view, void *base, uint32_t slot, const i
         static id<MTLLibrary> lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:source] options:opt error:nil];
         if (lib.device!=dev) return false;
         static id<MTLCommandQueue> queue = [dev newCommandQueue];
-        auto cmd = [queue commandBuffer];
-        auto enc = [cmd computeCommandEncoder];
-        if (!enc) return false;
         NSArray *names = @[iq4 ? @"qwen_pair_iq4" : @"qwen_pair4", @"qwen_swish", @"qwen_down", @"qwen_scatter"];
         if (window) names = @[iq4 ? @"qwen_window23" : @"qwen_window4", @"qwen_window5"];
         static id<MTLComputePipelineState> cache[4][4];
@@ -105,6 +102,9 @@ extern "C" bool fg_metal_grouped(void **view, void *base, uint32_t slot, const i
             if (state.threadExecutionWidth!=32 || state.maxTotalThreadsPerThreadgroup<128) return false;
             pipeline[i]=state;
         }
+        auto cmd = [queue commandBuffer];
+        auto enc = [cmd computeCommandEncoder];
+        if (!enc) return false;
         auto send = [&](unsigned i, NSArray *buffers, unsigned width, unsigned arg) {
             [enc setComputePipelineState:pipeline[i]];
             for (unsigned j=0; j<buffers.count; ++j) [enc setBuffer:buffers[j] offset:0 atIndex:j];
@@ -213,7 +213,7 @@ extern "C" bool fg_metal_dense(const ggml_tensor *dst,
         if (expanded) {
             static id<MTLComputePipelineState> expand=[dev newComputePipelineStateWithFunction:
                 [lib newFunctionWithName:@"expand8"] error:nil];
-            if (!expand || expand.maxTotalThreadsPerThreadgroup<128) return false;
+            if (!expand || expand.maxTotalThreadsPerThreadgroup<128) { [enc endEncoding]; return false; }
             [enc setComputePipelineState:expand];
             [enc setBuffer:w offset:0 atIndex:0];
             [enc setBuffer:expanded offset:0 atIndex:1];

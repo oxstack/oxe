@@ -1367,6 +1367,12 @@ impl OxeArcadeView {
                 return;
             };
             opts.model = model.to_owned();
+            opts.mcp_command = self
+                .cli_binary
+                .to_str()
+                .filter(|_| self.cli_binary.is_absolute())
+                .map(str::to_owned);
+            opts.mcp = opts.mcp_command.is_some();
         }
         cx.spawn(async move |this, cx| {
             let (entries, note) = cx
