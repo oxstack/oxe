@@ -488,7 +488,7 @@ impl Matrix {
         let x = input.rows;
         let rows = rows.min(self.rows);
         if self.rotated {
-            return crate::q4::apply(input, &self.data, rows);
+            return crate::q4::project(input, &self.data, rows, buffers);
         }
         if !self.packed.codes.is_empty() {
             return input.project(&self.packed, rows, buffers);

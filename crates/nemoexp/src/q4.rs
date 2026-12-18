@@ -69,7 +69,17 @@ pub fn interleave(data: &mut [u8], cols: usize) {
     );
 }
 
-pub fn apply(input: &Shared<'_>, w: &[u8], rows: usize) -> Batch {
+#[cfg(test)]
+fn apply(input: &Shared<'_>, w: &[u8], rows: usize) -> Batch {
+    project(input, w, rows, &mut Default::default())
+}
+
+pub fn project(
+    input: &Shared<'_>,
+    w: &[u8],
+    rows: usize,
+    buffers: &mut crate::weights::Buffers,
+) -> Batch {
     let Some(first) = input.rows.first() else {
         return vec![];
     };
@@ -80,7 +90,8 @@ pub fn apply(input: &Shared<'_>, w: &[u8], rows: usize) -> Batch {
         .flat_map(|x| {
             macro_rules! run {
                 ($b:literal) => {
-                    Inputs::<$b>(std::array::from_fn(|i| &x[i * k..][..k])).multiply(w, rows)
+                    Inputs::<$b>(std::array::from_fn(|i| &x[i * k..][..k]))
+                        .multiply(w, rows, buffers)
                 };
             }
             match x.len() / k {
@@ -128,10 +139,11 @@ impl<const B: usize> Inputs<'_, B> {
         }
         sums
     }
-    fn multiply(&self, w: &[u8], rows: usize) -> Batch {
+    fn multiply(&self, w: &[u8], rows: usize, buffers: &mut crate::weights::Buffers) -> Batch {
         #[cfg(target_arch = "aarch64")]
         let neon = crate::q8::use_dotprod();
-        let mut out = vec![[0.; B]; rows];
+        let mut flat = buffers.output(B, rows);
+        let out = flat.as_chunks_mut::<B>().0;
         out.par_chunks_mut(4)
             .with_min_len(4)
             .enumerate()
@@ -146,10 +158,7 @@ impl<const B: usize> Inputs<'_, B> {
                     *row = self.scalar(w, 4 * i + j)
                 }
             });
-        if B == 1 {
-            return vec![out.into_flattened()];
-        }
-        (0..B).map(|i| out.iter().map(|a| a[i]).collect()).collect()
+        buffers.finish(flat, B)
     }
     #[cfg(target_arch = "aarch64")]
     #[target_feature(enable = "dotprod")]
