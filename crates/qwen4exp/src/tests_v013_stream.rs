@@ -5,9 +5,14 @@
 //! - F123 next: hot-resident protection inside an overflowing batched op (`pf_protect_hot`): same bits, same reads,
 //!   the protected hot experts are still resident after the op.
 //! - F127-3 / F118: the swap-guard mode in the cache decision, the F118 admission terms pinned.
-use super::tests::{batch_op, synth_stream};
-use super::*;
+// The kernel declarations are aborting stubs on non-AArch64 builds.
+#[cfg(target_arch = "aarch64")]
+use super::{
+    tests::{batch_op, synth_stream},
+    *,
+};
 
+#[cfg(target_arch = "aarch64")]
 fn rng(seed: u64) -> impl FnMut() -> u64 {
     let mut x = seed;
     move || {
@@ -18,6 +23,7 @@ fn rng(seed: u64) -> impl FnMut() -> u64 {
     }
 }
 
+#[cfg(target_arch = "aarch64")]
 fn pick(rnd: &mut dyn FnMut() -> u64, lo: usize, n: usize) -> Vec<i32> {
     let mut p: Vec<i32> = Vec::new();
     while p.len() < TOP_K {
@@ -31,6 +37,7 @@ fn pick(rnd: &mut dyn FnMut() -> u64, lo: usize, n: usize) -> Vec<i32> {
 
 /// The per-token (4-node) expert op over `nt` tokens as the graph runs it: FETCH, GATE, UP, the production swiglu
 /// (the same row kernel the batched op uses), DOWN. Returns the down outputs [n_embd, TOP_K, nt].
+#[cfg(target_arch = "aarch64")]
 fn per_token_op(st: &Stream, l: usize, ids: &[i32], x: &[f32]) -> Vec<f32> {
     let nt = ids.len() / TOP_K;
     assert_eq!(x.len(), nt * N_EMBD);
@@ -112,6 +119,7 @@ fn per_token_op(st: &Stream, l: usize, ids: &[i32], x: &[f32]) -> Vec<f32> {
     down
 }
 
+#[cfg(target_arch = "aarch64")]
 fn bits(v: &[f32]) -> Vec<u32> {
     v.iter().map(|f| f.to_bits()).collect()
 }
@@ -119,6 +127,7 @@ fn bits(v: &[f32]) -> Vec<u32> {
 /// F87: for every chunk width the per-token op takes (1..=15 on a 160-slot pool), the per-token op and the batched op
 /// (8-token tiles on and off, the 4-pair gemm on and off) give the same bits for the same tokens.
 #[test]
+#[cfg(target_arch = "aarch64")]
 fn f87_per_token_and_batched_expert_ops_are_bitwise_equal() {
     const NE: usize = 64;
     let Some((dir, mut st)) = synth_stream("f87", NE, 160) else {
@@ -163,6 +172,7 @@ fn f87_per_token_and_batched_expert_ops_are_bitwise_equal() {
 /// table of columns equal to their 1-column result per width 1..16 for Q6_K and Q8_0 is printed for the record.
 /// Asserted: a 1-column call is reproducible and every difference is small (rounding class, not a wrong kernel).
 #[test]
+#[cfg(target_arch = "aarch64")]
 fn f87_mul_mat_columns_vs_one_column_evidence() {
     let t = crate::graph::selftest_mm_cols(4, 16);
     for (name, row) in ["q6_K", "q8_0"].iter().zip(t.iter()) {
@@ -191,6 +201,7 @@ fn f87_mul_mat_columns_vs_one_column_evidence() {
 /// same bits, and every protected hot expert it used is still resident afterwards (the next decode token's
 /// experts); without it the count is reported for comparison.
 #[test]
+#[cfg(target_arch = "aarch64")]
 fn f123_protect_hot_keeps_hot_residents_same_reads_same_bits() {
     const NE: usize = 120;
     const Q: usize = 40;
@@ -277,6 +288,7 @@ fn f123_protect_hot_keeps_hot_residents_same_reads_same_bits() {
 /// F123: without `pf_order` the switch does nothing (protection is defined on the residents-first order only), and a
 /// non-overflowing op protects nothing.
 #[test]
+#[cfg(target_arch = "aarch64")]
 fn f123_protect_hot_only_in_overflowing_order1_ops() {
     let Some((dir, mut st)) = synth_stream("f123p-small", 120, 40) else {
         return;

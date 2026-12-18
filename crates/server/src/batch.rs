@@ -162,6 +162,8 @@ impl BatchSpec {
 
 /// Continuous multi-slot batch coordinator attached to [`State`].
 pub struct BatchCoordinator {
+    #[cfg(feature = "flash")]
+    qwen4: bool,
     spec: BatchSpec,
     max_seqs: AtomicUsize,
     explicit: AtomicBool,
@@ -182,6 +184,8 @@ pub struct BatchCoordinator {
 impl BatchCoordinator {
     pub fn new(max_seqs: usize) -> Self {
         Self {
+            #[cfg(feature = "flash")]
+            qwen4: false,
             spec: BatchSpec::Auto,
             max_seqs: AtomicUsize::new(max_seqs.clamp(1, MAX_BATCH_SEQS)),
             explicit: AtomicBool::new(false),
@@ -249,9 +253,29 @@ impl BatchCoordinator {
         });
     }
 
+    #[cfg(feature = "flash")]
+    pub(crate) fn enable_qwen4<E: Engine>(&mut self, engine: &E) {
+        use qwen4_driver::BatchEngine;
+        if self.max_seqs() > 1
+            && std::env::var("OXE_QWEN4_MULTI_BATCH").as_deref() == Ok("1")
+            && (engine as &dyn Any)
+                .downcast_ref::<crate::qwen4_engine::Qwen4Engine>()
+                .is_some_and(|e| e.continuous_cpu())
+        {
+            self.qwen4 = true;
+            self.set_max_seqs(self.max_seqs().min(8));
+        }
+    }
+
     /// True if continuous batching should handle requests for engine type `E`.
     #[inline]
     pub fn handles_engine<E: Engine>(&self) -> bool {
+        #[cfg(feature = "flash")]
+        if self.qwen4 {
+            return self.max_seqs() > 1
+                && std::any::TypeId::of::<E>()
+                    == std::any::TypeId::of::<crate::qwen4_engine::Qwen4Engine>();
+        }
         self.max_seqs() > 1 && std::any::TypeId::of::<E>() == std::any::TypeId::of::<OxeEngine>()
     }
 
@@ -1172,6 +1196,74 @@ fn recycle(slot_pool: &mut Vec<OxeBatchSlot>, mut slot: OxeBatchSlot) {
     }
 }
 
+fn start_slot<E: Engine>(
+    w: &Worker<E>,
+    req: PendingReq,
+    timings: Timings,
+    scoped: bool,
+) -> ActiveSlot {
+    let n = req.prompt.len();
+    let n_ctx = w.engine.n_ctx();
+    let Timings {
+        queue_ms,
+        prompt_n,
+        prompt_ms,
+        cache_n,
+        resume_src,
+        resume_ms,
+        ..
+    } = timings;
+    let thinking_budget = match (req.gp.thinking_budget, req.gp.thinking_markers.clone()) {
+        (Some(lim), Some(m)) => {
+            let room = if req.gp.n_predict >= 0 {
+                (req.gp.n_predict as usize).min(n_ctx.saturating_sub(n))
+            } else {
+                n_ctx.saturating_sub(n)
+            };
+            Some(Budget::new(m, lim, room))
+        }
+        _ => None,
+    };
+    let sampler = Sampler::new(req.gp.sampling.clone());
+    let fast_taint_pos = req.gp.fast_mode.is_fast().then_some(n);
+    ActiveSlot {
+        ev: crate::ev_depth::Controller::for_request(&w.engine, &req.gp, w.spec_table.is_some()),
+        extra: None,
+        primary_draft: OxeBatchDraft::new(),
+        all_tokens: req.prompt.clone(),
+        affinity: Affinity::new(&req.prompt),
+        prompt: req.prompt,
+        gp: req.gp,
+        on_partial: req.on_partial,
+        done_tx: req.done_tx,
+        sampler,
+        guard: w.mtp_guard.clone(),
+        thinking_budget,
+        dec: StreamDecoder::default(),
+        generated: String::new(),
+        n_sent: 0,
+        tokens: Vec::new(),
+        probs_all: Vec::new(),
+        probs_sent: 0,
+        n_decoded: 0,
+        stop: StopType::None,
+        stopping_word: String::new(),
+        truncated: false,
+        pending_tok: None,
+        fast_taint_pos,
+        queue_ms,
+        cache_n,
+        prompt_n,
+        prompt_ms,
+        t_decode_start: Instant::now(),
+        draft_n: 0,
+        draft_n_accepted: 0,
+        resume_src,
+        resume_ms,
+        cache_live_synced: !scoped,
+    }
+}
+
 /// Prefill Slot 0 (primary KV) with `PrefixCache` reuse when enabled and clean.
 fn admit_primary_slot<E: Engine>(
     st: &State<E>,
@@ -1215,13 +1307,9 @@ fn admit_primary_slot<E: Engine>(
     let fold_tail = !w.strict_t1_tail;
     let untainted = w.cache.strict_taint_pos().is_none();
     let plan = cold_splits(w.msg_split, w.strict_t1_tail, &req);
-    let cow = cow_request(
-        downcast_oxe_mut(&mut w.engine),
-        &req,
-        w.ubatch,
-        w.strict_t1_tail,
-        &plan,
-    );
+    let cow = (&w.engine as &dyn Any)
+        .downcast_ref::<OxeEngine>()
+        .and_then(|oxe| cow_request(oxe, &req, w.ubatch, w.strict_t1_tail, &plan));
     // A keyed or named workspace must stay out of the unkeyed live cache
     // even for short prompts and when pool retention is disabled.
     let scoped = cow.is_some()
@@ -1308,7 +1396,7 @@ fn admit_primary_slot<E: Engine>(
                 None
             };
             w.cache.appended(seg);
-            if can_plan {
+            if can_plan && forks.max_seqs > 1 {
                 forks.boundary(st, w, &req, end, lg.as_deref(), cow.as_ref());
             }
             // Capture complete prompts and natural divergence points. Avoid
@@ -1404,55 +1492,20 @@ fn admit_primary_slot<E: Engine>(
         return Ok(None);
     }
 
-    let thinking_budget = match (req.gp.thinking_budget, req.gp.thinking_markers.clone()) {
-        (Some(lim), Some(m)) => {
-            let room = if req.gp.n_predict >= 0 {
-                (req.gp.n_predict as usize).min(n_ctx.saturating_sub(n))
-            } else {
-                n_ctx.saturating_sub(n)
-            };
-            Some(Budget::new(m, lim, room))
-        }
-        _ => None,
-    };
-    let sampler = Sampler::new(req.gp.sampling.clone());
-    let fast_taint_pos = req.gp.fast_mode.is_fast().then_some(n);
-    let mut slot = ActiveSlot {
-        ev: crate::ev_depth::Controller::for_request(&w.engine, &req.gp, w.spec_table.is_some()),
-        extra: None,
-        primary_draft: OxeBatchDraft::new(),
-        all_tokens: req.prompt.clone(),
-        affinity: Affinity::new(&req.prompt),
-        prompt: req.prompt,
-        gp: req.gp,
-        on_partial: req.on_partial,
-        done_tx: req.done_tx,
-        sampler,
-        guard: w.mtp_guard.clone(),
-        thinking_budget,
-        dec: StreamDecoder::default(),
-        generated: String::new(),
-        n_sent: 0,
-        tokens: Vec::new(),
-        probs_all: Vec::new(),
-        probs_sent: 0,
-        n_decoded: 0,
-        stop: StopType::None,
-        stopping_word: String::new(),
-        truncated: false,
-        pending_tok: None,
-        fast_taint_pos,
-        queue_ms,
-        cache_n,
-        prompt_n,
-        prompt_ms,
-        t_decode_start: Instant::now(),
-        draft_n: 0,
-        draft_n_accepted: 0,
-        resume_src,
-        resume_ms,
-        cache_live_synced: !scoped,
-    };
+    let mut slot = start_slot(
+        w,
+        req,
+        Timings {
+            queue_ms,
+            prompt_n,
+            prompt_ms,
+            cache_n,
+            resume_src,
+            resume_ms,
+            ..Default::default()
+        },
+        scoped,
+    );
 
     // Sample and emit Token #1 directly from the exact prefill logits.
     #[cfg(test)]
@@ -1702,9 +1755,24 @@ fn admit_extra_slot<E: Engine>(
     }
 }
 
+#[cfg(any(feature = "flash", test))]
+#[path = "qwen4_driver.rs"]
+pub(crate) mod qwen4_driver;
+
 /// Main continuous batching loop executed while holding `Worker<E>` for `OxeEngine`.
 fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
     let _qos = sched::CpuDmaLatencyGuard::acquire(sched::CpuDmaLatencyGuard::DEFAULT_US);
+    #[cfg(feature = "flash")]
+    if st.batch.qwen4 {
+        use crate::qwen4_engine::Qwen4Engine;
+        let state = (st.as_ref() as &dyn Any)
+            .downcast_ref::<State<Qwen4Engine>>()
+            .expect("Qwen4 batch state");
+        let worker = (w as &mut dyn Any)
+            .downcast_mut::<Worker<Qwen4Engine>>()
+            .expect("Qwen4 batch worker");
+        return qwen4_driver::drive(state, worker);
+    }
     let (supports_ms, engine_max_lanes) = {
         let oxe = downcast_oxe_mut(&mut w.engine);
         (
@@ -2524,7 +2592,7 @@ mod tests {
     #[cfg(target_arch = "aarch64")]
     use std::sync::Barrier;
 
-    fn test_tokenizer(n_vocab: usize, chat: bool) -> Tokenizer {
+    pub(super) fn test_tokenizer(n_vocab: usize, chat: bool) -> Tokenizer {
         use tokenizer::gguf_meta::Meta;
         let mut toks = Vec::with_capacity(n_vocab);
         let mut types = Vec::with_capacity(n_vocab);

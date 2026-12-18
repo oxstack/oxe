@@ -1659,6 +1659,7 @@ mod tests {
     /// Synthetic IQ2_S / IQ4_NL layout (every layer alike) + a sparse sidecar with random experts 0..n_exp of layers
     /// 0 and 1, on the target directory's file system (O_DIRECT; on this machine dm-crypt). None if O_DIRECT is refused.
     #[expect(clippy::chunks_exact_to_as_chunks, clippy::needless_range_loop)]
+    #[cfg(target_arch = "aarch64")]
     pub(super) fn synth_stream(
         tag: &str,
         n_exp: usize,
@@ -1758,6 +1759,7 @@ mod tests {
     /// the callback, and the fallback (the batched op) takes a 16-token chunk on that pool with the same bits as on a
     /// pool that holds everything.
     #[test]
+    #[cfg(target_arch = "aarch64")]
     fn per_token_cap_guards_small_pools() {
         const NE: usize = 64;
         let nt = 16usize;
@@ -1832,6 +1834,7 @@ mod tests {
     }
 
     /// One decode token's expert ops on layer `l` (FETCH, GATE, UP, DOWN; single graph thread): gate | up | down outputs.
+    #[cfg(target_arch = "aarch64")]
     fn token_ops(st: &Stream, l: usize, ids: &[i32], x: &[f32]) -> Vec<f32> {
         assert_eq!((ids.len(), x.len()), (TOP_K, N_EMBD));
         let mut gate = vec![f32::NAN; FF_EXP * TOP_K];
@@ -1915,6 +1918,7 @@ mod tests {
     /// evicted unused; the reads really go through the IO thread (O_DIRECT sidecar).
     #[test]
     #[expect(clippy::identity_op)]
+    #[cfg(target_arch = "aarch64")]
     fn lookahead_per_token_ops_same_bits() {
         use crate::lookahead as la;
         use crate::model::N_EXPERT;
@@ -2040,6 +2044,7 @@ mod tests {
     }
 
     /// One batched expert op (single graph thread) on layer `l`: the down outputs [n_embd, TOP_K, nt].
+    #[cfg(target_arch = "aarch64")]
     pub(super) fn batch_op(st: &Stream, l: usize, ids: &[i32], x: &[f32]) -> Vec<f32> {
         let nt = ids.len() / TOP_K;
         let mut dst = vec![f32::NAN; N_EMBD * TOP_K * nt];
@@ -2070,6 +2075,7 @@ mod tests {
     /// (each token's rows must not depend on which other tokens share its experts' groups). 48 experts through pools
     /// of 40 slots: several waves and evictions per op.
     #[test]
+    #[cfg(target_arch = "aarch64")]
     fn batched_op_is_order_and_io_independent() {
         const NE: usize = 48;
         let nt = 37usize;
@@ -2198,6 +2204,7 @@ mod tests {
     /// F-IO: now the REGRESSION test of "one read per slot" (was the prefill lane's ignored evidence test: 6 of 6
     /// wrong with the re-issue). The demand hits on pending warm-up reads must be promoted or awaited, never re-read.
     #[test]
+    #[cfg(target_arch = "aarch64")]
     fn warm_then_batched_op_single_read() {
         const NE: usize = 48;
         let nt = 37usize;
@@ -2258,6 +2265,7 @@ mod tests {
     /// W4-I: with the default policy (order on, read-ahead 64 auto) a cold pass issues no read-ahead, a repeated pass
     /// does, and both give the plain stream's bits. Also: `set_io_cpus` moves the IO thread and reads still complete.
     #[test]
+    #[cfg(target_arch = "aarch64")]
     fn readahead_auto_cold_off_warm_on() {
         const NE: usize = 48;
         let nt = 29usize;
@@ -2333,6 +2341,7 @@ mod tests {
     /// One pass reads every distinct expert once; two ubatches read again what the first one's later waves evicted.
     /// Pool of 24 slots for ~45 distinct experts (as the real 174-230 slots for ~400): counts are deterministic.
     #[test]
+    #[cfg(target_arch = "aarch64")]
     fn one_pass_reads_fewer_experts_than_two_ubatches() {
         const NE: usize = 48;
         let nt = 48usize;
@@ -2438,6 +2447,7 @@ mod tests {
     /// leaves every expert of the op's last tokens resident (what the next decode token needs most); order 1 leaves
     /// the highest-id misses instead. Same output bits in all three.
     #[test]
+    #[cfg(target_arch = "aarch64")]
     fn order_last_keeps_reads_and_the_last_tokens_experts() {
         const NE: usize = 120;
         let nt = 40usize;

@@ -544,6 +544,7 @@ jobs:
         run: |
           ulimit -c 0
           cargo test --release --locked --no-fail-fast --lib -p qwen4exp
+          cargo test --release --locked --no-fail-fast -p server --features flash --lib qwen4_driver
       - name: Model-free tests on native Apple Silicon (full main suite)
         if: needs.changes.outputs.full_macos == 'true'
         env:

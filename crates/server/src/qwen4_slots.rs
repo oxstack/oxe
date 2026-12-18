@@ -616,3 +616,202 @@ fn live_independent_roots_match_isolated_logits() {
     }
     assert!(cursors.iter().all(|&n| n > 64));
 }
+// HTTP peers own native state, never a copy of the target weights. Only the
+// worker holding the engine lock creates, evaluates and drops these contexts.
+#[cfg(feature = "flash")]
+mod continuous {
+    use super::super::{Engine, Qwen4Engine};
+    use crate::batch::qwen4_driver::{BatchEngine, ChatState};
+    use crate::{
+        cow_pool,
+        engine::{EngineError, Result},
+    };
+    use qwen4exp::graph::GraphCtx;
+    use smallvec::SmallVec;
+
+    pub(crate) struct Chat {
+        ctx: GraphCtx,
+        logits: Vec<f32>,
+    }
+
+    impl ChatState for Chat {
+        fn logits(&self) -> &[f32] {
+            &self.logits
+        }
+        fn pos(&self) -> usize {
+            self.ctx.pos()
+        }
+    }
+
+    impl BatchEngine for Qwen4Engine {
+        type Chat = Chat;
+        fn continuous_cpu(&self) -> bool {
+            cfg!(all(target_os = "linux", target_arch = "aarch64"))
+                && self.mtp.is_none()
+                && self.dflash2.is_none()
+                && !self.npu_active()
+                && self._gpu.is_none()
+                && !self.ctx.is_kv_paged()
+                && self.profile_graph.is_none()
+                && self._experts.is_some()
+        }
+
+        fn chat_fits(&self, count: usize, history: usize) -> bool {
+            // Account for untouched KV in every context, the optional 32 MiB
+            // index directory, graph workspaces, and one joining prefill.
+            let bytes = self.ctx.state_bytes().saturating_add(192 << 20);
+            cow_pool::require(
+                cow_pool::headroom(),
+                &[
+                    cow_pool::reserve(self.context),
+                    bytes.saturating_mul(count),
+                    history,
+                    512 << 20,
+                ],
+            )
+            .is_ok()
+        }
+
+        fn new_chat(&self) -> Result<Chat> {
+            let experts = self
+                ._experts
+                .as_deref()
+                .ok_or_else(|| EngineError("Qwen4 experts unavailable".into()))?;
+            let mut ctx = GraphCtx::try_new_kv_paged(
+                &self._model,
+                self.context.next_multiple_of(256) as u32,
+                self.kv_v_q4,
+                None,
+            )
+            .map_err(EngineError)?;
+            ctx.set_options(&self.graph_options);
+            // SAFETY: the boxed expert arena is stable and the driver drops all
+            // peers before releasing the worker. Calls are strictly serialized.
+            unsafe {
+                ctx.set_expert_fn(
+                    Some(qwen4exp::qwen4_experts::Qwen4Experts::callback()),
+                    std::ptr::from_ref(experts).cast_mut().cast(),
+                );
+            }
+            ctx.set_expert_async(true);
+            Ok(Chat {
+                ctx,
+                logits: vec![0.; self.n_vocab()],
+            })
+        }
+
+        fn chat_prefill(&self, chat: &mut Chat, tokens: &[u32], last: bool) -> Result<()> {
+            let _pause = self._experts.as_ref().map(|e| e.pause_prewarm());
+            let ids: Vec<_> = tokens.iter().map(|&t| t as i32).collect();
+            let threads = if ids.len() == 1 {
+                self.threads
+            } else {
+                self.threads_batch
+            };
+            if last {
+                chat.ctx
+                    .decode(&ids, threads, &mut chat.logits, None)
+                    .map_err(EngineError)?;
+                chat.ctx.release_prefill_scratch();
+            } else {
+                chat.ctx.decode_quiet(&ids, threads).map_err(EngineError)?;
+            }
+            Ok(())
+        }
+
+        fn chat_step<'a>(
+            &mut self,
+            primary: Option<u32>,
+            peers: impl Iterator<Item = (&'a mut Chat, u32)>,
+        ) -> Result<&[f32]> {
+            let pause = self._experts.as_ref().map(|e| e.pause_prewarm());
+            let mut rows = SmallVec::<[_; 8]>::new();
+            if let Some(token) = primary {
+                rows.push((&mut self.ctx, token, self.logits.as_mut_slice()));
+            }
+            for (chat, token) in peers {
+                rows.push((&mut chat.ctx, token, chat.logits.as_mut_slice()));
+            }
+            GraphCtx::step_multi(&mut rows, self.threads).map_err(EngineError)?;
+            drop(rows);
+            drop(pause);
+            if let Some(t) = primary {
+                self.spec_win.invalidate();
+                self.logits_dirty_row = None;
+                if !self.pending_history {
+                    self.lookup.extend(&[t]);
+                }
+                self.observe_workspace_sam(&[t]);
+            }
+            Ok(&self.logits)
+        }
+    }
+
+    #[test]
+    #[ignore = "Linux ARM with OXE_MODEL_QWEN4 and enough RAM for four resident contexts"]
+    fn live_chat_step_matches_solo_greedy_trajectories() {
+        use crate::{engine::FastMode, sampling::argmax};
+        use sha2::{Digest, Sha256};
+
+        let path = std::env::var("OXE_MODEL_QWEN4").unwrap();
+        let mut e = Qwen4Engine::open(std::path::Path::new(&path), 4096, 8, 8).unwrap();
+        assert!(e.continuous_cpu() && e.chat_fits(4, 0));
+        e.set_decode_mode(FastMode::Strict);
+        let signature = |row: &[f32]| {
+            let mut h = Sha256::new();
+            for x in row {
+                assert!(x.is_finite());
+                h.update(x.to_le_bytes());
+            }
+            (argmax(row), h.finalize())
+        };
+        // Cross the QSA selection threshold at different times and join
+        // the final two conversations after the first pair has advanced.
+        let prompts: Vec<Vec<_>> = (0..4)
+            .map(|i| (1..=2045 + i).map(|t| t + 100 * i).collect())
+            .collect();
+        let mut reference = Vec::new();
+        for prompt in &prompts {
+            e.reset();
+            let mut rows = vec![signature(e.prefill(prompt).unwrap())];
+            for _ in 0..8 {
+                rows.push(signature(e.decode(rows.last().unwrap().0).unwrap()));
+            }
+            reference.push(rows);
+        }
+        e.reset();
+        let mut next = [0; 4];
+        let mut peers = Vec::new();
+        let mut cursor = [0; 4];
+        let first = signature(e.prefill(&prompts[0]).unwrap());
+        assert_eq!(first, reference[0][0]);
+        next[0] = first.0;
+        for tick in 0..8 {
+            let width = if tick < 3 { 2 } else { 4 };
+            while peers.len() + 1 < width {
+                let i = peers.len() + 1;
+                let mut c = e.new_chat().unwrap();
+                e.chat_prefill(&mut c, &prompts[i], true).unwrap();
+                let row = signature(c.logits());
+                assert_eq!(row, reference[i][0]);
+                next[i] = row.0;
+                peers.push(c);
+            }
+            let primary = e
+                .chat_step(
+                    Some(next[0]),
+                    peers.iter_mut().zip(next[1..].iter().copied()),
+                )
+                .unwrap();
+            for (i, row) in std::iter::once(primary)
+                .chain(peers.iter().map(ChatState::logits))
+                .enumerate()
+            {
+                cursor[i] += 1;
+                let actual = signature(row);
+                assert_eq!(actual, reference[i][cursor[i]], "chat {i} tick {tick}");
+                next[i] = actual.0;
+            }
+        }
+    }
+}
