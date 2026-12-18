@@ -74,12 +74,13 @@ pub(crate) fn elements(shape: &[u64]) -> Result<u64> {
 }
 impl Tensor {
     pub fn new(shape: Vec<u64>, dtype: Dtype) -> Result<Self> {
-        // PyTorch BatchNorm stores its training counter as a rank-zero long.
-        if shape.is_empty() && dtype == Dtype::Safe(SafeDtype::I64) {
+        // A safetensors scalar has one element. Keep GGML and weight dimensions strict.
+        if let ([], Dtype::Safe(t)) = (shape.as_slice(), &dtype) {
+            let bytes = t.size() as u64;
             return Ok(Self {
                 shape,
                 dtype,
-                bytes: 8,
+                bytes,
             });
         }
         let count = elements(&shape)?;
@@ -113,12 +114,14 @@ impl Tensor {
     }
     pub(crate) fn check(&self, name: &str) -> Result<()> {
         if self.dtype == Dtype::Safe(SafeDtype::I64)
-            && (name.rsplit('.').next() != Some("num_batches_tracked")
-                || !matches!(self.shape.as_slice(), [] | [1]))
+            && !matches!(
+                (name.rsplit('.').next(), self.shape.as_slice()),
+                (Some("num_batches_tracked"), [] | [1]) | (Some("num_updates"), [])
+            )
         {
             return Err(Diagnostic::new(
                 Problem::InvalidType,
-                format!("{name}: expected I64 only for scalar BatchNorm counters"),
+                format!("{name}: expected I64 only for scalar BatchNorm or EMA counters"),
             ));
         }
         if Self::new(self.shape.clone(), self.dtype.clone())?.bytes != self.bytes {

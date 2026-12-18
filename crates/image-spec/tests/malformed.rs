@@ -2,7 +2,7 @@ use image_spec::{families::*, *};
 use serde_json::json;
 
 #[test]
-fn i64_is_reserved_for_single_batch_norm_counters() {
+fn i64_is_reserved_for_scalar_counters() {
     let i64_tensor = |shape| Tensor::new(shape, Dtype::Safe(SafeDtype::I64)).unwrap();
     for (name, shape) in [
         ("bn.num_batches_tracked", vec![2]),
@@ -11,6 +11,7 @@ fn i64_is_reserved_for_single_batch_norm_counters() {
         ("decoder.norm_out.weight", vec![1]),
         ("decoder.conv_in.bias", vec![1]),
         ("other", vec![]),
+        ("ema.num_updates", vec![2]),
     ] {
         assert_eq!(
             Inventory::default()
@@ -159,5 +160,17 @@ fn split_projection_requires_consistent_storage() {
     assert_eq!(
         validate(&s, &inv).unwrap_err().problem,
         Problem::InvalidType
+    );
+}
+
+#[test]
+fn scalar_metadata_cannot_replace_weights() {
+    let spec = miniature(Variant::Klein4B);
+    let mut inv = synthetic(spec.variant).unwrap();
+    *inv.tensors.get_mut("img_in.weight").unwrap() =
+        Tensor::new(vec![], Dtype::Safe(SafeDtype::F32)).unwrap();
+    assert_eq!(
+        validate(&spec, &inv).unwrap_err().problem,
+        Problem::InvalidShape
     );
 }

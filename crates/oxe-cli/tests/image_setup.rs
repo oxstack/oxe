@@ -229,6 +229,7 @@ fn klein_dry_run_then_register_once() {
     assert!(add.status.success(), "{add:?}");
     let catalog = config.join("oxe/models.toml");
     let saved = fs::read_to_string(&catalog).unwrap();
+    assert!(saved.contains("turbo_mode = true"));
     assert!(saved.contains("art") && saved.contains("manifest.json"));
     assert!(!run(false).status.success());
     assert_eq!(saved, fs::read_to_string(catalog).unwrap());

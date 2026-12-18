@@ -306,3 +306,23 @@ fn local_declarative_manifest_needs_real_companions() {
         }
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn hub_blob_preserves_snapshot_filename() {
+    let root = tempfile::tempdir().unwrap();
+    let snapshot = root.path().join("snapshots/revision");
+    fs::create_dir_all(&snapshot).unwrap();
+    fs::create_dir(root.path().join("blobs")).unwrap();
+    let blob = format!("blobs/{}", "a".repeat(64));
+    let mut bytes = prefix(
+        json!({"distilled_guidance_layer.weight":{"dtype":"F8_E4M3","shape":[1],"data_offsets":[0,1]}}),
+    );
+    bytes.push(0);
+    fs::write(root.path().join(&blob), bytes).unwrap();
+    let model = snapshot.join("model.safetensors");
+    std::os::unix::fs::symlink(format!("../../{blob}"), &model).unwrap();
+    let report = resolve(model.to_str().unwrap()).unwrap();
+    assert_eq!(report.family, "Chroma");
+    assert_eq!(report.weight_bytes, 1);
+}

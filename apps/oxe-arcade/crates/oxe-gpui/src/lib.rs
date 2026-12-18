@@ -66,6 +66,22 @@ fn kind(row: &Json) -> Mode {
         _ => Mode::Chat,
     }
 }
+fn image_resolutions(model: &Json) -> &'static [usize] {
+    let max = model["max_image_side"].as_u64().unwrap_or(u64::MAX);
+    &RESOLUTIONS[..RESOLUTIONS
+        .partition_point(|&side| side as u64 <= max)
+        .max(1)]
+}
+
+#[test]
+fn image_resolution_limit() {
+    assert_eq!(
+        image_resolutions(&json!({"max_image_side":1024})),
+        &[512, 1024]
+    );
+    assert_eq!(image_resolutions(&json!({})), &RESOLUTIONS);
+}
+
 fn image_route<'a>(rows: &'a [Json], base: &str, mode: &str) -> Option<&'a str> {
     rows.iter().find_map(|row| {
         (row["kind"] == "image" && row["base_id"] == base && row["mode"] == mode)
@@ -530,6 +546,9 @@ impl OxeArcadeView {
         if mode == Mode::Create
             && let Some(s) = &self.snapshot
         {
+            self.resolution = self
+                .resolution
+                .min(image_resolutions(self.selected()).len() - 1);
             self.quality = image_quality(&s.models, &self.model, self.quality);
         }
     }
@@ -1059,7 +1078,8 @@ impl OxeArcadeView {
                 )
             }
             Mode::Create => {
-                let side = RESOLUTIONS[self.resolution];
+                let sizes = image_resolutions(self.selected());
+                let side = sizes[self.resolution.min(sizes.len() - 1)];
                 let Some(route) = self
                     .snapshot
                     .as_ref()
