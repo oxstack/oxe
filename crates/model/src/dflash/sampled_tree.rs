@@ -19,8 +19,7 @@ impl DsparkDriver {
     ) -> bool {
         let p = eng.pos();
         let width = LANES
-            .min(eng.verify_lanes())
-            .min(eng.n_ctx.saturating_sub(p))
+            .min(eng.speculative_lanes())
             .min(self.model.kv.n_ctx.saturating_sub(p));
         let depth = self.depth.min(self.model.cfg.max_draft_tokens());
         if !self.tree_enabled
