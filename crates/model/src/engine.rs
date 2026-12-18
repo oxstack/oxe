@@ -40,6 +40,7 @@ use std::sync::{Mutex, RwLock};
 mod cohort;
 pub mod fattn;
 mod kv8;
+pub mod kv_growth;
 pub mod long_ctx;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod metal;
@@ -15600,7 +15601,7 @@ mod w5c_tests {
         w.write(path);
     }
 
-    fn write_nanbeige_mini_model(path: &Path, skip_loop_final_norm: bool) {
+    pub(super) fn write_nanbeige_mini_model(path: &Path, skip_loop_final_norm: bool) {
         write_nanbeige_gqa(path, skip_loop_final_norm, 2, 4);
     }
 
@@ -15662,7 +15663,7 @@ mod w5c_tests {
         w.write(path);
     }
 
-    fn load_test_parts(path: &Path, nth: usize) -> (Plan, WeightStore, Pool) {
+    pub(super) fn load_test_parts(path: &Path, nth: usize) -> (Plan, WeightStore, Pool) {
         let g = Gguf::open(path).unwrap();
         let desc = ModelDesc::from_header(&g.header).unwrap();
         let plan = Plan::build(&g.header, &desc, nth, 512).unwrap();
