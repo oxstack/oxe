@@ -200,6 +200,8 @@ pub trait Engine: Send + 'static {
 
     /// Maximum sequence length (KV slots).
     fn n_ctx(&self) -> usize;
+    /// Emit backend-specific request timing, when available.
+    fn report_stats(&self) {}
     /// Check remaining memory commitments before mutating the primary slot.
     fn admit_request(&mut self, _prompt: usize, _predict: i64) -> Result<()> {
         Ok(())

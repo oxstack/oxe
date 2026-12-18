@@ -8,7 +8,7 @@ use server::service::{Config, State};
 use std::sync::Arc;
 
 const USAGE: &str = "usage: oxe-server --model PATH [--alias NAME] [--image-strict-default] [--no-image-turbo] [--fast-alias NAME] [--turbo-alias NAME] [--host 127.0.0.1 (non-loopback needs an API key)] [--port 8080]
-  [--ctx-size N] [--kv-grow (Linux oxe GGUF, admit KV in 4096-position chunks)] [--ctx-checkpoints N (12)] [--chat-template-kwargs JSON] [--reasoning-format none|auto|deepseek]
+  [--ctx-size N] [--kv-grow (Linux oxe GGUF 4096-pos chunks; Nano 8192-pos chunks)] [--ctx-checkpoints N (12)] [--chat-template-kwargs JSON] [--reasoning-format none|auto|deepseek]
   [--reasoning on|off] [--slots] [--idle-reprefill [on|off] | --no-idle-reprefill (SX-2, on by default)] [--engine oxe|stub|flash|qwen4|nemochonk|image (default oxe: HF/MLX checkpoint directory or GGUF (Llama/Mistral/Mixtral/Qwen2/3/3.5/Gemma2/3/Phi3/MiniCPM5/Nanbeige) and, with feature flash, Qwen4-35B-A3B; stub: tokenizer + template only, no weights, explicit only)] [--stub-reply TEXT] [--stub-prefill-us N (stub only, test aid: wall time per prefilled token, default 0)] [--stub-decode-us N (stub only, test aid: wall time per decoded token, default 0)] [--echo on|off (CACHE-PERFECT ECHO, default on)] [--echo-max-tokens 4194304] [--echo-ttl-secs 604800] [--oxe-cpus 0-7]
   [--oxe-prefill-cpus LIST (default: --oxe-cpus)] [--ubatch-size 256 (oxe prefill ubatch)]
   [--oxe-npu-prefill auto|device|emu|none --oxe-npu-go-file PATH (auto probes CDSP + skel; falls back to CPU cleanly on init/CMA error unless OXE_NPU_STRICT=1; off by default)]
@@ -72,7 +72,7 @@ const USAGE: &str = "usage: oxe-server --model PATH [--alias NAME] [--image-stri
   (per request: \"speculative\": false turns speculation off, \"spec_draft_n_max\": n sets the depth)
   [--oxe-weights file|anon (anon: weights copied in chunks into a huge-page anonymous arena)] [--mlock (lock weights or fail)]
   [--prefill-split grid|messages (default messages: split the prefill at message starts, anchor exactly at the first user message; grid: ubatch-grid schedule)]
-  [--flash-hotset FILE|default (off unless given; default = ~/.cache/local-ai/snapdragon-engine/flash/hotset.bin: expert ids, written after requests and at shutdown)]
+  [--flash-hotset FILE|default (Nano profiles on by default, off disables; Flash off unless given; default = ~/.cache/local-ai/snapdragon-engine/flash/hotset.bin: expert ids, written after requests and at shutdown)]
   [--flash-warmup 0|1 (0: the hot-set file is written but never read back; 1: re-read the expert hot set at start and on state resume)]
   [--flash-attn-tile 0|1] [--flash-dense-gemm 0|1] [--flash-expert-tile 0|1] (flash prefill compute, fast path; default 1 each)
   (MTP default per model: Qwen3.6 depth 2 and Qwen4 depth 3 when built-in head is present;
@@ -240,8 +240,8 @@ fn main() {
     let mut allow_hosts: Vec<String> = Vec::new();
     let mut port: u16 = 8080;
     let mut n_ctx: usize = 16384;
-    let mut kv_grow = false;
     let mut context_explicit = false;
+    let mut kv_grow = false;
     let mut checkpoints: usize = DEFAULT_CTX_CHECKPOINTS;
     let mut kwargs = Map::new();
     let mut reasoning_format = chat::ReasoningFormat::Deepseek;
@@ -396,7 +396,10 @@ fn main() {
             }
             "--host" => host = need(i),
             "--port" => port = need(i).parse().expect("--port"),
-            "--kv-grow" => kv_grow = true,
+            "--kv-grow" => {
+                kv_grow = true;
+                used = 1;
+            }
             "--ctx-size" | "-c" => {
                 context_explicit = true;
                 n_ctx = need(i).parse().expect("--ctx-size")
@@ -1126,8 +1129,8 @@ fn main() {
             }
         }
     }
-    if kv_grow && (engine != "oxe" || !cfg!(target_os = "linux")) {
-        eprintln!("--kv-grow requires the Linux oxe GGUF engine");
+    if kv_grow && engine != "nemochonk" && (engine != "oxe" || !cfg!(target_os = "linux")) {
+        eprintln!("--kv-grow requires the Linux oxe GGUF or nemochonk engine");
         std::process::exit(1);
     }
     #[cfg(not(feature = "flash"))]
@@ -1231,6 +1234,25 @@ fn main() {
             model: std::path::PathBuf::from(&model),
         }
     });
+    if engine == "nemochonk" && hotset.as_deref().is_none_or(|h| h == "default") {
+        let path = std::path::Path::new(&model);
+        let mut identity = server::prefix_store::model_id(path);
+        if path.is_dir() {
+            for i in 1..=4 {
+                let shard = path.join(format!("consolidated-{i:05}-of-00004.safetensors"));
+                if let Ok(m) = shard.metadata() {
+                    identity.push_str(&format!(" shard={i},{}:{:?}", m.len(), m.modified()));
+                }
+            }
+        }
+        let key = server::prefix_store::sha256_hex(identity.as_bytes());
+        hotset = std::env::var("HOME")
+            .ok()
+            .filter(|home| !home.is_empty())
+            .map(|home| {
+                format!("{home}/.cache/local-ai/snapdragon-engine/nemochonk/{key}/hotset.bin")
+            });
+    }
     let warm = hotset.filter(|h| h != "off").map(|h| {
         if h == "default" {
             std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default())
@@ -1283,10 +1305,11 @@ fn main() {
             } else {
                 draft_n_max.unwrap_or(7).min(7)
             };
-            let eng = server::nemo::Nano::open(model.as_ref(), n_ctx, depth).unwrap_or_else(|e| {
-                eprintln!("Nano: {e}");
-                std::process::exit(1)
-            });
+            let eng = server::nemo::Nano::open(model.as_ref(), n_ctx, depth, kv_grow)
+                .unwrap_or_else(|e| {
+                    eprintln!("Nano: {e}");
+                    std::process::exit(1)
+                });
             serve(
                 cfg,
                 tok,

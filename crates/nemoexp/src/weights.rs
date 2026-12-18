@@ -3,7 +3,7 @@
 use super::{
     cache::{Expert, Source, Span},
     descriptor::{Block, Descriptor, Ffn, Mixer},
-    Batch, Result, Row, Shape, NANO,
+    q8, Batch, Result, Row, Shape, NANO,
 };
 use half::{bf16, f16};
 use rayon::prelude::*;
@@ -198,6 +198,7 @@ impl Files {
 }
 
 pub(crate) struct Matrix {
+    packed: Vec<q8::Block>,
     kind: Kind,
     data: Vec<u8>,
     scales: Vec<u8>,
@@ -251,6 +252,9 @@ impl Matrix {
     // One expansion per weight row for all lanes. The reduction order is
     // independent of batch width, worker count and scheduling.
     pub fn apply(&self, x: &Batch) -> Batch {
+        if !self.packed.is_empty() {
+            return q8::apply(&self.packed, x);
+        }
         let mut out = vec![0.; self.rows * x.len()];
         out.par_chunks_mut(x.len())
             .with_min_len(16)
@@ -286,6 +290,7 @@ pub(crate) struct Plan {
     pub blocks: Vec<(Block, Weights)>,
     pub root: Weights,
     pub bytes: u64,
+    pub compact: bool,
 }
 #[derive(Clone, Copy)]
 enum Transform {
@@ -298,11 +303,18 @@ enum Transform {
 }
 use Transform::*;
 impl Files {
-    pub(crate) fn plan(&self, desc: &Descriptor, s: Shape, load: bool) -> Result<Plan> {
+    pub(crate) fn plan(
+        &self,
+        desc: &Descriptor,
+        s: Shape,
+        load: bool,
+        compact: bool,
+    ) -> Result<Plan> {
         let mut plan = Plan {
             blocks: vec![],
             root: Weights::default(),
             bytes: 0,
+            compact,
         };
         let d = s.d;
         for (b, &block) in desc
@@ -372,12 +384,28 @@ impl Files {
                 } else {
                     None
                 };
-                plan.bytes += (t.span.len + scale.map_or(0, |q| q.span.len)) as u64;
+                let vector = r == 0 || key.contains("conv");
+                let pack = compact
+                    && !vector
+                    && t.kind == Kind::Bfloat
+                    && c.is_multiple_of(32)
+                    && !matches!(
+                        key,
+                        "token_embd" | "ffn_gate_inp" | "ssm_alpha" | "ssm_beta"
+                    );
+                plan.bytes += if pack {
+                    r * c / 32 * std::mem::size_of::<q8::Block>()
+                } else if vector || key == "ffn_gate_inp" {
+                    shape.iter().product::<usize>() * 4
+                } else {
+                    t.span.len + scale.map_or(0, |q| q.span.len)
+                } as u64;
                 if !load {
                     return Ok(());
                 }
                 let mut m = Matrix {
                     kind: t.kind,
+                    packed: vec![],
                     data: t.span.read(false)?,
                     scales: if let Some(q) = scale {
                         q.span.read(false)?
@@ -400,7 +428,7 @@ impl Files {
                         }
                     }
                 }
-                if r == 0 || key.contains("conv") {
+                if vector {
                     let mut v = vec![0.; shape.iter().product()];
                     for (i, row) in v.chunks_mut(c).enumerate() {
                         m.row(i, row)
@@ -423,6 +451,21 @@ impl Files {
                     }
                     w.v.insert(key.into(), v);
                 } else {
+                    if key == "ffn_gate_inp" && m.kind != Kind::Float {
+                        let mut data = Vec::with_capacity(r * c * 4);
+                        let mut row = vec![0.; c];
+                        for i in 0..r {
+                            m.row(i, &mut row);
+                            data.extend(row.iter().flat_map(|v| v.to_le_bytes()));
+                        }
+                        m.data = data;
+                        m.scales = vec![];
+                        m.kind = Kind::Float;
+                    }
+                    if pack {
+                        m.packed = q8::pack(&m.data)?;
+                        m.data = vec![];
+                    }
                     w.m.insert(key.into(), m);
                 }
                 Ok(())
@@ -560,21 +603,73 @@ impl Files {
         Ok(plan)
     }
 }
+fn compact() -> Result<bool> {
+    match std::env::var("OXE_NEMO_DENSE_QUANT").as_deref() {
+        Ok("bf16") | Err(std::env::VarError::NotPresent) => Ok(false),
+        Ok("q8_0") => Ok(true),
+        _ => Err("expected OXE_NEMO_DENSE_QUANT=bf16|q8_0".into()),
+    }
+}
 pub fn inspect(path: &Path) -> Result<u64> {
     let (files, desc) = Files::open(path)?;
-    Ok(files.plan(&desc, NANO, false)?.bytes)
+    Ok(files.plan(&desc, NANO, false, compact()?)?.bytes)
 }
-pub(crate) fn load(path: &Path, ctx: usize, avail: u64) -> Result<(Plan, usize)> {
+pub(crate) const CHUNK: usize = 8192;
+pub(crate) fn initial(ctx: usize, grow: bool) -> usize {
+    if grow {
+        ctx.min(CHUNK)
+    } else {
+        ctx
+    }
+}
+pub(crate) fn slots(bytes: u64, positions: usize, avail: u64) -> usize {
+    (avail.saturating_sub(bytes + positions as u64 * KV_BYTES + RESERVE)
+        / Descriptor::expert_bytes(1).unwrap() as u64)
+        .min(29 * 512) as usize
+}
+pub(crate) fn load(path: &Path, ctx: usize, avail: u64, grow: bool) -> Result<(Plan, usize)> {
     if !(1..=1048576).contains(&ctx) {
         return Err("invalid context".into());
     }
     let (files, desc) = Files::open(path)?;
-    let bytes = files.plan(&desc, NANO, false)?.bytes;
-    let slots = (avail.saturating_sub(bytes + ctx as u64 * KV_BYTES + RESERVE)
-        / Descriptor::expert_bytes(1).unwrap() as u64)
-        .min(29 * 512) as usize;
+    let compact = compact()?;
+    let bytes = files.plan(&desc, NANO, false, compact)?.bytes;
+    let slots = slots(bytes, initial(ctx, grow), avail);
     if slots < 80 {
         return Err("insufficient memory for Nano and context".into());
     }
-    Ok((files.plan(&desc, NANO, true)?, slots))
+    Ok((files.plan(&desc, NANO, true, compact)?, slots))
+}
+
+#[cfg(test)]
+pub(crate) fn bench_matrix(rows: usize, cols: usize) -> Matrix {
+    let mut seed = 1234567u32;
+    let packed = (0..rows * cols / 32)
+        .map(|_| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            q8::Block {
+                scale: 0.0001,
+                values: std::array::from_fn(|j| seed.rotate_left(j as u32) as i8),
+            }
+        })
+        .collect();
+    Matrix {
+        packed,
+        kind: Kind::Bfloat,
+        data: vec![],
+        scales: vec![],
+        rows,
+        cols,
+    }
+}
+#[cfg(test)]
+pub(crate) fn bench_decay(rows: usize, cols: usize) -> Matrix {
+    Matrix {
+        packed: vec![],
+        kind: Kind::Bfloat,
+        data: vec![0x3a; rows * cols * 2],
+        scales: vec![],
+        rows,
+        cols,
+    }
 }

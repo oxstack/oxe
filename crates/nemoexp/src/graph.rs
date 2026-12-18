@@ -5,8 +5,10 @@ use super::{
     weights::{Plan, Weights},
     Batch, Result, Row, Shape,
 };
+use crate::stats::Stats;
 use half::f16;
 use rayon::prelude::*;
+use std::time::Instant;
 
 fn dot(x: &[f32], y: &[f32]) -> f32 {
     x.iter().zip(y).map(|(a, b)| a * b).sum()
@@ -198,7 +200,7 @@ pub(crate) struct Kv {
 impl Kv {
     pub fn reserve(&mut self, s: Shape, n: usize) -> Result<()> {
         self.rows
-            .try_reserve_exact(n * (s.att * 2 + s.idx))
+            .try_reserve_exact((n * (s.att * 2 + s.idx)).saturating_sub(self.rows.len()))
             .map_err(|e| e.to_string())
     }
 
@@ -296,7 +298,9 @@ fn moe(
     b: usize,
     cache: &mut Cache,
     r: Batch,
-    mixer: impl FnOnce() -> Batch,
+    compact: bool,
+    stats: &mut Stats,
+    mixer: impl FnOnce(&mut Stats) -> Batch,
 ) -> Result<Batch> {
     let bias = &w.v["exp_probs_b.bias"];
     let mut ids = vec![];
@@ -318,15 +322,17 @@ fn moe(
         weights.extend(rank.iter().map(|&i| p[i] / sum * 3.16));
         ids.extend(rank);
     }
+    let pending = cache.submit(b, &w.experts, &ids, stats)?;
     let latent = w.m["ffn_latent_down"].apply(&r);
-    let pending = cache.submit(b, &w.experts, &ids)?;
-    let mut shared = ffn(w, &mixer(), true);
-    cache.finish(pending)?;
-    let outputs: Batch = ids
-        .par_iter()
-        .enumerate()
-        .map(|(i, &id)| cache.eval(b, id, &latent[i / 10]))
-        .collect();
+    let mut shared = ffn(w, &mixer(stats), true);
+    if let Some(pending) = pending {
+        let wait = Instant::now();
+        cache.finish(pending)?;
+        stats.wait += wait.elapsed();
+    }
+    let start = Instant::now();
+    let outputs = routed(cache, b, &ids, &latent, compact, stats);
+    stats.expert += start.elapsed();
     let mut sum = vec![vec![0.; latent[0].len()]; r.len()];
     for (i, (y, p)) in outputs.into_iter().zip(weights).enumerate() {
         for (a, v) in sum[i / 10].iter_mut().zip(y) {
@@ -340,21 +346,56 @@ fn moe(
     Ok(shared)
 }
 
+pub(crate) fn routed(
+    cache: &Cache,
+    b: usize,
+    ids: &[usize],
+    latent: &Batch,
+    compact: bool,
+    stats: &mut Stats,
+) -> Batch {
+    let x: Vec<_> = latent
+        .iter()
+        .map(|v| mxfp4::Input::new(v, compact))
+        .collect();
+    let mut order: Vec<_> = (0..ids.len()).collect();
+    order.sort_unstable_by_key(|&i| ids[i]);
+    let groups: Vec<_> = order.chunk_by(|&i, &j| ids[i] == ids[j]).collect();
+    let results: Vec<_> = groups
+        .par_iter()
+        .map(|g| {
+            let inputs: Vec<_> = g.iter().map(|&i| &x[i / 10]).collect();
+            cache.eval(b, ids[g[0]], &inputs)
+        })
+        .collect();
+    let mut outputs = vec![vec![]; ids.len()];
+    for (group, (rows, zeros)) in groups.into_iter().zip(results) {
+        stats.zeros += zeros as u64;
+        for (&i, row) in group.iter().zip(rows) {
+            outputs[i] = row
+        }
+    }
+    outputs
+}
+
 pub(crate) struct Graph {
-    pub plan: Plan,
+    pub stats: Stats,
+    pub shared: std::sync::Arc<crate::NemoShared>,
     pub s: Shape,
     pub kv: Vec<Kv>,
-    pub cache: Cache,
     pub warm: Option<std::sync::mpsc::Receiver<(usize, Vec<u8>)>>,
 }
 impl Graph {
     pub fn trunk(
         &mut self,
+        cache: &mut Cache,
         tokens: &[u32],
         gdp: &mut [Gdp],
         journal: &mut Journal,
     ) -> Result<Batch> {
-        let root = &self.plan.root;
+        let start = Instant::now();
+        self.stats.tokens += tokens.len() as u64;
+        let root = &self.shared.plan.root;
         let mut streams: Streams = tokens
             .iter()
             .map(|&t| {
@@ -363,20 +404,25 @@ impl Graph {
             })
             .collect();
         let s = self.s;
-        for (b, (block, w)) in self.plan.blocks[..40].iter().enumerate() {
+        for (b, (block, w)) in self.shared.plan.blocks[..40].iter().enumerate() {
             if let Some(rx) = &self.warm {
                 for (k, bytes) in rx.try_iter().take(8) {
-                    self.cache.admit_hint(k, &bytes);
+                    cache.admit_hint(k, &bytes);
                 }
             }
             let v = &w.v;
             let (x, r) = read(&streams, &v["hc_attn_read"], v.get("hc_moe_read"));
             let x = normalized(x, &v["attn_norm"]);
-            let mut mixer = || {
+            let mut mixer = |stats: &mut Stats| {
+                let begin = Instant::now();
                 let y = match block.mixer {
                     Mixer::Gdp => gdp[b].run(w, s, &x, &mut journal[b]),
                     Mixer::Dsa => self.kv[b].run(w, s, &x),
                 };
+                match block.mixer {
+                    Mixer::Gdp => stats.gdp += begin.elapsed(),
+                    Mixer::Dsa => stats.dsa += begin.elapsed(),
+                }
                 write(&mut streams, y, &v["hc_attn_mix"], &v["hc_attn_write"]);
                 if block.ffn == Ffn::None {
                     return vec![];
@@ -385,32 +431,41 @@ impl Graph {
             };
             let y = match block.ffn {
                 Ffn::None => {
-                    mixer();
+                    mixer(&mut self.stats);
                     continue;
                 }
-                Ffn::Dense => ffn(w, &mixer(), false),
+                Ffn::Dense => ffn(w, &mixer(&mut self.stats), false),
                 Ffn::Moe => moe(
                     w,
                     b,
-                    &mut self.cache,
+                    cache,
                     normalized(r, &v["ffn_pre_exp_norm"]),
+                    self.shared.plan.compact,
+                    &mut self.stats,
                     mixer,
                 )?,
             };
             write(&mut streams, y, &v["hc_ffn_mix"], &v["hc_ffn_write"]);
         }
+        self.stats.backbone += start.elapsed();
         Ok(normalized(
             read(&streams, &root.v["hc_head_read"], None).0,
             &root.v["output_norm"],
         ))
     }
     // Teacher forcing needs only the MTP input and its K/V projections.
-    pub fn mtp(&mut self, tokens: &[u32], prev: &[Row], draft: bool) -> Result<Batch> {
-        let w = &self.plan.blocks[40].1;
+    pub fn mtp(
+        &mut self,
+        cache: &mut Cache,
+        tokens: &[u32],
+        prev: &[Row],
+        draft: bool,
+    ) -> Result<Batch> {
+        let w = &self.shared.plan.blocks[40].1;
         let v = &w.v;
         let mut input = vec![];
         for (&t, h) in tokens.iter().zip(prev) {
-            let mut e = self.plan.root.m["token_embd"].embed(t);
+            let mut e = self.shared.plan.root.m["token_embd"].embed(t);
             let mut h = h.clone();
             norm(&mut e, &v["nextn.enorm"], None);
             norm(&mut h, &v["nextn.hnorm"], None);
@@ -426,11 +481,121 @@ impl Graph {
         }
         let r = normalized(x.clone(), &v["ffn_pre_exp_norm"]);
         let s = self.s;
-        let y = moe(w, 40, &mut self.cache, r, || {
-            add(&mut x, kv.run(w, s, &a));
-            normalized(x.clone(), &v["ffn_norm"])
-        })?;
+        let y = moe(
+            w,
+            40,
+            cache,
+            r,
+            self.shared.plan.compact,
+            &mut self.stats,
+            |stats| {
+                let begin = Instant::now();
+                add(&mut x, kv.run(w, s, &a));
+                stats.dsa += begin.elapsed();
+                normalized(x.clone(), &v["ffn_norm"])
+            },
+        )?;
         add(&mut x, y);
         Ok(normalized(x, &v["nextn.shared_head_norm"]))
+    }
+}
+
+#[cfg(test)]
+mod bench {
+    use super::*;
+    use crate::{cache::Cache, weights::bench_matrix, NANO};
+    use std::hint::black_box;
+
+    fn measure<T>(name: &str, mut f: impl FnMut() -> T) {
+        for _ in 0..3 {
+            black_box(f());
+        }
+        let mut times = [0.; 15];
+        for t in &mut times {
+            let begin = Instant::now();
+            black_box(f());
+            *t = begin.elapsed().as_secs_f64() * 1000.;
+        }
+        times.sort_by(f64::total_cmp);
+        println!("{name} median {:.4} ms", times[7]);
+    }
+    #[test]
+    #[ignore = "full Nano dimensions, ~1 GiB working set"]
+    fn nano_speed() {
+        let head = bench_matrix(262144, 3072);
+        let x: Batch = (0..4)
+            .map(|i| {
+                (0..3072)
+                    .map(|j| ((j * 31 + i) % 257) as f32 / 128. - 1.)
+                    .collect()
+            })
+            .collect();
+        let one = x[..1].to_vec();
+        let mut w = Weights::default();
+        for (name, r, c) in [
+            ("attn_q", 3072, 3072),
+            ("attn_k", 9216, 3072),
+            ("attn_v", 4608, 3072),
+            ("attn_gate", 1536, 3072),
+            ("attn_output", 3072, 1536),
+            ("ssm_alpha", 24, 3072),
+            ("ssm_beta", 72, 3072),
+        ] {
+            let mut m = bench_matrix(r, c);
+            if name.starts_with("ssm") {
+                m = crate::weights::bench_decay(r, c);
+            }
+            w.m.insert(name.into(), m);
+        }
+        for (k, n, v) in [
+            ("ssm_a", 24, -1.),
+            ("ssm_dt.bias", 24, 0.),
+            ("ssm_conv1d", 16896 * 4, 0.25),
+            ("ssm_norm", 1536, 1.),
+        ] {
+            w.v.insert(k.into(), vec![v; n]);
+        }
+        let mut cache = Cache::new(NANO, 10).unwrap();
+        let mut seed = 123u32;
+        let ids: Vec<_> = (0..10).collect();
+        for &id in &ids {
+            let bytes: Vec<u8> = (0..3342336)
+                .map(|i| {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    if (i < 1671168 && i % 17 == 0) || (1671168..1671168 + 98304).contains(&i) {
+                        120
+                    } else {
+                        (seed >> 24) as u8
+                    }
+                })
+                .collect();
+            cache.admit_hint(id, &bytes);
+        }
+        let latent = vec![x[0][..768].to_vec()];
+        for n in [1, 8] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(n)
+                .build()
+                .unwrap();
+            pool.install(|| {
+                println!("threads={n}");
+                let mut stats = Stats::default();
+                measure("10 experts 768x4096x768", || {
+                    let rows = routed(&cache, 0, &ids, &latent, true, &mut stats);
+                    let mut sum = vec![0.; 768];
+                    for row in rows {
+                        for (a, v) in sum.iter_mut().zip(row) {
+                            *a += v * 0.316
+                        }
+                    }
+                    sum
+                });
+                println!("zero_pct={:.2}", 100. * stats.zeros as f64 / (18. * 40960.));
+                measure("lm_head B=1", || head.apply(&one));
+                measure("lm_head B=4", || head.apply(&x));
+                let mut state = Gdp::default();
+                measure("GDP B=1", || state.run(&w, NANO, &one, &mut vec![]));
+            });
+        }
     }
 }
