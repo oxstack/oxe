@@ -17779,7 +17779,8 @@ static int fg_decode_impl(fg_ctx * c, const int32_t * tokens, int n_tokens, int 
     ggml_backend_cpu_set_n_threads(c->backend, n_threads);
     bool metal_chain=false;
 #if defined(__APPLE__)
-    metal_chain=p0==0 && c->fresh && (vmode==0 || vmode==2) && !dump && n_tokens>=128 && unsigned(n_tokens)<=fg_metal_chain_limit() &&
+    metal_chain=(vmode==0 || vmode==2) && !dump && n_cells<=fg_metal_chain_limit() &&
+                ((p0==0 && c->fresh && n_tokens>=128) || (p0>0 && !c->fresh && n_tokens>=24 && fg_metal_chain_limit()>16384)) &&
                 c->expert_fn && m.shape.layers==40 && fg_metal_qwen_enabled();
 #endif
     if (c->opts.profile) {
@@ -17831,7 +17832,7 @@ static int fg_decode_impl(fg_ctx * c, const int32_t * tokens, int n_tokens, int 
             e.first += 64;
             e.second += ms;
         }
-    } else if (c->opts.executor && dslot && (dslot->ex_built ? dslot->ex_ok && dslot->ex_nth == n_threads : true) &&
+    } else if (!metal_chain && c->opts.executor && dslot && (dslot->ex_built ? dslot->ex_ok && dslot->ex_nth == n_threads : true) &&
                (dslot->ex_built || (ex_build(c, gf, n_threads), dslot->ex_ok))) {
         if (!ex_run(c, gf)) {
             c->fused_am.active = false;
@@ -17871,7 +17872,7 @@ static int fg_decode_impl(fg_ctx * c, const int32_t * tokens, int n_tokens, int 
         const ggml_status st =
 #if defined(__APPLE__)
             metal_chain ?
-            chain_compute(c,gf,n_tokens,g.h_src) :
+            chain_compute(c,gf,n_tokens,p0,g.h_src) :
 #endif
             ggml_backend_graph_compute(c->backend,gf);
         if (st != GGML_STATUS_SUCCESS) {

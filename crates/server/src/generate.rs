@@ -688,6 +688,9 @@ pub struct Worker<E: Engine> {
     /// v0.1.3: the post-reply write copies the head snapshot and the new blocks under the worker lock
     /// and writes them without it (`--state-write-offlock on|off`)
     pub offlock: bool,
+    /// The serialized post-reply writer owns this exact live head until
+    /// it returns to commit the manifest. Never race it with a park write.
+    pub(crate) writing_head: Option<(u64, usize)>,
     /// the optional RAM checkpoints of the live state are not all on disk yet
     snaps_pending: bool,
     /// v0.2.0 EG5: the session hint of the request that last advanced the live state (None: it sent
@@ -1381,6 +1384,7 @@ impl<E: Engine> Worker<E> {
             user_window: 16 << 10,
             park_write: true,
             offlock: true,
+            writing_head: None,
             snaps_pending: true,
             live_hint: None,
             legacy_writes: true,
@@ -2557,6 +2561,17 @@ impl<E: Engine> Worker<E> {
             // just for the ordinary two-ubatch cancellation boundary.
             let take = if cur == 0 && self.engine.strict_resident_prompt(seg.len()) {
                 self.engine.strict_resident_chunk(seg.len())
+            } else if i == 0
+                && p.msg_starts.is_empty()
+                && p.first_user.is_none()
+                && p.cache_prompt
+                && !p.ephemeral
+                && cur + seg.len() == prompt_len
+                && self.engine.resident_checkpoint(prompt_len) == Some(cur)
+            {
+                // Use the same single suffix pass on a cold run and after
+                // restoring the midpoint. Never coalesce an anchor tail.
+                seg.len()
             } else {
                 (next - cur).min(seg.len() - i)
             };
@@ -3197,6 +3212,19 @@ impl<E: Engine> Worker<E> {
         if n_cached == 0 && fold_tail {
             if self.engine.strict_resident_prompt(n) {
                 retain_resident_splits(&mut splits, |pos| self.engine.strict_resident_prompt(pos));
+                // Raw token-array requests carry no message spans. Preserve
+                // existing anchor schedules and the bounded turn-cache policy.
+                if splits.is_empty()
+                    && p.msg_starts.is_empty()
+                    && p.first_user.is_none()
+                    && p.cache_prompt
+                    && !p.ephemeral
+                    && self.turn_checkpoints > 0
+                {
+                    if let Some(pos) = self.engine.resident_checkpoint(n) {
+                        splits.push((pos, Some(crate::cache::PRIO_TURN)));
+                    }
+                }
             } else if p.fast_mode.is_turbo() && self.engine.resident_prompt(n) {
                 splits.clear();
             }
@@ -3417,7 +3445,14 @@ impl<E: Engine> Worker<E> {
             .zip(prompt)
             .take_while(|(a, b)| a == b)
             .count();
-        if lcp >= n {
+        // A continuation can replace the generated tail at a live
+        // checkpoint while the off-lock writer finishes the previous
+        // head. Keep the full park write for unrelated sessions.
+        if lcp >= n
+            || (self.writing_head == Some((self.cache.epoch, n))
+                && lcp > 0
+                && self.cache.has_snapshot_at(lcp))
+        {
             return 0.0;
         }
         let t0 = Instant::now();

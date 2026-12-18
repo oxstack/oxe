@@ -289,7 +289,9 @@ kernel void step_tiles(device Pick *picks,device const uint *counts,
                        uint tid [[thread_index_in_threadgroup]]) {
     threadgroup uint start[256];
     threadgroup uint sizes[8];
-    uint live=counts[tid]!=0;
+    // Continuation prefill can have more than 25 hits on one
+    // expert. Keep the existing StepTile layout and split its routes.
+    uint live=(counts[tid]+24)/25;
     uint size=simd_sum(live);
     if(tid%32==0) sizes[tid/32]=size;
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -302,18 +304,18 @@ kernel void step_tiles(device Pick *picks,device const uint *counts,
         // At eight or more tokens, bundle four adjacent channel pairs.
         uint groups=routes>=64 ? 4 : 1;
         grid[0]=256/groups; grid[3]=1024/groups;
-        grid[1]=grid[4]=n+(counts[tid]!=0);
+        grid[1]=grid[4]=n+live;
         grid[2]=grid[5]=1;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if(counts[tid]) {
-        tiles[n].offset=map[tid];
-        tiles[n].count=counts[tid];
+    for(uint j=0;j<live;++j) {
+        tiles[n+j].offset=map[tid];
+        tiles[n+j].count=min(25u,counts[tid]-25*j);
     }
-    if(tid<routes) {
-        Pick p=picks[tid];
-        tiles[start[p.expert]].route[p.rank]=tid;
-        picks[tid].rank=tid;
+    for(uint i=tid;i<routes;i+=256) {
+        Pick p=picks[i];
+        tiles[start[p.expert]+p.rank/25].route[p.rank%25]=i;
+        picks[i].rank=i;
     }
 }
 

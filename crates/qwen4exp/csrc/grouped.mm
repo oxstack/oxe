@@ -21,7 +21,7 @@ extern "C" bool fg_metal_grouped(void **view, void *base, uint32_t slot, const i
     // Keep the standalone audit and fallback within the same projection
     // budget as the resident chain. All strides below are in bytes.
     if (rows>6144) {
-        if (rows>16384 || !x || !ids || !ref || id_stride<32 || id_stride>4096 || id_stride%4)
+        if (rows>24576 || !x || !ids || !ref || id_stride<32 || id_stride>4096 || id_stride%4)
             return false;
         for (unsigned first=0; first<rows; first+=6144) {
             if (!fg_metal_grouped(view,base,slot,map,x+first*2048,ids+first*(id_stride/4),

@@ -90,7 +90,7 @@ static bool chain_layer(fg_ctx *c,int il,RecurrentLayer &r) {
     return r.experts.base!=nullptr;
 }
 
-static ggml_status chain_compute(fg_ctx *c,ggml_cgraph *gf,int rows,ggml_tensor *hidden) {
+static ggml_status chain_compute(fg_ctx *c,ggml_cgraph *gf,int rows,unsigned base,ggml_tensor *hidden) {
     auto &t=c->dflash_taps;
     if (t.active && (t.embd!=2048 || t.n_taps<1 || t.n_taps>8 ||
         t.last_skip<0 || t.last_skip>=rows || t.last_n_tokens!=rows-t.last_skip ||
@@ -144,10 +144,12 @@ static ggml_status chain_compute(fg_ctx *c,ggml_cgraph *gf,int rows,ggml_tensor 
                  a.ple_conv1d,c->p_l,&gather_to,[](void *ctx,float *dst) {
                      return (*static_cast<decltype(gather_to) *>(ctx))(dst);
                  }};
+    // A failed continuation may already have changed live KV or state.
+    // Fail closed so the caller invalidates the context.
     // Fresh retries reset recurrent state and overwrite every live KV row.
-    if(!fg_metal_chain(layers.data(),40,rows,&ple,input,static_cast<float *>(result->data),hidden!=nullptr,
+    if(!fg_metal_chain(layers.data(),40,rows,base,&ple,input,static_cast<float *>(result->data),hidden!=nullptr,
                        t.buf.data(),t.active ? t.n_taps : 0,t.active ? t.last_skip : 0,t.tap_mode))
-        return status==GGML_STATUS_SUCCESS ? full() : status;
+        return base ? GGML_STATUS_FAILED : (status==GGML_STATUS_SUCCESS ? full() : status);
     return run(limit,nn);
 }
 

@@ -10323,7 +10323,7 @@ unsafe extern "C" fn expert_cb(call: *const FgExpertCall, ud: *mut c_void) {
         let c = &*call;
         static AUDIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if c.kind == FG_EXP_BATCH
-            && matches!(c.n_tokens, 1..=25 | 128..=16384)
+            && matches!(c.n_tokens, 1..=25 | 128..=24576)
             && *AUDIT.get_or_init(|| std::env::var("OXE_METAL_GROUPED_AUDIT").as_deref() == Ok("1"))
         {
             // Take a read-only snapshot after all CPU columns are complete.

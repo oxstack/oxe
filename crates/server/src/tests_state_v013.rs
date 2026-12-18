@@ -433,6 +433,33 @@ fn stub_state_store_save_delay_covers_snapshots() {
     }
 }
 
+#[test]
+fn append_does_not_rewrite_a_staged_head() {
+    for same_epoch in [true, false] {
+        let dir = tmp(&format!("v013-append-{same_epoch}"));
+        let mut w = worker(&dir);
+        w.persist_every = 0;
+        w.park_write = true;
+        let mut p = toks(1300, 4);
+        gen(&mut w, &p, &greedy(3));
+        assert!(w.cache.has_snapshot_at(p.len()));
+        let staged = w.stage_persist(None).expect("staged");
+        w.writing_head = Some((staged.epoch, staged.n));
+        if !same_epoch {
+            w.cache.epoch += 1;
+        }
+        p.push((w.cache.tokens[p.len()] + 1) % 100);
+        gen(&mut w, &p, &greedy(3));
+        assert_eq!(w.states.as_ref().unwrap().manifests.is_empty(), same_epoch);
+        let written = staged.write();
+        w.writing_head = None;
+        w.commit_staged(staged, written, None, None);
+        assert!(!w.states.as_ref().unwrap().manifests.is_empty());
+        drop(w);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
 /// The park write of a session being left runs on the new request's path: its wall time is part of
 /// that request's `timings.ckpt_ms` (issue #584), and only when the park write ran.
 #[test]
