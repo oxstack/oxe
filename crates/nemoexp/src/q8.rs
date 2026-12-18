@@ -38,9 +38,72 @@ pub(crate) struct Packed {
 fn scale(peak: u16) -> f32 {
     f32::from_bits(u32::from(peak) << 16) / 127.
 }
-pub fn pack(bytes: &[u8]) -> Result<Packed> {
+fn use_dotprod() -> bool {
+    #[cfg(target_arch = "aarch64")]
+    {
+        std::arch::is_aarch64_feature_detected!("dotprod")
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        false
+    }
+}
+
+// Store four output rows together. Each SDOT lane consumes four consecutive
+// columns from its own row. Leave incomplete final groups in row order.
+impl Packed {
+    pub fn interleave(mut self, cols: usize) -> Self {
+        if !use_dotprod() {
+            return self;
+        }
+        let k = cols / 32;
+        // Keep the four scale indices adjacent too, so the hot loop
+        // streams one peak vector per code tile.
+        self.peaks.par_chunks_exact_mut(4 * k).for_each_init(
+            || vec![0; 4 * k],
+            |tmp, rows| {
+                tmp.copy_from_slice(rows);
+                for (j, peaks) in rows.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    *peaks = std::array::from_fn(|i| tmp[i * k + j]);
+                }
+            },
+        );
+        self.codes.par_chunks_exact_mut(4 * k).for_each_init(
+            || vec![[0; 32]; 4 * k],
+            |tmp, rows| {
+                tmp.copy_from_slice(rows);
+                for (j, tile) in rows.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    for (i, word) in tile
+                        .as_flattened_mut()
+                        .as_chunks_mut::<4>()
+                        .0
+                        .iter_mut()
+                        .enumerate()
+                    {
+                        let offset = i / 4 * 4;
+                        word.copy_from_slice(&tmp[i % 4 * k + j][offset..offset + 4]);
+                    }
+                }
+            },
+        );
+        self
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+static SCALES: [f32; 65536] = {
+    let mut table = [0.; 65536];
+    let mut i = 0;
+    while i < 65536 {
+        table[i] = f32::from_bits((i as u32) << 16) / 127.;
+        i += 1;
+    }
+    table
+};
+
+pub fn pack(bytes: &[u8], cols: usize) -> Result<Packed> {
     let (blocks, tail) = bytes.as_chunks::<64>();
-    if !tail.is_empty() {
+    if cols == 0 || !cols.is_multiple_of(32) || !tail.is_empty() {
         return Err("partial BF16 block".into());
     }
     let (codes, peaks): (Vec<_>, Vec<_>) = blocks
@@ -63,7 +126,7 @@ pub fn pack(bytes: &[u8]) -> Result<Packed> {
     if peaks.contains(&u16::MAX) {
         return Err("nonfinite BF16 projection".into());
     }
-    Ok(Packed { codes, peaks })
+    Ok(Packed { codes, peaks }.interleave(cols))
 }
 
 // Lazy so mixed BF16/Q8 groups never quantize the reference-only path.
@@ -120,10 +183,22 @@ impl<const B: usize> QuantizedBatch<'_, B> {
         let k = self.0[0].len();
         for j in 0..k {
             let idx = row * k + j;
-            let ws = scale(w.peaks[idx]);
+
+            let base = row / 4 * 4 * k;
+            let (codes, peak) = if use_dotprod() && base + 4 * k <= w.codes.len() {
+                let tile = w.codes[base + j * 4..][..4].as_flattened();
+                (
+                    std::array::from_fn(|i| tile[i / 4 * 16 + row % 4 * 4 + i % 4]),
+                    w.peaks[base + 4 * j + row % 4],
+                )
+            } else {
+                (w.codes[idx], w.peaks[idx])
+            };
+            let ws = scale(peak);
+
             for (a, x) in sum.iter_mut().zip(self.0) {
                 let v = &x[j];
-                let dot: i32 = w.codes[idx]
+                let dot: i32 = codes
                     .iter()
                     .zip(v.values)
                     .map(|(&l, r)| i32::from(l) * i32::from(r))
@@ -135,7 +210,7 @@ impl<const B: usize> QuantizedBatch<'_, B> {
     }
     fn multiply(&self, w: &Packed, rows: usize) -> Batch {
         #[cfg(target_arch = "aarch64")]
-        let neon = std::arch::is_aarch64_feature_detected!("dotprod");
+        let neon = use_dotprod();
         let mut out = vec![[0.; B]; rows];
         out.par_chunks_mut(4)
             .with_min_len(4)
@@ -151,6 +226,9 @@ impl<const B: usize> QuantizedBatch<'_, B> {
                     *row = self.scalar(w, 4 * i + j)
                 }
             });
+        if B == 1 {
+            return vec![out.into_flattened()];
+        }
         (0..B).map(|i| out.iter().map(|a| a[i]).collect()).collect()
     }
     #[cfg(target_arch = "aarch64")]
@@ -159,26 +237,33 @@ impl<const B: usize> QuantizedBatch<'_, B> {
         use std::arch::aarch64::*;
         let mut sums = [vdupq_n_f32(0.); B];
         let k = self.0[0].len();
-        for j in 0..k {
-            let idx: [_; 4] = std::array::from_fn(|i| (row + i) * k + j);
-            let peaks = idx.map(|i| u32::from(w.peaks[i]) << 16);
-            // SAFETY: peaks has four lanes and each code/activation has two full halves.
-            let ws = vdivq_f32(
-                vreinterpretq_f32_u32(vld1q_u32(peaks.as_ptr())),
-                vdupq_n_f32(127.),
-            );
-            let weights = idx.map(|i| {
-                let a = &w.codes[i];
-                (vld1q_s8(a.as_ptr()), vld1q_s8(a[16..].as_ptr()))
-            });
+        let tiles = w.codes[row * k..][..4 * k].as_chunks::<4>().0;
+        let peaks = w.peaks[row * k..][..4 * k].as_chunks::<4>().0;
+        for (j, tile) in tiles.iter().enumerate() {
+            let scales = peaks[j].map(|p| SCALES[p as usize]);
+            // SAFETY: each tile contains eight vectors, each activation two.
+            let ws = vld1q_f32(scales.as_ptr());
+            let weights = tile
+                .as_flattened()
+                .as_chunks::<16>()
+                .0
+                .first_chunk::<8>()
+                .unwrap()
+                .map(|a| vld1q_s8(a.as_ptr()));
             for (sum, x) in sums.iter_mut().zip(self.0) {
-                let v = &x[j];
-                let a = vld1q_s8(v.values.as_ptr());
-                let b = vld1q_s8(v.values[16..].as_ptr());
-                let [p, q, r, s] =
-                    weights.map(|(lo, hi)| vdotq_s32(vdotq_s32(vdupq_n_s32(0), lo, a), hi, b));
-                let d = vcvtq_f32_s32(vpaddq_s32(vpaddq_s32(p, q), vpaddq_s32(r, s)));
-                *sum = vaddq_f32(*sum, vmulq_f32(d, vmulq_n_f32(ws, v.scale)));
+                let block = &x[j];
+                let a = vld1q_s8(block.values.as_ptr());
+                let b = vld1q_s8(block.values[16..].as_ptr());
+                let mut lo = vdotq_laneq_s32::<0>(vdupq_n_s32(0), weights[0], a);
+                let mut hi = vdotq_laneq_s32::<0>(vdupq_n_s32(0), weights[4], b);
+                lo = vdotq_laneq_s32::<1>(lo, weights[1], a);
+                hi = vdotq_laneq_s32::<1>(hi, weights[5], b);
+                lo = vdotq_laneq_s32::<2>(lo, weights[2], a);
+                hi = vdotq_laneq_s32::<2>(hi, weights[6], b);
+                lo = vdotq_laneq_s32::<3>(lo, weights[3], a);
+                hi = vdotq_laneq_s32::<3>(hi, weights[7], b);
+                let d = vcvtq_f32_s32(vaddq_s32(lo, hi));
+                *sum = vaddq_f32(*sum, vmulq_f32(d, vmulq_n_f32(ws, block.scale)));
             }
         }
         for (i, sum) in sums.into_iter().enumerate() {
@@ -194,6 +279,8 @@ impl<const B: usize> QuantizedBatch<'_, B> {
 #[test]
 fn bf16_peak_reconstructs_exact_q8_scale() {
     for p in 0..=0x7f7fu16 {
+        #[cfg(target_arch = "aarch64")]
+        assert_eq!(SCALES[p as usize].to_bits(), scale(p).to_bits());
         let v = bf16::from_bits(p).to_f32();
         assert_eq!(scale(p).to_bits(), Block::quant(&[-v; 32]).scale.to_bits());
     }
@@ -211,7 +298,7 @@ fn accuracy_and_width() {
         .flatten()
         .flat_map(|&v| bf16::from_f32(v).to_le_bytes())
         .collect();
-    let matrix = pack(&bytes).unwrap();
+    let matrix = pack(&bytes, 32).unwrap();
     for width in 1..=8 {
         let out = Shared::new(&extreme[..width].to_vec()).apply(&matrix, 5);
         for (i, row) in out.iter().enumerate() {
@@ -234,7 +321,7 @@ fn accuracy_and_width() {
         .map(|_| bf16::from_f32(value() / 64.))
         .collect();
     let bytes: Vec<_> = w.iter().flat_map(|v| v.to_le_bytes()).collect();
-    let packed = pack(&bytes).unwrap();
+    let packed = pack(&bytes, 3072).unwrap();
     let x: Batch = (0..32)
         .map(|_| (0..3072).map(|_| value()).collect())
         .collect();
@@ -246,6 +333,14 @@ fn accuracy_and_width() {
             (0..128).map(|i| batch.scalar(&packed, i)[0]).collect()
         })
         .collect();
+    // Prefix cuts through an interleaved tile, forcing scalar extraction.
+    let prefix = Shared::new(&x[..4].to_vec()).apply(&packed, 7);
+    for (row, reference) in prefix.iter().zip(&full) {
+        assert!(row
+            .iter()
+            .zip(reference)
+            .all(|(a, b)| a.to_bits() == b.to_bits()));
+    }
     assert!(packed.codes.iter().flatten().any(|&v| v == 127));
     assert!(packed.codes.iter().flatten().any(|&v| v == -127));
     for b in 1..=32 {
@@ -276,7 +371,7 @@ fn accuracy_and_width() {
     println!("BF16 128x3072 B=32 max_abs={max:.8} cosine={cos:.9}");
     assert!(cos > 0.9999 && max < 0.015);
     assert_eq!(Block::quant(&[0.; 32]).values, [0; 32]);
-    assert!(pack(&[255; 64]).is_err());
+    assert!(pack(&[255; 64], 32).is_err());
 }
 
 #[test]

@@ -3,11 +3,11 @@ use rayon::prelude::*;
 const LUT: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
 
 #[inline]
-fn scale(e: u8) -> f32 {
+const fn scale(e: u8) -> f32 {
     f32::from_bits(match e {
         0 => 1 << 21,
         1 => 1 << 22,
-        _ => u32::from(e - 1) << 23,
+        _ => ((e - 1) as u32) << 23,
     })
 }
 
@@ -221,7 +221,7 @@ pub(crate) fn apply(
                     continue;
                 }
                 let start = b * outputs + tile * 32;
-                let factors = std::array::from_fn::<_, 32, _>(|i| scale(scales[start + i]));
+                let factors = scales[start..].first_chunk::<32>().unwrap().map(scale);
                 let mut mask = active;
                 while mask != 0 {
                     let j = b * 32 + mask.trailing_zeros() as usize;
@@ -250,6 +250,16 @@ mod neon {
     use super::*;
     use std::arch::aarch64::*;
 
+    static SCALES: [f32; 256] = {
+        let mut table = [0.; 256];
+        let mut i = 0;
+        while i < 256 {
+            table[i] = scale(i as u8);
+            i += 1;
+        }
+        table
+    };
+
     #[target_feature(enable = "dotprod")]
     pub(super) unsafe fn batch_dot<const LANES: usize>(
         rows: [&[u8]; 4],
@@ -259,7 +269,7 @@ mod neon {
         let mut sums = [vdupq_n_f32(0.); LANES];
         for j in 0..inputs[0].blocks.len() {
             let blocks = rows.map(|row| &row.as_chunks::<17>().0[j]);
-            let scales = blocks.map(|b| scale(b[0]));
+            let scales = blocks.map(|b| SCALES[b[0] as usize]);
             // SAFETY: four scales, 16 packed bytes per block, 32 activation codes.
             let ws = vld1q_f32(scales.as_ptr());
             let weights = blocks.map(|b| {
@@ -296,7 +306,14 @@ mod neon {
     #[inline(always)]
     unsafe fn unpack(p: *const u8) -> [float32x4_t; 8] {
         let bytes = vld1q_u8(p);
-        let table = vreinterpretq_u8_s8(vld1q_s8(LUT.as_ptr()));
+        // The doubled E2M1 values are small integers. All fit exactly
+        // in FP16 with a zero low byte. TBL + SHLL reconstruct their bits
+        // before widening to FP32, with no half-precision arithmetic.
+        const HIGH: [u8; 16] = [
+            0, 0x3c, 0x40, 0x42, 0x44, 0x46, 0x48, 0x4a, 0, 0xbc, 0xc0, 0xc2, 0xc4, 0xc6, 0xc8,
+            0xca,
+        ];
+        let table = vld1q_u8(HIGH.as_ptr());
         let mut result = [vdupq_n_f32(0.); 8];
         for (dst, idx) in result
             .as_chunks_mut::<4>()
@@ -304,15 +321,16 @@ mod neon {
             .iter_mut()
             .zip([vandq_u8(bytes, vdupq_n_u8(15)), vshrq_n_u8::<4>(bytes)])
         {
-            let q = vreinterpretq_s8_u8(vqtbl1q_u8(table, idx));
-            for (pair, h) in dst
+            let q = vqtbl1q_u8(table, idx);
+            for (pair, bytes) in dst
                 .as_chunks_mut::<2>()
                 .0
                 .iter_mut()
-                .zip([vmovl_s8(vget_low_s8(q)), vmovl_high_s8(q)])
+                .zip([vget_low_u8(q), vget_high_u8(q)])
             {
-                pair[0] = vcvtq_f32_s32(vmovl_s16(vget_low_s16(h)));
-                pair[1] = vcvtq_f32_s32(vmovl_high_s16(h));
+                let h = vreinterpretq_f16_u16(vshll_n_u8::<8>(bytes));
+                pair[0] = vcvt_f32_f16(vget_low_f16(h));
+                pair[1] = vcvt_high_f32_f16(h);
             }
         }
         result
