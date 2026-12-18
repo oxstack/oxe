@@ -8,9 +8,10 @@ Run Qwen4 locally on **Snapdragon X Elite Linux with 32 GiB**. In a v0.9.1 previ
 
 ## Hero
 ### Run a local coding assistant
-On Snapdragon X Elite Linux with 32 GiB, Qwen4 on the oxe v0.9.1 preview answered sooner on [all eight agent turns](https://github.com/oxstack/oxe/blob/957ad138f1d990c71f503b803e1a888a9db07052/docs/lab-notes/V091-YOGA-AGENT-TTFT.md) against llama.cpp v1.2.0. Start `oxe serve`, then run `oxe use claude` or `oxe use codex`.
+On Snapdragon X Elite Linux with 32 GiB, Qwen4 on the oxe v0.9.1 preview answered sooner on [all eight agent turns](https://github.com/oxstack/oxe/blob/957ad138f1d990c71f503b803e1a888a9db07052/docs/lab-notes/V091-YOGA-AGENT-TTFT.md) against llama.cpp v1.2.0. On Apple Silicon Macs, drag OXE Arcade from the signed disk image into Applications; on Linux, run `oxe serve` and connect `oxe use claude` or `oxe use codex`.
 
-- [Install oxe](#quickstart)
+- [Download for macOS (.dmg)](https://github.com/oxstack/oxe/releases/download/v0.9.1/OXE-Arcade-v0.9.1-darwin-aarch64.dmg)
+- [Install on Linux / CLI](#quickstart)
 - [Compare hardware](#benchmarks)
 
 ## Benchmarks
@@ -888,9 +889,17 @@ Klein defaults to `:fast`. Choose `:turbo` for speed or `:strict` for reference 
 
 ## Quickstart
 ### Install oxe and a model
+#### macOS (Apple Silicon · recommended)
+
+[Download OXE Arcade v0.9.1 (.dmg)](https://github.com/oxstack/oxe/releases/download/v0.9.1/OXE-Arcade-v0.9.1-darwin-aarch64.dmg) — signed and Apple-notarized disk image for macOS 15+ arm64. Drag **OXE Arcade** into Applications. The app bundles `oxe` and `oxe-server` with no GitHub CLI (`gh`), Homebrew, or Terminal setup required.
+
+Inside Arcade, start the local engine, pull a model under **Models**, and connect coding agents in one click. Open **Settings** to add `oxe` to Terminal (`Install 'oxe' in Terminal`), enable login services, and install signed updates with **Install & Restart**.
+
+#### Linux & CLI installer
+
 Use `oxe pull auto` to register a model and any required drafter, then `oxe run auto` to chat. Run `oxe start --check` to probe hardware and time a short reply. The `oxe serve` router handles concurrent requests and supports native Anthropic `/v1/messages` alongside OpenAI routes. Universal GGUF expands architecture support. Compatible Hugging Face safetensors and MLX-4bit checkpoints can also load from local directories.
 
-Install GitHub CLI with `gh attestation verify`. The installer verifies the latest stable archive and chooses a model for your RAM.
+For the command-line installer, install GitHub CLI with `gh attestation verify`. The installer verifies the latest stable archive and chooses a model for your RAM.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/oxstack/oxe/main/install.sh | sh -s -- --with-model auto
@@ -907,7 +916,7 @@ curl -fsS http://127.0.0.1:8090/v1/chat/completions \
 ```
 
 - **Snapdragon X Elite and X Plus · Linux arm64** — The Open-LLVM Hexagon v73 build needs no Qualcomm SDK. The device still needs firmware, the matching shell and FastRPC.
-- **Apple Silicon · macOS 15+ arm64** — The archive runs without Homebrew dependencies. [Mac requirements](../README.md#macos-arm64)
+- **Apple Silicon · macOS 15+ arm64** — Use the [signed OXE Arcade DMG](https://github.com/oxstack/oxe/releases/download/v0.9.1/OXE-Arcade-v0.9.1-darwin-aarch64.dmg) (no `gh` or Homebrew needed), or the standalone CLI archive without Homebrew dependencies. [Mac requirements](../README.md#macos-arm64)
 - **Apple Silicon · Linux** — [Linux preview and setup](../README.md#apple-silicon-linux-preview)
 
 #### Update or try the preview

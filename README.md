@@ -2,7 +2,7 @@
 
 Run Qwen4 locally on **Snapdragon X Elite Linux with 32 GiB**. In a v0.9.1 preview with a 16K tool edit, the first token arrived in **51.8 s with oxe vs 368.6 s with llama.cpp v1.2.0**. [See the measured turns](https://github.com/oxstack/oxe/blob/957ad138f1d990c71f503b803e1a888a9db07052/docs/lab-notes/V091-YOGA-AGENT-TTFT.md)
 
-[Install](#quick-start) · [Compare hardware](#multi-silicon-benchmarks) · [Generate images](#local-images-and-deep-hibernation) · [Serve models](docs/SERVE.md) · [MCP setup](docs/AI_SETUP.md)
+[Download for Mac (.dmg)](https://github.com/oxstack/oxe/releases/download/v0.9.1/OXE-Arcade-v0.9.1-darwin-aarch64.dmg) · [Install](#quick-start) · [Compare hardware](#multi-silicon-benchmarks) · [Generate images](#local-images-and-deep-hibernation) · [Serve models](docs/SERVE.md) · [MCP setup](docs/AI_SETUP.md)
 
 ## oxe v0.9.1 vs llama.cpp v1.2.0
 
@@ -56,7 +56,9 @@ Start `oxe serve`, then run [`oxe use claude` or `oxe use codex`](docs/SERVE.md#
 
 ## Quick start
 
-**Desktop app** · Download [OXE Arcade](https://github.com/oxstack/oxe/releases) for Linux Wayland or Apple Silicon macOS. On macOS, drag Arcade from the signed disk image into Applications. In Settings, choose **Install 'oxe' in Terminal** to add the CLI to your PATH.
+**macOS (Apple Silicon · recommended)** · [Download OXE Arcade v0.9.1 (.dmg)](https://github.com/oxstack/oxe/releases/download/v0.9.1/OXE-Arcade-v0.9.1-darwin-aarch64.dmg) — signed and Apple-notarized disk image for macOS 15+ arm64. Drag **OXE Arcade** into Applications. The app bundles `oxe` and `oxe-server` with no GitHub CLI (`gh`), Homebrew, or Terminal setup required. In **Settings**, choose **Install 'oxe' in Terminal** to add `oxe` to your PATH, enable login services, and install signed updates with **Install & Restart**.
+
+**Linux Desktop** · Download the [OXE Arcade Linux ARM64 bundle](https://github.com/oxstack/oxe/releases/download/v0.9.1/oxe-arcade-v0.9.1-linux-aarch64.tar.gz) for Wayland/X11, or install the CLI and background service below.
 
 **Command line**
 
