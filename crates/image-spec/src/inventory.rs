@@ -95,11 +95,27 @@ impl Inventory {
     }
     fn read_weights(&mut self, path: &Path) -> Result<()> {
         let indexed = filename(path)?.ends_with(".safetensors.index.json");
+        let dir = path
+            .with_file_name(".")
+            .canonicalize()
+            .map_err(Diagnostic::header)?;
         self.read_from(path, |p| {
-            if indexed && p != path && p.is_symlink() {
-                return Err(std::io::Error::other("symlinked shard"));
+            let target = p.canonicalize()?;
+            if indexed && p != path && !target.starts_with(&dir) {
+                // Hub snapshots may nest components below snapshots/<revision>.
+                let blob = dir
+                    .ancestors()
+                    .find(|a| a.ends_with("snapshots"))
+                    .and_then(Path::parent)
+                    .is_some_and(|repo| target.parent() == Some(repo.join("blobs").as_path()));
+                if !blob {
+                    return Err(std::io::Error::other("shard outside checkpoint"));
+                }
             }
-            let f = fs::File::open(p)?;
+            if !target.is_file() {
+                return Err(std::io::Error::other("expected regular checkpoint file"));
+            }
+            let f = fs::File::open(target)?;
             let length = f.metadata()?.len();
             Ok((f, length))
         })

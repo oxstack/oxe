@@ -986,7 +986,9 @@ impl OxeArcadeView {
     }
     fn studio(&self, cx: &Cx) -> Div {
         let p = self.p;
-        let side = RESOLUTIONS[self.resolution];
+        let sizes = image_resolutions(self.selected());
+        let resolution = self.resolution.min(sizes.len() - 1);
+        let side = sizes[resolution];
         let preview = screen(p).h(px(270.)).items_center().justify_center();
         let preview = if let Some(png) = &self.png {
             preview.child(img(png.clone()).size_full().object_fit(ObjectFit::Contain))
@@ -1017,14 +1019,10 @@ impl OxeArcadeView {
                             }),
                     )
                     .child(div().flex_1())
-                    .children(RESOLUTIONS.iter().enumerate().map(|(i, s)| {
-                        key(
-                            p,
-                            format!("{s}²"),
-                            self.resolution == i,
-                            cx,
-                            move |v, _, _| v.resolution = i,
-                        )
+                    .children(sizes.iter().enumerate().map(|(i, s)| {
+                        key(p, format!("{s}²"), resolution == i, cx, move |v, _, _| {
+                            v.resolution = i
+                        })
                     })),
             )
             .child(label(
