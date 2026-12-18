@@ -2,6 +2,35 @@ use image_spec::{families::*, *};
 use serde_json::json;
 
 #[test]
+fn i64_is_reserved_for_single_batch_norm_counters() {
+    let i64_tensor = |shape| Tensor::new(shape, Dtype::Safe(SafeDtype::I64)).unwrap();
+    for (name, shape) in [
+        ("bn.num_batches_tracked", vec![2]),
+        ("bn.num_batches_tracked", vec![1, 1]),
+        ("bn.running_mean", vec![1]),
+        ("decoder.norm_out.weight", vec![1]),
+        ("decoder.conv_in.bias", vec![1]),
+        ("other", vec![]),
+    ] {
+        assert_eq!(
+            Inventory::default()
+                .insert(name.into(), i64_tensor(shape))
+                .unwrap_err()
+                .problem,
+            Problem::InvalidType
+        );
+    }
+    let s = miniature(Variant::Klein4B);
+    let mut inv = synthetic(s.variant).unwrap();
+    let linear = inv.tensors.get_mut("img_in.weight").unwrap();
+    *linear = i64_tensor(linear.shape.clone());
+    assert_eq!(
+        validate(&s, &inv).unwrap_err().problem,
+        Problem::InvalidType
+    );
+}
+
+#[test]
 fn conflicts_are_not_silently_prioritized() {
     let mut inv = synthetic(Variant::ZImage).unwrap();
     inv.model_index = json!({"_class_name":"FluxPipeline"});

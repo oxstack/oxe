@@ -242,12 +242,12 @@ mod tests {
     use image_spec::{SafeDtype, Tensor};
     use serde_json::json;
 
-    #[test]
-    fn qwen3_header_matches_runner_defaults_and_overrides() {
-        fn string(bytes: &mut Vec<u8>, s: &str) {
-            bytes.extend((s.len() as u64).to_le_bytes());
-            bytes.extend(s.as_bytes());
-        }
+    fn string(bytes: &mut Vec<u8>, s: &str) {
+        bytes.extend((s.len() as u64).to_le_bytes());
+        bytes.extend(s.as_bytes());
+    }
+    fn qwen_header(klein: bool) -> Vec<u8> {
+        let (hidden, ff) = encoder_dims(klein);
         let mut bytes = b"GGUF".to_vec();
         bytes.extend(3u32.to_le_bytes());
         bytes.extend(1u64.to_le_bytes());
@@ -269,19 +269,29 @@ mod tests {
         bytes.extend(1u64.to_le_bytes());
         string(&mut bytes, "<|endoftext|>");
         for (key, ty, value) in [
-            ("embedding_length", 4u32, 4096),
+            ("embedding_length", 4u32, hidden as u32),
             ("block_count", 4, 36),
             ("attention.head_count", 4, 32),
             ("attention.head_count_kv", 4, 8),
-            ("feed_forward_length", 4, 12288),
+            ("feed_forward_length", 4, ff as u32),
             ("attention.key_length", 4, 128),
-            ("rope.freq_base", 6, 5_000_000f32.to_bits()),
+            (
+                "rope.freq_base",
+                6,
+                (if klein { 1_000_000f32 } else { 5_000_000f32 }).to_bits(),
+            ),
             ("attention.layer_norm_rms_epsilon", 6, 1e-6f32.to_bits()),
         ] {
             string(&mut bytes, &format!("qwen3.{key}"));
             bytes.extend(ty.to_le_bytes());
             bytes.extend(value.to_le_bytes());
         }
+        bytes
+    }
+
+    #[test]
+    fn qwen3_header_matches_runner_defaults_and_overrides() {
+        let mut bytes = qwen_header(false);
         string(&mut bytes, "w");
         bytes.extend(1u32.to_le_bytes());
         bytes.extend(1u64.to_le_bytes());
@@ -442,6 +452,125 @@ mod tests {
             }
         }
         inv
+    }
+
+    // Inspection reads headers only. Use sparse payloads even for the full 4B profile.
+    fn sparse_gguf(
+        path: &std::path::Path,
+        mut bytes: Vec<u8>,
+        tensors: Vec<(String, Vec<u64>, u32)>,
+    ) {
+        bytes[8..16].copy_from_slice(&(tensors.len() as u64).to_le_bytes());
+        let mut offset = 0u64;
+        for (name, shape, ty) in tensors {
+            string(&mut bytes, &name);
+            bytes.extend((shape.len() as u32).to_le_bytes());
+            for dim in shape.iter().rev() {
+                bytes.extend(dim.to_le_bytes());
+            }
+            bytes.extend(ty.to_le_bytes());
+            bytes.extend(offset.to_le_bytes());
+            offset += Tensor::new(shape, Dtype::Ggml(ty))
+                .unwrap()
+                .bytes
+                .next_multiple_of(32);
+        }
+        std::fs::write(path, &bytes).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_len(bytes.len().next_multiple_of(32) as u64 + offset)
+            .unwrap();
+    }
+
+    #[test]
+    fn klein_manifest_with_batch_norm_counter() {
+        use crate::{resolve, Readiness};
+        use image_spec::{families, Variant};
+        let dir = tempfile::tempdir().unwrap();
+        let dit = dir.path().join("dit.gguf");
+        let text = dir.path().join("qwen3.gguf");
+        let vae = dir.path().join("vae.safetensors");
+        let manifest = dir.path().join("manifest.json");
+        std::fs::write(
+            &manifest,
+            json!({"architecture":"flux2-klein","transformer":dit,"text_encoder":text,"vae":vae})
+                .to_string(),
+        )
+        .unwrap();
+
+        let tensors = families::spec(Variant::Klein4B)
+            .tensors
+            .into_iter()
+            .map(|t| {
+                let p = t.primary;
+                let ty = if crate::klein_dtype(&p.name, p.shape.len(), &Dtype::Ggml(8)) {
+                    8
+                } else {
+                    1
+                };
+                (p.name, p.shape, ty)
+            })
+            .collect();
+        let mut header = b"GGUF".to_vec();
+        header.extend(3u32.to_le_bytes());
+        header.resize(24, 0);
+        sparse_gguf(&dit, header, tensors);
+        let (h, ff) = encoder_dims(true);
+        let mut encoder = vec![("token_embd.weight".into(), vec![151936, h], 1)];
+        for i in 0..36 {
+            for (key, shape) in [
+                ("attn_q", vec![4096, h]),
+                ("attn_k", vec![1024, h]),
+                ("attn_v", vec![1024, h]),
+                ("attn_output", vec![h, 4096]),
+                ("attn_q_norm", vec![128]),
+                ("attn_k_norm", vec![128]),
+                ("ffn_gate", vec![ff, h]),
+                ("ffn_up", vec![ff, h]),
+                ("ffn_down", vec![h, ff]),
+                ("attn_norm", vec![h]),
+                ("ffn_norm", vec![h]),
+            ] {
+                encoder.push((format!("blk.{i}.{key}.weight"), shape, 1));
+            }
+        }
+        sparse_gguf(&text, qwen_header(true), encoder);
+
+        for (shape, bad_weight) in [(vec![], false), (vec![1], false), (vec![], true)] {
+            let mut header = json!({});
+            let mut offset = 8u64;
+            header["bn.num_batches_tracked"] =
+                json!({"shape":shape,"dtype":"I64","data_offsets":[0,8]});
+            for (name, t) in valid_vae(false).tensors {
+                let dtype = if bad_weight && name == "decoder.conv_in.weight" {
+                    SafeDtype::I64
+                } else {
+                    SafeDtype::F32
+                };
+                let end = offset + dtype.size() as u64 * t.shape.iter().product::<u64>();
+                header[name] = json!({"shape":t.shape,"dtype":dtype,"data_offsets":[offset,end]});
+                offset = end;
+            }
+            let data = header.to_string();
+            let mut bytes = (data.len() as u64).to_le_bytes().to_vec();
+            bytes.extend(data.as_bytes());
+            std::fs::write(&vae, &bytes).unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&vae)
+                .unwrap()
+                .set_len(bytes.len() as u64 + offset)
+                .unwrap();
+            let report = resolve(manifest.to_str().unwrap()).unwrap();
+            let expected = if bad_weight {
+                Readiness::NeedsSetup
+            } else {
+                Readiness::RunnableNow
+            };
+            assert_eq!(report.readiness, expected, "{}", report.next_step);
+        }
     }
 
     #[test]
