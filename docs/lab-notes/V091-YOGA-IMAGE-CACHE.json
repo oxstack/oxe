@@ -1,0 +1,98 @@
+{
+  "manifest": {
+    "architecture": "flux2-klein",
+    "transformer": "/var/lib/local-ai-models/images/flux2-klein/flux-2-klein-4b-Q8_0.gguf",
+    "text_encoder": "/var/lib/local-ai-models/images/flux2-klein/Qwen3-4B-Q8_0.gguf",
+    "vae": "/var/lib/local-ai-models/images/flux2-klein/flux2-vae.safetensors",
+    "npu_encoder": true,
+    "npu_dit": true
+  },
+  "request": {
+    "model": "agent:fast",
+    "prompt": "A red lighthouse in a Norwegian fjord, linocut on cream paper",
+    "n": 1,
+    "size": "512x512",
+    "seed": 7,
+    "steps": 4,
+    "response_format": "b64_json",
+    "output_format": "png"
+  },
+  "runs": [
+    {
+      "wall_s": 26.9597819490009,
+      "png_sha256": "8ebe8615f0b4dbd75f0510e77ca1efb460e203271d306f74baa86353c69e9955",
+      "oxe": {
+        "stage_cache": [
+          {
+            "stage": "encoder",
+            "hit": false,
+            "ms": 3643.118203
+          },
+          {
+            "stage": "dit",
+            "hit": false,
+            "ms": 2536.143862
+          },
+          {
+            "stage": "vae",
+            "hit": false,
+            "ms": 229.425628
+          }
+        ],
+        "mode": "fast",
+        "seed": 7,
+        "steps": 4,
+        "skips": 0,
+        "rejected": 0,
+        "pruned_patches": 0,
+        "frozen_patches": 0,
+        "last_relative_l1": 0.0,
+        "snapback": false
+      },
+      "peak_mib": 7845.3046875
+    },
+    {
+      "wall_s": 23.603837504000694,
+      "png_sha256": "8ebe8615f0b4dbd75f0510e77ca1efb460e203271d306f74baa86353c69e9955",
+      "oxe": {
+        "stage_cache": [
+          {
+            "stage": "encoder",
+            "hit": true,
+            "ms": 0.560578
+          },
+          {
+            "stage": "dit",
+            "hit": false,
+            "ms": 2480.273412
+          },
+          {
+            "stage": "vae",
+            "hit": true,
+            "ms": 0.003437
+          }
+        ],
+        "mode": "fast",
+        "seed": 7,
+        "steps": 4,
+        "skips": 0,
+        "rejected": 0,
+        "pruned_patches": 0,
+        "frozen_patches": 0,
+        "last_relative_l1": 0.0,
+        "snapback": false
+      },
+      "peak_mib": 8091.1484375
+    }
+  ],
+  "idle_pct": 0.0,
+  "idle_after_pct": 0.0,
+  "swap_peak": 0,
+  "hmx": [
+    "klein DiT HMX linears=28 w8a8=28 CPU=52 bytes=805109760 pack_s=0.719 last_step_calls=28 dsp_us=154763",
+    "klein DiT HMX linears=28 w8a8=28 CPU=52 bytes=805109760 pack_s=0.535 last_step_calls=28 dsp_us=154702"
+  ],
+  "main": "22d9b79cdce25fc3bfa121267ab152344378fa92",
+  "swap_peak_unit": "bytes",
+  "server_sha256": "10c9691cdd3018fab246c1348080ebd01e6edcc62c090d383cd8b5f2a44749c1"
+}
