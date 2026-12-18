@@ -15,7 +15,11 @@ impl Block {
         let peak = x.iter().fold(0f32, |a, b| a.max(b.abs()));
         let scale = peak / 127.;
         let inv = if scale == 0. { 0. } else { scale.recip() };
-        let values = x.map(|v| (v * inv).round_ties_even() as i8);
+        let values = if inv.is_finite() {
+            x.map(|v| (v * inv).round_ties_even() as i8)
+        } else {
+            x.map(|v| ((v / peak) * 127.).round_ties_even() as i8)
+        };
         Self {
             values,
             scale: if x.iter().all(|v| v.is_finite()) {
@@ -157,4 +161,16 @@ fn accuracy_and_width() {
     assert!(cos > 0.9999 && max < 0.015);
     assert_eq!(Block::quant(&[0.; 32]).values, [0; 32]);
     assert!(pack(&[255; 64]).is_err());
+}
+
+#[test]
+fn subnormal_peak() {
+    let mut x = [0.; 32];
+    x[..3].copy_from_slice(&[1e-38, -5e-39, 1e-40]);
+    let b = Block::quant(&x);
+    assert!(b.scale > 0.);
+    assert_eq!(b.values[0], 127);
+    assert!((-64..=-63).contains(&b.values[1]));
+    assert_eq!(b.values[2], 1);
+    assert_eq!(Block::quant(&[f32::from_bits(1); 32]).values, [0; 32]);
 }

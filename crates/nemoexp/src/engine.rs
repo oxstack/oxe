@@ -93,6 +93,7 @@ struct Window {
     base: usize,
     journal: Journal,
     hidden: Batch,
+    previous: Row,
 }
 fn pool() -> Result<Arc<rayon::ThreadPool>> {
     let n = match std::env::var("OXE_NEMO_THREADS") {
@@ -122,6 +123,7 @@ pub struct NemoSession {
     bank: Vec<Gdp>,
     scratch: Vec<Gdp>,
     window: Option<Window>,
+    draft_vocab: usize,
     depth: usize,
     counts: (u64, u64),
 }
@@ -199,13 +201,25 @@ impl NemoSession {
                 s,
                 kv,
                 warm: None,
+                embeddings: Vec::with_capacity(8),
             },
             ctx,
             reserved,
             tokens: vec![],
             last: vec![],
             bank: vec![Gdp::default(); 40],
-            scratch: vec![],
+            scratch: vec![Gdp::default(); 40],
+            draft_vocab: match std::env::var("OXE_NEMO_DRAFT_VOCAB").as_deref() {
+                Ok(v) => match v
+                    .parse::<usize>()
+                    .map_err(|_| "invalid OXE_NEMO_DRAFT_VOCAB")?
+                {
+                    0 => s.vocab,
+                    n => n.min(s.vocab),
+                },
+                Err(std::env::VarError::NotPresent) => 32768.min(s.vocab),
+                Err(_) => return Err("invalid OXE_NEMO_DRAFT_VOCAB".into()),
+            },
             window: None,
             depth: 3,
             counts: (0, 0),
@@ -349,9 +363,9 @@ impl NemoSession {
             self.graph.stats
         )
     }
-    fn head(&mut self, h: &Batch) -> Result<Batch> {
+    fn head(&mut self, h: &Batch, rows: usize) -> Result<Batch> {
         let start = std::time::Instant::now();
-        let y = self.graph.shared.plan.root.m["output"].apply(h);
+        let y = self.graph.shared.plan.root.m["output"].prefix(h, rows);
         self.graph.stats.head += start.elapsed();
         if y.iter().flatten().any(|v| !v.is_finite()) {
             return Err("nonfinite Nano logits".into());
@@ -405,16 +419,22 @@ impl NemoSession {
         for t in tokens.chunks(8) {
             let mut journal = Journal::new();
             journal.resize_with(40, Vec::new);
-            let h = match self.graph.trunk(cache, t, &mut self.bank, &mut journal) {
+            let h = match self
+                .graph
+                .trunk(cache, t, &mut self.bank, &mut journal, None)
+            {
                 Ok(h) => h,
                 Err(e) => {
                     self.reset();
                     return Err(e);
                 }
             };
-            self.catch_up(cache, t, &h)?;
+            if let Err(e) = self.catch_up(cache, t, &h) {
+                self.reset();
+                return Err(e);
+            }
         }
-        self.head(&vec![self.last.clone()])
+        self.head(&vec![self.last.clone()], self.graph.s.vocab)
             .map(|mut rows| rows.pop().unwrap())
     }
     pub fn burst(&mut self, token: u32, copy: &[u32], limit: usize) -> Result<(Vec<u32>, Batch)> {
@@ -453,7 +473,7 @@ impl NemoSession {
             let result = (|| -> Result<()> {
                 for _ in 0..room.min(self.depth) {
                     h = self.graph.mtp(cache, &t[t.len() - 1..], &h, true)?;
-                    let row = self.head(&h)?.pop().unwrap();
+                    let row = self.head(&h, self.draft_vocab)?.pop().unwrap();
                     let best = winner(&row);
                     let mass = row
                         .iter()
@@ -471,13 +491,13 @@ impl NemoSession {
         }
         self.check(&t)?;
         self.window = None;
-        self.scratch.clone_from(&self.bank);
+
         let mut journal = Journal::new();
         journal.resize_with(40, Vec::new);
         let verified = self
             .graph
-            .trunk(cache, &t, &mut self.scratch, &mut journal)
-            .and_then(|h| Ok((self.head(&h)?, h)));
+            .trunk(cache, &t, &mut self.scratch, &mut journal, Some(&self.bank))
+            .and_then(|h| Ok((self.head(&h, self.graph.s.vocab)?, h)));
         let (mut rows, h) = match verified {
             Ok(v) => v,
             Err(e) => {
@@ -503,11 +523,11 @@ impl NemoSession {
         }
         if keep < t.len() {
             self.truncate(base + keep);
-            self.scratch.clone_from(&self.bank);
             replay(
                 &self.graph.shared.plan,
                 self.graph.s,
                 &mut self.scratch,
+                &self.bank,
                 &journal,
                 keep,
             );
@@ -515,11 +535,17 @@ impl NemoSession {
         // A full accept only swaps bank ownership. Keep the original available
         // until the server has checked stop strings, EOS and its output limit.
         std::mem::swap(&mut self.bank, &mut self.scratch);
-        self.catch_up(cache, &t[..keep], &h)?;
+        let previous = self.last.clone();
+        if let Err(e) = self.catch_up(cache, &t[..keep], &h) {
+            std::mem::swap(&mut self.bank, &mut self.scratch);
+            self.truncate(base);
+            return Err(e);
+        }
         self.window = Some(Window {
             base,
             journal,
             hidden: h,
+            previous,
         });
         rows.truncate(keep);
         Ok((t[1..keep].to_vec(), rows))
@@ -529,15 +555,20 @@ impl NemoSession {
     }
     fn rewind_inner(&mut self, keep: usize) -> Result<()> {
         let w = self.window.take().ok_or("no provisional Nano burst")?;
-        if keep == 0 || keep > self.tokens.len() - w.base {
+        if keep > self.tokens.len() - w.base {
             return Err("invalid burst length".into());
         }
         self.truncate(w.base + keep);
-        self.bank.clone_from(&self.scratch);
+        if keep == 0 {
+            std::mem::swap(&mut self.bank, &mut self.scratch);
+            self.last = w.previous;
+            return Ok(());
+        }
         replay(
             &self.graph.shared.plan,
             self.graph.s,
             &mut self.bank,
+            &self.scratch,
             &w.journal,
             keep,
         );
