@@ -49,7 +49,14 @@ impl Weight {
                 .is_none_or(|s| *s == format!("{:x}", hash.finalize()))
     }
 
-    pub fn fetch(&self, agent: &ureq::Agent, dir: &Path) -> io::Result<PathBuf> {
+    pub fn fetch(
+        &self,
+        agent: &ureq::Agent,
+        dir: &Path,
+        index: usize,
+        total: usize,
+    ) -> io::Result<PathBuf> {
+        eprintln!("File {index}/{total} · {}", self.name());
         let dest = dir.join(self.name());
         let part = dest.with_added_extension("part");
         for path in [&dest, &part] {
@@ -83,6 +90,9 @@ impl Weight {
             .open(&part)?;
         file.try_lock().map_err(io::Error::other)?;
         let mut hash = Sha256::new();
+        if file.metadata()?.len() > 0 {
+            eprintln!("Checking {}", self.name());
+        }
         let mut count = io::copy(&mut file, &mut hash)?;
         for attempt in 1..=3 {
             if self.sha.is_some() && self.valid(hash.clone(), count) {
@@ -156,9 +166,18 @@ impl Weight {
         if total.is_none() && self.sha.is_none() {
             return Err(io::Error::other("missing size and SHA-256"));
         }
+        let progress = |bytes: u64| {
+            if let Some(total) = total {
+                eprintln!("  {bytes} / {total} bytes");
+            } else {
+                eprintln!("  {bytes} bytes");
+            }
+        };
+        progress(*count);
         let mut reader = response.body_mut().as_reader();
         let mut buf = vec![0; 256 * 1024];
         let mut last = std::time::Instant::now();
+        let mut sample = last;
         loop {
             let n = reader.read(&mut buf)?;
             if n == 0 {
@@ -170,6 +189,10 @@ impl Weight {
             file.write_all(&buf[..n])?;
             hash.update(&buf[..n]);
             *count += n as u64;
+            if sample.elapsed().as_millis() >= 500 {
+                progress(*count);
+                sample = std::time::Instant::now();
+            }
             if last.elapsed().as_secs() >= 2 {
                 eprintln!(
                     "  {} MiB{}",
@@ -183,6 +206,10 @@ impl Weight {
         }
         if total.is_some_and(|n| n != *count) {
             return Err(io::Error::other("truncated response"));
+        }
+        progress(*count);
+        if self.sha.is_some() {
+            eprintln!("Verifying SHA-256 {}", self.name());
         }
         if !self.valid(hash.clone(), *count) {
             file.set_len(0)?;
@@ -204,7 +231,8 @@ pub fn fetch_set(
 ) -> io::Result<(PathBuf, Option<PathBuf>)> {
     let mut paths = files
         .iter()
-        .map(|w| w.fetch(agent, dir))
+        .enumerate()
+        .map(|(i, w)| w.fetch(agent, dir, i + 1, files.len()))
         .collect::<io::Result<Vec<_>>>()?;
     let draft = if paired { paths.pop() } else { None };
     let target = paths

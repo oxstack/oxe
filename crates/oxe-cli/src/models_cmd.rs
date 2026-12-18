@@ -740,17 +740,7 @@ pub fn image_setup(args: &[String]) -> Result<(), String> {
             _ => return Err(usage.into()),
         }
     }
-    let mut report = image_resolver::resolve(input)?;
-    if let Some(m) = &report.manifest {
-        let checked = if let Some(path) = &report.manifest_path {
-            image_flow::images::Manifest::open(path)
-        } else {
-            serde_json::from_value(m.clone()).map_err(|e| e.to_string())
-        };
-        if let Err(e) = checked.and_then(|m| m.required()) {
-            report.needs_setup(e)
-        }
-    }
+    let report = resolve_image(input)?;
     if json {
         println!(
             "{}",
@@ -774,6 +764,44 @@ pub fn image_setup(args: &[String]) -> Result<(), String> {
     if inspect {
         return Ok(());
     }
+    register_image(&default_config_path(), report, alias, dry)
+}
+
+pub fn register_klein(config: &Path, manifest: serde_json::Value) -> Result<(), String> {
+    // Resolve the exact pinned filenames, then persist the validated manifest
+    // under the catalogue lock just like an inferred local Klein manifest.
+    let mut plan = tempfile::Builder::new()
+        .suffix(".json")
+        .tempfile()
+        .map_err(|e| e.to_string())?;
+    serde_json::to_writer(&mut plan, &manifest).map_err(|e| e.to_string())?;
+    let mut report = resolve_image(plan.path().to_str().ok_or("invalid manifest path")?)?;
+    report.manifest_path = None;
+    let config = std::path::absolute(config).map_err(|e| e.to_string())?;
+    register_image(&config, report, Some("flux2-klein"), false)
+}
+
+fn resolve_image(input: &str) -> Result<image_resolver::ResolvedImageModel, String> {
+    let mut report = image_resolver::resolve(input)?;
+    if let Some(m) = &report.manifest {
+        let checked = if let Some(path) = &report.manifest_path {
+            image_flow::images::Manifest::open(path)
+        } else {
+            serde_json::from_value(m.clone()).map_err(|e| e.to_string())
+        };
+        if let Err(e) = checked.and_then(|m| m.required()) {
+            report.needs_setup(e)
+        }
+    }
+    Ok(report)
+}
+
+fn register_image(
+    path: &Path,
+    report: image_resolver::ResolvedImageModel,
+    alias: Option<&str>,
+    dry: bool,
+) -> Result<(), String> {
     let Some(manifest) = report.manifest else {
         if dry {
             println!("Dry run · registration unavailable");
@@ -796,7 +824,6 @@ pub fn image_setup(args: &[String]) -> Result<(), String> {
     {
         return Err("Use a short alias with letters, numbers, dots, underscores or hyphens".into());
     }
-    let path = default_config_path();
     let dir = path
         .parent()
         .ok_or("missing config directory")?
@@ -843,10 +870,10 @@ pub fn image_setup(args: &[String]) -> Result<(), String> {
         Ok(())
     };
     if dry {
-        insert(&mut load_or_empty(&path)?)?;
+        insert(&mut load_or_empty(path)?)?;
         println!("Dry run · would register {id} in {}", path.display());
     } else {
-        update_catalogue(&path, insert)?;
+        update_catalogue(path, insert)?;
         println!("Registered {id} in {}. Restart oxe serve.", path.display());
     }
     Ok(())

@@ -104,7 +104,8 @@ pub const CATALOG: &[Cartridge] = &[
         kind: "image",
         draft: None,
         estimate: Estimate {
-            resident_mib: 8192,
+            // Match image inspection: ceil(Q8_0 transformer GiB) + 8 GiB.
+            resident_mib: 13 * 1024,
             draft_mib: 0,
             kv_mib: 0,
             context: 0,

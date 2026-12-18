@@ -11,6 +11,8 @@ use std::{
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 pub enum Event {
     Registered,
+    Cancelled,
+    Inspected(String),
     Offline,
     Snapshot(Box<Snapshot>),
     Delta(String, u128),
@@ -329,41 +331,90 @@ pub fn hf_spec(url: &str) -> Option<String> {
         _ => None,
     }
 }
-pub fn progress(line: &str) -> Option<f32> {
-    let (done, total) = line.trim().trim_end_matches(" MiB").split_once(" MiB / ")?;
-    let total = total.parse::<u64>().ok()?;
-    (total > 0).then_some(done.parse::<u64>().ok()? as f32 / total as f32)
-}
-pub fn pull(spec: &str, dry: bool, tx: &Sender<Event>) -> Result<()> {
+pub fn pull(
+    spec: &str,
+    dry: bool,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    tx: &Sender<Event>,
+) -> Result<()> {
     let mut cmd = Command::new(crate::terminal::resolve_sibling_oxe());
     cmd.args(["pull", spec]);
     if dry {
-        let output = cmd.arg("--dry-run").output()?;
-        if !output.status.success() {
-            return Err(String::from_utf8_lossy(&output.stderr).into_owned().into());
-        }
-        tx.send_blocking(Event::Note(
-            String::from_utf8_lossy(&output.stdout)
-                .chars()
-                .take(2048)
-                .collect(),
-        ))?;
-        return Ok(());
+        cmd.arg("--dry-run");
     }
-    let mut child = cmd.stderr(Stdio::piped()).spawn()?;
-    let mut last = String::new();
-    for line in BufReader::new(child.stderr.take().unwrap()).lines() {
-        last = line?;
-        let _ = tx.send_blocking(Event::Progress(last.clone()));
-    }
-    if !child.wait()?.success() {
-        return Err(format!("Pull failed · {last}").into());
-    }
-
-    tx.send_blocking(Event::Registered)?;
-    Ok(())
+    run_pull(cmd, dry, &cancel, tx)
 }
 
+fn run_pull(
+    mut cmd: Command,
+    dry: bool,
+    cancel: &std::sync::atomic::AtomicBool,
+    tx: &Sender<Event>,
+) -> Result<()> {
+    use std::sync::atomic::Ordering;
+    let mut child = cmd
+        .stderr(Stdio::piped())
+        .stdout(if dry { Stdio::piped() } else { Stdio::null() })
+        .spawn()?;
+    let stderr = child.stderr.take().unwrap();
+    let stdout = child.stdout.take();
+    // Keep ownership of the child here. Poll even during DNS, TLS and silent
+    // reads, and never signal a PID after the child has been reaped.
+    std::thread::scope(|scope| -> Result<()> {
+        let logs = scope.spawn(move || {
+            let mut last = String::new();
+            for line in BufReader::new(stderr).lines() {
+                last = line?;
+                let _ = tx.send_blocking(Event::Progress(last.clone()));
+            }
+            Ok::<_, std::io::Error>(last)
+        });
+        let plan = scope.spawn(move || {
+            let mut data = Vec::new();
+            if let Some(mut out) = stdout {
+                (&mut out).take(8192).read_to_end(&mut data)?;
+                std::io::copy(&mut out, &mut std::io::sink())?;
+            }
+            Ok::<_, std::io::Error>(String::from_utf8_lossy(&data).into_owned())
+        });
+        let mut stopped = false;
+        let status = loop {
+            if let Some(status) = child.try_wait()? {
+                break status;
+            }
+            if cancel.load(Ordering::Acquire) || tx.is_closed() {
+                stopped = Command::new("/bin/kill")
+                    .arg("-TERM")
+                    .arg(child.id().to_string())
+                    .status()?
+                    .success();
+                break child.wait()?;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        let last = logs.join().unwrap()?;
+        let plan = plan.join().unwrap()?;
+        if stopped && !status.success() {
+            tx.send_blocking(Event::Cancelled)?;
+        } else if !status.success() {
+            return Err(format!("Pull failed · {last}").into());
+        } else if dry {
+            tx.send_blocking(Event::Inspected(plan))?;
+        } else {
+            tx.send_blocking(Event::Registered)?;
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn cancel_silent_child() {
+    let (tx, rx) = async_channel::bounded(4);
+    let mut cmd = Command::new("/bin/sleep");
+    cmd.arg("15");
+    run_pull(cmd, true, &true.into(), &tx).unwrap();
+    assert!(matches!(rx.try_recv(), Ok(Event::Cancelled)));
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -377,7 +428,6 @@ mod tests {
         assert!(endpoint("http://localhost:8090/").is_ok());
         assert!(endpoint("https://u@host").is_err());
         assert!(endpoint("http://host/v1").is_err());
-        assert_eq!(progress("  2 MiB / 8 MiB"), Some(0.25));
     }
     #[test]
     fn sse() {
