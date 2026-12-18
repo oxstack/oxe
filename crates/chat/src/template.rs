@@ -322,15 +322,36 @@ pub enum Format {
     MiniCpmXml,
     /// no tool-call syntax we know: plain content (+ <think> split if present)
     ContentOnly,
+    /// Nano text replies with bracketed reasoning.
+    Nano,
 }
 
+const NANO_THINK: [&str; 2] = ["[THINK]", "[/THINK]"];
+const THINK: [&str; 2] = ["<think>", "</think>"];
+
 impl Format {
+    /// Literal token pair for templates that support reasoning.
+    pub fn thinking_markers(self) -> [&'static str; 2] {
+        match self {
+            Self::Nano => NANO_THINK,
+            _ => THINK,
+        }
+    }
+
+    pub(crate) fn reasoning_ends(self) -> &'static [&'static str] {
+        match self {
+            Self::Qwen3Coder => &["\n</think>", THINK[1], "<tool_call>"],
+            Self::Nano => &[NANO_THINK[1]],
+            _ => &[THINK[1]],
+        }
+    }
+
     /// Tool delimiters that may be CONTROL tokens in the model vocabulary.
     pub fn preserved_tokens(self) -> &'static [&'static str] {
         match self {
             Self::MiniCpmXml => &["<function", "</function>", "<param", "</param>"],
             Self::Qwen3Coder => &["<tool_call>", "</tool_call>"],
-            Self::ContentOnly => &[],
+            Self::ContentOnly | Self::Nano => &[],
         }
     }
 }
@@ -348,7 +369,7 @@ pub struct ChatTemplate {
     pub bos_token: String,
     pub eos_token: String,
     pub format: Format,
-    /// template mentions `<think>`
+    /// template mentions `<think>` or `[THINK]`
     pub supports_thinking: bool,
     pub(crate) qwen4_efforts: bool,
     pub(crate) gen_prompt_cache: Mutex<HashMap<GenPromptKey, Option<String>>>,
@@ -375,7 +396,9 @@ impl ChatTemplate {
             .replace("{% endgeneration %}", "{% endif %}")
             .replace("[::-1]", "|reverse");
 
-        let format = if source.contains("<tool_call>")
+        let format = if source.contains(NANO_THINK[0]) {
+            Format::Nano
+        } else if source.contains("<tool_call>")
             && source.contains("<function=")
             && source.contains("<parameter=")
             && !source.contains("'<tool_call><function=' ~ tool_call.name ~ '>'")
@@ -419,7 +442,7 @@ impl ChatTemplate {
             bos_token: bos_token.to_string(),
             eos_token: eos_token.to_string(),
             format,
-            supports_thinking: source.contains("<think>"),
+            supports_thinking: source.contains(format.thinking_markers()[0]),
             qwen4_efforts: source
                 .contains("reasoning_effort not in ('xhigh', 'high', 'low', 'off')"),
             gen_prompt_cache: Mutex::new(HashMap::new()),
