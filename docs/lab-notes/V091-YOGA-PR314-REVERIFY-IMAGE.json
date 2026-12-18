@@ -1,0 +1,128 @@
+{
+  "manifest": {
+    "architecture": "flux2-klein",
+    "transformer": "/var/lib/local-ai-models/images/flux2-klein/flux-2-klein-4b-Q8_0.gguf",
+    "text_encoder": "/var/lib/local-ai-models/images/flux2-klein/Qwen3-4B-Q8_0.gguf",
+    "vae": "/var/lib/local-ai-models/images/flux2-klein/flux2-vae.safetensors",
+    "npu_encoder": true,
+    "npu_dit": true
+  },
+  "request": {
+    "model": "agent:fast",
+    "prompt": "A red lighthouse in a Norwegian fjord, linocut on cream paper",
+    "n": 1,
+    "size": "512x512",
+    "seed": 7,
+    "steps": 4,
+    "response_format": "b64_json",
+    "output_format": "png"
+  },
+  "runs": [
+    {
+      "wall_s": 26.731582653999794,
+      "png_sha256": "8ebe8615f0b4dbd75f0510e77ca1efb460e203271d306f74baa86353c69e9955",
+      "oxe": {
+        "stage_cache": [
+          {
+            "stage": "encoder",
+            "hit": false,
+            "ms": 3644.3166749999996
+          },
+          {
+            "stage": "dit",
+            "hit": false,
+            "ms": 3030.509506
+          },
+          {
+            "stage": "vae",
+            "hit": false,
+            "ms": 254.24214699999996
+          }
+        ],
+        "mode": "fast",
+        "seed": 7,
+        "steps": 4,
+        "skips": 0,
+        "rejected": 0,
+        "pruned_patches": 0,
+        "frozen_patches": 0,
+        "last_relative_l1": 0.0,
+        "snapback": false
+      },
+      "peak_mib": 7844.72265625
+    }
+  ],
+  "idle_pct": 0.0,
+  "idle_after_pct": 0.0,
+  "swap_peak": 0,
+  "hmx": [
+    "klein DiT HMX linears=28 w8a8=28 CPU=52 bytes=805109760 pack_s=0.718 last_step_calls=28 dsp_us=154752"
+  ],
+  "main": "c0589c9f7b43e6c962d6f2fbfb23fb6b9ec7f1b2",
+  "inspect": {
+    "family": "Flux2Klein",
+    "variant": "Klein4B",
+    "readiness": "NeedsSetup",
+    "weight_bytes": 4300618752,
+    "inventory_verified": true,
+    "recommended_ram_gib": 13,
+    "text_encoder": "Qwen3_4B",
+    "vae": "Flux2",
+    "next_step": "Check VAE: InvalidHeader: flux2-vae.safetensors: unknown variant `I64`, expected one of `F32`, `F16`, `BF16`, `U32`, `I32`, `U8`, `I8` at line 1 column 40",
+    "local": true
+  },
+  "inventory": {
+    "roots": [
+      "/var/lib/local-ai-models",
+      "~/"
+    ],
+    "z_image_turbo": "download metadata only",
+    "flux1_schnell_dev": "no matching weights located",
+    "flux2_klein": "local manifest"
+  },
+  "flow_tests": [
+    "test additional_ir_profiles ... ok",
+    "test corrupt_checkpoint ... ok",
+    "test dev ... ok",
+    "test flux_vae_without_post_quant ... ok",
+    "test miniature_generation_through_vae ... ok",
+    "test schnell ... ok",
+    "test z_image ... ok",
+    "",
+    "test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.44s"
+  ],
+  "projection_tests": [
+    "test declarative::tests::production_tiles ... ok",
+    "test declarative::tests::quantized ... W8A8 k=256 o=64 max abs 0.0012512207",
+    "W4A8 k=256 o=64 max abs 0.0007019043",
+    "ok",
+    "test declarative::tests::split_input ... Fp16 k=15360 o=32 max abs 0",
+    "ok",
+    "test declarative::tests::split_output ... Fp16 k=128 o=21504 max abs 0",
+    "ok",
+    "test declarative::yoga_device::production_tiles ... ok",
+    "test declarative::yoga_device::quantized ... W8A8 k=256 o=64 max abs 0.0012207031",
+    "W4A8 k=256 o=64 max abs 0.0007324219",
+    "ok",
+    "test declarative::yoga_device::split_input ... Fp16 k=15360 o=32 max abs 0",
+    "ok",
+    "test declarative::yoga_device::split_output ... Fp16 k=128 o=21504 max abs 0",
+    "ok",
+    "",
+    "test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 24 filtered out; finished in 0.41s"
+  ],
+  "stage_log": [
+    "klein transformer load+pack 3.030510392s",
+    "klein step 0 5.43072569s",
+    "klein step 1 4.158002538s",
+    "klein step 2 4.442837221s",
+    "klein step 3 4.522086123s",
+    "klein DiT HMX linears=28 w8a8=28 CPU=52 bytes=805109760 pack_s=0.718 last_step_calls=28 dsp_us=154752",
+    "vae 1.203262616s"
+  ],
+  "png_dimensions": [
+    512,
+    512
+  ],
+  "scope_peak_swap_bytes": 0
+}
