@@ -463,7 +463,8 @@ fn formats_streaming_and_rollback() {
                     .lock()
                     .unwrap()
                     .cache
-                    .admit_hint(key, &bytes)
+                    .admit_image(key, bytes)
+                    .unwrap()
             }
             assert_eq!(plain.hint().len(), 464 * 4);
             streamed.warm(&all).unwrap();
@@ -790,4 +791,124 @@ fn cold_winner_rejects_hot_proposal() {
     assert_eq!(winner(&rows[0]), 15);
     assert_eq!(bits(&rows[0]), bits(&plain.prefill(&[0]).unwrap()));
     assert!(e.bank == plain.bank);
+}
+
+#[test]
+fn sidecar_matches_safetensors_and_recovers_corruption() {
+    use crate::{cache::Image, mxfp4::Input, pack_cache::PackCache, stats::Stats};
+    use std::os::unix::fs::FileExt;
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    let (files, desc) = weights::Files::open(dir.path()).unwrap();
+    let mut plan = files.plan(&desc, S, true, false).unwrap();
+    let path = dir.path().join("experts.pack");
+    let (b, (_, w)) = plan
+        .blocks
+        .iter()
+        .enumerate()
+        .find(|(_, (_, w))| !w.experts.is_empty())
+        .unwrap();
+    let k = b * S.experts;
+    let expert = &w.experts[0];
+    let original = expert.load(S).unwrap();
+    let raw = original.split_at(original.len() / 2);
+    let mut cache = Cache::new(S, 1).unwrap();
+    let open = || Arc::new(PackCache::open(&path, &plan, S).unwrap());
+    cache.sidecar = Some(open());
+    assert!(PackCache::open(&path, &plan, S).is_err());
+    let run = |cache: &mut Cache, id| {
+        let mut stats = Stats::default();
+        let p = cache
+            .submit(b, &w.experts, &[id], &mut stats)
+            .unwrap()
+            .unwrap();
+        cache.finish(p, &mut stats).unwrap();
+        stats
+    };
+    assert!(cache.sidecar.as_ref().unwrap().span(k).is_none());
+    run(&mut cache, 0);
+    assert!(cache.sidecar.as_ref().unwrap().span(k).is_some());
+    run(&mut cache, 1);
+    let sidecar = cache.sidecar.as_ref().unwrap();
+    assert_eq!(Arc::strong_count(sidecar), 1);
+    // A retained read span must not extend the writer lock's lifetime.
+    let span = sidecar.span(k).unwrap();
+    cache.sidecar = None;
+    cache.sidecar = Some(open());
+    drop(span);
+    let stats = run(&mut cache, 0);
+    assert!(stats.expert_pack.is_zero());
+    for compact in [false, true] {
+        let x: Row = (0..S.latent).map(|i| i as f32 / 17. - 1.).collect();
+        let input = Input::new(&x, compact);
+        let expected = crate::mxfp4::expert(raw.0, raw.1, &[&input], S);
+        let got = cache.eval(b, 0, &[&input]);
+        assert_eq!(got.1, expected.1);
+        assert_eq!(bits(&got.0[0]), bits(&expected.0[0]));
+    }
+    let pack = cache.sidecar.as_deref().unwrap();
+    assert!(pack.span(usize::MAX).is_none());
+    assert!(pack.store(k, &[]).is_err());
+    let file = fs::File::options().write(true).open(&path).unwrap();
+    // The 464-entry mini fixture uses one header and four digest pages.
+    file.write_all_at(&[original[0] ^ 1], 5 * 4096).unwrap();
+    let load = || crate::cache::load_hint(k, expert, S, Some(pack)).unwrap();
+    assert!(matches!(load(),Image::Converted(v) if v==original));
+    assert!(matches!(load(),Image::Slot(v) if v[..]==original));
+    pack.build(&plan, S, &cache.readers).unwrap();
+    for (b, (_, w)) in plan.blocks.iter().enumerate() {
+        for id in 0..w.experts.len() {
+            assert!(pack.span(b * S.experts + id).is_some())
+        }
+    }
+    drop(cache);
+    plan.fingerprint[0] ^= 1;
+    assert!(PackCache::open(&path, &plan, S).is_err());
+    plan.fingerprint[0] ^= 1;
+    for offset in [0, 8, 12, 16, 24] {
+        let byte = fs::read(&path).unwrap()[offset];
+        file.write_all_at(&[byte ^ 1], offset as u64).unwrap();
+        assert!(PackCache::open(&path, &plan, S).is_err());
+        file.write_all_at(&[byte], offset as u64).unwrap();
+    }
+    file.set_len(4096).unwrap();
+    assert!(PackCache::open(&path, &plan, S).is_err());
+}
+
+#[test]
+fn production_sidecar_geometry_and_slot_reuse() {
+    use crate::pack_cache::PackCache;
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    let (files, desc) = weights::Files::open(dir.path()).unwrap();
+    let mut plan = files.plan(&desc, S, true, false).unwrap();
+    for (_, w) in &mut plan.blocks {
+        if let Some(expert) = w.experts.first().cloned() {
+            w.experts.resize(NANO.experts, expert)
+        }
+    }
+    let path = dir.path().join("cache");
+    let pack = PackCache::open(&path, &plan, NANO).unwrap();
+    let stride = 3_342_336;
+    assert_eq!(
+        fs::metadata(&path).unwrap().len(),
+        117 * 4096 + 14_848 * stride
+    );
+    let b = 40;
+    let k = b * NANO.experts;
+    let bytes = vec![73; stride as usize];
+    pack.store(k, &bytes).unwrap();
+    pack.store(k + 1, &bytes).unwrap();
+    let mut cache = Cache::new(NANO, 1).unwrap();
+    cache.sidecar = Some(Arc::new(pack));
+    for id in [0, 1, 0] {
+        let mut stats = crate::stats::Stats::default();
+        let p = cache
+            .submit(b, &plan.blocks[b].1.experts, &[id], &mut stats)
+            .unwrap()
+            .unwrap();
+        cache.finish(p, &mut stats).unwrap();
+        assert!(stats.expert_pack.is_zero());
+        assert!(cache.resident(b, id));
+    }
 }

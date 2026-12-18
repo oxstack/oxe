@@ -1,8 +1,10 @@
 //! Single-owner LFU. Reserve a whole batch before parallel reads, publish
 //! each slot only after both matrices have arrived. No reader can observe a recycled slot.
 use super::{mxfp4, Batch, Result, Shape};
+use crate::pack_cache::PackCache;
 use memmap2::MmapMut;
 use std::borrow::Cow;
+use std::time::Instant;
 #[cfg(target_os = "linux")]
 mod ring;
 
@@ -15,6 +17,9 @@ pub struct Source {
 impl Source {
     pub fn open(path: &Path) -> Result<Arc<Self>> {
         let file = File::open(path).map_err(|e| e.to_string())?;
+        Self::from_file(path, file)
+    }
+    pub fn from_file(_path: &Path, file: File) -> Result<Arc<Self>> {
         let size = file.metadata().map_err(|e| e.to_string())?.len();
         #[cfg(target_os = "linux")]
         let direct = {
@@ -22,7 +27,7 @@ impl Source {
             File::options()
                 .read(true)
                 .custom_flags(libc::O_DIRECT)
-                .open(path)
+                .open(_path)
                 .ok()
                 .filter(|f| {
                     let a = f.metadata().ok();
@@ -90,7 +95,11 @@ impl Expert {
     pub(crate) fn load(&self, s: Shape) -> Result<Vec<u8>> {
         self.pack(s, |span| span.read(true).map(Cow::Owned))
     }
-    fn pack<'a>(&self, s: Shape, read: impl Fn(&Span) -> Result<Cow<'a, [u8]>>) -> Result<Vec<u8>> {
+    fn pack<'a>(
+        &self,
+        s: Shape,
+        mut read: impl FnMut(&Span) -> Result<Cow<'a, [u8]>>,
+    ) -> Result<Vec<u8>> {
         let mut bytes = Vec::with_capacity(s.latent * s.hidden / 32 * 34);
         for (i, (codes, scale)) in self.0.iter().enumerate() {
             let mut data = read(codes)?;
@@ -122,9 +131,120 @@ impl Expert {
         Ok(bytes)
     }
 }
+// Ownership moves with the mapping. Neither the kernel nor a background
+// worker ever borrows a range of the live cache.
+pub(crate) enum Image {
+    Converted(Vec<u8>),
+    Slot(MmapMut),
+}
+struct Job {
+    key: usize,
+    expert: Expert,
+    packed: Option<Span>,
+    slot: Option<MmapMut>,
+}
+struct Completion {
+    key: usize,
+    read_end: Instant,
+    result: Result<Image>,
+}
+impl Job {
+    fn new(key: usize, expert: &Expert, cache: Option<&PackCache>) -> Self {
+        Self {
+            key,
+            expert: expert.clone(),
+            packed: cache.and_then(|c| c.span(key)),
+            slot: None,
+        }
+    }
+    fn complete(self, read_end: Instant, result: Result<Image>) -> Completion {
+        Completion {
+            key: self.key,
+            read_end,
+            result,
+        }
+    }
+    fn converted(
+        self,
+        cache: Option<&PackCache>,
+        read_end: Instant,
+        data: Result<Vec<u8>>,
+    ) -> Completion {
+        let result = data.map(|bytes| {
+            if let Some(cache) = cache {
+                if let Err(e) = cache.store(self.key, &bytes) {
+                    eprintln!("Nano cache write failed: {e}")
+                }
+            }
+            Image::Converted(bytes)
+        });
+        self.complete(read_end, result)
+    }
+    fn load(mut self, s: Shape, cache: Option<&PackCache>) -> Completion {
+        if let (Some(span), Some(cache)) = (&self.packed, cache) {
+            let slot = self
+                .slot
+                .take()
+                .map(Ok)
+                .unwrap_or_else(|| MmapMut::map_anon(span.len));
+            if let Ok(mut slot) = slot {
+                let direct = span
+                    .src
+                    .direct
+                    .as_ref()
+                    .is_some_and(|f| f.read_exact_at(&mut slot, span.off).is_ok());
+                if direct || span.src.file.read_exact_at(&mut slot, span.off).is_ok() {
+                    let end = Instant::now();
+                    if cache.valid(self.key, &slot) {
+                        return self.complete(end, Ok(Image::Slot(slot)));
+                    }
+                }
+            }
+        }
+        // Stage the two/four physical ranges before conversion, as with a CQ batch.
+        let mut buffers = vec![];
+        for (codes, scale) in &self.expert.0 {
+            for span in std::iter::once(codes).chain(scale) {
+                match span.read(true) {
+                    Ok(data) => buffers.push(data),
+                    Err(e) => return self.complete(Instant::now(), Err(e)),
+                }
+            }
+        }
+        let end = Instant::now();
+        let mut it = buffers.into_iter();
+        let data = self.expert.pack(s, |_| Ok(Cow::Owned(it.next().unwrap())));
+        self.converted(cache, end, data)
+    }
+    #[cfg(target_os = "linux")]
+    fn finish_ring(
+        self,
+        s: Shape,
+        cache: Option<&PackCache>,
+        end: Instant,
+        reads: ring::Reads,
+    ) -> Completion {
+        if self.packed.is_some() {
+            let slot = reads.into_slot();
+            if cache.is_some_and(|c| c.valid(self.key, &slot)) {
+                return self.complete(end, Ok(Image::Slot(slot)));
+            }
+            let mut retry = self;
+            retry.packed = None;
+            return retry.load(s, cache);
+        }
+        let data = self
+            .expert
+            .pack(s, |span| reads.get(span).map(Cow::Borrowed));
+        self.converted(cache, end, data)
+    }
+}
+pub fn load_hint(k: usize, expert: &Expert, s: Shape, cache: Option<&PackCache>) -> Result<Image> {
+    Job::new(k, expert, cache).load(s, cache).result
+}
 // Each pending batch is bounded by 8 positions times 10 routes.
 pub struct Pending {
-    rx: std::sync::mpsc::Receiver<(usize, Result<Vec<u8>>)>,
+    rx: std::sync::mpsc::Receiver<Completion>,
     count: usize,
     #[cfg(target_os = "linux")]
     ring: Option<std::sync::mpsc::Receiver<io_uring::IoUring>>,
@@ -132,8 +252,10 @@ pub struct Pending {
 pub struct Cache {
     #[cfg(target_os = "linux")]
     ring: Option<io_uring::IoUring>,
-    readers: rayon::ThreadPool,
-    arena: MmapMut,
+    pub readers: rayon::ThreadPool,
+    arena: Option<MmapMut>,
+    images: Vec<Option<MmapMut>>,
+    pub sidecar: Option<Arc<PackCache>>,
     base: usize,
     stride: usize,
     capacity: usize,
@@ -146,23 +268,45 @@ pub struct Cache {
     s: Shape,
 }
 impl Cache {
+    #[cfg(test)]
     pub fn new(s: Shape, capacity: usize) -> Result<Self> {
+        Self::init(s, capacity, None)
+    }
+    pub fn init(s: Shape, capacity: usize, plan: Option<&crate::weights::Plan>) -> Result<Self> {
+        let readers = rayon::ThreadPoolBuilder::new()
+            .num_threads(3)
+            .thread_name(|i| format!("nano-read-{i}"))
+            .build()
+            .map_err(|e| e.to_string())?;
+        let sidecar = match plan {
+            Some(plan) => PackCache::configured(plan, s, &readers)?,
+            None => None,
+        };
         let stride = s.latent * s.hidden / 32 * 34;
-        let align = 2 << 20;
-        let arena = MmapMut::map_anon(capacity * stride + align).map_err(|e| e.to_string())?;
-        let base = arena.as_ptr().align_offset(align);
-        #[cfg(target_os = "linux")]
-        let _ = arena.advise(memmap2::Advice::HugePage);
+        // With a sidecar, individual mappings move between the arena and
+        // asynchronous readers. Never reserve a second full-size arena.
+        let (arena, base) = if sidecar.is_some() {
+            (None, 0)
+        } else {
+            let align = 2 << 20;
+            let bytes = capacity
+                .checked_mul(stride)
+                .and_then(|n| n.checked_add(align))
+                .ok_or("expert arena overflow")?;
+            let arena = MmapMut::map_anon(bytes).map_err(|e| e.to_string())?;
+            let base = arena.as_ptr().align_offset(align);
+            #[cfg(target_os = "linux")]
+            let _ = arena.advise(memmap2::Advice::HugePage);
+            (Some(arena), base)
+        };
         let n = s.experts * 41;
         Ok(Self {
             #[cfg(target_os = "linux")]
             ring: io_uring::IoUring::new(512).ok(),
-            readers: rayon::ThreadPoolBuilder::new()
-                .num_threads(3)
-                .thread_name(|i| format!("nano-read-{i}"))
-                .build()
-                .map_err(|e| e.to_string())?,
+            readers,
             arena,
+            images: (0..capacity).map(|_| None).collect(),
+            sidecar,
             base,
             stride,
             capacity,
@@ -198,11 +342,11 @@ impl Cache {
             let loaded = self.readers.install(|| {
                 chunk
                     .par_iter()
-                    .map(|(_, _, e)| e.load(s))
+                    .map(|(k, _, e)| load_hint(*k, e, s, self.sidecar.as_deref()))
                     .collect::<Result<Vec<_>>>()
             })?;
             for ((k, count, _), bytes) in chunk.iter().zip(loaded) {
-                self.admit_hint(*k, &bytes);
+                self.admit_image(*k, bytes)?;
                 self.count[*k] = *count;
             }
         }
@@ -228,14 +372,19 @@ impl Cache {
                 .free
                 .pop()
                 .unwrap_or_else(|| self.slots.remove(&victims.next().unwrap()).unwrap());
+            self.images[slot] = None;
             let offset = self.base + slot * self.stride;
             // Production slots are 51 x 64 KiB. Never advise a partial
             // page shared with another slot (e.g. tiny test fixtures).
-            if self.stride.is_multiple_of(65536) {
+            if let Some(arena) = self
+                .arena
+                .as_mut()
+                .filter(|_| self.stride.is_multiple_of(65536))
+            {
                 // SAFETY: exclusive anonymous mapping, aligned whole slot,
                 // no outstanding readers and removed from the index above.
                 if let Err(e) = unsafe {
-                    self.arena.unchecked_advise_range(
+                    arena.unchecked_advise_range(
                         memmap2::UncheckedAdvice::DontNeed,
                         offset,
                         self.stride,
@@ -319,29 +468,51 @@ impl Cache {
         let s = self.s;
         let (tx, rx) = std::sync::mpsc::channel();
         let count = missing.len();
+        let sidecar = self.sidecar.clone();
+        let mut jobs: Vec<_> = missing
+            .into_iter()
+            .map(|k| Job::new(k, &experts[k - start], sidecar.as_deref()))
+            .collect();
+        // Free slots cannot be consumed by hints until finish drains the batch.
+        for (job, &slot) in jobs.iter_mut().zip(self.free.iter().rev()) {
+            job.slot = self.images[slot].take();
+        }
         #[cfg(target_os = "linux")]
-        {
+        if self.ring.is_some() {
             use rayon::prelude::*;
-            let jobs: Vec<_> = missing
-                .iter()
-                .map(|&k| (k, experts[k - start].clone()))
-                .collect();
-            if let Some(flight) = ring::Flight::start(&mut self.ring, &jobs) {
+            let reads = jobs
+                .iter_mut()
+                .map(|j| match &j.packed {
+                    Some(span) => ring::Reads::packed(span.clone(), j.slot.take()),
+                    None => ring::Reads::new(&j.expert),
+                })
+                .collect::<Option<Vec<_>>>();
+            if let Some(flight) =
+                reads.and_then(|reads| ring::Flight::submit(&mut self.ring, reads))
+            {
                 let (back, ring) = std::sync::mpsc::channel();
                 self.readers.spawn_fifo(move || {
-                    let reads = flight.wait().and_then(|(ring, data)| {
-                        let _ = back.send(ring);
-                        data
-                    });
-                    jobs.par_iter().enumerate().for_each(|(i, (k, job))| {
-                        let data = match &reads {
-                            Some(buffers) => {
-                                job.pack(s, |span| buffers[i].get(span).map(Cow::Borrowed))
-                            }
-                            None => job.load(s),
+                    let (ring, reads) = match flight.wait() {
+                        Some((ring, data)) => (Some(ring), data),
+                        None => (None, None),
+                    };
+                    let end = Instant::now();
+                    let buffers = reads
+                        .map(|v| v.into_iter().map(Some).collect())
+                        .unwrap_or_else(|| (0..count).map(|_| None).collect::<Vec<_>>());
+                    jobs.into_par_iter().zip(buffers).for_each(|(job, buf)| {
+                        let result = match buf {
+                            Some(data) => job.finish_ring(s, sidecar.as_deref(), end, data),
+                            None => job.load(s, sidecar.as_deref()),
                         };
-                        let _ = tx.send((*k, data));
+                        let _ = tx.send(result);
                     });
+                    // finish waits for the ring (or disconnect) after the last
+                    // completion. Release the batch's lock owner first.
+                    drop(sidecar);
+                    if let Some(ring) = ring {
+                        let _ = back.send(ring);
+                    }
                 });
                 return Ok(Some(Pending {
                     rx,
@@ -350,11 +521,14 @@ impl Cache {
                 }));
             }
         }
-        for k in missing {
-            let job = experts[k - start].clone();
+        for job in jobs {
             let send = tx.clone();
+            let cache = sidecar.clone();
             self.readers.spawn_fifo(move || {
-                let _ = send.send((k, job.load(s)));
+                let result = job.load(s, cache.as_deref());
+                // The last completion permits immediate sidecar reopen.
+                drop(cache);
+                let _ = send.send(result);
             });
         }
         Ok(Some(Pending {
@@ -364,25 +538,38 @@ impl Cache {
             ring: None,
         }))
     }
-    pub fn finish(&mut self, pending: Pending) -> Result<()> {
+    pub fn finish(&mut self, pending: Pending, stats: &mut crate::stats::Stats) -> Result<()> {
         // Drain even on errors so retries cannot accumulate background work.
         let mut result = Ok(());
         for _ in 0..pending.count {
-            let (k, bytes) = match pending.rx.recv() {
+            let wait = Instant::now();
+            let completion = match pending.rx.recv() {
                 Ok(pair) => pair,
                 Err(e) => {
                     result = Err(e.to_string());
                     break;
                 }
             };
-            let bytes = match bytes {
+            let image = match completion.result {
                 Ok(bytes) => bytes,
                 Err(e) => {
                     result = Err(e);
                     continue;
                 }
             };
-            self.insert(k, &bytes);
+            // Attribute only exposed wall time, never add overlapping worker times.
+            let io = completion.read_end.clamp(wait, Instant::now()) - wait;
+            stats.nvme_io += io;
+            let direct = matches!(image, Image::Slot(_));
+            if let Err(e) = self.admit_image(completion.key, image) {
+                result = Err(e);
+            }
+            let tail = wait.elapsed() - io;
+            if direct {
+                stats.pack_verify += tail
+            } else {
+                stats.expert_pack += tail
+            }
         }
         #[cfg(target_os = "linux")]
         if let Some(rx) = pending.ring {
@@ -390,10 +577,32 @@ impl Cache {
         }
         result
     }
+    pub fn admit_image(&mut self, k: usize, image: Image) -> Result<()> {
+        if self.free.is_empty() || self.slots.contains_key(&k) {
+            return Ok(());
+        }
+        match image {
+            Image::Converted(bytes) if self.sidecar.is_none() => self.admit_hint(k, &bytes),
+            image => {
+                let mapping = match image {
+                    Image::Slot(slot) => slot,
+                    Image::Converted(bytes) => {
+                        let mut slot = MmapMut::map_anon(self.stride).map_err(|e| e.to_string())?;
+                        slot.copy_from_slice(&bytes);
+                        slot
+                    }
+                };
+                let slot = self.free.pop().unwrap();
+                self.images[slot] = Some(mapping);
+                self.slots.insert(k, slot);
+            }
+        }
+        Ok(())
+    }
     fn insert(&mut self, k: usize, bytes: &[u8]) {
         let slot = self.free.pop().unwrap();
         let off = self.base + slot * self.stride;
-        self.arena[off..][..self.stride].copy_from_slice(bytes);
+        self.arena.as_mut().unwrap()[off..][..self.stride].copy_from_slice(bytes);
         self.slots.insert(k, slot);
     }
     // Hints never evict demand-loaded experts. Poll only between batches.
@@ -403,8 +612,12 @@ impl Cache {
         }
     }
     pub fn eval(&self, b: usize, id: usize, inputs: &[&mxfp4::Input<'_>]) -> (Batch, usize) {
-        let off = self.base + self.slots[&(b * self.s.experts + id)] * self.stride;
-        let (up, down) = self.arena[off..][..self.stride].split_at(self.stride / 2);
+        let slot = self.slots[&(b * self.s.experts + id)];
+        let off = self.base + slot * self.stride;
+        let data = self.images[slot]
+            .as_deref()
+            .unwrap_or_else(|| &self.arena.as_ref().unwrap()[off..][..self.stride]);
+        let (up, down) = data.split_at(self.stride / 2);
         mxfp4::expert(up, down, inputs, self.s)
     }
 }
@@ -435,13 +648,13 @@ fn retiring_a_slot_discards_only_its_pages() {
     let mut cache = Cache::new(crate::NANO, 81).unwrap();
     let start = cache.base;
     let end = start + cache.stride;
-    cache.arena[start] = 1;
-    cache.arena[end - 1] = 2;
-    cache.arena[end] = 3;
+    cache.arena.as_mut().unwrap()[start] = 1;
+    cache.arena.as_mut().unwrap()[end - 1] = 2;
+    cache.arena.as_mut().unwrap()[end] = 3;
     cache.shrink(80).unwrap();
-    assert_eq!(cache.arena[start], 0);
-    assert_eq!(cache.arena[end - 1], 0);
-    assert_eq!(cache.arena[end], 3);
+    assert_eq!(cache.arena.as_mut().unwrap()[start], 0);
+    assert_eq!(cache.arena.as_mut().unwrap()[end - 1], 0);
+    assert_eq!(cache.arena.as_mut().unwrap()[end], 3);
 }
 
 #[test]
@@ -468,12 +681,15 @@ fn disconnected_reader_restores_ring() {
     drop(tx);
     let rx = std::sync::mpsc::channel().1;
     assert!(cache
-        .finish(Pending {
-            rx,
-            count: 1,
-            #[cfg(target_os = "linux")]
-            ring: Some(ring)
-        })
+        .finish(
+            Pending {
+                rx,
+                count: 1,
+                #[cfg(target_os = "linux")]
+                ring: Some(ring)
+            },
+            &mut Default::default()
+        )
         .is_err());
     #[cfg(target_os = "linux")]
     assert_eq!(cache.ring.is_some(), available);

@@ -5,6 +5,7 @@ pub mod fp8_e4m3;
 pub mod gdp_ref;
 mod graph;
 pub mod mxfp4;
+mod pack_cache;
 mod q8;
 mod stats;
 mod weights;
