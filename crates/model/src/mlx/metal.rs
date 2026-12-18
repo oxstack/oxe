@@ -320,7 +320,8 @@ mod tests {
                 compare(&y, &mat.portable(&x), 1e-5);
                 if (8..=16).contains(&m) {
                     let mut plain = [0.; 64];
-                    for (input, row) in x.chunks_exact(64).zip(y.chunks_exact(64)) {
+                    for (input, row) in std::iter::zip(x.as_chunks::<64>().0, y.as_chunks::<64>().0)
+                    {
                         // SAFETY: both slices hold one complete 64-element row.
                         assert!(unsafe {
                             oxe_mlx_test_project(
