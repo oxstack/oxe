@@ -9,3 +9,5 @@ description = "GGUF byte-level BPE tokenizer (qwen2/qwen35 pre-tokenizers), port
 [dependencies]
 
 serde_json.workspace = true
+base64 = "0.22"
+regex.workspace = true

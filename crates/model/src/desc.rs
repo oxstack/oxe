@@ -18,6 +18,7 @@ pub enum Arch {
     Glm4Moe,
     DeepSeek2,
     DeepSeek3,
+    NemoChonk,
     HuggingFace(&'static str),
 }
 
@@ -35,6 +36,7 @@ impl Arch {
             "glm4moe" => Some(Self::Glm4Moe),
             "deepseek2" => Some(Self::DeepSeek2),
             "deepseek3" => Some(Self::DeepSeek3),
+            "nemochonk" => Some(Self::NemoChonk),
 
             "qwen35moe" => Some(Arch::Qwen35Moe),
             "qwen35" => Some(Arch::Qwen35),
@@ -60,6 +62,7 @@ impl Arch {
             Self::Glm4Moe => "glm4moe",
             Self::DeepSeek2 => "deepseek2",
             Self::DeepSeek3 => "deepseek3",
+            Self::NemoChonk => "nemochonk",
 
             Arch::Qwen35Moe => "qwen35moe",
             Arch::Qwen35 => "qwen35",
@@ -175,10 +178,11 @@ pub struct ModelDesc {
 }
 
 /// Accepted GGUF architecture names.
-pub const ARCHES: [&str; 15] = [
+pub const ARCHES: [&str; 16] = [
     "glm4moe",
     "deepseek2",
     "deepseek3",
+    "nemochonk",
     "llama",
     "mixtral",
     "qwen2",
@@ -310,6 +314,9 @@ impl ModelDesc {
             .architecture()
             .ok_or("no general.architecture")?
             .to_string();
+        if arch == "nemochonk" {
+            return Err("nemochonk requires the dedicated nemoexp descriptor".into());
+        }
         if !ARCHES.contains(&arch.as_str()) {
             return Err(format!("architecture {arch} is not supported"));
         }
@@ -1120,4 +1127,10 @@ pub fn qtype(ty: GgmlType) -> Option<kernels_sys::QType> {
         GgmlType::Q8_0 => Some(kernels_sys::QType::Q8_0),
         _ => None,
     }
+}
+
+#[test]
+fn recognizes_nemochonk() {
+    assert_eq!(Arch::parse("nemochonk"), Some(Arch::NemoChonk));
+    assert!(ARCHES.contains(&Arch::NemoChonk.as_str()));
 }

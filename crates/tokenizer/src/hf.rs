@@ -1,7 +1,7 @@
 use super::{e, Error, Meta, Tokenizer};
 use serde_json::Value;
 use std::{collections::HashMap, io::Read, path::Path};
-fn read(path: &Path, max: u64) -> Result<Value, Error> {
+pub(super) fn read(path: &Path, max: u64) -> Result<Value, Error> {
     let f = std::fs::File::open(path).map_err(|x| e(x.to_string()))?;
     if f.metadata().map_err(|x| e(x.to_string()))?.len() > max {
         return Err(e("oversize tokenizer metadata"));
@@ -61,6 +61,9 @@ fn pre_tokenizer(pre: &Value, spm: bool) -> Result<&'static str, Error> {
 
 impl Tokenizer {
     pub fn from_hf(dir: &Path) -> Result<Self, Error> {
+        if dir.join("tekken.json").is_file() {
+            return Self::from_tekken(dir.join("tekken.json"));
+        }
         let cfg = read(&dir.join("config.json"), 1 << 20)?;
         let cfg = cfg.get("text_config").unwrap_or(&cfg);
         let n = cfg["vocab_size"]

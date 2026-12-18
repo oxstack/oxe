@@ -31,16 +31,35 @@ pub enum Dtype {
     F8E4M3,
     #[serde(rename = "F8_E5M2")]
     F8E5M2,
+    #[serde(rename = "F8_E8M0", alias = "UE8M0")]
+    F8E8M0,
+    #[serde(alias = "FP4")]
+    F4,
     U8,
     I8,
 }
 impl Dtype {
+    /// Storage unit in bytes. F4 stores two elements per unit.
     pub fn size(self) -> usize {
         match self {
-            Self::U8 | Self::I8 | Self::BOOL | Self::F8E4M3 | Self::F8E5M2 => 1,
+            Self::F4
+            | Self::F8E8M0
+            | Self::U8
+            | Self::I8
+            | Self::BOOL
+            | Self::F8E4M3
+            | Self::F8E5M2 => 1,
             Self::F16 | Self::BF16 | Self::I16 | Self::U16 => 2,
             Self::I64 | Self::U64 | Self::F64 => 8,
             Self::F32 | Self::I32 | Self::U32 => 4,
+        }
+    }
+    pub fn storage_bytes(self, elements: usize) -> Option<usize> {
+        if self == Self::F4 {
+            // Safetensors requires byte-aligned tensor boundaries.
+            elements.is_multiple_of(2).then_some(elements / 2)
+        } else {
+            elements.checked_mul(self.size())
         }
     }
     pub fn float(self) -> bool {
@@ -187,11 +206,12 @@ fn validate_header(json: &[u8], payload: usize) -> Result<Header> {
         let [lo, hi] = t.data_offsets;
         // Older MLX writers omit JSON padding. Our readers operate on bytes
         // (including packed U32 weights), never on aligned typed references.
-        let size = t.dtype.size();
+
         if t.shape.len() > 16
             || t.shape
                 .iter()
-                .try_fold(size, |s, &d| s.checked_mul(d))
+                .try_fold(1usize, |s, &d| s.checked_mul(d))
+                .and_then(|n| t.dtype.storage_bytes(n))
                 .and_then(|s| s.checked_add(lo))
                 != Some(hi)
             || hi > payload
@@ -292,6 +312,8 @@ mod tests {
         for (name, size) in [
             ("F8_E4M3", 1),
             ("F8_E5M2", 1),
+            ("F8_E8M0", 1),
+            ("U8", 1),
             ("BOOL", 1),
             ("I16", 2),
             ("U16", 2),
@@ -313,6 +335,21 @@ mod tests {
             assert!(!dtype.float());
             assert_eq!(serde_json::to_value(dtype).unwrap(), name);
         }
+    }
+    #[test]
+    fn packed_widths() {
+        for name in ["F4", "FP4", "U8"] {
+            let valid = |n, bytes| {
+                let h =
+                    serde_json::json!({"w":{"dtype":name,"shape":[n],"data_offsets":[0,bytes]}});
+                validate_header(h.to_string().as_bytes(), bytes).is_ok()
+            };
+            assert!(valid(if name == "U8" { 16 } else { 32 }, 16));
+            assert!(!valid(31, 16));
+            assert!(!valid(32, 15));
+        }
+        let h = serde_json::json!({"w":{"dtype":"F4","shape":[usize::MAX,2],"data_offsets":[0,0]}});
+        assert!(validate_header(h.to_string().as_bytes(), 0).is_err());
     }
     #[test]
     fn unpadded_mlx_header() {
