@@ -21,7 +21,7 @@
 use crate::attn_float::{AttnPrec, FloatStore};
 use crate::fast::{exp_fast, FastConfig};
 use crate::model::{DitBackend, ModelInput};
-use crate::npu::{AuditLine, NpuAct, NpuConfig, NpuCtx, NpuLinear, NpuOut, NpuStats};
+use crate::npu::{AuditLine, NpuAct, NpuConfig, NpuCtx, NpuLinear, NpuOut, NpuStats, Q8PackBatch};
 use int8_gemm::{gemm, gemm_rows1, raw, sinks, AlignedBytes, Order, Packed, G};
 use sched::Pool;
 use std::collections::HashMap;
@@ -618,21 +618,17 @@ fn pack_rows(
     packed
 }
 
-/// Offer a linear to the accelerator (None when there is none, or when the budget has no room).
-fn offer_npu(
-    prefer_int8: bool,
-    npu: &mut Option<NpuCtx>,
+/// Offer a linear to the accelerator in layer order.
+fn offer_npu<'a>(
+    npu: &mut Option<Q8PackBatch<'_, 'a>>,
     name: &str,
-    q8: &[u8],
+    q8: &'a [u8],
     rows: usize,
     k: usize,
     perm: Option<&[u32]>,
 ) -> Result<Option<NpuLinear>, String> {
     match npu {
-        Some(ctx) if prefer_int8 => {
-            ctx.add_linear_w8a8_safe_on_session(name, q8, rows, k, perm, None)
-        }
-        Some(ctx) => ctx.add_linear(name, q8, rows, k, perm),
+        Some(batch) => batch.offer(name, q8, rows, k, perm),
         None => Ok(None),
     }
 }
@@ -1301,14 +1297,14 @@ impl<'p> FastModel<'p> {
     /// Use the safe three-pass W8A8 default for an accelerated image request.
     /// The research CLI retains explicit format selection.
     #[expect(clippy::manual_is_multiple_of)]
-    pub fn from_source_hmx(
-        src: &dyn WeightSource,
+    pub fn from_source_hmx<'a>(
+        src: &'a dyn WeightSource,
         pool: &'p Pool,
         cfg: FastConfig,
         npu: Option<(Box<dyn oxn::Backend>, NpuConfig)>,
         prefer_int8: bool,
     ) -> Result<FastModel<'p>, String> {
-        let mut npu: Option<NpuCtx> = match npu {
+        let npu = match npu {
             Some((backend, ncfg)) => Some(NpuCtx::new(backend, ncfg)?.with_pack_cpus(pool.cpus())),
             None => None,
         };
@@ -1354,14 +1350,14 @@ impl<'p> FastModel<'p> {
         };
         let unit = |name: String,
                     layout: Layout,
-                    npu: &mut Option<NpuCtx>|
+                    npu: &mut Option<Q8PackBatch<'_, 'a>>|
          -> Result<UnitLinear, String> {
             let (b, rows, k) = src.q8(&name)?;
             if k != hidden {
                 return Err(format!("{name}: in features {k}, expected {hidden}"));
             }
             let lay = unit_layout(rows, cfg.chunk2, heads, hd, &layout);
-            let npu_lin = offer_npu(prefer_int8, npu, &name, b, rows, k, Some(&lay.perm))?;
+            let npu_lin = offer_npu(npu, &name, b, rows, k, Some(&lay.perm))?;
             // the CPU copy is built for a linear that stays on the CPU, and for an accelerator linear when rows are split
             let keep_cpu = matches!(npu, Some(c) if c.cpu_rows_pct() > 0);
             let w = if npu_lin.is_some() && !keep_cpu {
@@ -1379,7 +1375,7 @@ impl<'p> FastModel<'p> {
         let plain = |name: String,
                      want_rows: usize,
                      want_k: usize,
-                     npu: &mut Option<NpuCtx>|
+                     npu: &mut Option<Q8PackBatch<'_, 'a>>|
          -> Result<PlainLinear, String> {
             let (b, rows, k) = src.q8(&name)?;
             if rows != want_rows || k != want_k {
@@ -1388,7 +1384,7 @@ impl<'p> FastModel<'p> {
                 ));
             }
             assert!(rows % G == 0);
-            let npu_lin = offer_npu(prefer_int8, npu, &name, b, rows, k, None)?;
+            let npu_lin = offer_npu(npu, &name, b, rows, k, None)?;
             // the CPU copy is built for a linear that stays on the CPU, and for an accelerator linear when rows are split
             let keep_cpu = matches!(npu, Some(c) if c.cpu_rows_pct() > 0);
             let w = if npu_lin.is_some() && !keep_cpu {
@@ -1400,60 +1396,60 @@ impl<'p> FastModel<'p> {
         };
         let n_double = count_blocks(src, "double_blocks", "img_attn.qkv.weight");
         let n_single = count_blocks(src, "single_blocks", "linear1.weight");
-        let mut doubles = Vec::with_capacity(n_double);
-        for i in 0..n_double {
-            let stream = |s: &str, npu: &mut Option<NpuCtx>| -> Result<Stream, String> {
-                let p = format!("double_blocks.{i}.{s}");
-                Ok(Stream {
-                    qkv: unit(
-                        format!("{p}_attn.qkv.weight"),
+        let (npu, (doubles, singles)) = Q8PackBatch::load(npu, prefer_int8, |npu| {
+            let mut doubles = Vec::with_capacity(n_double);
+            for i in 0..n_double {
+                let stream = |s: &str,
+                              npu: &mut Option<Q8PackBatch<'_, 'a>>|
+                 -> Result<Stream, String> {
+                    let p = format!("double_blocks.{i}.{s}");
+                    Ok(Stream {
+                        qkv: unit(
+                            format!("{p}_attn.qkv.weight"),
+                            Layout {
+                                qkv: Some(0),
+                                mlp: None,
+                            },
+                            &mut *npu,
+                        )?,
+                        proj: plain(format!("{p}_attn.proj.weight"), hidden, hidden, &mut *npu)?,
+                        mlp0: unit(
+                            format!("{p}_mlp.0.weight"),
+                            Layout {
+                                qkv: None,
+                                mlp: Some((0, mlp, mlp)),
+                            },
+                            &mut *npu,
+                        )?,
+                        mlp2: plain(format!("{p}_mlp.2.weight"), hidden, mlp, &mut *npu)?,
+                        q_scale: scale(format!("{p}_attn.norm.query_norm.scale"))?,
+                        k_scale: scale(format!("{p}_attn.norm.key_norm.scale"))?,
+                    })
+                };
+                doubles.push(Double {
+                    img: stream("img", npu)?,
+                    txt: stream("txt", npu)?,
+                });
+            }
+            let mut singles = Vec::with_capacity(n_single);
+            for i in 0..n_single {
+                let p = format!("single_blocks.{i}");
+                singles.push(Single {
+                    lin1: unit(
+                        format!("{p}.linear1.weight"),
                         Layout {
                             qkv: Some(0),
-                            mlp: None,
+                            mlp: Some((3 * hidden, 3 * hidden + mlp, mlp)),
                         },
-                        &mut *npu,
+                        npu,
                     )?,
-                    proj: plain(format!("{p}_attn.proj.weight"), hidden, hidden, &mut *npu)?,
-                    mlp0: unit(
-                        format!("{p}_mlp.0.weight"),
-                        Layout {
-                            qkv: None,
-                            mlp: Some((0, mlp, mlp)),
-                        },
-                        &mut *npu,
-                    )?,
-                    mlp2: plain(format!("{p}_mlp.2.weight"), hidden, mlp, &mut *npu)?,
-                    q_scale: scale(format!("{p}_attn.norm.query_norm.scale"))?,
-                    k_scale: scale(format!("{p}_attn.norm.key_norm.scale"))?,
-                })
-            };
-            doubles.push(Double {
-                img: stream("img", &mut npu)?,
-                txt: stream("txt", &mut npu)?,
-            });
-        }
-        let mut singles = Vec::with_capacity(n_single);
-        for i in 0..n_single {
-            let p = format!("single_blocks.{i}");
-            singles.push(Single {
-                lin1: unit(
-                    format!("{p}.linear1.weight"),
-                    Layout {
-                        qkv: Some(0),
-                        mlp: Some((3 * hidden, 3 * hidden + mlp, mlp)),
-                    },
-                    &mut npu,
-                )?,
-                lin2: plain(
-                    format!("{p}.linear2.weight"),
-                    hidden,
-                    hidden + mlp,
-                    &mut npu,
-                )?,
-                q_scale: scale(format!("{p}.norm.query_norm.scale"))?,
-                k_scale: scale(format!("{p}.norm.key_norm.scale"))?,
-            });
-        }
+                    lin2: plain(format!("{p}.linear2.weight"), hidden, hidden + mlp, npu)?,
+                    q_scale: scale(format!("{p}.norm.query_norm.scale"))?,
+                    k_scale: scale(format!("{p}.norm.key_norm.scale"))?,
+                });
+            }
+            Ok((doubles, singles))
+        })?;
         let m = FastModel {
             pool,
             cfg,
@@ -2253,6 +2249,9 @@ impl DitBackend for FastModel<'_> {
         times.plain_busy_max = clk_take(&c.plain_busy_max);
         if let Some(ctx) = &self.npu {
             let s = ctx.stats();
+            if npu_stats_env() {
+                eprintln!("DiT HMX nonfinite={} max_abs={}", s.nonfinite, s.max_abs);
+            }
             times.npu_gemm = s.gemm_s;
             times.npu_unpack = s.unpack_s;
             times.npu_calls = s.calls;
