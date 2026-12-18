@@ -249,6 +249,36 @@ pub struct Pending {
     #[cfg(target_os = "linux")]
     ring: Option<std::sync::mpsc::Receiver<io_uring::IoUring>>,
 }
+#[derive(Clone, Copy)]
+pub(crate) enum MtpSlots {
+    Auto,
+    Fixed(usize),
+}
+impl MtpSlots {
+    pub fn configured(depth: usize) -> Result<Self> {
+        if depth == 0 {
+            return Ok(Self::Fixed(0));
+        }
+        match std::env::var("OXE_NEMO_MTP_SLOTS").as_deref() {
+            Ok("auto") | Err(std::env::VarError::NotPresent) => Ok(Self::Auto),
+            value => value
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .filter(|&n| n <= 512)
+                .map(Self::Fixed)
+                .ok_or_else(|| "invalid OXE_NEMO_MTP_SLOTS (expected auto or 0..=512)".into()),
+        }
+    }
+    fn limits(self, total: usize) -> [usize; 2] {
+        let mtp = match self {
+            Self::Auto if total < 512 => 16.min(total / 4),
+            Self::Auto => 192.min(total / 16),
+            Self::Fixed(n) => n.min(total / 2),
+        };
+        [total - mtp, mtp]
+    }
+}
+
 pub struct Cache {
     #[cfg(target_os = "linux")]
     ring: Option<io_uring::IoUring>,
@@ -260,19 +290,27 @@ pub struct Cache {
     stride: usize,
     capacity: usize,
     retired: Vec<usize>,
-    slots: HashMap<usize, usize>,
+    // Physical pages are interchangeable. Each partition owns its index,
+    // admission quota and decay clock, including during KV resizing.
+    policy: MtpSlots,
+    slots: [HashMap<usize, usize>; 2],
     count: Vec<u32>,
     age: Vec<u64>,
-    tick: u64,
+    tick: [u64; 2],
     free: Vec<usize>,
     s: Shape,
 }
 impl Cache {
     #[cfg(test)]
     pub fn new(s: Shape, capacity: usize) -> Result<Self> {
-        Self::init(s, capacity, None)
+        Self::init(s, capacity, None, MtpSlots::Fixed(0))
     }
-    pub fn init(s: Shape, capacity: usize, plan: Option<&crate::weights::Plan>) -> Result<Self> {
+    pub fn init(
+        s: Shape,
+        capacity: usize,
+        plan: Option<&crate::weights::Plan>,
+        policy: MtpSlots,
+    ) -> Result<Self> {
         let readers = rayon::ThreadPoolBuilder::new()
             .num_threads(3)
             .thread_name(|i| format!("nano-read-{i}"))
@@ -311,16 +349,25 @@ impl Cache {
             stride,
             capacity,
             retired: vec![],
-            slots: HashMap::new(),
+            policy,
+            slots: Default::default(),
             count: vec![0; n],
             age: vec![0; n],
-            tick: 0,
+            tick: [0; 2],
             free: (0..capacity).rev().collect(),
             s,
         })
     }
+    pub fn limits(&self) -> [usize; 2] {
+        self.policy.limits(self.capacity)
+    }
+    // Zero slots preserves legacy warm hints in the shared arena. Draft
+    // routing then only reads resident entries and never submits demand I/O.
+    pub fn partition(&self, key: usize) -> usize {
+        usize::from(key >= 40 * self.s.experts && self.limits()[1] != 0)
+    }
     pub fn hint(&self) -> Vec<u8> {
-        let mut ids: Vec<_> = self.slots.keys().copied().collect();
+        let mut ids: Vec<_> = self.slots.iter().flat_map(|m| m.keys().copied()).collect();
         ids.sort_by_key(|&k| std::cmp::Reverse((self.count[k], self.age[k])));
         ids.into_iter()
             .flat_map(|k| (k as u32).to_le_bytes())
@@ -364,14 +411,9 @@ impl Cache {
         if target >= self.capacity {
             return Ok(());
         }
-        let mut cold: Vec<_> = self.slots.keys().copied().collect();
-        cold.sort_unstable_by_key(|&k| (self.count[k], self.age[k], k));
-        let mut victims = cold.into_iter();
+        self.trim(target);
         while self.capacity > target {
-            let slot = self
-                .free
-                .pop()
-                .unwrap_or_else(|| self.slots.remove(&victims.next().unwrap()).unwrap());
+            let slot = self.free.pop().unwrap();
             self.images[slot] = None;
             let offset = self.base + slot * self.stride;
             // Production slots are 51 x 64 KiB. Never advise a partial
@@ -399,6 +441,19 @@ impl Cache {
         }
         Ok(())
     }
+    fn trim(&mut self, target: usize) {
+        for (slots, limit) in self.slots.iter_mut().zip(self.policy.limits(target)) {
+            if slots.len() > limit {
+                let mut cold: Vec<_> = slots.keys().copied().collect();
+                cold.sort_unstable_by_key(|&k| (self.count[k], self.age[k], k));
+                for k in cold.into_iter().take(slots.len() - limit) {
+                    let slot = slots.remove(&k).unwrap();
+                    self.images[slot] = None;
+                    self.free.push(slot);
+                }
+            }
+        }
+    }
     pub fn unused_bytes(&self) -> u64 {
         (self.free.len() * self.stride) as u64
     }
@@ -410,12 +465,15 @@ impl Cache {
             self.free.push(slot);
             self.capacity += 1;
         }
+        // Auto changes tiers at 512 slots.
+        self.trim(self.capacity);
     }
     pub fn hidden(&self) -> usize {
         self.s.hidden
     }
     pub fn resident(&self, b: usize, id: usize) -> bool {
-        self.slots.contains_key(&(b * self.s.experts + id))
+        let k = b * self.s.experts + id;
+        self.slots[self.partition(k)].contains_key(&k)
     }
     pub fn submit(
         &mut self,
@@ -425,9 +483,14 @@ impl Cache {
         stats: &mut crate::stats::Stats,
     ) -> Result<Option<Pending>> {
         let start = b * self.s.experts;
-        self.tick += 1;
-        if self.tick.is_multiple_of(8192) {
-            for v in &mut self.count {
+        let part = self.partition(start);
+        let limit = self.limits()[part];
+        let slots = &mut self.slots[part];
+        self.tick[part] += 1;
+        let tick = self.tick[part];
+        if tick.is_multiple_of(8192) {
+            let (trunk, mtp) = self.count.split_at_mut(40 * self.s.experts);
+            for v in if part == 0 { trunk } else { mtp } {
                 *v /= 2
             }
         }
@@ -436,8 +499,8 @@ impl Cache {
         for &id in ids {
             let k = start + id;
             self.count[k] = self.count[k].saturating_add(1);
-            self.age[k] = self.tick;
-            if self.slots.contains_key(&k) {
+            self.age[k] = tick;
+            if slots.contains_key(&k) {
                 stats.hits += 1
             } else if !missing.contains(&k) {
                 missing.push(k)
@@ -447,22 +510,22 @@ impl Cache {
             return Ok(None);
         }
         stats.misses += missing.len() as u64;
-        if missing.len() > self.free.len() {
-            let mut victims: Vec<_> = self
-                .slots
+        let available = limit - slots.len();
+        if missing.len() > available {
+            let mut victims: Vec<_> = slots
                 .keys()
                 .copied()
-                .filter(|&k| self.age[k] != self.tick)
+                .filter(|&k| self.age[k] != tick)
                 .collect();
-            let need = missing.len() - self.free.len();
+            let need = missing.len() - available;
             if need < victims.len() {
                 victims.select_nth_unstable_by_key(need, |&k| (self.count[k], self.age[k], k));
             }
-            for k in victims.into_iter().take(missing.len() - self.free.len()) {
-                self.free.push(self.slots.remove(&k).unwrap())
+            for k in victims.into_iter().take(need) {
+                self.free.push(slots.remove(&k).unwrap())
             }
         }
-        if self.free.len() < missing.len() {
+        if limit - slots.len() < missing.len() {
             return Err("batch exceeds cache".into());
         }
         let s = self.s;
@@ -578,41 +641,35 @@ impl Cache {
         result
     }
     pub fn admit_image(&mut self, k: usize, image: Image) -> Result<()> {
-        if self.free.is_empty() || self.slots.contains_key(&k) {
+        let part = self.partition(k);
+        if self.slots[part].len() >= self.limits()[part] || self.slots[part].contains_key(&k) {
             return Ok(());
         }
+        let slot = *self.free.last().unwrap();
         match image {
-            Image::Converted(bytes) if self.sidecar.is_none() => self.admit_hint(k, &bytes),
-            image => {
-                let mapping = match image {
-                    Image::Slot(slot) => slot,
-                    Image::Converted(bytes) => {
-                        let mut slot = MmapMut::map_anon(self.stride).map_err(|e| e.to_string())?;
-                        slot.copy_from_slice(&bytes);
-                        slot
-                    }
-                };
-                let slot = self.free.pop().unwrap();
+            Image::Converted(bytes) if self.sidecar.is_none() => {
+                let off = self.base + slot * self.stride;
+                self.arena.as_mut().unwrap()[off..][..self.stride].copy_from_slice(&bytes);
+            }
+            Image::Slot(mapping) => self.images[slot] = Some(mapping),
+            Image::Converted(bytes) => {
+                let mut mapping = MmapMut::map_anon(self.stride).map_err(|e| e.to_string())?;
+                mapping.copy_from_slice(&bytes);
                 self.images[slot] = Some(mapping);
-                self.slots.insert(k, slot);
             }
         }
+        self.free.pop();
+        self.slots[part].insert(k, slot);
         Ok(())
     }
-    fn insert(&mut self, k: usize, bytes: &[u8]) {
-        let slot = self.free.pop().unwrap();
-        let off = self.base + slot * self.stride;
-        self.arena.as_mut().unwrap()[off..][..self.stride].copy_from_slice(bytes);
-        self.slots.insert(k, slot);
-    }
-    // Hints never evict demand-loaded experts. Poll only between batches.
+    #[cfg(test)]
     pub fn admit_hint(&mut self, k: usize, bytes: &[u8]) {
-        if !self.free.is_empty() && !self.slots.contains_key(&k) {
-            self.insert(k, bytes);
-        }
+        self.admit_image(k, Image::Converted(bytes.to_vec()))
+            .unwrap();
     }
     pub fn eval(&self, b: usize, id: usize, inputs: &[&mxfp4::Input<'_>]) -> (Batch, usize) {
-        let slot = self.slots[&(b * self.s.experts + id)];
+        let k = b * self.s.experts + id;
+        let slot = self.slots[self.partition(k)][&k];
         let off = self.base + slot * self.stride;
         let data = self.images[slot]
             .as_deref()
@@ -635,8 +692,8 @@ fn shrink_preserves_hot_slots() {
         cache.count[k] = k as u32;
     }
     cache.shrink(80).unwrap();
-    assert_eq!(cache.slots.len(), 80);
-    assert!(cache.slots.keys().all(|&k| k >= 2));
+    assert_eq!(cache.slots[0].len(), 80);
+    assert!(cache.slots[0].keys().all(|&k| k >= 2));
     assert!(cache.shrink(79).is_err());
     cache.restore_capacity(82);
     assert_eq!(cache.free.len(), 2);
@@ -693,4 +750,33 @@ fn disconnected_reader_restores_ring() {
         .is_err());
     #[cfg(target_os = "linux")]
     assert_eq!(cache.ring.is_some(), available);
+}
+
+#[test]
+fn mtp_budget_tracks_arena_growth() {
+    assert_eq!(MtpSlots::Auto.limits(5241), [5049, 192]);
+    assert_eq!(MtpSlots::Auto.limits(32), [24, 8]);
+    assert_eq!(MtpSlots::Fixed(512).limits(5241), [4729, 512]);
+    assert_eq!(MtpSlots::Fixed(512).limits(80), [40, 40]);
+    let shape = Shape {
+        latent: 32,
+        hidden: 32,
+        ..crate::NANO
+    };
+    let mut cache = Cache::init(shape, 512, None, MtpSlots::Auto).unwrap();
+    let data = vec![0; cache.stride];
+    for k in 0..512 {
+        cache.admit_hint(k, &data);
+        cache.admit_hint(40 * shape.experts + k, &data);
+    }
+    assert_eq!(cache.slots.each_ref().map(HashMap::len), [480, 32]);
+    cache.shrink(511).unwrap();
+    assert_eq!(cache.slots.each_ref().map(HashMap::len), [480, 16]);
+    for k in 480..495 {
+        cache.admit_hint(k, &data);
+    }
+    assert!(cache.free.is_empty());
+    cache.restore_capacity(512);
+    assert_eq!(cache.slots.each_ref().map(HashMap::len), [480, 16]);
+    assert_eq!(cache.free.len(), 16);
 }

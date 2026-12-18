@@ -447,8 +447,18 @@ fn moe(
     mixer: impl FnOnce(&mut Stats) -> Batch + Send,
 ) -> Result<Batch> {
     // Block 40 is proposal-only. Teacher forcing ends at KV append.
-    let resident_only = b == 40;
-    if resident_only {
+    let [trunk, mtp] = cache.limits();
+    let resident_only = b == 40 && mtp == 0;
+    // A tiny partition may need multiple reads for one route. Keep trunk
+    // chunks on token boundaries so grouped kernels see the correct inputs.
+    let chunk = if resident_only {
+        10
+    } else if b == 40 {
+        mtp
+    } else {
+        trunk / 10 * 10
+    };
+    if b == 40 {
         assert_eq!(r.len(), 1);
     }
     let input = crate::q8::Shared::new(&r);
@@ -486,7 +496,7 @@ fn moe(
             let pending = if resident_only {
                 None
             } else {
-                cache.submit(b, &w.experts, &ids, stats)?
+                cache.submit(b, &w.experts, &ids[..chunk.min(ids.len())], stats)?
             };
             Ok((ids, weights, pending))
         },
@@ -504,18 +514,33 @@ fn moe(
     if ids.is_empty() {
         return Ok(shared);
     }
-    if let Some(pending) = pending {
-        let wait = Instant::now();
-        cache.finish(pending, stats)?;
-        stats.wait += wait.elapsed();
-    }
-    let start = Instant::now();
-    let outputs = routed(cache, b, &ids, &latent, compact, stats);
-    stats.expert += start.elapsed();
     let mut sum = vec![vec![0.; latent[0].len()]; r.len()];
-    for (i, (y, p)) in outputs.into_iter().zip(weights).enumerate() {
-        for (a, v) in sum[i / 10].iter_mut().zip(y) {
-            *a += v * p
+    let mut pending = pending;
+    for (index, group) in ids.chunks(chunk).enumerate() {
+        let offset = index * chunk;
+        if index > 0 {
+            pending = cache.submit(b, &w.experts, group, stats)?;
+        }
+        if let Some(reads) = pending.take() {
+            let wait = Instant::now();
+            cache.finish(reads, stats)?;
+            stats.wait += wait.elapsed();
+        }
+        let start = Instant::now();
+        let outputs = routed(
+            cache,
+            b,
+            group,
+            &latent[offset / 10..(offset + group.len()).div_ceil(10)],
+            compact,
+            stats,
+        );
+        stats.expert += start.elapsed();
+        for (i, y) in outputs.into_iter().enumerate() {
+            let route = offset + i;
+            for (a, v) in sum[route / 10].iter_mut().zip(y) {
+                *a += v * weights[route]
+            }
         }
     }
     add(
@@ -529,7 +554,7 @@ pub(crate) fn routed(
     cache: &Cache,
     b: usize,
     ids: &[usize],
-    latent: &Batch,
+    latent: &[Row],
     compact: bool,
     stats: &mut Stats,
 ) -> Batch {

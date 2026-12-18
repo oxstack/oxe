@@ -42,6 +42,7 @@ struct Arena {
     budget: u64,
     charged: u64,
 }
+const INITIAL_DEPTH: usize = 3;
 const SLOT: u64 = (NANO.latent * NANO.hidden / 32 * 34) as u64;
 // Two GDP banks, the rollback journal, logits and warmup queue.
 const SESSION: u64 = 128 << 20;
@@ -164,7 +165,12 @@ impl NemoSession {
         available: fn() -> Option<u64>,
     ) -> Result<Self> {
         let initial = weights::initial(ctx, grow) as u64 * KV_BYTES + SESSION;
-        let cache = Cache::init(s, slots, Some(&plan))?;
+        let cache = Cache::init(
+            s,
+            slots,
+            Some(&plan),
+            crate::cache::MtpSlots::configured(INITIAL_DEPTH)?,
+        )?;
         let shared = Arc::new(NemoShared {
             plan,
             pool,
@@ -224,7 +230,7 @@ impl NemoSession {
                 Err(_) => return Err("invalid OXE_NEMO_DRAFT_VOCAB".into()),
             },
             window: None,
-            depth: 3,
+            depth: INITIAL_DEPTH,
             counts: (0, 0),
         })
     }
@@ -251,6 +257,7 @@ impl NemoSession {
         }
         let mut jobs = vec![];
         let mut seen = vec![false; 41 * n];
+        let mut remaining = arena.cache.limits();
         for record in data.as_chunks::<8>().0 {
             let [key, count] = record.as_chunks::<4>().0 else {
                 unreachable!()
@@ -267,7 +274,9 @@ impl NemoSession {
             if std::mem::replace(&mut seen[k], true) {
                 return Err("duplicate Nano expert".into());
             }
-            if jobs.len() < arena.cache.capacity() {
+            let budget = &mut remaining[arena.cache.partition(k)];
+            if *budget > 0 {
+                *budget -= 1;
                 jobs.push((k, u32::from_le_bytes(*count), expert.clone()))
             }
         }
@@ -290,22 +299,28 @@ impl NemoSession {
         }
         let s = self.graph.s;
         let mut jobs = vec![];
-        let (capacity, sidecar) = {
+        let sidecar = {
             let arena = self.graph.shared.lock()?;
-            (arena.cache.capacity(), arena.cache.sidecar.clone())
+            let mut remaining = arena.cache.limits();
+            let mut seen = vec![false; 41 * s.experts];
+            for bytes in hint.as_chunks::<4>().0.iter().take(41 * s.experts) {
+                let k = u32::from_le_bytes(*bytes) as usize;
+                let expert = self
+                    .graph
+                    .shared
+                    .plan
+                    .blocks
+                    .get(k / s.experts)
+                    .and_then(|(_, w)| w.experts.get(k % s.experts))
+                    .ok_or("invalid Nano hotset")?;
+                let budget = &mut remaining[arena.cache.partition(k)];
+                if *budget > 0 && !std::mem::replace(&mut seen[k], true) {
+                    *budget -= 1;
+                    jobs.push((k, expert.clone()));
+                }
+            }
+            arena.cache.sidecar.clone()
         };
-        for bytes in hint.as_chunks::<4>().0.iter().take(capacity) {
-            let k = u32::from_le_bytes(*bytes) as usize;
-            let expert = self
-                .graph
-                .shared
-                .plan
-                .blocks
-                .get(k / s.experts)
-                .and_then(|(_, w)| w.experts.get(k % s.experts))
-                .ok_or("invalid Nano hotset")?;
-            jobs.push((k, expert.clone()));
-        }
         // The separate producer may block on a full queue without delaying
         // demand I/O. Dropping the receiver cancels outstanding warmup.
         let (tx, rx) = std::sync::mpsc::sync_channel(8);
@@ -339,7 +354,7 @@ impl NemoSession {
         self.last.clear();
         self.window = None;
         self.bank = vec![Gdp::default(); 40];
-        self.depth = 3;
+        self.depth = INITIAL_DEPTH;
     }
     pub fn snapshot(&self) -> Snapshot {
         Snapshot {
