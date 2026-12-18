@@ -1,0 +1,1461 @@
+{
+  "host": "Yoga, Snapdragon X Elite 12c, 32 GiB, Hexagon v73",
+  "base": "c0589c9f7b43e6c962d6f2fbfb23fb6b9ec7f1b2",
+  "prompt": "A letterpress card reading OXE",
+  "width": 512,
+  "height": 512,
+  "seed": 7,
+  "steps": 4,
+  "model": "FLUX.2 Klein 4B Q8_0",
+  "runs": {
+    "base": {
+      "cgroup_bytes": {
+        "swap.max": "0",
+        "swap.current": "0",
+        "swap.peak": "0",
+        "peak": "4332466176"
+      },
+      "events": [
+        "klein transformer load+pack 1.731705491s",
+        "klein step 0 4.307520116s",
+        "klein step 1 4.348572876s",
+        "klein step 2 4.587896928s",
+        "klein step 3 4.389592197s",
+        "klein DiT HMX linears=28 w8a8=28 CPU=52 bytes=805109760 pack_s=0.618 last_step_calls=28 dsp_us=154771",
+        "vae_load 72.630158ms",
+        "vae 1.221339462s",
+        {
+          "seconds": 23.588312273001065,
+          "sha256": "134541ee802b1557836f1e8c552de72e33557edb79f0b0228c3631e49c701155",
+          "swap.max": "0",
+          "swap.current": "0",
+          "swap.peak": "0",
+          "peak": "4062941184"
+        },
+        "klein transformer load+pack 1.961564743s",
+        "klein step 0 5.042289476s",
+        "klein step 1 4.609407218s",
+        "klein step 2 4.395746927s",
+        "klein step 3 6.241658191s",
+        "klein DiT HMX linears=28 w8a8=28 CPU=52 bytes=805109760 pack_s=0.627 last_step_calls=28 dsp_us=154736",
+        "vae_load 18.073\u00b5s",
+        "vae 1.169171129s",
+        {
+          "seconds": 23.46316196599946,
+          "sha256": "134541ee802b1557836f1e8c552de72e33557edb79f0b0228c3631e49c701155",
+          "swap.max": "0",
+          "swap.current": "0",
+          "swap.peak": "0",
+          "peak": "4332466176"
+        }
+      ]
+    },
+    "strict": {
+      "cgroup_bytes": {
+        "swap.max": "0",
+        "swap.current": "0",
+        "swap.peak": "0",
+        "peak": "2387476480"
+      },
+      "events": [
+        "klein transformer load+pack 165.892552ms",
+        "klein step 0 186.73448082s",
+        "klein step 1 170.123630184s",
+        "klein step 2 123.410435704s",
+        "klein step 3 124.148441992s",
+        "vae_load 100.128602ms",
+        "vae 5.572458049s",
+        {
+          "seconds": 632.4084643199967,
+          "sha256": "910581b82cbef96436356cccebd2f71444e27dfd9ead2c72058b4763dee8a3b8",
+          "swap.max": "0",
+          "swap.current": "0",
+          "swap.peak": "0",
+          "peak": "2387476480"
+        }
+      ]
+    },
+    "main": {
+      "cgroup_bytes": {
+        "swap.max": "0",
+        "swap.current": "0",
+        "swap.peak": "0",
+        "peak": "4331565056"
+      },
+      "events": [
+        "klein transformer load+pack 3.405727469s",
+        "klein step 0 8.378634121s",
+        "klein step 1 4.426133491s",
+        "klein step 2 5.492299057s",
+        "klein step 3 4.777262151s",
+        "klein DiT HMX linears=28 w8a8=28 CPU=52 bytes=805109760 pack_s=0.806 last_step_calls=28 dsp_us=154691",
+        "vae_load 75.875386ms",
+        "vae 1.234683204s",
+        {
+          "stage_cache": [
+            {
+              "stage": "encoder",
+              "hit": false,
+              "ms": 2912.979986
+            },
+            {
+              "stage": "dit",
+              "hit": false,
+              "ms": 3405.726479
+            },
+            {
+              "stage": "vae",
+              "hit": false,
+              "ms": 75.855958
+            }
+          ],
+          "mode": "fast",
+          "seed": 7,
+          "steps": 4,
+          "skips": 0,
+          "rejected": 0,
+          "pruned_patches": 0,
+          "frozen_patches": 0,
+          "last_relative_l1": 0.0,
+          "snapback": false
+        },
+        {
+          "seconds": 30.74917629000265,
+          "sha256": "134541ee802b1557836f1e8c552de72e33557edb79f0b0228c3631e49c701155",
+          "swap.max": "0",
+          "swap.current": "0",
+          "swap.peak": "0",
+          "peak": "4063870976"
+        },
+        "klein transformer load+pack 2.002938799s",
+        "klein step 0 5.705562402s",
+        "klein step 1 4.493009578s",
+        "klein step 2 5.545283632s",
+        "klein step 3 4.201287109s",
+        "klein DiT HMX linears=28 w8a8=28 CPU=52 bytes=805109760 pack_s=0.725 last_step_calls=28 dsp_us=154821",
+        "vae_load 17.708\u00b5s",
+        "vae 1.220821662s",
+        {
+          "stage_cache": [
+            {
+              "stage": "encoder",
+              "hit": true,
+              "ms": 0.575159
+            },
+            {
+              "stage": "dit",
+              "hit": false,
+              "ms": 2002.937706
+            },
+            {
+              "stage": "vae",
+              "hit": true,
+              "ms": 0.0037500000000000003
+            }
+          ],
+          "mode": "fast",
+          "seed": 7,
+          "steps": 4,
+          "skips": 0,
+          "rejected": 0,
+          "pruned_patches": 0,
+          "frozen_patches": 0,
+          "last_relative_l1": 0.0,
+          "snapback": false
+        },
+        {
+          "seconds": 23.21541780100233,
+          "sha256": "134541ee802b1557836f1e8c552de72e33557edb79f0b0228c3631e49c701155",
+          "swap.max": "0",
+          "swap.current": "0",
+          "swap.peak": "0",
+          "peak": "4331565056"
+        }
+      ],
+      "largest_dma_snapshot_bytes": [
+        4096,
+        4096,
+        4096,
+        16384,
+        67108864,
+        67108864,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728
+      ],
+      "dit_slots": 10
+    },
+    "new": {
+      "cgroup_bytes": {
+        "swap.max": "0",
+        "swap.current": "0",
+        "swap.peak": "0",
+        "peak": "2739826688"
+      },
+      "events": [
+        "klein transformer load+pack 3.000734123s",
+        "klein step 0 4.727640185s",
+        "klein step 1 4.190401416s",
+        "klein step 2 3.725520751s",
+        "klein step 3 3.939910123s",
+        "klein DiT HMX linears=72 w8a8=72 CPU=8 bytes=3239608320 pack_s=2.524 last_step_calls=72 dsp_us=964087",
+        "vae_load 87.02047ms",
+        "vae 1.240768527s",
+        {
+          "stage_cache": [
+            {
+              "stage": "encoder",
+              "hit": false,
+              "ms": 2972.940532
+            },
+            {
+              "stage": "dit",
+              "hit": false,
+              "ms": 3000.732509
+            },
+            {
+              "stage": "vae",
+              "hit": false,
+              "ms": 87.002762
+            }
+          ],
+          "mode": "fast",
+          "seed": 7,
+          "steps": 4,
+          "skips": 0,
+          "rejected": 0,
+          "pruned_patches": 0,
+          "frozen_patches": 0,
+          "last_relative_l1": 0.0,
+          "snapback": false
+        },
+        {
+          "seconds": 23.938173443995765,
+          "sha256": "5bee8b03cb4dd93dd07240219a7c94647cbde10606909ace92eaf5ec72f10068",
+          "swap.max": "0",
+          "swap.current": "0",
+          "swap.peak": "0",
+          "peak": "2739826688"
+        },
+        "klein transformer load+pack 2.873089102s",
+        "klein step 0 4.376241771s",
+        "klein step 1 3.818307639s",
+        "klein step 2 4.599605884s",
+        "klein step 3 3.777758343s",
+        "klein DiT HMX linears=72 w8a8=72 CPU=8 bytes=3239608320 pack_s=2.459 last_step_calls=72 dsp_us=963860",
+        "vae_load 18.021\u00b5s",
+        "vae 1.166892499s",
+        {
+          "stage_cache": [
+            {
+              "stage": "encoder",
+              "hit": true,
+              "ms": 0.594066
+            },
+            {
+              "stage": "dit",
+              "hit": false,
+              "ms": 2873.0876959999996
+            },
+            {
+              "stage": "vae",
+              "hit": true,
+              "ms": 0.0037500000000000003
+            }
+          ],
+          "mode": "fast",
+          "seed": 7,
+          "steps": 4,
+          "skips": 0,
+          "rejected": 0,
+          "pruned_patches": 0,
+          "frozen_patches": 0,
+          "last_relative_l1": 0.0,
+          "snapback": false
+        },
+        {
+          "seconds": 20.655285373002698,
+          "sha256": "5bee8b03cb4dd93dd07240219a7c94647cbde10606909ace92eaf5ec72f10068",
+          "swap.max": "0",
+          "swap.current": "0",
+          "swap.peak": "0",
+          "peak": "2739826688"
+        }
+      ],
+      "largest_dma_snapshot_bytes": [
+        4096,
+        4096,
+        4096,
+        16384,
+        67108864,
+        67108864,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728
+      ],
+      "dit_slots": 30
+    },
+    "mid": {
+      "cgroup_bytes": {
+        "swap.max": "0",
+        "swap.current": "0",
+        "swap.peak": "0",
+        "peak": "3014426624"
+      },
+      "events": [
+        "klein transformer load+pack 2.463463393s",
+        "klein step 0 4.909974459s",
+        "klein step 1 4.243456581s",
+        "klein step 2 3.824791721s",
+        "klein step 3 4.507206097s",
+        "klein DiT HMX linears=54 w8a8=54 CPU=26 bytes=2118205440 pack_s=1.582 last_step_calls=54 dsp_us=553810",
+        "vae_load 68.234658ms",
+        "vae 1.22071584s",
+        {
+          "stage_cache": [
+            {
+              "stage": "encoder",
+              "hit": false,
+              "ms": 2939.620681
+            },
+            {
+              "stage": "dit",
+              "hit": false,
+              "ms": 2463.461986
+            },
+            {
+              "stage": "vae",
+              "hit": false,
+              "ms": 68.215491
+            }
+          ],
+          "mode": "fast",
+          "seed": 7,
+          "steps": 4,
+          "skips": 0,
+          "rejected": 0,
+          "pruned_patches": 0,
+          "frozen_patches": 0,
+          "last_relative_l1": 0.0,
+          "snapback": false
+        },
+        {
+          "seconds": 24.231386807994568,
+          "sha256": "f6593e7f70f7952b8a4f415d8b434eb21cbb4609a71b99202d68c0ae8403d725",
+          "swap.max": "0",
+          "swap.current": "0",
+          "swap.peak": "0",
+          "peak": "2756603904"
+        },
+        "klein transformer load+pack 2.399341518s",
+        "klein step 0 5.514298959s",
+        "klein step 1 4.038188186s",
+        "klein step 2 4.3273737s",
+        "klein step 3 3.960411522s",
+        "klein DiT HMX linears=54 w8a8=54 CPU=26 bytes=2118205440 pack_s=1.641 last_step_calls=54 dsp_us=553642",
+        "vae_load 72.344\u00b5s",
+        "vae 1.237008222s",
+        {
+          "stage_cache": [
+            {
+              "stage": "encoder",
+              "hit": true,
+              "ms": 0.582035
+            },
+            {
+              "stage": "dit",
+              "hit": false,
+              "ms": 2399.3408409999997
+            },
+            {
+              "stage": "vae",
+              "hit": true,
+              "ms": 0.003854
+            }
+          ],
+          "mode": "fast",
+          "seed": 7,
+          "steps": 4,
+          "skips": 0,
+          "rejected": 0,
+          "pruned_patches": 0,
+          "frozen_patches": 0,
+          "last_relative_l1": 0.0,
+          "snapback": false
+        },
+        {
+          "seconds": 21.521212154999375,
+          "sha256": "f6593e7f70f7952b8a4f415d8b434eb21cbb4609a71b99202d68c0ae8403d725",
+          "swap.max": "0",
+          "swap.current": "0",
+          "swap.peak": "0",
+          "peak": "3014426624"
+        }
+      ],
+      "largest_dma_snapshot_bytes": [
+        4096,
+        4096,
+        4096,
+        16384,
+        67108864,
+        67108864,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728
+      ],
+      "dit_slots": 21
+    },
+    "mainprof": {
+      "cgroup_bytes": {
+        "swap.max": "0",
+        "swap.current": "0",
+        "swap.peak": "0",
+        "peak": "3953754112"
+      },
+      "events": [
+        "forward: total 5.872s (embed 0.375 double 0.812 single 4.658 final 0.027 attention 0.724) linears 4.614 (unit 3.327 plain 1.287) quant 0.112 | npu device: 28 calls, gemm 0.158 s, dsp 0.155 s, unpack 0.197 s, cycles 2.169e8 (hmx 46.7%, deq 50.3%), rows npu 22016 cpu 0 (0.0% cpu, cpu phase 0.000 s)",
+        "forward: total 5.412s (embed 0.051 double 0.924 single 4.392 final 0.045 attention 0.939) linears 4.217 (unit 2.546 plain 1.670) quant 0.138 | npu device: 28 calls, gemm 0.157 s, dsp 0.155 s, unpack 0.195 s, cycles 2.169e8 (hmx 46.7%, deq 50.4%), rows npu 22016 cpu 0 (0.0% cpu, cpu phase 0.000 s)",
+        "forward: total 4.952s (embed 0.039 double 0.910 single 3.972 final 0.030 attention 0.740) linears 3.891 (unit 2.560 plain 1.331) quant 0.233 | npu device: 28 calls, gemm 0.157 s, dsp 0.155 s, unpack 0.383 s, cycles 2.168e8 (hmx 46.7%, deq 50.3%), rows npu 22016 cpu 0 (0.0% cpu, cpu phase 0.000 s)",
+        "forward: total 4.747s (embed 0.038 double 0.958 single 3.715 final 0.036 attention 0.665) linears 3.711 (unit 2.619 plain 1.092) quant 0.276 | npu device: 28 calls, gemm 0.157 s, dsp 0.155 s, unpack 0.231 s, cycles 2.168e8 (hmx 46.7%, deq 50.3%), rows npu 22016 cpu 0 (0.0% cpu, cpu phase 0.000 s)",
+        "oxi: npu: 28 linears, 52 on the cpu, 767.8 MiB of w8 weights on device, 1 session(s), kc max 3072, 40 blobs in 28 output parts, pack 0.609 s, cpu rows 0%, pack workers 12, allocated bytes 1073758208, weight capacity bytes 805306368, non-finite values 0, max |value| 3.52375e2"
+      ],
+      "largest_dma_snapshot_bytes": [
+        4096,
+        4096,
+        4096,
+        16384,
+        67108864,
+        67108864,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728
+      ],
+      "dit_slots": 10,
+      "oxi": {
+        "backend": "cpu-int8-smmla",
+        "attn_prec": "int8",
+        "threads": 12,
+        "noise": "sdcpp",
+        "seed": 7,
+        "cond_key": "53d7f0a59d827c8c6ff91bf2661677be583c2886c662903766614368502ff61b",
+        "sigmas_source": "stored",
+        "steps": 4,
+        "n_img": 1024,
+        "n_txt": 512,
+        "grid": [
+          32,
+          32
+        ],
+        "sigmas": [
+          1.0,
+          0.9580853581428528,
+          0.8839818239212036,
+          0.7174965739250183
+        ],
+        "step_seconds": [
+          5.872795724,
+          5.412451697,
+          4.952399349,
+          4.748124103
+        ],
+        "total_seconds": 20.985789571,
+        "image": {
+          "width": 512,
+          "height": 512
+        },
+        "out": "mainprof.png",
+        "vae": {
+          "conv": "int8",
+          "load_seconds": 0.044587609,
+          "decode_seconds": 1.260081075,
+          "seconds_incl_load": 1.304668684,
+          "allowed_cpus": 12,
+          "threads": 12
+        },
+        "model_times": [
+          {
+            "embed": 0.374678274,
+            "double_blocks": 0.812097176,
+            "single_blocks": 4.658173703,
+            "final_layer": 0.026915522,
+            "attention": 0.72404464,
+            "total": 5.8718650409999995,
+            "npu_gemm": 0.157519375999982,
+            "npu_unpack": 0.197296252,
+            "npu_calls": 28,
+            "npu_dsp": 0.154802
+          },
+          {
+            "embed": 0.050795817,
+            "double_blocks": 0.924277443,
+            "single_blocks": 4.391845773,
+            "final_layer": 0.044822764,
+            "attention": 0.939052228,
+            "total": 5.411742058,
+            "npu_gemm": 0.15732098998705624,
+            "npu_unpack": 0.19451124199999997,
+            "npu_calls": 28,
+            "npu_dsp": 0.154804
+          },
+          {
+            "embed": 0.039175074,
+            "double_blocks": 0.91048718,
+            "single_blocks": 3.972188893,
+            "final_layer": 0.029793665,
+            "attention": 0.739674311,
+            "total": 4.951645229,
+            "npu_gemm": 0.1573344240023289,
+            "npu_unpack": 0.38323387100000006,
+            "npu_calls": 28,
+            "npu_dsp": 0.15474
+          },
+          {
+            "embed": 0.038209913,
+            "double_blocks": 0.958029257,
+            "single_blocks": 3.7148485669999998,
+            "final_layer": 0.036242403,
+            "attention": 0.665117481,
+            "total": 4.7473304,
+            "npu_gemm": 0.1572728129904135,
+            "npu_unpack": 0.23149391599999997,
+            "npu_calls": 28,
+            "npu_dsp": 0.154729
+          }
+        ],
+        "npu_audit": null
+      }
+    },
+    "midprof": {
+      "cgroup_bytes": {
+        "swap.max": "0",
+        "swap.current": "0",
+        "swap.peak": "0",
+        "peak": "2640769024"
+      },
+      "events": [
+        "forward: total 4.628s (embed 0.412 double 0.639 single 3.560 final 0.018 attention 0.707) linears 3.288 (unit 2.325 plain 0.963) quant 0.184 | npu device: 54 calls, gemm 0.561 s, dsp 0.553 s, unpack 0.831 s, cycles 7.755e8 (hmx 48.1%, deq 49.1%), rows npu 52224 cpu 0 (0.0% cpu, cpu phase 0.000 s)",
+        "forward: total 4.100s (embed 0.028 double 0.696 single 3.336 final 0.040 attention 0.484) linears 3.297 (unit 2.348 plain 0.948) quant 0.232 | npu device: 54 calls, gemm 0.560 s, dsp 0.553 s, unpack 0.643 s, cycles 7.754e8 (hmx 48.1%, deq 49.1%), rows npu 52224 cpu 0 (0.0% cpu, cpu phase 0.000 s)",
+        "forward: total 4.320s (embed 0.038 double 0.722 single 3.530 final 0.030 attention 0.862) linears 3.188 (unit 2.285 plain 0.903) quant 0.182 | npu device: 54 calls, gemm 0.561 s, dsp 0.553 s, unpack 0.805 s, cycles 7.752e8 (hmx 48.1%, deq 49.1%), rows npu 52224 cpu 0 (0.0% cpu, cpu phase 0.000 s)",
+        "forward: total 3.905s (embed 0.041 double 0.674 single 3.156 final 0.034 attention 0.472) linears 3.100 (unit 2.270 plain 0.831) quant 0.238 | npu device: 54 calls, gemm 0.561 s, dsp 0.553 s, unpack 0.673 s, cycles 7.755e8 (hmx 48.1%, deq 49.1%), rows npu 52224 cpu 0 (0.0% cpu, cpu phase 0.000 s)",
+        "oxi: npu: 54 linears, 26 on the cpu, 2020.1 MiB of w8 weights on device, 1 session(s), kc max 3072, 95 blobs in 54 output parts, pack 1.723 s, cpu rows 0%, pack workers 12, allocated bytes 2550153216, weight capacity bytes 2281701376, non-finite values 0, max |value| 1.169e4"
+      ],
+      "largest_dma_snapshot_bytes": [
+        4096,
+        4096,
+        4096,
+        16384,
+        67108864,
+        67108864,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728
+      ],
+      "dit_slots": 21,
+      "oxi": {
+        "backend": "cpu-int8-smmla",
+        "attn_prec": "int8",
+        "threads": 12,
+        "noise": "sdcpp",
+        "seed": 7,
+        "cond_key": "53d7f0a59d827c8c6ff91bf2661677be583c2886c662903766614368502ff61b",
+        "sigmas_source": "stored",
+        "steps": 4,
+        "n_img": 1024,
+        "n_txt": 512,
+        "grid": [
+          32,
+          32
+        ],
+        "sigmas": [
+          1.0,
+          0.9580853581428528,
+          0.8839818239212036,
+          0.7174965739250183
+        ],
+        "step_seconds": [
+          4.629249088,
+          4.10104254,
+          4.320993903,
+          3.905432997
+        ],
+        "total_seconds": 16.956735508,
+        "image": {
+          "width": 512,
+          "height": 512
+        },
+        "out": "midprof.png",
+        "vae": {
+          "conv": "int8",
+          "load_seconds": 0.043690212,
+          "decode_seconds": 1.193289093,
+          "seconds_incl_load": 1.236979305,
+          "allowed_cpus": 12,
+          "threads": 12
+        },
+        "model_times": [
+          {
+            "embed": 0.411545108,
+            "double_blocks": 0.638798963,
+            "single_blocks": 3.559959122,
+            "final_layer": 0.017927399,
+            "attention": 0.7073058890000002,
+            "total": 4.628231061,
+            "npu_gemm": 0.5611986500152852,
+            "npu_unpack": 0.8313113639999999,
+            "npu_calls": 54,
+            "npu_dsp": 0.553431
+          },
+          {
+            "embed": 0.02849465,
+            "double_blocks": 0.69597807,
+            "single_blocks": 3.336064369,
+            "final_layer": 0.039807896,
+            "attention": 0.48437383900000014,
+            "total": 4.100345141,
+            "npu_gemm": 0.5596022920217365,
+            "npu_unpack": 0.643347964,
+            "npu_calls": 54,
+            "npu_dsp": 0.553343
+          },
+          {
+            "embed": 0.038483929,
+            "double_blocks": 0.721937096,
+            "single_blocks": 3.529874724,
+            "final_layer": 0.029982837,
+            "attention": 0.862333732,
+            "total": 4.320278794,
+            "npu_gemm": 0.5613702109694714,
+            "npu_unpack": 0.8048285859999998,
+            "npu_calls": 54,
+            "npu_dsp": 0.553204
+          },
+          {
+            "embed": 0.040706131,
+            "double_blocks": 0.673721664,
+            "single_blocks": 3.155902959,
+            "final_layer": 0.034381145,
+            "attention": 0.47225754100000006,
+            "total": 3.9047122119999997,
+            "npu_gemm": 0.5609657320092083,
+            "npu_unpack": 0.672893635,
+            "npu_calls": 54,
+            "npu_dsp": 0.5534279999999999
+          }
+        ],
+        "npu_audit": null
+      }
+    },
+    "newprof": {
+      "cgroup_bytes": {
+        "swap.max": "0",
+        "swap.current": "0",
+        "swap.peak": "0",
+        "peak": "1517580288"
+      },
+      "events": [
+        "forward: total 4.561s (embed 1.101 double 0.784 single 2.635 final 0.042 attention 0.397) linears 2.728 (unit 2.045 plain 0.683) quant 0.275 | npu device: 72 calls, gemm 0.978 s, dsp 0.964 s, unpack 1.284 s, cycles 1.351e9 (hmx 48.4%, deq 48.8%), rows npu 79872 cpu 0 (0.0% cpu, cpu phase 0.000 s)",
+        "forward: total 3.833s (embed 0.040 double 1.151 single 2.620 final 0.023 attention 0.467) linears 2.995 (unit 2.323 plain 0.671) quant 0.290 | npu device: 72 calls, gemm 0.978 s, dsp 0.964 s, unpack 1.552 s, cycles 1.351e9 (hmx 48.4%, deq 48.8%), rows npu 79872 cpu 0 (0.0% cpu, cpu phase 0.000 s)",
+        "forward: total 3.608s (embed 0.035 double 0.750 single 2.789 final 0.034 attention 0.403) linears 2.773 (unit 2.120 plain 0.654) quant 0.344 | npu device: 72 calls, gemm 0.977 s, dsp 0.964 s, unpack 1.318 s, cycles 1.351e9 (hmx 48.4%, deq 48.8%), rows npu 79872 cpu 0 (0.0% cpu, cpu phase 0.000 s)",
+        "forward: total 3.647s (embed 0.032 double 0.803 single 2.779 final 0.033 attention 0.452) linears 2.952 (unit 2.249 plain 0.704) quant 0.159 | npu device: 72 calls, gemm 0.978 s, dsp 0.964 s, unpack 1.359 s, cycles 1.351e9 (hmx 48.4%, deq 48.8%), rows npu 79872 cpu 0 (0.0% cpu, cpu phase 0.000 s)",
+        "oxi: npu: 72 linears, 8 on the cpu, 3089.5 MiB of w8 weights on device, 1 session(s), kc max 3072, 140 blobs in 72 output parts, pack 2.503 s, cpu rows 0%, pack workers 12, allocated bytes 3758112768, weight capacity bytes 3489660928, non-finite values 0, max |value| 1.1704e4"
+      ],
+      "largest_dma_snapshot_bytes": [
+        4096,
+        4096,
+        4096,
+        16384,
+        67108864,
+        67108864,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728
+      ],
+      "dit_slots": 30,
+      "oxi": {
+        "backend": "cpu-int8-smmla",
+        "attn_prec": "int8",
+        "threads": 12,
+        "noise": "sdcpp",
+        "seed": 7,
+        "cond_key": "53d7f0a59d827c8c6ff91bf2661677be583c2886c662903766614368502ff61b",
+        "sigmas_source": "stored",
+        "steps": 4,
+        "n_img": 1024,
+        "n_txt": 512,
+        "grid": [
+          32,
+          32
+        ],
+        "sigmas": [
+          1.0,
+          0.9580853581428528,
+          0.8839818239212036,
+          0.7174965739250183
+        ],
+        "step_seconds": [
+          4.562129141,
+          3.834079639,
+          3.60909818,
+          3.6479838989999998
+        ],
+        "total_seconds": 15.653307995,
+        "image": {
+          "width": 512,
+          "height": 512
+        },
+        "out": "newprof.png",
+        "vae": {
+          "conv": "int8",
+          "load_seconds": 0.044697462,
+          "decode_seconds": 1.2164192520000001,
+          "seconds_incl_load": 1.2611167140000001,
+          "allowed_cpus": 12,
+          "threads": 12
+        },
+        "model_times": [
+          {
+            "embed": 1.10064215,
+            "double_blocks": 0.784019555,
+            "single_blocks": 2.634888686,
+            "final_layer": 0.041663588,
+            "attention": 0.396595226,
+            "total": 4.561214604,
+            "npu_gemm": 0.9784814549784642,
+            "npu_unpack": 1.2844770279999997,
+            "npu_calls": 72,
+            "npu_dsp": 0.963996
+          },
+          {
+            "embed": 0.040019723,
+            "double_blocks": 1.150532949,
+            "single_blocks": 2.619678541,
+            "final_layer": 0.023125454,
+            "attention": 0.466987589,
+            "total": 3.833356823,
+            "npu_gemm": 0.9781074979837285,
+            "npu_unpack": 1.551828575,
+            "npu_calls": 72,
+            "npu_dsp": 0.963989
+          },
+          {
+            "embed": 0.035417039,
+            "double_blocks": 0.750251097,
+            "single_blocks": 2.7888887909999998,
+            "final_layer": 0.033850832,
+            "attention": 0.403330961,
+            "total": 3.608408071,
+            "npu_gemm": 0.977186876021733,
+            "npu_unpack": 1.3179309289999996,
+            "npu_calls": 72,
+            "npu_dsp": 0.964008
+          },
+          {
+            "embed": 0.032360095,
+            "double_blocks": 0.803176017,
+            "single_blocks": 2.778805549,
+            "final_layer": 0.032925151,
+            "attention": 0.45204392099999996,
+            "total": 3.647267229,
+            "npu_gemm": 0.977684375080571,
+            "npu_unpack": 1.3594593839999993,
+            "npu_calls": 72,
+            "npu_dsp": 0.96417
+          }
+        ],
+        "npu_audit": null
+      }
+    },
+    "chat": {
+      "cgroup_bytes": {
+        "swap.max": "0",
+        "swap.current": "0",
+        "swap.peak": "0",
+        "peak": "11109171200"
+      },
+      "events": [
+        "oxe-server: npu-prefill {\"fmt\":\"w8\",\"prepared\":58,\"calls\":0,\"verify_calls\":0,\"rows\":0,\"vtcm_ffn_submissions\":0,\"moe_w4a8_layers\":0,\"moe_enabled\":true,\"moe_calls\":0,\"moe_experts\":0,\"moe_zero_copy_experts\":0,\"moe_hot_slots_per_layer\":49,\"moe_hot_slabs\":19,\"reserved_dma_bytes\":3573563392,\"pd_used_slots\":32,\"first_error\":null}",
+        "oxe-server: npu-prefill released reserved_dma_bytes=3573563392",
+        "HTTP 200, hello, stop, 17 prompt tokens"
+      ]
+    },
+    "newB": {
+      "cgroup_bytes": {
+        "swap.max": "0",
+        "swap.current": "0",
+        "swap.peak": "0",
+        "peak": "2740236288"
+      },
+      "events": [
+        "klein transformer load+pack 3.033693903s",
+        "klein step 0 4.919718489s",
+        "klein step 1 3.883926921s",
+        "klein step 2 3.613682316s",
+        "klein step 3 3.873141209s",
+        "klein DiT HMX linears=72 w8a8=72 CPU=8 bytes=3239608320 pack_s=2.614 last_step_calls=72 dsp_us=963884",
+        "vae_load 97.354679ms",
+        "vae 1.239617229s",
+        {
+          "stage_cache": [
+            {
+              "stage": "encoder",
+              "hit": false,
+              "ms": 2831.448954
+            },
+            {
+              "stage": "dit",
+              "hit": false,
+              "ms": 3033.692705
+            },
+            {
+              "stage": "vae",
+              "hit": false,
+              "ms": 97.33327299999999
+            }
+          ],
+          "mode": "fast",
+          "seed": 7,
+          "steps": 4,
+          "skips": 0,
+          "rejected": 0,
+          "pruned_patches": 0,
+          "frozen_patches": 0,
+          "last_relative_l1": 0.0,
+          "snapback": false
+        },
+        {
+          "seconds": 23.557268536002084,
+          "sha256": "5bee8b03cb4dd93dd07240219a7c94647cbde10606909ace92eaf5ec72f10068",
+          "swap.max": "0",
+          "swap.current": "0",
+          "swap.peak": "0",
+          "peak": "2740236288"
+        },
+        "klein transformer load+pack 2.895108317s",
+        "klein step 0 4.568137032s",
+        "klein step 1 4.054418843s",
+        "klein step 2 3.644487954s",
+        "klein step 3 3.465958951s",
+        "klein DiT HMX linears=72 w8a8=72 CPU=8 bytes=3239608320 pack_s=2.463 last_step_calls=72 dsp_us=963927",
+        "vae_load 17.292\u00b5s",
+        "vae 1.100092589s",
+        {
+          "stage_cache": [
+            {
+              "stage": "encoder",
+              "hit": true,
+              "ms": 0.603962
+            },
+            {
+              "stage": "dit",
+              "hit": false,
+              "ms": 2895.106026
+            },
+            {
+              "stage": "vae",
+              "hit": true,
+              "ms": 0.0037500000000000003
+            }
+          ],
+          "mode": "fast",
+          "seed": 7,
+          "steps": 4,
+          "skips": 0,
+          "rejected": 0,
+          "pruned_patches": 0,
+          "frozen_patches": 0,
+          "last_relative_l1": 0.0,
+          "snapback": false
+        },
+        {
+          "seconds": 19.779751986003248,
+          "sha256": "5bee8b03cb4dd93dd07240219a7c94647cbde10606909ace92eaf5ec72f10068",
+          "swap.max": "0",
+          "swap.current": "0",
+          "swap.peak": "0",
+          "peak": "2740236288"
+        }
+      ],
+      "largest_dma_snapshot_bytes": [
+        4096,
+        4096,
+        4096,
+        16384,
+        67108864,
+        67108864,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728
+      ],
+      "dit_slots": 30
+    },
+    "mainB": {
+      "cgroup_bytes": {
+        "swap.max": "0",
+        "swap.current": "0",
+        "swap.peak": "0",
+        "peak": "4335165440"
+      },
+      "events": [
+        "klein transformer load+pack 1.782175236s",
+        "klein step 0 5.227486738s",
+        "klein step 1 6.508924974s",
+        "klein step 2 5.039251452s",
+        "klein step 3 5.397642393s",
+        "klein DiT HMX linears=28 w8a8=28 CPU=52 bytes=805109760 pack_s=0.659 last_step_calls=28 dsp_us=154709",
+        "vae_load 45.737122ms",
+        "vae 1.250725116s",
+        {
+          "stage_cache": [
+            {
+              "stage": "encoder",
+              "hit": false,
+              "ms": 2800.266507
+            },
+            {
+              "stage": "dit",
+              "hit": false,
+              "ms": 1782.173986
+            },
+            {
+              "stage": "vae",
+              "hit": false,
+              "ms": 45.717227
+            }
+          ],
+          "mode": "fast",
+          "seed": 7,
+          "steps": 4,
+          "skips": 0,
+          "rejected": 0,
+          "pruned_patches": 0,
+          "frozen_patches": 0,
+          "last_relative_l1": 0.0,
+          "snapback": false
+        },
+        {
+          "seconds": 28.099994641001103,
+          "sha256": "134541ee802b1557836f1e8c552de72e33557edb79f0b0228c3631e49c701155",
+          "swap.max": "0",
+          "swap.current": "0",
+          "swap.peak": "0",
+          "peak": "4063748096"
+        },
+        "klein transformer load+pack 2.306098603s",
+        "klein step 0 5.465610858s",
+        "klein step 1 4.481201617s",
+        "klein step 2 4.975916537s",
+        "klein step 3 4.462209163s",
+        "klein DiT HMX linears=28 w8a8=28 CPU=52 bytes=805109760 pack_s=0.637 last_step_calls=28 dsp_us=154839",
+        "vae_load 17.396\u00b5s",
+        "vae 1.180857373s",
+        {
+          "stage_cache": [
+            {
+              "stage": "encoder",
+              "hit": true,
+              "ms": 0.599848
+            },
+            {
+              "stage": "dit",
+              "hit": false,
+              "ms": 2306.0975089999997
+            },
+            {
+              "stage": "vae",
+              "hit": true,
+              "ms": 0.003282
+            }
+          ],
+          "mode": "fast",
+          "seed": 7,
+          "steps": 4,
+          "skips": 0,
+          "rejected": 0,
+          "pruned_patches": 0,
+          "frozen_patches": 0,
+          "last_relative_l1": 0.0,
+          "snapback": false
+        },
+        {
+          "seconds": 22.919917072998942,
+          "sha256": "134541ee802b1557836f1e8c552de72e33557edb79f0b0228c3631e49c701155",
+          "swap.max": "0",
+          "swap.current": "0",
+          "swap.peak": "0",
+          "peak": "4335165440"
+        }
+      ],
+      "largest_dma_snapshot_bytes": [
+        4096,
+        4096,
+        4096,
+        16384,
+        67108864,
+        67108864,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728
+      ],
+      "dit_slots": 10
+    },
+    "mainC": {
+      "cgroup_bytes": {
+        "swap.max": "0",
+        "swap.current": "0",
+        "swap.peak": "0",
+        "peak": "4333965312"
+      },
+      "events": [
+        "klein transformer load+pack 1.936285396s",
+        "klein step 0 4.899569364s",
+        "klein step 1 4.935831628s",
+        "klein step 2 4.120374472s",
+        "klein step 3 5.369812069s",
+        "klein DiT HMX linears=28 w8a8=28 CPU=52 bytes=805109760 pack_s=0.690 last_step_calls=28 dsp_us=154776",
+        "vae_load 74.534721ms",
+        "vae 1.259332396s",
+        {
+          "stage_cache": [
+            {
+              "stage": "encoder",
+              "hit": false,
+              "ms": 3047.667038
+            },
+            {
+              "stage": "dit",
+              "hit": false,
+              "ms": 1936.284406
+            },
+            {
+              "stage": "vae",
+              "hit": false,
+              "ms": 74.51706499999999
+            }
+          ],
+          "mode": "fast",
+          "seed": 7,
+          "steps": 4,
+          "skips": 0,
+          "rejected": 0,
+          "pruned_patches": 0,
+          "frozen_patches": 0,
+          "last_relative_l1": 0.0,
+          "snapback": false
+        },
+        {
+          "seconds": 25.69297278099839,
+          "sha256": "134541ee802b1557836f1e8c552de72e33557edb79f0b0228c3631e49c701155",
+          "swap.max": "0",
+          "swap.current": "0",
+          "swap.peak": "0",
+          "peak": "4066242560"
+        },
+        "klein transformer load+pack 1.887436174s",
+        "klein step 0 6.323986729s",
+        "klein step 1 5.147234454s",
+        "klein step 2 4.969743187s",
+        "klein step 3 4.58736155s",
+        "klein DiT HMX linears=28 w8a8=28 CPU=52 bytes=805109760 pack_s=0.758 last_step_calls=28 dsp_us=154801",
+        "vae_load 16.979\u00b5s",
+        "vae 1.170232682s",
+        {
+          "stage_cache": [
+            {
+              "stage": "encoder",
+              "hit": true,
+              "ms": 0.642973
+            },
+            {
+              "stage": "dit",
+              "hit": false,
+              "ms": 1887.43508
+            },
+            {
+              "stage": "vae",
+              "hit": true,
+              "ms": 0.004063
+            }
+          ],
+          "mode": "fast",
+          "seed": 7,
+          "steps": 4,
+          "skips": 0,
+          "rejected": 0,
+          "pruned_patches": 0,
+          "frozen_patches": 0,
+          "last_relative_l1": 0.0,
+          "snapback": false
+        },
+        {
+          "seconds": 24.12677541800076,
+          "sha256": "134541ee802b1557836f1e8c552de72e33557edb79f0b0228c3631e49c701155",
+          "swap.max": "0",
+          "swap.current": "0",
+          "swap.peak": "0",
+          "peak": "4333965312"
+        }
+      ],
+      "largest_dma_snapshot_bytes": [
+        4096,
+        4096,
+        4096,
+        16384,
+        67108864,
+        67108864,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728
+      ],
+      "dit_slots": 10
+    },
+    "newC": {
+      "cgroup_bytes": {
+        "swap.max": "0",
+        "swap.current": "0",
+        "swap.peak": "0",
+        "peak": "2737635328"
+      },
+      "events": [
+        "klein transformer load+pack 3.127211944s",
+        "klein step 0 4.308818327s",
+        "klein step 1 3.915619643s",
+        "klein step 2 4.148538125s",
+        "klein step 3 3.643058912s",
+        "klein DiT HMX linears=72 w8a8=72 CPU=8 bytes=3239608320 pack_s=2.611 last_step_calls=72 dsp_us=963914",
+        "vae_load 87.771857ms",
+        "vae 1.222597101s",
+        {
+          "stage_cache": [
+            {
+              "stage": "encoder",
+              "hit": false,
+              "ms": 2941.707414
+            },
+            {
+              "stage": "dit",
+              "hit": false,
+              "ms": 3127.210486
+            },
+            {
+              "stage": "vae",
+              "hit": false,
+              "ms": 87.752065
+            }
+          ],
+          "mode": "fast",
+          "seed": 7,
+          "steps": 4,
+          "skips": 0,
+          "rejected": 0,
+          "pruned_patches": 0,
+          "frozen_patches": 0,
+          "last_relative_l1": 0.0,
+          "snapback": false
+        },
+        {
+          "seconds": 23.45063943399873,
+          "sha256": "5bee8b03cb4dd93dd07240219a7c94647cbde10606909ace92eaf5ec72f10068",
+          "swap.max": "0",
+          "swap.current": "0",
+          "swap.peak": "0",
+          "peak": "2737635328"
+        },
+        "klein transformer load+pack 2.717852253s",
+        "klein step 0 4.00984515s",
+        "klein step 1 3.578556215s",
+        "klein step 2 4.20335733s",
+        "klein step 3 4.23261233s",
+        "klein DiT HMX linears=72 w8a8=72 CPU=8 bytes=3239608320 pack_s=2.311 last_step_calls=72 dsp_us=964176",
+        "vae_load 18.542\u00b5s",
+        "vae 1.361702323s",
+        {
+          "stage_cache": [
+            {
+              "stage": "encoder",
+              "hit": true,
+              "ms": 0.6058370000000001
+            },
+            {
+              "stage": "dit",
+              "hit": false,
+              "ms": 2717.8504820000003
+            },
+            {
+              "stage": "vae",
+              "hit": true,
+              "ms": 0.004115000000000001
+            }
+          ],
+          "mode": "fast",
+          "seed": 7,
+          "steps": 4,
+          "skips": 0,
+          "rejected": 0,
+          "pruned_patches": 0,
+          "frozen_patches": 0,
+          "last_relative_l1": 0.0,
+          "snapback": false
+        },
+        {
+          "seconds": 20.152781305994722,
+          "sha256": "5bee8b03cb4dd93dd07240219a7c94647cbde10606909ace92eaf5ec72f10068",
+          "swap.max": "0",
+          "swap.current": "0",
+          "swap.peak": "0",
+          "peak": "2737635328"
+        }
+      ],
+      "largest_dma_snapshot_bytes": [
+        4096,
+        4096,
+        4096,
+        16384,
+        67108864,
+        67108864,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728,
+        134217728
+      ],
+      "dit_slots": 30
+    },
+    "chatB": {
+      "cgroup_bytes": {
+        "swap.max": "0",
+        "swap.current": "0",
+        "swap.peak": "0",
+        "peak": "11084541952"
+      },
+      "events": [
+        "oxe-server: npu-prefill {\"fmt\":\"w8\",\"prepared\":58,\"calls\":0,\"verify_calls\":0,\"rows\":0,\"vtcm_ffn_submissions\":0,\"moe_w4a8_layers\":0,\"moe_enabled\":true,\"moe_calls\":0,\"moe_experts\":0,\"moe_zero_copy_experts\":0,\"moe_hot_slots_per_layer\":49,\"moe_hot_slabs\":19,\"reserved_dma_bytes\":3573563392,\"pd_used_slots\":32,\"first_error\":null}",
+        "oxe-server: npu-prefill {\"fmt\":\"w8\",\"prepared\":58,\"calls\":114,\"verify_calls\":0,\"rows\":19604,\"vtcm_ffn_submissions\":0,\"moe_w4a8_layers\":0,\"moe_enabled\":true,\"moe_calls\":104,\"moe_experts\":1250,\"moe_zero_copy_experts\":712,\"moe_hot_slots_per_layer\":49,\"moe_hot_slabs\":19,\"reserved_dma_bytes\":3573563392,\"pd_used_slots\":32,\"first_error\":null}",
+        "chat  {'completion_tokens': 40, 'prompt_tokens': 441, 'total_tokens': 481, 'prompt_tokens_details': {'cached_tokens': 0}, 'completion_tokens_details': {'reasoning_tokens': 40}}",
+        "oxe-server: npu-prefill released reserved_dma_bytes=3573563392"
+      ]
+    },
+    "chatC": {
+      "cgroup_bytes": {
+        "swap.max": "0",
+        "swap.current": "0",
+        "swap.peak": "0",
+        "peak": "11067854848"
+      },
+      "events": [
+        "oxe-server: npu-prefill {\"fmt\":\"w8\",\"prepared\":58,\"calls\":0,\"verify_calls\":0,\"rows\":0,\"vtcm_ffn_submissions\":0,\"moe_w4a8_layers\":0,\"moe_enabled\":true,\"moe_calls\":0,\"moe_experts\":0,\"moe_zero_copy_experts\":0,\"moe_hot_slots_per_layer\":49,\"moe_hot_slabs\":19,\"reserved_dma_bytes\":3573563392,\"pd_used_slots\":32,\"first_error\":null}",
+        "oxe-server: npu-prefill {\"fmt\":\"w8\",\"prepared\":58,\"calls\":114,\"verify_calls\":0,\"rows\":19604,\"vtcm_ffn_submissions\":0,\"moe_w4a8_layers\":0,\"moe_enabled\":true,\"moe_calls\":104,\"moe_experts\":1250,\"moe_zero_copy_experts\":712,\"moe_hot_slots_per_layer\":49,\"moe_hot_slabs\":19,\"reserved_dma_bytes\":3573563392,\"pd_used_slots\":32,\"first_error\":null}",
+        "chat hello {'completion_tokens': 121, 'prompt_tokens': 441, 'total_tokens': 562, 'prompt_tokens_details': {'cached_tokens': 0}, 'completion_tokens_details': {'reasoning_tokens': 118}}",
+        "oxe-server: npu-prefill released reserved_dma_bytes=3573563392"
+      ]
+    }
+  },
+  "comparisons": [
+    {
+      "a": "main0.png",
+      "b": "new0.png",
+      "width": 512,
+      "height": 512,
+      "psnr_db": 28.08108696498385,
+      "max_abs_diff": 214
+    },
+    {
+      "a": "main0.png",
+      "b": "strict0.png",
+      "width": 512,
+      "height": 512,
+      "psnr_db": 21.141301490491287,
+      "max_abs_diff": 232
+    },
+    {
+      "a": "new0.png",
+      "b": "strict0.png",
+      "width": 512,
+      "height": 512,
+      "psnr_db": 22.091665654684903,
+      "max_abs_diff": 233
+    },
+    {
+      "a": "mid0.png",
+      "b": "strict0.png",
+      "width": 512,
+      "height": 512,
+      "psnr_db": 21.847858406066507,
+      "max_abs_diff": 232
+    },
+    {
+      "a": "mid0.png",
+      "b": "main0.png",
+      "width": 512,
+      "height": 512,
+      "psnr_db": 29.690743864315017,
+      "max_abs_diff": 207
+    }
+  ],
+  "binary_sha256": {
+    "base/oxe-server": "f024ab316a0b692ae57258a0ffc26b4765224814fd44a8706f7f28b184d36f33",
+    "base/oxi": "de5a8ae10098097805a164c84ab8798411b2a89d0af3cf0af32dd8c9233885b3",
+    "cand/oxe-server": "545705b27597fdc4c4ed457c4094160ad9b51fd9e70bf88dd5625c6666dcc323",
+    "cand/oxi": "1a2034ff0066d137f7405b8a8f3c548cd2f8106c72a4e0503ab358914528ee8b",
+    "midserver": "9ac98b7572129d6a1de3a552b9117a41c60753c839806ccc0d9b877bb53b0a96"
+  },
+  "build": "cargo build --release --locked -j8 -p server -p image-flow --features npu-device --bin oxe-server --bin oxi, release LTO=false, codegen-units=16, debug=0",
+  "method": "HTTP first request and immediate repeat per fresh server. main=768 MiB, new=3090, mid=2048. OXI_NPU_STATS=1. Separate oxi profiles use OXN_W8A8=3pass, CPU GGML conditioning, sdcpp noise and int8 VAE. Slots count mapped weights + I/O + batch, excluding three 4096-byte FastRPC mappings.",
+  "candidate": "b382c9238d6e224218eea074365de629eba59e64",
+  "run_order": [
+    "base",
+    "strict",
+    "main",
+    "new",
+    "mid",
+    "mainprof",
+    "midprof",
+    "newprof",
+    "chat",
+    "newB",
+    "mainB",
+    "mainC",
+    "newC",
+    "chatB",
+    "chatC"
+  ]
+}
