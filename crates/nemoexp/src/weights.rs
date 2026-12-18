@@ -470,21 +470,19 @@ impl Matrix {
         let width = input.rows.len();
         let mut flat = vec![0.; self.rows * width];
         // Visit all batch lanes while the same weight row is still hot.
-        flat.par_chunks_mut(width)
-            .with_min_len(16)
-            .zip(self.data.par_chunks_exact(self.cols * 2))
-            .for_each(|(dst, row)| {
-                for (y, v) in dst.iter_mut().zip(input.rows) {
-                    let mut a = [0.; 8];
-                    for (l, r) in row.as_chunks::<16>().0.iter().zip(v.as_chunks::<8>().0) {
-                        for j in 0..8 {
-                            let w = u16::from_le_bytes([l[j * 2], l[j * 2 + 1]]);
-                            a[j] += f32::from_bits(u32::from(w) << 16) * r[j];
-                        }
+        crate::spin::par_for(&mut flat, width, 16, |i, dst| {
+            let row = &self.data[i * self.cols * 2..][..self.cols * 2];
+            for (y, v) in dst.iter_mut().zip(input.rows) {
+                let mut a = [0.; 8];
+                for (l, r) in row.as_chunks::<16>().0.iter().zip(v.as_chunks::<8>().0) {
+                    for j in 0..8 {
+                        let w = u16::from_le_bytes([l[j * 2], l[j * 2 + 1]]);
+                        a[j] += f32::from_bits(u32::from(w) << 16) * r[j];
                     }
-                    *y = a.iter().sum();
                 }
-            });
+                *y = a.iter().sum();
+            }
+        });
         Buffers::default().finish(flat, width)
     }
     pub fn project(&self, input: &q8::Shared<'_>, rows: usize, buffers: &mut Buffers) -> Batch {
@@ -499,24 +497,22 @@ impl Matrix {
         let mut out = buffers.output(x.len(), rows);
         // GDP alpha and beta already run inside the Q/K/V projection
         // scope. Keep these small projections on their current worker.
-        out.par_chunks_mut(x.len())
-            .with_min_len(if rows <= 72 { rows.max(1) } else { 16 })
-            .enumerate()
-            .for_each_init(
-                || vec![0.; self.cols],
-                |w, (i, y)| {
-                    self.row(i, w);
-                    for (dst, v) in y.iter_mut().zip(x) {
-                        let mut a = [0.; 8];
-                        for (l, r) in w.as_chunks::<8>().0.iter().zip(v.as_chunks::<8>().0) {
-                            for j in 0..8 {
-                                a[j] += l[j] * r[j]
-                            }
+        let block = if rows <= 72 { rows.max(1) } else { 16 };
+        crate::spin::par_for(&mut out, x.len() * block, 1, |group, chunk| {
+            let mut w = vec![0.; self.cols];
+            for (offset, y) in chunk.chunks_mut(x.len()).enumerate() {
+                self.row(group * block + offset, &mut w);
+                for (dst, v) in y.iter_mut().zip(x) {
+                    let mut a = [0.; 8];
+                    for (l, r) in w.as_chunks::<8>().0.iter().zip(v.as_chunks::<8>().0) {
+                        for j in 0..8 {
+                            a[j] += l[j] * r[j]
                         }
-                        *dst = a.iter().sum();
                     }
-                },
-            );
+                    *dst = a.iter().sum();
+                }
+            }
+        });
         buffers.finish(out, x.len())
     }
 }
@@ -989,6 +985,8 @@ fn bf16_router_matches_expanded_fp32_bits() {
         })
         .collect();
     let got = m.router(&q8::Shared::new(&x));
+    let spin = crate::spin::test_pool(1000);
+    let parallel = spin.install(|| m.router(&q8::Shared::new(&x)));
     m.data = m
         .data
         .as_chunks::<2>()
@@ -1003,7 +1001,9 @@ fn bf16_router_matches_expanded_fp32_bits() {
             .map(f32::to_bits)
             .collect::<Vec<_>>()
     };
-    assert_eq!(bits(got), bits(m.apply(&x)));
+    let reference = bits(m.apply(&x));
+    assert_eq!(bits(got), reference);
+    assert_eq!(bits(parallel), reference);
 }
 
 #[test]

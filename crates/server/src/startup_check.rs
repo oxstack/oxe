@@ -183,6 +183,7 @@ const KNOWN: &[(&str, Kind)] = &[
                 .ok_or_else(|| "expected 0..1".into())
         }),
     ),
+    ("OXE_NEMO_SPIN_US", Kind::Uint(0, u64::MAX)),
     ("OXE_NEMO_THREADS", Kind::Uint(1, 64)),
     ("OXE_NEMO_IO_CPUS", Kind::Any),
     ("OXE_PF_TILES", Kind::Mask(PF_TILES_KNOWN)),

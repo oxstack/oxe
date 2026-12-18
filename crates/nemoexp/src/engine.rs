@@ -14,7 +14,7 @@ use weights::{CHUNK, KV_BYTES, RESERVE};
 /// nested parallel job cannot block a worker on its own cache.
 pub struct NemoShared {
     pub(crate) plan: Plan,
-    pool: Arc<rayon::ThreadPool>,
+    pool: crate::spin::Pool,
     shape: Shape,
     mtp_enabled: bool,
     ctx: usize,
@@ -98,7 +98,7 @@ struct Window {
     hidden: Batch,
     previous: Row,
 }
-fn pool(cpus: &[usize]) -> Result<Arc<rayon::ThreadPool>> {
+pub(crate) fn pool(cpus: &[usize]) -> Result<(rayon::ThreadPool, Vec<usize>)> {
     let n = match std::env::var("OXE_NEMO_THREADS") {
         Ok(v) => v
             .parse()
@@ -108,6 +108,12 @@ fn pool(cpus: &[usize]) -> Result<Arc<rayon::ThreadPool>> {
         Err(_) => std::thread::available_parallelism()
             .map_or(1, usize::from)
             .min(8),
+    };
+    let cpus = cpus.to_vec();
+    #[cfg(target_os = "linux")]
+    let cpus = match crate::affinity::Mask::io()? {
+        Some(io) if cpus.is_empty() => io.compute_cpus(n)?,
+        _ => cpus,
     };
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(if cpus.is_empty() { n } else { cpus.len() })
@@ -119,7 +125,7 @@ fn pool(cpus: &[usize]) -> Result<Arc<rayon::ThreadPool>> {
             result.map_err(|e| format!("Nano worker placement: {e}"))?;
         }
     }
-    Ok(Arc::new(pool))
+    Ok((pool, cpus))
 }
 /// One independent sequence, including tentative MTP and replay state.
 pub struct NemoSession {
@@ -188,8 +194,9 @@ impl NemoSession {
         probe: fn() -> Option<u64>,
         cpus: &[usize],
     ) -> Result<Self> {
-        let pool = pool(cpus)?;
+        let (pool, cpus) = pool(cpus)?;
         let loaded = pool.install(|| weights::load(path, ctx, available, grow))?;
+        let pool = crate::spin::Pool::new(pool, &cpus, crate::spin::budget()?)?;
         Self::new(loaded, NANO, ctx, max_depth, pool, grow, probe)
     }
     pub(crate) fn new(
@@ -197,7 +204,7 @@ impl NemoSession {
         s: Shape,
         ctx: usize,
         max_depth: usize,
-        pool: Arc<rayon::ThreadPool>,
+        pool: crate::spin::Pool,
         grow: bool,
         available: fn() -> Option<u64>,
     ) -> Result<Self> {
@@ -268,7 +275,7 @@ impl NemoSession {
                     .ok()
                     .filter(|v| (0.0..=1.0).contains(v))
                     .ok_or("expected OXE_NEMO_DRAFT_CONF=0..1")?,
-                Err(std::env::VarError::NotPresent) => 0.40,
+                Err(std::env::VarError::NotPresent) => 0.0,
                 Err(_) => return Err("invalid OXE_NEMO_DRAFT_CONF".into()),
             },
             draft_vocab: match std::env::var("OXE_NEMO_DRAFT_VOCAB").as_deref() {

@@ -144,20 +144,17 @@ impl<const B: usize> Inputs<'_, B> {
         let neon = crate::q8::use_dotprod();
         let mut flat = buffers.output(B, rows);
         let out = flat.as_chunks_mut::<B>().0;
-        out.par_chunks_mut(4)
-            .with_min_len(4)
-            .enumerate()
-            .for_each(|(i, dst)| {
-                #[cfg(target_arch = "aarch64")]
-                if neon && dst.len() == 4 {
-                    // SAFETY: dotprod detected and four complete rows available.
-                    unsafe { self.sdot(w, 4 * i, dst) };
-                    return;
-                }
-                for (j, row) in dst.iter_mut().enumerate() {
-                    *row = self.scalar(w, 4 * i + j)
-                }
-            });
+        crate::spin::par_for(out, 4, 4, |i, dst| {
+            #[cfg(target_arch = "aarch64")]
+            if neon && dst.len() == 4 {
+                // SAFETY: dotprod detected and four complete rows available.
+                unsafe { self.sdot(w, 4 * i, dst) };
+                return;
+            }
+            for (j, row) in dst.iter_mut().enumerate() {
+                *row = self.scalar(w, 4 * i + j)
+            }
+        });
         buffers.finish(flat, B)
     }
     #[cfg(target_arch = "aarch64")]
@@ -217,7 +214,7 @@ mod tests {
     #[test]
     fn scalar_parity() {
         const K: usize = 4;
-        let mut data = vec![0; 11 * K * BYTES];
+        let mut data = vec![0; 35 * K * BYTES];
         for (j, b) in data.as_chunks_mut::<BYTES>().0.iter_mut().enumerate() {
             b[..2].copy_from_slice(&bf16::from_f32((j as f32 - 22.) / 31.).to_le_bytes());
             for (i, v) in b[2..].iter_mut().enumerate() {
@@ -231,15 +228,19 @@ mod tests {
         let x: Batch = (0..9)
             .map(|r| (0..K * 32).map(|j| ((r * 37 + j) as f32).cos()).collect())
             .collect();
+        let rayon = crate::spin::test_pool(0);
+        let spin = crate::spin::test_pool(1000);
         for b in 1..=9 {
             let batch = x[..b].to_vec();
             let input = Shared::new(&batch);
-            let y = apply(&input, &data, 11);
+            let y = rayon.install(|| apply(&input, &data, 35));
+            let other = spin.install(|| apply(&input, &data, 35));
             let prefix = apply(&input, &data, 7);
             for (i, a) in input.rotated().chunks(K).enumerate() {
                 for (r, row) in original.chunks(K * BYTES).enumerate() {
                     let expected = Inputs([a]).scalar(row, 0)[0].to_bits();
                     assert_eq!(y[i][r].to_bits(), expected);
+                    assert_eq!(other[i][r].to_bits(), expected);
                     if r < 7 {
                         assert_eq!(prefix[i][r].to_bits(), expected);
                     }

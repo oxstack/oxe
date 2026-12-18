@@ -236,20 +236,17 @@ impl<const B: usize> QuantizedBatch<'_, B> {
         let neon = use_dotprod();
         let mut flat = buffers.output(B, rows);
         let out = flat.as_chunks_mut::<B>().0;
-        out.par_chunks_mut(4)
-            .with_min_len(4)
-            .enumerate()
-            .for_each(|(i, dst)| {
-                #[cfg(target_arch = "aarch64")]
-                if neon && dst.len() == 4 {
-                    // SAFETY: dotprod detected and four complete rows available.
-                    unsafe { self.sdot(w, 4 * i, dst) };
-                    return;
-                }
-                for (j, row) in dst.iter_mut().enumerate() {
-                    *row = self.scalar(w, 4 * i + j)
-                }
-            });
+        crate::spin::par_for(out, 4, 4, |i, dst| {
+            #[cfg(target_arch = "aarch64")]
+            if neon && dst.len() == 4 {
+                // SAFETY: dotprod detected and four complete rows available.
+                unsafe { self.sdot(w, 4 * i, dst) };
+                return;
+            }
+            for (j, row) in dst.iter_mut().enumerate() {
+                *row = self.scalar(w, 4 * i + j)
+            }
+        });
         buffers.finish(flat, B)
     }
     #[cfg(target_arch = "aarch64")]
@@ -364,8 +361,15 @@ fn accuracy_and_width() {
     }
     assert!(packed.codes.iter().flatten().any(|&v| v == 127));
     assert!(packed.codes.iter().flatten().any(|&v| v == -127));
+    let spin = crate::spin::test_pool(1000);
     for b in 1..=32 {
         let y = Shared::new(&x[..b].to_vec()).apply(&packed, 128);
+        let other = spin.install(|| Shared::new(&x[..b].to_vec()).apply(&packed, 128));
+        assert!(y
+            .iter()
+            .flatten()
+            .map(|v| v.to_bits())
+            .eq(other.iter().flatten().map(|v| v.to_bits())));
         assert_eq!(y.len(), b);
         assert!(y
             .iter()

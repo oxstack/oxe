@@ -11,6 +11,7 @@ mod pack_cache;
 mod q4;
 mod q8;
 mod rotation;
+mod spin;
 mod stats;
 mod weights;
 #[cfg(feature = "testkit")]

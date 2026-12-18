@@ -18,13 +18,17 @@ oxe-server to change it. Pass `--spec-type none` for plain decode. Set
 
 ## CPU backends
 
-Set `OXE_NEMO_THREADS=8` for eight persistent compute workers. The default
-uses the available CPU count, capped at 8. A separate three-worker pool
-handles cold expert conversion and fallback reads. On Linux, use
+Set `OXE_NEMO_THREADS=8` for eight compute threads including the caller.
+The default uses the available CPU count, capped at eight. On Linux,
+workers spin for up to 1000 µs between jobs before parking. Set
+`OXE_NEMO_SPIN_US=0` to use Rayon, the default on other platforms.
+A separate three-worker pool handles cold expert conversion and fallback reads.
+On Linux, use
 `--oxe-cpus 0-7` and `OXE_NEMO_IO_CPUS=8-11` on a 12-core X Elite to
 isolate compute from cold readers and the warmup producer. An explicit compute mask
-pins one worker per available selected CPU. The caller
-still submits io_uring requests before the mixer.
+pins one worker per available selected CPU. Without an explicit compute list,
+workers use available CPUs outside the I/O mask. The caller submits io_uring
+requests before the mixer.
 
 - `OXE_NEMO_DENSE_QUANT=bf16` is the default. It retains checkpoint precision
   and uses FP32 activations for routed w1.

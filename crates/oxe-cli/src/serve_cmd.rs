@@ -2289,6 +2289,7 @@ impl Host {
             "OXE_FAIR_QUANTUM_MS",
             "OXE_NEMO_DENSE_QUANT",
             "OXE_NEMO_IO_CPUS",
+            "OXE_NEMO_SPIN_US",
             "OXE_NEMO_DRAFT_CONF",
             "OXE_NEMO_MTP_SLOTS",
             "OXE_NEMO_PACK_CACHE",
