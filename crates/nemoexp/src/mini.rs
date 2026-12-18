@@ -3,6 +3,7 @@
 //! substituting small tensor dimensions only in the internal test plan.
 use super::*;
 use crate::descriptor::{Descriptor, Ffn, Mixer};
+use crate::weights::DenseQuantMode::{self, *};
 use serde_json::json;
 use std::{collections::BTreeMap, fs};
 
@@ -416,13 +417,18 @@ fn write_gg(path: &Path, map: Map) {
 pub fn mini_engine() -> Engine {
     let dir = tempfile::tempdir().unwrap();
     write_st(dir.path(), fixtures().0);
-    model(dir.path(), 80, false)
+    model(dir.path(), 80, Bf16)
 }
 
-fn model(path: &Path, slots: usize, compact: bool) -> Engine {
+fn model(path: &Path, slots: usize, compact: DenseQuantMode) -> Engine {
     model_with_depth(path, slots, compact, INITIAL_DEPTH)
 }
-fn model_with_depth(path: &Path, slots: usize, compact: bool, max_depth: usize) -> Engine {
+fn model_with_depth(
+    path: &Path,
+    slots: usize,
+    compact: DenseQuantMode,
+    max_depth: usize,
+) -> Engine {
     let (f, d) = weights::Files::open(path).unwrap();
     Engine::new(
         (f.plan(&d, S, true, compact).unwrap(), slots),
@@ -451,9 +457,9 @@ fn formats_streaming_and_rollback() {
             let (a, b) = fixtures();
             write_st(dir.path(), a);
             write_gg(&gg, b);
-            let mut plain = model(&gg, 464, false);
-            let mut streamed = model(&gg, 116, false);
-            let mut st = model(dir.path(), 116, false);
+            let mut plain = model(&gg, 464, Bf16);
+            let mut streamed = model(&gg, 116, Bf16);
+            let mut st = model(dir.path(), 116, Bf16);
             let all: Vec<u8> = plain
                 .graph
                 .shared
@@ -551,10 +557,10 @@ fn formats_streaming_and_rollback() {
 }
 
 #[test]
-fn streaming_mtp_both_backends() {
+fn streaming_mtp_all_backends() {
     let dir = tempfile::tempdir().unwrap();
     write_st(dir.path(), fixtures().0);
-    for compact in [false, true] {
+    for compact in [Bf16, Q8, Q4Had, Q4HadAgg] {
         let mut plain = model(dir.path(), 464, compact);
         let mut profile = b"NEMOLF01".to_vec();
         for (b, (_, w)) in plain.graph.shared.plan.blocks.iter().enumerate() {
@@ -585,6 +591,16 @@ fn streaming_mtp_both_backends() {
         assert_eq!(plain.graph.stats.misses, 0);
         assert!(spec.graph.stats.misses > 0);
         assert_eq!(spec.graph.stats.accepted, 3);
+        let stats = &spec.graph.stats;
+        assert!(
+            stats.shared_ffn_ns > 0
+                && stats.router_ns > 0
+                && stats.latent_proj_ns > 0
+                && stats.dense_ffn_ns > 0
+        );
+        assert!(spec
+            .stats()
+            .starts_with(&format!("dense={} ", compact.name())));
         spec.rewind(1).unwrap();
         assert_eq!(
             bits(&spec.prefill(&[0, 0, 0, 2]).unwrap()),
@@ -597,10 +613,10 @@ fn streaming_mtp_both_backends() {
 fn profile_roundtrip() {
     let dir = tempfile::tempdir().unwrap();
     write_st(dir.path(), fixtures().0);
-    let mut source = model(dir.path(), 464, false);
+    let mut source = model(dir.path(), 464, Bf16);
     let reference = source.prefill(&[1, 2, 3, 4]).unwrap();
     let profile = source.profile();
-    let mut restored = model(dir.path(), 464, false);
+    let mut restored = model(dir.path(), 464, Bf16);
     assert!(restored.preload(&profile[..profile.len() - 1]).is_err());
     assert!(restored.preload(&profile).unwrap() > 0);
     assert_eq!(
@@ -618,10 +634,10 @@ fn profile_roundtrip() {
 fn shared_sessions_isolate_sequences() {
     let dir = tempfile::tempdir().unwrap();
     write_st(dir.path(), fixtures().0);
-    let mut a = model(dir.path(), 464, false);
+    let mut a = model(dir.path(), 464, Bf16);
     let mut b = a.shared().new_session().unwrap();
     assert!(Arc::ptr_eq(&a.graph.shared, &b.graph.shared));
-    let mut reference = model(dir.path(), 464, false);
+    let mut reference = model(dir.path(), 464, Bf16);
     let (x, y) = std::thread::scope(|scope| {
         let first = scope.spawn(|| a.prefill(&[1, 2, 3]).unwrap());
         let second = b.prefill(&[4, 5]).unwrap();
@@ -656,7 +672,7 @@ fn kv_reservations_and_growth() {
     write_st(dir.path(), fixtures().0);
     let (f, d) = weights::Files::open(dir.path()).unwrap();
     let mut session = Engine::new(
-        (f.plan(&d, S, true, false).unwrap(), 116),
+        (f.plan(&d, S, true, Bf16).unwrap(), 116),
         S,
         CHUNK + 1,
         INITIAL_DEPTH,
@@ -700,7 +716,7 @@ fn disk_embeddings_and_draft_prefix() {
     write_st(dir.path(), a);
     write_gg(&gg, b);
     for path in [dir.path(), gg.as_path()] {
-        let mut e = model(path, 80, false);
+        let mut e = model(path, 80, Bf16);
         let root = &e.graph.shared.plan.root;
         for id in 0..S.vocab {
             let row = root.m["token_embd"].embed(id as u32).unwrap();
@@ -733,7 +749,7 @@ fn disk_embeddings_and_draft_prefix() {
 fn draft_never_mutates_cache() {
     let dir = tempfile::tempdir().unwrap();
     write_st(dir.path(), fixtures().0);
-    let mut e = model(dir.path(), 80, true);
+    let mut e = model(dir.path(), 80, Q8);
     e.prefill(&[1, 2, 3]).unwrap();
     let shared = e.shared();
     let mut arena = shared.lock().unwrap();
@@ -775,8 +791,8 @@ fn draft_never_mutates_cache() {
 fn scratch_reset_and_rejection() {
     let dir = tempfile::tempdir().unwrap();
     write_st(dir.path(), fixtures().0);
-    let mut spec = model(dir.path(), 80, true);
-    let mut plain = model(dir.path(), 80, true);
+    let mut spec = model(dir.path(), 80, Q8);
+    let mut plain = model(dir.path(), 80, Q8);
     spec.draft_vocab = 1;
     for _ in 0..2 {
         spec.reset();
@@ -809,8 +825,8 @@ fn cold_winner_rejects_hot_proposal() {
     head[(S.vocab - 1) * S.d..].fill(1.);
     b.get_mut("output.weight").unwrap().2 = floats(&head);
     write_gg(&gg, b);
-    let mut e = model(&gg, 80, false);
-    let mut plain = model(&gg, 80, false);
+    let mut e = model(&gg, 80, Bf16);
+    let mut plain = model(&gg, 80, Bf16);
     e.draft_vocab = 1;
     e.graph.stats.detail = true;
     e.prefill(&[3, 4, 5]).unwrap();
@@ -833,7 +849,7 @@ fn sidecar_matches_safetensors_and_recovers_corruption() {
     let dir = tempfile::tempdir().unwrap();
     write_st(dir.path(), fixtures().0);
     let (files, desc) = weights::Files::open(dir.path()).unwrap();
-    let mut plan = files.plan(&desc, S, true, false).unwrap();
+    let mut plan = files.plan(&desc, S, true, Bf16).unwrap();
     let path = dir.path().join("experts.pack");
     let (b, (_, w)) = plan
         .blocks
@@ -947,7 +963,7 @@ fn production_sidecar_geometry_and_slot_reuse() {
     let dir = tempfile::tempdir().unwrap();
     write_st(dir.path(), fixtures().0);
     let (files, desc) = weights::Files::open(dir.path()).unwrap();
-    let mut plan = files.plan(&desc, S, true, false).unwrap();
+    let mut plan = files.plan(&desc, S, true, Bf16).unwrap();
     for (_, w) in &mut plan.blocks {
         if let Some(expert) = w.experts.first().cloned() {
             w.experts.resize(NANO.experts, expert)
@@ -1005,7 +1021,7 @@ fn production_sidecar_geometry_and_slot_reuse() {
 
 #[cfg(test)]
 fn partitioned_model(path: &Path, slots: usize, policy: crate::cache::MtpSlots) -> Engine {
-    let e = model(path, slots, true);
+    let e = model(path, slots, Q8);
     e.shared().lock().unwrap().cache = Cache::init(S, slots, None, policy).unwrap();
     e
 }
@@ -1175,7 +1191,7 @@ fn mtp_slots_zero_preserves_resident_only_fallback() {
 fn zero_depth_keeps_all_slots_for_trunk_on_replay() {
     let dir = tempfile::tempdir().unwrap();
     write_st(dir.path(), fixtures().0);
-    let mut e = model_with_depth(dir.path(), 80, false, 0);
+    let mut e = model_with_depth(dir.path(), 80, Bf16, 0);
     assert_eq!(e.shared().lock().unwrap().cache.limits(), [80, 0]);
     let mtp = (40 * S.experts) as u32;
     let mut profile = b"NEMOLF01".to_vec();
@@ -1208,7 +1224,7 @@ const IDS: usize = 8 + 41 * S.experts * 4;
 fn lfu_evicted_keys_and_legacy_ids() {
     let dir = tempfile::tempdir().unwrap();
     write_st(dir.path(), fixtures().0);
-    let mut source = model(dir.path(), 80, true);
+    let mut source = model(dir.path(), 80, Q8);
     source.prefill(&[1, 2, 3, 4]).unwrap();
     source.burst(0, &[], 3).unwrap();
     let profile = source.profile();
@@ -1221,16 +1237,16 @@ fn lfu_evicted_keys_and_legacy_ids() {
         .iter()
         .enumerate()
         .any(|(k, c)| u32::from_le_bytes(*c) > 0 && !ids.contains(&(k as u32).to_le_bytes())));
-    let mut restored = model(dir.path(), 80, true);
+    let mut restored = model(dir.path(), 80, Q8);
     restored.preload(&profile).unwrap();
     assert_eq!(&restored.profile()[8..IDS], counts);
-    let mut plain = model_with_depth(dir.path(), 80, true, 0);
+    let mut plain = model_with_depth(dir.path(), 80, Q8, 0);
     plain.preload(&profile).unwrap();
     let cut = 8 + 40 * S.experts * 4;
     assert_eq!(plain.profile()[8..cut], profile[8..cut]);
     assert!(profile[cut..IDS].iter().any(|&v| v != 0));
     assert!(plain.profile()[cut..IDS].iter().all(|&v| v == 0));
-    let mut raw = model(dir.path(), 80, true);
+    let mut raw = model(dir.path(), 80, Q8);
     assert_eq!(raw.preload(&source.hint()).unwrap(), ids.len());
 }
 
@@ -1238,7 +1254,7 @@ fn lfu_evicted_keys_and_legacy_ids() {
 fn mixed_resident_cold_routes_match_wait_first_bits() {
     let dir = tempfile::tempdir().unwrap();
     write_st(dir.path(), fixtures().0);
-    let model = model(dir.path(), 80, true);
+    let model = model(dir.path(), 80, Q8);
     let shared = model.shared();
     let (b, (_, w)) = shared
         .plan
@@ -1281,7 +1297,7 @@ fn mixed_resident_cold_routes_match_wait_first_bits() {
 fn zero_depth_skips_mtp_and_recycles_logits() {
     let dir = tempfile::tempdir().unwrap();
     write_st(dir.path(), fixtures().0);
-    for compact in [false, true] {
+    for compact in [Bf16, Q8, Q4Had, Q4HadAgg] {
         let mut plain = model_with_depth(dir.path(), 80, compact, 0);
         let mut spec = model(dir.path(), 80, compact);
         plain.graph.stats.detail = false;

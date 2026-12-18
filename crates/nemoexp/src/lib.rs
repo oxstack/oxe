@@ -1,3 +1,5 @@
+#[cfg(target_os = "linux")]
+mod affinity;
 mod cache;
 pub mod descriptor;
 mod engine;
@@ -6,7 +8,9 @@ pub mod gdp_ref;
 mod graph;
 pub mod mxfp4;
 mod pack_cache;
+mod q4;
 mod q8;
+mod rotation;
 mod stats;
 mod weights;
 #[cfg(feature = "testkit")]

@@ -397,10 +397,19 @@ impl NemoSession {
         // demand I/O. Dropping the receiver cancels outstanding warmup.
         let (tx, rx) = std::sync::mpsc::sync_channel(8);
         self.stop_warmup();
+        #[cfg(target_os = "linux")]
+        let io_mask = crate::affinity::Mask::io()?;
         let worker = std::thread::Builder::new()
             .name("nano-warm".into())
             .spawn(move || {
                 use rayon::prelude::*;
+                #[cfg(target_os = "linux")]
+                if let Some(mask) = io_mask {
+                    if let Err(e) = mask.pin() {
+                        eprintln!("Nano warmup skipped: {e}");
+                        return;
+                    }
+                }
                 // One wave in flight. Keep blocking sends off the demand pool
                 // and publish in hint order, even when reads finish out of order.
                 let Some(sidecar) = sidecar else {
@@ -506,11 +515,7 @@ impl NemoSession {
     pub fn stats(&self) -> String {
         format!(
             "dense={} {}",
-            if self.graph.shared.plan.compact {
-                "q8_0"
-            } else {
-                "bf16"
-            },
+            self.graph.shared.plan.dense.name(),
             self.graph.stats
         )
     }
