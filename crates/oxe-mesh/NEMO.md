@@ -8,8 +8,9 @@ on both peers for compact inference, including the expert-only worker.
 other processes and cgroup limits. Linux also clamps this budget to
 `MemAvailable` and the remaining space under each visible cgroup v2
 `memory.max` limit, including parent groups. Each node checks its budget before loading
-weights, including a 3 GiB reserve and a conservative KV allowance. A partition
-that cannot fit fails at startup. There is no streaming fallback.
+weights, including a 3 GiB reserve and a conservative KV allowance. The worker
+always keeps its entire partition resident. Layer splits and plans with split
+expert banks require full residency on both peers.
 
 * With `Mode::LayerSplit { split: 20 }`, A embeds and runs blocks 0 through 19.
   B runs blocks 20 through 39, readout, the vocabulary head and MTP. B also
@@ -22,12 +23,43 @@ that cannot fit fails at startup. There is no streaming fallback.
   and all dense weights. B owns experts 208–511. All 29 banks count toward
   admission, including the MTP bank. B needs 27.44 GiB for these experts
   alone, plus the reserve. A larger cut shifts memory pressure toward A.
-* With `whole:16`, B owns the first 16 trunk MoE banks (25.5 GiB) and A
-  owns the remaining 12 plus MTP. Choose 1–16 banks. Admission rejects
-  either partition if it cannot fit. To mix strategies, pass
+* Set `OXE_NEMO_FLEET_OWNERSHIP=whole:auto` on both peers with
+  `Mode::FromEnv`, or use `Mode::AutoWhole`. B loads as many complete
+  trunk MoE banks as fit after the reserve, up to 16. Admission fails if
+  even one bank cannot fit. After the authenticated layout check, B sends
+  its admitted count to A. Both use the first N trunk MoE blocks in model
+  order. Reopen A to change the count after a disconnect.
+* Use `whole:N` to fix the count at 1–16. B rejects a count that exceeds
+  its budget. With `whole:16`, B owns 16 banks (25.5 GiB) and A owns the
+  remaining 12 plus MTP. To mix strategies, pass
   `Mode::Planned(Arc::new(plan))` with a `FleetPlan` indexed by model
   block (0–39 for the trunk, 40 for MTP). Set each MoE entry to
   `Local`, `RemoteWholeLayer` or `SplitAt(k)`. Non-MoE entries are unused.
+
+## Coordinator cache for whole banks
+
+A reserves dense weights, embeddings, the full context KV allowance and
+3 GiB of headroom. Each local expert slot uses 3,342,336 bytes.
+A must fit at least 80 slots for eight positions with ten routes each.
+If all local experts fit, A loads them before inference. In auto mode this
+happens during the first `connect`, so allow time for loading in transport
+deadlines. Otherwise keep A’s checkpoint available for streaming.
+
+For example, 20 GiB available on B leaves 17 GiB after the reserve, enough
+for 10 banks at 1.59375 GiB each. A then owns 18 trunk banks and MTP,
+or 9,728 experts in all. Supply the budget **before** the reserve to
+`Node::open`. A 16 GiB input budget on B leaves room for eight banks.
+
+A submits local misses before the mixer and finishes them afterward using
+the single-node LFU cache and Linux io_uring path with reader fallback.
+For a remote bank A sends the request before the mixer and performs no
+local expert reads or LFU updates. B returns one 3 KiB FP32 weighted sum
+per position. MTP proposals include cold local routes.
+
+To reuse a Nano server `hotset.bin` for the same checkpoint, pass its bytes
+to `fleet.preload(&bytes)` before prefill. Remote entries are skipped before applying
+the slot limit. Save `fleet.profile()` before closing for the next session.
+Resident sessions skip profile loading.
 
 ## Expert wire sizes
 
