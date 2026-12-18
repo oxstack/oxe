@@ -925,20 +925,17 @@ pub fn apply(tmpl: &ChatTemplate, inp: &ChatInputs) -> Result<Applied, minijinja
 }
 
 fn thinking_marks(tmpl: &ChatTemplate) -> (Option<String>, Vec<String>) {
-    if tmpl.format == Format::Qwen3Coder && tmpl.supports_thinking {
-        (
-            Some("<think>".to_string()),
-            vec![
-                "\n</think>".to_string(),
-                "</think>".to_string(),
-                "<tool_call>".to_string(),
-            ],
-        )
-    } else if tmpl.supports_thinking {
-        (Some("<think>".to_string()), vec!["</think>".to_string()])
-    } else {
-        (None, vec![])
+    if !tmpl.supports_thinking {
+        return (None, vec![]);
     }
+    (
+        Some(tmpl.format.thinking_markers()[0].into()),
+        tmpl.format
+            .reasoning_ends()
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+    )
 }
 
 /// Turn delimiters of ChatML templates (Qwen3.x, Ornith).
