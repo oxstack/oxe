@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const HELP: &str =
-    "usage: oxe pull <auto|qwen4|minicpm5|nanbeige|hf:owner/repo[:quant_or_file_or_mlx]> [--dry-run]
+    "usage: oxe pull <auto|qwen4|minicpm5|nanbeige|flux|hf:owner/repo[:quant_or_file_or_mlx]> [--dry-run]
        oxe pull --list
 Preview presets include qwen4-gsq-q3-k, qwen4-gsq-q3-k-xxs and qwen4-gsq-q4-k-s.
 Options: --dir DIR (model root), --config PATH (models.toml), --base-url URL (Hub mirror)
@@ -20,6 +20,16 @@ const PRESETS: [(&str, u64, u32, &str); 3] = [
     ),
     ("minicpm5", 15, 10, "companion DSpark"),
     ("nanbeige", 8, 4, "companion DFlash2 Q4_K_M"),
+];
+
+// SHA-256 and size from the LFS metadata at each pinned Hub revision.
+const KLEIN: &[(&str, &str, u64)] = &[
+    ("unsloth/FLUX.2-klein-4B-GGUF/resolve/a09d5bb51ac4000ccd9643d10e9db3ed14200508/flux-2-klein-4b-Q8_0.gguf",
+     "24a812e8f9b640e21c784164ea48571d8017ca22873696f4badeeabb006d509c", 4300644928),
+    ("unsloth/Qwen3-4B-GGUF/resolve/22c9fc8a8c7700b76a1789366280a6a5a1ad1120/Qwen3-4B-Q8_0.gguf",
+     "eed555233267a33c7e8ee31682762cc7751b3f6d224039086e0e846f05fffa5d", 4280405792),
+    ("unsloth/FLUX.2-VAE/resolve/bda21a63a9d498e7e718221c75f0a7fed443369f/split_files/vae/flux2-vae.safetensors",
+     "d64f3a68e1cc4f9f4e29b6e0da38a0204fe9a49f2d4053f0ec1fa1ca02f9c4b5", 336213556),
 ];
 
 // Opt-in only. Never add these to the RAM-based automatic selection.
@@ -107,6 +117,16 @@ pub fn curated(id: &str) -> bool {
 }
 
 fn preset(base: &str, id: &str) -> Vec<Weight> {
+    if id == "flux2-klein" {
+        return KLEIN
+            .iter()
+            .map(|&(path, sha, size)| Weight {
+                url: format!("{base}/{path}"),
+                sha: Some(sha.into()),
+                size: Some(size),
+            })
+            .collect();
+    }
     if let Some((_, q, sha, size)) = GSQ.iter().find(|p| p.0 == id) {
         let root = format!("{base}/{GSQ_REPO}/resolve/{GSQ_REV}");
         return vec![
@@ -136,7 +156,9 @@ fn preset(base: &str, id: &str) -> Vec<Weight> {
 }
 
 fn describe(id: &str, files: &[Weight]) {
-    if let Some((_, ram, disk, draft)) = PRESETS.iter().find(|p| p.0 == id) {
+    if id == "flux2-klein" {
+        println!("flux (flux-klein, flux2-klein)  FLUX.2 Klein 4B Q8_0 · image · ~13 GiB RAM · 8.92 GB disk");
+    } else if let Some((_, ram, disk, draft)) = PRESETS.iter().find(|p| p.0 == id) {
         println!("{id}  RAM >= {ram} GiB  allow ~{disk} GiB disk  {draft}");
     } else {
         println!("{id}")
@@ -190,6 +212,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         }
     }
     if list || dry && spec.is_none() {
+        describe("flux2-klein", &preset(base, "flux2-klein"));
         for &(id, ..) in GSQ {
             describe(id, &preset(base, id));
         }
@@ -198,7 +221,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
         }
         return Ok(());
     }
-    let spec = alias(spec.ok_or(HELP)?)?;
+    let spec = match spec.ok_or(HELP)? {
+        "flux" | "flux-klein" => "flux2-klein",
+        other => alias(other)?,
+    };
     pull(spec, base, dir, &config, dry, None)
 }
 
@@ -224,7 +250,7 @@ fn pull(
     let spec = gsq_id(spec).unwrap_or(spec);
     let (id, mut files) = if let Some(repo) = spec.strip_prefix("hf:") {
         hf::resolve(&agent, base, repo)?
-    } else if curated(spec) {
+    } else if spec == "flux2-klein" || curated(spec) {
         (spec.to_owned(), preset(base, spec))
     } else {
         return Err(format!("unknown model {spec}\n{HELP}"));
@@ -244,13 +270,29 @@ fn pull(
     let (target, draft) = if gsq_id(spec).is_some() {
         let shared = dir.parent().unwrap().join("qwen4-gsq-ple");
         std::fs::create_dir_all(&shared).map_err(|e| e.to_string())?;
-        let target = files[0].fetch(&agent, &dir).map_err(|e| e.to_string())?;
-        let table = files[1].fetch(&agent, &shared).map_err(|e| e.to_string())?;
+        let target = files[0]
+            .fetch(&agent, &dir, 1, 2)
+            .map_err(|e| e.to_string())?;
+        let table = files[1]
+            .fetch(&agent, &shared, 2, 2)
+            .map_err(|e| e.to_string())?;
         link_ple(&table, &target)?;
         (target, None)
     } else {
         crate::download::fetch_set(&agent, &dir, &files, paired).map_err(|e| e.to_string())?
     };
+    if spec == "flux2-klein" {
+        eprintln!("Registering {id}");
+        return models_cmd::register_klein(
+            config,
+            serde_json::json!({
+                "architecture": "flux2-klein",
+                "transformer": target,
+                "text_encoder": dir.join(files[1].name()),
+                "vae": dir.join(files[2].name()),
+            }),
+        );
+    }
     let (id, target) = if checkpoint {
         (spec, dir)
     } else {
@@ -267,6 +309,7 @@ fn pull(
         "nanbeige" => Some(4096),
         _ => None,
     };
+    eprintln!("Registering {id}");
     models_cmd::register(config, id, &target, ctx, Some("auto"), draft, None)?;
     eprintln!(
         "Registered {id} in {}. Chat with: oxe run {id}",

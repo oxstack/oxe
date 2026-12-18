@@ -86,6 +86,16 @@ fn title(s: impl Into<SharedString>) -> Div {
         .font_weight(FontWeight::SEMIBOLD)
         .child(s.into())
 }
+fn muted_key(p: Palette, name: impl Into<SharedString>) -> Div {
+    label(name, p.muted)
+        .text_size(px(14.))
+        .bg(rgb(p.raised))
+        .border_1()
+        .border_color(rgb(p.line))
+        .px_3()
+        .py_2()
+        .rounded_md()
+}
 fn key(
     p: Palette,
     text: impl Into<SharedString>,
@@ -420,9 +430,21 @@ impl OxeArcadeView {
                     ("Fleet", Page::Fleet),
                 ]
                 .map(|(s, page)| {
-                    key(p, s, page == self.page, cx, move |v, _, cx| {
+                    let text = match &self.transfer {
+                        Some(t) if page == Page::Models && t.active() => t.progress().map_or_else(
+                            || "Models · …".into(),
+                            |n| format!("Models · {:.0}%", 100. * n),
+                        ),
+                        Some(t) if page == Page::Models && t.phase == Phase::Ready => {
+                            "Models · ✓".into()
+                        }
+                        Some(_) if page == Page::Models => "Models · ●".into(),
+                        _ => s.to_owned(),
+                    };
+                    key(p, text, page == self.page, cx, move |v, _, cx| {
                         v.open(page, cx)
                     })
+                    .id(s)
                 }),
             )
             .child(div().flex_1())
@@ -674,13 +696,147 @@ impl OxeArcadeView {
                 })),
         )
     }
+    fn transfer_panel(&self, t: &ActivePull, compact: bool, cx: &Cx) -> Div {
+        let p = self.p;
+        let mut content = if compact {
+            col().gap_2()
+        } else {
+            panel(p).border_color(rgb(if t.phase == Phase::Failed {
+                p.line
+            } else {
+                p.accent
+            }))
+        };
+        let mut header = row();
+        if !compact {
+            let heading = if t.phase == Phase::Ready {
+                format!("{} is ready", t.title)
+            } else {
+                t.title.clone()
+            };
+            header = header.child(title(heading).text_size(px(17.)).min_w_0().truncate());
+        }
+        if t.phase != Phase::Ready {
+            header = header.child(
+                label(t.label(), p.accent)
+                    .rounded_md()
+                    .bg(rgb(p.raised))
+                    .px_2()
+                    .py_1(),
+            );
+        }
+        header = header.child(div().flex_1());
+        if t.cancellable() && !t.cancelling() {
+            header = header.child(
+                key(p, "Cancel", false, cx, |v, _, _| {
+                    if let Some(t) = &v.transfer
+                        && t.cancellable()
+                    {
+                        t.cancel.store(true, std::sync::atomic::Ordering::Release);
+                    }
+                })
+                .id(if compact {
+                    "cancel-inline"
+                } else {
+                    "cancel-transfer"
+                }),
+            );
+        }
+        if t.phase == Phase::Ready
+            && let Some((id, mode)) = self.models().find(|(id, _)| *id == t.route)
+        {
+            let id = id.to_owned();
+            header = header.child(key(p, "Open in Playground", true, cx, move |v, _, cx| {
+                v.model = id.clone();
+                v.select_mode(mode);
+                v.open(Page::Playground, cx);
+            }));
+        }
+        if t.phase == Phase::NeedsReload
+            && control::address(&self.settings.endpoint).is_some()
+            && self.busy.is_none()
+        {
+            header = header.child(key(p, "Retry reload", true, cx, |v, _, cx| {
+                if v.busy.is_none() {
+                    if let Some(p) = &mut v.transfer {
+                        p.phase = Phase::Reloading;
+                    }
+                    v.reload_catalog(cx);
+                    v.check_reload_started();
+                }
+            }));
+        }
+        if !t.active() {
+            header = header.child(key(p, "Dismiss", false, cx, |v, _, _| v.transfer = None));
+        }
+        content = content.child(header);
+        if !t.active() {
+            if !t.message.is_empty() {
+                content = content.child(
+                    div()
+                        .id("pull-result")
+                        .max_h(px(120.))
+                        .overflow_y_scroll()
+                        .child(label(t.message.clone(), p.secondary)),
+                );
+            }
+            return content;
+        }
+        if !t.filename.is_empty() {
+            content = content.child(label(t.file_label(), p.secondary).truncate());
+        }
+        if let Some(n) = t.progress() {
+            content = content.child(meter(n, p.accent));
+        } else {
+            content = content.child(
+                div()
+                    .rounded_md()
+                    .h(px(5.))
+                    .bg(rgb(p.accent))
+                    .with_animation(
+                        if compact {
+                            "pulse-inline"
+                        } else {
+                            "pulse-transfer"
+                        },
+                        Animation::new(std::time::Duration::from_millis(1400))
+                            .repeat()
+                            .with_easing(pulsating_between(0.18, 0.8)),
+                        |bar, alpha| bar.opacity(alpha),
+                    ),
+            );
+        }
+        if compact && t.progress().is_none() {
+            return content;
+        }
+        let mut stats = row();
+        if let Some(n) = t.progress() {
+            stats = stats.child(label(format!("{:.0}%", 100. * n), p.accent));
+        }
+        if !compact {
+            stats = stats.child(label(t.stats(), p.secondary));
+        }
+        content.child(stats)
+    }
+
+    fn pull_button(&self, name: String, id: &'static str, cx: &Cx) -> Div {
+        if self.busy.is_some() {
+            return muted_key(self.p, name);
+        }
+        div().child(key(self.p, name, false, cx, move |v, _, cx| {
+            v.pull(id.into(), false, cx)
+        }))
+    }
+
     fn cartridge(&self, i: usize, cx: &Cx) -> Div {
         let p = self.p;
         let (name, id, color, ram) = PRESETS[i];
         let found = self
             .models()
             .find(|(s, mode)| {
-                if ram == 0 {
+                if id == "flux2-klein" {
+                    *mode == Mode::Create && matches!(*s, "flux2-klein" | "flux" | "flux-klein")
+                } else if ram == 0 {
                     *mode == Mode::Create && s.to_lowercase().contains(id)
                 } else {
                     *mode == Mode::Chat && s.eq_ignore_ascii_case(id)
@@ -712,10 +868,15 @@ impl OxeArcadeView {
             Some(_) => ("Check available RAM", AMBER),
             None => ("Fit unknown", NIGHT.muted),
         };
+        let active = self
+            .transfer
+            .as_ref()
+            .filter(|t| t.active() && t.spec == id);
         let mut cart = panel(p)
+            .min_w_0()
             .flex_1()
             .border_t_4()
-            .border_color(rgb(color))
+            .border_color(rgb(if active.is_some() { p.accent } else { color }))
             .child(
                 row()
                     .justify_between()
@@ -740,6 +901,7 @@ impl OxeArcadeView {
                 .child(meter(available.unwrap_or_default() / ram as f32, color))
                 .child(label(
                     match id {
+                        "flux2-klein" => "8.92 GB disk · ~13 GiB RAM".to_owned(),
                         "qwen4" => "34.18 GB · 32 GiB+ recommended".to_owned(),
                         "qwen4-gsq-q3-k-xxs" => "16 GiB streamed · Preview".to_owned(),
                         _ => format!("{ram} GiB recommended minimum"),
@@ -750,39 +912,44 @@ impl OxeArcadeView {
         if id == "qwen4-gsq-q3-k-xxs" {
             cart = cart.child(label("14.46 GB + 40.96 GB shared PLE", p.secondary));
         }
+        if let Some(t) = active {
+            return cart.child(self.transfer_panel(t, true, cx));
+        }
         if let Some((model, mode)) = found {
             cart.child(key(p, format!("Open {name}"), true, cx, move |v, _, cx| {
                 v.model = model.clone();
                 v.select_mode(mode);
                 v.open(Page::Playground, cx)
             }))
+        } else if self
+            .transfer
+            .as_ref()
+            .is_some_and(|t| t.spec == id && t.phase == Phase::NeedsReload)
+        {
+            cart.child(label("Installed locally · Reload catalog", p.secondary))
         } else if ram > 0 {
-            cart.child(key(
-                p,
-                format!("Pull {name}"),
-                false,
-                cx,
-                move |v, _, cx| v.pull(id.into(), false, cx),
-            ))
+            cart.child(self.pull_button(format!("Pull {name}"), id, cx))
         } else {
             cart.child(label("Register with oxe models add", p.muted))
         }
     }
     fn image_card(&self, cx: &Cx) -> Div {
         let p = self.p;
+        let busy = self.transfer.as_ref().is_some_and(ActivePull::active);
+        let inspect = if busy || self.image_pending {
+            muted_key(p, "Inspect Image")
+        } else {
+            div().child(key(p, "Inspect Image", false, cx, |v, _, cx| {
+                v.image_setup(false, cx)
+            }))
+        };
         let mut card = panel(p)
             .child(title("Add / Inspect Image Model").text_size(px(17.)))
-            .child(row().child(field(p, &self.image_pointer)).child(key(
-                p,
-                "Inspect Image",
-                false,
-                cx,
-                |v, _, cx| v.image_setup(false, cx),
-            )));
+            .child(row().child(field(p, &self.image_pointer)).child(inspect));
         if self.image_pending {
             return card.child(label("Working…", p.secondary));
         }
-        let Some((_, report)) = self
+        let Some((source, report)) = self
             .image_result
             .as_ref()
             .filter(|(source, _)| source == self.image_pointer.read(cx).value().trim())
@@ -813,12 +980,39 @@ impl OxeArcadeView {
                     format!("~{} GiB RAM", report["recommended_ram_gib"]),
                     p.text,
                 ));
-            if report["local"] == true && report["readiness"] == "RunnableNow" {
+            if !busy && report["local"] == true && report["readiness"] == "RunnableNow" {
                 info = info.child(key(p, "Register", true, cx, |v, _, cx| {
                     v.image_setup(true, cx)
                 }));
             }
             card = card.child(info);
+        }
+        if report["local"] != true
+            && (report["family"] == "Flux2Klein" || source.contains("unsloth/FLUX.2-klein-4B-GGUF"))
+        {
+            if self
+                .models()
+                .any(|(id, m)| m == Mode::Create && id == "flux2-klein")
+            {
+                return card.child(key(p, "Open in Image Studio", true, cx, |v, _, cx| {
+                    v.model = "flux2-klein".into();
+                    v.select_mode(Mode::Create);
+                    v.open(Page::Playground, cx);
+                }));
+            }
+            return card
+                .child(label(
+                    "Get the verified Q8_0 bundle with Qwen3 and VAE · 8.92 GB",
+                    p.secondary,
+                ))
+                .child(div().id("inspect-klein").child(self.pull_button(
+                    "Pull FLUX.2 Klein".into(),
+                    "flux2-klein",
+                    cx,
+                )));
+        }
+        if report["local"] == false && report["readiness"] == "NeedsSetup" {
+            card=card.child(label("Download this checkpoint and its companions locally, then inspect the local path to register.",p.secondary));
         }
         card.child(label(
             report["next_step"].as_str().unwrap_or_default().to_owned(),
@@ -836,6 +1030,11 @@ impl OxeArcadeView {
             grid = grid.child(cards);
         }
         col()
+            .children(
+                self.transfer
+                    .as_ref()
+                    .map(|t| self.transfer_panel(t, false, cx)),
+            )
             .child(self.image_card(cx))
             .child(
                 panel(p)
@@ -845,7 +1044,16 @@ impl OxeArcadeView {
                             .child(field(p, &self.hub))
                             .children([("Inspect", true), ("Pull ROM", false)].map(
                                 |(name, dry)| {
-                                    key(p, name, false, cx, move |v, _, cx| {
+                                    if self.busy.is_some() {
+                                        let active = self.transfer.as_ref().filter(|t| {
+                                            t.active() && t.spec.starts_with("hf:") && t.dry == dry
+                                        });
+                                        return muted_key(
+                                            p,
+                                            active.map_or(name, ActivePull::label),
+                                        );
+                                    }
+                                    div().child(key(p, name, false, cx, move |v, _, cx| {
                                         if let Some(spec) = client::hf_spec(&v.hub.read(cx).value())
                                         {
                                             v.pull(spec, dry, cx)
@@ -854,12 +1062,16 @@ impl OxeArcadeView {
                                                 "Enter a Hugging Face repository or main file URL."
                                                     .into()
                                         }
-                                    })
+                                    }))
                                 },
                             )),
                     )
-                    .child(label("Local download · oxe pull", p.muted))
-                    .child(meter(self.progress, p.accent))
+                    .children(
+                        self.transfer
+                            .as_ref()
+                            .filter(|t| t.active() && t.spec.starts_with("hf:"))
+                            .map(|t| self.transfer_panel(t, true, cx)),
+                    )
                     .children(
                         self.snapshot
                             .iter()
@@ -1104,6 +1316,34 @@ impl OxeArcadeView {
                 )
                 .child(self.selector(cx)),
         );
+        if self.mode == Mode::Create && self.model.is_empty() {
+            let card = panel(p)
+                .border_color(rgb(p.accent))
+                .child(label("IMAGE STUDIO   /   GET STARTED", p.accent))
+                .child(title("Create with FLUX.2 Klein"))
+                .child(label(
+                    "Generate images locally · 4B Q8_0 · 8.92 GB disk · ~13 GiB RAM",
+                    p.secondary,
+                ));
+            if let Some(t) = &self.transfer
+                && t.spec == "flux2-klein"
+                && (t.active() || t.phase == Phase::NeedsReload)
+            {
+                return page.child(card.child(self.transfer_panel(t, false, cx)));
+            }
+            return page
+                .child(card.child(self.pull_button(
+                    "Download FLUX.2 Klein".into(),
+                    "flux2-klein",
+                    cx,
+                )))
+                .children(
+                    self.transfer
+                        .as_ref()
+                        .filter(|t| t.spec == "flux2-klein")
+                        .map(|t| self.transfer_panel(t, false, cx)),
+                );
+        }
         if self.model.is_empty() {
             page = page.child(label(
                 "No compatible model available. Configure one in oxe serve, then refresh.",
@@ -1690,6 +1930,18 @@ impl OxeArcadeView {
                 .child(
                     row()
                         .justify_end()
+                        .children(self.transfer.as_ref().filter(|t| drawer && t.active()).map(
+                            |t| {
+                                let status = t.progress().map_or_else(
+                                    || t.label().to_owned(),
+                                    |n| format!("{:.0}%", 100. * n),
+                                );
+                                key(p, format!("Models · {status}"), true, cx, |v, _, cx| {
+                                    v.open(Page::Models, cx)
+                                })
+                                .id("settings-transfer")
+                            },
+                        ))
                         .child(key(p, "Close  ×", false, cx, |v, w, cx| {
                             if v.overlay == Some(Overlay::Pair) {
                                 v.join_key.update(cx, |s, cx| s.set_value("", w, cx));

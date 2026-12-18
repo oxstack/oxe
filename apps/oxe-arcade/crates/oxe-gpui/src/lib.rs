@@ -6,12 +6,14 @@ mod client;
 mod control;
 mod fleet;
 mod instruments;
+mod pull;
 mod terminal;
 pub mod theme;
 mod updater;
 mod views;
 
 use autostart::Item;
+use pull::{ActivePull, Phase};
 
 use client::{Event, Snapshot};
 use gpui::{AppContext, Context, Entity, Image, ImageFormat, ScrollHandle, Window};
@@ -55,7 +57,7 @@ const PRESETS: [(&str, &str, u32, u64); 6] = [
     ),
     ("MiniCPM5 15B", "minicpm5", theme::CYAN, 15),
     ("Nanbeige 3B", "nanbeige", theme::GREEN, 8),
-    ("FLUX.2 Klein", "flux", theme::MAGENTA, 0),
+    ("FLUX.2 Klein", "flux2-klein", theme::MAGENTA, 13),
     ("Ideogram 4.6", "ideogram", theme::MAGENTA, 0),
 ];
 fn kind(row: &Json) -> Mode {
@@ -119,6 +121,9 @@ fn choices(rows: &[Json]) -> impl Iterator<Item = (&str, Mode)> {
 }
 
 fn layout(snapshot: Option<&Snapshot>, preset: &str) -> &'static str {
+    if preset == "flux2-klein" {
+        return "4B Q8_0 · Qwen3 encoder + VAE";
+    }
     let draft = snapshot
         .and_then(|s| {
             s.curated
@@ -250,7 +255,7 @@ pub struct OxeArcadeView {
     resolution: usize,
     quality: usize,
     seed: Option<u32>,
-    progress: f32,
+    transfer: Option<ActivePull>,
     scroll: ScrollHandle,
     chat_scroll: ScrollHandle,
 }
@@ -487,7 +492,7 @@ impl OxeArcadeView {
             resolution: 0,
             quality: 0,
             seed: None,
-            progress: 0.,
+            transfer: None,
             scroll: ScrollHandle::new(),
             chat_scroll: ScrollHandle::new(),
         };
@@ -524,6 +529,7 @@ impl OxeArcadeView {
             v.events = None;
             v.fleet = Fleet::default();
             v.engine = None;
+            v.transfer = None;
             async {}
         })
         .detach();
@@ -755,6 +761,11 @@ impl OxeArcadeView {
                             };
                             match result {
                                 Ok((models, integrations)) => {
+                                    if let Some(p) = &mut v.transfer
+                                        && !p.active()
+                                    {
+                                        p.catalog_loaded(&models);
+                                    }
                                     s.models = models;
                                     s.integrations = integrations;
                                     let previous = v.model.clone();
@@ -891,17 +902,24 @@ impl OxeArcadeView {
     fn receive(&mut self, event: Event, cx: &mut Context<Self>) {
         match event {
             Event::Registered => {
-                self.progress = 1.;
+                if let Some(p) = &mut self.transfer {
+                    p.phase = Phase::Reloading;
+                }
                 self.reload_catalog(cx);
+                self.check_reload_started();
             }
             Event::Offline => {
                 self.events = None;
                 self.snapshot = None;
                 self.start_engine(cx);
+                self.check_reload_started();
             }
             Event::Snapshot(data) => {
                 if let Some(addr) = data.control {
                     self.listen(addr, cx);
+                }
+                if let Some(p) = &mut self.transfer {
+                    p.catalog_loaded(&data.models);
                 }
                 self.snapshot = Some(*data);
                 if self.model.is_empty() && self.page != Page::Playground {
@@ -930,6 +948,17 @@ impl OxeArcadeView {
                 }
             }
             Event::Failed(msg) => {
+                if let Some(p) = &mut self.transfer
+                    && p.active()
+                {
+                    p.phase = if p.phase == Phase::Reloading {
+                        Phase::NeedsReload
+                    } else {
+                        Phase::Failed
+                    };
+                    p.message = msg;
+                    return;
+                }
                 if self.busy == Some("Generating") {
                     self.chat.turns.pop();
                     self.chat.retry = self
@@ -952,17 +981,22 @@ impl OxeArcadeView {
                     msg
                 };
             }
-            Event::Note(msg) => {
-                if self.busy == Some("Downloading") {
-                    self.progress = 1.;
+            Event::Note(msg) => self.note = msg,
+            Event::Cancelled => {
+                if let Some(p) = &mut self.transfer {
+                    p.phase = Phase::Paused;
                 }
-                self.note = msg
+            }
+            Event::Inspected(plan) => {
+                if let Some(p) = &mut self.transfer {
+                    p.phase = Phase::Inspected;
+                    p.message = plan;
+                }
             }
             Event::Progress(msg) => {
-                if let Some(n) = client::progress(&msg) {
-                    self.progress = n
+                if let Some(p) = &mut self.transfer {
+                    p.update(&msg, std::time::Instant::now());
                 }
-                self.note = msg
             }
             Event::Delta(text, ms) => {
                 self.chat.ttft.get_or_insert(ms);
@@ -1010,12 +1044,26 @@ impl OxeArcadeView {
             })
             .unwrap_or_default()
     }
+    fn check_reload_started(&mut self) {
+        if self.busy.is_none()
+            && let Some(p) = &mut self.transfer
+            && p.phase == Phase::Reloading
+        {
+            p.phase = Phase::NeedsReload;
+            p.message = std::mem::take(&mut self.note);
+        }
+    }
     fn pull(&mut self, spec: String, dry: bool, cx: &mut Context<Self>) {
-        self.progress = 0.;
+        if self.busy.is_some() || self.transfer.as_ref().is_some_and(ActivePull::active) {
+            return;
+        }
+        let transfer = ActivePull::new(spec.clone(), dry);
+        let cancel = transfer.cancel.clone();
+        self.transfer = Some(transfer);
         self.work(
             if dry { "Inspecting" } else { "Downloading" },
             cx,
-            move |tx| client::pull(&spec, dry, tx),
+            move |tx| client::pull(&spec, dry, cancel, tx),
         )
     }
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1120,7 +1168,10 @@ impl OxeArcadeView {
     }
     fn image_setup(&mut self, register: bool, cx: &mut Context<Self>) {
         let input = self.image_pointer.read(cx).value().trim().to_owned();
-        if self.image_pending || input.is_empty() {
+        if self.transfer.as_ref().is_some_and(ActivePull::active)
+            || self.image_pending
+            || input.is_empty()
+        {
             return;
         }
         if register
