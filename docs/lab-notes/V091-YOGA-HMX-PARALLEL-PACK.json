@@ -1,0 +1,1458 @@
+{
+  "candidate_tree": "699b28063cba6da7afd4c696e1cce292ec4c0d1c",
+  "host": "Yoga Linux aarch64 Snapdragon X Elite 12-core 32 GiB Hexagon v73",
+  "build": "snapdragon-x-plus, Rust 1.100.1, cargo build --release --locked -p server --features npu-device, oryon-1, 16 codegen units, LTO and debug info off",
+  "base": "fc59759ead8717b0744715d7a08c7de10fc71cb6",
+  "candidate": "ebec59c086e081154265839f8f7c2d8be882f2a0",
+  "rebased": "5f281143404043e7c5ad830c0ec50dcb1e99ec5d",
+  "binary_sha256": {
+    "base": "8f2761e8dd927ef8714e2fe8060ebc67488f10f6707881dde0e7e05d8b0e8d13",
+    "cand": "c822505119334db3677c5c555d1f3bcc1f43728cbe1be22b715e0ff64605665d",
+    "profile": "0fd19b712c39a80a7817d101e4c496a73e50bffce5c3abb388a87cb9c9deb8e8",
+    "rebased": "2885d44272b75cc946129d9c82e6062b072987cd0e65c53b3d916b80ca7622af"
+  },
+  "request": {
+    "model": "klein:fast",
+    "prompt": "A letterpress card reading OXE",
+    "size": "512x512",
+    "steps": 4,
+    "seed": 7
+  },
+  "manifest": "FLUX.2 Klein 4B Q8_0, Qwen3-4B Q8_0, FLUX.2 VAE, npu_encoder and npu_dit enabled",
+  "measurement": "HTTP loopback through full response read. Each tag starts a new server. Filesystem cache intact. OXI_NPU_STATS=1. Cgroup counters in bytes.",
+  "summary": {
+    "base_cold": {
+      "median_pack_s": 2.522,
+      "median_wall_s": 24.58002331899479
+    },
+    "cand_cold": {
+      "median_pack_s": 0.594893,
+      "median_wall_s": 21.256845080999483
+    },
+    "base_warm": {
+      "median_pack_s": 2.508,
+      "median_wall_s": 19.26046848299302
+    },
+    "cand_warm": {
+      "median_pack_s": 0.573373,
+      "median_wall_s": 18.457713226001943
+    }
+  },
+  "paired": [
+    {
+      "tag": "base-P1",
+      "state": "cold",
+      "seconds": 24.58002331899479,
+      "cgroup": {
+        "peak": 2722881536,
+        "swap.peak": 0,
+        "swap.max": 0
+      },
+      "events": [
+        "oxi: npu pack: workers 12, verified CPU masks [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]",
+        "klein transformer load+pack 2.999526192s",
+        "klein step 0 4.778671074s",
+        "klein step 1 4.184774776s",
+        "klein step 2 3.658309644s",
+        "klein step 3 4.76329577s",
+        "klein DiT HMX linears=72 w8a8=72 CPU=8 bytes=3239608320 pack_s=2.522 last_step_calls=72 dsp_us=963804"
+      ],
+      "sha256": "5bee8b03cb4dd93dd07240219a7c94647cbde10606909ace92eaf5ec72f10068"
+    },
+    {
+      "tag": "base-P1",
+      "state": "warm",
+      "seconds": 19.26046848299302,
+      "cgroup": {
+        "peak": 2722881536,
+        "swap.peak": 0,
+        "swap.max": 0
+      },
+      "events": [
+        "oxi: npu pack: workers 12, verified CPU masks [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]",
+        "klein transformer load+pack 2.801515467s",
+        "klein step 0 4.158414014s",
+        "klein step 1 3.937419971s",
+        "klein step 2 3.621102578s",
+        "klein step 3 3.575694242s",
+        "klein DiT HMX linears=72 w8a8=72 CPU=8 bytes=3239608320 pack_s=2.384 last_step_calls=72 dsp_us=964084"
+      ],
+      "sha256": "5bee8b03cb4dd93dd07240219a7c94647cbde10606909ace92eaf5ec72f10068"
+    },
+    {
+      "tag": "cand-P1",
+      "state": "cold",
+      "seconds": 21.142962548998185,
+      "cgroup": {
+        "peak": 2720088064,
+        "swap.peak": 0,
+        "swap.max": 0
+      },
+      "events": [
+        "oxi: npu pack: workers 11, configured CPUs [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]",
+        "klein transformer load+pack 1.309893769s",
+        "DiT HMX nonfinite=0 max_abs=4900",
+        "klein step 0 4.022233354s",
+        "DiT HMX nonfinite=0 max_abs=7148",
+        "klein step 1 3.774781433s",
+        "DiT HMX nonfinite=0 max_abs=10064",
+        "klein step 2 3.953099828s",
+        "DiT HMX nonfinite=0 max_abs=11588",
+        "klein step 3 3.850124623s",
+        "klein DiT HMX linears=72 w8a8=72 CPU=8 bytes=3239608320 pack_s=0.672972 reserve_s=0.512241 slots=30 last_step_calls=72 dsp_us=964072"
+      ],
+      "sha256": "5bee8b03cb4dd93dd07240219a7c94647cbde10606909ace92eaf5ec72f10068"
+    },
+    {
+      "tag": "cand-P1",
+      "state": "warm",
+      "seconds": 18.28575829300098,
+      "cgroup": {
+        "peak": 2720088064,
+        "swap.peak": 0,
+        "swap.max": 0
+      },
+      "events": [
+        "oxi: npu pack: workers 11, configured CPUs [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]",
+        "klein transformer load+pack 969.728812ms",
+        "DiT HMX nonfinite=0 max_abs=4900",
+        "klein step 0 4.434993836s",
+        "DiT HMX nonfinite=0 max_abs=7148",
+        "klein step 1 4.581571408s",
+        "DiT HMX nonfinite=0 max_abs=10064",
+        "klein step 2 3.665230792s",
+        "DiT HMX nonfinite=0 max_abs=11588",
+        "klein step 3 3.288646568s",
+        "klein DiT HMX linears=72 w8a8=72 CPU=8 bytes=3239608320 pack_s=0.553561 reserve_s=0.414051 slots=30 last_step_calls=72 dsp_us=964078"
+      ],
+      "sha256": "5bee8b03cb4dd93dd07240219a7c94647cbde10606909ace92eaf5ec72f10068"
+    },
+    {
+      "tag": "cand-P2",
+      "state": "cold",
+      "seconds": 23.047324998995464,
+      "cgroup": {
+        "peak": 2722574336,
+        "swap.peak": 0,
+        "swap.max": 0
+      },
+      "events": [
+        "oxi: npu pack: workers 11, configured CPUs [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]",
+        "klein transformer load+pack 1.034103286s",
+        "DiT HMX nonfinite=0 max_abs=4900",
+        "klein step 0 4.662804926s",
+        "DiT HMX nonfinite=0 max_abs=7148",
+        "klein step 1 4.705559364s",
+        "DiT HMX nonfinite=0 max_abs=10064",
+        "klein step 2 4.541029946s",
+        "DiT HMX nonfinite=0 max_abs=11588",
+        "klein step 3 3.848126626s",
+        "klein DiT HMX linears=72 w8a8=72 CPU=8 bytes=3239608320 pack_s=0.574607 reserve_s=0.417895 slots=30 last_step_calls=72 dsp_us=963589"
+      ],
+      "sha256": "5bee8b03cb4dd93dd07240219a7c94647cbde10606909ace92eaf5ec72f10068"
+    },
+    {
+      "tag": "cand-P2",
+      "state": "warm",
+      "seconds": 18.457713226001943,
+      "cgroup": {
+        "peak": 2722574336,
+        "swap.peak": 0,
+        "swap.max": 0
+      },
+      "events": [
+        "oxi: npu pack: workers 11, configured CPUs [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]",
+        "klein transformer load+pack 1.026641s",
+        "DiT HMX nonfinite=0 max_abs=4900",
+        "klein step 0 4.824630762s",
+        "DiT HMX nonfinite=0 max_abs=7148",
+        "klein step 1 3.860839364s",
+        "DiT HMX nonfinite=0 max_abs=10064",
+        "klein step 2 3.58712419s",
+        "DiT HMX nonfinite=0 max_abs=11588",
+        "klein step 3 3.987423406s",
+        "klein DiT HMX linears=72 w8a8=72 CPU=8 bytes=3239608320 pack_s=0.573373 reserve_s=0.462499 slots=30 last_step_calls=72 dsp_us=963730"
+      ],
+      "sha256": "5bee8b03cb4dd93dd07240219a7c94647cbde10606909ace92eaf5ec72f10068"
+    },
+    {
+      "tag": "base-P2",
+      "state": "cold",
+      "seconds": 24.63457354899583,
+      "cgroup": {
+        "peak": 2720784384,
+        "swap.peak": 0,
+        "swap.max": 0
+      },
+      "events": [
+        "oxi: npu pack: workers 12, verified CPU masks [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]",
+        "klein transformer load+pack 2.826670523s",
+        "klein step 0 5.130939465s",
+        "klein step 1 4.312150614s",
+        "klein step 2 3.697061143s",
+        "klein step 3 4.421894661s",
+        "klein DiT HMX linears=72 w8a8=72 CPU=8 bytes=3239608320 pack_s=2.388 last_step_calls=72 dsp_us=964227"
+      ],
+      "sha256": "5bee8b03cb4dd93dd07240219a7c94647cbde10606909ace92eaf5ec72f10068"
+    },
+    {
+      "tag": "base-P2",
+      "state": "warm",
+      "seconds": 19.23092357600399,
+      "cgroup": {
+        "peak": 2720784384,
+        "swap.peak": 0,
+        "swap.max": 0
+      },
+      "events": [
+        "oxi: npu pack: workers 12, verified CPU masks [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]",
+        "klein transformer load+pack 3.213300622s",
+        "klein step 0 3.907534379s",
+        "klein step 1 3.448477821s",
+        "klein step 2 3.921853546s",
+        "klein step 3 3.55667361s",
+        "klein DiT HMX linears=72 w8a8=72 CPU=8 bytes=3239608320 pack_s=2.632 last_step_calls=72 dsp_us=963962"
+      ],
+      "sha256": "5bee8b03cb4dd93dd07240219a7c94647cbde10606909ace92eaf5ec72f10068"
+    },
+    {
+      "tag": "base-P3",
+      "state": "cold",
+      "seconds": 23.294369836999977,
+      "cgroup": {
+        "peak": 2720329728,
+        "swap.peak": 0,
+        "swap.max": 0
+      },
+      "events": [
+        "oxi: npu pack: workers 12, verified CPU masks [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]",
+        "klein transformer load+pack 3.298954073s",
+        "klein step 0 4.386671122s",
+        "klein step 1 3.881108736s",
+        "klein step 2 3.883201185s",
+        "klein step 3 3.655654758s",
+        "klein DiT HMX linears=72 w8a8=72 CPU=8 bytes=3239608320 pack_s=2.644 last_step_calls=72 dsp_us=963732"
+      ],
+      "sha256": "5bee8b03cb4dd93dd07240219a7c94647cbde10606909ace92eaf5ec72f10068"
+    },
+    {
+      "tag": "base-P3",
+      "state": "warm",
+      "seconds": 21.713938375003636,
+      "cgroup": {
+        "peak": 2720329728,
+        "swap.peak": 0,
+        "swap.max": 0
+      },
+      "events": [
+        "oxi: npu pack: workers 12, verified CPU masks [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]",
+        "klein transformer load+pack 2.954338646s",
+        "klein step 0 5.131703858s",
+        "klein step 1 4.025790388s",
+        "klein step 2 3.766725064s",
+        "klein step 3 4.646800315s",
+        "klein DiT HMX linears=72 w8a8=72 CPU=8 bytes=3239608320 pack_s=2.508 last_step_calls=72 dsp_us=964194"
+      ],
+      "sha256": "5bee8b03cb4dd93dd07240219a7c94647cbde10606909ace92eaf5ec72f10068"
+    },
+    {
+      "tag": "cand-P3",
+      "state": "cold",
+      "seconds": 21.256845080999483,
+      "cgroup": {
+        "peak": 2722406400,
+        "swap.peak": 0,
+        "swap.max": 0
+      },
+      "events": [
+        "oxi: npu pack: workers 11, configured CPUs [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]",
+        "klein transformer load+pack 1.079831816s",
+        "DiT HMX nonfinite=0 max_abs=4900",
+        "klein step 0 4.236061829s",
+        "DiT HMX nonfinite=0 max_abs=7148",
+        "klein step 1 3.832570022s",
+        "DiT HMX nonfinite=0 max_abs=10064",
+        "klein step 2 3.922267131s",
+        "DiT HMX nonfinite=0 max_abs=11588",
+        "klein step 3 3.874882954s",
+        "klein DiT HMX linears=72 w8a8=72 CPU=8 bytes=3239608320 pack_s=0.594893 reserve_s=0.440934 slots=30 last_step_calls=72 dsp_us=964091"
+      ],
+      "sha256": "5bee8b03cb4dd93dd07240219a7c94647cbde10606909ace92eaf5ec72f10068"
+    },
+    {
+      "tag": "cand-P3",
+      "state": "warm",
+      "seconds": 18.748514107006486,
+      "cgroup": {
+        "peak": 2722406400,
+        "swap.peak": 0,
+        "swap.max": 0
+      },
+      "events": [
+        "oxi: npu pack: workers 11, configured CPUs [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]",
+        "klein transformer load+pack 989.823434ms",
+        "DiT HMX nonfinite=0 max_abs=4900",
+        "klein step 0 5.22399445s",
+        "DiT HMX nonfinite=0 max_abs=7148",
+        "klein step 1 3.940639031s",
+        "DiT HMX nonfinite=0 max_abs=10064",
+        "klein step 2 3.57651699s",
+        "DiT HMX nonfinite=0 max_abs=11588",
+        "klein step 3 3.757159368s",
+        "klein DiT HMX linears=72 w8a8=72 CPU=8 bytes=3239608320 pack_s=0.590289 reserve_s=0.424165 slots=30 last_step_calls=72 dsp_us=964491"
+      ],
+      "sha256": "5bee8b03cb4dd93dd07240219a7c94647cbde10606909ace92eaf5ec72f10068"
+    }
+  ],
+  "profile_method": "Separate fc59759e build with Instant probes around offer_npu and reserve_blobs and after successful placement. Times nested. Includes timer and logging overhead. Null indicates CPU fallback.",
+  "baseline_profile": [
+    {
+      "request": "cold",
+      "reserve_ns": 360700352,
+      "packing_in_place_and_worker_overhead_ns": 2088744047,
+      "outside_placement_ns": 1909327,
+      "offer_ns": 2451353726,
+      "columns": [
+        "linear",
+        "reserve_ns",
+        "placement_including_reserve_ns",
+        "offer_ns"
+      ],
+      "raw": [
+        [
+          "double_blocks.0.img_attn.qkv.weight",
+          13566399,
+          36445631,
+          36484227
+        ],
+        [
+          "double_blocks.0.img_attn.proj.weight",
+          937,
+          9728470,
+          9741544
+        ],
+        [
+          "double_blocks.0.img_mlp.0.weight",
+          937,
+          23972755,
+          23990933
+        ],
+        [
+          "double_blocks.0.img_mlp.2.weight",
+          990,
+          32979173,
+          32992090
+        ],
+        [
+          "double_blocks.0.txt_attn.qkv.weight",
+          13713018,
+          24073956,
+          24085414
+        ],
+        [
+          "double_blocks.0.txt_attn.proj.weight",
+          625,
+          18977761,
+          18995105
+        ],
+        [
+          "double_blocks.0.txt_mlp.0.weight",
+          2031,
+          20815628,
+          20842921
+        ],
+        [
+          "double_blocks.0.txt_mlp.2.weight",
+          2812,
+          33261317,
+          33282202
+        ],
+        [
+          "double_blocks.1.img_attn.qkv.weight",
+          13364154,
+          37944844,
+          37972084
+        ],
+        [
+          "double_blocks.1.img_attn.proj.weight",
+          1094,
+          9503569,
+          9523881
+        ],
+        [
+          "double_blocks.1.img_mlp.0.weight",
+          1094,
+          26322513,
+          26360326
+        ],
+        [
+          "double_blocks.1.img_mlp.2.weight",
+          1198,
+          31091407,
+          31108178
+        ],
+        [
+          "double_blocks.1.txt_attn.qkv.weight",
+          677,
+          10438961,
+          10450940
+        ],
+        [
+          "double_blocks.1.txt_attn.proj.weight",
+          13138157,
+          30401959,
+          30420292
+        ],
+        [
+          "double_blocks.1.txt_mlp.0.weight",
+          938,
+          20663176,
+          20689686
+        ],
+        [
+          "double_blocks.1.txt_mlp.2.weight",
+          782,
+          30077939,
+          30103564
+        ],
+        [
+          "double_blocks.2.img_attn.qkv.weight",
+          1302,
+          11934005,
+          11966454
+        ],
+        [
+          "double_blocks.2.img_attn.proj.weight",
+          1250,
+          11920204,
+          11944266
+        ],
+        [
+          "double_blocks.2.img_mlp.0.weight",
+          15360307,
+          45970553,
+          45998626
+        ],
+        [
+          "double_blocks.2.img_mlp.2.weight",
+          886,
+          24860594,
+          24873354
+        ],
+        [
+          "double_blocks.2.txt_attn.qkv.weight",
+          833,
+          11904473,
+          11915672
+        ],
+        [
+          "double_blocks.2.txt_attn.proj.weight",
+          469,
+          11278205,
+          11300184
+        ],
+        [
+          "double_blocks.2.txt_mlp.0.weight",
+          13250087,
+          41827042,
+          41863971
+        ],
+        [
+          "double_blocks.2.txt_mlp.2.weight",
+          1198,
+          26802787,
+          26829871
+        ],
+        [
+          "double_blocks.3.img_attn.qkv.weight",
+          1094,
+          10695948,
+          10713917
+        ],
+        [
+          "double_blocks.3.img_attn.proj.weight",
+          573,
+          4272941,
+          4281015
+        ],
+        [
+          "double_blocks.3.img_mlp.0.weight",
+          13387591,
+          47155172,
+          47182985
+        ],
+        [
+          "double_blocks.3.img_mlp.2.weight",
+          1250,
+          28790660,
+          28815401
+        ],
+        [
+          "double_blocks.3.txt_attn.qkv.weight",
+          1354,
+          22892878,
+          22925743
+        ],
+        [
+          "double_blocks.3.txt_attn.proj.weight",
+          1146,
+          6121330,
+          6139977
+        ],
+        [
+          "double_blocks.3.txt_mlp.0.weight",
+          13348215,
+          45921853,
+          45955604
+        ],
+        [
+          "double_blocks.3.txt_mlp.2.weight",
+          2709,
+          30010332,
+          30026166
+        ],
+        [
+          "double_blocks.4.img_attn.qkv.weight",
+          782,
+          18696137,
+          18710408
+        ],
+        [
+          "double_blocks.4.img_attn.proj.weight",
+          677,
+          9993113,
+          10004677
+        ],
+        [
+          "double_blocks.4.img_mlp.0.weight",
+          13234357,
+          32814167,
+          32828022
+        ],
+        [
+          "double_blocks.4.img_mlp.2.weight",
+          1094,
+          36125100,
+          36150882
+        ],
+        [
+          "double_blocks.4.txt_attn.qkv.weight",
+          1250,
+          10992050,
+          11015645
+        ],
+        [
+          "double_blocks.4.txt_attn.proj.weight",
+          782,
+          13898076,
+          13920733
+        ],
+        [
+          "double_blocks.4.txt_mlp.0.weight",
+          13986567,
+          44231854,
+          44274721
+        ],
+        [
+          "double_blocks.4.txt_mlp.2.weight",
+          1458,
+          36969448,
+          36985491
+        ],
+        [
+          "single_blocks.0.linear1.weight",
+          15368223,
+          44553531,
+          44570719
+        ],
+        [
+          "single_blocks.0.linear2.weight",
+          938,
+          37043617,
+          37071222
+        ],
+        [
+          "single_blocks.1.linear1.weight",
+          13238525,
+          52118864,
+          52169855
+        ],
+        [
+          "single_blocks.1.linear2.weight",
+          1719,
+          26225947,
+          26253760
+        ],
+        [
+          "single_blocks.2.linear1.weight",
+          13333371,
+          51506084,
+          51555305
+        ],
+        [
+          "single_blocks.2.linear2.weight",
+          3490,
+          36785797,
+          36813037
+        ],
+        [
+          "single_blocks.3.linear1.weight",
+          13679943,
+          55097754,
+          55143589
+        ],
+        [
+          "single_blocks.3.linear2.weight",
+          3802,
+          48709956,
+          48740374
+        ],
+        [
+          "single_blocks.4.linear1.weight",
+          13431082,
+          42096164,
+          42145697
+        ],
+        [
+          "single_blocks.4.linear2.weight",
+          3594,
+          47838316,
+          47857223
+        ],
+        [
+          "single_blocks.5.linear1.weight",
+          13308473,
+          54093973,
+          54129547
+        ],
+        [
+          "single_blocks.5.linear2.weight",
+          3750,
+          28729876,
+          28757897
+        ],
+        [
+          "single_blocks.6.linear1.weight",
+          19083387,
+          58965526,
+          58998287
+        ],
+        [
+          "single_blocks.6.linear2.weight",
+          1615,
+          38892786,
+          38921797
+        ],
+        [
+          "single_blocks.7.linear1.weight",
+          13739893,
+          55116192,
+          55167443
+        ],
+        [
+          "single_blocks.7.linear2.weight",
+          3125,
+          29761990,
+          29790168
+        ],
+        [
+          "single_blocks.8.linear1.weight",
+          13121645,
+          53999595,
+          54045795
+        ],
+        [
+          "single_blocks.8.linear2.weight",
+          2135,
+          42850926,
+          42869885
+        ],
+        [
+          "single_blocks.9.linear1.weight",
+          13146177,
+          41927721,
+          41946576
+        ],
+        [
+          "single_blocks.9.linear2.weight",
+          1563,
+          39928546,
+          39945057
+        ],
+        [
+          "single_blocks.10.linear1.weight",
+          13194304,
+          58230869,
+          58256286
+        ],
+        [
+          "single_blocks.10.linear2.weight",
+          1197,
+          67702039,
+          67720477
+        ],
+        [
+          "single_blocks.11.linear1.weight",
+          13181126,
+          54192361,
+          54212675
+        ],
+        [
+          "single_blocks.11.linear2.weight",
+          1198,
+          55735273,
+          55757044
+        ],
+        [
+          "single_blocks.12.linear1.weight",
+          13252118,
+          42136269,
+          42169187
+        ],
+        [
+          "single_blocks.12.linear2.weight",
+          2917,
+          48808189,
+          48826418
+        ],
+        [
+          "single_blocks.13.linear1.weight",
+          13262431,
+          47015062,
+          47043917
+        ],
+        [
+          "single_blocks.13.linear2.weight",
+          2657,
+          36703917,
+          36739178
+        ],
+        [
+          "single_blocks.14.linear1.weight",
+          13562075,
+          51155758,
+          51197322
+        ],
+        [
+          "single_blocks.14.linear2.weight",
+          2188,
+          35227310,
+          35245748
+        ],
+        [
+          "single_blocks.15.linear1.weight",
+          16375023,
+          57795957,
+          57829553
+        ],
+        [
+          "single_blocks.15.linear2.weight",
+          3594,
+          25720253,
+          25745358
+        ],
+        [
+          "single_blocks.16.linear1.weight",
+          null,
+          null,
+          23595
+        ],
+        [
+          "single_blocks.16.linear2.weight",
+          null,
+          null,
+          2344
+        ],
+        [
+          "single_blocks.17.linear1.weight",
+          null,
+          null,
+          6875
+        ],
+        [
+          "single_blocks.17.linear2.weight",
+          null,
+          null,
+          1562
+        ],
+        [
+          "single_blocks.18.linear1.weight",
+          null,
+          null,
+          6667
+        ],
+        [
+          "single_blocks.18.linear2.weight",
+          null,
+          null,
+          1406
+        ],
+        [
+          "single_blocks.19.linear1.weight",
+          null,
+          null,
+          6459
+        ],
+        [
+          "single_blocks.19.linear2.weight",
+          null,
+          null,
+          1250
+        ]
+      ]
+    },
+    {
+      "request": "warm",
+      "reserve_ns": 351324288,
+      "packing_in_place_and_worker_overhead_ns": 1979732540,
+      "outside_placement_ns": 1860578,
+      "offer_ns": 2332917406,
+      "columns": [
+        "linear",
+        "reserve_ns",
+        "placement_including_reserve_ns",
+        "offer_ns"
+      ],
+      "raw": [
+        [
+          "double_blocks.0.img_attn.qkv.weight",
+          12963924,
+          36054916,
+          36088875
+        ],
+        [
+          "double_blocks.0.img_attn.proj.weight",
+          1198,
+          10847767,
+          10861413
+        ],
+        [
+          "double_blocks.0.img_mlp.0.weight",
+          1146,
+          20861240,
+          20880667
+        ],
+        [
+          "double_blocks.0.img_mlp.2.weight",
+          1250,
+          36000122,
+          36022727
+        ],
+        [
+          "double_blocks.0.txt_attn.qkv.weight",
+          13259557,
+          25223399,
+          25247931
+        ],
+        [
+          "double_blocks.0.txt_attn.proj.weight",
+          886,
+          12704280,
+          12721885
+        ],
+        [
+          "double_blocks.0.txt_mlp.0.weight",
+          1875,
+          25954462,
+          25976807
+        ],
+        [
+          "double_blocks.0.txt_mlp.2.weight",
+          885,
+          46374021,
+          46387928
+        ],
+        [
+          "double_blocks.1.img_attn.qkv.weight",
+          13229869,
+          36690612,
+          36706601
+        ],
+        [
+          "double_blocks.1.img_attn.proj.weight",
+          886,
+          15744683,
+          15761923
+        ],
+        [
+          "double_blocks.1.img_mlp.0.weight",
+          1719,
+          20232158,
+          20254815
+        ],
+        [
+          "double_blocks.1.img_mlp.2.weight",
+          1041,
+          44817830,
+          44843977
+        ],
+        [
+          "double_blocks.1.txt_attn.qkv.weight",
+          1302,
+          10868809,
+          10897039
+        ],
+        [
+          "double_blocks.1.txt_attn.proj.weight",
+          14869344,
+          36144658,
+          36168409
+        ],
+        [
+          "double_blocks.1.txt_mlp.0.weight",
+          1094,
+          20657067,
+          20689932
+        ],
+        [
+          "double_blocks.1.txt_mlp.2.weight",
+          1042,
+          20242471,
+          20258357
+        ],
+        [
+          "double_blocks.2.img_attn.qkv.weight",
+          781,
+          19650735,
+          19665735
+        ],
+        [
+          "double_blocks.2.img_attn.proj.weight",
+          833,
+          8063675,
+          8074509
+        ],
+        [
+          "double_blocks.2.img_mlp.0.weight",
+          13746654,
+          46238653,
+          46267196
+        ],
+        [
+          "double_blocks.2.img_mlp.2.weight",
+          1302,
+          28919497,
+          28936060
+        ],
+        [
+          "double_blocks.2.txt_attn.qkv.weight",
+          938,
+          11715918,
+          11730346
+        ],
+        [
+          "double_blocks.2.txt_attn.proj.weight",
+          625,
+          10100505,
+          10111704
+        ],
+        [
+          "double_blocks.2.txt_mlp.0.weight",
+          13202576,
+          32703306,
+          32720181
+        ],
+        [
+          "double_blocks.2.txt_mlp.2.weight",
+          677,
+          36079394,
+          36104968
+        ],
+        [
+          "double_blocks.3.img_attn.qkv.weight",
+          1146,
+          15033098,
+          15067005
+        ],
+        [
+          "double_blocks.3.img_attn.proj.weight",
+          1250,
+          4789932,
+          4800246
+        ],
+        [
+          "double_blocks.3.img_mlp.0.weight",
+          13238515,
+          33193372,
+          33209101
+        ],
+        [
+          "double_blocks.3.img_mlp.2.weight",
+          937,
+          49865216,
+          49904437
+        ],
+        [
+          "double_blocks.3.txt_attn.qkv.weight",
+          1406,
+          12163222,
+          12190254
+        ],
+        [
+          "double_blocks.3.txt_attn.proj.weight",
+          1093,
+          4742326,
+          4751442
+        ],
+        [
+          "double_blocks.3.txt_mlp.0.weight",
+          13265390,
+          38000961,
+          38027629
+        ],
+        [
+          "double_blocks.3.txt_mlp.2.weight",
+          2032,
+          36899367,
+          36916346
+        ],
+        [
+          "double_blocks.4.img_attn.qkv.weight",
+          833,
+          17917245,
+          17943392
+        ],
+        [
+          "double_blocks.4.img_attn.proj.weight",
+          1094,
+          6965830,
+          6989737
+        ],
+        [
+          "double_blocks.4.img_mlp.0.weight",
+          13182940,
+          42145042,
+          42186397
+        ],
+        [
+          "double_blocks.4.img_mlp.2.weight",
+          1302,
+          26755058,
+          26782662
+        ],
+        [
+          "double_blocks.4.txt_attn.qkv.weight",
+          1302,
+          10657969,
+          10679585
+        ],
+        [
+          "double_blocks.4.txt_attn.proj.weight",
+          677,
+          4256271,
+          4268407
+        ],
+        [
+          "double_blocks.4.txt_mlp.0.weight",
+          13894211,
+          43146165,
+          43178301
+        ],
+        [
+          "double_blocks.4.txt_mlp.2.weight",
+          1459,
+          23938673,
+          23953777
+        ],
+        [
+          "single_blocks.0.linear1.weight",
+          13043300,
+          41828053,
+          41848419
+        ],
+        [
+          "single_blocks.0.linear2.weight",
+          1406,
+          38180602,
+          38203364
+        ],
+        [
+          "single_blocks.1.linear1.weight",
+          13759780,
+          47707966,
+          47743539
+        ],
+        [
+          "single_blocks.1.linear2.weight",
+          938,
+          35911994,
+          35940380
+        ],
+        [
+          "single_blocks.2.linear1.weight",
+          13205440,
+          42876417,
+          42909283
+        ],
+        [
+          "single_blocks.2.linear2.weight",
+          938,
+          36987026,
+          37015203
+        ],
+        [
+          "single_blocks.3.linear1.weight",
+          13532377,
+          52057260,
+          52106793
+        ],
+        [
+          "single_blocks.3.linear2.weight",
+          1875,
+          37904135,
+          37921793
+        ],
+        [
+          "single_blocks.4.linear1.weight",
+          13118719,
+          41999100,
+          42021288
+        ],
+        [
+          "single_blocks.4.linear2.weight",
+          1094,
+          33734795,
+          33763545
+        ],
+        [
+          "single_blocks.5.linear1.weight",
+          14495791,
+          43149446,
+          43188301
+        ],
+        [
+          "single_blocks.5.linear2.weight",
+          1093,
+          42675317,
+          42703912
+        ],
+        [
+          "single_blocks.6.linear1.weight",
+          14518396,
+          57031208,
+          57079960
+        ],
+        [
+          "single_blocks.6.linear2.weight",
+          1875,
+          31224356,
+          31242481
+        ],
+        [
+          "single_blocks.7.linear1.weight",
+          13250389,
+          52686496,
+          52721236
+        ],
+        [
+          "single_blocks.7.linear2.weight",
+          2135,
+          29809730,
+          29841293
+        ],
+        [
+          "single_blocks.8.linear1.weight",
+          13678527,
+          46882940,
+          46918930
+        ],
+        [
+          "single_blocks.8.linear2.weight",
+          989,
+          56478274,
+          56505931
+        ],
+        [
+          "single_blocks.9.linear1.weight",
+          13321121,
+          46236463,
+          46282662
+        ],
+        [
+          "single_blocks.9.linear2.weight",
+          2864,
+          35233899,
+          35263744
+        ],
+        [
+          "single_blocks.10.linear1.weight",
+          13797437,
+          42687504,
+          42723599
+        ],
+        [
+          "single_blocks.10.linear2.weight",
+          1876,
+          51908244,
+          51930119
+        ],
+        [
+          "single_blocks.11.linear1.weight",
+          13237159,
+          42011234,
+          42038006
+        ],
+        [
+          "single_blocks.11.linear2.weight",
+          1094,
+          35027279,
+          35042436
+        ],
+        [
+          "single_blocks.12.linear1.weight",
+          13244764,
+          50920714,
+          50942018
+        ],
+        [
+          "single_blocks.12.linear2.weight",
+          1458,
+          30868407,
+          30883407
+        ],
+        [
+          "single_blocks.13.linear1.weight",
+          13176325,
+          42969388,
+          42988190
+        ],
+        [
+          "single_blocks.13.linear2.weight",
+          1250,
+          30240211,
+          30261983
+        ],
+        [
+          "single_blocks.14.linear1.weight",
+          13388049,
+          56913234,
+          56954799
+        ],
+        [
+          "single_blocks.14.linear2.weight",
+          2396,
+          34958110,
+          34988684
+        ],
+        [
+          "single_blocks.15.linear1.weight",
+          13644515,
+          43689148,
+          43728941
+        ],
+        [
+          "single_blocks.15.linear2.weight",
+          1927,
+          34907953,
+          34934204
+        ],
+        [
+          "single_blocks.16.linear1.weight",
+          null,
+          null,
+          21719
+        ],
+        [
+          "single_blocks.16.linear2.weight",
+          null,
+          null,
+          3229
+        ],
+        [
+          "single_blocks.17.linear1.weight",
+          null,
+          null,
+          7448
+        ],
+        [
+          "single_blocks.17.linear2.weight",
+          null,
+          null,
+          1562
+        ],
+        [
+          "single_blocks.18.linear1.weight",
+          null,
+          null,
+          6875
+        ],
+        [
+          "single_blocks.18.linear2.weight",
+          null,
+          null,
+          1354
+        ],
+        [
+          "single_blocks.19.linear1.weight",
+          null,
+          null,
+          6771
+        ],
+        [
+          "single_blocks.19.linear2.weight",
+          null,
+          null,
+          1302
+        ]
+      ]
+    }
+  ],
+  "profile_runs": [
+    {
+      "tag": "profile-1",
+      "state": "cold",
+      "seconds": 24.519519706998835,
+      "cgroup": {
+        "peak": 2719940608,
+        "swap.peak": 0,
+        "swap.max": 0
+      },
+      "events": [
+        "oxi: npu pack: workers 12, verified CPU masks [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]",
+        "klein transformer load+pack 2.913044603s",
+        "klein step 0 6.008084708s",
+        "klein step 1 3.749357199s",
+        "klein step 2 3.668249065s",
+        "klein step 3 4.041916193s",
+        "klein DiT HMX linears=72 w8a8=72 CPU=8 bytes=3239608320 pack_s=2.449 last_step_calls=72 dsp_us=963834"
+      ],
+      "sha256": "5bee8b03cb4dd93dd07240219a7c94647cbde10606909ace92eaf5ec72f10068"
+    },
+    {
+      "tag": "profile-1",
+      "state": "warm",
+      "seconds": 20.204643306002254,
+      "cgroup": {
+        "peak": 2719940608,
+        "swap.peak": 0,
+        "swap.max": 0
+      },
+      "events": [
+        "oxi: npu pack: workers 12, verified CPU masks [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]",
+        "klein transformer load+pack 2.772884656s",
+        "klein step 0 4.522184761s",
+        "klein step 1 4.354850119s",
+        "klein step 2 3.513263163s",
+        "klein step 3 3.887203654s",
+        "klein DiT HMX linears=72 w8a8=72 CPU=8 bytes=3239608320 pack_s=2.331 last_step_calls=72 dsp_us=963606"
+      ],
+      "sha256": "5bee8b03cb4dd93dd07240219a7c94647cbde10606909ace92eaf5ec72f10068"
+    }
+  ],
+  "rebased_smoke": [
+    {
+      "tag": "rebased-smoke",
+      "state": "cold",
+      "seconds": 22.5613115390006,
+      "cgroup": {
+        "peak": 2722291712,
+        "swap.peak": 0,
+        "swap.max": 0
+      },
+      "events": [
+        "oxi: npu pack: workers 11, configured CPUs [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]",
+        "klein transformer load+pack 989.306777ms",
+        "DiT HMX nonfinite=0 max_abs=4900",
+        "klein step 0 4.907999179s",
+        "DiT HMX nonfinite=0 max_abs=7148",
+        "klein step 1 3.800041977s",
+        "DiT HMX nonfinite=0 max_abs=10064",
+        "klein step 2 4.540272792s",
+        "DiT HMX nonfinite=0 max_abs=11588",
+        "klein step 3 4.094586665s",
+        "klein DiT HMX linears=72 w8a8=72 CPU=8 bytes=3239608320 pack_s=0.557571 reserve_s=0.401552 slots=30 last_step_calls=72 dsp_us=963683"
+      ],
+      "sha256": "5bee8b03cb4dd93dd07240219a7c94647cbde10606909ace92eaf5ec72f10068"
+    },
+    {
+      "tag": "rebased-smoke",
+      "state": "warm",
+      "seconds": 17.430642815998,
+      "cgroup": {
+        "peak": 2722291712,
+        "swap.peak": 0,
+        "swap.max": 0
+      },
+      "events": [
+        "oxi: npu pack: workers 11, configured CPUs [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]",
+        "klein transformer load+pack 979.154348ms",
+        "DiT HMX nonfinite=0 max_abs=4900",
+        "klein step 0 4.25694426s",
+        "DiT HMX nonfinite=0 max_abs=7148",
+        "klein step 1 3.667609168s",
+        "DiT HMX nonfinite=0 max_abs=10064",
+        "klein step 2 3.360489312s",
+        "DiT HMX nonfinite=0 max_abs=11588",
+        "klein step 3 3.977567526s",
+        "klein DiT HMX linears=72 w8a8=72 CPU=8 bytes=3239608320 pack_s=0.567719 reserve_s=0.421404 slots=30 last_step_calls=72 dsp_us=963912"
+      ],
+      "sha256": "5bee8b03cb4dd93dd07240219a7c94647cbde10606909ace92eaf5ec72f10068"
+    }
+  ],
+  "chat": [
+    {
+      "tag": "chat-end",
+      "state": "chat",
+      "seconds": 1.1627762130010524,
+      "cgroup": {
+        "peak": 11030720512,
+        "swap.peak": 0,
+        "swap.max": 0
+      },
+      "events": [],
+      "reply": "hello",
+      "npu_prefill": {
+        "fmt": "w8",
+        "prepared": 58,
+        "calls": 0,
+        "verify_calls": 0,
+        "rows": 0,
+        "vtcm_ffn_submissions": 0,
+        "moe_w4a8_layers": 0,
+        "moe_enabled": true,
+        "moe_calls": 0,
+        "moe_experts": 0,
+        "moe_zero_copy_experts": 0,
+        "moe_hot_slots_per_layer": 49,
+        "moe_hot_slabs": 19,
+        "reserved_dma_bytes": 3573563392,
+        "pd_used_slots": 32,
+        "first_error": null
+      },
+      "released_dma_bytes": 3573563392,
+      "prompt": "Reply with just hello."
+    },
+    {
+      "tag": "chat-smoke",
+      "state": "chat",
+      "seconds": 1.4932469710038276,
+      "cgroup": {
+        "peak": 11119300608,
+        "swap.peak": 0,
+        "swap.max": 0
+      },
+      "events": [],
+      "reply": "hello",
+      "npu_prefill": {
+        "fmt": "w8",
+        "prepared": 58,
+        "calls": 57,
+        "verify_calls": 0,
+        "rows": 18652,
+        "vtcm_ffn_submissions": 0,
+        "moe_w4a8_layers": 0,
+        "moe_enabled": true,
+        "moe_calls": 52,
+        "moe_experts": 873,
+        "moe_zero_copy_experts": 373,
+        "moe_hot_slots_per_layer": 49,
+        "moe_hot_slabs": 19,
+        "reserved_dma_bytes": 3573563392,
+        "pd_used_slots": 32,
+        "first_error": null
+      },
+      "released_dma_bytes": 3573563392,
+      "prompt": "Here is a repeated passage. The sun shines on a quiet lake. The sun shines on a quiet lake. The sun shines on a quiet lake. The sun shines on a quiet lake. The sun shines on a quiet lake. The sun shines on a quiet lake. The sun shines on a quiet lake. The sun shines on a quiet lake. The sun shines on a quiet lake. The sun shines on a quiet lake. The sun shines on a quiet lake. The sun shines on a quiet lake. The sun shines on a quiet lake. The sun shines on a quiet lake. The sun shines on a quiet lake. The sun shines on a quiet lake. The sun shines on a quiet lake. The sun shines on a quiet lake. The sun shines on a quiet lake. The sun shines on a quiet lake. The sun shines on a quiet lake. The sun shines on a quiet lake. The sun shines on a quiet lake. The sun shines on a quiet lake. The sun shines on a quiet lake. The sun shines on a quiet lake. The sun shines on a quiet lake. The sun shines on a quiet lake. The sun shines on a quiet lake. The sun shines on a quiet lake. The sun shines on a quiet lake. The sun shines on a quiet lake. The sun shines on a quiet lake. The sun shines on a quiet lake. The sun shines on a quiet lake. The sun shines on a quiet lake. The sun shines on a quiet lake. The sun shines on a quiet lake. The sun shines on a quiet lake. The sun shines on a quiet lake. The sun shines on a quiet lake. The sun shines on a quiet lake. The sun shines on a quiet lake. The sun shines on a quiet lake. The sun shines on a quiet lake. The sun shines on a quiet lake. The sun shines on a quiet lake. The sun shines on a quiet lake.  Reply with just hello."
+    }
+  ]
+}

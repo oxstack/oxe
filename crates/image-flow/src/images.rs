@@ -1089,8 +1089,8 @@ impl Job {
                         stages.record("dit", hit, load);
                         let result = sample(&mut model)?;
                         if let Some(stats) = model.npu_stats() {
-                            eprintln!("klein DiT HMX linears={} w8a8={} CPU={} bytes={} pack_s={:.3} last_step_calls={} dsp_us={}",
-                                stats.linears,stats.w8a8_linears,stats.cpu_linears,stats.weights_bytes,stats.pack_s,stats.calls,stats.dsp_us);
+                            eprintln!("klein DiT HMX linears={} w8a8={} CPU={} bytes={} pack_s={:.6} reserve_s={:.6} slots={} last_step_calls={} dsp_us={}",
+                                stats.linears,stats.w8a8_linears,stats.cpu_linears,stats.weights_bytes,stats.pack_s,stats.reserve_s,stats.mapped_slots,stats.calls,stats.dsp_us);
                         }
                         if stages.can_keep_transformer() {
                             stages.transformer = model

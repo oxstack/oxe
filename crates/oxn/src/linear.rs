@@ -141,6 +141,10 @@ pub struct NpuStats {
     pub unpack_s: f64,
     /// wall time spent placing linears (packing and copying into the weight buffers), seconds
     pub pack_s: f64,
+    /// Portion of pack_s spent reserving slabs, including allocation and mapping.
+    pub reserve_s: f64,
+    /// Number of mapped weight, activation, output and batch buffers.
+    pub mapped_slots: usize,
     /// Largest worker count used for a weight blob (not the pool caller's inherited CPU count).
     pub pack_threads: usize,
     pub weights_bytes: usize,
@@ -1975,6 +1979,7 @@ impl NpuCtx {
             perm,
             preferred_session,
             Some(wfmt::w8a8_env_config()),
+            None,
         )
     }
 
@@ -2000,6 +2005,7 @@ impl NpuCtx {
             perm,
             preferred_session,
             Some(wfmt::w8a8_env_config_default_safe()),
+            None,
         )
     }
 
@@ -2015,20 +2021,21 @@ impl NpuCtx {
         perm: Option<&[u32]>,
         preferred_session: Option<usize>,
     ) -> Result<Option<NpuLinear>, String> {
-        self.add_linear_q8_inner(name, q8, o, k, perm, preferred_session, None)
+        self.add_linear_q8_inner(name, q8, o, k, perm, preferred_session, None, None)
     }
 
     #[allow(clippy::too_many_arguments)]
     #[expect(clippy::manual_is_multiple_of)]
-    fn add_linear_q8_inner(
+    fn add_linear_q8_inner<'a>(
         &mut self,
         name: &str,
-        q8: &[u8],
+        q8: &'a [u8],
         o: usize,
         k: usize,
         perm: Option<&[u32]>,
         preferred_session: Option<usize>,
         w8a8_cfg: Option<wfmt::W8a8Config>,
+        queue: Option<&std::sync::mpsc::SyncSender<Q8Job<'a>>>,
     ) -> Result<Option<NpuLinear>, String> {
         if o == 0 || k == 0 || o % 32 != 0 || k % 32 != 0 {
             return self.stay_on_cpu();
@@ -2056,6 +2063,41 @@ impl NpuCtx {
                 && self.kc_for(k) % w8a8.k_blk as usize == 0
                 && self.supports_w8a8()
             {
+                if let Some(sender) = queue.filter(|_| w8a8.k_blk == 512 && w8a8.fwht64) {
+                    let fmt = DenseWFmt::W8A8 {
+                        k_blk: 512,
+                        fwht64: true,
+                        two_pass: w8a8.two_pass,
+                    };
+                    let placed = self.place_linear_fmt(
+                        name,
+                        o,
+                        k,
+                        fmt,
+                        preferred_session,
+                        1,
+                        |_, _, _, _, threads, _| Ok(threads - 1),
+                    )?;
+                    if let Some(lin) = &placed {
+                        let perm = perm.map(std::sync::Arc::<[u32]>::from);
+                        for &blob in &lin.blobs {
+                            let count = blob.nt as usize * (lin.kc / 512);
+                            for start in (0..count).step_by(16) {
+                                sender
+                                    .send(Q8Job {
+                                        q8,
+                                        k,
+                                        kc: lin.kc,
+                                        perm: perm.clone(),
+                                        blob,
+                                        records: start..(start + 16).min(count),
+                                    })
+                                    .map_err(|_| "npu: pack workers stopped")?;
+                            }
+                        }
+                    }
+                    return Ok(placed);
+                }
                 struct Q8LinearRows<'a> {
                     q8: &'a [u8],
                     o: usize,
@@ -2721,6 +2763,7 @@ impl NpuCtx {
         else {
             return self.stay_on_cpu();
         };
+        let reserve_s = t_pack.elapsed().as_secs_f64();
         let threads = self.pack_threads();
         self.packing_failed = true;
         let mut workers_used = 0;
@@ -2764,11 +2807,12 @@ impl NpuCtx {
         st.blobs += blobs.len();
         st.parts += parts.len();
         st.pack_s += t_pack.elapsed().as_secs_f64();
+        st.reserve_s += reserve_s;
         st.pack_threads = st.pack_threads.max(workers_used);
         if st.linears == 1 && !self.pack_cpus.is_empty() {
             eprintln!(
-                "oxi: npu pack: workers {workers_used}, verified CPU masks {:?}",
-                &self.pack_cpus[..workers_used]
+                "oxi: npu pack: workers {workers_used}, configured CPUs {:?}",
+                self.pack_cpus
             );
         }
         Ok(Some(NpuLinear {
@@ -3134,6 +3178,7 @@ impl NpuCtx {
     pub fn stats(&self) -> NpuStats {
         let mut stats = *self.stats.lock().expect("npu stats");
         for session in &self.sess {
+            stats.mapped_slots += session.act.len() + 1 + session.weights.len();
             for buffer in &session.act {
                 stats.allocated_bytes = stats.allocated_bytes.saturating_add(buffer.len);
             }
@@ -3146,6 +3191,7 @@ impl NpuCtx {
         }
         if let Ok(be) = self.backend.lock() {
             for cmd in be.batch_cmd.iter().flatten() {
+                stats.mapped_slots += 1;
                 stats.allocated_bytes = stats.allocated_bytes.saturating_add(cmd.len);
             }
         }
@@ -3485,6 +3531,183 @@ fn dense_readout(fmt: DenseWFmt) -> Option<(u32, u32, u32)> {
             Some((k_blk, flags, 0))
         }
         _ => None,
+    }
+}
+
+/// A bounded producer/consumer queue. Only the loader may call the backend.
+/// Worker lifetimes end before the context can be returned or dropped.
+pub struct Q8PackBatch<'ctx, 'a> {
+    ctx: &'ctx mut NpuCtx,
+    sender: Option<&'ctx std::sync::mpsc::SyncSender<Q8Job<'a>>>,
+    prefer_int8: bool,
+}
+struct Q8Job<'a> {
+    q8: &'a [u8],
+    k: usize,
+    kc: usize,
+    perm: Option<std::sync::Arc<[u32]>>,
+    blob: NpuBlob,
+    records: std::ops::Range<usize>,
+}
+impl Q8Job<'_> {
+    fn pack(self) -> Result<(), String> {
+        let Self {
+            q8,
+            k,
+            kc,
+            perm,
+            blob,
+            records,
+        } = self;
+        let perm = perm.as_deref();
+        let nt = blob.nt as usize;
+        let bytes = crate::w8a8_kblk_col_bytes(512);
+        // SAFETY: only the loader constructs jobs from its own checked,
+        // monotonically reserved blob ranges. Each record belongs to one job.
+        // Buf addresses are stable through further allocations. The scope
+        // joins before backend use for inference or release, including on error.
+        let dst = unsafe {
+            std::slice::from_raw_parts_mut(
+                blob.ptr.cast_mut().add(records.start * bytes),
+                records.len() * bytes,
+            )
+        };
+        let mut src = [0f32; 512];
+        let mut scratch = [0f32; 512];
+        for (index, rec) in records.zip(dst.chunks_exact_mut(bytes)) {
+            let kb = blob.chunk as usize * (kc / 512) + index / nt;
+            let row0 = (blob.ot0 as usize + index % nt) * tiles::TILE;
+            for nl in 0..tiles::TILE {
+                let row = perm.map_or(row0 + nl, |p| p[row0 + nl] as usize);
+                let offset = (row * (k / 32) + kb * 16) * 34;
+                for (out, b) in src
+                    .as_chunks_mut::<32>()
+                    .0
+                    .iter_mut()
+                    .zip(q8[offset..offset + 16 * 34].as_chunks::<34>().0)
+                {
+                    let d = tiles::half_to_f32(u16::from_le_bytes([b[0], b[1]]));
+                    if !d.is_finite() {
+                        return Err("npu: row contains non-finite weight".into());
+                    }
+                    for (v, &q) in out.iter_mut().zip(&b[2..]) {
+                        *v = d * (q as i8) as f32;
+                    }
+                }
+
+                wfmt::pack_w8a8_worker_row(rec, nl, &src, &mut scratch);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<'a> Q8PackBatch<'_, 'a> {
+    pub fn cpu_rows_pct(&self) -> u32 {
+        self.ctx.cpu_rows_pct()
+    }
+
+    /// Preserve placement order and CPU fallback. Only default rotated W8A8
+    /// uses the queue. Workers never retain the caller's temporary permutation.
+    pub fn offer(
+        &mut self,
+        name: &str,
+        q8: &'a [u8],
+        o: usize,
+        k: usize,
+        perm: Option<&[u32]>,
+    ) -> Result<Option<NpuLinear>, String> {
+        if !self.prefer_int8 {
+            return self.ctx.add_linear(name, q8, o, k, perm);
+        }
+        self.ctx.add_linear_q8_inner(
+            name,
+            q8,
+            o,
+            k,
+            perm,
+            None,
+            Some(wfmt::w8a8_env_config_default_safe()),
+            self.sender,
+        )
+    }
+
+    /// Reserve on the caller and pack on the other image CPUs. Returning
+    /// either the model or an error always drains the workers first.
+    pub fn load<T>(
+        mut context: Option<NpuCtx>,
+        prefer_int8: bool,
+        load: impl FnOnce(&mut Option<Q8PackBatch<'_, 'a>>) -> Result<T, String>,
+    ) -> Result<(Option<NpuCtx>, T), String> {
+        let Some(ctx) = context.as_mut() else {
+            return Ok((None, load(&mut None)?));
+        };
+        let n = ctx.pack_threads().min(ctx.pack_cpus.len());
+        if !prefer_int8 || n < 2 {
+            let value = load(&mut Some(Q8PackBatch {
+                ctx,
+                sender: None,
+                prefer_int8,
+            }))?;
+            return Ok((context, value));
+        }
+        let before = ctx.stats().pack_s;
+        let start = Instant::now();
+        let mut last = start;
+        let value = std::thread::scope(|scope| -> Result<T, String> {
+            // About three 128 MiB slabs of work, only descriptors in the queue.
+            // A shorter queue drains before the next rpcmem allocation completes.
+            let (tx, rx) = std::sync::mpsc::sync_channel::<Q8Job<'a>>(1536);
+            let rx = std::sync::Arc::new(Mutex::new(rx));
+            let mut workers = Vec::new();
+            for &cpu in &ctx.pack_cpus[1..n] {
+                let rx = rx.clone();
+                workers.push(scope.spawn(move || -> Result<Instant, String> {
+                    sched::pin_current_thread(cpu)
+                        .map_err(|e| format!("npu pack: pin CPU {cpu}: {e}"))?;
+                    #[cfg(target_os = "linux")]
+                    if sched::allowed_cpus() != 1 {
+                        return Err(format!("npu pack: CPU {cpu} affinity was not applied"));
+                    }
+                    let mut end = start;
+                    loop {
+                        let job = rx.lock().expect("pack queue").recv();
+                        let Ok(job) = job else { return Ok(end) };
+                        job.pack()?;
+                        end = Instant::now();
+                    }
+                }));
+            }
+            drop(rx);
+            let result = load(&mut Some(Q8PackBatch {
+                ctx,
+                sender: Some(&tx),
+                prefer_int8,
+            }));
+            drop(tx);
+            let mut error = None;
+            for worker in workers {
+                match worker
+                    .join()
+                    .unwrap_or_else(|_| Err("npu pack: worker panicked".into()))
+                {
+                    Ok(end) => last = last.max(end),
+                    Err(e) => error = Some(e),
+                }
+            }
+            if let Some(e) = error {
+                return Err(e);
+            }
+            result
+        })?;
+        // Include pipeline stalls and overlap once. Exclude CPU-only tail
+        // projections after the last record was delivered.
+        let mut stats = ctx.stats.lock().expect("npu stats");
+        stats.pack_s = stats
+            .pack_s
+            .max(before + last.duration_since(start).as_secs_f64());
+        drop(stats);
+        Ok((context, value))
     }
 }
 
@@ -4854,6 +5077,73 @@ mod tests {
         assert!(got_row.iter().all(|v| v.is_finite()));
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pipelined_q8_records_match_scoped_pack_across_chunks_parts_and_permutation() {
+        let cpus = sched::online_allowed_cpus();
+        let pool = sched::Pool::new(&cpus[..cpus.len().min(3)], std::time::Duration::ZERO).unwrap();
+        let (o, k) = (416, 2048);
+        let mut rng = Rng(0x51d0_7273);
+        let mut q8 = random_q8(&mut rng, o, k);
+        let perm = random_perm(&mut rng, o);
+        let rec = crate::w8a8_kblk_col_bytes(512);
+        let make = || {
+            NpuCtx::new(
+                Box::new(Emu::with_moe_caps(8 << 20, 1, crate::CAPS_ALL)),
+                NpuConfig {
+                    kc_max: 1024,
+                    ..emu_cfg(1 << 30, 3, WFmt::W8, 18 * rec)
+                },
+            )
+            .unwrap()
+            .with_pack_cpus(pool.cpus())
+        };
+        let mut reference = make();
+        let cfg = Some(wfmt::W8a8Config::safe_auto());
+        let mut refs = Vec::new();
+        let (_ctx, placed) = Q8PackBatch::load(Some(make()), true, |batch| {
+            let batch = batch.as_mut().unwrap();
+            let mut placed = Vec::new();
+            for p in [None, Some(perm.as_slice())] {
+                refs.push(
+                    reference
+                        .add_linear_q8_inner("reference", &q8, o, k, p, None, cfg, None)
+                        .unwrap()
+                        .unwrap(),
+                );
+                placed.push(
+                    batch
+                        .ctx
+                        .add_linear_q8_inner("pipelined", &q8, o, k, p, None, cfg, batch.sender)?
+                        .unwrap(),
+                );
+            }
+            Ok(placed)
+        })
+        .unwrap();
+        for (a, b) in refs.iter().zip(&placed) {
+            assert_eq!(a.blobs.len(), 4);
+            assert_eq!(a.blobs.len(), b.blobs.len());
+            for (x, y) in a.blobs.iter().zip(&b.blobs) {
+                assert_eq!(
+                    (x.slot, x.off, x.chunk, x.ot0, x.nt),
+                    (y.slot, y.off, y.chunk, y.ot0, y.nt)
+                );
+                let len = x.nt as usize * 2 * rec;
+                assert_eq!(blob_bytes(x, len), blob_bytes(y, len));
+            }
+        }
+        let last = q8.len() - 34;
+        q8[last..last + 2].copy_from_slice(&0x7c00u16.to_le_bytes());
+        let result = Q8PackBatch::load(Some(make()), true, |batch| {
+            let batch = batch.as_mut().unwrap();
+            batch
+                .ctx
+                .add_linear_q8_inner("bad", &q8, o, k, None, None, cfg, batch.sender)
+        });
+        assert!(matches!(result, Err(e) if e.contains("non-finite")));
+    }
+
     #[test]
     fn w8a8_parallel_pack_matches_reference_and_hc_chain_rejects_w8a8() {
         let (o, k, k_blk) = (128usize, 512usize, 256usize);
@@ -4979,6 +5269,7 @@ mod tests {
                 Some(&perm),
                 None,
                 Some(w8a8_cfg),
+                None,
             )
             .unwrap()
             .unwrap();
@@ -5030,6 +5321,7 @@ mod tests {
                 Some(&perm),
                 None,
                 Some(wfmt::parse_w8a8_env_default_safe(None)),
+                None,
             )
             .unwrap()
             .unwrap();
@@ -5050,6 +5342,7 @@ mod tests {
                 Some(&perm),
                 None,
                 Some(wfmt::parse_w8a8_env_default_safe(Some("off"))),
+                None,
             )
             .unwrap()
             .unwrap();
