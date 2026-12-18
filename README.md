@@ -6,16 +6,22 @@ Run Qwen4 locally on **Snapdragon X Elite Linux with 32 GiB**. In a v0.9.1 previ
 
 ## oxe v0.9.1 vs llama.cpp v1.2.0
 
-**Preview · tok/s** · Each cell shows **oxe / llama.cpp** and the speedup from the JSON medians. Higher is faster. Three passes per workload, with 4,096 uncached tokens for prefill and a repeated prompt for warm edits. LLMs use lossless decoding. Only image models offer `:fast`, `:turbo` and `:strict` modes.
+**v0.9.1 · tok/s** · Each chip and model compares **oxe v0.9.1** (with speedup from the JSON medians) directly against **llama.cpp v1.2.0** on the row below. Higher is faster. Three passes per workload, with 4,096 uncached tokens for prefill and a repeated prompt for warm edits. LLMs use lossless decoding. Only image models offer `:fast`, `:turbo` and `:strict` modes.
 
-| Hardware and model | 4K prefill | Prose | Code | Cold edit | Warm edit | Sampled |
-|---|---:|---:|---:|---:|---:|---:|
-| **Snapdragon X Elite** · Qwen4-35B-A3B UD-Q4_K_S | **402.74** / 57.11<br>7.05× | **37.63** / 2.17<br>17.31× | **42.86** / 2.21<br>19.38× | **92.68** / 2.18<br>42.52× | **123.12** / 2.18<br>56.57× | **42.12** / 2.22<br>18.95× |
-| **Snapdragon X Elite** · MiniCPM5-15B-A2.5B Q4_K_M | **592.57** / 101.34<br>5.85× | **62.85** / 4.78<br>13.15× | **61.82** / 4.94<br>12.50× | **83.16** / 4.67<br>17.81× | **154.21** / 4.67<br>33.05× | — |
-| **Snapdragon X Elite** · Nanbeige4.3-3B Q6_K | **263.00** / 49.94<br>5.27× | **27.09** / 5.38<br>5.04× | **19.83** / 5.26<br>3.77× | **43.37** / 4.67<br>9.29× | **77.59** / 4.66<br>16.66× | — |
-| **Apple M4 Pro** · Qwen4-35B-A3B UD-Q4_K_S | **651.56** / 528.09<br>1.23× | **68.80** / 43.74<br>1.57× | **71.81** / 43.62<br>1.65× | **116.71** / 43.76<br>2.67× | **152.11** / 43.54<br>3.49× | **79.59** / 43.73<br>1.82× |
-| **Apple M2** · MiniCPM5-15B-A2.5B Q4_K_M | **94.43** / 39.07<br>2.42× | **14.79** / 11.29<br>1.31× | **18.95** / 12.74<br>1.49× | **13.22** / 8.24<br>1.60× | **73.77** / 17.09<br>4.32× | — |
-| **Apple M2** · Nanbeige4.3-3B Q6_K | **45.98** / 25.70<br>1.79× | **9.01** / 6.95<br>1.30× | **17.44** / 7.27<br>2.40× | **9.45** / 6.76<br>1.40× | **37.77** / 6.80<br>5.55× | — |
+| Hardware and model | Engine | 4K prefill | Prose | Code | Cold edit | Warm edit | Sampled |
+|---|---|---:|---:|---:|---:|---:|---:|
+| **Snapdragon X Elite** · Qwen4-35B-A3B UD-Q4_K_S | **oxe v0.9.1** | **402.74** (7.05×) | **37.63** (17.31×) | **42.86** (19.38×) | **92.68** (42.52×) | **123.12** (56.57×) | **42.12** (18.95×) |
+| *Linux · 32 GiB · Hexagon v73 HMX* | llama.cpp 1.2.0 | 57.11 | 2.17 | 2.21 | 2.18 | 2.18 | 2.22 |
+| **Snapdragon X Elite** · MiniCPM5-15B-A2.5B Q4_K_M | **oxe v0.9.1** | **592.57** (5.85×) | **62.85** (13.15×) | **61.82** (12.50×) | **83.16** (17.81×) | **154.21** (33.05×) | — |
+| *Linux · 32 GiB · Hexagon v73 HMX* | llama.cpp 1.2.0 | 101.34 | 4.78 | 4.94 | 4.67 | 4.67 | — |
+| **Snapdragon X Elite** · Nanbeige4.3-3B Q6_K | **oxe v0.9.1** | **263.00** (5.27×) | **27.09** (5.04×) | **19.83** (3.77×) | **43.37** (9.29×) | **77.59** (16.66×) | — |
+| *Linux · 32 GiB · Hexagon v73 HMX* | llama.cpp 1.2.0 | 49.94 | 5.38 | 5.26 | 4.67 | 4.66 | — |
+| **Apple M4 Pro** · Qwen4-35B-A3B UD-Q4_K_S | **oxe v0.9.1** | **651.56** (1.23×) | **68.80** (1.57×) | **71.81** (1.65×) | **116.71** (2.67×) | **152.11** (3.49×) | **79.59** (1.82×) |
+| *macOS · 48 GiB · Metal* | llama.cpp 1.2.0 | 528.09 | 43.74 | 43.62 | 43.76 | 43.54 | 43.73 |
+| **Apple M2** · MiniCPM5-15B-A2.5B Q4_K_M | **oxe v0.9.1** | **94.43** (2.42×) | **14.79** (1.31×) | **18.95** (1.49×) | **13.22** (1.60×) | **73.77** (4.32×) | — |
+| *Omarchy Linux · 16 GiB* | llama.cpp 1.2.0 | 39.07 | 11.29 | 12.74 | 8.24 | 17.09 | — |
+| **Apple M2** · Nanbeige4.3-3B Q6_K | **oxe v0.9.1** | **45.98** (1.79×) | **9.01** (1.30×) | **17.44** (2.40×) | **9.45** (1.40×) | **37.77** (5.55×) | — |
+| *Omarchy Linux · 16 GiB* | llama.cpp 1.2.0 | 25.70 | 6.95 | 7.27 | 6.76 | 6.80 | — |
 
 **[Snapdragon X Elite · 12 cores · Linux · 32 GiB · Hexagon v73 HMX](https://github.com/oxstack/oxe/blob/85c667ed98c54acf44a761a53d6a85c70d0e51c0/docs/lab-notes/V091-SNAPDRAGON-X-ELITE-FINAL.md)** · Post-reboot Yoga `961776f6` matched plain oxe on 45/45 greedy requests with 0 B swap. Qwen4 held 256/256 experts per layer and peaked at **21.53 vs 24.26 GiB** server RSS, excluding separate DSP allocations. MiniCPM5 and Nanbeige used 262,144 and 131,072 positions. The [archived llama.cpp CPU runs](https://github.com/oxstack/oxe/blob/6d09d53ef9e952e95dee2e8b54281a08486249b5/docs/lab-notes/V091-SNAPDRAGON-X-ELITE-FINAL.md#text-diagnostics) used 16,384 positions on the same Yoga with matching weights and prompt IDs. That earlier session reported memory pressure after an oxe abort.
 
