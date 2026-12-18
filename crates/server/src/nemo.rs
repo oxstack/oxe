@@ -92,10 +92,7 @@ impl Engine for Nano {
         self.inner.counters()
     }
     fn decode_spec(&mut self, token: u32) -> Result<Option<(Vec<u32>, Vec<Vec<f32>>)>> {
-        let mut draft = vec![];
-        if self.depth < 4 || !self.sam.try_draft(token, 5, 4, self.depth, &mut draft) {
-            draft.clear()
-        }
+        let draft = copy_proposal(&self.sam, token, self.depth);
         let (extra, rows) = self
             .inner
             .burst(token, &draft, self.depth)
@@ -116,4 +113,26 @@ impl Engine for Nano {
         let n = self.inner.preload(hint).map_err(EngineError)?;
         Ok(format!("Nano preloaded {n} experts"))
     }
+}
+
+// A three-token copy can fill a complete MTP round. An empty proposal
+// asks burst to draft adaptively with MTP, within the same depth limit.
+fn copy_proposal(sam: &SuffixAutomaton, token: u32, depth: usize) -> Vec<u32> {
+    let mut draft = Vec::new();
+    if depth >= 3 {
+        sam.try_draft(token, 5, 3, depth, &mut draft);
+    }
+    draft
+}
+
+#[test]
+fn sam_at_mtp_depth_and_fallback() {
+    let mut sam = SuffixAutomaton::new();
+    sam.extend_slice(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 1, 2, 3, 4]);
+    assert_eq!(copy_proposal(&sam, 5, 3), [6, 7, 8]);
+    assert_eq!(copy_proposal(&sam, 5, 7), [6, 7, 8, 9, 1, 2, 3]);
+    assert!(copy_proposal(&sam, 0, 7).is_empty());
+    assert!(copy_proposal(&sam, 5, 2).is_empty());
+    sam.rewind(4);
+    assert!(copy_proposal(&sam, 5, 7).is_empty());
 }

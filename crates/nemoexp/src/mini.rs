@@ -398,7 +398,11 @@ fn write_gg(path: &Path, map: Map) {
         for n in shape.iter().rev() {
             put!(*n as u64)
         }
-        put!(if kind == "MX" { 39u32 } else { 0u32 });
+        put!(match kind {
+            "MX" => 39u32,
+            "BF16" => 30u32,
+            _ => 0u32,
+        });
         put!(data.len() as u64);
         data.extend(bytes);
         data.resize(data.len().next_multiple_of(32), 0);
@@ -662,4 +666,128 @@ fn kv_reservations_and_growth() {
     assert_eq!(session.reserved, CHUNK + 1);
     assert_eq!(arena.cache.capacity(), 115);
     assert_eq!(arena.charged, charged + KV_BYTES);
+}
+
+#[test]
+fn disk_embeddings_and_draft_prefix() {
+    let dir = tempfile::tempdir().unwrap();
+    let gg = dir.path().join("mini.gguf");
+    let (a, mut b) = fixtures();
+    let expected = a["tok_embeddings.weight"].clone();
+    b.insert("token_embd.weight".into(), expected.clone());
+    write_st(dir.path(), a);
+    write_gg(&gg, b);
+    for path in [dir.path(), gg.as_path()] {
+        let mut e = model(path, 80, false);
+        let root = &e.graph.shared.plan.root;
+        for id in 0..S.vocab {
+            let row = root.m["token_embd"].embed(id as u32).unwrap();
+            let want: Row = expected.2[id * 64..][..64]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|v| half::bf16::from_le_bytes(*v).to_f32())
+                .collect();
+            assert_eq!(bits(&row), bits(&want));
+        }
+        assert!(root.m["token_embd"].embed(S.vocab as u32).is_err());
+        let x = vec![vec![0.5; S.d]];
+        let head = &root.m["output"];
+        assert_eq!(bits(&head.prefix(&x, 3)[0]), bits(&head.apply(&x)[0])[..3]);
+        e.draft_vocab = 1;
+        let prompt = [3, 4, 5];
+        e.prefill(&prompt).unwrap();
+        let (extra, rows) = e.burst(0, &[], 3).unwrap();
+        assert_eq!(extra.len(), 3);
+        e.reset();
+        e.prefill(&prompt).unwrap();
+        for row in rows {
+            assert_eq!(bits(&row), bits(&e.prefill(&[0]).unwrap()));
+        }
+    }
+}
+
+#[test]
+fn draft_never_mutates_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    let mut e = model(dir.path(), 80, true);
+    e.prefill(&[1, 2, 3]).unwrap();
+    let shared = e.shared();
+    let mut arena = shared.lock().unwrap();
+    let cache = &mut arena.cache;
+    let x = vec![e.last.clone()];
+    for n in [0, 8, 16] {
+        let mut jobs = vec![];
+        for id in 0..n {
+            jobs.push((
+                40 * S.experts + id,
+                1,
+                shared.plan.blocks[40].1.experts[id].clone(),
+            ));
+        }
+        if n > 0 {
+            *cache = Cache::new(S, 80).unwrap();
+            cache.preload(&jobs).unwrap();
+        }
+        let before = cache.profile();
+        let h = shared
+            .pool
+            .install(|| e.graph.mtp(cache, &[0], &x, true))
+            .unwrap();
+        assert!(h[0].iter().all(|x| x.is_finite()));
+        assert_eq!(cache.profile(), before);
+        e.truncate(3);
+    }
+}
+
+#[test]
+fn scratch_reset_and_rejection() {
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    let mut spec = model(dir.path(), 80, true);
+    let mut plain = model(dir.path(), 80, true);
+    spec.draft_vocab = 1;
+    for _ in 0..2 {
+        spec.reset();
+        plain.reset();
+        for copy in [&[1, 2][..], &[0, 0, 1], &[0, 0, 0]] {
+            spec.burst(0, copy, 3).unwrap();
+            spec.rewind(0).unwrap();
+            assert!(spec.bank == plain.bank);
+            assert_eq!(bits(&spec.last), bits(&plain.last));
+            assert_eq!(spec.tokens(), plain.tokens());
+            let (_, rows) = spec.burst(0, copy, 3).unwrap();
+            for row in rows {
+                assert_eq!(bits(&row), bits(&plain.prefill(&[0]).unwrap()));
+            }
+            assert!(spec.bank == plain.bank);
+        }
+        let (_, rows) = spec.burst(0, &[], 3).unwrap();
+        for row in rows {
+            assert_eq!(bits(&row), bits(&plain.prefill(&[0]).unwrap()));
+        }
+    }
+}
+
+#[test]
+fn cold_winner_rejects_hot_proposal() {
+    let dir = tempfile::tempdir().unwrap();
+    let gg = dir.path().join("mini.gguf");
+    let (_, mut b) = fixtures();
+    let mut head = vec![0.; S.vocab * S.d];
+    head[(S.vocab - 1) * S.d..].fill(1.);
+    b.get_mut("output.weight").unwrap().2 = floats(&head);
+    write_gg(&gg, b);
+    let mut e = model(&gg, 80, false);
+    let mut plain = model(&gg, 80, false);
+    e.draft_vocab = 1;
+    e.prefill(&[3, 4, 5]).unwrap();
+    plain.prefill(&[3, 4, 5]).unwrap();
+    let (extra, rows) = e.burst(0, &[], 3).unwrap();
+    assert!(extra.is_empty());
+    assert_eq!(e.counters(), (3, 0));
+    assert_eq!(winner(&rows[0]), 15);
+    assert_eq!(bits(&rows[0]), bits(&plain.prefill(&[0]).unwrap()));
+    assert!(e.bank == plain.bank);
 }

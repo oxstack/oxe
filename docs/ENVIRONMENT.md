@@ -26,6 +26,7 @@ The supervisor passes through explicit `OMP_NUM_THREADS`, `KMP_BLOCKTIME`,
 |---|---|---|---|---|
 | `OXE_WITH_MODEL` | install.sh | unset (engine only), `auto`, `qwen4`, `minicpm5` or `nanbeige` | Download and register a target and companion. `--with-model` takes priority. | option |
 | `OXE_NEMO_DENSE_QUANT` | nemoexp/src/weights.rs | `bf16` (default) or `q8_0` | Nano reference preserves checkpoint precision. Compact mode packs BF16 projections and output into signed block-32 weights with FP32 scales and quantizes their inputs and routed w1 inputs. Embeddings, router, norms and residuals retain reference precision. Compare plain and speculative decoding within each backend. | experiment |
+| `OXE_NEMO_DRAFT_VOCAB` | nemoexp/src/engine.rs | 32768 by default, 0 for full vocabulary | Score the first N Tekken IDs (special tokens followed by merge ranks) for MTP proposals and their confidence gate. Capped at vocabulary size. Target verification always scores every ID. | tuning |
 | `OXE_NEMO_THREADS` | nemoexp/src/engine.rs | 1–64, default available CPUs (up to 64) | Persistent Nano compute pool for packing, dense projections, mixers, routed experts and the vocabulary head. | tuning |
 | `OXE_MODEL_DIR` | install.sh, oxe pull | directory | Legacy fallback when `OXE_MODELS_DIR` is unset. | option |
 | `OXE_MODELS_DIR` | install.sh, oxe pull, oxe run | directory, default `${XDG_DATA_HOME:-$HOME/.local/share}/oxe/models` | Store each model in its own subdirectory. CLI `--dir` and installer `--model-dir` take priority. | option |

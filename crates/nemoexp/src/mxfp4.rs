@@ -1,4 +1,5 @@
 //! GGML MXFP4 rows. A partial final block still occupies 17 bytes.
+use rayon::prelude::*;
 const LUT: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
 
 #[inline]
@@ -108,6 +109,9 @@ fn integer_ref(block: &[u8], v: &[i8]) -> i32 {
 }
 
 pub fn squared_relu(x: f32) -> f32 {
+    if x <= 0. {
+        return 0.;
+    }
     let u = (16. * (x / 16.).tanh()).max(0.);
     u * u
 }
@@ -194,39 +198,50 @@ pub(crate) fn apply(
     if a.len() != hidden || y.len() != outputs {
         return Err("invalid w2 buffers");
     }
-    let mut zeros = hidden;
-    y.fill(0.);
-    for (b, values) in a.chunks(32).enumerate() {
-        // Iterate set bits from least to most significant to preserve
-        // dense addition order without rescanning zeros for each tile.
-        let active = values
-            .iter()
-            .enumerate()
-            .fold(0u32, |mask, (j, &v)| mask | (u32::from(v != 0.) << j));
-        zeros -= active.count_ones() as usize;
-        if active == 0 {
-            continue;
-        }
-        for (tile, out) in y.as_chunks_mut::<32>().0.iter_mut().enumerate() {
-            let start = b * outputs + tile * 32;
-            let scales: [f32; 32] = std::array::from_fn(|i| scale(scales[start + i]));
-            let mut remaining = active;
-            while remaining != 0 {
-                let j = remaining.trailing_zeros() as usize;
-                remaining &= remaining - 1;
-                let v = values[j];
-                let p = (b * 32 + j) * (outputs / 2) + tile * 16;
-                let code = &codes[p..p + 16];
-                #[cfg(target_arch = "aarch64")]
-                neon::axpy(code, &scales, v, out);
-                #[cfg(not(target_arch = "aarch64"))]
-                for i in 0..32 {
-                    let c = (code[i % 16] >> (4 * (i / 16))) & 15;
-                    out[i] += LUT[c as usize] as f32 * scales[i] * v;
+    let masks: Vec<_> = a
+        .chunks(32)
+        .map(|values| {
+            values
+                .iter()
+                .enumerate()
+                .fold(0u32, |mask, (j, &v)| mask | (u32::from(v != 0.) << j))
+        })
+        .collect();
+    let zeros = hidden - masks.iter().map(|m| m.count_ones() as usize).sum::<usize>();
+    y.par_chunks_mut(32)
+        .with_min_len(3)
+        .enumerate()
+        .for_each(|(tile, dst)| {
+            #[cfg(target_arch = "aarch64")]
+            let mut acc = neon::zero_tile();
+            #[cfg(not(target_arch = "aarch64"))]
+            let mut acc = [0.; 32];
+            for (b, &active) in masks.iter().enumerate() {
+                if active == 0 {
+                    continue;
+                }
+                let start = b * outputs + tile * 32;
+                let factors = std::array::from_fn::<_, 32, _>(|i| scale(scales[start + i]));
+                let mut mask = active;
+                while mask != 0 {
+                    let j = b * 32 + mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    let p = j * (outputs / 2) + tile * 16;
+                    let code = &codes[p..p + 16];
+                    #[cfg(target_arch = "aarch64")]
+                    neon::axpy(code, &factors, a[j], &mut acc);
+                    #[cfg(not(target_arch = "aarch64"))]
+                    for i in 0..32 {
+                        let c = (code[i % 16] >> (4 * (i / 16))) & 15;
+                        acc[i] += LUT[c as usize] as f32 * factors[i] * a[j];
+                    }
                 }
             }
-        }
-    }
+            #[cfg(target_arch = "aarch64")]
+            neon::store_tile(acc, dst);
+            #[cfg(not(target_arch = "aarch64"))]
+            dst.copy_from_slice(&acc);
+        });
     Ok(zeros)
 }
 
@@ -320,28 +335,62 @@ mod neon {
             vaddvq_f32(acc)
         }
     }
-    #[inline]
-    pub(super) fn axpy(code: &[u8], s: &[f32; 32], v: f32, out: &mut [f32; 32]) {
+    type Tile = [float32x4_t; 8];
+    pub(super) fn zero_tile() -> Tile {
+        // SAFETY: NEON is baseline on AArch64.
+        unsafe { [vdupq_n_f32(0.); 8] }
+    }
+    pub(super) fn store_tile(acc: Tile, dst: &mut [f32]) {
+        for (chunk, v) in dst.as_chunks_mut::<4>().0.iter_mut().zip(acc) {
+            // SAFETY: each destination contains four floats.
+            unsafe { vst1q_f32(chunk.as_mut_ptr(), v) }
+        }
+    }
+    #[inline(always)]
+    pub(super) fn axpy(code: &[u8], s: &[f32; 32], v: f32, out: &mut Tile) {
         assert_eq!(code.len(), 16);
-        // SAFETY: one complete code tile and four floats per scale/output slice.
+        // SAFETY: complete code tile and four scales per vector.
         unsafe {
             let q = unpack(code.as_ptr());
-            // Spell out all eight groups so LLVM retains the decoded tile in
-            // registers even when this loop is inlined into a sparse walk.
-            let mut update = |i: usize| {
-                let scale = vld1q_f32(s[i * 4..].as_ptr());
-                let y = out[i * 4..].as_mut_ptr();
-                let weight = vmulq_f32(q[i], scale);
-                vst1q_f32(y, vaddq_f32(vld1q_f32(y), vmulq_n_f32(weight, v)));
-            };
-            update(0);
-            update(1);
-            update(2);
-            update(3);
-            update(4);
-            update(5);
-            update(6);
-            update(7);
+            for ((dst, w), factor) in out.iter_mut().zip(q).zip(s.as_chunks::<4>().0) {
+                let weight = vmulq_f32(w, vld1q_f32(factor.as_ptr()));
+                *dst = vaddq_f32(*dst, vmulq_n_f32(weight, v));
+            }
+        }
+    }
+    #[target_feature(enable = "neon,dotprod")]
+    pub(super) unsafe fn four_dot(rows: [&[u8]; 4], x: &Input<'_>) -> [f32; 4] {
+        let mut acc = [0.; 4];
+        let table = vreinterpretq_u8_s8(vld1q_s8(LUT.as_ptr()));
+        for (j, v) in x.blocks.iter().enumerate() {
+            let a = vld1q_s8(v.values.as_ptr());
+            let b = vld1q_s8(v.values[16..].as_ptr());
+            for (dst, row) in acc.iter_mut().zip(rows) {
+                let block = &row.as_chunks::<17>().0[j];
+                let bytes = vld1q_u8(block[1..].as_ptr());
+                let lo = vreinterpretq_s8_u8(vqtbl1q_u8(table, vandq_u8(bytes, vdupq_n_u8(15))));
+                let hi = vreinterpretq_s8_u8(vqtbl1q_u8(table, vshrq_n_u8::<4>(bytes)));
+                let n = vaddvq_s32(vdotq_s32(vdotq_s32(vdupq_n_s32(0), lo, a), hi, b));
+                *dst += (n as f32 * scale(block[0])) * v.scale;
+            }
+        }
+        acc
+    }
+    pub(super) fn four_float(rows: [&[u8]; 4], x: &[f32]) -> [f32; 4] {
+        // SAFETY: fixed chunks bound all activation and code loads.
+        unsafe {
+            let mut acc = [vdupq_n_f32(0.); 4];
+            for (j, block) in x.as_chunks::<32>().0.iter().enumerate() {
+                let a: [_; 8] =
+                    std::array::from_fn(|i| vld1q_f32(block.as_chunks::<4>().0[i].as_ptr()));
+                for (dst, row) in acc.iter_mut().zip(rows) {
+                    let b = &row.as_chunks::<17>().0[j];
+                    for (q, v) in unpack(b[1..].as_ptr()).into_iter().zip(a) {
+                        *dst = vaddq_f32(*dst, vmulq_f32(vmulq_n_f32(q, scale(b[0])), v));
+                    }
+                }
+            }
+            acc.map(|v| vaddvq_f32(v))
         }
     }
 }
@@ -384,43 +433,87 @@ pub(crate) fn expert(
         }
         return (rows, total);
     }
-    let mut a = vec![vec![0.; s.hidden]; inputs.len()];
     let mut zeros = inputs.len() * s.hidden;
-    let compact = !inputs[0].blocks.is_empty();
+    let stride = s.latent / 32 * 17;
+    let mut a = vec![vec![0.; s.hidden]; inputs.len()];
     #[cfg(target_arch = "aarch64")]
     let dotprod = std::arch::is_aarch64_feature_detected!("dotprod");
-    for (i, row) in up.chunks_exact(s.latent / 32 * 17).enumerate() {
-        let mut sums = [0.; 8];
-        if compact {
-            if let [input] = inputs {
-                for (b, v) in row.as_chunks::<17>().0.iter().zip(&input.blocks) {
-                    sums[0] += (integer_dot(b, &v.values) as f32 * scale(b[0])) * v.scale;
-                }
-            } else {
-                #[cfg(target_arch = "aarch64")]
-                if dotprod {
-                    // SAFETY: feature checked, fixed blocks are complete.
-                    unsafe { neon::batch_dot(row, inputs, &mut sums) }
+    if let [x] = inputs {
+        a[0].par_chunks_mut(4)
+            .with_min_len(64)
+            .enumerate()
+            .for_each(|(i, dst)| {
+                let rows: [&[u8]; 4] =
+                    std::array::from_fn(|k| &up[(4 * i + k) * stride..][..stride]);
+                let sums = if x.blocks.is_empty() {
+                    #[cfg(target_arch = "aarch64")]
+                    {
+                        neon::four_float(rows, x.x)
+                    }
+                    #[cfg(not(target_arch = "aarch64"))]
+                    {
+                        let mut acc = [[0.; 4]; 4];
+                        for (j, &v) in x.x.iter().enumerate() {
+                            for (sum, row) in acc.iter_mut().zip(rows) {
+                                let b = &row[j / 32 * 17..];
+                                sum[j % 4] += dequant(b[0], nibble(b, j % 32)) * v;
+                            }
+                        }
+                        acc.map(|[a, b, c, d]| (a + b) + (c + d))
+                    }
                 } else {
-                    batch_scalar(row, inputs, &mut sums)
+                    #[cfg(target_arch = "aarch64")]
+                    if dotprod {
+                        // SAFETY: runtime feature check and complete MX and activation blocks.
+                        let sums = unsafe { neon::four_dot(rows, x) };
+                        dst.copy_from_slice(&sums.map(squared_relu));
+                        return;
+                    }
+                    let mut sums = [0.; 4];
+                    for (j, v) in x.blocks.iter().enumerate() {
+                        for (sum, row) in sums.iter_mut().zip(rows) {
+                            let b = &row.as_chunks::<17>().0[j];
+                            *sum += (integer_ref(b, &v.values) as f32 * scale(b[0])) * v.scale;
+                        }
+                    }
+                    sums
+                };
+                dst.copy_from_slice(&sums.map(squared_relu));
+            });
+    } else {
+        let sums: Vec<_> = up
+            .par_chunks_exact(stride)
+            .with_min_len(256)
+            .map(|row| {
+                let mut sums = [0.; 8];
+                if !inputs[0].blocks.is_empty() {
+                    #[cfg(target_arch = "aarch64")]
+                    if dotprod {
+                        // SAFETY: feature checked, fixed blocks are complete.
+                        unsafe { neon::batch_dot(row, inputs, &mut sums) }
+                    } else {
+                        batch_scalar(row, inputs, &mut sums)
+                    }
+                    #[cfg(not(target_arch = "aarch64"))]
+                    batch_scalar(row, inputs, &mut sums);
+                } else {
+                    #[cfg(target_arch = "aarch64")]
+                    neon::shared_row(row, inputs, &mut sums);
+                    #[cfg(not(target_arch = "aarch64"))]
+                    for (dst, v) in sums.iter_mut().zip(inputs) {
+                        *dst = scalar(row, v.x)
+                    }
                 }
-                #[cfg(not(target_arch = "aarch64"))]
-                batch_scalar(row, inputs, &mut sums);
+                for v in &mut sums[..inputs.len()] {
+                    *v = squared_relu(*v);
+                }
+                sums
+            })
+            .collect();
+        for (i, row) in sums.into_iter().enumerate() {
+            for (lane, v) in a.iter_mut().zip(row) {
+                lane[i] = v;
             }
-        } else {
-            #[cfg(target_arch = "aarch64")]
-            if let [input] = inputs {
-                sums[0] = neon::row_dot(row, input.x)
-            } else {
-                neon::shared_row(row, inputs, &mut sums)
-            }
-            #[cfg(not(target_arch = "aarch64"))]
-            for (dst, v) in sums.iter_mut().zip(inputs) {
-                *dst = scalar(row, v.x)
-            }
-        }
-        for (lane, sum) in a.iter_mut().zip(sums) {
-            lane[i] = squared_relu(sum);
         }
     }
     let mut out = vec![vec![0.; s.latent]; inputs.len()];
@@ -429,38 +522,55 @@ pub(crate) fn expert(
         zeros = apply(s.hidden, s.latent, scales, codes, &a[0], &mut out[0]).unwrap();
     } else {
         // Visit the union of nonzero neurons once, in increasing order.
-        for (b, scale_row) in scales.chunks_exact(s.latent).enumerate() {
-            let mut active = 0u32;
-            for lane in &a {
-                let mut mask = 0u32;
-                for (j, &v) in lane[b * 32..][..32].iter().enumerate() {
-                    mask |= u32::from(v != 0.) << j;
+        let masks: Vec<_> = (0..s.hidden / 32)
+            .map(|b| {
+                let mut active = 0u32;
+                for lane in &a {
+                    let mut mask = 0u32;
+                    for (j, &v) in lane[b * 32..][..32].iter().enumerate() {
+                        mask |= u32::from(v != 0.) << j;
+                    }
+                    zeros -= mask.count_ones() as usize;
+                    active |= mask;
                 }
-                zeros -= mask.count_ones() as usize;
-                active |= mask;
-            }
-            if active == 0 {
-                continue;
-            }
-            for (tile, sc) in scale_row.as_chunks::<32>().0.iter().enumerate() {
-                let factors = sc.map(scale);
-                let mut mask = active;
-                while mask != 0 {
-                    let j = b * 32 + mask.trailing_zeros() as usize;
-                    mask &= mask - 1;
-                    let code = &codes[j * s.latent / 2 + tile * 16..][..16];
-                    let weights: [f32; 32] = std::array::from_fn(|i| {
-                        let c = (code[i % 16] >> (4 * (i / 16))) & 15;
-                        LUT[c as usize] as f32 * factors[i]
-                    });
-                    for (lane, y) in a.iter().zip(&mut out) {
-                        if lane[j] != 0. {
-                            for (dst, w) in y[tile * 32..][..32].iter_mut().zip(weights) {
-                                *dst += w * lane[j]
+                active
+            })
+            .collect();
+        let tiles: Vec<_> = (0..s.latent / 32)
+            .into_par_iter()
+            .with_min_len(3)
+            .map(|tile| {
+                let mut acc = [[0.; 32]; 8];
+                for (b, &active) in masks.iter().enumerate() {
+                    if active == 0 {
+                        continue;
+                    }
+                    let sc = &scales.as_chunks::<32>().0[b * s.latent / 32 + tile];
+                    let factors = sc.map(scale);
+                    let mut mask = active;
+                    while mask != 0 {
+                        let j = b * 32 + mask.trailing_zeros() as usize;
+                        mask &= mask - 1;
+                        let code = &codes[j * s.latent / 2 + tile * 16..][..16];
+                        let weights: [f32; 32] = std::array::from_fn(|i| {
+                            let c = (code[i % 16] >> (4 * (i / 16))) & 15;
+                            LUT[c as usize] as f32 * factors[i]
+                        });
+                        for (lane, y) in a.iter().zip(&mut acc) {
+                            if lane[j] != 0. {
+                                for (dst, w) in y.iter_mut().zip(weights) {
+                                    *dst += w * lane[j]
+                                }
                             }
                         }
                     }
                 }
+                acc
+            })
+            .collect();
+        for (tile, values) in tiles.into_iter().enumerate() {
+            for (dst, v) in out.iter_mut().zip(values) {
+                dst[tile * 32..][..32].copy_from_slice(&v);
             }
         }
     }
@@ -546,6 +656,48 @@ mod tests {
                         .all(|(a, b)| a.to_bits() == b.to_bits()));
                 }
                 assert_eq!(zeros, expected);
+            }
+        }
+    }
+    #[test]
+    fn parallel_tiles_match_serial_reference() {
+        let s = crate::Shape {
+            latent: 192,
+            hidden: 512,
+            ..crate::NANO
+        };
+        let up = weights(s.latent, s.hidden);
+        let down = weights(s.hidden, s.latent);
+        let mut packed = vec![0; down.len()];
+        PackedW2::pack(&down, s.hidden, s.latent)
+            .unwrap()
+            .store(&mut packed);
+        let x = acts(s.latent, 3);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        for compact in [false, true] {
+            let input = Input::new(&x, compact);
+            let mut a = vec![0.; s.hidden];
+            if compact {
+                let bytes: Vec<_> = input.blocks.iter().flat_map(|b| b.values).collect();
+                let scales: Vec<_> = input.blocks.iter().map(|b| b.scale).collect();
+                gemv_i8(&up, &bytes, &scales, &mut a).unwrap();
+            } else {
+                gemv_ref(&up, &x, &mut a).unwrap();
+            }
+            for v in &mut a {
+                let u = (16. * (*v / 16.).tanh()).max(0.);
+                *v = u * u;
+            }
+            let mut y = vec![0.; s.latent];
+            dense_w2(&down, &a, &mut y).unwrap();
+            for n in [1, 3] {
+                let (out, _) = pool.install(|| expert(&up, &packed, &vec![&input; n], s));
+                for row in out {
+                    assert!(row.iter().zip(&y).all(|(a, b)| a.to_bits() == b.to_bits()));
+                }
             }
         }
     }
