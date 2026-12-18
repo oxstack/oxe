@@ -32,6 +32,7 @@ impl Nano {
                 ctx,
                 available,
                 kv_grow,
+                max_depth,
                 available_memory,
             )
             .map_err(EngineError)?,
@@ -110,6 +111,10 @@ impl Engine for Nano {
         Some(self.inner.profile())
     }
     fn apply_warm_hint(&mut self, hint: &[u8]) -> Result<String> {
+        if !hint.starts_with(b"NEMOLF01") {
+            self.inner.warm(hint).map_err(EngineError)?;
+            return Ok("Nano queued legacy hotset".into());
+        }
         let n = self.inner.preload(hint).map_err(EngineError)?;
         Ok(format!("Nano preloaded {n} experts"))
     }
@@ -135,4 +140,25 @@ fn sam_at_mtp_depth_and_fallback() {
     assert!(copy_proposal(&sam, 5, 2).is_empty());
     sam.rewind(4);
     assert!(copy_proposal(&sam, 5, 7).is_empty());
+}
+
+#[test]
+fn replay_legacy_hotset_and_lfu_profile() {
+    let mut nano = Nano {
+        max_depth: 3,
+        depth: 3,
+        inner: nemoexp::mini_engine(),
+        sam: SuffixAutomaton::new(),
+        logits: vec![],
+    };
+    nano.prefill(&[1, 2, 3]).unwrap();
+    let legacy = nano.inner.hint();
+    let profile = nano.warm_hint().unwrap();
+    assert!(!legacy.is_empty());
+    assert!(profile.starts_with(b"NEMOLF01"));
+    nano.inner = nemoexp::mini_engine();
+    nano.apply_warm_hint(&legacy).unwrap();
+    nano.apply_warm_hint(&profile).unwrap();
+    assert_eq!(nano.inner.hint().len(), legacy.len());
+    assert!(nano.apply_warm_hint(b"NEMOLF01bad!").is_err());
 }
