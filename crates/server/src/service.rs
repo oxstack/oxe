@@ -212,6 +212,12 @@ impl<E: Engine> State<E> {
         let diag = worker.diag;
         let fair = crate::fair::Fair::from_env();
         let batch = crate::batch::BatchCoordinator::from_env();
+        #[cfg(feature = "flash")]
+        let batch = {
+            let mut batch = batch;
+            batch.enable_qwen4(&worker.engine);
+            batch
+        };
         // Explicit FIFO must not fall through to automatic multi-slot batching.
         // Keep explicit native batching available on engines that support it.
         if fair.quantum().is_none() {

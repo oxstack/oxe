@@ -628,6 +628,7 @@ mod tests {
     }
     /// R4 gemv through the crate's own FFI is bitwise equal to the NEON vec_dot on the file layout.
     #[test]
+    #[cfg(target_arch = "aarch64")]
     fn r4_gemv_bitwise_vs_vec_dot() {
         for (w, d_off) in [(W::Iq2S, 0usize), (W::Iq3Xxs, 0usize)] {
             let (k, rows) = (2560usize, 64usize);
@@ -676,6 +677,7 @@ mod tests {
 
     /// R4 gemm4 (4 tokens per call, i8mm) is bitwise equal to the NEON vec_dot per (row, token).
     #[test]
+    #[cfg(target_arch = "aarch64")]
     fn r4_gemm4_bitwise_vs_vec_dot() {
         assert!(
             unsafe { ggml_cpu_expert_r4_has_gemm() },
@@ -755,12 +757,14 @@ mod tests {
 
     /// PREFILL: the 8-token tile paths (IQ2_S, IQ3_XXS) are bitwise equal to the NEON vec_dot per (row, token), incl. partial groups.
     #[test]
+    #[cfg(target_arch = "aarch64")]
     fn pf_expert_rows_bitwise() {
         for w in [W::Iq2S, W::Iq3Xxs] {
             pf_rows_case(w);
         }
     }
 
+    #[cfg(target_arch = "aarch64")]
     fn pf_rows_case(w: W) {
         let (k, rows, nt) = (2560usize, 64usize, 19usize);
         let rb = w.row_bytes(k);
@@ -891,6 +895,7 @@ mod tests {
 
     /// PREFILL: the 8-token IQ4_NL down tile is bitwise equal to the NEON vec_dot per (row, token).
     #[test]
+    #[cfg(target_arch = "aarch64")]
     fn pf_expert_down_bitwise() {
         let w = W::Iq4Nl;
         let (k, rows, nt) = (640usize, 96usize, 21usize);
@@ -1235,6 +1240,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_arch = "aarch64")]
     fn iq4xs_vl_and_pf_bitwise() {
         let k = 2048usize;
         let rows = 32usize;
