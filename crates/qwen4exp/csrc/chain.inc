@@ -150,6 +150,7 @@ static ggml_status chain_compute(fg_ctx *c,ggml_cgraph *gf,int rows,unsigned bas
     if(!fg_metal_chain(layers.data(),40,rows,base,&ple,input,static_cast<float *>(result->data),hidden!=nullptr,
                        t.buf.data(),t.active ? t.n_taps : 0,t.active ? t.last_skip : 0,t.tap_mode))
         return base ? GGML_STATUS_FAILED : (status==GGML_STATUS_SUCCESS ? full() : status);
+    c->invalidate_bounds();
     return run(limit,nn);
 }
 

@@ -37,6 +37,13 @@ pub struct LaunchPlan {
 }
 
 pub(crate) fn resolve(binary: &str) -> Option<PathBuf> {
+    let path = PathBuf::from(binary);
+    if path.is_absolute() {
+        return path
+            .metadata()
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            .then_some(path);
+    }
     env::split_paths(&env::var_os("PATH")?)
         .filter(|p| p.is_absolute())
         .map(|p| p.join(binary))

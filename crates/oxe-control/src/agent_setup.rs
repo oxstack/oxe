@@ -66,6 +66,8 @@ pub struct Options {
     pub url: String,
     pub model: String,
     pub mcp: bool,
+    #[serde(default)]
+    pub mcp_command: Option<String>,
 }
 impl Default for Options {
     fn default() -> Self {
@@ -73,6 +75,7 @@ impl Default for Options {
             url: "http://127.0.0.1:8090".into(),
             model: "qwen4".into(),
             mcp: true,
+            mcp_command: None,
         }
     }
 }
@@ -112,7 +115,8 @@ fn specs(agent: Agent, o: &Options) -> Result<Vec<Spec>> {
     let base = format!("http://{}", endpoint(&o.url)?);
     let api = format!("{base}/v1");
     let model = select(&[&o.model], Some(&o.model), None)?;
-    let mut server = json!({"command":"oxe","args":["mcp","--endpoint",base]});
+    let command = o.mcp_command.as_deref().unwrap_or("oxe");
+    let mut server = json!({"command":command,"args":["mcp","--endpoint",base]});
     let mut add = match agent {
         Agent::ClaudeCode => {
             json!({"env":{"ANTHROPIC_BASE_URL":base,"ANTHROPIC_API_KEY":"oxe-local","ANTHROPIC_MODEL":model}})
@@ -142,10 +146,10 @@ fn specs(agent: Agent, o: &Options) -> Result<Vec<Spec>> {
             }
             Agent::Opencode => {
                 add["mcp"] =
-                    json!({"oxe":{"type":"local","command":["oxe","mcp","--endpoint",base]}})
+                    json!({"oxe":{"type":"local","command":[command,"mcp","--endpoint",base]}})
             }
             Agent::Continue => {
-                add["mcpServers"] = json!([{"name":"OXE","command":"oxe","args":server["args"]}])
+                add["mcpServers"] = json!([{"name":"OXE","command":command,"args":server["args"]}])
             }
         }
     }
@@ -726,8 +730,9 @@ pub fn check(a: Agent, expected: Option<&Options>, live: bool) -> Result<Report>
     if !tx.installed {
         return Err("no oxe installation found".into());
     }
-    if tx.options.mcp && resolve("oxe").is_none() {
-        return Err("MCP command oxe is missing from PATH".into());
+    let command = tx.options.mcp_command.as_deref().unwrap_or("oxe");
+    if tx.options.mcp && resolve(command).is_none() {
+        return Err(format!("MCP command {command} is unavailable"));
     }
     if live {
         check_live(&tx.options)?;
@@ -789,6 +794,32 @@ fn check_model(bytes: &[u8], model: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn arcade_sibling_command_survives_setup_snapshot() {
+        let command = "/Applications/Oxe Arcade.app/Contents/MacOS/oxe";
+        let options = Options {
+            mcp_command: Some(command.into()),
+            ..Default::default()
+        };
+        let restored = serde_json::from_value(serde_json::to_value(options).unwrap()).unwrap();
+        for (agent, pointer) in [
+            (Agent::ClaudeCode, "/mcpServers/oxe/command"),
+            (Agent::Cursor, "/mcpServers/oxe/command"),
+            (Agent::Codex, "/mcp_servers/oxe/command"),
+            (Agent::Opencode, "/mcp/oxe/command/0"),
+            (Agent::Continue, "/mcpServers/0/command"),
+        ] {
+            assert!(
+                specs(agent, &restored).unwrap().iter().any(|spec| spec
+                    .add
+                    .pointer(pointer)
+                    .and_then(Value::as_str)
+                    == Some(command)),
+                "{agent:?}"
+            );
+        }
+    }
 
     #[test]
     fn codex_conflict_names_key_and_resolution_without_disclosing_value() {

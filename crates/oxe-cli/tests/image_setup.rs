@@ -110,7 +110,7 @@ fn gguf(path: &std::path::Path, arch: &str, tensors: Vec<(String, Vec<u64>)>) {
         .unwrap();
 }
 #[test]
-fn klein_dry_run_then_register_once() {
+fn klein_dry_run_register_remove_and_register_again() {
     use image_spec::{families, Variant};
     use std::io::Write;
     let root = tempfile::tempdir().unwrap();
@@ -130,8 +130,7 @@ fn klein_dry_run_then_register_once() {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_oxe"));
         cmd.env("XDG_CONFIG_HOME", &config)
             .args(["image", "add"])
-            .arg(&dit)
-            .args(["--alias", "art"]);
+            .arg(&dit);
         if dry {
             cmd.arg("--dry-run");
         }
@@ -221,7 +220,7 @@ fn klein_dry_run_then_register_once() {
     write_vae(&header);
     let dry = run(true);
     assert!(
-        String::from_utf8_lossy(&dry.stdout).contains("would register art"),
+        String::from_utf8_lossy(&dry.stdout).contains("would register flux2-klein"),
         "{dry:?}"
     );
     assert!(!config.exists());
@@ -230,7 +229,22 @@ fn klein_dry_run_then_register_once() {
     let catalog = config.join("oxe/models.toml");
     let saved = fs::read_to_string(&catalog).unwrap();
     assert!(saved.contains("turbo_mode = true"));
-    assert!(saved.contains("art") && saved.contains("manifest.json"));
+    assert!(saved.contains("flux2-klein") && saved.contains("manifest.json"));
     assert!(!run(false).status.success());
+    assert_eq!(saved, fs::read_to_string(&catalog).unwrap());
+    let removed = Command::new(env!("CARGO_BIN_EXE_oxe"))
+        .env("XDG_CONFIG_HOME", &config)
+        .args(["models", "rm", "flux2-klein"])
+        .output()
+        .unwrap();
+    assert!(removed.status.success(), "{removed:?}");
+    let manifest = config.join("oxe/images/flux2-klein/manifest.json");
+    let generated = fs::read(&manifest).unwrap();
+    fs::write(&manifest, b"unrelated file").unwrap();
+    assert!(!run(false).status.success());
+    assert_eq!(fs::read(&manifest).unwrap(), b"unrelated file");
+    fs::write(&manifest, generated).unwrap();
+    let again = run(false);
+    assert!(again.status.success(), "{again:?}");
     assert_eq!(saved, fs::read_to_string(catalog).unwrap());
 }

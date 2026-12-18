@@ -299,7 +299,7 @@ extern "C" bool fg_metal_chain(RecurrentLayer *layers,unsigned count,unsigned ro
         start("hc_init",{mixed,res}); flat(rows*2048);
         auto emb=[dev newBufferWithLength:size_t(rows)*2048*4 options:MTLResourceStorageModeShared];
         auto gathered=[dev newSharedEvent];
-        if(!emb || !gathered || !ple->gather) return false;
+        if(!emb || !gathered || !ple->gather) { [enc endEncoding]; return false; }
         Buffer pending[40][4]={};
         Buffer history[40]={},state[40]={};
         for(unsigned l=0;l<count && ok;++l) {
@@ -400,7 +400,7 @@ extern "C" bool fg_metal_chain(RecurrentLayer *layers,unsigned count,unsigned ro
                 history[l]=[dev newBufferWithLength:24576*4 options:MTLResourceStorageModeShared];
                 state[l]=qwen_scratch().borrow(dev,a.state,524288*4);
                 if(!state[l]) state[l]=[dev newBufferWithLength:524288*4 options:MTLResourceStorageModeShared];
-                if(!history[l] || !state[l]) return false;
+                if(!history[l] || !state[l]) { [enc endEncoding]; return false; }
                 if(base) {
                     memcpy(history[l].contents,a.history->data,24576*4);
                     if(state[l].contents!=a.state) memcpy(state[l].contents,a.state,524288*4);

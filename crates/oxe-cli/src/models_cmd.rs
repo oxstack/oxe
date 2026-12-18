@@ -811,23 +811,34 @@ pub fn image_setup(args: &[String]) -> Result<(), String> {
         if cfg.models.contains_key(id) {
             return Err(format!("{id} already exists, choose another --alias"));
         }
+        // A removed image can leave its generated manifest behind. Only
+        // replace an unreferenced regular file in the managed directory.
+        let replace = generated && model_path.exists();
+        if replace
+            && (dir.is_symlink()
+                || model_path.is_symlink()
+                || !model_path.is_file()
+                || image_flow::images::Manifest::open(&model_path).is_err()
+                || cfg.models.values().any(|m| m.model == model_path))
+        {
+            return Err("Manifest exists, choose another --alias".into());
+        }
         cfg.models
             .insert(id.into(), image_config(model_path.clone(), &parsed));
         cfg.candidate()?;
-        if generated {
-            if model_path.exists() {
-                return Err("Manifest exists, choose another --alias".into());
-            }
-            if !dry {
-                use std::io::Write;
-                std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-                let mut tmp = tempfile::NamedTempFile::new_in(&dir).map_err(|e| e.to_string())?;
-                tmp.write_all(manifest.to_string().as_bytes())
-                    .map_err(|e| e.to_string())?;
-                tmp.as_file().sync_all().map_err(|e| e.to_string())?;
+        if generated && !dry {
+            use std::io::Write;
+            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            let mut tmp = tempfile::NamedTempFile::new_in(&dir).map_err(|e| e.to_string())?;
+            tmp.write_all(manifest.to_string().as_bytes())
+                .map_err(|e| e.to_string())?;
+            tmp.as_file().sync_all().map_err(|e| e.to_string())?;
+            if replace {
+                tmp.persist(&model_path)
+            } else {
                 tmp.persist_noclobber(&model_path)
-                    .map_err(|e| e.to_string())?;
             }
+            .map_err(|e| e.to_string())?;
         }
         Ok(())
     };
