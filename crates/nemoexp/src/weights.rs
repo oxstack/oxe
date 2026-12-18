@@ -276,16 +276,9 @@ impl DenseQuantMode {
             Self::Q4Had | Self::Q4HadAgg => match key {
                 "ffn_up" | "ffn_down" | "ffn_up_shexp" | "ffn_down_shexp" => Rotated,
                 "attn_output" | "attn_gate" | "attn_q" if mixer == Mixer::Gdp => Rotated,
-                "attn_k" if mixer == Mixer::Gdp => protected,
-                "attn_v" if mixer != Mixer::Gdp => Native,
-                "attn_v" | "ffn_latent_down" | "ffn_latent_up" | "output" => {
-                    if self == Self::Q4HadAgg {
-                        Rotated
-                    } else {
-                        protected
-                    }
-                }
-                _ => Native,
+                "attn_v" if mixer == Mixer::Gdp && self == Self::Q4HadAgg => Rotated,
+                "ffn_latent_down" | "ffn_latent_up" | "output" if self == Self::Q4HadAgg => Rotated,
+                _ => protected,
             },
         }
     }
@@ -994,11 +987,14 @@ fn q4_policy() {
             "attn_k",
             "attn_v",
             "attn_output",
+            "attn_q_a",
+            "attn_kv_a",
             "indexer.attn_q_b",
             "indexer.attn_k",
             "indexer.proj",
         ] {
-            assert_eq!(policy(key, Mixer::Dsa), Native);
+            assert_eq!(policy(key, Mixer::Dsa), PeakQ8, "{mode:?} {key}");
+            assert_eq!(mode.policy(key, Mixer::Dsa, Kind::Half, 3072), Native);
         }
         for key in ["token_embd", "ffn_gate_inp", "ssm_alpha", "ssm_beta"] {
             assert_eq!(policy(key, Mixer::Gdp), Native);

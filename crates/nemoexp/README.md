@@ -39,7 +39,8 @@ still submits io_uring requests before the mixer.
   Each 32 weights use 16 packed bytes and one BF16 scale. GDP K, V,
   latent projections and the LM head retain the Wave 4 Q8 policy.
 - `q4_had_agg` extends Q4 to GDP V, latent projections and the LM head.
-  Both Q4 modes preserve native DSA attention and use Q8 routed W1 inputs.
+  Both Q4 modes use Q8 for eligible BF16 DSA attention and indexer matrices
+  and for routed W1 inputs.
 
 Quantization changes logits. Use the same token IDs and prompt schedule
 when comparing backends. Test speculative parity separately within each
