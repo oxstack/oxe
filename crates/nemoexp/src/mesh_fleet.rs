@@ -1,10 +1,10 @@
-//! Resident two-node Nano execution. Both peers open the same checkpoint.
+//! Two-node Nano execution. Both peers open the same checkpoint.
 //! Run Node::serve on B and Node::connect on A with matching fresh Link keys.
 //! Only one verification window (up to eight positions) may be outstanding.
 //! A lost connection discards the session. Reconnect and replay the committed prefix.
 use super::*;
 use crate::{
-    descriptor::Ffn,
+    descriptor::{Block, Ffn},
     graph::{fleet_routed as routed, weighted_routed_sum, Streams},
     weights::Files,
     KV_BYTES, RESERVE,
@@ -29,6 +29,14 @@ impl Default for FleetPlan {
     }
 }
 impl FleetPlan {
+    fn ids(&self, b: usize, n: usize, expert_worker: bool) -> std::ops::Range<usize> {
+        let cut = self.cut(b, n);
+        if expert_worker {
+            cut..n
+        } else {
+            0..cut
+        }
+    }
     fn cut(&self, b: usize, n: usize) -> usize {
         match self.0[b] {
             Local => n,
@@ -46,34 +54,45 @@ pub enum Mode {
         first_remote: usize,
     },
     Planned(Arc<FleetPlan>),
+    /// Let the worker admit up to sixteen complete trunk banks.
+    AutoWhole,
     #[default]
     FromEnv,
 }
 use Mode::*;
 
-fn env_plan(desc: &crate::descriptor::Descriptor) -> Result<FleetPlan> {
+fn whole_plan(blocks: impl Iterator<Item = Block>, banks: usize) -> FleetPlan {
+    let mut plan = FleetPlan([Local; 41]);
+    for (b, _) in blocks
+        .enumerate()
+        .filter(|(_, b)| b.ffn == Ffn::Moe)
+        .take(banks)
+    {
+        plan.0[b] = RemoteWholeLayer;
+    }
+    plan
+}
+
+fn env_mode(desc: &crate::descriptor::Descriptor) -> Result<Mode> {
     let value = match std::env::var("OXE_NEMO_FLEET_OWNERSHIP") {
         Ok(v) => v,
-        Err(std::env::VarError::NotPresent) => return Ok(FleetPlan::default()),
+        Err(std::env::VarError::NotPresent) => return Ok(Planned(Arc::new(FleetPlan::default()))),
         Err(e) => return Err(e.to_string()),
     };
-    let invalid = "expected split:K or whole:N for OXE_NEMO_FLEET_OWNERSHIP";
+    parse_mode(desc, &value)
+}
+
+pub(super) fn parse_mode(desc: &crate::descriptor::Descriptor, value: &str) -> Result<Mode> {
+    if value == "whole:auto" {
+        return Ok(AutoWhole);
+    }
+    let invalid = "expected split:K, whole:N or whole:auto for OXE_NEMO_FLEET_OWNERSHIP";
     let (mode, n) = value.split_once(':').ok_or(invalid)?;
     let n = n.parse::<usize>().map_err(|_| invalid)?;
     match mode {
-        "split" => Ok(FleetPlan([SplitAt(n); 41])),
+        "split" => Ok(LatentExpertParallel { first_remote: n }),
         "whole" if (1..=16).contains(&n) => {
-            let mut plan = FleetPlan([Local; 41]);
-            for (i, _) in desc
-                .trunk
-                .iter()
-                .enumerate()
-                .filter(|(_, b)| b.ffn == Ffn::Moe)
-                .take(n)
-            {
-                plan.0[i] = RemoteWholeLayer;
-            }
-            Ok(plan)
+            Ok(Planned(Arc::new(whole_plan(desc.trunk.into_iter(), n))))
         }
         _ => Err(invalid.into()),
     }
@@ -154,10 +173,15 @@ fn rpc<T>(r: io::Result<T>) -> Result<T> {
 }
 pub(crate) struct Remote {
     link: Link,
+    streaming: bool,
     plan: Arc<FleetPlan>,
     experts: usize,
 }
 impl Remote {
+    pub(crate) fn streams(&self, b: usize) -> bool {
+        self.streaming && self.plan.0[b] == Local
+    }
+
     pub(crate) fn evaluate(
         &mut self,
         b: usize,
@@ -206,10 +230,12 @@ impl Remote {
 }
 
 pub struct Node {
-    engine: Engine,
+    pub(super) engine: Engine,
     split: Option<usize>,
     plan: Arc<FleetPlan>,
     worker: bool,
+    auto: bool,
+    streaming: bool,
 }
 impl Node {
     pub fn open(path: &Path, ctx: usize, available: u64, mode: Mode, worker: bool) -> Result<Self> {
@@ -236,13 +262,35 @@ impl Node {
             return Err("invalid context".into());
         }
         let (files, desc) = Files::open(path)?;
+        let available = available.min(live_budget()?);
+        let stride = (s.latent * s.hidden / 32 * 34) as u64;
+        let mode = if matches!(mode, FromEnv) {
+            env_mode(&desc)?
+        } else {
+            mode
+        };
+        let auto = matches!(mode, AutoWhole);
         let (split, plan) = match mode {
             LayerSplit { split } if (1..40).contains(&split) => {
                 (Some(split), Arc::new(FleetPlan([Local; 41])))
             }
             LayerSplit { .. } => return Err("invalid Nano partition".into()),
             Planned(plan) => (None, plan),
-            FromEnv => (None, Arc::new(env_plan(&desc)?)),
+            FromEnv => unreachable!(),
+            AutoWhole => {
+                // Expert-only workers have no dense or KV allocation.
+                let banks = if worker {
+                    let n = available.saturating_sub(RESERVE) / (stride * s.experts as u64);
+                    if n == 0 {
+                        return Err("worker cannot fit one resident Nano bank".into());
+                    }
+                    n.min(16) as usize
+                } else {
+                    // Defer ownership and any expert reads until the authenticated reply.
+                    0
+                };
+                (None, Arc::new(whole_plan(desc.trunk.into_iter(), banks)))
+            }
             LatentExpertParallel { first_remote } => {
                 (None, Arc::new(FleetPlan([SplitAt(first_remote); 41])))
             }
@@ -262,19 +310,13 @@ impl Node {
             (false, None) => 0..41,
         };
         let meta = files.partition(&desc, s, false, compact, Some(layers.clone()))?;
-        let ids = |b| {
-            let cut = plan.cut(b, s.experts);
-            if worker && split.is_none() {
-                cut..s.experts
-            } else {
-                0..cut
-            }
-        };
         let mut slots = 0;
         let mut banks = 0;
+        let mut mixed = false;
         for (b, (_, w)) in meta.blocks.iter().enumerate() {
             if !w.experts.is_empty() {
-                slots += ids(b).len();
+                slots += plan.ids(b, s.experts, worker && split.is_none()).len();
+                mixed |= matches!(plan.0[b], SplitAt(_));
                 banks += usize::from(plan.0[b] == RemoteWholeLayer);
             }
         }
@@ -286,18 +328,22 @@ impl Node {
         } else {
             ctx as u64 * KV_BYTES
         };
-        let required = meta.bytes + kv + RESERVE + (slots * s.latent * s.hidden / 32 * 34) as u64;
-        let available = available.min(live_budget()?);
+        let fixed = meta.bytes + kv + RESERVE;
+        let hybrid = !worker && !mixed && (auto || banks > 0);
+        // Eight positions can need ten distinct local routes each.
+        let minimum = if hybrid { slots.min(80) } else { slots };
+        let required = fixed + minimum as u64 * stride;
         if available < required {
             return Err(format!(
-                "resident partition requires {required} bytes, available {available}"
+                "Nano partition requires {required} bytes, available {available}"
             ));
         }
+        let capacity = ((available - fixed) / stride).min(slots as u64) as usize;
         drop(meta);
         let pool = pool(&[])?;
         let loaded = pool.install(|| files.partition(&desc, s, true, compact, Some(layers)))?;
         let engine = Engine::new(
-            (loaded, slots),
+            (loaded, capacity),
             s,
             ctx,
             INITIAL_DEPTH,
@@ -305,26 +351,92 @@ impl Node {
             false,
             system_available,
         )?;
-        let mut arena = engine.graph.shared.lock()?;
-        for (b, (_, w)) in engine.graph.shared.plan.blocks.iter().enumerate() {
-            if !w.experts.is_empty() {
-                let jobs: Vec<_> = ids(b)
-                    .map(|id| (b * s.experts + id, 0, w.experts[id].clone()))
-                    .collect();
-                arena.cache.preload(&jobs)?;
-            }
-        }
-        drop(arena);
-        Ok(Self {
+        let node = Self {
             engine,
             split,
             plan,
             worker,
-        })
+            auto,
+            streaming: capacity < slots,
+        };
+        if !node.streaming && (!auto || worker) {
+            node.populate()?;
+        }
+        Ok(node)
+    }
+    fn populate(&self) -> Result<()> {
+        let s = self.engine.graph.s;
+        let mut arena = self.engine.graph.shared.lock()?;
+        if arena.cache.unused_bytes() == 0 {
+            return Ok(());
+        }
+        for (b, (_, w)) in self.engine.graph.shared.plan.blocks.iter().enumerate() {
+            if w.experts.is_empty() {
+                continue;
+            }
+            let jobs: Vec<_> = self
+                .plan
+                .ids(b, s.experts, self.worker && self.split.is_none())
+                .filter(|&id| !arena.cache.resident(b, id))
+                .map(|id| (b * s.experts + id, 0, w.experts[id].clone()))
+                .collect();
+            arena.cache.preload(&jobs)?;
+        }
+        Ok(())
+    }
+    fn auto_banks(&self) -> usize {
+        self.plan
+            .0
+            .iter()
+            .filter(|&&o| o == RemoteWholeLayer)
+            .count()
+    }
+    fn accept_banks(&mut self, banks: usize) -> Result<()> {
+        let previous = self.auto_banks();
+        if previous != 0 {
+            if previous != banks {
+                return Err("worker ownership changed, reopen coordinator".into());
+            }
+            // A previous connect may have failed partway through preload.
+            return if self.streaming {
+                Ok(())
+            } else {
+                self.populate()
+            };
+        }
+        let blocks = &self.engine.graph.shared.plan.blocks;
+        let plan = whole_plan(blocks[..40].iter().map(|(b, _)| *b), banks);
+        let slots = blocks
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| plan.0[*i] == Local)
+            .map(|(_, (_, w))| w.experts.len())
+            .sum();
+        let mut arena = self.engine.graph.shared.lock()?;
+        arena.cache.shrink(slots)?;
+        self.streaming = arena.cache.capacity() < slots;
+        drop(arena);
+        self.plan = Arc::new(plan);
+        if !self.streaming {
+            self.populate()?;
+        }
+        Ok(())
     }
     fn handshake(&self, link: &mut Link) -> Result<()> {
         let mut layout = vec![self.engine.ctx as u32];
-        if let Some(split) = self.split {
+        if self.auto {
+            layout.push(u32::MAX);
+            layout.extend(
+                self.engine
+                    .graph
+                    .shared
+                    .plan
+                    .blocks
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, (b, _))| (b.ffn == Ffn::Moe).then_some(i as u32)),
+            );
+        } else if let Some(split) = self.split {
             layout.push(split as u32)
         } else {
             layout.extend(
@@ -361,11 +473,18 @@ impl Node {
             return Err("expected coordinator partition".into());
         }
         self.handshake(&mut link)?;
+        if self.auto {
+            let WholeBanks(n) = rpc(link.recv())? else {
+                return Err("expected worker bank count".into());
+            };
+            self.accept_banks(n as usize)?;
+        }
         let stage = if let Some(split) = self.split {
             Some((link, split))
         } else {
             self.engine.graph.remote = Some(Remote {
                 link,
+                streaming: self.streaming,
                 plan: self.plan.clone(),
                 experts: self.engine.graph.s.experts,
             });
@@ -383,6 +502,9 @@ impl Node {
             return Err("expected worker partition".into());
         }
         self.handshake(&mut link)?;
+        if self.auto {
+            rpc(link.send(WholeBanks(self.auto_banks() as u32)))?;
+        }
         let result = self.session(link);
         self.engine.reset();
         result
@@ -591,6 +713,22 @@ impl Drop for Fleet<'_> {
     }
 }
 impl Fleet<'_> {
+    /// Local keys and LFU counts in the Nano server's hotset.bin format.
+    pub fn profile(&self) -> Vec<u8> {
+        self.engine.profile()
+    }
+    /// Filter remote banks before applying the local capacity limit.
+    pub fn preload(&mut self, profile: &[u8]) -> Result<usize> {
+        self.ready()?;
+        let Some(peer) = &self.engine.graph.remote else {
+            return Ok(0);
+        };
+        if !peer.streaming {
+            return Ok(0);
+        }
+        let plan = peer.plan.clone();
+        self.engine.preload_owned(profile, |b| plan.0[b] == Local)
+    }
     pub fn tokens(&self) -> &[u32] {
         self.engine.tokens()
     }

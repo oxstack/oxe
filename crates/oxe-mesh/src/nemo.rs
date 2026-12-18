@@ -70,6 +70,7 @@ pub enum Frame {
         latent: Vec<f32>,
     },
     NemoLatentExpertResp(Vec<f32>),
+    WholeBanks(u32),
     Ack,
     Close,
 }
@@ -149,6 +150,10 @@ impl Frame {
                 v.push(10);
                 v.extend(t)
             }
+            WholeBanks(n) => {
+                check((1..=16).contains(n))?;
+                v.extend([12, *n]);
+            }
             Ack => v.push(8),
             Close => v.push(9),
         }
@@ -204,6 +209,7 @@ impl Frame {
                 })
             }
             [7, ref x @ ..] if x.len() <= 8 * 10 * 768 => Ok(NemoLatentExpertResp(floats(x)?)),
+            [12, n @ 1..=16] => Ok(WholeBanks(n)),
             [8] => Ok(Ack),
             [9] => Ok(Close),
             [10, ref t @ ..] if (1..=8).contains(&t.len()) => Ok(Winners(t.to_vec())),
@@ -387,6 +393,8 @@ mod tests {
         assert_eq!(reader(bytes).recv().unwrap_err().kind(), InvalidData);
         for bad in [
             &[2, 9][..],
+            &[12, 0],
+            &[12, 17],
             &[1, 0, 20, 9],
             &[1, 0, 20, 1, 1, 1],
             &[6, 41, 1, 2, 0, 0],

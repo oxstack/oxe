@@ -1084,10 +1084,11 @@ fn moe(
 ) -> Result<Batch> {
     // Block 40 is proposal-only. Teacher forcing ends at KV append.
     let [trunk, mtp] = cache.limits();
-    let resident_only = b == 40 && mtp == 0;
+    let streaming = remote.as_ref().is_some_and(|peer| peer.streams(b));
+    let resident_only = b == 40 && mtp == 0 && !streaming;
     // A tiny partition may need multiple reads for one route. Keep trunk
     // chunks on token boundaries so grouped kernels see the correct inputs.
-    let chunk = if resident_only {
+    let chunk = if resident_only || (streaming && b == 40) {
         10
     } else if b == 40 {
         mtp
@@ -1098,7 +1099,7 @@ fn moe(
         assert_eq!(r.len(), 1);
     }
     let input = crate::q8::Shared::new(&r);
-    if let Some(peer) = remote {
+    if let Some(peer) = remote.as_mut().filter(|_| !streaming) {
         let (routes, latent) = rayon::join(
             || route(w, &input, cache, b, false),
             || w.m["ffn_latent_down"].shared(&input),
@@ -1123,37 +1124,41 @@ fn moe(
         detail: stats.detail,
         ..Default::default()
     };
-    let (routes, ((latent, down_ns), (mut shared, shared_ns))) = rayon::join(
-        || -> Result<_> {
-            let start = Instant::now();
-            let (ids, weights) = route(w, &input, cache, b, resident_only)?;
-            if b < 40 {
-                stats.router_ns += start.elapsed().as_nanos();
-            }
-            let pending = if resident_only || r.len() > 8 {
-                None
-            } else {
-                cache.submit(b, &w.experts, &ids[..chunk.min(ids.len())], stats)?
-            };
-            Ok((ids, weights, pending))
-        },
-        || {
-            rayon::join(
-                || {
-                    let start = Instant::now();
-                    (
-                        w.m["ffn_latent_down"].shared(&input),
-                        start.elapsed().as_nanos(),
-                    )
-                },
-                || {
-                    let x = mixer(&mut timing);
-                    let start = Instant::now();
-                    (ffn(w, &x, true, &mut timing), start.elapsed().as_nanos())
-                },
-            )
-        },
-    );
+    let mut submit = || -> Result<_> {
+        let start = Instant::now();
+        let (ids, weights) = route(w, &input, cache, b, resident_only)?;
+        if b < 40 {
+            stats.router_ns += start.elapsed().as_nanos();
+        }
+        let pending = if resident_only || r.len() > 8 {
+            None
+        } else {
+            cache.submit(b, &w.experts, &ids[..chunk.min(ids.len())], stats)?
+        };
+        Ok((ids, weights, pending))
+    };
+    let mix = || {
+        rayon::join(
+            || {
+                let start = Instant::now();
+                (
+                    w.m["ffn_latent_down"].shared(&input),
+                    start.elapsed().as_nanos(),
+                )
+            },
+            || {
+                let x = mixer(&mut timing);
+                let start = Instant::now();
+                (ffn(w, &x, true, &mut timing), start.elapsed().as_nanos())
+            },
+        )
+    };
+    // Issue cold local reads before entering the mixer on hybrid nodes.
+    let (routes, ((latent, down_ns), (mut shared, shared_ns))) = if streaming {
+        (submit(), mix())
+    } else {
+        rayon::join(submit, mix)
+    };
     if b < 40 {
         stats.shared_ffn_ns += shared_ns;
         stats.latent_proj_ns += down_ns;
