@@ -244,6 +244,7 @@ pub fn load_hint(k: usize, expert: &Expert, s: Shape, cache: Option<&PackCache>)
 }
 // Each pending batch is bounded by 8 positions times 10 routes.
 pub struct Pending {
+    pub cold: u128,
     rx: std::sync::mpsc::Receiver<Completion>,
     count: usize,
     #[cfg(target_os = "linux")]
@@ -380,13 +381,19 @@ impl Cache {
             .collect()
     }
     pub fn profile(&self) -> Vec<u8> {
-        let mut profile = b"NEMOLF01".to_vec();
-        for id in self.hint().as_chunks::<4>().0 {
-            let k = u32::from_le_bytes(*id) as usize;
-            profile.extend(id);
-            profile.extend(self.count[k].to_le_bytes());
-        }
+        // Fixed shape, little-endian counts followed by ranked resident IDs.
+        let mut profile = b"NEMOLF02".to_vec();
+        profile.extend(self.count.iter().flat_map(|n| n.to_le_bytes()));
+        profile.extend(self.hint());
         profile
+    }
+    pub fn restore_counts(&mut self, counts: &[u32]) {
+        let keys = if matches!(self.policy, MtpSlots::Disabled) {
+            40 * self.s.experts
+        } else {
+            self.count.len()
+        };
+        self.count[..keys].copy_from_slice(&counts[..keys]);
     }
     pub fn preload(&mut self, jobs: &[(usize, u32, Expert)]) -> Result<()> {
         use rayon::prelude::*;
@@ -488,6 +495,9 @@ impl Cache {
         ids: &[usize],
         stats: &mut crate::stats::Stats,
     ) -> Result<Option<Pending>> {
+        if ids.len() > 80 {
+            return Err("Nano route batch exceeds eight rows".into());
+        }
         let start = b * self.s.experts;
         let part = self.partition(start);
         let limit = self.limits()[part];
@@ -502,14 +512,18 @@ impl Cache {
         }
         stats.routes += ids.len() as u64;
         let mut missing = vec![];
-        for &id in ids {
+        let mut cold = 0u128;
+        for (rank, &id) in ids.iter().enumerate() {
             let k = start + id;
             self.count[k] = self.count[k].saturating_add(1);
             self.age[k] = tick;
             if slots.contains_key(&k) {
                 stats.hits += 1
-            } else if !missing.contains(&k) {
-                missing.push(k)
+            } else {
+                cold |= 1 << rank;
+                if !missing.contains(&k) {
+                    missing.push(k)
+                }
             }
         }
         if missing.is_empty() {
@@ -584,6 +598,7 @@ impl Cache {
                     }
                 });
                 return Ok(Some(Pending {
+                    cold,
                     rx,
                     count,
                     ring: Some(ring),
@@ -601,6 +616,7 @@ impl Cache {
             });
         }
         Ok(Some(Pending {
+            cold,
             rx,
             count,
             #[cfg(target_os = "linux")]
@@ -746,6 +762,7 @@ fn disconnected_reader_restores_ring() {
     assert!(cache
         .finish(
             Pending {
+                cold: 1,
                 rx,
                 count: 1,
                 #[cfg(target_os = "linux")]

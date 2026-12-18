@@ -4627,6 +4627,7 @@ impl<E: Engine> Worker<E> {
             let forced = run.thinking_budget.as_ref().and_then(|b| b.forced());
             let mut json_forced_singleton = false;
             let mut masked_logits: Option<Vec<f32>> = None;
+            let sampling_start = self.engine.time_sampling().then(Instant::now);
             let t = match (forced, run.next_tok.take()) {
                 (Some(t), _) | (None, Some(t)) => t,
                 (None, None) => {
@@ -4661,6 +4662,9 @@ impl<E: Engine> Worker<E> {
                     }
                 }
             };
+            if let Some(start) = sampling_start {
+                self.engine.record_sampling(start.elapsed());
+            }
             if let Some(js) = run.json_state.as_mut() {
                 if !js.accept_token(tok, t) {
                     return Err(GenError::Engine(EngineError(
@@ -4847,7 +4851,7 @@ impl<E: Engine> Worker<E> {
                 Some((want, row)) if want == t => {
                     self.engine.consume_spec_token(t);
                     run.spec_used += 1;
-                    run.set_next_row(row);
+                    run.set_next_row(row, &mut self.engine);
                 }
                 popped => {
                     // MTP guard: the last verify is over here (all of its drafts consumed, or the rest
@@ -5061,6 +5065,7 @@ impl<E: Engine> Worker<E> {
                                 let mut rows = rows.into_iter();
                                 run.set_next_row(
                                     rows.next().expect("decode_spec returned no rows"),
+                                    &mut self.engine,
                                 );
                                 run.spec_q = extra.into_iter().zip(rows).collect();
                                 run.spec_used = 0;
@@ -5071,13 +5076,21 @@ impl<E: Engine> Worker<E> {
                                 }
                             }
                             None if run.compact_scores => {
-                                run.set_next_row(NextRow::Winner(self.engine.decode_top1(t)?));
+                                run.set_next_row(
+                                    NextRow::Winner(self.engine.decode_top1(t)?),
+                                    &mut self.engine,
+                                );
                                 if diag {
                                     run.dg.engine(lap(&mut run.tk), run.n_decoded);
                                 }
                             }
                             None if run.fast => {
                                 run.next_tok = Some(self.engine.decode_argmax(t)?);
+                                if diag {
+                                    run.dg.engine(lap(&mut run.tk), run.n_decoded);
+                                }
+                            }
+                            None if self.engine.decode_reusing(t, &mut run.logits)? => {
                                 if diag {
                                     run.dg.engine(lap(&mut run.tk), run.n_decoded);
                                 }
@@ -5390,9 +5403,9 @@ pub struct GenRun {
 }
 
 impl GenRun {
-    fn set_next_row(&mut self, row: NextRow) {
+    fn set_next_row(&mut self, row: NextRow, engine: &mut impl Engine) {
         match row {
-            NextRow::Logits(r) => self.logits = r,
+            NextRow::Logits(r) => engine.recycle_logits(std::mem::replace(&mut self.logits, r)),
             NextRow::Winner(w) => {
                 self.next_tok = Some(w.token);
                 self.next_score = Some(w.score);
