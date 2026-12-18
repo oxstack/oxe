@@ -166,9 +166,15 @@ extern "C" bool fg_metal_chain(RecurrentLayer *layers,unsigned count,unsigned ro
         auto alloc=[&](size_t words) -> Buffer {
             if(next>=25 || words>(192ull<<20) || words>dev.maxBufferLength/4) { ok=false; return nil; }
             auto &b=chain.scratch[next++];
-            if(!b || b.length<words*4) b=[dev newBufferWithLength:words*4 options:MTLResourceStorageModeShared];
-            if(!b) ok=false;
-            return b;
+            if(b && b.length>=words*4) return b;
+            // Reuse small panels, but keep growth beyond 4K local to this
+            // submission. Drop the undersized buffer before allocating its
+            // replacement so the long path needs no extra working set.
+            b=nil;
+            auto buf=[dev newBufferWithLength:words*4 options:MTLResourceStorageModeShared];
+            if(!buf) ok=false;
+            if(rows<=4096) b=buf;
+            return buf;
         };
         // The hyper-connection norm dies at hc_mix. During attention its
         // storage holds the result, then the routed SwiGLU tile after mix(1).

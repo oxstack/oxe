@@ -279,7 +279,7 @@ void fg_step_compact(MetalStep *s,const int32_t *path,unsigned n) {
 // serialization can publish a shorter prefix from the very same records.
 void fg_step_finish(MetalStep *s,ggml_tensor *const *bank0) {
     if(!s || !s->live) return;
-    s->drain();
+    const bool advanced=s->drain();
     unsigned n=s->accepted;
     export_history(s->pleHist,s->ple[s->bank],9,n);
     for(unsigned i=0;i<40;++i) {
@@ -302,6 +302,13 @@ void fg_step_finish(MetalStep *s,ggml_tensor *const *bank0) {
         // checkpoint and rewind. Always write the currently active one.
         auto dst=bank0 ? static_cast<float *>(bank0[i]->data) : a.state;
         export_history(a.history,b.conv,3,n);
+        // A successful advance already replayed exactly the accepted rows.
+        // Copy out without swapping banks: a later rewind still needs the
+        // original base. Missing or failed submissions use CPU replay.
+        if(advanced) {
+            memcpy(dst,l.advanced.contents,524288*sizeof(float));
+            continue;
+        }
         auto state=fp(l.state),key=fp(b.key),gate=fp(b.gate),delta=fp(b.delta);
         for(unsigned h=0;h<32;++h) for(unsigned r=0;r<128;++r) {
             unsigned row=(h*128+r)*128;

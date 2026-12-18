@@ -331,6 +331,23 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
             unsigned keep=(n+1)/2;
             memcpy(ref.contents,initial.contents,ref.length);
             run(@"gdn_prefill",{q,k,v,g,ref,expected},keep);
+            // Recommit a shorter path after publishing a full checkpoint.
+            // The GPU export must also match the fallback CPU recurrence.
+            run(@"step_advance",{state,k,delta,g,advanced},keep);
+            assert(!memcmp(advanced.contents,ref.contents,state.length));
+            auto values=static_cast<const float *>(advanced.contents);
+            auto keys=static_cast<const float *>(k.contents);
+            auto gates=static_cast<const float *>(g.contents);
+            auto deltas=static_cast<const float *>(delta.contents);
+            for(unsigned i=0;i<524288;++i) {
+                unsigned h=i/(128*128), r=i/128%128, col=i%128;
+                float value=static_cast<const float *>(initial.contents)[i];
+                for(unsigned t=0;t<keep;++t)
+                    value=std::fma(keys[(16*t+h%16)*128+col],deltas[(32*t+h)*128+r],
+                                   value*gates[(32*t+h)*2]);
+                assert(!memcmp(&value,values+i,sizeof(value)));
+            }
+            assert(!memcmp(state.contents,initial.contents,state.length));
             run(@"step_gdn",{q,k,v,g,state,y,expected,k,delta,g,paths},keep,1);
             assert(!memcmp(state.contents,ref.contents,state.length));
         }
