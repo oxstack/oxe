@@ -533,7 +533,7 @@ impl Files {
                         m.kind = Kind::Float;
                     }
                     if pack {
-                        m.packed = q8::pack(&m.data)?;
+                        m.packed = q8::pack(&m.data, m.cols)?;
                         m.data = vec![];
                     }
                     w.m.insert(key.into(), m);
@@ -723,7 +723,8 @@ pub(crate) fn bench_matrix(rows: usize, cols: usize) -> Matrix {
     let packed = q8::Packed {
         codes: packed,
         peaks: vec![0x3c50; rows * cols / 32],
-    };
+    }
+    .interleave(cols);
     Matrix {
         disk: None,
         packed,

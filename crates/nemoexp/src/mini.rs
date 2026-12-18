@@ -879,8 +879,8 @@ fn sidecar_matches_safetensors_and_recovers_corruption() {
     assert!(pack.span(usize::MAX).is_none());
     assert!(pack.store(k, &[]).is_err());
     let file = fs::File::options().write(true).open(&path).unwrap();
-    // The 464-entry mini fixture uses one header and four digest pages.
-    file.write_all_at(&[original[0] ^ 1], 5 * 4096).unwrap();
+    // The 464-entry mini fixture uses one header and six digest pages.
+    file.write_all_at(&[original[0] ^ 1], 7 * 4096).unwrap();
     let load = || crate::cache::load_hint(k, expert, S, Some(pack)).unwrap();
     assert!(matches!(load(),Image::Converted(v) if v==original));
     assert!(matches!(load(),Image::Slot(v) if v[..]==original));
@@ -891,6 +891,39 @@ fn sidecar_matches_safetensors_and_recovers_corruption() {
         }
     }
     drop(cache);
+    use crate::pack_cache::Verify;
+    for (mode, offset) in [
+        (Verify::Fast, original.len() - 1),
+        (Verify::Fast, original.len() / 2),
+        (Verify::Crc32, 100),
+        (Verify::Full, 100),
+    ] {
+        let pack = PackCache::open_with(&path, &plan, S, mode).unwrap();
+        file.write_all_at(&[original[offset] ^ 1], 7 * 4096 + offset as u64)
+            .unwrap();
+        let load = || crate::cache::load_hint(k, expert, S, Some(&pack)).unwrap();
+        assert!(matches!(load(),Image::Converted(v) if v==original));
+        assert!(matches!(load(),Image::Slot(v) if v[..]==original));
+    }
+    // A v1 header has the same layout and only 32 bytes per digest.
+    // Even fast callers must verify the whole slot when sampling is unavailable.
+    let legacy = dir.path().join("legacy.pack");
+    let mut header = fs::read(&path).unwrap()[..4096].to_vec();
+    header[8..12].copy_from_slice(&1u32.to_le_bytes());
+    header[128..].fill(0);
+    fs::write(&legacy, header).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&legacy)
+        .unwrap()
+        .set_len((5 + 464) * 4096)
+        .unwrap();
+    let old = PackCache::open_with(&legacy, &plan, S, Verify::Fast).unwrap();
+    old.store(k, &original).unwrap();
+    assert!(old.valid(k, &original));
+    let mut broken = original.clone();
+    broken[100] ^= 1;
+    assert!(!old.valid(k, &broken));
     plan.fingerprint[0] ^= 1;
     assert!(PackCache::open(&path, &plan, S).is_err());
     plan.fingerprint[0] ^= 1;
@@ -921,15 +954,39 @@ fn production_sidecar_geometry_and_slot_reuse() {
     let stride = 3_342_336;
     assert_eq!(
         fs::metadata(&path).unwrap().len(),
-        117 * 4096 + 14_848 * stride
+        175 * 4096 + 14_848 * stride
     );
     let b = 40;
     let k = b * NANO.experts;
     let bytes = vec![73; stride as usize];
     pack.store(k, &bytes).unwrap();
     pack.store(k + 1, &bytes).unwrap();
+    let trunk = plan
+        .blocks
+        .iter()
+        .position(|(_, w)| !w.experts.is_empty())
+        .unwrap();
+    pack.store(trunk * NANO.experts, &bytes).unwrap();
+    // The fixture's raw experts have mini dimensions. Only sidecar hits can
+    // populate both production-sized partitions here.
+    let start = std::time::Instant::now();
+    for _ in 0..1000 {
+        assert!(pack.valid(k, std::hint::black_box(&bytes)))
+    }
+    println!("slot verification {:?}/read", start.elapsed() / 1000);
     let mut cache = Cache::init(NANO, 2, None, crate::cache::MtpSlots::Fixed(1)).unwrap();
     cache.sidecar = Some(Arc::new(pack));
+    cache
+        .preload(&[
+            (
+                trunk * NANO.experts,
+                5,
+                plan.blocks[trunk].1.experts[0].clone(),
+            ),
+            (k + 1, 4, plan.blocks[b].1.experts[1].clone()),
+        ])
+        .unwrap();
+    assert!(cache.resident(trunk, 0) && cache.resident(b, 1));
     for id in [0, 1, 0] {
         let mut stats = crate::stats::Stats::default();
         let p = cache
@@ -947,6 +1004,46 @@ fn partitioned_model(path: &Path, slots: usize, policy: crate::cache::MtpSlots) 
     let e = model(path, slots, true);
     e.shared().lock().unwrap().cache = Cache::init(S, slots, None, policy).unwrap();
     e
+}
+
+#[test]
+fn sidecar_warm_orders_hits_and_bounds_mtp() {
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    let mut e = partitioned_model(dir.path(), 80, crate::cache::MtpSlots::Fixed(1));
+    let shared = e.shared();
+    let pack =
+        crate::pack_cache::PackCache::open(&dir.path().join("warm.pack"), &shared.plan, S).unwrap();
+    let trunk = shared
+        .plan
+        .blocks
+        .iter()
+        .position(|(_, w)| !w.experts.is_empty())
+        .unwrap()
+        * S.experts;
+    let mtp = 40 * S.experts;
+    let keys = [trunk, mtp, trunk + 1, mtp + 1, trunk + 2];
+    for &k in &keys {
+        let image = shared.plan.blocks[k / S.experts].1.experts[k % S.experts]
+            .load(S)
+            .unwrap();
+        pack.store(k, &image).unwrap();
+    }
+    shared.lock().unwrap().cache.sidecar = Some(Arc::new(pack));
+    e.warm(&keys.map(|k| (k as u32).to_le_bytes()).concat())
+        .unwrap();
+    let received: Vec<_> = e
+        .graph
+        .warm
+        .take()
+        .unwrap()
+        .into_iter()
+        .map(|(k, image)| {
+            assert!(matches!(image, crate::cache::Image::Slot(_)));
+            k
+        })
+        .collect();
+    assert_eq!(received, [trunk, mtp, trunk + 1, trunk + 2]);
 }
 
 #[test]

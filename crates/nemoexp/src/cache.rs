@@ -284,7 +284,7 @@ impl MtpSlots {
 pub struct Cache {
     #[cfg(target_os = "linux")]
     ring: Option<io_uring::IoUring>,
-    pub readers: rayon::ThreadPool,
+    pub readers: Arc<rayon::ThreadPool>,
     arena: Option<MmapMut>,
     images: Vec<Option<MmapMut>>,
     pub sidecar: Option<Arc<PackCache>>,
@@ -343,7 +343,7 @@ impl Cache {
         Ok(Self {
             #[cfg(target_os = "linux")]
             ring: io_uring::IoUring::new(512).ok(),
-            readers,
+            readers: Arc::new(readers),
             arena,
             images: (0..capacity).map(|_| None).collect(),
             sidecar,
