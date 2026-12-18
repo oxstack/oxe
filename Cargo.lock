@@ -2366,12 +2366,14 @@ dependencies = [
  "libc",
  "memmap2",
  "model",
+ "oxe-mesh",
  "oxn",
  "rayon",
  "rustix",
  "sched",
  "serde_json",
  "tempfile",
+ "tokio",
 ]
 
 [[package]]
@@ -2770,6 +2772,7 @@ version = "0.9.2"
 dependencies = [
  "iroh",
  "model",
+ "ring",
  "serde",
  "serde_json",
  "sha2 0.10.9",

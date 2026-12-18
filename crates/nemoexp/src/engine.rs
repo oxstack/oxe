@@ -252,7 +252,11 @@ impl NemoSession {
             s,
             slots,
             Some(&plan),
-            crate::cache::MtpSlots::configured(max_depth)?,
+            if plan.fleet {
+                crate::cache::MtpSlots::Fixed(0)
+            } else {
+                crate::cache::MtpSlots::configured(max_depth)?
+            },
         )?;
         #[cfg(feature = "npu-prefill")]
         let mut plan = plan;
@@ -291,9 +295,9 @@ impl NemoSession {
         let ctx = shared.ctx;
         let reserved = weights::initial(ctx, shared.grow);
         let mut kv = Vec::new();
-        for (block, _) in &shared.plan.blocks {
+        for (block, w) in &shared.plan.blocks {
             let mut cache = super::graph::Kv::default();
-            if block.mixer == super::descriptor::Mixer::Dsa {
+            if !w.m.is_empty() && block.mixer == super::descriptor::Mixer::Dsa {
                 cache.reserve(s, reserved)?
             }
             kv.push(cache);
@@ -322,6 +326,7 @@ impl NemoSession {
                 kv,
                 warm: None,
                 embeddings: Vec::with_capacity(8),
+                remote: None,
             },
             route_path,
             ctx,
@@ -844,14 +849,24 @@ impl NemoSession {
             .pool
             .install(|| self.burst_inner(cache, token, copy, room, tail))
     }
-    fn burst_inner(
+    fn propose(
+        &mut self,
+        cache: &mut Cache,
+        token: u32,
+        copy: &[u32],
+        room: usize,
+    ) -> Result<Vec<u32>> {
+        self.propose_with_tail(cache, token, copy, room, |_, _| Vec::new())
+            .map(|(tokens, _)| tokens)
+    }
+    fn propose_with_tail(
         &mut self,
         cache: &mut Cache,
         token: u32,
         copy: &[u32],
         room: usize,
         tail: impl FnOnce(&[u32], usize) -> Vec<u32>,
-    ) -> Result<(Vec<u32>, Batch)> {
+    ) -> Result<(Vec<u32>, usize)> {
         let base = self.tokens.len();
         let mut t = Vec::with_capacity(1 + room);
         t.push(token);
@@ -894,6 +909,18 @@ impl NemoSession {
             }
         }
         self.check(&t)?;
+        Ok((t, mtp))
+    }
+    fn burst_inner(
+        &mut self,
+        cache: &mut Cache,
+        token: u32,
+        copy: &[u32],
+        room: usize,
+        tail: impl FnOnce(&[u32], usize) -> Vec<u32>,
+    ) -> Result<(Vec<u32>, Batch)> {
+        let base = self.tokens.len();
+        let (t, mtp) = self.propose_with_tail(cache, token, copy, room, tail)?;
         self.window = None;
 
         let mut journal = Journal::new();
@@ -1043,6 +1070,8 @@ impl Drop for NemoSession {
     }
 }
 
+#[path = "mesh_fleet.rs"]
+pub mod mesh_fleet;
 #[cfg(any(test, feature = "testkit"))]
 #[path = "mini.rs"]
 pub(crate) mod mini;
