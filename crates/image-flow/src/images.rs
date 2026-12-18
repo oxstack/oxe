@@ -316,6 +316,33 @@ pub enum Hmx {
     W4A8,
 }
 
+fn klein_hmx_budget(meminfo: &str) -> usize {
+    // Leave 6 GiB for SMMLA weights, device I/O, slab rounding, scratch and
+    // the OS. Preserve the original placement on missing or tight estimates.
+    let available = meminfo
+        .lines()
+        .find_map(|line| line.strip_prefix("MemAvailable:"))
+        .and_then(|s| s.trim().strip_suffix("kB"))
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .and_then(|kb| kb.checked_mul(1024))
+        .unwrap_or_default();
+    available
+        .saturating_sub(6 << 30)
+        .clamp(768 << 20, 3090 << 20) as usize
+}
+
+#[test]
+fn klein_hmx_budget_tracks_available_memory() {
+    assert_eq!(
+        klein_hmx_budget("MemTotal: 33554432 kB\nMemAvailable: 24000000 kB"),
+        3090 << 20
+    );
+    assert_eq!(klein_hmx_budget("MemAvailable: 8388608 kB"), 2048 << 20);
+    for info in ["", "MemAvailable: 1024 kB", "MemAvailable: invalid kB"] {
+        assert_eq!(klein_hmx_budget(info), 768 << 20);
+    }
+}
+
 fn open_hmx() -> Result<Box<dyn oxn::Backend>> {
     #[cfg(feature = "npu-device")]
     {
@@ -1028,7 +1055,11 @@ impl Job {
                                 Some((
                                     open_hmx()?,
                                     image_dit::npu::NpuConfig {
-                                        budget_bytes: 768 << 20,
+                                        budget_bytes: klein_hmx_budget(
+                                            std::fs::read_to_string("/proc/meminfo")
+                                                .as_deref()
+                                                .unwrap_or_default(),
+                                        ),
                                         kc_max: 3072,
                                         ycol: true,
                                         pack_threads: threads,
