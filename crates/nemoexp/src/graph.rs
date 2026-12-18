@@ -413,16 +413,19 @@ fn moe(
     };
     let project = || w.m["ffn_latent_down"].apply(&r);
     let shared_expert = |timing: &mut Stats| ffn(w, &mixer(timing), true);
-    let (mut shared, outputs, weights) = if let Some(peer) = remote {
+    let (mut shared, sum) = if let Some(peer) = remote {
         // Send the latent rows before computing the shared and local experts.
         let (routes, latent) = rayon::join(route, project);
         let (ids, weights, _) = routes?;
-        let (shared, rows) = peer.evaluate(b, &ids, &weights, &latent, |first| {
+        peer.evaluate(b, &ids, &weights, &latent, |first| {
             let shared = shared_expert(stats);
-            let rows = routed(cache, b, &ids, &latent, compact, stats, first);
+            let rows = if first == 0 {
+                vec![]
+            } else {
+                routed(cache, b, &ids, &latent, compact, stats, 0..first)
+            };
             (shared, rows)
-        })?;
-        (shared, rows, weights)
+        })?
     } else {
         let mut timing = Stats::default();
         let (routes, (latent, shared)) = rayon::join(route, || {
@@ -441,21 +444,27 @@ fn moe(
             stats.wait += wait.elapsed();
         }
         let start = Instant::now();
-        let outputs = routed(cache, b, &ids, &latent, compact, stats, usize::MAX);
+        let outputs = routed(cache, b, &ids, &latent, compact, stats, 0..usize::MAX);
         stats.expert += start.elapsed();
-        (shared, outputs, weights)
+        (shared, weighted_routed_sum(outputs, &weights))
     };
-    let mut sum = vec![vec![0.; outputs[0].len()]; r.len()];
-    for (i, (y, p)) in outputs.into_iter().zip(weights).enumerate() {
-        for (a, v) in sum[i / 10].iter_mut().zip(y) {
-            *a += v * p
-        }
-    }
     add(
         &mut shared,
         w.m["ffn_latent_up"].apply(&normalized(sum, &w.v["ffn_routed_norm"])),
     );
     Ok(shared)
+}
+
+// Accumulate in router rank order on either peer. Never reduce per core.
+pub(crate) fn weighted_routed_sum(outputs: Batch, weights: &[f32]) -> Batch {
+    assert_eq!(outputs.len(), weights.len());
+    let mut sum = vec![vec![0.; outputs[0].len()]; weights.len().div_ceil(10)];
+    for (i, (y, &p)) in outputs.into_iter().zip(weights).enumerate() {
+        for (a, v) in sum[i / 10].iter_mut().zip(y) {
+            *a += v * p
+        }
+    }
+    sum
 }
 
 pub(crate) fn routed(
@@ -465,14 +474,16 @@ pub(crate) fn routed(
     latent: &Batch,
     compact: bool,
     stats: &mut Stats,
-    first_remote: usize,
+    owned: std::ops::Range<usize>,
 ) -> Batch {
     stats.activations += (ids.len() * cache.hidden()) as u64;
     let x: Vec<_> = latent
         .iter()
         .map(|v| mxfp4::Input::new(v, compact))
         .collect();
-    let mut order: Vec<_> = (0..ids.len()).filter(|&i| ids[i] < first_remote).collect();
+    let mut order: Vec<_> = (0..ids.len())
+        .filter(|&i| owned.contains(&ids[i]))
+        .collect();
     order.sort_unstable_by_key(|&i| ids[i]);
     let groups: Vec<_> = order.chunk_by(|&i, &j| ids[i] == ids[j]).collect();
     let results: Vec<_> = groups
@@ -735,7 +746,7 @@ mod bench {
                 println!("threads={n}");
                 let mut stats = Stats::default();
                 measure("10 experts 768x4096x768", || {
-                    let rows = routed(&cache, 0, &ids, &latent, true, &mut stats, usize::MAX);
+                    let rows = routed(&cache, 0, &ids, &latent, true, &mut stats, 0..usize::MAX);
                     let mut sum = vec![0.; 768];
                     for row in rows {
                         for (a, v) in sum.iter_mut().zip(row) {
