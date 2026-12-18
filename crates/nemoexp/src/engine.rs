@@ -115,6 +115,7 @@ fn pool() -> Result<Arc<rayon::ThreadPool>> {
 }
 /// One independent sequence, including tentative MTP and replay state.
 pub struct NemoSession {
+    warm_worker: Option<std::thread::JoinHandle<()>>,
     reserved: usize,
     graph: Graph,
     ctx: usize,
@@ -196,6 +197,7 @@ impl NemoSession {
             kv.push(cache);
         }
         Ok(Self {
+            warm_worker: None,
             graph: Graph {
                 stats: Default::default(),
                 shared,
@@ -275,6 +277,13 @@ impl NemoSession {
     pub fn hint(&self) -> Vec<u8> {
         self.graph.shared.arena.lock().unwrap().cache.hint()
     }
+    fn stop_warmup(&mut self) {
+        // Unblock a producer waiting on a full queue before joining it.
+        self.graph.warm = None;
+        if let Some(worker) = self.warm_worker.take() {
+            let _ = worker.join();
+        }
+    }
     pub fn warm(&mut self, hint: &[u8]) -> Result<()> {
         if !hint.len().is_multiple_of(4) {
             return Err("invalid Nano hotset length".into());
@@ -300,7 +309,8 @@ impl NemoSession {
         // The separate producer may block on a full queue without delaying
         // demand I/O. Dropping the receiver cancels outstanding warmup.
         let (tx, rx) = std::sync::mpsc::sync_channel(8);
-        std::thread::Builder::new()
+        self.stop_warmup();
+        let worker = std::thread::Builder::new()
             .name("nano-warm".into())
             .spawn(move || {
                 for (k, expert) in jobs {
@@ -314,6 +324,7 @@ impl NemoSession {
                 }
             })
             .map_err(|e| e.to_string())?;
+        self.warm_worker = Some(worker);
         self.graph.warm = Some(rx);
         Ok(())
     }
@@ -596,6 +607,7 @@ fn system_available() -> Option<u64> {
 }
 impl Drop for NemoSession {
     fn drop(&mut self) {
+        self.stop_warmup();
         self.graph.kv.clear();
         if let Ok(mut arena) = self.graph.shared.lock() {
             arena.release(

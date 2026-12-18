@@ -829,8 +829,13 @@ fn sidecar_matches_safetensors_and_recovers_corruption() {
     run(&mut cache, 0);
     assert!(cache.sidecar.as_ref().unwrap().span(k).is_some());
     run(&mut cache, 1);
+    let sidecar = cache.sidecar.as_ref().unwrap();
+    assert_eq!(Arc::strong_count(sidecar), 1);
+    // A retained read span must not extend the writer lock's lifetime.
+    let span = sidecar.span(k).unwrap();
     cache.sidecar = None;
     cache.sidecar = Some(open());
+    drop(span);
     let stats = run(&mut cache, 0);
     assert!(stats.expert_pack.is_zero());
     for compact in [false, true] {

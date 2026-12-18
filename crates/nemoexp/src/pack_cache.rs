@@ -32,6 +32,14 @@ pub struct PackCache {
     key: [u8; 32],
 }
 
+impl Drop for PackCache {
+    fn drop(&mut self) {
+        // A retired io_uring batch can retain read-only spans indefinitely.
+        // Only PackCache owns the write lock, never those spans.
+        let _ = self.source.file.unlock();
+    }
+}
+
 impl PackCache {
     pub fn configured(
         plan: &Plan,

@@ -492,10 +492,10 @@ impl Cache {
             {
                 let (back, ring) = std::sync::mpsc::channel();
                 self.readers.spawn_fifo(move || {
-                    let reads = flight.wait().and_then(|(ring, data)| {
-                        let _ = back.send(ring);
-                        data
-                    });
+                    let (ring, reads) = match flight.wait() {
+                        Some((ring, data)) => (Some(ring), data),
+                        None => (None, None),
+                    };
                     let end = Instant::now();
                     let buffers = reads
                         .map(|v| v.into_iter().map(Some).collect())
@@ -507,6 +507,12 @@ impl Cache {
                         };
                         let _ = tx.send(result);
                     });
+                    // finish waits for the ring (or disconnect) after the last
+                    // completion. Release the batch's lock owner first.
+                    drop(sidecar);
+                    if let Some(ring) = ring {
+                        let _ = back.send(ring);
+                    }
                 });
                 return Ok(Some(Pending {
                     rx,
@@ -519,7 +525,10 @@ impl Cache {
             let send = tx.clone();
             let cache = sidecar.clone();
             self.readers.spawn_fifo(move || {
-                let _ = send.send(job.load(s, cache.as_deref()));
+                let result = job.load(s, cache.as_deref());
+                // The last completion permits immediate sidecar reopen.
+                drop(cache);
+                let _ = send.send(result);
             });
         }
         Ok(Some(Pending {
