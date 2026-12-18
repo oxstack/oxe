@@ -1,0 +1,1006 @@
+{
+  "oxe": "b702c0db180bca2c2805cb37649ca59372e1a5ac",
+  "control": "b1cfb3e8",
+  "dense_patch": "85273f7aefd5690b2c609afd3e6e0e10bcd15cce",
+  "dense_tree": "fb1eae20fdf21606ff2724262431eb0ae2b65766",
+  "q3_first_shard_sha256": "34b840dd43e0fe8a261718571c7e0d114a201cdf2369e2bdbe492ee292d1a6fe",
+  "binaries": {
+    "oxe090": "3976ed467e1b2b966dcc6fa8af44c9288367bfdf1044cb58af7b20b21efc9c38",
+    "oxe322": "518ebb2bed866d9694851c1e850ea4616f7a63972e1dd844437915ebe5d16249",
+    "oxe313": "338a113e5becebab3345d30a7ca64952a1895fc73566641c57db831c14d56280"
+  },
+  "Q4": {
+    "references": {
+      "baseplain-4k": {
+        "case": "4k",
+        "input": 4096,
+        "input_sha256": "3d245d4dcb6289bda45c03dbae91997e9074999acce64374c21889bbe1257cba",
+        "ids_sha256": "3d05bc7db3bee9e7df7d27261f331cf70977cce6a106f4a958e0dd0388db3b3c",
+        "text_sha256": "7cbfa61c35de3efbfa7cc25a96d6892c8926fecf48f81c625a91bc9709fc9c45",
+        "stop": "limit",
+        "count": 64,
+        "truncated": false
+      },
+      "baseplain-16k": {
+        "case": "16k",
+        "input": 16320,
+        "input_sha256": "4e6426214fe35ad1d65a20702bf261312d367954aada879638cbc9e572b93e2b",
+        "ids_sha256": "f27b843ff27b4c145958bfd479716f3bdf89bb20666dc8b769abadfe1ae086d2",
+        "text_sha256": "c8ce12db8f3308f66e1c40905a3f47c2a35ac903b44a40d94f312c3de706e1f4",
+        "stop": "limit",
+        "count": 64,
+        "truncated": true
+      },
+      "baseplain-prose": {
+        "case": "prose",
+        "input": 44,
+        "input_sha256": "53d6534611b2ed92f2a2af8e8efea977b590746b8d2f7a3498a7402722a38d06",
+        "ids_sha256": "1661f9bbbfa69d9d00cef2a1b96dbe174a1764b6ea613bc2ee219e6ae303404c",
+        "text_sha256": "3dd8e40292cda75d40aa831908d94df267cd07dea737a47081a226d2e31b7fd7",
+        "stop": "limit",
+        "count": 128,
+        "truncated": false
+      },
+      "baseplain-code": {
+        "case": "code",
+        "input": 53,
+        "input_sha256": "1e9a1d7bdb4b7392ee6618862247b2f385d0d2d0c8ffdd87f88f00a5ba24aba5",
+        "ids_sha256": "3156a1abda8aa4d33259a7e93da414cbb1be8e8aea0085c909f11764781f5637",
+        "text_sha256": "3bcb2ede67a50657a7ab144084a82adc00ebf63fe41f3261b71c12f55f0f693c",
+        "stop": "limit",
+        "count": 160,
+        "truncated": false
+      },
+      "baseplain-edit": {
+        "case": "edit",
+        "input": 985,
+        "input_sha256": "51b8ceb37594dbb87c2664d7a060e5103154143832072b811e6f20486b5127d7",
+        "ids_sha256": "374e6115264531ff22dcd551a3ff6ab4cf51882f828d4308ee75852e3e40f6c3",
+        "text_sha256": "05f4458f236658352e8e4d8698296209d9b8461b06da0e20aa472cb4752a75ca",
+        "stop": "limit",
+        "count": 192,
+        "truncated": false
+      },
+      "baseplain-warm": {
+        "case": "warm",
+        "input": 985,
+        "input_sha256": "51b8ceb37594dbb87c2664d7a060e5103154143832072b811e6f20486b5127d7",
+        "ids_sha256": "374e6115264531ff22dcd551a3ff6ab4cf51882f828d4308ee75852e3e40f6c3",
+        "text_sha256": "05f4458f236658352e8e4d8698296209d9b8461b06da0e20aa472cb4752a75ca",
+        "stop": "limit",
+        "count": 192,
+        "truncated": false
+      },
+      "baseplain-sample": {
+        "case": "sample",
+        "input": 44,
+        "input_sha256": "53d6534611b2ed92f2a2af8e8efea977b590746b8d2f7a3498a7402722a38d06",
+        "ids_sha256": "b7b50ce3c29215d99513cf6084a19fe3fe482b9847af350a95b4a6001336d18e",
+        "text_sha256": "54e9900e0b6372a4c0a4a9fea82033d1c5fa402da86a5875bdbad7350686f5bb",
+        "stop": "limit",
+        "count": 48,
+        "truncated": false
+      },
+      "control1-16k": {
+        "case": "16k",
+        "input": 16320,
+        "input_sha256": "4e6426214fe35ad1d65a20702bf261312d367954aada879638cbc9e572b93e2b",
+        "ids_sha256": "3ed78774aa609f51cd3e468965666d24e10c26a3a3293e3e00d5046ae75bd979",
+        "text_sha256": "0e09b3948824626a9ea4c5b3706c77d9473e9fafde8520e04f2c3526cd8bcaad",
+        "stop": "limit",
+        "count": 64,
+        "truncated": true
+      }
+    },
+    "runs": {
+      "baseplain": [
+        [
+          "baseplain-4k",
+          652.3218673677158
+        ],
+        [
+          "baseplain-16k",
+          681.3757046453425
+        ],
+        [
+          "baseplain-prose",
+          27.774610592158737
+        ],
+        [
+          "baseplain-code",
+          27.703050885362444
+        ],
+        [
+          "baseplain-edit",
+          24.782139821607313
+        ],
+        [
+          "baseplain-warm",
+          24.992586697632053
+        ],
+        [
+          "baseplain-sample",
+          28.111801997624298
+        ]
+      ],
+      "plain": [
+        [
+          "baseplain-4k",
+          650.8942836789735
+        ],
+        [
+          "baseplain-16k",
+          689.7208951729117
+        ],
+        [
+          "baseplain-prose",
+          27.669030866680025
+        ],
+        [
+          "baseplain-code",
+          27.3538968532419
+        ],
+        [
+          "baseplain-edit",
+          24.143272468148474
+        ],
+        [
+          "baseplain-warm",
+          23.875577899254267
+        ],
+        [
+          "baseplain-sample",
+          27.335819680276906
+        ]
+      ],
+      "control1": [
+        [
+          "baseplain-4k",
+          623.7877007372122
+        ],
+        [
+          "control1-16k",
+          444.14177054857316
+        ],
+        [
+          "baseplain-prose",
+          68.91849781903915
+        ],
+        [
+          "baseplain-code",
+          72.9019239327128
+        ],
+        [
+          "baseplain-edit",
+          117.81645607486499
+        ],
+        [
+          "baseplain-warm",
+          146.3855584937509
+        ],
+        [
+          "baseplain-sample",
+          81.10376026804441
+        ]
+      ],
+      "base1": [
+        [
+          "baseplain-4k",
+          625.3180731292931
+        ],
+        [
+          "baseplain-16k",
+          665.425840930672
+        ],
+        [
+          "baseplain-prose",
+          68.3041550469826
+        ],
+        [
+          "baseplain-code",
+          73.16204372577738
+        ],
+        [
+          "baseplain-edit",
+          115.47735348450362
+        ],
+        [
+          "baseplain-warm",
+          145.89515068857767
+        ],
+        [
+          "baseplain-sample",
+          79.21395543146278
+        ]
+      ],
+      "trial1": [
+        [
+          "baseplain-4k",
+          609.411668345463
+        ],
+        [
+          "baseplain-16k",
+          665.3348961365141
+        ],
+        [
+          "baseplain-prose",
+          68.51709056664133
+        ],
+        [
+          "baseplain-code",
+          73.69629244680115
+        ],
+        [
+          "baseplain-edit",
+          117.11561914504253
+        ],
+        [
+          "baseplain-warm",
+          146.19134429222734
+        ],
+        [
+          "baseplain-sample",
+          79.85165890781644
+        ]
+      ],
+      "trial2": [
+        [
+          "baseplain-4k",
+          629.6275099087298
+        ],
+        [
+          "baseplain-16k",
+          665.4132282578718
+        ],
+        [
+          "baseplain-prose",
+          69.08782771098606
+        ],
+        [
+          "baseplain-code",
+          72.88556277647758
+        ],
+        [
+          "baseplain-edit",
+          117.60385511611273
+        ],
+        [
+          "baseplain-warm",
+          146.27388699713708
+        ],
+        [
+          "baseplain-sample",
+          80.77110599860299
+        ]
+      ],
+      "control2": [
+        [
+          "baseplain-4k",
+          628.302171218659
+        ],
+        [
+          "control1-16k",
+          436.08538561202596
+        ],
+        [
+          "baseplain-prose",
+          68.85502210755361
+        ],
+        [
+          "baseplain-code",
+          72.47757650574091
+        ],
+        [
+          "baseplain-edit",
+          118.72060003369933
+        ],
+        [
+          "baseplain-warm",
+          146.84433811826628
+        ],
+        [
+          "baseplain-sample",
+          79.9321131234435
+        ]
+      ],
+      "base2": [
+        [
+          "baseplain-4k",
+          624.6334636995781
+        ],
+        [
+          "baseplain-16k",
+          658.5512000708507
+        ],
+        [
+          "baseplain-prose",
+          68.0255824785895
+        ],
+        [
+          "baseplain-code",
+          72.22932406266828
+        ],
+        [
+          "baseplain-edit",
+          117.0984379327582
+        ],
+        [
+          "baseplain-warm",
+          144.82175939392093
+        ],
+        [
+          "baseplain-sample",
+          77.85574457492169
+        ]
+      ],
+      "base3": [
+        [
+          "baseplain-4k",
+          629.8963114963769
+        ],
+        [
+          "baseplain-16k",
+          667.8398092711706
+        ],
+        [
+          "baseplain-prose",
+          68.59787550235885
+        ],
+        [
+          "baseplain-code",
+          72.50564577446151
+        ],
+        [
+          "baseplain-edit",
+          118.98253505501714
+        ],
+        [
+          "baseplain-warm",
+          146.43647412240603
+        ],
+        [
+          "baseplain-sample",
+          79.03174585860275
+        ]
+      ],
+      "trial3": [
+        [
+          "baseplain-4k",
+          631.2691368223573
+        ],
+        [
+          "baseplain-16k",
+          667.4617620864758
+        ],
+        [
+          "baseplain-prose",
+          67.68022352180601
+        ],
+        [
+          "baseplain-code",
+          72.5919368736597
+        ],
+        [
+          "baseplain-edit",
+          116.97693224035042
+        ],
+        [
+          "baseplain-warm",
+          146.2173681102205
+        ],
+        [
+          "baseplain-sample",
+          78.96526444361548
+        ]
+      ],
+      "control3": [
+        [
+          "baseplain-4k",
+          620.1596317418463
+        ],
+        [
+          "control1-16k",
+          449.66121922817416
+        ],
+        [
+          "baseplain-prose",
+          68.7126022938736
+        ],
+        [
+          "baseplain-code",
+          73.44074819392607
+        ],
+        [
+          "baseplain-edit",
+          117.25916471629814
+        ],
+        [
+          "baseplain-warm",
+          146.0243075226162
+        ],
+        [
+          "baseplain-sample",
+          79.6661434908038
+        ]
+      ],
+      "baseoff1": [
+        [
+          "baseplain-prose",
+          62.275278380833036
+        ],
+        [
+          "baseplain-code",
+          73.74102464805547
+        ],
+        [
+          "baseplain-edit",
+          119.34662073838228
+        ],
+        [
+          "baseplain-warm",
+          147.019232948087
+        ],
+        [
+          "baseplain-sample",
+          79.70249383706694
+        ]
+      ],
+      "baseauto1": [
+        [
+          "baseplain-prose",
+          62.26599075565147
+        ],
+        [
+          "baseplain-code",
+          72.83556043392763
+        ],
+        [
+          "baseplain-edit",
+          119.09646720799734
+        ],
+        [
+          "baseplain-warm",
+          147.4447329010365
+        ],
+        [
+          "baseplain-sample",
+          79.92083947411209
+        ]
+      ],
+      "baseauto2": [
+        [
+          "baseplain-prose",
+          61.44059476461832
+        ],
+        [
+          "baseplain-code",
+          73.46931420332228
+        ],
+        [
+          "baseplain-edit",
+          119.10015493236702
+        ],
+        [
+          "baseplain-warm",
+          147.71176587685108
+        ],
+        [
+          "baseplain-sample",
+          83.1470583721815
+        ]
+      ],
+      "baseoff2": [
+        [
+          "baseplain-prose",
+          62.40195738403796
+        ],
+        [
+          "baseplain-code",
+          72.11414541353729
+        ],
+        [
+          "baseplain-edit",
+          118.27989911678239
+        ],
+        [
+          "baseplain-warm",
+          147.03823727522365
+        ],
+        [
+          "baseplain-sample",
+          77.63420537340073
+        ]
+      ],
+      "baseauto3": [
+        [
+          "baseplain-prose",
+          60.493032382519964
+        ],
+        [
+          "baseplain-code",
+          72.06425968955554
+        ],
+        [
+          "baseplain-edit",
+          118.17548441229724
+        ],
+        [
+          "baseplain-warm",
+          147.07167472804815
+        ],
+        [
+          "baseplain-sample",
+          78.79369596130321
+        ]
+      ],
+      "baseoff3": [
+        [
+          "baseplain-prose",
+          49.46881094195188
+        ],
+        [
+          "baseplain-code",
+          73.16835040096916
+        ],
+        [
+          "baseplain-edit",
+          118.76835670112298
+        ],
+        [
+          "baseplain-warm",
+          147.13259549274235
+        ],
+        [
+          "baseplain-sample",
+          79.18317604956371
+        ]
+      ],
+      "baseofflong": [
+        [
+          "baseplain-4k",
+          636.8721161439162
+        ],
+        [
+          "control1-16k",
+          463.6749620478179
+        ],
+        [
+          "baseplain-prose",
+          67.52006725015578
+        ],
+        [
+          "baseplain-code",
+          72.65941461374963
+        ],
+        [
+          "baseplain-edit",
+          116.8282824808834
+        ],
+        [
+          "baseplain-warm",
+          146.13508380837544
+        ],
+        [
+          "baseplain-sample",
+          78.01119139775534
+        ]
+      ]
+    }
+  },
+  "Q3": {
+    "references": {
+      "baseplain-4k": {
+        "case": "4k",
+        "input": 4096,
+        "input_sha256": "3d245d4dcb6289bda45c03dbae91997e9074999acce64374c21889bbe1257cba",
+        "ids_sha256": "875605d4ffb7b7657a22b039d90d17dd2e0929eb66baa1463330954785edf6f1",
+        "text_sha256": "6fe40102afbaaedb02527a986b0f0e93e9e4794c51435e2b759107c3de37d76f",
+        "stop": "limit",
+        "count": 64,
+        "truncated": false
+      },
+      "baseplain-16k": {
+        "case": "16k",
+        "input": 16320,
+        "input_sha256": "4e6426214fe35ad1d65a20702bf261312d367954aada879638cbc9e572b93e2b",
+        "ids_sha256": "10f7954cefdfa6844232ca7ba91b1052655553fe003790f53c1d32597f5c28f4",
+        "text_sha256": "ae34f3d2057cc2f859eb782319f30efbbbb1ee5f8491d58a9c913cb853a53406",
+        "stop": "limit",
+        "count": 64,
+        "truncated": true
+      },
+      "baseplain-prose": {
+        "case": "prose",
+        "input": 44,
+        "input_sha256": "53d6534611b2ed92f2a2af8e8efea977b590746b8d2f7a3498a7402722a38d06",
+        "ids_sha256": "1db0796ac0be1ea87fcc611ef77b464ec9930b07ea5cb4eca05b876dee5a83aa",
+        "text_sha256": "eb56c444ae6fa11a7248c68e97ad420ce12fa3615c4f1e16109776f60a29666b",
+        "stop": "limit",
+        "count": 128,
+        "truncated": false
+      },
+      "baseplain-code": {
+        "case": "code",
+        "input": 53,
+        "input_sha256": "1e9a1d7bdb4b7392ee6618862247b2f385d0d2d0c8ffdd87f88f00a5ba24aba5",
+        "ids_sha256": "a5bcb8c50752ec7500db19befe373dfe271990ea50fde3dfc47c18a23f1393f5",
+        "text_sha256": "9612558b5930931eb1a51150e387e53c4abc628d5af49b3d4880474d4e18aa2d",
+        "stop": "limit",
+        "count": 160,
+        "truncated": false
+      },
+      "baseplain-edit": {
+        "case": "edit",
+        "input": 985,
+        "input_sha256": "51b8ceb37594dbb87c2664d7a060e5103154143832072b811e6f20486b5127d7",
+        "ids_sha256": "374e6115264531ff22dcd551a3ff6ab4cf51882f828d4308ee75852e3e40f6c3",
+        "text_sha256": "05f4458f236658352e8e4d8698296209d9b8461b06da0e20aa472cb4752a75ca",
+        "stop": "limit",
+        "count": 192,
+        "truncated": false
+      },
+      "baseplain-warm": {
+        "case": "warm",
+        "input": 985,
+        "input_sha256": "51b8ceb37594dbb87c2664d7a060e5103154143832072b811e6f20486b5127d7",
+        "ids_sha256": "374e6115264531ff22dcd551a3ff6ab4cf51882f828d4308ee75852e3e40f6c3",
+        "text_sha256": "05f4458f236658352e8e4d8698296209d9b8461b06da0e20aa472cb4752a75ca",
+        "stop": "limit",
+        "count": 192,
+        "truncated": false
+      },
+      "baseplain-sample": {
+        "case": "sample",
+        "input": 44,
+        "input_sha256": "53d6534611b2ed92f2a2af8e8efea977b590746b8d2f7a3498a7402722a38d06",
+        "ids_sha256": "6a49e43e8fce82cae46013e2d3bdc52d22a13233dd0cf974303c5d4eaf518ba9",
+        "text_sha256": "a05a9a4d3327f6dbb678e3388e28f5a3b797cc755c781ca7c7b3afe840d71a73",
+        "stop": "limit",
+        "count": 48,
+        "truncated": false
+      },
+      "control1-16k": {
+        "case": "16k",
+        "input": 16320,
+        "input_sha256": "4e6426214fe35ad1d65a20702bf261312d367954aada879638cbc9e572b93e2b",
+        "ids_sha256": "dc894815e060e7f94863d53e2b7bac98b07fff1651aec6d66e99ca8842c04c43",
+        "text_sha256": "df3a3a8e6a51136b38f0b211a2dd620ad6c71e19aeb325046c8e89e8db55cbe9",
+        "stop": "limit",
+        "count": 64,
+        "truncated": true
+      }
+    },
+    "runs": {
+      "baseplain": [
+        [
+          "baseplain-4k",
+          674.2324726418594
+        ],
+        [
+          "baseplain-16k",
+          662.5257813169522
+        ],
+        [
+          "baseplain-prose",
+          24.018817426922563
+        ],
+        [
+          "baseplain-code",
+          23.947683892163948
+        ],
+        [
+          "baseplain-edit",
+          21.963499589403582
+        ],
+        [
+          "baseplain-warm",
+          21.209508199372067
+        ],
+        [
+          "baseplain-sample",
+          24.22842559652403
+        ]
+      ],
+      "plain": [
+        [
+          "baseplain-4k",
+          674.4195691169432
+        ],
+        [
+          "baseplain-16k",
+          663.0109711823333
+        ],
+        [
+          "baseplain-prose",
+          23.87669941993077
+        ],
+        [
+          "baseplain-code",
+          24.86980044328968
+        ],
+        [
+          "baseplain-edit",
+          22.709671143427336
+        ],
+        [
+          "baseplain-warm",
+          22.62209191609266
+        ],
+        [
+          "baseplain-sample",
+          25.496866873288674
+        ]
+      ],
+      "control1": [
+        [
+          "baseplain-4k",
+          659.4991662892825
+        ],
+        [
+          "control1-16k",
+          270.7428926205015
+        ],
+        [
+          "baseplain-prose",
+          60.20558324312338
+        ],
+        [
+          "baseplain-code",
+          75.01275511027524
+        ],
+        [
+          "baseplain-edit",
+          121.34824858954482
+        ],
+        [
+          "baseplain-warm",
+          146.90360955925598
+        ],
+        [
+          "baseplain-sample",
+          66.05987915170857
+        ]
+      ],
+      "base1": [
+        [
+          "baseplain-4k",
+          661.5968336550562
+        ],
+        [
+          "baseplain-16k",
+          649.796747714195
+        ],
+        [
+          "baseplain-prose",
+          61.58943816890413
+        ],
+        [
+          "baseplain-code",
+          72.47382297265067
+        ],
+        [
+          "baseplain-edit",
+          122.91722917037112
+        ],
+        [
+          "baseplain-warm",
+          147.58437242916384
+        ],
+        [
+          "baseplain-sample",
+          66.56373167995015
+        ]
+      ],
+      "trial1": [
+        [
+          "baseplain-4k",
+          659.8710101999288
+        ],
+        [
+          "baseplain-16k",
+          650.2599556536624
+        ],
+        [
+          "baseplain-prose",
+          62.93627855449382
+        ],
+        [
+          "baseplain-code",
+          73.33119538677556
+        ],
+        [
+          "baseplain-edit",
+          123.10963393799187
+        ],
+        [
+          "baseplain-warm",
+          147.54129543115488
+        ],
+        [
+          "baseplain-sample",
+          70.16073633213348
+        ]
+      ],
+      "trial2": [
+        [
+          "baseplain-4k",
+          664.8063936001997
+        ],
+        [
+          "baseplain-16k",
+          649.6966427737111
+        ],
+        [
+          "baseplain-prose",
+          62.61806112588936
+        ],
+        [
+          "baseplain-code",
+          72.68511948780615
+        ],
+        [
+          "baseplain-edit",
+          115.26450485242223
+        ],
+        [
+          "baseplain-warm",
+          146.03856596033663
+        ],
+        [
+          "baseplain-sample",
+          66.51792519504995
+        ]
+      ],
+      "control2": [
+        [
+          "baseplain-4k",
+          655.3512182936748
+        ],
+        [
+          "control1-16k",
+          265.2844014605915
+        ],
+        [
+          "baseplain-prose",
+          63.3147928130892
+        ],
+        [
+          "baseplain-code",
+          73.40214004370536
+        ],
+        [
+          "baseplain-edit",
+          121.6552848411051
+        ],
+        [
+          "baseplain-warm",
+          146.8667283506416
+        ],
+        [
+          "baseplain-sample",
+          66.31665060848117
+        ]
+      ],
+      "base2": [
+        [
+          "baseplain-4k",
+          659.1487651657017
+        ],
+        [
+          "baseplain-16k",
+          649.8224884566937
+        ],
+        [
+          "baseplain-prose",
+          55.98022308286839
+        ],
+        [
+          "baseplain-code",
+          73.34438656158936
+        ],
+        [
+          "baseplain-edit",
+          116.49683107383079
+        ],
+        [
+          "baseplain-warm",
+          145.83222694840754
+        ],
+        [
+          "baseplain-sample",
+          67.0728181989516
+        ]
+      ],
+      "base3": [
+        [
+          "baseplain-4k",
+          661.0669868551503
+        ],
+        [
+          "baseplain-16k",
+          650.5240116404735
+        ],
+        [
+          "baseplain-prose",
+          64.83929057291773
+        ],
+        [
+          "baseplain-code",
+          76.13765873523496
+        ],
+        [
+          "baseplain-edit",
+          114.02264206039996
+        ],
+        [
+          "baseplain-warm",
+          145.76035697768185
+        ],
+        [
+          "baseplain-sample",
+          67.93920573406896
+        ]
+      ],
+      "trial3": [
+        [
+          "baseplain-4k",
+          660.7402625954571
+        ],
+        [
+          "baseplain-16k",
+          650.0340412431634
+        ],
+        [
+          "baseplain-prose",
+          62.10717391421295
+        ],
+        [
+          "baseplain-code",
+          73.95480343060302
+        ],
+        [
+          "baseplain-edit",
+          122.78983626802246
+        ],
+        [
+          "baseplain-warm",
+          147.44039251206553
+        ],
+        [
+          "baseplain-sample",
+          67.83577776190263
+        ]
+      ],
+      "control3": [
+        [
+          "baseplain-4k",
+          657.9443968533384
+        ],
+        [
+          "control1-16k",
+          263.14698438010214
+        ],
+        [
+          "baseplain-prose",
+          62.98319278542012
+        ],
+        [
+          "baseplain-code",
+          72.90719469303863
+        ],
+        [
+          "baseplain-edit",
+          115.97641284038144
+        ],
+        [
+          "baseplain-warm",
+          145.25724221231837
+        ],
+        [
+          "baseplain-sample",
+          67.07523552763269
+        ]
+      ]
+    }
+  }
+}

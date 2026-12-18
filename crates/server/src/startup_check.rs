@@ -258,6 +258,8 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_METAL_QWEN_STEP", Kind::Bool01),
     ("OXE_METAL_QWEN_PLE", Kind::Bool01),
     ("OXE_METAL_STEP_PROFILE", Kind::Bool01),
+    ("OXE_METAL_HEAD_AUDIT", Kind::Bool01),
+    ("OXE_METAL_QWEN_LONG", Kind::Bool01),
     ("OXE_METAL_QWEN_WINDOW", Kind::Bool01),
     ("OXE_METAL_GROUPED_AUDIT", Kind::Bool01),
     ("OXE_METAL", Kind::Word(&["auto", "off", "on", "sme"])),

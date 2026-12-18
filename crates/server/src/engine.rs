@@ -213,6 +213,11 @@ pub trait Engine: Send + 'static {
     fn strict_resident_prompt(&self, _rows: usize) -> bool {
         false
     }
+    /// A single reusable boundary for a cacheable cold prompt without
+    /// message anchors. Both halves must support resident execution.
+    fn resident_checkpoint(&self, _rows: usize) -> Option<usize> {
+        None
+    }
     /// First submission for an eligible cold segment. A backend may leave
     /// a short remainder for the normal CPU prefill path.
     fn strict_resident_chunk(&self, rows: usize) -> usize {

@@ -279,18 +279,30 @@ kernel void qsa_cache(device const float *x,device QsaBlock *cache,device half *
 kernel void qsa_gate(device float *y,device const float *full,uint i [[thread_position_in_grid]]) {
     y[i]*=logistic(full[i/256*512+256+i%256]);
 }
-kernel void qsa_pool(device const float *raw,device float *avg,device half *tail,
-                     constant uint &rows,uint i [[thread_position_in_grid]]) {
-    uint t=i/128;
-    if(t<32 && t<rows) {
-        uint last=t+(rows-1-t)/32*32;
-        tail[i]=half(raw[last*128+i%128]);
-    }
-    if(t>=rows/4) return;
-    uint base=t*512+i%128;
+// Prior rows use the same Q8 reconstruction as step attention. New
+// rows retain their projected FP16 operands until the end of this pass.
+kernel void qsa_prefix(device const QsaBlock *cache,device half *prompt,
+                       uint i [[thread_position_in_grid]]) {
+    prompt[i]=half(cache[i/32].x[i%32])*cache[i/32].d;
+}
+
+// Read the partial pool before updating the circular raw-key history.
+kernel void qsa_pool(device const float *raw,device float *avg,device const half *tail,
+                     constant uint &base,uint i [[thread_position_in_grid]]) {
+    uint first=(base&~3u)+(i/128)*4;
     float s=0;
-    for(uint j=0;j<4;++j) s+=float(half(raw[base+128*j]));
+    for(uint j=0;j<4;++j) {
+        uint pos=first+j;
+        s+=float(pos<base ? tail[pos%32*128+i%128] : half(raw[(pos-base)*128+i%128]));
+    }
     avg[i]=s*.25f;
+}
+kernel void qsa_tail(device const float *raw,device half *tail,constant uint2 &span,
+                     uint i [[thread_position_in_grid]]) {
+    uint t=i/128;
+    if(t>=span.y) return;
+    uint last=t+(span.y-1-t)/32*32;
+    tail[(span.x+last)%32*128+i%128]=half(raw[last*128+i%128]);
 }
 kernel void qsa_pool_store(device const float *src,device half *dst,uint i [[thread_position_in_grid]]) {
     dst[i]=half(src[i]);
@@ -317,17 +329,18 @@ inline float ple_coefficient(ushort v) {
 }
 template<bool BF>
 kernel void ple_conv_apply(device const float *values,device const ushort4 *w,device const float *gated,
-                     device float *res,uint i [[thread_position_in_grid]]) {
+                     device float *res,device const float *hist,uint i [[thread_position_in_grid]]) {
     uint t=i/8192;
     float sum=0;
     for(uint k=0;k<4;++k) {
         uint lag=9-3*k;
-        if(t>=lag) sum+=values[i-lag*8192]*ple_coefficient<BF>(w[i%8192][k]);
+        float x=t>=lag ? values[i-lag*8192] : hist[i%8192*9+t+9-lag];
+        sum+=x*ple_coefficient<BF>(w[i%8192][k]);
     }
     res[i]+=gated[i]+sum*logistic(sum);
 }
-template [[host_name("ple_conv")]] kernel void ple_conv_apply<false>(device const float *,device const ushort4 *,device const float *,device float *,uint);
-template [[host_name("ple_conv_bf16")]] kernel void ple_conv_apply<true>(device const float *,device const ushort4 *,device const float *,device float *,uint);
+template [[host_name("ple_conv")]] kernel void ple_conv_apply<false>(device const float *,device const ushort4 *,device const float *,device float *,device const float *,uint);
+template [[host_name("ple_conv_bf16")]] kernel void ple_conv_apply<true>(device const float *,device const ushort4 *,device const float *,device float *,device const float *,uint);
 
 kernel void ple_history(device const float *last,device float *hist,uint i [[thread_position_in_grid]]) {
     hist[i]=last[i%9*8192+i/9];
@@ -335,17 +348,21 @@ kernel void ple_history(device const float *last,device float *hist,uint i [[thr
 
 // Select the 512 highest-scoring complete pools. Positive FP32 score bits
 // have the same order as unsigned integers. Count ties in pool order.
+template<uint Slots>
 kernel void qsa_indices(device const float4 *q,device const half4 *k,device uint *mask,
-                        uint t [[threadgroup_position_in_grid]],uint tid [[thread_index_in_threadgroup]]) {
-    uint n=(t+1)/4, ntail=(t+1)%4;
+                        device uint *scores,constant uint &base,uint t [[threadgroup_position_in_grid]],uint tid [[thread_index_in_threadgroup]]) {
+    uint n=(base+t+1)/4, ntail=(base+t+1)%4;
     mask+=2052*t;
     if(!tid) mask[0]=4*min(n,512u)+ntail;
     mask++;
     if(n<=512) {
-        for(uint i=tid;i<=t;i+=256) mask[i]=i;
+        for(uint i=tid;i<=base+t;i+=256) mask[i]=i;
         return;
     }
-    threadgroup uint scores[1536], totals[8], threshold;
+    // wide is dead until the query projection. Give each row its own
+    // score slice. Keep the smaller register footprint through 16K.
+    scores+=Slots*256*t;
+    threadgroup uint totals[8], threshold;
     for(uint i=tid/32;i<n;i+=8) {
         float4 dots=0;
         uint lane=tid%32;
@@ -355,12 +372,12 @@ kernel void qsa_indices(device const float4 *q,device const half4 *k,device uint
         if(!lane) scores[i]=as_type<uint>(dots.x+dots.y+dots.z+dots.w);
     }
     if(!tid) { threshold=0; }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    uint values[6];
-    for(uint j=0;j<6;++j) values[j]=tid+j*256<n ? scores[tid+j*256] : 0;
+    threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+    uint values[Slots];
+    for(uint j=0;j<Slots;++j) values[j]=tid+j*256<n ? scores[tid+j*256] : 0;
     for(int b=30;b>=0;--b) {
         uint test=threshold|(1u<<b), count=0;
-        for(uint j=0;j<6;++j) count+=values[j]>=test;
+        for(uint j=0;j<Slots;++j) count+=values[j]>=test;
         count=simd_sum(count);
         if(tid%32==0) totals[tid/32]=count;
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -372,7 +389,7 @@ kernel void qsa_indices(device const float4 *q,device const half4 *k,device uint
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     uint above=0;
-    for(uint j=0;j<6;++j) above+=values[j]>threshold;
+    for(uint j=0;j<Slots;++j) above+=values[j]>threshold;
     above=simd_sum(above);
     if(tid%32==0) totals[tid/32]=above;
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -387,10 +404,15 @@ kernel void qsa_indices(device const float4 *q,device const half4 *k,device uint
             }
         }
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
     for(uint i=tid;i<2048;i+=256) mask[i]=scores[i/4]*4+i%4;
     if(tid<ntail) mask[2048+tid]=n*4+tid;
 }
+
+template [[host_name("qsa_indices")]] kernel void qsa_indices<16>(
+    device const float4 *,device const half4 *,device uint *,device uint *,constant uint &,uint,uint);
+template [[host_name("qsa_indices_long")]] kernel void qsa_indices<24>(
+    device const float4 *,device const half4 *,device uint *,device uint *,constant uint &,uint,uint);
 
 // Two independent Q8_0 projections with the same 2048-wide input.
 // Fold the second set of 512 output channels into the dispatch X axis.
@@ -417,3 +439,46 @@ kernel void panel_pair(device const uchar *left, device const uchar *right,
 PAIR_PANEL(8)
 PAIR_PANEL(16)
 #undef PAIR_PANEL
+
+// Same unpack4 conversion and panel layout as expand6.
+kernel void expand5(device const uchar *w, device Panel4 *out, constant uint4 &p,
+                    uint2 tile [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    uint n = tile.x*64, k = tile.y*32;
+    for (uint h=0; h<4; ++h)
+        out[(n*p.y+k*64)/4+tid*4+h] = unpack4(w,5,n+tid/2,k+tid%2*16+h*4,p.y);
+}
+// One SIMD per short continuation tile. Same FP16 inputs and ascending
+// FP32 MMA sequence as panel8, without threadgroup panel staging.
+kernel void qwen_short8(device const uchar *w,device const float *x,device float *y,
+                   constant uint4 &p,uint2 tile [[threadgroup_position_in_grid]],
+                   uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint U=2,V=2;
+    uint r=lane/16*4+lane/2%4, c=lane/8%2*4+lane%2*2;
+    uint m=tile.y*8*U, n=tile.x*8*V;
+    simdgroup_float8x8 acc[U][V];
+    for(uint i=0;i<U;i++) for(uint j=0;j<V;j++)
+        acc[i][j]=make_filled_simdgroup_matrix<float,8,8>(0.f);
+    for(uint k=0;k<p.y;k+=32) {
+        for(uint t=0;t<4;t++) {
+            simdgroup_half8x8 a[U], b[V];
+            for(uint i=0;i<U;i++) {
+                uint row=m+i*8+r;
+                half2 h=row<p.w ? half2(*(device const float2 *)(x+row*p.y+k+t*8+c)) : half2(0);
+                a[i].thread_elements()[0]=h.x;
+                a[i].thread_elements()[1]=h.y;
+            }
+            for(uint j=0;j<V;j++) {
+                device const uchar *block=w+((n+j*8+c)/4*(p.y/32)+k/32)*136;
+                device const char *q=(device const char *)(block+8+t*32+c%4*8+r);
+                float2 scale=float2(((device const half2 *)block)[c%4/2]);
+                half2 h=half2(float2(q[0],q[8])*scale);
+                b[j].thread_elements()[0]=h.x;
+                b[j].thread_elements()[1]=h.y;
+            }
+            for(uint i=0;i<U;i++) for(uint j=0;j<V;j++)
+                simdgroup_multiply_accumulate(acc[i][j],a[i],b[j],acc[i][j]);
+        }
+    }
+    for(uint i=0;i<U;i++) for(uint j=0;j<V;j++)
+        simdgroup_store(acc[i][j],y+(m+i*8)*p.z+n+j*8,p.z);
+}

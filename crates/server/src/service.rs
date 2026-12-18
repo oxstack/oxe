@@ -2073,6 +2073,7 @@ fn spawn_persist<E: Engine>(st: &Arc<State<E>>, session: Option<String>, req_no:
                 None
             } else {
                 let s = w.stage_persist(session.as_deref());
+                w.writing_head = s.as_ref().map(|head| (head.epoch, head.n));
                 if s.is_none() {
                     // nothing to stage (or more than the stage holds): the on-lock writer, as before
                     let n = w.persist_states(session.as_deref(), Some(&flag));
@@ -2091,6 +2092,7 @@ fn spawn_persist<E: Engine>(st: &Arc<State<E>>, session: Option<String>, req_no:
             // write completes behind it), phase 3 commits the manifest under the lock again
             let written = s.write();
             let mut w = st2.lock_worker();
+            w.writing_head = None;
             let r = w.commit_staged(s, written, session.as_deref(), Some(&flag));
             if r.head.is_some() {
                 eprintln!("oxe-server: state cache: {} files written in {:.0} ms (head off the worker lock)", r.files(), t0.elapsed().as_secs_f64() * 1e3);
