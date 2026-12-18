@@ -80,6 +80,7 @@ impl Arena {
 pub type Engine = NemoSession;
 
 pub struct Snapshot {
+    backend: String,
     gdp: Vec<Gdp>,
     tokens: Vec<u32>,
     last: Row,
@@ -151,7 +152,8 @@ impl NemoSession {
         probe: fn() -> Option<u64>,
     ) -> Result<Self> {
         let pool = pool()?;
-        let (plan, slots) = pool.install(|| weights::load(path, ctx, available, grow))?;
+        let (plan, slots) = pool
+            .install(|| weights::load(path, ctx, available, grow, weights::Backend::from_env()?))?;
         Self::new(plan, NANO, ctx, slots, pool, grow, probe)
     }
     pub(crate) fn new(
@@ -237,13 +239,21 @@ impl NemoSession {
     pub fn counters(&self) -> (u64, u64) {
         self.counts
     }
+    pub fn backend_id(&self) -> String {
+        self.graph.shared.plan.backend.identity()
+    }
+    fn profile_header(&self) -> Vec<u8> {
+        format!("NEMOLF02{}\0", self.backend_id()).into_bytes()
+    }
     pub fn profile(&self) -> Vec<u8> {
-        self.graph.shared.arena.lock().unwrap().cache.profile()
+        let mut bytes = self.profile_header();
+        bytes.extend(self.graph.shared.arena.lock().unwrap().cache.profile());
+        bytes
     }
     pub fn preload(&mut self, profile: &[u8]) -> Result<usize> {
         let mut arena = self.graph.shared.lock()?;
         let data = profile
-            .strip_prefix(b"NEMOLF01")
+            .strip_prefix(self.profile_header().as_slice())
             .ok_or("unknown Nano profile")?;
         let n = self.graph.s.experts;
         if !data.len().is_multiple_of(8) || data.len() > 41 * n * 8 {
@@ -343,13 +353,14 @@ impl NemoSession {
     }
     pub fn snapshot(&self) -> Snapshot {
         Snapshot {
+            backend: self.backend_id(),
             gdp: self.bank.clone(),
             tokens: self.tokens.clone(),
             last: self.last.clone(),
         }
     }
     pub fn restore(&mut self, s: &Snapshot) -> Result<()> {
-        if !self.tokens.starts_with(&s.tokens) {
+        if s.backend != self.backend_id() || !self.tokens.starts_with(&s.tokens) {
             return Err("Nano snapshot no longer matches KV prefix".into());
         }
         self.truncate(s.tokens.len());
@@ -371,15 +382,7 @@ impl NemoSession {
         self.graph.stats = Default::default()
     }
     pub fn stats(&self) -> String {
-        format!(
-            "dense={} {}",
-            if self.graph.shared.plan.compact {
-                "q8_0"
-            } else {
-                "bf16"
-            },
-            self.graph.stats
-        )
+        format!("{} {}", self.backend_id(), self.graph.stats)
     }
     fn head(&mut self, h: &Batch, rows: usize) -> Result<Batch> {
         let start = std::time::Instant::now();

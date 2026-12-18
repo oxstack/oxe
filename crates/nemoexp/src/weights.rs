@@ -234,9 +234,165 @@ impl Files {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DenseQuantMode {
+    Bf16,
+    Q8,
+    Mixed4,
+    Mixed4Agg,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExpertInputQuant {
+    Fp32,
+    Q8,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Backend {
+    pub dense: DenseQuantMode,
+    pub expert_input: ExpertInputQuant,
+}
+impl Backend {
+    pub(crate) fn from_env() -> Result<Self> {
+        use std::env::{var, VarError::NotPresent};
+        let dense = match var("OXE_NEMO_DENSE_QUANT").as_deref() {
+            Ok("bf16") | Err(NotPresent) => DenseQuantMode::Bf16,
+            Ok("q8_0") => DenseQuantMode::Q8,
+            Ok("mixed4") => DenseQuantMode::Mixed4,
+            Ok("mixed4_agg") => DenseQuantMode::Mixed4Agg,
+            _ => return Err("expected OXE_NEMO_DENSE_QUANT=bf16|q8_0|mixed4|mixed4_agg".into()),
+        };
+        let expert_input = match var("OXE_NEMO_EXPERT_INPUT_QUANT").as_deref() {
+            Ok("fp32") | Err(NotPresent) => ExpertInputQuant::Fp32,
+            Ok("q8_0") => ExpertInputQuant::Q8,
+            _ => return Err("expected OXE_NEMO_EXPERT_INPUT_QUANT=fp32|q8_0".into()),
+        };
+        Ok(Self {
+            dense,
+            expert_input,
+        })
+    }
+    pub fn identity(self) -> String {
+        let dense = match self.dense {
+            DenseQuantMode::Bf16 => "bf16",
+            DenseQuantMode::Q8 => "q8_0",
+            DenseQuantMode::Mixed4 => "mixed4",
+            DenseQuantMode::Mixed4Agg => "mixed4_agg",
+        };
+        let expert = match self.expert_input {
+            ExpertInputQuant::Fp32 => "fp32",
+            ExpertInputQuant::Q8 => "q8_0",
+        };
+        format!(
+            "dense={dense} rotation_seed={:016x} expert_input={expert}",
+            crate::rotation::SEED
+        )
+    }
+}
+pub fn backend_id() -> Result<String> {
+    Ok(Backend::from_env()?.identity())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MatrixPolicy {
+    Native,
+    PeakQ8,
+    Q8,
+    Rotated,
+}
+impl DenseQuantMode {
+    fn policy(self, key: &str, mixer: Mixer, kind: Kind, cols: usize) -> MatrixPolicy {
+        use MatrixPolicy::*;
+        if !cols.is_multiple_of(32)
+            || matches!(
+                key,
+                "token_embd" | "ffn_gate_inp" | "ssm_alpha" | "ssm_beta"
+            )
+        {
+            return Native;
+        }
+        match self {
+            Self::Bf16 => Native,
+            Self::Q8 => {
+                if kind == Kind::Bfloat {
+                    PeakQ8
+                } else {
+                    Native
+                }
+            }
+            Self::Mixed4 | Self::Mixed4Agg => match key {
+                "ffn_up" | "ffn_down" | "ffn_up_shexp" | "ffn_down_shexp" => Rotated,
+                "attn_output" | "attn_gate" | "attn_q" if mixer == Mixer::Gdp => Rotated,
+                "attn_k" if mixer == Mixer::Gdp => Q8,
+                "attn_v" if mixer != Mixer::Gdp => Native,
+                "attn_v" | "ffn_latent_down" | "ffn_latent_up" | "output" => {
+                    if self == Self::Mixed4Agg {
+                        Rotated
+                    } else {
+                        Q8
+                    }
+                }
+                _ => Native,
+            },
+        }
+    }
+}
+
+// Each worker holds at most 32 source rows plus one FP32 row. Split at
+// head boundaries so rank-major destinations read contiguous source tiles.
+fn repack<T: Send>(
+    t: &Tensor,
+    scale: Option<&Tensor>,
+    rank_heads: Option<usize>,
+    m: &Matrix,
+    dst: &mut [T],
+    stride: usize,
+    encode: impl Fn(&mut [f32], &mut [T]) -> Result<()> + Sync,
+) -> Result<()> {
+    let group = rank_heads.map_or(m.rows, |h| m.rows / (3 * h));
+    let tile = 1usize << group.trailing_zeros().min(5);
+    let read = |tensor: &Tensor, start: usize, n: usize| {
+        let size = tensor.span.len / m.rows;
+        tensor.span.part(start * size, n * size).read(false)
+    };
+    dst.par_chunks_mut(tile * stride)
+        .enumerate()
+        .try_for_each_init(
+            || vec![0.; m.cols],
+            |row, (i, out)| {
+                let start = i * tile;
+                let source = if let Some(h) = rank_heads {
+                    let j = start / group;
+                    ((j % h) * 3 + j / h) * group + start % group
+                } else {
+                    start
+                };
+                let n = out.len() / stride;
+                let src = Matrix {
+                    kind: t.kind,
+                    cols: m.cols,
+                    rows: n,
+                    disk: None,
+                    packed: Default::default(),
+                    mixed_q8: vec![],
+                    data: read(t, source, n)?,
+                    scales: scale
+                        .map(|q| read(q, source, n))
+                        .transpose()?
+                        .unwrap_or_default(),
+                };
+                for (j, block) in out.chunks_exact_mut(stride).enumerate() {
+                    src.row(j, row);
+                    encode(row, block)?;
+                }
+                Ok(())
+            },
+        )
+}
+
 pub(crate) struct Matrix {
     disk: Option<Span>,
     packed: q8::Packed,
+    mixed_q8: Vec<q8::Block>,
     kind: Kind,
     data: Vec<u8>,
     scales: Vec<u8>,
@@ -305,17 +461,42 @@ impl Matrix {
     pub fn apply(&self, x: &Batch) -> Batch {
         self.prefix(x, self.rows)
     }
+    pub fn rotated(&self) -> bool {
+        self.kind == Kind::Mx
+    }
     pub fn prefix(&self, x: &Batch, rows: usize) -> Batch {
-        self.project(&q8::Shared::new(x), rows)
+        self.project_rows(&q8::Shared::new(x), rows, None)
     }
     pub fn shared(&self, x: &q8::Shared<'_>) -> Batch {
-        self.project(x, self.rows)
+        self.project(x, None)
     }
-    fn project(&self, input: &q8::Shared<'_>, rows: usize) -> Batch {
+    pub fn project(&self, input: &q8::Shared<'_>, shared: Option<&crate::mxfp4::Rotated>) -> Batch {
+        self.project_rows(input, self.rows, shared)
+    }
+    fn project_rows(
+        &self,
+        input: &q8::Shared<'_>,
+        rows: usize,
+        shared: Option<&crate::mxfp4::Rotated>,
+    ) -> Batch {
         let x = input.rows;
         let rows = rows.min(self.rows);
         if !self.packed.codes.is_empty() {
             return input.apply(&self.packed, rows);
+        }
+        if !self.mixed_q8.is_empty() {
+            return input.apply(self.mixed_q8.as_slice(), rows);
+        }
+        if self.rotated() {
+            let stride = self.cols / 32 * 17;
+            let local;
+            let inputs = if let Some(inputs) = shared {
+                inputs
+            } else {
+                local = crate::mxfp4::Rotated::new(x);
+                &local
+            };
+            return inputs.apply(&self.data[..rows * stride], stride);
         }
         let mut out = vec![0.; rows * x.len()];
         // GDP alpha and beta already run inside the Q/K/V projection
@@ -355,7 +536,32 @@ pub(crate) struct Plan {
     pub blocks: Vec<(Block, Weights)>,
     pub root: Weights,
     pub bytes: u64,
-    pub compact: bool,
+    pub backend: Backend,
+}
+
+#[cfg(test)]
+impl Plan {
+    pub fn resident_bytes(&self) -> u64 {
+        self.blocks
+            .iter()
+            .map(|(_, w)| w)
+            .chain([&self.root])
+            .map(|w| {
+                let matrices =
+                    w.m.values()
+                        .map(|m| {
+                            m.data.len()
+                                + m.scales.len()
+                                + m.packed.codes.len() * 32
+                                + m.packed.peaks.len() * 2
+                                + std::mem::size_of_val(m.mixed_q8.as_slice())
+                        })
+                        .sum::<usize>();
+                let vectors = w.v.values().map(|v| v.len() * 4).sum::<usize>();
+                (matrices + vectors) as u64
+            })
+            .sum()
+    }
 }
 #[derive(Clone, Copy)]
 enum Transform {
@@ -373,14 +579,14 @@ impl Files {
         desc: &Descriptor,
         s: Shape,
         load: bool,
-        compact: bool,
+        backend: Backend,
     ) -> Result<Plan> {
         let mut plan = Plan {
             fingerprint: self.fingerprint,
             blocks: vec![],
             root: Weights::default(),
             bytes: 0,
-            compact,
+            backend,
         };
         let d = s.d;
         for (b, &block) in desc
@@ -451,33 +657,42 @@ impl Files {
                     None
                 };
                 let vector = r == 0 || key.contains("conv");
-                let pack = compact
-                    && !vector
-                    && t.kind == Kind::Bfloat
-                    && c.is_multiple_of(32)
-                    && !matches!(
-                        key,
-                        "token_embd" | "ffn_gate_inp" | "ssm_alpha" | "ssm_beta"
-                    );
-                let disk = key == "token_embd" && t.kind == Kind::Bfloat;
-                plan.bytes += if disk {
-                    0
-                } else if pack {
-                    r * c / 32 * 34
-                } else if vector || key == "ffn_gate_inp" {
-                    shape.iter().product::<usize>() * 4
+                let policy = if vector {
+                    MatrixPolicy::Native
                 } else {
-                    t.span.len + scale.map_or(0, |q| q.span.len)
-                } as u64;
+                    backend.dense.policy(key, block.mixer, t.kind, c)
+                };
+                let disk = key == "token_embd" && t.kind == Kind::Bfloat;
+                let blocks = r.checked_mul(c / 32).ok_or("block count overflow")?;
+                let bytes = match policy {
+                    MatrixPolicy::Rotated => blocks.checked_mul(17),
+                    MatrixPolicy::PeakQ8 => blocks.checked_mul(34),
+                    MatrixPolicy::Q8 => blocks.checked_mul(std::mem::size_of::<q8::Block>()),
+                    MatrixPolicy::Native if disk => Some(0),
+                    MatrixPolicy::Native if vector || key == "ffn_gate_inp" => {
+                        r.max(1).checked_mul(c).and_then(|n| n.checked_mul(4))
+                    }
+                    MatrixPolicy::Native => t.span.len.checked_add(scale.map_or(0, |q| q.span.len)),
+                }
+                .ok_or("matrix size overflow")?;
+                plan.bytes = plan
+                    .bytes
+                    .checked_add(bytes as u64)
+                    .ok_or("plan size overflow")?;
                 if !load {
                     return Ok(());
                 }
                 let mut m = Matrix {
                     kind: t.kind,
                     packed: Default::default(),
+                    mixed_q8: vec![],
                     disk: disk.then(|| t.span.clone()),
-                    data: if disk { vec![] } else { t.span.read(false)? },
-                    scales: if let Some(q) = scale {
+                    data: if disk || matches!(policy, MatrixPolicy::Rotated | MatrixPolicy::Q8) {
+                        vec![]
+                    } else {
+                        t.span.read(false)?
+                    },
+                    scales: if let Some(q) = scale.filter(|_| policy == MatrixPolicy::Native) {
                         q.span.read(false)?
                     } else {
                         vec![]
@@ -485,7 +700,26 @@ impl Files {
                     cols: c,
                     rows: r,
                 };
-                if self.st && matches!(op, Rank) {
+                let rank = (self.st && matches!(op, Rank)).then_some(s.heads);
+                if policy == MatrixPolicy::Rotated {
+                    let mut data = vec![0; bytes];
+                    repack(t, scale, rank, &m, &mut data, c / 32 * 17, |row, dst| {
+                        crate::rotation::rotate(row);
+                        crate::mxfp4::pack_row(row, dst)
+                    })?;
+                    m.kind = Kind::Mx;
+                    m.data = data;
+                } else if policy == MatrixPolicy::Q8 {
+                    let mut packed = vec![
+                        q8::Block {
+                            scale: 0.,
+                            values: [0; 32]
+                        };
+                        blocks
+                    ];
+                    repack(t, scale, rank, &m, &mut packed, c / 32, q8::pack_row)?;
+                    m.mixed_q8 = packed;
+                } else if rank.is_some() {
                     for data in [&mut m.data, &mut m.scales] {
                         if data.is_empty() {
                             continue;
@@ -532,7 +766,7 @@ impl Files {
                         m.scales = vec![];
                         m.kind = Kind::Float;
                     }
-                    if pack {
+                    if policy == MatrixPolicy::PeakQ8 {
                         m.packed = q8::pack(&m.data)?;
                         m.data = vec![];
                     }
@@ -673,16 +907,9 @@ impl Files {
         Ok(plan)
     }
 }
-fn compact() -> Result<bool> {
-    match std::env::var("OXE_NEMO_DENSE_QUANT").as_deref() {
-        Ok("bf16") | Err(std::env::VarError::NotPresent) => Ok(false),
-        Ok("q8_0") => Ok(true),
-        _ => Err("expected OXE_NEMO_DENSE_QUANT=bf16|q8_0".into()),
-    }
-}
 pub fn inspect(path: &Path) -> Result<u64> {
     let (files, desc) = Files::open(path)?;
-    Ok(files.plan(&desc, NANO, false, compact()?)?.bytes)
+    Ok(files.plan(&desc, NANO, false, Backend::from_env()?)?.bytes)
 }
 pub(crate) const CHUNK: usize = 8192;
 pub(crate) fn initial(ctx: usize, grow: bool) -> usize {
@@ -697,18 +924,23 @@ pub(crate) fn slots(bytes: u64, positions: usize, avail: u64) -> usize {
         / Descriptor::expert_bytes(1).unwrap() as u64)
         .min(29 * 512) as usize
 }
-pub(crate) fn load(path: &Path, ctx: usize, avail: u64, grow: bool) -> Result<(Plan, usize)> {
+pub(crate) fn load(
+    path: &Path,
+    ctx: usize,
+    avail: u64,
+    grow: bool,
+    backend: Backend,
+) -> Result<(Plan, usize)> {
     if !(1..=1048576).contains(&ctx) {
         return Err("invalid context".into());
     }
     let (files, desc) = Files::open(path)?;
-    let compact = compact()?;
-    let bytes = files.plan(&desc, NANO, false, compact)?.bytes;
+    let bytes = files.plan(&desc, NANO, false, backend)?.bytes;
     let slots = slots(bytes, initial(ctx, grow), avail);
     if slots < 80 {
         return Err("insufficient memory for Nano and context".into());
     }
-    Ok((files.plan(&desc, NANO, true, compact)?, slots))
+    Ok((files.plan(&desc, NANO, true, backend)?, slots))
 }
 
 #[cfg(test)]
@@ -727,6 +959,7 @@ pub(crate) fn bench_matrix(rows: usize, cols: usize) -> Matrix {
     Matrix {
         disk: None,
         packed,
+        mixed_q8: vec![],
         kind: Kind::Bfloat,
         data: vec![],
         scales: vec![],
@@ -739,10 +972,130 @@ pub(crate) fn bench_decay(rows: usize, cols: usize) -> Matrix {
     Matrix {
         disk: None,
         packed: Default::default(),
+        mixed_q8: vec![],
         kind: Kind::Bfloat,
         data: vec![0x3a; rows * cols * 2],
         scales: vec![],
         rows,
         cols,
+    }
+}
+
+#[test]
+fn mixed_policy() {
+    use MatrixPolicy::*;
+    for mode in [DenseQuantMode::Mixed4, DenseQuantMode::Mixed4Agg] {
+        let protected = if mode == DenseQuantMode::Mixed4 {
+            Q8
+        } else {
+            Rotated
+        };
+        let policy = |key, mixer| mode.policy(key, mixer, Kind::Bfloat, 3072);
+        for key in [
+            "attn_q",
+            "attn_k",
+            "attn_v",
+            "attn_output",
+            "indexer.attn_q_b",
+            "indexer.attn_k",
+            "indexer.proj",
+        ] {
+            assert_eq!(policy(key, Mixer::Dsa), Native);
+        }
+        for key in ["token_embd", "ffn_gate_inp", "ssm_alpha", "ssm_beta"] {
+            assert_eq!(policy(key, Mixer::Gdp), Native);
+        }
+        for key in [
+            "attn_q",
+            "attn_output",
+            "attn_gate",
+            "ffn_up",
+            "ffn_down",
+            "ffn_up_shexp",
+            "ffn_down_shexp",
+        ] {
+            assert_eq!(policy(key, Mixer::Gdp), Rotated);
+        }
+        for key in ["attn_v", "ffn_latent_down", "ffn_latent_up", "output"] {
+            assert_eq!(policy(key, Mixer::Gdp), protected);
+        }
+        assert_eq!(policy("attn_k", Mixer::Gdp), Q8);
+        assert_eq!(
+            mode.policy("attn_output", Mixer::Gdp, Kind::Bfloat, 8),
+            Native
+        );
+    }
+}
+
+#[test]
+#[ignore = "release microbenchmark, synthetic warm weights"]
+fn bench_hadamard_dense() {
+    use std::{hint::black_box, time::Instant};
+    fn measure<T>(name: &str, count: usize, mut f: impl FnMut() -> T) {
+        for _ in 0..10 {
+            black_box(f());
+        }
+        let mut times = [0.; 11];
+        for t in &mut times {
+            let start = Instant::now();
+            for _ in 0..count {
+                black_box(f());
+            }
+            *t = start.elapsed().as_secs_f64() * 1e6 / count as f64;
+        }
+        times.sort_by(f64::total_cmp);
+        println!("{name} median {:.3} us", times[5]);
+    }
+    let d = 3072;
+    let x = vec![(0..d).map(|i| (i as f32).sin()).collect::<Row>()];
+    let mut scratch = x[0].clone();
+    measure("signed FWHT 24x128", 2000, || {
+        crate::rotation::rotate(black_box(&mut scratch))
+    });
+    for rows in [d, 32768] {
+        let q = bench_matrix(rows, d);
+        let mut mx = Matrix {
+            disk: None,
+            packed: Default::default(),
+            mixed_q8: vec![],
+            kind: Kind::Mx,
+            data: vec![0; rows * d / 32 * 17],
+            scales: vec![],
+            rows,
+            cols: d,
+        };
+        for ((blocks, peaks), dst) in q
+            .packed
+            .codes
+            .chunks_exact(d / 32)
+            .zip(q.packed.peaks.chunks_exact(d / 32))
+            .zip(mx.data.chunks_exact_mut(d / 32 * 17))
+        {
+            for (v, (codes, &peak)) in scratch
+                .as_chunks_mut::<32>()
+                .0
+                .iter_mut()
+                .zip(blocks.iter().zip(peaks))
+            {
+                for (a, z) in v.iter_mut().zip(*codes) {
+                    *a =
+                        bf16::from_f32(z as f32 * (bf16::from_bits(peak).to_f32() / 127.)).to_f32();
+                }
+            }
+            crate::rotation::rotate(&mut scratch);
+            crate::mxfp4::pack_row(&scratch, dst).unwrap();
+        }
+        for n in [1, 8] {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(n)
+                .build()
+                .unwrap()
+                .install(|| {
+                    println!("{rows}x3072 batch=1 threads={n}");
+                    let count = if rows == d { 30 } else { 5 };
+                    measure("Q8_0", count, || q.apply(black_box(&x)));
+                    measure("rotated MXFP4", count, || mx.apply(black_box(&x)));
+                });
+        }
     }
 }

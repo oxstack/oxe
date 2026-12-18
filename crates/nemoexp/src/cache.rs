@@ -327,7 +327,7 @@ impl Cache {
             .collect()
     }
     pub fn profile(&self) -> Vec<u8> {
-        let mut profile = b"NEMOLF01".to_vec();
+        let mut profile = Vec::new();
         for id in self.hint().as_chunks::<4>().0 {
             let k = u32::from_le_bytes(*id) as usize;
             profile.extend(id);

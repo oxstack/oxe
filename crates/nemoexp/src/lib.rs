@@ -7,10 +7,11 @@ mod graph;
 pub mod mxfp4;
 mod pack_cache;
 mod q8;
+mod rotation;
 mod stats;
 mod weights;
 pub use engine::{Engine, NemoSession, NemoShared, Snapshot};
-pub use weights::{inspect, is_directory, KV_BYTES, RESERVE};
+pub use weights::{backend_id, inspect, is_directory, KV_BYTES, RESERVE};
 
 type Result<T> = std::result::Result<T, String>;
 type Row = Vec<f32>;

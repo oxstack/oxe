@@ -49,6 +49,9 @@ impl Engine for Nano {
     fn report_stats(&self) {
         eprintln!("oxe-server: Nano {}", self.inner.stats())
     }
+    fn arith_id(&self) -> String {
+        self.inner.backend_id()
+    }
     fn n_ctx(&self) -> usize {
         self.inner.context()
     }

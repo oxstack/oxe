@@ -5,7 +5,27 @@ use super::*;
 use crate::descriptor::{self, Descriptor, Ffn, Mixer};
 use serde_json::json;
 use std::{collections::BTreeMap, fs};
-
+use weights::{Backend, DenseQuantMode::*, ExpertInputQuant};
+const BF: Backend = Backend {
+    dense: Bf16,
+    expert_input: ExpertInputQuant::Fp32,
+};
+const Q8_BACKEND: Backend = Backend {
+    dense: Q8,
+    expert_input: ExpertInputQuant::Q8,
+};
+const MODES: [Backend; 4] = [
+    BF,
+    Q8_BACKEND,
+    Backend {
+        dense: Mixed4,
+        ..BF
+    },
+    Backend {
+        dense: Mixed4Agg,
+        ..BF
+    },
+];
 const S: Shape = Shape {
     d: 32,
     vocab: 16,
@@ -411,10 +431,10 @@ fn write_gg(path: &Path, map: Map) {
     buf.extend(data);
     fs::write(path, buf).unwrap();
 }
-fn model(path: &Path, slots: usize, compact: bool) -> Engine {
+fn model(path: &Path, slots: usize, backend: Backend) -> Engine {
     let (f, d) = weights::Files::open(path).unwrap();
     Engine::new(
-        f.plan(&d, S, true, compact).unwrap(),
+        f.plan(&d, S, true, backend).unwrap(),
         S,
         32,
         slots,
@@ -439,9 +459,9 @@ fn formats_streaming_and_rollback() {
             let (a, b) = fixtures();
             write_st(dir.path(), a);
             write_gg(&gg, b);
-            let mut plain = model(&gg, 464, false);
-            let mut streamed = model(&gg, 116, false);
-            let mut st = model(dir.path(), 116, false);
+            let mut plain = model(&gg, 464, BF);
+            let mut streamed = model(&gg, 116, BF);
+            let mut st = model(dir.path(), 116, BF);
             let all: Vec<u8> = plain
                 .graph
                 .shared
@@ -530,12 +550,12 @@ fn formats_streaming_and_rollback() {
 }
 
 #[test]
-fn streaming_mtp_both_backends() {
+fn streaming_mtp_all_backends() {
     let dir = tempfile::tempdir().unwrap();
     write_st(dir.path(), fixtures().0);
-    for compact in [false, true] {
-        let mut plain = model(dir.path(), 464, compact);
-        let mut profile = b"NEMOLF01".to_vec();
+    for backend in MODES {
+        let mut plain = model(dir.path(), 464, backend);
+        let mut profile = plain.profile_header();
         for (b, (_, w)) in plain.graph.shared.plan.blocks.iter().enumerate() {
             for id in 0..w.experts.len() {
                 profile.extend(((b * S.experts + id) as u32).to_le_bytes());
@@ -549,7 +569,7 @@ fn streaming_mtp_both_backends() {
                 .build()
                 .unwrap(),
         );
-        let mut spec = model(dir.path(), 80, compact);
+        let mut spec = model(dir.path(), 80, backend);
         let prompt = [1, 3, 4, 6];
         for id in prompt {
             plain.prefill(&[id]).unwrap();
@@ -569,6 +589,28 @@ fn streaming_mtp_both_backends() {
             bits(&spec.prefill(&[0, 0, 0, 2]).unwrap()),
             bits(&plain.prefill(&[2]).unwrap())
         );
+        // Exercise the server's depth-three SAM proposal on a repeated prefix.
+        let suffix = [1, 3, 4, 6, 0, 0, 0, 0, 2, 1, 3, 4, 6];
+        spec.reset();
+        plain.reset();
+        spec.prefill(&suffix).unwrap();
+        plain.prefill(&suffix).unwrap();
+        let mut sam = ::model::dflash::SuffixAutomaton::new();
+        sam.extend_slice(&suffix);
+        let mut draft = vec![];
+        assert!(sam.try_draft(0, 5, 3, 3, &mut draft));
+        assert_eq!(draft, [0; 3]);
+        let (tokens, rows) = spec.burst(0, &draft, 3).unwrap();
+        assert_eq!(tokens, draft);
+        for row in rows {
+            assert_eq!(bits(&row), bits(&plain.prefill(&[0]).unwrap()));
+        }
+        assert_eq!(spec.tokens(), plain.tokens());
+        spec.rewind(1).unwrap();
+        assert_eq!(
+            bits(&spec.prefill(&[0, 0, 0, 5]).unwrap()),
+            bits(&plain.prefill(&[5]).unwrap())
+        );
     }
 }
 
@@ -576,10 +618,23 @@ fn streaming_mtp_both_backends() {
 fn profile_roundtrip() {
     let dir = tempfile::tempdir().unwrap();
     write_st(dir.path(), fixtures().0);
-    let mut source = model(dir.path(), 464, false);
+    let mut source = model(dir.path(), 464, BF);
     let reference = source.prefill(&[1, 2, 3, 4]).unwrap();
     let profile = source.profile();
-    let mut restored = model(dir.path(), 464, false);
+    let mut restored = model(dir.path(), 464, BF);
+    for backend in [
+        MODES[2],
+        MODES[3],
+        Backend {
+            expert_input: ExpertInputQuant::Q8,
+            ..BF
+        },
+    ] {
+        let mut other = model(dir.path(), 80, backend);
+        assert!(other.preload(&profile).is_err());
+        other.prefill(source.tokens()).unwrap();
+        assert!(other.restore(&source.snapshot()).is_err());
+    }
     assert!(restored.preload(&profile[..profile.len() - 1]).is_err());
     assert!(restored.preload(&profile).unwrap() > 0);
     assert_eq!(
@@ -597,10 +652,10 @@ fn profile_roundtrip() {
 fn shared_sessions_isolate_sequences() {
     let dir = tempfile::tempdir().unwrap();
     write_st(dir.path(), fixtures().0);
-    let mut a = model(dir.path(), 464, false);
+    let mut a = model(dir.path(), 464, BF);
     let mut b = a.shared().new_session().unwrap();
     assert!(Arc::ptr_eq(&a.graph.shared, &b.graph.shared));
-    let mut reference = model(dir.path(), 464, false);
+    let mut reference = model(dir.path(), 464, BF);
     let (x, y) = std::thread::scope(|scope| {
         let first = scope.spawn(|| a.prefill(&[1, 2, 3]).unwrap());
         let second = b.prefill(&[4, 5]).unwrap();
@@ -635,7 +690,7 @@ fn kv_reservations_and_growth() {
     write_st(dir.path(), fixtures().0);
     let (f, d) = weights::Files::open(dir.path()).unwrap();
     let mut session = Engine::new(
-        f.plan(&d, S, true, false).unwrap(),
+        f.plan(&d, S, true, BF).unwrap(),
         S,
         CHUNK + 1,
         116,
@@ -679,7 +734,7 @@ fn disk_embeddings_and_draft_prefix() {
     write_st(dir.path(), a);
     write_gg(&gg, b);
     for path in [dir.path(), gg.as_path()] {
-        let mut e = model(path, 80, false);
+        let mut e = model(path, 80, BF);
         let root = &e.graph.shared.plan.root;
         for id in 0..S.vocab {
             let row = root.m["token_embd"].embed(id as u32).unwrap();
@@ -712,7 +767,7 @@ fn disk_embeddings_and_draft_prefix() {
 fn draft_never_mutates_cache() {
     let dir = tempfile::tempdir().unwrap();
     write_st(dir.path(), fixtures().0);
-    let mut e = model(dir.path(), 80, true);
+    let mut e = model(dir.path(), 80, Q8_BACKEND);
     e.prefill(&[1, 2, 3]).unwrap();
     let shared = e.shared();
     let mut arena = shared.lock().unwrap();
@@ -746,31 +801,32 @@ fn draft_never_mutates_cache() {
 fn scratch_reset_and_rejection() {
     let dir = tempfile::tempdir().unwrap();
     write_st(dir.path(), fixtures().0);
-    let mut spec = model(dir.path(), 80, true);
-    let mut plain = model(dir.path(), 80, true);
-    spec.draft_vocab = 1;
-    for _ in 0..2 {
-        spec.reset();
-        plain.reset();
-        for copy in [&[1, 2][..], &[0, 0, 1], &[0, 0, 0]] {
-            spec.burst(0, copy, 3).unwrap();
-            spec.rewind(0).unwrap();
-            assert!(spec.bank == plain.bank);
-            assert_eq!(bits(&spec.last), bits(&plain.last));
-            assert_eq!(spec.tokens(), plain.tokens());
-            let (_, rows) = spec.burst(0, copy, 3).unwrap();
+    for backend in MODES {
+        let mut spec = model(dir.path(), 80, backend);
+        let mut plain = model(dir.path(), 80, backend);
+        spec.draft_vocab = 1;
+        for _ in 0..2 {
+            spec.reset();
+            plain.reset();
+            for copy in [&[1, 2][..], &[0, 0, 1], &[0, 0, 0]] {
+                spec.burst(0, copy, 3).unwrap();
+                spec.rewind(0).unwrap();
+                assert!(spec.bank == plain.bank);
+                assert_eq!(bits(&spec.last), bits(&plain.last));
+                assert_eq!(spec.tokens(), plain.tokens());
+                let (_, rows) = spec.burst(0, copy, 3).unwrap();
+                for row in rows {
+                    assert_eq!(bits(&row), bits(&plain.prefill(&[0]).unwrap()));
+                }
+                assert!(spec.bank == plain.bank);
+            }
+            let (_, rows) = spec.burst(0, &[], 3).unwrap();
             for row in rows {
                 assert_eq!(bits(&row), bits(&plain.prefill(&[0]).unwrap()));
             }
-            assert!(spec.bank == plain.bank);
-        }
-        let (_, rows) = spec.burst(0, &[], 3).unwrap();
-        for row in rows {
-            assert_eq!(bits(&row), bits(&plain.prefill(&[0]).unwrap()));
         }
     }
 }
-
 #[test]
 fn cold_winner_rejects_hot_proposal() {
     let dir = tempfile::tempdir().unwrap();
@@ -780,8 +836,8 @@ fn cold_winner_rejects_hot_proposal() {
     head[(S.vocab - 1) * S.d..].fill(1.);
     b.get_mut("output.weight").unwrap().2 = floats(&head);
     write_gg(&gg, b);
-    let mut e = model(&gg, 80, false);
-    let mut plain = model(&gg, 80, false);
+    let mut e = model(&gg, 80, BF);
+    let mut plain = model(&gg, 80, BF);
     e.draft_vocab = 1;
     e.prefill(&[3, 4, 5]).unwrap();
     plain.prefill(&[3, 4, 5]).unwrap();
@@ -800,7 +856,7 @@ fn sidecar_matches_safetensors_and_recovers_corruption() {
     let dir = tempfile::tempdir().unwrap();
     write_st(dir.path(), fixtures().0);
     let (files, desc) = weights::Files::open(dir.path()).unwrap();
-    let mut plan = files.plan(&desc, S, true, false).unwrap();
+    let mut plan = files.plan(&desc, S, true, BF).unwrap();
     let path = dir.path().join("experts.pack");
     let (b, (_, w)) = plan
         .blocks
@@ -881,7 +937,7 @@ fn production_sidecar_geometry_and_slot_reuse() {
     let dir = tempfile::tempdir().unwrap();
     write_st(dir.path(), fixtures().0);
     let (files, desc) = weights::Files::open(dir.path()).unwrap();
-    let mut plan = files.plan(&desc, S, true, false).unwrap();
+    let mut plan = files.plan(&desc, S, true, BF).unwrap();
     for (_, w) in &mut plan.blocks {
         if let Some(expert) = w.experts.first().cloned() {
             w.experts.resize(NANO.experts, expert)
@@ -910,5 +966,132 @@ fn production_sidecar_geometry_and_slot_reuse() {
         cache.finish(p, &mut stats).unwrap();
         assert!(stats.expert_pack.is_zero());
         assert!(cache.resident(b, id));
+    }
+}
+#[test]
+fn mixed_streaming_layout_and_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let gg = dir.path().join("mini.gguf");
+    let (a, b) = fixtures();
+    write_st(dir.path(), a);
+    write_gg(&gg, b);
+    for path in [dir.path(), gg.as_path()] {
+        let (f, d) = weights::Files::open(path).unwrap();
+        for backend in MODES {
+            let plan = f.plan(&d, S, true, backend).unwrap();
+            assert_eq!(plan.bytes, plan.resident_bytes());
+            assert_eq!(plan.bytes, f.plan(&d, S, false, backend).unwrap().bytes);
+        }
+    }
+    for backend in &MODES[2..] {
+        let mut st = model(dir.path(), 80, *backend);
+        let mut gg = model(&gg, 80, *backend);
+        let prompt = [2, 7, 5, 6];
+        assert_eq!(
+            bits(&st.prefill(&prompt).unwrap()),
+            bits(&gg.prefill(&prompt).unwrap())
+        );
+        assert!(st.bank == gg.bank);
+    }
+}
+
+// Accumulate KL(reference || candidate) over the entire vocabulary in f64.
+fn kl(reference: &[f32], candidate: &[f32]) -> f64 {
+    assert_eq!(reference.len(), candidate.len());
+    let log_z = |row: &[f32]| {
+        assert!(row.iter().all(|x| x.is_finite()));
+        let peak = row[winner(row) as usize] as f64;
+        peak + row
+            .iter()
+            .map(|&v| (v as f64 - peak).exp())
+            .sum::<f64>()
+            .ln()
+    };
+    let p = log_z(reference);
+    let q = log_z(candidate);
+    reference
+        .iter()
+        .zip(candidate)
+        .map(|(&a, &b)| {
+            let log_p = a as f64 - p;
+            log_p.exp() * (log_p - (b as f64 - q))
+        })
+        .sum()
+}
+
+#[test]
+fn full_vocab_kl() {
+    let p = [10000., 10000.];
+    assert_eq!(kl(&p, &p), 0.);
+    let q = [0., 3f32.ln()];
+    assert!((kl(&p, &q) - 0.5 * (4f64 / 3.).ln()).abs() < 1e-7);
+}
+
+#[test]
+#[ignore = "requires a full Nano checkpoint on a Linux host"]
+fn live_dense_kl() {
+    let path = std::env::var_os("OXE_NEMO_TEST_MODEL").expect("set OXE_NEMO_TEST_MODEL");
+    let tokens: Vec<_> = std::env::var("OXE_NEMO_TEST_TOKENS")
+        .expect("set OXE_NEMO_TEST_TOKENS")
+        .split_whitespace()
+        .take(65)
+        .map(|s| s.parse::<u32>().unwrap())
+        .collect();
+    assert!((1..=64).contains(&tokens.len()) && tokens.iter().all(|&t| (t as usize) < NANO.vocab));
+    let pool = pool().unwrap();
+    let mut reference = Batch::new();
+    let budget = system_available().unwrap().saturating_sub(64 << 20);
+    for dense in [Bf16, Q8, Mixed4, Mixed4Agg] {
+        let backend = Backend {
+            dense,
+            ..Backend::from_env().unwrap()
+        };
+        let (plan, slots) = pool
+            .install(|| {
+                weights::load(
+                    Path::new(&path),
+                    tokens.len(),
+                    budget.min(system_available().unwrap()),
+                    false,
+                    backend,
+                )
+            })
+            .unwrap();
+        println!(
+            "{} resident tensor bytes={} admitted slots={slots}",
+            backend.identity(),
+            plan.bytes
+        );
+        // Hold cache capacity constant. The test keeps at most 64 MiB of reference logits.
+        let mut engine = Engine::new(
+            plan,
+            NANO,
+            tokens.len(),
+            80,
+            pool.clone(),
+            false,
+            system_available,
+        )
+        .unwrap();
+        let mut total = 0.;
+        let mut changes = 0;
+        let mut elapsed = std::time::Duration::ZERO;
+        for (i, &token) in tokens.iter().enumerate() {
+            let start = std::time::Instant::now();
+            let row = engine.burst(token, &[], 0).unwrap().1.pop().unwrap();
+            elapsed += start.elapsed();
+            if dense == Bf16 {
+                reference.push(row);
+            } else {
+                total += kl(&reference[i], &row);
+                changes += usize::from(winner(&reference[i]) != winner(&row));
+            }
+        }
+        println!(
+            "mean KL={:.9} nats top1 changes={changes}/{} forced tok/s={:.3}",
+            total / tokens.len() as f64,
+            tokens.len(),
+            tokens.len() as f64 / elapsed.as_secs_f64()
+        );
     }
 }

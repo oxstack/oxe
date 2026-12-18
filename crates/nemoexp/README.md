@@ -25,16 +25,46 @@ handles cold expert conversion and fallback reads.
 - `OXE_NEMO_DENSE_QUANT=bf16` is the default. It retains checkpoint precision
   and uses FP32 activations for routed w1.
 - `OXE_NEMO_DENSE_QUANT=q8_0` packs BF16 projections and the output head at
-  load time. Each 32-value block uses 32 signed bytes and one FP32 scale.
-  The internal layout takes 36 bytes per block. Inputs use the same format,
-  including routed w1 inputs. AArch64 CPUs with dotprod use SDOT. Embeddings
+  load time. Each 32-value weight block uses 32 signed bytes and a two-byte
+  BF16 peak that reconstructs the FP32 scale exactly. Dense inputs use
+  36-byte blocks with FP32 scales. AArch64 CPUs with dotprod use SDOT
+  and ADDP. Embeddings
   and GDP decay and beta projections retain checkpoint precision. Routers,
   norms, residual weights and recurrent state use FP32.
+- `mixed4` uses signed, normalized 128-point Hadamard rotations and MXFP4
+  for shared and dense FFNs and GDP Q, gate and output. GDP K and V,
+  latent projections and the language head use Q8. DSA retains checkpoint precision.
+- `mixed4_agg` also rotates and packs GDP V, latent projections and the head.
+  Both mixed modes keep GDP K at Q8 and leave alpha and beta unchanged.
+  Their Q8 weights use 36-byte blocks with FP32 scales to support source
+  formats beyond BF16.
+
+`OXE_NEMO_EXPERT_INPUT_QUANT` selects routed w1 inputs independently.
+The default is `fp32` in every mode. Set it to `q8_0` to reproduce the old
+routed input behavior of the Q8 backend. Default hotset paths and profile
+headers include the backend settings and fixed rotation seed in their identity.
+Older profiles need to be regenerated.
 
 Quantization changes logits. Use the same token IDs and prompt schedule
 when comparing backends. Test speculative parity separately within each
 backend. For throughput comparisons, use a separate hotset path per run
 or disable profile replay and report the cache conditions.
+
+### Comparing dense modes
+
+On a Linux host with enough memory for BF16, set `OXE_NEMO_TEST_MODEL`
+to the checkpoint path and `OXE_NEMO_TEST_TOKENS` to 1–64 space-separated
+Tekken IDs. Run the following command.
+
+```sh
+cargo test --locked --release -p nemoexp live_dense_kl -- --ignored --nocapture
+```
+
+The test loads one backend at a time, replays identical tokens at depth zero,
+and computes mean full-vocabulary KL(BF16 ‖ candidate) in nats and top-1
+changes. It reports admitted capacity separately from forced throughput,
+which uses 80 expert slots and starts cold in every run. OS page cache
+conditions can vary. Use the server for end-to-end throughput measurements.
 
 ## Storage and memory
 
@@ -78,7 +108,7 @@ padding. The fallback uses direct preadv or buffered reads.
 
 The server persists ranked expert IDs and decaying counts under
 `~/.cache/local-ai/snapdragon-engine/nemochonk/<fingerprint>/hotset.bin`.
-The default key hashes the model identity and, for directories, shard
+The default key hashes the model and backend identities and, for directories, shard
 sizes and modification times. Override it with `--flash-hotset FILE` or
 disable it with `--flash-hotset off`. Replay loads up to the current slot
 budget before serving, which can increase startup time. Hit rates depend

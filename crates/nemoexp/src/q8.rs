@@ -35,9 +35,6 @@ pub(crate) struct Packed {
     pub codes: Vec<[i8; 32]>,
     pub peaks: Vec<u16>,
 }
-fn scale(peak: u16) -> f32 {
-    f32::from_bits(u32::from(peak) << 16) / 127.
-}
 pub fn pack(bytes: &[u8]) -> Result<Packed> {
     let (blocks, tail) = bytes.as_chunks::<64>();
     if !tail.is_empty() {
@@ -66,6 +63,45 @@ pub fn pack(bytes: &[u8]) -> Result<Packed> {
     Ok(Packed { codes, peaks })
 }
 
+pub fn pack_row(x: &mut [f32], out: &mut [Block]) -> Result<()> {
+    for (b, v) in out.iter_mut().zip(x.as_chunks::<32>().0) {
+        *b = Block::quant(v);
+        if !b.scale.is_finite() {
+            return Err("nonfinite projection".into());
+        }
+    }
+    Ok(())
+}
+
+// Mixed projections can originate from FP32, FP16 or scaled FP8. Keep
+// their FP32 scales while specializing the same dot kernels for BF16 peaks.
+pub(crate) trait Weights: Sync {
+    const DIVISOR: f32;
+    fn numerator(&self, i: usize) -> f32;
+    fn codes(&self, i: usize) -> &[i8; 32];
+    fn scale(&self, i: usize) -> f32 {
+        self.numerator(i) / Self::DIVISOR
+    }
+}
+impl Weights for Packed {
+    const DIVISOR: f32 = 127.;
+    fn numerator(&self, i: usize) -> f32 {
+        f32::from_bits(u32::from(self.peaks[i]) << 16)
+    }
+    fn codes(&self, i: usize) -> &[i8; 32] {
+        &self.codes[i]
+    }
+}
+impl Weights for [Block] {
+    const DIVISOR: f32 = 1.;
+    fn numerator(&self, i: usize) -> f32 {
+        self[i].scale
+    }
+    fn codes(&self, i: usize) -> &[i8; 32] {
+        &self[i].values
+    }
+}
+
 // Lazy so mixed BF16/Q8 groups never quantize the reference-only path.
 pub(crate) struct Shared<'a> {
     pub rows: &'a Batch,
@@ -78,7 +114,7 @@ impl<'a> Shared<'a> {
             blocks: Default::default(),
         }
     }
-    pub fn apply(&self, w: &Packed, rows: usize) -> Batch {
+    pub fn apply<W: Weights + ?Sized>(&self, w: &W, rows: usize) -> Batch {
         if self.rows.is_empty() {
             return vec![];
         }
@@ -115,15 +151,16 @@ impl<'a> Shared<'a> {
 }
 struct QuantizedBatch<'a, const B: usize>([&'a [Block]; B]);
 impl<const B: usize> QuantizedBatch<'_, B> {
-    fn scalar(&self, w: &Packed, row: usize) -> [f32; B] {
+    fn scalar<W: Weights + ?Sized>(&self, w: &W, row: usize) -> [f32; B] {
         let mut sum = [0.; B];
         let k = self.0[0].len();
         for j in 0..k {
             let idx = row * k + j;
-            let ws = scale(w.peaks[idx]);
+            let ws = w.scale(idx);
             for (a, x) in sum.iter_mut().zip(self.0) {
                 let v = &x[j];
-                let dot: i32 = w.codes[idx]
+                let dot: i32 = w
+                    .codes(idx)
                     .iter()
                     .zip(v.values)
                     .map(|(&l, r)| i32::from(l) * i32::from(r))
@@ -133,7 +170,7 @@ impl<const B: usize> QuantizedBatch<'_, B> {
         }
         sum
     }
-    fn multiply(&self, w: &Packed, rows: usize) -> Batch {
+    fn multiply<W: Weights + ?Sized>(&self, w: &W, rows: usize) -> Batch {
         #[cfg(target_arch = "aarch64")]
         let neon = std::arch::is_aarch64_feature_detected!("dotprod");
         let mut out = vec![[0.; B]; rows];
@@ -155,20 +192,17 @@ impl<const B: usize> QuantizedBatch<'_, B> {
     }
     #[cfg(target_arch = "aarch64")]
     #[target_feature(enable = "dotprod")]
-    unsafe fn sdot(&self, w: &Packed, row: usize, dst: &mut [[f32; B]]) {
+    unsafe fn sdot<W: Weights + ?Sized>(&self, w: &W, row: usize, dst: &mut [[f32; B]]) {
         use std::arch::aarch64::*;
         let mut sums = [vdupq_n_f32(0.); B];
         let k = self.0[0].len();
         for j in 0..k {
             let idx: [_; 4] = std::array::from_fn(|i| (row + i) * k + j);
-            let peaks = idx.map(|i| u32::from(w.peaks[i]) << 16);
+            let peaks = idx.map(|i| w.numerator(i));
             // SAFETY: peaks has four lanes and each code/activation has two full halves.
-            let ws = vdivq_f32(
-                vreinterpretq_f32_u32(vld1q_u32(peaks.as_ptr())),
-                vdupq_n_f32(127.),
-            );
+            let ws = vdivq_f32(vld1q_f32(peaks.as_ptr()), vdupq_n_f32(W::DIVISOR));
             let weights = idx.map(|i| {
-                let a = &w.codes[i];
+                let a = w.codes(i);
                 (vld1q_s8(a.as_ptr()), vld1q_s8(a[16..].as_ptr()))
             });
             for (sum, x) in sums.iter_mut().zip(self.0) {
@@ -193,9 +227,16 @@ impl<const B: usize> QuantizedBatch<'_, B> {
 
 #[test]
 fn bf16_peak_reconstructs_exact_q8_scale() {
+    let weights = Packed {
+        codes: vec![],
+        peaks: (0..=0x7f7f).collect(),
+    };
     for p in 0..=0x7f7fu16 {
         let v = bf16::from_bits(p).to_f32();
-        assert_eq!(scale(p).to_bits(), Block::quant(&[-v; 32]).scale.to_bits());
+        assert_eq!(
+            weights.scale(usize::from(p)).to_bits(),
+            Block::quant(&[-v; 32]).scale.to_bits()
+        );
     }
 }
 
@@ -212,8 +253,13 @@ fn accuracy_and_width() {
         .flat_map(|&v| bf16::from_f32(v).to_le_bytes())
         .collect();
     let matrix = pack(&bytes).unwrap();
+    let mut mixed = [Block::quant(&[0.; 32]); 5];
+    pack_row(&mut extreme[..5].concat(), &mut mixed).unwrap();
     for width in 1..=8 {
-        let out = Shared::new(&extreme[..width].to_vec()).apply(&matrix, 5);
+        let lanes = extreme[..width].to_vec();
+        let input = Shared::new(&lanes);
+        let out = input.apply(&matrix, 5);
+        assert_eq!(out, input.apply(mixed.as_slice(), 5));
         for (i, row) in out.iter().enumerate() {
             for (j, v) in row.iter().enumerate() {
                 let expected = extreme[i]
@@ -277,6 +323,7 @@ fn accuracy_and_width() {
     assert!(cos > 0.9999 && max < 0.015);
     assert_eq!(Block::quant(&[0.; 32]).values, [0; 32]);
     assert!(pack(&[255; 64]).is_err());
+    assert!(pack_row(&mut [f32::NAN; 32], &mut mixed[..1]).is_err());
 }
 
 #[test]

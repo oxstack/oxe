@@ -1237,6 +1237,11 @@ fn main() {
     if engine == "nemochonk" && hotset.as_deref().is_none_or(|h| h == "default") {
         let path = std::path::Path::new(&model);
         let mut identity = server::prefix_store::model_id(path);
+        let backend = nemoexp::backend_id().unwrap_or_else(|err| {
+            eprintln!("oxe-server: {err}");
+            std::process::exit(2)
+        });
+        identity.push_str(&format!(" {backend}"));
         if path.is_dir() {
             for i in 1..=4 {
                 let shard = path.join(format!("consolidated-{i:05}-of-00004.safetensors"));

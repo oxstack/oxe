@@ -602,6 +602,138 @@ fn batch_scalar(row: &[u8], inputs: &[&Input<'_>], sums: &mut [f32; 8]) {
         }
     }
 }
+// GGML order: exponent, then paired low/high nibbles 16 columns apart.
+pub(crate) fn pack_row(x: &[f32], dst: &mut [u8]) -> crate::Result<()> {
+    assert_eq!(x.len(), dst.len() / 17 * 32);
+    for (v, b) in x
+        .as_chunks::<32>()
+        .0
+        .iter()
+        .zip(dst.as_chunks_mut::<17>().0)
+    {
+        if !v.iter().all(|a| a.is_finite()) {
+            return Err("nonfinite MXFP4 projection".into());
+        }
+        let peak = v.iter().fold(0f32, |m, a| m.max(a.abs()));
+        b[0] = ((peak.to_bits() >> 23) as u8).saturating_sub(2);
+        let factor = scale(b[0]);
+        let code = |a: f32| {
+            let z = a.abs() / factor;
+            // Nearest E2M1, ties to even, saturating at +/-6.
+            let mag = if z <= 0.5 {
+                0
+            } else if z < 1.5 {
+                1
+            } else if z <= 2.5 {
+                2
+            } else if z < 3.5 {
+                3
+            } else if z <= 5. {
+                4
+            } else if z < 7. {
+                5
+            } else if z <= 10. {
+                6
+            } else {
+                7
+            };
+            mag | (u8::from(a.is_sign_negative()) << 3)
+        };
+        for j in 0..16 {
+            b[1 + j] = code(v[j]) | (code(v[j + 16]) << 4);
+        }
+    }
+    Ok(())
+}
+
+pub(crate) struct Rotated(Vec<Input<'static>>);
+impl Rotated {
+    pub fn new(x: &crate::Batch) -> Self {
+        let mut scratch = Vec::new();
+        Self(
+            x.iter()
+                .map(|row| {
+                    scratch.clone_from(row);
+                    crate::rotation::rotate(&mut scratch);
+                    Input {
+                        x: &[],
+                        blocks: scratch
+                            .as_chunks::<32>()
+                            .0
+                            .iter()
+                            .map(crate::q8::Block::quant)
+                            .collect(),
+                    }
+                })
+                .collect(),
+        )
+    }
+    pub fn apply(&self, w: &[u8], stride: usize) -> crate::Batch {
+        let mut out = Vec::with_capacity(self.0.len());
+        for chunk in self.0.chunks(8) {
+            #[cfg(target_arch = "aarch64")]
+            if let [x] = chunk {
+                if std::arch::is_aarch64_feature_detected!("dotprod")
+                    && (w.len() / stride).is_multiple_of(4)
+                {
+                    let mut y = vec![0.; w.len() / stride];
+                    y.par_chunks_exact_mut(4)
+                        .with_min_len(8)
+                        .zip(w.par_chunks_exact(4 * stride))
+                        .for_each(|(dst, tile)| {
+                            let rows = std::array::from_fn(|i| &tile[i * stride..][..stride]);
+                            // SAFETY: dotprod was checked and each row contains
+                            // one complete MXFP4 block per activation block.
+                            dst.copy_from_slice(&unsafe { neon::batch_dot::<1>(rows, &[x])[0] });
+                        });
+                    out.push(y);
+                    continue;
+                }
+            }
+            let inputs: Vec<_> = chunk.iter().collect();
+            #[cfg(target_arch = "aarch64")]
+            if std::arch::is_aarch64_feature_detected!("dotprod") {
+                let tiles: Vec<_> = w
+                    .par_chunks(4 * stride)
+                    .with_min_len(8)
+                    .map(|tile| {
+                        // Repeat the last row for a partial draft vocabulary tile.
+                        let rows = std::array::from_fn(|i| {
+                            let start = (i * stride).min(tile.len() - stride);
+                            &tile[start..][..stride]
+                        });
+                        // SAFETY: dotprod was checked, four complete rows and at most eight inputs.
+                        unsafe { neon::batch_dot::<8>(rows, &inputs) }
+                    })
+                    .collect();
+                for i in 0..chunk.len() {
+                    out.push(
+                        tiles
+                            .iter()
+                            .flat_map(|tile| tile[i])
+                            .take(w.len() / stride)
+                            .collect(),
+                    );
+                }
+                continue;
+            }
+            let sums: Vec<_> = w
+                .par_chunks_exact(stride)
+                .with_min_len(32)
+                .map(|row| {
+                    let mut sums = [0.; 8];
+                    batch_scalar(row, &inputs, &mut sums);
+                    sums
+                })
+                .collect();
+            for i in 0..chunk.len() {
+                out.push(sums.iter().map(|row| row[i]).collect());
+            }
+        }
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -628,6 +760,42 @@ mod tests {
                 })
             })
             .collect()
+    }
+    #[test]
+    fn dense_width_and_partial_head() {
+        let k = 3072;
+        let stride = k / 32 * 17;
+        let w = weights(k, 16);
+        let x: crate::Batch = (0..17).map(|i| acts(k, i * 5)).collect();
+        let batch = Rotated::new(&x).apply(&w, stride);
+        for (row, y) in x.iter().zip(batch) {
+            let input = Rotated::new(&vec![row.clone()]);
+            assert_eq!(y.len(), 16);
+            for (weights, value) in w.chunks_exact(stride).zip(&y) {
+                let mut reference = [0.; 8];
+                batch_scalar(weights, &[&input.0[0]], &mut reference);
+                assert_eq!(value.to_bits(), reference[0].to_bits());
+            }
+            for n in [1, 7, 16] {
+                let single = input.apply(&w[..n * stride], stride);
+                assert_eq!(single[0].len(), n);
+                assert!(single[0]
+                    .iter()
+                    .zip(&y)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()));
+            }
+        }
+    }
+    #[test]
+    fn pack_round_trip() {
+        let x = std::array::from_fn::<_, 32, _>(|i| dequant(127, (i % 16) as u8));
+        let mut b = [0; 17];
+        pack_row(&x, &mut b).unwrap();
+        assert_eq!(b[0], 127);
+        for (i, v) in x.iter().enumerate() {
+            assert_eq!(v.to_bits(), dequant(b[0], nibble(&b, i)).to_bits());
+        }
+        assert!(pack_row(&[f32::NAN; 32], &mut b).is_err());
     }
     #[test]
     fn grouped_experts_match_independent_rows() {

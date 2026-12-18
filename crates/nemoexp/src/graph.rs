@@ -2,7 +2,7 @@ use super::{
     cache::Cache,
     descriptor::{Ffn, Mixer},
     mxfp4,
-    weights::{Plan, Weights},
+    weights::{ExpertInputQuant, Plan, Weights},
     Batch, Result, Row, Shape,
 };
 use crate::stats::Stats;
@@ -259,7 +259,11 @@ impl Gdp {
         base: Option<&Gdp>,
     ) -> Batch {
         let input = crate::q8::Shared::new(x);
-        let mm = |k: &str| w.m[k].shared(&input);
+        let rotated = ["attn_q", "attn_gate", "attn_v"]
+            .iter()
+            .any(|&k| w.m[k].rotated())
+            .then(|| mxfp4::Rotated::new(x));
+        let mm = |k: &str| w.m[k].project(&input, rotated.as_ref());
         let ((mut raw, k), ((v, gate), (alpha, beta))) = rayon::join(
             || rayon::join(|| mm("attn_q"), || mm("attn_k")),
             || {
@@ -442,7 +446,7 @@ fn moe(
     b: usize,
     cache: &mut Cache,
     r: Batch,
-    compact: bool,
+    expert_input: ExpertInputQuant,
     stats: &mut Stats,
     mixer: impl FnOnce(&mut Stats) -> Batch + Send,
 ) -> Result<Batch> {
@@ -510,7 +514,7 @@ fn moe(
         stats.wait += wait.elapsed();
     }
     let start = Instant::now();
-    let outputs = routed(cache, b, &ids, &latent, compact, stats);
+    let outputs = routed(cache, b, &ids, &latent, expert_input, stats);
     stats.expert += start.elapsed();
     let mut sum = vec![vec![0.; latent[0].len()]; r.len()];
     for (i, (y, p)) in outputs.into_iter().zip(weights).enumerate() {
@@ -530,13 +534,13 @@ pub(crate) fn routed(
     b: usize,
     ids: &[usize],
     latent: &Batch,
-    compact: bool,
+    expert_input: ExpertInputQuant,
     stats: &mut Stats,
 ) -> Batch {
     stats.activations += (ids.len() * cache.hidden()) as u64;
     let x: Vec<_> = latent
         .iter()
-        .map(|v| mxfp4::Input::new(v, compact))
+        .map(|v| mxfp4::Input::new(v, expert_input == ExpertInputQuant::Q8))
         .collect();
     let mut order: Vec<_> = (0..ids.len()).collect();
     order.sort_unstable_by_key(|&i| ids[i]);
@@ -637,7 +641,7 @@ impl Graph {
                     b,
                     cache,
                     normalized(r, &v["ffn_pre_exp_norm"]),
-                    self.shared.plan.compact,
+                    self.shared.plan.backend.expert_input,
                     &mut self.stats,
                     mixer,
                 )?,
@@ -683,7 +687,7 @@ impl Graph {
             40,
             cache,
             r,
-            self.shared.plan.compact,
+            self.shared.plan.backend.expert_input,
             &mut self.stats,
             |stats| {
                 let begin = Instant::now();
@@ -778,7 +782,7 @@ mod bench {
                 println!("threads={n}");
                 let mut stats = Stats::default();
                 measure("10 experts 768x4096x768", || {
-                    let rows = routed(&cache, 0, &ids, &latent, true, &mut stats);
+                    let rows = routed(&cache, 0, &ids, &latent, ExpertInputQuant::Q8, &mut stats);
                     let mut sum = vec![0.; 768];
                     for row in rows {
                         for (a, v) in sum.iter_mut().zip(row) {
