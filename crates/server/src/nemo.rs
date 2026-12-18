@@ -27,6 +27,13 @@ impl Nano {
 }
 impl Engine for Nano {
     type Snapshot = nemoexp::Snapshot;
+    fn admit_request(&mut self, _prompt: usize, _predict: i64) -> Result<()> {
+        self.inner.begin_request();
+        Ok(())
+    }
+    fn report_stats(&self) {
+        eprintln!("oxe-server: Nano {}", self.inner.stats())
+    }
     fn n_ctx(&self) -> usize {
         self.inner.context()
     }
@@ -88,10 +95,10 @@ impl Engine for Nano {
         Ok(())
     }
     fn warm_hint(&mut self) -> Option<Vec<u8>> {
-        Some(self.inner.hint())
+        Some(self.inner.profile())
     }
     fn apply_warm_hint(&mut self, hint: &[u8]) -> Result<String> {
-        self.inner.warm(hint).map_err(EngineError)?;
-        Ok("Nano expert warmup queued".into())
+        let n = self.inner.preload(hint).map_err(EngineError)?;
+        Ok(format!("Nano preloaded {n} experts"))
     }
 }

@@ -72,7 +72,7 @@ const USAGE: &str = "usage: oxe-server --model PATH [--alias NAME] [--image-stri
   (per request: \"speculative\": false turns speculation off, \"spec_draft_n_max\": n sets the depth)
   [--oxe-weights file|anon (anon: weights copied in chunks into a huge-page anonymous arena)] [--mlock (lock weights or fail)]
   [--prefill-split grid|messages (default messages: split the prefill at message starts, anchor exactly at the first user message; grid: ubatch-grid schedule)]
-  [--flash-hotset FILE|default (off unless given; default = ~/.cache/local-ai/snapdragon-engine/flash/hotset.bin: expert ids, written after requests and at shutdown)]
+  [--flash-hotset FILE|default (Nano profiles on by default, off disables; Flash off unless given; default = ~/.cache/local-ai/snapdragon-engine/flash/hotset.bin: expert ids, written after requests and at shutdown)]
   [--flash-warmup 0|1 (0: the hot-set file is written but never read back; 1: re-read the expert hot set at start and on state resume)]
   [--flash-attn-tile 0|1] [--flash-dense-gemm 0|1] [--flash-expert-tile 0|1] (flash prefill compute, fast path; default 1 each)
   (MTP default per model: Qwen3.6 depth 2 and Qwen4 depth 3 when built-in head is present;
@@ -1231,6 +1231,25 @@ fn main() {
             model: std::path::PathBuf::from(&model),
         }
     });
+    if engine == "nemochonk" && hotset.as_deref().is_none_or(|h| h == "default") {
+        let path = std::path::Path::new(&model);
+        let mut identity = server::prefix_store::model_id(path);
+        if path.is_dir() {
+            for i in 1..=4 {
+                let shard = path.join(format!("consolidated-{i:05}-of-00004.safetensors"));
+                if let Ok(m) = shard.metadata() {
+                    identity.push_str(&format!(" shard={i},{}:{:?}", m.len(), m.modified()));
+                }
+            }
+        }
+        let key = server::prefix_store::sha256_hex(identity.as_bytes());
+        hotset = std::env::var("HOME")
+            .ok()
+            .filter(|home| !home.is_empty())
+            .map(|home| {
+                format!("{home}/.cache/local-ai/snapdragon-engine/nemochonk/{key}/hotset.bin")
+            });
+    }
     let warm = hotset.filter(|h| h != "off").map(|h| {
         if h == "default" {
             std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default())

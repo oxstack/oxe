@@ -1,7 +1,10 @@
 //! Single-owner LFU. Reserve a whole batch before parallel reads, publish
 //! each slot only after both matrices have arrived. No reader can observe a recycled slot.
-use super::{mxfp4, Result, Row, Shape};
+use super::{mxfp4, Batch, Result, Shape};
 use memmap2::MmapMut;
+use std::borrow::Cow;
+#[cfg(target_os = "linux")]
+mod ring;
 
 use std::{collections::HashMap, fs::File, os::unix::fs::FileExt, path::Path, sync::Arc};
 pub struct Source {
@@ -85,19 +88,28 @@ impl Span {
 pub struct Expert(pub [(Span, Option<Span>); 2]);
 impl Expert {
     pub(crate) fn load(&self, s: Shape) -> Result<Vec<u8>> {
+        self.pack(s, |span| span.read(true).map(Cow::Owned))
+    }
+    fn pack<'a>(&self, s: Shape, read: impl Fn(&Span) -> Result<Cow<'a, [u8]>>) -> Result<Vec<u8>> {
         let mut bytes = Vec::with_capacity(s.latent * s.hidden / 32 * 34);
         for (i, (codes, scale)) in self.0.iter().enumerate() {
-            let mut data = codes.read(true)?;
+            let mut data = read(codes)?;
             if let Some(scale) = scale {
-                let mut out = Vec::with_capacity(data.len() / 16 * 17);
-                for (p, e) in data.as_chunks::<16>().0.iter().zip(scale.read(true)?) {
-                    out.push(e);
+                let mut out = vec![0; data.len() / 16 * 17];
+                for ((p, &e), block) in data
+                    .as_chunks::<16>()
+                    .0
+                    .iter()
+                    .zip(read(scale)?.iter())
+                    .zip(out.as_chunks_mut::<17>().0)
+                {
+                    block[0] = e;
                     for j in 0..16 {
                         let shift = 4 * (j % 2);
-                        out.push(((p[j / 2] >> shift) & 15) | ((p[8 + j / 2] >> shift) << 4));
+                        block[j + 1] = ((p[j / 2] >> shift) & 15) | ((p[8 + j / 2] >> shift) << 4);
                     }
                 }
-                data = out;
+                data = Cow::Owned(out);
             }
             if i == 0 {
                 bytes.extend_from_slice(&data)
@@ -111,8 +123,15 @@ impl Expert {
     }
 }
 // Each pending batch is bounded by 8 positions times 10 routes.
-pub struct Pending(std::sync::mpsc::Receiver<(usize, Result<Vec<u8>>)>, usize);
+pub struct Pending {
+    rx: std::sync::mpsc::Receiver<(usize, Result<Vec<u8>>)>,
+    count: usize,
+    #[cfg(target_os = "linux")]
+    ring: Option<std::sync::mpsc::Receiver<io_uring::IoUring>>,
+}
 pub struct Cache {
+    #[cfg(target_os = "linux")]
+    ring: Option<io_uring::IoUring>,
     readers: rayon::ThreadPool,
     arena: MmapMut,
     base: usize,
@@ -135,6 +154,8 @@ impl Cache {
         let _ = arena.advise(memmap2::Advice::HugePage);
         let n = s.experts * 41;
         Ok(Self {
+            #[cfg(target_os = "linux")]
+            ring: io_uring::IoUring::new(512).ok(),
             readers: rayon::ThreadPoolBuilder::new()
                 .num_threads(3)
                 .thread_name(|i| format!("nano-read-{i}"))
@@ -159,26 +180,66 @@ impl Cache {
             .flat_map(|k| (k as u32).to_le_bytes())
             .collect()
     }
+    pub fn profile(&self) -> Vec<u8> {
+        let mut profile = b"NEMOLF01".to_vec();
+        for id in self.hint().as_chunks::<4>().0 {
+            let k = u32::from_le_bytes(*id) as usize;
+            profile.extend(id);
+            profile.extend(self.count[k].to_le_bytes());
+        }
+        profile
+    }
+    pub fn preload(&mut self, jobs: &[(usize, u32, Expert)]) -> Result<()> {
+        use rayon::prelude::*;
+        let s = self.s;
+        for chunk in jobs.chunks(16) {
+            let loaded = self.readers.install(|| {
+                chunk
+                    .par_iter()
+                    .map(|(_, _, e)| e.load(s))
+                    .collect::<Result<Vec<_>>>()
+            })?;
+            for ((k, count, _), bytes) in chunk.iter().zip(loaded) {
+                self.admit_hint(*k, &bytes);
+                self.count[*k] = *count;
+            }
+        }
+        Ok(())
+    }
     pub fn capacity(&self) -> usize {
         self.capacity
     }
-    pub fn submit(&mut self, b: usize, experts: &[Expert], ids: &[usize]) -> Result<Pending> {
+    pub fn submit(
+        &mut self,
+        b: usize,
+        experts: &[Expert],
+        ids: &[usize],
+        stats: &mut crate::stats::Stats,
+    ) -> Result<Option<Pending>> {
         let start = b * self.s.experts;
         self.tick += 1;
-        if self.tick.is_multiple_of(256) {
+        if self.tick.is_multiple_of(8192) {
             for v in &mut self.count {
                 *v /= 2
             }
         }
+        stats.routes += ids.len() as u64;
+        stats.activations += (ids.len() * self.s.hidden) as u64;
         let mut missing = vec![];
         for &id in ids {
             let k = start + id;
-            self.count[k] += 1;
+            self.count[k] = self.count[k].saturating_add(1);
             self.age[k] = self.tick;
-            if !self.slots.contains_key(&k) && !missing.contains(&k) {
+            if self.slots.contains_key(&k) {
+                stats.hits += 1
+            } else if !missing.contains(&k) {
                 missing.push(k)
             }
         }
+        if missing.is_empty() {
+            return Ok(None);
+        }
+        stats.misses += missing.len() as u64;
         if missing.len() > self.free.len() {
             let mut victims: Vec<_> = self
                 .slots
@@ -200,6 +261,37 @@ impl Cache {
         let s = self.s;
         let (tx, rx) = std::sync::mpsc::channel();
         let count = missing.len();
+        #[cfg(target_os = "linux")]
+        {
+            use rayon::prelude::*;
+            let jobs: Vec<_> = missing
+                .iter()
+                .map(|&k| (k, experts[k - start].clone()))
+                .collect();
+            if let Some(flight) = ring::Flight::start(&mut self.ring, &jobs) {
+                let (back, ring) = std::sync::mpsc::channel();
+                self.readers.spawn_fifo(move || {
+                    let reads = flight.wait().and_then(|(ring, data)| {
+                        let _ = back.send(ring);
+                        data
+                    });
+                    jobs.par_iter().enumerate().for_each(|(i, (k, job))| {
+                        let data = match &reads {
+                            Some(buffers) => {
+                                job.pack(s, |span| buffers[i].get(span).map(Cow::Borrowed))
+                            }
+                            None => job.load(s),
+                        };
+                        let _ = tx.send((*k, data));
+                    });
+                });
+                return Ok(Some(Pending {
+                    rx,
+                    count,
+                    ring: Some(ring),
+                }));
+            }
+        }
         for k in missing {
             let job = experts[k - start].clone();
             let send = tx.clone();
@@ -207,13 +299,18 @@ impl Cache {
                 let _ = send.send((k, job.load(s)));
             });
         }
-        Ok(Pending(rx, count))
+        Ok(Some(Pending {
+            rx,
+            count,
+            #[cfg(target_os = "linux")]
+            ring: None,
+        }))
     }
     pub fn finish(&mut self, pending: Pending) -> Result<()> {
         // Drain even on errors so retries cannot accumulate background work.
         let mut result = Ok(());
-        for _ in 0..pending.1 {
-            let (k, bytes) = pending.0.recv().map_err(|e| e.to_string())?;
+        for _ in 0..pending.count {
+            let (k, bytes) = pending.rx.recv().map_err(|e| e.to_string())?;
             let bytes = match bytes {
                 Ok(bytes) => bytes,
                 Err(e) => {
@@ -222,6 +319,10 @@ impl Cache {
                 }
             };
             self.insert(k, &bytes);
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(rx) = pending.ring {
+            self.ring = rx.recv().ok()
         }
         result
     }
@@ -237,17 +338,9 @@ impl Cache {
             self.insert(k, bytes);
         }
     }
-    pub fn eval(&self, b: usize, id: usize, x: &[f32]) -> Row {
+    pub fn eval(&self, b: usize, id: usize, inputs: &[&mxfp4::Input<'_>]) -> (Batch, usize) {
         let off = self.base + self.slots[&(b * self.s.experts + id)] * self.stride;
         let (up, down) = self.arena[off..][..self.stride].split_at(self.stride / 2);
-        let mut a = vec![0.; self.s.hidden];
-        mxfp4::gemv(up, x, &mut a).unwrap();
-        for v in &mut a {
-            *v = mxfp4::squared_relu(*v)
-        }
-        let mut out = vec![0.; self.s.latent];
-        let (scales, codes) = down.split_at(self.s.hidden * self.s.latent / 32);
-        mxfp4::apply(self.s.hidden, self.s.latent, scales, codes, &a, &mut out).unwrap();
-        out
+        mxfp4::expert(up, down, inputs, self.s)
     }
 }

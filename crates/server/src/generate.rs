@@ -5134,6 +5134,7 @@ impl<E: Engine> Worker<E> {
             run.spec0.0.wrapping_sub(run.draft_acc.0),
             run.spec0.1.wrapping_sub(run.draft_acc.1),
         );
+        self.engine.report_stats();
         let spec1 = self.engine.spec_counters();
         let n_cached = run.n_cached;
         let n_decoded = run.n_decoded;
