@@ -4,6 +4,12 @@ One loopback listener routes chat and images by model ID. A Qwen4 conversation c
 
 Choose `4k` for a square **4096×4096** image or `3840x2160` for UHD. For a first run, try 512×512. Attention still has quadratic compute cost, and a large request can take hours. The [Snapdragon X Plus lab note](lab-notes/V070-IMAGE-HYPERDRIVE-4K.md) reports measured synthetic blocks and separate projections. Full checkpoint generation, quality and peak memory at 4K remain unverified. Use matching client and server builds.
 
+## Download FLUX.2 Klein
+
+Choose **Models → Pull FLUX.2 Klein** or **Playground → Create → Download FLUX.2 Klein** in Arcade. From a terminal, run `oxe pull flux` (also `flux-klein` or `flux2-klein`). Preview all three files and the destination with `oxe pull flux --dry-run`. The preset needs 8.92 GB of disk space and an estimated 13 GiB of RAM. RAM-based `auto` selection stays text-only.
+
+The CLI checks the pinned sizes and SHA-256 digests for the Q8_0 transformer, Qwen3-4B Q8_0 encoder and VAE. It validates the bundle and registers `flux2-klein` using the same checks as `oxe image add`. Cancel keeps partial files. Pull again to resume. After a terminal install, reload the catalog in Arcade or restart the listener.
+
 ## Inspect and add an image model
 
 In **Arcade → Models → Add / Inspect Image Model**, paste a local path or Hugging Face repository and choose **Inspect Image**. Arcade runs the matching `oxe` CLI in the background. **Register** appears for local checkpoints that pass the header and manifest checks. Restart the local server to pick up changes.

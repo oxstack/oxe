@@ -142,6 +142,17 @@ fn hf_resumes_all_shards_retries_corruption_then_registers_first() {
     );
     task.join().unwrap();
     let cfg = fs::read_to_string(home.0.join(".config/oxe/models.toml")).unwrap();
+    let progress = String::from_utf8(out.stderr).unwrap();
+    for expected in [
+        format!("File 1/2 · {first}"),
+        format!("File 2/2 · {second}"),
+        "17 / ".into(),
+        "4 / 4 bytes".into(),
+        format!("Verifying SHA-256 {second}"),
+        "Registering acme--test".into(),
+    ] {
+        assert!(progress.contains(&expected), "{progress}");
+    }
     assert!(cfg.contains("[models.acme--test]") && cfg.contains(first));
     assert_eq!(fs::read(dir.join(second)).unwrap(), b"good");
     assert!(!dir.join(format!("{first}.part")).exists());
@@ -429,4 +440,54 @@ fn mixed_repo_prefers_gguf_and_explicit_mlx_rejects_incomplete_index() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("missing shard missing.safetensors"));
     assert!(!home.0.join("models").exists());
     task.join().unwrap();
+}
+
+#[test]
+fn klein_is_an_explicit_offline_plan() {
+    let home = Home::new();
+    for spec in ["--list", "flux", "flux-klein", "flux2-klein"] {
+        let out = home
+            .cli()
+            .args(["pull", spec, "--dry-run"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let plan = String::from_utf8(out.stdout).unwrap();
+        for name in [
+            "flux-2-klein-4b-Q8_0.gguf",
+            "Qwen3-4B-Q8_0.gguf",
+            "flux2-vae.safetensors",
+        ] {
+            assert!(plan.contains(name));
+        }
+    }
+    assert!(!home.0.join("models").exists());
+    let auto = home
+        .cli()
+        .args(["pull", "auto", "--dry-run"])
+        .output()
+        .unwrap();
+    assert!(!String::from_utf8_lossy(&auto.stdout).contains("klein"));
+}
+
+#[test]
+fn klein_rejects_a_corrupt_cached_transformer_before_registration() {
+    let home = Home::new();
+    let config = home.0.join("custom.toml");
+    let model = home.0.join("models/flux2-klein");
+    fs::create_dir_all(&model).unwrap();
+    let target = model.join("flux-2-klein-4b-Q8_0.gguf");
+    fs::write(&target, b"invalid cached transformer").unwrap();
+    let out = home
+        .cli()
+        .args(["pull", "flux", "--config"])
+        .arg(&config)
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let error = String::from_utf8(out.stderr).unwrap();
+    assert!(error.contains("File 1/3 · flux-2-klein-4b-Q8_0.gguf"));
+    assert!(error.contains("size or SHA-256 mismatch"));
+    assert!(!config.exists());
+    assert!(!home.0.join("images").exists());
 }
