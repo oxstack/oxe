@@ -1115,10 +1115,7 @@ fn moe(
         })?;
         add(
             &mut shared,
-            w.m["ffn_latent_up"].apply(&normalized(
-                weighted_routed_sum(sum, &weights),
-                &w.v["ffn_routed_norm"],
-            )),
+            w.m["ffn_latent_up"].apply(&normalized(sum, &w.v["ffn_routed_norm"])),
         );
         return Ok(shared);
     }
