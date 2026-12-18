@@ -2287,6 +2287,12 @@ impl Host {
             "FASTRPC_LIB",
             "DSP_LIBRARY_PATH",
             "OXE_FAIR_QUANTUM_MS",
+            "OXE_NEMO_DENSE_QUANT",
+            "OXE_NEMO_IO_CPUS",
+            "OXE_NEMO_DRAFT_CONF",
+            "OXE_NEMO_MTP_SLOTS",
+            "OXE_NEMO_PACK_CACHE",
+            "OXE_NEMO_PACK_VERIFY",
             "OXE_QWEN4_NVME_KV",
             "OXE_QWEN4_NVME_KV_CACHE_MB",
             "OXE_QWEN4_KV_PAGE_DIR",
@@ -3310,7 +3316,7 @@ fn prepare_model(
                     && gguf::Gguf::open(&model.model)
                         .is_ok_and(|g| g.header.architecture() == Some("nemochonk")))))
     {
-        nemoexp::inspect(&model.model)?
+        nemoexp::inspect_with_env(&model.model, environment)?
     } else if qwen4 {
         gguf::qwen4::Weights::open(&model.model)
             .map_err(|e| format!("models.{id}: {e}"))?
@@ -3836,6 +3842,16 @@ margin_bytes = 1
             ),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn nano_admission_validates_child_quantization_before_opening_weights() {
+        let mut cfg = long_context_config();
+        cfg.models.get_mut("demo").unwrap().arguments[1] = "nemochonk".into();
+        cfg.environment
+            .insert("OXE_NEMO_DENSE_QUANT".into(), "invalid".into());
+        let error = super::Host::new(cfg).err().expect("invalid child mode");
+        assert!(error.contains("OXE_NEMO_DENSE_QUANT"), "{error}");
     }
 
     #[test]

@@ -8,7 +8,12 @@ use super::{
 use half::{bf16, f16};
 use rayon::prelude::*;
 use serde_json::Value;
-use std::{collections::HashMap, fs::File, io::Read, path::Path};
+use std::{
+    collections::{BTreeMap, HashMap},
+    fs::File,
+    io::Read,
+    path::Path,
+};
 
 pub const KV_BYTES: u64 = 9 * (256 * 2 + 128) * 2 + 512;
 pub const RESERVE: u64 = 3 << 30;
@@ -862,19 +867,36 @@ impl Files {
         Ok(plan)
     }
 }
-fn compact() -> Result<DenseQuantMode> {
-    match std::env::var("OXE_NEMO_DENSE_QUANT").as_deref() {
-        Ok("bf16") | Err(std::env::VarError::NotPresent) => Ok(DenseQuantMode::Bf16),
-        Ok("q8_0") => Ok(DenseQuantMode::Q8),
-        Ok("q4_had") => Ok(DenseQuantMode::Q4Had),
-        Ok("q4_had_agg") => Ok(DenseQuantMode::Q4HadAgg),
+fn dense_mode(value: Option<&str>) -> Result<DenseQuantMode> {
+    match value {
+        Some("bf16") | None => Ok(DenseQuantMode::Bf16),
+        Some("q8_0") => Ok(DenseQuantMode::Q8),
+        Some("q4_had") => Ok(DenseQuantMode::Q4Had),
+        Some("q4_had_agg") => Ok(DenseQuantMode::Q4HadAgg),
         _ => Err("expected OXE_NEMO_DENSE_QUANT=bf16|q8_0|q4_had|q4_had_agg".into()),
     }
 }
-pub fn inspect(path: &Path) -> Result<u64> {
-    let (files, desc) = Files::open(path)?;
-    Ok(files.plan(&desc, NANO, false, compact()?)?.bytes)
+
+fn compact() -> Result<DenseQuantMode> {
+    let value = std::env::var_os("OXE_NEMO_DENSE_QUANT");
+    dense_mode(value.as_deref().map(|v| v.to_str().unwrap_or_default()))
 }
+
+fn inspect_mode(path: &Path, mode: DenseQuantMode) -> Result<u64> {
+    let (files, desc) = Files::open(path)?;
+    Ok(files.plan(&desc, NANO, false, mode)?.bytes)
+}
+
+pub fn inspect(path: &Path) -> Result<u64> {
+    inspect_mode(path, compact()?)
+}
+
+/// Estimate resident bytes using only the environment passed to the server child.
+pub fn inspect_with_env(path: &Path, environment: &BTreeMap<String, String>) -> Result<u64> {
+    let mode = dense_mode(environment.get("OXE_NEMO_DENSE_QUANT").map(String::as_str))?;
+    inspect_mode(path, mode)
+}
+
 pub(crate) const CHUNK: usize = 8192;
 pub(crate) fn initial(ctx: usize, grow: bool) -> usize {
     if grow {
