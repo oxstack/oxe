@@ -200,7 +200,7 @@ pub(crate) struct Kv {
 impl Kv {
     pub fn reserve(&mut self, s: Shape, n: usize) -> Result<()> {
         self.rows
-            .try_reserve_exact(n * (s.att * 2 + s.idx))
+            .try_reserve_exact((n * (s.att * 2 + s.idx)).saturating_sub(self.rows.len()))
             .map_err(|e| e.to_string())
     }
 
@@ -380,22 +380,22 @@ pub(crate) fn routed(
 
 pub(crate) struct Graph {
     pub stats: Stats,
-    pub plan: Plan,
+    pub shared: std::sync::Arc<crate::NemoShared>,
     pub s: Shape,
     pub kv: Vec<Kv>,
-    pub cache: Cache,
     pub warm: Option<std::sync::mpsc::Receiver<(usize, Vec<u8>)>>,
 }
 impl Graph {
     pub fn trunk(
         &mut self,
+        cache: &mut Cache,
         tokens: &[u32],
         gdp: &mut [Gdp],
         journal: &mut Journal,
     ) -> Result<Batch> {
         let start = Instant::now();
         self.stats.tokens += tokens.len() as u64;
-        let root = &self.plan.root;
+        let root = &self.shared.plan.root;
         let mut streams: Streams = tokens
             .iter()
             .map(|&t| {
@@ -404,10 +404,10 @@ impl Graph {
             })
             .collect();
         let s = self.s;
-        for (b, (block, w)) in self.plan.blocks[..40].iter().enumerate() {
+        for (b, (block, w)) in self.shared.plan.blocks[..40].iter().enumerate() {
             if let Some(rx) = &self.warm {
                 for (k, bytes) in rx.try_iter().take(8) {
-                    self.cache.admit_hint(k, &bytes);
+                    cache.admit_hint(k, &bytes);
                 }
             }
             let v = &w.v;
@@ -438,9 +438,9 @@ impl Graph {
                 Ffn::Moe => moe(
                     w,
                     b,
-                    &mut self.cache,
+                    cache,
                     normalized(r, &v["ffn_pre_exp_norm"]),
-                    self.plan.compact,
+                    self.shared.plan.compact,
                     &mut self.stats,
                     mixer,
                 )?,
@@ -454,12 +454,18 @@ impl Graph {
         ))
     }
     // Teacher forcing needs only the MTP input and its K/V projections.
-    pub fn mtp(&mut self, tokens: &[u32], prev: &[Row], draft: bool) -> Result<Batch> {
-        let w = &self.plan.blocks[40].1;
+    pub fn mtp(
+        &mut self,
+        cache: &mut Cache,
+        tokens: &[u32],
+        prev: &[Row],
+        draft: bool,
+    ) -> Result<Batch> {
+        let w = &self.shared.plan.blocks[40].1;
         let v = &w.v;
         let mut input = vec![];
         for (&t, h) in tokens.iter().zip(prev) {
-            let mut e = self.plan.root.m["token_embd"].embed(t);
+            let mut e = self.shared.plan.root.m["token_embd"].embed(t);
             let mut h = h.clone();
             norm(&mut e, &v["nextn.enorm"], None);
             norm(&mut h, &v["nextn.hnorm"], None);
@@ -478,9 +484,9 @@ impl Graph {
         let y = moe(
             w,
             40,
-            &mut self.cache,
+            cache,
             r,
-            self.plan.compact,
+            self.shared.plan.compact,
             &mut self.stats,
             |stats| {
                 let begin = Instant::now();

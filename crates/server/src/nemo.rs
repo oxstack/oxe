@@ -9,17 +9,32 @@ pub struct Nano {
     sam: SuffixAutomaton,
     logits: Vec<f32>,
 }
+fn available_memory() -> Option<u64> {
+    let available = crate::cache::meminfo().1;
+    #[cfg(target_os = "linux")]
+    let available = available.and_then(crate::cache::launch_available_memory);
+    available
+}
 impl Nano {
-    pub fn open(path: &std::path::Path, ctx: usize, max_depth: usize) -> Result<Self> {
-        let available = crate::cache::meminfo().1;
-        #[cfg(target_os = "linux")]
-        let available = available.and_then(crate::cache::launch_available_memory);
-        let available = available
+    pub fn open(
+        path: &std::path::Path,
+        ctx: usize,
+        max_depth: usize,
+        kv_grow: bool,
+    ) -> Result<Self> {
+        let available = available_memory()
             .ok_or_else(|| EngineError("cannot determine available memory for Nano".into()))?;
         Ok(Self {
             max_depth,
             depth: max_depth,
-            inner: nemoexp::Engine::open(path, ctx, available).map_err(EngineError)?,
+            inner: nemoexp::Engine::open_with_memory(
+                path,
+                ctx,
+                available,
+                kv_grow,
+                available_memory,
+            )
+            .map_err(EngineError)?,
             sam: SuffixAutomaton::new(),
             logits: vec![],
         })

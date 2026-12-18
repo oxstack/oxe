@@ -614,16 +614,27 @@ pub fn inspect(path: &Path) -> Result<u64> {
     let (files, desc) = Files::open(path)?;
     Ok(files.plan(&desc, NANO, false, compact()?)?.bytes)
 }
-pub(crate) fn load(path: &Path, ctx: usize, avail: u64) -> Result<(Plan, usize)> {
+pub(crate) const CHUNK: usize = 8192;
+pub(crate) fn initial(ctx: usize, grow: bool) -> usize {
+    if grow {
+        ctx.min(CHUNK)
+    } else {
+        ctx
+    }
+}
+pub(crate) fn slots(bytes: u64, positions: usize, avail: u64) -> usize {
+    (avail.saturating_sub(bytes + positions as u64 * KV_BYTES + RESERVE)
+        / Descriptor::expert_bytes(1).unwrap() as u64)
+        .min(29 * 512) as usize
+}
+pub(crate) fn load(path: &Path, ctx: usize, avail: u64, grow: bool) -> Result<(Plan, usize)> {
     if !(1..=1048576).contains(&ctx) {
         return Err("invalid context".into());
     }
     let (files, desc) = Files::open(path)?;
     let compact = compact()?;
     let bytes = files.plan(&desc, NANO, false, compact)?.bytes;
-    let slots = (avail.saturating_sub(bytes + ctx as u64 * KV_BYTES + RESERVE)
-        / Descriptor::expert_bytes(1).unwrap() as u64)
-        .min(29 * 512) as usize;
+    let slots = slots(bytes, initial(ctx, grow), avail);
     if slots < 80 {
         return Err("insufficient memory for Nano and context".into());
     }

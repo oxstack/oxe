@@ -137,6 +137,7 @@ pub struct Cache {
     base: usize,
     stride: usize,
     capacity: usize,
+    retired: Vec<usize>,
     slots: HashMap<usize, usize>,
     count: Vec<u32>,
     age: Vec<u64>,
@@ -165,6 +166,7 @@ impl Cache {
             base,
             stride,
             capacity,
+            retired: vec![],
             slots: HashMap::new(),
             count: vec![0; n],
             age: vec![0; n],
@@ -208,6 +210,57 @@ impl Cache {
     }
     pub fn capacity(&self) -> usize {
         self.capacity
+    }
+    /// Return the coldest pages to the OS before committing more KV.
+    /// Called under the shared cache lock, between complete batches.
+    pub fn shrink(&mut self, target: usize) -> Result<()> {
+        if target < 80 {
+            return Err("insufficient Nano expert headroom".into());
+        }
+        if target >= self.capacity {
+            return Ok(());
+        }
+        let mut cold: Vec<_> = self.slots.keys().copied().collect();
+        cold.sort_unstable_by_key(|&k| (self.count[k], self.age[k], k));
+        let mut victims = cold.into_iter();
+        while self.capacity > target {
+            let slot = self
+                .free
+                .pop()
+                .unwrap_or_else(|| self.slots.remove(&victims.next().unwrap()).unwrap());
+            let offset = self.base + slot * self.stride;
+            // Production slots are 51 x 64 KiB. Never advise a partial
+            // page shared with another slot (e.g. tiny test fixtures).
+            if self.stride.is_multiple_of(65536) {
+                // SAFETY: exclusive anonymous mapping, aligned whole slot,
+                // no outstanding readers and removed from the index above.
+                if let Err(e) = unsafe {
+                    self.arena.unchecked_advise_range(
+                        memmap2::UncheckedAdvice::DontNeed,
+                        offset,
+                        self.stride,
+                    )
+                } {
+                    self.free.push(slot);
+                    return Err(e.to_string());
+                }
+            }
+            self.retired.push(slot);
+            self.capacity -= 1;
+        }
+        Ok(())
+    }
+    pub fn unused_bytes(&self) -> u64 {
+        (self.free.len() * self.stride) as u64
+    }
+    pub fn restore_capacity(&mut self, target: usize) {
+        while self.capacity < target {
+            let Some(slot) = self.retired.pop() else {
+                break;
+            };
+            self.free.push(slot);
+            self.capacity += 1;
+        }
     }
     pub fn submit(
         &mut self,
@@ -343,4 +396,39 @@ impl Cache {
         let (up, down) = self.arena[off..][..self.stride].split_at(self.stride / 2);
         mxfp4::expert(up, down, inputs, self.s)
     }
+}
+
+#[test]
+fn shrink_preserves_hot_slots() {
+    let shape = Shape {
+        latent: 32,
+        hidden: 32,
+        ..crate::NANO
+    };
+    let mut cache = Cache::new(shape, 82).unwrap();
+    for k in 0..82 {
+        cache.admit_hint(k, &vec![k as u8; cache.stride]);
+        cache.count[k] = k as u32;
+    }
+    cache.shrink(80).unwrap();
+    assert_eq!(cache.slots.len(), 80);
+    assert!(cache.slots.keys().all(|&k| k >= 2));
+    assert!(cache.shrink(79).is_err());
+    cache.restore_capacity(82);
+    assert_eq!(cache.free.len(), 2);
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn retiring_a_slot_discards_only_its_pages() {
+    let mut cache = Cache::new(crate::NANO, 81).unwrap();
+    let start = cache.base;
+    let end = start + cache.stride;
+    cache.arena[start] = 1;
+    cache.arena[end - 1] = 2;
+    cache.arena[end] = 3;
+    cache.shrink(80).unwrap();
+    assert_eq!(cache.arena[start], 0);
+    assert_eq!(cache.arena[end - 1], 0);
+    assert_eq!(cache.arena[end], 3);
 }
