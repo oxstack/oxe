@@ -204,11 +204,16 @@ numeric commit count orders dev builds before the corresponding stable version.
 A different SHA at the same count triggers an update.
 
 The updater downloads with curl and checks SHA-256.
-Manual and scheduled updates require GitHub CLI (`gh`) on the updater's PATH.
-Before extraction, `gh attestation verify` must verify the release bundle against
-the oxstack/oxe workflow for the channel (`release.yml` or `dev-build.yml`). `--require-attestation` states this default explicitly.
+Manual and scheduled updates use `gh attestation verify` to verify the release bundle
+against the oxstack/oxe workflow for the channel (`release.yml` or `dev-build.yml`).
+Dev updates and `--require-attestation` always require GitHub CLI (`gh`).
 
-For a trusted offline mirror, `--allow-unverified-provenance` permits checksum-only
+On macOS, update the bundled CLI through **OXE Arcade → Settings → Install & Restart**.
+For standalone stable updates when `gh` is absent, the updater checks SHA-256 and
+verifies both binaries against the installed CLI’s Apple Developer ID team before
+running either. Both must have a secure timestamp and hardened runtime.
+
+For a trusted offline stable Linux mirror, `--allow-unverified-provenance` permits checksum-only
 installation if the bundle or `gh` is missing. A checksum from the same mirror
 cannot establish authenticity. Failed verification still stops the update.
 Only point `--base-url`

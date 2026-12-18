@@ -8,7 +8,7 @@ usage() {
     echo 'Usage: sh install.sh [--channel stable|dev] [--check | --dry-run] [--prefix DIR] [--model FILE.gguf | --with-model auto|qwen4|minicpm5|nanbeige] [--model-dir DIR] [--no-service] [--no-auto-update]'
     echo '  --channel overrides OXE_CHANNEL (default stable) and saves the choice for updates.'
     echo '  --check probes hardware only. --dry-run prints the plan without network or writes.'
-    echo '  Installation and scheduled updates require GitHub CLI (gh attestation verify).'
+    echo '  This tarball installer requires GitHub CLI (gh attestation verify).'
     echo '  Defaults to ~/.local and ~/.local/share/oxe/model.gguf. Weights are opt-in.'
     echo '  32 GiB: --with-model qwen4 downloads Qwen4-35B-A3B UD-Q4_K_S.'
     echo '  16 GiB: use --model with a local Qwen4-35B-A3B Q3_K_XXS GGUF.'
@@ -515,8 +515,15 @@ main() {
         next_step
         return
     fi
-    command -v gh >/dev/null ||
+    if ! command -v gh >/dev/null; then
+        if [ "$platform" = darwin ]; then
+            die "For Apple Silicon, download the signed, Apple-notarized OXE Arcade DMG from
+https://github.com/oxstack/oxe/releases/latest and drag OXE Arcade to Applications.
+Settings includes Install 'oxe' in Terminal and signed in-app updates. No gh or Homebrew required.
+For the terminal-only tarball installer, install GitHub CLI (gh) to verify release provenance."
+        fi
         die 'requires GitHub CLI (gh) to verify release provenance attestation'
+    fi
     if ! command -v sha256sum >/dev/null && command -v shasum >/dev/null; then
         sha256sum() { shasum -a 256 "$@"; }
     fi

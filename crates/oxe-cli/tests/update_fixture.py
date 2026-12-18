@@ -14,7 +14,12 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 CLI, VERSION = sys.argv[1:]
 LINUX = sys.platform == "linux"
-DEV = ("dev", "dev-saved", "dev-rollback", "dev-check", "dev-check-env", "dev-attest")
+DEV = ("dev", "dev-saved", "dev-rollback", "dev-check", "dev-check-env", "dev-attest", "dev-no-gh")
+NO_GH = ("no-gh", "required-no-gh", "dev-no-gh")
+# On macOS even the offline mirror flag cannot authorize unsigned scripts.
+ATTESTED = ("verified", "dev", "dev-saved", "dev-rollback")
+if not LINUX:
+    ATTESTED += ("escape", "link", "version", "late", "install", "symlinks", "symlink-rollback", "rollback")
 MANAGED = ("symlinks", "symlink-rollback", *DEV)
 FILES = ["bin/oxe", "bin/oxe-server"]
 if LINUX:
@@ -54,7 +59,7 @@ def release(case, version):
         routes["/tags/dev"] = json.dumps({
             "tag_name": "dev", "assets": [{"name": f"{stem}.tar.gz"}]
         }).encode()
-    if case in ("attest", "no-gh", "verified", *DEV):
+    if case in ("attest", *NO_GH, *ATTESTED, *DEV):
         routes[f"{root}/oxe-v{file_version}.provenance.jsonl"] = b"{}"
     if case == "busy":
         routes["/_local/status"] = b'{"active_requests":1}'
@@ -124,11 +129,11 @@ margin_bytes=1
 """
     config.write_text(original)
     for name in ("gh", "systemctl", "launchctl"):
-        if name == "gh" and case == "no-gh":
+        if name == "gh" and case in NO_GH:
             continue
         cmd = prefix / "commands" / name
         cmd.write_text('#!/bin/sh\necho "$*" >> "$HOME/log"\n' +
-                       ("exit 1\n" if name == "gh" and case not in ("verified", "dev", "dev-saved", "dev-rollback") else "exit 0\n"))
+                       ("exit 1\n" if name == "gh" and case not in ATTESTED else "exit 0\n"))
         cmd.chmod(0o755)
     env = dict(os.environ, HOME=str(prefix), XDG_CONFIG_HOME=str(prefix),
                PATH=f"{prefix}/commands:{os.environ['PATH']}", no_proxy="*", NO_PROXY="*")
@@ -139,7 +144,7 @@ margin_bytes=1
         env["OXE_UPDATE_CHANNEL"] = "dev"
     if managed and case not in DEV and tuple(map(int, VERSION.split("."))) >= (0, 7, 1):
         args = (*args, "--force")
-    if case == "no-gh":
+    if case in NO_GH:
         (prefix / "commands/curl").symlink_to(shutil.which("curl"))
         env["PATH"] = str(prefix / "commands")
     out = subprocess.run([CLI, "update", "--prefix", prefix, "--base-url", f"http://{address}", *args],
@@ -147,7 +152,7 @@ margin_bytes=1
     assert (out.returncode == 0) == (error is None), (case, out)
     if error:
         assert error in out.stderr, out
-    if case in ("dev-attest", "dev-check", "missing", "idle-missing", "required", "no-gh", "attest", "checksum"):
+    if case in ("dev-attest", "dev-check", "missing", "idle-missing", "required", *NO_GH, "attest", "checksum"):
         assert not (prefix / "executed").exists(), case
     if case == "verified":
         assert len((prefix / "executed").read_text().splitlines()) == 2
@@ -181,7 +186,7 @@ margin_bytes=1
     log = (prefix / "log").read_text() if (prefix / "log").exists() else ""
     assert log.count("restart" if LINUX else "kickstart") == {
         "dev-rollback": 2, "rollback": 2, "symlink-rollback": 2, "install": 1}.get(case, 0), (case, log)
-    if case in DEV and case not in ("dev-check", "dev-check-env"):
+    if case in DEV and case not in ("dev-check", "dev-check-env", "dev-no-gh"):
         assert "--signer-workflow oxstack/oxe/.github/workflows/dev-build.yml" in log
         assert "--bundle oxe-v99.1.3-dev.42.1a2b3c4.provenance.jsonl" in log
     if case in ("attest", "verified"):
@@ -196,6 +201,23 @@ with HTTPServer(("127.0.0.1", 0), Handler) as server:
     def check(case, *args, **kwargs):
         with tempfile.TemporaryDirectory() as directory:
             exercise(server, Path(directory), case, *args, **kwargs)
+
+    if not LINUX:
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            exe = home / "OXE Arcade.app/Contents/MacOS/oxe"
+            exe.parent.mkdir(parents=True)
+            shutil.copy2(CLI, exe)
+            link = home / ".local/bin/oxe"
+            link.parent.mkdir(parents=True)
+            link.symlink_to(exe)
+            args = [link, "update", "--version", "v99.1.2", "--prefix", link.parent.parent]
+            for flag in ("--check", "--force"):
+                out = subprocess.run([*args, flag], capture_output=True, text=True, timeout=10)
+                assert (out.returncode == 0) == (flag == "--check"), out
+                assert "Install & Restart" in out.stderr, out
+                assert link.readlink() == exe
+                assert not list(link.parent.parent.glob(".oxe-update-*"))
 
     check("check", "--check")
     check("stable-equal", "--channel", "stable", "--no-restart")
@@ -212,7 +234,9 @@ with HTTPServer(("127.0.0.1", 0), Handler) as server:
     opt_out = "--allow-unverified-provenance"
     check("missing", error="provenance missing")
     check("idle-missing", "--if-idle", error="provenance missing")
-    check("no-gh", error="gh unavailable")
+    check("no-gh", error="gh unavailable" if LINUX else "Developer ID signed install")
+    check("required-no-gh", "--require-attestation", error="gh unavailable")
+    check("dev-no-gh", "--channel", "dev", opt_out, error="gh unavailable")
     check("verified", "--no-restart")
     check("conflict", "--require-attestation", opt_out, error="conflicts")
     check("checksum", opt_out, error="SHA256SUMS mismatch")
