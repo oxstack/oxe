@@ -1255,10 +1255,11 @@ fn moe(
 ) -> Result<Batch> {
     // Block 40 is proposal-only. Teacher forcing ends at KV append.
     let [trunk, mtp] = cache.limits();
-    let resident_only = b == 40 && mtp == 0;
+    let streaming = remote.as_ref().is_some_and(|peer| peer.streams(b));
+    let resident_only = b == 40 && mtp == 0 && !streaming;
     // A tiny partition may need multiple reads for one route. Keep trunk
     // chunks on token boundaries so grouped kernels see the correct inputs.
-    let chunk = if resident_only {
+    let chunk = if resident_only || (streaming && b == 40) {
         10
     } else if b == 40 {
         mtp
@@ -1269,7 +1270,7 @@ fn moe(
         assert_eq!(r.len(), 1);
     }
     let input = crate::q8::Shared::new(&r);
-    if let Some(peer) = remote {
+    if let Some(peer) = remote.as_mut().filter(|_| !streaming) {
         let (routes, latent) = rayon::join(
             || route(w, &input, cache, b, false),
             || w.m["ffn_latent_down"].shared(&input),
@@ -1394,10 +1395,13 @@ fn moe(
             mix_shared,
         )
     } else {
-        let (routes, ((latent, ns), shared)) = rayon::join(
-            || route(cache, stats),
-            || rayon::join(latent_down, mix_shared),
-        );
+        let mix = || rayon::join(latent_down, mix_shared);
+        // Launch hybrid misses before the mixer takes the pool.
+        let (routes, ((latent, ns), shared)) = if streaming {
+            (route(cache, stats), mix())
+        } else {
+            rayon::join(|| route(cache, stats), mix)
+        };
         let ready = Instant::now();
         ((evaluate(cache, stats, routes, latent), ns, ready), shared)
     };

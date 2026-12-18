@@ -388,6 +388,9 @@ impl NemoSession {
         self.graph.shared.arena.lock().unwrap().cache.profile()
     }
     pub fn preload(&mut self, profile: &[u8]) -> Result<usize> {
+        self.preload_owned(profile, |_| true)
+    }
+    fn preload_owned(&mut self, profile: &[u8], local: impl Fn(usize) -> bool) -> Result<usize> {
         let mut arena = self.graph.shared.lock()?;
         let n = self.graph.s.experts;
         let keys = 41 * n;
@@ -427,7 +430,7 @@ impl NemoSession {
                 return Err("duplicate Nano expert".into());
             }
             let budget = &mut remaining[arena.cache.partition(k)];
-            if *budget > 0 {
+            if local(k / n) && *budget > 0 {
                 *budget -= 1;
                 let count = if let Some(table) = &counts {
                     table[k]
@@ -440,7 +443,12 @@ impl NemoSession {
             }
         }
         arena.cache.preload(&jobs)?;
-        if let Some(table) = counts {
+        if let Some(mut table) = counts {
+            for (b, bank) in table.chunks_exact_mut(n).enumerate() {
+                if !local(b) {
+                    bank.fill(0);
+                }
+            }
             arena.cache.restore_counts(&table);
         }
         Ok(jobs.len())
