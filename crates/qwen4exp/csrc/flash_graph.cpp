@@ -2888,6 +2888,31 @@ static void fg_vk_qsa_wait_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     }
 }
 
+// MTP uses scratch slots in allocation order, independently of the last
+// target verify. Slot zero is the committed root, siblings share a depth.
+static bool qwen4_mtp_tree_map(Qwen4AttnShared & sh, uint32_t root, uint32_t pos,
+                               int n, const uint32_t * cells, const uint32_t * ancestors,
+                               const int32_t * counts, int stride) {
+    if (pos <= root || pos - root > FG_GRAPH_SLOTS || stride < 0) return false;
+    sh.tree_p0 = root + 1;
+    sh.tree_n = 0;
+    std::fill_n(sh.tree_depth, FG_GRAPH_SLOTS, -1);
+    for (int j = 0; j < n; ++j) {
+        const int ac = counts ? counts[j] : 0;
+        if (ac < 0 || ac > stride || (ac && !ancestors) || (uint32_t) ac != pos - root - 1) return false;
+        for (int a = 0; a <= ac; ++a) {
+            const uint32_t cell = a == ac ? cells[j] : ancestors[(size_t) j * stride + a];
+            if (cell <= root || cell > cells[j] || cell - root > FG_GRAPH_SLOTS) return false;
+            const int slot = (int) (cell - sh.tree_p0);
+            if (sh.tree_depth[slot] != -1 && sh.tree_depth[slot] != a) return false;
+            sh.tree_depth[slot] = a;
+            sh.tree_n = std::max(sh.tree_n, slot + 1);
+        }
+    }
+    sh.tree_active = true;
+    return true;
+}
+
 // Map a KV cell index to its logical token position so `logical_pos >> 8` bucket boundaries are
 // 100% identical across Plain T=1, Linear Verify T=2..25, Branching Tree Verify (where sibling nodes
 // occupy physical slots `p0 + node` past a 256-boundary while sharing logical depth `p0 + depth[node]`),
@@ -2903,7 +2928,7 @@ static inline int64_t qwen4_cell_logical_pos(
         : (int64_t) cell;
     if (sh && sh->tree_active && raw >= (int64_t) sh->tree_p0) {
         const int64_t node = raw - (int64_t) sh->tree_p0;
-        if (node >= 0 && node < (int64_t) sh->tree_n) {
+        if (node >= 0 && node < (int64_t) sh->tree_n && sh->tree_depth[node] >= 0) {
             return (int64_t) sh->tree_p0 + (int64_t) sh->tree_depth[node];
         }
     }
@@ -3120,17 +3145,50 @@ static void qwen4_attention_verify_union(
             uint32_t bm = sh->u_mask[i];
             size_t k_end = i + 1;
             while (k_end < nu &&
-                   (k_end - i) < (size_t) Qwen4VerifyUnionTls::MAX_U_BLK &&
                    (qwen4_cell_logical_pos(sh->u_pos[k_end], sh, phys_to_raw_pos, phys_to_raw_len) >> 8) == b0) {
-                bm |= sh->u_mask[k_end];
-                ++k_end;
+                bm |= sh->u_mask[k_end++];
             }
-            sh->u_b_start.push_back((int32_t) i);
-            sh->u_b_end.push_back((int32_t) k_end);
-            sh->u_b_mask.push_back(bm);
+            auto emit = [&](size_t start, size_t end, uint32_t mask_bits) {
+                sh->u_b_start.push_back((int32_t) start);
+                sh->u_b_end.push_back((int32_t) end);
+                sh->u_b_mask.push_back(mask_bits);
+            };
+            // Only a wide union needs counting. Siblings can legitimately
+            // widen the union without adding a single cell to another lane.
+            constexpr size_t cap = Qwen4VerifyUnionTls::MAX_LANE_BLK;
+            bool split = k_end - i > Qwen4VerifyUnionTls::MAX_U_BLK;
+            if (!split && k_end - i > cap) {
+                int counts[FG_GRAPH_SLOTS] = {};
+                for (size_t k_i = i; k_i < k_end && !split; ++k_i) {
+                    for (uint32_t bits = sh->u_mask[k_i]; bits; bits &= bits - 1) {
+                        if (++counts[__builtin_ctz(bits)] > (int) cap) { split = true; break; }
+                    }
+                }
+            }
+            if (!split) {
+                emit(i, k_end, bm);
+            } else {
+                // Exceptional non-injective mapping. Compact each lane separately
+                // so its 256th active key, not the union's, ends the T=1 block.
+                // nu is fixed: appended rows are never gathered again.
+                for (uint32_t bits = bm; bits; bits &= bits - 1) {
+                    const uint32_t bit = bits & -bits;
+                    size_t start = sh->u_pos.size();
+                    for (size_t k_i = i; k_i < k_end; ++k_i) {
+                        if (!(sh->u_mask[k_i] & bit)) continue;
+                        const int32_t cell = sh->u_pos[k_i];
+                        sh->u_pos.push_back(cell);
+                        sh->u_mask.push_back(bit);
+                        if (sh->u_pos.size() - start == cap) {
+                            emit(start, sh->u_pos.size(), bit);
+                            start = sh->u_pos.size();
+                        }
+                    }
+                    if (start != sh->u_pos.size()) emit(start, sh->u_pos.size(), bit);
+                }
+            }
             i = k_end;
         }
-        const int64_t nb = (int64_t) sh->u_b_start.size();
         sh->run_M.assign((size_t) total_qh, -INFINITY);
         sh->run_S.assign((size_t) total_qh, 0.0f);
     }
@@ -23326,6 +23384,47 @@ int fg_selftest_v0518_qsa_0ulp(int nth) {
         if (mode == 0) sparse_512_lp = lp;
         const int rc = check_widths(mode == 0 ? "sparse_6000_512" : "sparse_6000_2048", MAX_KV, lp, mode == 0 ? 30 : 40);
         if (rc != 0) { ggml_free(ctx); return rc; }
+    }
+
+    // Warm MTP after a verify rooted at 1022 with two children. Its old
+    // map folds physical 1024 onto 1023, the 257th key in bucket 3.
+    {
+        const uint32_t cells[] = {1024, 1025};
+        const int32_t counts[] = {0, 0};
+        auto * sel = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 1026, 2);
+        auto * k = make_kv_view(k_st, GGML_TYPE_Q8_0, 1026);
+        auto * v = make_kv_view(v8_st, GGML_TYPE_Q8_0, 1026);
+        auto * q = ggml_view_3d(ctx, q_full, DK, 2, NH, q_full->nb[1], q_full->nb[2], 0);
+        for (int t = 0; t < 2; ++t) {
+            auto * row = (int32_t *) ((char *) sel->data + t * sel->nb[1]);
+            row[0] = 0;
+            for (int p = 0; p < 1024; ++p) row[++row[0]] = p;
+            row[++row[0]] = cells[t];
+        }
+        sh.tree_p0 = 1022;
+        sh.tree_n = 3;
+        sh.tree_depth[0] = 0;
+        sh.tree_depth[1] = sh.tree_depth[2] = 1;
+        sh.tree_active = true;
+        for (int stale = 1; stale >= 0; --stale) {
+            if (!stale && (!qwen4_mtp_tree_map(sh, 1023, 1024, 2, cells, nullptr, counts, 0) ||
+                           qwen4_cell_logical_pos(1024, &sh, nullptr, 0) != 1024 ||
+                           qwen4_cell_logical_pos(1025, &sh, nullptr, 0) != 1024)) {
+                ggml_free(ctx);
+                return 45;
+            }
+            auto got = run_attn_raw(q, k, v, sel, nth, &sh);
+            for (int t = 0; t < 2; ++t) {
+                auto * q1 = ggml_view_3d(ctx, q, DK, 1, NH, q->nb[1], q->nb[2], t * q->nb[1]);
+                auto * s1 = ggml_view_2d(ctx, sel, 1026, 1, sel->nb[1], t * sel->nb[1]);
+                auto ref = run_attn_raw(q1, k, v, s1, nth, &sh);
+                if (std::memcmp(got.data() + t * ref.size(), ref.data(), ref.size() * sizeof(float))) {
+                    ggml_free(ctx);
+                    return 46 + stale;
+                }
+            }
+        }
+        sh.tree_active = false;
     }
 
     // --- 3. Branching speculative tree (T = 16) straddling 256-bucket boundaries at p0 = 254 (dense) & p0 = 5118 (sparse) ---
