@@ -308,7 +308,7 @@ mod tests {
             let mut model = Model::open(&path).unwrap();
             let mut graph = Graph::open(&model, 128).unwrap().unwrap();
             let mat = model.matrix("model.embed_tokens", 64, 64).unwrap();
-            for m in [1, 7, 35] {
+            for m in [1, 7, 8, 9, 12, 13, 15, 16, 35] {
                 let x: Vec<_> = (0..m * 64)
                     .map(|i| ((i * 31 % 97) as f32 - 48.) / 53.)
                     .collect();
@@ -318,6 +318,24 @@ mod tests {
                     oxe_mlx_test_project(graph.ptr.as_ptr(), x.as_ptr(), y.as_mut_ptr(), m as _)
                 });
                 compare(&y, &mat.portable(&x), 1e-5);
+                if (8..=16).contains(&m) {
+                    let mut plain = [0.; 64];
+                    for (input, row) in x.chunks_exact(64).zip(y.chunks_exact(64)) {
+                        // SAFETY: both slices hold one complete 64-element row.
+                        assert!(unsafe {
+                            oxe_mlx_test_project(
+                                graph.ptr.as_ptr(),
+                                input.as_ptr(),
+                                plain.as_mut_ptr(),
+                                1,
+                            )
+                        });
+                        assert!(plain
+                            .iter()
+                            .zip(row)
+                            .all(|(a, b)| a.to_bits() == b.to_bits()));
+                    }
+                }
             }
             model.scalar = true;
             let mut cpu = model.cache(128).unwrap();

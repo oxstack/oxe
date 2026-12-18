@@ -92,7 +92,7 @@ struct Graph {
     Buffer arena;
     size_t offsets[Tensors];
     uint32_t dims[Tensors][3];
-    Buffer taps, rope, x, norm, packed, k, v, kv, gate, up, delta, logits, ids;
+    Buffer taps, rope, x, norm, packed, k, v, kv, gate, up, delta, logits, ids, invalid;
 
     bool setup(const char *source, const Tensor *t, const float *angles, void *mapping, size_t length, unsigned rows, void *external, size_t kvBytes) {
         if (rows < 512 || rows > 4096 || rows % 64)
@@ -160,9 +160,10 @@ struct Graph {
         if (external && rows >= 1024)
             expanded = [device newBufferWithLength:3072*10752*2 options:MTLResourceStorageModeShared];
         logits = [device newBufferWithLength:8 * 166144 * 4 options:MTLResourceStorageModeShared];
+        invalid = [device newBufferWithLength:4 options:MTLResourceStorageModeShared];
         // Packed rows hold at most 42 Q8_K blocks (12,264 bytes),
         // or 336 Q8_0 blocks. Packed queries need only 192 Q8_0 blocks.
-        return rope && kv && logits && alloc(tokenIds, 1) && alloc(taps, 5 * 3072) && alloc(x, 3072) && alloc(norm, 3072) &&
+        return invalid && rope && kv && logits && alloc(tokenIds, 1) && alloc(taps, 5 * 3072) && alloc(x, 3072) && alloc(norm, 3072) &&
                alloc(packed, 3072) && alloc(k, 1024) && alloc(v, 1024) &&
                alloc(gate, 10752) && alloc(up, 10752) && alloc(delta, 3072) &&
                alloc(ids, 1);
@@ -176,6 +177,8 @@ struct Graph {
         auto enc = [cmd computeCommandEncoder];
         if (!enc)
             return false;
+        auto failure = static_cast<uint32_t *>(invalid.contents);
+        *failure = 0;
         StageTimer timer;
         static_assert(Count <= 32);
         auto bind = [&](Op op, std::initializer_list<Buffer> buffers) {
@@ -230,6 +233,7 @@ struct Graph {
             uint32_t shape[] = {d[0], d[1] / (eight ? 32u : 256u), d[2], rows};
             if (!reuse) {
                 bind(Pack, {input, packed});
+                [enc setBuffer:invalid offset:0 atIndex:3];
                 if (i == 2 && finalOffset)
                     [enc setBufferOffset:finalOffset atIndex:0];
                 [enc setBytes:shape length:sizeof(shape) atIndex:2];
@@ -281,6 +285,7 @@ struct Graph {
             [enc setBytes:args length:sizeof(args) atIndex:4];
             [enc setBuffer:packed offset:0 atIndex:5];
             [enc setBuffer:rope offset:0 atIndex:6];
+            [enc setBuffer:invalid offset:0 atIndex:7];
             send(192, rows);
             if (rows > 8 && !integerPrefill) {
                 // A float K projection row has room for both half K/V
@@ -342,7 +347,7 @@ struct Graph {
         if (prepare)
             prepare(ctx);
         [cmd waitUntilCompleted];
-        if (!timer.ok || cmd.status != MTLCommandBufferStatusCompleted)
+        if (!timer.ok || cmd.status != MTLCommandBufferStatusCompleted || *failure)
             return false;
         timer.report(cmd, names, promptRows);
         memcpy(next, ids.contents, rows * 4);
