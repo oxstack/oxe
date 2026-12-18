@@ -74,6 +74,14 @@ pub(crate) fn elements(shape: &[u64]) -> Result<u64> {
 }
 impl Tensor {
     pub fn new(shape: Vec<u64>, dtype: Dtype) -> Result<Self> {
+        // PyTorch BatchNorm stores its training counter as a rank-zero long.
+        if shape.is_empty() && dtype == Dtype::Safe(SafeDtype::I64) {
+            return Ok(Self {
+                shape,
+                dtype,
+                bytes: 8,
+            });
+        }
         let count = elements(&shape)?;
         let (block, size) = match &dtype {
             Dtype::Safe(s) => (
@@ -104,6 +112,15 @@ impl Tensor {
         })
     }
     pub(crate) fn check(&self, name: &str) -> Result<()> {
+        if self.dtype == Dtype::Safe(SafeDtype::I64)
+            && (name.rsplit('.').next() != Some("num_batches_tracked")
+                || !matches!(self.shape.as_slice(), [] | [1]))
+        {
+            return Err(Diagnostic::new(
+                Problem::InvalidType,
+                format!("{name}: expected I64 only for scalar BatchNorm counters"),
+            ));
+        }
         if Self::new(self.shape.clone(), self.dtype.clone())?.bytes != self.bytes {
             return Err(Diagnostic::header(format!(
                 "{name}: inconsistent byte count"

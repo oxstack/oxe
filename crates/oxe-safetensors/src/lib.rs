@@ -21,6 +21,7 @@ pub enum Dtype {
     BF16,
     U32,
     I32,
+    I64,
     U8,
     I8,
 }
@@ -29,6 +30,7 @@ impl Dtype {
         match self {
             Self::U8 | Self::I8 => 1,
             Self::F16 | Self::BF16 => 2,
+            Self::I64 => 8,
             _ => 4,
         }
     }
@@ -317,6 +319,7 @@ mod tests {
             Dtype::BF16,
             Dtype::U32,
             Dtype::I32,
+            Dtype::I64,
             Dtype::U8,
             Dtype::I8,
         ] {
