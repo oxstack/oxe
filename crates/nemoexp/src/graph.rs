@@ -319,6 +319,10 @@ pub(crate) struct Kv {
     index: Vec<f16>,
 }
 impl Kv {
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty() && self.index.is_empty()
+    }
     pub fn reserve(&mut self, s: Shape, n: usize) -> Result<()> {
         self.rows
             .try_reserve_exact((n * s.att * 2).saturating_sub(self.rows.len()))
@@ -423,7 +427,7 @@ impl Kv {
     }
 }
 
-fn ffn(w: &Weights, x: &Batch, shared: bool) -> Batch {
+fn ffn(w: &Weights, x: &Batch, shared: bool, stats: &mut Stats) -> Batch {
     let (up, down) = if shared {
         ("ffn_up_shexp", "ffn_down_shexp")
     } else {
@@ -435,6 +439,17 @@ fn ffn(w: &Weights, x: &Batch, shared: bool) -> Batch {
             .with_min_len(512)
             .for_each(|a| *a = mxfp4::squared_relu(*a))
     });
+    if stats.detail {
+        let counts = if shared {
+            &mut stats.shared_ffn
+        } else {
+            &mut stats.dense_ffn
+        };
+        for row in &h {
+            counts[0] += row.iter().filter(|&&v| v == 0.).count() as u64;
+            counts[1] += row.len() as u64;
+        }
+    }
     w.m[down].apply(&h)
 }
 fn moe(
@@ -462,13 +477,16 @@ fn moe(
         assert_eq!(r.len(), 1);
     }
     let input = crate::q8::Shared::new(&r);
-    let mut timing = Stats::default();
+    let mut timing = Stats {
+        detail: stats.detail,
+        ..Default::default()
+    };
     let (routes, (latent, mut shared)) = rayon::join(
         || -> Result<_> {
             let bias = &w.v["exp_probs_b.bias"];
             let mut ids = vec![];
             let mut weights = vec![];
-            for logits in w.m["ffn_gate_inp"].shared(&input) {
+            for logits in w.m["ffn_gate_inp"].router(&input) {
                 let p: Row = logits.into_iter().map(sig).collect();
                 let mut rank: Vec<_> = (0..p.len()).collect();
                 let score = |i: usize| p[i] + bias[i];
@@ -503,10 +521,15 @@ fn moe(
         || {
             rayon::join(
                 || w.m["ffn_latent_down"].shared(&input),
-                || ffn(w, &mixer(&mut timing), true),
+                || ffn(w, &mixer(&mut timing), true, &mut timing),
             )
         },
     );
+    if stats.detail {
+        for (dst, n) in stats.shared_ffn.iter_mut().zip(timing.shared_ffn) {
+            *dst += n;
+        }
+    }
     stats.gdp += timing.gdp;
     stats.dsa += timing.dsa;
     let (ids, weights, pending) = routes?;
@@ -521,12 +544,6 @@ fn moe(
         if index > 0 {
             pending = cache.submit(b, &w.experts, group, stats)?;
         }
-        if let Some(reads) = pending.take() {
-            let wait = Instant::now();
-            cache.finish(reads, stats)?;
-            stats.wait += wait.elapsed();
-        }
-        let start = Instant::now();
         let outputs = routed(
             cache,
             b,
@@ -534,8 +551,8 @@ fn moe(
             &latent[offset / 10..(offset + group.len()).div_ceil(10)],
             compact,
             stats,
-        );
-        stats.expert += start.elapsed();
+            pending.take(),
+        )?;
         for (i, y) in outputs.into_iter().enumerate() {
             let route = offset + i;
             for (a, v) in sum[route / 10].iter_mut().zip(y) {
@@ -551,36 +568,55 @@ fn moe(
 }
 
 pub(crate) fn routed(
-    cache: &Cache,
+    cache: &mut Cache,
     b: usize,
     ids: &[usize],
     latent: &[Row],
     compact: bool,
     stats: &mut Stats,
-) -> Batch {
+    pending: Option<crate::cache::Pending>,
+) -> Result<Batch> {
+    let start = Instant::now();
     stats.activations += (ids.len() * cache.hidden()) as u64;
     let x: Vec<_> = latent
         .iter()
         .map(|v| mxfp4::Input::new(v, compact))
         .collect();
-    let mut order: Vec<_> = (0..ids.len()).collect();
-    order.sort_unstable_by_key(|&i| ids[i]);
-    let groups: Vec<_> = order.chunk_by(|&i, &j| ids[i] == ids[j]).collect();
-    let results: Vec<_> = groups
-        .par_iter()
-        .map(|g| {
-            let inputs: Vec<_> = g.iter().map(|&i| &x[i / 10]).collect();
-            cache.eval(b, ids[g[0]], &inputs)
-        })
-        .collect();
     let mut outputs = vec![vec![]; ids.len()];
-    for (group, (rows, zeros)) in groups.into_iter().zip(results) {
-        stats.zeros += zeros as u64;
-        for (&i, row) in group.iter().zip(rows) {
-            outputs[i] = row
+    // Keep original indices for both the input row and the final reduction.
+    // Repeated experts always belong to the same phase.
+    let cold = pending.as_ref().map_or(0, |p| p.cold);
+    let mut evaluate = |cache: &Cache, is_cold: bool, stats: &mut Stats| {
+        let mut order: Vec<_> = (0..ids.len())
+            .filter(|&i| (cold & (1 << i) != 0) == is_cold)
+            .collect();
+        order.sort_unstable_by_key(|&i| ids[i]);
+        let groups: Vec<_> = order.chunk_by(|&i, &j| ids[i] == ids[j]).collect();
+        let results: Vec<_> = groups
+            .par_iter()
+            .map(|g| {
+                let inputs: Vec<_> = g.iter().map(|&i| &x[i / 10]).collect();
+                cache.eval(b, ids[g[0]], &inputs)
+            })
+            .collect();
+        for (group, (rows, zeros)) in groups.into_iter().zip(results) {
+            stats.zeros += zeros as u64;
+            for (&i, row) in group.iter().zip(rows) {
+                outputs[i] = row
+            }
         }
+    };
+    evaluate(cache, false, stats);
+    stats.expert += start.elapsed();
+    if let Some(reads) = pending {
+        let wait = Instant::now();
+        cache.finish(reads, stats)?;
+        stats.wait += wait.elapsed();
+        let start = Instant::now();
+        evaluate(cache, true, stats);
+        stats.expert += start.elapsed();
     }
-    outputs
+    Ok(outputs)
 }
 
 pub(crate) struct Graph {
@@ -656,7 +692,7 @@ impl Graph {
                     mixer(&mut self.stats);
                     continue;
                 }
-                Ffn::Dense => ffn(w, &mixer(&mut self.stats), false),
+                Ffn::Dense => ffn(w, &mixer(&mut self.stats), false, &mut self.stats),
                 Ffn::Moe => moe(
                     w,
                     b,
@@ -803,7 +839,8 @@ mod bench {
                 println!("threads={n}");
                 let mut stats = Stats::default();
                 measure("10 experts 768x4096x768", || {
-                    let rows = routed(&cache, 0, &ids, &latent, true, &mut stats);
+                    let rows =
+                        routed(&mut cache, 0, &ids, &latent, true, &mut stats, None).unwrap();
                     let mut sum = vec![0.; 768];
                     for row in rows {
                         for (a, v) in sum.iter_mut().zip(row) {

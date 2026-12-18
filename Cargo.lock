@@ -2364,6 +2364,7 @@ dependencies = [
  "model",
  "rayon",
  "rustix",
+ "sched",
  "serde_json",
  "tempfile",
 ]

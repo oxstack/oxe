@@ -429,7 +429,7 @@ fn model_with_depth(path: &Path, slots: usize, compact: bool, max_depth: usize) 
         S,
         32,
         max_depth,
-        pool().unwrap(),
+        pool(&[]).unwrap(),
         false,
         || Some(u64::MAX),
     )
@@ -660,7 +660,7 @@ fn kv_reservations_and_growth() {
         S,
         CHUNK + 1,
         INITIAL_DEPTH,
-        pool().unwrap(),
+        pool(&[]).unwrap(),
         true,
         || Some(u64::MAX),
     )
@@ -812,11 +812,15 @@ fn cold_winner_rejects_hot_proposal() {
     let mut e = model(&gg, 80, false);
     let mut plain = model(&gg, 80, false);
     e.draft_vocab = 1;
+    e.graph.stats.detail = true;
     e.prefill(&[3, 4, 5]).unwrap();
     plain.prefill(&[3, 4, 5]).unwrap();
     let (extra, rows) = e.burst(0, &[], 3).unwrap();
     assert!(extra.is_empty());
     assert_eq!(e.counters(), (3, 0));
+    assert_eq!(e.graph.stats.first_reject_outside_draft_vocab, 1);
+    assert_eq!(e.graph.stats.proposals, [1; 3]);
+    assert_eq!(e.graph.stats.accepts, [0; 3]);
     assert_eq!(winner(&rows[0]), 15);
     assert_eq!(bits(&rows[0]), bits(&plain.prefill(&[0]).unwrap()));
     assert!(e.bank == plain.bank);
@@ -1056,7 +1060,7 @@ fn mtp_subcache_never_evicts_trunk_experts() {
     let mut arena = shared.lock().unwrap();
     let cache = &mut arena.cache;
     let before = cache.profile();
-    assert_eq!(before.len(), 8 + 77 * 8);
+    assert_eq!(before.len(), IDS + 77 * 4);
     let x = vec![e.last.clone()];
     let routes = e.graph.stats.routes;
     for t in 0..32 {
@@ -1081,16 +1085,20 @@ fn mtp_subcache_never_evicts_trunk_experts() {
             .is_none());
     }
     let after = cache.profile();
-    assert_eq!(after.len(), 8 + 80 * 8);
-    let trunk: Vec<_> = after[8..]
-        .as_chunks::<8>()
+    assert_eq!(after.len(), IDS + 80 * 4);
+    assert_eq!(
+        after[8..8 + 40 * S.experts * 4],
+        before[8..8 + 40 * S.experts * 4]
+    );
+    let trunk: Vec<_> = after[IDS..]
+        .as_chunks::<4>()
         .0
         .iter()
-        .filter(|r| (u32::from_le_bytes(r[..4].try_into().unwrap()) as usize) < 40 * S.experts)
+        .filter(|r| (u32::from_le_bytes(**r) as usize) < 40 * S.experts)
         .flatten()
         .copied()
         .collect();
-    assert_eq!(trunk, before[8..]);
+    assert_eq!(trunk, before[IDS..]);
 }
 
 #[test]
@@ -1113,11 +1121,14 @@ fn mtp_subcache_hotset_roundtrip_and_strict_parity() {
     fs::write(&file, source.profile()).unwrap();
     let profile = fs::read(file).unwrap();
     let mut restored = partitioned_model(dir.path(), 80, Auto);
-    assert_eq!(restored.preload(&profile).unwrap(), (profile.len() - 8) / 8);
+    assert_eq!(
+        restored.preload(&profile).unwrap(),
+        (profile.len() - IDS) / 4
+    );
     let records = |bytes: Vec<u8>| {
-        let mut rows = bytes[8..].as_chunks::<8>().0.to_vec();
+        let mut rows = bytes[IDS..].as_chunks::<4>().0.to_vec();
         rows.sort();
-        rows
+        (bytes[..IDS].to_vec(), rows)
     };
     assert_eq!(records(profile.clone()), records(restored.profile()));
     assert!(
@@ -1188,4 +1199,112 @@ fn zero_depth_keeps_all_slots_for_trunk_on_replay() {
         .all(|id| u32::from_le_bytes(*id) < mtp));
     e.warm(&mtp.to_le_bytes()).unwrap();
     assert!(e.graph.warm.take().unwrap().into_iter().next().is_none());
+}
+
+#[cfg(test)]
+const IDS: usize = 8 + 41 * S.experts * 4;
+
+#[test]
+fn lfu_evicted_keys_and_legacy_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    let mut source = model(dir.path(), 80, true);
+    source.prefill(&[1, 2, 3, 4]).unwrap();
+    source.burst(0, &[], 3).unwrap();
+    let profile = source.profile();
+    assert_eq!(&profile[..8], b"NEMOLF02");
+    let counts = &profile[8..IDS];
+    let ids = profile[IDS..].as_chunks::<4>().0;
+    assert!(counts
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .enumerate()
+        .any(|(k, c)| u32::from_le_bytes(*c) > 0 && !ids.contains(&(k as u32).to_le_bytes())));
+    let mut restored = model(dir.path(), 80, true);
+    restored.preload(&profile).unwrap();
+    assert_eq!(&restored.profile()[8..IDS], counts);
+    let mut plain = model_with_depth(dir.path(), 80, true, 0);
+    plain.preload(&profile).unwrap();
+    let cut = 8 + 40 * S.experts * 4;
+    assert_eq!(plain.profile()[8..cut], profile[8..cut]);
+    assert!(profile[cut..IDS].iter().any(|&v| v != 0));
+    assert!(plain.profile()[cut..IDS].iter().all(|&v| v == 0));
+    let mut raw = model(dir.path(), 80, true);
+    assert_eq!(raw.preload(&source.hint()).unwrap(), ids.len());
+}
+
+#[test]
+fn mixed_resident_cold_routes_match_wait_first_bits() {
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    let model = model(dir.path(), 80, true);
+    let shared = model.shared();
+    let (b, (_, w)) = shared
+        .plan
+        .blocks
+        .iter()
+        .enumerate()
+        .find(|(_, (_, w))| !w.experts.is_empty())
+        .unwrap();
+    for width in [1, 4] {
+        let mut cache = Cache::new(S, 80).unwrap();
+        let mut stats = crate::stats::Stats::default();
+        let ids: Vec<_> = (0..width * 10).map(|i| (i * 7) % S.experts).collect();
+        let x: Batch = (0..width)
+            .map(|i| (0..S.latent).map(|j| (i + j) as f32 / 13. - 1.).collect())
+            .collect();
+        let reads = cache
+            .submit(b, &w.experts, &[0, 7, 5, 12], &mut stats)
+            .unwrap()
+            .unwrap();
+        cache.finish(reads, &mut stats).unwrap();
+        let pending = cache
+            .submit(b, &w.experts, &ids, &mut stats)
+            .unwrap()
+            .unwrap();
+        assert_ne!(pending.cold, 0);
+        assert!(stats.hits > 0);
+        let run = |cache: &mut Cache, pending| {
+            crate::graph::routed(cache, b, &ids, &x, true, &mut Default::default(), pending)
+                .unwrap()
+                .iter()
+                .map(bits)
+                .collect::<Vec<_>>()
+        };
+        let mixed = run(&mut cache, Some(pending));
+        assert_eq!(mixed, run(&mut cache, None));
+    }
+}
+
+#[test]
+fn zero_depth_skips_mtp_and_recycles_logits() {
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    for compact in [false, true] {
+        let mut plain = model_with_depth(dir.path(), 80, compact, 0);
+        let mut spec = model(dir.path(), 80, compact);
+        plain.graph.stats.detail = false;
+        spec.graph.stats.detail = true;
+        let prompt = [1, 2, 3, 4];
+        let first = plain.prefill(&prompt).unwrap();
+        let addr = first.as_ptr();
+        assert_eq!(bits(&first), bits(&spec.prefill(&prompt).unwrap()));
+        plain.recycle_logits(first);
+        let row = plain.prefill(&[0]).unwrap();
+        assert_eq!(row.as_ptr(), addr);
+        let (_, rows) = spec.burst(0, &[], 3).unwrap();
+        assert_eq!(bits(&row), bits(&rows[0]));
+        assert!(plain.graph.kv[40].is_empty());
+        assert!(!spec.graph.kv[40].is_empty());
+        assert!(plain.burst(0, &[], 3).unwrap().0.is_empty());
+        assert!(plain.graph.kv[40].is_empty());
+        assert!(!plain.stats().contains("outside_backbone_ns="));
+        assert_eq!(plain.graph.stats.shared_ffn, [0, 0]);
+        assert!(spec.graph.stats.shared_ffn[1] > 0 && spec.graph.stats.dense_ffn[1] > 0);
+        assert!(spec.graph.stats.outside >= spec.graph.stats.head);
+        assert_eq!(spec.graph.stats.accepts, [1; 3]);
+        spec.rewind(1).unwrap();
+        assert_eq!(spec.graph.stats.committed, 5);
+    }
 }

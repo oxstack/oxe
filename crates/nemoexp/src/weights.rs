@@ -243,6 +243,45 @@ pub(crate) struct Matrix {
     cols: usize,
     rows: usize,
 }
+// A single lane writes directly into its returned row. Wider kernels
+// share one interleaved scratch and reuse the deinterleaved rows.
+#[derive(Default)]
+pub(crate) struct Buffers {
+    scratch: Row,
+    rows: Batch,
+}
+impl Buffers {
+    pub fn recycle(&mut self, row: Row) {
+        if self.rows.len() < 8 && row.capacity() > 0 {
+            self.rows.push(row);
+        }
+    }
+    pub fn output(&mut self, width: usize, rows: usize) -> Row {
+        let mut out = if width == 1 {
+            self.rows.pop().unwrap_or_default()
+        } else {
+            std::mem::take(&mut self.scratch)
+        };
+        out.resize(rows * width, 0.);
+        out
+    }
+    pub fn finish(&mut self, flat: Row, width: usize) -> Batch {
+        if width == 1 {
+            return vec![flat];
+        }
+        let rows = (0..width)
+            .map(|i| {
+                let mut row = self.rows.pop().unwrap_or_default();
+                row.clear();
+                row.extend(flat[i..].iter().step_by(width).copied());
+                row
+            })
+            .collect();
+        self.scratch = flat;
+        rows
+    }
+}
+
 impl Matrix {
     fn row(&self, i: usize, out: &mut [f32]) {
         let start = i * self.cols;
@@ -306,18 +345,44 @@ impl Matrix {
         self.prefix(x, self.rows)
     }
     pub fn prefix(&self, x: &Batch, rows: usize) -> Batch {
-        self.project(&q8::Shared::new(x), rows)
+        self.project(&q8::Shared::new(x), rows, &mut Buffers::default())
     }
     pub fn shared(&self, x: &q8::Shared<'_>) -> Batch {
-        self.project(x, self.rows)
+        self.project(x, self.rows, &mut Buffers::default())
     }
-    fn project(&self, input: &q8::Shared<'_>, rows: usize) -> Batch {
+    pub fn router(&self, input: &q8::Shared<'_>) -> Batch {
+        if self.kind != Kind::Bfloat {
+            return self.shared(input);
+        }
+        // Keep the checkpoint bytes resident. Widen only the next eight lanes,
+        // preserving the original FP32 dot and horizontal reduction order.
+        let width = input.rows.len();
+        let mut flat = vec![0.; self.rows * width];
+        // Visit all batch lanes while the same weight row is still hot.
+        flat.par_chunks_mut(width)
+            .with_min_len(16)
+            .zip(self.data.par_chunks_exact(self.cols * 2))
+            .for_each(|(dst, row)| {
+                for (y, v) in dst.iter_mut().zip(input.rows) {
+                    let mut a = [0.; 8];
+                    for (l, r) in row.as_chunks::<16>().0.iter().zip(v.as_chunks::<8>().0) {
+                        for j in 0..8 {
+                            let w = u16::from_le_bytes([l[j * 2], l[j * 2 + 1]]);
+                            a[j] += f32::from_bits(u32::from(w) << 16) * r[j];
+                        }
+                    }
+                    *y = a.iter().sum();
+                }
+            });
+        Buffers::default().finish(flat, width)
+    }
+    pub fn project(&self, input: &q8::Shared<'_>, rows: usize, buffers: &mut Buffers) -> Batch {
         let x = input.rows;
         let rows = rows.min(self.rows);
         if !self.packed.codes.is_empty() {
-            return input.apply(&self.packed, rows);
+            return input.project(&self.packed, rows, buffers);
         }
-        let mut out = vec![0.; rows * x.len()];
+        let mut out = buffers.output(x.len(), rows);
         // GDP alpha and beta already run inside the Q/K/V projection
         // scope. Keep these small projections on their current worker.
         out.par_chunks_mut(x.len())
@@ -338,9 +403,7 @@ impl Matrix {
                     }
                 },
             );
-        (0..x.len())
-            .map(|i| out[i..].iter().step_by(x.len()).copied().collect())
-            .collect()
+        buffers.finish(out, x.len())
     }
 }
 
@@ -459,12 +522,16 @@ impl Files {
                         key,
                         "token_embd" | "ffn_gate_inp" | "ssm_alpha" | "ssm_beta"
                     );
+                // Preserve the existing load-time conversion for FP16 and FP8
+                // checkpoints. BF16 and FP32 routers use their native storage.
+                let expand_router =
+                    key == "ffn_gate_inp" && matches!(t.kind, Kind::Half | Kind::Fp8);
                 let disk = key == "token_embd" && t.kind == Kind::Bfloat;
                 plan.bytes += if disk {
                     0
                 } else if pack {
                     r * c / 32 * 34
-                } else if vector || key == "ffn_gate_inp" {
+                } else if vector || expand_router {
                     shape.iter().product::<usize>() * 4
                 } else {
                     t.span.len + scale.map_or(0, |q| q.span.len)
@@ -521,7 +588,7 @@ impl Files {
                     }
                     w.v.insert(key.into(), v);
                 } else {
-                    if key == "ffn_gate_inp" && m.kind != Kind::Float {
+                    if expand_router {
                         let mut data = Vec::with_capacity(r * c * 4);
                         let mut row = vec![0.; c];
                         for i in 0..r {
@@ -746,4 +813,35 @@ pub(crate) fn bench_decay(rows: usize, cols: usize) -> Matrix {
         rows,
         cols,
     }
+}
+
+#[test]
+fn bf16_router_matches_expanded_fp32_bits() {
+    let mut m = bench_decay(17, 3072);
+    for (i, w) in m.data.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+        w.copy_from_slice(&bf16::from_f32(((i * 131 % 311) as f32 - 155.) / 17.).to_le_bytes());
+    }
+    let x: Batch = (0..4)
+        .map(|i| {
+            (0..3072)
+                .map(|j| ((i + j * 31) % 157) as f32 / 19. - 4.)
+                .collect()
+        })
+        .collect();
+    let got = m.router(&q8::Shared::new(&x));
+    m.data = m
+        .data
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .flat_map(|w| bf16::from_le_bytes(*w).to_f32().to_le_bytes())
+        .collect();
+    m.kind = Kind::Float;
+    let bits = |rows: Batch| {
+        rows.into_iter()
+            .flatten()
+            .map(f32::to_bits)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(bits(got), bits(m.apply(&x)));
 }
