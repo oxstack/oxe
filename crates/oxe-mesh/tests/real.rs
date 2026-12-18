@@ -432,3 +432,20 @@ async fn handoff_loopback_exact() -> Result<()> {
     fs::remove_file(path)?;
     Ok(())
 }
+
+#[test]
+fn long_context_keeps_small_frames() -> Result<()> {
+    let dir = std::env::temp_dir().join(format!("oxe-mesh-long-{}", std::process::id()));
+    testkit::mlx_fixture(&dir, "qwen2", 4, true);
+    let path = dir.join("config.json");
+    let mut config: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+    config["max_position_embeddings"] = 65536.into();
+    fs::write(path, config.to_string())?;
+    let mut stage = ModelStage::open_with_context(&dir, 0..1, false, 65536)?;
+    assert!(stage.tokens(&[0; 17]).is_err());
+    for _ in 0..33 {
+        stage.tokens(&[0; 16])?;
+    }
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}

@@ -51,7 +51,7 @@ fn softmax(x: &mut [f32]) {
         *v /= sum
     }
 }
-type Streams = Vec<[Row; 3]>;
+pub(crate) type Streams = Vec<[Row; 3]>;
 fn read(streams: &Streams, a: &Row, r: Option<&Row>) -> (Batch, Batch) {
     let mut x = vec![];
     let mut short = vec![];
@@ -358,81 +358,94 @@ fn ffn(w: &Weights, x: &Batch, shared: bool) -> Batch {
     });
     w.m[down].apply(&h)
 }
+#[allow(clippy::too_many_arguments)]
 fn moe(
     w: &Weights,
     b: usize,
     cache: &mut Cache,
+    remote: &mut Option<crate::mesh_fleet::Remote>,
     r: Batch,
     compact: bool,
     stats: &mut Stats,
     mixer: impl FnOnce(&mut Stats) -> Batch + Send,
 ) -> Result<Batch> {
     // Block 40 is proposal-only. Teacher forcing ends at KV append.
-    let resident_only = b == 40;
+    // Fleet partitions pin all experts across the two peers. Filtering
+    // against just the local cache would drop the remote draft routes.
+    let resident_only = b == 40 && remote.is_none();
     if resident_only {
         assert_eq!(r.len(), 1);
     }
-    let mut timing = Stats::default();
-    let (routes, (latent, mut shared)) = rayon::join(
-        || -> Result<_> {
-            let bias = &w.v["exp_probs_b.bias"];
-            let mut ids = vec![];
-            let mut weights = vec![];
-            for logits in w.m["ffn_gate_inp"].apply(&r) {
-                let p: Row = logits.into_iter().map(sig).collect();
-                let mut rank: Vec<_> = (0..p.len()).collect();
-                let score = |i: usize| p[i] + bias[i];
-                if rank.iter().any(|&i| !score(i).is_finite()) {
-                    return Err("nonfinite router".into());
-                }
-                rank.select_nth_unstable_by(9, |&i, &j| {
-                    score(j).total_cmp(&score(i)).then(i.cmp(&j))
-                });
-                rank.truncate(10);
-                rank.sort_unstable_by(|&i, &j| score(j).total_cmp(&score(i)).then(i.cmp(&j)));
-                if resident_only {
-                    rank.retain(|&id| cache.resident(b, id));
-                }
-                let sum = rank.iter().map(|&i| p[i]).sum::<f32>();
-                if resident_only && sum == 0. {
-                    continue;
-                }
-                if sum == 0. {
-                    return Err("zero router mass".into());
-                }
-                weights.extend(rank.iter().map(|&i| p[i] / sum * 3.16));
-                ids.extend(rank);
+    let distributed = remote.is_some();
+    let route = || -> Result<_> {
+        let bias = &w.v["exp_probs_b.bias"];
+        let mut ids = vec![];
+        let mut weights = vec![];
+        for logits in w.m["ffn_gate_inp"].apply(&r) {
+            let p: Row = logits.into_iter().map(sig).collect();
+            let mut rank: Vec<_> = (0..p.len()).collect();
+            let score = |i: usize| p[i] + bias[i];
+            if rank.iter().any(|&i| !score(i).is_finite()) {
+                return Err("nonfinite router".into());
             }
-            let pending = if resident_only {
-                None
-            } else {
-                cache.submit(b, &w.experts, &ids, stats)?
-            };
-            Ok((ids, weights, pending))
-        },
-        || {
-            rayon::join(
-                || w.m["ffn_latent_down"].apply(&r),
-                || ffn(w, &mixer(&mut timing), true),
-            )
-        },
-    );
-    stats.gdp += timing.gdp;
-    stats.dsa += timing.dsa;
-    let (ids, weights, pending) = routes?;
-    // With no resident mass the shared expert alone supplies the draft.
-    if ids.is_empty() {
-        return Ok(shared);
-    }
-    if let Some(pending) = pending {
-        let wait = Instant::now();
-        cache.finish(pending)?;
-        stats.wait += wait.elapsed();
-    }
-    let start = Instant::now();
-    let outputs = routed(cache, b, &ids, &latent, compact, stats);
-    stats.expert += start.elapsed();
-    let mut sum = vec![vec![0.; latent[0].len()]; r.len()];
+            rank.select_nth_unstable_by(9, |&i, &j| score(j).total_cmp(&score(i)).then(i.cmp(&j)));
+            rank.truncate(10);
+            rank.sort_unstable_by(|&i, &j| score(j).total_cmp(&score(i)).then(i.cmp(&j)));
+            if resident_only {
+                rank.retain(|&id| cache.resident(b, id));
+            }
+            let sum = rank.iter().map(|&i| p[i]).sum::<f32>();
+            if resident_only && sum == 0. {
+                continue;
+            }
+            if sum == 0. {
+                return Err("zero router mass".into());
+            }
+            weights.extend(rank.iter().map(|&i| p[i] / sum * 3.16));
+            ids.extend(rank);
+        }
+        let pending = if resident_only || distributed {
+            None
+        } else {
+            cache.submit(b, &w.experts, &ids, stats)?
+        };
+        Ok((ids, weights, pending))
+    };
+    let project = || w.m["ffn_latent_down"].apply(&r);
+    let shared_expert = |timing: &mut Stats| ffn(w, &mixer(timing), true);
+    let (mut shared, outputs, weights) = if let Some(peer) = remote {
+        // Send the latent rows before computing the shared and local experts.
+        let (routes, latent) = rayon::join(route, project);
+        let (ids, weights, _) = routes?;
+        let (shared, rows) = peer.evaluate(b, &ids, &weights, &latent, |first| {
+            let shared = shared_expert(stats);
+            let rows = routed(cache, b, &ids, &latent, compact, stats, first);
+            (shared, rows)
+        })?;
+        (shared, rows, weights)
+    } else {
+        let mut timing = Stats::default();
+        let (routes, (latent, shared)) = rayon::join(route, || {
+            rayon::join(project, || shared_expert(&mut timing))
+        });
+        stats.gdp += timing.gdp;
+        stats.dsa += timing.dsa;
+        let (ids, weights, pending) = routes?;
+        // With no resident mass the shared expert alone supplies the draft.
+        if ids.is_empty() {
+            return Ok(shared);
+        }
+        if let Some(pending) = pending {
+            let wait = Instant::now();
+            cache.finish(pending)?;
+            stats.wait += wait.elapsed();
+        }
+        let start = Instant::now();
+        let outputs = routed(cache, b, &ids, &latent, compact, stats, usize::MAX);
+        stats.expert += start.elapsed();
+        (shared, outputs, weights)
+    };
+    let mut sum = vec![vec![0.; outputs[0].len()]; r.len()];
     for (i, (y, p)) in outputs.into_iter().zip(weights).enumerate() {
         for (a, v) in sum[i / 10].iter_mut().zip(y) {
             *a += v * p
@@ -452,13 +465,14 @@ pub(crate) fn routed(
     latent: &Batch,
     compact: bool,
     stats: &mut Stats,
+    first_remote: usize,
 ) -> Batch {
     stats.activations += (ids.len() * cache.hidden()) as u64;
     let x: Vec<_> = latent
         .iter()
         .map(|v| mxfp4::Input::new(v, compact))
         .collect();
-    let mut order: Vec<_> = (0..ids.len()).collect();
+    let mut order: Vec<_> = (0..ids.len()).filter(|&i| ids[i] < first_remote).collect();
     order.sort_unstable_by_key(|&i| ids[i]);
     let groups: Vec<_> = order.chunk_by(|&i, &j| ids[i] == ids[j]).collect();
     let results: Vec<_> = groups
@@ -484,6 +498,7 @@ pub(crate) struct Graph {
     pub s: Shape,
     pub kv: Vec<Kv>,
     pub embeddings: Vec<(u32, Row)>,
+    pub remote: Option<crate::mesh_fleet::Remote>,
     pub warm: Option<std::sync::mpsc::Receiver<(usize, Vec<u8>)>>,
 }
 // Trunk, draft and teacher forcing revisit the same IDs. Retain at
@@ -510,25 +525,41 @@ impl Graph {
         journal: &mut Journal,
         base: Option<&[Gdp]>,
     ) -> Result<Batch> {
-        let start = Instant::now();
-        self.stats.tokens += tokens.len() as u64;
+        let mut streams = self.embed(tokens)?;
+        self.layers(cache, 0..40, &mut streams, gdp, journal, base)?;
+        Ok(self.readout(&streams))
+    }
+    pub fn embed(&mut self, tokens: &[u32]) -> Result<Streams> {
         let root = &self.shared.plan.root;
-        let mut streams: Streams = tokens
+        tokens
             .iter()
             .map(|&t| {
                 let e = embedding(&mut self.embeddings, root, t)?;
                 Ok([e.clone(), e.clone(), e])
             })
-            .collect::<Result<_>>()?;
+            .collect()
+    }
+    pub fn layers(
+        &mut self,
+        cache: &mut Cache,
+        range: std::ops::Range<usize>,
+        streams: &mut Streams,
+        gdp: &mut [Gdp],
+        journal: &mut Journal,
+        base: Option<&[Gdp]>,
+    ) -> Result<()> {
         let s = self.s;
-        for (b, (block, w)) in self.shared.plan.blocks[..40].iter().enumerate() {
+        let start = Instant::now();
+        self.stats.tokens += streams.len() as u64;
+        for b in range {
+            let (block, w) = &self.shared.plan.blocks[b];
             if let Some(rx) = &self.warm {
                 for (k, bytes) in rx.try_iter().take(8) {
                     cache.admit_hint(k, &bytes);
                 }
             }
             let v = &w.v;
-            let (x, r) = read(&streams, &v["hc_attn_read"], v.get("hc_moe_read"));
+            let (x, r) = read(streams, &v["hc_attn_read"], v.get("hc_moe_read"));
             let x = normalized(x, &v["attn_norm"]);
             let mut mixer = |stats: &mut Stats| {
                 let begin = Instant::now();
@@ -540,11 +571,11 @@ impl Graph {
                     Mixer::Gdp => stats.gdp += begin.elapsed(),
                     Mixer::Dsa => stats.dsa += begin.elapsed(),
                 }
-                write(&mut streams, y, &v["hc_attn_mix"], &v["hc_attn_write"]);
+                write(streams, y, &v["hc_attn_mix"], &v["hc_attn_write"]);
                 if block.ffn == Ffn::None {
                     return vec![];
                 }
-                normalized(read(&streams, &v["hc_ffn_read"], None).0, &v["ffn_norm"])
+                normalized(read(streams, &v["hc_ffn_read"], None).0, &v["ffn_norm"])
             };
             let y = match block.ffn {
                 Ffn::None => {
@@ -556,19 +587,24 @@ impl Graph {
                     w,
                     b,
                     cache,
+                    &mut self.remote,
                     normalized(r, &v["ffn_pre_exp_norm"]),
                     self.shared.plan.compact,
                     &mut self.stats,
                     mixer,
                 )?,
             };
-            write(&mut streams, y, &v["hc_ffn_mix"], &v["hc_ffn_write"]);
+            write(streams, y, &v["hc_ffn_mix"], &v["hc_ffn_write"]);
         }
         self.stats.backbone += start.elapsed();
-        Ok(normalized(
-            read(&streams, &root.v["hc_head_read"], None).0,
+        Ok(())
+    }
+    pub fn readout(&self, streams: &Streams) -> Batch {
+        let root = &self.shared.plan.root;
+        normalized(
+            read(streams, &root.v["hc_head_read"], None).0,
             &root.v["output_norm"],
-        ))
+        )
     }
     // Teacher forcing needs only the MTP input and its K/V projections.
     pub fn mtp(
@@ -602,6 +638,7 @@ impl Graph {
             w,
             40,
             cache,
+            &mut self.remote,
             r,
             self.shared.plan.compact,
             &mut self.stats,
@@ -698,7 +735,7 @@ mod bench {
                 println!("threads={n}");
                 let mut stats = Stats::default();
                 measure("10 experts 768x4096x768", || {
-                    let rows = routed(&cache, 0, &ids, &latent, true, &mut stats);
+                    let rows = routed(&cache, 0, &ids, &latent, true, &mut stats, usize::MAX);
                     let mut sum = vec![0.; 768];
                     for row in rows {
                         for (a, v) in sum.iter_mut().zip(row) {
