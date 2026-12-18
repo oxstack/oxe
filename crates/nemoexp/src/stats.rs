@@ -13,6 +13,9 @@ pub(crate) struct Stats {
     pub gdp: Duration,
     pub dsa: Duration,
     pub expert: Duration,
+    pub nvme_io: Duration,
+    pub expert_pack: Duration,
+    pub pack_verify: Duration,
     pub wait: Duration,
     pub head: Duration,
 }
@@ -24,7 +27,8 @@ impl std::fmt::Display for Stats {
             f,
             "expert_hit_rate={:.2}% cold_misses_per_tok={:.3} squared_relu_zero_pct={:.2} \
              mtp_accept_rate={:.2}% backbone_ms={:.2} gdp_ms={:.2} dsa_ms={:.2} \
-             expert_compute_ms={:.2} nvme_wait_ms={:.2} lm_head_ms={:.2}",
+             expert_compute_ms={:.2} nvme_wait_ms={:.2} \
+             nvme_io_ms={:.2} expert_pack_ms={:.2} pack_verify_ms={:.2} lm_head_ms={:.2}",
             100. * ratio(self.hits, self.routes),
             ratio(self.misses, self.tokens),
             100. * ratio(self.zeros, self.activations),
@@ -34,6 +38,9 @@ impl std::fmt::Display for Stats {
             ms(self.dsa),
             ms(self.expert),
             ms(self.wait),
+            ms(self.nvme_io),
+            ms(self.expert_pack),
+            ms(self.pack_verify),
             ms(self.head)
         )
     }

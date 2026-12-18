@@ -251,19 +251,38 @@ mod neon {
     use std::arch::aarch64::*;
 
     #[target_feature(enable = "dotprod")]
-    pub(super) unsafe fn batch_dot(row: &[u8], inputs: &[&Input<'_>], sums: &mut [f32; 8]) {
+    pub(super) unsafe fn batch_dot<const LANES: usize>(
+        rows: [&[u8]; 4],
+        inputs: &[&Input<'_>],
+    ) -> [[f32; 4]; LANES] {
         let table = vreinterpretq_u8_s8(vld1q_s8(LUT.as_ptr()));
-        for (j, b) in row.as_chunks::<17>().0.iter().enumerate() {
-            let bytes = vld1q_u8(b[1..].as_ptr());
-            let lo = vreinterpretq_s8_u8(vqtbl1q_u8(table, vandq_u8(bytes, vdupq_n_u8(15))));
-            let hi = vreinterpretq_s8_u8(vqtbl1q_u8(table, vshrq_n_u8::<4>(bytes)));
-            for (dst, x) in sums.iter_mut().zip(inputs) {
+        let mut sums = [vdupq_n_f32(0.); LANES];
+        for j in 0..inputs[0].blocks.len() {
+            let blocks = rows.map(|row| &row.as_chunks::<17>().0[j]);
+            let scales = blocks.map(|b| scale(b[0]));
+            // SAFETY: four scales, 16 packed bytes per block, 32 activation codes.
+            let ws = vld1q_f32(scales.as_ptr());
+            let weights = blocks.map(|b| {
+                let bytes = vld1q_u8(b[1..].as_ptr());
+                let lo = vreinterpretq_s8_u8(vqtbl1q_u8(table, vandq_u8(bytes, vdupq_n_u8(15))));
+                let hi = vreinterpretq_s8_u8(vqtbl1q_u8(table, vshrq_n_u8::<4>(bytes)));
+                (lo, hi)
+            });
+            for (sum, x) in sums.iter_mut().zip(inputs) {
                 let v = &x.blocks[j];
-                let a = vdotq_s32(vdupq_n_s32(0), lo, vld1q_s8(v.values.as_ptr()));
-                let n = vaddvq_s32(vdotq_s32(a, hi, vld1q_s8(v.values[16..].as_ptr())));
-                *dst += (n as f32 * scale(b[0])) * v.scale;
+                let a = vld1q_s8(v.values.as_ptr());
+                let b = vld1q_s8(v.values[16..].as_ptr());
+                let [p, q, r, s] =
+                    weights.map(|(lo, hi)| vdotq_s32(vdotq_s32(vdupq_n_s32(0), lo, a), hi, b));
+                let d = vcvtq_f32_s32(vpaddq_s32(vpaddq_s32(p, q), vpaddq_s32(r, s)));
+                *sum = vaddq_f32(*sum, vmulq_n_f32(vmulq_f32(d, ws), v.scale));
             }
         }
+        sums.map(|sum| {
+            let mut lanes = [0.; 4];
+            vst1q_f32(lanes.as_mut_ptr(), sum);
+            lanes
+        })
     }
     #[target_feature(enable = "dotprod")]
     pub(super) unsafe fn integer_dot(codes: &[u8], v: &[i8]) -> i32 {
@@ -358,24 +377,6 @@ mod neon {
             }
         }
     }
-    #[target_feature(enable = "neon,dotprod")]
-    pub(super) unsafe fn four_dot(rows: [&[u8]; 4], x: &Input<'_>) -> [f32; 4] {
-        let mut acc = [0.; 4];
-        let table = vreinterpretq_u8_s8(vld1q_s8(LUT.as_ptr()));
-        for (j, v) in x.blocks.iter().enumerate() {
-            let a = vld1q_s8(v.values.as_ptr());
-            let b = vld1q_s8(v.values[16..].as_ptr());
-            for (dst, row) in acc.iter_mut().zip(rows) {
-                let block = &row.as_chunks::<17>().0[j];
-                let bytes = vld1q_u8(block[1..].as_ptr());
-                let lo = vreinterpretq_s8_u8(vqtbl1q_u8(table, vandq_u8(bytes, vdupq_n_u8(15))));
-                let hi = vreinterpretq_s8_u8(vqtbl1q_u8(table, vshrq_n_u8::<4>(bytes)));
-                let n = vaddvq_s32(vdotq_s32(vdotq_s32(vdupq_n_s32(0), lo, a), hi, b));
-                *dst += (n as f32 * scale(block[0])) * v.scale;
-            }
-        }
-        acc
-    }
     pub(super) fn four_float(rows: [&[u8]; 4], x: &[f32]) -> [f32; 4] {
         // SAFETY: fixed chunks bound all activation and code loads.
         unsafe {
@@ -465,7 +466,7 @@ pub(crate) fn expert(
                     #[cfg(target_arch = "aarch64")]
                     if dotprod {
                         // SAFETY: runtime feature check and complete MX and activation blocks.
-                        let sums = unsafe { neon::four_dot(rows, x) };
+                        let sums = unsafe { neon::batch_dot::<1>(rows, inputs)[0] };
                         dst.copy_from_slice(&sums.map(squared_relu));
                         return;
                     }
@@ -480,23 +481,40 @@ pub(crate) fn expert(
                 };
                 dst.copy_from_slice(&sums.map(squared_relu));
             });
+    } else if !inputs[0].blocks.is_empty() {
+        let sums: Vec<_> = up
+            .par_chunks_exact(4 * stride)
+            .with_min_len(64)
+            .map(|tile| {
+                let rows: [&[u8]; 4] = std::array::from_fn(|i| &tile[i * stride..][..stride]);
+                #[cfg(target_arch = "aarch64")]
+                if dotprod {
+                    // SAFETY: runtime dotprod check, four complete rows and at most eight lanes.
+                    return unsafe { neon::batch_dot::<8>(rows, inputs) };
+                }
+                let mut sums = [[0.; 4]; 8];
+                for (i, row) in rows.into_iter().enumerate() {
+                    let mut col = [0.; 8];
+                    batch_scalar(row, inputs, &mut col);
+                    for (dst, v) in sums.iter_mut().zip(col) {
+                        dst[i] = v
+                    }
+                }
+                sums
+            })
+            .collect();
+        for (i, tile) in sums.into_iter().enumerate() {
+            for (lane, v) in a.iter_mut().zip(tile) {
+                lane[i * 4..][..4].copy_from_slice(&v.map(squared_relu))
+            }
+        }
     } else {
         let sums: Vec<_> = up
             .par_chunks_exact(stride)
             .with_min_len(256)
             .map(|row| {
                 let mut sums = [0.; 8];
-                if !inputs[0].blocks.is_empty() {
-                    #[cfg(target_arch = "aarch64")]
-                    if dotprod {
-                        // SAFETY: feature checked, fixed blocks are complete.
-                        unsafe { neon::batch_dot(row, inputs, &mut sums) }
-                    } else {
-                        batch_scalar(row, inputs, &mut sums)
-                    }
-                    #[cfg(not(target_arch = "aarch64"))]
-                    batch_scalar(row, inputs, &mut sums);
-                } else {
+                {
                     #[cfg(target_arch = "aarch64")]
                     neon::shared_row(row, inputs, &mut sums);
                     #[cfg(not(target_arch = "aarch64"))]

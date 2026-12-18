@@ -13,7 +13,24 @@ struct Region {
 }
 pub(super) struct Reads(Vec<Region>);
 impl Reads {
-    fn new(expert: &Expert) -> Option<Self> {
+    pub(super) fn packed(span: Span, slot: Option<MmapMut>) -> Option<Self> {
+        let data = match slot {
+            Some(slot) => slot,
+            None => MmapMut::map_anon(span.len).ok()?,
+        };
+        if data.len() != span.len || !span.len.is_multiple_of(PAGE) {
+            return None;
+        }
+        Some(Self(vec![Region {
+            span,
+            data,
+            skip: 0,
+        }]))
+    }
+    pub(super) fn into_slot(mut self) -> MmapMut {
+        self.0.pop().unwrap().data
+    }
+    pub(super) fn new(expert: &Expert) -> Option<Self> {
         let mut ranges: Vec<Span> = vec![];
         for (codes, scale) in &expert.0 {
             for span in std::iter::once(codes).chain(scale) {
@@ -67,17 +84,22 @@ pub(super) struct Flight {
     remaining: usize,
 }
 impl Flight {
+    #[cfg(test)]
     pub(super) fn start(slot: &mut Option<IoUring>, jobs: &[(usize, Expert)]) -> Option<Self> {
         slot.as_ref()?;
-        let mut reads = jobs
+        let reads = jobs
             .iter()
             .map(|(_, e)| Reads::new(e))
             .collect::<Option<Vec<_>>>()?;
+        Self::submit(slot, reads)
+    }
+    pub(super) fn submit(slot: &mut Option<IoUring>, mut reads: Vec<Reads>) -> Option<Self> {
+        let low = reads.len() <= 2;
         let mut entries = vec![];
         for job in &mut reads {
             for r in &mut job.0 {
                 let file = r.span.src.direct.as_ref().unwrap_or(&r.span.src.file);
-                let n = parts(r.span.len, jobs.len() <= 2);
+                let n = parts(r.span.len, low);
                 let step = r.span.len / PAGE / n * PAGE;
                 let mut start = 0;
                 let total = r.data.len();
