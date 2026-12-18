@@ -98,7 +98,23 @@ fn fixtures() -> (Map, Map) {
                 );
                 st.insert(name, (shape.clone(), "F8_E4M3", codes));
             } else {
-                st.insert(name, (shape.clone(), "F32", floats(&v)));
+                if r > 0 && c >= 32 {
+                    for a in &mut v {
+                        *a = half::bf16::from_f32(*a).to_f32()
+                    }
+                    st.insert(
+                        name,
+                        (
+                            shape.clone(),
+                            "BF16",
+                            v.iter()
+                                .flat_map(|a| half::bf16::from_f32(*a).to_le_bytes())
+                                .collect(),
+                        ),
+                    );
+                } else {
+                    st.insert(name, (shape.clone(), "F32", floats(&v)));
+                }
             }
             let mut shape = shape;
             if src.ends_with("retention_logit") {
@@ -391,9 +407,18 @@ fn write_gg(path: &Path, map: Map) {
     buf.extend(data);
     fs::write(path, buf).unwrap();
 }
-fn model(path: &Path, slots: usize) -> Engine {
+fn model(path: &Path, slots: usize, compact: bool) -> Engine {
     let (f, d) = weights::Files::open(path).unwrap();
-    Engine::new(f.plan(&d, S, true).unwrap(), S, 32, slots).unwrap()
+    Engine::new(
+        f.plan(&d, S, true, compact).unwrap(),
+        S,
+        32,
+        slots,
+        pool().unwrap(),
+        false,
+        || Some(u64::MAX),
+    )
+    .unwrap()
 }
 fn bits(row: &Row) -> Vec<u32> {
     row.iter().map(|x| x.to_bits()).collect()
@@ -410,11 +435,12 @@ fn formats_streaming_and_rollback() {
             let (a, b) = fixtures();
             write_st(dir.path(), a);
             write_gg(&gg, b);
-            let mut plain = model(&gg, 464);
-            let mut streamed = model(&gg, 116);
-            let mut st = model(dir.path(), 116);
+            let mut plain = model(&gg, 464, false);
+            let mut streamed = model(&gg, 116, false);
+            let mut st = model(dir.path(), 116, false);
             let all: Vec<u8> = plain
                 .graph
+                .shared
                 .plan
                 .blocks
                 .iter()
@@ -426,7 +452,14 @@ fn formats_streaming_and_rollback() {
                 .collect();
             plain.warm(&all).unwrap();
             for (key, bytes) in plain.graph.warm.take().unwrap() {
-                plain.graph.cache.admit_hint(key, &bytes)
+                plain
+                    .graph
+                    .shared
+                    .arena
+                    .lock()
+                    .unwrap()
+                    .cache
+                    .admit_hint(key, &bytes)
             }
             assert_eq!(plain.hint().len(), 464 * 4);
             streamed.warm(&all).unwrap();
@@ -489,4 +522,144 @@ fn formats_streaming_and_rollback() {
                 bits(&plain.prefill(&[5]).unwrap())
             );
         });
+}
+
+#[test]
+fn streaming_mtp_both_backends() {
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    for compact in [false, true] {
+        let mut plain = model(dir.path(), 464, compact);
+        let mut profile = b"NEMOLF01".to_vec();
+        for (b, (_, w)) in plain.graph.shared.plan.blocks.iter().enumerate() {
+            for id in 0..w.experts.len() {
+                profile.extend(((b * S.experts + id) as u32).to_le_bytes());
+                profile.extend(1u32.to_le_bytes());
+            }
+        }
+        assert_eq!(plain.preload(&profile).unwrap(), 464);
+        Arc::get_mut(&mut plain.graph.shared).unwrap().pool = Arc::new(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(1)
+                .build()
+                .unwrap(),
+        );
+        let mut spec = model(dir.path(), 80, compact);
+        let prompt = [1, 3, 4, 6];
+        for id in prompt {
+            plain.prefill(&[id]).unwrap();
+        }
+        spec.prefill(&prompt).unwrap();
+        let (extra, rows) = spec.burst(0, &[], 3).unwrap();
+        assert_eq!(extra, [0, 0, 0]);
+        for row in rows {
+            assert_eq!(bits(&row), bits(&plain.burst(0, &[], 0).unwrap().1[0]));
+        }
+        assert!(spec.bank == plain.bank);
+        assert_eq!(plain.graph.stats.misses, 0);
+        assert!(spec.graph.stats.misses > 0);
+        assert_eq!(spec.graph.stats.accepted, 3);
+        spec.rewind(1).unwrap();
+        assert_eq!(
+            bits(&spec.prefill(&[0, 0, 0, 2]).unwrap()),
+            bits(&plain.prefill(&[2]).unwrap())
+        );
+    }
+}
+
+#[test]
+fn profile_roundtrip() {
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    let mut source = model(dir.path(), 464, false);
+    let reference = source.prefill(&[1, 2, 3, 4]).unwrap();
+    let profile = source.profile();
+    let mut restored = model(dir.path(), 464, false);
+    assert!(restored.preload(&profile[..profile.len() - 1]).is_err());
+    assert!(restored.preload(&profile).unwrap() > 0);
+    assert_eq!(
+        bits(&reference),
+        bits(&restored.prefill(&[1, 2, 3, 4]).unwrap())
+    );
+    assert_eq!(restored.graph.stats.misses, 0);
+    assert_eq!(restored.graph.stats.wait, std::time::Duration::ZERO);
+    assert_eq!(restored.graph.stats.routes, restored.graph.stats.hits);
+    restored.begin_request();
+    assert_eq!(restored.graph.stats.routes, 0);
+}
+
+#[test]
+fn shared_sessions_isolate_sequences() {
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    let mut a = model(dir.path(), 464, false);
+    let mut b = a.shared().new_session().unwrap();
+    assert!(Arc::ptr_eq(&a.graph.shared, &b.graph.shared));
+    let mut reference = model(dir.path(), 464, false);
+    let (x, y) = std::thread::scope(|scope| {
+        let first = scope.spawn(|| a.prefill(&[1, 2, 3]).unwrap());
+        let second = b.prefill(&[4, 5]).unwrap();
+        (first.join().unwrap(), second)
+    });
+    assert_eq!(bits(&x), bits(&reference.prefill(&[1, 2, 3]).unwrap()));
+    assert!(a.bank == reference.bank);
+    a.burst(0, &[], 3).unwrap();
+    a.rewind(1).unwrap();
+    a.reset();
+    reference.reset();
+    assert_eq!(bits(&y), bits(&reference.prefill(&[4, 5]).unwrap()));
+    assert_eq!(b.tokens(), &[4, 5]);
+    assert!(b.bank == reference.bank);
+    assert_eq!(b.counters(), (0, 0));
+    assert_eq!(
+        bits(&b.prefill(&[6]).unwrap()),
+        bits(&reference.prefill(&[6]).unwrap())
+    );
+    drop(a);
+    assert_eq!(b.graph.shared.arena.lock().unwrap().cache.capacity(), 464);
+}
+
+#[test]
+fn kv_reservations_and_growth() {
+    let ctx = 131072;
+    let fixed = weights::slots(0, weights::initial(ctx, false), 32 << 30);
+    let lazy = weights::slots(0, weights::initial(ctx, true), 32 << 30);
+    assert!((442..=443).contains(&(lazy - fixed)));
+    assert_eq!(weights::initial(32, true), 32);
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    let (f, d) = weights::Files::open(dir.path()).unwrap();
+    let mut session = Engine::new(
+        f.plan(&d, S, true, false).unwrap(),
+        S,
+        CHUNK + 1,
+        116,
+        pool().unwrap(),
+        true,
+        || Some(u64::MAX),
+    )
+    .unwrap();
+    let shared = session.graph.shared.clone();
+    let mut arena = shared.arena.lock().unwrap();
+    assert_eq!(session.reserved, CHUNK);
+    let charged = arena.charged;
+    // A second, post-eviction reading is mandatory even after admission.
+    fn disappearing_headroom() -> Option<u64> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static PROBED: AtomicBool = AtomicBool::new(false);
+        (!PROBED.swap(true, Ordering::Relaxed)).then_some(u64::MAX)
+    }
+    assert!(arena.charge(KV_BYTES, disappearing_headroom).is_err());
+    assert_eq!(arena.charged, charged);
+    arena.cache.restore_capacity(116);
+    assert!(arena.charge(KV_BYTES, || None).is_err());
+    assert!(arena.charge(KV_BYTES, || Some(0)).is_err());
+    assert!(arena.charge(37 * SLOT, || Some(u64::MAX)).is_err());
+    assert_eq!(arena.charged, charged);
+    session.ensure(&mut arena, CHUNK).unwrap();
+    assert_eq!(arena.cache.capacity(), 116);
+    session.ensure(&mut arena, CHUNK + 1).unwrap();
+    assert_eq!(session.reserved, CHUNK + 1);
+    assert_eq!(arena.cache.capacity(), 115);
+    assert_eq!(arena.charged, charged + KV_BYTES);
 }

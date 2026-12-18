@@ -4,7 +4,81 @@ use super::{
     weights::{self, Plan},
     Batch, Result, Row, Shape, NANO,
 };
-use std::path::Path;
+use std::{
+    path::Path,
+    sync::{Arc, Mutex},
+};
+use weights::{CHUNK, KV_BYTES, RESERVE};
+
+/// Shared weights and one LFU arena. Lock before entering Rayon so a
+/// nested parallel job cannot block a worker on its own cache.
+pub struct NemoShared {
+    pub(crate) plan: Plan,
+    pool: Arc<rayon::ThreadPool>,
+    shape: Shape,
+    ctx: usize,
+    grow: bool,
+    arena: Mutex<Arena>,
+    available: fn() -> Option<u64>,
+}
+impl NemoShared {
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, Arena>> {
+        self.arena.lock().map_err(|_| "Nano cache poisoned".into())
+    }
+    /// Start an empty sequence without loading another copy of the model.
+    pub fn new_session(self: &Arc<Self>) -> Result<NemoSession> {
+        let mut arena = self.lock()?;
+        let bytes = SESSION + weights::initial(self.ctx, self.grow) as u64 * KV_BYTES;
+        arena.charge(bytes, self.available)?;
+        let result = NemoSession::empty(self.clone());
+        if result.is_err() {
+            arena.release(bytes, self.available);
+        }
+        result
+    }
+}
+struct Arena {
+    cache: Cache,
+    budget: u64,
+    charged: u64,
+}
+const SLOT: u64 = (NANO.latent * NANO.hidden / 32 * 34) as u64;
+// Two GDP banks, the rollback journal, logits and warmup queue.
+const SESSION: u64 = 128 << 20;
+
+impl Arena {
+    fn release(&mut self, bytes: u64, available: fn() -> Option<u64>) {
+        self.charged -= bytes;
+        let limit = (self.budget - self.charged) / SLOT;
+        if limit > self.cache.capacity() as u64 {
+            if let Some(live) = available() {
+                let spare = live.saturating_sub(RESERVE + self.cache.unused_bytes());
+                let target = limit.min(self.cache.capacity() as u64 + spare / SLOT);
+                self.cache.restore_capacity(target as usize);
+            }
+        }
+    }
+    fn charge(&mut self, bytes: u64, available: fn() -> Option<u64>) -> Result<()> {
+        let remaining = self
+            .budget
+            .saturating_sub(self.charged)
+            .saturating_sub(bytes);
+        let live = || available().ok_or("cannot determine Nano memory headroom");
+        let needed = RESERVE + bytes;
+        let free = live()?;
+        let deficit = (needed + self.cache.unused_bytes()).saturating_sub(free);
+        let target = (remaining / SLOT)
+            .min((self.cache.capacity() as u64).saturating_sub(deficit.div_ceil(SLOT)));
+        self.cache.shrink(target as usize)?;
+        if live()? < needed + self.cache.unused_bytes() {
+            return Err("insufficient MemAvailable for Nano session or KV growth".into());
+        }
+        self.charged += bytes;
+        Ok(())
+    }
+}
+pub type Engine = NemoSession;
+
 pub struct Snapshot {
     gdp: Vec<Gdp>,
     tokens: Vec<u32>,
@@ -20,7 +94,27 @@ struct Window {
     journal: Journal,
     hidden: Batch,
 }
-pub struct Engine {
+fn pool() -> Result<Arc<rayon::ThreadPool>> {
+    let n = match std::env::var("OXE_NEMO_THREADS") {
+        Ok(v) => v
+            .parse()
+            .ok()
+            .filter(|n| (1..=64).contains(n))
+            .ok_or("expected OXE_NEMO_THREADS=1..64")?,
+        Err(_) => std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(64),
+    };
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(n)
+        .thread_name(|i| format!("nano-cpu-{i}"))
+        .build()
+        .map(Arc::new)
+        .map_err(|e| e.to_string())
+}
+/// One independent sequence, including tentative MTP and replay state.
+pub struct NemoSession {
+    reserved: usize,
     graph: Graph,
     ctx: usize,
     tokens: Vec<u32>,
@@ -40,29 +134,74 @@ fn winner(row: &[f32]) -> u32 {
     }
     best as u32
 }
-impl Engine {
+impl NemoSession {
     pub fn open(path: &Path, ctx: usize, available: u64) -> Result<Self> {
-        let (plan, slots) = weights::load(path, ctx, available)?;
-        Self::new(plan, NANO, ctx, slots)
+        Self::open_with_memory(path, ctx, available, false, system_available)
     }
-    pub(crate) fn new(plan: Plan, s: Shape, ctx: usize, slots: usize) -> Result<Self> {
+    /// Supply a live memory probe that includes any process or cgroup limit.
+    /// A missing reading refuses growth and additional sessions.
+    pub fn open_with_memory(
+        path: &Path,
+        ctx: usize,
+        available: u64,
+        grow: bool,
+        probe: fn() -> Option<u64>,
+    ) -> Result<Self> {
+        let pool = pool()?;
+        let (plan, slots) = pool.install(|| weights::load(path, ctx, available, grow))?;
+        Self::new(plan, NANO, ctx, slots, pool, grow, probe)
+    }
+    pub(crate) fn new(
+        plan: Plan,
+        s: Shape,
+        ctx: usize,
+        slots: usize,
+        pool: Arc<rayon::ThreadPool>,
+        grow: bool,
+        available: fn() -> Option<u64>,
+    ) -> Result<Self> {
+        let initial = weights::initial(ctx, grow) as u64 * KV_BYTES + SESSION;
+        let shared = Arc::new(NemoShared {
+            plan,
+            pool,
+            shape: s,
+            ctx,
+            grow,
+            arena: Mutex::new(Arena {
+                cache: Cache::new(s, slots)?,
+                budget: slots as u64 * SLOT + initial,
+                charged: initial,
+            }),
+            available,
+        });
+        Self::empty(shared)
+    }
+    /// Clone the model handle so another thread can open independent chats.
+    pub fn shared(&self) -> Arc<NemoShared> {
+        self.graph.shared.clone()
+    }
+    fn empty(shared: Arc<NemoShared>) -> Result<Self> {
+        let s = shared.shape;
+        let ctx = shared.ctx;
+        let reserved = weights::initial(ctx, shared.grow);
         let mut kv = Vec::new();
-        for (block, _) in &plan.blocks {
+        for (block, _) in &shared.plan.blocks {
             let mut cache = super::graph::Kv::default();
             if block.mixer == super::descriptor::Mixer::Dsa {
-                cache.reserve(s, ctx)?
+                cache.reserve(s, reserved)?
             }
             kv.push(cache);
         }
         Ok(Self {
             graph: Graph {
-                plan,
+                stats: Default::default(),
+                shared,
                 s,
                 kv,
-                cache: Cache::new(s, slots)?,
                 warm: None,
             },
             ctx,
+            reserved,
             tokens: vec![],
             last: vec![],
             bank: vec![Gdp::default(); 40],
@@ -81,8 +220,45 @@ impl Engine {
     pub fn counters(&self) -> (u64, u64) {
         self.counts
     }
+    pub fn profile(&self) -> Vec<u8> {
+        self.graph.shared.arena.lock().unwrap().cache.profile()
+    }
+    pub fn preload(&mut self, profile: &[u8]) -> Result<usize> {
+        let mut arena = self.graph.shared.lock()?;
+        let data = profile
+            .strip_prefix(b"NEMOLF01")
+            .ok_or("unknown Nano profile")?;
+        let n = self.graph.s.experts;
+        if !data.len().is_multiple_of(8) || data.len() > 41 * n * 8 {
+            return Err("bad Nano profile size".into());
+        }
+        let mut jobs = vec![];
+        let mut seen = vec![false; 41 * n];
+        for record in data.as_chunks::<8>().0 {
+            let [key, count] = record.as_chunks::<4>().0 else {
+                unreachable!()
+            };
+            let k = u32::from_le_bytes(*key) as usize;
+            let expert = self
+                .graph
+                .shared
+                .plan
+                .blocks
+                .get(k / n)
+                .and_then(|(_, w)| w.experts.get(k % n))
+                .ok_or("invalid Nano expert")?;
+            if std::mem::replace(&mut seen[k], true) {
+                return Err("duplicate Nano expert".into());
+            }
+            if jobs.len() < arena.cache.capacity() {
+                jobs.push((k, u32::from_le_bytes(*count), expert.clone()))
+            }
+        }
+        arena.cache.preload(&jobs)?;
+        Ok(jobs.len())
+    }
     pub fn hint(&self) -> Vec<u8> {
-        self.graph.cache.hint()
+        self.graph.shared.arena.lock().unwrap().cache.hint()
     }
     pub fn warm(&mut self, hint: &[u8]) -> Result<()> {
         if !hint.len().is_multiple_of(4) {
@@ -90,15 +266,12 @@ impl Engine {
         }
         let s = self.graph.s;
         let mut jobs = vec![];
-        for bytes in hint
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .take(self.graph.cache.capacity())
-        {
+        let capacity = self.graph.shared.lock()?.cache.capacity();
+        for bytes in hint.as_chunks::<4>().0.iter().take(capacity) {
             let k = u32::from_le_bytes(*bytes) as usize;
             let expert = self
                 .graph
+                .shared
                 .plan
                 .blocks
                 .get(k / s.experts)
@@ -162,14 +335,49 @@ impl Engine {
         }
         Ok(())
     }
-    fn head(&self, h: &Batch) -> Result<Batch> {
-        let y = self.graph.plan.root.m["output"].apply(h);
+    pub fn begin_request(&mut self) {
+        self.graph.stats = Default::default()
+    }
+    pub fn stats(&self) -> String {
+        format!(
+            "dense={} {}",
+            if self.graph.shared.plan.compact {
+                "q8_0"
+            } else {
+                "bf16"
+            },
+            self.graph.stats
+        )
+    }
+    fn head(&mut self, h: &Batch) -> Result<Batch> {
+        let start = std::time::Instant::now();
+        let y = self.graph.shared.plan.root.m["output"].apply(h);
+        self.graph.stats.head += start.elapsed();
         if y.iter().flatten().any(|v| !v.is_finite()) {
             return Err("nonfinite Nano logits".into());
         }
         Ok(y)
     }
-    fn catch_up(&mut self, tokens: &[u32], h: &[Row]) -> Result<()> {
+    fn ensure(&mut self, arena: &mut Arena, additional: usize) -> Result<()> {
+        let end = self.tokens.len() + additional;
+        if end <= self.reserved {
+            return Ok(());
+        }
+        let next = end.next_multiple_of(CHUNK).min(self.ctx);
+        let bytes = (next - self.reserved) as u64 * KV_BYTES;
+        arena.charge(bytes, self.graph.shared.available)?;
+        for (kv, (block, _)) in self.graph.kv.iter_mut().zip(&self.graph.shared.plan.blocks) {
+            if block.mixer == super::descriptor::Mixer::Dsa {
+                if let Err(e) = kv.reserve(self.graph.s, next) {
+                    arena.release(bytes, self.graph.shared.available);
+                    return Err(e);
+                }
+            }
+        }
+        self.reserved = next;
+        Ok(())
+    }
+    fn catch_up(&mut self, cache: &mut Cache, tokens: &[u32], h: &[Row]) -> Result<()> {
         let mut prev = Vec::with_capacity(tokens.len());
         let first = self.last.is_empty();
         if !first {
@@ -178,7 +386,7 @@ impl Engine {
         prev.extend_from_slice(&h[..tokens.len() - 1]);
         if !prev.is_empty() {
             self.graph
-                .mtp(&tokens[usize::from(first)..], &prev, false)?;
+                .mtp(cache, &tokens[usize::from(first)..], &prev, false)?;
         }
         self.last.clone_from(&h[tokens.len() - 1]);
         self.tokens.extend_from_slice(tokens);
@@ -186,26 +394,57 @@ impl Engine {
     }
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<Row> {
         self.check(tokens)?;
+        let shared = self.graph.shared.clone();
+        let mut arena = shared.lock()?;
+        self.ensure(&mut arena, tokens.len())?;
+        let cache = &mut arena.cache;
+        shared.pool.install(|| self.prefill_inner(cache, tokens))
+    }
+    fn prefill_inner(&mut self, cache: &mut Cache, tokens: &[u32]) -> Result<Row> {
         self.window = None;
         for t in tokens.chunks(8) {
             let mut journal = Journal::new();
             journal.resize_with(40, Vec::new);
-            let h = match self.graph.trunk(t, &mut self.bank, &mut journal) {
+            let h = match self.graph.trunk(cache, t, &mut self.bank, &mut journal) {
                 Ok(h) => h,
                 Err(e) => {
                     self.reset();
                     return Err(e);
                 }
             };
-            self.catch_up(t, &h)?;
+            self.catch_up(cache, t, &h)?;
         }
         self.head(&vec![self.last.clone()])
             .map(|mut rows| rows.pop().unwrap())
     }
     pub fn burst(&mut self, token: u32, copy: &[u32], limit: usize) -> Result<(Vec<u32>, Batch)> {
         self.check(&[token])?;
+        let room = (self.ctx - self.tokens.len() - 1).min(7).min(limit);
+        let draft = if copy.is_empty() {
+            if self.last.is_empty() {
+                0
+            } else {
+                self.depth
+            }
+        } else {
+            copy.len()
+        };
+        let shared = self.graph.shared.clone();
+        let mut arena = shared.lock()?;
+        self.ensure(&mut arena, 1 + room.min(draft))?;
+        let cache = &mut arena.cache;
+        shared
+            .pool
+            .install(|| self.burst_inner(cache, token, copy, room))
+    }
+    fn burst_inner(
+        &mut self,
+        cache: &mut Cache,
+        token: u32,
+        copy: &[u32],
+        room: usize,
+    ) -> Result<(Vec<u32>, Batch)> {
         let base = self.tokens.len();
-        let room = (self.ctx - base - 1).min(7).min(limit);
         let mut t = vec![token];
         if !copy.is_empty() {
             t.extend_from_slice(&copy[..copy.len().min(room)])
@@ -213,7 +452,7 @@ impl Engine {
             let mut h = vec![self.last.clone()];
             let result = (|| -> Result<()> {
                 for _ in 0..room.min(self.depth) {
-                    h = self.graph.mtp(&t[t.len() - 1..], &h, true)?;
+                    h = self.graph.mtp(cache, &t[t.len() - 1..], &h, true)?;
                     let row = self.head(&h)?.pop().unwrap();
                     let best = winner(&row);
                     let mass = row
@@ -237,7 +476,7 @@ impl Engine {
         journal.resize_with(40, Vec::new);
         let verified = self
             .graph
-            .trunk(&t, &mut self.scratch, &mut journal)
+            .trunk(cache, &t, &mut self.scratch, &mut journal)
             .and_then(|h| Ok((self.head(&h)?, h)));
         let (mut rows, h) = match verified {
             Ok(v) => v,
@@ -254,6 +493,8 @@ impl Engine {
         self.counts.0 += (t.len() - 1) as u64;
         self.counts.1 += (keep - 1) as u64;
         if copy.is_empty() {
+            self.graph.stats.drafted += (t.len() - 1) as u64;
+            self.graph.stats.accepted += (keep - 1) as u64;
             self.depth = if keep < t.len() {
                 keep.min(3)
             } else {
@@ -264,7 +505,7 @@ impl Engine {
             self.truncate(base + keep);
             self.scratch.clone_from(&self.bank);
             replay(
-                &self.graph.plan,
+                &self.graph.shared.plan,
                 self.graph.s,
                 &mut self.scratch,
                 &journal,
@@ -274,7 +515,7 @@ impl Engine {
         // A full accept only swaps bank ownership. Keep the original available
         // until the server has checked stop strings, EOS and its output limit.
         std::mem::swap(&mut self.bank, &mut self.scratch);
-        self.catch_up(&t[..keep], &h)?;
+        self.catch_up(cache, &t[..keep], &h)?;
         self.window = Some(Window {
             base,
             journal,
@@ -284,6 +525,9 @@ impl Engine {
         Ok((t[1..keep].to_vec(), rows))
     }
     pub fn rewind(&mut self, keep: usize) -> Result<()> {
+        self.shared().pool.install(|| self.rewind_inner(keep))
+    }
+    fn rewind_inner(&mut self, keep: usize) -> Result<()> {
         let w = self.window.take().ok_or("no provisional Nano burst")?;
         if keep == 0 || keep > self.tokens.len() - w.base {
             return Err("invalid burst length".into());
@@ -291,7 +535,7 @@ impl Engine {
         self.truncate(w.base + keep);
         self.bank.clone_from(&self.scratch);
         replay(
-            &self.graph.plan,
+            &self.graph.shared.plan,
             self.graph.s,
             &mut self.bank,
             &w.journal,
@@ -299,6 +543,28 @@ impl Engine {
         );
         self.last.clone_from(&w.hidden[keep - 1]);
         Ok(())
+    }
+}
+
+fn system_available() -> Option<u64> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    text.lines()
+        .find_map(|l| l.strip_prefix("MemAvailable:"))?
+        .split_whitespace()
+        .next()?
+        .parse::<u64>()
+        .ok()?
+        .checked_mul(1024)
+}
+impl Drop for NemoSession {
+    fn drop(&mut self) {
+        self.graph.kv.clear();
+        if let Ok(mut arena) = self.graph.shared.lock() {
+            arena.release(
+                SESSION + self.reserved as u64 * KV_BYTES,
+                self.graph.shared.available,
+            );
+        }
     }
 }
 

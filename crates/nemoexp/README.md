@@ -13,9 +13,28 @@ oxe serve --model /models/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf --listen 127
 
 Direct paths also work with `oxe run`. A direct launch uses the temporary
 model alias `local`. The default context is 8192. Use `--ctx-size` on
-oxe-server to change it. Pass `--spec-type none` for plain decode or
-`--flash-hotset /path/to/nano-hotset.bin` to persist expert IDs for the
-next launch. Give Nano its own hotset file.
+oxe-server to change it. Pass `--spec-type none` for plain decode. Set
+`--spec-type mtp --spec-draft-n-max 3` to isolate native drafting from SAM.
+
+## CPU backends
+
+Set `OXE_NEMO_THREADS=8` for eight persistent compute workers. The default
+uses the available CPU count, capped at 64. A separate three-worker pool
+handles cold expert conversion and fallback reads.
+
+- `OXE_NEMO_DENSE_QUANT=bf16` is the default. It retains checkpoint precision
+  and uses FP32 activations for routed w1.
+- `OXE_NEMO_DENSE_QUANT=q8_0` packs BF16 projections and the output head at
+  load time. Each 32-value block uses 32 signed bytes and one FP32 scale.
+  The internal layout takes 36 bytes per block. Inputs use the same format,
+  including routed w1 inputs. AArch64 CPUs with dotprod use SDOT. Embeddings
+  and GDP decay and beta projections retain checkpoint precision. Routers,
+  norms, residual weights and recurrent state use FP32.
+
+Quantization changes logits. Use the same token IDs and prompt schedule
+when comparing backends. Test speculative parity separately within each
+backend. For throughput comparisons, use a separate hotset path per run
+or disable profile replay and report the cache conditions.
 
 ## Storage and memory
 
@@ -24,17 +43,56 @@ and U8 packed routed weights with separate exponent bytes. As in the
 [upstream converter](https://github.com/ggml-org/llama.cpp/blob/master/conversion/nemochonk.py),
 BF16 tensors with training scales are used directly. The loader also
 supports E4M3FN matrices with one UE8M0 scale per 32 input columns.
-FP32 arithmetic is used for the head and recurrent state.
+The default head uses FP32 arithmetic.
 
-The checked dense plan includes embeddings and output weights. It totals
-10,154,430,910 bytes for the Mistral headers and 10,251,125,308 bytes for
-the GGUF headers. Admission subtracts these bytes, the context budget
-(11,520 bytes per position for nine FP16 attention/indexer caches plus
-512 bytes for bookkeeping), and 3 GiB of headroom from available memory.
-Linux considers finite cgroup limits. Each expert slot uses 3,342,336 bytes.
-The minimum of 80 slots covers eight disjoint top-ten routes. Cold reads
-run on three workers using page-aligned direct preadv on Linux with a
-buffered fallback. Only expert IDs are persisted.
+Admission uses the selected resident matrix sizes, including embeddings,
+output, expanded routers and vectors. It also reserves 11,520 bytes per
+position for nine FP16 attention/indexer caches, 512 bytes per position
+for bookkeeping and 3 GiB of headroom. Linux considers finite cgroup
+limits. Each expert slot uses 3,342,336 bytes. The minimum of 80 slots
+covers eight disjoint top-ten routes.
+
+By default the arena budget covers the entire configured context. With
+`oxe-server --kv-grow --ctx-size 131072`, Nano initially budgets 8192
+positions, capped by the context size. This leaves room for about 442
+additional expert slots before the slot limit. Before prefill or a burst
+crosses that reservation, Nano rounds the required capacity up to the next
+8192 positions, checks available memory and retires free slots followed by
+the least frequently used experts. Growth fails before decoding if the
+remaining arena or memory headroom is insufficient.
+
+Library callers can use `session.shared().new_session()` to start another
+empty sequence sharing the weights, compute pool and expert cache. Each
+additional session is charged for its own KV and 128 MiB for recurrent
+state and workspace. The cache lock serializes prefill and burst calls.
+Dropping a session releases its reservation. Resetting a sequence retains
+its allocated capacity for reuse.
+
+Linux submits one io_uring batch before the mixer. With one or two misses
+an aligned contiguous 816-page record uses four 204-page reads. GGUF
+usually stores w1 and w2 separately, so each 408-page matrix uses two
+reads. Separate safetensors code and scale ranges require two reads per
+384-page code tensor and one per 24-page scale tensor. With three or more
+misses each contiguous range uses one read. Unaligned ranges include edge
+padding. The fallback uses direct preadv or buffered reads.
+
+The server persists ranked expert IDs and decaying counts under
+`~/.cache/local-ai/snapdragon-engine/nemochonk/<fingerprint>/hotset.bin`.
+The default key hashes the model identity and, for directories, shard
+sizes and modification times. Override it with `--flash-hotset FILE` or
+disable it with `--flash-hotset off`. Replay loads up to the current slot
+budget before serving, which can increase startup time. Hit rates depend
+on prompt similarity and memory. Profiles contain no prompt text or KV.
+
+## Request counters
+
+The Nano server log reports resident hits per routed selection, distinct
+cold loads per trunk position evaluated (including rejected positions),
+routed activation sparsity and MTP acceptance excluding SAM. Timings are
+wall-clock milliseconds. Backbone time includes trunk mixers, FFNs and
+exposed waits. Mixer and expert totals also include draft work. Head time
+includes target and draft projections. NVMe wait includes remaining
+conversion and admission after overlap. These counters overlap.
 
 ## Verification
 
@@ -86,3 +144,25 @@ GB/s counts logical packed weight bytes per second. For sparse down projections
 it counts codes for active neurons plus scales for blocks containing any
 active neuron. Cache-line traffic and end-to-end inference speed require
 separate measurements.
+
+Run `cargo test --locked --release -p nemoexp --lib nano_speed -- --ignored --nocapture`
+for the full-size synthetic benchmark. It reports one- and eight-worker
+medians over 15 runs after three warmups. The timed expert path includes
+input quantization, ten resident routed experts and ordered reduction.
+The head uses 262,144 rows and 3,072 columns. The GDP mixer includes all
+projections, convolution, recurrent updates, gating and normalization.
+Weight generation and disk reads are excluded.
+
+Preview measurements on snapdragon-x-plus (Linux aarch64, Snapdragon X Plus,
+32 GiB, release build, synthetic Q8_0 projections, 49.82% routed zeros)
+are medians in milliseconds per call.
+
+| Operation | 1 worker | 8 workers |
+|---|---:|---:|
+| Ten resident experts, B=1 | 4.4996 | 1.2202 |
+| Vocabulary head, B=1 | 25.1345 | 7.3580 |
+| Vocabulary head, B=4 | 63.8953 | 10.3253 |
+| GDP mixer, B=1 | 3.0189 | 0.9278 |
+
+These measurements cover individual operations. End-to-end generation,
+encrypted-storage latency and profile hit rates require checkpoint runs.
