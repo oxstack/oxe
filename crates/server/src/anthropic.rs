@@ -122,13 +122,15 @@ pub(crate) fn translate(b: &Json, count: bool) -> Result<Json, String> {
             "repetition_penalty",
             "stream",
             "stop_sequences",
+            "verify",
+            "exactness",
         ] {
             if let Some(v) = b.get(key) {
                 let valid = match key {
                     "repetition_penalty" => v
                         .as_f64()
                         .is_some_and(|x| (x as f32).is_finite() && (x as f32) > 0.),
-                    "stream" => v.is_boolean(),
+                    "stream" | "verify" | "exactness" => v.is_boolean(),
                     "top_k" => v.as_u64().is_some_and(|n| n <= i32::MAX as u64),
                     "stop_sequences" => v.as_array().is_some_and(|a| {
                         a.iter().all(|s| s.as_str().is_some_and(|s| !s.is_empty()))
@@ -272,6 +274,9 @@ pub(crate) fn response(model: &str, msg: &chat::ChatMsg, r: &GenResult, reason: 
     }
     v["content"] = blocks.into();
     v["usage"] = usage(r);
+    if r.timings.exactness_sha256.is_some() {
+        v["timings"] = crate::api::timings_json(&r.timings);
+    }
     finish(&mut v, r, reason);
     v
 }
@@ -360,10 +365,11 @@ impl Stream {
         self.close(&mut out);
         let mut delta = json!({});
         finish(&mut delta, r, reason);
-        out.push_str(&event(
-            json!({"delta":delta,"usage":usage(r)}),
-            "message_delta",
-        ));
+        let mut message = json!({"delta":delta,"usage":usage(r)});
+        if r.timings.exactness_sha256.is_some() {
+            message["timings"] = crate::api::timings_json(&r.timings);
+        }
+        out.push_str(&event(message, "message_delta"));
         out.push_str(&event(json!({}), "message_stop"));
         out
     }
@@ -375,6 +381,15 @@ mod tests {
     use crate::tests_state_v013::srv;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    #[test]
+    fn exactness_flags() {
+        let mut b = json!({"model":"nano","max_tokens":4,"messages":[{"role":"user","content":"go"}],"exactness":true,"verify":true});
+        let c = translate(&b, false).unwrap();
+        assert_eq!(c["verify"], true);
+        assert_eq!(c["exactness"], true);
+        b["verify"] = json!(1);
+        assert!(translate(&b, false).is_err());
+    }
     #[test]
     fn translation() {
         let mut b = json!({"model":"synth","system":"be brief","max_tokens":32,"temperature":0.25,"top_p":0.7,"top_k":3,"stop_sequences":["!"],"thinking":{"type":"disabled"},
@@ -459,6 +474,39 @@ mod tests {
             }
         }
         Json::Array(events)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn messages_receipts() {
+        for stream in [false, true] {
+            let st = srv(false, &["xyz", "xyz"], None);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = tokio::spawn(crate::http::serve_with(
+                st,
+                listener,
+                crate::http::Access {
+                    port,
+                    keys: vec![b"test".to_vec()],
+                    extra_hosts: vec![],
+                },
+            ));
+            let body = json!({"model":"synth","temperature":0,"stream":stream,"max_tokens":3,"verify":true,"messages":[{"role":"user","content":"hi"}]});
+            let response = post(port, "", &body, 200).await;
+            let event = if stream {
+                response
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|e| e["type"] == "message_delta")
+                    .unwrap()
+            } else {
+                &response
+            };
+            assert_eq!(event["timings"]["exactness_verified"], true);
+            assert_eq!(event["timings"]["exactness_tokens"], 3);
+            server.abort();
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

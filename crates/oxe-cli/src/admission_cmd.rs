@@ -25,7 +25,7 @@ Print JSON allocation bounds from the model header without loading model weights
   --ctx, --ctx-size, -c N         Size allocations for N context positions
   --oxe-cpus LIST                  Set the decode CPU list
   --oxe-prefill-cpus LIST          Set the prefill CPU list
-  --engine oxe|qwen4              Select a native CPU engine (default: detect from GGUF)
+  --engine oxe|qwen4|nemochonk              Select a native CPU engine (default: detect from GGUF)
   --spec-type TYPE                 Select mtp, draft-mtp, draft-dspark, draft-dflash2, or none
   --spec-draft-n-max N             Set the draft depth
   --draft, --draft-max, --draft-n N  Enable speculation and set its draft depth
@@ -153,9 +153,9 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
             "--oxe-cpus" => p.cpus = Some(v),
             "--oxe-prefill-cpus" => p.prefill_cpus = Some(v),
             "--engine" => {
-                if !matches!(v.as_str(), "oxe" | "qwen4") {
+                if !matches!(v.as_str(), "oxe" | "qwen4" | "nemochonk") {
                     return Err(format!(
-                        "--engine {v}: expected --engine oxe or --engine qwen4 (Flash has its own streaming admission)"
+                        "--engine {v}: expected --engine oxe, nemochonk or qwen4 (Flash has its own streaming admission)"
                     ));
                 }
                 p.engine = Some(v);
@@ -442,6 +442,59 @@ fn report_with_memory(
 ) -> Result<Value, String> {
     let p = parse(args)?;
     let model = PathBuf::from(p.model.as_deref().ok_or("--model is required")?);
+    if p.engine.as_deref() == Some("nemochonk")
+        || nemoexp::is_directory(&model)
+        || (model.is_file()
+            && gguf::Gguf::open(&model).is_ok_and(|g| g.header.architecture() == Some("nemochonk")))
+    {
+        let bytes = nemoexp::inspect(&model)?;
+        let ctx = p.ctx.unwrap_or(8192);
+        if !(1..=1048576).contains(&ctx)
+            || p.draft_model.as_deref().is_some_and(|d| d != "none")
+            || p.engine.as_deref() == Some("qwen4")
+            || p.npu_prefill
+                .as_deref()
+                .is_some_and(|x| !matches!(x, "auto" | "none"))
+        {
+            return Err("unsupported Nano launch options".into());
+        }
+        let tok = tokenizer::Tokenizer::from_gguf(&model).map_err(|e| e.to_string())?;
+        if tok.n_vocab() != 262144 {
+            return Err("invalid Nano vocabulary".into());
+        }
+        let depth = if p.spec_mtp == Some(false) {
+            0
+        } else {
+            p.draft_n_max.unwrap_or(7).min(7)
+        };
+        return Ok(json!({
+            "schema": SCHEMA,
+            "engine": "nemochonk",
+            "engine_version": env!("CARGO_PKG_VERSION"),
+            "model": {
+                "path": model,
+                "architecture": "nemochonk",
+                "resident_backbone_bytes": bytes,
+                "n_ctx_train": 1048576
+            },
+            "launch": {"context":ctx, "kv_type":"f16"},
+            "arguments": [
+                "--engine", "nemochonk", "--ctx-size", ctx.to_string(),
+                "--spec-draft-n-max", depth.to_string(), "--session-ram-bytes", "268435456"
+            ],
+            "warnings": [],
+            "limits": {
+                "context_window":ctx,
+                "max_output":ctx.min(4096),
+                "allocation_budget": {
+                    "kv_bytes_per_position":nemoexp::KV_BYTES,
+                    "scratch_bytes":nemoexp::RESERVE,
+                    "mtp_state_bytes":0,
+                    "margin_bytes":p.margin.unwrap_or(512<<20)
+                }
+            }
+        }));
+    }
     if model.is_dir() {
         if p.draft_model.is_some()
             || p.spec_mtp == Some(true)

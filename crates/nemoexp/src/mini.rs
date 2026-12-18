@@ -1,0 +1,492 @@
+//! Independently encode the same small matrices as a four-shard Mistral
+//! checkpoint and a GGUF. Keep the real stage metadata for descriptor checks,
+//! substituting small tensor dimensions only in the internal test plan.
+use super::*;
+use crate::descriptor::{self, Descriptor, Ffn, Mixer};
+use serde_json::json;
+use std::{collections::BTreeMap, fs};
+
+const S: Shape = Shape {
+    d: 32,
+    vocab: 16,
+    heads: 2,
+    dk: 8,
+    dv: 4,
+    q: 2,
+    att: 8,
+    idx: 8,
+    ih: 2,
+    top: 2,
+    latent: 32,
+    hidden: 32,
+    dense: 32,
+    experts: 16,
+};
+type Entry = (Vec<usize>, &'static str, Vec<u8>);
+type Map = BTreeMap<String, Entry>;
+fn floats(x: &[f32]) -> Vec<u8> {
+    x.iter().flat_map(|a| a.to_le_bytes()).collect()
+}
+fn fixtures() -> (Map, Map) {
+    let mut st = Map::new();
+    let mut gg = Map::new();
+    let desc = Descriptor::from_params(include_bytes!("../tests/nano.json")).unwrap();
+    let mut stage = 0;
+    let mut seed = 12345u32;
+    for (b, block) in desc.trunk.iter().chain([&desc.mtp]).enumerate() {
+        let p = if b == 40 {
+            "mtp_layers.0.".to_owned()
+        } else {
+            format!("layers.{stage}.")
+        };
+        let ff = if block.ffn == Ffn::Dense {
+            format!("layers.{}.", stage + 1)
+        } else {
+            p.clone()
+        };
+        stage += 1 + usize::from(block.ffn != Ffn::None);
+        let mut conv = vec![];
+        let mut tensor = |src: &str, key: &str, r: usize, c: usize| {
+            let name = if let Some(root) = src.strip_prefix('/') {
+                root.to_owned()
+            } else if src.starts_with("mtp_") {
+                src.to_owned()
+            } else if src.starts_with("ffn") {
+                format!("{ff}{src}")
+            } else {
+                format!("{p}{src}")
+            };
+            let target = if let Some(root) = key.strip_prefix('/') {
+                root.to_owned()
+            } else {
+                format!("blk.{b}.{key}")
+            };
+            let shape = if r == 0 { vec![c] } else { vec![r, c] };
+            let mut v: Row = (0..r.max(1) * c)
+                .map(|i| {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let z = ((seed >> 28) as f32 - 7.) / 512.;
+                    if src.contains("tok_embeddings") {
+                        0.4 + z * 12.
+                    } else if (src == "/output.weight" && i < 32)
+                        || (src == "mtp_linear.weight" && i / 64 == i % 64)
+                        || r == 0 && src.ends_with("norm.weight")
+                        || src.starts_with("mtp_norm")
+                    {
+                        1.
+                    } else if src.ends_with("logit") || src.ends_with("A_log") {
+                        0.
+                    } else if src.contains("conv1d") {
+                        0.3 + z
+                    } else {
+                        z
+                    }
+                })
+                .collect();
+            if key == "ffn_up.weight" || key == "ffn_up_shexp.weight" {
+                let codes: Vec<u8> = v
+                    .iter()
+                    .map(|&a| if a < 0. { 0xb8 } else { 0x38 })
+                    .collect();
+                v = codes
+                    .iter()
+                    .map(|&b| crate::fp8_e4m3::dequant(b, 121))
+                    .collect();
+                st.insert(
+                    name.replace(".weight", ".qscale_weight"),
+                    (vec![r, c / 32], "U8", vec![121; r]),
+                );
+                st.insert(name, (shape.clone(), "F8_E4M3", codes));
+            } else {
+                st.insert(name, (shape.clone(), "F32", floats(&v)));
+            }
+            let mut shape = shape;
+            if src.ends_with("retention_logit") {
+                shape = vec![3, 3];
+                v = vec![0.95, 0., 0., 0., 0.95, 0., 0., 0., 0.95]
+            }
+            if src.ends_with("read_logit") {
+                v.fill(0.5)
+            }
+            if src.ends_with("write_logit") {
+                v.fill(1.)
+            }
+            if src.ends_with("A_log") {
+                v.fill(-1.)
+            }
+            if block.mixer == Mixer::Gdp
+                && matches!(
+                    src,
+                    "attention.wk.weight"
+                        | "attention.wv.weight"
+                        | "attention.w_beta.weight"
+                        | "attention.k_conv1d.weight"
+                        | "attention.v_conv1d.weight"
+                )
+            {
+                let parts: Vec<_> = v.chunks(v.len() / 6).collect();
+                v = [0, 3, 1, 4, 2, 5]
+                    .into_iter()
+                    .flat_map(|i| parts[i].iter().copied())
+                    .collect();
+            }
+            if src.contains("conv1d") {
+                conv.extend(v);
+                return;
+            }
+            gg.insert(target, (shape, "F32", floats(&v)));
+        };
+        if b == 0 {
+            tensor("/tok_embeddings.weight", "/token_embd.weight", 16, 32);
+            tensor("/output.weight", "/output.weight", 16, 32);
+            tensor("/norm.weight", "/output_norm.weight", 0, 32);
+            tensor(
+                "/wide_residual_readout.read_logit",
+                "/hc_head_read.weight",
+                0,
+                3,
+            );
+        }
+        if b == 40 {
+            tensor("mtp_linear.weight", "nextn.eh_proj.weight", 32, 64);
+            for (a, k) in [
+                ("mtp_norm_e", "enorm"),
+                ("mtp_norm_h", "hnorm"),
+                ("mtp_norm", "shared_head_norm"),
+            ] {
+                tensor(&format!("{a}.weight"), &format!("nextn.{k}.weight"), 0, 32)
+            }
+        } else {
+            for (a, k) in [("attention", "attn"), ("ffn", "ffn")] {
+                if k == "ffn" && block.ffn == Ffn::None {
+                    continue;
+                }
+                for (f, g) in [
+                    ("reader.read_logit", "read"),
+                    ("writer.write_logit", "write"),
+                    ("writer.discount.retention_logit", "mix"),
+                ] {
+                    tensor(
+                        &format!("{a}_connection.{f}"),
+                        &format!("hc_{k}_{g}.weight"),
+                        0,
+                        3,
+                    );
+                }
+            }
+        }
+        tensor("attention_norm.weight", "attn_norm.weight", 0, 32);
+        tensor("attention.wq.weight", "attn_q.weight", 16, 32);
+        if block.mixer == Mixer::Gdp {
+            for (a, k, r, c) in [
+                ("wk.weight", "attn_k.weight", 48, 32),
+                ("wv.weight", "attn_v.weight", 24, 32),
+                ("wo.weight", "attn_output.weight", 32, 8),
+                ("wo_gate.weight", "attn_gate.weight", 8, 32),
+                ("w_beta.weight", "ssm_beta.weight", 6, 32),
+                ("w_decay.weight", "ssm_alpha.weight", 2, 32),
+                ("decay.dt_bias", "ssm_dt.bias", 0, 2),
+                ("decay.A_log", "ssm_a.weight", 0, 2),
+                ("o_norm.weight", "ssm_norm.weight", 0, 8),
+                ("q_conv1d.weight", "", 16, 4),
+                ("k_conv1d.weight", "", 48, 4),
+                ("v_conv1d.weight", "", 24, 4),
+            ] {
+                tensor(&format!("attention.{a}"), k, r, c)
+            }
+        } else {
+            tensor("attention.wk.weight", "attn_k.weight", 8, 32);
+            tensor("attention.wv.weight", "attn_v.weight", 8, 32);
+            tensor("attention.wo.weight", "attn_output.weight", 32, 16);
+            for (a, k, r, c) in [
+                ("wk", "attn_k", 8, 32),
+                ("wq_b", "attn_q_b", 16, 32),
+                ("weights_proj", "proj", 2, 32),
+                ("k_norm", "k_norm", 0, 8),
+                ("q_input_norm", "q_norm", 0, 32),
+            ] {
+                tensor(
+                    &format!("attention.indexer.{a}.weight"),
+                    &format!("indexer.{k}.weight"),
+                    r,
+                    c,
+                );
+                if r == 0 {
+                    tensor(
+                        &format!("attention.indexer.{a}.bias"),
+                        &format!("indexer.{k}.bias"),
+                        r,
+                        c,
+                    )
+                }
+            }
+        }
+        if block.ffn != Ffn::None {
+            tensor("ffn_norm.weight", "ffn_norm.weight", 0, 32)
+        }
+        if block.ffn == Ffn::Dense {
+            tensor("ffn.ffn.w1.weight", "ffn_up.weight", 32, 32);
+            tensor("ffn.ffn.w2.weight", "ffn_down.weight", 32, 32);
+        }
+        if block.ffn == Ffn::Moe {
+            if b != 40 {
+                tensor("shortcut_moe_reader.read_logit", "hc_moe_read.weight", 0, 3)
+            }
+            for (a, k, r, c) in [
+                ("gate.weight", "ffn_gate_inp.weight", 16, 32),
+                ("router_biases", "exp_probs_b.bias", 0, 16),
+                (
+                    "routed_expert_down_proj.weight",
+                    "ffn_latent_down.weight",
+                    32,
+                    32,
+                ),
+                (
+                    "routed_expert_up_proj.weight",
+                    "ffn_latent_up.weight",
+                    32,
+                    32,
+                ),
+                ("routed_expert_norm.weight", "ffn_routed_norm.weight", 0, 32),
+                (
+                    "shortcut_moe_pre_norm.weight",
+                    "ffn_pre_exp_norm.weight",
+                    0,
+                    32,
+                ),
+                ("shared_experts.w1.weight", "ffn_up_shexp.weight", 32, 32),
+                ("shared_experts.w2.weight", "ffn_down_shexp.weight", 32, 32),
+            ] {
+                tensor(a, k, r, c)
+            }
+            for (a, k) in [("w1", "up"), ("w2", "down")] {
+                let mut merged = vec![];
+                for id in 0..16 {
+                    let mut data = vec![];
+                    for i in 0..32 {
+                        let codes: [u8; 32] =
+                            std::array::from_fn(|j| ((i * 7 + j * 3 + id + j / 5) % 16) as u8);
+                        merged.push(122);
+                        for j in 0..16 {
+                            merged.push(codes[j] | (codes[j + 16] << 4))
+                        }
+                        data.extend(codes.chunks(2).map(|x| x[0] | (x[1] << 4)));
+                    }
+                    let key = format!("{p}experts.{id}.{a}.weight");
+                    st.insert(format!("{key}_scale"), (vec![32, 1], "U8", vec![122; 32]));
+                    st.insert(key, (vec![32, 16], "U8", data));
+                }
+                gg.insert(
+                    format!("blk.{b}.ffn_{k}_exps.weight"),
+                    (vec![16, 32, 32], "MX", merged),
+                );
+            }
+        }
+        if !conv.is_empty() {
+            gg.insert(
+                format!("blk.{b}.ssm_conv1d.weight"),
+                (vec![88, 4], "F32", floats(&conv)),
+            );
+        }
+    }
+    (st, gg)
+}
+fn write_st(dir: &Path, map: Map) {
+    fs::write(
+        dir.join("params.json"),
+        include_bytes!("../tests/nano.json"),
+    )
+    .unwrap();
+    let mut index = json!({});
+    for i in 0..4 {
+        let name = format!("consolidated-{:05}-of-00004.safetensors", i + 1);
+        let mut h = json!({});
+        let mut data = vec![];
+        for (k, (shape, dtype, v)) in map.iter().skip(i).step_by(4) {
+            h[k] =
+                json!({"shape":shape,"dtype":dtype,"data_offsets":[data.len(),data.len()+v.len()]});
+            index[k] = json!(name);
+            data.extend_from_slice(v);
+        }
+        let mut header = h.to_string();
+        while !header.len().is_multiple_of(8) {
+            header.push(' ')
+        }
+        let mut buf = (header.len() as u64).to_le_bytes().to_vec();
+        buf.extend(header.as_bytes());
+        buf.extend(data);
+        fs::write(dir.join(name), buf).unwrap();
+    }
+    fs::write(
+        dir.join("consolidated.safetensors.index.json"),
+        json!({"weight_map":index}).to_string(),
+    )
+    .unwrap();
+}
+fn write_gg(path: &Path, map: Map) {
+    use gguf::Value::*;
+    let metadata = descriptor::tests::header().metadata;
+    let mut buf = b"GGUF".to_vec();
+    macro_rules! put {
+        ($x:expr) => {
+            buf.extend(($x).to_le_bytes())
+        };
+    }
+    macro_rules! string {
+        ($s:expr) => {{
+            put!($s.len() as u64);
+            buf.extend($s.as_bytes())
+        }};
+    }
+    put!(3u32);
+    put!(map.len() as u64);
+    put!(metadata.len() as u64);
+    for (key, v) in metadata {
+        string!(key);
+        match v {
+            U64(x) => {
+                put!(10u32);
+                put!(x)
+            }
+            U32(x) => {
+                put!(4u32);
+                put!(x)
+            }
+            Str(x) => {
+                put!(8u32);
+                string!(x)
+            }
+            F32(x) => {
+                put!(6u32);
+                put!(x)
+            }
+            Bool(x) => {
+                put!(7u32);
+                buf.push(x as u8)
+            }
+            Array(a) => {
+                put!(9u32);
+                put!(4u32);
+                put!(a.len() as u64);
+                for v in a {
+                    put!(v.as_u64().unwrap() as u32)
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+    let mut data = vec![];
+    for (name, (shape, kind, bytes)) in map {
+        string!(name);
+        put!(shape.len() as u32);
+        for n in shape.iter().rev() {
+            put!(*n as u64)
+        }
+        put!(if kind == "MX" { 39u32 } else { 0u32 });
+        put!(data.len() as u64);
+        data.extend(bytes);
+        data.resize(data.len().next_multiple_of(32), 0);
+    }
+    buf.resize(buf.len().next_multiple_of(32), 0);
+    buf.extend(data);
+    fs::write(path, buf).unwrap();
+}
+fn model(path: &Path, slots: usize) -> Engine {
+    let (f, d) = weights::Files::open(path).unwrap();
+    Engine::new(f.plan(&d, S, true).unwrap(), S, 32, slots).unwrap()
+}
+fn bits(row: &Row) -> Vec<u32> {
+    row.iter().map(|x| x.to_bits()).collect()
+}
+#[test]
+fn formats_streaming_and_rollback() {
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .unwrap()
+        .install(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let gg = dir.path().join("mini.gguf");
+            let (a, b) = fixtures();
+            write_st(dir.path(), a);
+            write_gg(&gg, b);
+            let mut plain = model(&gg, 464);
+            let mut streamed = model(&gg, 116);
+            let mut st = model(dir.path(), 116);
+            let all: Vec<u8> = plain
+                .graph
+                .plan
+                .blocks
+                .iter()
+                .enumerate()
+                .flat_map(|(b, (_, w))| {
+                    (0..w.experts.len())
+                        .flat_map(move |id| ((b * S.experts + id) as u32).to_le_bytes())
+                })
+                .collect();
+            plain.warm(&all).unwrap();
+            for (key, bytes) in plain.graph.warm.take().unwrap() {
+                plain.graph.cache.admit_hint(key, &bytes)
+            }
+            assert_eq!(plain.hint().len(), 464 * 4);
+            streamed.warm(&all).unwrap();
+            let prompt = [1, 3, 4, 6];
+            let mut logits = vec![];
+            for t in prompt {
+                logits = plain.prefill(&[t]).unwrap()
+            }
+            assert_eq!(bits(&logits), bits(&streamed.prefill(&prompt).unwrap()));
+            assert_eq!(bits(&logits), bits(&st.prefill(&prompt).unwrap()));
+            assert!(plain.bank == st.bank);
+            let snap = st.snapshot();
+            let (extra, rows) = st.burst(0, &[], 7).unwrap();
+            assert_eq!(extra, [0, 0, 0]);
+            for row in &rows {
+                assert_eq!(bits(row), bits(&plain.prefill(&[0]).unwrap()))
+            }
+            assert!(plain.bank == st.bank);
+            st.rewind(2).unwrap();
+            streamed.prefill(&[0, 0]).unwrap();
+            assert!(streamed.bank == st.bank);
+            st.restore(&snap).unwrap();
+            let (extra, rows) = st.burst(0, &[0, 1, 0, 0], 7).unwrap();
+            assert_eq!(extra, [0]);
+            assert_eq!(rows.len(), 2);
+            assert!(streamed.bank == st.bank);
+            let (extra, rows) = st.burst(0, &[0; 7], 7).unwrap();
+            assert_eq!(extra, [0; 7]);
+            for row in &rows {
+                assert_eq!(bits(row), bits(&streamed.prefill(&[0]).unwrap()))
+            }
+            assert!(streamed.bank == st.bank);
+            assert!(st.burst(0, &[16], 7).is_err());
+            assert_eq!(st.hint().len(), 116 * 4);
+
+            // A repeated prompt supplies a real suffix-automaton proposal.
+            // The anchor and one predicted token match, then the copy diverges.
+            let history = [1, 2, 3, 4, 0, 0, 9, 9, 9, 1, 2, 3, 4];
+            st.reset();
+            plain.reset();
+            let mut sam = ::model::dflash::SuffixAutomaton::new();
+            sam.extend_slice(&history);
+            let mut copy = vec![];
+            assert!(sam.try_draft(0, 5, 4, 7, &mut copy));
+            assert_eq!(copy[..2], [0, 9]);
+            assert_eq!(
+                bits(&st.prefill(&history).unwrap()),
+                bits(&plain.prefill(&history).unwrap())
+            );
+            let (accepted, rows) = st.burst(0, &copy, 7).unwrap();
+            assert_eq!(accepted, [0]);
+            for row in rows {
+                assert_eq!(bits(&row), bits(&plain.prefill(&[0]).unwrap()))
+            }
+            assert!(st.bank == plain.bank);
+            assert_eq!(st.tokens(), plain.tokens());
+            assert!(st.restore(&snap).is_err());
+            assert_eq!(
+                bits(&st.prefill(&[5]).unwrap()),
+                bits(&plain.prefill(&[5]).unwrap())
+            );
+        });
+}

@@ -1,4 +1,48 @@
+mod cache;
 pub mod descriptor;
+mod engine;
 pub mod fp8_e4m3;
 pub mod gdp_ref;
+mod graph;
 pub mod mxfp4;
+mod weights;
+pub use engine::{Engine, Snapshot};
+pub use weights::{inspect, is_directory, KV_BYTES, RESERVE};
+
+type Result<T> = std::result::Result<T, String>;
+type Row = Vec<f32>;
+type Batch = Vec<Row>;
+
+#[derive(Clone, Copy)]
+struct Shape {
+    d: usize,
+    vocab: usize,
+    heads: usize,
+    dk: usize,
+    dv: usize,
+    q: usize,
+    att: usize,
+    idx: usize,
+    ih: usize,
+    top: usize,
+    latent: usize,
+    hidden: usize,
+    dense: usize,
+    experts: usize,
+}
+const NANO: Shape = Shape {
+    d: 3072,
+    vocab: 262144,
+    heads: 24,
+    dk: 128,
+    dv: 64,
+    q: 16,
+    att: 256,
+    idx: 128,
+    ih: 4,
+    top: 2048,
+    latent: 768,
+    hidden: 4096,
+    dense: 12288,
+    experts: 512,
+};
