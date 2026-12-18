@@ -2,7 +2,7 @@
 //! checkpoint and a GGUF. Keep the real stage metadata for descriptor checks,
 //! substituting small tensor dimensions only in the internal test plan.
 use super::*;
-use crate::descriptor::{self, Descriptor, Ffn, Mixer};
+use crate::descriptor::{Descriptor, Ffn, Mixer};
 use serde_json::json;
 use std::{collections::BTreeMap, fs};
 
@@ -339,9 +339,10 @@ fn write_st(dir: &Path, map: Map) {
     )
     .unwrap();
 }
+#[cfg(test)]
 fn write_gg(path: &Path, map: Map) {
     use gguf::Value::*;
-    let metadata = descriptor::tests::header().metadata;
+    let metadata = crate::descriptor::tests::header().metadata;
     let mut buf = b"GGUF".to_vec();
     macro_rules! put {
         ($x:expr) => {
@@ -411,19 +412,30 @@ fn write_gg(path: &Path, map: Map) {
     buf.extend(data);
     fs::write(path, buf).unwrap();
 }
+#[cfg(feature = "testkit")]
+pub fn mini_engine() -> Engine {
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    model(dir.path(), 80, false)
+}
+
 fn model(path: &Path, slots: usize, compact: bool) -> Engine {
+    model_with_depth(path, slots, compact, INITIAL_DEPTH)
+}
+fn model_with_depth(path: &Path, slots: usize, compact: bool, max_depth: usize) -> Engine {
     let (f, d) = weights::Files::open(path).unwrap();
     Engine::new(
-        f.plan(&d, S, true, compact).unwrap(),
+        (f.plan(&d, S, true, compact).unwrap(), slots),
         S,
         32,
-        slots,
+        max_depth,
         pool().unwrap(),
         false,
         || Some(u64::MAX),
     )
     .unwrap()
 }
+#[cfg(test)]
 fn bits(row: &Row) -> Vec<u32> {
     row.iter().map(|x| x.to_bits()).collect()
 }
@@ -498,7 +510,16 @@ fn formats_streaming_and_rollback() {
             }
             assert!(streamed.bank == st.bank);
             assert!(st.burst(0, &[16], 7).is_err());
-            assert_eq!(st.hint().len(), 116 * 4);
+            // The fixture routes the same ten MTP experts. Six reserved
+            // slots stay unused even when the trunk is full.
+            let hint = st.hint();
+            let mtp = hint
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|&&id| u32::from_le_bytes(id) as usize >= 40 * S.experts)
+                .count();
+            assert_eq!((hint.len() / 4 - mtp, mtp), (100, 10));
 
             // A repeated prompt supplies a real suffix-automaton proposal.
             // The anchor and one predicted token match, then the copy diverges.
@@ -635,10 +656,10 @@ fn kv_reservations_and_growth() {
     write_st(dir.path(), fixtures().0);
     let (f, d) = weights::Files::open(dir.path()).unwrap();
     let mut session = Engine::new(
-        f.plan(&d, S, true, false).unwrap(),
+        (f.plan(&d, S, true, false).unwrap(), 116),
         S,
         CHUNK + 1,
-        116,
+        INITIAL_DEPTH,
         pool().unwrap(),
         true,
         || Some(u64::MAX),
@@ -717,6 +738,7 @@ fn draft_never_mutates_cache() {
     let shared = e.shared();
     let mut arena = shared.lock().unwrap();
     let cache = &mut arena.cache;
+    // Exercise the S6 policy explicitly, including partial and full warm hints.
     let x = vec![e.last.clone()];
     for n in [0, 8, 16] {
         let jobs: Vec<_> = shared.plan.blocks[40]
@@ -727,10 +749,8 @@ fn draft_never_mutates_cache() {
             .enumerate()
             .map(|(id, expert)| (40 * S.experts + id, 1, expert.clone()))
             .collect();
-        if n > 0 {
-            *cache = Cache::new(S, 80).unwrap();
-            cache.preload(&jobs).unwrap();
-        }
+        *cache = Cache::new(S, 80).unwrap();
+        cache.preload(&jobs).unwrap();
         let before = cache.profile();
         let h = shared
             .pool
@@ -739,6 +759,15 @@ fn draft_never_mutates_cache() {
         assert!(h[0].iter().all(|x| x.is_finite()));
         assert_eq!(cache.profile(), before);
         e.truncate(3);
+        if n == S.experts {
+            // Even one slot must reproduce the fully resident draft.
+            *cache = Cache::init(S, 80, None, crate::cache::MtpSlots::Fixed(1)).unwrap();
+            let streamed = shared
+                .pool
+                .install(|| e.graph.mtp(cache, &[0], &x, true))
+                .unwrap();
+            assert_eq!(bits(&streamed[0]), bits(&h[0]));
+        }
     }
 }
 
@@ -899,7 +928,7 @@ fn production_sidecar_geometry_and_slot_reuse() {
     let bytes = vec![73; stride as usize];
     pack.store(k, &bytes).unwrap();
     pack.store(k + 1, &bytes).unwrap();
-    let mut cache = Cache::new(NANO, 1).unwrap();
+    let mut cache = Cache::init(NANO, 2, None, crate::cache::MtpSlots::Fixed(1)).unwrap();
     cache.sidecar = Some(Arc::new(pack));
     for id in [0, 1, 0] {
         let mut stats = crate::stats::Stats::default();
@@ -911,4 +940,155 @@ fn production_sidecar_geometry_and_slot_reuse() {
         assert!(stats.expert_pack.is_zero());
         assert!(cache.resident(b, id));
     }
+}
+
+#[cfg(test)]
+fn partitioned_model(path: &Path, slots: usize, policy: crate::cache::MtpSlots) -> Engine {
+    let e = model(path, slots, true);
+    e.shared().lock().unwrap().cache = Cache::init(S, slots, None, policy).unwrap();
+    e
+}
+
+#[test]
+fn mtp_subcache_never_evicts_trunk_experts() {
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    let mut e = partitioned_model(dir.path(), 80, crate::cache::MtpSlots::Fixed(3));
+    e.prefill(&[1, 2, 3]).unwrap();
+    let shared = e.shared();
+    let mut arena = shared.lock().unwrap();
+    let cache = &mut arena.cache;
+    let before = cache.profile();
+    assert_eq!(before.len(), 8 + 77 * 8);
+    let x = vec![e.last.clone()];
+    let routes = e.graph.stats.routes;
+    for t in 0..32 {
+        shared
+            .pool
+            .install(|| e.graph.mtp(cache, &[t % 16], &x, true))
+            .unwrap();
+        e.truncate(3);
+    }
+    assert_eq!(e.graph.stats.routes - routes, 320);
+    // Cross the LFU decay boundary on hits without any trunk requests.
+    let resident = (0..S.experts).find(|&id| cache.resident(40, id)).unwrap();
+    for _ in 0..8192 {
+        assert!(cache
+            .submit(
+                40,
+                &shared.plan.blocks[40].1.experts,
+                &[resident],
+                &mut e.graph.stats
+            )
+            .unwrap()
+            .is_none());
+    }
+    let after = cache.profile();
+    assert_eq!(after.len(), 8 + 80 * 8);
+    let trunk: Vec<_> = after[8..]
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .filter(|r| (u32::from_le_bytes(r[..4].try_into().unwrap()) as usize) < 40 * S.experts)
+        .flatten()
+        .copied()
+        .collect();
+    assert_eq!(trunk, before[8..]);
+}
+
+#[test]
+fn mtp_subcache_hotset_roundtrip_and_strict_parity() {
+    use crate::cache::MtpSlots::{Auto, Fixed};
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    let prompt = [1, 3, 4, 6, 2, 5, 1, 3];
+    let mut plain = partitioned_model(dir.path(), 80, Fixed(0));
+    let first = plain.prefill(&prompt).unwrap();
+    let legacy = plain.profile();
+    let expected: Vec<_> = (0..4)
+        .map(|_| bits(&plain.prefill(&[0]).unwrap()))
+        .collect();
+    let mut source = partitioned_model(dir.path(), 80, Auto);
+    assert_eq!(source.preload(&legacy).unwrap(), 64);
+    source.prefill(&prompt).unwrap();
+    source.burst(0, &[], 3).unwrap();
+    let file = dir.path().join("hotset.bin");
+    fs::write(&file, source.profile()).unwrap();
+    let profile = fs::read(file).unwrap();
+    let mut restored = partitioned_model(dir.path(), 80, Auto);
+    assert_eq!(restored.preload(&profile).unwrap(), (profile.len() - 8) / 8);
+    let records = |bytes: Vec<u8>| {
+        let mut rows = bytes[8..].as_chunks::<8>().0.to_vec();
+        rows.sort();
+        rows
+    };
+    assert_eq!(records(profile.clone()), records(restored.profile()));
+    assert!(
+        (0..S.experts)
+            .filter(|&id| restored.shared().lock().unwrap().cache.resident(40, id))
+            .count()
+            >= 10
+    );
+    for policy in [Fixed(0), Auto, Fixed(1), Fixed(512)] {
+        let mut spec = partitioned_model(dir.path(), 80, policy);
+        spec.preload(&profile).unwrap();
+        assert_eq!(bits(&spec.prefill(&prompt).unwrap()), bits(&first));
+        let (accepted, rows) = spec.burst(0, &[], 3).unwrap();
+        assert_eq!(accepted, [0; 3]);
+        assert_eq!(rows.iter().map(bits).collect::<Vec<_>>(), expected);
+        assert!(spec.bank == plain.bank);
+    }
+}
+
+#[test]
+fn mtp_slots_zero_preserves_resident_only_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    let mut e = partitioned_model(dir.path(), 80, crate::cache::MtpSlots::Fixed(0));
+    e.prefill(&[1, 2, 3]).unwrap();
+    let shared = e.shared();
+    let mut arena = shared.lock().unwrap();
+    let cache = &mut arena.cache;
+    let before = cache.profile();
+    let stats = &e.graph.stats;
+    let counters = (stats.routes, stats.misses, stats.activations);
+    let x = vec![e.last.clone()];
+    let h = shared
+        .pool
+        .install(|| e.graph.mtp(cache, &[0], &x, true))
+        .unwrap();
+    assert!(h[0].iter().all(|v| v.is_finite()));
+    let stats = &e.graph.stats;
+    assert_eq!(counters, (stats.routes, stats.misses, stats.activations));
+    assert_eq!(before, cache.profile());
+}
+
+#[test]
+fn zero_depth_keeps_all_slots_for_trunk_on_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    let mut e = model_with_depth(dir.path(), 80, false, 0);
+    assert_eq!(e.shared().lock().unwrap().cache.limits(), [80, 0]);
+    let mtp = (40 * S.experts) as u32;
+    let mut profile = b"NEMOLF01".to_vec();
+    for key in std::iter::once(mtp).chain(
+        (0..40)
+            .flat_map(|b| {
+                (0..e.graph.shared.plan.blocks[b].1.experts.len())
+                    .map(move |id| (b * S.experts + id) as u32)
+            })
+            .take(80),
+    ) {
+        profile.extend(key.to_le_bytes());
+        profile.extend(1u32.to_le_bytes());
+    }
+    assert_eq!(e.preload(&profile).unwrap(), 80);
+    assert!(e
+        .hint()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .all(|id| u32::from_le_bytes(*id) < mtp));
+    e.warm(&mtp.to_le_bytes()).unwrap();
+    assert!(e.graph.warm.take().unwrap().into_iter().next().is_none());
 }
