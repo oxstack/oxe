@@ -16,6 +16,25 @@ Classes: `option` (an owner would set it: paths, ports, key file), `tuning` (per
 
 ## Server (`oxe-server`)
 
+On Linux, `oxe-server --engine oxe --model MODEL.gguf --ctx-size 131072 --kv-grow`
+opts into small demand pages for the primary GGUF KV cache. It overrides
+`OXE_KV_V_THP` for that arena. The server still reserves the full virtual address
+range and retains the same attention strides, state format and context limit.
+Physical pages become resident on first write. A reset can retain those pages.
+
+Long-context launch admission charges the first 4,096 positions plus page
+rounding, recurrent state and the usual non-KV costs. The server checks host
+and cgroup headroom for the prompt and again as generation or restore needs
+another 4,096-position chunk. Speculative verification includes uncommitted
+lanes. A later check can fail during generation. These checks cannot reserve
+RAM against concurrent use by other processes. Batch peers still require
+aggregate admission for their full requests. Draft caches are unchanged.
+
+The flag is off by default pending hardware throughput measurements. Qwen4,
+Metal and resident SPIR-V arenas are unsupported. The Linux AArch64
+`kv_growth_rss` ignored model test measures resident pages in the target KV
+mapping alone using synthetic MiniCPM5 restore writes.
+
 On macOS, `oxe serve` and `oxe-server` default `OMP_NUM_THREADS` to the performance-core
 count capped at eight. Darwin controls thread placement. Both launch paths set
 `KMP_BLOCKTIME=0` only when neither `KMP_BLOCKTIME` nor `OMP_WAIT_POLICY` is set.
@@ -113,7 +132,7 @@ Switches that select an arithmetic path are part of the state cache identity (`s
 | `OXE_PLANE_HEAD` | kernels-sys/src/lib.rs | auto, `off`, `0` or `false` disables | Exact Q6_K top-two CPU head for Qwen4-35B and MiniCPM5-15B on Linux AArch64. Multi-lane verification prefers the wide GEMV when available. Model load prepares the head (asynchronously for Qwen4, with packed GEMV until ready) using a reclaimable unnamed file under HOME (398 or 210 MiB respectively, removed on model close). Falls back to exhaustive GEMV for full logits, unsupported FP modes or unavailable storage. `OXE_ASM_KERNELS=off` builds the C++ path. | tuning |
 | `OXE_KV_TYPE` | model/src/engine/kv8.rs | `f16` (default except Nanbeige), `k8`, `v8`, `kv8` / `q8_0` (Nanbeige default), `k8v4` / `q4_0` (lossy Q8 keys + Q4 values). Explicit `--oxe-kv-quant` overrides it | KV cache element type; a bad value is an error | experiment |
 | `OXE_KV_VPAD` | model/src/engine.rs | integer, at most 4096; unset or unparsable: 32 | padding of V^T rows off the n_ctx stride | experiment |
-| `OXE_KV_V_THP` | model/src/engine.rs, server/src/main.rs | `0` disables THP. Defaults to on except when the Linux server skips an automatic MiniCPM5 companion under memory pressure | transparent huge page advice on the V cache; no layout or result change | tuning |
+| `OXE_KV_V_THP` | model/src/engine.rs, server/src/main.rs | `0` disables THP. Defaults to on except with `--kv-grow` or when the Linux server skips an automatic MiniCPM5 companion under memory pressure | transparent huge page advice on the V cache; no layout or result change | tuning |
 | `OXE_KV8_FUSED` | model/src/engine/kv8.rs | `0` = off; anything else or unset: on | int8 KV: fused reads, or the first-version dequantise-to-scratch path | experiment |
 | `OXE_KV8_PV` | model/src/engine/kv8.rs | `fast` (default), `ref`, `i16`, `i8`; unknown: `fast` with a warning | kernel of the fused V . p for int8 V; `i16` and `i8` are lossy | experiment |
 | `OXE_KV8_PV_MODE` | model/src/engine/fattn.rs | `fast`, `i16` (default in `:fast`/`:turbo`), `i8`; unset/unknown: `i16` in `:fast`/`:turbo`, always `fast` in `:strict` | overrides sink/tail-pinned `i8mm` USMMLA Q8_0 PV mode for `:fast`/`:turbo` decode/verify (`:strict` always stays lossless `fast`) | experiment |
