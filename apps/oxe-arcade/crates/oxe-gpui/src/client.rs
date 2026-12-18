@@ -211,8 +211,12 @@ pub fn submit(
         http.post(format!("{}/v1/{path}", endpoint(base)?))
     };
     let mut response = request
+        .config()
+        .http_status_as_error(false)
+        .build()
         .header("Content-Type", "application/json")
         .send(payload.to_string())?;
+    oxe_control::check_response(&mut response)?;
     let body = response.body_mut();
     match path {
         "chat/completions" => stream(body.as_reader(), start, tx),
@@ -396,6 +400,12 @@ mod http_tests {
     fn server(
         replies: Vec<(&'static str, String)>,
     ) -> (String, std::thread::JoinHandle<Vec<Json>>) {
+        server_with_status(replies, "200 OK")
+    }
+    fn server_with_status(
+        replies: Vec<(&'static str, String)>,
+        status: &'static str,
+    ) -> (String, std::thread::JoinHandle<Vec<Json>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let worker = std::thread::spawn(move || {
@@ -431,7 +441,7 @@ mod http_tests {
                 }
                 write!(
                     stream,
-                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{reply}",
+                    "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{reply}",
                     reply.len()
                 )
                 .unwrap();
@@ -439,6 +449,27 @@ mod http_tests {
             requests
         });
         (base, worker)
+    }
+    #[test]
+    fn submission_preserves_image_errors() {
+        for (status, message) in [
+            ("400 Bad Request", "insufficient image memory"),
+            ("503 Service Unavailable", "image worker busy"),
+        ] {
+            let (base, worker) = server_with_status(
+                vec![(
+                    "POST /v1/images/generations",
+                    json!({"error":{"message":message}}).to_string(),
+                )],
+                status,
+            );
+            let (tx, _rx) = async_channel::bounded(1);
+            let err = submit(&base, None, "images/generations", json!({}), &tx)
+                .unwrap_err()
+                .to_string();
+            worker.join().unwrap();
+            assert!(err.contains(message), "{err}");
+        }
     }
     #[test]
     fn managed_master_auth_and_local_reload() {

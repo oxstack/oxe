@@ -188,3 +188,39 @@ fn gguf_rejects_excessive_counts_before_parsing_tables() {
             .contains("count exceeds"));
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn snapshot_shards_and_scalar_metadata() {
+    use std::os::unix::fs::symlink;
+    let dir = Temp::new();
+    let snapshot = dir.0.join("snapshots/revision/transformer");
+    fs::create_dir_all(&snapshot).unwrap();
+    let blobs = dir.0.join("blobs");
+    fs::create_dir(&blobs).unwrap();
+    let index = snapshot.join("model.safetensors.index.json");
+    let mut map = json!({});
+    for (name, dtype, size) in [("scaled_fp8", "F32", 4), ("ema.num_updates", "I64", 8)] {
+        let shard = format!("{name}.safetensors");
+        safe(
+            &blobs.join(name),
+            &json!({name:{"dtype":dtype,"shape":[],"data_offsets":[0,size]}}).to_string(),
+            size,
+        );
+        symlink(format!("../../../blobs/{name}"), snapshot.join(&shard)).unwrap();
+        map[name] = json!(shard);
+    }
+    fs::write(&index, json!({"weight_map":map}).to_string()).unwrap();
+    let inv = Inventory::open(&index).unwrap();
+    assert!(inv.tensors["scaled_fp8"].shape.is_empty());
+    assert_eq!(inv.tensors["scaled_fp8"].bytes, 4);
+    assert_eq!(inv.weight_bytes().unwrap(), 12);
+    let shard = snapshot.join("scaled_fp8.safetensors");
+    let outside = dir.0.join("outside");
+    fs::copy(blobs.join("scaled_fp8"), &outside).unwrap();
+    for target in [&outside, &blobs] {
+        fs::remove_file(&shard).unwrap();
+        symlink(target, &shard).unwrap();
+        assert!(Inventory::open(&index).is_err());
+    }
+}

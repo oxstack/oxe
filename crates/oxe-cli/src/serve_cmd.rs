@@ -121,6 +121,7 @@ pub fn image(args: &[String]) -> Result<(), String> {
     let agent = ureq::Agent::config_builder()
         .proxy(None)
         .max_redirects(0)
+        .http_status_as_error(false)
         .build()
         .new_agent();
     let url = format!("http://{listen}/v1/images/generations");
@@ -133,6 +134,7 @@ pub fn image(args: &[String]) -> Result<(), String> {
     let mut response = req
         .send(body.to_string().as_bytes())
         .map_err(|e| e.to_string())?;
+    oxe_control::check_response(&mut response)?;
     let bytes = response
         .body_mut()
         .with_config()
@@ -2141,6 +2143,7 @@ struct Host {
     mesh_worker: std::sync::OnceLock<Arc<mesh_worker::Worker>>,
     jobs: Arc<Jobs>,
     image_active: Mutex<Option<String>>,
+    declarative_images: BTreeSet<String>,
     audio_active: Mutex<Option<String>>,
     cfg: Config,
     binary: PathBuf,
@@ -2286,8 +2289,19 @@ impl Host {
         // Resolve once per catalog, never on the request path. Arcade and login
         // services both start this router, so neither needs a frozen settings copy.
         let settings = crate::preferences::load().unwrap_or_default();
-        for model in cfg.models.values_mut() {
-            if !model.image() && model.audio_kind().is_none() {
+        let mut declarative_images = BTreeSet::new();
+        let mut image_bytes = BTreeMap::new();
+        for (id, model) in &mut cfg.models {
+            if model.image() {
+                let manifest = image_flow::images::Manifest::open(&model.model)?;
+                image_bytes.insert(id.clone(), manifest.required()?);
+                if manifest.is_declarative() {
+                    // Older catalogues enabled turbo for every image model.
+                    model.turbo_mode = false;
+                    model.turbo_alias = None;
+                    declarative_images.insert(id.clone());
+                }
+            } else if model.audio_kind().is_none() {
                 let flag = "--fair-quantum-ms";
                 let configured = model
                     .arguments
@@ -2315,7 +2329,6 @@ impl Host {
             if model.audio_kind().is_some() {
                 continue;
             }
-            let fast_alias = model.resolved_fast_alias(id);
             for (alias, mode) in model.routes(id) {
                 if (&alias != id && cfg.models.contains_key(&alias)) || routes.contains_key(&alias)
                 {
@@ -2332,7 +2345,7 @@ impl Host {
             let (model, endpoint, auth) = prepare_model(
                 id,
                 model,
-                fast_alias.as_deref(),
+                image_bytes.get(id).copied(),
                 &binary,
                 &environment,
                 &run_dir,
@@ -2345,6 +2358,7 @@ impl Host {
         Ok(Host {
             jobs: Arc::default(),
             image_active: Mutex::default(),
+            declarative_images,
             idle_image: Mutex::default(),
             closing: AtomicBool::new(false),
             turn: tokio::sync::Mutex::default(),
@@ -2563,6 +2577,9 @@ impl Host {
         for (id, model) in &self.cfg.models {
             for (alias, mode) in model.routes(id) {
                 let mut entry = row(&alias, model);
+                if self.declarative_images.contains(id) {
+                    entry["max_image_side"] = json!(1024);
+                }
                 let route = model.route_metadata(id, mode);
                 entry["base_id"] = json!(route.base_id);
                 entry["mode"] = json!(route.mode);
@@ -3238,7 +3255,7 @@ fn required_memory(
 fn prepare_model(
     id: &str,
     model: &ModelConfig,
-    fast_alias: Option<&str>,
+    image_bytes: Option<u64>,
     binary: &Path,
     environment: &BTreeMap<String, String>,
     run_dir: &Path,
@@ -3274,8 +3291,8 @@ fn prepare_model(
         || (engine == "oxe"
             && weights.is_file()
             && gguf::Gguf::open(&model.model).is_ok_and(|g| gguf::qwen4::is_35b(&g.header)));
-    let resident_bytes = if model.image() {
-        image_flow::images::Manifest::open(&model.model)?.required()?
+    let resident_bytes = if let Some(bytes) = image_bytes {
+        bytes
     } else if qwen4 {
         gguf::qwen4::Weights::open(&model.model)
             .map_err(|e| format!("models.{id}: {e}"))?
@@ -3332,7 +3349,7 @@ fn prepare_model(
         "--alias".into(),
         id.into(),
     ]);
-    if let Some(fa) = fast_alias {
+    if let Some(fa) = model.resolved_fast_alias(id) {
         if !arguments.iter().any(|word| {
             word == "--fast-alias" || word.to_string_lossy().starts_with("--fast-alias=")
         }) {
@@ -3575,6 +3592,93 @@ mod tests {
     use std::collections::BTreeMap;
     use std::ffi::OsString;
     use std::path::PathBuf;
+
+    #[test]
+    fn registered_image_routes_match_manifest() {
+        use crate::models_cmd::{image_config, Config};
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let weights = dir.path().join("weights");
+        std::fs::write(&weights, b"stub").unwrap();
+        for (arch, turbo) in [
+            ("z-image-turbo", false),
+            ("flux1-schnell", false),
+            ("flux1-dev", false),
+            ("flux2-klein", true),
+        ] {
+            let path = dir.path().join("manifest.json");
+            let text = if arch.starts_with("flux1-") {
+                "conditioning"
+            } else {
+                "text_encoder"
+            };
+            let raw = json!({"architecture":arch,"transformer":weights,text:weights,"vae":weights});
+            std::fs::write(&path, raw.to_string()).unwrap();
+            let model = image_config(path, &serde_json::from_value(raw).unwrap());
+            assert_eq!(model.turbo_mode, turbo);
+            let mut cfg = Config::empty(dir.path().join("models.toml"));
+            cfg.binary = Some(std::env::current_exe().unwrap());
+            cfg.models.insert("art".into(), model);
+            let mut cfg = Config::parse(&dir.path().join("models.toml"), &cfg.to_toml()).unwrap();
+            assert_eq!(cfg.models["art"].turbo_mode, turbo);
+            cfg.models.get_mut("art").unwrap().turbo_mode = true;
+            let host = super::Host::new(cfg).unwrap();
+            let body = host.models_body();
+            let rows = body["data"].as_array().unwrap();
+            assert_eq!(rows.iter().any(|row| row["id"] == "art:turbo"), turbo);
+            assert!(rows.iter().any(|row| row["mode"] == "strict"));
+            assert!(rows
+                .iter()
+                .all(|row| (row["max_image_side"] == 1024) != turbo));
+        }
+    }
+
+    #[test]
+    fn image_preserves_server_errors() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("out.png");
+        for (status, message) in [
+            ("400 Bad Request", "insufficient image memory"),
+            ("503 Service Unavailable", "image worker busy"),
+        ] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let worker = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(&stream);
+                let mut len = 0;
+                for line in reader.by_ref().lines() {
+                    let line = line.unwrap();
+                    if line.is_empty() {
+                        break;
+                    }
+                    if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length: ") {
+                        len = n.parse().unwrap();
+                    }
+                }
+                reader.read_exact(&mut vec![0; len]).unwrap();
+                let reply = serde_json::json!({"error":{"message":message}}).to_string();
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                )
+                .unwrap();
+            });
+            let err = super::image(&[
+                "--listen".into(),
+                addr.to_string(),
+                "art".into(),
+                "prompt".into(),
+                output.display().to_string(),
+            ])
+            .unwrap_err();
+            worker.join().unwrap();
+            assert!(err.contains(message), "{err}");
+            assert!(!output.exists());
+        }
+    }
 
     #[test]
     fn anthropic_api_key_is_scoped_to_messages_routes() {
