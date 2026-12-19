@@ -1245,7 +1245,13 @@ fn activate(h: &mut Batch, shared: bool, stats: &mut Stats) {
     }
 }
 pub(crate) const MAX_PREFILL_BATCH: usize = 4096;
-pub(crate) const MIXER_TILE: usize = 512;
+pub(crate) fn mixer_tile(hmx: bool) -> usize {
+    if hmx && std::env::var("OXE_NEMO_MIXER_TILE").as_deref() == Ok("1024") {
+        1024
+    } else {
+        512
+    }
+}
 use std::sync::atomic::{AtomicBool, Ordering};
 pub(crate) fn check_cancel(cancel: Option<&AtomicBool>) -> Result<()> {
     if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {

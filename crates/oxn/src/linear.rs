@@ -110,9 +110,20 @@ pub struct NpuLinear {
     pub session: usize,
     pub blobs: Vec<NpuBlob>,
     pub(crate) fmt: DenseWFmt,
+    certified_shift: Option<u32>,
 }
 
 impl NpuLinear {
+    /// Explicit signed readout shift selected from the packed weights.
+    pub fn certified_shift(&self) -> Option<u32> {
+        self.certified_shift
+    }
+
+    fn readout(&self) -> Option<(u32, u32, u32)> {
+        let (blk, flags, shift) = dense_readout(self.fmt)?;
+        Some((blk, flags, self.certified_shift.map_or(shift, |s| s + 1)))
+    }
+
     /// Effective dense weight format stored in this linear's blobs (`W8`, `Fp16`, native quant, or `W8A8`).
     #[inline]
     pub fn dense_fmt(&self) -> DenseWFmt {
@@ -1101,7 +1112,7 @@ impl NpuCtx {
         cmds: &mut Vec<BatchCmd>,
     ) {
         let col_bytes = (x.lay.t_pad / 32) * tiles::TILE_BYTES;
-        match dense_readout(lin.fmt) {
+        match lin.readout() {
             Some((k_blk, flags, shift_plus_1)) => {
                 for b in &lin.blobs {
                     let c = b.chunk as usize;
@@ -1352,7 +1363,7 @@ impl NpuCtx {
             if let Some(args) = hc {
                 cmds.push(BatchCmd::hc_chain(&args));
             }
-            if let Some((k_blk, flags, shift_plus_1)) = dense_readout(gate_up.fmt) {
+            if let Some((k_blk, flags, shift_plus_1)) = gate_up.readout() {
                 if !st.be.supports_w8a8_swiglu()
                     || !st.be.supports_batch()
                     || (flags & crate::W8A8_F_W4 != 0 && !st.be.supports_gemm_w4a8())
@@ -2518,9 +2529,109 @@ impl NpuCtx {
                     ot0,
                     threads,
                     cpus,
+                    None,
                 )
             },
         )
+    }
+
+    /// Pack a single-blob projection into the space reserved for its safe
+    /// divisor (at most 512). Wider records need less metadata, so retries
+    /// reuse the same allocation and cannot invalidate session preflight.
+    pub fn add_certified_w8a8(
+        &mut self,
+        name: &str,
+        rows: &dyn WeightRows,
+        max_blk: u32,
+        fwht64: bool,
+        two_pass: bool,
+        session: usize,
+    ) -> Result<Option<NpuLinear>, String> {
+        let (o, k) = rows.shape();
+        if !(32..=65536).contains(&o)
+            || !o.is_multiple_of(32)
+            || !(64..=65536).contains(&k)
+            || !k.is_multiple_of(64)
+            || self.kc_for(k) != k
+            || !self.supports_w8a8()
+        {
+            return self.stay_on_cpu();
+        }
+        let fallback = (1..=8)
+            .rev()
+            .map(|i| i * 64)
+            .find(|&b| k.is_multiple_of(b))
+            .unwrap() as u32;
+        let fmt = |k_blk| DenseWFmt::W8A8 {
+            k_blk,
+            fwht64,
+            two_pass: two_pass && fwht64,
+        };
+        let reserved = fmt(fallback);
+        if max_blk < fallback || reserved.strip_bytes(k) > self.max_blob_bytes() / (o / 32) {
+            return self.stay_on_cpu();
+        }
+        let vtcm = self.backend.lock().expect("npu backend").be.vtcm_bytes() as usize;
+        let flags = dense_readout(reserved).unwrap().1;
+        let fits = |b| crate::w8a8_vtcm_min(k as u32, b, flags) <= vtcm;
+        if !fits(fallback) {
+            return self.stay_on_cpu();
+        }
+        let mut selected = reserved;
+        let mut shift = None;
+        let mut placed = self.place_linear_fmt(
+            name,
+            o,
+            k,
+            reserved,
+            Some(session),
+            1,
+            |dst, kc, chunk, ot0, threads, cpus| {
+                for b in [1536, 1024, 768, fallback] {
+                    if b > max_blk || !k.is_multiple_of(b as usize) || !fits(b) {
+                        continue;
+                    }
+                    let len = fmt(b).strip_bytes(k) * (o / 32);
+                    let max_l1 = AtomicUsize::new(0);
+                    let workers = pack_w8a8_rows_blob(
+                        &mut dst[..len],
+                        rows,
+                        k,
+                        kc,
+                        b as usize,
+                        false,
+                        fwht64,
+                        chunk,
+                        ot0,
+                        threads,
+                        cpus,
+                        Some(&max_l1),
+                    )?;
+                    // For every activation in [-127,127], |dot| <= 127 * sum |qw|.
+                    // Signed 24 bits are always enough at <=512. For two passes
+                    // require the SAME worst case to fit after arithmetic shift.
+                    let bound = 127 * max_l1.into_inner();
+                    if bound >= 1 << 23 {
+                        continue;
+                    }
+                    if two_pass && fwht64 {
+                        shift =
+                            (crate::w8a8_auto_shift(b)..=8).find(|s| bound < (1usize << (15 + s)));
+                        if shift.is_none() {
+                            continue;
+                        }
+                    }
+                    selected = fmt(b);
+                    return Ok(workers);
+                }
+                Err("npu: no certified W8A8 divisor".into())
+            },
+        )?;
+        if let Some(lin) = &mut placed {
+            lin.fmt = selected;
+            lin.certified_shift = shift;
+        }
+        Ok(placed)
     }
 
     fn compute_output_parts(
@@ -2882,6 +2993,7 @@ impl NpuCtx {
             session,
             blobs,
             fmt,
+            certified_shift: None,
         }))
     }
 
@@ -3056,7 +3168,7 @@ impl NpuCtx {
             }
             if !batched_done {
                 st.ensure_hold_session(lin.session)?;
-                match dense_readout(lin.fmt) {
+                match lin.readout() {
                     Some((k_blk, flags, shift_plus_1)) => {
                         for b in &lin.blobs {
                             let c = b.chunk as usize;
@@ -3787,6 +3899,7 @@ fn pack_w8a8_rows_blob(
     ot0: usize,
     threads: usize,
     cpus: &[usize],
+    max_l1: Option<&AtomicUsize>,
 ) -> Result<usize, String> {
     let nkb = kc / k_blk;
     let rec_bytes = if w4 {
@@ -3804,9 +3917,13 @@ fn pack_w8a8_rows_blob(
     let worker = || -> Result<(), String> {
         let mut full_row = vec![0f32; k];
         let mut blk_buf = vec![0f32; k_blk];
+        let mut peak = 0;
         loop {
             let ot = next.fetch_add(1, Ordering::Relaxed);
             if ot >= nt {
+                if let Some(max_l1) = max_l1 {
+                    max_l1.fetch_max(peak, Ordering::Relaxed);
+                }
                 return Ok(());
             }
             let mut tile_recs = Vec::with_capacity(nkb);
@@ -3828,7 +3945,9 @@ fn pack_w8a8_rows_blob(
                     if w4 {
                         wfmt::pack_w4a8_record_row(rec, nl, src);
                     } else {
-                        wfmt::pack_w8a8_record_row(rec, nl, src, k_blk, fwht64, &mut blk_buf);
+                        let l1 =
+                            wfmt::pack_w8a8_record_row(rec, nl, src, k_blk, fwht64, &mut blk_buf);
+                        peak = peak.max(l1 as usize);
                     }
                 }
             }
@@ -5062,6 +5181,162 @@ mod tests {
         fn read_row(&self, row: usize, dst: &mut [f32]) -> Result<(), String> {
             dst.copy_from_slice(&self.data[row * self.k..(row + 1) * self.k]);
             Ok(())
+        }
+    }
+
+    #[test]
+    fn certified_w8a8_rejects_dense_blocks_and_unrotated_two_pass() {
+        let mut ctx = NpuCtx::new(
+            Box::new(Emu::with_moe_caps(8 << 20, 1, crate::CAPS_ALL)),
+            NpuConfig {
+                kc_max: 0,
+                ..emu_cfg(1 << 30, 2, WFmt::W8, 0)
+            },
+        )
+        .unwrap();
+        let (o, k) = (64, 3072);
+        for fwht64 in [false, true] {
+            let mut rows = MatRows {
+                o,
+                k,
+                data: vec![0.; o * k],
+            };
+            // Only the last channel is dense. A single impulse per FWHT
+            // group rotates to |qw|=127 in every lane.
+            for (i, x) in rows.data[(o - 1) * k..].iter_mut().enumerate() {
+                if !fwht64 || i % 64 == 0 {
+                    *x = -1.;
+                }
+            }
+            for cap in [768, 1024, 1536] {
+                let lin = ctx
+                    .add_certified_w8a8("dense", &rows, cap, fwht64, true, 0)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    lin.dense_fmt(),
+                    DenseWFmt::W8A8 {
+                        k_blk: 512,
+                        fwht64,
+                        two_pass: fwht64
+                    }
+                );
+                assert_eq!(lin.certified_shift(), fwht64.then_some(8));
+                // Align the activation with the dense channel to attain the bound.
+                // This would wrap with the ABI auto shift even after rotation.
+                let act = ctx.act(0, 0, 32, k, k).unwrap();
+                // SAFETY: one complete row written before submission.
+                assert!(unsafe { act.put_checked(0, 0, &rows.data[(o - 1) * k..]) });
+                let out = ctx.run(&lin, &act).unwrap();
+                let mut y = vec![0.; o];
+                // SAFETY: copy a complete row from the completed projection.
+                assert!(unsafe { out.row_checked(0, 0, &mut y) });
+                assert_eq!(y[o - 1], if fwht64 { 48. } else { 3072. });
+            }
+        }
+    }
+
+    #[test]
+    fn certified_w8a8_respects_vtcm_and_picks_largest_fitting_divisor() {
+        let vtcm = crate::w8a8_vtcm_min(3072, 1024, 0);
+        assert!(vtcm < crate::w8a8_vtcm_min(3072, 1536, 0));
+        let mut ctx = NpuCtx::new(
+            Box::new(Emu::with_moe_caps(vtcm as u32, 1, crate::CAPS_ALL)),
+            NpuConfig {
+                kc_max: 0,
+                ..emu_cfg(1 << 30, 1, WFmt::W8, 0)
+            },
+        )
+        .unwrap();
+        // Constant rows rotate to sparse weights and certify at either width.
+        let rows = MatRows {
+            o: 32,
+            k: 3072,
+            data: vec![1.; 32 * 3072],
+        };
+        let lin = ctx
+            .add_certified_w8a8("vtcm", &rows, 1536, true, false, 0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            lin.dense_fmt(),
+            DenseWFmt::W8A8 {
+                k_blk: 1024,
+                fwht64: true,
+                two_pass: false
+            }
+        );
+    }
+
+    #[test]
+    fn certified_wide_emu_matches_exact_readout() {
+        let mut ctx = NpuCtx::new(
+            Box::new(Emu::with_moe_caps(8 << 20, 1, crate::CAPS_ALL)),
+            NpuConfig {
+                kc_max: 0,
+                ..emu_cfg(1 << 30, 2, WFmt::W8, 0)
+            },
+        )
+        .unwrap();
+        let mut rng = Rng(0xabcde1239876);
+        let mut normal = || {
+            (0..12)
+                .map(|_| (rng.next_u64() >> 40) as f32 / 16777216.)
+                .sum::<f32>()
+                - 6.
+        };
+        for (k, blk) in [(3072, 1536), (4096, 1024)] {
+            let o = 64;
+            let rows = MatRows {
+                o,
+                k,
+                data: (0..o * k).map(|_| normal() * 0.02).collect(),
+            };
+            let mut pack = |two_pass| {
+                let lin = ctx
+                    .add_certified_w8a8("normal", &rows, blk, true, two_pass, 0)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    lin.dense_fmt(),
+                    DenseWFmt::W8A8 {
+                        k_blk: blk,
+                        fwht64: true,
+                        two_pass
+                    }
+                );
+                lin
+            };
+            let exact = pack(false);
+            let shifted = pack(true);
+            assert!(matches!(shifted.certified_shift(), Some(6..=8)));
+            let act = ctx.act(0, 0, 32, k, k).unwrap();
+            for i in 0..32 {
+                let x: Vec<_> = (0..k).map(|_| normal()).collect();
+                // SAFETY: exclusive full row, before either submission.
+                assert!(unsafe { act.put_checked(i, 0, &x) });
+            }
+            let run = |lin| {
+                let out = ctx.run(lin, &act).unwrap();
+                let mut y = vec![0.; 32 * o];
+                for (i, row) in y.chunks_exact_mut(o).enumerate() {
+                    // SAFETY: completed output copied before reuse.
+                    assert!(unsafe { out.row_checked(i, 0, row) });
+                }
+                y
+            };
+            let a = run(&exact);
+            let b = run(&shifted);
+            let dot = |x: &[f32], y: &[f32]| {
+                x.iter()
+                    .zip(y)
+                    .map(|(u, v)| f64::from(*u) * f64::from(*v))
+                    .sum::<f64>()
+            };
+            for (x, y) in a.chunks_exact(o).zip(b.chunks_exact(o)) {
+                let cos = dot(x, y) / (dot(x, x) * dot(y, y)).sqrt();
+                assert!(cos >= 0.9999, "k={k} cosine={cos}");
+            }
         }
     }
 

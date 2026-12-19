@@ -1957,7 +1957,14 @@ fn check_hmx_mtp(files: &weights::Files, desc: &Descriptor, dense: DenseQuantMod
         let plan = files.plan_with(desc, S, true, dense, mode).unwrap();
         let estimate = files.plan_with(desc, S, false, dense, mode).unwrap();
         assert_eq!(plan.bytes, estimate.bytes);
-        assert_eq!(plan.fingerprint, estimate.fingerprint);
+        if mode.is_some() && std::env::var("OXE_NEMO_HMX_WIDE_KBLK").as_deref() == Ok("1") {
+            // A size estimate cannot know the packed weights' certified shifts.
+            assert_ne!(plan.fingerprint, estimate.fingerprint);
+            let replay = files.plan_with(desc, S, true, dense, mode).unwrap();
+            assert_eq!(plan.fingerprint, replay.fingerprint);
+        } else {
+            assert_eq!(plan.fingerprint, estimate.fingerprint);
+        }
         Engine::new((plan, 464), S, 256, 3, pool(&[]).unwrap(), false, || {
             Some(u64::MAX)
         })
@@ -2071,7 +2078,7 @@ fn hmx_tiled_4096_matches_512_and_recovers_from_cancel() {
     };
     let before = calls(&e);
     let a = e.prefill(&prompt).unwrap();
-    assert_eq!(calls(&e) - before, 8 * 184);
+    assert_eq!(calls(&e) - before, (4096 / e.graph.tile) as u64 * 184);
     assert!(
         e.graph.stats.moe_prep_wall_ns > 0
             && e.graph.stats.moe_body_wall_ns > 0
@@ -2106,7 +2113,8 @@ fn hmx_tiled_4096_matches_512_and_recovers_from_cancel() {
         }
     }
     assert_eq!(pos, prompt.len());
-    assert_eq!(calls(&e) - before, 11 * 184);
+    let tiles = if e.graph.tile == 1024 { 8 } else { 11 };
+    assert_eq!(calls(&e) - before, tiles * 184);
     let mut cpu = Engine::new(
         (files.plan(&desc, S, true, Q8).unwrap(), 464),
         S,

@@ -343,6 +343,7 @@ impl Window {
                         ot,
                         threads,
                         cpus,
+                        None,
                     )?;
                     if let Some(file) = file {
                         if let Err(e) = Cache::save(&file, dst) {

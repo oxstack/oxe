@@ -21,19 +21,44 @@ use std::{
 
 pub(crate) const MIN_ROWS: usize = 64;
 const SLAB: usize = 128 << 20;
-const ACT: usize = 16 << 20;
-const OUT: usize = 32 << 20;
+const ACT: usize = 32 << 20;
+const OUT: usize = 48 << 20;
 const COMMANDS: usize = oxn::FULL_PASS_MAX * size_of::<oxn::BatchCmd>();
 const GROUP: [&str; 4] = ["attn_q", "attn_k", "attn_v", "attn_gate"];
 static FAILED: AtomicBool = AtomicBool::new(false);
 
-fn geometry(o: usize, k: usize) -> (usize, usize, u32) {
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Policy {
+    wide: bool,
+    two_pass: bool,
+}
+impl Policy {
+    pub fn configured() -> Self {
+        let wide = std::env::var("OXE_NEMO_HMX_WIDE_KBLK").as_deref() == Ok("1");
+        Self {
+            wide,
+            two_pass: wide && std::env::var("OXE_NEMO_HMX_2PASS").as_deref() == Ok("1"),
+        }
+    }
+    pub fn hash(self, hash: &mut blake3::Hasher, tile: usize) {
+        hash.update(b"hmx-w8a8:fwht64:min64:setb-latent:v4");
+        hash.update(&tile.to_le_bytes());
+        hash.update(&[self.wide as u8, self.two_pass as u8]);
+    }
+}
+
+fn geometry(o: usize, k: usize, wide: bool) -> (usize, usize, u32) {
     let k = k.next_multiple_of(64);
-    let blk = (1..=8)
-        .rev()
-        .map(|i| i * 64)
-        .find(|&b| k.is_multiple_of(b))
-        .unwrap();
+    // Avoid the measured 2048 UDMA cliff. Other widths retain the safe divisor.
+    let blk = match (wide, k) {
+        (true, 3072) => 1536,
+        (true, 4096 | 12288) => 1024,
+        _ => (1..=8)
+            .rev()
+            .map(|i| i * 64)
+            .find(|&b| k.is_multiple_of(b))
+            .unwrap(),
+    };
     (o.next_multiple_of(32), k, blk as u32)
 }
 
@@ -68,17 +93,23 @@ pub(crate) fn planned(desc: &Descriptor, s: Shape) -> usize {
     let bytes: usize = matrices(desc, s)
         .into_iter()
         .map(|(_, _, o, k)| {
-            let (o, k, blk) = geometry(o, k);
+            let (o, k, blk) = geometry(o, k, false);
             oxn::w8a8_weight_bytes(o as u32, k as u32, blk)
         })
         .sum();
     bytes.next_multiple_of(SLAB) + ACT + OUT + COMMANDS
 }
 
+fn hash_readout(hash: &mut blake3::Hasher, k_blk: u32, two_pass: bool, shift: Option<u32>) {
+    hash.update(&k_blk.to_le_bytes());
+    hash.update(&[two_pass as u8]);
+    hash.update(&shift.unwrap_or(u32::MAX).to_le_bytes());
+}
+
 struct Rows<'a>(&'a Matrix, Option<usize>);
 impl WeightRows for Rows<'_> {
     fn shape(&self) -> (usize, usize) {
-        let (o, k, _) = geometry(self.0.rows, self.0.cols);
+        let (o, k, _) = geometry(self.0.rows, self.0.cols, false);
         (o, k)
     }
     fn read_row(&self, i: usize, dst: &mut [f32]) -> Result<()> {
@@ -102,12 +133,13 @@ impl WeightRows for Rows<'_> {
 }
 
 pub(crate) struct HmxRuntime {
+    policy: Policy,
     layers: Vec<HashMap<&'static str, (NpuLinear, usize, usize)>>,
     ctx: NpuCtx,
     submit: Arc<Submit>,
 }
 impl HmxRuntime {
-    pub fn open(emu: bool, desc: &Descriptor, s: Shape) -> Result<Self> {
+    pub fn open(emu: bool, policy: Policy, desc: &Descriptor, s: Shape) -> Result<Self> {
         if FAILED.load(Ordering::Acquire) {
             return Err("Nano HMX disabled after failure".into());
         }
@@ -147,7 +179,7 @@ impl HmxRuntime {
         ctx.alloc_batch_cmd_buf(0)?;
         let mut lens = vec![];
         for (_, _, o, k) in matrices(desc, s) {
-            let (o, k, k_blk) = geometry(o, k);
+            let (o, k, k_blk) = geometry(o, k, false);
             let fmt = DenseWFmt::W8A8 {
                 k_blk,
                 fwht64: true,
@@ -166,6 +198,7 @@ impl HmxRuntime {
             return Err("Nano HMX exceeds planned session".into());
         }
         Ok(Self {
+            policy,
             ctx,
             submit: Arc::new(Submit::new()?),
             layers: vec![HashMap::new(); 40],
@@ -179,20 +212,34 @@ impl HmxRuntime {
         m: &Matrix,
         rank: Option<usize>,
     ) -> Result<()> {
-        let (_, _, blk) = geometry(m.rows, m.cols);
-        let lin = self
-            .ctx
-            .add_linear_w8a8_rows_on_session(
-                &format!("blk.{b}.{key}"),
-                &Rows(m, rank),
-                blk,
-                true,
-                false,
-                Some(0),
-            )?
-            .ok_or("HMX placement failed")?;
+        let (_, _, blk) = geometry(m.rows, m.cols, self.policy.wide);
+        let rows = Rows(m, rank);
+        let name = format!("blk.{b}.{key}");
+        let lin = if self.policy.wide {
+            self.ctx
+                .add_certified_w8a8(&name, &rows, blk, true, self.policy.two_pass, 0)?
+        } else {
+            self.ctx
+                .add_linear_w8a8_rows_on_session(&name, &rows, blk, true, false, Some(0))?
+        }
+        .ok_or("HMX placement failed")?;
         self.layers[b].insert(key, (lin, m.rows, m.cols));
         Ok(())
+    }
+
+    pub fn hash_readouts(&self, hash: &mut blake3::Hasher, desc: &Descriptor, s: Shape) {
+        if self.policy.wide {
+            for (b, key, _, _) in matrices(desc, s) {
+                let lin = &self.layers[b][key].0;
+                let DenseWFmt::W8A8 {
+                    k_blk, two_pass, ..
+                } = lin.dense_fmt()
+                else {
+                    unreachable!()
+                };
+                hash_readout(hash, k_blk, two_pass, lin.certified_shift());
+            }
+        }
     }
 
     pub fn check(&self, desc: &Descriptor, s: Shape) -> Result<()> {
@@ -239,7 +286,7 @@ impl HmxRuntime {
             widths.push(*o);
         }
         let k = group[0].k;
-        if x.is_empty() || x.len() > crate::graph::MIXER_TILE {
+        if x.is_empty() || x.len() > 1024 {
             return Err("invalid HMX tile".into());
         }
         let act = self.ctx.act_zero_pad(0, 0, x.len(), k, k)?;
@@ -607,15 +654,45 @@ mod tests {
     }
 
     #[test]
+    fn plan_readout_fingerprints_are_distinct() {
+        let fingerprint = |blk, pass, shift| {
+            let mut hash = blake3::Hasher::new();
+            hash_readout(&mut hash, blk, pass, shift);
+            hash.finalize()
+        };
+        assert_ne!(
+            fingerprint(512, false, None),
+            fingerprint(1536, false, None)
+        );
+        assert_ne!(
+            fingerprint(1024, false, None),
+            fingerprint(1024, true, None)
+        );
+        assert_ne!(
+            fingerprint(1024, true, Some(7)),
+            fingerprint(1024, true, Some(8))
+        );
+    }
+
+    #[test]
     fn set_a_and_b_budget() {
         let d = Descriptor::from_params(include_bytes!("../tests/nano.json")).unwrap();
         let list = matrices(&d, crate::NANO);
         assert_eq!(list.len(), 32 * 5 + 28 * 4 + 4 * 2);
-        assert_eq!(geometry(768, 3072), (768, 3072, 512));
-        assert_eq!(geometry(3072, 768), (3072, 768, 384));
+        assert_eq!(geometry(768, 3072, false), (768, 3072, 512));
+        assert_eq!(geometry(3072, 768, false), (3072, 768, 384));
         assert!(list.iter().all(|(_, name, _, _)| *name != "ffn_gate_inp"));
         let weights: usize = list.iter().map(|(_, _, o, k)| o * k).sum();
         assert_eq!(weights, 2958 << 20);
+        assert_eq!((ACT, OUT), (32 << 20, 48 << 20));
+        for (_, _, o, k) in list {
+            assert!(1024 * k * 2 <= ACT && 1024 * o * 2 <= OUT);
+        }
+        let group_width = 4 * crate::NANO.heads * (crate::NANO.dk + crate::NANO.dv);
+        assert!(1024 * group_width * 2 <= OUT);
+        for (k, b) in [(3072, 1536), (4096, 1024), (12288, 1024), (768, 384)] {
+            assert_eq!(geometry(32, k, true).2, b);
+        }
         assert_eq!(planned(&d, crate::NANO), 24 * SLAB + ACT + OUT + COMMANDS);
     }
 
@@ -624,7 +701,7 @@ mod tests {
     fn nano_reserves_24_slabs() {
         let _guard = TEST_LOCK.lock().unwrap();
         let d = Descriptor::from_params(include_bytes!("../tests/nano.json")).unwrap();
-        let rt = HmxRuntime::open(true, &d, crate::NANO).unwrap();
+        let rt = HmxRuntime::open(true, Policy::default(), &d, crate::NANO).unwrap();
         let stats = rt.ctx.stats();
         assert_eq!(stats.weight_capacity_bytes, 24 * SLAB);
         assert!(stats.allocated_bytes <= 3584 << 20);
@@ -643,7 +720,7 @@ mod tests {
             hidden: 64,
             ..crate::NANO
         };
-        let mut rt = HmxRuntime::open(true, &d, shape).unwrap();
+        let mut rt = HmxRuntime::open(true, Policy::default(), &d, shape).unwrap();
         let mut references = vec![];
         for (id, name) in GROUP.into_iter().enumerate() {
             let o = 32 * (id + 1);

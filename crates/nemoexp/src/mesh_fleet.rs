@@ -314,7 +314,7 @@ pub(super) fn fleet_reserve(batch: usize) -> Result<u64> {
         0
     } else {
         // Account for frame encoding, decoding and one bounded I/O buffer.
-        weights::prefill_scratch(batch, true)
+        weights::prefill_scratch(batch, true, crate::graph::mixer_tile(false))
             .checked_add(8 << 20)
             .ok_or("fleet scratch overflow")?
     };
