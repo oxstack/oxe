@@ -587,11 +587,40 @@ mod neon {
 }
 
 // Inputs are quantized once per token, shared by its ten routes.
+#[derive(Clone)]
 pub(crate) struct Input<'a> {
     x: &'a [f32],
     blocks: Vec<crate::q8::Block>,
 }
 impl<'a> Input<'a> {
+    pub(crate) fn batch(rows: &'a [Vec<f32>], compact: bool) -> Vec<Self> {
+        rows.iter().map(|r| Self::new(r, compact)).collect()
+    }
+
+    pub(crate) fn to_wire(&self) -> Option<oxe_mesh::nemo::CompactRow> {
+        if self.blocks.len() != 24 {
+            return None;
+        }
+        Some(oxe_mesh::nemo::CompactRow {
+            values: std::array::from_fn(|i| self.blocks[i / 32].values[i % 32]),
+            scales: std::array::from_fn(|j| self.blocks[j].scale),
+        })
+    }
+
+    pub(crate) fn from_wire(row: &oxe_mesh::nemo::CompactRow) -> Self {
+        Self {
+            x: &[],
+            blocks: row
+                .values
+                .as_chunks::<32>()
+                .0
+                .iter()
+                .zip(row.scales)
+                .map(|(&values, scale)| crate::q8::Block { values, scale })
+                .collect(),
+        }
+    }
+
     pub fn new(x: &'a [f32], compact: bool) -> Self {
         Self {
             x,

@@ -1445,7 +1445,8 @@ fn dense_plan_bytes_and_fingerprints() {
         assert!(fingerprints.insert(estimate.fingerprint));
         assert_eq!(
             estimate.bytes,
-            files.plan(&desc, S, false, Q8).unwrap().bytes + crate::hmx::planned(&desc, S) as u64
+            files.plan(&desc, S, false, Q8).unwrap().bytes
+                + crate::hmx::planned(&crate::hmx::matrices(&desc, S)) as u64
         );
     }
     let gdp = desc.trunk.iter().filter(|b| b.mixer == Mixer::Gdp).count() as u64;
@@ -2340,7 +2341,7 @@ fn fleet_parity(mode: mesh_fleet::Mode, compact: bool, quic: bool) {
 fn fleet_budget(path: &Path, compact: DenseQuantMode, slots: usize, ctx: usize) -> u64 {
     let (files, desc) = weights::Files::open(path).unwrap();
     let plan = files
-        .partition(&desc, S, false, compact, Some(0..41))
+        .partition(&desc, S, false, compact, 0..41, None)
         .unwrap();
     plan.bytes
         + ctx as u64 * KV_BYTES
@@ -2546,7 +2547,7 @@ fn hybrid_fleet_never_caches_remote_layers() {
     let mut b = load(reserve + 11 * bank - 1, true).unwrap();
     let (client, server) = UnixStream::pair().unwrap();
     let worker = std::thread::spawn(move || b.serve(Link::new(server, [3; 32], true)));
-    let blocks: Vec<_> = a
+    let mut blocks: Vec<_> = a
         .engine
         .graph
         .shared
@@ -2556,6 +2557,7 @@ fn hybrid_fleet_never_caches_remote_layers() {
         .enumerate()
         .filter_map(|(i, (b, _))| (b.ffn == Ffn::Moe).then_some(i))
         .collect();
+    blocks.sort_by_key(|&i| i == 40 || a.engine.graph.shared.plan.blocks[i].0.mixer != Mixer::Dsa);
     let mut profile = b"NEMOLF01".to_vec();
     for &b in &blocks {
         for id in 0..S.experts {
@@ -2866,4 +2868,126 @@ fn hybrid_wide_prefill_bitwise() {
         }
         reference.reset();
     }
+}
+
+// Keep the expert input at production width without allocating 95B weights.
+#[cfg(test)]
+pub(super) fn wire_fixture(path: &Path) -> Shape {
+    let mut gg = fixtures().1;
+    for (name, (dims, _, data)) in &mut gg {
+        let axis = if name.ends_with("ffn_latent_down.weight")
+            || name.ends_with("ffn_routed_norm.weight")
+        {
+            0
+        } else if name.ends_with("ffn_latent_up.weight") || name.ends_with("ffn_down_exps.weight") {
+            1
+        } else if name.ends_with("ffn_up_exps.weight") {
+            2
+        } else {
+            continue;
+        };
+        dims[axis] = 768;
+        if name.ends_with("_exps.weight") {
+            let mut seed = 123u32;
+            *data = (0..16 * 768 * 17)
+                .map(|i| {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    if i % 17 == 0 {
+                        120 + (seed % 5) as u8
+                    } else {
+                        (seed >> 24) as u8
+                    }
+                })
+                .collect();
+        } else {
+            *data = data.repeat(24);
+        }
+    }
+    write_gg(path, gg);
+    Shape { latent: 768, ..S }
+}
+
+#[cfg(all(test, feature = "npu-prefill"))]
+#[test]
+fn fleet_hmx_partition_admission_identity_and_execution() {
+    use mesh_fleet::{Mode::LayerSplit, Node};
+    use oxe_mesh::nemo::Link;
+    use std::os::unix::net::UnixStream;
+    use weights::Accelerator::Emu;
+    let _guard = crate::hmx::TEST_LOCK.lock().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("stage.gguf");
+    write_gg(&path, fixtures().1);
+    let (files, desc) = weights::Files::open(&path).unwrap();
+    let mode = LayerSplit { split: 20 };
+    let load = |worker, budget, accel| {
+        Node::load_with(&path, 80, budget, mode.clone(), worker, S, Q8, accel)
+    };
+    for layers in [0..20, 20..41, 0..0] {
+        let plan = |accel| {
+            files
+                .partition(&desc, S, false, Q8, layers.clone(), accel)
+                .unwrap()
+        };
+        let cpu = plan(None);
+        let hmx = plan(Some(Emu));
+        assert_ne!(hmx.fingerprint, cpu.fingerprint);
+        let mut list = crate::hmx::matrices(&desc, S);
+        list.retain(|(b, ..)| layers.contains(b));
+        if layers.is_empty() {
+            assert_eq!(hmx.bytes, 0);
+            assert!(files
+                .partition(&desc, S, true, Q8, layers, Some(Emu))
+                .unwrap()
+                .hmx
+                .is_none());
+            continue;
+        }
+        assert_eq!(hmx.bytes - cpu.bytes, crate::hmx::planned(&list) as u64);
+        let slots: usize = hmx.blocks.iter().map(|(_, w)| w.experts.len()).sum();
+        let budget = hmx.bytes
+            + mesh_fleet::fleet_reserve(prefill_batch().min(80)).unwrap()
+            + 80 * KV_BYTES
+            + (slots * S.latent * S.hidden / 32 * 34) as u64;
+        assert!(load(layers.start > 0, budget - 1, Some(Emu)).is_err());
+        assert!(load(layers.start > 0, budget, Some(Emu)).is_ok());
+    }
+    let mut a = load(false, u64::MAX, Some(Emu)).unwrap();
+    let mut cpu = load(true, u64::MAX, None).unwrap();
+    let (client, server) = UnixStream::pair().unwrap();
+    let worker = std::thread::spawn(move || cpu.serve(Link::new(server, [6; 32], true)));
+    assert!(a.connect(Link::new(client, [6; 32], false)).is_err());
+    assert!(worker.join().unwrap().is_err());
+    let mut b = load(true, u64::MAX, Some(Emu)).unwrap();
+    let (client, server) = UnixStream::pair().unwrap();
+    let calls = |node: &Node| {
+        node.engine
+            .graph
+            .shared
+            .hmx
+            .as_ref()
+            .unwrap()
+            .runtime
+            .lock()
+            .unwrap()
+            .calls()
+    };
+    let worker = std::thread::spawn(move || {
+        b.serve(Link::new(server, [7; 32], true)).unwrap();
+        calls(&b)
+    });
+    let mut fleet = a.connect(Link::new(client, [7; 32], false)).unwrap();
+    let prompt: Vec<_> = (0..65).map(|i| i % 16).collect();
+    let actual = fleet.prefill(&prompt).unwrap();
+    let next = fleet.verify(&[3]).unwrap();
+    fleet.commit(1).unwrap();
+    fleet.close().unwrap();
+    assert!(worker.join().unwrap() > 0 && calls(&a) > 0);
+    let plan = files.plan_with(&desc, S, true, Q8, Some(Emu)).unwrap();
+    let mut reference = Engine::new((plan, 464), S, 80, 3, pool(&[]).unwrap(), false, || {
+        Some(u64::MAX)
+    })
+    .unwrap();
+    assert_eq!(bits(&actual), bits(&reference.prefill(&prompt).unwrap()));
+    assert_eq!(bits(&next[0]), bits(&reference.decode(3).unwrap()));
 }

@@ -1332,7 +1332,7 @@ fn stream_routes(
         b,
         cache,
         &routes,
-        compact,
+        &mxfp4::Input::batch(&routes.latent, compact),
         stats,
         cancel,
         0..cache.shape().experts,
@@ -1347,16 +1347,12 @@ pub(crate) fn stream_outputs(
     b: usize,
     cache: &mut Cache,
     routes: &Routes,
-    compact: bool,
+    x: &[mxfp4::Input<'_>],
     stats: &mut Stats,
     cancel: Option<&AtomicBool>,
     owned: std::ops::Range<usize>,
 ) -> Result<Batch> {
-    let Routes {
-        ids,
-        weights,
-        latent,
-    } = routes;
+    let Routes { ids, weights, .. } = routes;
     let mut wide = mxfp4::Wide::default();
     let mut timing = Stats::default();
 
@@ -1380,10 +1376,7 @@ pub(crate) fn stream_outputs(
             ));
         }
     }
-    let x: Vec<_> = latent
-        .iter()
-        .map(|v| mxfp4::Input::new(v, compact))
-        .collect();
+
     let mut outputs = vec![vec![]; ids.len()];
     stats.activations += (ids.len() * s.hidden) as u64;
     cache.stream(b, &w.experts, &bins, stats, cancel, |id, up, down| {
@@ -1441,12 +1434,13 @@ fn moe(
             || w.m["ffn_latent_down"].shared(&input),
         );
         let (ids, weights) = routes?;
-        let (mut shared, sum) = peer.evaluate(b, &ids, &weights, &latent, |first| {
+        let inputs = mxfp4::Input::batch(&latent, compact);
+        let (mut shared, sum) = peer.evaluate(b, &ids, &weights, &latent, &inputs, |first| {
             let shared = ffn(w, &mixer(stats), true, stats);
             let rows = if first == 0 {
                 vec![]
             } else {
-                fleet_routed(cache, b, &ids, &latent, compact, stats, 0..first)
+                fleet_routed(cache, b, &ids, &inputs, stats, 0..first)
             };
             (shared, rows)
         })?;
@@ -1629,21 +1623,17 @@ pub(crate) fn fleet_routed(
     cache: &Cache,
     b: usize,
     ids: &[usize],
-    latent: &Batch,
-    compact: bool,
+    x: &[mxfp4::Input<'_>],
     stats: &mut Stats,
     owned: std::ops::Range<usize>,
 ) -> Batch {
     stats.activations += (ids.len() * cache.shape().hidden) as u64;
-    let x: Vec<_> = latent
-        .iter()
-        .map(|v| mxfp4::Input::new(v, compact))
-        .collect();
+
     let order: Vec<_> = (0..ids.len())
         .filter(|&i| owned.contains(&ids[i]))
         .collect();
     let mut outputs = vec![vec![]; ids.len()];
-    evaluate_order(cache, b, ids, &x, stats, order, &mut outputs);
+    evaluate_order(cache, b, ids, x, stats, order, &mut outputs);
     outputs
 }
 
@@ -2034,13 +2024,14 @@ impl Graph {
                         };
                         body = Instant::now();
                         if let Some(peer) = self.remote.as_mut().filter(|p| p.has_remote(b)) {
-                            peer.wide(b, &routes, |owned| {
+                            let inputs = mxfp4::Input::batch(&routes.latent, compact);
+                            peer.wide(b, &routes, &inputs, |owned| {
                                 stream_outputs(
                                     w,
                                     b,
                                     cache,
                                     &routes,
-                                    compact,
+                                    &inputs,
                                     &mut self.stats,
                                     cancel,
                                     owned,
