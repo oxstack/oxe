@@ -139,3 +139,55 @@ unsafe fn triple_avx(row: &[f32], x: &[f32]) -> [f32; 3] {
         })
     }
 }
+
+// Fuse reconstruction with packing. On x86 the baseline target otherwise
+// calls a scalar rounding routine for every weight. AArch64 has FRINTN.
+pub(super) fn fake_quant(row: &[f32], bytes: &mut [i8], fake: &mut [f32], scale: f32) {
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") && row.len().is_multiple_of(8) {
+        // SAFETY: AVX2 is available. The kernel uses only complete chunks.
+        return unsafe { fake_avx(row, bytes, fake, scale) };
+    }
+    for ((&x, b), y) in row.iter().zip(bytes).zip(fake) {
+        *b = super::pack::byte(x, scale);
+        *y = *b as f32 * scale;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn fake_avx(row: &[f32], bytes: &mut [i8], fake: &mut [f32], scale: f32) {
+    let s = _mm256_set1_ps(scale);
+    for ((x, b), y) in row
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .zip(bytes.as_chunks_mut::<8>().0)
+        .zip(fake.as_chunks_mut::<8>().0)
+    {
+        // SAFETY: x and y hold eight floats each and b holds eight bytes.
+        // The three slices are disjoint and unaligned accesses are supported.
+        unsafe {
+            let v = _mm256_div_ps(_mm256_loadu_ps(x.as_ptr()), s);
+            let q = _mm256_round_ps::<_MM_FROUND_TO_NEAREST_INT>(_mm256_min_ps(
+                _mm256_set1_ps(127.),
+                _mm256_max_ps(_mm256_set1_ps(-127.), v),
+            ));
+            _mm256_storeu_ps(y.as_mut_ptr(), _mm256_mul_ps(q, s));
+            let i = _mm256_cvttps_epi32(q);
+            let shorts =
+                _mm_packs_epi32(_mm256_castsi256_si128(i), _mm256_extracti128_si256::<1>(i));
+            _mm_storel_epi64(b.as_mut_ptr().cast(), _mm_packs_epi16(shorts, shorts));
+        }
+    }
+}
+
+#[test]
+fn fake_matches_export_at_ties() {
+    let row = [-127., -2.5, -1.5, -0.5, 0.5, 1.5, 2.5, 127.];
+    let mut bytes = [0; 8];
+    let mut fake = [0.; 8];
+    fake_quant(&row, &mut bytes, &mut fake, super::pack::scale(&row));
+    assert_eq!(bytes, row.map(|x| super::pack::byte(x, 1.)));
+    assert_eq!(fake, bytes.map(f32::from));
+}
