@@ -588,24 +588,34 @@ impl NemoSession {
         Ok(())
     }
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<Row> {
-        self.timed(|this| this.prefill_checked(tokens))
+        self.timed(|this| this.forward_checked(tokens, true))
     }
-    fn prefill_checked(&mut self, tokens: &[u32]) -> Result<Row> {
+    pub fn decode(&mut self, token: u32) -> Result<Row> {
+        self.timed(|this| this.forward_checked(&[token], false))
+    }
+    fn forward_checked(&mut self, tokens: &[u32], prefilling: bool) -> Result<Row> {
         self.check(tokens)?;
         let shared = self.graph.shared.clone();
         let mut arena = shared.lock()?;
         self.ensure(&mut arena, tokens.len())?;
         let cache = &mut arena.cache;
-        shared.pool.install(|| self.prefill_inner(cache, tokens))
+        shared
+            .pool
+            .install(|| self.forward_inner(cache, tokens, prefilling))
     }
-    fn prefill_inner(&mut self, cache: &mut Cache, tokens: &[u32]) -> Result<Row> {
+    fn forward_inner(
+        &mut self,
+        cache: &mut Cache,
+        tokens: &[u32],
+        prefilling: bool,
+    ) -> Result<Row> {
         self.window = None;
         for t in tokens.chunks(8) {
             let mut journal = Journal::new();
             journal.resize_with(40, Vec::new);
             let h = match self
                 .graph
-                .trunk(cache, t, &mut self.bank, &mut journal, None)
+                .trunk(cache, t, &mut self.bank, &mut journal, None, prefilling)
             {
                 Ok(h) => h,
                 Err(e) => {
@@ -694,7 +704,14 @@ impl NemoSession {
         journal.resize_with(40, Vec::new);
         let verified = self
             .graph
-            .trunk(cache, &t, &mut self.scratch, &mut journal, Some(&self.bank))
+            .trunk(
+                cache,
+                &t,
+                &mut self.scratch,
+                &mut journal,
+                Some(&self.bank),
+                false,
+            )
             .and_then(|h| Ok((self.head(&h, false)?, h)));
         let (mut rows, h) = match verified {
             Ok(v) => v,

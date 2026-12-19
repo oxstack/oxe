@@ -170,7 +170,15 @@ enum Kind {
 const KNOWN: &[(&str, Kind)] = &[
     (
         "OXE_NEMO_DENSE_QUANT",
-        Kind::Word(&["bf16", "q8_0", "q4_had", "q4_had_agg"]),
+        Kind::Word(&[
+            "bf16",
+            "q8_0",
+            "q4_had",
+            "q4_had_agg",
+            "q4_had_k",
+            "q45_had",
+            "q4_had_head",
+        ]),
     ),
     ("OXE_NEMO_STATS", Kind::Bool01),
     (

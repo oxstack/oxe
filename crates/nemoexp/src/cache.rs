@@ -397,11 +397,19 @@ impl Cache {
         } else {
             self.count.len()
         };
-        self.count[..keys].copy_from_slice(&counts[..keys]);
+        for (dst, &n) in self.count[..keys].iter_mut().zip(&counts[..keys]) {
+            *dst = n / 2;
+        }
     }
     pub fn preload(&mut self, jobs: &[(usize, u32, Expert)]) -> Result<()> {
         use rayon::prelude::*;
         let s = self.s;
+        // Preserve hint order on count ties, even across parallel read chunks.
+        let mut age = self.tick;
+        for &(k, _, _) in jobs {
+            age[self.partition(k)] += 1;
+        }
+        self.tick = age;
         for chunk in jobs.chunks(16) {
             let loaded = self.readers.install(|| {
                 chunk
@@ -412,6 +420,9 @@ impl Cache {
             for ((k, count, _), bytes) in chunk.iter().zip(loaded) {
                 self.admit_image(*k, bytes)?;
                 self.count[*k] = *count;
+                let part = self.partition(*k);
+                self.age[*k] = age[part];
+                age[part] -= 1;
             }
         }
         Ok(())
@@ -533,7 +544,15 @@ impl Cache {
         if missing.is_empty() {
             return Ok(None);
         }
-        stats.misses += missing.len() as u64;
+        let misses = missing.len() as u64;
+        stats.misses += misses;
+        if b == 40 {
+            stats.mtp_misses += misses;
+        } else if stats.prefilling {
+            stats.prefill_misses += misses;
+        } else {
+            stats.decode_misses += misses;
+        }
         let available = limit - slots.len();
         if missing.len() > available {
             let mut victims: Vec<_> = slots

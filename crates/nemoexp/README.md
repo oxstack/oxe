@@ -39,8 +39,18 @@ still submits io_uring requests before the mixer.
   Each 32 weights use 16 packed bytes and one BF16 scale. GDP K, V,
   latent projections and the LM head retain the Wave 4 Q8 policy.
 - `q4_had_agg` extends Q4 to GDP V, latent projections and the LM head.
-  Both Q4 modes use Q8 for eligible BF16 DSA attention and indexer matrices
-  and for routed W1 inputs.
+- `q4_had_k` extends `q4_had` to GDP K only.
+- `q45_had` uses the same GDP K policy as `q4_had_k` and packs the LM head
+  in signed Q5. Each 32 weights use 16 nibble bytes, four sign bytes and
+  one FP16 scale (peak magnitude divided by 15). Four rows form an 88-byte
+  tile. Q4 and Q5 share the rotated Q8 activations. Both support AArch64
+  SDOT and scalar execution.
+- `q4_had_head` extends `q4_had` to the LM head only, using Q4. GDP K/V
+  and latent projections retain the Wave 4 Q8 policy.
+
+All Hadamard modes use Q8 for eligible BF16 DSA attention and indexer
+matrices and for routed W1 inputs. The selected mode determines resident
+memory admission and snapshot compatibility.
 
 Quantization changes logits. Use the same token IDs and prompt schedule
 when comparing backends. Test speculative parity separately within each
@@ -94,12 +104,21 @@ sizes and modification times. Override it with `--flash-hotset FILE` or
 disable it with `--flash-hotset off`. Replay loads up to the current slot
 budget before serving, which can increase startup time. Hit rates depend
 on prompt similarity and memory. Profiles contain no prompt text or KV.
+On replay, `NEMOLF02` counts halve with integer division, including counts
+for evicted experts. Earlier hints get newer initial ages within each
+partition so the coldest rank loses a count tie. Legacy IDs and
+`NEMOLF01` retain their initial counts.
 
 ## Request counters
 
 The Nano server log reports resident hits per routed selection, distinct
 cold loads per trunk position evaluated (including rejected positions),
-routed activation sparsity and MTP acceptance excluding SAM. Timings are
+routed activation sparsity and MTP acceptance excluding SAM.
+`prefill_misses` counts prompt trunk loads, `decode_misses` counts plain
+and speculative verification trunk loads, and `mtp_misses` counts draft
+expert loads. Teacher forcing only appends KV. The three counters sum to total cold loads.
+`decode_misses_per_tok` divides decode loads by evaluated decode trunk
+positions, including rejected positions. Timings are
 wall-clock milliseconds except for four trunk-only nanosecond counters.
 `router_ns` covers scoring and selection before cache submission,
 `latent_proj_ns` combines both latent projections, and `shared_ffn_ns`

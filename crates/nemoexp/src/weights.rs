@@ -245,6 +245,9 @@ pub(crate) enum DenseQuantMode {
     Q8,
     Q4Had,
     Q4HadAgg,
+    Q4HadHead,
+    Q45Had,
+    Q4HadK,
 }
 
 impl DenseQuantMode {
@@ -254,6 +257,9 @@ impl DenseQuantMode {
             Self::Q8 => "q8_0",
             Self::Q4Had => "q4_had",
             Self::Q4HadAgg => "q4_had_agg",
+            Self::Q4HadHead => "q4_had_head",
+            Self::Q45Had => "q45_had",
+            Self::Q4HadK => "q4_had_k",
         }
     }
 }
@@ -262,6 +268,7 @@ enum MatrixPolicy {
     Native,
     PeakQ8,
     Rotated,
+    Q5Had,
 }
 impl DenseQuantMode {
     fn policy(self, key: &str, mixer: Mixer, kind: Kind, cols: usize) -> MatrixPolicy {
@@ -278,13 +285,24 @@ impl DenseQuantMode {
         match self {
             Self::Bf16 => Native,
             Self::Q8 => protected,
-            Self::Q4Had | Self::Q4HadAgg => match key {
-                "ffn_up" | "ffn_down" | "ffn_up_shexp" | "ffn_down_shexp" => Rotated,
-                "attn_output" | "attn_gate" | "attn_q" if mixer == Mixer::Gdp => Rotated,
-                "attn_v" if mixer == Mixer::Gdp && self == Self::Q4HadAgg => Rotated,
-                "ffn_latent_down" | "ffn_latent_up" | "output" if self == Self::Q4HadAgg => Rotated,
-                _ => protected,
-            },
+            Self::Q4Had | Self::Q4HadAgg | Self::Q45Had | Self::Q4HadK | Self::Q4HadHead => {
+                match key {
+                    "ffn_up" | "ffn_down" | "ffn_up_shexp" | "ffn_down_shexp" => Rotated,
+                    "attn_output" | "attn_gate" | "attn_q" if mixer == Mixer::Gdp => Rotated,
+                    "attn_k"
+                        if mixer == Mixer::Gdp && matches!(self, Self::Q4HadK | Self::Q45Had) =>
+                    {
+                        Rotated
+                    }
+                    "output" if self == Self::Q45Had => Q5Had,
+                    "output" if self == Self::Q4HadHead => Rotated,
+                    "attn_v" if mixer == Mixer::Gdp && self == Self::Q4HadAgg => Rotated,
+                    "ffn_latent_down" | "ffn_latent_up" | "output" if self == Self::Q4HadAgg => {
+                        Rotated
+                    }
+                    _ => protected,
+                }
+            }
         }
     }
 }
@@ -325,7 +343,7 @@ fn repack<T: Send>(
                     rows: n,
                     disk: None,
                     packed: Default::default(),
-                    rotated: false,
+                    policy: MatrixPolicy::Native,
                     data: read(t, source, n)?,
                     scales: scale
                         .map(|q| read(q, source, n))
@@ -342,7 +360,7 @@ fn repack<T: Send>(
 }
 
 pub(crate) struct Matrix {
-    rotated: bool,
+    policy: MatrixPolicy,
     disk: Option<Span>,
     packed: q8::Packed,
     kind: Kind,
@@ -487,8 +505,11 @@ impl Matrix {
     pub fn project(&self, input: &q8::Shared<'_>, rows: usize, buffers: &mut Buffers) -> Batch {
         let x = input.rows;
         let rows = rows.min(self.rows);
-        if self.rotated {
-            return crate::q4::project(input, &self.data, rows, buffers);
+        if self.policy == MatrixPolicy::Q5Had {
+            return crate::q4::project::<true>(input, &self.data, rows, buffers);
+        }
+        if self.policy == MatrixPolicy::Rotated {
+            return crate::q4::project::<false>(input, &self.data, rows, buffers);
         }
         if !self.packed.codes.is_empty() {
             return input.project(&self.packed, rows, buffers);
@@ -645,6 +666,7 @@ impl Files {
                 let blocks = r.checked_mul(c / 32).ok_or("block count overflow")?;
                 let bytes = match policy {
                     MatrixPolicy::Rotated => blocks.checked_mul(crate::q4::BYTES),
+                    MatrixPolicy::Q5Had => blocks.checked_mul(crate::q5::BYTES),
                     MatrixPolicy::PeakQ8 => blocks.checked_mul(34),
                     MatrixPolicy::Native if disk => Some(0),
                     MatrixPolicy::Native if vector || expand_router => {
@@ -663,9 +685,9 @@ impl Files {
                 let mut m = Matrix {
                     kind: t.kind,
                     packed: Default::default(),
-                    rotated: policy == MatrixPolicy::Rotated,
+                    policy,
                     disk: disk.then(|| t.span.clone()),
-                    data: if disk || policy == MatrixPolicy::Rotated {
+                    data: if disk || matches!(policy, MatrixPolicy::Rotated | MatrixPolicy::Q5Had) {
                         vec![]
                     } else {
                         t.span.read(false)?
@@ -680,7 +702,13 @@ impl Files {
                 };
                 let rank = (self.st && matches!(op, Rank)).then_some(s.heads);
 
-                if m.rotated {
+                if policy == MatrixPolicy::Q5Had {
+                    let stride = c / 32 * crate::q5::BYTES;
+                    let mut data = vec![0; bytes];
+                    repack(t, scale, rank, &m, &mut data, stride, crate::q5::pack_row)?;
+                    crate::q5::interleave(&mut data, c);
+                    m.data = data;
+                } else if policy == MatrixPolicy::Rotated {
                     let stride = c / 32 * crate::q4::BYTES;
                     let mut data = vec![0; bytes];
                     repack(t, scale, rank, &m, &mut data, stride, crate::q4::pack_row)?;
@@ -880,7 +908,10 @@ fn dense_mode(value: Option<&str>) -> Result<DenseQuantMode> {
         Some("q8_0") => Ok(DenseQuantMode::Q8),
         Some("q4_had") => Ok(DenseQuantMode::Q4Had),
         Some("q4_had_agg") => Ok(DenseQuantMode::Q4HadAgg),
-        _ => Err("expected OXE_NEMO_DENSE_QUANT=bf16|q8_0|q4_had|q4_had_agg".into()),
+        Some("q4_had_head") => Ok(DenseQuantMode::Q4HadHead),
+        Some("q45_had") => Ok(DenseQuantMode::Q45Had),
+        Some("q4_had_k") => Ok(DenseQuantMode::Q4HadK),
+        _ => Err("expected OXE_NEMO_DENSE_QUANT=bf16|q8_0|q4_had|q4_had_agg|q4_had_k|q45_had|q4_had_head".into()),
     }
 }
 
@@ -946,7 +977,7 @@ pub(crate) fn bench_matrix(rows: usize, cols: usize) -> Matrix {
     }
     .interleave(cols);
     Matrix {
-        rotated: false,
+        policy: MatrixPolicy::Native,
         disk: None,
         packed,
         kind: Kind::Bfloat,
@@ -959,7 +990,7 @@ pub(crate) fn bench_matrix(rows: usize, cols: usize) -> Matrix {
 #[cfg(test)]
 pub(crate) fn bench_decay(rows: usize, cols: usize) -> Matrix {
     Matrix {
-        rotated: false,
+        policy: MatrixPolicy::Native,
         disk: None,
         packed: Default::default(),
         kind: Kind::Bfloat,
@@ -1003,13 +1034,11 @@ fn bf16_router_matches_expanded_fp32_bits() {
 
 #[test]
 fn q4_policy() {
+    use DenseQuantMode::*;
     use MatrixPolicy::*;
-    for mode in [DenseQuantMode::Q4Had, DenseQuantMode::Q4HadAgg] {
-        let protected = if mode == DenseQuantMode::Q4Had {
-            PeakQ8
-        } else {
-            Rotated
-        };
+    for mode in [Q4Had, Q4HadAgg, Q4HadK, Q4HadHead, Q45Had] {
+        assert_eq!(dense_mode(Some(mode.name())).unwrap(), mode);
+        let protected = if mode != Q4HadAgg { PeakQ8 } else { Rotated };
         let policy = |key, mixer| mode.policy(key, mixer, Kind::Bfloat, 3072);
         for key in [
             "attn_q",
@@ -1039,13 +1068,58 @@ fn q4_policy() {
         ] {
             assert_eq!(policy(key, Mixer::Gdp), Rotated);
         }
-        for key in ["attn_v", "ffn_latent_down", "ffn_latent_up", "output"] {
+        for key in ["attn_v", "ffn_latent_down", "ffn_latent_up"] {
             assert_eq!(policy(key, Mixer::Gdp), protected);
         }
-        assert_eq!(policy("attn_k", Mixer::Gdp), PeakQ8);
+        assert_eq!(
+            policy("attn_k", Mixer::Gdp),
+            if matches!(mode, Q4HadK | Q45Had) {
+                Rotated
+            } else {
+                PeakQ8
+            }
+        );
+        assert_eq!(
+            policy("output", Mixer::Gdp),
+            match mode {
+                Q4HadHead | Q4HadAgg => Rotated,
+                Q45Had => Q5Had,
+                _ => PeakQ8,
+            }
+        );
         assert_eq!(
             mode.policy("attn_output", Mixer::Gdp, Kind::Bfloat, 8),
             Native
         );
+    }
+}
+
+#[test]
+fn q5_policy() {
+    use DenseQuantMode::*;
+    for mixer in [Mixer::Gdp, Mixer::Dsa] {
+        for kind in [Kind::Bfloat, Kind::Half, Kind::Float] {
+            assert_eq!(
+                Q45Had.policy("output", mixer, kind, 3072),
+                MatrixPolicy::Q5Had
+            );
+            assert_eq!(
+                Q45Had.policy("output", mixer, kind, 31),
+                MatrixPolicy::Native
+            );
+            for key in [
+                "attn_k",
+                "attn_q",
+                "attn_v",
+                "ffn_latent_up",
+                "ffn_down",
+                "indexer.attn_k",
+            ] {
+                assert_eq!(
+                    Q45Had.policy(key, mixer, kind, 3072),
+                    Q4HadK.policy(key, mixer, kind, 3072)
+                );
+            }
+        }
     }
 }
