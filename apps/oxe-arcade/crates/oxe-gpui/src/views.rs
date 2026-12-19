@@ -1710,10 +1710,19 @@ impl OxeArcadeView {
                 let _ = v.save(|s| s.multi_stream = !s.multi_stream);
             }))
             .child(label("Let local chats and agents take turns. Applies on the next engine start.", p.secondary))
-            .child(key(p, toggle("Self-training drafter (opt-in)", self.settings.online_distill), self.settings.online_distill, cx, |v, _, _| {
-                let _ = v.save(|s| s.online_distill = !s.online_distill);
+            .child(label("Self-training drafter · NemoChonk and Qwen4", p.secondary))
+            .child(row().children([("Auto (fast only)", None), ("On", Some(true)), ("Off", Some(false))].map(|(name, choice)| {
+                key(p, name, self.settings.online_distill == choice, cx, move |v, _, _| {
+                    let _ = v.save(|s| s.online_distill = choice);
+                })
+            })))
+            .child(label("Requires a VTCM pack. Restart serving to apply. Stop serving before reset.", p.secondary))
+            .child(key(p, "Reset learned drafter", false, cx, |v, _, _| {
+                v.note = match oxe_control::settings::reset_drafter() {
+                    Ok(n) => format!("Removed {n} cached drafter packs."),
+                    Err(e) => format!("Could not reset learned drafter. {e}"),
+                };
             }))
-            .child(label("Requires a Nemo VTCM drafter. Saves personalized weights locally after restart.", p.secondary))
             .child(self.tools(cx))
             .child(self.agent_settings(cx))
             .children(self.desktop.as_ref().map(|d| {
@@ -2042,15 +2051,15 @@ mod tests {
         assert!(!settings.multi_stream);
         commit_settings(
             &mut settings,
-            |s| s.online_distill = !s.online_distill,
+            |s| s.online_distill = Some(true),
             |old, next| {
-                assert!(!old.online_distill);
+                assert_eq!(old.online_distill, None);
                 assert_eq!(serde_json::to_value(next).unwrap()["online_distill"], true);
                 Ok(())
             },
         )
         .unwrap();
-        assert!(settings.online_distill);
+        assert_eq!(settings.online_distill, Some(true));
     }
 
     #[test]

@@ -217,6 +217,10 @@ pub trait Engine: Send + 'static {
     fn prefill_limit(&self) -> usize {
         usize::MAX
     }
+    /// Request policy, independent of temporary strict prompt-copy probes.
+    fn set_distill_mode(&mut self, _mode: FastMode) {}
+    /// All stop conditions have been applied and the last burst is final.
+    fn finish_decode(&mut self) {}
     /// Emit backend-specific request timing, when available.
     fn report_stats(&self) {}
     fn time_sampling(&self) -> bool {

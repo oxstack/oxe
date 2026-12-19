@@ -12,6 +12,8 @@ pub mod qwen4_batch;
 pub mod route_repair;
 #[path = "spec_tree.rs"]
 mod spec_tree;
+#[path = "qwen4_vdraft.rs"]
+mod vdraft;
 
 use model::dflash::horizon;
 
@@ -3008,6 +3010,7 @@ pub struct Qwen4Engine {
     logits_dirty_row: Option<usize>,
     state_id: Option<String>,
     arith_id: String,
+    vdraft: Option<Box<vdraft::Draft>>,
     spec_enabled: bool,
     strict_greedy: bool,
     mtp: Option<Qwen4Mtp>,
@@ -3782,6 +3785,12 @@ impl Qwen4Engine {
             // Per-node dispatch bypasses the normal executor. Keep diagnostic KV private.
             state_id: if profile_graph { None } else { state_id },
             arith_id,
+            vdraft: if spec_depth > 0 {
+                vdraft::Draft::configured(effective_npu_mode.is_none(), qwen4exp::model::N_VOCAB)
+                    .map_err(EngineError)?
+            } else {
+                None
+            },
             spec_enabled: spec_depth > 0,
             strict_greedy: false,
             pending_history: false,
@@ -4098,6 +4107,9 @@ impl Qwen4Engine {
         quiet: bool,
         mut winner: Option<&mut u32>,
     ) -> Result<()> {
+        // Pause the shared idle worker for prefill as well as single-token decode.
+        let bank = self.vdraft.as_ref().and_then(|d| d.bank.clone());
+        let _active = bank.as_ref().and_then(|b| b.enter());
         self.bind_lookup();
         debug_assert!(winner.is_none() || (!quiet && tokens.len() == 1));
         if tokens.is_empty()
@@ -4163,6 +4175,9 @@ impl Qwen4Engine {
         quiet: bool,
         mut winner: Option<&mut u32>,
     ) -> Result<()> {
+        if let Some(d) = &mut self.vdraft {
+            d.settle(self.ctx.pos());
+        }
         // Any plain decode or prefill invalidates the prior speculative verify rewind window.
         self.spec_win.invalidate();
         let cur_pos = self.ctx.pos();
@@ -4293,9 +4308,14 @@ impl Qwen4Engine {
                     *out = crate::sampling::argmax(&self.logits);
                 }
             } else {
-                self.ctx
-                    .decode(&ids, n_threads, &mut self.logits, None)
-                    .map_err(EngineError)?;
+                if ids.len() == 1 && self.vdraft.as_ref().is_some_and(|d| d.enabled()) {
+                    self.spec_hbuf.resize(self.ctx.h_dim(), 0.);
+                    self.ctx
+                        .decode_h(&ids, n_threads, &mut self.logits, &mut self.spec_hbuf)
+                } else {
+                    self.ctx.decode(&ids, n_threads, &mut self.logits, None)
+                }
+                .map_err(EngineError)?;
             }
             if ids.len() == 1 {
                 self.spec_cost
@@ -4658,6 +4678,28 @@ impl Qwen4Engine {
                     surv,
                     surv,
                     0.0f64,
+                )
+            } else if let Some(ids) = self
+                .vdraft
+                .as_mut()
+                .and_then(|d| d.propose(pos, token, sam_max_draft))
+            {
+                for (i, &id) in ids.iter().enumerate() {
+                    vtoks[i + 1] = id as i32;
+                    parents[i + 1] = i as i32;
+                }
+                let surv = [1.; qwen4exp::mtp_graph::MAX_VERIFY];
+                (
+                    model::dflash::DraftArm::LinearCopy,
+                    ids.len(),
+                    None,
+                    false,
+                    false,
+                    None,
+                    0,
+                    surv,
+                    surv,
+                    0.,
                 )
             } else {
                 let guard_dec = if adaptive {
@@ -5687,7 +5729,10 @@ impl Qwen4Engine {
         rank: i32,
         choose: &mut dyn FnMut(usize, &[f32], Option<u32>) -> u32,
     ) -> Result<Option<(Vec<u32>, Vec<Vec<f32>>)>> {
-        if self.dflash2.is_none() && self.mtp.is_none() {
+        if self.dflash2.is_none()
+            && self.mtp.is_none()
+            && !self.vdraft.as_ref().is_some_and(|d| d.enabled())
+        {
             return Ok(None);
         }
         let rank = if !retain_logits
@@ -5719,12 +5764,48 @@ impl Qwen4Engine {
         rank: i32,
         sampler: Option<&mut crate::sampling::Sampler>,
     ) -> Result<Option<SpecCycle>> {
-        self.run_spec_cycle_inner(triple, token, need_all_logits, choose, rank, sampler)
+        // Auto retains its worker after a fast turn. Strict verification must
+        // pause it too, even though proposals and capture are disabled.
+        let bank = self.vdraft.as_mut().and_then(|d| {
+            d.settle(self.ctx.pos());
+            d.bank.clone()
+        });
+        let _active = bank.as_ref().and_then(|b| b.enter());
+        let training = self.vdraft.as_ref().is_some_and(|d| d.training());
+        let result = self
+            .run_spec_cycle_inner(
+                triple,
+                token,
+                need_all_logits || training,
+                choose,
+                if training { 0 } else { rank },
+                sampler,
+            )
             .inspect_err(|_| {
                 if let Some(m) = &mut self.mtp {
                     m.invalidate();
                 }
-            })
+            })?;
+        if let (Some(d), Some((extra, count, _))) = (&mut self.vdraft, &result) {
+            if d.enabled() {
+                let h = self.ctx.h_dim();
+                let v = self.logits.len();
+                for i in 0..*count {
+                    let lane = self.spec_win.node_at(i);
+                    let seed = if i == 0 { token } else { extra[i - 1] };
+                    d.stage(
+                        seed,
+                        &self.spec_hbuf[lane * h..][..h],
+                        if training {
+                            &self.spec_lbuf[lane * v..][..v]
+                        } else {
+                            &[]
+                        },
+                    );
+                }
+            }
+        }
+        Ok(result)
     }
 
     fn run_spec_cycle_inner(
@@ -5855,6 +5936,7 @@ impl Qwen4Engine {
         // sources after drawing it. Only earlier draws influence the next depth.
         let mut laws = Vec::new();
         let mut used_pl = false;
+        let mut used_vtcm = false;
         let mut ran_mtp_root = false;
         let mut greedy_bins = [0; 4];
         let mut greedy_len = 0;
@@ -5951,6 +6033,17 @@ impl Qwen4Engine {
                 parents[i] = (i - 1) as i32;
             }
             n_nodes = 16;
+        } else if let Some(ids) = self
+            .vdraft
+            .as_mut()
+            .and_then(|d| d.propose(pos, token, max_draft))
+        {
+            for (i, &id) in ids.iter().enumerate() {
+                vtoks[i + 1] = id as i32;
+                parents[i + 1] = i as i32;
+            }
+            n_nodes += ids.len();
+            used_vtcm = true;
         } else if let Some((width, depth)) = experiment {
             let started = std::time::Instant::now();
             let mut ids = [0; 3];
@@ -6641,7 +6734,7 @@ impl Qwen4Engine {
                 &parents[..n],
                 n,
                 |cur| am[cur] as u32,
-                if triple.is_some() || used_pl {
+                if triple.is_some() || used_pl || used_vtcm {
                     0.0
                 } else {
                     self.fast_relax_delta
@@ -6687,9 +6780,11 @@ impl Qwen4Engine {
         }
         // The generation queue stages the suffix until consume_spec_token.
         self.observe_workspace_sam(&[token]);
-        self.lookup
-            .race
-            .observe(&copies, selected.filter(|_| triple.is_none()), &argmaxes);
+        self.lookup.race.observe(
+            &copies,
+            selected.filter(|_| triple.is_none() && !used_vtcm),
+            &argmaxes,
+        );
 
         self.spec_drafted += n_drafts as u64;
         self.spec_accepted += accepted as u64;
@@ -6815,6 +6910,14 @@ impl Engine for Qwen4Engine {
         self.strict_greedy = enabled;
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         self.ctx.set_metal_strict_greedy(enabled);
+    }
+    fn set_distill_mode(&mut self, mode: FastMode) {
+        if let Some(d) = &mut self.vdraft {
+            d.mode(mode.is_fast());
+            if let Some(m) = self.mtp.as_ref().filter(|m| m.synced) {
+                d.prime(self.ctx.pos(), &m.pending_h);
+            }
+        }
     }
     fn set_decode_mode(&mut self, mode: FastMode) {
         self.set_fast_mode(mode);
@@ -7039,7 +7142,16 @@ impl Engine for Qwen4Engine {
             eprintln!("qwen4-npu: released Hexagon FastRPC CDSP sessions");
         }
     }
+    fn finish_decode(&mut self) {
+        if let Some(d) = &mut self.vdraft {
+            d.settle(self.ctx.pos());
+            d.reset();
+        }
+    }
     fn reset(&mut self) {
+        if let Some(d) = &mut self.vdraft {
+            d.reset();
+        }
         self.repair = None;
         self.extent = None;
         self.ctx.clear();
@@ -7088,7 +7200,7 @@ impl Engine for Qwen4Engine {
         }
     }
     fn decode_argmax(&mut self, token: u32) -> Result<u32> {
-        if !self._model.plane_head_eligible() {
+        if self.vdraft.as_ref().is_some_and(|d| d.enabled()) || !self._model.plane_head_eligible() {
             return self.decode(token).map(crate::sampling::argmax);
         }
         let mut winner = 0;
@@ -7101,6 +7213,10 @@ impl Engine for Qwen4Engine {
     }
     fn decode(&mut self, token: u32) -> Result<&[f32]> {
         self.prefill_inner(&[token], false, None)?;
+        if let Some(d) = self.vdraft.as_mut().filter(|d| d.enabled()) {
+            d.stage(token, &self.spec_hbuf, &self.logits);
+            d.settle(self.ctx.pos());
+        }
         if let Some(req) = self.extent.as_mut() {
             req.start();
             req.commit(1, &[0], &[]);
@@ -7177,12 +7293,18 @@ impl Engine for Qwen4Engine {
     }
 
     fn prefill(&mut self, tokens: &[u32]) -> Result<&[f32]> {
+        if let Some(d) = &mut self.vdraft {
+            d.reset();
+        }
         self.repair = None;
         self.extent = None;
         self.prefill_inner(tokens, false, None)?;
         Ok(&self.logits)
     }
     fn prefill_quiet(&mut self, tokens: &[u32]) -> Result<()> {
+        if let Some(d) = &mut self.vdraft {
+            d.reset();
+        }
         self.repair = None;
         self.extent = None;
         self.prefill_inner(tokens, true, None)
@@ -7377,6 +7499,9 @@ impl Engine for Qwen4Engine {
         }
         self.lookup.truncate(self.ctx.pos());
         self.spec_win.complete_rewind(keep);
+        if let Some(d) = &mut self.vdraft {
+            d.rewind(keep);
+        }
         if let Some(df) = &mut self.dflash2 {
             let new_pos = self.ctx.pos();
             df.model.rewind(new_pos);
@@ -7449,6 +7574,9 @@ impl Engine for Qwen4Engine {
         self.snapshot_into(old.rec)
     }
     fn restore(&mut self, s: &Self::Snapshot) -> Result<()> {
+        if let Some(d) = &mut self.vdraft {
+            d.reset();
+        }
         let prev_pos = self.ctx.pos();
         self.ctx
             .restore_recurrent(s.pos, &s.rec)
@@ -7563,6 +7691,9 @@ impl Engine for Qwen4Engine {
         write_qwen4_snap(w, pos, &rec, &toks, Qwen4SnapMtp::None)
     }
     fn snap_load(&mut self, r: &mut dyn Read, n_pos: usize) -> Result<()> {
+        if let Some(d) = &mut self.vdraft {
+            d.reset();
+        }
         if n_pos > self.context {
             return Err(EngineError(
                 "Qwen4 segmented snapshot exceeds context".into(),
@@ -7683,6 +7814,9 @@ impl Engine for Qwen4Engine {
     }
     #[expect(clippy::chunks_exact_to_as_chunks)]
     fn load_state(&mut self, r: &mut dyn Read, n_pos: usize) -> Result<()> {
+        if let Some(d) = &mut self.vdraft {
+            d.reset();
+        }
         let expected = self
             .ctx
             .compact_bytes_at(n_pos, self.context)

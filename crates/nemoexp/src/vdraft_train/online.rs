@@ -23,7 +23,7 @@ struct Sample {
 }
 
 // Stable lower-id tie break, no full-vocabulary scratch.
-pub(crate) fn capture(edge: &mut Edge, seed: u32, row: &[f32]) {
+pub fn capture(edge: &mut Edge, seed: u32, row: &[f32]) {
     edge.seed = seed;
     edge.top.fill((u32::MAX, f32::NEG_INFINITY));
     for (id, &x) in row.iter().enumerate() {
@@ -36,8 +36,26 @@ pub(crate) fn capture(edge: &mut Edge, seed: u32, row: &[f32]) {
     }
 }
 
+// The worker scores only live committed examples on the currently published
+// quantized pack. Replay never votes. One bit per observation, oldest first out.
+#[derive(Default)]
+struct Agreement {
+    hits: u64,
+    count: u8,
+    live: bool,
+}
+impl Agreement {
+    fn observe(&mut self, hit: bool) -> bool {
+        self.hits = (self.hits << 1) | u64::from(hit);
+        self.count = (self.count + 1).min(64);
+        self.live = self.count == 64 && self.hits.count_ones() >= if self.live { 10 } else { 16 };
+        self.live
+    }
+}
+
 #[derive(Default)]
 struct State {
+    live: AtomicBool,
     active: AtomicUsize,
     activity: AtomicU64,
     stop: AtomicBool,
@@ -54,7 +72,7 @@ pub(crate) struct Online {
     tx: SyncSender<Sample>,
     worker: Option<thread::JoinHandle<()>>,
 }
-pub(crate) struct Active<'a>(&'a State);
+pub struct Active<'a>(&'a State);
 impl Drop for Active<'_> {
     fn drop(&mut self) {
         self.0.activity.fetch_add(1, Release);
@@ -63,8 +81,22 @@ impl Drop for Active<'_> {
 }
 
 impl Online {
-    pub(crate) fn configured(pack: &mut OxvdPack) -> Result<Self> {
-        let interval = std::env::var("OXE_NEMO_ONLINE_DISTILL_INTERVAL").unwrap_or_default();
+    pub(crate) fn live(&self) -> bool {
+        self.state.live.load(Acquire)
+    }
+    #[cfg(all(test, feature = "npu-prefill"))]
+    pub(crate) fn simulate_agreement(&self, hits: &[bool]) {
+        let mut gate = Agreement::default();
+        for &hit in hits {
+            gate.observe(hit);
+        }
+        self.state.live.store(gate.live, Release);
+    }
+    pub(crate) fn configured(
+        pack: &OxvdPack,
+        interval: &str,
+        save: Option<std::ffi::OsString>,
+    ) -> Result<Self> {
         let interval = if interval.is_empty() {
             256
         } else {
@@ -74,9 +106,7 @@ impl Online {
                 .filter(|n| (1..=65536).contains(n))
                 .ok_or("invalid online interval")?
         };
-        let save = std::env::var_os("OXE_NEMO_ONLINE_DISTILL_SAVE")
-            .filter(|p| !p.is_empty())
-            .map(PathBuf::from);
+        let save = save.filter(|p| !p.is_empty()).map(PathBuf::from);
         if let Some(path) = &save {
             if !path.is_absolute() {
                 return Err("expected absolute online save path".into());
@@ -89,24 +119,26 @@ impl Online {
                 if saved.vocab_map != pack.vocab_map {
                     return Err("online shortlist mismatch".into());
                 }
-                *pack = saved;
+                let online = Self::start(saved.to_bytes(), interval, save)?;
+                *online.state.pack.lock().unwrap() = Some(Arc::new(saved));
+                online.state.generation.store(1, Release);
+                return Ok(online);
             }
         }
         Self::start(pack.to_bytes(), interval, save)
     }
     fn start(bytes: Vec<u8>, interval: usize, save: Option<PathBuf>) -> Result<Self> {
-        let model = resume(&bytes)?;
         let state = Arc::new(State::default());
         let (tx, rx) = sync_channel(CAPACITY);
         // All nested SIMD trainer parallel iterators stay on this single worker.
         let mut worker = None;
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(1)
-            .panic_handler(|_| eprintln!("Nano online training stopped after worker failure"))
+            .panic_handler(|_| eprintln!("VTCM online training stopped after worker failure"))
             .spawn_handler(|builder| {
                 worker = Some(
                     thread::Builder::new()
-                        .name("nemo-distill".into())
+                        .name("vdraft-distill".into())
                         .stack_size(4 << 20)
                         .spawn(move || {
                             #[cfg(target_os = "linux")]
@@ -119,7 +151,16 @@ impl Online {
             .build()
             .map_err(|e| e.to_string())?;
         let s = state.clone();
-        pool.spawn(move || run(&s, rx, model, bytes, interval, save));
+        pool.spawn(move || {
+            // Unpack and allocate Adam state at worker priority, off the first decode.
+            if !s.idle() {
+                return;
+            }
+            match resume(&bytes) {
+                Ok(model) => run(&s, rx, model, bytes, interval, save),
+                Err(e) => eprintln!("VTCM online training unavailable: {e}"),
+            }
+        });
         Ok(Self { state, tx, worker })
     }
     pub(crate) fn enter(&self) -> Active<'_> {
@@ -154,13 +195,14 @@ impl Online {
         let s = &self.state;
         format!(
             " online_steps={} online_swaps={} online_dropped={} online_rejected_updates={} \
-             online_ema_loss={:.5} online_generation={}",
+             online_ema_loss={:.5} online_generation={} online_live={}",
             s.steps.load(Relaxed),
             s.swaps.load(Relaxed),
             s.dropped.load(Relaxed),
             s.rejected.load(Relaxed),
             f64::from_bits(s.ema.load(Relaxed)),
-            s.generation.load(Acquire)
+            s.generation.load(Acquire),
+            self.live()
         )
     }
 }
@@ -241,7 +283,7 @@ impl State {
         let pack = Arc::new(OxvdPack::from_bytes(bytes)?);
         if let Some(path) = save {
             if persist(path, bytes).is_err() {
-                eprintln!("Nano online drafter save failed");
+                eprintln!("VTCM online drafter save failed");
             }
         }
         let mut slot = self.pack.lock().map_err(|_| "online slot poisoned")?;
@@ -265,8 +307,24 @@ fn run(
     let mut ema = None;
     let mut checkpoint = None;
     let mut rng = 17u64;
+    let mut agreement = Agreement::default();
+    let mut published = None;
     while s.idle() {
         let Ok(sample) = rx.try_recv() else { continue };
+        if sample.h.iter().all(|x| x.is_finite()) && sample.edge.top[0].1.is_finite() {
+            if published.is_none() {
+                let Ok(eval) = Trainer::load(&good) else {
+                    return;
+                };
+                published = Some(eval);
+            }
+            let hit = published
+                .as_mut()
+                .unwrap()
+                .accepted(&sample.h, std::slice::from_ref(&sample.edge))
+                == Ok(1);
+            s.live.store(agreement.observe(hit), Release);
+        }
         if model.index(sample.edge.seed) == super::V
             || model.index(sample.edge.top[0].0) == super::V
         {
@@ -291,9 +349,10 @@ fn run(
             if pending >= interval && s.idle() {
                 let bytes = model.export()?;
                 s.pause()?;
+                drop(published.take());
                 let mut eval = Trainer::load(&bytes)?;
                 let loss = eval.score(&sample.h, std::slice::from_ref(&sample.edge))?;
-                drop(eval);
+                // Reuse this evaluator only after the snapshot passes all guards.
                 stable(ema, loss)?;
                 if checkpoint.is_some_and(|m: f64| ema.unwrap() > m * 2. + 2.) {
                     return Err("divergent online EMA".into());
@@ -303,6 +362,7 @@ fn run(
                 }
                 s.publish(&bytes, save.as_deref())?;
                 checkpoint = ema;
+                published = Some(eval);
                 good = bytes;
                 pending = 0;
             }
@@ -335,6 +395,22 @@ mod tests {
     use super::*;
     use std::time::Instant;
 
+    #[test]
+    fn shadow_warmup_and_hysteresis() {
+        let mut gate = Agreement::default();
+        for _ in 0..63 {
+            assert!(!gate.observe(true));
+        }
+        assert!(gate.observe(true));
+        for _ in 0..54 {
+            assert!(gate.observe(false));
+        }
+        assert!(!gate.observe(false));
+        for _ in 0..15 {
+            assert!(!gate.observe(true));
+        }
+        assert!(gate.observe(true));
+    }
     #[test]
     fn bounded_while_paused() {
         let (tx, _rx) = sync_channel(CAPACITY);

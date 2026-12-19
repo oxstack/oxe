@@ -166,6 +166,34 @@ enum Kind {
     Any,
 }
 
+const VTCM_PACK: Kind = Kind::Check(|v| {
+    let path = std::path::Path::new(v);
+    if !path
+        .metadata()
+        .is_ok_and(|m| m.is_file() && m.len() == 6_926_464)
+    {
+        return Err("expected a regular 6,926,464-byte OXVD01 pack".into());
+    }
+    #[cfg(feature = "npu-prefill")]
+    oxn::vdraft::OxvdPack::from_file(path)?;
+    Ok(())
+});
+const ONLINE_SAVE: Kind = Kind::Check(|v| {
+    let path = std::path::Path::new(v);
+    if !path.is_absolute()
+        || path.file_name().is_none()
+        || path
+            .symlink_metadata()
+            .is_ok_and(|m| !m.is_file() || m.len() != 6_926_464)
+    {
+        return Err("expected absolute path to a new or existing OXVD01 pack".into());
+    }
+    Ok(())
+});
+const ONLINE_MODE: Kind = Kind::Check(|v| match v {
+    "0" | "1" | "auto" => Ok(()),
+    _ => Err("expected 0, 1 or auto".into()),
+});
 const MTP_CONFIDENCE: Kind = Kind::Check(|v| {
     v.parse::<f32>()
         .ok()
@@ -203,41 +231,17 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_NEMO_LAN_BUSY_POLL_US", Kind::Uint(0, 100)),
     ("OXE_NEMO_FLEET_SPEC_AHEAD", Kind::Bool01),
     ("OXE_NEMO_STATS", Kind::Bool01),
-    ("OXE_NEMO_ONLINE_DISTILL", Kind::Bool01),
+    ("OXE_NEMO_ONLINE_DISTILL", ONLINE_MODE),
+    ("OXE_QWEN4_ONLINE_DISTILL", ONLINE_MODE),
+    ("OXE_QWEN4_ONLINE_DISTILL_INTERVAL", Kind::Uint(1, 65536)),
     ("OXE_NEMO_ONLINE_DISTILL_INTERVAL", Kind::Uint(1, 65536)),
-    (
-        "OXE_NEMO_ONLINE_DISTILL_SAVE",
-        Kind::Check(|v| {
-            let path = std::path::Path::new(v);
-            if !path.is_absolute()
-                || path.file_name().is_none()
-                || path
-                    .symlink_metadata()
-                    .is_ok_and(|m| !m.is_file() || m.len() != 6_926_464)
-            {
-                return Err("expected absolute path to a new or existing OXVD01 pack".into());
-            }
-            Ok(())
-        }),
-    ),
+    ("OXE_NEMO_ONLINE_DISTILL_SAVE", ONLINE_SAVE),
+    ("OXE_QWEN4_ONLINE_DISTILL_SAVE", ONLINE_SAVE),
     ("OXE_NEMO_DRAFT_VOCAB", Kind::Uint(0, u64::MAX)),
     ("OXE_NEMO_MTP_ADAPTIVE_VOCAB", Kind::Uint(0, u64::MAX)),
     ("OXE_NEMO_LMHEAD_EARLY_DROP", Kind::Bool01),
-    (
-        "OXE_NEMO_VTCM_DRAFTER",
-        Kind::Check(|v| {
-            let path = std::path::Path::new(v);
-            if !path
-                .metadata()
-                .is_ok_and(|m| m.is_file() && m.len() == 6_926_464)
-            {
-                return Err("expected a regular 6,926,464-byte OXVD01 pack".into());
-            }
-            #[cfg(feature = "npu-prefill")]
-            oxn::vdraft::OxvdPack::from_file(path)?;
-            Ok(())
-        }),
-    ),
+    ("OXE_NEMO_VTCM_DRAFTER", VTCM_PACK),
+    ("OXE_QWEN4_VTCM_DRAFTER", VTCM_PACK),
     ("OXE_NEMO_HMX_DSA", Kind::Bool01),
     ("OXE_NEMO_SPIN_POOL", Kind::Bool01),
     ("OXE_NEMO_REGISTERED_IO", Kind::Bool01),
@@ -602,7 +606,13 @@ fn check_one(name: &str, kind: Kind, v: &str) -> Result<serde_json::Value, Strin
     }
     // Match metal_option in flash_graph.cpp, including vertical tabs.
     let t = match name {
-        "OXE_NEMO_VTCM_DRAFTER" | "OXE_NEMO_ONLINE_DISTILL_SAVE" | "OXE_NEMO_HMX_DSA" => v,
+        "OXE_QWEN4_VTCM_DRAFTER"
+        | "OXE_QWEN4_ONLINE_DISTILL_SAVE"
+        | "OXE_QWEN4_ONLINE_DISTILL"
+        | "OXE_NEMO_ONLINE_DISTILL"
+        | "OXE_NEMO_VTCM_DRAFTER"
+        | "OXE_NEMO_ONLINE_DISTILL_SAVE"
+        | "OXE_NEMO_HMX_DSA" => v,
         "OXE_METAL" | "OXE_METAL_RESIDENT" | "OXE_METAL_QWEN_PREFILL" | "OXE_METAL_QWEN_STEP" => {
             v.trim_matches(|c: char| c.is_ascii_whitespace() || c == '\x0b')
         }
@@ -610,7 +620,15 @@ fn check_one(name: &str, kind: Kind, v: &str) -> Result<serde_json::Value, Strin
     };
     // an empty value is read as unset (the default) by the number and word readers; not by the 0/1 switches
     // (`v != "0"`: empty = ON, which is not the default of OXE_PF_GROUP_UNALIGNED): those must say 0 or 1
-    if t.is_empty() && name != "OXE_NEMO_VTCM_DRAFTER" && !matches!(kind, Kind::Any | Kind::Bool01)
+    if t.is_empty()
+        && !matches!(
+            name,
+            "OXE_NEMO_VTCM_DRAFTER"
+                | "OXE_QWEN4_VTCM_DRAFTER"
+                | "OXE_NEMO_ONLINE_DISTILL"
+                | "OXE_QWEN4_ONLINE_DISTILL"
+        )
+        && !matches!(kind, Kind::Any | Kind::Bool01)
     {
         return Ok(J::String("default".into()));
     }
@@ -788,6 +806,11 @@ fn nano_accelerator_settings() {
     }
     assert_eq!(check("OXE_NEMO_ONLINE_DISTILL_SAVE", "relative"), 1);
     assert_eq!(check("OXE_NEMO_ONLINE_DISTILL", "true"), 1);
+    assert_eq!(check("OXE_QWEN4_ONLINE_DISTILL", "auto"), 0);
+    assert_eq!(check("OXE_QWEN4_ONLINE_DISTILL", "true"), 1);
+    assert_eq!(check("OXE_QWEN4_ONLINE_DISTILL_INTERVAL", "0"), 1);
+    assert_eq!(check("OXE_QWEN4_ONLINE_DISTILL_SAVE", "relative"), 1);
+    assert_eq!(check("OXE_QWEN4_VTCM_DRAFTER", ""), 1);
     let short = tempfile::NamedTempFile::new().unwrap();
     for v in ["", ".", short.path().to_str().unwrap()] {
         assert_eq!(check("OXE_NEMO_VTCM_DRAFTER", v), 1)

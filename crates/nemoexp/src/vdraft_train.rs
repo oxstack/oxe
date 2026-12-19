@@ -1,8 +1,12 @@
 //! In-process Nano distillation. The tape stores only three positions.
 //! Weight gradients are rank <= 3 plus sparse tied embedding contributions.
 //! Reconstruct them one row at a time for clipping and AdamW.
-#[cfg(feature = "npu-prefill")]
+#[cfg(feature = "vdraft")]
 pub(crate) mod online;
+#[cfg(feature = "vdraft")]
+pub use crate::engine::vtcm::Standalone;
+#[cfg(feature = "vdraft")]
+pub use online::{capture, Active};
 mod pack;
 mod warm;
 pub use warm::WarmKv;

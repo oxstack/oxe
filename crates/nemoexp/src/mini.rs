@@ -4292,7 +4292,7 @@ fn vtcm_target_parity_and_recovery() {
     let epoch = || slot.with_draft_ctx(|_, epoch| Ok(epoch)).unwrap();
     let drafter = shared.drafter.as_ref().unwrap();
     if id == 8 {
-        let online = drafter.online.as_ref().unwrap();
+        let online = drafter.online().unwrap();
         let prompt = [1; 64];
         assert_eq!(
             bits(&spec.prefill(&prompt).unwrap()),
@@ -4321,6 +4321,12 @@ fn vtcm_target_parity_and_recovery() {
         let after = score(&online.latest(0).unwrap().1.to_bytes());
         eprintln!("target edge loss {before:.6} -> {after:.6}");
         assert!(after < before);
+        assert!(!online.live());
+        assert_eq!(spec.graph.stats.vtcm_steps, 0, "cold pack stays in shadow");
+        // Isolate the live-bank parity check from worker timing. The Qwen4
+        // integration test drives the same gate through real queued samples.
+        let _pause = online.enter();
+        online.simulate_agreement(&[true; 64]);
         spec.control = Default::default();
         let (extra, rows) = spec.burst(0, &[], 2).unwrap();
         assert!(spec.stats().contains("online_swaps=1"));
@@ -4336,7 +4342,7 @@ fn vtcm_target_parity_and_recovery() {
         }
         return;
     }
-    assert!(drafter.online.is_none() && spec.pending_edges.is_none());
+    assert!(drafter.online().is_none() && spec.pending_edges.is_none());
     let loaded = epoch();
     assert_eq!(drafter.loaded_epoch(), Some(loaded));
     let prompt = [1; 64];

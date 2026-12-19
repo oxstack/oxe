@@ -343,7 +343,11 @@ fn qwen4_report(model: &Path, args: &[String], parsed: &Parsed) -> Result<Value,
         .session_ram
         .unwrap_or_else(|| default_session_ram_bytes(meminfo().0));
     let workspace = qwen4_workspace_bytes(ctx, has_dflash2, has_mtp)
-        .checked_add(session_ram)
+        .checked_add(gguf::qwen4::draft_budget(
+            std::env::var_os("OXE_QWEN4_VTCM_DRAFTER").is_some(),
+            std::env::var("OXE_QWEN4_ONLINE_DISTILL").ok().as_deref(),
+        ))
+        .and_then(|n| n.checked_add(session_ram))
         .ok_or("Qwen4 session budget overflow")?;
     let admission_weights = weights.admission_resident_bytes();
     let weights_note = if has_dflash2 && !has_mtp {
