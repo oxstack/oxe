@@ -166,26 +166,54 @@ fn pool(cpus: &[usize]) -> Result<Pools> {
             .min(8),
     };
     let wide = if cpus.is_empty() { n } else { cpus.len() };
+    #[cfg(target_os = "linux")]
+    let cores = crate::affinity::Mask::decode_cores()?;
+    #[cfg(not(target_os = "linux"))]
+    let cores: Option<Vec<usize>> = None;
     let decode = match std::env::var("OXE_NEMO_DECODE_THREADS") {
         Ok(v) => v
             .parse()
             .ok()
             .filter(|n| (1..=wide.min(64)).contains(n))
             .ok_or("expected OXE_NEMO_DECODE_THREADS within compute pool size (1..64)")?,
-        Err(std::env::VarError::NotPresent) => wide,
+        Err(std::env::VarError::NotPresent) => cores.as_ref().map_or(wide, Vec::len),
         Err(e) => return Err(format!("OXE_NEMO_DECODE_THREADS: {e}")),
     };
-    build_pools(cpus, wide, decode, Mode::read("OXE_NEMO_SHORTCUT_LANE")?)
+    if let Some(list) = &cores {
+        if list.len() != decode
+            || decode > wide.min(64)
+            || (!cpus.is_empty() && list.iter().any(|i| !cpus.contains(i)))
+        {
+            return Err(
+                "OXE_NEMO_DECODE_CORES must select one compute CPU per decode worker (1..64)"
+                    .into(),
+            );
+        }
+    }
+    build_pools(
+        cpus,
+        wide,
+        decode,
+        cores.as_deref(),
+        Mode::read("OXE_NEMO_SHORTCUT_LANE")?,
+    )
 }
 
-fn build_pools(cpus: &[usize], wide: usize, decode: usize, mode: Mode) -> Result<Pools> {
+fn build_pools(
+    cpus: &[usize],
+    wide: usize,
+    decode: usize,
+    cores: Option<&[usize]>,
+    mode: Mode,
+) -> Result<Pools> {
+    let placement = cores.unwrap_or(cpus);
     #[cfg(target_os = "linux")]
     let (lane, decode_cpus) = {
         let mut lane = None;
-        let mut decode_cpus = cpus;
+        let mut decode_cpus = placement;
         if mode != Mode::Off {
             let mask = rustix::thread::sched_getaffinity(None).map_err(|e| e.to_string())?;
-            if let Some(start) = lane_start(cpus, decode, |i| mask.is_set(i)) {
+            if let Some(start) = lane_start(placement, decode, |i| mask.is_set(i)) {
                 decode_cpus = &[0, 1, 2, 3, 4, 5, 6, 7];
                 lane = Some(Lane {
                     mode,
@@ -199,11 +227,37 @@ fn build_pools(cpus: &[usize], wide: usize, decode: usize, mode: Mode) -> Result
         (lane, decode_cpus)
     };
     #[cfg(not(target_os = "linux"))]
-    let (lane, decode_cpus, _) = (None, cpus, mode);
+    let (lane, decode_cpus, _) = (None, placement, mode);
+    let spin = std::env::var("OXE_NEMO_SPIN_POOL").as_deref() == Ok("1")
+        && lane.is_none()
+        && decode > 1
+        && decode <= 64;
+    let allowed = sched::online_allowed_cpus();
+    let placement = if decode_cpus.is_empty() {
+        &allowed[..]
+    } else {
+        decode_cpus
+    };
+    let spin = spin && placement.len() >= decode;
+    if spin
+        && placement[..decode]
+            .iter()
+            .enumerate()
+            .any(|(i, cpu)| !allowed.contains(cpu) || placement[..i].contains(cpu))
+    {
+        return Err("Nano spin workers require distinct allowed CPUs".into());
+    }
+    let workers = if spin {
+        let coordinator = compute_pool(&[], 1)?;
+        coordinator.install(|| crate::dispatch::start(&placement[..decode]))?;
+        coordinator
+    } else {
+        compute_pool(decode_cpus, decode)?
+    };
     Ok(Pools {
         lane,
-        decode: compute_pool(decode_cpus, decode)?,
-        prefill: (decode != wide)
+        decode: workers,
+        prefill: (spin || cores.is_some() || decode != wide)
             .then(|| compute_pool(cpus, wide))
             .transpose()?,
     })
@@ -698,7 +752,7 @@ impl NemoSession {
             self.logits.recycle(row);
         }
     }
-    fn head(&mut self, h: &Batch, draft: bool) -> Result<Batch> {
+    fn head(&mut self, h: &[Row], draft: bool) -> Result<Batch> {
         let start = std::time::Instant::now();
         let (rows, buffers) = if draft {
             (self.draft_vocab, &mut self.draft_logits)
@@ -748,17 +802,17 @@ impl NemoSession {
     ) -> Result<()> {
         if self.graph.shared.mtp_enabled {
             let start = self.detailed_stats().then(std::time::Instant::now);
-            let mut prev = Vec::with_capacity(tokens.len());
             let first = self.last.is_empty();
-            if !first {
-                prev.push(self.last.clone())
-            }
-            prev.extend_from_slice(&h[..tokens.len() - 1]);
-            if !prev.is_empty() {
+            let teacher = &tokens[usize::from(first)..];
+            if !teacher.is_empty() {
+                let prev = (!first)
+                    .then_some(&self.last)
+                    .into_iter()
+                    .chain(&h[..tokens.len() - 1]);
                 self.graph.mtp_with_inputs(
                     cache,
-                    &tokens[usize::from(first)..],
-                    &prev,
+                    teacher,
+                    prev,
                     false,
                     inputs.map(|rows| &rows[usize::from(first) * self.graph.s.d..]),
                 )?;
@@ -1011,8 +1065,10 @@ impl NemoSession {
                 }
             }
         }
-        self.head(&vec![self.last.clone()], false)
-            .map(|mut rows| rows.pop().unwrap())
+        let last = std::mem::take(&mut self.last);
+        let result = self.head(std::slice::from_ref(&last), false);
+        self.last = last;
+        result.map(|mut rows| rows.pop().unwrap())
     }
     pub fn burst(&mut self, token: u32, copy: &[u32], limit: usize) -> Result<(Vec<u32>, Batch)> {
         self.burst_with_tail(token, copy, limit, |_, _| Vec::new())
@@ -1136,7 +1192,7 @@ impl NemoSession {
             && self.depth > 0
             && !self.last.is_empty()
         {
-            let mut h = vec![self.last.clone()];
+            let mut h = Vec::new();
             let mut chain = 1.;
             let result = (|| -> Result<()> {
                 for _ in 0..room.min(self.depth) {
@@ -1145,7 +1201,12 @@ impl NemoSession {
                     }
                     attempts += 1;
                     let start = self.detailed_stats().then(std::time::Instant::now);
-                    h = self.graph.mtp(cache, &t[t.len() - 1..], &h, true)?;
+                    let prev = if h.is_empty() {
+                        std::slice::from_ref(&self.last)
+                    } else {
+                        &h[..]
+                    };
+                    h = self.graph.mtp(cache, &t[t.len() - 1..], prev, true)?;
                     if let Some(start) = start {
                         self.graph.stats.draft += start.elapsed();
                     }
@@ -1212,7 +1273,7 @@ impl NemoSession {
         let base = self.tokens.len();
         let copy = proposal.0;
         let DraftProposal {
-            tokens: t,
+            tokens: mut t,
             mtp,
             attempts,
             episodic,
@@ -1323,7 +1384,9 @@ impl NemoSession {
         for row in rows.drain(keep..) {
             self.logits.recycle(row);
         }
-        Ok((t[1..keep].to_vec(), rows))
+        t.truncate(keep);
+        t.remove(0);
+        Ok((t, rows))
     }
     pub fn rewind(&mut self, keep: usize) -> Result<()> {
         self.shared().pool.install(|| self.rewind_inner(keep))
@@ -1406,7 +1469,7 @@ fn shortcut_workers_are_pinned() {
     let Some(start) = lane_start(&[], 8, |i| before.is_set(i)) else {
         return;
     };
-    let pools = build_pools(&[], 8, 8, Mode::On).unwrap();
+    let pools = build_pools(&[], 8, 8, None, Mode::On).unwrap();
     let lane = pools.lane.unwrap();
     let check = |pool: &rayon::ThreadPool, first: usize, count: usize| {
         assert_eq!(pool.current_num_threads(), count);

@@ -557,13 +557,8 @@ impl PrefixStore {
                     }
                     let logits = if n == prompt.len() {
                         let shared = e.shared();
-                        Some(
-                            shared
-                                .pool
-                                .install(|| e.head(&vec![e.last.clone()], false))?
-                                .pop()
-                                .unwrap(),
-                        )
+                        let last = [e.last.clone()];
+                        Some(shared.pool.install(|| e.head(&last, false))?.pop().unwrap())
                     } else {
                         None
                     };

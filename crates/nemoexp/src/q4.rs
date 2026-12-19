@@ -185,10 +185,7 @@ impl<const B: usize> Inputs<'_, B> {
             vec![]
         };
         let out = flat.as_chunks_mut::<B>().0;
-        out.par_chunks_mut(4)
-            .with_min_len(4)
-            .enumerate()
-            .for_each(|(i, dst)| self.tile::<Q5>(w, 4 * i, dst, &bias));
+        crate::dispatch::chunks(out, 4, 4, |i, dst| self.tile::<Q5>(w, 4 * i, dst, &bias));
         buffers.finish(flat, B)
     }
     fn tile<const Q5: bool>(

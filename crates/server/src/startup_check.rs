@@ -181,6 +181,7 @@ const KNOWN: &[(&str, Kind)] = &[
             "q4_had_head",
         ]),
     ),
+    ("OXE_NEMO_SPIN_POOL", Kind::Bool01),
     ("OXE_NEMO_STATS", Kind::Bool01),
     ("OXE_NEMO_ROUTE_TRACE", Kind::Any),
     ("OXE_NEMO_PREFILL_BATCH", Kind::Uint(8, 4096)),

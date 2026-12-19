@@ -3206,3 +3206,37 @@ pub(super) fn stage_fixture(path: &Path) -> Engine {
     write_gg(path, fixtures().1);
     model(path, 464, Bf16)
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn spin_decode_matches_rayon_and_burst_bits() {
+    let cpus = sched::online_allowed_cpus();
+    if cpus.len() < 2 {
+        return;
+    }
+    let cpus = &cpus[..4.min(cpus.len())];
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    for mode in [Bf16, Q8, Q45Had] {
+        let [mut a, mut b] =
+            [cpus.len(), 1].map(|n| overlap_model(dir.path(), mode, 464, n, false));
+        b.graph
+            .shared
+            .pool
+            .install(|| crate::dispatch::start(cpus).unwrap());
+        let prompt = [1, 3, 4, 6];
+        assert_eq!(
+            bits(&a.prefill(&prompt).unwrap()),
+            bits(&b.prefill(&prompt).unwrap())
+        );
+        assert_eq!(bits(&a.decode(2).unwrap()), bits(&b.decode(2).unwrap()));
+        for copy in [&[][..], &[0; 7], &[0, 1, 0, 0]] {
+            let burst = |e: &mut Engine| {
+                let (tokens, rows) = e.burst(0, copy, 7).unwrap();
+                (tokens, rows.iter().map(bits).collect::<Vec<_>>())
+            };
+            assert_eq!(burst(&mut a), burst(&mut b));
+            assert_overlap_state(&a, &b);
+        }
+    }
+}
