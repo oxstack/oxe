@@ -2164,7 +2164,14 @@ fn check_hmx_mtp(files: &weights::Files, desc: &Descriptor, dense: DenseQuantMod
         let plan = files.plan_with(desc, S, true, dense, mode).unwrap();
         let estimate = files.plan_with(desc, S, false, dense, mode).unwrap();
         assert_eq!(plan.bytes, estimate.bytes);
-        assert_eq!(plan.fingerprint, estimate.fingerprint);
+        if mode.is_some() && std::env::var("OXE_NEMO_HMX_WIDE_KBLK").as_deref() == Ok("1") {
+            // A size estimate cannot know the packed weights' certified shifts.
+            assert_ne!(plan.fingerprint, estimate.fingerprint);
+            let replay = files.plan_with(desc, S, true, dense, mode).unwrap();
+            assert_eq!(plan.fingerprint, replay.fingerprint);
+        } else {
+            assert_eq!(plan.fingerprint, estimate.fingerprint);
+        }
         Engine::new((plan, 464), S, 256, 3, pool(&[]).unwrap(), false, || {
             Some(u64::MAX)
         })
@@ -2278,7 +2285,7 @@ fn hmx_tiled_4096_matches_512_and_recovers_from_cancel() {
     };
     let before = calls(&e);
     let a = e.prefill(&prompt).unwrap();
-    assert_eq!(calls(&e) - before, 8 * 184);
+    assert_eq!(calls(&e) - before, (4096 / e.graph.tile) as u64 * 184);
     assert!(
         e.graph.stats.moe_prep_wall_ns > 0
             && e.graph.stats.moe_body_wall_ns > 0
@@ -2313,7 +2320,8 @@ fn hmx_tiled_4096_matches_512_and_recovers_from_cancel() {
         }
     }
     assert_eq!(pos, prompt.len());
-    assert_eq!(calls(&e) - before, 11 * 184);
+    let tiles = if e.graph.tile == 1024 { 8 } else { 11 };
+    assert_eq!(calls(&e) - before, tiles * 184);
     let mut cpu = Engine::new(
         (files.plan(&desc, S, true, Q8).unwrap(), 464),
         S,
@@ -2561,7 +2569,7 @@ fn fleet_budget(path: &Path, compact: DenseQuantMode, slots: usize, ctx: usize) 
         .unwrap();
     plan.bytes
         + ctx as u64 * KV_BYTES
-        + mesh_fleet::fleet_reserve(prefill_batch().min(ctx), 0).unwrap()
+        + mesh_fleet::fleet_reserve(prefill_batch().min(ctx), false, 0).unwrap()
         + (slots * S.latent * S.hidden / 32 * 34) as u64
 }
 
@@ -2755,7 +2763,7 @@ fn hybrid_fleet_never_caches_remote_layers() {
     write_gg(&path, fixtures().1);
     let load = |budget, worker| Node::load(&path, 32, budget, Mode::AutoWhole, worker, S, Bf16);
     let budget = fleet_budget(&path, Bf16, 80, 32);
-    let reserve = mesh_fleet::fleet_reserve(prefill_batch().min(32), 0).unwrap();
+    let reserve = mesh_fleet::fleet_reserve(prefill_batch().min(32), false, 0).unwrap();
     let bank = (S.experts * S.latent * S.hidden / 32 * 34) as u64;
     assert!(load(budget - 1, false).is_err());
     assert!(load(reserve + bank - 1, true).is_err());
@@ -3162,7 +3170,7 @@ fn fleet_hmx_partition_admission_identity_and_execution() {
         assert_eq!(hmx.bytes - cpu.bytes, crate::hmx::planned(&list) as u64);
         let slots: usize = hmx.blocks.iter().map(|(_, w)| w.experts.len()).sum();
         let budget = hmx.bytes
-            + mesh_fleet::fleet_reserve(prefill_batch().min(80), S.d).unwrap()
+            + mesh_fleet::fleet_reserve(prefill_batch().min(80), true, S.d).unwrap()
             + 80 * KV_BYTES
             + (slots * S.latent * S.hidden / 32 * 34) as u64;
         assert!(load(layers.start > 0, budget - 1, Some(Emu)).is_err());

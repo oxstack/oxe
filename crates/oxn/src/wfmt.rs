@@ -704,6 +704,7 @@ fn pack_512_neon(rec: &mut [u8], nl: usize, src: &[f32; 512], scratch: &mut [f32
 /// Pack one logical output row (`nl in 0..32`) across one `k_blk` slice (`src.len() == k_blk`)
 /// into a single W8A8 record (`rec.len() == w8a8_kblk_col_bytes(k_blk as u32)`), using caller-owned
 /// scratch `blk_buf` (`blk_buf.len() == k_blk`). Matches `oxn_w8a8_pack_wt_from_f32` bit-for-bit.
+/// Returns the L1 norm of the quantized channel in this block.
 #[expect(clippy::chunks_exact_to_as_chunks)]
 pub fn pack_w8a8_record_row(
     rec: &mut [u8],
@@ -712,7 +713,7 @@ pub fn pack_w8a8_record_row(
     k_blk: usize,
     apply_fwht64: bool,
     blk_buf: &mut [f32],
-) {
+) -> u32 {
     debug_assert!(nl < TILE);
     debug_assert_eq!(src.len(), k_blk);
     debug_assert_eq!(blk_buf.len(), k_blk);
@@ -738,17 +739,20 @@ pub fn pack_w8a8_record_row(
     rec[wt_bytes + nl * 4..wt_bytes + (nl + 1) * 4].copy_from_slice(&scale.to_le_bytes());
 
     let mut sum = 0i32;
+    let mut l1 = 0;
     for (kl_blk, &val) in blk_buf.iter().enumerate() {
         let x = val * inv_scale;
         let q = (if x >= 0.0 { x + 0.5 } else { x - 0.5 }) as i32;
         let q = q.clamp(-127, 127);
         sum += q;
+        l1 += q.unsigned_abs();
         let idx = (kl_blk / TILE) * W8A8_WT_TILE_BYTES + w8a8_wt_byte_idx(kl_blk % TILE, nl);
         rec[idx] = (q as i8) as u8;
     }
     let bias = -128i32 * sum;
     rec[wt_bytes + 128 + nl * 4..wt_bytes + 128 + (nl + 1) * 4]
         .copy_from_slice(&bias.to_le_bytes());
+    l1
 }
 
 /// Pack row-major FP32 weights `w[o][k]` into W8A8 HMX records (`[K/k_blk][O/32]` order,
