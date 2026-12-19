@@ -39,6 +39,8 @@ pub(crate) struct Stats {
     pub activations: u64,
     pub drafted: u64,
     pub accepted: u64,
+    pub episodic_drafts: u64,
+    pub episodic_accepted: u64,
     pub fused_mtp_sam_drafts: u64,
     pub fused_mtp_sam_accepted: u64,
     pub backbone: Duration,
@@ -68,7 +70,7 @@ impl std::fmt::Display for Stats {
             f,
             "expert_hit_rate={:.2}% cold_misses_per_tok={:.3} \
              prefill_misses={} distinct_cold_experts={} decode_misses={} mtp_misses={} decode_misses_per_tok={:.3} squared_relu_zero_pct={:.2} \
-             mtp_accept_rate={:.2}% fused_mtp_sam_drafts={} fused_mtp_sam_accepted={} backbone_ms={:.2} gdp_ms={:.2} dsa_ms={:.2} \
+             mtp_accept_rate={:.2}% fused_mtp_sam_drafts={} fused_mtp_sam_accepted={} episodic_drafts={} episodic_accepted={} backbone_ms={:.2} gdp_ms={:.2} dsa_ms={:.2} \
              moe_prep_wall_ns={} moe_body_wall_ns={} \
              shared_ffn_ns={} latent_proj_ns={} router_ns={} dense_ffn_ns={} \
              expert_compute_ms={:.2} nvme_wait_ms={:.2} \
@@ -84,6 +86,7 @@ impl std::fmt::Display for Stats {
             100. * ratio(self.accepted, self.drafted),
             self.fused_mtp_sam_drafts,
             self.fused_mtp_sam_accepted,
+            self.episodic_drafts,self.episodic_accepted,
             ms(self.backbone),
             ms(self.gdp),
             ms(self.dsa),
