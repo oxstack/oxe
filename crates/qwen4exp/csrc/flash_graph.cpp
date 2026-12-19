@@ -12229,6 +12229,28 @@ struct G {
 
     ggml_tensor * multi_attention(G ** slots, ggml_tensor * cur, int il) {
         const auto & l = m.layers[il];
+#if defined(__ARM_NEON)
+        // Splitting projections selects NEON conv/L2 and sigmoid. Generic
+        // fused decode instead rounds L2 in two steps and uses scalar expf.
+        // Keep those nodes intact per chat when the solo graph would use
+        // them. The quantized 35B NEON path still shares the projections.
+        const bool linear = is_recr(il);
+        const auto * wo = linear ? l.ssm_out : l.wo;
+        const auto vd = ggml_get_type_traits_cpu(wo->type)->vec_dot_type;
+        if (m.shape.layers != qwen4_35b_shape.layers || vd == GGML_TYPE_F32 ||
+            wo->ne[0] % 256 || 256 % ggml_blck_size(vd)) {
+            for (int i = 0; i < n_tokens; ++i) {
+                const auto & opts = slots[i]->c.opts;
+                if (linear ? (opts.fuse & FG_FUSE_GDN) && opts.rs_view : (opts.fuse & FG_FUSE_ATTN)) {
+                    return join_rows(n_tokens, 1, [&](int j) {
+                        auto * x = column(cur, j);
+                        return linear ? slots[j]->build_layer_attn_linear(x, il)
+                                      : slots[j]->build_layer_attn(x, il);
+                    });
+                }
+            }
+        }
+#endif
         if (is_recr(il)) {
             auto * qkv = mm(l.wqkv, cur);
             auto * z = mm(l.wqkv_gate, cur);
@@ -19950,7 +19972,7 @@ int fg_selftest_fuse_barrier(void) {
 //   - Pass 1 (vmode=2, fresh p0=0, nt=131 -> n_a=64, n_b=67): all 131 h_all rows + logits + states
 //   - Pass 2 (vmode=0, non-fresh p0=131 [p0%4==3], nt=137 -> n_a=64, n_b=73): logits + argmax + states
 //   - Pass 3 (vmode=0, non-fresh p0=268, nt=161 -> n_a=64, n_b=97, total 429 > 256): logits + argmax
-static int synthetic_graph(int nth, float * solo, float * packed) {
+static int synthetic_graph(int nth, float * solo, float * packed, int multi_fuse = 63) {
     if (nth < 1) nth = 1;
     // Synthetic 8-layer Qwen4-shaped model: L0 GDN, L1 GDN+PLE, L2 GDN, L3 QSA, L4-6 GDN, L7 QSA.
     constexpr ModelShape S{64, 8, 4, 16, 4, 64, 16, 16, 262144};
@@ -20418,7 +20440,7 @@ static int synthetic_graph(int nth, float * solo, float * packed) {
         MockNpu experts{m};
         fg_options opts{};
         opts.rs_view = opts.batch_min_tokens = 1;
-        opts.fuse = 63;
+        opts.fuse = multi_fuse;
         fg_ctx * refs[8], * lanes[8];
         for (int i = 0; i < 8; ++i) {
             refs[i] = fg_ctx_new(m, N_CTX);
@@ -21184,6 +21206,11 @@ static int synthetic_graph(int nth, float * solo, float * packed) {
 int fg_selftest_dual_microbatch(int nth) { return synthetic_graph(nth, nullptr, nullptr); }
 int fg_selftest_multi(int nth, float * solo, float * packed, size_t capacity) {
     if (!solo || !packed || capacity < 20 * N_VOCAB) return -1;
+    // Also exercise shared projections on the small F32 model. Compare
+    // every bit before reusing the buffers for the fully fused fixture.
+    int rc = synthetic_graph(nth, solo, packed, 63 & ~(FG_FUSE_GDN | FG_FUSE_ATTN));
+    if (rc) return rc;
+    if (std::memcmp(solo, packed, 20 * N_VOCAB * sizeof(float))) return -3;
     return synthetic_graph(nth, solo, packed);
 }
 
