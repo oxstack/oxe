@@ -2433,7 +2433,7 @@ fn fleet_budget(path: &Path, compact: DenseQuantMode, slots: usize, ctx: usize) 
         .unwrap();
     plan.bytes
         + ctx as u64 * KV_BYTES
-        + mesh_fleet::fleet_reserve(prefill_batch().min(ctx)).unwrap()
+        + mesh_fleet::fleet_reserve(prefill_batch().min(ctx), 0).unwrap()
         + (slots * S.latent * S.hidden / 32 * 34) as u64
 }
 
@@ -2627,7 +2627,7 @@ fn hybrid_fleet_never_caches_remote_layers() {
     write_gg(&path, fixtures().1);
     let load = |budget, worker| Node::load(&path, 32, budget, Mode::AutoWhole, worker, S, Bf16);
     let budget = fleet_budget(&path, Bf16, 80, 32);
-    let reserve = mesh_fleet::fleet_reserve(prefill_batch().min(32)).unwrap();
+    let reserve = mesh_fleet::fleet_reserve(prefill_batch().min(32), 0).unwrap();
     let bank = (S.experts * S.latent * S.hidden / 32 * 34) as u64;
     assert!(load(budget - 1, false).is_err());
     assert!(load(reserve + bank - 1, true).is_err());
@@ -3034,7 +3034,7 @@ fn fleet_hmx_partition_admission_identity_and_execution() {
         assert_eq!(hmx.bytes - cpu.bytes, crate::hmx::planned(&list) as u64);
         let slots: usize = hmx.blocks.iter().map(|(_, w)| w.experts.len()).sum();
         let budget = hmx.bytes
-            + mesh_fleet::fleet_reserve(prefill_batch().min(80)).unwrap()
+            + mesh_fleet::fleet_reserve(prefill_batch().min(80), S.d).unwrap()
             + 80 * KV_BYTES
             + (slots * S.latent * S.hidden / 32 * 34) as u64;
         assert!(load(layers.start > 0, budget - 1, Some(Emu)).is_err());

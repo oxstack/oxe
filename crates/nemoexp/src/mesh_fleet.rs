@@ -398,13 +398,19 @@ impl Remote {
     }
 }
 
-pub(super) fn fleet_reserve(batch: usize) -> Result<u64> {
+pub(super) fn fleet_reserve(batch: usize, stage_width: usize) -> Result<u64> {
     let scratch = if batch <= 8 {
         0
     } else {
         // Account for frame encoding, decoding and one bounded I/O buffer.
+        // Wide LayerSplit keeps one FP32 embedding per token for B's MTP pass.
+        let embeddings = (batch as u64)
+            .checked_mul(stage_width as u64)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or("stage embedding overflow")?;
         weights::prefill_scratch(batch, true)
-            .checked_add(8 << 20)
+            .checked_add(embeddings)
+            .and_then(|n| n.checked_add(8 << 20))
             .ok_or("fleet scratch overflow")?
     };
     RESERVE
@@ -484,7 +490,14 @@ impl Node {
         let reserve = if matches!(mode, LayerSplit { .. }) && accelerator.is_none() {
             RESERVE
         } else {
-            fleet_reserve(batch)?
+            fleet_reserve(
+                batch,
+                if matches!(mode, LayerSplit { .. }) {
+                    s.d
+                } else {
+                    0
+                },
+            )?
         };
         let (split, plan) = match mode {
             LayerSplit { split } if (1..40).contains(&split) => {
@@ -1718,7 +1731,7 @@ mod stage_tests {
             let mut a = node(false);
             let mut b = node(true);
             let (files, desc) = Files::open(&path).unwrap();
-            let full = files.partition(&desc, s, false, Bf16, Some(0..41)).unwrap();
+            let full = files.partition(&desc, s, false, Bf16, 0..41, None).unwrap();
             let left = &a.engine.graph.shared.plan;
             let right = &b.engine.graph.shared.plan;
             assert!(left.root.m.contains_key("token_embd"));
