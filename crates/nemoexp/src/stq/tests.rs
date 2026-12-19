@@ -409,6 +409,58 @@ impl Store {
 }
 
 #[test]
+fn projection_preserves_block_rounding_and_lane_order() {
+    fn check<const M: usize>(rate: Rate, cols: usize) {
+        let mut seed = 42;
+        let mut weights = vec![0; 3 * (cols / 128) * rate.tile()];
+        for tile in weights.chunks_exact_mut(rate.tile()) {
+            for b in &mut *tile {
+                *b = random(&mut seed);
+            }
+            for scale in tile[..8].as_chunks_mut::<2>().0 {
+                scale[1] &= 0xbb; // finite, including negative and subnormal
+            }
+        }
+        let q: Vec<[i8; 32]> = (0..cols / 32 * M)
+            .map(|_| std::array::from_fn(|_| random(&mut seed) as i8))
+            .collect();
+        let factors: Vec<_> = (0..q.len())
+            .map(|_| random(&mut seed) as f32 / 3579.)
+            .collect();
+        let mut actual = [0.; 12 * 8];
+        let mut expected = actual;
+        Scratch::multiply::<M>(rate, &weights, cols, &q, &factors, &mut actual[..12 * M]);
+        for (i, tile) in weights.chunks_exact(rate.tile()).enumerate() {
+            let group = i / (cols / 128);
+            for (j, block) in tile[8..].chunks_exact(rate.bytes()).enumerate() {
+                let base = ((i % (cols / 128)) * 4 + j) * M;
+                let mut dots = [[0_i32; 4]; M];
+                decode(rate, block, |r, c, value| {
+                    for a in 0..M {
+                        dots[a][r] += i32::from(q[base + a][c]) * i32::from(value);
+                    }
+                });
+                for a in 0..M {
+                    for r in 0..4 {
+                        let scale = f16::from_le_bytes([tile[2 * r], tile[2 * r + 1]]).to_f32();
+                        expected[a * 12 + group * 4 + r] +=
+                            (dots[a][r] as f32 * scale) * factors[base + a];
+                    }
+                }
+            }
+        }
+        assert_eq!(actual.map(f32::to_bits), expected.map(f32::to_bits));
+    }
+    for rate in RATES {
+        for cols in [128, 768, 1024, 3072, 4096] {
+            check::<1>(rate, cols);
+            check::<4>(rate, cols);
+            check::<8>(rate, cols);
+        }
+    }
+}
+
+#[test]
 fn scaling_preserves_rounded_products() {
     let mut seed = 42;
     let mut sum = [0.; 4];

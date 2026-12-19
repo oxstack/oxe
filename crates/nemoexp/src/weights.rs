@@ -755,6 +755,29 @@ impl Matrix {
             }
             return;
         }
+        #[cfg(nemo_router_asm)]
+        if width == 1 && self.rows.is_multiple_of(4) && self.cols > 0 && self.cols.is_multiple_of(8)
+        {
+            unsafe extern "C" {
+                fn nemo_router4(w: *const u8, x: *const f32, y: *mut f32, chunks: usize);
+            }
+            let x = &input.rows[0];
+            let bytes = self.cols.checked_mul(8).unwrap();
+            assert!(x.len() >= self.cols && self.data.len() / bytes >= self.rows / 4);
+            crate::dispatch::chunks(flat, 4, 4, |i, dst| {
+                // SAFETY: four complete BF16 rows per group, eight elements
+                // per chunk, one checked input and four disjoint outputs.
+                unsafe {
+                    nemo_router4(
+                        self.data[i * bytes..].as_ptr(),
+                        x.as_ptr(),
+                        dst.as_mut_ptr(),
+                        self.cols / 8,
+                    );
+                }
+            });
+            return;
+        }
         // Visit all lanes while each BF16 row is hot. Keep the FP32
         // horizontal reduction inside router_row in its original order.
         crate::dispatch::chunks(flat, width, 16, |i, dst| {
@@ -1725,6 +1748,14 @@ fn bf16_router_matches_expanded_fp32_bits() {
     let mut flat = Vec::new();
     m.router_flat(&q8::Shared::new(&x), &mut flat);
     let got = Buffers::default().finish(flat, x.len());
+    m.rows = 16;
+    let mut decode = Vec::new();
+    m.router_flat(&q8::Shared::new(&x[..1]), &mut decode);
+    assert_eq!(decode.len(), 16);
+    for (i, value) in decode.iter().enumerate() {
+        assert_eq!(value.to_bits(), got[0][i].to_bits());
+    }
+    m.rows = 17;
     m.data = m
         .data
         .as_chunks::<2>()
