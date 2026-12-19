@@ -21,14 +21,19 @@ pub(super) fn pack(rate: Rate, raw: &[u8]) -> Result<Vec<u8>> {
                 *v = mxfp4::dequant(b[0], (b[1 + c % 16] >> (4 * (c % 32 / 16))) & 15);
             }
             rotation::rotate(&mut x);
+            // State zero restricts the first symbol to an asymmetric LUT.
+            // Mirror the codebook on alternate columns so its residual
+            // does not add coherently under nonnegative squared ReLU.
+            let sign = if c % 2 == 0 { 1. } else { -1. };
             for (tile, w) in x
                 .as_chunks::<128>()
                 .0
                 .iter()
                 .zip(col.chunks_exact_mut(2 + rate.bytes()))
             {
-                let scale =
-                    f16::from_f32((tile.iter().map(|v| v * v).sum::<f32>() / 128.).sqrt() / 42.);
+                let scale = f16::from_f32(
+                    sign * (tile.iter().map(|v| v * v).sum::<f32>() / 128.).sqrt() / 42.,
+                );
                 if !scale.is_finite() {
                     return Err("invalid STQ column scale".to_owned());
                 }
@@ -252,7 +257,9 @@ fn column_parity() {
                 for b in &mut w[2..] {
                     *b = rand() as u8;
                 }
-                w[..2].copy_from_slice(&((rand() % 0x7c00) as u16).to_le_bytes());
+                w[..2].copy_from_slice(
+                    &(((rand() % 0x7c00) as u16) | ((rand() as u16 & 1) << 15)).to_le_bytes(),
+                );
             }
             let offsets: [usize; 8] =
                 std::array::from_fn(|i| ((i * 3 + case) % 8) * NANO.latent * 4);

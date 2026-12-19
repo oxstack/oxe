@@ -612,7 +612,7 @@ fn routed_decode_timings() {
     }
 }
 
-fn column_error(rate: Rate, raw: &[u8], bytes: &[u8]) -> f64 {
+fn column_error(rate: Rate, raw: &[u8], bytes: &[u8], bias: &mut [f64]) -> f64 {
     let mut err = 0.;
     for (c, col) in bytes.chunks_exact(bytes.len() / NANO.hidden).enumerate() {
         let mut y = [0.; NANO.latent];
@@ -626,13 +626,16 @@ fn column_error(rate: Rate, raw: &[u8], bytes: &[u8]) -> f64 {
             });
         }
         rotation::inverse(&mut y);
-        for (v, row) in y
+        for ((v, mean), row) in y
             .iter()
+            .zip(&mut *bias)
             .zip(raw.as_chunks::<{ NANO.hidden / 32 * 17 }>().0.iter())
         {
             let mut x = [0.; 32];
             expand(&row[c / 32 * 17..][..17], &mut x);
-            err += ((v - x[c % 32]) as f64).powi(2);
+            let residual = (v - x[c % 32]) as f64;
+            *mean += residual;
+            err += residual * residual;
         }
     }
     err
@@ -642,7 +645,7 @@ fn column_error(rate: Rate, raw: &[u8], bytes: &[u8]) -> f64 {
 #[ignore = "synthetic sparse routed layer, run alone for allocation counting"]
 fn bench_sparse_layer() {
     rayon::ThreadPoolBuilder::new()
-        .num_threads(12)
+        .num_threads(std::thread::available_parallelism().unwrap().get().min(12))
         .build()
         .unwrap()
         .install(sparse_timings);
@@ -716,6 +719,7 @@ fn sparse_timings() {
             let mut store = Store::open(&path, &mut plan).unwrap();
             let mut arena = vec![0; store.payload_bytes()];
             let mut err = 0.;
+            let mut bias = vec![0.; NANO.latent];
             for (id, bytes) in raw.iter().enumerate() {
                 let (_, pos) = store.fetch(block * NANO.experts + id, &mut arena).unwrap();
                 let packed = &arena[pos..][..length(rate)];
@@ -725,7 +729,7 @@ fn sparse_timings() {
                     let (up, down) = bytes.split_at(bytes.len() / 2);
                     let (a, b) = packed.split_at(packed.len() / 2);
                     err += error(rate, up, a, NANO.latent, NANO.latent);
-                    err += column_error(rate, down, b);
+                    err += column_error(rate, down, b, &mut bias);
                 }
             }
             println!(
@@ -733,6 +737,11 @@ fn sparse_timings() {
                 10. * (energy / err).log10(),
                 (err / (10 * WEIGHTS) as f64).sqrt()
             );
+            if format == Format::Stq2 {
+                let rms = (bias.iter().map(|v| v * v).sum::<f64>() / NANO.latent as f64).sqrt()
+                    / (raw.len() * NANO.hidden) as f64;
+                println!("down column mean residual RMS={rms:.9}");
+            }
             (store, arena, block)
         });
         for m in [1, 4, 8] {
