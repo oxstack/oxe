@@ -9,6 +9,7 @@ pub mod gdp_ref;
 mod graph;
 #[cfg(feature = "npu-prefill")]
 mod hmx;
+pub mod mtp_screen;
 pub mod mxfp4;
 mod pack_cache;
 mod q4;
