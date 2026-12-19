@@ -663,13 +663,26 @@ impl NemoSession {
             .map(|mut rows| rows.pop().unwrap())
     }
     pub fn burst(&mut self, token: u32, copy: &[u32], limit: usize) -> Result<(Vec<u32>, Batch)> {
-        self.timed(|this| this.burst_checked(token, copy, limit))
+        self.burst_with_tail(token, copy, limit, |_, _| Vec::new())
+    }
+
+    /// On a confident MTP fallback, propose a copy from the anchor and draft
+    /// without committing either. The callback receives the remaining row budget.
+    pub fn burst_with_tail(
+        &mut self,
+        token: u32,
+        copy: &[u32],
+        limit: usize,
+        tail: impl FnOnce(&[u32], usize) -> Vec<u32> + Send,
+    ) -> Result<(Vec<u32>, Batch)> {
+        self.timed(|this| this.burst_checked(token, copy, limit, tail))
     }
     fn burst_checked(
         &mut self,
         token: u32,
         copy: &[u32],
         limit: usize,
+        tail: impl FnOnce(&[u32], usize) -> Vec<u32> + Send,
     ) -> Result<(Vec<u32>, Batch)> {
         self.check(&[token])?;
         let room = (self.ctx - self.tokens.len() - 1).min(7).min(limit);
@@ -685,10 +698,12 @@ impl NemoSession {
         let shared = self.graph.shared.clone();
         let mut arena = shared.lock()?;
         self.ensure(&mut arena, 1 + room.min(draft))?;
+        // Optional copy rows must never trigger an extra KV chunk allocation.
+        let room = room.min(self.reserved - self.tokens.len() - 1);
         let cache = &mut arena.cache;
         shared
             .pool
-            .install(|| self.burst_inner(cache, token, copy, room))
+            .install(|| self.burst_inner(cache, token, copy, room, tail))
     }
     fn burst_inner(
         &mut self,
@@ -696,15 +711,18 @@ impl NemoSession {
         token: u32,
         copy: &[u32],
         room: usize,
+        tail: impl FnOnce(&[u32], usize) -> Vec<u32>,
     ) -> Result<(Vec<u32>, Batch)> {
         let base = self.tokens.len();
-        let mut t = vec![token];
+        let mut t = Vec::with_capacity(1 + room);
+        t.push(token);
+        let mut mtp = 0;
         if !copy.is_empty() {
             t.extend_from_slice(&copy[..copy.len().min(room)])
         } else if self.graph.shared.mtp_enabled && room > 0 && !self.last.is_empty() {
             let mut h = vec![self.last.clone()];
+            let mut chain = 1.;
             let result = (|| -> Result<()> {
-                let mut chain = 1.;
                 for _ in 0..room.min(self.depth) {
                     let start = self.detailed_stats().then(std::time::Instant::now);
                     h = self.graph.mtp(cache, &t[t.len() - 1..], &h, true)?;
@@ -727,6 +745,14 @@ impl NemoSession {
             })();
             self.truncate(base);
             result?;
+            mtp = t.len() - 1;
+            // A copied row only pays off if the whole neural prefix survives.
+            // A low-confidence stop also vetoes extending a shorter prefix.
+            if mtp == self.depth && mtp > 0 && mtp < room && chain >= 0.65 {
+                let cap = (room - mtp).min(4);
+                let suffix = tail(&t, cap);
+                t.extend_from_slice(&suffix[..suffix.len().min(cap)]);
+            }
         }
         self.check(&t)?;
         self.window = None;
@@ -770,16 +796,19 @@ impl NemoSession {
         if copy.is_empty() {
             let stats = &mut self.graph.stats;
             if stats.detail {
-                for i in 1..t.len() {
+                for i in 1..=mtp {
                     stats.proposals[i - 1] += 1;
                     stats.accepts[i - 1] += u64::from(i < keep);
                 }
-                stats.first_reject_outside_draft_vocab +=
-                    u64::from(rejected.is_some_and(|v| v as usize >= self.draft_vocab));
+                stats.first_reject_outside_draft_vocab += u64::from(
+                    keep <= mtp && rejected.is_some_and(|v| v as usize >= self.draft_vocab),
+                );
             }
-            self.graph.stats.drafted += (t.len() - 1) as u64;
-            self.graph.stats.accepted += (keep - 1) as u64;
-            self.depth = if keep < t.len() {
+            stats.drafted += mtp as u64;
+            stats.accepted += (keep - 1).min(mtp) as u64;
+            stats.fused_mtp_sam_drafts += (t.len() - 1 - mtp) as u64;
+            stats.fused_mtp_sam_accepted += (keep - 1).saturating_sub(mtp) as u64;
+            self.depth = if keep <= mtp {
                 keep.min(3)
             } else {
                 (self.depth + 1).min(3)
