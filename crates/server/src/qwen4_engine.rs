@@ -3681,6 +3681,9 @@ impl Qwen4Engine {
             w4a8_moe_active,
             w8a8_dense_tag,
         );
+        if model.compact_latin_head() {
+            prefix.push_str(" latin-head=v1");
+        }
         let admission = metal_admission(&mut ctx, experts.as_deref())?;
         let gpu_mode = gpu.as_ref().map(|_| "vulkan");
         let tag = admission.tag(kv_v_q4, mtp.is_some());

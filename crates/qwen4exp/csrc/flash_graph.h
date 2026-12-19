@@ -35,6 +35,8 @@ typedef struct fg_ple_params {
     uint32_t head_vocab[16];
     int32_t eos;
     int32_t qwen4_35b;
+    const uint32_t * kept_ids;
+    size_t kept_count;
 } fg_ple_params;
 
 typedef struct fg_dump {

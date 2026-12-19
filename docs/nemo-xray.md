@@ -48,8 +48,12 @@ Use `--atlas path.json` to replace the built-in prompts. The file is a JSON obje
 }
 ```
 
-## Proposal scoring
+## Compact CPU output heads
 
-`OXE_NEMO_LATIN_VOCAB_ONLY=1` affects ordinary local CPU MTP proposals. Set `OXE_NEMO_DRAFT_VOCAB=0` to use the full vocabulary as the starting point. The default prefix is 32,768 IDs. The target always sees every token, even when a masked draft token is its top choice. This preserves the verification contract and allows the model to answer in any script.
+`OXE_NEMO_LATIN_VOCAB_ONLY=1` and `OXE_QWEN4_LATIN_VOCAB_ONLY=1` restrict **target generation as well as proposals**. Both default to off. Even with strict arithmetic, enabling either flag changes the distribution and can change the winning token. Leave them off for unrestricted generation. Prompt IDs and input embeddings remain intact.
 
-The audit groups decoded pieces into mutually exclusive classes. ASCII includes ASCII punctuation. Symbols includes protected Greek, emoji and non-ASCII punctuation. Mixed pieces containing a protected character and non-Latin letters remain eligible. Byte fragments are preserved. Quantized heads skip complete four-row tiles only. A scattered vocabulary can yield much smaller savings than the percentage of pure non-Latin tokens suggests. The mask saves scoring work and leaves weight storage unchanged.
+Both engines classify decoded pieces. They keep Latin, Greek, digits, punctuation, symbols, emoji, mixed pieces, byte fragments and special tokens. Pure letters in other scripts, including their combining marks, receive negative infinity. Kept rows retain their original order and scores. The loader compacts rows before kernel interleaving and pads the last group with zeros. Padding never participates in sampling.
+
+Nemo uses four-row groups. Local MTP applies the same selection within the first 32,768 original IDs by default. Set `OXE_NEMO_DRAFT_VOCAB=0` to start from all IDs. The optional 2-bit screen scores compact rows and returns original IDs. The adaptive shortlist is bypassed. Fleet heads and the separate VTCM drafter are unchanged.
+
+Qwen4-35B uses eight-row groups for K-quants and four for other formats on Linux. The static MTP table keeps eligible entries and fills a final partial group with additional distinct eligible IDs. The optional 2-bit screen operates on that smaller table. Dynamic MTP tails require original row offsets and are disabled. The graph scatters scores before argmax or legal-token selection. Compact heads cannot supply a dense external draft table. Metal keeps its original layout.
