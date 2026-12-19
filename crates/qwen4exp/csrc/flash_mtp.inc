@@ -46,12 +46,78 @@ struct fg_mtp_slot {
     }
 };
 
+// Only the immutable static table is shared. A cached graph may retain the
+// address of rows, so allocate once and overwrite complete interleaved groups.
+struct MtpTail {
+    static constexpr int base = 16384, capacity = 256;
+    bool enabled = false;
+    size_t seen = 0;
+    int count = 0, next = 0;
+    std::vector<uint8_t> rows;
+    std::vector<int32_t> ids;
+    std::vector<uint8_t> duplicate;
+
+    static bool supported(const fg_model & m) {
+        const auto & ids = m.mtp->sub_ids;
+        const auto * w = m.output;
+        // Bound row storage to 2 MiB even for an unexpected GGUF shape.
+        return ids.size() == base && std::is_sorted(ids.begin(), ids.end()) &&
+            w && w->data && ggml_is_contiguous(w) && w->nb[1] <= 8192 &&
+            w->ne[1] <= INT32_MAX && w->ne[1] % 8 == 0;
+    }
+
+    void reset() {
+        seen = count = next = 0;
+        ids.clear();
+    }
+
+    int sync(const fg_ctx & c) {
+        if (!enabled) return 0;
+        const auto & h = *c.m->mtp;
+        const auto * w = c.m->output;
+        // Never observe provisional linear rows or tree siblings.
+        const size_t end = c.pend.active ? c.pend.p0 : c.toks.size();
+        if (seen > end) reset();
+        for (; seen < end; ++seen) {
+            const int32_t id = c.toks[seen];
+            if (id < base || id >= w->ne[1] ||
+                std::binary_search(h.sub_ids.begin(), h.sub_ids.end(), id)) continue;
+            const int32_t first = id & ~7;
+            if (first > w->ne[1] - 8) continue;
+            int i = 0;
+            for (; i < count; i += 8) if (ids[i] == first) break;
+            if (i < count) continue;
+            const size_t stride = w->nb[1];
+            if (ids.empty()) {
+                rows.resize(capacity * stride);
+                ids.resize(capacity);
+                duplicate.resize(capacity);
+            }
+            std::memcpy(rows.data() + next * stride,
+                        (const uint8_t *) w->data + first * stride, 8 * stride);
+            for (int j = 0; j < 8; ++j) {
+                ids[next + j] = first + j;
+                duplicate[next + j] = std::binary_search(h.sub_ids.begin(), h.sub_ids.end(), first + j);
+            }
+            count = std::min(capacity, count + 8);
+            next = (next + 8) % capacity;
+        }
+        // Bucket the graph shape to avoid rebuilding on every new group.
+        return count == 0 ? 0 : count <= 32 ? 32 : count <= 128 ? 128 : capacity;
+    }
+};
+
 struct fg_mtp_ctx {
+    MtpTail tail;
     ggml_context * sctx = nullptr;
     ggml_backend_buffer_t sbuf = nullptr;
     ggml_gallocr_t galloc = nullptr; // uncached fallback (large prefill catch-up n > 6)
     fg_mtp_slot slots[15];           // [0..5]: want==1, n==1..6; [6..11]: want==0, n==1..6; [12..14]: want==2 (batch), n==1..3
 };
+
+static void fg_reset_mtp_tail(fg_ctx * c) {
+    if (c->mtp) c->mtp->tail.reset();
+}
 
 static void fg_mtp_sub_free(fg_mtp_model * mm) {
     if (mm->sub_ctx) ggml_free(mm->sub_ctx);
@@ -714,6 +780,7 @@ int fg_rewind(fg_ctx * c, int keep) {
     c->deferred.finish();
     auto & p = c->pend;
     if (p.active || !p.rewind_ok || keep < 1 || keep >= p.committed) return -1;
+    fg_reset_mtp_tail(c);
     if (p.tree_mode) {
         if (!p.two_bank) return -1;
 #if defined(__ARM_NEON)
@@ -906,6 +973,7 @@ int fg_mtp_ctx_init(fg_ctx * c) {
     const int64_t il = c->m->shape.layers;
     if (!c->mtp) {
         c->mtp = new fg_mtp_ctx();
+        c->mtp->tail.enabled = fg_mtp_tail_enabled() && MtpTail::supported(*c->m);
         ggml_init_params ip = {8 * ggml_tensor_overhead(), nullptr, true};
         c->mtp->sctx = ggml_init(ip);
         const bool compact_idx = fg_compact_idx(*c->m);
@@ -929,6 +997,7 @@ int fg_mtp_ctx_init(fg_ctx * c) {
         c->mtp->sbuf = ggml_backend_alloc_ctx_tensors(c->mtp->sctx, c->backend);
         c->mtp->galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(c->backend));
     }
+    fg_reset_mtp_tail(c);
     fg_madvise_dontneed(ggml_backend_buffer_get_base(c->mtp->sbuf), ggml_backend_buffer_get_size(c->mtp->sbuf));
     return 0;
 }
@@ -972,6 +1041,7 @@ int fg_mtp_save_compact(const fg_ctx * c, void * buf, uint32_t pos) {
 int fg_mtp_load_compact(fg_ctx * c, const void * buf, uint32_t pos) {
     if (!c || pos > c->n_ctx) return -1;
     if (!c->mtp || c->restore_failed) return -2;
+    fg_reset_mtp_tail(c);
     const size_t total = fg_mtp_compact_bytes(c, pos);
     if (!buf && total > 0) return -1;
     const int il = (int) c->m->shape.layers;
@@ -1004,7 +1074,7 @@ int fg_mtp_load_compact(fg_ctx * c, const void * buf, uint32_t pos) {
 }
 
 static void mtp_extract_topk(const float * l, int64_t nv, const std::vector<int32_t> & sub_ids,
-                             int k_out, int32_t * toks_out, float * probs_out) {
+                             int k_out, int32_t * toks_out, float * probs_out, const int32_t * tail_ids = nullptr) {
     if (k_out <= 0 || nv <= 0) return;
     const int k = std::min<int>(k_out, (int) std::min<int64_t>(nv, 8));
     int64_t best_idx[8];
@@ -1042,9 +1112,40 @@ static void mtp_extract_topk(const float * l, int64_t nv, const std::vector<int3
     for (; i < nv; ++i) sum += std::exp((double) l[i] - (double) max_v);
     const double inv_sum = 1.0 / sum;
     for (int j = 0; j < k; ++j) {
-        if (toks_out) toks_out[j] = sub_ids.empty() ? (int32_t) best_idx[j] : sub_ids[(size_t) best_idx[j]];
+        if (toks_out) {
+            const size_t i = (size_t) best_idx[j];
+            if (sub_ids.empty()) toks_out[j] = (int32_t) i;
+            else if (i < sub_ids.size()) toks_out[j] = sub_ids[i];
+            else toks_out[j] = tail_ids[i - sub_ids.size()];
+        }
         if (probs_out) probs_out[j] = (float) (std::exp((double) best_val[j] - (double) max_v) * inv_sum);
     }
+}
+
+static ggml_tensor * mtp_project(G & g, ggml_tensor * x, int width) {
+    auto & h = *g.m.mtp;
+    auto * out = g.mm(h.out_sub ? h.out_sub : g.m.output, x);
+    if (!width) return out;
+    auto * w = g.m.output;
+    auto * extra = ggml_new_tensor_2d(g.ctx0, w->type, w->ne[0], width);
+    extra->data = g.c.mtp->tail.rows.data();
+    if (fg_is_repacked(w)) extra->extra = &g_repack_tag;
+    return ggml_concat(g.ctx0, out, g.mm(extra, x), 0);
+}
+
+static void mtp_draft_topk(fg_ctx * c, ggml_tensor * out, int lane, int k, int32_t * tokens, float * probs) {
+    const auto & h = *c->m->mtp;
+    const auto & tail = c->mtp->tail;
+    float * logits = (float *) ((char *) out->data + lane * out->nb[1]);
+    if (!tail.count) {
+        mtp_extract_topk(logits, out->ne[0], h.sub_ids, k, tokens, probs);
+        return;
+    }
+    // Ignore padding and don't double-count static specials adjacent to a hit.
+    for (int i = 0; i < tail.count; ++i) {
+        if (tail.duplicate[i]) logits[MtpTail::base + i] = -INFINITY;
+    }
+    mtp_extract_topk(logits, MtpTail::base + tail.count, h.sub_ids, k, tokens, probs, tail.ids.data());
 }
 
 static int fg_mtp_step_impl(fg_ctx * c, const int32_t * tokens, const float * h, int n, uint32_t pos0, int n_threads,
@@ -1081,8 +1182,9 @@ static int fg_mtp_step_impl(fg_ctx * c, const int32_t * tokens, const float * h,
 
     const size_t graph_size = 2048;
     const int slot_idx = (c->reuse_graph && n >= 1 && n <= 6) ? (want ? (n - 1) : (5 + n)) : -1;
+    const int tail_width = want ? c->mtp->tail.sync(*c) : 0;
     const uint64_t key[6] = {
-        (uint64_t) n | ((uint64_t) (want != 0) << 32) | ((uint64_t) (skip_index_q ? 1 : 0) << 33),
+        (uint64_t) n | ((uint64_t) (want != 0) << 32) | ((uint64_t) (skip_index_q ? 1 : 0) << 33) | ((uint64_t) tail_width << 40),
         (uint64_t) n_kv | ((uint64_t) n_pool << 32),
         (uint64_t) n_new_g | ((uint64_t) n_sel << 32),
         (uint64_t) (uintptr_t) (H.out_sub ? H.out_sub : m.output),
@@ -1207,7 +1309,7 @@ static int fg_mtp_step_impl(fg_ctx * c, const int32_t * tokens, const float * h,
             ggml_set_output(hrow);
             ggml_build_forward_expand(gf, hrow);
             G::hc_mix head_mix = g.build_hc_mix(ggml_reshape_3d(ctx0, hrow, embd, HC, 1), H.hc_head_norm, H.hc_head_down, H.hc_head_up, nullptr, il);
-            out = g.mm(H.out_sub ? H.out_sub : m.output, head_mix.cur);
+            out = mtp_project(g, head_mix.cur, tail_width);
             g.cb(out, "result_output", -1);
             ggml_set_output(out);
             ggml_build_forward_expand(gf, out);
@@ -1289,9 +1391,7 @@ static int fg_mtp_step_impl(fg_ctx * c, const int32_t * tokens, const float * h,
     }
     c->mtp_stats[3] += 1;
     if (want) {
-        const float * l = (const float *) out->data;
-        const int64_t nv = out->ne[0];
-        mtp_extract_topk(l, nv, H.sub_ids, k_out, toks_out, probs_out);
+        mtp_draft_topk(c, out, 0, k_out, toks_out, probs_out);
         if (h_out) std::memcpy(h_out, hrow->data, sizeof(float) * (size_t) embd * HC);
     }
     if (!sl) {
@@ -1355,8 +1455,9 @@ int fg_mtp_step_batch_topk(fg_ctx * c, const int32_t * tokens, const float * h, 
 
     const size_t graph_size = 2048;
     const int slot_idx = (c->reuse_graph && n >= 1 && n <= 3) ? (11 + n) : -1;
+    const int tail_width = c->mtp->tail.sync(*c);
     const uint64_t key[6] = {
-        (uint64_t) n | (2ull << 32) | ((uint64_t) (skip_index_q ? 1 : 0) << 34),
+        (uint64_t) n | (2ull << 32) | ((uint64_t) (skip_index_q ? 1 : 0) << 34) | ((uint64_t) tail_width << 40),
         (uint64_t) n_kv | ((uint64_t) n_pool << 32),
         (uint64_t) n_new_g | ((uint64_t) n_sel << 32),
         (uint64_t) (uintptr_t) (H.out_sub ? H.out_sub : m.output),
@@ -1436,7 +1537,7 @@ int fg_mtp_step_batch_topk(fg_ctx * c, const int32_t * tokens, const float * h, 
         ggml_set_output(hrow);
         ggml_build_forward_expand(gf, hrow);
         G::hc_mix head_mix = g.build_hc_mix(res_hc, H.hc_head_norm, H.hc_head_down, H.hc_head_up, nullptr, il);
-        out = g.mm(H.out_sub ? H.out_sub : m.output, head_mix.cur);
+        out = mtp_project(g, head_mix.cur, tail_width);
         ggml_set_output(out);
         ggml_build_forward_expand(gf, out);
 
@@ -1570,10 +1671,8 @@ int fg_mtp_step_batch_topk(fg_ctx * c, const int32_t * tokens, const float * h, 
         return -4;
     }
     c->mtp_stats[3] += 1;
-    const int64_t nv = out->ne[0];
     for (int j = 0; j < n; ++j) {
-        const float * l = (const float *) ((const char *) out->data + (size_t) j * out->nb[1]);
-        mtp_extract_topk(l, nv, H.sub_ids, k_out,
+        mtp_draft_topk(c, out, j, k_out,
                          toks_out ? (toks_out + (size_t) j * (size_t) k_out) : nullptr,
                          probs_out ? (probs_out + (size_t) j * (size_t) k_out) : nullptr);
     }
@@ -2098,6 +2197,89 @@ int fg_selftest_mtp(int nth) {
     return ok ? 0 : 1;
 }
 
+// Exercise the real draft projection and verify/commit against plain greedy
+// on the small deterministic graph used by the compact-index self-test.
+static bool selftest_mtp_tail(fg_model * m, int nth) {
+    constexpr int base = MtpTail::base;
+    const int64_t k = m->shape.embedding;
+    std::vector<int32_t> ids(base);
+    for (int i = 0; i < base; ++i) ids[i] = i;
+    ids.back() = base + 7; // static special sharing the first adaptive group
+    if (fg_mtp_set_vocab(m, ids.data(), base) != 0) return false;
+    auto * a = fg_ctx_new(m, 512);
+    auto * b = fg_ctx_new(m, 512);
+    a->mtp = new fg_mtp_ctx();
+    b->mtp = new fg_mtp_ctx();
+    auto & ta = a->mtp->tail;
+    auto & tb = b->mtp->tail;
+    ta.enabled = tb.enabled = MtpTail::supported(*m);
+    auto check = [&]() {
+        const int32_t low[] = {1, 2, base + 7};
+        fg_ctx_set_tokens(a, low, 3);
+        if (ta.sync(*a) || !ta.rows.empty()) return false;
+        const int32_t other = base + 16;
+        fg_ctx_set_tokens(b, &other, 1);
+        if (!tb.sync(*b) || tb.ids[0] != other) return false;
+        std::vector<int32_t> many;
+        for (int i = 0; i <= MtpTail::capacity; i += 8) many.push_back(base + i);
+        fg_ctx_set_tokens(a, many.data(), many.size());
+        if (ta.sync(*a) != MtpTail::capacity || ta.ids[0] != many.back() ||
+            tb.ids[0] != other || tb.count != 8) return false;
+        fg_ctx_clear(a);
+        fg_ctx_clear(b);
+        if (ta.sync(*a) || tb.sync(*b)) return false;
+
+        const int32_t prompt = base;
+        std::vector<float> plain(N_VOCAB), got(N_VOCAB * 2), h(2 * HC * k);
+        if (fg_decode(a, &prompt, 1, nth, got.data(), nullptr) ||
+            fg_decode(b, &prompt, 1, nth, plain.data(), nullptr) ||
+            std::memcmp(plain.data(), got.data(), N_VOCAB * sizeof(float)) ||
+            !ta.sync(*a) || ta.count != 8 || ta.ids[0] != prompt || !ta.duplicate[7]) return false;
+        const int32_t winner = std::max_element(plain.begin(), plain.end()) - plain.begin();
+        if (winner < base + 8) return false;
+        std::vector<uint8_t> saved(fg_ctx_recurrent_bytes(a));
+        fg_ctx_save_recurrent(a, saved.data());
+        const int32_t proposal[] = {winner, winner < base + 16 ? base + 24 : base + 8};
+        if (fg_verify(a, proposal, 2, nth, got.data(), h.data()) ||
+            !ta.sync(*a) || ta.count != 8 || fg_commit(a, 1) ||
+            fg_decode(b, &winner, 1, nth, plain.data(), nullptr) ||
+            a->toks != b->toks || std::memcmp(plain.data(), got.data(), N_VOCAB * sizeof(float))) return false;
+        const int width = ta.sync(*a);
+        if (ta.count != 16 || ta.ids[8] != (winner & ~7)) return false;
+
+        // Choose head vectors aligned with each desired row. Both prompt
+        // and committed output must win through the batched draft head.
+        ggml_context * ctx = ggml_init({4u << 20, nullptr, false});
+        auto * gf = ggml_new_graph(ctx);
+        G g{*m, *a, ctx, gf, 2, 2, 0, 0, 0, 0};
+        auto * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, 2);
+        const int32_t expected[] = {prompt, winner};
+        for (int j = 0; j < 2; ++j) {
+            const auto * row = (const ggml_fp16_t *) m->output->data + k * expected[j];
+            for (int i = 0; i < k; ++i) ((float *) x->data)[j*k+i] = ggml_fp16_to_fp32(row[i]);
+        }
+        auto * out = mtp_project(g, x, width);
+        ggml_build_forward_expand(gf, out);
+        bool exact = ggml_graph_compute_with_ctx(ctx, gf, nth) == GGML_STATUS_SUCCESS;
+        for (int j = 0; j < 2 && exact; ++j) {
+            int32_t token = -1;
+            mtp_draft_topk(a, out, j, 1, &token, nullptr);
+            exact = token == expected[j];
+        }
+        ggml_free(ctx);
+        if (!exact || fg_ctx_restore_recurrent(a, saved.data(), 1) ||
+            !ta.sync(*a) || ta.count != 8 || ta.ids[0] != prompt || !ta.duplicate[7]) return false;
+        if (fg_verify(a, proposal, 2, nth, got.data(), h.data()) || fg_commit(a, 2) ||
+            ta.sync(*a) != 32 || ta.count != 24 || fg_rewind(a, 1) || !ta.sync(*a) || ta.count != 16) return false;
+        return a->toks == b->toks && ta.ids[8] == (winner & ~7);
+    };
+    const bool ok = check();
+    fg_ctx_free(a);
+    fg_ctx_free(b);
+    fg_mtp_model_free(m);
+    return ok;
+}
+
 // End-to-end verification of compact QSA indexer (ik_tail ring + pk_l, no 512 B/tok ik_l)
 // and fg_ctx_release_prefill_scratch across:
 //   1. Exact memory savings (state_bytes & compact_bytes) vs legacy full ik_l;
@@ -2233,6 +2415,23 @@ int fg_selftest_compact_idx(int nth) {
     fg_model * m_compact = make_model(true, true);
     fg_model * m_legacy  = make_model(false, false);
 
+    // Let greedy winners anywhere in the vocabulary feed back as input.
+    auto * original = m_compact->tok_embd;
+    auto * full = ggml_new_tensor_2d(m_compact->ctx, GGML_TYPE_F32, S.embedding, N_VOCAB);
+    std::vector<float> embeddings(S.embedding * N_VOCAB);
+    for (int i = 0; i < N_VOCAB; ++i)
+        std::memcpy(embeddings.data() + i * S.embedding,
+                    (const float *) original->data + (i % VOC_TOK) * S.embedding, original->nb[1]);
+    full->data = embeddings.data();
+    m_compact->tok_embd = full;
+    const int old_cache = g_mtp_verify_cache;
+    g_mtp_verify_cache = 1;
+    const bool tail_ok = selftest_mtp_tail(m_compact, nth);
+    g_mtp_verify_cache = old_cache;
+    m_compact->tok_embd = original;
+    std::vector<float>().swap(embeddings);
+    if (!tail_ok) std::fprintf(stderr, "fg_selftest_compact_idx FAIL adaptive MTP tail\n");
+
     fg_ctx * ctx_c = fg_ctx_new(m_compact, N_CTX);
     fg_ctx * ctx_l = fg_ctx_new(m_legacy, N_CTX);
     fg_options opts{};
@@ -2241,7 +2440,7 @@ int fg_selftest_compact_idx(int nth) {
     fg_ctx_set_options(ctx_c, &opts);
     fg_ctx_set_options(ctx_l, &opts);
 
-    bool ok = true;
+    bool ok = tail_ok;
     // 1. Check compact indexer eliminates ik_l and cuts state_bytes + compact_bytes.
     if (ctx_c->ik_l[3] != nullptr || ctx_c->ik_tail[3] == nullptr || ctx_c->pk_l[3] == nullptr || ctx_c->pk_sbuf != nullptr) {
         std::fprintf(stderr, "fg_selftest_compact_idx FAIL layout pointers\n");

@@ -170,7 +170,7 @@ impl GraphModel {
 
     /// Load and attach Qwen4-35B-A3B's built-in `blk.40.*` MTP head from `weights` into an owned
     /// anonymous THP arena, repacking eligible 2D dense matrices (`Q4_K`/`Q5_K`/`Q6_K`/`Q8_0`) and
-    /// building a repacked restricted draft vocabulary (`32,768` rows) from `output.weight`.
+    /// building a repacked restricted draft vocabulary (`16,384` rows including specials) from `output.weight`.
     pub fn attach_qwen4_35b_mtp(
         &mut self,
         weights: &gguf::qwen4::Weights,

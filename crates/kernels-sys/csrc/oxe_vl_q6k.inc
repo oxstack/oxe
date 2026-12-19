@@ -673,7 +673,13 @@ OXE_VL_INLINE void oxe_vl_q6k_run_wide_body(
                     }
                     const float32x4_t sc = vmulq_f32(wdq[q], xd);
                     float32x4_t a = vld1q_f32(accf_mem[p][q]);
-                    a             = vmlaq_f32(a, vcvtq_f32_s32(I_q[p]), sc);
+#ifdef KERNELS_SYS_Q6K_ASM
+                    // |4I| <= 256*128*128*128 = 2^29. Cancel the exact
+                    // factor in SCVTF before the unchanged floating fold.
+                    a = vmlaq_f32(a, vcvtq_n_f32_s32(I_q[p], 2), sc);
+#else
+                    a = vmlaq_f32(a, vcvtq_f32_s32(I_q[p]), sc);
+#endif
                     vst1q_f32(accf_mem[p][q], a);
                 }
             }

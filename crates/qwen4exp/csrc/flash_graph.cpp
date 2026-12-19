@@ -14962,6 +14962,12 @@ bool name_match(const char * name, const std::vector<std::string> & pats) {
 
 } // namespace
 
+static bool fg_mtp_tail_enabled() {
+    const char * opt = std::getenv("OXE_QWEN4_MTP_TAIL");
+    return opt && std::strcmp(opt, "1") == 0;
+}
+
+static void fg_reset_mtp_tail(fg_ctx * c);
 static void fg_mtp_model_free(fg_model * m); // flash_mtp.inc
 static ggml_tensor * fg_mtp_find_tensor(const fg_model * m, const char * name); // flash_mtp.inc
 static void fg_mtp_ctx_free(fg_ctx * c);
@@ -15428,6 +15434,7 @@ void fg_ctx_clear(fg_ctx * c) {
         c->restore_failed = c->kv_pager.truncate_to(0, c->kv_pager.userdata) != 0;
     }
     c->toks.clear();
+    fg_reset_mtp_tail(c);
     c->fresh = true;
     c->gdn_bank = 0;
     c->rs_dirty = false;
@@ -15667,6 +15674,7 @@ int fg_ctx_copy_state(fg_ctx * dst, const fg_ctx * src) {
         }
     }
     dst->toks = src->toks;
+    fg_reset_mtp_tail(dst);
     dst->fresh = src->fresh;
     dst->restore_failed = false;
     return 0;
@@ -15692,6 +15700,7 @@ void fg_ctx_set_tokens(fg_ctx * c, const int32_t * toks, uint32_t n) {
     c->pend.rewind_ok = false;
     c->invalidate_bounds();
     c->toks.assign(toks, toks + n);
+    fg_reset_mtp_tail(c);
     c->fresh = n == 0;
     c->gdn_bank = 0;
 }
@@ -15739,6 +15748,7 @@ int fg_ctx_restore_recurrent(fg_ctx * c, const void * buf, uint32_t pos) {
     for (const auto & e : recurrent_slices(c)) { std::memcpy(e.first, p, e.second); p += e.second; }
     c->invalidate_bounds();
     c->toks.resize(pos);
+    fg_reset_mtp_tail(c);
     c->fresh = pos == 0;
     c->rs_dirty = false;
     c->pend.active = false;
@@ -16307,6 +16317,7 @@ int fg_ctx_save_compact_cb(fg_ctx * c, int (*cb)(void * user, const char * data,
     return rc;
 }
 int fg_ctx_load_compact(fg_ctx * c, const void * buf, uint32_t pos) {
+    fg_reset_mtp_tail(c);
     if (c->restore_failed) return -7;
     if (pos > c->n_ctx || !buf) return -1;
     c->finish_recurrent();
