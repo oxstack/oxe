@@ -85,9 +85,9 @@ fn write(streams: &mut Streams, x: Batch, m: &Row, w: &Row) {
 
 #[derive(Default, Clone)]
 pub(crate) struct Gdp {
-    conv: Row,
-    oldest: usize,
-    state: Row,
+    pub(crate) conv: Row,
+    pub(crate) oldest: usize,
+    pub(crate) state: Row,
 }
 #[cfg(test)]
 impl PartialEq for Gdp {
@@ -349,8 +349,8 @@ pub(crate) fn replay(
 
 #[derive(Default)]
 pub(crate) struct Kv {
-    rows: Vec<f16>,
-    index: Vec<f16>,
+    pub(crate) rows: Vec<f16>,
+    pub(crate) index: Vec<f16>,
 }
 impl Kv {
     #[cfg(test)]

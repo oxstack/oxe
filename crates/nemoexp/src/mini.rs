@@ -1434,3 +1434,197 @@ fn dense_plan_bytes_and_fingerprints() {
     assert_eq!(k - mixed, 16 * (34 - 22));
     assert_eq!(base - head, 16 * (34 - 18));
 }
+
+#[cfg(test)]
+fn checkpoint(e: &Engine) -> Vec<u8> {
+    let mut data = Vec::new();
+    e.save_state(&mut data).unwrap();
+    assert_eq!(data.len(), e.state_size());
+    data
+}
+
+#[test]
+fn persistent_continuation_plain_and_mtp() {
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    for depth in [0, 3] {
+        let mut direct = model_with_depth(dir.path(), 464, Q8, depth);
+        let prompt: Vec<_> = (0..24).map(|i| i % 16).collect();
+        let first = winner(&direct.prefill(&prompt).unwrap());
+        let bytes = checkpoint(&direct);
+        let mut loaded = direct.shared().new_session().unwrap();
+        loaded.load_state(&mut bytes.as_slice(), 24).unwrap();
+        assert_eq!(checkpoint(&loaded), bytes);
+        let run = |e: &mut Engine| {
+            let mut token = first;
+            let mut out = Vec::new();
+            while out.len() < 8 {
+                let rows = if depth == 0 {
+                    vec![e.decode(token).unwrap()]
+                } else {
+                    let (extra, rows) = e.burst(token, &[], depth).unwrap();
+                    assert_eq!(rows.len(), extra.len() + 1);
+                    rows
+                };
+                for row in rows {
+                    out.push((token, bits(&row)));
+                    token = winner(&row);
+                }
+            }
+            out
+        };
+        assert_eq!(run(&mut direct), run(&mut loaded));
+        assert_eq!(checkpoint(&direct), checkpoint(&loaded));
+        if depth > 0 {
+            assert!(loaded.counters().0 > 0);
+        }
+    }
+}
+
+#[test]
+fn persistent_state_rejects_other_dense_modes() {
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    let modes = [Q8, Q4Had, Q45Had];
+    let files = modes.map(|mode| {
+        let mut e = model(dir.path(), 116, mode);
+        e.prefill(&[1, 2]).unwrap();
+        checkpoint(&e)
+    });
+    for (i, mode) in modes.into_iter().enumerate() {
+        let mut e = model(dir.path(), 116, mode);
+        for (j, file) in files.iter().enumerate() {
+            assert_eq!(e.load_state(&mut file.as_slice(), 2).is_ok(), i == j);
+        }
+        assert_eq!(checkpoint(&e), files[i]);
+    }
+}
+
+#[test]
+fn persistent_ring_and_transactional_rollback() {
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    let mut e = model(dir.path(), 464, Q8);
+    e.prefill(&[1, 2, 3, 4, 5]).unwrap();
+    let bytes = checkpoint(&e);
+    let mut live = e.shared().new_session().unwrap();
+    live.prefill(&[7, 8]).unwrap();
+    let before = checkpoint(&live);
+    live.burst(3, &[], 3).unwrap();
+    let pending = checkpoint(&live);
+    for offset in [0, 11, 15, 47, bytes.len() - 5, bytes.len() - 1] {
+        let mut bad = bytes.clone();
+        bad[offset] ^= 1;
+        assert!(live.load_state(&mut bad.as_slice(), 5).is_err());
+        assert_eq!(checkpoint(&live), pending);
+    }
+    for n in [4, 6, 33, usize::MAX] {
+        assert!(live.load_state(&mut bytes.as_slice(), n).is_err());
+    }
+    for end in [1, bytes.len() / 2, bytes.len() - 1] {
+        assert!(live.load_state(&mut &bytes[..end], 5).is_err());
+    }
+    let mut extra = bytes.clone();
+    extra.push(0);
+    assert!(live.load_state(&mut extra.as_slice(), 5).is_err());
+    assert_eq!(checkpoint(&live), pending);
+    live.rewind(0).unwrap();
+    assert_eq!(checkpoint(&live), before);
+    live.load_state(&mut bytes.as_slice(), 5).unwrap();
+    assert_eq!(checkpoint(&live), bytes);
+    for g in live.bank.iter().filter(|g| !g.conv.is_empty()) {
+        assert_eq!(g.oldest, 2);
+    }
+    let snap = live.snapshot();
+    live.burst(6, &[7, 8, 9], 3).unwrap();
+    live.rewind(1).unwrap();
+    let expected = e.decode(6).unwrap();
+    live.restore(&snap).unwrap();
+    assert_eq!(bits(&live.decode(6).unwrap()), bits(&expected));
+    assert_eq!(checkpoint(&live), checkpoint(&e));
+}
+
+#[test]
+fn production_checkpoint_size() {
+    // Full-size zero tensors exercise the serializer without needing 95B weights.
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    let mut e = model(dir.path(), 116, Q8);
+    e.graph.s = NANO;
+    e.tokens.resize(1024, 0);
+    e.last.resize(NANO.d, 0.);
+    for (i, (block, _)) in e.graph.shared.plan.blocks.iter().enumerate() {
+        if block.mixer == Mixer::Gdp {
+            let g = &mut e.bank[i];
+            g.state.resize(196608, 0.);
+            g.conv.resize(50688, 0.);
+            g.oldest = 1;
+        } else {
+            let n = 1024 - usize::from(i == 40);
+            e.graph.kv[i].rows.resize(n * 512, half::f16::ZERO);
+            e.graph.kv[i].index.resize(n * 128, half::f16::ZERO);
+        }
+    }
+    assert_eq!(e.kv_row_bytes(), 11520);
+    let len = checkpoint(&e).len();
+    assert_eq!(
+        len,
+        32 * (786432 + 202752 + 1) + 3072 * 4 + 1024 * 11524 + 131
+    );
+    for n in [1024, 4096, 32768] {
+        e.tokens.resize(n, 0);
+        assert_eq!(e.state_size(), len + (n - 1024) * 11524);
+        eprintln!("Nano {n}: {} bytes", e.state_size());
+    }
+}
+
+#[test]
+fn checkpoint_growth_and_segment_boundaries() {
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    let (f, d) = weights::Files::open(dir.path()).unwrap();
+    let n = CHUNK + 1;
+    let mut e = Engine::new(
+        (f.plan(&d, S, true, Q8).unwrap(), 464),
+        S,
+        n,
+        3,
+        pool(&[]).unwrap(),
+        true,
+        || Some(u64::MAX),
+    )
+    .unwrap();
+    let shared = e.shared();
+    let mut fresh = shared.new_session().unwrap();
+    // Exercise the production growth boundary without running 8193 trunk steps.
+    e.prefill(&[1, 2, 3]).unwrap();
+    e.ensure(&mut shared.lock().unwrap(), n - 3).unwrap();
+    e.tokens.resize(n, 1);
+    for (i, kv) in e.graph.kv.iter_mut().enumerate() {
+        if !kv.is_empty() {
+            let len = n - usize::from(i == 40);
+            kv.rows.resize(2 * S.att * len, half::f16::ONE);
+            kv.index.resize(S.idx * len, half::f16::ONE);
+        }
+    }
+    let bytes = checkpoint(&e);
+    let charged = shared.lock().unwrap().charged;
+    assert!(fresh.load_state(&mut &bytes[..bytes.len() - 1], n).is_err());
+    assert_eq!(fresh.reserved, CHUNK);
+    assert_eq!(shared.lock().unwrap().charged, charged);
+    fresh.load_state(&mut bytes.as_slice(), n).unwrap();
+    assert_eq!(shared.lock().unwrap().charged, charged + KV_BYTES);
+    assert_eq!(checkpoint(&fresh), bytes);
+    fresh.reset();
+    let mut snap = Vec::new();
+    e.save_live_snapshot(&mut snap).unwrap();
+    for (a, b) in [(0, 1), (1, 256), (256, n)] {
+        let mut part = Vec::new();
+        e.save_rows(a, b, &mut part).unwrap();
+        assert_eq!(part.len(), (b - a) * e.kv_row_bytes());
+        fresh.load_rows(a, b, &mut part.as_slice()).unwrap();
+    }
+    assert!(fresh.load_snapshot(&mut snap.as_slice(), n - 1).is_err());
+    fresh.load_snapshot(&mut snap.as_slice(), n).unwrap();
+    assert_eq!(checkpoint(&fresh), bytes);
+}

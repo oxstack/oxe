@@ -17,6 +17,7 @@ const USAGE: &str = "usage: oxe-server --model PATH [--alias NAME] [--image-stri
   [--oxe-idle-release-secs N (drop anonymous Qwen4 expert arena pages via MADV_DONTNEED after N idle seconds; 0 = off)]
   [--spec-type mtp|draft-mtp|draft-dspark|draft-dflash2|none] [--spec-draft-n-max N (1-3 mtp, up to 5 Qwen4 MTP, 1-7 dspark/dflash2)] [--draft-model|-md|--oxe-dspark PATH] [--mtp] [--draft N] [--mtp-guard off|RATIO[:WINDOW:COOLDOWN] (MTP acceptance guard, default off)]
   [--flash-threads 4] [--flash-threads-batch 6] [--flash-cache-gib 16|auto (auto: 20 / 18 / 16 / 14 GiB, the largest tier MemAvailable covers, else refuse = exit 74; W5-C, F122, O-27)] [--flash-cache-pref auto|20|18|16|14 (preferred tier; falls back to the largest that fits with a NOTE; implies auto; 20 / 18 use the swap-tolerant MemTotal rule)] [--flash-desktop-floor-gib 3.0] [--flash-psi-some 10 --flash-psi-full 2 (percent avg10; default 0 = off on release main, 064 proposes 10 / 2)] [--flash-admit-harness-gib 0.80 (F118 growth)] [--flash-admit-dry-run] [--flash-pf-admit 0|1 (long-prompt guard, default 1)] [--flash-fuse N (S-c fused phases, 63 = all, default 0)] [--flash-pf-order 0|1|2 (default 1; 2 = F123 residents then misses, each by last use in the prompt)] [--flash-pf-readahead N|auto (default 0)] [--flash-pf-max-pass N|auto (default 0)] [--flash-io-cpu-prefill LIST] [--flash-io-cpu N] [--flash-sidecar PATH] [--flash-lookahead TABLE.lat [--flash-la-max 2] [--flash-la-pending 2]] [--flash-cache-policy lfu|clock] [--flash-quota-weights builtin|equal|FILE] [--flash-exact] (--engine flash: needs the `flash` feature)
+  [--prompt-cache on|off (off disables prompt reuse and disk stores)]
   [--prefix-cache DIR|default (off unless given; default = ~/.cache/local-ai/snapdragon-engine/prefix)]
   [--prefix-cache-max-bytes N (4 GiB)] [--prefix-cache-min-tokens N (1024)] [--prefix-cache-save-floor-mib N (flash 1024, else 0: save an entry only while MemAvailable >= N MiB + 2 x the entry)] [--prefix-cache-ttl-h N (0 = off; at start, delete this store's entries and the same model's older-build orphans unused for N hours)]
   [--turn-checkpoints N (8; only checkpoint slots beyond 4 are used for them)]
@@ -328,6 +329,7 @@ fn main() {
     let mut mtp_max_ctx: Option<usize> = None;
     // v0.5.11: exact Leviathan rejection sampling (T > 0) enabled by default (`--no-mtp-sampled` disables)
     let mut mtp_sampled = true;
+    let mut prompt_cache = true;
     let mut prefix_dir: Option<String> = None;
     let mut prefix_max: u64 = 4 << 30;
     let mut prefix_min: usize = 1024;
@@ -436,6 +438,16 @@ fn main() {
                 used = n;
             }
             "--engine" => engine = need(i),
+            "--prompt-cache" => {
+                prompt_cache = match need(i).as_str() {
+                    "on" => true,
+                    "off" => false,
+                    _ => {
+                        eprintln!("--prompt-cache expects on or off");
+                        std::process::exit(2)
+                    }
+                }
+            }
             "--prefix-cache" => prefix_dir = Some(need(i)),
             "--prefix-cache-max-bytes" => {
                 prefix_max = need(i).parse().expect("--prefix-cache-max-bytes")
@@ -1201,6 +1213,14 @@ fn main() {
             .to_string_lossy()
             .into_owned()
     });
+    if !prompt_cache {
+        checkpoints = 0;
+        prefix_dir = None;
+        session_dir = None;
+        state_dir = None;
+        session_ram = Some(0);
+        idle_reprefill = false;
+    }
     let cfg = Config {
         model_name,
         fast_alias,
@@ -1262,6 +1282,7 @@ fn main() {
         }
     });
     let sess = SessionOpts {
+        prompt_cache,
         checkpoints,
         turn_checkpoints,
         session_ram: session_ram_bytes(session_ram),
@@ -2025,6 +2046,7 @@ fn main() {
 }
 
 struct SessionOpts {
+    prompt_cache: bool,
     checkpoints: usize,
     turn_checkpoints: usize,
     session_ram: usize,
@@ -2380,6 +2402,7 @@ fn serve<E: Engine>(
         eprintln!("{e}");
         std::process::exit(1)
     });
+    st.prompt_cache = sess.prompt_cache;
     if let Some(alias) = &sess.turbo_alias {
         st.set_turbo_alias(Some(alias.clone()));
     }

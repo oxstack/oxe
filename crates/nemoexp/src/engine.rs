@@ -1,3 +1,4 @@
+mod state;
 use super::{
     cache::Cache,
     graph::{replay, Gdp, Graph, Journal},
@@ -82,6 +83,7 @@ impl Arena {
 pub type Engine = NemoSession;
 
 pub struct Snapshot {
+    depth: usize,
     fingerprint: [u8; 32],
     gdp: Vec<Gdp>,
     tokens: Vec<u32>,
@@ -463,6 +465,7 @@ impl NemoSession {
     }
     pub fn snapshot(&self) -> Snapshot {
         Snapshot {
+            depth: self.depth,
             fingerprint: self.graph.shared.plan.fingerprint,
             gdp: self.bank.clone(),
             tokens: self.tokens.clone(),
@@ -480,6 +483,7 @@ impl NemoSession {
         self.window = None;
         self.last.clone_from(&s.last);
         self.bank.clone_from(&s.gdp);
+        self.depth = s.depth;
         Ok(())
     }
     fn check(&self, t: &[u32]) -> Result<()> {
@@ -496,6 +500,10 @@ impl NemoSession {
             detail: self.graph.stats.detail,
             ..Default::default()
         }
+    }
+    #[cfg(feature = "testkit")]
+    pub fn evaluated_tokens(&self) -> u64 {
+        self.graph.stats.tokens
     }
     pub fn detailed_stats(&self) -> bool {
         self.graph.stats.detail
