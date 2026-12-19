@@ -132,6 +132,40 @@ static void parity() {
     rotate(constant, spread);
     for (float z : spread)
         assert(std::abs(z) == 1.f);
+#ifdef FG_MTP_SCREEN_ASM
+    // Include both integer extrema, signed zero, BF16 subnormal and max,
+    // and all tail lengths on a nonzero worker offset.
+    Block rows[13 * 32]{};
+    constexpr uint16_t scales[] = {0, 0x8000, 1, 0x3f80, 0x7f7f, 0x7f80, 0x7fc0};
+    for (int i = 0; i < 13 * 32; ++i) {
+        for (auto &c : rows[i].bits)
+            c = i == 1 ? 0 : i == 2 ? 255 : rng();
+        rows[i].residual = i == 1 ? 0 : i == 2 ? 65535 : rng();
+        rows[i].bf16 = i < 3 ? 0x3f80 : scales[i % std::size(scales)];
+    }
+    q.scale = 1;
+    float edge[4];
+    fg_mtp_screen4(rows, &q, 1, 4, edge);
+    assert(edge[1] == -25400 && edge[2] == 25400);
+    float input[d];
+    for (float &v : input)
+        v = float(int(rng() % 255) - 127);
+    for (int blocks = 1; blocks <= 32; ++blocks) {
+        for (int end = 9; end <= 12; ++end) {
+            float actual[13]{}, expected[13]{};
+            score(rows, input, blocks, 1, end, actual);
+            for (int r = 1; r < end; ++r)
+                for (int i = 0; i < blocks; ++i) {
+                    const Query query = prepare(input + 64 * i);
+                    const Block &block = rows[r * blocks + i];
+                    expected[r] = std::fma(float(scalar(block, query)), query.scale * 0.5f * block.scale(), expected[r]);
+                }
+            assert(!std::memcmp(actual, expected, sizeof(actual)));
+        }
+        for (auto &row : rows)
+            row.bf16 = 0x3800 + rng() % 2048;
+    }
+#endif
     assert(digest == 0xa26037ffu);
     printf("parity=%08x\n", digest);
 }

@@ -45,7 +45,19 @@ void pf_interleave(int8_t * dst, int g, int j, const int8_t * src, size_t n) {
     }
 }
 
+#ifdef PF_DENSE_ASM
+extern void pf_dense_q6(const void *, size_t, int8_t *, int16_t *, float *);
+typedef void dense_q8_tile(const int8_t *, const int8_t *, size_t, const float *, const float *, float *, ptrdiff_t);
+extern dense_q8_tile pf_dense_q8, pf_dense_q8_fma;
+#endif
+
 void pf_q6k_decode_row(const void * blocks, size_t nblk, int8_t * codes, int16_t * scales, ptrdiff_t sstride, float * d, ptrdiff_t dstride) {
+#ifdef PF_DENSE_ASM
+    if (nblk && sstride == 4 && dstride == 4) {
+        pf_dense_q6(blocks, nblk, codes, scales, d);
+        return;
+    }
+#endif
     // block_q6_K: ql[128] (low 4 bits), qh[64] (high 2 bits), int8 scales[16], f16 d  = 210 bytes
     const uint8_t * p = (const uint8_t *) blocks;
     for (size_t b = 0; b < nblk; b++, p += 210) {
@@ -193,6 +205,12 @@ PF_INLINE void pf_one_core(const int8_t * restrict x, const int8_t * restrict w,
 void pf_tile8x4_one(const int8_t * x, const int8_t * w, size_t nchunk, size_t steps, const float * dx, const float * dw, float * y,
                     ptrdiff_t ystride, int fused) {
     if (steps == 4) {
+#ifdef PF_DENSE_ASM
+        if (nchunk) {
+            (fused ? pf_dense_q8_fma : pf_dense_q8)(x, w, nchunk, dx, dw, y, ystride);
+            return;
+        }
+#endif
         if (fused) pf_one_core(x, w, nchunk, 4, dx, dw, y, ystride, 1);
         else       pf_one_core(x, w, nchunk, 4, dx, dw, y, ystride, 0);
     } else {

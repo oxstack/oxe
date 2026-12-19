@@ -38,8 +38,16 @@ void pf_expert_pack_x8(int64_t ne00, int n, const void * const vy[8], int8_t * x
     }
 }
 
+#ifdef PF_UNPACK_ASM
+_Static_assert(sizeof(block_iq2_s_r4) == 328, "pf_unpack.S block stride");
+extern void pf_unpack_iq2s(const block_iq2_s_r4 *, int64_t, int8_t *, int16_t *, float *, const uint64_t *);
+#endif
+
 // one group of 4 IQ2_S R4 rows (nb block_iq2_s_r4) -> wc [ne00 / 8 steps][4 rows][8], wsc [nb][16][4], wd [nb][4]
 static void pf_iq2s_r4_decode(const block_iq2_s_r4 * b, int64_t nb, int8_t * wc, int16_t * wsc, float * wd) {
+#ifdef PF_UNPACK_ASM
+    pf_unpack_iq2s(b, nb, wc, wsc, wd, iq2s_grid);
+#else
     const uint64_t * grid = iq2s_grid;
     for (int64_t i = 0; i < nb; ++i) {
         const float32x4_t d = vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(b[i].d)));
@@ -62,6 +70,7 @@ static void pf_iq2s_r4_decode(const block_iq2_s_r4 * b, int64_t nb, int8_t * wc,
             }
         }
     }
+#endif
 }
 
 // bytes of scratch pf_expert_iq2s_rows needs for `nrows` rows of length ne00

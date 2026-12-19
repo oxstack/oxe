@@ -80,6 +80,9 @@ fn main() {
         .file(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("csrc/pf_expert_down.c"))
         .file(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("csrc/pf_kernels.c"));
     let mut pf_m1 = pf.clone();
+    if use_asm && !darwin {
+        pf.define("PF_UNPACK_ASM", None).file("csrc/pf_unpack.S");
+    }
     if darwin && use_asm {
         pf_m1
             .define("FG_WAVE4", None)
@@ -257,6 +260,8 @@ fn graph_object(
     if use_asm {
         if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
             graph_cc
+                .define("FG_MTP_SCREEN_ASM", None)
+                .file(csrc.join("mtp_screen_asm.S"))
                 .define("FG_Q2_0_ASM", None)
                 .file(csrc.join("oxe_q2_0.S"));
         }
@@ -310,6 +315,11 @@ fn graph_object(
     if m1 {
         tiles.flag("-include").flag("../apple-cpu/dotprod.h");
     }
+    if use_asm && !darwin {
+        tiles
+            .define("PF_DENSE_ASM", None)
+            .file(csrc.join("pf_dense_asm.S"));
+    }
     let pf_objs = tiles
         .opt_level(3)
         .define("NDEBUG", None)
@@ -343,7 +353,12 @@ fn graph_object(
         "fg_w9_combine",
     ];
     if use_asm && !darwin {
-        for symbol in required {
+        for symbol in required.into_iter().chain([
+            "fg_mtp_screen4",
+            "pf_dense_q6",
+            "pf_dense_q8",
+            "pf_dense_q8_fma",
+        ]) {
             ld.arg(format!("--require-defined={symbol}"));
         }
     }
