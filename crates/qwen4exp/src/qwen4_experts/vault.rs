@@ -43,6 +43,20 @@ impl Vault {
         }))
     }
 
+    // Release touched backing storage and reserve the same virtual capacity
+    // for first touch on a future strict eviction. Never allocate in save().
+    pub(super) fn discard_records(&mut self) -> bool {
+        if self.data.is_empty() {
+            return true;
+        }
+        let capacity = self.data.capacity();
+        self.data = Vec::new();
+        self.used = 0;
+        self.index.fill((0, 0));
+        self.sealed = false;
+        self.data.try_reserve_exact(capacity).is_ok()
+    }
+
     pub(super) fn contains(&self, e: usize) -> bool {
         self.index[e].1 != 0
     }
@@ -113,6 +127,22 @@ mod tests {
         ExpertLayout, IoQueue, LayerGeom, LayerPool, ReqClass, READY, TOP_K, W,
     };
     use std::sync::atomic::Ordering::Release;
+
+    #[test]
+    fn discard_restores_empty_capacity() {
+        let mut v = Vault::new(1 << 20, false).unwrap();
+        let capacity = v.data.capacity();
+        v.save(0, &[7; BLOCK]);
+        assert!(v.contains(0));
+        assert!(v.discard_records());
+        assert_eq!(v.data.capacity(), capacity);
+        assert!(v.data.is_empty());
+        assert!(!v.contains(0));
+        v.save(0, &[9; BLOCK]);
+        let mut dst = vec![0; BLOCK];
+        assert!(v.restore(0, &mut dst));
+        assert_eq!(dst, vec![9; BLOCK]);
+    }
 
     #[test]
     fn bounded_and_lossless() {

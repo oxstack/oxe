@@ -18,6 +18,12 @@ Serve the original GGUF using the Qwen4 engine with a fast alias enabled. For ex
 * The CPU callback gathers up to eight rows that selected the same expert, applies gate, up, SwiGLU and down, then writes separate router slots. The graph retains its original routing, combination, shared FFN, attention, GDN, embeddings and LM head. This path covers the unified generation callback at widths 1–25. Accelerator prefill remains separate.
 * Linux AArch64 and Apple Silicon use DOTPROD when available. Set `OXE_ASM_KERNELS=off` at build time for portable Rust. The portable codec also works on x86-64. The existing full Flash graph requires AArch64.
 
+## Expert memory during mode changes
+
+Strict prompt prefill can populate the native CPU expert arena. Before scanning a newly discovered sidecar and again when entering STQ decode, the engine drains pending reads, drops native CPU slots and returns their pages to the OS. Background prewarming stays parked. The graph reads the immutable sidecar directly through its file mapping, so the OS can retain clean pages across turns or reclaim them under pressure. A warm hit depends on available RAM.
+
+Leaving STQ decode discards the mapping’s resident pages with `MADV_DONTNEED`. Strict and turbo can then refill the original CPU arena on demand. The first strict turn may need to reread expert records. Accelerator-owned rpcmem slots remain separate.
+
 ## OXQSTQ1 layout
 
 The 48-byte header contains eight bytes `OXQSTQ1\0` (a final NUL), version byte 1, rate byte 4/9/5/6 respectively, six reserved zero bytes and a SHA-256 fingerprint. Hash the four dimensions (40, 256, 2048, 512) as little-endian u64s followed by each shard's little-endian u64 length and full contents in loader order. The final 32 bytes are SHA-256 over the header and all records. Cold validation reads all source shards and the sidecar once.

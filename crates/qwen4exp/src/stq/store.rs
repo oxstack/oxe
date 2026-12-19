@@ -74,7 +74,7 @@ fn fingerprint<'a>(files: impl Iterator<Item = &'a File>) -> io::Result<[u8; 32]
     Ok(hash.finalize().into())
 }
 
-fn expand(ty: u32, data: &[u8], out: &mut [f32]) -> Result<(), String> {
+pub(crate) fn expand(ty: u32, data: &[u8], out: &mut [f32]) -> Result<(), String> {
     let stride = match ty {
         12 => 144,
         13 => 176,
@@ -235,7 +235,47 @@ pub(crate) struct Sidecar {
     bank: OnceLock<Bank>,
     active: AtomicBool,
 }
+impl Bank {
+    fn release_pages(&self) -> Result<(), String> {
+        // SAFETY: the engine has quiesced all graph workers. No record slices
+        // survive dispatch and the immutable file remains mapped for reuse.
+        unsafe {
+            self.data
+                .unchecked_advise(memmap2::UncheckedAdvice::DontNeed)
+        }
+        .map_err(|e| format!("discard STQ mapping pages: {e}"))
+    }
+}
+
 impl Sidecar {
+    #[cfg(test)]
+    pub(crate) fn test_bank(reclaim: impl FnOnce() -> Result<(), String>) -> Self {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        let id = fingerprint(std::iter::empty()).unwrap();
+        let plan = Plan::Mixed;
+        // A two-record OXQSTQ1 mixed-rate fixture, independent of packer defaults.
+        let mut bytes = vec![0; HEADER + plan.index(2).1];
+        bytes[..10].copy_from_slice(b"OXQSTQ1\0\x01\x09");
+        bytes[16..HEADER].copy_from_slice(&id);
+        bytes.extend_from_slice(&Sha256::digest(&bytes));
+        file.write_all(&bytes).unwrap();
+        let side = Self {
+            files: Some(Ok(Vec::new())),
+            ..Self::default()
+        };
+        side.load(file.path(), 1, 2, reclaim).unwrap();
+        side
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn test_mapping(&self) -> &[u8] {
+        &self.bank.get().unwrap().data
+    }
+
+    pub(crate) fn loaded(&self) -> bool {
+        self.bank.get().is_some()
+    }
+
     pub(crate) fn new(weights: &Weights, path: &Path) -> Self {
         Self {
             files: Some(weights.files.iter().map(|f| f.file().try_clone()).collect()),
@@ -243,22 +283,44 @@ impl Sidecar {
             ..Self::default()
         }
     }
-    pub(crate) fn prepare(&self, fast: bool, threads: usize) -> Result<(), String> {
+    pub(crate) fn prepare(
+        &self,
+        fast: bool,
+        threads: usize,
+        reclaim: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
         if !fast || self.bank.get().is_some() {
             return Ok(());
         }
         let explicit = explicit_path();
-        self.resolve(explicit.as_deref(), threads, COUNT)
+        self.resolve_with_reclaim(explicit.as_deref(), threads, COUNT, reclaim)
     }
+    #[cfg(test)]
     fn resolve(&self, explicit: Option<&Path>, threads: usize, count: usize) -> Result<(), String> {
+        self.resolve_with_reclaim(explicit, threads, count, || Ok(()))
+    }
+
+    fn resolve_with_reclaim(
+        &self,
+        explicit: Option<&Path>,
+        threads: usize,
+        count: usize,
+        reclaim: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
         let path = explicit.unwrap_or(&self.sibling);
         if explicit.is_none() && !path.try_exists().map_err(err)? {
             return Ok(());
         }
-        self.load(path, threads, count)
+        self.load(path, threads, count, reclaim)
             .map_err(|e| format!("{}: {e}", path.display()))
     }
-    fn load(&self, path: &Path, threads: usize, count: usize) -> Result<(), String> {
+    fn load(
+        &self,
+        path: &Path,
+        threads: usize,
+        count: usize,
+        reclaim: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
         if usize::BITS < 64 {
             return Err("STQ requires 64-bit addressing".into());
         }
@@ -279,6 +341,9 @@ impl Sidecar {
         // SAFETY: same immutable, read-only model contract as GGUF. The packer
         // publishes by rename and never edits an existing file in place.
         let data = unsafe { memmap2::Mmap::map(&file) }.map_err(err)?;
+        // Validation touches every record. Release strict pages before the
+        // first fault, after discovery and cheap file checks have succeeded.
+        reclaim()?;
         let files = self
             .files
             .as_ref()
@@ -300,16 +365,24 @@ impl Sidecar {
                 m
             })
             .collect();
-        let _ = self.bank.set(Bank {
+        let bank = Bank {
             data,
             plan,
             scratch,
-        });
+        };
+        // A strict copy probe may run between preparation and activation.
+        // Leave clean pages in the OS cache, without retaining process RSS.
+        bank.release_pages()?;
+        let _ = self.bank.set(bank);
         Ok(())
     }
     pub(crate) fn enable(&self, on: bool) {
-        self.active
-            .store(on && self.bank.get().is_some(), Ordering::Release);
+        let Some(bank) = self.bank.get() else { return };
+        if self.active.swap(on, Ordering::AcqRel) && !on {
+            if let Err(e) = bank.release_pages() {
+                eprintln!("qwen4-stq: {e}");
+            }
+        }
     }
     pub(crate) fn active(&self) -> bool {
         self.active.load(Ordering::Acquire)
@@ -415,10 +488,11 @@ mod tests {
             sibling: model.with_extension("oxstq"),
             ..Default::default()
         };
-        side.resolve(None, 1, 2).unwrap();
+        side.resolve_with_reclaim(None, 1, 2, || unreachable!())
+            .unwrap();
         assert!(side.resolve(Some(&side.sibling), 1, 2).is_err());
         std::fs::write(&side.sibling, b"bad").unwrap();
-        side.prepare(false, 1).unwrap();
+        side.prepare(false, 1, || unreachable!()).unwrap();
         assert!(side.resolve(None, 1, 2).is_err());
         assert!(side.bank.get().is_none());
         let plan = Plan::Mixed;
