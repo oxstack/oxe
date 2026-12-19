@@ -33,7 +33,7 @@ impl std::fmt::Display for Mode {
 }
 
 #[derive(Default)]
-pub(crate) struct Controller([[Bucket; 2]; 4]);
+pub(crate) struct Controller([[Bucket; 2]; 6]);
 
 #[derive(Default)]
 struct Bucket {
@@ -82,19 +82,23 @@ impl Controller {
         shared: &'a crate::NemoShared,
         rows: usize,
         mixer: Mixer,
+        verifying: bool,
     ) -> Schedule<'a> {
         let lane = shared.lane.as_ref().filter(|_| rows <= 2);
         let mode = match (shared.expert_overlap, lane) {
             (Mode::Off, Some(l)) => l.mode,
             (mode, _) => mode,
         };
-        let mut overlap = mode == Mode::On && rows <= 8;
-        let bucket = if mode == Mode::Auto && rows <= 8 {
+        let eligible = rows <= 8 || (verifying && rows <= super::MAX_VERIFY_ROWS);
+        let mut overlap = mode == Mode::On && eligible;
+        let bucket = if mode == Mode::Auto && eligible {
             let index = match rows {
                 1 => 0,
                 2 => 1,
                 3..=4 => 2,
-                _ => 3,
+                5..=8 => 3,
+                9..=16 => 4,
+                _ => 5,
             };
             let bucket = &mut self.0[index][usize::from(mixer == Mixer::Dsa)];
             overlap = bucket.choose();

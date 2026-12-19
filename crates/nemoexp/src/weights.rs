@@ -56,12 +56,16 @@ fn identify(hash: &mut blake3::Hasher, path: &Path, file: &File) -> Result<()> {
     Ok(())
 }
 pub(crate) struct Files {
+    mtp_q4: bool,
     fingerprint: [u8; 32],
     st: bool,
     map: HashMap<String, Tensor>,
 }
 impl Files {
     pub(crate) fn open(path: &Path) -> Result<(Self, Descriptor)> {
+        Self::open_with_mtp(path, std::env::var("OXE_NEMO_MTP_Q4").as_deref() == Ok("1"))
+    }
+    pub(crate) fn open_with_mtp(path: &Path, mtp_q4: bool) -> Result<(Self, Descriptor)> {
         let mut hash = blake3::Hasher::new();
         if path.is_dir() {
             let desc = Descriptor::from_params(&json(&path.join("params.json"), 1 << 20)?)?;
@@ -136,6 +140,7 @@ impl Files {
             }
             Ok((
                 Self {
+                    mtp_q4,
                     fingerprint: *hash.finalize().as_bytes(),
                     st: true,
                     map,
@@ -188,6 +193,7 @@ impl Files {
             }
             Ok((
                 Self {
+                    mtp_q4,
                     fingerprint: *hash.finalize().as_bytes(),
                     st: false,
                     map,
@@ -368,6 +374,10 @@ fn repack<T: Send>(
         )
 }
 
+fn beats(score: f32, i: usize, threshold: f32, proposed: usize) -> bool {
+    score > threshold || (score == threshold && i < proposed)
+}
+
 pub(crate) struct Matrix {
     policy: MatrixPolicy,
     disk: Option<Span>,
@@ -378,6 +388,64 @@ pub(crate) struct Matrix {
     pub(crate) cols: usize,
     pub(crate) rows: usize,
 }
+/// Single-lane workspace retained across all proposals in a session.
+pub(crate) struct SubsetScratch {
+    rotated: Row,
+    blocks: Vec<q8::Block>,
+    pub scores: Row,
+}
+impl SubsetScratch {
+    pub fn new(cols: usize, rows: usize) -> Self {
+        Self {
+            rotated: vec![0.; cols],
+            blocks: Vec::with_capacity(cols / 32),
+            scores: vec![0.; rows],
+        }
+    }
+}
+
+impl Matrix {
+    pub fn supports_subset(&self) -> bool {
+        matches!(self.policy, MatrixPolicy::Rotated | MatrixPolicy::Q5Had)
+            || !self.packed.codes.is_empty()
+    }
+
+    /// Groups index complete four-row tiles in the original packed matrix.
+    pub fn project_subset(&self, x: &[f32], groups: &[usize], scratch: &mut SubsetScratch) {
+        assert_eq!(x.len(), self.cols);
+        assert_eq!(groups.len(), scratch.scores.len() / 4);
+        let x = if matches!(self.policy, MatrixPolicy::Rotated | MatrixPolicy::Q5Had) {
+            scratch.rotated.copy_from_slice(x);
+            crate::rotation::rotate(&mut scratch.rotated);
+            &scratch.rotated[..]
+        } else {
+            assert!(!self.packed.codes.is_empty());
+            x
+        };
+        scratch.blocks.clear();
+        scratch
+            .blocks
+            .extend(x.as_chunks::<32>().0.iter().map(q8::Block::quant));
+        let input = [scratch.blocks.as_slice()];
+        let out = scratch.scores.as_chunks_mut::<1>().0;
+        out.par_chunks_mut(4)
+            .with_min_len(4)
+            .zip(groups)
+            .for_each(|(dst, &group)| {
+                assert!(group < self.rows / 4);
+                let offset = 4 * group;
+                match self.policy {
+                    MatrixPolicy::Q5Had => {
+                        crate::q4::Inputs(input).tile::<true>(&self.data, offset, dst, &[])
+                    }
+                    MatrixPolicy::Rotated => {
+                        crate::q4::Inputs(input).tile::<false>(&self.data, offset, dst, &[])
+                    }
+                    _ => q8::QuantizedBatch(input).tile(&self.packed, offset, dst),
+                }
+            });
+    }
+}
 // A single lane writes directly into its returned row. Wider kernels
 // share one interleaved scratch and reuse the deinterleaved rows.
 #[derive(Default)]
@@ -387,7 +455,7 @@ pub(crate) struct Buffers {
 }
 impl Buffers {
     pub fn recycle(&mut self, row: Row) {
-        if self.rows.len() < 8 && row.capacity() > 0 {
+        if self.rows.len() < crate::MAX_VERIFY_ROWS && row.capacity() > 0 {
             self.rows.push(row);
         }
     }
@@ -397,14 +465,21 @@ impl Buffers {
         } else {
             std::mem::take(&mut self.scratch)
         };
+        if (9..=crate::MAX_VERIFY_ROWS).contains(&width) {
+            // Keep growing full-vocabulary scratch within the admitted width.
+            out.reserve_exact((rows * width).saturating_sub(out.len()));
+        }
         out.resize(rows * width, 0.);
         out
     }
     pub fn finish(&mut self, flat: Row, width: usize) -> Batch {
+        self.finish_prefix(flat, width, width)
+    }
+    fn finish_prefix(&mut self, flat: Row, width: usize, keep: usize) -> Batch {
         if width == 1 {
             return vec![flat];
         }
-        let rows = (0..width)
+        let rows = (0..keep)
             .map(|i| {
                 let mut row = self.rows.pop().unwrap_or_default();
                 row.clear();
@@ -412,7 +487,7 @@ impl Buffers {
                 row
             })
             .collect();
-        if width <= 8 {
+        if width <= crate::MAX_VERIFY_ROWS {
             self.scratch = flat;
         }
         rows
@@ -642,20 +717,141 @@ impl Matrix {
     pub fn shared(&self, x: &q8::Shared<'_>) -> Batch {
         self.project(x, self.rows, &mut Buffers::default())
     }
-    pub fn router(&self, input: &q8::Shared<'_>) -> Batch {
-        if self.kind != Kind::Bfloat {
-            return self.shared(input);
-        }
-        // Keep the checkpoint bytes resident. Widen only the next eight lanes,
-        // preserving the original FP32 dot and horizontal reduction order.
+    pub fn router_flat(&self, input: &q8::Shared<'_>, flat: &mut Row) {
         let width = input.rows.len();
-        let mut flat = vec![0.; self.rows * width];
-        // Visit all batch lanes while the same weight row is still hot.
-        flat.par_chunks_mut(width)
-            .with_min_len(16)
-            .zip(self.data.par_chunks_exact(self.cols * 2))
-            .for_each(|(dst, row)| router_row(row, input.rows, dst));
-        Buffers::default().finish(flat, width)
+        flat.resize(self.rows * width, 0.);
+        if self.kind != Kind::Bfloat {
+            for (lane, row) in self.shared(input).into_iter().enumerate() {
+                for (dst, v) in flat[lane..].iter_mut().step_by(width).zip(row) {
+                    *dst = v;
+                }
+            }
+            return;
+        }
+        // Visit all lanes while each BF16 row is hot. Keep the FP32
+        // horizontal reduction inside router_row in its original order.
+        crate::dispatch::chunks(flat, width, 16, |i, dst| {
+            let stride = self.cols * 2;
+            router_row(&self.data[i * stride..][..stride], input.rows, dst);
+        });
+    }
+    // Only greedy verification can discard a suffix. Keep the rejecting
+    // lane itself: its entire row is needed for the next target token.
+    pub(crate) fn verify(
+        &self,
+        input: &q8::Shared<'_>,
+        draft: &[u32],
+        buffers: &mut Buffers,
+    ) -> Batch {
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        let width = input.rows.len();
+        assert_eq!(width, draft.len() + 1);
+        let k = self.cols / 32;
+        let blocks = match self.policy {
+            MatrixPolicy::Rotated | MatrixPolicy::Q5Had => Some(input.rotated()),
+            _ if !self.packed.codes.is_empty() => Some(input.blocks()),
+            _ => None,
+        };
+        // Interleaved dotprod kernels consume four aligned vocabulary rows.
+        // Use the same tile (including its scalar tail) for the lookup.
+        let tile = |row: usize, start: usize, n: usize, scratch: &mut Row| {
+            let len = (self.rows - row).min(4);
+            let mut out = [[0.; 8]; 4];
+            if let Some(x) = blocks {
+                macro_rules! run {
+                    ($b:literal) => {{
+                        let lanes: [_; $b] = std::array::from_fn(|i| &x[(start + i) * k..][..k]);
+                        let mut dst = [[0.; $b]; 4];
+                        let target = &mut dst[..len];
+                        match self.policy {
+                            MatrixPolicy::Rotated => {
+                                crate::q4::Inputs(lanes).tile::<false>(&self.data, row, target, &[])
+                            }
+                            MatrixPolicy::Q5Had => {
+                                crate::q4::Inputs(lanes).tile::<true>(&self.data, row, target, &[])
+                            }
+                            _ => q8::QuantizedBatch(lanes).tile(&self.packed, row, target),
+                        }
+                        for (values, src) in out.iter_mut().zip(dst) {
+                            values[..n].copy_from_slice(&src);
+                        }
+                    }};
+                }
+                match n {
+                    1 => run!(1),
+                    2 => run!(2),
+                    3 => run!(3),
+                    4 => run!(4),
+                    5 => run!(5),
+                    6 => run!(6),
+                    7 => run!(7),
+                    8 => run!(8),
+                    _ => unreachable!(),
+                }
+            } else {
+                scratch.resize(self.cols, 0.);
+                for (i, values) in out[..len].iter_mut().enumerate() {
+                    self.native_row(row + i, scratch, &input.rows[start..start + n], values);
+                }
+            }
+            out
+        };
+        let mut scratch = Row::new();
+        let thresholds: Vec<_> = draft
+            .iter()
+            .enumerate()
+            .map(|(lane, &id)| {
+                let i = id as usize;
+                assert!(i < self.rows);
+                tile(i / 4 * 4, lane, 1, &mut scratch)[i % 4][0]
+            })
+            .collect();
+        let live = AtomicUsize::new(width);
+        let mut flat = buffers.output(width, self.rows);
+        // A stale bound only computes extra lanes. The parallel join publishes
+        // every score in the surviving prefix before deinterleaving.
+        flat.par_chunks_mut(4 * width)
+            .with_min_len(4)
+            .enumerate()
+            .for_each_init(Row::new, |scratch, (group, chunk)| {
+                let row = 4 * group;
+                let mut start = 0;
+                while start < width {
+                    let mut bound = live.load(Relaxed);
+                    let n = bound.saturating_sub(start).min(8);
+                    if n == 0 {
+                        break;
+                    }
+                    let scores = tile(row, start, n, scratch);
+                    for (i, (dst, values)) in chunk.chunks_mut(width).zip(scores).enumerate() {
+                        dst[start..start + n].copy_from_slice(&values[..n]);
+                        for (j, &score) in values[..n].iter().enumerate() {
+                            let lane = start + j;
+                            if lane + 1 < bound
+                                && beats(score, row + i, thresholds[lane], draft[lane] as usize)
+                            {
+                                bound = live.fetch_min(lane + 1, Relaxed).min(lane + 1);
+                                break;
+                            }
+                        }
+                    }
+                    start += n;
+                }
+            });
+        buffers.finish_prefix(flat, width, live.into_inner())
+    }
+
+    fn native_row(&self, i: usize, w: &mut [f32], x: &[Row], y: &mut [f32]) {
+        self.row(i, w);
+        for (dst, v) in y.iter_mut().zip(x) {
+            let mut a = [0.; 8];
+            for (l, r) in w.as_chunks::<8>().0.iter().zip(v.as_chunks::<8>().0) {
+                for j in 0..8 {
+                    a[j] += l[j] * r[j]
+                }
+            }
+            *dst = a.iter().sum();
+        }
     }
     pub fn project(&self, input: &q8::Shared<'_>, rows: usize, buffers: &mut Buffers) -> Batch {
         let x = input.rows;
@@ -678,16 +874,7 @@ impl Matrix {
             .for_each_init(
                 || vec![0.; self.cols],
                 |w, (i, y)| {
-                    self.row(i, w);
-                    for (dst, v) in y.iter_mut().zip(x) {
-                        let mut a = [0.; 8];
-                        for (l, r) in w.as_chunks::<8>().0.iter().zip(v.as_chunks::<8>().0) {
-                            for j in 0..8 {
-                                a[j] += l[j] * r[j]
-                            }
-                        }
-                        *dst = a.iter().sum();
-                    }
+                    self.native_row(i, w, x, y);
                 },
             );
         buffers.finish(out, x.len())
@@ -816,6 +1003,9 @@ impl Files {
             }
         }
         let active = accelerator.filter(|_| !layers.is_empty());
+        if self.mtp_q4 {
+            hash.update(b":mtp-q4");
+        }
         #[cfg(not(feature = "npu-prefill"))]
         if active.is_some() {
             return Err("Nano HMX requires npu-prefill".into());
@@ -939,6 +1129,21 @@ impl Files {
                     key == "ffn_gate_inp" && matches!(t.kind, Kind::Half | Kind::Fp8);
                 let policy = if vector {
                     MatrixPolicy::Native
+                } else if draft
+                    && self.mtp_q4
+                    && c.is_multiple_of(32)
+                    && matches!(
+                        key,
+                        "nextn.eh_proj"
+                            | "attn_q"
+                            | "attn_k"
+                            | "attn_v"
+                            | "attn_output"
+                            | "ffn_latent_down"
+                            | "ffn_latent_up"
+                    )
+                {
+                    MatrixPolicy::Rotated
                 } else {
                     dense.policy(key, block.mixer, t.kind, c)
                 };
@@ -1250,11 +1455,10 @@ pub fn inspect(path: &Path) -> Result<u64> {
 /// Estimate resident bytes using only the environment passed to the server child.
 pub fn inspect_with_env(path: &Path, environment: &BTreeMap<String, String>) -> Result<u64> {
     let mode = dense_mode(environment.get("OXE_NEMO_DENSE_QUANT").map(String::as_str))?;
-    inspect_mode(
-        path,
-        mode,
-        accelerator(environment.get("OXE_NEMO_HMX_PREFILL").map(String::as_str))?,
-    )
+    let mtp_q4 = environment.get("OXE_NEMO_MTP_Q4").is_some_and(|v| v == "1");
+    let (files, desc) = Files::open_with_mtp(path, mtp_q4)?;
+    let hmx = accelerator(environment.get("OXE_NEMO_HMX_PREFILL").map(String::as_str))?;
+    Ok(files.plan_with(&desc, NANO, false, mode, hmx)?.bytes)
 }
 
 pub(crate) const CHUNK: usize = 8192;
@@ -1367,7 +1571,9 @@ fn bf16_router_matches_expanded_fp32_bits() {
                 .collect()
         })
         .collect();
-    let got = m.router(&q8::Shared::new(&x));
+    let mut flat = Vec::new();
+    m.router_flat(&q8::Shared::new(&x), &mut flat);
+    let got = Buffers::default().finish(flat, x.len());
     m.data = m
         .data
         .as_chunks::<2>()
@@ -1489,4 +1695,99 @@ impl Matrix {
             .flat_map(|&v| bf16::from_f32(v).to_le_bytes())
             .collect();
     }
+}
+
+#[test]
+#[ignore = "native 553 MB synthetic Q5 head benchmark"]
+fn bench_adaptive_head() {
+    use std::{hint::black_box, time::Instant};
+    let (rows, cols) = (262144, 3072);
+    let mut head = bench_decay(0, cols);
+    head.rows = rows;
+    head.policy = MatrixPolicy::Q5Had;
+    head.data.resize(rows * cols / 32 * crate::q5::BYTES, 0);
+    // Synthetic interleaved tiles with finite FP16 scales.
+    for (i, tile) in head
+        .data
+        .as_chunks_mut::<{ 4 * crate::q5::BYTES }>()
+        .0
+        .iter_mut()
+        .enumerate()
+    {
+        tile[..8].copy_from_slice(&[0, 32, 0, 32, 0, 32, 0, 32]);
+        tile[8..].fill((i.wrapping_mul(131) >> 5) as u8);
+    }
+    let x = vec![(0..cols).map(|i| (i % 113) as f32 / 113. - 0.5).collect()];
+    let mut groups: Vec<_> = (0..1024).collect();
+    groups.extend((0..1024).map(|i| 1024 + 63 * i));
+    let mut scratch = SubsetScratch::new(cols, 8192);
+    let mut buffers = Buffers::default();
+    let mut samples = [Vec::new(), Vec::new()];
+    for i in 0..111 {
+        for j in [i % 2, 1 - i % 2] {
+            let start = Instant::now();
+            if j == 0 {
+                let row = head
+                    .project(&q8::Shared::new(&x), 32768, &mut buffers)
+                    .pop()
+                    .unwrap();
+                buffers.recycle(black_box(row));
+            } else {
+                head.project_subset(&x[0], &groups, &mut scratch);
+                black_box(&scratch.scores);
+            }
+            let ms = start.elapsed().as_secs_f64() * 1000.;
+            if i >= 10 {
+                samples[j].push(ms);
+            }
+        }
+    }
+    let [fixed, adaptive] = samples.map(|mut v| {
+        v.sort_by(f64::total_cmp);
+        v[50]
+    });
+    println!(
+        "threads={} dotprod={} median fixed={fixed:.6} ms adaptive={adaptive:.6} ms speedup={:.4}x",
+        rayon::current_num_threads(),
+        q8::use_dotprod(),
+        fixed / adaptive
+    );
+}
+#[cfg(test)]
+pub(crate) fn assert_mtp_policies(default: &Plan, compact: &Plan) {
+    let policies = |plan: &Plan| {
+        plan.blocks
+            .iter()
+            .map(|(_, w)| w)
+            .chain([&plan.root])
+            .enumerate()
+            .flat_map(|(b, w)| w.m.iter().map(move |(key, m)| ((b, key.clone()), m.policy)))
+            .collect::<BTreeMap<_, _>>()
+    };
+    let mut expected = policies(default);
+    // The miniature output projection has only 16 columns.
+    for key in [
+        "nextn.eh_proj",
+        "attn_q",
+        "attn_k",
+        "attn_v",
+        "ffn_latent_down",
+        "ffn_latent_up",
+    ] {
+        assert_eq!(
+            expected.insert((40, key.into()), MatrixPolicy::Rotated),
+            Some(MatrixPolicy::PeakQ8)
+        );
+    }
+    assert_eq!(policies(compact), expected);
+}
+
+#[test]
+fn threshold_comparison() {
+    assert!(!beats(f32::NAN, 0, -1., 1));
+    assert!(!beats(1., 0, f32::NAN, 1));
+    assert!(beats(-1., 3, -2., 0));
+    assert!(beats(-0., 0, 0., 1));
+    assert!(!beats(0., 1, -0., 0));
+    assert!(!beats(-1., 1, -1., 1));
 }

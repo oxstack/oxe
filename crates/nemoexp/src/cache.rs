@@ -370,6 +370,7 @@ impl Readers {
 }
 
 pub struct Cache {
+    pub decode: crate::mxfp4::DecodeScratch,
     staging: Vec<MmapMut>,
     pub io: Readers,
     prefill_io: Option<Readers>,
@@ -436,6 +437,7 @@ impl Cache {
         Ok(Self {
             io,
             prefill_io,
+            decode: crate::mxfp4::DecodeScratch::new(s),
             staging: Vec::new(),
             arena,
             images: (0..capacity).map(|_| None).collect(),
@@ -606,16 +608,19 @@ impl Cache {
         &mut self,
         b: usize,
         experts: &[Expert],
-        bins: &[Vec<usize>],
+        ends: &[u16],
         stats: &mut crate::stats::Stats,
         cancel: Option<&std::sync::atomic::AtomicBool>,
         evaluate: impl Fn(usize, &[u8], &[u8]) -> usize + Sync,
     ) -> Result<()> {
-        let (resident, cold): (Vec<_>, Vec<_>) = (0..bins.len())
-            .filter(|&id| !bins[id].is_empty())
+        let (resident, cold): (Vec<_>, Vec<_>) = (0..ends.len() - 1)
+            .filter(|&id| ends[id] != ends[id + 1])
             .partition(|&id| self.resident(b, id));
-        stats.routes += bins.iter().map(Vec::len).sum::<usize>() as u64;
-        stats.hits += resident.iter().map(|&i| bins[i].len()).sum::<usize>() as u64;
+        stats.routes += u64::from(ends[ends.len() - 1]);
+        stats.hits += resident
+            .iter()
+            .map(|&i| u64::from(ends[i + 1] - ends[i]))
+            .sum::<u64>();
         let s = self.s;
         use std::sync::Mutex;
         crate::graph::check_cancel(cancel)?;
@@ -635,7 +640,9 @@ impl Cache {
         let active = cold.len().min(STREAM_SLOTS);
         let parallel = active > 1
             && rayon::current_num_threads() > 1
-            && cold.iter().all(|&id| bins[id].len() <= mxfp4::GROUP);
+            && cold
+                .iter()
+                .all(|&id| usize::from(ends[id + 1] - ends[id]) <= mxfp4::GROUP);
         while self.staging.len() < active {
             self.staging
                 .push(MmapMut::map_anon(self.stride + 8 * 4096).map_err(|e| e.to_string())?);
@@ -730,6 +737,43 @@ impl Cache {
         stats.misses += submitted;
         status
     }
+    fn next_tick(&mut self, part: usize) -> u64 {
+        self.tick[part] += 1;
+        let tick = self.tick[part];
+        if tick.is_multiple_of(8192) {
+            let (trunk, mtp) = self.count.split_at_mut(40 * self.s.experts);
+            for v in if part == 0 { trunk } else { mtp } {
+                *v /= 2
+            }
+        }
+        tick
+    }
+
+    // Wide verification processes all resident routes before any eviction.
+    // Account for these hits once. Only the remaining ranks go to submit.
+    pub fn resident_ranks(
+        &mut self,
+        b: usize,
+        ids: &[usize],
+        stats: &mut crate::stats::Stats,
+    ) -> Vec<usize> {
+        let start = b * self.s.experts;
+        let part = self.partition(start);
+        let tick = self.next_tick(part);
+        let mut order = Vec::with_capacity(ids.len());
+        for (rank, &id) in ids.iter().enumerate() {
+            let k = start + id;
+            if self.slots[part].contains_key(&k) {
+                self.count[k] = self.count[k].saturating_add(1);
+                self.age[k] = tick;
+                order.push(rank);
+            }
+        }
+        stats.routes += order.len() as u64;
+        stats.hits += order.len() as u64;
+        order
+    }
+
     pub fn submit(
         &mut self,
         b: usize,
@@ -743,15 +787,8 @@ impl Cache {
         let start = b * self.s.experts;
         let part = self.partition(start);
         let limit = self.limits()[part];
+        let tick = self.next_tick(part);
         let slots = &mut self.slots[part];
-        self.tick[part] += 1;
-        let tick = self.tick[part];
-        if tick.is_multiple_of(8192) {
-            let (trunk, mtp) = self.count.split_at_mut(40 * self.s.experts);
-            for v in if part == 0 { trunk } else { mtp } {
-                *v /= 2
-            }
-        }
         stats.routes += ids.len() as u64;
         let mut missing = vec![];
         let mut cold = 0u128;
@@ -1101,7 +1138,7 @@ fn stream_recycles_slots_without_lfu_admission() {
             }))
         })
         .collect();
-    let bins = vec![vec![0, 1, 2]; shape.experts];
+    let bins: Vec<_> = (0..=shape.experts).map(|i| 3 * i as u16).collect();
     let input = mxfp4::Input::new(&[0.5; 32], true);
     let bits = |up: &[u8], down: &[u8]| {
         mxfp4::expert(up, down, &[&input; 3], shape)
