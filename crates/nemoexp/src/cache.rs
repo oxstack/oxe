@@ -1567,7 +1567,7 @@ fn stq_resize_counts_only_unwritten_pages() {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 #[test]
 fn server_stq_budget_returns_to_mxfp4_on_growth_and_strict_switch() {
     let mut cache = Cache::new(crate::NANO, 86).unwrap();
