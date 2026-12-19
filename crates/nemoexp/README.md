@@ -100,6 +100,14 @@ are part of the snapshot identity. Compare `hmx_experts` and
 `hmx_expert_ms` alongside whole-prompt wall time. This backend stays
 opt-in pending physical Yoga 4K throughput and full-logit KL checks.
 
+The expert packer tries three-pass W1 at width 768 when every row spans
+at most three exponent steps and the raw dot fits signed 24 bits. W2
+tries two-pass unsigned readout at width 1024, then 512. Each chunk must
+satisfy `255 * sum(abs(q_w)) <= 32767 << shift` at shift 5 or 4 respectively.
+Each retry repacks from MXFP4 with independent scales. Either matrix can
+fall back to width 256 with three passes. These choices are independent
+of the dense projection flags.
+
 ## Storage and memory
 
 The official shard headers describe BF16 text matrices, F32 router biases,

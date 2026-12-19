@@ -37,7 +37,7 @@ impl Config {
         Ok(Some(Self { min, percent }))
     }
     pub fn hash(self, h: &mut blake3::Hasher) {
-        h.update(b":experts:relu2t16:xu8:k256:v1");
+        h.update(b":experts:relu2t16:xu8:certified:768:1024:512:256:v2");
         h.update(&(self.min as u64).to_le_bytes());
         h.update(&(self.percent as u64).to_le_bytes());
     }
@@ -126,22 +126,58 @@ impl MatrixSource<'_> {
     }
 }
 
-fn pack(src: MatrixSource<'_>, o: usize, k: usize, up: bool, dst: &mut [u8]) -> Result<()> {
+fn down_flags(block: usize) -> u32 {
+    oxn::W8A8_F_X_TILES | oxn::W8A8_F_X_NONNEG | if block > BLOCK { oxn::W8A8_F_2PASS } else { 0 }
+}
+
+// Retry in the same bank. Smaller blocks need more metadata, so the
+// original 256-wide allocation covers all candidates including padding.
+fn pack(src: MatrixSource<'_>, o: usize, k: usize, up: bool, dst: &mut [u8]) -> Result<usize> {
+    let candidates: &[usize] = if up { &[768] } else { &[1024, 512] };
+    for &block in candidates {
+        if k.is_multiple_of(block) && try_pack(&src, o, k, up, dst, block)? {
+            return Ok(block);
+        }
+    }
+    try_pack(&src, o, k, up, dst, BLOCK)?;
+    Ok(BLOCK)
+}
+
+fn try_pack(
+    src: &MatrixSource<'_>,
+    o: usize,
+    k: usize,
+    up: bool,
+    dst: &mut [u8],
+    block: usize,
+) -> Result<bool> {
     let tiles = o.next_multiple_of(BLOCK) / 32;
-    dst.par_chunks_exact_mut(RECORD)
+    let rejected = AtomicBool::new(false);
+    let record = oxn::w8a8_kblk_col_bytes(block as u32);
+    let bytes = tiles * k.div_ceil(block) * record;
+    let limit = if up {
+        (1 << 23) - 1
+    } else {
+        i32::from(i16::MAX) << oxn::w8a8_eff_shift(block as u32, down_flags(block), 0)
+    };
+    dst[..bytes]
+        .par_chunks_exact_mut(record)
         .enumerate()
         .try_for_each(|(i, rec)| -> Result<()> {
+            if rejected.load(Ordering::Relaxed) {
+                return Ok(());
+            }
             let first = i % tiles * 32;
             if first >= o {
                 rec.fill(0);
                 return Ok(());
             }
-            let b0 = i / tiles * 8;
+            let b0 = i / tiles * (block / 32);
             for lane in 0..32 {
-                let mut codes = [[0u8; 32]; 8];
-                let mut exponents = [0u8; 8];
-                let mut peaks = [0u8; 8];
-                let count = (k / 32 - b0).min(8);
+                let mut codes = [[0u8; 32]; 32];
+                let mut exponents = [0u8; 32];
+                let mut peaks = [0u8; 32];
+                let count = (k / 32 - b0).min(block / 32);
                 let mut amax = 0f32;
                 let (mut lo, mut hi) = (255, 0);
                 for j in 0..count {
@@ -150,14 +186,20 @@ fn pack(src: MatrixSource<'_>, o: usize, k: usize, up: bool, dst: &mut [u8]) -> 
                     lo = lo.min(e);
                     hi = hi.max(e);
                     // MXFP4 magnitude codes are monotone. Dequantize only
-                    // each block's peak to find the exact 256-wide maximum.
+                    // each block's peak to find the exact chunk maximum.
                     let peak = codes[j].iter().map(|c| c & 7).max().unwrap();
                     peaks[j] = peak;
                     amax = amax.max(mxfp4::dequant(e, peak));
                 }
                 // MXFP4 signed magnitudes are <=12. With <=3 exponent steps,
                 // W1 fits exactly (12 << 3 = 96). Never assume that for W2.
-                let exact = up && hi - lo <= 3;
+                // Wide W2 can also use exact integers. Rebase each half
+                // independently on retry. Keep the original 256-wide W2 scale.
+                let exact = (up || block > BLOCK) && hi - lo <= 3;
+                if up && block > BLOCK && !exact {
+                    rejected.store(true, Ordering::Relaxed);
+                    return Ok(());
+                }
                 let scale = if exact {
                     mxfp4::dequant(lo, 1)
                 } else {
@@ -166,8 +208,9 @@ fn pack(src: MatrixSource<'_>, o: usize, k: usize, up: bool, dst: &mut [u8]) -> 
                 if !amax.is_finite() || !scale.is_finite() || (scale == 0. && amax != 0.) {
                     return Err("invalid MXFP4 expert scale".into());
                 }
+                let mut abs = 0i32;
                 let mut sum = 0i32;
-                for (j, block) in codes.iter().enumerate() {
+                for (j, block) in codes[..block / 32].iter().enumerate() {
                     let mut table = [0i8; 16];
                     if j < count && scale != 0. {
                         let e = exponents[j];
@@ -190,18 +233,25 @@ fn pack(src: MatrixSource<'_>, o: usize, k: usize, up: bool, dst: &mut [u8]) -> 
                     for (col, &c) in block.iter().enumerate() {
                         let q = table[c as usize];
                         sum += i32::from(q);
+                        abs += i32::from(q).abs();
                         rec[j * 1024 + oxn::wfmt::w8a8_wt_byte_idx(col, lane)] = q as u8;
                     }
                 }
-                let at = 32 * BLOCK + 4 * lane;
+                // The raw unsigned dot must fit before zero-point correction.
+                if block > BLOCK && abs * 255 > limit {
+                    rejected.store(true, Ordering::Relaxed);
+                    return Ok(());
+                }
+                let at = 32 * block + 4 * lane;
                 rec[at..at + 4].copy_from_slice(&scale.to_le_bytes());
                 rec[at + 128..at + 132].copy_from_slice(&(-128 * sum).to_le_bytes());
             }
             Ok(())
-        })
+        })?;
+    Ok(!rejected.into_inner())
 }
 
-struct Bank(Buf);
+struct Bank(Buf, [usize; 2]);
 struct Staging {
     banks: [Bank; 2],
     scratch: memmap2::MmapMut,
@@ -228,7 +278,7 @@ impl Experts {
                     lut.len(),
                 )
             };
-            Ok(Bank(buf))
+            Ok(Bank(buf, [BLOCK; 2]))
         };
         Ok(Self {
             config,
@@ -271,7 +321,8 @@ impl Sweep<'_> {
                 || pack(MatrixSource::Gguf(a), h, k, true, up),
                 || pack(MatrixSource::Transposed(scales, codes), k, h, false, down),
             );
-            x.and(y)
+            bank.1 = [x?, y?];
+            Ok(())
         };
         let b = self.layer.1;
         if self.cache.resident(b, id) {
@@ -311,7 +362,7 @@ impl Sweep<'_> {
                 None if data.len() == blocks * 17 => MatrixSource::Gguf(data),
                 None => return Err("invalid GGUF expert".into()),
             };
-            pack(src, o, k, first, out)?;
+            bank.1[usize::from(!first)] = pack(src, o, k, first, out)?;
         }
         Ok(())
     }
@@ -359,7 +410,7 @@ impl Sweep<'_> {
             t: lay.t_pad as u32,
             k: l.k as u32,
             o: l.h as u32,
-            k_blk: BLOCK as u32,
+            k_blk: bank.1[0] as u32,
             ..Default::default()
         };
         let down = GemmW8a8Args {
@@ -369,7 +420,8 @@ impl Sweep<'_> {
             y_off: 0,
             k: up.o,
             o: up.k,
-            flags: oxn::W8A8_F_X_TILES | oxn::W8A8_F_X_NONNEG,
+            k_blk: bank.1[1] as u32,
+            flags: down_flags(bank.1[1]),
             ..up
         };
         let pair = [
@@ -506,6 +558,118 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn unsigned_dot_certificate_boundaries() {
+        for (k, extra) in [(1024, 15), (512, 7)] {
+            let mut raw = vec![0; k * 17];
+            let mut dst = vec![0; oxn::w8a8_weight_bytes(256, k as u32, 256)];
+            // Last lane only, base magnitude 4, then raise selected
+            // weights to 6 and 8. Both signs count toward the bound.
+            let row = &mut raw[31 * k / 32 * 17..];
+            for b in row.as_chunks_mut::<17>().0 {
+                b[0] = 120;
+                b[1..].fill(0xc4);
+            }
+            row[1..=extra / 2].fill(0xc5);
+            row[9] = 0xc3;
+            row[10] = 0xc5;
+            let src = MatrixSource::Gguf(&raw);
+            assert!(try_pack(&src, 32, k, false, &mut dst, k).unwrap());
+            raw[31 * k / 32 * 17 + 9] = 0xc4;
+            assert!(!try_pack(&MatrixSource::Gguf(&raw), 32, k, false, &mut dst, k).unwrap());
+        }
+    }
+
+    #[test]
+    fn certified_fused_expert_emulation() {
+        let s = crate::NANO;
+        let (k, h) = (s.latent, s.hidden);
+        let rt = HmxRuntime::open(true, HmxPolicy::default(), &[]).unwrap();
+        let slot = Slot::new(
+            rt,
+            Some(Config {
+                min: 64,
+                percent: 100,
+            }),
+            s,
+        )
+        .unwrap();
+        let experts = slot.experts.as_ref().unwrap();
+        let latent = vec![(0..k)
+            .map(|i| (i as f32 % 17. - 6.) / 16.)
+            .collect::<Vec<_>>()];
+        let mut staging = experts.staging.lock().unwrap();
+        let Staging { banks, scratch } = &mut *staging;
+        let bank = &mut banks[0];
+        for (expected, shift) in [(1024, 5), (512, 4), (256, 0)] {
+            // W1 repeats the identity. One exponent outlier forces
+            // fallback without changing the diagonal weight.
+            let mut image = vec![0; k * h / 32 * 34];
+            let (up, packed) = image.split_at_mut(k * h / 32 * 17);
+            for (i, row) in up.chunks_exact_mut(k / 32 * 17).enumerate() {
+                for b in row.as_chunks_mut::<17>().0 {
+                    b[0] = 127;
+                }
+                let j = i % k;
+                row[j / 32 * 17 + 1 + j % 16] = 2 << (4 * ((j / 16) % 2));
+            }
+            if expected == 256 {
+                up[17] = 131;
+            }
+            let mid: Vec<_> = (0..h)
+                .map(|i| (16. * (latent[0][i % k].max(0.) / 16.).tanh()).powi(2))
+                .collect();
+            let mut down = vec![0; packed.len()];
+            let mut reference = vec![0f32; k];
+            for (n, row) in down.chunks_exact_mut(h / 32 * 17).enumerate() {
+                for (b, block) in row.as_chunks_mut::<17>().0.iter_mut().enumerate() {
+                    // With alternating exponents, 3 * (512 + 2*512)
+                    // fails at 1024 but 3 * 512 fits after rebasing.
+                    let e = 115 + u8::from(expected != 1024 && b / 16 % 2 == 1);
+                    let mag = if expected == 256 && n == k - 1 {
+                        7
+                    } else {
+                        2 + (n % 2) as u8
+                    };
+                    let code = mag + if (n + b) % 5 == 0 { 8 } else { 0 };
+                    block[0] = e;
+                    block[1..].fill(code * 17);
+                    for &v in &mid[b * 32..][..32] {
+                        reference[n] += v * mxfp4::dequant(e, code);
+                    }
+                }
+            }
+            mxfp4::PackedW2::pack(&down, h, k).unwrap().store(packed);
+            let mut cache = Cache::new(s, 1).unwrap();
+            cache.admit_hint(0, &image);
+            let sweep = Sweep {
+                layer: Layer(&slot, 0),
+                cache: &cache,
+                weights: &[],
+                latent: &latent,
+                cancel: None,
+            };
+            sweep.prepare(0, bank, scratch, experts.layout).unwrap();
+            assert_eq!(bank.1, [if expected == 256 { 256 } else { 768 }, expected]);
+            let flags = down_flags(expected);
+            assert_eq!(flags & oxn::W8A8_F_2PASS != 0, shift != 0);
+            if shift != 0 {
+                assert_eq!(oxn::w8a8_eff_shift(expected as u32, flags, 0), shift);
+            }
+            let mut out = vec![vec![0.; k]];
+            sweep.tile(bank, experts.layout, &[0], &mut out).unwrap();
+            let dot = |a: &[f32], b: &[f32]| {
+                a.iter()
+                    .zip(b)
+                    .map(|(x, y)| f64::from(*x) * f64::from(*y))
+                    .sum::<f64>()
+            };
+            let y = &out[0];
+            let cos = dot(y, &reference) / (dot(y, y) * dot(&reference, &reference)).sqrt();
+            assert!(cos >= 0.9999, "block {expected}: {cos}");
         }
     }
 }
