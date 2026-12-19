@@ -2253,3 +2253,76 @@ async fn chat_parses_control_tokens_used_as_reasoning_and_tool_delimiters() {
         "weather"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nano_forced_tool_after_reasoning() {
+    let mut specials = SPECIALS.to_vec();
+    specials.extend([
+        ("[THINK]", 3),
+        ("[/THINK]", 3),
+        ("[TOOL_CALLS]", 3),
+        ("[ARGS]", 3),
+    ]);
+    for choice in [
+        json!("required"),
+        json!({"type":"function","function":{"name":"read_file"}}),
+    ] {
+        for stream in [false, true] {
+            for valid in [true, false] {
+                let tok = tokenizer_with_specials(0, chat::template::NEMOCHONK, &specials);
+                let mut output = "[THINK]plan`[/THINK]".to_string();
+                if valid {
+                    output.push_str(r#"[TOOL_CALLS]read_file[ARGS]{"path":"a"}"#);
+                }
+                let script = tok.encode(&output, false, true);
+                let st = state_with_tokenizer(tok, vec![script], true);
+                let body = json!({"messages":[{"role":"user","content":"read a"}],
+                    "tools":serde_json::from_str::<Json>(TOOLS).unwrap(),"tool_choice":choice,
+                    "temperature":0,"stream":stream});
+                let reply = handle(
+                    st,
+                    "POST",
+                    "/v1/chat/completions",
+                    "",
+                    &serde_json::to_vec(&body).unwrap(),
+                )
+                .await;
+                match reply {
+                    Reply::Json(status, v) => {
+                        assert!(!stream);
+                        if !valid {
+                            assert_eq!(status, 500, "{v}");
+                            assert!(v["error"]["message"]
+                                .as_str()
+                                .unwrap()
+                                .contains("required tool call"));
+                            continue;
+                        }
+                        assert_eq!(status, 200, "{v}");
+                        let c = &v["choices"][0];
+                        assert_eq!(c["finish_reason"], "tool_calls", "{v}");
+                        assert_eq!(c["message"]["reasoning_content"], "plan`");
+                        assert_eq!(
+                            c["message"]["tool_calls"][0]["function"],
+                            json!({"name":"read_file","arguments":r#"{"path":"a"}"#})
+                        );
+                    }
+                    Reply::Stream(mut rx) => {
+                        assert!(stream);
+                        let mut s = String::new();
+                        while let Some(frame) = rx.recv().await {
+                            s.push_str(&frame);
+                        }
+                        assert!(!s.contains(r#""finish_reason":"stop""#), "{s}");
+                        if valid {
+                            assert_eq!(s.matches(r#""name":"read_file""#).count(), 1, "{s}");
+                            assert!(s.contains(r#""finish_reason":"tool_calls""#), "{s}");
+                        } else {
+                            assert!(s.contains("required tool call"), "{s}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

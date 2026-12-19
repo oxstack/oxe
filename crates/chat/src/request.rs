@@ -449,6 +449,18 @@ pub fn chat_inputs(
     for (k, v) in kwargs {
         extra.insert(k, v);
     }
+    if tmpl.format.mistral_tools() {
+        match tool_choice {
+            ToolChoice::Required if tools.is_empty() => {
+                return Err(bad("tool_choice requires tools"))
+            }
+            ToolChoice::Required => {
+                extra.insert("tool_choice".into(), json!("required"));
+            }
+            ToolChoice::None => tools.clear(),
+            ToolChoice::Auto => {}
+        }
+    }
     let reasoning_format = match body.get("reasoning_format").and_then(Json::as_str) {
         Some(s) => reasoning_format_from_name(s)?,
         None => opt.reasoning_format,

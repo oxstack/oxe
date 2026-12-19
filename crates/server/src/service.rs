@@ -2889,13 +2889,15 @@ async fn chat_completion<E: Engine>(
     };
     gp.render_ms = crate::generate::ms_since(t_render);
     gp.special = false;
-    gp.preserved_tokens.extend(
-        pc.applied
-            .format
-            .preserved_tokens()
-            .iter()
-            .filter_map(|s| st.tok.token_id(s)),
-    );
+    if !pc.applied.format.mistral_tools() || !pc.inputs.tools.is_empty() {
+        gp.preserved_tokens.extend(
+            pc.applied
+                .format
+                .preserved_tokens()
+                .iter()
+                .filter_map(|s| st.tok.token_id(s)),
+        );
+    }
     let markers = pc.applied.format.thinking_markers();
     if pc.applied.thinking_start.is_some() {
         gp.preserved_tokens
@@ -3030,6 +3032,10 @@ async fn chat_completion<E: Engine>(
         // grammar drops it: required parameters first)
         lenient: true,
     };
+    let require_call = !prefill_only
+        && pcfg.format.mistral_tools()
+        && pcfg.tool_choice == chat::ToolChoice::Required;
+    const MISSING_CALL: &str = "Model stopped without producing the required tool call";
     let meta = Arc::new(ChatMeta {
         id: format!("chatcmpl-{}", chat::random_string()),
         model,
@@ -3046,7 +3052,7 @@ async fn chat_completion<E: Engine>(
     // rendered their own opener into the input. Only adapt the parser prefix.
     let opener = "<|im_start|>assistant\n";
     let gen_prompt = if st.safetensors
-        && pc.applied.format != chat::Format::Nano
+        && !pc.applied.format.mistral_tools()
         && !pc.applied.generation_prompt.starts_with(opener)
     {
         opener.to_owned()
@@ -3068,6 +3074,10 @@ async fn chat_completion<E: Engine>(
                 return Reply::Json(500, api::error_json(500, &e));
             }
         }
+        let fin_reason = api::finish_reason(r.stop, !sess.msg().tool_calls.is_empty());
+        if require_call && fin_reason == "stop" {
+            return Reply::Json(500, api::error_json(500, MISSING_CALL));
+        }
         if !ephemeral {
             st.echo_adopt(&prompt_kept, adopt.as_ref(), session.as_deref());
             // the whole text was parsed into the reply: nothing held back. H6: no turn, no record
@@ -3078,7 +3088,6 @@ async fn chat_completion<E: Engine>(
                 spawn_persist(&st, session.clone(), req_no);
             }
         }
-        let fin_reason = api::finish_reason(r.stop, !sess.msg().tool_calls.is_empty());
         if !ephemeral && !prefill_only && matches!(fin_reason, "stop" | "tool_calls") {
             spawn_idle_reprefill(
                 &st,
@@ -3229,6 +3238,10 @@ async fn chat_completion<E: Engine>(
             }
         };
         let fin_reason = api::finish_reason(r.stop, has_calls);
+        if require_call && fin_reason == "stop" {
+            let _ = send_final(&tx, error_frame(api::error_json(500, MISSING_CALL)), stall).await;
+            return;
+        }
         if let Some(blocks) = blocks {
             let tail = {
                 let mut blocks = blocks.lock().unwrap();

@@ -1773,3 +1773,93 @@ fn nano_reasoning_matches_character_stream() {
         assert_eq!(final_msg, msg);
     }
 }
+
+#[test]
+fn mistral_calls_at_reasoning_and_text_boundaries() {
+    let cfg = ParserConfig {
+        format: Format::Nano,
+        ..cfg_with(synth_tools(), true)
+    };
+    let call = r#"[TOOL_CALLS]bash[ARGS]{"command":"ls"}"#;
+    for (prefix, reasoning, content, suffix) in [
+        ("<think>plan`</think>", "plan`", "", call),
+        (
+            "[THINK]plan`[/THINK]",
+            "plan`",
+            "",
+            r#"[TOOL_CALLS][{"name":"bash","arguments":{"command":"ls"}}]"#,
+        ),
+        ("[THINK]plan[/THINK]Checking", "plan", "Checking", call),
+        ("[THINK]Checking", "Checking", "", call),
+        ("Checking", "", "Checking", call),
+        (
+            "<think>plan`</think>",
+            "plan`",
+            "",
+            r#"<tool_call>{"name":"bash","arguments":{"command":"ls"}}</tool_call>"#,
+        ),
+    ] {
+        let output = format!("{prefix}{suffix}");
+        let msg = parser::parse(&cfg, "", &output, false).unwrap();
+        assert_eq!(msg.reasoning_content, reasoning);
+        assert_eq!(msg.content, content);
+        assert_eq!(msg.tool_calls.len(), 1);
+        assert_eq!(msg.tool_calls[0].name, "bash");
+        assert_eq!(msg.tool_calls[0].arguments, r#"{"command":"ls"}"#);
+        let (deltas, streamed) = stream_all(&cfg, "", &output);
+        assert_eq!(deltas, msg_view(&msg));
+        assert_eq!(msg_view(&streamed), msg_view(&msg));
+    }
+}
+
+#[test]
+fn mistral_unknown_or_incomplete_calls_stay_text() {
+    let cfg = ParserConfig {
+        format: Format::Nano,
+        ..cfg_with(synth_tools(), true)
+    };
+    for output in ["[TOOL_CALLS]unknown[ARGS]{}", "[TOOL_CALLS]bash[ARGS]{"] {
+        let (_, msg) = stream_all(&cfg, "", output);
+        assert_eq!(msg.content, output);
+        assert!(msg.tool_calls.is_empty());
+    }
+}
+
+#[test]
+fn qwen_backtick_before_think_close_preserves_xml_call() {
+    let cfg = cfg_with(synth_tools(), true);
+    let (_, msg) = stream_all(&cfg, "<|im_start|>assistant\n<think>", "plan`</think><tool_call>\n<function=bash>\n<parameter=command>\nls\n</parameter>\n</function>\n</tool_call>");
+    assert_eq!(msg.reasoning_content, "plan`");
+    assert_eq!(msg.tool_calls[0].name, "bash");
+}
+
+#[test]
+fn mistral_forced_template_and_prefilled_call() {
+    let body = json!({
+        "messages":[{"role":"user","content":"inspect"}],
+        "tools":[{"type":"function","function":{"name":"inspect"}},{"type":"function","function":{"name":"other"}}],
+        "tool_choice":{"type":"function","function":{"name":"inspect"}}
+    });
+    let nano = ChatTemplate::new(template::NEMOCHONK, "<s>", "</s>").unwrap();
+    let inputs = chat_inputs(&body, &ServerChatOptions::default(), &nano).unwrap();
+    let prompt = apply(&nano, &inputs).unwrap().prompt;
+    assert!(prompt.contains("[AVAILABLE_TOOLS]"));
+    assert!(prompt.contains("\"inspect\""));
+    assert!(!prompt.contains("other"));
+    assert!(prompt.contains("Call one of the available tools"));
+    let tmpl = ChatTemplate::new(
+        "{# <think> #}{% if add_generation_prompt %}[TOOL_CALLS]{% endif %}",
+        "",
+        "",
+    )
+    .unwrap();
+    let applied = apply(&tmpl, &inputs).unwrap();
+    assert_eq!(applied.format, Format::Mistral);
+    let cfg = ParserConfig {
+        format: applied.format,
+        tool_choice: inputs.tool_choice,
+        ..cfg_with(inputs.tools, true)
+    };
+    let (_, msg) = stream_all(&cfg, &applied.generation_prompt, "inspect[ARGS]{}");
+    assert_eq!(msg.tool_calls[0].name, "inspect");
+}

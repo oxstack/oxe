@@ -8,7 +8,7 @@
 //! - `Pool::run(job)` publishes `job` through a "go" epoch, runs it on every worker
 //!   (including the caller) and ends with one full barrier (the join), which is counted.
 //! - Idle workers spin on the epoch for `idle_spin` and then sleep on a futex, so an idle
-//!   server costs nothing; inside a job there is no sleeping at all.
+//!   server costs nothing; long barrier waits also yield and park.
 //! - `Barrier` is a centralised sense-reversing barrier on cache-line-padded atomics. The
 //!   last arriver bumps an episode counter, so barriers/token is measured, not assumed.
 
@@ -56,6 +56,9 @@ pub struct Barrier {
     sense: Padded<AtomicU32>,
 }
 
+// Bit zero is the sense. A waiter sets bit one before sleeping on that same word.
+const PARKED: u32 = 2;
+
 impl Barrier {
     pub fn new(n: usize) -> Barrier {
         assert!(n >= 1);
@@ -81,15 +84,35 @@ impl Barrier {
             return;
         }
         // AcqRel: release this thread's writes before the barrier; the last arriver
-        // acquires everyone's and republishes them with the sense store below.
+        // acquires everyone's and republishes them with the sense swap below.
         if self.arrival.arrived.fetch_add(1, AcqRel) + 1 == self.n {
             self.arrival.arrived.store(0, Relaxed);
             self.arrival.episodes.fetch_add(1, Relaxed);
-            self.sense.store(s, Release);
+            if self.sense.swap(s, Release) & PARKED != 0 {
+                futex_wake_all(&self.sense);
+            }
         } else {
-            while self.sense.load(Acquire) != s {
+            for _ in 0..1024 {
+                if self.sense.load(Acquire) & 1 == s {
+                    return;
+                }
                 spin_loop();
             }
+            self.park(s);
+        }
+    }
+
+    #[cold]
+    fn park(&self, target: u32) {
+        std::thread::yield_now();
+        let old = target ^ 1;
+        let parked = old | PARKED;
+        // Registration and release race on one word. If release wins, the CAS
+        // fails and the futex value check prevents a missed wake. The next
+        // generation cannot finish until this participant has returned.
+        let _ = self.sense.compare_exchange(old, parked, Relaxed, Relaxed);
+        while self.sense.load(Acquire) == parked {
+            futex_wait(&self.sense, parked);
         }
     }
 
@@ -512,6 +535,7 @@ fn worker_loop(sh: &Shared, tid: usize, mut seen: u32) {
             spin_loop();
             spins = spins.wrapping_add(1);
             if spins.is_multiple_of(1024) && start.elapsed() >= sh.idle_spin {
+                std::thread::yield_now();
                 sh.sleepers.fetch_add(1, SeqCst);
                 if sh.epoch.load(SeqCst) == seen && !sh.shutdown.load(SeqCst) {
                     futex_wait(&sh.epoch, seen);
@@ -639,6 +663,7 @@ impl DetachedPool {
                             spin_loop();
                             spins = spins.wrapping_add(1);
                             if spins.is_multiple_of(1024) && start.elapsed() >= dd.spin {
+                                std::thread::yield_now();
                                 let mut g = dd.lock.lock().unwrap();
                                 dd.sleepers.fetch_add(1, SeqCst);
                                 s = dd.state.load(SeqCst);
@@ -715,6 +740,7 @@ impl Team for DetachedPool {
                 spin_loop();
                 spins = spins.wrapping_add(1);
                 if spins.is_multiple_of(1024) && start.elapsed() >= d.spin {
+                    std::thread::yield_now();
                     let mut g = d.lock.lock().unwrap();
                     d.sleepers.fetch_add(1, SeqCst);
                     while d.state.load(SeqCst) != 2 {
