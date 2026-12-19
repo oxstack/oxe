@@ -416,7 +416,7 @@ impl NemoSession {
             None,
         )
     }
-    /// Explicit local OXSTQ1 session. The checkpoint still supplies every dense tensor.
+    /// Explicit local OXSTQ1 or OXSTQ2 session. The checkpoint still supplies every dense tensor.
     pub fn open_stq(path: &Path, pack: &Path, ctx: usize, available: u64) -> Result<Self> {
         let pool = pool(&[])?;
         let (mut plan, slots) = pool

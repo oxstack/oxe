@@ -1,4 +1,4 @@
-# Experimental OXSTQ1 routed experts
+# Experimental OXSTQ1 and OXSTQ2 routed experts
 
 Use this local format to fit more Nano routed experts in the same cache. It is lossy. Creating a pack does not activate it. Standard sessions keep their existing MXFP4 experts and dense policies.
 
@@ -14,7 +14,21 @@ Choose `2`, `2.5` or `3` for uniform payload rates. Use `2.25` or `mixed-2.5` to
 
 Open with `nemoexp::Engine::open_stq(checkpoint, pack, context, available_bytes)`. The base checkpoint supplies all other weights under the existing dense policy. The pack is tied to the same checkpoint identity as the Nano loader, including canonical paths and file metadata. Moving or touching checkpoint files may require repacking. A distinct plan fingerprint separates snapshots. The API is local only. It bypasses MXFP4 sidecars and rejects MXFP4 warmup hints and profiles.
 
-## Layout and accounting
+## Sparse down projection with OXSTQ2
+
+Pass `--format stq2` to the same packer at any of the rates above. The default remains `stq1`. An external profile can supply a rate per (block, expert) through `stq::convert_with_rates`. Include the MTP block in that mapping.
+
+OXSTQ2 changes the six ASCII magic bytes to `OXSTQ2` and keeps version 1. The header digest covers this choice. The up matrix, record lengths, checksums and capacity table are unchanged. Each of 4,096 down columns stores six consecutive groups of 128 output weights. Each group holds one little-endian FP16 scale followed by 32, 40 or 48 code bytes. Step t of stream i reconstructs output coordinate 16t + i within the group.
+
+Packing rotates each column by R = H D. Every expert uses the same signs, so the weighted sum of the rotated expert outputs equals the rotation of the weighted sum in exact arithmetic. Since H and D are symmetric and orthogonal, the inverse applies H then D. Quantization remains lossy and FP32 changes the rounding order.
+
+The column packer alternates the sign of the FP16 scale by hidden channel. The initial trellis state limits the first step to even LUT indices, which have an asymmetric range. Using the same orientation for every column can give the reconstruction error a common component that accumulates under nonnegative squared ReLU. A negative scale mirrors the reconstruction levels during both search and decoding. This uses the existing scale field and leaves the rotation and kernel unchanged. Existing positive-scale packs remain readable. Repack to use the new orientation.
+
+Workers scan the union of active channels for each routed expert across up to eight tokens. Only active columns are decoded, with FP32 fused accumulation for the participating rows. A cache miss still reads and verifies the entire expert. The final reduction follows route order and applies the inverse once per token. Ten preallocated workers each hold eight hidden and output rows plus Q8 input scratch. Set `OXE_ASM_KERNELS=off` at build time to disable assembly.
+
+Run the synthetic comparison with `cargo test --locked -p nemoexp --lib bench_sparse_layer -- --ignored --nocapture`. The Rayon pool uses up to 12 available CPUs. On Linux, prefix the command with `taskset -c 7` for a one-worker comparison on CPU 7. OXSTQ1 evaluates grouped experts serially at M4 and M8, while OXSTQ2 can distribute them across workers. The benchmark uses ten resident experts, a shared input with independent perturbations and a negative shift in up weights to target 80% zeros. It reports median batch latency over seven interleaved rounds after two warmups. SNR and RMSE cover both matrices against the source MXFP4 weights. Output cosine compares weighted layer outputs with FP32 MXFP4 evaluation. The ARM64 test `column_parity` checks 30,000 six-tile columns per rate across one to eight active rows.
+
+## OXSTQ1 layout and shared accounting
 
 The eight-byte prefix is ASCII OXSTQ1, a zero byte and version 1. The next 32 bytes identify the checkpoint. Each routed expert in block and ID order contributes one half-bit rate byte (4, 5 or 6) and a 32-byte BLAKE3 payload digest. A 32-byte BLAKE3 digest covers the preceding header. The loader derives counts, lengths and offsets from the checked model and rates. It checks total length at open and verifies both matrices before publishing a cache entry. Checksums detect corruption and provide no authentication.
 
@@ -40,7 +54,7 @@ The original STQ path in `011069fe` returned early from the graph, ran routing, 
 
 Single-token decode now shares the MXFP4 graph preparation and overlap schedule. It prepares the latent input once and uses the existing decode team or Rayon to split up and down output rows across experts. Workers only borrow immutable weight bytes. Before a miss can recycle any bytes, the current group finishes. The weighted sum still follows router rank. Multi-token groups retain the M1/M4/M8 projection path.
 
-**Existing OXSTQ1 packs work without repacking.** MXFP4 down reads selected columns using the squared ReLU activity mask. OXSTQ1 rotates each 128-channel group before Q8 quantization. One nonzero input can contribute to every rotated coordinate. With independent 80% zeros, the probability of a completely empty group is only 0.8¹²⁸ (about 4 × 10⁻¹³). An unrotated, column-addressable down projection would require a separately versioned pack and new quality measurements. A dense projection comparison alone cannot predict the routed result.
+**Existing OXSTQ1 packs work without repacking.** MXFP4 down reads selected columns using the squared ReLU activity mask. OXSTQ1 rotates each 128-channel group before Q8 quantization. One nonzero input can contribute to every rotated coordinate. With independent 80% zeros, the probability of a completely empty group is only 0.8¹²⁸ (about 4 × 10⁻¹³). OXSTQ2 addresses this by rotating the output axis. A dense projection comparison alone cannot predict the routed result.
 
 When the arena lock is available, session stats include `stq_arena_bytes`, `stq_capacity_estimate` (arena bytes divided by mean record size, capped by record count), `stq_resident` (indexed records), `stq_used_bytes` and `stq_written_bytes` (written prefix retained across resize). Wide verification reserves 96 MiB per session plus 64 MiB when the prefill batch is at most eight. KV, other sessions and live memory pressure can also reduce capacity. Resize still invalidates offsets and releases only the retired suffix on shrink. Admission now reserves future writes beyond the retained prefix, avoiding a second charge for pages already accounted for by Linux.
 
@@ -65,7 +79,7 @@ Both STQ weighted sums matched their original BLAKE3 hashes. The parallel path r
 
 ```sh
 cargo test --locked -p nemoexp --lib stq::tests::full_shape -- --ignored --nocapture
-rustc --edition=2021 --test -O --target aarch64-unknown-linux-musl -C linker=rust-lld crates/nemoexp/src/stq/kernel.rs -o /tmp/stq-test
+rustc --cfg nemo_asm --edition=2021 --test -O --target aarch64-unknown-linux-musl -C linker=rust-lld crates/nemoexp/src/stq/kernel.rs -o /tmp/stq-test
 qemu-aarch64 -cpu max /tmp/stq-test
 llvm-objdump -d /tmp/stq-test | sed -n '/<oxe_stq_[148]_[456]>:/,/ret$/p'
 ```
@@ -131,7 +145,7 @@ for features in '' portable-stq; do
   cargo test --locked -p nemoexp --lib --features "$features" --no-run
   taskset -c 7 cargo test --locked -p nemoexp --lib --features "$features" bench_projection -- --ignored --nocapture
 done
-rustc --edition=2021 --test -O -C target-cpu=native crates/nemoexp/src/stq/kernel.rs -o "$TMPDIR/stq-test"
+rustc --cfg nemo_asm --edition=2021 --test -O -C target-cpu=native crates/nemoexp/src/stq/kernel.rs -o "$TMPDIR/stq-test"
 taskset -c 7 "$TMPDIR/stq-test" bench_tiles --ignored --nocapture
 llvm-objdump -d "$TMPDIR/stq-test" | sed -n '/<oxe_stq_[148]_[456]>:/,/ret$/p'
 ```

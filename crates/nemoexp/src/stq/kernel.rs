@@ -31,6 +31,7 @@ impl Rate {
 }
 
 #[cfg(all(
+    nemo_asm,
     not(feature = "portable-stq"),
     target_arch = "aarch64",
     target_os = "linux",
@@ -99,6 +100,7 @@ pub fn dot(rate: Rate, w: &[u8], x: &[[i8; 32]], out: &mut [[i32; 4]]) {
     assert_eq!(x.len(), out.len());
     assert!(matches!(x.len(), 1 | 4 | 8));
     #[cfg(all(
+        nemo_asm,
         not(feature = "portable-stq"),
         target_arch = "aarch64",
         target_os = "linux",

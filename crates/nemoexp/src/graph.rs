@@ -1653,6 +1653,7 @@ fn stream_routes(
             &routes.latent,
             false,
             stats,
+            cancel,
         );
     }
     let outputs = stream_outputs(
@@ -2010,7 +2011,7 @@ fn moe(
         let sum = if stq {
             let sum = match prepared_stq {
                 Some(result) => result?,
-                None => cache.stq_sum(b, &ids, &weights, &latent, r.len() <= 8, stats)?,
+                None => cache.stq_sum(b, &ids, &weights, &latent, r.len() <= 8, stats, None)?,
             };
             if r.len() <= 8 {
                 cache.decode.routes = (ids, weights);
@@ -2130,7 +2131,7 @@ fn moe(
             let prepared = routes.as_ref().ok().and_then(|(ids, weights, pending)| {
                 if stq {
                     prepared_stq =
-                        Some(cache.stq_sum(b, ids, weights, &latent, r.len() <= 8, stats));
+                        Some(cache.stq_sum(b, ids, weights, &latent, r.len() <= 8, stats, None));
                     return None;
                 }
                 if wide {
