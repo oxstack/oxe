@@ -19,6 +19,7 @@ pub(crate) struct Stats {
     pub prefilling: bool,
     pub decode_tokens: u64,
     pub prefill_misses: u64,
+    pub distinct_cold_experts: u64,
     pub decode_misses: u64,
     pub mtp_misses: u64,
     pub zeros: u64,
@@ -48,7 +49,7 @@ impl std::fmt::Display for Stats {
         write!(
             f,
             "expert_hit_rate={:.2}% cold_misses_per_tok={:.3} \
-             prefill_misses={} decode_misses={} mtp_misses={} decode_misses_per_tok={:.3} squared_relu_zero_pct={:.2} \
+             prefill_misses={} distinct_cold_experts={} decode_misses={} mtp_misses={} decode_misses_per_tok={:.3} squared_relu_zero_pct={:.2} \
              mtp_accept_rate={:.2}% backbone_ms={:.2} gdp_ms={:.2} dsa_ms={:.2} \
              shared_ffn_ns={} latent_proj_ns={} router_ns={} dense_ffn_ns={} \
              expert_compute_ms={:.2} nvme_wait_ms={:.2} \
@@ -56,6 +57,7 @@ impl std::fmt::Display for Stats {
             100. * ratio(self.hits, self.routes),
             ratio(self.misses, self.tokens),
             self.prefill_misses,
+            self.distinct_cold_experts,
             self.decode_misses,
             self.mtp_misses,
             ratio(self.decode_misses, self.decode_tokens),

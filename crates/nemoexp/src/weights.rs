@@ -403,7 +403,9 @@ impl Buffers {
                 row
             })
             .collect();
-        self.scratch = flat;
+        if width <= 8 {
+            self.scratch = flat;
+        }
         rows
     }
 }
@@ -958,7 +960,18 @@ pub(crate) fn load(path: &Path, ctx: usize, avail: u64, grow: bool) -> Result<(P
     let (files, desc) = Files::open(path)?;
     let compact = compact()?;
     let bytes = files.plan(&desc, NANO, false, compact)?.bytes;
-    let slots = slots(bytes, initial(ctx, grow), avail);
+    // One shared cache lock serializes forwards. Reserve wide scratch before
+    // sizing LFU, so no live hotset has to be shrunk for a prompt. Include
+    // concurrent projections, staged routes, reader conversion and GEMM panels.
+    let batch = crate::prefill_batch().min(ctx);
+    let scratch = if batch > 8 {
+        ((batch as u64 * 384) << 10)
+            + (crate::cache::STREAM_SLOTS as u64 * Descriptor::expert_bytes(1).unwrap() as u64)
+            + (96 << 20)
+    } else {
+        0
+    };
+    let slots = slots(bytes + scratch, initial(ctx, grow), avail);
     if slots < 80 {
         return Err("insufficient memory for Nano and context".into());
     }

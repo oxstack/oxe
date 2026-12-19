@@ -282,9 +282,69 @@ impl MtpSlots {
     }
 }
 
+// Read directly into the reusable mapping. Unaligned checkpoint spans need
+// at most two extra pages each. A packed sidecar needs no conversion.
+impl Job {
+    fn stage(&self, s: Shape, cache: Option<&PackCache>, slot: &mut [u8]) -> Result<Instant> {
+        let stride = s.latent * s.hidden / 32 * 34;
+        if let (Some(span), Some(cache)) = (&self.packed, cache) {
+            if span.read_into(slot).is_ok() {
+                let end = Instant::now();
+                if cache.valid(self.key, &slot[..stride]) {
+                    return Ok(end);
+                }
+            }
+        }
+        let mut ranges = Vec::with_capacity(4);
+        let mut offset = 0;
+        for (codes, scale) in &self.expert.0 {
+            for span in std::iter::once(codes).chain(scale) {
+                let range = span.read_into(&mut slot[offset..])?;
+                ranges.push(offset + range.start..offset + range.end);
+                offset += range.end.next_multiple_of(4096);
+            }
+        }
+        let end = Instant::now();
+        let mut ranges = ranges.into_iter();
+        let bytes = self
+            .expert
+            .pack(s, |_| Ok(Cow::Borrowed(&slot[ranges.next().unwrap()])))?;
+        if let Some(cache) = cache {
+            if let Err(e) = cache.store(self.key, &bytes) {
+                eprintln!("Nano cache write failed: {e}");
+            }
+        }
+        slot[..stride].copy_from_slice(&bytes);
+        Ok(end)
+    }
+}
+impl Span {
+    fn read_into(&self, dst: &mut [u8]) -> Result<std::ops::Range<usize>> {
+        let skip = (self.off % 4096) as usize;
+        let end = skip + self.len;
+        let dst = dst
+            .get_mut(..end.next_multiple_of(4096))
+            .ok_or("Nano staging overflow")?;
+        if !self.src.direct.as_ref().is_some_and(|f| {
+            f.read_at(dst, self.off - skip as u64)
+                .is_ok_and(|n| n >= end)
+        }) {
+            self.src
+                .file
+                .read_exact_at(&mut dst[skip..end], self.off)
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(skip..end)
+    }
+}
+
+pub(crate) const STREAM_SLOTS: usize = 16;
 pub struct Cache {
+    staging: Vec<MmapMut>,
     #[cfg(target_os = "linux")]
     ring: Option<io_uring::IoUring>,
+    #[cfg(target_os = "linux")]
+    pinned_io: bool,
     pub readers: Arc<rayon::ThreadPool>,
     arena: Option<MmapMut>,
     images: Vec<Option<MmapMut>>,
@@ -320,7 +380,9 @@ impl Cache {
             .build()
             .map_err(|e| e.to_string())?;
         #[cfg(target_os = "linux")]
-        if let Some(mask) = crate::affinity::Mask::io()? {
+        let io_mask = crate::affinity::Mask::io()?;
+        #[cfg(target_os = "linux")]
+        if let Some(mask) = io_mask {
             mask.bind(&readers)?;
         }
         let sidecar = match plan {
@@ -347,7 +409,10 @@ impl Cache {
         let n = s.experts * 41;
         Ok(Self {
             #[cfg(target_os = "linux")]
-            ring: io_uring::IoUring::new(512).ok(),
+            ring: readers.install(|| io_uring::IoUring::new(512).ok()),
+            #[cfg(target_os = "linux")]
+            pinned_io: io_mask.is_some(),
+            staging: Vec::new(),
             readers: Arc::new(readers),
             arena,
             images: (0..capacity).map(|_| None).collect(),
@@ -500,6 +565,82 @@ impl Cache {
         let k = b * self.s.experts + id;
         self.slots[self.partition(k)].contains_key(&k)
     }
+    // Each nonempty bin owns exactly one job or references one resident.
+    // Slots travel with jobs, never enter LFU, and return in completion order.
+    pub fn stream(
+        &mut self,
+        b: usize,
+        experts: &[Expert],
+        bins: &[Vec<usize>],
+        stats: &mut crate::stats::Stats,
+        mut evaluate: impl FnMut(usize, &[u8], &[u8]) -> usize,
+    ) -> Result<()> {
+        let (resident, cold): (Vec<_>, Vec<_>) = (0..bins.len())
+            .filter(|&id| !bins[id].is_empty())
+            .partition(|&id| self.resident(b, id));
+        stats.routes += bins.iter().map(Vec::len).sum::<usize>() as u64;
+        stats.hits += resident.iter().map(|&i| bins[i].len()).sum::<usize>() as u64;
+        let s = self.s;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let readers = &self.readers;
+        let sidecar = &self.sidecar;
+        let mut submit = |id: usize, mut slot: MmapMut| {
+            let tx = tx.clone();
+            let cache = sidecar.clone();
+            let job = Job::new(b * s.experts + id, &experts[id], cache.as_deref());
+            stats.distinct_cold_experts += 1;
+            stats.prefill_misses += 1;
+            stats.misses += 1;
+            readers.spawn_fifo(move || {
+                let result = job.stage(s, cache.as_deref(), &mut slot);
+                drop(cache);
+                let _ = tx.send((id, slot, result));
+            });
+        };
+        let mut active = cold.len().min(STREAM_SLOTS);
+        while self.staging.len() < active {
+            self.staging
+                .push(MmapMut::map_anon(self.stride + 8 * 4096).map_err(|e| e.to_string())?);
+        }
+        let mut cold = cold.into_iter();
+        for id in cold.by_ref().take(active) {
+            submit(id, self.staging.pop().unwrap());
+        }
+        let start = Instant::now();
+        for id in resident {
+            let (up, down) = self.weights(b, id);
+            stats.zeros += evaluate(id, up, down) as u64;
+        }
+        stats.expert += start.elapsed();
+        let mut status = Ok(());
+        while active != 0 {
+            let wait = Instant::now();
+            let (id, slot, result) = rx.recv().map_err(|e| e.to_string())?;
+            active -= 1;
+            let now = Instant::now();
+            stats.wait += now - wait;
+            match result {
+                Err(e) => status = Err(e),
+                Ok(end) if status.is_ok() => {
+                    let io = end.clamp(wait, now) - wait;
+                    stats.nvme_io += io;
+                    stats.expert_pack += now - wait - io;
+                    let (up, down) = slot[..self.stride].split_at(self.stride / 2);
+                    stats.zeros += evaluate(id, up, down) as u64;
+                    stats.expert += now.elapsed();
+                    if let Some(next) = cold.next() {
+                        submit(next, slot);
+                        active += 1;
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+            // Drain outstanding jobs even when one read failed.
+            self.staging.push(slot);
+        }
+        status
+    }
     pub fn submit(
         &mut self,
         b: usize,
@@ -590,9 +731,16 @@ impl Cache {
                     None => ring::Reads::new(&j.expert),
                 })
                 .collect::<Option<Vec<_>>>();
-            if let Some(flight) =
-                reads.and_then(|reads| ring::Flight::submit(&mut self.ring, reads))
-            {
+            if let Some(flight) = reads.and_then(|reads| {
+                // io-wq may inherit the submitting task's affinity even
+                // when the ring was created on a pinned reader.
+                let submit = || ring::Flight::submit(&mut self.ring, reads);
+                if self.pinned_io {
+                    self.readers.install(submit)
+                } else {
+                    submit()
+                }
+            }) {
                 let (back, ring) = std::sync::mpsc::channel();
                 self.readers.spawn_fifo(move || {
                     let (ring, reads) = match flight.wait() {
@@ -829,4 +977,61 @@ fn mtp_budget_tracks_arena_growth() {
     cache.restore_capacity(512);
     assert_eq!(cache.slots.each_ref().map(HashMap::len), [480, 16]);
     assert_eq!(cache.free.len(), 16);
+}
+
+#[test]
+fn stream_recycles_slots_without_lfu_admission() {
+    let shape = Shape {
+        latent: 32,
+        hidden: 32,
+        experts: 41,
+        ..crate::NANO
+    };
+    let mut cache = Cache::new(shape, 80).unwrap();
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let stride = cache.stride;
+    let half = stride / 2;
+    for i in 0..shape.experts {
+        file.as_file()
+            .write_all_at(&vec![i as u8; stride], (i * stride) as u64)
+            .unwrap();
+    }
+    let src = Source::open(file.path()).unwrap();
+    let experts: Vec<_> = (0..shape.experts)
+        .map(|i| {
+            Expert(std::array::from_fn(|j| {
+                (
+                    Span::new(&src, (i * stride + j * half) as u64, half).unwrap(),
+                    None,
+                )
+            }))
+        })
+        .collect();
+    for id in 0..80 {
+        let key = if id == 0 { 0 } else { shape.experts + id };
+        cache.admit_hint(key, &vec![0; stride]);
+        cache.count[key] = 17;
+    }
+    let before = cache.profile();
+    let bins = vec![vec![0, 1, 2]; shape.experts];
+    let mut stats = crate::stats::Stats::default();
+    let mut seen = vec![0; shape.experts];
+    cache
+        .stream(0, &experts, &bins, &mut stats, |id, up, _| {
+            assert_eq!(up[0], id as u8);
+            seen[id] += 1;
+            0
+        })
+        .unwrap();
+    assert_eq!(seen, vec![1; shape.experts]);
+    assert_eq!(stats.distinct_cold_experts, 40);
+    assert_eq!((stats.hits, stats.routes), (3, 123));
+    assert_eq!(cache.staging.len(), STREAM_SLOTS);
+    assert_eq!(cache.profile(), before);
+    file.as_file().set_len(0).unwrap();
+    assert!(cache
+        .stream(0, &experts, &bins, &mut stats, |_, _, _| 0)
+        .is_err());
+    assert_eq!(cache.staging.len(), STREAM_SLOTS);
+    assert_eq!(cache.profile(), before);
 }
