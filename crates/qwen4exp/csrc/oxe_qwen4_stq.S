@@ -70,7 +70,6 @@
 .endm
 .macro tile m, rate
     movi v27.16b,#0
-    movi v29.16b,#3
 .if \rate > 4
 .if \rate == 5
     ldr d26,[x0,#32]
@@ -79,7 +78,6 @@
 .else
     ldr q26,[x0,#32]
 .endif
-    movi v30.16b,#4
 .endif
     movi v16.4s,#0
 .if \m >= 4
@@ -107,6 +105,10 @@
 .global QSTQ\m\()_\rate
 QSTQ\m\()_\rate:
     ldr q24,[x3]
+    movi v29.16b,#3
+.if \rate > 4
+    movi v30.16b,#4
+.endif
     tile \m,\rate
 .if \m == 1
     str q16,[x2]
@@ -136,6 +138,10 @@ QSTQ\m\()_\rate:
 .global QROWS\m\()_\rate
 QROWS\m\()_\rate:
     ldr q24,[x3]
+    movi v29.16b,#3
+.if \rate > 4
+    movi v30.16b,#4
+.endif
     fmov x9,d8
     movi v8.4s,#0
 .if \m >= 4
@@ -157,13 +163,21 @@ QROWS\m\()_\rate:
     movi v15.4s,#0
 .endif
 
+// The narrower kernels have a spare vector for the four tile scales.
 1:
+.if \m < 8
+    ldr d7,[x0],#8
+    fcvtl v7.4s,v7.4h
+.else
     ldr x6,[x0],#8
+.endif
     mov w7,#4
 2:
     tile \m,\rate
+.if \m == 8
     fmov d25,x6
     fcvtl v25.4s,v25.4h
+.endif
 .if \m == 1
     ldr s0,[x4],#4
 .elseif \m == 4
@@ -185,13 +199,18 @@ QROWS\m\()_\rate:
     scvtf v22.4s,v22.4s
     scvtf v23.4s,v23.4s
 .endif
+.if \m < 8
+    fmul v16.4s,v16.4s,v7.4s
+.if \m == 4
+    fmul v17.4s,v17.4s,v7.4s
+    fmul v18.4s,v18.4s,v7.4s
+    fmul v19.4s,v19.4s,v7.4s
+.endif
+.else
     fmul v16.4s,v16.4s,v25.4s
-.if \m >= 4
     fmul v17.4s,v17.4s,v25.4s
     fmul v18.4s,v18.4s,v25.4s
     fmul v19.4s,v19.4s,v25.4s
-.endif
-.if \m == 8
     fmul v20.4s,v20.4s,v25.4s
     fmul v21.4s,v21.4s,v25.4s
     fmul v22.4s,v22.4s,v25.4s

@@ -33,8 +33,12 @@ fn full_projections() {
     for cols in [N_EMBD, FF_EXP] {
         for rate in RATES {
             let mut w = vec![0; MATRIX / 512 * rate.tile()];
-            for block in w.chunks_exact_mut(rate.tile()) {
-                block[..8].copy_from_slice(&[0, 32, 1, 29, 22, 27, 55, 31]);
+            for (i, block) in w.chunks_exact_mut(rate.tile()).enumerate() {
+                block[..8].copy_from_slice(if i % 7 == 0 {
+                    &[0, 0, 1, 0, 255, 3, 255, 123]
+                } else {
+                    &[0, 32, 1, 29, 22, 27, 55, 31]
+                });
                 for x in &mut block[8..] {
                     *x = random(&mut seed);
                 }

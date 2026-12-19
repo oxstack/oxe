@@ -83,6 +83,23 @@ size_t pf_expert_iq4xs_scratch(int64_t ne00, int64_t nrows) {
 void pf_expert_iq4xs_rows(int64_t ne00, const void * vx, int64_t nrows, const int8_t * xc, const float * xd, int64_t ngroups,
                           float * const * s, void * scratch) {
     const int64_t nb = ne00 / QK_K, ng = nrows / 4;
+#if defined(QWEN4_LUT4_ASM) && defined(__ARM_FEATURE_MATMUL_INT8)
+    // With a single group there is no reuse of the unpacked scratch.
+    if (ngroups == 1 && nb > 0) {
+        extern void oxe_iq4xs_eight(const block_iq4_xs *, const block_iq4_xs *, const int8_t *,
+                                    const float *, int64_t, const int8_t *, float *);
+        const block_iq4_xs * rows = vx;
+        for (int64_t r = 0; r < ng * 4; r += 2) {
+            float tile[16];
+            oxe_iq4xs_eight(rows, rows + nb, xc, xd, nb, kvalues_iq4nl, tile);
+            for (int t = 0; t < 8; ++t) {
+                if (s[t]) vst1_f32(s[t] + r, vld1_f32(tile + 2 * t));
+            }
+            rows += 2 * nb;
+        }
+        return;
+    }
+#endif
     float * wd = (float *) scratch;
     int16_t * wsc = (int16_t *) (wd + (size_t) ng * nb * 4);
     int8_t * wc = (int8_t *) (wsc + (size_t) ng * nb * 8 * 4);
