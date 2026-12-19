@@ -17,6 +17,15 @@ use std::{
 };
 use tokenizer::Tokenizer;
 
+// Preserve integer JSON numbers for legacy millisecond traces.
+fn rtt_ms(link: Link) -> Value {
+    if link.rtt.subsec_nanos().is_multiple_of(1_000_000) {
+        json!(link.rtt.as_millis())
+    } else {
+        json!(link.rtt.as_secs_f64() * 1000.)
+    }
+}
+
 type Job = tokio::task::JoinHandle<Result<Memory>>;
 struct Local {
     mesh: ModelMesh,
@@ -250,7 +259,7 @@ async fn decode(
     }
     let first_token = seed;
     let mut planner = Planner {
-        rtt: 2. * link.rtt_ms as f64,
+        rtt: 2. * link.rtt.as_secs_f64() * 1000.,
         stages: m.compute_ms,
         alpha: 0.95,
         draft: 0.001,
@@ -322,7 +331,7 @@ async fn decode(
     }
     let seconds = start.elapsed().as_secs_f64();
     Ok(json!({
-        "adaptive":adaptive, "rtt_ms":link.rtt_ms, "mbps":link.mbps,
+        "adaptive":adaptive, "rtt_ms":rtt_ms(link), "mbps":link.mbps,
         "seconds":seconds, "tok_s":ids.len() as f64/seconds,
         "bursts":bursts, "first_token":first_token, "ids":ids,
         "raw_bytes":rows*m.width()*4*m.passes(), "activation_bytes":m.activation_bytes()-before
@@ -402,7 +411,10 @@ async fn suite(path: &Path, t: &Tokenizer) -> Result<Value> {
 async fn benchmark(path: &Path, prompt: &[u32]) -> Result<Vec<Value>> {
     let mut bench: Vec<Value> = vec![];
     for (rtt_ms, mbps) in [(0, 0), (5, 300), (15, 150)] {
-        let link = Link { rtt_ms, mbps };
+        let link = Link {
+            rtt: Duration::from_millis(rtt_ms),
+            mbps,
+        };
         for adaptive in [false, true] {
             let mut lab = Local::new(path, 2, Codec::Fp32ByteShuffleZstd, link, true).await?;
             let result = decode(&mut lab.mesh, prompt, 32, adaptive, link, None).await?;
@@ -490,8 +502,12 @@ async fn main() -> Result<()> {
         println!("{}", stage.fingerprint());
         return Ok(());
     }
+    let ms = opt("--rtt-ms").unwrap_or("0").parse::<f64>()?;
+    if !(0.0..=u32::MAX as f64).contains(&ms) {
+        return Err("invalid --rtt-ms".into());
+    }
     let link = Link {
-        rtt_ms: opt("--rtt-ms").unwrap_or("0").parse()?,
+        rtt: Duration::from_secs_f64(ms / 1000.),
         mbps: opt("--mbps").unwrap_or("0").parse()?,
     };
     if mode == "prefill-handoff" {
@@ -793,7 +809,7 @@ async fn handoff_cli(path: &Path, args: &[String], link: Link) -> Result<()> {
         }
         println!(
             "{}",
-            json!({"streaming_kv":streaming_kv,"disconnect_after":disconnect_after,"serial":serial,"model_sha256":sha,"role":role,"n":n,"chunk":chunk,"mid":mid,"codec":codec,"mbps":link.mbps,"rtt_ms":link.rtt_ms,"baseline_ms":baseline_ms,"baseline_tps":baseline_tps,"decode_tps":tps,"trace_ids":trace.iter().map(|r|winner(r)).collect::<Vec<_>>(),"exact_logits":trace.len()*stage.desc().n_vocab,"max_ulp":0,"handoff":stats,"memory_kib":model::load::memory_report()})
+            json!({"streaming_kv":streaming_kv,"disconnect_after":disconnect_after,"serial":serial,"model_sha256":sha,"role":role,"n":n,"chunk":chunk,"mid":mid,"codec":codec,"mbps":link.mbps,"rtt_ms":rtt_ms(link),"baseline_ms":baseline_ms,"baseline_tps":baseline_tps,"decode_tps":tps,"trace_ids":trace.iter().map(|r|winner(r)).collect::<Vec<_>>(),"exact_logits":trace.len()*stage.desc().n_vocab,"max_ulp":0,"handoff":stats,"memory_kib":model::load::memory_report()})
         );
     }
     Ok(())

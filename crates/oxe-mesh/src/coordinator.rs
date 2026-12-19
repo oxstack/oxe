@@ -14,7 +14,7 @@ use tokio::time::{sleep_until, timeout};
 
 #[derive(Clone, Copy, Default)]
 pub struct Link {
-    pub rtt_ms: u32,
+    pub rtt: Duration,
     pub mbps: u32,
 }
 pub(crate) type ChunkJob =
@@ -124,8 +124,7 @@ impl Peer {
                 }
                 _ => Duration::ZERO,
             };
-            let delay =
-                Duration::from_millis(self.link.rtt_ms.into()) + Duration::from_secs_f64(wire);
+            let delay = self.link.rtt + Duration::from_secs_f64(wire);
             if !delay.is_zero() {
                 sleep_until((start + delay + compute).into()).await
             }
@@ -221,7 +220,7 @@ impl Mesh {
             peers.push(peer);
         }
         let planner = Planner {
-            rtt: link.rtt_ms as f64 * (peers.len() + 1) as f64,
+            rtt: link.rtt.as_secs_f64() * 1000. * (peers.len() + 1) as f64,
             stages: [0.01; 3],
             alpha: 0.75,
             draft: 0.001,
@@ -652,7 +651,7 @@ async fn receive_kv(
 
 impl Link {
     async fn pace(&self, t: Instant, n: usize) {
-        let mut delay = Duration::from_millis(self.rtt_ms.into());
+        let mut delay = self.rtt;
         if self.mbps > 0 {
             delay += Duration::from_secs_f64(n as f64 * 8e-6 / self.mbps as f64)
         }
