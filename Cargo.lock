@@ -2373,6 +2373,7 @@ dependencies = [
  "rayon",
  "rustix",
  "sched",
+ "serde",
  "serde_json",
  "tempfile",
  "tokenizer",

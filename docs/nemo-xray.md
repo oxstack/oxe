@@ -10,6 +10,17 @@ cargo run --locked --release -p nemoexp --bin nemo_xray -- model.gguf
 
 The full survey needs a supported Nano checkpoint and tokenizer, either GGUF or a checkpoint directory. Leave the disk pack cache unset. The survey resets context between prompts, skips the output projection, counts ten routes per input token in every trunk MoE layer and writes a new `xray_profile.json`. Use `--output FILE` to select another unused path. It never repacks weights.
 
+## Pack a survey
+
+Run both commands against the same unchanged checkpoint. Choose unused output paths and leave `OXE_NEMO_PACK_CACHE` unset.
+
+```sh
+cargo run --release --locked -p nemoexp --bin nemo_xray -- model.gguf --output xray_profile.json
+cargo run --release --locked -p nemoexp --bin nemo_stq_pack -- --format stq2 --xray-profile xray_profile.json model.gguf mixed.oxstq
+```
+
+The profile replaces the positional rate. Version 1 must match the checkpoint fingerprint and list each routed block and expert exactly once, including MTP block 40. The packer checks both the bucket and its numeric `bpw` before encoding. High uses 3.0, SafeUnknown uses 2.5 and ForeignSpecialist uses 2.0. All experts remain present. Use `--format stq1` for the same allocation with dense down projections. The survey guides lossy compression. Test quality on your own workload before switching packs.
+
 ## Reading the profile
 
 Version 1 records the checkpoint fingerprint, dense mode, atlas digest, token counts, thresholds and layer records. Each expert has a zero-based ID, routing hits, number of prompts with positive mass, and a `category_mass` array ordered by the top-level `categories`. Mass sums the router's actual combine weights across all probe tokens. Longer categories therefore carry more weight. The first five categories are protected. The remaining three contribute to foreign purity, which is zero for unseen experts.

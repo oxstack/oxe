@@ -1850,12 +1850,14 @@ fn moe(
     r: Batch,
     compact: bool,
     stats: &mut Stats,
+    cancel: Option<&AtomicBool>,
     mixer: impl FnOnce(&mut Stats) -> Batch + Send,
 ) -> Result<Batch> {
     // Block 40 is proposal-only. Teacher forcing ends at KV append.
     let [trunk, mtp] = cache.limits();
     let streaming = remote.as_ref().is_some_and(|peer| peer.streams(b));
     let stq = cache.stq.is_some();
+    let reuse_routes = r.len() <= 8 || (stq && r.len() <= crate::MAX_VERIFY_ROWS + 1);
     if stq && remote.is_some() {
         return Err("STQ requires local experts".into());
     }
@@ -1902,7 +1904,7 @@ fn moe(
     type PendingRoutes = (Vec<usize>, Vec<f32>, Option<crate::cache::Pending>);
     let route = |cache: &mut Cache, stats: &mut Stats| -> Result<PendingRoutes> {
         let start = Instant::now();
-        let (ids, weights) = if r.len() <= 8 {
+        let (ids, weights) = if reuse_routes {
             let mut router = std::mem::take(&mut cache.decode.router);
             let routes = std::mem::take(&mut cache.decode.routes);
             let result = route_into(w, &input, cache, b, resident_only, routes, &mut router);
@@ -2010,13 +2012,13 @@ fn moe(
         }
         let sum = if stq {
             let sum = match prepared_stq {
-                Some(result) => result?,
-                None => cache.stq_sum(b, &ids, &weights, &latent, r.len() <= 8, stats, None)?,
+                Some(result) => result,
+                None => cache.stq_sum(b, &ids, &weights, &latent, reuse_routes, stats, cancel),
             };
-            if r.len() <= 8 {
+            if reuse_routes {
                 cache.decode.routes = (ids, weights);
             }
-            sum
+            sum?
         } else if wide {
             let Wide {
                 mut outputs,
@@ -2106,7 +2108,7 @@ fn moe(
         let sum = normalized(sum, &w.v["ffn_routed_norm"]);
         let start = Instant::now();
         let up = w.m["ffn_latent_up"].apply(&sum);
-        if r.len() <= 8 {
+        if reuse_routes {
             cache.decode.sum = sum;
         }
         if b < 40 {
@@ -2131,7 +2133,7 @@ fn moe(
             let prepared = routes.as_ref().ok().and_then(|(ids, weights, pending)| {
                 if stq {
                     prepared_stq =
-                        Some(cache.stq_sum(b, ids, weights, &latent, r.len() <= 8, stats, None));
+                        Some(cache.stq_sum(b, ids, weights, &latent, reuse_routes, stats, cancel));
                     return None;
                 }
                 if wide {
@@ -2859,6 +2861,9 @@ impl Graph {
                     },
                     compact,
                     &mut self.stats,
+                    self.cancel
+                        .as_deref()
+                        .filter(|_| prefilling || base.is_some()),
                     mixer,
                 )?,
             };
@@ -2952,6 +2957,7 @@ impl Graph {
             r,
             self.shared.plan.dense != crate::weights::DenseQuantMode::Bf16,
             &mut self.stats,
+            None,
             |stats| {
                 let begin = Instant::now();
                 add(&mut x, kv.run(w, s, &a, stats, &mut DsaStage::default()));
