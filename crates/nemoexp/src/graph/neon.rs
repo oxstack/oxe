@@ -35,7 +35,25 @@ fn outer(acc: &mut Block, weights: [f32; 4], src: &[f32; 16]) {
     }
 }
 
+#[cfg(nemo_asm)]
 fn qk(query: &[f32; 4 * D], tile: &Tile, scores: &mut [f32], pitch: usize) {
+    unsafe extern "C" {
+        fn nemo_qk(query: *const f32, keys: *const f32, scores: *mut f32, pitch: usize);
+    }
+    const {
+        assert!(D == 256);
+    }
+    assert!(pitch >= 16 && pitch <= scores.len().saturating_sub(16) / 3);
+    // SAFETY: both fixed-size sources cover all 256 channel steps.
+    // The fourth 16-float store ends at 3*pitch+16, within scores.
+    unsafe { nemo_qk(query.as_ptr(), tile.as_ptr(), scores.as_mut_ptr(), pitch) }
+}
+
+#[cfg(not(nemo_asm))]
+use qk_neon as qk;
+
+#[cfg(any(not(nemo_asm), test))]
+fn qk_neon(query: &[f32; 4 * D], tile: &Tile, scores: &mut [f32], pitch: usize) {
     // SAFETY: NEON is baseline on aarch64. Stores are bounded by the
     // checked 16-wide slice in each head's padded score row.
     unsafe {
@@ -146,6 +164,14 @@ fn ordered_products() {
             tile[c * 16 + j] = ((c + j) % 7) as f32 / 3. - 1.;
         }
     }
+    query[17] = f32::from_bits(1);
+    tile[17 * 16] = 0.;
+    let mut padded = [42.; 112];
+    let mut expected = padded;
+    qk_neon(&query, &tile, &mut expected, 32);
+    qk(&query, &tile, &mut padded, 32);
+    assert_eq!(padded.map(f32::to_bits), expected.map(f32::to_bits));
+    query[17] = -0.;
     let mut scores = [0.; 64];
     qk(&query, &tile, &mut scores, 16);
     for (h, head) in query.as_chunks::<D>().0.iter().enumerate() {

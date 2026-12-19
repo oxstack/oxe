@@ -206,12 +206,18 @@ In particular, the router and latent down projection can run concurrently
 with attention and the shared FFN. Their sum cannot be subtracted from
 backbone time to measure unexplained latency.
 With `OXE_NEMO_EXPERT_OVERLAP=1`, `expert_compute_ms` can also overlap
-`gdp_ms`, `dsa_ms`, and `shared_ffn_ns` for batches of up to eight rows.
-Only resident routes run during the mixer. Cold reads start at routing,
-then finish after the join. Both phases write by rank before a single
-ordered reduction. Set `OXE_NEMO_EXPERT_OVERLAP=auto` to time three pairs
+`gdp_ms`, `dsa_ms`, and `shared_ffn_ns` for batches of up to eight rows
+and verification windows of up to 24 rows. The router and latent down
+projection use `hc_moe_read` and `ffn_pre_exp_norm` on the original streams.
+Neither needs the attention output. Up to eight rows, routing submits
+the first read group immediately. For wider verification, the shortcut
+first computes all resident outputs, since a submission can evict any
+resident expert. It then submits the first cold group without waiting for
+the mixer. After the join, the engine finishes those reads and evaluates
+that group before submitting another. Both phases write by router rank
+for one ordered reduction. Set `OXE_NEMO_EXPERT_OVERLAP=auto` to time three pairs
 of schedules per session for each GDP/DSA and batch bucket (1, 2, 3–4,
-5–8). Each bucket tracks total prep and body wall time with EWMA weight
+5–8, 9–16, 17–24). Each bucket tracks total prep and body wall time with EWMA weight
 0.2 and retries the other schedule every 64 observations.
 
 With `OXE_NEMO_SPIN_POOL=1`, only plain single-row decode uses the sched

@@ -4354,3 +4354,27 @@ fn vtcm_target_parity_and_recovery() {
     spec.reset();
     assert_eq!(pos().unwrap(), 0);
 }
+
+#[test]
+fn wide_overlap_under_eviction() {
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    for workers in [1, 4] {
+        let [mut serial, mut joined] =
+            [false, true].map(|on| overlap_model(dir.path(), Q8, 192, workers, on));
+        for width in [16, 24] {
+            let run = |e: &mut Engine| {
+                e.reset();
+                e.prefill(&[1, 2, 3]).unwrap();
+                let misses = e.graph.stats.decode_misses;
+                let before = e.counters().0;
+                let (tokens, rows) = e.burst(0, &vec![0; width - 1], width - 1).unwrap();
+                assert_eq!(e.counters().0 - before, (width - 1) as u64);
+                assert!(e.graph.stats.decode_misses - misses > 80);
+                (tokens, rows.iter().map(bits).collect::<Vec<_>>())
+            };
+            assert_eq!(run(&mut serial), run(&mut joined));
+            assert_overlap_state(&serial, &joined);
+        }
+    }
+}

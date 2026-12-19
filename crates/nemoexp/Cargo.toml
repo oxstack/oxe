@@ -28,6 +28,9 @@ blake3 = "1.8"
 bytemuck = "1"
 crc32fast = "1.5"
 
+[build-dependencies]
+cc = "1"
+
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 model = { path = "../model" }

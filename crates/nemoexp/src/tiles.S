@@ -1,0 +1,151 @@
+// Four output rows per tile. x0 = weights, x1 = Q8 peaks, x2 = input
+// pointers, x3 = positive block count, x4 = row-major f32 output.
+// Caller has checked FEAT_DotProd. No callee-saved registers are used.
+.text
+.arch armv8.2-a+dotprod
+
+.macro accumulate ptr, sum
+    ldp q25, q26, [\ptr]
+    ldr s27, [\ptr, #32]
+    add \ptr, \ptr, #36
+    fmul v27.4s, v24.4s, v27.s[0]
+    movi v30.4s, #0
+    sdot v30.4s, v16.16b, v25.4b[0]
+    sdot v30.4s, v17.16b, v25.4b[1]
+    sdot v30.4s, v18.16b, v25.4b[2]
+    sdot v30.4s, v19.16b, v25.4b[3]
+    sdot v30.4s, v20.16b, v26.4b[0]
+    sdot v30.4s, v21.16b, v26.4b[1]
+    sdot v30.4s, v22.16b, v26.4b[2]
+    sdot v30.4s, v23.16b, v26.4b[3]
+    scvtf v30.4s, v30.4s
+    // Two rounding points per block. FMLA would change logits.
+    fmul v30.4s, v30.4s, v27.4s
+    fadd \sum\().4s, \sum\().4s, v30.4s
+.endm
+
+.macro q8_tile width
+.p2align 5
+.global nemo_q8_\width
+.hidden nemo_q8_\width
+.type nemo_q8_\width, %function
+nemo_q8_\width:
+    ldr x6, [x2]
+    movi v0.4s, #0
+.if \width >= 2
+    ldr x7, [x2, #8]
+    movi v1.4s, #0
+.endif
+.if \width >= 4
+    ldp x8, x9, [x2, #16]
+    movi v2.4s, #0
+    movi v3.4s, #0
+.endif
+.if \width == 8
+    ldp x10, x11, [x2, #32]
+    ldp x12, x13, [x2, #48]
+    movi v4.4s, #0
+    movi v5.4s, #0
+    movi v6.4s, #0
+    movi v7.4s, #0
+.endif
+    mov w5, #0x42fe0000 // 127.0f
+    dup v31.4s, w5
+1:
+.if \width == 2
+    prfm pldl1keep, [x0, #1024]
+.endif
+    // Reconstruct four scale table entries directly from BF16 peaks.
+    ldr d24, [x1], #8
+    shll v24.4s, v24.4h, #16
+    fdiv v24.4s, v24.4s, v31.4s
+    ldp q16, q17, [x0], #32
+    ldp q18, q19, [x0], #32
+    ldp q20, q21, [x0], #32
+    ldp q22, q23, [x0], #32
+    accumulate x6, v0
+.if \width >= 2
+    accumulate x7, v1
+.endif
+.if \width >= 4
+    accumulate x8, v2
+    accumulate x9, v3
+.endif
+.if \width == 8
+    accumulate x10, v4
+    accumulate x11, v5
+    accumulate x12, v6
+    accumulate x13, v7
+.endif
+    subs x3, x3, #1
+    b.ne 1b
+.if \width == 1
+    str q0, [x4]
+.elseif \width == 2
+    st2 {v0.4s - v1.4s}, [x4]
+.elseif \width == 4
+    st4 {v0.4s - v3.4s}, [x4]
+.else
+.irp lane, 0, 1, 2, 3
+    st4 {v0.s - v3.s}[\lane], [x4], #16
+    st4 {v4.s - v7.s}[\lane], [x4], #16
+.endr
+.endif
+    ret
+.size nemo_q8_\width, .-nemo_q8_\width
+.endm
+
+q8_tile 1
+q8_tile 2
+q8_tile 4
+q8_tile 8
+
+// Expand the sign bit for each nibble into the upper four bits.
+.type nemo_q5_1, %function
+.p2align 5
+.global nemo_q5_1
+.hidden nemo_q5_1
+nemo_q5_1:
+    ldr x6, [x2, #0]
+    movi v0.4s, #0
+    movi v31.16b, #15
+    movi v4.16b, #1
+    movi v5.16b, #2
+    movi v6.16b, #4
+    movi v7.16b, #8
+    movi v28.16b, #16
+    movi v29.16b, #32
+    movi v2.16b, #64
+1:
+    ldr d24, [x0], #8
+    ldr q25, [x0], #16
+    fcvtl v24.4s, v24.4h
+    ldp q16, q17, [x0], #32
+    ldp q18, q19, [x0], #32
+    cmtst v26.16b, v25.16b, v4.16b
+    ushr v20.16b, v16.16b, #4
+    bif v16.16b, v26.16b, v31.16b
+    cmtst v26.16b, v25.16b, v28.16b
+    bif v20.16b, v26.16b, v31.16b
+    cmtst v26.16b, v25.16b, v5.16b
+    ushr v21.16b, v17.16b, #4
+    bif v17.16b, v26.16b, v31.16b
+    cmtst v26.16b, v25.16b, v29.16b
+    bif v21.16b, v26.16b, v31.16b
+    cmtst v26.16b, v25.16b, v6.16b
+    ushr v22.16b, v18.16b, #4
+    bif v18.16b, v26.16b, v31.16b
+    cmtst v26.16b, v25.16b, v2.16b
+    bif v22.16b, v26.16b, v31.16b
+    cmtst v26.16b, v25.16b, v7.16b
+    ushr v23.16b, v19.16b, #4
+    bif v19.16b, v26.16b, v31.16b
+    cmlt v26.16b, v25.16b, #0
+    bif v23.16b, v26.16b, v31.16b
+    accumulate x6, v0
+    subs x3, x3, #1
+    b.ne 1b
+    str q0, [x4]
+    ret
+.size nemo_q5_1, .-nemo_q5_1
+.section .note.GNU-stack,"",%progbits
