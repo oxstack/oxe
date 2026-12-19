@@ -187,3 +187,193 @@ fn ordered_products() {
         src.map(|x| super::dot(x, x).to_bits())
     );
 }
+
+#[cfg(nemo_graph_asm)]
+pub(super) fn conv(input: [&[f32]; 4], kernel: &[f32], out: &mut [f32]) {
+    unsafe extern "C" {
+        fn nemo_conv(
+            a: *const f32,
+            b: *const f32,
+            c: *const f32,
+            d: *const f32,
+            k: *const f32,
+            out: *mut f32,
+            n: usize,
+        );
+    }
+    let n = out.len();
+    assert!(matches!(n, 64 | 128) && input.iter().all(|r| r.len() >= n) && kernel.len() >= 4 * n);
+    let [a, b, c, d] = input.map(|r| r.as_ptr());
+    // SAFETY: n is a positive multiple of eight with four taps per channel.
+    unsafe { nemo_conv(a, b, c, d, kernel.as_ptr(), out.as_mut_ptr(), n) }
+}
+
+#[cfg(nemo_graph_asm)]
+pub(super) fn index(q: &[f32], proj: &[f32], keys: &[f32], n: usize) -> Vec<f32> {
+    let proj: &[f32; 4] = proj.try_into().unwrap();
+    let scale = proj.map(|p| p / 512f32.sqrt());
+    let tiles = n.div_ceil(16);
+    assert!(q.len() == 512 && tiles <= keys.len() / 2048);
+    let mut scores = vec![0.; tiles * 16];
+    for (dst, tile) in scores
+        .as_chunks_mut::<16>()
+        .0
+        .iter_mut()
+        .zip(keys.as_chunks::<2048>().0)
+    {
+        index_tile(q, tile, &scale, dst);
+    }
+    scores.truncate(n);
+    scores
+}
+
+#[cfg(nemo_graph_asm)]
+pub(super) fn decode_pv(out: &mut [f32], selected: &[f32], scores: &[f32]) {
+    unsafe extern "C" {
+        fn nemo_pv(out: *mut f32, kv: *const f32, p: *const f32, n: usize);
+    }
+    assert!(out.len() == 256 && !scores.is_empty() && scores.len() <= selected.len() / 512);
+    // SAFETY: each weight has a complete 256+256 K/V row. The four
+    // disjoint 64-channel strips cover the exclusive output exactly.
+    unsafe {
+        nemo_pv(
+            out.as_mut_ptr(),
+            selected.as_ptr(),
+            scores.as_ptr(),
+            scores.len(),
+        )
+    }
+}
+
+#[cfg(nemo_graph_asm)]
+pub(super) fn stage(src: &[half::f16], dst: &mut [f32], stride: usize, width: usize) {
+    unsafe extern "C" {
+        fn nemo_stage(src: *const half::f16, dst: *mut f32, step: usize, width: usize);
+    }
+    assert!(
+        matches!(width, 128 | 256)
+            && stride >= width
+            && stride <= src.len() / 16
+            && dst.len() >= width * 16
+    );
+    // SAFETY: 16 full rows, each with width readable halves. Transpose
+    // stores four lanes at a time into width complete 16-float channels.
+    unsafe { nemo_stage(src.as_ptr(), dst.as_mut_ptr(), stride * 2, width) }
+}
+
+#[cfg(nemo_graph_asm)]
+pub(super) fn widen(src: &[half::f16], dst: &mut [f32]) {
+    unsafe extern "C" {
+        fn nemo_widen(src: *const half::f16, dst: *mut f32, n: usize);
+    }
+    assert!(matches!(dst.len(), 256 | 512) && src.len() == dst.len());
+    // SAFETY: equal nonempty extents, in complete 32-element groups.
+    unsafe { nemo_widen(src.as_ptr(), dst.as_mut_ptr(), dst.len()) }
+}
+
+#[test]
+fn selected_rows_and_pv_bits() {
+    use half::f16;
+    let half: Vec<_> = (0..65536).map(|i| f16::from_bits(i as u16)).collect();
+    for n in [256, 512] {
+        let mut out = vec![0.; n];
+        for row in half.chunks_exact(n) {
+            super::widen(row, &mut out);
+            assert!(out
+                .iter()
+                .zip(row)
+                .all(|(a, b)| a.to_bits() == b.to_f32().to_bits()));
+        }
+    }
+    #[cfg(nemo_graph_asm)]
+    for n in [8, 31, 32, 33, 63, 65, 2048] {
+        let kv: Vec<_> = (0..512 * n).map(|i| (i as f32).sin()).collect();
+        let p: Vec<_> = (0..n).map(|i| (i as f32).cos()).collect();
+        let mut expected = [0.; 256];
+        let mut actual = expected;
+        for (pair, &w) in kv.as_chunks::<512>().0.iter().zip(&p) {
+            super::add_value(&mut expected, w, &pair[256..]);
+        }
+        decode_pv(&mut actual, &kv, &p);
+        assert_eq!(actual.map(f32::to_bits), expected.map(f32::to_bits));
+    }
+}
+
+#[cfg(nemo_graph_asm)]
+fn index_tile(q: &[f32], tile: &[f32; 2048], scale: &[f32; 4], dst: &mut [f32; 16]) {
+    unsafe extern "C" {
+        fn nemo_index(q: *const f32, k: *const f32, p: *const f32, out: *mut f32);
+    }
+    assert_eq!(q.len(), 512);
+    // SAFETY: four 128-wide queries, 128 full channels and 16 outputs.
+    unsafe { nemo_index(q.as_ptr(), tile.as_ptr(), scale.as_ptr(), dst.as_mut_ptr()) }
+}
+
+// Decode reads the rounded FP16 cache directly. Each Rayon job reuses
+// a single 8 KiB tile, independent of the context length.
+#[cfg(nemo_graph_asm)]
+pub(super) fn rank(q: &[f32], proj: &[f32], keys: &[half::f16]) -> Vec<(f32, usize)> {
+    use rayon::prelude::*;
+    let proj: &[f32; 4] = proj.try_into().unwrap();
+    let scale = proj.map(|p| p / 512f32.sqrt());
+    let mut ranked = vec![(0., 0); keys.len() / 128];
+    ranked
+        .par_chunks_mut(16)
+        .with_min_len(8)
+        .enumerate()
+        .for_each_init(
+            || vec![0.; 2048],
+            |tile, (i, dst)| {
+                let block = &keys[i * 2048..][..dst.len() * 128];
+                if dst.len() == 16 {
+                    stage(block, tile, 128, 128);
+                } else {
+                    // The last group has no readable padding. Unused lanes
+                    // are independent and never enter selection.
+                    for (j, row) in block.as_chunks::<128>().0.iter().enumerate() {
+                        for (c, x) in row.iter().enumerate() {
+                            tile[c * 16 + j] = x.to_f32();
+                        }
+                    }
+                }
+                let mut scores = [0.; 16];
+                index_tile(q, tile.as_slice().try_into().unwrap(), &scale, &mut scores);
+                for (j, (pair, v)) in dst.iter_mut().zip(scores).enumerate() {
+                    *pair = (v, i * 16 + j);
+                }
+            },
+        );
+    ranked
+}
+
+#[cfg(nemo_graph_asm)]
+#[test]
+fn packed_index_matches_cached_keys() {
+    use half::f16;
+    let n = 4099usize;
+    let keys: Vec<_> = (0..128 * n)
+        .map(|i| f16::from_f32((i as f32).sin()))
+        .collect();
+    let q: Vec<_> = (0..512).map(|i| (i as f32).cos()).collect();
+    let p = [-0.5, 0.75, 0., 0.125];
+    let actual = rank(&q, &p, &keys);
+    let mut staged = vec![0.; n.next_multiple_of(16) * 128];
+    super::append_keys(&mut staged, &keys[..17 * 128], 128, 128, 0);
+    super::append_keys(&mut staged, &keys, 128, 128, 17);
+    let wide = index(&q, &p, &staged, n);
+    for (i, key) in keys.as_chunks::<128>().0.iter().enumerate() {
+        let key = key.map(f16::to_f32);
+        let expected: f32 = q
+            .as_chunks::<128>()
+            .0
+            .iter()
+            .zip(p)
+            .map(|(h, w)| super::dot(h, &key).max(0.) * (w / 512f32.sqrt()))
+            .sum();
+        assert_eq!(
+            (actual[i].0.to_bits(), actual[i].1),
+            (expected.to_bits(), i)
+        );
+        assert_eq!(wide[i].to_bits(), expected.to_bits());
+    }
+}
