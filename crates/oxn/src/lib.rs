@@ -15,6 +15,7 @@ pub use weight_imports::ImportedWeight;
 pub mod device;
 pub mod emu;
 pub mod tiles;
+pub mod vdraft;
 pub mod wfmt;
 
 pub const OXN_PROTO_VER: u32 = 3;
@@ -29,6 +30,7 @@ pub const OP_BATCH: u32 = 17;
 pub const OP_GEMM_W8A8: u32 = 18;
 pub const OP_ATTN: u32 = 19;
 pub const OP_DSA: u32 = 25;
+pub const OP_VTCM_DRAFT: u32 = 26;
 
 /// `OXN_OP_RESMODE` mode values (`npu/oxn/common/oxn_proto.h`: `OXN_RES_HOLD = 0`, `OXN_RES_PEROP = 1`).
 pub const RES_HOLD: u32 = 0;
@@ -103,7 +105,9 @@ pub const CAP_W8A8_RELU2: u32 = 1 << 20;
 pub const CAP_W8A8_XU8: u32 = 1 << 21;
 /// Phase 5G: `OXN_OP_DSA` VTCM-resident FP16 HMX DeepSeek Sparse Attention (bit 22).
 pub const CAP_DSA: u32 = 1 << 22;
-pub const CAPS_ALL: u32 = 0x7fffff;
+/// Phase 5F.2: `OXN_OP_VTCM_DRAFT` 100%-VTCM-resident INT8 micro-drafter (bit 23).
+pub const CAP_VTCM_DRAFT: u32 = 1 << 23;
+pub const CAPS_ALL: u32 = 0xffffff;
 
 /// `OXN_OP_HC_CHAIN` flags (`HcChainArgs::flags`).
 pub const HC_F_YCOL: u32 = 0;
@@ -414,6 +418,61 @@ pub const DSA_MAX_TOPK_WORKERS: u32 = 7;
 pub const DSA_IDX_SCORE_STRIDE: u64 = DSA_MAX_N as u64 * 6;
 pub const DSA_F_CAUSAL: u32 = 0x01;
 pub const DSA_F_KNOWN: u32 = DSA_F_CAUSAL;
+
+/// `OXN_OP_VTCM_DRAFT = 26` sub-actions & flags (`npu/oxn/common/oxn_proto.h`).
+pub const VDRAFT_SUB_LOAD: u32 = 1;
+pub const VDRAFT_SUB_RESET_KV: u32 = 2;
+pub const VDRAFT_SUB_REWIND_KV: u32 = 3;
+pub const VDRAFT_SUB_STEP: u32 = 4;
+pub const VDRAFT_SUB_CRC: u32 = 5;
+pub const VDRAFT_F_CHECK_CRC: u32 = 0x01;
+
+/// Response from `OXN_VDRAFT_LOAD`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct VtcmDraftLoadStats {
+    pub crc: u32,
+    pub payload_bytes: u32,
+    pub vtcm_min_bytes: u32,
+    pub dsp_us: u32,
+    pub wall_s: f64,
+    pub pcycles: u32,
+    pub magic: u32,
+}
+
+/// Response from `OXN_VDRAFT_RESET_KV` or `OXN_VDRAFT_REWIND_KV`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct VtcmDraftKvStats {
+    pub crc: u32,
+    pub kv_pos: u32,
+    pub dsp_us: u32,
+    pub wall_s: f64,
+    pub magic: u32,
+}
+
+/// Response from `OXN_VDRAFT_CRC`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct VtcmDraftCrcStats {
+    pub live_crc: u32,
+    pub expected_crc: u32,
+    pub ok: bool,
+    pub kv_pos: u32,
+    pub dsp_us: u32,
+    pub wall_s: f64,
+    pub magic: u32,
+}
+
+/// Response from `OXN_VDRAFT_STEP`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct VtcmDraftStepStats {
+    pub steps: u32,
+    pub tokens: [u32; 4],
+    pub logits: [f32; 4],
+    pub kv_pos: u32,
+    pub dsp_us: u32,
+    pub wall_s: f64,
+    pub crc: u32,
+    pub magic: u32,
+}
 
 /// VTCM bytes required by `OXN_OP_DSA` for `n_kblk = ceil((q_pos0 + nq) / 256)` and `need_idx`.
 /// Mirrors `oxn_dsa_vtcm_bytes` in `npu/oxn/common/oxn_dsa_check.h` byte-for-byte.
@@ -1419,6 +1478,50 @@ pub trait Backend: Send {
     /// True when the loaded accelerator skeleton advertises `OXN_CAP_DSA` (`OXN_OP_DSA = 25`, bit 22).
     fn supports_dsa(&mut self) -> bool {
         false
+    }
+    /// True when the loaded accelerator skeleton advertises `OXN_CAP_VTCM_DRAFT` (`OXN_OP_VTCM_DRAFT = 26`, bit 23).
+    fn supports_vtcm_draft(&mut self) -> bool {
+        false
+    }
+    /// Load a `6,893,568 B` `OXVD01` payload into `OXN_RES_HOLD` VTCM (`OXN_VDRAFT_LOAD`).
+    fn vtcm_draft_load(
+        &mut self,
+        _session: usize,
+        _slot: u32,
+        _off: u32,
+        _bytes: u32,
+        _expected_crc: Option<u32>,
+    ) -> Result<VtcmDraftLoadStats, String> {
+        Err("oxn: vtcm_draft unsupported by backend".into())
+    }
+    /// O(1) sliding-window KV reset to position 0 (`OXN_VDRAFT_RESET_KV`).
+    fn vtcm_draft_reset_kv(&mut self, _session: usize) -> Result<VtcmDraftKvStats, String> {
+        Err("oxn: vtcm_draft unsupported by backend".into())
+    }
+    /// Rewind to `new_pos <= kv_pos`. Only the last four evictions are recoverable.
+    /// Expired history returns VDRAFT_ARGS without changing KV. Use RESET_KV to restart.
+    fn vtcm_draft_rewind_kv(
+        &mut self,
+        _session: usize,
+        _new_pos: u32,
+    ) -> Result<VtcmDraftKvStats, String> {
+        Err("oxn: vtcm_draft unsupported by backend".into())
+    }
+    /// Recompute and verify full FNV-1a-32 CRC across VTCM payload (`OXN_VDRAFT_CRC`).
+    fn vtcm_draft_crc(&mut self, _session: usize) -> Result<VtcmDraftCrcStats, String> {
+        Err("oxn: vtcm_draft unsupported by backend".into())
+    }
+    /// Run `1..=4` sequential autoregressive draft steps in one call (`OXN_VDRAFT_STEP`).
+    fn vtcm_draft_step(
+        &mut self,
+        _session: usize,
+        _target_h_slot: u32,
+        _target_h_off: u32,
+        _target_h_bytes: u32,
+        _steps: u32,
+        _seed_tok: u32,
+    ) -> Result<VtcmDraftStepStats, String> {
+        Err("oxn: vtcm_draft unsupported by backend".into())
     }
     fn supports_w8a8_xu8(&mut self) -> bool {
         false
