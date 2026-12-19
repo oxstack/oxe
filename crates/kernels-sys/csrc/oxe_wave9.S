@@ -255,13 +255,12 @@ gu4_kernel oxe_w10_gu4,1
 
 // Q6 high planes cover two subgroups, separated by 32 input codes.
 // Re-read the small plane from L1 to keep both activation halves live.
-.macro gu6_dot l,h,off,a,b,x,y,shift,pack
+.macro gu6_dot l,h,off,a,b,x,y,shift
     ldr q16,[\l,#\off]
     ldr q17,[\h,#\off]
 .if \shift
     ushr v17.16b,v17.16b,2
-.endif
-.if \pack && \shift
+    // The right shift already clears bits 7:6 before SRI.
     and v18.16b,v17.16b,v21.16b
     sri v17.16b,v16.16b,4
     sub v17.16b,v17.16b,v23.16b
@@ -288,7 +287,7 @@ gu4_kernel oxe_w10_gu4,1
     mla v\i\().4s,v17.4s,v16.4s
     mla v\j\().4s,v18.4s,v19.4s
 .endm
-.macro gu6_panel l,h,s,i,j,shift,pack
+.macro gu6_panel l,h,s,i,j,shift
     movi v0.4s,0
     movi v1.4s,0
     movi v2.4s,0
@@ -297,26 +296,26 @@ gu4_kernel oxe_w10_gu4,1
     movi v5.4s,0
     movi v6.4s,0
     movi v7.4s,0
-    gu6_dot \l,\h,0,0,4,8,10,\shift,\pack
-    gu6_dot \l,\h,16,1,5,8,10,\shift,\pack
-    gu6_dot \l,\h,32,2,6,8,10,\shift,\pack
-    gu6_dot \l,\h,48,3,7,8,10,\shift,\pack
-    gu6_dot \l,\h,64,0,4,9,11,\shift,\pack
-    gu6_dot \l,\h,80,1,5,9,11,\shift,\pack
-    gu6_dot \l,\h,96,2,6,9,11,\shift,\pack
-    gu6_dot \l,\h,112,3,7,9,11,\shift,\pack
+    gu6_dot \l,\h,0,0,4,8,10,\shift
+    gu6_dot \l,\h,16,1,5,8,10,\shift
+    gu6_dot \l,\h,32,2,6,8,10,\shift
+    gu6_dot \l,\h,48,3,7,8,10,\shift
+    gu6_dot \l,\h,64,0,4,9,11,\shift
+    gu6_dot \l,\h,80,1,5,9,11,\shift
+    gu6_dot \l,\h,96,2,6,9,11,\shift
+    gu6_dot \l,\h,112,3,7,9,11,\shift
     gu6_fold \s,0,0,1,2,3,\i,\j
     gu6_fold \s,32,4,5,6,7,\i,\j
     add \l,\l,128
     add \s,\s,8
 .endm
-.macro gu6_step shift,pack
+.macro gu6_step shift
     ld1r {v8.2d},[x9],8
     ld1r {v9.2d},[x9],8
     ld1r {v10.2d},[x6],8
     ld1r {v11.2d},[x6],8
-    gu6_panel x10,x12,x14,28,29,\shift,\pack
-    gu6_panel x11,x13,x16,30,31,\shift,\pack
+    gu6_panel x10,x12,x14,28,29,\shift
+    gu6_panel x11,x13,x16,30,31,\shift
     add x12,x12,128
     add x13,x13,128
 .endm
@@ -338,12 +337,12 @@ entry \name
 .endif
 3:
     .rept 1+1*\pack
-    gu6_step 0,\pack
-    gu6_step 0,\pack
+    gu6_step 0
+    gu6_step 0
     sub x12,x12,256
     sub x13,x13,256
-    gu6_step 1,\pack
-    gu6_step 1,\pack
+    gu6_step 1
+    gu6_step 1
     add x14,x14,32
     add x16,x16,32
     add x9,x9,64

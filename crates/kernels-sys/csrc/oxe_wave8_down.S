@@ -47,10 +47,10 @@ OXE_FUNC_BEGIN(oxe_w8_down2)
     // 12-byte scale record. First 8 bytes hold 6-bit scale and min
     // plus the high bits for rows 4..7. Last 4 bytes hold two nibbles.
     ldr d20,[x9],8
-    ld1r {v21.2s},[x9],4
+    ldr s21,[x9],4
     ushr v22.8b,v20.8b,6
     ushr v23.8b,v21.8b,4
-    ins v21.s[1],v23.s[0]
+    zip1 v21.2s,v21.2s,v23.2s
     sli v21.8b,v22.8b,4
     and v20.8b,v20.8b,v29.8b
     zip1 v22.2s,v20.2s,v21.2s

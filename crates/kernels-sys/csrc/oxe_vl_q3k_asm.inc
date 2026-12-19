@@ -159,7 +159,7 @@ struct OxeQ3 {
             vaddq_u8(uint8x16_t{0,1,8,9,16,17,24,25,32,33,40,41,48,49,56,57}, vdupq_n_u8(2*q)),
             {0,0,0,0,0,0,0,0,254,254,254,254,254,254,254,254}
         };
-        // With <= 3 pairs keep all 32 signed scales in two vectors and
+        // With <= 4 pairs keep all 32 signed scales in two vectors and
         // unroll the four triples. Wider tiles rotate packed fields in
         // integer registers to keep the instruction footprint bounded.
         asm volatile(OXE_VL_PAIRS_ASM R"(
@@ -230,14 +230,14 @@ struct OxeQ3 {
             add %[w], %[w], #192
             .endm
             pairs restore
-            .if %c[np] <= 3
+            .if %c[np] <= 4
             ldp q20, q21, [%[idx]]
-            movi v19.16b, #3
-            movi v27.16b, #32
+            movi v28.16b, #3
+            movi v29.16b, #32
             .endif
         1:
             pairs clear
-            .if %c[np] <= 3
+            .if %c[np] <= 4
             ldp q0, q1, [%[sc]]
             ldp q2, q3, [%[sc], #32]
             ldp q4, q5, [%[sc], #64]
@@ -247,12 +247,12 @@ struct OxeQ3 {
             ushl v6.16b, v6.16b, v21.16b
             ushr v23.16b, v22.16b, #4
             ushr v7.16b, v6.16b, #4
-            and v6.16b, v6.16b, v19.16b
-            and v7.16b, v7.16b, v19.16b
+            and v6.16b, v6.16b, v28.16b
+            and v7.16b, v7.16b, v28.16b
             sli v22.16b, v6.16b, #4
             sli v23.16b, v7.16b, #4
-            sub v22.16b, v22.16b, v27.16b
-            sub v23.16b, v23.16b, v27.16b
+            sub v22.16b, v22.16b, v29.16b
+            sub v23.16b, v23.16b, v29.16b
             zip1 v8.16b, v22.16b, v22.16b
             triple
             zip2 v8.16b, v22.16b, v22.16b
