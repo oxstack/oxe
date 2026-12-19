@@ -20,6 +20,8 @@ rustix = { version = "1.1", features = ["thread"] }
 memmap2.workspace = true
 libc.workspace = true
 blake3 = "1.8"
+bytemuck = "1"
+crc32fast = "1.5"
 
 [dev-dependencies]
 model = { path = "../model" }

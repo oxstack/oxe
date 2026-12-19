@@ -3322,6 +3322,7 @@ impl<E: Engine> Worker<E> {
             let Some(prio) = prio else { continue };
             self.timed_checkpoint(prio, clean)?;
             if prio == crate::cache::PRIO_ANCHOR
+                && p.cache_prompt
                 && clean
                 && !p.ephemeral
                 && self.cache.strict_taint_pos().is_none_or(|t| pos <= t)
@@ -5519,6 +5520,64 @@ mod v055_ttft_tests {
     use crate::prefix_store::PrefixStore;
     use crate::sampling::SamplingParams;
     use crate::tests_echo::synth_tokenizer;
+
+    #[test]
+    fn nano_cold_restart_reuses_exact_anchor() {
+        use crate::nemo::Nano;
+        let dir = tempfile::tempdir().unwrap();
+        let model = nemoexp::mini_engine();
+        let shared = model.shared();
+        drop(model);
+        let open = || {
+            let mut w = Worker::new(Nano::fixture(shared.new_session().unwrap()), 4);
+            w.ubatch = 8;
+            w.store = Some(
+                PrefixStore::open(dir.path(), w.engine.state_id().unwrap(), 1 << 24, 8).unwrap(),
+            );
+            w
+        };
+        let mut p = GenParams {
+            first_user: Some(16),
+            ..Default::default()
+        };
+        let mut prompt: Vec<_> = (0..21).map(|x| x % 16).collect();
+        let mut w = open();
+        assert_eq!(w.prefill_head(&prompt, &p).unwrap(), 0);
+        let store = w.store.as_mut().unwrap();
+        store.flush();
+        assert_eq!(store.best(&prompt, 20), Some(16));
+        drop(w);
+        prompt[16..].copy_from_slice(&[8, 7, 6, 5, 4]);
+        let mut w = open();
+        assert_eq!(w.prefill_head(&prompt, &p).unwrap(), 16);
+        assert_eq!(w.engine.evaluated_tokens(), 4);
+        let row = w
+            .engine
+            .decode(prompt[20])
+            .unwrap()
+            .iter()
+            .map(|x| x.to_bits())
+            .collect::<Vec<_>>();
+        drop(w);
+        let mut cold = open();
+        p.cache_prompt = false;
+        assert_eq!(cold.prefill_head(&prompt, &p).unwrap(), 0);
+        assert_eq!(cold.engine.evaluated_tokens(), 20);
+        assert_eq!(
+            row,
+            cold.engine
+                .decode(prompt[20])
+                .unwrap()
+                .iter()
+                .map(|x| x.to_bits())
+                .collect::<Vec<_>>()
+        );
+        prompt[0] = 9;
+        cold.prefill_head(&prompt, &p).unwrap();
+        let store = cold.store.as_mut().unwrap();
+        store.flush();
+        assert_eq!(store.n_entries(), 1);
+    }
 
     #[test]
     fn resident_prefill_keeps_the_same_tail_as_an_anchor_restore() {

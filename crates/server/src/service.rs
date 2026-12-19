@@ -43,6 +43,7 @@ pub struct Config {
 }
 
 pub struct State<E: Engine> {
+    pub prompt_cache: bool,
     pub cfg: Config,
     safetensors: bool,
     pub tok: Arc<Tokenizer>,
@@ -226,6 +227,7 @@ impl<E: Engine> State<E> {
             fair.set_quantum_ms(0);
         }
         Ok(State {
+            prompt_cache: true,
             safetensors: std::path::Path::new(&cfg.model_path).is_dir(),
             diag,
             cfg,
@@ -2437,6 +2439,7 @@ async fn completion<E: Engine>(
         Ok(g) => g,
         Err(e) => return bad(e),
     };
+    gp.cache_prompt &= st.prompt_cache;
     if !api::has_length_field(&b) {
         gp.n_predict = st.default_max_tokens;
     }
@@ -2676,6 +2679,7 @@ async fn v1_completion<E: Engine>(
         Ok(g) => g,
         Err(e) => return bad(e),
     };
+    gp.cache_prompt &= st.prompt_cache;
     if !api::has_length_field(&b) {
         gp.n_predict = st.default_max_tokens;
     }
@@ -2863,6 +2867,7 @@ async fn chat_completion<E: Engine>(
         Ok(g) => g,
         Err(e) => return bad(e),
     };
+    gp.cache_prompt &= st.prompt_cache;
     if !api::has_length_field(&b) {
         gp.n_predict = st.default_max_tokens;
     }
