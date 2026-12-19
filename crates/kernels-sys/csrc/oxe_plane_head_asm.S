@@ -34,8 +34,11 @@
     sdot v25.4s, v21.16b, v17.16b
     sdot v26.4s, v22.16b, v18.16b
     sdot v27.4s, v23.16b, v19.16b
+    .if (\offset & 1)
+    sshll2 v6.4s, v7.8h, #0
+    .else
     sshll v6.4s, v7.4h, #0
-    ext v7.16b, v7.16b, v7.16b, #8
+    .endif
     addp v24.4s, v24.4s, v25.4s
     addp v26.4s, v26.4s, v27.4s
     addp v24.4s, v24.4s, v26.4s
@@ -94,11 +97,11 @@ OXE_SYM(oxe_plane_interval):
     // center +/- radius is always even, including negative scales.
     shsub v6.4s, v3.4s, v4.4s
     shadd v4.4s, v3.4s, v4.4s
-    addv s3, v6.4s
-    addv s4, v4.4s
+    // Pairwise integer sums leave lower and upper in lanes 0 and 1.
+    addp v3.4s, v6.4s, v4.4s
+    addp v3.4s, v3.4s, v3.4s
     str s2, [x4], #4
     dup v2.2s, v2.s[0]
-    zip1 v3.2s, v3.2s, v4.2s
     add x3, x3, #64
     add v3.2s, v3.2s, v2.2s
     dup v5.2s, v5.s[0]

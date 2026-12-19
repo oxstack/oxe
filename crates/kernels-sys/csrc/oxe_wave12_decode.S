@@ -142,32 +142,36 @@ finish12 oxe_w12_q4
 .byte 8,9,10,11,8,9,10,11,20,21,22,23,20,21,22,23
 .byte 0,0,0,0,-4,-4,-4,-4,0,0,0,0,-4,-4,-4,-4
 
-// Toggle the sign bit of every two-bit field. Arithmetic shifts then
-// generate signed upper bits for SLI/SRI without subtracting 32 per code.
-// Four rows in flight. The second pair of subgroups reuses hot qh lines.
+// Carry 4*(code-32) in int8. The top two bits come from the
+// sign-flipped high plane. This avoids per-byte sign extension.
+// 256 * 128 * 128 * 128 = 2^29 bounds the scaled int32 sum.
+// SCVTF #2 cancels the exact factor before the original FP fold.
 .macro sixpair off,shift,a,b,c,d
     ldp q16,q17,[x6,#\off]
     ldp q18,q19,[x7,#\off]
     eor v18.16b,v18.16b,v31.16b
     eor v19.16b,v19.16b,v31.16b
-    shl v20.16b,v18.16b,#(6-\shift)
-    shl v21.16b,v19.16b,#(6-\shift)
+    shl v20.16b,v16.16b,#2
+    shl v21.16b,v17.16b,#2
 .if \shift == 0
+    sli v20.16b,v18.16b,#6
+    sli v21.16b,v19.16b,#6
     shl v18.16b,v18.16b,#2
     shl v19.16b,v19.16b,#2
+.else
+    ushr v28.16b,v18.16b,#2
+    ushr v29.16b,v19.16b,#2
+    sli v20.16b,v28.16b,#6
+    sli v21.16b,v29.16b,#6
 .endif
-    sshr v20.16b,v20.16b,#6
-    sshr v21.16b,v21.16b,#6
-    sshr v18.16b,v18.16b,#2
-    sshr v19.16b,v19.16b,#2
-    sri v18.16b,v16.16b,#4
-    sri v19.16b,v17.16b,#4
-    sli v16.16b,v20.16b,#4
-    sli v17.16b,v21.16b,#4
+    sri v18.16b,v16.16b,#2
+    sri v19.16b,v17.16b,#2
+    and v18.16b,v18.16b,v30.16b
+    and v19.16b,v19.16b,v30.16b
     sdot v\c\().4s,v18.16b,v23.16b
     sdot v\d\().4s,v19.16b,v23.16b
-    sdot v\a\().4s,v16.16b,v22.16b
-    sdot v\b\().4s,v17.16b,v22.16b
+    sdot v\a\().4s,v20.16b,v22.16b
+    sdot v\b\().4s,v21.16b,v22.16b
 .endm
 .macro sixgroup shift
     ld1r {v22.2d},[x8],#8
@@ -203,6 +207,7 @@ finish12 oxe_w12_q4
 .endm
 start oxe_w12_q6,8,3
     movi v31.16b,#170
+    movi v30.16b,#252
 1:  mov x5,x3
     mov w10,w0
     movi v26.4s,#0
@@ -229,8 +234,8 @@ start oxe_w12_q6,8,3
     ldr q17,[x2]
     ldr s18,[x5]
     add x5,x5,#292
-    scvtf v24.4s,v24.4s
-    scvtf v25.4s,v25.4s
+    scvtf v24.4s,v24.4s,#2
+    scvtf v25.4s,v25.4s,#2
     fcvtl v28.4s,v17.4h
     fcvtl2 v29.4s,v17.8h
     fmul v28.4s,v28.4s,v18.s[0]

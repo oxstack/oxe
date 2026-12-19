@@ -9,24 +9,24 @@ OXE_SYM(oxe_lr_mv):
     dup v0.4s, v0.s[0]
 1:
     mov x5, x1
-    mov x6, x4
     movi v16.4s, #0
     movi v17.4s, #0
     movi v18.4s, #0
     movi v19.4s, #0
+    // All signed bytes are exactly representable in binary16. Convert
+    // eight at a time and widen before the original FP32 operations.
+    mov x6, x4
 2:
-    ldr q1, [x0], #16
     ldr s2, [x5], #4
+    ldr q1, [x0], #16
     sshll v3.8h, v1.8b, #0
     sshll2 v4.8h, v1.16b, #0
-    sshll v5.4s, v3.4h, #0
-    sshll2 v6.4s, v3.8h, #0
-    sshll v7.4s, v4.4h, #0
-    sshll2 v1.4s, v4.8h, #0
-    scvtf v5.4s, v5.4s
-    scvtf v6.4s, v6.4s
-    scvtf v7.4s, v7.4s
-    scvtf v1.4s, v1.4s
+    scvtf v3.8h, v3.8h
+    scvtf v4.8h, v4.8h
+    fcvtl v5.4s, v3.4h
+    fcvtl2 v6.4s, v3.8h
+    fcvtl v7.4s, v4.4h
+    fcvtl2 v1.4s, v4.8h
     fmla v16.4s, v5.4s, v2.s[0]
     fmla v17.4s, v6.4s, v2.s[0]
     fmla v18.4s, v7.4s, v2.s[0]
