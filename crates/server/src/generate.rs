@@ -4397,6 +4397,7 @@ impl<E: Engine> Worker<E> {
         want_yield: &mut dyn FnMut() -> bool,
     ) -> Result<bool, GenError> {
         if !run.prefill_only {
+            self.engine.set_distill_mode(p.fast_mode);
             self.engine
                 .set_strict_greedy(p.sampling.temperature == 0.0 && !p.fast_mode.is_fast());
             self.engine.set_decode_mode(if run.copy_until > 0 {
@@ -5202,6 +5203,7 @@ impl<E: Engine> Worker<E> {
             run.spec0.0.wrapping_sub(run.draft_acc.0),
             run.spec0.1.wrapping_sub(run.draft_acc.1),
         );
+        self.engine.finish_decode();
         self.engine.report_stats();
         let spec1 = self.engine.spec_counters();
         let n_cached = run.n_cached;

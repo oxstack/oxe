@@ -2304,6 +2304,10 @@ impl Host {
             "OXE_NEMO_REGISTERED_IO",
             "OXE_NEMO_MTP_ADAPTIVE_VOCAB",
             "OXE_NEMO_SAM_MAX_DRAFT",
+            "OXE_QWEN4_ONLINE_DISTILL",
+            "OXE_QWEN4_ONLINE_DISTILL_INTERVAL",
+            "OXE_QWEN4_ONLINE_DISTILL_SAVE",
+            "OXE_QWEN4_VTCM_DRAFTER",
             "OXE_NEMO_ONLINE_DISTILL",
             "OXE_NEMO_ONLINE_DISTILL_INTERVAL",
             "OXE_NEMO_ONLINE_DISTILL_SAVE",
@@ -2353,26 +2357,48 @@ impl Host {
         // Resolve once per catalog, never on the request path. Arcade and login
         // services both start this router, so neither needs a frozen settings copy.
         let settings = crate::preferences::load().unwrap_or_default();
-        let switch = "OXE_NEMO_ONLINE_DISTILL";
-        if let Some(value) =
-            settings.online_distill_override(base_environment.get(switch).map(String::as_str))
-        {
-            base_environment.insert(switch.into(), value.into());
-            let cache = base_environment
-                .get("XDG_CACHE_HOME")
-                .map(PathBuf::from)
-                .filter(|p| p.is_absolute())
-                .or_else(|| {
+        for (switch, save, path, pack) in [
+            (
+                "OXE_NEMO_ONLINE_DISTILL",
+                "OXE_NEMO_ONLINE_DISTILL_SAVE",
+                "oxe/nemo/drafter.oxvd01",
+                "OXE_NEMO_VTCM_DRAFTER",
+            ),
+            (
+                "OXE_QWEN4_ONLINE_DISTILL",
+                "OXE_QWEN4_ONLINE_DISTILL_SAVE",
+                "oxe/vdraft/qwen4-35b-a3b.oxvd01",
+                "OXE_QWEN4_VTCM_DRAFTER",
+            ),
+        ] {
+            // A process-level opt-out must also win over the catalog.
+            if let Some(explicit) = lookup(switch) {
+                base_environment.insert(switch.into(), explicit);
+                continue;
+            }
+            if let Some(value) =
+                settings.online_distill_override(base_environment.get(switch).map(String::as_str))
+            {
+                if value == "0" || (value == "auto" && !base_environment.contains_key(pack)) {
+                    continue;
+                }
+                base_environment.insert(switch.into(), value.into());
+                let cache = base_environment
+                    .get("XDG_CACHE_HOME")
+                    .map(PathBuf::from)
+                    .filter(|p| p.is_absolute())
+                    .or_else(|| {
+                        base_environment
+                            .get("HOME")
+                            .map(PathBuf::from)
+                            .filter(|p| p.is_absolute())
+                            .map(|p| p.join(".cache"))
+                    });
+                if let Some(root) = cache {
                     base_environment
-                        .get("HOME")
-                        .map(PathBuf::from)
-                        .filter(|p| p.is_absolute())
-                        .map(|p| p.join(".cache"))
-                });
-            if let Some(root) = cache {
-                base_environment
-                    .entry("OXE_NEMO_ONLINE_DISTILL_SAVE".to_owned())
-                    .or_insert_with(|| root.join("oxe/nemo/drafter.oxvd01").display().to_string());
+                        .entry(save.to_owned())
+                        .or_insert_with(|| root.join(path).display().to_string());
+                }
             }
         }
         let mut declarative_images = BTreeSet::new();
@@ -3307,6 +3333,15 @@ fn required_memory(
     env: &BTreeMap<String, String>,
 ) -> Result<u64, String> {
     let mut budget = model.allocation_budget;
+    if qwen4 {
+        budget.scratch_bytes = budget
+            .scratch_bytes
+            .checked_add(gguf::qwen4::draft_budget(
+                env.contains_key("OXE_QWEN4_VTCM_DRAFTER"),
+                env.get("OXE_QWEN4_ONLINE_DISTILL").map(String::as_str),
+            ))
+            .ok_or("Qwen4 drafter budget overflow")?;
+    }
     let context = model.context_window;
     let mode = gguf::qwen4::parse_nvme_kv_mode(env.get("OXE_QWEN4_NVME_KV").map(String::as_str));
     if qwen4 && mode.active(context as usize) {
@@ -4022,6 +4057,20 @@ margin_bytes = 1
         assert_eq!(cost(&m, "off", ""), 11520u64 << 20);
         m.context_window = 65536;
         assert_eq!(cost(&m, "auto", ""), 65536 * 11520);
+    }
+
+    #[test]
+    fn qwen4_draft_budget_needs_a_pack_and_charges_auto() {
+        let model = long_context_config().models["demo"].clone();
+        let cost = |env| super::required_memory(&model, 0, true, env).unwrap();
+        let mut env = std::collections::BTreeMap::new();
+        let base = cost(&env);
+        env.insert("OXE_QWEN4_ONLINE_DISTILL".into(), "auto".into());
+        assert_eq!(cost(&env), base);
+        env.insert("OXE_QWEN4_VTCM_DRAFTER".into(), "base".into());
+        assert_eq!(cost(&env) - base, 240 << 20);
+        env.insert("OXE_QWEN4_ONLINE_DISTILL".into(), "0".into());
+        assert_eq!(cost(&env) - base, 48 << 20);
     }
 
     #[test]

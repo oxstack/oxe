@@ -7,7 +7,8 @@ publish.workspace = true
 
 [features]
 testkit = []
-npu-prefill = ["dep:oxn"]
+vdraft = ["dep:oxn"]
+npu-prefill = ["vdraft"]
 npu-device = ["npu-prefill", "oxn/device"]
 
 [dependencies]

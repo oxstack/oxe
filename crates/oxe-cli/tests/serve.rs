@@ -32,6 +32,8 @@ if alias == "broken":
 run = os.environ.get("FAKE_RUN_DIR", ".")
 open(os.path.join(run, alias + ".pid"), "w").write(str(os.getpid()))
 with open(os.path.join(run, alias + ".args"), "w") as f:
+    with open(os.path.join(run, alias + ".qwen"), "w") as q:
+        json.dump([os.environ.get("OXE_QWEN4_ONLINE_DISTILL"),os.environ.get("OXE_QWEN4_ONLINE_DISTILL_SAVE")],q)
     json.dump([args, os.environ.get("OXE_FAIR_QUANTUM_MS"), os.environ.get("OXE_NEMO_ONLINE_DISTILL"), os.environ.get("OXE_NEMO_ONLINE_DISTILL_SAVE")], f)
 mode = "endless" if "endless" in alias else ("slow" if "slow" in alias else "stream")
 
@@ -1348,6 +1350,40 @@ fn use_fails_closed_without_local_server() {
 }
 
 #[test]
+fn default_auto_reaches_configured_servers_and_reset_preserves_base() {
+    let f = Fixture::new(&[("demo", "")]);
+    let base = f.root.join("base.oxvd01");
+    let saved = f.root.join(".cache/oxe/vdraft/qwen4-35b-a3b.oxvd01");
+    std::fs::create_dir_all(saved.parent().unwrap()).unwrap();
+    std::fs::write(&base, []).unwrap();
+    std::fs::write(&saved, []).unwrap();
+    let settings = |args: &[&str]| {
+        let out = Command::new(OXE)
+            .env_clear()
+            .env("HOME", &f.root)
+            .arg("settings")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{:?}", out.stderr);
+    };
+    settings(&["reset-drafter"]);
+    assert!(!saved.exists() && base.exists());
+    settings(&["set", "online_distill", "off"]);
+    settings(&["set", "online_distill", "auto"]);
+    let mut cmd = f.command();
+    cmd.env("OXE_QWEN4_VTCM_DRAFTER", &base)
+        .env("OXE_NEMO_VTCM_DRAFTER", &base);
+    let _serve = f.start_command(cmd);
+    assert_eq!(chat(f.listen, "demo").0, 200);
+    let read = |suffix| {
+        serde_json::from_slice::<Value>(&std::fs::read(f.marker("demo", suffix)).unwrap()).unwrap()
+    };
+    assert_eq!(read(".qwen"), json!(["auto", saved]));
+    assert_eq!(read(".args")[2], "auto");
+}
+
+#[test]
 fn shared_settings_and_explicit_overrides_reach_the_child() {
     for (setting, env, flag, expected, limit) in [
         ("off", None, None, Some("0"), 1),
@@ -1369,7 +1405,7 @@ fn shared_settings_and_explicit_overrides_reach_the_child() {
             assert!(out.status.success(), "{:?}", out.stderr);
             serde_json::from_slice::<Value>(&out.stdout).unwrap()
         };
-        assert_eq!(settings(&[])["online_distill"], false);
+        assert_eq!(settings(&[])["online_distill"], Value::Null);
         settings(&["set", "online_distill", setting]);
         let enabled = matches!(setting, "true" | "on");
         assert_eq!(settings(&[])["online_distill"], enabled);
@@ -1384,7 +1420,8 @@ fn shared_settings_and_explicit_overrides_reach_the_child() {
         let mut cmd = f.command();
         if let Some(ms) = env {
             cmd.env("OXE_FAIR_QUANTUM_MS", ms)
-                .env("OXE_NEMO_ONLINE_DISTILL", "0");
+                .env("OXE_NEMO_ONLINE_DISTILL", "0")
+                .env("OXE_QWEN4_ONLINE_DISTILL", "0");
         }
         if let Some(ms) = flag {
             cmd.args(["--fair-quantum-ms", ms]);
@@ -1404,6 +1441,14 @@ fn shared_settings_and_explicit_overrides_reach_the_child() {
         assert_eq!(
             save.map(PathBuf::from),
             (enabled && env.is_none()).then(|| f.root.join(".cache/oxe/nemo/drafter.oxvd01"))
+        );
+        let (mode, path): (Option<String>, Option<PathBuf>) =
+            serde_json::from_slice(&std::fs::read(f.marker("demo", ".qwen")).unwrap()).unwrap();
+        assert_eq!(mode.as_deref(), env.map(|_| "0").or(enabled.then_some("1")));
+        assert_eq!(
+            path,
+            (enabled && env.is_none())
+                .then(|| f.root.join(".cache/oxe/vdraft/qwen4-35b-a3b.oxvd01"))
         );
         assert_eq!(forwarded.as_deref(), env);
         assert_eq!(

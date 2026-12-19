@@ -173,6 +173,10 @@ impl Nano {
 }
 impl Engine for Nano {
     type Snapshot = nemoexp::Snapshot;
+    #[cfg(feature = "npu-prefill")]
+    fn set_distill_mode(&mut self, mode: crate::engine::FastMode) {
+        self.inner.set_distill_fast(mode.is_fast());
+    }
     fn admit_request(&mut self, _prompt: usize, _predict: i64) -> Result<()> {
         self.inner.begin_request();
         self.episodes.rebuild(self.inner.tokens());
@@ -183,6 +187,10 @@ impl Engine for Nano {
     }
     fn record_sampling(&mut self, elapsed: std::time::Duration) {
         self.inner.record_sampling(elapsed)
+    }
+    #[cfg(feature = "npu-prefill")]
+    fn finish_decode(&mut self) {
+        self.inner.finish_distill();
     }
     fn report_stats(&self) {
         eprintln!("oxe-server: Nano {}", self.inner.stats())

@@ -52,7 +52,7 @@ hyperdrive = ["model/hyperdrive", "qwen4exp?/hyperdrive"]
 npu-prefill = ["model/npu-prefill", "dep:oxn", "nemoexp/npu-prefill"]
 npu-device = ["npu-prefill", "model/npu-device", "oxn/device", "image-flow/npu-device", "nemoexp/npu-device"]
 # --engine flash: Qwen3.8-Flash-Next (links the production ggml objects, see crates/qwen4exp)
-flash = ["dep:qwen4exp"]
+flash = ["dep:qwen4exp", "nemoexp/vdraft"]
 flash-npu = ["flash", "npu-prefill", "qwen4exp/npu-prefill"]
 flash-npu-device = ["flash-npu", "npu-device", "qwen4exp/npu-device"]
 
