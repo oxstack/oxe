@@ -1,12 +1,22 @@
-//! Wall times include the output head and teacher catch-up. Unmeasured widths
-//! use a linear marginal cost until the corresponding burst has been seen.
+//! Width costs exclude replay and teacher work, which depend on the kept prefix.
+#[derive(Default, Clone, Copy)]
+struct Position {
+    attempted: f64,
+    passed_gate: f64,
+    verified: f64,
+    accepted: f64,
+    confidence: f64,
+    draft: f64,
+}
+
 #[derive(Default, Clone, Copy)]
 pub(super) struct Controller {
     verify: [f64; 8],
-    draft: f64,
-    hits: f64,
-    trials: f64,
+    positions: [Position; 3],
+    teacher: f64,
+    replay: f64,
     skipped: usize,
+    probes: usize,
 }
 
 fn update(slot: &mut f64, sample: f64) {
@@ -18,33 +28,13 @@ fn update(slot: &mut f64, sample: f64) {
 }
 
 impl Controller {
-    pub fn observe(
-        &mut self,
-        rows: usize,
-        verify: f64,
-        attempts: usize,
-        draft: f64,
-        proposed: usize,
-        accepted: usize,
-    ) {
-        update(&mut self.verify[rows - 1], verify);
-        if attempts > 0 {
-            update(&mut self.draft, draft / attempts as f64);
-        }
-        // Rows beyond the first miss never had a conditional trial.
-        if proposed > 0 {
-            self.hits = 0.8 * self.hits + accepted as f64;
-            self.trials = 0.8 * self.trials + proposed.min(accepted + 1) as f64;
-        }
-    }
-
     fn cost(&self, d: usize) -> f64 {
         let measured = self.verify[d];
         if measured > 0. {
             return measured;
         }
         let Some(i) = self.verify.iter().position(|&v| v > 0.) else {
-            return 1.;
+            return 1. + d as f64 / 6.;
         };
         let base = self.verify[i];
         let slope = (i + 1..8)
@@ -55,35 +45,105 @@ impl Controller {
         base + (d as f64 - i as f64) * slope
     }
 
-    pub fn acceptance(&self) -> Option<f64> {
-        (self.trials > 0.).then(|| self.hits / self.trials)
+    pub fn attempt(&mut self, i: usize, ms: f64, passed: bool) {
+        let p = &mut self.positions[i];
+        update(&mut p.draft, ms);
+        p.attempted = 0.9 * p.attempted + 1.;
+        p.passed_gate = 0.9 * p.passed_gate + f64::from(passed);
     }
 
-    pub fn next(&mut self) -> usize {
-        let Some(p) = self.acceptance() else { return 3 };
-        if p >= 0.65 {
-            return 3;
+    pub fn observe(&mut self, width: usize, ms: f64, confidence: &[f64], hits: usize) {
+        update(&mut self.verify[width - 1], ms);
+        // A miss censors all later proposals, even though we paid for them.
+        for (i, &prob) in confidence.iter().take(hits + 1).enumerate() {
+            let p = &mut self.positions[i];
+            p.verified = 0.9 * p.verified + 1.;
+            p.accepted = 0.9 * p.accepted + f64::from(i < hits);
+            p.confidence = 0.9 * p.confidence + prob;
+        }
+    }
+
+    pub fn teacher(&mut self, ms_per_row: f64) {
+        update(&mut self.teacher, ms_per_row);
+    }
+    pub fn replay(&mut self, ms: f64) {
+        update(&mut self.replay, ms);
+    }
+
+    pub fn calibrated(&self, i: usize, prob: f64) -> f64 {
+        let p = self.positions[i];
+        // Shrink the observed calibration error toward zero on sparse trials.
+        (prob + (p.accepted - p.confidence) / (4. + p.verified)).clamp(0., 1.)
+    }
+
+    pub fn worth_verifying(&self, i: usize, survival: f64) -> bool {
+        survival > ((self.cost(i + 1) - self.cost(i)) / self.cost(0)).clamp(0., 1.)
+    }
+
+    pub fn next(&mut self, max: usize, initial: usize) -> usize {
+        if self.verify.iter().all(|&v| v == 0.) {
+            return initial.min(max);
+        }
+        // Sample plain verification once before relying on extrapolated
+        // widths. A confidence veto may already have supplied this sample.
+        if self.verify[0] == 0. {
+            return 0;
         }
         let mut best = 0;
-        let mut rate = 1. / self.cost(0);
-        let mut expected = 1.;
-        for d in 1..=if p < 0.35 { 1 } else { 3 } {
-            expected += p.powi(d as i32);
-            let candidate = expected / (self.cost(d) + self.draft * d as f64);
+        let mut rate = 1. / (self.cost(0) + self.teacher);
+        let mut commits = 1.;
+        let mut cost = self.cost(0);
+        let mut reached = 1.;
+        let mut matched = 1.;
+        for (i, p) in self.positions.iter().take(max).enumerate() {
+            // Drafting only depends on earlier gates. Each passed gate
+            // replaces the preceding width in the verifier cost mixture.
+            let draft = if p.draft > 0. {
+                p.draft
+            } else {
+                self.positions[0].draft
+            };
+            cost += reached * draft;
+            reached *= if p.attempted > 0. {
+                p.passed_gate / p.attempted
+            } else {
+                1.
+            };
+            cost += reached * (self.cost(i + 1) - self.cost(i));
+            let a = if p.verified > 0. {
+                p.accepted / p.verified
+            } else {
+                0.5
+            };
+            cost += reached * matched * (1. - a) * self.replay;
+            matched *= a;
+            let extra = reached * matched;
+            commits += extra;
+            // The anchor teacher row is already paid for by the first draft.
+            cost += extra * self.teacher;
+            let candidate = commits / cost;
             if candidate > rate {
-                best = d;
+                best = i + 1;
                 rate = candidate;
             }
         }
-        // Probe periodically so a hard span cannot disable MTP permanently.
-        if best == 0 && self.skipped < 3 {
-            self.skipped += 1;
-            return 0;
+        if best == max {
+            self.skipped = 0;
+            self.probes = 0;
+            return best;
+        }
+        self.skipped += 1;
+        if self.skipped <= 8 << self.probes.min(4) {
+            return best;
         }
         self.skipped = 0;
-        best.max(1)
+        self.probes += 1;
+        if best == 0 && max >= 2 && self.positions[0].accepted > 0. && self.probes.is_multiple_of(4)
+        {
+            return 2;
+        }
+        best + 1
     }
-
     pub fn profitable(&self, d: usize, expected: f64, probability: f64) -> bool {
         self.verify.iter().all(|&v| v == 0.)
             || (expected + probability) * self.cost(d) > expected * self.cost(d + 1)
@@ -91,22 +151,48 @@ impl Controller {
 }
 
 #[test]
-fn conditional_depth_and_recovery() {
-    let mut c = Controller::default();
-    for i in 0..4 {
-        c.observe(i + 1, 33. + 5. * i as f64, i, i as f64, i, 0);
+fn measured_economics() {
+    let mut c = Controller {
+        verify: [50., 58., 66., 74., 0., 0., 0., 0.],
+        ..Default::default()
+    };
+    for i in 0..20 {
+        c.attempt(0, 12., i % 4 == 0);
+        if i % 4 == 0 {
+            c.observe(2, 58., &[0.3], usize::from(i == 0));
+        }
     }
-    assert_eq!([c.next(), c.next(), c.next(), c.next()], [0, 0, 0, 1]);
-    for _ in 0..10 {
-        c.observe(4, 48., 3, 3., 3, 3);
+    assert!(c.worth_verifying(0, 0.25));
+    assert!(!c.worth_verifying(0, 0.15));
+    assert_eq!(c.next(3, 3), 0);
+    let probes: Vec<_> = (0..256).map(|_| c.next(3, 3)).filter(|&d| d > 0).collect();
+    assert_eq!(probes, [1, 1, 1, 2, 1]);
+    c.verify = [76., 82., 88., 94., 0., 0., 0., 0.];
+    for p in &mut c.positions {
+        *p = Position {
+            attempted: 10.,
+            passed_gate: 10.,
+            verified: 10.,
+            accepted: 9.,
+            draft: 12.,
+            ..Default::default()
+        };
     }
-    assert_eq!(c.next(), 3);
+    assert_eq!(c.next(3, 3), 3);
+    assert_eq!(c.next(1, 3), 1);
+    c.verify[3] = 500.;
+    for p in &mut c.positions {
+        p.accepted = 6.5;
+    }
+    assert_eq!(c.next(3, 3), 2);
+    c.positions[1].accepted = 0.;
+    assert_eq!(c.next(3, 3), 1);
+}
+
+#[test]
+fn censor_after_miss() {
     let mut c = Controller::default();
-    c.observe(4, 48., 3, 3., 3, 1);
-    assert_eq!(c.acceptance(), Some(0.5));
-    assert_eq!(c.next(), 2);
-    c.observe(1, 20., 0, 0., 0, 0);
-    c.observe(2, 40., 1, 1., 0, 0);
-    c.observe(3, 47., 2, 2., 0, 0);
-    assert_eq!(c.next(), 0);
+    c.observe(4, 50., &[0.9; 3], 1);
+    assert_eq!(c.positions.map(|p| p.verified), [1., 1., 0.]);
+    assert_eq!(c.positions.map(|p| p.accepted), [1., 0., 0.]);
 }
