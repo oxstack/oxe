@@ -1,0 +1,85 @@
+# Two-node Nano inference
+
+The library exposes one coordinator and one worker per session. Both hosts need
+the same verified Nano checkpoint at startup. Assign the same mode, context and
+`OXE_NEMO_DENSE_QUANT` setting to both. Set `OXE_NEMO_DENSE_QUANT=q8_0`
+on both peers for compact inference, including the expert-only worker.
+`OXE_NEMO_THREADS` controls each node's persistent CPU pool. Use the **available** budget on each host in bytes, accounting for
+other processes and cgroup limits. Linux also clamps this budget to
+`MemAvailable` and the remaining space under each visible cgroup v2
+`memory.max` limit, including parent groups. Each node checks its budget before loading
+weights, including a 3 GiB reserve and a conservative KV allowance. A partition
+that cannot fit fails at startup. There is no streaming fallback.
+
+* With `Mode::LayerSplit { split: 20 }`, A embeds and runs blocks 0 through 19.
+  B runs blocks 20 through 39, readout, the vocabulary head and MTP. B also
+  needs the embedding for MTP. Each input position carries 36,864 bytes of
+  FP32 residuals plus framing and token metadata. The first position and batch
+  length identify a contiguous range.
+* Use `Mode::FromEnv` to select expert ownership with
+  `OXE_NEMO_FLEET_OWNERSHIP`. The default `split:208` is equivalent to
+  `Mode::LatentExpertParallel { first_remote: 208 }`. A owns experts 0–207
+  and all dense weights. B owns experts 208–511. All 29 banks count toward
+  admission, including the MTP bank. B needs 27.44 GiB for these experts
+  alone, plus the reserve. A larger cut shifts memory pressure toward A.
+* With `whole:16`, B owns the first 16 trunk MoE banks (25.5 GiB) and A
+  owns the remaining 12 plus MTP. Choose 1–16 banks. Admission rejects
+  either partition if it cannot fit. To mix strategies, pass
+  `Mode::Planned(Arc::new(plan))` with a `FleetPlan` indexed by model
+  block (0–39 for the trunk, 40 for MTP). Set each MoE entry to
+  `Local`, `RemoteWholeLayer` or `SplitAt(k)`. Non-MoE entries are unused.
+
+## Expert wire sizes
+
+Each trunk MoE block with remote work uses one request and one response
+for 1–8 positions, at most 28 exchanges per verification window. MTP
+proposals are separate. Each request carries all ten router ranks per
+position. B groups repeated IDs for parallel evaluation. Split replies
+contain one FP32 vector per remote route, ordered by position then rank.
+Whole-bank replies contain one rank-ordered weighted sum per position.
+
+| Positions | Request bytes | Split reply bytes at 6 remote routes per position | Whole-bank reply bytes |
+| --- | ---: | ---: | ---: |
+| 1 | 3,213 | 18,485 | 3,125 |
+| 4 | 12,669 | 73,781 | 12,341 |
+| 8 | 25,277 | 147,509 | 24,629 |
+
+Sizes include the 17-byte header and 32-byte HMAC per frame. Each request
+adds 12 bytes plus 3,072 latent bytes and 80 routing bytes per position.
+Replies add a 4-byte tag and 3,072 bytes per vector. Split counts depend
+on routing. These figures exclude session setup and transport overhead.
+
+## Embedding the executor
+
+1. Call `nemoexp::mesh_fleet::Node::open(path, context, available, mode, worker)`
+   with `worker = false` on A and `true` on B.
+2. Create an `oxe_mesh::nemo::Link::new(stream, key, worker)` on each side.
+   Supply a fresh shared 32-byte session secret bound to the checkpoint
+   digest, partition, quantization, context and peer identities through your authenticated
+   control channel. Never reuse the key. Frame authentication uses HMAC-SHA256,
+   protocol version, direction and a shared sequence counter. Version 2
+   derives the frame key from fresh 32-byte challenges from both peers.
+   The authenticated handshake checks dense quantization, a floating-point
+   math probe, context and layout. The probe detects differing results on
+   fixed inputs and cannot certify all possible math library differences. TCP is plaintext.
+   Set TCP deadlines and TCP_NODELAY. For encrypted transport use
+   `Quic(handle, send, recv)` on an authenticated iroh bidirectional stream.
+   Keep the connection and multithreaded Tokio runtime alive and run inference
+   on blocking threads. The caller owns transport timeouts and cancellation.
+3. Keep both nodes mutable. Run `node.serve(link)` on B for each accepted
+   connection and call `node.connect(link)` concurrently on A. Call
+   `fleet.prefill(prompt)` for the final logits. Select a seed from those logits.
+4. For greedy decoding, call `fleet.propose(seed)` then `fleet.greedy(&proposal)`.
+   Emit the returned number of accepted inputs and use the returned target
+   winner as the next seed. To skip MTP, pass just the seed to greedy.
+   For explicit stop handling, use `fleet.verify(&proposal)` and
+   `fleet.commit(keep)` instead. The caller must check draft tokens against
+   the preceding target rows before accepting them. Full logits cost 1 MiB
+   per position on the layer link. Only one window of up to eight inputs
+   may be pending. Commit zero to roll back the whole window.
+5. Call `fleet.close()` after settling the final window. On transport failure,
+   drop the fleet, reconnect with fresh links and replay the committed prefix.
+   Both nodes retain the loaded weights. Each worker serves one session at a time.
+
+The parity tests use synthetic weights over TCP and QUIC loopback. They do not measure
+95B checkpoint fit, physical memory bandwidth or throughput on Snapdragon.

@@ -6,6 +6,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
+ring = "0.17"
 iroh = { version = "=1.7.0", default-features = false, features = ["tls-ring-ml-kem"] }
 serde = { version = "1", features = ["derive"] }
 serde_json.workspace = true
