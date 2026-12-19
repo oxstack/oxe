@@ -244,6 +244,7 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_NEMO_GDP_PREFIX", Kind::Bool01),
     ("OXE_NEMO_MTP_MAX_DEPTH", Kind::Uint(1, 7)),
     ("OXE_NEMO_SAM_MAX_DRAFT", Kind::Uint(0, u64::MAX)),
+    ("OXE_NEMO_LAST_LAYER_TAIL", Kind::Bool01),
     ("OXE_NEMO_MTP_2BIT_SCREEN", Kind::Bool01),
     ("OXE_NEMO_MTP_2BIT_K", Kind::Uint(8, 256)),
     ("OXE_NEMO_MTP_Q4", Kind::Bool01),
