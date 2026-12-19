@@ -38,6 +38,10 @@ static inline bool fg_wave3_enabled() {
     }();
     return enabled;
 }
+extern "C" void fg_qsa_decode_f32(const void *, const void *, float *, int64_t, float);
+#ifdef __ARM_FEATURE_FP16_FML
+extern "C" decltype(fg_qsa_decode_f32) fg_qsa_decode_f16;
+#endif
 extern "C" void fg_w3_slab(float *, float *, const float *, const float *, const float *,
                            const float *, float *, float *, float, float, float);
 extern "C" decltype(fg_w3_slab) fg_w3_stream;
@@ -2288,7 +2292,12 @@ static void fg_qsa_select_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     static_assert(IDX_D == 128 && IDX_H == 4 && KPOOL == 4 && FG_GRAPH_SLOTS == 25);
     auto shared_prefix = [&](int64_t begin, int64_t end, int64_t b, const int64_t * valid,
                              const uint16_t * const * masks, const auto & queries, float * scores) {
-        if ((b < 2 && !bounds) || b > FG_GRAPH_SLOTS || begin >= end || !is_pk_contig ||
+#ifdef FG_WAVE3
+        const bool decode = b == 1 && fg_wave3_enabled();
+#else
+        constexpr bool decode = false;
+#endif
+        if ((b < 2 && !bounds && !decode) || b > FG_GRAPH_SLOTS || begin >= end || !is_pk_contig ||
             pooled_st->nb[1] != IDX_D * sizeof(uint16_t)) return begin;
 #if defined(__ARM_FEATURE_FP16_FML)
         constexpr bool half = true;
@@ -2307,7 +2316,7 @@ static void fg_qsa_select_op(ggml_tensor * dst, int ith, int nth, void * ud) {
             pm[n] = masks[j];
             dst_rows[n++] = scores + j * n_pool + begin;
         }
-        if (n == 0 || (n < 2 && !bounds)) return begin;
+        if (n == 0 || (n < 2 && !bounds && !decode)) return begin;
         // Each completed pool i is represented by its last cell, 4*i+3.
         // Leave padding, additive bias and partially visible suffixes to the
         // original scorer. Never read beyond the physical pk_l allocation.
@@ -2324,6 +2333,19 @@ static void fg_qsa_select_op(ggml_tensor * dst, int ith, int nth, void * ud) {
         if (bounds && begin % FG_QSA_BLOCK == 0 && full - begin >= 2 * n_top_pool &&
             fg_qsa_shared_scores(keys, full - begin, rows, half, dst_rows, n,
                                  bounds + begin / FG_QSA_BLOCK, n_top_pool)) return full;
+#ifdef FG_WAVE3
+        // Leave partial groups, remapped cells and nonzero masks to the
+        // per-key loop. The bounds directory keeps first choice above.
+        if (decode && stop - begin >= 4) {
+            const int64_t count = (stop - begin) & ~int64_t(3);
+#ifdef __ARM_FEATURE_FP16_FML
+            fg_qsa_decode_f16(keys, rows[0], dst_rows[0], count, inv_sqrt_d);
+#else
+            fg_qsa_decode_f32(keys, rows[0], dst_rows[0], count, inv_sqrt_d);
+#endif
+            return begin + count;
+        }
+#endif
         return n >= 2 && fg_qsa_shared_scores(keys, stop - begin, rows, half, dst_rows, n, nullptr, 0)
             ? stop : begin;
     };
@@ -23676,6 +23698,34 @@ int fg_selftest_v0517_parity(int nth) {
 //      p0 = 5118 (sparse QSA) vs sequential Plain T = 1 along every node's ancestor path — Q8_0 V & Q4_0 V
 //   4. Compact remapped paged-KV logical-position parity (`phys_to_raw_pos`) — Q8_0 V & Q4_0 V
 int fg_selftest_v0518_qsa_0ulp(int nth) {
+#ifdef FG_WAVE3
+    // Exercise both query precisions directly, including a second group
+    // of keys and an output canary beyond the worker's range.
+    if (fg_wave3_enabled()) {
+        float16_t keys[8][IDX_D], half[IDX_H][IDX_D];
+        float query[IDX_H][IDX_D], scores[9] = {};
+        const float * rows[] = {query[0], query[1], query[2], query[3]};
+        const float scale = 1.0f / sqrtf((float) IDX_D);
+        for (int h = 0; h < IDX_H; ++h)
+            for (int i = 0; i < IDX_D; ++i)
+                half[h][i] = query[h][i] = sinf(float(h * IDX_D + i));
+        for (int k = 0; k < 8; ++k)
+            for (int i = 0; i < IDX_D; ++i)
+                keys[k][i] = cosf(float(k * IDX_D + i));
+        fg_qsa_decode_f32(keys, query, scores, 8, scale);
+        for (int k = 0; k < 8; ++k) {
+            float expected = fg_qsa_score_key_f16(reinterpret_cast<const ggml_fp16_t *>(keys[k]), rows, scale);
+            if (memcmp(&expected, scores + k, sizeof(float)) || scores[8] != 0) return 1;
+        }
+#ifdef __ARM_FEATURE_FP16_FML
+        fg_qsa_decode_f16(keys, half, scores, 8, scale);
+        for (int k = 0; k < 8; ++k) {
+            float expected = fg_qsa_score_key_f16_fml(keys[k], half, scale);
+            if (memcmp(&expected, scores + k, sizeof(float)) || scores[8] != 0) return 1;
+        }
+#endif
+    }
+#endif
     if (nth < 1) nth = 1;
     constexpr int64_t DK = HEAD_D;
     constexpr int64_t NH = 16;

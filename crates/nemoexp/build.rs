@@ -1,6 +1,10 @@
 fn main() {
     use std::env::var;
     println!("cargo:rustc-check-cfg=cfg(nemo_asm)");
+    println!("cargo:rustc-check-cfg=cfg(nemo_graph_asm)");
+    println!("cargo:rerun-if-changed=src/gdp.S");
+    println!("cargo:rerun-if-changed=src/graph/dsa.S");
+    println!("cargo:rerun-if-changed=../kernels-sys/csrc/oxe_asm_macros.h");
     println!("cargo:rustc-check-cfg=cfg(nemo_screen_asm)");
     println!("cargo:rerun-if-changed=src/mtp_screen.S");
     println!("cargo:rerun-if-env-changed=OXE_ASM_KERNELS");
@@ -17,6 +21,13 @@ fn main() {
             .flag("-march=armv8.2-a+dotprod")
             .compile("nemo_screen");
         println!("cargo:rustc-cfg=nemo_screen_asm");
+        if matches!(var("CARGO_CFG_TARGET_OS").as_deref(), Ok("linux" | "macos")) {
+            cc::Build::new()
+                .file("src/gdp.S")
+                .file("src/graph/dsa.S")
+                .compile("nemo_graph");
+            println!("cargo:rustc-cfg=nemo_graph_asm");
+        }
         if var("CARGO_CFG_TARGET_OS").as_deref() != Ok("linux") {
             return;
         }
