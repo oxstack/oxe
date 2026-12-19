@@ -392,6 +392,7 @@ impl Readers {
             ring: readers.install(|| io_uring::IoUring::new(512).ok()),
             #[cfg(target_os = "linux")]
             registered: None,
+            #[cfg(target_os = "linux")]
             pinned_io: io_mask.is_some(),
             readers: Arc::new(readers),
         })
