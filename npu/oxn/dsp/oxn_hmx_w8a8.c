@@ -1492,6 +1492,7 @@ struct w8a8_combine_job {
     int            first_kblk;
     int            ycol;
     int            swiglu;
+    const uint8_t *relu2_lut;
     uint32_t       h_stride_tiles;
     int            static_split;
     atomic_uint    next_tile;
@@ -1509,6 +1510,21 @@ static inline uint32_t w8a8_claim_tile(atomic_uint *next, uint32_t idx,
                                       uint32_t striped, uint32_t total) {
     if (idx < striped || striped == total) return idx;
     return striped + atomic_fetch_add_explicit(next, 1u, memory_order_relaxed);
+}
+
+/* Gather stores directly over the final FP16 tile in VTCM. The signed
+ * max folds all sign-bit-set patterns to index zero. Mu is length minus one. */
+static __attribute__((noinline)) void oxn_hvx_w8a8_relu2_2tiles(
+        uint16_t *dst0, uint16_t *dst1, const uint8_t *lut) {
+    for (unsigned t = 0; t < (dst1 ? 2u : 1u); ++t) {
+        HVX_Vector *dst = (HVX_Vector *)(t ? dst1 : dst0);
+        #pragma unroll(4)
+        for (unsigned i = 0; i < 16u; ++i) {
+            HVX_Vector idx = Q6_Vh_vmax_VhVh(dst[i], Q6_V_vzero());
+            HVX_Vector off = Q6_Vh_vasl_VhR(idx, 1);
+            Q6_vgather_ARMVh(dst + i, (uintptr_t)lut, OXN_W8A8_LUT_BYTES - 1u, off);
+        }
+    }
 }
 
 static __attribute__((noinline)) void w8a8_combine_worker(void *arg, uint32_t tid, uint32_t nw) {
@@ -1598,11 +1614,11 @@ static __attribute__((noinline)) void w8a8_combine_worker(void *arg, uint32_t ti
             const uint32_t r32_1 = r32_0 + 1u;
             dst0 = j->y_fp16 + (j->ycol
                 ? ((size_t)c * R32 + r32_0) * OXN_TILE_ELMS
-                : ((size_t)r32_0 * Cb + c) * OXN_TILE_ELMS);
+                : ((size_t)r32_0 * j->h_stride_tiles + c) * OXN_TILE_ELMS);
             if (r32_1 < R32) {
                 dst1 = j->y_fp16 + (j->ycol
                     ? ((size_t)c * R32 + r32_1) * OXN_TILE_ELMS
-                    : ((size_t)r32_1 * Cb + c) * OXN_TILE_ELMS);
+                    : ((size_t)r32_1 * j->h_stride_tiles + c) * OXN_TILE_ELMS);
             }
         }
 
@@ -1611,6 +1627,8 @@ static __attribute__((noinline)) void w8a8_combine_worker(void *arg, uint32_t ti
         } else {
             const uint8_t *o2 = j->out2 + (size_t)idx * OXN_W8A8_OUT_BYTES;
             oxn_hvx_w8a8_combine_3pass_out(acc, dst0, dst1, o0, o1, o2, as, ws, j->first_kblk);
+            if (dst0 && j->relu2_lut)
+                oxn_hvx_w8a8_relu2_2tiles(dst0, dst1, j->relu2_lut);
         }
     }
 }
@@ -1733,7 +1751,8 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
                       const uint16_t * x_ddr, const uint8_t * w_ddr, uint16_t * y_ddr,
                       uint32_t T, uint32_t K, uint32_t O, uint32_t K_blk,
                       uint32_t flags, uint32_t shift_plus_1,
-                      int resident_edge, struct oxn_w8a8_input *prev, struct oxn_gemm_stats * st) {
+                      int resident_edge, const uint8_t *lut_ddr,
+                      struct oxn_w8a8_input *prev, struct oxn_gemm_stats * st) {
     const uint64_t t_start = w8a8_cycles();
     memset(st, 0, sizeof(*st));
 
@@ -1770,8 +1789,24 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
     const uint32_t not_    = O / 32u;
     /* A resident pair retains the original FP16 boundary. HVX workers
      * address the full activation directly, bypassing both UDMA queues. */
-    const int local_x = resident_edge && !swiglu;
-    const int local_y = resident_edge && swiglu;
+    const int relu2 = (flags & OXN_W8A8_F_RELU2T16) != 0u;
+    const int local_y = resident_edge && (swiglu || relu2);
+    const int local_x = resident_edge && !local_y;
+    uint8_t *lut = NULL;
+    uint32_t lut_reserved = 0;
+    if (relu2) {
+        if (!lut_ddr || swiglu || use_fwht || two_pass) return OXN_GEMM_EDIM;
+        /* Keep the gather region inside a single VTCM mapping page even
+         * for a partial edge or a caller-specified, unaligned cap. */
+        const uint32_t pad = ((uintptr_t)vtcm + vtcm_bytes) & (OXN_W8A8_LUT_BYTES - 1u);
+        lut_reserved = OXN_W8A8_LUT_BYTES + pad;
+        if (vtcm_bytes < lut_reserved) return OXN_GEMM_EVTCM;
+        vtcm_bytes -= lut_reserved;
+        lut = vtcm + vtcm_bytes;
+        const uint32_t n = OXN_W8A8_LUT_BYTES;
+        if (!dma_queue_push(dq, dma_make_data(lut, lut_ddr), n, n, n, 1)) return OXN_GEMM_EDMA;
+        dma_queue_pop(dq);
+    }
     const uint32_t not_out = swiglu ? (not_ >> 1) : not_;
     const uint32_t rec_b   = (uint32_t)oxn_w8a8_kblk_col_bytes(K_blk);
     const int w4 = (flags & OXN_W8A8_F_W4) != 0u;
@@ -2099,9 +2134,9 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
                     cj.act_scales = act_sc_blk;
                     cj.wt_scales  = (const float *)(w_kb + sc_off);
                     cj.scale_stride = rec_b / sizeof(float);
-                    cj.h_stride_tiles = local_y ? not_out : (Cb >> 1);
+                    cj.h_stride_tiles = local_y ? not_out : (swiglu ? Cb >> 1 : Cb);
                     cj.y_fp16 = !is_last_kb ? NULL : local_y
-                        ? y_ddr + ((size_t)r32_0 * not_out + (c0 >> 1)) * OXN_TILE_ELMS
+                        ? y_ddr + ((size_t)r32_0 * not_out + (swiglu ? c0 >> 1 : c0)) * OXN_TILE_ELMS
                         : y_fp16[yb];
                     cj.R64        = Rb64;
                     cj.R32        = R32;
@@ -2112,6 +2147,7 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
                     cj.ycol         = ycol;
                     cj.w4           = w4;
                     cj.swiglu       = swiglu;
+                    cj.relu2_lut    = lut;
                     cj.static_split = (use_pool && !t0_hvx);
                     atomic_init(&cj.next_tile, 0u);
                     if (use_pool) {
@@ -2430,9 +2466,9 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
                 cj.act_scales = act_scales + (size_t)kb * Rb64 * 64u;
                 cj.wt_scales  = (const float *)(wbuf[wb] + sc_off);
                 cj.scale_stride = rec_b / sizeof(float);
-                cj.h_stride_tiles = local_y ? not_out : (Cb >> 1);
+                cj.h_stride_tiles = local_y ? not_out : (swiglu ? Cb >> 1 : Cb);
                 cj.y_fp16 = !is_last_kb ? NULL : local_y
-                    ? y_ddr + ((size_t)r32_0 * not_out + (c0 >> 1)) * OXN_TILE_ELMS
+                    ? y_ddr + ((size_t)r32_0 * not_out + (swiglu ? c0 >> 1 : c0)) * OXN_TILE_ELMS
                     : y_fp16[yb];
                 cj.R64        = Rb64;
                 cj.R32        = R32;
@@ -2443,6 +2479,7 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
                 cj.ycol         = ycol;
                 cj.w4           = w4;
                 cj.swiglu       = swiglu;
+                cj.relu2_lut    = lut;
                 cj.static_split = (use_pool && !t0_hvx);
                 atomic_store_explicit(&cj.next_tile, 0u, memory_order_relaxed);
 
@@ -2507,6 +2544,7 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
     if (t0_hvx) oxn_hvx_t0_unlock(pool);
     if (use_pool) oxn_hvx_pool_leave(pool);
 
+    st->vtcm_used += lut_reserved;
     st->pcycles = w8a8_cycles() - t_start;
     return rc;
 }

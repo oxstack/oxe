@@ -1095,6 +1095,11 @@ impl Backend for Device {
         Device::has_attn_v2(self)
     }
 
+    fn supports_w8a8_relu2(&mut self) -> bool {
+        let required = crate::CAP_GEMM_W8A8 | crate::CAP_W8A8_RELU2;
+        self.query_info_caps() & required == required
+    }
+
     fn supports_w8a8_swiglu(&mut self) -> bool {
         let caps = self.query_info_caps();
         (caps & crate::CAP_GEMM_W8A8) != 0 && (caps & crate::CAP_W8A8_SWIGLU) != 0
@@ -1160,7 +1165,12 @@ impl Backend for Device {
         })
     }
 
-    fn gemm_w8a8(&mut self, session: usize, w: &GemmW8a8Args) -> Result<GemmStats, String> {
+    fn gemm_w8a8_with_aux(
+        &mut self,
+        session: usize,
+        w: &GemmW8a8Args,
+        aux_off: u32,
+    ) -> Result<GemmStats, String> {
         if self.failed() {
             return Err("device failed or closed".into());
         }
@@ -1184,6 +1194,7 @@ impl Backend for Device {
             w.flags,
             w.shift_plus_1,
             w.vtcm_cap,
+            aux_off,
         ];
         let mut rsp = OxnRsp {
             status: 0,
