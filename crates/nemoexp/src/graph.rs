@@ -172,6 +172,43 @@ pub(crate) struct GdpScratch {
     heads: Row,
 }
 
+fn conv_row(input: [&[f32]; 4], kernel: &[f32], out: &mut [f32]) {
+    let [a, b, c, d] = input;
+    #[cfg(not(target_arch = "aarch64"))]
+    let start = 0;
+    #[cfg(target_arch = "aarch64")]
+    let mut start = 0;
+    #[cfg(target_arch = "aarch64")]
+    {
+        use core::arch::aarch64::*;
+        assert!(input.iter().all(|r| r.len() >= out.len()) && kernel.len() / 4 >= out.len());
+        for block in out.as_chunks_mut::<16>().0 {
+            // SAFETY: each group reads four channels and 16 interleaved
+            // coefficients within this checked block. No horizontal reductions.
+            unsafe {
+                for j in (0..16).step_by(4) {
+                    let i = start + j;
+                    let k = vld4q_f32(kernel.as_ptr().add(4 * i));
+                    let mut v = vmulq_f32(vld1q_f32(a.as_ptr().add(i)), k.0);
+                    v = vaddq_f32(v, vmulq_f32(vld1q_f32(b.as_ptr().add(i)), k.1));
+                    v = vaddq_f32(v, vmulq_f32(vld1q_f32(c.as_ptr().add(i)), k.2));
+                    v = vaddq_f32(v, vmulq_f32(vld1q_f32(d.as_ptr().add(i)), k.3));
+                    vst1q_f32(block.as_mut_ptr().add(j), v);
+                }
+            }
+            for v in block {
+                *v *= sig(*v);
+            }
+            start += 16;
+        }
+    }
+    for (i, dst) in out.iter_mut().enumerate().skip(start) {
+        let k = &kernel[4 * i..];
+        let v = a[i] * k[0] + b[i] * k[1] + c[i] * k[2] + d[i] * k[3];
+        *dst = v * sig(v);
+    }
+}
+
 // Update a state row before using it in the next ordered projection.
 // No other row depends on it until the projection is complete.
 fn decay_project(state: &mut [f32], decay: f32, key: &[f32], out: &mut [f32]) {
@@ -320,12 +357,7 @@ impl Gdp {
             .par_chunks_mut(n)
             .enumerate()
             .for_each(|(t, row)| {
-                let [a, b, c, d] = [t, t + 1, t + 2, t + 3].map(history);
-                for (i, dst) in row.iter_mut().enumerate() {
-                    let k = &kernel[4 * i..];
-                    let v = a[i] * k[0] + b[i] * k[1] + c[i] * k[2] + d[i] * k[3];
-                    *dst = v * sig(v);
-                }
+                conv_row([t, t + 1, t + 2, t + 3].map(history), kernel, row);
             });
         self.oldest = (self.oldest + rows) % 3;
         for (i, row) in buf.raw.rchunks_exact(n).take(3).enumerate() {
@@ -407,15 +439,10 @@ impl Gdp {
         };
         let mut mixed = vec![0.; n * deltas.len()];
         mixed.par_chunks_mut(n).enumerate().for_each(|(t, row)| {
-            let [a, b, c, d] = [t, t + 1, t + 2, t + 3].map(history);
-            row.par_iter_mut()
-                .with_min_len(512)
-                .enumerate()
-                .for_each(|(i, dst)| {
-                    let k = &kernel[4 * i..];
-                    let v = a[i] * k[0] + b[i] * k[1] + c[i] * k[2] + d[i] * k[3];
-                    *dst = v * sig(v)
-                });
+            let input = [t, t + 1, t + 2, t + 3].map(history);
+            row.par_chunks_mut(512).enumerate().for_each(|(i, block)| {
+                conv_row(input.map(|r| &r[i * 512..]), &kernel[i * 2048..], block);
+            });
         });
         // A speculative scratch bank may contain unrelated history. Copy
         // only surviving slots from the snapshot, preserving physical indices.
@@ -725,18 +752,79 @@ impl DsaStage {
     }
 }
 
+// Keys stay in selection order. Only independent output channels share a vector.
+#[inline]
+fn add_value(out: &mut [f32], weight: f32, value: &[f32]) {
+    #[cfg(not(target_arch = "aarch64"))]
+    let start = 0;
+    #[cfg(target_arch = "aarch64")]
+    let mut start = 0;
+    #[cfg(target_arch = "aarch64")]
+    {
+        use core::arch::aarch64::*;
+        for (dst, src) in out
+            .as_chunks_mut::<16>()
+            .0
+            .iter_mut()
+            .zip(value.as_chunks::<16>().0)
+        {
+            // SAFETY: both arrays have 16 elements, and dst is exclusive.
+            unsafe {
+                let w = vdupq_n_f32(weight);
+                for j in (0..16).step_by(4) {
+                    let ptr = dst.as_mut_ptr().add(j);
+                    let prod = vmulq_f32(w, vld1q_f32(src.as_ptr().add(j)));
+                    vst1q_f32(ptr, vaddq_f32(vld1q_f32(ptr), prod));
+                }
+            }
+            start += 16;
+        }
+    }
+    for (dst, &v) in out[start..].iter_mut().zip(&value[start..]) {
+        *dst += weight * v;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn score_tile(head: &[f32], tile: &[f32]) -> [f32; LANES] {
+    use core::arch::aarch64::*;
+    let mut sums = [0.; LANES];
+    // SAFETY: each channel and the destination contain exactly four vectors.
+    unsafe {
+        let mut acc = [vdupq_n_f32(-0.); 4];
+        for (&q, channel) in head.iter().zip(tile.as_chunks::<16>().0) {
+            let q = vdupq_n_f32(q);
+            for (j, sum) in acc.iter_mut().enumerate() {
+                let k = vld1q_f32(channel.as_ptr().add(4 * j));
+                *sum = vaddq_f32(*sum, vmulq_f32(q, k));
+            }
+        }
+        for (j, v) in acc.into_iter().enumerate() {
+            vst1q_f32(sums.as_mut_ptr().add(4 * j), v);
+        }
+    }
+    sums
+}
+
 fn ordered_scores_wide(head: &[f32], keys: &[f32], n: usize) -> Row {
     let mut scores = Vec::with_capacity(n.next_multiple_of(LANES));
     for tile in keys
         .chunks_exact(head.len() * LANES)
         .take(n.div_ceil(LANES))
     {
-        let mut sums = [-0.0f32; LANES];
-        for (&q, channel) in head.iter().zip(tile.as_chunks::<LANES>().0) {
-            for (sum, &k) in sums.iter_mut().zip(channel) {
-                *sum += q * k;
+        #[cfg(target_arch = "aarch64")]
+        let sums = score_tile(head, tile);
+        #[cfg(not(target_arch = "aarch64"))]
+        let sums = {
+            let mut sums = [-0.0f32; LANES];
+            for (&q, channel) in head.iter().zip(tile.as_chunks::<LANES>().0) {
+                for (sum, &k) in sums.iter_mut().zip(channel) {
+                    *sum += q * k;
+                }
             }
-        }
+            sums
+        };
         scores.extend(sums);
     }
     scores.truncate(n);
@@ -851,9 +939,7 @@ impl Kv {
                 softmax(&mut scores);
                 head.fill(0.);
                 for (&i, p) in ids.iter().zip(scores) {
-                    for (dst, &v) in head.iter_mut().zip(&values[i * s.att..]) {
-                        *dst += p * v;
-                    }
+                    add_value(head, p, &values[i * s.att..][..s.att]);
                 }
             });
         });
@@ -978,9 +1064,7 @@ impl Kv {
                 softmax(&mut scores);
                 head.fill(0.);
                 for (pair, p) in selected.chunks_exact(stride).zip(scores) {
-                    for (v, y) in head.iter_mut().zip(&pair[s.att..]) {
-                        *v += p * y
-                    }
+                    add_value(head, p, &pair[s.att..]);
                 }
             });
             stats.dsa_score_ns += start.elapsed().as_nanos();
@@ -1993,6 +2077,10 @@ fn ordered_score_lanes_match_scalar_bits() {
     let proj = [1., -0.5, 0., 0.25];
     for n in [1, 15, 16, 17, 19] {
         let wide = ordered_scores_wide(&head, &keys, n);
+        assert_eq!(wide.len(), n);
+        for (score, key) in wide.iter().zip(values.as_chunks::<512>().0) {
+            assert_eq!(score.to_bits(), dot(&head, key).to_bits());
+        }
         let scalar = ordered_scores(&head, &values[..n * 512], 512);
         assert!(wide
             .iter()
@@ -2023,5 +2111,69 @@ fn ordered_score_lanes_match_scalar_bits() {
             assert_eq!(rank(actual), rank(expected));
             assert_eq!(rank(vec![0.; n]), (0..8).collect::<Vec<_>>());
         }
+    }
+}
+
+#[test]
+fn mixer_channels_match_scalar_bits() {
+    fn bits(x: &[f32]) -> Vec<u32> {
+        x.iter().map(|v| v.to_bits()).collect()
+    }
+    let data: Row = (0..4096)
+        .map(|i| match i % 31 {
+            0 => -0.,
+            1 => f32::from_bits(1),
+            _ => (i as f32 * 0.317).sin(),
+        })
+        .collect();
+    for n in [1, 15, 16, 17, 64, 128, 256, 259] {
+        let mut output = vec![0.; n];
+        let mut expected = output.clone();
+        for (&weight, row) in data.iter().zip(data.chunks_exact(n)).take(15) {
+            add_value(&mut output, weight, row);
+            for j in 0..n {
+                expected[j] += weight * row[j];
+            }
+            assert_eq!(bits(&output), bits(&expected));
+        }
+        let input = [0, 1, 2, 3].map(|i| &data[i * n..][..n]);
+        let k = &data[4 * n..8 * n];
+        conv_row(input, k, &mut output);
+        for i in 0..n {
+            let mut v = input[0][i] * k[4 * i];
+            for t in 1..4 {
+                v += input[t][i] * k[4 * i + t];
+            }
+            expected[i] = v * sig(v);
+        }
+        assert_eq!(bits(&output), bits(&expected));
+    }
+    let mut state = data.clone();
+    let mut reference = data.clone();
+    let mut out = [0.; 64];
+    let key = &data[..64];
+    let diff = &data[64..128];
+    let next = &data[128..192];
+    for reflect in [false, true] {
+        if reflect {
+            reflect_project(&mut state, key, diff, next, &mut out);
+        } else {
+            decay_project(&mut state, 0.9371, key, &mut out);
+        }
+        for j in 0..64 {
+            let mut sum = -0f32;
+            for i in 0..64 {
+                let x = &mut reference[i * 64 + j];
+                if reflect {
+                    *x += diff[j] * key[i];
+                    sum += *x * next[i];
+                } else {
+                    *x *= 0.9371;
+                    sum += *x * key[i];
+                }
+            }
+            assert_eq!(out[j].to_bits(), sum.to_bits());
+        }
+        assert_eq!(bits(&state), bits(&reference));
     }
 }

@@ -4162,6 +4162,18 @@ impl NpuOut {
         tiles::read_out_tile_rows(self.ptr, &self.lay, rt, n0, len, out)
     }
 
+    /// Unpack the first columns directly into independently allocated rows.
+    ///
+    /// # Safety
+    /// As for tile_rows_checked, the session must remain idle until all reads finish.
+    #[cfg(target_arch = "aarch64")]
+    pub unsafe fn scattered_checked(&self, rt: usize, rows: [&mut [f32]; 32]) -> bool {
+        let width = rows[0].len();
+        assert!(rows.iter().all(|r| r.len() == width));
+        // SAFETY: completed output, tile bounds checked by the kernel.
+        unsafe { tiles::read_tile_into::<true>(self.ptr, &self.lay, rt, 0, width, rows) }
+    }
+
     /// Write the first len columns into a row-major slice with a larger row stride.
     ///
     /// # Safety
