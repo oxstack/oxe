@@ -2497,9 +2497,10 @@ impl Graph {
                         &v["ffn_pre_exp_norm"],
                     )
                 });
-            #[cfg(not(nemo_asm))]
-            let fused_read: Option<(Batch, Batch)> = None;
+            #[cfg(nemo_asm)]
             let fused = fused_read.is_some();
+            #[cfg(not(nemo_asm))]
+            let fused = false;
             let mut mix =
                 |streams: &mut [[Row; 3]], x: Batch, stats: &mut Stats| -> Result<Batch> {
                     let x = if fused {
@@ -2758,6 +2759,9 @@ impl Graph {
                 }
                 continue;
             }
+            #[cfg(not(nemo_asm))]
+            let (x, r) = read(streams, &v["hc_attn_read"], v.get("hc_moe_read"));
+            #[cfg(nemo_asm)]
             let (x, r) = fused_read
                 .unwrap_or_else(|| read(streams, &v["hc_attn_read"], v.get("hc_moe_read")));
             let mixer =
