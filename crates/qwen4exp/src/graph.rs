@@ -3056,7 +3056,9 @@ mod s1_tests {
             let bits = logits.iter().map(|x| x.load(Relaxed)).collect::<Vec<_>>();
             assert!(bits.iter().all(|&x| f32::from_bits(x).is_finite()));
             let greedy = bits
-                .chunks_exact(257)
+                .as_chunks::<257>()
+                .0
+                .iter()
                 .map(|row| {
                     (0..257).fold(0, |best, i| {
                         if f32::from_bits(row[i]) > f32::from_bits(row[best]) {
