@@ -1274,11 +1274,15 @@ fn moe(
 
     // Both projections read the pre-mixer shortcut. Only the routed side
     // owns the cache. Join the mixer even if routing or expert reads fail.
-    let ((up, down_ns), (mut shared, shared_ns)) = if overlap {
+    // Split at the routing join. With overlap the mixer starts alongside
+    // prep, otherwise it finishes inside prep before evaluation starts.
+    let start = Instant::now();
+    let ((up, down_ns, ready), (mut shared, shared_ns)) = if overlap {
         rayon::join(
             || {
                 let (routes, (latent, ns)) = rayon::join(|| route(cache, stats), latent_down);
-                (evaluate(cache, stats, routes, latent), ns)
+                let ready = Instant::now();
+                (evaluate(cache, stats, routes, latent), ns, ready)
             },
             mix_shared,
         )
@@ -1287,9 +1291,12 @@ fn moe(
             || route(cache, stats),
             || rayon::join(latent_down, mix_shared),
         );
-        ((evaluate(cache, stats, routes, latent), ns), shared)
+        let ready = Instant::now();
+        ((evaluate(cache, stats, routes, latent), ns, ready), shared)
     };
     if b < 40 {
+        stats.moe_prep_wall_ns += ready.duration_since(start).as_nanos();
+        stats.moe_body_wall_ns += ready.elapsed().as_nanos();
         stats.shared_ffn_ns += shared_ns;
         stats.latent_proj_ns += down_ns;
     }
@@ -1531,6 +1538,7 @@ impl Graph {
                         &v["ffn_pre_exp_norm"],
                     );
                     let input = crate::q8::Shared::new(&r);
+                    let prep = Instant::now();
                     let ((rank, router_ns), (latent, down_ns)) = rayon::join(
                         || {
                             let start = Instant::now();
@@ -1547,6 +1555,7 @@ impl Graph {
                             )
                         },
                     );
+                    self.stats.moe_prep_wall_ns += prep.elapsed().as_nanos();
                     let (ids, weights) = rank?;
                     routes.ids.extend(ids);
                     routes.weights.extend(weights);
@@ -1558,6 +1567,7 @@ impl Graph {
                     detail: self.stats.detail,
                     ..Default::default()
                 };
+                let body = Instant::now();
                 let (sum, shared) = rayon::join(
                     || stream_routes(w, b, cache, routes, compact, &mut self.stats, cancel),
                     || -> Result<Batch> {
@@ -1577,6 +1587,7 @@ impl Graph {
                         Ok(shared)
                     },
                 );
+                self.stats.moe_body_wall_ns += body.elapsed().as_nanos();
                 merge_mixer(&mut self.stats, &timing);
                 let mut sum = sum?.into_iter();
                 let mut shared = shared?.into_iter();
