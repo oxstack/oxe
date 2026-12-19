@@ -412,7 +412,9 @@ impl GraphModel {
             #[cfg_attr(not(target_arch = "aarch64"), allow(unused_mut))]
             let mut repacked = 0i32;
             #[cfg(target_arch = "aarch64")]
-            {
+            // A screened draft needs individually addressable original rows.
+            // The target output table retains its normal repacked layout.
+            if std::env::var("OXE_QWEN4_MTP_2BIT_SCREEN").as_deref() != Ok("1") {
                 let mut dst = vec![0u8; raw.len()];
                 let ok = unsafe {
                     match out_t.ty.0 {
