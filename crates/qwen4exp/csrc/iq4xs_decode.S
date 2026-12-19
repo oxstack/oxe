@@ -29,7 +29,7 @@
     sshll2 v\d\().4s,v26.8h,#0
 .endm
 
-.macro iqdot ptr,acc,s,i,j
+.macro iqdot ptr,acc,s,i,j,op
     ldp q24,q25,[\ptr],#32
     movi v28.4s,#0
     movi v29.4s,#0
@@ -45,16 +45,17 @@
     sdot v29.4s,v27.16b,v22.16b
     sdot v28.4s,v24.16b,v21.16b
     sdot v29.4s,v25.16b,v23.16b
-    mla \acc,v28.4s,v\s\().s[\i]
+    \op \acc,v28.4s,v\s\().s[\i]
     mla \acc,v29.4s,v\s\().s[\j]
 .endm
 
-.macro four a,b,c,d,i,j
-    ld1 {v20.16b-v23.16b},[x4],#64
-    iqdot x0,v16.4s,\a,\i,\j
-    iqdot x1,v17.4s,\b,\i,\j
-    iqdot x2,v18.4s,\c,\i,\j
-    iqdot x3,v19.4s,\d,\i,\j
+.macro four a,b,c,d,i,j,op
+    ldp q20,q21,[x4],#32
+    ldp q22,q23,[x4],#32
+    iqdot x0,v16.4s,\a,\i,\j,\op
+    iqdot x1,v17.4s,\b,\i,\j,\op
+    iqdot x2,v18.4s,\c,\i,\j,\op
+    iqdot x3,v19.4s,\d,\i,\j,\op
 .endm
 
 #ifndef __APPLE__
@@ -90,19 +91,15 @@ OXE_SYM(oxe_w4_iq4xs):
     scales v20.16b,0,1,2,3
     fmul v15.4s,v15.4s,v22.s[0]
     scales v21.16b,4,5,6,7
-    movi v16.4s,#0
-    movi v17.4s,#0
-    movi v18.4s,#0
-    movi v19.4s,#0
-    // Keep the four streams three 136-byte blocks ahead, past the scale headers.
+    // Prefetch three blocks ahead, past the scale headers.
     prfm pldl1keep,[x0,#400]
     prfm pldl1keep,[x1,#400]
     prfm pldl1keep,[x2,#400]
     prfm pldl1keep,[x3,#400]
-    four 0,2,4,6,0,1
-    four 0,2,4,6,2,3
-    four 1,3,5,7,0,1
-    four 1,3,5,7,2,3
+    four 0,2,4,6,0,1,mul
+    four 0,2,4,6,2,3,mla
+    four 1,3,5,7,0,1,mla
+    four 1,3,5,7,2,3,mla
     addp v16.4s,v16.4s,v17.4s
     addp v18.4s,v18.4s,v19.4s
     add x4,x4,#32
