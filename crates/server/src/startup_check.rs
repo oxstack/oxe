@@ -189,6 +189,7 @@ const KNOWN: &[(&str, Kind)] = &[
             "q4_had_head",
         ]),
     ),
+    ("OXE_NEMO_FLEET_SPEC_AHEAD", Kind::Bool01),
     ("OXE_NEMO_STATS", Kind::Bool01),
     ("OXE_NEMO_DRAFT_VOCAB", Kind::Uint(0, u64::MAX)),
     ("OXE_NEMO_MTP_ADAPTIVE_VOCAB", Kind::Uint(0, u64::MAX)),
@@ -745,5 +746,18 @@ fn nano_accelerator_settings() {
     let short = tempfile::NamedTempFile::new().unwrap();
     for v in ["", ".", short.path().to_str().unwrap()] {
         assert_eq!(check("OXE_NEMO_VTCM_DRAFTER", v), 1)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn nano_spec_ahead_switch() {
+    let key = "OXE_NEMO_FLEET_SPEC_AHEAD";
+    let check = |v: &str| check_env(&[(key.into(), v.into())]);
+    for (value, enabled) in [("0", false), ("1", true), (" 1 ", true)] {
+        assert_eq!(check(value).effective[key]["effective"], enabled);
+    }
+    for value in ["", "2", "true"] {
+        assert_eq!(check(value).errors.len(), 1);
     }
 }

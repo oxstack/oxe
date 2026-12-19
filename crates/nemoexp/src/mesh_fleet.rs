@@ -1,6 +1,6 @@
 //! Two-node Nano execution. Both peers open the same checkpoint.
 //! Run Node::serve on B and Node::connect on A with matching fresh Link keys.
-//! Only one verification window (up to eight positions) may be outstanding.
+//! One remote window (up to eight positions) and one private local seed may be outstanding.
 //! A lost connection discards the session. Reconnect and replay the committed prefix.
 use super::*;
 use crate::{
@@ -12,6 +12,8 @@ use crate::{
 };
 use oxe_mesh::nemo::{Frame, Frame::*, Link, Output, EXPERT_ROWS, EXPERT_VALUES};
 use std::io;
+#[cfg(test)]
+use std::time::Instant;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExpertOwnership {
@@ -421,6 +423,10 @@ pub(super) fn fleet_reserve(batch: usize, hmx: bool, stage_width: usize) -> Resu
 pub struct Node {
     pub(super) engine: Engine,
     split: Option<usize>,
+    spec_ahead: bool,
+    epoch: u64,
+    #[cfg(test)]
+    intervals: Vec<(Instant, Instant)>,
     plan: Arc<FleetPlan>,
     worker: bool,
     auto: bool,
@@ -561,9 +567,19 @@ impl Node {
         } else {
             ctx as u64 * KV_BYTES
         };
+        let spec_ahead = split.is_some()
+            && !worker
+            && std::env::var("OXE_NEMO_FLEET_SPEC_AHEAD").is_ok_and(|v| v.trim() == "1");
+        // The third bank and one retained row (journal, streams and embedding).
+        let ahead_bytes = if spec_ahead {
+            prefix_bytes(s) + (4 << 20)
+        } else {
+            0
+        };
         let fixed = meta
             .bytes
             .checked_add(kv)
+            .and_then(|n| n.checked_add(ahead_bytes))
             .and_then(|n| n.checked_add(reserve))
             .ok_or("fleet memory overflow")?;
         let hybrid = !worker && !mixed && (auto || banks > 0);
@@ -598,6 +614,10 @@ impl Node {
         }
         let node = Self {
             engine,
+            spec_ahead,
+            epoch: 0,
+            #[cfg(test)]
+            intervals: vec![],
             split,
             plan,
             worker,
@@ -773,7 +793,9 @@ impl Node {
             });
             None
         };
+        self.epoch = self.epoch.checked_add(1).ok_or("session epoch exhausted")?;
         Ok(Fleet {
+            ahead: self.spec_ahead.then(|| Ahead::new(self.epoch)),
             engine: &mut self.engine,
             stage,
             pending: None,
@@ -928,6 +950,8 @@ impl Node {
                         .chunks_exact(3 * s.d)
                         .map(|row| std::array::from_fn(|i| row[i * s.d..][..s.d].to_vec()))
                         .collect();
+                    #[cfg(test)]
+                    let start = Instant::now();
                     let window = verify(e, tokens, &mut streams, split..40)?;
                     let (rows, ids) = project(e, &window.hidden, output)?;
                     if matches!(output, Output::Greedy | Output::Step) {
@@ -938,6 +962,8 @@ impl Node {
                         } else {
                             vec![seed]
                         };
+                        #[cfg(test)]
+                        self.intervals.push((start, Instant::now()));
                         rpc(link.send(Winners { ids, proposal }))?;
                         continue;
                     }
@@ -1227,6 +1253,138 @@ fn first_stage(e: &mut Engine, tokens: &[u32], end: usize) -> Result<(Pending, S
     Ok((pending, streams, embeddings))
 }
 
+type Prepared = (Pending, Streams, Row);
+
+struct Prediction {
+    epoch: u64,
+    parent: u64,
+    extent: usize,
+    seed: u32,
+    row: Prepared,
+}
+
+// The committed bank stays untouched. Scratch holds the uncommitted parent,
+// spare the child. KV is append-only up to the decision on the parent.
+struct Ahead {
+    epoch: u64,
+    window: u64,
+    spare: Vec<Gdp>,
+    child: Option<Prediction>,
+    #[cfg(test)]
+    source: Option<Vec<u32>>,
+    #[cfg(test)]
+    reused: usize,
+    #[cfg(test)]
+    intervals: Vec<(Instant, Instant)>,
+}
+
+fn predict(history: &[u32], inputs: &[u32]) -> u32 {
+    // Bound the search independently of context length. Prefer recent ties.
+    let tail = &history[history.len().saturating_sub(2048)..];
+    let mut ids = Vec::with_capacity(tail.len() + inputs.len());
+    ids.extend_from_slice(tail);
+    ids.extend_from_slice(inputs);
+    for n in (1..=16.min(ids.len() - 1)).rev() {
+        if let Some(i) = ids
+            .windows(n + 1)
+            .rposition(|w| w[..n] == ids[ids.len() - n..])
+        {
+            return ids[i + n];
+        }
+    }
+    *inputs.last().unwrap()
+}
+
+impl Ahead {
+    fn new(epoch: u64) -> Self {
+        Self {
+            epoch,
+            window: 0,
+            spare: vec![Gdp::default(); 40],
+            child: None,
+            #[cfg(test)]
+            source: None,
+            #[cfg(test)]
+            reused: 0,
+            #[cfg(test)]
+            intervals: vec![],
+        }
+    }
+
+    // Read the parent's output as the base, writing only into the third bank.
+    fn extend(&mut self, e: &mut Engine, ids: &[u32], split: usize) -> Result<Prepared> {
+        std::mem::swap(&mut e.bank, &mut e.scratch);
+        std::mem::swap(&mut self.spare, &mut e.scratch);
+        let result = first_stage(e, ids, split);
+        std::mem::swap(&mut self.spare, &mut e.scratch);
+        std::mem::swap(&mut e.bank, &mut e.scratch);
+        result
+    }
+
+    fn launch(&mut self, e: &mut Engine, ids: &[u32], split: usize) -> Result<()> {
+        self.window = self.window.checked_add(1).ok_or("window id exhausted")?;
+        let extent = e.tokens.len() + ids.len();
+        if extent < e.ctx {
+            let history = &e.tokens[..];
+            #[cfg(test)]
+            let history = self.source.as_deref().unwrap_or(history);
+            let seed = predict(history, ids);
+            #[cfg(test)]
+            let start = Instant::now();
+            let row = self.extend(e, &[seed], split)?;
+            #[cfg(test)]
+            self.intervals.push((start, Instant::now()));
+            self.child = Some(Prediction {
+                epoch: self.epoch,
+                parent: self.window,
+                extent,
+                seed,
+                row,
+            });
+        }
+        Ok(())
+    }
+
+    fn resolve(&mut self, e: &mut Engine, winner: Option<u32>) {
+        // Sampled callers supply the actual next input only on the next verify.
+        if self.child.as_ref().is_some_and(|p| {
+            p.epoch != self.epoch
+                || p.parent != self.window
+                || p.extent != e.tokens.len()
+                || winner.is_some_and(|id| id != p.seed)
+        }) {
+            self.child = None;
+            e.truncate(e.tokens.len());
+        }
+    }
+
+    fn prepare(&mut self, e: &mut Engine, ids: &[u32], split: usize) -> Result<Prepared> {
+        self.resolve(e, Some(ids[0]));
+        let Some(child) = self.child.take() else {
+            return first_stage(e, ids, split);
+        };
+        #[cfg(test)]
+        {
+            self.reused += 1;
+        }
+        let (mut p, mut streams, mut embeddings) = child.row;
+        std::mem::swap(&mut self.spare, &mut e.scratch);
+        // MTP may have added a suffix since the seed was prepared. Preserve
+        // the single exchange and a single replay journal for partial commits.
+        if ids.len() > 1 {
+            let (tail, more, rows) = self.extend(e, &ids[1..], split)?;
+            std::mem::swap(&mut self.spare, &mut e.scratch);
+            for (dst, src) in p.journal.iter_mut().zip(tail.journal) {
+                dst.extend(src);
+            }
+            p.tokens.extend(tail.tokens);
+            streams.extend(more);
+            embeddings.extend(rows);
+        }
+        Ok((p, streams, embeddings))
+    }
+}
+
 // Only speculate one local row ahead. The current seed is already
 // verified, so A can advance its bank before reading the corresponding
 // reply. Any transport or compute failure invalidates the entire session.
@@ -1236,9 +1394,17 @@ fn stage_greedy(
     split: usize,
     tokens: &[u32],
     stagger: bool,
+    mut ahead: Option<&mut Ahead>,
 ) -> Result<(usize, u32, Vec<u32>)> {
-    let width = if stagger { 1 } else { tokens.len() };
-    let mut prepared = first_stage(e, &tokens[..width], split)?;
+    let width = if stagger && ahead.is_none() {
+        1
+    } else {
+        tokens.len()
+    };
+    let mut prepared = match ahead.as_deref_mut() {
+        Some(a) => a.prepare(e, tokens, split)?,
+        None => first_stage(e, &tokens[..width], split)?,
+    };
     for (i, chunk) in tokens.chunks(width).enumerate() {
         let (pending, streams, embeddings) = prepared;
         let candidate = tokens.get(i + width);
@@ -1255,6 +1421,9 @@ fn stage_greedy(
             embeddings,
             wide: streams.into_iter().flatten().flatten().collect(),
         }))?;
+        if let Some(a) = ahead.as_deref_mut() {
+            a.launch(e, chunk, split)?;
+        }
         let mut current = Some(pending);
         let lookahead = if let Some(&id) = candidate {
             settle(e, current.take().unwrap(), 1)?;
@@ -1277,6 +1446,9 @@ fn stage_greedy(
         let (keep, seed) = decision(chunk, &ids);
         if let Some(p) = current {
             settle(e, p, keep)?;
+            if let Some(a) = ahead.as_deref_mut() {
+                a.resolve(e, Some(seed));
+            }
         }
         if proposal.first() != Some(&seed) || proposal.len() > (e.ctx - e.tokens.len()).max(1) {
             return Err("invalid next proposal".into());
@@ -1299,6 +1471,7 @@ pub struct Fleet<'a> {
     pending: Option<Pending>,
     next: Vec<u32>,
     stagger: bool,
+    ahead: Option<Ahead>,
     valid: bool,
 }
 impl Drop for Fleet<'_> {
@@ -1399,12 +1572,19 @@ impl Fleet<'_> {
             }
             self.valid = false;
             let base = self.engine.tokens.len();
-            let (keep, seed, next) = stage_greedy(self.engine, link, *split, tokens, self.stagger)
-                .inspect_err(|_| {
-                    // The failed session is unusable. Expose only the last
-                    // acknowledged prefix to callers collecting replay tokens.
-                    self.engine.tokens.truncate(base);
-                })?;
+            let (keep, seed, next) = stage_greedy(
+                self.engine,
+                link,
+                *split,
+                tokens,
+                self.stagger,
+                self.ahead.as_mut(),
+            )
+            .inspect_err(|_| {
+                // The failed session is unusable. Expose only the last
+                // acknowledged prefix to callers collecting replay tokens.
+                self.engine.tokens.truncate(base);
+            })?;
             self.next = next;
             self.valid = true;
             return Ok((keep, seed));
@@ -1428,7 +1608,10 @@ impl Fleet<'_> {
         self.valid = false;
         self.next.clear();
         let end = self.stage.as_ref().map_or(40, |(_, split)| *split);
-        let (p, streams, embeddings) = first_stage(e, tokens, end)?;
+        let (p, streams, embeddings) = match &mut self.ahead {
+            Some(a) => a.prepare(e, tokens, end)?,
+            None => first_stage(e, tokens, end)?,
+        };
         let rows = if let Some((link, split)) = &mut self.stage {
             rpc(link.send(NemoStageBoundary {
                 output,
@@ -1438,6 +1621,11 @@ impl Fleet<'_> {
                 embeddings,
                 wide: streams.into_iter().flatten().flatten().collect(),
             }))?;
+            if output == Output::All {
+                if let Some(a) = &mut self.ahead {
+                    a.launch(e, tokens, end)?;
+                }
+            }
             let mut rows = vec![];
             let count = if output == Output::All {
                 tokens.len()
@@ -1470,11 +1658,20 @@ impl Fleet<'_> {
             }
         }
         settle(self.engine, self.pending.take().unwrap(), keep)?;
+        if let Some(a) = &mut self.ahead {
+            a.resolve(self.engine, None);
+        }
         self.valid = true;
         Ok(())
     }
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<Row> {
+        self.ready()?;
         self.engine.check(tokens)?;
+        if let Some(a) = &mut self.ahead {
+            if a.child.take().is_some() {
+                self.engine.truncate(self.engine.tokens.len());
+            }
+        }
         if self.stage.is_none() && tokens.len() > 8 && self.engine.graph.shared.batch > 8 {
             self.ready()?;
             self.valid = false;
@@ -1747,8 +1944,202 @@ mod stage_tests {
     }
 
     #[test]
+    fn spec_ahead_plain_parity() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("copy.gguf");
+        let mut plain = mini::stage_fixture(&path);
+        let s = plain.graph.s;
+        let node = |worker| {
+            Node::load(
+                &path,
+                32,
+                32 << 30,
+                LayerSplit { split: 20 },
+                worker,
+                s,
+                Bf16,
+            )
+            .unwrap()
+        };
+        let mut a = node(false);
+        a.spec_ahead = true;
+        let mut b = node(true);
+        for sampled in [false, true] {
+            for hits in [0, 4, 8] {
+                plain.reset();
+                let (client, server) = UnixStream::pair().unwrap();
+                let worker = std::thread::spawn(move || {
+                    b.engine.trace = Some(vec![]);
+                    b.serve(Link::new(server, [5; 32], true)).unwrap();
+                    b
+                });
+                let mut fleet = a.connect(Link::new(client, [5; 32], false)).unwrap();
+                let prompt = [2, 3];
+                let row = plain.prefill(&prompt).unwrap();
+                assert_eq!(bits(&row), bits(&fleet.prefill(&prompt).unwrap()));
+                let choose = |row: &Row, i: usize| {
+                    if !sampled {
+                        return winner(row);
+                    }
+                    let max = row[winner(row) as usize];
+                    let weights: Vec<_> = row
+                        .iter()
+                        .map(|x| (f64::from(x - max) / 0.8).exp())
+                        .collect();
+                    let mut u = ((i * 37 + 17) % 101) as f64 / 101. * weights.iter().sum::<f64>();
+                    weights
+                        .iter()
+                        .position(|w| {
+                            u -= w;
+                            u < 0.
+                        })
+                        .unwrap() as u32
+                };
+                let mut id = choose(&row, 0);
+                let mut expected = Vec::new();
+                for i in 0..9 {
+                    let target = plain.decode(id).unwrap();
+                    let next = choose(&target, i + 1);
+                    let hit = hits == 8 || (hits == 4 && i % 2 == 0);
+                    // Control only the suffix source, never the computed state or reply.
+                    let copy = if hit {
+                        next
+                    } else {
+                        (next + 1) % s.vocab as u32
+                    };
+                    fleet.ahead.as_mut().unwrap().source = Some(vec![id, copy]);
+                    if sampled {
+                        let row = fleet.verify(&[id]).unwrap().pop().unwrap();
+                        assert_eq!(bits(&target), bits(&row));
+                        assert_eq!(choose(&row, i + 1), next);
+                        fleet.commit(1).unwrap();
+                    } else {
+                        assert_eq!(fleet.greedy(&[id]).unwrap(), (1, next));
+                        expected.push(bits(&target));
+                    }
+                    assert_eq!(fleet.tokens(), plain.tokens());
+                    id = next;
+                }
+                assert_eq!(fleet.ahead.as_ref().unwrap().reused, hits);
+                // Abandon a sampled window and verify the genuine continuation.
+                fleet.verify(&[id, 1]).unwrap();
+                fleet.commit(0).unwrap();
+                assert_eq!(
+                    bits(&fleet.verify(&[id]).unwrap()[0]),
+                    bits(&plain.decode(id).unwrap())
+                );
+                fleet.commit(1).unwrap();
+                fleet.close().unwrap();
+                b = worker.join().unwrap();
+                assert_eq!(
+                    b.engine
+                        .trace
+                        .as_ref()
+                        .unwrap()
+                        .iter()
+                        .map(bits)
+                        .collect::<Vec<_>>(),
+                    expected
+                );
+            }
+        }
+    }
+
+    // The tiny fixture fits one request in a single Link buffered read.
+    struct Lan(UnixStream);
+    impl Read for Lan {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.0.read(buf)?;
+            std::thread::sleep(std::time::Duration::from_micros(1780));
+            Ok(n)
+        }
+    }
+    impl Write for Lan {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            std::thread::sleep(std::time::Duration::from_micros(1780));
+            self.0.write(buf)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            self.0.flush()
+        }
+    }
+
+    #[test]
+    #[ignore = "wall-clock two-task LAN benchmark"]
+    fn spec_ahead_lan() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lan.gguf");
+        let mut plain = mini::stage_fixture(&path);
+        let s = plain.graph.s;
+        let mut seed = winner(&plain.prefill(&[2, 3]).unwrap());
+        let mut sequence = vec![seed];
+        for _ in 0..24 {
+            seed = winner(&plain.decode(seed).unwrap());
+            sequence.push(seed);
+        }
+        for width in [1, 2] {
+            for mode in ["sequential", "stagger", "ahead"] {
+                let node = |worker| {
+                    Node::load(
+                        &path,
+                        32,
+                        32 << 30,
+                        LayerSplit { split: 20 },
+                        worker,
+                        s,
+                        Bf16,
+                    )
+                    .unwrap()
+                };
+                let mut a = node(false);
+                a.spec_ahead = mode == "ahead";
+                let mut b = node(true);
+                let (client, server) = UnixStream::pair().unwrap();
+                let worker = std::thread::spawn(move || {
+                    b.serve(Link::new(Lan(server), [5; 32], true)).unwrap();
+                    b.intervals
+                });
+                let mut fleet = a.connect(Link::new(client, [5; 32], false)).unwrap();
+                fleet.stagger = mode == "stagger";
+                assert_eq!(winner(&fleet.prefill(&[2, 3]).unwrap()), sequence[0]);
+                let start = Instant::now();
+                for pair in sequence.windows(width + 1).step_by(width) {
+                    assert_eq!(fleet.greedy(&pair[..width]).unwrap(), (width, pair[width]));
+                }
+                let wall = start.elapsed();
+                let ahead = fleet.ahead.take();
+                fleet.close().unwrap();
+                let remote = worker.join().unwrap();
+                eprintln!("width={width} {mode} {wall:?}");
+                if let Some(a) = ahead {
+                    assert_eq!(a.intervals.len(), remote.len());
+                    // A tiny optimized stage can finish during outbound transit.
+                    // Check dispatch order separately from measured CPU overlap.
+                    assert!(a
+                        .intervals
+                        .iter()
+                        .zip(&remote)
+                        .any(|((start, _), (_, done))| start < done));
+                    let overlap: std::time::Duration = a
+                        .intervals
+                        .iter()
+                        .zip(remote)
+                        .map(|(&(x, y), (u, v))| y.min(v).saturating_duration_since(x.max(u)))
+                        .sum();
+                    eprintln!(
+                        "overlap {overlap:?}, reused {}/{}",
+                        a.reused,
+                        a.intervals.len() - 1
+                    );
+                    assert_eq!(a.reused, a.intervals.len() - 1);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn settled_and_staggered_logits_and_exchanges() {
-        for (split, stagger) in [(20, false), (21, true)] {
+        for (split, stagger, ahead) in [(20, false, false), (21, true, false), (20, false, true)] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("stage.gguf");
             let mut plain = mini::stage_fixture(&path);
@@ -1781,6 +2172,7 @@ mod stage_tests {
             };
             let mut fleet = a.connect(Link::new(client, [9; 32], false)).unwrap();
             fleet.stagger = stagger;
+            fleet.ahead = ahead.then(|| Ahead::new(1));
             let mut seed = winner(&plain.prefill(&[2, 3]).unwrap());
             assert_eq!(seed, winner(&fleet.prefill(&[2, 3]).unwrap()));
             let mut expected = vec![];
@@ -1811,6 +2203,11 @@ mod stage_tests {
                 for &id in &inputs[..keep] {
                     plain.decode(id).unwrap();
                 }
+                if let Some(a) = &mut fleet.ahead {
+                    let mut source = inputs.clone();
+                    source.push(next);
+                    a.source = Some(source);
+                }
                 frames.store(0, Relaxed);
                 assert_eq!(fleet.greedy(&inputs).unwrap(), (keep, next));
                 assert_eq!(fleet.tokens(), plain.tokens());
@@ -1820,6 +2217,9 @@ mod stage_tests {
                 drafted |= proposal.len() > 1;
                 assert_eq!(frames.load(Relaxed), if stagger { keep } else { 1 });
                 seed = next;
+            }
+            if let Some(a) = &fleet.ahead {
+                assert_eq!(a.reused, 1);
             }
             assert!(drafted);
             assert_eq!(
@@ -1838,6 +2238,15 @@ mod stage_tests {
 
     #[test]
     fn cancel_stagger_then_reconnect() {
+        cancel_and_reconnect(false);
+    }
+
+    #[test]
+    fn cancel_spec_ahead_then_reconnect() {
+        cancel_and_reconnect(true);
+    }
+
+    fn cancel_and_reconnect(ahead: bool) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("cancel.gguf");
         let mut plain = mini::stage_fixture(&path);
@@ -1856,6 +2265,7 @@ mod stage_tests {
         let mut a = node(false);
         let mut b = node(true);
         let (client, server) = UnixStream::pair().unwrap();
+        a.spec_ahead = ahead;
         let (fresh, peer) = UnixStream::pair().unwrap();
         let worker = std::thread::spawn(move || {
             assert!(b.serve(Link::new(server, [1; 32], true)).is_err());
@@ -1871,6 +2281,7 @@ mod stage_tests {
         };
         let mut fleet = a.connect(Link::new(client, [1; 32], false)).unwrap();
         fleet.stagger = true;
+        assert_eq!(fleet.ahead.as_ref().map(|a| a.epoch), ahead.then_some(1));
         fleet.prefill(&[2, 3]).unwrap();
         fleet.set_cancel(Some(flag));
         frames.store(0, Relaxed);
@@ -1879,6 +2290,7 @@ mod stage_tests {
         assert!(fleet.verify(&[1]).is_err());
         drop(fleet);
         let mut fleet = a.connect(Link::new(fresh, [2; 32], false)).unwrap();
+        assert_eq!(fleet.ahead.as_ref().map(|a| a.epoch), ahead.then_some(2));
         assert!(fleet.tokens().is_empty());
         assert_eq!(
             bits(&fleet.prefill(&[2, 3, 1]).unwrap()),
