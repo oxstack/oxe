@@ -7,6 +7,11 @@ thread_local! {
     static TEAM: OnceCell<sched::Pool> = const { OnceCell::new() };
 }
 
+#[cfg(all(test, target_os = "linux"))]
+pub fn has_team() -> bool {
+    TEAM.with(|slot| slot.get().is_some())
+}
+
 pub fn start(cpus: &[usize]) -> crate::Result<()> {
     let team = sched::Pool::new(cpus, std::time::Duration::from_micros(50))
         .map_err(|e| format!("Nano spin pool: {e}"))?;

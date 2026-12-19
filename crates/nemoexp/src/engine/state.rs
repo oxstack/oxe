@@ -339,6 +339,10 @@ impl NemoSession {
                 kv.truncate(s, n.saturating_sub(usize::from(i == MTP)));
             }
         }
+        #[cfg(feature = "npu-prefill")]
+        if let Some(d) = &shared.drafter {
+            d.truncate(shared.hmx.as_ref(), &self.draft_id, 0);
+        }
         self.bank = bank;
         self.tokens = tokens;
         if let Some(list) = &mut self.adaptive {

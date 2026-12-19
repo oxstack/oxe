@@ -1,5 +1,7 @@
 mod depth;
 pub(crate) mod overlap;
+#[cfg(feature = "npu-prefill")]
+mod vtcm;
 use overlap::Mode;
 mod shortlist;
 use shortlist::AdaptiveDraftShortlist;
@@ -28,8 +30,10 @@ pub fn prefill_batch() -> usize {
 /// Shared weights and one LFU arena. Lock before entering Rayon so a
 /// nested parallel job cannot block a worker on its own cache.
 pub struct NemoShared {
+    #[cfg(feature = "npu-prefill")]
+    drafter: Option<vtcm::Drafter>,
     pub(crate) expert_overlap: Mode,
-    lane: Option<Lane>,
+    spin: Option<Arc<rayon::ThreadPool>>,
     pub(crate) plan: Plan,
     pool: Arc<rayon::ThreadPool>,
     prefill_pool: Option<Arc<rayon::ThreadPool>>,
@@ -46,6 +50,17 @@ pub struct NemoShared {
     pub(crate) hmx: Option<crate::hmx::Slot>,
 }
 impl NemoShared {
+    // Only plain single-row decode may enter the coordinator thread whose
+    // thread-local sched team intercepts short projections.
+    fn decode_pool(&self, rows: usize) -> &rayon::ThreadPool {
+        if rows == 1 {
+            if let Some(spin) = &self.spin {
+                return spin;
+            }
+        }
+        &self.pool
+    }
+
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, Arena>> {
         self.arena.lock().map_err(|_| "Nano cache poisoned".into())
     }
@@ -142,28 +157,8 @@ struct Window {
     hidden: Batch,
     previous: Row,
 }
-pub(crate) struct Lane {
-    mode: Mode,
-    pub shortcut_pool: Arc<rayon::ThreadPool>,
-    pub mixer: Option<Arc<rayon::ThreadPool>>,
-}
-
-#[cfg(target_os = "linux")]
-fn lane_start(cpus: &[usize], decode: usize, available: impl Fn(usize) -> bool) -> Option<usize> {
-    if decode != 8 || (!cpus.is_empty() && !cpus.starts_with(&[0, 1, 2, 3, 4, 5, 6, 7])) {
-        return None;
-    }
-    if (0..12).all(&available) {
-        Some(8)
-    } else if (0..8).all(available) {
-        Some(4)
-    } else {
-        None
-    }
-}
-
 pub(crate) struct Pools {
-    lane: Option<Lane>,
+    spin: Option<Arc<rayon::ThreadPool>>,
     decode: Arc<rayon::ThreadPool>,
     prefill: Option<Arc<rayon::ThreadPool>>,
 }
@@ -203,48 +198,9 @@ fn pool(cpus: &[usize]) -> Result<Pools> {
             );
         }
     }
-    build_pools(
-        cpus,
-        wide,
-        decode,
-        cores.as_deref(),
-        Mode::read("OXE_NEMO_SHORTCUT_LANE")?,
-    )
-}
-
-fn build_pools(
-    cpus: &[usize],
-    wide: usize,
-    decode: usize,
-    cores: Option<&[usize]>,
-    mode: Mode,
-) -> Result<Pools> {
-    let placement = cores.unwrap_or(cpus);
-    #[cfg(target_os = "linux")]
-    let (lane, decode_cpus) = {
-        let mut lane = None;
-        let mut decode_cpus = placement;
-        if mode != Mode::Off {
-            let mask = rustix::thread::sched_getaffinity(None).map_err(|e| e.to_string())?;
-            if let Some(start) = lane_start(placement, decode, |i| mask.is_set(i)) {
-                decode_cpus = &[0, 1, 2, 3, 4, 5, 6, 7];
-                lane = Some(Lane {
-                    mode,
-                    shortcut_pool: compute_pool(&[start, start + 1, start + 2, start + 3], 4)?,
-                    mixer: (start == 4)
-                        .then(|| compute_pool(&decode_cpus[..4], 4))
-                        .transpose()?,
-                });
-            }
-        }
-        (lane, decode_cpus)
-    };
-    #[cfg(not(target_os = "linux"))]
-    let (lane, decode_cpus, _) = (None, placement, mode);
-    let spin = std::env::var("OXE_NEMO_SPIN_POOL").as_deref() == Ok("1")
-        && lane.is_none()
-        && decode > 1
-        && decode <= 64;
+    let decode_cpus = cores.as_deref().unwrap_or(cpus);
+    let spin =
+        std::env::var("OXE_NEMO_SPIN_POOL").as_deref() == Ok("1") && decode > 1 && decode <= 64;
     let allowed = sched::online_allowed_cpus();
     let placement = if decode_cpus.is_empty() {
         &allowed[..]
@@ -260,17 +216,17 @@ fn build_pools(
     {
         return Err("Nano spin workers require distinct allowed CPUs".into());
     }
-    let workers = if spin {
+    let coordinator = if spin {
         let coordinator = compute_pool(&[], 1)?;
         coordinator.install(|| crate::dispatch::start(&placement[..decode]))?;
-        coordinator
+        Some(coordinator)
     } else {
-        compute_pool(decode_cpus, decode)?
+        None
     };
     Ok(Pools {
-        lane,
-        decode: workers,
-        prefill: (spin || cores.is_some() || decode != wide)
+        spin: coordinator,
+        decode: compute_pool(decode_cpus, decode)?,
+        prefill: (cores.is_some() || decode != wide)
             .then(|| compute_pool(cpus, wide))
             .transpose()?,
     })
@@ -290,6 +246,8 @@ fn compute_pool(cpus: &[usize], n: usize) -> Result<Arc<rayon::ThreadPool>> {
 }
 /// One independent sequence, including tentative MTP and replay state.
 pub struct NemoSession {
+    #[cfg(feature = "npu-prefill")]
+    draft_id: Arc<()>,
     #[cfg(test)]
     trace: Option<Batch>,
     route_path: Option<std::path::PathBuf>,
@@ -402,11 +360,26 @@ impl NemoSession {
         )?;
         #[cfg(feature = "npu-prefill")]
         let mut plan = plan;
+        #[cfg(feature = "npu-prefill")]
+        let drafter = if max_depth > 0 && !plan.fleet {
+            std::env::var_os("OXE_NEMO_VTCM_DRAFTER").and_then(|path| {
+                vtcm::Drafter::open(plan.hmx.as_ref(), Path::new(&path), s.vocab).unwrap_or_else(
+                    |err| {
+                        eprintln!("Nano VTCM drafter unavailable, using CPU MTP: {err}");
+                        None
+                    },
+                )
+            })
+        } else {
+            None
+        };
         let shared = Arc::new(NemoShared {
+            #[cfg(feature = "npu-prefill")]
+            drafter,
             #[cfg(feature = "npu-prefill")]
             hmx: plan.hmx.take(),
             expert_overlap: Mode::read("OXE_NEMO_EXPERT_OVERLAP")?,
-            lane: pool.lane,
+            spin: pool.spin,
             plan,
             pool: pool.decode,
             prefill_pool: pool.prefill,
@@ -449,6 +422,8 @@ impl NemoSession {
             .filter(|p| !p.is_empty())
             .map(Into::into);
         Ok(Self {
+            #[cfg(feature = "npu-prefill")]
+            draft_id: Arc::new(()),
             adaptive: match AdaptiveDraftShortlist::eligible_head(&shared.plan) {
                 Some(head) => AdaptiveDraftShortlist::configured(
                     head,
@@ -691,6 +666,10 @@ impl NemoSession {
         Ok(())
     }
     fn truncate(&mut self, n: usize) {
+        #[cfg(feature = "npu-prefill")]
+        if let Some(d) = &self.graph.shared.drafter {
+            d.truncate(self.graph.shared.hmx.as_ref(), &self.draft_id, n);
+        }
         self.tokens.truncate(n);
         for (i, kv) in self.graph.kv.iter_mut().enumerate() {
             kv.truncate(self.graph.s, n.saturating_sub(usize::from(i == 40)))
@@ -900,7 +879,7 @@ impl NemoSession {
             e.ensure(&mut arena, 1)?;
         }
         let cache = &mut arena.cache;
-        shared.pool.install(|| {
+        shared.decode_pool(sessions.len()).install(|| {
             // A provisional burst owns its old GDP bank until the next
             // successful commit. Keep that rewind point on an error.
             let saved: Vec<_> = sessions
@@ -1024,11 +1003,13 @@ impl NemoSession {
             std::mem::swap(&mut self.graph.gdp_buffers, &mut arena.prefill_scratch);
         }
         let cache = &mut arena.cache;
-        let pool = if wide {
+        if wide {
             cache.swap_readers();
+        }
+        let pool = if prefilling {
             shared.prefill_pool.as_ref().unwrap_or(&shared.pool)
         } else {
-            &shared.pool
+            shared.decode_pool(tokens.len())
         };
         let result = pool.install(|| self.forward_inner(cache, tokens, prefilling));
         if wide {
@@ -1286,6 +1267,47 @@ impl NemoSession {
         if !copy.is_empty() {
             t.extend_from_slice(&copy[..copy.len().min(room)])
         } else if self.graph.shared.mtp_enabled && room > 0 && draft > 0 && !self.last.is_empty() {
+            #[cfg(feature = "npu-prefill")]
+            if let Some(d) = &self.graph.shared.drafter {
+                let start = std::time::Instant::now();
+                if let Some(ids) = d.propose(
+                    self.graph.shared.hmx.as_ref(),
+                    &self.draft_id,
+                    base,
+                    token,
+                    &self.last,
+                    room.min(draft),
+                ) {
+                    let elapsed = start.elapsed();
+                    self.graph.stats.draft += elapsed;
+                    self.graph.stats.vtcm_steps += ids.len() as u64;
+                    for i in 0..ids.len() {
+                        self.control.attempt(
+                            i,
+                            elapsed.as_secs_f64() * 1000. / ids.len() as f64,
+                            true,
+                        );
+                    }
+                    t.extend_from_slice(&ids);
+                    if let Err(e) = self
+                        .check(&t)
+                        .and_then(|_| crate::graph::check_cancel(self.graph.cancel.as_deref()))
+                    {
+                        self.truncate(base);
+                        return Err(e);
+                    }
+                    // No native MTP anchor was run. Teach all committed inputs
+                    // so a missing seed or a lost accelerator can resume on CPU.
+                    return Ok(DraftProposal {
+                        tokens: t,
+                        mtp: ids.len(),
+                        attempts: 0,
+                        episodic: false,
+                        confidence,
+                        verify_start: std::time::Instant::now(),
+                    });
+                }
+            }
             let mut h = Vec::new();
             let mut chain = 1.;
             let result = (|| -> Result<()> {
@@ -1637,41 +1659,3 @@ pub mod mesh_fleet;
 #[cfg(any(test, feature = "testkit"))]
 #[path = "mini.rs"]
 pub(crate) mod mini;
-
-#[cfg(target_os = "linux")]
-#[test]
-fn shortcut_lane_placement() {
-    let cpus: Vec<_> = (0..12).collect();
-    assert_eq!(lane_start(&cpus, 8, |_| true), Some(8));
-    assert_eq!(lane_start(&[], 8, |i| i < 8), Some(4));
-    assert_eq!(lane_start(&[], 8, |i| i != 2), None);
-    assert_eq!(lane_start(&cpus[1..], 8, |_| true), None);
-    assert_eq!(lane_start(&cpus, 12, |_| true), None);
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn shortcut_workers_are_pinned() {
-    use rustix::thread::sched_getaffinity;
-    let before = sched_getaffinity(None).unwrap();
-    let Some(start) = lane_start(&[], 8, |i| before.is_set(i)) else {
-        return;
-    };
-    let pools = build_pools(&[], 8, 8, None, Mode::On).unwrap();
-    let lane = pools.lane.unwrap();
-    let check = |pool: &rayon::ThreadPool, first: usize, count: usize| {
-        assert_eq!(pool.current_num_threads(), count);
-        pool.broadcast(|ctx| {
-            let mask = sched_getaffinity(None).unwrap();
-            assert_eq!(mask.count(), 1);
-            assert!(mask.is_set(first + ctx.index()));
-        });
-    };
-    check(&pools.decode, 0, 8);
-    check(&lane.shortcut_pool, start, 4);
-    assert_eq!(lane.mixer.is_some(), start == 4);
-    if let Some(pool) = lane.mixer {
-        check(&pool, 0, 4);
-    }
-    assert_eq!(before, sched_getaffinity(None).unwrap());
-}

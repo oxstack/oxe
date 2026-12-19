@@ -15,7 +15,7 @@ use std::time::Instant;
 use std::{
     collections::HashMap,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Condvar, Mutex,
     },
 };
@@ -119,6 +119,7 @@ pub(crate) struct HmxRuntime {
     policy: HmxPolicy,
     layers: Vec<HashMap<&'static str, (NpuLinear, usize, usize)>>,
     ctx: NpuCtx,
+    pub(crate) dsa: bool,
     submit: Arc<Submit>,
     pub fused: bool,
 }
@@ -128,7 +129,11 @@ impl HmxRuntime {
             emu,
             policy,
             list,
-            oxn::CAP_W8A8_RELU2 | oxn::CAP_W8A8_XU8 | oxn::CAP_VTCM_FFN,
+            oxn::CAP_W8A8_RELU2
+                | oxn::CAP_W8A8_XU8
+                | oxn::CAP_VTCM_FFN
+                | oxn::CAP_DSA
+                | oxn::CAP_VTCM_DRAFT,
         )
     }
     pub fn open_with_caps(
@@ -154,6 +159,7 @@ impl HmxRuntime {
             #[cfg(not(feature = "npu-device"))]
             return Err("Nano HMX requires npu-device".into());
         };
+        let dsa = std::env::var("OXE_NEMO_HMX_DSA").as_deref() == Ok("1") && backend.supports_dsa();
         let fused = backend.supports_w8a8_relu2()
             && backend.supports_w8a8_xu8()
             && backend.supports_vtcm_ffn()
@@ -202,9 +208,116 @@ impl HmxRuntime {
             policy,
             ctx,
             fused,
+            dsa,
             submit: Arc::new(Submit::new()?),
             layers: vec![HashMap::new(); 40],
         })
+    }
+
+    // The graph supplies at most one 1024-row mixer tile. All planes together
+    // take <15 MiB at 4096 keys, so reuse ACT and OUT without another RPC slot.
+    fn dsa_tile(
+        &mut self,
+        kv: &crate::graph::Kv,
+        q: &mut Batch,
+        iq: &Batch,
+        proj: &Batch,
+        stats: &mut Stats,
+    ) -> Result<()> {
+        use half::f16;
+        let start = Instant::now();
+        let n = kv.index.len() / 128;
+        let m = q.len();
+        if !self.dsa
+            || !(1..=1024).contains(&m)
+            || !(m..=4096).contains(&n)
+            || kv.rows.len() != n * 512
+            || kv.index.len() != n * 128
+            || (n > 2048 && (iq.len() != m || proj.len() != m))
+        {
+            return Err("invalid Nano DSA geometry".into());
+        }
+        let a = self.ctx.act_buf_info(0, 0)?;
+        let o = self.ctx.out_buf_info(0)?;
+        let v = n * 512;
+        let idxk = 2 * v;
+        let query = idxk + n * 256;
+        let idxq = query + m * 8192;
+        let weights = idxq + m * 1024;
+        let bytes = weights + (m * 16).next_multiple_of(128);
+        if bytes > a.len || m * 8192 > o.len {
+            return Err("short DSA staging buffer".into());
+        }
+        // SAFETY: exclusive runtime on the submit thread, checked mapped extent.
+        // ACT is 128-byte aligned and the borrow ends before the synchronous RPC.
+        let act = unsafe { std::slice::from_raw_parts_mut(a.ptr.cast::<f16>(), bytes / 2) };
+        for (i, row) in kv.rows.as_chunks::<512>().0.iter().enumerate() {
+            let j = i * 256;
+            act[j..j + 256].copy_from_slice(&row[..256]);
+            act[v / 2 + j..v / 2 + j + 256].copy_from_slice(&row[256..]);
+        }
+        act[idxk / 2..query / 2].copy_from_slice(&kv.index);
+        let pack = |dst: &mut [f16], src: &Batch, width: usize| -> Result<()> {
+            for (row, input) in dst.chunks_exact_mut(width).zip(src) {
+                if input.len() != width {
+                    return Err("invalid DSA query".into());
+                }
+                half::slice::HalfFloatSliceExt::convert_from_f32_slice(row, input);
+            }
+            Ok(())
+        };
+        pack(&mut act[query / 2..idxq / 2], q, 4096)?;
+        act[weights / 2..].fill(f16::ZERO);
+        if n > 2048 {
+            pack(&mut act[idxq / 2..weights / 2], iq, 512)?;
+            for (dst, p) in act[weights / 2..]
+                .as_chunks_mut::<8>()
+                .0
+                .iter_mut()
+                .zip(proj)
+            {
+                if p.len() != 4 {
+                    return Err("invalid DSA projection".into());
+                }
+                for (pair, x) in dst.as_chunks_mut::<2>().0.iter_mut().zip(p) {
+                    pair[0] = f16::from_bits(x.to_bits() as u16);
+                    pair[1] = f16::from_bits((x.to_bits() >> 16) as u16);
+                }
+            }
+        } else {
+            act[idxq / 2..weights / 2].fill(f16::ZERO);
+        }
+        let params = oxn::DsaParams {
+            q_slot: a.slot,
+            q_off: query as u32,
+            kv_slot: a.slot,
+            k_off: 0,
+            v_off: v as u32,
+            idxk_off: idxk as u32,
+            idx_slot: a.slot,
+            idxq_off: idxq as u32,
+            proj_off: weights as u32,
+            o_slot: o.slot,
+            o_off: 0,
+            nq: m as u32,
+            nkv: n as u32,
+            q_pos0: (n - m) as u32,
+            top_k: oxn::DSA_TOPK,
+            flags: oxn::DsaFlags::CAUSAL,
+        };
+        let ctx = &mut self.ctx;
+        let timing = self.submit.install(move || ctx.dsa(&params))?;
+        // SAFETY: OUT has the checked length above and the RPC has completed.
+        let out = unsafe { std::slice::from_raw_parts(o.ptr.cast::<f16>(), m * 4096) };
+        if out.iter().any(|v| !v.is_finite()) {
+            return Err("nonfinite DSA output".into());
+        }
+        for (row, src) in q.iter_mut().zip(out.as_chunks::<4096>().0) {
+            half::slice::HalfFloatSliceExt::convert_to_f32_slice(&src[..], row);
+        }
+        stats.hmx_dsa += start.elapsed();
+        stats.hmx_dsa_dsp_us += u64::from(timing.dsp_us);
+        Ok(())
     }
 
     pub fn add(
@@ -437,6 +550,13 @@ struct Tickets {
     next: [u64; 2],
     served: [u64; 2],
     busy: bool,
+    vtcm_evict_epoch: u64,
+}
+
+// Unique across reopened devices. The ticket mutex serializes publication.
+fn next_epoch() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 struct Admission<'a>(&'a Submit, usize);
@@ -477,7 +597,10 @@ impl Submit {
             .build()
             .map_err(|e| e.to_string())?;
         Ok(Self {
-            queue: Mutex::default(),
+            queue: Mutex::new(Tickets {
+                vtcm_evict_epoch: next_epoch(),
+                ..Tickets::default()
+            }),
             ready: Condvar::new(),
             staging,
             pool: Some(pool),
@@ -488,6 +611,14 @@ impl Submit {
     // has a single shared bank. Release *inside* the staging pool so a caller
     // stealing the other branch during install can never wait on its own stack.
     fn project<T: Send>(&self, priority: Priority, f: impl FnOnce() -> T + Send) -> T {
+        self.admit(priority, true, move |_| f())
+    }
+    fn admit<T: Send>(
+        &self,
+        priority: Priority,
+        evicts: bool,
+        f: impl FnOnce(u64) -> T + Send,
+    ) -> T {
         let class = priority as usize;
         let mut q = self.queue.lock().unwrap();
         let ticket = q.next[class];
@@ -499,11 +630,16 @@ impl Submit {
             q = self.ready.wait(q).unwrap();
         }
         q.busy = true;
+        // Set A+B, expert and DSA projections can all overwrite the draft bank.
+        if evicts {
+            q.vtcm_evict_epoch = next_epoch();
+        }
+        let epoch = q.vtcm_evict_epoch;
         drop(q);
         let admission = Admission(self, class);
         self.staging.install(move || {
             let _guard = admission;
-            f()
+            f(epoch)
         })
     }
     fn install<T: Send>(&self, f: impl FnOnce() -> T + Send) -> T {
@@ -521,10 +657,21 @@ impl Drop for Submit {
 
 pub(crate) struct Slot {
     pub experts: Option<experts::Experts>,
+    pub(crate) dsa: bool,
     submit: Arc<Submit>,
     pub(crate) runtime: Mutex<HmxRuntime>,
 }
 impl Slot {
+    pub(crate) fn with_draft_ctx<T: Send>(
+        &self,
+        run: impl FnOnce(&mut NpuCtx, u64) -> Result<T> + Send,
+    ) -> Result<T> {
+        self.submit.admit(Priority::High, false, move |epoch| {
+            let mut rt = self.runtime.lock().map_err(|_| "HMX mutex poisoned")?;
+            let ctx = &mut rt.ctx;
+            self.submit.install(move || run(ctx, epoch))
+        })
+    }
     pub fn new(rt: HmxRuntime, config: Option<experts::Config>, s: Shape) -> Result<Self> {
         let experts = config
             .filter(|_| rt.fused)
@@ -533,6 +680,7 @@ impl Slot {
         Ok(Self {
             experts,
             submit: rt.submit.clone(),
+            dsa: rt.dsa,
             runtime: Mutex::new(rt),
         })
     }
@@ -540,6 +688,28 @@ impl Slot {
 #[derive(Clone, Copy)]
 pub(crate) struct Layer<'a>(pub &'a Slot, pub usize);
 impl Layer<'_> {
+    pub fn for_dsa(self, s: Shape, end: usize) -> Option<Self> {
+        (self.0.dsa && end <= 4096 && (s.q, s.att, s.idx, s.ih, s.top) == (16, 256, 128, 4, 2048))
+            .then_some(self)
+    }
+    pub fn dsa(
+        self,
+        kv: &crate::graph::Kv,
+        q: &mut Batch,
+        iq: &Batch,
+        proj: &Batch,
+        stats: &mut Stats,
+    ) -> Result<()> {
+        self.0.submit.project(Priority::High, move || {
+            let mut rt = self.0.runtime.lock().map_err(|_| "HMX mutex poisoned")?;
+            let result = rt.dsa_tile(kv, q, iq, proj, stats);
+            if result.is_err() {
+                FAILED.store(true, Ordering::Release)
+            }
+            result
+        })
+    }
+
     fn run(
         self,
         names: &[&str],
