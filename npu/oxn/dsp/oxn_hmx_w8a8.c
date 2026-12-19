@@ -1870,9 +1870,10 @@ static inline HVX_Vector oxn_hvx_w8a8_relu2_pair_sf(
     return Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(o1, o0));
 }
 
+/* dst_hf may equal src_sf. Load each group before packing it in place. */
 static __attribute__((noinline)) void oxn_hvx_w8a8_relu2_pairs(
-        HVX_Vector * restrict dst_hf,
-        const HVX_Vector * restrict src_sf,
+        HVX_Vector *dst_hf,
+        const HVX_Vector *src_sf,
         uint32_t n_pairs) {
     const HVX_Vector zero      = Q6_V_vzero();
     const HVX_Vector abs_mask  = Q6_V_vsplat_R(0x7fffffffu);
@@ -1904,8 +1905,10 @@ static __attribute__((noinline)) void oxn_hvx_w8a8_relu2_pairs(
             n3_q, n2, n1_q, d3_q, d2, d1_q, one, two_q, rcp_magic);
     }
     if (i < n_pairs) {
+        const HVX_Vector a0 = src_sf[2u * i + 0u];
+        const HVX_Vector a1 = src_sf[2u * i + 1u];
         dst_hf[i] = oxn_hvx_w8a8_relu2_pair_sf(
-            src_sf[2u * i + 0u], src_sf[2u * i + 1u],
+            a0, a1,
             zero, abs_mask, exp_inf, c_sat, c_256_qf,
             n3_q, n2, n1_q, d3_q, d2, d1_q, one, two_q, rcp_magic);
     }
