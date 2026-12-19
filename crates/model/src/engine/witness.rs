@@ -3,6 +3,11 @@ use super::*;
 
 use kernels_sys::witness::reachable;
 
+pub(super) fn beats_draft((score, row): (f32, u32), token: u32, draft: f32) -> bool {
+    score > f32::NEG_INFINITY
+        && (score > draft || (score == draft && row < token) || draft.is_nan())
+}
+
 impl Engine<'_> {
     pub(super) fn witness_enabled(&self, run: &Run, active: usize) -> bool {
         if !self.reject_witness
@@ -39,6 +44,28 @@ impl Engine<'_> {
             && run.toks[..active].iter().all(|&t| (t as usize) < w.rows)
     }
 
+    // The packed CPU head has identical reductions for one and many lanes.
+    // Publish the child's score in the existing watched-candidate slot.
+    pub(super) fn linear_thresholds(&self, run: &Run, tss: &mut [ThreadState], xin_ready: bool) {
+        let w = self.w(self.plan.output);
+        let n = tss.len();
+        for (p, ts) in tss[..n - 1].iter_mut().enumerate() {
+            if !xin_ready {
+                // SAFETY: same completed final-layer rows as head(), worker zero only.
+                ts.xin
+                    .copy_from_slice(unsafe { self.scratch.x2.at(p, 0..w.k) });
+            }
+            self.norm(ts, None, run.head_norm);
+            let id = run.toks[p + 1] as usize;
+            let base = id & !7;
+            let mut out = [0.; 8];
+            let act = ts.acts.get(w.qtype(), &ts.xn);
+            self.mv(w, 0, base..base + 8, out.as_mut_ptr(), ts.xn.as_ptr(), act);
+            self.plan.desc.cap_logits(&mut out);
+            self.cand_val[p + 1].store(out[id & 7].to_bits(), Relaxed);
+        }
+    }
+
     pub(super) fn witness_mask(&self, run: &Run, tss: &mut [ThreadState], xin_ready: bool) -> u32 {
         let w = self.w(self.plan.output);
         let mut last = None;
@@ -62,5 +89,47 @@ impl Engine<'_> {
                 out
             },
         )
+    }
+}
+
+#[test]
+fn linear_threshold_matches_ordered_top_one() {
+    // Exhaust every four-row vocabulary over ties, negative scores, signed
+    // zero, non-finite values and adjacent floats. Simulate two ordered strips.
+    let scores = [
+        f32::NAN,
+        f32::NEG_INFINITY,
+        -2.,
+        -0.,
+        0.,
+        1.,
+        1f32.next_up(),
+        f32::INFINITY,
+    ];
+    for mut n in 0..scores.len().pow(4) {
+        let row: [f32; 4] = std::array::from_fn(|_| {
+            let v = scores[n % scores.len()];
+            n /= scores.len();
+            v
+        });
+        let seed = (f32::NEG_INFINITY, u32::MAX);
+        let mut expected = seed;
+        for (i, &v) in row.iter().enumerate() {
+            if v > expected.0 {
+                expected = (v, i as u32);
+            }
+        }
+        for (i, &draft) in row.iter().enumerate() {
+            let mut best = seed;
+            let mut second = seed;
+            let mut reject = false;
+            for base in [0, 2] {
+                head_top2(&row[base..base + 2], base, &mut best, &mut second);
+                reject |= beats_draft(best, i as u32, draft);
+            }
+            assert_eq!(best.1, expected.1);
+            assert_eq!(best.0.to_bits(), expected.0.to_bits());
+            assert_eq!(reject, expected.1 != u32::MAX && expected.1 != i as u32);
+        }
     }
 }

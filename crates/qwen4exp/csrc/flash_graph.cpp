@@ -750,6 +750,8 @@ struct fg_ctx {
         int saved_k = 0;
         std::vector<OxeHit> sample_hits[64];
         bool    witness = false;
+        std::atomic<int> live_lanes{0};
+        float threshold[FG_GRAPH_SLOTS] = {};
         uint32_t live = 0;
         bool    has_surv = false;
         bool    two_wave_skip_b = false;
@@ -881,6 +883,13 @@ static inline int32_t fg_row_argmax_neon(const float * row, int64_t n) {
         }
     }
     return (int32_t) best;
+}
+
+// Match the ordered strict-max reduction. A NaN draft cannot win against
+// any qualifying row. With no qualifying row, leave the fallback untouched.
+static inline bool fg_beats_draft(float score, int row, float draft, int token) {
+    return score > -INFINITY &&
+           (score > draft || (score == draft && row < token) || std::isnan(draft));
 }
 
 // i8mm repacked dense matmul (kernels-sys callbacks, set once by Rust)
@@ -4715,7 +4724,25 @@ void repack_mm_op(ggml_tensor * dst, int ith, int nth, void * ud) {
         // Probe child groups before looking for other witnesses. Children
         // are topologically ordered. A missing group never proves rejection.
         auto & am = am_ctx->fused_am;
-        const bool probe = !am.sample_k && am.witness && (am.has_surv || v2) && !write_y && am.relax_delta == 0 &&
+        // Only a chain has a discardable suffix. Keep plane ranking, branching
+        // witnesses, sampled verification and full-logit callers unchanged.
+        bool linear = am.witness && !v2 && !am.sample_k && !write_y && am.relax_delta == 0 &&
+            T_eff > 1 && T_eff <= 16 && (wty == GGML_TYPE_Q6_K || wty == GGML_TYPE_Q4_K) && R % 8 == 0;
+        for (int i = 1; linear && i < T_eff; ++i)
+            linear = am.parents[i] == i - 1 && am.toks[i] >= 0 && am.toks[i] < R;
+        if (linear) {
+            if (!ith) am.live_lanes.store((int) T_eff, std::memory_order_relaxed);
+            if (qbuf.size() < act_rb) qbuf.resize(act_rb);
+            for (int p = ith; p + 1 < T_eff; p += nth) {
+                const int id = am.toks[p + 1];
+                const auto * group = (const uint8_t *) w->data + (id & ~7) * w->nb[1];
+                repack_quant_row(wty, xp + p * K, qbuf.data(), K);
+                repack_gemv(wty, (int) K, strip_buf, group, qbuf.data(), 8);
+                am.threshold[p] = strip_buf[id & 7];
+            }
+            am.bar.wait(ith, nth);
+        }
+        const bool probe = !linear && !am.sample_k && am.witness && (am.has_surv || v2) && !write_y && am.relax_delta == 0 &&
             T_eff > 1 && (wty == GGML_TYPE_Q6_K || wty == GGML_TYPE_Q4_K) && R % 8 == 0;
         int lane[FG_GRAPH_SLOTS];
         for (int j = 0; j < T_eff; ++j) lane[j] = j;
@@ -4821,8 +4848,8 @@ void repack_mm_op(ggml_tensor * dst, int ith, int nth, void * ud) {
             // Only the fused head consumes top two plus watched children. Keep
             // the original repack for full logits and lazy fg_verify_copy_row.
             auto *model = am_ctx->m;
-            const int64_t prefix = (probe || am.sample_k) ? 0 : mixed_prefix(qbuf.data(), strip_buf, strip_sz, std::min(strip_sz, nc), t_cnt);
-            if (!prefix && !write_y && model && w == model->output && wty == GGML_TYPE_Q6_K &&
+            const int64_t prefix = (linear || probe || am.sample_k) ? 0 : mixed_prefix(qbuf.data(), strip_buf, strip_sz, std::min(strip_sz, nc), t_cnt);
+            if (!linear && !prefix && !write_y && model && w == model->output && wty == GGML_TYPE_Q6_K &&
                 K == 2048 && R == 248320 && t_cnt <= (v2 ? FG_GRAPH_SLOTS : 16) && act_rb == 8 * 292 &&
                 // Keep the shared weight unpack for multi-lane verification.
                 (v2 || t_cnt == 1 || !g_repack_ops.vl_gemv) &&
@@ -4856,8 +4883,11 @@ void repack_mm_op(ggml_tensor * dst, int ith, int nth, void * ud) {
             for (int64_t s0 = 0; s0 < nc; s0 += strip_sz) {
                 const int64_t sc = std::min<int64_t>(strip_sz, nc - s0);
                 const uint8_t * wsp = wp + (size_t) s0 * w->nb[1];
-                for (int64_t lt0 = 0; lt0 < t_cnt; lt0 += 16) {
-                    const int nl = (int) std::min<int64_t>(16, t_cnt - lt0);
+                // A stale relaxed load can only perform extra work. Every
+                // worker still finishes the entire correction row.
+                const int64_t width = linear ? am.live_lanes.load(std::memory_order_relaxed) : t_cnt;
+                for (int64_t lt0 = 0; lt0 < width; lt0 += 16) {
+                    const int nl = (int) std::min<int64_t>(16, width - lt0);
                     float * outs[16];
                     const void * acts[16];
                     for (int l = 0; l < nl; ++l) {
@@ -4898,6 +4928,13 @@ void repack_mm_op(ggml_tensor * dst, int ith, int nth, void * ud) {
                             b_val2[j] = s2;
                             b_val[j] = v;
                             b_idx[j] = (int32_t) (r0 + s0) + loc;
+                            if (linear && j + 1 < width &&
+                                fg_beats_draft(v, b_idx[j], am.threshold[j], am.toks[j + 1])) {
+                                // C++17 equivalent of fetch_min(j + 1, Relaxed).
+                                int old = (int) width;
+                                while (old > j + 1 && !am.live_lanes.compare_exchange_weak(
+                                        old, (int) j + 1, std::memory_order_relaxed)) {}
+                            }
                         } else if (v > b_val2[j]) {
                             b_val2[j] = v;
                         }
@@ -4914,6 +4951,23 @@ void repack_mm_op(ggml_tensor * dst, int ith, int nth, void * ud) {
             }
         };
 
+        if (linear) {
+            run_wave(0, T_eff, std::min<int64_t>(2048, STRIP_BUF_FLOATS / T_eff / 8 * 8));
+            am.bar.wait(ith, nth);
+            const int live = am.live_lanes.load(std::memory_order_relaxed);
+            for (int j = live; j < T_eff; ++j) {
+                am.idx[ith][j] = -1;
+                am.val[ith][j] = am.val2[ith][j] = -INFINITY;
+            }
+            if (!ith) {
+                am.nth = nth;
+                // Native MTP keeps its full pending width for lazy replay.
+                am.nt = am.has_surv ? live : (int) T_eff;
+                am_ctx->active_lanes.store(am.nt, std::memory_order_release);
+                am.done = true;
+            }
+            return;
+        }
         if (count_live < T_eff) {
             // Dense activation rows, sparse original output slots for the
             // tree walker, lazy logits and pending recurrent state.
@@ -18648,6 +18702,159 @@ int fg_selftest_repack(int nth) {
     int fg_selftest_two_wave_head(int nth);
     if (fg_selftest_two_wave_head(nth) != 0) ok = false;
     return ok ? 0 : 1;
+}
+
+// Model-free native test and opt-in benchmark of the production head op.
+// Repeat a quantized panel to create exact ties across strips and workers.
+int fg_test_linear_head(int nth, bool bench, bool q4) {
+    if (nth < 1 || nth > 16 || !g_repack_ops.vl_gemv) return 1;
+    if (!fg_beats_draft(-2, 3, -2, 4) || fg_beats_draft(-2, 5, -2, 4) ||
+        !fg_beats_draft(-0.f, 3, 0.f, 4) || fg_beats_draft(NAN, 0, -2, 4) ||
+        !fg_beats_draft(-2, 5, NAN, 4) || fg_beats_draft(-INFINITY, 0, -INFINITY, 4)) return 2;
+    const int K = bench ? 2048 : 256, panel = 1024;
+    const auto type = q4 ? GGML_TYPE_Q4_K : GGML_TYPE_Q6_K;
+    const auto pack = q4 ? g_repack_ops.repack_q4k : g_repack_ops.repack_q6k;
+    const size_t rb = ggml_row_size(type, K);
+    std::vector<uint8_t> raw(panel * rb), packed((bench ? 248320 : 8192) * rb);
+    std::vector<float> data(panel * K);
+    uint32_t rng = 737;
+    auto rnd = [&]() {
+        rng = rng * 1664525u + 1013904223u;
+        return (rng >> 8) * 0x1p-23f - 1.f;
+    };
+    for (float & f : data) f = rnd();
+    ggml_quantize_chunk(type, data.data(), raw.data(), 0, panel, K, nullptr);
+    if (pack(raw.data(), packed.data(), panel, K)) return 3;
+    for (size_t i = raw.size(); i < packed.size(); i += raw.size())
+        std::memcpy(packed.data() + i, packed.data(), std::min(raw.size(), packed.size() - i));
+
+    auto fc = std::make_unique<fg_ctx>();
+    auto & am = fc->fused_am;
+    am.active = true;
+    ggml_tensor w{}, x{}, y{};
+    w.type = type;
+    w.ne[0] = K;
+    w.nb[1] = rb;
+    w.data = packed.data();
+    x.type = GGML_TYPE_F32;
+    x.data = data.data();
+    y.src[0] = &w;
+    y.src[1] = &x;
+    y.ne[2] = y.ne[3] = 1;
+    for (int R : {8192, 151936, 248320}) {
+        if (bench != (R != 8192)) continue;
+        w.ne[1] = y.ne[0] = R;
+        std::vector<float> logits(16 * R);
+        y.data = logits.data();
+        for (int T = 2; T <= 16; ++T) {
+            if (bench && T != 4 && T != 8 && T != 16) continue;
+            y.ne[1] = T;
+            for (int i = 0; i < T; ++i) {
+                am.parents[i] = i - 1;
+                am.surv[i] = 1;
+            }
+            auto scan = [&](bool drop, bool full) {
+                fc->active_lanes.store(T);
+                am.done = false;
+                am.witness = drop;
+                am.need_all_logits = full;
+                const auto start = std::chrono::steady_clock::now();
+#pragma omp parallel num_threads(nth)
+                {
+                    repack_mm_head_op(&y, omp_get_thread_num(), omp_get_num_threads(), fc.get());
+                }
+                return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+            };
+            am.has_surv = true;
+            fc->lane_drop_enabled = 1;
+            scan(true, true);
+            int winner[16];
+            for (int i = 0; i < T; ++i) {
+                float * row = logits.data() + i * R;
+                winner[i] = (int) (std::max_element(row, row + R) - row);
+            }
+            for (int keep = 1; keep <= T; ++keep) {
+                if (bench && keep != 1 && keep != T && keep != T / 2) continue;
+                for (int i = 1; i < T; ++i) {
+                    // Later duplicate loses to the first equal score. Also
+                    // exercise strict losses to a larger logit.
+                    am.toks[i] = winner[i - 1];
+                    if (i == keep) am.toks[i] = i % 2 && !bench ? am.toks[i] + panel : am.toks[i] ^ 1;
+                }
+                auto check = [&]() {
+                    if (!am.done || am.nt != (am.has_surv ? keep : T) || fc->active_lanes.load() != am.nt ||
+                        am.live_lanes.load() != keep) return false;
+                    for (int i = 0; i < T; ++i) {
+                        int best = 0;
+                        for (int th = 1; th < am.nth; ++th)
+                            if (am.val[th][i] > am.val[best][i]) best = th;
+                        if (i >= keep) {
+                            if (am.idx[best][i] != -1) return false;
+                        } else if (am.idx[best][i] != winner[i] ||
+                            std::memcmp(&am.val[best][i], &logits[i * R + winner[i]], sizeof(float))) return false;
+                    }
+                    return true;
+                };
+                if (!bench) {
+                    for (bool hints : {false, true}) {
+                        fc->lane_drop_enabled = hints;
+                        am.has_surv = hints;
+                        scan(true, false);
+                        if (!check()) return 4;
+                    }
+                    continue;
+                }
+                double before[5], after[5];
+                for (int i = 0; i < 5; ++i) {
+                    if (!(i & 1)) before[i] = scan(false, false);
+                    after[i] = scan(true, false);
+                    if (!check()) return 5;
+                    if (i & 1) before[i] = scan(false, false);
+                }
+                std::sort(before, before + 5);
+                std::sort(after, after + 5);
+                std::fprintf(stderr, "Q6_K rows=%d K=%d B=%d keep=%d %.3f -> %.3f ms %.2fx\n",
+                             R, K, T, keep, before[2], after[2], before[2] / after[2]);
+            }
+        }
+    }
+    return 0;
+}
+
+// Check the decode partition itself, including uneven and empty ranges.
+// Execute workers in reverse order and compare both output and state bits.
+int fg_test_gdn_partition() {
+    constexpr int H = 24, N = 128;
+    std::vector<float> state(H*N*N), ref(H*N + H*N*N), got(ref.size());
+    ggml_tensor dst{}, inputs[6]{};
+    std::vector<float> data(5*H*N);
+    for (size_t i = 0; i < data.size(); ++i) data[i] = (int(i % 53) - 26) * 0.001f;
+    for (size_t i = 0; i < state.size(); ++i) state[i] = (int(i % 31) - 15) * 0.01f;
+    for (int i = 0; i < 6; ++i) {
+        auto & a = inputs[i];
+        dst.src[i] = &a;
+        a.data = i == 5 ? state.data() : data.data() + i*H*N;
+        a.ne[0] = i == 3 || i == 4 ? 1 : N;
+        a.ne[1] = i < 2 ? H / 2 : H;
+        a.ne[2] = a.ne[3] = 1;
+        a.nb[1] = a.ne[0] * sizeof(float);
+        a.nb[2] = N*N*sizeof(float);
+    }
+    dst.data = ref.data();
+    fg_gdn_x4_cpu(&dst, 0, 1, (void *) 1);
+    dst.data = got.data();
+    for (int nth = 2; nth <= 32; ++nth) {
+        std::fill(got.begin(), got.end(), NAN);
+        for (int i = nth - 1; i >= 0; --i) {
+            fg_gdn_x4_cpu(&dst, i, nth, (void *) 1);
+            const int first = H * i / nth;
+            for (int h = 0; h < H; ++h) {
+                if ((h < first) != std::isnan(got[h*N])) return nth;
+            }
+        }
+        if (std::memcmp(ref.data(), got.data(), got.size()*sizeof(float))) return nth;
+    }
+    return 0;
 }
 
 int fg_selftest_two_wave_head(int nth) {
