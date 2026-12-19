@@ -7,6 +7,15 @@ use crate::{
 use half::bf16;
 use rayon::prelude::*;
 
+#[cfg(target_arch = "aarch64")]
+mod i8mm;
+
+// For each K=32 block, sum((q-8)*x) = sum(q*x) - 8*sum(x).
+// At any point a lane's coefficient is -8 or q-8, hence |dot| <= 32*8*128.
+fn correction(x: &Block) -> i32 {
+    -8 * x.values.iter().map(|&v| i32::from(v)).sum::<i32>()
+}
+
 pub const BYTES: usize = 18;
 
 pub fn pack_row(row: &mut [f32], dst: &mut [u8]) -> Result<()> {
@@ -84,9 +93,25 @@ pub fn project<const Q5: bool>(
         return vec![];
     };
     let k = first.len() / 32;
+    #[cfg(target_arch = "aarch64")]
+    // At width two, packing costs outweigh the gain for Q5 and small Q4
+    // projections. Keep SDOT for narrow odd batches to avoid padding.
+    if std::arch::is_aarch64_feature_detected!("i8mm") {
+        match input.rows.len() {
+            2 if !Q5 && rows > 4096 => {
+                return i8mm::run::<Q5, 1>(input.rotated(), k, w, rows, buffers)
+            }
+            4 => return i8mm::run::<Q5, 2>(input.rotated(), k, w, rows, buffers),
+            5 if !Q5 => return i8mm::run::<Q5, 3>(input.rotated(), k, w, rows, buffers),
+            6 => return i8mm::run::<Q5, 3>(input.rotated(), k, w, rows, buffers),
+            7 if !Q5 => return i8mm::run::<Q5, 4>(input.rotated(), k, w, rows, buffers),
+            8..=16 => return i8mm::run::<Q5, 4>(input.rotated(), k, w, rows, buffers),
+            _ => {}
+        }
+    }
     if input.rows.len() > 8 {
         return crate::q8::panels(input.rotated(), k, rows, |x, row, dst| {
-            Inputs(x).tile::<Q5>(w, row, dst)
+            Inputs(x).tile::<Q5>(w, row, dst, &[])
         });
     }
     input
@@ -151,14 +176,30 @@ impl<const B: usize> Inputs<'_, B> {
         buffers: &mut crate::weights::Buffers,
     ) -> Batch {
         let mut flat = buffers.output(B, rows);
+        // Only the small SDOT specializations use an activation correction.
+        let bias: Vec<_> = if crate::q8::use_dotprod() && !Q5 && B <= 3 {
+            (0..self.0[0].len())
+                .map(|j| self.0.map(|x| correction(&x[j])))
+                .collect()
+        } else {
+            vec![]
+        };
         let out = flat.as_chunks_mut::<B>().0;
         out.par_chunks_mut(4)
             .with_min_len(4)
             .enumerate()
-            .for_each(|(i, dst)| self.tile::<Q5>(w, 4 * i, dst));
+            .for_each(|(i, dst)| self.tile::<Q5>(w, 4 * i, dst, &bias));
         buffers.finish(flat, B)
     }
-    fn tile<const Q5: bool>(&self, w: &[u8], offset: usize, dst: &mut [[f32; B]]) {
+    fn tile<const Q5: bool>(
+        &self,
+        w: &[u8],
+        offset: usize,
+        dst: &mut [[f32; B]],
+        bias: &[[i32; B]],
+    ) {
+        #[cfg(not(target_arch = "aarch64"))]
+        let _ = bias;
         #[cfg(target_arch = "aarch64")]
         let neon = crate::q8::use_dotprod();
 
@@ -169,7 +210,7 @@ impl<const B: usize> Inputs<'_, B> {
                 if Q5 {
                     crate::q5::sdot(self, w, offset, dst)
                 } else {
-                    self.sdot(w, offset, dst)
+                    self.sdot(w, offset, dst, bias)
                 }
             };
             return;
@@ -184,7 +225,7 @@ impl<const B: usize> Inputs<'_, B> {
     }
     #[cfg(target_arch = "aarch64")]
     #[target_feature(enable = "dotprod")]
-    unsafe fn sdot(&self, w: &[u8], row: usize, dst: &mut [[f32; B]]) {
+    unsafe fn sdot(&self, w: &[u8], row: usize, dst: &mut [[f32; B]], bias: &[[i32; B]]) {
         use std::arch::aarch64::*;
         let mut sums = [vdupq_n_f32(0.); B];
         let k = self.0[0].len();
@@ -196,17 +237,22 @@ impl<const B: usize> Inputs<'_, B> {
             // and four 16-byte vectors. Each activation has 32 bytes.
             let ws = vreinterpretq_f32_u32(vshll_n_u16::<16>(vld1_u16(tile.as_ptr().cast())));
             let packed = std::array::from_fn::<_, 4, _>(|i| vld1q_u8(tile[8 + 16 * i..].as_ptr()));
-            let low = packed
-                .map(|v| vreinterpretq_s8_u8(vsubq_u8(vandq_u8(v, vdupq_n_u8(15)), vdupq_n_u8(8))));
-            let high =
-                packed.map(|v| vreinterpretq_s8_u8(vsubq_u8(vshrq_n_u8::<4>(v), vdupq_n_u8(8))));
-            for (sum, x) in sums.iter_mut().zip(inputs) {
+            let center = |v| {
+                vreinterpretq_s8_u8(if B <= 3 {
+                    v
+                } else {
+                    vsubq_u8(v, vdupq_n_u8(8))
+                })
+            };
+            let low = packed.map(|v| center(vandq_u8(v, vdupq_n_u8(15))));
+            let high = packed.map(|v| center(vshrq_n_u8::<4>(v)));
+            for (i, (sum, x)) in sums.iter_mut().zip(inputs).enumerate() {
                 let block = &x[j];
                 let a = vld1q_s8(block.values.as_ptr());
                 let b = vld1q_s8(block.values[16..].as_ptr());
                 // One integer chain avoids a second zero and a vector add.
                 // Every partial sum is bounded by 32 * 8 * 128.
-                let mut dot = vdupq_n_s32(0);
+                let mut dot = vdupq_n_s32(if B <= 3 { bias[j][i] } else { 0 });
                 dot = vdotq_laneq_s32::<0>(dot, low[0], a);
                 dot = vdotq_laneq_s32::<1>(dot, low[1], a);
                 dot = vdotq_laneq_s32::<2>(dot, low[2], a);
@@ -248,7 +294,9 @@ mod tests {
     }
 
     fn check_parity<const K: usize>() {
-        let mut data = vec![0; 11 * K * BYTES];
+        // Cover both width-two dispatch paths and incomplete row groups.
+        let rows = if K == 4 { 4099 } else { 11 };
+        let mut data = vec![0; rows * K * BYTES];
         for (j, b) in data.as_chunks_mut::<BYTES>().0.iter_mut().enumerate() {
             b[..2].copy_from_slice(&bf16::from_f32((j as f32 - 22.) / 31.).to_le_bytes());
             for (i, v) in b[2..].iter_mut().enumerate() {
@@ -257,6 +305,10 @@ mod tests {
         }
         data[2..18].fill(0xf0);
         data[20..36].fill(0x0f);
+        // Exercise every nibble in both halves of a complete tile.
+        for (i, byte) in data[38..54].iter_mut().enumerate() {
+            *byte = (i as u8) * 17;
+        }
         if K == 96 {
             // Signed zeros, smallest BF16 subnormals and opposite scales.
             for (row, bits) in [0u16, 0x8000, 1, 0x8001, 0x3f80, 0xbf80]
@@ -271,15 +323,16 @@ mod tests {
                 }
             }
         }
+        data[36..38].copy_from_slice(&0x3f80u16.to_le_bytes());
         let original = data.clone();
         interleave(&mut data, K * 32);
-        let x: Batch = (0..9)
+        let x: Batch = (0..16)
             .map(|r| (0..K * 32).map(|j| ((r * 37 + j) as f32).cos()).collect())
             .collect();
-        for b in 1..=9 {
+        for b in 1..=16 {
             let batch = x[..b].to_vec();
             let input = Shared::new(&batch);
-            let y = apply(&input, &data, 11);
+            let y = apply(&input, &data, rows);
             let prefix = apply(&input, &data, 7);
             for (i, a) in input.rotated().chunks(K).enumerate() {
                 for (r, row) in original.chunks(K * BYTES).enumerate() {

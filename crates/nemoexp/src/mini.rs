@@ -2629,6 +2629,7 @@ fn early_shortcut_matches_serial_prep_bits() {
                     Pools {
                         decode: compute_pool(&[], 4).unwrap(),
                         prefill: None,
+                        lane: None,
                     },
                     false,
                     || Some(u64::MAX),

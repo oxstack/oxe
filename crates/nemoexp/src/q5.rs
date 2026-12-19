@@ -204,12 +204,18 @@ mod tests {
                 }
             }
         }
+        // Columns 0..16 are positive and 16..32 have the sign bit set.
+        data[2..6].fill(0xf0);
+        for (i, byte) in data[6..22].iter_mut().enumerate() {
+            *byte = (i as u8) * 17;
+        }
+        data[..2].copy_from_slice(&0x3c00u16.to_le_bytes());
         let original = data.clone();
         interleave(&mut data, K * 32);
-        let x: Batch = (0..9)
+        let x: Batch = (0..16)
             .map(|r| (0..K * 32).map(|j| ((r * 37 + j) as f32).cos()).collect())
             .collect();
-        for b in 1..=9 {
+        for b in 1..=16 {
             let batch = x[..b].to_vec();
             let input = Shared::new(&batch);
             for rows in [7, 11] {
