@@ -23,8 +23,15 @@ uses the available CPU count, capped at 8. A separate three-worker pool
 handles cold expert conversion and fallback reads. On Linux, use
 `--oxe-cpus 0-7` and `OXE_NEMO_IO_CPUS=8-11` on a 12-core X Elite to
 isolate compute from cold readers and the warmup producer. An explicit compute mask
-pins one worker per available selected CPU. The caller
-still submits io_uring requests before the mixer.
+pins one worker per available selected CPU. Pinned readers submit io_uring
+requests so their kernel workers inherit the I/O affinity.
+
+For a phase split on the same machine, use `--oxe-cpus 0-9`,
+`OXE_NEMO_PREFILL_IO_CPUS=10-11`, `OXE_NEMO_DECODE_THREADS=8` and
+`OXE_NEMO_IO_CPUS=8-11`. Prefill calls with a batch wider than eight
+use ten compute workers. Decode, MTP bursts and narrow calls use the first
+eight. Each phase reuses its own compute pool, readers and ring. The I/O
+masks select eligible cores for the three readers and kernel workers.
 
 - `OXE_NEMO_DENSE_QUANT=bf16` is the default. It retains checkpoint precision
   and uses FP32 activations for routed w1.
@@ -63,7 +70,8 @@ Set `OXE_NEMO_HMX_PREFILL=1` with `npu-device` for physical W8A8 execution,
 or use `emu` with `npu-prefill` for functional tests. CPU is the default.
 With `OXE_NEMO_PREFILL_BATCH=4096`, one routed expert sweep overlaps eight
 512-row mixer tiles. Tiles of at least 64 rows offload GDP Q/K/V, gate and
-output projections and dense/shared FFNs. Smaller tails and decode use CPU.
+output projections, dense/shared FFNs and both MoE latent projections.
+The BF16 router, smaller tails and decode stay on CPU.
 A dedicated submit thread runs the blocking calls. Compute workers pack
 activations and unpack GDP results directly into flat scratch.
 
@@ -71,7 +79,7 @@ activations and unpack GDP results directly into flat scratch.
 and can be zero on emulation. `hmx_marshal_ns` measures host packing and
 unpacking wall time. These times overlap CPU work and exclude RPC transport
 and queueing. The model fingerprint includes
-`hmx-w8a8:kblk512:fwht64:min64:tile512:v2` to separate CPU and previous
+`hmx-w8a8:kblk512:fwht64:min64:tile512:setb-latent:v3` to separate CPU and previous
 HMX snapshots. An accelerator failure resets the session and disables HMX
 until restart.
 
