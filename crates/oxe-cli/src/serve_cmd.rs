@@ -2299,6 +2299,7 @@ impl Host {
             "OXE_NEMO_MTP_Q4",
             "OXE_NEMO_LMHEAD_EARLY_DROP",
             "OXE_NEMO_SPIN_POOL",
+            "OXE_NEMO_REGISTERED_IO",
             "OXE_NEMO_MTP_ADAPTIVE_VOCAB",
             "OXE_NEMO_SAM_MAX_DRAFT",
             "OXE_NEMO_VTCM_DRAFTER",

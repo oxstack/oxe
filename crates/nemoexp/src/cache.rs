@@ -131,17 +131,42 @@ impl Expert {
         Ok(bytes)
     }
 }
+pub(crate) enum Slot {
+    Plain(MmapMut),
+    #[cfg(target_os = "linux")]
+    Fixed(ring::Lease),
+}
+impl std::ops::Deref for Slot {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Plain(m) => m,
+            #[cfg(target_os = "linux")]
+            Self::Fixed(l) => l,
+        }
+    }
+}
+impl std::ops::DerefMut for Slot {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        match self {
+            Self::Plain(m) => m,
+            #[cfg(target_os = "linux")]
+            Self::Fixed(l) => l,
+        }
+    }
+}
+
 // Ownership moves with the mapping. Neither the kernel nor a background
 // worker ever borrows a range of the live cache.
 pub(crate) enum Image {
     Converted(Vec<u8>),
-    Slot(MmapMut),
+    Slot(Slot),
 }
 struct Job {
     key: usize,
     expert: Expert,
     packed: Option<Span>,
-    slot: Option<MmapMut>,
+    slot: Option<Slot>,
 }
 struct Completion {
     key: usize,
@@ -186,7 +211,7 @@ impl Job {
                 .slot
                 .take()
                 .map(Ok)
-                .unwrap_or_else(|| MmapMut::map_anon(span.len));
+                .unwrap_or_else(|| MmapMut::map_anon(span.len).map(Slot::Plain));
             if let Ok(mut slot) = slot {
                 let direct = span
                     .src
@@ -346,6 +371,8 @@ pub(crate) struct Readers {
     #[cfg(target_os = "linux")]
     ring: Option<io_uring::IoUring>,
     #[cfg(target_os = "linux")]
+    registered: Option<ring::RegisteredReader>,
+    #[cfg(target_os = "linux")]
     pinned_io: bool,
     pub readers: Arc<rayon::ThreadPool>,
 }
@@ -364,6 +391,8 @@ impl Readers {
             #[cfg(target_os = "linux")]
             ring: readers.install(|| io_uring::IoUring::new(512).ok()),
             #[cfg(target_os = "linux")]
+            registered: None,
+            #[cfg(target_os = "linux")]
             pinned_io: io_mask.is_some(),
             readers: Arc::new(readers),
         })
@@ -376,7 +405,7 @@ pub struct Cache {
     pub io: Readers,
     prefill_io: Option<Readers>,
     arena: Option<MmapMut>,
-    images: Vec<Option<MmapMut>>,
+    images: Vec<Option<Slot>>,
     pub sidecar: Option<Arc<PackCache>>,
     base: usize,
     stride: usize,
@@ -418,6 +447,33 @@ impl Cache {
             None => None,
         };
         let stride = s.latent * s.hidden / 32 * 34;
+        #[cfg(target_os = "linux")]
+        let (io, prefill_io) = {
+            let mut io = io;
+            let mut prefill_io = prefill_io;
+            if stride == ring::SIZE && std::env::var("OXE_NEMO_REGISTERED_IO").as_deref() == Ok("1")
+            {
+                let mut budget = if crate::prefill_batch() > 8 {
+                    STREAM_SLOTS / 2
+                } else {
+                    0
+                };
+                let mut enable = |r: &mut Readers| {
+                    // Inherit the phase reader's affinity, including explicit CPU masks.
+                    if let Some(reader) = r.readers.install(|| ring::RegisteredReader::new(budget))
+                    {
+                        budget -= reader.slots;
+                        r.registered = Some(reader);
+                        r.ring = None;
+                    }
+                };
+                enable(&mut io);
+                if let Some(other) = &mut prefill_io {
+                    enable(other)
+                }
+            }
+            (io, prefill_io)
+        };
         // With a sidecar, individual mappings move between the arena and
         // asynchronous readers. Never reserve a second full-size arena.
         let (arena, base) = if sidecar.is_some() {
@@ -638,7 +694,17 @@ impl Cache {
                 let _ = tx.send((id, slot, result));
             });
         };
-        let active = cold.len().min(STREAM_SLOTS);
+        // Charge pinned mappings against the existing stream scratch allowance
+        // across both phases. LFU quotas and KV shrink accounting stay unchanged.
+        let budget = STREAM_SLOTS;
+        #[cfg(target_os = "linux")]
+        let budget = budget
+            - std::iter::once(&self.io)
+                .chain(&self.prefill_io)
+                .filter_map(|r| r.registered.as_ref())
+                .map(|r| r.slots)
+                .sum::<usize>();
+        let active = cold.len().min(budget);
         let parallel = active > 1
             && rayon::current_num_threads() > 1
             && cold
@@ -849,7 +915,7 @@ impl Cache {
             job.slot = self.images[slot].take();
         }
         #[cfg(target_os = "linux")]
-        if self.io.ring.is_some() {
+        if self.io.ring.is_some() || self.io.registered.is_some() {
             use rayon::prelude::*;
             let reads = jobs
                 .iter_mut()
@@ -859,9 +925,16 @@ impl Cache {
                 })
                 .collect::<Option<Vec<_>>>();
             if let Some(flight) = reads.and_then(|reads| {
+                if let Some(reader) = &self.io.registered {
+                    return reader.submit(reads).map(ring::Batch::Registered);
+                }
                 // io-wq may inherit the submitting task's affinity even
                 // when the ring was created on a pinned reader.
-                let submit = || ring::Flight::submit(&mut self.io.ring, reads);
+                let submit = || {
+                    ring::Flight::submit(&mut self.io.ring, reads)
+                        .map(Box::new)
+                        .map(ring::Batch::Ordinary)
+                };
                 if self.io.pinned_io {
                     self.io.readers.install(submit)
                 } else {
@@ -870,10 +943,7 @@ impl Cache {
             }) {
                 let (back, ring) = std::sync::mpsc::channel();
                 self.io.readers.spawn_fifo(move || {
-                    let (ring, reads) = match flight.wait() {
-                        Some((ring, data)) => (Some(ring), data),
-                        None => (None, None),
-                    };
+                    let (ring, reads) = flight.wait();
                     let end = Instant::now();
                     let buffers = reads
                         .map(|v| v.into_iter().map(Some).collect())
@@ -972,7 +1042,7 @@ impl Cache {
             Image::Converted(bytes) => {
                 let mut mapping = MmapMut::map_anon(self.stride).map_err(|e| e.to_string())?;
                 mapping.copy_from_slice(&bytes);
-                self.images[slot] = Some(mapping);
+                self.images[slot] = Some(Slot::Plain(mapping));
             }
         }
         self.free.pop();
