@@ -112,7 +112,7 @@ struct MtpTail {
 // and duplicate masking cannot leave stale proxy rows in a cached graph.
 struct DraftScreen {
     std::vector<mtp_screen::Block> rows;
-    int k = 32;
+    int k = 128;
     const ggml_tensor * source = nullptr;
 
     void init(const ggml_tensor * w, bool force = false) {
