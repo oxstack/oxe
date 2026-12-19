@@ -1,4 +1,6 @@
 mod depth;
+pub(crate) mod overlap;
+use overlap::Mode;
 mod state;
 use super::{
     cache::Cache,
@@ -23,7 +25,8 @@ pub fn prefill_batch() -> usize {
 /// Shared weights and one LFU arena. Lock before entering Rayon so a
 /// nested parallel job cannot block a worker on its own cache.
 pub struct NemoShared {
-    pub(crate) expert_overlap: bool,
+    pub(crate) expert_overlap: Mode,
+    lane: Option<Lane>,
     pub(crate) plan: Plan,
     pool: Arc<rayon::ThreadPool>,
     prefill_pool: Option<Arc<rayon::ThreadPool>>,
@@ -116,7 +119,28 @@ struct Window {
     hidden: Batch,
     previous: Row,
 }
+pub(crate) struct Lane {
+    mode: Mode,
+    pub shortcut_pool: Arc<rayon::ThreadPool>,
+    pub mixer: Option<Arc<rayon::ThreadPool>>,
+}
+
+#[cfg(target_os = "linux")]
+fn lane_start(cpus: &[usize], decode: usize, available: impl Fn(usize) -> bool) -> Option<usize> {
+    if decode != 8 || (!cpus.is_empty() && !cpus.starts_with(&[0, 1, 2, 3, 4, 5, 6, 7])) {
+        return None;
+    }
+    if (0..12).all(&available) {
+        Some(8)
+    } else if (0..8).all(available) {
+        Some(4)
+    } else {
+        None
+    }
+}
+
 pub(crate) struct Pools {
+    lane: Option<Lane>,
     decode: Arc<rayon::ThreadPool>,
     prefill: Option<Arc<rayon::ThreadPool>>,
 }
@@ -141,8 +165,34 @@ fn pool(cpus: &[usize]) -> Result<Pools> {
         Err(std::env::VarError::NotPresent) => wide,
         Err(e) => return Err(format!("OXE_NEMO_DECODE_THREADS: {e}")),
     };
+    build_pools(cpus, wide, decode, Mode::read("OXE_NEMO_SHORTCUT_LANE")?)
+}
+
+fn build_pools(cpus: &[usize], wide: usize, decode: usize, mode: Mode) -> Result<Pools> {
+    #[cfg(target_os = "linux")]
+    let (lane, decode_cpus) = {
+        let mut lane = None;
+        let mut decode_cpus = cpus;
+        if mode != Mode::Off {
+            let mask = rustix::thread::sched_getaffinity(None).map_err(|e| e.to_string())?;
+            if let Some(start) = lane_start(cpus, decode, |i| mask.is_set(i)) {
+                decode_cpus = &[0, 1, 2, 3, 4, 5, 6, 7];
+                lane = Some(Lane {
+                    mode,
+                    shortcut_pool: compute_pool(&[start, start + 1, start + 2, start + 3], 4)?,
+                    mixer: (start == 4)
+                        .then(|| compute_pool(&decode_cpus[..4], 4))
+                        .transpose()?,
+                });
+            }
+        }
+        (lane, decode_cpus)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let (lane, decode_cpus, _) = (None, cpus, mode);
     Ok(Pools {
-        decode: compute_pool(cpus, decode)?,
+        lane,
+        decode: compute_pool(decode_cpus, decode)?,
         prefill: (decode != wide)
             .then(|| compute_pool(cpus, wide))
             .transpose()?,
@@ -262,11 +312,8 @@ impl NemoSession {
         let shared = Arc::new(NemoShared {
             #[cfg(feature = "npu-prefill")]
             hmx: plan.hmx.take(),
-            expert_overlap: match std::env::var("OXE_NEMO_EXPERT_OVERLAP").as_deref() {
-                Err(std::env::VarError::NotPresent) | Ok("0") => false,
-                Ok("1") => true,
-                _ => return Err("expected OXE_NEMO_EXPERT_OVERLAP=0 or 1".into()),
-            },
+            expert_overlap: Mode::read("OXE_NEMO_EXPERT_OVERLAP")?,
+            lane: pool.lane,
             plan,
             pool: pool.decode,
             prefill_pool: pool.prefill,
@@ -310,6 +357,7 @@ impl NemoSession {
             trace: None,
             warm_worker: None,
             graph: Graph {
+                overlap: Default::default(),
                 cancel: None,
                 tile: crate::graph::MIXER_TILE,
                 #[cfg(test)]
@@ -1129,3 +1177,41 @@ impl Drop for NemoSession {
 #[cfg(any(test, feature = "testkit"))]
 #[path = "mini.rs"]
 pub(crate) mod mini;
+
+#[cfg(target_os = "linux")]
+#[test]
+fn shortcut_lane_placement() {
+    let cpus: Vec<_> = (0..12).collect();
+    assert_eq!(lane_start(&cpus, 8, |_| true), Some(8));
+    assert_eq!(lane_start(&[], 8, |i| i < 8), Some(4));
+    assert_eq!(lane_start(&[], 8, |i| i != 2), None);
+    assert_eq!(lane_start(&cpus[1..], 8, |_| true), None);
+    assert_eq!(lane_start(&cpus, 12, |_| true), None);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn shortcut_workers_are_pinned() {
+    use rustix::thread::sched_getaffinity;
+    let before = sched_getaffinity(None).unwrap();
+    let Some(start) = lane_start(&[], 8, |i| before.is_set(i)) else {
+        return;
+    };
+    let pools = build_pools(&[], 8, 8, Mode::On).unwrap();
+    let lane = pools.lane.unwrap();
+    let check = |pool: &rayon::ThreadPool, first: usize, count: usize| {
+        assert_eq!(pool.current_num_threads(), count);
+        pool.broadcast(|ctx| {
+            let mask = sched_getaffinity(None).unwrap();
+            assert_eq!(mask.count(), 1);
+            assert!(mask.is_set(first + ctx.index()));
+        });
+    };
+    check(&pools.decode, 0, 8);
+    check(&lane.shortcut_pool, start, 4);
+    assert_eq!(lane.mixer.is_some(), start == 4);
+    if let Some(pool) = lane.mixer {
+        check(&pool, 0, 4);
+    }
+    assert_eq!(before, sched_getaffinity(None).unwrap());
+}
