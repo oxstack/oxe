@@ -7922,6 +7922,37 @@ impl SuffixAutomaton {
         None
     }
 
+    /// Query committed history followed by a provisional prefix without inserting it.
+    pub fn try_draft_after(
+        &self,
+        prefix: &[u32],
+        min_match: usize,
+        max_draft: usize,
+        out: &mut Vec<u32>,
+    ) -> Option<usize> {
+        out.clear();
+        if min_match > SAM_QUERY_WINDOW || self.len() <= min_match || max_draft == 0 {
+            return None;
+        }
+        // Every viable suffix must contain these final tokens. On a miss,
+        // avoid walking the entire query window or allocating a proposal.
+        let needed = min_match.saturating_sub(prefix.len());
+        let mut state = 0;
+        for &token in self.tokens[self.len() - needed..]
+            .iter()
+            .chain(&prefix[prefix.len().saturating_sub(min_match)..])
+        {
+            state = self.trans_get(state, token)? as usize;
+        }
+        let prefix = &prefix[prefix.len().saturating_sub(SAM_QUERY_WINDOW)..];
+        let mut query = [0; SAM_QUERY_WINDOW];
+        let split = SAM_QUERY_WINDOW - prefix.len();
+        let n = split.min(self.len());
+        query[split - n..split].copy_from_slice(&self.tokens[self.len() - n..]);
+        query[split..].copy_from_slice(prefix);
+        self.try_draft_slice_with_match_len(&query[split - n..], min_match, 1, max_draft, out)
+    }
+
     /// Query the longest suffix of an arbitrary `query` slice matching an earlier span in `tokens`
     /// (used for whitespace/indentation-normalized re-anchoring on warm code edits).
     pub fn try_draft_slice_with_match_len(
