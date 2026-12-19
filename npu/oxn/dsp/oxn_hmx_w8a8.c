@@ -1062,6 +1062,275 @@ static __attribute__((noinline)) void oxn_hvx_w8a8_combine_2pass_out(
     }
 }
 
+static __attribute__((noinline)) void oxn_hvx_w8a8_combine_2pass_batch_out(
+        float * restrict acc_qf32,
+        uint16_t * restrict dst0_fp16,
+        uint16_t * restrict dst1_fp16,
+        const uint8_t * restrict out_base,
+        size_t out_kb_stride,
+        size_t out_pass_stride,
+        const float * restrict act_scales_base,
+        size_t act_sc_stride,
+        const float * restrict wt_scales_base,
+        size_t wt_sc_stride,
+        uint32_t kb_cnt,
+        uint32_t shift,
+        int first_batch,
+        const HVX_Vector * restrict as_hf_base,
+        size_t as_hf_stride,
+        const HVX_Vector * restrict ws_hf_base,
+        size_t ws_hf_stride) {
+    HVX_Vector *acc = (HVX_Vector *)acc_qf32;
+    HVX_Vector *d0  = (HVX_Vector *)dst0_fp16;
+    HVX_Vector *d1  = (HVX_Vector *)dst1_fp16;
+    const uint32_t g_end = (dst0_fp16 && !dst1_fp16) ? 8u : 16u;
+
+    if (as_hf_base && ws_hf_base) {
+        (void)act_scales_base; (void)act_sc_stride;
+        (void)wt_scales_base;  (void)wt_sc_stride;
+        (void)shift;
+        const HVX_Vector w_off = hvx_vmem(w8a8_word_offsets);
+        const HVX_Vector v64   = Q6_Vb_vsplat_R(64);
+        for (uint32_t g0 = 0u; g0 < g_end; g0 += 2u) {
+            const uint32_t m0 = g0 * 4u;
+            const HVX_Vector ctl02a = Q6_V_vxor_VV(w_off, Q6_Vb_vsplat_R(m0 + 0u));
+            const HVX_Vector ctl13a = Q6_V_vxor_VV(ctl02a, v64);
+            const HVX_Vector ctl02b = Q6_V_vxor_VV(w_off, Q6_Vb_vsplat_R(m0 + 4u));
+            const HVX_Vector ctl13b = Q6_V_vxor_VV(ctl02b, v64);
+            HVX_Vector a0, a1, a2, a3, a4, a5, a6, a7;
+            const uint8_t *ob = out_base;
+            const HVX_Vector *ap = as_hf_base;
+            const HVX_Vector *wp = ws_hf_base;
+            {
+                const HVX_Vector v_sw_hf = *wp;
+                const HVX_Vector as_hf   = *ap;
+                const HVX_Vector *p0     = (const HVX_Vector *)ob;
+                const HVX_Vector *p1     = (const HVX_Vector *)(ob + out_pass_stride);
+                HVX_VectorPair p01a = Q6_W_vshuff_VVR(p1[g0 + 0u], p0[g0 + 0u], -1);
+                HVX_VectorPair p01b = Q6_W_vshuff_VVR(p1[g0 + 1u], p0[g0 + 1u], -1);
+                HVX_VectorPair d1a  = Q6_W_vdeal_VVR(Q6_V_hi_W(p01a), Q6_V_lo_W(p01a), -2);
+                HVX_VectorPair d1b  = Q6_W_vdeal_VVR(Q6_V_hi_W(p01b), Q6_V_lo_W(p01b), -2);
+                HVX_Vector vs02a = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_lo_W(d1a)), Q6_V_vdelta_VV(as_hf, ctl02a)));
+                HVX_Vector vs13a = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_hi_W(d1a)), Q6_V_vdelta_VV(as_hf, ctl13a)));
+                HVX_Vector vs02b = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_lo_W(d1b)), Q6_V_vdelta_VV(as_hf, ctl02b)));
+                HVX_Vector vs13b = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_hi_W(d1b)), Q6_V_vdelta_VV(as_hf, ctl13b)));
+                HVX_VectorPair q02a = Q6_Wqf32_vmpy_VhfVhf(vs02a, v_sw_hf);
+                HVX_VectorPair q13a = Q6_Wqf32_vmpy_VhfVhf(vs13a, v_sw_hf);
+                HVX_VectorPair q02b = Q6_Wqf32_vmpy_VhfVhf(vs02b, v_sw_hf);
+                HVX_VectorPair q13b = Q6_Wqf32_vmpy_VhfVhf(vs13b, v_sw_hf);
+                a0 = Q6_V_lo_W(q02a); a1 = Q6_V_lo_W(q13a); a2 = Q6_V_hi_W(q02a); a3 = Q6_V_hi_W(q13a);
+                a4 = Q6_V_lo_W(q02b); a5 = Q6_V_lo_W(q13b); a6 = Q6_V_hi_W(q02b); a7 = Q6_V_hi_W(q13b);
+                if (!first_batch) {
+                    a0 = Q6_Vqf32_vadd_Vqf32Vqf32(a0, acc[m0 + 0u]);
+                    a1 = Q6_Vqf32_vadd_Vqf32Vqf32(a1, acc[m0 + 1u]);
+                    a2 = Q6_Vqf32_vadd_Vqf32Vqf32(a2, acc[m0 + 2u]);
+                    a3 = Q6_Vqf32_vadd_Vqf32Vqf32(a3, acc[m0 + 3u]);
+                    a4 = Q6_Vqf32_vadd_Vqf32Vqf32(a4, acc[m0 + 4u]);
+                    a5 = Q6_Vqf32_vadd_Vqf32Vqf32(a5, acc[m0 + 5u]);
+                    a6 = Q6_Vqf32_vadd_Vqf32Vqf32(a6, acc[m0 + 6u]);
+                    a7 = Q6_Vqf32_vadd_Vqf32Vqf32(a7, acc[m0 + 7u]);
+                }
+                ob += out_kb_stride;
+                ap += as_hf_stride;
+                wp += ws_hf_stride;
+            }
+            #pragma clang loop unroll(disable)
+            for (uint32_t m = 1u; m < kb_cnt; ++m) {
+                const HVX_Vector v_sw_hf = *wp;
+                const HVX_Vector as_hf   = *ap;
+                const HVX_Vector *p0     = (const HVX_Vector *)ob;
+                const HVX_Vector *p1     = (const HVX_Vector *)(ob + out_pass_stride);
+                HVX_VectorPair p01a = Q6_W_vshuff_VVR(p1[g0 + 0u], p0[g0 + 0u], -1);
+                HVX_VectorPair p01b = Q6_W_vshuff_VVR(p1[g0 + 1u], p0[g0 + 1u], -1);
+                HVX_VectorPair d1a  = Q6_W_vdeal_VVR(Q6_V_hi_W(p01a), Q6_V_lo_W(p01a), -2);
+                HVX_VectorPair d1b  = Q6_W_vdeal_VVR(Q6_V_hi_W(p01b), Q6_V_lo_W(p01b), -2);
+                HVX_Vector vs02a = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_lo_W(d1a)), Q6_V_vdelta_VV(as_hf, ctl02a)));
+                HVX_Vector vs13a = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_hi_W(d1a)), Q6_V_vdelta_VV(as_hf, ctl13a)));
+                HVX_Vector vs02b = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_lo_W(d1b)), Q6_V_vdelta_VV(as_hf, ctl02b)));
+                HVX_Vector vs13b = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_hi_W(d1b)), Q6_V_vdelta_VV(as_hf, ctl13b)));
+                HVX_VectorPair q02a = Q6_Wqf32_vmpy_VhfVhf(vs02a, v_sw_hf);
+                HVX_VectorPair q13a = Q6_Wqf32_vmpy_VhfVhf(vs13a, v_sw_hf);
+                HVX_VectorPair q02b = Q6_Wqf32_vmpy_VhfVhf(vs02b, v_sw_hf);
+                HVX_VectorPair q13b = Q6_Wqf32_vmpy_VhfVhf(vs13b, v_sw_hf);
+                a0 = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_lo_W(q02a), a0);
+                a1 = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_lo_W(q13a), a1);
+                a2 = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_hi_W(q02a), a2);
+                a3 = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_hi_W(q13a), a3);
+                a4 = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_lo_W(q02b), a4);
+                a5 = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_lo_W(q13b), a5);
+                a6 = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_hi_W(q02b), a6);
+                a7 = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_hi_W(q13b), a7);
+                ob += out_kb_stride;
+                ap += as_hf_stride;
+                wp += ws_hf_stride;
+            }
+            if (!dst0_fp16) {
+                acc[m0 + 0u] = a0; acc[m0 + 1u] = a1; acc[m0 + 2u] = a2; acc[m0 + 3u] = a3;
+                acc[m0 + 4u] = a4; acc[m0 + 5u] = a5; acc[m0 + 6u] = a6; acc[m0 + 7u] = a7;
+            } else if (g0 < 8u) {
+                d0[2u * g0 + 0u] = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(a1, a0));
+                d0[2u * g0 + 1u] = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(a3, a2));
+                d0[2u * g0 + 2u] = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(a5, a4));
+                d0[2u * g0 + 3u] = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(a7, a6));
+            } else {
+                const uint32_t g2 = g0 - 8u;
+                d1[2u * g2 + 0u] = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(a1, a0));
+                d1[2u * g2 + 1u] = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(a3, a2));
+                d1[2u * g2 + 2u] = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(a5, a4));
+                d1[2u * g2 + 3u] = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(a7, a6));
+            }
+        }
+        return;
+    }
+
+    const HVX_Vector v_pow2 = hvx_vec_splat_f32((float)(1u << shift));
+
+    for (uint32_t g0 = 0u; g0 < g_end; g0 += 2u) {
+        const uint32_t m0 = g0 * 4u;
+        HVX_Vector a0, a1, a2, a3, a4, a5, a6, a7;
+        const uint8_t *ob = out_base;
+        const float *as_p = act_scales_base;
+        const float *ws_p = wt_scales_base;
+
+        {
+            const HVX_Vector v_sw_qf = Q6_Vqf32_vmpy_VsfVsf(hvx_vmem(ws_p), v_pow2);
+            const HVX_Vector v_sw_hf = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(v_sw_qf, v_sw_qf));
+            const HVX_Vector as_hf   = hvx_w8a8_prep_act_scales_hf(as_p);
+            const HVX_Vector *p0     = (const HVX_Vector *)ob;
+            const HVX_Vector *p1     = (const HVX_Vector *)(ob + out_pass_stride);
+            hvx_w8a8_2pass_4rows_qf32(p0[g0 + 0u], p1[g0 + 0u], v_sw_hf, as_hf, m0 + 0u, &a0, &a1, &a2, &a3);
+            hvx_w8a8_2pass_4rows_qf32(p0[g0 + 1u], p1[g0 + 1u], v_sw_hf, as_hf, m0 + 4u, &a4, &a5, &a6, &a7);
+            if (!first_batch) {
+                a0 = Q6_Vqf32_vadd_Vqf32Vqf32(a0, acc[m0 + 0u]);
+                a1 = Q6_Vqf32_vadd_Vqf32Vqf32(a1, acc[m0 + 1u]);
+                a2 = Q6_Vqf32_vadd_Vqf32Vqf32(a2, acc[m0 + 2u]);
+                a3 = Q6_Vqf32_vadd_Vqf32Vqf32(a3, acc[m0 + 3u]);
+                a4 = Q6_Vqf32_vadd_Vqf32Vqf32(a4, acc[m0 + 4u]);
+                a5 = Q6_Vqf32_vadd_Vqf32Vqf32(a5, acc[m0 + 5u]);
+                a6 = Q6_Vqf32_vadd_Vqf32Vqf32(a6, acc[m0 + 6u]);
+                a7 = Q6_Vqf32_vadd_Vqf32Vqf32(a7, acc[m0 + 7u]);
+            }
+            ob   += out_kb_stride;
+            as_p += act_sc_stride;
+            ws_p += wt_sc_stride;
+        }
+
+        #pragma clang loop unroll(disable)
+        for (uint32_t m = 1u; m < kb_cnt; ++m) {
+            const HVX_Vector v_sw_qf = Q6_Vqf32_vmpy_VsfVsf(hvx_vmem(ws_p), v_pow2);
+            const HVX_Vector v_sw_hf = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(v_sw_qf, v_sw_qf));
+            const HVX_Vector as_hf   = hvx_w8a8_prep_act_scales_hf(as_p);
+            const HVX_Vector *p0     = (const HVX_Vector *)ob;
+            const HVX_Vector *p1     = (const HVX_Vector *)(ob + out_pass_stride);
+            HVX_Vector r0, r1, r2, r3, r4, r5, r6, r7;
+            hvx_w8a8_2pass_4rows_qf32(p0[g0 + 0u], p1[g0 + 0u], v_sw_hf, as_hf, m0 + 0u, &r0, &r1, &r2, &r3);
+            hvx_w8a8_2pass_4rows_qf32(p0[g0 + 1u], p1[g0 + 1u], v_sw_hf, as_hf, m0 + 4u, &r4, &r5, &r6, &r7);
+            a0 = Q6_Vqf32_vadd_Vqf32Vqf32(r0, a0);
+            a1 = Q6_Vqf32_vadd_Vqf32Vqf32(r1, a1);
+            a2 = Q6_Vqf32_vadd_Vqf32Vqf32(r2, a2);
+            a3 = Q6_Vqf32_vadd_Vqf32Vqf32(r3, a3);
+            a4 = Q6_Vqf32_vadd_Vqf32Vqf32(r4, a4);
+            a5 = Q6_Vqf32_vadd_Vqf32Vqf32(r5, a5);
+            a6 = Q6_Vqf32_vadd_Vqf32Vqf32(r6, a6);
+            a7 = Q6_Vqf32_vadd_Vqf32Vqf32(r7, a7);
+            ob   += out_kb_stride;
+            as_p += act_sc_stride;
+            ws_p += wt_sc_stride;
+        }
+
+        if (!dst0_fp16) {
+            acc[m0 + 0u] = a0; acc[m0 + 1u] = a1; acc[m0 + 2u] = a2; acc[m0 + 3u] = a3;
+            acc[m0 + 4u] = a4; acc[m0 + 5u] = a5; acc[m0 + 6u] = a6; acc[m0 + 7u] = a7;
+        } else if (g0 < 8u) {
+            d0[2u * g0 + 0u] = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(a1, a0));
+            d0[2u * g0 + 1u] = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(a3, a2));
+            d0[2u * g0 + 2u] = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(a5, a4));
+            d0[2u * g0 + 3u] = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(a7, a6));
+        } else {
+            const uint32_t g2 = g0 - 8u;
+            d1[2u * g2 + 0u] = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(a1, a0));
+            d1[2u * g2 + 1u] = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(a3, a2));
+            d1[2u * g2 + 2u] = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(a5, a4));
+            d1[2u * g2 + 3u] = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(a7, a6));
+        }
+    }
+}
+
+static __attribute__((noinline)) void oxn_hvx_w8a8_combine_3pass_batch_out(
+        float * restrict acc_qf32,
+        uint16_t * restrict dst0_fp16,
+        uint16_t * restrict dst1_fp16,
+        const uint8_t * restrict out_base,
+        size_t out_kb_stride,
+        size_t out_pass_stride,
+        const float * restrict act_scales_base,
+        size_t act_sc_stride,
+        const float * restrict wt_scales_base,
+        size_t wt_sc_stride,
+        uint32_t kb_cnt,
+        int first_batch) {
+    HVX_Vector *acc = (HVX_Vector *)acc_qf32;
+    HVX_Vector *d0  = (HVX_Vector *)dst0_fp16;
+    HVX_Vector *d1  = (HVX_Vector *)dst1_fp16;
+    const uint32_t g_end = (dst0_fp16 && !dst1_fp16) ? 8u : 16u;
+
+    for (uint32_t g = 0u; g < g_end; ++g) {
+        const uint32_t m0 = g * 4u;
+        HVX_Vector a0, a1, a2, a3;
+        const uint8_t *ob = out_base;
+        const float *as_p = act_scales_base;
+        const float *ws_p = wt_scales_base;
+
+        {
+            const HVX_Vector v_sw = hvx_vmem(ws_p);
+            const HVX_Vector *p0  = (const HVX_Vector *)ob;
+            const HVX_Vector *p1  = (const HVX_Vector *)(ob + out_pass_stride);
+            const HVX_Vector *p2  = (const HVX_Vector *)(ob + 2u * out_pass_stride);
+            HVX_Vector i0, i1, i2, i3;
+            hvx_w8a8_unpack_3pass_4rows(p0[g], p1[g], p2[g], &i0, &i1, &i2, &i3);
+            w8a8_scale_quad(i0, i1, i2, i3, v_sw, as_p, m0, &a0, &a1, &a2, &a3);
+            if (!first_batch) {
+                a0 = Q6_Vqf32_vadd_Vqf32Vqf32(a0, acc[m0 + 0u]);
+                a1 = Q6_Vqf32_vadd_Vqf32Vqf32(a1, acc[m0 + 1u]);
+                a2 = Q6_Vqf32_vadd_Vqf32Vqf32(a2, acc[m0 + 2u]);
+                a3 = Q6_Vqf32_vadd_Vqf32Vqf32(a3, acc[m0 + 3u]);
+            }
+            ob   += out_kb_stride;
+            as_p += act_sc_stride;
+            ws_p += wt_sc_stride;
+        }
+
+        #pragma clang loop unroll(disable)
+        for (uint32_t m = 1u; m < kb_cnt; ++m) {
+            const HVX_Vector v_sw = hvx_vmem(ws_p);
+            const HVX_Vector *p0  = (const HVX_Vector *)ob;
+            const HVX_Vector *p1  = (const HVX_Vector *)(ob + out_pass_stride);
+            const HVX_Vector *p2  = (const HVX_Vector *)(ob + 2u * out_pass_stride);
+            HVX_Vector i0, i1, i2, i3, r0, r1, r2, r3;
+            hvx_w8a8_unpack_3pass_4rows(p0[g], p1[g], p2[g], &i0, &i1, &i2, &i3);
+            w8a8_scale_quad(i0, i1, i2, i3, v_sw, as_p, m0, &r0, &r1, &r2, &r3);
+            a0 = Q6_Vqf32_vadd_Vqf32Vqf32(r0, a0);
+            a1 = Q6_Vqf32_vadd_Vqf32Vqf32(r1, a1);
+            a2 = Q6_Vqf32_vadd_Vqf32Vqf32(r2, a2);
+            a3 = Q6_Vqf32_vadd_Vqf32Vqf32(r3, a3);
+            ob   += out_kb_stride;
+            as_p += act_sc_stride;
+            ws_p += wt_sc_stride;
+        }
+
+        if (!dst0_fp16) {
+            acc[m0 + 0u] = a0; acc[m0 + 1u] = a1; acc[m0 + 2u] = a2; acc[m0 + 3u] = a3;
+        } else if (g < 8u) {
+            d0[2u * g + 0u] = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(a1, a0));
+            d0[2u * g + 1u] = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(a3, a2));
+        } else {
+            const uint32_t g2 = g - 8u;
+            d1[2u * g2 + 0u] = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(a1, a0));
+            d1[2u * g2 + 1u] = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(a3, a2));
+        }
+    }
+}
+
 void oxn_hvx_w8a8_combine_2pass_f32(float * restrict acc_f32,
                                     const uint8_t * restrict out0,
                                     const uint8_t * restrict out1,
@@ -1915,22 +2184,191 @@ static __attribute__((noinline)) void oxn_hvx_w8a8_dense_w4_swiglu(
     }
 }
 
+static __attribute__((noinline)) void oxn_hvx_w8a8_combine_2pass_batch_swiglu(
+        float * restrict acc_g, float * restrict acc_u,
+        uint16_t * restrict dst0_fp16, uint16_t * restrict dst1_fp16,
+        uint8_t * restrict out_g_base, const uint8_t * restrict out_u_base,
+        size_t out_kb_stride, size_t out_pass_stride,
+        const float * restrict act_scales_base, size_t act_sc_stride,
+        const float * restrict wt_scales_g_base, const float * restrict wt_scales_u_base,
+        size_t wt_sc_stride, uint32_t kb_cnt, uint32_t shift,
+        int first_batch, int w4_exact_sig,
+        const HVX_Vector * restrict as_hf_base, size_t as_hf_stride,
+        const HVX_Vector * restrict ws_hf_g_base, const HVX_Vector * restrict ws_hf_u_base,
+        size_t ws_hf_stride) {
+    oxn_hvx_w8a8_combine_2pass_batch_out(acc_g, dst0_fp16, dst1_fp16,
+                                         out_g_base, out_kb_stride, out_pass_stride,
+                                         act_scales_base, act_sc_stride,
+                                         wt_scales_g_base, wt_sc_stride,
+                                         kb_cnt, shift, first_batch,
+                                         as_hf_base, as_hf_stride, ws_hf_g_base, ws_hf_stride);
+    uint16_t *u0 = (uint16_t *)out_g_base;
+    uint16_t *u1 = dst1_fp16 ? (uint16_t *)(out_g_base + out_pass_stride) : NULL;
+    oxn_hvx_w8a8_combine_2pass_batch_out(acc_u, u0, u1,
+                                         out_u_base, out_kb_stride, out_pass_stride,
+                                         act_scales_base, act_sc_stride,
+                                         wt_scales_u_base, wt_sc_stride,
+                                         kb_cnt, shift, first_batch,
+                                         as_hf_base, as_hf_stride, ws_hf_u_base, ws_hf_stride);
+    if (w4_exact_sig) {
+        const uint32_t nv = dst1_fp16 ? 32u : 16u;
+        for (uint32_t i = 0u; i < nv; i += 2u) {
+            HVX_Vector *dg = (HVX_Vector *)(i < 16u ? dst0_fp16 : dst1_fp16) + (i & 15u);
+            const HVX_Vector *du = (const HVX_Vector *)(i < 16u ? u0 : u1) + (i & 15u);
+            const HVX_Vector a = dg[0], b = dg[1];
+            const HVX_VectorPair sig = oxn_moe_sigmoid_hf_pair(a, b);
+            const HVX_Vector x = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(a, Q6_V_lo_W(sig)));
+            const HVX_Vector y = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(b, Q6_V_hi_W(sig)));
+            dg[0] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(x, du[0]));
+            dg[1] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(y, du[1]));
+        }
+    } else {
+        oxn_hvx_w8a8_swiglu_2tiles_fast(dst0_fp16, dst1_fp16, u0, u1);
+    }
+}
+
+static __attribute__((noinline)) void oxn_hvx_w8a8_combine_3pass_batch_swiglu(
+        float * restrict acc_g, float * restrict acc_u,
+        uint16_t * restrict dst0_fp16, uint16_t * restrict dst1_fp16,
+        uint8_t * restrict out_g_base, const uint8_t * restrict out_u_base,
+        size_t out_kb_stride, size_t out_pass_stride,
+        const float * restrict act_scales_base, size_t act_sc_stride,
+        const float * restrict wt_scales_g_base, const float * restrict wt_scales_u_base,
+        size_t wt_sc_stride, uint32_t kb_cnt, int first_batch) {
+    oxn_hvx_w8a8_combine_3pass_batch_out(acc_g, dst0_fp16, dst1_fp16,
+                                         out_g_base, out_kb_stride, out_pass_stride,
+                                         act_scales_base, act_sc_stride,
+                                         wt_scales_g_base, wt_sc_stride,
+                                         kb_cnt, first_batch);
+    uint16_t *u0 = (uint16_t *)out_g_base;
+    uint16_t *u1 = dst1_fp16 ? (uint16_t *)(out_g_base + out_pass_stride) : NULL;
+    oxn_hvx_w8a8_combine_3pass_batch_out(acc_u, u0, u1,
+                                         out_u_base, out_kb_stride, out_pass_stride,
+                                         act_scales_base, act_sc_stride,
+                                         wt_scales_u_base, wt_sc_stride,
+                                         kb_cnt, first_batch);
+    oxn_hvx_w8a8_swiglu_2tiles_fast(dst0_fp16, dst1_fp16, u0, u1);
+}
+
+static __attribute__((noinline)) void oxn_hvx_w8a8_relu2_pairs(
+        HVX_Vector * restrict dst_hf, const HVX_Vector * restrict src_sf, uint32_t n_pairs);
+
+static __attribute__((noinline)) void oxn_hvx_w8a8_combine_batch_relu2(
+        float * restrict acc_qf32,
+        uint16_t * restrict dst0,
+        uint16_t * restrict dst1,
+        const uint8_t * restrict out_base,
+        size_t out_kb_stride,
+        size_t out_pass_stride,
+        const float * restrict act_scales_base,
+        size_t act_sc_stride,
+        const float * restrict wt_scales_base,
+        size_t wt_sc_stride,
+        uint32_t kb_cnt,
+        int two_pass,
+        uint32_t shift,
+        int first_batch) {
+    const HVX_Vector v_pow2 = hvx_vec_splat_f32((float)(1u << shift));
+    HVX_Vector *acc = (HVX_Vector *)acc_qf32;
+    const uint32_t g_end = dst1 ? 16u : 8u;
+    HVX_Vector _Alignas(128) tmp[8];
+
+    for (uint32_t g0 = 0u; g0 < g_end; g0 += 2u) {
+        const uint32_t m0 = g0 * 4u;
+        HVX_Vector a0, a1, a2, a3, a4, a5, a6, a7;
+        const uint8_t *ob = out_base;
+        const float *as_p = act_scales_base;
+        const float *ws_p = wt_scales_base;
+        for (uint32_t m = 0u; m < kb_cnt; ++m) {
+            const HVX_Vector *p0 = (const HVX_Vector *)ob;
+            const HVX_Vector *p1 = (const HVX_Vector *)(ob + out_pass_stride);
+            HVX_Vector r0, r1, r2, r3, r4, r5, r6, r7;
+            if (two_pass) {
+                const HVX_Vector v_sw_qf = Q6_Vqf32_vmpy_VsfVsf(hvx_vmem(ws_p), v_pow2);
+                const HVX_Vector v_sw_hf = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(v_sw_qf, v_sw_qf));
+                const HVX_Vector as_hf   = hvx_w8a8_prep_act_scales_hf(as_p);
+                hvx_w8a8_2pass_4rows_qf32(p0[g0 + 0u], p1[g0 + 0u], v_sw_hf, as_hf, m0 + 0u, &r0, &r1, &r2, &r3);
+                hvx_w8a8_2pass_4rows_qf32(p0[g0 + 1u], p1[g0 + 1u], v_sw_hf, as_hf, m0 + 4u, &r4, &r5, &r6, &r7);
+            } else {
+                const HVX_Vector v_sw = hvx_vmem(ws_p);
+                const HVX_Vector *p2  = (const HVX_Vector *)(ob + 2u * out_pass_stride);
+                HVX_Vector i0, i1, i2, i3;
+                hvx_w8a8_unpack_3pass_4rows(p0[g0 + 0u], p1[g0 + 0u], p2[g0 + 0u], &i0, &i1, &i2, &i3);
+                w8a8_scale_quad(i0, i1, i2, i3, v_sw, as_p, m0 + 0u, &r0, &r1, &r2, &r3);
+                hvx_w8a8_unpack_3pass_4rows(p0[g0 + 1u], p1[g0 + 1u], p2[g0 + 1u], &i0, &i1, &i2, &i3);
+                w8a8_scale_quad(i0, i1, i2, i3, v_sw, as_p, m0 + 4u, &r4, &r5, &r6, &r7);
+            }
+            if (m == 0u) {
+                if (first_batch) {
+                    a0 = r0; a1 = r1; a2 = r2; a3 = r3;
+                    a4 = r4; a5 = r5; a6 = r6; a7 = r7;
+                } else {
+                    a0 = Q6_Vqf32_vadd_Vqf32Vqf32(r0, acc[m0 + 0u]);
+                    a1 = Q6_Vqf32_vadd_Vqf32Vqf32(r1, acc[m0 + 1u]);
+                    a2 = Q6_Vqf32_vadd_Vqf32Vqf32(r2, acc[m0 + 2u]);
+                    a3 = Q6_Vqf32_vadd_Vqf32Vqf32(r3, acc[m0 + 3u]);
+                    a4 = Q6_Vqf32_vadd_Vqf32Vqf32(r4, acc[m0 + 4u]);
+                    a5 = Q6_Vqf32_vadd_Vqf32Vqf32(r5, acc[m0 + 5u]);
+                    a6 = Q6_Vqf32_vadd_Vqf32Vqf32(r6, acc[m0 + 6u]);
+                    a7 = Q6_Vqf32_vadd_Vqf32Vqf32(r7, acc[m0 + 7u]);
+                }
+            } else {
+                a0 = Q6_Vqf32_vadd_Vqf32Vqf32(r0, a0);
+                a1 = Q6_Vqf32_vadd_Vqf32Vqf32(r1, a1);
+                a2 = Q6_Vqf32_vadd_Vqf32Vqf32(r2, a2);
+                a3 = Q6_Vqf32_vadd_Vqf32Vqf32(r3, a3);
+                a4 = Q6_Vqf32_vadd_Vqf32Vqf32(r4, a4);
+                a5 = Q6_Vqf32_vadd_Vqf32Vqf32(r5, a5);
+                a6 = Q6_Vqf32_vadd_Vqf32Vqf32(r6, a6);
+                a7 = Q6_Vqf32_vadd_Vqf32Vqf32(r7, a7);
+            }
+            ob   += out_kb_stride;
+            as_p += act_sc_stride;
+            ws_p += wt_sc_stride;
+        }
+        tmp[0] = Q6_Vsf_equals_Vqf32(a0); tmp[1] = Q6_Vsf_equals_Vqf32(a1);
+        tmp[2] = Q6_Vsf_equals_Vqf32(a2); tmp[3] = Q6_Vsf_equals_Vqf32(a3);
+        tmp[4] = Q6_Vsf_equals_Vqf32(a4); tmp[5] = Q6_Vsf_equals_Vqf32(a5);
+        tmp[6] = Q6_Vsf_equals_Vqf32(a6); tmp[7] = Q6_Vsf_equals_Vqf32(a7);
+        HVX_Vector *dst = (g0 < 8u) ? ((HVX_Vector *)dst0 + 2u * g0)
+                                    : ((HVX_Vector *)dst1 + 2u * (g0 - 8u));
+        oxn_hvx_w8a8_relu2_pairs(dst, tmp, 4u);
+    }
+}
+
 struct w8a8_combine_job {
     int w4;
     struct dense_unpack unpack;
+    uint32_t       kb_cnt;
+    uint32_t       w_blk_sz;
+    uint32_t       bias_blk_sz;
+    size_t         out_kb_stride;
+    size_t         out_pass_stride;
+    size_t         act_sc_stride;
+    size_t         wt_sc_stride;
+    const HVX_Vector *act_scales_hf;
+    size_t         as_hf_stride;
+    const HVX_Vector *wt_scales_hf;
+    size_t         ws_hf_stride;
+    HVX_Vector    *unpack_ws_hf;
+    uint32_t       unpack_kb_cnt;
+    uint8_t       *unpack_base;
+    uint32_t       unpack_cols;
+    uint32_t       unpack_rec_b;
+    uint32_t       unpack_w_blk_sz;
     uint32_t      *bias_dst;
     const uint8_t *bias_wt;
     uint32_t       bias_cols;
     uint32_t       bias_rec_b;
     uint32_t       bias_off;
-    float         *acc_f32;    /* may be NULL when first_kblk && y_fp16 != NULL (nkb == 1) */
+    float         *acc_f32;    /* may be NULL when first_kblk && y_fp16 != NULL (nkb == 1 or M == nkb) */
     const uint8_t *out0;
     const uint8_t *out1;
     const uint8_t *out2;
     const float   *act_scales;
     const float   *wt_scales;
     uint32_t       scale_stride; /* floats between adjacent packed records */
-    uint16_t      *y_fp16;     /* non-NULL only on last K-block (fused FP32 -> FP16 store) */
+    uint16_t      *y_fp16;     /* non-NULL only on last K-block / batch (fused FP32 -> FP16 store) */
     uint32_t       R64;
     uint32_t       R32;
     uint32_t       Cb;
@@ -2351,6 +2789,89 @@ static __attribute__((noinline)) void oxn_hvx_w8a8_combine_2pass_relu2(
     }
 }
 
+struct w8a8_prep_as_hf_job {
+    const float *act_scales;
+    HVX_Vector  *act_scales_hf;
+    uint32_t     count;
+};
+
+static __attribute__((noinline)) void oxn_hvx_w8a8_prep_as_hf_worker(void *arg, uint32_t tid, uint32_t nw) {
+    const struct w8a8_prep_as_hf_job *j = (const struct w8a8_prep_as_hf_job *)arg;
+    for (uint32_t i = tid; i < j->count; i += nw) {
+        j->act_scales_hf[i] = hvx_w8a8_prep_act_scales_hf(j->act_scales + (size_t)i * 64u);
+    }
+}
+
+static __attribute__((noinline)) void oxn_hvx_w8a8_unpack_bias_batch(
+        uint8_t * restrict w_base, uint32_t * restrict bias_base,
+        HVX_Vector * restrict ws_hf_base,
+        uint32_t kb_cnt, uint32_t cols, uint32_t rec_b,
+        uint32_t w_blk_sz, uint32_t bias_blk_sz,
+        uint32_t bias_off, int do_w4, int do_bias,
+        int two_pass, uint32_t shift, uint32_t tid, uint32_t nw) {
+    const uint32_t total = kb_cnt * cols;
+    const uint32_t half = (rec_b - 256u) / 256u;
+    const HVX_Vector mask = Q6_Vb_vsplat_R(15), eight = Q6_Vb_vsplat_R(8);
+    const HVX_Vector s0 = Q6_V_vsplat_R((int32_t)fp16_pow2_bits(9 - (int32_t)(two_pass ? shift : 0u)));
+    const HVX_Vector s1 = Q6_V_vsplat_R((int32_t)fp16_pow2_bits(1 - (int32_t)(two_pass ? shift : 0u)));
+    const HVX_Vector s2 = Q6_V_vsplat_R((int32_t)fp16_pow2_bits(-7));
+    const HVX_Vector v_pow2 = hvx_vec_splat_f32((float)(1u << shift));
+    const uint32_t sc_off = bias_off - 128u;
+    for (uint32_t k = tid; k < total; k += nw) {
+        const uint32_t m = k / cols;
+        const uint32_t c = k - m * cols;
+        uint8_t *rec = w_base + (size_t)m * w_blk_sz + (size_t)c * rec_b;
+        if (do_w4) {
+            HVX_Vector *v = (HVX_Vector *)rec;
+            for (uint32_t j = 0u; j < half; ++j) {
+                HVX_Vector x = v[half + j];
+                v[2u * j + 0u] = Q6_Vb_vsub_VbVb(Q6_V_vand_VV(x, mask), eight);
+                v[2u * j + 1u] = Q6_Vb_vsub_VbVb(Q6_Vub_vlsr_VubR(x, 4), eight);
+            }
+        }
+        if (ws_hf_base) {
+            const HVX_Vector v_sw_qf = Q6_Vqf32_vmpy_VsfVsf(hvx_vmem(rec + sc_off), v_pow2);
+            ws_hf_base[m * cols + c] = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(v_sw_qf, v_sw_qf));
+        }
+        if (do_bias) {
+            const HVX_Vector bi = hvx_vmem(rec + bias_off);
+            if (two_pass) {
+                HVX_Vector *b = (HVX_Vector *)((uint8_t *)bias_base + (size_t)m * bias_blk_sz + (size_t)c * 512u);
+                b[0] = s0; b[1] = bi;
+                b[2] = s1; b[3] = bi;
+            } else {
+                HVX_Vector *b = (HVX_Vector *)((uint8_t *)bias_base + (size_t)m * bias_blk_sz + (size_t)c * 768u);
+                b[0] = s0; b[1] = bi;
+                b[2] = s1; b[3] = bi;
+                b[4] = s2; b[5] = bi;
+            }
+        }
+    }
+}
+
+struct w8a8_unpack_bias_job {
+    uint8_t    *w_base;
+    uint32_t   *bias_base;
+    HVX_Vector *ws_hf_base;
+    uint32_t    kb_cnt;
+    uint32_t    cols;
+    uint32_t    rec_b;
+    uint32_t    w_blk_sz;
+    uint32_t    bias_blk_sz;
+    uint32_t    bias_off;
+    int         do_w4;
+    int         do_bias;
+    int         two_pass;
+    uint32_t    shift;
+};
+
+static __attribute__((noinline)) void w8a8_unpack_bias_worker(void *arg, uint32_t tid, uint32_t nw) {
+    const struct w8a8_unpack_bias_job *j = (const struct w8a8_unpack_bias_job *)arg;
+    oxn_hvx_w8a8_unpack_bias_batch(j->w_base, j->bias_base, j->ws_hf_base, j->kb_cnt, j->cols, j->rec_b,
+                                   j->w_blk_sz, j->bias_blk_sz, j->bias_off, j->do_w4, j->do_bias,
+                                   j->two_pass, j->shift, tid, nw);
+}
+
 static __attribute__((noinline)) void w8a8_combine_worker(void *arg, uint32_t tid, uint32_t nw) {
     struct w8a8_combine_job *j = (struct w8a8_combine_job *)arg;
     if (j->unpack.count) dense_unpack_worker(&j->unpack, tid, nw);
@@ -2463,6 +2984,129 @@ static __attribute__((noinline)) void w8a8_combine_worker(void *arg, uint32_t ti
                 oxn_hvx_w8a8_combine_3pass_relu2(acc, dst0, dst1, (uint8_t *)o0, (uint8_t *)o1, o2, as, ws, j->first_kblk);
             else
                 oxn_hvx_w8a8_combine_3pass_out(acc, dst0, dst1, o0, o1, o2, as, ws, j->first_kblk);
+        }
+    }
+}
+
+static __attribute__((noinline)) void w8a8_combine_batch_worker(void *arg, uint32_t tid, uint32_t nw) {
+    struct w8a8_combine_job *j = (struct w8a8_combine_job *)arg;
+    if (j->unpack_kb_cnt) {
+        oxn_hvx_w8a8_unpack_bias_batch(j->unpack_base, j->bias_dst, j->unpack_ws_hf,
+                                       j->unpack_kb_cnt, j->unpack_cols, j->unpack_rec_b,
+                                       j->unpack_w_blk_sz, j->bias_blk_sz, j->bias_off,
+                                       j->w4, j->bias_dst != NULL, j->two_pass, j->shift, tid, nw);
+    }
+    const uint32_t R64 = j->R64;
+    const uint32_t R32 = j->R32;
+    const uint32_t Cb  = j->Cb;
+    const uint32_t kb_cnt = j->kb_cnt ? j->kb_cnt : 1u;
+    const int use_static = j->static_split;
+
+    if (j->y_fp16 && j->swiglu) {
+        const uint32_t Ch    = Cb >> 1;
+        const uint32_t total = Ch * R64;
+        const uint32_t striped = w8a8_striped_tiles(use_static, nw, total);
+        uint32_t s_idx = tid;
+        for (;;) {
+            const uint32_t idx = w8a8_claim_tile(&j->next_tile, s_idx, striped, total);
+            if (idx >= total) break;
+            s_idx += nw;
+            const uint32_t p     = idx / R64;
+            const uint32_t r64   = idx - p * R64;
+            const uint32_t cg    = 2u * p;
+            const uint32_t cu    = cg + 1u;
+            const uint32_t idx_g = cg * R64 + r64;
+            const uint32_t idx_u = cu * R64 + r64;
+
+            float *acc_g   = j->acc_f32 ? (j->acc_f32 + (size_t)idx_g * 2048u) : NULL;
+            float *acc_u   = j->acc_f32 ? (j->acc_f32 + (size_t)idx_u * 2048u) : NULL;
+            uint8_t *og0   = (uint8_t *)(j->out0 + (size_t)idx_g * OXN_W8A8_OUT_BYTES);
+            const uint8_t *ou0 = j->out0 + (size_t)idx_u * OXN_W8A8_OUT_BYTES;
+            const float   *as  = j->act_scales + (size_t)r64 * 64u;
+            const float   *ws_g = j->wt_scales + (size_t)cg * j->scale_stride;
+            const float   *ws_u = j->wt_scales + (size_t)cu * j->scale_stride;
+
+            const uint32_t r32_0 = 2u * r64;
+            const uint32_t r32_1 = r32_0 + 1u;
+            uint16_t *dst0 = j->y_fp16 + (j->ycol
+                ? ((size_t)p * R32 + r32_0) * OXN_TILE_ELMS
+                : ((size_t)r32_0 * j->h_stride_tiles + p) * OXN_TILE_ELMS);
+            uint16_t *dst1 = NULL;
+            if (r32_1 < R32) {
+                dst1 = j->y_fp16 + (j->ycol
+                    ? ((size_t)p * R32 + r32_1) * OXN_TILE_ELMS
+                    : ((size_t)r32_1 * j->h_stride_tiles + p) * OXN_TILE_ELMS);
+            }
+
+            if (j->two_pass) {
+                const HVX_Vector *as_hf   = j->act_scales_hf ? (j->act_scales_hf + r64) : NULL;
+                const HVX_Vector *ws_g_hf = j->wt_scales_hf  ? (j->wt_scales_hf + cg)   : NULL;
+                const HVX_Vector *ws_u_hf = j->wt_scales_hf  ? (j->wt_scales_hf + cu)   : NULL;
+                oxn_hvx_w8a8_combine_2pass_batch_swiglu(
+                    acc_g, acc_u, dst0, dst1, og0, ou0,
+                    j->out_kb_stride, j->out_pass_stride,
+                    as, j->act_sc_stride, ws_g, ws_u, j->wt_sc_stride,
+                    kb_cnt, j->shift, j->first_kblk, j->w4,
+                    as_hf, j->as_hf_stride, ws_g_hf, ws_u_hf, j->ws_hf_stride);
+            } else {
+                oxn_hvx_w8a8_combine_3pass_batch_swiglu(
+                    acc_g, acc_u, dst0, dst1, og0, ou0,
+                    j->out_kb_stride, j->out_pass_stride,
+                    as, j->act_sc_stride, ws_g, ws_u, j->wt_sc_stride,
+                    kb_cnt, j->first_kblk);
+            }
+        }
+        return;
+    }
+
+    const uint32_t total = Cb * R64;
+    const uint32_t striped = w8a8_striped_tiles(use_static, nw, total);
+    uint32_t s_idx = tid;
+    for (;;) {
+        const uint32_t idx = w8a8_claim_tile(&j->next_tile, s_idx, striped, total);
+        if (idx >= total) break;
+        s_idx += nw;
+        const uint32_t c   = idx / R64;
+        const uint32_t r64 = idx - c * R64;
+
+        float *acc = j->acc_f32 ? (j->acc_f32 + (size_t)idx * 2048u) : NULL;
+        const uint8_t *o0 = j->out0 + (size_t)idx * OXN_W8A8_OUT_BYTES;
+        const float   *as = j->act_scales + (size_t)r64 * 64u;
+        const float   *ws = j->wt_scales  + (size_t)c * j->scale_stride;
+
+        uint16_t *dst0 = NULL;
+        uint16_t *dst1 = NULL;
+        if (j->y_fp16) {
+            const uint32_t r32_0 = 2u * r64;
+            const uint32_t r32_1 = r32_0 + 1u;
+            dst0 = j->y_fp16 + (j->ycol
+                ? ((size_t)c * R32 + r32_0) * OXN_TILE_ELMS
+                : ((size_t)r32_0 * j->h_stride_tiles + c) * OXN_TILE_ELMS);
+            if (r32_1 < R32) {
+                dst1 = j->y_fp16 + (j->ycol
+                    ? ((size_t)c * R32 + r32_1) * OXN_TILE_ELMS
+                    : ((size_t)r32_1 * j->h_stride_tiles + c) * OXN_TILE_ELMS);
+            }
+        }
+
+        if (j->relu2 && dst0) {
+            oxn_hvx_w8a8_combine_batch_relu2(acc, dst0, dst1, o0,
+                                             j->out_kb_stride, j->out_pass_stride,
+                                             as, j->act_sc_stride, ws, j->wt_sc_stride,
+                                             kb_cnt, j->two_pass, j->shift, j->first_kblk);
+        } else if (j->two_pass) {
+            const HVX_Vector *as_hf = j->act_scales_hf ? (j->act_scales_hf + r64) : NULL;
+            const HVX_Vector *ws_hf = j->wt_scales_hf  ? (j->wt_scales_hf + c)   : NULL;
+            oxn_hvx_w8a8_combine_2pass_batch_out(acc, dst0, dst1, o0,
+                                                 j->out_kb_stride, j->out_pass_stride,
+                                                 as, j->act_sc_stride, ws, j->wt_sc_stride,
+                                                 kb_cnt, j->shift, j->first_kblk,
+                                                 as_hf, j->as_hf_stride, ws_hf, j->ws_hf_stride);
+        } else {
+            oxn_hvx_w8a8_combine_3pass_batch_out(acc, dst0, dst1, o0,
+                                                 j->out_kb_stride, j->out_pass_stride,
+                                                 as, j->act_sc_stride, ws, j->wt_sc_stride,
+                                                 kb_cnt, j->first_kblk);
         }
     }
 }
@@ -3044,22 +3688,92 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
         /* =====================================================================
          * Path A: rb64-outer with R_prep chunking + cross-cb 4-way pipelining
          * (UDMA weight prefetch || HMX || HVX fused combine+FP16 || UDMA Y writeback)
+         * Hyperdrive Wave E8: M-way batched K_blk combine eliminates acc_f32 VTCM
+         * round-trips (0 bytes when M == nkb!) with 0-ULP bitwise exact parity.
          * ===================================================================== */
-        const uint32_t R64    = best_R64_a;
-        const uint32_t C32    = best_C32_a;
-        const uint32_t R_prep = best_Rprep_a;
+        uint32_t R64    = best_R64_a;
+        uint32_t C32    = best_C32_a;
+        uint32_t R_prep = best_Rprep_a;
+        uint32_t M_bat  = 1u;
+        uint32_t bat_depth = 0u;
+        if (w4 && !nonneg && nkb >= 2u && use_pool && !t0_hvx) {
+            const uint64_t act_ub_sz_b = w8a8_au2048(R64 * nkt * OXN_W8A8_ACT_BYTES);
+            const uint64_t act_sc_sz_b = w8a8_au2048(nkb * R64 * 64u * 4u);
+            const uint64_t as_hf_sz_b  = two_pass ? w8a8_au2048(nkb * R64 * 128u) : 0ull;
+            const uint64_t fixed_b     = (nonneg ? 2048ull : 0ull) + act_ub_sz_b + act_sc_sz_b + as_hf_sz_b;
+            if (fixed_b < vtcm_bytes) {
+                const uint64_t avail_b = vtcm_bytes - fixed_b;
+                uint32_t best_nb = nkb;
+                uint32_t best_c  = 0u;
+                uint32_t best_m  = 1u;
+                uint32_t best_d  = 0u;
+                for (size_t ci = 0; ci < sizeof(c_cands) / sizeof(c_cands[0]); ++ci) {
+                    const uint32_t C2 = c_cands[ci] < not_ ? c_cands[ci] : not_;
+                    if (swiglu && (C2 < 2u || (C2 & 1u))) continue;
+                    if (ci > 0 && C2 == (c_cands[ci - 1] < not_ ? c_cands[ci - 1] : not_)) continue;
+                    const uint32_t C2_out  = swiglu ? (C2 >> 1) : C2;
+                    const uint32_t n_cb2   = (not_ + C2 - 1u) / C2;
+                    const uint64_t wb2_sz  = w8a8_au2048(C2 * rec_b);
+                    const uint64_t bb2_sz  = nonneg ? 0ull : w8a8_au2048(C2 * n_passes * 256u);
+                    const uint64_t wsh2_sz = two_pass ? w8a8_au2048(C2 * 128u) : 0ull;
+                    const uint64_t yb2_sz  = local_y ? 0ull : w8a8_au2048(2u * R64 * C2_out * OXN_TILE_BYTES);
+                    const uint64_t n_yb2   = (n_cb2 > 1u) ? 2ull : 1ull;
+                    for (uint32_t m = nkb; m >= 2u; --m) {
+                        if (m < nkb && (nkb % m) != 0u && m > nkb / 2u) continue;
+                        const uint32_t nb   = (nkb + m - 1u) / m;
+                        const uint64_t nbat = (uint64_t)n_cb2 * nb;
+                        const uint32_t dmin = (nbat >= 3ull) ? 3u : (nbat > 1ull ? 2u : 1u);
+                        const uint64_t os2  = w8a8_au2048((uint64_t)m * n_passes * R64 * C2 * OXN_W8A8_OUT_BYTES);
+                        const uint64_t ac2  = (nb == 1u) ? 0ull : w8a8_au2048(R64 * C2 * 64u * 32u * 4u);
+                        const uint64_t need = (uint64_t)dmin * m * (wb2_sz + bb2_sz + wsh2_sz) + 2ull * os2 + ac2 + n_yb2 * yb2_sz;
+                        if (need <= avail_b) {
+                            /* Check Phase A R_prep still fits in avail_b (always >= 1). */
+                            uint32_t rp_ok = 0u;
+                            for (uint32_t rp = R_prep; rp >= 1u; --rp) {
+                                const uint64_t xrs = local_x ? 0ull : w8a8_au2048(rp * 64u * K_blk * 2u);
+                                const uint64_t nxb = (nkb > 1u || rp < R64) ? 2ull : 1ull;
+                                if (nxb * xrs + (uint64_t)x_f32_sz <= avail_b) { rp_ok = rp; break; }
+                            }
+                            if (!rp_ok) continue;
+                            if (nb < best_nb || (nb == best_nb && C2 > best_c)) {
+                                best_nb = nb;
+                                best_c  = C2;
+                                best_m  = m;
+                                best_d  = dmin;
+                                while (best_d < 4u && (uint64_t)n_cb2 * nb >= (uint64_t)(best_d + 1u) &&
+                                       (uint64_t)(best_d + 1u) * m * (wb2_sz + bb2_sz + wsh2_sz) + 2ull * os2 + ac2 + n_yb2 * yb2_sz <= avail_b) {
+                                    ++best_d;
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+                if (best_m >= 2u && best_nb < nkb) {
+                    C32       = best_c;
+                    M_bat     = best_m;
+                    bat_depth = best_d;
+                }
+            }
+        }
         const uint32_t n_rb64 = (n_r64 + R64 - 1u) / R64;
         const uint32_t n_cb   = (not_ + C32 - 1u) / C32;
-        const uint32_t n_wbuf = ((uint64_t)n_cb * nkb > 1ull) ? 2u : 1u;
+        const uint32_t n_kb_bat = (nkb + M_bat - 1u) / M_bat;
+        const uint32_t n_wbuf = (M_bat >= 2u) ? bat_depth : (((uint64_t)n_cb * nkb > 1ull) ? 2u : 1u);
         const uint32_t n_ybuf = (n_cb > 1u) ? 2u : 1u;
 
         /* Fixed VTCM prefix */
         uint8_t  *p = vtcm;
         uint32_t *zero_bias3 = NULL;
         if (nonneg) { zero_bias3 = (uint32_t *)p;           p += 2048u; }
-        uint8_t  *act_ub       = p;                         p += w8a8_au2048(R64 * nkt * OXN_W8A8_ACT_BYTES);
-        float    *act_scales   = (float *)p;                p += w8a8_au2048(nkb * R64 * 64u * 4u);
-        uint8_t  *ov_base      = p;
+        uint8_t    *act_ub       = p;                         p += w8a8_au2048(R64 * nkt * OXN_W8A8_ACT_BYTES);
+        float      *act_scales   = (float *)p;                p += w8a8_au2048(nkb * R64 * 64u * 4u);
+        HVX_Vector *act_sc_hf    = NULL;
+        if (M_bat >= 2u && two_pass) {
+            act_sc_hf = (HVX_Vector *)p;
+            p += w8a8_au2048(nkb * R64 * 128u);
+        }
+        uint8_t    *ov_base      = p;
 
         /* Overlay A (Phase A activation prep with R_prep chunking + per-thread x_f32) */
         uint8_t  *pa = ov_base;
@@ -3073,8 +3787,9 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
         /* Overlay B (Phase B HMX + fused HVX combine + FP16 output writeback) */
         uint8_t  *pb = ov_base;
         const uint32_t w_blk_sz    = w8a8_au2048(C32 * rec_b);
-        const uint32_t out_slot_sz = w8a8_au2048(n_passes * R64 * C32 * OXN_W8A8_OUT_BYTES);
-        const uint32_t acc_sz      = (nkb > 1u) ? w8a8_au2048(R64 * C32 * 64u * 32u * 4u) : 0u;
+        const uint32_t w_bat_sz    = M_bat * w_blk_sz;
+        const uint32_t out_slot_sz = w8a8_au2048((uint64_t)M_bat * n_passes * R64 * C32 * OXN_W8A8_OUT_BYTES);
+        const uint32_t acc_sz      = (n_kb_bat > 1u) ? w8a8_au2048(R64 * C32 * 64u * 32u * 4u) : 0u;
         const uint32_t C32_out     = swiglu ? (C32 >> 1) : C32;
         const uint32_t y_blk_sz    = local_y ? 0u : w8a8_au2048(2u * R64 * C32_out * OXN_TILE_BYTES);
 
@@ -3089,27 +3804,33 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
         /* Put strip zero at the high end so its DMA can run alongside
          * the last ping-pong X preparation without growing either overlay. */
         const uint32_t bias_buf_sz = nonneg ? 0u : w8a8_au2048(C32 * n_passes * 256u);
+        const uint32_t bias_bat_sz = M_bat * bias_buf_sz;
+        const uint32_t ws_hf_bat_sz = (M_bat >= 2u && two_pass) ? w8a8_au2048(M_bat * C32 * 128u) : 0u;
+        uint8_t *ws_hf_base = pb;
+        pb += n_wbuf * ws_hf_bat_sz;
         uint8_t *bias_base = pb;
-        pb += n_wbuf * bias_buf_sz;
+        pb += n_wbuf * bias_bat_sz;
         uint8_t *weight_base = pb;
-        pb += n_wbuf * w_blk_sz;
+        pb += n_wbuf * w_bat_sz;
         const uint32_t used_a = (uint32_t)(pa - vtcm);
         /* A record stays live until the previous HVX combine has read its
          * scales. Use spare overlay space for up to 4 strips so non-blocking
          * ahead prebias building stays 100% hidden behind HMX + combine. */
         uint32_t depth = n_wbuf;
         const uint32_t max_depth = (!nonneg && !w4) ? 4u : 3u;
-        while (depth < max_depth && (uint64_t)n_cb * nkb >= (uint64_t)(depth + 1u) &&
+        while (M_bat == 1u && depth < max_depth && (uint64_t)n_cb * nkb >= (uint64_t)(depth + 1u) &&
                (uint64_t)(pb - vtcm) + w_blk_sz + bias_buf_sz <= vtcm_bytes) {
             ++depth;
             pb += w_blk_sz + bias_buf_sz;
         }
-        uint32_t *bias_buf[4] = { NULL, NULL, NULL, NULL };
-        uint8_t  *wbuf[4]     = { NULL, NULL, NULL, NULL };
-        weight_base = bias_base + depth * bias_buf_sz;
+        HVX_Vector *ws_hf_buf[4] = { NULL, NULL, NULL, NULL };
+        uint32_t   *bias_buf[4]  = { NULL, NULL, NULL, NULL };
+        uint8_t    *wbuf[4]      = { NULL, NULL, NULL, NULL };
+        weight_base = bias_base + depth * bias_bat_sz;
         for (uint32_t i = 0; i < depth; ++i) {
-            bias_buf[i] = nonneg ? zero_bias3 : (uint32_t *)(bias_base + i * bias_buf_sz);
-            wbuf[i]     = weight_base + (depth - 1u - i) * w_blk_sz;
+            ws_hf_buf[i] = ws_hf_bat_sz ? (HVX_Vector *)(ws_hf_base + i * ws_hf_bat_sz) : NULL;
+            bias_buf[i]  = nonneg ? zero_bias3 : (uint32_t *)(bias_base + i * bias_bat_sz);
+            wbuf[i]      = weight_base + (depth - 1u - i) * w_bat_sz;
         }
         const uint32_t used_b = (uint32_t)(pb - vtcm);
         st->vtcm_used = used_a > used_b ? used_a : used_b;
@@ -3123,7 +3844,8 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
             else          init_zero_bias_3pass(zero_bias3);
         }
 
-        const uint32_t total_steps = n_cb * nkb;
+        const uint32_t total_steps   = n_cb * nkb;
+        const uint32_t total_batches = n_cb * n_kb_bat;
 
         /* With one row block both act_ub and act_scales have fixed offsets
          * independent of the output width and the Phase A scratch plan. */
@@ -3171,7 +3893,7 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
                 }
                 if (!local_x) st->wait_pcycles += w8a8_wait(dq, &popped, x_seq[xb]);
 
-                if (pk + 1u == total_pk && wbuf[0] >= pa) {
+                if (M_bat == 1u && pk + 1u == total_pk && wbuf[0] >= pa) {
                     if (!dense_weight_dma(dq, wbuf[0], w_ddr, C32, rec_b, wire)) {
                         rc = OXN_GEMM_EDMA;
                         break;
@@ -3214,6 +3936,286 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
                 st->deq_pcycles += w8a8_cycles() - d0;
             }
             if (rc) break;
+
+            if (M_bat >= 2u) {
+                if (act_sc_hf) {
+                    const uint64_t d0 = w8a8_cycles();
+                    struct w8a8_prep_as_hf_job ahj = { act_scales, act_sc_hf, nkb * Rb64 };
+                    oxn_hvx_pool_submit(pool, oxn_hvx_w8a8_prep_as_hf_worker, &ahj);
+                    oxn_hvx_pool_wait(pool);
+                    st->deq_pcycles += w8a8_cycles() - d0;
+                }
+                /* ===== Phase B (Wave E8 M-way batched K_blk combine) =====
+                 * Overlaps UDMA(b+3) || HMX(b) || HVX(combine(b-1) + unpack+bias(b+1)) || UDMA Y!
+                 * Precomputed act_sc_hf & ws_hf_buf eliminate all scale-packing inside combine. */
+                uint32_t out_seq[2] = { 0u, 0u };
+                int out_valid[2]    = { 0, 0 };
+                for (uint32_t pb_i = 0u; pb_i < depth && pb_i < total_batches; ++pb_i) {
+                    const uint32_t pcb    = pb_i / n_kb_bat;
+                    const uint32_t pmb    = pb_i - pcb * n_kb_bat;
+                    const uint32_t pkb0   = pmb * M_bat;
+                    const uint32_t pkbc   = (nkb - pkb0 < M_bat) ? (nkb - pkb0) : M_bat;
+                    const uint32_t pc0    = pcb * C32;
+                    const uint32_t pCb    = (not_ - pc0) < C32 ? (not_ - pc0) : C32;
+                    for (uint32_t m = 0u; m < pkbc; ++m) {
+                        if (pushed - popped >= 48u) {
+                            st->wait_pcycles += w8a8_wait(dq, &popped, popped);
+                        }
+                        const uint8_t *wsrc = w_ddr + ((size_t)(pkb0 + m) * not_ + pc0) * wire;
+                        if (!dense_weight_dma(dq, wbuf[pb_i] + (size_t)m * w_blk_sz, wsrc, pCb, rec_b, wire)) {
+                            rc = OXN_GEMM_EDMA; break;
+                        }
+                        pushed++;
+                    }
+                    if (rc) break;
+                    w_seq[pb_i] = pushed - 1u;
+                }
+                if (rc) break;
+
+                struct w8a8_combine_job cj = {0};
+                int      pool_pending    = 0;
+                int      pending_is_last = 0;
+                uint32_t pending_cb      = 0u;
+                uint32_t pending_c0      = 0u;
+                uint32_t pending_Cb      = 0u;
+
+                for (uint32_t b_idx = 0u; b_idx < total_batches && !rc; ++b_idx) {
+                    const uint32_t cb    = b_idx / n_kb_bat;
+                    const uint32_t mb    = b_idx - cb * n_kb_bat;
+                    const uint32_t kb0   = mb * M_bat;
+                    const uint32_t kbc   = (nkb - kb0 < M_bat) ? (nkb - kb0) : M_bat;
+                    const uint32_t c0    = cb * C32;
+                    const uint32_t Cb    = (not_ - c0) < C32 ? (not_ - c0) : C32;
+                    const uint32_t oslot = b_idx & 1u;
+                    const uint32_t wb    = b_idx % depth;
+                    const size_t out_pass_stride = (size_t)Rb64 * Cb * OXN_W8A8_OUT_BYTES;
+                    const size_t out_kb_stride   = (size_t)n_passes * out_pass_stride;
+
+                    if (!bias_ready[wb]) {
+                        if (pool_pending) {
+                            const uint64_t d0 = w8a8_cycles();
+                            oxn_hvx_pool_wait(pool);
+                            pool_pending = 0;
+                            st->deq_pcycles += w8a8_cycles() - d0;
+                            if (pending_is_last && !local_y) {
+                                const uint32_t pyb = pending_cb & 1u;
+                                rc = w8a8_push_y_block(dq, &pushed, &popped, y_ddr, y_fp16[pyb],
+                                                       r32_0, R32,
+                                                       swiglu ? (pending_c0 >> 1) : pending_c0,
+                                                       swiglu ? (pending_Cb >> 1) : pending_Cb,
+                                                       nrt, not_out, ycol, &st->wait_pcycles);
+                                if (rc) break;
+                                out_seq[pyb]   = pushed - 1u;
+                                out_valid[pyb] = 1;
+                            }
+                        }
+                        st->wait_pcycles += w8a8_wait(dq, &popped, w_seq[wb]);
+                        struct w8a8_unpack_bias_job ubj = {
+                            wbuf[wb], nonneg ? NULL : bias_buf[wb], ws_hf_buf[wb],
+                            kbc, Cb, rec_b, w_blk_sz, bias_buf_sz, bias_off,
+                            w4, !nonneg, two_pass, shift
+                        };
+                        if (w4 || !nonneg) {
+                            oxn_hvx_pool_submit(pool, w8a8_unpack_bias_worker, &ubj);
+                            oxn_hvx_pool_wait(pool);
+                        }
+                        bias_ready[wb] = 1u;
+                    }
+                    if (b_idx == 0u && depth >= 3u && total_batches > 1u && !bias_ready[1]) {
+                        const uint32_t cb1  = 1u / n_kb_bat;
+                        const uint32_t mb1  = 1u - cb1 * n_kb_bat;
+                        const uint32_t kb1  = mb1 * M_bat;
+                        const uint32_t kbc1 = (nkb - kb1 < M_bat) ? (nkb - kb1) : M_bat;
+                        const uint32_t c1_0 = cb1 * C32;
+                        const uint32_t Cb1  = (not_ - c1_0) < C32 ? (not_ - c1_0) : C32;
+                        st->wait_pcycles += w8a8_wait(dq, &popped, w_seq[1]);
+                        struct w8a8_unpack_bias_job ubj1 = {
+                            wbuf[1], nonneg ? NULL : bias_buf[1], ws_hf_buf[1],
+                            kbc1, Cb1, rec_b, w_blk_sz, bias_buf_sz, bias_off,
+                            w4, !nonneg, two_pass, shift
+                        };
+                        oxn_hvx_pool_submit(pool, w8a8_unpack_bias_worker, &ubj1);
+                        oxn_hvx_pool_wait(pool);
+                        bias_ready[1] = 1u;
+                    }
+
+                    /* Thread 0 runs all kbc HMX dots back-to-back into out_slot[oslot] */
+                    {
+                        const uint64_t h0 = w8a8_cycles();
+                        for (uint32_t m = 0u; m < kbc; ++m) {
+                            uint8_t *o0 = out_slot[oslot] + (size_t)m * out_kb_stride;
+                            uint8_t *o1 = o0 + out_pass_stride;
+                            uint8_t *o2 = o1 + out_pass_stride;
+                            const uint8_t *act_kb = act_ub + (size_t)(kb0 + m) * Rb64 * nkt_blk * OXN_W8A8_ACT_BYTES;
+                            const uint8_t *wm     = wbuf[wb] + (size_t)m * w_blk_sz;
+                            const uint32_t *bm    = nonneg ? zero_bias3
+                                : (const uint32_t *)((const uint8_t *)bias_buf[wb] + (size_t)m * bias_buf_sz);
+                            if (two_pass) {
+                                if (nonneg) {
+                                    oxn_hmx_w8a8_dot_block_2pass_nonneg(o0, o1, act_kb, wm, rec_b,
+                                                                        zero_bias3, Rb64, Cb, nkt_blk);
+                                } else {
+                                    oxn_hmx_w8a8_dot_block_2pass_rec_prebias(o0, o1, act_kb, wm, rec_b,
+                                                                             bm, Rb64, Cb, nkt_blk);
+                                }
+                            } else if (nonneg) {
+                                oxn_hmx_w8a8_dot_block_3pass_nonneg(o0, o1, o2, act_kb, wm, rec_b,
+                                                                    zero_bias3, Rb64, Cb, nkt_blk);
+                            } else {
+                                oxn_hmx_w8a8_dot_block_3pass_rec_prebias(o0, o1, o2, act_kb, wm, rec_b,
+                                                                         bm, Rb64, Cb, nkt_blk);
+                            }
+                            st->steps++;
+                        }
+                        asm volatile("syncht" ::: "memory");
+                        st->hmx_pcycles += w8a8_cycles() - h0;
+                    }
+
+                    /* Join previous batch combine (+ ahead unpack/bias) */
+                    if (pool_pending) {
+                        const uint64_t d0 = w8a8_cycles();
+                        oxn_hvx_pool_wait(pool);
+                        pool_pending = 0;
+                        st->deq_pcycles += w8a8_cycles() - d0;
+                        if (pending_is_last && !local_y) {
+                            const uint32_t pyb = pending_cb & 1u;
+                            rc = w8a8_push_y_block(dq, &pushed, &popped, y_ddr, y_fp16[pyb],
+                                                   r32_0, R32,
+                                                   swiglu ? (pending_c0 >> 1) : pending_c0,
+                                                   swiglu ? (pending_Cb >> 1) : pending_Cb,
+                                                   nrt, not_out, ycol, &st->wait_pcycles);
+                            if (rc) break;
+                            out_seq[pyb]   = pushed - 1u;
+                            out_valid[pyb] = 1;
+                        }
+                    }
+
+                    /* Refill slot released by batch b_idx - 1 */
+                    const uint32_t next_b = b_idx + depth - 1u;
+                    if (b_idx > 0u && next_b < total_batches) {
+                        const uint32_t nwb   = next_b % depth;
+                        const uint32_t ncb   = next_b / n_kb_bat;
+                        const uint32_t nmb   = next_b - ncb * n_kb_bat;
+                        const uint32_t nkb0  = nmb * M_bat;
+                        const uint32_t nkbc  = (nkb - nkb0 < M_bat) ? (nkb - nkb0) : M_bat;
+                        const uint32_t nc0   = ncb * C32;
+                        const uint32_t nCb   = (not_ - nc0) < C32 ? (not_ - nc0) : C32;
+                        for (uint32_t m = 0u; m < nkbc; ++m) {
+                            if (pushed - popped >= 48u) {
+                                st->wait_pcycles += w8a8_wait(dq, &popped, popped);
+                            }
+                            const uint8_t *wn = w_ddr + ((size_t)(nkb0 + m) * not_ + nc0) * wire;
+                            if (!dense_weight_dma(dq, wbuf[nwb] + (size_t)m * w_blk_sz, wn, nCb, rec_b, wire)) {
+                                rc = OXN_GEMM_EDMA; break;
+                            }
+                            pushed++;
+                        }
+                        if (rc) break;
+                        w_seq[nwb]      = pushed - 1u;
+                        bias_ready[nwb] = 0u;
+                    }
+
+                    const int is_last_batch = (mb + 1u == n_kb_bat);
+                    const uint32_t yb       = cb & 1u;
+                    if (is_last_batch && out_valid[yb]) {
+                        st->wait_pcycles += w8a8_wait(dq, &popped, out_seq[yb]);
+                        out_valid[yb] = 0;
+                    }
+
+                    memset(&cj, 0, sizeof(cj));
+                    cj.acc_f32         = acc_f32;
+                    cj.out0            = out_slot[oslot];
+                    cj.out1            = out_slot[oslot] + out_pass_stride;
+                    cj.out2            = cj.out1 + out_pass_stride;
+                    cj.act_scales      = act_scales + (size_t)kb0 * Rb64 * 64u;
+                    cj.wt_scales       = (const float *)(wbuf[wb] + sc_off);
+                    cj.scale_stride    = rec_b / sizeof(float);
+                    cj.out_kb_stride   = out_kb_stride;
+                    cj.out_pass_stride = out_pass_stride;
+                    cj.act_sc_stride   = (size_t)Rb64 * 64u;
+                    cj.wt_sc_stride    = w_blk_sz / sizeof(float);
+                    cj.act_scales_hf   = act_sc_hf ? (act_sc_hf + (size_t)kb0 * Rb64) : NULL;
+                    cj.as_hf_stride    = Rb64;
+                    cj.wt_scales_hf    = ws_hf_buf[wb];
+                    cj.ws_hf_stride    = Cb;
+                    cj.kb_cnt          = kbc;
+                    cj.h_stride_tiles  = local_y ? not_out : (swiglu ? Cb >> 1 : Cb);
+                    cj.y_fp16 = !is_last_batch ? NULL : local_y
+                        ? y_ddr + ((size_t)r32_0 * not_out + (swiglu ? c0 >> 1 : c0)) * OXN_TILE_ELMS
+                        : y_fp16[yb];
+                    cj.R64          = Rb64;
+                    cj.R32          = R32;
+                    cj.Cb           = Cb;
+                    cj.shift        = shift;
+                    cj.two_pass     = two_pass;
+                    cj.first_kblk   = (mb == 0u);
+                    cj.ycol         = ycol;
+                    cj.w4           = w4;
+                    cj.swiglu       = swiglu;
+                    cj.relu2        = relu2;
+                    cj.static_split = 1;
+                    atomic_store_explicit(&cj.next_tile, 0u, memory_order_relaxed);
+
+                    /* Overlap unpack+bias of batch b_idx + 2 (disjoint from HMX(b+1) and combine(b)!).
+                     * Joined unconditionally at end of HMX(b+1), strictly before HMX(b+2) reads it. */
+                    if (depth >= 3u && (w4 || !nonneg) && b_idx + 2u < total_batches) {
+                        const uint32_t ab   = b_idx + 2u;
+                        const uint32_t awb  = ab % depth;
+                        if (!bias_ready[awb] && (depth >= 4u || w8a8_wait_ready(dq, &popped, w_seq[awb]))) {
+                            if (!w8a8_wait_ready(dq, &popped, w_seq[awb])) {
+                                st->wait_pcycles += w8a8_wait(dq, &popped, w_seq[awb]);
+                            }
+                            const uint32_t acb  = ab / n_kb_bat;
+                            const uint32_t amb  = ab - acb * n_kb_bat;
+                            const uint32_t akb0 = amb * M_bat;
+                            const uint32_t akbc = (nkb - akb0 < M_bat) ? (nkb - akb0) : M_bat;
+                            const uint32_t ac0  = acb * C32;
+                            const uint32_t aCb  = (not_ - ac0) < C32 ? (not_ - ac0) : C32;
+                            cj.unpack_kb_cnt   = akbc;
+                            cj.unpack_base     = wbuf[awb];
+                            cj.unpack_cols     = aCb;
+                            cj.unpack_rec_b    = rec_b;
+                            cj.unpack_w_blk_sz = w_blk_sz;
+                            cj.unpack_ws_hf    = ws_hf_buf[awb];
+                            cj.bias_dst        = nonneg ? NULL : bias_buf[awb];
+                            cj.bias_blk_sz     = bias_buf_sz;
+                            cj.bias_off        = bias_off;
+                            bias_ready[awb]    = 1u;
+                        }
+                    }
+
+                    if (b_idx + 1u < total_batches) {
+                        oxn_hvx_pool_submit(pool, w8a8_combine_batch_worker, &cj);
+                        pool_pending    = 1;
+                        pending_is_last = is_last_batch;
+                        pending_cb      = cb;
+                        pending_c0      = c0;
+                        pending_Cb      = Cb;
+                    } else {
+                        const uint64_t d0 = w8a8_cycles();
+                        oxn_hvx_pool_submit(pool, w8a8_combine_batch_worker, &cj);
+                        oxn_hvx_pool_wait(pool);
+                        st->deq_pcycles += w8a8_cycles() - d0;
+                        if (is_last_batch && !local_y) {
+                            rc = w8a8_push_y_block(dq, &pushed, &popped, y_ddr, y_fp16[yb],
+                                                   r32_0, R32,
+                                                   swiglu ? (c0 >> 1) : c0,
+                                                   swiglu ? (Cb >> 1) : Cb,
+                                                   nrt, not_out, ycol, &st->wait_pcycles);
+                            if (rc) break;
+                            out_seq[yb]   = pushed - 1u;
+                            out_valid[yb] = 1;
+                        }
+                    }
+                }
+                if (pool_pending) {
+                    oxn_hvx_pool_wait(pool);
+                    pool_pending = 0;
+                }
+                if (rc) break;
+                if (popped < pushed) st->wait_pcycles += w8a8_wait(dq, &popped, pushed - 1u);
+                continue;
+            }
             /* All X transfers were joined at x_seq. Leave the speculative
              * weight transfer in flight until the normal w_seq consumer. */
 
