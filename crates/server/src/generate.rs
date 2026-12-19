@@ -3652,6 +3652,7 @@ impl<E: Engine> Worker<E> {
         }
         p.check_exactness(prompt.len())
             .map_err(|e| GenError::Engine(EngineError(e.into())))?;
+        self.engine.prepare_request_mode(p.fast_mode)?;
         self.engine.admit_request(prompt.len(), p.n_predict)?;
         p.note_progress(0, Some(prompt.len()));
         // F4: the engine may stop inside a prefill call on this flag; cleared again whatever happens
@@ -3756,6 +3757,7 @@ impl<E: Engine> Worker<E> {
         }
         p.check_exactness(prompt.len())
             .map_err(|e| GenError::Engine(EngineError(e.into())))?;
+        self.engine.prepare_request_mode(p.fast_mode)?;
         self.engine.admit_request(prompt.len(), p.n_predict)?;
         p.note_progress(0, Some(prompt.len()));
         self.engine.set_cancel(p.cancel.clone());

@@ -2342,6 +2342,7 @@ impl Host {
             "OXE_NEMO_LAN_QUICKACK",
             "OXE_NEMO_LAN_BUSY_POLL_US",
             "OXE_NEMO_FLEET_SPEC_AHEAD",
+            "OXE_NEMO_STQ_PATH",
             "OXE_NEMO_STATS",
             "OXE_QWEN4_STQ_SIDECAR",
             "OXE_QWEN4_LAST_LAYER_TAIL",
@@ -3955,6 +3956,7 @@ margin_bytes = 1
     #[test]
     fn supervised_child_inherits_nano_overrides() {
         let settings = [
+            ("OXE_NEMO_STQ_PATH", "/models/custom.oxstq"),
             ("OXE_NEMO_DECODE_CORES", "0,2-4"),
             ("OXE_NEMO_FLEET_SPEC_AHEAD", "1"),
             ("OXE_NEMO_DRAFT_VOCAB", "0"),
