@@ -2362,6 +2362,7 @@ dependencies = [
  "crc32fast",
  "gguf",
  "half",
+ "icu_properties",
  "int8-gemm",
  "io-uring",
  "libc",
@@ -2374,8 +2375,8 @@ dependencies = [
  "sched",
  "serde_json",
  "tempfile",
- "tokio",
  "tokenizer",
+ "tokio",
 ]
 
 [[package]]

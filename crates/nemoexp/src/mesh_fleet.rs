@@ -114,7 +114,7 @@ fn libm_probe() -> u64 {
 }
 
 #[cfg(target_os = "linux")]
-fn live_budget() -> Result<u64> {
+pub(super) fn live_budget() -> Result<u64> {
     use std::fs::read_to_string;
     let available = system_available().ok_or("cannot read MemAvailable")?;
     let groups = rpc(read_to_string("/proc/self/cgroup"))?;
