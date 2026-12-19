@@ -3342,6 +3342,44 @@ mod s1_tests {
     }
 
     #[cfg(target_arch = "aarch64")]
+    unsafe extern "C" {
+        fn fg_test_linear_head(nth: i32, bench: bool, q4: bool) -> i32;
+        fn fg_test_gdn_partition() -> i32;
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn linear_head_bitwise() {
+        super::ensure_repack_ops();
+        for nth in [1, 4] {
+            for q4 in [false, true] {
+                // SAFETY: the native self-test owns all its buffers.
+                assert_eq!(
+                    unsafe { fg_test_linear_head(nth, false, q4) },
+                    0,
+                    "nth={nth} q4={q4}"
+                );
+            }
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    #[ignore = "native Q6_K head benchmark, allocates about 430 MiB"]
+    fn linear_head_bench() {
+        super::ensure_repack_ops();
+        // SAFETY: the native self-test owns all its buffers.
+        assert_eq!(unsafe { fg_test_linear_head(4, true, false) }, 0);
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn gdn_static_partition_bitwise() {
+        // SAFETY: no arguments or retained pointers.
+        assert_eq!(unsafe { fg_test_gdn_partition() }, 0);
+    }
+
+    #[cfg(target_arch = "aarch64")]
     #[test]
     fn fuse_gdn_and_attn_selftest() {
         for nth in [1, 6, 8, 12] {
