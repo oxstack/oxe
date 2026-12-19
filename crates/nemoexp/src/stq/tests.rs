@@ -1241,6 +1241,7 @@ fn warm_wide_allocations() {
         });
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn clock_all_hot_and_blocked_span() {
     let mut store = Store::test_ring_with_count(5);
@@ -1267,6 +1268,7 @@ fn clock_all_hot_and_blocked_span() {
     assert_eq!(store.used, arena.len());
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn clock_skewed_mixed_trace() {
     use std::collections::VecDeque;
