@@ -159,7 +159,10 @@ async fn main() -> Result<()> {
     let mut profiles = vec![];
     for (rtt_ms, mbps) in [(0, 0), (5, 300), (15, 150), (40, 50)] {
         eprintln!("RTT {rtt_ms} ms");
-        let link = Link { rtt_ms, mbps };
+        let link = Link {
+            rtt: std::time::Duration::from_millis(rtt_ms),
+            mbps,
+        };
         let baseline = decode(&mut lab, link, &prompt, &reference, &gold, 0, 0.).await?;
         let mut rows = vec![];
         for alpha in [0.5, 0.75, 0.95] {

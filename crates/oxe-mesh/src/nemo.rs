@@ -1,13 +1,16 @@
 //! Blocking, authenticated, ordered Nano RPC. Use one stream per inference
-//! session. TCP requires a private network for confidentiality. Run the QUIC
+//! session. Use Link::direct for encrypted TCP. Run the QUIC
 //! adapter on a blocking thread with a live multi-thread Tokio runtime.
 use io::ErrorKind::InvalidData;
 use ring::{
-    hmac,
+    aead, hmac,
     rand::{SecureRandom, SystemRandom},
 };
 use std::io::{self, Read, Write};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+mod direct;
+pub use direct::Lan;
 
 pub trait Duplex: Read + Write + Send {}
 impl<T: Read + Write + Send> Duplex for T {}
@@ -390,11 +393,21 @@ impl Frame {
     }
 }
 
+// Direction and checked sequence are unique under each handshake key.
+fn nonce(header: &[u8]) -> aead::Nonce {
+    let mut value = [0; 12];
+    value[3..].copy_from_slice(&header[4..13]);
+    aead::Nonce::assume_unique_for_key(value)
+}
+
 /// Both directions share a monotonically increasing sequence. A decision
 /// always refers to the sole outstanding boundary on this stream.
 pub struct Link {
     io: io::BufReader<Box<dyn Duplex>>,
     established: bool,
+    direct: bool,
+    cipher: Option<aead::LessSafeKey>,
+    deadline: Option<direct::Deadline>,
     key: hmac::Key,
     seq: u64,
     worker: bool,
@@ -402,10 +415,15 @@ pub struct Link {
 impl Link {
     /// Supply a fresh secret per stream bound to the checkpoint and partition.
     /// Never reuse a session key. Drop the stream on any error.
+    /// This v2 codec authenticates only. Use an encrypted transport such
+    /// as Quic here, or use Link::direct for a raw TCP socket.
     pub fn new(io: impl Duplex + 'static, key: [u8; 32], worker: bool) -> Self {
         Self {
             io: io::BufReader::with_capacity(32768, Box::new(io)),
             established: false,
+            direct: false,
+            cipher: None,
+            deadline: None,
             key: hmac::Key::new(hmac::HMAC_SHA256, &key),
             seq: 0,
             worker,
@@ -436,14 +454,22 @@ impl Link {
             self.io.read_exact(theirs)?;
         }
         let mut mac = hmac::Context::with_key(&self.key);
-        mac.update(b"Nano RPC v2 session");
-        mac.update(&nonces);
-        self.key = hmac::Key::new(hmac::HMAC_SHA256, mac.sign().as_ref());
+        if self.direct {
+            mac.update(b"Nano TCP v3 AES-256-GCM");
+            mac.update(&nonces);
+            let key = aead::UnboundKey::new(&aead::AES_256_GCM, mac.sign().as_ref())
+                .map_err(|_| InvalidData)?;
+            self.cipher = Some(aead::LessSafeKey::new(key));
+        } else {
+            mac.update(b"Nano RPC v2 session");
+            mac.update(&nonces);
+            self.key = hmac::Key::new(hmac::HMAC_SHA256, mac.sign().as_ref());
+        }
         self.established = true;
         Ok(())
     }
     pub fn handshake(&mut self, compact: bool, probe: u64, partition: Vec<u32>) -> io::Result<()> {
-        check(self.seq == 0)?;
+        check(self.seq == if self.direct { 2 } else { 0 })?;
         let hello = Hello {
             compact,
             probe,
@@ -480,6 +506,9 @@ impl Link {
         self.seq = self.seq.checked_add(1).ok_or(InvalidData)?;
         let mut h = [0; 17];
         h[..4].copy_from_slice(b"NEM\x02");
+        if self.direct {
+            h[3] = 3;
+        }
         h[4] = worker as u8;
         h[5..13].copy_from_slice(&self.seq.to_le_bytes());
         h[13..].copy_from_slice(&(n as u32).to_le_bytes());
@@ -488,28 +517,54 @@ impl Link {
     pub fn send(&mut self, f: Frame) -> io::Result<()> {
         let words = f.encode()?;
         check(words.len() <= MAX_WORDS)?;
+        if let Some(d) = &self.deadline {
+            d.reset();
+        }
         self.establish()?;
         let mut data = Vec::with_capacity(17 + 4 * words.len() + 32);
         data.extend(self.header(self.worker, words.len())?);
         for w in words {
             data.extend(w.to_le_bytes())
         }
-        data.extend_from_slice(hmac::sign(&self.key, &data).as_ref());
+        if let Some(cipher) = &self.cipher {
+            let (header, body) = data.split_at_mut(17);
+            let tag = cipher
+                .seal_in_place_separate_tag(nonce(header), aead::Aad::from(&*header), body)
+                .map_err(|_| InvalidData)?;
+            data.extend_from_slice(tag.as_ref());
+        } else {
+            data.extend_from_slice(hmac::sign(&self.key, &data).as_ref());
+        }
         self.io.get_mut().write_all(&data)?;
         self.io.get_mut().flush()
     }
     pub fn recv(&mut self) -> io::Result<Frame> {
+        if let Some(d) = &self.deadline {
+            d.reset();
+        }
         self.establish()?;
         let mut h = [0; 17];
         self.io.read_exact(&mut h)?;
         let n = u32::from_le_bytes(h[13..].try_into().unwrap()) as usize;
         check((1..=MAX_WORDS).contains(&n) && self.header(!self.worker, n)? == h)?;
         let end = 17 + 4 * n;
-        let mut data = Vec::with_capacity(end + 32);
+        let len = end
+            + if self.direct {
+                aead::AES_256_GCM.tag_len()
+            } else {
+                32
+            };
+        let mut data = Vec::with_capacity(len);
         data.extend(h);
-        data.resize(end + 32, 0);
+        data.resize(len, 0);
         self.io.read_exact(&mut data[17..])?;
-        hmac::verify(&self.key, &data[..end], &data[end..]).map_err(|_| InvalidData)?;
+        if let Some(cipher) = &self.cipher {
+            cipher
+                .open_in_place(nonce(&h), aead::Aad::from(h), &mut data[17..])
+                .map_err(|_| InvalidData)?;
+        } else {
+            hmac::verify(&self.key, &data[..end], &data[end..]).map_err(|_| InvalidData)?;
+        }
         Frame::decode(
             &data[17..end]
                 .as_chunks::<4>()
