@@ -25,6 +25,7 @@ pub struct NemoShared {
     pub(crate) expert_overlap: bool,
     pub(crate) plan: Plan,
     pool: Arc<rayon::ThreadPool>,
+    prefill_pool: Option<Arc<rayon::ThreadPool>>,
     shape: Shape,
     mtp_enabled: bool,
     ctx: usize,
@@ -113,7 +114,11 @@ struct Window {
     hidden: Batch,
     previous: Row,
 }
-fn pool(cpus: &[usize]) -> Result<Arc<rayon::ThreadPool>> {
+pub(crate) struct Pools {
+    decode: Arc<rayon::ThreadPool>,
+    prefill: Option<Arc<rayon::ThreadPool>>,
+}
+fn pool(cpus: &[usize]) -> Result<Pools> {
     let n = match std::env::var("OXE_NEMO_THREADS") {
         Ok(v) => v
             .parse()
@@ -124,8 +129,26 @@ fn pool(cpus: &[usize]) -> Result<Arc<rayon::ThreadPool>> {
             .map_or(1, usize::from)
             .min(8),
     };
+    let wide = if cpus.is_empty() { n } else { cpus.len() };
+    let decode = match std::env::var("OXE_NEMO_DECODE_THREADS") {
+        Ok(v) => v
+            .parse()
+            .ok()
+            .filter(|n| (1..=wide.min(64)).contains(n))
+            .ok_or("expected OXE_NEMO_DECODE_THREADS within compute pool size (1..64)")?,
+        Err(std::env::VarError::NotPresent) => wide,
+        Err(e) => return Err(format!("OXE_NEMO_DECODE_THREADS: {e}")),
+    };
+    Ok(Pools {
+        decode: compute_pool(cpus, decode)?,
+        prefill: (decode != wide)
+            .then(|| compute_pool(cpus, wide))
+            .transpose()?,
+    })
+}
+fn compute_pool(cpus: &[usize], n: usize) -> Result<Arc<rayon::ThreadPool>> {
     let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(if cpus.is_empty() { n } else { cpus.len() })
+        .num_threads(n)
         .thread_name(|i| format!("nano-cpu-{i}"))
         .build()
         .map_err(|e| e.to_string())?;
@@ -208,7 +231,11 @@ impl NemoSession {
         cpus: &[usize],
     ) -> Result<Self> {
         let pool = pool(cpus)?;
-        let loaded = pool.install(|| weights::load(path, ctx, available, grow))?;
+        let loaded = pool
+            .prefill
+            .as_ref()
+            .unwrap_or(&pool.decode)
+            .install(|| weights::load(path, ctx, available, grow))?;
         Self::new(loaded, NANO, ctx, max_depth, pool, grow, probe)
     }
     pub(crate) fn new(
@@ -216,7 +243,7 @@ impl NemoSession {
         s: Shape,
         ctx: usize,
         max_depth: usize,
-        pool: Arc<rayon::ThreadPool>,
+        pool: Pools,
         grow: bool,
         available: fn() -> Option<u64>,
     ) -> Result<Self> {
@@ -238,7 +265,8 @@ impl NemoSession {
                 _ => return Err("expected OXE_NEMO_EXPERT_OVERLAP=0 or 1".into()),
             },
             plan,
-            pool,
+            pool: pool.decode,
+            prefill_pool: pool.prefill,
             shape: s,
             mtp_enabled: max_depth > 0,
             ctx,
@@ -435,7 +463,7 @@ impl NemoSession {
                     jobs.push((k, expert.clone()));
                 }
             }
-            (arena.cache.sidecar.clone(), arena.cache.readers.clone())
+            (arena.cache.sidecar.clone(), arena.cache.io.readers.clone())
         };
         // The separate producer may block on a full queue without delaying
         // demand I/O. Dropping the receiver cancels outstanding warmup.
@@ -671,15 +699,20 @@ impl NemoSession {
         };
         // Only one forward owns the arena. Park large reusable buffers
         // here between calls so idle sessions do not multiply the budget.
-        let wide = prefilling && tokens.len() > 8;
+        let wide = prefilling && tokens.len().min(shared.batch) > 8;
         if wide {
             std::mem::swap(&mut self.graph.gdp_buffers, &mut arena.prefill_scratch);
         }
         let cache = &mut arena.cache;
-        let result = shared
-            .pool
-            .install(|| self.forward_inner(cache, tokens, prefilling));
+        let pool = if wide {
+            cache.swap_readers();
+            shared.prefill_pool.as_ref().unwrap_or(&shared.pool)
+        } else {
+            &shared.pool
+        };
+        let result = pool.install(|| self.forward_inner(cache, tokens, prefilling));
         if wide {
+            cache.swap_readers();
             std::mem::swap(&mut self.graph.gdp_buffers, &mut arena.prefill_scratch);
         }
         result

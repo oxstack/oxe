@@ -7,12 +7,16 @@ use rustix::thread::{sched_getaffinity, sched_setaffinity, CpuSet};
 pub(crate) struct Mask(CpuSet);
 impl Mask {
     pub fn io() -> Result<Option<Self>> {
-        match std::env::var("OXE_NEMO_IO_CPUS") {
-            Ok(v) => Self::parse(&v)
-                .map(Some)
-                .map_err(|e| format!("OXE_NEMO_IO_CPUS: {e}")),
+        Self::configured("OXE_NEMO_IO_CPUS")
+    }
+    pub fn prefill_io() -> Result<Option<Self>> {
+        Self::configured("OXE_NEMO_PREFILL_IO_CPUS")
+    }
+    fn configured(key: &str) -> Result<Option<Self>> {
+        match std::env::var(key) {
+            Ok(v) => Self::parse(&v).map(Some).map_err(|e| format!("{key}: {e}")),
             Err(std::env::VarError::NotPresent) => Ok(None),
-            Err(e) => Err(format!("OXE_NEMO_IO_CPUS: {e}")),
+            Err(e) => Err(format!("{key}: {e}")),
         }
     }
     pub fn parse(s: &str) -> Result<Self> {
