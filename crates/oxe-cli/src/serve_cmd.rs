@@ -2186,7 +2186,15 @@ impl Host {
         Self::with_quantum(cfg, None)
     }
 
-    fn with_quantum(mut cfg: Config, fair_ms: Option<u64>) -> Result<Host, String> {
+    fn with_quantum(cfg: Config, fair_ms: Option<u64>) -> Result<Host, String> {
+        Self::with_child_env(cfg, fair_ms, |key| std::env::var(key).ok())
+    }
+
+    fn with_child_env(
+        mut cfg: Config,
+        fair_ms: Option<u64>,
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> Result<Host, String> {
         // Unlike mode aliases, a different context needs its own launch and lifecycle identity.
         let mut sisters = BTreeSet::new();
         let parents: Vec<_> = cfg
@@ -2294,6 +2302,9 @@ impl Host {
             "OXE_NEMO_MTP_ADAPTIVE_VOCAB",
             "OXE_NEMO_SAM_MAX_DRAFT",
             "OXE_NEMO_HMX_PREFILL",
+            "OXE_NEMO_HMX_WIDE_KBLK",
+            "OXE_NEMO_HMX_2PASS",
+            "OXE_NEMO_MIXER_TILE",
             "OXE_NEMO_HMX_EXPERTS",
             "OXE_NEMO_HMX_EXPERT_MIN_ROWS",
             "OXE_NEMO_HMX_EXPERT_FRAC",
@@ -2314,13 +2325,12 @@ impl Host {
             "OXE_NEMO_PACK_CACHE",
             "OXE_NEMO_PACK_VERIFY",
             "OXE_NEMO_ROUTE_TRACE",
-            "OXE_NEMO_PREFILL_BATCH",
             "OXE_NEMO_STATS",
             "OXE_QWEN4_NVME_KV",
             "OXE_QWEN4_NVME_KV_CACHE_MB",
             "OXE_QWEN4_KV_PAGE_DIR",
         ] {
-            if let Some(value) = std::env::var_os(key).and_then(|v| v.into_string().ok()) {
+            if let Some(value) = lookup(key) {
                 base_environment.insert(key.to_string(), value);
             }
         }
@@ -3890,6 +3900,25 @@ margin_bytes = 1
         let environment = &host.models["demo"].config.environment;
         for (key, value) in settings {
             assert_eq!(environment[std::ffi::OsStr::new(key)], value, "{key}");
+        }
+    }
+
+    #[test]
+    fn forwards_nano_hmx_switches_to_supervised_children() {
+        let ambient = std::collections::BTreeMap::from([
+            ("OXE_NEMO_HMX_WIDE_KBLK", "1"),
+            ("OXE_NEMO_HMX_2PASS", "1"),
+            ("OXE_NEMO_MIXER_TILE", "1024"),
+        ]);
+        let host = super::Host::with_child_env(long_context_config(), None, |key| {
+            ambient.get(key).map(|value| value.to_string())
+        })
+        .unwrap();
+        for id in ["demo", "demo:1m"] {
+            let env = &host.models[id].config.environment;
+            for (&key, &value) in &ambient {
+                assert_eq!(env[std::ffi::OsStr::new(key)], value);
+            }
         }
     }
 
