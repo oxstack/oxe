@@ -37,6 +37,26 @@ fn prefix() -> [u8; 128] {
 fn offset(r: usize, c: usize, k: usize) -> usize {
     r / 32 * 32 * k + c / 4 * 128 + r % 32 * 4 + c % 4
 }
+pub(super) fn scale(row: &[f32]) -> f32 {
+    // Independent lanes avoid a serial max dependency across long rows.
+    let mut lanes = [0u32; 8];
+    let (blocks, tail) = row.as_chunks::<8>();
+    for x in blocks {
+        for (m, v) in lanes.iter_mut().zip(x) {
+            *m = (*m).max(v.abs().to_bits())
+        }
+    }
+    let max = f32::from_bits(lanes.into_iter().max().unwrap());
+    let s = tail.iter().fold(max, |s, x| s.max(x.abs())) / 127.;
+    if s == 0. {
+        1.
+    } else {
+        s
+    }
+}
+pub(super) fn byte(x: f32, scale: f32) -> i8 {
+    (x / scale).round_ties_even().clamp(-127., 127.) as i8
+}
 impl Trainer {
     pub fn export(&self) -> Result<Vec<u8>, String> {
         let mut data = Vec::with_capacity(SIZE);
@@ -49,17 +69,13 @@ impl Trainer {
             let k = a.cols;
             data.resize(start + a.param.w.len(), 0);
             for (r, row) in a.param.w.chunks_exact(k).enumerate() {
-                let mut scale = row.iter().fold(0f32, |s, x| s.max(x.abs())) / 127.;
-                if scale == 0. {
-                    scale = 1.
-                }
+                let scale = scale(row);
                 data.extend(scale.to_le_bytes());
                 for (c, &x) in row.iter().enumerate() {
                     if !x.is_finite() {
                         return Err("nonfinite weight".into());
                     }
-                    data[start + offset(r, c, k)] =
-                        ((x / scale).round_ties_even().clamp(-127., 127.) as i32 + 128) as u8;
+                    data[start + offset(r, c, k)] = (byte(x, scale) as u8).wrapping_add(128);
                 }
             }
         }

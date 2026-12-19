@@ -1,6 +1,6 @@
 //! In-process native Nano teacher and VTCM student. See docs/nemo-distill.md.
 use half::f16;
-use nemoexp::vdraft_train::{Edge, Trainer, H, K, V};
+use nemoexp::vdraft_train::{Edge, Trainer, WarmKv, H, K, V};
 use nemoexp::NemoSession;
 use std::time::{Duration, Instant};
 use std::{
@@ -25,11 +25,50 @@ fn best(logits: &[f32], scratch: &mut Vec<(u32, f32)>) -> Result<u32> {
     Ok(scratch[0].0)
 }
 
+const BUILTIN: &str = "--builtin-corpus";
+const TRAIN: &[&str] = &[
+    "[INST]Describe a winter ferry crossing in the first person. Include three sounds.[/INST]",
+    "[INST]Implement a Rust iterator over nonempty CSV fields with lifetimes and a test.[/INST]",
+    "[INST]Write Python to group timestamped log entries by hour without pandas.[/INST]",
+    "[INST]Implement a bounded circular queue in C with push and pop.[/INST]",
+    "[INST]Return a JSON array of five books with title, year and a list of themes.[/INST]",
+    "[AVAILABLE_TOOLS][{\"name\":\"weather\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}}}}][/AVAILABLE_TOOLS][INST]Check the weather in Bergen.[/INST][TOOL_CALLS]",
+    "[INST]How many ways can four people sit around a round table? Explain.[/INST][THINK]",
+    "[INST]Summarize the water cycle for a primary school class.[/INST]",
+    "[INST]Write a Rust function that merges sorted slices into a Vec.[/INST]",
+    "[INST]Show Python tests for a function that finds duplicate filenames.[/INST]",
+    "[INST]Write a C function to calculate the median of three integers.[/INST]",
+    "[INST]Generate a JSON object describing three trains with stops and times.[/INST]",
+    "[INST]Call search_books with query and limit to find two astronomy books.[/INST][TOOL_CALLS]",
+    "[INST]A tank fills in six hours and drains in nine. Find the net filling time.[/INST][THINK]",
+];
+const HELD: &[&str] = &[
+    "[INST]Write a letter from a lighthouse keeper to a retiring teacher.[/INST]",
+    "[INST]Parse a hex color string into Result<[u8; 3], String> in Rust.[/INST]",
+    "[INST]Write a Python generator for overlapping windows of a sequence.[/INST]",
+    "[INST]Show a C function to reverse a singly linked list.[/INST]",
+    "[INST]Return only JSON for an invoice with three line items, currency and total.[/INST]",
+    "[INST]Call route with origin and destination to plan travel from Oslo to Lund.[/INST][TOOL_CALLS]",
+    "[INST]Count the positive divisors of 360 and justify your answer.[/INST][THINK]",
+];
 fn corpus(
     tok: &Tokenizer,
     path: &str,
+    held: bool,
     mut visit: impl FnMut(u32, &[u32]) -> Result<bool>,
 ) -> Result<()> {
+    if path == BUILTIN {
+        for (i, text) in (if held { HELD } else { TRAIN }).iter().enumerate() {
+            let mut ids = tok.encode(text, false, true);
+            if let Some(bos) = tok.bos {
+                ids.insert(0, bos)
+            }
+            if visit(i as u32, &ids)? {
+                break;
+            }
+        }
+        return Ok(());
+    }
     let mut input = BufReader::new(File::open(path)?);
     let mut line = String::new();
     for seq in 0..u32::MAX {
@@ -83,19 +122,22 @@ fn shortlist(counts: &[u64], special: impl Fn(u32) -> bool) -> Result<Vec<u32>> 
     Ok(ids)
 }
 
-fn build(tok: &Tokenizer, path: &str, dest: &str) -> Result<()> {
+fn ranked_ids(tok: &Tokenizer, path: &str) -> Result<Vec<u32>> {
     let mut counts = vec![0; tok.n_vocab()];
-    corpus(tok, path, |_, ids| {
+    corpus(tok, path, false, |_, ids| {
         for &id in ids {
             counts[id as usize] += 1
         }
         Ok(false)
     })?;
-    let ids = shortlist(&counts, |id| {
+    shortlist(&counts, |id| {
         tok.token_attr(id) & (attr::CONTROL | attr::USER_DEFINED | attr::UNKNOWN) != 0
             || tok.bos == Some(id)
             || tok.is_eog(id)
-    })?;
+    })
+}
+fn build(tok: &Tokenizer, path: &str, dest: &str) -> Result<()> {
+    let ids = ranked_ids(tok, path)?;
     let mut file = BufWriter::new(File::create(dest)?);
     if dest.ends_with(".json") {
         serde_json::to_writer(&mut file, &ids)?
@@ -109,9 +151,9 @@ fn build(tok: &Tokenizer, path: &str, dest: &str) -> Result<()> {
 }
 
 const USAGE: &str = "nemo_distill --build-shortlist tekken.json corpus map.json|map.bin
-nemo_distill --synthetic-test | --live tekken.json corpus pack available_MiB
+nemo_distill --synthetic-test | --live tekken.json corpus|--builtin-corpus pack available_MiB
   [--shortlist map] [--out draft.oxvd01 | --eval draft.oxvd01]
-  [--unroll 1..3] [--steps 30] [--lr 0.0001] [--checkpoint-every N]";
+  [--qat] [--eval-warm-kv] [--stress] [--unroll 1..3] [--steps 30] [--lr 0.0001] [--checkpoint-every N]";
 
 fn read(path: &str, limit: u64) -> Result<Vec<u8>> {
     let mut data = Vec::new();
@@ -152,6 +194,7 @@ fn save(model: &Trainer, path: &str) -> Result<Trainer> {
 
 #[derive(Default)]
 struct Stats {
+    kv: Option<WarmKv>,
     bursts: usize,
     hits: [usize; 3],
     tokens: usize,
@@ -159,13 +202,17 @@ struct Stats {
     skipped: usize,
 }
 impl Stats {
-    fn eval(&mut self, model: &mut Trainer, h: &[f32; H], edges: &[Edge]) -> Result<()> {
-        let accepted = model.accepted(h, edges)?;
+    fn eval(&mut self, model: &mut Trainer, h: &[f32; H], edges: &[Edge]) -> Result<usize> {
+        let accepted = if let Some(kv) = &mut self.kv {
+            model.accepted_warm(kv, h, edges)?
+        } else {
+            model.accepted(h, edges)?
+        };
         self.bursts += 1;
         for hit in &mut self.hits[..accepted] {
             *hit += 1
         }
-        Ok(())
+        Ok(accepted)
     }
     fn report(&self) -> Result<()> {
         if self.bursts == 0 {
@@ -173,16 +220,22 @@ impl Stats {
         }
         let [a, b, c] = self.hits.map(|v| v as f64 / self.bursts as f64);
         let mean = a + b + c;
-        println!("bursts={} top1={a:.5} prefix2={b:.5} prefix3={c:.5} E[α]={mean:.5} tokens/verify={:.5}",self.bursts,1.+mean);
+        println!("kv={} bursts={} top1={a:.5} prefix2={b:.5} prefix3={c:.5} alpha_1={a:.5} alpha_2={b:.5} alpha_3={c:.5} E[L]={mean:.5} tokens/verify={:.5}",if self.kv.is_some(){"warm"}else{"cold"},self.bursts,1.+mean);
         Ok(())
     }
 }
 
-// Two disjoint three-edge sequences. Each step changes token. The evaluation
+// Two disjoint three-edge sequences (eight under stress). Each step changes token. The evaluation
 // split uses different hidden perturbations and the same transition rule.
-fn synthetic(i: usize, h: &mut [f32; H], edges: &mut [Edge]) {
-    let base = (i % 2) as u32 * 4;
+fn synthetic(i: usize, stress: bool, h: &mut [f32; H], edges: &mut [Edge]) {
+    let base = (i % if stress { 8 } else { 2 }) as u32 * 4;
+    let mut state = i as u64 + 1;
     for (j, x) in h.iter_mut().enumerate() {
+        if stress {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            *x = f16::from_f32((state >> 32) as i32 as f32 * 1e-12).to_f32();
+            continue;
+        }
         *x = f16::from_f32(
             (if j % 2 == 0 { 0.01 } else { -0.01 }) + ((i + j) % 127) as f32 * 0.00001,
         )
@@ -199,13 +252,35 @@ fn synthetic(i: usize, h: &mut [f32; H], edges: &mut [Edge]) {
     }
 }
 
-fn benchmark(model: &mut Trainer) -> Result<()> {
-    let mut stats = Stats::default();
+fn benchmark(
+    model: &mut Trainer,
+    mut master: Option<&mut Trainer>,
+    warm: bool,
+    stress: bool,
+) -> Result<()> {
+    let mut stats = Stats {
+        kv: warm.then(WarmKv::default),
+        ..Stats::default()
+    };
+    let (mut fp, mut packed) = (0., 0.);
     let mut h = [0.; H];
     let mut edges = [Edge::default(), Edge::default(), Edge::default()];
-    for i in 100..108 {
-        synthetic(i, &mut h, &mut edges);
+    for i in 10000..10000 + if stress { 64 } else { 8 } {
+        synthetic(i, stress, &mut h, &mut edges);
+        if let Some(m) = master.as_deref_mut() {
+            fp += m.score(&h, &edges)?;
+            packed += model.score(&h, &edges)?
+        }
         stats.eval(model, &h, &edges)?;
+    }
+    if master.is_some() {
+        let n = stats.bursts as f64;
+        println!(
+            "cold fp32_loss={:.8} packed_loss={:.8} export_delta={:.8}",
+            fp / n,
+            packed / n,
+            (packed - fp) / n
+        )
     }
     stats.report()
 }
@@ -213,7 +288,9 @@ fn benchmark(model: &mut Trainer) -> Result<()> {
 fn live(
     args: &[String],
     width: usize,
-    mut visit: impl FnMut(&[f32; H], &[Edge]) -> Result<bool>,
+    held: bool,
+    warm: bool,
+    mut visit: impl FnMut(bool, &[f32; H], &[Edge]) -> Result<Option<usize>>,
 ) -> Result<()> {
     let tok = Tokenizer::from_tekken(&args[0])?;
     if tok.n_vocab() != 262144 {
@@ -224,41 +301,57 @@ fn live(
         .checked_mul(1 << 20)
         .and_then(|v| v.checked_sub(256 << 20))
         .ok_or("insufficient memory budget")?;
+    let limit = if warm { 3072 } else { 96 };
     let mut session = NemoSession::open(Path::new(&args[2]), 4096, available)?;
     let mut top = Vec::with_capacity(262144);
-    let mut h = [0.; H];
+    let mut states = vec![[0.; H]; width];
     let mut edges = vec![Edge::default(); width];
-    corpus(&tok, &args[1], |seq, ids| {
-        if ids.is_empty() || ids.len() + 96 > session.context() {
+    corpus(&tok, &args[1], held, |seq, ids| {
+        if ids.is_empty() || ids.len() + limit > session.context() {
             return Err(format!("invalid prompt length at line {}", seq + 1).into());
         }
         session.reset();
         let logits = session.prefill(ids)?;
         let mut prev = best(&logits, &mut top)?;
         session.recycle_logits(logits);
-        for _ in 0..96 / width {
-            // Capture once, BEFORE consuming the seed, as in the DSP STEP call.
+        let mut filled = 0;
+        let mut skip = false;
+        let mut first = true;
+        for _ in 0..limit {
+            if tok.is_eog(prev) {
+                break;
+            }
             if session.last_hidden().len() != H {
                 return Err("bad hidden state".into());
             }
-            for (dst, &x) in h.iter_mut().zip(session.last_hidden()) {
+            for (dst, &x) in states[filled].iter_mut().zip(session.last_hidden()) {
                 *dst = f16::from_f32(x).to_f32();
                 if !dst.is_finite() {
                     return Err("hidden state outside fp16 range".into());
                 }
             }
-            for edge in &mut edges {
-                if tok.is_eog(prev) {
-                    return Ok(false);
-                }
-                edge.seed = prev;
-                let logits = session.decode(prev)?;
-                prev = best(&logits, &mut top)?;
-                session.recycle_logits(logits);
-                edge.top.copy_from_slice(&top);
+            edges[filled].seed = prev;
+            let logits = session.decode(prev)?;
+            prev = best(&logits, &mut top)?;
+            session.recycle_logits(logits);
+            if skip {
+                skip = false;
+                continue;
             }
-            if visit(&h, &edges)? {
-                return Ok(true);
+            edges[filled].top.copy_from_slice(&top);
+            filled += 1;
+            if filled == width {
+                let Some(advance) = visit(first, &states[0], &edges)? else {
+                    return Ok(true);
+                };
+                first = false;
+                // Reuse teacher lookahead after a miss. Full acceptance consumes
+                // one additional token (the final verified proposal).
+                skip = advance > width;
+                let used = advance.min(width);
+                states.rotate_left(used);
+                edges.rotate_left(used);
+                filled -= used;
             }
         }
         Ok(false)
@@ -285,9 +378,26 @@ fn main() -> Result<()> {
     };
     let (mut out, mut eval, mut shortlist) = ("draft.oxvd01", None, None);
     let (mut steps, mut width, mut lr, mut every) = (30usize, 3usize, 0.0001f32, 0usize);
-    for pair in flags.chunks(2) {
-        let val = pair.get(1).ok_or(USAGE)?.as_str();
-        match pair[0].as_str() {
+    let (mut qat, mut warm, mut stress) = (false, false, false);
+    let mut flags = flags.iter().map(String::as_str);
+    while let Some(flag) = flags.next() {
+        match flag {
+            "--qat" => {
+                qat = true;
+                continue;
+            }
+            "--eval-warm-kv" => {
+                warm = true;
+                continue;
+            }
+            "--stress" => {
+                stress = true;
+                continue;
+            }
+            _ => {}
+        }
+        let val = flags.next().ok_or(USAGE)?;
+        match flag {
             "--out" => out = val,
             "--eval" => eval = Some(val),
             "--shortlist" => shortlist = Some(val),
@@ -298,29 +408,51 @@ fn main() -> Result<()> {
             _ => return Err(USAGE.into()),
         }
     }
-    if steps == 0 || !(1..=3).contains(&width) {
+    let builtin = !synth && args[2] == BUILTIN;
+    if (stress && !synth)
+        || (qat && eval.is_some())
+        || (warm && !builtin && !synth && eval.is_none())
+        || steps == 0
+        || !(1..=3).contains(&width)
+    {
         return Err(USAGE.into());
     }
+    let evaluate = |model: &mut Trainer| -> Result<()> {
+        let mut stats = Stats {
+            kv: warm.then(WarmKv::default),
+            ..Stats::default()
+        };
+        live(&args[1..5], 3, true, warm, |first, h, e| {
+            if first {
+                if let Some(kv) = &mut stats.kv {
+                    kv.reset()
+                }
+            }
+            let n = stats.eval(model, h, e)?;
+            Ok(Some(if warm { 1 + n } else { 3 }))
+        })?;
+        stats.report()
+    };
     if let Some(path) = eval {
         let mut model = Trainer::load(&read(path, 6_926_464)?)?;
-        if synth {
-            return benchmark(&mut model);
-        }
-        let mut stats = Stats::default();
-        live(&args[1..5], 3, |h, e| {
-            stats.eval(&mut model, h, e)?;
-            Ok(false)
-        })?;
-        return stats.report();
+        return if synth {
+            benchmark(&mut model, None, warm, stress)
+        } else {
+            evaluate(&mut model)
+        };
     }
     let ids = match shortlist {
         Some(path) => map(path)?,
+        None if builtin => ranked_ids(&Tokenizer::from_tekken(&args[1])?, BUILTIN)?,
         None if synth => (0..V as u32).collect(),
         None => return Err("provide --shortlist".into()),
     };
     let mut model = Trainer::new(ids)?;
     if synth {
-        benchmark(&mut Trainer::load(&model.export()?)?)?
+        benchmark(&mut Trainer::load(&model.export()?)?, None, warm, stress)?
+    }
+    if qat {
+        model.enable_qat()?
     }
     let mut stats = Stats::default();
     let mut train = |h: &[f32; H], edges: &[Edge]| -> Result<bool> {
@@ -342,11 +474,13 @@ fn main() -> Result<()> {
         let mut h = [0.; H];
         let mut edges = vec![Edge::default(); width];
         for i in 0..steps {
-            synthetic(i, &mut h, &mut edges);
+            synthetic(i, stress, &mut h, &mut edges);
             train(&h, &edges)?;
         }
     } else {
-        live(&args[1..5], width, train)?
+        live(&args[1..5], width, false, false, |_, h, e| {
+            Ok((!train(h, e)?).then_some(width))
+        })?
     }
     if stats.tokens == 0 {
         return Err("no trainable bursts".into());
@@ -359,15 +493,28 @@ fn main() -> Result<()> {
         speed,
         speed * 6. * 6832128. / 1e9
     );
+    model.disable_qat();
     let mut restored = save(&model, out)?;
     if synth {
-        benchmark(&mut restored)?
+        benchmark(&mut restored, Some(&mut model), warm, stress)?
+    } else if builtin {
+        drop(model);
+        evaluate(&mut restored)?
     }
     Ok(())
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn split_is_disjoint() {
+        assert!(HELD.iter().all(|prompt| !TRAIN.contains(prompt)));
+        for split in [TRAIN, HELD] {
+            for tag in ["Rust", "Python", " C ", "JSON", "[TOOL_CALLS]", "[THINK]"] {
+                assert!(split.iter().any(|text| text.contains(tag)), "{tag}");
+            }
+        }
+    }
     #[test]
     fn ranked() {
         let mut counts = vec![0; V + 4];
