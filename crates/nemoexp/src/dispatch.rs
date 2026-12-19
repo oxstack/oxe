@@ -76,20 +76,19 @@ pub fn chunks<T: Send>(
     })
 }
 
-pub fn heads(
-    a: &mut [f32],
-    wa: usize,
-    b: &mut [f32],
-    wb: usize,
-    f: impl Fn(usize, &mut [f32], &mut [f32]) + Send + Sync,
-) {
+pub fn workers() -> usize {
+    TEAM.with(|slot| {
+        slot.get()
+            .map_or_else(rayon::current_num_threads, sched::Pool::nthreads)
+    })
+}
+
+pub fn broadcast(f: impl Fn(usize) + Sync) {
     TEAM.with(|slot| match slot.get() {
-        Some(pool) => split(pool, a, b, (wa, wb), f),
-        None => a
-            .par_chunks_mut(wa)
-            .zip(b.par_chunks_mut(wb))
-            .enumerate()
-            .for_each(|(i, (x, y))| f(i, x, y)),
+        Some(pool) => pool.run(|ctx| f(ctx.tid)),
+        None => {
+            rayon::broadcast(|ctx| f(ctx.index()));
+        }
     })
 }
 

@@ -234,7 +234,7 @@ fn density() {
 #[test]
 fn gdp_bits() {
     let s = crate::NANO;
-    for rows in [1, 7, 64, 512, 1024] {
+    for rows in (1..=8).chain([64, 512, 1024]) {
         let (mixed, a, b) = gdp_inputs(rows, s);
         let mut state = data(s.heads * 8192, 313);
         let mut expected = state.clone();

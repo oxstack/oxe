@@ -300,6 +300,7 @@ pub struct NemoSession {
     window: Option<Window>,
     draft_vocab: usize,
     adaptive: Option<AdaptiveDraftShortlist>,
+    early_drop: bool,
     draft_conf: Option<f32>,
     logits: weights::Buffers,
     draft_logits: weights::Buffers,
@@ -483,6 +484,7 @@ impl NemoSession {
             scratch: vec![Gdp::default(); 40],
             logits: Default::default(),
             draft_logits: Default::default(),
+            early_drop: std::env::var("OXE_NEMO_LMHEAD_EARLY_DROP").as_deref() == Ok("1"),
             draft_conf: std::env::var_os("OXE_NEMO_MTP_CONFIDENCE")
                 .or_else(|| std::env::var_os("OXE_NEMO_DRAFT_CONF"))
                 .map(|v| {
@@ -777,17 +779,22 @@ impl NemoSession {
         }
     }
     fn head(&mut self, h: &[Row], draft: bool) -> Result<Batch> {
+        self.project_head(h, draft, &[])
+    }
+    fn project_head(&mut self, h: &[Row], draft: bool, proposals: &[u32]) -> Result<Batch> {
         let start = std::time::Instant::now();
         let (rows, buffers) = if draft {
             (self.draft_vocab, &mut self.draft_logits)
         } else {
             (self.graph.s.vocab, &mut self.logits)
         };
-        let y = self.graph.shared.plan.root.m["output"].project(
-            &crate::q8::Shared::new(h),
-            rows,
-            buffers,
-        );
+        let head = &self.graph.shared.plan.root.m["output"];
+        let input = crate::q8::Shared::new(h);
+        let y = if proposals.is_empty() || draft {
+            head.project(&input, rows, buffers)
+        } else {
+            head.verify(&input, proposals, buffers)
+        };
         self.graph.stats.head += start.elapsed();
         if y.iter().flatten().any(|v| !v.is_finite()) {
             return Err("nonfinite Nano logits".into());
@@ -1408,7 +1415,12 @@ impl NemoSession {
                 Some(&self.bank),
                 false,
             )
-            .and_then(|h| Ok((self.head(&h, false)?, h)));
+            .and_then(|h| {
+                Ok((
+                    self.project_head(&h, false, if self.early_drop { &t[1..] } else { &[] })?,
+                    h,
+                ))
+            });
         let union = self.graph.stats.verify_union.take().unwrap();
         let (mut rows, h) = match verified {
             Ok(v) => v,

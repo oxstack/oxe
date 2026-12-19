@@ -182,7 +182,7 @@ fn decode_and_replay_bits() {
     let mut scratch = Gdp::default();
     let mut heads = Row::new();
     let mut stats = Stats::default();
-    for b in [8, 1, 6, 2, 4, 3] {
+    for b in [8, 1, 6, 2, 4, 3, 5, 7] {
         let d = &deltas[..b];
         let mut reference = base.clone();
         let mut expected = reference.unfused(&w, s, d, None, &mut stats);
@@ -307,5 +307,29 @@ fn recycled_journal_bits() {
             }
             qb.recycle(entry.raw);
         }
+    }
+}
+
+#[test]
+fn contiguous_worker_ownership() {
+    for workers in [3, 5, 12] {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(workers)
+            .build()
+            .unwrap()
+            .install(|| {
+                let mut state = [0.; 24];
+                let mut output = [0.; 24];
+                for _ in 0..32 {
+                    static_heads(&mut state, &mut output, 24, [], |h, state, output, _| {
+                        let worker = rayon::current_thread_index().unwrap();
+                        assert!((worker * 24 / workers..(worker + 1) * 24 / workers).contains(&h));
+                        state[0] += 1.;
+                        output[0] = h as f32;
+                    });
+                }
+                assert_eq!(state, [32.; 24]);
+                assert_eq!(output, std::array::from_fn(|i| i as f32));
+            });
     }
 }
