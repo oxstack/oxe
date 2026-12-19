@@ -1546,6 +1546,9 @@ impl NemoSession {
             room
         };
         let cache = &mut arena.cache;
+        // The first MTP proposal precedes the decode trunk, so the previous
+        // forward may still have left the prefill flag set.
+        self.graph.stats.prefilling = false;
         // MTP drafts one row at a time. Confidence gates and fused tails
         // can change the actual verify width in either direction.
         let propose =
@@ -1789,9 +1792,6 @@ impl NemoSession {
         copy: &[u32],
         proposed: DraftProposal,
     ) -> Result<(Vec<u32>, Batch)> {
-        // The first MTP proposal precedes the decode trunk, so the previous
-        // forward may still have left the prefill flag set.
-        self.graph.stats.prefilling = false;
         let base = self.tokens.len();
         let DraftProposal {
             tokens: mut t,
