@@ -1,5 +1,10 @@
 fn main() {
     use std::env::var;
+    println!("cargo:rustc-check-cfg=cfg(nemo_block_asm)");
+    println!("cargo:rerun-if-changed=src/e4m3.S");
+    println!("cargo:rerun-if-changed=src/quant32.S");
+    println!("cargo:rerun-if-changed=src/native16.S");
+    println!("cargo:rerun-if-changed=src/q5_batch.S");
     println!("cargo:rustc-check-cfg=cfg(nemo_asm)");
     println!("cargo:rustc-check-cfg=cfg(nemo_graph_asm)");
     println!("cargo:rerun-if-changed=src/gdp.S");
@@ -23,6 +28,15 @@ fn main() {
     {
         let os = var("CARGO_CFG_TARGET_OS").unwrap();
         if matches!(os.as_str(), "linux" | "macos") {
+            cc::Build::new()
+                .files([
+                    "src/e4m3.S",
+                    "src/quant32.S",
+                    "src/q5_batch.S",
+                    "src/native16.S",
+                ])
+                .compile("nemo_blocks");
+            println!("cargo:rustc-cfg=nemo_block_asm");
             cc::Build::new().file("src/q4.S").compile("nemo_q4");
             println!("cargo:rustc-cfg=nemo_q4_asm");
             cc::Build::new().file("src/router.S").compile("nemo_router");

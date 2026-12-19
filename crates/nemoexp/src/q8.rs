@@ -12,6 +12,24 @@ pub(crate) struct Block {
 
 impl Block {
     pub fn quant(x: &[f32; 32]) -> Self {
+        #[cfg(nemo_block_asm)]
+        {
+            unsafe extern "C" {
+                fn nemo_quant32(src: *const f32, dst: *mut Block) -> u32;
+            }
+            let mut dst = std::mem::MaybeUninit::uninit();
+            // SAFETY: x contains 32 floats. Success initializes all 32
+            // values and the trailing scale in the repr(C) block.
+            unsafe {
+                if nemo_quant32(x.as_ptr(), dst.as_mut_ptr()) != 0 {
+                    return dst.assume_init();
+                }
+            }
+        }
+        Self::quant_ref(x)
+    }
+
+    fn quant_ref(x: &[f32; 32]) -> Self {
         let peak = x.iter().fold(0f32, |a, b| a.max(b.abs()));
         let scale = peak / 127.;
         let inv = if scale == 0. { 0. } else { scale.recip() };
@@ -608,7 +626,7 @@ fn exact_asm_tiles() {
             a.map(|r| r.map(f32::to_bits)),
             b.map(|r| r.map(f32::to_bits))
         );
-        if B == 1 {
+        if matches!(B, 1 | 4 | 8) {
             let mut data = vec![0; 88 * k];
             for (i, tile) in data.as_chunks_mut::<88>().0.iter_mut().enumerate() {
                 tile[..8].copy_from_slice(&[0, 0, 1, 0, 0, 128, 42, 57]);
@@ -633,5 +651,31 @@ fn exact_asm_tiles() {
         check::<2>(k);
         check::<4>(k);
         check::<8>(k);
+    }
+}
+
+#[test]
+fn quant32_bits() {
+    let mut seed = 937u32;
+    for i in 0..4096 {
+        let mut x = std::array::from_fn(|_| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            if i % 2 == 0 {
+                f32::from_bits(seed)
+            } else {
+                (seed as i32 as f32) * 1e-7
+            }
+        });
+        match i {
+            0..=255 => x.fill(f32::from_bits(i << 23)),
+            256 => x = std::array::from_fn(|j| if j == 31 { 127. } else { j as f32 - 15.5 }),
+            257 => x.fill(-0.),
+            258 => x.fill(f32::from_bits(1)),
+            _ => {}
+        }
+        let want = Block::quant_ref(&x);
+        let got = Block::quant(&x);
+        assert_eq!(got.values, want.values);
+        assert_eq!(got.scale.to_bits(), want.scale.to_bits());
     }
 }

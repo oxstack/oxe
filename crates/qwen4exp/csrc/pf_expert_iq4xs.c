@@ -106,6 +106,7 @@ void pf_expert_iq4xs_rows(int64_t ne00, const void * vx, int64_t nrows, const in
 
 #ifdef FG_WAVE4
 _Static_assert(sizeof(block_iq4_xs) == 136 && sizeof(block_q8_K) == 292, "IQ4_XS decode strides");
+extern void oxe_iq4xs_four(const block_iq4_xs *, int64_t, const void * const *, float * const *, const int8_t *, int64_t);
 extern void oxe_w4_iq4xs(const block_iq4_xs *, const block_iq4_xs *, const block_iq4_xs *,
                          const block_iq4_xs *, const block_q8_K *, int64_t, const int8_t *, float *);
 #endif
@@ -121,6 +122,13 @@ void pf_expert_iq4xs_vl(int64_t ne00, const void * vx, int64_t nrows, const void
     const int8x16_t lut = vld1q_s8(kvalues_iq4nl);
     const uint8x16_t m4 = vdupq_n_u8(0x0f);
 
+#ifdef FG_WAVE4
+    // Same dotprod requirement as the single-token decode below.
+    if (nl == 4 && nb > 0 && nrows > 0) {
+        oxe_iq4xs_four(bx, nb, vy, s, kvalues_iq4nl, nrows);
+        return;
+    }
+#endif
     if (nl == 1) {
         const block_q8_K * y0 = (const block_q8_K *) vy[0];
         float * dst = s[0];
