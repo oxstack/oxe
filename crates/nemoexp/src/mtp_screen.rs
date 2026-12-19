@@ -23,10 +23,11 @@ struct Block {
     bf16: u16,
 }
 const _: () = assert!(size_of::<Block>() == 20);
+#[repr(C)]
 struct Query {
     x: [i8; 64],
     scale: f32,
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     bias: i32,
 }
 
@@ -36,15 +37,32 @@ fn rotate(mut v: [f32; 64]) -> [f32; 64] {
             *a = -*a;
         }
     }
-    for step in [1, 2, 4, 8, 16, 32] {
-        for pair in v.chunks_exact_mut(step * 2) {
-            let (l, r) = pair.split_at_mut(step);
-            for (a, b) in l.iter_mut().zip(r) {
-                (*a, *b) = (*a + *b, *a - *b);
+    #[cfg(target_arch = "aarch64")]
+    {
+        crate::rotation::neon(&mut v);
+        v
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        // Fixed strides let LLVM vectorize the independent butterflies.
+        #[inline]
+        fn stage<const WIDTH: usize>(v: &mut [f32; 64]) {
+            let step = WIDTH / 2;
+            for pair in v.as_chunks_mut::<WIDTH>().0 {
+                let (l, r) = pair.split_at_mut(step);
+                for (a, b) in l.iter_mut().zip(r) {
+                    (*a, *b) = (*a + *b, *a - *b);
+                }
             }
         }
+        stage::<2>(&mut v);
+        stage::<4>(&mut v);
+        stage::<8>(&mut v);
+        stage::<16>(&mut v);
+        stage::<32>(&mut v);
+        stage::<64>(&mut v);
+        v.map(|a| a * 0.125)
     }
-    v.map(|a| a * 0.125)
 }
 fn code(x: f32, s: f32) -> u8 {
     if x < 0. {
@@ -98,7 +116,7 @@ fn prepare(src: &[f32; 64]) -> Query {
     Query {
         x,
         scale,
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         bias: x
             .iter()
             .enumerate()
@@ -210,6 +228,14 @@ scan!(portable, scalar,);
 scan!(avx_scan, avx, target_feature(enable = "avx2"));
 #[cfg(target_arch = "aarch64")]
 scan!(neon_scan, neon, target_feature(enable = "neon"));
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+const _: () = assert!(size_of::<Query>() == 72 && N == 48);
+
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+unsafe extern "C" {
+    fn nemo_screen4(rows: *const [Block; N], query: *const Query, scores: *mut f32);
+}
+
 fn scan(rows: &[[Block; N]], q: &[Query; N], dst: &mut [f32]) {
     // SAFETY: feature checks dominate the entire row loop.
     unsafe {
@@ -219,6 +245,16 @@ fn scan(rows: &[[Block; N]], q: &[Query; N], dst: &mut [f32]) {
         }
         #[cfg(target_arch = "aarch64")]
         if std::arch::is_aarch64_feature_detected!("neon") {
+            #[cfg(target_endian = "little")]
+            if std::arch::is_aarch64_feature_detected!("dotprod") {
+                let n = rows.len().min(dst.len()) / 4 * 4;
+                for (tile, out) in rows[..n].chunks_exact(4).zip(dst[..n].chunks_exact_mut(4)) {
+                    // SAFETY: four complete rows and outputs, N queries, disjoint
+                    // buffers. repr(C) strides checked above. No overreads.
+                    nemo_screen4(tile.as_ptr(), q.as_ptr(), out.as_mut_ptr());
+                }
+                return neon_scan(&rows[n..], q, &mut dst[n..]);
+            }
             return neon_scan(rows, q, dst);
         }
         portable(rows, q, dst)
@@ -369,10 +405,10 @@ impl Screen {
             if count == k && s <= self.scores[ids[k - 1]] {
                 continue;
             }
-            let mut j = count.min(k - 1);
-            while j > 0 && self.scores[ids[j - 1]] < s {
-                ids[j] = ids[j - 1];
-                j -= 1;
+            let end = count.min(k - 1);
+            let j = ids[..end].partition_point(|&id| self.scores[id] >= s);
+            if j < end {
+                ids.copy_within(j..end, j + 1);
             }
             ids[j] = i;
             count = (count + 1).min(k);
@@ -494,6 +530,39 @@ mod tests {
             hash ^= u64::from(out[0].to_bits());
         }
         assert_eq!(hash, 0x7b64ae634f9af677);
+    }
+
+    #[test]
+    fn four_row_parity() {
+        let mut rng = Rng(173);
+        for _ in 0..16 {
+            let rows: Vec<[Block; N]> = (0..15)
+                .map(|_| {
+                    std::array::from_fn(|_| Block {
+                        bits: std::array::from_fn(|_| rng.next() as u8),
+                        residual: rng.next() as u16,
+                        bf16: 0x3800 + (rng.next() % 2048) as u16,
+                    })
+                })
+                .collect();
+            let q = std::array::from_fn(|_| {
+                let mut x = [0.; 64];
+                rng.gaussian(&mut x);
+                prepare(&x)
+            });
+            let mut expected = [0.; 15];
+            // SAFETY: portable uses no target-specific instructions.
+            unsafe { portable(&rows, &q, &mut expected) };
+            for n in 0..=15 {
+                let mut out = [f32::NAN; 16];
+                scan(&rows, &q, &mut out[..n]);
+                assert_eq!(
+                    &out.map(f32::to_bits)[..n],
+                    &expected.map(f32::to_bits)[..n]
+                );
+                assert!(out[n].is_nan());
+            }
+        }
     }
 
     #[test]
