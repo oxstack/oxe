@@ -38,7 +38,7 @@ pub(crate) struct Packed {
 fn scale(peak: u16) -> f32 {
     f32::from_bits(u32::from(peak) << 16) / 127.
 }
-fn use_dotprod() -> bool {
+pub(crate) fn use_dotprod() -> bool {
     #[cfg(target_arch = "aarch64")]
     {
         std::arch::is_aarch64_feature_detected!("dotprod")
@@ -132,14 +132,28 @@ pub fn pack(bytes: &[u8], cols: usize) -> Result<Packed> {
 // Lazy so mixed BF16/Q8 groups never quantize the reference-only path.
 pub(crate) struct Shared<'a> {
     pub rows: &'a Batch,
+    rotated: std::sync::OnceLock<Vec<Block>>,
     blocks: std::sync::OnceLock<Vec<Block>>,
 }
 impl<'a> Shared<'a> {
     pub fn new(rows: &'a Batch) -> Self {
         Self {
             rows,
+            rotated: Default::default(),
             blocks: Default::default(),
         }
+    }
+    pub fn rotated(&self) -> &[Block] {
+        self.rotated.get_or_init(|| {
+            let mut tmp = Vec::new();
+            let mut result = Vec::new();
+            for row in self.rows {
+                tmp.clone_from(row);
+                crate::rotation::rotate(&mut tmp);
+                result.extend(tmp.as_chunks::<32>().0.iter().map(Block::quant));
+            }
+            result
+        })
     }
     #[cfg(test)]
     pub fn apply(&self, w: &Packed, rows: usize) -> Batch {

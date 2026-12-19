@@ -319,6 +319,10 @@ impl Cache {
             .thread_name(|i| format!("nano-read-{i}"))
             .build()
             .map_err(|e| e.to_string())?;
+        #[cfg(target_os = "linux")]
+        if let Some(mask) = crate::affinity::Mask::io()? {
+            mask.bind(&readers)?;
+        }
         let sidecar = match plan {
             Some(plan) => PackCache::configured(plan, s, &readers)?,
             None => None,

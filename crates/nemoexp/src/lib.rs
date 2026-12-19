@@ -1,3 +1,5 @@
+#[cfg(target_os = "linux")]
+mod affinity;
 mod cache;
 pub mod descriptor;
 mod engine;
@@ -6,13 +8,15 @@ pub mod gdp_ref;
 mod graph;
 pub mod mxfp4;
 mod pack_cache;
+mod q4;
 mod q8;
+mod rotation;
 mod stats;
 mod weights;
 #[cfg(feature = "testkit")]
 pub use engine::mini::mini_engine;
 pub use engine::{Engine, NemoSession, NemoShared, Snapshot};
-pub use weights::{inspect, is_directory, KV_BYTES, RESERVE};
+pub use weights::{inspect, inspect_with_env, is_directory, KV_BYTES, RESERVE};
 
 type Result<T> = std::result::Result<T, String>;
 type Row = Vec<f32>;
