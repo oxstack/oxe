@@ -871,14 +871,21 @@ impl Matrix {
     pub(crate) fn native_row(&self, i: usize, w: &mut [f32], x: &[Row], y: &mut [f32]) {
         self.row(i, w);
         for (dst, v) in y.iter_mut().zip(x) {
-            let mut a = [0.; 8];
-            for (l, r) in w.as_chunks::<8>().0.iter().zip(v.as_chunks::<8>().0) {
-                for j in 0..8 {
-                    a[j] += l[j] * r[j]
-                }
-            }
-            *dst = a.iter().sum();
+            *dst = Self::native_dot(w, v);
         }
+    }
+    pub(crate) fn native_single(&self, i: usize, w: &mut [f32], x: &[f32]) -> f32 {
+        self.row(i, w);
+        Self::native_dot(w, x)
+    }
+    fn native_dot(w: &[f32], v: &[f32]) -> f32 {
+        let mut a = [0.; 8];
+        for (l, r) in w.as_chunks::<8>().0.iter().zip(v.as_chunks::<8>().0) {
+            for j in 0..8 {
+                a[j] += l[j] * r[j]
+            }
+        }
+        a.iter().sum()
     }
     pub fn project(&self, input: &q8::Shared<'_>, rows: usize, buffers: &mut Buffers) -> Batch {
         let x = input.rows;
@@ -985,6 +992,7 @@ fn configured_plan() -> Result<Option<HmxPlan>> {
 }
 
 pub(crate) struct Plan {
+    pub latin: Option<std::sync::Mutex<crate::vocab_mask::ActiveHead>>,
     pub accelerator: Option<Accelerator>,
     pub hmx_policy: blake3::Hash,
     pub mixer_tile: usize,
@@ -1133,6 +1141,7 @@ impl Files {
             }
         }
         let mut plan = Plan {
+            latin: None,
             hmx_policy,
             accelerator,
             mixer_tile,

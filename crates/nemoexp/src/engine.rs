@@ -2,6 +2,8 @@ mod depth;
 pub(crate) mod overlap;
 #[cfg(feature = "vdraft")]
 pub(crate) mod vtcm;
+#[path = "xray.rs"]
+pub mod xray;
 #[cfg(feature = "npu-prefill")]
 use crate::vdraft_train::{online, Edge};
 use overlap::Mode;
@@ -309,6 +311,13 @@ fn winner(row: &[f32]) -> u32 {
     }
     best as u32
 }
+fn draft_winner(row: &[f32]) -> (u32, f32) {
+    let best = winner(row);
+    (
+        best,
+        row.iter().map(|x| (*x - row[best as usize]).exp()).sum(),
+    )
+}
 struct DraftProposal {
     tokens: Vec<u32>,
     mtp: usize,
@@ -316,6 +325,20 @@ struct DraftProposal {
     episodic: bool,
     confidence: [f64; 7],
     verify_start: std::time::Instant,
+}
+
+fn draft_vocab(s: Shape) -> Result<usize> {
+    Ok(match std::env::var("OXE_NEMO_DRAFT_VOCAB").as_deref() {
+        Ok(v) => match v
+            .parse::<usize>()
+            .map_err(|_| "invalid OXE_NEMO_DRAFT_VOCAB")?
+        {
+            0 => s.vocab,
+            n => n.min(s.vocab),
+        },
+        Err(std::env::VarError::NotPresent) => 32768.min(s.vocab),
+        Err(_) => return Err("invalid OXE_NEMO_DRAFT_VOCAB".into()),
+    })
 }
 
 impl NemoSession {
@@ -344,11 +367,33 @@ impl NemoSession {
         cpus: &[usize],
     ) -> Result<Self> {
         let pool = pool(cpus)?;
-        let loaded = pool
+        let mask =
+            if max_depth > 0 && std::env::var("OXE_NEMO_LATIN_VOCAB_ONLY").as_deref() == Ok("1") {
+                let tokenizer = tokenizer::Tokenizer::from_gguf(path).map_err(|e| e.to_string())?;
+                if tokenizer.n_vocab() != NANO.vocab {
+                    return Err("wrong Nano tokenizer size".into());
+                }
+                Some(
+                    crate::vocab_mask::classes(&tokenizer)
+                        .into_iter()
+                        .take(draft_vocab(NANO)?)
+                        .map(|c| c.skip())
+                        .collect(),
+                )
+            } else {
+                None
+            };
+        // Shared scores, tile IDs, mask, and per-worker BF16 scratch fit in 4 MiB.
+        let available = available.saturating_sub(if mask.is_some() { 4 << 20 } else { 0 });
+        let mut loaded = pool
             .prefill
             .as_ref()
             .unwrap_or(&pool.decode)
             .install(|| weights::load(path, ctx, available, grow))?;
+        if let Some(skip) = mask {
+            let head = &loaded.0.root.m["output"];
+            loaded.0.latin = Some(Mutex::new(crate::vocab_mask::ActiveHead::new(head, skip)?));
+        }
         Self::new(loaded, NANO, ctx, max_depth, pool, grow, probe)
     }
     pub(crate) fn new(
@@ -562,17 +607,7 @@ impl NemoSession {
                         .ok_or("expected MTP confidence in 0..1")
                 })
                 .transpose()?,
-            draft_vocab: match std::env::var("OXE_NEMO_DRAFT_VOCAB").as_deref() {
-                Ok(v) => match v
-                    .parse::<usize>()
-                    .map_err(|_| "invalid OXE_NEMO_DRAFT_VOCAB")?
-                {
-                    0 => s.vocab,
-                    n => n.min(s.vocab),
-                },
-                Err(std::env::VarError::NotPresent) => 32768.min(s.vocab),
-                Err(_) => return Err("invalid OXE_NEMO_DRAFT_VOCAB".into()),
-            },
+            draft_vocab: draft_vocab(s)?,
             window: None,
             depth: mtp_max,
             control: Default::default(),
@@ -1131,6 +1166,9 @@ impl NemoSession {
     }
 
     fn forward_checked(&mut self, tokens: &[u32], prefilling: bool) -> Result<Row> {
+        self.forward_projected(tokens, prefilling, true)
+    }
+    fn forward_projected(&mut self, tokens: &[u32], prefilling: bool, score: bool) -> Result<Row> {
         self.check(tokens)?;
         let shared = self.graph.shared.clone();
         #[cfg(feature = "npu-prefill")]
@@ -1169,7 +1207,7 @@ impl NemoSession {
         } else {
             shared.decode_pool(tokens.len())
         };
-        let result = pool.install(|| self.forward_inner(cache, tokens, prefilling));
+        let result = pool.install(|| self.forward_inner(cache, tokens, prefilling, score));
         if wide {
             cache.swap_readers();
             std::mem::swap(&mut self.graph.gdp_buffers, &mut arena.prefill_scratch);
@@ -1208,6 +1246,7 @@ impl NemoSession {
         cache: &mut Cache,
         tokens: &[u32],
         prefilling: bool,
+        score: bool,
     ) -> Result<Row> {
         let rollback =
             (prefilling && tokens.len() > self.graph.tile && self.graph.cancel.is_some())
@@ -1287,6 +1326,10 @@ impl NemoSession {
                     return Err(e);
                 }
             }
+        }
+        if !score {
+            // X-ray reads only router telemetry, never logits.
+            return Ok(Vec::new());
         }
         let last = std::mem::take(&mut self.last);
         let result = self.head(std::slice::from_ref(&last), false);
@@ -1568,14 +1611,21 @@ impl NemoSession {
                             );
                         (id, passed)
                     } else {
-                        let row = self.head(&h, true)?.pop().unwrap();
-                        self.graph.stats.mtp_draft_vocab_rows += row.len() as u64;
-                        let best = winner(&row);
-                        let mass = row
-                            .iter()
-                            .map(|x| (*x - row[best as usize]).exp())
-                            .sum::<f32>();
-                        self.draft_logits.recycle(row);
+                        let (best, mass) = if let Some(mask) = &self.graph.shared.plan.latin {
+                            let start = std::time::Instant::now();
+                            let mut active =
+                                mask.lock().map_err(|_| "poisoned Nano active head")?;
+                            let row =
+                                active.project(&self.graph.shared.plan.root.m["output"], &h[0])?;
+                            self.graph.stats.head += start.elapsed();
+                            draft_winner(row)
+                        } else {
+                            let row = self.head(&h, true)?.pop().unwrap();
+                            let result = draft_winner(&row);
+                            self.draft_logits.recycle(row);
+                            result
+                        };
+                        self.graph.stats.mtp_draft_vocab_rows += self.draft_vocab as u64;
                         *prob = f64::from(1. / mass);
                         survival *= self.control.calibrated(i, *prob);
                         let passed = if let Some(threshold) = self.draft_conf {

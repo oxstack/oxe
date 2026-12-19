@@ -4524,3 +4524,58 @@ fn stq_wide_charge_does_not_rebudget_the_retained_prefix() {
         (121 - retained) as u64 * SLOT
     );
 }
+
+#[test]
+fn xray_counts_every_trunk_route_including_short_tails() {
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    let mut engine = model_with_depth(dir.path(), 256, Bf16, 0);
+    let probes = [(0, vec![1, 2, 3]), (5, vec![4; 12])];
+    for _ in 0..2 {
+        let layers = xray::survey(&mut engine, &probes).unwrap();
+        assert_eq!(layers.len(), 29);
+        for (layer, experts) in layers {
+            assert_eq!(experts.len(), S.experts);
+            assert_eq!(
+                experts.iter().map(|s| s.hits).sum::<u64>(),
+                if layer == 40 { 0 } else { 150 },
+                "layer {layer}"
+            );
+        }
+    }
+}
+
+#[test]
+fn masked_draft_cannot_suppress_target_winner() {
+    let dir = tempfile::tempdir().unwrap();
+    let gg = dir.path().join("latin.gguf");
+    let (_, mut b) = fixtures();
+    let mut head = vec![0.; S.vocab * S.d];
+    head[(S.vocab - 1) * S.d..].fill(1.);
+    b.get_mut("output.weight").unwrap().2 = floats(&head);
+    write_gg(&gg, b);
+    let mut spec = model(&gg, 80, Bf16);
+    let mut plain = model(&gg, 80, Bf16);
+    let plan = &mut Arc::get_mut(&mut spec.graph.shared).unwrap().plan;
+    // Leave one confident proposal so the target must actively reject it.
+    let mut skip = vec![true; S.vocab];
+    skip[0] = false;
+    plan.latin = Some(Mutex::new(
+        crate::vocab_mask::ActiveHead::new(&plan.root.m["output"], skip).unwrap(),
+    ));
+    for _ in 0..2 {
+        spec.reset();
+        plain.reset();
+        let prompt = &[3, 4, 5];
+        assert_eq!(
+            bits(&spec.prefill(prompt).unwrap()),
+            bits(&plain.prefill(prompt).unwrap())
+        );
+        let (extra, rows) = spec.burst(0, &[], 3).unwrap();
+        assert!(extra.is_empty());
+        assert!(spec.counters().0 > 0);
+        assert_eq!(winner(&rows[0]), 15);
+        assert_eq!(bits(&rows[0]), bits(&plain.decode(0).unwrap()));
+        assert!(spec.bank == plain.bank);
+    }
+}

@@ -2061,6 +2061,14 @@ fn moe(
                 None,
             )?
         } else {
+            // Short prefill tails bypass stream_outputs and its grouped trace.
+            if stats.prefilling {
+                if let Some(trace) = &mut stats.trace {
+                    for (&id, &weight) in ids.iter().zip(&weights) {
+                        trace.push((b as u8, id as u16, 1, weight, cache.resident(b, id)));
+                    }
+                }
+            }
             cache.decode.reset_sum(r.len());
             let mut pending = pending;
             for (index, group) in ids.chunks(chunk).enumerate() {
