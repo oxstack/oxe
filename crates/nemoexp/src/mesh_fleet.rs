@@ -1047,7 +1047,7 @@ fn prefill_layers(
                 .zip(h.chunks(tile))
                 .zip(inputs.chunks(tile * e.graph.s.d))
             {
-                e.catch_up_with_inputs(cache, t, hidden, Some(rows))?;
+                e.commit_rows(cache, t, hidden, false, Some(rows))?;
             }
         } else {
             e.tokens.extend_from_slice(tokens);
@@ -1081,7 +1081,7 @@ fn stage_draft(
             cache,
             seed,
             (&[], false),
-            room,
+            (room, e.depth.min(e.graph.shared.max_depth)),
             |graph, id| {
                 if graph.embeddings.iter().any(|(t, _)| *t == id) {
                     return Ok(true);
@@ -1101,6 +1101,7 @@ fn stage_draft(
             },
             |_, _| (vec![], false),
         )?;
+        e.truncate(e.tokens.len());
         Ok(draft.tokens)
     })
 }
