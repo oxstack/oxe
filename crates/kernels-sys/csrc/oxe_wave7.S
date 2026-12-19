@@ -556,14 +556,14 @@ w7_kernel oxe_w7_single,6,1,0
 .p2align 4
 .Lw7_transpose:
     .byte 0,4,8,12,16,20,24,28,1,5,9,13,17,21,25,29
-.macro wide16 name,q,m,reg=0
+.macro wide16 name,q,m,reg=0,mixed=0
 .set W7REG,\reg
 .set W7M,\m
 .set W7Q,\q
 entry \name
 .if W7REG
     stp x27,x28,[sp,#-128]!
-.if \m == 8
+.if \m == 8 && !\mixed
     mov x28,#0
 .else
     mov x28,x5
@@ -692,7 +692,7 @@ entry \name
     b.ne 3b
     ldr d27,[x17,#40]
     fcvtl v27.4s,v27.4h
-.if !W7REG || \m == 6
+.if !W7REG || \m == 6 || \mixed
     cbz x27,4f
     ldp q0,q1,[x17]
     adr x6,.Lw7_transpose
@@ -757,5 +757,7 @@ wide16 oxe_w7_q6_m10_dot,6,10
 wide16 oxe_w7_q6_m12_dot,6,12
 wide16 oxe_w7_q6_m14_dot,6,14
 wide16 oxe_w7_q6_m16_dot,6,16
-wide16 oxe_w7_q4_m8_mix,4,8
+// Mixed M8 receives packed minima in x5. wide_min uses v0..6 after
+// the last SDOT, leaving all eight ordered sums live in v16..23.
+wide16 oxe_w7_q4_m8_mix,4,8,1,1
 wide16 oxe_w7_q4_m8_dot,4,8,1
