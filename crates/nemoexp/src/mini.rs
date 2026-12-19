@@ -1637,6 +1637,37 @@ fn dense_plan_bytes_and_fingerprints() {
 }
 
 #[test]
+fn last_layer_tail_continuation() {
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    let prompt: Vec<_> = (0..19).map(|i| (7 * i + 3) % 16).collect();
+    for mode in [Bf16, Q8, Q4Had, Q45Had, Q45HadV] {
+        for depth in [0, INITIAL_DEPTH] {
+            let run = |tail| {
+                let mut e = model_with_depth(dir.path(), 464, mode, depth);
+                Arc::get_mut(&mut e.graph.shared).unwrap().batch = 16;
+                e.graph.tile = 8;
+                e.last_layer_tail = tail;
+                let mut rows = vec![bits(&e.prefill(&prompt).unwrap())];
+                for token in [2, 7, 11, 5] {
+                    rows.push(bits(&e.decode(token).unwrap()));
+                }
+                let (ids, logits) = e.burst(3, &[], 3).unwrap();
+                rows.extend(logits.iter().map(bits));
+                (e, rows, ids)
+            };
+            let (a, reference, expected) = run(false);
+            let (b, actual, proposed) = run(true);
+            assert_eq!(reference, actual, "{mode:?} depth={depth}");
+            assert_eq!(expected, proposed);
+            assert_eq!(a.tokens, b.tokens);
+            assert!(a.bank == b.bank);
+            assert!(a.graph.kv == b.graph.kv);
+        }
+    }
+}
+
+#[test]
 fn wide_prefill_bits_and_hotset() {
     compare_prefill(
         256,

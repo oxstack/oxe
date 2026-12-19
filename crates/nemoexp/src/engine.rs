@@ -10,7 +10,7 @@ use shortlist::AdaptiveDraftShortlist;
 mod state;
 use super::{
     cache::Cache,
-    graph::{replay, Gdp, Graph, Journal},
+    graph::{replay, Gdp, Graph, Journal, TrunkMode},
     weights::{self, Plan},
     Batch, Result, Row, Shape, NANO,
 };
@@ -264,6 +264,7 @@ pub struct NemoSession {
     reserved: usize,
     wide_charge: u64,
     graph: Graph,
+    last_layer_tail: bool,
     ctx: usize,
     tokens: Vec<u32>,
     last: Row,
@@ -471,6 +472,7 @@ impl NemoSession {
             #[cfg(test)]
             trace: None,
             warm_worker: None,
+            last_layer_tail: std::env::var("OXE_NEMO_LAST_LAYER_TAIL").as_deref() == Ok("1"),
             graph: Graph {
                 prefix1: None,
                 overlap: Default::default(),
@@ -1148,9 +1150,27 @@ impl NemoSession {
             if let Some(rows) = &mut self.graph.stats.trace {
                 rows.clear();
             }
+            // Block 40 teacher forcing consumes h[..T-1], including across
+            // tiles. Only the CPU trunk without a teacher can discard them.
+            let tail = prefilling
+                && self.last_layer_tail
+                && t.len() > 1
+                && !self.graph.shared.mtp_enabled
+                && self.graph.remote.is_none();
+            #[cfg(feature = "npu-prefill")]
+            let tail = tail && self.graph.shared.hmx.is_none();
+            #[cfg(test)]
+            let tail = tail && self.trace.is_none();
+            let mode = if tail {
+                TrunkMode::PrefillLast
+            } else if prefilling {
+                TrunkMode::Prefill
+            } else {
+                TrunkMode::Decode
+            };
             let h = match self
                 .graph
-                .trunk(cache, t, &mut self.bank, &mut journal, None, prefilling)
+                .trunk(cache, t, &mut self.bank, &mut journal, None, mode)
             {
                 Ok(h) => h,
                 Err(e) => {
@@ -1174,6 +1194,11 @@ impl NemoSession {
                     self.route_path = None;
                     self.graph.stats.trace = None;
                 }
+            }
+            if tail {
+                self.last.clone_from(&h[0]);
+                self.tokens.extend_from_slice(t);
+                continue;
             }
             for (chunk, hidden) in t.chunks(self.graph.tile).zip(h.chunks(self.graph.tile)) {
                 if let Err(e) = self.catch_up(cache, chunk, hidden) {
@@ -1567,7 +1592,7 @@ impl NemoSession {
                 &mut self.scratch,
                 &mut journal,
                 Some(&self.bank),
-                false,
+                TrunkMode::Decode,
             )
             .and_then(|h| {
                 let rows =

@@ -2340,6 +2340,12 @@ fn embedding(recent: &mut Vec<(u32, Row)>, root: &Weights, id: u32) -> Result<Ro
     recent.push((id, row.clone()));
     Ok(row)
 }
+pub(crate) enum TrunkMode {
+    Decode,
+    Prefill,
+    PrefillLast,
+}
+
 impl Graph {
     pub fn trunk(
         &mut self,
@@ -2348,8 +2354,9 @@ impl Graph {
         gdp: &mut [Gdp],
         journal: &mut Journal,
         base: Option<&[Gdp]>,
-        prefilling: bool,
+        mode: TrunkMode,
     ) -> Result<Batch> {
+        let prefilling = !matches!(mode, TrunkMode::Decode);
         self.stats.prefilling = prefilling;
         if !prefilling {
             self.stats.decode_tokens += tokens.len() as u64;
@@ -2357,7 +2364,8 @@ impl Graph {
         let start = Instant::now();
         let mut streams = self.embed(tokens)?;
         self.stats.backbone += start.elapsed();
-        self.layers(cache, 0..40, &mut streams, gdp, journal, base)?;
+        let tail = matches!(mode, TrunkMode::PrefillLast);
+        self.layers_inner(cache, 0..40, &mut streams, gdp, journal, base, None, tail)?;
         Ok(self.readout(&streams))
     }
     pub fn embed(&mut self, tokens: &[u32]) -> Result<Streams> {
@@ -2379,7 +2387,7 @@ impl Graph {
         journal: &mut Journal,
         base: Option<&[Gdp]>,
     ) -> Result<()> {
-        self.layers_inner(cache, range, streams, gdp, journal, base, None)
+        self.layers_inner(cache, range, streams, gdp, journal, base, None, false)
     }
 
     pub fn sessions(
@@ -2400,6 +2408,7 @@ impl Graph {
             &mut vec![],
             Some(bank),
             Some(peers),
+            false,
         )?;
         Ok(self.readout(&streams))
     }
@@ -2414,6 +2423,7 @@ impl Graph {
         journal: &mut Journal,
         base: Option<&[Gdp]>,
         mut peers: Option<&mut [Peer<'_>]>,
+        tail: bool,
     ) -> Result<()> {
         let s = self.s;
         let start = Instant::now();
@@ -2480,8 +2490,9 @@ impl Graph {
                     }
                     Ok(w.m[name].shared(input))
                 };
+            let trim = tail && b == 39 && block.ffn == Ffn::Dense;
             let ffn_input = |streams: &[[Row; 3]]| {
-                if block.ffn == Ffn::None {
+                if trim || block.ffn == Ffn::None {
                     return vec![];
                 }
                 normalized(read(streams, &v["hc_ffn_read"], None).0, &v["ffn_norm"])
@@ -2569,6 +2580,22 @@ impl Graph {
                     write(streams, y, &v["hc_attn_mix"], &v["hc_attn_write"]);
                     Ok(ffn_input(streams))
                 };
+            if trim {
+                // GDP is recurrent. Preserve the original mixer tile schedule
+                // before dropping any rows. Dense FFN and readout are row-local.
+                for chunk in streams.chunks_mut(self.tile) {
+                    check_cancel(self.cancel.as_deref())?;
+                    let x = read(chunk, &v["hc_attn_read"], None).0;
+                    mix(chunk, x, &mut self.stats)?;
+                }
+                streams.drain(..streams.len() - 1);
+                let h = normalized(read(streams, &v["hc_ffn_read"], None).0, &v["ffn_norm"]);
+                let start = Instant::now();
+                let y = tile_ffn(&h, false, &mut self.stats)?;
+                self.stats.dense_ffn_ns += start.elapsed().as_nanos();
+                write(streams, y, &v["hc_ffn_mix"], &v["hc_ffn_write"]);
+                continue;
+            }
             if tiled {
                 let cancel = self.cancel.as_deref();
                 let tile = self.tile;
