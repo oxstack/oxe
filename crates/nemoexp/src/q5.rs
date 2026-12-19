@@ -105,6 +105,37 @@ pub(crate) unsafe fn sdot<const B: usize, const ASM: bool>(
     let tiles = w[row * k * BYTES..][..4 * k * BYTES].as_chunks::<88>().0;
     // Check all activation lengths once, outside the K loop.
     let inputs = input.0.map(|x| &x[..tiles.len()]);
+    #[cfg(nemo_block_asm)]
+    if ASM && matches!(B, 4 | 8) && k > 0 {
+        unsafe extern "C" {
+            fn nemo_q5_4(
+                w: *const u8,
+                unused: *const u16,
+                x: *const *const crate::q8::Block,
+                k: usize,
+                dst: *mut f32,
+            );
+            fn nemo_q5_8(
+                w: *const u8,
+                unused: *const u16,
+                x: *const *const crate::q8::Block,
+                k: usize,
+                dst: *mut f32,
+            );
+        }
+        let kernel = if B == 4 { nemo_q5_4 } else { nemo_q5_8 };
+        let ptrs = inputs.map(|x| x.as_ptr());
+        // SAFETY: caller checked dotprod. Each of B inputs contains k
+        // blocks, the weights span k complete tiles, and dst has 4*B floats.
+        kernel(
+            tiles.as_ptr().cast(),
+            std::ptr::null(),
+            ptrs.as_ptr(),
+            k,
+            dst[..4].as_mut_ptr().cast(),
+        );
+        return;
+    }
     #[cfg(nemo_asm)]
     if ASM && B == 1 && k > 0 {
         unsafe extern "C" {

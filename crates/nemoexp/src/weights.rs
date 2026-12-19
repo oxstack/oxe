@@ -678,6 +678,15 @@ impl Matrix {
         let start = i * self.cols;
         match self.kind {
             Kind::Fp8 => {
+                if start.is_multiple_of(32) && !out.is_empty() && out.len().is_multiple_of(32) {
+                    let n = out.len();
+                    crate::fp8_e4m3::expand(
+                        &self.data[start..][..n],
+                        &self.scales[start / 32..][..n / 32],
+                        out,
+                    );
+                    return;
+                }
                 for (j, x) in out.iter_mut().enumerate() {
                     *x = crate::fp8_e4m3::dequant(
                         self.data[start + j],
@@ -868,7 +877,80 @@ impl Matrix {
         buffers.finish_prefix(flat, width, live.into_inner())
     }
 
+    #[cfg(nemo_block_asm)]
+    fn native_projection(&self, i: usize, x: &[Row], y: &mut [f32]) -> bool {
+        unsafe extern "C" {
+            fn nemo_native_bf16(w: *const u8, x: *const f32, groups: usize) -> f32;
+            fn nemo_native_f16(w: *const u8, x: *const f32, groups: usize) -> f32;
+            fn nemo_native_bf16_four(
+                w: *const u8,
+                x: *const *const f32,
+                groups: usize,
+                y: *mut f32,
+            );
+            fn nemo_native_f16_four(w: *const u8, x: *const *const f32, groups: usize, y: *mut f32);
+        }
+        let k = self.cols;
+        if self.kind == Kind::Fp8
+            && x.len() == 1
+            && !y.is_empty()
+            && k > 0
+            && k.is_multiple_of(32)
+            && x[0].len() == k
+        {
+            let start = i.checked_mul(k).expect("FP8 row offset");
+            let value = crate::fp8_e4m3::dot::<true>(
+                &self.data[start..][..k],
+                &self.scales[start / 32..][..k / 32],
+                &x[0],
+            );
+            if value.is_nan() {
+                return false;
+            }
+            y[0] = value;
+            return true;
+        }
+        if !matches!(self.kind, Kind::Bfloat | Kind::Half)
+            || !matches!(x.len(), 1 | 4 | 8)
+            || y.len() < x.len()
+            || k == 0
+            || !k.is_multiple_of(16)
+            || x.iter().any(|v| v.len() != k)
+        {
+            return false;
+        }
+        let stride = k.checked_mul(2).expect("16-bit row size");
+        let row = &self.data[i.checked_mul(stride).expect("16-bit row offset")..][..stride];
+        let out = &mut y[..x.len()];
+        if x.len() == 1 {
+            let dot = if self.kind == Kind::Half {
+                nemo_native_f16
+            } else {
+                nemo_native_bf16
+            };
+            // SAFETY: each group reads 16 weights and 16 activation floats.
+            out[0] = unsafe { dot(row.as_ptr(), x[0].as_ptr(), k / 16) };
+        } else {
+            let dot = if self.kind == Kind::Half {
+                nemo_native_f16_four
+            } else {
+                nemo_native_bf16_four
+            };
+            for (lanes, dst) in x.as_chunks::<4>().0.iter().zip(out.as_chunks_mut::<4>().0) {
+                let ptrs = lanes.each_ref().map(|v| v.as_ptr());
+                // SAFETY: four complete activation rows, eight weights and
+                // activations per group, four disjoint output floats.
+                unsafe { dot(row.as_ptr(), ptrs.as_ptr(), k / 8, dst.as_mut_ptr()) }
+            }
+        }
+        // Use the original widening and evaluation for NaN payloads.
+        !out.iter().any(|v| v.is_nan())
+    }
     pub(crate) fn native_row(&self, i: usize, w: &mut [f32], x: &[Row], y: &mut [f32]) {
+        #[cfg(nemo_block_asm)]
+        if w.len() == self.cols && self.native_projection(i, x, y) {
+            return;
+        }
         self.row(i, w);
         for (dst, v) in y.iter_mut().zip(x) {
             *dst = Self::native_dot(w, v);
@@ -1950,4 +2032,93 @@ fn threshold_comparison() {
     assert!(beats(-0., 0, 0., 1));
     assert!(!beats(0., 1, -0., 0));
     assert!(!beats(-1., 1, -1., 1));
+}
+
+#[test]
+fn native16_projection_bits() {
+    let mut seed = 73u32;
+    let mut next = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        seed
+    };
+    for k in [8, 16, 32, 512, 3072] {
+        let mut m = bench_decay(4, k);
+        for kind in [Kind::Bfloat, Kind::Half] {
+            m.kind = kind;
+            for (i, b) in m.data.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                let u = match i / k {
+                    0 => (next() as u16 & 0x83ff) | 0x3800,
+                    1 => [0, 1, 0x8000, 0x8001, 0x7bff, 0x400, 0x80, 0x3c00][i % 8],
+                    2 => next() as u16,
+                    _ => 0x7fff,
+                };
+                *b = u.to_le_bytes();
+            }
+            let x: Batch = (0..8)
+                .map(|_| (0..k).map(|_| next() as i32 as f32 * 1e-9).collect())
+                .collect();
+            let mut w = vec![0.; k];
+            for r in 0..4 {
+                m.row(r, &mut w);
+                let want: Vec<_> = x
+                    .iter()
+                    .map(|v| Matrix::native_dot(&w, v).to_bits())
+                    .collect();
+                for n in [1, 3, 4, 8] {
+                    let mut y = [-1.; 9];
+                    m.native_row(r, &mut w, &x[..n], &mut y);
+                    assert_eq!(y.map(f32::to_bits)[..n], want[..n]);
+                    assert_eq!(y[n], -1.);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn native_fp8_projection_bits() {
+    let mut seed = 921u32;
+    let mut next = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        seed
+    };
+    for k in [32, 96, 512, 3072] {
+        let mut m = bench_decay(4, k);
+        m.kind = Kind::Fp8;
+        m.data = (0..4 * k)
+            .map(|j| {
+                let code = (next() >> 24) as u8;
+                if j < 2 * k && code & 127 == 127 {
+                    code - 1
+                } else {
+                    code
+                }
+            })
+            .collect();
+        m.scales = (0..4 * k / 32)
+            .map(|i| {
+                if i < 2 * k / 32 {
+                    119 + (next() % 16) as u8
+                } else {
+                    next() as u8
+                }
+            })
+            .collect();
+        let x: Batch = (0..8)
+            .map(|_| (0..k).map(|_| next() as i32 as f32 * 1e-9).collect())
+            .collect();
+        let mut scratch = vec![0.; k];
+        for r in 0..4 {
+            let w: Row = (r * k..(r + 1) * k)
+                .map(|j| crate::fp8_e4m3::dequant(m.data[j], m.scales[j / 32]))
+                .collect();
+            for n in [1, 4, 8] {
+                let mut y = vec![0.; n];
+                m.native_row(r, &mut scratch, &x[..n], &mut y);
+                for (got, v) in y.iter().zip(&x) {
+                    assert_eq!(got.to_bits(), Matrix::native_dot(&w, v).to_bits());
+                }
+            }
+        }
+    }
 }

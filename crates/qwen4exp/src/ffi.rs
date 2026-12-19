@@ -1258,12 +1258,16 @@ mod tests {
         for b in &mut raw {
             *b = (next(&mut s) >> 56) as u8;
         }
-        // Set valid finite f16 d scales (0x3400 = 0.25) per 136-byte block_iq4_xs
+        // Exercise signed, subnormal and zero scales as well as both
+        // extremes of the six-bit sub-block scales.
         for r in 0..rows {
             for b in 0..nb {
                 let off = r * rb + b * 136;
-                raw[off] = 0x00;
-                raw[off + 1] = 0x34;
+                let d = [0x3400u16, 0xb555, 0x0001, 0x8000, 0x7bff][(r + b) % 5];
+                raw[off..off + 2].copy_from_slice(&d.to_le_bytes());
+                if b < 2 {
+                    raw[off + 2..off + 8].fill(if b == 0 { 0 } else { 255 });
+                }
             }
         }
         let act_rb = kernels_sys::ActType::Q8K.bytes(k);

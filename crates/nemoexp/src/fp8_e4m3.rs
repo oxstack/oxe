@@ -16,6 +16,23 @@ pub fn dequant(byte: u8, e: u8) -> f32 {
     (if byte & 128 != 0 { -value } else { value }) * scale(e)
 }
 
+#[cfg(nemo_block_asm)]
+pub(crate) fn dot<const NATIVE: bool>(w: &[u8], scales: &[u8], x: &[f32]) -> f32 {
+    unsafe extern "C" {
+        fn nemo_native_e4m3(w: *const u8, scales: *const u8, x: *const f32, blocks: usize) -> f32;
+        fn nemo_gemv_e4m3(w: *const u8, scales: *const u8, x: *const f32, blocks: usize) -> f32;
+    }
+    let blocks = scales.len();
+    assert!(blocks > 0 && blocks.checked_mul(32) == Some(w.len()) && w.len() == x.len());
+    let kernel = if NATIVE {
+        nemo_native_e4m3
+    } else {
+        nemo_gemv_e4m3
+    };
+    // SAFETY: each iteration reads 32 codes, one scale and 32 floats.
+    unsafe { kernel(w.as_ptr(), scales.as_ptr(), x.as_ptr(), blocks) }
+}
+
 fn run<const FAST: bool>(
     w: &[u8],
     scales: &[u8],
@@ -33,6 +50,14 @@ fn run<const FAST: bool>(
     for ((row, s), out) in w.chunks_exact(k).zip(scales.chunks_exact(blocks)).zip(y) {
         #[cfg(target_arch = "aarch64")]
         if FAST && k.is_multiple_of(32) {
+            #[cfg(nemo_block_asm)]
+            {
+                let value = dot::<false>(row, s, x);
+                if !value.is_nan() {
+                    *out = value;
+                    continue;
+                }
+            }
             *out = neon(row, s, x);
             continue;
         }
@@ -48,6 +73,9 @@ pub fn gemv(w: &[u8], scales: &[u8], x: &[f32], y: &mut [f32]) -> Result<(), &'s
 }
 
 #[cfg(target_arch = "aarch64")]
+// Keep one reference implementation for the NaN fallback and bit tests.
+// Inlining can change which NaN wins when LLVM exchanges FADD operands.
+#[inline(never)]
 fn neon(row: &[u8], scales: &[u8], x: &[f32]) -> f32 {
     use std::arch::aarch64::*;
     // SAFETY: each vector load is confined to an exact 16-byte or 4-float chunk.
@@ -100,6 +128,23 @@ fn neon(row: &[u8], scales: &[u8], x: &[f32]) -> f32 {
     }
 }
 
+pub(crate) fn expand(w: &[u8], scales: &[u8], out: &mut [f32]) {
+    let blocks = scales.len();
+    assert!(blocks > 0 && blocks.checked_mul(32) == Some(w.len()) && w.len() == out.len());
+    #[cfg(nemo_block_asm)]
+    {
+        unsafe extern "C" {
+            fn nemo_expand_e4m3(w: *const u8, scales: *const u8, out: *mut f32, blocks: usize);
+        }
+        // SAFETY: each iteration reads 32 codes and one scale, then writes 32 floats.
+        unsafe { nemo_expand_e4m3(w.as_ptr(), scales.as_ptr(), out.as_mut_ptr(), blocks) }
+    }
+    #[cfg(not(nemo_block_asm))]
+    for (j, x) in out.iter_mut().enumerate() {
+        *x = dequant(w[j], scales[j / 32]);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -145,6 +190,62 @@ mod tests {
                     assert!(x.to_bits() == y.to_bits() || x.is_nan() && y.is_nan());
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn expansion_bits() {
+    let w = std::array::from_fn::<_, 256, _>(|i| (i as u8).wrapping_mul(173));
+    for e in 0..=255u8 {
+        let scales = std::array::from_fn::<_, 8, _>(|j| e.wrapping_add(j as u8));
+        let mut got = [0.; 256];
+        expand(&w, &scales, &mut got);
+        for (j, &v) in got.iter().enumerate() {
+            assert_eq!(
+                v.to_bits(),
+                dequant(w[j], scales[j / 32]).to_bits(),
+                "code {} scale {}",
+                w[j],
+                scales[j / 32]
+            );
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn gemv_neon_bits() {
+    let mut seed = 113u32;
+    let mut next = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        seed
+    };
+    for k in [32, 96, 512, 3072] {
+        for i in 0..64 {
+            let w: Vec<_> = (0..k)
+                .map(|_| {
+                    let b = (next() >> 24) as u8;
+                    if i % 2 == 0 && b & 127 == 127 {
+                        b - 1
+                    } else {
+                        b
+                    }
+                })
+                .collect();
+            let s: Vec<_> = (0..k / 32)
+                .map(|_| {
+                    if i % 2 == 0 {
+                        120 + (next() % 16) as u8
+                    } else {
+                        next() as u8
+                    }
+                })
+                .collect();
+            let x: Vec<_> = (0..k).map(|_| next() as i32 as f32 * 1e-9).collect();
+            let mut got = [0.];
+            gemv(&w, &s, &x, &mut got).unwrap();
+            assert_eq!(got[0].to_bits(), neon(&w, &s, &x).to_bits());
         }
     }
 }
