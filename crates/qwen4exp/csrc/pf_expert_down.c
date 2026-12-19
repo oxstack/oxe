@@ -107,6 +107,11 @@ size_t pf_expert_iq4nl_scratch(int64_t ne00, int64_t nrows) {
     return g * ((size_t) ne00 * 4 + nb * 4 * sizeof(float)) + (size_t) ne00 + 64;
 }
 
+#ifdef PF_UNPACK_ASM
+_Static_assert(sizeof(block_iq4_nl) == 18, "pf_unpack.S block stride");
+extern void pf_unpack_nl(const block_iq4_nl *, int64_t, int8_t *, int16_t *, float *, const int8_t *);
+#endif
+
 // Rows [0, nrows) (nrows % 4 == 0) of a plain IQ4_NL matrix vx (rows of ne00 / 32 block_iq4_nl, ne00 % 64 == 0)
 // against `ngroups` packed q8_0 X groups: s[8 * g + t][r] = W[r] . x[g][t] for every non-NULL s[8 * g + t].
 void pf_expert_iq4nl_rows(int64_t ne00, const void * vx, int64_t nrows, const int8_t * xc, const float * xd, int64_t ngroups,
@@ -114,6 +119,12 @@ void pf_expert_iq4nl_rows(int64_t ne00, const void * vx, int64_t nrows, const in
     const int64_t nb = ne00 / 32, ng = nrows / 4;
     float * wd = (float *) scratch;
     int8_t * wc = (int8_t *) (wd + (size_t) ng * nb * 4);
+#ifdef PF_UNPACK_ASM
+    const block_iq4_nl * b = (const block_iq4_nl *) vx;
+    for (int64_t x = 0; x < ng; ++x) {
+        pf_unpack_nl(b + x * 4 * nb, nb, wc + (size_t) x * ne00 * 4, NULL, wd + x * nb * 4, kvalues_iq4nl);
+    }
+#else
     int8_t * row = wc + (size_t) ng * ne00 * 4;
     const int8x16_t values = vld1q_s8(kvalues_iq4nl);
     const uint8x16_t m4b = vdupq_n_u8(0x0f);
@@ -129,6 +140,7 @@ void pf_expert_iq4nl_rows(int64_t ne00, const void * vx, int64_t nrows, const in
             pf_interleave(wc + (size_t) x * ne00 * 4, 4, r, row, (size_t) ne00);
         }
     }
+#endif
     for (int64_t g = 0; g < ngroups; ++g) {
         const int8_t * gx = xc + (size_t) g * ne00 * 8;
         const float * gd = xd + (size_t) g * nb * 8;
