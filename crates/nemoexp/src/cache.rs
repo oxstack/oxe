@@ -339,13 +339,40 @@ impl Span {
 }
 
 pub(crate) const STREAM_SLOTS: usize = 16;
-pub struct Cache {
-    staging: Vec<MmapMut>,
+// io-wq can retain the submitting thread's affinity. Keep the ring
+// and its submitters together for the entire lifetime of each phase.
+pub(crate) struct Readers {
     #[cfg(target_os = "linux")]
     ring: Option<io_uring::IoUring>,
     #[cfg(target_os = "linux")]
     pinned_io: bool,
     pub readers: Arc<rayon::ThreadPool>,
+}
+impl Readers {
+    fn new(#[cfg(target_os = "linux")] io_mask: Option<crate::affinity::Mask>) -> Result<Self> {
+        let readers = rayon::ThreadPoolBuilder::new()
+            .num_threads(3)
+            .thread_name(|i| format!("nano-read-{i}"))
+            .build()
+            .map_err(|e| e.to_string())?;
+        #[cfg(target_os = "linux")]
+        if let Some(mask) = io_mask {
+            mask.bind(&readers)?;
+        }
+        Ok(Self {
+            #[cfg(target_os = "linux")]
+            ring: readers.install(|| io_uring::IoUring::new(512).ok()),
+            #[cfg(target_os = "linux")]
+            pinned_io: io_mask.is_some(),
+            readers: Arc::new(readers),
+        })
+    }
+}
+
+pub struct Cache {
+    staging: Vec<MmapMut>,
+    pub io: Readers,
+    prefill_io: Option<Readers>,
     arena: Option<MmapMut>,
     images: Vec<Option<MmapMut>>,
     pub sidecar: Option<Arc<PackCache>>,
@@ -374,19 +401,18 @@ impl Cache {
         plan: Option<&crate::weights::Plan>,
         policy: MtpSlots,
     ) -> Result<Self> {
-        let readers = rayon::ThreadPoolBuilder::new()
-            .num_threads(3)
-            .thread_name(|i| format!("nano-read-{i}"))
-            .build()
-            .map_err(|e| e.to_string())?;
+        let io = Readers::new(
+            #[cfg(target_os = "linux")]
+            crate::affinity::Mask::io()?,
+        )?;
         #[cfg(target_os = "linux")]
-        let io_mask = crate::affinity::Mask::io()?;
-        #[cfg(target_os = "linux")]
-        if let Some(mask) = io_mask {
-            mask.bind(&readers)?;
-        }
+        let prefill_io = crate::affinity::Mask::prefill_io()?
+            .map(|m| Readers::new(Some(m)))
+            .transpose()?;
+        #[cfg(not(target_os = "linux"))]
+        let prefill_io = None;
         let sidecar = match plan {
-            Some(plan) => PackCache::configured(plan, s, &readers)?,
+            Some(plan) => PackCache::configured(plan, s, &io.readers)?,
             None => None,
         };
         let stride = s.latent * s.hidden / 32 * 34;
@@ -408,12 +434,9 @@ impl Cache {
         };
         let n = s.experts * 41;
         Ok(Self {
-            #[cfg(target_os = "linux")]
-            ring: readers.install(|| io_uring::IoUring::new(512).ok()),
-            #[cfg(target_os = "linux")]
-            pinned_io: io_mask.is_some(),
+            io,
+            prefill_io,
             staging: Vec::new(),
-            readers: Arc::new(readers),
             arena,
             images: (0..capacity).map(|_| None).collect(),
             sidecar,
@@ -429,6 +452,12 @@ impl Cache {
             free: (0..capacity).rev().collect(),
             s,
         })
+    }
+    // The arena owner switches only between completed forwards.
+    pub fn swap_readers(&mut self) {
+        if let Some(other) = &mut self.prefill_io {
+            std::mem::swap(&mut self.io, other);
+        }
     }
     pub fn limits(&self) -> [usize; 2] {
         self.policy.limits(self.capacity)
@@ -476,7 +505,7 @@ impl Cache {
         }
         self.tick = age;
         for chunk in jobs.chunks(16) {
-            let loaded = self.readers.install(|| {
+            let loaded = self.io.readers.install(|| {
                 chunk
                     .par_iter()
                     .map(|(k, _, e)| load_hint(*k, e, s, self.sidecar.as_deref()))
@@ -583,7 +612,7 @@ impl Cache {
         stats.hits += resident.iter().map(|&i| bins[i].len()).sum::<usize>() as u64;
         let s = self.s;
         let (tx, rx) = std::sync::mpsc::channel();
-        let readers = &self.readers;
+        let readers = &self.io.readers;
         let sidecar = &self.sidecar;
         let mut submit = |id: usize, mut slot: MmapMut| {
             let tx = tx.clone();
@@ -730,7 +759,7 @@ impl Cache {
             job.slot = self.images[slot].take();
         }
         #[cfg(target_os = "linux")]
-        if self.ring.is_some() {
+        if self.io.ring.is_some() {
             use rayon::prelude::*;
             let reads = jobs
                 .iter_mut()
@@ -742,15 +771,15 @@ impl Cache {
             if let Some(flight) = reads.and_then(|reads| {
                 // io-wq may inherit the submitting task's affinity even
                 // when the ring was created on a pinned reader.
-                let submit = || ring::Flight::submit(&mut self.ring, reads);
-                if self.pinned_io {
-                    self.readers.install(submit)
+                let submit = || ring::Flight::submit(&mut self.io.ring, reads);
+                if self.io.pinned_io {
+                    self.io.readers.install(submit)
                 } else {
                     submit()
                 }
             }) {
                 let (back, ring) = std::sync::mpsc::channel();
-                self.readers.spawn_fifo(move || {
+                self.io.readers.spawn_fifo(move || {
                     let (ring, reads) = match flight.wait() {
                         Some((ring, data)) => (Some(ring), data),
                         None => (None, None),
@@ -784,7 +813,7 @@ impl Cache {
         for job in jobs {
             let send = tx.clone();
             let cache = sidecar.clone();
-            self.readers.spawn_fifo(move || {
+            self.io.readers.spawn_fifo(move || {
                 let result = job.load(s, cache.as_deref());
                 // The last completion permits immediate sidecar reopen.
                 drop(cache);
@@ -834,7 +863,7 @@ impl Cache {
         }
         #[cfg(target_os = "linux")]
         if let Some(rx) = pending.ring {
-            self.ring = rx.recv().ok()
+            self.io.ring = rx.recv().ok()
         }
         result
     }
@@ -933,7 +962,7 @@ fn disconnected_reader_restores_ring() {
     #[cfg(target_os = "linux")]
     let (tx, ring) = std::sync::mpsc::channel();
     #[cfg(target_os = "linux")]
-    let available = if let Some(r) = cache.ring.take() {
+    let available = if let Some(r) = cache.io.ring.take() {
         tx.send(r).unwrap();
         true
     } else {
@@ -955,7 +984,7 @@ fn disconnected_reader_restores_ring() {
         )
         .is_err());
     #[cfg(target_os = "linux")]
-    assert_eq!(cache.ring.is_some(), available);
+    assert_eq!(cache.io.ring.is_some(), available);
 }
 
 #[test]
@@ -1057,4 +1086,29 @@ fn stream_recycles_slots_without_lfu_admission() {
         .is_err());
     assert_eq!(cache.staging.len(), STREAM_SLOTS);
     assert_eq!(cache.profile(), before);
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn phase_readers_reuse_pinned_workers() {
+    use rustix::thread::{sched_getaffinity, CpuSet};
+    let allowed = sched_getaffinity(None).unwrap();
+    let cpu = (0..CpuSet::MAX_CPU).find(|&i| allowed.is_set(i)).unwrap();
+    let mask = crate::affinity::Mask::parse(&cpu.to_string()).unwrap();
+    let mut cache = Cache::new(crate::NANO, 16).unwrap();
+    cache.prefill_io = Some(Readers::new(Some(mask)).unwrap());
+    let decode = cache.io.readers.clone();
+    let prefill = cache.prefill_io.as_ref().unwrap().readers.clone();
+    assert!(!Arc::ptr_eq(&decode, &prefill));
+    for _ in 0..2 {
+        cache.swap_readers();
+        assert!(Arc::ptr_eq(&cache.io.readers, &prefill));
+        cache.io.readers.broadcast(|_| {
+            let current = sched_getaffinity(None).unwrap();
+            assert!(current.is_set(cpu) && current.count() == 1);
+        });
+        cache.swap_readers();
+        assert!(Arc::ptr_eq(&cache.io.readers, &decode));
+    }
+    assert_eq!(sched_getaffinity(None).unwrap(), allowed);
 }

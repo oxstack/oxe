@@ -937,7 +937,7 @@ fn sidecar_matches_safetensors_and_recovers_corruption() {
     let load = || crate::cache::load_hint(k, expert, S, Some(pack)).unwrap();
     assert!(matches!(load(),Image::Converted(v) if v==original));
     assert!(matches!(load(),Image::Slot(v) if v[..]==original));
-    pack.build(&plan, S, &cache.readers).unwrap();
+    pack.build(&plan, S, &cache.io.readers).unwrap();
     for (b, (_, w)) in plan.blocks.iter().enumerate() {
         for id in 0..w.experts.len() {
             assert!(pack.span(b * S.experts + id).is_some())
@@ -1483,12 +1483,10 @@ fn compare_prefill(len: usize, baseline: usize, schedules: &[(usize, usize)]) {
                 S,
                 len,
                 INITIAL_DEPTH,
-                Arc::new(
-                    rayon::ThreadPoolBuilder::new()
-                        .num_threads(2)
-                        .build()
-                        .unwrap(),
-                ),
+                Pools {
+                    decode: compute_pool(&[], 2).unwrap(),
+                    prefill: None,
+                },
                 false,
                 || Some(u64::MAX),
             )
@@ -1850,7 +1848,7 @@ fn hmx_prefill_isolated_and_lossless_mtp() {
     spec.reset();
     let a = cpu.prefill(&prompt).unwrap();
     let b = spec.prefill(&prompt).unwrap();
-    assert_eq!(calls(&spec), 32 * 2 + 32 * 2);
+    assert_eq!(calls(&spec), 32 * 2 + 32 * 2 + 28 * 2);
     assert!(b.iter().all(|x| x.is_finite()));
     let dot = |x: &Row, y: &Row| {
         x.iter()
@@ -1873,7 +1871,7 @@ fn hmx_prefill_isolated_and_lossless_mtp() {
         logits = plain.decode(id).unwrap();
         assert_eq!(bits(&logits), bits(&verified));
     }
-    assert_eq!(calls(&spec), 256);
+    assert_eq!(calls(&spec), 2 * 184);
     drop(plain);
     let shared = Arc::get_mut(&mut spec.graph.shared).unwrap();
     shared.plan.blocks[1].1.v.get_mut("attn_norm").unwrap()[0] = f32::NAN;
@@ -1931,7 +1929,7 @@ fn hmx_tiled_4096_matches_512_and_recovers_from_cancel() {
     };
     let before = calls(&e);
     let a = e.prefill(&prompt).unwrap();
-    assert_eq!(calls(&e) - before, 8 * 128);
+    assert_eq!(calls(&e) - before, 8 * 184);
     assert!(
         e.graph.stats.hmx_marshal_ns > 0
             && e.graph.stats.gdp_scan_ns > 0
@@ -1964,7 +1962,7 @@ fn hmx_tiled_4096_matches_512_and_recovers_from_cancel() {
         }
     }
     assert_eq!(pos, prompt.len());
-    assert_eq!(calls(&e) - before, 11 * 128);
+    assert_eq!(calls(&e) - before, 11 * 184);
     let mut cpu = Engine::new(
         (files.plan(&desc, S, true, Q8).unwrap(), 464),
         S,
@@ -1976,10 +1974,19 @@ fn hmx_tiled_4096_matches_512_and_recovers_from_cancel() {
     )
     .unwrap();
     Arc::get_mut(&mut cpu.graph.shared).unwrap().batch = 4096;
-    let c = cpu.prefill(&prompt).unwrap();
-    let cosine = dot(&a, &c) / (dot(&a, &a) * dot(&c, &c)).sqrt();
-    eprintln!("B=4096 Emu vs CPU q8_0 cosine {cosine:.12}");
-    assert!(cosine >= 0.999999);
+    for n in [64, 512, 1024, 4096] {
+        cpu.reset();
+        varied.reset();
+        let c = cpu.prefill(&prompt[..n]).unwrap();
+        let emu = if n == 4096 {
+            a.clone()
+        } else {
+            varied.prefill(&prompt[..n]).unwrap()
+        };
+        let cosine = dot(&emu, &c) / (dot(&emu, &emu) * dot(&c, &c)).sqrt();
+        eprintln!("B={n} Emu vs CPU q8_0 cosine {cosine:.12}");
+        assert!(cosine >= 0.999999);
+    }
     let first = winner(&a);
     let (extra, rows) = e.burst(first, &[], 3).unwrap();
     for (id, verified) in std::iter::once(first).chain(extra).zip(rows) {

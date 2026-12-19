@@ -1425,6 +1425,14 @@ impl Graph {
                 }
                 Ok(ffn(w, x, shared, stats))
             };
+            let latent_projection =
+                |name: &str, input: &crate::q8::Shared<'_>, _stats: &mut Stats| -> Result<Batch> {
+                    #[cfg(feature = "npu-prefill")]
+                    if let Some(layer) = hmx.filter(|_| input.rows.len() >= crate::hmx::MIN_ROWS) {
+                        return layer.project_one(name, input.rows, _stats);
+                    }
+                    Ok(w.m[name].shared(input))
+                };
             let ffn_input = |streams: &[[Row; 3]]| {
                 if block.ffn == Ffn::None {
                     return vec![];
@@ -1510,7 +1518,7 @@ impl Graph {
                         || {
                             let start = Instant::now();
                             (
-                                w.m["ffn_latent_down"].shared(&input),
+                                latent_projection("ffn_latent_down", &input, &mut self.stats),
                                 start.elapsed().as_nanos(),
                             )
                         },
@@ -1518,7 +1526,7 @@ impl Graph {
                     let (ids, weights) = rank?;
                     routes.ids.extend(ids);
                     routes.weights.extend(weights);
-                    routes.latent.extend(latent);
+                    routes.latent.extend(latent?);
                     self.stats.router_ns += router_ns;
                     self.stats.latent_proj_ns += down_ns;
                 }
@@ -1552,7 +1560,11 @@ impl Graph {
                     check_cancel(cancel)?;
                     let h = normalized(sum.by_ref().take(tile).collect(), &v["ffn_routed_norm"]);
                     let start = Instant::now();
-                    let up = w.m["ffn_latent_up"].apply(&h);
+                    let up = latent_projection(
+                        "ffn_latent_up",
+                        &crate::q8::Shared::new(&h),
+                        &mut self.stats,
+                    )?;
                     self.stats.latent_proj_ns += start.elapsed().as_nanos();
                     let mut y = shared.by_ref().take(tile).collect();
                     add(&mut y, up);

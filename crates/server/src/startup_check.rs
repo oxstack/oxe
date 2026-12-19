@@ -200,6 +200,8 @@ const KNOWN: &[(&str, Kind)] = &[
     ),
     ("OXE_NEMO_THREADS", Kind::Uint(1, 64)),
     ("OXE_NEMO_IO_CPUS", Kind::Any),
+    ("OXE_NEMO_PREFILL_IO_CPUS", Kind::Any),
+    ("OXE_NEMO_DECODE_THREADS", Kind::Uint(1, 64)),
     ("OXE_PF_TILES", Kind::Mask(PF_TILES_KNOWN)),
     ("OXE_VL", Kind::Mask(VL_KNOWN)),
     ("OXE_PF_GROUP", Kind::Uint(0, 16)),

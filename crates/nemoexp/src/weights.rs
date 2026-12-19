@@ -410,6 +410,158 @@ impl Buffers {
     }
 }
 
+// Keep the eight independent sums of the original BF16 dot. In particular,
+// neither fused multiply-add nor a pairwise horizontal sum is equivalent.
+fn router_row(weights: &[u8], rows: &[Row], dst: &mut [f32]) {
+    let mut offset = 0;
+    for block in rows.as_chunks::<4>().0 {
+        dst[offset..offset + 4].copy_from_slice(&router_block(weights, block));
+        offset += 4;
+    }
+    for (y, x) in dst[offset..].iter_mut().zip(&rows[offset..]) {
+        *y = router_block(weights, std::array::from_ref(x))[0];
+    }
+}
+
+#[cfg(any(test, not(all(target_arch = "aarch64", target_endian = "little"))))]
+fn router_portable<const N: usize>(weights: &[u8], rows: &[Row; N]) -> [f32; N] {
+    let mut sums = [[0.; 8]; N];
+    for (i, bytes) in weights.as_chunks::<16>().0.iter().enumerate() {
+        let w: [f32; 8] = std::array::from_fn(|j| {
+            let bits = u16::from_le_bytes([bytes[2 * j], bytes[2 * j + 1]]);
+            f32::from_bits(u32::from(bits) << 16)
+        });
+        for r in 0..N {
+            let x = &rows[r].as_chunks::<8>().0[i];
+            for j in 0..8 {
+                sums[r][j] += w[j] * x[j];
+            }
+        }
+    }
+    sums.map(|a| a.iter().sum())
+}
+
+#[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
+use router_portable as router_block;
+
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+fn router_block<const N: usize>(weights: &[u8], rows: &[Row; N]) -> [f32; N] {
+    use std::arch::aarch64::*;
+    let chunks = weights.as_chunks::<16>().0;
+    assert!(rows.iter().all(|x| x.len() / 8 >= chunks.len()));
+    // SAFETY: AArch64 NEON, complete 16-byte weight chunks (unaligned
+    // loads allowed), eight checked inputs per row and eight output lanes.
+    unsafe {
+        let mut lo = [vdupq_n_f32(0.); N];
+        let mut hi = lo;
+        for (i, bytes) in chunks.iter().enumerate() {
+            let w = vreinterpretq_u16_u8(vld1q_u8(bytes.as_ptr()));
+            let a = vreinterpretq_f32_u32(vshlq_n_u32::<16>(vmovl_u16(vget_low_u16(w))));
+            let b = vreinterpretq_f32_u32(vshlq_n_u32::<16>(vmovl_u16(vget_high_u16(w))));
+            for r in 0..N {
+                let x = rows[r].as_ptr().add(i * 8);
+                lo[r] = vaddq_f32(lo[r], vmulq_f32(a, vld1q_f32(x)));
+                hi[r] = vaddq_f32(hi[r], vmulq_f32(b, vld1q_f32(x.add(4))));
+            }
+        }
+        std::array::from_fn(|r| {
+            let mut lanes = [0.; 8];
+            vst1q_f32(lanes.as_mut_ptr(), lo[r]);
+            vst1q_f32(lanes.as_mut_ptr().add(4), hi[r]);
+            lanes.iter().sum()
+        })
+    }
+}
+
+#[cfg(test)]
+mod router_tests {
+    use super::*;
+    fn original(row: &[u8], rows: &[Row], dst: &mut [f32]) {
+        for (y, v) in dst.iter_mut().zip(rows) {
+            let mut a = [0.; 8];
+            for (l, r) in row.as_chunks::<16>().0.iter().zip(v.as_chunks::<8>().0) {
+                for j in 0..8 {
+                    let w = u16::from_le_bytes([l[j * 2], l[j * 2 + 1]]);
+                    a[j] += f32::from_bits(u32::from(w) << 16) * r[j];
+                }
+            }
+            *y = a.iter().sum();
+        }
+    }
+    fn data() -> (Vec<u8>, Batch) {
+        let mut state = 37u32;
+        let mut sample = || {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            state as i32 as f32 / 1e9
+        };
+        let w = (0..NANO.d)
+            .flat_map(|_| bf16::from_f32(sample()).to_le_bytes())
+            .collect();
+        let x = (0..512)
+            .map(|_| (0..NANO.d).map(|_| sample()).collect())
+            .collect();
+        (w, x)
+    }
+    #[test]
+    fn router_exact() {
+        let (w, x) = data();
+        for n in [1, 2, 4, 7, 8, 16, 64, 512] {
+            let mut expected = vec![0.; n];
+            original(&w, &x[..n], &mut expected);
+            let mut actual = vec![0.; n];
+            router_row(&w, &x[..n], &mut actual);
+            for i in 0..n {
+                assert_eq!(actual[i].to_bits(), expected[i].to_bits());
+                assert_eq!(
+                    router_portable(&w, std::array::from_ref(&x[i]))[0].to_bits(),
+                    expected[i].to_bits()
+                );
+            }
+            for (block, y) in x[..n]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(expected.as_chunks::<4>().0)
+            {
+                assert_eq!(
+                    router_portable(&w, block).map(f32::to_bits),
+                    y.map(f32::to_bits)
+                );
+            }
+        }
+    }
+    #[test]
+    #[ignore = "release microbenchmark"]
+    fn router_bench() {
+        use std::{hint::black_box, time::Instant};
+        let (w, x) = data();
+        for n in [1, 8, 64, 512] {
+            let mut dst = vec![0.; n];
+            let mut time = |f: fn(&[u8], &[Row], &mut [f32])| {
+                let start = Instant::now();
+                for _ in 0..8192 / n {
+                    f(black_box(&w), black_box(&x[..n]), black_box(&mut dst));
+                }
+                start.elapsed().as_secs_f64() * 1e9 / 8192.
+            };
+            let mut old = [0.; 9];
+            let mut new = old;
+            for i in 0..9 {
+                old[i] = time(original);
+                new[i] = time(router_row);
+            }
+            old.sort_by(f64::total_cmp);
+            new.sort_by(f64::total_cmp);
+            eprintln!(
+                "B={n} {:.1} -> {:.1} ns/dot {:.2}x",
+                old[4],
+                new[4],
+                old[4] / new[4]
+            );
+        }
+    }
+}
+
 impl Matrix {
     pub(crate) fn row(&self, i: usize, out: &mut [f32]) {
         let start = i * self.cols;
@@ -493,18 +645,7 @@ impl Matrix {
         flat.par_chunks_mut(width)
             .with_min_len(16)
             .zip(self.data.par_chunks_exact(self.cols * 2))
-            .for_each(|(dst, row)| {
-                for (y, v) in dst.iter_mut().zip(input.rows) {
-                    let mut a = [0.; 8];
-                    for (l, r) in row.as_chunks::<16>().0.iter().zip(v.as_chunks::<8>().0) {
-                        for j in 0..8 {
-                            let w = u16::from_le_bytes([l[j * 2], l[j * 2 + 1]]);
-                            a[j] += f32::from_bits(u32::from(w) << 16) * r[j];
-                        }
-                    }
-                    *y = a.iter().sum();
-                }
-            });
+            .for_each(|(dst, row)| router_row(row, input.rows, dst));
         Buffers::default().finish(flat, width)
     }
     pub fn project(&self, input: &q8::Shared<'_>, rows: usize, buffers: &mut Buffers) -> Batch {
@@ -642,7 +783,7 @@ impl Files {
         let mut runtime = None;
         #[cfg(feature = "npu-prefill")]
         if let Some(mode) = accelerator {
-            hash.update(b"hmx-w8a8:kblk512:fwht64:min64:tile512:v2");
+            hash.update(b"hmx-w8a8:kblk512:fwht64:min64:tile512:setb-latent:v3");
             hmx_bytes = crate::hmx::planned(desc, s) as u64;
             if load {
                 runtime = Some(crate::hmx::HmxRuntime::open(

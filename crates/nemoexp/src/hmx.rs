@@ -1,4 +1,4 @@
-//! Set A prefill with a single dedicated FastRPC submitter.
+//! Set A and B prefill with a single dedicated FastRPC submitter.
 use crate::stats::Stats;
 use crate::{
     descriptor::{Descriptor, Ffn, Mixer},
@@ -51,7 +51,13 @@ pub(crate) fn matrices(desc: &Descriptor, s: Shape) -> Vec<(usize, &'static str,
         let (up, down, n) = match block.ffn {
             Ffn::None => continue,
             Ffn::Dense => ("ffn_up", "ffn_down", s.dense),
-            Ffn::Moe => ("ffn_up_shexp", "ffn_down_shexp", s.hidden),
+            Ffn::Moe => {
+                list.extend([
+                    (b, "ffn_latent_down", s.latent, s.d),
+                    (b, "ffn_latent_up", s.d, s.latent),
+                ]);
+                ("ffn_up_shexp", "ffn_down_shexp", s.hidden)
+            }
         };
         list.extend([(b, up, n, s.d), (b, down, s.d, n)]);
     }
@@ -471,13 +477,27 @@ mod tests {
     use oxn::wfmt::{pack_w8a8_from_f32, w8a8_dequant_row};
 
     #[test]
-    fn set_a_budget() {
+    fn set_a_and_b_budget() {
         let d = Descriptor::from_params(include_bytes!("../tests/nano.json")).unwrap();
         let list = matrices(&d, crate::NANO);
-        assert_eq!(list.len(), 32 * 5 + 28 * 2 + 4 * 2);
+        assert_eq!(list.len(), 32 * 5 + 28 * 4 + 4 * 2);
+        assert_eq!(geometry(768, 3072), (768, 3072, 512));
+        assert_eq!(geometry(3072, 768), (3072, 768, 384));
+        assert!(list.iter().all(|(_, name, _, _)| *name != "ffn_gate_inp"));
         let weights: usize = list.iter().map(|(_, _, o, k)| o * k).sum();
-        assert_eq!(weights, 2832 << 20);
-        assert_eq!(planned(&d, crate::NANO), 23 * SLAB + ACT + OUT + COMMANDS);
+        assert_eq!(weights, 2958 << 20);
+        assert_eq!(planned(&d, crate::NANO), 24 * SLAB + ACT + OUT + COMMANDS);
+    }
+
+    #[test]
+    #[ignore = "reserves the full Nano mapping in Emu"]
+    fn nano_reserves_24_slabs() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let d = Descriptor::from_params(include_bytes!("../tests/nano.json")).unwrap();
+        let rt = HmxRuntime::open(true, &d, crate::NANO).unwrap();
+        let stats = rt.ctx.stats();
+        assert_eq!(stats.weight_capacity_bytes, 24 * SLAB);
+        assert!(stats.allocated_bytes <= 3584 << 20);
     }
 
     #[test]
