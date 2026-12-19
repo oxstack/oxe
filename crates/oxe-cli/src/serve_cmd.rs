@@ -2294,6 +2294,8 @@ impl Host {
             "OXE_NEMO_PACK_CACHE",
             "OXE_NEMO_PACK_VERIFY",
             "OXE_NEMO_ROUTE_TRACE",
+            "OXE_NEMO_PREFILL_BATCH",
+            "OXE_NEMO_STATS",
             "OXE_QWEN4_NVME_KV",
             "OXE_QWEN4_NVME_KV_CACHE_MB",
             "OXE_QWEN4_KV_PAGE_DIR",

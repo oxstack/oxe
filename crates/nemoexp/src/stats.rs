@@ -88,7 +88,21 @@ impl std::fmt::Display for Stats {
             ms(self.pack_verify),
             ms(self.head)
         )?;
-        write!(f," gdp_proj_ns={} gdp_conv_ns={} gdp_scan_ns={} gdp_glue_ns={} dsa_convert_ns={} dsa_score_ns={} dsa_index_ns={} expert_decode_ns={} expert_act_ns={}",self.gdp_proj_ns,self.gdp_conv_ns,self.gdp_scan_ns,self.gdp_glue_ns,self.dsa_convert_ns,self.dsa_score_ns,self.dsa_index_ns,self.expert_decode_ns,self.expert_act_ns)?;
+        write!(
+            f,
+            " gdp_proj_ns={} gdp_conv_ns={} gdp_scan_ns={} gdp_glue_ns={} \
+             dsa_convert_ns={} dsa_score_ns={} dsa_index_ns={} \
+             expert_decode_ns={} expert_act_ns={}",
+            self.gdp_proj_ns,
+            self.gdp_conv_ns,
+            self.gdp_scan_ns,
+            self.gdp_glue_ns,
+            self.dsa_convert_ns,
+            self.dsa_score_ns,
+            self.dsa_index_ns,
+            self.expert_decode_ns,
+            self.expert_act_ns
+        )?;
         if self.detail {
             let pct = |[zeros, total]: [u64; 2]| 100. * ratio(zeros, total);
             let ns = |d: Duration| d.as_nanos() / u128::from(self.committed.max(1));

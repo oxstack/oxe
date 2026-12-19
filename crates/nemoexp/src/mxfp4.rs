@@ -490,7 +490,7 @@ fn pack_inputs(inputs: &[&Input<'_>]) -> Packed {
 
 fn wide_up(up: &[u8], stride: usize, x: &Packed, a: &mut [&mut [f32]]) {
     // 32 rows at K=768 occupy 27 KiB including scales. Reuse the same
-    // allocation across panels and both token groups before advancing.
+    // allocation across panels. Visit all token groups before decoding the next panel.
     const PANEL: usize = 32;
     let mut w = Packed::zeroed(PANEL, x.k(), 32);
     let mut scratch = Vec::new();
@@ -504,8 +504,8 @@ fn wide_up(up: &[u8], stride: usize, x: &Packed, a: &mut [&mut [f32]]) {
                 w.set_codes(row, j * 32, &codes, &[scale(b[0])]);
             }
         }
-        let sink = |_: usize, _: usize, data: &[f32]| {
-            for (dst, row) in a.iter_mut().zip(data.as_chunks::<PANEL>().0) {
+        let sink = |first: usize, _: usize, data: &[f32]| {
+            for (dst, row) in a[first..].iter_mut().zip(data.as_chunks::<PANEL>().0) {
                 dst[i * PANEL..][..PANEL].copy_from_slice(&row.map(squared_relu));
             }
         };
@@ -515,7 +515,7 @@ fn wide_up(up: &[u8], stride: usize, x: &Packed, a: &mut [&mut [f32]]) {
             &w,
             0..x.groups(),
             0..w.groups(),
-            x.groups(),
+            2,
             Order::WeightFirst,
             &mut scratch,
             sink,
@@ -731,6 +731,13 @@ pub(crate) fn evaluate(
     #[cfg(not(target_arch = "aarch64"))]
     let native = cfg!(test);
     let stride = s.latent / 32 * 17;
+    // A streamed expert owns all groups, including any short tail.
+    // Decode jobs may refer to different weights and stay independent.
+    let together = native
+        && jobs.len() > 1
+        && jobs[0].inputs.len() == GROUP
+        && !jobs[0].inputs[0].blocks.is_empty()
+        && jobs.iter().all(|job| std::ptr::eq(job.up, jobs[0].up));
     let mut hidden: Vec<_> = jobs
         .iter()
         .map(|job| {
@@ -742,11 +749,32 @@ pub(crate) fn evaluate(
                 lanes: vec![0u16; if n > 1 { s.hidden } else { 0 }],
                 // At least one full 8-token tile. Keep short and float groups
                 // on the decode kernels, with SDOT where supported.
-                packed: (native && n >= 8 && !job.inputs[0].blocks.is_empty())
+                packed: (!together && native && n >= 8 && !job.inputs[0].blocks.is_empty())
                     .then(|| pack_inputs(&job.inputs)),
             }
         })
         .collect();
+    if together {
+        let inputs: Vec<_> = jobs
+            .iter()
+            .flat_map(|job| job.inputs.iter().copied())
+            .collect();
+        let packed = pack_inputs(&inputs);
+        // Partition only the output channels. Each worker owns the same
+        // channel range across every token and reuses its decoded panel.
+        let mut panels: Vec<Vec<&mut [f32]>> = (0..s.hidden.div_ceil(ROWS))
+            .map(|_| Vec::with_capacity(inputs.len()))
+            .collect();
+        for row in hidden.iter_mut().flat_map(|h| &mut h.values) {
+            for (panel, dst) in panels.iter_mut().zip(row.chunks_mut(ROWS)) {
+                panel.push(dst);
+            }
+        }
+        panels
+            .into_par_iter()
+            .zip(jobs[0].up.par_chunks(ROWS * stride))
+            .for_each(|(mut dst, up)| wide_up(up, stride, &packed, &mut dst));
+    }
     let mut tasks = Vec::with_capacity(jobs.len() * s.hidden.div_ceil(ROWS));
     for (
         slot,
@@ -774,7 +802,7 @@ pub(crate) fn evaluate(
             let up = &job.up[i * ROWS * stride..][..a[0].len() * stride];
             if let Some(x) = packed {
                 wide_up(up, stride, x, a);
-            } else {
+            } else if !together {
                 for (inputs, dst) in job.inputs.chunks(8).zip(a.chunks_mut(8)) {
                     up_rows(up, stride, inputs, dst);
                 }
@@ -1174,16 +1202,22 @@ mod tests {
         let x: crate::Batch = (0..256).map(|i| acts(s.latent, i % 101)).collect();
         let inputs: Vec<_> = x.iter().map(|v| Input::new(v, true)).collect();
         let refs: Vec<_> = inputs.iter().collect();
-        for n in [1, 8, 32, 64, 128, 256] {
+        for n in [1, 8, 16, 17, 32, 64, 80, 128, 256] {
             let (out, zeros) = expert(&up, &packed, &refs[..n], s);
             let mut count = 0;
-            for (group, y) in refs[..n].chunks(GROUP).zip(out.chunks(GROUP)) {
+            {
+                let group = &refs[..n];
+                let y = &out;
                 let mut hidden = vec![vec![0.; s.hidden]; group.len()];
                 let mut dst: Vec<_> = hidden.iter_mut().map(Vec::as_mut_slice).collect();
                 wide_up(&up, 34, &pack_inputs(group), &mut dst);
                 for ((input, h), row) in group.iter().zip(hidden).zip(y) {
                     let mut reference = vec![0.; s.hidden];
-                    up_rows(&up, 34, &[*input], &mut [&mut reference]);
+                    for (dst, weights) in reference.iter_mut().zip(up.as_chunks::<34>().0) {
+                        let mut sums = [0.; 8];
+                        batch_scalar(weights, &[*input], &mut sums);
+                        *dst = squared_relu(sums[0]);
+                    }
                     assert!(
                         h.iter()
                             .zip(&reference)
@@ -1375,7 +1409,7 @@ mod tests {
         #[cfg(target_arch = "aarch64")]
         if std::arch::is_aarch64_feature_detected!("i8mm") {
             let input = Input::new(&x, true);
-            for n in [4, 6, 8, 9, 12, 16] {
+            for n in [4, 6, 8, 9, 12, 16, 80] {
                 let inputs = vec![&input; n];
                 let mut rows = vec![vec![0.; 4096]; n];
                 let mut dst: Vec<_> = rows.iter_mut().map(Vec::as_mut_slice).collect();
@@ -1384,6 +1418,13 @@ mod tests {
                         up_rows(black_box(&w), 24 * 17, r, black_box(d));
                     }
                 });
+                if n > GROUP {
+                    measure(&format!("w1 SMMLA repeated panels M={n}"), w.len(), || {
+                        for (r, d) in inputs.chunks(GROUP).zip(dst.chunks_mut(GROUP)) {
+                            wide_up(black_box(&w), 24 * 17, &pack_inputs(r), black_box(d));
+                        }
+                    });
+                }
                 measure(&format!("w1 SMMLA M={n}"), w.len(), || {
                     wide_up(
                         black_box(&w),

@@ -16,7 +16,7 @@ pub fn prefill_batch() -> usize {
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(256)
-        .clamp(8, 1024)
+        .clamp(8, 4096)
 }
 
 /// Shared weights and one LFU arena. Lock before entering Rayon so a
@@ -49,6 +49,7 @@ impl NemoShared {
     }
 }
 struct Arena {
+    prefill_scratch: crate::graph::GdpScratch,
     cache: Cache,
     budget: u64,
     charged: u64,
@@ -232,6 +233,7 @@ impl NemoSession {
             grow,
             batch: prefill_batch(),
             arena: Mutex::new(Arena {
+                prefill_scratch: Default::default(),
                 cache,
                 budget: slots as u64 * SLOT + initial,
                 charged: initial,
@@ -265,6 +267,10 @@ impl NemoSession {
             trace: None,
             warm_worker: None,
             graph: Graph {
+                cancel: None,
+                tile: crate::graph::MIXER_TILE,
+                #[cfg(test)]
+                cancel_after_tile: false,
                 gdp_buffers: Default::default(),
                 stats: crate::stats::Stats {
                     trace: route_path.as_ref().map(|_| Vec::new()),
@@ -619,6 +625,9 @@ impl NemoSession {
         self.tokens.extend_from_slice(tokens);
         Ok(())
     }
+    pub fn set_cancel(&mut self, flag: Option<Arc<std::sync::atomic::AtomicBool>>) {
+        self.graph.cancel = flag;
+    }
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<Row> {
         self.timed(|this| this.forward_checked(tokens, true))
     }
@@ -630,10 +639,20 @@ impl NemoSession {
         let shared = self.graph.shared.clone();
         let mut arena = shared.lock()?;
         self.ensure(&mut arena, tokens.len())?;
+        // Only one forward owns the arena. Park large reusable buffers
+        // here between calls so idle sessions do not multiply the budget.
+        let wide = prefilling && tokens.len() > 8;
+        if wide {
+            std::mem::swap(&mut self.graph.gdp_buffers, &mut arena.prefill_scratch);
+        }
         let cache = &mut arena.cache;
-        shared
+        let result = shared
             .pool
-            .install(|| self.forward_inner(cache, tokens, prefilling))
+            .install(|| self.forward_inner(cache, tokens, prefilling));
+        if wide {
+            std::mem::swap(&mut self.graph.gdp_buffers, &mut arena.prefill_scratch);
+        }
+        result
     }
     fn append_routes(&mut self) -> std::io::Result<()> {
         use std::io::Write;
@@ -668,6 +687,9 @@ impl NemoSession {
         tokens: &[u32],
         prefilling: bool,
     ) -> Result<Row> {
+        let rollback =
+            (prefilling && tokens.len() > self.graph.tile && self.graph.cancel.is_some())
+                .then(|| self.snapshot());
         self.window = None;
         for t in tokens.chunks(if prefilling {
             self.graph.shared.batch
@@ -685,6 +707,12 @@ impl NemoSession {
             {
                 Ok(h) => h,
                 Err(e) => {
+                    if e.starts_with("[cancelled]") {
+                        if let Some(snapshot) = rollback {
+                            self.restore(&snapshot)?;
+                            return Err(e);
+                        }
+                    }
                     self.reset();
                     return Err(e);
                 }
@@ -700,9 +728,11 @@ impl NemoSession {
                     self.graph.stats.trace = None;
                 }
             }
-            if let Err(e) = self.catch_up(cache, t, &h) {
-                self.reset();
-                return Err(e);
+            for (chunk, hidden) in t.chunks(self.graph.tile).zip(h.chunks(self.graph.tile)) {
+                if let Err(e) = self.catch_up(cache, chunk, hidden) {
+                    self.reset();
+                    return Err(e);
+                }
             }
         }
         self.head(&vec![self.last.clone()], false)

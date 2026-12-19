@@ -965,7 +965,14 @@ pub(crate) fn load(path: &Path, ctx: usize, avail: u64, grow: bool) -> Result<(P
     // concurrent projections, staged routes, reader conversion and GEMM panels.
     let batch = crate::prefill_batch().min(ctx);
     let scratch = if batch > 8 {
-        ((batch as u64 * 384) << 10)
+        // The first tile includes streams and routed activations in
+        // the existing 384 KiB/row budget. Each additional row needs
+        // streams (36 KiB), ten outputs (30 KiB), shared
+        // FFN 12 KiB, latents, quantized inputs, masks and worst-case
+        // single-expert hidden rows. Projections and GDP are tile-local.
+        // At 4096 rows this is 584 MiB before reader slots and slack.
+        let tile = batch.min(crate::graph::MIXER_TILE);
+        ((tile as u64 * 384 + (batch - tile) as u64 * 112) << 10)
             + (crate::cache::STREAM_SLOTS as u64 * Descriptor::expert_bytes(1).unwrap() as u64)
             + (96 << 20)
     } else {

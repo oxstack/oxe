@@ -52,7 +52,7 @@ fn softmax(x: &mut [f32]) {
     }
 }
 type Streams = Vec<[Row; 3]>;
-fn read(streams: &Streams, a: &Row, r: Option<&Row>) -> (Batch, Batch) {
+fn read(streams: &[[Row; 3]], a: &Row, r: Option<&Row>) -> (Batch, Batch) {
     let mut x = vec![];
     let mut short = vec![];
     for rows in streams {
@@ -73,7 +73,7 @@ fn read(streams: &Streams, a: &Row, r: Option<&Row>) -> (Batch, Batch) {
     }
     (x, short)
 }
-fn write(streams: &mut Streams, x: Batch, m: &Row, w: &Row) {
+fn write(streams: &mut [[Row; 3]], x: Batch, m: &Row, w: &Row) {
     for (rows, v) in streams.iter_mut().zip(x) {
         for i in 0..3 {
             for (a, b) in rows[i].iter_mut().zip(&v) {
@@ -170,6 +170,18 @@ pub(crate) struct GdpScratch {
 // Update a state row before using it in the next ordered projection.
 // No other row depends on it until the projection is complete.
 fn decay_project(state: &mut [f32], decay: f32, key: &[f32], out: &mut [f32]) {
+    // Fixed width lets LLVM keep the 16 independent vectors in registers.
+    if out.len() == 64 {
+        let mut sums = [-0.; 64];
+        for (row, &k) in state.as_chunks_mut::<64>().0.iter_mut().zip(key) {
+            for j in 0..64 {
+                row[j] *= decay;
+                sums[j] += row[j] * k;
+            }
+        }
+        out.copy_from_slice(&sums);
+        return;
+    }
     out.fill(-0.);
     for (row, &k) in state.chunks_exact_mut(out.len()).zip(key) {
         for (x, y) in row.iter_mut().zip(&mut *out) {
@@ -179,6 +191,18 @@ fn decay_project(state: &mut [f32], decay: f32, key: &[f32], out: &mut [f32]) {
     }
 }
 fn reflect_project(state: &mut [f32], key: &[f32], diff: &[f32], next: &[f32], out: &mut [f32]) {
+    if out.len() == 64 {
+        let diff = &diff.as_chunks::<64>().0[0];
+        let mut sums = [-0.; 64];
+        for ((row, &k), &q) in state.as_chunks_mut::<64>().0.iter_mut().zip(key).zip(next) {
+            for j in 0..64 {
+                row[j] += diff[j] * k;
+                sums[j] += row[j] * q;
+            }
+        }
+        out.copy_from_slice(&sums);
+        return;
+    }
     out.fill(-0.);
     for ((row, &k), &q) in state.chunks_exact_mut(out.len()).zip(key).zip(next) {
         for ((x, y), &d) in row.iter_mut().zip(&mut *out).zip(diff) {
@@ -584,18 +608,41 @@ const STAGE_BYTES: usize = 64 << 20;
 
 // Within a block each channel occupies one contiguous vector of keys.
 // Zero padding of the last block never participates in selection or softmax.
+#[cfg(test)]
 fn stage_keys(src: &[f16], stride: usize, width: usize) -> Row {
     let mut keys = vec![0.; (src.len() / stride).next_multiple_of(LANES) * width];
-    keys.par_chunks_mut(width * LANES)
-        .zip(src.par_chunks(stride * LANES))
-        .for_each(|(dst, block)| {
-            for (i, row) in block.chunks_exact(stride).enumerate() {
+    append_keys(&mut keys, src, stride, width, 0);
+    keys
+}
+
+fn append_keys(keys: &mut [f32], src: &[f16], stride: usize, width: usize, old: usize) {
+    let base = old / LANES * LANES;
+    keys[base * width..]
+        .par_chunks_mut(width * LANES)
+        .zip(src[base * stride..].par_chunks(stride * LANES))
+        .enumerate()
+        .for_each(|(tile, (dst, block))| {
+            let skip = if tile == 0 { old - base } else { 0 };
+            for (i, row) in block.chunks_exact(stride).enumerate().skip(skip) {
                 for (c, &v) in row[..width].iter().enumerate() {
                     dst[c * LANES + i] = v.to_f32();
                 }
             }
         });
-    keys
+}
+
+// Owned by one layer of one forward. Never persisted in Kv or snapshots.
+#[derive(Default)]
+struct DsaStage {
+    positions: usize,
+    keys: Row,
+    values: Row,
+    index: Row,
+}
+impl DsaStage {
+    fn fits(end: usize, width: usize) -> bool {
+        end.next_multiple_of(LANES) <= STAGE_BYTES / (width * size_of::<f32>())
+    }
 }
 
 fn ordered_scores_wide(head: &[f32], keys: &[f32], n: usize) -> Row {
@@ -635,18 +682,35 @@ fn top_ids(mut ranked: Vec<(f32, usize)>, top: usize) -> Vec<usize> {
 }
 
 impl Kv {
-    fn wide(&self, s: Shape, q: &mut Batch, iq: &Batch, proj: &Batch, stats: &mut Stats) {
+    fn wide(
+        &self,
+        s: Shape,
+        q: &mut Batch,
+        iq: &Batch,
+        proj: &Batch,
+        stats: &mut Stats,
+        stage: &mut DsaStage,
+    ) {
         let stride = 2 * s.att;
         let end = self.rows.len() / stride;
         let first = end - q.len() + 1;
-        // Finish index selection before staging K/V so the two allocations
-        // never coexist at the 32K boundary.
+        // Retain the converted prefix across mixer tiles. Near the cap
+        // select indices and stage K/V in disjoint phases instead.
         let start = Instant::now();
-        let index = if end > s.top {
-            stage_keys(&self.index, s.idx, s.idx)
-        } else {
-            vec![]
-        };
+        let retain = DsaStage::fits(end, stride + s.idx);
+        if !retain {
+            *stage = DsaStage::default();
+        }
+        let old = stage.positions;
+        let padded = end.next_multiple_of(LANES);
+        if end > s.top {
+            let from = if stage.index.is_empty() { 0 } else { old };
+            stage
+                .index
+                .reserve_exact(padded * s.idx - stage.index.len());
+            stage.index.resize(padded * s.idx, 0.);
+            append_keys(&mut stage.index, &self.index, s.idx, s.idx, from);
+        }
         stats.dsa_convert_ns += start.elapsed().as_nanos();
         let start = Instant::now();
         let ids: Vec<_> = (0..q.len())
@@ -656,7 +720,7 @@ impl Kv {
                 if n <= s.top {
                     return (0..n).collect();
                 }
-                let scores = index_scores(s, &iq[t], &proj[t], &index, n);
+                let scores = index_scores(s, &iq[t], &proj[t], &stage.index, n);
                 top_ids(
                     scores
                         .into_iter()
@@ -667,30 +731,38 @@ impl Kv {
                 )
             })
             .collect();
-        drop(index);
+        if !retain {
+            stage.index = vec![];
+        }
         stats.dsa_index_ns += start.elapsed().as_nanos();
         let start = Instant::now();
-        let (keys, values) = rayon::join(
-            || stage_keys(&self.rows, stride, s.att),
+        let DsaStage { keys, values, .. } = stage;
+        rayon::join(
             || {
-                let mut values = vec![0.; end * s.att];
-                values
+                keys.reserve_exact(padded * s.att - keys.len());
+                keys.resize(padded * s.att, 0.);
+                append_keys(keys, &self.rows, stride, s.att, old);
+            },
+            || {
+                values.reserve_exact(end * s.att - values.len());
+                values.resize(end * s.att, 0.);
+                values[old * s.att..]
                     .par_chunks_mut(s.att)
-                    .zip(self.rows.par_chunks_exact(stride))
+                    .zip(self.rows[old * stride..].par_chunks_exact(stride))
                     .for_each(|(dst, row)| {
                         for (v, x) in dst.iter_mut().zip(&row[s.att..]) {
                             *v = x.to_f32();
                         }
                     });
-                values
             },
         );
+        stage.positions = end;
         stats.dsa_convert_ns += start.elapsed().as_nanos();
         let start = Instant::now();
         q.par_iter_mut().enumerate().for_each(|(t, row)| {
             let ids = &ids[t];
             row.par_chunks_mut(s.att).for_each(|head| {
-                let mut scores = ordered_scores_wide(head, &keys, first + t);
+                let mut scores = ordered_scores_wide(head, keys, first + t);
                 // Ascending ids ensure compaction cannot overwrite a later score.
                 for (j, &i) in ids.iter().enumerate() {
                     scores[j] = scores[i] / (s.att as f32).sqrt();
@@ -739,7 +811,14 @@ impl Kv {
             self.index.extend(i.into_iter().map(f16::from_f32));
         }
     }
-    fn run(&mut self, w: &Weights, s: Shape, x: &Batch, stats: &mut Stats) -> Batch {
+    fn run(
+        &mut self,
+        w: &Weights,
+        s: Shape,
+        x: &Batch,
+        stats: &mut Stats,
+        stage: &mut DsaStage,
+    ) -> Batch {
         let input = crate::q8::Shared::new(x);
         self.append(w, &input);
         let stride = 2 * s.att;
@@ -757,11 +836,12 @@ impl Kv {
             proj = w.m["indexer.proj"].shared(&input);
         }
         stats.dsa_index_ns += start.elapsed().as_nanos();
-        if x.len() > 8
-            && end.next_multiple_of(LANES) <= STAGE_BYTES / (stride.max(s.idx) * size_of::<f32>())
-        {
-            self.wide(s, &mut q, &iq, &proj, stats);
+        if (x.len() > 8 || stage.positions != 0) && DsaStage::fits(end, stride.max(s.idx)) {
+            self.wide(s, &mut q, &iq, &proj, stats, stage);
             return w.m["attn_output"].apply(&q);
+        }
+        if stage.positions != 0 {
+            *stage = DsaStage::default();
         }
         for (t, row) in q.iter_mut().enumerate() {
             let n = end - x.len() + t + 1;
@@ -854,6 +934,143 @@ fn ffn(w: &Weights, x: &Batch, shared: bool, stats: &mut Stats) -> Batch {
     }
     w.m[down].apply(&h)
 }
+pub(crate) const MIXER_TILE: usize = 512;
+use std::sync::atomic::{AtomicBool, Ordering};
+pub(crate) fn check_cancel(cancel: Option<&AtomicBool>) -> Result<()> {
+    if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        return Err("[cancelled] Nano prefill".into());
+    }
+    Ok(())
+}
+
+fn route(
+    w: &Weights,
+    input: &crate::q8::Shared<'_>,
+    cache: &Cache,
+    b: usize,
+    resident_only: bool,
+) -> Result<(Vec<usize>, Row)> {
+    let bias = &w.v["exp_probs_b.bias"];
+    let mut ids = vec![];
+    let mut weights = vec![];
+    for logits in w.m["ffn_gate_inp"].router(input) {
+        let p: Row = logits.into_iter().map(sig).collect();
+        let mut rank: Vec<_> = (0..p.len()).collect();
+        let score = |i: usize| p[i] + bias[i];
+        if rank.iter().any(|&i| !score(i).is_finite()) {
+            return Err("nonfinite router".into());
+        }
+        rank.select_nth_unstable_by(9, |&i, &j| score(j).total_cmp(&score(i)).then(i.cmp(&j)));
+        rank.truncate(10);
+        rank.sort_unstable_by(|&i, &j| score(j).total_cmp(&score(i)).then(i.cmp(&j)));
+        if resident_only {
+            rank.retain(|&id| cache.resident(b, id));
+        }
+        let sum = rank.iter().map(|&i| p[i]).sum::<f32>();
+        if resident_only && sum == 0. {
+            continue;
+        }
+        if sum == 0. {
+            return Err("zero router mass".into());
+        }
+        weights.extend(rank.iter().map(|&i| p[i] / sum * 3.16));
+        ids.extend(rank);
+    }
+
+    Ok((ids, weights))
+}
+
+fn merge_mixer(stats: &mut Stats, timing: &Stats) {
+    stats.shared_ffn_ns += timing.shared_ffn_ns;
+    if stats.detail {
+        for (dst, n) in stats.shared_ffn.iter_mut().zip(timing.shared_ffn) {
+            *dst += n;
+        }
+    }
+    stats.gdp += timing.gdp;
+    stats.dsa += timing.dsa;
+    stats.gdp_proj_ns += timing.gdp_proj_ns;
+    stats.gdp_conv_ns += timing.gdp_conv_ns;
+    stats.gdp_scan_ns += timing.gdp_scan_ns;
+    stats.gdp_glue_ns += timing.gdp_glue_ns;
+    stats.dsa_convert_ns += timing.dsa_convert_ns;
+    stats.dsa_score_ns += timing.dsa_score_ns;
+    stats.dsa_index_ns += timing.dsa_index_ns;
+}
+
+#[derive(Default)]
+struct Routes {
+    ids: Vec<usize>,
+    weights: Row,
+    latent: Batch,
+}
+
+fn stream_routes(
+    w: &Weights,
+    b: usize,
+    cache: &mut Cache,
+    routes: Routes,
+    compact: bool,
+    stats: &mut Stats,
+    cancel: Option<&AtomicBool>,
+) -> Result<Batch> {
+    let Routes {
+        ids,
+        weights,
+        latent,
+    } = routes;
+    let mut timing = Stats::default();
+    let mut sum = vec![vec![0.; latent[0].len()]; latent.len()];
+    let s = cache.shape();
+    let mut bins = vec![Vec::new(); s.experts];
+    // A flattened route retains token (route / 10), rank (route % 10)
+    // and its original weight even when experts repeat across tokens.
+    for (route, &id) in ids.iter().enumerate() {
+        bins[id].push(route);
+    }
+    if let Some(trace) = &mut stats.trace {
+        for (id, bin) in bins.iter().enumerate().filter(|(_, bin)| !bin.is_empty()) {
+            trace.push((
+                b as u8,
+                id as u16,
+                bin.len() as u32,
+                bin.iter().map(|&i| weights[i]).sum(),
+                cache.resident(b, id),
+            ));
+        }
+    }
+    let x: Vec<_> = latent
+        .iter()
+        .map(|v| mxfp4::Input::new(v, compact))
+        .collect();
+    let mut outputs = vec![vec![]; ids.len()];
+    stats.activations += (ids.len() * s.hidden) as u64;
+    cache.stream(b, &w.experts, &bins, stats, cancel, |id, up, down| {
+        let jobs: Vec<_> = bins[id]
+            .chunks(mxfp4::GROUP)
+            .map(|group| mxfp4::Expert {
+                up,
+                down,
+                inputs: group.iter().map(|&i| &x[i / 10]).collect(),
+            })
+            .collect();
+        let (results, zeros) = mxfp4::evaluate(&jobs, s, &mut timing);
+        for (&i, row) in bins[id].iter().zip(results.into_iter().flatten()) {
+            outputs[i] = row;
+        }
+        zeros
+    })?;
+    stats.expert_decode_ns += timing.expert_decode_ns;
+    stats.expert_act_ns += timing.expert_act_ns;
+    for (route, y) in outputs.into_iter().enumerate() {
+        for (a, v) in sum[route / 10].iter_mut().zip(y) {
+            *a += v * weights[route]
+        }
+    }
+
+    Ok(sum)
+}
+
 fn moe(
     w: &Weights,
     b: usize,
@@ -886,34 +1103,7 @@ fn moe(
     let (routes, ((latent, down_ns), (mut shared, shared_ns))) = rayon::join(
         || -> Result<_> {
             let start = Instant::now();
-            let bias = &w.v["exp_probs_b.bias"];
-            let mut ids = vec![];
-            let mut weights = vec![];
-            for logits in w.m["ffn_gate_inp"].router(&input) {
-                let p: Row = logits.into_iter().map(sig).collect();
-                let mut rank: Vec<_> = (0..p.len()).collect();
-                let score = |i: usize| p[i] + bias[i];
-                if rank.iter().any(|&i| !score(i).is_finite()) {
-                    return Err("nonfinite router".into());
-                }
-                rank.select_nth_unstable_by(9, |&i, &j| {
-                    score(j).total_cmp(&score(i)).then(i.cmp(&j))
-                });
-                rank.truncate(10);
-                rank.sort_unstable_by(|&i, &j| score(j).total_cmp(&score(i)).then(i.cmp(&j)));
-                if resident_only {
-                    rank.retain(|&id| cache.resident(b, id));
-                }
-                let sum = rank.iter().map(|&i| p[i]).sum::<f32>();
-                if resident_only && sum == 0. {
-                    continue;
-                }
-                if sum == 0. {
-                    return Err("zero router mass".into());
-                }
-                weights.extend(rank.iter().map(|&i| p[i] / sum * 3.16));
-                ids.extend(rank);
-            }
+            let (ids, weights) = route(w, &input, cache, b, resident_only)?;
             if b < 40 {
                 stats.router_ns += start.elapsed().as_nanos();
             }
@@ -945,75 +1135,28 @@ fn moe(
         stats.shared_ffn_ns += shared_ns;
         stats.latent_proj_ns += down_ns;
     }
-    if stats.detail {
-        for (dst, n) in stats.shared_ffn.iter_mut().zip(timing.shared_ffn) {
-            *dst += n;
-        }
-    }
-    stats.gdp += timing.gdp;
-    stats.dsa += timing.dsa;
-    stats.gdp_proj_ns += timing.gdp_proj_ns;
-    stats.gdp_conv_ns += timing.gdp_conv_ns;
-    stats.gdp_scan_ns += timing.gdp_scan_ns;
-    stats.gdp_glue_ns += timing.gdp_glue_ns;
-    stats.dsa_convert_ns += timing.dsa_convert_ns;
-    stats.dsa_score_ns += timing.dsa_score_ns;
-    stats.dsa_index_ns += timing.dsa_index_ns;
-
+    merge_mixer(stats, &timing);
     let (ids, weights, pending) = routes?;
     // With no resident mass the shared expert alone supplies the draft.
     if ids.is_empty() {
         return Ok(shared);
     }
-    let mut sum = vec![vec![0.; latent[0].len()]; r.len()];
-    if r.len() > 8 {
-        let s = cache.shape();
-        let mut bins = vec![Vec::new(); s.experts];
-        // A flattened route retains token (route / 10), rank (route % 10)
-        // and its original weight even when experts repeat across tokens.
-        for (route, &id) in ids.iter().enumerate() {
-            bins[id].push(route);
-        }
-        if let Some(trace) = &mut stats.trace {
-            for (id, bin) in bins.iter().enumerate().filter(|(_, bin)| !bin.is_empty()) {
-                trace.push((
-                    b as u8,
-                    id as u16,
-                    bin.len() as u32,
-                    bin.iter().map(|&i| weights[i]).sum(),
-                    cache.resident(b, id),
-                ));
-            }
-        }
-        let x: Vec<_> = latent
-            .iter()
-            .map(|v| mxfp4::Input::new(v, compact))
-            .collect();
-        let mut outputs = vec![vec![]; ids.len()];
-        stats.activations += (ids.len() * s.hidden) as u64;
-        cache.stream(b, &w.experts, &bins, stats, |id, up, down| {
-            let jobs: Vec<_> = bins[id]
-                .chunks(mxfp4::GROUP)
-                .map(|group| mxfp4::Expert {
-                    up,
-                    down,
-                    inputs: group.iter().map(|&i| &x[i / 10]).collect(),
-                })
-                .collect();
-            let (results, zeros) = mxfp4::evaluate(&jobs, s, &mut timing);
-            for (&i, row) in bins[id].iter().zip(results.into_iter().flatten()) {
-                outputs[i] = row;
-            }
-            zeros
-        })?;
-        stats.expert_decode_ns += timing.expert_decode_ns;
-        stats.expert_act_ns += timing.expert_act_ns;
-        for (route, y) in outputs.into_iter().enumerate() {
-            for (a, v) in sum[route / 10].iter_mut().zip(y) {
-                *a += v * weights[route]
-            }
-        }
+    let sum = if r.len() > 8 {
+        stream_routes(
+            w,
+            b,
+            cache,
+            Routes {
+                ids,
+                weights,
+                latent,
+            },
+            compact,
+            stats,
+            None,
+        )?
     } else {
+        let mut sum = vec![vec![0.; latent[0].len()]; r.len()];
         let mut pending = pending;
         for (index, group) in ids.chunks(chunk).enumerate() {
             let offset = index * chunk;
@@ -1036,7 +1179,8 @@ fn moe(
                 }
             }
         }
-    }
+        sum
+    };
     let sum = normalized(sum, &w.v["ffn_routed_norm"]);
     let start = Instant::now();
     let up = w.m["ffn_latent_up"].apply(&sum);
@@ -1108,6 +1252,10 @@ pub(crate) fn routed(
 }
 
 pub(crate) struct Graph {
+    pub cancel: Option<std::sync::Arc<AtomicBool>>,
+    pub tile: usize,
+    #[cfg(test)]
+    pub cancel_after_tile: bool,
     pub gdp_buffers: GdpScratch,
     pub stats: Stats,
     pub shared: std::sync::Arc<crate::NemoShared>,
@@ -1163,9 +1311,10 @@ impl Graph {
                 }
             }
             let v = &w.v;
-            let (x, r) = read(&streams, &v["hc_attn_read"], v.get("hc_moe_read"));
-            let x = normalized(x, &v["attn_norm"]);
-            let mut mixer = |stats: &mut Stats| {
+            let compact = self.shared.plan.dense != crate::weights::DenseQuantMode::Bf16;
+            let mut stage = DsaStage::default();
+            let mut mix = |streams: &mut [[Row; 3]], x: Batch, stats: &mut Stats| {
+                let x = normalized(x, &v["attn_norm"]);
                 let begin = Instant::now();
                 let y = match block.mixer {
                     Mixer::Gdp => gdp[b].run(
@@ -1177,18 +1326,112 @@ impl Graph {
                         base.map(|v| &v[b]),
                         stats,
                     ),
-                    Mixer::Dsa => self.kv[b].run(w, s, &x, stats),
+                    Mixer::Dsa => self.kv[b].run(w, s, &x, stats, &mut stage),
                 };
                 match block.mixer {
                     Mixer::Gdp => stats.gdp += begin.elapsed(),
                     Mixer::Dsa => stats.dsa += begin.elapsed(),
                 }
-                write(&mut streams, y, &v["hc_attn_mix"], &v["hc_attn_write"]);
+                write(streams, y, &v["hc_attn_mix"], &v["hc_attn_write"]);
                 if block.ffn == Ffn::None {
                     return vec![];
                 }
-                normalized(read(&streams, &v["hc_ffn_read"], None).0, &v["ffn_norm"])
+                normalized(read(streams, &v["hc_ffn_read"], None).0, &v["ffn_norm"])
             };
+            if prefilling && streams.len() > self.tile {
+                let cancel = self.cancel.as_deref();
+                let tile = self.tile;
+                if block.ffn != Ffn::Moe {
+                    for chunk in streams.chunks_mut(tile) {
+                        check_cancel(cancel)?;
+                        let x = read(chunk, &v["hc_attn_read"], None).0;
+                        let h = mix(chunk, x, &mut self.stats);
+                        if block.ffn == Ffn::Dense {
+                            let start = Instant::now();
+                            let y = ffn(w, &h, false, &mut self.stats);
+                            self.stats.dense_ffn_ns += start.elapsed().as_nanos();
+                            write(chunk, y, &v["hc_ffn_mix"], &v["hc_ffn_write"]);
+                        }
+                        #[cfg(test)]
+                        if self.cancel_after_tile {
+                            cancel.unwrap().store(true, Ordering::Relaxed);
+                        }
+                    }
+                    continue;
+                }
+                // Router reads the pre-attention streams. Keep only compact
+                // routes and latents while the mixer revisits each tile.
+                let mut routes = Routes::default();
+                for chunk in streams.chunks(tile) {
+                    check_cancel(cancel)?;
+                    let r = normalized(
+                        read(chunk, &v["hc_moe_read"], None).0,
+                        &v["ffn_pre_exp_norm"],
+                    );
+                    let input = crate::q8::Shared::new(&r);
+                    let ((rank, router_ns), (latent, down_ns)) = rayon::join(
+                        || {
+                            let start = Instant::now();
+                            (
+                                route(w, &input, cache, b, false),
+                                start.elapsed().as_nanos(),
+                            )
+                        },
+                        || {
+                            let start = Instant::now();
+                            (
+                                w.m["ffn_latent_down"].shared(&input),
+                                start.elapsed().as_nanos(),
+                            )
+                        },
+                    );
+                    let (ids, weights) = rank?;
+                    routes.ids.extend(ids);
+                    routes.weights.extend(weights);
+                    routes.latent.extend(latent);
+                    self.stats.router_ns += router_ns;
+                    self.stats.latent_proj_ns += down_ns;
+                }
+                let mut timing = Stats {
+                    detail: self.stats.detail,
+                    ..Default::default()
+                };
+                let (sum, shared) = rayon::join(
+                    || stream_routes(w, b, cache, routes, compact, &mut self.stats, cancel),
+                    || -> Result<Batch> {
+                        let mut shared = Vec::with_capacity(streams.len());
+                        for chunk in streams.chunks_mut(tile) {
+                            check_cancel(cancel)?;
+                            let x = read(chunk, &v["hc_attn_read"], None).0;
+                            let h = mix(chunk, x, &mut timing);
+                            let start = Instant::now();
+                            shared.extend(ffn(w, &h, true, &mut timing));
+                            timing.shared_ffn_ns += start.elapsed().as_nanos();
+                            #[cfg(test)]
+                            if self.cancel_after_tile {
+                                cancel.unwrap().store(true, Ordering::Relaxed);
+                            }
+                        }
+                        Ok(shared)
+                    },
+                );
+                merge_mixer(&mut self.stats, &timing);
+                let mut sum = sum?.into_iter();
+                let mut shared = shared?.into_iter();
+                for chunk in streams.chunks_mut(tile) {
+                    check_cancel(cancel)?;
+                    let h = normalized(sum.by_ref().take(tile).collect(), &v["ffn_routed_norm"]);
+                    let start = Instant::now();
+                    let up = w.m["ffn_latent_up"].apply(&h);
+                    self.stats.latent_proj_ns += start.elapsed().as_nanos();
+                    let mut y = shared.by_ref().take(tile).collect();
+                    add(&mut y, up);
+                    write(chunk, y, &v["hc_ffn_mix"], &v["hc_ffn_write"]);
+                }
+                continue;
+            }
+            let (x, r) = read(&streams, &v["hc_attn_read"], v.get("hc_moe_read"));
+            let mixer = |stats: &mut Stats| mix(&mut streams, x, stats);
             let y = match block.ffn {
                 Ffn::None => {
                     mixer(&mut self.stats);
@@ -1206,7 +1449,7 @@ impl Graph {
                     b,
                     cache,
                     normalized(r, &v["ffn_pre_exp_norm"]),
-                    self.shared.plan.dense != crate::weights::DenseQuantMode::Bf16,
+                    compact,
                     &mut self.stats,
                     mixer,
                 )?,
@@ -1256,7 +1499,7 @@ impl Graph {
             &mut self.stats,
             |stats| {
                 let begin = Instant::now();
-                add(&mut x, kv.run(w, s, &a, stats));
+                add(&mut x, kv.run(w, s, &a, stats, &mut DsaStage::default()));
                 stats.dsa += begin.elapsed();
                 normalized(x.clone(), &v["ffn_norm"])
             },
@@ -1284,6 +1527,54 @@ mod bench {
         }
         times.sort_by(f64::total_cmp);
         println!("{name} median {:.4} ms", times[7]);
+    }
+    #[test]
+    #[ignore = "native ordered prefill microbenchmarks"]
+    fn prefill_kernels() {
+        let head: Row = (0..256).map(|i| (i as f32).cos()).collect();
+        let selected: Row = (0..2048 * 512)
+            .map(|i| f16::from_f32((i as f32).sin()).to_f32())
+            .collect();
+        let keys = stage_keys(
+            &selected
+                .iter()
+                .copied()
+                .map(f16::from_f32)
+                .collect::<Vec<_>>(),
+            512,
+            256,
+        );
+        measure("DSA 2048 x 256 four lanes", || {
+            ordered_scores(black_box(&head), &selected, 512)
+        });
+        measure("DSA 2048 x 256 sixteen lanes", || {
+            let mut scores = ordered_scores_wide(black_box(&head), &keys, 2048);
+            for x in &mut scores {
+                *x /= 16.;
+            }
+            scores
+        });
+        let mut state = vec![0.125; 128 * 64];
+        let key = vec![0.02; 128];
+        let diff = vec![0.125; 64];
+        let mut out = vec![0.; 64];
+        measure("GDP separate 128 x 64", || {
+            for x in &mut state {
+                *x *= 0.95;
+            }
+            project(&state, &key, black_box(&mut out));
+            for _ in 0..3 {
+                reflect(&mut state, &key, &diff);
+                project(&state, &key, black_box(&mut out));
+            }
+        });
+        state.fill(0.125);
+        measure("GDP fused 128 x 64", || {
+            decay_project(&mut state, 0.95, &key, black_box(&mut out));
+            for _ in 0..3 {
+                reflect_project(&mut state, &key, &diff, &key, black_box(&mut out));
+            }
+        });
     }
     #[test]
     #[ignore = "full Nano dimensions, ~1 GiB working set"]
@@ -1515,6 +1806,8 @@ fn ordered_gdp_matches_every_commit_prefix() {
 
 #[test]
 fn ordered_score_lanes_match_scalar_bits() {
+    assert!(DsaStage::fits(32768, 512));
+    assert!(!DsaStage::fits(32769, 512));
     let head: Row = (0..256).map(|i| (i as f32).cos()).collect();
     let selected: Row = (0..512 * 19).map(|i| (i as f32).sin()).collect();
     let scores = ordered_scores(&head, &selected, 512);
@@ -1538,10 +1831,14 @@ fn ordered_score_lanes_match_scalar_bits() {
             .all(|(&a, b)| (a / 16.).to_bits() == b.to_bits()));
         let actual = index_scores(crate::NANO, iq, &proj, &index, n);
         let expected: Row = values
-            .chunks_exact(512)
+            .as_chunks::<512>()
+            .0
+            .iter()
             .take(n)
             .map(|key| {
-                iq.chunks_exact(128)
+                iq.as_chunks::<128>()
+                    .0
+                    .iter()
                     .zip(proj)
                     .map(|(h, p)| dot(h, key).max(0.) * (p / 512f32.sqrt()))
                     .sum()
