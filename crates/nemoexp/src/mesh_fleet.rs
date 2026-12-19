@@ -5,11 +5,11 @@
 use super::*;
 use crate::{
     descriptor::{Block, Ffn},
-    graph::{fleet_routed as routed, weighted_routed_sum, Streams},
+    graph::{fleet_routed as routed, weighted_routed_sum, Routes, Streams},
     weights::Files,
     KV_BYTES, RESERVE,
 };
-use oxe_mesh::nemo::{Frame::*, Link, Output};
+use oxe_mesh::nemo::{Frame::*, Link, Output, EXPERT_ROWS, EXPERT_VALUES};
 use std::io;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -178,6 +178,86 @@ pub(crate) struct Remote {
     experts: usize,
 }
 impl Remote {
+    pub(crate) fn has_remote(&self, b: usize) -> bool {
+        self.plan.0[b] != Local
+    }
+
+    // Frame boundaries never change expert grouping or the reduction order.
+    pub(crate) fn wide(
+        &mut self,
+        b: usize,
+        batch: &Routes,
+        local: impl FnOnce(std::ops::Range<usize>) -> Result<Batch>,
+    ) -> Result<Batch> {
+        let Routes {
+            ids,
+            weights,
+            latent,
+        } = batch;
+        let first = self.plan.cut(b, self.experts);
+        let count = ids.iter().filter(|&&id| id >= first).count();
+        let n = latent.len();
+        let width = latent.first().ok_or("empty wide expert batch")?.len();
+        if !(9..=4096).contains(&n)
+            || !(1..=768).contains(&width)
+            || ids.len() != n * 10
+            || weights.len() != ids.len()
+            || latent.iter().any(|r| r.len() != width)
+        {
+            return Err("invalid wide expert dimensions".into());
+        }
+        if count == 0 {
+            return Ok(weighted_routed_sum(local(0..first)?, weights));
+        }
+        rpc(self.link.send(WideExperts {
+            block: b as u32,
+            rows: n as u32,
+        }))?;
+        for (index, chunk) in latent.chunks(EXPERT_ROWS).enumerate() {
+            let routes = (0..chunk.len())
+                .map(|i| {
+                    std::array::from_fn(|j| {
+                        let k = (index * EXPERT_ROWS + i) * 10 + j;
+                        (ids[k] as u32, weights[k])
+                    })
+                })
+                .collect();
+            rpc(self.link.send(NemoLatentExpertReq {
+                block: b as u32,
+                routes,
+                latent: chunk.iter().flatten().copied().collect(),
+            }))?;
+        }
+        let mut rows = if first == 0 {
+            vec![vec![]; n]
+        } else {
+            local(0..first)?
+        };
+        let mut missing = rows.iter_mut().filter(|v| v.is_empty());
+        let mut remaining = if first == 0 { n } else { count };
+        while remaining > 0 {
+            let take = remaining.min(EXPERT_VALUES / width);
+            let NemoLatentExpertResp(y) = rpc(self.link.recv())? else {
+                return Err("missing wide expert reply".into());
+            };
+            if y.len() != take * width {
+                return Err("invalid wide expert reply".into());
+            }
+            for src in y.chunks_exact(width) {
+                *missing.next().ok_or("unexpected remote rank")? = src.to_vec();
+            }
+            remaining -= take;
+        }
+        if missing.next().is_some() {
+            return Err("missing remote rank".into());
+        }
+        Ok(if first == 0 {
+            rows
+        } else {
+            weighted_routed_sum(rows, weights)
+        })
+    }
+
     pub(crate) fn streams(&self, b: usize) -> bool {
         self.streaming && self.plan.0[b] == Local
     }
@@ -229,6 +309,20 @@ impl Remote {
     }
 }
 
+pub(super) fn fleet_reserve(batch: usize) -> Result<u64> {
+    let scratch = if batch <= 8 {
+        0
+    } else {
+        // Account for frame encoding, decoding and one bounded I/O buffer.
+        weights::prefill_scratch(batch)
+            .checked_add(8 << 20)
+            .ok_or("fleet scratch overflow")?
+    };
+    RESERVE
+        .checked_add(scratch)
+        .ok_or_else(|| "fleet reserve overflow".into())
+}
+
 pub struct Node {
     pub(super) engine: Engine,
     split: Option<usize>,
@@ -263,13 +357,23 @@ impl Node {
         }
         let (files, desc) = Files::open(path)?;
         let available = available.min(live_budget()?);
-        let stride = (s.latent * s.hidden / 32 * 34) as u64;
+        let stride = (s.latent as u64)
+            .checked_mul(s.hidden as u64)
+            .and_then(|n| (n / 32).checked_mul(34))
+            .filter(|&n| n > 0)
+            .ok_or("invalid fleet expert stride")?;
         let mode = if matches!(mode, FromEnv) {
             env_mode(&desc)?
         } else {
             mode
         };
         let auto = matches!(mode, AutoWhole);
+        let batch = prefill_batch().min(ctx);
+        let reserve = if matches!(mode, LayerSplit { .. }) {
+            RESERVE
+        } else {
+            fleet_reserve(batch)?
+        };
         let (split, plan) = match mode {
             LayerSplit { split } if (1..40).contains(&split) => {
                 (Some(split), Arc::new(FleetPlan([Local; 41])))
@@ -280,7 +384,10 @@ impl Node {
             AutoWhole => {
                 // Expert-only workers have no dense or KV allocation.
                 let banks = if worker {
-                    let n = available.saturating_sub(RESERVE) / (stride * s.experts as u64);
+                    let bank = stride
+                        .checked_mul(s.experts as u64)
+                        .ok_or("fleet bank overflow")?;
+                    let n = available.saturating_sub(reserve) / bank;
                     if n == 0 {
                         return Err("worker cannot fit one resident Nano bank".into());
                     }
@@ -328,11 +435,18 @@ impl Node {
         } else {
             ctx as u64 * KV_BYTES
         };
-        let fixed = meta.bytes + kv + RESERVE;
+        let fixed = meta
+            .bytes
+            .checked_add(kv)
+            .and_then(|n| n.checked_add(reserve))
+            .ok_or("fleet memory overflow")?;
         let hybrid = !worker && !mixed && (auto || banks > 0);
         // Eight positions can need ten distinct local routes each.
         let minimum = if hybrid { slots.min(80) } else { slots };
-        let required = fixed + minimum as u64 * stride;
+        let required = (minimum as u64)
+            .checked_mul(stride)
+            .and_then(|n| n.checked_add(fixed))
+            .ok_or("fleet expert memory overflow")?;
         if available < required {
             return Err(format!(
                 "Nano partition requires {required} bytes, available {available}"
@@ -353,6 +467,9 @@ impl Node {
             false,
             system_available,
         )?;
+        if engine.graph.shared.batch.min(ctx) != batch {
+            return Err("Nano prefill batch changed during admission".into());
+        }
         let node = Self {
             engine,
             split,
@@ -426,6 +543,9 @@ impl Node {
     }
     fn handshake(&self, link: &mut Link) -> Result<()> {
         let mut layout = vec![self.engine.ctx as u32];
+        if self.split.is_none() {
+            layout.push(self.engine.graph.shared.batch.min(self.engine.ctx) as u32);
+        }
         if self.auto {
             layout.push(u32::MAX);
             layout.extend(
@@ -517,6 +637,10 @@ impl Node {
         let s = e.graph.s;
         loop {
             match (self.split, rpc(link.recv())?) {
+                (None, WideExperts { block, rows }) => {
+                    let first = self.plan.cut(block as usize, s.experts);
+                    serve_wide(e, &mut link, block, rows, first)?;
+                }
                 (_, Close) => return rpc(link.send(Ack)),
                 (
                     None,
@@ -528,7 +652,8 @@ impl Node {
                 ) => {
                     let b = block as usize;
                     let first = self.plan.cut(b, s.experts);
-                    if e.graph.shared.plan.blocks[b].0.ffn != Ffn::Moe
+                    if routes.len() > 8
+                        || e.graph.shared.plan.blocks[b].0.ffn != Ffn::Moe
                         || first == s.experts
                         || latent.len() != s.latent * routes.len()
                         || routes
@@ -613,6 +738,77 @@ impl Node {
             }
         }
     }
+}
+
+// Reassemble one admitted sweep. Only the worker's owned ranks are evaluated.
+fn serve_wide(e: &mut Engine, link: &mut Link, block: u32, rows: u32, first: usize) -> Result<()> {
+    let s = e.graph.s;
+    let b = block as usize;
+    let n = rows as usize;
+    if n > e.ctx.min(e.graph.shared.batch)
+        || first == s.experts
+        || e.graph.shared.plan.blocks[b].0.ffn != Ffn::Moe
+    {
+        return Err("unadmitted wide expert request".into());
+    }
+    let mut batch = Routes::default();
+    while batch.latent.len() < n {
+        let NemoLatentExpertReq {
+            block: part,
+            routes,
+            latent,
+        } = rpc(link.recv())?
+        else {
+            return Err("missing wide expert chunk".into());
+        };
+        if part != block
+            || routes.len() != (n - batch.latent.len()).min(EXPERT_ROWS)
+            || routes.len().checked_mul(s.latent) != Some(latent.len())
+        {
+            return Err("invalid wide expert chunk".into());
+        }
+        for (id, p) in routes.into_iter().flatten() {
+            if id as usize >= s.experts {
+                return Err("invalid remote expert".into());
+            }
+            batch.ids.push(id as usize);
+            batch.weights.push(p);
+        }
+        batch
+            .latent
+            .extend(latent.chunks_exact(s.latent).map(<[f32]>::to_vec));
+    }
+    if batch.ids.iter().all(|&id| id < first) {
+        return Err("empty remote assignment".into());
+    }
+    let shared = e.shared();
+    let mut arena = shared.lock()?;
+    let pool = shared.prefill_pool.as_ref().unwrap_or(&shared.pool);
+    let cache = &mut arena.cache;
+    let mut outputs = pool.install(|| {
+        crate::graph::stream_outputs(
+            &shared.plan.blocks[b].1,
+            b,
+            cache,
+            &batch,
+            shared.plan.dense != weights::DenseQuantMode::Bf16,
+            &mut e.graph.stats,
+            None,
+            first..s.experts,
+        )
+    })?;
+    drop(arena);
+    if first == 0 {
+        outputs = weighted_routed_sum(outputs, &batch.weights);
+    } else {
+        outputs.retain(|row| !row.is_empty());
+    }
+    for chunk in outputs.chunks(EXPERT_VALUES / s.latent) {
+        rpc(link.send(NemoLatentExpertResp(
+            chunk.iter().flatten().copied().collect(),
+        )))?;
+    }
+    Ok(())
 }
 
 // Fleet sessions reserve their full context on open. Acquire the shared
@@ -854,6 +1050,17 @@ impl Fleet<'_> {
     }
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<Row> {
         self.engine.check(tokens)?;
+        if self.stage.is_none() && tokens.len() > 8 && self.engine.graph.shared.batch > 8 {
+            self.ready()?;
+            self.valid = false;
+            // Committed prompt rows use the normal tiled forward, with no
+            // speculative journal. A failed transfer requires reconnect.
+            let result = self.engine.prefill(tokens);
+            self.engine.graph.stats.prefilling = false;
+            self.valid = result.is_ok();
+            return result;
+        }
+        // Stage boundaries and speculative decisions stay limited to eight.
         let mut last = vec![];
         let mut chunks = tokens.chunks(8);
         while let Some(chunk) = chunks.next() {
