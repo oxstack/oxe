@@ -170,6 +170,9 @@ conversion and admission after overlap. These counters overlap.
 In particular, the router and latent down projection can run concurrently
 with attention and the shared FFN. Their sum cannot be subtracted from
 backbone time to measure unexplained latency.
+With `OXE_NEMO_EXPERT_OVERLAP=1`, `expert_compute_ms` can also overlap
+`gdp_ms`, `dsa_ms`, and `shared_ffn_ns` for batches of up to eight rows.
+This CPU schedule is off by default pending Yoga A/B measurements.
 
 ## Verification
 
