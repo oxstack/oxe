@@ -882,6 +882,17 @@ pub(crate) fn expert(
     inputs: &[&Input<'_>],
     s: crate::Shape,
 ) -> (crate::Batch, usize) {
+    timed_expert(up, down, inputs, s, &mut Default::default())
+}
+
+#[cfg(test)]
+fn timed_expert(
+    up: &[u8],
+    down: &[u8],
+    inputs: &[&Input<'_>],
+    s: crate::Shape,
+    timing: &mut crate::stats::Stats,
+) -> (crate::Batch, usize) {
     let jobs: Vec<_> = inputs
         .chunks(GROUP)
         .map(|lanes| Expert {
@@ -890,7 +901,7 @@ pub(crate) fn expert(
             inputs: lanes.to_vec(),
         })
         .collect();
-    let (outputs, zeros) = evaluate(&jobs, s, &mut Default::default());
+    let (outputs, zeros) = evaluate(&jobs, s, timing);
     (outputs.into_iter().flatten().collect(), zeros)
 }
 fn batch_scalar(row: &[u8], inputs: &[&Input<'_>], sums: &mut [f32; 8]) {
@@ -1377,6 +1388,63 @@ mod tests {
         }
     }
     #[test]
+    #[ignore = "release microbenchmark, parallel warm expert"]
+    fn bench_wide() {
+        let s = crate::Shape {
+            latent: 768,
+            hidden: 4096,
+            ..crate::NANO
+        };
+        let mut up = weights(s.latent, s.hidden);
+        // A negative bias on the first block gives about 86% zeros,
+        // with different active columns for each token.
+        for row in up.chunks_exact_mut(24 * 17) {
+            row[0] = 127;
+            row[1..17].fill(0xbb);
+        }
+        let mut down = weights(s.hidden, s.latent);
+        PackedW2::pack(&down, s.hidden, s.latent)
+            .unwrap()
+            .store(&mut down);
+        let mut seed = 71u32;
+        let x: crate::Batch = (0..365)
+            .map(|_| {
+                (0..768)
+                    .map(|j| {
+                        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                        if j < 32 {
+                            0.732
+                        } else {
+                            seed as i32 as f32 / i32::MAX as f32
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        let inputs: Vec<_> = x.iter().map(|v| Input::new(v, true)).collect();
+        let refs: Vec<_> = inputs.iter().collect();
+        for n in [17, 64, 128, 365] {
+            let (_, zeros) = expert(&up, &down, &refs[..n], s);
+            let mut decode = [0; 21];
+            let mut act = decode;
+            for (d, a) in decode.iter_mut().zip(&mut act) {
+                let mut stats = crate::stats::Stats::default();
+                std::hint::black_box(timed_expert(&up, &down, &refs[..n], s, &mut stats));
+                *d = stats.expert_decode_ns / n as u128;
+                *a = stats.expert_act_ns / n as u128;
+            }
+            decode.sort_unstable();
+            act.sort_unstable();
+            println!(
+                "R={n} zeros={:.2}% per row expert_decode_ns={} expert_act_ns={}",
+                zeros as f64 * 100. / (s.hidden * n) as f64,
+                decode[10],
+                act[10]
+            );
+        }
+    }
+
+    #[test]
     #[ignore = "release microbenchmark, single thread, warm expert"]
     fn bench_expert() {
         use std::{hint::black_box, time::Instant};
@@ -1409,7 +1477,7 @@ mod tests {
         #[cfg(target_arch = "aarch64")]
         if std::arch::is_aarch64_feature_detected!("i8mm") {
             let input = Input::new(&x, true);
-            for n in [4, 6, 8, 9, 12, 16, 80] {
+            for n in [1, 2, 4, 6, 8, 9, 12, 16, 80] {
                 let inputs = vec![&input; n];
                 let mut rows = vec![vec![0.; 4096]; n];
                 let mut dst: Vec<_> = rows.iter_mut().map(Vec::as_mut_slice).collect();
