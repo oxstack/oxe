@@ -772,3 +772,85 @@ fn kernel_peak_qk_rows1() {
     let mac = (n * m * k * passes) as f64 / 1e9;
     println!("kernel peak q.k (8 queries x 256 keys, k=128): tile path {:.1} GMAC/s, rows1 {:.1} GMAC/s per core", mac / best_a, mac / best_b);
 }
+
+#[test]
+fn weight_first_matches_chunk_dots() {
+    let mut rng = Rng(730);
+    // Use non-power-of-two scales to expose reassociation, and avoid
+    // the native quantizer so the scalar check runs on hosted builds.
+    let mut operand = |n: usize| {
+        let mut p = Packed::zeroed(n, 96, 32);
+        for v in 0..n {
+            let codes: [i8; 96] = std::array::from_fn(|_| rng.next() as i8);
+            let scales: [f32; 3] = std::array::from_fn(|_| rng.unit().abs());
+            p.set_codes(v, 0, &codes, &scales);
+        }
+        p
+    };
+    for m in [1, 4, 8, 13, 16, 25] {
+        let x = operand(m);
+        let w = operand(8);
+        let mut reference = vec![0.; x.groups() * 64];
+        gemm_ref(
+            &x,
+            &w,
+            0..x.groups(),
+            0..1,
+            &mut reference,
+            8,
+            Order::WeightFirst,
+            false,
+        );
+        let mut expected = vec![0.; reference.len()];
+        for t in (0..m).step_by(4) {
+            for r in [0, 4] {
+                for c in 0..3 {
+                    // SDOT probe takes four vectors interleaved at 16-byte steps.
+                    let panel = |p: &Packed, base: usize| -> [i8; 128] {
+                        std::array::from_fn(|i| {
+                            padded_code(p, base + i / 16 % 4, c * 32 + i / 64 * 16 + i % 16)
+                        })
+                    };
+                    let (a, b) = (panel(&x, t), panel(&w, r));
+                    let dots: [i32; 16] = std::array::from_fn(|i| {
+                        (0..32)
+                            .map(|j| {
+                                let k = j / 16 * 64 + j % 16;
+                                a[k + i / 4 * 16] as i32 * b[k + i % 4 * 16] as i32
+                            })
+                            .sum()
+                    });
+                    #[cfg(target_arch = "aarch64")]
+                    {
+                        let mut native = [0; 16];
+                        // SAFETY: two complete 64-byte steps and sixteen output dots.
+                        unsafe {
+                            raw::i8g_probe_sdot4x4(a.as_ptr(), b.as_ptr(), 2, native.as_mut_ptr())
+                        };
+                        assert_eq!(native, dots);
+                    }
+                    for (i, dot) in dots.into_iter().enumerate() {
+                        let (u, v) = (t + i / 4, r + i % 4);
+                        if u < m {
+                            expected[u * 8 + v] += (dot as f32 * w.scale(v, c)) * x.scale(u, c);
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(bits(&reference), bits(&expected), "M={m}");
+        #[cfg(target_arch = "aarch64")]
+        gemm_blocked(
+            &x,
+            &w,
+            0..x.groups(),
+            0..1,
+            2,
+            Order::WeightFirst,
+            &mut vec![],
+            |t, n, y| {
+                assert_eq!(bits(y), bits(&expected[t * 8..(t + n) * 8]), "M={m}");
+            },
+        );
+    }
+}

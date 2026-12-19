@@ -642,7 +642,7 @@ fn moe(
         stats.activations += (ids.len() * s.hidden) as u64;
         cache.stream(b, &w.experts, &bins, stats, |id, up, down| {
             let jobs: Vec<_> = bins[id]
-                .chunks(8)
+                .chunks(mxfp4::GROUP)
                 .map(|group| mxfp4::Expert {
                     up,
                     down,
