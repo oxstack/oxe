@@ -76,6 +76,14 @@ impl Draft {
             }
         }
     }
+    // The prompt tail supplies the parent of the first generated seed.
+    // A restored context without this residual waits for its first decode.
+    pub fn prime(&mut self, pos: usize, hidden: &[f32]) {
+        if self.enabled() && pos > 0 && self.position.is_none() && self.pending == 0 {
+            draft_features(hidden, &mut self.parent);
+            self.position = Some(pos);
+        }
+    }
     pub fn enabled(&self) -> bool {
         self.bank.is_some() && (!self.auto || self.train)
     }
@@ -186,8 +194,7 @@ mod tests {
         d.mode(true);
         let bank = d.bank.clone().unwrap();
         let guard = bank.enter();
-        d.stage(SEED, &h, &logits);
-        d.settle(1);
+        d.prime(1, &h);
         assert!(d.propose(1, SEED, 1).is_none());
         // Unlisted seeds count as misses, never Adam steps. Discard a
         // representable suffix on every rewind. It must not advance publication.

@@ -4062,7 +4062,9 @@ margin_bytes = 1
     #[test]
     fn qwen4_draft_budget_needs_a_pack_and_charges_auto() {
         let model = long_context_config().models["demo"].clone();
-        let cost = |env| super::required_memory(&model, 0, true, env).unwrap();
+        let cost = |env: &std::collections::BTreeMap<String, String>| {
+            super::required_memory(&model, 0, true, env).unwrap()
+        };
         let mut env = std::collections::BTreeMap::new();
         let base = cost(&env);
         env.insert("OXE_QWEN4_ONLINE_DISTILL".into(), "auto".into());

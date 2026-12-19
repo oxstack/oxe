@@ -4107,6 +4107,9 @@ impl Qwen4Engine {
         quiet: bool,
         mut winner: Option<&mut u32>,
     ) -> Result<()> {
+        // Pause the shared idle worker for prefill as well as single-token decode.
+        let bank = self.vdraft.as_ref().and_then(|d| d.bank.clone());
+        let _active = bank.as_ref().and_then(|b| b.enter());
         self.bind_lookup();
         debug_assert!(winner.is_none() || (!quiet && tokens.len() == 1));
         if tokens.is_empty()
@@ -6909,6 +6912,9 @@ impl Engine for Qwen4Engine {
     fn set_distill_mode(&mut self, mode: FastMode) {
         if let Some(d) = &mut self.vdraft {
             d.mode(mode.is_fast());
+            if let Some(m) = self.mtp.as_ref().filter(|m| m.synced) {
+                d.prime(self.ctx.pos(), &m.pending_h);
+            }
         }
     }
     fn set_decode_mode(&mut self, mode: FastMode) {
@@ -7137,6 +7143,7 @@ impl Engine for Qwen4Engine {
     fn finish_decode(&mut self) {
         if let Some(d) = &mut self.vdraft {
             d.settle(self.ctx.pos());
+            d.reset();
         }
     }
     fn reset(&mut self) {
@@ -7203,12 +7210,6 @@ impl Engine for Qwen4Engine {
         Ok(winner)
     }
     fn decode(&mut self, token: u32) -> Result<&[f32]> {
-        let bank = self
-            .vdraft
-            .as_ref()
-            .filter(|d| d.enabled())
-            .and_then(|d| d.bank.clone());
-        let _active = bank.as_ref().and_then(|b| b.enter());
         self.prefill_inner(&[token], false, None)?;
         if let Some(d) = self.vdraft.as_mut().filter(|d| d.enabled()) {
             d.stage(token, &self.spec_hbuf, &self.logits);

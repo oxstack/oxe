@@ -1711,16 +1711,16 @@ impl OxeArcadeView {
             }))
             .child(label("Let local chats and agents take turns. Applies on the next engine start.", p.secondary))
             .child(label("Self-training drafter · NemoChonk and Qwen4", p.secondary))
-            .child(row().children([("Auto (fast only)",None),("On",Some(true)),("Off",Some(false))].map(|(name,choice)| {
-                key(p,name,self.settings.online_distill==choice,cx,move |v,_,_| {
-                    let _=v.save(|s|s.online_distill=choice);
+            .child(row().children([("Auto (fast only)", None), ("On", Some(true)), ("Off", Some(false))].map(|(name, choice)| {
+                key(p, name, self.settings.online_distill == choice, cx, move |v, _, _| {
+                    let _ = v.save(|s| s.online_distill = choice);
                 })
             })))
             .child(label("Requires a VTCM pack. Restart serving to apply. Stop serving before reset.", p.secondary))
-            .child(key(p,"Reset learned drafter",false,cx,|v,_,_|{
-                v.note=match oxe_control::settings::reset_drafter(){
-                    Ok(n)=>format!("Removed {n} cached drafter packs."),
-                    Err(e)=>format!("Could not reset learned drafter. {e}"),
+            .child(key(p, "Reset learned drafter", false, cx, |v, _, _| {
+                v.note = match oxe_control::settings::reset_drafter() {
+                    Ok(n) => format!("Removed {n} cached drafter packs."),
+                    Err(e) => format!("Could not reset learned drafter. {e}"),
                 };
             }))
             .child(self.tools(cx))
