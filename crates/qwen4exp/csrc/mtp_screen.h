@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #if defined(__AVX2__)
 #include <immintrin.h>
 #elif defined(__aarch64__)
@@ -13,29 +14,87 @@ namespace mtp_screen {
 // Quantize the query once per worker. Integer block dots are exact.
 struct Block {
     uint8_t bits[16];
-    float scale;
+    // Spend the low half of the FP32 scale on a third bit for lanes 0..15.
+    uint16_t residual;
+    uint16_t bf16;
+
+    float scale() const {
+        uint32_t raw = uint32_t(bf16) << 16;
+        float v;
+        std::memcpy(&v, &raw, sizeof(v));
+        return v;
+    }
 };
 static_assert(sizeof(Block) == 20);
 struct Query {
     int8_t x[64];
     float scale;
+    int bias, first_sum;
 };
 
-inline Block pack(const float *w) {
-    Block b{};
+// Six butterfly stages. H/8 is orthogonal, so rotate both sides of the dot.
+inline void rotate(const float *src, float *v, bool signs = true) {
+    // The sign at index 8*a+b is (-1)^popcount(a&b). This Walsh sign
+    // pattern has a flat transform, so even a constant input spreads evenly.
+    constexpr uint64_t negative = 0x963c5af066ccaa00ULL;
     for (int i = 0; i < 64; ++i)
-        b.scale += std::abs(w[i]);
-    // For a Gaussian block, mean absolute weight is about 0.8 sigma.
-    // Map the inner levels to roughly half a standard deviation.
-    b.scale *= 0.62f / 64;
+        v[i] = signs && ((negative >> i) & 1) ? -src[i] : src[i];
+    for (int step = 1; step < 64; step *= 2) {
+        for (int i = 0; i < 64; i += 2 * step) {
+            for (int j = i; j < i + step; ++j) {
+                float a = v[j], b = v[j + step];
+                v[j] = a + b;
+                v[j + step] = a - b;
+            }
+        }
+    }
+    for (int i = 0; i < 64; ++i)
+        v[i] *= 0.125f;
+}
+
+inline int code(float w, float scale) {
+    return w < 0 ? (w < -2 * scale ? 0 : 1) : (w > 2 * scale ? 3 : 2);
+}
+
+inline Block pack(const float *src) {
+    float w[64];
+    rotate(src, w);
+    float energy = 0;
+    for (float v : w)
+        energy += v * v;
+    // Integer-ratio Gaussian Lloyd-Max approximation, then fit the shared
+    // scale to the assigned levels by least squares. Only done at load.
+    float scale = 0.498f * std::sqrt(energy / 64);
+    for (int pass = 0; pass < 2; ++pass) {
+        float xy = 0, yy = 0;
+        for (int i = 0; i < 64; ++i) {
+            float level = 2 * code(w[i], scale) - 3;
+            if (i < 16)
+                level += w[i] > level * scale ? 0.5f : -0.5f;
+            xy += w[i] * level;
+            yy += level * level;
+        }
+        scale = xy / yy;
+    }
+    Block b{};
+    uint32_t raw;
+    std::memcpy(&raw, &scale, sizeof(raw));
+    b.bf16 = (raw + 0x8000u) >> 16;
+    scale = b.scale();
     for (int i = 0; i < 64; ++i) {
-        int code = w[i] < 0 ? (w[i] < -2 * b.scale ? 0 : 1) : (w[i] > 2 * b.scale ? 3 : 2);
-        b.bits[i % 16] |= code << (2 * (i / 16));
+        int c = code(w[i], scale);
+        b.bits[i % 16] |= c << (2 * (i / 16));
+        if (i < 16 && w[i] > (2 * c - 3) * scale)
+            b.residual |= 1u << i;
     }
     return b;
 }
 
-inline Query prepare(const float *x) {
+inline Query prepare(const float *src, bool rotated = true, bool signs = true) {
+    float v[64];
+    if (rotated)
+        rotate(src, v, signs);
+    const float *x = rotated ? v : src;
     Query q{};
     float peak = 0;
     for (int i = 0; i < 64; ++i)
@@ -45,34 +104,58 @@ inline Query prepare(const float *x) {
         for (int i = 0; i < 64; ++i)
             q.x[i] = std::isfinite(x[i]) ? (int8_t)std::clamp(std::round(x[i] / q.scale), -127.f, 127.f) : 0;
     }
+    for (int8_t z : q.x)
+        q.bias += 3 * z;
+    for (int i = 0; i < 16; ++i)
+        q.first_sum += q.x[i];
     return q;
 }
 
-inline int scalar(const Block &b, const Query &q) {
+// In half-scale units the first plane has levels -7,-5,...,7.
+// The other planes use -6,-2,2,6. Maximum absolute dot is 50800.
+template <bool refined = false>
+inline int scalar2(const uint8_t *codes, const Query &q, uint16_t residual = 0) {
     int s = 0;
     for (int i = 0; i < 64; ++i)
-        s += (2 * ((b.bits[i % 16] >> (2 * (i / 16))) & 3) - 3) * q.x[i];
+        s += (2 * ((codes[i % 16] >> (2 * (i / 16))) & 3) - 3) * q.x[i];
+    if constexpr (refined) {
+        s *= 2;
+        for (int i = 0; i < 16; ++i)
+            s += ((residual >> i) & 1 ? 1 : -1) * q.x[i];
+    }
     return s;
 }
 
-inline int dot(const Block &b, const Query &q) {
+template <bool refined = false>
+inline int dot2(const uint8_t *codes, const Query &q, uint16_t residual = 0) {
+#if defined(__AVX2__) || defined(__aarch64__)
+    static constexpr uint8_t mask[] = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
+#endif
 #if defined(__AVX2__)
-    __m128i p = _mm_loadu_si128((const __m128i *)b.bits);
+    __m128i p = _mm_loadu_si128((const __m128i *)codes);
     __m256i bits = _mm256_set_m128i(_mm_srli_epi16(p, 2), p);
     __m256i sum = _mm256_setzero_si256();
     for (int j = 0; j < 2; ++j) {
-        __m256i w = _mm256_sub_epi8(_mm256_and_si256(_mm256_slli_epi16(bits, 1), _mm256_set1_epi8(6)),
-                                    _mm256_set1_epi8(3));
+        // Codes are unsigned. Subtract the zero point once per dot.
+        __m256i w = _mm256_and_si256(bits, _mm256_set1_epi8(3));
         __m256i x = _mm256_loadu_si256((const __m256i *)(q.x + 32 * j));
-        sum = _mm256_add_epi16(sum, _mm256_maddubs_epi16(_mm256_abs_epi8(w), _mm256_sign_epi8(x, w)));
+        sum = _mm256_add_epi16(sum, _mm256_maddubs_epi16(w, x));
         bits = _mm256_srli_epi16(bits, 4);
     }
     __m128i s = _mm_add_epi16(_mm256_castsi256_si128(sum), _mm256_extracti128_si256(sum, 1));
+    if constexpr (refined) {
+        // Expand the extra bits, then merge before horizontal reduction.
+        __m128i bytes = _mm_shuffle_epi8(_mm_cvtsi32_si128(residual), _mm_set_epi64x(0x0101010101010101LL, 0));
+        __m128i masks = _mm_loadu_si128((const __m128i *)mask);
+        __m128i pos = _mm_cmpeq_epi8(_mm_and_si128(bytes, masks), masks);
+        __m128i extra = _mm_maddubs_epi16(_mm_and_si128(pos, _mm_set1_epi8(1)), _mm_loadu_si128((const __m128i *)q.x));
+        s = _mm_add_epi16(_mm_add_epi16(s, s), extra);
+    }
     s = _mm_madd_epi16(s, _mm_set1_epi16(1));
     s = _mm_hadd_epi32(s, s);
-    return _mm_cvtsi128_si32(_mm_hadd_epi32(s, s));
+    return 2 * _mm_cvtsi128_si32(_mm_hadd_epi32(s, s)) - (refined ? 2 * q.bias + q.first_sum : q.bias);
 #elif defined(__aarch64__)
-    uint8x16_t p = vld1q_u8(b.bits);
+    uint8x16_t p = vld1q_u8(codes);
     int32x4_t s = vdupq_n_s32(0);
     for (int j = 0; j < 4; ++j) {
         int8x16_t w = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(vshlq_n_u8(p, 1), vdupq_n_u8(6))), vdupq_n_s8(3));
@@ -85,10 +168,24 @@ inline int dot(const Block &b, const Query &q) {
 #endif
         p = vshrq_n_u8(p, 2);
     }
+    if constexpr (refined) {
+        uint8x16_t bytes = vcombine_u8(vdup_n_u8(residual), vdup_n_u8(residual >> 8));
+        uint8x16_t pos = vtstq_u8(bytes, vld1q_u8(mask));
+        int8x16_t x = vld1q_s8(q.x);
+        return 2 * vaddvq_s32(s) + vaddlvq_s8(vbslq_s8(pos, x, vnegq_s8(x)));
+    }
     return vaddvq_s32(s);
 #else
-    return scalar(b, q);
+    return scalar2<refined>(codes, q, residual);
 #endif
+}
+
+inline int scalar(const Block &b, const Query &q) {
+    return scalar2<true>(b.bits, q, b.residual);
+}
+
+inline int dot(const Block &b, const Query &q) {
+    return dot2<true>(b.bits, q, b.residual);
 }
 
 inline void score(const Block *rows, const float *x, int blocks, int first, int end, float *y) {
@@ -99,7 +196,7 @@ inline void score(const Block *rows, const float *x, int blocks, int first, int 
         float s = 0;
         for (int i = 0; i < blocks; ++i) {
             const auto &b = rows[r * blocks + i];
-            s += dot(b, q[i]) * (q[i].scale * b.scale);
+            s += dot(b, q[i]) * (q[i].scale * 0.5f * b.scale());
         }
         y[r] = s;
     }

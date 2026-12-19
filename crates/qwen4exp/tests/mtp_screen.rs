@@ -6,7 +6,7 @@ fn check(full: bool) {
     let dir = tempfile::tempdir().unwrap();
     let exe = dir.path().join("mtp-screen");
     let mut build = Command::new("g++");
-    build.args(["-std=c++17", "-O3", "-fopenmp"]);
+    build.args(["-std=c++17", "-O3", "-fopenmp", "-ffp-contract=off"]);
     if std::is_x86_feature_detected!("avx2") {
         build.arg("-mavx2");
     }
@@ -21,7 +21,13 @@ fn check(full: bool) {
     if full {
         run.arg("full");
     }
-    assert!(run.env("OMP_NUM_THREADS", "8").status().unwrap().success());
+    assert!(run
+        .env("OMP_NUM_THREADS", "8")
+        .env("OMP_PROC_BIND", "true")
+        .env("OMP_PLACES", "cores")
+        .status()
+        .unwrap()
+        .success());
 }
 
 #[test]
