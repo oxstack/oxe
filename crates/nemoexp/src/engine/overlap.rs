@@ -1,4 +1,3 @@
-use super::Lane;
 use crate::descriptor::Mixer;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -64,7 +63,6 @@ impl Bucket {
 
 pub(crate) struct Schedule<'a> {
     pub overlap: bool,
-    pub lane: Option<&'a Lane>,
     bucket: Option<&'a mut Bucket>,
 }
 
@@ -84,11 +82,7 @@ impl Controller {
         mixer: Mixer,
         verifying: bool,
     ) -> Schedule<'a> {
-        let lane = shared.lane.as_ref().filter(|_| rows <= 2);
-        let mode = match (shared.expert_overlap, lane) {
-            (Mode::Off, Some(l)) => l.mode,
-            (mode, _) => mode,
-        };
+        let mode = shared.expert_overlap;
         let eligible = rows <= 8 || (verifying && rows <= super::MAX_VERIFY_ROWS);
         let mut overlap = mode == Mode::On && eligible;
         let bucket = if mode == Mode::Auto && eligible {
@@ -106,11 +100,7 @@ impl Controller {
         } else {
             None
         };
-        Schedule {
-            overlap,
-            lane,
-            bucket,
-        }
+        Schedule { overlap, bucket }
     }
 }
 

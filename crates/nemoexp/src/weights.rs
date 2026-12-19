@@ -1120,6 +1120,9 @@ impl Files {
                     hash.update(b":cpu-expert-fallback");
                 }
                 runtime = Some(rt);
+                if runtime.as_ref().is_some_and(|rt| rt.dsa) {
+                    hash.update(b":dsa25-f16-v1");
+                }
                 for &(b, name, _, _) in &placements {
                     selected.entry(b).or_insert_with(Vec::new).push(name);
                 }
@@ -1549,13 +1552,22 @@ pub(crate) fn compact() -> Result<DenseQuantMode> {
     dense_mode(value.as_deref().map(|v| v.to_str().unwrap_or_default()))
 }
 
+// Bounded OXVD file + decoded payload + standalone DMA mapping and shortlist.
+fn draft_budget(requested: bool) -> u64 {
+    if cfg!(feature = "npu-prefill") && requested {
+        24 << 20
+    } else {
+        0
+    }
+}
 fn inspect_mode(path: &Path, mode: DenseQuantMode, hmx: Option<HmxPlan>) -> Result<u64> {
     let (files, desc) = Files::open(path)?;
     Ok(files.build_plan(&desc, NANO, false, mode, hmx, None)?.bytes)
 }
 
 pub fn inspect(path: &Path) -> Result<u64> {
-    inspect_mode(path, compact()?, configured_plan()?)
+    Ok(inspect_mode(path, compact()?, configured_plan()?)?
+        + draft_budget(std::env::var_os("OXE_NEMO_VTCM_DRAFTER").is_some()))
 }
 
 /// Estimate resident bytes using only the environment passed to the server child.
@@ -1567,7 +1579,8 @@ pub fn inspect_with_env(path: &Path, environment: &BTreeMap<String, String>) -> 
         accelerator(environment.get("OXE_NEMO_HMX_PREFILL").map(String::as_str))?,
         |k| environment.get(k).cloned(),
     )?;
-    Ok(files.build_plan(&desc, NANO, false, mode, hmx, None)?.bytes)
+    Ok(files.build_plan(&desc, NANO, false, mode, hmx, None)?.bytes
+        + draft_budget(environment.contains_key("OXE_NEMO_VTCM_DRAFTER")))
 }
 
 pub(crate) const CHUNK: usize = 8192;
@@ -1625,7 +1638,13 @@ pub(crate) fn load(path: &Path, ctx: usize, avail: u64, grow: bool) -> Result<(P
         hmx.is_some(),
         estimate.mixer_tile,
     );
-    let slots = slots(estimate.bytes + scratch, initial(ctx, grow), avail);
+    let slots = slots(
+        estimate.bytes
+            + scratch
+            + draft_budget(std::env::var_os("OXE_NEMO_VTCM_DRAFTER").is_some()),
+        initial(ctx, grow),
+        avail,
+    );
     if slots < 80 {
         return Err("insufficient memory for Nano and context".into());
     }
