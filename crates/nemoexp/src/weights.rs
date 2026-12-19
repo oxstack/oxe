@@ -366,8 +366,8 @@ pub(crate) struct Matrix {
     kind: Kind,
     data: Vec<u8>,
     scales: Vec<u8>,
-    cols: usize,
-    rows: usize,
+    pub(crate) cols: usize,
+    pub(crate) rows: usize,
 }
 // A single lane writes directly into its returned row. Wider kernels
 // share one interleaved scratch and reuse the deinterleaved rows.
@@ -411,7 +411,7 @@ impl Buffers {
 }
 
 impl Matrix {
-    fn row(&self, i: usize, out: &mut [f32]) {
+    pub(crate) fn row(&self, i: usize, out: &mut [f32]) {
         let start = i * self.cols;
         match self.kind {
             Kind::Fp8 => {
@@ -550,7 +550,45 @@ pub(crate) struct Weights {
     pub v: HashMap<String, Row>,
     pub experts: Vec<Expert>,
 }
+#[derive(Clone, Copy)]
+pub(crate) enum Accelerator {
+    Device,
+    Emu,
+}
+
+fn accelerator(value: Option<&str>) -> Result<Option<Accelerator>> {
+    match value.unwrap_or("off").trim().to_ascii_lowercase().as_str() {
+        "0" | "false" | "off" => Ok(None),
+        "1" | "true" | "on" => Ok(Some(Accelerator::Device)),
+        "emu" => Ok(Some(Accelerator::Emu)),
+        _ => Err("invalid OXE_NEMO_HMX_PREFILL".into()),
+    }
+}
+#[test]
+fn hmx_flag_values() {
+    for v in [None, Some("0"), Some("off"), Some("false")] {
+        assert!(accelerator(v).unwrap().is_none());
+    }
+    for v in ["1", "true", "on"] {
+        assert!(matches!(
+            accelerator(Some(v)),
+            Ok(Some(Accelerator::Device))
+        ));
+    }
+    assert!(matches!(
+        accelerator(Some("emu")),
+        Ok(Some(Accelerator::Emu))
+    ));
+    assert!(accelerator(Some("auto")).is_err());
+}
+
+fn configured() -> Result<Option<Accelerator>> {
+    accelerator(std::env::var("OXE_NEMO_HMX_PREFILL").ok().as_deref())
+}
+
 pub(crate) struct Plan {
+    #[cfg(feature = "npu-prefill")]
+    pub hmx: Option<crate::hmx::Slot>,
     // Routed expert packs are independent of dense quantization, unlike snapshots.
     pub checkpoint_fingerprint: [u8; 32],
     pub fingerprint: [u8; 32],
@@ -570,6 +608,7 @@ enum Transform {
 }
 use Transform::*;
 impl Files {
+    #[cfg(any(test, feature = "testkit"))]
     pub(crate) fn plan(
         &self,
         desc: &Descriptor,
@@ -577,11 +616,48 @@ impl Files {
         load: bool,
         dense: DenseQuantMode,
     ) -> Result<Plan> {
+        self.plan_with(desc, s, load, dense, None)
+    }
+    pub(crate) fn plan_with(
+        &self,
+        desc: &Descriptor,
+        s: Shape,
+        load: bool,
+        dense: DenseQuantMode,
+        accelerator: Option<Accelerator>,
+    ) -> Result<Plan> {
         let mut hash = blake3::Hasher::new();
         hash.update(b"Nano plan v1");
         hash.update(&self.fingerprint);
         hash.update(dense.name().as_bytes());
+        #[cfg(not(feature = "npu-prefill"))]
+        if accelerator.is_some() {
+            return Err("Nano HMX requires npu-prefill".into());
+        }
+        #[cfg(feature = "npu-prefill")]
+        let mut hmx_bytes = 0;
+        #[cfg(feature = "npu-prefill")]
+        let mut selected = HashMap::new();
+        #[cfg(feature = "npu-prefill")]
+        let mut runtime = None;
+        #[cfg(feature = "npu-prefill")]
+        if let Some(mode) = accelerator {
+            hash.update(b"hmx-w8a8:kblk512:fwht64:min64:tile512:v2");
+            hmx_bytes = crate::hmx::planned(desc, s) as u64;
+            if load {
+                runtime = Some(crate::hmx::HmxRuntime::open(
+                    matches!(mode, Accelerator::Emu),
+                    desc,
+                    s,
+                )?);
+                for (b, name, _, _) in crate::hmx::matrices(desc, s) {
+                    selected.entry(b).or_insert_with(Vec::new).push(name);
+                }
+            }
+        }
         let mut plan = Plan {
+            #[cfg(feature = "npu-prefill")]
+            hmx: None,
             checkpoint_fingerprint: self.fingerprint,
             fingerprint: *hash.finalize().as_bytes(),
             blocks: vec![],
@@ -707,6 +783,27 @@ impl Files {
                 };
                 let rank = (self.st && matches!(op, Rank)).then_some(s.heads);
 
+                #[cfg(feature = "npu-prefill")]
+                if let (Some(rt), Some(&name)) = (
+                    &mut runtime,
+                    selected
+                        .get(&b)
+                        .and_then(|names| names.iter().find(|&&n| n == key)),
+                ) {
+                    // Pack before rank permutation and before CPU quantization
+                    // consumes the source. Rotated modes normally stream it.
+                    if m.data.is_empty() {
+                        m.data = t.span.read(false)?;
+                    }
+                    if let Some(q) = scale.filter(|_| m.scales.is_empty()) {
+                        m.scales = q.span.read(false)?;
+                    }
+                    rt.add(b, name, &m, rank)?;
+                    if policy == MatrixPolicy::Rotated {
+                        m.data = vec![];
+                        m.scales = vec![];
+                    }
+                }
                 if policy == MatrixPolicy::Q5Had {
                     let stride = c / 32 * crate::q5::BYTES;
                     let mut data = vec![0; bytes];
@@ -904,6 +1001,17 @@ impl Files {
             }
             plan.blocks.push((block, w));
         }
+        #[cfg(feature = "npu-prefill")]
+        {
+            plan.bytes = plan
+                .bytes
+                .checked_add(hmx_bytes)
+                .ok_or("HMX plan overflow")?;
+            if let Some(rt) = runtime {
+                rt.check(desc, s)?;
+                plan.hmx = Some(std::sync::Mutex::new(Some(rt)));
+            }
+        }
         Ok(plan)
     }
 }
@@ -925,19 +1033,23 @@ fn compact() -> Result<DenseQuantMode> {
     dense_mode(value.as_deref().map(|v| v.to_str().unwrap_or_default()))
 }
 
-fn inspect_mode(path: &Path, mode: DenseQuantMode) -> Result<u64> {
+fn inspect_mode(path: &Path, mode: DenseQuantMode, hmx: Option<Accelerator>) -> Result<u64> {
     let (files, desc) = Files::open(path)?;
-    Ok(files.plan(&desc, NANO, false, mode)?.bytes)
+    Ok(files.plan_with(&desc, NANO, false, mode, hmx)?.bytes)
 }
 
 pub fn inspect(path: &Path) -> Result<u64> {
-    inspect_mode(path, compact()?)
+    inspect_mode(path, compact()?, configured()?)
 }
 
 /// Estimate resident bytes using only the environment passed to the server child.
 pub fn inspect_with_env(path: &Path, environment: &BTreeMap<String, String>) -> Result<u64> {
     let mode = dense_mode(environment.get("OXE_NEMO_DENSE_QUANT").map(String::as_str))?;
-    inspect_mode(path, mode)
+    inspect_mode(
+        path,
+        mode,
+        accelerator(environment.get("OXE_NEMO_HMX_PREFILL").map(String::as_str))?,
+    )
 }
 
 pub(crate) const CHUNK: usize = 8192;
@@ -959,7 +1071,8 @@ pub(crate) fn load(path: &Path, ctx: usize, avail: u64, grow: bool) -> Result<(P
     }
     let (files, desc) = Files::open(path)?;
     let compact = compact()?;
-    let bytes = files.plan(&desc, NANO, false, compact)?.bytes;
+    let hmx = configured()?;
+    let bytes = files.plan_with(&desc, NANO, false, compact, hmx)?.bytes;
     // One shared cache lock serializes forwards. Reserve wide scratch before
     // sizing LFU, so no live hotset has to be shrunk for a prompt. Include
     // concurrent projections, staged routes, reader conversion and GEMM panels.
@@ -982,7 +1095,7 @@ pub(crate) fn load(path: &Path, ctx: usize, avail: u64, grow: bool) -> Result<(P
     if slots < 80 {
         return Err("insufficient memory for Nano and context".into());
     }
-    Ok((files.plan(&desc, NANO, true, compact)?, slots))
+    Ok((files.plan_with(&desc, NANO, true, compact, hmx)?, slots))
 }
 
 #[cfg(test)]
@@ -1144,5 +1257,15 @@ fn q5_policy() {
                 );
             }
         }
+    }
+}
+
+#[cfg(all(test, feature = "npu-prefill"))]
+impl Matrix {
+    pub(crate) fn set_test_weights(&mut self, w: &[f32]) {
+        self.data = w
+            .iter()
+            .flat_map(|&v| bf16::from_f32(v).to_le_bytes())
+            .collect();
     }
 }

@@ -31,6 +31,8 @@ pub struct NemoShared {
     batch: usize,
     arena: Mutex<Arena>,
     available: fn() -> Option<u64>,
+    #[cfg(feature = "npu-prefill")]
+    pub(crate) hmx: Option<crate::hmx::Slot>,
 }
 impl NemoShared {
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, Arena>> {
@@ -224,7 +226,11 @@ impl NemoSession {
             Some(&plan),
             crate::cache::MtpSlots::configured(max_depth)?,
         )?;
+        #[cfg(feature = "npu-prefill")]
+        let mut plan = plan;
         let shared = Arc::new(NemoShared {
+            #[cfg(feature = "npu-prefill")]
+            hmx: plan.hmx.take(),
             plan,
             pool,
             shape: s,
@@ -639,6 +645,23 @@ impl NemoSession {
         let shared = self.graph.shared.clone();
         let mut arena = shared.lock()?;
         self.ensure(&mut arena, tokens.len())?;
+        #[cfg(feature = "npu-prefill")]
+        let _stream = if prefilling && tokens.len().min(shared.batch) >= crate::hmx::MIN_ROWS {
+            match shared
+                .hmx
+                .as_ref()
+                .map(crate::hmx::Stream::start)
+                .transpose()
+            {
+                Ok(guard) => guard,
+                Err(e) => {
+                    self.reset();
+                    return Err(e);
+                }
+            }
+        } else {
+            None
+        };
         // Only one forward owns the arena. Park large reusable buffers
         // here between calls so idle sessions do not multiply the budget.
         let wide = prefilling && tokens.len() > 8;

@@ -73,10 +73,15 @@ fn read(streams: &[[Row; 3]], a: &Row, r: Option<&Row>) -> (Batch, Batch) {
     }
     (x, short)
 }
-fn write(streams: &mut [[Row; 3]], x: Batch, m: &Row, w: &Row) {
+fn write(
+    streams: &mut [[Row; 3]],
+    x: impl IntoIterator<Item = impl AsRef<[f32]>>,
+    m: &Row,
+    w: &Row,
+) {
     for (rows, v) in streams.iter_mut().zip(x) {
         for i in 0..3 {
-            for (a, b) in rows[i].iter_mut().zip(&v) {
+            for (a, b) in rows[i].iter_mut().zip(v.as_ref()) {
                 *a = m[i] * *a + w[i] * b
             }
         }
@@ -213,6 +218,81 @@ fn reflect_project(state: &mut [f32], key: &[f32], diff: &[f32], next: &[f32], o
 }
 
 impl Gdp {
+    #[cfg(feature = "npu-prefill")]
+    fn run_hmx(
+        &mut self,
+        w: &Weights,
+        s: Shape,
+        x: &Batch,
+        scratch: &mut GdpScratch,
+        layer: crate::hmx::Layer<'_>,
+        stats: &mut Stats,
+    ) -> Result<()> {
+        let start = Instant::now();
+        let rows = x.len();
+        let width = s.heads * s.dv;
+        scratch
+            .raw
+            .resize(rows * s.heads * (4 * s.dk + 3 * s.dv), 0.);
+        scratch.gate.resize(rows * width, 0.);
+        let [_, _, _, _, a_buf, b_buf] = &mut scratch.buffers;
+        let (result, (mut alpha, mut beta)) = rayon::join(
+            || layer.gdp(x, &mut scratch.raw, &mut scratch.gate, stats),
+            || {
+                let input = crate::q8::Shared::new(x);
+                (
+                    w.m["ssm_alpha"].shared_buffered(&input, a_buf),
+                    w.m["ssm_beta"].shared_buffered(&input, b_buf),
+                )
+            },
+        );
+        result?;
+        stats.gdp_proj_ns += start.elapsed().as_nanos();
+        let start = Instant::now();
+        let bias = &w.v["ssm_dt.bias"];
+        let decay_scale = &w.v["ssm_a"];
+        scratch
+            .gate
+            .par_chunks_mut(width)
+            .zip(alpha.par_iter_mut())
+            .zip(beta.par_iter_mut())
+            .for_each(|((g, a), b)| {
+                for v in g {
+                    *v *= sig(*v)
+                }
+                for (j, y) in a.iter_mut().enumerate() {
+                    let t = *y + bias[j];
+                    *y = ((t.max(0.) + (-t.abs()).exp().ln_1p()) * decay_scale[j]).exp();
+                }
+                for y in b {
+                    *y = sig(*y)
+                }
+            });
+        stats.gdp_glue_ns += start.elapsed().as_nanos();
+        self.flat_scan(w, s, scratch, &alpha, &beta, stats);
+        let start = Instant::now();
+        let scales = &w.v["ssm_norm"];
+        scratch
+            .gate
+            .par_chunks_mut(width)
+            .enumerate()
+            .for_each(|(t, g)| {
+                for (h, o) in g.chunks_mut(s.dv).enumerate() {
+                    let src = &scratch.heads[(h * rows + t) * s.dv..];
+                    for (a, &v) in o.iter_mut().zip(src) {
+                        *a *= v;
+                    }
+                    norm(o, &scales[h * s.dv..], None);
+                }
+            });
+        stats.gdp_glue_ns += start.elapsed().as_nanos();
+        let start = Instant::now();
+        // The convolution already committed the last three rows. Reuse raw
+        // for the final projection until the stream write consumes it.
+        layer.output(&scratch.gate, width, &mut scratch.raw[..rows * s.d], stats)?;
+        stats.gdp_proj_ns += start.elapsed().as_nanos();
+        Ok(())
+    }
     fn flat_scan(
         &mut self,
         w: &Weights,
@@ -916,6 +996,10 @@ fn ffn(w: &Weights, x: &Batch, shared: bool, stats: &mut Stats) -> Batch {
         ("ffn_up", "ffn_down")
     };
     let mut h = w.m[up].apply(x);
+    activate(&mut h, shared, stats);
+    w.m[down].apply(&h)
+}
+fn activate(h: &mut Batch, shared: bool, stats: &mut Stats) {
     h.par_iter_mut().for_each(|row| {
         row.par_iter_mut()
             .with_min_len(512)
@@ -927,12 +1011,11 @@ fn ffn(w: &Weights, x: &Batch, shared: bool, stats: &mut Stats) -> Batch {
         } else {
             &mut stats.dense_ffn
         };
-        for row in &h {
+        for row in h.iter() {
             counts[0] += row.iter().filter(|&&v| v == 0.).count() as u64;
             counts[1] += row.len() as u64;
         }
     }
-    w.m[down].apply(&h)
 }
 pub(crate) const MIXER_TILE: usize = 512;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -981,6 +1064,8 @@ fn route(
 }
 
 fn merge_mixer(stats: &mut Stats, timing: &Stats) {
+    stats.hmx_dsp_ns += timing.hmx_dsp_ns;
+    stats.hmx_marshal_ns += timing.hmx_marshal_ns;
     stats.shared_ffn_ns += timing.shared_ffn_ns;
     if stats.detail {
         for (dst, n) in stats.shared_ffn.iter_mut().zip(timing.shared_ffn) {
@@ -1313,42 +1398,87 @@ impl Graph {
             let v = &w.v;
             let compact = self.shared.plan.dense != crate::weights::DenseQuantMode::Bf16;
             let mut stage = DsaStage::default();
-            let mut mix = |streams: &mut [[Row; 3]], x: Batch, stats: &mut Stats| {
-                let x = normalized(x, &v["attn_norm"]);
-                let begin = Instant::now();
-                let y = match block.mixer {
-                    Mixer::Gdp => gdp[b].run(
-                        w,
-                        s,
-                        &x,
-                        &mut journal[b],
-                        &mut self.gdp_buffers,
-                        base.map(|v| &v[b]),
-                        stats,
-                    ),
-                    Mixer::Dsa => self.kv[b].run(w, s, &x, stats, &mut stage),
-                };
-                match block.mixer {
-                    Mixer::Gdp => stats.gdp += begin.elapsed(),
-                    Mixer::Dsa => stats.dsa += begin.elapsed(),
+            #[cfg(feature = "npu-prefill")]
+            let hmx = self
+                .shared
+                .hmx
+                .as_ref()
+                .filter(|_| prefilling && streams.len() >= crate::hmx::MIN_ROWS)
+                .map(|rt| crate::hmx::Layer(rt, b));
+            #[cfg(feature = "npu-prefill")]
+            let accelerated = hmx.is_some();
+            #[cfg(not(feature = "npu-prefill"))]
+            let accelerated = false;
+            // Use the same overlapping expert sweep even for a single HMX tile.
+            let tiled = prefilling && (streams.len() > self.tile || accelerated);
+            let tile_ffn = |x: &Batch, shared: bool, stats: &mut Stats| -> Result<Batch> {
+                #[cfg(feature = "npu-prefill")]
+                if let Some(layer) = hmx.filter(|_| x.len() >= crate::hmx::MIN_ROWS) {
+                    let (up, down) = if shared {
+                        ("ffn_up_shexp", "ffn_down_shexp")
+                    } else {
+                        ("ffn_up", "ffn_down")
+                    };
+                    let mut h = layer.project_one(up, x, stats)?;
+                    activate(&mut h, shared, stats);
+                    return layer.project_one(down, &h, stats);
                 }
-                write(streams, y, &v["hc_attn_mix"], &v["hc_attn_write"]);
+                Ok(ffn(w, x, shared, stats))
+            };
+            let ffn_input = |streams: &[[Row; 3]]| {
                 if block.ffn == Ffn::None {
                     return vec![];
                 }
                 normalized(read(streams, &v["hc_ffn_read"], None).0, &v["ffn_norm"])
             };
-            if prefilling && streams.len() > self.tile {
+            let mut mix =
+                |streams: &mut [[Row; 3]], x: Batch, stats: &mut Stats| -> Result<Batch> {
+                    let x = normalized(x, &v["attn_norm"]);
+                    let begin = Instant::now();
+                    #[cfg(feature = "npu-prefill")]
+                    if let Some(layer) =
+                        hmx.filter(|_| block.mixer == Mixer::Gdp && x.len() >= crate::hmx::MIN_ROWS)
+                    {
+                        gdp[b].run_hmx(w, s, &x, &mut self.gdp_buffers, layer, stats)?;
+                        stats.gdp += begin.elapsed();
+                        write(
+                            streams,
+                            self.gdp_buffers.raw[..x.len() * s.d].chunks_exact(s.d),
+                            &v["hc_attn_mix"],
+                            &v["hc_attn_write"],
+                        );
+                        return Ok(ffn_input(streams));
+                    }
+                    let y = match block.mixer {
+                        Mixer::Gdp => gdp[b].run(
+                            w,
+                            s,
+                            &x,
+                            &mut journal[b],
+                            &mut self.gdp_buffers,
+                            base.map(|v| &v[b]),
+                            stats,
+                        ),
+                        Mixer::Dsa => self.kv[b].run(w, s, &x, stats, &mut stage),
+                    };
+                    match block.mixer {
+                        Mixer::Gdp => stats.gdp += begin.elapsed(),
+                        Mixer::Dsa => stats.dsa += begin.elapsed(),
+                    }
+                    write(streams, y, &v["hc_attn_mix"], &v["hc_attn_write"]);
+                    Ok(ffn_input(streams))
+                };
+            if tiled {
                 let cancel = self.cancel.as_deref();
                 let tile = self.tile;
                 if block.ffn != Ffn::Moe {
                     for chunk in streams.chunks_mut(tile) {
                         check_cancel(cancel)?;
                         let x = read(chunk, &v["hc_attn_read"], None).0;
-                        let h = mix(chunk, x, &mut self.stats);
+                        let h = mix(chunk, x, &mut self.stats)?;
                         if block.ffn == Ffn::Dense {
                             let start = Instant::now();
-                            let y = ffn(w, &h, false, &mut self.stats);
+                            let y = tile_ffn(&h, false, &mut self.stats)?;
                             self.stats.dense_ffn_ns += start.elapsed().as_nanos();
                             write(chunk, y, &v["hc_ffn_mix"], &v["hc_ffn_write"]);
                         }
@@ -1403,9 +1533,9 @@ impl Graph {
                         for chunk in streams.chunks_mut(tile) {
                             check_cancel(cancel)?;
                             let x = read(chunk, &v["hc_attn_read"], None).0;
-                            let h = mix(chunk, x, &mut timing);
+                            let h = mix(chunk, x, &mut timing)?;
                             let start = Instant::now();
-                            shared.extend(ffn(w, &h, true, &mut timing));
+                            shared.extend(tile_ffn(&h, true, &mut timing)?);
                             timing.shared_ffn_ns += start.elapsed().as_nanos();
                             #[cfg(test)]
                             if self.cancel_after_tile {
@@ -1431,7 +1561,8 @@ impl Graph {
                 continue;
             }
             let (x, r) = read(&streams, &v["hc_attn_read"], v.get("hc_moe_read"));
-            let mixer = |stats: &mut Stats| mix(&mut streams, x, stats);
+            let mixer =
+                |stats: &mut Stats| mix(&mut streams, x, stats).expect("CPU mixer is infallible");
             let y = match block.ffn {
                 Ffn::None => {
                     mixer(&mut self.stats);

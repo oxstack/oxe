@@ -184,6 +184,11 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_NEMO_ROUTE_TRACE", Kind::Any),
     ("OXE_NEMO_PREFILL_BATCH", Kind::Uint(8, 4096)),
     (
+        "OXE_NEMO_HMX_PREFILL",
+        Kind::Word(&["0", "false", "off", "1", "true", "on", "emu"]),
+    ),
+    ("OXE_NEMO_PREFILL_BATCH", Kind::Uint(8, 1024)),
+    (
         "OXE_NEMO_DRAFT_CONF",
         Kind::Check(|v| {
             v.parse::<f32>()
