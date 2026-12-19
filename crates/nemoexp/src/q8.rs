@@ -173,17 +173,20 @@ impl<'a> Shared<'a> {
     pub fn apply(&self, w: &Packed, rows: usize) -> Batch {
         self.project(w, rows, &mut Default::default())
     }
+    pub(crate) fn blocks(&self) -> &[Block] {
+        self.blocks.get_or_init(|| {
+            self.rows
+                .iter()
+                .flat_map(|row| row.as_chunks::<32>().0.iter().map(Block::quant))
+                .collect()
+        })
+    }
     pub fn project(&self, w: &Packed, rows: usize, buffers: &mut crate::weights::Buffers) -> Batch {
         if self.rows.is_empty() {
             return vec![];
         }
         let k = self.rows[0].len() / 32;
-        let blocks = self.blocks.get_or_init(|| {
-            self.rows
-                .iter()
-                .flat_map(|row| row.as_chunks::<32>().0.iter().map(Block::quant))
-                .collect()
-        });
+        let blocks = self.blocks();
         if self.rows.len() > 8 {
             #[cfg(target_arch = "aarch64")]
             if self.rows.len() >= 16 && std::arch::is_aarch64_feature_detected!("i8mm") {
@@ -310,7 +313,7 @@ fn blocked(blocks: &[Block], k: usize, w: &Packed, rows: usize) -> Batch {
         });
     crate::weights::Buffers::default().finish(flat, width)
 }
-struct QuantizedBatch<'a, const B: usize>([&'a [Block]; B]);
+pub(crate) struct QuantizedBatch<'a, const B: usize>(pub(crate) [&'a [Block]; B]);
 impl<const B: usize> QuantizedBatch<'_, B> {
     fn scalar(&self, w: &Packed, row: usize) -> [f32; B] {
         let mut sum = [0.; B];
@@ -340,7 +343,7 @@ impl<const B: usize> QuantizedBatch<'_, B> {
             .for_each(|(i, dst)| self.tile(w, 4 * i, dst));
         buffers.finish(flat, B)
     }
-    fn tile(&self, w: &Packed, offset: usize, dst: &mut [[f32; B]]) {
+    pub(crate) fn tile(&self, w: &Packed, offset: usize, dst: &mut [[f32; B]]) {
         #[cfg(target_arch = "aarch64")]
         let neon = use_dotprod();
 
