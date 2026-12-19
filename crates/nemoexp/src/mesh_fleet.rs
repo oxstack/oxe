@@ -704,7 +704,7 @@ impl Node {
             layout.push(0x51423836); // canonical Q8 expert requests
         }
         if let Some(mode) = self.engine.graph.shared.plan.accelerator {
-            layout.push(0x484d5800 | mode as u32);
+            layout.push(0x484d5800 | u32::from(mode.fleet_id()));
             layout.extend(
                 blake3::hash(weights::HMX_POLICY).as_bytes()[..16]
                     .as_chunks::<4>()
@@ -929,6 +929,8 @@ fn serve_wide(e: &mut Engine, link: &mut Link, block: u32, rows: u32, first: usi
             batch,
             &received.inputs(compact),
             &mut e.graph.stats,
+            None,
+            #[cfg(feature = "npu-prefill")]
             None,
             first..s.experts,
         )
@@ -1404,6 +1406,8 @@ mod tests {
                             &routes,
                             &inputs,
                             &mut Default::default(),
+                            None,
+                            #[cfg(feature = "npu-prefill")]
                             None,
                             owned,
                         )

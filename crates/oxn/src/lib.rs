@@ -1115,6 +1115,10 @@ pub trait Backend: Send {
     fn supports_attn_v2(&mut self) -> bool {
         false
     }
+    fn supports_w8a8_xu8(&mut self) -> bool {
+        false
+    }
+
     fn supports_w8a8_relu2(&mut self) -> bool {
         false
     }

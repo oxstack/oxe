@@ -196,6 +196,9 @@ const KNOWN: &[(&str, Kind)] = &[
         "OXE_NEMO_HMX_PREFILL",
         Kind::Word(&["0", "false", "off", "1", "true", "on", "emu"]),
     ),
+    ("OXE_NEMO_HMX_EXPERTS", Kind::Word(&["0", "1"])),
+    ("OXE_NEMO_HMX_EXPERT_MIN_ROWS", Kind::Uint(64, u64::MAX)),
+    ("OXE_NEMO_HMX_EXPERT_FRAC", Kind::Uint(1, 100)),
     ("OXE_NEMO_PREFILL_BATCH", Kind::Uint(8, 1024)),
     (
         "OXE_NEMO_DRAFT_CONF",
