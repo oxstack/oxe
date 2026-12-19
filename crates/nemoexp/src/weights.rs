@@ -1564,7 +1564,10 @@ fn draft_budget(requested: bool, online: bool) -> u64 {
 fn configured_draft_budget() -> u64 {
     draft_budget(
         std::env::var_os("OXE_NEMO_VTCM_DRAFTER").is_some(),
-        std::env::var("OXE_NEMO_ONLINE_DISTILL").as_deref() == Ok("1"),
+        matches!(
+            std::env::var("OXE_NEMO_ONLINE_DISTILL").as_deref(),
+            Ok("1" | "auto")
+        ),
     )
 }
 fn inspect_mode(path: &Path, mode: DenseQuantMode, hmx: Option<HmxPlan>) -> Result<u64> {
@@ -1590,7 +1593,7 @@ pub fn inspect_with_env(path: &Path, environment: &BTreeMap<String, String>) -> 
             environment.contains_key("OXE_NEMO_VTCM_DRAFTER"),
             environment
                 .get("OXE_NEMO_ONLINE_DISTILL")
-                .is_some_and(|v| v == "1"),
+                .is_some_and(|v| matches!(v.as_str(), "1" | "auto")),
         ))
 }
 

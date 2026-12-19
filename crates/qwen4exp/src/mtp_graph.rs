@@ -1004,6 +1004,14 @@ pub fn selftest_tree(nth: usize) -> bool {
     unsafe { fg_selftest_tree(nth as c_int) == 0 }
 }
 
+/// Qwen4 exposes four contiguous pre-head streams. Use the first stream
+/// for both OXVD01 proposals and teacher traces, padding unused channels.
+pub fn draft_features(hidden: &[f32], dst: &mut [f32]) {
+    let width = (hidden.len() / 4).min(dst.len());
+    dst[..width].copy_from_slice(&hidden[..width]);
+    dst[width..].fill(0.);
+}
+
 #[cfg(all(test, target_arch = "aarch64"))]
 mod tests {
     #[test]

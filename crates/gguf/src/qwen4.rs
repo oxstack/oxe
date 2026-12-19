@@ -520,6 +520,18 @@ fn streamed_expert_bytes(tensors: &[(usize, TensorInfo)]) -> Option<(u64, u64)> 
     Some((total, (32 * slots).div_ceil(2 << 20) * (2 << 20)))
 }
 
+/// Staging, snapshots, emulated KV and full verify rows plus the idle QAT worker.
+pub fn draft_budget(pack: bool, mode: Option<&str>) -> u64 {
+    if !pack {
+        return 0;
+    }
+    (48 + if matches!(mode, Some("1" | "auto")) {
+        192
+    } else {
+        0
+    }) << 20
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

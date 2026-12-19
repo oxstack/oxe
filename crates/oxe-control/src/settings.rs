@@ -48,7 +48,7 @@ pub struct Settings {
     #[serde(default = "default_true")]
     pub multi_stream: bool,
     #[serde(default)]
-    pub online_distill: bool,
+    pub online_distill: Option<bool>,
     pub login_hint_dismissed: bool,
 }
 impl Default for Settings {
@@ -60,7 +60,7 @@ impl Default for Settings {
             dev: false,
             auto_check: true,
             multi_stream: default_true(),
-            online_distill: false,
+            online_distill: None,
             login_hint_dismissed: false,
         }
     }
@@ -68,7 +68,11 @@ impl Default for Settings {
 
 impl Settings {
     pub fn online_distill_override(&self, configured: Option<&str>) -> Option<&'static str> {
-        (self.online_distill && configured.is_none()).then_some("1")
+        configured.is_none().then_some(match self.online_distill {
+            None => "auto",
+            Some(true) => "1",
+            Some(false) => "0",
+        })
     }
 
     /// Override to pass to the local server. Explicit launch options win
@@ -98,4 +102,72 @@ fn local_defaults_and_automatic_checks() {
         crate::launch::endpoint(&settings.endpoint).unwrap().port(),
         8090
     );
+}
+
+/// Only the two managed paths (including E19's original location).
+/// Never follow a symlink into a different directory or remove a supplied pack.
+pub fn reset_drafter() -> std::io::Result<usize> {
+    let root = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| std::env::home_dir().map(|h| h.join(".cache")))
+        .ok_or_else(|| std::io::Error::other("No cache directory"))?;
+    clear_drafters(&root)
+}
+fn clear_drafters(root: &std::path::Path) -> std::io::Result<usize> {
+    let mut count = 0;
+    for (dir, file) in [
+        ("nemo", "drafter.oxvd01"),
+        ("vdraft", "qwen4-35b-a3b.oxvd01"),
+    ] {
+        let base = root.join("oxe");
+        let sub = base.join(dir);
+        let path = sub.join(file);
+        if !path.try_exists()? {
+            continue;
+        }
+        if !base.symlink_metadata()?.is_dir()
+            || !sub.symlink_metadata()?.is_dir()
+            || !path.symlink_metadata()?.is_file()
+        {
+            return Err(std::io::Error::other(
+                "Refusing to reset a linked drafter cache",
+            ));
+        }
+        std::fs::remove_file(path)?;
+        count += 1;
+    }
+    Ok(count)
+}
+
+#[test]
+fn reset_only_managed_packs() {
+    let root = tempfile::tempdir().unwrap();
+    for name in [
+        "nemo/drafter.oxvd01",
+        "vdraft/qwen4-35b-a3b.oxvd01",
+        "vdraft/base.oxvd01",
+    ] {
+        let p = root.path().join("oxe").join(name);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, []).unwrap();
+    }
+    assert_eq!(clear_drafters(root.path()).unwrap(), 2);
+    assert_eq!(clear_drafters(root.path()).unwrap(), 0);
+    assert!(root.path().join("oxe/vdraft/base.oxvd01").exists());
+}
+
+#[test]
+fn legacy_booleans_and_auto_respect_explicit_modes() {
+    for (json, mode) in [
+        (r#"{}"#, "auto"),
+        (r#"{"online_distill":false}"#, "0"),
+        (r#"{"online_distill":true}"#, "1"),
+    ] {
+        let s: Settings = serde_json::from_str(json).unwrap();
+        assert_eq!(s.online_distill_override(None), Some(mode));
+        for explicit in ["0", "1"] {
+            assert_eq!(s.online_distill_override(Some(explicit)), None);
+        }
+    }
 }

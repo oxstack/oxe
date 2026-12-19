@@ -116,12 +116,32 @@ twice from the same tape to avoid another model-sized buffer.
 
 ## Personalize a local drafter during use
 
-Start with a trained OXVD01 pack, a local Nemo model with speculative
-decoding enabled and a VTCM-capable NPU build. Set
-`OXE_NEMO_VTCM_DRAFTER` to the base pack. In Arcade settings turn on
-**Self-training drafter (opt-in)** or run `oxe settings set online_distill on`.
-Restart the local engine. Use `off` to disable training on the next start.
-A missing or unsupported drafter leaves training inactive.
+Use a model-specific OXVD01 pack with speculation enabled. Configure
+`OXE_NEMO_VTCM_DRAFTER` for NemoChonk or `OXE_QWEN4_VTCM_DRAFTER` for
+Qwen4-35B-A3B. Nemo requires VTCM support. Qwen4 uses the same operation
+26 bridge and falls back to CPU emulation when the device is unavailable
+or reserved for target prefill. The first of Qwen4’s four residual streams
+is zero-padded to 3072 channels. The shortlist must fit the target vocabulary.
+
+In Arcade, **Self-training drafter** defaults to **Auto**. With a pack,
+`oxe serve` starts training on the first fast decode (including turbo).
+Strict requests in Auto neither train nor propose from the learned pack.
+Use `oxe settings set online_distill on` for both modes, `off` for neither,
+or `auto` to restore the default. Restart serving after a change. Explicit
+per-engine environment values take precedence. Direct server launches
+default to training off. A missing base pack creates no worker or queue.
+
+The trainer evaluates the published pack on committed examples before
+updating. Live proposals begin at 16 correct top-1 predictions in the last
+64 examples and stop below 10. Shadow mode issues no speculative VTCM
+steps. Teacher capture and background evaluation still consume resources.
+The target verifies every proposal. A fast request retains its own target
+arithmetic. No hardware speedup is implied.
+
+For Qwen4 substitute `OXE_QWEN4_` in the options below. Its managed file
+is `oxe/vdraft/qwen4-35b-a3b.oxvd01` under the same cache root. Stop serving
+before using **Reset learned drafter** or `oxe settings reset-drafter` to
+remove both managed files. Custom paths must be cleared separately.
 
 - `OXE_NEMO_ONLINE_DISTILL=1` enables training directly. Explicit 0 or 1
   overrides the saved preference. Default off allocates no queue or worker.
