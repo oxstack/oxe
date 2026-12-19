@@ -28,6 +28,9 @@ sched = { path = "../sched" }
 libc.workspace = true
 oxn = { path = "../oxn" }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+flate2 = "1"
+
 [dev-dependencies]
 sha2.workspace = true
 tokenizer = { path = "../tokenizer" }
