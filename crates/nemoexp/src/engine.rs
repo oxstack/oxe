@@ -82,6 +82,7 @@ impl Arena {
 pub type Engine = NemoSession;
 
 pub struct Snapshot {
+    fingerprint: [u8; 32],
     gdp: Vec<Gdp>,
     tokens: Vec<u32>,
     last: Row,
@@ -397,10 +398,19 @@ impl NemoSession {
         // demand I/O. Dropping the receiver cancels outstanding warmup.
         let (tx, rx) = std::sync::mpsc::sync_channel(8);
         self.stop_warmup();
+        #[cfg(target_os = "linux")]
+        let io_mask = crate::affinity::Mask::io()?;
         let worker = std::thread::Builder::new()
             .name("nano-warm".into())
             .spawn(move || {
                 use rayon::prelude::*;
+                #[cfg(target_os = "linux")]
+                if let Some(mask) = io_mask {
+                    if let Err(e) = mask.pin() {
+                        eprintln!("Nano warmup skipped: {e}");
+                        return;
+                    }
+                }
                 // One wave in flight. Keep blocking sends off the demand pool
                 // and publish in hint order, even when reads finish out of order.
                 let Some(sidecar) = sidecar else {
@@ -452,12 +462,16 @@ impl NemoSession {
     }
     pub fn snapshot(&self) -> Snapshot {
         Snapshot {
+            fingerprint: self.graph.shared.plan.fingerprint,
             gdp: self.bank.clone(),
             tokens: self.tokens.clone(),
             last: self.last.clone(),
         }
     }
     pub fn restore(&mut self, s: &Snapshot) -> Result<()> {
+        if s.fingerprint != self.graph.shared.plan.fingerprint {
+            return Err("Nano snapshot model or dense quantization mismatch".into());
+        }
         if !self.tokens.starts_with(&s.tokens) {
             return Err("Nano snapshot no longer matches KV prefix".into());
         }
@@ -506,11 +520,7 @@ impl NemoSession {
     pub fn stats(&self) -> String {
         format!(
             "dense={} {}",
-            if self.graph.shared.plan.compact {
-                "q8_0"
-            } else {
-                "bf16"
-            },
+            self.graph.shared.plan.dense.name(),
             self.graph.stats
         )
     }

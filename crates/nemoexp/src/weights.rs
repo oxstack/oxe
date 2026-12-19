@@ -8,7 +8,12 @@ use super::{
 use half::{bf16, f16};
 use rayon::prelude::*;
 use serde_json::Value;
-use std::{collections::HashMap, fs::File, io::Read, path::Path};
+use std::{
+    collections::{BTreeMap, HashMap},
+    fs::File,
+    io::Read,
+    path::Path,
+};
 
 pub const KV_BYTES: u64 = 9 * (256 * 2 + 128) * 2 + 512;
 pub const RESERVE: u64 = 3 << 30;
@@ -234,7 +239,110 @@ impl Files {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DenseQuantMode {
+    Bf16,
+    Q8,
+    Q4Had,
+    Q4HadAgg,
+}
+
+impl DenseQuantMode {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Bf16 => "bf16",
+            Self::Q8 => "q8_0",
+            Self::Q4Had => "q4_had",
+            Self::Q4HadAgg => "q4_had_agg",
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MatrixPolicy {
+    Native,
+    PeakQ8,
+    Rotated,
+}
+impl DenseQuantMode {
+    fn policy(self, key: &str, mixer: Mixer, kind: Kind, cols: usize) -> MatrixPolicy {
+        use MatrixPolicy::*;
+        if !cols.is_multiple_of(32)
+            || matches!(
+                key,
+                "token_embd" | "ffn_gate_inp" | "ssm_alpha" | "ssm_beta"
+            )
+        {
+            return Native;
+        }
+        let protected = if kind == Kind::Bfloat { PeakQ8 } else { Native };
+        match self {
+            Self::Bf16 => Native,
+            Self::Q8 => protected,
+            Self::Q4Had | Self::Q4HadAgg => match key {
+                "ffn_up" | "ffn_down" | "ffn_up_shexp" | "ffn_down_shexp" => Rotated,
+                "attn_output" | "attn_gate" | "attn_q" if mixer == Mixer::Gdp => Rotated,
+                "attn_v" if mixer == Mixer::Gdp && self == Self::Q4HadAgg => Rotated,
+                "ffn_latent_down" | "ffn_latent_up" | "output" if self == Self::Q4HadAgg => Rotated,
+                _ => protected,
+            },
+        }
+    }
+}
+
+// Each worker holds at most 32 source rows plus one FP32 row. Split at
+// head boundaries so rank-major destinations read contiguous source tiles.
+fn repack<T: Send>(
+    t: &Tensor,
+    scale: Option<&Tensor>,
+    rank_heads: Option<usize>,
+    m: &Matrix,
+    dst: &mut [T],
+    stride: usize,
+    encode: impl Fn(&mut [f32], &mut [T]) -> Result<()> + Sync,
+) -> Result<()> {
+    let group = rank_heads.map_or(m.rows, |h| m.rows / (3 * h));
+    let tile = 1usize << group.trailing_zeros().min(5);
+    let read = |tensor: &Tensor, start: usize, n: usize| {
+        let size = tensor.span.len / m.rows;
+        tensor.span.part(start * size, n * size).read(false)
+    };
+    dst.par_chunks_mut(tile * stride)
+        .enumerate()
+        .try_for_each_init(
+            || vec![0.; m.cols],
+            |row, (i, out)| {
+                let start = i * tile;
+                let source = if let Some(h) = rank_heads {
+                    let j = start / group;
+                    ((j % h) * 3 + j / h) * group + start % group
+                } else {
+                    start
+                };
+                let n = out.len() / stride;
+                let src = Matrix {
+                    kind: t.kind,
+                    cols: m.cols,
+                    rows: n,
+                    disk: None,
+                    packed: Default::default(),
+                    rotated: false,
+                    data: read(t, source, n)?,
+                    scales: scale
+                        .map(|q| read(q, source, n))
+                        .transpose()?
+                        .unwrap_or_default(),
+                };
+                for (j, block) in out.chunks_exact_mut(stride).enumerate() {
+                    src.row(j, row);
+                    encode(row, block)?;
+                }
+                Ok(())
+            },
+        )
+}
+
 pub(crate) struct Matrix {
+    rotated: bool,
     disk: Option<Span>,
     packed: q8::Packed,
     kind: Kind,
@@ -379,6 +487,9 @@ impl Matrix {
     pub fn project(&self, input: &q8::Shared<'_>, rows: usize, buffers: &mut Buffers) -> Batch {
         let x = input.rows;
         let rows = rows.min(self.rows);
+        if self.rotated {
+            return crate::q4::project(input, &self.data, rows, buffers);
+        }
         if !self.packed.codes.is_empty() {
             return input.project(&self.packed, rows, buffers);
         }
@@ -414,11 +525,13 @@ pub(crate) struct Weights {
     pub experts: Vec<Expert>,
 }
 pub(crate) struct Plan {
+    // Routed expert packs are independent of dense quantization, unlike snapshots.
+    pub checkpoint_fingerprint: [u8; 32],
     pub fingerprint: [u8; 32],
     pub blocks: Vec<(Block, Weights)>,
     pub root: Weights,
     pub bytes: u64,
-    pub compact: bool,
+    pub dense: DenseQuantMode,
 }
 #[derive(Clone, Copy)]
 enum Transform {
@@ -436,14 +549,19 @@ impl Files {
         desc: &Descriptor,
         s: Shape,
         load: bool,
-        compact: bool,
+        dense: DenseQuantMode,
     ) -> Result<Plan> {
+        let mut hash = blake3::Hasher::new();
+        hash.update(b"Nano plan v1");
+        hash.update(&self.fingerprint);
+        hash.update(dense.name().as_bytes());
         let mut plan = Plan {
-            fingerprint: self.fingerprint,
+            checkpoint_fingerprint: self.fingerprint,
+            fingerprint: *hash.finalize().as_bytes(),
             blocks: vec![],
             root: Weights::default(),
             bytes: 0,
-            compact,
+            dense,
         };
         let d = s.d;
         for (b, &block) in desc
@@ -514,37 +632,45 @@ impl Files {
                     None
                 };
                 let vector = r == 0 || key.contains("conv");
-                let pack = compact
-                    && !vector
-                    && t.kind == Kind::Bfloat
-                    && c.is_multiple_of(32)
-                    && !matches!(
-                        key,
-                        "token_embd" | "ffn_gate_inp" | "ssm_alpha" | "ssm_beta"
-                    );
                 // Preserve the existing load-time conversion for FP16 and FP8
                 // checkpoints. BF16 and FP32 routers use their native storage.
                 let expand_router =
                     key == "ffn_gate_inp" && matches!(t.kind, Kind::Half | Kind::Fp8);
-                let disk = key == "token_embd" && t.kind == Kind::Bfloat;
-                plan.bytes += if disk {
-                    0
-                } else if pack {
-                    r * c / 32 * 34
-                } else if vector || expand_router {
-                    shape.iter().product::<usize>() * 4
+                let policy = if vector {
+                    MatrixPolicy::Native
                 } else {
-                    t.span.len + scale.map_or(0, |q| q.span.len)
-                } as u64;
+                    dense.policy(key, block.mixer, t.kind, c)
+                };
+                let disk = key == "token_embd" && t.kind == Kind::Bfloat;
+                let blocks = r.checked_mul(c / 32).ok_or("block count overflow")?;
+                let bytes = match policy {
+                    MatrixPolicy::Rotated => blocks.checked_mul(crate::q4::BYTES),
+                    MatrixPolicy::PeakQ8 => blocks.checked_mul(34),
+                    MatrixPolicy::Native if disk => Some(0),
+                    MatrixPolicy::Native if vector || expand_router => {
+                        r.max(1).checked_mul(c).and_then(|n| n.checked_mul(4))
+                    }
+                    MatrixPolicy::Native => t.span.len.checked_add(scale.map_or(0, |q| q.span.len)),
+                }
+                .ok_or("matrix size overflow")?;
+                plan.bytes = plan
+                    .bytes
+                    .checked_add(bytes as u64)
+                    .ok_or("plan size overflow")?;
                 if !load {
                     return Ok(());
                 }
                 let mut m = Matrix {
                     kind: t.kind,
                     packed: Default::default(),
+                    rotated: policy == MatrixPolicy::Rotated,
                     disk: disk.then(|| t.span.clone()),
-                    data: if disk { vec![] } else { t.span.read(false)? },
-                    scales: if let Some(q) = scale {
+                    data: if disk || policy == MatrixPolicy::Rotated {
+                        vec![]
+                    } else {
+                        t.span.read(false)?
+                    },
+                    scales: if let Some(q) = scale.filter(|_| policy == MatrixPolicy::Native) {
                         q.span.read(false)?
                     } else {
                         vec![]
@@ -552,7 +678,15 @@ impl Files {
                     cols: c,
                     rows: r,
                 };
-                if self.st && matches!(op, Rank) {
+                let rank = (self.st && matches!(op, Rank)).then_some(s.heads);
+
+                if m.rotated {
+                    let stride = c / 32 * crate::q4::BYTES;
+                    let mut data = vec![0; bytes];
+                    repack(t, scale, rank, &m, &mut data, stride, crate::q4::pack_row)?;
+                    crate::q4::interleave(&mut data, c);
+                    m.data = data;
+                } else if rank.is_some() {
                     for data in [&mut m.data, &mut m.scales] {
                         if data.is_empty() {
                             continue;
@@ -599,7 +733,7 @@ impl Files {
                         m.scales = vec![];
                         m.kind = Kind::Float;
                     }
-                    if pack {
+                    if policy == MatrixPolicy::PeakQ8 {
                         m.packed = q8::pack(&m.data, m.cols)?;
                         m.data = vec![];
                     }
@@ -740,17 +874,36 @@ impl Files {
         Ok(plan)
     }
 }
-fn compact() -> Result<bool> {
-    match std::env::var("OXE_NEMO_DENSE_QUANT").as_deref() {
-        Ok("bf16") | Err(std::env::VarError::NotPresent) => Ok(false),
-        Ok("q8_0") => Ok(true),
-        _ => Err("expected OXE_NEMO_DENSE_QUANT=bf16|q8_0".into()),
+fn dense_mode(value: Option<&str>) -> Result<DenseQuantMode> {
+    match value {
+        Some("bf16") | None => Ok(DenseQuantMode::Bf16),
+        Some("q8_0") => Ok(DenseQuantMode::Q8),
+        Some("q4_had") => Ok(DenseQuantMode::Q4Had),
+        Some("q4_had_agg") => Ok(DenseQuantMode::Q4HadAgg),
+        _ => Err("expected OXE_NEMO_DENSE_QUANT=bf16|q8_0|q4_had|q4_had_agg".into()),
     }
 }
-pub fn inspect(path: &Path) -> Result<u64> {
-    let (files, desc) = Files::open(path)?;
-    Ok(files.plan(&desc, NANO, false, compact()?)?.bytes)
+
+fn compact() -> Result<DenseQuantMode> {
+    let value = std::env::var_os("OXE_NEMO_DENSE_QUANT");
+    dense_mode(value.as_deref().map(|v| v.to_str().unwrap_or_default()))
 }
+
+fn inspect_mode(path: &Path, mode: DenseQuantMode) -> Result<u64> {
+    let (files, desc) = Files::open(path)?;
+    Ok(files.plan(&desc, NANO, false, mode)?.bytes)
+}
+
+pub fn inspect(path: &Path) -> Result<u64> {
+    inspect_mode(path, compact()?)
+}
+
+/// Estimate resident bytes using only the environment passed to the server child.
+pub fn inspect_with_env(path: &Path, environment: &BTreeMap<String, String>) -> Result<u64> {
+    let mode = dense_mode(environment.get("OXE_NEMO_DENSE_QUANT").map(String::as_str))?;
+    inspect_mode(path, mode)
+}
+
 pub(crate) const CHUNK: usize = 8192;
 pub(crate) fn initial(ctx: usize, grow: bool) -> usize {
     if grow {
@@ -793,6 +946,7 @@ pub(crate) fn bench_matrix(rows: usize, cols: usize) -> Matrix {
     }
     .interleave(cols);
     Matrix {
+        rotated: false,
         disk: None,
         packed,
         kind: Kind::Bfloat,
@@ -805,6 +959,7 @@ pub(crate) fn bench_matrix(rows: usize, cols: usize) -> Matrix {
 #[cfg(test)]
 pub(crate) fn bench_decay(rows: usize, cols: usize) -> Matrix {
     Matrix {
+        rotated: false,
         disk: None,
         packed: Default::default(),
         kind: Kind::Bfloat,
@@ -844,4 +999,53 @@ fn bf16_router_matches_expanded_fp32_bits() {
             .collect::<Vec<_>>()
     };
     assert_eq!(bits(got), bits(m.apply(&x)));
+}
+
+#[test]
+fn q4_policy() {
+    use MatrixPolicy::*;
+    for mode in [DenseQuantMode::Q4Had, DenseQuantMode::Q4HadAgg] {
+        let protected = if mode == DenseQuantMode::Q4Had {
+            PeakQ8
+        } else {
+            Rotated
+        };
+        let policy = |key, mixer| mode.policy(key, mixer, Kind::Bfloat, 3072);
+        for key in [
+            "attn_q",
+            "attn_k",
+            "attn_v",
+            "attn_output",
+            "attn_q_a",
+            "attn_kv_a",
+            "indexer.attn_q_b",
+            "indexer.attn_k",
+            "indexer.proj",
+        ] {
+            assert_eq!(policy(key, Mixer::Dsa), PeakQ8, "{mode:?} {key}");
+            assert_eq!(mode.policy(key, Mixer::Dsa, Kind::Half, 3072), Native);
+        }
+        for key in ["token_embd", "ffn_gate_inp", "ssm_alpha", "ssm_beta"] {
+            assert_eq!(policy(key, Mixer::Gdp), Native);
+        }
+        for key in [
+            "attn_q",
+            "attn_output",
+            "attn_gate",
+            "ffn_up",
+            "ffn_down",
+            "ffn_up_shexp",
+            "ffn_down_shexp",
+        ] {
+            assert_eq!(policy(key, Mixer::Gdp), Rotated);
+        }
+        for key in ["attn_v", "ffn_latent_down", "ffn_latent_up", "output"] {
+            assert_eq!(policy(key, Mixer::Gdp), protected);
+        }
+        assert_eq!(policy("attn_k", Mixer::Gdp), PeakQ8);
+        assert_eq!(
+            mode.policy("attn_output", Mixer::Gdp, Kind::Bfloat, 8),
+            Native
+        );
+    }
 }

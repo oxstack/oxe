@@ -239,7 +239,7 @@ impl PackCache {
         header[12..16].copy_from_slice(&(count as u32).to_le_bytes());
         header[16..24].copy_from_slice(&(stride as u64).to_le_bytes());
         header[24..56].copy_from_slice(layout.finalize().as_bytes());
-        header[56..88].copy_from_slice(&plan.fingerprint);
+        header[56..88].copy_from_slice(&plan.checkpoint_fingerprint);
         let key = *blake3::hash(&header[..BITMAP]).as_bytes();
         if len == 0 {
             file.set_len(size as u64)?;
