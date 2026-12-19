@@ -80,6 +80,9 @@ fn main() {
         .file(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("csrc/pf_expert_down.c"))
         .file(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("csrc/pf_kernels.c"));
     let mut pf_m1 = pf.clone();
+    if use_asm && !darwin {
+        pf.define("PF_UNPACK_ASM", None).file("csrc/pf_unpack.S");
+    }
     if darwin && use_asm {
         pf_m1
             .define("FG_WAVE4", None)
