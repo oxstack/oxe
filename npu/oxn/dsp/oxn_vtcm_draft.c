@@ -331,7 +331,7 @@ static inline void vdraft_hvx_bar_sync(uint32_t tid, uint32_t nw, uint32_t * my_
         if (w != tid) {
             while ((int32_t)(atomic_load_explicit(&g_vdraft_bar[w].phase, memory_order_acquire) - next) < 0) {
                 /* Back off briefly so waiting SMT threads do not steal issue slots from lagging workers. */
-                asm volatile("pause(#15)");
+                asm volatile("pause(#255)");
             }
         }
     }
