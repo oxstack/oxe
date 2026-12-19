@@ -262,6 +262,10 @@ impl Scratch {
         factors: &[f32],
         dst: &mut [f32],
     ) {
+        #[cfg(all(nemo_asm, not(feature = "portable-stq")))]
+        if std::arch::is_aarch64_feature_detected!("dotprod") {
+            return kernel::multiply::<M>(rate, w, cols, q, factors, dst);
+        }
         let rows = dst.len() / M;
         for (i, group) in w.chunks_exact(cols / 128 * rate.tile()).enumerate() {
             let mut sum = [[0.; 4]; M];

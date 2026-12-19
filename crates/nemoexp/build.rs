@@ -14,6 +14,9 @@ fn main() {
     println!("cargo:rerun-if-changed=src/graph/qk.S");
     println!("cargo:rustc-check-cfg=cfg(nemo_q4_asm)");
     println!("cargo:rerun-if-changed=src/q4.S");
+    println!("cargo:rustc-check-cfg=cfg(nemo_router_asm)");
+    println!("cargo:rerun-if-changed=src/router.S");
+    println!("cargo:rerun-if-changed=../kernels-sys/csrc/oxe_asm_macros.h");
     if var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("aarch64")
         && var("CARGO_CFG_TARGET_ENDIAN").as_deref() == Ok("little")
         && var("OXE_ASM_KERNELS").as_deref() != Ok("off")
@@ -22,6 +25,8 @@ fn main() {
         if matches!(os.as_str(), "linux" | "macos") {
             cc::Build::new().file("src/q4.S").compile("nemo_q4");
             println!("cargo:rustc-cfg=nemo_q4_asm");
+            cc::Build::new().file("src/router.S").compile("nemo_router");
+            println!("cargo:rustc-cfg=nemo_router_asm");
         }
         if os != "linux" {
             return;

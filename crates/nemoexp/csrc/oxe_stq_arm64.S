@@ -64,11 +64,7 @@
 .endif
 .endif
 .endm
-.macro kernel m, rate
-.p2align 4
-.global oxe_stq_\m\()_\rate
-oxe_stq_\m\()_\rate:
-    ldr q24,[x3]
+.macro block m, rate
     movi v27.16b,#0
     movi v29.16b,#3
 .if \rate > 4
@@ -101,6 +97,13 @@ oxe_stq_\m\()_\rate:
     step \m,\rate,2,(\off/4+2),v27,v28
     step \m,\rate,3,(\off/4+3),v28,v27
 .endr
+.endm
+.macro kernel m, rate
+.p2align 4
+.global oxe_stq_\m\()_\rate
+oxe_stq_\m\()_\rate:
+    ldr q24,[x3]
+    block \m,\rate
 .if \m == 1
     str q16,[x2]
 .else

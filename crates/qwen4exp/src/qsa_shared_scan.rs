@@ -530,6 +530,27 @@ mod tests {
     }
 
     #[test]
+    fn q8_expansion_matches_every_signed_byte() {
+        for scale in [0_u16, 0x8000, 1, 0x3555, 0xbc00, 0x7bff] {
+            let mut src = [[[0; 34]; 4]; HEADS];
+            for (i, block) in src.iter_mut().flatten().enumerate() {
+                block[..2].copy_from_slice(&scale.to_le_bytes());
+                for (j, b) in block[2..].iter_mut().enumerate() {
+                    *b = (i * 32 + j) as u8;
+                }
+            }
+            let mut expected = [[0.; D]; HEADS];
+            let mut actual = expected;
+            expand_q8_scalar(&src, &mut expected);
+            expand_q8(&src, &mut actual);
+            assert_eq!(
+                actual.map(|x| x.map(f32::to_bits)),
+                expected.map(|x| x.map(f32::to_bits))
+            );
+        }
+    }
+
+    #[test]
     fn packed_queries_all_lane_counts() {
         let prefix = keys(263);
         let packed: Vec<Q8Query> = (0..16)
