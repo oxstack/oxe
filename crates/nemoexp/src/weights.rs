@@ -700,16 +700,23 @@ pub(crate) struct Weights {
     pub experts: Vec<Expert>,
 }
 #[derive(Clone, Copy)]
-pub(crate) enum Accelerator {
-    Device,
-    Emu,
+#[cfg_attr(not(feature = "npu-prefill"), allow(dead_code))]
+pub(crate) struct Accelerator {
+    pub emu: bool,
+    pub expert_min: Option<usize>,
 }
 
 fn accelerator(value: Option<&str>) -> Result<Option<Accelerator>> {
     match value.unwrap_or("off").trim().to_ascii_lowercase().as_str() {
         "0" | "false" | "off" => Ok(None),
-        "1" | "true" | "on" => Ok(Some(Accelerator::Device)),
-        "emu" => Ok(Some(Accelerator::Emu)),
+        "1" | "true" | "on" => Ok(Some(Accelerator {
+            emu: false,
+            expert_min: None,
+        })),
+        "emu" => Ok(Some(Accelerator {
+            emu: true,
+            expert_min: None,
+        })),
         _ => Err("invalid OXE_NEMO_HMX_PREFILL".into()),
     }
 }
@@ -721,23 +728,60 @@ fn hmx_flag_values() {
     for v in ["1", "true", "on"] {
         assert!(matches!(
             accelerator(Some(v)),
-            Ok(Some(Accelerator::Device))
+            Ok(Some(Accelerator {
+                emu: false,
+                expert_min: None
+            }))
         ));
     }
     assert!(matches!(
         accelerator(Some("emu")),
-        Ok(Some(Accelerator::Emu))
+        Ok(Some(Accelerator {
+            emu: true,
+            expert_min: None
+        }))
     ));
     assert!(accelerator(Some("auto")).is_err());
 }
 
+fn hmx_config(
+    prefill: Option<&str>,
+    experts: Option<&str>,
+    rows: Option<&str>,
+) -> Result<Option<Accelerator>> {
+    let mut mode = accelerator(prefill)?;
+    let min = rows
+        .unwrap_or("128")
+        .parse::<usize>()
+        .ok()
+        .filter(|n| (64..=4096).contains(n))
+        .ok_or("OXE_NEMO_HMX_EXPERT_MIN_ROWS must be 64..=4096")?;
+    match experts.unwrap_or("0") {
+        "0" => (),
+        "1" => {
+            mode.as_mut()
+                .ok_or("OXE_NEMO_HMX_EXPERTS=1 requires OXE_NEMO_HMX_PREFILL=1 or emu")?
+                .expert_min = Some(min)
+        }
+        _ => return Err("OXE_NEMO_HMX_EXPERTS must be 0 or 1".into()),
+    }
+    Ok(mode)
+}
 fn configured() -> Result<Option<Accelerator>> {
-    accelerator(std::env::var("OXE_NEMO_HMX_PREFILL").ok().as_deref())
+    hmx_config(
+        std::env::var("OXE_NEMO_HMX_PREFILL").ok().as_deref(),
+        std::env::var("OXE_NEMO_HMX_EXPERTS").ok().as_deref(),
+        std::env::var("OXE_NEMO_HMX_EXPERT_MIN_ROWS")
+            .ok()
+            .as_deref(),
+    )
 }
 
 pub(crate) struct Plan {
     #[cfg(feature = "npu-prefill")]
     pub hmx: Option<crate::hmx::Slot>,
+    #[cfg(feature = "npu-prefill")]
+    pub expert_min: Option<usize>,
     // Routed expert packs are independent of dense quantization, unlike snapshots.
     pub checkpoint_fingerprint: [u8; 32],
     pub fingerprint: [u8; 32],
@@ -792,10 +836,19 @@ impl Files {
         #[cfg(feature = "npu-prefill")]
         if let Some(mode) = accelerator {
             hash.update(b"hmx-w8a8:kblk512:fwht64:min64:tile512:setb-latent:v3");
-            hmx_bytes = crate::hmx::planned(desc, s) as u64;
+            if let Some(min) = mode.expert_min {
+                hash.update(format!("hmx-exp-w1-k64:min{min}:v1").as_bytes());
+            }
+            hmx_bytes = crate::hmx::planned(desc, s, mode.expert_min.is_some()) as u64;
+            if mode.expert_min.is_some() {
+                // One host repack and one expert's FP32 pre-activations.
+                hmx_bytes +=
+                    (crate::hmx::expert_bytes(s) + 4096 * s.hidden * size_of::<f32>()) as u64;
+            }
             if load {
                 runtime = Some(crate::hmx::HmxRuntime::open(
-                    matches!(mode, Accelerator::Emu),
+                    mode.emu,
+                    mode.expert_min.is_some(),
                     desc,
                     s,
                 )?);
@@ -807,6 +860,8 @@ impl Files {
         let mut plan = Plan {
             #[cfg(feature = "npu-prefill")]
             hmx: None,
+            #[cfg(feature = "npu-prefill")]
+            expert_min: accelerator.and_then(|m| m.expert_min),
             checkpoint_fingerprint: self.fingerprint,
             fingerprint: *hash.finalize().as_bytes(),
             blocks: vec![],
@@ -1158,7 +1213,7 @@ impl Files {
                 .ok_or("HMX plan overflow")?;
             if let Some(rt) = runtime {
                 rt.check(desc, s)?;
-                plan.hmx = Some(std::sync::Mutex::new(Some(rt)));
+                plan.hmx = Some(crate::hmx::Slot::new(rt));
             }
         }
         Ok(plan)
@@ -1198,7 +1253,13 @@ pub fn inspect_with_env(path: &Path, environment: &BTreeMap<String, String>) -> 
     inspect_mode(
         path,
         mode,
-        accelerator(environment.get("OXE_NEMO_HMX_PREFILL").map(String::as_str))?,
+        hmx_config(
+            environment.get("OXE_NEMO_HMX_PREFILL").map(String::as_str),
+            environment.get("OXE_NEMO_HMX_EXPERTS").map(String::as_str),
+            environment
+                .get("OXE_NEMO_HMX_EXPERT_MIN_ROWS")
+                .map(String::as_str),
+        )?,
     )
 }
 
@@ -1423,5 +1484,23 @@ impl Matrix {
             .iter()
             .flat_map(|&v| bf16::from_f32(v).to_le_bytes())
             .collect();
+    }
+}
+
+#[test]
+fn expert_config() {
+    assert!(hmx_config(None, Some("1"), None).is_err());
+    assert!(hmx_config(Some("1"), Some("2"), None).is_err());
+    for bad in ["63", "4097", "-1", ""] {
+        assert!(hmx_config(Some("emu"), Some("1"), Some(bad)).is_err());
+    }
+    for (rows, expected) in [(None, 128), (Some("64"), 64), (Some("4096"), 4096)] {
+        assert_eq!(
+            hmx_config(Some("1"), Some("1"), rows)
+                .unwrap()
+                .unwrap()
+                .expert_min,
+            Some(expected)
+        );
     }
 }

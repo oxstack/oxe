@@ -3,6 +3,10 @@ use std::time::Duration;
 pub(crate) struct Stats {
     #[allow(clippy::type_complexity)]
     pub trace: Option<Vec<(u8, u16, u32, f32, bool)>>,
+    pub hmx_expert_w1_calls: u64,
+    pub hmx_expert_w1_rows: u64,
+    pub hmx_expert_repack_ns: u128,
+    pub hmx_expert_dsp_ns: u128,
     pub hmx_dsp_ns: u128,
     pub hmx_marshal_ns: u128,
     pub gdp_proj_ns: u128,
@@ -102,7 +106,10 @@ impl std::fmt::Display for Stats {
         )?;
         write!(
             f,
-            " hmx_dsp_ns={} hmx_marshal_ns={} gdp_proj_ns={} gdp_conv_ns={} gdp_scan_ns={} gdp_glue_ns={} \
+            " hmx_expert_w1_calls={} hmx_expert_w1_rows={} hmx_expert_repack_ns={} hmx_expert_dsp_ns={}",
+            self.hmx_expert_w1_calls,self.hmx_expert_w1_rows,self.hmx_expert_repack_ns,self.hmx_expert_dsp_ns
+        )?;
+        write!(f," hmx_dsp_ns={} hmx_marshal_ns={} gdp_proj_ns={} gdp_conv_ns={} gdp_scan_ns={} gdp_glue_ns={} \
              dsa_convert_ns={} dsa_score_ns={} dsa_index_ns={} \
              expert_decode_ns={} expert_act_ns={}",
             self.hmx_dsp_ns,self.hmx_marshal_ns,self.gdp_proj_ns,

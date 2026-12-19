@@ -85,6 +85,20 @@ and queueing. The model fingerprint includes
 HMX snapshots. An accelerator failure resets the session and disables HMX
 until restart.
 
+### Routed W1 preview
+
+Set `OXE_NEMO_HMX_EXPERTS=1` alongside HMX prefill. Each expert with at
+least `OXE_NEMO_HMX_EXPERT_MIN_ROWS` rows (default 128, range 64–4096)
+reuses one 3.375 MiB W8A8 mapping inside the weight slabs. The expert
+sweep runs alongside the mixer. Workers repack W1 in host scratch while
+the submit thread owns activation staging, RPC and unpack for one tile
+at a time. The CPU applies squared ReLU directly into ordered active lists
+and decodes each sparse W2 tile once for the 1×64 kernel. Adjacent MXFP4 blocks merge exactly for exponent gaps up
+to three. Wider gaps use amax/127, and W8A8 quantizes activations.
+The preview adds `hmx-exp-w1-k64:min{N}:v1` to the plan identity. On HMX
+failure it discards the session state and replays the prefix and prompt
+on CPU with a separate snapshot identity. HMX stays disabled until restart.
+
 ## Storage and memory
 
 The official shard headers describe BF16 text matrices, F32 router biases,

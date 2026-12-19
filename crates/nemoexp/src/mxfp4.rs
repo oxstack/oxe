@@ -1,10 +1,10 @@
 //! GGML MXFP4 rows. A partial final block still occupies 17 bytes.
 use int8_gemm::{Order, Packed};
 use rayon::prelude::*;
-const LUT: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
+pub(crate) const LUT: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
 
 #[inline]
-const fn scale(e: u8) -> f32 {
+pub(crate) const fn scale(e: u8) -> f32 {
     f32::from_bits(match e {
         0 => 1 << 21,
         1 => 1 << 22,
@@ -945,26 +945,31 @@ pub(crate) fn evaluate(
             .iter()
             .all(|job| std::ptr::eq(job.up, jobs[0].up) && std::ptr::eq(job.down, jobs[0].down));
     if together {
-        return evaluate_wide(jobs, s, timing, start, ws);
+        return evaluate_wide(jobs, s, timing, ws, None);
     }
     evaluate_grouped(jobs, s, timing, start, native)
 }
 
-fn evaluate_wide(
+pub(crate) fn evaluate_wide(
     jobs: &[Expert<'_>],
     s: crate::Shape,
     timing: &mut crate::stats::Stats,
-    start: std::time::Instant,
     ws: &mut Wide,
+    projected: Option<&[crate::Row]>,
 ) -> (Vec<crate::Batch>, usize) {
+    let start = std::time::Instant::now();
     let stride = s.latent / 32 * 17;
-
-    let inputs: Vec<_> = jobs
-        .iter()
-        .flat_map(|job| job.inputs.iter().copied())
-        .collect();
-    let packed = pack_inputs(&inputs);
-    let n = inputs.len();
+    let n = jobs.iter().map(|job| job.inputs.len()).sum();
+    let packed = if let Some(rows) = projected {
+        assert_eq!(rows.len(), n);
+        None
+    } else {
+        let inputs: Vec<_> = jobs
+            .iter()
+            .flat_map(|job| job.inputs.iter().copied())
+            .collect();
+        Some(pack_inputs(&inputs))
+    };
     ws.reset(s.hidden.div_ceil(SEG), n);
     let size = ws.cnt.len() * SEG;
     let indices = &mut ws.idx.spare_capacity_mut()[..size];
@@ -978,8 +983,9 @@ fn evaluate_wide(
         jobs[0].up.par_chunks(ROWS * stride),
     )
         .into_par_iter()
-        .for_each(|(cnt, idx, val, up)| {
-            wide_up(up, stride, &packed, |i, first, data| {
+        .enumerate()
+        .for_each(|(segment, (cnt, idx, val, up))| {
+            let mut compact = |i: usize, first: usize, data: &[f32]| {
                 for (t, (count, row)) in cnt[first..]
                     .iter_mut()
                     .zip(data.as_chunks::<32>().0)
@@ -999,7 +1005,22 @@ fn evaluate_wide(
                     }
                     *count = c as u16;
                 }
-            });
+            };
+            if let Some(rows) = projected {
+                let first = segment * SEG;
+                for (t, row) in rows.iter().enumerate() {
+                    for (i, panel) in row[first..s.hidden.min(first + SEG)]
+                        .as_chunks::<32>()
+                        .0
+                        .iter()
+                        .enumerate()
+                    {
+                        compact(i, t, panel);
+                    }
+                }
+            } else {
+                wide_up(up, stride, packed.as_ref().unwrap(), compact);
+            }
         });
     let zeros = n * s.hidden - ws.cnt.iter().map(|&c| c as usize).sum::<usize>();
     timing.expert_decode_ns += start.elapsed().as_nanos();
@@ -1537,7 +1558,7 @@ mod tests {
                 })
                 .collect();
             let mut stats = Default::default();
-            let (wide, z) = evaluate_wide(&jobs, s, &mut stats, std::time::Instant::now(), &mut ws);
+            let (wide, z) = evaluate_wide(&jobs, s, &mut stats, &mut ws, None);
             let (grouped, gz) =
                 evaluate_grouped(&jobs, s, &mut stats, std::time::Instant::now(), true);
             assert_eq!(z, gz);
@@ -1547,22 +1568,25 @@ mod tests {
                 assert!(wide[0][1][1].is_nan());
             }
             let mut zeros = 0;
+            let mut projected = Vec::with_capacity(n);
             for ((y, g), &input) in wide
                 .iter()
                 .flatten()
                 .zip(grouped.iter().flatten())
                 .zip(&refs)
             {
-                let hidden: Vec<_> = up
+                let pre: Vec<_> = up
                     .as_chunks::<51>()
                     .0
                     .iter()
                     .map(|row| {
                         let mut sum = [0.; 8];
                         batch_scalar(row, &[input], &mut sum);
-                        squared_relu(sum[0])
+                        sum[0]
                     })
                     .collect();
+                let hidden: Vec<_> = pre.iter().copied().map(squared_relu).collect();
+                projected.push(pre);
                 zeros += hidden.iter().filter(|&&v| v == 0.).count();
                 let mut single = vec![0.; 96];
                 packed.apply(&hidden, &mut single).unwrap();
@@ -1585,6 +1609,23 @@ mod tests {
                 }
             }
             assert_eq!(z, zeros);
+            // Exercise projected W1 with a full 64-column supertile and a
+            // 32-column tail. Poison W1 so recomputing it cannot pass.
+            let poison = vec![0; up.len()];
+            let mut jobs = jobs;
+            for job in &mut jobs {
+                job.up = &poison;
+            }
+            let (out, count) = evaluate_wide(&jobs, s, &mut stats, &mut ws, Some(&projected));
+            assert_eq!(count, zeros);
+            for (a, b) in out
+                .iter()
+                .flatten()
+                .flatten()
+                .zip(wide.iter().flatten().flatten())
+            {
+                assert_eq!(a.to_bits(), b.to_bits());
+            }
         }
     }
 

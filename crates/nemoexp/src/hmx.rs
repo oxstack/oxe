@@ -15,7 +15,7 @@ use std::{
     collections::HashMap,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Mutex,
+        Arc, Mutex,
     },
 };
 
@@ -26,6 +26,9 @@ const OUT: usize = 32 << 20;
 const COMMANDS: usize = oxn::FULL_PASS_MAX * size_of::<oxn::BatchCmd>();
 const GROUP: [&str; 4] = ["attn_q", "attn_k", "attn_v", "attn_gate"];
 static FAILED: AtomicBool = AtomicBool::new(false);
+pub(crate) fn failed() -> bool {
+    FAILED.load(Ordering::Acquire)
+}
 
 fn geometry(o: usize, k: usize) -> (usize, usize, u32) {
     let k = k.next_multiple_of(64);
@@ -63,7 +66,7 @@ pub(crate) fn matrices(desc: &Descriptor, s: Shape) -> Vec<(usize, &'static str,
     }
     list
 }
-pub(crate) fn planned(desc: &Descriptor, s: Shape) -> usize {
+pub(crate) fn planned(desc: &Descriptor, s: Shape, experts: bool) -> usize {
     // Each record is 32 rows of K_blk INT8 weights and 256 bytes of metadata.
     let bytes: usize = matrices(desc, s)
         .into_iter()
@@ -72,7 +75,10 @@ pub(crate) fn planned(desc: &Descriptor, s: Shape) -> usize {
             oxn::w8a8_weight_bytes(o as u32, k as u32, blk)
         })
         .sum();
-    bytes.next_multiple_of(SLAB) + ACT + OUT + COMMANDS
+    (bytes + if experts { expert_bytes(s) } else { 0 }).next_multiple_of(SLAB)
+        + ACT
+        + OUT
+        + COMMANDS
 }
 
 struct Rows<'a>(&'a Matrix, Option<usize>);
@@ -101,13 +107,116 @@ impl WeightRows for Rows<'_> {
     }
 }
 
+const RECORD: usize = 2048 + 256;
+
+// The mini fixture has a single 32-weight block. Pad its missing half
+// with zero codes at the first block's exponent.
+fn merge(pair: &[u8]) -> Result<([i8; 64], f32)> {
+    use crate::mxfp4::{scale, LUT};
+    let e = [pair[0], pair.get(17).copied().unwrap_or(pair[0])];
+    let lo = e[0].min(e[1]);
+    let hi = e[0].max(e[1]);
+    if hi == 255 {
+        return Err("nonfinite MXFP4 expert exponent".into());
+    }
+    let mut q = [0i8; 64];
+    for (b, block) in pair.as_chunks::<17>().0.iter().enumerate() {
+        let dst = &mut q[b * 32..][..32];
+        for (j, &v) in block[1..].iter().enumerate() {
+            dst[j] = LUT[(v & 15) as usize];
+            dst[j + 16] = LUT[(v >> 4) as usize];
+        }
+    }
+    if hi - lo <= 3 {
+        for (block, exp) in q.as_chunks_mut::<32>().0.iter_mut().zip(e) {
+            for v in block {
+                *v <<= exp - lo;
+            }
+        }
+        if hi >= 252 && q.iter().any(|&v| !(v as f32 * scale(lo)).is_finite()) {
+            return Err("overflowing MXFP4 expert weight".into());
+        }
+        return Ok((q, scale(lo)));
+    }
+    let mut w = [0f32; 64];
+    let mut peak = 0f32;
+    for (i, v) in w.iter_mut().enumerate() {
+        *v = q[i] as f32 * scale(e[i / 32]);
+        peak = peak.max(v.abs());
+    }
+    if !peak.is_finite() {
+        return Err("overflowing MXFP4 expert weight".into());
+    }
+    let factor = peak / 127.;
+    if peak > 0. {
+        if factor == 0. {
+            return Err("underflowing MXFP4 expert scale".into());
+        }
+        for (dst, v) in q.iter_mut().zip(w) {
+            *dst = (v / factor).round().clamp(-127., 127.) as i8;
+        }
+    }
+    Ok((q, factor))
+}
+
+fn pack_expert(dst: &mut [u8], up: &[u8], o: usize, k: usize) -> Result<()> {
+    if o == 0
+        || o > crate::NANO.hidden
+        || !o.is_multiple_of(32)
+        || k == 0
+        || k > crate::NANO.latent
+        || !k.is_multiple_of(32)
+        || up.len() != o * (k / 32) * 17
+        || dst.len() != o / 32 * k.div_ceil(64) * RECORD
+    {
+        return Err("invalid expert W1 geometry".into());
+    }
+    let stride = k / 32 * 17;
+    // Wire order [K/64][O/32]. Each worker owns whole output tiles.
+    dst.par_chunks_exact_mut(RECORD)
+        .enumerate()
+        .try_for_each(|(i, rec)| {
+            let tile = i % (o / 32);
+            let offset = i / (o / 32) * 34;
+            for lane in 0..32 {
+                let start = (tile * 32 + lane) * stride + offset;
+                let (q, scale) = merge(&up[start..][..34.min(stride - offset)])?;
+                let sum: i32 = q.iter().map(|&v| i32::from(v)).sum();
+                // Four adjacent K bytes per lane, then advance by 32 lanes.
+                for (j, word) in q.as_chunks::<4>().0.iter().enumerate() {
+                    let pos = j * 128 + lane * 4;
+                    rec[pos..pos + 4].copy_from_slice(&word.map(|v| v as u8));
+                }
+                let at = 2048 + lane * 4;
+                rec[at..at + 4].copy_from_slice(&scale.to_le_bytes());
+                rec[at + 128..at + 132].copy_from_slice(&(-128 * sum).to_le_bytes());
+            }
+            Ok(())
+        })
+}
+
+struct Staging(Shape);
+impl WeightRows for Staging {
+    fn shape(&self) -> (usize, usize) {
+        (self.0.hidden, self.0.latent.next_multiple_of(64))
+    }
+    fn read_row(&self, _: usize, dst: &mut [f32]) -> Result<()> {
+        dst.fill(0.);
+        Ok(())
+    }
+}
+pub(crate) fn expert_bytes(s: Shape) -> usize {
+    oxn::w8a8_weight_bytes(s.hidden as u32, s.latent.next_multiple_of(64) as u32, 64)
+}
+
 pub(crate) struct HmxRuntime {
+    expert: Option<(NpuLinear, Shape)>,
     layers: Vec<HashMap<&'static str, (NpuLinear, usize, usize)>>,
     ctx: NpuCtx,
-    submit: Submit,
+    submit: Arc<Submit>,
 }
 impl HmxRuntime {
-    pub fn open(emu: bool, desc: &Descriptor, s: Shape) -> Result<Self> {
+    pub fn open(emu: bool, experts: bool, desc: &Descriptor, s: Shape) -> Result<Self> {
         if FAILED.load(Ordering::Acquire) {
             return Err("Nano HMX disabled after failure".into());
         }
@@ -125,7 +234,7 @@ impl HmxRuntime {
             #[cfg(not(feature = "npu-device"))]
             return Err("Nano HMX requires npu-device".into());
         };
-        let budget = planned(desc, s);
+        let budget = planned(desc, s, experts);
         let mut ctx = NpuCtx::single_activation(
             backend,
             NpuConfig {
@@ -146,6 +255,9 @@ impl HmxRuntime {
         }
         ctx.alloc_batch_cmd_buf(0)?;
         let mut lens = vec![];
+        if experts {
+            lens.push(expert_bytes(s));
+        }
         for (_, _, o, k) in matrices(desc, s) {
             let (o, k, k_blk) = geometry(o, k);
             let fmt = DenseWFmt::W8A8 {
@@ -165,9 +277,28 @@ impl HmxRuntime {
         {
             return Err("Nano HMX exceeds planned session".into());
         }
+        let expert = if experts {
+            let lin = ctx
+                .add_linear_w8a8_rows_on_session(
+                    "expert_w1",
+                    &Staging(s),
+                    64,
+                    false,
+                    false,
+                    Some(0),
+                )?
+                .ok_or("expert staging placement failed")?;
+            if lin.blobs.len() != 1 || lin.kc != lin.k || expert_bytes(s) > 16 << 20 {
+                return Err("invalid expert staging allocation".into());
+            }
+            Some((lin, s))
+        } else {
+            None
+        };
         Ok(Self {
+            expert,
             ctx,
-            submit: Submit::new()?,
+            submit: Arc::new(Submit::new()?),
             layers: vec![HashMap::new(); 40],
         })
     }
@@ -196,7 +327,7 @@ impl HmxRuntime {
     }
 
     pub fn check(&self, desc: &Descriptor, s: Shape) -> Result<()> {
-        if self.ctx.stats().allocated_bytes > planned(desc, s) {
+        if self.ctx.stats().allocated_bytes > planned(desc, s, self.expert.is_some()) {
             return Err("Nano HMX exceeded planned allocation".into());
         }
         for (b, key, o, k) in matrices(desc, s) {
@@ -208,6 +339,14 @@ impl HmxRuntime {
             }
         }
         Ok(())
+    }
+    #[cfg(test)]
+    pub(crate) fn remove_expert(&mut self) {
+        self.expert = None;
+    }
+    #[cfg(test)]
+    pub(crate) fn mapped_slots(&self) -> usize {
+        self.ctx.stats().mapped_slots
     }
     #[cfg(test)]
     pub(crate) fn calls(&self) -> u64 {
@@ -224,10 +363,9 @@ impl HmxRuntime {
         b: usize,
         names: &[&str],
         x: &[&[f32]],
-        mut dst: Destination<'_>,
+        dst: Destination<'_>,
         stats: &mut Stats,
     ) -> Result<()> {
-        let start = Instant::now();
         let mut group = vec![];
         let mut widths = vec![];
         for &name in names {
@@ -238,11 +376,65 @@ impl HmxRuntime {
             group.push(lin);
             widths.push(*o);
         }
+        Self::dispatch(
+            (&mut self.ctx, &self.submit),
+            &group,
+            &widths,
+            x,
+            dst,
+            stats,
+        )
+    }
+    fn expert_tile(
+        &mut self,
+        packed: Option<&[u8]>,
+        x: &[&[f32]],
+        stats: &mut Stats,
+    ) -> Result<Batch> {
+        let (lin, s) = self.expert.as_mut().ok_or("missing expert staging")?;
+        if x.iter().any(|r| r.len() != s.latent) {
+            return Err("invalid expert activation".into());
+        }
+        if let Some(src) = packed {
+            let start = Instant::now();
+            // SAFETY: private single-blob mapping sized at placement. Only the
+            // submitter accesses it, after the previous synchronous RPC and unpack.
+            let dst = unsafe {
+                std::slice::from_raw_parts_mut(lin.blobs[0].ptr.cast_mut(), expert_bytes(*s))
+            };
+            dst.copy_from_slice(src);
+            std::sync::atomic::fence(Ordering::SeqCst);
+            stats.hmx_expert_repack_ns += start.elapsed().as_nanos();
+        }
+        let before = stats.hmx_dsp_ns;
+        let mut rows = vec![];
+        Self::dispatch(
+            (&mut self.ctx, &self.submit),
+            &[lin],
+            &[s.hidden],
+            x,
+            Destination::Rows(&mut rows),
+            stats,
+        )?;
+        stats.hmx_expert_w1_calls += 1;
+        stats.hmx_expert_w1_rows += x.len() as u64;
+        stats.hmx_expert_dsp_ns += stats.hmx_dsp_ns - before;
+        Ok(rows)
+    }
+    fn dispatch(
+        (ctx, submit): (&mut NpuCtx, &Submit),
+        group: &[&NpuLinear],
+        widths: &[usize],
+        x: &[&[f32]],
+        mut dst: Destination<'_>,
+        stats: &mut Stats,
+    ) -> Result<()> {
+        let start = Instant::now();
         let k = group[0].k;
         if x.is_empty() || x.len() > crate::graph::MIXER_TILE {
             return Err("invalid HMX tile".into());
         }
-        let act = self.ctx.act_zero_pad(0, 0, x.len(), k, k)?;
+        let act = ctx.act_zero_pad(0, 0, x.len(), k, k)?;
         // act_zero_pad clears the last partial tile. Allocate scratch only
         // for matrices whose activation width requires column padding.
         let valid = x.par_chunks(32).enumerate().all(|(rt, rows)| {
@@ -269,14 +461,13 @@ impl HmxRuntime {
             return Err("invalid HMX activation".into());
         }
         stats.hmx_marshal_ns += start.elapsed().as_nanos();
-        let ctx = &mut self.ctx;
         let submit = || {
-            self.submit.install(move || {
+            submit.install(move || {
                 let before = ctx.stats().dsp_us;
                 let outputs = if group.len() == 1 {
                     ctx.run(group[0], &act).map(|out| vec![out])
                 } else {
-                    ctx.run_w8a8_group(&group, &act)
+                    ctx.run_w8a8_group(group, &act)
                 };
                 (outputs, ctx.stats().dsp_us.saturating_sub(before))
             })
@@ -310,7 +501,7 @@ impl HmxRuntime {
                 );
                 a && b
             }
-            Destination::Flat(buf) => unpack(&outputs, &widths, x.len(), buf),
+            Destination::Flat(buf) => unpack(&outputs, widths, x.len(), buf),
             Destination::Rows(rows) => {
                 rows.par_chunks_mut(32).enumerate().all(|(rt, tile)| {
                     #[cfg(target_arch = "aarch64")]
@@ -415,7 +606,37 @@ impl Drop for Submit {
     }
 }
 
-pub(crate) type Slot = Mutex<Option<HmxRuntime>>;
+pub(crate) struct Slot {
+    runtime: Mutex<Option<HmxRuntime>>,
+    queue: Option<Arc<Submit>>,
+}
+impl Slot {
+    pub fn new(rt: HmxRuntime) -> Self {
+        Self {
+            queue: rt.expert.as_ref().map(|_| Arc::clone(&rt.submit)),
+            runtime: Mutex::new(Some(rt)),
+        }
+    }
+
+    fn with_owner<T>(&self, run: impl FnOnce(&mut HmxRuntime) -> Result<T>) -> Result<T> {
+        // The arena serializes forwards. Move out the staging owner, releasing
+        // the slot lock before doing any Rayon work or blocking submission.
+        let mut rt = self
+            .lock()
+            .map_err(|_| "HMX mutex poisoned")?
+            .take()
+            .ok_or("HMX unavailable")?;
+        let result = run(&mut rt);
+        *self.lock().map_err(|_| "HMX mutex poisoned")? = Some(rt);
+        result
+    }
+
+    pub(crate) fn lock(
+        &self,
+    ) -> std::sync::LockResult<std::sync::MutexGuard<'_, Option<HmxRuntime>>> {
+        self.runtime.lock()
+    }
+}
 #[derive(Clone, Copy)]
 pub(crate) struct Layer<'a>(pub &'a Slot, pub usize);
 impl Layer<'_> {
@@ -426,19 +647,54 @@ impl Layer<'_> {
         dst: Destination<'_>,
         stats: &mut Stats,
     ) -> Result<()> {
+        self.with_runtime(|rt| rt.project_group_into(self.1, names, x, dst, stats))
+    }
+    pub fn expert_w1(
+        self,
+        s: Shape,
+        up: &[u8],
+        x: &[&[f32]],
+        scratch: &mut Vec<u8>,
+        stats: &mut Stats,
+    ) -> Result<Batch> {
+        if x.is_empty() || x.len() > 4096 {
+            FAILED.store(true, Ordering::Release);
+            return Err("invalid expert row count".into());
+        }
+        let start = Instant::now();
+        scratch.resize(expert_bytes(s), 0);
+        if let Err(e) = pack_expert(scratch, up, s.hidden, s.latent) {
+            FAILED.store(true, Ordering::Release);
+            return Err(e);
+        }
+        stats.hmx_expert_repack_ns += start.elapsed().as_nanos();
+        let mut result = Vec::with_capacity(x.len());
+        // One sweep owns the expert weight mapping across tiles. Mixer jobs
+        // may reuse activation/output slots between tiles, never this weight.
+        for (i, tile) in x.chunks(crate::graph::MIXER_TILE).enumerate() {
+            let packed = (i == 0).then_some(scratch.as_slice());
+            result.extend(self.with_runtime(|rt| rt.expert_tile(packed, tile, stats))?);
+        }
+        Ok(result)
+    }
+    fn with_runtime<T: Send>(
+        self,
+        run: impl FnOnce(&mut HmxRuntime) -> Result<T> + Send,
+    ) -> Result<T> {
+        // Queue before taking the runtime. A waiting Rayon worker may execute
+        // the sibling branch, so it must own neither a lock nor the mappings.
+        // Dense-only plans retain parallel host marshalling on the caller pool.
+        if let Some(queue) = &self.0.queue {
+            queue.install(|| self.execute(run))
+        } else {
+            self.execute(run)
+        }
+    }
+    fn execute<T>(self, run: impl FnOnce(&mut HmxRuntime) -> Result<T>) -> Result<T> {
         if FAILED.load(Ordering::Acquire) {
             return Err("Nano HMX disabled after failure".into());
         }
-        // The arena serializes forwards. Move out the staging owner, releasing
-        // the slot lock before doing any Rayon work or blocking submission.
-        let mut rt = self
-            .0
-            .lock()
-            .map_err(|_| "HMX mutex poisoned")?
-            .take()
-            .ok_or("HMX unavailable")?;
-        let result = rt.project_group_into(self.1, names, x, dst, stats);
-        *self.0.lock().map_err(|_| "HMX mutex poisoned")? = Some(rt);
+        let result = self.0.with_owner(run);
         if result.is_err() {
             FAILED.store(true, Ordering::Release)
         }
@@ -483,19 +739,19 @@ impl<'a> Stream<'a> {
         if FAILED.load(Ordering::Acquire) {
             return Err("Nano HMX disabled after failure".into());
         }
-        rt.lock()
-            .map_err(|_| "HMX mutex poisoned")?
-            .as_mut()
-            .ok_or("HMX unavailable")?
-            .stream(true);
+        rt.with_owner(|owner| {
+            owner.stream(true);
+            Ok(())
+        })?;
         Ok(Self(rt))
     }
 }
 impl Drop for Stream<'_> {
     fn drop(&mut self) {
-        if let Some(rt) = self.0.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-            rt.stream(false);
-        }
+        let _ = self.0.with_owner(|owner| {
+            owner.stream(false);
+            Ok(())
+        });
     }
 }
 
@@ -549,7 +805,10 @@ mod tests {
         assert!(list.iter().all(|(_, name, _, _)| *name != "ffn_gate_inp"));
         let weights: usize = list.iter().map(|(_, _, o, k)| o * k).sum();
         assert_eq!(weights, 2958 << 20);
-        assert_eq!(planned(&d, crate::NANO), 24 * SLAB + ACT + OUT + COMMANDS);
+        assert_eq!(
+            planned(&d, crate::NANO, false),
+            24 * SLAB + ACT + OUT + COMMANDS
+        );
     }
 
     #[test]
@@ -557,7 +816,7 @@ mod tests {
     fn nano_reserves_24_slabs() {
         let _guard = TEST_LOCK.lock().unwrap();
         let d = Descriptor::from_params(include_bytes!("../tests/nano.json")).unwrap();
-        let rt = HmxRuntime::open(true, &d, crate::NANO).unwrap();
+        let rt = HmxRuntime::open(true, false, &d, crate::NANO).unwrap();
         let stats = rt.ctx.stats();
         assert_eq!(stats.weight_capacity_bytes, 24 * SLAB);
         assert!(stats.allocated_bytes <= 3584 << 20);
@@ -576,7 +835,7 @@ mod tests {
             hidden: 64,
             ..crate::NANO
         };
-        let mut rt = HmxRuntime::open(true, &d, shape).unwrap();
+        let mut rt = HmxRuntime::open(true, false, &d, shape).unwrap();
         let mut references = vec![];
         for (id, name) in GROUP.into_iter().enumerate() {
             let o = 32 * (id + 1);
@@ -698,5 +957,180 @@ mod tests {
             drop(submit);
             assert_eq!(exits.load(Ordering::SeqCst), n);
         }
+    }
+}
+
+#[cfg(test)]
+mod expert_tests {
+    use super::*;
+    #[test]
+    fn merge_accuracy() {
+        for (a, b) in [
+            (0, 1),
+            (1, 0),
+            (0, 3),
+            (1, 4),
+            (127, 127),
+            (126, 128),
+            (130, 127),
+            (119, 125),
+            (130, 124),
+            (0, 9),
+        ] {
+            let mut src = [0u8; 34];
+            src[0] = a;
+            src[17] = b;
+            for block in src.as_chunks_mut::<17>().0 {
+                for (i, v) in block[1..].iter_mut().enumerate() {
+                    *v = i as u8 | ((15 - i) as u8) << 4;
+                }
+            }
+            let (q, d) = merge(&src).unwrap();
+            let mut peak = 0f32;
+            for (j, v) in q.into_iter().enumerate() {
+                let w = crate::mxfp4::dequant(
+                    if j < 32 { a } else { b },
+                    if j % 32 < 16 { j % 16 } else { 15 - j % 16 } as u8,
+                );
+                peak = peak.max(w.abs());
+                let err = (w - v as f32 * d).abs();
+                if a.abs_diff(b) <= 3 {
+                    assert_eq!(err, 0.)
+                } else {
+                    assert!(err <= d * 0.50001)
+                }
+            }
+            if a.abs_diff(b) > 3 {
+                assert_eq!(d, peak / 127.)
+            }
+        }
+        let mut src = [0; 34];
+        src[17] = 255;
+        assert!(merge(&src).is_err());
+        assert!(merge(&[255; 34]).is_err());
+        assert!(merge(&[254; 34]).is_err());
+    }
+
+    #[test]
+    fn expert_wire_layout() {
+        let mut up = weights(Shape {
+            hidden: 64,
+            latent: 128,
+            ..crate::NANO
+        });
+        let mut wire = vec![0; 4 * RECORD];
+        pack_expert(&mut wire, &up, 64, 128).unwrap();
+        for o in 0..64 {
+            for g in 0..2 {
+                let rec = &wire[(2 * g + o / 32) * RECORD..];
+                let pair = &up[(o * 2 + g) * 34..][..34];
+                let lane = o % 32;
+                let at = 2048 + 4 * lane;
+                let scale = f32::from_le_bytes(rec[at..at + 4].try_into().unwrap());
+                let mut sum = 0i32;
+                for k in 0..64 {
+                    let idx = k / 32 * 1024 + oxn::wfmt::w8a8_wt_byte_idx(k % 32, lane);
+                    let q = rec[idx] as i8;
+                    sum += i32::from(q);
+                    let block = &pair[k / 32 * 17..];
+                    let code = (block[1 + k % 16] >> (k % 32 / 16 * 4)) & 15;
+                    assert_eq!(q as f32 * scale, crate::mxfp4::dequant(block[0], code));
+                }
+                assert_eq!(&rec[at + 128..at + 132], &(-128 * sum).to_le_bytes());
+            }
+        }
+        up[17] = 255;
+        assert!(pack_expert(&mut wire, &up, 64, 128).is_err());
+    }
+
+    fn weights(s: Shape) -> Vec<u8> {
+        let mut up = vec![0; s.latent / 32 * 17 * s.hidden];
+        let mut seed = 42u32;
+        for (i, block) in up.as_chunks_mut::<17>().0.iter_mut().enumerate() {
+            block[0] = 119 + (i % 4) as u8;
+            for v in &mut block[1..] {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                *v = (seed >> 24) as u8;
+            }
+        }
+        up
+    }
+    #[test]
+    #[ignore = "Nano expert repack benchmark"]
+    fn expert_repack_bench() {
+        let s = crate::NANO;
+        let up = weights(s);
+        let mut dst = vec![0; expert_bytes(s)];
+        assert_eq!(dst.len(), 3_538_944);
+        let mut times = vec![];
+        for i in 0..110 {
+            let start = Instant::now();
+            pack_expert(std::hint::black_box(&mut dst), &up, s.hidden, s.latent).unwrap();
+            if i >= 10 {
+                times.push(start.elapsed().as_nanos());
+            }
+        }
+        times.sort_unstable();
+        eprintln!(
+            "{} threads, 100 warm repacks, median {} us, mean {} us",
+            rayon::current_num_threads(),
+            times[50] / 1000,
+            times.iter().sum::<u128>() / 100000
+        );
+    }
+    #[test]
+    #[ignore = "full Nano mapping and expert GEMMs"]
+    fn nano_expert_emu() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let desc = Descriptor::from_params(include_bytes!("../tests/nano.json")).unwrap();
+        let s = crate::NANO;
+        let rt = HmxRuntime::open(true, true, &desc, s).unwrap();
+        let before = rt.ctx.stats();
+        eprintln!(
+            "{} weight slabs, {} slots",
+            before.weight_capacity_bytes / SLAB,
+            before.mapped_slots
+        );
+        assert!(before.mapped_slots < oxn::MAX_SLOTS && before.weight_capacity_bytes <= 25 * SLAB);
+        let slot = Slot::new(rt);
+        let up = weights(s);
+        let mut stats = Stats::default();
+        for m in [64, 128, 129, 256, 365] {
+            let x: Batch = (0..m)
+                .map(|r| {
+                    (0..s.latent)
+                        .map(|i| (((i * 97 + r * 13 + i * r) % 251) as f32 - 125.) / 128.)
+                        .collect()
+                })
+                .collect();
+            let refs: Vec<_> = x.iter().map(Vec::as_slice).collect();
+            let y = Layer(&slot, 0)
+                .expert_w1(s, &up, &refs, &mut Vec::new(), &mut stats)
+                .unwrap();
+            let (aa, ab, bb) = x
+                .par_iter()
+                .zip(&y)
+                .map(|(row, out)| {
+                    let mut cpu = vec![0.; s.hidden];
+                    crate::mxfp4::gemv(&up, row, &mut cpu).unwrap();
+                    cpu.iter()
+                        .zip(out)
+                        .fold((0., 0., 0.), |(aa, ab, bb), (&a, &b)| {
+                            let (a, b) = (a as f64, b as f64);
+                            (aa + a * a, ab + a * b, bb + b * b)
+                        })
+                })
+                .reduce(
+                    || (0., 0., 0.),
+                    |(a, b, c), (x, y, z)| (a + x, b + y, c + z),
+                );
+            let cos = ab / (aa * bb).sqrt();
+            eprintln!("M={m} cosine {cos:.10}");
+            assert!(cos >= 0.9999);
+        }
+        assert_eq!(
+            before.mapped_slots,
+            slot.lock().unwrap().as_ref().unwrap().mapped_slots()
+        );
     }
 }
