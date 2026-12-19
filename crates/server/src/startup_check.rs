@@ -230,6 +230,7 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_NEMO_LAN_QUICKACK", Kind::Bool01),
     ("OXE_NEMO_LAN_BUSY_POLL_US", Kind::Uint(0, 100)),
     ("OXE_NEMO_FLEET_SPEC_AHEAD", Kind::Bool01),
+    ("OXE_NEMO_STQ_PATH", Kind::Any),
     ("OXE_NEMO_STATS", Kind::Bool01),
     ("OXE_NEMO_ONLINE_DISTILL", ONLINE_MODE),
     ("OXE_QWEN4_ONLINE_DISTILL", ONLINE_MODE),
@@ -598,6 +599,11 @@ fn parse_u64(s: &str) -> Option<u64> {
 /// Validate one value; Ok(effective) or Err(why).
 fn check_one(name: &str, kind: Kind, v: &str) -> Result<serde_json::Value, String> {
     use serde_json::Value as J;
+    // File validation belongs to the first :fast request, even for an
+    // explicit override. Strict startup does not access the sidecar.
+    if name == "OXE_NEMO_STQ_PATH" && v.trim().is_empty() {
+        return Err(format!("{name} must name an STQ file"));
+    }
     // Nano parses the raw CPU list, including empty values and whitespace.
     #[cfg(target_os = "linux")]
     if name == "OXE_NEMO_DECODE_CORES" {
@@ -805,6 +811,8 @@ fn nano_accelerator_settings() {
     for v in ["1", "256", "65536"] {
         assert_eq!(check("OXE_NEMO_ONLINE_DISTILL_INTERVAL", v), 0);
     }
+    assert_eq!(check("OXE_NEMO_STQ_PATH", ""), 1);
+    assert_eq!(check("OXE_NEMO_STQ_PATH", "/models/custom.oxstq"), 0);
     assert_eq!(check("OXE_NEMO_ONLINE_DISTILL_SAVE", "relative"), 1);
     assert_eq!(check("OXE_NEMO_ONLINE_DISTILL", "true"), 1);
     assert_eq!(check("OXE_QWEN4_ONLINE_DISTILL", "auto"), 0);

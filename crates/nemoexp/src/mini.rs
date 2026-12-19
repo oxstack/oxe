@@ -4579,3 +4579,27 @@ fn masked_draft_cannot_suppress_target_winner() {
         assert!(spec.bank == plain.bank);
     }
 }
+
+/// One routed trunk block plus the MTP block, with full-size STQ records.
+#[cfg(feature = "testkit")]
+pub fn mini_stq_engine(path: &Path, format: crate::stq::Format) -> Engine {
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    let (files, desc) = weights::Files::open(dir.path()).unwrap();
+    let mut plan = files.plan(&desc, S, true, Bf16).unwrap();
+    let mut routed = false;
+    for (block, w) in &mut plan.blocks[..40] {
+        if block.ffn == Ffn::Moe {
+            if routed {
+                block.ffn = Ffn::None;
+                w.experts.clear();
+            }
+            routed = true;
+        }
+    }
+    crate::stq::write_mini_pack(path, &plan, format);
+    Engine::new((plan, 256), S, 32, 3, pool(&[]).unwrap(), false, || {
+        Some(u64::MAX)
+    })
+    .unwrap()
+}

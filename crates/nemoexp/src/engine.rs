@@ -103,7 +103,7 @@ struct Arena {
 }
 pub const MAX_VERIFY_ROWS: usize = 24;
 const INITIAL_DEPTH: usize = 3;
-const SLOT: u64 = (NANO.latent * NANO.hidden / 32 * 34) as u64;
+pub(crate) const SLOT: u64 = (NANO.latent * NANO.hidden / 32 * 34) as u64;
 // Two GDP banks, the rollback journal, logits and warmup queue.
 const SESSION: u64 = 128 << 20;
 // 16 additional positions: 32 MiB for flat and transposed full-vocab
@@ -853,6 +853,35 @@ impl NemoSession {
             self.window = None;
         }
     }
+    /// Validate once, before any response tokens are emitted. Do not mutate
+    /// the plan used by strict sessions, prefix stores or snapshots.
+    pub fn attach_fast_stq(&mut self, path: &Path) -> Result<()> {
+        let shared = &self.graph.shared;
+        if shared.plan.fleet || self.graph.remote.is_some() {
+            return Err("STQ requires local experts".into());
+        }
+        let mut arena = shared.lock()?;
+        if arena.cache.fast_ring_attached() || arena.cache.stq.is_some() {
+            return Err("Nano STQ store already attached".into());
+        }
+        const INDEX: u64 = 4 << 20;
+        arena.charge(INDEX, shared.available)?;
+        match crate::stq::Store::validated(path, &shared.plan) {
+            Ok((store, _)) => arena.cache.attach_stq(store),
+            Err(e) => {
+                arena.release(INDEX, shared.available);
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+    pub fn release_fast_stq_ring(&mut self) -> Result<()> {
+        self.graph.shared.lock()?.cache.release_ring();
+        Ok(())
+    }
+    pub fn set_fast_stq_decode(&mut self, active: bool) {
+        self.graph.stats.fast_stq = active;
+    }
     pub fn begin_request(&mut self) {
         self.graph.stats = crate::stats::Stats {
             trace: self.route_path.as_ref().map(|_| Vec::new()),
@@ -896,6 +925,14 @@ impl NemoSession {
         if let Ok(arena) = self.graph.shared.arena.try_lock() {
             if let Some(store) = &arena.cache.stq {
                 stats.push_str(&store.stats(arena.cache.capacity() * SLOT as usize));
+            } else if let Some(info) = arena.cache.fast_stats() {
+                stats.push_str(&info);
+            }
+            if arena.cache.stq.is_some() || arena.cache.fast_ring_attached() {
+                stats.push_str(&format!(
+                    " stq_routes={} stq_misses={}",
+                    self.graph.stats.stq_routes, self.graph.stats.stq_misses
+                ));
             }
         }
         #[cfg(feature = "npu-prefill")]
@@ -1705,6 +1742,9 @@ impl NemoSession {
         draft: usize,
         tail: impl FnOnce(&[u32], usize) -> (Vec<u32>, bool),
     ) -> Result<(Vec<u32>, Batch)> {
+        // The first MTP proposal precedes the decode trunk, so the previous
+        // forward may still have left the prefill flag set.
+        self.graph.stats.prefilling = false;
         let base = self.tokens.len();
         let copy = proposal.0;
         let DraftProposal {

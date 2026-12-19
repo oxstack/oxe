@@ -405,7 +405,14 @@ impl Readers {
     }
 }
 
+// A server ring borrows budget from retired MXFP4 slots. Separate mappings
+// also work with the packed MXFP4 reader, whose slots are not contiguous.
+struct FastRing {
+    store: crate::stq::Store,
+    mapping: Option<MmapMut>,
+}
 pub struct Cache {
+    fast_ring: Option<Box<FastRing>>,
     pub(crate) stq: Option<Box<crate::stq::Store>>,
     pub decode: crate::mxfp4::DecodeScratch,
     staging: std::sync::Mutex<Vec<MmapMut>>,
@@ -501,6 +508,7 @@ impl Cache {
         Ok(Self {
             io,
             prefill_io,
+            fast_ring: None,
             stq: None,
             decode: crate::mxfp4::DecodeScratch::new(s),
             staging: Default::default(),
@@ -526,6 +534,60 @@ impl Cache {
             std::mem::swap(&mut self.io, other);
         }
     }
+    pub(crate) fn fast_ring_attached(&self) -> bool {
+        self.fast_ring.is_some()
+    }
+    pub(crate) fn attach_stq(&mut self, store: crate::stq::Store) {
+        self.fast_ring = Some(Box::new(FastRing {
+            store,
+            mapping: None,
+        }));
+    }
+    fn ring_slots(&self) -> usize {
+        self.fast_ring
+            .as_ref()
+            .and_then(|r| r.mapping.as_ref())
+            .map_or(0, |m| m.len().div_ceil(crate::engine::SLOT as usize))
+    }
+    pub(crate) fn release_ring(&mut self) {
+        let capacity = self.capacity();
+        if let Some(ring) = &mut self.fast_ring {
+            if ring.mapping.take().is_some() {
+                ring.store.resize(0);
+                self.restore_capacity(capacity);
+            }
+        }
+    }
+    pub(crate) fn fast_stats(&self) -> Option<String> {
+        let ring = self.fast_ring.as_ref()?;
+        Some(
+            ring.store
+                .stats(ring.mapping.as_ref().map_or(0, |m| m.len())),
+        )
+    }
+    fn fast_ring(&mut self) -> Result<(&mut crate::stq::Store, &mut [u8])> {
+        let ring = self
+            .fast_ring
+            .as_ref()
+            .ok_or("Nano STQ sidecar not attached")?;
+        if ring.mapping.is_none() {
+            // Keep the minimum MXFP4 working set for strict prompt prefill.
+            let slot = crate::engine::SLOT as usize;
+            let slots = self
+                .capacity
+                .saturating_sub(80)
+                .min(ring.store.payload_bytes().div_ceil(slot));
+            if slots == 0 {
+                return Err("insufficient Nano STQ expert headroom".into());
+            }
+            let mapping = MmapMut::map_anon(slots.checked_mul(slot).ok_or("STQ arena overflow")?)
+                .map_err(|e| e.to_string())?;
+            self.shrink(self.capacity - slots)?;
+            self.fast_ring.as_mut().unwrap().mapping = Some(mapping);
+        }
+        let ring = self.fast_ring.as_mut().unwrap();
+        Ok((&mut ring.store, ring.mapping.as_deref_mut().unwrap()))
+    }
     pub(crate) fn stq_ring(&mut self) -> (&mut crate::stq::Store, &mut [u8]) {
         let arena = &mut self.arena.as_mut().unwrap()[self.base..][..self.capacity * self.stride];
         (self.stq.as_deref_mut().unwrap(), arena)
@@ -548,7 +610,29 @@ impl Cache {
             vec![vec![0.; self.s.latent]; latent.len()]
         };
         let start = Instant::now();
-        let (store, arena) = self.stq_ring();
+        let (store, arena) = if stats.fast_stq {
+            self.fast_ring()?
+        } else {
+            self.stq_ring()
+        };
+        #[cfg(feature = "testkit")]
+        let padded;
+        #[cfg(feature = "testkit")]
+        let latent = if latent.first().is_some_and(|x| x.len() < crate::NANO.latent) {
+            // Miniature trunks use 32-wide latents. Exercise the unmodified
+            // production kernels and retain their first 32 output channels.
+            padded = latent
+                .iter()
+                .cloned()
+                .map(|mut x| {
+                    x.resize(crate::NANO.latent, 0.);
+                    x
+                })
+                .collect::<Vec<_>>();
+            padded.as_slice()
+        } else {
+            latent
+        };
         if let Err(err) = store.run(arena, b, ids, weights, latent, &mut sum, stats, cancel) {
             if reuse {
                 self.decode.sum = sum;
@@ -624,7 +708,7 @@ impl Cache {
         Ok(())
     }
     pub fn capacity(&self) -> usize {
-        self.capacity
+        self.capacity + self.ring_slots()
     }
     /// Return the coldest pages to the OS before committing more KV.
     /// Called under the shared cache lock, between complete batches.
@@ -632,9 +716,12 @@ impl Cache {
         if target < 80 {
             return Err("insufficient Nano expert headroom".into());
         }
-        if target >= self.capacity {
+        if target >= self.capacity() {
             return Ok(());
         }
+        // KV/session growth takes priority. The next fast forward can
+        // reborrow the smaller budget after admission.
+        self.release_ring();
         if let Some(store) = &mut self.stq {
             // STQ owns a contiguous prefix, independent of the MXFP4 free
             // list. Discard the entire excluded suffix in one syscall.
@@ -704,16 +791,29 @@ impl Cache {
     pub fn uncommitted_bytes(&self) -> u64 {
         match &self.stq {
             Some(store) => store.uncommitted(self.capacity * self.stride),
-            None => self.unused_bytes(),
+            None => {
+                let future = self
+                    .fast_ring
+                    .as_ref()
+                    .and_then(|r| r.mapping.as_ref().map(|m| r.store.uncommitted(m.len())))
+                    .unwrap_or(0);
+                (self.free.len() * self.stride) as u64 + future
+            }
         }
     }
     pub fn unused_bytes(&self) -> u64 {
         if let Some(store) = &self.stq {
             return store.unused(self.capacity * self.stride);
         }
-        (self.free.len() * self.stride) as u64
+        let unused = self
+            .fast_ring
+            .as_ref()
+            .and_then(|r| r.mapping.as_ref().map(|m| r.store.unused(m.len())))
+            .unwrap_or(0);
+        (self.free.len() * self.stride) as u64 + unused
     }
     pub fn restore_capacity(&mut self, target: usize) {
+        let target = target.saturating_sub(self.ring_slots());
         // Ring offsets are modulo the live arena length.
         if self.capacity < target && !self.retired.is_empty() {
             if let Some(store) = &mut self.stq {
@@ -1465,4 +1565,28 @@ fn stq_resize_counts_only_unwritten_pages() {
         assert_eq!(cache.limits(), [capacity * 2, 0]);
         assert_eq!(cache.uncommitted_bytes(), unwritten * stride);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn server_stq_budget_returns_to_mxfp4_on_growth_and_strict_switch() {
+    let mut cache = Cache::new(crate::NANO, 86).unwrap();
+    let stride = cache.stride as u64;
+    cache.attach_stq(crate::stq::Store::test_ring_with_count(12));
+    assert_eq!(cache.ring_slots(), 0);
+    for capacity in [86, 83] {
+        cache.shrink(capacity).unwrap();
+        assert_eq!(cache.uncommitted_bytes(), capacity as u64 * stride);
+        let (store, ring) = cache.fast_ring().unwrap();
+        assert_eq!(ring.len(), (capacity - 80) * stride as usize);
+        store.fill_test_ring(ring);
+        assert_eq!(cache.capacity(), capacity);
+        assert_eq!(cache.free.len(), 80);
+        assert_eq!(cache.uncommitted_bytes(), 80 * stride);
+    }
+    cache.release_ring();
+    assert_eq!(cache.free.len(), 83);
+    assert_eq!(cache.uncommitted_bytes(), 83 * stride);
+    cache.restore_capacity(86);
+    assert_eq!(cache.free.len(), 86);
 }
