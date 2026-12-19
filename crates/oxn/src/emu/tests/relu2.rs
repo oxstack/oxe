@@ -1,5 +1,7 @@
 use super::*;
-use crate::{CAPS_ALL, W8A8_F_RELU2T16, W8A8_F_X_NONNEG, W8A8_LUT_BYTES};
+use crate::{
+    CAPS_ALL, W8A8_F_2PASS, W8A8_F_FWHT64, W8A8_F_RELU2T16, W8A8_F_X_NONNEG, W8A8_LUT_BYTES,
+};
 
 fn squared_relu(bits: u16) -> u16 {
     let x = half_to_f32(bits);
@@ -79,8 +81,6 @@ fn reject_bad_flags_spans_caps_and_edges() {
     let min = crate::w8a8_vtcm_min(a.k, a.k_blk, a.flags) as u32;
     for (extra, offset, cap, reason) in [
         (W8A8_F_SWIGLU, aux, 0, "FLAGS"),
-        (W8A8_F_FWHT64, aux, 0, "FLAGS"),
-        (W8A8_F_2PASS, aux, 0, "FLAGS"),
         (0x100, aux, 0, "FLAGS"),
         (0, aux - 1, 0, "ALIGN"),
         (0, aux + 128, 0, "BOUNDS_W"),
@@ -95,19 +95,51 @@ fn reject_bad_flags_spans_caps_and_edges() {
         let err = emu.gemm_w8a8_with_aux(0, &bad, offset).unwrap_err();
         assert!(err.contains(reason), "{err}");
     }
-    for (flags, k_blk) in [
-        (0, 256),
-        (W8A8_F_X_TILES | W8A8_F_FWHT64, 256),
-        (W8A8_F_X_TILES | W8A8_F_2PASS, 256),
-        (W8A8_F_X_TILES, 512),
+    for (flags, k_blk, sh1) in [
+        (0, 256, 0),
+        (W8A8_F_X_TILES | W8A8_F_FWHT64, 256, 0),
+        (W8A8_F_X_TILES, 512, 0),
+        (W8A8_F_X_TILES | W8A8_F_2PASS, 512, 4), // shift 3 < 4
+        (W8A8_F_X_TILES | W8A8_F_2PASS, 1024, 5), // shift 4 < 5
+        (W8A8_F_X_TILES | W8A8_F_2PASS, 2048, 0),
     ] {
         let bad = GemmW8a8Args {
             flags: flags | W8A8_F_X_NONNEG,
             k: k_blk,
             k_blk,
+            shift_plus_1: sh1,
             ..a
         };
         assert!(emu.gemm_w8a8(0, &bad).unwrap_err().contains("FLAGS"));
+    }
+    // RELU2T16 | 2PASS | FWHT64 and X_NONNEG | 2PASS (Kb=512 sh>=4, Kb=1024 sh>=5) are now accepted.
+    assert_eq!(
+        crate::w8a8_eff_shift(512, W8A8_F_X_TILES | W8A8_F_X_NONNEG | W8A8_F_2PASS, 0),
+        4
+    );
+    assert_eq!(
+        crate::w8a8_eff_shift(1024, W8A8_F_X_TILES | W8A8_F_X_NONNEG | W8A8_F_2PASS, 0),
+        5
+    );
+    assert_eq!(crate::w8a8_eff_shift(512, W8A8_F_2PASS, 0), 3);
+    assert_eq!(crate::w8a8_eff_shift(1024, W8A8_F_2PASS, 0), 4);
+    let r2_2p = GemmW8a8Args {
+        flags: W8A8_F_RELU2T16 | W8A8_F_2PASS | W8A8_F_FWHT64,
+        ..a
+    };
+    emu.gemm_w8a8_with_aux(0, &r2_2p, aux).unwrap();
+    for (k_blk, sh1) in [(256, 0), (512, 0), (512, 5), (1024, 0), (1024, 6)] {
+        let ok = GemmW8a8Args {
+            flags: W8A8_F_X_TILES | W8A8_F_X_NONNEG | W8A8_F_2PASS,
+            k: k_blk,
+            k_blk,
+            shift_plus_1: sh1,
+            ..a
+        };
+        assert!(
+            emu.gemm_w8a8(0, &ok).is_ok() || emu.gemm_w8a8(0, &ok).unwrap_err().contains("BOUNDS"),
+            "k_blk={k_blk} sh1={sh1}"
+        );
     }
     let unsigned = GemmW8a8Args {
         flags: W8A8_F_X_TILES | W8A8_F_X_NONNEG,
@@ -359,4 +391,129 @@ fn check_cosines(input: &[u16], up: &[f32], down: &[f32], signed: &[u16], unsign
         eprintln!("{mode} min={min:.9} mean={mean:.9}");
     }
     assert!(stats[1].0 >= 0.9999 && stats[1].1 > stats[0].1);
+}
+
+fn check_single_cosine(input: &[u16], up: &[f32], down: &[f32], output: &[u16], label: &str) {
+    let dot = |x: &[f32], w: &[f32]| x.iter().zip(w).map(|(a, b)| a * b).sum::<f32>();
+    let mut rows = Vec::with_capacity(256);
+    for (m, row) in input.as_chunks::<K>().0.iter().enumerate() {
+        let x: Vec<_> = row.iter().copied().map(half_to_f32).collect();
+        let hidden: Vec<_> = up
+            .as_chunks::<K>()
+            .0
+            .iter()
+            .map(|w| {
+                let u = (16.0 * (dot(&x, w) / 16.0).tanh()).max(0.0);
+                u * u
+            })
+            .collect();
+        let reference: Vec<_> = down
+            .as_chunks::<O>()
+            .0
+            .iter()
+            .map(|w| dot(&hidden, w))
+            .collect();
+        let (mut xy, mut xx, mut yy) = (0.0, 0.0, 0.0);
+        for (n, &v) in reference.iter().enumerate() {
+            let tile = (m / 32) * (K / 32) + n / 32;
+            let a = f64::from(half_to_f32(output[tile * TILE_ELMS + tile_idx(m, n)]));
+            let b = f64::from(v);
+            xy += a * b;
+            xx += a * a;
+            yy += b * b;
+        }
+        rows.push(xy / (xx * yy).sqrt());
+    }
+    assert!(rows.iter().all(|s| s.is_finite()));
+    let min = rows.iter().copied().fold(1.0, f64::min);
+    let mean = rows.iter().sum::<f64>() / rows.len() as f64;
+    eprintln!("{label} min={min:.9} mean={mean:.9}");
+    assert!(min >= 0.9999, "{label}: min={min:.9} < 0.9999");
+}
+
+#[test]
+fn fused_2pass_relu2_and_2pass_nonneg_cosine() {
+    const T: usize = 256;
+    for (b1, fl1, b2, label) in [
+        (768, 0, 512, "w1_768_3p_w2_512_2p_xu8"),
+        (768, 0, 1024, "w1_768_3p_w2_1024_2p_xu8"),
+        (
+            256,
+            W8A8_F_2PASS | W8A8_F_FWHT64,
+            512,
+            "w1_256_2p_fwht_w2_512_2p_xu8",
+        ),
+    ] {
+        let fwht1 = fl1 & W8A8_F_FWHT64 != 0;
+        let mut emu = Emu::with_moe_caps(8 << 20, 1, CAPS_ALL);
+        let mut seed = 145;
+        let mut weights = |o: usize, k: usize, kb: usize, fwht: bool| {
+            let w: Vec<_> = (0..o * k).map(|_| rand_f(&mut seed, 0.25)).collect();
+            let mut bytes = vec![0; w8a8_weight_bytes(o as u32, k as u32, kb as u32)];
+            crate::wfmt::pack_w8a8_from_f32(&mut bytes, &w, o, k, kb, fwht);
+            (bytes, w)
+        };
+        let (mut first, up) = weights(O, K, b1, fwht1);
+        let (second, down) = weights(K, O, b2, false);
+        let aux = first.len() as u32;
+        first.extend(vec![0u8; W8A8_LUT_BYTES]);
+        let mut upload = |data: &[u8]| {
+            let buf = emu.alloc(0, round_up(data.len())).unwrap();
+            // SAFETY: fresh allocation covers the source byte count.
+            unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), buf.ptr, data.len()) };
+            buf
+        };
+        let w1 = upload(&first);
+        let w2 = upload(&second);
+        let x = emu.alloc(0, T * K * 2).unwrap();
+        let mid = emu.alloc(0, T * O * 2).unwrap();
+        let y = emu.alloc(0, T * K * 2).unwrap();
+        let cmd = emu.alloc(0, 4096).unwrap();
+        let input: Vec<_> = (0..T * K)
+            .map(|_| f32_to_half(rand_f(&mut seed, 3.0)))
+            .collect();
+        write_u16(&x, 0, &input);
+        let g = GemmW8a8Args {
+            x_slot: x.slot,
+            w_slot: w1.slot,
+            y_slot: mid.slot,
+            t: T as u32,
+            k: K as u32,
+            o: O as u32,
+            k_blk: b1 as u32,
+            flags: fl1,
+            ..Default::default()
+        };
+        let d = GemmW8a8Args {
+            x_slot: mid.slot,
+            w_slot: w2.slot,
+            y_slot: y.slot,
+            t: T as u32,
+            k: O as u32,
+            o: K as u32,
+            k_blk: b2 as u32,
+            flags: W8A8_F_X_TILES | W8A8_F_X_NONNEG | W8A8_F_2PASS,
+            ..Default::default()
+        };
+        let pair = [BatchCmd::gemm_w8a8_relu2(&g, aux), BatchCmd::gemm_w8a8(&d)];
+        assert_eq!(crate::ffn_edge_bytes(&pair, 8 << 20), Some(2 * T * O));
+        // SAFETY: two 64-byte commands fit the 4 KiB command buffer.
+        unsafe { std::ptr::copy_nonoverlapping(pair.as_ptr(), cmd.ptr.cast(), 2) };
+        let poison = vec![0x7e01; T * O];
+        write_u16(&mid, 0, &poison);
+        write_u16(&y, 0, &vec![0; T * K]);
+        emu.batch(
+            0,
+            &BatchArgs {
+                cmd_slot: cmd.slot,
+                cmd_off: 0,
+                count: 2,
+                flags: crate::BATCH_F_VTCM_FFN,
+            },
+        )
+        .unwrap();
+        assert_eq!(read_u16(&mid, 0, T * O), poison);
+        let fused = read_u16(&y, 0, T * K);
+        check_single_cosine(&input, &up, &down, &fused, label);
+    }
 }
