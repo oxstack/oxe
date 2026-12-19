@@ -16,6 +16,26 @@ fn available_memory() -> Option<u64> {
     available
 }
 impl Nano {
+    #[cfg(test)]
+    pub(crate) fn evaluated_tokens(&self) -> u64 {
+        self.inner.evaluated_tokens()
+    }
+    fn restored(&mut self) {
+        self.sam.reset();
+        self.sam.extend_slice(self.inner.tokens());
+        self.logits.clear();
+    }
+    #[cfg(test)]
+    pub(crate) fn fixture(inner: nemoexp::Engine) -> Self {
+        Self {
+            max_depth: 3,
+            depth: 3,
+            inner,
+            sam: SuffixAutomaton::new(),
+            logits: vec![],
+        }
+    }
+
     pub fn open(
         path: &std::path::Path,
         ctx: usize,
@@ -112,11 +132,45 @@ impl Engine for Nano {
         self.sam.rewind(s.tokens().len());
         Ok(())
     }
-    fn snapshot_size_hint(&self) -> usize {
-        32 << 20
+    fn state_id(&self) -> Option<String> {
+        Some(self.inner.state_id())
     }
-    fn snapshot_bytes(_: &Self::Snapshot) -> usize {
-        32 << 20
+    fn state_size_hint(&self) -> usize {
+        self.inner.state_size()
+    }
+    fn save_state(&mut self, w: &mut dyn std::io::Write) -> Result<()> {
+        self.inner.save_state(w).map_err(EngineError)
+    }
+    fn load_state(&mut self, r: &mut dyn std::io::Read, n: usize) -> Result<()> {
+        self.inner.load_state(r, n).map_err(EngineError)?;
+        self.restored();
+        Ok(())
+    }
+    fn kv_row_bytes(&self) -> usize {
+        self.inner.kv_row_bytes()
+    }
+    fn kv_rows_save(&mut self, a: usize, b: usize, w: &mut dyn std::io::Write) -> Result<()> {
+        self.inner.save_rows(a, b, w).map_err(EngineError)
+    }
+    fn kv_rows_load(&mut self, a: usize, b: usize, r: &mut dyn std::io::Read) -> Result<()> {
+        self.inner.load_rows(a, b, r).map_err(EngineError)
+    }
+    fn snap_save(&mut self, s: &Self::Snapshot, w: &mut dyn std::io::Write) -> Result<()> {
+        self.inner.save_snapshot(s, w).map_err(EngineError)
+    }
+    fn snap_save_live(&mut self, w: &mut dyn std::io::Write) -> Result<()> {
+        self.inner.save_live_snapshot(w).map_err(EngineError)
+    }
+    fn snap_load(&mut self, r: &mut dyn std::io::Read, n: usize) -> Result<()> {
+        self.inner.load_snapshot(r, n).map_err(EngineError)?;
+        self.restored();
+        Ok(())
+    }
+    fn snapshot_size_hint(&self) -> usize {
+        (32 << 20) + 4 * self.n_past()
+    }
+    fn snapshot_bytes(snapshot: &Self::Snapshot) -> usize {
+        (32 << 20) + 4 * snapshot.tokens().len()
     }
     fn spec_max_depth(&self) -> usize {
         self.max_depth
@@ -254,4 +308,68 @@ fn decode_reuses_sampled_row_and_preserves_history() {
     assert_eq!(winners.len(), extra.len() + 1);
     nano.spec_rewind(1).unwrap();
     assert_eq!(nano.inner.tokens(), &[1, 2, 3, 4, 0]);
+}
+
+#[test]
+fn segmented_state_store_restores_earlier_gdp_and_sam() {
+    use crate::state_store::{snap_key, Identity, Plan, SnapRef, StateStore};
+    let dir = tempfile::tempdir().unwrap();
+    let mut nano = Nano::fixture(nemoexp::mini_engine());
+    let id = Identity::new("mini", &nano.state_id().unwrap(), 8, "", "test", false);
+    let prompt = [1, 2, 3, 4, 5, 6, 7, 8, 9, 1, 2, 3, 4];
+    let pos = prompt.len();
+    let key = snap_key(&id.hash, &[], &prompt, pos);
+    let mut store = StateStore::open(dir.path(), id, 1 << 24, 0, true).unwrap();
+    store.min_free_bytes = 0;
+    store.min_mem_bytes = 0;
+    nano.prefill(&prompt).unwrap();
+    let snapshot = nano.snapshot().unwrap();
+    let expected = nano.decode(5).unwrap().to_vec();
+    let (c, bytes) = store
+        .write_snap(&mut nano, &key, pos, Some(&snapshot))
+        .unwrap();
+    let plan = Plan {
+        sid: "mini".into(),
+        blocks: vec![],
+        snap: SnapRef {
+            pos,
+            class: "anchor".into(),
+            key,
+            c,
+            clean: true,
+            bytes,
+        },
+    };
+    store.load(&mut nano, &plan).unwrap();
+    assert_eq!(nano.inner.tokens(), prompt);
+    assert_eq!(copy_proposal(&nano.sam, 5, 3), [6, 7, 8]);
+    let actual = nano.decode(5).unwrap();
+    assert_eq!(
+        actual.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+        expected.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn parked_nano_only_reuses_a_saved_position() {
+    let mut nano = Nano::fixture(nemoexp::mini_engine());
+    let mut cache = crate::cache::PrefixCache::new(4);
+    cache.park_budget = 64 << 20;
+    let prompt = [1, 2, 3, 4, 5, 6, 7, 8];
+    nano.prefill(&prompt[..3]).unwrap();
+    cache.adopt(&prompt[..3], true);
+    cache.checkpoint(&mut nano).unwrap();
+    nano.prefill(&prompt[3..]).unwrap();
+    cache.tokens.extend_from_slice(&prompt[3..]);
+    cache.park_whole(&mut nano).unwrap();
+    cache.reset(&mut nano);
+    // Six tokens match, but only the three-token checkpoint has a valid GDP bank.
+    let edit = [1, 2, 3, 4, 5, 6, 9];
+    assert_eq!(cache.prepare(&mut nano, &edit, true).unwrap(), 3);
+    assert_eq!(nano.inner.tokens(), &edit[..3]);
+    let mut plain = nemoexp::mini_engine();
+    assert_eq!(
+        nano.prefill(&edit[3..]).unwrap(),
+        plain.prefill(&edit).unwrap()
+    );
 }

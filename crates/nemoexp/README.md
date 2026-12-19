@@ -109,6 +109,29 @@ for evicted experts. Earlier hints get newer initial ages within each
 partition so the coldest rank loses a count tie. Legacy IDs and
 `NEMOLF01` retain their initial counts.
 
+## Reusing prompts and sessions
+
+Use `oxe-server --prefix-cache default` to keep shared system anchors across
+restarts. Use `--state-cache default` for conversation checkpoints and
+shared 256-token KV blocks. Both disk stores are opt-in. Keep the cache
+directory private because the files contain prompt token IDs. For cold
+runs, `--prompt-cache off` disables prompt reuse and both disk stores.
+The expert hotset has its own switch, `--flash-hotset off`.
+
+Nano resumes only at an exact saved position within the matching prefix.
+A shorter match needs an earlier checkpoint or a fresh prefill. The CPU
+cache identity includes the model fingerprint, dense quantization mode,
+MTP configuration and KV layout. With MTP enabled, a nonempty version 1
+checkpoint occupies 31,666,339 bytes plus 11,524 bytes per token, including
+token IDs and the FP16 attention and indexer rows. A 4,096-token checkpoint
+takes 78,868,643 bytes before the server's outer file header.
+
+`NemoSession::save_state` streams a complete CRC32-protected checkpoint.
+`load_state` requires the expected token count and a reader bounded to
+that checkpoint. A fresh session reads into reserved KV storage. Replacing
+a live sequence needs temporary arena space to preserve the old sequence
+through checksum verification.
+
 ## Request counters
 
 The Nano server log reports resident hits per routed selection, distinct
