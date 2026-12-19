@@ -160,6 +160,17 @@ fn reflect(state: &mut [f32], key: &[f32], diff: &[f32]) {
 }
 impl Gdp {
     fn step_batch(&mut self, w: &Weights, s: Shape, deltas: &[Delta], base: Option<&Gdp>) -> Batch {
+        self.step_timed(w, s, deltas, base, &mut Stats::default())
+    }
+    fn step_timed(
+        &mut self,
+        w: &Weights,
+        s: Shape,
+        deltas: &[Delta],
+        base: Option<&Gdp>,
+        stats: &mut Stats,
+    ) -> Batch {
+        let start = Instant::now();
         if deltas.is_empty() {
             return vec![];
         }
@@ -208,6 +219,8 @@ impl Gdp {
             let slot = (self.oldest + 2 - i) % 3;
             self.conv[slot * n..][..n].copy_from_slice(&d.raw);
         }
+        stats.gdp_conv_ns += start.elapsed().as_nanos();
+        let start = Instant::now();
         let size = s.dk * s.dv;
         let mut heads = vec![0.; s.heads * s.dv * deltas.len()];
         self.state
@@ -257,6 +270,7 @@ impl Gdp {
                     }
                 }
             });
+        stats.gdp_scan_ns += start.elapsed().as_nanos();
         let mut result = vec![vec![0.; s.heads * s.dv]; deltas.len()];
         for (h, head) in heads.chunks_exact(s.dv * deltas.len()).enumerate() {
             for (dst, src) in result.iter_mut().zip(head.chunks_exact(s.dv)) {
@@ -265,6 +279,7 @@ impl Gdp {
         }
         result
     }
+    #[allow(clippy::too_many_arguments)]
     fn run(
         &mut self,
         w: &Weights,
@@ -273,7 +288,9 @@ impl Gdp {
         journal: &mut Vec<Delta>,
         buffers: &mut [Buffers; 6],
         base: Option<&Gdp>,
+        stats: &mut Stats,
     ) -> Batch {
+        let start = Instant::now();
         let input = crate::q8::Shared::new(x);
         let [q_buf, k_buf, v_buf, g_buf, a_buf, b_buf] = buffers;
         let mm = |k: &str, buf: &mut Buffers| {
@@ -289,6 +306,9 @@ impl Gdp {
                 )
             },
         );
+        stats.gdp_proj_ns += start.elapsed().as_nanos();
+        let glue = Instant::now();
+        let prior = stats.gdp_conv_ns + stats.gdp_scan_ns;
         for (values, buf) in [(k, &mut *k_buf), (v, &mut *v_buf)] {
             for (r, v) in raw.iter_mut().zip(values) {
                 r.extend_from_slice(&v);
@@ -310,7 +330,7 @@ impl Gdp {
             let delta = Delta { raw, decay, beta };
             journal.push(delta);
         }
-        let mut y = self.step_batch(w, s, &journal[start..], base);
+        let mut y = self.step_timed(w, s, &journal[start..], base, stats);
         // Prefill commits immediately. Speculative rows stay owned by
         // the journal until replay and any server rewind have finished.
         if base.is_none() {
@@ -329,7 +349,12 @@ impl Gdp {
                 norm(o, scale, None)
             }
         }
-        w.m["attn_output"].apply(&y)
+        stats.gdp_glue_ns +=
+            glue.elapsed().as_nanos() - (stats.gdp_conv_ns + stats.gdp_scan_ns - prior);
+        let start = Instant::now();
+        let result = w.m["attn_output"].apply(&y);
+        stats.gdp_proj_ns += start.elapsed().as_nanos();
+        result
     }
 }
 pub(crate) type Journal = Vec<Vec<Delta>>;
@@ -417,7 +442,7 @@ impl Kv {
             self.index.extend(i.into_iter().map(f16::from_f32));
         }
     }
-    fn run(&mut self, w: &Weights, s: Shape, x: &Batch) -> Batch {
+    fn run(&mut self, w: &Weights, s: Shape, x: &Batch, stats: &mut Stats) -> Batch {
         let input = crate::q8::Shared::new(x);
         self.append(w, &input);
         let stride = 2 * s.att;
@@ -425,6 +450,7 @@ impl Kv {
         let mut q = w.m["attn_q"].shared(&input);
         let mut iq = vec![];
         let mut proj = vec![];
+        let start = Instant::now();
         if end > s.top {
             let mut nq = x.clone();
             for a in &mut nq {
@@ -433,9 +459,11 @@ impl Kv {
             iq = w.m["indexer.attn_q_b"].apply(&nq);
             proj = w.m["indexer.proj"].shared(&input);
         }
+        stats.dsa_index_ns += start.elapsed().as_nanos();
         for (t, row) in q.iter_mut().enumerate() {
             let n = end - x.len() + t + 1;
             let kv = |i: usize| &self.rows[i * stride..][..stride];
+            let start = Instant::now();
             let ids = if n > s.top {
                 let mut ranked: Vec<_> = self.index[..n * s.idx]
                     .par_chunks_exact(s.idx)
@@ -466,6 +494,8 @@ impl Kv {
             } else {
                 (0..n).collect()
             };
+            stats.dsa_index_ns += start.elapsed().as_nanos();
+            let start = Instant::now();
             let mut selected = vec![0.; ids.len() * stride];
             selected
                 .par_chunks_mut(stride)
@@ -475,6 +505,8 @@ impl Kv {
                         *a = b.to_f32();
                     }
                 });
+            stats.dsa_convert_ns += start.elapsed().as_nanos();
+            let start = Instant::now();
             row.par_chunks_mut(s.att).for_each(|head| {
                 let mut scores: Row = if x.len() > 8 {
                     ordered_scores(head, &selected, stride)
@@ -492,6 +524,7 @@ impl Kv {
                     }
                 }
             });
+            stats.dsa_score_ns += start.elapsed().as_nanos();
         }
         w.m["attn_output"].apply(&q)
     }
@@ -620,6 +653,14 @@ fn moe(
     }
     stats.gdp += timing.gdp;
     stats.dsa += timing.dsa;
+    stats.gdp_proj_ns += timing.gdp_proj_ns;
+    stats.gdp_conv_ns += timing.gdp_conv_ns;
+    stats.gdp_scan_ns += timing.gdp_scan_ns;
+    stats.gdp_glue_ns += timing.gdp_glue_ns;
+    stats.dsa_convert_ns += timing.dsa_convert_ns;
+    stats.dsa_score_ns += timing.dsa_score_ns;
+    stats.dsa_index_ns += timing.dsa_index_ns;
+
     let (ids, weights, pending) = routes?;
     // With no resident mass the shared expert alone supplies the draft.
     if ids.is_empty() {
@@ -633,6 +674,17 @@ fn moe(
         // and its original weight even when experts repeat across tokens.
         for (route, &id) in ids.iter().enumerate() {
             bins[id].push(route);
+        }
+        if let Some(trace) = &mut stats.trace {
+            for (id, bin) in bins.iter().enumerate().filter(|(_, bin)| !bin.is_empty()) {
+                trace.push((
+                    b as u8,
+                    id as u16,
+                    bin.len() as u32,
+                    bin.iter().map(|&i| weights[i]).sum(),
+                    cache.resident(b, id),
+                ));
+            }
         }
         let x: Vec<_> = latent
             .iter()
@@ -649,12 +701,14 @@ fn moe(
                     inputs: group.iter().map(|&i| &x[i / 10]).collect(),
                 })
                 .collect();
-            let (results, zeros) = mxfp4::evaluate(&jobs, s);
+            let (results, zeros) = mxfp4::evaluate(&jobs, s, &mut timing);
             for (&i, row) in bins[id].iter().zip(results.into_iter().flatten()) {
                 outputs[i] = row;
             }
             zeros
         })?;
+        stats.expert_decode_ns += timing.expert_decode_ns;
+        stats.expert_act_ns += timing.expert_act_ns;
         for (route, y) in outputs.into_iter().enumerate() {
             for (a, v) in sum[route / 10].iter_mut().zip(y) {
                 *a += v * weights[route]
@@ -733,7 +787,7 @@ pub(crate) fn routed(
                 mxfp4::Expert { up, down, inputs }
             })
             .collect();
-        let (results, zeros) = mxfp4::evaluate(&jobs, cache.shape());
+        let (results, zeros) = mxfp4::evaluate(&jobs, cache.shape(), stats);
         stats.zeros += zeros as u64;
         for (group, rows) in groups.into_iter().zip(results) {
             for (&i, row) in group.iter().zip(rows) {
@@ -822,8 +876,9 @@ impl Graph {
                         &mut journal[b],
                         &mut self.gdp_buffers,
                         base.map(|v| &v[b]),
+                        stats,
                     ),
-                    Mixer::Dsa => self.kv[b].run(w, s, &x),
+                    Mixer::Dsa => self.kv[b].run(w, s, &x, stats),
                 };
                 match block.mixer {
                     Mixer::Gdp => stats.gdp += begin.elapsed(),
@@ -902,7 +957,7 @@ impl Graph {
             &mut self.stats,
             |stats| {
                 let begin = Instant::now();
-                add(&mut x, kv.run(w, s, &a));
+                add(&mut x, kv.run(w, s, &a, stats));
                 stats.dsa += begin.elapsed();
                 normalized(x.clone(), &v["ffn_norm"])
             },
@@ -1015,7 +1070,15 @@ mod bench {
                 let mut state = Gdp::default();
                 let mut buffers = Default::default();
                 measure("GDP B=1", || {
-                    state.run(&w, NANO, &one, &mut vec![], &mut buffers, None)
+                    state.run(
+                        &w,
+                        NANO,
+                        &one,
+                        &mut vec![],
+                        &mut buffers,
+                        None,
+                        &mut Stats::default(),
+                    )
                 });
             });
         }

@@ -181,6 +181,7 @@ const KNOWN: &[(&str, Kind)] = &[
         ]),
     ),
     ("OXE_NEMO_STATS", Kind::Bool01),
+    ("OXE_NEMO_ROUTE_TRACE", Kind::Any),
     (
         "OXE_NEMO_DRAFT_CONF",
         Kind::Check(|v| {

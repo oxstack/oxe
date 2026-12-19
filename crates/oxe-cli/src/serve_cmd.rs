@@ -2293,6 +2293,7 @@ impl Host {
             "OXE_NEMO_MTP_SLOTS",
             "OXE_NEMO_PACK_CACHE",
             "OXE_NEMO_PACK_VERIFY",
+            "OXE_NEMO_ROUTE_TRACE",
             "OXE_QWEN4_NVME_KV",
             "OXE_QWEN4_NVME_KV_CACHE_MB",
             "OXE_QWEN4_KV_PAGE_DIR",

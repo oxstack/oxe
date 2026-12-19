@@ -718,7 +718,12 @@ pub(crate) struct Expert<'a> {
     pub inputs: Vec<&'a Input<'a>>,
 }
 
-pub(crate) fn evaluate(jobs: &[Expert<'_>], s: crate::Shape) -> (Vec<crate::Batch>, usize) {
+pub(crate) fn evaluate(
+    jobs: &[Expert<'_>],
+    s: crate::Shape,
+    timing: &mut crate::stats::Stats,
+) -> (Vec<crate::Batch>, usize) {
+    let start = std::time::Instant::now();
     const ROWS: usize = 256;
     const TILES: usize = 3;
     #[cfg(target_arch = "aarch64")]
@@ -797,6 +802,8 @@ pub(crate) fn evaluate(jobs: &[Expert<'_>], s: crate::Shape) -> (Vec<crate::Batc
         })
         .sum();
 
+    timing.expert_decode_ns += start.elapsed().as_nanos();
+    let start = std::time::Instant::now();
     let mut outputs: Vec<_> = jobs
         .iter()
         .map(|job| vec![vec![0.; s.latent]; job.inputs.len()])
@@ -836,6 +843,7 @@ pub(crate) fn evaluate(jobs: &[Expert<'_>], s: crate::Shape) -> (Vec<crate::Batc
             }
         }
     });
+    timing.expert_act_ns += start.elapsed().as_nanos();
     (outputs, zeros)
 }
 
@@ -854,7 +862,7 @@ pub(crate) fn expert(
             inputs: lanes.to_vec(),
         })
         .collect();
-    let (outputs, zeros) = evaluate(&jobs, s);
+    let (outputs, zeros) = evaluate(&jobs, s, &mut Default::default());
     (outputs.into_iter().flatten().collect(), zeros)
 }
 fn batch_scalar(row: &[u8], inputs: &[&Input<'_>], sums: &mut [f32; 8]) {

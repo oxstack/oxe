@@ -1,6 +1,17 @@
 use std::time::Duration;
 #[derive(Default)]
 pub(crate) struct Stats {
+    #[allow(clippy::type_complexity)]
+    pub trace: Option<Vec<(u8, u16, u32, f32, bool)>>,
+    pub gdp_proj_ns: u128,
+    pub gdp_conv_ns: u128,
+    pub gdp_scan_ns: u128,
+    pub gdp_glue_ns: u128,
+    pub dsa_convert_ns: u128,
+    pub dsa_score_ns: u128,
+    pub dsa_index_ns: u128,
+    pub expert_decode_ns: u128,
+    pub expert_act_ns: u128,
     pub detail: bool,
     pub shared_ffn: [u64; 2],
     pub dense_ffn: [u64; 2],
@@ -77,6 +88,7 @@ impl std::fmt::Display for Stats {
             ms(self.pack_verify),
             ms(self.head)
         )?;
+        write!(f," gdp_proj_ns={} gdp_conv_ns={} gdp_scan_ns={} gdp_glue_ns={} dsa_convert_ns={} dsa_score_ns={} dsa_index_ns={} expert_decode_ns={} expert_act_ns={}",self.gdp_proj_ns,self.gdp_conv_ns,self.gdp_scan_ns,self.gdp_glue_ns,self.dsa_convert_ns,self.dsa_score_ns,self.dsa_index_ns,self.expert_decode_ns,self.expert_act_ns)?;
         if self.detail {
             let pct = |[zeros, total]: [u64; 2]| 100. * ratio(zeros, total);
             let ns = |d: Duration| d.as_nanos() / u128::from(self.committed.max(1));

@@ -1683,3 +1683,41 @@ fn checkpoint_growth_and_segment_boundaries() {
     fresh.load_snapshot(&mut snap.as_slice(), n).unwrap();
     assert_eq!(checkpoint(&fresh), bytes);
 }
+
+#[test]
+fn prefill_csv() {
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    let mut e = model(dir.path(), 80, Q8);
+    let path = dir.path().join("routes.csv");
+    std::fs::File::create(&path).unwrap();
+    e.route_path = Some(path.clone());
+    Arc::get_mut(&mut e.graph.shared).unwrap().batch = 16;
+    e.begin_request();
+    for _ in 0..2 {
+        e.prefill(&[1; 16]).unwrap();
+    }
+    let data = std::fs::read_to_string(path).unwrap();
+    let mut lines = data.lines();
+    assert_eq!(
+        lines.next(),
+        Some("pass,block,expert,rows,mass,resident,cold_bytes")
+    );
+    let mut totals = [0; 2];
+    for line in lines {
+        let fields: Vec<_> = line.split(',').collect();
+        assert_eq!(fields.len(), 7);
+        assert!(fields[4].parse::<f32>().unwrap() > 0.);
+        assert_eq!(
+            fields[6],
+            if fields[5].parse::<bool>().unwrap() {
+                "0"
+            } else {
+                "3342336"
+            }
+        );
+        totals[fields[0].parse::<usize>().unwrap()] += fields[3].parse::<usize>().unwrap();
+    }
+    assert!(totals[0] > 0);
+    assert_eq!(totals[0], totals[1]);
+}

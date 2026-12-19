@@ -136,6 +136,8 @@ fn pool(cpus: &[usize]) -> Result<Arc<rayon::ThreadPool>> {
 pub struct NemoSession {
     #[cfg(test)]
     trace: Option<Batch>,
+    route_path: Option<std::path::PathBuf>,
+    route_pass: u64,
     warm_worker: Option<std::thread::JoinHandle<()>>,
     reserved: usize,
     graph: Graph,
@@ -254,13 +256,18 @@ impl NemoSession {
             }
             kv.push(cache);
         }
+        let route_path = std::env::var_os("OXE_NEMO_ROUTE_TRACE")
+            .filter(|p| !p.is_empty())
+            .map(Into::into);
         Ok(Self {
+            route_pass: 0,
             #[cfg(test)]
             trace: None,
             warm_worker: None,
             graph: Graph {
                 gdp_buffers: Default::default(),
                 stats: crate::stats::Stats {
+                    trace: route_path.as_ref().map(|_| Vec::new()),
                     detail: std::env::var("OXE_NEMO_STATS").as_deref() != Ok("0"),
                     ..Default::default()
                 },
@@ -270,6 +277,7 @@ impl NemoSession {
                 warm: None,
                 embeddings: Vec::with_capacity(8),
             },
+            route_path,
             ctx,
             reserved,
             tokens: vec![],
@@ -511,6 +519,7 @@ impl NemoSession {
     }
     pub fn begin_request(&mut self) {
         self.graph.stats = crate::stats::Stats {
+            trace: self.route_path.as_ref().map(|_| Vec::new()),
             detail: self.graph.stats.detail,
             ..Default::default()
         }
@@ -626,6 +635,33 @@ impl NemoSession {
             .pool
             .install(|| self.forward_inner(cache, tokens, prefilling))
     }
+    fn append_routes(&mut self) -> std::io::Result<()> {
+        use std::io::Write;
+        let (Some(path), Some(rows)) = (&self.route_path, &self.graph.stats.trace) else {
+            return Ok(());
+        };
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)?;
+        file.lock()?;
+        let empty = file.metadata()?.len() == 0;
+        let mut out = std::io::BufWriter::new(file);
+        if empty {
+            writeln!(out, "pass,block,expert,rows,mass,resident,cold_bytes")?;
+        }
+        for &(b, id, n, mass, resident) in rows {
+            let cold = if resident { 0 } else { 3_342_336 };
+            writeln!(
+                out,
+                "{},{b},{id},{n},{mass},{resident},{cold}",
+                self.route_pass
+            )?;
+        }
+        out.flush()?;
+        self.route_pass += 1;
+        Ok(())
+    }
     fn forward_inner(
         &mut self,
         cache: &mut Cache,
@@ -640,6 +676,9 @@ impl NemoSession {
         }) {
             let mut journal = Journal::new();
             journal.resize_with(40, Vec::new);
+            if let Some(rows) = &mut self.graph.stats.trace {
+                rows.clear();
+            }
             let h = match self
                 .graph
                 .trunk(cache, t, &mut self.bank, &mut journal, None, prefilling)
@@ -653,6 +692,13 @@ impl NemoSession {
             #[cfg(test)]
             if let Some(trace) = &mut self.trace {
                 trace.extend_from_slice(&h);
+            }
+            if prefilling {
+                if let Err(e) = self.append_routes() {
+                    eprintln!("Nano route trace disabled: {e}");
+                    self.route_path = None;
+                    self.graph.stats.trace = None;
+                }
             }
             if let Err(e) = self.catch_up(cache, t, &h) {
                 self.reset();
