@@ -15,6 +15,7 @@ pub(super) struct Drafter {
 
 #[derive(Default)]
 struct History {
+    loaded_evict_epoch: Option<u64>,
     owner: Option<Arc<()>>,
     base: usize,
     start: u32,
@@ -49,7 +50,7 @@ fn standalone() -> Result<Option<Mutex<NpuCtx>>> {
 impl Drafter {
     pub(super) fn open(slot: Option<&Slot>, path: &Path, vocab: usize) -> Result<Option<Self>> {
         let standalone = if let Some(slot) = slot {
-            if !slot.with_ctx(|ctx| Ok(ctx.supports_vtcm_draft()))? {
+            if !slot.with_draft_ctx(|ctx, _| Ok(ctx.supports_vtcm_draft()))? {
                 return Ok(None);
             }
             None
@@ -74,7 +75,7 @@ impl Drafter {
             standalone,
             history: Mutex::default(),
         };
-        d.run(slot, |ctx, _| ctx.vtcm_draft_load(&d.pack))?;
+        d.run(slot, |_, _| Ok(()))?;
         Ok(Some(d))
     }
 
@@ -83,8 +84,15 @@ impl Drafter {
         slot: Option<&Slot>,
         op: impl FnOnce(&mut NpuCtx, &mut History) -> Result<T> + Send,
     ) -> Result<T> {
-        let run = |ctx: &mut NpuCtx| {
+        let run = |ctx: &mut NpuCtx, epoch: u64| -> Result<T> {
             let mut h = self.history.lock().map_err(|_| "draft history poisoned")?;
+            // Hold the same admission through LOAD and all dependent commands.
+            // Probing an evicted bank would permanently fail the physical device.
+            if h.loaded_evict_epoch != Some(epoch) {
+                *h = History::default();
+                ctx.vtcm_draft_load(&self.pack)?;
+                h.loaded_evict_epoch = Some(epoch);
+            }
             let result = op(ctx, &mut h);
             if result.is_err() {
                 *h = History::default()
@@ -92,7 +100,7 @@ impl Drafter {
             result
         };
         if let Some(slot) = slot {
-            slot.with_ctx(run)
+            slot.with_draft_ctx(run)
         } else {
             let mut ctx = self
                 .standalone
@@ -100,8 +108,13 @@ impl Drafter {
                 .ok_or("no draft backend")?
                 .lock()
                 .map_err(|_| "draft device poisoned")?;
-            run(&mut ctx)
+            run(&mut ctx, 0)
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn loaded_epoch(&self) -> Option<u64> {
+        self.history.lock().unwrap().loaded_evict_epoch
     }
 
     pub(super) fn propose(
@@ -128,36 +141,21 @@ impl Drafter {
             *dst = v.to_bits();
         }
         self.run(slot, |ctx, h| {
-            let step = |ctx: &mut NpuCtx, pos: u32| {
-                let r = ctx.vtcm_draft_step(steps, seed, bytemuck::cast_slice(&hidden))?;
-                if r.magic != VDRAFT_MAGIC
-                    || r.crc != self.pack.checksum
-                    || r.steps != steps
-                    || Some(r.kv_pos) != pos.checked_add(steps)
-                {
-                    return Err("stale VTCM draft response".into());
-                }
-                Ok(r)
-            };
             let same = h.owner.as_ref().is_some_and(|o| Arc::ptr_eq(o, owner));
-            let result: Result<_> = (|| {
-                if !same || base != h.base + (h.pos - h.start) as usize + 1 {
-                    ctx.vtcm_draft_reset_kv()?;
-                    h.pos = 0;
-                }
-                step(ctx, h.pos)
-            })();
-            // Any prefill op may evict the payload. Retry once from an empty
-            // bank, then let native MTP take this proposal on any failure.
-            let r = match result {
-                Ok(r) => r,
-                Err(_) => {
-                    ctx.vtcm_draft_load(&self.pack)?;
-                    h.pos = 0;
-                    step(ctx, 0)?
-                }
-            };
+            if !same || base != h.base + (h.pos - h.start) as usize + 1 {
+                ctx.vtcm_draft_reset_kv()?;
+                h.pos = 0;
+            }
+            let r = ctx.vtcm_draft_step(steps, seed, bytemuck::cast_slice(&hidden))?;
+            if r.magic != VDRAFT_MAGIC
+                || r.crc != self.pack.checksum
+                || r.steps != steps
+                || Some(r.kv_pos) != h.pos.checked_add(steps)
+            {
+                return Err("stale VTCM draft response".into());
+            }
             *h = History {
+                loaded_evict_epoch: h.loaded_evict_epoch,
                 owner: Some(owner.clone()),
                 base,
                 start: h.pos,
@@ -178,14 +176,20 @@ impl Drafter {
             }
             if n == 0 || n < h.base {
                 ctx.vtcm_draft_reset_kv()?;
-                *h = History::default();
+                h.owner = None;
             } else {
                 // n includes the seed. Only accepted proposals survive.
                 let keep = n.saturating_sub(h.base + 1);
                 if keep < (h.pos - h.start) as usize {
                     let pos = h.start + keep as u32;
-                    ctx.vtcm_draft_rewind_kv(pos)?;
-                    h.pos = pos;
+                    if ctx.vtcm_draft_rewind_kv(pos).is_ok() {
+                        h.pos = pos;
+                    } else {
+                        // A rewind beyond the 512-row ring returns recoverable
+                        // VDRAFT_ARGS. Discard the draft history, never target KV.
+                        ctx.vtcm_draft_reset_kv()?;
+                        h.owner = None;
+                    }
                 }
             }
             Ok(())

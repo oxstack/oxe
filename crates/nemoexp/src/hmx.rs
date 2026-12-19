@@ -15,7 +15,7 @@ use std::time::Instant;
 use std::{
     collections::HashMap,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Condvar, Mutex,
     },
 };
@@ -550,6 +550,13 @@ struct Tickets {
     next: [u64; 2],
     served: [u64; 2],
     busy: bool,
+    vtcm_evict_epoch: u64,
+}
+
+// Unique across reopened devices. The ticket mutex serializes publication.
+fn next_epoch() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 struct Admission<'a>(&'a Submit, usize);
@@ -590,7 +597,10 @@ impl Submit {
             .build()
             .map_err(|e| e.to_string())?;
         Ok(Self {
-            queue: Mutex::default(),
+            queue: Mutex::new(Tickets {
+                vtcm_evict_epoch: next_epoch(),
+                ..Tickets::default()
+            }),
             ready: Condvar::new(),
             staging,
             pool: Some(pool),
@@ -601,6 +611,14 @@ impl Submit {
     // has a single shared bank. Release *inside* the staging pool so a caller
     // stealing the other branch during install can never wait on its own stack.
     fn project<T: Send>(&self, priority: Priority, f: impl FnOnce() -> T + Send) -> T {
+        self.admit(priority, true, move |_| f())
+    }
+    fn admit<T: Send>(
+        &self,
+        priority: Priority,
+        evicts: bool,
+        f: impl FnOnce(u64) -> T + Send,
+    ) -> T {
         let class = priority as usize;
         let mut q = self.queue.lock().unwrap();
         let ticket = q.next[class];
@@ -612,11 +630,16 @@ impl Submit {
             q = self.ready.wait(q).unwrap();
         }
         q.busy = true;
+        // Set A+B, expert and DSA projections can all overwrite the draft bank.
+        if evicts {
+            q.vtcm_evict_epoch = next_epoch();
+        }
+        let epoch = q.vtcm_evict_epoch;
         drop(q);
         let admission = Admission(self, class);
         self.staging.install(move || {
             let _guard = admission;
-            f()
+            f(epoch)
         })
     }
     fn install<T: Send>(&self, f: impl FnOnce() -> T + Send) -> T {
@@ -639,14 +662,14 @@ pub(crate) struct Slot {
     pub(crate) runtime: Mutex<HmxRuntime>,
 }
 impl Slot {
-    pub(crate) fn with_ctx<T: Send>(
+    pub(crate) fn with_draft_ctx<T: Send>(
         &self,
-        run: impl FnOnce(&mut NpuCtx) -> Result<T> + Send,
+        run: impl FnOnce(&mut NpuCtx, u64) -> Result<T> + Send,
     ) -> Result<T> {
-        self.submit.project(Priority::High, move || {
+        self.submit.admit(Priority::High, false, move |epoch| {
             let mut rt = self.runtime.lock().map_err(|_| "HMX mutex poisoned")?;
             let ctx = &mut rt.ctx;
-            self.submit.install(move || run(ctx))
+            self.submit.install(move || run(ctx, epoch))
         })
     }
     pub fn new(rt: HmxRuntime, config: Option<experts::Config>, s: Shape) -> Result<Self> {

@@ -4106,6 +4106,8 @@ fn hmx_fused_experts() {
         let mut stats = crate::stats::Stats::default();
         let slot = p.hmx.as_ref().unwrap();
         let calls = || slot.runtime.lock().unwrap().calls();
+        let epoch = || slot.with_draft_ctx(|_, epoch| Ok(epoch)).unwrap();
+        let initial = epoch();
         let start = calls();
         let out = stream_outputs(
             &p.blocks[b].1,
@@ -4121,6 +4123,7 @@ fn hmx_fused_experts() {
         .unwrap();
         assert_eq!(stats.hmx_experts, expected);
         assert_eq!(calls() - start, expected);
+        assert_eq!(initial != epoch(), expected != 0);
         assert_eq!(!stats.hmx_expert.is_zero(), expected != 0);
         assert_eq!(stats.routes, 650);
         assert_eq!(stats.hits, 65);
@@ -4196,6 +4199,7 @@ fn vtcm_target_parity_and_recovery() {
             assert!(std::process::Command::new(std::env::current_exe().unwrap())
                 .arg("vtcm_target_parity_and_recovery")
                 .env("NEMO_TEST_DRAFT_ID", id.to_string())
+                .env("OXE_NEMO_HMX_DSA", "1")
                 .env("OXE_NEMO_VTCM_DRAFTER", file.path())
                 .env("OXE_NEMO_MTP_MAX_DEPTH", "4")
                 .status()
@@ -4237,14 +4241,21 @@ fn vtcm_target_parity_and_recovery() {
     let mut plain = spec.shared().new_session().unwrap();
     let shared = spec.shared();
     let slot = shared.hmx.as_ref().unwrap();
-    let pos = || slot.with_ctx(|ctx| ctx.vtcm_draft_crc().map(|r| r.kv_pos));
+    let pos = || slot.with_draft_ctx(|ctx, _| ctx.vtcm_draft_crc().map(|r| r.kv_pos));
     assert_eq!(pos().unwrap(), 0);
+    let epoch = || slot.with_draft_ctx(|_, epoch| Ok(epoch)).unwrap();
+    let drafter = shared.drafter.as_ref().unwrap();
+    let loaded = epoch();
+    assert_eq!(drafter.loaded_epoch(), Some(loaded));
     let prompt = [1; 64];
     assert_eq!(
         bits(&spec.prefill(&prompt).unwrap()),
         bits(&plain.prefill(&prompt).unwrap())
     );
-    assert!(pos().is_err(), "HMX prefill must evict the pack");
+    // Never probe the evicted payload, even with CRC. There is no retry on
+    // RESET/STEP failure, so the first burst must reload before either command.
+    assert_ne!(loaded, epoch());
+    assert_ne!(drafter.loaded_epoch(), Some(epoch()));
     let mut token = 1;
     let mut expected = 0;
     for steps in 1..=4 {
@@ -4252,6 +4263,7 @@ fn vtcm_target_parity_and_recovery() {
         let before = spec.graph.stats.vtcm_steps;
         let (extra, rows) = spec.burst(token, &[], steps).unwrap();
         assert_eq!(spec.graph.stats.vtcm_steps - before, steps as u64);
+        assert_eq!(drafter.loaded_epoch(), Some(epoch()));
         if id == 0 {
             assert_eq!(extra, vec![0; steps]);
         } else {
@@ -4300,7 +4312,9 @@ fn vtcm_target_parity_and_recovery() {
     }
     if id == 0 {
         let mut other = shared.new_session().unwrap();
-        other.prefill(&[2, 3]).unwrap();
+        let loaded = epoch();
+        other.prefill(&prompt).unwrap();
+        assert_ne!(loaded, epoch());
         let (extra, _) = other.burst(1, &[], 2).unwrap();
         assert_eq!(extra.len(), 2);
         assert_eq!(pos().unwrap(), 2, "a different session must start fresh");
@@ -4310,7 +4324,25 @@ fn vtcm_target_parity_and_recovery() {
             2,
             "a stale owner must not rewind another sequence"
         );
+        // The mini shape skips DSA. Submit a real Nano DSA tile on this
+        // same device between a proposal and its owner's reset.
+        let kv = crate::graph::Kv {
+            rows: vec![half::f16::ZERO; 512],
+            index: vec![half::f16::ZERO; 128],
+            ..Default::default()
+        };
+        crate::hmx::Layer(slot, 0)
+            .dsa(
+                &kv,
+                &mut vec![vec![1.; 4096]],
+                &vec![],
+                &vec![],
+                &mut other.graph.stats,
+            )
+            .unwrap();
+        assert_ne!(drafter.loaded_epoch(), Some(epoch()));
         other.reset();
+        assert_eq!(drafter.loaded_epoch(), Some(epoch()));
         assert_eq!(pos().unwrap(), 0);
     }
     // An out-of-shortlist input must still have usable native teacher KV.
