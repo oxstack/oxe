@@ -1840,7 +1840,11 @@ fn embedding(recent: &mut Vec<(u32, Row)>, root: &Weights, id: u32) -> Result<Ro
     let row = if let Some(i) = recent.iter().position(|(t, _)| *t == id) {
         recent.remove(i).1
     } else {
-        let row = root.m["token_embd"].embed(id)?;
+        let row = root
+            .m
+            .get("token_embd")
+            .ok_or("missing fleet embedding")?
+            .embed(id)?;
         if recent.len() == 8 {
             recent.remove(0);
         }
@@ -2260,12 +2264,15 @@ impl Graph {
             &root.v["output_norm"],
         )
     }
-    fn mtp_input(&mut self, tokens: &[u32], prev: &[Row]) -> Result<Batch> {
+    fn mtp_input(&mut self, tokens: &[u32], prev: &[Row], inputs: Option<&[f32]>) -> Result<Batch> {
         let w = &self.shared.plan.blocks[40].1;
         let v = &w.v;
         let mut input = vec![];
-        for (&t, h) in tokens.iter().zip(prev) {
-            let mut e = embedding(&mut self.embeddings, &self.shared.plan.root, t)?;
+        for (i, (&t, h)) in tokens.iter().zip(prev).enumerate() {
+            let mut e = match inputs {
+                Some(rows) => rows[i * self.s.d..][..self.s.d].to_vec(),
+                None => embedding(&mut self.embeddings, &self.shared.plan.root, t)?,
+            };
             let mut h = h.clone();
             norm(&mut e, &v["nextn.enorm"], None);
             norm(&mut h, &v["nextn.hnorm"], None);
@@ -2276,7 +2283,7 @@ impl Graph {
     }
 
     pub fn teacher_rows(&mut self, tokens: &[u32], prev: &[Row]) -> Result<Kv> {
-        let x = self.mtp_input(tokens, prev)?;
+        let x = self.mtp_input(tokens, prev, None)?;
         let w = &self.shared.plan.blocks[40].1;
         let a = normalized(x, &w.v["attn_norm"]);
         let mut packed = Kv::default();
@@ -2292,7 +2299,19 @@ impl Graph {
         prev: &[Row],
         draft: bool,
     ) -> Result<Batch> {
-        let mut x = self.mtp_input(tokens, prev)?;
+        self.mtp_with_inputs(cache, tokens, prev, draft, None)
+    }
+
+    // Wide stage prefill carries more input rows than the eight-entry draft cache.
+    pub fn mtp_with_inputs(
+        &mut self,
+        cache: &mut Cache,
+        tokens: &[u32],
+        prev: &[Row],
+        draft: bool,
+        inputs: Option<&[f32]>,
+    ) -> Result<Batch> {
+        let mut x = self.mtp_input(tokens, prev, inputs)?;
         let w = &self.shared.plan.blocks[40].1;
         let v = &w.v;
         let a = normalized(x.clone(), &v["attn_norm"]);
