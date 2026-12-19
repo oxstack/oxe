@@ -97,14 +97,20 @@ static void oxe_vl_q80_1lane_impl(int n, float *s, const void *vx, const void *v
     }
 }
 
-// One tile holds at most 40 KiB, including both codes and scale products'
-// activation factors. Keep all 16 running vectors live across the K loop.
-template<int NP, bool Wave6 = false>
+#ifdef KERNELS_SYS_WAVE14
+extern "C" void oxe_w14_q80_four(int, float *const *, const void *, const void *, int);
+extern "C" void oxe_w14_q80_eight(int, float *const *, const void *, const void *, int);
+#endif
+
+// Full packs 128 blocks for two or four pairs (20 or 40 KiB). Keeping
+// the whole reduction in one tile avoids a second pass over the panels.
+template<int NP, bool Wave6 = false, bool Full = false>
 static __attribute__((noinline)) void oxe_vl_q80_run(int n, float *const *s, const void *vx,
                                                      const void *const *vy, int nl, int nc) {
-    constexpr int tile = 64;
+    constexpr int tile = Full ? 128 : 64;
     struct Pair { int8x16_t x[4]; float32x4_t d; };
     static_assert(sizeof(Pair) == 80);
+    static_assert(tile * NP * sizeof(Pair) <= 40 * 1024);
     Pair pre[tile][NP];
     const int nb = n / QK8_0;
     for (int start = 0; start < nb; start += tile) {
@@ -119,6 +125,14 @@ static __attribute__((noinline)) void oxe_vl_q80_run(int n, float *const *s, con
                                                       vld1_dup_f16((const __fp16 *)&c.d)));
             }
         }
+#ifdef KERNELS_SYS_WAVE14
+        if constexpr (Full) {
+            static_assert(NP == 2 || NP == 4);
+            auto kernel = NP == 2 ? oxe_w14_q80_four : oxe_w14_q80_eight;
+            kernel(len, s, vx, pre, nc / 4);
+            return;
+        }
+#endif
 #ifdef KERNELS_SYS_WAVE2
         if constexpr (Wave6) {
             // oxe_w6_q80 bounds K to one complete tile of even length.
@@ -309,15 +323,16 @@ static __attribute__((noinline)) void oxe_w14_q80_pairs(
 #endif
 static void oxe_vl_gemv_q8_0(int n, float * const * s, const void * vx, const void * const * vy, int nl, int nc) {
     if (n < QK8_0) return oxe_vl_zero(s, nl, nc/4*4);
+#ifdef KERNELS_SYS_WAVE14
+    if (nc == 2048 && (n == 2560 || n == 3072 || n == 4096)) {
+        if (nl == 2) return oxe_w14_q80_pairs(n, s, vx, vy, nc);
+        if (nl == 4) return oxe_vl_q80_run<2,false,true>(n, s, vx, vy, nl, nc);
+        if (nl == 8) return oxe_vl_q80_run<4,false,true>(n, s, vx, vy, nl, nc);
+    }
+#endif
     if (nl == 1) {
         oxe_vl_q80_1lane_impl(n, s[0], vx, vy[0], nc);
     } else if (nl <= 2) {
-#ifdef KERNELS_SYS_WAVE14
-        // A second 64-block tile would revisit every panel. Keep both
-        // accumulators live across the entire K dimension instead.
-        if (nl == 2 && nc == 2048 && (n == 2560 || n == 3072 || n == 4096))
-            return oxe_w14_q80_pairs(n, s, vx, vy, nc);
-#endif
         oxe_vl_q80_run<1>(n, s, vx, vy, nl, nc);
     } else if (nl <= 4) {
         oxe_vl_q80_run<2>(n, s, vx, vy, nl, nc);

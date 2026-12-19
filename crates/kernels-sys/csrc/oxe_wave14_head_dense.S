@@ -551,5 +551,106 @@ OXE_FUNC_END(oxe_w14_q80_pairs)
 // Append so every Oryon leaf keeps its original offset.
 #if !defined(WAVE14_VERIFY) && !defined(WAVE14_TRIAL)
 sixkernel oxe_apple_q6,1
+
+// Two activation pairs share each set of eight weight vectors. Accumulate
+// all blocks before deinterleaving the four-row outputs.
+.macro q80_two off,a,b,c,d
+    ldp q18,q19,[x5,#\off]
+    movi v20.4s,#0
+    movi v21.4s,#0
+    movi v22.4s,#0
+    movi v23.4s,#0
+    smmla v20.4s,v0.16b,v18.16b
+    smmla v21.4s,v1.16b,v18.16b
+    smmla v20.4s,v2.16b,v19.16b
+    smmla v21.4s,v3.16b,v19.16b
+    ldp q18,q19,[x5,#(\off+80)]
+    smmla v22.4s,v0.16b,v18.16b
+    smmla v23.4s,v1.16b,v18.16b
+    smmla v22.4s,v2.16b,v19.16b
+    smmla v23.4s,v3.16b,v19.16b
+    ldp q18,q19,[x5,#(\off+32)]
+    smmla v20.4s,v4.16b,v18.16b
+    smmla v21.4s,v5.16b,v18.16b
+    smmla v20.4s,v6.16b,v19.16b
+    smmla v21.4s,v7.16b,v19.16b
+    ldp q18,q19,[x5,#(\off+112)]
+    smmla v22.4s,v4.16b,v18.16b
+    smmla v23.4s,v5.16b,v18.16b
+    smmla v22.4s,v6.16b,v19.16b
+    smmla v23.4s,v7.16b,v19.16b
+    ldr q18,[x5,#(\off+64)]
+    scvtf v20.4s,v20.4s
+    scvtf v21.4s,v21.4s
+    fmul v19.4s,v18.4s,v17.4s
+    fmul v18.4s,v18.4s,v16.4s
+    fmla v\a\().4s,v20.4s,v18.4s
+    fmla v\b\().4s,v21.4s,v19.4s
+    ldr q18,[x5,#(\off+144)]
+    scvtf v22.4s,v22.4s
+    scvtf v23.4s,v23.4s
+    fmul v19.4s,v18.4s,v17.4s
+    fmul v18.4s,v18.4s,v16.4s
+    fmla v\c\().4s,v22.4s,v18.4s
+    fmla v\d\().4s,v23.4s,v19.4s
+.endm
+.macro q80_write off,a,b
+    ldp x8,x9,[x1,#\off]
+    uzp1 v0.4s,v\a\().4s,v\b\().4s
+    uzp2 v1.4s,v\a\().4s,v\b\().4s
+    str q0,[x8,x7]
+    str q1,[x9,x7]
+.endm
+// w0 blocks (1..128), x1 output pointers, x2 weights, x3 packed
+// Pair[blocks][np], w4 complete four-row panels.
+.macro q80_wide name,np
+.p2align 7
+OXE_FUNC_BEGIN(\name)
+OXE_SYM(\name):
+    cbz w0,9f
+    cbz w4,9f
+    mov x7,#0
+1:  mov x5,x3
+    mov w6,w0
+    movi v24.4s,#0
+    movi v25.4s,#0
+    movi v26.4s,#0
+    movi v27.4s,#0
+.if \np == 4
+    movi v28.4s,#0
+    movi v29.4s,#0
+    movi v30.4s,#0
+    movi v31.4s,#0
+.endif
+2:  ldr d16,[x2],#8
+    ldnp q0,q1,[x2]
+    ldnp q2,q3,[x2,#32]
+    ldnp q4,q5,[x2,#64]
+    ldnp q6,q7,[x2,#96]
+    zip1 v16.8h,v16.8h,v16.8h
+    fcvtl2 v17.4s,v16.8h
+    fcvtl v16.4s,v16.4h
+    q80_two 0,24,25,26,27
+.if \np == 4
+    q80_two 160,28,29,30,31
+.endif
+    add x2,x2,#128
+    add x5,x5,#(80*\np)
+    subs w6,w6,#1
+    b.ne 2b
+    q80_write 0,24,25
+    q80_write 16,26,27
+.if \np == 4
+    q80_write 32,28,29
+    q80_write 48,30,31
+.endif
+    add x7,x7,#16
+    subs w4,w4,#1
+    b.ne 1b
+9:  ret
+OXE_FUNC_END(\name)
+.endm
+q80_wide oxe_w14_q80_four,2
+q80_wide oxe_w14_q80_eight,4
 #endif
 OXE_STACK_NOTE
