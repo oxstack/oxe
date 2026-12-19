@@ -588,12 +588,17 @@ mod neon {
     }
 
     #[inline(never)]
-    pub(super) fn token<const N: usize>(ws: &Active<'_>, t: usize, tile: &[f32], dst: &mut [f32]) {
+    pub(super) fn token<const N: usize, const SINGLE: bool>(
+        ws: &Active<'_>,
+        t: usize,
+        tile: &[f32],
+        dst: &mut [f32],
+    ) {
         // SAFETY: baseline NEON. Each load and store uses a checked four-float chunk.
         unsafe {
             let initial = dst.as_chunks::<4>().0;
             let mut acc: [_; N] = std::array::from_fn(|i| vld1q_f32(initial[i].as_ptr()));
-            ws.active(t, |j, v| {
+            ws.active::<SINGLE>(t, |j, v| {
                 let row = &tile[j * N * 4..][..N * 4];
                 let chunks = row.as_chunks::<4>().0;
                 for i in 0..N {
@@ -1317,19 +1322,31 @@ struct Active<'a> {
 
 impl Active<'_> {
     #[inline(always)]
-    fn active(&self, t: usize, mut visit: impl FnMut(usize, f32)) {
-        for (p, counts) in self.cnt.chunks_exact(self.tokens).enumerate() {
-            let start = (p * self.tokens + t) * SEG;
-            let range = start..start + counts[t] as usize;
-            // SAFETY: evaluate_wide starts every count at zero and writes
-            // both entries before advancing it. The parallel writers have
-            // joined and these checked slices cover only that list's prefix.
-            let (indices, values) = unsafe {
-                (
-                    self.idx[range.clone()].assume_init_ref(),
-                    self.val[range].assume_init_ref(),
-                )
-            };
+    fn list(&self, index: usize) -> (&[u8], &[f32]) {
+        let start = index * SEG;
+        let range = start..start + usize::from(self.cnt[index]);
+        // SAFETY: evaluate_wide starts every count at zero and writes
+        // both entries before advancing it. The parallel writers have
+        // joined and these checked slices cover only that list's prefix.
+        unsafe {
+            (
+                self.idx[range.clone()].assume_init_ref(),
+                self.val[range].assume_init_ref(),
+            )
+        }
+    }
+
+    #[inline(always)]
+    fn active<const SINGLE: bool>(&self, t: usize, mut visit: impl FnMut(usize, f32)) {
+        // A segmented panel passes exactly one list per token. The
+        // full-panel test oracle walks every segment in the same order.
+        let segments = if SINGLE {
+            1
+        } else {
+            self.cnt.len() / self.tokens
+        };
+        for p in 0..segments {
+            let (indices, values) = self.list(p * self.tokens + t);
             for (&k, &v) in indices.iter().zip(values) {
                 visit(p * SEG + k as usize, v);
             }
@@ -1338,13 +1355,14 @@ impl Active<'_> {
 }
 
 // A worker reuses one 32 KiB expansion across all segments and experts.
-fn decode_tile(
+fn decode_tile<const SPARSE: bool>(
     s: crate::Shape,
     scales: &[u8],
     codes: &[u8],
     col: usize,
     first: usize,
     tile: &mut [f32],
+    masks: Option<&[u32; SEG / 32]>,
 ) {
     for (i, block) in tile
         .as_chunks_mut::<{ 32 * COLS }>()
@@ -1352,9 +1370,17 @@ fn decode_tile(
         .iter_mut()
         .enumerate()
     {
+        let mut bits = if SPARSE {
+            masks.map_or(u32::MAX, |m| m[i])
+        } else {
+            u32::MAX
+        };
+        if bits == 0 {
+            continue;
+        }
         let b = first / 32 + i;
         let factors = tile_factors(scales[b * s.latent + col..].first_chunk::<32>().unwrap());
-        for (k, dst) in block.as_chunks_mut::<COLS>().0.iter_mut().enumerate() {
+        let decode = |k: usize, dst: &mut [f32; COLS]| {
             let pos = ((b * 32 + k) * s.latent + col) / 2;
             let code = &codes[pos..][..16];
             #[cfg(target_arch = "aarch64")]
@@ -1364,11 +1390,51 @@ fn decode_tile(
                 let c = (code[i % 16] >> (4 * (i / 16))) & 15;
                 dst[i] = LUT[c as usize] as f32 * factors[i];
             }
+        };
+        let rows = block.as_chunks_mut::<COLS>().0;
+        if SPARSE && bits != u32::MAX {
+            // Keep the original offsets. Reduction reads only active rows
+            // and still visits each token's list in its original order.
+            while bits != 0 {
+                let k = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                decode(k, &mut rows[k]);
+            }
+        } else {
+            for (k, dst) in rows.iter_mut().enumerate() {
+                decode(k, dst);
+            }
         }
     }
 }
 
-fn wide_down(jobs: &[Expert<'_>], s: crate::Shape, ws: &Active<'_>) -> Vec<crate::Batch> {
+// Only form a union for lightly populated segments. The sum of
+// list lengths bounds both the construction cost and the union size.
+fn sparse_rows(ws: &Active<'_>) -> Vec<Option<[u32; SEG / 32]>> {
+    ws.cnt
+        .chunks_exact(ws.tokens)
+        .enumerate()
+        .map(|(p, counts)| {
+            let total: usize = counts.iter().map(|&n| usize::from(n)).sum();
+            if total == 0 || total > SEG / 2 {
+                return None;
+            }
+            let mut masks = [0u32; SEG / 32];
+            for t in 0..ws.tokens {
+                for &index in ws.list(p * ws.tokens + t).0 {
+                    masks[usize::from(index / 32)] |= 1 << (index % 32);
+                }
+            }
+            Some(masks)
+        })
+        .collect()
+}
+
+fn wide_down<const SPARSE: bool>(
+    jobs: &[Expert<'_>],
+    s: crate::Shape,
+    ws: &Active<'_>,
+) -> Vec<crate::Batch> {
     thread_local! {
         static TILE: std::cell::RefCell<Vec<f32>> = std::cell::RefCell::new(vec![0.; SEG * COLS]);
     }
@@ -1377,6 +1443,7 @@ fn wide_down(jobs: &[Expert<'_>], s: crate::Shape, ws: &Active<'_>) -> Vec<crate
         .iter()
         .map(|job| vec![vec![0.; s.latent]; job.inputs.len()])
         .collect();
+    let sparse = if SPARSE { sparse_rows(ws) } else { Vec::new() };
     let mut panels: Vec<Vec<&mut [f32]>> = (0..s.latent.div_ceil(COLS))
         .map(|_| Vec::with_capacity(ws.tokens))
         .collect();
@@ -1406,15 +1473,16 @@ fn wide_down(jobs: &[Expert<'_>], s: crate::Shape, ws: &Active<'_>) -> Vec<crate
                         val: &ws.val[start..],
                     };
                     let tile = &mut tile[..SEG.min(s.hidden - first) * COLS];
-                    decode_tile(s, scales, codes, i * COLS, first, tile);
+                    let masks = if SPARSE { sparse[p].as_ref() } else { None };
+                    decode_tile::<SPARSE>(s, scales, codes, i * COLS, first, tile, masks);
                     for (t, dst) in rows.iter_mut().enumerate() {
                         if cnt[t] == 0 {
                             continue;
                         }
                         #[cfg(target_arch = "aarch64")]
-                        neon::token::<8>(&segment, t, tile, dst);
+                        neon::token::<8, true>(&segment, t, tile, dst);
                         #[cfg(not(target_arch = "aarch64"))]
-                        segment.active(t, |j, v| {
+                        segment.active::<true>(t, |j, v| {
                             for (y, &w) in dst.iter_mut().zip(&tile[j * COLS..][..COLS]) {
                                 *y += w * v;
                             }
@@ -1504,7 +1572,8 @@ fn evaluate_wide(
                 }
             });
         });
-    let zeros = n * s.hidden - ws.cnt.iter().map(|&c| c as usize).sum::<usize>();
+    let entries = ws.cnt.iter().map(|&c| c as usize).sum::<usize>();
+    let zeros = n * s.hidden - entries;
     timing.expert_decode_ns += start.elapsed().as_nanos();
     let start = std::time::Instant::now();
     let active = Active {
@@ -1513,7 +1582,12 @@ fn evaluate_wide(
         idx: indices,
         val: values,
     };
-    let outputs = wide_down(jobs, s, &active);
+    // Dense routes bypass mask construction and all per-panel checks.
+    let outputs = if entries <= s.hidden / 2 {
+        wide_down::<true>(jobs, s, &active)
+    } else {
+        wide_down::<false>(jobs, s, &active)
+    };
     timing.expert_act_ns += start.elapsed().as_nanos();
     (outputs, zeros)
 }
@@ -2294,12 +2368,12 @@ mod tests {
                 for (t, dst) in rows.into_iter().enumerate() {
                     #[cfg(target_arch = "aarch64")]
                     match width {
-                        64 => neon::token::<16>(ws, t, tile, dst),
-                        32 => neon::token::<8>(ws, t, tile, dst),
+                        64 => neon::token::<16, false>(ws, t, tile, dst),
+                        32 => neon::token::<8, false>(ws, t, tile, dst),
                         _ => unreachable!(),
                     }
                     #[cfg(not(target_arch = "aarch64"))]
-                    ws.active(t, |j, v| {
+                    ws.active::<false>(t, |j, v| {
                         for (y, &w) in dst.iter_mut().zip(&tile[j * width..][..width]) {
                             *y += w * v;
                         }
@@ -2338,7 +2412,11 @@ mod tests {
             let idx = ws.idx.spare_capacity_mut();
             let val = ws.val.spare_capacity_mut();
             for (i, count) in ws.cnt.iter_mut().enumerate() {
-                let step = [1, 2, 7, 31, 63, 127, 251, 256][i % 8];
+                let step = if i / n % 3 == 0 {
+                    SEG
+                } else {
+                    [1, 2, 7, 31, 63, 127, 251, 256][i % 8]
+                };
                 if i / n == 7 || i % n == 0 {
                     continue;
                 }
@@ -2356,7 +2434,7 @@ mod tests {
                 val,
             };
             let expected = panel_down(&jobs, s, &active);
-            let got = wide_down(&jobs, s, &active);
+            let got = wide_down::<true>(&jobs, s, &active);
             for t in 0..n {
                 for c in 0..s.latent {
                     assert_eq!(

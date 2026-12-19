@@ -112,6 +112,8 @@ struct MtpTail {
 // and duplicate masking cannot leave stale proxy rows in a cached graph.
 struct DraftScreen {
     std::vector<mtp_screen::Block> rows;
+    std::unique_ptr<mtp_screen::ShortBatch> scratch;
+    FuseBarrier barrier;
     int k = 128;
     const ggml_tensor * source = nullptr;
 
@@ -134,6 +136,7 @@ struct DraftScreen {
         }
         const int d = (int)w->ne[0];
         std::vector<float> tmp(d);
+        scratch = std::make_unique<mtp_screen::ShortBatch>();
         source = w;
         rows.resize(w->ne[1] * (d/64));
         for (int i = 0; i < w->ne[1]; ++i) {
@@ -149,6 +152,11 @@ struct DraftScreen {
         auto & s = *static_cast<DraftScreen *>(ud);
         const auto * x = dst->src[0];
         const int n = (int)dst->ne[0];
+        if (dst->ne[1] <= 3 && nth > 1 && nth <= mtp_screen::ShortBatch::workers) {
+            s.scratch->scan(s.rows.data(), (const float *)x->data, (int)x->ne[0]/64, n,
+                            (int)dst->ne[1], ith, nth, (float *)dst->data, [&] { s.barrier.wait(ith, nth); });
+            return;
+        }
         for (int i = 0; i < dst->ne[1]; ++i)
             mtp_screen::score(s.rows.data(), (const float *)x->data+i*x->ne[0],
                               (int)x->ne[0]/64, n*ith/nth, n*(ith+1)/nth, (float *)dst->data+i*n);
@@ -160,19 +168,34 @@ struct DraftScreen {
         const int n = (int)w->ne[1], d = (int)w->ne[0];
         const auto * t = ggml_get_type_traits_cpu(w->type);
         alignas(64) uint8_t tmp[4096];
-        for (int i = ith; i < dst->ne[1]; i += nth) {
+        auto &s = *static_cast<DraftScreen *>(ud);
+        const bool parallel = dst->ne[1] <= 3 && nth > 1 && nth <= mtp_screen::ShortBatch::workers;
+        const auto *scores = (const float *)dst->src[2]->data;
+        auto *logits = (float *)dst->data;
+        if (parallel)
+            s.scratch->select(scores, logits, n, (int)dst->ne[1], s.k, ith, nth,
+                              [&] { s.barrier.wait(ith, nth); });
+        for (int i = parallel ? 0 : ith; i < dst->ne[1]; i += parallel ? 1 : nth) {
             const float * v = (const float *)x->data+i*d;
             const void * act = v;
             if (t->vec_dot_type != GGML_TYPE_F32) {
                 ggml_get_type_traits_cpu(t->vec_dot_type)->from_float(v,tmp,d);
                 act = tmp;
             }
-            mtp_screen::rescore((const float *)dst->src[2]->data+i*n, n,
-                static_cast<DraftScreen *>(ud)->k, (float *)dst->data+i*n, [&](int r) {
-                    float value;
-                    t->vec_dot(d, &value, 0, (const char *)w->data+r*w->nb[1], 0, act, 0, 1);
-                    return value;
-                });
+            auto dot = [&](int r) {
+                float value;
+                t->vec_dot(d, &value, 0, (const char *)w->data+r*w->nb[1], 0, act, 0, 1);
+                return value;
+            };
+            if (parallel) {
+                const auto &top = s.scratch->best[i];
+                for (int j = ith; j < top.count; j += nth) {
+                    int r = top.ids[j];
+                    logits[i*n+r] = dot(r);
+                }
+            } else {
+                mtp_screen::rescore(scores+i*n, n, s.k, logits+i*n, dot);
+            }
         }
     }
 };
@@ -1206,7 +1229,7 @@ static ggml_tensor * mtp_project(G & g, ggml_tensor * x, int width) {
                                      &x, 1, DraftScreen::score, GGML_N_TASKS_MAX, &screen);
         ggml_tensor * inputs[] = {weights, x, proxy};
         out = ggml_custom_4d(g.ctx0, GGML_TYPE_F32, weights->ne[1], x->ne[1], 1, 1,
-                             inputs, 3, DraftScreen::exact, 1, &screen);
+                             inputs, 3, DraftScreen::exact, x->ne[1] <= 3 ? GGML_N_TASKS_MAX : 1, &screen);
     } else {
         out = g.mm(weights, x);
     }

@@ -170,8 +170,66 @@ static void parity() {
     printf("parity=%08x\n", digest);
 }
 
+// Compare the same uneven worker ranges, including SIMD tails. Use an
+// independent serial pass to verify survivor order as well as scattered bits.
+static void short_batch() {
+    constexpr int n = 517, blocks = 5;
+    std::vector<Block> rows(n * blocks);
+    std::vector<float> x(3 * blocks * 64), scores(3*n), ref(3*n), logits(3*n), expected(3*n);
+    std::mt19937 rng(409);
+    for (auto &v : x) v = (int(rng() % 2049) - 1024) / 128.f;
+    for (auto &b : rows) {
+        for (auto &v : b.bits) v = rng();
+        b.residual = rng();
+        b.bf16 = 0x3f80;
+    }
+    std::vector<ShortBatch> scratch(1);
+    auto &work = scratch.front();
+    for (int batch : {1, 2, 3}) {
+        for (int k : {8, 127, 128}) {
+#pragma omp parallel num_threads(4)
+            {
+                int t = omp_get_thread_num(), nt = omp_get_num_threads();
+                auto wait = [] {
+#pragma omp barrier
+                };
+                work.scan(rows.data(), x.data(), blocks, n, batch, t, nt, scores.data(), wait);
+                for (int i = 0; i < batch; ++i)
+                    score(rows.data(), x.data()+i*blocks*64, blocks, n*t/nt, n*(t+1)/nt, ref.data()+i*n);
+            }
+            assert(!std::memcmp(scores.data(), ref.data(), batch*n*sizeof(float)));
+            for (int j = 0; j < batch*n; ++j) {
+                if (k == 127) scores[j] = j % 7 == 0 ? NAN : float(j % 3);
+                if (k == 8 && j % n > 4) scores[j] = INFINITY;
+            }
+#pragma omp parallel num_threads(4)
+            {
+                int t = omp_get_thread_num(), nt = omp_get_num_threads();
+                work.select(scores.data(), logits.data(), n, batch, k, t, nt, [] {
+#pragma omp barrier
+                });
+                for (int i = 0; i < batch; ++i)
+                    for (int j = t; j < work.best[i].count; j += nt) {
+                        int r = work.best[i].ids[j];
+                        logits[i*n+r] = float(r);
+                    }
+            }
+            for (int i = 0; i < batch; ++i) {
+                int count = 0;
+                rescore(scores.data()+i*n, n, k, expected.data()+i*n, [&](int r) {
+                    assert(work.best[i].ids[count++] == r);
+                    return float(r);
+                });
+                assert(count == work.best[i].count);
+            }
+            assert(!std::memcmp(logits.data(), expected.data(), batch*n*sizeof(float)));
+        }
+    }
+}
+
 int main(int argc, char **argv) {
     parity();
+    short_batch();
     if (argc > 1 && !std::strcmp(argv[1], "parity"))
         return 0;
     int n = argc > 1 ? 248320 : 512, trials = argc > 1 ? 256 : 4;
