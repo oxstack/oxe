@@ -1353,9 +1353,6 @@ pub(crate) fn stream_outputs(
     owned: std::ops::Range<usize>,
 ) -> Result<Batch> {
     let Routes { ids, weights, .. } = routes;
-    let mut wide = mxfp4::Wide::default();
-    let mut timing = Stats::default();
-
     let s = cache.shape();
     let mut bins = vec![Vec::new(); s.experts];
     // A flattened route retains token (route / 10), rank (route % 10)
@@ -1376,8 +1373,11 @@ pub(crate) fn stream_outputs(
             ));
         }
     }
-
-    let mut outputs = vec![vec![]; ids.len()];
+    let results_by_route = std::sync::Mutex::new((
+        vec![vec![]; ids.len()],
+        Stats::default(),
+        mxfp4::Wide::default(),
+    ));
     stats.activations += (ids.len() * s.hidden) as u64;
     cache.stream(b, &w.experts, &bins, stats, cancel, |id, up, down| {
         let jobs: Vec<_> = bins[id]
@@ -1388,12 +1388,27 @@ pub(crate) fn stream_outputs(
                 inputs: group.iter().map(|&i| &x[i / 10]).collect(),
             })
             .collect();
+        // Only single-group jobs overlap. Never hold a lock across Rayon work.
+        let mut wide = if jobs.len() > 1 {
+            std::mem::take(&mut results_by_route.lock().unwrap().2)
+        } else {
+            mxfp4::Wide::default()
+        };
+        let mut timing = Stats::default();
         let (results, zeros) = mxfp4::evaluate(&mut wide, &jobs, s, &mut timing);
+        let mut collected = results_by_route.lock().unwrap();
+        let (outputs, total, workspace) = &mut *collected;
+        if jobs.len() > 1 {
+            *workspace = wide;
+        }
+        total.expert_decode_ns += timing.expert_decode_ns;
+        total.expert_act_ns += timing.expert_act_ns;
         for (&i, row) in bins[id].iter().zip(results.into_iter().flatten()) {
             outputs[i] = row;
         }
         zeros
     })?;
+    let (outputs, timing, _) = results_by_route.into_inner().unwrap();
     stats.expert_decode_ns += timing.expert_decode_ns;
     stats.expert_act_ns += timing.expert_act_ns;
     Ok(outputs)
