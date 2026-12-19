@@ -407,6 +407,7 @@ pub const W8A8_F_RELU2T16: u32 = 0x40;
 /// Unsigned zero-point-zero tiled activations for three-pass blocks up to 256.
 pub const W8A8_F_X_NONNEG: u32 = 0x80;
 pub const W8A8_F_KNOWN: u32 = 0xff;
+#[allow(dead_code)]
 const W8A8_LUT_PAD: usize = 63488;
 pub const W8A8_AUX_OFF: usize = 13;
 pub const W8A8_LUT_BYTES: usize = 65536;
@@ -475,9 +476,16 @@ pub const fn w8a8_vtcm_min(k: u32, k_blk: u32, flags: u32) -> usize {
     let rec = w8a8_kblk_col_bytes(k_blk);
     let n_passes = if (flags & W8A8_F_2PASS) != 0 { 2 } else { 3 };
     let c_min = if (flags & W8A8_F_SWIGLU) != 0 { 2 } else { 1 };
-    let fixed = 2048 + au2048(nkt * 2048) + au2048(nkb * 64 * 4);
+    let nonneg = (flags & W8A8_F_X_NONNEG) != 0;
+    let fixed = (if nonneg { 2048 } else { 0 }) + au2048(nkt * 2048) + au2048(nkb * 64 * 4);
+    let bias_buf = if nonneg {
+        0
+    } else {
+        au2048(c_min * n_passes * 256)
+    };
     let ov_prep = 2 * au2048(64 * k_blk as usize * 2) + au2048(64 * k_blk as usize * 4);
     let ov_gemm = 2 * au2048(c_min * rec)
+        + 2 * bias_buf
         + 2 * au2048(c_min * 128)
         + 2 * au2048(n_passes * c_min * 2048)
         + au2048(c_min * 64 * 32 * 4)
@@ -782,7 +790,7 @@ fn ffn_edge_bytes(cmds: &[BatchCmd], vtcm: u32) -> Option<usize> {
     let activations = W8A8_F_SWIGLU | W8A8_F_RELU2T16;
     let (factor, lut) = match g[10] & (activations | W8A8_F_YCOL) {
         W8A8_F_SWIGLU if d[10] & W8A8_F_X_NONNEG == 0 => (2, 0),
-        W8A8_F_RELU2T16 => (1, W8A8_LUT_BYTES as u64),
+        W8A8_F_RELU2T16 => (1, 0),
         _ => return None,
     };
     if d[7] > 8192 {

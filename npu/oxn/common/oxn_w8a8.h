@@ -92,12 +92,15 @@ static inline uint32_t oxn_w8a8_vtcm_min(uint32_t K, uint32_t K_blk, uint32_t fl
     const uint32_t rec = (uint32_t)oxn_w8a8_kblk_col_bytes(K_blk);
     const uint32_t n_passes = (flags & OXN_W8A8_F_2PASS) ? 2u : 3u;
     const uint32_t c_min    = (flags & OXN_W8A8_F_SWIGLU) ? 2u : 1u;
-    const uint32_t fixed = 2048u
-                         + oxn_w8a8_au2048(nkt * 2048u)
-                         + oxn_w8a8_au2048(nkb * 64u * 4u);
+    const uint32_t nonneg   = (flags & OXN_W8A8_F_X_NONNEG) != 0u;
+    const uint32_t fixed    = (nonneg ? 2048u : 0u)
+                            + oxn_w8a8_au2048(nkt * 2048u)
+                            + oxn_w8a8_au2048(nkb * 64u * 4u);
+    const uint32_t bias_buf = nonneg ? 0u : oxn_w8a8_au2048(c_min * n_passes * 256u);
     const uint32_t ov_prep = 2u * oxn_w8a8_au2048(64u * K_blk * 2u)
                            + oxn_w8a8_au2048(64u * K_blk * 4u);
     const uint32_t ov_gemm = 2u * oxn_w8a8_au2048(c_min * rec)
+                           + 2u * bias_buf
                            + 2u * oxn_w8a8_au2048(c_min * 128u)
                            + 2u * oxn_w8a8_au2048(n_passes * c_min * 2048u)
                            + oxn_w8a8_au2048(c_min * 64u * 32u * 4u)
@@ -191,7 +194,7 @@ static inline int oxn_w8a8_check(const uint32_t * a, const struct oxn_slot_view 
     }
     uint32_t cap = a[OXN_W8A8_VTCM_CAP];
     if (!cap || cap > vtcm_bytes) cap = vtcm_bytes;
-    const uint32_t vmin = oxn_w8a8_vtcm_min(K, K_blk, flags) + (relu2 ? OXN_W8A8_LUT_BYTES + OXN_W8A8_LUT_PAD : 0u);
+    const uint32_t vmin = oxn_w8a8_vtcm_min(K, K_blk, flags);
     if (cap < vmin) {
         *detail = vmin;
         return OXN_E_GEMM_VTCM_CAP;
@@ -284,7 +287,7 @@ static inline uint32_t oxn_ffn_edge_bytes(const struct oxn_cmd *pair, uint32_t v
         g[OXN_W8A8_K] > 8192u || d[OXN_W8A8_K] > 8192u ||
         g[OXN_W8A8_VTCM_CAP] || d[OXN_W8A8_VTCM_CAP]) return 0;
     const uint64_t bytes = 2ull * g[OXN_W8A8_T] * d[OXN_W8A8_K];
-    return bytes <= (2u << 20) && bytes + (2u << 20) + (relu2 ? OXN_W8A8_LUT_BYTES : 0u) <= vtcm ? (uint32_t)bytes : 0;
+    return bytes <= (2u << 20) && bytes + (2u << 20) <= vtcm ? (uint32_t)bytes : 0;
 }
 
 #endif /* OXN_W8A8_H */
