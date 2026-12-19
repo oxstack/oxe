@@ -61,6 +61,22 @@ to `fleet.preload(&bytes)` before prefill. Remote entries are skipped before app
 the slot limit. Save `fleet.profile()` before closing for the next session.
 Resident sessions skip profile loading.
 
+## Wide expert prefill
+
+Set the same `OXE_NEMO_PREFILL_BATCH` on both peers (default 256, range
+8–4096). Both peers reserve scratch for the effective batch, capped by
+context, before admitting banks. The capacity examples above assume B=8.
+Use B=8 to keep the original prompt schedule. Layer splits and speculative
+verification retain their eight-position limit.
+
+For a wider expert pass, A sends a block and row count followed by chunks
+of at most 332 positions. B checks the declared size against admission and
+assembles the entire batch before grouping by expert. Each frame body fits
+262,145 words. Replies carry up to 341 full 768-float vectors per frame.
+For split banks A puts each returned vector back at its router rank before
+the FP32 sum. For whole banks B performs the same ordered sum. Local cold
+experts stream once per pass without changing the decode hotset.
+
 ## Expert wire sizes
 
 Each trunk MoE block with remote work uses one request and one response
