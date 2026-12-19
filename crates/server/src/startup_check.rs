@@ -166,6 +166,14 @@ enum Kind {
     Any,
 }
 
+const MTP_CONFIDENCE: Kind = Kind::Check(|v| {
+    v.parse::<f32>()
+        .ok()
+        .filter(|v| (0.0..=1.0).contains(v))
+        .map(|_| ())
+        .ok_or_else(|| "expected 0..1".into())
+});
+
 /// Every `OXE_*` variable the engine, server and tools read (`grep -rhoE '"OXE_[A-Z0-9_]+"' crates`), with its form.
 const KNOWN: &[(&str, Kind)] = &[
     (
@@ -190,16 +198,8 @@ const KNOWN: &[(&str, Kind)] = &[
         Kind::Word(&["0", "false", "off", "1", "true", "on", "emu"]),
     ),
     ("OXE_NEMO_PREFILL_BATCH", Kind::Uint(8, 1024)),
-    (
-        "OXE_NEMO_DRAFT_CONF",
-        Kind::Check(|v| {
-            v.parse::<f32>()
-                .ok()
-                .filter(|v| (0.0..=1.0).contains(v))
-                .map(|_| ())
-                .ok_or_else(|| "expected 0..1".into())
-        }),
-    ),
+    ("OXE_NEMO_DRAFT_CONF", MTP_CONFIDENCE),
+    ("OXE_NEMO_MTP_CONFIDENCE", MTP_CONFIDENCE),
     ("OXE_NEMO_THREADS", Kind::Uint(1, 64)),
     ("OXE_NEMO_IO_CPUS", Kind::Any),
     ("OXE_NEMO_PREFILL_IO_CPUS", Kind::Any),

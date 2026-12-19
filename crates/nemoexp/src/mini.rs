@@ -1570,7 +1570,7 @@ fn persistent_continuation_plain_and_mtp() {
                 let rows = if depth == 0 {
                     vec![e.decode(token).unwrap()]
                 } else {
-                    let (extra, rows) = e.burst(token, &[], depth).unwrap();
+                    let (extra, rows) = e.burst(token, &[], depth.min(7 - out.len())).unwrap();
                     assert_eq!(rows.len(), extra.len() + 1);
                     rows
                 };
@@ -1890,6 +1890,7 @@ fn fused_rejection_inside_mtp_discards_copy() {
     let mut spec = model(&gg, 464, Bf16);
     let mut plain = spec.shared().new_session().unwrap();
     spec.draft_vocab = 1;
+    spec.graph.stats.detail = true;
     spec.prefill(&prompt).unwrap();
     plain.prefill(&prompt).unwrap();
     let (extra, rows) = spec.burst_with_tail(7, &[], 7, |_, _| vec![0; 4]).unwrap();
@@ -1899,11 +1900,22 @@ fn fused_rejection_inside_mtp_discards_copy() {
     assert_eq!(bits(&rows[0]), bits(&plain.decode(7).unwrap()));
     assert_eq!(bits(&rows[1]), bits(&plain.decode(0).unwrap()));
     assert_eq!(winner(&rows[1]), 1);
-    // The chosen depth now depends on wall time. Only the first two
-    // MTP proposals were tested, regardless of the discarded copy tail.
-    assert_eq!(spec.control.acceptance(), Some(0.5));
-    plain.depth = spec.depth;
-    assert!(checkpoint(&spec) == checkpoint(&plain));
+    assert_eq!(spec.graph.stats.verified, [1, 1, 0]);
+    plain.draft_vocab = 1;
+    assert_serial_and_next_draft(&mut spec, &mut plain);
+    // Rewind to the hidden state where the next zero loses at the root.
+    spec.rewind(1).unwrap();
+    plain.reset();
+    plain.prefill(&prompt).unwrap();
+    plain.decode(7).unwrap();
+    assert_serial_and_next_draft(&mut spec, &mut plain);
+    // Exercise full rejection independently of machine-specific timing.
+    spec.control = Default::default();
+    let (extra, rows) = spec.burst(0, &[], 3).unwrap();
+    assert!(extra.is_empty());
+    assert_eq!(spec.graph.stats.drafted, 6);
+    assert_eq!(bits(&rows[0]), bits(&plain.decode(0).unwrap()));
+    assert_serial_and_next_draft(&mut spec, &mut plain);
     assert_eq!(
         bits(&spec.decode(1).unwrap()),
         bits(&plain.decode(1).unwrap())
@@ -1919,10 +1931,11 @@ fn fused_tail_skips_uncertain_prefix_and_pure_copy() {
     write_gg(&gg, tensors);
     let mut spec = model(&gg, 80, Bf16);
     spec.draft_vocab = 2;
-    spec.draft_conf = 0.4;
+    spec.draft_conf = Some(0.4);
     spec.prefill(&[3, 4, 5]).unwrap();
     for depth in [1, 3] {
         // At p=0.5 the first proposal clears the neural gate alone.
+        spec.control = Default::default();
         spec.depth = depth;
         let (extra, _) = spec
             .burst_with_tail(0, &[], 7, |_, _| panic!("weak prefix"))
@@ -2628,4 +2641,132 @@ fn early_shortcut_matches_serial_prep_bits() {
     compare(None);
     #[cfg(feature = "npu-prefill")]
     compare(Some(weights::Accelerator::Emu));
+}
+
+#[cfg(test)]
+fn mtp_bits(e: &Engine) -> Vec<u16> {
+    let kv = &e.graph.kv[40];
+    kv.rows
+        .iter()
+        .chain(&kv.index)
+        .map(|v| v.to_bits())
+        .collect()
+}
+
+#[test]
+fn anchor_matches_batched_teacher_at_every_width() {
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    for mode in DENSE_MODES {
+        let mut e = model(dir.path(), 464, mode);
+        e.prefill(&[3, 4, 5]).unwrap();
+        mesh_fleet::compute(&mut e, |e, cache| {
+            let base = e.tokens.len();
+            let prev = vec![e.last.clone(); 8];
+            let tokens = [7, 1, 2, 3, 4, 5, 6, 0];
+            e.graph.mtp(cache, &tokens[..1], &prev[..1], true)?;
+            let anchor = mtp_bits(e);
+            for width in 1..=8 {
+                e.truncate(base);
+                e.graph
+                    .mtp(cache, &tokens[..width], &prev[..width], false)?;
+                let batch = mtp_bits(e);
+                e.graph.kv[40].truncate(S, base);
+                assert_eq!(mtp_bits(e), anchor, "{mode:?} width {width}");
+                if width > 1 {
+                    e.graph
+                        .mtp(cache, &tokens[1..width], &prev[1..width], false)?;
+                }
+                assert_eq!(mtp_bits(e), batch);
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+}
+
+#[cfg(test)]
+fn assert_serial_and_next_draft(spec: &mut Engine, plain: &mut Engine) {
+    assert_eq!(mtp_bits(spec), mtp_bits(plain));
+    assert!(checkpoint(spec) == checkpoint(plain));
+    // Compare ungated MTP predictions across the entire vocabulary so a
+    // forced one-token proposal cannot hide a change in draft numerics.
+    let next = |e: &mut Engine| {
+        mesh_fleet::compute(e, |e, cache| {
+            let mut token = 0;
+            let mut h = vec![e.last.clone()];
+            let mut trace = Vec::new();
+            for _ in 0..3 {
+                h = e.graph.mtp(cache, &[token], &h, true)?;
+                let logits = e.head(&h, false)?.pop().unwrap();
+                token = winner(&logits);
+                trace.push((token, bits(&logits), bits(&h[0])));
+            }
+            e.truncate(e.tokens.len());
+            Ok(trace)
+        })
+        .unwrap()
+    };
+    assert_eq!(next(spec), next(plain));
+    assert!(checkpoint(spec) == checkpoint(plain));
+}
+
+#[test]
+fn anchor_transaction_veto_rewind_and_abort() {
+    let dir = tempfile::tempdir().unwrap();
+    let gg = dir.path().join("mini.gguf");
+    let (_, mut tensors) = fixtures();
+    tensors.get_mut("output.weight").unwrap().2 = floats(&vec![0.; S.vocab * S.d]);
+    write_gg(&gg, tensors);
+    for mode in [Q8, Q45HadV] {
+        let mut spec = model(&gg, 464, mode);
+        let mut plain = spec.shared().new_session().unwrap();
+        for (vocab, keep) in [(1, 0), (1, 1), (1, 2), (1, 3), (1, 4), (2, 1)] {
+            for e in [&mut spec, &mut plain] {
+                e.reset();
+                e.begin_request();
+                e.draft_vocab = vocab;
+                e.draft_conf = Some(0.9);
+                e.prefill(&[3, 4, 5]).unwrap();
+            }
+            let (extra, rows) = spec.burst(7, &[], 3).unwrap();
+            let veto = vocab == 2;
+            assert_eq!(extra, vec![0; if veto { 0 } else { 3 }]);
+            assert_eq!(
+                spec.graph.stats.attempted,
+                if veto { [1, 0, 0] } else { [1; 3] }
+            );
+            assert_eq!(spec.graph.stats.vetoed, [u64::from(veto), 0, 0]);
+            for (i, row) in rows.iter().enumerate() {
+                assert_eq!(
+                    bits(row),
+                    bits(&plain.decode(if i == 0 { 7 } else { 0 }).unwrap())
+                );
+            }
+            assert_serial_and_next_draft(&mut spec, &mut plain);
+            spec.rewind(keep).unwrap();
+            plain.reset();
+            plain.prefill(&[3, 4, 5]).unwrap();
+            for &t in &[7, 0, 0, 0][..keep] {
+                plain.decode(t).unwrap();
+            }
+            assert_serial_and_next_draft(&mut spec, &mut plain);
+        }
+        spec.reset();
+        spec.draft_vocab = 1;
+        spec.prefill(&[3, 4, 5]).unwrap();
+        let before = checkpoint(&spec);
+        assert!(spec.burst_with_tail(7, &[], 7, |_, _| vec![99]).is_err());
+        assert!(checkpoint(&spec) == before);
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        spec.set_cancel(Some(flag.clone()));
+        assert!(spec
+            .burst_with_tail(7, &[], 7, |_, _| {
+                flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                vec![]
+            })
+            .unwrap_err()
+            .starts_with("[cancelled]"));
+        assert!(checkpoint(&spec) == before);
+    }
 }
