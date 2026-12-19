@@ -5,7 +5,7 @@
  * One oxn_host object per process (a static pointer refuses a second open while one is live). It holds
  * 1..8 FastRPC sessions (user PDs on the same DSP). Session 0 is the default session; sessions 1.. are
  * reserved by name ("oxn1", "oxn2", ...). Each session has its own handle, effective domain id, buffer
- * list (slots count from 0 per session) and VTCM size. A failure on any session is sticky for the whole object.
+ * list (slots count from 0 per session) and VTCM size. A fatal failure on any session is sticky for the whole object.
  * Not thread-safe: one thread at a time.
  *
  * The device path is attended only: oxn_host_open() refuses (-2) unless OXN_ATTENDED=1.
@@ -51,14 +51,14 @@ int      oxn_host_sessions(const struct oxn_host * h);
 /* VTCM bytes of session 0. */
 uint32_t oxn_host_vtcm_bytes(const struct oxn_host * h);
 /* rpcmem alloc + memset 0 + fastrpc_mmap + OXN_OP_MMAP into the next free slot of `session`. bytes must be > 0, a
- * multiple of 4096 and <= 128 MiB. A session index out of range is refused without touching the device; any other
- * failure is sticky (see oxn_host_cmd). */
+ * multiple of 4096 and <= 512 MiB. Local argument errors leave the session usable. */
 int      oxn_host_alloc_map(struct oxn_host * h, int session, size_t bytes, uint32_t * slot, void ** ptr, char * err,
                             size_t errlen);
-/* One command on `session`. Sticky kill switch: after the first failure of ANY call (any session) every later call
+/* One command on `session`. Sticky kill switch: after a transport, session or execution failure (any session) every later call
  * returns -1 without touching the device (except oxn_host_close). On error err gets: op, rc, status hex, detail hex,
  * oxn_strerror text. Before every OXN_OP_GEMM the library runs oxn_gemm_check() locally against that session's slot
- * table (na must be >= OXN_GEMM_NARGS) and refuses (sticky) if it does not pass. wall_s may be NULL.
+ * table (na must be >= OXN_GEMM_NARGS). Local validation and confirmed pre-execution argument rejections
+ * leave the session usable. wall_s may be NULL.
  * Returns 0 on success, -1 on failure. */
 int      oxn_host_cmd(struct oxn_host * h, int session, uint32_t op, const uint32_t * a, int na, struct oxn_rsp * rsp,
                       double * wall_s, char * err, size_t errlen);

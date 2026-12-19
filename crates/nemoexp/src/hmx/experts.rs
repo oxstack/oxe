@@ -252,13 +252,18 @@ fn try_pack(
 }
 
 struct Bank(Buf, [usize; 2]);
+const TILE_ROWS: usize = 256;
+const GROUP_TILES: usize = 16;
+
 struct Staging {
+    commands: Vec<BatchCmd>,
     banks: [Bank; 2],
     scratch: memmap2::MmapMut,
 }
 pub(crate) struct Experts {
     pub config: Config,
     layout: Layout,
+    multi_ffn: bool,
     staging: Mutex<Staging>,
 }
 impl Experts {
@@ -283,7 +288,9 @@ impl Experts {
         Ok(Self {
             config,
             layout,
+            multi_ffn: ctx.supports_multi_ffn(),
             staging: Mutex::new(Staging {
+                commands: Vec::with_capacity(2 * GROUP_TILES),
                 banks: [bank()?, bank()?],
                 scratch: memmap2::MmapMut::map_anon(layout.scratch).map_err(|e| e.to_string())?,
             }),
@@ -367,7 +374,14 @@ impl Sweep<'_> {
         Ok(())
     }
 
-    fn tile(&self, bank: &Bank, l: Layout, routes: &[usize], dst: &mut [crate::Row]) -> Result<()> {
+    fn tile(
+        &self,
+        bank: &Bank,
+        l: Layout,
+        cmds: &mut Vec<BatchCmd>,
+        routes: &[usize],
+        dst: &mut [crate::Row],
+    ) -> Result<()> {
         let slot = self.layer.0;
         let rt = slot.runtime.lock().map_err(|_| "HMX mutex poisoned")?;
         let ctx = &rt.ctx;
@@ -385,6 +399,7 @@ impl Sweep<'_> {
         for (&r, row) in routes.iter().zip(input.chunks_exact_mut(l.k)) {
             let src = &self.latent[r / 10];
             if src.len() > row.len() || src.iter().any(|x| !x.is_finite() || x.abs() > 65504.) {
+                FAILED.store(true, Ordering::Release);
                 return Err("invalid HMX expert input".into());
             }
             oxn::tiles::f32s_to_halfs(src, &mut row[..src.len()]);
@@ -399,39 +414,51 @@ impl Sweep<'_> {
             ycol: false,
         };
         let mid = lay.bytes();
-        if mid + 2 * lay.t_pad * l.h > out.len {
+        if mid + 2 * lay.t_pad.min(TILE_ROWS) * l.h > out.len {
             return Err("short HMX expert output".into());
         }
-        let up = GemmW8a8Args {
-            x_slot: act.slot,
-            w_slot: bank.0.slot,
-            y_slot: out.slot,
-            y_off: mid as u32,
-            t: lay.t_pad as u32,
-            k: l.k as u32,
-            o: l.h as u32,
-            k_blk: bank.1[0] as u32,
-            ..Default::default()
-        };
-        let down = GemmW8a8Args {
-            x_slot: out.slot,
-            x_off: mid as u32,
-            w_off: l.matrix as u32,
-            y_off: 0,
-            k: up.o,
-            o: up.k,
-            k_blk: bank.1[1] as u32,
-            flags: down_flags(bank.1[1]),
-            ..up
-        };
-        let pair = [
-            BatchCmd::gemm_w8a8_relu2(&up, (2 * l.matrix) as u32),
-            BatchCmd::gemm_w8a8(&down),
-        ];
-        slot.submit.install(|| ctx.run_vtcm_ffn(0, &pair))?;
+        // Keep the same row-major tile order. Only the private edge is
+        // recycled. Input and final output ranges are disjoint per pair.
+        cmds.clear();
+        for start in (0..t_pad).step_by(TILE_ROWS) {
+            let offset = (2 * start * l.k) as u32;
+            let up = GemmW8a8Args {
+                x_off: offset,
+                x_slot: act.slot,
+                w_slot: bank.0.slot,
+                y_slot: out.slot,
+                y_off: mid as u32,
+                t: (t_pad - start).min(TILE_ROWS) as u32,
+                k: l.k as u32,
+                o: l.h as u32,
+                k_blk: bank.1[0] as u32,
+                ..Default::default()
+            };
+            let down = GemmW8a8Args {
+                x_slot: out.slot,
+                x_off: mid as u32,
+                w_off: l.matrix as u32,
+                y_off: offset,
+                k: up.o,
+                o: up.k,
+                k_blk: bank.1[1] as u32,
+                flags: down_flags(bank.1[1]),
+                ..up
+            };
+            cmds.extend([
+                BatchCmd::gemm_w8a8_relu2(&up, (2 * l.matrix) as u32),
+                BatchCmd::gemm_w8a8(&down),
+            ]);
+        }
+        let result = slot.submit.install(|| ctx.run_vtcm_ffns(0, cmds));
+        if result.is_err() && ctx.session_failed() {
+            FAILED.store(true, Ordering::Release);
+        }
+        result?;
         for (i, row) in dst.iter_mut().enumerate() {
             // SAFETY: completed output covers lay and stays exclusive until return.
             if !unsafe { oxn::tiles::read_out_row_checked(out.ptr.cast(), &lay, i, 0, row) } {
+                FAILED.store(true, Ordering::Release);
                 return Err("nonfinite HMX expert output".into());
             }
         }
@@ -449,28 +476,31 @@ impl Sweep<'_> {
             .lock()
             .map_err(|_| "HMX expert staging poisoned")?;
         let Staging {
+            commands,
             banks: [mut_a, mut_b],
             scratch,
         } = &mut *staging;
         let (mut current, mut next) = (mut_a, mut_b);
         let l = experts.layout;
+        // A cancellation flag requires a poll before every 256-row tile.
+        let group = if self.cancel.is_none() && experts.multi_ffn {
+            GROUP_TILES * TILE_ROWS
+        } else {
+            TILE_ROWS
+        };
         self.prepare(jobs[0].0, current, scratch, l)?;
         for (i, (_, routes)) in jobs.iter().enumerate() {
             let (rows, rest) = dst.split_at_mut(routes.len());
             dst = rest;
             let (run, pack) = rayon::join(
                 || -> Result<()> {
-                    for (tile, output) in routes.chunks(256).zip(rows.chunks_mut(256)) {
+                    for (tile, output) in routes.chunks(group).zip(rows.chunks_mut(group)) {
                         check_cancel(self.cancel)?;
                         self.layer.0.submit.project(Priority::Normal, || {
                             if FAILED.load(Ordering::Acquire) {
                                 return Err("Nano HMX disabled after failure".into());
                             }
-                            let result = self.tile(current, l, tile, output);
-                            if result.is_err() {
-                                FAILED.store(true, Ordering::Release);
-                            }
-                            result
+                            self.tile(current, l, commands, tile, output)
                         })?;
                     }
                     Ok(())
@@ -602,7 +632,11 @@ mod tests {
             .map(|i| (i as f32 % 17. - 6.) / 16.)
             .collect::<Vec<_>>()];
         let mut staging = experts.staging.lock().unwrap();
-        let Staging { banks, scratch } = &mut *staging;
+        let Staging {
+            banks,
+            scratch,
+            commands,
+        } = &mut *staging;
         let bank = &mut banks[0];
         for (expected, shift) in [(1024, 5), (512, 4), (256, 0)] {
             // W1 repeats the identity. One exponent outlier forces
@@ -660,7 +694,9 @@ mod tests {
                 assert_eq!(oxn::w8a8_eff_shift(expected as u32, flags, 0), shift);
             }
             let mut out = vec![vec![0.; k]];
-            sweep.tile(bank, experts.layout, &[0], &mut out).unwrap();
+            sweep
+                .tile(bank, experts.layout, commands, &[0], &mut out)
+                .unwrap();
             let dot = |a: &[f32], b: &[f32]| {
                 a.iter()
                     .zip(b)
