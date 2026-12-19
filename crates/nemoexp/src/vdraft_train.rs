@@ -1,6 +1,8 @@
 //! In-process Nano distillation. The tape stores only three positions.
 //! Weight gradients are rank <= 3 plus sparse tied embedding contributions.
 //! Reconstruct them one row at a time for clipping and AdamW.
+#[cfg(feature = "npu-prefill")]
+pub(crate) mod online;
 mod pack;
 mod warm;
 pub use warm::WarmKv;
@@ -642,6 +644,19 @@ impl Trainer {
         steps: usize,
         lr: f32,
     ) -> Result<Option<f64>, String> {
+        self.train_cooperatively(h, edges, steps, lr, || Ok(()))
+    }
+
+    // Offline training compiles away these checkpoints. The online worker
+    // can yield between expensive phases without holding any engine lock.
+    fn train_cooperatively(
+        &mut self,
+        h: &[f32; H],
+        edges: &[Edge],
+        steps: usize,
+        lr: f32,
+        pause: impl Fn() -> Result<(), String>,
+    ) -> Result<Option<f64>, String> {
         if !(1..=T).contains(&edges.len())
             || self.updates >= steps
             || self.layers[0].param.m.is_empty()
@@ -658,15 +673,20 @@ impl Trainer {
         }
         if !self.layers[0].fake.is_empty() {
             for a in &mut self.layers {
+                pause()?;
                 a.refresh()
             }
         }
+        pause()?;
         let loss = self.loss(h, edges);
+        pause()?;
         self.backward(edges.len());
+        pause()?;
         let length = self.gradients(edges.len(), None).sqrt();
         if !length.is_finite() || !loss.is_finite() {
             return Err("nonfinite training state".into());
         }
+        pause()?;
         self.updates += 1;
         let t = self.updates as f32;
         let warm = (steps / 10).clamp(1, 100) as f32;

@@ -47,6 +47,8 @@ pub struct Settings {
     pub auto_check: bool,
     #[serde(default = "default_true")]
     pub multi_stream: bool,
+    #[serde(default)]
+    pub online_distill: bool,
     pub login_hint_dismissed: bool,
 }
 impl Default for Settings {
@@ -58,12 +60,17 @@ impl Default for Settings {
             dev: false,
             auto_check: true,
             multi_stream: default_true(),
+            online_distill: false,
             login_hint_dismissed: false,
         }
     }
 }
 
 impl Settings {
+    pub fn online_distill_override(&self, configured: Option<&str>) -> Option<&'static str> {
+        (self.online_distill && configured.is_none()).then_some("1")
+    }
+
     /// Override to pass to the local server. Explicit launch options win
     /// over the preference. None leaves the engine default or existing option intact.
     pub fn quantum_override(&self, flag: Option<u64>, configured: Option<&str>) -> Option<u64> {

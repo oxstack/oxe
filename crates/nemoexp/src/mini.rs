@@ -4190,15 +4190,30 @@ fn vtcm_target_parity_and_recovery() {
         }
         payload[VDRAFT_PACKED_BYTES..]
             .copy_from_slice(&1f32.to_le_bytes().repeat(VDRAFT_NORM_BYTES / 4));
-        for id in [0, 7] {
+        for id in [0, 7, 8] {
             let mut map = std::array::from_fn(|i| i as u32);
             map.swap(0, id);
             let pack = OxvdPack::from_payload_and_vocab(&payload, map).unwrap();
             let file = tempfile::NamedTempFile::new().unwrap();
-            fs::write(file.path(), pack.to_bytes()).unwrap();
-            assert!(std::process::Command::new(std::env::current_exe().unwrap())
+            let bytes = if id == 8 {
+                crate::vdraft_train::Trainer::new((0..8192).collect())
+                    .unwrap()
+                    .export()
+                    .unwrap()
+            } else {
+                pack.to_bytes()
+            };
+            fs::write(file.path(), bytes).unwrap();
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.env_remove("OXE_NEMO_ONLINE_DISTILL");
+            if id == 8 {
+                child.env("OXE_NEMO_ONLINE_DISTILL", "1");
+            }
+            assert!(child
                 .arg("vtcm_target_parity_and_recovery")
                 .env("NEMO_TEST_DRAFT_ID", id.to_string())
+                .env("OXE_NEMO_ONLINE_DISTILL_INTERVAL", "2")
+                .env_remove("OXE_NEMO_ONLINE_DISTILL_SAVE")
                 .env("OXE_NEMO_HMX_DSA", "1")
                 .env("OXE_NEMO_VTCM_DRAFTER", file.path())
                 .env("OXE_NEMO_MTP_MAX_DEPTH", "4")
@@ -4245,6 +4260,52 @@ fn vtcm_target_parity_and_recovery() {
     assert_eq!(pos().unwrap(), 0);
     let epoch = || slot.with_draft_ctx(|_, epoch| Ok(epoch)).unwrap();
     let drafter = shared.drafter.as_ref().unwrap();
+    if id == 8 {
+        let online = drafter.online.as_ref().unwrap();
+        let prompt = [1; 64];
+        assert_eq!(
+            bits(&spec.prefill(&prompt).unwrap()),
+            bits(&plain.prefill(&prompt).unwrap())
+        );
+        let mut hidden = [0.; crate::vdraft_train::H];
+        hidden[..shape.d].copy_from_slice(spec.last_hidden());
+        let (_, rows) = spec.burst(1, &[0, 0], 2).unwrap();
+        let mut edge = Edge::default();
+        online::capture(&mut edge, 1, &rows[0]);
+        assert_eq!(bits(&rows[0]), bits(&plain.decode(1).unwrap()));
+        spec.rewind(1).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+        while online.latest(0).is_none() {
+            assert!(std::time::Instant::now() < deadline, "{}", spec.stats());
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let score = |bytes: &[u8]| {
+            crate::vdraft_train::Trainer::load(bytes)
+                .unwrap()
+                .score(&hidden, std::slice::from_ref(&edge))
+                .unwrap()
+        };
+        let base = fs::read(std::env::var_os("OXE_NEMO_VTCM_DRAFTER").unwrap()).unwrap();
+        let before = score(&base);
+        let after = score(&online.latest(0).unwrap().1.to_bytes());
+        eprintln!("target edge loss {before:.6} -> {after:.6}");
+        assert!(after < before);
+        spec.control = Default::default();
+        let (extra, rows) = spec.burst(0, &[], 2).unwrap();
+        assert!(spec.stats().contains("online_swaps=1"));
+        assert!(spec.graph.stats.vtcm_steps > 0);
+        let mut seed = 0;
+        for (i, row) in rows.iter().enumerate() {
+            let reference = plain.decode(seed).unwrap();
+            assert_eq!(bits(row), bits(&reference));
+            seed = winner(&reference);
+            if let Some(token) = extra.get(i) {
+                assert_eq!(*token, seed)
+            }
+        }
+        return;
+    }
+    assert!(drafter.online.is_none() && spec.pending_edges.is_none());
     let loaded = epoch();
     assert_eq!(drafter.loaded_epoch(), Some(loaded));
     let prompt = [1; 64];

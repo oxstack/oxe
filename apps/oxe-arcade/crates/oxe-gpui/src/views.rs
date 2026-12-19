@@ -1710,6 +1710,10 @@ impl OxeArcadeView {
                 let _ = v.save(|s| s.multi_stream = !s.multi_stream);
             }))
             .child(label("Let local chats and agents take turns. Applies on the next engine start.", p.secondary))
+            .child(key(p, toggle("Self-training drafter (opt-in)", self.settings.online_distill), self.settings.online_distill, cx, |v, _, _| {
+                let _ = v.save(|s| s.online_distill = !s.online_distill);
+            }))
+            .child(label("Requires a Nemo VTCM drafter. Saves personalized weights locally after restart.", p.secondary))
             .child(self.tools(cx))
             .child(self.agent_settings(cx))
             .children(self.desktop.as_ref().map(|d| {
@@ -2036,6 +2040,17 @@ mod tests {
         )
         .unwrap();
         assert!(!settings.multi_stream);
+        commit_settings(
+            &mut settings,
+            |s| s.online_distill = !s.online_distill,
+            |old, next| {
+                assert!(!old.online_distill);
+                assert_eq!(serde_json::to_value(next).unwrap()["online_distill"], true);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(settings.online_distill);
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! One VTCM bank per device. Only proposals live here. Never restore this
 //! history as target KV, or share it across logical sequences.
+use crate::vdraft_train::online::Online;
 use crate::{hmx::Slot, Result};
 use oxn::{linear::NpuCtx, vdraft::*};
 use std::{
@@ -8,6 +9,7 @@ use std::{
 };
 
 pub(super) struct Drafter {
+    pub(super) online: Option<Online>,
     pack: OxvdPack,
     standalone: Option<Mutex<NpuCtx>>,
     history: Mutex<History>,
@@ -15,6 +17,8 @@ pub(super) struct Drafter {
 
 #[derive(Default)]
 struct History {
+    generation: u64,
+    current: Option<Arc<OxvdPack>>,
     loaded_evict_epoch: Option<u64>,
     owner: Option<Arc<()>>,
     base: usize,
@@ -71,12 +75,19 @@ impl Drafter {
             return Err("shortlist exceeds target vocabulary".into());
         }
         let d = Self {
+            online: None,
             pack,
             standalone,
             history: Mutex::default(),
         };
         d.run(slot, |_, _| Ok(()))?;
         Ok(Some(d))
+    }
+
+    pub(super) fn enable(&mut self) -> Result<()> {
+        self.online = Some(Online::configured(&mut self.pack)?);
+        self.history = Mutex::default();
+        Ok(())
     }
 
     fn run<T: Send>(
@@ -88,9 +99,21 @@ impl Drafter {
             let mut h = self.history.lock().map_err(|_| "draft history poisoned")?;
             // Hold the same admission through LOAD and all dependent commands.
             // Probing an evicted bank would permanently fail the physical device.
-            if h.loaded_evict_epoch != Some(epoch) {
+            let next = self.online.as_ref().and_then(|o| o.latest(h.generation));
+            if h.loaded_evict_epoch != Some(epoch) || next.is_some() {
+                let generation = h.generation;
+                let current = h.current.take();
                 *h = History::default();
-                ctx.vtcm_draft_load(&self.pack)?;
+                if let Some((generation, pack)) = next {
+                    ctx.vtcm_draft_load(&pack)?;
+                    h.current = Some(pack);
+                    h.generation = generation;
+                    self.online.as_ref().unwrap().swapped();
+                } else {
+                    ctx.vtcm_draft_load(current.as_deref().unwrap_or(&self.pack))?;
+                    h.current = current;
+                    h.generation = generation;
+                }
                 h.loaded_evict_epoch = Some(epoch);
             }
             let result = op(ctx, &mut h);
@@ -148,13 +171,15 @@ impl Drafter {
             }
             let r = ctx.vtcm_draft_step(steps, seed, bytemuck::cast_slice(&hidden))?;
             if r.magic != VDRAFT_MAGIC
-                || r.crc != self.pack.checksum
+                || r.crc != h.current.as_deref().unwrap_or(&self.pack).checksum
                 || r.steps != steps
                 || Some(r.kv_pos) != h.pos.checked_add(steps)
             {
                 return Err("stale VTCM draft response".into());
             }
             *h = History {
+                current: h.current.take(),
+                generation: h.generation,
                 loaded_evict_epoch: h.loaded_evict_epoch,
                 owner: Some(owner.clone()),
                 base,

@@ -32,7 +32,7 @@ if alias == "broken":
 run = os.environ.get("FAKE_RUN_DIR", ".")
 open(os.path.join(run, alias + ".pid"), "w").write(str(os.getpid()))
 with open(os.path.join(run, alias + ".args"), "w") as f:
-    json.dump([args, os.environ.get("OXE_FAIR_QUANTUM_MS")], f)
+    json.dump([args, os.environ.get("OXE_FAIR_QUANTUM_MS"), os.environ.get("OXE_NEMO_ONLINE_DISTILL"), os.environ.get("OXE_NEMO_ONLINE_DISTILL_SAVE")], f)
 mode = "endless" if "endless" in alias else ("slow" if "slow" in alias else "stream")
 
 def mark(suffix):
@@ -1369,6 +1369,10 @@ fn shared_settings_and_explicit_overrides_reach_the_child() {
             assert!(out.status.success(), "{:?}", out.stderr);
             serde_json::from_slice::<Value>(&out.stdout).unwrap()
         };
+        assert_eq!(settings(&[])["online_distill"], false);
+        settings(&["set", "online_distill", setting]);
+        let enabled = matches!(setting, "true" | "on");
+        assert_eq!(settings(&[])["online_distill"], enabled);
         assert_eq!(settings(&[])["multi_stream"], true);
         settings(&["set", "multi_stream", "off"]);
         assert_eq!(settings(&[])["multi_stream"], false);
@@ -1379,15 +1383,28 @@ fn shared_settings_and_explicit_overrides_reach_the_child() {
         );
         let mut cmd = f.command();
         if let Some(ms) = env {
-            cmd.env("OXE_FAIR_QUANTUM_MS", ms);
+            cmd.env("OXE_FAIR_QUANTUM_MS", ms)
+                .env("OXE_NEMO_ONLINE_DISTILL", "0");
         }
         if let Some(ms) = flag {
             cmd.args(["--fair-quantum-ms", ms]);
         }
         let _serve = f.start_command(cmd);
         assert_eq!(chat(f.listen, "demo").0, 200);
-        let (args, forwarded): (Vec<String>, Option<String>) =
-            serde_json::from_slice(&std::fs::read(f.marker("demo", ".args")).unwrap()).unwrap();
+        let (args, forwarded, online, save): (
+            Vec<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ) = serde_json::from_slice(&std::fs::read(f.marker("demo", ".args")).unwrap()).unwrap();
+        assert_eq!(
+            online.as_deref(),
+            env.map(|_| "0").or(enabled.then_some("1"))
+        );
+        assert_eq!(
+            save.map(PathBuf::from),
+            (enabled && env.is_none()).then(|| f.root.join(".cache/oxe/nemo/drafter.oxvd01"))
+        );
         assert_eq!(forwarded.as_deref(), env);
         assert_eq!(
             args.windows(2)

@@ -462,6 +462,8 @@ jobs:
         run: echo "Rust cache exact hit = ${{ steps.rust-cache.outputs.cache-hit }}" >> "$GITHUB_STEP_SUMMARY"
       - name: Offline installer checks on macOS
         run: sh tools/ci/test_install.sh
+      - name: Check Nemo online training with the host VTCM emulator
+        run: cargo check --locked -p nemoexp --features npu-prefill --all-targets
       - name: Clippy (macOS arm64 workspace, excluding Flash)
         run: cargo clippy --locked --workspace --exclude qwen4exp --all-targets -- -D warnings
       - name: Install libomp header/archive for Flash build

@@ -203,6 +203,23 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_NEMO_LAN_BUSY_POLL_US", Kind::Uint(0, 100)),
     ("OXE_NEMO_FLEET_SPEC_AHEAD", Kind::Bool01),
     ("OXE_NEMO_STATS", Kind::Bool01),
+    ("OXE_NEMO_ONLINE_DISTILL", Kind::Bool01),
+    ("OXE_NEMO_ONLINE_DISTILL_INTERVAL", Kind::Uint(1, 65536)),
+    (
+        "OXE_NEMO_ONLINE_DISTILL_SAVE",
+        Kind::Check(|v| {
+            let path = std::path::Path::new(v);
+            if !path.is_absolute()
+                || path.file_name().is_none()
+                || path
+                    .symlink_metadata()
+                    .is_ok_and(|m| !m.is_file() || m.len() != 6_926_464)
+            {
+                return Err("expected absolute path to a new or existing OXVD01 pack".into());
+            }
+            Ok(())
+        }),
+    ),
     ("OXE_NEMO_DRAFT_VOCAB", Kind::Uint(0, u64::MAX)),
     ("OXE_NEMO_MTP_ADAPTIVE_VOCAB", Kind::Uint(0, u64::MAX)),
     ("OXE_NEMO_LMHEAD_EARLY_DROP", Kind::Bool01),
@@ -584,7 +601,7 @@ fn check_one(name: &str, kind: Kind, v: &str) -> Result<serde_json::Value, Strin
     }
     // Match metal_option in flash_graph.cpp, including vertical tabs.
     let t = match name {
-        "OXE_NEMO_VTCM_DRAFTER" | "OXE_NEMO_HMX_DSA" => v,
+        "OXE_NEMO_VTCM_DRAFTER" | "OXE_NEMO_ONLINE_DISTILL_SAVE" | "OXE_NEMO_HMX_DSA" => v,
         "OXE_METAL" | "OXE_METAL_RESIDENT" | "OXE_METAL_QWEN_PREFILL" | "OXE_METAL_QWEN_STEP" => {
             v.trim_matches(|c: char| c.is_ascii_whitespace() || c == '\x0b')
         }
@@ -762,6 +779,14 @@ fn nano_accelerator_settings() {
     for v in ["", "2", "true", " 1"] {
         assert_eq!(check("OXE_NEMO_HMX_DSA", v), 1)
     }
+    for v in ["0", "65537", "bad"] {
+        assert_eq!(check("OXE_NEMO_ONLINE_DISTILL_INTERVAL", v), 1);
+    }
+    for v in ["1", "256", "65536"] {
+        assert_eq!(check("OXE_NEMO_ONLINE_DISTILL_INTERVAL", v), 0);
+    }
+    assert_eq!(check("OXE_NEMO_ONLINE_DISTILL_SAVE", "relative"), 1);
+    assert_eq!(check("OXE_NEMO_ONLINE_DISTILL", "true"), 1);
     let short = tempfile::NamedTempFile::new().unwrap();
     for v in ["", ".", short.path().to_str().unwrap()] {
         assert_eq!(check("OXE_NEMO_VTCM_DRAFTER", v), 1)

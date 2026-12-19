@@ -2,6 +2,8 @@ mod depth;
 pub(crate) mod overlap;
 #[cfg(feature = "npu-prefill")]
 mod vtcm;
+#[cfg(feature = "npu-prefill")]
+use crate::vdraft_train::{online, Edge};
 use overlap::Mode;
 mod shortlist;
 use shortlist::AdaptiveDraftShortlist;
@@ -51,6 +53,11 @@ pub struct NemoShared {
     pub(crate) hmx: Option<crate::hmx::Slot>,
 }
 impl NemoShared {
+    #[cfg(feature = "npu-prefill")]
+    fn online(&self) -> Option<&online::Online> {
+        self.drafter.as_ref()?.online.as_ref()
+    }
+
     // Only plain single-row decode may enter the coordinator thread whose
     // thread-local sched team intercepts short projections.
     fn decode_pool(&self, rows: usize) -> &rayon::ThreadPool {
@@ -262,6 +269,10 @@ pub struct NemoSession {
     last: Row,
     bank: Vec<Gdp>,
     scratch: Vec<Gdp>,
+    #[cfg(feature = "npu-prefill")]
+    prior_hidden: Vec<f32>,
+    #[cfg(feature = "npu-prefill")]
+    pending_edges: Option<Box<[Edge]>>,
     window: Option<Window>,
     draft_vocab: usize,
     adaptive: Option<AdaptiveDraftShortlist>,
@@ -362,7 +373,7 @@ impl NemoSession {
         #[cfg(feature = "npu-prefill")]
         let mut plan = plan;
         #[cfg(feature = "npu-prefill")]
-        let drafter = if max_depth > 0 && !plan.fleet {
+        let mut drafter = if max_depth > 0 && !plan.fleet {
             std::env::var_os("OXE_NEMO_VTCM_DRAFTER").and_then(|path| {
                 vtcm::Drafter::open(plan.hmx.as_ref(), Path::new(&path), s.vocab).unwrap_or_else(
                     |err| {
@@ -380,6 +391,13 @@ impl NemoSession {
             budget: slots as u64 * SLOT + initial,
             charged: initial,
         };
+        #[cfg(feature = "npu-prefill")]
+        if let Some(d) = drafter
+            .as_mut()
+            .filter(|_| std::env::var("OXE_NEMO_ONLINE_DISTILL").as_deref() == Ok("1"))
+        {
+            d.enable()?;
+        }
         let screen = if max_depth > 0 {
             crate::mtp_screen::Screen::configured(&plan, |bytes| arena.charge(bytes, available))?
         } else {
@@ -432,6 +450,16 @@ impl NemoSession {
         Ok(Self {
             #[cfg(feature = "npu-prefill")]
             draft_id: Arc::new(()),
+            #[cfg(feature = "npu-prefill")]
+            prior_hidden: if shared.online().is_some() {
+                Vec::with_capacity(crate::vdraft_train::H)
+            } else {
+                Vec::new()
+            },
+            #[cfg(feature = "npu-prefill")]
+            pending_edges: shared
+                .online()
+                .map(|_| vec![Edge::default(); MAX_VERIFY_ROWS].into_boxed_slice()),
             adaptive: match AdaptiveDraftShortlist::eligible_head(&shared.plan) {
                 Some(head) => AdaptiveDraftShortlist::configured(
                     head,
@@ -763,12 +791,17 @@ impl NemoSession {
         Ok(result)
     }
     pub fn stats(&self) -> String {
-        format!(
+        let stats = format!(
             "dense={} {} expert_overlap={}",
             self.graph.shared.plan.dense.name(),
             self.graph.stats,
             self.graph.shared.expert_overlap
-        )
+        );
+        #[cfg(feature = "npu-prefill")]
+        if let Some(o) = self.graph.shared.online() {
+            return stats + &o.stats();
+        }
+        stats
     }
     pub fn recycle_logits(&mut self, row: Row) {
         if row.len() == self.graph.s.vocab && row.capacity() <= self.graph.s.vocab * 2 {
@@ -861,6 +894,29 @@ impl NemoSession {
     pub fn set_cancel(&mut self, flag: Option<Arc<std::sync::atomic::AtomicBool>>) {
         self.graph.cancel = flag;
     }
+    // A server stop can shorten a verified burst. Send only the retained
+    // seeds when rewind resolves it or another forward closes the window.
+    #[cfg(feature = "npu-prefill")]
+    fn flush_edges(&self, keep: usize) {
+        if let (Some(edges), Some(w)) = (&self.pending_edges, &self.window) {
+            let o = self.graph.shared.online().unwrap();
+            for (i, edge) in edges
+                .iter()
+                .take(keep.min(self.tokens.len() - w.base))
+                .enumerate()
+            {
+                o.send(
+                    if i == 0 {
+                        &w.previous
+                    } else {
+                        &w.hidden[i - 1]
+                    },
+                    edge,
+                );
+            }
+        }
+    }
+
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<Row> {
         self.timed(|this| this.forward_checked(tokens, true))
     }
@@ -882,6 +938,8 @@ impl NemoSession {
             e.check(std::slice::from_ref(t))?;
             crate::graph::check_cancel(e.graph.cancel.as_deref())?;
         }
+        #[cfg(feature = "npu-prefill")]
+        let _active = shared.online().map(online::Online::enter);
         let mut arena = shared.lock()?;
         for e in &mut *sessions {
             e.ensure(&mut arena, 1)?;
@@ -904,6 +962,13 @@ impl NemoSession {
                     for (((e, h), t), row) in
                         sessions.iter_mut().zip(hidden).zip(tokens).zip(&logits)
                     {
+                        #[cfg(feature = "npu-prefill")]
+                        if let Some(o) = shared.online() {
+                            e.flush_edges(usize::MAX);
+                            let mut edge = Edge::default();
+                            online::capture(&mut edge, *t, row);
+                            o.send(&e.last, &edge);
+                        }
                         e.window = None;
                         std::mem::swap(&mut e.bank, &mut e.scratch);
                         e.last = h;
@@ -985,6 +1050,8 @@ impl NemoSession {
     fn forward_checked(&mut self, tokens: &[u32], prefilling: bool) -> Result<Row> {
         self.check(tokens)?;
         let shared = self.graph.shared.clone();
+        #[cfg(feature = "npu-prefill")]
+        let _active = shared.online().map(online::Online::enter);
         let mut arena = shared.lock()?;
         self.ensure(&mut arena, tokens.len())?;
         #[cfg(feature = "npu-prefill")]
@@ -1062,6 +1129,15 @@ impl NemoSession {
         let rollback =
             (prefilling && tokens.len() > self.graph.tile && self.graph.cancel.is_some())
                 .then(|| self.snapshot());
+        #[cfg(feature = "npu-prefill")]
+        self.flush_edges(usize::MAX);
+        #[cfg(feature = "npu-prefill")]
+        if !prefilling && self.pending_edges.is_some() {
+            self.prior_hidden.clear();
+            if self.last.len() <= crate::vdraft_train::H {
+                self.prior_hidden.extend_from_slice(&self.last);
+            }
+        }
         self.window = None;
         for t in tokens.chunks(if prefilling {
             self.graph.shared.batch
@@ -1110,6 +1186,16 @@ impl NemoSession {
         let result = self.head(std::slice::from_ref(&last), false);
         self.last = last;
         let row = result?.pop().unwrap();
+        #[cfg(feature = "npu-prefill")]
+        if !prefilling && self.pending_edges.is_some() {
+            let mut edge = Edge::default();
+            online::capture(&mut edge, tokens[0], &row);
+            self.graph
+                .shared
+                .online()
+                .unwrap()
+                .send(&self.prior_hidden, &edge);
+        }
         if let Some(list) = &mut self.adaptive {
             list.observe(tokens);
             list.learn(&row);
@@ -1195,6 +1281,8 @@ impl NemoSession {
             copy.len()
         };
         let shared = self.graph.shared.clone();
+        #[cfg(feature = "npu-prefill")]
+        let _active = shared.online().map(online::Online::enter);
         let mut arena = shared.lock()?;
         self.ensure(&mut arena, 1 + room.min(draft).min(7))?;
         // Reserve once per session, only for speculative requests. The
@@ -1465,6 +1553,8 @@ impl NemoSession {
             confidence,
             verify_start,
         } = self.propose_with_tail(cache, token, proposal, (room, draft), |_, _| Ok(true), tail)?;
+        #[cfg(feature = "npu-prefill")]
+        self.flush_edges(usize::MAX);
         let mut journal = self.window.take().map(|w| w.journal).unwrap_or_default();
         journal.resize_with(40, Vec::new);
         let misses = self.graph.stats.decode_misses;
@@ -1577,6 +1667,12 @@ impl NemoSession {
         }
         self.control
             .observe(t.len(), verify_ms, &confidence[..mtp], (keep - 1).min(mtp));
+        #[cfg(feature = "npu-prefill")]
+        if let Some(edges) = &mut self.pending_edges {
+            for ((edge, &seed), row) in edges.iter_mut().zip(&t[..keep]).zip(&rows) {
+                online::capture(edge, seed, row);
+            }
+        }
         self.window = Some(Window {
             rejection: rejected.map(|target| (t[keep], target)),
             base,
@@ -1615,6 +1711,14 @@ impl NemoSession {
         self.shared().pool.install(|| self.rewind_inner(keep))
     }
     fn rewind_inner(&mut self, keep: usize) -> Result<()> {
+        #[cfg(feature = "npu-prefill")]
+        if self
+            .window
+            .as_ref()
+            .is_some_and(|w| keep <= self.tokens.len() - w.base)
+        {
+            self.flush_edges(keep);
+        }
         let w = self.window.take().ok_or("no provisional Nano burst")?;
         if keep > self.tokens.len() - w.base {
             return Err("invalid burst length".into());
