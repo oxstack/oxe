@@ -482,3 +482,40 @@ fn oversubscribed_dispatch_and_join() {
     );
     handle.join().unwrap();
 }
+
+#[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+#[test]
+fn dispatch_and_barrier_with_competing_worker() {
+    let cpus = online_allowed_cpus();
+    if cpus.len() < 2 {
+        return;
+    }
+    let pool = Pool::new(&cpus[..2], Duration::from_micros(100)).unwrap();
+    let stop = AtomicBool::new(false);
+    let ready = std::sync::Barrier::new(2);
+    let visits = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let pinned = pin_current_thread(cpus[1]);
+            ready.wait();
+            pinned.unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !stop.load(Relaxed) && Instant::now() < deadline {
+                spin_loop();
+            }
+        });
+        ready.wait();
+        for i in 0..800 {
+            if i % 100 == 0 {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            pool.run(|ctx| {
+                visits.fetch_add(1, Relaxed);
+                ctx.barrier();
+            });
+        }
+        stop.store(true, Relaxed);
+    });
+    assert_eq!(visits.load(Relaxed), 1600);
+    assert_eq!(pool.barrier_episodes(), 1600);
+}
