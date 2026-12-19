@@ -1,6 +1,7 @@
 #pragma once
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #if defined(__AVX2__)
@@ -188,10 +189,24 @@ inline int dot(const Block &b, const Query &q) {
     return dot2<true>(b.bits, q, b.residual);
 }
 
+#ifdef FG_MTP_SCREEN_ASM
+static_assert(offsetof(Block, residual) == 16 && offsetof(Block, bf16) == 18);
+static_assert(sizeof(Query) == 76 && offsetof(Query, scale) == 64 &&
+              offsetof(Query, bias) == 68 && offsetof(Query, first_sum) == 72);
+extern "C" void fg_mtp_screen4(const Block *, const Query *, int, int, float *);
+#endif
+
 inline void score(const Block *rows, const float *x, int blocks, int first, int end, float *y) {
     Query q[32];
     for (int i = 0; i < blocks; ++i)
         q[i] = prepare(x + 64 * i);
+#ifdef FG_MTP_SCREEN_ASM
+    if (blocks > 0 && end - first >= 4) {
+        const int count = (end - first) & ~3;
+        fg_mtp_screen4(rows + size_t(first) * blocks, q, blocks, count, y + first);
+        first += count;
+    }
+#endif
     for (int r = first; r < end; ++r) {
         float s = 0;
         for (int i = 0; i < blocks; ++i) {

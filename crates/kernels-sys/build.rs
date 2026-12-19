@@ -162,6 +162,10 @@ fn main() {
         ops.define("KERNELS_SYS_WAVE5", None);
         ops.define("KERNELS_SYS_PFA2X_ASM", None);
         ops.define("KERNELS_SYS_WAVE11", None);
+        if !darwin {
+            ops.define("KERNELS_SYS_PFG_ELEM", None)
+                .file(csrc.join("oxe_pfg_elem.S"));
+        }
     } else {
         ops.define("NO_ASM_KERNELS", None);
     }
