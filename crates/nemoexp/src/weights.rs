@@ -62,6 +62,10 @@ pub(crate) struct Files {
     map: HashMap<String, Tensor>,
 }
 impl Files {
+    pub(crate) fn stq_source(path: &Path) -> Result<Plan> {
+        let (files, desc) = Self::open(path)?;
+        files.build_plan(&desc, NANO, false, DenseQuantMode::Q8, None, None)
+    }
     pub(crate) fn open(path: &Path) -> Result<(Self, Descriptor)> {
         Self::open_with_mtp(path, std::env::var("OXE_NEMO_MTP_Q4").as_deref() == Ok("1"))
     }
