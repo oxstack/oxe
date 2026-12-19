@@ -512,7 +512,8 @@ mod neon {
     pub(super) fn token<const N: usize>(ws: &Active<'_>, t: usize, tile: &[f32], dst: &mut [f32]) {
         // SAFETY: baseline NEON. Each load and store uses a checked four-float chunk.
         unsafe {
-            let mut acc = [vdupq_n_f32(0.); N];
+            let initial = dst.as_chunks::<4>().0;
+            let mut acc: [_; N] = std::array::from_fn(|i| vld1q_f32(initial[i].as_ptr()));
             ws.active(t, |j, v| {
                 let row = &tile[j * N * 4..][..N * 4];
                 let chunks = row.as_chunks::<4>().0;
@@ -889,7 +890,7 @@ pub(crate) struct Expert<'a> {
 
 const ROWS: usize = 256;
 const SEG: usize = 256;
-const SUPER: usize = 64;
+const COLS: usize = 32;
 
 #[derive(Default)]
 pub(crate) struct Wide {
@@ -941,35 +942,35 @@ impl Active<'_> {
     }
 }
 
+// A worker reuses one 32 KiB expansion across all segments and experts.
 fn decode_tile(
     s: crate::Shape,
     scales: &[u8],
     codes: &[u8],
-    out0: usize,
-    width: usize,
-    tile: &mut Vec<f32>,
+    col: usize,
+    first: usize,
+    tile: &mut [f32],
 ) {
-    let len = s.hidden * width;
-    if tile.len() < len {
-        tile.reserve_exact(len - tile.len());
-        tile.resize(len, 0.);
-    }
-    for (b, block) in tile[..len].chunks_exact_mut(32 * width).enumerate() {
-        for off in (0..width).step_by(32) {
-            let col = out0 + off;
-            let sc = scales[b * s.latent + col..].first_chunk::<32>().unwrap();
-            let factors = sc.map(scale);
-            for (k, row) in block.chunks_exact_mut(width).enumerate() {
-                let pos = ((b * 32 + k) * s.latent + col) / 2;
-                let code = &codes[pos..][..16];
-                let dst = &mut row[off..][..32];
-                #[cfg(target_arch = "aarch64")]
-                neon::store_tile(neon::scaled(code, &factors), dst);
-                #[cfg(not(target_arch = "aarch64"))]
-                for i in 0..32 {
-                    let c = (code[i % 16] >> (4 * (i / 16))) & 15;
-                    dst[i] = LUT[c as usize] as f32 * factors[i];
-                }
+    for (i, block) in tile
+        .as_chunks_mut::<{ 32 * COLS }>()
+        .0
+        .iter_mut()
+        .enumerate()
+    {
+        let b = first / 32 + i;
+        let factors = scales[b * s.latent + col..]
+            .first_chunk::<32>()
+            .unwrap()
+            .map(scale);
+        for (k, dst) in block.as_chunks_mut::<COLS>().0.iter_mut().enumerate() {
+            let pos = ((b * 32 + k) * s.latent + col) / 2;
+            let code = &codes[pos..][..16];
+            #[cfg(target_arch = "aarch64")]
+            neon::store_tile(neon::scaled(code, &factors), dst);
+            #[cfg(not(target_arch = "aarch64"))]
+            for i in 0..COLS {
+                let c = (code[i % 16] >> (4 * (i / 16))) & 15;
+                dst[i] = LUT[c as usize] as f32 * factors[i];
             }
         }
     }
@@ -977,42 +978,59 @@ fn decode_tile(
 
 fn wide_down(jobs: &[Expert<'_>], s: crate::Shape, ws: &Active<'_>) -> Vec<crate::Batch> {
     thread_local! {
-        static TILE: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+        static TILE: std::cell::RefCell<Vec<f32>> = std::cell::RefCell::new(vec![0.; SEG * COLS]);
     }
     let (scales, codes) = jobs[0].down.split_at(s.hidden * s.latent / 32);
     let mut outputs: Vec<_> = jobs
         .iter()
         .map(|job| vec![vec![0.; s.latent]; job.inputs.len()])
         .collect();
-    let mut panels: Vec<Vec<&mut [f32]>> = (0..s.latent.div_ceil(SUPER))
+    let mut panels: Vec<Vec<&mut [f32]>> = (0..s.latent.div_ceil(COLS))
         .map(|_| Vec::with_capacity(ws.tokens))
         .collect();
     for row in outputs.iter_mut().flatten() {
-        for (panel, dst) in panels.iter_mut().zip(row.chunks_mut(SUPER)) {
+        for (panel, dst) in panels.iter_mut().zip(row.chunks_mut(COLS)) {
             panel.push(dst);
         }
     }
-    panels.into_par_iter().enumerate().for_each(|(i, rows)| {
-        // Leaf task: never enter Rayon while this worker's tile is borrowed.
-        TILE.with_borrow_mut(|tile| {
-            let width = rows[0].len();
-            decode_tile(s, scales, codes, i * SUPER, width, tile);
-            for (t, dst) in rows.into_iter().enumerate() {
-                #[cfg(target_arch = "aarch64")]
-                match width {
-                    64 => neon::token::<16>(ws, t, tile, dst),
-                    32 => neon::token::<8>(ws, t, tile, dst),
-                    _ => unreachable!(),
-                }
-                #[cfg(not(target_arch = "aarch64"))]
-                ws.active(t, |j, v| {
-                    for (y, &w) in dst.iter_mut().zip(&tile[j * width..][..width]) {
-                        *y += w * v;
+    panels
+        .into_par_iter()
+        .enumerate()
+        .for_each(|(i, mut rows)| {
+            // Leaf task: never enter Rayon while this worker's tile is borrowed.
+            TILE.with_borrow_mut(|tile| {
+                // Each task owns its output columns for the entire reduction.
+                // SEG matches W1's sparse lists, whose indices are segment-local.
+                for (p, cnt) in ws.cnt.chunks_exact(ws.tokens).enumerate() {
+                    if cnt.iter().all(|&n| n == 0) {
+                        continue;
                     }
-                });
-            }
+                    let first = p * SEG;
+                    let start = first * ws.tokens;
+                    let segment = Active {
+                        tokens: ws.tokens,
+                        cnt,
+                        idx: &ws.idx[start..],
+                        val: &ws.val[start..],
+                    };
+                    let tile = &mut tile[..SEG.min(s.hidden - first) * COLS];
+                    decode_tile(s, scales, codes, i * COLS, first, tile);
+                    for (t, dst) in rows.iter_mut().enumerate() {
+                        if cnt[t] == 0 {
+                            continue;
+                        }
+                        #[cfg(target_arch = "aarch64")]
+                        neon::token::<8>(&segment, t, tile, dst);
+                        #[cfg(not(target_arch = "aarch64"))]
+                        segment.active(t, |j, v| {
+                            for (y, &w) in dst.iter_mut().zip(&tile[j * COLS..][..COLS]) {
+                                *y += w * v;
+                            }
+                        });
+                    }
+                }
+            });
         });
-    });
     outputs
 }
 
@@ -1689,6 +1707,141 @@ mod tests {
                 }
             }
             assert_eq!(z, zeros);
+        }
+    }
+
+    // Frozen full-height W2 expansion from 717fd50e.
+    fn decode_panel(
+        s: crate::Shape,
+        scales: &[u8],
+        codes: &[u8],
+        out0: usize,
+        width: usize,
+        tile: &mut Vec<f32>,
+    ) {
+        let len = s.hidden * width;
+        if tile.len() < len {
+            tile.reserve_exact(len - tile.len());
+            tile.resize(len, 0.);
+        }
+        for (b, block) in tile[..len].chunks_exact_mut(32 * width).enumerate() {
+            for off in (0..width).step_by(32) {
+                let col = out0 + off;
+                let sc = scales[b * s.latent + col..].first_chunk::<32>().unwrap();
+                let factors = sc.map(scale);
+                for (k, row) in block.chunks_exact_mut(width).enumerate() {
+                    let pos = ((b * 32 + k) * s.latent + col) / 2;
+                    let code = &codes[pos..][..16];
+                    let dst = &mut row[off..][..32];
+                    #[cfg(target_arch = "aarch64")]
+                    neon::store_tile(neon::scaled(code, &factors), dst);
+                    #[cfg(not(target_arch = "aarch64"))]
+                    for i in 0..32 {
+                        let c = (code[i % 16] >> (4 * (i / 16))) & 15;
+                        dst[i] = LUT[c as usize] as f32 * factors[i];
+                    }
+                }
+            }
+        }
+    }
+
+    fn panel_down(jobs: &[Expert<'_>], s: crate::Shape, ws: &Active<'_>) -> Vec<crate::Batch> {
+        thread_local! {
+            static TILE: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let (scales, codes) = jobs[0].down.split_at(s.hidden * s.latent / 32);
+        let mut outputs: Vec<_> = jobs
+            .iter()
+            .map(|job| vec![vec![0.; s.latent]; job.inputs.len()])
+            .collect();
+        let mut panels: Vec<Vec<&mut [f32]>> = (0..s.latent.div_ceil(64))
+            .map(|_| Vec::with_capacity(ws.tokens))
+            .collect();
+        for row in outputs.iter_mut().flatten() {
+            for (panel, dst) in panels.iter_mut().zip(row.chunks_mut(64)) {
+                panel.push(dst);
+            }
+        }
+        panels.into_par_iter().enumerate().for_each(|(i, rows)| {
+            // Leaf task: never enter Rayon while this worker's tile is borrowed.
+            TILE.with_borrow_mut(|tile| {
+                let width = rows[0].len();
+                decode_panel(s, scales, codes, i * 64, width, tile);
+                for (t, dst) in rows.into_iter().enumerate() {
+                    #[cfg(target_arch = "aarch64")]
+                    match width {
+                        64 => neon::token::<16>(ws, t, tile, dst),
+                        32 => neon::token::<8>(ws, t, tile, dst),
+                        _ => unreachable!(),
+                    }
+                    #[cfg(not(target_arch = "aarch64"))]
+                    ws.active(t, |j, v| {
+                        for (y, &w) in dst.iter_mut().zip(&tile[j * width..][..width]) {
+                            *y += w * v;
+                        }
+                    });
+                }
+            });
+        });
+        outputs
+    }
+
+    #[test]
+    fn segmented_panel_bits() {
+        let s = crate::Shape {
+            hidden: 4096,
+            latent: 64,
+            ..crate::NANO
+        };
+        let mut down = weights(s.hidden, s.latent);
+        PackedW2::pack(&down, s.hidden, s.latent)
+            .unwrap()
+            .store(&mut down);
+        for (i, e) in down[..s.hidden * s.latent / 32].iter_mut().enumerate() {
+            if i % 64 < 8 {
+                *e = [0, 1, 2, 3, 249, 252, 254, 255][i % 64];
+            }
+        }
+        let input = Input::new(&[1.; 64], true);
+        for n in [16, 64, 128, 256, 512] {
+            let jobs = [Expert {
+                up: &[],
+                down: &down,
+                inputs: vec![&input; n],
+            }];
+            let mut ws = Wide::default();
+            ws.reset(s.hidden / SEG, n);
+            let idx = ws.idx.spare_capacity_mut();
+            let val = ws.val.spare_capacity_mut();
+            for (i, count) in ws.cnt.iter_mut().enumerate() {
+                let step = [1, 2, 7, 31, 63, 127, 251, 256][i % 8];
+                if i / n == 7 || i % n == 0 {
+                    continue;
+                }
+                for k in ((i % step)..SEG).step_by(step) {
+                    let j = i * SEG + *count as usize;
+                    idx[j].write(k as u8);
+                    val[j].write(((i * 17 + k * 13) % 997 + 1) as f32 / 997.);
+                    *count += 1;
+                }
+            }
+            let active = Active {
+                tokens: n,
+                cnt: &ws.cnt,
+                idx,
+                val,
+            };
+            let expected = panel_down(&jobs, s, &active);
+            let got = wide_down(&jobs, s, &active);
+            for t in 0..n {
+                for c in 0..s.latent {
+                    assert_eq!(
+                        got[0][t][c].to_bits(),
+                        expected[0][t][c].to_bits(),
+                        "B={n} t={t} c={c}"
+                    );
+                }
+            }
         }
     }
 

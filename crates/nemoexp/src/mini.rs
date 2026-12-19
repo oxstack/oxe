@@ -2627,6 +2627,7 @@ fn early_shortcut_matches_serial_prep_bits() {
                     batch,
                     INITIAL_DEPTH,
                     Pools {
+                        lane: None,
                         decode: compute_pool(&[], 4).unwrap(),
                         prefill: None,
                     },

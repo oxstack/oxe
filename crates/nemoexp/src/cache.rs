@@ -603,7 +603,7 @@ impl Cache {
         bins: &[Vec<usize>],
         stats: &mut crate::stats::Stats,
         cancel: Option<&std::sync::atomic::AtomicBool>,
-        mut evaluate: impl FnMut(usize, &[u8], &[u8]) -> usize,
+        evaluate: impl Fn(usize, &[u8], &[u8]) -> usize + Sync,
     ) -> Result<()> {
         let (resident, cold): (Vec<_>, Vec<_>) = (0..bins.len())
             .filter(|&id| !bins[id].is_empty())
@@ -611,27 +611,30 @@ impl Cache {
         stats.routes += bins.iter().map(Vec::len).sum::<usize>() as u64;
         stats.hits += resident.iter().map(|&i| bins[i].len()).sum::<usize>() as u64;
         let s = self.s;
-        let (tx, rx) = std::sync::mpsc::channel();
+        use std::sync::Mutex;
+        crate::graph::check_cancel(cancel)?;
+        let (tx, rx) = std::sync::mpsc::sync_channel(STREAM_SLOTS);
         let readers = &self.io.readers;
         let sidecar = &self.sidecar;
-        let mut submit = |id: usize, mut slot: MmapMut| {
+        let submit = |id: usize, mut slot: MmapMut| {
             let tx = tx.clone();
             let cache = sidecar.clone();
             let job = Job::new(b * s.experts + id, &experts[id], cache.as_deref());
-            stats.distinct_cold_experts += 1;
-            stats.prefill_misses += 1;
-            stats.misses += 1;
             readers.spawn_fifo(move || {
                 let result = job.stage(s, cache.as_deref(), &mut slot);
                 drop(cache);
                 let _ = tx.send((id, slot, result));
             });
         };
-        let mut active = cold.len().min(STREAM_SLOTS);
+        let active = cold.len().min(STREAM_SLOTS);
+        let parallel = active > 1
+            && rayon::current_num_threads() > 1
+            && cold.iter().all(|&id| bins[id].len() <= mxfp4::GROUP);
         while self.staging.len() < active {
             self.staging
                 .push(MmapMut::map_anon(self.stride + 8 * 4096).map_err(|e| e.to_string())?);
         }
+        let total = cold.len();
         let mut cold = cold.into_iter();
         for id in cold.by_ref().take(active) {
             submit(id, self.staging.pop().unwrap());
@@ -647,35 +650,78 @@ impl Cache {
             stats.zeros += evaluate(id, up, down) as u64;
         }
         stats.expert += start.elapsed();
-        while active != 0 {
-            let wait = Instant::now();
-            let (id, slot, result) = rx.recv().map_err(|e| e.to_string())?;
-            active -= 1;
-            let now = Instant::now();
-            stats.wait += now - wait;
-            if status.is_ok() {
-                status = crate::graph::check_cancel(cancel);
-            }
-            match result {
-                Err(e) => status = Err(e),
-                Ok(end) if status.is_ok() => {
-                    let io = end.clamp(wait, now) - wait;
-                    stats.nvme_io += io;
-                    stats.expert_pack += now - wait - io;
-                    let (up, down) = slot[..self.stride].split_at(self.stride / 2);
-                    stats.zeros += evaluate(id, up, down) as u64;
-                    stats.expert += now.elapsed();
-                    if let Some(next) = cold.next() {
-                        submit(next, slot);
-                        active += 1;
-                        continue;
+        let stride = self.stride;
+        let rx = Mutex::new(rx);
+        let pending = Mutex::new((cold, status));
+        // Each consumer retires exactly its share of the initial slots.
+        // A refill keeps its credit live. Even inline Rayon execution can
+        // always receive a completion, including during cancellation.
+        let consume = |mut credits: usize| {
+            let mut free = Vec::with_capacity(credits);
+            let mut timing = crate::stats::Stats::default();
+            let start = Instant::now();
+            while credits != 0 {
+                let wait = Instant::now();
+                let (id, slot, result) = rx.lock().unwrap().recv().unwrap();
+                let now = Instant::now();
+                timing.wait += now - wait;
+                let run = {
+                    let mut state = pending.lock().unwrap();
+                    if state.1.is_ok() {
+                        state.1 = result.and_then(|end| {
+                            let io = end.clamp(wait, now) - wait;
+                            timing.nvme_io += io;
+                            timing.expert_pack += now - wait - io;
+                            crate::graph::check_cancel(cancel)
+                        });
+                    }
+                    state.1.is_ok()
+                };
+                if run {
+                    let (up, down) = slot[..stride].split_at(stride / 2);
+                    timing.zeros += evaluate(id, up, down) as u64;
+                    let mut state = pending.lock().unwrap();
+                    if state.1.is_ok() {
+                        state.1 = crate::graph::check_cancel(cancel);
+                        if state.1.is_ok() {
+                            if let Some(next) = state.0.next() {
+                                submit(next, slot);
+                                continue;
+                            }
+                        }
                     }
                 }
-                _ => {}
+                free.push(slot);
+                credits -= 1;
             }
-            // Drain outstanding jobs even when one read failed.
-            self.staging.push(slot);
+            timing.expert = start.elapsed() - timing.wait;
+            (free, timing)
+        };
+        let start = Instant::now();
+        let ((free, mut timing), (other, second)) = if parallel {
+            rayon::join(|| consume(active - active / 2), || consume(active / 2))
+        } else {
+            (
+                consume(active),
+                (Vec::new(), crate::stats::Stats::default()),
+            )
+        };
+        self.staging.extend(free);
+        self.staging.extend(other);
+        stats.zeros += timing.zeros + second.zeros;
+        // Count wall time once, using the longer consumer for wait attribution.
+        if second.expert + second.wait > timing.expert + timing.wait {
+            timing = second;
         }
+        stats.wait += timing.wait;
+        stats.nvme_io += timing.nvme_io;
+        stats.expert_pack += timing.expert_pack;
+        stats.expert += start.elapsed() - timing.wait;
+        let (cold, status) = pending.into_inner().unwrap();
+        let submitted = (total - cold.len()) as u64;
+        stats.distinct_cold_experts += submitted;
+        stats.prefill_misses += submitted;
+        stats.misses += submitted;
         status
     }
     pub fn submit(
@@ -1029,8 +1075,13 @@ fn stream_recycles_slots_without_lfu_admission() {
     let stride = cache.stride;
     let half = stride / 2;
     for i in 0..shape.experts {
+        let mut bytes = vec![0; stride];
+        for (row, block) in bytes.as_chunks_mut::<17>().0.iter_mut().enumerate() {
+            block[0] = 118 + (i % 9) as u8;
+            block[1..].fill(0x11 * (1 + (i + row) % 7) as u8);
+        }
         file.as_file()
-            .write_all_at(&vec![i as u8; stride], (i * stride) as u64)
+            .write_all_at(&bytes, (i * stride) as u64)
             .unwrap();
     }
     let src = Source::open(file.path()).unwrap();
@@ -1044,23 +1095,77 @@ fn stream_recycles_slots_without_lfu_admission() {
             }))
         })
         .collect();
+    let bins = vec![vec![0, 1, 2]; shape.experts];
+    let input = mxfp4::Input::new(&[0.5; 32], true);
+    let bits = |up: &[u8], down: &[u8]| {
+        mxfp4::expert(up, down, &[&input; 3], shape)
+            .0
+            .into_iter()
+            .flatten()
+            .map(f32::to_bits)
+            .collect::<Vec<_>>()
+    };
+    let expected: Vec<_> = experts
+        .iter()
+        .map(|expert| {
+            let bytes = expert.load(shape).unwrap();
+            bits(&bytes[..half], &bytes[half..])
+        })
+        .collect();
+    let compare = |cache: &mut Cache| {
+        let mut stats = crate::stats::Stats::default();
+        let seen = std::sync::Mutex::new(vec![0; shape.experts]);
+        cache
+            .stream(0, &experts, &bins, &mut stats, None, |id, up, down| {
+                assert_eq!(bits(up, down), expected[id], "expert {id}");
+                seen.lock().unwrap()[id] += 1;
+                0
+            })
+            .unwrap();
+        assert_eq!(seen.into_inner().unwrap(), vec![1; shape.experts]);
+        stats
+    };
+    assert_eq!(compare(&mut cache).distinct_cold_experts, 41);
+    // Stall the first consumer until the second finishes a replacement
+    // outside the initial window. A serial receiver would time out.
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .build()
+        .unwrap()
+        .install(|| {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            let first = AtomicBool::new(true);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let rx = std::sync::Mutex::new(rx);
+            cache
+                .stream(
+                    0,
+                    &experts,
+                    &bins,
+                    &mut Default::default(),
+                    None,
+                    |id, _, _| {
+                        if first.swap(false, Ordering::Relaxed) {
+                            rx.lock()
+                                .unwrap()
+                                .recv_timeout(std::time::Duration::from_secs(5))
+                                .unwrap();
+                        } else if id >= STREAM_SLOTS {
+                            tx.send(()).unwrap();
+                        }
+                        0
+                    },
+                )
+                .unwrap();
+        });
+    let image = experts[0].load(shape).unwrap();
     for id in 0..80 {
         let key = if id == 0 { 0 } else { shape.experts + id };
-        cache.admit_hint(key, &vec![0; stride]);
+        cache.admit_hint(key, &image);
         cache.count[key] = 17;
     }
     let before = cache.profile();
-    let bins = vec![vec![0, 1, 2]; shape.experts];
-    let mut stats = crate::stats::Stats::default();
-    let mut seen = vec![0; shape.experts];
-    cache
-        .stream(0, &experts, &bins, &mut stats, None, |id, up, _| {
-            assert_eq!(up[0], id as u8);
-            seen[id] += 1;
-            0
-        })
-        .unwrap();
-    assert_eq!(seen, vec![1; shape.experts]);
+    let mut stats = compare(&mut cache);
     assert_eq!(stats.distinct_cold_experts, 40);
     assert_eq!((stats.hits, stats.routes), (3, 123));
     assert_eq!(cache.staging.len(), STREAM_SLOTS);
@@ -1072,15 +1177,17 @@ fn stream_recycles_slots_without_lfu_admission() {
         &bins,
         &mut stats,
         Some(&cancelled),
-        |_, _, _| {
-            cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+        |id, _, _| {
+            if id > STREAM_SLOTS {
+                cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
             0
         },
     );
     assert!(result.unwrap_err().starts_with("[cancelled]"));
     assert_eq!(cache.staging.len(), STREAM_SLOTS);
     assert_eq!(cache.profile(), before);
-    file.as_file().set_len(0).unwrap();
+    file.as_file().set_len((stride * 24) as u64).unwrap();
     assert!(cache
         .stream(0, &experts, &bins, &mut stats, None, |_, _, _| 0)
         .is_err());
