@@ -57,6 +57,24 @@ when comparing backends. Test speculative parity separately within each
 backend. For throughput comparisons, use a separate hotset path per run
 or disable profile replay and report the cache conditions.
 
+## Experimental Hexagon prefill
+
+Set `OXE_NEMO_HMX_PREFILL=1` with `npu-device` for physical W8A8 execution,
+or use `emu` with `npu-prefill` for functional tests. CPU is the default.
+With `OXE_NEMO_PREFILL_BATCH=4096`, one routed expert sweep overlaps eight
+512-row mixer tiles. Tiles of at least 64 rows offload GDP Q/K/V, gate and
+output projections and dense/shared FFNs. Smaller tails and decode use CPU.
+A dedicated submit thread runs the blocking calls. Compute workers pack
+activations and unpack GDP results directly into flat scratch.
+
+`hmx_dsp_ns` converts the backend's reported DSP microseconds to nanoseconds
+and can be zero on emulation. `hmx_marshal_ns` measures host packing and
+unpacking wall time. These times overlap CPU work and exclude RPC transport
+and queueing. The model fingerprint includes
+`hmx-w8a8:kblk512:fwht64:min64:tile512:v2` to separate CPU and previous
+HMX snapshots. An accelerator failure resets the session and disables HMX
+until restart.
+
 ## Storage and memory
 
 The official shard headers describe BF16 text matrices, F32 router biases,

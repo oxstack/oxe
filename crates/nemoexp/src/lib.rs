@@ -6,6 +6,8 @@ mod engine;
 pub mod fp8_e4m3;
 pub mod gdp_ref;
 mod graph;
+#[cfg(feature = "npu-prefill")]
+mod hmx;
 pub mod mxfp4;
 mod pack_cache;
 mod q4;

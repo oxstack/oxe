@@ -404,14 +404,13 @@ pub unsafe fn read_out_row_checked(
 // Whole-tile output reader and activation writer
 // ---------------------------------------------------------------------------
 
-fn check_read_tile(lay: &OutLayout, rt: usize, n0: usize, len: usize, out_len: usize) {
+fn check_read_tile(lay: &OutLayout, rt: usize, n0: usize, len: usize) {
     assert!(lay.nchunks >= 1, "read_out_tile_rows: nchunks must be >= 1");
     assert!(
         rt < lay.t_pad / TILE,
         "read_out_tile_rows: row tile {rt} out of range"
     );
     assert!(n0 + len <= lay.o, "read_out_tile_rows: columns exceed o");
-    assert_eq!(out_len, TILE * len, "read_out_tile_rows: out length");
 }
 
 #[expect(clippy::manual_is_multiple_of)]
@@ -429,16 +428,24 @@ fn check_write_tile(lay: &ActLayout, rt: usize, k0: usize, len: usize, rows_len:
 }
 
 #[cfg(target_arch = "aarch64")]
-unsafe fn read_out_tile_rows_impl<const CHECK_FINITE: bool>(
+pub(crate) unsafe fn read_out_tile_rows_impl<const CHECK_FINITE: bool>(
     src: *const u16,
     lay: &OutLayout,
     rt: usize,
     n0: usize,
     len: usize,
+    stride: usize,
     out: &mut [f32],
 ) -> bool {
     use core::arch::aarch64::{vdupq_n_u32, vmaxvq_u32};
-    check_read_tile(lay, rt, n0, len, out.len());
+    assert!(
+        stride >= len
+            && stride
+                .checked_mul(TILE - 1)
+                .and_then(|n| n.checked_add(len))
+                .is_some_and(|n| n <= out.len())
+    );
+    check_read_tile(lay, rt, n0, len);
     if len == 0 {
         return true;
     }
@@ -470,12 +477,12 @@ unsafe fn read_out_tile_rows_impl<const CHECK_FINITE: bool>(
             if j0 == 0 && cnt == TILE {
                 for p in 0..TILE / 2 {
                     let re = 2 * p;
-                    // SAFETY: p < 16; (re + 1) * len + d0 + 32 <= 32 * len == out.len().
+                    // SAFETY: p < 16; (re + 1) * stride + d0 + 32 <= 31 * stride + len <= out.len().
                     unsafe {
                         line_to_f32_direct(
                             tp.add(p * 64),
-                            out_ptr.add(re * len + d0),
-                            out_ptr.add((re + 1) * len + d0),
+                            out_ptr.add(re * stride + d0),
+                            out_ptr.add((re + 1) * stride + d0),
                             assign,
                             if check_now { Some(&mut bad) } else { None },
                         );
@@ -486,12 +493,12 @@ unsafe fn read_out_tile_rows_impl<const CHECK_FINITE: bool>(
                     // SAFETY: p < 16, so line p (64 halfs) lies inside the tile.
                     unsafe { line_to_f32(tp.add(p * 64), even.as_mut_ptr(), odd.as_mut_ptr()) };
                     let re = 2 * p;
-                    let e_dst = &mut out[re * len + d0..re * len + d0 + cnt];
+                    let e_dst = &mut out[re * stride + d0..re * stride + d0 + cnt];
                     assign_or_add(e_dst, &even[j0..j1], assign);
                     if check_now && e_dst.iter().any(|v| !v.is_finite()) {
                         return false;
                     }
-                    let o_dst = &mut out[(re + 1) * len + d0..(re + 1) * len + d0 + cnt];
+                    let o_dst = &mut out[(re + 1) * stride + d0..(re + 1) * stride + d0 + cnt];
                     assign_or_add(o_dst, &odd[j0..j1], assign);
                     if check_now && o_dst.iter().any(|v| !v.is_finite()) {
                         return false;
@@ -526,7 +533,8 @@ pub unsafe fn read_out_tile_rows(
     out: &mut [f32],
 ) {
     // SAFETY: forwarded from caller.
-    let _ = unsafe { read_out_tile_rows_impl::<false>(src, lay, rt, n0, len, out) };
+    assert_eq!(out.len(), TILE * len);
+    let _ = unsafe { read_out_tile_rows_impl::<false>(src, lay, rt, n0, len, len, out) };
 }
 
 /// Like [`read_out_tile_rows`], and returns `false` if any delivered output value is non-finite,
@@ -544,7 +552,8 @@ pub unsafe fn read_out_tile_rows_checked(
     out: &mut [f32],
 ) -> bool {
     // SAFETY: forwarded from caller.
-    unsafe { read_out_tile_rows_impl::<true>(src, lay, rt, n0, len, out) }
+    assert_eq!(out.len(), TILE * len);
+    unsafe { read_out_tile_rows_impl::<true>(src, lay, rt, n0, len, len, out) }
 }
 
 /// Portable version: one `read_out_row` per token row.
@@ -593,7 +602,8 @@ unsafe fn read_out_tile_rows_portable(
     len: usize,
     out: &mut [f32],
 ) {
-    check_read_tile(lay, rt, n0, len, out.len());
+    check_read_tile(lay, rt, n0, len);
+    assert_eq!(out.len(), TILE * len);
     for r in 0..TILE {
         // SAFETY: forwarded from the caller's contract (row 32*rt + r < t_pad).
         unsafe {
