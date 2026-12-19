@@ -447,28 +447,8 @@ impl Screen {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{
-        alloc::{GlobalAlloc, Layout, System},
-        sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
-        time::Instant,
-    };
-    struct Probe;
-    static ACTIVE: AtomicBool = AtomicBool::new(false);
-    static COUNT: AtomicUsize = AtomicUsize::new(0);
-    #[global_allocator]
-    static PROBE: Probe = Probe;
-    // SAFETY: forward unchanged allocation requests and matching frees to System.
-    unsafe impl GlobalAlloc for Probe {
-        unsafe fn alloc(&self, l: Layout) -> *mut u8 {
-            if ACTIVE.load(Relaxed) {
-                COUNT.fetch_add(1, Relaxed);
-            }
-            unsafe { System.alloc(l) }
-        }
-        unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
-            unsafe { System.dealloc(p, l) }
-        }
-    }
+    use crate::test_alloc::{ACTIVE, COUNT};
+    use std::{sync::atomic::Ordering::Relaxed, time::Instant};
     struct Rng(u64);
     impl Rng {
         fn next(&mut self) -> usize {

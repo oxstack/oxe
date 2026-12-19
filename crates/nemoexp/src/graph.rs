@@ -1644,6 +1644,17 @@ fn stream_routes(
     cancel: Option<&AtomicBool>,
     #[cfg(feature = "npu-prefill")] hmx: Option<crate::hmx::Layer<'_>>,
 ) -> Result<Batch> {
+    if cache.stq.is_some() {
+        check_cancel(cancel)?;
+        return cache.stq_sum(
+            b,
+            &routes.ids,
+            &routes.weights,
+            &routes.latent,
+            false,
+            stats,
+        );
+    }
     let outputs = stream_outputs(
         w,
         b,
@@ -1843,7 +1854,11 @@ fn moe(
     // Block 40 is proposal-only. Teacher forcing ends at KV append.
     let [trunk, mtp] = cache.limits();
     let streaming = remote.as_ref().is_some_and(|peer| peer.streams(b));
-    let resident_only = b == 40 && mtp == 0 && !streaming;
+    let stq = cache.stq.is_some();
+    if stq && remote.is_some() {
+        return Err("STQ requires local experts".into());
+    }
+    let resident_only = b == 40 && mtp == 0 && !streaming && !stq;
     // A tiny partition may need multiple reads for one route. Keep trunk
     // chunks on token boundaries so grouped kernels see the correct inputs.
     let chunk = if resident_only || (streaming && b == 40) {
@@ -1909,7 +1924,7 @@ fn moe(
                 .map(|word| u64::from(word.count_ones()))
                 .sum::<u64>();
         }
-        let pending = if resident_only || r.len() > 8 {
+        let pending = if stq || resident_only || r.len() > 8 {
             None
         } else {
             cache.submit(b, &w.experts, &ids[..chunk.min(ids.len())], stats)?
@@ -1983,7 +1998,8 @@ fn moe(
                     stats: &mut Stats,
                     routes: Result<PendingRoutes>,
                     latent: Batch,
-                    prepared: Option<Result<Wide>>|
+                    prepared: Option<Result<Wide>>,
+                    prepared_stq: Option<Result<Batch>>|
      -> Result<Option<Batch>> {
         let (ids, weights, pending) = routes?;
         // With no resident mass the shared expert alone supplies the draft.
@@ -1991,7 +2007,16 @@ fn moe(
             cache.decode.routes = (ids, weights);
             return Ok(None);
         }
-        let sum = if wide {
+        let sum = if stq {
+            let sum = match prepared_stq {
+                Some(result) => result?,
+                None => cache.stq_sum(b, &ids, &weights, &latent, r.len() <= 8, stats)?,
+            };
+            if r.len() <= 8 {
+                cache.decode.routes = (ids, weights);
+            }
+            sum
+        } else if wide {
             let Wide {
                 mut outputs,
                 cold,
@@ -2086,6 +2111,7 @@ fn moe(
     // Split at the routing join. With overlap the mixer starts alongside
     // prep, otherwise it finishes inside prep before evaluation starts.
     let start = Instant::now();
+    let mut prepared_stq = None;
     let ((routes, latent, down_ns, ready, prepared), (mut shared, shared_ns)) = if schedule.overlap
     {
         // Only the first group owns cache slots until its reads complete.
@@ -2093,7 +2119,12 @@ fn moe(
         let shortcut = || {
             let (routes, (latent, ns)) = rayon::join(|| route(cache, stats), latent_down);
             let ready = Instant::now();
-            let prepared = routes.as_ref().ok().and_then(|(ids, _, pending)| {
+            let prepared = routes.as_ref().ok().and_then(|(ids, weights, pending)| {
+                if stq {
+                    prepared_stq =
+                        Some(cache.stq_sum(b, ids, weights, &latent, r.len() <= 8, stats));
+                    return None;
+                }
                 if wide {
                     return Some(prepare_wide(cache, ids, &latent, stats));
                 }
@@ -2126,7 +2157,7 @@ fn moe(
         };
         ((routes, latent, ns, Instant::now(), None), shared)
     };
-    let up = evaluate(cache, stats, routes, latent, prepared);
+    let up = evaluate(cache, stats, routes, latent, prepared, prepared_stq);
     let prep = ready.duration_since(start).as_nanos();
     let body = ready.elapsed().as_nanos();
     if up.is_ok() {

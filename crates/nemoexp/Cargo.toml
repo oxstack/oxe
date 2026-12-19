@@ -6,6 +6,7 @@ license.workspace = true
 publish.workspace = true
 
 [features]
+portable-stq = []
 testkit = []
 vdraft = ["dep:oxn"]
 npu-prefill = ["vdraft"]
