@@ -312,14 +312,20 @@ impl Packed {
             std::slice::from_raw_parts(self.scales.as_ptr() as *const f32, self.scales.len() / 4)
         }
     }
-    fn scales_mut(&mut self) -> &mut [f32] {
-        // SAFETY: as above, unique borrow.
-        unsafe {
+    /// Mutable codes and FP32 scales, including padded vectors. For vector
+    /// `v`, element `i` and chunk `c`, the offsets are
+    /// `code_index = ((v / 8) * steps + i / 8) * 64 + (v % 8) * 8 + i % 8`
+    /// and `scale_index = ((v / 8) * nchunks + c) * 8 + v % 8`.
+    pub fn parts_mut(&mut self) -> (&mut [u8], &mut [f32]) {
+        // SAFETY: scales is a separate, uniquely borrowed 64-byte aligned
+        // allocation of complete f32 elements. All f32 bit patterns are valid.
+        let scales = unsafe {
             std::slice::from_raw_parts_mut(
                 self.scales.as_mut_ptr() as *mut f32,
                 self.scales.len() / 4,
             )
-        }
+        };
+        (self.data.as_mut_slice(), scales)
     }
     /// Bytes of one group's codes.
     pub fn group_bytes(&self) -> usize {
@@ -355,7 +361,7 @@ impl Packed {
         let c0 = k0 / self.chunk;
         for (c, &s) in scales.iter().enumerate() {
             let si = self.scale_index(v, c0 + c);
-            self.scales_mut()[si] = s;
+            self.parts_mut().1[si] = s;
         }
         let base = (v / G) * self.steps() * 64 + (v % G) * KS;
         let d = self.data.as_mut_slice();
