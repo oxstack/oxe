@@ -208,7 +208,9 @@ pub(crate) fn apply(
 }
 
 const STRIPE: usize = 256;
-const DECODE_LANES: usize = 8;
+// A single lane benefits from long strips. Two or more lanes share
+// each decoded tile through the ascending neuron and lane bitmaps.
+const DECODE_LANES: usize = 1;
 
 // Keep eight independent tasks for a single 768-output expert. With
 // enough experts, each full strip consumes two aligned lines in the cache.
@@ -843,7 +845,18 @@ fn grouped_tile(
             continue;
         }
         let sc = &scales.as_chunks::<32>().0[b * latent / 32 + tile];
-        let factors = sc.map(scale);
+        // A small table avoids a branch per exceptional exponent and keeps
+        // scale conversion out of the active-neuron walk.
+        static FACTORS: [f32; 256] = {
+            let mut values = [0.; 256];
+            let mut i = 0;
+            while i < values.len() {
+                values[i] = scale(i as u8);
+                i += 1;
+            }
+            values
+        };
+        let factors = std::array::from_fn::<_, 32, _>(|i| FACTORS[usize::from(sc[i])]);
         let mut mask = active;
         while mask != 0 {
             let j = b * 32 + mask.trailing_zeros() as usize;
@@ -872,7 +885,7 @@ fn grouped_tile(
             }
         }
     }
-    for (row, y) in rows.iter_mut().zip(acc) {
+    for (row, &y) in rows.iter_mut().zip(&acc) {
         let dst = &mut row[offset..][..32];
         #[cfg(target_arch = "aarch64")]
         neon::store_tile(y, dst);
@@ -1865,6 +1878,140 @@ mod tests {
             }
         }
     }
+    fn shared_hidden(values: crate::Batch) -> Hidden {
+        let k = values[0].len();
+        let mut lanes = vec![0u16; k];
+        let mut masks = vec![0u32; k / 32];
+        let active: Vec<_> = values.iter().map(|a| compact(a)).collect();
+        for (l, lane) in active.iter().enumerate() {
+            for &(j, _) in lane {
+                let j = usize::from(j);
+                masks[j / 32] |= 1 << (j % 32);
+                lanes[j] |= 1 << l;
+            }
+        }
+        Hidden {
+            values,
+            lanes,
+            masks,
+            active,
+            packed: None,
+        }
+    }
+
+    fn down_only(w: &PackedW2, h: &Hidden, out: &mut crate::Batch, shared: bool) {
+        let m = w.outputs;
+        let width = strip_width(1);
+        for (i, mut rows) in chunks(out, width).enumerate() {
+            if shared {
+                for t in 0..rows[0].len() / 32 {
+                    grouped_tile(
+                        m,
+                        &w.scales,
+                        &w.codes,
+                        h,
+                        i * width / 32 + t,
+                        t * 32,
+                        &mut rows[..h.values.len()],
+                    );
+                }
+            } else {
+                strip_rows(m, &w.scales, &w.codes, &h.active, i * width, &mut rows);
+            }
+        }
+    }
+
+    #[test]
+    fn shared_sparse_bitwise() {
+        let k = 288;
+        let m = 128;
+        let w = PackedW2::pack(&weights(k, m), k, m).unwrap();
+        for n in [2, 4, 8, 16] {
+            for disjoint in [true, false] {
+                let h = shared_hidden(
+                    (0..n)
+                        .map(|l| {
+                            let mut a = acts(k, 0);
+                            for (j, v) in a.iter_mut().enumerate() {
+                                if if disjoint {
+                                    j % n != l
+                                } else {
+                                    (j + l) % 5 == 0
+                                } {
+                                    *v = -0.;
+                                } else {
+                                    *v *= (l + 1) as f32 / 13.;
+                                }
+                            }
+                            a
+                        })
+                        .collect(),
+                );
+                let mut out = vec![vec![0.; m]; n];
+                down_only(&w, &h, &mut out, true);
+                for (row, a) in out.iter().zip(&h.values) {
+                    let mut reference = vec![0.; m];
+                    w.apply(a, &mut reference).unwrap();
+                    assert!(row
+                        .iter()
+                        .zip(reference)
+                        .all(|(x, y)| x.to_bits() == y.to_bits()));
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "release microbenchmark, single worker, warm W2, precomputed sparsity"]
+    fn bench_shared_w2() {
+        use std::hint::black_box;
+        let (k, m) = (crate::NANO.hidden, crate::NANO.latent);
+        let w = PackedW2::pack(&weights(k, m), k, m).unwrap();
+        for n in [8, 16, 24] {
+            let groups: Vec<_> = (0..n)
+                .collect::<Vec<_>>()
+                .chunks(GROUP)
+                .map(|g| {
+                    shared_hidden(
+                        g.iter()
+                            .map(|&l| {
+                                let mut a = acts(k, 86);
+                                a.rotate_left(l);
+                                a
+                            })
+                            .collect(),
+                    )
+                })
+                .collect();
+            let mut outputs: Vec<_> = groups
+                .iter()
+                .map(|h| vec![vec![0.; m]; h.values.len()])
+                .collect();
+            let mut times = [Vec::new(), Vec::new()];
+            for i in 0..22 {
+                for arm in [i % 2, 1 - i % 2] {
+                    let start = std::time::Instant::now();
+                    for _ in 0..5 {
+                        for (h, out) in groups.iter().zip(&mut outputs) {
+                            down_only(black_box(&w), h, black_box(out), arm == 1);
+                        }
+                    }
+                    if i > 0 {
+                        times[arm].push(start.elapsed().as_secs_f64() * 2e5);
+                    }
+                }
+            }
+            let [before, after] = times.map(|mut t| {
+                t.sort_by(f64::total_cmp);
+                t[10]
+            });
+            println!(
+                "B={n} strip={before:.3} us shared={after:.3} us {:.4}x",
+                before / after
+            );
+        }
+    }
+
     #[test]
     fn decode_strips_bitwise() {
         const K: usize = 128;

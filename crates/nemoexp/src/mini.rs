@@ -425,6 +425,42 @@ pub fn mini_engine() -> Engine {
     model(dir.path(), 80, Bf16)
 }
 
+/// A real miniature trunk with a cyclic next-token head for server stop tests.
+#[cfg(feature = "testkit")]
+pub fn mini_copy_engine() -> Engine {
+    let dir = tempfile::tempdir().unwrap();
+    let mut st = fixtures().0;
+    // Preserve the cyclic embedding across the residual stream while
+    // retaining nonzero contributions from every mixer and expert.
+    for (key, (_, _, bytes)) in &mut st {
+        if key.ends_with("retention_logit") {
+            *bytes = floats(&[8.; 3]);
+        } else if key.ends_with("write_logit") {
+            *bytes = floats(&[-5.; 3]);
+        }
+    }
+    for (key, shift) in [("tok_embeddings.weight", 0), ("output.weight", S.vocab - 1)] {
+        let bytes = &mut st.get_mut(key).unwrap().2;
+        bytes.fill(0);
+        for i in 0..S.vocab {
+            let start = 2 * (i * S.d + (i + shift) % S.vocab);
+            bytes[start..start + 2].copy_from_slice(&half::bf16::ONE.to_le_bytes());
+        }
+    }
+    write_st(dir.path(), st);
+    let (f, d) = weights::Files::open(dir.path()).unwrap();
+    Engine::new(
+        (f.plan(&d, S, true, Bf16).unwrap(), 464),
+        S,
+        96,
+        23,
+        pool(&[]).unwrap(),
+        false,
+        || Some(u64::MAX),
+    )
+    .unwrap()
+}
+
 fn model(path: &Path, slots: usize, compact: DenseQuantMode) -> Engine {
     model_with_depth(path, slots, compact, INITIAL_DEPTH)
 }
@@ -2627,6 +2663,7 @@ fn early_shortcut_matches_serial_prep_bits() {
                     batch,
                     INITIAL_DEPTH,
                     Pools {
+                        lane: None,
                         decode: compute_pool(&[], 4).unwrap(),
                         prefill: None,
                     },
@@ -2661,4 +2698,77 @@ fn early_shortcut_matches_serial_prep_bits() {
     compare(None);
     #[cfg(feature = "npu-prefill")]
     compare(Some(weights::Accelerator::Emu));
+}
+
+#[test]
+fn wide_verify_and_replay_match_plain_bits() {
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    for (mode, slots, overlap) in [(Bf16, 192, false), (Q8, 464, true), (Q4HadHead, 464, true)] {
+        let mut spec = overlap_model(dir.path(), mode, slots, 4, overlap);
+        let mut plain = spec.shared().new_session().unwrap();
+        let prompt = [1, 2, 3, 4];
+        plain.prefill(&prompt).unwrap();
+        let mut states = vec![checkpoint(&plain)];
+        let mut logits = Vec::new();
+        let mut tokens = vec![7];
+        for i in 0..24 {
+            let row = plain.decode(tokens[i]).unwrap();
+            tokens.push(winner(&row));
+            logits.push(bits(&row));
+            states.push(checkpoint(&plain));
+        }
+        for width in [16, 24] {
+            for accepted in 0..width {
+                spec.reset();
+                spec.prefill(&prompt).unwrap();
+                let mut draft = tokens[1..width].to_vec();
+                if accepted < width - 1 {
+                    draft[accepted] ^= 1;
+                }
+                let before = spec.counters().0;
+                let (extra, rows) = spec.burst(tokens[0], &draft, width - 1).unwrap();
+                assert_eq!(spec.counters().0 - before, (width - 1) as u64);
+                assert_eq!(extra, tokens[1..=accepted]);
+                assert_eq!(
+                    rows.iter().map(bits).collect::<Vec<_>>(),
+                    logits[..=accepted]
+                );
+                assert_eq!(&spec.tokens()[prompt.len()..], &tokens[..=accepted]);
+                assert!(
+                    checkpoint(&spec) == states[accepted + 1],
+                    "width {width} accepted {accepted}"
+                );
+                // Discard the last committed input, then replay it. Include
+                // full-window cancellation and every possible stop boundary.
+                spec.rewind(accepted).unwrap();
+                assert!(checkpoint(&spec) == states[accepted]);
+                assert_eq!(
+                    bits(&spec.decode(tokens[accepted]).unwrap()),
+                    logits[accepted]
+                );
+                assert!(checkpoint(&spec) == states[accepted + 1]);
+            }
+            spec.reset();
+            spec.prefill(&prompt).unwrap();
+            for i in 0..3 {
+                let draft = vec![tokens[i + 1] ^ 1; width - 1];
+                let (extra, rows) = spec.burst(tokens[i], &draft, width - 1).unwrap();
+                assert!(extra.is_empty());
+                assert_eq!(bits(&rows[0]), logits[i]);
+                assert!(checkpoint(&spec) == states[i + 1]);
+            }
+        }
+    }
+}
+
+#[test]
+fn wide_copy_falls_back_under_memory_pressure() {
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    let mut spec = model(dir.path(), 80, Bf16);
+    spec.prefill(&[1, 2, 3]).unwrap();
+    let (extra, _) = spec.burst(7, &[0; 23], 23).unwrap();
+    assert_eq!(extra.len(), 7);
+    assert_eq!(spec.wide_charge, 0);
 }

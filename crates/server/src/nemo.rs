@@ -411,8 +411,18 @@ fn fused_tail(sam: &SuffixAutomaton, prefix: &[u32], cap: usize) -> Vec<u32> {
 // asks burst to draft adaptively with MTP, within the same depth limit.
 fn copy_proposal(sam: &SuffixAutomaton, token: u32, depth: usize) -> Vec<u32> {
     let mut draft = Vec::new();
-    if depth >= 3 {
-        sam.try_draft(token, 5, 3, depth, &mut draft);
+    if depth >= 3
+        && sam
+            .try_draft_with_match_len(
+                token,
+                5,
+                3,
+                depth.min(nemoexp::MAX_VERIFY_ROWS - 1),
+                &mut draft,
+            )
+            .is_some_and(|len| len < 8)
+    {
+        draft.truncate(7);
     }
     draft
 }
@@ -425,6 +435,16 @@ fn sam_at_mtp_depth_and_fallback() {
     assert_eq!(copy_proposal(&sam, 5, 7), [6, 7, 8, 9, 1, 2, 3]);
     assert!(copy_proposal(&sam, 0, 7).is_empty());
     assert!(copy_proposal(&sam, 5, 2).is_empty());
+    assert_eq!(copy_proposal(&sam, 5, 23).len(), 7);
+    let mut long = SuffixAutomaton::new();
+    long.extend_slice(&(1..=40).collect::<Vec<_>>());
+    long.extend_slice(&(1..8).collect::<Vec<_>>());
+    for cap in [7, 15, 23] {
+        assert_eq!(
+            copy_proposal(&long, 8, cap),
+            (9..9 + cap as u32).collect::<Vec<_>>()
+        );
+    }
     sam.rewind(4);
     assert!(copy_proposal(&sam, 5, 7).is_empty());
 }
@@ -731,4 +751,56 @@ fn episodic_uncommitted_suffix_never_becomes_evidence() {
     assert!(nano.episodes.pending.is_none());
     nano.decode(6).unwrap();
     assert_eq!(nano.episodes.memory.stats().rejections_recorded, 0);
+}
+
+#[test]
+fn wide_copy_stops_match_plain_continuation() {
+    use crate::generate::{StopType, Worker};
+    // Unique left context prevents a shorter, more recent match in the cycle.
+    let suffix = [1, 3, 5, 7, 2, 4, 6];
+    let prompt: Vec<u32> = suffix
+        .into_iter()
+        .chain((7..31).map(|t| t % 16))
+        .chain(suffix)
+        .collect();
+    let root = nemoexp::mini_copy_engine();
+    for depth in [15, 23] {
+        for eos in [true, false] {
+            let tok = crate::tests_hotfix::synthetic_tokenizer_with_eos(if eos { 14 } else { 257 });
+            let mut params = crate::tests::greedy();
+            params.n_predict = 30;
+            if !eos {
+                params.stop = vec!["\x0b\x0c".into()];
+            }
+            let run = |cap| {
+                let mut nano = Nano::fixture(root.shared().new_session().unwrap());
+                nano.max_depth = cap;
+                nano.depth = cap;
+                let mut worker = Worker::new(nano, 4);
+                let r = worker
+                    .generate(&tok, &prompt, &params, &mut |_| true)
+                    .unwrap();
+                assert_eq!(r.stop, if eos { StopType::Eos } else { StopType::Word });
+                let e = &mut worker.engine;
+                assert_eq!(e.sam.tokens(), e.inner.tokens());
+                assert_eq!(e.inner.counters().0, cap as u64);
+                let mut bytes = Vec::new();
+                e.inner.save_state(&mut bytes).unwrap();
+                let logits = e
+                    .decode(3)
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect::<Vec<_>>();
+                e.inner.save_state(&mut bytes).unwrap();
+                (r.tokens, r.text, bytes, logits)
+            };
+            let plain = run(0);
+            let wide = run(depth);
+            assert_eq!(wide.0, plain.0);
+            assert_eq!(wide.1, plain.1);
+            assert!(wide.2 == plain.2);
+            assert_eq!(wide.3, plain.3);
+        }
+    }
 }

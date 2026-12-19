@@ -17,8 +17,8 @@ mod rotation;
 mod stats;
 mod weights;
 #[cfg(feature = "testkit")]
-pub use engine::mini::mini_engine;
-pub use engine::{prefill_batch, Engine, NemoSession, NemoShared, Snapshot};
+pub use engine::mini::{mini_copy_engine, mini_engine};
+pub use engine::{prefill_batch, Engine, NemoSession, NemoShared, Snapshot, MAX_VERIFY_ROWS};
 pub use weights::{inspect, inspect_with_env, is_directory, KV_BYTES, RESERVE};
 
 type Result<T> = std::result::Result<T, String>;

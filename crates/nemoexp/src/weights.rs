@@ -386,7 +386,7 @@ pub(crate) struct Buffers {
 }
 impl Buffers {
     pub fn recycle(&mut self, row: Row) {
-        if self.rows.len() < 8 && row.capacity() > 0 {
+        if self.rows.len() < crate::MAX_VERIFY_ROWS && row.capacity() > 0 {
             self.rows.push(row);
         }
     }
@@ -396,6 +396,10 @@ impl Buffers {
         } else {
             std::mem::take(&mut self.scratch)
         };
+        if (9..=crate::MAX_VERIFY_ROWS).contains(&width) {
+            // Keep growing full-vocabulary scratch within the admitted width.
+            out.reserve_exact((rows * width).saturating_sub(out.len()));
+        }
         out.resize(rows * width, 0.);
         out
     }
@@ -411,7 +415,7 @@ impl Buffers {
                 row
             })
             .collect();
-        if width <= 8 {
+        if width <= crate::MAX_VERIFY_ROWS {
             self.scratch = flat;
         }
         rows
