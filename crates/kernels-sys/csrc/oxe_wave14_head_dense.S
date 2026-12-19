@@ -399,6 +399,89 @@ start oxe_w14_q80,5,2
 4:  str q30,[x1]
 finish14 oxe_w14_q80,16
 #else
+.macro q80_accumulate
+    fcvtl2 v18.4s,v16.8h
+    fcvtl v16.4s,v16.4h
+    smmla v28.4s,v0.16b,v24.16b
+    smmla v29.4s,v1.16b,v24.16b
+    smmla v28.4s,v2.16b,v25.16b
+    smmla v29.4s,v3.16b,v25.16b
+    fmul v16.4s,v17.4s,v16.4s
+    fmul v18.4s,v17.4s,v18.4s
+    smmla v28.4s,v4.16b,v26.16b
+    smmla v29.4s,v5.16b,v26.16b
+    smmla v28.4s,v6.16b,v27.16b
+    smmla v29.4s,v7.16b,v27.16b
+    add x2,x2,#128
+    scvtf v28.4s,v28.4s
+    scvtf v29.4s,v29.4s
+    fmla v30.4s,v28.4s,v16.4s
+    fmla v31.4s,v29.4s,v18.4s
+.endm
+
+// x5 points to 128 bounded records of 64 signed bytes and two floats.
+// Pack the two activation lanes once, then reuse them across all panels.
+.p2align 6
+OXE_FUNC_BEGIN(oxe_w14_q80_packed)
+OXE_SYM(oxe_w14_q80_packed):
+    lsr w0,w0,#5
+    asr w4,w4,#2
+    cbz w0,9f
+    cmp w0,#128
+    b.hi 9f
+    cmp w4,#0
+    b.le 9f
+    mov x13,x5
+    ldp x9,x11,[x3]
+    mov w12,w0
+1:  ld1r {v17.4h},[x9],#2
+    ld1r {v18.4h},[x11],#2
+    ldp q20,q21,[x9],#32
+    ldp q22,q23,[x11],#32
+    zip1 v17.4h,v17.4h,v18.4h
+    zip1 v24.2d,v20.2d,v22.2d
+    zip2 v25.2d,v20.2d,v22.2d
+    zip1 v26.2d,v21.2d,v23.2d
+    zip2 v27.2d,v21.2d,v23.2d
+    fcvtl v17.4s,v17.4h
+    stp q24,q25,[x13]
+    stp q26,q27,[x13,#32]
+    str d17,[x13,#64]
+    add x13,x13,#72
+    subs w12,w12,#1
+    b.ne 1b
+
+    ldp x9,x11,[x1]
+2:  mov x13,x5
+    movi v30.4s,#0
+    movi v31.4s,#0
+    mov w12,w0
+3:  ldr d16,[x2],#8
+    ldp q24,q25,[x13]
+    ldp q26,q27,[x13,#32]
+    ldr d17,[x13,#64]
+    add x13,x13,#72
+    ldnp q0,q1,[x2]
+    ldnp q2,q3,[x2,#32]
+    ldnp q4,q5,[x2,#64]
+    ldnp q6,q7,[x2,#96]
+    zip1 v16.8h,v16.8h,v16.8h
+    dup v17.2d,v17.d[0]
+    movi v28.4s,#0
+    movi v29.4s,#0
+    q80_accumulate
+    subs w12,w12,#1
+    b.ne 3b
+    uzp1 v0.4s,v30.4s,v31.4s
+    uzp2 v1.4s,v30.4s,v31.4s
+    str q0,[x9],#16
+    str q1,[x11],#16
+    subs w4,w4,#1
+    b.ne 2b
+9:  ret
+OXE_FUNC_END(oxe_w14_q80_packed)
+
+#ifdef WAVE14_VERIFY
 // Q8_0 verify. Keep both lanes live across all K blocks (including
 // the old 64-block tile boundary). Duplicate the last input for odd M.
 .p2align 6
@@ -442,23 +525,7 @@ OXE_SYM(oxe_w14_q80_pairs):
     movi v28.4s,#0
     movi v29.4s,#0
     fcvtl v17.4s,v17.4h
-    fcvtl2 v18.4s,v16.8h
-    fcvtl v16.4s,v16.4h
-    smmla v28.4s,v0.16b,v24.16b
-    smmla v29.4s,v1.16b,v24.16b
-    smmla v28.4s,v2.16b,v25.16b
-    smmla v29.4s,v3.16b,v25.16b
-    fmul v16.4s,v17.4s,v16.4s
-    fmul v18.4s,v17.4s,v18.4s
-    smmla v28.4s,v4.16b,v26.16b
-    smmla v29.4s,v5.16b,v26.16b
-    smmla v28.4s,v6.16b,v27.16b
-    smmla v29.4s,v7.16b,v27.16b
-    add x2,x2,#128
-    scvtf v28.4s,v28.4s
-    scvtf v29.4s,v29.4s
-    fmla v30.4s,v28.4s,v16.4s
-    fmla v31.4s,v29.4s,v18.4s
+    q80_accumulate
     subs w12,w12,#1
     b.ne 3b
     ldr x9,[x1,x7,lsl #3]
@@ -477,6 +544,8 @@ OXE_SYM(oxe_w14_q80_pairs):
     b.ne 1b
 9:  ret
 OXE_FUNC_END(oxe_w14_q80_pairs)
+#endif
+.purgem q80_accumulate
 #endif
 
 // Append so every Oryon leaf keeps its original offset.
