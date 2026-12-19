@@ -2761,7 +2761,6 @@ fn early_shortcut_matches_serial_prep_bits() {
                         lane: None,
                         decode: compute_pool(&[], 4).unwrap(),
                         prefill: None,
-                        lane: None,
                     },
                     false,
                     || Some(u64::MAX),
@@ -2990,4 +2989,110 @@ fn fleet_hmx_partition_admission_identity_and_execution() {
     .unwrap();
     assert_eq!(bits(&actual), bits(&reference.prefill(&prompt).unwrap()));
     assert_eq!(bits(&next[0]), bits(&reference.decode(3).unwrap()));
+}
+
+#[test]
+fn prefix_stride_and_edited_suffix_are_bit_exact() {
+    let model_dir = tempfile::tempdir().unwrap();
+    write_st(model_dir.path(), fixtures().0);
+    for depth in [0, 3] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = PrefixStore::new(dir.path().into(), 1 << 28, 8, 4);
+        let mut cold = model_with_depth(model_dir.path(), 464, Q8, depth);
+        let mut writer = cold.shared().new_session().unwrap();
+        let mut prompt: Vec<_> = (0..27).map(|i| i % 16).collect();
+        while writer.tokens.len() < prompt.len() {
+            let start = writer.tokens.len();
+            let end = start + store.chunk_len(&writer, prompt.len() - start);
+            writer.prefill(&prompt[start..end]).unwrap();
+            store.checkpoint(&writer, end == prompt.len()).unwrap();
+        }
+        for k in [8, 16, 24, 27] {
+            cold.reset();
+            let expected = cold.prefill(&prompt[..k]).unwrap();
+            let mut warm = cold.shared().new_session().unwrap();
+            let (n, row) = store.restore(&mut warm, &prompt[..k], 0).unwrap().unwrap();
+            assert_eq!(k, n);
+            assert_eq!(bits(&expected), bits(&row.unwrap()));
+            assert_eq!(checkpoint(&cold), checkpoint(&warm));
+        }
+        prompt[25] ^= 1;
+        cold.reset();
+        let expected = cold.prefill(&prompt).unwrap();
+        let mut warm = cold.shared().new_session().unwrap();
+        let (n, row) = store.restore(&mut warm, &prompt, 0).unwrap().unwrap();
+        assert_eq!(n, 24);
+        assert!(row.is_none());
+        let mut actual = warm.prefill(&prompt[n..]).unwrap();
+        assert_eq!(bits(&expected), bits(&actual));
+        // Includes raw convolution ring, GDP, hidden row and every f16 KV word.
+        assert_eq!(checkpoint(&cold), checkpoint(&warm));
+        assert!(cold.bank == warm.bank && cold.graph.kv == warm.graph.kv);
+        let mut next = winner(&expected);
+        for _ in 0..4 {
+            assert_eq!(winner(&actual), next);
+            actual = warm.decode(next).unwrap();
+            let expected = cold.decode(next).unwrap();
+            assert_eq!(bits(&expected), bits(&actual));
+            next = winner(&expected);
+        }
+        let mut other = model_with_depth(model_dir.path(), 464, Bf16, depth);
+        assert!(store.restore(&mut other, &prompt, 0).unwrap().is_none());
+        let mut other = model_with_depth(model_dir.path(), 464, Q8, 3 - depth);
+        assert!(store.restore(&mut other, &prompt, 0).unwrap().is_none());
+    }
+}
+
+#[test]
+fn prefix_legacy_corruption_fallback_and_lru() {
+    let model_dir = tempfile::tempdir().unwrap();
+    write_st(model_dir.path(), fixtures().0);
+    let mut e = model(model_dir.path(), 464, Q8);
+    let dir = tempfile::tempdir().unwrap();
+    e.prefill(&[1, 2]).unwrap();
+    let legacy = dir.path().join("old.bin");
+    fs::write(&legacy, checkpoint(&e)).unwrap();
+    e.prefill(&[3, 4]).unwrap();
+    let mut bytes = checkpoint(&e);
+    // A valid body under a foreign execution key must never rescue a hit.
+    fs::write(
+        dir.path().join(format!("{}.nemostate", "0".repeat(64))),
+        &bytes,
+    )
+    .unwrap();
+    let mut store = PrefixStore::new(dir.path().into(), (bytes.len() * 2) as u64, 0, 2);
+    fs::write(dir.path().join("short"), &bytes[..bytes.len() - 1]).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    fs::write(dir.path().join("bad"), &bytes).unwrap();
+    e.reset();
+    assert_eq!(
+        store.restore(&mut e, &[1, 2, 3, 4], 0).unwrap().unwrap().0,
+        2
+    );
+    assert_eq!(checkpoint(&e), fs::read(&legacy).unwrap());
+    for id in [5, 6, 7] {
+        e.reset();
+        e.prefill(&[id; 4]).unwrap();
+        store.checkpoint(&e, true).unwrap();
+        if id == 6 {
+            for item in fs::read_dir(dir.path()).unwrap().flatten() {
+                if item.path().extension().is_some_and(|s| s == "nemostate") {
+                    fs::File::open(item.path())
+                        .unwrap()
+                        .set_modified(std::time::UNIX_EPOCH)
+                        .unwrap();
+                }
+            }
+            e.reset();
+            assert!(store.restore(&mut e, &[5; 4], 0).unwrap().is_some());
+        }
+    }
+    for id in [5, 6, 7] {
+        e.reset();
+        assert_eq!(
+            store.restore(&mut e, &[id; 4], 0).unwrap().is_some(),
+            id != 6
+        );
+    }
+    assert!(legacy.exists());
 }
