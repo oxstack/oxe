@@ -4,6 +4,7 @@ use super::*;
 use crate::engine::Result as EngineResult;
 
 pub(crate) trait ChatState {
+    fn set_prefill_cancel(&mut self, _flag: Option<Arc<AtomicBool>>) {}
     fn pos(&self) -> usize;
     fn logits(&self) -> &[f32];
 }
@@ -63,7 +64,7 @@ fn finish(slot: ActiveSlot, result: Result<bool, GenError>) {
 
 pub(super) fn drive<E: BatchEngine>(st: &State<E>, w: &mut Worker<E>) {
     let ctx = w.engine.n_ctx();
-    let cap = st.batch.max_seqs().min(8);
+    let cap = st.batch.max_seqs().min(if st.batch.nano { 4 } else { 8 });
     let watchdog = w.repeat_watchdog;
     let step = w
         .ubatch
@@ -113,7 +114,8 @@ pub(super) fn drive<E: BatchEngine>(st: &State<E>, w: &mut Worker<E>) {
                     req.gp.queue_ms = ms_since(req.queued);
                     let splits = cold_splits(w.msg_split, w.strict_t1_tail, &req);
                     match w.engine.new_chat() {
-                        Ok(chat) => {
+                        Ok(mut chat) => {
+                            chat.set_prefill_cancel(req.gp.cancel.clone());
                             joining = Some(Joining {
                                 req,
                                 chat,
@@ -142,11 +144,17 @@ pub(super) fn drive<E: BatchEngine>(st: &State<E>, w: &mut Worker<E>) {
                     let _ = j.req.done_tx.send(Err(GenError::Cancelled));
                 } else if chunk.iter().any(|&t| t as usize >= w.engine.n_vocab()) {
                     let _ = j.req.done_tx.send(Err(GenError::Engine(EngineError(
-                        "invalid Qwen4 token".into(),
+                        "invalid batch token".into(),
                     ))));
                 } else if let Err(e) = w.engine.chat_prefill(&mut j.chat, chunk, last) {
-                    let _ = j.req.done_tx.send(Err(GenError::Engine(e)));
+                    let error = if j.req.gp.cancelled() {
+                        GenError::Cancelled
+                    } else {
+                        GenError::Engine(e)
+                    };
+                    let _ = j.req.done_tx.send(Err(error));
                 } else if last {
+                    j.chat.set_prefill_cancel(None);
                     let timing = Timings {
                         prompt_n: n,
                         prompt_ms: ms_since(j.start),
@@ -169,12 +177,14 @@ pub(super) fn drive<E: BatchEngine>(st: &State<E>, w: &mut Worker<E>) {
             }
 
             if primary.as_ref().is_some_and(|s| s.gp.cancelled()) {
+                blocked = false;
                 finish(primary.take().unwrap(), Err(GenError::Cancelled));
                 w.engine.set_cancel(None);
                 w.engine.set_sam_scope(None);
                 w.cache.reset(&mut w.engine);
             }
             for (slot, _) in peers.extract_if(.., |(s, _)| s.gp.cancelled()) {
+                blocked = false;
                 finish(slot, Err(GenError::Cancelled));
             }
             let result = if peers.is_empty() {
@@ -187,6 +197,11 @@ pub(super) fn drive<E: BatchEngine>(st: &State<E>, w: &mut Worker<E>) {
                 w.engine.set_decode_mode(FastMode::Strict);
                 let token = primary.as_ref().and_then(|s| s.pending_tok);
                 let pos = w.engine.n_past();
+                #[cfg(test)]
+                st.batch.peak_active.fetch_max(
+                    peers.len() + usize::from(token.is_some()),
+                    Ordering::Relaxed,
+                );
                 let rows = peers.iter_mut().map(|(s, c)| (c, s.pending_tok.unwrap()));
                 let logits = match w.engine.chat_step(token, rows) {
                     Ok(row) => row,
@@ -309,6 +324,82 @@ mod tests {
             h.update(v.to_le_bytes());
         }
         h.finalize().into()
+    }
+
+    #[test]
+    fn nano_concurrent_streams_cancel_one() {
+        use crate::nemo::Nano;
+        let cfg = Config {
+            model_name: "nano".into(),
+            fast_alias: None,
+            model_path: String::new(),
+            chat_opts: Default::default(),
+            fingerprint: "nano".into(),
+            slots: false,
+            idle_reprefill: false,
+            engine_status: None,
+        };
+        let tok = super::super::tests::test_tokenizer(16, false);
+        let worker = Worker::new(Nano::fixture(nemoexp::mini_engine()), 4);
+        let mut state = State::new(cfg, tok, worker).unwrap();
+        state.batch.nano = true;
+        state.batch.set_max_seqs(4);
+        assert!(state.uses_native_batch());
+        let st = Arc::new(state);
+        let guard = st.lock_worker();
+        let mut jobs = vec![];
+        for i in 0..4 {
+            let state = st.clone();
+            jobs.push(std::thread::spawn(move || {
+                let mut gp = GenParams {
+                    n_predict: 8,
+                    ignore_eos: true,
+                    cache_prompt: false,
+                    spec_depth: Some(0),
+                    ..Default::default()
+                };
+                gp.sampling.temperature = 0.;
+                gp.sampling.repetition_penalty = 1.;
+                let flag = Arc::new(AtomicBool::new(false));
+                gp.cancel = Some(flag.clone());
+                run_batched(
+                    &state,
+                    vec![i as u32 + 2; 3 + i],
+                    gp,
+                    Instant::now(),
+                    move |partial| {
+                        if i == 1 && partial.n_decoded == 4 {
+                            flag.store(true, Release);
+                        }
+                        true
+                    },
+                )
+            }));
+        }
+        // Hold the worker until every client has entered the HTTP queue.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while st.batch.pending_len() != 4 {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        drop(guard);
+        for (i, job) in jobs.into_iter().enumerate() {
+            let result = job.join().unwrap();
+            if i == 1 {
+                assert!(matches!(result, Err(GenError::Cancelled)));
+                continue;
+            }
+            let mut solo = nemoexp::mini_engine();
+            let mut row = solo.prefill(&vec![i as u32 + 2; 3 + i]).unwrap();
+            let mut expected = vec![];
+            for _ in 0..8 {
+                let t = crate::sampling::argmax(&row);
+                expected.push(t);
+                row = solo.decode(t).unwrap();
+            }
+            assert_eq!(result.unwrap().tokens, expected);
+        }
+        assert_eq!(st.batch.peak_active.load(Ordering::Relaxed), 4);
     }
 
     #[test]
