@@ -422,7 +422,7 @@ fn write_gg(path: &Path, map: Map) {
 pub fn mini_engine() -> Engine {
     let dir = tempfile::tempdir().unwrap();
     write_st(dir.path(), fixtures().0);
-    model(dir.path(), 80, Bf16)
+    model(dir.path(), 256, Bf16)
 }
 
 fn model(path: &Path, slots: usize, compact: DenseQuantMode) -> Engine {
@@ -697,6 +697,94 @@ fn shared_sessions_isolate_sequences() {
     );
     drop(a);
     assert_eq!(b.graph.shared.arena.lock().unwrap().cache.capacity(), 464);
+}
+
+#[test]
+fn decode_batch_interleaved_exact_checkpoints() {
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    let checkpoint = |e: &Engine| {
+        let mut bytes = vec![];
+        e.save_state(&mut bytes).unwrap();
+        bytes
+    };
+    for mode in [Bf16, Q8, Q45HadV] {
+        let make = || {
+            let mut engines = vec![model(dir.path(), 464, mode)];
+            for _ in 1..4 {
+                engines.push(engines[0].shared().new_session().unwrap());
+            }
+            for (i, e) in engines.iter_mut().enumerate() {
+                e.prefill(&vec![i as u32 + 2; 1 + 2 * i]).unwrap();
+            }
+            engines
+        };
+        let mut live = make();
+        let mut solo = make();
+        for (step, mask) in [3, 7, 15, 13, 12, 8, 15, 6, 15].into_iter().enumerate() {
+            if step == 3 {
+                live[0].reset();
+                solo[0].reset();
+            }
+            let mut rows: Vec<_> = live
+                .iter_mut()
+                .enumerate()
+                .filter(|(i, _)| mask & (1 << i) != 0)
+                .collect();
+            if step % 2 == 1 {
+                rows.reverse();
+            }
+            let tokens: Vec<_> = rows
+                .iter()
+                .map(|(i, _)| ((step * 7 + i * 3) % S.vocab) as u32)
+                .collect();
+            let mut lanes: Vec<_> = rows.iter_mut().map(|(_, e)| &mut **e).collect();
+            let got = Engine::decode_batch(&mut lanes, &tokens).unwrap();
+            assert_eq!(got.len(), rows.len());
+            for ((i, e), (logits, t)) in rows.into_iter().zip(got.into_iter().zip(tokens)) {
+                assert_eq!(
+                    bits(&logits),
+                    bits(&solo[i].decode(t).unwrap()),
+                    "{mode:?} step {step} session {i}"
+                );
+                assert_eq!(checkpoint(e), checkpoint(&solo[i]));
+            }
+        }
+        let before: Vec<_> = live.iter().map(checkpoint).collect();
+        let mut refs: Vec<_> = live.iter_mut().collect();
+        assert!(Engine::decode_batch(&mut refs, &[2, 3, 4, S.vocab as u32]).is_err());
+        assert!(Engine::decode_batch(&mut refs, &[2]).is_err());
+        assert!(Engine::decode_batch(&mut [&mut live[0], &mut solo[1]], &[2, 3]).is_err());
+        assert_eq!(before, live.iter().map(checkpoint).collect::<Vec<_>>());
+    }
+}
+
+#[test]
+fn decode_batch_late_failure_keeps_rewind() {
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    let mut a = model(dir.path(), 256, Bf16);
+    a.prefill(&[2, 3]).unwrap();
+    a.burst(4, &[5], 1).unwrap();
+    // Force an error after all mixers have updated their candidate state.
+    Arc::get_mut(&mut a.graph.shared)
+        .unwrap()
+        .plan
+        .root
+        .v
+        .get_mut("output_norm")
+        .unwrap()[0] = f32::NAN;
+    let mut b = a.shared().new_session().unwrap();
+    let before = a.snapshot();
+    let err = Engine::decode_batch(&mut [&mut a, &mut b], &[6, 7]).unwrap_err();
+    assert!(err.contains("nonfinite"), "{err}");
+    assert_eq!(a.tokens(), before.tokens());
+    assert!(a.bank == before.gdp);
+    assert!(b.tokens().is_empty() && b.graph.kv.iter().all(crate::graph::Kv::is_empty));
+    a.rewind(0).unwrap();
+    let mut reference = model(dir.path(), 256, Bf16);
+    reference.prefill(&[2, 3]).unwrap();
+    assert!(a.bank == reference.bank && a.graph.kv == reference.graph.kv);
 }
 
 #[test]

@@ -44,6 +44,15 @@ impl NemoShared {
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, Arena>> {
         self.arena.lock().map_err(|_| "Nano cache poisoned".into())
     }
+    /// Conservative admission check before removing a request from the
+    /// queue. The arena still charges the actual allocation under its lock.
+    pub fn session_fits(&self, history: u64) -> bool {
+        let bytes = SESSION + weights::initial(self.ctx, self.grow) as u64 * KV_BYTES;
+        (self.available)().is_some_and(|free| free.saturating_sub(RESERVE + bytes) >= history)
+            && self
+                .lock()
+                .is_ok_and(|a| a.budget.saturating_sub(a.charged) >= bytes + 80 * SLOT)
+    }
     /// Start an empty sequence without loading another copy of the model.
     pub fn new_session(self: &Arc<Self>) -> Result<NemoSession> {
         let mut arena = self.lock()?;
@@ -755,6 +764,115 @@ impl NemoSession {
     pub fn decode(&mut self, token: u32) -> Result<Row> {
         self.timed(|this| this.forward_checked(&[token], false))
     }
+    /// Advance one to four independent sessions in input order. All rows
+    /// must share one model arena. Commit only after the complete head and
+    /// teacher pass succeed, so a failed round can be retried unchanged.
+    pub fn decode_batch(sessions: &mut [&mut Self], tokens: &[u32]) -> Result<Batch> {
+        if !(1..=4).contains(&sessions.len()) || sessions.len() != tokens.len() {
+            return Err("expected one token per Nano session (1..=4)".into());
+        }
+        let shared = sessions[0].shared();
+        for (e, t) in sessions.iter().zip(tokens) {
+            if !Arc::ptr_eq(&shared, &e.graph.shared) || e.graph.remote.is_some() {
+                return Err("Nano batch requires a single local arena".into());
+            }
+            e.check(std::slice::from_ref(t))?;
+            crate::graph::check_cancel(e.graph.cancel.as_deref())?;
+        }
+        let mut arena = shared.lock()?;
+        for e in &mut *sessions {
+            e.ensure(&mut arena, 1)?;
+        }
+        let cache = &mut arena.cache;
+        shared.pool.install(|| {
+            // A provisional burst owns its old GDP bank until the next
+            // successful commit. Keep that rewind point on an error.
+            let saved: Vec<_> = sessions
+                .iter_mut()
+                .map(|e| {
+                    e.window
+                        .is_some()
+                        .then(|| std::mem::replace(&mut e.scratch, vec![Gdp::default(); 40]))
+                })
+                .collect();
+            let result = Self::batch_inner(sessions, tokens, cache, shared.mtp_enabled);
+            match result {
+                Ok((hidden, logits)) => {
+                    for ((e, h), &t) in sessions.iter_mut().zip(hidden).zip(tokens) {
+                        e.window = None;
+                        std::mem::swap(&mut e.bank, &mut e.scratch);
+                        e.last = h;
+                        e.tokens.push(t);
+                        e.graph.stats.tokens += 1;
+                        e.graph.stats.decode_tokens += 1;
+                        e.graph.stats.committed += 1;
+                    }
+                    Ok(logits)
+                }
+                Err(err) => {
+                    for (e, old) in sessions.iter_mut().zip(saved) {
+                        if let Some(bank) = old {
+                            e.scratch = bank;
+                        }
+                        e.truncate(e.tokens.len());
+                    }
+                    Err(err)
+                }
+            }
+        })
+    }
+
+    fn batch_inner(
+        sessions: &mut [&mut Self],
+        tokens: &[u32],
+        cache: &mut Cache,
+        teacher: bool,
+    ) -> Result<(Batch, Batch)> {
+        let (first, rest) = sessions.split_first_mut().unwrap();
+        if let Some(trace) = &mut first.graph.stats.trace {
+            trace.clear();
+        }
+        let mut peers: Vec<_> = rest
+            .iter_mut()
+            .map(|e| crate::graph::Peer {
+                bank: &e.bank,
+                scratch: &mut e.scratch,
+                kv: &mut e.graph.kv,
+            })
+            .collect();
+        let hidden =
+            first
+                .graph
+                .sessions(cache, tokens, &mut first.scratch, &first.bank, &mut peers)?;
+        let logits = first.head(&hidden, false)?;
+        if teacher && rest.is_empty() {
+            if !first.last.is_empty() {
+                first
+                    .graph
+                    .mtp(cache, tokens, std::slice::from_ref(&first.last), false)?;
+            }
+        } else if teacher {
+            let mut ids = vec![];
+            let mut prev = vec![];
+            for (e, &t) in sessions.iter().zip(tokens) {
+                if !e.last.is_empty() {
+                    ids.push(t);
+                    prev.push(e.last.clone());
+                }
+            }
+            if !ids.is_empty() {
+                let packed = sessions[0].graph.teacher_rows(&ids, &prev)?;
+                let s = sessions[0].graph.s;
+                let dest = sessions
+                    .iter_mut()
+                    .filter(|e| !e.last.is_empty())
+                    .map(|e| &mut e.graph.kv[40]);
+                packed.distribute(s, dest);
+            }
+        }
+        Ok((hidden, logits))
+    }
+
     fn forward_checked(&mut self, tokens: &[u32], prefilling: bool) -> Result<Row> {
         self.check(tokens)?;
         let shared = self.graph.shared.clone();

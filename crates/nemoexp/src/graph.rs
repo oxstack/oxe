@@ -342,7 +342,7 @@ fn append_deltas(
     }
 }
 
-fn scatter_heads(heads: &[f32], s: Shape, rows: &mut Batch) {
+fn scatter_heads(heads: &[f32], s: Shape, rows: &mut [Row]) {
     for (h, head) in heads.chunks_exact(s.dv * rows.len()).enumerate() {
         for (dst, src) in rows.iter_mut().zip(head.chunks_exact(s.dv)) {
             dst[h * s.dv..][..s.dv].copy_from_slice(src);
@@ -407,6 +407,19 @@ fn scan(
             }
         });
 }
+/// One independent recurrence per batch row. KV is append-only until commit.
+pub(crate) struct Peer<'a> {
+    pub bank: &'a [Gdp],
+    pub scratch: &'a mut [Gdp],
+    pub kv: &'a mut [Kv],
+}
+
+enum Scan<'a, 'p> {
+    Commit,
+    Verify(&'a Gdp, &'a mut Vec<Delta>),
+    Sessions(&'a Gdp, usize, &'a mut [Peer<'p>]),
+}
+
 impl Gdp {
     #[cfg(feature = "npu-prefill")]
     fn run_hmx(
@@ -539,7 +552,7 @@ impl Gdp {
         s: Shape,
         deltas: &[Delta],
         base: Option<&Gdp>,
-        gate: Option<&Batch>,
+        gate: Option<&[Row]>,
         heads: &mut Row,
     ) {
         if deltas.is_empty() {
@@ -637,7 +650,7 @@ impl Gdp {
         s: Shape,
         x: &Batch,
         scratch: &mut GdpScratch,
-        speculative: Option<(&Gdp, &mut Vec<Delta>)>,
+        scan_mode: Scan<'_, '_>,
         stats: &mut Stats,
     ) -> Batch {
         let start = Instant::now();
@@ -658,7 +671,7 @@ impl Gdp {
         );
         stats.gdp_proj_ns += start.elapsed().as_nanos();
         let glue = Instant::now();
-        if speculative.is_none() && x.len() > 8 {
+        if matches!(scan_mode, Scan::Commit) && x.len() > 8 {
             let rows = x.len();
             let n = s.heads * (4 * s.dk + 3 * s.dv);
             let width = s.heads * s.dv;
@@ -719,27 +732,38 @@ impl Gdp {
             stats.gdp_proj_ns += start.elapsed().as_nanos();
             return result;
         }
-        let (base, journal) = match speculative {
-            Some((base, journal)) => (Some(base), journal),
-            None => (None, &mut scratch.committed),
+        let (base, journal, independent) = match scan_mode {
+            Scan::Verify(base, journal) => (Some(base), journal, None),
+            Scan::Commit => (None, &mut scratch.committed, None),
+            Scan::Sessions(base, b, peers) => {
+                (None, &mut scratch.committed, Some((base, b, peers)))
+            }
         };
         let start = journal.len();
         append_deltas(w, journal, [raw, k, v, alpha, beta], k_buf, v_buf);
         stats.gdp_glue_ns += glue.elapsed().as_nanos();
         let scan = Instant::now();
-        self.decode(
-            w,
-            s,
-            &journal[start..],
-            base,
-            Some(&gate),
-            &mut scratch.heads,
-        );
-        // Decode convolution, recurrence and gated norm share one wall timer.
+        let mut y = gate;
+        if let Some((first, b, peers)) = independent {
+            let states = std::iter::once((self, first))
+                .chain(peers.iter_mut().map(|p| (&mut p.scratch[b], &p.bank[b])));
+            for ((state, source), (delta, row)) in states.zip(journal[start..].iter().zip(&mut y)) {
+                state.decode(
+                    w,
+                    s,
+                    std::slice::from_ref(delta),
+                    Some(source),
+                    Some(std::slice::from_ref(row)),
+                    &mut scratch.heads,
+                );
+                scatter_heads(&scratch.heads, s, std::slice::from_mut(row));
+            }
+        } else {
+            self.decode(w, s, &journal[start..], base, Some(&y), &mut scratch.heads);
+            scatter_heads(&scratch.heads, s, &mut y);
+        }
         stats.gdp_scan_ns += scan.elapsed().as_nanos();
         let glue = Instant::now();
-        let mut y = gate;
-        scatter_heads(&scratch.heads, s, &mut y);
         // Prefill commits immediately. Speculative rows stay owned by
         // the journal until replay and any server rewind have finished.
         if base.is_none() {
@@ -1128,15 +1152,55 @@ impl Kv {
         stats: &mut Stats,
         stage: &mut DsaStage,
     ) -> Batch {
+        self.run_rows(w, s, x, stats, stage, &mut [])
+    }
+
+    fn append_rows(
+        &mut self,
+        w: &Weights,
+        s: Shape,
+        input: &crate::q8::Shared<'_>,
+        others: &mut [&mut Kv],
+    ) {
+        if others.is_empty() {
+            self.append(w, input);
+            return;
+        }
+        let mut packed = Kv::default();
+        packed.append(w, input);
+        packed.distribute(
+            s,
+            std::iter::once(self).chain(others.iter_mut().map(|v| &mut **v)),
+        );
+    }
+    pub fn distribute<'a>(&self, s: Shape, dest: impl Iterator<Item = &'a mut Kv>) {
+        for ((dst, row), idx) in dest
+            .zip(self.rows.chunks_exact(2 * s.att))
+            .zip(self.index.chunks_exact(s.idx))
+        {
+            dst.rows.extend_from_slice(row);
+            dst.index.extend_from_slice(idx);
+        }
+    }
+
+    fn run_rows(
+        &mut self,
+        w: &Weights,
+        s: Shape,
+        x: &Batch,
+        stats: &mut Stats,
+        stage: &mut DsaStage,
+        others: &mut [&mut Kv],
+    ) -> Batch {
         let input = crate::q8::Shared::new(x);
-        self.append(w, &input);
+        self.append_rows(w, s, &input, others);
         let stride = 2 * s.att;
         let end = self.rows.len() / stride;
         let mut q = w.m["attn_q"].shared(&input);
         let mut iq = vec![];
         let mut proj = vec![];
         let start = Instant::now();
-        if end > s.top {
+        if end > s.top || others.iter().any(|kv| kv.rows.len() / stride > s.top) {
             let mut nq = x.clone();
             for a in &mut nq {
                 norm(a, &w.v["indexer.q_norm"], Some(&w.v["indexer.q_norm.bias"]))
@@ -1153,11 +1217,20 @@ impl Kv {
             *stage = DsaStage::default();
         }
         for (t, row) in q.iter_mut().enumerate() {
-            let n = end - x.len() + t + 1;
-            let kv = |i: usize| &self.rows[i * stride..][..stride];
+            let src: &Kv = if t == 0 || others.is_empty() {
+                self
+            } else {
+                others[t - 1]
+            };
+            let n = if others.is_empty() {
+                end - x.len() + t + 1
+            } else {
+                src.rows.len() / stride
+            };
+            let kv = |i: usize| &src.rows[i * stride..][..stride];
             let start = Instant::now();
             let ids = if n > s.top {
-                let ranked: Vec<_> = self.index[..n * s.idx]
+                let ranked: Vec<_> = src.index[..n * s.idx]
                     .par_chunks_exact(s.idx)
                     .with_min_len(128)
                     .enumerate()
@@ -1810,17 +1883,56 @@ impl Graph {
         journal: &mut Journal,
         base: Option<&[Gdp]>,
     ) -> Result<()> {
+        self.layers_inner(cache, range, streams, gdp, journal, base, None)
+    }
+
+    pub fn sessions(
+        &mut self,
+        cache: &mut Cache,
+        tokens: &[u32],
+        scratch: &mut [Gdp],
+        bank: &[Gdp],
+        peers: &mut [Peer<'_>],
+    ) -> Result<Batch> {
+        self.stats.prefilling = false;
+        let mut streams = self.embed(tokens)?;
+        self.layers_inner(
+            cache,
+            0..40,
+            &mut streams,
+            scratch,
+            &mut vec![],
+            Some(bank),
+            Some(peers),
+        )?;
+        Ok(self.readout(&streams))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn layers_inner(
+        &mut self,
+        cache: &mut Cache,
+        range: std::ops::Range<usize>,
+        streams: &mut Streams,
+        gdp: &mut [Gdp],
+        journal: &mut Journal,
+        base: Option<&[Gdp]>,
+        mut peers: Option<&mut [Peer<'_>]>,
+    ) -> Result<()> {
         let s = self.s;
         let start = Instant::now();
         let prefilling = self.stats.prefilling;
-        self.stats.tokens += streams.len() as u64;
+        // Independent sessions account for one row each at commit.
+        if peers.is_none() {
+            self.stats.tokens += streams.len() as u64;
+        }
         // One wide shortcut per layers call, reused by every MoE block.
         let mut shortcut: Vec<Batch> = Vec::new();
         for b in range {
             let (block, w) = &self.shared.plan.blocks[b];
             // A previous verification window is now expired. Reuse its rows
             // once per block, before any tiles append to the new journal.
-            if base.is_some() {
+            if base.is_some() && peers.is_none() {
                 let [q, _, _, _, a, beta] = &mut self.gdp_buffers.buffers;
                 for d in journal[b].drain(..) {
                     q.recycle(d.raw);
@@ -1902,10 +2014,22 @@ impl Graph {
                             s,
                             &x,
                             &mut self.gdp_buffers,
-                            base.map(|v| (&v[b], &mut journal[b])),
+                            match (base, peers.as_deref_mut()) {
+                                (Some(v), Some(rest)) => Scan::Sessions(&v[b], b, rest),
+                                (Some(v), None) => Scan::Verify(&v[b], &mut journal[b]),
+                                _ => Scan::Commit,
+                            },
                             stats,
                         ),
-                        Mixer::Dsa => self.kv[b].run(w, s, &x, stats, &mut stage),
+                        Mixer::Dsa => {
+                            let mut others: Vec<_> = peers
+                                .as_deref_mut()
+                                .unwrap_or_default()
+                                .iter_mut()
+                                .map(|p| &mut p.kv[b])
+                                .collect();
+                            self.kv[b].run_rows(w, s, &x, stats, &mut stage, &mut others)
+                        }
                     };
                     match block.mixer {
                         Mixer::Gdp => stats.gdp += begin.elapsed(),
@@ -2130,14 +2254,7 @@ impl Graph {
             &root.v["output_norm"],
         )
     }
-    // Teacher forcing needs only the MTP input and its K/V projections.
-    pub fn mtp(
-        &mut self,
-        cache: &mut Cache,
-        tokens: &[u32],
-        prev: &[Row],
-        draft: bool,
-    ) -> Result<Batch> {
+    fn mtp_input(&mut self, tokens: &[u32], prev: &[Row]) -> Result<Batch> {
         let w = &self.shared.plan.blocks[40].1;
         let v = &w.v;
         let mut input = vec![];
@@ -2149,7 +2266,29 @@ impl Graph {
             e.extend(h);
             input.push(e);
         }
-        let mut x = w.m["nextn.eh_proj"].apply(&input);
+        Ok(w.m["nextn.eh_proj"].apply(&input))
+    }
+
+    pub fn teacher_rows(&mut self, tokens: &[u32], prev: &[Row]) -> Result<Kv> {
+        let x = self.mtp_input(tokens, prev)?;
+        let w = &self.shared.plan.blocks[40].1;
+        let a = normalized(x, &w.v["attn_norm"]);
+        let mut packed = Kv::default();
+        packed.append(w, &crate::q8::Shared::new(&a));
+        Ok(packed)
+    }
+
+    // Teacher forcing needs only the MTP input and its K/V projections.
+    pub fn mtp(
+        &mut self,
+        cache: &mut Cache,
+        tokens: &[u32],
+        prev: &[Row],
+        draft: bool,
+    ) -> Result<Batch> {
+        let mut x = self.mtp_input(tokens, prev)?;
+        let w = &self.shared.plan.blocks[40].1;
+        let v = &w.v;
         let a = normalized(x.clone(), &v["attn_norm"]);
         let kv = &mut self.kv[40];
         if !draft {
@@ -2330,7 +2469,14 @@ mod bench {
                 let mut state = Gdp::default();
                 let mut buffers = Default::default();
                 measure("GDP B=1", || {
-                    state.run(&w, NANO, &one, &mut buffers, None, &mut Stats::default())
+                    state.run(
+                        &w,
+                        NANO,
+                        &one,
+                        &mut buffers,
+                        Scan::Commit,
+                        &mut Stats::default(),
+                    )
                 });
             });
         }

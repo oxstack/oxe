@@ -732,3 +732,74 @@ fn episodic_uncommitted_suffix_never_becomes_evidence() {
     nano.decode(6).unwrap();
     assert_eq!(nano.episodes.memory.stats().rejections_recorded, 0);
 }
+
+/// Peer sessions only consume verified rows. SAM and episodic speculation
+/// resume on the primary when it is the last active request again.
+pub(crate) struct NanoChat {
+    engine: nemoexp::Engine,
+    logits: Vec<f32>,
+}
+
+impl crate::batch::qwen4_driver::ChatState for NanoChat {
+    fn set_prefill_cancel(&mut self, flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>) {
+        self.engine.set_cancel(flag);
+    }
+    fn pos(&self) -> usize {
+        self.engine.tokens().len()
+    }
+    fn logits(&self) -> &[f32] {
+        &self.logits
+    }
+}
+
+impl crate::batch::qwen4_driver::BatchEngine for Nano {
+    type Chat = NanoChat;
+    fn continuous_cpu(&self) -> bool {
+        true
+    }
+    fn chat_fits(&self, count: usize, history: usize) -> bool {
+        // The shared arena charges GDP and KV independently at allocation.
+        count <= 4 && self.inner.shared().session_fits(history as u64)
+    }
+    fn new_chat(&self) -> Result<NanoChat> {
+        Ok(NanoChat {
+            engine: self.inner.shared().new_session().map_err(EngineError)?,
+            logits: vec![],
+        })
+    }
+    fn chat_prefill(&self, chat: &mut NanoChat, tokens: &[u32], _: bool) -> Result<()> {
+        chat.engine.recycle_logits(std::mem::take(&mut chat.logits));
+        chat.logits = chat.engine.prefill(tokens).map_err(EngineError)?;
+        Ok(())
+    }
+    fn chat_step<'a>(
+        &mut self,
+        primary: Option<u32>,
+        peers: impl Iterator<Item = (&'a mut NanoChat, u32)>,
+    ) -> Result<&[f32]> {
+        let mut peers: Vec<_> = peers.collect();
+        let tokens: Vec<_> = primary
+            .into_iter()
+            .chain(peers.iter().map(|p| p.1))
+            .collect();
+        let mut sessions: Vec<_> = primary
+            .map(|_| &mut self.inner)
+            .into_iter()
+            .chain(peers.iter_mut().map(|(p, _)| &mut p.engine))
+            .collect();
+        let mut rows = nemoexp::Engine::decode_batch(&mut sessions, &tokens)
+            .map_err(EngineError)?
+            .into_iter();
+        if let Some(t) = primary {
+            self.inner.recycle_logits(std::mem::take(&mut self.logits));
+            self.logits = rows.next().unwrap();
+            self.sam.extend(t);
+            self.episodes.commit(self.inner.tokens(), self.n_past() - 1);
+        }
+        for ((chat, _), row) in peers.into_iter().zip(rows) {
+            chat.engine
+                .recycle_logits(std::mem::replace(&mut chat.logits, row));
+        }
+        Ok(&self.logits)
+    }
+}
