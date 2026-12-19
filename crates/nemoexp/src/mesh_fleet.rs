@@ -771,6 +771,18 @@ impl Node {
             layout,
         ))
     }
+    /// Negotiate transport on an authenticated iroh stream before inference.
+    pub fn connect_preferred(
+        &mut self,
+        quic: oxe_mesh::nemo::Quic,
+        key: [u8; 32],
+    ) -> Result<Fleet<'_>> {
+        self.connect(rpc(Link::preferred(quic, key, false))?)
+    }
+    /// Worker counterpart to connect_preferred. Run on a blocking thread.
+    pub fn serve_preferred(&mut self, quic: oxe_mesh::nemo::Quic, key: [u8; 32]) -> Result<()> {
+        self.serve(rpc(Link::preferred(quic, key, true))?)
+    }
     pub fn connect(&mut self, mut link: Link) -> Result<Fleet<'_>> {
         if self.worker {
             return Err("expected coordinator partition".into());

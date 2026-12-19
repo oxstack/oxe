@@ -221,6 +221,32 @@ compute with the same small matrices, run
 Report that build separately from optimized timings. Production throughput needs
 a separate full-model run on both devices.
 
+## Direct LAN transport
+
+For automatic transport selection, use the embedding steps below with
+`node.connect_preferred(quic, key)` on A and `node.serve_preferred(quic, key)`
+on B. These methods replace manual link construction and the corresponding
+connect and serve calls. Both sides must opt into the negotiation API on a
+fresh authenticated iroh stream, even when using the default iroh data path.
+The existing v2 API remains available for peers without negotiation support.
+
+Set `OXE_NEMO_LAN_ADDR=192.168.1.20:4400` on both hosts, substituting the
+worker's interface address and a port reserved for this session. B binds
+only during setup. If either side is unconfigured, the port is occupied,
+or TCP setup fails, both peers select the encrypted iroh stream. An error
+on the control stream aborts setup. A live session never retries inference
+on another transport. Keep the iroh connection alive during negotiation.
+
+Direct v3 derives an AES-256-GCM key with HMAC-SHA256 over a protocol label
+and the ordered client and server challenges. Each side proves possession
+with an encrypted Ack before exchanging the Nano layout. The 17-byte header
+is visible and authenticated. The nonce encodes direction and the shared
+checked sequence. Each socket uses TCP_NODELAY, a two-second setup I/O
+deadline and 30 seconds per frame. Linux users can opt into QUICKACK or
+busy polling as described in [ENVIRONMENT.md](../../docs/ENVIRONMENT.md).
+To measure synthetic echo RTT locally, run
+`cargo test --locked -p oxe-mesh --lib lan_rtt -- --ignored --nocapture`.
+
 ## Embedding the executor
 
 1. Call `nemoexp::mesh_fleet::Node::open(path, context, available, mode, worker)`
@@ -234,8 +260,7 @@ a separate full-model run on both devices.
    The authenticated handshake checks dense quantization, a floating-point
    math probe, context, layout, compact expert encoding, automatic placement
    policy and HMX configuration. The probe detects differing results on
-   fixed inputs and cannot certify all possible math library differences. TCP is plaintext.
-   Set TCP deadlines and TCP_NODELAY. For encrypted transport use
+   fixed inputs and cannot certify all possible math library differences. The v2 codec alone leaves TCP plaintext. Use
    `Quic(handle, send, recv)` on an authenticated iroh bidirectional stream.
    Keep the connection and multithreaded Tokio runtime alive and run inference
    on blocking threads. The caller owns transport timeouts and cancellation.

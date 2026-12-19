@@ -155,7 +155,7 @@ async fn overlap_cancel_and_context_isolation() -> Result<()> {
         .request(
             Fp32ByteShuffleZstd,
             Link {
-                rtt_ms: 5,
+                rtt: std::time::Duration::from_millis(5),
                 mbps: 200,
             },
         )

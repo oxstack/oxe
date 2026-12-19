@@ -11,6 +11,7 @@ pub struct Helper {
     pub idle: bool,
     pub prefill_tps: f64,
     pub mbps: f64,
+    /// Fractional milliseconds on the wire, including sub-ms LAN measurements.
     pub rtt_ms: f64,
     pub free_bytes: u64,
     /// Observed p95/mean latency ratio, at least one.
@@ -266,6 +267,17 @@ mod tests {
                 rtt_ms: 1.,
                 p95_factor: 1.1,
             }],
+        }
+    }
+    #[test]
+    fn fractional_rtt_cost() {
+        let mut plan = sample();
+        for us in [400, 600] {
+            plan.helpers[0].rtt_ms = std::time::Duration::from_micros(us).as_secs_f64() * 1000.;
+            let h: Helper =
+                serde_json::from_value(serde_json::to_value(&plan.helpers[0]).unwrap()).unwrap();
+            let cost = plan.estimate(&h, 14, 128).unwrap();
+            assert!((cost.setup_ms - 3. * us as f64 / 1000.).abs() < 1e-10);
         }
     }
     #[test]

@@ -189,6 +189,18 @@ const KNOWN: &[(&str, Kind)] = &[
             "q4_had_head",
         ]),
     ),
+    (
+        "OXE_NEMO_LAN_ADDR",
+        Kind::Check(|v| {
+            v.parse::<std::net::SocketAddr>()
+                .ok()
+                .filter(|a| a.port() != 0 && !a.ip().is_unspecified())
+                .map(|_| ())
+                .ok_or_else(|| "expected a concrete IP:port".into())
+        }),
+    ),
+    ("OXE_NEMO_LAN_QUICKACK", Kind::Bool01),
+    ("OXE_NEMO_LAN_BUSY_POLL_US", Kind::Uint(0, 100)),
     ("OXE_NEMO_FLEET_SPEC_AHEAD", Kind::Bool01),
     ("OXE_NEMO_STATS", Kind::Bool01),
     ("OXE_NEMO_DRAFT_VOCAB", Kind::Uint(0, u64::MAX)),
