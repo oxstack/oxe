@@ -2303,12 +2303,15 @@ fn fleet_parity(mode: mesh_fleet::Mode, compact: bool, quic: bool) {
 }
 
 #[cfg(test)]
-fn fleet_budget(path: &Path, compact: DenseQuantMode, slots: usize) -> u64 {
+fn fleet_budget(path: &Path, compact: DenseQuantMode, slots: usize, ctx: usize) -> u64 {
     let (files, desc) = weights::Files::open(path).unwrap();
     let plan = files
         .partition(&desc, S, false, compact, Some(0..41))
         .unwrap();
-    plan.bytes + 32 * KV_BYTES + RESERVE + (slots * S.latent * S.hidden / 32 * 34) as u64
+    plan.bytes
+        + ctx as u64 * KV_BYTES
+        + mesh_fleet::fleet_reserve(prefill_batch().min(ctx)).unwrap()
+        + (slots * S.latent * S.hidden / 32 * 34) as u64
 }
 
 #[cfg(test)]
@@ -2337,7 +2340,7 @@ fn run_parity(mode: mesh_fleet::Mode, compact: bool, quic: bool, local_slots: Op
     };
     let compact = if compact { Q8 } else { Bf16 };
     assert!(Node::load(&path, 32, 0, mode.clone(), false, S, compact).is_err());
-    let budget = local_slots.map_or(32 << 30, |n| fleet_budget(&path, compact, n));
+    let budget = local_slots.map_or(32 << 30, |n| fleet_budget(&path, compact, n, 32));
     let coordinator = if local_slots.is_some() {
         reference_dir.path()
     } else {
@@ -2500,12 +2503,13 @@ fn hybrid_fleet_never_caches_remote_layers() {
     let path = dir.path().join("hybrid.gguf");
     write_gg(&path, fixtures().1);
     let load = |budget, worker| Node::load(&path, 32, budget, Mode::AutoWhole, worker, S, Bf16);
-    let budget = fleet_budget(&path, Bf16, 80);
+    let budget = fleet_budget(&path, Bf16, 80, 32);
+    let reserve = mesh_fleet::fleet_reserve(prefill_batch().min(32)).unwrap();
     let bank = (S.experts * S.latent * S.hidden / 32 * 34) as u64;
     assert!(load(budget - 1, false).is_err());
-    assert!(load(RESERVE + bank - 1, true).is_err());
+    assert!(load(reserve + bank - 1, true).is_err());
     let mut a = load(budget, false).unwrap();
-    let mut b = load(RESERVE + 11 * bank - 1, true).unwrap();
+    let mut b = load(reserve + 11 * bank - 1, true).unwrap();
     let (client, server) = UnixStream::pair().unwrap();
     let worker = std::thread::spawn(move || b.serve(Link::new(server, [3; 32], true)));
     let blocks: Vec<_> = a
@@ -2548,7 +2552,7 @@ fn hybrid_fleet_never_caches_remote_layers() {
     }
     drop(arena);
     // A new count would invalidate the cached ownership and LFU history.
-    let mut changed = load(RESERVE + 11 * bank, true).unwrap();
+    let mut changed = load(reserve + 11 * bank, true).unwrap();
     let (client, server) = UnixStream::pair().unwrap();
     let worker = std::thread::spawn(move || changed.serve(Link::new(server, [8; 32], true)));
     assert!(
@@ -2693,4 +2697,78 @@ fn reconnect(mode: mesh_fleet::Mode) {
     assert_eq!(bits(&expected), bits(&fleet.prefill(&[1, 3, 2]).unwrap()));
     fleet.close().unwrap();
     worker.join().unwrap().unwrap();
+}
+
+#[test]
+fn hybrid_wide_prefill_bitwise() {
+    use mesh_fleet::{Mode, Node};
+    use oxe_mesh::nemo::Link;
+    use std::os::unix::net::UnixStream;
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    let path = dir.path();
+    let (files, desc) = weights::Files::open(path).unwrap();
+    let wide = prefill_batch().max(oxe_mesh::nemo::EXPERT_ROWS + 1);
+    let ctx = wide + 70;
+    let mut reference = Engine::new(
+        (files.plan(&desc, S, true, Q8).unwrap(), 464),
+        S,
+        ctx,
+        INITIAL_DEPTH,
+        pool(&[]).unwrap(),
+        false,
+        || Some(u64::MAX),
+    )
+    .unwrap();
+    let budget = fleet_budget(path, Q8, 80, ctx);
+    for mode in [
+        Mode::AutoWhole,
+        Mode::LatentExpertParallel { first_remote: 8 },
+    ] {
+        let hybrid = matches!(mode, Mode::AutoWhole);
+        let mut a = Node::load(
+            path,
+            ctx,
+            if hybrid { budget } else { 32 << 30 },
+            mode.clone(),
+            false,
+            S,
+            Q8,
+        )
+        .unwrap();
+        let mut b = Node::load(path, ctx, 32 << 30, mode, true, S, Q8).unwrap();
+        // Force a multi-frame pass and a short mixer tile on the mini model.
+        for e in [&mut a.engine, &mut b.engine, &mut reference] {
+            Arc::get_mut(&mut e.graph.shared).unwrap().batch = wide;
+            e.trace = Some(vec![]);
+        }
+        a.engine.graph.tile = 63;
+        let (client, server) = UnixStream::pair().unwrap();
+        let worker = std::thread::spawn(move || b.serve(Link::new(server, [42; 32], true)));
+        let mut f = a.connect(Link::new(client, [42; 32], false)).unwrap();
+        for n in [64, wide] {
+            let prompt: Vec<_> = (0..n as u32).map(|i| (7 * i + 3) % 16).collect();
+            assert_eq!(
+                bits(&f.prefill(&prompt).unwrap()),
+                bits(&reference.prefill(&prompt).unwrap())
+            );
+        }
+        assert!(f.verify(&[1; 9]).is_err());
+        let rows = f.verify(&[2, 3, 4]).unwrap();
+        assert_eq!(bits(&rows[0]), bits(&reference.decode(2).unwrap()));
+        f.commit(1).unwrap();
+        assert_eq!(
+            bits(&f.verify(&[5]).unwrap()[0]),
+            bits(&reference.decode(5).unwrap())
+        );
+        f.commit(0).unwrap();
+        f.close().unwrap();
+        worker.join().unwrap().unwrap();
+        let trace = a.engine.trace.take().unwrap();
+        assert_eq!(trace.len(), 64 + wide);
+        for (x, y) in trace.iter().zip(reference.trace.as_ref().unwrap()) {
+            assert_eq!(bits(x), bits(y));
+        }
+        reference.reset();
+    }
 }
