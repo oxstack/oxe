@@ -347,7 +347,7 @@ impl<const B: usize> QuantizedBatch<'_, B> {
         #[cfg(target_arch = "aarch64")]
         if neon && dst.len() == 4 {
             // SAFETY: dotprod detected and four complete rows available.
-            unsafe { self.sdot(w, offset, dst) };
+            unsafe { self.sdot::<true>(w, offset, dst) };
             return;
         }
         for (j, row) in dst.iter_mut().enumerate() {
@@ -356,12 +356,43 @@ impl<const B: usize> QuantizedBatch<'_, B> {
     }
     #[cfg(target_arch = "aarch64")]
     #[target_feature(enable = "dotprod")]
-    unsafe fn sdot(&self, w: &Packed, row: usize, dst: &mut [[f32; B]]) {
+    unsafe fn sdot<const ASM: bool>(&self, w: &Packed, row: usize, dst: &mut [[f32; B]]) {
         use std::arch::aarch64::*;
-        let mut sums = [vdupq_n_f32(0.); B];
         let k = self.0[0].len();
         let tiles = w.codes[row * k..][..4 * k].as_chunks::<4>().0;
         let peaks = w.peaks[row * k..][..4 * k].as_chunks::<4>().0;
+        // M1 and M2 approach parity with the original kernel once weights stream from DRAM.
+        // Limit them to the measured 3072 x 3072 code footprint.
+        #[cfg(nemo_asm)]
+        if ASM && k > 0 && matches!(B, 1 | 2 | 4 | 8) && (B > 2 || w.codes.len() <= 3072 * 96) {
+            macro_rules! declare_tiles {
+                ($($name:ident),*) => {
+                    unsafe extern "C" {
+                        $(fn $name(w:*const [i8;32], peaks:*const u16, x:*const *const Block, k:usize, dst:*mut f32);)*
+                    }
+                };
+            }
+            declare_tiles!(nemo_q8_1, nemo_q8_2, nemo_q8_4, nemo_q8_8);
+            let kernel = match B {
+                1 => nemo_q8_1,
+                2 => nemo_q8_2,
+                4 => nemo_q8_4,
+                _ => nemo_q8_8,
+            };
+            let inputs = self.0.map(|x| x[..k].as_ptr());
+            // SAFETY: caller detected dotprod. The slices above cover 4*k
+            // codes and peaks, each repr(C) input spans k blocks, and the
+            // checked output contains four rows of the selected width.
+            kernel(
+                tiles.as_ptr().cast(),
+                peaks.as_ptr().cast(),
+                inputs.as_ptr(),
+                k,
+                dst[..4].as_mut_ptr().cast(),
+            );
+            return;
+        }
+        let mut sums = [vdupq_n_f32(0.); B];
         for (j, tile) in tiles.iter().enumerate() {
             let scales = peaks[j].map(|p| SCALES[p as usize]);
             // SAFETY: each tile contains eight vectors, each activation two.
@@ -542,5 +573,65 @@ fn blocked_panel_and_token_tails_match_scalar_bits() {
                 assert_eq!(y[t][i].to_bits(), expected);
             }
         }
+    }
+}
+
+#[cfg(nemo_asm)]
+#[test]
+fn exact_asm_tiles() {
+    if !use_dotprod() {
+        return;
+    }
+    fn check<const B: usize>(k: usize) {
+        let codes = |i: usize| std::array::from_fn(|j| (i * 41 + j * 17) as i8);
+        let blocks: Vec<_> = (0..k * B)
+            .map(|i| Block {
+                values: codes(i),
+                scale: [-0., 0., f32::from_bits(1), 0.0123, 0.43][i % 5],
+            })
+            .collect();
+        let x = QuantizedBatch::<B>(std::array::from_fn(|i| &blocks[i * k..][..k]));
+        let packed = Packed {
+            codes: (0..4 * k).map(codes).collect(),
+            peaks: (0..4 * k)
+                .map(|i| [0, 1, 0x8000, 0x3f11, 0x42ab][i % 5])
+                .collect(),
+        };
+        let mut a = [[0.; B]; 4];
+        let mut b = a;
+        // SAFETY: runtime dotprod check, four rows and k complete blocks.
+        unsafe {
+            x.sdot::<false>(&packed, 0, &mut a);
+            x.sdot::<true>(&packed, 0, &mut b);
+        }
+        assert_eq!(
+            a.map(|r| r.map(f32::to_bits)),
+            b.map(|r| r.map(f32::to_bits))
+        );
+        if B == 1 {
+            let mut data = vec![0; 88 * k];
+            for (i, tile) in data.as_chunks_mut::<88>().0.iter_mut().enumerate() {
+                tile[..8].copy_from_slice(&[0, 0, 1, 0, 0, 128, 42, 57]);
+                for (j, v) in tile[8..].iter_mut().enumerate() {
+                    *v = (i * 19 + j * 31) as u8;
+                }
+            }
+            let inputs = crate::q4::Inputs(x.0);
+            // SAFETY: same activation extents, four Q5 rows with k tiles.
+            unsafe {
+                crate::q5::sdot::<B, false>(&inputs, &data, 0, &mut a);
+                crate::q5::sdot::<B, true>(&inputs, &data, 0, &mut b);
+            }
+            assert_eq!(
+                a.map(|r| r.map(f32::to_bits)),
+                b.map(|r| r.map(f32::to_bits))
+            );
+        }
+    }
+    for k in [0, 1, 3, 32, 96, 97, 384] {
+        check::<1>(k);
+        check::<2>(k);
+        check::<4>(k);
+        check::<8>(k);
     }
 }

@@ -93,7 +93,7 @@ pub(crate) fn scalar<const B: usize>(input: &Inputs<B>, w: &[u8], row: usize) ->
 }
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "dotprod")]
-pub(crate) unsafe fn sdot<const B: usize>(
+pub(crate) unsafe fn sdot<const B: usize, const ASM: bool>(
     input: &Inputs<B>,
     w: &[u8],
     row: usize,
@@ -105,6 +105,29 @@ pub(crate) unsafe fn sdot<const B: usize>(
     let tiles = w[row * k * BYTES..][..4 * k * BYTES].as_chunks::<88>().0;
     // Check all activation lengths once, outside the K loop.
     let inputs = input.0.map(|x| &x[..tiles.len()]);
+    #[cfg(nemo_asm)]
+    if ASM && B == 1 && k > 0 {
+        unsafe extern "C" {
+            fn nemo_q5_1(
+                w: *const u8,
+                unused: *const u16,
+                x: *const *const crate::q8::Block,
+                k: usize,
+                dst: *mut f32,
+            );
+        }
+        // SAFETY: dotprod was detected by the caller. Each of the k
+        // checked 88-byte tiles consumes one complete repr(C) input block
+        // and the kernel stores four floats. Q5 has inline scales.
+        nemo_q5_1(
+            tiles.as_ptr().cast(),
+            std::ptr::null(),
+            &inputs[0].as_ptr(),
+            k,
+            dst[..4].as_mut_ptr().cast(),
+        );
+        return;
+    }
     for (j, tile) in tiles.iter().enumerate() {
         // SAFETY: 88-byte tile holds 8 scale, 16 sign and 64 nibble bytes.
         // Activation blocks have 32 lanes and the caller checked dotprod.

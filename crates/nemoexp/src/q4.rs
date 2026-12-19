@@ -205,7 +205,7 @@ impl<const B: usize> Inputs<'_, B> {
             // SAFETY: dotprod detected and four complete rows available.
             unsafe {
                 if Q5 {
-                    crate::q5::sdot(self, w, offset, dst)
+                    crate::q5::sdot::<B, true>(self, w, offset, dst)
                 } else {
                     self.sdot(w, offset, dst, bias)
                 }

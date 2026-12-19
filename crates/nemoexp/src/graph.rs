@@ -72,6 +72,46 @@ fn read(streams: &[[Row; 3]], a: &Row, r: Option<&Row>) -> (Batch, Batch) {
     }
     (x, short)
 }
+// Read the same three pre-mixer streams once. Each lane of the paired
+// sum of squares follows the scalar dot product in channel order.
+#[cfg(nemo_asm)]
+fn shortcut_norm(
+    streams: &[[Row; 3]],
+    a: &[f32],
+    r: &[f32],
+    attn: &[f32],
+    routed: &[f32],
+) -> (Batch, Batch) {
+    unsafe extern "C" {
+        fn nemo_hc_read(ptrs: *const *const f32, n: usize, eps: f32);
+    }
+    assert!(a.len() >= 3 && r.len() >= 3);
+    streams
+        .iter()
+        .map(|[x, y, z]| {
+            let n = x.len();
+            assert!(n > 0 && n.is_multiple_of(4));
+            let mut u = vec![0.; n];
+            let mut v = vec![0.; n];
+            let ptrs = [
+                x.as_ptr(),
+                y[..n].as_ptr(),
+                z[..n].as_ptr(),
+                a.as_ptr(),
+                r.as_ptr(),
+                u.as_mut_ptr().cast_const(),
+                v.as_mut_ptr().cast_const(),
+                attn[..n].as_ptr(),
+                routed[..n].as_ptr(),
+            ];
+            // SAFETY: n spans complete NEON vectors in all five inputs and
+            // both disjoint outputs. The two coefficient triples are checked above.
+            unsafe { nemo_hc_read(ptrs.as_ptr(), n, 1e-5) };
+            (u, v)
+        })
+        .unzip()
+}
+
 fn write(
     streams: &mut [[Row; 3]],
     x: impl IntoIterator<Item = impl AsRef<[f32]>>,
@@ -79,8 +119,41 @@ fn write(
     w: &Row,
 ) {
     for (rows, v) in streams.iter_mut().zip(x) {
+        let v = v.as_ref();
+        #[cfg(nemo_asm)]
+        if v.len() == crate::NANO.d && rows.iter().all(|r| r.len() == crate::NANO.d) {
+            unsafe extern "C" {
+                fn nemo_hc_write(
+                    a: *mut f32,
+                    b: *mut f32,
+                    c: *mut f32,
+                    x: *const f32,
+                    m: *const f32,
+                    w: *const f32,
+                    n: usize,
+                );
+            }
+            let [a, b, c] = rows;
+            const {
+                assert!(crate::NANO.d > 0 && crate::NANO.d.is_multiple_of(4));
+            }
+            // SAFETY: equal full-width rows, disjoint mutable streams,
+            // and two checked triples of read-only coefficients.
+            unsafe {
+                nemo_hc_write(
+                    a.as_mut_ptr(),
+                    b.as_mut_ptr(),
+                    c.as_mut_ptr(),
+                    v.as_ptr(),
+                    m[..3].as_ptr(),
+                    w[..3].as_ptr(),
+                    crate::NANO.d,
+                )
+            };
+            continue;
+        }
         for i in 0..3 {
-            for (a, b) in rows[i].iter_mut().zip(v.as_ref()) {
+            for (a, b) in rows[i].iter_mut().zip(v) {
                 *a = m[i] * *a + w[i] * b
             }
         }
@@ -1858,23 +1931,59 @@ fn moe(
     let wide = !stats.prefilling && (9..=crate::MAX_VERIFY_ROWS).contains(&r.len());
     // A resident may be evicted as soon as cold submissions start. Finish
     // every hot group first, retaining output by original router rank.
-    let hot = |cache: &mut Cache, ids: &[usize], latent: &Batch, stats: &mut Stats| {
-        let mut outputs = vec![vec![]; ids.len()];
-        let order = cache.resident_ranks(b, ids, stats);
-        if !order.is_empty() {
-            let x = expert_inputs(latent, compact, stats);
-            let start = Instant::now();
-            stats.activations += (order.len() * cache.shape().hidden) as u64;
-            evaluate_order(cache, b, ids, &x, stats, order, &mut outputs);
-            stats.expert += start.elapsed();
+    struct Wide {
+        outputs: Batch,
+        cold: Vec<usize>,
+        pending: Option<crate::cache::Pending>,
+    }
+    // Bound the submit mask and avoid splitting repeated experts where possible.
+    let group_len = |ids: &[usize], ranks: &[usize]| {
+        let mut n = ranks.len().min(chunk).min(80);
+        while n > 1 && n < ranks.len() && ids[ranks[n - 1]] == ids[ranks[n]] {
+            n -= 1;
         }
-        outputs
+        n
     };
+    let submit = |cache: &mut Cache, ids: &[usize], ranks: &[usize], stats: &mut Stats| {
+        let mut keys = [0; 80];
+        for (key, &rank) in keys.iter_mut().zip(ranks) {
+            *key = ids[rank];
+        }
+        cache.submit(b, &w.experts, &keys[..ranks.len()], stats)
+    };
+    let prepare_wide =
+        |cache: &mut Cache, ids: &[usize], latent: &Batch, stats: &mut Stats| -> Result<Wide> {
+            let mut outputs = vec![vec![]; ids.len()];
+            let mut order = cache.resident_ranks(b, ids, stats);
+            if !order.is_empty() {
+                let x = expert_inputs(latent, compact, stats);
+                let start = Instant::now();
+                stats.activations += (order.len() * cache.shape().hidden) as u64;
+                order.sort_unstable_by_key(|&i| ids[i]);
+                evaluate_order(cache, b, ids, &x, stats, &order, &mut outputs);
+                stats.expert += start.elapsed();
+            }
+            // Reuse the rank buffer once every resident output is materialized.
+            let mut cold = order;
+            cold.clear();
+            cold.extend((0..ids.len()).filter(|&i| outputs[i].is_empty()));
+            cold.sort_unstable_by_key(|&i| ids[i]);
+            let pending = if cold.is_empty() {
+                None
+            } else {
+                submit(cache, ids, &cold[..group_len(ids, &cold)], stats)?
+            };
+            Ok(Wide {
+                outputs,
+                cold,
+                pending,
+            })
+        };
     let evaluate = |cache: &mut Cache,
                     stats: &mut Stats,
                     routes: Result<PendingRoutes>,
                     latent: Batch,
-                    mut resident: Option<Batch>|
+                    prepared: Option<Result<Wide>>|
      -> Result<Option<Batch>> {
         let (ids, weights, pending) = routes?;
         // With no resident mass the shared expert alone supplies the draft.
@@ -1883,31 +1992,29 @@ fn moe(
             return Ok(None);
         }
         let sum = if wide {
-            let mut outputs = resident
-                .take()
-                .unwrap_or_else(|| hot(cache, &ids, &latent, stats));
-            let mut cold: Vec<_> = (0..ids.len()).filter(|&i| outputs[i].is_empty()).collect();
+            let Wide {
+                mut outputs,
+                cold,
+                mut pending,
+            } = match prepared {
+                Some(result) => result?,
+                None => prepare_wide(cache, &ids, &latent, stats)?,
+            };
             if !cold.is_empty() {
-                cold.sort_unstable_by_key(|&i| ids[i]);
                 let x = expert_inputs(&latent, compact, stats);
                 let mut remaining = cold.as_slice();
                 while !remaining.is_empty() {
-                    // Keep each expert together within the existing 80-route
-                    // I/O limit. Each expert occurs at most once per row.
-                    let mut n = remaining.len().min(chunk).min(80);
-                    while n > 1 && n < remaining.len() && ids[remaining[n - 1]] == ids[remaining[n]]
-                    {
-                        n -= 1;
+                    let (group, rest) = remaining.split_at(group_len(&ids, remaining));
+                    if remaining.len() != cold.len() {
+                        pending = submit(cache, &ids, group, stats)?;
                     }
-                    let (group, rest) = remaining.split_at(n);
                     remaining = rest;
-                    let keys: Vec<_> = group.iter().map(|&i| ids[i]).collect();
-                    if let Some(reads) = cache.submit(b, &w.experts, &keys, stats)? {
+                    if let Some(reads) = pending.take() {
                         finish(cache, reads, stats)?;
                     }
                     stats.activations += (group.len() * cache.shape().hidden) as u64;
                     let start = Instant::now();
-                    evaluate_order(cache, b, &ids, &x, stats, group.to_vec(), &mut outputs);
+                    evaluate_order(cache, b, &ids, &x, stats, group, &mut outputs);
                     stats.expert += start.elapsed();
                 }
             }
@@ -1938,7 +2045,7 @@ fn moe(
                 }
                 let rows = &latent[offset / 10..(offset + group.len()).div_ceil(10)];
                 let cold = pending.as_ref().map_or(0, |p| p.cold);
-                if resident.is_none() || index != 0 {
+                if !schedule.overlap || index != 0 {
                     evaluate_routes(cache, b, group, rows, compact, stats, !cold, 0);
                 }
                 if let Some(reads) = pending.take() {
@@ -1979,16 +2086,16 @@ fn moe(
     // Split at the routing join. With overlap the mixer starts alongside
     // prep, otherwise it finishes inside prep before evaluation starts.
     let start = Instant::now();
-    let ((routes, latent, down_ns, ready, resident), (mut shared, shared_ns)) = if schedule.overlap
+    let ((routes, latent, down_ns, ready, prepared), (mut shared, shared_ns)) = if schedule.overlap
     {
         // Only the first group owns cache slots until its reads complete.
         // Later groups may evict them, so submit those after the join.
         let shortcut = || {
             let (routes, (latent, ns)) = rayon::join(|| route(cache, stats), latent_down);
             let ready = Instant::now();
-            let resident = routes.as_ref().ok().map(|(ids, _, pending)| {
+            let prepared = routes.as_ref().ok().and_then(|(ids, _, pending)| {
                 if wide {
-                    return hot(cache, ids, &latent, stats);
+                    return Some(prepare_wide(cache, ids, &latent, stats));
                 }
                 let group = &ids[..chunk.min(ids.len())];
                 let cold = pending.as_ref().map_or(0, |p| p.cold);
@@ -2004,9 +2111,9 @@ fn moe(
                         0,
                     );
                 }
-                Vec::new()
+                None
             });
-            (routes, latent, ns, ready, resident)
+            (routes, latent, ns, ready, prepared)
         };
         rayon::join(shortcut, mix_shared)
     } else {
@@ -2019,7 +2126,7 @@ fn moe(
         };
         ((routes, latent, ns, Instant::now(), None), shared)
     };
-    let up = evaluate(cache, stats, routes, latent, resident);
+    let up = evaluate(cache, stats, routes, latent, prepared);
     let prep = ready.duration_since(start).as_nanos();
     let body = ready.elapsed().as_nanos();
     if up.is_ok() {
@@ -2102,10 +2209,9 @@ fn evaluate_order(
     ids: &[usize],
     x: &[mxfp4::Input<'_>],
     stats: &mut Stats,
-    mut order: Vec<usize>,
+    order: &[usize],
     outputs: &mut Batch,
 ) {
-    order.sort_unstable_by_key(|&i| ids[i]);
     if order.is_empty() {
         return;
     }
@@ -2380,9 +2486,27 @@ impl Graph {
                 }
                 normalized(read(streams, &v["hc_ffn_read"], None).0, &v["ffn_norm"])
             };
+            #[cfg(nemo_asm)]
+            let fused_read =
+                (!prefilling && block.ffn == Ffn::Moe && s.d == crate::NANO.d).then(|| {
+                    shortcut_norm(
+                        streams,
+                        &v["hc_attn_read"],
+                        &v["hc_moe_read"],
+                        &v["attn_norm"],
+                        &v["ffn_pre_exp_norm"],
+                    )
+                });
+            #[cfg(not(nemo_asm))]
+            let fused_read: Option<(Batch, Batch)> = None;
+            let fused = fused_read.is_some();
             let mut mix =
                 |streams: &mut [[Row; 3]], x: Batch, stats: &mut Stats| -> Result<Batch> {
-                    let x = normalized(x, &v["attn_norm"]);
+                    let x = if fused {
+                        x
+                    } else {
+                        normalized(x, &v["attn_norm"])
+                    };
                     let begin = Instant::now();
                     #[cfg(feature = "npu-prefill")]
                     if let Some(layer) =
@@ -2634,7 +2758,8 @@ impl Graph {
                 }
                 continue;
             }
-            let (x, r) = read(streams, &v["hc_attn_read"], v.get("hc_moe_read"));
+            let (x, r) = fused_read
+                .unwrap_or_else(|| read(streams, &v["hc_attn_read"], v.get("hc_moe_read")));
             let mixer =
                 |stats: &mut Stats| mix(streams, x, stats).expect("CPU mixer is infallible");
             let y = match block.ffn {
@@ -2656,7 +2781,11 @@ impl Graph {
                     b,
                     cache,
                     &mut self.remote,
-                    normalized(r, &v["ffn_pre_exp_norm"]),
+                    if fused {
+                        r
+                    } else {
+                        normalized(r, &v["ffn_pre_exp_norm"])
+                    },
                     compact,
                     &mut self.stats,
                     mixer,
@@ -3448,5 +3577,51 @@ mod dsa_tests {
             assert_eq!(q, reference);
             assert_eq!(stats.hmx_dsa, elapsed);
         }
+    }
+}
+
+#[cfg(nemo_asm)]
+#[test]
+fn shortcut_and_write_match_scalar_bits() {
+    let data = |n: usize, j: usize| {
+        (0..n)
+            .map(|i| match (i + j) % 17 {
+                0 => -0.,
+                1 => f32::from_bits(1),
+                _ => ((71 * i + j) % 29) as f32 / 11. - 1.,
+            })
+            .collect::<Row>()
+    };
+    let a = vec![0.3, 0.51, 0.63];
+    let r = vec![-0.7, 0.2, 0.45];
+    for n in [4, 32, crate::NANO.d] {
+        let attn = data(n, 3);
+        let routed = data(n, 7);
+        let mut streams = vec![
+            [data(n, 11), data(n, 13), data(n, 19)],
+            [vec![-0.; n], vec![0.; n], vec![f32::from_bits(1); n]],
+        ];
+        let (x, y) = read(&streams, &a, Some(&r));
+        let (u, v) = shortcut_norm(&streams, &a, &r, &attn, &routed);
+        let bits = |x: &Batch| x.iter().flatten().map(|v| v.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&u), bits(&normalized(x, &attn)));
+        assert_eq!(bits(&v), bits(&normalized(y, &routed)));
+        let mut expected = streams.clone();
+        for (rows, x) in expected.iter_mut().zip(&u) {
+            for i in 0..3 {
+                for (z, &b) in rows[i].iter_mut().zip(x) {
+                    *z = a[i] * *z + r[i] * b;
+                }
+            }
+        }
+        write(&mut streams, u, &a, &r);
+        let words = |s: &Streams| {
+            s.iter()
+                .flatten()
+                .flatten()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(words(&streams), words(&expected));
     }
 }
