@@ -1,4 +1,4 @@
-//! Set A prefill with tiled GDP output.
+//! Set A prefill with a single dedicated FastRPC submitter.
 use crate::stats::Stats;
 use crate::{
     descriptor::{Descriptor, Ffn, Mixer},
@@ -98,6 +98,7 @@ impl WeightRows for Rows<'_> {
 pub(crate) struct HmxRuntime {
     layers: Vec<HashMap<&'static str, (NpuLinear, usize, usize)>>,
     ctx: NpuCtx,
+    submit: Submit,
 }
 impl HmxRuntime {
     pub fn open(emu: bool, desc: &Descriptor, s: Shape) -> Result<Self> {
@@ -160,6 +161,7 @@ impl HmxRuntime {
         }
         Ok(Self {
             ctx,
+            submit: Submit::new()?,
             layers: vec![HashMap::new(); 40],
         })
     }
@@ -206,6 +208,11 @@ impl HmxRuntime {
         self.ctx.stats().calls
     }
 
+    fn stream(&mut self, active: bool) {
+        let ctx = &mut self.ctx;
+        self.submit.install(move || ctx.prefill_stream(active));
+    }
+
     fn project_group_into(
         &mut self,
         b: usize,
@@ -249,7 +256,7 @@ impl HmxRuntime {
         }
         stats.hmx_marshal_ns += start.elapsed().as_nanos();
         let ctx = &mut self.ctx;
-        let (outputs, dsp) = {
+        let (outputs, dsp) = self.submit.install(move || {
             let before = ctx.stats().dsp_us;
             let outputs = if group.len() == 1 {
                 ctx.run(group[0], &act).map(|out| vec![out])
@@ -257,7 +264,7 @@ impl HmxRuntime {
                 ctx.run_w8a8_group(&group, &act)
             };
             (outputs, ctx.stats().dsp_us.saturating_sub(before))
-        };
+        });
         stats.hmx_dsp_ns += u128::from(dsp) * 1000;
         let outputs = outputs?;
         let start = Instant::now();
@@ -325,6 +332,46 @@ enum Destination<'a> {
     Gdp(&'a mut [f32], &'a mut [f32]),
     Flat(&'a mut [f32]),
     Rows(&'a mut Batch),
+}
+
+// Cross-pool install lets the calling Rayon worker steal CPU work during RPC.
+// One synchronous job at a time, with no detached tasks or borrowed buffers left
+// on cancellation. Explicitly join the OS thread after signalling pool shutdown.
+struct Submit {
+    pool: Option<rayon::ThreadPool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+impl Submit {
+    fn new() -> Result<Self> {
+        let mut thread = None;
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .spawn_handler(|worker| {
+                thread = Some(
+                    std::thread::Builder::new()
+                        .name("nemo-hmx".into())
+                        .spawn(move || worker.run())?,
+                );
+                Ok(())
+            })
+            .build()
+            .map_err(|e| e.to_string())?;
+        Ok(Self {
+            pool: Some(pool),
+            thread,
+        })
+    }
+    fn install<T: Send>(&self, f: impl FnOnce() -> T + Send) -> T {
+        self.pool.as_ref().unwrap().install(f)
+    }
+}
+impl Drop for Submit {
+    fn drop(&mut self) {
+        drop(self.pool.take());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
 }
 
 pub(crate) type Slot = Mutex<Option<HmxRuntime>>;
@@ -397,17 +444,16 @@ impl<'a> Stream<'a> {
         }
         rt.lock()
             .map_err(|_| "HMX mutex poisoned")?
-            .as_ref()
+            .as_mut()
             .ok_or("HMX unavailable")?
-            .ctx
-            .prefill_stream(true);
+            .stream(true);
         Ok(Self(rt))
     }
 }
 impl Drop for Stream<'_> {
     fn drop(&mut self) {
-        if let Some(rt) = self.0.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-            rt.ctx.prefill_stream(false);
+        if let Some(rt) = self.0.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            rt.stream(false);
         }
     }
 }
@@ -520,6 +566,51 @@ mod tests {
                     &mut stats
                 )
                 .is_err());
+        }
+    }
+
+    #[test]
+    fn caller_can_run_cpu_jobs_during_submit() {
+        let cpu = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let submit = Submit::new().unwrap();
+        cpu.install(|| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            rayon::spawn(move || tx.send(std::thread::current().id()).unwrap());
+            let id = submit
+                .install(move || rx.recv_timeout(std::time::Duration::from_secs(5)))
+                .unwrap();
+            assert_eq!(id, std::thread::current().id());
+        });
+    }
+
+    #[test]
+    fn submit_reuses_thread_and_joins_on_drop() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Arc;
+        struct OnExit(Arc<AtomicUsize>);
+        impl Drop for OnExit {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        thread_local! {static EXIT:std::cell::OnceCell<OnExit>=const{std::cell::OnceCell::new()};}
+        let exits = Arc::new(AtomicUsize::new(0));
+        for n in 1..=8 {
+            let submit = Submit::new().unwrap();
+            let id = submit.install(|| {
+                EXIT.with(|slot| {
+                    slot.get_or_init(|| OnExit(exits.clone()));
+                });
+                std::thread::current().id()
+            });
+            assert_ne!(id, std::thread::current().id());
+            assert!(submit.install(|| Err::<(), _>("rpc")).is_err());
+            assert_eq!(id, submit.install(|| std::thread::current().id()));
+            drop(submit);
+            assert_eq!(exits.load(Ordering::SeqCst), n);
         }
     }
 }

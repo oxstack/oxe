@@ -1860,7 +1860,7 @@ fn hmx_prefill_isolated_and_lossless_mtp() {
     };
     let cosine = dot(&a, &b) / (dot(&a, &a) * dot(&b, &b)).sqrt();
     eprintln!("Emu vs CPU q8_0 cosine {cosine:.12}");
-    assert!(cosine > 0.999);
+    assert!(cosine >= 0.999999);
     assert!(cpu.restore(&spec.snapshot()).is_err());
     assert!(spec.restore(&cpu.snapshot()).is_err());
     let mut logits = plain.prefill(&prompt).unwrap();
@@ -1887,4 +1887,104 @@ fn hmx_prefill_isolated_and_lossless_mtp() {
     let e = spec.prefill(&prompt).unwrap_err();
     assert!(e.contains("disabled"), "{e}");
     crate::hmx::clear_failure();
+}
+
+#[cfg(all(test, feature = "npu-prefill"))]
+#[test]
+fn hmx_tiled_4096_matches_512_and_recovers_from_cancel() {
+    let _guard = crate::hmx::TEST_LOCK.lock().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    let (files, desc) = weights::Files::open(dir.path()).unwrap();
+    let plan = files
+        .plan_with(&desc, S, true, Q8, Some(weights::Accelerator::Emu))
+        .unwrap();
+    let mut e = Engine::new(
+        (plan, 464),
+        S,
+        4104,
+        INITIAL_DEPTH,
+        pool(&[]).unwrap(),
+        false,
+        || Some(u64::MAX),
+    )
+    .unwrap();
+    Arc::get_mut(&mut e.graph.shared).unwrap().batch = 4096;
+    let prompt: Vec<_> = (0..4096).map(|i| (7 * i + 3) % 16).collect();
+    e.set_cancel(Some(Arc::new(std::sync::atomic::AtomicBool::new(false))));
+    e.graph.cancel_after_tile = true;
+    assert!(e.prefill(&prompt).unwrap_err().starts_with("[cancelled]"));
+    assert!(e.tokens().is_empty());
+    e.set_cancel(None);
+    e.graph.cancel_after_tile = false;
+    let calls = |e: &Engine| {
+        e.graph
+            .shared
+            .hmx
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .calls()
+    };
+    let before = calls(&e);
+    let a = e.prefill(&prompt).unwrap();
+    assert_eq!(calls(&e) - before, 8 * 128);
+    assert!(
+        e.graph.stats.hmx_marshal_ns > 0
+            && e.graph.stats.gdp_scan_ns > 0
+            && e.graph.stats.dsa_score_ns > 0
+    );
+    let mut plain = e.shared().new_session().unwrap();
+    let mut b = vec![];
+    for chunk in prompt.chunks(512) {
+        b = plain.prefill(chunk).unwrap();
+    }
+    let dot = |x: &Row, y: &Row| {
+        x.iter()
+            .zip(y)
+            .map(|(&a, &b)| a as f64 * b as f64)
+            .sum::<f64>()
+    };
+    let cosine = dot(&a, &b) / (dot(&a, &a) * dot(&b, &b)).sqrt();
+    eprintln!("B=4096 vs 512 Emu cosine {cosine:.12}");
+    assert!(cosine >= 0.999999);
+    assert_eq!(bits(&a), bits(&b));
+    assert!(e.bank == plain.bank && e.graph.kv == plain.graph.kv);
+    let mut varied = e.shared().new_session().unwrap();
+    let mut pos = 0;
+    let before = calls(&e);
+    for n in [64, 64, 128, 256, 512, 1024, 2048] {
+        let logits = varied.prefill(&prompt[pos..pos + n]).unwrap();
+        pos += n;
+        if pos == prompt.len() {
+            assert_eq!(bits(&logits), bits(&a));
+        }
+    }
+    assert_eq!(pos, prompt.len());
+    assert_eq!(calls(&e) - before, 11 * 128);
+    let mut cpu = Engine::new(
+        (files.plan(&desc, S, true, Q8).unwrap(), 464),
+        S,
+        4104,
+        INITIAL_DEPTH,
+        pool(&[]).unwrap(),
+        false,
+        || Some(u64::MAX),
+    )
+    .unwrap();
+    Arc::get_mut(&mut cpu.graph.shared).unwrap().batch = 4096;
+    let c = cpu.prefill(&prompt).unwrap();
+    let cosine = dot(&a, &c) / (dot(&a, &a) * dot(&c, &c)).sqrt();
+    eprintln!("B=4096 Emu vs CPU q8_0 cosine {cosine:.12}");
+    assert!(cosine >= 0.999999);
+    let first = winner(&a);
+    let (extra, rows) = e.burst(first, &[], 3).unwrap();
+    for (id, verified) in std::iter::once(first).chain(extra).zip(rows) {
+        assert_eq!(winner(&b), id);
+        b = plain.decode(id).unwrap();
+        assert_eq!(bits(&b), bits(&verified));
+    }
 }
