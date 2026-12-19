@@ -26,6 +26,7 @@
 #include "oxn_w8a8.h"
 #include "oxn_attn_check.h"
 #include "oxn_dsa_check.h"
+#include "oxn_vtcm_draft_check.h"
 #include "oxn_host.h"
 
 #define RPCMEM_HEAP_ID_SYSTEM_ 25
@@ -417,6 +418,17 @@ static int checked_cmd(struct oxn_host * h, int si, uint32_t op, const uint32_t 
         }
         if (h->s[si].bufs[a[OXN_DSA_O_SLOT]].borrowed_readonly)
             return fail(h, err, errlen, "DSA output is a read-only imported weight slot");
+    }
+    if (op == OXN_OP_VTCM_DRAFT) {
+        if (na < OXN_VDRAFT_NARGS) return fail(h, err, errlen, "VTCM_DRAFT: %d args, need %d", na, OXN_VDRAFT_NARGS);
+        if (!(h->s[si].caps & OXN_CAP_VTCM_DRAFT))
+            return fail(h, err, errlen, "VTCM_DRAFT: missing OXN_CAP_VTCM_DRAFT capability");
+        uint32_t detail = 0;
+        int lc = oxn_vdraft_check(a, h->s[si].sv, h->s[si].vtcm, &detail);
+        if (lc) {
+            return fail(h, err, errlen, "local refusal: session %d oxn_vdraft_check 0x%08x detail %u: %s", si,
+                        (unsigned) lc, (unsigned) detail, oxn_strerror(lc));
+        }
     }
     if (op == OXN_OP_BATCH) {
         if (na < OXN_BATCH_NARGS) return fail(h, err, errlen, "BATCH: %d args, need %d", na, OXN_BATCH_NARGS);

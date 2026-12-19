@@ -58,6 +58,7 @@ enum oxn_op {
     OXN_OP_ECHO_LOOP = 23, /* count */
     OXN_OP_ROOF   = 20, /* a[0] = bitmask 1 HMX, 2 HVX. Returns elapsed us, workers, tiles, vectors/worker. */
     OXN_OP_DSA    = 25, /* VTCM-resident FP16 HMX DeepSeek Sparse Attention; see common/oxn_dsa_check.h */
+    OXN_OP_VTCM_DRAFT = 26, /* 100%-VTCM-resident INT8 2-layer Transformer micro-drafter; see common/oxn_vtcm_draft_check.h */
 };
 
 /* Capability bits reported in OXN_OP_INFO rsp.v[4] and OXN_OP_START rsp.v[6]. */
@@ -84,7 +85,8 @@ enum oxn_op {
 #define OXN_CAP_W8A8_RELU2           (1u << 20)
 #define OXN_CAP_W8A8_XU8             (1u << 21)
 #define OXN_CAP_DSA                  (1u << 22) /* OXN_OP_DSA VTCM-resident FP16 HMX DeepSeek Sparse Attention */
-#define OXN_CAPS_ALL                 0x7fffffu
+#define OXN_CAP_VTCM_DRAFT           (1u << 23) /* OXN_OP_VTCM_DRAFT 100%-VTCM INT8 micro-drafter */
+#define OXN_CAPS_ALL                 0xffffffu
 
 /* OXN_OP_BATCH arguments */
 enum {
@@ -207,6 +209,8 @@ enum oxn_err {
     OXN_E_ATTN_KERNEL     = OXN_E_BASE + 0x81, /* FlashAttention-2 DSP kernel returned an error */
     OXN_E_DSA_ARGS        = OXN_E_BASE + 0x82, /* bad DSA dims/slots/bounds/align/overlap/flags */
     OXN_E_DSA_KERNEL      = OXN_E_BASE + 0x83, /* DSA DSP kernel returned an error */
+    OXN_E_VDRAFT_ARGS     = OXN_E_BASE + 0x84, /* bad VTCM micro-drafter sub-op/slot/bounds/align/args */
+    OXN_E_VDRAFT_KERNEL   = OXN_E_BASE + 0x85, /* micro-drafter not loaded, CRC/magic mismatch, PEROP, or kernel error */
 };
 
 /* OXN_OP_ATTN (op 19) FlashAttention-2 tensor layouts & arguments:
@@ -281,6 +285,43 @@ enum {
 };
 #define OXN_DSA_F_CAUSAL 0x01u
 #define OXN_DSA_F_KNOWN  (OXN_DSA_F_CAUSAL)
+
+/* OXN_OP_VTCM_DRAFT (op 26) 100%-VTCM-resident INT8 micro-drafter (OXVD01 payload):
+ *   Sub-actions selected by a[OXN_VDRAFT_SUB]:
+ *     LOAD      : UDMA 6,893,568 B OXVD01 payload (6,885,888 B weights+scales + 7,680 B norms)
+ *                 into OXN_RES_HOLD VTCM, build W=512 RoPE table, zero sliding KV (kv_pos = 0),
+ *                 compute/verify FNV-1a-32 CRC. Returns v[0]=crc, v[1]=payload_bytes,
+ *                 v[2]=vtcm_min_bytes, v[8]=kv_pos(0), v[9]=qtimer_us, v[10]=pcycles_lo, v[11]=magic.
+ *     RESET_KV  : O(1) kv_pos = 0 without reloading weights.
+ *     REWIND_KV : O(1) kv_pos = a[OXN_VDRAFT_NEW_POS] (must be <= current kv_pos).
+ *     STEP      : 1..=4 sequential autoregressive draft steps in one hvx_pool_submit
+ *                 (0 DDR weight bytes; reads 6,144 B target_h_fp16[3072] from SLOT+OFF).
+ *                 Returns v[0..3]=draft shortlist token indices, v[4..7]=top logit f32 bits,
+ *                 v[8]=updated kv_pos, v[9]=qtimer_us, v[10]=expected_crc, v[11]=magic.
+ *     CRC       : recompute full FNV-1a-32 over 6,893,568 B payload in VTCM and verify
+ *                 against saved expected_crc + magic + tail sentinel.
+ */
+enum oxn_vdraft_sub {
+    OXN_VDRAFT_LOAD      = 1,
+    OXN_VDRAFT_RESET_KV  = 2,
+    OXN_VDRAFT_REWIND_KV = 3,
+    OXN_VDRAFT_STEP      = 4,
+    OXN_VDRAFT_CRC       = 5,
+};
+
+enum {
+    OXN_VDRAFT_SUB          = 0,
+    OXN_VDRAFT_SLOT         = 1,
+    OXN_VDRAFT_OFF          = 2,
+    OXN_VDRAFT_BYTES        = 3,
+    OXN_VDRAFT_STEPS        = 4,
+    OXN_VDRAFT_SEED_TOK     = 5,
+    OXN_VDRAFT_NEW_POS      = 6,
+    OXN_VDRAFT_FLAGS        = 7,
+    OXN_VDRAFT_EXPECTED_CRC = 8,
+    OXN_VDRAFT_NARGS        = 9,
+};
+#define OXN_VDRAFT_F_CHECK_CRC 0x01u /* LOAD: fail unless computed FNV-1a-32 == EXPECTED_CRC */
 
 struct oxn_cmd {
     uint32_t op;

@@ -12,7 +12,9 @@ use std::sync::Mutex;
 
 use crate::{
     AttnParams, Backend, BatchArgs, Buf, DsaParams, GemmArgs, GemmStats, GemmW8a8Args, HcChainArgs,
-    MoeFfnArgs, OP_ATTN, OP_BATCH, OP_DSA, OP_GEMM_W8A8,
+    MoeFfnArgs, VtcmDraftCrcStats, VtcmDraftKvStats, VtcmDraftLoadStats, VtcmDraftStepStats,
+    OP_ATTN, OP_BATCH, OP_DSA, OP_GEMM_W8A8, OP_VTCM_DRAFT, VDRAFT_F_CHECK_CRC, VDRAFT_SUB_CRC,
+    VDRAFT_SUB_LOAD, VDRAFT_SUB_RESET_KV, VDRAFT_SUB_REWIND_KV, VDRAFT_SUB_STEP,
 };
 
 #[repr(C)]
@@ -725,6 +727,151 @@ impl Device {
         (self.query_info_caps() & crate::CAP_DSA) != 0
     }
 
+    /// True when the loaded DSP skeleton advertises `OXN_CAP_VTCM_DRAFT` (`OXN_OP_VTCM_DRAFT = 26`).
+    pub fn has_vtcm_draft(&mut self) -> bool {
+        (self.query_info_caps() & crate::CAP_VTCM_DRAFT) != 0
+    }
+
+    fn vtcm_draft_cmd(&mut self, session: usize, a: &[u32; 9]) -> Result<([u32; 12], f64), String> {
+        if self.failed() {
+            return Err("device failed or closed".into());
+        }
+        if session >= self.sessions() {
+            return Err("vtcm_draft session out of range".into());
+        }
+        let mut rsp = OxnRsp {
+            status: 0,
+            op: 0,
+            v: [0; 12],
+            magic: 0,
+            pad: 0,
+        };
+        let mut wall = 0f64;
+        let mut err = [0 as c_char; ERR_LEN];
+        let rc = unsafe {
+            oxn_host_cmd(
+                self.h,
+                session as c_int,
+                OP_VTCM_DRAFT,
+                a.as_ptr(),
+                a.len() as c_int,
+                &mut rsp,
+                &mut wall,
+                err.as_mut_ptr(),
+                ERR_LEN,
+            )
+        };
+        if rc != 0 {
+            return Err(format!("oxn VTCM_DRAFT: {}", err_text(&err)));
+        }
+        Ok((rsp.v, wall))
+    }
+
+    pub fn vtcm_draft_load(
+        &mut self,
+        session: usize,
+        slot: u32,
+        off: u32,
+        bytes: u32,
+        expected_crc: Option<u32>,
+    ) -> Result<VtcmDraftLoadStats, String> {
+        let (flags, exp) = match expected_crc {
+            Some(c) => (VDRAFT_F_CHECK_CRC, c),
+            None => (0, 0),
+        };
+        let a = [VDRAFT_SUB_LOAD, slot, off, bytes, 0, 0, 0, flags, exp];
+        let (v, wall_s) = self.vtcm_draft_cmd(session, &a)?;
+        Ok(VtcmDraftLoadStats {
+            crc: v[0],
+            payload_bytes: v[1],
+            vtcm_min_bytes: v[2],
+            dsp_us: v[9],
+            wall_s,
+            pcycles: v[10],
+            magic: v[11],
+        })
+    }
+
+    pub fn vtcm_draft_reset_kv(&mut self, session: usize) -> Result<VtcmDraftKvStats, String> {
+        let a = [VDRAFT_SUB_RESET_KV, 0, 0, 0, 0, 0, 0, 0, 0];
+        let (v, wall_s) = self.vtcm_draft_cmd(session, &a)?;
+        Ok(VtcmDraftKvStats {
+            crc: v[0],
+            kv_pos: v[8],
+            dsp_us: v[9],
+            wall_s,
+            magic: v[11],
+        })
+    }
+
+    pub fn vtcm_draft_rewind_kv(
+        &mut self,
+        session: usize,
+        new_pos: u32,
+    ) -> Result<VtcmDraftKvStats, String> {
+        let a = [VDRAFT_SUB_REWIND_KV, 0, 0, 0, 0, 0, new_pos, 0, 0];
+        let (v, wall_s) = self.vtcm_draft_cmd(session, &a)?;
+        Ok(VtcmDraftKvStats {
+            crc: v[0],
+            kv_pos: v[8],
+            dsp_us: v[9],
+            wall_s,
+            magic: v[11],
+        })
+    }
+
+    pub fn vtcm_draft_crc(&mut self, session: usize) -> Result<VtcmDraftCrcStats, String> {
+        let a = [VDRAFT_SUB_CRC, 0, 0, 0, 0, 0, 0, 0, 0];
+        let (v, wall_s) = self.vtcm_draft_cmd(session, &a)?;
+        Ok(VtcmDraftCrcStats {
+            live_crc: v[0],
+            expected_crc: v[1],
+            ok: v[2] != 0,
+            kv_pos: v[8],
+            dsp_us: v[9],
+            wall_s,
+            magic: v[11],
+        })
+    }
+
+    pub fn vtcm_draft_step(
+        &mut self,
+        session: usize,
+        target_h_slot: u32,
+        target_h_off: u32,
+        target_h_bytes: u32,
+        steps: u32,
+        seed_tok: u32,
+    ) -> Result<VtcmDraftStepStats, String> {
+        let a = [
+            VDRAFT_SUB_STEP,
+            target_h_slot,
+            target_h_off,
+            target_h_bytes,
+            steps,
+            seed_tok,
+            0,
+            0,
+            0,
+        ];
+        let (v, wall_s) = self.vtcm_draft_cmd(session, &a)?;
+        Ok(VtcmDraftStepStats {
+            steps,
+            tokens: [v[0], v[1], v[2], v[3]],
+            logits: [
+                f32::from_bits(v[4]),
+                f32::from_bits(v[5]),
+                f32::from_bits(v[6]),
+                f32::from_bits(v[7]),
+            ],
+            kv_pos: v[8],
+            dsp_us: v[9],
+            wall_s,
+            crc: v[10],
+            magic: v[11],
+        })
+    }
+
     /// Execute Phase 5G VTCM-resident FP16 HMX DeepSeek Sparse Attention (`OXN_OP_DSA = 25`).
     pub fn dsa(&mut self, session: usize, p: &DsaParams) -> Result<GemmStats, String> {
         if self.failed() {
@@ -1158,6 +1305,57 @@ impl Backend for Device {
 
     fn supports_dsa(&mut self) -> bool {
         Device::has_dsa(self)
+    }
+
+    fn supports_vtcm_draft(&mut self) -> bool {
+        Device::has_vtcm_draft(self)
+    }
+
+    fn vtcm_draft_load(
+        &mut self,
+        session: usize,
+        slot: u32,
+        off: u32,
+        bytes: u32,
+        expected_crc: Option<u32>,
+    ) -> Result<VtcmDraftLoadStats, String> {
+        Device::vtcm_draft_load(self, session, slot, off, bytes, expected_crc)
+    }
+
+    fn vtcm_draft_reset_kv(&mut self, session: usize) -> Result<VtcmDraftKvStats, String> {
+        Device::vtcm_draft_reset_kv(self, session)
+    }
+
+    fn vtcm_draft_rewind_kv(
+        &mut self,
+        session: usize,
+        new_pos: u32,
+    ) -> Result<VtcmDraftKvStats, String> {
+        Device::vtcm_draft_rewind_kv(self, session, new_pos)
+    }
+
+    fn vtcm_draft_crc(&mut self, session: usize) -> Result<VtcmDraftCrcStats, String> {
+        Device::vtcm_draft_crc(self, session)
+    }
+
+    fn vtcm_draft_step(
+        &mut self,
+        session: usize,
+        target_h_slot: u32,
+        target_h_off: u32,
+        target_h_bytes: u32,
+        steps: u32,
+        seed_tok: u32,
+    ) -> Result<VtcmDraftStepStats, String> {
+        Device::vtcm_draft_step(
+            self,
+            session,
+            target_h_slot,
+            target_h_off,
+            target_h_bytes,
+            steps,
+            seed_tok,
+        )
     }
 
     fn supports_w8a8_xu8(&mut self) -> bool {
