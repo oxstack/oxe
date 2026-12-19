@@ -81,7 +81,8 @@ enum oxn_op {
 #define OXN_CAP_STREAM               (1u << 18)
 #define OXN_CAP_GEMM_W4A8           (1u << 19)
 #define OXN_CAP_W8A8_RELU2           (1u << 20)
-#define OXN_CAPS_ALL                 0x1fffffu
+#define OXN_CAP_W8A8_XU8             (1u << 21)
+#define OXN_CAPS_ALL                 0x3fffffu
 
 /* OXN_OP_BATCH arguments */
 enum {

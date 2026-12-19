@@ -38,7 +38,7 @@ const PROBES: u32 = GF_NO_WFETCH | GF_NO_YWRITE | GF_NO_HMX;
 // Only populated across adjacent compatible W8A8 commands in one snapshot.
 // K-block major, then row. A scalar equivalent of the VTCM activation prefix.
 struct PackedInput {
-    values: Vec<i8>,
+    values: Vec<u8>,
     scales: Vec<f32>,
 }
 
@@ -52,7 +52,7 @@ fn shared_activation(a: &BatchCmd, b: &BatchCmd) -> bool {
         && a.a[..2] == b.a[..2]
         && a.a[6..8] == b.a[6..8]
         && a.a[9] == b.a[9]
-        && (a.a[10] ^ b.a[10]) & (W8A8_F_X_TILES | W8A8_F_FWHT64) == 0
+        && (a.a[10] ^ b.a[10]) & (W8A8_F_X_TILES | W8A8_F_FWHT64 | crate::W8A8_F_X_NONNEG) == 0
 }
 
 struct Slot {
@@ -1819,6 +1819,14 @@ impl Backend for Emu {
         if (a.flags & !W8A8_F_KNOWN) != 0 {
             return Err(format!("W8A8_FLAGS: unknown flags 0x{:x}", a.flags));
         }
+        let nonneg = a.flags & crate::W8A8_F_X_NONNEG != 0;
+        if nonneg
+            && (self.moe_caps & crate::CAP_W8A8_XU8 == 0
+                || a.flags & (W8A8_F_X_TILES | W8A8_F_FWHT64 | W8A8_F_2PASS) != W8A8_F_X_TILES
+                || a.k_blk > 256)
+        {
+            return Err("W8A8_FLAGS: unsupported X_NONNEG combination or capability".into());
+        }
         let relu2 = a.flags & crate::W8A8_F_RELU2T16 != 0;
         if relu2
             && (!self.supports_w8a8_relu2()
@@ -1941,7 +1949,11 @@ impl Backend for Emu {
                 return Err("W8A8_OVERLAP: Y overlaps LUT".into());
             }
         }
-        if crate::w8a8_vtcm_min(a.k, a.k_blk, a.flags) + lut_bytes > cap {
+        if crate::w8a8_vtcm_min(a.k, a.k_blk, a.flags)
+            + lut_bytes
+            + if relu2 { crate::W8A8_LUT_PAD } else { 0 }
+            > cap
+        {
             return Err("W8A8_VTCM_CAP: insufficient VTCM".into());
         }
         if self.validating {
@@ -1997,7 +2009,8 @@ impl Backend for Emu {
                         for kk in 0..k {
                             let tile = (m / 32) * nkt + kk / 32;
                             let pos = (tile * TILE_ELMS + tile_idx(m, kk)) * 2;
-                            x[m * k + kk] = half_to_f32(u16_at(xb, pos));
+                            let value = half_to_f32(u16_at(xb, pos));
+                            x[m * k + kk] = if nonneg { value.max(0.0) } else { value };
                         }
                     }
                 } else {
@@ -2024,6 +2037,7 @@ impl Backend for Emu {
             )
         };
 
+        let zero = if nonneg { 0 } else { 128 };
         let mut acc_f32 = vec![0f32; t * o];
         let mut qa = vec![0i32; t * k_blk];
         let mut sa = vec![0f32; t];
@@ -2035,7 +2049,7 @@ impl Backend for Emu {
             let scale_range = kb * t..(kb + 1) * t;
             if let Some(input) = &cached {
                 for (dst, &v) in qa.iter_mut().zip(&input.values[q_range]) {
-                    *dst = i32::from(v);
+                    *dst = i32::from(v) - zero;
                 }
                 sa.copy_from_slice(&input.scales[scale_range]);
             } else {
@@ -2043,20 +2057,30 @@ impl Backend for Emu {
                 for m in 0..t {
                     let xr = &x[m * k + kb * k_blk..m * k + (kb + 1) * k_blk];
                     let amax = xr.iter().fold(0f32, |acc, &v| acc.max(v.abs()));
-                    let (scale, inv) = if amax > 1e-30 {
-                        (amax * (1.0 / 127.0), 127.0 / amax)
-                    } else {
+                    let (scale, inv) = if amax <= 1e-30 {
                         (0.0, 0.0)
+                    } else if x_tiles {
+                        // DSP stores the reciprocal before truncating the positive
+                        // normal multiplier to the ten FP16 fraction bits.
+                        let inv = ((if nonneg { 254.9_f32 } else { 126.9 }) / amax).min(65000.0);
+                        (1.0 / inv, f32::from_bits(inv.to_bits() & !0x1fff))
+                    } else {
+                        (amax * (1.0 / 127.0), 127.0 / amax)
                     };
                     sa[m] = scale;
                     for kk in 0..k_blk {
-                        let q_u8 = ((xr[kk] * inv + 128.5) as i32).clamp(1, 255);
-                        qa[m * k_blk + kk] = q_u8 - 128;
+                        let shifted = xr[kk] * inv + (zero as f32 + 0.5);
+                        let q = if x_tiles {
+                            half_to_f32(f32_to_half(shifted))
+                        } else {
+                            shifted
+                        };
+                        qa[m * k_blk + kk] = (q as i32).clamp(i32::from(!nonneg), 255) - zero;
                     }
                 }
                 if let Some(input) = &mut packed {
                     for (dst, &v) in input.values[q_range].iter_mut().zip(&qa) {
-                        *dst = v as i8;
+                        *dst = (v + zero) as u8;
                     }
                     input.scales[scale_range].copy_from_slice(&sa);
                 }

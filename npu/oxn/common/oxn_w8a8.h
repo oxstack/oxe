@@ -58,7 +58,9 @@ enum {
  * low vector first, signed q stored as q+8. FP32 scales and i32 bias unchanged. */
 #define OXN_W8A8_F_W4      0x20u
 #define OXN_W8A8_F_RELU2T16 0x40u
-#define OXN_W8A8_F_KNOWN    0x7fu
+#define OXN_W8A8_F_X_NONNEG 0x80u /* unsigned tiled X with zero point 0 */
+#define OXN_W8A8_F_KNOWN    0xffu
+#define OXN_W8A8_LUT_PAD    63488u /* worst 64 KiB alignment gap in 2 KiB tiles */
 #define OXN_W8A8_LUT_BYTES  65536u
 
 static inline size_t oxn_w8a8_wt_byte_idx(uint32_t kl, uint32_t nl) {
@@ -125,6 +127,12 @@ static inline int oxn_w8a8_check(const uint32_t * a, const struct oxn_slot_view 
     }
     if ((flags & OXN_W8A8_F_W4) && (K_blk != 64u && K_blk != 128u)) { *detail = K_blk; return OXN_E_GEMM_DIMS; }
     if (flags & ~OXN_W8A8_F_KNOWN) { *detail = flags; return OXN_E_GEMM_FLAGS; }
+    /* 255 * 127 * 256 fits signed 24-bit readout. A 512-wide dot may overflow. */
+    if ((flags & OXN_W8A8_F_X_NONNEG) &&
+        (!(flags & OXN_W8A8_F_X_TILES) || (flags & (OXN_W8A8_F_FWHT64 | OXN_W8A8_F_2PASS)) || K_blk > 256u)) {
+        *detail = flags;
+        return OXN_E_GEMM_FLAGS;
+    }
     const uint32_t relu2 = flags & OXN_W8A8_F_RELU2T16;
     if (relu2 && (flags & (OXN_W8A8_F_SWIGLU | OXN_W8A8_F_FWHT64 | OXN_W8A8_F_2PASS))) {
         *detail = flags;
@@ -183,7 +191,7 @@ static inline int oxn_w8a8_check(const uint32_t * a, const struct oxn_slot_view 
     }
     uint32_t cap = a[OXN_W8A8_VTCM_CAP];
     if (!cap || cap > vtcm_bytes) cap = vtcm_bytes;
-    const uint32_t vmin = oxn_w8a8_vtcm_min(K, K_blk, flags) + (relu2 ? OXN_W8A8_LUT_BYTES : 0u);
+    const uint32_t vmin = oxn_w8a8_vtcm_min(K, K_blk, flags) + (relu2 ? OXN_W8A8_LUT_BYTES + OXN_W8A8_LUT_PAD : 0u);
     if (cap < vmin) {
         *detail = vmin;
         return OXN_E_GEMM_VTCM_CAP;
@@ -269,7 +277,7 @@ static inline uint32_t oxn_ffn_edge_bytes(const struct oxn_cmd *pair, uint32_t v
     const uint32_t producer = g[OXN_W8A8_FLAGS] & (activations | OXN_W8A8_F_YCOL);
     const int relu2 = producer == OXN_W8A8_F_RELU2T16;
     if (pair[0].op != OXN_OP_GEMM_W8A8 || pair[1].op != OXN_OP_GEMM_W8A8 ||
-        (!relu2 && producer != OXN_W8A8_F_SWIGLU) ||
+        (!relu2 && (producer != OXN_W8A8_F_SWIGLU || (d[OXN_W8A8_FLAGS] & OXN_W8A8_F_X_NONNEG))) ||
         (d[OXN_W8A8_FLAGS] & (activations | OXN_W8A8_F_X_TILES)) != OXN_W8A8_F_X_TILES ||
         g[OXN_W8A8_Y_SLOT] != d[OXN_W8A8_X_SLOT] || g[OXN_W8A8_Y_OFF] != d[OXN_W8A8_X_OFF] ||
         g[OXN_W8A8_T] != d[OXN_W8A8_T] || g[OXN_W8A8_O] != (relu2 ? 1ull : 2ull) * d[OXN_W8A8_K] ||

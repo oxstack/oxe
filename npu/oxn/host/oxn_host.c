@@ -379,6 +379,9 @@ static int checked_cmd(struct oxn_host * h, int si, uint32_t op, const uint32_t 
     if (op == OXN_OP_GEMM_W8A8) {
         /* Legacy callers supply 13 words. Only RELU2T16 reads the last word. */
         if (na < OXN_W8A8_AUX_OFF) return fail(h, err, errlen, "GEMM_W8A8: short arguments");
+        if ((a[OXN_W8A8_FLAGS] & OXN_W8A8_F_X_NONNEG) &&
+            !(h->s[si].caps & OXN_CAP_W8A8_XU8))
+            return fail(h, err, errlen, "GEMM_W8A8: missing X_NONNEG capability");
         if ((a[OXN_W8A8_FLAGS] & OXN_W8A8_F_RELU2T16) &&
             (na < OXN_W8A8_NARGS || !(h->s[si].caps & OXN_CAP_W8A8_RELU2)))
             return fail(h, err, errlen, "GEMM_W8A8: missing RELU2T16 argument or capability");
@@ -443,6 +446,9 @@ static int checked_cmd(struct oxn_host * h, int si, uint32_t op, const uint32_t 
                     y_slot = sub->a[OXN_HC_Y_SLOT];
                     break;
                 case OXN_OP_GEMM_W8A8:
+                    if ((sub->a[OXN_W8A8_FLAGS] & OXN_W8A8_F_X_NONNEG) &&
+                        !(h->s[si].caps & OXN_CAP_W8A8_XU8))
+                        return fail(h, err, errlen, "BATCH: missing X_NONNEG capability");
                     if ((sub->a[OXN_W8A8_FLAGS] & OXN_W8A8_F_RELU2T16) &&
                         !(h->s[si].caps & OXN_CAP_W8A8_RELU2))
                         return fail(h, err, errlen, "BATCH: missing RELU2T16 capability");

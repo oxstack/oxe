@@ -198,7 +198,8 @@ static void oxn_hmx_w8a8_dot_block_3pass_rec(uint8_t * restrict out0,
                                              const uint8_t * restrict wt_recs,
                                              size_t rec_bytes,
                                              uint32_t * restrict bias_scratch,
-                                             uint32_t R64, uint32_t C32, uint32_t nkt) {
+                                             uint32_t R64, uint32_t C32, uint32_t nkt, int nonneg) {
+    static const int32_t zero_bias[32] __attribute__((aligned(128))) = {0};
     uint32_t *b0 = bias_scratch;
     uint32_t *b1 = bias_scratch + 64;
     uint32_t *b2 = bias_scratch + 128;
@@ -217,7 +218,7 @@ static void oxn_hmx_w8a8_dot_block_3pass_rec(uint8_t * restrict out0,
     for (uint32_t c = 0; c < C32; ++c) {
         const uint8_t *rec      = wt_recs + (size_t)c * rec_bytes;
         const int32_t *col_bias = (const int32_t *)(rec + bias_off);
-        fill_bias_hi_3(b0, b1, b2, col_bias);
+        fill_bias_hi_3(b0, b1, b2, nonneg ? zero_bias : col_bias);
         asm volatile("syncht" ::: "memory");
 
         const int8_t  *col_base = (const int8_t *)rec;
@@ -1155,6 +1156,7 @@ struct w8a8_prep_job {
     uint32_t        nkt_blk;
     uint32_t        n_slots;    /* number of per-thread x_f32 slots */
     int             x_tiles;
+    int             nonneg;
     int             use_fwht;
     int             static_split;
     atomic_uint     next_quad;
@@ -1228,9 +1230,9 @@ static inline void hvx_fwht64_hf_2rows(HVX_Vector * restrict out_even,
 static inline void hvx_quant_pack_4rows_hf_inv(uint8_t * restrict dst_croutons,
                                                const uint16_t * restrict src_hf_4,
                                                const uint16_t inv_s_hf[4],
-                                               uint32_t g, uint32_t nb64, uint32_t K_blk) {
-    /* 128.5f in IEEE-754 FP16: sign=0, exp=22 (2^7=128), man=4 (4/1024 * 128 = 0.5) => 0x5804 */
-    const HVX_Vector v_128_5_h = Q6_Vh_vsplat_R(0x5804);
+                                               uint32_t g, uint32_t nb64, uint32_t K_blk, int nonneg) {
+    /* FP16 zero point plus 0.5 for conversion by truncation. */
+    const HVX_Vector offset = Q6_Vh_vsplat_R(nonneg ? 0x3800 : 0x5804);
     const HVX_Vector *r0 = (const HVX_Vector *)(src_hf_4 + (size_t)0u * K_blk);
     const HVX_Vector *r1 = (const HVX_Vector *)(src_hf_4 + (size_t)1u * K_blk);
     const HVX_Vector *r2 = (const HVX_Vector *)(src_hf_4 + (size_t)2u * K_blk);
@@ -1242,10 +1244,10 @@ static inline void hvx_quant_pack_4rows_hf_inv(uint8_t * restrict dst_croutons,
 
     #pragma clang loop unroll(disable)
     for (uint32_t b = 0; b < nb64; ++b) {
-        const HVX_Vector q0 = Q6_Vh_equals_Vhf(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(r0[b], s0), v_128_5_h)));
-        const HVX_Vector q1 = Q6_Vh_equals_Vhf(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(r1[b], s1), v_128_5_h)));
-        const HVX_Vector q2 = Q6_Vh_equals_Vhf(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(r2[b], s2), v_128_5_h)));
-        const HVX_Vector q3 = Q6_Vh_equals_Vhf(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(r3[b], s3), v_128_5_h)));
+        const HVX_Vector q0 = Q6_Vh_equals_Vhf(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(r0[b], s0), offset)));
+        const HVX_Vector q1 = Q6_Vh_equals_Vhf(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(r1[b], s1), offset)));
+        const HVX_Vector q2 = Q6_Vh_equals_Vhf(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(r2[b], s2), offset)));
+        const HVX_Vector q3 = Q6_Vh_equals_Vhf(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(r3[b], s3), offset)));
         const HVX_Vector b01 = Q6_V_vor_VV(q0, Q6_Vh_vasl_VhR(q1, 8));
         const HVX_Vector b23 = Q6_V_vor_VV(q2, Q6_Vh_vasl_VhR(q3, 8));
         const HVX_VectorPair pk = Q6_W_vshuff_VVR(b23, b01, -2);
@@ -1282,13 +1284,13 @@ static __attribute__((noinline)) void w8a8_prep_worker(void *arg, uint32_t tid, 
         const uint32_t m0  = r64 * 64u + g * 4u;
 
         if (m0 >= real_rows) {
-            /* Trailing padding rows when T % 64 == 32: emit exact zero (q=128, scale=0) */
+            /* Trailing padding rows when T % 64 == 32: emit the activation zero point */
             float *sc4 = j->act_scales_kb + m0;
             sc4[0] = 0.0f; sc4[1] = 0.0f; sc4[2] = 0.0f; sc4[3] = 0.0f;
-            const HVX_Vector v128 = Q6_Vb_vsplat_R(128);
+            const HVX_Vector padding = Q6_Vb_vsplat_R(j->nonneg ? 0 : 128);
             uint8_t *dst_cr = j->act_ub_kb + (size_t)r64 * nkt_blk * OXN_W8A8_ACT_BYTES;
             for (uint32_t kt = 0; kt < nkt_blk; ++kt) {
-                ((HVX_Vector *)(dst_cr + (size_t)kt * OXN_W8A8_ACT_BYTES))[g] = v128;
+                ((HVX_Vector *)(dst_cr + (size_t)kt * OXN_W8A8_ACT_BYTES))[g] = padding;
             }
             continue;
         }
@@ -1321,8 +1323,12 @@ static __attribute__((noinline)) void w8a8_prep_worker(void *arg, uint32_t tid, 
                         const HVX_Vector v0 = hvx_vmem(tbase + (size_t)(2u * b + 0u) * OXN_TILE_ELMS + (size_t)p * 64u);
                         const HVX_Vector v1 = hvx_vmem(tbase + (size_t)(2u * b + 1u) * OXN_TILE_ELMS + (size_t)p * 64u);
                         const HVX_VectorPair d = Q6_W_vdeal_VVR(v1, v0, -2);
-                        const HVX_Vector ve = Q6_V_lo_W(d);
-                        const HVX_Vector vo = Q6_V_hi_W(d);
+                        HVX_Vector ve = Q6_V_lo_W(d);
+                        HVX_Vector vo = Q6_V_hi_W(d);
+                        if (j->nonneg) {
+                            ve = Q6_Vh_vmax_VhVh(ve, Q6_V_vzero());
+                            vo = Q6_Vh_vmax_VhVh(vo, Q6_V_vzero());
+                        }
                         out_even[b] = ve;
                         out_odd[b]  = vo;
                         vm_e = Q6_Vuh_vmax_VuhVuh(vm_e, Q6_V_vand_VV(ve, v_abs16));
@@ -1339,7 +1345,7 @@ static __attribute__((noinline)) void w8a8_prep_worker(void *arg, uint32_t tid, 
             for (uint32_t r = 0; r < 4u; ++r) {
                 const float amax = hvx_hmax_abs_f16_to_f32(vmh[r]);
                 if (amax > 1e-30f) {
-                    float inv_s = 126.9f / amax;
+                    float inv_s = (j->nonneg ? 254.9f : 126.9f) / amax;
                     if (inv_s > 65000.0f) inv_s = 65000.0f;
                     const uint16_t ih = f32_to_f16_scalar_pos(inv_s);
                     inv_s_hf[r] = ih;
@@ -1352,7 +1358,7 @@ static __attribute__((noinline)) void w8a8_prep_worker(void *arg, uint32_t tid, 
             }
 
             hvx_quant_pack_4rows_hf_inv(j->act_ub_kb + (size_t)r64 * nkt_blk * OXN_W8A8_ACT_BYTES,
-                                        dst4_h, inv_s_hf, g, nb64, K_blk);
+                                        dst4_h, inv_s_hf, g, nb64, K_blk, j->nonneg);
             continue;
         }
 
@@ -1512,19 +1518,48 @@ static inline uint32_t w8a8_claim_tile(atomic_uint *next, uint32_t idx,
     return striped + atomic_fetch_add_explicit(next, 1u, memory_order_relaxed);
 }
 
-/* Gather stores directly over the final FP16 tile in VTCM. The signed
- * max folds all sign-bit-set patterns to index zero. Mu is length minus one. */
-static __attribute__((noinline)) void oxn_hvx_w8a8_relu2_2tiles(
-        uint16_t *dst0, uint16_t *dst1, const uint8_t *lut) {
-    for (unsigned t = 0; t < (dst1 ? 2u : 1u); ++t) {
-        HVX_Vector *dst = (HVX_Vector *)(t ? dst1 : dst0);
-        #pragma unroll(4)
-        for (unsigned i = 0; i < 16u; ++i) {
-            HVX_Vector idx = Q6_Vh_vmax_VhVh(dst[i], Q6_V_vzero());
-            HVX_Vector off = Q6_Vh_vasl_VhR(idx, 1);
-            Q6_vgather_ARMVh(dst + i, (uintptr_t)lut, OXN_W8A8_LUT_BYTES - 1u, off);
+/* Gather from the final register value. Do not stage pre-activations in the edge. */
+static inline void gather_relu2(HVX_Vector *d, HVX_Vector h, const uint8_t *lut) {
+    const HVX_Vector off = Q6_Vh_vasl_VhR(Q6_Vh_vmax_VhVh(h, Q6_V_vzero()), 1);
+    Q6_vgather_ARMVh(d, (uintptr_t)lut, OXN_W8A8_LUT_BYTES - 1u, off);
+}
+
+static __attribute__((noinline)) void oxn_hvx_w8a8_combine_3pass_relu2(
+        float * restrict acc_qf32,
+        uint16_t * restrict dst0,
+        uint16_t * restrict dst1,
+        const uint8_t * restrict out0,
+        const uint8_t * restrict out1,
+        const uint8_t * restrict out2,
+        const float * restrict act_scales_64,
+        const float * restrict wt_scales_32,
+        int first_kblk, const uint8_t *lut) {
+    const HVX_Vector v_sw = hvx_vmem(wt_scales_32);
+    const HVX_Vector *p0  = (const HVX_Vector *)out0;
+    const HVX_Vector *p1  = (const HVX_Vector *)out1;
+    const HVX_Vector *p2  = (const HVX_Vector *)out2;
+    HVX_Vector *acc       = (HVX_Vector *)acc_qf32;
+
+    for (uint32_t tile = 0; tile < (dst1 ? 2u : 1u); ++tile) {
+        HVX_Vector *d = (HVX_Vector *)(tile ? dst1 : dst0);
+        #pragma clang loop unroll(disable)
+        for (uint32_t g = 0; g < 8u; ++g) {
+            HVX_Vector i0, i1, i2, i3, r0, r1, r2, r3;
+            const uint32_t q = tile * 8u + g;
+            const uint32_t m = q * 4u;
+            hvx_w8a8_unpack_3pass_4rows(p0[q], p1[q], p2[q], &i0, &i1, &i2, &i3);
+            w8a8_scale_quad(i0, i1, i2, i3, v_sw, act_scales_64, m, &r0, &r1, &r2, &r3);
+            if (!first_kblk) {
+                r0 = Q6_Vqf32_vadd_Vqf32Vqf32(r0, acc[m + 0u]);
+                r1 = Q6_Vqf32_vadd_Vqf32Vqf32(r1, acc[m + 1u]);
+                r2 = Q6_Vqf32_vadd_Vqf32Vqf32(r2, acc[m + 2u]);
+                r3 = Q6_Vqf32_vadd_Vqf32Vqf32(r3, acc[m + 3u]);
+            }
+            gather_relu2(&d[2u * g], Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(r1, r0)), lut);
+            gather_relu2(&d[2u * g + 1u], Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(r3, r2)), lut);
         }
     }
+    hvx_gather_sync(dst1 ? dst1 : dst0);
 }
 
 static __attribute__((noinline)) void w8a8_combine_worker(void *arg, uint32_t tid, uint32_t nw) {
@@ -1626,9 +1661,10 @@ static __attribute__((noinline)) void w8a8_combine_worker(void *arg, uint32_t ti
             oxn_hvx_w8a8_combine_2pass_out(acc, dst0, dst1, o0, o1, as, ws, j->shift, j->first_kblk);
         } else {
             const uint8_t *o2 = j->out2 + (size_t)idx * OXN_W8A8_OUT_BYTES;
-            oxn_hvx_w8a8_combine_3pass_out(acc, dst0, dst1, o0, o1, o2, as, ws, j->first_kblk);
-            if (dst0 && j->relu2_lut)
-                oxn_hvx_w8a8_relu2_2tiles(dst0, dst1, j->relu2_lut);
+            if (j->relu2_lut && dst0)
+                oxn_hvx_w8a8_combine_3pass_relu2(acc, dst0, dst1, o0, o1, o2, as, ws, j->first_kblk, j->relu2_lut);
+            else
+                oxn_hvx_w8a8_combine_3pass_out(acc, dst0, dst1, o0, o1, o2, as, ws, j->first_kblk);
         }
     }
 }
@@ -1765,9 +1801,9 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
         return OXN_GEMM_EALIGN;
     }
 
-    /* Layout and rotation determine packing. Readout, output order and
+    /* Layout, zero point and rotation determine packing. Readout, output order and
      * SwiGLU affect only the epilogue, so mixed siblings may share X. */
-    const uint32_t pack_flags = flags & (OXN_W8A8_F_FWHT64 | OXN_W8A8_F_X_TILES);
+    const uint32_t pack_flags = flags & (OXN_W8A8_F_FWHT64 | OXN_W8A8_F_X_TILES | OXN_W8A8_F_X_NONNEG);
     const int same_input = prev && prev->x == x_ddr && prev->t == T &&
                            prev->k == K && prev->k_blk == K_blk && prev->flags == pack_flags;
     if (prev) prev->x = NULL; /* Path B and multi-strip plans overwrite the prefix. */
@@ -1775,8 +1811,10 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
     const int ycol     = (flags & OXN_W8A8_F_YCOL) != 0u;
     const int use_fwht = (flags & OXN_W8A8_F_FWHT64) != 0u;
     const int two_pass = (flags & OXN_W8A8_F_2PASS) != 0u;
+    const int nonneg   = (flags & OXN_W8A8_F_X_NONNEG) != 0u;
     const int x_tiles  = (flags & OXN_W8A8_F_X_TILES) != 0u;
     const int swiglu   = (flags & OXN_W8A8_F_SWIGLU) != 0u;
+    if (nonneg && (!x_tiles || two_pass || use_fwht || K_blk > 256u)) return OXN_GEMM_EDIM;
     if (swiglu && (O % 64u)) return OXN_GEMM_EDIM;
     const uint32_t shift    = shift_plus_1 ? (shift_plus_1 - 1u) : oxn_w8a8_auto_shift(K_blk);
     const uint32_t n_passes = two_pass ? 2u : 3u;
@@ -2081,6 +2119,7 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
                     pj.nkt_blk       = nkt_blk;
                     pj.n_slots       = prep_slots;
                     pj.x_tiles       = x_tiles;
+                    pj.nonneg        = nonneg;
                     pj.use_fwht      = use_fwht;
                     pj.static_split  = (use_pool && !t0_hvx);
                     atomic_init(&pj.next_quad, 0u);
@@ -2111,7 +2150,7 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
                                                          bias_scratch, Rb64, Cb, nkt_blk, shift);
                     } else {
                         oxn_hmx_w8a8_dot_block_3pass_rec(o0, o1, o2, act_ub_blk, w_kb, rec_b,
-                                                         bias_scratch, Rb64, Cb, nkt_blk);
+                                                         bias_scratch, Rb64, Cb, nkt_blk, nonneg);
                     }
                     asm volatile("syncht" ::: "memory");
                     st->hmx_pcycles += w8a8_cycles() - h0;
@@ -2317,6 +2356,7 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
                 pj.nkt_blk       = nkt_blk;
                 pj.n_slots       = prep_slots;
                 pj.x_tiles       = x_tiles;
+                pj.nonneg        = nonneg;
                 pj.use_fwht      = use_fwht;
                 pj.static_split  = (use_pool && !t0_hvx);
                 atomic_init(&pj.next_quad, 0u);
@@ -2403,7 +2443,7 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
                                                          bias_scratch, Rb64, Cb, nkt_blk, shift);
                     } else {
                         oxn_hmx_w8a8_dot_block_3pass_rec(o0, o1, o2, act_kb, wbuf[wb], rec_b,
-                                                         bias_scratch, Rb64, Cb, nkt_blk);
+                                                         bias_scratch, Rb64, Cb, nkt_blk, nonneg);
                     }
                     asm volatile("syncht" ::: "memory");
                     st->hmx_pcycles += w8a8_cycles() - h0;

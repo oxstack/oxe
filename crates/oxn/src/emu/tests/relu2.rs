@@ -1,5 +1,5 @@
 use super::*;
-use crate::{CAPS_ALL, W8A8_F_RELU2T16, W8A8_LUT_BYTES};
+use crate::{CAPS_ALL, W8A8_F_RELU2T16, W8A8_F_X_NONNEG, W8A8_LUT_BYTES};
 
 fn squared_relu(bits: u16) -> u16 {
     let x = half_to_f32(bits);
@@ -46,12 +46,13 @@ fn reject_bad_flags_spans_caps_and_edges() {
         ..Default::default()
     };
     let aux = 32768;
-    let min = (crate::w8a8_vtcm_min(a.k, a.k_blk, a.flags) + W8A8_LUT_BYTES) as u32;
+    let min =
+        (crate::w8a8_vtcm_min(a.k, a.k_blk, a.flags) + W8A8_LUT_BYTES + crate::W8A8_LUT_PAD) as u32;
     for (extra, offset, cap, reason) in [
         (W8A8_F_SWIGLU, aux, 0, "FLAGS"),
         (W8A8_F_FWHT64, aux, 0, "FLAGS"),
         (W8A8_F_2PASS, aux, 0, "FLAGS"),
-        (0x80, aux, 0, "FLAGS"),
+        (0x100, aux, 0, "FLAGS"),
         (0, aux - 1, 0, "ALIGN"),
         (0, aux + 128, 0, "BOUNDS_W"),
         (0, 0xffff_ff80, 0, "BOUNDS_W"),
@@ -65,6 +66,32 @@ fn reject_bad_flags_spans_caps_and_edges() {
         let err = emu.gemm_w8a8_with_aux(0, &bad, offset).unwrap_err();
         assert!(err.contains(reason), "{err}");
     }
+    for (flags, k_blk) in [
+        (0, 256),
+        (W8A8_F_X_TILES | W8A8_F_FWHT64, 256),
+        (W8A8_F_X_TILES | W8A8_F_2PASS, 256),
+        (W8A8_F_X_TILES, 512),
+    ] {
+        let bad = GemmW8a8Args {
+            flags: flags | W8A8_F_X_NONNEG,
+            k: k_blk,
+            k_blk,
+            ..a
+        };
+        assert!(emu.gemm_w8a8(0, &bad).unwrap_err().contains("FLAGS"));
+    }
+    let unsigned = GemmW8a8Args {
+        flags: W8A8_F_X_TILES | W8A8_F_X_NONNEG,
+        ..a
+    };
+    let packed = BatchCmd::gemm_w8a8(&unsigned);
+    let mut signed = packed;
+    signed.a[10] &= !W8A8_F_X_NONNEG;
+    assert!(shared_activation(&packed, &packed));
+    assert!(!shared_activation(&packed, &signed));
+    emu.moe_caps &= !crate::CAP_W8A8_XU8;
+    assert!(emu.gemm_w8a8(0, &unsigned).unwrap_err().contains("FLAGS"));
+    emu.moe_caps |= crate::CAP_W8A8_XU8;
     let alias = GemmW8a8Args {
         y_slot: w.slot,
         y_off: aux,
@@ -110,6 +137,12 @@ fn reject_bad_flags_spans_caps_and_edges() {
         pair[i].a[word] = val;
         assert!(crate::ffn_edge_bytes(&pair, 8 << 20).is_none());
     }
+    let mut swiglu = [g, d];
+    swiglu[0].a[10] = W8A8_F_SWIGLU;
+    swiglu[1].a[7] = 2048;
+    assert!(crate::ffn_edge_bytes(&swiglu, 8 << 20).is_some());
+    swiglu[1].a[10] |= W8A8_F_X_NONNEG;
+    assert!(crate::ffn_edge_bytes(&swiglu, 8 << 20).is_none());
     let mut pair = [g, d];
     for cmd in &mut pair {
         cmd.a[6] = 288;
@@ -119,13 +152,21 @@ fn reject_bad_flags_spans_caps_and_edges() {
 
 #[test]
 fn resident_pair_matches_standalone_w1_squared_relu_w2() {
-    check_pair(crate::w8a8_relu2t16_lut(), squared_relu);
-    check_pair(crate::w8a8_clamp16_squared_lut(), hard_clamp);
+    check_pair(crate::w8a8_relu2t16_lut(), Some(squared_relu));
+    check_pair(crate::w8a8_clamp16_squared_lut(), Some(hard_clamp));
 }
 
-fn check_pair(lut: Vec<u8>, activate: fn(u16) -> u16) {
-    const K: usize = 768;
-    const O: usize = 4096;
+const K: usize = 768;
+const O: usize = 4096;
+
+// Deterministic synthetic fixture. Use original weights for the FP32 reference
+// so both weight and activation quantization contribute to the measured error.
+#[test]
+fn signed_vs_unsigned_fp32_cosine() {
+    check_pair(crate::w8a8_relu2t16_lut(), None);
+}
+
+fn check_pair(lut: Vec<u8>, activate: Option<fn(u16) -> u16>) {
     const B: usize = 256;
     let mut emu = Emu::with_moe_caps(8 << 20, 1, CAPS_ALL);
     let mut seed = 145;
@@ -133,10 +174,10 @@ fn check_pair(lut: Vec<u8>, activate: fn(u16) -> u16) {
         let weights: Vec<_> = (0..o * k).map(|_| rand_f(&mut seed, 0.25)).collect();
         let mut bytes = vec![0; w8a8_weight_bytes(o as u32, k as u32, B as u32)];
         crate::wfmt::pack_w8a8_from_f32(&mut bytes, &weights, o, k, B, false);
-        bytes
+        (bytes, weights)
     };
-    let mut first = weights(O, K);
-    let second = weights(K, O);
+    let (mut first, up) = weights(O, K);
+    let (second, down) = weights(K, O);
     let aux = first.len() as u32;
     first.extend(lut);
     let mut upload = |data: &[u8]| {
@@ -155,7 +196,12 @@ fn check_pair(lut: Vec<u8>, activate: fn(u16) -> u16) {
         .map(|_| f32_to_half(rand_f(&mut seed, 3.0)))
         .collect();
     write_u16(&x, 0, &input);
-    for t in [64, 128, 256] {
+    let sizes: &[usize] = if activate.is_some() {
+        &[64, 128, 256]
+    } else {
+        &[256]
+    };
+    for &t in sizes {
         let g = GemmW8a8Args {
             x_slot: x.slot,
             w_slot: w1.slot,
@@ -175,6 +221,40 @@ fn check_pair(lut: Vec<u8>, activate: fn(u16) -> u16) {
             flags: W8A8_F_X_TILES,
             ..g
         };
+        let run = |emu: &mut Emu, d: &GemmW8a8Args| {
+            let pair = [BatchCmd::gemm_w8a8_relu2(&g, aux), BatchCmd::gemm_w8a8(d)];
+            assert_eq!(crate::ffn_edge_bytes(&pair, 8 << 20), Some(2 * t * O));
+            // SAFETY: two aligned 64-byte wire records fit the 4 KiB command slot.
+            unsafe { std::ptr::copy_nonoverlapping(pair.as_ptr(), cmd.ptr.cast(), 2) };
+            let poison = vec![0x7e01; t * O];
+            write_u16(&mid, 0, &poison);
+            write_u16(&y, 0, &vec![0; t * K]);
+            emu.batch(
+                0,
+                &BatchArgs {
+                    cmd_slot: cmd.slot,
+                    cmd_off: 0,
+                    count: 2,
+                    flags: crate::BATCH_F_VTCM_FFN,
+                },
+            )
+            .unwrap();
+            assert_eq!(read_u16(&mid, 0, t * O), poison);
+            assert!(emu.ffn_edge.is_none());
+            read_u16(&y, 0, t * K)
+        };
+        let Some(activate) = activate else {
+            let signed = run(&mut emu, &d);
+            let unsigned = run(
+                &mut emu,
+                &GemmW8a8Args {
+                    flags: d.flags | W8A8_F_X_NONNEG,
+                    ..d
+                },
+            );
+            check_cosines(&input, &up, &down, &signed, &unsigned);
+            return;
+        };
         emu.gemm_w8a8(0, &g).unwrap();
         let reference: Vec<_> = read_u16(&mid, 0, t * O).into_iter().map(activate).collect();
         assert!(reference.contains(&0) && reference.iter().any(|&v| v != 0));
@@ -192,25 +272,53 @@ fn check_pair(lut: Vec<u8>, activate: fn(u16) -> u16) {
         emu.gemm_w8a8(0, &d).unwrap();
         let expected = read_u16(&y, 0, t * K);
         assert!(expected.iter().any(|&v| v != 0));
-        let pair = [BatchCmd::gemm_w8a8_relu2(&g, aux), BatchCmd::gemm_w8a8(&d)];
-        assert_eq!(crate::ffn_edge_bytes(&pair, 8 << 20), Some(2 * t * O));
-        // SAFETY: two aligned 64-byte wire records fit the 4 KiB command slot.
-        unsafe { std::ptr::copy_nonoverlapping(pair.as_ptr(), cmd.ptr.cast(), 2) };
-        let poison = vec![0x7e01; t * O];
-        write_u16(&mid, 0, &poison);
-        write_u16(&y, 0, &vec![0; t * K]);
-        emu.batch(
-            0,
-            &BatchArgs {
-                cmd_slot: cmd.slot,
-                cmd_off: 0,
-                count: 2,
-                flags: crate::BATCH_F_VTCM_FFN,
-            },
-        )
-        .unwrap();
-        assert_eq!(read_u16(&mid, 0, t * O), poison);
-        assert_eq!(read_u16(&y, 0, t * K), expected);
-        assert!(emu.ffn_edge.is_none());
+        assert_eq!(run(&mut emu, &d), expected);
     }
+}
+
+fn check_cosines(input: &[u16], up: &[f32], down: &[f32], signed: &[u16], unsigned: &[u16]) {
+    assert_eq!(input.len(), 256 * K);
+    let dot = |x: &[f32], w: &[f32]| x.iter().zip(w).map(|(a, b)| a * b).sum::<f32>();
+    let mut scores = [Vec::new(), Vec::new()];
+    for (m, row) in input.as_chunks::<K>().0.iter().enumerate() {
+        let x: Vec<_> = row.iter().copied().map(half_to_f32).collect();
+        let hidden: Vec<_> = up
+            .as_chunks::<K>()
+            .0
+            .iter()
+            .map(|w| {
+                let u = (16.0 * (dot(&x, w) / 16.0).tanh()).max(0.0);
+                u * u
+            })
+            .collect();
+        let reference: Vec<_> = down
+            .as_chunks::<O>()
+            .0
+            .iter()
+            .map(|w| dot(&hidden, w))
+            .collect();
+        for (values, rows) in [signed, unsigned].into_iter().zip(&mut scores) {
+            let (mut xy, mut xx, mut yy) = (0.0, 0.0, 0.0);
+            for (n, &v) in reference.iter().enumerate() {
+                let tile = (m / 32) * (K / 32) + n / 32;
+                let a = f64::from(half_to_f32(values[tile * TILE_ELMS + tile_idx(m, n)]));
+                let b = f64::from(v);
+                xy += a * b;
+                xx += a * a;
+                yy += b * b;
+            }
+            rows.push(xy / (xx * yy).sqrt());
+        }
+    }
+    let stats = scores.map(|rows| {
+        assert!(rows.iter().all(|s| s.is_finite()));
+        (
+            rows.iter().copied().fold(1.0, f64::min),
+            rows.iter().sum::<f64>() / rows.len() as f64,
+        )
+    });
+    for (mode, (min, mean)) in ["signed", "X_NONNEG"].into_iter().zip(stats) {
+        eprintln!("{mode} min={min:.9} mean={mean:.9}");
+    }
+    assert!(stats[1].0 >= 0.9999 && stats[1].1 > stats[0].1);
 }

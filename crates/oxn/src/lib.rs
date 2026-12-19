@@ -99,7 +99,8 @@ pub const CAP_STREAM: u32 = 1 << 18;
 /// Packed dense W4 records on the integer GEMM command, independent of MoE.
 pub const CAP_GEMM_W4A8: u32 = 1 << 19;
 pub const CAP_W8A8_RELU2: u32 = 1 << 20;
-pub const CAPS_ALL: u32 = 0x1fffff;
+pub const CAP_W8A8_XU8: u32 = 1 << 21;
+pub const CAPS_ALL: u32 = 0x3fffff;
 
 /// `OXN_OP_HC_CHAIN` flags (`HcChainArgs::flags`).
 pub const HC_F_YCOL: u32 = 0;
@@ -403,7 +404,10 @@ pub const W8A8_F_SWIGLU: u32 = 0x10;
 pub const W8A8_F_W4: u32 = 0x20;
 /// Apply a W-slot FP16 lookup table after the final three-pass readout.
 pub const W8A8_F_RELU2T16: u32 = 0x40;
-pub const W8A8_F_KNOWN: u32 = 0x7f;
+/// Unsigned zero-point-zero tiled activations for three-pass blocks up to 256.
+pub const W8A8_F_X_NONNEG: u32 = 0x80;
+pub const W8A8_F_KNOWN: u32 = 0xff;
+const W8A8_LUT_PAD: usize = 63488;
 pub const W8A8_AUX_OFF: usize = 13;
 pub const W8A8_LUT_BYTES: usize = 65536;
 
@@ -777,7 +781,7 @@ fn ffn_edge_bytes(cmds: &[BatchCmd], vtcm: u32) -> Option<usize> {
     let (g, d) = (&gate.a, &down.a);
     let activations = W8A8_F_SWIGLU | W8A8_F_RELU2T16;
     let (factor, lut) = match g[10] & (activations | W8A8_F_YCOL) {
-        W8A8_F_SWIGLU => (2, 0),
+        W8A8_F_SWIGLU if d[10] & W8A8_F_X_NONNEG == 0 => (2, 0),
         W8A8_F_RELU2T16 => (1, W8A8_LUT_BYTES as u64),
         _ => return None,
     };
