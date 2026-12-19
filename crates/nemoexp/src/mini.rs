@@ -2298,3 +2298,118 @@ fn expert_overlap_read_error_resets_session() {
     );
     assert!(e.bank == plain.bank && e.graph.kv == plain.graph.kv);
 }
+
+#[test]
+fn subset_head_matches_full_bits_and_ties() {
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    for mode in [Q8, Q4HadHead, Q45Had] {
+        let e = model(dir.path(), 80, mode);
+        let head = &e.graph.shared.plan.root.m["output"];
+        assert!(head.supports_subset());
+        let mut scratch = weights::SubsetScratch::new(S.d, 8);
+        let mut list = AdaptiveDraftShortlist::new(head, 8);
+        list.observe(&[15, 12, 13]);
+        for scale in [1., -1., 0.] {
+            let x = vec![(0..S.d)
+                .map(|i| scale * ((i * 37 % 23) as f32 - 9.))
+                .collect()];
+            let full = head.apply(&x).pop().unwrap();
+            head.project_subset(&x[0], &[0, 3], &mut scratch);
+            let expected = [&full[..4], &full[12..]].concat();
+            assert_eq!(bits(&scratch.scores), bits(&expected), "{mode:?}");
+            let i = winner(&expected);
+            let got = list.argmax_subset(head, &x[0]).unwrap();
+            assert_eq!(got, if i < 4 { i } else { i + 8 });
+            if scale == 0. {
+                assert_eq!(got, 0);
+            }
+        }
+    }
+}
+
+#[test]
+fn adaptive_rejection_then_greedy_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let gg = dir.path().join("mini.gguf");
+    let (_, mut b) = fixtures();
+    // Keep the miniature backbone but exercise every production vocabulary ID.
+    let shape = Shape {
+        vocab: NANO.vocab,
+        ..S
+    };
+    let embedding = b.get_mut("token_embd.weight").unwrap();
+    embedding.0[0] = shape.vocab;
+    embedding.2 = embedding.2.repeat(shape.vocab / S.vocab);
+    let head = b.get_mut("output.weight").unwrap();
+    head.0[0] = shape.vocab;
+    head.2 = vec![0; (shape.vocab - 1) * S.d * 4];
+    head.2.extend(floats(&[1.; S.d]));
+    write_gg(&gg, b);
+    let (files, desc) = weights::Files::open(&gg).unwrap();
+    let plan = files.plan(&desc, shape, true, Q45Had).unwrap();
+    let mut e = Engine::new(
+        (plan, 256),
+        shape,
+        32,
+        INITIAL_DEPTH,
+        pool(&[]).unwrap(),
+        false,
+        || Some(u64::MAX),
+    )
+    .unwrap();
+    let mut plain = e.shared().new_session().unwrap();
+    let head = &e.graph.shared.plan.root.m["output"];
+    for budget in [0, 32768] {
+        assert!(AdaptiveDraftShortlist::with_budget(head, budget)
+            .unwrap()
+            .is_none());
+    }
+    assert!(AdaptiveDraftShortlist::configured(head, true)
+        .unwrap()
+        .is_none());
+    assert!(AdaptiveDraftShortlist::with_budget(head, 8193).is_err());
+    e.adaptive = AdaptiveDraftShortlist::with_budget(head, 1).unwrap();
+    e.graph.stats.detail = true;
+    e.draft_conf = 0.;
+    let prompt = [1, 2, 65539];
+    let mut next = winner(&plain.prefill(&prompt).unwrap());
+    assert_eq!(next, 262143);
+    e.prefill(&prompt).unwrap();
+    // A restored prefix has token history but no cached verifier candidates.
+    e.restore(&e.snapshot()).unwrap();
+    assert!(e.adaptive.as_ref().unwrap().contains(65536));
+    assert!(!e.adaptive.as_ref().unwrap().contains(next));
+    let mut accepted = 0;
+    for step in 0..4 {
+        // Force an immediate re-probe independent of the wall-time controller.
+        e.depth = INITIAL_DEPTH;
+        let (extra, rows) = e.burst(next, &[], 3).unwrap();
+        if step == 0 {
+            assert!(extra.is_empty());
+            let stats = &e.graph.stats;
+            assert_eq!(stats.first_reject_outside_draft_vocab, 1);
+            assert_eq!(stats.mtp_draft_vocab_rows, 3 * 8192);
+            assert_eq!(stats.verify_bursts, 1);
+            assert_eq!(stats.verify_rows_total, 4);
+            assert_eq!(stats.verify_cold_misses_total, stats.decode_misses);
+            assert_eq!(
+                stats.verify_by_width[3],
+                [1, stats.verify_unique_experts_total, stats.decode_misses]
+            );
+            assert!((28 * 10..=28 * 16).contains(&stats.verify_unique_experts_total));
+            assert!(e.adaptive.as_ref().unwrap().contains(next));
+        }
+        accepted += extra.len();
+        assert_eq!(rows.len(), extra.len() + 1);
+        for (id, row) in std::iter::once(next).chain(extra).zip(rows) {
+            assert_eq!(id, next);
+            let reference = plain.decode(id).unwrap();
+            assert_eq!(bits(&row), bits(&reference));
+            next = winner(&reference);
+        }
+        assert_eq!(e.tokens(), plain.tokens());
+        assert!(e.bank == plain.bank);
+    }
+    assert!(accepted > 0);
+}

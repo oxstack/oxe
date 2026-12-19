@@ -158,7 +158,7 @@ impl<const B: usize> Inputs<'_, B> {
             .for_each(|(i, dst)| self.tile::<Q5>(w, 4 * i, dst));
         buffers.finish(flat, B)
     }
-    fn tile<const Q5: bool>(&self, w: &[u8], offset: usize, dst: &mut [[f32; B]]) {
+    pub(crate) fn tile<const Q5: bool>(&self, w: &[u8], offset: usize, dst: &mut [[f32; B]]) {
         #[cfg(target_arch = "aarch64")]
         let neon = crate::q8::use_dotprod();
 
