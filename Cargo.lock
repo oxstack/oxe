@@ -2356,6 +2356,8 @@ name = "nemoexp"
 version = "0.9.2"
 dependencies = [
  "blake3",
+ "bytemuck",
+ "crc32fast",
  "gguf",
  "half",
  "int8-gemm",
