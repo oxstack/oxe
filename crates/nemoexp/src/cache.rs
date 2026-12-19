@@ -530,6 +530,7 @@ impl Cache {
         let arena = &mut self.arena.as_mut().unwrap()[self.base..][..self.capacity * self.stride];
         (self.stq.as_deref_mut().unwrap(), arena)
     }
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn stq_sum(
         &mut self,
         b: usize,
@@ -538,6 +539,7 @@ impl Cache {
         latent: &[crate::Row],
         reuse: bool,
         stats: &mut crate::stats::Stats,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<crate::Batch> {
         let mut sum = if reuse {
             self.decode.reset_sum(latent.len());
@@ -547,7 +549,7 @@ impl Cache {
         };
         let start = Instant::now();
         let (store, arena) = self.stq_ring();
-        if let Err(err) = store.run(arena, b, ids, weights, latent, &mut sum, stats) {
+        if let Err(err) = store.run(arena, b, ids, weights, latent, &mut sum, stats, cancel) {
             if reuse {
                 self.decode.sum = sum;
             }

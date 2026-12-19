@@ -47,6 +47,9 @@
 .endif
     sli \prev\().16b,\cur\().16b,#1
     tbl v31.16b,{v24.16b},\prev\().16b
+.if \m == 0
+    sparse_add \lane
+.else
     sdot v16.4s,v31.16b,v0.4b[\lane]
 .if \m >= 4
     sdot v17.4s,v31.16b,v1.4b[\lane]
@@ -58,6 +61,7 @@
     sdot v21.4s,v31.16b,v5.4b[\lane]
     sdot v22.4s,v31.16b,v6.4b[\lane]
     sdot v23.4s,v31.16b,v7.4b[\lane]
+.endif
 .endif
 .endm
 .macro kernel m, rate
@@ -113,4 +117,90 @@ oxe_stq_\m\()_\rate:
     kernel \width,4
     kernel \width,5
     kernel \width,6
+.endr
+
+// x0: one column of 128-weight tiles, x1: active row offsets (bytes),
+// x2: output base, x3: LUT, x4: compact h, x5: active count, x6: tiles.
+// Keep the trellis state live across steps. Each TBL serves every active row.
+.macro sparse_expand a,b,c,d
+    sshll v16.8h,v31.8b,#0
+    sshll2 v17.8h,v31.16b,#0
+    sshll \a\().4s,v16.4h,#0
+    sshll2 \b\().4s,v16.8h,#0
+    sshll \c\().4s,v17.4h,#0
+    sshll2 \d\().4s,v17.8h,#0
+    scvtf \a\().4s,\a\().4s
+    scvtf \b\().4s,\b\().4s
+    scvtf \c\().4s,\c\().4s
+    scvtf \d\().4s,\d\().4s
+.endm
+
+.macro sparse_add lane
+    // Decode adjacent steps in pairs. Keep the first 16 floats in
+    // v6/v7/v22/v23 so both steps share the row lookup and scale.
+.if (\lane & 1) == 0
+    sparse_expand v6,v7,v22,v23
+.else
+    sparse_expand v18,v19,v20,v21
+    mov x7,#0
+1:
+    ldr x9,[x1,x7,lsl #3]
+    ldr s4,[x4,x7,lsl #2]
+    add x9,x2,x9
+    fmul s4,s4,s5
+    ldp q0,q1,[x9]
+    ldp q2,q3,[x9,#32]
+    add x7,x7,#1
+    fmla v0.4s,v6.4s,v4.s[0]
+    fmla v1.4s,v7.4s,v4.s[0]
+    fmla v2.4s,v22.4s,v4.s[0]
+    fmla v3.4s,v23.4s,v4.s[0]
+    stp q0,q1,[x9]
+    stp q2,q3,[x9,#32]
+    ldp q0,q1,[x9,#64]
+    ldp q2,q3,[x9,#96]
+    fmla v0.4s,v18.4s,v4.s[0]
+    fmla v1.4s,v19.4s,v4.s[0]
+    fmla v2.4s,v20.4s,v4.s[0]
+    fmla v3.4s,v21.4s,v4.s[0]
+    cmp x7,x5
+    stp q0,q1,[x9,#64]
+    stp q2,q3,[x9,#96]
+    b.lo 1b
+    add x2,x2,#128
+.endif
+.endm
+
+.macro sparse rate
+.p2align 4
+.global oxe_stq_column_\rate
+oxe_stq_column_\rate:
+    ldr q24,[x3]
+    movi v29.16b,#3
+    movi v30.16b,#4
+2:
+    ldr h5,[x0],#2
+    fcvt s5,h5
+    movi v27.16b,#0
+.if \rate == 5
+    ldr d26,[x0,#32]
+    ushr v31.8b,v26.8b,#4
+    ins v26.d[1],v31.d[0]
+.elseif \rate == 6
+    ldr q26,[x0,#32]
+.endif
+.irp off,0,16
+    ldr q25,[x0,#\off]
+    step 0,\rate,0,(\off/4+0),v27,v28
+    step 0,\rate,1,(\off/4+1),v28,v27
+    step 0,\rate,2,(\off/4+2),v27,v28
+    step 0,\rate,3,(\off/4+3),v28,v27
+.endr
+    add x0,x0,#(8*\rate)
+    subs x6,x6,#1
+    b.ne 2b
+    ret
+.endm
+.irp rate,4,5,6
+    sparse \rate
 .endr

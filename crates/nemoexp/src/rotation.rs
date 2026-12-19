@@ -78,6 +78,45 @@ pub(crate) fn reference(x: &mut [f32]) {
     }
 }
 
+// R^T = D H. The normalized butterfly is symmetric.
+pub(crate) fn inverse(x: &mut [f32]) {
+    assert!(x.len().is_multiple_of(128));
+    let signs = &SIGNS[..x.len()];
+    #[cfg(nemo_asm)]
+    if !x.is_empty() {
+        unsafe extern "C" {
+            fn nemo_inverse_128(x: *mut f32, signs: *const f32, blocks: usize, norm: f32);
+        }
+        // SAFETY: positive whole 128-element blocks, matching immutable signs.
+        unsafe {
+            nemo_inverse_128(
+                x.as_mut_ptr(),
+                signs.as_ptr(),
+                x.len() / 128,
+                128f32.sqrt().recip(),
+            )
+        }
+    }
+    #[cfg(not(nemo_asm))]
+    {
+        transform::<128>(x);
+        for (v, sign) in x.iter_mut().zip(signs) {
+            *v *= sign;
+        }
+    }
+}
+
+#[test]
+fn inverse_round_trip() {
+    let original: Vec<_> = (0..crate::NANO.latent).map(|i| (i as f32).sin()).collect();
+    let mut x = original.clone();
+    rotate(&mut x);
+    inverse(&mut x);
+    for (a, b) in x.iter().zip(original) {
+        assert!((a - b).abs() < 1e-6);
+    }
+}
+
 #[cfg(any(test, not(nemo_asm)))]
 fn transform<const N: usize>(x: &mut [f32]) {
     for block in x.as_chunks_mut::<N>().0 {

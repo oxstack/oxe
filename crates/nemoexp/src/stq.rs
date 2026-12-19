@@ -1,9 +1,10 @@
-//! OXSTQ1 routed weights. Rates are in half bits per weight.
+//! OXSTQ1 and OXSTQ2 routed weights. Rates are in half bits per weight.
 use crate::{mxfp4, rotation, Result};
 use half::f16;
 use rayon::prelude::*;
 
 mod kernel;
+mod sparse;
 #[cfg(test)]
 use kernel::decode;
 pub use kernel::{dot, Rate};
@@ -188,6 +189,7 @@ struct Down {
     zeros: usize,
 }
 
+#[derive(Default)]
 struct Scratch {
     down: Vec<Down>,
     rows: Vec<f32>,
@@ -196,6 +198,12 @@ struct Scratch {
     outputs: Vec<f32>,
 }
 impl Scratch {
+    fn outputs_only() -> Self {
+        Self {
+            outputs: vec![0.; 80 * NANO.latent],
+            ..Self::default()
+        }
+    }
     fn new() -> Self {
         let n = 10 * NANO.hidden;
         Self {
@@ -209,7 +217,7 @@ impl Scratch {
             rows: vec![0.; n],
             q: vec![[0; 32]; n / 32],
             factors: vec![0.; n / 32],
-            outputs: vec![0.; 80 * crate::NANO.latent],
+            ..Self::outputs_only()
         }
     }
     fn project(&mut self, rate: Rate, w: &[u8], cols: usize, m: usize) {
@@ -366,6 +374,12 @@ use std::{
     path::Path,
 };
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Format {
+    Stq1,
+    Stq2,
+}
+const MAGIC2: &[u8] = b"OXSTQ2\0\x01";
 const MAGIC: &[u8] = b"OXSTQ1\0\x01";
 const WEIGHTS: usize = 2 * NANO.latent * NANO.hidden;
 const KEYS: usize = 41 * NANO.experts;
@@ -431,15 +445,43 @@ fn header(plan: &Plan) -> Vec<u8> {
 /// Stream a Nano GGUF or safetensors checkpoint to a new local pack.
 /// Mixed targets rank experts by energy in a separate bounded pass.
 pub fn convert(checkpoint: &Path, output: &Path, target: Target) -> Result<()> {
+    convert_format(checkpoint, output, target, Format::Stq1)
+}
+
+pub fn convert_format(
+    checkpoint: &Path,
+    output: &Path,
+    target: Target,
+    format: Format,
+) -> Result<()> {
     let plan = Files::stq_source(checkpoint)?;
     let source = |k: usize| plan.blocks[k / NANO.experts].1.experts[k % NANO.experts].raw();
-    write_pack(&plan, output, target, source)
+    write_pack(&plan, output, target, format, source)
+}
+
+/// Supply rates by (block, expert) from an external sensitivity profile.
+/// The callback must return a rate for every routed trunk and MTP record.
+pub fn convert_with_rates(
+    checkpoint: &Path,
+    output: &Path,
+    format: Format,
+    rate: impl Fn(usize, usize) -> Result<Rate>,
+) -> Result<()> {
+    let plan = Files::stq_source(checkpoint)?;
+    write_records(
+        &plan,
+        output,
+        format,
+        |k| rate(k / NANO.experts, k % NANO.experts),
+        |k| plan.blocks[k / NANO.experts].1.experts[k % NANO.experts].raw(),
+    )
 }
 
 fn write_pack(
     plan: &Plan,
     output: &Path,
     target: Target,
+    format: Format,
     source: impl Fn(usize) -> Result<Vec<u8>>,
 ) -> Result<()> {
     let mut scores = Vec::new();
@@ -449,7 +491,20 @@ fn write_pack(
         }
     }
     let rates = allocation(target, &mut scores);
+    write_records(plan, output, format, |k| Ok(rates[k]), source)
+}
+
+fn write_records(
+    plan: &Plan,
+    output: &Path,
+    format: Format,
+    rate: impl Fn(usize) -> Result<Rate>,
+    source: impl Fn(usize) -> Result<Vec<u8>>,
+) -> Result<()> {
     let mut h = header(plan);
+    if format == Format::Stq2 {
+        h[..8].copy_from_slice(MAGIC2);
+    }
     let mut tmp = tempfile::NamedTempFile::new_in(output.parent().unwrap_or(Path::new(".")))
         .map_err(io_error)?;
     tmp.seek(SeekFrom::Start(
@@ -457,8 +512,20 @@ fn write_pack(
     ))
     .map_err(io_error)?;
     for k in keys(plan) {
-        let rate = rates[k];
-        let packed = encode(&source(k)?, rate, NANO.latent, NANO.hidden)?;
+        let rate = rate(k)?;
+        let raw = source(k)?;
+        if raw.len() != WEIGHTS / 32 * 17 {
+            return Err("invalid STQ source size".into());
+        }
+        let packed = match format {
+            Format::Stq1 => encode(&raw, rate, NANO.latent, NANO.hidden)?,
+            Format::Stq2 => {
+                let (up, down) = raw.split_at(raw.len() / 2);
+                let mut bytes = pack_matrix(rate, up, NANO.latent)?;
+                bytes.extend(sparse::pack(rate, down)?);
+                bytes
+            }
+        };
         h.push(rate as u8);
         h.extend(blake3::hash(&packed).as_bytes());
         tmp.write_all(&packed).map_err(io_error)?;
@@ -484,6 +551,7 @@ pub(crate) struct Store {
     file: File,
     entries: Vec<Option<Entry>>,
     scratch: Scratch,
+    columns: Vec<sparse::Worker>,
     fifo: std::collections::VecDeque<(usize, usize)>,
     cursor: usize,
     used: usize,
@@ -501,8 +569,13 @@ impl Store {
         let mut checksum = [0; 32];
         file.read_exact(&mut h).map_err(io_error)?;
         file.read_exact(&mut checksum).map_err(io_error)?;
-        if count == 0 || !h.starts_with(&header(plan)) || blake3::hash(&h).as_bytes() != &checksum {
-            return Err("invalid OXSTQ1 header or checkpoint".into());
+        let sparse = h.starts_with(MAGIC2);
+        let mut expected = header(plan);
+        if sparse {
+            expected[..8].copy_from_slice(MAGIC2);
+        }
+        if count == 0 || !h.starts_with(&expected) || blake3::hash(&h).as_bytes() != &checksum {
+            return Err("invalid STQ header or checkpoint".into());
         }
         let mut entries: Vec<_> = (0..KEYS).map(|_| None).collect();
         let start = h.len() + 32;
@@ -525,16 +598,28 @@ impl Store {
                 .ok_or("STQ size overflow")?;
         }
         if file.metadata().map_err(io_error)?.len() != offset as u64 {
-            return Err("wrong OXSTQ1 length".into());
+            return Err("wrong STQ length".into());
         }
         let mut hash = blake3::Hasher::new();
         hash.update(&plan.fingerprint);
         hash.update(&checksum);
         plan.fingerprint = *hash.finalize().as_bytes();
+        // Keep the index, FIFO and panels inside open_stq's 4 MiB reserve.
+        // Sparse workers only share the rank-ordered output staging area.
+        drop(h);
         Ok(Self {
             file,
             entries,
-            scratch: Scratch::new(),
+            scratch: if sparse {
+                Scratch::outputs_only()
+            } else {
+                Scratch::new()
+            },
+            columns: if sparse {
+                (0..10).map(|_| sparse::Worker::new()).collect()
+            } else {
+                Vec::new()
+            },
             fifo: std::collections::VecDeque::with_capacity(count),
             cursor: 0,
             used: 0,
@@ -602,8 +687,16 @@ impl Store {
         let e = self.entries[k].as_mut().unwrap();
         let dst = &mut arena[pos..pos + size];
         self.file.read_exact_at(dst, e.offset).map_err(io_error)?;
+        let (rows, columns) = dst.split_at(if self.columns.is_empty() {
+            size
+        } else {
+            size / 2
+        });
         if blake3::hash(dst).as_bytes() != &e.hash
-            || dst.chunks_exact(e.rate.tile()).any(|t| {
+            || columns
+                .chunks_exact(rate.bytes() + 2)
+                .any(|t| !f16::from_le_bytes([t[0], t[1]]).is_finite())
+            || rows.chunks_exact(e.rate.tile()).any(|t| {
                 t[..8]
                     .as_chunks::<2>()
                     .0
@@ -710,11 +803,29 @@ impl Store {
         latent: &[crate::Row],
         sum: &mut [crate::Row],
         stats: &mut crate::stats::Stats,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<()> {
-        for (batch, x) in latent.chunks(8).enumerate() {
+        for_each_group(latent, cancel, |batch, x| {
             let start = batch * 80;
             let group = &ids[start..][..x.len() * 10];
             stats.activations += (group.len() * NANO.hidden) as u64;
+            if !self.columns.is_empty() {
+                self.sparse_group(arena, block, group, x, stats)?;
+                for (token, dst) in sum[batch * 8..][..x.len()].iter_mut().enumerate() {
+                    let mut rotated = [0.; NANO.latent];
+                    for rank in token * 10..token * 10 + 10 {
+                        let row = &self.scratch.outputs[rank * NANO.latent..][..NANO.latent];
+                        for (a, v) in rotated.iter_mut().zip(row) {
+                            *a += weights[start + rank] * v;
+                        }
+                    }
+                    rotation::inverse(&mut rotated);
+                    for (a, v) in dst.iter_mut().zip(rotated) {
+                        *a += v;
+                    }
+                }
+                return Ok(());
+            }
             if x.len() == 1 {
                 let s = &mut self.scratch;
                 s.rows[..NANO.latent].copy_from_slice(&x[0]);
@@ -752,9 +863,21 @@ impl Store {
                     *dst += weights[start + i] * v;
                 }
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
+}
+
+fn for_each_group(
+    latent: &[crate::Row],
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    mut process: impl FnMut(usize, &[crate::Row]) -> Result<()>,
+) -> Result<()> {
+    for (batch, rows) in latent.chunks(8).enumerate() {
+        crate::graph::check_cancel(cancel)?;
+        process(batch, rows)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
