@@ -961,8 +961,8 @@ fn cold_winner_rejects_hot_proposal() {
     assert!(extra.is_empty());
     assert_eq!(e.counters(), (3, 0));
     assert_eq!(e.graph.stats.first_reject_outside_draft_vocab, 1);
-    assert_eq!(e.graph.stats.proposals, [1; 3]);
-    assert_eq!(e.graph.stats.accepts, [0; 3]);
+    assert_eq!(e.graph.stats.proposals, [1, 1, 1, 0, 0, 0, 0]);
+    assert_eq!(e.graph.stats.accepts, [0; 7]);
     assert_eq!(winner(&rows[0]), 15);
     assert_eq!(bits(&rows[0]), bits(&plain.prefill(&[0]).unwrap()));
     assert!(e.bank == plain.bank);
@@ -1505,7 +1505,7 @@ fn zero_depth_skips_mtp_and_recycles_logits() {
         assert_eq!(plain.graph.stats.shared_ffn, [0, 0]);
         assert!(spec.graph.stats.shared_ffn[1] > 0 && spec.graph.stats.dense_ffn[1] > 0);
         assert!(spec.graph.stats.outside >= spec.graph.stats.head);
-        assert_eq!(spec.graph.stats.accepts, [1; 3]);
+        assert_eq!(spec.graph.stats.accepts, [1, 1, 1, 0, 0, 0, 0]);
         spec.rewind(1).unwrap();
         assert_eq!(spec.graph.stats.committed, 5);
     }
@@ -1930,8 +1930,8 @@ fn fused_verify_and_rewind_match_serial_state() {
         assert_eq!(extra, vec![0; 3 + accepted]);
         assert_eq!(rows.len(), 4 + accepted);
         let stats = &spec.graph.stats;
-        assert_eq!(stats.proposals, [1; 3]);
-        assert_eq!(stats.accepts, [1; 3]);
+        assert_eq!(stats.proposals, [1, 1, 1, 0, 0, 0, 0]);
+        assert_eq!(stats.accepts, [1, 1, 1, 0, 0, 0, 0]);
         assert_eq!(stats.fused_mtp_sam_drafts, 4);
         assert_eq!(stats.fused_mtp_sam_accepted, accepted as u64);
         let mut plain = spec.shared().new_session().unwrap();
@@ -2388,7 +2388,8 @@ fn expert_overlap_read_error_resets_session() {
     use crate::cache::{Source, Span};
     let dir = tempfile::tempdir().unwrap();
     write_st(dir.path(), fixtures().0);
-    let mut e = overlap_model(dir.path(), Q8, 80, 4, true);
+    let mut e = overlap_model(dir.path(), Q8, 100, 4, true);
+    Arc::get_mut(&mut e.graph.shared).unwrap().prefix_enabled = true;
     let mut plain = overlap_model(dir.path(), Q8, 80, 4, false);
     // Give only the first routed block a short file after span validation.
     let path = dir.path().join("short");
@@ -2410,6 +2411,15 @@ fn expert_overlap_read_error_resets_session() {
     assert!(e.decode(1).is_err());
     assert!(e.tokens().is_empty() && e.last.is_empty());
     assert!(e.bank == plain.bank && e.graph.kv == plain.graph.kv);
+    // Load a nonempty base without warming the broken routed block.
+    plain.prefill(&[1, 2]).unwrap();
+    let before = checkpoint(&plain);
+    e.load_state(&mut before.as_slice(), 2).unwrap();
+    assert!(e.burst(0, &[0], 1).is_err());
+    assert!(e.graph.prefix1.is_some());
+    assert!(checkpoint(&e) == before);
+    e.reset();
+    plain.reset();
     Arc::get_mut(&mut e.graph.shared).unwrap().plan.blocks[block]
         .1
         .experts = saved;
@@ -3183,4 +3193,91 @@ fn prefix_legacy_corruption_fallback_and_lru() {
         );
     }
     assert!(legacy.exists());
+}
+
+#[test]
+fn gdp_seed_checkpoints_and_rewind() {
+    assert_eq!(
+        prefix_bytes(NANO) - (40 * size_of::<Gdp>()) as u64,
+        31_653_888
+    );
+    assert!(prefix_bytes(S) < 1 << 20);
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    let mut spec = model(dir.path(), 100, Bf16);
+    Arc::get_mut(&mut spec.graph.shared).unwrap().prefix_enabled = true;
+    let mut plain = model(dir.path(), 80, Bf16);
+    for width in 2..=8 {
+        spec.reset();
+        plain.reset();
+        let prompt = &[2, 3, 4, 5][..1 + width % 4];
+        spec.prefill(prompt).unwrap();
+        plain.prefill(prompt).unwrap();
+        let before = checkpoint(&spec);
+        spec.set_cancel(Some(Arc::new(std::sync::atomic::AtomicBool::new(true))));
+        assert!(spec.burst(0, &[0; 7], width - 1).is_err());
+        spec.set_cancel(None);
+        assert!(checkpoint(&spec) == before);
+        assert!(spec.graph.prefix1.is_some());
+        for keep in 1..=width {
+            plain.decode(0).unwrap();
+            let mut copy = vec![0; width - 1];
+            if keep < width {
+                copy[keep - 1] = 1;
+            }
+            let (extra, _) = spec.burst(0, &copy, 7).unwrap();
+            assert_eq!(extra.len() + 1, keep);
+            assert!(
+                checkpoint(&spec) == checkpoint(&plain),
+                "B={width} keep={keep}"
+            );
+            spec.rewind(0).unwrap();
+            assert!(checkpoint(&spec) == before);
+            spec.burst(0, &[0; 7], width - 1).unwrap();
+            spec.rewind(keep).unwrap();
+            assert!(
+                checkpoint(&spec) == checkpoint(&plain),
+                "rewind B={width} keep={keep}"
+            );
+            spec.load_state(&mut before.as_slice(), prompt.len())
+                .unwrap();
+        }
+    }
+}
+
+#[test]
+fn configured_mtp_five_matches_plain() {
+    // Isolate the environment from concurrent tests in the same binary.
+    if std::env::var("OXE_NEMO_MTP_MAX_DEPTH").as_deref() != Ok("5") {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("configured_mtp_five_matches_plain")
+            .env("OXE_NEMO_MTP_MAX_DEPTH", "5")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    let mut spec = model_with_depth(dir.path(), 100, Bf16, 7);
+    let mut plain = model_with_depth(dir.path(), 100, Bf16, 0);
+    let prompt = [1, 3, 4, 6];
+    let mut token = winner(&plain.prefill(&prompt).unwrap());
+    assert_eq!(token, winner(&spec.prefill(&prompt).unwrap()));
+    for _ in 0..2 {
+        let (extra, rows) = spec.burst(token, &[], 7).unwrap();
+        assert_eq!(extra.len(), 5);
+        for (id, row) in std::iter::once(token).chain(extra).zip(rows) {
+            assert_eq!(id, token);
+            let expected = plain.decode(token).unwrap();
+            assert_eq!(bits(&row), bits(&expected));
+            token = winner(&expected);
+        }
+        assert!(plain.bank == spec.bank);
+        let data = checkpoint(&spec);
+        let n = spec.tokens.len();
+        spec.reset();
+        spec.load_state(&mut data.as_slice(), n).unwrap();
+        assert_eq!(spec.depth, 5);
+    }
 }

@@ -40,7 +40,7 @@ impl<T: Read> Read for Checked<T> {
     }
 }
 
-fn gdp_lengths(s: Shape) -> (usize, usize) {
+pub(super) fn gdp_lengths(s: Shape) -> (usize, usize) {
     (s.heads * s.dk * s.dv, 3 * s.heads * (4 * s.dk + 3 * s.dv))
 }
 
@@ -152,7 +152,7 @@ impl NemoSession {
             crc: crc32fast::Hasher::new(),
         };
         w.write_all(&self.header(n, full)).map_err(io_error)?;
-        // Zero is a transient probe cooldown. Preserve the existing 1..=3
+        // Zero is a transient probe cooldown. Use the 1..=7
         // checkpoint format and probe one row on cold restore.
         w.write_all(&[depth.max(1) as u8]).map_err(io_error)?;
         w.write_all(bytemuck::cast_slice(tokens))
@@ -246,7 +246,7 @@ impl NemoSession {
         let mut byte = [0];
         r.read_exact(&mut byte).map_err(io_error)?;
         let depth = usize::from(byte[0]);
-        if !(1..=INITIAL_DEPTH).contains(&depth) {
+        if !(1..=7).contains(&depth) {
             return Err("invalid Nano draft depth".into());
         }
         let s = self.graph.s;
@@ -341,7 +341,7 @@ impl NemoSession {
         self.bank = bank;
         self.tokens = tokens;
         self.last = last;
-        self.depth = depth;
+        self.depth = depth.min(self.graph.shared.mtp_max);
         self.control = Default::default();
         self.window = None;
         Ok(())

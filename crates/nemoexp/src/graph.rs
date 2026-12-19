@@ -416,7 +416,7 @@ pub(crate) struct Peer<'a> {
 
 enum Scan<'a, 'p> {
     Commit,
-    Verify(&'a Gdp, &'a mut Vec<Delta>),
+    Verify(&'a Gdp, &'a mut Vec<Delta>, Option<&'a mut Gdp>),
     Sessions(&'a Gdp, usize, &'a mut [Peer<'p>]),
 }
 
@@ -540,7 +540,7 @@ impl Gdp {
     #[cfg(test)]
     fn step_batch(&mut self, w: &Weights, s: Shape, deltas: &[Delta], base: Option<&Gdp>) -> Batch {
         let mut heads = Row::new();
-        self.decode(w, s, deltas, base, None, &mut heads);
+        self.decode(w, s, deltas, base.map(|g| (g, None)), None, &mut heads);
         let mut rows = vec![vec![0.; s.heads * s.dv]; deltas.len()];
         scatter_heads(&heads, s, &mut rows);
         rows
@@ -551,7 +551,7 @@ impl Gdp {
         w: &Weights,
         s: Shape,
         deltas: &[Delta],
-        base: Option<&Gdp>,
+        source: Option<(&Gdp, Option<&mut Gdp>)>,
         gate: Option<&[Row]>,
         heads: &mut Row,
     ) {
@@ -559,6 +559,10 @@ impl Gdp {
             return;
         }
         let n = deltas[0].raw.len();
+        let (base, prefix) = match source {
+            Some((g, p)) => (Some(g), p),
+            None => (None, None),
+        };
         if base.is_some_and(|g| g.state.is_empty()) {
             self.conv.clear();
             self.oldest = 0;
@@ -573,61 +577,84 @@ impl Gdp {
         let scales = gate.map(|_| &w.v["ssm_norm"]);
         let size = s.dk * s.dv;
         heads.resize(s.heads * s.dv * deltas.len(), 0.);
-        self.state
-            .par_chunks_mut(size)
-            .zip(heads.par_chunks_mut(s.dv * deltas.len()))
-            .enumerate()
-            .for_each(|(h, (state, output))| {
-                // A single head's working set, independent of batch length.
-                let mut keys = [[0.; crate::NANO.dk]; 4];
-                let mut diff = [0.; crate::NANO.dv];
-                for (t, (delta, out)) in
-                    deltas.iter().zip(output.chunks_exact_mut(s.dv)).enumerate()
-                {
-                    let input = [t, t + 1, t + 2, t + 3].map(|i| {
-                        if i < 3 {
-                            &conv[(oldest + i) % 3 * n..][..n]
-                        } else {
-                            &deltas[i - 3].raw[..]
-                        }
-                    });
-                    let mix = |offset: usize, dst: &mut [f32]| {
-                        conv_row(input.map(|r| &r[offset..]), &kernel[4 * offset..], dst);
-                    };
-                    for (key, index) in keys.iter_mut().zip([1, 2, 3, 0]) {
-                        mix((index * s.heads + h) * s.dk, &mut key[..s.dk]);
-                    }
-                    normalize_keys(&mut keys, s.dk);
-                    if let Some(g) = base.filter(|_| t == 0) {
-                        decay_from(
-                            &g.state[h * size..][..size],
-                            state,
-                            delta.decay[h],
-                            &keys[0],
-                            out,
-                        );
+        let process = |h: usize,
+                       state: &mut [f32],
+                       output: &mut [f32],
+                       mut seed: Option<&mut [f32]>| {
+            // A single head's working set, independent of batch length.
+            let mut keys = [[0.; crate::NANO.dk]; 4];
+            let mut diff = [0.; crate::NANO.dv];
+            for (t, (delta, out)) in deltas.iter().zip(output.chunks_exact_mut(s.dv)).enumerate() {
+                let input = [t, t + 1, t + 2, t + 3].map(|i| {
+                    if i < 3 {
+                        &conv[(oldest + i) % 3 * n..][..n]
                     } else {
-                        decay_project(state, delta.decay[h], &keys[0], out);
+                        &deltas[i - 3].raw[..]
                     }
-                    for i in 0..3 {
-                        let j = i * s.heads + h;
-                        mix(4 * s.heads * s.dk + j * s.dv, &mut diff[..s.dv]);
-                        for (d, &p) in diff.iter_mut().zip(out.iter()) {
-                            *d = (*d - p) * delta.beta[j];
-                        }
-                        reflect_project(state, &keys[i], &diff, &keys[i + 1], out);
+                });
+                let mix = |offset: usize, dst: &mut [f32]| {
+                    conv_row(input.map(|r| &r[offset..]), &kernel[4 * offset..], dst);
+                };
+                for (key, index) in keys.iter_mut().zip([1, 2, 3, 0]) {
+                    mix((index * s.heads + h) * s.dk, &mut key[..s.dk]);
+                }
+                normalize_keys(&mut keys, s.dk);
+                if let Some(g) = base.filter(|_| t == 0) {
+                    decay_from(
+                        &g.state[h * size..][..size],
+                        state,
+                        delta.decay[h],
+                        &keys[0],
+                        out,
+                    );
+                } else {
+                    decay_project(state, delta.decay[h], &keys[0], out);
+                }
+                for i in 0..3 {
+                    let j = i * s.heads + h;
+                    mix(4 * s.heads * s.dk + j * s.dv, &mut diff[..s.dv]);
+                    for (d, &p) in diff.iter_mut().zip(out.iter()) {
+                        *d = (*d - p) * delta.beta[j];
                     }
-                    for x in &mut *out {
-                        *x /= (s.dk as f32).sqrt();
-                    }
-                    if let (Some(gate), Some(scales)) = (gate, scales) {
-                        for (x, &g) in out.iter_mut().zip(&gate[t][h * s.dv..]) {
-                            *x *= g * sig(g);
-                        }
-                        norm(out, &scales[h * s.dv..], None);
+                    reflect_project(state, &keys[i], &diff, &keys[i + 1], out);
+                }
+                if t == 0 {
+                    if let Some(dst) = seed.take() {
+                        dst.copy_from_slice(state);
                     }
                 }
-            });
+                for x in &mut *out {
+                    *x /= (s.dk as f32).sqrt();
+                }
+                if let (Some(gate), Some(scales)) = (gate, scales) {
+                    for (x, &g) in out.iter_mut().zip(&gate[t][h * s.dv..]) {
+                        *x *= g * sig(g);
+                    }
+                    norm(out, &scales[h * s.dv..], None);
+                }
+            }
+        };
+        let work = self
+            .state
+            .par_chunks_mut(size)
+            .zip(heads.par_chunks_mut(s.dv * deltas.len()))
+            .enumerate();
+        if let Some(p) = prefix {
+            // Preserve the seed ring in physical order, even after a reset
+            // with an empty base and stale scratch buffers.
+            p.conv.resize(3 * n, 0.);
+            for i in 1..3 {
+                let start = (oldest + i) % 3 * n;
+                p.conv[start..][..n].copy_from_slice(&conv[start..][..n]);
+            }
+            p.conv[oldest * n..][..n].copy_from_slice(&deltas[0].raw);
+            p.oldest = (oldest + 1) % 3;
+            p.state.resize(s.heads * size, 0.);
+            work.zip(p.state.par_chunks_mut(size))
+                .for_each(|((h, (state, out)), seed)| process(h, state, out, Some(seed)));
+        } else {
+            work.for_each(|(h, (state, out))| process(h, state, out, None));
+        }
         // A speculative scratch bank may contain unrelated history. Copy
         // only surviving slots from the snapshot, preserving physical indices.
         let keep = 3.min(deltas.len());
@@ -733,7 +760,7 @@ impl Gdp {
             return result;
         }
         let (base, journal, independent) = match scan_mode {
-            Scan::Verify(base, journal) => (Some(base), journal, None),
+            Scan::Verify(base, journal, prefix) => (Some((base, prefix)), journal, None),
             Scan::Commit => (None, &mut scratch.committed, None),
             Scan::Sessions(base, b, peers) => {
                 (None, &mut scratch.committed, Some((base, b, peers)))
@@ -743,6 +770,7 @@ impl Gdp {
         append_deltas(w, journal, [raw, k, v, alpha, beta], k_buf, v_buf);
         stats.gdp_glue_ns += glue.elapsed().as_nanos();
         let scan = Instant::now();
+        let committed = base.is_none();
         let mut y = gate;
         if let Some((first, b, peers)) = independent {
             let states = std::iter::once((self, first))
@@ -752,7 +780,7 @@ impl Gdp {
                     w,
                     s,
                     std::slice::from_ref(delta),
-                    Some(source),
+                    Some((source, None)),
                     Some(std::slice::from_ref(row)),
                     &mut scratch.heads,
                 );
@@ -766,7 +794,7 @@ impl Gdp {
         let glue = Instant::now();
         // Prefill commits immediately. Speculative rows stay owned by
         // the journal until replay and any server rewind have finished.
-        if base.is_none() {
+        if committed {
             for d in journal.drain(start..) {
                 q_buf.recycle(d.raw);
                 a_buf.recycle(d.decay);
@@ -791,15 +819,18 @@ pub(crate) fn replay(
     base: &[Gdp],
     journal: &Journal,
     scratch: &mut GdpScratch,
-    keep: usize,
+    rows: std::ops::Range<usize>,
 ) {
     for (((state, (_, w)), deltas), old) in gdp.iter_mut().zip(&plan.blocks).zip(journal).zip(base)
     {
+        if deltas.is_empty() {
+            continue;
+        }
         state.decode(
             w,
             s,
-            &deltas[..keep.min(deltas.len())],
-            Some(old),
+            &deltas[rows.clone()],
+            Some((old, None)),
             None,
             &mut scratch.heads,
         );
@@ -1816,6 +1847,7 @@ fn evaluate_routes(
 }
 
 pub(crate) struct Graph {
+    pub prefix1: Option<Vec<Gdp>>,
     pub overlap: Controller,
     pub cancel: Option<std::sync::Arc<AtomicBool>>,
     pub tile: usize,
@@ -2021,7 +2053,14 @@ impl Graph {
                             &mut self.gdp_buffers,
                             match (base, peers.as_deref_mut()) {
                                 (Some(v), Some(rest)) => Scan::Sessions(&v[b], b, rest),
-                                (Some(v), None) => Scan::Verify(&v[b], &mut journal[b]),
+                                (Some(v), None) => Scan::Verify(
+                                    &v[b],
+                                    &mut journal[b],
+                                    self.prefix1
+                                        .as_mut()
+                                        .filter(|_| x.len() > 1)
+                                        .map(|p| &mut p[b]),
+                                ),
                                 _ => Scan::Commit,
                             },
                             stats,
