@@ -231,6 +231,7 @@ fn checked_store_and_resident_routes() {
     file.as_file()
         .write_all_at(&[0], h.len() as u64 + 8)
         .unwrap();
+    store.resize(0); // Switching to a fresh mapping in this test.
     let mut arena = vec![0; payload.len()];
     let latent = vec![vec![0.1; NANO.latent]];
     let mut sum = vec![vec![0.; NANO.latent]];
@@ -242,34 +243,41 @@ fn checked_store_and_resident_routes() {
     let expected = store.scratch.outputs[..10 * NANO.latent].to_vec();
     store.clear();
     let mut stats = crate::stats::Stats::default();
-    rayon::current_num_threads();
-    for pass in 0..3 {
-        if pass == 2 {
-            // Force wrap and eviction between ranks.
-            store.clear();
-            arena.truncate(2 * length(Rate::Three));
-        }
-        sum[0].fill(0.);
-        let before = local_count();
-        store
-            .run(
-                &mut arena,
-                keys[0] / NANO.experts,
-                &ids,
-                &[0.1; 10],
-                &latent,
-                &mut sum,
-                &mut stats,
-            )
-            .unwrap();
-        assert_eq!(before, local_count());
-        assert_eq!(&store.scratch.outputs[..expected.len()], expected);
-        assert_eq!(
-            (stats.hits, stats.decode_misses),
-            [(0, 10), (10, 10), (10, 20)][pass]
-        );
-        assert!(sum[0].iter().all(|v| v.is_finite()));
-    }
+    // Match Engine::decode. Injecting work from outside the Rayon
+    // pool can grow its injector independently of the routed hot loop.
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .unwrap()
+        .install(|| {
+            for pass in 0..3 {
+                if pass == 2 {
+                    // Force wrap and eviction between ranks.
+                    arena.truncate(2 * length(Rate::Three));
+                    store.resize(arena.len());
+                }
+                sum[0].fill(0.);
+                let before = local_count();
+                store
+                    .run(
+                        &mut arena,
+                        keys[0] / NANO.experts,
+                        &ids,
+                        &[0.1; 10],
+                        &latent,
+                        &mut sum,
+                        &mut stats,
+                    )
+                    .unwrap();
+                assert_eq!(before, local_count());
+                assert_eq!(&store.scratch.outputs[..expected.len()], expected);
+                assert_eq!(
+                    (stats.hits, stats.decode_misses),
+                    [(0, 10), (10, 10), (10, 20)][pass]
+                );
+                assert!(sum[0].iter().all(|v| v.is_finite()));
+            }
+        });
 }
 
 #[test]
@@ -362,12 +370,14 @@ fn bench_projection() {
 impl Store {
     // Every key aliases the same file record, two records per Nano slot.
     pub(crate) fn test_ring() -> Self {
+        Self::test_ring_with_count(200)
+    }
+    pub(crate) fn test_ring_with_count(count: usize) -> Self {
         let rate = Rate::Two;
         let bytes = vec![1; length(rate)];
         let mut file = tempfile::tempfile().unwrap();
         file.write_all(&bytes).unwrap();
         let hash = *blake3::hash(&bytes).as_bytes();
-        let count = 200;
         Self {
             file,
             entries: (0..count)
@@ -384,6 +394,7 @@ impl Store {
             fifo: Default::default(),
             cursor: 0,
             used: 0,
+            written: 0,
             mean: bytes.len(),
             count,
         }
@@ -418,6 +429,13 @@ fn scaling_preserves_rounded_products() {
 #[test]
 #[ignore = "full Nano warm routed layer, run alone for allocation counting"]
 fn bench_routed_decode() {
+    rayon::ThreadPoolBuilder::new()
+        .build()
+        .unwrap()
+        .install(routed_decode_timings);
+}
+
+fn routed_decode_timings() {
     use crate::test_alloc::{ACTIVE, COUNT};
     use std::{hint::black_box, sync::atomic::Ordering::Relaxed};
     let mut seed = 73;
@@ -536,6 +554,10 @@ fn bench_routed_decode() {
             "{rate:?} workers={} serial/parallel/MXFP4 us={us:?} zero%={pct:.2?} speedup={:.2}x",
             crate::dispatch::workers(),
             us[0] as f64 / us[1] as f64
+        );
+        println!(
+            "weighted sum hash={}",
+            blake3::hash(bytemuck::cast_slice(&sum[0]))
         );
         assert!(pct.iter().all(|p| (75.0..85.0).contains(p)));
     }

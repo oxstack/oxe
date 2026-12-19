@@ -4457,3 +4457,33 @@ pub(crate) fn stq_plan() -> Plan {
     }
     plan
 }
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn stq_wide_charge_does_not_rebudget_the_retained_prefix() {
+    let mut cache = Cache::new(NANO, 120).unwrap();
+    cache.stq = Some(Box::new(crate::stq::Store::test_ring_with_count(240)));
+    let (store, bytes) = cache.stq_ring();
+    store.fill_test_ring(bytes);
+    let mut arena = Arena {
+        prefill_scratch: Default::default(),
+        cache,
+        budget: 120 * SLOT,
+        charged: 0,
+    };
+    // Enough for the wide journal, but paying for the retained pages
+    // a second time would make the post-shrink check fail.
+    let live = || Some(RESERVE + 20 * SLOT + WIDE_SESSION);
+    arena.charge(WIDE_SESSION, live).unwrap();
+    let retained = 120 - WIDE_SESSION.div_ceil(SLOT) as usize;
+    assert_eq!(arena.cache.capacity(), retained);
+    assert_eq!(arena.cache.limits(), [2 * retained, 0]);
+    arena.charge(SLOT, live).unwrap();
+    assert_eq!(arena.cache.capacity(), retained - 1);
+    arena.release(WIDE_SESSION + SLOT, live);
+    assert_eq!(arena.cache.capacity(), 120);
+    assert_eq!(
+        arena.cache.uncommitted_bytes(),
+        (121 - retained) as u64 * SLOT
+    );
+}

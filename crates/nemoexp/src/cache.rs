@@ -526,7 +526,7 @@ impl Cache {
             std::mem::swap(&mut self.io, other);
         }
     }
-    fn stq_ring(&mut self) -> (&mut crate::stq::Store, &mut [u8]) {
+    pub(crate) fn stq_ring(&mut self) -> (&mut crate::stq::Store, &mut [u8]) {
         let arena = &mut self.arena.as_mut().unwrap()[self.base..][..self.capacity * self.stride];
         (self.stq.as_deref_mut().unwrap(), arena)
     }
@@ -646,7 +646,7 @@ impl Cache {
                 arena.unchecked_advise_range(memmap2::UncheckedAdvice::DontNeed, offset, len)
             }
             .map_err(|e| e.to_string())?;
-            store.clear();
+            store.resize(target * self.stride);
             // STQ never consumes slots. Keep both stacks ordered so that
             // restore_capacity always reactivates the next prefix slot.
             self.free.sort_unstable();
@@ -697,6 +697,14 @@ impl Cache {
             }
         }
     }
+    // MemAvailable already excludes the written part of the anonymous
+    // mapping, even when a resize invalidated every logical record.
+    pub fn uncommitted_bytes(&self) -> u64 {
+        match &self.stq {
+            Some(store) => store.uncommitted(self.capacity * self.stride),
+            None => self.unused_bytes(),
+        }
+    }
     pub fn unused_bytes(&self) -> u64 {
         if let Some(store) = &self.stq {
             return store.unused(self.capacity * self.stride);
@@ -707,7 +715,7 @@ impl Cache {
         // Ring offsets are modulo the live arena length.
         if self.capacity < target && !self.retired.is_empty() {
             if let Some(store) = &mut self.stq {
-                store.clear();
+                store.resize(self.capacity * self.stride);
             }
         }
         while self.capacity < target {
@@ -1437,5 +1445,22 @@ fn stq_shrink_discards_only_the_ring_suffix() {
         let arena = &cache.arena.as_ref().unwrap()[start..end];
         assert!(arena[..target * stride].iter().all(|&v| v == 1));
         assert!(arena[target * stride..].iter().all(|&v| v == 0));
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn stq_resize_counts_only_unwritten_pages() {
+    let mut cache = Cache::new(crate::NANO, 100).unwrap();
+    cache.stq = Some(Box::new(crate::stq::Store::test_ring()));
+    let stride = cache.stride as u64;
+    assert_eq!(cache.uncommitted_bytes(), 100 * stride);
+    let (store, arena) = cache.stq_ring();
+    store.fill_test_ring(arena);
+    for (capacity, unwritten) in [(80, 0), (93, 13), (85, 5), (100, 20), (80, 0)] {
+        cache.shrink(capacity).unwrap();
+        cache.restore_capacity(capacity);
+        assert_eq!(cache.limits(), [capacity * 2, 0]);
+        assert_eq!(cache.uncommitted_bytes(), unwritten * stride);
     }
 }

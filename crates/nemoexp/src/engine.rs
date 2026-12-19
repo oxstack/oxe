@@ -119,7 +119,7 @@ impl Arena {
         let limit = (self.budget - self.charged) / SLOT;
         if limit > self.cache.capacity() as u64 {
             if let Some(live) = available() {
-                let spare = live.saturating_sub(RESERVE + self.cache.unused_bytes());
+                let spare = live.saturating_sub(RESERVE + self.cache.uncommitted_bytes());
                 let target = limit.min(self.cache.capacity() as u64 + spare / SLOT);
                 self.cache.restore_capacity(target as usize);
             }
@@ -133,11 +133,11 @@ impl Arena {
         let live = || available().ok_or("cannot determine Nano memory headroom");
         let needed = RESERVE + bytes;
         let free = live()?;
-        let deficit = (needed + self.cache.unused_bytes()).saturating_sub(free);
+        let deficit = (needed + self.cache.uncommitted_bytes()).saturating_sub(free);
         let target = (remaining / SLOT)
             .min((self.cache.capacity() as u64).saturating_sub(deficit.div_ceil(SLOT)));
         self.cache.shrink(target as usize)?;
-        if live()? < needed + self.cache.unused_bytes() {
+        if live()? < needed + self.cache.uncommitted_bytes() {
             return Err("insufficient MemAvailable for Nano session or KV growth".into());
         }
         self.charged += bytes;
@@ -840,12 +840,18 @@ impl NemoSession {
         Ok(result)
     }
     pub fn stats(&self) -> String {
-        let stats = format!(
+        let mut stats = format!(
             "dense={} {} expert_overlap={}",
             self.graph.shared.plan.dense.name(),
             self.graph.stats,
             self.graph.shared.expert_overlap
         );
+        // Never wait on a concurrent forward just to report diagnostics.
+        if let Ok(arena) = self.graph.shared.arena.try_lock() {
+            if let Some(store) = &arena.cache.stq {
+                stats.push_str(&store.stats(arena.cache.capacity() * SLOT as usize));
+            }
+        }
         #[cfg(feature = "npu-prefill")]
         if let Some(o) = self.graph.shared.online() {
             return stats + &o.stats();
@@ -1339,7 +1345,7 @@ impl NemoSession {
         if shared.prefix_enabled && draft.min(room) > 0 && self.graph.prefix1.is_none() {
             let bytes = prefix_bytes(shared.shape);
             if (shared.available)()
-                .is_some_and(|free| free >= RESERVE + arena.cache.unused_bytes() + bytes)
+                .is_some_and(|free| free >= RESERVE + arena.cache.uncommitted_bytes() + bytes)
                 && arena.charge(bytes, shared.available).is_ok()
             {
                 self.graph.prefix1 = Some(vec![Gdp::default(); 40]);

@@ -487,6 +487,9 @@ pub(crate) struct Store {
     fifo: std::collections::VecDeque<(usize, usize)>,
     cursor: usize,
     used: usize,
+    // Successful reads write a contiguous prefix before wrapping to zero.
+    // Clearing logical offsets does not release the underlying pages.
+    written: usize,
     mean: usize,
     count: usize,
 }
@@ -535,6 +538,7 @@ impl Store {
             fifo: std::collections::VecDeque::with_capacity(count),
             cursor: 0,
             used: 0,
+            written: 0,
             mean: (offset - start).div_ceil(count),
             count,
         })
@@ -548,7 +552,18 @@ impl Store {
     pub(crate) fn unused(&self, bytes: usize) -> u64 {
         (bytes.min(self.payload_bytes()) - self.used) as u64
     }
-    pub(crate) fn clear(&mut self) {
+    pub(crate) fn uncommitted(&self, bytes: usize) -> u64 {
+        bytes.min(self.payload_bytes()).saturating_sub(self.written) as u64
+    }
+    pub(crate) fn resize(&mut self, bytes: usize) {
+        self.written = self.written.min(bytes);
+        self.clear();
+    }
+    pub(crate) fn stats(&self, bytes: usize) -> String {
+        format!(" stq_arena_bytes={bytes} stq_capacity_estimate={} stq_resident={} stq_used_bytes={} stq_written_bytes={}",
+            self.capacity(bytes), self.fifo.len(), self.used, self.written)
+    }
+    fn clear(&mut self) {
         for (k, _) in self.fifo.drain(..) {
             self.entries[k].as_mut().unwrap().resident = None;
         }
@@ -598,6 +613,8 @@ impl Store {
         {
             return Err("corrupt STQ expert".into());
         }
+        debug_assert!(pos <= self.written);
+        self.written = self.written.max(pos + size);
         self.fifo.push_back((k, self.cursor));
         self.cursor += size;
         self.used += size;
