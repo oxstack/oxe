@@ -40,6 +40,14 @@ unsafe extern "C" {
         m: i32,
     );
     fn oxe_w14_q80(k: i32, y: *mut f32, w: *const u8, x: *const u8, n: i32);
+    fn wide_oxe_w14_q80_packed(
+        k: i32,
+        y: *const *mut f32,
+        w: *const u8,
+        x: *const *const u8,
+        n: i32,
+        scratch: *mut u8,
+    );
     fn wide_oxe_w14_q80_pairs(
         k: i32,
         y: *const *mut f32,
@@ -143,6 +151,16 @@ fn run(t: i32, k: usize, n: usize, pattern: usize, bench: bool) {
                     );
                 } else if m == 1 {
                     decode(k as i32, y[0], weights, acts[0], n as i32);
+                } else if t == 80 && m == 2 && k <= 4096 {
+                    let mut scratch = std::mem::MaybeUninit::<[u128; 576]>::uninit();
+                    wide_oxe_w14_q80_packed(
+                        k as i32,
+                        y.as_ptr(),
+                        weights,
+                        acts.as_ptr(),
+                        n as i32,
+                        scratch.as_mut_ptr().cast(),
+                    );
                 } else {
                     leaf(k as i32, y.as_ptr(), weights, acts.as_ptr(), n as i32, m);
                 }

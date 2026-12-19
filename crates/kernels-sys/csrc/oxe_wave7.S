@@ -22,9 +22,11 @@
 .if \m >= 4
     \op 3,11,3,11,19
 .endif
-.if \m == 8
+.if \m >= 6
     \op 4,12,4,12,20
     \op 5,13,5,13,21
+.endif
+.if \m == 8
     \op 6,14,6,14,22
     \op 7,15,7,15,23
 .endif
@@ -249,9 +251,6 @@ entry \name
     w7_rows \m
 .endif
 .else
-.if \m == 8
-    str q23,[sp,#64]
-.endif
 .set H,0
 .rept ((8-\q)/2)
     ldp q24,q25,[x0],#32
@@ -270,9 +269,6 @@ entry \name
     w7_each w7_dot,\m
 .set H,H+1
 .endr
-.if \m == 8
-    ldr q23,[sp,#64]
-.endif
 .endif
 .if \q == 4
     ldr d25,[x17,#(8*G)]
@@ -335,7 +331,6 @@ w7_kernel oxe_w7_q4_m2_mm,4,2,1
 w7_kernel oxe_w7_q4_m3_dot,4,3,0
 w7_kernel oxe_w7_q4_m4_dot,4,4,0
 w7_kernel oxe_w7_q4_m4_mm,4,4,1
-w7_kernel oxe_w7_q4_m8_dot,4,8,0
 w7_kernel oxe_w7_q6_m2_dot,6,2,0
 w7_kernel oxe_w7_q6_m2_mm,6,2,1
 w7_kernel oxe_w7_q6_m3_dot,6,3,0
@@ -457,6 +452,40 @@ w7_kernel oxe_w7_single,6,1,0
     fmul v\dst\().4s,v\w\().4s,v30.s[\i-12]
 .endif
 .endm
+// Keep six or eight ordered sums in v16..23. Reuse v31 for each
+// quarter of the activation, then for the scale product.
+.macro wide_reg_q4 i,p,a,b,s
+    add x6,x\p,x5
+    movi v29.4s,#0
+    movi v30.4s,#0
+    ldr q31,[x6,#0]
+    sdot v29.4s,v0.16b,v31.4b[0]
+    sdot v29.4s,v1.16b,v31.4b[1]
+    sdot v29.4s,v2.16b,v31.4b[2]
+    sdot v29.4s,v3.16b,v31.4b[3]
+    ldr q31,[x6,#32]
+    sdot v30.4s,v8.16b,v31.4b[0]
+    sdot v30.4s,v9.16b,v31.4b[1]
+    sdot v30.4s,v10.16b,v31.4b[2]
+    sdot v30.4s,v11.16b,v31.4b[3]
+    ldr q31,[x6,#16]
+    sdot v29.4s,v4.16b,v31.4b[0]
+    sdot v29.4s,v5.16b,v31.4b[1]
+    sdot v29.4s,v6.16b,v31.4b[2]
+    sdot v29.4s,v7.16b,v31.4b[3]
+    ldr q31,[x6,#48]
+    sdot v30.4s,v12.16b,v31.4b[0]
+    sdot v30.4s,v13.16b,v31.4b[1]
+    sdot v30.4s,v14.16b,v31.4b[2]
+    sdot v30.4s,v15.16b,v31.4b[3]
+    wide_product \i,31,27
+    mul v29.4s,v29.4s,v25.4s
+    mul v30.4s,v30.4s,v26.4s
+    scvtf v29.4s,v29.4s
+    scvtf v30.4s,v30.4s
+    fmla v\s\().4s,v31.4s,v29.4s
+    fmla v\s\().4s,v31.4s,v30.4s
+.endm
 .macro wide_q4 i,p
     add x6,x\p,x5
     ldp q16,q17,[x6]
@@ -497,7 +526,7 @@ w7_kernel oxe_w7_single,6,1,0
 // Q8_K paired sums split into signed high and unsigned low bytes.
 // Each matrix product handles two tokens and two rows. Shift the high
 // product before adding the low product, preserving the full signed sum.
-.macro wide_min i,p
+.macro wide_min i,p,a=0,b=0,s=6
 .if (\i%2)==0
     ldp q0,q1,[x27],#32
     movi v2.4s,#0
@@ -512,27 +541,41 @@ w7_kernel oxe_w7_single,6,1,0
 .else
     zip2 v4.2d,v2.2d,v3.2d
 .endif
+.if !W7REG
     ldr q6,[sp,#(128+16*\i)]
+.endif
     scvtf v4.4s,v4.4s
     wide_product \i,5,27
     fmul v4.4s,v5.4s,v4.4s
-    fsub v6.4s,v6.4s,v4.4s
+    fsub v\s\().4s,v\s\().4s,v4.4s
+.if !W7REG
     str q6,[sp,#(128+16*\i)]
+.endif
     add x\p,x\p,#292
 .endm
 .p2align 4
 .Lw7_transpose:
     .byte 0,4,8,12,16,20,24,28,1,5,9,13,17,21,25,29
-.macro wide16 name,q,m
+.macro wide16 name,q,m,reg=0
+.set W7REG,\reg
 .set W7M,\m
 .set W7Q,\q
 entry \name
+.if W7REG
+    stp x27,x28,[sp,#-128]!
+.if \m == 8
+    mov x28,#0
+.else
+    mov x28,x5
+.endif
+.else
     stp x19,x20,[sp,#-400]!
     stp x27,x28,[sp,#384]
     mov x28,x5
     stp x21,x22,[sp,#16]
     stp x23,x24,[sp,#32]
     stp x25,x26,[sp,#48]
+.endif
     stp d8,d9,[sp,#64]
     stp d10,d11,[sp,#80]
     stp d12,d13,[sp,#96]
@@ -541,7 +584,11 @@ entry \name
 1:
     movi v31.4s,#0
     mov x27,x28
+.if W7REG
+    w7_each w7_lane,\m
+.else
     wide_each wide_init
+.endif
     mov x7,x3
 2:
     mov x17,x0
@@ -574,7 +621,9 @@ entry \name
     wide_each wide_q6_end
 .else
     add x0,x0,#80
+.if !W7REG
     movi v31.16b,#15
+.endif
     ldr d27,[x17,#64]
     fcvtl v27.4s,v27.4h
     ld1 {v24.s}[0],[x8]
@@ -605,6 +654,9 @@ entry \name
 .endif
     mov x5,#4
 3:
+.if W7REG
+    movi v31.16b,#15
+.endif
     ldp q0,q1,[x0],#32
     ldp q2,q3,[x0],#32
     ldp q4,q5,[x0],#32
@@ -629,13 +681,18 @@ entry \name
     uxtl v25.8h,v25.8b
     uxtl2 v26.4s,v25.8h
     uxtl v25.4s,v25.4h
+.if W7REG
+    w7_each wide_reg_q4,\m
+.else
     wide_each wide_q4
+.endif
     add x5,x5,#64
     add x17,x17,#8
     cmp x5,#260
     b.ne 3b
     ldr d27,[x17,#40]
     fcvtl v27.4s,v27.4h
+.if !W7REG || \m == 6
     cbz x27,4f
     ldp q0,q1,[x17]
     adr x6,.Lw7_transpose
@@ -644,8 +701,13 @@ entry \name
     add v3.16b,v2.16b,v3.16b
     tbl v25.16b,{v0.16b,v1.16b},v2.16b
     tbl v26.16b,{v0.16b,v1.16b},v3.16b
+.if W7REG
+    w7_each wide_min,\m
+.else
     wide_each wide_min
+.endif
     b 5f
+.endif
 4:
     mov v29.16b,v27.16b
     ldp q25,q27,[x17]
@@ -653,12 +715,20 @@ entry \name
     uxtl v25.8h,v25.8b
     uxtl2 v28.8h,v27.16b
     uxtl v27.8h,v27.8b
+.if W7REG
+    w7_each w7_end,\m
+.else
     wide_each wide_q4_end
+.endif
 5:
 .endif
     subs x7,x7,#1
     b.ne 2b
+.if W7REG
+    w7_each w7_store,\m
+.else
     wide_each wide_save
+.endif
     add x16,x16,#16
     subs x4,x4,#1
     b.ne 1b
@@ -666,14 +736,18 @@ entry \name
     ldp d12,d13,[sp,#96]
     ldp d10,d11,[sp,#80]
     ldp d8,d9,[sp,#64]
+.if W7REG
+    ldp x27,x28,[sp],#128
+.else
     ldp x25,x26,[sp,#48]
     ldp x23,x24,[sp,#32]
     ldp x27,x28,[sp,#384]
     ldp x21,x22,[sp,#16]
     ldp x19,x20,[sp],#400
+.endif
 finish \name
 .endm
-wide16 oxe_w7_q4_m6_dot,4,6
+wide16 oxe_w7_q4_m6_dot,4,6,1
 wide16 oxe_w7_q4_m10_dot,4,10
 wide16 oxe_w7_q4_m12_dot,4,12
 wide16 oxe_w7_q4_m14_dot,4,14
@@ -684,3 +758,4 @@ wide16 oxe_w7_q6_m12_dot,6,12
 wide16 oxe_w7_q6_m14_dot,6,14
 wide16 oxe_w7_q6_m16_dot,6,16
 wide16 oxe_w7_q4_m8_mix,4,8
+wide16 oxe_w7_q4_m8_dot,4,8,1
