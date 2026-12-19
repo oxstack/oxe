@@ -11,6 +11,7 @@ npu-prefill = ["dep:oxn"]
 npu-device = ["npu-prefill", "oxn/device"]
 
 [dependencies]
+tokenizer = { path = "../tokenizer" }
 oxn = { path = "../oxn", optional = true }
 tempfile = "3"
 oxe-mesh = { path = "../oxe-mesh" }

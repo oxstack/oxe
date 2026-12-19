@@ -575,6 +575,86 @@ impl NpuCtx {
         self
     }
 
+    /// Synchronous DSA using this context's staging slots. An exclusive borrow
+    /// keeps concurrent linear submissions off the same activation and output.
+    pub fn dsa(&mut self, params: &crate::DsaParams) -> Result<crate::GemmStats, String> {
+        self.backend
+            .get_mut()
+            .map_err(|_| "npu: poisoned backend")?
+            .be
+            .dsa(0, params)
+    }
+
+    // Single-session VTCM commands reuse activation 0. Never expose ownership
+    // of the backend (or allow callers to unmap a placed weight).
+    fn draft_backend(&mut self) -> Result<&mut dyn Backend, String> {
+        if self.sessions() != 1 {
+            return Err("VTCM draft needs one HOLD session".into());
+        }
+        Ok(self
+            .backend
+            .get_mut()
+            .map_err(|_| "npu: poisoned backend")?
+            .be
+            .as_mut())
+    }
+
+    pub fn supports_vtcm_draft(&mut self) -> bool {
+        self.draft_backend()
+            .is_ok_and(|be| be.supports_vtcm_draft())
+    }
+
+    fn stage_draft(&mut self, bytes: &[u8]) -> Result<u32, String> {
+        let buf = self.act_buf_info(0, 0)?;
+        if bytes.len() > buf.len {
+            return Err("short VTCM staging buffer".into());
+        }
+        // SAFETY: exclusive context, live activation mapping of checked length.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf.ptr, bytes.len()) };
+        Ok(buf.slot)
+    }
+
+    pub fn vtcm_draft_load(&mut self, pack: &crate::vdraft::OxvdPack) -> Result<(), String> {
+        let len = crate::vdraft::VDRAFT_PAYLOAD_BYTES;
+        if pack.payload.len() != len {
+            return Err("bad VTCM payload size".into());
+        }
+        let slot = self.stage_draft(&pack.payload)?;
+        let r =
+            self.draft_backend()?
+                .vtcm_draft_load(0, slot, 0, len as u32, Some(pack.checksum))?;
+        if r.magic != crate::vdraft::VDRAFT_MAGIC || r.crc != pack.checksum {
+            return Err("VTCM load mismatch".into());
+        }
+        Ok(())
+    }
+
+    pub fn vtcm_draft_step(
+        &mut self,
+        steps: u32,
+        seed: u32,
+        hidden: &[u8],
+    ) -> Result<crate::VtcmDraftStepStats, String> {
+        let len = crate::vdraft::VDRAFT_TARGET_H_BYTES;
+        if hidden.len() != len {
+            return Err("bad VTCM hidden size".into());
+        }
+        let slot = self.stage_draft(hidden)?;
+        self.draft_backend()?
+            .vtcm_draft_step(0, slot, 0, len as u32, steps, seed)
+    }
+
+    pub fn vtcm_draft_crc(&mut self) -> Result<crate::VtcmDraftCrcStats, String> {
+        self.draft_backend()?.vtcm_draft_crc(0)
+    }
+
+    pub fn vtcm_draft_reset_kv(&mut self) -> Result<crate::VtcmDraftKvStats, String> {
+        self.draft_backend()?.vtcm_draft_reset_kv(0)
+    }
+    pub fn vtcm_draft_rewind_kv(&mut self, pos: u32) -> Result<crate::VtcmDraftKvStats, String> {
+        self.draft_backend()?.vtcm_draft_rewind_kv(0, pos)
+    }
+
     /// Number of backend sessions managed by this context.
     pub fn sessions(&self) -> usize {
         self.sess.len()

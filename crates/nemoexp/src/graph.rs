@@ -1128,13 +1128,17 @@ impl Kv {
         &self,
         s: Shape,
         q: &mut Batch,
-        iq: &Batch,
-        proj: &Batch,
+        (iq, proj): (&Batch, &Batch),
         stats: &mut Stats,
         stage: &mut DsaStage,
-    ) {
+        #[cfg(feature = "npu-prefill")] hmx: Option<crate::hmx::Layer<'_>>,
+    ) -> Result<()> {
         let stride = 2 * s.att;
         let end = self.rows.len() / stride;
+        #[cfg(feature = "npu-prefill")]
+        if let Some(layer) = hmx.and_then(|l| l.for_dsa(s, end)) {
+            return layer.dsa(self, q, iq, proj, stats);
+        }
         let first = end - q.len() + 1;
         // Retain the converted prefix across mixer tiles. Near the cap
         // select indices and stage K/V in disjoint phases instead.
@@ -1207,6 +1211,7 @@ impl Kv {
             attend(s, row, keys, values, ids, n);
         });
         stats.dsa_score_ns += start.elapsed().as_nanos();
+        Ok(())
     }
     #[cfg(test)]
     pub fn is_empty(&self) -> bool {
@@ -1257,7 +1262,17 @@ impl Kv {
         stats: &mut Stats,
         stage: &mut DsaStage,
     ) -> Batch {
-        self.run_rows(w, s, x, stats, stage, &mut [])
+        self.run_rows(
+            w,
+            s,
+            x,
+            stats,
+            stage,
+            &mut [],
+            #[cfg(feature = "npu-prefill")]
+            None,
+        )
+        .expect("CPU DSA is infallible")
     }
 
     fn append_rows(
@@ -1288,6 +1303,7 @@ impl Kv {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_rows(
         &mut self,
         w: &Weights,
@@ -1296,7 +1312,8 @@ impl Kv {
         stats: &mut Stats,
         stage: &mut DsaStage,
         others: &mut [&mut Kv],
-    ) -> Batch {
+        #[cfg(feature = "npu-prefill")] hmx: Option<crate::hmx::Layer<'_>>,
+    ) -> Result<Batch> {
         let input = crate::q8::Shared::new(x);
         self.append_rows(w, s, &input, others);
         let stride = 2 * s.att;
@@ -1318,8 +1335,16 @@ impl Kv {
             && (x.len() > 8 || stage.positions != 0)
             && DsaStage::fits(end, stride.max(s.idx))
         {
-            self.wide(s, &mut q, &iq, &proj, stats, stage);
-            return w.m["attn_output"].apply(&q);
+            self.wide(
+                s,
+                &mut q,
+                (&iq, &proj),
+                stats,
+                stage,
+                #[cfg(feature = "npu-prefill")]
+                hmx,
+            )?;
+            return Ok(w.m["attn_output"].apply(&q));
         }
         if stage.positions != 0 {
             *stage = DsaStage::default();
@@ -1396,7 +1421,7 @@ impl Kv {
             });
             stats.dsa_score_ns += start.elapsed().as_nanos();
         }
-        w.m["attn_output"].apply(&q)
+        Ok(w.m["attn_output"].apply(&q))
     }
 }
 
@@ -1983,17 +2008,7 @@ fn moe(
             });
             (routes, latent, ns, ready, resident)
         };
-        if let Some(lane) = schedule.lane {
-            rayon::join(
-                || lane.shortcut_pool.install(shortcut),
-                || match &lane.mixer {
-                    Some(pool) => pool.install(mix_shared),
-                    None => mix_shared(),
-                },
-            )
-        } else {
-            rayon::join(shortcut, mix_shared)
-        }
+        rayon::join(shortcut, mix_shared)
     } else {
         let mix = || rayon::join(latent_down, mix_shared);
         // Launch hybrid misses before the mixer takes the pool.
@@ -2410,7 +2425,16 @@ impl Graph {
                                 .iter_mut()
                                 .map(|p| &mut p.kv[b])
                                 .collect();
-                            self.kv[b].run_rows(w, s, &x, stats, &mut stage, &mut others)
+                            self.kv[b].run_rows(
+                                w,
+                                s,
+                                &x,
+                                stats,
+                                &mut stage,
+                                &mut others,
+                                #[cfg(feature = "npu-prefill")]
+                                hmx,
+                            )?
                         }
                     };
                     match block.mixer {
@@ -3293,5 +3317,136 @@ fn nano_dispatch_bench() {
             mxfp4::scatter(&ids, |_| true, &mut order);
             black_box(&order);
         });
+    }
+}
+
+#[cfg(all(test, feature = "npu-prefill"))]
+mod dsa_tests {
+    use super::*;
+    use crate::{
+        hmx::{HmxRuntime, Layer, Slot, TEST_LOCK},
+        NANO,
+    };
+
+    #[test]
+    fn dsa_emu_append() {
+        compare(false);
+    }
+
+    #[test]
+    #[ignore = "full 4096-row scalar emulator sweep, run optimized"]
+    fn dsa_emu_full_prefill() {
+        compare(true);
+    }
+
+    fn compare(full: bool) {
+        let name = if full {
+            "dsa_emu_full_prefill"
+        } else {
+            "dsa_emu_append"
+        };
+        if std::env::var("OXE_NEMO_HMX_DSA").as_deref() != Ok("1") {
+            assert!(std::process::Command::new(std::env::current_exe().unwrap())
+                .args([name, "--include-ignored", "--nocapture"])
+                .env("OXE_NEMO_HMX_DSA", "1")
+                .status()
+                .unwrap()
+                .success());
+            return;
+        }
+        let _guard = TEST_LOCK.lock().unwrap();
+        let policy = crate::weights::HmxPolicy::configured();
+        let list = &[(0, "attn_q", 64, 64)];
+        let slot = Slot::new(HmxRuntime::open(true, policy, list).unwrap(), None, NANO).unwrap();
+        let layer = Layer(&slot, 0);
+        assert!(layer.for_dsa(NANO, 4097).is_none());
+        let mut kv = Kv::default();
+        let mut seed = 42u32;
+        let mut sample = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            ((seed >> 24) as f32 - 128.) / 128.
+        };
+        let mut stats = Stats::default();
+        for n in [64, 512, 1024, 2048, 2064, 4096] {
+            let mut pos = kv.rows.len() / 512;
+            if !full {
+                pos = n - 1;
+            }
+            while pos < n {
+                let m = (n - pos).min(1024);
+                let end = pos + m;
+                kv.rows.resize_with(end * 512, || f16::from_f32(sample()));
+                kv.index.resize_with(end * 128, || f16::from_f32(sample()));
+                let mut matrix = |width| {
+                    (0..m)
+                        .map(|_| (0..width).map(|_| sample()).collect())
+                        .collect::<Batch>()
+                };
+                let mut q = matrix(4096);
+                let iq = matrix(512);
+                let proj = matrix(4);
+                let mut reference = q.clone();
+                kv.wide(
+                    NANO,
+                    &mut reference,
+                    (&iq, &proj),
+                    &mut stats,
+                    &mut DsaStage::default(),
+                    None,
+                )
+                .unwrap();
+                kv.wide(
+                    NANO,
+                    &mut q,
+                    (&iq, &proj),
+                    &mut stats,
+                    &mut DsaStage::default(),
+                    Some(layer),
+                )
+                .unwrap();
+                for (x, y) in q.iter().zip(&reference) {
+                    let cos = dot(x, y) / (dot(x, x) * dot(y, y)).sqrt();
+                    assert!(cos >= 0.9999, "end={end}, cos={cos}");
+                }
+                pos = end;
+            }
+            eprintln!("DSA n={n} passed");
+        }
+        assert!(!stats.hmx_dsa.is_zero());
+        let disabled = Slot::new(
+            HmxRuntime::open_with_caps(true, policy, list, 0).unwrap(),
+            None,
+            NANO,
+        )
+        .unwrap();
+        let elapsed = stats.hmx_dsa;
+        for (end, fallback) in [(4096, Layer(&disabled, 0)), (4097, layer)] {
+            kv.rows.resize(end * 512, f16::ZERO);
+            kv.index.resize(end * 128, f16::ZERO);
+            let iq = vec![vec![0.; 512]];
+            let proj = vec![vec![0.; 4]];
+            let mut q = vec![vec![1.; 4096]];
+            let mut reference = q.clone();
+            kv.wide(
+                NANO,
+                &mut reference,
+                (&iq, &proj),
+                &mut stats,
+                &mut DsaStage::default(),
+                None,
+            )
+            .unwrap();
+            kv.wide(
+                NANO,
+                &mut q,
+                (&iq, &proj),
+                &mut stats,
+                &mut DsaStage::default(),
+                Some(fallback),
+            )
+            .unwrap();
+            assert_eq!(q, reference);
+            assert_eq!(stats.hmx_dsa, elapsed);
+        }
     }
 }

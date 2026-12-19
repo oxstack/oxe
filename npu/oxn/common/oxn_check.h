@@ -152,6 +152,8 @@ static inline const char * oxn_strerror(int e) {
         case OXN_E_ATTN_KERNEL:     return "ATTN_KERNEL: attention DSP kernel error";
         case OXN_E_DSA_ARGS:        return "DSA_ARGS: bad DSA dims, slots, bounds, alignment, overlap, or flags";
         case OXN_E_DSA_KERNEL:      return "DSA_KERNEL: DSA DSP kernel error";
+        case OXN_E_VDRAFT_ARGS:     return "VDRAFT_ARGS: bad VTCM micro-drafter sub-op, slot, offset, bounds, or args";
+        case OXN_E_VDRAFT_KERNEL:   return "VDRAFT_KERNEL: micro-drafter not loaded, CRC/magic mismatch, PEROP, or kernel error";
         default:                    return (uint32_t) e >= 0x80000400u && (uint32_t) e < 0x80000600u
                                            ? "remote framework error (raw code retained)" : "unknown";
     }

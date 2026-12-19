@@ -1674,7 +1674,7 @@ fn compare_prefill(len: usize, baseline: usize, schedules: &[(usize, usize)]) {
                 len,
                 INITIAL_DEPTH,
                 Pools {
-                    lane: None,
+                    spin: None,
                     decode: compute_pool(&[], 2).unwrap(),
                     prefill: None,
                 },
@@ -2365,7 +2365,7 @@ fn overlap_model(
 ) -> Engine {
     let mut e = model(path, slots, mode);
     let shared = Arc::get_mut(&mut e.graph.shared).unwrap();
-    shared.lane = None;
+    shared.spin = None;
     shared.expert_overlap = if overlap { Mode::On } else { Mode::Off };
     shared.pool = Arc::new(
         rayon::ThreadPoolBuilder::new()
@@ -2488,21 +2488,10 @@ fn expert_overlap_mixed_cold_routes() {
             (bits(&last), logits.iter().map(bits).collect::<Vec<_>>())
         };
         let expected = run(&mut reference);
-        for (mode, lane, split) in [
-            (Mode::On, false, false),
-            (Mode::Auto, false, false),
-            (Mode::Off, true, false),
-            (Mode::Auto, true, false),
-            (Mode::On, true, true),
-        ] {
+        for mode in [Mode::On, Mode::Auto] {
             let mut e = overlap_model(dir.path(), Q8, 640, 8, false);
             let shared = Arc::get_mut(&mut e.graph.shared).unwrap();
             shared.expert_overlap = mode;
-            shared.lane = lane.then(|| Lane {
-                mode: Mode::On,
-                shortcut_pool: compute_pool(&[], 4).unwrap(),
-                mixer: split.then(|| compute_pool(&[], 4).unwrap()),
-            });
             assert_eq!(run(&mut e), expected);
             assert_overlap_state(&reference, &e);
         }
@@ -2983,7 +2972,7 @@ fn early_shortcut_matches_serial_prep_bits() {
                     batch,
                     INITIAL_DEPTH,
                     Pools {
-                        lane: None,
+                        spin: None,
                         decode: compute_pool(&[], 4).unwrap(),
                         prefill: None,
                     },
@@ -3940,12 +3929,28 @@ fn wave_a_greedy_and_sampled_rewind() {
         Pools {
             decode: compute_pool(&[], 2).unwrap(),
             prefill: None,
-            lane: None,
+            spin: None,
         },
     );
     assert!(spec.early_drop);
-    assert_eq!(spec.graph.shared.pool.install(crate::dispatch::workers), 2);
-    assert_eq!(spec.graph.shared.pool.current_num_threads(), 1);
+    assert_eq!(
+        spec.graph
+            .shared
+            .decode_pool(1)
+            .install(crate::dispatch::workers),
+        2
+    );
+    assert_eq!(spec.graph.shared.decode_pool(1).current_num_threads(), 1);
+    for rows in [2, 3, 8, 64, 512] {
+        let rayon = spec.graph.shared.decode_pool(rows);
+        assert_eq!(rayon.current_num_threads(), 2);
+        assert!(!rayon.install(crate::dispatch::has_team));
+    }
+    assert!(spec
+        .graph
+        .shared
+        .decode_pool(1)
+        .install(crate::dispatch::has_team));
     assert_eq!(spec.adaptive.as_ref().unwrap().rows(), 8192);
     spec.draft_conf = Some(0.); // Force all five probes irrespective of measured timing.
     let prompt = [1, 2, 3];
@@ -4101,6 +4106,8 @@ fn hmx_fused_experts() {
         let mut stats = crate::stats::Stats::default();
         let slot = p.hmx.as_ref().unwrap();
         let calls = || slot.runtime.lock().unwrap().calls();
+        let epoch = || slot.with_draft_ctx(|_, epoch| Ok(epoch)).unwrap();
+        let initial = epoch();
         let start = calls();
         let out = stream_outputs(
             &p.blocks[b].1,
@@ -4116,6 +4123,7 @@ fn hmx_fused_experts() {
         .unwrap();
         assert_eq!(stats.hmx_experts, expected);
         assert_eq!(calls() - start, expected);
+        assert_eq!(initial != epoch(), expected != 0);
         assert_eq!(!stats.hmx_expert.is_zero(), expected != 0);
         assert_eq!(stats.routes, 650);
         assert_eq!(stats.hits, 65);
@@ -4166,4 +4174,183 @@ fn hmx_fused_experts() {
     assert!(engine.graph.stats.hmx_experts > 0);
     engine.reset();
     assert_eq!(first, bits(&engine.prefill(&prompt).unwrap()));
+}
+
+#[cfg(all(test, feature = "npu-prefill"))]
+#[test]
+fn vtcm_target_parity_and_recovery() {
+    use oxn::vdraft::*;
+    // A zero INT8 model always emits shortlist index zero. Exercise both
+    // mappings so a leaked shortlist index cannot silently pass the test.
+    if std::env::var_os("NEMO_TEST_DRAFT_ID").is_none() {
+        let mut payload = vec![128; VDRAFT_PAYLOAD_BYTES];
+        for m in VDRAFT_MATRICES {
+            payload[m.scales_off..][..m.rows * 4]
+                .copy_from_slice(&1f32.to_le_bytes().repeat(m.rows));
+        }
+        payload[VDRAFT_PACKED_BYTES..]
+            .copy_from_slice(&1f32.to_le_bytes().repeat(VDRAFT_NORM_BYTES / 4));
+        for id in [0, 7] {
+            let mut map = std::array::from_fn(|i| i as u32);
+            map.swap(0, id);
+            let pack = OxvdPack::from_payload_and_vocab(&payload, map).unwrap();
+            let file = tempfile::NamedTempFile::new().unwrap();
+            fs::write(file.path(), pack.to_bytes()).unwrap();
+            assert!(std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("vtcm_target_parity_and_recovery")
+                .env("NEMO_TEST_DRAFT_ID", id.to_string())
+                .env("OXE_NEMO_HMX_DSA", "1")
+                .env("OXE_NEMO_VTCM_DRAFTER", file.path())
+                .env("OXE_NEMO_MTP_MAX_DEPTH", "4")
+                .status()
+                .unwrap()
+                .success());
+        }
+        return;
+    }
+    let id = std::env::var("NEMO_TEST_DRAFT_ID")
+        .unwrap()
+        .parse::<u32>()
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let shape = Shape { vocab: 16384, ..S };
+    let (mut tensors, _) = fixtures();
+    let emb = tensors.get_mut("tok_embeddings.weight").unwrap();
+    emb.0[0] = shape.vocab;
+    emb.2 = emb.2.repeat(shape.vocab / S.vocab);
+    let head = tensors.get_mut("output.weight").unwrap();
+    head.0[0] = shape.vocab;
+    // A nonuniform target with a known winner and a long sampled tail.
+    head.2 = vec![0; shape.vocab * S.d * 2];
+    head.2[..S.d * 2].copy_from_slice(&half::bf16::from_f32(0.125).to_le_bytes().repeat(S.d));
+    write_st(dir.path(), tensors);
+    let (files, desc) = weights::Files::open(dir.path()).unwrap();
+    let plan = files
+        .plan_with(&desc, shape, true, Q8, Some(weights::Accelerator::Emu))
+        .unwrap();
+    let mut spec = Engine::new(
+        (plan, 464),
+        shape,
+        128,
+        4,
+        pool(&[]).unwrap(),
+        false,
+        || Some(u64::MAX),
+    )
+    .unwrap();
+    let mut plain = spec.shared().new_session().unwrap();
+    let shared = spec.shared();
+    let slot = shared.hmx.as_ref().unwrap();
+    let pos = || slot.with_draft_ctx(|ctx, _| ctx.vtcm_draft_crc().map(|r| r.kv_pos));
+    assert_eq!(pos().unwrap(), 0);
+    let epoch = || slot.with_draft_ctx(|_, epoch| Ok(epoch)).unwrap();
+    let drafter = shared.drafter.as_ref().unwrap();
+    let loaded = epoch();
+    assert_eq!(drafter.loaded_epoch(), Some(loaded));
+    let prompt = [1; 64];
+    assert_eq!(
+        bits(&spec.prefill(&prompt).unwrap()),
+        bits(&plain.prefill(&prompt).unwrap())
+    );
+    // Never probe the evicted payload, even with CRC. There is no retry on
+    // RESET/STEP failure, so the first burst must reload before either command.
+    assert_ne!(loaded, epoch());
+    assert_ne!(drafter.loaded_epoch(), Some(epoch()));
+    let mut token = 1;
+    let mut expected = 0;
+    for steps in 1..=4 {
+        spec.control = Default::default();
+        let before = spec.graph.stats.vtcm_steps;
+        let (extra, rows) = spec.burst(token, &[], steps).unwrap();
+        assert_eq!(spec.graph.stats.vtcm_steps - before, steps as u64);
+        assert_eq!(drafter.loaded_epoch(), Some(epoch()));
+        if id == 0 {
+            assert_eq!(extra, vec![0; steps]);
+        } else {
+            assert!(extra.is_empty());
+            assert_eq!(spec.rejection().unwrap().0, id);
+        }
+        assert_eq!(pos().unwrap(), expected + extra.len() as u32);
+        let sampled = steps == 3;
+        for (i, row) in rows.iter().enumerate() {
+            let reference = plain.decode(token).unwrap();
+            assert_eq!(bits(row), bits(&reference));
+            if sampled {
+                // Inverse CDF on complete target logits with the same draw.
+                let sample = |v: &Row| {
+                    let peak = v[winner(v) as usize];
+                    let weights: Vec<_> = v
+                        .iter()
+                        .map(|&x| (f64::from(x - peak) / 0.8).exp())
+                        .collect();
+                    let mut left = 0.31 * weights.iter().sum::<f64>();
+                    weights
+                        .iter()
+                        .position(|w| {
+                            left -= w;
+                            left <= 0.
+                        })
+                        .unwrap() as u32
+                };
+                token = sample(&reference);
+                assert_eq!(token, sample(row));
+                assert_ne!(token, 0);
+                spec.rewind(1).unwrap();
+                break;
+            }
+            token = winner(&reference);
+            if i < extra.len() {
+                assert_eq!(extra[i], token)
+            }
+        }
+        if !sampled {
+            expected += extra.len() as u32
+        }
+        assert_eq!(pos().unwrap(), expected);
+        assert_eq!(spec.tokens(), plain.tokens());
+        assert!(spec.bank == plain.bank);
+    }
+    if id == 0 {
+        let mut other = shared.new_session().unwrap();
+        let loaded = epoch();
+        other.prefill(&prompt).unwrap();
+        assert_ne!(loaded, epoch());
+        let (extra, _) = other.burst(1, &[], 2).unwrap();
+        assert_eq!(extra.len(), 2);
+        assert_eq!(pos().unwrap(), 2, "a different session must start fresh");
+        spec.restore(&spec.snapshot()).unwrap();
+        assert_eq!(
+            pos().unwrap(),
+            2,
+            "a stale owner must not rewind another sequence"
+        );
+        // The mini shape skips DSA. Submit a real Nano DSA tile on this
+        // same device between a proposal and its owner's reset.
+        let kv = crate::graph::Kv {
+            rows: vec![half::f16::ZERO; 512],
+            index: vec![half::f16::ZERO; 128],
+            ..Default::default()
+        };
+        crate::hmx::Layer(slot, 0)
+            .dsa(
+                &kv,
+                &mut vec![vec![1.; 4096]],
+                &vec![],
+                &vec![],
+                &mut other.graph.stats,
+            )
+            .unwrap();
+        assert_ne!(drafter.loaded_epoch(), Some(epoch()));
+        other.reset();
+        assert_eq!(drafter.loaded_epoch(), Some(epoch()));
+        assert_eq!(pos().unwrap(), 0);
+    }
+    // An out-of-shortlist input must still have usable native teacher KV.
+    spec.control = Default::default();
+    let before = spec.graph.stats.vtcm_steps;
+    let (_, rows) = spec.burst(9000, &[], 1).unwrap();
+    assert_eq!(bits(&rows[0]), bits(&plain.decode(9000).unwrap()));
+    assert_eq!(spec.graph.stats.vtcm_steps, before);
+    spec.reset();
+    assert_eq!(pos().unwrap(), 0);
 }

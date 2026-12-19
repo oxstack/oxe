@@ -39,12 +39,14 @@
 #include "oxn_hmx_w8a8.h"
 #include "oxn_attn.h"
 #include "oxn_hmx_dsa.h"
+#include "oxn_vtcm_draft.h"
 #include "../common/oxn_native_check.h"
 #include "../common/oxn_moe_check.h"
 #include "../common/oxn_hc_check.h"
 #include "../common/oxn_w8a8.h"
 #include "../common/oxn_attn_check.h"
 #include "../common/oxn_dsa_check.h"
+#include "../common/oxn_vtcm_draft_check.h"
 
 #define EXPORT __attribute__((visibility("default")))
 
@@ -81,6 +83,8 @@ static struct {
     qurt_mutex_t cmd_mu;    /* W9-2: serializes concurrent 2-deep FastRPC threads on VTCM/HMX/UDMA */
     int        mu_init;
     int        opened;
+    int        vdraft_loaded;
+    uint32_t   vdraft_crc;
 } g;
 
 /* error return that also reports the detail value in the response */
@@ -171,6 +175,8 @@ static void session_stop(void) {
     oxn_res_release(&g.res);  /* safe when nothing is held */
     power_release();
     if (g.dma_mem) { free(g.dma_mem); g.dma_mem = NULL; g.dq = NULL; }
+    g.vdraft_loaded = 0;
+    g.vdraft_crc = 0;
     g.started = 0;
 }
 
@@ -385,6 +391,120 @@ static int op_dsa(const struct oxn_cmd * c, struct oxn_rsp * r) {
     r->v[10]                     = (uint32_t) (st.hmx_pcycles >> 32);
     r->v[OXN_V_DETAIL]           = (uint32_t) st.deq_pcycles;
     return 0;
+}
+
+static int op_vtcm_draft(const struct oxn_cmd * c, struct oxn_rsp * r, int * used_dma) {
+    if (!g.started) return fail(r, OXN_E_NOT_STARTED, 0);
+    if (g.perop || !g.res.rctx || !g.res.vtcm || !g.dq) {
+        return fail(r, OXN_E_VDRAFT_KERNEL, (uint32_t) g.perop);
+    }
+
+    struct oxn_slot_view sv[OXN_MAX_SLOTS];
+    for (int i = 0; i < OXN_MAX_SLOTS; i++) sv[i].bytes = g.slot[i].bytes;
+    uint32_t detail = 0;
+    int e = oxn_vdraft_check(c->a, sv, g.res.vtcm_bytes, &detail);
+    if (e) return fail(r, e, detail);
+
+    const uint32_t sub = c->a[OXN_VDRAFT_SUB];
+    uint64_t q0 = HAP_perf_get_qtimer_count();
+    int rc = 0;
+
+    switch (sub) {
+        case OXN_VDRAFT_LOAD: {
+            const uint8_t * payload = (const uint8_t *)(uintptr_t)(g.slot[c->a[OXN_VDRAFT_SLOT]].va + c->a[OXN_VDRAFT_OFF]);
+            const int check_crc = (c->a[OXN_VDRAFT_FLAGS] & OXN_VDRAFT_F_CHECK_CRC) != 0u;
+            uint32_t crc = 0, pcycles = 0;
+            g.vdraft_loaded = 0;
+            g.vdraft_crc = 0;
+            *used_dma = 1;
+            rc = oxn_vdraft_load(g.res.vtcm, g.res.vtcm_bytes, g.dq,
+                                 payload, c->a[OXN_VDRAFT_BYTES],
+                                 c->a[OXN_VDRAFT_EXPECTED_CRC], check_crc,
+                                 &crc, &pcycles);
+            uint64_t q1 = HAP_perf_get_qtimer_count();
+            if (rc) return fail(r, OXN_E_VDRAFT_KERNEL, rc == -4 ? crc : (uint32_t)rc);
+            g.vdraft_loaded = 1;
+            g.vdraft_crc = crc;
+            r->v[0]  = crc;
+            r->v[1]  = OXN_VDRAFT_PAYLOAD_BYTES;
+            r->v[2]  = OXN_VDRAFT_VTCM_MIN_BYTES;
+            r->v[8]  = 0u;
+            r->v[9]  = (uint32_t) HAP_perf_qtimer_count_to_us(q1 - q0);
+            r->v[10] = pcycles;
+            r->v[11] = OXN_VDRAFT_MAGIC;
+            return 0;
+        }
+        case OXN_VDRAFT_RESET_KV: {
+            if (!g.vdraft_loaded) return fail(r, OXN_E_VDRAFT_KERNEL, 0u);
+            uint32_t kv_pos = 0;
+            rc = oxn_vdraft_reset_kv(g.res.vtcm, g.res.vtcm_bytes, g.vdraft_crc, &kv_pos);
+            uint64_t q1 = HAP_perf_get_qtimer_count();
+            if (rc) { g.vdraft_loaded = 0; g.vdraft_crc = 0; return fail(r, OXN_E_VDRAFT_KERNEL, (uint32_t)rc); }
+            r->v[0]  = g.vdraft_crc;
+            r->v[8]  = kv_pos;
+            r->v[9]  = (uint32_t) HAP_perf_qtimer_count_to_us(q1 - q0);
+            r->v[11] = OXN_VDRAFT_MAGIC;
+            return 0;
+        }
+        case OXN_VDRAFT_REWIND_KV: {
+            if (!g.vdraft_loaded) return fail(r, OXN_E_VDRAFT_KERNEL, 0u);
+            uint32_t kv_pos = 0;
+            rc = oxn_vdraft_rewind_kv(g.res.vtcm, g.res.vtcm_bytes, g.vdraft_crc,
+                                      c->a[OXN_VDRAFT_NEW_POS], &kv_pos);
+            uint64_t q1 = HAP_perf_get_qtimer_count();
+            if (rc == -2) return fail(r, OXN_E_VDRAFT_ARGS, c->a[OXN_VDRAFT_NEW_POS]);
+            if (rc) { g.vdraft_loaded = 0; g.vdraft_crc = 0; return fail(r, OXN_E_VDRAFT_KERNEL, (uint32_t)rc); }
+            r->v[0]  = g.vdraft_crc;
+            r->v[8]  = kv_pos;
+            r->v[9]  = (uint32_t) HAP_perf_qtimer_count_to_us(q1 - q0);
+            r->v[11] = OXN_VDRAFT_MAGIC;
+            return 0;
+        }
+        case OXN_VDRAFT_CRC: {
+            if (!g.vdraft_loaded) return fail(r, OXN_E_VDRAFT_KERNEL, 0u);
+            uint32_t live = 0, kv_pos = 0, ok = 0;
+            rc = oxn_vdraft_crc(g.res.vtcm, g.res.vtcm_bytes, g.vdraft_crc, &live, &kv_pos, &ok);
+            uint64_t q1 = HAP_perf_get_qtimer_count();
+            if (rc) return fail(r, OXN_E_VDRAFT_KERNEL, live);
+            r->v[0]  = live;
+            r->v[1]  = g.vdraft_crc;
+            r->v[2]  = ok;
+            r->v[8]  = kv_pos;
+            r->v[9]  = (uint32_t) HAP_perf_qtimer_count_to_us(q1 - q0);
+            r->v[11] = OXN_VDRAFT_MAGIC;
+            return 0;
+        }
+        case OXN_VDRAFT_STEP: {
+            if (!g.vdraft_loaded) return fail(r, OXN_E_VDRAFT_KERNEL, 0u);
+            const uint16_t * target_h = (const uint16_t *)(uintptr_t)(g.slot[c->a[OXN_VDRAFT_SLOT]].va + c->a[OXN_VDRAFT_OFF]);
+            uint32_t toks[4] = {0, 0, 0, 0};
+            float logits[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            uint32_t kv_pos = 0, pcycles = 0;
+            *used_dma = 1;
+            rc = oxn_vdraft_step(g.res.vtcm, g.res.vtcm_bytes, g.dq, &g.pool,
+                                 target_h, c->a[OXN_VDRAFT_STEPS], c->a[OXN_VDRAFT_SEED_TOK],
+                                 g.vdraft_crc, toks, logits, &kv_pos, &pcycles);
+            uint64_t q1 = HAP_perf_get_qtimer_count();
+            if (rc == -4) return fail(r, OXN_E_VDRAFT_ARGS, c->a[OXN_VDRAFT_STEPS]);
+            if (rc) {
+                if (rc == -1) { g.vdraft_loaded = 0; g.vdraft_crc = 0; }
+                return fail(r, OXN_E_VDRAFT_KERNEL, (uint32_t)rc);
+            }
+            for (uint32_t i = 0u; i < 4u; ++i) {
+                uint32_t lb = 0u;
+                memcpy(&lb, &logits[i], 4u);
+                r->v[i]      = toks[i];
+                r->v[4u + i] = lb;
+            }
+            r->v[8]  = kv_pos;
+            r->v[9]  = (uint32_t) HAP_perf_qtimer_count_to_us(q1 - q0);
+            r->v[10] = g.vdraft_crc;
+            r->v[11] = OXN_VDRAFT_MAGIC;
+            return 0;
+        }
+        default:
+            return fail(r, OXN_E_VDRAFT_ARGS, sub);
+    }
 }
 
 static int op_attn(const struct oxn_cmd * c, struct oxn_rsp * r) {
@@ -987,7 +1107,7 @@ static int op_power(const struct oxn_cmd * c, struct oxn_rsp * r) {
 static int op_resmode(const struct oxn_cmd * c, struct oxn_rsp * r) {
     if (!g.started) return fail(r, OXN_E_NOT_STARTED, 0);
     const uint32_t m = c->a[0];
-    if (m == OXN_RES_PEROP) { oxn_res_op_end(&g.res); g.perop = 1; }
+    if (m == OXN_RES_PEROP) { g.vdraft_loaded = 0; g.vdraft_crc = 0; oxn_res_op_end(&g.res); g.perop = 1; }
     else if (m == OXN_RES_HOLD) {
         uint32_t d2 = 0;
         int pe = oxn_res_op_begin(&g.res, &d2);
@@ -1018,13 +1138,13 @@ static __attribute__((noinline)) int op_stream(const struct oxn_cmd *c, struct o
         if (cmd.ver != OXN_PROTO_VER) rsp.status = OXN_E_PROTO_VER;
         else switch (cmd.op) {
             case OXN_OP_STOP: break;
-            case OXN_OP_GEMM: rsp.status = op_gemm(&cmd, &rsp); break;
-            case OXN_OP_GEMM_W8A8: rsp.status = op_gemm_w8a8(&cmd, &rsp); break;
-            case OXN_OP_MOE_FFN: rsp.status = op_moe_ffn(&cmd, &rsp); break;
-            case OXN_OP_HC_CHAIN: rsp.status = op_hc_chain(&cmd, &rsp); break;
-            case OXN_OP_BATCH: rsp.status = op_batch(&cmd, &rsp); break;
-            case OXN_OP_ATTN: rsp.status = op_attn(&cmd, &rsp); break;
-            case OXN_OP_DSA: rsp.status = op_dsa(&cmd, &rsp); break;
+            case OXN_OP_GEMM: g.vdraft_loaded = 0; g.vdraft_crc = 0; rsp.status = op_gemm(&cmd, &rsp); break;
+            case OXN_OP_GEMM_W8A8: g.vdraft_loaded = 0; g.vdraft_crc = 0; rsp.status = op_gemm_w8a8(&cmd, &rsp); break;
+            case OXN_OP_MOE_FFN: g.vdraft_loaded = 0; g.vdraft_crc = 0; rsp.status = op_moe_ffn(&cmd, &rsp); break;
+            case OXN_OP_HC_CHAIN: g.vdraft_loaded = 0; g.vdraft_crc = 0; rsp.status = op_hc_chain(&cmd, &rsp); break;
+            case OXN_OP_BATCH: g.vdraft_loaded = 0; g.vdraft_crc = 0; rsp.status = op_batch(&cmd, &rsp); break;
+            case OXN_OP_ATTN: g.vdraft_loaded = 0; g.vdraft_crc = 0; rsp.status = op_attn(&cmd, &rsp); break;
+            case OXN_OP_DSA: g.vdraft_loaded = 0; g.vdraft_crc = 0; rsp.status = op_dsa(&cmd, &rsp); break;
             default: rsp.status = OXN_E_BAD_OP;
         }
         if (g.dq) { dma_queue_flush(g.dq); dmwait(); }
@@ -1071,16 +1191,17 @@ static int do_cmd(oxn_remote_arg * pra) {
         case OXN_OP_STOP:   session_stop(); rc = 0; break;
         case OXN_OP_MMAP:   rc = op_mmap(c, r); break;
         case OXN_OP_MUNMAP: rc = op_munmap(c, r); break;
-        case OXN_OP_GEMM:   rc = op_gemm(c, r); used_dma = 1; break;
-        case OXN_OP_K1:     rc = op_k1(c, r); used_dma = 1; break;
-        case OXN_OP_NATIVE_BATCH: rc = op_native_batch(c, r); used_dma = 1; break;
-        case OXN_OP_MOE_FFN:      rc = op_moe_ffn(c, r); used_dma = 1; break;
-        case OXN_OP_HC_CHAIN:     rc = op_hc_chain(c, r); used_dma = 1; break;
-        case OXN_OP_BATCH:        rc = op_batch(c, r); used_dma = 1; break;
-        case OXN_OP_GEMM_W8A8:    rc = op_gemm_w8a8(c, r); used_dma = 1; break;
-        case OXN_OP_ATTN:         rc = op_attn(c, r); used_dma = 1; break;
-        case OXN_OP_DSA:          rc = op_dsa(c, r); used_dma = 1; break;
-        case OXN_OP_DMATEST: rc = op_dmatest(c, r); used_dma = 1; break;
+        case OXN_OP_GEMM:   g.vdraft_loaded = 0; g.vdraft_crc = 0; rc = op_gemm(c, r); used_dma = 1; break;
+        case OXN_OP_K1:     g.vdraft_loaded = 0; g.vdraft_crc = 0; rc = op_k1(c, r); used_dma = 1; break;
+        case OXN_OP_NATIVE_BATCH: g.vdraft_loaded = 0; g.vdraft_crc = 0; rc = op_native_batch(c, r); used_dma = 1; break;
+        case OXN_OP_MOE_FFN:      g.vdraft_loaded = 0; g.vdraft_crc = 0; rc = op_moe_ffn(c, r); used_dma = 1; break;
+        case OXN_OP_HC_CHAIN:     g.vdraft_loaded = 0; g.vdraft_crc = 0; rc = op_hc_chain(c, r); used_dma = 1; break;
+        case OXN_OP_BATCH:        g.vdraft_loaded = 0; g.vdraft_crc = 0; rc = op_batch(c, r); used_dma = 1; break;
+        case OXN_OP_GEMM_W8A8:    g.vdraft_loaded = 0; g.vdraft_crc = 0; rc = op_gemm_w8a8(c, r); used_dma = 1; break;
+        case OXN_OP_ATTN:         g.vdraft_loaded = 0; g.vdraft_crc = 0; rc = op_attn(c, r); used_dma = 1; break;
+        case OXN_OP_DSA:          g.vdraft_loaded = 0; g.vdraft_crc = 0; rc = op_dsa(c, r); used_dma = 1; break;
+        case OXN_OP_VTCM_DRAFT:   rc = op_vtcm_draft(c, r, &used_dma); break;
+        case OXN_OP_DMATEST: g.vdraft_loaded = 0; g.vdraft_crc = 0; rc = op_dmatest(c, r); used_dma = 1; break;
         case OXN_OP_POWER:  rc = op_power(c, r); break;
         case OXN_OP_RESMODE: rc = op_resmode(c, r); break;
         case OXN_OP_PWRINFO: rc = op_pwrinfo(r); break;
@@ -1088,8 +1209,8 @@ static int do_cmd(oxn_remote_arg * pra) {
         case OXN_OP_STREAM: rc = op_stream(c, r); break;
         case OXN_OP_DOORBELL: rc = op_doorbell(c, r); break;
         case OXN_OP_ECHO_LOOP: rc = op_echo_loop(c, r); break;
-        case OXN_OP_Q4K_PROBE: rc = op_q4k_probe(c, r); used_dma = 1; break;
-        case OXN_OP_ROOF:    rc = op_roof(c, r); break;
+        case OXN_OP_Q4K_PROBE: g.vdraft_loaded = 0; g.vdraft_crc = 0; rc = op_q4k_probe(c, r); used_dma = 1; break;
+        case OXN_OP_ROOF:    g.vdraft_loaded = 0; g.vdraft_crc = 0; rc = op_roof(c, r); break;
         case OXN_OP_INFO: {
             uint32_t n = 0;
             for (int i = 0; i < OXN_MAX_SLOTS; i++) n += g.slot[i].bytes ? 1u : 0u;
