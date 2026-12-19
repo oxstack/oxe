@@ -292,6 +292,7 @@ impl NemoSession {
                         for kv in &mut self.graph.kv {
                             kv.rows.shrink_to(reserved * 2 * s.att);
                             kv.index.shrink_to(reserved * s.idx);
+                            kv.decode_index.shrink_to(reserved * s.idx);
                         }
                         let growth = (self.reserved - reserved) as u64 * KV_BYTES;
                         shared.lock()?.release(growth, shared.available);
@@ -377,6 +378,8 @@ fn read_rows(
                 return Err("invalid Nano MTP padding".into());
             }
         }
+        // A restore can overwrite an existing suffix, even on a short read.
+        k.decode_index.truncate(a.saturating_sub(lag) * s.idx);
         for (data, stride) in [(&mut k.rows, 2 * s.att), (&mut k.index, s.idx)] {
             let start = a.saturating_sub(lag) * stride;
             if data.len() < start {

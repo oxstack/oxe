@@ -211,6 +211,13 @@ pub(crate) fn apply(
     Ok(hidden - masks.iter().map(|m| m.count_ones() as usize).sum::<usize>())
 }
 
+#[cfg(target_arch = "aarch64")]
+use neon::factors as tile_factors;
+#[cfg(not(target_arch = "aarch64"))]
+fn tile_factors(sc: &[u8; 32]) -> [f32; 32] {
+    sc.map(scale)
+}
+
 const STRIPE: usize = 256;
 const DECODE_LANES: usize = 8;
 
@@ -312,11 +319,7 @@ fn micro(
             continue;
         }
         let start = b * outputs + offset;
-        let bytes = scales[start..].first_chunk::<32>().unwrap();
-        #[cfg(target_arch = "aarch64")]
-        let factors = neon::expand(bytes);
-        #[cfg(not(target_arch = "aarch64"))]
-        let factors = bytes.map(scale);
+        let factors = tile_factors(scales[start..].first_chunk::<32>().unwrap());
         let mut mask = active;
         while mask != 0 {
             let j = b * 32 + mask.trailing_zeros() as usize;
@@ -397,24 +400,33 @@ mod neon {
         vaddvq_s32(vdotq_s32(acc, hi, vld1q_s8(v[16..].as_ptr())))
     }
     #[inline(always)]
-    unsafe fn unpack(p: *const u8) -> [float32x4_t; 8] {
-        let bytes = vld1q_u8(p);
+    unsafe fn table() -> uint8x16_t {
         // The doubled E2M1 values are small integers. All fit exactly
         // in FP16 with a zero low byte. TBL + SHLL reconstruct their bits
         // before widening to FP32, with no half-precision arithmetic.
         const HIGH: [u8; 16] = [
-            0, 0x3c, 0x40, 0x42, 0x44, 0x46, 0x48, 0x4a, 0, 0xbc, 0xc0, 0xc2, 0xc4, 0xc6, 0xc8,
+            0, 0x3c, 0x40, 0x42, 0x44, 0x46, 0x48, 0x4a, 0x80, 0xbc, 0xc0, 0xc2, 0xc4, 0xc6, 0xc8,
             0xca,
         ];
-        let table = vld1q_u8(HIGH.as_ptr());
+        vld1q_u8(HIGH.as_ptr())
+    }
+    #[inline(always)]
+    unsafe fn unpack(p: *const u8, table: uint8x16_t, adjustment: Option<[uint8x16_t; 2]>) -> Tile {
+        let bytes = vld1q_u8(p);
         let mut result = [vdupq_n_f32(0.); 8];
-        for (dst, idx) in result
+        for (i, (dst, idx)) in result
             .as_chunks_mut::<4>()
             .0
             .iter_mut()
             .zip([vandq_u8(bytes, vdupq_n_u8(15)), vshrq_n_u8::<4>(bytes)])
+            .enumerate()
         {
-            let q = vqtbl1q_u8(table, idx);
+            let mut q = vqtbl1q_u8(table, idx);
+            if let Some(delta) = adjustment {
+                // Subtract four per exponent step in the high byte. At e=114
+                // even +/-1 is normal. Saturation handles +0, preserve -0 explicitly.
+                q = vbslq_u8(vceqq_u8(q, vdupq_n_u8(0x80)), q, vqsubq_u8(q, delta[i]));
+            }
             for (pair, bytes) in dst
                 .as_chunks_mut::<2>()
                 .0
@@ -428,12 +440,30 @@ mod neon {
         }
         result
     }
+    #[inline(always)]
+    pub(super) fn scaled_block(b: &[u8; 17]) -> Tile {
+        // SAFETY: the exponent is followed by exactly 16 packed bytes.
+        unsafe {
+            let p = b[1..].as_ptr();
+            if (114..=128).contains(&b[0]) {
+                // W1 shares an exponent across the block. Scale the table once,
+                // leaving lane 8 (-0) alone.
+                let delta = vsetq_lane_u8::<8>(0, vdupq_n_u8(4 * (128 - b[0])));
+                unpack(p, vqsubq_u8(table(), delta), None)
+            } else {
+                unpack(p, table(), None).map(|q| vmulq_n_f32(q, scale(b[0])))
+            }
+        }
+    }
     pub(super) fn shared_row(row: &[u8], inputs: &[&Input<'_>], sums: &mut [f32; 8]) {
         // SAFETY: complete MX blocks, and four f32 per activation chunk.
         unsafe {
             let mut acc = [vdupq_n_f32(0.); 8];
             for (j, b) in row.as_chunks::<17>().0.iter().enumerate() {
-                let weights = unpack(b[1..].as_ptr()).map(|q| vmulq_n_f32(q, scale(b[0])));
+                // On M2, sharing the FP32 multiply across tokens beats
+                // the extra exponent branch in this loop.
+                let weights =
+                    unpack(b[1..].as_ptr(), table(), None).map(|q| vmulq_n_f32(q, scale(b[0])));
                 for (dst, v) in acc.iter_mut().zip(inputs) {
                     let x = &v.x.as_chunks::<32>().0[j];
                     for (weight, a) in weights.iter().zip(x.as_chunks::<4>().0) {
@@ -454,12 +484,11 @@ mod neon {
                 .iter()
                 .zip(x.as_chunks::<32>().0.iter())
             {
-                let s = scale(b[0]);
-                for (q, v) in unpack(b[1..].as_ptr())
+                for (q, v) in scaled_block(b)
                     .into_iter()
                     .zip(inputs.as_chunks::<4>().0.iter())
                 {
-                    acc = vaddq_f32(acc, vmulq_f32(vmulq_n_f32(q, s), vld1q_f32(v.as_ptr())));
+                    acc = vaddq_f32(acc, vmulq_f32(q, vld1q_f32(v.as_ptr())));
                 }
             }
             vaddvq_f32(acc)
@@ -511,12 +540,35 @@ mod neon {
             unsafe { vst1q_f32(chunk.as_mut_ptr(), v) }
         }
     }
+    #[derive(Clone, Copy)]
+    pub(super) enum Factors {
+        High([uint8x16_t; 2]),
+        Full([f32; 32]),
+    }
     #[inline(always)]
-    pub(super) fn scaled(code: &[u8], s: &[f32; 32]) -> Tile {
+    pub(super) fn factors(sc: &[u8; 32]) -> Factors {
+        // SAFETY: two complete vectors of exponent bytes.
+        unsafe {
+            let e = [vld1q_u8(sc.as_ptr()), vld1q_u8(sc[16..].as_ptr())];
+            let delta = e.map(|v| vsubq_u8(vdupq_n_u8(128), v));
+            // Exponents above 128 wrap to a difference larger than 14.
+            if vmaxvq_u8(vmaxq_u8(delta[0], delta[1])) <= 14 {
+                Factors::High(delta.map(|v| vshlq_n_u8::<2>(v)))
+            } else {
+                Factors::Full(expand(sc))
+            }
+        }
+    }
+    #[inline(always)]
+    pub(super) fn scaled(code: &[u8], s: &Factors) -> Tile {
         assert_eq!(code.len(), 16);
         // SAFETY: complete code tile and four scales per vector.
         unsafe {
-            let mut q = unpack(code.as_ptr());
+            let s = match s {
+                Factors::High(delta) => return unpack(code.as_ptr(), table(), Some(*delta)),
+                Factors::Full(s) => s,
+            };
+            let mut q = unpack(code.as_ptr(), table(), None);
             for (w, factor) in q.iter_mut().zip(s.as_chunks::<4>().0) {
                 *w = vmulq_f32(*w, vld1q_f32(factor.as_ptr()));
             }
@@ -602,8 +654,8 @@ mod neon {
                     std::array::from_fn(|i| vld1q_f32(block.as_chunks::<4>().0[i].as_ptr()));
                 for (dst, row) in acc.iter_mut().zip(rows) {
                     let b = &row.as_chunks::<17>().0[j];
-                    for (q, v) in unpack(b[1..].as_ptr()).into_iter().zip(a) {
-                        *dst = vaddq_f32(*dst, vmulq_f32(vmulq_n_f32(q, scale(b[0])), v));
+                    for (q, v) in scaled_block(b).into_iter().zip(a) {
+                        *dst = vaddq_f32(*dst, vmulq_f32(q, v));
                     }
                 }
             }
@@ -905,7 +957,7 @@ fn grouped_tile(
             continue;
         }
         let sc = &scales.as_chunks::<32>().0[b * latent / 32 + tile];
-        let factors = sc.map(scale);
+        let factors = tile_factors(sc);
         let mut mask = active;
         while mask != 0 {
             let j = b * 32 + mask.trailing_zeros() as usize;
@@ -1020,10 +1072,7 @@ fn decode_tile(
         .enumerate()
     {
         let b = first / 32 + i;
-        let factors = scales[b * s.latent + col..]
-            .first_chunk::<32>()
-            .unwrap()
-            .map(scale);
+        let factors = tile_factors(scales[b * s.latent + col..].first_chunk::<32>().unwrap());
         for (k, dst) in block.as_chunks_mut::<COLS>().0.iter_mut().enumerate() {
             let pos = ((b * 32 + k) * s.latent + col) / 2;
             let code = &codes[pos..][..16];
@@ -1851,7 +1900,7 @@ mod tests {
                     let code = &codes[pos..][..16];
                     let dst = &mut row[off..][..32];
                     #[cfg(target_arch = "aarch64")]
-                    neon::store_tile(neon::scaled(code, &factors), dst);
+                    neon::store_tile(neon::scaled(code, &neon::Factors::Full(factors)), dst);
                     #[cfg(not(target_arch = "aarch64"))]
                     for i in 0..32 {
                         let c = (code[i % 16] >> (4 * (i / 16))) & 15;
@@ -2057,6 +2106,32 @@ mod tests {
             }
         }
     }
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn scaled_weights_match_all_encodings() {
+        let codes: [u8; 16] = std::array::from_fn(|i| (i as u8) | ((15 - i as u8) << 4));
+        let check = |tile, exponents: &[u8; 32]| {
+            let mut weights = [0.; 32];
+            neon::store_tile(tile, &mut weights);
+            for (i, (&v, &e)) in weights.iter().zip(exponents).enumerate() {
+                let c = if i < 16 { i } else { 31 - i } as u8;
+                assert_eq!(v.to_bits(), dequant(e, c).to_bits(), "e={e} c={c}");
+            }
+        };
+        for e in 0..=255 {
+            let mut sc = [e; 32];
+            check(neon::scaled(&codes, &neon::factors(&sc)), &sc);
+            let mut b = [e; 17];
+            b[1..].copy_from_slice(&codes);
+            check(neon::scaled_block(&b), &sc);
+            // Mix high and low nibbles with different scales and one
+            // potentially exceptional exponent in either vector.
+            sc = std::array::from_fn(|i| 114 + (i % 15) as u8);
+            sc[e as usize % 32] = e;
+            check(neon::scaled(&codes, &neon::factors(&sc)), &sc);
+        }
+    }
+
     #[test]
     fn encoding() {
         assert_eq!(dequant(127, 8).to_bits(), (-0f32).to_bits());
