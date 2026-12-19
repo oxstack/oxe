@@ -3121,9 +3121,11 @@ version = "0.9.2"
 dependencies = [
  "cc",
  "gguf",
+ "half",
  "kernels-sys",
  "libc",
  "lz4_flex",
+ "memmap2",
  "model",
  "oxe2",
  "oxn",

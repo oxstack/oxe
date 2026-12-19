@@ -4397,6 +4397,7 @@ impl<E: Engine> Worker<E> {
         want_yield: &mut dyn FnMut() -> bool,
     ) -> Result<bool, GenError> {
         if !run.prefill_only {
+            self.engine.prepare_decode(p.fast_mode)?;
             self.engine.set_distill_mode(p.fast_mode);
             self.engine
                 .set_strict_greedy(p.sampling.temperature == 0.0 && !p.fast_mode.is_fast());

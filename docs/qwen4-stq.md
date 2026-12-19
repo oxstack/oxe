@@ -1,0 +1,71 @@
+# Qwen4-35B-A3B routed experts for `:fast`
+
+Use this experimental sidecar to reduce routed weight size. It changes model outputs. Keep the GGUF for prompt prefill, shared weights and exact decoding. The M2 measurements below show a cost in warm projection latency.
+
+## Pack and serve
+
+Run the packer once using the same first shard the server opens. Choose `2.0`, `2.25`, `2.5` or `3.0`. Supported routed source blocks are IQ4_XS, Q4_K, Q5_K and Q6_K. The packer reads one matrix at a time, writes a temporary file beside the destination and refuses to overwrite an existing file.
+
+```sh
+cargo run --release --locked -p qwen4exp --bin qwen4-stq-pack -- \
+  /models/model.gguf /models/model.oxstq 2.25
+```
+
+Serve the original GGUF using the Qwen4 engine with a fast alias enabled. For example, with the alias `qwen4:fast`, request that alias for approximate decode and the base model for strict decode. The CLI forwards `OXE_QWEN4_STQ_SIDECAR=/other/path/model.oxstq` to the server. This setting chooses the file for fast requests only. An unset or empty value selects the sibling obtained by replacing the first shard's extension with `.oxstq`.
+
+* Strict requests, prompt prefill, strict copy verification and turbo never activate STQ. Generation resets the selector when leaving the decode loop. Existing fast KV taint limits still apply to reuse and persistence.
+* The first fast decode validates the file. A missing automatic sibling keeps the existing GGUF path. An explicit missing file, invalid sidecar or unavailable unified expert graph fails the fast request. The server keeps the validated read-only mapping until it releases the expert cache. Keep the GGUF and sidecar immutable while in use. Restart to change files.
+* The CPU callback gathers up to eight rows that selected the same expert, applies gate, up, SwiGLU and down, then writes separate router slots. The graph retains its original routing, combination, shared FFN, attention, GDN, embeddings and LM head. This path covers the unified generation callback at widths 1–25. Accelerator prefill remains separate.
+* Linux AArch64 and Apple Silicon use DOTPROD when available. Set `OXE_ASM_KERNELS=off` at build time for portable Rust. The portable codec also works on x86-64. The existing full Flash graph requires AArch64.
+
+## OXQSTQ1 layout
+
+The 48-byte header contains eight bytes `OXQSTQ1\0` (a final NUL), version byte 1, rate byte 4/9/5/6 respectively, six reserved zero bytes and a SHA-256 fingerprint. Hash the four dimensions (40, 256, 2048, 512) as little-endian u64s followed by each shard's little-endian u64 length and full contents in loader order. The final 32 bytes are SHA-256 over the header and all records. Cold validation reads all source shards and the sidecar once.
+
+Records are in layer, expert, gate/up/down order. In mixed files even expert IDs use 2 bits and odd IDs use 2.5 bits. The signed normalized Walsh-Hadamard transform rotates each weight row and activation with the same signs. Each four-row by 128-column tile stores four little-endian FP16 scales then four 32-column blocks. Four independent two-state Viterbi paths per row start at state zero per block. At 2.5 bits the branch width alternates between two and three. The dot kernels reconstruct signed levels with TBL, accumulate Q8 products with SDOT and apply both scales before FP32 addition.
+
+## Routed weight footprint
+
+The 40 × 256 × 3 × 2048 × 512 weights total 32,212,254,720 values. Scales cost 0.125 bpw. The file adds 80 bytes to the payload. The uniform Q4_K baseline uses 144 bytes per 256 weights (16.875 GiB). Uniform IQ4_XS uses 136 bytes (15.9375 GiB) or 140 bytes after the existing LUT4 transcode (16.40625 GiB).
+
+| Nominal bpw | Effective bpw | File bytes | Payload GiB | GiB saved vs Q4_K | GiB saved vs LUT4 |
+|---:|---:|---:|---:|---:|---:|
+| 2.0 | 2.125 | 8,556,380,240 | 7.96875 | 8.90625 | 8.43750 |
+| 2.25 | 2.375 | 9,563,013,200 | 8.90625 | 7.96875 | 7.50000 |
+| 2.5 | 2.625 | 10,569,646,160 | 9.84375 | 7.03125 | 6.56250 |
+| 3.0 | 3.125 | 12,582,912,080 | 11.71875 | 5.15625 | 4.68750 |
+
+These are calculated payload differences. The sidecar uses reclaimable file-backed pages and 98 KiB of projection scratch per worker (up to 64). The original exact cache stays available. Budget separately for that cache, dense weights, KV, page cache and graph workspace. Total RSS, 16 GiB residency, LPDDR traffic and end-to-end throughput remain unmeasured.
+
+## Apple M2 projection measurements
+
+Asahi Linux on air, Apple M2, CPU 7, Rust 1.100.1, release profile. Each number is the median of five runs of the per-run median of 21 warmed calls, in microseconds per projection. M is the number of rows sharing one expert. IQ4_XS uses the production LUT4 layout and Q4_K uses the production 8×8 repack. Both include Q8_K activation preparation. STQ includes input copy, rotation, Q8 preparation, dot products and scaling. Gate and up share input preparation in the complete expert. The portable column uses the Rust integer oracle with the same packed weights. These synthetic hot-cache measurements exclude routing, loading, packing and graph execution.
+
+| Projection | M | IQ4_XS | Q4_K | 2.0 ASM | 2.0 Rust | 2.5 ASM | 2.5 Rust | 3.0 ASM | 3.0 Rust |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Gate/up 2048→512 | 1 | 20.96 | 18.83 | 35.62 | 2662.64 | 41.83 | 2754.72 | 45.54 | 2644.43 |
+| Gate/up 2048→512 | 4 | 39.58 | 49.04 | 84.54 | 2912.22 | 90.92 | 2954.51 | 93.92 | 2951.89 |
+| Gate/up 2048→512 | 8 | 66.29 | 83.29 | 151.21 | 3589.52 | 157.50 | 4460.69 | 160.38 | 4435.60 |
+| Down 512→2048 | 1 | 20.79 | 18.62 | 29.54 | 2654.09 | 35.79 | 2750.64 | 39.75 | 2627.18 |
+| Down 512→2048 | 4 | 38.54 | 48.12 | 60.04 | 2892.35 | 66.42 | 2931.64 | 69.83 | 2924.22 |
+| Down 512→2048 | 8 | 63.96 | 82.42 | 102.25 | 3542.39 | 108.42 | 4396.65 | 111.71 | 4413.60 |
+
+All nine TBL/SDOT tile entry points and nine fused row kernels had zero stack accesses in Linux LLVM disassembly. The 2.0/2.5/3.0 tile counts including return were 46/57/63 instructions for M1, 80/91/97 for M4 and 126/137/143 for M8. Tests compare 90,000 randomized integer tiles and the bits of all full-shape FP32 outputs with the portable reference. A thread-local allocator counter checks the warmed projection and routed callback. This equality concerns two implementations of the same lossy representation.
+
+## Synthetic projection quality
+
+Eight inputs per shape, xorshift32 seed 2026, uniform byte-derived inputs near ±1 and weights near ±0.05. Compare projected outputs against the corresponding unquantized FP32 dot products. SNR is 10 log10 of signal energy divided by squared error. Mixed metrics pool the 2.0 and 2.5 results equally before computing ratios. This measures single-projection error. Model perplexity and generation quality have not been evaluated.
+
+| Nominal bpw | Gate/up SNR dB | RMSE | Cosine | Down SNR dB | RMSE | Cosine |
+|---:|---:|---:|---:|---:|---:|---:|
+| 2.0 | 9.268 | 0.263940 | 0.940478 | 9.252 | 0.130477 | 0.940576 |
+| 2.25 | 9.911 | 0.245110 | 0.948648 | 9.891 | 0.121223 | 0.948586 |
+| 2.5 | 10.666 | 0.224708 | 0.956827 | 10.640 | 0.111201 | 0.956640 |
+| 3.0 | 14.846 | 0.138876 | 0.983492 | 14.874 | 0.068298 | 0.983605 |
+
+Run the measurement on Linux after building the test binary.
+
+```sh
+cargo test --release --locked -p qwen4exp --lib --no-run
+taskset -c 7 cargo test --release --locked -p qwen4exp --lib stq::tests::measure -- --ignored --nocapture
+```
