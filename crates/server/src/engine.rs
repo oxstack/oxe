@@ -459,6 +459,10 @@ pub trait Engine: Send + 'static {
     fn spec_max_depth(&self) -> usize {
         usize::MAX
     }
+    /// Optional draft cap near the output limit. The anchor is already emitted.
+    fn spec_budget(&self, _predict: i64, _decoded: usize) -> usize {
+        usize::MAX
+    }
     /// Speculation was requested at load but is not available (the reason); the engine runs
     /// without it. None = as requested.
     fn spec_fallback(&self) -> Option<String> {

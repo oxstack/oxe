@@ -178,6 +178,12 @@ impl Engine for Nano {
     fn spec_max_depth(&self) -> usize {
         self.max_depth
     }
+    fn spec_budget(&self, predict: i64, decoded: usize) -> usize {
+        // The last verified row predicts the bonus token.
+        usize::try_from(predict)
+            .unwrap_or(usize::MAX)
+            .saturating_sub(decoded + 1)
+    }
     fn spec_set_depth(&mut self, depth: usize) {
         self.depth = depth.min(self.max_depth)
     }
@@ -188,7 +194,9 @@ impl Engine for Nano {
         let draft = copy_proposal(&self.sam, token, self.depth);
         let (extra, rows) = self
             .inner
-            .burst(token, &draft, self.depth)
+            .burst_with_tail(token, &draft, self.depth, |prefix, cap| {
+                fused_tail(&self.sam, prefix, cap)
+            })
             .map_err(EngineError)?;
         self.sam.extend(token);
         self.sam.extend_slice(&extra);
@@ -246,6 +254,14 @@ impl Engine for Nano {
         let n = self.inner.preload(hint).map_err(EngineError)?;
         Ok(format!("Nano preloaded {n} experts"))
     }
+}
+
+// Include committed history for short MTP prefixes. Bound the lookup even on
+// long prompts and leave the automaton untouched until target verification.
+fn fused_tail(sam: &SuffixAutomaton, prefix: &[u32], cap: usize) -> Vec<u32> {
+    let mut tail = Vec::new();
+    sam.try_draft_after(prefix, 4, cap, &mut tail);
+    tail
 }
 
 // A three-token copy can fill a complete MTP round. An empty proposal
@@ -375,4 +391,50 @@ fn parked_nano_only_reuses_a_saved_position() {
         nano.prefill(&edit[3..]).unwrap(),
         plain.prefill(&edit).unwrap()
     );
+}
+
+#[test]
+fn fused_edit_commits_only_verified_tokens() {
+    for (budget, accepted) in [(7, 7), (7, 5), (7, 3), (5, 5), (3, 3), (1, 1)] {
+        let mut nano = Nano::fixture(nemoexp::mini_engine());
+        nano.max_depth = 7;
+        // A new left context before 7 defeats pure SAM. MTP predicts three
+        // zeros, resynchronizing with the earlier occurrence of [7, 0, 0, 0].
+        let mut prompt = [7, 0, 0, 0, 0, 0, 0, 0, 9];
+        if accepted < budget {
+            prompt[accepted + 1] = 8;
+        }
+        nano.prefill(&prompt).unwrap();
+        assert!(copy_proposal(&nano.sam, 7, 7).is_empty());
+        let cap = nano.spec_budget(budget as i64 + 2, 1);
+        assert_eq!(cap, budget);
+        nano.spec_set_depth(cap);
+        let (extra, rows) = nano.decode_spec(7).unwrap().unwrap();
+        assert_eq!(extra, vec![0; accepted]);
+        assert_eq!(nano.spec_counters(), (budget as u64, accepted as u64));
+        assert_eq!(nano.sam.tokens(), nano.inner.tokens());
+        assert_eq!(&nano.sam.tokens()[prompt.len() + 1..], extra);
+        let mut plain = nemoexp::mini_engine();
+        plain.prefill(&prompt).unwrap();
+        for (row, token) in rows.iter().zip(std::iter::once(7).chain(extra)) {
+            let expected = plain.decode(token).unwrap();
+            assert!(row
+                .iter()
+                .zip(expected)
+                .all(|(a, b)| a.to_bits() == b.to_bits()));
+        }
+        nano.spec_rewind(1).unwrap();
+        assert_eq!(nano.sam.tokens(), nano.inner.tokens());
+        assert_eq!(nano.sam.len(), prompt.len() + 1);
+    }
+}
+
+#[test]
+fn fused_short_prefix_requires_four_matching_tokens() {
+    let mut sam = SuffixAutomaton::new();
+    sam.extend_slice(&[1, 2, 3, 4, 5, 6, 9, 1, 2]);
+    assert_eq!(fused_tail(&sam, &[3, 4], 2), [5, 6]);
+    sam.extend(1);
+    assert_eq!(fused_tail(&sam, &[2, 3, 4], 2), [5, 6]);
+    assert!(fused_tail(&sam, &[8, 2, 3, 4], 2).is_empty());
 }
