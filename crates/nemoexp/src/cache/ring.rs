@@ -64,16 +64,26 @@ impl Reads {
         Err("missing expert range".into())
     }
 }
-fn parts(len: usize, low: bool) -> usize {
-    if !low {
-        1
-    } else if len >= 816 * PAGE {
+// Budget physical regions, since an unpacked expert can have four of them.
+// Larger batches use the caller's reader pool without taking the ring.
+fn split_limit(regions: usize, capacity: usize) -> Option<usize> {
+    match capacity.min(128).checked_div(regions)? {
+        0 => None,
+        1 => Some(1),
+        2 | 3 => Some(2),
+        _ => Some(4),
+    }
+}
+
+fn parts(len: usize, limit: usize) -> usize {
+    let desired = if len >= 816 * PAGE {
         4
     } else if len >= 384 * PAGE {
         2
     } else {
         1
-    }
+    };
+    desired.min(limit)
 }
 
 pub(super) struct Flight {
@@ -94,12 +104,15 @@ impl Flight {
         Self::submit(slot, reads)
     }
     pub(super) fn submit(slot: &mut Option<IoUring>, mut reads: Vec<Reads>) -> Option<Self> {
-        let low = reads.len() <= 2;
+        let regions = reads.iter().map(|job| job.0.len()).sum();
+        let sq = slot.as_mut()?.submission();
+        let limit = split_limit(regions, sq.capacity() - sq.len())?;
+        drop(sq);
         let mut entries = vec![];
         for job in &mut reads {
             for r in &mut job.0 {
                 let file = r.span.src.direct.as_ref().unwrap_or(&r.span.src.file);
-                let n = parts(r.span.len, low);
+                let n = parts(r.span.len, limit);
                 let step = r.span.len / PAGE / n * PAGE;
                 let mut start = 0;
                 let total = r.data.len();
@@ -152,19 +165,22 @@ impl Flight {
 
 #[test]
 fn geometry() {
-    for (pages, low, n) in [
-        (816, true, 4),
-        (408, true, 2),
-        (816, false, 1),
-        (384, true, 2),
-        (24, true, 1),
-    ] {
-        assert_eq!(parts(pages * PAGE, low), n);
+    for (pages, n) in [(816, 4), (408, 2), (384, 2), (24, 1)] {
+        assert_eq!(parts(pages * PAGE, 4), n);
     }
+    for count in [1, 2, 3, 4, 8, 16, 32] {
+        assert_eq!(split_limit(count, 512), Some(4));
+        let limit = split_limit(count * 4, 512).unwrap();
+        assert!(count * 4 * parts(816 * PAGE, limit) <= 128);
+    }
+    assert_eq!(split_limit(64, 512), Some(2));
+    assert_eq!(split_limit(128, 512), Some(1));
+    assert_eq!(split_limit(129, 512), None);
+    assert_eq!(split_limit(9, 8), None);
 }
 
 #[test]
-fn split_and_whole_read_identical() {
+fn split_reads_match_source() {
     use super::Source;
     let mut ring = IoUring::new(512).ok();
     if ring.is_none() {
@@ -178,10 +194,10 @@ fn split_and_whole_read_identical() {
         .collect();
     std::fs::write(file.path(), &bytes).unwrap();
     let src = Source::open(file.path()).unwrap();
-    for n in [1, 2, 3] {
+    for n in [1, 2, 3, 4, 8, 16, 32] {
         let jobs: Vec<_> = (0..n)
             .map(|i| {
-                let span = Span::new(&src, (i * size) as u64, size).unwrap();
+                let span = Span::new(&src, (i % 3 * size) as u64, size).unwrap();
                 (
                     i,
                     Expert([
@@ -192,7 +208,7 @@ fn split_and_whole_read_identical() {
             })
             .collect();
         let flight = Flight::start(&mut ring, &jobs).unwrap();
-        assert_eq!(flight.remaining, if n <= 2 { 4 * n } else { n });
+        assert_eq!(flight.remaining, 4 * n);
         let (returned, reads) = flight.wait().unwrap();
         ring = Some(returned);
         for (r, (_, e)) in reads.unwrap().iter().zip(&jobs) {
