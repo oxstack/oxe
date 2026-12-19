@@ -21,7 +21,7 @@ sched = { path = "../sched" }
 serde_json.workspace = true
 half = "2.7"
 rayon = "1.11"
-rustix = { version = "1.1", features = ["thread"] }
+rustix = { version = "1.1", features = ["thread", "process"] }
 memmap2.workspace = true
 libc.workspace = true
 blake3 = "1.8"

@@ -1553,12 +1553,19 @@ pub(crate) fn compact() -> Result<DenseQuantMode> {
 }
 
 // Bounded OXVD file + decoded payload + standalone DMA mapping and shortlist.
-fn draft_budget(requested: bool) -> u64 {
+// Reserve before sizing the expert cache, including during router admission.
+fn draft_budget(requested: bool, online: bool) -> u64 {
     if cfg!(feature = "npu-prefill") && requested {
-        24 << 20
+        (24 + if online { 192 } else { 0 }) << 20
     } else {
         0
     }
+}
+fn configured_draft_budget() -> u64 {
+    draft_budget(
+        std::env::var_os("OXE_NEMO_VTCM_DRAFTER").is_some(),
+        std::env::var("OXE_NEMO_ONLINE_DISTILL").as_deref() == Ok("1"),
+    )
 }
 fn inspect_mode(path: &Path, mode: DenseQuantMode, hmx: Option<HmxPlan>) -> Result<u64> {
     let (files, desc) = Files::open(path)?;
@@ -1566,8 +1573,7 @@ fn inspect_mode(path: &Path, mode: DenseQuantMode, hmx: Option<HmxPlan>) -> Resu
 }
 
 pub fn inspect(path: &Path) -> Result<u64> {
-    Ok(inspect_mode(path, compact()?, configured_plan()?)?
-        + draft_budget(std::env::var_os("OXE_NEMO_VTCM_DRAFTER").is_some()))
+    Ok(inspect_mode(path, compact()?, configured_plan()?)? + configured_draft_budget())
 }
 
 /// Estimate resident bytes using only the environment passed to the server child.
@@ -1580,7 +1586,12 @@ pub fn inspect_with_env(path: &Path, environment: &BTreeMap<String, String>) -> 
         |k| environment.get(k).cloned(),
     )?;
     Ok(files.build_plan(&desc, NANO, false, mode, hmx, None)?.bytes
-        + draft_budget(environment.contains_key("OXE_NEMO_VTCM_DRAFTER")))
+        + draft_budget(
+            environment.contains_key("OXE_NEMO_VTCM_DRAFTER"),
+            environment
+                .get("OXE_NEMO_ONLINE_DISTILL")
+                .is_some_and(|v| v == "1"),
+        ))
 }
 
 pub(crate) const CHUNK: usize = 8192;
@@ -1639,9 +1650,7 @@ pub(crate) fn load(path: &Path, ctx: usize, avail: u64, grow: bool) -> Result<(P
         estimate.mixer_tile,
     );
     let slots = slots(
-        estimate.bytes
-            + scratch
-            + draft_budget(std::env::var_os("OXE_NEMO_VTCM_DRAFTER").is_some()),
+        estimate.bytes + scratch + configured_draft_budget(),
         initial(ctx, grow),
         avail,
     );
