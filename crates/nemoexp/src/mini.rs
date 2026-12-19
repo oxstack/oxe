@@ -4439,3 +4439,21 @@ fn wide_overlap_under_eviction() {
         }
     }
 }
+
+#[cfg(test)]
+pub(crate) fn stq_plan() -> Plan {
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    let (files, desc) = weights::Files::open(dir.path()).unwrap();
+    let mut plan = files.plan(&desc, S, false, Q8).unwrap();
+    let mut keep = true;
+    for (_, w) in &mut plan.blocks {
+        if !w.experts.is_empty() && keep {
+            w.experts.truncate(12);
+            keep = false;
+        } else {
+            w.experts.clear();
+        }
+    }
+    plan
+}

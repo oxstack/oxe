@@ -359,17 +359,60 @@ impl NemoSession {
         grow: bool,
         available: fn() -> Option<u64>,
     ) -> Result<Self> {
+        Self::create(
+            (plan, slots),
+            s,
+            ctx,
+            max_depth,
+            pool,
+            grow,
+            available,
+            None,
+        )
+    }
+    /// Explicit local OXSTQ1 session. The checkpoint still supplies every dense tensor.
+    pub fn open_stq(path: &Path, pack: &Path, ctx: usize, available: u64) -> Result<Self> {
+        let pool = pool(&[])?;
+        let (mut plan, slots) = pool
+            .decode
+            // Reserve the fixed record index, verification header, FIFO and panels.
+            .install(|| weights::load(path, ctx, available.saturating_sub(4 << 20), false))?;
+        let store = crate::stq::Store::open(pack, &mut plan)?;
+        let slots = slots.min(store.payload_bytes().div_ceil(SLOT as usize));
+        Self::create(
+            (plan, slots),
+            NANO,
+            ctx,
+            7,
+            pool,
+            false,
+            system_available,
+            Some(Box::new(store)),
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn create(
+        (plan, slots): (Plan, usize),
+        s: Shape,
+        ctx: usize,
+        max_depth: usize,
+        pool: Pools,
+        grow: bool,
+        available: fn() -> Option<u64>,
+        stq: Option<Box<crate::stq::Store>>,
+    ) -> Result<Self> {
         let initial = weights::initial(ctx, grow) as u64 * KV_BYTES + SESSION;
-        let cache = Cache::init(
+        let mut cache = Cache::init(
             s,
             slots,
-            Some(&plan),
+            stq.is_none().then_some(&plan),
             if plan.fleet {
                 crate::cache::MtpSlots::Fixed(0)
             } else {
                 crate::cache::MtpSlots::configured(max_depth)?
             },
         )?;
+        cache.stq = stq;
         #[cfg(feature = "npu-prefill")]
         let mut plan = plan;
         #[cfg(feature = "npu-prefill")]
@@ -549,6 +592,9 @@ impl NemoSession {
     }
     fn preload_owned(&mut self, profile: &[u8], local: impl Fn(usize) -> bool) -> Result<usize> {
         let mut arena = self.graph.shared.lock()?;
+        if arena.cache.stq.is_some() {
+            return Err("MXFP4 profiles cannot preload STQ".into());
+        }
         let n = self.graph.s.experts;
         let keys = 41 * n;
         let (data, counts, stride) = if let Some(bytes) = profile.strip_prefix(b"NEMOLF02") {
@@ -628,6 +674,9 @@ impl NemoSession {
         let mut jobs = vec![];
         let (sidecar, readers) = {
             let arena = self.graph.shared.lock()?;
+            if arena.cache.stq.is_some() {
+                return Err("MXFP4 hints cannot warm STQ".into());
+            }
             let mut remaining = arena.cache.limits();
             let mut seen = vec![false; 41 * s.experts];
             for bytes in hint.as_chunks::<4>().0.iter().take(41 * s.experts) {

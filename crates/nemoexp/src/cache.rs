@@ -93,11 +93,15 @@ impl Span {
 pub struct Expert(pub [(Span, Option<Span>); 2]);
 impl Expert {
     pub(crate) fn load(&self, s: Shape) -> Result<Vec<u8>> {
-        self.pack(s, |span| span.read(true).map(Cow::Owned))
+        self.pack(s, true, |span| span.read(true).map(Cow::Owned))
+    }
+    pub(crate) fn raw(&self) -> Result<Vec<u8>> {
+        self.pack(crate::NANO, false, |span| span.read(true).map(Cow::Owned))
     }
     fn pack<'a>(
         &self,
         s: Shape,
+        interleave: bool,
         mut read: impl FnMut(&Span) -> Result<Cow<'a, [u8]>>,
     ) -> Result<Vec<u8>> {
         let mut bytes = Vec::with_capacity(s.latent * s.hidden / 32 * 34);
@@ -120,7 +124,7 @@ impl Expert {
                 }
                 data = Cow::Owned(out);
             }
-            if i == 0 {
+            if i == 0 || !interleave {
                 bytes.extend_from_slice(&data)
             } else {
                 let packed = mxfp4::PackedW2::pack(&data, s.hidden, s.latent)?;
@@ -238,7 +242,9 @@ impl Job {
         }
         let end = Instant::now();
         let mut it = buffers.into_iter();
-        let data = self.expert.pack(s, |_| Ok(Cow::Owned(it.next().unwrap())));
+        let data = self
+            .expert
+            .pack(s, true, |_| Ok(Cow::Owned(it.next().unwrap())));
         self.converted(cache, end, data)
     }
     #[cfg(target_os = "linux")]
@@ -260,7 +266,7 @@ impl Job {
         }
         let data = self
             .expert
-            .pack(s, |span| reads.get(span).map(Cow::Borrowed));
+            .pack(s, true, |span| reads.get(span).map(Cow::Borrowed));
         self.converted(cache, end, data)
     }
 }
@@ -331,9 +337,9 @@ impl Job {
         }
         let end = Instant::now();
         let mut ranges = ranges.into_iter();
-        let bytes = self
-            .expert
-            .pack(s, |_| Ok(Cow::Borrowed(&slot[ranges.next().unwrap()])))?;
+        let bytes = self.expert.pack(s, true, |_| {
+            Ok(Cow::Borrowed(&slot[ranges.next().unwrap()]))
+        })?;
         if let Some(cache) = cache {
             if let Err(e) = cache.store(self.key, &bytes) {
                 eprintln!("Nano cache write failed: {e}");
@@ -400,6 +406,7 @@ impl Readers {
 }
 
 pub struct Cache {
+    pub(crate) stq: Option<Box<crate::stq::Store>>,
     pub decode: crate::mxfp4::DecodeScratch,
     staging: std::sync::Mutex<Vec<MmapMut>>,
     pub io: Readers,
@@ -494,6 +501,7 @@ impl Cache {
         Ok(Self {
             io,
             prefill_io,
+            stq: None,
             decode: crate::mxfp4::DecodeScratch::new(s),
             staging: Default::default(),
             arena,
@@ -518,7 +526,37 @@ impl Cache {
             std::mem::swap(&mut self.io, other);
         }
     }
+    fn stq_ring(&mut self) -> (&mut crate::stq::Store, &mut [u8]) {
+        let arena = &mut self.arena.as_mut().unwrap()[self.base..][..self.capacity * self.stride];
+        (self.stq.as_deref_mut().unwrap(), arena)
+    }
+    pub(crate) fn stq_sum(
+        &mut self,
+        b: usize,
+        ids: &[usize],
+        weights: &[f32],
+        latent: &[crate::Row],
+        reuse: bool,
+    ) -> Result<crate::Batch> {
+        let mut sum = if reuse {
+            self.decode.reset_sum(latent.len());
+            std::mem::take(&mut self.decode.sum)
+        } else {
+            vec![vec![0.; self.s.latent]; latent.len()]
+        };
+        let (store, arena) = self.stq_ring();
+        if let Err(err) = store.run(arena, b, ids, weights, latent, &mut sum) {
+            if reuse {
+                self.decode.sum = sum;
+            }
+            return Err(err);
+        }
+        Ok(sum)
+    }
     pub fn limits(&self) -> [usize; 2] {
+        if let Some(store) = &self.stq {
+            return [store.capacity(self.capacity * self.stride), 0];
+        }
         self.policy.limits(self.capacity)
     }
     // An explicit zero-slot override allows resident-only drafts in the shared
@@ -592,6 +630,27 @@ impl Cache {
         if target >= self.capacity {
             return Ok(());
         }
+        if let Some(store) = &mut self.stq {
+            // STQ owns a contiguous prefix, independent of the MXFP4 free
+            // list. Discard the entire excluded suffix in one syscall.
+            let arena = self.arena.as_mut().unwrap();
+            let offset = self.base + target * self.stride;
+            let len = (self.capacity - target) * self.stride;
+            // SAFETY: the STQ arena is an exclusive anonymous mapping.
+            // Nano slots are 51 x 64 KiB, aligned to whole pages. No
+            // readers survive a batch and clear invalidates all offsets.
+            unsafe {
+                arena.unchecked_advise_range(memmap2::UncheckedAdvice::DontNeed, offset, len)
+            }
+            .map_err(|e| e.to_string())?;
+            store.clear();
+            // STQ never consumes slots. Keep both stacks ordered so that
+            // restore_capacity always reactivates the next prefix slot.
+            self.free.sort_unstable();
+            self.retired.extend(self.free.drain(target..).rev());
+            self.capacity = target;
+            return Ok(());
+        }
         self.trim(target);
         while self.capacity > target {
             let slot = self.free.pop().unwrap();
@@ -636,9 +695,18 @@ impl Cache {
         }
     }
     pub fn unused_bytes(&self) -> u64 {
+        if let Some(store) = &self.stq {
+            return store.unused(self.capacity * self.stride);
+        }
         (self.free.len() * self.stride) as u64
     }
     pub fn restore_capacity(&mut self, target: usize) {
+        // Ring offsets are modulo the live arena length.
+        if self.capacity < target && !self.retired.is_empty() {
+            if let Some(store) = &mut self.stq {
+                store.clear();
+            }
+        }
         while self.capacity < target {
             let Some(slot) = self.retired.pop() else {
                 break;
@@ -1332,4 +1400,39 @@ fn phase_readers_reuse_pinned_workers() {
         assert!(Arc::ptr_eq(&cache.io.readers, &decode));
     }
     assert_eq!(sched_getaffinity(None).unwrap(), allowed);
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn stq_shrink_discards_only_the_ring_suffix() {
+    let mut cache = Cache::new(crate::NANO, 100).unwrap();
+    cache.stq = Some(Box::new(crate::stq::Store::test_ring()));
+    let stride = cache.stride;
+    let start = cache.base;
+    let end = start + 100 * stride;
+    for target in [100, 80, 93, 85, 100, 80] {
+        let old = cache.capacity;
+        if target < old {
+            cache.shrink(target).unwrap();
+            let arena = &cache.arena.as_ref().unwrap()[start..end];
+            assert!(arena[..target * stride].iter().all(|&v| v == 1));
+            assert!(arena[target * stride..].iter().all(|&v| v == 0));
+        } else {
+            cache.restore_capacity(target);
+        }
+        assert_eq!(cache.capacity, target);
+        assert_eq!(cache.unused_bytes(), (target * stride) as u64);
+        assert_eq!(cache.free.len(), target);
+        let mut free = cache.free.clone();
+        free.sort_unstable();
+        assert!(free.into_iter().eq(0..target));
+        assert!(cache.retired.iter().copied().eq((target..100).rev()));
+        let (store, arena) = cache.stq_ring();
+        assert_eq!(arena.len(), target * stride);
+        store.fill_test_ring(arena);
+        assert_eq!(cache.unused_bytes(), 0);
+        let arena = &cache.arena.as_ref().unwrap()[start..end];
+        assert!(arena[..target * stride].iter().all(|&v| v == 1));
+        assert!(arena[target * stride..].iter().all(|&v| v == 0));
+    }
 }

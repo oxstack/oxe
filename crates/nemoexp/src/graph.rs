@@ -1644,6 +1644,10 @@ fn stream_routes(
     cancel: Option<&AtomicBool>,
     #[cfg(feature = "npu-prefill")] hmx: Option<crate::hmx::Layer<'_>>,
 ) -> Result<Batch> {
+    if cache.stq.is_some() {
+        check_cancel(cancel)?;
+        return cache.stq_sum(b, &routes.ids, &routes.weights, &routes.latent, false);
+    }
     let outputs = stream_outputs(
         w,
         b,
@@ -1857,6 +1861,28 @@ fn moe(
         assert_eq!(r.len(), 1);
     }
     let input = crate::q8::Shared::new(&r);
+    if cache.stq.is_some() {
+        if remote.is_some() {
+            return Err("STQ requires local experts".into());
+        }
+        let mut router = std::mem::take(&mut cache.decode.router);
+        let routes = std::mem::take(&mut cache.decode.routes);
+        let result = route_into(w, &input, cache, b, false, routes, &mut router);
+        cache.decode.router = router;
+        let (ids, weights) = result?;
+        let latent = w.m["ffn_latent_down"].shared(&input);
+        let mut shared = ffn(w, &mixer(stats), true, stats);
+        let start = Instant::now();
+        let sum = cache.stq_sum(b, &ids, &weights, &latent, r.len() <= 8)?;
+        stats.expert += start.elapsed();
+        cache.decode.routes = (ids, weights);
+        let sum = normalized(sum, &w.v["ffn_routed_norm"]);
+        add(&mut shared, w.m["ffn_latent_up"].apply(&sum));
+        if r.len() <= 8 {
+            cache.decode.sum = sum;
+        }
+        return Ok(shared);
+    }
     if let Some(peer) = remote.as_mut().filter(|_| !streaming) {
         let (routes, latent) = rayon::join(
             || route(w, &input, cache, b, false),

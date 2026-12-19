@@ -17,6 +17,9 @@ mod q5;
 mod q8;
 mod rotation;
 mod stats;
+pub mod stq;
+#[cfg(test)]
+mod test_alloc;
 mod weights;
 #[cfg(feature = "testkit")]
 pub use engine::mini::{mini_copy_engine, mini_engine};
