@@ -5,6 +5,7 @@ use super::{
     weights::{Buffers, Plan, Weights},
     Batch, Result, Row, Shape,
 };
+use crate::engine::overlap::{Controller, Schedule};
 use crate::stats::Stats;
 use half::f16;
 use rayon::prelude::*;
@@ -1328,7 +1329,7 @@ fn stream_routes(
 
 #[allow(clippy::too_many_arguments)]
 fn moe(
-    overlap: bool,
+    schedule: Schedule,
     w: &Weights,
     b: usize,
     cache: &mut Cache,
@@ -1408,7 +1409,8 @@ fn moe(
     let evaluate = |cache: &mut Cache,
                     stats: &mut Stats,
                     routes: Result<PendingRoutes>,
-                    latent: Batch|
+                    latent: Batch,
+                    mut resident: Option<Batch>|
      -> Result<Option<Batch>> {
         let (ids, weights, pending) = routes?;
         // With no resident mass the shared expert alone supplies the draft.
@@ -1437,15 +1439,18 @@ fn moe(
                 if index > 0 {
                     pending = cache.submit(b, &w.experts, group, stats)?;
                 }
-                let outputs = routed(
-                    cache,
-                    b,
-                    group,
-                    &latent[offset / 10..(offset + group.len()).div_ceil(10)],
-                    compact,
-                    stats,
-                    pending.take(),
-                )?;
+                let rows = &latent[offset / 10..(offset + group.len()).div_ceil(10)];
+                let outputs = if let Some(mut outputs) = resident.take() {
+                    if let Some(reads) = pending.take() {
+                        let cold = reads.cold;
+                        finish(cache, reads, stats)?;
+                        let x = expert_inputs(rows, compact, stats);
+                        evaluate_routes(cache, b, group, &x, stats, cold, &mut outputs);
+                    }
+                    outputs
+                } else {
+                    routed(cache, b, group, rows, compact, stats, pending.take())?
+                };
                 for (i, y) in outputs.into_iter().enumerate() {
                     let route = offset + i;
                     for (a, v) in sum[route / 10].iter_mut().zip(y) {
@@ -1469,26 +1474,52 @@ fn moe(
     // Split at the routing join. With overlap the mixer starts alongside
     // prep, otherwise it finishes inside prep before evaluation starts.
     let start = Instant::now();
-    let ((up, down_ns, ready), (mut shared, shared_ns)) = if overlap {
-        rayon::join(
-            || {
-                let (routes, (latent, ns)) = rayon::join(|| route(cache, stats), latent_down);
-                let ready = Instant::now();
-                (evaluate(cache, stats, routes, latent), ns, ready)
-            },
-            mix_shared,
-        )
+    let ((routes, latent, down_ns, ready, resident), (mut shared, shared_ns)) = if schedule.overlap
+    {
+        // Only the first group owns cache slots until its reads complete.
+        // Later groups may evict them, so submit those after the join.
+        let shortcut = || {
+            let (routes, (latent, ns)) = rayon::join(|| route(cache, stats), latent_down);
+            let ready = Instant::now();
+            let resident = routes.as_ref().ok().map(|(ids, _, pending)| {
+                let group = &ids[..chunk.min(ids.len())];
+                let cold = pending.as_ref().map_or(0, |p| p.cold);
+                let mut outputs = vec![vec![]; group.len()];
+                if cold.count_ones() as usize != group.len() {
+                    let x = expert_inputs(&latent[..group.len().div_ceil(10)], compact, stats);
+                    evaluate_routes(cache, b, group, &x, stats, !cold, &mut outputs);
+                }
+                outputs
+            });
+            (routes, latent, ns, ready, resident)
+        };
+        if let Some(lane) = schedule.lane {
+            rayon::join(
+                || lane.shortcut_pool.install(shortcut),
+                || match &lane.mixer {
+                    Some(pool) => pool.install(mix_shared),
+                    None => mix_shared(),
+                },
+            )
+        } else {
+            rayon::join(shortcut, mix_shared)
+        }
     } else {
         let (routes, ((latent, ns), shared)) = rayon::join(
             || route(cache, stats),
             || rayon::join(latent_down, mix_shared),
         );
-        let ready = Instant::now();
-        ((evaluate(cache, stats, routes, latent), ns, ready), shared)
+        ((routes, latent, ns, Instant::now(), None), shared)
     };
+    let up = evaluate(cache, stats, routes, latent, resident);
+    let prep = ready.duration_since(start).as_nanos();
+    let body = ready.elapsed().as_nanos();
+    if up.is_ok() {
+        schedule.observe(prep + body);
+    }
     if b < 40 {
-        stats.moe_prep_wall_ns += ready.duration_since(start).as_nanos();
-        stats.moe_body_wall_ns += ready.elapsed().as_nanos();
+        stats.moe_prep_wall_ns += prep;
+        stats.moe_body_wall_ns += body;
         stats.shared_ffn_ns += shared_ns;
         stats.latent_proj_ns += down_ns;
     }
@@ -1575,36 +1606,56 @@ pub(crate) fn routed(
     stats: &mut Stats,
     pending: Option<crate::cache::Pending>,
 ) -> Result<Batch> {
-    let start = Instant::now();
-    stats.activations += (ids.len() * cache.shape().hidden) as u64;
-    let x: Vec<_> = latent
-        .iter()
-        .map(|v| mxfp4::Input::new(v, compact))
-        .collect();
-    let mut outputs = vec![vec![]; ids.len()];
-    // Keep original indices for both the input row and the final reduction.
-    // Repeated experts always belong to the same phase.
     let cold = pending.as_ref().map_or(0, |p| p.cold);
-    let mut evaluate = |cache: &Cache, is_cold: bool, stats: &mut Stats| {
-        let order: Vec<_> = (0..ids.len())
-            .filter(|&i| (cold & (1 << i) != 0) == is_cold)
-            .collect();
-        evaluate_order(cache, b, ids, &x, stats, order, &mut outputs);
-    };
-    evaluate(cache, false, stats);
-    stats.expert += start.elapsed();
+    let mut outputs = vec![vec![]; ids.len()];
+    let x = expert_inputs(latent, compact, stats);
+    evaluate_routes(cache, b, ids, &x, stats, !cold, &mut outputs);
     if let Some(reads) = pending {
-        let wait = Instant::now();
-        cache.finish(reads, stats)?;
-        stats.wait += wait.elapsed();
-        let start = Instant::now();
-        evaluate(cache, true, stats);
-        stats.expert += start.elapsed();
+        finish(cache, reads, stats)?;
+        evaluate_routes(cache, b, ids, &x, stats, cold, &mut outputs);
     }
     Ok(outputs)
 }
 
+fn finish(cache: &mut Cache, reads: crate::cache::Pending, stats: &mut Stats) -> Result<()> {
+    let wait = Instant::now();
+    cache.finish(reads, stats)?;
+    stats.wait += wait.elapsed();
+    Ok(())
+}
+
+fn expert_inputs<'a>(latent: &'a [Row], compact: bool, stats: &mut Stats) -> Vec<mxfp4::Input<'a>> {
+    let start = Instant::now();
+    let x: Vec<_> = latent
+        .iter()
+        .map(|v| mxfp4::Input::new(v, compact))
+        .collect();
+    stats.expert += start.elapsed();
+    x
+}
+
+// The mask selects route ranks, including every occurrence of repeated IDs.
+fn evaluate_routes(
+    cache: &Cache,
+    b: usize,
+    ids: &[usize],
+    x: &[mxfp4::Input<'_>],
+    stats: &mut Stats,
+    mask: u128,
+    outputs: &mut Batch,
+) {
+    let start = Instant::now();
+    let order: Vec<_> = (0..ids.len()).filter(|&i| mask & (1 << i) != 0).collect();
+    if order.is_empty() {
+        return;
+    }
+    stats.activations += (order.len() * cache.shape().hidden) as u64;
+    evaluate_order(cache, b, ids, x, stats, order, outputs);
+    stats.expert += start.elapsed();
+}
+
 pub(crate) struct Graph {
+    pub overlap: Controller,
     pub cancel: Option<std::sync::Arc<AtomicBool>>,
     pub tile: usize,
     #[cfg(test)]
@@ -1957,7 +2008,7 @@ impl Graph {
                     y
                 }
                 Ffn::Moe => moe(
-                    self.shared.expert_overlap && r.len() <= 8,
+                    self.overlap.schedule(&self.shared, r.len(), block.mixer),
                     w,
                     b,
                     cache,
@@ -2009,7 +2060,7 @@ impl Graph {
         let r = normalized(x.clone(), &v["ffn_pre_exp_norm"]);
         let s = self.s;
         let y = moe(
-            self.shared.expert_overlap && r.len() <= 8,
+            self.overlap.schedule(&self.shared, r.len(), Mixer::Dsa),
             w,
             40,
             cache,

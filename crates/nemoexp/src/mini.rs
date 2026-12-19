@@ -1210,7 +1210,8 @@ fn mtp_slots_zero_preserves_resident_only_fallback() {
     write_st(dir.path(), fixtures().0);
     for overlap in [false, true] {
         let mut e = partitioned_model(dir.path(), 80, crate::cache::MtpSlots::Fixed(0));
-        Arc::get_mut(&mut e.graph.shared).unwrap().expert_overlap = overlap;
+        Arc::get_mut(&mut e.graph.shared).unwrap().expert_overlap =
+            if overlap { Mode::On } else { Mode::Off };
         e.prefill(&[1, 2, 3]).unwrap();
         let shared = e.shared();
         let mut arena = shared.lock().unwrap();
@@ -1492,6 +1493,7 @@ fn compare_prefill(len: usize, baseline: usize, schedules: &[(usize, usize)]) {
                 len,
                 INITIAL_DEPTH,
                 Pools {
+                    lane: None,
                     decode: compute_pool(&[], 2).unwrap(),
                     prefill: None,
                 },
@@ -2148,7 +2150,8 @@ fn overlap_model(
 ) -> Engine {
     let mut e = model(path, slots, mode);
     let shared = Arc::get_mut(&mut e.graph.shared).unwrap();
-    shared.expert_overlap = overlap;
+    shared.lane = None;
+    shared.expert_overlap = if overlap { Mode::On } else { Mode::Off };
     shared.pool = Arc::new(
         rayon::ThreadPoolBuilder::new()
             .num_threads(workers)
@@ -2241,25 +2244,54 @@ fn expert_overlap_matches_serial_bits() {
 fn expert_overlap_mixed_cold_routes() {
     let dir = tempfile::tempdir().unwrap();
     write_st(dir.path(), fixtures().0);
-    let [mut a, mut b] = [false, true].map(|on| overlap_model(dir.path(), Q8, 80, 4, on));
-    let block = a
-        .graph
-        .shared
-        .plan
-        .blocks
-        .iter()
-        .position(|(_, w)| !w.experts.is_empty())
-        .unwrap();
-    // Eight of sixteen experts resident guarantees a mix in any top ten.
-    let profile: Vec<_> = (0..8)
-        .flat_map(|id| ((block * S.experts + id) as u32).to_le_bytes())
-        .collect();
-    for e in [&mut a, &mut b] {
-        assert_eq!(e.preload(&profile).unwrap(), 8);
+    for rows in [1, 2, 4, 8] {
+        let mut reference = overlap_model(dir.path(), Q8, 640, 8, false);
+        // Half of each block's sixteen experts are resident, guaranteeing
+        // hits and misses for every top ten, including both auto probes.
+        let blocks = &reference.graph.shared.plan.blocks[..40];
+        let mut profile = vec![];
+        for mixer in [Mixer::Gdp, Mixer::Dsa] {
+            let before = profile.len();
+            for (b, (block, _)) in blocks.iter().enumerate() {
+                if block.ffn == Ffn::Moe && block.mixer == mixer {
+                    for id in 0..8 {
+                        profile.extend(((b * S.experts + id) as u32).to_le_bytes());
+                    }
+                }
+            }
+            assert!(profile.len() >= before + 2 * 8 * 4);
+        }
+        let run = |e: &mut Engine| {
+            assert_eq!(e.preload(&profile).unwrap(), profile.len() / 4);
+            let last = e
+                .forward_checked(&[1, 3, 4, 6, 2, 5, 7, 0][..rows], false)
+                .unwrap();
+            assert!(e.graph.stats.hits > 0 && e.graph.stats.decode_misses > 0);
+            let hidden = e.trace.clone().unwrap();
+            assert_eq!(hidden.len(), rows);
+            let logits = e.head(&hidden, false).unwrap();
+            (bits(&last), logits.iter().map(bits).collect::<Vec<_>>())
+        };
+        let expected = run(&mut reference);
+        for (mode, lane, split) in [
+            (Mode::On, false, false),
+            (Mode::Auto, false, false),
+            (Mode::Off, true, false),
+            (Mode::Auto, true, false),
+            (Mode::On, true, true),
+        ] {
+            let mut e = overlap_model(dir.path(), Q8, 640, 8, false);
+            let shared = Arc::get_mut(&mut e.graph.shared).unwrap();
+            shared.expert_overlap = mode;
+            shared.lane = lane.then(|| Lane {
+                mode: Mode::On,
+                shortcut_pool: compute_pool(&[], 4).unwrap(),
+                mixer: split.then(|| compute_pool(&[], 4).unwrap()),
+            });
+            assert_eq!(run(&mut e), expected);
+            assert_overlap_state(&reference, &e);
+        }
     }
-    assert_eq!(bits(&a.decode(1).unwrap()), bits(&b.decode(1).unwrap()));
-    assert!(b.graph.stats.hits > 0 && b.graph.stats.decode_misses > 0);
-    assert_overlap_state(&a, &b);
 }
 
 #[test]
