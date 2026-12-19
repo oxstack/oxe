@@ -177,6 +177,7 @@ const KNOWN: &[(&str, Kind)] = &[
             "q4_had_agg",
             "q4_had_k",
             "q45_had",
+            "q45_had_v",
             "q4_had_head",
         ]),
     ),

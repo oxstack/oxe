@@ -44,6 +44,9 @@ pub(crate) struct Stats {
     pub backbone: Duration,
     pub gdp: Duration,
     pub dsa: Duration,
+    // Disjoint trunk MoE wall intervals, split at the routing join.
+    pub moe_prep_wall_ns: u128,
+    pub moe_body_wall_ns: u128,
     // Inclusive wall times of parallel branches. They overlap each other
     // and attention, so their sum is not the backbone critical path.
     pub shared_ffn_ns: u128,
@@ -66,6 +69,7 @@ impl std::fmt::Display for Stats {
             "expert_hit_rate={:.2}% cold_misses_per_tok={:.3} \
              prefill_misses={} distinct_cold_experts={} decode_misses={} mtp_misses={} decode_misses_per_tok={:.3} squared_relu_zero_pct={:.2} \
              mtp_accept_rate={:.2}% fused_mtp_sam_drafts={} fused_mtp_sam_accepted={} backbone_ms={:.2} gdp_ms={:.2} dsa_ms={:.2} \
+             moe_prep_wall_ns={} moe_body_wall_ns={} \
              shared_ffn_ns={} latent_proj_ns={} router_ns={} dense_ffn_ns={} \
              expert_compute_ms={:.2} nvme_wait_ms={:.2} \
              nvme_io_ms={:.2} expert_pack_ms={:.2} pack_verify_ms={:.2} lm_head_ms={:.2}",
@@ -83,6 +87,8 @@ impl std::fmt::Display for Stats {
             ms(self.backbone),
             ms(self.gdp),
             ms(self.dsa),
+            self.moe_prep_wall_ns,
+            self.moe_body_wall_ns,
             self.shared_ffn_ns,
             self.latent_proj_ns,
             self.router_ns,
