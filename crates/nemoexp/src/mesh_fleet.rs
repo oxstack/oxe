@@ -914,7 +914,7 @@ impl Node {
                         return Err("empty remote assignment".into());
                     }
                     let inputs = received.inputs(compact);
-                    let rows = compute(e, |e, cache| {
+                    let rows = compute_rows(e, n, |e, cache| {
                         let rows =
                             routed(cache, b, ids, &inputs, &mut e.graph.stats, first..s.experts);
                         Ok(if first == 0 {
@@ -1022,7 +1022,7 @@ fn serve_wide(e: &mut Engine, link: &mut Link, block: u32, rows: u32, first: usi
     }
     let shared = e.shared();
     let mut arena = shared.lock()?;
-    let pool = shared.prefill_pool.as_ref().unwrap_or(&shared.pool);
+    let pool = shared.wide_pool();
     let cache = &mut arena.cache;
     let mut outputs = pool.install(|| {
         crate::graph::stream_outputs(
@@ -1058,10 +1058,18 @@ pub(super) fn compute<T: Send>(
     e: &mut Engine,
     run: impl FnOnce(&mut Engine, &mut Cache) -> Result<T> + Send,
 ) -> Result<T> {
+    compute_rows(e, 1, run)
+}
+
+fn compute_rows<T: Send>(
+    e: &mut Engine,
+    rows: usize,
+    run: impl FnOnce(&mut Engine, &mut Cache) -> Result<T> + Send,
+) -> Result<T> {
     let shared = e.shared();
     let mut arena = shared.lock()?;
     let cache = &mut arena.cache;
-    shared.pool.install(|| run(e, cache))
+    shared.verify_pool(rows).install(|| run(e, cache))
 }
 
 // Prompt-only stage pass. Commit directly like Engine::forward_inner. A
@@ -1085,7 +1093,7 @@ fn prefill_layers(
         None
     };
     let mut arena = shared.lock()?;
-    let pool = shared.prefill_pool.as_ref().unwrap_or(&shared.pool);
+    let pool = shared.wide_pool();
     e.graph.stats.prefilling = true;
     let cache = &mut arena.cache;
     let result = pool.install(|| {
@@ -1181,7 +1189,7 @@ fn verify(
     streams: &mut Streams,
     layers: std::ops::Range<usize>,
 ) -> Result<Pending> {
-    compute(e, |e, cache| {
+    compute_rows(e, tokens.len(), |e, cache| {
         let mut journal = Journal::new();
         journal.resize_with(40, Vec::new);
         let last = layers.end == 40;
@@ -1235,7 +1243,7 @@ fn settle(e: &mut Engine, p: Pending, keep: usize) -> Result<()> {
 }
 
 fn project(e: &mut Engine, h: &Batch, output: Output) -> Result<(Batch, Vec<u32>)> {
-    e.shared().pool.install(|| {
+    e.shared().verify_pool(h.len()).install(|| {
         Ok(match output {
             Output::None => (vec![], vec![]),
             Output::Last => (
