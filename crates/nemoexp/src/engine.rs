@@ -30,6 +30,7 @@ pub fn prefill_batch() -> usize {
 /// Shared weights and one LFU arena. Lock before entering Rayon so a
 /// nested parallel job cannot block a worker on its own cache.
 pub struct NemoShared {
+    screen: Option<Mutex<crate::mtp_screen::Screen>>,
     #[cfg(feature = "npu-prefill")]
     drafter: Option<vtcm::Drafter>,
     pub(crate) expert_overlap: Mode,
@@ -373,7 +374,19 @@ impl NemoSession {
         } else {
             None
         };
+        let mut arena = Arena {
+            prefill_scratch: Default::default(),
+            cache,
+            budget: slots as u64 * SLOT + initial,
+            charged: initial,
+        };
+        let screen = if max_depth > 0 {
+            crate::mtp_screen::Screen::configured(&plan, |bytes| arena.charge(bytes, available))?
+        } else {
+            None
+        };
         let shared = Arc::new(NemoShared {
+            screen: screen.map(Mutex::new),
             #[cfg(feature = "npu-prefill")]
             drafter,
             #[cfg(feature = "npu-prefill")]
@@ -391,12 +404,7 @@ impl NemoSession {
             ctx,
             grow,
             batch: prefill_batch(),
-            arena: Mutex::new(Arena {
-                prefill_scratch: Default::default(),
-                cache,
-                budget: slots as u64 * SLOT + initial,
-                charged: initial,
-            }),
+            arena: Mutex::new(arena),
             available,
         });
         Self::empty(shared)
@@ -1328,7 +1336,8 @@ impl NemoSession {
                     if let Some(start) = start {
                         self.graph.stats.draft += start.elapsed();
                     }
-                    let (best, passed) = if let Some(list) = &mut self.adaptive {
+                    let subset = self.adaptive.is_some() || self.graph.shared.screen.is_some();
+                    let (best, passed) = if subset {
                         // Probe the first edge even after a losing streak. Tail
                         // decisions use measured survival, never subset softmax.
                         *prob = 0.5;
@@ -1336,9 +1345,21 @@ impl NemoSession {
                         survival *= edge;
                         chain *= edge as f32;
                         let start = std::time::Instant::now();
-                        let id =
-                            list.argmax_subset(&self.graph.shared.plan.root.m["output"], &h[0])?;
-                        self.graph.stats.mtp_draft_vocab_rows += list.rows() as u64;
+                        let head = &self.graph.shared.plan.root.m["output"];
+                        let (id, rows) = if let Some(list) = &mut self.adaptive {
+                            (list.argmax_subset(head, &h[0])?, list.rows())
+                        } else {
+                            let mut screen = self
+                                .graph
+                                .shared
+                                .screen
+                                .as_ref()
+                                .unwrap()
+                                .lock()
+                                .map_err(|_| "poisoned MTP screen")?;
+                            (screen.winner(head, &h[0])?, screen.len())
+                        };
+                        self.graph.stats.mtp_draft_vocab_rows += rows as u64;
                         self.graph.stats.head += start.elapsed();
                         let passed = i == 0
                             || self.draft_conf.map_or_else(

@@ -2296,6 +2296,8 @@ impl Host {
             "DSP_LIBRARY_PATH",
             "OXE_FAIR_QUANTUM_MS",
             "OXE_NEMO_DENSE_QUANT",
+            "OXE_NEMO_MTP_2BIT_SCREEN",
+            "OXE_NEMO_MTP_2BIT_K",
             "OXE_NEMO_MTP_Q4",
             "OXE_NEMO_LMHEAD_EARLY_DROP",
             "OXE_NEMO_SPIN_POOL",
