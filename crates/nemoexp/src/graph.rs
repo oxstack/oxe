@@ -849,7 +849,7 @@ fn ordered_scores(head: &[f32], selected: &[f32], stride: usize) -> Row {
 }
 
 const LANES: usize = 16;
-const STAGE_BYTES: usize = 64 << 20;
+pub(crate) const STAGE_BYTES: usize = 64 << 20;
 
 // Within a block each channel occupies one contiguous vector of keys.
 // Zero padding of the last block never participates in selection or softmax.
@@ -1652,11 +1652,26 @@ fn moe(
         let start = Instant::now();
         (ffn(w, &x, true, &mut timing), start.elapsed().as_nanos())
     };
+    let wide = !stats.prefilling && (9..=crate::MAX_VERIFY_ROWS).contains(&r.len());
+    // A resident may be evicted as soon as cold submissions start. Finish
+    // every hot group first, retaining output by original router rank.
+    let hot = |cache: &mut Cache, ids: &[usize], latent: &Batch, stats: &mut Stats| {
+        let mut outputs = vec![vec![]; ids.len()];
+        let order = cache.resident_ranks(b, ids, stats);
+        if !order.is_empty() {
+            let x = expert_inputs(latent, compact, stats);
+            let start = Instant::now();
+            stats.activations += (order.len() * cache.shape().hidden) as u64;
+            evaluate_order(cache, b, ids, &x, stats, order, &mut outputs);
+            stats.expert += start.elapsed();
+        }
+        outputs
+    };
     let evaluate = |cache: &mut Cache,
                     stats: &mut Stats,
                     routes: Result<PendingRoutes>,
                     latent: Batch,
-                    resident: bool|
+                    mut resident: Option<Batch>|
      -> Result<Option<Batch>> {
         let (ids, weights, pending) = routes?;
         // With no resident mass the shared expert alone supplies the draft.
@@ -1664,7 +1679,37 @@ fn moe(
             cache.decode.routes = (ids, weights);
             return Ok(None);
         }
-        let sum = if r.len() > 8 {
+        let sum = if wide {
+            let mut outputs = resident
+                .take()
+                .unwrap_or_else(|| hot(cache, &ids, &latent, stats));
+            let mut cold: Vec<_> = (0..ids.len()).filter(|&i| outputs[i].is_empty()).collect();
+            if !cold.is_empty() {
+                cold.sort_unstable_by_key(|&i| ids[i]);
+                let x = expert_inputs(&latent, compact, stats);
+                let mut remaining = cold.as_slice();
+                while !remaining.is_empty() {
+                    // Keep each expert together within the existing 80-route
+                    // I/O limit. Each expert occurs at most once per row.
+                    let mut n = remaining.len().min(chunk).min(80);
+                    while n > 1 && n < remaining.len() && ids[remaining[n - 1]] == ids[remaining[n]]
+                    {
+                        n -= 1;
+                    }
+                    let (group, rest) = remaining.split_at(n);
+                    remaining = rest;
+                    let keys: Vec<_> = group.iter().map(|&i| ids[i]).collect();
+                    if let Some(reads) = cache.submit(b, &w.experts, &keys, stats)? {
+                        finish(cache, reads, stats)?;
+                    }
+                    stats.activations += (group.len() * cache.shape().hidden) as u64;
+                    let start = Instant::now();
+                    evaluate_order(cache, b, &ids, &x, stats, group.to_vec(), &mut outputs);
+                    stats.expert += start.elapsed();
+                }
+            }
+            weighted_routed_sum(outputs, &weights)
+        } else if r.len() > 8 {
             stream_routes(
                 w,
                 b,
@@ -1688,7 +1733,7 @@ fn moe(
                 }
                 let rows = &latent[offset / 10..(offset + group.len()).div_ceil(10)];
                 let cold = pending.as_ref().map_or(0, |p| p.cold);
-                if !resident || index != 0 {
+                if resident.is_none() || index != 0 {
                     evaluate_routes(cache, b, group, rows, compact, stats, !cold, 0);
                 }
                 if let Some(reads) = pending.take() {
@@ -1736,7 +1781,10 @@ fn moe(
         let shortcut = || {
             let (routes, (latent, ns)) = rayon::join(|| route(cache, stats), latent_down);
             let ready = Instant::now();
-            let resident = routes.as_ref().is_ok_and(|(ids, _, pending)| {
+            let resident = routes.as_ref().ok().map(|(ids, _, pending)| {
+                if wide {
+                    return hot(cache, ids, &latent, stats);
+                }
                 let group = &ids[..chunk.min(ids.len())];
                 let cold = pending.as_ref().map_or(0, |p| p.cold);
                 if cold.count_ones() as usize != group.len() {
@@ -1751,7 +1799,7 @@ fn moe(
                         0,
                     );
                 }
-                true
+                Vec::new()
             });
             (routes, latent, ns, ready, resident)
         };
@@ -1774,7 +1822,7 @@ fn moe(
         } else {
             rayon::join(|| route(cache, stats), mix)
         };
-        ((routes, latent, ns, Instant::now(), false), shared)
+        ((routes, latent, ns, Instant::now(), None), shared)
     };
     let up = evaluate(cache, stats, routes, latent, resident);
     let prep = ready.duration_since(start).as_nanos();
@@ -1834,7 +1882,7 @@ pub(crate) fn fleet_routed(
     }
     let groups: Vec<_> = order
         .chunk_by(|&i, &j| ids[i] == ids[j])
-        .flat_map(|g| g.chunks(8))
+        .flat_map(|g| g.chunks(mxfp4::GROUP))
         .collect();
     let jobs: Vec<_> = groups
         .iter()
@@ -1853,6 +1901,50 @@ pub(crate) fn fleet_routed(
     }
     outputs
 }
+fn evaluate_order(
+    cache: &Cache,
+    b: usize,
+    ids: &[usize],
+    x: &[mxfp4::Input<'_>],
+    stats: &mut Stats,
+    mut order: Vec<usize>,
+    outputs: &mut Batch,
+) {
+    order.sort_unstable_by_key(|&i| ids[i]);
+    if order.is_empty() {
+        return;
+    }
+    let groups: Vec<_> = order
+        .chunk_by(|&i, &j| ids[i] == ids[j])
+        .flat_map(|g| g.chunks(mxfp4::GROUP))
+        .collect();
+    let jobs: Vec<_> = groups
+        .iter()
+        .map(|g| {
+            let (up, down) = cache.weights(b, ids[g[0]]);
+            let inputs = g.iter().map(|&i| &x[i / 10]).collect();
+            mxfp4::Expert { up, down, inputs }
+        })
+        .collect();
+    let (results, zeros) = mxfp4::evaluate(&mut Default::default(), &jobs, cache.shape(), stats);
+    stats.zeros += zeros as u64;
+    for (group, rows) in groups.into_iter().zip(results) {
+        for (&i, row) in group.iter().zip(rows) {
+            outputs[i] = row
+        }
+    }
+}
+
+fn expert_inputs<'a>(latent: &'a [Row], compact: bool, stats: &mut Stats) -> Vec<mxfp4::Input<'a>> {
+    let start = Instant::now();
+    let x: Vec<_> = latent
+        .iter()
+        .map(|v| mxfp4::Input::new(v, compact))
+        .collect();
+    stats.expert += start.elapsed();
+    x
+}
+
 #[cfg(test)]
 pub(crate) fn routed(
     cache: &mut Cache,
@@ -2334,7 +2426,8 @@ impl Graph {
                     y
                 }
                 Ffn::Moe => moe(
-                    self.overlap.schedule(&self.shared, r.len(), block.mixer),
+                    self.overlap
+                        .schedule(&self.shared, r.len(), block.mixer, base.is_some()),
                     w,
                     b,
                     cache,
@@ -2426,7 +2519,8 @@ impl Graph {
         let r = normalized(x.clone(), &v["ffn_pre_exp_norm"]);
         let s = self.s;
         let y = moe(
-            self.overlap.schedule(&self.shared, r.len(), Mixer::Dsa),
+            self.overlap
+                .schedule(&self.shared, r.len(), Mixer::Dsa, false),
             w,
             40,
             cache,
@@ -2627,7 +2721,7 @@ fn ordered_gdp_matches_every_commit_prefix() {
     };
     let kernel: Row = (0..4 * n).map(|_| gen()).collect();
     w.v.insert("ssm_conv1d".into(), kernel.clone());
-    let deltas: Vec<_> = (0..8)
+    let deltas: Vec<_> = (0..crate::MAX_VERIFY_ROWS)
         .map(|_| {
             let mut raw: Row = (0..n).map(|_| gen()).collect();
             for row in raw[4 * DK..].chunks_mut(DV) {
@@ -2694,17 +2788,17 @@ fn ordered_gdp_matches_every_commit_prefix() {
             state: transpose(&state),
         });
     }
-    for split in 1..8 {
+    for split in 1..crate::MAX_VERIFY_ROWS {
         let mut rotated = base.clone();
         rotated.step_batch(&w, s, &deltas[..split], None);
         let mut scratch = Gdp::default();
-        for end in (split + 1..=8).rev() {
+        for end in (split + 1..=crate::MAX_VERIFY_ROWS).rev() {
             scratch.step_batch(&w, s, &deltas[split..end], Some(&rotated));
             assert!(scratch == prefixes[end - 1]);
         }
     }
     let mut flat = GdpScratch::default();
-    for b in 1..=8 {
+    for b in 1..=crate::MAX_VERIFY_ROWS {
         let mut fused = base.clone();
         flat.raw = deltas[..b]
             .iter()

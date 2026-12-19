@@ -47,7 +47,7 @@ pub(crate) struct Stats {
     pub verify_cold_misses_total: u64,
     pub mtp_draft_vocab_rows: u64,
     // Per width: bursts, sum of per-layer unions, cold loads.
-    pub verify_by_width: [[u64; 3]; 8],
+    pub verify_by_width: [[u64; 3]; crate::MAX_VERIFY_ROWS],
     pub drafted: u64,
     pub accepted: u64,
     pub episodic_drafts: u64,

@@ -737,6 +737,43 @@ impl Cache {
         stats.misses += submitted;
         status
     }
+    fn next_tick(&mut self, part: usize) -> u64 {
+        self.tick[part] += 1;
+        let tick = self.tick[part];
+        if tick.is_multiple_of(8192) {
+            let (trunk, mtp) = self.count.split_at_mut(40 * self.s.experts);
+            for v in if part == 0 { trunk } else { mtp } {
+                *v /= 2
+            }
+        }
+        tick
+    }
+
+    // Wide verification processes all resident routes before any eviction.
+    // Account for these hits once. Only the remaining ranks go to submit.
+    pub fn resident_ranks(
+        &mut self,
+        b: usize,
+        ids: &[usize],
+        stats: &mut crate::stats::Stats,
+    ) -> Vec<usize> {
+        let start = b * self.s.experts;
+        let part = self.partition(start);
+        let tick = self.next_tick(part);
+        let mut order = Vec::with_capacity(ids.len());
+        for (rank, &id) in ids.iter().enumerate() {
+            let k = start + id;
+            if self.slots[part].contains_key(&k) {
+                self.count[k] = self.count[k].saturating_add(1);
+                self.age[k] = tick;
+                order.push(rank);
+            }
+        }
+        stats.routes += order.len() as u64;
+        stats.hits += order.len() as u64;
+        order
+    }
+
     pub fn submit(
         &mut self,
         b: usize,
@@ -750,15 +787,8 @@ impl Cache {
         let start = b * self.s.experts;
         let part = self.partition(start);
         let limit = self.limits()[part];
+        let tick = self.next_tick(part);
         let slots = &mut self.slots[part];
-        self.tick[part] += 1;
-        let tick = self.tick[part];
-        if tick.is_multiple_of(8192) {
-            let (trunk, mtp) = self.count.split_at_mut(40 * self.s.experts);
-            for v in if part == 0 { trunk } else { mtp } {
-                *v /= 2
-            }
-        }
         stats.routes += ids.len() as u64;
         let mut missing = vec![];
         let mut cold = 0u128;
