@@ -38,7 +38,12 @@ impl Rate {
     target_endian = "little"
 ))]
 mod arm {
-    std::arch::global_asm!(include_str!("../../csrc/oxe_stq_arm64.S"), options(raw));
+    // The projection uses the same block macro as the standalone tile.
+    std::arch::global_asm!(
+        include_str!("../../csrc/oxe_stq_arm64.S"),
+        include_str!("../../csrc/oxe_stq_rows_arm64.S"),
+        options(raw)
+    );
     type Kernel = unsafe extern "C" fn(*const u8, *const i8, *mut i32, *const i8);
     macro_rules! symbols {
         ($($name:ident),*) => {
@@ -48,6 +53,30 @@ mod arm {
             pub(super) const TABLE: [Kernel; 9] = [$($name),*];
         };
     }
+    #[cfg(nemo_asm)]
+    pub(super) type Rows =
+        unsafe extern "C" fn(*const u8, *const i8, *mut f32, *const i8, *const f32, usize, usize);
+    #[cfg(nemo_asm)]
+    macro_rules! row_symbols {
+        ($($name:ident),*) => {
+            unsafe extern "C" {
+                $(fn $name(w: *const u8, x: *const i8, out: *mut f32, levels: *const i8, factors: *const f32, tiles: usize, stride: usize);)*
+            }
+            pub(super) const ROWS: [Rows; 9] = [$($name),*];
+        };
+    }
+    #[cfg(nemo_asm)]
+    row_symbols!(
+        oxe_stq_rows_1_4,
+        oxe_stq_rows_1_5,
+        oxe_stq_rows_1_6,
+        oxe_stq_rows_4_4,
+        oxe_stq_rows_4_5,
+        oxe_stq_rows_4_6,
+        oxe_stq_rows_8_4,
+        oxe_stq_rows_8_5,
+        oxe_stq_rows_8_6
+    );
     symbols!(
         oxe_stq_1_4,
         oxe_stq_1_5,
@@ -59,6 +88,42 @@ mod arm {
         oxe_stq_8_5,
         oxe_stq_8_6
     );
+}
+
+#[cfg(all(nemo_asm, not(feature = "portable-stq")))]
+pub(super) fn multiply<const M: usize>(
+    rate: Rate,
+    w: &[u8],
+    cols: usize,
+    q: &[[i8; 32]],
+    factors: &[f32],
+    dst: &mut [f32],
+) {
+    assert!(matches!(M, 1 | 4 | 8) && cols > 0 && cols.is_multiple_of(128));
+    let tiles = cols / 128;
+    let blocks = tiles * 4 * M;
+    assert!(q.len() >= blocks && factors.len() >= blocks);
+    let group_bytes = tiles.checked_mul(rate.tile()).unwrap();
+    let groups = w.chunks_exact(group_bytes);
+    assert!(groups.remainder().is_empty() && dst.len() == groups.len() * 4 * M);
+    let stride = dst.len() / M * size_of::<f32>();
+    let kernel = arm::ROWS[M / 4 * 3 + rate as usize - 4];
+    let levels = rate.levels();
+    for (i, group) in groups.enumerate() {
+        // SAFETY: caller checked dotprod. Each tile contains four complete
+        // blocks, and every lane has one four-float output per group.
+        unsafe {
+            kernel(
+                group.as_ptr(),
+                q.as_ptr().cast(),
+                dst[i * 4..].as_mut_ptr(),
+                levels.as_ptr(),
+                factors.as_ptr(),
+                tiles,
+                stride,
+            );
+        }
+    }
 }
 
 fn symbol(rate: Rate, w: &[u8], i: usize, t: usize) -> usize {

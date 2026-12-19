@@ -513,25 +513,51 @@ entry fg_w3_upper
 finish fg_w3_upper
 
 // 4 heads x 4 Q8_0 blocks. Widen once per branch before the prefix scan.
+.p2align 4
+.Lindices:
+    // As in oxe_w4_pv8, gather each signed byte into bits 31:24.
+    // TBL zeros the other bytes. SCVTF #24 recovers the exact integer.
+    .word 0x00ffffff,0x01ffffff,0x02ffffff,0x03ffffff
+    .word 0x04ffffff,0x05ffffff,0x06ffffff,0x07ffffff
+    .word 0x08ffffff,0x09ffffff,0x0affffff,0x0bffffff
+    .word 0x0cffffff,0x0dffffff,0x0effffff,0x0fffffff
 entry fg_w3_query_q8
+    adr x3,.Lindices
+    ldp q20,q21,[x3]
+    ldp q22,q23,[x3,#32]
     mov w2,#16
 1:
     ldr h0,[x0],#2
     ldp q1,q2,[x0],#32
     fcvt s0,h0
-    sxtl v3.8h,v1.8b
-    sxtl2 v4.8h,v1.16b
-    sxtl v5.8h,v2.8b
-    sxtl2 v6.8h,v2.16b
-    .irp i,3,4,5,6
-    sxtl v16.4s,v\i\().4h
-    sxtl2 v17.4s,v\i\().8h
-    scvtf v16.4s,v16.4s
-    scvtf v17.4s,v17.4s
-    fmul v16.4s,v16.4s,v0.s[0]
-    fmul v17.4s,v17.4s,v0.s[0]
-    stp q16,q17,[x1],#32
-    .endr
+    tbl v24.16b,{v1.16b},v20.16b
+    tbl v25.16b,{v1.16b},v21.16b
+    tbl v26.16b,{v1.16b},v22.16b
+    tbl v27.16b,{v1.16b},v23.16b
+    tbl v28.16b,{v2.16b},v20.16b
+    tbl v29.16b,{v2.16b},v21.16b
+    tbl v30.16b,{v2.16b},v22.16b
+    tbl v31.16b,{v2.16b},v23.16b
+    scvtf v24.4s,v24.4s,#24
+    scvtf v25.4s,v25.4s,#24
+    scvtf v26.4s,v26.4s,#24
+    scvtf v27.4s,v27.4s,#24
+    scvtf v28.4s,v28.4s,#24
+    scvtf v29.4s,v29.4s,#24
+    scvtf v30.4s,v30.4s,#24
+    scvtf v31.4s,v31.4s,#24
+    fmul v24.4s,v24.4s,v0.s[0]
+    fmul v25.4s,v25.4s,v0.s[0]
+    fmul v26.4s,v26.4s,v0.s[0]
+    fmul v27.4s,v27.4s,v0.s[0]
+    fmul v28.4s,v28.4s,v0.s[0]
+    fmul v29.4s,v29.4s,v0.s[0]
+    fmul v30.4s,v30.4s,v0.s[0]
+    fmul v31.4s,v31.4s,v0.s[0]
+    stp q24,q25,[x1],#32
+    stp q26,q27,[x1],#32
+    stp q28,q29,[x1],#32
+    stp q30,q31,[x1],#32
     subs w2,w2,#1
     b.ne 1b
 finish fg_w3_query_q8

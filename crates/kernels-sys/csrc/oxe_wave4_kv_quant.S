@@ -1,5 +1,5 @@
 #include "oxe_asm_macros.h"
-// Linux AAPCS64. Only caller-saved registers, including in the outer loops.
+// Linux AAPCS64. PV4 preserves d8/d9 in caller-saved GPRs.
 #if defined(KERNELS_SYS_WAVE4_KV) && !defined(NO_ASM_KERNELS)
 .text
 .macro entry name
@@ -264,6 +264,8 @@ finish oxe_w4_probs
 .Lextend:
     .word 0x00ffffff,0x01ffffff,0x02ffffff,0x03ffffff
     .word 0x04ffffff,0x05ffffff,0x06ffffff,0x07ffffff
+    .word 0x08ffffff,0x09ffffff,0x0affffff,0x0bffffff
+    .word 0x0cffffff,0x0dffffff,0x0effffff,0x0fffffff
 .macro pv heads
 entry oxe_w4_pv\heads
     lsl x4,x4,#2
@@ -274,6 +276,13 @@ entry oxe_w4_pv\heads
 .if \heads == 8
     adr x7,.Lextend
     ldp q2,q3,[x7]
+.else
+    // Four lookup masks sign-extend 16 channels via SCVTF #24.
+    fmov x8,d8
+    fmov x9,d9
+    adr x7,.Lextend
+    ldp q5,q7,[x7]
+    ldp q8,q9,[x7,#32]
 .endif
 1:
 .if \heads == 8
@@ -286,14 +295,12 @@ entry oxe_w4_pv\heads
 .else
     ldr q6,[x1]
     ldr q4,[x3]
-    sshll2 v7.8h,v6.16b,#0
-    sshll v6.8h,v6.8b,#0
-    sshll v2.4s,v7.4h,#0
-    sshll2 v3.4s,v7.8h,#0
-    sshll v0.4s,v6.4h,#0
-    sshll2 v1.4s,v6.8h,#0
-    scvtf v0.4s,v0.4s
-    scvtf v1.4s,v1.4s
+    tbl v0.16b,{v6.16b},v5.16b
+    tbl v1.16b,{v6.16b},v7.16b
+    tbl v2.16b,{v6.16b},v8.16b
+    tbl v3.16b,{v6.16b},v9.16b
+    scvtf v0.4s,v0.4s,#24
+    scvtf v1.4s,v1.4s,#24
 .endif
     add x1,x1,x2
     add x3,x3,x4
@@ -307,8 +314,8 @@ entry oxe_w4_pv\heads
     pv8step 28,29,5,2
     pv8step 30,31,5,3
 .else
-    scvtf v2.4s,v2.4s
-    scvtf v3.4s,v3.4s
+    scvtf v2.4s,v2.4s,#24
+    scvtf v3.4s,v3.4s,#24
     pv4step 16,17,18,19,0
     pv4step 20,21,22,23,1
     pv4step 24,25,26,27,2
@@ -335,6 +342,8 @@ entry oxe_w4_pv\heads
     add x5,x5,x6
 .else
     stp q16,q17,[x5]
+    fmov d8,x8
+    fmov d9,x9
     stp q18,q19,[x5,#32]
     add x5,x5,x6
     stp q20,q21,[x5]
