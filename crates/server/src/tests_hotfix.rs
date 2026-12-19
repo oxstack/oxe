@@ -15,6 +15,10 @@ const TEMPLATE: &str = "{% for message in messages %}<|im_start|>{{ message.role
 
 /// 256 byte tokens (GPT-2 byte mapping), `<|im_start|>` = 256, `<|im_end|>` = 257 (EOS).
 pub(crate) fn synthetic_tokenizer() -> tokenizer::Tokenizer {
+    synthetic_tokenizer_with_eos(257)
+}
+
+pub(crate) fn synthetic_tokenizer_with_eos(eos: i64) -> tokenizer::Tokenizer {
     let table = tokenizer::unicode::byte_to_cpt_table();
     let mut toks: Vec<Meta> = table.iter().map(|c| Meta::Str(c.to_string())).collect();
     let mut types: Vec<Meta> = vec![Meta::Int(1); 256];
@@ -28,7 +32,7 @@ pub(crate) fn synthetic_tokenizer() -> tokenizer::Tokenizer {
     md.insert("tokenizer.ggml.tokens".to_string(), Meta::Array(toks));
     md.insert("tokenizer.ggml.token_type".to_string(), Meta::Array(types));
     md.insert("tokenizer.ggml.merges".to_string(), Meta::Array(vec![]));
-    md.insert("tokenizer.ggml.eos_token_id".to_string(), Meta::Int(257));
+    md.insert("tokenizer.ggml.eos_token_id".to_string(), Meta::Int(eos));
     md.insert(
         "tokenizer.chat_template".to_string(),
         Meta::Str(TEMPLATE.into()),

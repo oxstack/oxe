@@ -1324,7 +1324,12 @@ fn main() {
             let depth = if spec_mtp == Some(false) {
                 0
             } else {
-                draft_n_max.unwrap_or(7).min(7)
+                let cap = std::env::var("OXE_NEMO_SAM_MAX_DRAFT")
+                    .map_or(15, |value| {
+                        value.parse::<usize>().expect("OXE_NEMO_SAM_MAX_DRAFT")
+                    })
+                    .min(nemoexp::MAX_VERIFY_ROWS - 1);
+                draft_n_max.unwrap_or(cap).min(cap)
             };
             let mut cpus = Vec::new();
             if let Some(spec) = oxe_cpus.as_deref() {

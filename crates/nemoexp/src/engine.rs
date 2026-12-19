@@ -72,10 +72,14 @@ struct Arena {
     budget: u64,
     charged: u64,
 }
+pub const MAX_VERIFY_ROWS: usize = 24;
 const INITIAL_DEPTH: usize = 3;
 const SLOT: u64 = (NANO.latent * NANO.hidden / 32 * 34) as u64;
 // Two GDP banks, the rollback journal, logits and warmup queue.
 const SESSION: u64 = 128 << 20;
+// 16 additional positions: 32 MiB for flat and transposed full-vocab
+// logits, up to 42 MiB of GDP deltas, plus projection and route scratch.
+const WIDE_SESSION: u64 = 96 << 20;
 
 impl Arena {
     fn release(&mut self, bytes: u64, available: fn() -> Option<u64>) {
@@ -229,6 +233,7 @@ pub struct NemoSession {
     route_pass: u64,
     warm_worker: Option<std::thread::JoinHandle<()>>,
     reserved: usize,
+    wide_charge: u64,
     graph: Graph,
     ctx: usize,
     tokens: Vec<u32>,
@@ -405,6 +410,7 @@ impl NemoSession {
             route_path,
             ctx,
             reserved,
+            wide_charge: 0,
             tokens: vec![],
             last: vec![],
             bank: vec![Gdp::default(); 40],
@@ -1061,7 +1067,12 @@ impl NemoSession {
     ) -> Result<(Vec<u32>, Batch)> {
         let copy = proposal.0;
         self.check(&[token])?;
-        let room = (self.ctx - self.tokens.len() - 1).min(7).min(limit);
+        let cap = if copy.len() > 7 && !proposal.1 && !self.graph.shared.plan.fleet {
+            self.control.copy_cap()
+        } else {
+            7
+        };
+        let room = (self.ctx - self.tokens.len() - 1).min(cap).min(limit);
         let draft = if copy.is_empty() {
             if !self.graph.shared.mtp_enabled || self.last.is_empty() {
                 0
@@ -1073,9 +1084,29 @@ impl NemoSession {
         };
         let shared = self.graph.shared.clone();
         let mut arena = shared.lock()?;
-        self.ensure(&mut arena, 1 + room.min(draft))?;
+        self.ensure(&mut arena, 1 + room.min(draft).min(7))?;
         // Optional copy rows must never trigger an extra KV chunk allocation.
         let room = room.min(self.reserved - self.tokens.len() - 1);
+        // Retained journal and projection buffers live until session drop.
+        // A tight arena can still verify the original eight rows.
+        let room = if room > 7 && self.wide_charge == 0 {
+            // With a narrow prefill configuration weights::load did not
+            // reserve the shared DSA conversion workspace.
+            let bytes = WIDE_SESSION
+                + if shared.batch <= 8 {
+                    crate::graph::STAGE_BYTES as u64
+                } else {
+                    0
+                };
+            if arena.charge(bytes, shared.available).is_ok() {
+                self.wide_charge = bytes;
+                room
+            } else {
+                7
+            }
+        } else {
+            room
+        };
         let cache = &mut arena.cache;
         shared
             .pool
@@ -1278,6 +1309,9 @@ impl NemoSession {
             self.truncate(base);
             return Err(e);
         }
+        if copy.len() > 7 && !episodic && t.len() >= 8 {
+            self.control.observe_copy(t.len() - 1, keep - 1);
+        }
         self.control.observe(
             t.len(),
             verify_start.elapsed().as_secs_f64() * 1000.,
@@ -1350,7 +1384,7 @@ impl Drop for NemoSession {
         self.graph.kv.clear();
         if let Ok(mut arena) = self.graph.shared.lock() {
             arena.release(
-                SESSION + self.reserved as u64 * KV_BYTES,
+                SESSION + self.wide_charge + self.reserved as u64 * KV_BYTES,
                 self.graph.shared.available,
             );
         }
