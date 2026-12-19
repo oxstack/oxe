@@ -2,7 +2,99 @@
 //! use the server's standard sampler over the verified target rows.
 use crate::engine::{Engine, EngineError, Result, Top1};
 use model::dflash::SuffixAutomaton;
+use model::episodic::{
+    episodic_draft_mode_from_env, EpisodicDraftMemory, EpisodicDraftMode, EPISODIC_PROTO_DIM,
+};
+
+struct Correction {
+    draft: u32,
+    target: u32,
+    sketch: Option<[f32; EPISODIC_PROTO_DIM]>,
+}
+
+struct Episodes {
+    memory: EpisodicDraftMemory,
+    pending: Option<Correction>,
+}
+
+impl Episodes {
+    fn new(enabled: bool) -> Self {
+        Self {
+            memory: EpisodicDraftMemory::new_with_enabled(enabled),
+            pending: None,
+        }
+    }
+    fn rebuild(&mut self, tokens: &[u32]) {
+        self.pending = None;
+        self.memory.clear();
+        self.commit(tokens, 0);
+    }
+    fn commit(&mut self, tokens: &[u32], start: usize) {
+        if !self.memory.is_enabled() {
+            return;
+        }
+        for pos in start.max(1)..tokens.len() {
+            let p3 = pos.checked_sub(3).map(|i| tokens[i]);
+            let p2 = pos.checked_sub(2).map(|i| tokens[i]);
+            let p1 = tokens[pos - 1];
+            let target = tokens[pos];
+            if let Some(c) = self.pending.take().filter(|c| c.target == target) {
+                self.memory.record_rejection(
+                    p3,
+                    p2,
+                    p1,
+                    c.draft,
+                    target,
+                    pos,
+                    c.sketch.as_ref().map(|h| h.as_slice()),
+                );
+            } else {
+                self.memory.record_committed(p3, p2, p1, target, pos);
+            }
+        }
+    }
+    fn chain(
+        &self,
+        history: &[u32],
+        prefix: &[u32],
+        cap: usize,
+        hidden: Option<&[f32]>,
+        gate: &impl Fn(usize, f64, f64) -> bool,
+    ) -> Vec<u32> {
+        let mut out = Vec::new();
+        let mut ctx = history.iter().chain(prefix).rev().copied();
+        let mut a = ctx.next().unwrap();
+        let mut b = ctx.next();
+        let mut c = ctx.next();
+        let offset = prefix.len() - 1;
+        // Fused tails are called only for neural chains with mass >= 0.65.
+        let mut probability = if offset == 0 { 1. } else { 0.65 };
+        let mut expected = 1. + offset as f64 * probability;
+        for i in 0..cap.min(7 - offset) {
+            let (mut candidates, n) = self.memory.lookup_candidates(c, b, a, None, false);
+            if n == 0 {
+                break;
+            }
+            // Keep the miss path constant time. Consult prototypes only to
+            // corroborate a known transition at the unprocessed anchor.
+            if i == 0 && hidden.is_some() && (n > 1 || candidates[0].from_reject) {
+                candidates = self.memory.lookup_candidates(c, b, a, hidden, false).0;
+            }
+            let edge = candidates[0];
+            probability *= f64::from(edge.edge_prob);
+            if edge.edge_prob < 0.44 || !gate(offset + i, expected, probability) {
+                break;
+            }
+            expected += probability;
+            out.push(edge.token);
+            (c, b, a) = (b, Some(a), edge.token);
+        }
+        out
+    }
+}
+
 pub struct Nano {
+    episodes: Episodes,
     max_depth: usize,
     depth: usize,
     inner: nemoexp::Engine,
@@ -22,6 +114,7 @@ impl Nano {
     }
     fn restored(&mut self) {
         self.sam.reset();
+        self.episodes.rebuild(self.inner.tokens());
         self.sam.extend_slice(self.inner.tokens());
         self.logits.clear();
     }
@@ -32,6 +125,7 @@ impl Nano {
             depth: 3,
             inner,
             sam: SuffixAutomaton::new(),
+            episodes: Episodes::new(true),
             logits: vec![],
         }
     }
@@ -67,6 +161,9 @@ impl Nano {
             )
             .map_err(EngineError)?,
             sam: SuffixAutomaton::new(),
+            episodes: Episodes::new(
+                max_depth > 0 && episodic_draft_mode_from_env() != EpisodicDraftMode::Off,
+            ),
             logits: vec![],
         })
     }
@@ -75,6 +172,7 @@ impl Engine for Nano {
     type Snapshot = nemoexp::Snapshot;
     fn admit_request(&mut self, _prompt: usize, _predict: i64) -> Result<()> {
         self.inner.begin_request();
+        self.episodes.rebuild(self.inner.tokens());
         Ok(())
     }
     fn time_sampling(&self) -> bool {
@@ -104,12 +202,15 @@ impl Engine for Nano {
     fn reset(&mut self) {
         self.inner.reset();
         self.sam.reset();
+        self.episodes.rebuild(self.inner.tokens());
         self.logits.clear()
     }
     fn prefill(&mut self, tokens: &[u32]) -> Result<&[f32]> {
         self.inner.recycle_logits(std::mem::take(&mut self.logits));
         self.logits = self.inner.prefill(tokens).map_err(EngineError)?;
         self.sam.extend_slice(tokens);
+        self.episodes
+            .commit(self.inner.tokens(), self.n_past() - tokens.len());
         Ok(&self.logits)
     }
     fn recycle_logits(&mut self, row: Vec<f32>) {
@@ -119,12 +220,14 @@ impl Engine for Nano {
         self.inner.recycle_logits(std::mem::take(&mut self.logits));
         self.logits = self.inner.decode(token).map_err(EngineError)?;
         self.sam.extend(token);
+        self.episodes.commit(self.inner.tokens(), self.n_past() - 1);
         Ok(&self.logits)
     }
     fn decode_reusing(&mut self, token: u32, row: &mut Vec<f32>) -> Result<bool> {
         self.inner.recycle_logits(std::mem::take(row));
         *row = self.inner.decode(token).map_err(EngineError)?;
         self.sam.extend(token);
+        self.episodes.commit(self.inner.tokens(), self.n_past() - 1);
         Ok(true)
     }
     fn snapshot(&mut self) -> Result<Self::Snapshot> {
@@ -133,6 +236,7 @@ impl Engine for Nano {
     fn restore(&mut self, s: &Self::Snapshot) -> Result<()> {
         self.inner.restore(s).map_err(EngineError)?;
         self.sam.rewind(s.tokens().len());
+        self.episodes.rebuild(self.inner.tokens());
         Ok(())
     }
     fn state_id(&self) -> Option<String> {
@@ -191,15 +295,53 @@ impl Engine for Nano {
         self.inner.counters()
     }
     fn decode_spec(&mut self, token: u32) -> Result<Option<(Vec<u32>, Vec<Vec<f32>>)>> {
-        let draft = copy_proposal(&self.sam, token, self.depth);
+        let base = self.n_past();
+        let gate = self.inner.row_gate();
+        let mut draft = copy_proposal(&self.sam, token, self.depth);
+        let episodic = draft.is_empty() && self.episodes.memory.is_enabled();
+        if episodic {
+            draft = self.episodes.chain(
+                self.inner.tokens(),
+                &[token],
+                self.depth,
+                Some(self.inner.last_hidden()),
+                &gate,
+            );
+        }
         let (extra, rows) = self
             .inner
-            .burst_with_tail(token, &draft, self.depth, |prefix, cap| {
-                fused_tail(&self.sam, prefix, cap)
-            })
+            .burst_with_sources(
+                token,
+                (&draft, episodic && !draft.is_empty()),
+                self.depth,
+                |prefix, cap| {
+                    let tail = fused_tail(&self.sam, prefix, cap);
+                    if tail.is_empty() && self.episodes.memory.is_enabled() {
+                        (
+                            self.episodes
+                                .chain(self.sam.tokens(), prefix, cap, None, &gate),
+                            true,
+                        )
+                    } else {
+                        (tail, false)
+                    }
+                },
+            )
             .map_err(EngineError)?;
-        self.sam.extend(token);
-        self.sam.extend_slice(&extra);
+        self.sam.extend_slice(&self.inner.tokens()[base..]);
+        self.episodes.commit(self.inner.tokens(), base);
+        // A correction is still only a prediction until the caller commits it.
+        if self.episodes.memory.is_enabled() {
+            self.episodes.pending = self.inner.rejection().map(|(draft, target, h)| {
+                let mut sketch = [0.; EPISODIC_PROTO_DIM];
+                let sketch = EpisodicDraftMemory::sketch_hidden(h, &mut sketch).then_some(sketch);
+                Correction {
+                    draft,
+                    target,
+                    sketch,
+                }
+            });
+        }
         Ok(Some((extra, rows)))
     }
     fn decode_top1(&mut self, token: u32) -> Result<Top1> {
@@ -241,6 +383,7 @@ impl Engine for Nano {
     fn spec_rewind(&mut self, keep: usize) -> Result<()> {
         self.inner.rewind(keep).map_err(EngineError)?;
         self.sam.rewind(self.n_past());
+        self.episodes.rebuild(self.inner.tokens());
         Ok(())
     }
     fn warm_hint(&mut self) -> Option<Vec<u8>> {
@@ -293,6 +436,7 @@ fn replay_legacy_hotset_and_lfu_profile() {
         depth: 3,
         inner: nemoexp::mini_engine(),
         sam: SuffixAutomaton::new(),
+        episodes: Episodes::new(true),
         logits: vec![],
     };
     nano.prefill(&[1, 2, 3]).unwrap();
@@ -314,6 +458,7 @@ fn decode_reuses_sampled_row_and_preserves_history() {
         depth: 3,
         inner: nemoexp::mini_engine(),
         sam: SuffixAutomaton::new(),
+        episodes: Episodes::new(true),
         logits: vec![],
     };
     let mut row = nano.prefill(&[1, 2, 3]).unwrap().to_vec();
@@ -437,4 +582,153 @@ fn fused_short_prefix_requires_four_matching_tokens() {
     sam.extend(1);
     assert_eq!(fused_tail(&sam, &[2, 3, 4], 2), [5, 6]);
     assert!(fused_tail(&sam, &[8, 2, 3, 4], 2).is_empty());
+}
+
+#[test]
+fn episodic_verified_rows_and_replay_are_bit_exact() {
+    fn checkpoint(e: &nemoexp::Engine) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        e.save_state(&mut bytes).unwrap();
+        bytes
+    }
+    for second in [0, 8] {
+        let prompt = [1, 2, 7, 0, second, 3, 1, 2, 7, 0, second, 4, 1, 2];
+        let mut nano = Nano::fixture(nemoexp::mini_engine());
+        // Reuse the same loaded fixture so the checkpoint fingerprint
+        // (which includes the model path) is identical in both runs.
+        let accepted = if second == 0 { 2 } else { 1 };
+        nano.prefill(&prompt).unwrap();
+        let mut serial = Vec::new();
+        let mut logits = Vec::new();
+        for token in [7, 0, 0].into_iter().take(1 + accepted) {
+            logits.push(
+                nano.decode(token)
+                    .unwrap()
+                    .iter()
+                    .map(|x| x.to_bits())
+                    .collect::<Vec<_>>(),
+            );
+            serial.push(checkpoint(&nano.inner));
+        }
+        nano.reset();
+        nano.episodes.memory.reset_stats();
+        nano.prefill(&prompt).unwrap();
+        let snap = nano.snapshot().unwrap();
+        nano.spec_set_depth(2);
+        let (extra, rows) = nano.decode_spec(7).unwrap().unwrap();
+        assert_eq!(extra, vec![0; accepted]);
+        assert_eq!(nano.spec_counters(), (2, accepted as u64));
+        assert!(nano
+            .inner
+            .stats()
+            .contains(&format!("episodic_drafts=2 episodic_accepted={accepted}")));
+        assert_eq!(rows.len(), logits.len());
+        for (row, reference) in rows.iter().zip(logits) {
+            assert_eq!(
+                row.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                reference
+            );
+        }
+        assert!(checkpoint(&nano.inner) == *serial.last().unwrap());
+        if second != 0 {
+            assert_eq!(nano.episodes.pending.as_ref().unwrap().draft, 8);
+            assert_eq!(nano.episodes.memory.stats().rejections_recorded, 0);
+            assert_eq!(
+                nano.episodes.memory.stats().committed_recorded as usize,
+                nano.n_past() - 1
+            );
+        }
+        nano.spec_rewind(1).unwrap();
+        assert!(nano.episodes.pending.is_none());
+        assert!(checkpoint(&nano.inner) == serial[0]);
+        nano.decode(0).unwrap();
+        assert!(checkpoint(&nano.inner) == serial[1]);
+        nano.restore(&snap).unwrap();
+        nano.reset();
+        nano.prefill(&[9, 1, 2]).unwrap();
+        assert!(nano
+            .episodes
+            .chain(nano.inner.tokens(), &[7], 2, None, &|_, _, _| true)
+            .is_empty());
+    }
+}
+
+#[test]
+fn episodic_feedback_waits_for_committed_correction() {
+    let mut nano = Nano::fixture(nemoexp::mini_engine());
+    nano.prefill(&[1, 2, 7, 8, 1, 2, 7, 8, 1, 2]).unwrap();
+    let (extra, _) = nano.decode_spec(7).unwrap().unwrap();
+    assert!(extra.is_empty());
+    assert_eq!(nano.episodes.pending.as_ref().unwrap().target, 0);
+    assert_eq!(nano.episodes.memory.stats().rejections_recorded, 0);
+    nano.decode(0).unwrap();
+    assert_eq!(nano.episodes.memory.stats().rejections_recorded, 1);
+    // The stale prompt winner loses dominance. One more committed example
+    // resolves the tie in favor of the correction.
+    nano.prefill(&[1, 2, 7, 0]).unwrap();
+    let (edges, n) = nano
+        .episodes
+        .memory
+        .lookup_candidates(Some(1), Some(2), 7, None, false);
+    assert_eq!(n, 1);
+    assert_eq!(edges[0].token, 0);
+    assert!(edges[0].from_reject);
+}
+
+#[test]
+fn episodic_tail_on_mtp_sam_miss() {
+    let mut nano = Nano::fixture(nemoexp::mini_engine());
+    nano.max_depth = 7;
+    nano.spec_set_depth(7);
+    nano.prefill(&[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3])
+        .unwrap();
+    assert!(fused_tail(&nano.sam, &[7, 0, 0, 0], 4).is_empty());
+    let (extra, _) = nano.decode_spec(7).unwrap().unwrap();
+    assert!(extra.len() > 3);
+    assert!(nano.inner.stats().contains("fused_mtp_sam_drafts=0"));
+    assert!(nano
+        .inner
+        .stats()
+        .contains(&format!("episodic_drafts={}", extra.len() - 3)));
+}
+
+#[test]
+fn episodic_misses_are_bounded() {
+    let mut ep = Episodes::new(true);
+    ep.rebuild(&(0..4096).collect::<Vec<_>>());
+    let gate = |_, _, _| true;
+    let start = std::time::Instant::now();
+    for i in 4096..14096 {
+        assert!(ep.chain(&[i - 2, i - 1], &[i], 7, None, &gate).is_empty());
+    }
+    let elapsed = start.elapsed() / 10000;
+    eprintln!(
+        "episodic miss {elapsed:?}, {} bytes",
+        ep.memory.memory_bytes()
+    );
+    assert!(ep.memory.memory_bytes() < 125 * 1024);
+    assert_eq!(ep.memory.stats().lookups, 10000);
+}
+
+#[test]
+fn episodic_uncommitted_suffix_never_becomes_evidence() {
+    let mut nano = Nano::fixture(nemoexp::mini_engine());
+    // SAM can predict 8,9,10. Even one erroneous training pass would
+    // promote these one-off prompt transitions to recurring candidates.
+    nano.prefill(&[1, 2, 3, 4, 5, 8, 9, 10, 1, 2, 3, 4])
+        .unwrap();
+    assert_eq!(copy_proposal(&nano.sam, 5, 3), [8, 9, 10]);
+    let (extra, _) = nano.decode_spec(5).unwrap().unwrap();
+    assert!(extra.is_empty());
+    assert_eq!(nano.episodes.pending.as_ref().unwrap().draft, 8);
+    assert!(nano
+        .episodes
+        .chain(&[4, 5], &[8], 2, None, &|_, _, _| true)
+        .is_empty());
+    // The next request supplies a different continuation. Discard any
+    // outstanding prediction even when the same prefix remains resident.
+    nano.admit_request(14, 1).unwrap();
+    assert!(nano.episodes.pending.is_none());
+    nano.decode(6).unwrap();
+    assert_eq!(nano.episodes.memory.stats().rejections_recorded, 0);
 }

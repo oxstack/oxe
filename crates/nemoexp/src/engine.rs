@@ -1,3 +1,4 @@
+mod depth;
 mod state;
 use super::{
     cache::Cache,
@@ -109,6 +110,7 @@ impl Snapshot {
     }
 }
 struct Window {
+    rejection: Option<(u32, u32)>,
     base: usize,
     journal: Journal,
     hidden: Batch,
@@ -179,6 +181,7 @@ pub struct NemoSession {
     logits: weights::Buffers,
     draft_logits: weights::Buffers,
     depth: usize,
+    control: depth::Controller,
     counts: (u64, u64),
 }
 fn confident(chain: &mut f32, mass: f32, threshold: f32) -> bool {
@@ -354,6 +357,7 @@ impl NemoSession {
             },
             window: None,
             depth: INITIAL_DEPTH,
+            control: Default::default(),
             counts: (0, 0),
         })
     }
@@ -530,6 +534,7 @@ impl NemoSession {
         self.window = None;
         self.bank = vec![Gdp::default(); 40];
         self.depth = INITIAL_DEPTH;
+        self.control = Default::default();
     }
     pub fn snapshot(&self) -> Snapshot {
         Snapshot {
@@ -552,6 +557,7 @@ impl NemoSession {
         self.last.clone_from(&s.last);
         self.bank.clone_from(&s.gdp);
         self.depth = s.depth;
+        self.control = Default::default();
         Ok(())
     }
     fn check(&self, t: &[u32]) -> Result<()> {
@@ -814,15 +820,54 @@ impl NemoSession {
         limit: usize,
         tail: impl FnOnce(&[u32], usize) -> Vec<u32> + Send,
     ) -> Result<(Vec<u32>, Batch)> {
+        self.burst_with_sources(token, (copy, false), limit, |prefix, cap| {
+            (tail(prefix, cap), false)
+        })
+    }
+
+    /// Each proposal carries a flag distinguishing episodic rows from SAM.
+    pub fn burst_with_sources(
+        &mut self,
+        token: u32,
+        copy: (&[u32], bool),
+        limit: usize,
+        tail: impl FnOnce(&[u32], usize) -> (Vec<u32>, bool) + Send,
+    ) -> Result<(Vec<u32>, Batch)> {
         self.timed(|this| this.burst_checked(token, copy, limit, tail))
+    }
+
+    pub fn row_gate(&self) -> impl Fn(usize, f64, f64) -> bool + use<> {
+        let control = self.control;
+        move |drafts, expected, probability| {
+            drafts < 7 && control.profitable(drafts, expected, probability)
+        }
+    }
+
+    pub fn last_hidden(&self) -> &[f32] {
+        &self.last
+    }
+
+    /// Hidden state *before* the rejected edge's anchor, available at the
+    /// corresponding lookup time without running the anchor through the trunk.
+    pub fn rejection(&self) -> Option<(u32, u32, &[f32])> {
+        let w = self.window.as_ref()?;
+        let (draft, target) = w.rejection?;
+        let kept = self.tokens.len() - w.base;
+        let hidden = if kept == 1 {
+            &w.previous
+        } else {
+            &w.hidden[kept - 2]
+        };
+        Some((draft, target, hidden))
     }
     fn burst_checked(
         &mut self,
         token: u32,
-        copy: &[u32],
+        proposal: (&[u32], bool),
         limit: usize,
-        tail: impl FnOnce(&[u32], usize) -> Vec<u32> + Send,
+        tail: impl FnOnce(&[u32], usize) -> (Vec<u32>, bool) + Send,
     ) -> Result<(Vec<u32>, Batch)> {
+        let copy = proposal.0;
         self.check(&[token])?;
         let room = (self.ctx - self.tokens.len() - 1).min(7).min(limit);
         let draft = if copy.is_empty() {
@@ -842,27 +887,35 @@ impl NemoSession {
         let cache = &mut arena.cache;
         shared
             .pool
-            .install(|| self.burst_inner(cache, token, copy, room, tail))
+            .install(|| self.burst_inner(cache, token, proposal, room, tail))
     }
     fn burst_inner(
         &mut self,
         cache: &mut Cache,
         token: u32,
-        copy: &[u32],
+        proposal: (&[u32], bool),
         room: usize,
-        tail: impl FnOnce(&[u32], usize) -> Vec<u32>,
+        tail: impl FnOnce(&[u32], usize) -> (Vec<u32>, bool),
     ) -> Result<(Vec<u32>, Batch)> {
         let base = self.tokens.len();
         let mut t = Vec::with_capacity(1 + room);
         t.push(token);
+        let (copy, mut episodic) = proposal;
         let mut mtp = 0;
+        let mut attempts = 0;
+        let draft_start = std::time::Instant::now();
         if !copy.is_empty() {
             t.extend_from_slice(&copy[..copy.len().min(room)])
-        } else if self.graph.shared.mtp_enabled && room > 0 && !self.last.is_empty() {
+        } else if self.graph.shared.mtp_enabled
+            && room > 0
+            && self.depth > 0
+            && !self.last.is_empty()
+        {
             let mut h = vec![self.last.clone()];
             let mut chain = 1.;
             let result = (|| -> Result<()> {
                 for _ in 0..room.min(self.depth) {
+                    attempts += 1;
                     let start = self.detailed_stats().then(std::time::Instant::now);
                     h = self.graph.mtp(cache, &t[t.len() - 1..], &h, true)?;
                     if let Some(start) = start {
@@ -889,10 +942,27 @@ impl NemoSession {
             // A low-confidence stop also vetoes extending a shorter prefix.
             if mtp == self.depth && mtp > 0 && mtp < room && chain >= 0.65 {
                 let cap = (room - mtp).min(4);
-                let suffix = tail(&t, cap);
-                t.extend_from_slice(&suffix[..suffix.len().min(cap)]);
+                let (suffix, ep) = tail(&t, cap);
+                episodic = ep;
+                let mut count = suffix.len().min(cap);
+                if !episodic {
+                    // Keep strong SAM as the first choice. For fused rows the
+                    // neural prefix must survive even for a perfect copy.
+                    let survival = f64::from(chain);
+                    let mut expected = 1. + mtp as f64 * survival;
+                    for i in 0..count {
+                        if !self.control.profitable(mtp + i, expected, survival) {
+                            count = i;
+                            break;
+                        }
+                        expected += survival;
+                    }
+                }
+                t.extend_from_slice(&suffix[..count]);
             }
         }
+        let draft_ms = draft_start.elapsed().as_secs_f64() * 1000.;
+        let verify_start = std::time::Instant::now();
         self.check(&t)?;
         self.window = None;
 
@@ -949,13 +1019,14 @@ impl NemoSession {
             }
             stats.drafted += mtp as u64;
             stats.accepted += (keep - 1).min(mtp) as u64;
-            stats.fused_mtp_sam_drafts += (t.len() - 1 - mtp) as u64;
-            stats.fused_mtp_sam_accepted += (keep - 1).saturating_sub(mtp) as u64;
-            self.depth = if keep <= mtp {
-                keep.min(3)
-            } else {
-                (self.depth + 1).min(3)
+            if !episodic {
+                stats.fused_mtp_sam_drafts += (t.len() - 1 - mtp) as u64;
+                stats.fused_mtp_sam_accepted += (keep - 1).saturating_sub(mtp) as u64;
             }
+        }
+        if episodic {
+            self.graph.stats.episodic_drafts += (t.len() - 1 - mtp) as u64;
+            self.graph.stats.episodic_accepted += (keep - 1).saturating_sub(mtp) as u64;
         }
         if keep < t.len() {
             self.truncate(base + keep);
@@ -977,7 +1048,19 @@ impl NemoSession {
             self.truncate(base);
             return Err(e);
         }
+        self.control.observe(
+            t.len(),
+            verify_start.elapsed().as_secs_f64() * 1000.,
+            attempts,
+            draft_ms,
+            mtp,
+            (keep - 1).min(mtp),
+        );
+        if copy.is_empty() && room > 0 && self.graph.shared.mtp_enabled {
+            self.depth = self.control.next();
+        }
         self.window = Some(Window {
+            rejection: rejected.map(|target| (t[keep], target)),
             base,
             journal,
             hidden: h,
