@@ -632,7 +632,7 @@ pub(crate) fn routed(
     pending: Option<crate::cache::Pending>,
 ) -> Result<Batch> {
     let start = Instant::now();
-    stats.activations += (ids.len() * cache.hidden()) as u64;
+    stats.activations += (ids.len() * cache.shape().hidden) as u64;
     let x: Vec<_> = latent
         .iter()
         .map(|v| mxfp4::Input::new(v, compact))
@@ -646,16 +646,24 @@ pub(crate) fn routed(
             .filter(|&i| (cold & (1 << i) != 0) == is_cold)
             .collect();
         order.sort_unstable_by_key(|&i| ids[i]);
-        let groups: Vec<_> = order.chunk_by(|&i, &j| ids[i] == ids[j]).collect();
-        let results: Vec<_> = groups
-            .par_iter()
+        if order.is_empty() {
+            return;
+        }
+        let groups: Vec<_> = order
+            .chunk_by(|&i, &j| ids[i] == ids[j])
+            .flat_map(|g| g.chunks(8))
+            .collect();
+        let jobs: Vec<_> = groups
+            .iter()
             .map(|g| {
-                let inputs: Vec<_> = g.iter().map(|&i| &x[i / 10]).collect();
-                cache.eval(b, ids[g[0]], &inputs)
+                let (up, down) = cache.weights(b, ids[g[0]]);
+                let inputs = g.iter().map(|&i| &x[i / 10]).collect();
+                mxfp4::Expert { up, down, inputs }
             })
             .collect();
-        for (group, (rows, zeros)) in groups.into_iter().zip(results) {
-            stats.zeros += zeros as u64;
+        let (results, zeros) = mxfp4::evaluate(&jobs, cache.shape());
+        stats.zeros += zeros as u64;
+        for (group, rows) in groups.into_iter().zip(results) {
             for (&i, row) in group.iter().zip(rows) {
                 outputs[i] = row
             }
@@ -904,6 +912,8 @@ mod bench {
             cache.admit_hint(id, &bytes);
         }
         let latent = vec![x[0][..768].to_vec()];
+        let grouped: Batch = x.iter().map(|row| row[..768].to_vec()).collect();
+        let repeated = ids.repeat(4);
         for n in [1, 8] {
             let pool = rayon::ThreadPoolBuilder::new()
                 .num_threads(n)
@@ -924,6 +934,9 @@ mod bench {
                     sum
                 });
                 println!("zero_pct={:.2}", 100. * stats.zeros as f64 / (18. * 40960.));
+                measure("10 shared experts B=4", || {
+                    routed(&mut cache, 0, &repeated, &grouped, true, &mut stats, None).unwrap()
+                });
                 measure("draft head 32K B=1", || head.prefix(&one, 32768));
                 measure("lm_head B=1", || head.apply(&one));
                 measure("lm_head B=4", || head.apply(&x));
