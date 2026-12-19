@@ -1,5 +1,7 @@
 # NemoChonk Nano preview
 
+For in-process VTCM drafter training and evaluation, see [nemo_distill](../../docs/nemo-distill.md).
+
 This experimental CPU engine runs the text trunk and the native MTP layer.
 It accepts the Mistral preview directory with four indexed consolidated
 safetensors shards and Tekken, or the ggml-org 41-block MXFP4 GGUF.
