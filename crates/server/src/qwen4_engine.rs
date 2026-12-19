@@ -5764,7 +5764,9 @@ impl Qwen4Engine {
         rank: i32,
         sampler: Option<&mut crate::sampling::Sampler>,
     ) -> Result<Option<SpecCycle>> {
-        let bank = self.vdraft.as_mut().filter(|d| d.enabled()).and_then(|d| {
+        // Auto retains its worker after a fast turn. Strict verification must
+        // pause it too, even though proposals and capture are disabled.
+        let bank = self.vdraft.as_mut().and_then(|d| {
             d.settle(self.ctx.pos());
             d.bank.clone()
         });

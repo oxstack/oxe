@@ -261,6 +261,14 @@ mod tests {
         assert!(d.propose(65, SEED, 1).is_none());
         d.mode(false);
         assert!(!d.training() && d.propose(65, SEED, 1).is_none());
+        // Auto keeps the same worker available for the next fast turn.
+        // A strict cycle still needs the worker's activity guard.
+        let guard = d.bank.as_ref().and_then(|b| b.enter()).unwrap();
+        let before = bank.stats();
+        bank.send(&parent, &edge);
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(bank.stats(), before);
+        drop(guard);
     }
 
     #[test]
