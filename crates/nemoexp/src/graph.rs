@@ -158,7 +158,116 @@ fn reflect(state: &mut [f32], key: &[f32], diff: &[f32]) {
         }
     }
 }
+#[derive(Default)]
+pub(crate) struct GdpScratch {
+    buffers: [Buffers; 6],
+    raw: Row,
+    mixed: Row,
+    gate: Row,
+    heads: Row,
+}
+
+// Update a state row before using it in the next ordered projection.
+// No other row depends on it until the projection is complete.
+fn decay_project(state: &mut [f32], decay: f32, key: &[f32], out: &mut [f32]) {
+    out.fill(-0.);
+    for (row, &k) in state.chunks_exact_mut(out.len()).zip(key) {
+        for (x, y) in row.iter_mut().zip(&mut *out) {
+            *x *= decay;
+            *y += *x * k;
+        }
+    }
+}
+fn reflect_project(state: &mut [f32], key: &[f32], diff: &[f32], next: &[f32], out: &mut [f32]) {
+    out.fill(-0.);
+    for ((row, &k), &q) in state.chunks_exact_mut(out.len()).zip(key).zip(next) {
+        for ((x, y), &d) in row.iter_mut().zip(&mut *out).zip(diff) {
+            *x += d * k;
+            *y += *x * q;
+        }
+    }
+}
+
 impl Gdp {
+    fn flat_scan(
+        &mut self,
+        w: &Weights,
+        s: Shape,
+        buf: &mut GdpScratch,
+        alpha: &Batch,
+        beta: &Batch,
+        stats: &mut Stats,
+    ) {
+        let start = Instant::now();
+        let rows = alpha.len();
+        let n = s.heads * (4 * s.dk + 3 * s.dv);
+        self.conv.resize(3 * n, 0.);
+        self.state.resize(s.heads * s.dk * s.dv, 0.);
+        let kernel = &w.v["ssm_conv1d"];
+        let history = |i: usize| {
+            if i < 3 {
+                &self.conv[(self.oldest + i) % 3 * n..][..n]
+            } else {
+                &buf.raw[(i - 3) * n..][..n]
+            }
+        };
+        buf.mixed.resize(rows * n, 0.);
+        buf.mixed
+            .par_chunks_mut(n)
+            .enumerate()
+            .for_each(|(t, row)| {
+                let [a, b, c, d] = [t, t + 1, t + 2, t + 3].map(history);
+                for (i, dst) in row.iter_mut().enumerate() {
+                    let k = &kernel[4 * i..];
+                    let v = a[i] * k[0] + b[i] * k[1] + c[i] * k[2] + d[i] * k[3];
+                    *dst = v * sig(v);
+                }
+            });
+        self.oldest = (self.oldest + rows) % 3;
+        for (i, row) in buf.raw.rchunks_exact(n).take(3).enumerate() {
+            let slot = (self.oldest + 2 - i) % 3;
+            self.conv[slot * n..][..n].copy_from_slice(row);
+        }
+        stats.gdp_conv_ns += start.elapsed().as_nanos();
+        let start = Instant::now();
+        buf.heads.resize(s.heads * s.dv * rows, 0.);
+        self.state
+            .par_chunks_mut(s.dk * s.dv)
+            .zip(buf.heads.par_chunks_mut(rows * s.dv))
+            .enumerate()
+            .for_each(|(h, (state, output))| {
+                for (t, (row, out)) in buf
+                    .mixed
+                    .chunks_exact(n)
+                    .zip(output.chunks_exact_mut(s.dv))
+                    .enumerate()
+                {
+                    let (qk, val) = row.split_at(4 * s.heads * s.dk);
+                    let mut keys = [[0.; crate::NANO.dk]; 4];
+                    for (key, index) in keys.iter_mut().zip([1, 2, 3, 0]) {
+                        let x = &qk[(index * s.heads + h) * s.dk..][..s.dk];
+                        let r = (dot(x, x) + 1e-6).sqrt().recip();
+                        for (y, &v) in key.iter_mut().zip(x) {
+                            *y = v * r;
+                        }
+                    }
+                    decay_project(state, alpha[t][h], &keys[0], out);
+                    let mut diff = [0.; crate::NANO.dv];
+                    for i in 0..3 {
+                        let j = i * s.heads + h;
+                        for ((d, &p), v) in diff.iter_mut().zip(out.iter()).zip(&val[j * s.dv..]) {
+                            *d = (v - p) * beta[t][j];
+                        }
+                        reflect_project(state, &keys[i], &diff, &keys[i + 1], out);
+                    }
+                    for x in out {
+                        *x /= (s.dk as f32).sqrt();
+                    }
+                }
+            });
+        stats.gdp_scan_ns += start.elapsed().as_nanos();
+    }
+
     fn step_batch(&mut self, w: &Weights, s: Shape, deltas: &[Delta], base: Option<&Gdp>) -> Batch {
         self.step_timed(w, s, deltas, base, &mut Stats::default())
     }
@@ -286,13 +395,13 @@ impl Gdp {
         s: Shape,
         x: &Batch,
         journal: &mut Vec<Delta>,
-        buffers: &mut [Buffers; 6],
+        scratch: &mut GdpScratch,
         base: Option<&Gdp>,
         stats: &mut Stats,
     ) -> Batch {
         let start = Instant::now();
         let input = crate::q8::Shared::new(x);
-        let [q_buf, k_buf, v_buf, g_buf, a_buf, b_buf] = buffers;
+        let [q_buf, k_buf, v_buf, g_buf, a_buf, b_buf] = &mut scratch.buffers;
         let mm = |k: &str, buf: &mut Buffers| {
             let m = &w.m[k];
             m.shared_buffered(&input, buf)
@@ -308,6 +417,67 @@ impl Gdp {
         );
         stats.gdp_proj_ns += start.elapsed().as_nanos();
         let glue = Instant::now();
+        if base.is_none() && x.len() > 8 {
+            let rows = x.len();
+            let n = s.heads * (4 * s.dk + 3 * s.dv);
+            let width = s.heads * s.dv;
+            scratch.raw.resize(rows * n, 0.);
+            scratch.gate.resize(rows * width, 0.);
+            let mut alpha = alpha;
+            let mut beta = beta;
+            let bias = &w.v["ssm_dt.bias"];
+            let decay_scale = &w.v["ssm_a"];
+            scratch
+                .raw
+                .par_chunks_mut(n)
+                .zip(scratch.gate.par_chunks_mut(width))
+                .zip(alpha.par_iter_mut())
+                .zip(beta.par_iter_mut())
+                .enumerate()
+                .for_each(|(i, (((dst, g), a), b))| {
+                    let (q, kv) = dst.split_at_mut(raw[i].len());
+                    let (key, value) = kv.split_at_mut(k[i].len());
+                    q.copy_from_slice(&raw[i]);
+                    key.copy_from_slice(&k[i]);
+                    value.copy_from_slice(&v[i]);
+                    for (dst, &x) in g.iter_mut().zip(&gate[i]) {
+                        *dst = x * sig(x);
+                    }
+                    for (j, y) in a.iter_mut().enumerate() {
+                        let t = *y + bias[j];
+                        *y = ((t.max(0.) + (-t.abs()).exp().ln_1p()) * decay_scale[j]).exp();
+                    }
+                    for y in b {
+                        *y = sig(*y);
+                    }
+                });
+            drop((raw, k, v, gate));
+            stats.gdp_glue_ns += glue.elapsed().as_nanos();
+            self.flat_scan(w, s, scratch, &alpha, &beta, stats);
+            let start = Instant::now();
+            let scales = &w.v["ssm_norm"];
+            let y: Batch = scratch
+                .gate
+                .par_chunks_exact(width)
+                .enumerate()
+                .map(|(t, g)| {
+                    let mut y = vec![0.; width];
+                    for (h, o) in y.chunks_mut(s.dv).enumerate() {
+                        let src = &scratch.heads[(h * rows + t) * s.dv..];
+                        for ((a, &v), &gate) in o.iter_mut().zip(src).zip(&g[h * s.dv..]) {
+                            *a = v * gate;
+                        }
+                        norm(o, &scales[h * s.dv..], None);
+                    }
+                    y
+                })
+                .collect();
+            stats.gdp_glue_ns += start.elapsed().as_nanos();
+            let start = Instant::now();
+            let result = w.m["attn_output"].apply(&y);
+            stats.gdp_proj_ns += start.elapsed().as_nanos();
+            return result;
+        }
         let prior = stats.gdp_conv_ns + stats.gdp_scan_ns;
         for (values, buf) in [(k, &mut *k_buf), (v, &mut *v_buf)] {
             for (r, v) in raw.iter_mut().zip(values) {
@@ -809,7 +979,7 @@ pub(crate) fn routed(
 }
 
 pub(crate) struct Graph {
-    pub gdp_buffers: [Buffers; 6],
+    pub gdp_buffers: GdpScratch,
     pub stats: Stats,
     pub shared: std::sync::Arc<crate::NemoShared>,
     pub s: Shape,
@@ -1177,7 +1347,27 @@ fn ordered_gdp_matches_every_commit_prefix() {
             assert!(scratch == prefixes[end - 1]);
         }
     }
+    let mut flat = GdpScratch::default();
     for b in 1..=8 {
+        let mut fused = base.clone();
+        flat.raw = deltas[..b]
+            .iter()
+            .flat_map(|d| d.raw.iter().copied())
+            .collect();
+        fused.flat_scan(
+            &w,
+            s,
+            &mut flat,
+            &vec![vec![0.95]; b],
+            &vec![vec![0.2, 0.7, 0.4]; b],
+            &mut Stats::default(),
+        );
+        assert!(fused == prefixes[b - 1]);
+        assert!(flat
+            .heads
+            .iter()
+            .map(|x| x.to_bits())
+            .eq(expected[..b].iter().flatten().copied()));
         let mut scratch = base.clone();
         let out = scratch.step_batch(&w, s, &deltas[..b], None);
         assert!(scratch == prefixes[b - 1]);
