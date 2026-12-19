@@ -5578,9 +5578,9 @@ mod v055_ttft_tests {
     #[test]
     fn nano_full_prefix_restart_and_private_requests() {
         let dir = tempfile::tempdir().unwrap();
-        let model = nemoexp::mini_engine();
+        let shared = nemoexp::mini_engine().shared();
         let open = || {
-            let mut nano = crate::nemo::Nano::fixture(model.shared().new_session().unwrap());
+            let mut nano = crate::nemo::Nano::fixture(shared.new_session().unwrap());
             nano.prefixes = Some(nemoexp::PrefixStore::new(dir.path().into(), 1 << 24, 8, 4));
             let mut w = Worker::new(nano, 4);
             w.ubatch = 12;
@@ -5607,6 +5607,7 @@ mod v055_ttft_tests {
             let (cached, row) = warm.prefill_prompt(&prompt, &p, true).unwrap();
             assert_eq!(cached, k);
             assert_eq!(warm.engine.evaluated_tokens(), (21 - k) as u64);
+            drop(warm);
             let (cached, cold) = open().prefill_prompt(&prompt, &private, true).unwrap();
             assert_eq!(cached, 0);
             assert_eq!(bits(row), bits(cold));
