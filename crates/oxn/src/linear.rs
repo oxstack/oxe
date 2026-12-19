@@ -841,19 +841,52 @@ impl NpuCtx {
             .unwrap_or(false)
     }
 
+    /// Fatal session state after an unsuccessful submission. Never replay it.
+    pub fn session_failed(&self) -> bool {
+        self.backend
+            .lock()
+            .map(|st| st.be.session_failed())
+            .unwrap_or(true)
+    }
+
+    pub fn supports_multi_ffn(&self) -> bool {
+        self.backend
+            .lock()
+            .map(|mut st| st.be.supports_multi_ffn())
+            .unwrap_or(false)
+    }
+
     /// Submit a producer and consumer with a private VTCM intermediate.
     pub fn run_vtcm_ffn(&self, session: usize, pair: &[BatchCmd; 2]) -> Result<GemmStats, String> {
+        self.run_vtcm_ffns(session, pair)
+    }
+
+    /// One atomic validation boundary. Never split a list across submissions.
+    pub fn run_vtcm_ffns(&self, session: usize, cmds: &[BatchCmd]) -> Result<GemmStats, String> {
         let mut st = self
             .backend
             .lock()
             .map_err(|_| "npu: backend mutex poisoned")?;
+        let flags = match cmds.len() {
+            2 if st.be.supports_vtcm_ffn() => crate::BATCH_F_VTCM_FFN,
+            n if (4..=BATCH_MAX as usize).contains(&n)
+                && n.is_multiple_of(2)
+                && st.be.supports_multi_ffn() =>
+            {
+                crate::BATCH_F_MULTI_FFN
+            }
+            _ => return Err("npu: unsupported FFN list".into()),
+        };
         if self.packing_failed
-            || !st.be.supports_vtcm_ffn()
-            || crate::ffn_edge_bytes(pair, st.be.vtcm_bytes()).is_none()
+            || cmds
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .any(|pair| crate::ffn_edge_bytes(pair, st.be.vtcm_bytes()).is_none())
         {
             return Err("npu: unsupported private FFN edge".into());
         }
-        let stats = st.submit(session, pair, crate::BATCH_F_VTCM_FFN)?;
+        let stats = st.submit(session, cmds, flags)?;
         self.record_gemm_stats(1, &stats);
         Ok(stats)
     }

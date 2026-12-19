@@ -398,12 +398,15 @@ static __attribute__((noinline)) void dsa_prep_q_worker(void * arg, uint32_t tid
 /* =========================================================================
  * HVX Worker 3: Zero-spill exact Top-2048 indexer (NO iter cap bug, selErr == 0!)
  * ========================================================================= */
+/* A future block bypasses softmax. A valid block with no selected
+ * keys must reproduce the masked path's FP16 arithmetic. */
+enum { DSA_FUTURE = 0, DSA_PARTIAL = 1, DSA_FULL = 2, DSA_EMPTY = 3 };
 struct dsa_topk_job {
     const uint16_t * idx_s_tiles;  /* [R_idx][c_idx_stride] */
     const float    * proj_raw;     /* [bq, 4] */
     HVX_Vector     * score_buf;    /* [OXN_DSA_MAX_TOPK_WORKERS][192] (128 i32 + 64 i16/eq_b) */
     uint8_t        * mask_b;       /* [16][4096] 1B/key in vunpack-native (4*lane + ct) order */
-    uint8_t        * blk_state;    /* [16][16]: 0=empty, 1=partial, 2=full */
+    uint8_t        * blk_state;    /* [16][16] per-token block state */
     uint32_t         t0;
     uint32_t         bq;
     uint32_t         q_pos0;
@@ -634,8 +637,9 @@ static __attribute__((noinline)) void dsa_topk_resolve_bucket(
             uint64_t bits = eq64[wbase + w];
             if (!bits) continue;
             const uint32_t base_k = (wbase + w) * 8u;
-            for (uint32_t b = 0u; b < 8u; ++b) {
-                if ((bits & (0xffull << (b * 8u))) == 0u) continue;
+            while (bits) {
+                const uint32_t b = (uint32_t)__builtin_ctzll(bits) >> 3;
+                bits &= ~(0xffull << (b * 8u));
                 const uint32_t key_i = base_k + b;
                 if (key_i >= n_keys) break;
                 if (nc >= 128u) {
@@ -810,13 +814,24 @@ static __attribute__((noinline)) void dsa_topk_emit_mask_b(
         while (hit_q && rem > 0u) {
             const uint32_t qi = (uint32_t)__builtin_ctz(hit_q);
             hit_q &= hit_q - 1u;
+            /* Consume complete chunks in ascending order. Only the last
+             * partial chunk needs scalar tie resolution. */
+            if (rem > 1u) {
+                uint32_t count = dsa_hsum_u16_64(Q6_Vh_vpopcount_Vh(eq_buf[qi])) >> 3;
+                if (count <= rem) {
+                    dst_v[qi] = Q6_V_vor_VV(dst_v[qi], eq_buf[qi]);
+                    rem -= count;
+                    continue;
+                }
+            }
             const uint32_t wbase = qi * 16u;
             for (uint32_t w = 0u; w < 16u && rem > 0u; ++w) {
                 uint64_t bits = eq64[wbase + w];
                 if (!bits) continue;
                 const uint32_t base_k = (wbase + w) * 8u;
-                for (uint32_t b = 0u; b < 8u && rem > 0u; ++b) {
-                    if ((bits & (0xffull << (b * 8u))) == 0u) continue;
+                while (bits && rem > 0u) {
+                    const uint32_t b = (uint32_t)__builtin_ctzll(bits) >> 3;
+                    bits &= ~(0xffull << (b * 8u));
                     const uint32_t key_i = base_k + b;
                     if (key_i >= n_keys) break;
                     mask_tok[key_i] = 0xffu;
@@ -826,9 +841,24 @@ static __attribute__((noinline)) void dsa_topk_emit_mask_b(
         }
     }
 
-    /* Mark future blocks empty (0) and active blocks partial (1) in O(1) — zero scalar VTCM scans! */
-    for (uint32_t kb = 0u; kb < DSA_MAX_N_KBLK; ++kb) {
-        blk_tok[kb] = (kb * OXN_DSA_BK >= n_keys) ? 0u : 1u;
+    /* Reduce the final bytes, including ascending ties and zero padding.
+     * Each block contributes a bit to the keep and drop reductions. */
+    _Static_assert(DSA_MAX_N_KBLK == 16 && OXN_DSA_BK == 256, "two 16-bit block masks");
+    HVX_Vector state = vzero;
+    for (uint32_t kb = 0; kb < DSA_MAX_N_KBLK; ++kb) {
+        HVX_Vector a = dst_v[2 * kb], b = dst_v[2 * kb + 1];
+        HVX_Vector tag = Q6_V_vsplat_R(1u << kb);
+        HVX_Vector both = Q6_V_vand_VV(a, b);
+        HVX_Vector kept = Q6_V_vand_QV(Q6_Q_vcmp_gt_VuwVuw(Q6_V_vor_VV(a, b), vzero), tag);
+        HVX_Vector dropped = Q6_V_vand_QV(Q6_Q_vcmp_gt_VuwVuw(v_all1, both), Q6_V_vsplat_R(0x10000u << kb));
+        state = Q6_V_vor_VV(state, Q6_V_vor_VV(kept, dropped));
+    }
+    const uint32_t bits = dsa_hor_u32(state);
+    for (uint32_t kb = 0; kb < DSA_MAX_N_KBLK; ++kb) {
+        const uint32_t keep = (bits >> kb) & 1u;
+        const uint32_t full = 1u ^ ((bits >> (kb + 16u)) & 1u);
+        blk_tok[kb] = kb * OXN_DSA_BK >= n_keys ? DSA_FUTURE :
+                      !keep ? DSA_EMPTY : full ? DSA_FULL : DSA_PARTIAL;
     }
 }
 
@@ -868,7 +898,7 @@ static __attribute__((noinline)) void dsa_topk_worker(void * arg, uint32_t tid, 
             for (; qi < 32u; ++qi) dst_v[qi] = vzero;
             for (uint32_t kb = 0u; kb < DSA_MAX_N_KBLK; ++kb) {
                 const uint32_t k0 = kb * OXN_DSA_BK;
-                blk_tok[kb] = (k0 >= n_keys) ? 0u : ((k0 + OXN_DSA_BK <= n_keys) ? 2u : 1u);
+                blk_tok[kb] = (k0 >= n_keys) ? DSA_FUTURE : ((k0 + OXN_DSA_BK <= n_keys) ? DSA_FULL : DSA_PARTIAL);
             }
             continue;
         }
@@ -1237,6 +1267,18 @@ static __attribute__((noinline)) void dsa_sm_masked_pass2_tok(
     *l_tile_io = l_tile;
 }
 
+/* A sparse all-masked token has FP16 -inf in both the scores and
+ * maxima. Preserve the exact masked arithmetic in the second pass. */
+static void dsa_sm_empty_tok(uint16_t *sp, uint32_t cols, HVX_Vector *mx,
+                             HVX_Vector *m, HVX_Vector *l) {
+    HVX_Vector neg = Q6_Vh_vsplat_R(0xfc00u);
+    for (unsigned i = 0; i < 8; ++i) mx[i] = neg;
+    for (unsigned c = 0; c < cols; ++c)
+        for (unsigned i = 0; i < 8; ++i)
+            hvx_vmem(sp + c * OXN_TILE_ELMS + i * 64u) = neg;
+    dsa_sm_masked_pass2_tok(sp, mx, cols, m, l);
+}
+
 static __attribute__((noinline)) void dsa_sm_zero_tok(
     uint16_t * sp_tok, uint32_t c_eff, HVX_Vector * m_tile_io, HVX_Vector * l_tile_io)
 {
@@ -1305,19 +1347,23 @@ static __attribute__((noinline)) void dsa_softmax_worker(void * arg, uint32_t ti
             const uint8_t s1   = j->blk_state[ti1 * DSA_MAX_N_KBLK + j->kb];
             HVX_Vector * mh0   = j->m_hf_buf + (size_t)rt * 16u;
             HVX_Vector * mh1   = mh0 + 8u;
-            if (s0 == 2u) {
+            if (s0 == DSA_FULL) {
                 dsa_sm_full_pairs_hf(rt_base, 0u, 4u, &m_tile, &l_tile);
-            } else if (s0 == 0u) {
+            } else if (s0 == DSA_FUTURE) {
                 dsa_sm_zero_tok(rt_base, j->c_eff, &m_tile, &l_tile);
+            } else if (s0 == DSA_EMPTY) {
+                dsa_sm_empty_tok(rt_base, j->c_eff, mh0, &m_tile, &l_tile);
             } else {
                 const HVX_Vector * mkb = (const HVX_Vector *)(j->mask_b + (size_t)ti0 * OXN_DSA_MAX_N + j->kb * OXN_DSA_BK);
                 dsa_sm_masked_pass1_tok(rt_base, mkb, j->c_eff, mh0);
                 dsa_sm_masked_pass2_tok(rt_base, mh0, j->c_eff, &m_tile, &l_tile);
             }
-            if (s1 == 2u) {
+            if (s1 == DSA_FULL) {
                 dsa_sm_full_pairs_hf(rt_base, 4u, 8u, &m_tile, &l_tile);
-            } else if (s1 == 0u) {
+            } else if (s1 == DSA_FUTURE) {
                 dsa_sm_zero_tok(rt_base + 8u * 64u, j->c_eff, &m_tile, &l_tile);
+            } else if (s1 == DSA_EMPTY) {
+                dsa_sm_empty_tok(rt_base + 8u * 64u, j->c_eff, mh1, &m_tile, &l_tile);
             } else {
                 const HVX_Vector * mkb = (const HVX_Vector *)(j->mask_b + (size_t)ti1 * OXN_DSA_MAX_N + j->kb * OXN_DSA_BK);
                 dsa_sm_masked_pass1_tok(rt_base + 8u * 64u, mkb, j->c_eff, mh1);
@@ -1857,7 +1903,7 @@ int oxn_dsa_run(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
             int blk_full = (!has_pad_rows && (k0 + OXN_DSA_BK <= min_ve)) ? 1 : 0;
             if (is_sparse && blk_full) {
                 for (uint32_t ti = 0u; ti < bq; ++ti) {
-                    if (blk_state[qs][ti * DSA_MAX_N_KBLK + kb] != 2u) {
+                    if (blk_state[qs][ti * DSA_MAX_N_KBLK + kb] != DSA_FULL) {
                         blk_full = 0;
                         break;
                     }

@@ -131,6 +131,7 @@ impl HmxRuntime {
             list,
             oxn::CAP_W8A8_RELU2
                 | oxn::CAP_W8A8_XU8
+                | oxn::CAP_MULTI_FFN
                 | oxn::CAP_VTCM_FFN
                 | oxn::CAP_DSA
                 | oxn::CAP_VTCM_DRAFT,
@@ -310,6 +311,7 @@ impl HmxRuntime {
         // SAFETY: OUT has the checked length above and the RPC has completed.
         let out = unsafe { std::slice::from_raw_parts(o.ptr.cast::<f16>(), m * 4096) };
         if out.iter().any(|v| !v.is_finite()) {
+            FAILED.store(true, Ordering::Release);
             return Err("nonfinite DSA output".into());
         }
         for (row, src) in q.iter_mut().zip(out.as_chunks::<4096>().0) {
@@ -428,6 +430,7 @@ impl HmxRuntime {
             unsafe { act.put_tile_rows_checked(rt, 0, k, &tile) }
         });
         if !valid {
+            FAILED.store(true, Ordering::Release);
             return Err("invalid HMX activation".into());
         }
         stats.hmx_marshal_ns += start.elapsed().as_nanos();
@@ -493,6 +496,7 @@ impl HmxRuntime {
         };
         stats.hmx_marshal_ns += start.elapsed().as_nanos();
         if !valid {
+            FAILED.store(true, Ordering::Release);
             return Err("nonfinite HMX output".into());
         }
         Ok(())
@@ -703,7 +707,7 @@ impl Layer<'_> {
         self.0.submit.project(Priority::High, move || {
             let mut rt = self.0.runtime.lock().map_err(|_| "HMX mutex poisoned")?;
             let result = rt.dsa_tile(kv, q, iq, proj, stats);
-            if result.is_err() {
+            if result.is_err() && rt.ctx.session_failed() {
                 FAILED.store(true, Ordering::Release)
             }
             result
@@ -729,7 +733,7 @@ impl Layer<'_> {
             }
             let mut rt = self.0.runtime.lock().map_err(|_| "HMX mutex poisoned")?;
             let result = rt.project_group_into(self.1, names, x, dst, stats);
-            if result.is_err() {
+            if result.is_err() && rt.ctx.session_failed() {
                 FAILED.store(true, Ordering::Release)
             }
             result
