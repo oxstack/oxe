@@ -579,7 +579,134 @@ fn ordered_scores(head: &[f32], selected: &[f32], stride: usize) -> Row {
     scores
 }
 
+const LANES: usize = 16;
+const STAGE_BYTES: usize = 64 << 20;
+
+// Within a block each channel occupies one contiguous vector of keys.
+// Zero padding of the last block never participates in selection or softmax.
+fn stage_keys(src: &[f16], stride: usize, width: usize) -> Row {
+    let mut keys = vec![0.; (src.len() / stride).next_multiple_of(LANES) * width];
+    keys.par_chunks_mut(width * LANES)
+        .zip(src.par_chunks(stride * LANES))
+        .for_each(|(dst, block)| {
+            for (i, row) in block.chunks_exact(stride).enumerate() {
+                for (c, &v) in row[..width].iter().enumerate() {
+                    dst[c * LANES + i] = v.to_f32();
+                }
+            }
+        });
+    keys
+}
+
+fn ordered_scores_wide(head: &[f32], keys: &[f32], n: usize) -> Row {
+    let mut scores = Vec::with_capacity(n.next_multiple_of(LANES));
+    for tile in keys
+        .chunks_exact(head.len() * LANES)
+        .take(n.div_ceil(LANES))
+    {
+        let mut sums = [-0.0f32; LANES];
+        for (&q, channel) in head.iter().zip(tile.as_chunks::<LANES>().0) {
+            for (sum, &k) in sums.iter_mut().zip(channel) {
+                *sum += q * k;
+            }
+        }
+        scores.extend(sums);
+    }
+    scores.truncate(n);
+    scores
+}
+
+fn index_scores(s: Shape, q: &[f32], proj: &[f32], keys: &[f32], n: usize) -> Row {
+    let mut scores = vec![-0.; n];
+    for (head, &p) in q.chunks_exact(s.idx).zip(proj) {
+        let scale = p / ((s.idx * s.ih) as f32).sqrt();
+        for (dst, v) in scores.iter_mut().zip(ordered_scores_wide(head, keys, n)) {
+            *dst += v.max(0.) * scale;
+        }
+    }
+    scores
+}
+
+fn top_ids(mut ranked: Vec<(f32, usize)>, top: usize) -> Vec<usize> {
+    ranked.select_nth_unstable_by(top, |a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+    let mut ids: Vec<_> = ranked[..top].iter().map(|p| p.1).collect();
+    ids.sort_unstable();
+    ids
+}
+
 impl Kv {
+    fn wide(&self, s: Shape, q: &mut Batch, iq: &Batch, proj: &Batch, stats: &mut Stats) {
+        let stride = 2 * s.att;
+        let end = self.rows.len() / stride;
+        let first = end - q.len() + 1;
+        // Finish index selection before staging K/V so the two allocations
+        // never coexist at the 32K boundary.
+        let start = Instant::now();
+        let index = if end > s.top {
+            stage_keys(&self.index, s.idx, s.idx)
+        } else {
+            vec![]
+        };
+        stats.dsa_convert_ns += start.elapsed().as_nanos();
+        let start = Instant::now();
+        let ids: Vec<_> = (0..q.len())
+            .into_par_iter()
+            .map(|t| {
+                let n = first + t;
+                if n <= s.top {
+                    return (0..n).collect();
+                }
+                let scores = index_scores(s, &iq[t], &proj[t], &index, n);
+                top_ids(
+                    scores
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, v)| (v, i))
+                        .collect(),
+                    s.top,
+                )
+            })
+            .collect();
+        drop(index);
+        stats.dsa_index_ns += start.elapsed().as_nanos();
+        let start = Instant::now();
+        let (keys, values) = rayon::join(
+            || stage_keys(&self.rows, stride, s.att),
+            || {
+                let mut values = vec![0.; end * s.att];
+                values
+                    .par_chunks_mut(s.att)
+                    .zip(self.rows.par_chunks_exact(stride))
+                    .for_each(|(dst, row)| {
+                        for (v, x) in dst.iter_mut().zip(&row[s.att..]) {
+                            *v = x.to_f32();
+                        }
+                    });
+                values
+            },
+        );
+        stats.dsa_convert_ns += start.elapsed().as_nanos();
+        let start = Instant::now();
+        q.par_iter_mut().enumerate().for_each(|(t, row)| {
+            let ids = &ids[t];
+            row.par_chunks_mut(s.att).for_each(|head| {
+                let mut scores = ordered_scores_wide(head, &keys, first + t);
+                // Ascending ids ensure compaction cannot overwrite a later score.
+                for (j, &i) in ids.iter().enumerate() {
+                    scores[j] = scores[i] / (s.att as f32).sqrt();
+                }
+                scores.truncate(ids.len());
+                softmax(&mut scores);
+                head.fill(0.);
+                for (&i, p) in ids.iter().zip(scores) {
+                    for (dst, &v) in head.iter_mut().zip(&values[i * s.att..]) {
+                        *dst += p * v;
+                    }
+                }
+            });
+        });
+        stats.dsa_score_ns += start.elapsed().as_nanos();
+    }
     #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.rows.is_empty() && self.index.is_empty()
@@ -630,12 +757,18 @@ impl Kv {
             proj = w.m["indexer.proj"].shared(&input);
         }
         stats.dsa_index_ns += start.elapsed().as_nanos();
+        if x.len() > 8
+            && end.next_multiple_of(LANES) <= STAGE_BYTES / (stride.max(s.idx) * size_of::<f32>())
+        {
+            self.wide(s, &mut q, &iq, &proj, stats);
+            return w.m["attn_output"].apply(&q);
+        }
         for (t, row) in q.iter_mut().enumerate() {
             let n = end - x.len() + t + 1;
             let kv = |i: usize| &self.rows[i * stride..][..stride];
             let start = Instant::now();
             let ids = if n > s.top {
-                let mut ranked: Vec<_> = self.index[..n * s.idx]
+                let ranked: Vec<_> = self.index[..n * s.idx]
                     .par_chunks_exact(s.idx)
                     .with_min_len(128)
                     .enumerate()
@@ -656,11 +789,7 @@ impl Kv {
                         },
                     )
                     .collect();
-                ranked
-                    .select_nth_unstable_by(s.top, |a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
-                let mut ids: Vec<_> = ranked[..s.top].iter().map(|p| p.1).collect();
-                ids.sort_unstable();
-                ids
+                top_ids(ranked, s.top)
             } else {
                 (0..n).collect()
             };
@@ -1392,5 +1521,41 @@ fn ordered_score_lanes_match_scalar_bits() {
     assert_eq!(scores.len(), 19);
     for (key, score) in selected.as_chunks::<512>().0.iter().zip(scores) {
         assert_eq!(score.to_bits(), (dot(&head, key) / 16.).to_bits());
+    }
+
+    let rows: Vec<_> = selected.iter().copied().map(f16::from_f32).collect();
+    let keys = stage_keys(&rows, 512, 256);
+    let values: Row = rows.iter().map(|v| v.to_f32()).collect();
+    let index = stage_keys(&rows, 512, 128);
+    let iq = &values[..512];
+    let proj = [1., -0.5, 0., 0.25];
+    for n in [1, 15, 16, 17, 19] {
+        let wide = ordered_scores_wide(&head, &keys, n);
+        let scalar = ordered_scores(&head, &values[..n * 512], 512);
+        assert!(wide
+            .iter()
+            .zip(scalar)
+            .all(|(&a, b)| (a / 16.).to_bits() == b.to_bits()));
+        let actual = index_scores(crate::NANO, iq, &proj, &index, n);
+        let expected: Row = values
+            .chunks_exact(512)
+            .take(n)
+            .map(|key| {
+                iq.chunks_exact(128)
+                    .zip(proj)
+                    .map(|(h, p)| dot(h, key).max(0.) * (p / 512f32.sqrt()))
+                    .sum()
+            })
+            .collect();
+        assert!(actual
+            .iter()
+            .map(|v| v.to_bits())
+            .eq(expected.iter().map(|v| v.to_bits())));
+        if n > 8 {
+            let rank =
+                |v: Row| top_ids(v.into_iter().enumerate().map(|(i, x)| (x, i)).collect(), 8);
+            assert_eq!(rank(actual), rank(expected));
+            assert_eq!(rank(vec![0.; n]), (0..8).collect::<Vec<_>>());
+        }
     }
 }
