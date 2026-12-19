@@ -9,8 +9,8 @@ build = "build.rs"
 
 [features]
 f32-reference = ["model/f32-reference"]
-npu-prefill = ["model/npu-prefill", "dep:oxn"]
-npu-device = ["image-flow/npu-device", "npu-prefill", "model/npu-device", "oxn/device"]
+npu-prefill = ["model/npu-prefill", "dep:oxn", "nemoexp/npu-prefill"]
+npu-device = ["image-flow/npu-device", "npu-prefill", "model/npu-device", "oxn/device", "nemoexp/npu-device"]
 
 [dependencies]
 nemoexp = { path = "../nemoexp" }

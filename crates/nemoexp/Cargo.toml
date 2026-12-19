@@ -7,8 +7,11 @@ publish.workspace = true
 
 [features]
 testkit = ["dep:tempfile"]
+npu-prefill = ["dep:oxn"]
+npu-device = ["npu-prefill", "oxn/device"]
 
 [dependencies]
+oxn = { path = "../oxn", optional = true }
 tempfile = { version = "3", optional = true }
 gguf = { path = "../gguf" }
 int8-gemm = { path = "../int8-gemm" }

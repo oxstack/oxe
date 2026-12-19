@@ -240,8 +240,8 @@ struct WeightBuf {
 
 /// The buffers and the placed weights of one backend session.
 struct Session {
-    /// activation buffers, ids 0 and 1
-    act: [Buf; 2],
+    /// Activation buffer 0 and optionally 1.
+    act: Vec<Buf>,
     out: Buf,
     weights: Vec<WeightBuf>,
     /// bytes of weights placed on this session
@@ -453,7 +453,20 @@ impl Drop for NpuCtx {
 }
 
 impl NpuCtx {
-    pub fn new(mut backend: Box<dyn Backend>, cfg: NpuConfig) -> Result<NpuCtx, String> {
+    pub fn new(backend: Box<dyn Backend>, cfg: NpuConfig) -> Result<NpuCtx, String> {
+        Self::with_activations(backend, cfg, 2)
+    }
+
+    /// For synchronous graphs that never use activation buffer 1.
+    pub fn single_activation(backend: Box<dyn Backend>, cfg: NpuConfig) -> Result<NpuCtx, String> {
+        Self::with_activations(backend, cfg, 1)
+    }
+
+    fn with_activations(
+        mut backend: Box<dyn Backend>,
+        cfg: NpuConfig,
+        count: usize,
+    ) -> Result<NpuCtx, String> {
         if cfg.kc_max != 0 && cfg.kc_max < 32 {
             return Err(format!(
                 "npu: kc_max {} is below 32 (0 = no K chunking)",
@@ -501,11 +514,12 @@ impl NpuCtx {
         };
         let mut sess = Vec::with_capacity(n);
         for s in 0..n {
-            let a0 = backend.alloc(s, act_bytes)?;
-            let a1 = backend.alloc(s, act_bytes)?;
+            let act = (0..count)
+                .map(|_| backend.alloc(s, act_bytes))
+                .collect::<Result<_, _>>()?;
             let out = backend.alloc(s, out_bytes)?;
             sess.push(Session {
-                act: [a0, a1],
+                act,
                 out,
                 weights: Vec::new(),
                 weight_bytes: 0,
@@ -1171,6 +1185,51 @@ impl NpuCtx {
             )?,
             calls,
         ))
+    }
+
+    /// Project resident W8A8 siblings in a single submission. All returned views
+    /// expire on the next use of the session output buffer, as with `run`.
+    pub fn run_w8a8_group(&self, group: &[&NpuLinear], x: &NpuAct) -> Result<Vec<NpuOut>, String> {
+        let out = self.out_buf_info(x.session)?;
+        if !self.full_pass || group.is_empty() || x.slot == out.slot || x.lay.k != x.lay.kc {
+            return Err("npu: incompatible full pass".into());
+        }
+        let mut cmds = Vec::new();
+        let mut views = Vec::new();
+        let mut offset = 0usize;
+        for lin in group {
+            if lin.session != x.session || lin.k != x.lay.k || lin.kc != lin.k || !lin.fmt.is_w8a8()
+            {
+                return Err("npu: incompatible W8A8 projection".into());
+            }
+            let lay = OutLayout {
+                t_pad: x.lay.t_pad,
+                o: lin.o,
+                nchunks: 1,
+                ycol: true,
+            };
+            let end = offset
+                .checked_add(lay.bytes())
+                .filter(|&n| n <= out.len)
+                .ok_or("npu: group exceeds output buffer")?;
+            Self::push_linear_cmds(
+                lin,
+                x,
+                out.slot,
+                u32::try_from(offset).map_err(|_| "npu: output offset overflow")?,
+                &lay,
+                0,
+                &mut cmds,
+            );
+            // SAFETY: each whole tile is aligned and the entire view fits in out.
+            views.push(NpuOut {
+                ptr: unsafe { out.ptr.add(offset) }.cast(),
+                lay,
+            });
+            offset = end;
+        }
+        self.run_full_pass(x.session, &cmds)?;
+        Ok(views)
     }
 
     /// Submit resident commands in order, or fail without splitting. After setup

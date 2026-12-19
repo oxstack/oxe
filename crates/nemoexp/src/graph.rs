@@ -265,6 +265,7 @@ impl Gdp {
         }
         result
     }
+    #[allow(clippy::too_many_arguments)]
     fn run(
         &mut self,
         w: &Weights,
@@ -273,22 +274,35 @@ impl Gdp {
         journal: &mut Vec<Delta>,
         buffers: &mut [Buffers; 6],
         base: Option<&Gdp>,
-    ) -> Batch {
+        #[cfg(feature = "npu-prefill")] hmx: Option<crate::hmx::Layer<'_>>,
+    ) -> Result<Batch> {
         let input = crate::q8::Shared::new(x);
         let [q_buf, k_buf, v_buf, g_buf, a_buf, b_buf] = buffers;
         let mm = |k: &str, buf: &mut Buffers| {
             let m = &w.m[k];
             m.shared_buffered(&input, buf)
         };
-        let ((mut raw, k), ((v, gate), (alpha, beta))) = rayon::join(
-            || rayon::join(|| mm("attn_q", q_buf), || mm("attn_k", k_buf)),
-            || {
-                rayon::join(
-                    || rayon::join(|| mm("attn_v", v_buf), || mm("attn_gate", g_buf)),
+        let mut projections = || -> Result<_> {
+            #[cfg(feature = "npu-prefill")]
+            if let Some(layer) = hmx {
+                let (outputs, ab) = rayon::join(
+                    || layer.gdp(x),
                     || (mm("ssm_alpha", a_buf), mm("ssm_beta", b_buf)),
-                )
-            },
-        );
+                );
+                let [q, k, v, g] = outputs?;
+                return Ok(((q, k), ((v, g), ab)));
+            }
+            Ok(rayon::join(
+                || rayon::join(|| mm("attn_q", q_buf), || mm("attn_k", k_buf)),
+                || {
+                    rayon::join(
+                        || rayon::join(|| mm("attn_v", v_buf), || mm("attn_gate", g_buf)),
+                        || (mm("ssm_alpha", a_buf), mm("ssm_beta", b_buf)),
+                    )
+                },
+            ))
+        };
+        let ((mut raw, k), ((v, gate), (alpha, beta))) = projections()?;
         for (values, buf) in [(k, &mut *k_buf), (v, &mut *v_buf)] {
             for (r, v) in raw.iter_mut().zip(values) {
                 r.extend_from_slice(&v);
@@ -329,7 +343,11 @@ impl Gdp {
                 norm(o, scale, None)
             }
         }
-        w.m["attn_output"].apply(&y)
+        #[cfg(feature = "npu-prefill")]
+        if let Some(layer) = hmx {
+            return layer.project_one("attn_output", &y);
+        }
+        Ok(w.m["attn_output"].apply(&y))
     }
 }
 pub(crate) type Journal = Vec<Vec<Delta>>;
@@ -497,13 +515,26 @@ impl Kv {
     }
 }
 
-fn ffn(w: &Weights, x: &Batch, shared: bool, stats: &mut Stats) -> Batch {
+fn ffn(
+    w: &Weights,
+    x: &Batch,
+    shared: bool,
+    stats: &mut Stats,
+    #[cfg(feature = "npu-prefill")] hmx: Option<crate::hmx::Layer<'_>>,
+) -> Result<Batch> {
     let (up, down) = if shared {
         ("ffn_up_shexp", "ffn_down_shexp")
     } else {
         ("ffn_up", "ffn_down")
     };
-    let mut h = w.m[up].apply(x);
+    let project = |name: &str, x: &Batch| -> Result<Batch> {
+        #[cfg(feature = "npu-prefill")]
+        if let Some(layer) = hmx {
+            return layer.project_one(name, x);
+        }
+        Ok(w.m[name].apply(x))
+    };
+    let mut h = project(up, x)?;
     h.par_iter_mut().for_each(|row| {
         row.par_iter_mut()
             .with_min_len(512)
@@ -520,8 +551,9 @@ fn ffn(w: &Weights, x: &Batch, shared: bool, stats: &mut Stats) -> Batch {
             counts[1] += row.len() as u64;
         }
     }
-    w.m[down].apply(&h)
+    project(down, &h)
 }
+#[allow(clippy::too_many_arguments)]
 fn moe(
     w: &Weights,
     b: usize,
@@ -529,7 +561,8 @@ fn moe(
     r: Batch,
     compact: bool,
     stats: &mut Stats,
-    mixer: impl FnOnce(&mut Stats) -> Batch + Send,
+    mixer: impl FnOnce(&mut Stats) -> Result<Batch> + Send,
+    #[cfg(feature = "npu-prefill")] hmx: Option<crate::hmx::Layer<'_>>,
 ) -> Result<Batch> {
     // Block 40 is proposal-only. Teacher forcing ends at KV append.
     let [trunk, mtp] = cache.limits();
@@ -551,64 +584,159 @@ fn moe(
         detail: stats.detail,
         ..Default::default()
     };
-    let (routes, ((latent, down_ns), (mut shared, shared_ns))) = rayon::join(
-        || -> Result<_> {
-            let start = Instant::now();
-            let bias = &w.v["exp_probs_b.bias"];
-            let mut ids = vec![];
-            let mut weights = vec![];
-            for logits in w.m["ffn_gate_inp"].router(&input) {
-                let p: Row = logits.into_iter().map(sig).collect();
-                let mut rank: Vec<_> = (0..p.len()).collect();
-                let score = |i: usize| p[i] + bias[i];
-                if rank.iter().any(|&i| !score(i).is_finite()) {
-                    return Err("nonfinite router".into());
-                }
-                rank.select_nth_unstable_by(9, |&i, &j| {
-                    score(j).total_cmp(&score(i)).then(i.cmp(&j))
-                });
-                rank.truncate(10);
-                rank.sort_unstable_by(|&i, &j| score(j).total_cmp(&score(i)).then(i.cmp(&j)));
-                if resident_only {
-                    rank.retain(|&id| cache.resident(b, id));
-                }
-                let sum = rank.iter().map(|&i| p[i]).sum::<f32>();
-                if resident_only && sum == 0. {
-                    continue;
-                }
-                if sum == 0. {
-                    return Err("zero router mass".into());
-                }
-                weights.extend(rank.iter().map(|&i| p[i] / sum * 3.16));
-                ids.extend(rank);
+    let route = |cache: &mut Cache, stats: &mut Stats| -> Result<_> {
+        let start = Instant::now();
+        let bias = &w.v["exp_probs_b.bias"];
+        let mut ids = vec![];
+        let mut weights = vec![];
+        for logits in w.m["ffn_gate_inp"].router(&input) {
+            let p: Row = logits.into_iter().map(sig).collect();
+            let mut rank: Vec<_> = (0..p.len()).collect();
+            let score = |i: usize| p[i] + bias[i];
+            if rank.iter().any(|&i| !score(i).is_finite()) {
+                return Err("nonfinite router".into());
             }
-            if b < 40 {
-                stats.router_ns += start.elapsed().as_nanos();
+            rank.select_nth_unstable_by(9, |&i, &j| score(j).total_cmp(&score(i)).then(i.cmp(&j)));
+            rank.truncate(10);
+            rank.sort_unstable_by(|&i, &j| score(j).total_cmp(&score(i)).then(i.cmp(&j)));
+            if resident_only {
+                rank.retain(|&id| cache.resident(b, id));
             }
-            let pending = if resident_only || r.len() > 8 {
-                None
-            } else {
-                cache.submit(b, &w.experts, &ids[..chunk.min(ids.len())], stats)?
-            };
-            Ok((ids, weights, pending))
-        },
-        || {
-            rayon::join(
-                || {
-                    let start = Instant::now();
-                    (
-                        w.m["ffn_latent_down"].shared(&input),
-                        start.elapsed().as_nanos(),
-                    )
-                },
-                || {
-                    let x = mixer(&mut timing);
-                    let start = Instant::now();
-                    (ffn(w, &x, true, &mut timing), start.elapsed().as_nanos())
-                },
-            )
-        },
-    );
+            let sum = rank.iter().map(|&i| p[i]).sum::<f32>();
+            if resident_only && sum == 0. {
+                continue;
+            }
+            if sum == 0. {
+                return Err("zero router mass".into());
+            }
+            weights.extend(rank.iter().map(|&i| p[i] / sum * 3.16));
+            ids.extend(rank);
+        }
+        if b < 40 {
+            stats.router_ns += start.elapsed().as_nanos();
+        }
+        let pending = if resident_only || r.len() > 8 {
+            None
+        } else {
+            cache.submit(b, &w.experts, &ids[..chunk.min(ids.len())], stats)?
+        };
+        Ok((ids, weights, pending))
+    };
+    let latent_down = || {
+        let start = Instant::now();
+        (
+            w.m["ffn_latent_down"].shared(&input),
+            start.elapsed().as_nanos(),
+        )
+    };
+    let mix_shared = || -> Result<_> {
+        let x = mixer(&mut timing)?;
+        let start = Instant::now();
+        Ok((
+            ffn(
+                w,
+                &x,
+                true,
+                &mut timing,
+                #[cfg(feature = "npu-prefill")]
+                hmx,
+            )?,
+            start.elapsed().as_nanos(),
+        ))
+    };
+    let evaluate = |cache: &mut Cache,
+                    stats: &mut Stats,
+                    (ids, weights, pending): (Vec<usize>, Row, Option<crate::cache::Pending>),
+                    latent: Batch|
+     -> Result<Option<Batch>> {
+        if ids.is_empty() {
+            return Ok(None);
+        }
+        let mut sum = vec![vec![0.; latent[0].len()]; r.len()];
+        if r.len() > 8 {
+            let s = cache.shape();
+            let mut bins = vec![Vec::new(); s.experts];
+            // A flattened route retains token (route / 10), rank (route % 10)
+            // and its original weight even when experts repeat across tokens.
+            for (route, &id) in ids.iter().enumerate() {
+                bins[id].push(route);
+            }
+            let x: Vec<_> = latent
+                .iter()
+                .map(|v| mxfp4::Input::new(v, compact))
+                .collect();
+            let mut outputs = vec![vec![]; ids.len()];
+            stats.activations += (ids.len() * s.hidden) as u64;
+            cache.stream(b, &w.experts, &bins, stats, |id, up, down| {
+                let jobs: Vec<_> = bins[id]
+                    .chunks(mxfp4::GROUP)
+                    .map(|group| mxfp4::Expert {
+                        up,
+                        down,
+                        inputs: group.iter().map(|&i| &x[i / 10]).collect(),
+                    })
+                    .collect();
+                let (results, zeros) = mxfp4::evaluate(&jobs, s);
+                for (&i, row) in bins[id].iter().zip(results.into_iter().flatten()) {
+                    outputs[i] = row;
+                }
+                zeros
+            })?;
+            for (route, y) in outputs.into_iter().enumerate() {
+                for (a, v) in sum[route / 10].iter_mut().zip(y) {
+                    *a += v * weights[route]
+                }
+            }
+        } else {
+            let mut pending = pending;
+            for (index, group) in ids.chunks(chunk).enumerate() {
+                let offset = index * chunk;
+                if index > 0 {
+                    pending = cache.submit(b, &w.experts, group, stats)?;
+                }
+                let outputs = routed(
+                    cache,
+                    b,
+                    group,
+                    &latent[offset / 10..(offset + group.len()).div_ceil(10)],
+                    compact,
+                    stats,
+                    pending.take(),
+                )?;
+                for (i, y) in outputs.into_iter().enumerate() {
+                    let route = offset + i;
+                    for (a, v) in sum[route / 10].iter_mut().zip(y) {
+                        *a += v * weights[route]
+                    }
+                }
+            }
+        }
+        Ok(Some(sum))
+    };
+    // The routed branch reads the pre-mixer shortcut. Start streaming
+    // as soon as its router and latent inputs are ready.
+    #[cfg(feature = "npu-prefill")]
+    let overlap = hmx.is_some() && r.len() > 8;
+    #[cfg(not(feature = "npu-prefill"))]
+    let overlap = false;
+    let (sum, down_ns, shared) = if overlap {
+        let (routed, shared) = rayon::join(
+            || -> Result<_> {
+                let (routes, (latent, ns)) = rayon::join(|| route(cache, stats), latent_down);
+                Ok((evaluate(cache, stats, routes?, latent)?, ns))
+            },
+            mix_shared,
+        );
+        let (sum, ns) = routed?;
+        (sum, ns, shared)
+    } else {
+        let (routes, ((latent, ns), shared)) = rayon::join(
+            || route(cache, stats),
+            || rayon::join(latent_down, mix_shared),
+        );
+        (evaluate(cache, stats, routes?, latent)?, ns, shared)
+    };
+    let (mut shared, shared_ns) = shared?;
     if b < 40 {
         stats.shared_ffn_ns += shared_ns;
         stats.latent_proj_ns += down_ns;
@@ -620,70 +748,9 @@ fn moe(
     }
     stats.gdp += timing.gdp;
     stats.dsa += timing.dsa;
-    let (ids, weights, pending) = routes?;
     // With no resident mass the shared expert alone supplies the draft.
-    if ids.is_empty() {
-        return Ok(shared);
-    }
-    let mut sum = vec![vec![0.; latent[0].len()]; r.len()];
-    if r.len() > 8 {
-        let s = cache.shape();
-        let mut bins = vec![Vec::new(); s.experts];
-        // A flattened route retains token (route / 10), rank (route % 10)
-        // and its original weight even when experts repeat across tokens.
-        for (route, &id) in ids.iter().enumerate() {
-            bins[id].push(route);
-        }
-        let x: Vec<_> = latent
-            .iter()
-            .map(|v| mxfp4::Input::new(v, compact))
-            .collect();
-        let mut outputs = vec![vec![]; ids.len()];
-        stats.activations += (ids.len() * s.hidden) as u64;
-        cache.stream(b, &w.experts, &bins, stats, |id, up, down| {
-            let jobs: Vec<_> = bins[id]
-                .chunks(mxfp4::GROUP)
-                .map(|group| mxfp4::Expert {
-                    up,
-                    down,
-                    inputs: group.iter().map(|&i| &x[i / 10]).collect(),
-                })
-                .collect();
-            let (results, zeros) = mxfp4::evaluate(&jobs, s);
-            for (&i, row) in bins[id].iter().zip(results.into_iter().flatten()) {
-                outputs[i] = row;
-            }
-            zeros
-        })?;
-        for (route, y) in outputs.into_iter().enumerate() {
-            for (a, v) in sum[route / 10].iter_mut().zip(y) {
-                *a += v * weights[route]
-            }
-        }
-    } else {
-        let mut pending = pending;
-        for (index, group) in ids.chunks(chunk).enumerate() {
-            let offset = index * chunk;
-            if index > 0 {
-                pending = cache.submit(b, &w.experts, group, stats)?;
-            }
-            let outputs = routed(
-                cache,
-                b,
-                group,
-                &latent[offset / 10..(offset + group.len()).div_ceil(10)],
-                compact,
-                stats,
-                pending.take(),
-            )?;
-            for (i, y) in outputs.into_iter().enumerate() {
-                let route = offset + i;
-                for (a, v) in sum[route / 10].iter_mut().zip(y) {
-                    *a += v * weights[route]
-                }
-            }
-        }
-    }
+    let Some(sum) = sum else { return Ok(shared) };
+
     let sum = normalized(sum, &w.v["ffn_routed_norm"]);
     let start = Instant::now();
     let up = w.m["ffn_latent_up"].apply(&sum);
@@ -812,7 +879,14 @@ impl Graph {
             let v = &w.v;
             let (x, r) = read(&streams, &v["hc_attn_read"], v.get("hc_moe_read"));
             let x = normalized(x, &v["attn_norm"]);
-            let mut mixer = |stats: &mut Stats| {
+            #[cfg(feature = "npu-prefill")]
+            let hmx = self
+                .shared
+                .hmx
+                .as_ref()
+                .filter(|_| prefilling && x.len() >= crate::hmx::MIN_ROWS)
+                .map(|rt| crate::hmx::Layer(rt, b));
+            let mut mixer = |stats: &mut Stats| -> Result<Batch> {
                 let begin = Instant::now();
                 let y = match block.mixer {
                     Mixer::Gdp => gdp[b].run(
@@ -822,7 +896,9 @@ impl Graph {
                         &mut journal[b],
                         &mut self.gdp_buffers,
                         base.map(|v| &v[b]),
-                    ),
+                        #[cfg(feature = "npu-prefill")]
+                        hmx,
+                    )?,
                     Mixer::Dsa => self.kv[b].run(w, s, &x),
                 };
                 match block.mixer {
@@ -831,19 +907,29 @@ impl Graph {
                 }
                 write(&mut streams, y, &v["hc_attn_mix"], &v["hc_attn_write"]);
                 if block.ffn == Ffn::None {
-                    return vec![];
+                    return Ok(vec![]);
                 }
-                normalized(read(&streams, &v["hc_ffn_read"], None).0, &v["ffn_norm"])
+                Ok(normalized(
+                    read(&streams, &v["hc_ffn_read"], None).0,
+                    &v["ffn_norm"],
+                ))
             };
             let y = match block.ffn {
                 Ffn::None => {
-                    mixer(&mut self.stats);
+                    mixer(&mut self.stats)?;
                     continue;
                 }
                 Ffn::Dense => {
-                    let x = mixer(&mut self.stats);
+                    let x = mixer(&mut self.stats)?;
                     let start = Instant::now();
-                    let y = ffn(w, &x, false, &mut self.stats);
+                    let y = ffn(
+                        w,
+                        &x,
+                        false,
+                        &mut self.stats,
+                        #[cfg(feature = "npu-prefill")]
+                        hmx,
+                    )?;
                     self.stats.dense_ffn_ns += start.elapsed().as_nanos();
                     y
                 }
@@ -855,6 +941,8 @@ impl Graph {
                     self.shared.plan.dense != crate::weights::DenseQuantMode::Bf16,
                     &mut self.stats,
                     mixer,
+                    #[cfg(feature = "npu-prefill")]
+                    hmx,
                 )?,
             };
             write(&mut streams, y, &v["hc_ffn_mix"], &v["hc_ffn_write"]);
@@ -904,8 +992,10 @@ impl Graph {
                 let begin = Instant::now();
                 add(&mut x, kv.run(w, s, &a));
                 stats.dsa += begin.elapsed();
-                normalized(x.clone(), &v["ffn_norm"])
+                Ok(normalized(x.clone(), &v["ffn_norm"]))
             },
+            #[cfg(feature = "npu-prefill")]
+            None,
         )?;
         add(&mut x, y);
         Ok(normalized(x, &v["nextn.shared_head_norm"]))
@@ -1015,7 +1105,18 @@ mod bench {
                 let mut state = Gdp::default();
                 let mut buffers = Default::default();
                 measure("GDP B=1", || {
-                    state.run(&w, NANO, &one, &mut vec![], &mut buffers, None)
+                    state
+                        .run(
+                            &w,
+                            NANO,
+                            &one,
+                            &mut vec![],
+                            &mut buffers,
+                            None,
+                            #[cfg(feature = "npu-prefill")]
+                            None,
+                        )
+                        .unwrap()
                 });
             });
         }
