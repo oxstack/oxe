@@ -337,13 +337,13 @@ impl Screen {
         let Some(m) = plan.root.m.get("output") else {
             return Ok(None);
         };
-        if m.cols != D || m.rows != crate::NANO.vocab {
+        if m.cols != D || plan.latin.as_ref().map_or(m.rows, |v| v.vocab()) != crate::NANO.vocab {
             return Ok(None);
         }
         let n = match std::env::var("OXE_NEMO_DRAFT_VOCAB") {
             Ok(s) => match s.parse::<usize>().map_err(|_| "invalid draft vocab")? {
-                0 => m.rows,
-                n => n.min(m.rows),
+                0 => crate::NANO.vocab,
+                n => n.min(crate::NANO.vocab),
             },
             Err(_) => 32768,
         };
@@ -358,6 +358,7 @@ impl Screen {
             .ok()
             .filter(|k| (8..=MAX).contains(k))
             .ok_or("expected OXE_NEMO_MTP_2BIT_K in 8..=256")?;
+        let n = plan.latin.as_ref().map_or(n, |v| v.prefix(n).len());
         if n <= k {
             return Ok(None);
         }

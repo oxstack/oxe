@@ -381,6 +381,23 @@ impl GraphModel {
                     ids.push(id);
                 }
             }
+            if let Some(map) = &self.latin {
+                ids.retain(|id| map.ids().binary_search(&(*id as u32)).is_ok());
+                if ids.is_empty() {
+                    return Err("empty Qwen4 MTP vocabulary".into());
+                }
+                // Preserve the packed GEMV layout without introducing duplicate
+                // IDs or padding that could win the draft softmax.
+                let limit = ids.len().next_multiple_of(8);
+                for &id in map.ids() {
+                    if ids.len() == limit {
+                        break;
+                    }
+                    if seen.insert(id as i32) {
+                        ids.push(id as i32);
+                    }
+                }
+            }
             ids.sort_unstable();
             let mut raw = vec![0u8; ids.len() * rb];
             let f = weights.files[*out_shard].file();

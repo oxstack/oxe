@@ -257,6 +257,7 @@ extern "C" bool oxe_router_run(const void *, const float *, float *, size_t);
 #endif
 
 struct fg_model {
+    std::vector<uint32_t> kept_ids;
 #if defined(__APPLE__) && defined(__aarch64__)
     // Owned by this model, shared by its graphs. No cross-model pointer cache.
     struct DropRouter { void operator()(void *p) const { oxe_router_free(p); } };
@@ -11143,6 +11144,27 @@ struct G {
                32LL * O * 2 <= c.npu_max_out_bytes;
     }
 
+    // Restore the public vocabulary shape before any sampling, legal-row
+    // selection, snapshot, or argmax. Workers own disjoint original-ID spans.
+    ggml_tensor * expand_head(ggml_tensor * scores) {
+        if (m.kept_ids.empty()) return scores;
+        auto scatter = [](ggml_tensor * dst, int ith, int nth, void * opaque) {
+            const auto & ids = static_cast<fg_model *>(opaque)->kept_ids;
+            const auto * src = dst->src[0];
+            const int64_t lo = N_VOCAB * ith / nth, hi = N_VOCAB * (ith + 1) / nth;
+            const auto first = std::lower_bound(ids.begin(), ids.end(), lo);
+            const auto last = std::lower_bound(first, ids.end(), hi);
+            for (int64_t t = 0; t < ggml_nelements(src) / src->ne[0]; ++t) {
+                const float * x = (const float *)src->data + t * src->ne[0];
+                float * y = (float *)dst->data + t * N_VOCAB;
+                std::fill(y + lo, y + hi, -INFINITY);
+                for (auto it = first; it != last; ++it) y[*it] = x[it - ids.begin()];
+            }
+        };
+        return ggml_custom_4d(ctx0, GGML_TYPE_F32, N_VOCAB, scores->ne[1], scores->ne[2],
+                              scores->ne[3], &scores, 1, scatter, GGML_N_TASKS_MAX, &m);
+    }
+
     ggml_tensor * mm(ggml_tensor * w, ggml_tensor * x) {
         if (!cols_exact && c.npu_mm_fn && !c.npu_failed && m.npu_tensors.count(w) &&
             x->type == GGML_TYPE_F32 && ggml_is_contiguous(x) && w->ne[2] == 1 && w->ne[3] == 1) {
@@ -11220,7 +11242,7 @@ struct G {
                                       GGML_N_TASKS_MAX, owner);
             }
             ggml_tensor * a[2] = {w, x};
-            if (w == m.output) {
+            if (w == m.output && m.kept_ids.empty()) {
                 return ggml_custom_4d(ctx0, GGML_TYPE_F32, R, x->ne[1], x->ne[2], x->ne[3], a, 2, repack_mm_head_op,
                                       GGML_N_TASKS_MAX, (void *) &c);
             }
@@ -11271,7 +11293,7 @@ struct G {
         if (w == m.output && w->type == GGML_TYPE_F16 && x->type == GGML_TYPE_F32 &&
             x->ne[2] == 1 && x->ne[3] == 1 && ggml_is_contiguous(x)) {
             ggml_tensor * a[2] = {w, x};
-            return ggml_custom_4d(ctx0, GGML_TYPE_F32, w->ne[1], x->ne[1], 1, 1, a, 2, mm_cols_op, GGML_N_TASKS_MAX, &c);
+            return ggml_custom_4d(ctx0, GGML_TYPE_F32, w->ne[1], x->ne[1], 1, 1, a, 2, mm_cols_op, GGML_N_TASKS_MAX, m.kept_ids.empty() ? &c : nullptr);
         }
         // T2 verify (cols_exact, 2-16 columns): per-column vec_dot so every row equals its one-token decode
         if (cols_exact && x->ne[1] > 1) {
@@ -14959,7 +14981,7 @@ struct G {
         hc_mix head_mix = build_hc_mix(res_hc, m.hc_head_norm, m.hc_head_down, m.hc_head_up, nullptr, -1);
         ggml_tensor * cur = head_mix.cur;
         cb(cur, "result_norm", -1);
-        cur = mm(m.output, cur);
+        cur = expand_head(mm(m.output, cur));
         cb(cur, "result_output", -1);
         ggml_build_forward_expand(gf, cur);
         return cur;
@@ -15023,6 +15045,7 @@ extern "C" {
 
 fg_model * fg_model_new(const fg_tensor_ref * refs, int n, const fg_region * regions, int n_regions, const fg_ple_params * ple) {
     auto * m = new fg_model();
+    if (ple->kept_count) m->kept_ids.assign(ple->kept_ids, ple->kept_ids + ple->kept_count);
     if (ple->qwen4_35b) m->shape = qwen4_35b_shape;
     ggml_init_params ip = {(size_t) (n + 8) * ggml_tensor_overhead(), nullptr, true};
     m->ctx = ggml_init(ip);
@@ -18004,7 +18027,7 @@ static int fg_decode_impl(fg_ctx * c, const int32_t * tokens, int n_tokens, int 
     c->lane_drop_armed = 0; // armed per-verify-call via fg_ctx_set_verify_survival
     for (int il = 0; il < N_LAYER; ++il) c->pend.layer_n[il] = n_tokens;
     const bool plain_am = vmode == 0 && n_tokens == 1 && ext && ext->argmax_out && logits;
-    c->fused_am.active = ((vmode == 1 || plain_am) && ext && ext->argmax_out != nullptr && !ext->logits_all && n_tokens <= FG_GRAPH_SLOTS);
+    c->fused_am.active = m.kept_ids.empty() && ((vmode == 1 || plain_am) && ext && ext->argmax_out != nullptr && !ext->logits_all && n_tokens <= FG_GRAPH_SLOTS);
     c->fused_am.done = false;
     c->fused_am.saved_k = 0;
     c->fused_am.two_wave_skip_b = false;
@@ -21785,6 +21808,63 @@ void fg_ctx_set_qsa_topk(fg_ctx * c, int top_k) {
         const int pools = (top_k + (int) KPOOL - 1) / (int) KPOOL;
         c->qsa_fast_top_pools = std::max<int>(20, pools);
     }
+}
+
+// Compare actual graph kernels before and after selection in GGUF row order.
+int fg_selftest_latin_head() {
+    constexpr int K = 256, R = 136;
+    for (auto ty : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0,
+                    GGML_TYPE_BF16, GGML_TYPE_F16, GGML_TYPE_F32}) {
+        for (int keep : {2, 3}) for (int width : {1, 4}) {
+            std::unique_ptr<ggml_context, decltype(&ggml_free)> owner(
+                ggml_init({16u << 20, nullptr, false}), ggml_free);
+            auto * ctx = owner.get();
+            if (!ctx) return -1;
+            auto model = std::make_unique<fg_model>();
+            auto fc = std::make_unique<fg_ctx>();
+            fc->m = model.get();
+            auto * graph = ggml_new_graph(ctx);
+            G g = {*model, *fc, ctx, graph, width, width};
+            g.cols_exact = width > 1;
+            std::vector<float> values(R*K);
+            for (int i = 0; i < R*K; ++i) values[i] = float((i*73)%317 - 158)/256;
+            auto * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, width);
+            std::memcpy(x->data, values.data(), K*width*sizeof(float));
+            auto * raw = ggml_new_tensor_2d(ctx, ty, K, R);
+            ggml_quantize_chunk(ty, values.data(), raw->data, 0, R, K, nullptr);
+            auto project = [&](ggml_tensor * source) {
+                auto repack = ty == GGML_TYPE_Q4_K ? g_repack_ops.repack_q4k :
+                              ty == GGML_TYPE_Q5_K ? g_repack_ops.repack_q5k :
+                              ty == GGML_TYPE_Q6_K ? g_repack_ops.repack_q6k :
+                              ty == GGML_TYPE_Q8_0 ? g_repack_ops.repack_q80 : nullptr;
+                auto * w = source;
+                if (repack) {
+                    w = ggml_dup_tensor(ctx, source);
+                    GGML_ASSERT(!repack(source->data, w->data, w->ne[1], K));
+                    w->extra = &g_repack_tag;
+                }
+                model->output = w;
+                auto * y = g.expand_head(g.mm(w, x));
+                ggml_build_forward_expand(graph, y);
+                return y;
+            };
+            auto * ref = project(raw);
+            for (uint32_t i = 0; i < R; ++i) if (i%4 < unsigned(keep)) model->kept_ids.push_back(i);
+            auto * selected = ggml_new_tensor_2d(ctx, ty, K, GGML_PAD(model->kept_ids.size(), 8));
+            std::memset(selected->data, 0, ggml_nbytes(selected));
+            for (size_t i = 0; i < model->kept_ids.size(); ++i)
+                std::memcpy((char *)selected->data + i*raw->nb[1],
+                            (char *)raw->data + model->kept_ids[i]*raw->nb[1], raw->nb[1]);
+            auto * got = project(selected);
+            if (ggml_graph_compute_with_ctx(ctx, graph, 2) != GGML_STATUS_SUCCESS) return -2;
+            for (int t = 0; t < width; ++t) for (int i = 0; i < N_VOCAB; ++i) {
+                float expected = i < R && i%4 < keep ? ((float *)ref->data)[t*R+i] : -INFINITY;
+                if (std::memcmp(&expected, (float *)got->data + t*N_VOCAB+i, sizeof(float)))
+                    return 1000*int(ty) + 10*width + keep;
+            }
+        }
+    }
+    return 0;
 }
 
 // Forward declaration for lazy logit copy verification inside fg_selftest_verify_relax.
