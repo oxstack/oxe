@@ -24,6 +24,12 @@ pub use engine::{
 };
 pub use weights::{inspect, inspect_with_env, is_directory, KV_BYTES, RESERVE};
 
+/// Check a Linux CPU list with the same bounds and range rules as Nano affinity.
+#[cfg(target_os = "linux")]
+pub fn validate_cpu_list(value: &str) -> Result<()> {
+    affinity::Mask::parse(value).map(|_| ())
+}
+
 type Result<T> = std::result::Result<T, String>;
 type Row = Vec<f32>;
 type Batch = Vec<Row>;

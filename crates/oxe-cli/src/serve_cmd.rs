@@ -2297,8 +2297,10 @@ impl Host {
             "OXE_NEMO_PREFILL_BATCH",
             "OXE_NEMO_IO_CPUS",
             "OXE_NEMO_PREFILL_IO_CPUS",
+            "OXE_NEMO_DECODE_CORES",
             "OXE_NEMO_DECODE_THREADS",
             "OXE_NEMO_THREADS",
+            "OXE_NEMO_DRAFT_VOCAB",
             "OXE_NEMO_DRAFT_CONF",
             "OXE_NEMO_MTP_CONFIDENCE",
             "OXE_NEMO_GDP_PREFIX",
@@ -3860,6 +3862,32 @@ margin_bytes = 1
             ),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn supervised_child_inherits_nano_overrides() {
+        let settings = [
+            ("OXE_NEMO_DECODE_CORES", "0,2-4"),
+            ("OXE_NEMO_DRAFT_VOCAB", "0"),
+        ];
+        // Isolate ambient overrides from concurrent tests.
+        if settings
+            .iter()
+            .any(|(key, value)| std::env::var(key).as_deref() != Ok(*value))
+        {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("serve_cmd::tests::supervised_child_inherits_nano_overrides")
+                .envs(settings)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let host = super::Host::new(long_context_config()).unwrap();
+        let environment = &host.models["demo"].config.environment;
+        for (key, value) in settings {
+            assert_eq!(environment[std::ffi::OsStr::new(key)], value, "{key}");
+        }
     }
 
     #[test]

@@ -218,6 +218,7 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_NEMO_THREADS", Kind::Uint(1, 64)),
     ("OXE_NEMO_IO_CPUS", Kind::Any),
     ("OXE_NEMO_PREFILL_IO_CPUS", Kind::Any),
+    ("OXE_NEMO_DECODE_CORES", Kind::Any),
     ("OXE_NEMO_DECODE_THREADS", Kind::Uint(1, 64)),
     ("OXE_PF_TILES", Kind::Mask(PF_TILES_KNOWN)),
     ("OXE_VL", Kind::Mask(VL_KNOWN)),
@@ -537,6 +538,13 @@ fn parse_u64(s: &str) -> Option<u64> {
 /// Validate one value; Ok(effective) or Err(why).
 fn check_one(name: &str, kind: Kind, v: &str) -> Result<serde_json::Value, String> {
     use serde_json::Value as J;
+    // Nano parses the raw CPU list, including empty values and whitespace.
+    #[cfg(target_os = "linux")]
+    if name == "OXE_NEMO_DECODE_CORES" {
+        return nemoexp::validate_cpu_list(v)
+            .map(|()| J::String(v.to_string()))
+            .map_err(|e| format!("{name}={v:?}: {e}"));
+    }
     // Match metal_option in flash_graph.cpp, including vertical tabs.
     let t = match name {
         "OXE_METAL" | "OXE_METAL_RESIDENT" | "OXE_METAL_QWEN_PREFILL" | "OXE_METAL_QWEN_STEP" => {
@@ -692,5 +700,16 @@ fn metal_policy_normalizes_case_and_padding() {
         for v in ["", "auto", "2", "1 0"] {
             assert_eq!(check(key, v).errors.len(), 1);
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn nano_decode_cores_uses_affinity_parser() {
+    let check = |v: &str| check_env(&[("OXE_NEMO_DECODE_CORES".into(), v.into())]);
+    let report = check("0,2-4");
+    assert!(report.errors.is_empty() && report.warnings.is_empty());
+    for v in ["", "4-2", "0,x", " 0"] {
+        assert_eq!(check(v).errors.len(), 1);
     }
 }
