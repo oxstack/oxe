@@ -39,6 +39,12 @@ pub enum Output {
     None,
 }
 
+// Body words, including the tag. Reserve the request header and ten
+// (expert, weight) pairs per row even for the widest Nano latent.
+const MAX_WORDS: usize = 262145;
+pub const EXPERT_ROWS: usize = (MAX_WORDS - 3) / (20 + 768);
+pub const EXPERT_VALUES: usize = MAX_WORDS - 1;
+
 #[derive(Debug, PartialEq)]
 pub enum Frame {
     Hello {
@@ -70,6 +76,11 @@ pub enum Frame {
         latent: Vec<f32>,
     },
     NemoLatentExpertResp(Vec<f32>),
+    WideExperts {
+        block: u32,
+        rows: u32,
+    },
+    WholeBanks(u32),
     Ack,
     Close,
 }
@@ -120,7 +131,7 @@ impl Frame {
             }
             Logits(x) | NemoLatentExpertResp(x) => {
                 let logits = matches!(self, Logits(_));
-                check((1..=if logits { 262144 } else { 8 * 10 * 768 }).contains(&x.len()))?;
+                check((1..=MAX_WORDS - 1).contains(&x.len()))?;
                 v.push(if logits { 5 } else { 7 });
                 v.extend(x.iter().map(|x| x.to_bits()))
             }
@@ -132,7 +143,7 @@ impl Frame {
                 let n = routes.len();
                 check(
                     *block <= 40
-                        && (1..=8).contains(&n)
+                        && (1..=EXPERT_ROWS).contains(&n)
                         && routes.iter().all(valid_routes)
                         && (n..=n * 768).contains(&latent.len())
                         && latent.len().is_multiple_of(n)
@@ -148,6 +159,14 @@ impl Frame {
                 check((1..=8).contains(&t.len()))?;
                 v.push(10);
                 v.extend(t)
+            }
+            WideExperts { block, rows } => {
+                check(*block < 40 && (9..=4096).contains(rows))?;
+                v.extend([13, *block, *rows]);
+            }
+            WholeBanks(n) => {
+                check((1..=16).contains(n))?;
+                v.extend([12, *n]);
             }
             Ack => v.push(8),
             Close => v.push(9),
@@ -186,7 +205,7 @@ impl Frame {
                 probe: u64::from(lo) | (u64::from(hi) << 32),
                 partition: plan.to_vec(),
             }),
-            [6, block @ 0..=40, n @ 1..=8, ref rest @ ..] => {
+            [6, block @ 0..=40, n, ref rest @ ..] if (1..=EXPERT_ROWS).contains(&(n as usize)) => {
                 let n = n as usize;
                 check((21 * n..=788 * n).contains(&rest.len()) && rest.len().is_multiple_of(n))?;
                 let (pairs, x) = rest.split_at(20 * n);
@@ -203,7 +222,9 @@ impl Frame {
                     latent: floats(x)?,
                 })
             }
-            [7, ref x @ ..] if x.len() <= 8 * 10 * 768 => Ok(NemoLatentExpertResp(floats(x)?)),
+            [7, ref x @ ..] if x.len() <= EXPERT_VALUES => Ok(NemoLatentExpertResp(floats(x)?)),
+            [13, block @ 0..=39, rows @ 9..=4096] => Ok(WideExperts { block, rows }),
+            [12, n @ 1..=16] => Ok(WholeBanks(n)),
             [8] => Ok(Ack),
             [9] => Ok(Close),
             [10, ref t @ ..] if (1..=8).contains(&t.len()) => Ok(Winners(t.to_vec())),
@@ -308,6 +329,7 @@ impl Link {
     }
     pub fn send(&mut self, f: Frame) -> io::Result<()> {
         let words = f.encode()?;
+        check(words.len() <= MAX_WORDS)?;
         self.establish()?;
         let mut data = self.header(self.worker, words.len())?;
         data.reserve(4 * words.len() + 32);
@@ -323,7 +345,7 @@ impl Link {
         let mut h = [0; 17];
         self.io.read_exact(&mut h)?;
         let n = u32::from_le_bytes(h[13..].try_into().unwrap()) as usize;
-        check((1..=262145).contains(&n) && self.header(!self.worker, n)? == h)?;
+        check((1..=MAX_WORDS).contains(&n) && self.header(!self.worker, n)? == h)?;
         let mut data = h.to_vec();
         let end = 17 + 4 * n;
         data.resize(end + 32, 0);
@@ -387,6 +409,11 @@ mod tests {
         assert_eq!(reader(bytes).recv().unwrap_err().kind(), InvalidData);
         for bad in [
             &[2, 9][..],
+            &[12, 0],
+            &[12, 17],
+            &[13, 40, 64],
+            &[13, 0, 4097],
+            &[13, 0, 8],
             &[1, 0, 20, 9],
             &[1, 0, 20, 1, 1, 1],
             &[6, 41, 1, 2, 0, 0],
@@ -483,14 +510,20 @@ mod tests {
                 (4, f32::NAN.to_bits()),
                 (4, f32::INFINITY.to_bits()),
                 (2, 0),
-                (2, 9),
+                (2, EXPERT_ROWS as u32 + 1),
             ] {
                 let mut bad = words.clone();
                 bad[index] = value;
                 assert!(Frame::decode(&bad).is_err());
             }
         }
-        for n in [0, 9] {
+        let full = request(EXPERT_ROWS).encode()?;
+        assert!(full.len() <= MAX_WORDS);
+        assert_eq!(Frame::decode(&full)?, request(EXPERT_ROWS));
+        assert!(NemoLatentExpertResp(vec![0.; EXPERT_VALUES + 1])
+            .encode()
+            .is_err());
+        for n in [0, EXPERT_ROWS + 1] {
             assert!(request(n).encode().is_err());
         }
         Ok(())

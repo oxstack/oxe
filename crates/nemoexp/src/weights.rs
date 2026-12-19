@@ -1251,19 +1251,11 @@ pub(crate) fn slots(bytes: u64, positions: usize, avail: u64) -> usize {
         / Descriptor::expert_bytes(1).unwrap() as u64)
         .min(29 * 512) as usize
 }
-pub(crate) fn load(path: &Path, ctx: usize, avail: u64, grow: bool) -> Result<(Plan, usize)> {
-    if !(1..=1048576).contains(&ctx) {
-        return Err("invalid context".into());
-    }
-    let (files, desc) = Files::open(path)?;
-    let compact = compact()?;
-    let hmx = configured()?;
-    let bytes = files.plan_with(&desc, NANO, false, compact, hmx)?.bytes;
+pub(crate) fn prefill_scratch(batch: usize, fleet_or_hmx: bool) -> u64 {
     // One shared cache lock serializes forwards. Reserve wide scratch before
     // sizing LFU, so no live hotset has to be shrunk for a prompt. Include
     // concurrent projections, staged routes, reader conversion and GEMM panels.
-    let batch = crate::prefill_batch().min(ctx);
-    let scratch = if batch > 8 {
+    if batch > 8 {
         // The first tile includes streams and routed activations in
         // the existing 384 KiB/row budget. Each additional row needs
         // streams (36 KiB), ten outputs (30 KiB), shared
@@ -1272,7 +1264,7 @@ pub(crate) fn load(path: &Path, ctx: usize, avail: u64, grow: bool) -> Result<(P
         // One decoded 4096 x 64 FP32 W2 tile per pool worker.
         // Wide MoE keeps one pre-mixer FP32 shortcut (48 MiB at 4096)
         // plus row metadata and allocator overhead until the last block.
-        let shortcut = if batch > crate::graph::MIXER_TILE || hmx.is_some() {
+        let shortcut = if batch > crate::graph::MIXER_TILE || fleet_or_hmx {
             batch as u64 * (NANO.d as u64 * 4 + 128)
         } else {
             0
@@ -1286,7 +1278,17 @@ pub(crate) fn load(path: &Path, ctx: usize, avail: u64, grow: bool) -> Result<(P
             + (96 << 20)
     } else {
         0
-    };
+    }
+}
+pub(crate) fn load(path: &Path, ctx: usize, avail: u64, grow: bool) -> Result<(Plan, usize)> {
+    if !(1..=1048576).contains(&ctx) {
+        return Err("invalid context".into());
+    }
+    let (files, desc) = Files::open(path)?;
+    let compact = compact()?;
+    let hmx = configured()?;
+    let bytes = files.plan_with(&desc, NANO, false, compact, hmx)?.bytes;
+    let scratch = prefill_scratch(crate::prefill_batch().min(ctx), hmx.is_some());
     let slots = slots(bytes + scratch, initial(ctx, grow), avail);
     if slots < 80 {
         return Err("insufficient memory for Nano and context".into());
