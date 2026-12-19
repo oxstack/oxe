@@ -759,11 +759,60 @@ fn decode_batch_interleaved_exact_checkpoints() {
     }
 }
 
+#[cfg(test)]
+fn enable_mini_shortlist(e: &mut Engine) {
+    let head = AdaptiveDraftShortlist::eligible_head(&e.graph.shared.plan).unwrap();
+    e.adaptive = AdaptiveDraftShortlist::with_budget(head, 8).unwrap();
+}
+
+#[test]
+fn decode_batch_updates_each_adaptive_shortlist() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut tensors, _) = fixtures();
+    // One replaceable group per lane. Lane 0 needs the committed token,
+    // lane 1 needs the verifier winner. Swapping rows must fail this test.
+    let bf16 = |x: f32| half::bf16::from_f32(x).to_le_bytes();
+    let embeddings = &mut tensors.get_mut("tok_embeddings.weight").unwrap().2;
+    *embeddings = bf16(1.).repeat(S.vocab * S.d);
+    embeddings[8 * S.d * 2..9 * S.d * 2].copy_from_slice(&bf16(-1.).repeat(S.d));
+    let head = &mut tensors.get_mut("output.weight").unwrap().2;
+    head.fill(0);
+    head[12 * S.d * 2..13 * S.d * 2].copy_from_slice(&bf16(1.).repeat(S.d));
+    write_st(dir.path(), tensors);
+    let mut a = model(dir.path(), 256, Q8);
+    let mut b = a.shared().new_session().unwrap();
+    let mut lanes = [&mut a, &mut b];
+    for e in &mut lanes {
+        enable_mini_shortlist(e);
+    }
+    let tokens = [8, 1];
+    let rows = Engine::decode_batch(&mut lanes, &tokens).unwrap();
+    for (i, e) in lanes.into_iter().enumerate() {
+        let mut plain = e.shared().new_session().unwrap();
+        plain.adaptive = None;
+        assert_eq!(bits(&rows[i]), bits(&plain.decode(tokens[i]).unwrap()));
+        assert_eq!(winner(&rows[i]), [0, 12][i]);
+        let list = e.adaptive.as_ref().unwrap();
+        assert_eq!(list.contains(8), i == 0);
+        assert_eq!(list.contains(12), i == 1);
+    }
+}
+
+#[test]
+fn fleet_output_partition_bypasses_adaptive_shortlist() {
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    let (files, desc) = weights::Files::open(dir.path()).unwrap();
+    let plan = files.partition(&desc, S, true, Q8, 20..41, None).unwrap();
+    assert!(plan.root.m["output"].supports_subset());
+    assert!(AdaptiveDraftShortlist::eligible_head(&plan).is_none());
+}
+
 #[test]
 fn decode_batch_late_failure_keeps_rewind() {
     let dir = tempfile::tempdir().unwrap();
     write_st(dir.path(), fixtures().0);
-    let mut a = model(dir.path(), 256, Bf16);
+    let mut a = model(dir.path(), 256, Q8);
     a.prefill(&[2, 3]).unwrap();
     a.burst(4, &[5], 1).unwrap();
     // Force an error after all mixers have updated their candidate state.
@@ -775,14 +824,19 @@ fn decode_batch_late_failure_keeps_rewind() {
         .get_mut("output_norm")
         .unwrap()[0] = f32::NAN;
     let mut b = a.shared().new_session().unwrap();
+    for e in [&mut a, &mut b] {
+        enable_mini_shortlist(e);
+    }
     let before = a.snapshot();
-    let err = Engine::decode_batch(&mut [&mut a, &mut b], &[6, 7]).unwrap_err();
+    let err = Engine::decode_batch(&mut [&mut a, &mut b], &[8, 12]).unwrap_err();
+    assert!(!a.adaptive.as_ref().unwrap().contains(8));
+    assert!(!b.adaptive.as_ref().unwrap().contains(12));
     assert!(err.contains("nonfinite"), "{err}");
     assert_eq!(a.tokens(), before.tokens());
     assert!(a.bank == before.gdp);
     assert!(b.tokens().is_empty() && b.graph.kv.iter().all(crate::graph::Kv::is_empty));
     a.rewind(0).unwrap();
-    let mut reference = model(dir.path(), 256, Bf16);
+    let mut reference = model(dir.path(), 256, Q8);
     reference.prefill(&[2, 3]).unwrap();
     assert!(a.bank == reference.bank && a.graph.kv == reference.graph.kv);
 }

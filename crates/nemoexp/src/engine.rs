@@ -378,8 +378,7 @@ impl NemoSession {
             .filter(|p| !p.is_empty())
             .map(Into::into);
         Ok(Self {
-            // Fleet partitions without the output head never draft locally.
-            adaptive: match shared.plan.root.m.get("output") {
+            adaptive: match AdaptiveDraftShortlist::eligible_head(&shared.plan) {
                 Some(head) => AdaptiveDraftShortlist::configured(
                     head,
                     std::env::var_os("OXE_NEMO_DRAFT_VOCAB").is_some(),
@@ -816,11 +815,17 @@ impl NemoSession {
             let result = Self::batch_inner(sessions, tokens, cache, shared.mtp_enabled);
             match result {
                 Ok((hidden, logits)) => {
-                    for ((e, h), &t) in sessions.iter_mut().zip(hidden).zip(tokens) {
+                    for (((e, h), t), row) in
+                        sessions.iter_mut().zip(hidden).zip(tokens).zip(&logits)
+                    {
                         e.window = None;
                         std::mem::swap(&mut e.bank, &mut e.scratch);
                         e.last = h;
-                        e.tokens.push(t);
+                        e.tokens.push(*t);
+                        if let Some(list) = &mut e.adaptive {
+                            list.observe(std::slice::from_ref(t));
+                            list.learn(row);
+                        }
                         e.graph.stats.tokens += 1;
                         e.graph.stats.decode_tokens += 1;
                         e.graph.stats.committed += 1;

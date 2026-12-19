@@ -16,6 +16,15 @@ pub(super) struct AdaptiveDraftShortlist {
 }
 
 impl AdaptiveDraftShortlist {
+    // Fleet projection and partial commits bypass local shortlist maintenance,
+    // including on the partition that owns the output head.
+    pub(super) fn eligible_head(plan: &super::Plan) -> Option<&Matrix> {
+        if plan.fleet {
+            return None;
+        }
+        plan.root.m.get("output")
+    }
+
     pub fn configured(head: &Matrix, legacy: bool) -> Result<Option<Self>> {
         if legacy {
             return Ok(None);
