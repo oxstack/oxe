@@ -25,6 +25,7 @@
 #include "oxn_hc_check.h"
 #include "oxn_w8a8.h"
 #include "oxn_attn_check.h"
+#include "oxn_dsa_check.h"
 #include "oxn_host.h"
 
 #define RPCMEM_HEAP_ID_SYSTEM_ 25
@@ -301,7 +302,8 @@ static int raw_cmd(struct oxn_host * h, int si, uint32_t op, const uint32_t * a,
     struct oxn_sess *s = &h->s[si];
 #ifdef __aarch64__
     const int eligible = op == OXN_OP_GEMM || op == OXN_OP_GEMM_W8A8 || op == OXN_OP_BATCH ||
-                         op == OXN_OP_MOE_FFN || op == OXN_OP_HC_CHAIN || op == OXN_OP_ATTN;
+                         op == OXN_OP_MOE_FFN || op == OXN_OP_HC_CHAIN || op == OXN_OP_ATTN ||
+                         op == OXN_OP_DSA;
     if (s->stream_enabled && eligible) {
         rc = stream_cmd(s, &c, rsp);
     } else
@@ -405,6 +407,17 @@ static int checked_cmd(struct oxn_host * h, int si, uint32_t op, const uint32_t 
         if (h->s[si].bufs[a[OXN_ATTN_O_SLOT]].borrowed_readonly)
             return fail(h, err, errlen, "ATTN output is a read-only imported weight slot");
     }
+    if (op == OXN_OP_DSA) {
+        if (na < OXN_DSA_NARGS) return fail(h, err, errlen, "DSA: %d args, need %d", na, OXN_DSA_NARGS);
+        uint32_t detail = 0;
+        int lc = oxn_dsa_check(a, h->s[si].sv, h->s[si].vtcm, &detail);
+        if (lc) {
+            return fail(h, err, errlen, "local refusal: session %d oxn_dsa_check 0x%08x detail %u: %s", si,
+                        (unsigned) lc, (unsigned) detail, oxn_strerror(lc));
+        }
+        if (h->s[si].bufs[a[OXN_DSA_O_SLOT]].borrowed_readonly)
+            return fail(h, err, errlen, "DSA output is a read-only imported weight slot");
+    }
     if (op == OXN_OP_BATCH) {
         if (na < OXN_BATCH_NARGS) return fail(h, err, errlen, "BATCH: %d args, need %d", na, OXN_BATCH_NARGS);
         uint32_t detail = 0;
@@ -458,6 +471,10 @@ static int checked_cmd(struct oxn_host * h, int si, uint32_t op, const uint32_t 
                 case OXN_OP_ATTN:
                     sc = oxn_attn_check(sub->a, h->s[si].sv, h->s[si].vtcm, &sd);
                     y_slot = sub->a[OXN_ATTN_O_SLOT];
+                    break;
+                case OXN_OP_DSA:
+                    sc = oxn_dsa_check(sub->a, h->s[si].sv, h->s[si].vtcm, &sd);
+                    y_slot = sub->a[OXN_DSA_O_SLOT];
                     break;
                 default:
                     return fail(h, err, errlen, "BATCH[%u]: unsupported sub-op %u", (unsigned) i, (unsigned) sub->op);

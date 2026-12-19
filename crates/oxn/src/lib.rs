@@ -28,6 +28,7 @@ pub const OP_HC_CHAIN: u32 = 16;
 pub const OP_BATCH: u32 = 17;
 pub const OP_GEMM_W8A8: u32 = 18;
 pub const OP_ATTN: u32 = 19;
+pub const OP_DSA: u32 = 25;
 
 /// `OXN_OP_RESMODE` mode values (`npu/oxn/common/oxn_proto.h`: `OXN_RES_HOLD = 0`, `OXN_RES_PEROP = 1`).
 pub const RES_HOLD: u32 = 0;
@@ -100,7 +101,9 @@ pub const CAP_STREAM: u32 = 1 << 18;
 pub const CAP_GEMM_W4A8: u32 = 1 << 19;
 pub const CAP_W8A8_RELU2: u32 = 1 << 20;
 pub const CAP_W8A8_XU8: u32 = 1 << 21;
-pub const CAPS_ALL: u32 = 0x3fffff;
+/// Phase 5G: `OXN_OP_DSA` VTCM-resident FP16 HMX DeepSeek Sparse Attention (bit 22).
+pub const CAP_DSA: u32 = 1 << 22;
+pub const CAPS_ALL: u32 = 0x7fffff;
 
 /// `OXN_OP_HC_CHAIN` flags (`HcChainArgs::flags`).
 pub const HC_F_YCOL: u32 = 0;
@@ -389,6 +392,259 @@ impl AttnParams {
             scale_f32_bits: a[11],
             flags: AttnFlags(a[12]),
             head_dim: a[13],
+        }
+    }
+}
+
+/// `OXN_OP_DSA = 25` (Phase 5G VTCM-resident FP16 HMX DeepSeek Sparse Attention) constants
+/// (`npu/oxn/common/oxn_proto.h`, `npu/oxn/common/oxn_dsa_check.h`).
+pub const DSA_HQ: u32 = 16;
+pub const DSA_HKV: u32 = 1;
+pub const DSA_D: u32 = 256;
+pub const DSA_IH: u32 = 4;
+pub const DSA_D_IDX: u32 = 128;
+pub const DSA_TOPK: u32 = 2048;
+pub const DSA_MAX_N: u32 = 4096;
+pub const DSA_BQ_TOK: u32 = 16;
+pub const DSA_R: u32 = 8;
+pub const DSA_BK: u32 = 256;
+pub const DSA_CK: u32 = 8;
+pub const DSA_R_IDX: u32 = 2;
+pub const DSA_MAX_TOPK_WORKERS: u32 = 7;
+pub const DSA_IDX_SCORE_STRIDE: u64 = DSA_MAX_N as u64 * 6;
+pub const DSA_F_CAUSAL: u32 = 0x01;
+pub const DSA_F_KNOWN: u32 = DSA_F_CAUSAL;
+
+/// VTCM bytes required by `OXN_OP_DSA` for `n_kblk = ceil((q_pos0 + nq) / 256)` and `need_idx`.
+/// Mirrors `oxn_dsa_vtcm_bytes` in `npu/oxn/common/oxn_dsa_check.h` byte-for-byte.
+/// At `nkv = 4096` (`n_kblk = 16, need_idx = true`): `8,331,264` B (`7.945 MiB <= 8.00 MiB`).
+#[inline]
+pub const fn dsa_vtcm_bytes(n_kblk: u32, need_idx: bool) -> u64 {
+    let hdr = 4096u64;
+    let q_raw_sz = DSA_R as u64 * (DSA_D / 32) as u64 * 2048;
+    let q_tile_sz = DSA_R as u64 * (DSA_D / 32) as u64 * 2048;
+    let sp_sz = DSA_R as u64 * DSA_CK as u64 * 2048;
+    let pv_sz = DSA_R as u64 * (DSA_D / 32) as u64 * 2048;
+    let o_acc_sz = DSA_R as u64 * (DSA_D / 32) as u64 * 4096;
+    let ml_sz = 12288u64;
+    let m_hf_sz = DSA_R as u64 * 16 * 128;
+    let o_out_sz = DSA_BQ_TOK as u64 * DSA_HQ as u64 * DSA_D as u64 * 2;
+    let mask_sz = DSA_BQ_TOK as u64 * DSA_MAX_N as u64;
+    let kv_wt_blk = DSA_CK as u64 * (DSA_D / 32) as u64 * 2048;
+    let idxk_wt_blk = DSA_CK as u64 * (DSA_D_IDX / 32) as u64 * 2048;
+    let idx_q_raw_sz = DSA_BQ_TOK as u64 * DSA_IH as u64 * DSA_D_IDX as u64 * 2;
+    let idx_q_tl_sz = DSA_R_IDX as u64 * (DSA_D_IDX / 32) as u64 * 2048;
+    let idx_s_sz = n_kblk as u64 * DSA_R_IDX as u64 * DSA_CK as u64 * 2048;
+    let idx_scr_sz = DSA_MAX_TOPK_WORKERS as u64 * DSA_IDX_SCORE_STRIDE;
+
+    let mut total = hdr
+        + 2 * q_raw_sz
+        + q_tile_sz
+        + 2 * sp_sz
+        + 2 * pv_sz
+        + 2 * o_acc_sz
+        + ml_sz
+        + m_hf_sz
+        + 2 * o_out_sz
+        + mask_sz
+        + 2 * n_kblk as u64 * kv_wt_blk;
+    if need_idx {
+        total += 2 * idx_q_raw_sz
+            + 2 * idx_q_tl_sz
+            + 2 * idx_s_sz
+            + idx_scr_sz
+            + n_kblk as u64 * idxk_wt_blk;
+    }
+    total
+}
+
+/// Strongly-typed bitflags for [`DsaParams::flags`].
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DsaFlags(pub u32);
+
+impl DsaFlags {
+    pub const NONE: Self = Self(0);
+    pub const CAUSAL: Self = Self(DSA_F_CAUSAL);
+
+    #[inline]
+    pub const fn from_bits(bits: u32) -> Self {
+        Self(bits)
+    }
+
+    #[inline]
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
+
+    #[inline]
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    #[inline]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+}
+
+/// Parameters for `OXN_OP_DSA = 25` (VTCM-resident FP16 HMX DeepSeek Sparse Attention).
+///
+/// Fixed geometry: `Hq = 16`, `Hkv = 1`, `D = 256`, `ih = 4`, `d_idx = 128`, `top_k = 2048`,
+/// `nkv <= 4096`, `scale = 1 / sqrt(256) = 1/16`, indexer scale = `1 / sqrt(512)`.
+/// All DDR byte offsets must be 128-byte aligned:
+/// - **Q** (`q_slot`, `q_off`): row-major FP16 `[nq, 16, 256]`
+/// - **K** (`kv_slot`, `k_off`): row-major FP16 `[nkv, 256]`
+/// - **V** (`kv_slot`, `v_off`): row-major FP16 `[nkv, 256]`
+/// - **idx_K** (`kv_slot`, `idxk_off`): row-major FP16 `[nkv, 128]`
+/// - **idx_Q** (`idx_slot`, `idxq_off`): row-major FP16 `[nq, 4, 128]`
+/// - **proj** (`idx_slot`, `proj_off`): row-major F32 `[nq, 4]` (padded to a 128-byte DMA line)
+/// - **O** (`o_slot`, `o_off`): row-major FP16 `[nq, 16, 256]` (must not overlap any input)
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DsaParams {
+    pub q_slot: u32,
+    pub q_off: u32,
+    pub kv_slot: u32,
+    pub k_off: u32,
+    pub v_off: u32,
+    pub idxk_off: u32,
+    pub idx_slot: u32,
+    pub idxq_off: u32,
+    pub proj_off: u32,
+    pub o_slot: u32,
+    pub o_off: u32,
+    pub nq: u32,
+    pub nkv: u32,
+    pub q_pos0: u32,
+    pub top_k: u32,
+    pub flags: DsaFlags,
+}
+
+impl DsaParams {
+    /// Validate that packed wire fields fit their exact bitfield widths and contract bounds.
+    #[inline]
+    pub fn validate_wire_bounds(&self) -> Result<(), String> {
+        if self.nq == 0 || self.nq > DSA_MAX_N {
+            return Err(format!(
+                "oxn DSA: nq={} out of 1..={DSA_MAX_N} wire range",
+                self.nq
+            ));
+        }
+        if self.nkv == 0 || self.nkv > DSA_MAX_N {
+            return Err(format!(
+                "oxn DSA: nkv={} out of 1..={DSA_MAX_N} wire range",
+                self.nkv
+            ));
+        }
+        if self.q_pos0 > 0xffff {
+            return Err(format!(
+                "oxn DSA: q_pos0={} out of 0..=65535 wire range",
+                self.q_pos0
+            ));
+        }
+        if (self.q_pos0 as u64) + (self.nq as u64) > self.nkv as u64 {
+            return Err(format!(
+                "oxn DSA: q_pos0({}) + nq({}) > nkv({})",
+                self.q_pos0, self.nq, self.nkv
+            ));
+        }
+        if self.top_k != DSA_TOPK {
+            return Err(format!(
+                "oxn DSA: top_k={} unsupported (expected {DSA_TOPK})",
+                self.top_k
+            ));
+        }
+        if (self.flags.0 & !DSA_F_KNOWN) != 0 || (self.flags.0 & DSA_F_CAUSAL) == 0 {
+            return Err(format!(
+                "oxn DSA: invalid flags 0x{:x} (require DSA_F_CAUSAL only)",
+                self.flags.0
+            ));
+        }
+        Ok(())
+    }
+
+    /// Checked packing into the 14-word wire argument array for `OXN_OP_DSA = 25`.
+    #[inline]
+    pub fn try_to_wire_args(&self) -> Result<[u32; 14], String> {
+        self.validate_wire_bounds()?;
+        Ok([
+            self.q_slot,
+            self.q_off,
+            self.kv_slot,
+            self.k_off,
+            self.v_off,
+            self.idxk_off,
+            self.idx_slot,
+            self.idxq_off,
+            self.proj_off,
+            self.o_slot,
+            self.o_off,
+            self.nq | (self.nkv << 16),
+            self.q_pos0 | (self.top_k << 16),
+            self.flags.0,
+        ])
+    }
+
+    /// Pack into the 14-word wire argument array for `OXN_OP_DSA = 25`.
+    /// Prefer [`Self::try_to_wire_args`] for runtime error handling.
+    #[inline]
+    pub const fn to_wire_args(&self) -> [u32; 14] {
+        assert!(
+            self.nq > 0 && self.nq <= DSA_MAX_N,
+            "oxn DSA: nq out of range"
+        );
+        assert!(
+            self.nkv > 0 && self.nkv <= DSA_MAX_N,
+            "oxn DSA: nkv out of range"
+        );
+        assert!(self.q_pos0 <= 0xffff, "oxn DSA: q_pos0 out of range");
+        assert!(
+            self.q_pos0 as u64 + self.nq as u64 <= self.nkv as u64,
+            "oxn DSA: q_pos0 + nq > nkv"
+        );
+        assert!(self.top_k == DSA_TOPK, "oxn DSA: top_k must equal 2048");
+        assert!(
+            (self.flags.0 & !DSA_F_KNOWN) == 0 && (self.flags.0 & DSA_F_CAUSAL) != 0,
+            "oxn DSA: flags must be DSA_F_CAUSAL"
+        );
+        [
+            self.q_slot,
+            self.q_off,
+            self.kv_slot,
+            self.k_off,
+            self.v_off,
+            self.idxk_off,
+            self.idx_slot,
+            self.idxq_off,
+            self.proj_off,
+            self.o_slot,
+            self.o_off,
+            self.nq | (self.nkv << 16),
+            self.q_pos0 | (self.top_k << 16),
+            self.flags.0,
+        ]
+    }
+
+    /// Unpack from the 14-word wire argument array of `OXN_OP_DSA = 25`.
+    #[inline]
+    pub const fn from_wire_args(a: &[u32; 14]) -> Self {
+        Self {
+            q_slot: a[0],
+            q_off: a[1],
+            kv_slot: a[2],
+            k_off: a[3],
+            v_off: a[4],
+            idxk_off: a[5],
+            idx_slot: a[6],
+            idxq_off: a[7],
+            proj_off: a[8],
+            o_slot: a[9],
+            o_off: a[10],
+            nq: a[11] & 0xffff,
+            nkv: a[11] >> 16,
+            q_pos0: a[12] & 0xffff,
+            top_k: a[12] >> 16,
+            flags: DsaFlags(a[13]),
         }
     }
 }
@@ -930,6 +1186,22 @@ impl BatchCmd {
             a: a.to_wire_args(),
         }
     }
+
+    pub fn try_dsa(d: &DsaParams) -> Result<Self, String> {
+        Ok(Self {
+            op: OP_DSA,
+            ver: OXN_PROTO_VER,
+            a: d.try_to_wire_args()?,
+        })
+    }
+
+    pub const fn dsa(d: &DsaParams) -> Self {
+        Self {
+            op: OP_DSA,
+            ver: OXN_PROTO_VER,
+            a: d.to_wire_args(),
+        }
+    }
 }
 
 /// High-level typed sub-operation for `OXN_OP_BATCH` command lists (converts cleanly to [`BatchCmd`]).
@@ -940,6 +1212,7 @@ pub enum BatchOp {
     HcChain(HcChainArgs),
     GemmW8a8(GemmW8a8Args),
     Attn(AttnParams),
+    Dsa(DsaParams),
 }
 
 impl BatchOp {
@@ -951,6 +1224,7 @@ impl BatchOp {
             Self::HcChain(h) => Ok(BatchCmd::hc_chain(h)),
             Self::GemmW8a8(w) => Ok(BatchCmd::gemm_w8a8(w)),
             Self::Attn(a) => BatchCmd::try_attn(a),
+            Self::Dsa(d) => BatchCmd::try_dsa(d),
         }
     }
 
@@ -962,6 +1236,7 @@ impl BatchOp {
             Self::HcChain(h) => BatchCmd::hc_chain(h),
             Self::GemmW8a8(w) => BatchCmd::gemm_w8a8(w),
             Self::Attn(a) => BatchCmd::attn(a),
+            Self::Dsa(d) => BatchCmd::dsa(d),
         }
     }
 }
@@ -1137,6 +1412,14 @@ pub trait Backend: Send {
     fn supports_attn_v2(&mut self) -> bool {
         false
     }
+    /// Execute Phase 5G VTCM-resident FP16 HMX DeepSeek Sparse Attention (`OXN_OP_DSA = 25`).
+    fn dsa(&mut self, _session: usize, _d: &DsaParams) -> Result<GemmStats, String> {
+        Err("oxn: dsa unsupported by backend".into())
+    }
+    /// True when the loaded accelerator skeleton advertises `OXN_CAP_DSA` (`OXN_OP_DSA = 25`, bit 22).
+    fn supports_dsa(&mut self) -> bool {
+        false
+    }
     fn supports_w8a8_relu2(&mut self) -> bool {
         false
     }
@@ -1203,5 +1486,62 @@ mod attn_wire_tests {
 
         let bad_hkv = AttnParams { hkv: 256, ..base };
         assert!(bad_hkv.try_to_wire_args().is_err());
+    }
+
+    #[test]
+    fn dsa_wire_bounds_and_roundtrip() {
+        let base = DsaParams {
+            q_slot: 0,
+            q_off: 0,
+            kv_slot: 1,
+            k_off: 0,
+            v_off: 4096 * 256 * 2,
+            idxk_off: 4096 * 512 * 2,
+            idx_slot: 2,
+            idxq_off: 0,
+            proj_off: 4096 * 4 * 128 * 2,
+            o_slot: 3,
+            o_off: 0,
+            nq: 16,
+            nkv: 4096,
+            q_pos0: 4080,
+            top_k: DSA_TOPK,
+            flags: DsaFlags::CAUSAL,
+        };
+        let wire = base.try_to_wire_args().expect("valid DSA wire args");
+        assert_eq!(DsaParams::from_wire_args(&wire), base);
+        assert_eq!(base.to_wire_args(), wire);
+        assert!(BatchCmd::try_dsa(&base).is_ok());
+        assert_eq!(BatchOp::Dsa(base).to_cmd().a, wire);
+        assert_eq!(dsa_vtcm_bytes(16, true), 8_331_264);
+        assert!(dsa_vtcm_bytes(16, true) <= 8 * 1024 * 1024);
+
+        assert!(DsaParams { nq: 0, ..base }.try_to_wire_args().is_err());
+        assert!(DsaParams { nq: 4097, ..base }.try_to_wire_args().is_err());
+        assert!(DsaParams { nkv: 4097, ..base }.try_to_wire_args().is_err());
+        assert!(DsaParams {
+            q_pos0: 4081,
+            ..base
+        }
+        .try_to_wire_args()
+        .is_err());
+        assert!(DsaParams {
+            top_k: 1024,
+            ..base
+        }
+        .try_to_wire_args()
+        .is_err());
+        assert!(DsaParams {
+            flags: DsaFlags::NONE,
+            ..base
+        }
+        .try_to_wire_args()
+        .is_err());
+        assert!(DsaParams {
+            flags: DsaFlags(DSA_F_CAUSAL | 0x2),
+            ..base
+        }
+        .try_to_wire_args()
+        .is_err());
     }
 }
