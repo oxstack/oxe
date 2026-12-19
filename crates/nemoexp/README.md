@@ -182,7 +182,21 @@ with attention and the shared FFN. Their sum cannot be subtracted from
 backbone time to measure unexplained latency.
 With `OXE_NEMO_EXPERT_OVERLAP=1`, `expert_compute_ms` can also overlap
 `gdp_ms`, `dsa_ms`, and `shared_ffn_ns` for batches of up to eight rows.
-This CPU schedule is off by default pending Yoga A/B measurements.
+Only resident routes run during the mixer. Cold reads start at routing,
+then finish after the join. Both phases write by rank before a single
+ordered reduction. Set `OXE_NEMO_EXPERT_OVERLAP=auto` to time three pairs
+of schedules per session for each GDP/DSA and batch bucket (1, 2, 3–4,
+5–8). Each bucket tracks total prep and body wall time with EWMA weight
+0.2 and retries the other schedule every 64 observations.
+
+On Linux, `OXE_NEMO_SHORTCUT_LANE=1` enables overlap for one or two rows
+with four persistent workers on CPUs 8–11 and eight decode workers on
+0–7. With only CPUs 0–7 available the mixer uses 0–3 and the shortcut
+uses 4–7 during overlap. Larger batches and incompatible CPU layouts
+follow the ordinary overlap setting. Lane auto alone probes small batches.
+With overlap auto and the lane enabled, auto compares the ordinary
+schedule against lane overlap for small batches. Both settings default
+to off pending Yoga A/B measurements.
 
 The trunk MoE wall counters cover disjoint intervals. In tiled prefill,
 `moe_prep_wall_ns` measures the router and latent-down join per tile.

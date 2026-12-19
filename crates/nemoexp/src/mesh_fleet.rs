@@ -49,7 +49,7 @@ pub enum Mode {
     #[default]
     FromEnv,
 }
-use Mode::*;
+use self::Mode::*;
 
 fn env_plan(desc: &crate::descriptor::Descriptor) -> Result<FleetPlan> {
     let value = match std::env::var("OXE_NEMO_FLEET_OWNERSHIP") {
