@@ -198,14 +198,15 @@ struct Scratch {
     outputs: Vec<f32>,
 }
 impl Scratch {
-    fn outputs_only() -> Self {
+    fn panel(n: usize) -> Self {
         Self {
-            outputs: vec![0.; 80 * NANO.latent],
+            rows: vec![0.; n],
+            q: vec![[0; 32]; n / 32],
+            factors: vec![0.; n / 32],
             ..Self::default()
         }
     }
     fn new() -> Self {
-        let n = 10 * NANO.hidden;
         Self {
             down: (0..10)
                 .map(|_| Down {
@@ -214,10 +215,8 @@ impl Scratch {
                     zeros: 0,
                 })
                 .collect(),
-            rows: vec![0.; n],
-            q: vec![[0; 32]; n / 32],
-            factors: vec![0.; n / 32],
-            ..Self::outputs_only()
+            outputs: vec![0.; 10 * NANO.latent],
+            ..Self::panel(10 * NANO.hidden)
         }
     }
     fn project(&mut self, rate: Rate, w: &[u8], cols: usize, m: usize) {
@@ -351,6 +350,7 @@ impl Scratch {
         stats.expert_act_ns += start.elapsed().as_nanos();
     }
 
+    #[cfg(test)]
     fn expert(&mut self, rate: Rate, w: &[u8], cols: usize, hidden: usize, m: usize) -> u64 {
         let (up, down) = w.split_at(w.len() / 2);
         self.project(rate, up, cols, m);
@@ -459,6 +459,100 @@ pub fn convert_format(
     write_pack(&plan, output, target, format, source)
 }
 
+/// Validate the whole survey against the source before encoding any weights.
+pub fn convert_xray(
+    checkpoint: &Path,
+    output: &Path,
+    format: Format,
+    profile: &Path,
+) -> Result<()> {
+    let plan = Files::stq_source(checkpoint)?;
+    write_profile(&plan, output, format, profile, |k| {
+        plan.blocks[k / NANO.experts].1.experts[k % NANO.experts].raw()
+    })
+}
+
+fn write_profile(
+    plan: &Plan,
+    output: &Path,
+    format: Format,
+    profile: &Path,
+    source: impl Fn(usize) -> Result<Vec<u8>>,
+) -> Result<()> {
+    let rates = profile_rates(plan, profile)?;
+    write_records(plan, output, format, |k| Ok(rates[k]), source)
+}
+
+fn profile_rates(plan: &Plan, path: &Path) -> Result<Vec<Rate>> {
+    use serde::Deserialize;
+    #[derive(Deserialize)]
+    struct Profile {
+        version: u32,
+        checkpoint: String,
+        layers: Vec<Layer>,
+    }
+    #[derive(Deserialize)]
+    struct Layer {
+        layer: usize,
+        experts: Vec<Expert>,
+    }
+    #[derive(Deserialize)]
+    struct Expert {
+        expert_id: usize,
+        bucket: String,
+        bpw: f64,
+    }
+    let bytes = crate::weights::json(path, 16 << 20)?;
+    let mut profile: Profile = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("invalid xray profile {}: {e}", path.display()))?;
+    if profile.version != 1 {
+        return Err("unsupported xray profile version".into());
+    }
+    if profile.checkpoint
+        != blake3::Hash::from(plan.checkpoint_fingerprint)
+            .to_hex()
+            .as_str()
+    {
+        return Err("xray checkpoint fingerprint mismatch".into());
+    }
+    let layers = plan
+        .blocks
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, w))| !w.experts.is_empty());
+    if profile.layers.len() != layers.clone().count() {
+        return Err("xray routed layer count mismatch".into());
+    }
+    profile.layers.sort_unstable_by_key(|l| l.layer);
+    let mut rates = vec![Rate::TwoAndHalf; KEYS];
+    for ((block, (_, w)), mut layer) in layers.zip(profile.layers) {
+        if block != layer.layer || layer.experts.len() != w.experts.len() {
+            return Err(format!(
+                "xray layer ID or expert count mismatch at block {block}"
+            ));
+        }
+        layer.experts.sort_unstable_by_key(|e| e.expert_id);
+        for (id, expert) in layer.experts.into_iter().enumerate() {
+            if id != expert.expert_id {
+                return Err(format!(
+                    "missing or duplicate xray expert at block {block}, ID {id}"
+                ));
+            }
+            rates[block * NANO.experts + id] = match (expert.bucket.as_str(), expert.bpw) {
+                ("High", 3.0) => Rate::Three,
+                ("SafeUnknown", 2.5) => Rate::TwoAndHalf,
+                ("ForeignSpecialist", 2.0) => Rate::Two,
+                _ => {
+                    return Err(format!(
+                        "invalid xray bucket or bpw at block {block}, ID {id}"
+                    ))
+                }
+            };
+        }
+    }
+    Ok(rates)
+}
+
 /// Supply rates by (block, expert) from an external sensitivity profile.
 /// The callback must return a rate for every routed trunk and MTP record.
 pub fn convert_with_rates(
@@ -547,11 +641,61 @@ struct Entry {
     hash: [u8; 32],
     resident: Option<usize>,
 }
+// One M8 panel per concurrent job. The dense down projection reuses
+// the up panel, while sparse down needs separate output rows.
+struct Worker {
+    panel: Scratch,
+    zeros: u64,
+}
+impl Worker {
+    fn run(&mut self, rate: Rate, w: &[u8], ranks: &[usize], x: &[crate::Row]) {
+        let (up, down) = w.split_at(w.len() / 2);
+        let m = match ranks.len() {
+            1 => 1,
+            2..=4 => 4,
+            _ => 8,
+        };
+        let s = &mut self.panel;
+        for (dst, &rank) in s
+            .rows
+            .as_chunks_mut::<{ NANO.latent }>()
+            .0
+            .iter_mut()
+            .zip(ranks)
+        {
+            dst.copy_from_slice(&x[rank / 10]);
+        }
+        s.rows[ranks.len() * NANO.latent..m * NANO.latent].fill(0.);
+        s.project(rate, up, NANO.latent, m);
+        let h = &mut s.rows[..ranks.len() * NANO.hidden];
+        for v in &mut *h {
+            *v = mxfp4::squared_relu(*v);
+        }
+        self.zeros = if s.outputs.is_empty() {
+            let zeros = h.iter().filter(|&&v| v == 0.).count();
+            s.project(rate, down, NANO.hidden, m);
+            zeros as u64
+        } else {
+            sparse::project(rate, down, h, &mut s.outputs[..ranks.len() * NANO.latent])
+        };
+    }
+}
+
+type Job<'a> = (Rate, usize, &'a [usize]);
+
+// Includes the index, FIFO, single-token scratch and router buffers.
+// Each additional panel is at most 188 KiB plus its vector headers.
+pub(crate) fn reserve(workers: usize, tokens: usize) -> u64 {
+    (4 << 20) + (workers * (192 << 10) + tokens * 10 * (4 * NANO.latent + 8)) as u64
+}
+
 pub(crate) struct Store {
     file: File,
     entries: Vec<Option<Entry>>,
     scratch: Scratch,
-    columns: Vec<sparse::Worker>,
+    sparse: bool,
+    workers: Vec<Worker>,
+    order: Vec<usize>,
     fifo: std::collections::VecDeque<(usize, usize)>,
     cursor: usize,
     used: usize,
@@ -562,7 +706,16 @@ pub(crate) struct Store {
     count: usize,
 }
 impl Store {
-    pub(crate) fn open(path: &Path, plan: &mut Plan) -> Result<Self> {
+    #[cfg(test)]
+    fn open(path: &Path, plan: &mut Plan) -> Result<Self> {
+        Self::open_sized(path, plan, crate::dispatch::workers().clamp(4, 64), 64)
+    }
+    pub(crate) fn open_sized(
+        path: &Path,
+        plan: &mut Plan,
+        workers: usize,
+        tokens: usize,
+    ) -> Result<Self> {
         let mut file = File::open(path).map_err(io_error)?;
         let count = keys(plan).count();
         let mut h = vec![0; 40 + 33 * count];
@@ -604,22 +757,28 @@ impl Store {
         hash.update(&plan.fingerprint);
         hash.update(&checksum);
         plan.fingerprint = *hash.finalize().as_bytes();
-        // Keep the index, FIFO and panels inside open_stq's 4 MiB reserve.
-        // Sparse workers only share the rank-ordered output staging area.
         drop(h);
+        let mut scratch = if sparse {
+            Scratch::default()
+        } else {
+            Scratch::new()
+        };
+        scratch.outputs.resize(tokens * 10 * NANO.latent, 0.);
         Ok(Self {
             file,
             entries,
-            scratch: if sparse {
-                Scratch::outputs_only()
-            } else {
-                Scratch::new()
-            },
-            columns: if sparse {
-                (0..10).map(|_| sparse::Worker::new()).collect()
-            } else {
-                Vec::new()
-            },
+            scratch,
+            sparse,
+            order: Vec::with_capacity(tokens * 10),
+            workers: (0..workers)
+                .map(|_| {
+                    let mut panel = Scratch::panel(8 * NANO.hidden);
+                    if sparse {
+                        panel.outputs.resize(8 * NANO.latent, 0.);
+                    }
+                    Worker { panel, zeros: 0 }
+                })
+                .collect(),
             fifo: std::collections::VecDeque::with_capacity(count),
             cursor: 0,
             used: 0,
@@ -655,6 +814,16 @@ impl Store {
         self.cursor = 0;
         self.used = 0;
     }
+    // Both admission and scheduling must use exactly the same wrap boundary.
+    fn write_cursor(&self, capacity: usize, size: usize) -> usize {
+        let remaining = capacity - self.cursor % capacity;
+        if remaining < size {
+            self.cursor + remaining
+        } else {
+            self.cursor
+        }
+    }
+
     // FIFO byte ring. A wrap can leave a short unused suffix. Evict all
     // overlapping records before reading so a failed read cannot publish data.
     fn fetch(&mut self, k: usize, arena: &mut [u8]) -> Result<(Rate, usize)> {
@@ -670,11 +839,8 @@ impl Store {
         if self.cursor > usize::MAX - 2 * arena.len() {
             self.clear();
         }
-        let mut pos = self.cursor % arena.len();
-        if pos + size > arena.len() {
-            self.cursor += arena.len() - pos;
-            pos = 0;
-        }
+        self.cursor = self.write_cursor(arena.len(), size);
+        let pos = self.cursor % arena.len();
         while let Some(&(old, at)) = self.fifo.front() {
             if self.cursor + size - at <= arena.len() {
                 break;
@@ -687,11 +853,7 @@ impl Store {
         let e = self.entries[k].as_mut().unwrap();
         let dst = &mut arena[pos..pos + size];
         self.file.read_exact_at(dst, e.offset).map_err(io_error)?;
-        let (rows, columns) = dst.split_at(if self.columns.is_empty() {
-            size
-        } else {
-            size / 2
-        });
+        let (rows, columns) = dst.split_at(if !self.sparse { size } else { size / 2 });
         if blake3::hash(dst).as_bytes() != &e.hash
             || columns
                 .chunks_exact(rate.bytes() + 2)
@@ -743,8 +905,94 @@ impl Store {
         Ok(job)
     }
 
-    // Repeated experts share M4/M8 tiles across tokens. Also used as
-    // the serial reference for single-token decode in tests.
+    fn dispatch(
+        &mut self,
+        jobs: &[Job<'_>],
+        arena: &[u8],
+        x: &[crate::Row],
+        stats: &mut crate::stats::Stats,
+    ) {
+        let start = std::time::Instant::now();
+        let workers = &mut self.workers[..jobs.len()];
+        crate::dispatch::chunks(workers, 1, 1, |i, worker| {
+            let (rate, pos, ranks) = jobs[i];
+            worker[0].run(rate, &arena[pos..][..length(rate)], ranks, x);
+        });
+        stats.expert_decode_ns += start.elapsed().as_nanos();
+        for (worker, &(_, _, ranks)) in workers.iter().zip(jobs) {
+            stats.zeros += worker.zeros;
+            let rows = if self.sparse {
+                &worker.panel.outputs
+            } else {
+                &worker.panel.rows
+            };
+            for (&rank, row) in ranks
+                .iter()
+                .zip(rows.as_chunks::<{ NANO.latent }>().0.iter())
+            {
+                self.scratch.outputs[rank * NANO.latent..][..NANO.latent].copy_from_slice(row);
+            }
+        }
+    }
+
+    // A miss writes one contiguous range, possibly after wrapping. Complete
+    // any overlapping borrows before fetch can evict and overwrite them.
+    fn overlaps(&self, key: usize, capacity: usize, jobs: &[Job<'_>]) -> bool {
+        let Some(entry) = &self.entries[key] else {
+            return false;
+        };
+        if entry.resident.is_some() || jobs.is_empty() {
+            return false;
+        }
+        if self.cursor > usize::MAX - 2 * capacity {
+            return true;
+        }
+        let size = length(entry.rate);
+        let pos = self.write_cursor(capacity, size) % capacity;
+        jobs.iter()
+            .any(|&(rate, at, _)| pos < at + length(rate) && at < pos + size)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn wide(
+        &mut self,
+        arena: &mut [u8],
+        block: usize,
+        ids: &[usize],
+        order: &[usize],
+        x: &[crate::Row],
+        stats: &mut crate::stats::Stats,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<()> {
+        let mut jobs = [(Rate::Two, 0, &[][..]); 64];
+        let mut n = 0;
+        for ranks in order.chunk_by(|&i, &j| ids[i] == ids[j]) {
+            crate::graph::check_cancel(cancel)?;
+            let key = block * NANO.experts + ids[ranks[0]];
+            if self.overlaps(key, arena.len(), &jobs[..n]) {
+                self.dispatch(&jobs[..n], arena, x, stats);
+                n = 0;
+                crate::graph::check_cancel(cancel)?;
+            }
+            let (rate, pos) = self.lookup(key, arena, ranks.len(), stats)?;
+            for tile in ranks.chunks(8) {
+                jobs[n] = (rate, pos, tile);
+                n += 1;
+                if n == self.workers.len() {
+                    self.dispatch(&jobs[..n], arena, x, stats);
+                    n = 0;
+                    crate::graph::check_cancel(cancel)?;
+                }
+            }
+        }
+        if n != 0 {
+            self.dispatch(&jobs[..n], arena, x, stats);
+        }
+        Ok(())
+    }
+
+    // Independent serial reference for decode tests and benchmarks.
+    #[cfg(test)]
     fn grouped(
         &mut self,
         arena: &mut [u8],
@@ -805,62 +1053,63 @@ impl Store {
         stats: &mut crate::stats::Stats,
         cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<()> {
+        crate::graph::check_cancel(cancel)?;
+        let count = latent.len() * 10;
+        if count > self.scratch.outputs.len() / NANO.latent {
+            return Err("STQ batch exceeds reserved workspace".into());
+        }
+        let group = &ids[..count];
+        stats.activations += (count * NANO.hidden) as u64;
+        if !self.sparse && latent.len() == 1 {
+            let s = &mut self.scratch;
+            s.rows[..NANO.latent].copy_from_slice(&latent[0]);
+            s.prepare::<1>(NANO.latent);
+            // Finish all borrowed records before a miss can wrap the
+            // ring and overwrite one. Hits never move the FIFO cursor.
+            let mut jobs = [(Rate::Two, 0); 10];
+            let mut first = 0;
+            for (i, &id) in group.iter().enumerate() {
+                let key = block * NANO.experts + id;
+                if i > first
+                    && self.entries[key]
+                        .as_ref()
+                        .is_none_or(|e| e.resident.is_none())
+                {
+                    self.scratch.decode(&jobs[first..i], arena, first, stats);
+                    first = i;
+                }
+                jobs[i] = self.lookup(key, arena, 1, stats)?;
+            }
+            self.scratch.decode(&jobs[first..], arena, first, stats);
+        } else {
+            let mut order = std::mem::take(&mut self.order);
+            order.clear();
+            order.extend(0..count);
+            order.sort_unstable_by_key(|&i| group[i]);
+            let result = self.wide(arena, block, group, &order, latent, stats, cancel);
+            self.order = order;
+            result?;
+        }
         for_each_group(latent, cancel, |batch, x| {
-            let start = batch * 80;
-            let group = &ids[start..][..x.len() * 10];
-            stats.activations += (group.len() * NANO.hidden) as u64;
-            if !self.columns.is_empty() {
-                self.sparse_group(arena, block, group, x, stats)?;
-                for (token, dst) in sum[batch * 8..][..x.len()].iter_mut().enumerate() {
-                    let mut rotated = [0.; NANO.latent];
-                    for rank in token * 10..token * 10 + 10 {
-                        let row = &self.scratch.outputs[rank * NANO.latent..][..NANO.latent];
-                        for (a, v) in rotated.iter_mut().zip(row) {
-                            *a += weights[start + rank] * v;
-                        }
+            for (token, dst) in sum[batch * 8..][..x.len()].iter_mut().enumerate() {
+                let mut rotated = [0.; NANO.latent];
+                let acc = if self.sparse {
+                    &mut rotated[..]
+                } else {
+                    &mut dst[..]
+                };
+                let first = (batch * 8 + token) * 10;
+                for (rank, &weight) in weights[first..][..10].iter().enumerate() {
+                    let row = &self.scratch.outputs[(first + rank) * NANO.latent..][..NANO.latent];
+                    for (a, v) in acc.iter_mut().zip(row) {
+                        *a += weight * v;
                     }
+                }
+                if self.sparse {
                     rotation::inverse(&mut rotated);
                     for (a, v) in dst.iter_mut().zip(rotated) {
                         *a += v;
                     }
-                }
-                return Ok(());
-            }
-            if x.len() == 1 {
-                let s = &mut self.scratch;
-                s.rows[..NANO.latent].copy_from_slice(&x[0]);
-                s.prepare::<1>(NANO.latent);
-                // Finish all borrowed records before a miss can wrap the
-                // ring and overwrite one. Hits never move the FIFO cursor.
-                let mut jobs = [(Rate::Two, 0); 10];
-                let mut first = 0;
-                for (i, &id) in group.iter().enumerate() {
-                    let key = block * NANO.experts + id;
-                    if i > first
-                        && self.entries[key]
-                            .as_ref()
-                            .is_none_or(|e| e.resident.is_none())
-                    {
-                        self.scratch.decode(&jobs[first..i], arena, first, stats);
-                        first = i;
-                    }
-                    jobs[i] = self.lookup(key, arena, 1, stats)?;
-                }
-                self.scratch.decode(&jobs[first..], arena, first, stats);
-            } else {
-                self.grouped(arena, block, group, x, stats)?;
-            }
-            for (i, row) in self
-                .scratch
-                .outputs
-                .as_chunks::<{ NANO.latent }>()
-                .0
-                .iter()
-                .take(group.len())
-                .enumerate()
-            {
-                for (dst, v) in sum[batch * 8 + i / 10].iter_mut().zip(row) {
-                    *dst += weights[start + i] * v;
                 }
             }
             Ok(())

@@ -975,6 +975,17 @@ impl DecodeScratch {
         }
     }
 
+    // STQ can reuse the router and rank reduction buffers beyond M8.
+    // The MXFP4 projection panels themselves stay at their original width.
+    pub(crate) fn reserve_stq(&mut self, s: crate::Shape) {
+        let rows = crate::MAX_VERIFY_ROWS + 1;
+        self.routes.0.reserve(rows * 10);
+        self.routes.1.reserve(rows * 10);
+        self.router.0.reserve(rows * s.experts);
+        self.spare.reserve(rows);
+        self.sum.resize_with(rows, || vec![0.; s.latent]);
+    }
+
     pub fn reset_sum(&mut self, n: usize) {
         while self.sum.len() > n {
             self.spare.push(self.sum.pop().unwrap());

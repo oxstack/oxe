@@ -4579,3 +4579,30 @@ fn masked_draft_cannot_suppress_target_winner() {
         assert!(spec.bank == plain.bank);
     }
 }
+
+#[cfg(test)]
+pub(crate) fn stq_survey() -> (Plan, serde_json::Value) {
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    let mut engine = model_with_depth(dir.path(), 256, Bf16, 0);
+    let mut probes: Vec<_> = (0..5).map(|i| (i, vec![1])).collect();
+    probes.extend([(5, vec![4; 12]), (6, vec![5; 12])]);
+    let survey = xray::survey(&mut engine, &probes).unwrap();
+    let (files, desc) = weights::Files::open(dir.path()).unwrap();
+    let plan = files.plan(&desc, S, false, Q8).unwrap();
+    let profile = xray::report(
+        survey,
+        blake3::Hash::from(engine.shared().plan.checkpoint_fingerprint)
+            .to_hex()
+            .to_string(),
+        Bf16.name(),
+        [1, 1, 1, 1, 1, 12, 12, 0],
+        xray::builtin(),
+        xray::Thresholds {
+            purity: 0.92,
+            max_keep_mass: 0.001,
+        },
+    )
+    .unwrap();
+    (plan, profile)
+}

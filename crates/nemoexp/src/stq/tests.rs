@@ -191,29 +191,7 @@ fn check_routes(format: Format) {
     let keys: Vec<_> = keys(&plan).collect();
     assert_eq!(keys.len(), 12);
     let original = plan.fingerprint;
-    let mut h = header(&plan);
-    if format == Format::Stq2 {
-        h[..8].copy_from_slice(MAGIC2);
-    }
-    let mut payload = Vec::new();
-    for i in 0..12 {
-        let r = RATES[i % 3];
-        let mut bytes = vec![0; length(r)];
-        for tile in bytes.chunks_exact_mut(r.tile()) {
-            tile[..8].copy_from_slice(&f16::from_f32(0.0001).to_le_bytes().repeat(4));
-            tile[8..].fill(i as u8);
-        }
-        if format == Format::Stq2 {
-            for tile in bytes[length(r) / 2..].chunks_exact_mut(r.bytes() + 2) {
-                tile[..2].copy_from_slice(&f16::from_f32(0.0001).to_le_bytes());
-                tile[2..].fill(i as u8);
-            }
-        }
-        h.push(r as u8);
-        h.extend(blake3::hash(&bytes).as_bytes());
-        payload.extend(bytes);
-    }
-    h.extend(blake3::hash(&h).as_bytes());
+    let (h, payload) = fixture(&plan, format);
     let mut file = tempfile::NamedTempFile::new().unwrap();
     file.write_all(&h).unwrap();
     assert!(Store::open(file.path(), &mut plan).is_err());
@@ -437,7 +415,9 @@ impl Store {
                 })
                 .collect(),
             scratch: Scratch::new(),
-            columns: Vec::new(),
+            sparse: false,
+            workers: Vec::new(),
+            order: Vec::new(),
             fifo: Default::default(),
             cursor: 0,
             used: 0,
@@ -862,4 +842,294 @@ fn cancellation_stops_before_next_stq_group() {
     });
     assert_eq!(result.unwrap_err(), "[cancelled] Nano prefill");
     assert_eq!(completed, 8);
+}
+
+#[test]
+fn xray_round_trip() {
+    use serde_json::json;
+    let (mut plan, mut doc) = crate::engine::mini::stq_survey();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("xray.json");
+    let read = |plan: &Plan, value: &serde_json::Value| {
+        std::fs::write(&path, serde_json::to_vec(value).unwrap()).unwrap();
+        profile_rates(plan, &path)
+    };
+    let rates = read(&plan, &doc).unwrap();
+    let mut examples = Vec::new();
+    for layer in doc["layers"].as_array().unwrap() {
+        let block = layer["layer"].as_u64().unwrap() as usize;
+        for row in layer["experts"].as_array().unwrap() {
+            let id = row["expert_id"].as_u64().unwrap() as usize;
+            let rate = rates[block * NANO.experts + id];
+            assert_eq!(rate as u8 as f64, row["bpw"].as_f64().unwrap() * 2.);
+            if !examples.iter().any(|(r, _)| *r == rate) {
+                examples.push((rate, row.clone()));
+            }
+        }
+    }
+    assert_eq!(examples.len(), 3);
+    for (pointer, bad) in [
+        ("/version", json!(2)),
+        ("/checkpoint", json!("other")),
+        ("/layers", json!([])),
+        ("/layers/0/layer", json!(40)),
+        ("/layers/0/experts", json!([])),
+        ("/layers/0/experts/0/expert_id", json!(1)),
+        ("/layers/0/experts/0/bucket", json!("Delete")),
+        ("/layers/0/experts/0/bpw", json!(2.25)),
+    ] {
+        let field = doc.pointer_mut(pointer).unwrap();
+        let original = std::mem::replace(field, bad);
+        assert!(read(&plan, &doc).is_err(), "{pointer}");
+        *doc.pointer_mut(pointer).unwrap() = original;
+    }
+    std::fs::write(&path, b"{").unwrap();
+    assert!(profile_rates(&plan, &path).is_err());
+
+    // Mini has small tensors. Pack one real-width route with examples
+    // of each surveyed bucket and synthetic MXFP4 source matrices.
+    let block = keys(&plan).next().unwrap() / NANO.experts;
+    for (i, (_, w)) in plan.blocks.iter_mut().enumerate() {
+        w.experts.truncate(if i == block { 10 } else { 0 });
+    }
+    let rows: Vec<_> = (0..10)
+        .rev()
+        .map(|id| {
+            let mut row = examples[id % 3].1.clone();
+            row["expert_id"] = json!(id);
+            row
+        })
+        .collect();
+    doc["layers"] = json!([{"layer":block, "experts":rows}]);
+    std::fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
+    let pack = dir.path().join("mixed.oxstq");
+    write_profile(&plan, &pack, Format::Stq2, &path, |k| {
+        Ok(synthetic(
+            &mut (k as u32 + 1),
+            NANO.latent,
+            NANO.hidden,
+            0.25,
+        ))
+    })
+    .unwrap();
+    let mut store = Store::open(&pack, &mut plan).unwrap();
+    for (id, k) in keys(&plan).enumerate() {
+        assert_eq!(store.entries[k].as_ref().unwrap().rate, examples[id % 3].0);
+    }
+    let file = File::options().write(true).open(&pack).unwrap();
+    let index = examples.iter().position(|(r, _)| *r == Rate::Two).unwrap();
+    file.write_all_at(&[Rate::TwoAndHalf as u8], 40 + 33 * index as u64)
+        .unwrap();
+    assert!(matches!(Store::open(&pack,&mut plan),Err(e) if e.contains("header")));
+    file.write_all_at(&[Rate::Two as u8], 40 + 33 * index as u64)
+        .unwrap();
+    let mut arena = vec![0; store.payload_bytes()];
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .unwrap()
+        .install(|| check_batch(&mut store, &mut arena, block, 5, false));
+}
+
+fn check_batch(store: &mut Store, arena: &mut [u8], block: usize, n: usize, sliced: bool) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let mut ids = [7, 0, 2, 4, 3, 9, 8, 1, 6, 5].repeat(n);
+    for (i, route) in ids.as_chunks_mut::<10>().0.iter_mut().enumerate() {
+        route.rotate_left(i % 7);
+    }
+    let weights: Vec<_> = (0..10 * n)
+        .map(|i| (1 + i % 70 % 13) as f32 / 17.)
+        .collect();
+    let x: Vec<crate::Row> = (0..n)
+        .map(|i| {
+            (0..NANO.latent)
+                .map(|j| ((i + j) % 7) as f32 / 10.)
+                .collect()
+        })
+        .collect();
+    let mut actual = vec![vec![0.; NANO.latent]; n];
+    let mut reference = actual.clone();
+    let mut stats = crate::stats::Stats {
+        prefilling: true,
+        ..Default::default()
+    };
+    let cancel = AtomicBool::new(true);
+    store.clear();
+    assert!(store
+        .run(
+            arena,
+            block,
+            &ids,
+            &weights,
+            &x,
+            &mut actual,
+            &mut stats,
+            Some(&cancel)
+        )
+        .is_err());
+    assert_eq!(stats.routes, 0);
+    cancel.store(false, Ordering::Relaxed);
+    let before = local_count();
+    store
+        .run(
+            arena,
+            block,
+            &ids,
+            &weights,
+            &x,
+            &mut actual,
+            &mut stats,
+            Some(&cancel),
+        )
+        .unwrap();
+    assert_eq!(before, local_count());
+    assert_eq!(stats.prefill_misses, 10);
+    assert_eq!(stats.routes, n as u64 * 10);
+    store.clear();
+    let mut baseline = crate::stats::Stats {
+        prefilling: true,
+        ..Default::default()
+    };
+    let width = if sliced { 8 } else { 1 };
+    let serial = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+    serial.install(|| {
+        for i in (0..n).step_by(width) {
+            store
+                .run(
+                    arena,
+                    block,
+                    &ids[i * 10..],
+                    &weights[i * 10..],
+                    &x[i..i + width],
+                    &mut reference[i..i + width],
+                    &mut baseline,
+                    None,
+                )
+                .unwrap();
+        }
+    });
+    if sliced {
+        assert_eq!(baseline.prefill_misses, 10 * (n as u64 / 8));
+        println!(
+            "STQ sparse={} M={n} misses sliced={} grouped={}",
+            store.sparse, baseline.prefill_misses, stats.prefill_misses
+        );
+    }
+    // Reuse the resident payloads for a warm pass at verifier width.
+    if !sliced {
+        let mut warm = vec![vec![0.; NANO.latent]; n];
+        let before = local_count();
+        store
+            .run(
+                arena, block, &ids, &weights, &x, &mut warm, &mut stats, None,
+            )
+            .unwrap();
+        assert_eq!(before, local_count());
+        assert_eq!(stats.hits, n as u64 * 10);
+        assert_eq!(warm, actual);
+    }
+    for (a, b) in actual.iter().flatten().zip(reference.iter().flatten()) {
+        assert!(a.is_finite());
+        assert_eq!(a.to_bits(), b.to_bits());
+    }
+}
+
+fn fixture(plan: &Plan, format: Format) -> (Vec<u8>, Vec<u8>) {
+    let mut h = header(plan);
+    if format == Format::Stq2 {
+        h[..8].copy_from_slice(MAGIC2);
+    }
+    let mut payload = Vec::new();
+    for i in 0..12 {
+        let r = RATES[i % 3];
+        let mut bytes = vec![0; length(r)];
+        for tile in bytes.chunks_exact_mut(r.tile()) {
+            tile[..8].copy_from_slice(&f16::from_f32(0.0001).to_le_bytes().repeat(4));
+            tile[8..].fill(i as u8);
+        }
+        if format == Format::Stq2 {
+            for tile in bytes[length(r) / 2..].chunks_exact_mut(r.bytes() + 2) {
+                tile[..2].copy_from_slice(&f16::from_f32(0.0001).to_le_bytes());
+                tile[2..].fill(i as u8);
+            }
+        }
+        h.push(r as u8);
+        h.extend(blake3::hash(&bytes).as_bytes());
+        payload.extend(bytes);
+    }
+    h.extend(blake3::hash(&h).as_bytes());
+    (h, payload)
+}
+
+fn fixture_store(format: Format) -> (Store, usize) {
+    let mut plan = crate::engine::mini::stq_plan();
+    let block = keys(&plan).next().unwrap() / NANO.experts;
+    let (h, payload) = fixture(&plan, format);
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    file.write_all(&h).unwrap();
+    file.write_all(&payload).unwrap();
+    let store = Store::open(file.path(), &mut plan).unwrap();
+    (store, block)
+}
+
+#[test]
+fn wide_routes() {
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .unwrap()
+        .install(|| {
+            for format in [Format::Stq1, Format::Stq2] {
+                let (mut store, block) = fixture_store(format);
+                let mut arena = vec![0; length(Rate::Three) * 3];
+                for n in [24, 64] {
+                    check_batch(&mut store, &mut arena, block, n, true);
+                }
+            }
+        });
+}
+
+#[test]
+#[ignore = "run alone for process-wide allocation counts"]
+fn warm_wide_allocations() {
+    use crate::test_alloc::{ACTIVE, COUNT};
+    use std::sync::atomic::Ordering::Relaxed;
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .unwrap()
+        .install(|| {
+            for format in [Format::Stq1, Format::Stq2] {
+                let (mut store, block) = fixture_store(format);
+                let mut arena = vec![0; store.payload_bytes()];
+                let ids = [7, 0, 2, 4, 3, 9, 8, 1, 6, 5].repeat(25);
+                let latent = vec![vec![0.1; NANO.latent]; 25];
+                let mut sum = vec![vec![0.; NANO.latent]; 25];
+                for n in [1, 24, 25] {
+                    let mut stats = crate::stats::Stats::default();
+                    COUNT.store(0, Relaxed);
+                    ACTIVE.store(n > 1, Relaxed);
+                    store
+                        .run(
+                            &mut arena,
+                            block,
+                            &ids,
+                            &[0.1; 250],
+                            &latent[..n],
+                            &mut sum[..n],
+                            &mut stats,
+                            None,
+                        )
+                        .unwrap();
+                    ACTIVE.store(false, Relaxed);
+                    if n > 1 {
+                        assert_eq!(stats.misses, 0);
+                        assert_eq!(COUNT.load(Relaxed), 0);
+                    }
+                }
+            }
+        });
 }
