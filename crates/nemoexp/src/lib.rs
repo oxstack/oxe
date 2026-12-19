@@ -2,6 +2,7 @@
 mod affinity;
 mod cache;
 pub mod descriptor;
+mod dispatch;
 mod engine;
 pub mod fp8_e4m3;
 pub mod gdp_ref;
@@ -17,9 +18,17 @@ mod rotation;
 mod stats;
 mod weights;
 #[cfg(feature = "testkit")]
-pub use engine::mini::mini_engine;
-pub use engine::{prefill_batch, Engine, NemoSession, NemoShared, PrefixStore, Snapshot};
+pub use engine::mini::{mini_copy_engine, mini_engine};
+pub use engine::{
+    prefill_batch, Engine, NemoSession, NemoShared, PrefixStore, Snapshot, MAX_VERIFY_ROWS,
+};
 pub use weights::{inspect, inspect_with_env, is_directory, KV_BYTES, RESERVE};
+
+/// Check a Linux CPU list with the same bounds and range rules as Nano affinity.
+#[cfg(target_os = "linux")]
+pub fn validate_cpu_list(value: &str) -> Result<()> {
+    affinity::Mask::parse(value).map(|_| ())
+}
 
 type Result<T> = std::result::Result<T, String>;
 type Row = Vec<f32>;

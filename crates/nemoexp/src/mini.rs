@@ -425,6 +425,42 @@ pub fn mini_engine() -> Engine {
     model(dir.path(), 256, Bf16)
 }
 
+/// A real miniature trunk with a cyclic next-token head for server stop tests.
+#[cfg(feature = "testkit")]
+pub fn mini_copy_engine() -> Engine {
+    let dir = tempfile::tempdir().unwrap();
+    let mut st = fixtures().0;
+    // Preserve the cyclic embedding across the residual stream while
+    // retaining nonzero contributions from every mixer and expert.
+    for (key, (_, _, bytes)) in &mut st {
+        if key.ends_with("retention_logit") {
+            *bytes = floats(&[8.; 3]);
+        } else if key.ends_with("write_logit") {
+            *bytes = floats(&[-5.; 3]);
+        }
+    }
+    for (key, shift) in [("tok_embeddings.weight", 0), ("output.weight", S.vocab - 1)] {
+        let bytes = &mut st.get_mut(key).unwrap().2;
+        bytes.fill(0);
+        for i in 0..S.vocab {
+            let start = 2 * (i * S.d + (i + shift) % S.vocab);
+            bytes[start..start + 2].copy_from_slice(&half::bf16::ONE.to_le_bytes());
+        }
+    }
+    write_st(dir.path(), st);
+    let (f, d) = weights::Files::open(dir.path()).unwrap();
+    Engine::new(
+        (f.plan(&d, S, true, Bf16).unwrap(), 464),
+        S,
+        96,
+        23,
+        pool(&[]).unwrap(),
+        false,
+        || Some(u64::MAX),
+    )
+    .unwrap()
+}
+
 fn model(path: &Path, slots: usize, compact: DenseQuantMode) -> Engine {
     model_with_depth(path, slots, compact, INITIAL_DEPTH)
 }
@@ -759,11 +795,60 @@ fn decode_batch_interleaved_exact_checkpoints() {
     }
 }
 
+#[cfg(test)]
+fn enable_mini_shortlist(e: &mut Engine) {
+    let head = AdaptiveDraftShortlist::eligible_head(&e.graph.shared.plan).unwrap();
+    e.adaptive = AdaptiveDraftShortlist::with_budget(head, 8).unwrap();
+}
+
+#[test]
+fn decode_batch_updates_each_adaptive_shortlist() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut tensors, _) = fixtures();
+    // One replaceable group per lane. Lane 0 needs the committed token,
+    // lane 1 needs the verifier winner. Swapping rows must fail this test.
+    let bf16 = |x: f32| half::bf16::from_f32(x).to_le_bytes();
+    let embeddings = &mut tensors.get_mut("tok_embeddings.weight").unwrap().2;
+    *embeddings = bf16(1.).repeat(S.vocab * S.d);
+    embeddings[8 * S.d * 2..9 * S.d * 2].copy_from_slice(&bf16(-1.).repeat(S.d));
+    let head = &mut tensors.get_mut("output.weight").unwrap().2;
+    head.fill(0);
+    head[12 * S.d * 2..13 * S.d * 2].copy_from_slice(&bf16(1.).repeat(S.d));
+    write_st(dir.path(), tensors);
+    let mut a = model(dir.path(), 256, Q8);
+    let mut b = a.shared().new_session().unwrap();
+    let mut lanes = [&mut a, &mut b];
+    for e in &mut lanes {
+        enable_mini_shortlist(e);
+    }
+    let tokens = [8, 1];
+    let rows = Engine::decode_batch(&mut lanes, &tokens).unwrap();
+    for (i, e) in lanes.into_iter().enumerate() {
+        let mut plain = e.shared().new_session().unwrap();
+        plain.adaptive = None;
+        assert_eq!(bits(&rows[i]), bits(&plain.decode(tokens[i]).unwrap()));
+        assert_eq!(winner(&rows[i]), [0, 12][i]);
+        let list = e.adaptive.as_ref().unwrap();
+        assert_eq!(list.contains(8), i == 0);
+        assert_eq!(list.contains(12), i == 1);
+    }
+}
+
+#[test]
+fn fleet_output_partition_bypasses_adaptive_shortlist() {
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    let (files, desc) = weights::Files::open(dir.path()).unwrap();
+    let plan = files.partition(&desc, S, true, Q8, 20..41, None).unwrap();
+    assert!(plan.root.m["output"].supports_subset());
+    assert!(AdaptiveDraftShortlist::eligible_head(&plan).is_none());
+}
+
 #[test]
 fn decode_batch_late_failure_keeps_rewind() {
     let dir = tempfile::tempdir().unwrap();
     write_st(dir.path(), fixtures().0);
-    let mut a = model(dir.path(), 256, Bf16);
+    let mut a = model(dir.path(), 256, Q8);
     a.prefill(&[2, 3]).unwrap();
     a.burst(4, &[5], 1).unwrap();
     // Force an error after all mixers have updated their candidate state.
@@ -775,14 +860,19 @@ fn decode_batch_late_failure_keeps_rewind() {
         .get_mut("output_norm")
         .unwrap()[0] = f32::NAN;
     let mut b = a.shared().new_session().unwrap();
+    for e in [&mut a, &mut b] {
+        enable_mini_shortlist(e);
+    }
     let before = a.snapshot();
-    let err = Engine::decode_batch(&mut [&mut a, &mut b], &[6, 7]).unwrap_err();
+    let err = Engine::decode_batch(&mut [&mut a, &mut b], &[8, 12]).unwrap_err();
+    assert!(!a.adaptive.as_ref().unwrap().contains(8));
+    assert!(!b.adaptive.as_ref().unwrap().contains(12));
     assert!(err.contains("nonfinite"), "{err}");
     assert_eq!(a.tokens(), before.tokens());
     assert!(a.bank == before.gdp);
     assert!(b.tokens().is_empty() && b.graph.kv.iter().all(crate::graph::Kv::is_empty));
     a.rewind(0).unwrap();
-    let mut reference = model(dir.path(), 256, Bf16);
+    let mut reference = model(dir.path(), 256, Q8);
     reference.prefill(&[2, 3]).unwrap();
     assert!(a.bank == reference.bank && a.graph.kv == reference.graph.kv);
 }
@@ -963,8 +1053,8 @@ fn cold_winner_rejects_hot_proposal() {
     assert!(extra.is_empty());
     assert_eq!(e.counters(), (3, 0));
     assert_eq!(e.graph.stats.first_reject_outside_draft_vocab, 1);
-    assert_eq!(e.graph.stats.proposals, [1; 3]);
-    assert_eq!(e.graph.stats.accepts, [0; 3]);
+    assert_eq!(e.graph.stats.proposals, [1, 1, 1, 0, 0, 0, 0]);
+    assert_eq!(e.graph.stats.accepts, [0; 7]);
     assert_eq!(winner(&rows[0]), 15);
     assert_eq!(bits(&rows[0]), bits(&plain.prefill(&[0]).unwrap()));
     assert!(e.bank == plain.bank);
@@ -1507,7 +1597,7 @@ fn zero_depth_skips_mtp_and_recycles_logits() {
         assert_eq!(plain.graph.stats.shared_ffn, [0, 0]);
         assert!(spec.graph.stats.shared_ffn[1] > 0 && spec.graph.stats.dense_ffn[1] > 0);
         assert!(spec.graph.stats.outside >= spec.graph.stats.head);
-        assert_eq!(spec.graph.stats.accepts, [1; 3]);
+        assert_eq!(spec.graph.stats.accepts, [1, 1, 1, 0, 0, 0, 0]);
         spec.rewind(1).unwrap();
         assert_eq!(spec.graph.stats.committed, 5);
     }
@@ -1663,7 +1753,7 @@ fn persistent_continuation_plain_and_mtp() {
                 let rows = if depth == 0 {
                     vec![e.decode(token).unwrap()]
                 } else {
-                    let (extra, rows) = e.burst(token, &[], depth).unwrap();
+                    let (extra, rows) = e.burst(token, &[], depth.min(7 - out.len())).unwrap();
                     assert_eq!(rows.len(), extra.len() + 1);
                     rows
                 };
@@ -1945,8 +2035,8 @@ fn fused_verify_and_rewind_match_serial_state() {
         assert_eq!(extra, vec![0; 3 + accepted]);
         assert_eq!(rows.len(), 4 + accepted);
         let stats = &spec.graph.stats;
-        assert_eq!(stats.proposals, [1; 3]);
-        assert_eq!(stats.accepts, [1; 3]);
+        assert_eq!(stats.proposals, [1, 1, 1, 0, 0, 0, 0]);
+        assert_eq!(stats.accepts, [1, 1, 1, 0, 0, 0, 0]);
         assert_eq!(stats.fused_mtp_sam_drafts, 4);
         assert_eq!(stats.fused_mtp_sam_accepted, accepted as u64);
         let mut plain = spec.shared().new_session().unwrap();
@@ -1997,6 +2087,7 @@ fn fused_rejection_inside_mtp_discards_copy() {
     let mut spec = model(&gg, 464, Bf16);
     let mut plain = spec.shared().new_session().unwrap();
     spec.draft_vocab = 1;
+    spec.graph.stats.detail = true;
     spec.prefill(&prompt).unwrap();
     plain.prefill(&prompt).unwrap();
     let (extra, rows) = spec.burst_with_tail(7, &[], 7, |_, _| vec![0; 4]).unwrap();
@@ -2006,11 +2097,22 @@ fn fused_rejection_inside_mtp_discards_copy() {
     assert_eq!(bits(&rows[0]), bits(&plain.decode(7).unwrap()));
     assert_eq!(bits(&rows[1]), bits(&plain.decode(0).unwrap()));
     assert_eq!(winner(&rows[1]), 1);
-    // The chosen depth now depends on wall time. Only the first two
-    // MTP proposals were tested, regardless of the discarded copy tail.
-    assert_eq!(spec.control.acceptance(), Some(0.5));
-    plain.depth = spec.depth;
-    assert!(checkpoint(&spec) == checkpoint(&plain));
+    assert_eq!(spec.graph.stats.verified[..3], [1, 1, 0]);
+    plain.draft_vocab = 1;
+    assert_serial_and_next_draft(&mut spec, &mut plain);
+    // Rewind to the hidden state where the next zero loses at the root.
+    spec.rewind(1).unwrap();
+    plain.reset();
+    plain.prefill(&prompt).unwrap();
+    plain.decode(7).unwrap();
+    assert_serial_and_next_draft(&mut spec, &mut plain);
+    // Exercise full rejection independently of machine-specific timing.
+    spec.control = Default::default();
+    let (extra, rows) = spec.burst(0, &[], 3).unwrap();
+    assert!(extra.is_empty());
+    assert_eq!(spec.graph.stats.drafted, 6);
+    assert_eq!(bits(&rows[0]), bits(&plain.decode(0).unwrap()));
+    assert_serial_and_next_draft(&mut spec, &mut plain);
     assert_eq!(
         bits(&spec.decode(1).unwrap()),
         bits(&plain.decode(1).unwrap())
@@ -2026,10 +2128,11 @@ fn fused_tail_skips_uncertain_prefix_and_pure_copy() {
     write_gg(&gg, tensors);
     let mut spec = model(&gg, 80, Bf16);
     spec.draft_vocab = 2;
-    spec.draft_conf = 0.4;
+    spec.draft_conf = Some(0.4);
     spec.prefill(&[3, 4, 5]).unwrap();
     for depth in [1, 3] {
         // At p=0.5 the first proposal clears the neural gate alone.
+        spec.control = Default::default();
         spec.depth = depth;
         let (extra, _) = spec
             .burst_with_tail(0, &[], 7, |_, _| panic!("weak prefix"))
@@ -2403,7 +2506,8 @@ fn expert_overlap_read_error_resets_session() {
     use crate::cache::{Source, Span};
     let dir = tempfile::tempdir().unwrap();
     write_st(dir.path(), fixtures().0);
-    let mut e = overlap_model(dir.path(), Q8, 80, 4, true);
+    let mut e = overlap_model(dir.path(), Q8, 100, 4, true);
+    Arc::get_mut(&mut e.graph.shared).unwrap().prefix_enabled = true;
     let mut plain = overlap_model(dir.path(), Q8, 80, 4, false);
     // Give only the first routed block a short file after span validation.
     let path = dir.path().join("short");
@@ -2425,6 +2529,15 @@ fn expert_overlap_read_error_resets_session() {
     assert!(e.decode(1).is_err());
     assert!(e.tokens().is_empty() && e.last.is_empty());
     assert!(e.bank == plain.bank && e.graph.kv == plain.graph.kv);
+    // Load a nonempty base without warming the broken routed block.
+    plain.prefill(&[1, 2]).unwrap();
+    let before = checkpoint(&plain);
+    e.load_state(&mut before.as_slice(), 2).unwrap();
+    assert!(e.burst(0, &[0], 1).is_err());
+    assert!(e.graph.prefix1.is_some());
+    assert!(checkpoint(&e) == before);
+    e.reset();
+    plain.reset();
     Arc::get_mut(&mut e.graph.shared).unwrap().plan.blocks[block]
         .1
         .experts = saved;
@@ -3205,4 +3318,697 @@ fn prefix_legacy_corruption_fallback_and_lru() {
 pub(super) fn stage_fixture(path: &Path) -> Engine {
     write_gg(path, fixtures().1);
     model(path, 464, Bf16)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn spin_decode_matches_rayon_and_burst_bits() {
+    let cpus = sched::online_allowed_cpus();
+    if cpus.len() < 2 {
+        return;
+    }
+    let cpus = &cpus[..4.min(cpus.len())];
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    for mode in [Bf16, Q8, Q45Had] {
+        let [mut a, mut b] =
+            [cpus.len(), 1].map(|n| overlap_model(dir.path(), mode, 464, n, false));
+        b.graph
+            .shared
+            .pool
+            .install(|| crate::dispatch::start(cpus).unwrap());
+        let prompt = [1, 3, 4, 6];
+        assert_eq!(
+            bits(&a.prefill(&prompt).unwrap()),
+            bits(&b.prefill(&prompt).unwrap())
+        );
+        assert_eq!(bits(&a.decode(2).unwrap()), bits(&b.decode(2).unwrap()));
+        for copy in [&[][..], &[0; 7], &[0, 1, 0, 0]] {
+            let burst = |e: &mut Engine| {
+                let (tokens, rows) = e.burst(0, copy, 7).unwrap();
+                (tokens, rows.iter().map(bits).collect::<Vec<_>>())
+            };
+            assert_eq!(burst(&mut a), burst(&mut b));
+            assert_overlap_state(&a, &b);
+        }
+    }
+}
+#[test]
+fn subset_head_matches_full_bits_and_ties() {
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    for mode in [Q8, Q4HadHead, Q45Had] {
+        let e = model(dir.path(), 80, mode);
+        let head = &e.graph.shared.plan.root.m["output"];
+        assert!(head.supports_subset());
+        let mut scratch = weights::SubsetScratch::new(S.d, 8);
+        let mut list = AdaptiveDraftShortlist::new(head, 8);
+        list.observe(&[15, 12, 13]);
+        for scale in [1., -1., 0.] {
+            let x = vec![(0..S.d)
+                .map(|i| scale * ((i * 37 % 23) as f32 - 9.))
+                .collect()];
+            let full = head.apply(&x).pop().unwrap();
+            head.project_subset(&x[0], &[0, 3], &mut scratch);
+            let expected = [&full[..4], &full[12..]].concat();
+            assert_eq!(bits(&scratch.scores), bits(&expected), "{mode:?}");
+            let i = winner(&expected);
+            let got = list.argmax_subset(head, &x[0]).unwrap();
+            assert_eq!(got, if i < 4 { i } else { i + 8 });
+            if scale == 0. {
+                assert_eq!(got, 0);
+            }
+        }
+    }
+}
+
+#[test]
+fn adaptive_rejection_then_greedy_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let gg = dir.path().join("mini.gguf");
+    let (_, mut b) = fixtures();
+    // Keep the miniature backbone but exercise every production vocabulary ID.
+    let shape = Shape {
+        vocab: NANO.vocab,
+        ..S
+    };
+    let embedding = b.get_mut("token_embd.weight").unwrap();
+    embedding.0[0] = shape.vocab;
+    embedding.2 = embedding.2.repeat(shape.vocab / S.vocab);
+    let head = b.get_mut("output.weight").unwrap();
+    head.0[0] = shape.vocab;
+    head.2 = vec![0; (shape.vocab - 1) * S.d * 4];
+    head.2.extend(floats(&[1.; S.d]));
+    write_gg(&gg, b);
+    let (files, desc) = weights::Files::open(&gg).unwrap();
+    let plan = files.plan(&desc, shape, true, Q45Had).unwrap();
+    let mut e = Engine::new(
+        (plan, 256),
+        shape,
+        32,
+        INITIAL_DEPTH,
+        pool(&[]).unwrap(),
+        false,
+        || Some(u64::MAX),
+    )
+    .unwrap();
+    let mut plain = e.shared().new_session().unwrap();
+    let head = &e.graph.shared.plan.root.m["output"];
+    for budget in [0, 32768] {
+        assert!(AdaptiveDraftShortlist::with_budget(head, budget)
+            .unwrap()
+            .is_none());
+    }
+    assert!(AdaptiveDraftShortlist::configured(head, true)
+        .unwrap()
+        .is_none());
+    assert!(AdaptiveDraftShortlist::with_budget(head, 8193).is_err());
+    e.adaptive = AdaptiveDraftShortlist::with_budget(head, 1).unwrap();
+    e.graph.stats.detail = true;
+    e.draft_conf = Some(0.);
+    let prompt = [1, 2, 65539];
+    let mut next = winner(&plain.prefill(&prompt).unwrap());
+    assert_eq!(next, 262143);
+    e.prefill(&prompt).unwrap();
+    // A restored prefix has token history but no cached verifier candidates.
+    e.restore(&e.snapshot()).unwrap();
+    assert!(e.adaptive.as_ref().unwrap().contains(65536));
+    assert!(!e.adaptive.as_ref().unwrap().contains(next));
+    let mut accepted = 0;
+    for step in 0..4 {
+        // Force an immediate re-probe independent of the wall-time controller.
+        e.depth = INITIAL_DEPTH;
+        e.control = Default::default();
+        let (extra, rows) = e.burst(next, &[], 3).unwrap();
+        if step == 0 {
+            assert!(extra.is_empty());
+            let stats = &e.graph.stats;
+            assert_eq!(stats.first_reject_outside_draft_vocab, 1);
+            assert_eq!(stats.mtp_draft_vocab_rows, 3 * 8192);
+            assert_eq!(stats.verify_bursts, 1);
+            assert_eq!(stats.verify_rows_total, 4);
+            assert_eq!(stats.verify_cold_misses_total, stats.decode_misses);
+            assert_eq!(
+                stats.verify_by_width[3],
+                [1, stats.verify_unique_experts_total, stats.decode_misses]
+            );
+            assert!((28 * 10..=28 * 16).contains(&stats.verify_unique_experts_total));
+            assert!(e.adaptive.as_ref().unwrap().contains(next));
+        }
+        accepted += extra.len();
+        assert_eq!(rows.len(), extra.len() + 1);
+        for (id, row) in std::iter::once(next).chain(extra).zip(rows) {
+            assert_eq!(id, next);
+            let reference = plain.decode(id).unwrap();
+            assert_eq!(bits(&row), bits(&reference));
+            next = winner(&reference);
+        }
+        assert_eq!(e.tokens(), plain.tokens());
+        assert!(e.bank == plain.bank);
+    }
+    assert!(accepted > 0);
+}
+
+#[cfg(test)]
+fn mtp_bits(e: &Engine) -> Vec<u16> {
+    let kv = &e.graph.kv[40];
+    kv.rows
+        .iter()
+        .chain(&kv.index)
+        .map(|v| v.to_bits())
+        .collect()
+}
+
+#[test]
+fn anchor_matches_batched_teacher_at_every_width() {
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    for mode in DENSE_MODES {
+        let mut e = model(dir.path(), 464, mode);
+        e.prefill(&[3, 4, 5]).unwrap();
+        mesh_fleet::compute(&mut e, |e, cache| {
+            let base = e.tokens.len();
+            let prev = vec![e.last.clone(); 8];
+            let tokens = [7, 1, 2, 3, 4, 5, 6, 0];
+            e.graph.mtp(cache, &tokens[..1], &prev[..1], true)?;
+            let anchor = mtp_bits(e);
+            for width in 1..=8 {
+                e.truncate(base);
+                e.graph
+                    .mtp(cache, &tokens[..width], &prev[..width], false)?;
+                let batch = mtp_bits(e);
+                e.graph.kv[40].truncate(S, base);
+                assert_eq!(mtp_bits(e), anchor, "{mode:?} width {width}");
+                if width > 1 {
+                    e.graph
+                        .mtp(cache, &tokens[1..width], &prev[1..width], false)?;
+                }
+                assert_eq!(mtp_bits(e), batch);
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+}
+
+#[cfg(test)]
+fn assert_serial_and_next_draft(spec: &mut Engine, plain: &mut Engine) {
+    assert_eq!(mtp_bits(spec), mtp_bits(plain));
+    assert!(checkpoint(spec) == checkpoint(plain));
+    // Compare ungated MTP predictions across the entire vocabulary so a
+    // forced one-token proposal cannot hide a change in draft numerics.
+    let next = |e: &mut Engine| {
+        mesh_fleet::compute(e, |e, cache| {
+            let mut token = 0;
+            let mut h = vec![e.last.clone()];
+            let mut trace = Vec::new();
+            for _ in 0..3 {
+                h = e.graph.mtp(cache, &[token], &h, true)?;
+                let logits = e.head(&h, false)?.pop().unwrap();
+                token = winner(&logits);
+                trace.push((token, bits(&logits), bits(&h[0])));
+            }
+            e.truncate(e.tokens.len());
+            Ok(trace)
+        })
+        .unwrap()
+    };
+    assert_eq!(next(spec), next(plain));
+    assert!(checkpoint(spec) == checkpoint(plain));
+}
+
+#[test]
+fn anchor_transaction_veto_rewind_and_abort() {
+    let dir = tempfile::tempdir().unwrap();
+    let gg = dir.path().join("mini.gguf");
+    let (_, mut tensors) = fixtures();
+    tensors.get_mut("output.weight").unwrap().2 = floats(&vec![0.; S.vocab * S.d]);
+    write_gg(&gg, tensors);
+    for mode in [Q8, Q45HadV] {
+        let mut spec = model(&gg, 464, mode);
+        let mut plain = spec.shared().new_session().unwrap();
+        for (vocab, keep) in [(1, 0), (1, 1), (1, 2), (1, 3), (1, 4), (2, 1)] {
+            for e in [&mut spec, &mut plain] {
+                e.reset();
+                e.begin_request();
+                e.draft_vocab = vocab;
+                e.draft_conf = Some(0.9);
+                e.prefill(&[3, 4, 5]).unwrap();
+            }
+            let (extra, rows) = spec.burst(7, &[], 3).unwrap();
+            let veto = vocab == 2;
+            assert_eq!(extra, vec![0; if veto { 0 } else { 3 }]);
+            assert_eq!(
+                spec.graph.stats.attempted[..3],
+                if veto { [1, 0, 0] } else { [1; 3] }
+            );
+            assert_eq!(spec.graph.stats.vetoed[..3], [u64::from(veto), 0, 0]);
+            for (i, row) in rows.iter().enumerate() {
+                assert_eq!(
+                    bits(row),
+                    bits(&plain.decode(if i == 0 { 7 } else { 0 }).unwrap())
+                );
+            }
+            assert_serial_and_next_draft(&mut spec, &mut plain);
+            spec.rewind(keep).unwrap();
+            plain.reset();
+            plain.prefill(&[3, 4, 5]).unwrap();
+            for &t in &[7, 0, 0, 0][..keep] {
+                plain.decode(t).unwrap();
+            }
+            assert_serial_and_next_draft(&mut spec, &mut plain);
+        }
+        spec.reset();
+        spec.draft_vocab = 1;
+        spec.prefill(&[3, 4, 5]).unwrap();
+        let before = checkpoint(&spec);
+        assert!(spec.burst_with_tail(7, &[], 7, |_, _| vec![99]).is_err());
+        assert!(checkpoint(&spec) == before);
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        spec.set_cancel(Some(flag.clone()));
+        assert!(spec
+            .burst_with_tail(7, &[], 7, |_, _| {
+                flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                vec![]
+            })
+            .unwrap_err()
+            .starts_with("[cancelled]"));
+        assert!(checkpoint(&spec) == before);
+    }
+}
+#[test]
+fn wide_verify_and_replay_match_plain_bits() {
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    for (mode, slots, overlap) in [(Bf16, 192, false), (Q8, 464, true), (Q4HadHead, 464, true)] {
+        let mut spec = overlap_model(dir.path(), mode, slots, 4, overlap);
+        let mut plain = spec.shared().new_session().unwrap();
+        let prompt = [1, 2, 3, 4];
+        plain.prefill(&prompt).unwrap();
+        let mut states = vec![checkpoint(&plain)];
+        let mut logits = Vec::new();
+        let mut tokens = vec![7];
+        for i in 0..24 {
+            let row = plain.decode(tokens[i]).unwrap();
+            tokens.push(winner(&row));
+            logits.push(bits(&row));
+            states.push(checkpoint(&plain));
+        }
+        for width in [16, 24] {
+            for accepted in 0..width {
+                spec.reset();
+                spec.prefill(&prompt).unwrap();
+                let mut draft = tokens[1..width].to_vec();
+                if accepted < width - 1 {
+                    draft[accepted] ^= 1;
+                }
+                let before = spec.counters().0;
+                let (extra, rows) = spec.burst(tokens[0], &draft, width - 1).unwrap();
+                assert_eq!(spec.counters().0 - before, (width - 1) as u64);
+                assert_eq!(extra, tokens[1..=accepted]);
+                assert_eq!(
+                    rows.iter().map(bits).collect::<Vec<_>>(),
+                    logits[..=accepted]
+                );
+                assert_eq!(&spec.tokens()[prompt.len()..], &tokens[..=accepted]);
+                assert!(
+                    checkpoint(&spec) == states[accepted + 1],
+                    "width {width} accepted {accepted}"
+                );
+                // Discard the last committed input, then replay it. Include
+                // full-window cancellation and every possible stop boundary.
+                spec.rewind(accepted).unwrap();
+                assert!(checkpoint(&spec) == states[accepted]);
+                assert_eq!(
+                    bits(&spec.decode(tokens[accepted]).unwrap()),
+                    logits[accepted]
+                );
+                assert!(checkpoint(&spec) == states[accepted + 1]);
+            }
+            spec.reset();
+            spec.prefill(&prompt).unwrap();
+            for i in 0..3 {
+                let draft = vec![tokens[i + 1] ^ 1; width - 1];
+                let (extra, rows) = spec.burst(tokens[i], &draft, width - 1).unwrap();
+                assert!(extra.is_empty());
+                assert_eq!(bits(&rows[0]), logits[i]);
+                assert!(checkpoint(&spec) == states[i + 1]);
+            }
+        }
+    }
+}
+#[test]
+fn greedy_head_every_rejection() {
+    let dir = tempfile::tempdir().unwrap();
+    // Repeat the vocabulary across multiple parallel panels. Every
+    // winner has duplicates at larger indices, including the all-zero tie.
+    let mut tensors = fixtures().0;
+    let shape = Shape { vocab: 256, ..S };
+    for key in ["tok_embeddings.weight", "output.weight"] {
+        let (dims, _, data) = tensors.get_mut(key).unwrap();
+        dims[0] = shape.vocab;
+        *data = data.repeat(shape.vocab / S.vocab);
+    }
+    write_st(dir.path(), tensors);
+    let (files, desc) = weights::Files::open(dir.path()).unwrap();
+    for mode in [Bf16, Q8, Q4HadHead, Q45Had] {
+        let plan = files.plan(&desc, shape, true, mode).unwrap();
+        let head = &plan.root.m["output"];
+        let mut buffers = weights::Buffers::default();
+        for width in (2..=8).chain([16, 24]) {
+            let h: Batch = (0..width)
+                .map(|lane| {
+                    (0..S.d)
+                        .map(|j| {
+                            if lane == 0 {
+                                0.
+                            } else {
+                                ((lane * 13 + j * 29) % 37) as f32 - 19.
+                            }
+                        })
+                        .collect()
+                })
+                .collect();
+            let input = crate::q8::Shared::new(&h);
+            let full = head.shared(&input);
+            let winners: Vec<_> = full.iter().map(|r| winner(r)).collect();
+            assert_eq!(winners[0], 0);
+            assert!(full.iter().flatten().any(|&x| x < 0.));
+            for keep in 1..=width {
+                let mut draft = winners[..width - 1].to_vec();
+                if keep < width {
+                    if keep % 2 == 1 {
+                        draft[keep - 1] += S.vocab as u32;
+                    } else {
+                        draft[keep - 1] ^= 1;
+                    }
+                }
+                let rows = head.verify(&input, &draft, &mut buffers);
+                assert_eq!(rows.len(), keep, "{mode:?} width={width}");
+                for (lane, row) in rows.into_iter().enumerate() {
+                    assert_eq!(winner(&row), winners[lane]);
+                    assert_eq!(bits(&row), bits(&full[lane]));
+                    buffers.recycle(row);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn mtp_q4_only_changes_draft_projections() {
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    let build = |enabled| {
+        let (files, desc) = weights::Files::open_with_mtp(dir.path(), enabled).unwrap();
+        let plan = files.plan(&desc, S, true, Q8).unwrap();
+        assert_eq!(plan.bytes, files.plan(&desc, S, false, Q8).unwrap().bytes);
+        plan
+    };
+    let default = build(false);
+    let compact = build(true);
+    assert!(compact.bytes < default.bytes);
+    assert_ne!(compact.fingerprint, default.fingerprint);
+    weights::assert_mtp_policies(&default, &compact);
+    let engine = |plan| {
+        Engine::new(
+            (plan, 464),
+            S,
+            32,
+            INITIAL_DEPTH,
+            pool(&[]).unwrap(),
+            false,
+            || Some(u64::MAX),
+        )
+        .unwrap()
+    };
+    let mut plain = engine(default);
+    let mut spec = engine(compact);
+    let prompt = [1, 3, 4, 6];
+    let initial = plain.prefill(&prompt).unwrap();
+    assert_eq!(bits(&initial), bits(&spec.prefill(&prompt).unwrap()));
+    let mut token = winner(&initial);
+    for _ in 0..3 {
+        let (extra, rows) = spec.burst(token, &[], 3).unwrap();
+        for (i, row) in rows.iter().enumerate() {
+            let target = plain.decode(token).unwrap();
+            assert_eq!(bits(row), bits(&target));
+            token = winner(&target);
+            if i < extra.len() {
+                assert_eq!(extra[i], token);
+            }
+        }
+    }
+}
+
+#[test]
+fn wide_copy_falls_back_under_memory_pressure() {
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    let mut spec = model(dir.path(), 80, Bf16);
+    spec.prefill(&[1, 2, 3]).unwrap();
+    let (extra, _) = spec.burst(7, &[0; 23], 23).unwrap();
+    assert_eq!(extra.len(), 7);
+    assert_eq!(spec.wide_charge, 0);
+}
+#[test]
+fn greedy_head_rejects_nonfinite_logits() {
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    let mut engine = model(dir.path(), 80, Bf16);
+    let mut h = vec![vec![1.; S.d]; 3];
+    h[0][0] = f32::NAN;
+    let error = engine.head(&h, false).unwrap_err();
+    assert_eq!(error, "nonfinite Nano logits");
+    assert_eq!(engine.project_head(&h, false, &[1, 0]).unwrap_err(), error);
+}
+#[test]
+fn gdp_seed_checkpoints_and_rewind() {
+    assert_eq!(
+        prefix_bytes(NANO) - (40 * size_of::<Gdp>()) as u64,
+        31_653_888
+    );
+    assert!(prefix_bytes(S) < 1 << 20);
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    let mut spec = model(dir.path(), 100, Bf16);
+    Arc::get_mut(&mut spec.graph.shared).unwrap().prefix_enabled = true;
+    let mut plain = model(dir.path(), 80, Bf16);
+    for width in 2..=8 {
+        spec.reset();
+        plain.reset();
+        let prompt = &[2, 3, 4, 5][..1 + width % 4];
+        spec.prefill(prompt).unwrap();
+        plain.prefill(prompt).unwrap();
+        let before = checkpoint(&spec);
+        spec.set_cancel(Some(Arc::new(std::sync::atomic::AtomicBool::new(true))));
+        assert!(spec.burst(0, &[0; 7], width - 1).is_err());
+        spec.set_cancel(None);
+        assert!(checkpoint(&spec) == before);
+        assert!(spec.graph.prefix1.is_some());
+        for keep in 1..=width {
+            plain.decode(0).unwrap();
+            let mut copy = vec![0; width - 1];
+            if keep < width {
+                copy[keep - 1] = 1;
+            }
+            let (extra, _) = spec.burst(0, &copy, 7).unwrap();
+            assert_eq!(extra.len() + 1, keep);
+            assert!(
+                checkpoint(&spec) == checkpoint(&plain),
+                "B={width} keep={keep}"
+            );
+            spec.rewind(0).unwrap();
+            assert!(checkpoint(&spec) == before);
+            spec.burst(0, &[0; 7], width - 1).unwrap();
+            spec.rewind(keep).unwrap();
+            assert!(
+                checkpoint(&spec) == checkpoint(&plain),
+                "rewind B={width} keep={keep}"
+            );
+            spec.load_state(&mut before.as_slice(), prompt.len())
+                .unwrap();
+        }
+    }
+}
+
+#[test]
+fn configured_mtp_five_matches_plain() {
+    // Isolate the environment from concurrent tests in the same binary.
+    if std::env::var("OXE_NEMO_MTP_MAX_DEPTH").as_deref() != Ok("5") {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("configured_mtp_five_matches_plain")
+            .env("OXE_NEMO_MTP_MAX_DEPTH", "5")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    let mut spec = model_with_depth(dir.path(), 100, Bf16, 7);
+    let mut plain = model_with_depth(dir.path(), 100, Bf16, 0);
+    let prompt = [1, 3, 4, 6];
+    let mut token = winner(&plain.prefill(&prompt).unwrap());
+    assert_eq!(token, winner(&spec.prefill(&prompt).unwrap()));
+    for _ in 0..2 {
+        let (extra, rows) = spec.burst(token, &[], 7).unwrap();
+        assert_eq!(extra.len(), 5);
+        for (id, row) in std::iter::once(token).chain(extra).zip(rows) {
+            assert_eq!(id, token);
+            let expected = plain.decode(token).unwrap();
+            assert_eq!(bits(&row), bits(&expected));
+            token = winner(&expected);
+        }
+        assert!(plain.bank == spec.bank);
+        let data = checkpoint(&spec);
+        let n = spec.tokens.len();
+        spec.reset();
+        spec.load_state(&mut data.as_slice(), n).unwrap();
+        assert_eq!(spec.depth, 5);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn wave_a_greedy_and_sampled_rewind() {
+    // Keep the environment local to this test, including the spin coordinator.
+    let cpus = sched::online_allowed_cpus();
+    if cpus.len() < 2 {
+        return;
+    }
+    let settings = [
+        ("OXE_NEMO_SPIN_POOL", "1"),
+        ("OXE_NEMO_THREADS", "2"),
+        ("OXE_NEMO_MTP_ADAPTIVE_VOCAB", "1"),
+        ("OXE_NEMO_MTP_Q4", "1"),
+        ("OXE_NEMO_LMHEAD_EARLY_DROP", "1"),
+        ("OXE_NEMO_MTP_MAX_DEPTH", "5"),
+        ("OXE_NEMO_GDP_PREFIX", "1"),
+        ("OXE_NEMO_SAM_MAX_DRAFT", "23"),
+    ];
+    if settings
+        .iter()
+        .any(|&(key, v)| std::env::var(key).as_deref() != Ok(v))
+    {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("wave_a_greedy_and_sampled_rewind")
+            .envs(settings)
+            .env_remove("OXE_NEMO_DRAFT_VOCAB")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let gg = dir.path();
+    let shape = Shape { vocab: 16384, ..S };
+    let (mut tensors, _) = fixtures();
+    let emb = tensors.get_mut("tok_embeddings.weight").unwrap();
+    emb.0[0] = shape.vocab;
+    emb.2 = emb.2.repeat(shape.vocab / S.vocab);
+    // The only nonzero head row starts outside the 8K shortlist.
+    let head = tensors.get_mut("output.weight").unwrap();
+    head.0[0] = shape.vocab;
+    head.2 = vec![0; (shape.vocab - 1) * shape.d * 2];
+    head.2
+        .extend(half::bf16::from_f32(0.125).to_le_bytes().repeat(S.d));
+    write_st(gg, tensors);
+    let (files, desc) = weights::Files::open(gg).unwrap();
+    let compact = files.plan(&desc, shape, true, Q8).unwrap();
+    let (files, desc) = weights::Files::open_with_mtp(gg, false).unwrap();
+    let default = files.plan(&desc, shape, true, Q8).unwrap();
+    weights::assert_mtp_policies(&default, &compact);
+    let build = |plan, depth, pools| {
+        Engine::new((plan, 464), shape, 96, depth, pools, false, || {
+            Some(u64::MAX)
+        })
+        .unwrap()
+    };
+    let mut spec = build(compact, 23, pool(&cpus[..2]).unwrap());
+    let mut plain = build(
+        default,
+        0,
+        Pools {
+            decode: compute_pool(&[], 2).unwrap(),
+            prefill: None,
+            lane: None,
+        },
+    );
+    assert!(spec.early_drop);
+    assert_eq!(spec.graph.shared.pool.install(crate::dispatch::workers), 2);
+    assert_eq!(spec.graph.shared.pool.current_num_threads(), 1);
+    assert_eq!(spec.adaptive.as_ref().unwrap().rows(), 8192);
+    spec.draft_conf = Some(0.); // Force all five probes irrespective of measured timing.
+    let prompt = [1, 2, 3];
+    assert_eq!(
+        bits(&spec.prefill(&prompt).unwrap()),
+        bits(&plain.prefill(&prompt).unwrap())
+    );
+    spec.restore(&spec.snapshot()).unwrap();
+    let cold = shape.vocab as u32 - 1;
+    assert!(!spec.adaptive.as_ref().unwrap().contains(cold));
+    let (extra, rows) = spec.burst(0, &[], 7).unwrap();
+    assert_eq!(spec.graph.stats.mtp_draft_vocab_rows, 5 * 8192);
+    assert!(spec.graph.prefix1.is_some());
+    assert!(extra.is_empty());
+    assert_eq!(rows.len(), 1);
+    assert_eq!(bits(&rows[0]), bits(&plain.decode(0).unwrap()));
+    assert_eq!(winner(&rows[0]), cold);
+    assert!(spec.adaptive.as_ref().unwrap().contains(cold));
+    assert!(spec.bank == plain.bank);
+
+    // Build SAM-length proposals from plain greedy steps, then reject
+    // inside the second panel of eight. Only complete logits may escape.
+    for width in [24, 16] {
+        let mut reference = Vec::new();
+        let mut ids = vec![cold];
+        let keep = if width == 24 { width } else { 10 };
+        for i in 0..keep {
+            let row = plain.decode(ids[i]).unwrap();
+            ids.push(winner(&row));
+            reference.push(bits(&row));
+        }
+        if keep < width {
+            ids[keep] ^= 1;
+        }
+        ids.resize(width, 0);
+        let (extra, rows) = spec.burst(ids[0], &ids[1..], width - 1).unwrap();
+        assert_eq!(spec.graph.stats.verify_by_width[width - 1][0], 1);
+        assert_eq!(extra, ids[1..keep]);
+        assert_eq!(rows.iter().map(bits).collect::<Vec<_>>(), reference);
+        assert!(spec.bank == plain.bank);
+    }
+
+    // Sample from the complete target distribution at T=0.8. A sampled
+    // disagreement consumes just its input and rolls back the greedy tail.
+    let sample = |row: &Row, u: f64| {
+        let peak = row[winner(row) as usize];
+        let weight = |v: f32| (f64::from(v - peak) / 0.8).exp();
+        let mut left = u * row.iter().copied().map(weight).sum::<f64>();
+        row.iter()
+            .position(|&v| {
+                left -= weight(v);
+                left <= 0.
+            })
+            .unwrap() as u32
+    };
+    let mut token = cold;
+    for u in [0.12, 0.51, 0.83] {
+        let target = plain.decode(token).unwrap();
+        let proposed = winner(&target);
+        let (extra, rows) = spec.burst(token, &[proposed; 7], 7).unwrap();
+        assert!(!extra.is_empty());
+        assert_eq!(bits(&rows[0]), bits(&target));
+        token = sample(&target, u);
+        assert_eq!(sample(&rows[0], u), token);
+        assert_ne!(token, proposed);
+        spec.rewind(1).unwrap();
+        assert_eq!(spec.tokens(), plain.tokens());
+        assert!(spec.bank == plain.bank);
+    }
+    assert_eq!(
+        bits(&spec.decode(token).unwrap()),
+        bits(&plain.decode(token).unwrap())
+    );
 }

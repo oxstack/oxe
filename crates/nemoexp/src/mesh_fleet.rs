@@ -835,7 +835,12 @@ impl Node {
                     {
                         remember(&mut e.graph, id, row.to_vec());
                     }
-                    let logits = compute(e, |e, _| e.head(&vec![e.last.clone()], false))?;
+                    let logits = compute(e, |e, _| {
+                        let last = std::mem::take(&mut e.last);
+                        let result = e.head(std::slice::from_ref(&last), false);
+                        e.last = last;
+                        result
+                    })?;
                     rpc(link.send(Logits(logits.into_iter().next().unwrap())))?;
                 }
                 (_, Close) => return rpc(link.send(Ack)),
@@ -1042,7 +1047,7 @@ fn prefill_layers(
                 .zip(h.chunks(tile))
                 .zip(inputs.chunks(tile * e.graph.s.d))
             {
-                e.catch_up_with_inputs(cache, t, hidden, Some(rows))?;
+                e.commit_rows(cache, t, hidden, false, Some(rows))?;
             }
         } else {
             e.tokens.extend_from_slice(tokens);
@@ -1076,7 +1081,7 @@ fn stage_draft(
             cache,
             seed,
             (&[], false),
-            room,
+            (room, e.depth.min(e.graph.shared.mtp_max)),
             |graph, id| {
                 if graph.embeddings.iter().any(|(t, _)| *t == id) {
                     return Ok(true);
@@ -1096,6 +1101,7 @@ fn stage_draft(
             },
             |_, _| (vec![], false),
         )?;
+        e.truncate(e.tokens.len());
         Ok(draft.tokens)
     })
 }
@@ -1157,7 +1163,7 @@ fn settle(e: &mut Engine, p: Pending, keep: usize) -> Result<()> {
             &e.bank,
             &p.journal,
             &mut e.graph.gdp_buffers,
-            keep,
+            0..keep,
         );
     }
     if keep > 0 {
@@ -1177,7 +1183,10 @@ fn project(e: &mut Engine, h: &Batch, output: Output) -> Result<(Batch, Vec<u32>
     e.shared().pool.install(|| {
         Ok(match output {
             Output::None => (vec![], vec![]),
-            Output::Last => (e.head(&vec![h.last().unwrap().clone()], false)?, vec![]),
+            Output::Last => (
+                e.head(std::slice::from_ref(h.last().unwrap()), false)?,
+                vec![],
+            ),
             Output::All => (e.head(h, false)?, vec![]),
             Output::Greedy | Output::Step => {
                 let rows = e.head(h, false)?;
