@@ -15,7 +15,8 @@ use std::{
     path::Path,
 };
 
-pub const KV_BYTES: u64 = 9 * (256 * 2 + 128) * 2 + 512;
+// Per DSA layer: FP16 K/V and index, plus the FP32 decode index.
+pub const KV_BYTES: u64 = 9 * ((256 * 2 + 128) * 2 + 128 * 4) + 512;
 pub const RESERVE: u64 = 3 << 30;
 pub fn is_directory(path: &Path) -> bool {
     path.join("params.json").is_file() && path.join("tekken.json").is_file()
