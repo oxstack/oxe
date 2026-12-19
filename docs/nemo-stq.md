@@ -34,6 +34,33 @@ Linux little-endian ARM64 dot-product kernels return M × 4 signed integer sums 
 
 The STQ file adds 490,056 header bytes. The table excludes dense weights, KV, working memory and OS page cache. These are byte counts, not measured hit rates. The loader reserves 4 MiB for the STQ index, header and scratch before budgeting arena space.
 
+## Routed decode and memory accounting
+
+The original STQ path in `011069fe` returned early from the graph, ran routing, latent projection and the shared FFN in sequence, and dispatched every expert on the calling thread. Each of ten up projections independently rotated and quantized the same latent row. Ring hits required only an indexed lookup. The STQ path bypassed the hit and miss counters, so historical zero-miss readings cannot establish residency.
+
+Single-token decode now shares the MXFP4 graph preparation and overlap schedule. It prepares the latent input once and uses the existing decode team or Rayon to split up and down output rows across experts. Workers only borrow immutable weight bytes. Before a miss can recycle any bytes, the current group finishes. The weighted sum still follows router rank. Multi-token groups retain the M1/M4/M8 projection path.
+
+**Existing OXSTQ1 packs work without repacking.** MXFP4 down reads selected columns using the squared ReLU activity mask. OXSTQ1 rotates each 128-channel group before Q8 quantization. One nonzero input can contribute to every rotated coordinate. With independent 80% zeros, the probability of a completely empty group is only 0.8¹²⁸ (about 4 × 10⁻¹³). An unrotated, column-addressable down projection would require a separately versioned pack and new quality measurements. A dense projection comparison alone cannot predict the routed result.
+
+When the arena lock is available, session stats include `stq_arena_bytes`, `stq_capacity_estimate` (arena bytes divided by mean record size, capped by record count), `stq_resident` (indexed records), `stq_used_bytes` and `stq_written_bytes` (written prefix retained across resize). Wide verification reserves 96 MiB per session plus 64 MiB when the prefill batch is at most eight. KV, other sessions and live memory pressure can also reduce capacity. Resize still invalidates offsets and releases only the retired suffix on shrink. Admission now reserves future writes beyond the retained prefix, avoiding a second charge for pages already accounted for by Linux.
+
+### Warm routed layer benchmark
+
+```sh
+RAYON_NUM_THREADS=12 cargo test --locked -p nemoexp --lib bench_routed_decode -- --ignored --nocapture
+```
+
+Run alone for the process-wide allocation assertion. One synthetic token uses ten distinct 768 → 4096 → 768 experts. Each format uses the same seeded input and source weights, biased to yield about 80% squared ReLU zeros. Timings include resident lookups, activation preparation, both projections, squared ReLU and weighted reduction in rank order. They exclude the router, shared FFN, other model layers, packing and storage I/O. The in-tree serial comparison uses the grouped path with a single token. The benchmark checks equal STQ output bits, warm misses, sparsity and allocations.
+
+On n0rpan (Linux x86_64, Intel i9-9880H, 8 physical cores, 12 Rayon workers), the median of 11 warm iterations after three warmups gave the following times in milliseconds. The original column uses the same synthetic workload added to a separate build of `011069fe`. The other columns use `363a83e4`. Speedup divides the original time by the parallel time.
+
+| Payload | Original STQ | Grouped STQ | Parallel STQ | Speedup | Compact MXFP4 | STQ zeros | MXFP4 zeros |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 2.5 | 372.850 | 359.553 | 58.481 | 6.38× | 12.094 | 78.61% | 79.77% |
+| 3 | 375.191 | 413.587 | 64.518 | 5.82× | 11.883 | 79.38% | 79.77% |
+
+Both STQ weighted sums matched their original BLAKE3 hashes. The parallel path recorded zero warm misses and zero allocations in the process-wide probe. The portable Rust trellis decoder remained slower than compact MXFP4 on this host. These results measure the CPU scheduling change on one routed layer. Confirm full-model throughput, miss counts and capacity on Yoga with the original packs.
+
 ## Reproduce
 
 ```sh
