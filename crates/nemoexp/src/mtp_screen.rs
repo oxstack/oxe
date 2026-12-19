@@ -248,7 +248,12 @@ fn scan(rows: &[[Block; N]], q: &[Query; N], dst: &mut [f32]) {
             #[cfg(nemo_screen_asm)]
             if std::arch::is_aarch64_feature_detected!("dotprod") {
                 let n = rows.len().min(dst.len()) / 4 * 4;
-                for (tile, out) in rows[..n].chunks_exact(4).zip(dst[..n].chunks_exact_mut(4)) {
+                for (tile, out) in rows[..n]
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(dst[..n].as_chunks_mut::<4>().0)
+                {
                     // SAFETY: four complete rows and outputs, N queries, disjoint
                     // buffers. repr(C) strides checked above. No overreads.
                     nemo_screen4(tile.as_ptr(), q.as_ptr(), out.as_mut_ptr());

@@ -19,12 +19,12 @@ nemo_screen4:
     mov v6.d[0], xzr
     movi v7.4s, #0
     fmov v31.4s, #0.5
+    movi v29.16b, #7
 1:
     ldp q0, q1, [x1]
     ldp q2, q3, [x1, #32]
     add x1, x1, #64
     ld1r {v30.4s}, [x1], #4
-    ld1r {v29.4s}, [x1], #4
     // Accumulate (2 * code + residual_bit) * query. The residual
     // contributes only on plane zero. Metadata holds residual | bf16<<16.
     ldr q16, [x0], #20
@@ -35,10 +35,9 @@ nemo_screen4:
     ldur s21, [x4, #-4]
     ldur s22, [x5, #-4]
     ldur s23, [x6, #-4]
-    mov v28.s[0], v20.s[0]
-    mov v28.s[1], v21.s[0]
-    mov v28.s[2], v22.s[0]
-    mov v28.s[3], v23.s[0]
+    zip1 v28.4s, v20.4s, v21.4s
+    zip1 v24.4s, v22.4s, v23.4s
+    zip1 v28.2d, v28.2d, v24.2d
     tbl v20.16b, {v20.16b}, v6.16b
     tbl v21.16b, {v21.16b}, v6.16b
     tbl v22.16b, {v22.16b}, v6.16b
@@ -51,22 +50,16 @@ nemo_screen4:
     cmtst v21.16b, v21.16b, v5.16b
     cmtst v22.16b, v22.16b, v5.16b
     cmtst v23.16b, v23.16b, v5.16b
-    ushr v20.16b, v20.16b, #7
-    ushr v21.16b, v21.16b, #7
-    ushr v22.16b, v22.16b, #7
-    ushr v23.16b, v23.16b, #7
-    sdot v24.4s, v20.16b, v0.16b
-    sdot v25.4s, v21.16b, v0.16b
-    sdot v26.4s, v22.16b, v0.16b
-    sdot v27.4s, v23.16b, v0.16b
-    shl v20.16b, v16.16b, #1
-    shl v21.16b, v17.16b, #1
-    shl v22.16b, v18.16b, #1
-    shl v23.16b, v19.16b, #1
-    and v20.16b, v20.16b, v4.16b
-    and v21.16b, v21.16b, v4.16b
-    and v22.16b, v22.16b, v4.16b
-    and v23.16b, v23.16b, v4.16b
+    // Keep the low bit of each CMTST result and insert the packed
+    // codes above it. The low three bits are 2 * code + residual.
+    sli v20.16b, v16.16b, #1
+    sli v21.16b, v17.16b, #1
+    sli v22.16b, v18.16b, #1
+    sli v23.16b, v19.16b, #1
+    and v20.16b, v20.16b, v29.16b
+    and v21.16b, v21.16b, v29.16b
+    and v22.16b, v22.16b, v29.16b
+    and v23.16b, v23.16b, v29.16b
     sdot v24.4s, v20.16b, v0.16b
     sdot v25.4s, v21.16b, v0.16b
     sdot v26.4s, v22.16b, v0.16b
@@ -109,13 +102,14 @@ nemo_screen4:
     sdot v27.4s, v23.16b, v3.16b
     addp v24.4s, v24.4s, v25.4s
     addp v26.4s, v26.4s, v27.4s
+    ld1r {v25.4s}, [x1], #4
     bic v28.4s, #255
     bic v28.4s, #255, lsl #8
     fmul v30.4s, v30.4s, v31.4s
     addp v24.4s, v24.4s, v26.4s
     fmul v30.4s, v30.4s, v28.4s
     shl v24.4s, v24.4s, #1
-    sub v24.4s, v24.4s, v29.4s
+    sub v24.4s, v24.4s, v25.4s
     scvtf v24.4s, v24.4s
     fmul v24.4s, v24.4s, v30.4s
     // Separate rounding and sequential block order match portable().
