@@ -11057,7 +11057,7 @@ mod tests {
             false,
             "qsa-v2",
             false,
-            "w8a8-3p-swiglu",
+            "w8a8-3p-swiglu-v2",
         );
         let a_w8a8_2p =
             format_qwen4_arith_id(Some("device"), None, false, "qsa-v2", false, "w8a8-2p");
@@ -11067,30 +11067,31 @@ mod tests {
             false,
             "qsa-v2",
             true,
-            "w8a8-3p-swiglu",
+            "w8a8-3p-swiglu-v2",
         );
         assert_ne!(a_strict, a_w8a8_sw);
         assert_ne!(a_w8a8_sw, a_w8a8_2p);
         assert_ne!(a_w8a8_sw, a_both);
         assert!(!a_strict.contains("w8a8="), "{a_strict}");
-        assert!(a_w8a8_sw.contains("w8a8=w8a8-3p-swiglu"), "{a_w8a8_sw}");
+        assert!(a_w8a8_sw.contains("w8a8=w8a8-3p-swiglu-v2"), "{a_w8a8_sw}");
         assert!(
-            a_both.contains("w4a8_moe=1 w8a8=w8a8-3p-swiglu"),
+            a_both.contains("w4a8_moe=1 w8a8=w8a8-3p-swiglu-v2"),
             "{a_both}"
         );
 
         let s_strict = format_qwen4_state_id_prefix(65536, 8, 8, 1, false, false, "off");
-        let s_w8a8 = format_qwen4_state_id_prefix(65536, 8, 8, 1, false, false, "w8a8-3p-swiglu");
-        let s_both = format_qwen4_state_id_prefix(65536, 8, 8, 1, false, true, "w8a8-3p-swiglu");
+        let s_w8a8 =
+            format_qwen4_state_id_prefix(65536, 8, 8, 1, false, false, "w8a8-3p-swiglu-v2");
+        let s_both = format_qwen4_state_id_prefix(65536, 8, 8, 1, false, true, "w8a8-3p-swiglu-v2");
         assert_ne!(
             s_strict, s_w8a8,
             "Qwen4Engine::state_id must separate W8A8 dense caches from strict caches"
         );
         assert_ne!(s_w8a8, s_both);
         assert!(!s_strict.contains("w8a8="), "{s_strict}");
-        assert!(s_w8a8.ends_with(" w8a8=w8a8-3p-swiglu"), "{s_w8a8}");
+        assert!(s_w8a8.ends_with(" w8a8=w8a8-3p-swiglu-v2"), "{s_w8a8}");
         assert!(
-            s_both.ends_with(" w4a8_moe=1 w8a8=w8a8-3p-swiglu"),
+            s_both.ends_with(" w4a8_moe=1 w8a8=w8a8-3p-swiglu-v2"),
             "{s_both}"
         );
     }
