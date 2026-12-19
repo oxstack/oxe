@@ -1120,6 +1120,9 @@ impl Files {
                     hash.update(b":cpu-expert-fallback");
                 }
                 runtime = Some(rt);
+                if runtime.as_ref().is_some_and(|rt| rt.dsa) {
+                    hash.update(b":dsa25-f16-v1");
+                }
                 for &(b, name, _, _) in &placements {
                     selected.entry(b).or_insert_with(Vec::new).push(name);
                 }

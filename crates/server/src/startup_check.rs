@@ -193,6 +193,7 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_NEMO_DRAFT_VOCAB", Kind::Uint(0, u64::MAX)),
     ("OXE_NEMO_MTP_ADAPTIVE_VOCAB", Kind::Uint(0, u64::MAX)),
     ("OXE_NEMO_LMHEAD_EARLY_DROP", Kind::Bool01),
+    ("OXE_NEMO_HMX_DSA", Kind::Bool01),
     ("OXE_NEMO_SPIN_POOL", Kind::Bool01),
     ("OXE_NEMO_GDP_PREFIX", Kind::Bool01),
     ("OXE_NEMO_MTP_MAX_DEPTH", Kind::Uint(1, 7)),

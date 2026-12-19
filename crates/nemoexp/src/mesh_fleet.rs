@@ -719,6 +719,20 @@ impl Node {
             layout.push(0x51423836); // canonical Q8 expert requests
         }
         if let Some(mode) = self.engine.graph.shared.plan.accelerator {
+            // Only split trunks have two attention owners. Expert-only
+            // workers intentionally have no HMX runtime or DSA capability.
+            #[cfg(feature = "npu-prefill")]
+            if self.split.is_some()
+                && self
+                    .engine
+                    .graph
+                    .shared
+                    .hmx
+                    .as_ref()
+                    .is_some_and(|slot| slot.dsa)
+            {
+                layout.push(0x44534119);
+            }
             layout.push(0x484d5800 | u32::from(mode.fleet_id()));
             layout.extend(
                 self.engine.graph.shared.plan.hmx_policy.as_bytes()[..16]

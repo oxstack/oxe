@@ -2301,6 +2301,7 @@ impl Host {
             "OXE_NEMO_SPIN_POOL",
             "OXE_NEMO_MTP_ADAPTIVE_VOCAB",
             "OXE_NEMO_SAM_MAX_DRAFT",
+            "OXE_NEMO_HMX_DSA",
             "OXE_NEMO_HMX_PREFILL",
             "OXE_NEMO_HMX_WIDE_KBLK",
             "OXE_NEMO_HMX_2PASS",

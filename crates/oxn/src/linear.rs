@@ -575,6 +575,16 @@ impl NpuCtx {
         self
     }
 
+    /// Synchronous DSA using this context's staging slots. An exclusive borrow
+    /// keeps concurrent linear submissions off the same activation and output.
+    pub fn dsa(&mut self, params: &crate::DsaParams) -> Result<crate::GemmStats, String> {
+        self.backend
+            .get_mut()
+            .map_err(|_| "npu: poisoned backend")?
+            .be
+            .dsa(0, params)
+    }
+
     /// Number of backend sessions managed by this context.
     pub fn sessions(&self) -> usize {
         self.sess.len()
