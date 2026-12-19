@@ -2105,7 +2105,7 @@ impl NpuCtx {
     }
 
     /// The largest blob in bytes (`max_blob_bytes`, or the weight buffer size when it is 0).
-    fn max_blob_bytes(&self) -> usize {
+    pub fn max_blob_bytes(&self) -> usize {
         if self.cfg.max_blob_bytes == 0 {
             WEIGHT_BYTES
         } else {
@@ -2652,13 +2652,44 @@ impl NpuCtx {
         two_pass: bool,
         session: usize,
     ) -> Result<Option<NpuLinear>, String> {
+        self.add_certified_w8a8_inner(name, rows, max_blk, fwht64, two_pass, session, false)
+    }
+
+    /// Like [`Self::add_certified_w8a8`], validating VTCM headroom and tile alignment
+    /// for interleaved `[g_j, u_j]` `OXN_W8A8_F_SWIGLU` projections (`O % 64 == 0`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_certified_w8a8_swiglu(
+        &mut self,
+        name: &str,
+        rows: &dyn WeightRows,
+        max_blk: u32,
+        fwht64: bool,
+        two_pass: bool,
+        session: usize,
+    ) -> Result<Option<NpuLinear>, String> {
+        self.add_certified_w8a8_inner(name, rows, max_blk, fwht64, two_pass, session, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn add_certified_w8a8_inner(
+        &mut self,
+        name: &str,
+        rows: &dyn WeightRows,
+        max_blk: u32,
+        fwht64: bool,
+        two_pass: bool,
+        session: usize,
+        swiglu: bool,
+    ) -> Result<Option<NpuLinear>, String> {
         let (o, k) = rows.shape();
         if !(32..=65536).contains(&o)
             || !o.is_multiple_of(32)
+            || (swiglu && !o.is_multiple_of(64))
             || !(64..=65536).contains(&k)
             || !k.is_multiple_of(64)
             || self.kc_for(k) != k
             || !self.supports_w8a8()
+            || (swiglu && !self.supports_w8a8_swiglu())
         {
             return self.stay_on_cpu();
         }
@@ -2677,7 +2708,10 @@ impl NpuCtx {
             return self.stay_on_cpu();
         }
         let vtcm = self.backend.lock().expect("npu backend").be.vtcm_bytes() as usize;
-        let flags = dense_readout(reserved).unwrap().1;
+        let mut flags = dense_readout(reserved).unwrap().1;
+        if swiglu {
+            flags = (flags & !crate::W8A8_F_YCOL) | crate::W8A8_F_SWIGLU;
+        }
         let fits = |b| crate::w8a8_vtcm_min(k as u32, b, flags) <= vtcm;
         if !fits(fallback) {
             return self.stay_on_cpu();
@@ -2690,7 +2724,7 @@ impl NpuCtx {
             k,
             reserved,
             Some(session),
-            1,
+            if swiglu { 2 } else { 1 },
             |dst, kc, chunk, ot0, threads, cpus| {
                 for b in [1536, 1024, 768, fallback] {
                     if b > max_blk || !k.is_multiple_of(b as usize) || !fits(b) {
@@ -5375,6 +5409,47 @@ mod tests {
                 two_pass: false
             }
         );
+    }
+
+    #[test]
+    fn certified_w8a8_swiglu_aligns_and_certifies_2pass() {
+        let mut ctx = NpuCtx::new(
+            Box::new(Emu::with_moe_caps(8 << 20, 1, crate::CAPS_ALL)),
+            NpuConfig {
+                kc_max: 0,
+                ..emu_cfg(1 << 30, 2, WFmt::W8, 0)
+            },
+        )
+        .unwrap();
+        let odd_rows = MatRows {
+            o: 32,
+            k: 2048,
+            data: vec![0.02; 32 * 2048],
+        };
+        assert!(ctx
+            .add_certified_w8a8_swiglu("odd", &odd_rows, 1024, true, true, 0)
+            .unwrap()
+            .is_none());
+        let rows = MatRows {
+            o: 64,
+            k: 2048,
+            data: (0..64 * 2048)
+                .map(|i| ((i % 19) as f32 - 9.0) * 0.005)
+                .collect(),
+        };
+        let lin = ctx
+            .add_certified_w8a8_swiglu("swiglu", &rows, 1024, true, true, 0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            lin.dense_fmt(),
+            DenseWFmt::W8A8 {
+                k_blk: 1024,
+                fwht64: true,
+                two_pass: true
+            }
+        );
+        assert!(lin.certified_shift().is_some());
     }
 
     #[test]
