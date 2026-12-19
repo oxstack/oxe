@@ -66,6 +66,7 @@ struct oxn_sess {
     int handle_open;
     int poll_mode;                           /* 1 if RPC_POLL_QOS enabled on this session */
     uint32_t vtcm;
+    uint32_t caps;
     uint32_t nbuf;                           /* buffers in slot order: slot i == bufs[i] */
     struct oxn_buf bufs[OXN_MAX_SLOTS];
     struct oxn_slot_view sv[OXN_MAX_SLOTS];  /* mapped slots, for oxn_gemm_check */
@@ -376,7 +377,14 @@ static int checked_cmd(struct oxn_host * h, int si, uint32_t op, const uint32_t 
         if (h->s[si].bufs[a[OXN_HC_Y_SLOT]].borrowed_readonly) return fail(h, err, errlen, "hc_chain output is read-only weight slot");
     }
     if (op == OXN_OP_GEMM_W8A8) {
-        if (na < OXN_W8A8_NARGS) return fail(h, err, errlen, "GEMM_W8A8: %d args, need %d", na, OXN_W8A8_NARGS);
+        /* Legacy callers supply 13 words. Only RELU2T16 reads the last word. */
+        if (na < OXN_W8A8_AUX_OFF) return fail(h, err, errlen, "GEMM_W8A8: short arguments");
+        if ((a[OXN_W8A8_FLAGS] & OXN_W8A8_F_X_NONNEG) &&
+            !(h->s[si].caps & OXN_CAP_W8A8_XU8))
+            return fail(h, err, errlen, "GEMM_W8A8: missing X_NONNEG capability");
+        if ((a[OXN_W8A8_FLAGS] & OXN_W8A8_F_RELU2T16) &&
+            (na < OXN_W8A8_NARGS || !(h->s[si].caps & OXN_CAP_W8A8_RELU2)))
+            return fail(h, err, errlen, "GEMM_W8A8: missing RELU2T16 argument or capability");
         uint32_t detail = 0;
         int lc = oxn_w8a8_check(a, h->s[si].sv, h->s[si].vtcm, &detail);
         if (lc) {
@@ -438,6 +446,12 @@ static int checked_cmd(struct oxn_host * h, int si, uint32_t op, const uint32_t 
                     y_slot = sub->a[OXN_HC_Y_SLOT];
                     break;
                 case OXN_OP_GEMM_W8A8:
+                    if ((sub->a[OXN_W8A8_FLAGS] & OXN_W8A8_F_X_NONNEG) &&
+                        !(h->s[si].caps & OXN_CAP_W8A8_XU8))
+                        return fail(h, err, errlen, "BATCH: missing X_NONNEG capability");
+                    if ((sub->a[OXN_W8A8_FLAGS] & OXN_W8A8_F_RELU2T16) &&
+                        !(h->s[si].caps & OXN_CAP_W8A8_RELU2))
+                        return fail(h, err, errlen, "BATCH: missing RELU2T16 capability");
                     sc = oxn_w8a8_check(sub->a, h->s[si].sv, h->s[si].vtcm, &sd);
                     y_slot = sub->a[OXN_W8A8_Y_SLOT];
                     break;
@@ -555,6 +569,7 @@ static int session_start(struct oxn_host * h, int si, int n_sessions, char * err
     const uint32_t sa[3] = { OXN_PWR_HIGH, 0, mode };
     if (raw_cmd(h, si, OXN_OP_START, sa, 3, &r, NULL, err, errlen, 1)) return -7;
     h->s[si].vtcm = r.v[0];
+    h->s[si].caps = r.v[6];
     if (r.v[1] != 1) {
         set_err(err, errlen, "session %d: START reports HMX %u (need 1)", si, (unsigned) r.v[1]);
         return -8;
