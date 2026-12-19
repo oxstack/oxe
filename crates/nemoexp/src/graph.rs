@@ -1591,40 +1591,37 @@ impl Graph {
                     detail: self.stats.detail,
                     ..Default::default()
                 };
-                #[cfg(feature = "npu-prefill")]
-                let expert = hmx
-                    .zip(self.shared.plan.expert_min)
-                    .filter(|(_, min)| streams.len() >= *min);
-                let sweep = || {
-                    stream_routes(
-                        #[cfg(feature = "npu-prefill")]
-                        expert,
-                        w,
-                        b,
-                        cache,
-                        routes,
-                        compact,
-                        &mut self.stats,
-                        cancel,
-                    )
-                };
-                let mixer = || -> Result<Batch> {
-                    let mut shared = Vec::with_capacity(streams.len());
-                    for chunk in streams.chunks_mut(tile) {
-                        check_cancel(cancel)?;
-                        let x = read(chunk, &v["hc_attn_read"], None).0;
-                        let h = mix(chunk, x, &mut timing)?;
-                        let start = Instant::now();
-                        shared.extend(tile_ffn(&h, true, &mut timing)?);
-                        timing.shared_ffn_ns += start.elapsed().as_nanos();
-                        #[cfg(test)]
-                        if self.cancel_after_tile {
-                            cancel.unwrap().store(true, Ordering::Relaxed);
+                let (sum, shared) = rayon::join(
+                    || {
+                        stream_routes(
+                            #[cfg(feature = "npu-prefill")]
+                            hmx.zip(self.shared.plan.expert_min),
+                            w,
+                            b,
+                            cache,
+                            routes,
+                            compact,
+                            &mut self.stats,
+                            cancel,
+                        )
+                    },
+                    || -> Result<Batch> {
+                        let mut shared = Vec::with_capacity(streams.len());
+                        for chunk in streams.chunks_mut(tile) {
+                            check_cancel(cancel)?;
+                            let x = read(chunk, &v["hc_attn_read"], None).0;
+                            let h = mix(chunk, x, &mut timing)?;
+                            let start = Instant::now();
+                            shared.extend(tile_ffn(&h, true, &mut timing)?);
+                            timing.shared_ffn_ns += start.elapsed().as_nanos();
+                            #[cfg(test)]
+                            if self.cancel_after_tile {
+                                cancel.unwrap().store(true, Ordering::Relaxed);
+                            }
                         }
-                    }
-                    Ok(shared)
-                };
-                let (sum, shared) = rayon::join(sweep, mixer);
+                        Ok(shared)
+                    },
+                );
                 merge_mixer(&mut self.stats, &timing);
                 let mut sum = sum?.into_iter();
                 let mut shared = shared?.into_iter();
