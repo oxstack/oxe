@@ -37,6 +37,14 @@ pub(crate) struct Stats {
     pub mtp_misses: u64,
     pub zeros: u64,
     pub activations: u64,
+    pub verify_union: Option<u64>,
+    pub verify_bursts: u64,
+    pub verify_rows_total: u64,
+    pub verify_unique_experts_total: u64,
+    pub verify_cold_misses_total: u64,
+    pub mtp_draft_vocab_rows: u64,
+    // Per width: bursts, sum of per-layer unions, cold loads.
+    pub verify_by_width: [[u64; 3]; 8],
     pub drafted: u64,
     pub accepted: u64,
     pub episodic_drafts: u64,
@@ -62,8 +70,27 @@ pub(crate) struct Stats {
     pub wait: Duration,
     pub head: Duration,
 }
+impl Stats {
+    pub fn record_verify(&mut self, rows: usize, unique: u64, misses: u64) {
+        self.verify_bursts += 1;
+        self.verify_rows_total += rows as u64;
+        self.verify_unique_experts_total += unique;
+        self.verify_cold_misses_total += misses;
+        let [n, u, m] = &mut self.verify_by_width[rows - 1];
+        *n += 1;
+        *u += unique;
+        *m += misses;
+    }
+}
 impl std::fmt::Display for Stats {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "verify_bursts={} verify_rows_total={} verify_unique_experts_total={} verify_cold_misses_total={} mtp_draft_vocab_rows={} ",
+            self.verify_bursts,self.verify_rows_total,self.verify_unique_experts_total,self.verify_cold_misses_total,self.mtp_draft_vocab_rows)?;
+        for (i, [n, u, m]) in self.verify_by_width.iter().enumerate() {
+            if *n > 0 {
+                write!(f, "verify_b{}={n},{u},{m} ", i + 1)?;
+            }
+        }
         let ratio = |a: u64, b: u64| a as f64 / b.max(1) as f64;
         let ms = |d: Duration| d.as_secs_f64() * 1000.;
         write!(

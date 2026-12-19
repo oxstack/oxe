@@ -1622,6 +1622,17 @@ fn moe(
         if b < 40 {
             stats.router_ns += start.elapsed().as_nanos();
         }
+        if let Some(total) = &mut stats.verify_union {
+            // One bit per expert in this layer, before cache chunking.
+            let mut seen = [0u64; crate::NANO.experts / 64];
+            for &id in &ids {
+                seen[id / 64] |= 1 << (id % 64);
+            }
+            *total += seen
+                .iter()
+                .map(|word| u64::from(word.count_ones()))
+                .sum::<u64>();
+        }
         let pending = if resident_only || r.len() > 8 {
             None
         } else {

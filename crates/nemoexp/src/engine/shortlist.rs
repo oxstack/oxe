@@ -1,0 +1,145 @@
+use super::{
+    weights::{Matrix, SubsetScratch},
+    winner, Result,
+};
+use std::collections::VecDeque;
+
+/// Keep half the budget pinned and replace the other half in insertion order.
+/// A membership bitmap makes long prompt ingestion linear. Enumerate set bits
+/// only once per changed shortlist, even for a multi-step MTP chain.
+pub(super) struct AdaptiveDraftShortlist {
+    groups: Vec<usize>,
+    recent: VecDeque<usize>,
+    bits: Vec<u64>,
+    dirty: bool,
+    scratch: SubsetScratch,
+}
+
+impl AdaptiveDraftShortlist {
+    // Fleet projection and partial commits bypass local shortlist maintenance,
+    // including on the partition that owns the output head.
+    pub(super) fn eligible_head(plan: &super::Plan) -> Option<&Matrix> {
+        if plan.fleet {
+            return None;
+        }
+        plan.root.m.get("output")
+    }
+
+    pub fn configured(head: &Matrix, legacy: bool) -> Result<Option<Self>> {
+        if legacy {
+            return Ok(None);
+        }
+        let rows = match std::env::var("OXE_NEMO_MTP_ADAPTIVE_VOCAB") {
+            Err(std::env::VarError::NotPresent) => 0,
+            Ok(v) => v
+                .parse::<usize>()
+                .map_err(|_| "invalid OXE_NEMO_MTP_ADAPTIVE_VOCAB")?,
+            Err(_) => return Err("invalid OXE_NEMO_MTP_ADAPTIVE_VOCAB".into()),
+        };
+        Self::with_budget(head, rows)
+    }
+
+    pub(super) fn with_budget(head: &Matrix, rows: usize) -> Result<Option<Self>> {
+        let rows = if rows == 1 { 8192 } else { rows };
+        if rows == 0 || rows == 32768 {
+            return Ok(None);
+        }
+        if rows < 8 || !rows.is_multiple_of(4) {
+            return Err("adaptive draft vocabulary must be a multiple of four >= 8".into());
+        }
+        Ok(
+            (rows < head.rows && head.rows.is_multiple_of(4) && head.supports_subset())
+                .then(|| Self::new(head, rows)),
+        )
+    }
+
+    pub(super) fn new(head: &Matrix, rows: usize) -> Self {
+        let n = rows / 4;
+        let mut s = Self {
+            groups: Vec::with_capacity(n),
+            recent: VecDeque::with_capacity(n),
+            bits: vec![0; (head.rows / 4).div_ceil(64)],
+            dirty: false,
+            scratch: SubsetScratch::new(head.cols, rows),
+        };
+        s.reset(&[]);
+        s
+    }
+
+    pub fn reset(&mut self, tokens: &[u32]) {
+        let n = self.scratch.scores.len() / 4;
+        self.groups.clear();
+        self.groups.extend(0..n);
+        self.bits.fill(0);
+        for i in 0..n {
+            self.bits[i / 64] |= 1 << (i % 64);
+        }
+        self.recent.clear();
+        self.recent.extend((n / 2..n).rev());
+        self.dirty = false;
+        self.observe(tokens);
+    }
+
+    pub fn contains(&self, id: u32) -> bool {
+        let g = id as usize / 4;
+        self.bits[g / 64] & (1 << (g % 64)) != 0
+    }
+
+    pub fn observe(&mut self, tokens: &[u32]) {
+        for &id in tokens {
+            if self.contains(id) {
+                continue;
+            }
+            let g = id as usize / 4;
+            let old = self.recent.pop_front().unwrap();
+            self.bits[old / 64] &= !(1 << (old % 64));
+            self.recent.push_back(g);
+            self.bits[g / 64] |= 1 << (g % 64);
+            self.dirty = true;
+        }
+    }
+
+    // Stable top four from a full target row. Insert the winner last so
+    // it survives even when the dynamic partition has only one group.
+    pub fn learn(&mut self, row: &[f32]) {
+        let mut top = [(f32::NEG_INFINITY, 0); 4];
+        for (id, &v) in row.iter().enumerate() {
+            if v <= top[3].0 {
+                continue;
+            }
+            let mut j = 3;
+            while j > 0 && v > top[j - 1].0 {
+                top[j] = top[j - 1];
+                j -= 1;
+            }
+            top[j] = (v, id as u32);
+        }
+        top.reverse();
+        self.observe(&top.map(|(_, id)| id));
+    }
+
+    pub fn rows(&self) -> usize {
+        self.scratch.scores.len()
+    }
+
+    pub fn argmax_subset(&mut self, head: &Matrix, x: &[f32]) -> Result<u32> {
+        if self.dirty {
+            self.groups.clear();
+            for (i, &word) in self.bits.iter().enumerate() {
+                let mut bits = word;
+                while bits != 0 {
+                    self.groups.push(i * 64 + bits.trailing_zeros() as usize);
+                    bits &= bits - 1;
+                }
+            }
+            self.dirty = false;
+        }
+        head.project_subset(x, &self.groups, &mut self.scratch);
+        let scores = &self.scratch.scores;
+        if scores.iter().any(|v| !v.is_finite()) {
+            return Err("nonfinite Nano logits".into());
+        }
+        let i = winner(scores) as usize;
+        Ok((4 * self.groups[i / 4] + i % 4) as u32)
+    }
+}

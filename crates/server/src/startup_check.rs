@@ -183,6 +183,8 @@ const KNOWN: &[(&str, Kind)] = &[
     ),
     ("OXE_NEMO_SPIN_POOL", Kind::Bool01),
     ("OXE_NEMO_STATS", Kind::Bool01),
+    ("OXE_NEMO_DRAFT_VOCAB", Kind::Uint(0, u64::MAX)),
+    ("OXE_NEMO_MTP_ADAPTIVE_VOCAB", Kind::Uint(0, u64::MAX)),
     ("OXE_NEMO_ROUTE_TRACE", Kind::Any),
     ("OXE_NEMO_PREFILL_BATCH", Kind::Uint(8, 4096)),
     (

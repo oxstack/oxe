@@ -310,7 +310,7 @@ fn blocked(blocks: &[Block], k: usize, w: &Packed, rows: usize) -> Batch {
         });
     crate::weights::Buffers::default().finish(flat, width)
 }
-struct QuantizedBatch<'a, const B: usize>([&'a [Block]; B]);
+pub(crate) struct QuantizedBatch<'a, const B: usize>(pub(crate) [&'a [Block]; B]);
 impl<const B: usize> QuantizedBatch<'_, B> {
     fn scalar(&self, w: &Packed, row: usize) -> [f32; B] {
         let mut sum = [0.; B];
@@ -337,7 +337,7 @@ impl<const B: usize> QuantizedBatch<'_, B> {
         crate::dispatch::chunks(out, 4, 4, |i, dst| self.tile(w, 4 * i, dst));
         buffers.finish(flat, B)
     }
-    fn tile(&self, w: &Packed, offset: usize, dst: &mut [[f32; B]]) {
+    pub(crate) fn tile(&self, w: &Packed, offset: usize, dst: &mut [[f32; B]]) {
         #[cfg(target_arch = "aarch64")]
         let neon = use_dotprod();
 

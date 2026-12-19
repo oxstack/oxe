@@ -759,11 +759,60 @@ fn decode_batch_interleaved_exact_checkpoints() {
     }
 }
 
+#[cfg(test)]
+fn enable_mini_shortlist(e: &mut Engine) {
+    let head = AdaptiveDraftShortlist::eligible_head(&e.graph.shared.plan).unwrap();
+    e.adaptive = AdaptiveDraftShortlist::with_budget(head, 8).unwrap();
+}
+
+#[test]
+fn decode_batch_updates_each_adaptive_shortlist() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut tensors, _) = fixtures();
+    // One replaceable group per lane. Lane 0 needs the committed token,
+    // lane 1 needs the verifier winner. Swapping rows must fail this test.
+    let bf16 = |x: f32| half::bf16::from_f32(x).to_le_bytes();
+    let embeddings = &mut tensors.get_mut("tok_embeddings.weight").unwrap().2;
+    *embeddings = bf16(1.).repeat(S.vocab * S.d);
+    embeddings[8 * S.d * 2..9 * S.d * 2].copy_from_slice(&bf16(-1.).repeat(S.d));
+    let head = &mut tensors.get_mut("output.weight").unwrap().2;
+    head.fill(0);
+    head[12 * S.d * 2..13 * S.d * 2].copy_from_slice(&bf16(1.).repeat(S.d));
+    write_st(dir.path(), tensors);
+    let mut a = model(dir.path(), 256, Q8);
+    let mut b = a.shared().new_session().unwrap();
+    let mut lanes = [&mut a, &mut b];
+    for e in &mut lanes {
+        enable_mini_shortlist(e);
+    }
+    let tokens = [8, 1];
+    let rows = Engine::decode_batch(&mut lanes, &tokens).unwrap();
+    for (i, e) in lanes.into_iter().enumerate() {
+        let mut plain = e.shared().new_session().unwrap();
+        plain.adaptive = None;
+        assert_eq!(bits(&rows[i]), bits(&plain.decode(tokens[i]).unwrap()));
+        assert_eq!(winner(&rows[i]), [0, 12][i]);
+        let list = e.adaptive.as_ref().unwrap();
+        assert_eq!(list.contains(8), i == 0);
+        assert_eq!(list.contains(12), i == 1);
+    }
+}
+
+#[test]
+fn fleet_output_partition_bypasses_adaptive_shortlist() {
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    let (files, desc) = weights::Files::open(dir.path()).unwrap();
+    let plan = files.partition(&desc, S, true, Q8, 20..41, None).unwrap();
+    assert!(plan.root.m["output"].supports_subset());
+    assert!(AdaptiveDraftShortlist::eligible_head(&plan).is_none());
+}
+
 #[test]
 fn decode_batch_late_failure_keeps_rewind() {
     let dir = tempfile::tempdir().unwrap();
     write_st(dir.path(), fixtures().0);
-    let mut a = model(dir.path(), 256, Bf16);
+    let mut a = model(dir.path(), 256, Q8);
     a.prefill(&[2, 3]).unwrap();
     a.burst(4, &[5], 1).unwrap();
     // Force an error after all mixers have updated their candidate state.
@@ -775,14 +824,19 @@ fn decode_batch_late_failure_keeps_rewind() {
         .get_mut("output_norm")
         .unwrap()[0] = f32::NAN;
     let mut b = a.shared().new_session().unwrap();
+    for e in [&mut a, &mut b] {
+        enable_mini_shortlist(e);
+    }
     let before = a.snapshot();
-    let err = Engine::decode_batch(&mut [&mut a, &mut b], &[6, 7]).unwrap_err();
+    let err = Engine::decode_batch(&mut [&mut a, &mut b], &[8, 12]).unwrap_err();
+    assert!(!a.adaptive.as_ref().unwrap().contains(8));
+    assert!(!b.adaptive.as_ref().unwrap().contains(12));
     assert!(err.contains("nonfinite"), "{err}");
     assert_eq!(a.tokens(), before.tokens());
     assert!(a.bank == before.gdp);
     assert!(b.tokens().is_empty() && b.graph.kv.iter().all(crate::graph::Kv::is_empty));
     a.rewind(0).unwrap();
-    let mut reference = model(dir.path(), 256, Bf16);
+    let mut reference = model(dir.path(), 256, Q8);
     reference.prefill(&[2, 3]).unwrap();
     assert!(a.bank == reference.bank && a.graph.kv == reference.graph.kv);
 }
@@ -3239,4 +3293,118 @@ fn spin_decode_matches_rayon_and_burst_bits() {
             assert_overlap_state(&a, &b);
         }
     }
+}
+#[test]
+fn subset_head_matches_full_bits_and_ties() {
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    for mode in [Q8, Q4HadHead, Q45Had] {
+        let e = model(dir.path(), 80, mode);
+        let head = &e.graph.shared.plan.root.m["output"];
+        assert!(head.supports_subset());
+        let mut scratch = weights::SubsetScratch::new(S.d, 8);
+        let mut list = AdaptiveDraftShortlist::new(head, 8);
+        list.observe(&[15, 12, 13]);
+        for scale in [1., -1., 0.] {
+            let x = vec![(0..S.d)
+                .map(|i| scale * ((i * 37 % 23) as f32 - 9.))
+                .collect()];
+            let full = head.apply(&x).pop().unwrap();
+            head.project_subset(&x[0], &[0, 3], &mut scratch);
+            let expected = [&full[..4], &full[12..]].concat();
+            assert_eq!(bits(&scratch.scores), bits(&expected), "{mode:?}");
+            let i = winner(&expected);
+            let got = list.argmax_subset(head, &x[0]).unwrap();
+            assert_eq!(got, if i < 4 { i } else { i + 8 });
+            if scale == 0. {
+                assert_eq!(got, 0);
+            }
+        }
+    }
+}
+
+#[test]
+fn adaptive_rejection_then_greedy_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let gg = dir.path().join("mini.gguf");
+    let (_, mut b) = fixtures();
+    // Keep the miniature backbone but exercise every production vocabulary ID.
+    let shape = Shape {
+        vocab: NANO.vocab,
+        ..S
+    };
+    let embedding = b.get_mut("token_embd.weight").unwrap();
+    embedding.0[0] = shape.vocab;
+    embedding.2 = embedding.2.repeat(shape.vocab / S.vocab);
+    let head = b.get_mut("output.weight").unwrap();
+    head.0[0] = shape.vocab;
+    head.2 = vec![0; (shape.vocab - 1) * S.d * 4];
+    head.2.extend(floats(&[1.; S.d]));
+    write_gg(&gg, b);
+    let (files, desc) = weights::Files::open(&gg).unwrap();
+    let plan = files.plan(&desc, shape, true, Q45Had).unwrap();
+    let mut e = Engine::new(
+        (plan, 256),
+        shape,
+        32,
+        INITIAL_DEPTH,
+        pool(&[]).unwrap(),
+        false,
+        || Some(u64::MAX),
+    )
+    .unwrap();
+    let mut plain = e.shared().new_session().unwrap();
+    let head = &e.graph.shared.plan.root.m["output"];
+    for budget in [0, 32768] {
+        assert!(AdaptiveDraftShortlist::with_budget(head, budget)
+            .unwrap()
+            .is_none());
+    }
+    assert!(AdaptiveDraftShortlist::configured(head, true)
+        .unwrap()
+        .is_none());
+    assert!(AdaptiveDraftShortlist::with_budget(head, 8193).is_err());
+    e.adaptive = AdaptiveDraftShortlist::with_budget(head, 1).unwrap();
+    e.graph.stats.detail = true;
+    e.draft_conf = 0.;
+    let prompt = [1, 2, 65539];
+    let mut next = winner(&plain.prefill(&prompt).unwrap());
+    assert_eq!(next, 262143);
+    e.prefill(&prompt).unwrap();
+    // A restored prefix has token history but no cached verifier candidates.
+    e.restore(&e.snapshot()).unwrap();
+    assert!(e.adaptive.as_ref().unwrap().contains(65536));
+    assert!(!e.adaptive.as_ref().unwrap().contains(next));
+    let mut accepted = 0;
+    for step in 0..4 {
+        // Force an immediate re-probe independent of the wall-time controller.
+        e.depth = INITIAL_DEPTH;
+        let (extra, rows) = e.burst(next, &[], 3).unwrap();
+        if step == 0 {
+            assert!(extra.is_empty());
+            let stats = &e.graph.stats;
+            assert_eq!(stats.first_reject_outside_draft_vocab, 1);
+            assert_eq!(stats.mtp_draft_vocab_rows, 3 * 8192);
+            assert_eq!(stats.verify_bursts, 1);
+            assert_eq!(stats.verify_rows_total, 4);
+            assert_eq!(stats.verify_cold_misses_total, stats.decode_misses);
+            assert_eq!(
+                stats.verify_by_width[3],
+                [1, stats.verify_unique_experts_total, stats.decode_misses]
+            );
+            assert!((28 * 10..=28 * 16).contains(&stats.verify_unique_experts_total));
+            assert!(e.adaptive.as_ref().unwrap().contains(next));
+        }
+        accepted += extra.len();
+        assert_eq!(rows.len(), extra.len() + 1);
+        for (id, row) in std::iter::once(next).chain(extra).zip(rows) {
+            assert_eq!(id, next);
+            let reference = plain.decode(id).unwrap();
+            assert_eq!(bits(&row), bits(&reference));
+            next = winner(&reference);
+        }
+        assert_eq!(e.tokens(), plain.tokens());
+        assert!(e.bank == plain.bank);
+    }
+    assert!(accepted > 0);
 }

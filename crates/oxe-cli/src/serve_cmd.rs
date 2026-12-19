@@ -2303,6 +2303,7 @@ impl Host {
             "OXE_NEMO_ROUTE_TRACE",
             "OXE_NEMO_PREFILL_BATCH",
             "OXE_NEMO_SPIN_POOL",
+            "OXE_NEMO_MTP_ADAPTIVE_VOCAB",
             "OXE_NEMO_STATS",
             "OXE_QWEN4_NVME_KV",
             "OXE_QWEN4_NVME_KV_CACHE_MB",

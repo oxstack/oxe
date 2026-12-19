@@ -188,7 +188,7 @@ impl<const B: usize> Inputs<'_, B> {
         crate::dispatch::chunks(out, 4, 4, |i, dst| self.tile::<Q5>(w, 4 * i, dst, &bias));
         buffers.finish(flat, B)
     }
-    fn tile<const Q5: bool>(
+    pub(crate) fn tile<const Q5: bool>(
         &self,
         w: &[u8],
         offset: usize,
@@ -234,8 +234,10 @@ impl<const B: usize> Inputs<'_, B> {
             // and four 16-byte vectors. Each activation has 32 bytes.
             let ws = vreinterpretq_f32_u32(vshll_n_u16::<16>(vld1_u16(tile.as_ptr().cast())));
             let packed = std::array::from_fn::<_, 4, _>(|i| vld1q_u8(tile[8 + 16 * i..].as_ptr()));
+            // Direct tile callers can omit the bias.
+            let corrected = B <= 3 && !bias.is_empty();
             let center = |v| {
-                vreinterpretq_s8_u8(if B <= 3 {
+                vreinterpretq_s8_u8(if corrected {
                     v
                 } else {
                     vsubq_u8(v, vdupq_n_u8(8))
@@ -249,7 +251,7 @@ impl<const B: usize> Inputs<'_, B> {
                 let b = vld1q_s8(block.values[16..].as_ptr());
                 // One integer chain avoids a second zero and a vector add.
                 // Every partial sum is bounded by 32 * 8 * 128.
-                let mut dot = vdupq_n_s32(if B <= 3 { bias[j][i] } else { 0 });
+                let mut dot = vdupq_n_s32(if corrected { bias[j][i] } else { 0 });
                 dot = vdotq_laneq_s32::<0>(dot, low[0], a);
                 dot = vdotq_laneq_s32::<1>(dot, low[1], a);
                 dot = vdotq_laneq_s32::<2>(dot, low[2], a);
