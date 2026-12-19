@@ -1,6 +1,6 @@
 //! Single-owner LFU. Reserve a whole batch before parallel reads, publish
 //! each slot only after both matrices have arrived. No reader can observe a recycled slot.
-use super::{mxfp4, Batch, Result, Shape};
+use super::{mxfp4, Result, Shape};
 use crate::pack_cache::PackCache;
 use memmap2::MmapMut;
 use std::borrow::Cow;
@@ -496,9 +496,6 @@ impl Cache {
         // Auto changes tiers at 512 slots.
         self.trim(self.capacity);
     }
-    pub fn hidden(&self) -> usize {
-        self.s.hidden
-    }
     pub fn resident(&self, b: usize, id: usize) -> bool {
         let k = b * self.s.experts + id;
         self.slots[self.partition(k)].contains_key(&k)
@@ -712,15 +709,22 @@ impl Cache {
         self.admit_image(k, Image::Converted(bytes.to_vec()))
             .unwrap();
     }
-    pub fn eval(&self, b: usize, id: usize, inputs: &[&mxfp4::Input<'_>]) -> (Batch, usize) {
+    #[cfg(test)]
+    pub fn eval(&self, b: usize, id: usize, inputs: &[&mxfp4::Input<'_>]) -> (crate::Batch, usize) {
+        let (up, down) = self.weights(b, id);
+        mxfp4::expert(up, down, inputs, self.s)
+    }
+    pub fn shape(&self) -> Shape {
+        self.s
+    }
+    pub fn weights(&self, b: usize, id: usize) -> (&[u8], &[u8]) {
         let k = b * self.s.experts + id;
         let slot = self.slots[self.partition(k)][&k];
         let off = self.base + slot * self.stride;
         let data = self.images[slot]
             .as_deref()
             .unwrap_or_else(|| &self.arena.as_ref().unwrap()[off..][..self.stride]);
-        let (up, down) = data.split_at(self.stride / 2);
-        mxfp4::expert(up, down, inputs, self.s)
+        data.split_at(self.stride / 2)
     }
 }
 

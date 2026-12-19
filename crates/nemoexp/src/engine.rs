@@ -243,6 +243,7 @@ impl NemoSession {
         Ok(Self {
             warm_worker: None,
             graph: Graph {
+                gdp_buffers: Default::default(),
                 stats: crate::stats::Stats {
                     detail: std::env::var("OXE_NEMO_STATS").as_deref() != Ok("0"),
                     ..Default::default()

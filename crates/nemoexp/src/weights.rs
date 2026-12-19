@@ -473,6 +473,9 @@ impl Matrix {
     pub fn prefix(&self, x: &Batch, rows: usize) -> Batch {
         self.project(&q8::Shared::new(x), rows, &mut Buffers::default())
     }
+    pub fn shared_buffered(&self, x: &q8::Shared<'_>, buffers: &mut Buffers) -> Batch {
+        self.project(x, self.rows, buffers)
+    }
     pub fn shared(&self, x: &q8::Shared<'_>) -> Batch {
         self.project(x, self.rows, &mut Buffers::default())
     }
