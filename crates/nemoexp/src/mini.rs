@@ -1437,16 +1437,40 @@ fn dense_plan_bytes_and_fingerprints() {
 
 #[test]
 fn wide_prefill_bits_and_hotset() {
+    compare_prefill(
+        256,
+        8,
+        &[
+            (1, 512),
+            (32, 512),
+            (64, 512),
+            (128, 512),
+            (256, 512),
+            (128, 64),
+            (256, 64),
+            (256, 63),
+        ],
+    );
+}
+
+#[test]
+#[ignore = "full 4096-position mini fixture"]
+fn prompt_wide_prefill() {
+    compare_prefill(4096, 256, &[(1024, 512), (2048, 512), (4096, 512)]);
+}
+
+#[cfg(test)]
+fn compare_prefill(len: usize, baseline: usize, schedules: &[(usize, usize)]) {
     let dir = tempfile::tempdir().unwrap();
     write_st(dir.path(), fixtures().0);
-    let prompt: Vec<_> = (0..256).map(|i| (7 * i + 3) % 16).collect();
+    let prompt: Vec<_> = (0..len as u32).map(|i| (7 * i + 3) % 16).collect();
     for mode in [Q8, Q4Had, Q45Had] {
-        let run = |batch: usize| {
+        let run = |batch: usize, tile: usize| {
             let (files, desc) = weights::Files::open(dir.path()).unwrap();
             let mut e = Engine::new(
                 (files.plan(&desc, S, true, mode).unwrap(), 464),
                 S,
-                256,
+                len,
                 INITIAL_DEPTH,
                 Arc::new(
                     rayon::ThreadPoolBuilder::new()
@@ -1459,12 +1483,13 @@ fn wide_prefill_bits_and_hotset() {
             )
             .unwrap();
             Arc::get_mut(&mut e.graph.shared).unwrap().batch = batch.max(8);
+            e.graph.tile = tile;
             e.decode(2).unwrap();
             e.reset();
             let profile = e.profile();
             e.trace = Some(vec![]);
             let mut logits = vec![];
-            for chunk in prompt.chunks(if batch == 1 { 1 } else { 256 }) {
+            for chunk in prompt.chunks(if batch == 1 { 1 } else { len }) {
                 logits = e.prefill(chunk).unwrap();
             }
             if batch > 8 {
@@ -1476,12 +1501,23 @@ fn wide_prefill_bits_and_hotset() {
                 );
             }
             let hidden: Vec<_> = e.trace.take().unwrap().iter().map(bits).collect();
-            assert_eq!(hidden.len(), 256);
+            assert_eq!(hidden.len(), len);
+            if len == 4096 {
+                println!(
+                    "{mode:?} B={batch} cold={}",
+                    e.graph.stats.distinct_cold_experts
+                );
+            }
             (e, hidden, bits(&logits))
         };
-        let (base, hidden, logits) = run(8);
-        for batch in [1, 32, 64, 128, 256] {
-            let (e, h, l) = run(batch);
+        let (base, hidden, logits) = run(baseline, 512);
+        let mut cold = None;
+        for &(batch, tile) in schedules {
+            let (e, h, l) = run(batch, tile);
+            if batch == len {
+                let loads = e.graph.stats.distinct_cold_experts;
+                assert_eq!(loads, *cold.get_or_insert(loads));
+            }
             assert_eq!(h, hidden, "hidden {mode:?} B={batch}");
             assert!(e.bank == base.bank, "GDP {mode:?} B={batch}");
             assert!(e.graph.kv == base.graph.kv, "DSA {mode:?} B={batch}");
@@ -1682,4 +1718,81 @@ fn checkpoint_growth_and_segment_boundaries() {
     assert!(fresh.load_snapshot(&mut snap.as_slice(), n - 1).is_err());
     fresh.load_snapshot(&mut snap.as_slice(), n).unwrap();
     assert_eq!(checkpoint(&fresh), bytes);
+}
+
+#[test]
+fn prefill_csv() {
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    let mut e = model(dir.path(), 80, Q8);
+    let path = dir.path().join("routes.csv");
+    std::fs::File::create(&path).unwrap();
+    e.route_path = Some(path.clone());
+    Arc::get_mut(&mut e.graph.shared).unwrap().batch = 16;
+    e.begin_request();
+    for _ in 0..2 {
+        e.prefill(&[1; 16]).unwrap();
+    }
+    let data = std::fs::read_to_string(path).unwrap();
+    let mut lines = data.lines();
+    assert_eq!(
+        lines.next(),
+        Some("pass,block,expert,rows,mass,resident,cold_bytes")
+    );
+    let mut totals = [0; 2];
+    for line in lines {
+        let fields: Vec<_> = line.split(',').collect();
+        assert_eq!(fields.len(), 7);
+        assert!(fields[4].parse::<f32>().unwrap() > 0.);
+        assert_eq!(
+            fields[6],
+            if fields[5].parse::<bool>().unwrap() {
+                "0"
+            } else {
+                "3342336"
+            }
+        );
+        totals[fields[0].parse::<usize>().unwrap()] += fields[3].parse::<usize>().unwrap();
+    }
+    assert!(totals[0] > 0);
+    assert_eq!(totals[0], totals[1]);
+}
+
+#[test]
+fn cancel_between_mixer_tiles() {
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    let (files, desc) = weights::Files::open(dir.path()).unwrap();
+    let mut e = Engine::new(
+        (files.plan(&desc, S, true, Q8).unwrap(), 80),
+        S,
+        1024,
+        INITIAL_DEPTH,
+        pool(&[]).unwrap(),
+        false,
+        || Some(u64::MAX),
+    )
+    .unwrap();
+    Arc::get_mut(&mut e.graph.shared).unwrap().batch = 1024;
+    let mut reference = model(dir.path(), 80, Q8);
+    for prefix in [false, true] {
+        if prefix {
+            e.prefill(&[1, 2]).unwrap();
+            reference.prefill(&[1, 2]).unwrap();
+        }
+        e.set_cancel(Some(Arc::new(std::sync::atomic::AtomicBool::new(false))));
+        e.graph.cancel_after_tile = true;
+        assert!(e.prefill(&[3; 513]).unwrap_err().starts_with("[cancelled]"));
+        assert_eq!(e.tokens(), reference.tokens());
+        assert!(e.bank == reference.bank);
+        assert!(e.graph.kv == reference.graph.kv);
+        e.set_cancel(None);
+        e.graph.cancel_after_tile = false;
+        assert_eq!(
+            bits(&e.prefill(&[4]).unwrap()),
+            bits(&reference.prefill(&[4]).unwrap())
+        );
+        e.reset();
+        reference.reset();
+    }
 }

@@ -573,6 +573,7 @@ impl Cache {
         experts: &[Expert],
         bins: &[Vec<usize>],
         stats: &mut crate::stats::Stats,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
         mut evaluate: impl FnMut(usize, &[u8], &[u8]) -> usize,
     ) -> Result<()> {
         let (resident, cold): (Vec<_>, Vec<_>) = (0..bins.len())
@@ -607,18 +608,25 @@ impl Cache {
             submit(id, self.staging.pop().unwrap());
         }
         let start = Instant::now();
+        let mut status = Ok(());
         for id in resident {
+            status = crate::graph::check_cancel(cancel);
+            if status.is_err() {
+                break;
+            }
             let (up, down) = self.weights(b, id);
             stats.zeros += evaluate(id, up, down) as u64;
         }
         stats.expert += start.elapsed();
-        let mut status = Ok(());
         while active != 0 {
             let wait = Instant::now();
             let (id, slot, result) = rx.recv().map_err(|e| e.to_string())?;
             active -= 1;
             let now = Instant::now();
             stats.wait += now - wait;
+            if status.is_ok() {
+                status = crate::graph::check_cancel(cancel);
+            }
             match result {
                 Err(e) => status = Err(e),
                 Ok(end) if status.is_ok() => {
@@ -1017,7 +1025,7 @@ fn stream_recycles_slots_without_lfu_admission() {
     let mut stats = crate::stats::Stats::default();
     let mut seen = vec![0; shape.experts];
     cache
-        .stream(0, &experts, &bins, &mut stats, |id, up, _| {
+        .stream(0, &experts, &bins, &mut stats, None, |id, up, _| {
             assert_eq!(up[0], id as u8);
             seen[id] += 1;
             0
@@ -1028,9 +1036,24 @@ fn stream_recycles_slots_without_lfu_admission() {
     assert_eq!((stats.hits, stats.routes), (3, 123));
     assert_eq!(cache.staging.len(), STREAM_SLOTS);
     assert_eq!(cache.profile(), before);
+    let cancelled = std::sync::atomic::AtomicBool::new(false);
+    let result = cache.stream(
+        0,
+        &experts,
+        &bins,
+        &mut stats,
+        Some(&cancelled),
+        |_, _, _| {
+            cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+            0
+        },
+    );
+    assert!(result.unwrap_err().starts_with("[cancelled]"));
+    assert_eq!(cache.staging.len(), STREAM_SLOTS);
+    assert_eq!(cache.profile(), before);
     file.as_file().set_len(0).unwrap();
     assert!(cache
-        .stream(0, &experts, &bins, &mut stats, |_, _, _| 0)
+        .stream(0, &experts, &bins, &mut stats, None, |_, _, _| 0)
         .is_err());
     assert_eq!(cache.staging.len(), STREAM_SLOTS);
     assert_eq!(cache.profile(), before);
