@@ -31,6 +31,7 @@
 //!     f   = f32(isum_c[t][r])                   int32 -> f32, round-to-nearest-even
 //!     acc = acc + f * s                         Order::MulAdd   (two roundings)
 //!     acc = fma(f, s, acc)                      Order::Fma      (one rounding)
+//!     acc = acc + (f * sw[r][c]) * sx[t][c]     Order::WeightFirst (separate operations)
 //! y[t][r] = acc
 //! ```
 //!
@@ -103,7 +104,7 @@ pub mod raw {
             y: *mut f32,
             ystride: isize,
             accumulate: i32,
-            fused: i32,
+            order: i32,
         );
         pub fn i8g_utile8x8(
             x: *const u8,
@@ -158,6 +159,18 @@ pub const KS: usize = 8;
 pub enum Order {
     MulAdd,
     Fma,
+    /// MXFP4 expert up projection. Scale the integer dot before applying sx.
+    WeightFirst,
+}
+impl Order {
+    #[inline]
+    fn add(self, acc: f32, f: f32, sx: f32, sw: f32) -> f32 {
+        match self {
+            Self::MulAdd => acc + f * (sx * sw),
+            Self::Fma => f.mul_add(sx * sw, acc),
+            Self::WeightFirst => acc + (f * sw) * sx,
+        }
+    }
 }
 
 /// 64-byte-aligned byte buffer.
@@ -330,6 +343,7 @@ impl Packed {
     /// Store ready-made codes for elements `[k0, k0 + codes.len())` of vector `v`, with one scale
     /// per chunk. `k0` and `codes.len()` are multiples of `chunk`.
     #[expect(clippy::chunks_exact_to_as_chunks, clippy::manual_is_multiple_of)]
+    #[inline]
     pub fn set_codes(&mut self, v: usize, k0: usize, codes: &[i8], scales: &[f32]) {
         assert!(
             v < self.n
@@ -523,7 +537,11 @@ pub fn gemm(
         return gemm_two_level(x, w, sub, tg, rg, y, ystride, order, accumulate);
     }
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    if !accumulate && apple::enabled() && apple::run(x, w, &tg, &rg, y, ystride, order) {
+    if order != Order::WeightFirst
+        && !accumulate
+        && apple::enabled()
+        && apple::run(x, w, &tg, &rg, y, ystride, order)
+    {
         return;
     }
     let gb = x.group_bytes();
@@ -545,7 +563,11 @@ pub fn gemm(
                     y.as_mut_ptr().add(ti * G * ystride + ri * G),
                     ystride as isize,
                     accumulate as i32,
-                    (order == Order::Fma) as i32,
+                    match order {
+                        Order::MulAdd => 0,
+                        Order::Fma => 1,
+                        Order::WeightFirst => 2,
+                    },
                 );
             }
         }
@@ -644,14 +666,10 @@ fn gemm_two_level(
                 }
                 let sx = &x.scales()[(t * nch + c) * G..(t * nch + c) * G + G];
                 let sw = &w.scales()[(r * nch + c) * G..(r * nch + c) * G + G];
-                for a in 0..G {
-                    for b in 0..G {
-                        let s = sx[a] * sw[b];
-                        let f = isum[a * G + b] as f32;
-                        acc[a * G + b] = match order {
-                            Order::MulAdd => acc[a * G + b] + f * s,
-                            Order::Fma => f.mul_add(s, acc[a * G + b]),
-                        };
+                for (a, &x_scale) in sx.iter().enumerate() {
+                    for (b, &w_scale) in sw.iter().enumerate() {
+                        let i = a * G + b;
+                        acc[i] = order.add(acc[i], isum[i] as f32, x_scale, w_scale);
                     }
                 }
             }
@@ -707,13 +725,9 @@ pub fn gemm_ref(
                         }
                     }
                 }
-                let s = x.scales()[((t / G) * nch + c) * G + t % G]
-                    * w.scales()[((r / G) * nch + c) * G + r % G];
-                let f = isum as f32;
-                acc = match order {
-                    Order::MulAdd => acc + f * s,
-                    Order::Fma => f.mul_add(s, acc),
-                };
+                let sx = x.scales()[((t / G) * nch + c) * G + t % G];
+                let sw = w.scales()[((r / G) * nch + c) * G + r % G];
+                acc = order.add(acc, isum as f32, sx, sw);
             }
             y[yi] = acc;
         }

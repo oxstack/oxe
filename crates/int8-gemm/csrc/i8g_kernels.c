@@ -106,11 +106,12 @@ void i8g_udot8x8(const uint8_t *x, const int8_t *w, size_t steps, int32_t *out) 
 // isum_c is the exact int32 dot over chunk c (`steps_per_chunk` k-steps).
 // Float contract (fixed, documented in lib.rs): per element one f32 accumulator starting at +0.0
 // (or the old y when `accumulate`), for c ascending: s = sx*sw (one f32 multiply), then
-//   fused == 0:  acc = acc + (f32(isum) * s)    (multiply, round, add, round)
-//   fused != 0:  acc = fma(f32(isum), s, acc)
+//   order == 0:  acc = acc + (f32(isum) * s)    (multiply, round, add, round)
+//   order == 1:  acc = fma(f32(isum), s, acc)
+//   order == 2:  acc = acc + (f32(isum) * sw) * sx
 // int32 -> f32 is round-to-nearest-even (scvtf).
 void i8g_tile8x8(const int8_t *x, const int8_t *w, size_t steps_per_chunk, size_t nchunks, const float *sx, const float *sw,
-                 float *y, ptrdiff_t ystride, int accumulate, int fused) {
+                 float *y, ptrdiff_t ystride, int accumulate, int order) {
     float32x4_t f[16];
     if (accumulate) {
         for (int p = 0; p < 4; p++)
@@ -135,7 +136,14 @@ void i8g_tile8x8(const int8_t *x, const int8_t *w, size_t steps_per_chunk, size_
         }
         sx += 8;
         sw += 8;
-        if (fused) {
+        if (order == 2) {
+            for (int p = 0; p < 4; p++)
+                for (int q = 0; q < 4; q++) {
+                    const int i = p * 4 + q;
+                    const float32x4_t weighted = vmulq_f32(vcvtq_f32_s32(acc[i]), swq[q]);
+                    f[i] = vaddq_f32(f[i], vmulq_f32(weighted, sxp[p]));
+                }
+        } else if (order == 1) {
             for (int p = 0; p < 4; p++)
                 for (int q = 0; q < 4; q++)
                     f[p * 4 + q] = vfmaq_f32(f[p * 4 + q], vcvtq_f32_s32(acc[p * 4 + q]), vmulq_f32(sxp[p], swq[q]));
@@ -282,7 +290,7 @@ void i8g_probe_sdot4x4(const int8_t *x, const int8_t *w, size_t steps, int32_t *
 // Short-vector row kernel (attention q.k: k = head_dim, ONE chunk): one token group against `ngroups`
 // consecutive row groups in one call.
 //   y[t*ystride + g*8 + r] = +0.0 + f32(isum[t][g*8+r]) * (sx[t] * sw[g*8+r])
-// Bitwise the same as i8g_tile8x8(nchunks = 1, accumulate = 0, fused = 0) per row group; what it saves
+// Bitwise the same as i8g_tile8x8(nchunks = 1, accumulate = 0, order = 0) per row group; what it saves
 // is the per-tile set-up (call, branches, scale shuffles of the token side, half-vector stores),
 // which at k = 128 is a large part of a tile.
 void i8g_rows1(const int8_t *x, const int8_t *w, size_t steps, size_t ngroups, const float *sx, const float *sw, float *y,
