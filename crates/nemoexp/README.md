@@ -71,7 +71,8 @@ or disable profile replay and report the cache conditions.
 Set `OXE_NEMO_HMX_PREFILL=1` with `npu-device` for physical W8A8 execution,
 or use `emu` with `npu-prefill` for functional tests. CPU is the default.
 With `OXE_NEMO_PREFILL_BATCH=4096`, one routed expert sweep overlaps eight
-512-row mixer tiles. Tiles of at least 64 rows offload GDP Q/K/V, gate and
+512-row mixer tiles by default, or four with `OXE_NEMO_MIXER_TILE=1024`.
+Tiles of at least 64 rows offload GDP Q/K/V, gate and
 output projections, dense/shared FFNs and both MoE latent projections.
 The BF16 router, smaller tails and decode stay on CPU.
 A dedicated submit thread runs the blocking calls. Compute workers pack
@@ -80,10 +81,14 @@ activations and unpack GDP results directly into flat scratch.
 `hmx_dsp_ns` converts the backend's reported DSP microseconds to nanoseconds
 and can be zero on emulation. `hmx_marshal_ns` measures host packing and
 unpacking wall time. These times overlap CPU work and exclude RPC transport
-and queueing. The model fingerprint includes
-`hmx-w8a8:kblk512:fwht64:min64:tile512:setb-latent:v3` to separate CPU and previous
-HMX snapshots. An accelerator failure resets the session and disables HMX
-until restart.
+and queueing. The v4 HMX fingerprint separates CPU and previous HMX snapshots.
+It includes tile size and, with `OXE_NEMO_HMX_WIDE_KBLK=1`, each packed
+matrix’s block size, pass count and shift. Add `OXE_NEMO_HMX_2PASS=1` to
+try shifted readout. FWHT64 alone cannot guarantee overflow safety.
+The packer checks the worst case over all signed A8 inputs, which can
+require larger shifts than the automatic defaults. These settings remain
+experimental pending the Yoga 62-position full-logit KL gate.
+An accelerator failure resets the session and disables HMX until restart.
 
 ## Storage and memory
 

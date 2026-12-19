@@ -382,7 +382,7 @@ impl NemoSession {
             graph: Graph {
                 overlap: Default::default(),
                 cancel: None,
-                tile: crate::graph::MIXER_TILE,
+                tile: shared.plan.mixer_tile,
                 #[cfg(test)]
                 cancel_after_tile: false,
                 #[cfg(test)]

@@ -398,12 +398,12 @@ impl Remote {
     }
 }
 
-pub(super) fn fleet_reserve(batch: usize) -> Result<u64> {
+pub(super) fn fleet_reserve(batch: usize, hmx: bool) -> Result<u64> {
     let scratch = if batch <= 8 {
         0
     } else {
         // Account for frame encoding, decoding and one bounded I/O buffer.
-        weights::prefill_scratch(batch, true)
+        weights::prefill_scratch(batch, true, crate::graph::mixer_tile(hmx))
             .checked_add(8 << 20)
             .ok_or("fleet scratch overflow")?
     };
@@ -484,7 +484,7 @@ impl Node {
         let reserve = if matches!(mode, LayerSplit { .. }) && accelerator.is_none() {
             RESERVE
         } else {
-            fleet_reserve(batch)?
+            fleet_reserve(batch, accelerator.is_some())?
         };
         let (split, plan) = match mode {
             LayerSplit { split } if (1..40).contains(&split) => {
@@ -706,7 +706,7 @@ impl Node {
         if let Some(mode) = self.engine.graph.shared.plan.accelerator {
             layout.push(0x484d5800 | mode as u32);
             layout.extend(
-                blake3::hash(weights::HMX_POLICY).as_bytes()[..16]
+                self.engine.graph.shared.plan.hmx_policy.as_bytes()[..16]
                     .as_chunks::<4>()
                     .0
                     .iter()
