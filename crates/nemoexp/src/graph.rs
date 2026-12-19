@@ -1104,6 +1104,7 @@ fn stream_routes(
         weights,
         latent,
     } = routes;
+    let mut wide = mxfp4::Wide::default();
     let mut timing = Stats::default();
     let mut sum = vec![vec![0.; latent[0].len()]; latent.len()];
     let s = cache.shape();
@@ -1139,7 +1140,7 @@ fn stream_routes(
                 inputs: group.iter().map(|&i| &x[i / 10]).collect(),
             })
             .collect();
-        let (results, zeros) = mxfp4::evaluate(&jobs, s, &mut timing);
+        let (results, zeros) = mxfp4::evaluate(&mut wide, &jobs, s, &mut timing);
         for (&i, row) in bins[id].iter().zip(results.into_iter().flatten()) {
             outputs[i] = row;
         }
@@ -1339,7 +1340,8 @@ pub(crate) fn routed(
                 mxfp4::Expert { up, down, inputs }
             })
             .collect();
-        let (results, zeros) = mxfp4::evaluate(&jobs, cache.shape(), stats);
+        let (results, zeros) =
+            mxfp4::evaluate(&mut Default::default(), &jobs, cache.shape(), stats);
         stats.zeros += zeros as u64;
         for (group, rows) in groups.into_iter().zip(results) {
             for (&i, row) in group.iter().zip(rows) {
