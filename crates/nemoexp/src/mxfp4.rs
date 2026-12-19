@@ -440,24 +440,41 @@ mod neon {
         }
     }
 
-    pub(super) fn codes(block: &[u8; 17]) -> [i8; 32] {
-        let mut result = [0; 32];
-        // SAFETY: one 16-byte LUT, 16 packed bytes after the exponent,
-        // and two disjoint 16-byte halves of the result.
+    #[inline(always)]
+    fn store_steps(steps: &mut [u8], v: usize, lo: int8x16_t, hi: int8x16_t) {
+        let lane = (v % 8) * 8;
+        let dst = &mut steps[lane..][..3 * 64 + 8];
+        // SAFETY: the checked slice covers all four eight-byte stores,
+        // spaced 64 bytes apart. NEON permits unaligned stores.
+        unsafe {
+            let p = dst.as_mut_ptr().cast::<i8>();
+            vst1_s8(p, vget_low_s8(lo));
+            vst1_s8(p.add(64), vget_high_s8(lo));
+            vst1_s8(p.add(128), vget_low_s8(hi));
+            vst1_s8(p.add(192), vget_high_s8(hi));
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn pack_block(b: &[u8; 17], steps: &mut [u8], v: usize) {
+        // SAFETY: LUT and the code payload after the exponent each contain 16 bytes.
         unsafe {
             let table = vld1q_s8(LUT.as_ptr());
-            let bytes = vld1q_u8(block[1..].as_ptr());
-            vst1q_s8(
-                result.as_mut_ptr(),
-                vqtbl1q_s8(table, vandq_u8(bytes, vdupq_n_u8(15))),
-            );
-            vst1q_s8(
-                result[16..].as_mut_ptr(),
-                vqtbl1q_s8(table, vshrq_n_u8::<4>(bytes)),
-            );
+            let bytes = vld1q_u8(b[1..].as_ptr());
+            let lo = vqtbl1q_s8(table, vandq_u8(bytes, vdupq_n_u8(15)));
+            let hi = vqtbl1q_s8(table, vshrq_n_u8::<4>(bytes));
+            store_steps(steps, v, lo, hi);
         }
-        result
     }
+
+    #[inline(always)]
+    pub(super) fn pack_input(b: &[i8; 32], steps: &mut [u8], v: usize) {
+        // SAFETY: both halves of the fixed-size activation block contain 16 bytes.
+        unsafe {
+            store_steps(steps, v, vld1q_s8(b.as_ptr()), vld1q_s8(b[16..].as_ptr()));
+        }
+    }
+
     pub(super) fn four_float(rows: [&[u8]; 4], x: &[f32]) -> [f32; 4] {
         // SAFETY: fixed chunks bound all activation and code loads.
         unsafe {
@@ -502,10 +519,29 @@ impl<'a> Input<'a> {
 // Two GEMM token groups, one bit per active lane in the down projection.
 pub(crate) const GROUP: usize = u16::BITS as usize;
 
+// Each block spans four K=8 steps in a group of eight vectors.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+fn packed_block(p: &mut Packed, v: usize, j: usize) -> (&mut [u8], &mut f32) {
+    let block = (v / 8) * p.nchunks() + j;
+    let (data, scales) = p.parts_mut();
+    (
+        &mut data[block * 256..][..256],
+        &mut scales[block * 8 + v % 8],
+    )
+}
+
 fn pack_inputs(inputs: &[&Input<'_>]) -> Packed {
     let mut x = Packed::zeroed(inputs.len(), inputs[0].blocks.len() * 32, 32);
     for (lane, input) in inputs.iter().enumerate() {
         for (i, b) in input.blocks.iter().enumerate() {
+            #[cfg(target_arch = "aarch64")]
+            {
+                let (steps, scale) = packed_block(&mut x, lane, i);
+                neon::pack_input(&b.values, steps, lane);
+                *scale = b.scale;
+            }
+            #[cfg(not(target_arch = "aarch64"))]
             x.set_codes(lane, i * 32, &b.values, &[b.scale]);
         }
     }
@@ -535,10 +571,16 @@ fn wide_up(up: &[u8], stride: usize, x: &Packed, mut emit: impl FnMut(usize, usi
             for (row, bytes) in panel.chunks_exact(stride).enumerate() {
                 for (j, b) in bytes.as_chunks::<17>().0.iter().enumerate() {
                     #[cfg(target_arch = "aarch64")]
-                    let codes = neon::codes(b);
+                    {
+                        let (steps, factor) = packed_block(w, row, j);
+                        neon::pack_block(b, steps, row);
+                        *factor = scale(b[0]);
+                    }
                     #[cfg(not(target_arch = "aarch64"))]
-                    let codes = std::array::from_fn::<_, 32, _>(|k| LUT[nibble(b, k) as usize]);
-                    w.set_codes(row, j * 32, &codes, &[scale(b[0])]);
+                    {
+                        let codes = std::array::from_fn::<_, 32, _>(|k| LUT[nibble(b, k) as usize]);
+                        w.set_codes(row, j * 32, &codes, &[scale(b[0])]);
+                    }
                 }
             }
             let sink = |first: usize, _: usize, data: &[f32]| emit(i, first, data);
@@ -1421,6 +1463,38 @@ mod tests {
         }
     }
     #[test]
+    fn equal_up_different_down_stays_grouped() {
+        let s = crate::Shape {
+            latent: 32,
+            hidden: 32,
+            ..crate::NANO
+        };
+        let mut up = vec![0x11; 32 * 17];
+        for b in up.as_chunks_mut::<17>().0 {
+            b[0] = 127;
+        }
+        let mut down = vec![0; up.len()];
+        PackedW2::pack(&up, 32, 32).unwrap().store(&mut down);
+        let silent = vec![0; down.len()];
+        let x = Input::new(&[1.; 32], true);
+        let jobs = [
+            Expert {
+                up: &up,
+                down: &down,
+                inputs: vec![&x; GROUP],
+            },
+            Expert {
+                up: &up,
+                down: &silent,
+                inputs: vec![&x],
+            },
+        ];
+        let (out, _) = evaluate(&mut Wide::default(), &jobs, s, &mut Default::default());
+        assert!(out[0][0].iter().all(|&v| v > 0.));
+        assert!(out[1][0].iter().all(|&v| v.to_bits() == 0));
+    }
+
+    #[test]
     fn wide_sparse_tails_and_exceptional_weights() {
         let s = crate::Shape {
             latent: 96,
@@ -1428,7 +1502,7 @@ mod tests {
             ..crate::NANO
         };
         let mut up = weights(s.latent, s.hidden);
-        for row in up.chunks_exact_mut(51) {
+        for row in up.as_chunks_mut::<51>().0 {
             row[0] = 127;
             row[1] = 0x11;
         }
@@ -1443,7 +1517,7 @@ mod tests {
         let mut raw = weights(s.hidden, s.latent);
         for n in [300, 17] {
             if n == 17 {
-                for (i, row) in raw.chunks_exact_mut(9 * 17).enumerate() {
+                for (i, row) in raw.as_chunks_mut::<{ 9 * 17 }>().0.iter_mut().enumerate() {
                     row[0] = 255;
                     row[1..17].fill(0x77);
                     if i % 2 == 1 {
@@ -1480,7 +1554,9 @@ mod tests {
                 .zip(&refs)
             {
                 let hidden: Vec<_> = up
-                    .chunks_exact(51)
+                    .as_chunks::<51>()
+                    .0
+                    .iter()
                     .map(|row| {
                         let mut sum = [0.; 8];
                         batch_scalar(row, &[input], &mut sum);
@@ -1490,7 +1566,11 @@ mod tests {
                 zeros += hidden.iter().filter(|&&v| v == 0.).count();
                 let mut single = vec![0.; 96];
                 packed.apply(&hidden, &mut single).unwrap();
-                for (((v, b), a), row) in y.iter().zip(g).zip(single).zip(raw.chunks_exact(9 * 17))
+                for (((v, b), a), row) in y
+                    .iter()
+                    .zip(g)
+                    .zip(single)
+                    .zip(raw.as_chunks::<{ 9 * 17 }>().0)
                 {
                     let mut scalar = 0.;
                     for (j, &h) in hidden.iter().enumerate() {
@@ -1709,7 +1789,7 @@ mod tests {
         let mut up = weights(s.latent, s.hidden);
         // A negative bias on the first block gives about 86% zeros,
         // with different active columns for each token.
-        for row in up.chunks_exact_mut(24 * 17) {
+        for row in up.as_chunks_mut::<{ 24 * 17 }>().0 {
             row[0] = 127;
             row[1..17].fill(0xbb);
         }
