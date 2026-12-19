@@ -1,10 +1,11 @@
 //! Keep SAM on the same committed prefix as the target. Sampled requests
 //! use the server's standard sampler over the verified target rows.
-use crate::engine::{Engine, EngineError, Result, Top1};
+use crate::engine::{Engine, EngineError, FastMode, Result, Top1};
 use model::dflash::SuffixAutomaton;
 use model::episodic::{
     episodic_draft_mode_from_env, EpisodicDraftMemory, EpisodicDraftMode, EPISODIC_PROTO_DIM,
 };
+use std::path::{Path, PathBuf};
 
 struct Correction {
     draft: u32,
@@ -93,7 +94,35 @@ impl Episodes {
     }
 }
 
+fn stq_path(checkpoint: &Path, explicit: Option<PathBuf>) -> Result<Option<PathBuf>> {
+    if let Some(path) = explicit {
+        if path
+            .as_os_str()
+            .as_encoded_bytes()
+            .iter()
+            .all(u8::is_ascii_whitespace)
+        {
+            return Err(EngineError(
+                "OXE_NEMO_STQ_PATH must name an STQ file".into(),
+            ));
+        }
+        return Ok(Some(path));
+    }
+    let sibling = if checkpoint.is_dir() {
+        checkpoint.join("model.oxstq")
+    } else {
+        checkpoint.with_extension("oxstq")
+    };
+    match sibling.symlink_metadata() {
+        Ok(_) => Ok(Some(sibling)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(EngineError(format!("Nano STQ {}: {e}", sibling.display()))),
+    }
+}
+
 pub struct Nano {
+    checkpoint: PathBuf,
+    stq_loaded: bool,
     pub(crate) prefixes: Option<nemoexp::PrefixStore>,
     episodes: Episodes,
     max_depth: usize,
@@ -122,6 +151,8 @@ impl Nano {
     #[cfg(test)]
     pub(crate) fn fixture(inner: nemoexp::Engine) -> Self {
         Self {
+            checkpoint: PathBuf::new(),
+            stq_loaded: false,
             prefixes: None,
             max_depth: 3,
             depth: 3,
@@ -130,6 +161,30 @@ impl Nano {
             episodes: Episodes::new(true),
             logits: vec![],
         }
+    }
+
+    fn discover_stq(&mut self, explicit: Option<PathBuf>) -> Result<()> {
+        let source = if explicit.is_some() {
+            "OXE_NEMO_STQ_PATH"
+        } else {
+            "Nano STQ sibling"
+        };
+        if let Some(path) = stq_path(&self.checkpoint, explicit)? {
+            let metadata = path
+                .metadata()
+                .map_err(|e| EngineError(format!("{source} {}: {e}", path.display())))?;
+            if !metadata.is_file() {
+                return Err(EngineError(format!(
+                    "{source} {}: expected a regular STQ file",
+                    path.display()
+                )));
+            }
+            self.inner
+                .attach_fast_stq(&path)
+                .map_err(|e| EngineError(format!("{source} {}: {e}", path.display())))?;
+            self.stq_loaded = true;
+        }
+        Ok(())
     }
 
     pub fn open(
@@ -150,6 +205,8 @@ impl Nano {
         let available = available_memory()
             .ok_or_else(|| EngineError("cannot determine available memory for Nano".into()))?;
         Ok(Self {
+            checkpoint: path.to_owned(),
+            stq_loaded: false,
             prefixes: nemoexp::PrefixStore::from_env(),
             max_depth,
             depth: max_depth,
@@ -176,6 +233,23 @@ impl Engine for Nano {
     #[cfg(feature = "npu-prefill")]
     fn set_distill_mode(&mut self, mode: crate::engine::FastMode) {
         self.inner.set_distill_fast(mode.is_fast());
+    }
+    fn prepare_request_mode(&mut self, mode: FastMode) -> Result<()> {
+        if mode.is_fast() && !mode.is_turbo() {
+            if !self.stq_loaded && !self.checkpoint.as_os_str().is_empty() {
+                self.discover_stq(std::env::var_os("OXE_NEMO_STQ_PATH").map(PathBuf::from))?;
+            }
+        } else if self.stq_loaded {
+            self.inner.release_fast_stq_ring().map_err(EngineError)?;
+        }
+        Ok(())
+    }
+    fn set_fast_mode(&mut self, _mode: FastMode) {
+        self.inner.set_fast_stq_decode(false);
+    }
+    fn set_decode_mode(&mut self, mode: FastMode) {
+        self.inner
+            .set_fast_stq_decode(self.stq_loaded && mode.is_fast() && !mode.is_turbo());
     }
     fn admit_request(&mut self, _prompt: usize, _predict: i64) -> Result<()> {
         self.inner.begin_request();
@@ -496,15 +570,7 @@ fn sam_at_mtp_depth_and_fallback() {
 
 #[test]
 fn replay_legacy_hotset_and_lfu_profile() {
-    let mut nano = Nano {
-        prefixes: None,
-        max_depth: 3,
-        depth: 3,
-        inner: nemoexp::mini_engine(),
-        sam: SuffixAutomaton::new(),
-        episodes: Episodes::new(true),
-        logits: vec![],
-    };
+    let mut nano = Nano::fixture(nemoexp::mini_engine());
     nano.prefill(&[1, 2, 3]).unwrap();
     let legacy = nano.inner.hint();
     let profile = nano.warm_hint().unwrap();
@@ -519,15 +585,7 @@ fn replay_legacy_hotset_and_lfu_profile() {
 
 #[test]
 fn decode_reuses_sampled_row_and_preserves_history() {
-    let mut nano = Nano {
-        prefixes: None,
-        max_depth: 3,
-        depth: 3,
-        inner: nemoexp::mini_engine(),
-        sam: SuffixAutomaton::new(),
-        episodes: Episodes::new(true),
-        logits: vec![],
-    };
+    let mut nano = Nano::fixture(nemoexp::mini_engine());
     let mut row = nano.prefill(&[1, 2, 3]).unwrap().to_vec();
     let base = row.as_ptr();
     assert!(nano.decode_reusing(4, &mut row).unwrap());
@@ -920,5 +978,183 @@ fn wide_copy_stops_match_plain_continuation() {
             assert!(wide.2 == plain.2);
             assert_eq!(wide.3, plain.3);
         }
+    }
+}
+
+#[cfg(test)]
+mod nano_stq {
+    use super::*;
+    use crate::{engine::FastConfig, generate::Worker};
+    use nemoexp::stq::Format;
+
+    const FAST: FastMode = FastMode::NearLossless(FastConfig::default_near_lossless());
+    const STRICT: FastMode = FastMode::Strict;
+
+    fn bits(row: &[f32]) -> Vec<u32> {
+        assert_eq!(row.len(), 16);
+        assert!(row.iter().all(|v| v.is_finite()));
+        row.iter().map(|v| v.to_bits()).collect()
+    }
+
+    fn run(nano: &mut Nano, mode: FastMode) -> (Vec<u32>, Vec<u32>) {
+        nano.prepare_request_mode(mode).unwrap();
+        nano.admit_request(4, 2).unwrap();
+        nano.reset();
+        nano.set_fast_mode(STRICT);
+        let prompt = bits(nano.prefill(&[1, 2, 3, 4]).unwrap());
+        nano.set_decode_mode(mode);
+        let row = bits(nano.decode(5).unwrap());
+        nano.set_fast_mode(STRICT);
+        (prompt, row)
+    }
+
+    #[test]
+    fn switching_and_tainted_prefix() {
+        for (format, name) in [(Format::Stq1, "oxstq1"), (Format::Stq2, "oxstq2")] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut clean = Nano::fixture(nemoexp::mini_stq_engine(
+                &dir.path().join("reference"),
+                format,
+            ));
+            let reference = run(&mut clean, STRICT);
+            let mut nano = Nano::fixture(nemoexp::mini_stq_engine(
+                &dir.path().join("model.oxstq"),
+                format,
+            ));
+            nano.checkpoint = if format == Format::Stq1 {
+                dir.path().to_owned()
+            } else {
+                dir.path().join("model.gguf")
+            };
+            let identity = nano.state_id();
+            assert_eq!(run(&mut nano, STRICT), reference);
+            assert!(!nano.stq_loaded);
+            let fast = run(&mut nano, FAST);
+            assert_eq!(fast.0, reference.0);
+            assert_ne!(fast.1, reference.1);
+            let stats = nano.inner.stats();
+            for field in [
+                format!("stq_format={name}"),
+                "stq_routes=10 ".into(),
+                "stq_misses=10".into(),
+                "stq_capacity_estimate=32 ".into(),
+            ] {
+                assert!(stats.contains(&field), "{stats}");
+            }
+            assert_eq!(nano.state_id(), identity);
+            assert_eq!(run(&mut nano, FAST), fast);
+            assert!(nano.inner.stats().contains("stq_misses=0"));
+            assert_eq!(run(&mut nano, STRICT), reference);
+            assert!(nano.inner.stats().contains("stq_routes=0 "));
+            assert_eq!(
+                run(&mut nano, FastMode::Turbo(FastConfig::default_turbo())),
+                reference
+            );
+            assert_eq!(run(&mut nano, FAST), fast);
+
+            nano.reset();
+            clean.reset();
+            let mut worker = Worker::new(nano, 4);
+            let mut oracle = Worker::new(clean, 4);
+            let tok = crate::tests_hotfix::synthetic_tokenizer_with_eos(257);
+            let mut p = crate::tests::greedy();
+            p.fast_mode = FAST;
+            p.n_predict = 4;
+            let mut prompt = vec![1, 2, 3, 4];
+            let result = worker.generate(&tok, &prompt, &p, &mut |_| true).unwrap();
+            assert_eq!(worker.cache.fast_taint_pos, Some(prompt.len()));
+            assert!(!worker.engine.inner.stats().contains("stq_routes=0 "));
+            prompt.extend(result.tokens);
+            p.fast_mode = STRICT;
+            let actual = worker.generate(&tok, &prompt, &p, &mut |_| true).unwrap();
+            let expected = oracle.generate(&tok, &prompt, &p, &mut |_| true).unwrap();
+            assert_eq!(worker.cache.fast_taint_pos, None);
+            assert_eq!(actual.tokens, expected.tokens);
+            assert_eq!(
+                bits(worker.engine.decode(6).unwrap()),
+                bits(oracle.engine.decode(6).unwrap())
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_path_fails_before_streaming() {
+        // Keep process environment changes isolated from parallel tests.
+        if std::env::var_os("OXE_NEMO_STQ_PATH").as_deref()
+            != Some(std::ffi::OsStr::new("missing.oxstq"))
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .current_dir(dir.path())
+                .env("OXE_NEMO_STQ_PATH", "missing.oxstq")
+                .arg("nano_stq::explicit_path_fails_before_streaming")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut nano = Nano::fixture(nemoexp::mini_stq_engine(
+            &dir.path().join("model.oxstq"),
+            Format::Stq1,
+        ));
+        nano.checkpoint = dir.path().to_owned();
+        let reference = run(&mut nano, STRICT);
+        nano.reset();
+        let mut worker = Worker::new(nano, 4);
+        let tok = crate::tests_hotfix::synthetic_tokenizer_with_eos(257);
+        let mut p = crate::tests::greedy();
+        p.fast_mode = FAST;
+        p.n_predict = 1;
+        let err = worker
+            .generate(&tok, &[1, 2, 3], &p, &mut |_| {
+                panic!("invalid pack streamed a token")
+            })
+            .unwrap_err();
+        assert!(format!("{err:?}").contains("OXE_NEMO_STQ_PATH missing.oxstq"));
+        assert_eq!(run(&mut worker.engine, STRICT), reference);
+    }
+
+    #[test]
+    fn absent_and_invalid_sidecars() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model.oxstq");
+        let mut nano = Nano::fixture(nemoexp::mini_engine());
+        nano.checkpoint = dir.path().to_owned();
+        let reference = run(&mut nano, STRICT);
+        assert_eq!(run(&mut nano, FAST), reference);
+        assert!(!nano.stq_loaded);
+        let other = dir.path().join("other.oxstq");
+        let check = |nano: &mut Nano| {
+            let err = nano.discover_stq(Some(other.clone())).unwrap_err();
+            assert!(
+                err.0.contains("OXE_NEMO_STQ_PATH") && err.0.contains("other.oxstq"),
+                "{err}"
+            );
+        };
+        check(&mut nano);
+        std::fs::write(&other, b"broken").unwrap();
+        check(&mut nano);
+        std::fs::write(&path, b"broken").unwrap();
+        assert_eq!(run(&mut nano, STRICT), reference);
+        assert!(nano
+            .prepare_request_mode(FAST)
+            .unwrap_err()
+            .0
+            .contains("model.oxstq"));
+        assert!(!nano.stq_loaded);
+        let mut other_model = Nano::fixture(nemoexp::mini_stq_engine(
+            &dir.path().join("a"),
+            Format::Stq1,
+        ));
+        let _different = nemoexp::mini_stq_engine(&dir.path().join("b"), Format::Stq2);
+        let err = other_model
+            .discover_stq(Some(dir.path().join("b")))
+            .unwrap_err();
+        assert!(err.0.contains("checkpoint"), "{err}");
+        other_model
+            .discover_stq(Some(dir.path().join("a")))
+            .unwrap();
+        assert!(other_model.stq_loaded);
     }
 }

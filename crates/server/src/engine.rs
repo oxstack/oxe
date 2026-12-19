@@ -227,6 +227,10 @@ pub trait Engine: Send + 'static {
         false
     }
     fn record_sampling(&mut self, _elapsed: std::time::Duration) {}
+    /// Validate mode-specific resources before prefill or streaming any token.
+    fn prepare_request_mode(&mut self, _mode: FastMode) -> Result<()> {
+        Ok(())
+    }
     /// Check remaining memory commitments before mutating the primary slot.
     fn admit_request(&mut self, _prompt: usize, _predict: i64) -> Result<()> {
         Ok(())

@@ -1,8 +1,22 @@
 # Experimental OXSTQ1 and OXSTQ2 routed experts
 
-Use this local format to fit more Nano routed experts in the same cache. It is lossy. Creating a pack does not activate it. Standard sessions keep their existing MXFP4 experts and dense policies.
+Use this local format to fit more Nano routed experts in the same cache. It is lossy. The server uses the pack only for local NemoChonk `:fast` decode and speculative verification. Strict requests, `:turbo` and prompt prefill keep MXFP4 routed experts. Dense weights come from the original checkpoint throughout.
 
-## Use
+## Server discovery
+
+For a safetensors checkpoint at `/models/nano`, create `/models/nano/model.oxstq`. For `/models/nano.gguf`, create `/models/nano.oxstq`.
+
+```sh
+cargo run --release --locked -p nemoexp --bin nemo_stq_pack -- /models/nano /models/nano/model.oxstq 2.25 --format stq2
+```
+
+Start the server with the original checkpoint and append `:fast` to the model name in the request. To select a different file, set `OXE_NEMO_STQ_PATH=/models/custom.oxstq` in the server or `oxe serve` environment. An explicit path takes precedence. An absent sibling leaves `:fast` on MXFP4. A missing explicit file or an invalid selected pack fails the fast request. The server validates the header, checkpoint identity, rates and derived file length before generation. It checks each payload against its BLAKE3 digest on a cache miss, so a corrupt expert can fail a stream in progress. Restart the server to replace a loaded pack.
+
+The first `:fast` request reserves 4 MiB for fixed metadata and scratch plus worker panels and buffers for up to 25 decode or verification rows. Decode borrows budget from the MXFP4 expert cache, keeping at least 80 MXFP4 slots for prefill. Consecutive fast requests can reuse the STQ ring. KV growth or a strict or turbo request can reclaim it. The server keeps the strict checkpoint identity and limits strict reuse and disk persistence to the untainted prefix.
+
+Read the Nano request log for `stq_format` (`oxstq1` or `oxstq2`), `stq_capacity_estimate`, `stq_resident`, `stq_routes` and `stq_misses`. Routes and misses count only STQ work in this request, including draft and verification. A loaded format with zero routes indicates no STQ execution.
+
+## Standalone use
 
 From the workspace root, pass the original Nano GGUF or safetensors checkpoint directory and a new output path.
 
@@ -12,7 +26,7 @@ cargo run --release --locked -p nemoexp --bin nemo_stq_pack -- /models/nano /mod
 
 Choose `2`, `2.5` or `3` for uniform payload rates. Use `2.25` or `mixed-2.5` to assign 3-bit codes to the highest-energy quarter or half of experts and 2-bit codes to the rest. Energy is the sum of squared MXFP4 weights over both projections. This is a sensitivity proxy. Mixed conversion makes an extra checkpoint pass. Conversion holds one expert and its working buffers at a time, parallelizes row tiles and publishes the temporary file without overwriting a destination.
 
-Open with `nemoexp::Engine::open_stq(checkpoint, pack, context, available_bytes)`. The base checkpoint supplies all other weights under the existing dense policy. The pack is tied to the same checkpoint identity as the Nano loader, including canonical paths and file metadata. Moving or touching checkpoint files may require repacking. A distinct plan fingerprint separates snapshots. The API is local only. It bypasses MXFP4 sidecars and rejects MXFP4 warmup hints and profiles.
+Open with `nemoexp::Engine::open_stq(checkpoint, pack, context, available_bytes)`. The base checkpoint supplies all other weights under the existing dense policy. The pack is tied to the same checkpoint identity as the Nano loader, including canonical paths and file metadata. Moving or touching checkpoint files may require repacking. A distinct plan fingerprint separates snapshots. This standalone API uses STQ throughout the local session. It bypasses MXFP4 sidecars and rejects MXFP4 warmup hints and profiles.
 
 ## Pack a survey
 

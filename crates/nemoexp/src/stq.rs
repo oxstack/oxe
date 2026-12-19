@@ -720,6 +720,22 @@ impl Store {
         workers: usize,
         tokens: usize,
     ) -> Result<Self> {
+        let (store, checksum) = Self::validated(path, plan, workers, tokens)?;
+        let mut hash = blake3::Hasher::new();
+        hash.update(&plan.fingerprint);
+        hash.update(&checksum);
+        plan.fingerprint = *hash.finalize().as_bytes();
+        Ok(store)
+    }
+
+    // Server decode borrows the strict plan. Its prompt and snapshot identity
+    // must never change when attaching a lossy decode-only sidecar.
+    pub(crate) fn validated(
+        path: &Path,
+        plan: &Plan,
+        workers: usize,
+        tokens: usize,
+    ) -> Result<(Self, [u8; 32])> {
         let mut file = File::open(path).map_err(io_error)?;
         let count = keys(plan).count();
         let mut h = vec![0; 40 + 33 * count];
@@ -757,10 +773,6 @@ impl Store {
         if file.metadata().map_err(io_error)?.len() != offset as u64 {
             return Err("wrong STQ length".into());
         }
-        let mut hash = blake3::Hasher::new();
-        hash.update(&plan.fingerprint);
-        hash.update(&checksum);
-        plan.fingerprint = *hash.finalize().as_bytes();
         drop(h);
         let mut scratch = if sparse {
             Scratch::default()
@@ -768,28 +780,31 @@ impl Store {
             Scratch::new()
         };
         scratch.outputs.resize(tokens * 10 * NANO.latent, 0.);
-        Ok(Self {
-            file,
-            entries,
-            scratch,
-            sparse,
-            order: Vec::with_capacity(tokens * 10),
-            workers: (0..workers)
-                .map(|_| {
-                    let mut panel = Scratch::panel(8 * NANO.hidden);
-                    if sparse {
-                        panel.outputs.resize(8 * NANO.latent, 0.);
-                    }
-                    Worker { panel, zeros: 0 }
-                })
-                .collect(),
-            fifo: std::collections::VecDeque::with_capacity(count),
-            cursor: 0,
-            used: 0,
-            written: 0,
-            mean: (offset - start).div_ceil(count),
-            count,
-        })
+        Ok((
+            Self {
+                file,
+                entries,
+                scratch,
+                sparse,
+                order: Vec::with_capacity(tokens * 10),
+                workers: (0..workers)
+                    .map(|_| {
+                        let mut panel = Scratch::panel(8 * NANO.hidden);
+                        if sparse {
+                            panel.outputs.resize(8 * NANO.latent, 0.);
+                        }
+                        Worker { panel, zeros: 0 }
+                    })
+                    .collect(),
+                fifo: std::collections::VecDeque::with_capacity(count),
+                cursor: 0,
+                used: 0,
+                written: 0,
+                mean: (offset - start).div_ceil(count),
+                count,
+            },
+            checksum,
+        ))
     }
     pub(crate) fn payload_bytes(&self) -> usize {
         self.mean * self.count
@@ -808,8 +823,8 @@ impl Store {
         self.clear();
     }
     pub(crate) fn stats(&self, bytes: usize) -> String {
-        format!(" stq_arena_bytes={bytes} stq_capacity_estimate={} stq_resident={} stq_used_bytes={} stq_written_bytes={}",
-            self.capacity(bytes), self.fifo.len(), self.used, self.written)
+        format!(" stq_format={} stq_arena_bytes={bytes} stq_capacity_estimate={} stq_resident={} stq_used_bytes={} stq_written_bytes={}",
+            if self.sparse {"oxstq2"} else {"oxstq1"}, self.capacity(bytes), self.fifo.len(), self.used, self.written)
     }
     fn clear(&mut self) {
         for (k, _) in self.fifo.drain(..) {
@@ -893,6 +908,8 @@ impl Store {
             .as_ref()
             .is_some_and(|e| e.resident.is_some());
         let job = self.fetch(k, arena)?;
+        stats.stq_routes += ranks as u64;
+        stats.stq_misses += u64::from(!hit);
         stats.routes += ranks as u64;
         if hit {
             stats.hits += ranks as u64;
@@ -1131,6 +1148,26 @@ fn for_each_group(
         process(batch, rows)?;
     }
     Ok(())
+}
+
+#[cfg(feature = "testkit")]
+pub(crate) fn write_mini_pack(path: &Path, plan: &Plan, format: Format) {
+    // Sparse file with valid all-zero production records and real digests.
+    let mut h = header(plan);
+    if format == Format::Stq2 {
+        h[..8].copy_from_slice(MAGIC2);
+    }
+    let size = length(Rate::Two);
+    let digest = blake3::hash(&vec![0; size]);
+    for _ in keys(plan) {
+        h.push(Rate::Two as u8);
+        h.extend(digest.as_bytes());
+    }
+    h.extend(blake3::hash(&h).as_bytes());
+    let mut file = File::create_new(path).unwrap();
+    file.write_all(&h).unwrap();
+    file.set_len((h.len() + size * keys(plan).count()) as u64)
+        .unwrap();
 }
 
 #[cfg(test)]

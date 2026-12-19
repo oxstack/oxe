@@ -1689,7 +1689,7 @@ fn stream_routes(
     cancel: Option<&AtomicBool>,
     #[cfg(feature = "npu-prefill")] hmx: Option<crate::hmx::Layer<'_>>,
 ) -> Result<Batch> {
-    if cache.stq.is_some() {
+    if cache.stq.is_some() || (stats.fast_stq && !stats.prefilling) {
         check_cancel(cancel)?;
         return cache.stq_sum(
             b,
@@ -1901,7 +1901,7 @@ fn moe(
     // Block 40 is proposal-only. Teacher forcing ends at KV append.
     let [trunk, mtp] = cache.limits();
     let streaming = remote.as_ref().is_some_and(|peer| peer.streams(b));
-    let stq = cache.stq.is_some();
+    let stq = cache.stq.is_some() || (stats.fast_stq && !stats.prefilling);
     let reuse_routes = r.len() <= 8 || (stq && r.len() <= crate::MAX_VERIFY_ROWS + 1);
     if stq && remote.is_some() {
         return Err("STQ requires local experts".into());
