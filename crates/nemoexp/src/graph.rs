@@ -671,9 +671,14 @@ impl Graph {
         gdp: &mut [Gdp],
         journal: &mut Journal,
         base: Option<&[Gdp]>,
+        prefilling: bool,
     ) -> Result<Batch> {
         let start = Instant::now();
         self.stats.tokens += tokens.len() as u64;
+        self.stats.prefilling = prefilling;
+        if !prefilling {
+            self.stats.decode_tokens += tokens.len() as u64;
+        }
         let root = &self.shared.plan.root;
         let mut streams: Streams = tokens
             .iter()

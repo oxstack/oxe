@@ -560,7 +560,7 @@ fn formats_streaming_and_rollback() {
 fn streaming_mtp_all_backends() {
     let dir = tempfile::tempdir().unwrap();
     write_st(dir.path(), fixtures().0);
-    for compact in [Bf16, Q8, Q4Had, Q4HadAgg] {
+    for compact in [Bf16, Q8, Q4Had, Q4HadAgg, Q4HadK, Q45Had, Q4HadHead] {
         let mut plain = model(dir.path(), 464, compact);
         let mut profile = b"NEMOLF01".to_vec();
         for (b, (_, w)) in plain.graph.shared.plan.blocks.iter().enumerate() {
@@ -582,6 +582,9 @@ fn streaming_mtp_all_backends() {
             plain.prefill(&[id]).unwrap();
         }
         spec.prefill(&prompt).unwrap();
+        let prefill = spec.graph.stats.prefill_misses;
+        assert_eq!(spec.graph.stats.decode_misses, 0);
+        assert_eq!(spec.graph.stats.mtp_misses, 0);
         let (extra, rows) = spec.burst(0, &[], 3).unwrap();
         assert_eq!(extra, [0, 0, 0]);
         for row in rows {
@@ -589,9 +592,15 @@ fn streaming_mtp_all_backends() {
         }
         assert!(spec.bank == plain.bank);
         assert_eq!(plain.graph.stats.misses, 0);
-        assert!(spec.graph.stats.misses > 0);
-        assert_eq!(spec.graph.stats.accepted, 3);
         let stats = &spec.graph.stats;
+        assert_eq!(stats.prefill_misses, prefill);
+        assert!(prefill > 0 && stats.decode_misses > 0 && stats.mtp_misses > 0);
+        assert_eq!(
+            stats.misses,
+            stats.prefill_misses + stats.decode_misses + stats.mtp_misses
+        );
+        assert_eq!(stats.decode_tokens, 4);
+        assert_eq!(stats.accepted, 3);
         assert!(
             stats.shared_ffn_ns > 0
                 && stats.router_ns > 0
@@ -634,7 +643,7 @@ fn profile_roundtrip() {
 fn snapshots_require_matching_dense_mode() {
     let dir = tempfile::tempdir().unwrap();
     write_st(dir.path(), fixtures().0);
-    let modes = [Bf16, Q8, Q4Had, Q4HadAgg];
+    let modes = [Bf16, Q8, Q4Had, Q4HadAgg, Q4HadK, Q45Had, Q4HadHead];
     let snapshots = modes.map(|mode| {
         let mut engine = model(dir.path(), 80, mode);
         engine.prefill(&[1, 2]).unwrap();
@@ -1170,7 +1179,9 @@ fn mtp_subcache_hotset_roundtrip_and_strict_parity() {
         rows.sort();
         (bytes[..IDS].to_vec(), rows)
     };
-    assert_eq!(records(profile.clone()), records(restored.profile()));
+    let mut expected_profile = profile.clone();
+    decay_profile(&mut expected_profile);
+    assert_eq!(records(expected_profile), records(restored.profile()));
     assert!(
         (0..S.experts)
             .filter(|&id| restored.shared().lock().unwrap().cache.resident(40, id))
@@ -1244,6 +1255,54 @@ fn zero_depth_keeps_all_slots_for_trunk_on_replay() {
 #[cfg(test)]
 const IDS: usize = 8 + 41 * S.experts * 4;
 
+#[cfg(test)]
+fn decay_profile(profile: &mut [u8]) {
+    for n in profile[8..IDS].as_chunks_mut::<4>().0 {
+        *n = (u32::from_le_bytes(*n) / 2).to_le_bytes();
+    }
+}
+
+#[test]
+fn hint_rank_breaks_lfu_ties() {
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    let mut e = model_with_depth(dir.path(), 81, Q8, 0);
+    let ids: Vec<u8> = e.graph.shared.plan.blocks[..40]
+        .iter()
+        .enumerate()
+        .flat_map(|(b, (_, w))| {
+            (0..w.experts.len()).map(move |id| ((b * S.experts + id) as u32).to_le_bytes())
+        })
+        .take(82)
+        .flatten()
+        .collect();
+    assert_eq!(e.preload(&ids[..81 * 4]).unwrap(), 81);
+    assert_eq!(e.hint(), ids[..81 * 4]);
+    let shared = e.shared();
+    let mut arena = shared.lock().unwrap();
+    let cache = &mut arena.cache;
+    cache.shrink(80).unwrap();
+    assert_eq!(cache.hint(), ids[..80 * 4]);
+    // Load a new key. Its first real touch must outrank every
+    // seeded age at count one and displace the next coldest hint.
+    let key = u32::from_le_bytes(ids[81 * 4..].try_into().unwrap()) as usize;
+    let b = key / S.experts;
+    let stats = &mut e.graph.stats;
+    let pending = cache
+        .submit(
+            b,
+            &shared.plan.blocks[b].1.experts,
+            &[key % S.experts],
+            stats,
+        )
+        .unwrap()
+        .unwrap();
+    cache.finish(pending, stats).unwrap();
+    let hint = cache.hint();
+    assert_eq!(hint[..4], ids[81 * 4..]);
+    assert_eq!(hint[4..], ids[..79 * 4]);
+}
+
 #[test]
 fn lfu_evicted_keys_and_legacy_ids() {
     let dir = tempfile::tempdir().unwrap();
@@ -1263,11 +1322,13 @@ fn lfu_evicted_keys_and_legacy_ids() {
         .any(|(k, c)| u32::from_le_bytes(*c) > 0 && !ids.contains(&(k as u32).to_le_bytes())));
     let mut restored = model(dir.path(), 80, Q8);
     restored.preload(&profile).unwrap();
-    assert_eq!(&restored.profile()[8..IDS], counts);
+    let mut decayed = profile.clone();
+    decay_profile(&mut decayed);
+    assert_eq!(restored.profile()[8..IDS], decayed[8..IDS]);
     let mut plain = model_with_depth(dir.path(), 80, Q8, 0);
     plain.preload(&profile).unwrap();
     let cut = 8 + 40 * S.experts * 4;
-    assert_eq!(plain.profile()[8..cut], profile[8..cut]);
+    assert_eq!(plain.profile()[8..cut], decayed[8..cut]);
     assert!(profile[cut..IDS].iter().any(|&v| v != 0));
     assert!(plain.profile()[cut..IDS].iter().all(|&v| v == 0));
     let mut raw = model(dir.path(), 80, Q8);
@@ -1321,7 +1382,7 @@ fn mixed_resident_cold_routes_match_wait_first_bits() {
 fn zero_depth_skips_mtp_and_recycles_logits() {
     let dir = tempfile::tempdir().unwrap();
     write_st(dir.path(), fixtures().0);
-    for compact in [Bf16, Q8, Q4Had, Q4HadAgg] {
+    for compact in [Bf16, Q8, Q4Had, Q4HadAgg, Q4HadK, Q45Had, Q4HadHead] {
         let mut plain = model_with_depth(dir.path(), 80, compact, 0);
         let mut spec = model(dir.path(), 80, compact);
         plain.graph.stats.detail = false;
@@ -1331,7 +1392,11 @@ fn zero_depth_skips_mtp_and_recycles_logits() {
         let addr = first.as_ptr();
         assert_eq!(bits(&first), bits(&spec.prefill(&prompt).unwrap()));
         plain.recycle_logits(first);
-        let row = plain.prefill(&[0]).unwrap();
+        let before = plain.graph.stats.prefill_misses;
+        let row = plain.decode(0).unwrap();
+        assert_eq!(plain.graph.stats.prefill_misses, before);
+        assert!(plain.graph.stats.decode_misses > 0);
+        assert_eq!(plain.graph.stats.mtp_misses, 0);
         assert_eq!(row.as_ptr(), addr);
         let (_, rows) = spec.burst(0, &[], 3).unwrap();
         assert_eq!(bits(&row), bits(&rows[0]));
@@ -1347,4 +1412,25 @@ fn zero_depth_skips_mtp_and_recycles_logits() {
         spec.rewind(1).unwrap();
         assert_eq!(spec.graph.stats.committed, 5);
     }
+}
+
+#[test]
+fn dense_plan_bytes_and_fingerprints() {
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    let (files, desc) = weights::Files::open(dir.path()).unwrap();
+    let mut fingerprints = std::collections::HashSet::new();
+    let [_, _, base, _, k, mixed, head] = [Bf16, Q8, Q4Had, Q4HadAgg, Q4HadK, Q45Had, Q4HadHead]
+        .map(|mode| {
+            let estimate = files.plan(&desc, S, false, mode).unwrap();
+            let loaded = files.plan(&desc, S, true, mode).unwrap();
+            assert_eq!(estimate.bytes, loaded.bytes);
+            assert_eq!(estimate.fingerprint, loaded.fingerprint);
+            assert!(fingerprints.insert(loaded.fingerprint));
+            estimate.bytes
+        });
+    let gdp = desc.trunk.iter().filter(|b| b.mixer == Mixer::Gdp).count() as u64;
+    assert_eq!(base - k, gdp * 48 * (34 - 18));
+    assert_eq!(k - mixed, 16 * (34 - 22));
+    assert_eq!(base - head, 16 * (34 - 18));
 }

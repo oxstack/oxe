@@ -9,6 +9,7 @@ mod graph;
 pub mod mxfp4;
 mod pack_cache;
 mod q4;
+mod q5;
 mod q8;
 mod rotation;
 mod stats;
