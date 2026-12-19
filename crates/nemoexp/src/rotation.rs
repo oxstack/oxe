@@ -19,7 +19,51 @@ static SIGNS: [f32; crate::NANO.dense] = {
     signs
 };
 
+#[cfg(nemo_asm)]
 pub(crate) fn rotate(x: &mut [f32]) {
+    unsafe extern "C" {
+        fn nemo_rotate_32(x: *mut f32, signs: *const f32, blocks: usize, norm: f32);
+        fn nemo_rotate_64(x: *mut f32, signs: *const f32, blocks: usize, norm: f32);
+        fn nemo_rotate_128(x: *mut f32, signs: *const f32, blocks: usize, norm: f32);
+    }
+    if x.is_empty() {
+        return;
+    }
+    let signs = &SIGNS[..x.len()];
+    // SAFETY: NEON is baseline. Both slices span exactly the same
+    // positive number of complete transforms and cannot alias.
+    unsafe {
+        if x.len().is_multiple_of(128) {
+            nemo_rotate_128(
+                x.as_mut_ptr(),
+                signs.as_ptr(),
+                x.len() / 128,
+                128f32.sqrt().recip(),
+            )
+        } else if x.len().is_multiple_of(64) {
+            nemo_rotate_64(
+                x.as_mut_ptr(),
+                signs.as_ptr(),
+                x.len() / 64,
+                64f32.sqrt().recip(),
+            )
+        } else {
+            assert!(x.len().is_multiple_of(32));
+            nemo_rotate_32(
+                x.as_mut_ptr(),
+                signs.as_ptr(),
+                x.len() / 32,
+                32f32.sqrt().recip(),
+            )
+        }
+    }
+}
+
+#[cfg(not(nemo_asm))]
+pub(crate) use reference as rotate;
+
+#[cfg(any(test, not(nemo_asm)))]
+pub(crate) fn reference(x: &mut [f32]) {
     assert!(x.len().is_multiple_of(32));
     let signs = &SIGNS[..x.len()];
     for (v, sign) in x.iter_mut().zip(signs) {
@@ -34,6 +78,7 @@ pub(crate) fn rotate(x: &mut [f32]) {
     }
 }
 
+#[cfg(any(test, not(nemo_asm)))]
 fn transform<const N: usize>(x: &mut [f32]) {
     for block in x.as_chunks_mut::<N>().0 {
         #[cfg(target_arch = "aarch64")]
@@ -61,7 +106,7 @@ fn scalar(x: &mut [f32]) {
     }
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", any(test, not(nemo_asm))))]
 #[inline]
 fn neon<const N: usize>(x: &mut [f32; N]) {
     use std::arch::aarch64::*;
@@ -198,4 +243,38 @@ fn outlier_projection_error() {
         mse[0], mse[1]
     );
     assert!(mse[1] < mse[0] * 0.5);
+}
+
+#[test]
+fn exact_signed_butterflies() {
+    for n in [
+        0,
+        32,
+        64,
+        96,
+        128,
+        1024,
+        3072,
+        3104,
+        3136,
+        crate::NANO.dense,
+    ] {
+        let mut x: Vec<_> = (0..n)
+            .map(|i| match i % 13 {
+                0 => -0.,
+                1 => f32::from_bits(1),
+                2 => -f32::MIN_POSITIVE,
+                _ => ((i * 97) % 503) as f32 / 37. - 7.,
+            })
+            .collect();
+        let mut expected = x.clone();
+        reference(&mut expected);
+        rotate(&mut x);
+        assert!(
+            x.iter()
+                .zip(expected)
+                .all(|(a, b)| a.to_bits() == b.to_bits()),
+            "width {n}"
+        );
+    }
 }
