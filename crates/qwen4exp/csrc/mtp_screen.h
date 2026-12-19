@@ -12,7 +12,7 @@
 
 namespace mtp_screen {
 // Four planes of 16 values, with signed levels {-3,-1,1,3}.
-// Quantize the query once per worker. Integer block dots are exact.
+// Quantize each query block once. Integer block dots are exact.
 struct Block {
     uint8_t bits[16];
     // Spend the low half of the FP32 scale on a third bit for lanes 0..15.
@@ -196,10 +196,7 @@ static_assert(sizeof(Query) == 76 && offsetof(Query, scale) == 64 &&
 extern "C" void fg_mtp_screen4(const Block *, const Query *, int, int, float *);
 #endif
 
-inline void score(const Block *rows, const float *x, int blocks, int first, int end, float *y) {
-    Query q[32];
-    for (int i = 0; i < blocks; ++i)
-        q[i] = prepare(x + 64 * i);
+inline void score_prepared(const Block *rows, const Query *q, int blocks, int first, int end, float *y) {
 #ifdef FG_MTP_SCREEN_ASM
     if (blocks > 0 && end - first >= 4) {
         const int count = (end - first) & ~3;
@@ -216,6 +213,85 @@ inline void score(const Block *rows, const float *x, int blocks, int first, int 
         y[r] = s;
     }
 }
+
+inline void score(const Block *rows, const float *x, int blocks, int first, int end, float *y) {
+    Query q[32];
+    for (int i = 0; i < blocks; ++i)
+        q[i] = prepare(x + 64 * i);
+    score_prepared(rows, q, blocks, first, end, y);
+}
+
+struct alignas(64) Top {
+    int ids[128], count;
+
+    void select(const float *scores, int first, int end, int k) {
+        count = 0;
+        // Scan ascending IDs. Insert after equal scores, including at the cutoff.
+        for (int i = first; i < end; ++i) {
+            if (!std::isfinite(scores[i]) || (count == k && scores[i] <= scores[ids[k - 1]]))
+                continue;
+            int j = std::min(count, k - 1);
+            while (j && scores[ids[j - 1]] < scores[i]) {
+                ids[j] = ids[j - 1];
+                --j;
+            }
+            ids[j] = i;
+            count = std::min(k, count + 1);
+        }
+    }
+};
+
+// Per draft context. Each parallel phase finishes before ggml starts the next.
+struct ShortBatch {
+    static constexpr int workers = 32;
+    Query queries[3][32];
+    Top local[3][workers], best[3];
+
+    template<class Wait>
+    void scan(const Block *rows, const float *x, int blocks, int n, int batch,
+              int ith, int nth, float *scores, Wait wait) {
+        for (int j = ith; j < batch * blocks; j += nth)
+            queries[j / blocks][j % blocks] = prepare(x + 64*j);
+        wait();
+        for (int i = 0; i < batch; ++i)
+            score_prepared(rows, queries[i], blocks, n*ith/nth, n*(ith+1)/nth, scores+i*n);
+    }
+
+    void merge(const float *scores, int i, int nth, int k) {
+        int pos[workers]{};
+        auto &out = best[i];
+        out.count = 0;
+        while (out.count < k) {
+            int winner = -1, id = -1;
+            for (int t = 0; t < nth; ++t) {
+                const auto &list = local[i][t];
+                if (pos[t] == list.count) continue;
+                int r = list.ids[pos[t]];
+                // Earlier shards have smaller IDs, so keep the first tie.
+                if (winner < 0 || scores[r] > scores[id]) {
+                    winner = t;
+                    id = r;
+                }
+            }
+            if (winner < 0) break;
+            out.ids[out.count++] = id;
+            ++pos[winner];
+        }
+    }
+
+    template<class Wait>
+    void select(const float *scores, float *logits, int n, int batch, int k, int ith, int nth, Wait wait) {
+        for (int i = 0; i < batch; ++i) {
+            int first = n*ith/nth, end = n*(ith+1)/nth;
+            local[i][ith].select(scores+i*n, first, end, k);
+            std::fill(logits+i*n+first, logits+i*n+end, -INFINITY);
+        }
+        wait();
+        for (int i = ith; i < batch; i += nth)
+            merge(scores+i*n, i, nth, k);
+        wait();
+    }
+};
 
 // Stable row order for ties. No heap storage even at maximum K.
 template <class Exact> inline void rescore(const float *scores, int n, int k, float *logits, Exact exact) {

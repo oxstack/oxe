@@ -83,6 +83,13 @@ fn apply(input: &Shared<'_>, w: &[u8], rows: usize) -> Batch {
     project::<false>(input, w, rows, &mut Default::default())
 }
 
+// Keep the measured split-SDOT projections separate from the I8MM
+// crossover for other shapes.
+#[cfg(target_arch = "aarch64")]
+fn split_sdot(rows: usize, blocks: usize) -> bool {
+    cfg!(nemo_q4_asm) && matches!((rows, blocks), (768 | 3072 | 12288, 96) | (3072, 24))
+}
+
 pub fn project<const Q5: bool>(
     input: &Shared<'_>,
     w: &[u8],
@@ -98,7 +105,7 @@ pub fn project<const Q5: bool>(
     // projections. Keep SDOT for narrow odd batches to avoid padding.
     if std::arch::is_aarch64_feature_detected!("i8mm") {
         match input.rows.len() {
-            2 if !Q5 && rows > 4096 => {
+            2 if !Q5 && rows > 4096 && !split_sdot(rows, k) => {
                 return i8mm::run::<Q5, 1>(input.rotated(), k, w, rows, buffers)
             }
             4 => return i8mm::run::<Q5, 2>(input.rotated(), k, w, rows, buffers),
@@ -229,6 +236,45 @@ impl<const B: usize> Inputs<'_, B> {
         let tiles = w[row * k * BYTES..][..4 * k * BYTES].as_chunks::<72>().0;
         // Check all activation lengths once, outside the K loop.
         let inputs = self.0.map(|x| &x[..tiles.len()]);
+        #[cfg(nemo_q4_asm)]
+        if matches!(B, 1 | 2)
+            && bias.len() >= k
+            && matches!(k, 24 | 96)
+            && split_sdot(w.len() / (k * BYTES), k)
+        {
+            const { assert!(size_of::<Block>() == 36 && std::mem::offset_of!(Block, scale) == 32) };
+            unsafe extern "C" {
+                fn nemo_q4_b1(
+                    w: *const u8,
+                    x: *const Block,
+                    bias: *const i32,
+                    k: usize,
+                    dst: *mut f32,
+                );
+                fn nemo_q4_b2(
+                    w: *const u8,
+                    x: *const Block,
+                    bias: *const i32,
+                    k: usize,
+                    dst: *mut f32,
+                    x2: *const Block,
+                );
+            }
+            // SAFETY: dotprod and four output rows checked by tile. Slices
+            // above cover k complete tiles and k repr(C) blocks per input.
+            // Bias and output arrays are contiguous in token order.
+            let w = tiles.as_ptr().cast();
+            let bias = bias.as_ptr().cast();
+            let out = dst.as_mut_ptr().cast();
+            unsafe {
+                if B == 1 {
+                    nemo_q4_b1(w, inputs[0].as_ptr(), bias, k, out);
+                } else {
+                    nemo_q4_b2(w, inputs[0].as_ptr(), bias, k, out, inputs[1].as_ptr());
+                }
+            }
+            return;
+        }
         for (j, tile) in tiles.iter().enumerate() {
             // SAFETY: fixed 72-byte tile contains four unaligned BF16s
             // and four 16-byte vectors. Each activation has 32 bytes.
@@ -278,6 +324,43 @@ impl<const B: usize> Inputs<'_, B> {
 mod tests {
     use super::*;
     use crate::{mxfp4, q8};
+    #[cfg(nemo_q4_asm)]
+    #[test]
+    fn split_sdot_bits() {
+        for (rows, k) in [(768, 96), (3072, 24)] {
+            let mut weights = vec![0; rows * k * BYTES];
+            for (j, tile) in weights.as_chunks_mut::<72>().0.iter_mut().enumerate() {
+                for (i, byte) in tile.iter_mut().enumerate() {
+                    *byte = (j * 13 + i * 79) as u8;
+                }
+                for (i, bits) in [0x3f80u16, 0xbf80, 1, 0x8000].into_iter().enumerate() {
+                    tile[2 * i..2 * i + 2].copy_from_slice(&bits.to_le_bytes());
+                }
+            }
+            let blocks: Vec<_> = (0..2 * k)
+                .map(|j| Block {
+                    values: std::array::from_fn(|i| (j * 11 + i * 67) as i8),
+                    scale: 0.003 * (j + 1) as f32,
+                })
+                .collect();
+            let check = |x: &[Block], y: &[f32]| {
+                for (r, v) in y.iter().enumerate() {
+                    assert_eq!(v.to_bits(), Inputs([x]).scalar(&weights, r)[0].to_bits());
+                }
+            };
+            let a = &blocks[..k];
+            let b = &blocks[k..];
+            let mut buffers = Default::default();
+            check(
+                a,
+                &Inputs([a]).multiply::<false>(&weights, rows, &mut buffers)[0],
+            );
+            let y = Inputs([a, b]).multiply::<false>(&weights, rows, &mut buffers);
+            check(a, &y[0]);
+            check(b, &y[1]);
+        }
+    }
+
     #[test]
     fn packing_edges() {
         let mut bytes = [0; BYTES];
