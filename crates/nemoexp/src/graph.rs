@@ -350,6 +350,63 @@ fn scatter_heads(heads: &[f32], s: Shape, rows: &mut Batch) {
     }
 }
 
+#[cfg(test)]
+mod mixer_tests;
+#[cfg(target_arch = "aarch64")]
+mod neon;
+
+fn normalized_keys(s: Shape, qk: &[f32], h: usize) -> [[f32; crate::NANO.dk]; 4] {
+    let src = [1, 2, 3, 0].map(|i| &qk[(i * s.heads + h) * s.dk..][..s.dk]);
+    #[cfg(target_arch = "aarch64")]
+    let sums = neon::squares(src);
+    #[cfg(not(target_arch = "aarch64"))]
+    let sums = src.map(|x| dot(x, x));
+    let mut keys = [[0.; crate::NANO.dk]; 4];
+    for ((key, x), sum) in keys.iter_mut().zip(src).zip(sums) {
+        let r = (sum + 1e-6).sqrt().recip();
+        for (y, &v) in key.iter_mut().zip(x) {
+            *y = v * r;
+        }
+    }
+    keys
+}
+fn scan(
+    s: Shape,
+    state: &mut [f32],
+    heads: &mut [f32],
+    mixed: &[f32],
+    alpha: &Batch,
+    beta: &Batch,
+) {
+    let rows = alpha.len();
+    let n = s.heads * (4 * s.dk + 3 * s.dv);
+    state
+        .par_chunks_mut(s.dk * s.dv)
+        .zip(heads.par_chunks_mut(rows * s.dv))
+        .enumerate()
+        .for_each(|(h, (state, output))| {
+            for (t, (row, out)) in mixed
+                .chunks_exact(n)
+                .zip(output.chunks_exact_mut(s.dv))
+                .enumerate()
+            {
+                let (qk, val) = row.split_at(4 * s.heads * s.dk);
+                let keys = normalized_keys(s, qk, h);
+                decay_project(state, alpha[t][h], &keys[0], out);
+                let mut diff = [0.; crate::NANO.dv];
+                for i in 0..3 {
+                    let j = i * s.heads + h;
+                    for ((d, &p), v) in diff.iter_mut().zip(out.iter()).zip(&val[j * s.dv..]) {
+                        *d = (v - p) * beta[t][j];
+                    }
+                    reflect_project(state, &keys[i], &diff, &keys[i + 1], out);
+                }
+                for x in out {
+                    *x /= (s.dk as f32).sqrt();
+                }
+            }
+        });
+}
 impl Gdp {
     #[cfg(feature = "npu-prefill")]
     fn run_hmx(
@@ -463,40 +520,7 @@ impl Gdp {
         stats.gdp_conv_ns += start.elapsed().as_nanos();
         let start = Instant::now();
         buf.heads.resize(s.heads * s.dv * rows, 0.);
-        self.state
-            .par_chunks_mut(s.dk * s.dv)
-            .zip(buf.heads.par_chunks_mut(rows * s.dv))
-            .enumerate()
-            .for_each(|(h, (state, output))| {
-                for (t, (row, out)) in buf
-                    .mixed
-                    .chunks_exact(n)
-                    .zip(output.chunks_exact_mut(s.dv))
-                    .enumerate()
-                {
-                    let (qk, val) = row.split_at(4 * s.heads * s.dk);
-                    let mut keys = [[0.; crate::NANO.dk]; 4];
-                    for (key, index) in keys.iter_mut().zip([1, 2, 3, 0]) {
-                        let x = &qk[(index * s.heads + h) * s.dk..][..s.dk];
-                        let r = (dot(x, x) + 1e-6).sqrt().recip();
-                        for (y, &v) in key.iter_mut().zip(x) {
-                            *y = v * r;
-                        }
-                    }
-                    decay_project(state, alpha[t][h], &keys[0], out);
-                    let mut diff = [0.; crate::NANO.dv];
-                    for i in 0..3 {
-                        let j = i * s.heads + h;
-                        for ((d, &p), v) in diff.iter_mut().zip(out.iter()).zip(&val[j * s.dv..]) {
-                            *d = (v - p) * beta[t][j];
-                        }
-                        reflect_project(state, &keys[i], &diff, &keys[i + 1], out);
-                    }
-                    for x in out {
-                        *x /= (s.dk as f32).sqrt();
-                    }
-                }
-            });
+        scan(s, &mut self.state, &mut buf.heads, &buf.mixed, alpha, beta);
         stats.gdp_scan_ns += start.elapsed().as_nanos();
     }
 
@@ -929,11 +953,56 @@ fn index_scores(s: Shape, q: &[f32], proj: &[f32], keys: &[f32], n: usize) -> Ro
 
 fn top_ids(mut ranked: Vec<(f32, usize)>, top: usize) -> Vec<usize> {
     ranked.select_nth_unstable_by(top, |a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
-    let mut ids: Vec<_> = ranked[..top].iter().map(|p| p.1).collect();
-    ids.sort_unstable();
+    // IDs are a permutation of 0..ranked.len(). Emit only the winners,
+    // in the same ascending order used by softmax and the value reduction.
+    let mut local = [0u64; 64];
+    let mut large;
+    let words = ranked.len().div_ceil(64);
+    let bits = if words <= local.len() {
+        &mut local[..words]
+    } else {
+        large = vec![0u64; words];
+        &mut large[..]
+    };
+    for &(_, i) in &ranked[..top] {
+        bits[i / 64] |= 1 << (i % 64);
+    }
+    let mut ids = Vec::with_capacity(top);
+    for (i, mut word) in bits.iter().copied().enumerate() {
+        while word != 0 {
+            ids.push(i * 64 + word.trailing_zeros() as usize);
+            word &= word - 1;
+        }
+    }
     ids
 }
 
+fn attend(s: Shape, row: &mut [f32], keys: &[f32], values: &[f32], ids: &[usize], n: usize) {
+    #[cfg(target_arch = "aarch64")]
+    if s.att == 256 && row.len() == 16 * 256 && s.top == 2048 {
+        // The M2 gather cost outweighs skipping a few rejected keys.
+        // At 80% occupancy the selected set fills 128 complete tiles.
+        neon::attention(row, keys, values, ids, n, n >= 2560);
+        return;
+    }
+    independent(s, row, keys, values, ids, n);
+}
+
+fn independent(s: Shape, row: &mut [f32], keys: &[f32], values: &[f32], ids: &[usize], n: usize) {
+    row.par_chunks_mut(s.att).for_each(|head| {
+        let mut scores = ordered_scores_wide(head, keys, n);
+        // Ascending ids ensure compaction cannot overwrite a later score.
+        for (j, &i) in ids.iter().enumerate() {
+            scores[j] = scores[i] / (s.att as f32).sqrt();
+        }
+        scores.truncate(ids.len());
+        softmax(&mut scores);
+        head.fill(0.);
+        for (&i, p) in ids.iter().zip(scores) {
+            add_value(head, p, &values[i * s.att..][..s.att]);
+        }
+    });
+}
 impl Kv {
     fn wide(
         &self,
@@ -1014,19 +1083,8 @@ impl Kv {
         let start = Instant::now();
         q.par_iter_mut().enumerate().for_each(|(t, row)| {
             let ids = &ids[t];
-            row.par_chunks_mut(s.att).for_each(|head| {
-                let mut scores = ordered_scores_wide(head, keys, first + t);
-                // Ascending ids ensure compaction cannot overwrite a later score.
-                for (j, &i) in ids.iter().enumerate() {
-                    scores[j] = scores[i] / (s.att as f32).sqrt();
-                }
-                scores.truncate(ids.len());
-                softmax(&mut scores);
-                head.fill(0.);
-                for (&i, p) in ids.iter().zip(scores) {
-                    add_value(head, p, &values[i * s.att..][..s.att]);
-                }
-            });
+            let n = first + t;
+            attend(s, row, keys, values, ids, n);
         });
         stats.dsa_score_ns += start.elapsed().as_nanos();
     }
