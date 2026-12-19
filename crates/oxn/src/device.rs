@@ -341,6 +341,11 @@ impl Device {
                 "device: {n_sessions} sessions requested, need 1..=8"
             ));
         }
+        for name in ["ADSP_LIBRARY_PATH", "DSP_LIBRARY_PATH"] {
+            if std::env::var_os(name).is_some_and(|v| crate::suspect_library_path(v.as_ref())) {
+                eprintln!("oxn WARNING: {name} looks colon-separated. FastRPC expects ';' separators, e.g. {name}='/custom/dsp;/usr/lib/dsp'. An older system skeleton may load instead.");
+            }
+        }
         let mut h: *mut Opaque = std::ptr::null_mut();
         let mut err = [0 as c_char; ERR_LEN];
         let rc = unsafe { oxn_host_open(&mut h, n_sessions as c_int, err.as_mut_ptr(), ERR_LEN) };
@@ -361,6 +366,18 @@ impl Device {
         // never fails the RPC, so older firmwares without a separate HMX clock rail stay safe.
         for session in 0..n_sessions {
             let _ = dev.set_hmxclk(session, true);
+        }
+        let caps = dev.query_info_caps();
+        if dev.caps.is_some() {
+            eprintln!(
+                "oxn: Hexagon v73 skeleton caps={caps:#010x} w4a8={} dsa={} vtcm_draft={} batch={}",
+                caps & crate::CAP_GEMM_W4A8 != 0,
+                caps & crate::CAP_DSA != 0,
+                caps & crate::CAP_VTCM_DRAFT != 0,
+                caps & crate::CAP_BATCH != 0,
+            );
+        } else {
+            eprintln!("oxn WARNING: Hexagon v73 skeleton INFO failed, capabilities unknown");
         }
         Ok(dev)
     }
