@@ -71,10 +71,10 @@ pub fn interleave(data: &mut [u8], cols: usize) {
 
 #[cfg(test)]
 fn apply(input: &Shared<'_>, w: &[u8], rows: usize) -> Batch {
-    project(input, w, rows, &mut Default::default())
+    project::<false>(input, w, rows, &mut Default::default())
 }
 
-pub fn project(
+pub fn project<const Q5: bool>(
     input: &Shared<'_>,
     w: &[u8],
     rows: usize,
@@ -91,7 +91,7 @@ pub fn project(
             macro_rules! run {
                 ($b:literal) => {
                     Inputs::<$b>(std::array::from_fn(|i| &x[i * k..][..k]))
-                        .multiply(w, rows, buffers)
+                        .multiply::<Q5>(w, rows, buffers)
                 };
             }
             match x.len() / k {
@@ -109,7 +109,7 @@ pub fn project(
         .collect()
 }
 
-struct Inputs<'a, const B: usize>([&'a [Block]; B]);
+pub(crate) struct Inputs<'a, const B: usize>(pub(crate) [&'a [Block]; B]);
 impl<const B: usize> Inputs<'_, B> {
     fn scalar(&self, w: &[u8], row: usize) -> [f32; B] {
         let k = self.0[0].len();
@@ -139,7 +139,12 @@ impl<const B: usize> Inputs<'_, B> {
         }
         sums
     }
-    fn multiply(&self, w: &[u8], rows: usize, buffers: &mut crate::weights::Buffers) -> Batch {
+    fn multiply<const Q5: bool>(
+        &self,
+        w: &[u8],
+        rows: usize,
+        buffers: &mut crate::weights::Buffers,
+    ) -> Batch {
         #[cfg(target_arch = "aarch64")]
         let neon = crate::q8::use_dotprod();
         let mut flat = buffers.output(B, rows);
@@ -151,11 +156,21 @@ impl<const B: usize> Inputs<'_, B> {
                 #[cfg(target_arch = "aarch64")]
                 if neon && dst.len() == 4 {
                     // SAFETY: dotprod detected and four complete rows available.
-                    unsafe { self.sdot(w, 4 * i, dst) };
+                    unsafe {
+                        if Q5 {
+                            crate::q5::sdot(self, w, 4 * i, dst)
+                        } else {
+                            self.sdot(w, 4 * i, dst)
+                        }
+                    };
                     return;
                 }
                 for (j, row) in dst.iter_mut().enumerate() {
-                    *row = self.scalar(w, 4 * i + j)
+                    *row = if Q5 {
+                        crate::q5::scalar(self, w, 4 * i + j)
+                    } else {
+                        self.scalar(w, 4 * i + j)
+                    }
                 }
             });
         buffers.finish(flat, B)

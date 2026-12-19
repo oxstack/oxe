@@ -89,9 +89,15 @@ impl Engine for Nano {
     fn recycle_logits(&mut self, row: Vec<f32>) {
         self.inner.recycle_logits(row)
     }
+    fn decode(&mut self, token: u32) -> Result<&[f32]> {
+        self.inner.recycle_logits(std::mem::take(&mut self.logits));
+        self.logits = self.inner.decode(token).map_err(EngineError)?;
+        self.sam.extend(token);
+        Ok(&self.logits)
+    }
     fn decode_reusing(&mut self, token: u32, row: &mut Vec<f32>) -> Result<bool> {
         self.inner.recycle_logits(std::mem::take(row));
-        *row = self.inner.prefill(&[token]).map_err(EngineError)?;
+        *row = self.inner.decode(token).map_err(EngineError)?;
         self.sam.extend(token);
         Ok(true)
     }
