@@ -552,6 +552,7 @@ fn settle(e: &mut Engine, p: Pending, keep: usize) -> Result<()> {
             &mut e.scratch,
             &e.bank,
             &p.journal,
+            &mut e.graph.gdp_buffers,
             keep,
         );
     }

@@ -1821,7 +1821,7 @@ fn fused_verify_and_rewind_match_serial_state() {
     let prompt = [7, 0, 0, 0, 0, 0, 0, 0, 9];
     let mut spec = model(dir.path(), 464, Bf16);
     spec.graph.stats.detail = true;
-    for accepted in 0..=4 {
+    for (accepted, keep) in (0..=4).map(|n| (n, n + 1)).chain([(4, 0)]) {
         spec.reset();
         spec.begin_request();
         spec.prefill(&prompt).unwrap();
@@ -1853,10 +1853,11 @@ fn fused_verify_and_rewind_match_serial_state() {
         // Serialized bytes include the conv ring, GDP, hidden state and DSA KV.
         assert!(checkpoint(&spec) == states[rows.len()]);
         assert!(spec.graph.kv == plain.graph.kv);
-        spec.rewind(accepted + 1).unwrap();
-        assert!(checkpoint(&spec) == states[accepted + 1]);
-        for row in &rows[accepted + 1..] {
-            assert_eq!(bits(row), bits(&spec.decode(0).unwrap()));
+        spec.rewind(keep).unwrap();
+        assert!(checkpoint(&spec) == states[keep]);
+        for (i, row) in rows.iter().enumerate().skip(keep) {
+            let token = if i == 0 { 7 } else { 0 };
+            assert_eq!(bits(row), bits(&spec.decode(token).unwrap()));
         }
         assert!(checkpoint(&spec) == checkpoint(&plain));
     }
