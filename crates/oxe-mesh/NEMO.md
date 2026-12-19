@@ -13,10 +13,13 @@ always keeps its entire partition resident. Layer splits and plans with split
 expert banks require full residency on both peers.
 
 * With `Mode::LayerSplit { split: 20 }`, A embeds and runs blocks 0 through 19.
-  B runs blocks 20 through 39, readout, the vocabulary head and MTP. B also
-  needs the embedding for MTP. Each input position carries 36,864 bytes of
-  FP32 residuals plus framing and token metadata. The first position and batch
-  length identify a contiguous range.
+  B runs blocks 20 through 39, readout, the vocabulary head and MTP. Only A
+  loads the embedding table. This saves 1,610,612,736 bytes (1.50 GiB) on B
+  for 262,144 × 3,072 BF16 values. Each boundary position carries 36,864
+  bytes of FP32 residuals and a 6,144-byte embedding for MTP, plus framing
+  and metadata. Rows that require more precision travel as FP32. B keeps
+  up to eight recent rows. Both nodes preload every assigned expert before
+  serving requests. Admission still depends on the live budget on each host.
 * Use `Mode::FromEnv` to select expert ownership with
   `OXE_NEMO_FLEET_OWNERSHIP`. The default `split:208` is equivalent to
   `Mode::LatentExpertParallel { first_remote: 208 }`. A owns experts 0–207
@@ -35,6 +38,18 @@ expert banks require full residency on both peers.
   `Mode::Planned(Arc::new(plan))` with a `FleetPlan` indexed by model
   block (0–39 for the trunk, 40 for MTP). Set each MoE entry to
   `Local`, `RemoteWholeLayer` or `SplitAt(k)`. Non-MoE entries are unused.
+
+### LayerSplit admission example
+
+The Nano 95B checkpoint metadata with `q8_0` dense weights and a 4,096-token
+context gives these minimum available budgets, rounded up to 0.01 GiB.
+They include all 29 expert banks across the pair, the KV allowance and a
+3 GiB reserve per peer. Check both hosts before loading.
+
+| Split | A banks | A available | B banks including MTP | B available |
+| --- | ---: | ---: | ---: | ---: |
+| 20 | 14 | 28.57 GiB | 15 | 29.54 GiB |
+| 21 | 15 | 30.25 GiB | 14 | 27.85 GiB |
 
 ## Coordinator cache for whole banks
 
@@ -97,6 +112,39 @@ adds 12 bytes plus 3,072 latent bytes and 80 routing bytes per position.
 Replies add a 4-byte tag and 3,072 bytes per vector. Split counts depend
 on routing. These figures exclude session setup and transport overhead.
 
+## LayerSplit greedy decoding
+
+Both peers must support stage protocol v3. The authenticated partition
+includes the marker `0x4e530003` after the split. Older peers fail the
+layout check. The transport and expert-only protocol remain at version 2.
+
+For each greedy window, B compares the draft suffix with the target winners
+in order, keeps the seed plus the matching prefix, and settles its KV, GDP
+and MTP state. One `Winners` frame returns the target IDs and a proposal
+starting with the winner at the last kept position. A checks the same
+prefix and settles locally. The next `propose` for that seed uses the
+returned proposal without an exchange. Explicit verification still waits
+for `Decide` and `Ack` because the caller controls the accepted length.
+
+B can only run MTP in that reply while each input embedding is available.
+A new winner may be unknown to A until the reply arrives. On a cache miss,
+B stops drafting and can return just the verified seed. An initial draft or
+`propose_full(seed)` sends the seed embedding with `Draft`. Later inputs
+can use `NeedRow` and `Embedding` for up to two additional exchanges.
+To start immediately with one exchange, call
+`greedy(&[seed])` after prefill, then alternate `propose` and `greedy`.
+
+Set `OXE_NEMO_FLEET_STAGGER=1` on A to opt into one exchange per committed
+row instead of one per batch. After sending a verified input, A computes
+the next proposed input while B finishes the current row. Both stages run
+one row at a time. Intermediate `Step` replies carry the winner only as
+their proposal. On a hit A forwards the prepared boundary. On a miss A
+discards the speculative KV and GDP updates and returns the correct seed
+for the next call. A cancelled or failed exchange invalidates the session.
+Use `fleet.set_cancel` for cooperative cancellation and transport deadlines
+for blocked reads. Drop the fleet and replay the committed prefix on fresh
+links.
+
 ## Embedding the executor
 
 1. Call `nemoexp::mesh_fleet::Node::open(path, context, available, mode, worker)`
@@ -119,7 +167,7 @@ on routing. These figures exclude session setup and transport overhead.
    `fleet.prefill(prompt)` for the final logits. Select a seed from those logits.
 4. For greedy decoding, call `fleet.propose(seed)` then `fleet.greedy(&proposal)`.
    Emit the returned number of accepted inputs and use the returned target
-   winner as the next seed. To skip MTP, pass just the seed to greedy.
+   winner as the next seed. To verify one input, pass just the seed to greedy.
    For explicit stop handling, use `fleet.verify(&proposal)` and
    `fleet.commit(keep)` instead. The caller must check draft tokens against
    the preceding target rows before accepting them. Full logits cost 1 MiB

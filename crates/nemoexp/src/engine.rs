@@ -969,9 +969,14 @@ impl NemoSession {
         copy: &[u32],
         room: usize,
     ) -> Result<Vec<u32>> {
-        self.propose_with_tail(cache, token, (copy, false), room, |_, _| {
-            (Vec::new(), false)
-        })
+        self.propose_with_tail(
+            cache,
+            token,
+            (copy, false),
+            room,
+            |_, _| Ok(true),
+            |_, _| (Vec::new(), false),
+        )
         .map(|draft| draft.tokens)
     }
     fn propose_with_tail(
@@ -980,6 +985,7 @@ impl NemoSession {
         token: u32,
         proposal: (&[u32], bool),
         room: usize,
+        mut prepare_embedding: impl FnMut(&mut Graph, u32) -> Result<bool>,
         tail: impl FnOnce(&[u32], usize) -> (Vec<u32>, bool),
     ) -> Result<DraftProposal> {
         let base = self.tokens.len();
@@ -1000,6 +1006,9 @@ impl NemoSession {
             let mut chain = 1.;
             let result = (|| -> Result<()> {
                 for _ in 0..room.min(self.depth) {
+                    if !prepare_embedding(&mut self.graph, *t.last().unwrap())? {
+                        break;
+                    }
                     attempts += 1;
                     let start = self.detailed_stats().then(std::time::Instant::now);
                     h = self.graph.mtp(cache, &t[t.len() - 1..], &h, true)?;
@@ -1075,7 +1084,7 @@ impl NemoSession {
             episodic,
             draft_ms,
             verify_start,
-        } = self.propose_with_tail(cache, token, proposal, room, tail)?;
+        } = self.propose_with_tail(cache, token, proposal, room, |_, _| Ok(true), tail)?;
         let mut journal = self.window.take().map(|w| w.journal).unwrap_or_default();
         journal.resize_with(40, Vec::new);
         let verified = self

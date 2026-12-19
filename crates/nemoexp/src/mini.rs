@@ -2596,6 +2596,7 @@ fn hybrid_fleet_never_caches_remote_layers() {
 }
 #[test]
 fn layer_split_bitwise() {
+    fleet_parity(mesh_fleet::Mode::LayerSplit { split: 21 }, true, false);
     for quic in [false, true] {
         fleet_parity(mesh_fleet::Mode::LayerSplit { split: 20 }, false, quic)
     }
@@ -2865,4 +2866,10 @@ fn hybrid_wide_prefill_bitwise() {
         }
         reference.reset();
     }
+}
+
+#[cfg(test)]
+pub(super) fn stage_fixture(path: &Path) -> Engine {
+    write_gg(path, fixtures().1);
+    model(path, 464, Bf16)
 }

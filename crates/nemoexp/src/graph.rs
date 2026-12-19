@@ -1762,7 +1762,11 @@ fn embedding(recent: &mut Vec<(u32, Row)>, root: &Weights, id: u32) -> Result<Ro
     let row = if let Some(i) = recent.iter().position(|(t, _)| *t == id) {
         recent.remove(i).1
     } else {
-        let row = root.m["token_embd"].embed(id)?;
+        let row = root
+            .m
+            .get("token_embd")
+            .ok_or("missing fleet embedding")?
+            .embed(id)?;
         if recent.len() == 8 {
             recent.remove(0);
         }

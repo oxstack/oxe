@@ -870,7 +870,10 @@ impl Files {
             let mut add = |key: &str, raw: &str, r: usize, c: usize, op: Transform| -> Result<()> {
                 // Empty range denotes an expert-only worker. The first
                 // stage needs the embedding but never the vocabulary head.
-                if layers.is_empty() || (root && layers.end <= 40 && key != "token_embd") {
+                if layers.is_empty()
+                    || (key == "token_embd" && layers.start != 0)
+                    || (root && layers.end <= 40 && key != "token_embd")
+                {
                     return Ok(());
                 }
                 let gg = format!(
