@@ -106,9 +106,9 @@ fn scalar(x: &mut [f32]) {
     }
 }
 
-#[cfg(all(target_arch = "aarch64", any(test, not(nemo_asm))))]
+#[cfg(target_arch = "aarch64")]
 #[inline]
-fn neon<const N: usize>(x: &mut [f32; N]) {
+pub(super) fn neon<const N: usize>(x: &mut [f32; N]) {
     use std::arch::aarch64::*;
     // SAFETY: NEON is baseline. All loads and stores below use complete
     // four-float chunks, with disjoint halves for each butterfly.
