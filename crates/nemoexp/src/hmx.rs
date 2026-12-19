@@ -224,7 +224,7 @@ impl HmxRuntime {
         b: usize,
         names: &[&str],
         x: &[&[f32]],
-        dst: Destination<'_>,
+        mut dst: Destination<'_>,
         stats: &mut Stats,
     ) -> Result<()> {
         let start = Instant::now();
@@ -243,12 +243,20 @@ impl HmxRuntime {
             return Err("invalid HMX tile".into());
         }
         let act = self.ctx.act_zero_pad(0, 0, x.len(), k, k)?;
+        // act_zero_pad clears the last partial tile. Allocate scratch only
+        // for matrices whose activation width requires column padding.
         let valid = x.par_chunks(32).enumerate().all(|(rt, rows)| {
             #[cfg(target_arch = "aarch64")]
             if rows.len() == 32 && rows[0].len() == k {
                 let refs = std::array::from_fn(|i| rows[i]);
                 // SAFETY: distinct complete tiles, no submission until all writes finish.
                 return unsafe { act.put_scattered_checked(rt, &refs) };
+            }
+            if rows[0].len() == k {
+                return rows.iter().enumerate().all(|(r, row)| {
+                    // SAFETY: one writer per real row, no device access until join.
+                    unsafe { act.put_checked(rt * 32 + r, 0, row) }
+                });
             }
             let mut tile = vec![0.; 32 * k];
             for (dst, src) in tile.chunks_exact_mut(k).zip(rows) {
@@ -262,15 +270,35 @@ impl HmxRuntime {
         }
         stats.hmx_marshal_ns += start.elapsed().as_nanos();
         let ctx = &mut self.ctx;
-        let (outputs, dsp) = self.submit.install(move || {
-            let before = ctx.stats().dsp_us;
-            let outputs = if group.len() == 1 {
-                ctx.run(group[0], &act).map(|out| vec![out])
-            } else {
-                ctx.run_w8a8_group(&group, &act)
-            };
-            (outputs, ctx.stats().dsp_us.saturating_sub(before))
-        });
+        let submit = || {
+            self.submit.install(move || {
+                let before = ctx.stats().dsp_us;
+                let outputs = if group.len() == 1 {
+                    ctx.run(group[0], &act).map(|out| vec![out])
+                } else {
+                    ctx.run_w8a8_group(&group, &act)
+                };
+                (outputs, ctx.stats().dsp_us.saturating_sub(before))
+            })
+        };
+        // Only host-owned storage is prepared during submission. The session
+        // has one output bank, so no tile may be read until submit returns.
+        let (outputs, dsp) = if let Destination::Rows(rows) = &mut dst {
+            let ((result, done), ()) = rayon::join(
+                || (submit(), Instant::now()),
+                || {
+                    **rows = (0..x.len())
+                        .into_par_iter()
+                        .map(|_| vec![0.; widths[0]])
+                        .collect();
+                },
+            );
+            // Count only exposed allocation time after submission.
+            stats.hmx_marshal_ns += done.elapsed().as_nanos();
+            result
+        } else {
+            submit()
+        };
         stats.hmx_dsp_ns += u128::from(dsp) * 1000;
         let outputs = outputs?;
         let start = Instant::now();
@@ -284,13 +312,20 @@ impl HmxRuntime {
             }
             Destination::Flat(buf) => unpack(&outputs, &widths, x.len(), buf),
             Destination::Rows(rows) => {
-                *rows = (0..x.len())
-                    .into_par_iter()
-                    .map(|_| vec![0.; widths[0]])
-                    .collect();
-                rows.par_iter_mut().enumerate().all(|(t, row)| {
-                    // SAFETY: completed output, distinct destinations, exclusive session.
-                    unsafe { outputs[0].row_checked(t, 0, row) }
+                rows.par_chunks_mut(32).enumerate().all(|(rt, tile)| {
+                    #[cfg(target_arch = "aarch64")]
+                    if tile.len() == 32 {
+                        let mut iter = tile.iter_mut();
+                        let refs = std::array::from_fn(|_| iter.next().unwrap().as_mut_slice());
+                        // SAFETY: completed output stays exclusive through the join.
+                        unsafe {
+                            return outputs[0].scattered_checked(rt, refs);
+                        }
+                    }
+                    tile.iter_mut().enumerate().all(|(r, row)| {
+                        // SAFETY: only real rows of the completed output are read.
+                        unsafe { outputs[0].row_checked(rt * 32 + r, 0, row) }
+                    })
                 })
             }
         };
@@ -477,6 +512,34 @@ mod tests {
     use oxn::wfmt::{pack_w8a8_from_f32, w8a8_dequant_row};
 
     #[test]
+    fn half_conversion_bits() {
+        use half::f16;
+        let bits: Vec<_> = (0..=u16::MAX).collect();
+        let mut values = vec![0.; bits.len()];
+        oxn::tiles::halfs_to_f32s(&bits, &mut values);
+        for (&b, &v) in bits.iter().zip(&values) {
+            assert_eq!(v.to_bits(), f16::from_bits(b).to_f32().to_bits());
+        }
+        // Both sides of halfway, subnormal ties, overflow and a scalar tail.
+        values.extend([
+            1.0004882,
+            1.0004883,
+            1.0004884,
+            1.0014648,
+            2f32.powi(-25),
+            -2f32.powi(-25),
+            65520.,
+            -65520.,
+            -0.,
+        ]);
+        let mut packed = vec![0; values.len()];
+        oxn::tiles::f32s_to_halfs(&values, &mut packed);
+        for (&v, b) in values.iter().zip(packed) {
+            assert_eq!(b, f16::from_f32(v).to_bits());
+        }
+    }
+
+    #[test]
     fn set_a_and_b_budget() {
         let d = Descriptor::from_params(include_bytes!("../tests/nano.json")).unwrap();
         let list = matrices(&d, crate::NANO);
@@ -560,7 +623,10 @@ mod tests {
                 (&raw, 192)
             };
             for (row, expected) in flat.chunks_exact(stride).zip(&batch) {
-                assert_eq!(&row[offset..offset + o], expected);
+                assert!(row[offset..offset + o]
+                    .iter()
+                    .map(|x| x.to_bits())
+                    .eq(expected.iter().map(|x| x.to_bits())));
             }
             for j in 0..o {
                 let mut row = vec![0.; 512];

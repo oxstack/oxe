@@ -437,7 +437,6 @@ pub(crate) unsafe fn read_out_tile_rows_impl<const CHECK_FINITE: bool>(
     stride: usize,
     out: &mut [f32],
 ) -> bool {
-    use core::arch::aarch64::{vdupq_n_u32, vmaxvq_u32};
     assert!(
         stride >= len
             && stride
@@ -449,13 +448,40 @@ pub(crate) unsafe fn read_out_tile_rows_impl<const CHECK_FINITE: bool>(
     if len == 0 {
         return true;
     }
+    let mut rows = out.chunks_mut(stride);
+    // SAFETY: checked span includes all 32 rows. Source ownership is inherited.
+    unsafe {
+        read_tile_into::<CHECK_FINITE>(
+            src,
+            lay,
+            rt,
+            n0,
+            len,
+            std::array::from_fn(|_| rows.next().unwrap()),
+        )
+    }
+}
+
+/// # Safety
+/// Source must be a completed, readable output for lay, disjoint from all rows.
+#[cfg(target_arch = "aarch64")]
+pub(crate) unsafe fn read_tile_into<const CHECK_FINITE: bool>(
+    src: *const u16,
+    lay: &OutLayout,
+    rt: usize,
+    n0: usize,
+    len: usize,
+    rows: [&mut [f32]; TILE],
+) -> bool {
+    use core::arch::aarch64::{vdupq_n_u32, vmaxvq_u32};
+    check_read_tile(lay, rt, n0, len);
+    assert!(len > 0 && rows.iter().all(|r| r.len() >= len));
     let ot_n = lay.o / TILE;
     let rtiles = lay.t_pad / TILE;
     let chunk_elems = rtiles * ot_n * TILE_ELMS;
     let mut even = [0f32; TILE];
     let mut odd = [0f32; TILE];
     let mut bad = vdupq_n_u32(0);
-    let out_ptr = out.as_mut_ptr();
     // Keep the destination tile hot for split-K adds. Each element
     // still sees the same ascending chunk order.
     for ot in n0 / TILE..=(n0 + len - 1) / TILE {
@@ -477,12 +503,12 @@ pub(crate) unsafe fn read_out_tile_rows_impl<const CHECK_FINITE: bool>(
             if j0 == 0 && cnt == TILE {
                 for p in 0..TILE / 2 {
                     let re = 2 * p;
-                    // SAFETY: p < 16; (re + 1) * stride + d0 + 32 <= 31 * stride + len <= out.len().
+                    // SAFETY: p < 16 and d0 + 32 <= len in both disjoint rows.
                     unsafe {
                         line_to_f32_direct(
                             tp.add(p * 64),
-                            out_ptr.add(re * stride + d0),
-                            out_ptr.add((re + 1) * stride + d0),
+                            rows[re].as_mut_ptr().add(d0),
+                            rows[re + 1].as_mut_ptr().add(d0),
                             assign,
                             if check_now { Some(&mut bad) } else { None },
                         );
@@ -493,12 +519,12 @@ pub(crate) unsafe fn read_out_tile_rows_impl<const CHECK_FINITE: bool>(
                     // SAFETY: p < 16, so line p (64 halfs) lies inside the tile.
                     unsafe { line_to_f32(tp.add(p * 64), even.as_mut_ptr(), odd.as_mut_ptr()) };
                     let re = 2 * p;
-                    let e_dst = &mut out[re * stride + d0..re * stride + d0 + cnt];
+                    let e_dst = &mut rows[re][d0..d0 + cnt];
                     assign_or_add(e_dst, &even[j0..j1], assign);
                     if check_now && e_dst.iter().any(|v| !v.is_finite()) {
                         return false;
                     }
-                    let o_dst = &mut out[(re + 1) * stride + d0..(re + 1) * stride + d0 + cnt];
+                    let o_dst = &mut rows[re + 1][d0..d0 + cnt];
                     assign_or_add(o_dst, &odd[j0..j1], assign);
                     if check_now && o_dst.iter().any(|v| !v.is_finite()) {
                         return false;
