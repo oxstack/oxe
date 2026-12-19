@@ -476,20 +476,21 @@ impl Link {
         }
         Ok(())
     }
-    fn header(&mut self, worker: bool, n: usize) -> io::Result<Vec<u8>> {
+    fn header(&mut self, worker: bool, n: usize) -> io::Result<[u8; 17]> {
         self.seq = self.seq.checked_add(1).ok_or(InvalidData)?;
-        let mut h = b"NEM\x02".to_vec();
-        h.push(worker as u8);
-        h.extend(self.seq.to_le_bytes());
-        h.extend((n as u32).to_le_bytes());
+        let mut h = [0; 17];
+        h[..4].copy_from_slice(b"NEM\x02");
+        h[4] = worker as u8;
+        h[5..13].copy_from_slice(&self.seq.to_le_bytes());
+        h[13..].copy_from_slice(&(n as u32).to_le_bytes());
         Ok(h)
     }
     pub fn send(&mut self, f: Frame) -> io::Result<()> {
         let words = f.encode()?;
         check(words.len() <= MAX_WORDS)?;
         self.establish()?;
-        let mut data = self.header(self.worker, words.len())?;
-        data.reserve(4 * words.len() + 32);
+        let mut data = Vec::with_capacity(17 + 4 * words.len() + 32);
+        data.extend(self.header(self.worker, words.len())?);
         for w in words {
             data.extend(w.to_le_bytes())
         }
@@ -503,8 +504,9 @@ impl Link {
         self.io.read_exact(&mut h)?;
         let n = u32::from_le_bytes(h[13..].try_into().unwrap()) as usize;
         check((1..=MAX_WORDS).contains(&n) && self.header(!self.worker, n)? == h)?;
-        let mut data = h.to_vec();
         let end = 17 + 4 * n;
+        let mut data = Vec::with_capacity(end + 32);
+        data.extend(h);
         data.resize(end + 32, 0);
         self.io.read_exact(&mut data[17..])?;
         hmac::verify(&self.key, &data[..end], &data[end..]).map_err(|_| InvalidData)?;
@@ -524,6 +526,49 @@ impl Link {
 mod tests {
     use super::*;
     use std::{io::Cursor, os::unix::net::UnixStream};
+    #[test]
+    fn consecutive_stage_windows_preserve_float_bits() -> io::Result<()> {
+        let (client, server) = UnixStream::pair()?;
+        let mut a = Link::new(client, [7; 32], false);
+        let mut b = Link::new(server, [7; 32], true);
+        let worker = std::thread::spawn(move || -> io::Result<()> {
+            for base in 0..4 {
+                let NemoStageBoundary {
+                    base: pos, wide, ..
+                } = b.recv()?
+                else {
+                    panic!()
+                };
+                assert_eq!(pos, base);
+                assert_eq!(wide.len(), 9216);
+                assert!(wide.iter().all(|x| x.to_bits() == 0x80000000 + base));
+                b.send(Winners {
+                    ids: vec![base + 1],
+                    proposal: vec![base + 1],
+                })?;
+            }
+            Ok(())
+        });
+        for base in 0..4 {
+            a.send(NemoStageBoundary {
+                output: Output::Greedy,
+                base,
+                split: 20,
+                tokens: vec![base],
+                embeddings: vec![1.; 3072],
+                wide: vec![f32::from_bits(0x80000000 + base); 9216],
+            })?;
+            assert_eq!(
+                a.recv()?,
+                Winners {
+                    ids: vec![base + 1],
+                    proposal: vec![base + 1]
+                }
+            );
+        }
+        worker.join().unwrap()
+    }
+
     #[test]
     fn authenticated_sizes_and_rejection() -> io::Result<()> {
         let (tx, mut rx) = UnixStream::pair()?;

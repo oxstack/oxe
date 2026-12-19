@@ -180,6 +180,47 @@ Use `fleet.set_cancel` for cooperative cancellation and transport deadlines
 for blocked reads. Drop the fleet and replay the committed prefix on fresh
 links.
 
+### Spec-Ahead across windows
+
+Set `OXE_NEMO_FLEET_SPEC_AHEAD=1` on A before opening the LayerSplit node.
+It defaults off and takes precedence over Stagger. Admission charges a third
+GDP bank and 4 MiB for the extra row. B needs no new setting or wire format.
+
+After sending a greedy or full-logit window, A assumes the full window will
+commit. It searches the last 2,048 history tokens plus the window for a
+matching suffix of up to 16 tokens, preferring recent matches. It copies the
+following token or repeats the final input if no match exists. A runs its
+layers on that one seed while B processes the parent. The committed bank,
+parent scratch and predicted bank remain separate. The prediction owns the
+appended KV tail until resolution.
+
+Only a full commit with matching session epoch, parent window, extent and
+next input can reuse the row. Greedy also checks B's settled winner. With
+`verify` and `commit`, the caller samples the unchanged target logits and
+supplies the next input. A mismatch drops the row and truncates the KV
+vectors in fixed work per layer, independent of context length. A partial
+parent commit still uses the ordinary GDP journal replay. Prefill discards
+any prepared row. On failure, reconnect and replay as for Stagger.
+
+A hit skips seed computation on the next call. If the caller adds MTP
+candidates, A computes the remaining rows and sends them together with the
+seed in one frame. The caller remains in control of stopping. Low hit rates
+or a slow first stage can increase latency.
+
+Run the two-task timing experiment on the small 40-block fixture with
+`cargo test --locked -p nemoexp spec_ahead_lan -- --ignored --nocapture`.
+It uses authenticated Unix streams with 1.78 ms delay in each direction,
+24 greedy inputs from plain decoding, and widths one and two. Width two
+supplies the correct second token to every mode. The timer excludes setup
+and prefill. Overlap is the sum of intersections of A's predicted forward
+and B's corresponding verification through settlement and proposal. These
+measurements describe the fixture on one host. If A finishes during outbound
+transit, the reported compute overlap is zero. To exercise simultaneous
+compute with the same small matrices, run
+`OXE_NEMO_THREADS=1 cargo test --locked -p nemoexp --config 'profile.test.package.nemoexp.opt-level=0' spec_ahead_lan -- --ignored --nocapture`.
+Report that build separately from optimized timings. Production throughput needs
+a separate full-model run on both devices.
+
 ## Embedding the executor
 
 1. Call `nemoexp::mesh_fleet::Node::open(path, context, available, mode, worker)`

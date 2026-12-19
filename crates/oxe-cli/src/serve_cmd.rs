@@ -2326,6 +2326,7 @@ impl Host {
             "OXE_NEMO_PACK_CACHE",
             "OXE_NEMO_PACK_VERIFY",
             "OXE_NEMO_ROUTE_TRACE",
+            "OXE_NEMO_FLEET_SPEC_AHEAD",
             "OXE_NEMO_STATS",
             "OXE_QWEN4_NVME_KV",
             "OXE_QWEN4_NVME_KV_CACHE_MB",
@@ -3882,6 +3883,7 @@ margin_bytes = 1
     fn supervised_child_inherits_nano_overrides() {
         let settings = [
             ("OXE_NEMO_DECODE_CORES", "0,2-4"),
+            ("OXE_NEMO_FLEET_SPEC_AHEAD", "1"),
             ("OXE_NEMO_DRAFT_VOCAB", "0"),
         ];
         // Isolate ambient overrides from concurrent tests.
