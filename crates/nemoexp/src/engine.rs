@@ -419,11 +419,17 @@ impl NemoSession {
     /// Explicit local OXSTQ1 or OXSTQ2 session. The checkpoint still supplies every dense tensor.
     pub fn open_stq(path: &Path, pack: &Path, ctx: usize, available: u64) -> Result<Self> {
         let pool = pool(&[])?;
+        let workers = pool
+            .prefill
+            .as_ref()
+            .unwrap_or(&pool.decode)
+            .current_num_threads();
+        let tokens = prefill_batch().min(ctx).max(MAX_VERIFY_ROWS + 1);
+        let reserve = crate::stq::reserve(workers, tokens);
         let (mut plan, slots) = pool
             .decode
-            // Reserve the fixed record index, verification header, FIFO and panels.
-            .install(|| weights::load(path, ctx, available.saturating_sub(4 << 20), false))?;
-        let store = crate::stq::Store::open(pack, &mut plan)?;
+            .install(|| weights::load(path, ctx, available.saturating_sub(reserve), false))?;
+        let store = crate::stq::Store::open_sized(pack, &mut plan, workers, tokens)?;
         let slots = slots.min(store.payload_bytes().div_ceil(SLOT as usize));
         Self::create(
             (plan, slots),
@@ -458,6 +464,9 @@ impl NemoSession {
                 crate::cache::MtpSlots::configured(max_depth)?
             },
         )?;
+        if stq.is_some() {
+            cache.decode.reserve_stq(s);
+        }
         cache.stq = stq;
         #[cfg(feature = "npu-prefill")]
         let mut plan = plan;
@@ -1248,9 +1257,10 @@ impl NemoSession {
         prefilling: bool,
         score: bool,
     ) -> Result<Row> {
-        let rollback =
-            (prefilling && tokens.len() > self.graph.tile && self.graph.cancel.is_some())
-                .then(|| self.snapshot());
+        let rollback = (prefilling
+            && (tokens.len() > self.graph.tile || cache.stq.is_some())
+            && self.graph.cancel.is_some())
+        .then(|| self.snapshot());
         #[cfg(feature = "npu-prefill")]
         self.flush_edges(usize::MAX);
         #[cfg(feature = "npu-prefill")]

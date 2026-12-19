@@ -21,7 +21,7 @@ pub const RESERVE: u64 = 3 << 30;
 pub fn is_directory(path: &Path) -> bool {
     path.join("params.json").is_file() && path.join("tekken.json").is_file()
 }
-fn json(path: &Path, max: u64) -> Result<Vec<u8>> {
+pub(crate) fn json(path: &Path, max: u64) -> Result<Vec<u8>> {
     let mut buf = Vec::new();
     File::open(path)
         .and_then(|f| f.take(max + 1).read_to_end(&mut buf))

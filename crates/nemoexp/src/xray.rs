@@ -256,6 +256,17 @@ pub fn profile(
     let dense = engine.shared().plan.dense.name();
     let layers = survey(&mut engine, &probes)?;
     drop(engine);
+    report(layers, fingerprint, dense, counts, atlas, t)
+}
+
+pub(super) fn report(
+    layers: Survey,
+    fingerprint: String,
+    dense: &str,
+    counts: [usize; 8],
+    atlas: Atlas,
+    t: Thresholds,
+) -> Result<Value> {
     let coverage = counts[..KEEP].iter().all(|&n| n > 0);
     if !coverage {
         eprintln!("Incomplete protected atlas. ForeignSpecialist disabled.")

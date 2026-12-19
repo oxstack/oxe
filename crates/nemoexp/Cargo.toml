@@ -20,6 +20,7 @@ oxe-mesh = { path = "../oxe-mesh" }
 gguf = { path = "../gguf" }
 int8-gemm = { path = "../int8-gemm" }
 sched = { path = "../sched" }
+serde = { version = "1", features = ["derive"] }
 serde_json.workspace = true
 icu_properties = "2.4"
 half = "2.7"
