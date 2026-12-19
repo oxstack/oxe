@@ -38,8 +38,12 @@ const PROBES: u32 = GF_NO_WFETCH | GF_NO_YWRITE | GF_NO_HMX;
 // Only populated across adjacent compatible W8A8 commands in one snapshot.
 // K-block major, then row. A scalar equivalent of the VTCM activation prefix.
 struct PackedInput {
-    values: Vec<i8>,
+    values: Vec<u8>,
     scales: Vec<f32>,
+}
+
+fn relu2_lookup(table: &[u8], bits: u16) -> u16 {
+    u16_at(table, 2 * (bits as i16).max(0) as usize)
 }
 
 fn shared_activation(a: &BatchCmd, b: &BatchCmd) -> bool {
@@ -48,7 +52,7 @@ fn shared_activation(a: &BatchCmd, b: &BatchCmd) -> bool {
         && a.a[..2] == b.a[..2]
         && a.a[6..8] == b.a[6..8]
         && a.a[9] == b.a[9]
-        && (a.a[10] ^ b.a[10]) & (W8A8_F_X_TILES | W8A8_F_FWHT64) == 0
+        && (a.a[10] ^ b.a[10]) & (W8A8_F_X_TILES | W8A8_F_FWHT64 | crate::W8A8_F_X_NONNEG) == 0
 }
 
 struct Slot {
@@ -716,6 +720,11 @@ impl Backend for Emu {
 
     fn supports_attn_v2(&mut self) -> bool {
         (self.moe_caps & (CAP_ATTN | CAP_ATTN_V2)) == (CAP_ATTN | CAP_ATTN_V2)
+    }
+
+    fn supports_w8a8_relu2(&mut self) -> bool {
+        let required = crate::CAP_GEMM_W8A8 | crate::CAP_W8A8_RELU2;
+        self.moe_caps & required == required
     }
 
     fn supports_w8a8_swiglu(&mut self) -> bool {
@@ -1708,7 +1717,7 @@ impl Backend for Emu {
                         flags: c.a[13],
                     },
                 ),
-                OP_GEMM_W8A8 => emu.gemm_w8a8(
+                OP_GEMM_W8A8 => emu.gemm_w8a8_with_aux(
                     session,
                     &GemmW8a8Args {
                         x_slot: c.a[0],
@@ -1725,6 +1734,7 @@ impl Backend for Emu {
                         shift_plus_1: c.a[11],
                         vtcm_cap: c.a[12],
                     },
+                    c.a[crate::W8A8_AUX_OFF],
                 ),
                 OP_ATTN => emu.attn(session, &AttnParams::from_wire_args(&c.a)),
                 _ => Err(format!("BATCH[{i}]: unsupported sub-op {}", c.op)),
@@ -1748,7 +1758,8 @@ impl Backend for Emu {
         self.batch_reuses = 0;
         for i in 0..count {
             let c = self.snapshot[i];
-            self.retain_input = i + 1 < count && shared_activation(&c, &self.snapshot[i + 1]);
+            self.retain_input =
+                !resident && i + 1 < count && shared_activation(&c, &self.snapshot[i + 1]);
             let result = dispatch(self, i, &c);
             self.retain_input = false;
             if result.is_err() || i + 1 == count {
@@ -1774,7 +1785,12 @@ impl Backend for Emu {
         clippy::manual_is_multiple_of,
         clippy::needless_range_loop
     )]
-    fn gemm_w8a8(&mut self, session: usize, a: &GemmW8a8Args) -> Result<GemmStats, String> {
+    fn gemm_w8a8_with_aux(
+        &mut self,
+        session: usize,
+        a: &GemmW8a8Args,
+        aux_off: u32,
+    ) -> Result<GemmStats, String> {
         let t0 = Instant::now();
         if (self.moe_caps & CAP_GEMM_W8A8) == 0 {
             return Err("oxn: gemm_w8a8 unsupported by backend".into());
@@ -1802,6 +1818,21 @@ impl Backend for Emu {
         }
         if (a.flags & !W8A8_F_KNOWN) != 0 {
             return Err(format!("W8A8_FLAGS: unknown flags 0x{:x}", a.flags));
+        }
+        let nonneg = a.flags & crate::W8A8_F_X_NONNEG != 0;
+        if nonneg
+            && (self.moe_caps & crate::CAP_W8A8_XU8 == 0
+                || a.flags & (W8A8_F_X_TILES | W8A8_F_FWHT64 | W8A8_F_2PASS) != W8A8_F_X_TILES
+                || a.k_blk > 256)
+        {
+            return Err("W8A8_FLAGS: unsupported X_NONNEG combination or capability".into());
+        }
+        let relu2 = a.flags & crate::W8A8_F_RELU2T16 != 0;
+        if relu2
+            && (!self.supports_w8a8_relu2()
+                || a.flags & (W8A8_F_SWIGLU | W8A8_F_FWHT64 | W8A8_F_2PASS) != 0)
+        {
+            return Err("W8A8_FLAGS: unsupported RELU2T16 combination or capability".into());
         }
         let swiglu = (a.flags & W8A8_F_SWIGLU) != 0;
         if swiglu && (self.moe_caps & CAP_W8A8_SWIGLU) == 0 {
@@ -1904,13 +1935,42 @@ impl Backend for Emu {
         } else {
             self.vtcm.min(a.vtcm_cap)
         } as usize;
-        if crate::w8a8_vtcm_min(a.k, a.k_blk, a.flags) > cap {
+        let lut_bytes = if relu2 { crate::W8A8_LUT_BYTES } else { 0 };
+        if relu2 {
+            let start = u64::from(aux_off);
+            let end = start + lut_bytes as u64;
+            if aux_off % 128 != 0 {
+                return Err("W8A8_ALIGN: unaligned LUT".into());
+            }
+            if end > tab[a.w_slot as usize].len as u64 {
+                return Err("W8A8_BOUNDS_W: LUT past slot".into());
+            }
+            if slot[1] == slot[2] && start < off[2] + len[2] && off[2] < end {
+                return Err("W8A8_OVERLAP: Y overlaps LUT".into());
+            }
+        }
+        if crate::w8a8_vtcm_min(a.k, a.k_blk, a.flags)
+            + lut_bytes
+            + if relu2 { crate::W8A8_LUT_PAD } else { 0 }
+            > cap
+        {
             return Err("W8A8_VTCM_CAP: insufficient VTCM".into());
         }
         if self.validating {
             return Ok(GemmStats::default());
         }
 
+        let lut = relu2.then(|| {
+            // SAFETY: checked the complete span in the mapped W slot and
+            // rejected Y overlap above. Match the DSP's pre-write DMA snapshot.
+            unsafe {
+                std::slice::from_raw_parts(
+                    tab[a.w_slot as usize].ptr.add(aux_off as usize),
+                    lut_bytes,
+                )
+            }
+            .to_vec()
+        });
         let cached = self.packed.take();
         if cached.is_some() {
             self.batch_reuses += 1;
@@ -1933,7 +1993,8 @@ impl Backend for Emu {
             // Decode X[t][k] to FP32 (from HMX activation tiles or row-major FP16)
             let mut x = vec![0f32; t * k];
             {
-                let xb = if let Some(edge) = self.ffn_edge.as_deref().filter(|_| !swiglu) {
+                let xb = if let Some(edge) = self.ffn_edge.as_deref().filter(|_| !swiglu && !relu2)
+                {
                     edge
                 } else {
                     unsafe {
@@ -1948,7 +2009,8 @@ impl Backend for Emu {
                         for kk in 0..k {
                             let tile = (m / 32) * nkt + kk / 32;
                             let pos = (tile * TILE_ELMS + tile_idx(m, kk)) * 2;
-                            x[m * k + kk] = half_to_f32(u16_at(xb, pos));
+                            let value = half_to_f32(u16_at(xb, pos));
+                            x[m * k + kk] = if nonneg { value.max(0.0) } else { value };
                         }
                     }
                 } else {
@@ -1975,6 +2037,7 @@ impl Backend for Emu {
             )
         };
 
+        let zero = if nonneg { 0 } else { 128 };
         let mut acc_f32 = vec![0f32; t * o];
         let mut qa = vec![0i32; t * k_blk];
         let mut sa = vec![0f32; t];
@@ -1986,7 +2049,7 @@ impl Backend for Emu {
             let scale_range = kb * t..(kb + 1) * t;
             if let Some(input) = &cached {
                 for (dst, &v) in qa.iter_mut().zip(&input.values[q_range]) {
-                    *dst = i32::from(v);
+                    *dst = i32::from(v) - zero;
                 }
                 sa.copy_from_slice(&input.scales[scale_range]);
             } else {
@@ -1994,20 +2057,30 @@ impl Backend for Emu {
                 for m in 0..t {
                     let xr = &x[m * k + kb * k_blk..m * k + (kb + 1) * k_blk];
                     let amax = xr.iter().fold(0f32, |acc, &v| acc.max(v.abs()));
-                    let (scale, inv) = if amax > 1e-30 {
-                        (amax * (1.0 / 127.0), 127.0 / amax)
-                    } else {
+                    let (scale, inv) = if amax <= 1e-30 {
                         (0.0, 0.0)
+                    } else if x_tiles {
+                        // DSP stores the reciprocal before truncating the positive
+                        // normal multiplier to the ten FP16 fraction bits.
+                        let inv = ((if nonneg { 254.9_f32 } else { 126.9 }) / amax).min(65000.0);
+                        (1.0 / inv, f32::from_bits(inv.to_bits() & !0x1fff))
+                    } else {
+                        (amax * (1.0 / 127.0), 127.0 / amax)
                     };
                     sa[m] = scale;
                     for kk in 0..k_blk {
-                        let q_u8 = ((xr[kk] * inv + 128.5) as i32).clamp(1, 255);
-                        qa[m * k_blk + kk] = q_u8 - 128;
+                        let shifted = xr[kk] * inv + (zero as f32 + 0.5);
+                        let q = if x_tiles {
+                            half_to_f32(f32_to_half(shifted))
+                        } else {
+                            shifted
+                        };
+                        qa[m * k_blk + kk] = (q as i32).clamp(i32::from(!nonneg), 255) - zero;
                     }
                 }
                 if let Some(input) = &mut packed {
                     for (dst, &v) in input.values[q_range].iter_mut().zip(&qa) {
-                        *dst = v as i8;
+                        *dst = (v + zero) as u8;
                     }
                     input.scales[scale_range].copy_from_slice(&sa);
                 }
@@ -2089,6 +2162,7 @@ impl Backend for Emu {
             for m in 0..t {
                 for n in 0..o {
                     let yh = f32_to_half(acc_f32[m * o + n]);
+                    let yh = lut.as_ref().map_or(yh, |table| relu2_lookup(table, yh));
                     let tile = if ycol {
                         (n / 32) * nrt + m / 32
                     } else {
@@ -2096,7 +2170,12 @@ impl Backend for Emu {
                     };
                     let pos = off[2] as usize + (tile * TILE_ELMS + tile_idx(m, n)) * 2;
                     let bytes = yh.to_le_bytes();
-                    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), yb.add(pos), 2) };
+                    if let Some(edge) = self.ffn_edge.as_mut().filter(|_| relu2) {
+                        let offset = pos - off[2] as usize;
+                        edge[offset..offset + 2].copy_from_slice(&bytes);
+                    } else {
+                        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), yb.add(pos), 2) };
+                    }
                 }
             }
         }
@@ -2544,6 +2623,7 @@ mod tests {
         check_dense_w4_records(&mut crate::device::Device::open(1).unwrap());
     }
 
+    mod relu2;
     mod wave16;
 
     #[test]

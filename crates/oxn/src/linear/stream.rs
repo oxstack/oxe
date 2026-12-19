@@ -609,8 +609,9 @@ mod tests {
                     if native {
                         let scale = if (t * 83) % 256 < 128 { 0.25 } else { 0.5 };
                         let shift = if group == 64 { 1 } else { 2 };
+                        // Tiled unit input rounds to 127 with a dequant scale of 1/126.9.
                         let dot = 127 * (expected / scale) as i32;
-                        let rounded = ((dot >> shift) << shift) as f32 * (scale / 127.);
+                        let rounded = ((dot >> shift) << shift) as f32 * (scale / 126.9);
                         assert_eq!(
                             y[t * 64 + n],
                             crate::tiles::half_to_f32(crate::tiles::f32_to_half(rounded))

@@ -98,7 +98,9 @@ pub const CAP_VTCM_FFN: u32 = 1 << 17;
 pub const CAP_STREAM: u32 = 1 << 18;
 /// Packed dense W4 records on the integer GEMM command, independent of MoE.
 pub const CAP_GEMM_W4A8: u32 = 1 << 19;
-pub const CAPS_ALL: u32 = 0xfffff;
+pub const CAP_W8A8_RELU2: u32 = 1 << 20;
+pub const CAP_W8A8_XU8: u32 = 1 << 21;
+pub const CAPS_ALL: u32 = 0x3fffff;
 
 /// `OXN_OP_HC_CHAIN` flags (`HcChainArgs::flags`).
 pub const HC_F_YCOL: u32 = 0;
@@ -112,7 +114,7 @@ pub const HC_MAX_M: u32 = 512;
 pub const BATCH_MAX: u32 = 64;
 pub const FULL_PASS_MAX: usize = 256;
 pub const BATCH_F_FULL_PASS: u32 = 1;
-/// Exactly two W8A8 records. The SwiGLU result is private to the pair.
+/// Exactly two W8A8 records. The SwiGLU or RELU2T16 result is private to the pair.
 pub const BATCH_F_VTCM_FFN: u32 = 2;
 pub const BATCH_F_KNOWN: u32 = BATCH_F_FULL_PASS | BATCH_F_VTCM_FFN;
 
@@ -400,7 +402,36 @@ pub const W8A8_F_X_TILES: u32 = 0x08;
 pub const W8A8_F_SWIGLU: u32 = 0x10;
 /// Packed pairs of 128-byte vectors with q+8 nibbles and unchanged metadata.
 pub const W8A8_F_W4: u32 = 0x20;
-pub const W8A8_F_KNOWN: u32 = 0x3f;
+/// Apply a W-slot FP16 lookup table after the final three-pass readout.
+pub const W8A8_F_RELU2T16: u32 = 0x40;
+/// Unsigned zero-point-zero tiled activations for three-pass blocks up to 256.
+pub const W8A8_F_X_NONNEG: u32 = 0x80;
+pub const W8A8_F_KNOWN: u32 = 0xff;
+const W8A8_LUT_PAD: usize = 63488;
+pub const W8A8_AUX_OFF: usize = 13;
+pub const W8A8_LUT_BYTES: usize = 65536;
+
+/// Little-endian FP16 table matching NemoChonk's tanh soft clamp in
+/// mxfp4::squared_relu. Signed-negative inputs select entry zero on HVX.
+pub fn w8a8_relu2t16_lut() -> Vec<u8> {
+    squared_lut(|x| 16.0 * (x / 16.0).tanh())
+}
+
+/// Hard-clamp variant for models using min(max(x, 0), 16) squared.
+pub fn w8a8_clamp16_squared_lut() -> Vec<u8> {
+    squared_lut(|x| x.min(16.0))
+}
+
+fn squared_lut(clamp: impl Fn(f32) -> f32) -> Vec<u8> {
+    let mut table = vec![0; W8A8_LUT_BYTES];
+    // Leave positive NaNs zero, including signalling payloads.
+    for i in 0..=0x7c00u16 {
+        let u = clamp(tiles::half_to_f32(i));
+        let off = usize::from(i) * 2;
+        table[off..off + 2].copy_from_slice(&tiles::f32_to_half(u * u).to_le_bytes());
+    }
+    table
+}
 
 pub const fn w4a8_kblk_col_bytes(group: u32) -> usize {
     group as usize * 16 + W8A8_META_BYTES
@@ -748,20 +779,27 @@ const _: () = assert!(std::mem::size_of::<BatchCmd>() == 64);
 fn ffn_edge_bytes(cmds: &[BatchCmd], vtcm: u32) -> Option<usize> {
     let [gate, down] = cmds else { return None };
     let (g, d) = (&gate.a, &down.a);
-    let bytes = u64::from(g[6]) * u64::from(g[8]);
+    let activations = W8A8_F_SWIGLU | W8A8_F_RELU2T16;
+    let (factor, lut) = match g[10] & (activations | W8A8_F_YCOL) {
+        W8A8_F_SWIGLU if d[10] & W8A8_F_X_NONNEG == 0 => (2, 0),
+        W8A8_F_RELU2T16 => (1, W8A8_LUT_BYTES as u64),
+        _ => return None,
+    };
+    if d[7] > 8192 {
+        return None;
+    }
+    let bytes = 2 * u64::from(g[6]) * u64::from(d[7]);
     (gate.op == OP_GEMM_W8A8
         && down.op == OP_GEMM_W8A8
-        && g[10] & (W8A8_F_SWIGLU | W8A8_F_YCOL) == W8A8_F_SWIGLU
-        && d[10] & (W8A8_F_SWIGLU | W8A8_F_X_TILES) == W8A8_F_X_TILES
+        && d[10] & (activations | W8A8_F_X_TILES) == W8A8_F_X_TILES
         && g[4..6] == d[0..2]
         && g[6] == d[6]
         && g[7] <= 8192
-        && d[7] <= 8192
-        && g[8] == 2 * d[7]
+        && g[8] == factor * d[7]
         && g[12] == 0
         && d[12] == 0
         && (1..=2 << 20).contains(&bytes)
-        && bytes + (2 << 20) <= u64::from(vtcm))
+        && bytes + (2 << 20) + lut <= u64::from(vtcm))
     .then_some(bytes as usize)
 }
 
@@ -821,6 +859,15 @@ impl BatchCmd {
                 h.flags,
             ],
         }
+    }
+
+    /// Build a three-pass producer with a 128-byte aligned LUT offset
+    /// relative to the W slot (independent of the packed weights' offset).
+    pub const fn gemm_w8a8_relu2(w: &GemmW8a8Args, aux_off: u32) -> Self {
+        let mut cmd = Self::gemm_w8a8(w);
+        cmd.a[10] |= W8A8_F_RELU2T16;
+        cmd.a[W8A8_AUX_OFF] = aux_off;
+        cmd
     }
 
     pub const fn gemm_w8a8(w: &GemmW8a8Args) -> Self {
@@ -1015,7 +1062,7 @@ pub trait Backend: Send {
     fn supports_batch(&mut self) -> bool {
         false
     }
-    /// Supports a private VTCM SwiGLU edge under a single batch lock.
+    /// Supports a private VTCM activation edge under a single batch lock.
     fn supports_vtcm_ffn(&mut self) -> bool {
         false
     }
@@ -1027,7 +1074,16 @@ pub trait Backend: Send {
         false
     }
     /// Execute 45 TOPS INT8xINT8 HMX GEMM (`OXN_OP_GEMM_W8A8 = 18`).
-    fn gemm_w8a8(&mut self, _session: usize, _a: &GemmW8a8Args) -> Result<GemmStats, String> {
+    fn gemm_w8a8(&mut self, session: usize, a: &GemmW8a8Args) -> Result<GemmStats, String> {
+        self.gemm_w8a8_with_aux(session, a, 0)
+    }
+    /// Execute W8A8 with an explicit W-slot LUT byte offset for RELU2T16.
+    fn gemm_w8a8_with_aux(
+        &mut self,
+        _session: usize,
+        _a: &GemmW8a8Args,
+        _aux_off: u32,
+    ) -> Result<GemmStats, String> {
         Err("oxn: gemm_w8a8 unsupported by backend".into())
     }
     /// True when the loaded accelerator skeleton advertises `OXN_OP_GEMM_W8A8` (bit 8 of `OXN_OP_INFO` `v[4]`).
@@ -1057,6 +1113,9 @@ pub trait Backend: Send {
     /// True when the loaded accelerator skeleton advertises `OXN_CAP_ATTN_V2` (Wave 10B:
     /// `ATTN_F_KV_Q8` + `head_dim = 256` + `Bk = 256`, bit 13).
     fn supports_attn_v2(&mut self) -> bool {
+        false
+    }
+    fn supports_w8a8_relu2(&mut self) -> bool {
         false
     }
     /// True when the loaded accelerator skeleton advertises `OXN_CAP_W8A8_SWIGLU` (Wave 11B:
