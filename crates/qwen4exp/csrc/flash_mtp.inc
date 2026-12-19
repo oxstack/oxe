@@ -61,7 +61,7 @@ struct MtpTail {
         const auto & ids = m.mtp->sub_ids;
         const auto * w = m.output;
         // Bound row storage to 2 MiB even for an unexpected GGUF shape.
-        return ids.size() == base && std::is_sorted(ids.begin(), ids.end()) &&
+        return m.kept_ids.empty() && ids.size() == base && std::is_sorted(ids.begin(), ids.end()) &&
             w && w->data && ggml_is_contiguous(w) && w->nb[1] <= 8192 &&
             w->ne[1] <= INT32_MAX && w->ne[1] % 8 == 0;
     }
@@ -1021,6 +1021,7 @@ int fg_mtp_mark_repacked(fg_model * m, const char * name) {
 }
 
 int fg_mtp_set_vocab(fg_model * m, const int32_t * ids, int n) {
+    if (m && !m->kept_ids.empty()) return -1;
     if (!m->mtp) m->mtp = new fg_mtp_model();
     fg_mtp_model & H = *m->mtp;
     fg_mtp_sub_free(&H);
@@ -1048,7 +1049,7 @@ int fg_mtp_set_vocab_raw(fg_model * m, const int32_t * ids, int n, const void * 
     if (!row_bytes) return -1;
     const size_t rs = m->output->nb[1];
     for (int i = 0; i < n; ++i)
-        if (ids[i] < 0 || ids[i] >= m->output->ne[1]) return -1;
+        if (ids[i] < 0 || ids[i] >= (m->kept_ids.empty() ? m->output->ne[1] : N_VOCAB)) return -1;
     H.sub_data = std::aligned_alloc(64, GGML_PAD(rs * (size_t) n + 64, 64));
     if (!H.sub_data) return -2;
     std::memcpy(H.sub_data, row_bytes, rs * (size_t) n);
@@ -1233,6 +1234,7 @@ static ggml_tensor * mtp_project(G & g, ggml_tensor * x, int width) {
     } else {
         out = g.mm(weights, x);
     }
+    if (!h.out_sub) return g.expand_head(out);
     if (!width) return out;
     auto * w = g.m.output;
     auto * extra = ggml_new_tensor_2d(g.ctx0, w->type, w->ne[0], width);

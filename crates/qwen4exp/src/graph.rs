@@ -11,6 +11,8 @@ use crate::dense::Dense;
 use crate::model::Shards;
 use std::ffi::{c_char, c_int, c_void, CString};
 use std::os::unix::io::AsRawFd;
+use std::sync::Arc;
+use tokenizer::latin::CompactVocab;
 
 #[repr(C)]
 pub struct FgRegion {
@@ -32,6 +34,8 @@ pub struct FgPle {
     pub head_vocab: [u32; 16],
     pub eos: i32,
     pub qwen4_35b: i32,
+    kept_ids: *const u32,
+    kept_count: usize,
 }
 #[repr(C)]
 pub struct FgDump {
@@ -514,7 +518,43 @@ pub(crate) fn tensor_in_mapping(off: u64, bytes: u64, len: usize) -> Result<(), 
 
 type RepackJob = (usize, u32, usize, usize, usize);
 
+/// Read bounded source panels so the full head never occupies the dense arena.
+/// Use the same selection on initial load and after idle eviction.
+fn read_compact(
+    file: &std::fs::File,
+    offset: u64,
+    dst: &mut [u8],
+    map: &CompactVocab,
+    stride: usize,
+) -> Result<(), String> {
+    use std::os::unix::fs::FileExt;
+    if !(1..=8192).contains(&stride)
+        || !dst.len().is_multiple_of(stride)
+        || dst.len() / stride < map.ids().len()
+    {
+        return Err("invalid compact head stride".into());
+    }
+    let mut panel = vec![0; 128 * stride];
+    let mut ids = map.ids().iter().copied().peekable();
+    let mut out = dst.chunks_exact_mut(stride);
+    for start in (0..map.vocab()).step_by(128) {
+        let end = (start + 128).min(map.vocab());
+        let src = &mut panel[..(end - start) * stride];
+        let off = offset
+            .checked_add((start * stride) as u64)
+            .ok_or("output offset overflow")?;
+        file.read_exact_at(src, off)
+            .map_err(|e| format!("compact output.weight: {e}"))?;
+        while let Some(id) = ids.next_if(|&id| (id as usize) < end) {
+            let pos = (id as usize - start) * stride;
+            out.next().unwrap().copy_from_slice(&src[pos..pos + stride]);
+        }
+    }
+    dst[map.ids().len() * stride..].fill(0);
+    Ok(())
+}
 struct DenseRead {
+    compact: Option<(Arc<CompactVocab>, usize)>,
     shard: usize,
     offset: u64,
     dst: std::ops::Range<usize>,
@@ -523,6 +563,9 @@ struct DenseRead {
 impl DenseRead {
     fn replay(&self, dst: &mut [u8], file: &std::fs::File) -> Result<(), String> {
         use std::os::unix::fs::FileExt;
+        if let Some((map, stride)) = &self.compact {
+            return read_compact(file, self.offset, &mut dst[self.dst.clone()], map, *stride);
+        }
         file.read_exact_at(&mut dst[self.dst.clone()], self.offset)
             .map_err(|e| format!("restore dense weights: {e}"))
     }
@@ -638,6 +681,7 @@ pub struct GraphModel {
     pub maps: Vec<Mapped>,
     _dense_arena: Option<crate::uring::Arena>,
     dense_reads: Vec<DenseRead>,
+    pub(crate) latin: Option<Arc<CompactVocab>>,
     dense_repack: Vec<RepackJob>,
     dense_discarded: bool,
     pub(crate) _mtp_arena: Option<crate::uring::Arena>,
@@ -734,6 +778,8 @@ impl GraphModel {
             head_vocab: [0; 16],
             eos: 0,
             qwen4_35b: 0,
+            kept_ids: std::ptr::null(),
+            kept_count: 0,
         };
         for h in 0..16 {
             ple.head_offsets[h] = offs[h] as u32;
@@ -747,6 +793,10 @@ impl GraphModel {
             model.try_attach_ple_io(&path, off, file_len, row_bytes, n_rows);
         }
         Ok(model)
+    }
+
+    pub fn compact_latin_head(&self) -> bool {
+        self.latin.is_some()
     }
 
     pub fn qwen4_35b(path: &std::path::Path) -> Result<Self, String> {
@@ -773,12 +823,47 @@ impl GraphModel {
                 && name != "per_layer_token_embd.weight"
                 && name != "token_embd.weight"
         };
-        let dense_total: usize = weights
-            .tensors
-            .iter()
-            .filter(|(_, t)| is_dense(&t.name))
-            .map(|(_, t)| (t.bytes() as usize).div_ceil(64) * 64)
-            .sum();
+        let latin = if cfg!(target_os = "linux")
+            && std::env::var("OXE_QWEN4_LATIN_VOCAB_ONLY").as_deref() == Ok("1")
+        {
+            let tok = tokenizer::Tokenizer::from_gguf(
+                &weights.files.first().ok_or("missing tokenizer shard")?.path,
+            )
+            .map_err(|e| e.to_string())?;
+            if tok.n_vocab() != crate::model::N_VOCAB {
+                return Err("wrong Qwen4 tokenizer size".into());
+            }
+            Some(Arc::new(CompactVocab::new(&tokenizer::latin::classes(
+                &tok,
+            ))?))
+        } else {
+            None
+        };
+        let layout = |t: &gguf::TensorInfo| -> Result<_, String> {
+            let bytes = usize::try_from(t.bytes()).map_err(|_| "dense tensor too large")?;
+            if let Some(map) = latin.as_ref().filter(|_| t.name == "output.weight") {
+                if t.shape != [2048, map.vocab() as u64] || !bytes.is_multiple_of(map.vocab()) {
+                    return Err("invalid Qwen4 output shape".into());
+                }
+                let stride = bytes / map.vocab();
+                // K-quants use 8x8, Q8_0 uses 4x8.
+                let group = if matches!(t.ty.0, 12..=14) { 8 } else { 4 };
+                let rows = map.ids().len().next_multiple_of(group);
+                Ok((rows * stride, Some((map.clone(), stride))))
+            } else {
+                Ok((bytes, None))
+            }
+        };
+        let mut dense_total = 0usize;
+        for (_, t) in weights.tensors.iter().filter(|(_, t)| is_dense(&t.name)) {
+            let bytes = layout(t)?
+                .0
+                .checked_next_multiple_of(64)
+                .ok_or("dense alignment overflow")?;
+            dense_total = dense_total
+                .checked_add(bytes)
+                .ok_or("dense size overflow")?;
+        }
         let dense_arena = if dense_total > 0 {
             Some(
                 crate::uring::Arena::new(dense_total, false)
@@ -841,12 +926,19 @@ impl GraphModel {
             let name = CString::new(t.name.as_str()).map_err(|_| "invalid tensor name")?;
             let (data, region) = if is_dense(&t.name) {
                 let a = dense_arena.as_ref().unwrap();
-                let n = t.bytes() as usize;
+                let (n, compact) = layout(t)?;
+                if let Some((_, stride)) = &compact {
+                    if *stride == 0 {
+                        return Err("empty output row".into());
+                    }
+                    ne[1] = (n / stride) as i64;
+                }
                 let end = dense_off
                     .checked_add(n)
                     .filter(|&end| end <= a.len)
                     .ok_or("dense range overflow")?;
                 dense_reads.push(DenseRead {
+                    compact,
                     shard: *shard,
                     offset: off,
                     dst: dense_off..end,
@@ -854,10 +946,14 @@ impl GraphModel {
                 // SAFETY: dense_off + n <= a.len (checked above).
                 let dst = unsafe { std::slice::from_raw_parts_mut(a.ptr.add(dense_off), n) };
                 let f = weights.files[*shard].file();
-                f.read_exact_at(dst, off)
-                    .map_err(|e| format!("{}: {e}", t.name))?;
+                if let Some((map, stride)) = &dense_reads.last().unwrap().compact {
+                    read_compact(f, off, dst, map, *stride)?;
+                } else {
+                    f.read_exact_at(dst, off)
+                        .map_err(|e| format!("{}: {e}", t.name))?;
+                }
                 #[cfg(target_os = "linux")]
-                gguf::advise_copied_range(f, off, n as u64);
+                gguf::advise_copied_range(f, off, t.bytes());
                 if cfg!(target_arch = "aarch64") && t.shape.len() == 2 {
                     let k = ne[0] as usize;
                     let r = ne[1] as usize;
@@ -907,6 +1003,11 @@ impl GraphModel {
             head_vocab: weights.vocab,
             eos: weights.eos,
             qwen4_35b: 1,
+            // fg_model_new copies these IDs before returning.
+            kept_ids: latin
+                .as_ref()
+                .map_or(std::ptr::null(), |m| m.ids().as_ptr()),
+            kept_count: latin.as_ref().map_or(0, |m| m.ids().len()),
         };
         let mut model = Self::from_refs(maps, dense_arena, names, &refs, &regions, &ple)?;
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -917,7 +1018,11 @@ impl GraphModel {
             unsafe { fg_model_prepare_metal_ple(model.m, available) };
         }
         model.cold_mmap_ranges = cold_mmap_ranges;
-        model.repacked_output = repacked_output;
+        // External draft heads index by original ID and cannot borrow compact rows.
+        if latin.is_none() {
+            model.repacked_output = repacked_output;
+        }
+        model.latin = latin;
         #[cfg(target_arch = "aarch64")]
         for (name_idx, _, _, _, _) in &repack_jobs {
             // SAFETY: valid model and CString owned by model._names.
@@ -1055,6 +1160,7 @@ impl GraphModel {
             maps,
             _dense_arena: dense_arena,
             dense_reads: Vec::new(),
+            latin: None,
             dense_repack: Vec::new(),
             dense_discarded: false,
             _mtp_arena: None,
@@ -2976,6 +3082,7 @@ mod s1_tests {
             let offset = 17 + start as u64;
             jobs.push((0, ty, start, 256, 72));
             let read = super::DenseRead {
+                compact: None,
                 shard: 0,
                 offset,
                 dst: start..end,
@@ -3791,6 +3898,77 @@ mod s1_tests {
                     }
                 }
             }
+        }
+    }
+}
+
+#[cfg(all(test, target_arch = "aarch64"))]
+#[test]
+fn latin_head_graph_bitwise() {
+    unsafe extern "C" {
+        fn fg_selftest_latin_head() -> i32;
+    }
+    ensure_repack_ops();
+    // SAFETY: model-free test creates and frees its own graphs.
+    assert_eq!(unsafe { fg_selftest_latin_head() }, 0);
+}
+
+#[test]
+fn latin_head_replay_interleaved() {
+    use std::os::unix::fs::FileExt;
+    use tokenizer::latin::classify;
+    for keep in [2, 3] {
+        let classes: Vec<_> = (0..260)
+            .map(|i| {
+                let piece = if i % 4 < keep {
+                    ["æøåÆØÅ", "<0xFF>", "return;", "中文", "äö", "π", "🙂"][i % 7]
+                } else {
+                    ["北京", "العربية"][i % 2]
+                };
+                classify(piece.as_bytes(), piece == "中文")
+            })
+            .collect();
+        let map = Arc::new(CompactVocab::new(&classes).unwrap());
+        assert_eq!(map.ids().len(), 65 * keep);
+        let file = tempfile::tempfile().unwrap();
+        let raw: Vec<_> = (0..260 * 16)
+            .map(|i| ((i * 31 % 277) as f32 - 99.) / 1024.)
+            .collect();
+        let bytes: Vec<_> = raw.iter().flat_map(|v| v.to_le_bytes()).collect();
+        file.write_all_at(&bytes, 17).unwrap();
+        let rows = map.ids().len().next_multiple_of(8);
+        let read = DenseRead {
+            shard: 0,
+            offset: 17,
+            dst: 0..rows * 64,
+            compact: Some((map.clone(), 64)),
+        };
+        let mut data = vec![255; rows * 64];
+        read.replay(&mut data, &file).unwrap();
+        assert!(data[map.ids().len() * 64..].iter().all(|&b| b == 0));
+        let project = |b: &[u8]| {
+            b.as_chunks::<64>()
+                .0
+                .iter()
+                .map(|r| {
+                    r.as_chunks::<4>()
+                        .0
+                        .iter()
+                        .enumerate()
+                        .map(|(j, v)| f32::from_le_bytes(*v) * j as f32)
+                        .sum::<f32>()
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut scores = project(&data);
+        map.scatter(&mut scores, 260);
+        for (i, full) in project(&bytes).into_iter().enumerate() {
+            let expected = if i % 4 < keep {
+                full
+            } else {
+                f32::NEG_INFINITY
+            };
+            assert_eq!(scores[i].to_bits(), expected.to_bits());
         }
     }
 }

@@ -2329,6 +2329,7 @@ impl Host {
             "OXE_NEMO_THREADS",
             "OXE_NEMO_DRAFT_VOCAB",
             "OXE_NEMO_LATIN_VOCAB_ONLY",
+            "OXE_QWEN4_LATIN_VOCAB_ONLY",
             "OXE_NEMO_DRAFT_CONF",
             "OXE_NEMO_MTP_CONFIDENCE",
             "OXE_NEMO_GDP_PREFIX",
@@ -3958,6 +3959,7 @@ margin_bytes = 1
             ("OXE_NEMO_FLEET_SPEC_AHEAD", "1"),
             ("OXE_NEMO_DRAFT_VOCAB", "0"),
             ("OXE_NEMO_LATIN_VOCAB_ONLY", "1"),
+            ("OXE_QWEN4_LATIN_VOCAB_ONLY", "1"),
         ];
         // Isolate ambient overrides from concurrent tests.
         if settings

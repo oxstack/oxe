@@ -9,6 +9,7 @@
 
 pub mod gguf_meta;
 mod hf;
+pub mod latin;
 mod tekken;
 pub mod unicode;
 #[allow(clippy::all)]

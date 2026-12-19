@@ -341,6 +341,31 @@ fn draft_vocab(s: Shape) -> Result<usize> {
     })
 }
 
+fn load_local_plan(
+    path: &Path,
+    ctx: usize,
+    available: u64,
+    grow: bool,
+    max_depth: usize,
+) -> Result<(Plan, usize)> {
+    let mask = if std::env::var("OXE_NEMO_LATIN_VOCAB_ONLY").as_deref() == Ok("1") {
+        let tokenizer = tokenizer::Tokenizer::from_gguf(path).map_err(|e| e.to_string())?;
+        if tokenizer.n_vocab() != NANO.vocab {
+            return Err("wrong Nano tokenizer size".into());
+        }
+        let map = crate::vocab_mask::CompactVocab::new(&crate::vocab_mask::classes(&tokenizer))?;
+        if max_depth > 0 && map.prefix(draft_vocab(NANO)?).is_empty() {
+            return Err("empty Nano draft vocabulary".into());
+        }
+        Some(map)
+    } else {
+        None
+    };
+    // Reserve the remap and scatter workspace before admitting the dense plan.
+    let available = available.saturating_sub(if mask.is_some() { 4 << 20 } else { 0 });
+    weights::load(path, ctx, available, grow, mask)
+}
+
 impl NemoSession {
     pub fn open(path: &Path, ctx: usize, available: u64) -> Result<Self> {
         Self::open_with_memory(path, ctx, available, false, 7, system_available)
@@ -367,33 +392,11 @@ impl NemoSession {
         cpus: &[usize],
     ) -> Result<Self> {
         let pool = pool(cpus)?;
-        let mask =
-            if max_depth > 0 && std::env::var("OXE_NEMO_LATIN_VOCAB_ONLY").as_deref() == Ok("1") {
-                let tokenizer = tokenizer::Tokenizer::from_gguf(path).map_err(|e| e.to_string())?;
-                if tokenizer.n_vocab() != NANO.vocab {
-                    return Err("wrong Nano tokenizer size".into());
-                }
-                Some(
-                    crate::vocab_mask::classes(&tokenizer)
-                        .into_iter()
-                        .take(draft_vocab(NANO)?)
-                        .map(|c| c.skip())
-                        .collect(),
-                )
-            } else {
-                None
-            };
-        // Shared scores, tile IDs, mask, and per-worker BF16 scratch fit in 4 MiB.
-        let available = available.saturating_sub(if mask.is_some() { 4 << 20 } else { 0 });
-        let mut loaded = pool
+        let loaded = pool
             .prefill
             .as_ref()
             .unwrap_or(&pool.decode)
-            .install(|| weights::load(path, ctx, available, grow))?;
-        if let Some(skip) = mask {
-            let head = &loaded.0.root.m["output"];
-            loaded.0.latin = Some(Mutex::new(crate::vocab_mask::ActiveHead::new(head, skip)?));
-        }
+            .install(|| load_local_plan(path, ctx, available, grow, max_depth))?;
         Self::new(loaded, NANO, ctx, max_depth, pool, grow, probe)
     }
     pub(crate) fn new(
@@ -428,7 +431,7 @@ impl NemoSession {
         let reserve = crate::stq::reserve(workers, tokens);
         let (mut plan, slots) = pool
             .decode
-            .install(|| weights::load(path, ctx, available.saturating_sub(reserve), false))?;
+            .install(|| load_local_plan(path, ctx, available.saturating_sub(reserve), false, 7))?;
         let store = crate::stq::Store::open_sized(pack, &mut plan, workers, tokens)?;
         let slots = slots.min(store.payload_bytes().div_ceil(SLOT as usize));
         Self::create(
@@ -930,6 +933,23 @@ impl NemoSession {
         };
         let head = &self.graph.shared.plan.root.m["output"];
         let input = crate::q8::Shared::new(h);
+        if let Some(map) = &self.graph.shared.plan.latin {
+            // Proposal IDs are in original vocabulary space. Score all verify
+            // lanes together and exclude padding before winner selection.
+            let count = map.prefix(rows).len();
+            if count == 0 {
+                return Err("empty Nano vocabulary".into());
+            }
+            let mut y = head.project(&input, count.next_multiple_of(4), buffers);
+            for row in &mut y {
+                if row[..count].iter().any(|v| !v.is_finite()) {
+                    return Err("nonfinite Nano logits".into());
+                }
+                map.scatter(row, rows);
+            }
+            self.graph.stats.head += start.elapsed();
+            return Ok(y);
+        }
         let y = if proposals.is_empty() || draft {
             head.project(&input, rows, buffers)
         } else {
@@ -1610,7 +1630,16 @@ impl NemoSession {
                                 .unwrap()
                                 .lock()
                                 .map_err(|_| "poisoned MTP screen")?;
-                            (screen.winner(head, &h[0])?, screen.len())
+                            let id = screen.winner(head, &h[0])?;
+                            (
+                                self.graph
+                                    .shared
+                                    .plan
+                                    .latin
+                                    .as_ref()
+                                    .map_or(id, |m| m.ids()[id as usize]),
+                                screen.len(),
+                            )
                         };
                         self.graph.stats.mtp_draft_vocab_rows += rows as u64;
                         self.graph.stats.head += start.elapsed();
@@ -1621,21 +1650,17 @@ impl NemoSession {
                             );
                         (id, passed)
                     } else {
-                        let (best, mass) = if let Some(mask) = &self.graph.shared.plan.latin {
-                            let start = std::time::Instant::now();
-                            let mut active =
-                                mask.lock().map_err(|_| "poisoned Nano active head")?;
-                            let row =
-                                active.project(&self.graph.shared.plan.root.m["output"], &h[0])?;
-                            self.graph.stats.head += start.elapsed();
-                            draft_winner(row)
-                        } else {
-                            let row = self.head(&h, true)?.pop().unwrap();
-                            let result = draft_winner(&row);
-                            self.draft_logits.recycle(row);
-                            result
-                        };
-                        self.graph.stats.mtp_draft_vocab_rows += self.draft_vocab as u64;
+                        let row = self.head(&h, true)?.pop().unwrap();
+                        let (best, mass) = draft_winner(&row);
+                        self.draft_logits.recycle(row);
+                        self.graph.stats.mtp_draft_vocab_rows += self
+                            .graph
+                            .shared
+                            .plan
+                            .latin
+                            .as_ref()
+                            .map_or(self.draft_vocab, |m| m.prefix(self.draft_vocab).len())
+                            as u64;
                         *prob = f64::from(1. / mass);
                         survival *= self.control.calibrated(i, *prob);
                         let passed = if let Some(threshold) = self.draft_conf {

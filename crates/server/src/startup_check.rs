@@ -239,6 +239,7 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_QWEN4_ONLINE_DISTILL_SAVE", ONLINE_SAVE),
     ("OXE_NEMO_DRAFT_VOCAB", Kind::Uint(0, u64::MAX)),
     ("OXE_NEMO_LATIN_VOCAB_ONLY", Kind::Bool01),
+    ("OXE_QWEN4_LATIN_VOCAB_ONLY", Kind::Bool01),
     ("OXE_NEMO_MTP_ADAPTIVE_VOCAB", Kind::Uint(0, u64::MAX)),
     ("OXE_NEMO_LMHEAD_EARLY_DROP", Kind::Bool01),
     ("OXE_NEMO_VTCM_DRAFTER", VTCM_PACK),

@@ -19,7 +19,7 @@ impl AdaptiveDraftShortlist {
     // Fleet projection and partial commits bypass local shortlist maintenance,
     // including on the partition that owns the output head.
     pub(super) fn eligible_head(plan: &super::Plan) -> Option<&Matrix> {
-        if plan.fleet {
+        if plan.fleet || plan.latin.is_some() {
             return None;
         }
         plan.root.m.get("output")

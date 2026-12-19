@@ -4546,36 +4546,56 @@ fn xray_counts_every_trunk_route_including_short_tails() {
 }
 
 #[test]
-fn masked_draft_cannot_suppress_target_winner() {
+fn compact_target_matches_plain_compact_decode() {
+    use crate::vocab_mask::{Class, CompactVocab};
     let dir = tempfile::tempdir().unwrap();
     let gg = dir.path().join("latin.gguf");
-    let (_, mut b) = fixtures();
-    let mut head = vec![0.; S.vocab * S.d];
-    head[(S.vocab - 1) * S.d..].fill(1.);
-    b.get_mut("output.weight").unwrap().2 = floats(&head);
+    let (_, b) = fixtures();
     write_gg(&gg, b);
-    let mut spec = model(&gg, 80, Bf16);
-    let mut plain = model(&gg, 80, Bf16);
-    let plan = &mut Arc::get_mut(&mut spec.graph.shared).unwrap().plan;
-    // Leave one confident proposal so the target must actively reject it.
-    let mut skip = vec![true; S.vocab];
-    skip[0] = false;
-    plan.latin = Some(Mutex::new(
-        crate::vocab_mask::ActiveHead::new(&plan.root.m["output"], skip).unwrap(),
-    ));
+    let open = |depth| {
+        let (mut f, d) = weights::Files::open(&gg).unwrap();
+        let classes: Vec<_> = (0..S.vocab)
+            .map(|i| {
+                if i % 4 == 3 {
+                    Class::Arabic
+                } else {
+                    Class::Latin
+                }
+            })
+            .collect();
+        f.latin = Some(Arc::new(CompactVocab::new(&classes).unwrap()));
+        Engine::new(
+            (f.plan(&d, S, true, Bf16).unwrap(), 80),
+            S,
+            32,
+            depth,
+            pool(&[]).unwrap(),
+            false,
+            || Some(u64::MAX),
+        )
+        .unwrap()
+    };
+    let mut spec = open(3);
+    let mut plain = open(0);
+    let mut full = model(&gg, 80, Bf16);
+    assert_ne!(spec.state_id(), full.state_id());
     for _ in 0..2 {
         spec.reset();
         plain.reset();
+        full.reset();
         let prompt = &[3, 4, 5];
-        assert_eq!(
-            bits(&spec.prefill(prompt).unwrap()),
-            bits(&plain.prefill(prompt).unwrap())
-        );
+        let y = spec.prefill(prompt).unwrap();
+        assert_eq!(bits(&y), bits(&plain.prefill(prompt).unwrap()));
+        for (i, v) in full.prefill(prompt).unwrap().iter().enumerate() {
+            assert_eq!(
+                y[i].to_bits(),
+                if i % 4 == 3 { f32::NEG_INFINITY } else { *v }.to_bits()
+            );
+        }
         let (extra, rows) = spec.burst(0, &[], 3).unwrap();
-        assert!(extra.is_empty());
-        assert!(spec.counters().0 > 0);
-        assert_eq!(winner(&rows[0]), 15);
-        assert_eq!(bits(&rows[0]), bits(&plain.decode(0).unwrap()));
+        for (row, id) in rows.iter().zip(std::iter::once(0).chain(extra)) {
+            assert_eq!(bits(row), bits(&plain.decode(id).unwrap()));
+        }
         assert!(spec.bank == plain.bank);
     }
 }

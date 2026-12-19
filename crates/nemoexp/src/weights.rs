@@ -56,6 +56,7 @@ fn identify(hash: &mut blake3::Hasher, path: &Path, file: &File) -> Result<()> {
     Ok(())
 }
 pub(crate) struct Files {
+    pub(crate) latin: Option<std::sync::Arc<tokenizer::latin::CompactVocab>>,
     mtp_q4: bool,
     fingerprint: [u8; 32],
     st: bool,
@@ -145,6 +146,7 @@ impl Files {
             Ok((
                 Self {
                     mtp_q4,
+                    latin: None,
                     fingerprint: *hash.finalize().as_bytes(),
                     st: true,
                     map,
@@ -198,6 +200,7 @@ impl Files {
             Ok((
                 Self {
                     mtp_q4,
+                    latin: None,
                     fingerprint: *hash.finalize().as_bytes(),
                     st: false,
                     map,
@@ -874,10 +877,6 @@ impl Matrix {
             *dst = Self::native_dot(w, v);
         }
     }
-    pub(crate) fn native_single(&self, i: usize, w: &mut [f32], x: &[f32]) -> f32 {
-        self.row(i, w);
-        Self::native_dot(w, x)
-    }
     fn native_dot(w: &[f32], v: &[f32]) -> f32 {
         let mut a = [0.; 8];
         for (l, r) in w.as_chunks::<8>().0.iter().zip(v.as_chunks::<8>().0) {
@@ -992,7 +991,7 @@ fn configured_plan() -> Result<Option<HmxPlan>> {
 }
 
 pub(crate) struct Plan {
-    pub latin: Option<std::sync::Mutex<crate::vocab_mask::ActiveHead>>,
+    pub latin: Option<std::sync::Arc<tokenizer::latin::CompactVocab>>,
     pub accelerator: Option<Accelerator>,
     pub hmx_policy: blake3::Hash,
     pub mixer_tile: usize,
@@ -1140,8 +1139,12 @@ impl Files {
                 }
             }
         }
+        if let Some(map) = &self.latin {
+            hash.update(b":compact-latin-v1");
+            hash.update(bytemuck::cast_slice(map.ids()));
+        }
         let mut plan = Plan {
-            latin: None,
+            latin: self.latin.clone(),
             hmx_policy,
             accelerator,
             mixer_tile,
@@ -1325,13 +1328,11 @@ impl Files {
                     let stride = c / 32 * crate::q5::BYTES;
                     let mut data = vec![0; bytes];
                     repack(t, scale, rank, &m, &mut data, stride, crate::q5::pack_row)?;
-                    crate::q5::interleave(&mut data, c);
                     m.data = data;
                 } else if policy == MatrixPolicy::Rotated {
                     let stride = c / 32 * crate::q4::BYTES;
                     let mut data = vec![0; bytes];
                     repack(t, scale, rank, &m, &mut data, stride, crate::q4::pack_row)?;
-                    crate::q4::interleave(&mut data, c);
                     m.data = data;
                 } else if rank.is_some() {
                     for data in [&mut m.data, &mut m.scales] {
@@ -1345,6 +1346,21 @@ impl Files {
                             row.copy_from_slice(&old[j * n..][..n]);
                         }
                     }
+                }
+                if let Some(map) = self.latin.as_ref().filter(|_| key == "output") {
+                    if m.rows != map.vocab() {
+                        return Err("output vocabulary mismatch".into());
+                    }
+                    map.compact(&mut m.data)?;
+                    if !m.scales.is_empty() {
+                        map.compact(&mut m.scales)?;
+                    }
+                    m.rows = map.ids().len().next_multiple_of(4);
+                }
+                match policy {
+                    MatrixPolicy::Rotated => crate::q4::interleave(&mut m.data, c),
+                    MatrixPolicy::Q5Had => crate::q5::interleave(&mut m.data, c),
+                    _ => {}
                 }
                 if vector {
                     let mut v = vec![0.; shape.iter().product()];
@@ -1652,11 +1668,18 @@ pub(crate) fn prefill_scratch(batch: usize, fleet_or_hmx: bool, mixer_tile: usiz
         0
     }
 }
-pub(crate) fn load(path: &Path, ctx: usize, avail: u64, grow: bool) -> Result<(Plan, usize)> {
+pub(crate) fn load(
+    path: &Path,
+    ctx: usize,
+    avail: u64,
+    grow: bool,
+    latin: Option<tokenizer::latin::CompactVocab>,
+) -> Result<(Plan, usize)> {
     if !(1..=1048576).contains(&ctx) {
         return Err("invalid context".into());
     }
-    let (files, desc) = Files::open(path)?;
+    let (mut files, desc) = Files::open(path)?;
+    files.latin = latin.map(std::sync::Arc::new);
     let compact = compact()?;
     let hmx = configured_plan()?;
     let estimate = files.build_plan(&desc, NANO, false, compact, hmx, None)?;
