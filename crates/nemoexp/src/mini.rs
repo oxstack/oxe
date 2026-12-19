@@ -7,6 +7,11 @@ use crate::weights::DenseQuantMode::{self, *};
 use serde_json::json;
 use std::{collections::BTreeMap, fs};
 
+#[cfg(test)]
+const DENSE_MODES: [DenseQuantMode; 8] = [
+    Bf16, Q8, Q4Had, Q4HadAgg, Q4HadK, Q45Had, Q45HadV, Q4HadHead,
+];
+
 const S: Shape = Shape {
     d: 32,
     vocab: 16,
@@ -560,7 +565,7 @@ fn formats_streaming_and_rollback() {
 fn streaming_mtp_all_backends() {
     let dir = tempfile::tempdir().unwrap();
     write_st(dir.path(), fixtures().0);
-    for compact in [Bf16, Q8, Q4Had, Q4HadAgg, Q4HadK, Q45Had, Q4HadHead] {
+    for compact in DENSE_MODES {
         let mut plain = model(dir.path(), 464, compact);
         let mut profile = b"NEMOLF01".to_vec();
         for (b, (_, w)) in plain.graph.shared.plan.blocks.iter().enumerate() {
@@ -643,7 +648,7 @@ fn profile_roundtrip() {
 fn snapshots_require_matching_dense_mode() {
     let dir = tempfile::tempdir().unwrap();
     write_st(dir.path(), fixtures().0);
-    let modes = [Bf16, Q8, Q4Had, Q4HadAgg, Q4HadK, Q45Had, Q4HadHead];
+    let modes = DENSE_MODES;
     let snapshots = modes.map(|mode| {
         let mut engine = model(dir.path(), 80, mode);
         engine.prefill(&[1, 2]).unwrap();
@@ -1385,7 +1390,7 @@ fn mixed_resident_cold_routes_match_wait_first_bits() {
 fn zero_depth_skips_mtp_and_recycles_logits() {
     let dir = tempfile::tempdir().unwrap();
     write_st(dir.path(), fixtures().0);
-    for compact in [Bf16, Q8, Q4Had, Q4HadAgg, Q4HadK, Q45Had, Q4HadHead] {
+    for compact in DENSE_MODES {
         let mut plain = model_with_depth(dir.path(), 80, compact, 0);
         let mut spec = model(dir.path(), 80, compact);
         plain.graph.stats.detail = false;
@@ -1423,15 +1428,14 @@ fn dense_plan_bytes_and_fingerprints() {
     write_st(dir.path(), fixtures().0);
     let (files, desc) = weights::Files::open(dir.path()).unwrap();
     let mut fingerprints = std::collections::HashSet::new();
-    let [_, _, base, _, k, mixed, head] = [Bf16, Q8, Q4Had, Q4HadAgg, Q4HadK, Q45Had, Q4HadHead]
-        .map(|mode| {
-            let estimate = files.plan(&desc, S, false, mode).unwrap();
-            let loaded = files.plan(&desc, S, true, mode).unwrap();
-            assert_eq!(estimate.bytes, loaded.bytes);
-            assert_eq!(estimate.fingerprint, loaded.fingerprint);
-            assert!(fingerprints.insert(loaded.fingerprint));
-            estimate.bytes
-        });
+    let [_, _, base, _, k, mixed, mixed_v, head] = DENSE_MODES.map(|mode| {
+        let estimate = files.plan(&desc, S, false, mode).unwrap();
+        let loaded = files.plan(&desc, S, true, mode).unwrap();
+        assert_eq!(estimate.bytes, loaded.bytes);
+        assert_eq!(estimate.fingerprint, loaded.fingerprint);
+        assert!(fingerprints.insert(loaded.fingerprint));
+        estimate.bytes
+    });
     #[cfg(feature = "npu-prefill")]
     {
         let estimate = files
@@ -1446,6 +1450,7 @@ fn dense_plan_bytes_and_fingerprints() {
     let gdp = desc.trunk.iter().filter(|b| b.mixer == Mixer::Gdp).count() as u64;
     assert_eq!(base - k, gdp * 48 * (34 - 18));
     assert_eq!(k - mixed, 16 * (34 - 22));
+    assert_eq!(mixed - mixed_v, gdp * 24 * (34 - 18));
     assert_eq!(base - head, 16 * (34 - 18));
 }
 
@@ -1478,7 +1483,7 @@ fn compare_prefill(len: usize, baseline: usize, schedules: &[(usize, usize)]) {
     let dir = tempfile::tempdir().unwrap();
     write_st(dir.path(), fixtures().0);
     let prompt: Vec<_> = (0..len as u32).map(|i| (7 * i + 3) % 16).collect();
-    for mode in [Q8, Q4Had, Q45Had] {
+    for mode in [Q8, Q4Had, Q45Had, Q45HadV] {
         let run = |batch: usize, tile: usize| {
             let (files, desc) = weights::Files::open(dir.path()).unwrap();
             let mut e = Engine::new(
@@ -1588,7 +1593,7 @@ fn persistent_continuation_plain_and_mtp() {
 fn persistent_state_rejects_other_dense_modes() {
     let dir = tempfile::tempdir().unwrap();
     write_st(dir.path(), fixtures().0);
-    let modes = [Q8, Q4Had, Q45Had];
+    let modes = DENSE_MODES;
     let files = modes.map(|mode| {
         let mut e = model(dir.path(), 116, mode);
         e.prefill(&[1, 2]).unwrap();
@@ -1936,9 +1941,16 @@ fn hmx_prefill_isolated_and_lossless_mtp() {
     let dir = tempfile::tempdir().unwrap();
     write_st(dir.path(), fixtures().0);
     let (files, desc) = weights::Files::open(dir.path()).unwrap();
+    for dense in [Q8, Q45HadV] {
+        check_hmx_mtp(&files, &desc, dense);
+    }
+}
+
+#[cfg(all(test, feature = "npu-prefill"))]
+fn check_hmx_mtp(files: &weights::Files, desc: &Descriptor, dense: DenseQuantMode) {
     let make = |mode| {
-        let plan = files.plan_with(&desc, S, true, Q8, mode).unwrap();
-        let estimate = files.plan_with(&desc, S, false, Q8, mode).unwrap();
+        let plan = files.plan_with(desc, S, true, dense, mode).unwrap();
+        let estimate = files.plan_with(desc, S, false, dense, mode).unwrap();
         assert_eq!(plan.bytes, estimate.bytes);
         assert_eq!(plan.fingerprint, estimate.fingerprint);
         Engine::new((plan, 464), S, 256, 3, pool(&[]).unwrap(), false, || {
@@ -1980,8 +1992,11 @@ fn hmx_prefill_isolated_and_lossless_mtp() {
             .sum::<f64>()
     };
     let cosine = dot(&a, &b) / (dot(&a, &a) * dot(&b, &b)).sqrt();
-    eprintln!("Emu vs CPU q8_0 cosine {cosine:.12}");
+    eprintln!("Emu vs CPU {dense:?} cosine {cosine:.12}");
     assert!(cosine >= 0.999999);
+    assert!(cpu
+        .load_state(&mut checkpoint(&spec).as_slice(), prompt.len())
+        .is_err());
     assert!(cpu.restore(&spec.snapshot()).is_err());
     assert!(spec.restore(&cpu.snapshot()).is_err());
     let mut logits = plain.prefill(&prompt).unwrap();
@@ -2054,7 +2069,9 @@ fn hmx_tiled_4096_matches_512_and_recovers_from_cancel() {
     let a = e.prefill(&prompt).unwrap();
     assert_eq!(calls(&e) - before, 8 * 184);
     assert!(
-        e.graph.stats.hmx_marshal_ns > 0
+        e.graph.stats.moe_prep_wall_ns > 0
+            && e.graph.stats.moe_body_wall_ns > 0
+            && e.graph.stats.hmx_marshal_ns > 0
             && e.graph.stats.gdp_scan_ns > 0
             && e.graph.stats.dsa_score_ns > 0
     );
@@ -2183,7 +2200,7 @@ fn expert_overlap_matches_serial_bits() {
     write_st(dir.path(), st);
     write_gg(&gg, gguf);
     for path in [dir.path(), gg.as_path()] {
-        for mode in [Bf16, Q8, Q4Had, Q4HadAgg, Q4HadK, Q45Had, Q4HadHead] {
+        for mode in DENSE_MODES {
             for workers in [1, 4] {
                 let [mut a, mut b] =
                     [false, true].map(|on| overlap_model(path, mode, 464, workers, on));
@@ -2192,6 +2209,10 @@ fn expert_overlap_matches_serial_bits() {
                     bits(&a.prefill(&prompt).unwrap()),
                     bits(&b.prefill(&prompt).unwrap())
                 );
+                for e in [&a, &b] {
+                    assert!(e.graph.stats.moe_prep_wall_ns > 0);
+                    assert!(e.graph.stats.moe_body_wall_ns > 0);
+                }
                 assert_overlap_state(&a, &b);
                 assert_eq!(bits(&a.decode(2).unwrap()), bits(&b.decode(2).unwrap()));
                 assert_overlap_state(&a, &b);

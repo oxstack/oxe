@@ -52,6 +52,8 @@ masks select eligible cores for the three readers and kernel workers.
   one FP16 scale (peak magnitude divided by 15). Four rows form an 88-byte
   tile. Q4 and Q5 share the rotated Q8 activations. Both support AArch64
   SDOT and scalar execution.
+- `q45_had_v` adds signed Hadamard Q4 for GDP V to `q45_had`. DSA V
+  and latent projections keep the Wave 4 Q8 policy for BF16 sources.
 - `q4_had_head` extends `q4_had` to the LM head only, using Q4. GDP K/V
   and latent projections retain the Wave 4 Q8 policy.
 
@@ -168,7 +170,7 @@ and speculative verification trunk loads, and `mtp_misses` counts draft
 expert loads. Teacher forcing only appends KV. The three counters sum to total cold loads.
 `decode_misses_per_tok` divides decode loads by evaluated decode trunk
 positions, including rejected positions. Timings are
-wall-clock milliseconds except for four trunk-only nanosecond counters.
+in milliseconds unless the counter ends in `_ns`.
 `router_ns` covers scoring and selection before cache submission,
 `latent_proj_ns` combines both latent projections, and `shared_ffn_ns`
 and `dense_ffn_ns` start after the mixer returns. Backbone time includes trunk mixers, FFNs and
@@ -181,6 +183,15 @@ backbone time to measure unexplained latency.
 With `OXE_NEMO_EXPERT_OVERLAP=1`, `expert_compute_ms` can also overlap
 `gdp_ms`, `dsa_ms`, and `shared_ffn_ns` for batches of up to eight rows.
 This CPU schedule is off by default pending Yoga A/B measurements.
+
+The trunk MoE wall counters cover disjoint intervals. In tiled prefill,
+`moe_prep_wall_ns` measures the router and latent-down join per tile.
+`moe_body_wall_ns` measures the join of routed experts with the mixer and
+shared FFN across tiles. In the CPU schedule, the split occurs when routing
+and latent down join. By default that join also waits for the mixer and
+shared FFN, leaving expert evaluation in the body. With expert overlap,
+the body includes any remaining wait for the mixer and shared FFN.
+Add the two wall counters once and exclude their overlapping branch timers.
 
 ## Verification
 
