@@ -152,6 +152,18 @@ mod tests {
         json!({"config":{"pattern":PATTERN,"default_vocab_size":vocab.len()+4,"default_num_special_tokens":4},"vocab":vocab,"special_tokens":[{"rank":0,"token_str":"<s>","is_control":true},{"rank":1,"token_str":"</s>","is_control":true},{"rank":2,"token_str":"[INST]","is_control":true}]})
     }
     #[test]
+    fn tekken_only_directory() {
+        let dir = std::env::temp_dir().join(format!("oxe-tekken-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("tekken.json"), fixture().to_string()).unwrap();
+        let result = Tokenizer::from_gguf(&dir);
+        std::fs::remove_dir_all(dir).unwrap();
+        let t = result.unwrap();
+        assert_eq!(t.encode("[INST]abc", false, true), [2, 267]);
+        assert_eq!(t.decode(&[2, 267], true), "[INST]abc");
+    }
+
+    #[test]
     fn num3_and_bytes() {
         let t = Tokenizer::tekken(&fixture()).unwrap();
         assert_eq!(t.encode("12345", false, false), [260, 262]);

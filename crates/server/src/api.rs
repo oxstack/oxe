@@ -879,3 +879,13 @@ mod fast_sse_tests {
         }
     }
 }
+
+#[test]
+fn chat_explicit_zero_disables_default_min_p() {
+    assert_eq!(gen_params(&json!({}), true).unwrap().sampling.min_p, 0.05);
+    for zero in [json!(0), json!(0.0)] {
+        let body = json!({"min_p": zero, "temperature": 0.7});
+        check_sampling(&body).unwrap();
+        assert_eq!(gen_params(&body, true).unwrap().sampling.min_p, 0.0);
+    }
+}

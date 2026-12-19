@@ -451,3 +451,34 @@ fn workers_delayed_until_after_first_publish() {
     });
     assert_eq!(mask.load(Relaxed), 7);
 }
+
+#[test]
+fn oversubscribed_dispatch_and_join() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        let cpu = online_allowed_cpus()[0];
+        // Two participants pinned to the same logical CPU on Linux.
+        let pool = DetachedPool::new(&[cpu, cpu], Duration::ZERO).unwrap();
+        let calls = AtomicUsize::new(0);
+        for round in 0..64 {
+            pool.run_job(&|ctx| {
+                if ctx.tid == round % 2 {
+                    // Force registration on every round, even on fast hosts.
+                    while ctx.barrier.sense.load(Acquire) & PARKED == 0 {
+                        std::thread::yield_now();
+                    }
+                }
+                calls.fetch_add(1, Relaxed);
+                ctx.barrier();
+            });
+        }
+        let episodes = pool.barrier_episodes();
+        drop(pool);
+        tx.send((calls.load(Relaxed), episodes)).unwrap();
+    });
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(10)).unwrap(),
+        (128, 128)
+    );
+    handle.join().unwrap();
+}
