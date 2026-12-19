@@ -704,7 +704,9 @@ fn kv_reservations_and_growth() {
     let ctx = 131072;
     let fixed = weights::slots(0, weights::initial(ctx, false), 32 << 30);
     let lazy = weights::slots(0, weights::initial(ctx, true), 32 << 30);
-    assert!((442..=443).contains(&(lazy - fixed)));
+    // Lazy reservation defers 120 Ki positions, including nine FP32 indexes.
+    assert_eq!(KV_BYTES, 16_640);
+    assert_eq!(lazy - fixed, 612);
     assert_eq!(weights::initial(32, true), 32);
     let dir = tempfile::tempdir().unwrap();
     write_st(dir.path(), fixtures().0);
@@ -1725,7 +1727,20 @@ fn checkpoint_growth_and_segment_boundaries() {
     fresh.load_state(&mut bytes.as_slice(), n).unwrap();
     assert_eq!(shared.lock().unwrap().charged, charged + KV_BYTES);
     assert_eq!(checkpoint(&fresh), bytes);
+    // Overwrite an already converted suffix. The MTP layer lags by one.
+    for kv in &mut fresh.graph.kv {
+        kv.decode_index.extend(kv.index.iter().map(|v| v.to_f32()));
+    }
+    let mut suffix = Vec::new();
+    e.save_rows(256, n, &mut suffix).unwrap();
+    fresh.load_rows(256, n, &mut suffix.as_slice()).unwrap();
+    for (i, kv) in fresh.graph.kv.iter().enumerate() {
+        if !kv.is_empty() {
+            assert_eq!(kv.decode_index.len(), (256 - usize::from(i == 40)) * S.idx);
+        }
+    }
     fresh.reset();
+    assert!(fresh.graph.kv.iter().all(|k| k.decode_index.is_empty()));
     let mut snap = Vec::new();
     e.save_live_snapshot(&mut snap).unwrap();
     for (a, b) in [(0, 1), (1, 256), (256, n)] {

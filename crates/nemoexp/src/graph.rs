@@ -786,6 +786,9 @@ pub(crate) fn replay(
 pub(crate) struct Kv {
     pub(crate) rows: Vec<f16>,
     pub(crate) index: Vec<f16>,
+    // Row-major prefix of index, derived after FP16 rounding. Session-local,
+    // charged with the KV reservation and never serialized.
+    pub(crate) decode_index: Row,
 }
 #[cfg(test)]
 impl PartialEq for Kv {
@@ -1096,6 +1099,9 @@ impl Kv {
         self.rows
             .try_reserve_exact((n * s.att * 2).saturating_sub(self.rows.len()))
             .map_err(|e| e.to_string())?;
+        self.decode_index
+            .try_reserve_exact((n * s.idx).saturating_sub(self.decode_index.len()))
+            .map_err(|e| e.to_string())?;
         self.index
             .try_reserve_exact((n * s.idx).saturating_sub(self.index.len()))
             .map_err(|e| e.to_string())
@@ -1103,7 +1109,13 @@ impl Kv {
 
     pub fn truncate(&mut self, s: Shape, n: usize) {
         self.rows.truncate(n * 2 * s.att);
-        self.index.truncate(n * s.idx)
+        self.index.truncate(n * s.idx);
+        self.decode_index.truncate(n * s.idx);
+    }
+    fn extend_decode_index(&mut self) {
+        let old = self.decode_index.len();
+        self.decode_index
+            .extend(self.index[old..].iter().map(|v| v.to_f32()));
     }
     fn append(&mut self, w: &Weights, input: &crate::q8::Shared<'_>) {
         let mut idx = w.m["indexer.attn_k"].shared(input);
@@ -1152,31 +1164,30 @@ impl Kv {
         if stage.positions != 0 {
             *stage = DsaStage::default();
         }
+        if end > s.top {
+            let start = Instant::now();
+            self.extend_decode_index();
+            stats.dsa_index_ns += start.elapsed().as_nanos();
+        }
         for (t, row) in q.iter_mut().enumerate() {
             let n = end - x.len() + t + 1;
             let kv = |i: usize| &self.rows[i * stride..][..stride];
             let start = Instant::now();
             let ids = if n > s.top {
-                let ranked: Vec<_> = self.index[..n * s.idx]
+                let ranked: Vec<_> = self.decode_index[..n * s.idx]
                     .par_chunks_exact(s.idx)
                     .with_min_len(128)
                     .enumerate()
-                    .map_init(
-                        || vec![0.; s.idx],
-                        |key, (i, src)| {
-                            for (a, b) in key.iter_mut().zip(src) {
-                                *a = b.to_f32();
-                            }
-                            let score: f32 = iq[t]
-                                .chunks(s.idx)
-                                .zip(&proj[t])
-                                .map(|(q, p)| {
-                                    dot(q, key).max(0.) * (p / ((s.idx * s.ih) as f32).sqrt())
-                                })
-                                .sum();
-                            (score, i)
-                        },
-                    )
+                    .map(|(i, key)| {
+                        let score: f32 = iq[t]
+                            .chunks(s.idx)
+                            .zip(&proj[t])
+                            .map(|(q, p)| {
+                                dot(q, key).max(0.) * (p / ((s.idx * s.ih) as f32).sqrt())
+                            })
+                            .sum();
+                        (score, i)
+                    })
                     .collect();
                 top_ids(ranked, s.top)
             } else {
@@ -2584,5 +2595,26 @@ fn mixer_channels_match_scalar_bits() {
             assert_eq!(out[j].to_bits(), sum.to_bits());
         }
         assert_eq!(bits(&state), bits(&reference));
+    }
+}
+
+#[test]
+fn decode_index_tracks_rounded_prefix() {
+    let s = crate::NANO;
+    let mut kv = Kv::default();
+    kv.reserve(s, s.top + 8).unwrap();
+    let capacity = kv.decode_index.capacity();
+    for (keep, add) in [(0, s.top + 1), (s.top + 1, 7), (s.top + 2, 3), (0, 4)] {
+        kv.truncate(s, keep);
+        assert_eq!(kv.decode_index.len(), keep * s.idx);
+        kv.index
+            .extend((0..add * s.idx).map(|i| f16::from_f32(-(i as f32) / (add as f32))));
+        kv.extend_decode_index();
+        assert_eq!(kv.decode_index.capacity(), capacity);
+        assert!(kv
+            .decode_index
+            .iter()
+            .map(|v| v.to_bits())
+            .eq(kv.index.iter().map(|v| v.to_f32().to_bits())));
     }
 }
