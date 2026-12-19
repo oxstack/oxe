@@ -12,11 +12,12 @@ OXE_VL_INLINE void oxe_q6k_dots(const uint8_t *l, const uint8_t *h, const int8_t
     // Replicate each signed scale into two words, then sign extend with SSHR.
     const uint8x16_t repeat = {0,0,0,0,0,0,0,0,1,1,1,1,1,1,1,1};
     asm volatile(R"(
+        // Fused and up to four verify pairs use LDP and clear only live sums.
         // Each 64-byte activation record feeds two independent dots.
         // Interleave low/high halves of two pairs before either MLA.
         .macro group ptr, base, a, b
         .if %c[np] > \base
-        .if %c[fused]
+        .if %c[paired]
         ldp q12, q13, [\ptr]
         ldp q14, q15, [\ptr, #32]
         add \ptr, \ptr, #64
@@ -26,7 +27,7 @@ OXE_VL_INLINE void oxe_q6k_dots(const uint8_t *l, const uint8_t *h, const int8_t
         movi v8.4s, #0
         movi v9.4s, #0
         .if %c[np] > \base+1
-        .if %c[fused]
+        .if %c[paired]
         ldp q16, q17, [\ptr]
         ldp q18, q19, [\ptr, #32]
         add \ptr, \ptr, #64
@@ -113,7 +114,7 @@ OXE_VL_INLINE void oxe_q6k_dots(const uint8_t *l, const uint8_t *h, const int8_t
         movi v30.16b, #170
         mov w9, #2
         .macro clear reg, idx
-        .if !%c[fused] || %c[np] > \idx
+        .if !%c[paired] || %c[np] > \idx
         movi \reg, #0
         .endif
         .endm
@@ -142,7 +143,7 @@ OXE_VL_INLINE void oxe_q6k_dots(const uint8_t *l, const uint8_t *h, const int8_t
         : "=&w"(a[0]), "=&w"(a[1]), "=&w"(a[2]), "=&w"(a[3]),
           "=&w"(a[4]), "=&w"(a[5]), "=&w"(a[6]), "=&w"(a[7]),
           [l] "+&r"(l), [h] "+&r"(h), [s] "+&r"(s), [x] "+&r"(x), [x2] "+&r"(x2)
-        : [np] "i"(NP), [fused] "i"(Fused), [repeat] "w"(repeat)
+        : [np] "i"(NP), [paired] "i"(Fused || NP <= 4), [repeat] "w"(repeat)
         : "x9", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15",
           "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23",
           "v24", "v25", "v26", "v27", "v28", "v29", "v30", "cc", "memory");

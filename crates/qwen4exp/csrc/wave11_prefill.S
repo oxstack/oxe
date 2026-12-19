@@ -87,8 +87,15 @@ OXE_SYM(\name):
 1:
     prfm pldl1keep, [x1,#512]
     subblock \steps,mul
-    mov w7, #(32 / \steps - 1)
+.if \steps == 2
+    // Sixteen subblocks. Peel the first pair, then issue seven pairs.
+    subblock \steps,mla
+.endif
+    mov w7, #7
 2:
+.if \steps == 2
+    subblock \steps,mla
+.endif
     subblock \steps,mla
     subs w7, w7, #1
     b.ne 2b

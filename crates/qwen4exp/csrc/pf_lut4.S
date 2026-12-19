@@ -278,16 +278,14 @@ OXE_SYM(pf_lut4_decode):
     add x7, x0, #32
     movi v3.4s, #0
     fmul v4.4s, v5.4s, v4.4s
-    mov w8, #4
-4:
+    .rept 4
     ldr d6, [x0], #8
     sshll v6.8h, v6.8b, #0
     sshll2 v7.4s, v6.8h, #0
     sshll v6.4s, v6.4h, #0
     decode32 v6.4s
     decode32 v7.4s
-    subs w8, w8, #1
-    b.ne 4b
+    .endr
     scvtf v3.4s, v3.4s
     mov x0, x7
     add x6, x6, #32           // skip Q8_K bsums
