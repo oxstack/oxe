@@ -2304,6 +2304,9 @@ impl Host {
             "OXE_NEMO_REGISTERED_IO",
             "OXE_NEMO_MTP_ADAPTIVE_VOCAB",
             "OXE_NEMO_SAM_MAX_DRAFT",
+            "OXE_NEMO_ONLINE_DISTILL",
+            "OXE_NEMO_ONLINE_DISTILL_INTERVAL",
+            "OXE_NEMO_ONLINE_DISTILL_SAVE",
             "OXE_NEMO_VTCM_DRAFTER",
             "OXE_NEMO_HMX_DSA",
             "OXE_NEMO_HMX_PREFILL",
@@ -2350,6 +2353,28 @@ impl Host {
         // Resolve once per catalog, never on the request path. Arcade and login
         // services both start this router, so neither needs a frozen settings copy.
         let settings = crate::preferences::load().unwrap_or_default();
+        let switch = "OXE_NEMO_ONLINE_DISTILL";
+        if let Some(value) =
+            settings.online_distill_override(base_environment.get(switch).map(String::as_str))
+        {
+            base_environment.insert(switch.into(), value.into());
+            let cache = base_environment
+                .get("XDG_CACHE_HOME")
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .or_else(|| {
+                    base_environment
+                        .get("HOME")
+                        .map(PathBuf::from)
+                        .filter(|p| p.is_absolute())
+                        .map(|p| p.join(".cache"))
+                });
+            if let Some(root) = cache {
+                base_environment
+                    .entry("OXE_NEMO_ONLINE_DISTILL_SAVE".to_owned())
+                    .or_insert_with(|| root.join("oxe/nemo/drafter.oxvd01").display().to_string());
+            }
+        }
         let mut declarative_images = BTreeSet::new();
         let mut image_bytes = BTreeMap::new();
         for (id, model) in &mut cfg.models {

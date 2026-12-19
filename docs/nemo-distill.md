@@ -113,3 +113,51 @@ twice from the same tape to avoid another model-sized buffer.
   activations and FP16 KV. CPU softmax, RMSNorm and reduction order can
   differ from Hexagon HVX. Device agreement and sustained performance need
   a separate hardware run before deployment.
+
+## Personalize a local drafter during use
+
+Start with a trained OXVD01 pack, a local Nemo model with speculative
+decoding enabled and a VTCM-capable NPU build. Set
+`OXE_NEMO_VTCM_DRAFTER` to the base pack. In Arcade settings turn on
+**Self-training drafter (opt-in)** or run `oxe settings set online_distill on`.
+Restart the local engine. Use `off` to disable training on the next start.
+A missing or unsupported drafter leaves training inactive.
+
+- `OXE_NEMO_ONLINE_DISTILL=1` enables training directly. Explicit 0 or 1
+  overrides the saved preference. Default off allocates no queue or worker.
+- `OXE_NEMO_ONLINE_DISTILL_INTERVAL` accepts 1 through 65536 live training
+  examples per publication and defaults to 256. Replay and rows missing a
+  shortlist seed or target winner do not count.
+- `OXE_NEMO_ONLINE_DISTILL_SAVE` selects an absolute path for atomic save
+  and resume. Direct environment opt-in defaults to memory only. The UI
+  preference defaults to `$XDG_CACHE_HOME/oxe/nemo/drafter.oxvd01` or
+  `$HOME/.cache/oxe/nemo/drafter.oxvd01`. Set an empty value for memory only.
+  Use a separate path per base pack and engine. An existing file must be a
+  valid pack with the same shortlist. Restart restores weights with fresh
+  optimizer state. Shutdown discards queued and unpublished updates.
+
+Use this on a private engine. All sessions sharing a local arena contribute
+to the same weights, which can retain sensitive patterns. Protect the file
+like the source data. Disabling training leaves the file in place. Delete it
+while stopped to start again from the base pack. No text or traces are
+written by this feature. A private sibling temporary file is synced and
+renamed only after validation.
+
+The engine reserves 192 MiB beyond the base drafter budget. For committed
+decode seeds it copies the preceding hidden state and top 32 target logits
+into a 256-entry bounded queue. Provisional bursts wait for rewind or the
+next forward. Prompt prefill never contributes examples. Every fourth live
+example also draws from a 64-entry replay ring. One private Rayon worker
+uses SIMD QAT with best-effort Linux nice +19. It waits for quiet periods
+between updates. A new forward never waits for training. An in-flight
+operation can still overlap a new forward. Capturing logits and loading a
+published pack at a VTCM command boundary have real costs. Measure latency
+on your device before enabling this on a busy server.
+
+Only draft proposals change. Target verification and sampling keep their
+existing rules. The worker checks finite weights, OXVD01 structure and
+checksum, quantized loss and the loss moving average before publication.
+Rejected updates reset optimizer state to resume from the last good pack.
+Look in Nemo stats for `online_steps`, `online_swaps` (device loads),
+`online_dropped`, `online_rejected_updates`, `online_ema_loss` and
+`online_generation` (published packs).
