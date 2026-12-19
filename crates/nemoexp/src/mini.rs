@@ -1896,7 +1896,9 @@ fn fused_rejection_inside_mtp_discards_copy() {
     assert_eq!(bits(&rows[0]), bits(&plain.decode(7).unwrap()));
     assert_eq!(bits(&rows[1]), bits(&plain.decode(0).unwrap()));
     assert_eq!(winner(&rows[1]), 1);
-    assert_eq!(spec.depth, 2);
+    // The chosen depth now depends on wall time. Only the first two
+    // MTP proposals were tested, regardless of the discarded copy tail.
+    assert_eq!(spec.control.acceptance(), Some(0.5));
     plain.depth = spec.depth;
     assert!(checkpoint(&spec) == checkpoint(&plain));
     assert_eq!(

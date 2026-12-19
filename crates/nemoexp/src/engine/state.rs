@@ -145,7 +145,9 @@ impl NemoSession {
             crc: crc32fast::Hasher::new(),
         };
         w.write_all(&self.header(n, full)).map_err(io_error)?;
-        w.write_all(&[depth as u8]).map_err(io_error)?;
+        // Zero is a transient probe cooldown. Preserve the existing 1..=3
+        // checkpoint format and probe one row on cold restore.
+        w.write_all(&[depth.max(1) as u8]).map_err(io_error)?;
         w.write_all(bytemuck::cast_slice(tokens))
             .map_err(io_error)?;
         w.write_all(bytemuck::cast_slice(last)).map_err(io_error)?;
@@ -324,6 +326,7 @@ impl NemoSession {
         self.tokens = tokens;
         self.last = last;
         self.depth = depth;
+        self.control = Default::default();
         self.window = None;
         Ok(())
     }
