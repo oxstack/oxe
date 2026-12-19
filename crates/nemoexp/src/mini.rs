@@ -1203,23 +1203,26 @@ fn mtp_subcache_hotset_roundtrip_and_strict_parity() {
 fn mtp_slots_zero_preserves_resident_only_fallback() {
     let dir = tempfile::tempdir().unwrap();
     write_st(dir.path(), fixtures().0);
-    let mut e = partitioned_model(dir.path(), 80, crate::cache::MtpSlots::Fixed(0));
-    e.prefill(&[1, 2, 3]).unwrap();
-    let shared = e.shared();
-    let mut arena = shared.lock().unwrap();
-    let cache = &mut arena.cache;
-    let before = cache.profile();
-    let stats = &e.graph.stats;
-    let counters = (stats.routes, stats.misses, stats.activations);
-    let x = vec![e.last.clone()];
-    let h = shared
-        .pool
-        .install(|| e.graph.mtp(cache, &[0], &x, true))
-        .unwrap();
-    assert!(h[0].iter().all(|v| v.is_finite()));
-    let stats = &e.graph.stats;
-    assert_eq!(counters, (stats.routes, stats.misses, stats.activations));
-    assert_eq!(before, cache.profile());
+    for overlap in [false, true] {
+        let mut e = partitioned_model(dir.path(), 80, crate::cache::MtpSlots::Fixed(0));
+        Arc::get_mut(&mut e.graph.shared).unwrap().expert_overlap = overlap;
+        e.prefill(&[1, 2, 3]).unwrap();
+        let shared = e.shared();
+        let mut arena = shared.lock().unwrap();
+        let cache = &mut arena.cache;
+        let before = cache.profile();
+        let stats = &e.graph.stats;
+        let counters = (stats.routes, stats.misses, stats.activations);
+        let x = vec![e.last.clone()];
+        let h = shared
+            .pool
+            .install(|| e.graph.mtp(cache, &[0], &x, true))
+            .unwrap();
+        assert!(h[0].iter().all(|v| v.is_finite()));
+        let stats = &e.graph.stats;
+        assert_eq!(counters, (stats.routes, stats.misses, stats.activations));
+        assert_eq!(before, cache.profile());
+    }
 }
 
 #[test]
@@ -1682,4 +1685,161 @@ fn checkpoint_growth_and_segment_boundaries() {
     assert!(fresh.load_snapshot(&mut snap.as_slice(), n - 1).is_err());
     fresh.load_snapshot(&mut snap.as_slice(), n).unwrap();
     assert_eq!(checkpoint(&fresh), bytes);
+}
+
+#[cfg(test)]
+fn overlap_model(
+    path: &Path,
+    mode: DenseQuantMode,
+    slots: usize,
+    workers: usize,
+    overlap: bool,
+) -> Engine {
+    let mut e = model(path, slots, mode);
+    let shared = Arc::get_mut(&mut e.graph.shared).unwrap();
+    shared.expert_overlap = overlap;
+    shared.pool = Arc::new(
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(workers)
+            .build()
+            .unwrap(),
+    );
+    e.trace = Some(vec![]);
+    e.graph.stats.detail = true;
+    assert!(e.stats().ends_with(&format!("expert_overlap={overlap}")));
+    e
+}
+
+#[cfg(test)]
+fn assert_overlap_state(a: &Engine, b: &Engine) {
+    let hidden = |e: &Engine| {
+        e.trace
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(bits)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(hidden(a), hidden(b));
+    assert_eq!(bits(&a.last), bits(&b.last));
+    assert_eq!(a.tokens(), b.tokens());
+    assert!(a.bank == b.bank);
+    assert!(a.graph.kv == b.graph.kv);
+    assert_eq!(a.counts, b.counts);
+    let counters = |e: &Engine| {
+        let s = &e.graph.stats;
+        (
+            s.drafted,
+            s.accepted,
+            s.proposals,
+            s.accepts,
+            s.hits,
+            s.misses,
+            s.prefill_misses,
+            s.decode_misses,
+            s.mtp_misses,
+        )
+    };
+    assert_eq!(counters(a), counters(b));
+}
+
+#[test]
+fn expert_overlap_matches_serial_bits() {
+    let dir = tempfile::tempdir().unwrap();
+    let gg = dir.path().join("mini.gguf");
+    let (st, gguf) = fixtures();
+    write_st(dir.path(), st);
+    write_gg(&gg, gguf);
+    for path in [dir.path(), gg.as_path()] {
+        for mode in [Bf16, Q8, Q4Had, Q4HadAgg, Q4HadK, Q45Had, Q4HadHead] {
+            for workers in [1, 4] {
+                let [mut a, mut b] =
+                    [false, true].map(|on| overlap_model(path, mode, 464, workers, on));
+                let prompt = [1, 3, 4, 6];
+                assert_eq!(
+                    bits(&a.prefill(&prompt).unwrap()),
+                    bits(&b.prefill(&prompt).unwrap())
+                );
+                assert_overlap_state(&a, &b);
+                assert_eq!(bits(&a.decode(2).unwrap()), bits(&b.decode(2).unwrap()));
+                assert_overlap_state(&a, &b);
+                for (copy, accepted) in [(&[][..], 3), (&[0; 7], 7), (&[0, 1, 0, 0], 1)] {
+                    let burst = |e: &mut Engine| {
+                        let (extra, rows) = e.burst(0, copy, 7).unwrap();
+                        assert_eq!(extra, vec![0; accepted]);
+                        rows.iter().map(bits).collect::<Vec<_>>()
+                    };
+                    assert_eq!(burst(&mut a), burst(&mut b));
+                    assert_overlap_state(&a, &b);
+                }
+                a.rewind(1).unwrap();
+                b.rewind(1).unwrap();
+                assert_overlap_state(&a, &b);
+                assert_eq!(bits(&a.decode(3).unwrap()), bits(&b.decode(3).unwrap()));
+                assert_overlap_state(&a, &b);
+            }
+        }
+    }
+}
+
+#[test]
+fn expert_overlap_mixed_cold_routes() {
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    let [mut a, mut b] = [false, true].map(|on| overlap_model(dir.path(), Q8, 80, 4, on));
+    let block = a
+        .graph
+        .shared
+        .plan
+        .blocks
+        .iter()
+        .position(|(_, w)| !w.experts.is_empty())
+        .unwrap();
+    // Eight of sixteen experts resident guarantees a mix in any top ten.
+    let profile: Vec<_> = (0..8)
+        .flat_map(|id| ((block * S.experts + id) as u32).to_le_bytes())
+        .collect();
+    for e in [&mut a, &mut b] {
+        assert_eq!(e.preload(&profile).unwrap(), 8);
+    }
+    assert_eq!(bits(&a.decode(1).unwrap()), bits(&b.decode(1).unwrap()));
+    assert!(b.graph.stats.hits > 0 && b.graph.stats.decode_misses > 0);
+    assert_overlap_state(&a, &b);
+}
+
+#[test]
+fn expert_overlap_read_error_resets_session() {
+    use crate::cache::{Source, Span};
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    let mut e = overlap_model(dir.path(), Q8, 80, 4, true);
+    let mut plain = overlap_model(dir.path(), Q8, 80, 4, false);
+    // Give only the first routed block a short file after span validation.
+    let path = dir.path().join("short");
+    let plan = &mut Arc::get_mut(&mut e.graph.shared).unwrap().plan;
+    let block = plan
+        .blocks
+        .iter()
+        .position(|(_, w)| !w.experts.is_empty())
+        .unwrap();
+    let experts = &mut plan.blocks[block].1.experts;
+    let saved = experts.clone();
+    let len = experts[0].0[0].0.len;
+    fs::write(&path, vec![0; len]).unwrap();
+    let span = Span::new(&Source::open(&path).unwrap(), 0, len).unwrap();
+    for expert in experts {
+        expert.0[0].0 = span.clone();
+    }
+    fs::write(&path, []).unwrap();
+    assert!(e.decode(1).is_err());
+    assert!(e.tokens().is_empty() && e.last.is_empty());
+    assert!(e.bank == plain.bank && e.graph.kv == plain.graph.kv);
+    Arc::get_mut(&mut e.graph.shared).unwrap().plan.blocks[block]
+        .1
+        .experts = saved;
+    assert_eq!(
+        bits(&e.prefill(&[1, 2]).unwrap()),
+        bits(&plain.prefill(&[1, 2]).unwrap())
+    );
+    assert!(e.bank == plain.bank && e.graph.kv == plain.graph.kv);
 }

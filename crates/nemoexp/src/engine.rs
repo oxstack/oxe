@@ -22,6 +22,7 @@ pub fn prefill_batch() -> usize {
 /// Shared weights and one LFU arena. Lock before entering Rayon so a
 /// nested parallel job cannot block a worker on its own cache.
 pub struct NemoShared {
+    pub(crate) expert_overlap: bool,
     pub(crate) plan: Plan,
     pool: Arc<rayon::ThreadPool>,
     shape: Shape,
@@ -222,6 +223,11 @@ impl NemoSession {
             crate::cache::MtpSlots::configured(max_depth)?,
         )?;
         let shared = Arc::new(NemoShared {
+            expert_overlap: match std::env::var("OXE_NEMO_EXPERT_OVERLAP").as_deref() {
+                Err(std::env::VarError::NotPresent) | Ok("0") => false,
+                Ok("1") => true,
+                _ => return Err("expected OXE_NEMO_EXPERT_OVERLAP=0 or 1".into()),
+            },
             plan,
             pool,
             shape: s,
@@ -542,9 +548,10 @@ impl NemoSession {
     }
     pub fn stats(&self) -> String {
         format!(
-            "dense={} {}",
+            "dense={} {} expert_overlap={}",
             self.graph.shared.plan.dense.name(),
-            self.graph.stats
+            self.graph.stats,
+            self.graph.shared.expert_overlap
         )
     }
     pub fn recycle_logits(&mut self, row: Row) {
@@ -751,6 +758,10 @@ impl NemoSession {
                 return Err(e);
             }
         };
+        #[cfg(test)]
+        if let Some(trace) = &mut self.trace {
+            trace.extend_from_slice(&h);
+        }
         let mut rejected = None;
         let keep = 1 + t[1..]
             .iter()

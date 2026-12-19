@@ -522,7 +522,9 @@ fn ffn(w: &Weights, x: &Batch, shared: bool, stats: &mut Stats) -> Batch {
     }
     w.m[down].apply(&h)
 }
+#[allow(clippy::too_many_arguments)]
 fn moe(
+    overlap: bool,
     w: &Weights,
     b: usize,
     cache: &mut Cache,
@@ -551,64 +553,152 @@ fn moe(
         detail: stats.detail,
         ..Default::default()
     };
-    let (routes, ((latent, down_ns), (mut shared, shared_ns))) = rayon::join(
-        || -> Result<_> {
-            let start = Instant::now();
-            let bias = &w.v["exp_probs_b.bias"];
-            let mut ids = vec![];
-            let mut weights = vec![];
-            for logits in w.m["ffn_gate_inp"].router(&input) {
-                let p: Row = logits.into_iter().map(sig).collect();
-                let mut rank: Vec<_> = (0..p.len()).collect();
-                let score = |i: usize| p[i] + bias[i];
-                if rank.iter().any(|&i| !score(i).is_finite()) {
-                    return Err("nonfinite router".into());
-                }
-                rank.select_nth_unstable_by(9, |&i, &j| {
-                    score(j).total_cmp(&score(i)).then(i.cmp(&j))
-                });
-                rank.truncate(10);
-                rank.sort_unstable_by(|&i, &j| score(j).total_cmp(&score(i)).then(i.cmp(&j)));
-                if resident_only {
-                    rank.retain(|&id| cache.resident(b, id));
-                }
-                let sum = rank.iter().map(|&i| p[i]).sum::<f32>();
-                if resident_only && sum == 0. {
-                    continue;
-                }
-                if sum == 0. {
-                    return Err("zero router mass".into());
-                }
-                weights.extend(rank.iter().map(|&i| p[i] / sum * 3.16));
-                ids.extend(rank);
+    type Routes = (Vec<usize>, Vec<f32>, Option<crate::cache::Pending>);
+    let route = |cache: &mut Cache, stats: &mut Stats| -> Result<Routes> {
+        let start = Instant::now();
+        let bias = &w.v["exp_probs_b.bias"];
+        let mut ids = vec![];
+        let mut weights = vec![];
+        for logits in w.m["ffn_gate_inp"].router(&input) {
+            let p: Row = logits.into_iter().map(sig).collect();
+            let mut rank: Vec<_> = (0..p.len()).collect();
+            let score = |i: usize| p[i] + bias[i];
+            if rank.iter().any(|&i| !score(i).is_finite()) {
+                return Err("nonfinite router".into());
             }
-            if b < 40 {
-                stats.router_ns += start.elapsed().as_nanos();
+            rank.select_nth_unstable_by(9, |&i, &j| score(j).total_cmp(&score(i)).then(i.cmp(&j)));
+            rank.truncate(10);
+            rank.sort_unstable_by(|&i, &j| score(j).total_cmp(&score(i)).then(i.cmp(&j)));
+            if resident_only {
+                rank.retain(|&id| cache.resident(b, id));
             }
-            let pending = if resident_only || r.len() > 8 {
-                None
-            } else {
-                cache.submit(b, &w.experts, &ids[..chunk.min(ids.len())], stats)?
-            };
-            Ok((ids, weights, pending))
-        },
-        || {
-            rayon::join(
-                || {
-                    let start = Instant::now();
-                    (
-                        w.m["ffn_latent_down"].shared(&input),
-                        start.elapsed().as_nanos(),
-                    )
-                },
-                || {
-                    let x = mixer(&mut timing);
-                    let start = Instant::now();
-                    (ffn(w, &x, true, &mut timing), start.elapsed().as_nanos())
-                },
-            )
-        },
-    );
+            let sum = rank.iter().map(|&i| p[i]).sum::<f32>();
+            if resident_only && sum == 0. {
+                continue;
+            }
+            if sum == 0. {
+                return Err("zero router mass".into());
+            }
+            weights.extend(rank.iter().map(|&i| p[i] / sum * 3.16));
+            ids.extend(rank);
+        }
+        if b < 40 {
+            stats.router_ns += start.elapsed().as_nanos();
+        }
+        let pending = if resident_only || r.len() > 8 {
+            None
+        } else {
+            cache.submit(b, &w.experts, &ids[..chunk.min(ids.len())], stats)?
+        };
+        Ok((ids, weights, pending))
+    };
+    let latent_down = || {
+        let start = Instant::now();
+        (
+            w.m["ffn_latent_down"].shared(&input),
+            start.elapsed().as_nanos(),
+        )
+    };
+    let mix_shared = || {
+        let x = mixer(&mut timing);
+        let start = Instant::now();
+        (ffn(w, &x, true, &mut timing), start.elapsed().as_nanos())
+    };
+    let evaluate = |cache: &mut Cache,
+                    stats: &mut Stats,
+                    routes: Result<Routes>,
+                    latent: Batch|
+     -> Result<Option<Batch>> {
+        let (ids, weights, pending) = routes?;
+        // With no resident mass the shared expert alone supplies the draft.
+        if ids.is_empty() {
+            return Ok(None);
+        }
+        let mut sum = vec![vec![0.; latent[0].len()]; r.len()];
+        if r.len() > 8 {
+            let s = cache.shape();
+            let mut bins = vec![Vec::new(); s.experts];
+            // A flattened route retains token (route / 10), rank (route % 10)
+            // and its original weight even when experts repeat across tokens.
+            for (route, &id) in ids.iter().enumerate() {
+                bins[id].push(route);
+            }
+            let x: Vec<_> = latent
+                .iter()
+                .map(|v| mxfp4::Input::new(v, compact))
+                .collect();
+            let mut outputs = vec![vec![]; ids.len()];
+            stats.activations += (ids.len() * s.hidden) as u64;
+            cache.stream(b, &w.experts, &bins, stats, |id, up, down| {
+                let jobs: Vec<_> = bins[id]
+                    .chunks(mxfp4::GROUP)
+                    .map(|group| mxfp4::Expert {
+                        up,
+                        down,
+                        inputs: group.iter().map(|&i| &x[i / 10]).collect(),
+                    })
+                    .collect();
+                let (results, zeros) = mxfp4::evaluate(&jobs, s);
+                for (&i, row) in bins[id].iter().zip(results.into_iter().flatten()) {
+                    outputs[i] = row;
+                }
+                zeros
+            })?;
+            for (route, y) in outputs.into_iter().enumerate() {
+                for (a, v) in sum[route / 10].iter_mut().zip(y) {
+                    *a += v * weights[route]
+                }
+            }
+        } else {
+            let mut pending = pending;
+            for (index, group) in ids.chunks(chunk).enumerate() {
+                let offset = index * chunk;
+                if index > 0 {
+                    pending = cache.submit(b, &w.experts, group, stats)?;
+                }
+                let outputs = routed(
+                    cache,
+                    b,
+                    group,
+                    &latent[offset / 10..(offset + group.len()).div_ceil(10)],
+                    compact,
+                    stats,
+                    pending.take(),
+                )?;
+                for (i, y) in outputs.into_iter().enumerate() {
+                    let route = offset + i;
+                    for (a, v) in sum[route / 10].iter_mut().zip(y) {
+                        *a += v * weights[route]
+                    }
+                }
+            }
+        }
+        let sum = normalized(sum, &w.v["ffn_routed_norm"]);
+        let start = Instant::now();
+        let up = w.m["ffn_latent_up"].apply(&sum);
+        if b < 40 {
+            stats.latent_proj_ns += start.elapsed().as_nanos();
+        }
+        Ok(Some(up))
+    };
+
+    // Both projections read the pre-mixer shortcut. Only the routed side
+    // owns the cache. Join the mixer even if routing or expert reads fail.
+    let ((up, down_ns), (mut shared, shared_ns)) = if overlap {
+        rayon::join(
+            || {
+                let (routes, (latent, ns)) = rayon::join(|| route(cache, stats), latent_down);
+                (evaluate(cache, stats, routes, latent), ns)
+            },
+            mix_shared,
+        )
+    } else {
+        let (routes, ((latent, ns), shared)) = rayon::join(
+            || route(cache, stats),
+            || rayon::join(latent_down, mix_shared),
+        );
+        ((evaluate(cache, stats, routes, latent), ns), shared)
+    };
     if b < 40 {
         stats.shared_ffn_ns += shared_ns;
         stats.latent_proj_ns += down_ns;
@@ -620,77 +710,9 @@ fn moe(
     }
     stats.gdp += timing.gdp;
     stats.dsa += timing.dsa;
-    let (ids, weights, pending) = routes?;
-    // With no resident mass the shared expert alone supplies the draft.
-    if ids.is_empty() {
-        return Ok(shared);
+    if let Some(up) = up? {
+        add(&mut shared, up);
     }
-    let mut sum = vec![vec![0.; latent[0].len()]; r.len()];
-    if r.len() > 8 {
-        let s = cache.shape();
-        let mut bins = vec![Vec::new(); s.experts];
-        // A flattened route retains token (route / 10), rank (route % 10)
-        // and its original weight even when experts repeat across tokens.
-        for (route, &id) in ids.iter().enumerate() {
-            bins[id].push(route);
-        }
-        let x: Vec<_> = latent
-            .iter()
-            .map(|v| mxfp4::Input::new(v, compact))
-            .collect();
-        let mut outputs = vec![vec![]; ids.len()];
-        stats.activations += (ids.len() * s.hidden) as u64;
-        cache.stream(b, &w.experts, &bins, stats, |id, up, down| {
-            let jobs: Vec<_> = bins[id]
-                .chunks(mxfp4::GROUP)
-                .map(|group| mxfp4::Expert {
-                    up,
-                    down,
-                    inputs: group.iter().map(|&i| &x[i / 10]).collect(),
-                })
-                .collect();
-            let (results, zeros) = mxfp4::evaluate(&jobs, s);
-            for (&i, row) in bins[id].iter().zip(results.into_iter().flatten()) {
-                outputs[i] = row;
-            }
-            zeros
-        })?;
-        for (route, y) in outputs.into_iter().enumerate() {
-            for (a, v) in sum[route / 10].iter_mut().zip(y) {
-                *a += v * weights[route]
-            }
-        }
-    } else {
-        let mut pending = pending;
-        for (index, group) in ids.chunks(chunk).enumerate() {
-            let offset = index * chunk;
-            if index > 0 {
-                pending = cache.submit(b, &w.experts, group, stats)?;
-            }
-            let outputs = routed(
-                cache,
-                b,
-                group,
-                &latent[offset / 10..(offset + group.len()).div_ceil(10)],
-                compact,
-                stats,
-                pending.take(),
-            )?;
-            for (i, y) in outputs.into_iter().enumerate() {
-                let route = offset + i;
-                for (a, v) in sum[route / 10].iter_mut().zip(y) {
-                    *a += v * weights[route]
-                }
-            }
-        }
-    }
-    let sum = normalized(sum, &w.v["ffn_routed_norm"]);
-    let start = Instant::now();
-    let up = w.m["ffn_latent_up"].apply(&sum);
-    if b < 40 {
-        stats.latent_proj_ns += start.elapsed().as_nanos();
-    }
-    add(&mut shared, up);
     Ok(shared)
 }
 
@@ -848,6 +870,7 @@ impl Graph {
                     y
                 }
                 Ffn::Moe => moe(
+                    self.shared.expert_overlap && r.len() <= 8,
                     w,
                     b,
                     cache,
@@ -894,6 +917,7 @@ impl Graph {
         let r = normalized(x.clone(), &v["ffn_pre_exp_norm"]);
         let s = self.s;
         let y = moe(
+            self.shared.expert_overlap && r.len() <= 8,
             w,
             40,
             cache,
