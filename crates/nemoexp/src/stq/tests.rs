@@ -418,7 +418,8 @@ impl Store {
             sparse: false,
             workers: Vec::new(),
             order: Vec::new(),
-            fifo: Default::default(),
+            ring: std::collections::VecDeque::with_capacity(count),
+            refs: vec![0; count],
             cursor: 0,
             used: 0,
             written: 0,
@@ -904,7 +905,7 @@ fn xray_round_trip() {
     let path = dir.path().join("xray.json");
     let read = |plan: &Plan, value: &serde_json::Value| {
         std::fs::write(&path, serde_json::to_vec(value).unwrap()).unwrap();
-        profile_rates(plan, &path)
+        profile_rates(plan, &path, None)
     };
     let rates = read(&plan, &doc).unwrap();
     let mut examples = Vec::new();
@@ -936,7 +937,7 @@ fn xray_round_trip() {
         *doc.pointer_mut(pointer).unwrap() = original;
     }
     std::fs::write(&path, b"{").unwrap();
-    assert!(profile_rates(&plan, &path).is_err());
+    assert!(profile_rates(&plan, &path, None).is_err());
 
     // Mini has small tensors. Pack one real-width route with examples
     // of each surveyed bucket and synthetic MXFP4 source matrices.
@@ -949,13 +950,41 @@ fn xray_round_trip() {
         .map(|id| {
             let mut row = examples[id % 3].1.clone();
             row["expert_id"] = json!(id);
+            // Strongest High comes first by ID. Later Highs tie.
+            row["keep_mass"] = json!(if id < 3 { 10. } else { 1. });
             row
         })
         .collect();
     doc["layers"] = json!([{"layer":block, "experts":rows}]);
     std::fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
     let pack = dir.path().join("mixed.oxstq");
-    write_profile(&plan, &pack, Format::Stq2, &path, |k| {
+    let initial = profile_rates(&plan, &path, None).unwrap();
+    let full = index_bytes(10) + keys(&plan).map(|k| length(initial[k])).sum::<usize>();
+    let saving = length(Rate::Three) - length(Rate::TwoAndHalf);
+    let budget = |bytes: usize| Some(bytes as f64 / 1e9);
+    let fit = |bytes| profile_rates(&plan, &path, budget(bytes));
+    assert_eq!(fit(full + 1).unwrap(), initial);
+    assert_eq!(fit(full).unwrap(), initial);
+    let high: Vec<_> = keys(&plan).filter(|&k| initial[k] == Rate::Three).collect();
+    let floor = full - high.len() * saving;
+    assert!(fit(floor - 1).unwrap_err().contains("minimum"));
+    let minimum = fit(floor).unwrap();
+    for k in keys(&plan) {
+        assert_eq!(
+            minimum[k],
+            if initial[k] == Rate::Two {
+                Rate::Two
+            } else {
+                Rate::TwoAndHalf
+            }
+        );
+    }
+    let target = full - saving;
+    let mut expected = initial;
+    expected[high[1]] = Rate::TwoAndHalf;
+    assert_eq!(fit(target).unwrap(), expected);
+    assert_eq!(fit(full - 1).unwrap(), expected);
+    write_profile(&plan, &pack, Format::Stq2, &path, budget(target), |k| {
         Ok(synthetic(
             &mut (k as u32 + 1),
             NANO.latent,
@@ -965,8 +994,9 @@ fn xray_round_trip() {
     })
     .unwrap();
     let mut store = Store::open(&pack, &mut plan).unwrap();
-    for (id, k) in keys(&plan).enumerate() {
-        assert_eq!(store.entries[k].as_ref().unwrap().rate, examples[id % 3].0);
+    assert_eq!(pack.metadata().unwrap().len(), target as u64);
+    for k in keys(&plan) {
+        assert_eq!(store.entries[k].as_ref().unwrap().rate, expected[k]);
     }
     let file = File::options().write(true).open(&pack).unwrap();
     let index = examples.iter().position(|(r, _)| *r == Rate::Two).unwrap();
@@ -1082,6 +1112,31 @@ fn check_batch(store: &mut Store, arena: &mut [u8], block: usize, n: usize, slic
         assert_eq!(before, local_count());
         assert_eq!(stats.hits, n as u64 * 10);
         assert_eq!(warm, actual);
+
+        // Hits on 0 and 1 redirect the first miss toward cold key 9.
+        let preload = [0, 1, 9].map(|id| block * NANO.experts + id);
+        let capacity = preload
+            .iter()
+            .map(|&k| length(store.entries[k].as_ref().unwrap().rate))
+            .sum::<usize>();
+        let small = &mut arena[..capacity];
+        store.resize(capacity);
+        for k in preload {
+            store.fetch(k, small).unwrap();
+        }
+        for row in &mut warm {
+            row.fill(0.);
+        }
+        let before = local_count();
+        store
+            .run(
+                small, block, &ids, &weights, &x, &mut warm, &mut stats, None,
+            )
+            .unwrap();
+        assert_eq!(before, local_count());
+        for (a, b) in actual.iter().flatten().zip(warm.iter().flatten()) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
     }
     for (a, b) in actual.iter().flatten().zip(reference.iter().flatten()) {
         assert!(a.is_finite());
@@ -1184,4 +1239,119 @@ fn warm_wide_allocations() {
                 }
             }
         });
+}
+
+#[test]
+fn clock_all_hot_and_blocked_span() {
+    let mut store = Store::test_ring_with_count(5);
+    let n = store.mean;
+    let mut arena = vec![0; 4 * n];
+    for k in 0..4 {
+        store.fetch(k, &mut arena).unwrap();
+    }
+    store.fetch(1, &mut arena).unwrap();
+    // Cold 0 cannot fit the request alone. Keep it and skip hot 1.
+    assert_eq!(store.prepare_span(arena.len(), length(Rate::Three)), 2);
+    assert_eq!(store.cursor, 2 * n);
+    assert_eq!(store.ring.len(), 4);
+    for k in 0..4 {
+        for _ in 0..5 {
+            store.fetch(k, &mut arena).unwrap();
+        }
+    }
+    let before = local_count();
+    assert!(store.overlaps(4, arena.len(), &[(Rate::Two, 2 * n, &[])]));
+    assert_eq!(store.fetch(4, &mut arena).unwrap().1, 2 * n);
+    assert_eq!(before, local_count());
+    assert_eq!(store.refs, [0; 5]);
+    assert_eq!(store.used, arena.len());
+}
+
+#[test]
+fn clock_skewed_mixed_trace() {
+    use std::collections::VecDeque;
+    let mut store = Store::test_ring_with_count(128);
+    // Distinct payload marker per key. Use sparse file holes for zero tiles.
+    let mut bytes = vec![0; length(Rate::Three)];
+    for (k, entry) in store.entries.iter_mut().enumerate() {
+        let e = entry.as_mut().unwrap();
+        e.rate = RATES[k % 3];
+        e.offset = ((k + 1) * bytes.len()) as u64;
+        bytes[8] = k as u8;
+        e.hash = *blake3::hash(&bytes[..length(e.rate)]).as_bytes();
+        store.file.write_all_at(&bytes[8..9], e.offset + 8).unwrap();
+    }
+    store.file.set_len((129 * bytes.len()) as u64).unwrap();
+    let mut cumulative = 0.;
+    let zipf: [f64; 128] = std::array::from_fn(|i| {
+        cumulative += ((i + 1) as f64).powf(-1.2);
+        cumulative
+    });
+    for power_law in [false, true] {
+        store.resize(0);
+        let mut arena = vec![0; 64 * length(Rate::TwoAndHalf)];
+        let mut fifo = VecDeque::with_capacity(128);
+        let (mut cursor, mut baseline, mut misses) = (0, 0, 0);
+        let mut seed = 42;
+        let before = local_count();
+        for step in 0..4000 {
+            if step == 2000 {
+                arena.truncate(48 * length(Rate::TwoAndHalf));
+                store.resize(arena.len());
+                cursor = 0;
+                fifo.clear();
+            }
+            // Two popularity tiers: 80% of requests go to 26 of 128 keys.
+            let hot = random(&mut seed) < 205;
+            random(&mut seed);
+            let k = if power_law {
+                let draw = cumulative * f64::from(seed) / 4294967296.;
+                zipf.partition_point(|&p| p <= draw)
+            } else if hot {
+                seed as usize % 26
+            } else {
+                26 + seed as usize % 102
+            };
+            let size = length(RATES[k % 3]);
+            if !fifo.iter().any(|&(id, _)| id == k) {
+                baseline += 1;
+                let remaining = arena.len() - cursor % arena.len();
+                if remaining < size {
+                    cursor += remaining;
+                }
+                while fifo
+                    .front()
+                    .is_some_and(|&(_, at)| cursor + size - at > arena.len())
+                {
+                    fifo.pop_front();
+                }
+                fifo.push_back((k, cursor));
+                cursor += size;
+            }
+            misses += usize::from(store.entries[k].as_ref().unwrap().resident.is_none());
+            let (_, pos) = store.fetch(k, &mut arena).unwrap();
+            assert_eq!(arena[pos + 8], k as u8);
+            let mut end = 0;
+            let mut used = 0;
+            let mut seen = [false; 128];
+            for &(key, at) in &store.ring {
+                let e = store.entries[key].as_ref().unwrap();
+                assert_eq!(e.resident, Some(at));
+                assert!(!seen[key]);
+                seen[key] = true;
+                let start = (at + arena.len() - store.cursor) % arena.len();
+                assert!(start >= end && at + length(e.rate) <= arena.len());
+                end = start + length(e.rate);
+                used += length(e.rate);
+            }
+            assert_eq!(used, store.used);
+            assert!(end <= arena.len());
+            for (key, e) in store.entries.iter().enumerate() {
+                assert_eq!(seen[key], e.as_ref().unwrap().resident.is_some());
+            }
+        }
+        assert_eq!(before, local_count());
+        println!("Zipf={power_law}, 4000 routes: FIFO {baseline}, CLOCK {misses} misses");
+        assert!(misses * 100 <= baseline * if power_law { 85 } else { 70 });
+    }
 }
