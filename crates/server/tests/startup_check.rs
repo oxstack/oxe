@@ -205,6 +205,22 @@ fn cpu_feature_check_names_what_is_missing() {
 }
 
 #[test]
+fn nano_hmx_switches() {
+    for (name, valid, invalid) in [
+        ("OXE_NEMO_HMX_WIDE_KBLK", ["0", "1"], "2"),
+        ("OXE_NEMO_HMX_2PASS", ["0", "1"], "true"),
+        ("OXE_NEMO_MIXER_TILE", ["512", "1024"], "768"),
+    ] {
+        for value in valid {
+            let report = check_env(&[(name.into(), value.into())]);
+            assert!(report.effective.contains_key(name), "{name}={value}");
+        }
+        let report = check_env(&[(name.into(), invalid.into())]);
+        assert_eq!(report.errors.len(), 1, "{name}={invalid}");
+    }
+}
+
+#[test]
 fn qwen4_triple_modes() {
     let errors = |value: &str| check_env(&[("OXE_TRIPLE_SILICON".into(), value.into())]).errors;
     for mode in ["auto", "on", "off"] {

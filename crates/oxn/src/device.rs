@@ -1160,6 +1160,10 @@ impl Backend for Device {
         Device::has_dsa(self)
     }
 
+    fn supports_w8a8_xu8(&mut self) -> bool {
+        self.query_info_caps() & crate::CAP_W8A8_XU8 != 0
+    }
+
     fn supports_w8a8_relu2(&mut self) -> bool {
         let required = crate::CAP_GEMM_W8A8 | crate::CAP_W8A8_RELU2;
         self.query_info_caps() & required == required

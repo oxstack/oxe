@@ -557,6 +557,29 @@ fn router_block<const N: usize>(weights: &[u8], rows: &[Row; N]) -> [f32; N] {
     }
 }
 
+// Expert-only peers must agree on the policy even without a local HMX runtime.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct HmxPolicy {
+    pub wide: bool,
+    pub two_pass: bool,
+}
+impl HmxPolicy {
+    pub fn configured() -> Self {
+        let wide = std::env::var("OXE_NEMO_HMX_WIDE_KBLK").as_deref() == Ok("1");
+        Self {
+            wide,
+            two_pass: wide && std::env::var("OXE_NEMO_HMX_2PASS").as_deref() == Ok("1"),
+        }
+    }
+    pub fn fingerprint(self, tile: usize) -> blake3::Hash {
+        let mut hash = blake3::Hasher::new();
+        hash.update(b"hmx-w8a8:fwht64:min64:setb-latent:v4");
+        hash.update(&tile.to_le_bytes());
+        hash.update(&[self.wide as u8, self.two_pass as u8]);
+        hash.finalize()
+    }
+}
+
 #[cfg(test)]
 mod router_tests {
     use super::*;
@@ -891,8 +914,15 @@ pub(crate) struct Weights {
 pub(crate) enum Accelerator {
     Device,
     Emu,
+    #[cfg(all(test, feature = "npu-prefill"))]
+    EmuCaps(u32),
 }
 
+impl Accelerator {
+    pub(crate) fn fleet_id(self) -> u8 {
+        u8::from(!matches!(self, Self::Device))
+    }
+}
 fn accelerator(value: Option<&str>) -> Result<Option<Accelerator>> {
     match value.unwrap_or("off").trim().to_ascii_lowercase().as_str() {
         "0" | "false" | "off" => Ok(None),
@@ -922,10 +952,38 @@ fn hmx_flag_values() {
 pub(crate) fn configured() -> Result<Option<Accelerator>> {
     accelerator(std::env::var("OXE_NEMO_HMX_PREFILL").ok().as_deref())
 }
+#[cfg(feature = "npu-prefill")]
+type HmxPlan = (Accelerator, Option<crate::hmx::experts::Config>);
+#[cfg(not(feature = "npu-prefill"))]
+type HmxPlan = Accelerator;
 
-pub(crate) const HMX_POLICY: &[u8] = b"hmx-w8a8:kblk512:fwht64:min64:tile512:setb-latent:v3";
+fn hmx_plan(
+    mode: Option<Accelerator>,
+    get: impl Fn(&str) -> Option<String>,
+) -> Result<Option<HmxPlan>> {
+    #[cfg(feature = "npu-prefill")]
+    {
+        mode.map(|m| Ok((m, crate::hmx::experts::Config::read(get)?)))
+            .transpose()
+    }
+    #[cfg(not(feature = "npu-prefill"))]
+    {
+        let _ = get;
+        Ok(mode)
+    }
+}
+
+fn configured_plan() -> Result<Option<HmxPlan>> {
+    hmx_plan(
+        accelerator(std::env::var("OXE_NEMO_HMX_PREFILL").ok().as_deref())?,
+        |k| std::env::var(k).ok(),
+    )
+}
+
 pub(crate) struct Plan {
     pub accelerator: Option<Accelerator>,
+    pub hmx_policy: blake3::Hash,
+    pub mixer_tile: usize,
     #[cfg(feature = "npu-prefill")]
     pub hmx: Option<crate::hmx::Slot>,
     pub fleet: bool,
@@ -958,6 +1016,7 @@ impl Files {
     ) -> Result<Plan> {
         self.plan_with(desc, s, load, dense, None)
     }
+    #[cfg(any(test, feature = "testkit"))]
     pub(crate) fn plan_with(
         &self,
         desc: &Descriptor,
@@ -966,7 +1025,14 @@ impl Files {
         dense: DenseQuantMode,
         accelerator: Option<Accelerator>,
     ) -> Result<Plan> {
-        self.build_plan(desc, s, load, dense, accelerator, None)
+        self.build_plan(
+            desc,
+            s,
+            load,
+            dense,
+            hmx_plan(accelerator, |k| std::env::var(k).ok())?,
+            None,
+        )
     }
     pub(crate) fn partition(
         &self,
@@ -977,7 +1043,14 @@ impl Files {
         layers: std::ops::Range<usize>,
         accelerator: Option<Accelerator>,
     ) -> Result<Plan> {
-        self.build_plan(desc, s, load, dense, accelerator, Some(layers))
+        self.build_plan(
+            desc,
+            s,
+            load,
+            dense,
+            hmx_plan(accelerator, |_| None)?,
+            Some(layers),
+        )
     }
     fn build_plan(
         &self,
@@ -985,21 +1058,27 @@ impl Files {
         s: Shape,
         load: bool,
         dense: DenseQuantMode,
-        accelerator: Option<Accelerator>,
+        accelerator: Option<HmxPlan>,
         fleet_layers: Option<std::ops::Range<usize>>,
     ) -> Result<Plan> {
         // A fleet partition must remain usable after the checkpoint goes
         // offline. Charge its embedding table during admission as well.
         let fleet = fleet_layers.is_some();
         let layers = fleet_layers.unwrap_or(0..41);
+        let mixer_tile = crate::graph::mixer_tile(accelerator.is_some());
         let mut hash = blake3::Hasher::new();
         hash.update(b"Nano plan v1");
         hash.update(&self.fingerprint);
         hash.update(dense.name().as_bytes());
+        let policy = HmxPolicy::configured();
+        let hmx_policy = policy.fingerprint(mixer_tile);
+        #[cfg(feature = "npu-prefill")]
+        let (accelerator, expert_config) =
+            accelerator.map_or((None, None), |(mode, config)| (Some(mode), config));
         if let Some(mode) = accelerator {
-            hash.update(HMX_POLICY);
+            hash.update(hmx_policy.as_bytes());
             if fleet {
-                hash.update(&[mode as u8, layers.start as u8, layers.end as u8]);
+                hash.update(&[mode.fleet_id(), layers.start as u8, layers.end as u8]);
             }
         }
         let active = accelerator.filter(|_| !layers.is_empty());
@@ -1017,21 +1096,39 @@ impl Files {
         #[cfg(feature = "npu-prefill")]
         let mut runtime = None;
         #[cfg(feature = "npu-prefill")]
+        let expert_config = if fleet { None } else { expert_config };
+        #[cfg(feature = "npu-prefill")]
         if let Some(mode) = active {
             placements = crate::hmx::matrices(desc, s);
             placements.retain(|(b, ..)| layers.contains(b));
+            if let Some(c) = expert_config {
+                c.hash(&mut hash);
+            }
             if load {
-                runtime = Some(crate::hmx::HmxRuntime::open(
-                    matches!(mode, Accelerator::Emu),
-                    &placements,
-                )?);
+                let rt = match mode {
+                    #[cfg(test)]
+                    Accelerator::EmuCaps(caps) => {
+                        crate::hmx::HmxRuntime::open_with_caps(true, policy, &placements, caps)?
+                    }
+                    _ => crate::hmx::HmxRuntime::open(
+                        matches!(mode, Accelerator::Emu),
+                        policy,
+                        &placements,
+                    )?,
+                };
+                if expert_config.is_some() && !rt.fused {
+                    hash.update(b":cpu-expert-fallback");
+                }
+                runtime = Some(rt);
                 for &(b, name, _, _) in &placements {
                     selected.entry(b).or_insert_with(Vec::new).push(name);
                 }
             }
         }
         let mut plan = Plan {
+            hmx_policy,
             accelerator,
+            mixer_tile,
             #[cfg(feature = "npu-prefill")]
             hmx: None,
             fleet,
@@ -1412,13 +1509,22 @@ impl Files {
             } else {
                 crate::hmx::planned(&placements) as u64
             };
+            if expert_config.is_some() {
+                plan.bytes = plan
+                    .bytes
+                    .checked_add(crate::hmx::experts::planned(s)? as u64)
+                    .ok_or("HMX expert budget overflow")?;
+            }
             plan.bytes = plan
                 .bytes
                 .checked_add(hmx_bytes)
                 .ok_or("HMX plan overflow")?;
             if let Some(rt) = runtime {
                 rt.check(&placements)?;
-                plan.hmx = Some(crate::hmx::Slot::new(rt));
+                // Only a loaded plan can resolve weight- and VTCM-dependent fallbacks.
+                rt.hash_readouts(&mut hash, &placements);
+                plan.fingerprint = *hash.finalize().as_bytes();
+                plan.hmx = Some(crate::hmx::Slot::new(rt, expert_config, s)?);
             }
         }
         Ok(plan)
@@ -1443,13 +1549,13 @@ pub(crate) fn compact() -> Result<DenseQuantMode> {
     dense_mode(value.as_deref().map(|v| v.to_str().unwrap_or_default()))
 }
 
-fn inspect_mode(path: &Path, mode: DenseQuantMode, hmx: Option<Accelerator>) -> Result<u64> {
+fn inspect_mode(path: &Path, mode: DenseQuantMode, hmx: Option<HmxPlan>) -> Result<u64> {
     let (files, desc) = Files::open(path)?;
-    Ok(files.plan_with(&desc, NANO, false, mode, hmx)?.bytes)
+    Ok(files.build_plan(&desc, NANO, false, mode, hmx, None)?.bytes)
 }
 
 pub fn inspect(path: &Path) -> Result<u64> {
-    inspect_mode(path, compact()?, configured()?)
+    inspect_mode(path, compact()?, configured_plan()?)
 }
 
 /// Estimate resident bytes using only the environment passed to the server child.
@@ -1457,8 +1563,11 @@ pub fn inspect_with_env(path: &Path, environment: &BTreeMap<String, String>) -> 
     let mode = dense_mode(environment.get("OXE_NEMO_DENSE_QUANT").map(String::as_str))?;
     let mtp_q4 = environment.get("OXE_NEMO_MTP_Q4").is_some_and(|v| v == "1");
     let (files, desc) = Files::open_with_mtp(path, mtp_q4)?;
-    let hmx = accelerator(environment.get("OXE_NEMO_HMX_PREFILL").map(String::as_str))?;
-    Ok(files.plan_with(&desc, NANO, false, mode, hmx)?.bytes)
+    let hmx = hmx_plan(
+        accelerator(environment.get("OXE_NEMO_HMX_PREFILL").map(String::as_str))?,
+        |k| environment.get(k).cloned(),
+    )?;
+    Ok(files.build_plan(&desc, NANO, false, mode, hmx, None)?.bytes)
 }
 
 pub(crate) const CHUNK: usize = 8192;
@@ -1474,7 +1583,7 @@ pub(crate) fn slots(bytes: u64, positions: usize, avail: u64) -> usize {
         / Descriptor::expert_bytes(1).unwrap() as u64)
         .min(29 * 512) as usize
 }
-pub(crate) fn prefill_scratch(batch: usize, fleet_or_hmx: bool) -> u64 {
+pub(crate) fn prefill_scratch(batch: usize, fleet_or_hmx: bool, mixer_tile: usize) -> u64 {
     // One shared cache lock serializes forwards. Reserve wide scratch before
     // sizing LFU, so no live hotset has to be shrunk for a prompt. Include
     // concurrent projections, staged routes, reader conversion and GEMM panels.
@@ -1487,13 +1596,13 @@ pub(crate) fn prefill_scratch(batch: usize, fleet_or_hmx: bool) -> u64 {
         // One decoded 4096 x 64 FP32 W2 tile per pool worker.
         // Wide MoE keeps one pre-mixer FP32 shortcut (48 MiB at 4096)
         // plus row metadata and allocator overhead until the last block.
-        let shortcut = if batch > crate::graph::MIXER_TILE || fleet_or_hmx {
+        let shortcut = if batch > mixer_tile || fleet_or_hmx {
             batch as u64 * (NANO.d as u64 * 4 + 128)
         } else {
             0
         };
         let threads = rayon::current_num_threads() as u64;
-        let tile = batch.min(crate::graph::MIXER_TILE);
+        let tile = batch.min(mixer_tile);
         ((tile as u64 * 384 + (batch - tile) as u64 * 116) << 10)
             + shortcut
             + (threads << 20)
@@ -1509,14 +1618,21 @@ pub(crate) fn load(path: &Path, ctx: usize, avail: u64, grow: bool) -> Result<(P
     }
     let (files, desc) = Files::open(path)?;
     let compact = compact()?;
-    let hmx = configured()?;
-    let bytes = files.plan_with(&desc, NANO, false, compact, hmx)?.bytes;
-    let scratch = prefill_scratch(crate::prefill_batch().min(ctx), hmx.is_some());
-    let slots = slots(bytes + scratch, initial(ctx, grow), avail);
+    let hmx = configured_plan()?;
+    let estimate = files.build_plan(&desc, NANO, false, compact, hmx, None)?;
+    let scratch = prefill_scratch(
+        crate::prefill_batch().min(ctx),
+        hmx.is_some(),
+        estimate.mixer_tile,
+    );
+    let slots = slots(estimate.bytes + scratch, initial(ctx, grow), avail);
     if slots < 80 {
         return Err("insufficient memory for Nano and context".into());
     }
-    Ok((files.plan_with(&desc, NANO, true, compact, hmx)?, slots))
+    Ok((
+        files.build_plan(&desc, NANO, true, compact, hmx, None)?,
+        slots,
+    ))
 }
 
 #[cfg(test)]

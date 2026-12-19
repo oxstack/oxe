@@ -1429,7 +1429,13 @@ fn activate(h: &mut Batch, shared: bool, stats: &mut Stats) {
     }
 }
 pub(crate) const MAX_PREFILL_BATCH: usize = 4096;
-pub(crate) const MIXER_TILE: usize = 512;
+pub(crate) fn mixer_tile(hmx: bool) -> usize {
+    if hmx && std::env::var("OXE_NEMO_MIXER_TILE").as_deref() == Ok("1024") {
+        1024
+    } else {
+        512
+    }
+}
 use std::sync::atomic::{AtomicBool, Ordering};
 pub(crate) fn check_cancel(cancel: Option<&AtomicBool>) -> Result<()> {
     if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
@@ -1529,6 +1535,7 @@ pub(crate) struct Routes {
     pub latent: Batch,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn stream_routes(
     w: &Weights,
     b: usize,
@@ -1537,6 +1544,7 @@ fn stream_routes(
     compact: bool,
     stats: &mut Stats,
     cancel: Option<&AtomicBool>,
+    #[cfg(feature = "npu-prefill")] hmx: Option<crate::hmx::Layer<'_>>,
 ) -> Result<Batch> {
     let outputs = stream_outputs(
         w,
@@ -1546,6 +1554,8 @@ fn stream_routes(
         &mxfp4::Input::batch(&routes.latent, compact),
         stats,
         cancel,
+        #[cfg(feature = "npu-prefill")]
+        hmx,
         0..cache.shape().experts,
     )?;
     Ok(weighted_routed_sum(outputs, &routes.weights))
@@ -1561,6 +1571,7 @@ pub(crate) fn stream_outputs(
     x: &[mxfp4::Input<'_>],
     stats: &mut Stats,
     cancel: Option<&AtomicBool>,
+    #[cfg(feature = "npu-prefill")] hmx: Option<crate::hmx::Layer<'_>>,
     owned: std::ops::Range<usize>,
 ) -> Result<Batch> {
     let Routes { ids, weights, .. } = routes;
@@ -1591,52 +1602,128 @@ pub(crate) fn stream_outputs(
             ));
         }
     }
+    #[cfg(feature = "npu-prefill")]
+    let latent = &routes.latent;
+    #[cfg(feature = "npu-prefill")]
+    let mut cpu_ends = ends;
+    #[cfg(not(feature = "npu-prefill"))]
+    let cpu_ends = &ends;
+    #[cfg(feature = "npu-prefill")]
+    let offload = hmx
+        .filter(|_| latent.len() >= crate::hmx::MIN_ROWS)
+        .and_then(|layer| {
+            let experts = layer.0.experts.as_ref()?;
+            let selected = experts.config.select(&ends[..=s.experts]);
+            if selected.is_empty() {
+                return None;
+            }
+            let jobs: Vec<_> = selected
+                .into_iter()
+                .map(|id| {
+                    let routes = bin(id).to_vec();
+                    cpu_ends[id + 1] = ends[id];
+                    stats.routes += routes.len() as u64;
+                    if cache.resident(b, id) {
+                        stats.hits += routes.len() as u64;
+                    } else {
+                        stats.distinct_cold_experts += 1;
+                        stats.prefill_misses += 1;
+                        stats.misses += 1;
+                    }
+                    (id, routes)
+                })
+                .collect();
+            // Rebuild CPU counts without moving the route indices used by bin().
+            let mut removed = 0;
+            for i in 1..=s.experts {
+                removed += ends[i] - cpu_ends[i];
+                cpu_ends[i] = ends[i] - removed;
+            }
+            Some((layer, experts, jobs))
+        });
     let results_by_route = std::sync::Mutex::new((
         vec![vec![]; ids.len()],
         Stats::default(),
         mxfp4::Wide::default(),
     ));
-    stats.activations += (ids.len() * s.hidden) as u64;
-    let result = cache.stream(
-        b,
-        &w.experts,
-        &ends[..=s.experts],
-        stats,
-        cancel,
-        |id, up, down| {
-            let jobs: Vec<_> = bin(id)
-                .chunks(mxfp4::GROUP)
-                .map(|group| mxfp4::Expert {
-                    up,
-                    down,
-                    inputs: group.iter().map(|&i| &x[i / 10]).collect(),
-                })
-                .collect();
-            // Only single-group jobs overlap. Never hold a lock across Rayon work.
-            let mut wide = if jobs.len() > 1 {
-                std::mem::take(&mut results_by_route.lock().unwrap().2)
-            } else {
-                mxfp4::Wide::default()
-            };
-            let mut timing = Stats::default();
-            let (results, zeros) = mxfp4::evaluate(&mut wide, &jobs, s, &mut timing);
-            let mut collected = results_by_route.lock().unwrap();
-            let (outputs, total, workspace) = &mut *collected;
-            if jobs.len() > 1 {
-                *workspace = wide;
-            }
-            total.expert_decode_ns += timing.expert_decode_ns;
-            total.expert_act_ns += timing.expert_act_ns;
-            for (&i, row) in bin(id).iter().zip(results.into_iter().flatten()) {
-                outputs[i] = row;
-            }
-            zeros
-        },
-    );
+    stats.activations += (usize::from(cpu_ends[s.experts]) * s.hidden) as u64;
+    let cache_ref = &*cache;
+    let mut cpu = || -> Result<()> {
+        cache_ref.stream(
+            b,
+            &w.experts,
+            &cpu_ends[..=s.experts],
+            stats,
+            cancel,
+            |id, up, down| {
+                let jobs: Vec<_> = bin(id)
+                    .chunks(mxfp4::GROUP)
+                    .map(|group| mxfp4::Expert {
+                        up,
+                        down,
+                        inputs: group.iter().map(|&i| &x[i / 10]).collect(),
+                    })
+                    .collect();
+                // Only single-group jobs overlap. Never hold a lock across Rayon work.
+                let mut wide = if jobs.len() > 1 {
+                    std::mem::take(&mut results_by_route.lock().unwrap().2)
+                } else {
+                    mxfp4::Wide::default()
+                };
+                let mut timing = Stats::default();
+                let (results, zeros) = mxfp4::evaluate(&mut wide, &jobs, s, &mut timing);
+                let mut collected = results_by_route.lock().unwrap();
+                let (outputs, total, workspace) = &mut *collected;
+                if jobs.len() > 1 {
+                    *workspace = wide;
+                }
+                total.expert_decode_ns += timing.expert_decode_ns;
+                total.expert_act_ns += timing.expert_act_ns;
+                for (&i, row) in bin(id).iter().zip(results.into_iter().flatten()) {
+                    outputs[i] = row;
+                }
+                zeros
+            },
+        )
+    };
+    #[cfg(feature = "npu-prefill")]
+    if let Some((layer, experts, jobs)) = offload {
+        let sweep = crate::hmx::experts::Sweep {
+            layer,
+            cache: cache_ref,
+            weights: &w.experts,
+            latent,
+            cancel,
+        };
+        // Start the reader pipeline even with a single CPU compute worker.
+        let count = jobs.iter().map(|(_, r)| r.len()).sum();
+        let mut rows = vec![vec![0.; s.latent]; count];
+        let mut result = None;
+        cache_ref.io.readers.in_place_scope(|scope| {
+            scope.spawn(|_| {
+                let start = Instant::now();
+                result = Some(
+                    sweep
+                        .run(experts, &jobs, &mut rows)
+                        .map(|_| start.elapsed()),
+                );
+            });
+            cpu()
+        })?;
+        let elapsed = result.expect("reader scope joined")?;
+        stats.hmx_experts += jobs.len() as u64;
+        stats.hmx_expert += elapsed;
+        for (&route, row) in jobs.iter().flat_map(|(_, r)| r).zip(rows) {
+            results_by_route.lock().unwrap().0[route] = row;
+        }
+    } else {
+        cpu()?;
+    }
+    #[cfg(not(feature = "npu-prefill"))]
+    cpu()?;
     if small {
         cache.decode.order = order;
     }
-    result?;
     let (outputs, timing, _) = results_by_route.into_inner().unwrap();
     stats.expert_decode_ns += timing.expert_decode_ns;
     stats.expert_act_ns += timing.expert_act_ns;
@@ -1812,6 +1899,8 @@ fn moe(
                 },
                 compact,
                 stats,
+                None,
+                #[cfg(feature = "npu-prefill")]
                 None,
             )?
         } else {
@@ -2461,11 +2550,23 @@ impl Graph {
                                     &inputs,
                                     &mut self.stats,
                                     cancel,
+                                    #[cfg(feature = "npu-prefill")]
+                                    hmx,
                                     owned,
                                 )
                             })
                         } else {
-                            stream_routes(w, b, cache, routes, compact, &mut self.stats, cancel)
+                            stream_routes(
+                                w,
+                                b,
+                                cache,
+                                routes,
+                                compact,
+                                &mut self.stats,
+                                cancel,
+                                #[cfg(feature = "npu-prefill")]
+                                hmx,
+                            )
                         }
                     },
                     || -> Result<Batch> {

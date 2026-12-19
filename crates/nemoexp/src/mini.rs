@@ -2164,7 +2164,14 @@ fn check_hmx_mtp(files: &weights::Files, desc: &Descriptor, dense: DenseQuantMod
         let plan = files.plan_with(desc, S, true, dense, mode).unwrap();
         let estimate = files.plan_with(desc, S, false, dense, mode).unwrap();
         assert_eq!(plan.bytes, estimate.bytes);
-        assert_eq!(plan.fingerprint, estimate.fingerprint);
+        if mode.is_some() && std::env::var("OXE_NEMO_HMX_WIDE_KBLK").as_deref() == Ok("1") {
+            // A size estimate cannot know the packed weights' certified shifts.
+            assert_ne!(plan.fingerprint, estimate.fingerprint);
+            let replay = files.plan_with(desc, S, true, dense, mode).unwrap();
+            assert_eq!(plan.fingerprint, replay.fingerprint);
+        } else {
+            assert_eq!(plan.fingerprint, estimate.fingerprint);
+        }
         Engine::new((plan, 464), S, 256, 3, pool(&[]).unwrap(), false, || {
             Some(u64::MAX)
         })
@@ -2278,7 +2285,7 @@ fn hmx_tiled_4096_matches_512_and_recovers_from_cancel() {
     };
     let before = calls(&e);
     let a = e.prefill(&prompt).unwrap();
-    assert_eq!(calls(&e) - before, 8 * 184);
+    assert_eq!(calls(&e) - before, (4096 / e.graph.tile) as u64 * 184);
     assert!(
         e.graph.stats.moe_prep_wall_ns > 0
             && e.graph.stats.moe_body_wall_ns > 0
@@ -2313,7 +2320,8 @@ fn hmx_tiled_4096_matches_512_and_recovers_from_cancel() {
         }
     }
     assert_eq!(pos, prompt.len());
-    assert_eq!(calls(&e) - before, 11 * 184);
+    let tiles = if e.graph.tile == 1024 { 8 } else { 11 };
+    assert_eq!(calls(&e) - before, tiles * 184);
     let mut cpu = Engine::new(
         (files.plan(&desc, S, true, Q8).unwrap(), 464),
         S,
@@ -2561,7 +2569,7 @@ fn fleet_budget(path: &Path, compact: DenseQuantMode, slots: usize, ctx: usize) 
         .unwrap();
     plan.bytes
         + ctx as u64 * KV_BYTES
-        + mesh_fleet::fleet_reserve(prefill_batch().min(ctx), 0).unwrap()
+        + mesh_fleet::fleet_reserve(prefill_batch().min(ctx), false, 0).unwrap()
         + (slots * S.latent * S.hidden / 32 * 34) as u64
 }
 
@@ -2755,7 +2763,7 @@ fn hybrid_fleet_never_caches_remote_layers() {
     write_gg(&path, fixtures().1);
     let load = |budget, worker| Node::load(&path, 32, budget, Mode::AutoWhole, worker, S, Bf16);
     let budget = fleet_budget(&path, Bf16, 80, 32);
-    let reserve = mesh_fleet::fleet_reserve(prefill_batch().min(32), 0).unwrap();
+    let reserve = mesh_fleet::fleet_reserve(prefill_batch().min(32), false, 0).unwrap();
     let bank = (S.experts * S.latent * S.hidden / 32 * 34) as u64;
     assert!(load(budget - 1, false).is_err());
     assert!(load(reserve + bank - 1, true).is_err());
@@ -3162,7 +3170,7 @@ fn fleet_hmx_partition_admission_identity_and_execution() {
         assert_eq!(hmx.bytes - cpu.bytes, crate::hmx::planned(&list) as u64);
         let slots: usize = hmx.blocks.iter().map(|(_, w)| w.experts.len()).sum();
         let budget = hmx.bytes
-            + mesh_fleet::fleet_reserve(prefill_batch().min(80), S.d).unwrap()
+            + mesh_fleet::fleet_reserve(prefill_batch().min(80), true, S.d).unwrap()
             + 80 * KV_BYTES
             + (slots * S.latent * S.hidden / 32 * 34) as u64;
         assert!(load(layers.start > 0, budget - 1, Some(Emu)).is_err());
@@ -4011,4 +4019,151 @@ fn wave_a_greedy_and_sampled_rewind() {
         bits(&spec.decode(token).unwrap()),
         bits(&plain.decode(token).unwrap())
     );
+}
+
+#[cfg(feature = "npu-prefill")]
+#[test]
+fn hmx_fused_experts() {
+    use crate::{
+        graph::{stream_outputs, weighted_routed_sum, Routes},
+        weights::Accelerator,
+    };
+    // Isolate environment changes from other plans built by the test harness.
+    let Some(root) = std::env::var_os("NEMO_EXPERT_TEST_CHILD") else {
+        let dir = tempfile::tempdir().unwrap();
+        let (st, gg) = fixtures();
+        write_st(dir.path(), st);
+        write_gg(&dir.path().join("mini.gguf"), gg);
+        let mut fingerprints = std::collections::HashSet::new();
+        for (enabled, frac, min) in [
+            ("0", "40", "64"),
+            ("1", "60", "64"),
+            ("1", "40", "65"),
+            ("1", "40", "64"),
+        ] {
+            let output = dir.path().join("fingerprint");
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "engine::mini::hmx_fused_experts", "--nocapture"])
+                .env("NEMO_EXPERT_TEST_CHILD", dir.path())
+                .env("OXE_NEMO_HMX_EXPERTS", enabled)
+                .env("OXE_NEMO_HMX_EXPERT_FRAC", frac)
+                .env("OXE_NEMO_HMX_EXPERT_MIN_ROWS", min)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            assert!(fingerprints.insert(fs::read(&output).unwrap()));
+            fs::remove_file(output).unwrap();
+        }
+        return;
+    };
+    let root = std::path::PathBuf::from(root);
+    let path = root.join("mini.gguf");
+    let (files, desc) = weights::Files::open(&root).unwrap();
+    let estimate = files
+        .plan_with(&desc, S, false, Bf16, Some(Accelerator::Emu))
+        .unwrap();
+    fs::write(root.join("fingerprint"), estimate.fingerprint).unwrap();
+    if std::env::var("OXE_NEMO_HMX_EXPERTS").unwrap() != "1"
+        || std::env::var("OXE_NEMO_HMX_EXPERT_FRAC").unwrap() != "40"
+        || std::env::var("OXE_NEMO_HMX_EXPERT_MIN_ROWS").unwrap() != "64"
+    {
+        return;
+    }
+    let make = |mode| files.plan_with(&desc, S, true, Bf16, Some(mode)).unwrap();
+    let plan = make(Accelerator::Emu);
+    assert_eq!(plan.bytes, estimate.bytes);
+    if !weights::HmxPolicy::configured().wide {
+        assert_eq!(plan.fingerprint, estimate.fingerprint);
+    }
+
+    let b = plan
+        .blocks
+        .iter()
+        .position(|(_, w)| !w.experts.is_empty())
+        .unwrap();
+    let w = &plan.blocks[b].1;
+    let mut cache = Cache::new(S, 80).unwrap();
+    cache.admit_hint(b * S.experts, &w.experts[0].load(S).unwrap());
+    let routes = Routes {
+        ids: (0..65)
+            .flat_map(|t| (0..10).map(move |r| if r == 9 && t < 2 { 10 } else { r }))
+            .collect(),
+        weights: (0..650).map(|i| (10 - i % 10) as f32 / 55.).collect(),
+        latent: (0..65)
+            .map(|i| {
+                (0..32)
+                    .map(|j| (((i * 17 + j * 23 + i * j * 3) % 101) as f32 - 50.) / 51.)
+                    .collect()
+            })
+            .collect(),
+    };
+    let mut run = |p: &weights::Plan, enabled: bool, expected: u64| {
+        let mut stats = crate::stats::Stats::default();
+        let slot = p.hmx.as_ref().unwrap();
+        let calls = || slot.runtime.lock().unwrap().calls();
+        let start = calls();
+        let out = stream_outputs(
+            &p.blocks[b].1,
+            b,
+            &mut cache,
+            &routes,
+            &crate::mxfp4::Input::batch(&routes.latent, false),
+            &mut stats,
+            None,
+            enabled.then_some(crate::hmx::Layer(slot, b)),
+            0..S.experts,
+        )
+        .unwrap();
+        assert_eq!(stats.hmx_experts, expected);
+        assert_eq!(calls() - start, expected);
+        assert_eq!(!stats.hmx_expert.is_zero(), expected != 0);
+        assert_eq!(stats.routes, 650);
+        assert_eq!(stats.hits, 65);
+        out
+    };
+    let cpu = run(&plan, false, 0);
+    // Nine eligible experts, three offloaded. Rank nine has only 63 rows.
+    let mixed = run(&plan, true, 3);
+    let bitwise = |rows: &Batch| rows.iter().map(bits).collect::<Vec<_>>();
+    assert_eq!(bitwise(&mixed), bitwise(&run(&plan, true, 3)));
+    let (gg_files, gg_desc) = weights::Files::open(&path).unwrap();
+    let gg_plan = gg_files
+        .plan_with(&gg_desc, S, true, Bf16, Some(Accelerator::Emu))
+        .unwrap();
+    assert_eq!(bitwise(&mixed), bitwise(&run(&gg_plan, true, 3)));
+    let cosine = |a: &Row, b: &Row| {
+        let dot = |a: &Row, b: &Row| a.iter().zip(b).map(|(x, y)| x * y).sum::<f32>();
+        dot(a, b) / (dot(a, a) * dot(b, b)).sqrt()
+    };
+    for (i, (x, y)) in mixed.iter().zip(&cpu).enumerate() {
+        if i % 10 >= 3 {
+            assert_eq!(bits(x), bits(y));
+        } else {
+            let cos = cosine(x, y);
+            assert!(cos >= 0.999, "route {i}: {cos}");
+        }
+    }
+    for missing in [oxn::CAP_W8A8_RELU2, oxn::CAP_W8A8_XU8] {
+        let fallback = make(Accelerator::EmuCaps(
+            (oxn::CAP_VTCM_FFN | oxn::CAP_W8A8_RELU2 | oxn::CAP_W8A8_XU8) & !missing,
+        ));
+        assert_ne!(plan.fingerprint, fallback.fingerprint);
+        assert_eq!(bitwise(&cpu), bitwise(&run(&fallback, true, 0)));
+    }
+    let reference = weighted_routed_sum(cpu, &routes.weights);
+    let actual = weighted_routed_sum(mixed, &routes.weights);
+    for (i, (a, b)) in reference.iter().zip(&actual).enumerate() {
+        let cos = cosine(a, b);
+        assert!(cos >= 0.999, "row {i}: {cos}");
+    }
+
+    let mut engine = Engine::new((plan, 464), S, 256, 3, pool(&[]).unwrap(), false, || {
+        Some(u64::MAX)
+    })
+    .unwrap();
+    let prompt = vec![3; 128];
+    let first = bits(&engine.prefill(&prompt).unwrap());
+    assert!(engine.graph.stats.hmx_experts > 0);
+    engine.reset();
+    assert_eq!(first, bits(&engine.prefill(&prompt).unwrap()));
 }
