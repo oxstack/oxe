@@ -1963,6 +1963,7 @@ fn check_hmx_mtp(files: &weights::Files, desc: &Descriptor, dense: DenseQuantMod
     let mut cpu = make(None);
     let mut spec = make(Some(weights::Accelerator::Emu));
     let mut plain = spec.shared().new_session().unwrap();
+    plain.graph.serial_prep = true;
     let prompt: Vec<_> = (0..65).map(|i| (7 * i + 3) % 16).collect();
     let calls = |e: &Engine| {
         e.graph
@@ -1970,9 +1971,8 @@ fn check_hmx_mtp(files: &weights::Files, desc: &Descriptor, dense: DenseQuantMod
             .hmx
             .as_ref()
             .unwrap()
+            .runtime
             .lock()
-            .unwrap()
-            .as_ref()
             .unwrap()
             .calls()
     };
@@ -2061,9 +2061,8 @@ fn hmx_tiled_4096_matches_512_and_recovers_from_cancel() {
             .hmx
             .as_ref()
             .unwrap()
+            .runtime
             .lock()
-            .unwrap()
-            .as_ref()
             .unwrap()
             .calls()
     };
@@ -2570,4 +2569,63 @@ fn reconnect(mode: mesh_fleet::Mode) {
     assert_eq!(bits(&expected), bits(&fleet.prefill(&[1, 3, 2]).unwrap()));
     fleet.close().unwrap();
     worker.join().unwrap().unwrap();
+}
+
+#[test]
+fn early_shortcut_matches_serial_prep_bits() {
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    let (files, desc) = weights::Files::open(dir.path()).unwrap();
+    for mixer in [Mixer::Gdp, Mixer::Dsa] {
+        assert!(desc
+            .trunk
+            .iter()
+            .any(|b| b.mixer == mixer && b.ffn == Ffn::Moe));
+    }
+    #[cfg(feature = "npu-prefill")]
+    let _guard = crate::hmx::TEST_LOCK.lock().unwrap();
+    let compare = |backend| {
+        for batch in [64, 512, 1024] {
+            let prompt: Vec<_> = (0..batch as u32).map(|i| (7 * i + 3) % 16).collect();
+            let run = |serial| {
+                let mut e = Engine::new(
+                    (files.plan_with(&desc, S, true, Q8, backend).unwrap(), 464),
+                    S,
+                    batch,
+                    INITIAL_DEPTH,
+                    Pools {
+                        decode: compute_pool(&[], 4).unwrap(),
+                        prefill: None,
+                    },
+                    false,
+                    || Some(u64::MAX),
+                )
+                .unwrap();
+                Arc::get_mut(&mut e.graph.shared).unwrap().batch = batch;
+                if backend.is_none() {
+                    e.graph.tile = batch / 2;
+                }
+                e.graph.moe_outputs = Some(Vec::new());
+                e.graph.serial_prep = serial;
+                e.trace = Some(vec![]);
+                let logits = bits(&e.prefill(&prompt).unwrap());
+                assert!(e.graph.stats.moe_prep_wall_ns > 0 && e.graph.stats.moe_body_wall_ns > 0);
+                (e, logits)
+            };
+            let (a, x) = run(true);
+            let (b, y) = run(false);
+            assert_eq!(x, y, "logits B={batch}");
+            let out = a.graph.moe_outputs.as_ref().unwrap();
+            assert_eq!(
+                out.len(),
+                desc.trunk.iter().filter(|b| b.ffn == Ffn::Moe).count() * batch * 3 * S.d
+            );
+            assert_eq!(out, b.graph.moe_outputs.as_ref().unwrap());
+            assert_overlap_state(&a, &b);
+            assert_eq!(checkpoint(&a), checkpoint(&b), "state B={batch}");
+        }
+    };
+    compare(None);
+    #[cfg(feature = "npu-prefill")]
+    compare(Some(weights::Accelerator::Emu));
 }
