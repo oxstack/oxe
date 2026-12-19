@@ -747,6 +747,10 @@ impl Backend for Emu {
         (self.moe_caps & CAP_DSA) != 0
     }
 
+    fn supports_w8a8_xu8(&mut self) -> bool {
+        self.moe_caps & crate::CAP_W8A8_XU8 != 0
+    }
+
     fn supports_w8a8_relu2(&mut self) -> bool {
         let required = crate::CAP_GEMM_W8A8 | crate::CAP_W8A8_RELU2;
         self.moe_caps & required == required

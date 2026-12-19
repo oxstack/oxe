@@ -398,7 +398,7 @@ impl Remote {
     }
 }
 
-pub(super) fn fleet_reserve(batch: usize, stage_width: usize) -> Result<u64> {
+pub(super) fn fleet_reserve(batch: usize, hmx: bool, stage_width: usize) -> Result<u64> {
     let scratch = if batch <= 8 {
         0
     } else {
@@ -408,7 +408,7 @@ pub(super) fn fleet_reserve(batch: usize, stage_width: usize) -> Result<u64> {
             .checked_mul(stage_width as u64)
             .and_then(|n| n.checked_mul(4))
             .ok_or("stage embedding overflow")?;
-        weights::prefill_scratch(batch, true)
+        weights::prefill_scratch(batch, true, crate::graph::mixer_tile(hmx))
             .checked_add(embeddings)
             .and_then(|n| n.checked_add(8 << 20))
             .ok_or("fleet scratch overflow")?
@@ -492,6 +492,7 @@ impl Node {
         } else {
             fleet_reserve(
                 batch,
+                accelerator.is_some(),
                 if matches!(mode, LayerSplit { .. }) {
                     s.d
                 } else {
@@ -718,9 +719,9 @@ impl Node {
             layout.push(0x51423836); // canonical Q8 expert requests
         }
         if let Some(mode) = self.engine.graph.shared.plan.accelerator {
-            layout.push(0x484d5800 | mode as u32);
+            layout.push(0x484d5800 | u32::from(mode.fleet_id()));
             layout.extend(
-                blake3::hash(weights::HMX_POLICY).as_bytes()[..16]
+                self.engine.graph.shared.plan.hmx_policy.as_bytes()[..16]
                     .as_chunks::<4>()
                     .0
                     .iter()
@@ -979,6 +980,8 @@ fn serve_wide(e: &mut Engine, link: &mut Link, block: u32, rows: u32, first: usi
             batch,
             &received.inputs(compact),
             &mut e.graph.stats,
+            None,
+            #[cfg(feature = "npu-prefill")]
             None,
             first..s.experts,
         )
@@ -1635,6 +1638,8 @@ mod tests {
                             &routes,
                             &inputs,
                             &mut Default::default(),
+                            None,
+                            #[cfg(feature = "npu-prefill")]
                             None,
                             owned,
                         )

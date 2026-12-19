@@ -1,7 +1,7 @@
 //! GGML MXFP4 rows. A partial final block still occupies 17 bytes.
 use int8_gemm::{Order, Packed};
 use rayon::prelude::*;
-const LUT: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
+pub(crate) const LUT: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
 
 #[inline]
 const fn scale(e: u8) -> f32 {

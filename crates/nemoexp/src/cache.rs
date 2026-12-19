@@ -319,12 +319,13 @@ impl Job {
     }
 }
 impl Span {
-    fn read_into(&self, dst: &mut [u8]) -> Result<std::ops::Range<usize>> {
+    pub(crate) fn read_into(&self, dst: &mut [u8]) -> Result<std::ops::Range<usize>> {
         let skip = (self.off % 4096) as usize;
-        let end = skip + self.len;
-        let dst = dst
-            .get_mut(..end.next_multiple_of(4096))
+        let end = skip.checked_add(self.len).ok_or("Nano span overflow")?;
+        let padded = end
+            .checked_next_multiple_of(4096)
             .ok_or("Nano staging overflow")?;
+        let dst = dst.get_mut(..padded).ok_or("Nano staging overflow")?;
         if !self.src.direct.as_ref().is_some_and(|f| {
             f.read_at(dst, self.off - skip as u64)
                 .is_ok_and(|n| n >= end)
@@ -371,7 +372,7 @@ impl Readers {
 
 pub struct Cache {
     pub decode: crate::mxfp4::DecodeScratch,
-    staging: Vec<MmapMut>,
+    staging: std::sync::Mutex<Vec<MmapMut>>,
     pub io: Readers,
     prefill_io: Option<Readers>,
     arena: Option<MmapMut>,
@@ -438,7 +439,7 @@ impl Cache {
             io,
             prefill_io,
             decode: crate::mxfp4::DecodeScratch::new(s),
-            staging: Vec::new(),
+            staging: Default::default(),
             arena,
             images: (0..capacity).map(|_| None).collect(),
             sidecar,
@@ -605,7 +606,7 @@ impl Cache {
     // Each nonempty bin owns exactly one job or references one resident.
     // Slots travel with jobs, never enter LFU, and return in completion order.
     pub fn stream(
-        &mut self,
+        &self,
         b: usize,
         experts: &[Expert],
         ends: &[u16],
@@ -643,14 +644,14 @@ impl Cache {
             && cold
                 .iter()
                 .all(|&id| usize::from(ends[id + 1] - ends[id]) <= mxfp4::GROUP);
-        while self.staging.len() < active {
-            self.staging
-                .push(MmapMut::map_anon(self.stride + 8 * 4096).map_err(|e| e.to_string())?);
+        let mut staging = self.staging.lock().map_err(|_| "Nano staging poisoned")?;
+        while staging.len() < active {
+            staging.push(MmapMut::map_anon(self.stride + 8 * 4096).map_err(|e| e.to_string())?);
         }
         let total = cold.len();
         let mut cold = cold.into_iter();
         for id in cold.by_ref().take(active) {
-            submit(id, self.staging.pop().unwrap());
+            submit(id, staging.pop().unwrap());
         }
         let start = Instant::now();
         let mut status = Ok(());
@@ -719,8 +720,8 @@ impl Cache {
                 (Vec::new(), crate::stats::Stats::default()),
             )
         };
-        self.staging.extend(free);
-        self.staging.extend(other);
+        staging.extend(free);
+        staging.extend(other);
         stats.zeros += timing.zeros + second.zeros;
         // Count wall time once, using the longer consumer for wait attribution.
         if second.expert + second.wait > timing.expert + timing.wait {
@@ -1211,7 +1212,7 @@ fn stream_recycles_slots_without_lfu_admission() {
     let mut stats = compare(&mut cache);
     assert_eq!(stats.distinct_cold_experts, 40);
     assert_eq!((stats.hits, stats.routes), (3, 123));
-    assert_eq!(cache.staging.len(), STREAM_SLOTS);
+    assert_eq!(cache.staging.get_mut().unwrap().len(), STREAM_SLOTS);
     assert_eq!(cache.profile(), before);
     let cancelled = std::sync::atomic::AtomicBool::new(false);
     let result = cache.stream(
@@ -1228,13 +1229,13 @@ fn stream_recycles_slots_without_lfu_admission() {
         },
     );
     assert!(result.unwrap_err().starts_with("[cancelled]"));
-    assert_eq!(cache.staging.len(), STREAM_SLOTS);
+    assert_eq!(cache.staging.get_mut().unwrap().len(), STREAM_SLOTS);
     assert_eq!(cache.profile(), before);
     file.as_file().set_len((stride * 24) as u64).unwrap();
     assert!(cache
         .stream(0, &experts, &bins, &mut stats, None, |_, _, _| 0)
         .is_err());
-    assert_eq!(cache.staging.len(), STREAM_SLOTS);
+    assert_eq!(cache.staging.get_mut().unwrap().len(), STREAM_SLOTS);
     assert_eq!(cache.profile(), before);
 }
 

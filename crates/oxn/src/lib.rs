@@ -1420,6 +1420,10 @@ pub trait Backend: Send {
     fn supports_dsa(&mut self) -> bool {
         false
     }
+    fn supports_w8a8_xu8(&mut self) -> bool {
+        false
+    }
+
     fn supports_w8a8_relu2(&mut self) -> bool {
         false
     }
