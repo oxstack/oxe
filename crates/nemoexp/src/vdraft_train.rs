@@ -2,6 +2,8 @@
 //! Weight gradients are rank <= 3 plus sparse tied embedding contributions.
 //! Reconstruct them one row at a time for clipping and AdamW.
 mod pack;
+mod warm;
+pub use warm::WarmKv;
 mod simd;
 use half::f16;
 use rayon::prelude::*;
@@ -47,6 +49,7 @@ impl Param {
 }
 
 struct Matrix {
+    fake: Vec<f32>,
     quantized: Option<Quantized>,
     param: Param,
     cols: usize,
@@ -64,7 +67,7 @@ struct Quantized {
     scales: Vec<f32>,
 }
 impl Quantized {
-    fn project(&self, x: &[f32], y: &mut [f32], embedding: Option<(&Self, usize)>) {
+    fn project(&self, x: &mut [f32], y: &mut [f32], embedding: Option<(&Self, usize)>) {
         let mut q = [0i8; H + D];
         let k = x.len();
         let split = if embedding.is_some() { H } else { k };
@@ -80,6 +83,10 @@ impl Quantized {
         if let Some((head, id)) = embedding {
             q[H..].copy_from_slice(&head.weights[id * D..][..D]);
             extra = head.scales[id];
+        }
+        // Retain the actual operands for the straight-through weight gradient.
+        for (i, v) in x.iter_mut().enumerate() {
+            *v = q[i] as f32 * if i < split { scale } else { extra };
         }
         // At most 3072 products of signed bytes, well within i32.
         let product = |a: &[i8], b: &[i8]| {
@@ -120,6 +127,7 @@ impl Matrix {
             } else {
                 Param::new(w)
             },
+            fake: vec![],
             quantized: None,
             cols,
             rows,
@@ -134,7 +142,7 @@ impl Matrix {
         if let Some(q) = &self.quantized {
             for t in 0..n {
                 q.project(
-                    &self.x[t * k..][..k],
+                    &mut self.x[t * k..][..k],
                     &mut self.y[t * self.rows..][..self.rows],
                     embed.map(|(head, ids)| (head, ids[t])),
                 )
@@ -163,14 +171,32 @@ impl Matrix {
                 }
             });
     }
+    fn refresh(&mut self) {
+        let q = self.quantized.as_mut().unwrap();
+        self.param
+            .w
+            .par_chunks_exact(self.cols)
+            .zip(q.weights.par_chunks_exact_mut(self.cols))
+            .zip(q.scales.par_iter_mut())
+            .zip(self.fake.par_chunks_exact_mut(self.cols))
+            .for_each(|(((row, bytes), scale), fake)| {
+                *scale = pack::scale(row);
+                simd::fake_quant(row, bytes, fake, *scale);
+            });
+    }
     fn backward(&mut self, n: usize) {
+        let weights = if self.fake.is_empty() {
+            &self.param.w
+        } else {
+            &self.fake
+        };
         let k = self.cols;
         self.dx[..n * k]
             .par_chunks_mut(k)
             .enumerate()
             .for_each(|(t, dx)| {
                 dx.fill(0.);
-                for (row, &g) in self.param.w.chunks_exact(k).zip(&self.dy[t * self.rows..]) {
+                for (row, &g) in weights.chunks_exact(k).zip(&self.dy[t * self.rows..]) {
                     axpy(dx, row, g)
                 }
             });
@@ -218,13 +244,19 @@ fn inv(x: &[f32]) -> f32 {
     (dot(x, x) / D as f32 + 1e-6).sqrt().recip()
 }
 
-fn rope(qkv: &mut [f32], sign: f64) {
+fn rope(qkv: &mut [f32], sign: f64, base: u32) {
     for (t, row) in qkv.as_chunks_mut::<640>().0.iter_mut().enumerate() {
         for head in row[..512].as_chunks_mut::<64>().0 {
             let mut freq = 1.;
             for pair in head.as_chunks_mut::<2>().0 {
-                let (s, c) = (sign * t as f64 * freq).sin_cos();
-                let (s, c) = (s as f32, c as f32);
+                let pos = base + t as u32;
+                let (s, c) = (sign * f64::from(pos % 512) * freq).sin_cos();
+                let (mut s, mut c) = (s as f32, c as f32);
+                if pos >= 512 {
+                    let (hs, hc) = (sign * f64::from(pos & !511) * freq).sin_cos();
+                    let (hs, hc) = (hs as f32, hc as f32);
+                    (s, c) = (hs * c + hc * s, hc * c - hs * s);
+                }
                 (pair[0], pair[1]) = (pair[0] * c - pair[1] * s, pair[0] * s + pair[1] * c);
                 freq *= 0.749_894_209_332_455_9;
             }
@@ -246,8 +278,7 @@ fn softmax(x: &mut [f32]) {
 
 // Mirror the single-chunk v73 attention path (at most three positions).
 // The denominator uses FP32 probabilities, but PV consumes their FP16 copies.
-fn device_probabilities(p: &mut [f32]) -> f32 {
-    let max = p.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+fn probabilities(p: &mut [f32], max: f32) -> f32 {
     for x in p.iter_mut() {
         let y = (*x - max) * std::f32::consts::LOG2_E;
         let n = y.round_ties_even();
@@ -267,11 +298,22 @@ fn device_probabilities(p: &mut [f32]) -> f32 {
             poly * f32::from_bits(((n as i32 + 127) as u32) << 23)
         };
     }
-    let sum =
-        (p[0] + p.get(2).copied().unwrap_or_default()) + p.get(1).copied().unwrap_or_default();
+    let mut lanes = [0.; 32];
+    for (i, &v) in p.iter().enumerate() {
+        lanes[i % 32] += v
+    }
+    for stride in [16, 8, 4, 2, 1] {
+        for i in 0..stride {
+            lanes[i] += lanes[i + stride]
+        }
+    }
+    let sum = lanes[0];
     for x in p {
         *x = f16::from_f32(*x).to_f32()
     }
+    sum
+}
+fn reciprocal(sum: f32) -> f32 {
     let mut r = f32::from_bits(0x7ef311c3u32.wrapping_sub(sum.to_bits()));
     for _ in 0..3 {
         r *= (-sum).mul_add(r, 2.)
@@ -304,7 +346,7 @@ fn attention(qkv: &mut Matrix, out: &mut Matrix, n: usize, back: bool, quant: bo
     if back {
         qkv.dy.fill(0.)
     } else {
-        rope(&mut qkv.y[..640 * n], 1.);
+        rope(&mut qkv.y[..640 * n], 1., 0);
         if quant {
             for row in qkv.y.as_chunks_mut::<640>().0.iter_mut().take(n) {
                 for v in row {
@@ -329,7 +371,8 @@ fn attention(qkv: &mut Matrix, out: &mut Matrix, n: usize, back: bool, quant: bo
                 }
             }
             let factor = if quant {
-                device_probabilities(&mut p[..=t])
+                let max = p[..=t].iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                reciprocal(probabilities(&mut p[..=t], max))
             } else {
                 softmax(&mut p[..=t]);
                 1.
@@ -354,7 +397,7 @@ fn attention(qkv: &mut Matrix, out: &mut Matrix, n: usize, back: bool, quant: bo
         }
     }
     if back {
-        rope(&mut qkv.dy[..640 * n], -1.)
+        rope(&mut qkv.dy[..640 * n], -1., 0)
     }
 }
 
@@ -370,6 +413,20 @@ pub struct Trainer {
 impl Trainer {
     pub fn new(ids: Vec<u32>) -> Result<Self, String> {
         Self::allocate(ids, false)
+    }
+    /// Allocate once before entering the update loop. Adam always owns FP32 masters.
+    pub fn enable_qat(&mut self) -> Result<(), String> {
+        if self.layers[0].quantized.is_some() {
+            return Err("expected FP32 trainer".into());
+        }
+        for a in &mut self.layers {
+            a.fake = vec![0.; a.param.w.len()];
+            a.quantized = Some(Quantized {
+                weights: vec![0; a.param.w.len()],
+                scales: vec![0.; a.rows],
+            });
+        }
+        Ok(())
     }
     fn allocate(ids: Vec<u32>, eval: bool) -> Result<Self, String> {
         if ids.len() != V {
@@ -398,7 +455,7 @@ impl Trainer {
         })
     }
 
-    fn forward(&mut self, h: &[f32], n: usize, quant: bool) {
+    fn forward(&mut self, h: &[f32], n: usize, quant: bool, mut warm: Option<&mut WarmKv>) {
         let (proj, rest) = self.layers.split_at_mut(1);
         for (t, x) in proj[0]
             .x
@@ -434,7 +491,11 @@ impl Trainer {
             }
             let b = &mut tail[0];
             if i % 2 == 0 {
-                attention(a, b, n, false, quant)
+                if let Some(kv) = warm.as_deref_mut() {
+                    kv.attend(i / 2, a, b)
+                } else {
+                    attention(a, b, n, false, quant)
+                }
             } else {
                 for (x, y) in b.x.iter_mut().zip(&a.y) {
                     *x = y.max(0.).powi(2)
@@ -533,7 +594,8 @@ impl Trainer {
     // Normalize only over representable teacher mass. top[0] is the greedy label.
     fn loss(&mut self, h: &[f32], edges: &[Edge]) -> f64 {
         let n = edges.len();
-        self.forward(h, n, false);
+        let quant = self.layers[0].quantized.is_some();
+        self.forward(h, n, quant, None);
         let mut loss = 0.;
         for (t, edge) in edges.iter().enumerate() {
             let mut p = [f32::NEG_INFINITY; K];
@@ -582,7 +644,7 @@ impl Trainer {
     ) -> Result<Option<f64>, String> {
         if !(1..=T).contains(&edges.len())
             || self.updates >= steps
-            || self.layers[0].quantized.is_some()
+            || self.layers[0].param.m.is_empty()
             || !(0.0..=0.1).contains(&lr)
             || lr == 0.
         {
@@ -592,6 +654,11 @@ impl Trainer {
             self.seeds[i] = self.index(e.seed);
             if self.seeds[i] == V || self.index(e.top[0].0) == V {
                 return Ok(None);
+            }
+        }
+        if !self.layers[0].fake.is_empty() {
+            for a in &mut self.layers {
+                a.refresh()
             }
         }
         let loss = self.loss(h, edges);
@@ -617,13 +684,34 @@ impl Trainer {
         Ok(Some(loss))
     }
 
+    /// Score FP32 masters or a reloaded pack on a fully representable trace.
+    pub fn score(&mut self, h: &[f32; H], edges: &[Edge]) -> Result<f64, String> {
+        if !(1..=T).contains(&edges.len()) || !self.layers[0].fake.is_empty() {
+            return Err("expected FP32 or loaded pack".into());
+        }
+        for (i, e) in edges.iter().enumerate() {
+            self.seeds[i] = self.index(e.seed);
+            if self.seeds[i] == V || self.index(e.top[0].0) == V {
+                return Err("unlisted edge".into());
+            }
+        }
+        Ok(self.loss(h, edges))
+    }
+    pub fn disable_qat(&mut self) {
+        for a in &mut self.layers {
+            if !a.fake.is_empty() {
+                a.fake = vec![];
+                a.quantized = None;
+            }
+        }
+    }
     /// Causality permits scoring all positions together. Stop at the first
     /// mismatch, before a teacher-forced token could influence acceptance.
     pub fn accepted(&mut self, h: &[f32; H], edges: &[Edge]) -> Result<usize, String> {
         if !(1..=T).contains(&edges.len()) {
             return Err("bad burst length".into());
         }
-        if self.layers[0].quantized.is_none() {
+        if !self.layers[0].param.m.is_empty() {
             return Err("evaluate an exported pack".into());
         }
         let mut n = 0;
@@ -638,7 +726,11 @@ impl Trainer {
         if n == 0 {
             return Ok(0);
         }
-        self.forward(h, n, true);
+        self.forward(h, n, true, None);
+        self.prefix(&edges[..n])
+    }
+    fn prefix(&self, edges: &[Edge]) -> Result<usize, String> {
+        let n = edges.len();
         for (i, (row, e)) in self.layers[9]
             .y
             .as_chunks::<V>()
@@ -703,6 +795,62 @@ mod tests {
         assert!(relative < 1e-3);
     }
 
+    #[test]
+    fn qat_forward_and_smooth_head_derivative() {
+        let mut m = student();
+        let mut packed = Trainer::load(&m.export().unwrap()).unwrap();
+        let h = [0.01; H];
+        let edges = trace();
+        let reference = packed.score(&h, &edges).unwrap();
+        m.enable_qat().unwrap();
+        for a in &mut m.layers {
+            a.refresh()
+        }
+        m.seeds = [0, 1, 2];
+        assert_eq!(m.loss(&h, &edges), reference);
+        assert_eq!(m.layers[9].y, packed.layers[9].y);
+        m.backward(3);
+        // Hold the quantization errors fixed. A perturbation of one untied
+        // output row then shifts its logits by delta times the saved input.
+        let head = &m.layers[9];
+        let mut grad = [0.; D];
+        Gradient {
+            x: &head.x,
+            dy: &head.dy,
+            rows: V,
+            seeds: &m.seeds,
+            embed_dx: &m.layers[0].dx,
+        }
+        .row(3, &mut grad);
+        let (j, &analytic) = grad
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
+            .unwrap();
+        let at = |step: f64| {
+            let mut loss = 0.;
+            for (t, e) in edges.iter().enumerate() {
+                let mut logits: Vec<_> = head.y[t * V..][..V]
+                    .iter()
+                    .copied()
+                    .map(f64::from)
+                    .collect();
+                logits[3] += step * f64::from(head.x[t * D + j]);
+                let z = logits.iter().map(|x| x.exp()).sum::<f64>().ln();
+                let sum = e.top.iter().map(|x| f64::from(x.1).exp()).sum::<f64>();
+                loss += z
+                    - 0.5 * logits[e.top[0].0 as usize]
+                    - 0.5
+                        * e.top
+                            .iter()
+                            .map(|&(id, l)| f64::from(l).exp() / sum * logits[id as usize])
+                            .sum::<f64>();
+            }
+            loss / 3.
+        };
+        let numeric = (at(1e-4) - at(-1e-4)) / 2e-4;
+        assert!((numeric - f64::from(analytic)).abs() < 1e-5);
+    }
     #[test]
     fn quantized_roundtrip_and_learning() {
         let mut model = student();
