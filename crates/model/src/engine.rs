@@ -1960,8 +1960,7 @@ pub fn kv_v_thp() -> bool {
     }
 }
 
-/// MADV_NOHUGEPAGE on the whole pages inside [off, off + len) of `m` (LC-8). Returns whether a
-/// range was advised (false: nothing page-sized inside, or the kernel refused).
+/// Require small pages for the whole pages inside [off, off + len) of `m` (LC-8).
 #[cfg(target_os = "linux")]
 fn advise_no_thp(m: &Mapping, off: usize, len: usize) -> bool {
     // SAFETY: sysconf has no preconditions.
@@ -1972,7 +1971,28 @@ fn advise_no_thp(m: &Mapping, off: usize, len: usize) -> bool {
         return false;
     }
     // SAFETY: advisory on whole pages inside our own mapping.
-    unsafe { libc::madvise(a as *mut libc::c_void, b - a, libc::MADV_NOHUGEPAGE) == 0 }
+    if unsafe { libc::madvise(a as *mut libc::c_void, b - a, libc::MADV_NOHUGEPAGE) == 0 } {
+        return true;
+    }
+    // With THP compiled out Linux rejects the advice with EINVAL, but anonymous
+    // mappings already have the required page policy. Only accept explicit proof
+    // from the running kernel. Missing sysfs files or runtime settings can change.
+    static NO_THP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::EINVAL)
+        && *NO_THP.get_or_init(|| {
+            use std::io::Read;
+            let Ok(file) = std::fs::File::open("/proc/config.gz") else {
+                return false;
+            };
+            let mut config = String::new();
+            flate2::read::GzDecoder::new(file)
+                .take(4 << 20)
+                .read_to_string(&mut config)
+                .is_ok_and(|n| n < 4 << 20)
+                && config
+                    .lines()
+                    .any(|line| line == "# CONFIG_TRANSPARENT_HUGEPAGE is not set")
+        })
 }
 
 #[cfg(target_os = "macos")]
