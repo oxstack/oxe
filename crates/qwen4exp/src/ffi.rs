@@ -1241,6 +1241,92 @@ mod tests {
 
     #[test]
     #[cfg(target_arch = "aarch64")]
+    fn iq4xs_single_group_bits() {
+        let mut seed = 13u32;
+        let mut draw = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 24) as u8
+        };
+        for k in [256usize, 512, 2048] {
+            let nb = k / 256;
+            let rows = 12;
+            let mut w: Vec<u8> = (0..rows * nb * 136).map(|_| draw()).collect();
+            for (i, b) in w.as_chunks_mut::<136>().0.iter_mut().enumerate() {
+                b[..2]
+                    .copy_from_slice(&[0x3400u16, 0x8000, 1, 0xb555, 0x7bff][i % 5].to_le_bytes());
+                if i % 3 != 0 {
+                    b[2..8].fill(if i % 3 == 1 { 0 } else { 255 });
+                }
+            }
+            let mut x = vec![0u8; 8 * nb * 292];
+            for (i, b) in x.as_chunks_mut::<292>().0.iter_mut().enumerate() {
+                b[..4].copy_from_slice(&[0.0f32, -0.125, 1.0, 0.03125][i % 4].to_le_bytes());
+                b[4..260].fill_with(&mut draw);
+            }
+            let mut xc = vec![0i8; 8 * k];
+            let mut xd = vec![0f32; 8 * nb];
+            let mut scratch =
+                vec![0u32; unsafe { pf_expert_iq4xs_scratch(k as i64, rows as i64) }.div_ceil(4)];
+            let inputs: [_; 8] = std::array::from_fn(|t| x[t * nb * 292..].as_ptr());
+            let mut got = vec![0f32; 8 * rows];
+            let outputs: [_; 8] = std::array::from_fn(|t| got[t * rows..].as_mut_ptr());
+            // SAFETY: complete IQ4_XS and Q8_K rows, eight output slices and sized scratch.
+            unsafe {
+                pf_expert_pack_x8(
+                    k as i64,
+                    8,
+                    inputs.as_ptr(),
+                    xc.as_mut_ptr(),
+                    xd.as_mut_ptr(),
+                );
+                pf_expert_iq4xs_rows(
+                    k as i64,
+                    w.as_ptr(),
+                    rows as i64,
+                    xc.as_ptr(),
+                    xd.as_ptr(),
+                    1,
+                    outputs.as_ptr(),
+                    scratch.as_mut_ptr().cast(),
+                );
+            }
+            for (t, &input) in inputs.iter().enumerate() {
+                let mut single = [0f32; 12];
+                // SAFETY: one complete Q8_K row and one destination for all 12 weights.
+                unsafe {
+                    pf_expert_iq4xs_vl(
+                        k as i64,
+                        w.as_ptr(),
+                        rows as i64,
+                        &input,
+                        &single.as_mut_ptr(),
+                        1,
+                    );
+                }
+                for r in 0..rows {
+                    let mut want = 0f32;
+                    // SAFETY: one complete pair of rows and one output float.
+                    unsafe {
+                        oxf_vec_dot_iq4_xs_q8_K(
+                            k as c_int,
+                            &mut want,
+                            0,
+                            w[r * nb * 136..].as_ptr(),
+                            0,
+                            input,
+                            0,
+                            1,
+                        );
+                    }
+                    assert_eq!(single[r].to_bits(), want.to_bits());
+                    assert_eq!(got[t * rows + r].to_bits(), want.to_bits());
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(target_arch = "aarch64")]
     fn iq4xs_vl_and_pf_bitwise() {
         let k = 2048usize;
         let rows = 32usize;

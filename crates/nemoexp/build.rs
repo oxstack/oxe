@@ -11,6 +11,8 @@ fn main() {
     println!("cargo:rerun-if-changed=src/tiles.S");
     println!("cargo:rerun-if-changed=src/rotation.S");
     println!("cargo:rerun-if-changed=src/hc.S");
+    println!("cargo:rerun-if-changed=src/fp8_batch.S");
+    println!("cargo:rustc-check-cfg=cfg(nemo_batch_asm)");
     println!("cargo:rerun-if-changed=src/graph/qk.S");
     println!("cargo:rustc-check-cfg=cfg(nemo_q4_asm)");
     println!("cargo:rerun-if-changed=src/q4.S");
@@ -27,6 +29,10 @@ fn main() {
             println!("cargo:rustc-cfg=nemo_q4_asm");
             cc::Build::new().file("src/router.S").compile("nemo_router");
             println!("cargo:rustc-cfg=nemo_router_asm");
+            cc::Build::new()
+                .file("src/fp8_batch.S")
+                .compile("nemo_batch");
+            println!("cargo:rustc-cfg=nemo_batch_asm");
         }
         if os != "linux" {
             return;

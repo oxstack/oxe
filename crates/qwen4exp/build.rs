@@ -93,6 +93,7 @@ fn main() {
         println!("cargo:rerun-if-changed=../kernels-sys/csrc/oxe_asm_macros.h");
         pf.define("QWEN4_LUT4_ASM", None)
             .define("FG_WAVE4", None)
+            .file("csrc/iq4xs_eight.S")
             .file("csrc/pf_lut4.S")
             .file("csrc/wave11_prefill.S")
             .file("csrc/iq4xs_decode.S")

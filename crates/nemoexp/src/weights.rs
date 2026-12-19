@@ -1,5 +1,6 @@
 //! Translate Megatron stage names and GGML block names into one checked plan.
 //! Shapes below are always in file row-major order (GGML dimensions reversed).
+mod batch;
 use super::{
     cache::{Expert, Source, Span},
     descriptor::{Block, Descriptor, Ffn, Mixer},
@@ -841,7 +842,7 @@ impl Matrix {
             } else {
                 scratch.resize(self.cols, 0.);
                 for (i, values) in out[..len].iter_mut().enumerate() {
-                    self.native_row(row + i, scratch, &input.rows[start..start + n], values);
+                    self.batch_row(row + i, scratch, &input.rows[start..start + n], values);
                 }
             }
             out
@@ -923,6 +924,10 @@ impl Matrix {
             return input.project(&self.packed, rows, buffers);
         }
         let mut out = buffers.output(x.len(), rows);
+        #[cfg(nemo_batch_asm)]
+        if self.half_rows(x, &mut out) {
+            return buffers.finish(out, 1);
+        }
         // GDP alpha and beta already run inside the Q/K/V projection
         // scope. Keep these small projections on their current worker.
         out.par_chunks_mut(x.len())
@@ -931,7 +936,7 @@ impl Matrix {
             .for_each_init(
                 || vec![0.; self.cols],
                 |w, (i, y)| {
-                    self.native_row(i, w, x, y);
+                    self.batch_row(i, w, x, y);
                 },
             );
         buffers.finish(out, x.len())
