@@ -86,6 +86,9 @@ impl Engine for Nano {
     fn report_stats(&self) {
         eprintln!("oxe-server: Nano {}", self.inner.stats())
     }
+    fn set_cancel(&mut self, flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>) {
+        self.inner.set_cancel(flag);
+    }
     fn prefill_limit(&self) -> usize {
         nemoexp::prefill_batch()
     }

@@ -16,7 +16,7 @@ pub fn prefill_batch() -> usize {
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(256)
-        .clamp(8, 1024)
+        .clamp(8, 4096)
 }
 
 /// Shared weights and one LFU arena. Lock before entering Rayon so a
@@ -49,6 +49,7 @@ impl NemoShared {
     }
 }
 struct Arena {
+    prefill_scratch: crate::graph::GdpScratch,
     cache: Cache,
     budget: u64,
     charged: u64,
@@ -136,6 +137,8 @@ fn pool(cpus: &[usize]) -> Result<Arc<rayon::ThreadPool>> {
 pub struct NemoSession {
     #[cfg(test)]
     trace: Option<Batch>,
+    route_path: Option<std::path::PathBuf>,
+    route_pass: u64,
     warm_worker: Option<std::thread::JoinHandle<()>>,
     reserved: usize,
     graph: Graph,
@@ -230,6 +233,7 @@ impl NemoSession {
             grow,
             batch: prefill_batch(),
             arena: Mutex::new(Arena {
+                prefill_scratch: Default::default(),
                 cache,
                 budget: slots as u64 * SLOT + initial,
                 charged: initial,
@@ -254,13 +258,22 @@ impl NemoSession {
             }
             kv.push(cache);
         }
+        let route_path = std::env::var_os("OXE_NEMO_ROUTE_TRACE")
+            .filter(|p| !p.is_empty())
+            .map(Into::into);
         Ok(Self {
+            route_pass: 0,
             #[cfg(test)]
             trace: None,
             warm_worker: None,
             graph: Graph {
+                cancel: None,
+                tile: crate::graph::MIXER_TILE,
+                #[cfg(test)]
+                cancel_after_tile: false,
                 gdp_buffers: Default::default(),
                 stats: crate::stats::Stats {
+                    trace: route_path.as_ref().map(|_| Vec::new()),
                     detail: std::env::var("OXE_NEMO_STATS").as_deref() != Ok("0"),
                     ..Default::default()
                 },
@@ -270,6 +283,7 @@ impl NemoSession {
                 warm: None,
                 embeddings: Vec::with_capacity(8),
             },
+            route_path,
             ctx,
             reserved,
             tokens: vec![],
@@ -511,6 +525,7 @@ impl NemoSession {
     }
     pub fn begin_request(&mut self) {
         self.graph.stats = crate::stats::Stats {
+            trace: self.route_path.as_ref().map(|_| Vec::new()),
             detail: self.graph.stats.detail,
             ..Default::default()
         }
@@ -610,6 +625,9 @@ impl NemoSession {
         self.tokens.extend_from_slice(tokens);
         Ok(())
     }
+    pub fn set_cancel(&mut self, flag: Option<Arc<std::sync::atomic::AtomicBool>>) {
+        self.graph.cancel = flag;
+    }
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<Row> {
         self.timed(|this| this.forward_checked(tokens, true))
     }
@@ -621,10 +639,47 @@ impl NemoSession {
         let shared = self.graph.shared.clone();
         let mut arena = shared.lock()?;
         self.ensure(&mut arena, tokens.len())?;
+        // Only one forward owns the arena. Park large reusable buffers
+        // here between calls so idle sessions do not multiply the budget.
+        let wide = prefilling && tokens.len() > 8;
+        if wide {
+            std::mem::swap(&mut self.graph.gdp_buffers, &mut arena.prefill_scratch);
+        }
         let cache = &mut arena.cache;
-        shared
+        let result = shared
             .pool
-            .install(|| self.forward_inner(cache, tokens, prefilling))
+            .install(|| self.forward_inner(cache, tokens, prefilling));
+        if wide {
+            std::mem::swap(&mut self.graph.gdp_buffers, &mut arena.prefill_scratch);
+        }
+        result
+    }
+    fn append_routes(&mut self) -> std::io::Result<()> {
+        use std::io::Write;
+        let (Some(path), Some(rows)) = (&self.route_path, &self.graph.stats.trace) else {
+            return Ok(());
+        };
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)?;
+        file.lock()?;
+        let empty = file.metadata()?.len() == 0;
+        let mut out = std::io::BufWriter::new(file);
+        if empty {
+            writeln!(out, "pass,block,expert,rows,mass,resident,cold_bytes")?;
+        }
+        for &(b, id, n, mass, resident) in rows {
+            let cold = if resident { 0 } else { 3_342_336 };
+            writeln!(
+                out,
+                "{},{b},{id},{n},{mass},{resident},{cold}",
+                self.route_pass
+            )?;
+        }
+        out.flush()?;
+        self.route_pass += 1;
+        Ok(())
     }
     fn forward_inner(
         &mut self,
@@ -632,6 +687,9 @@ impl NemoSession {
         tokens: &[u32],
         prefilling: bool,
     ) -> Result<Row> {
+        let rollback =
+            (prefilling && tokens.len() > self.graph.tile && self.graph.cancel.is_some())
+                .then(|| self.snapshot());
         self.window = None;
         for t in tokens.chunks(if prefilling {
             self.graph.shared.batch
@@ -640,12 +698,21 @@ impl NemoSession {
         }) {
             let mut journal = Journal::new();
             journal.resize_with(40, Vec::new);
+            if let Some(rows) = &mut self.graph.stats.trace {
+                rows.clear();
+            }
             let h = match self
                 .graph
                 .trunk(cache, t, &mut self.bank, &mut journal, None, prefilling)
             {
                 Ok(h) => h,
                 Err(e) => {
+                    if e.starts_with("[cancelled]") {
+                        if let Some(snapshot) = rollback {
+                            self.restore(&snapshot)?;
+                            return Err(e);
+                        }
+                    }
                     self.reset();
                     return Err(e);
                 }
@@ -654,9 +721,18 @@ impl NemoSession {
             if let Some(trace) = &mut self.trace {
                 trace.extend_from_slice(&h);
             }
-            if let Err(e) = self.catch_up(cache, t, &h) {
-                self.reset();
-                return Err(e);
+            if prefilling {
+                if let Err(e) = self.append_routes() {
+                    eprintln!("Nano route trace disabled: {e}");
+                    self.route_path = None;
+                    self.graph.stats.trace = None;
+                }
+            }
+            for (chunk, hidden) in t.chunks(self.graph.tile).zip(h.chunks(self.graph.tile)) {
+                if let Err(e) = self.catch_up(cache, chunk, hidden) {
+                    self.reset();
+                    return Err(e);
+                }
             }
         }
         self.head(&vec![self.last.clone()], false)
