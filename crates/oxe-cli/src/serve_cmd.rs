@@ -2290,6 +2290,7 @@ impl Host {
             "OXE_NEMO_DENSE_QUANT",
             "OXE_NEMO_IO_CPUS",
             "OXE_NEMO_DRAFT_CONF",
+            "OXE_NEMO_EXPERT_OVERLAP",
             "OXE_NEMO_MTP_SLOTS",
             "OXE_NEMO_PACK_CACHE",
             "OXE_NEMO_PACK_VERIFY",
