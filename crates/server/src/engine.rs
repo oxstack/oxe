@@ -194,12 +194,25 @@ impl FastMode {
     }
 }
 
+pub struct PrefixHit {
+    pub tokens: usize,
+    pub logits: Option<Vec<f32>>,
+}
+
 pub trait Engine: Send + 'static {
     /// Opaque saved state at one position (recurrent state + position; KV is kept in place).
     type Snapshot: Send + 'static;
 
     /// Maximum sequence length (KV slots).
     fn n_ctx(&self) -> usize;
+    /// Optional backend-native full checkpoints. Only called for cacheable prompts.
+    fn restore_prefix(&mut self, _prompt: &[u32], _past: usize) -> Result<Option<PrefixHit>> {
+        Ok(None)
+    }
+    fn checkpoint_chunk(&self, rows: usize) -> usize {
+        rows
+    }
+    fn checkpoint_prefix(&mut self, _final_prompt: bool) {}
     /// Maximum prompt rows between cancellation checks.
     fn prefill_limit(&self) -> usize {
         usize::MAX
