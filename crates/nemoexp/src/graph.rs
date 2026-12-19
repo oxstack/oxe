@@ -352,6 +352,38 @@ pub(crate) struct Kv {
     rows: Vec<f16>,
     index: Vec<f16>,
 }
+#[cfg(test)]
+impl PartialEq for Kv {
+    fn eq(&self, other: &Self) -> bool {
+        let bits = |v: &Vec<f16>| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        bits(&self.rows) == bits(&other.rows) && bits(&self.index) == bits(&other.index)
+    }
+}
+
+// Four independent keys, each accumulated in ascending channel order with
+// the same signed-zero identity as f32::sum. No horizontal reassociation.
+fn ordered_scores(head: &[f32], selected: &[f32], stride: usize) -> Row {
+    let scale = (head.len() as f32).sqrt();
+    let mut scores = Vec::with_capacity(selected.len() / stride);
+    let mut groups = selected.chunks_exact(4 * stride);
+    for group in &mut groups {
+        let mut sums = [-0.0f32; 4];
+        for (i, &q) in head.iter().enumerate() {
+            for (j, v) in sums.iter_mut().enumerate() {
+                *v += q * group[j * stride + i];
+            }
+        }
+        scores.extend(sums.map(|v| v / scale));
+    }
+    scores.extend(
+        groups
+            .remainder()
+            .chunks_exact(stride)
+            .map(|key| dot(head, key) / scale),
+    );
+    scores
+}
+
 impl Kv {
     #[cfg(test)]
     pub fn is_empty(&self) -> bool {
@@ -444,10 +476,14 @@ impl Kv {
                     }
                 });
             row.par_chunks_mut(s.att).for_each(|head| {
-                let mut scores: Row = selected
-                    .chunks_exact(stride)
-                    .map(|key| dot(head, key) / (s.att as f32).sqrt())
-                    .collect();
+                let mut scores: Row = if x.len() > 8 {
+                    ordered_scores(head, &selected, stride)
+                } else {
+                    selected
+                        .chunks_exact(stride)
+                        .map(|key| dot(head, key) / (s.att as f32).sqrt())
+                        .collect()
+                };
                 softmax(&mut scores);
                 head.fill(0.);
                 for (pair, p) in selected.chunks_exact(stride).zip(scores) {
@@ -549,7 +585,7 @@ fn moe(
             if b < 40 {
                 stats.router_ns += start.elapsed().as_nanos();
             }
-            let pending = if resident_only {
+            let pending = if resident_only || r.len() > 8 {
                 None
             } else {
                 cache.submit(b, &w.experts, &ids[..chunk.min(ids.len())], stats)?
@@ -590,25 +626,61 @@ fn moe(
         return Ok(shared);
     }
     let mut sum = vec![vec![0.; latent[0].len()]; r.len()];
-    let mut pending = pending;
-    for (index, group) in ids.chunks(chunk).enumerate() {
-        let offset = index * chunk;
-        if index > 0 {
-            pending = cache.submit(b, &w.experts, group, stats)?;
+    if r.len() > 8 {
+        let s = cache.shape();
+        let mut bins = vec![Vec::new(); s.experts];
+        // A flattened route retains token (route / 10), rank (route % 10)
+        // and its original weight even when experts repeat across tokens.
+        for (route, &id) in ids.iter().enumerate() {
+            bins[id].push(route);
         }
-        let outputs = routed(
-            cache,
-            b,
-            group,
-            &latent[offset / 10..(offset + group.len()).div_ceil(10)],
-            compact,
-            stats,
-            pending.take(),
-        )?;
-        for (i, y) in outputs.into_iter().enumerate() {
-            let route = offset + i;
+        let x: Vec<_> = latent
+            .iter()
+            .map(|v| mxfp4::Input::new(v, compact))
+            .collect();
+        let mut outputs = vec![vec![]; ids.len()];
+        stats.activations += (ids.len() * s.hidden) as u64;
+        cache.stream(b, &w.experts, &bins, stats, |id, up, down| {
+            let jobs: Vec<_> = bins[id]
+                .chunks(8)
+                .map(|group| mxfp4::Expert {
+                    up,
+                    down,
+                    inputs: group.iter().map(|&i| &x[i / 10]).collect(),
+                })
+                .collect();
+            let (results, zeros) = mxfp4::evaluate(&jobs, s);
+            for (&i, row) in bins[id].iter().zip(results.into_iter().flatten()) {
+                outputs[i] = row;
+            }
+            zeros
+        })?;
+        for (route, y) in outputs.into_iter().enumerate() {
             for (a, v) in sum[route / 10].iter_mut().zip(y) {
                 *a += v * weights[route]
+            }
+        }
+    } else {
+        let mut pending = pending;
+        for (index, group) in ids.chunks(chunk).enumerate() {
+            let offset = index * chunk;
+            if index > 0 {
+                pending = cache.submit(b, &w.experts, group, stats)?;
+            }
+            let outputs = routed(
+                cache,
+                b,
+                group,
+                &latent[offset / 10..(offset + group.len()).div_ceil(10)],
+                compact,
+                stats,
+                pending.take(),
+            )?;
+            for (i, y) in outputs.into_iter().enumerate() {
+                let route = offset + i;
+                for (a, v) in sum[route / 10].iter_mut().zip(y) {
+                    *a += v * weights[route]
+                }
             }
         }
     }
@@ -1056,5 +1128,16 @@ fn ordered_gdp_matches_every_commit_prefix() {
             scratch.step_batch(&w, s, &deltas[..keep], Some(&base));
             assert!(scratch == prefixes[keep - 1]);
         }
+    }
+}
+
+#[test]
+fn ordered_score_lanes_match_scalar_bits() {
+    let head: Row = (0..256).map(|i| (i as f32).cos()).collect();
+    let selected: Row = (0..512 * 19).map(|i| (i as f32).sin()).collect();
+    let scores = ordered_scores(&head, &selected, 512);
+    assert_eq!(scores.len(), 19);
+    for (key, score) in selected.as_chunks::<512>().0.iter().zip(scores) {
+        assert_eq!(score.to_bits(), (dot(&head, key) / 16.).to_bits());
     }
 }

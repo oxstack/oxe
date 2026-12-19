@@ -1328,7 +1328,11 @@ fn main() {
                 tok,
                 eng,
                 sess,
-                ubatch,
+                if ubatch_set {
+                    ubatch
+                } else {
+                    nemoexp::prefill_batch()
+                },
                 prefix,
                 host,
                 port,

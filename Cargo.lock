@@ -2358,6 +2358,7 @@ dependencies = [
  "blake3",
  "gguf",
  "half",
+ "int8-gemm",
  "io-uring",
  "libc",
  "memmap2",

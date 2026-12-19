@@ -200,6 +200,10 @@ pub trait Engine: Send + 'static {
 
     /// Maximum sequence length (KV slots).
     fn n_ctx(&self) -> usize;
+    /// Maximum prompt rows between cancellation checks.
+    fn prefill_limit(&self) -> usize {
+        usize::MAX
+    }
     /// Emit backend-specific request timing, when available.
     fn report_stats(&self) {}
     fn time_sampling(&self) -> bool {

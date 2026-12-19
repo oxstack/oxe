@@ -680,6 +680,11 @@ pub fn gemm_ref(
     check_pair(x, w, &tg, &rg, y.len(), ystride);
     let nch = x.nchunks();
     let chunk = x.chunk;
+    // Use a defined divisor even for single-level weights. Optimized
+    // x86 builds can hoist the division out of the optional subscale arm.
+    let sub_width = w.sub.as_ref().map_or(chunk, |s| s.sub);
+    let nsub_k = x.k / sub_width;
+    let per_chunk = chunk / sub_width;
     for t in tg.start * G..tg.end * G {
         for r in rg.start * G..rg.end * G {
             let yi = (t - tg.start * G) * ystride + (r - rg.start * G);
@@ -693,8 +698,7 @@ pub fn gemm_ref(
                         }
                     }
                     Some(sub) => {
-                        let nsub_k = x.k / sub.sub;
-                        for sb in c * (chunk / sub.sub)..(c + 1) * (chunk / sub.sub) {
+                        for sb in c * per_chunk..(c + 1) * per_chunk {
                             let mut part = 0i32;
                             for i in sb * sub.sub..(sb + 1) * sub.sub {
                                 part += padded_code(x, t, i) as i32 * padded_code(w, r, i) as i32;
