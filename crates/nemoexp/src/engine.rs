@@ -68,7 +68,20 @@ impl NemoShared {
                 return spin;
             }
         }
-        &self.pool
+        self.verify_pool(rows)
+    }
+
+    // Verification never uses the single-row spin coordinator.
+    fn verify_pool(&self, rows: usize) -> &rayon::ThreadPool {
+        if rows >= 4 {
+            self.wide_pool()
+        } else {
+            &self.pool
+        }
+    }
+
+    fn wide_pool(&self) -> &rayon::ThreadPool {
+        self.prefill_pool.as_deref().unwrap_or(&self.pool)
     }
 
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, Arena>> {
@@ -172,8 +185,18 @@ pub(crate) struct Pools {
     decode: Arc<rayon::ThreadPool>,
     prefill: Option<Arc<rayon::ThreadPool>>,
 }
+fn default_decode_threads(wide: usize, pinned: bool) -> usize {
+    if !pinned && wide > 8 {
+        wide - 2
+    } else {
+        wide
+    }
+}
+
 fn pool(cpus: &[usize]) -> Result<Pools> {
-    let n = match std::env::var("OXE_NEMO_THREADS") {
+    let threads = std::env::var("OXE_NEMO_THREADS");
+    let pinned = threads.is_ok();
+    let n = match threads {
         Ok(v) => v
             .parse()
             .ok()
@@ -181,7 +204,7 @@ fn pool(cpus: &[usize]) -> Result<Pools> {
             .ok_or("expected OXE_NEMO_THREADS=1..64")?,
         Err(_) => std::thread::available_parallelism()
             .map_or(1, usize::from)
-            .min(8),
+            .min(64),
     };
     let wide = if cpus.is_empty() { n } else { cpus.len() };
     #[cfg(target_os = "linux")]
@@ -194,7 +217,9 @@ fn pool(cpus: &[usize]) -> Result<Pools> {
             .ok()
             .filter(|n| (1..=wide.min(64)).contains(n))
             .ok_or("expected OXE_NEMO_DECODE_THREADS within compute pool size (1..64)")?,
-        Err(std::env::VarError::NotPresent) => cores.as_ref().map_or(wide, Vec::len),
+        Err(std::env::VarError::NotPresent) => cores
+            .as_ref()
+            .map_or_else(|| default_decode_threads(wide, pinned), Vec::len),
         Err(e) => return Err(format!("OXE_NEMO_DECODE_THREADS: {e}")),
     };
     if let Some(list) = &cores {
@@ -1255,7 +1280,7 @@ impl NemoSession {
             cache.swap_readers();
         }
         let pool = if prefilling {
-            shared.prefill_pool.as_ref().unwrap_or(&shared.pool)
+            shared.wide_pool()
         } else {
             shared.decode_pool(tokens.len())
         };
@@ -1521,9 +1546,18 @@ impl NemoSession {
             room
         };
         let cache = &mut arena.cache;
+        // MTP drafts one row at a time. Confidence gates and fused tails
+        // can change the actual verify width in either direction.
+        let propose =
+            || self.propose_with_tail(cache, token, proposal, (room, draft), |_, _| Ok(true), tail);
+        let proposed = if copy.is_empty() && draft > 0 {
+            shared.pool.install(propose)?
+        } else {
+            propose()?
+        };
         shared
-            .pool
-            .install(|| self.burst_inner(cache, token, proposal, room, draft, tail))
+            .verify_pool(proposed.tokens.len())
+            .install(|| self.verify_burst(cache, copy, proposed))
     }
     fn propose(
         &mut self,
@@ -1749,20 +1783,16 @@ impl NemoSession {
             verify_start,
         })
     }
-    fn burst_inner(
+    fn verify_burst(
         &mut self,
         cache: &mut Cache,
-        token: u32,
-        proposal: (&[u32], bool),
-        room: usize,
-        draft: usize,
-        tail: impl FnOnce(&[u32], usize) -> (Vec<u32>, bool),
+        copy: &[u32],
+        proposed: DraftProposal,
     ) -> Result<(Vec<u32>, Batch)> {
         // The first MTP proposal precedes the decode trunk, so the previous
         // forward may still have left the prefill flag set.
         self.graph.stats.prefilling = false;
         let base = self.tokens.len();
-        let copy = proposal.0;
         let DraftProposal {
             tokens: mut t,
             mtp,
@@ -1770,7 +1800,7 @@ impl NemoSession {
             episodic,
             confidence,
             verify_start,
-        } = self.propose_with_tail(cache, token, proposal, (room, draft), |_, _| Ok(true), tail)?;
+        } = proposed;
         #[cfg(feature = "npu-prefill")]
         self.flush_edges(usize::MAX);
         let mut journal = self.window.take().map(|w| w.journal).unwrap_or_default();

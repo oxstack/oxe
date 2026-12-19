@@ -3957,6 +3957,8 @@ margin_bytes = 1
     fn supervised_child_inherits_nano_overrides() {
         let settings = [
             ("OXE_NEMO_STQ_PATH", "/models/custom.oxstq"),
+            ("OXE_NEMO_THREADS", "8"),
+            ("OXE_NEMO_DECODE_THREADS", "4"),
             ("OXE_NEMO_DECODE_CORES", "0,2-4"),
             ("OXE_NEMO_FLEET_SPEC_AHEAD", "1"),
             ("OXE_NEMO_DRAFT_VOCAB", "0"),

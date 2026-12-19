@@ -810,6 +810,20 @@ fn nano_decode_cores_uses_affinity_parser() {
 }
 
 #[test]
+fn nano_thread_overrides() {
+    for key in ["OXE_NEMO_THREADS", "OXE_NEMO_DECODE_THREADS"] {
+        let check = |v: &str| check_env(&[(key.into(), v.into())]);
+        for v in ["1", "10", "64"] {
+            let report = check(v);
+            assert!(report.errors.is_empty() && report.warnings.is_empty());
+        }
+        for v in ["0", "65", "auto"] {
+            assert_eq!(check(v).errors.len(), 1);
+        }
+    }
+}
+
+#[test]
 fn nano_accelerator_settings() {
     let check = |key: &str, v: &str| check_env(&[(key.into(), v.into())]).errors.len();
     for v in ["0", "1"] {

@@ -13,6 +13,26 @@ mod weight_imports;
 pub use weight_imports::ImportedWeight;
 #[cfg(feature = "device")]
 pub mod device;
+// Keep the path check testable without a FastRPC build or a DSP.
+#[cfg(any(feature = "device", test))]
+fn suspect_library_path(path: &std::path::Path) -> bool {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    bytes.contains(&b':') && !bytes.contains(&b';') && !path.exists()
+}
+
+#[test]
+fn fastrpc_library_path_separators() {
+    use std::path::Path;
+    let dir = tempfile::tempdir().unwrap();
+    let single = dir.path().join("a:b");
+    assert!(suspect_library_path(&single));
+    std::fs::create_dir(&single).unwrap();
+    assert!(!suspect_library_path(&single));
+    for path in ["", "/dsp", "/a;/b", "/a:b;/c"] {
+        assert!(!suspect_library_path(Path::new(path)));
+    }
+}
+
 pub mod emu;
 pub mod tiles;
 pub mod vdraft;

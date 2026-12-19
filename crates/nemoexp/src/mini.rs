@@ -2397,6 +2397,7 @@ fn overlap_model(
     let mut e = model(path, slots, mode);
     let shared = Arc::get_mut(&mut e.graph.shared).unwrap();
     shared.spin = None;
+    shared.prefill_pool = None;
     shared.expert_overlap = if overlap { Mode::On } else { Mode::Off };
     shared.pool = Arc::new(
         rayon::ThreadPoolBuilder::new()
@@ -4629,4 +4630,76 @@ pub(crate) fn stq_survey() -> (Plan, serde_json::Value) {
     )
     .unwrap();
     (plan, profile)
+}
+
+#[test]
+fn adaptive_pool_defaults() {
+    for (wide, expected) in [(1, 1), (8, 8), (9, 7), (12, 10), (16, 14)] {
+        assert_eq!(default_decode_threads(wide, false), expected);
+        assert_eq!(default_decode_threads(wide, true), wide);
+    }
+}
+
+#[test]
+fn adaptive_pool_decode_mtp_and_sam_match_plain_bits() {
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    let prompt = [1, 2, 3, 4];
+    let fixture = |decode, wide| {
+        let mut e = overlap_model(dir.path(), Q8, 464, decode, false);
+        let shared = Arc::get_mut(&mut e.graph.shared).unwrap();
+        shared.prefill_pool = Some(compute_pool(&[], wide).unwrap());
+        for width in [1, 2, 3, 4, 16, 24] {
+            assert_eq!(
+                shared.decode_pool(width).current_num_threads(),
+                if width < 4 { decode } else { wide }
+            );
+        }
+        e
+    };
+    let mut plain = fixture(1, 1);
+    let prefill = bits(&plain.prefill(&prompt).unwrap());
+    let mut tokens = vec![0];
+    let mut logits = Vec::new();
+    let mut states = Vec::new();
+    for i in 0..24 {
+        let row = plain.decode(tokens[i]).unwrap();
+        tokens.push(winner(&row));
+        logits.push(bits(&row));
+        states.push(checkpoint(&plain));
+    }
+    for decode in [1, 2, 4, 8] {
+        for wide in [4, 8] {
+            let mut e = fixture(decode, wide);
+            // A one-entry draft vocabulary keeps all three confidence gates open.
+            e.draft_vocab = 1;
+            for width in [1, 2, 4, 16, 24] {
+                e.reset();
+                assert_eq!(bits(&e.prefill(&prompt).unwrap()), prefill);
+                let rows = if width == 1 {
+                    vec![e.decode(tokens[0]).unwrap()]
+                } else {
+                    let copy = if width == 4 {
+                        &[][..]
+                    } else {
+                        &tokens[1..width]
+                    };
+                    let before = e.counters().0;
+                    let (extra, rows) = e.burst(tokens[0], copy, width - 1).unwrap();
+                    assert_eq!(e.counters().0 - before, (width - 1) as u64);
+                    assert_eq!(rows.len(), width);
+                    assert_eq!(extra, tokens[1..width]);
+                    rows
+                };
+                assert_eq!(
+                    rows.iter().map(bits).collect::<Vec<_>>(),
+                    logits[..rows.len()]
+                );
+                assert!(
+                    checkpoint(&e) == states[rows.len() - 1],
+                    "decode={decode} wide={wide} width={width}"
+                );
+            }
+        }
+    }
 }
