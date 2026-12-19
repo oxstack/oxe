@@ -322,14 +322,20 @@ pub enum Format {
     MiniCpmXml,
     /// no tool-call syntax we know: plain content (+ <think> split if present)
     ContentOnly,
-    /// Nano text replies with bracketed reasoning.
+    /// Nano replies with bracketed reasoning and Mistral calls.
     Nano,
+    /// Mistral calls with optional XML reasoning.
+    Mistral,
 }
 
 const NANO_THINK: [&str; 2] = ["[THINK]", "[/THINK]"];
 const THINK: [&str; 2] = ["<think>", "</think>"];
 
 impl Format {
+    pub fn mistral_tools(self) -> bool {
+        matches!(self, Self::Nano | Self::Mistral)
+    }
+
     /// Literal token pair for templates that support reasoning.
     pub fn thinking_markers(self) -> [&'static str; 2] {
         match self {
@@ -351,7 +357,15 @@ impl Format {
         match self {
             Self::MiniCpmXml => &["<function", "</function>", "<param", "</param>"],
             Self::Qwen3Coder => &["<tool_call>", "</tool_call>"],
-            Self::ContentOnly | Self::Nano => &[],
+            Self::Nano | Self::Mistral => &[
+                "[TOOL_CALLS]",
+                "[ARGS]",
+                "<tool_call>",
+                "</tool_call>",
+                "<think>",
+                "</think>",
+            ],
+            Self::ContentOnly => &[],
         }
     }
 }
@@ -398,6 +412,8 @@ impl ChatTemplate {
 
         let format = if source.contains(NANO_THINK[0]) {
             Format::Nano
+        } else if source.contains("[TOOL_CALLS]") {
+            Format::Mistral
         } else if source.contains("<tool_call>")
             && source.contains("<function=")
             && source.contains("<parameter=")
@@ -480,7 +496,7 @@ impl ChatTemplate {
     }
 }
 
-/// Text-only fallback for Mistral directories without embedded Jinja.
+/// Fallback for Mistral directories without embedded Jinja.
 pub const NEMOCHONK: &str = r#"{{ bos_token }}
 {%- set ns = namespace(first=true) -%}
 {%- for m in messages -%}
@@ -488,6 +504,12 @@ pub const NEMOCHONK: &str = r#"{{ bos_token }}
 {{ '[SYSTEM_PROMPT]' ~ m.content ~ '[/SYSTEM_PROMPT]' }}
 {%- elif m.role == 'user' -%}
 {%- if ns.first -%}
+{%- if tools -%}
+{{ '[AVAILABLE_TOOLS]' ~ (tools | tojson) ~ '[/AVAILABLE_TOOLS]' }}
+{%- if tool_choice == 'required' -%}
+{{ '[SYSTEM_PROMPT]Call one of the available tools after reasoning.[/SYSTEM_PROMPT]' }}
+{%- endif -%}
+{%- endif -%}
 {%- set effort = reasoning_effort | default('high', true) -%}
 {%- if effort not in ['low','high','max'] -%}{{ raise_exception('Invalid reasoning effort') }}{%- endif -%}
 {{ '[MODEL_SETTINGS]' ~ ({'reasoning_effort': effort} | tojson) ~ '[/MODEL_SETTINGS]' }}
@@ -496,7 +518,13 @@ pub const NEMOCHONK: &str = r#"{{ bos_token }}
 {{ '[INST]' ~ m.content ~ '[/INST]' }}
 {%- elif m.role == 'assistant' -%}
 {%- if m.reasoning_content -%}{{ '[THINK]' ~ m.reasoning_content ~ '[/THINK]' }}{%- endif -%}
-{{ m.content ~ eos_token }}
+{{ m.content or '' }}
+{%- for call in m.tool_calls -%}
+{{ '[TOOL_CALLS]' ~ call.function.name ~ '[ARGS]' ~ (call.function.arguments | tojson) }}
+{%- endfor -%}
+{{ eos_token }}
+{%- elif m.role == 'tool' -%}
+{{ '[TOOL_RESULTS]' ~ m.content ~ '[/TOOL_RESULTS]' }}
 {%- else -%}{{ raise_exception('Unsupported Nano message role') }}
 {%- endif -%}
 {%- endfor -%}"#;

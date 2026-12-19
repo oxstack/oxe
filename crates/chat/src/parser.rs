@@ -639,6 +639,8 @@ fn escape_inner(s: &str) -> String {
 /// longer move when text is appended (see `parse_full`).
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Tail {
+    /// A JSON tool payload can span arbitrary chunks. Parse it once on final flush.
+    JsonCalls,
     /// unclosed think block: `end` = where the scan for the reasoning ends stopped
     /// (no delimiter starts before it)
     Reasoning { end: usize },
@@ -654,7 +656,18 @@ pub(crate) enum Tail {
 const PARAM_CLOSE: &str = "\n</parameter>\n";
 const PARAM_CLOSE_SLICE: &[&str] = &[PARAM_CLOSE];
 
+fn reasoning_ends(cfg: &ParserConfig) -> &'static [&'static str] {
+    if cfg.format.mistral_tools() && !cfg.tools.is_empty() && cfg.tool_choice != ToolChoice::None {
+        &["[/THINK]", "</think>", "[TOOL_CALLS]", "<tool_call>"]
+    } else {
+        cfg.format.reasoning_ends()
+    }
+}
+
 pub(crate) fn content_ends(cfg: &ParserConfig) -> Vec<String> {
+    if cfg.format.mistral_tools() {
+        return vec!["[TOOL_CALLS]".into(), "<tool_call>".into()];
+    }
     if cfg.format == Format::MiniCpmXml {
         let mut ends = vec![XML_OPEN.to_string()];
         if cfg.supports_thinking && cfg.reasoning_format != ReasoningFormat::None {
@@ -709,8 +722,9 @@ pub(crate) fn parse_step_in_place<'a>(
     content_ends_cache: &[String],
 ) -> Option<StepDelta<'a>> {
     match tail {
+        Tail::JsonCalls => Some(StepDelta::None),
         Tail::Reasoning { end } => {
-            let (e, hit) = until_one_of(s, *end, cfg.format.reasoning_ends(), true);
+            let (e, hit) = until_one_of(s, *end, reasoning_ends(cfg), true);
             if hit.is_some() {
                 return None;
             }
@@ -759,7 +773,17 @@ pub(crate) fn parse_step_in_place<'a>(
 /// may instead render a Llama header, a Gemma turn, a Phi role, or no marker.
 /// Never send this parser boundary to the model or expose it as output.
 pub(crate) fn parser_prefix<'a>(cfg: &ParserConfig, prompt: &'a str) -> &'a str {
-    if matches!(cfg.format, Format::ContentOnly | Format::Nano) && !prompt.starts_with(GEN_PREFIX) {
+    if matches!(
+        cfg.format,
+        Format::ContentOnly | Format::Nano | Format::Mistral
+    ) && !prompt.starts_with(GEN_PREFIX)
+    {
+        if cfg.format.mistral_tools()
+            && cfg.tool_choice == ToolChoice::Required
+            && prompt.trim_end().ends_with("[TOOL_CALLS]")
+        {
+            return "<|im_start|>assistant\n[TOOL_CALLS]";
+        }
         if cfg.supports_thinking
             && prompt
                 .trim_end()
@@ -824,13 +848,19 @@ pub(crate) fn parse_full_with_delims(
     let extract = cfg.reasoning_format != ReasoningFormat::None;
     // Optional leading reasoning block.
     if cfg.supports_thinking && extract {
-        let ends = cfg.format.reasoning_ends();
-        let start = if cfg.format == Format::Nano {
+        let ends = reasoning_ends(cfg);
+        let start = if cfg.format.mistral_tools() {
             skip_space(s, p)
         } else {
             p
         };
-        let (st, q) = lit(s, start, cfg.format.thinking_markers()[0], partial);
+        let opener =
+            if cfg.format == Format::Nano && !cfg.tools.is_empty() && s[start..].starts_with('<') {
+                "<think>"
+            } else {
+                cfg.format.thinking_markers()[0]
+            };
+        let (st, q) = lit(s, start, opener, partial);
         match st {
             St::Ok => {
                 let q = skip_space(s, q);
@@ -839,8 +869,8 @@ pub(crate) fn parse_full_with_delims(
                 match hit {
                     Some(k) => {
                         msg.reasoning_content = body.to_string();
-                        // A Qwen tool opener ends reasoning without being consumed.
-                        p = if ends[k] == "<tool_call>" {
+                        // A tool opener ends reasoning without being consumed.
+                        p = if matches!(ends[k], "<tool_call>" | "[TOOL_CALLS]") {
                             end
                         } else {
                             end + ends[k].len()
@@ -865,7 +895,7 @@ pub(crate) fn parse_full_with_delims(
     }
 
     p = skip_space(s, p);
-    let tools_active = !matches!(cfg.format, Format::ContentOnly | Format::Nano)
+    let tools_active = cfg.format != Format::ContentOnly
         && !cfg.tools.is_empty()
         && cfg.tool_choice != ToolChoice::None;
     if !tools_active {
@@ -893,6 +923,19 @@ pub(crate) fn parse_full_with_delims(
     msg.content = s[p..end].to_string();
     let content_tail =
         (partial && hit.is_none() && p < s.len()).then_some(Tail::Content { end, tools: true });
+    if cfg.format.mistral_tools() {
+        if partial {
+            let tail = if hit.is_some() {
+                Some(Tail::JsonCalls)
+            } else {
+                content_tail
+            };
+            return Ok((msg, tail, 0));
+        }
+        mistral_calls(cfg, &s[end..], &mut msg);
+        let complete = msg.tool_calls.len();
+        return Ok((msg, None, complete));
+    }
     p = skip_space(s, end);
 
     let max_calls = if cfg.parallel_tool_calls {
@@ -987,6 +1030,84 @@ fn parallel_opener(s: &str, p: usize) -> Option<usize> {
         offset = p + (end - rest.len());
     }
     None
+}
+
+// Mistral emits either [TOOL_CALLS]name[ARGS]{...} or a JSON array.
+// Commit only complete, declared calls. Leave malformed suffixes as text.
+fn mistral_calls(cfg: &ParserConfig, mut rest: &str, msg: &mut ChatMsg) {
+    while !rest.is_empty() {
+        let Some((body, xml)) = rest
+            .strip_prefix("[TOOL_CALLS]")
+            .map(|s| (s.trim_start(), false))
+            .or_else(|| {
+                rest.strip_prefix("<tool_call>")
+                    .map(|s| (s.trim_start(), true))
+            })
+        else {
+            break;
+        };
+        let (name, payload) = if body.starts_with(['[', '{']) {
+            (None, body)
+        } else if let Some((name, args)) = body.split_once("[ARGS]") {
+            (Some(name.trim()), args)
+        } else {
+            break;
+        };
+        let mut stream = serde_json::Deserializer::from_str(payload).into_iter::<Json>();
+        let Some(Ok(value)) = stream.next() else {
+            break;
+        };
+        let mut next = payload[stream.byte_offset()..].trim_start();
+        if xml {
+            let Some(after) = next.strip_prefix("</tool_call>") else {
+                break;
+            };
+            next = after.trim_start();
+        }
+        let values = match &value {
+            Json::Array(items) if name.is_none() => items.as_slice(),
+            _ => std::slice::from_ref(&value),
+        };
+        if values.is_empty()
+            || (!cfg.parallel_tool_calls && msg.tool_calls.len() + values.len() > 1)
+        {
+            break;
+        }
+        let before = msg.tool_calls.len();
+        for item in values {
+            let (name, args) = match name {
+                Some(n) => (n, item),
+                None => {
+                    let f = item.get("function").unwrap_or(item);
+                    let Some(n) = f["name"].as_str() else { break };
+                    (n, &f["arguments"])
+                }
+            };
+            if !cfg.tools.iter().any(|t| t.name == name) {
+                break;
+            }
+            let arguments = match args {
+                Json::Object(_) => args.to_string(),
+                Json::String(raw)
+                    if serde_json::from_str::<Json>(raw).is_ok_and(|v| v.is_object()) =>
+                {
+                    raw.clone()
+                }
+                _ => break,
+            };
+            msg.tool_calls.push(ToolCall {
+                name: name.into(),
+                arguments,
+                ..Default::default()
+            });
+        }
+        if msg.tool_calls.len() - before != values.len() {
+            msg.tool_calls.truncate(before);
+            break;
+        }
+        rest = next;
+    }
+    msg.content.push_str(rest);
 }
 
 fn clear_ws_reasoning(msg: &mut ChatMsg) {
