@@ -6,6 +6,7 @@ use super::{
     weights::{self, Plan},
     Batch, Result, Row, Shape, NANO,
 };
+pub use state::PrefixStore;
 use std::{
     path::Path,
     sync::{Arc, Mutex},

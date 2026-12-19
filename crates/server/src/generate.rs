@@ -2477,6 +2477,12 @@ impl<E: Engine> Worker<E> {
             } else {
                 (next - cur).min(seg.len() - i)
             };
+            let take = if p.cache_prompt && !p.ephemeral && self.cache.strict_taint_pos().is_none()
+            {
+                self.engine.checkpoint_chunk(take)
+            } else {
+                take
+            };
             let chunk = &seg[i..i + take];
             let resident =
                 cur == 0 && p.fast_mode.is_turbo() && self.engine.resident_prompt(chunk.len());
@@ -2521,6 +2527,10 @@ impl<E: Engine> Worker<E> {
                 self.cache.clean = false;
             }
             self.cache.appended(chunk);
+            if p.cache_prompt && !p.ephemeral && self.cache.strict_taint_pos().is_none() {
+                self.engine
+                    .checkpoint_prefix(self.cache.tokens.len() == prompt_len);
+            }
             // everything in the state is prompt so far: a cancel here leaves a session that
             // parking keeps (P1), so a retry after another request still resumes it
             self.cache.prompt_len = self.cache.tokens.len();
@@ -2575,6 +2585,12 @@ impl<E: Engine> Worker<E> {
             } else {
                 (next - cur).min(seg.len() - i)
             };
+            let take = if p.cache_prompt && !p.ephemeral && self.cache.strict_taint_pos().is_none()
+            {
+                self.engine.checkpoint_chunk(take)
+            } else {
+                take
+            };
             let chunk = &seg[i..i + take];
             let is_last = i + take == seg.len();
             let resident =
@@ -2627,6 +2643,10 @@ impl<E: Engine> Worker<E> {
                 self.cache.clean = false;
             }
             self.cache.appended(chunk);
+            if p.cache_prompt && !p.ephemeral && self.cache.strict_taint_pos().is_none() {
+                self.engine
+                    .checkpoint_prefix(self.cache.tokens.len() == prompt_len);
+            }
             self.cache.prompt_len = self.cache.tokens.len();
             i += take;
             p.note_progress(self.cache.tokens.len(), None);
@@ -3156,6 +3176,36 @@ impl<E: Engine> Worker<E> {
             if deferred_reset {
                 self.cache.reset(&mut self.engine);
                 self.live_blocks.clear();
+            }
+            // A complete hit includes the projected target row. Keep explicit
+            // snapshot requests on the normal split and promotion path.
+            if !p.ephemeral && p.snap_at.is_none() && !p.cancelled() {
+                let eligible = if fold_tail {
+                    prompt
+                } else {
+                    &prompt[..prompt.len() - 1]
+                };
+                if let Some(hit) = self.engine.restore_prefix(eligible, n_cached)? {
+                    n_cached = hit.tokens;
+                    self.cache.adopt(&prompt[..n_cached], true);
+                    self.live_blocks.clear();
+                    self.cache.last_src = "store";
+                    self.restores += 1;
+                    if let Some(scope) = p.sam_scope.as_ref() {
+                        scope.observe_tokens(&self.cache.tokens);
+                    }
+                    if n_cached == prompt.len() {
+                        let logits = hit.logits.expect("full prefix includes logits");
+                        self.cache.record_last_prompt(prompt, &logits);
+                        self.req_restore_ms = t_resume.elapsed().as_secs_f64() * 1e3;
+                        self.last_resume = ("disk", t.elapsed().as_secs_f64() * 1e3);
+                        self.last_preload_ms = None;
+                        self.progress_mark = n_cached;
+                        self.snap_chosen = None;
+                        self.snap_why = None;
+                        return Ok(PromptStart::Repeat(logits));
+                    }
+                }
             }
             if n_cached != n0 {
                 disk_ms = t.elapsed().as_secs_f64() * 1e3;
@@ -4144,6 +4194,9 @@ impl<E: Engine> Worker<E> {
             let last = &prompt[n - 1..];
             let logits = self.engine.prefill(last)?.to_vec();
             self.cache.appended(last);
+            if p.cache_prompt && !p.ephemeral && self.cache.strict_taint_pos().is_none() {
+                self.engine.checkpoint_prefix(true);
+            }
             self.cache.prompt_len = n;
             // a single token goes through the decode step, not the batched prefill
             self.cache.clean = false;
@@ -5521,6 +5574,44 @@ mod v055_ttft_tests {
     use crate::prefix_store::PrefixStore;
     use crate::sampling::SamplingParams;
     use crate::tests_echo::synth_tokenizer;
+
+    #[test]
+    fn nano_full_prefix_restart_and_private_requests() {
+        let dir = tempfile::tempdir().unwrap();
+        let model = nemoexp::mini_engine();
+        let open = || {
+            let mut nano = crate::nemo::Nano::fixture(model.shared().new_session().unwrap());
+            nano.prefixes = Some(nemoexp::PrefixStore::new(dir.path().into(), 1 << 24, 8, 4));
+            let mut w = Worker::new(nano, 4);
+            w.ubatch = 12;
+            w
+        };
+        let mut prompt: Vec<_> = (0..21).map(|i| i % 16).collect();
+        let p = GenParams::default();
+        let private = GenParams {
+            cache_prompt: false,
+            ephemeral: true,
+            ..Default::default()
+        };
+        let bits =
+            |row: Option<Vec<f32>>| row.unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        let (_, cold) = open().prefill_prompt(&prompt, &private, true).unwrap();
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        let (_, first) = open().prefill_prompt(&prompt, &p, true).unwrap();
+        assert_eq!(bits(first), bits(cold));
+        for (k, index) in [(21, None), (16, Some(18)), (8, Some(12))] {
+            if let Some(i) = index {
+                prompt[i] ^= 1;
+            }
+            let mut warm = open();
+            let (cached, row) = warm.prefill_prompt(&prompt, &p, true).unwrap();
+            assert_eq!(cached, k);
+            assert_eq!(warm.engine.evaluated_tokens(), (21 - k) as u64);
+            let (cached, cold) = open().prefill_prompt(&prompt, &private, true).unwrap();
+            assert_eq!(cached, 0);
+            assert_eq!(bits(row), bits(cold));
+        }
+    }
 
     #[test]
     fn nano_cold_restart_reuses_exact_anchor() {

@@ -94,6 +94,7 @@ impl Episodes {
 }
 
 pub struct Nano {
+    pub(crate) prefixes: Option<nemoexp::PrefixStore>,
     episodes: Episodes,
     max_depth: usize,
     depth: usize,
@@ -121,6 +122,7 @@ impl Nano {
     #[cfg(test)]
     pub(crate) fn fixture(inner: nemoexp::Engine) -> Self {
         Self {
+            prefixes: None,
             max_depth: 3,
             depth: 3,
             inner,
@@ -148,6 +150,7 @@ impl Nano {
         let available = available_memory()
             .ok_or_else(|| EngineError("cannot determine available memory for Nano".into()))?;
         Ok(Self {
+            prefixes: nemoexp::PrefixStore::from_env(),
             max_depth,
             depth: max_depth,
             inner: nemoexp::Engine::open_with_cpus(
@@ -186,6 +189,40 @@ impl Engine for Nano {
     }
     fn set_cancel(&mut self, flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>) {
         self.inner.set_cancel(flag);
+    }
+    fn restore_prefix(
+        &mut self,
+        prompt: &[u32],
+        past: usize,
+    ) -> Result<Option<crate::engine::PrefixHit>> {
+        let Some(store) = &mut self.prefixes else {
+            return Ok(None);
+        };
+        let start = std::time::Instant::now();
+        let Some((tokens, logits)) = store
+            .restore(&mut self.inner, prompt, past)
+            .map_err(EngineError)?
+        else {
+            return Ok(None);
+        };
+        self.restored();
+        eprintln!(
+            "oxe-server: Nano prefix_reused_tokens={tokens} prefix_restore_ms={:.3}",
+            start.elapsed().as_secs_f64() * 1000.
+        );
+        Ok(Some(crate::engine::PrefixHit { tokens, logits }))
+    }
+    fn checkpoint_chunk(&self, rows: usize) -> usize {
+        self.prefixes
+            .as_ref()
+            .map_or(rows, |store| store.chunk_len(&self.inner, rows))
+    }
+    fn checkpoint_prefix(&mut self, final_prompt: bool) {
+        if let Some(store) = &mut self.prefixes {
+            if let Err(err) = store.checkpoint(&self.inner, final_prompt) {
+                eprintln!("oxe-server: Nano prefix save failed: {err}");
+            }
+        }
     }
     fn prefill_limit(&self) -> usize {
         nemoexp::prefill_batch()
@@ -432,6 +469,7 @@ fn sam_at_mtp_depth_and_fallback() {
 #[test]
 fn replay_legacy_hotset_and_lfu_profile() {
     let mut nano = Nano {
+        prefixes: None,
         max_depth: 3,
         depth: 3,
         inner: nemoexp::mini_engine(),
@@ -454,6 +492,7 @@ fn replay_legacy_hotset_and_lfu_profile() {
 #[test]
 fn decode_reuses_sampled_row_and_preserves_history() {
     let mut nano = Nano {
+        prefixes: None,
         max_depth: 3,
         depth: 3,
         inner: nemoexp::mini_engine(),

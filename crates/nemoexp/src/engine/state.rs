@@ -5,6 +5,10 @@ use crate::{descriptor::Mixer, graph::Kv};
 use half::{f16, slice::HalfFloatSliceExt};
 use std::io::{self, Read, Write};
 
+use std::fs::{self, File};
+use std::path::PathBuf;
+use std::time::SystemTime;
+
 const MAGIC: &[u8; 11] = b"NEMOSTATE01";
 const VERSION: u32 = 1;
 const KV_LAYOUT: u32 = 1;
@@ -99,7 +103,10 @@ impl NemoSession {
     }
 
     pub fn state_size(&self) -> usize {
-        let n = self.tokens.len();
+        self.state_size_at(self.tokens.len())
+    }
+
+    fn state_size_at(&self, n: usize) -> usize {
         let (state, conv) = gdp_lengths(self.graph.s);
         self.header(n, true).len()
             + 1
@@ -209,14 +216,20 @@ impl NemoSession {
     }
 
     pub fn load_snapshot(&mut self, r: &mut dyn Read, n: usize) -> Result<()> {
-        self.read_checkpoint(r, n, false)
+        self.read_checkpoint(r, n, false, None)
     }
 
     pub fn load_state(&mut self, r: &mut dyn Read, n: usize) -> Result<()> {
-        self.read_checkpoint(r, n, true)
+        self.read_checkpoint(r, n, true, None)
     }
 
-    fn read_checkpoint(&mut self, stream: &mut dyn Read, n: usize, full: bool) -> Result<()> {
+    fn read_checkpoint(
+        &mut self,
+        stream: &mut dyn Read,
+        n: usize,
+        full: bool,
+        expected_tokens: Option<&[u32]>,
+    ) -> Result<()> {
         if n > self.ctx {
             return Err("Nano checkpoint exceeds context".into());
         }
@@ -241,6 +254,9 @@ impl NemoSession {
         let mut tokens = vec![0u32; n];
         r.read_exact(bytemuck::cast_slice_mut(&mut tokens))
             .map_err(io_error)?;
+        if expected_tokens.is_some_and(|t| t != tokens) {
+            return Err("Nano checkpoint prefix changed".into());
+        }
         if tokens.iter().any(|&t| t as usize >= s.vocab) {
             return Err("invalid Nano checkpoint token".into());
         }
@@ -374,4 +390,302 @@ fn read_rows(
         }
     }
     Ok(())
+}
+
+// Through the three flags preceding the first u64 in header().
+const POSITION: usize = MAGIC.len() + 4 + 32 + 4 + 3;
+const MAX_FILES: usize = 1024;
+const INDEX_WORDS: usize = 4 << 20;
+
+struct Entry {
+    path: PathBuf,
+    tokens: Vec<u32>,
+}
+
+/// Lazy index for one CPU execution identity. Only files created by this
+/// store participate in eviction. Imported full checkpoints are read-only.
+pub struct PrefixStore {
+    dir: PathBuf,
+    budget: u64,
+    stride: usize,
+    min: usize,
+    index: Vec<Entry>,
+    generation: Option<(String, SystemTime)>,
+}
+
+impl PrefixStore {
+    pub fn from_env() -> Option<Self> {
+        let dir = std::env::var_os("OXE_NEMO_STATE_DIR").filter(|s| !s.is_empty())?;
+        let mb = std::env::var("OXE_NEMO_STATE_CACHE_MAX_MB")
+            .map_or(Some(2048u64), |s| s.parse().ok())?;
+        let stride = std::env::var("OXE_NEMO_STATE_CHECKPOINT_STRIDE")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        Some(Self::new(dir.into(), mb.checked_mul(1 << 20)?, stride, 256))
+    }
+
+    pub fn new(dir: PathBuf, budget: u64, stride: usize, min: usize) -> Self {
+        Self {
+            dir,
+            budget,
+            stride,
+            min: min.max(1),
+            index: vec![],
+            generation: None,
+        }
+    }
+
+    fn enabled(&self, e: &Engine) -> bool {
+        // HMX changes arithmetic at MIN_ROWS and v1 doesn't encode the
+        // submission schedule or distinguish emulation from hardware.
+        #[cfg(feature = "npu-prefill")]
+        if e.graph.shared.hmx.is_some() {
+            return false;
+        }
+        self.budget > 0 && e.ctx >= self.min
+    }
+
+    pub fn chunk_len(&self, e: &Engine, remaining: usize) -> usize {
+        if self.stride == 0 || !self.enabled(e) {
+            remaining
+        } else {
+            remaining.min(self.stride - e.tokens.len() % self.stride)
+        }
+    }
+
+    fn name(e: &Engine, tokens: &[u32]) -> String {
+        // state_id also binds the architecture, absent from the raw v1 header.
+        let mut hash = blake3::Hasher::new();
+        hash.update(e.state_id().as_bytes());
+        hash.update(bytemuck::cast_slice(tokens));
+        format!("{}.nemostate", hash.finalize())
+    }
+
+    fn inspect(path: PathBuf, e: &Engine, limit: usize) -> Option<Entry> {
+        let mut file = File::open(&path).ok()?;
+        let mut header = e.header(0, true);
+        file.read_exact(&mut header).ok()?;
+        let n = usize::try_from(u64::from_le_bytes(
+            header[POSITION..POSITION + 8].try_into().ok()?,
+        ))
+        .ok()?;
+        if n == 0
+            || n > limit.min(e.ctx)
+            || header != e.header(n, true)
+            || file.metadata().ok()?.len() != e.state_size_at(n) as u64
+        {
+            return None;
+        }
+        let mut depth = [0];
+        file.read_exact(&mut depth).ok()?;
+        if !(1..=INITIAL_DEPTH).contains(&(depth[0] as usize)) {
+            return None;
+        }
+        let mut tokens = vec![0u32; n];
+        file.read_exact(bytemuck::cast_slice_mut(&mut tokens))
+            .ok()?;
+        if managed(&path) && path.file_name()?.to_str()? != Self::name(e, &tokens) {
+            return None;
+        }
+        Some(Entry { path, tokens })
+    }
+
+    fn refresh(&mut self, e: &Engine) -> io::Result<()> {
+        let key = (e.state_id(), fs::metadata(&self.dir)?.modified()?);
+        if self.generation.as_ref() == Some(&key) {
+            return Ok(());
+        }
+        self.generation = None;
+        self.index.clear();
+        let mut left = INDEX_WORDS;
+        for item in fs::read_dir(&self.dir)? {
+            let item = item?;
+            if !item.file_type()?.is_file() || item.file_name().to_string_lossy().starts_with('.') {
+                continue;
+            }
+            if let Some(entry) = Self::inspect(item.path(), e, left) {
+                left -= entry.tokens.len();
+                self.index.push(entry);
+                if self.index.len() == MAX_FILES {
+                    break;
+                }
+            }
+        }
+        self.generation = Some(key);
+        Ok(())
+    }
+
+    fn find_longest_prefix(&self, prompt: &[u32], past: usize) -> Option<usize> {
+        self.index
+            .iter()
+            .enumerate()
+            .filter(|(_, x)| {
+                x.tokens.len() >= self.min && x.tokens.len() > past && prompt.starts_with(&x.tokens)
+            })
+            .max_by_key(|(_, x)| x.tokens.len())
+            .map(|(i, _)| i)
+    }
+
+    /// Recheck both identity and tokens on the opened file before committing
+    /// anything. A bad CRC falls back to the next shorter candidate.
+    pub fn restore(
+        &mut self,
+        e: &mut Engine,
+        prompt: &[u32],
+        past: usize,
+    ) -> Result<Option<(usize, Option<Row>)>> {
+        if !self.enabled(e)
+            || prompt.len() > e.ctx
+            || prompt.len() < self.min
+            || self.refresh(e).is_err()
+        {
+            return Ok(None);
+        }
+        while let Some(i) = self.find_longest_prefix(prompt, past) {
+            let entry = &self.index[i];
+            let n = entry.tokens.len();
+            if let Ok(file) = File::open(&entry.path) {
+                if e.read_checkpoint(&mut io::BufReader::new(&file), n, true, Some(&entry.tokens))
+                    .is_ok()
+                {
+                    if managed(&entry.path) {
+                        let _ = file.set_modified(SystemTime::now());
+                    }
+                    let logits = if n == prompt.len() {
+                        let shared = e.shared();
+                        Some(
+                            shared
+                                .pool
+                                .install(|| e.head(&vec![e.last.clone()], false))?
+                                .pop()
+                                .unwrap(),
+                        )
+                    } else {
+                        None
+                    };
+                    return Ok(Some((n, logits)));
+                }
+            }
+            self.index.swap_remove(i);
+        }
+        Ok(None)
+    }
+
+    pub fn checkpoint(&mut self, e: &Engine, final_prompt: bool) -> Result<()> {
+        let n = e.tokens.len();
+        if !self.enabled(e)
+            || n < self.min
+            || (!final_prompt && (self.stride == 0 || !n.is_multiple_of(self.stride)))
+            || e.state_size() as u64 > self.budget
+        {
+            return Ok(());
+        }
+        fs::create_dir_all(&self.dir).map_err(io_error)?;
+        let dst = self.dir.join(Self::name(e, &e.tokens));
+        let lock = File::options()
+            .create(true)
+            .append(true)
+            .open(self.dir.join(".prefix.lock"))
+            .map_err(io_error)?;
+        lock.lock().map_err(io_error)?;
+        self.make_room(&dst, e.state_size() as u64)
+            .map_err(io_error)?;
+        let mut tmp = tempfile::Builder::new()
+            .prefix(".oxe-nemostate-")
+            .suffix(".tmp")
+            .tempfile_in(&self.dir)
+            .map_err(io_error)?;
+        let mut writer = io::BufWriter::new(tmp.as_file_mut());
+        e.save_state(&mut writer)?;
+        writer.flush().map_err(io_error)?;
+        drop(writer);
+        tmp.as_file().sync_all().map_err(io_error)?;
+        tmp.persist(dst).map_err(|e| io_error(e.error))?;
+        self.generation = None;
+        Ok(())
+    }
+
+    fn make_room(&self, dst: &Path, size: u64) -> io::Result<()> {
+        let mut files = vec![];
+        let mut total = size;
+        for item in fs::read_dir(&self.dir)? {
+            let item = item?;
+            if !item.file_type()?.is_file() {
+                continue;
+            }
+            let path = item.path();
+            if item
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".oxe-nemostate-")
+                && path.extension().is_some_and(|ext| ext == "tmp")
+            {
+                fs::remove_file(path)?;
+                continue;
+            }
+            if !managed(&path) || path == dst {
+                continue;
+            }
+            let meta = item.metadata()?;
+            total = total.saturating_add(meta.len());
+            files.push((meta.modified()?, path, meta.len()));
+            if files.len() > MAX_FILES {
+                return Err(io::Error::other("too many Nano checkpoints"));
+            }
+        }
+        files.sort_unstable();
+        let mut count = files.len();
+        for (_, path, len) in files {
+            if total <= self.budget && count < MAX_FILES {
+                break;
+            }
+            fs::remove_file(path)?;
+            total -= len;
+            count -= 1;
+        }
+        Ok(())
+    }
+}
+
+fn managed(path: &Path) -> bool {
+    path.extension().is_some_and(|x| x == "nemostate")
+        && path
+            .file_stem()
+            .and_then(|x| x.to_str())
+            .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+#[test]
+fn longest_complete_boundary() {
+    let mut store = PrefixStore::new(PathBuf::new(), 1 << 30, 1024, 256);
+    let mut prompt = vec![1; 4096];
+    for n in [2048, 3072, 1024, 128] {
+        store.index.push(Entry {
+            path: PathBuf::new(),
+            tokens: prompt[..n].to_vec(),
+        });
+    }
+    // Worst-case misses compare every word through the last position.
+    for _ in 0..28 {
+        let mut tokens = prompt.clone();
+        tokens[4095] = 2;
+        store.index.push(Entry {
+            path: PathBuf::new(),
+            tokens,
+        });
+    }
+    let start = std::time::Instant::now();
+    for _ in 0..1000 {
+        assert_eq!(
+            store.find_longest_prefix(std::hint::black_box(&prompt), 0),
+            Some(1)
+        );
+    }
+    eprintln!("32-entry warm 4K lookup mean {:?}", start.elapsed() / 1000);
+    prompt[2200] = 2;
+    assert_eq!(store.find_longest_prefix(&prompt, 0), Some(0));
+    assert_eq!(store.find_longest_prefix(&prompt, 2048), None);
+    assert_eq!(store.find_longest_prefix(&prompt[..2047], 0), Some(2));
+    assert_eq!(store.find_longest_prefix(&prompt[..255], 0), None);
 }
