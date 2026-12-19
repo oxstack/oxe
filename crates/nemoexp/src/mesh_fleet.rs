@@ -805,7 +805,10 @@ impl Node {
                     }
                     e.check(&tokens)?;
                     prefill_layers(e, &tokens, &mut streams, split..40)?;
-                    let logits = compute(e, |e, _| e.head(&vec![e.last.clone()], false))?;
+                    let logits = compute(e, |e, _| {
+                        let last = e.last.clone();
+                        e.head(&[last], false)
+                    })?;
                     rpc(link.send(Logits(logits.into_iter().next().unwrap())))?;
                 }
                 (_, Close) => return rpc(link.send(Ack)),
@@ -1070,7 +1073,10 @@ fn project(e: &mut Engine, h: &Batch, output: Output) -> Result<(Batch, Vec<u32>
     e.shared().pool.install(|| {
         Ok(match output {
             Output::None => (vec![], vec![]),
-            Output::Last => (e.head(&vec![h.last().unwrap().clone()], false)?, vec![]),
+            Output::Last => (
+                e.head(std::slice::from_ref(h.last().unwrap()), false)?,
+                vec![],
+            ),
             Output::All => (e.head(h, false)?, vec![]),
             Output::Greedy => (
                 vec![],

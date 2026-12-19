@@ -31,9 +31,7 @@ fn norm(x: &mut [f32], w: &[f32], bias: Option<&Row>) {
     }
 }
 fn normalized(mut x: Batch, w: &Row) -> Batch {
-    for row in &mut x {
-        norm(row, w, None)
-    }
+    crate::dispatch::normalize(&mut x, |row| norm(row, w, None));
     x
 }
 fn add(x: &mut Batch, y: Batch) {
@@ -380,11 +378,12 @@ fn scan(
 ) {
     let rows = alpha.len();
     let n = s.heads * (4 * s.dk + 3 * s.dv);
-    state
-        .par_chunks_mut(s.dk * s.dv)
-        .zip(heads.par_chunks_mut(rows * s.dv))
-        .enumerate()
-        .for_each(|(h, (state, output))| {
+    crate::dispatch::heads(
+        state,
+        s.dk * s.dv,
+        heads,
+        rows * s.dv,
+        |h, state, output| {
             for (t, (row, out)) in mixed
                 .chunks_exact(n)
                 .zip(output.chunks_exact_mut(s.dv))
@@ -405,7 +404,8 @@ fn scan(
                     *x /= (s.dk as f32).sqrt();
                 }
             }
-        });
+        },
+    );
 }
 /// One independent recurrence per batch row. KV is append-only until commit.
 pub(crate) struct Peer<'a> {
@@ -573,11 +573,12 @@ impl Gdp {
         let scales = gate.map(|_| &w.v["ssm_norm"]);
         let size = s.dk * s.dv;
         heads.resize(s.heads * s.dv * deltas.len(), 0.);
-        self.state
-            .par_chunks_mut(size)
-            .zip(heads.par_chunks_mut(s.dv * deltas.len()))
-            .enumerate()
-            .for_each(|(h, (state, output))| {
+        crate::dispatch::heads(
+            &mut self.state,
+            size,
+            heads,
+            s.dv * deltas.len(),
+            |h, state, output| {
                 // A single head's working set, independent of batch length.
                 let mut keys = [[0.; crate::NANO.dk]; 4];
                 let mut diff = [0.; crate::NANO.dv];
@@ -627,7 +628,8 @@ impl Gdp {
                         norm(out, &scales[h * s.dv..], None);
                     }
                 }
-            });
+            },
+        );
         // A speculative scratch bank may contain unrelated history. Copy
         // only surviving slots from the snapshot, preserving physical indices.
         let keep = 3.min(deltas.len());
@@ -1334,13 +1336,40 @@ fn route(
     b: usize,
     resident_only: bool,
 ) -> Result<(Vec<usize>, Row)> {
+    route_into(
+        w,
+        input,
+        cache,
+        b,
+        resident_only,
+        Default::default(),
+        &mut Default::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn route_into(
+    w: &Weights,
+    input: &crate::q8::Shared<'_>,
+    cache: &Cache,
+    b: usize,
+    resident_only: bool,
+    (mut ids, mut weights): (Vec<usize>, Row),
+    (flat, rank): &mut (Row, Vec<usize>),
+) -> Result<(Vec<usize>, Row)> {
     let bias = &w.v["exp_probs_b.bias"];
-    let mut ids = vec![];
-    let mut weights = vec![];
-    for logits in w.m["ffn_gate_inp"].router(input) {
-        let p: Row = logits.into_iter().map(sig).collect();
-        let mut rank: Vec<_> = (0..p.len()).collect();
-        let score = |i: usize| p[i] + bias[i];
+    let width = input.rows.len();
+    ids.clear();
+    weights.clear();
+    w.m["ffn_gate_inp"].router_flat(input, flat);
+    for v in flat.iter_mut() {
+        *v = sig(*v);
+    }
+    for lane in 0..width {
+        let p = |i: usize| flat[i * width + lane];
+        rank.clear();
+        rank.extend(0..bias.len());
+        let score = |i: usize| p(i) + bias[i];
         if rank.iter().any(|&i| !score(i).is_finite()) {
             return Err("nonfinite router".into());
         }
@@ -1350,15 +1379,15 @@ fn route(
         if resident_only {
             rank.retain(|&id| cache.resident(b, id));
         }
-        let sum = rank.iter().map(|&i| p[i]).sum::<f32>();
+        let sum = rank.iter().map(|&i| p(i)).sum::<f32>();
         if resident_only && sum == 0. {
             continue;
         }
         if sum == 0. {
             return Err("zero router mass".into());
         }
-        weights.extend(rank.iter().map(|&i| p[i] / sum * 3.16));
-        ids.extend(rank);
+        weights.extend(rank.iter().map(|&i| p(i) / sum * 3.16));
+        ids.extend_from_slice(rank);
     }
 
     Ok((ids, weights))
@@ -1427,16 +1456,23 @@ pub(crate) fn stream_outputs(
 ) -> Result<Batch> {
     let Routes { ids, weights, .. } = routes;
     let s = cache.shape();
-    let mut bins = vec![Vec::new(); s.experts];
-    // A flattened route retains token (route / 10), rank (route % 10)
-    // and its original weight even when experts repeat across tokens.
-    for (route, &id) in ids.iter().enumerate() {
-        if owned.contains(&id) {
-            bins[id].push(route);
-        }
+    // The largest prefill has 4096 tokens and ten routes per token.
+    const {
+        assert!(MAX_PREFILL_BATCH * 10 <= u16::MAX as usize);
     }
+    let small = ids.len() <= 320;
+    let mut order = if small {
+        std::mem::take(&mut cache.decode.order)
+    } else {
+        Vec::new()
+    };
+    order.resize(ids.len(), 0);
+    let mut ends = [0u16; 513];
+    mxfp4::stream_order(ids, owned, &mut order, (&mut ends[1..]).try_into().unwrap());
+    let bin = |id: usize| &order[ends[id] as usize..ends[id + 1] as usize];
     if let Some(trace) = &mut stats.trace {
-        for (id, bin) in bins.iter().enumerate().filter(|(_, bin)| !bin.is_empty()) {
+        for id in (0..s.experts).filter(|&id| !bin(id).is_empty()) {
+            let bin = bin(id);
             trace.push((
                 b as u8,
                 id as u16,
@@ -1452,35 +1488,46 @@ pub(crate) fn stream_outputs(
         mxfp4::Wide::default(),
     ));
     stats.activations += (ids.len() * s.hidden) as u64;
-    cache.stream(b, &w.experts, &bins, stats, cancel, |id, up, down| {
-        let jobs: Vec<_> = bins[id]
-            .chunks(mxfp4::GROUP)
-            .map(|group| mxfp4::Expert {
-                up,
-                down,
-                inputs: group.iter().map(|&i| &x[i / 10]).collect(),
-            })
-            .collect();
-        // Only single-group jobs overlap. Never hold a lock across Rayon work.
-        let mut wide = if jobs.len() > 1 {
-            std::mem::take(&mut results_by_route.lock().unwrap().2)
-        } else {
-            mxfp4::Wide::default()
-        };
-        let mut timing = Stats::default();
-        let (results, zeros) = mxfp4::evaluate(&mut wide, &jobs, s, &mut timing);
-        let mut collected = results_by_route.lock().unwrap();
-        let (outputs, total, workspace) = &mut *collected;
-        if jobs.len() > 1 {
-            *workspace = wide;
-        }
-        total.expert_decode_ns += timing.expert_decode_ns;
-        total.expert_act_ns += timing.expert_act_ns;
-        for (&i, row) in bins[id].iter().zip(results.into_iter().flatten()) {
-            outputs[i] = row;
-        }
-        zeros
-    })?;
+    let result = cache.stream(
+        b,
+        &w.experts,
+        &ends[..=s.experts],
+        stats,
+        cancel,
+        |id, up, down| {
+            let jobs: Vec<_> = bin(id)
+                .chunks(mxfp4::GROUP)
+                .map(|group| mxfp4::Expert {
+                    up,
+                    down,
+                    inputs: group.iter().map(|&i| &x[i / 10]).collect(),
+                })
+                .collect();
+            // Only single-group jobs overlap. Never hold a lock across Rayon work.
+            let mut wide = if jobs.len() > 1 {
+                std::mem::take(&mut results_by_route.lock().unwrap().2)
+            } else {
+                mxfp4::Wide::default()
+            };
+            let mut timing = Stats::default();
+            let (results, zeros) = mxfp4::evaluate(&mut wide, &jobs, s, &mut timing);
+            let mut collected = results_by_route.lock().unwrap();
+            let (outputs, total, workspace) = &mut *collected;
+            if jobs.len() > 1 {
+                *workspace = wide;
+            }
+            total.expert_decode_ns += timing.expert_decode_ns;
+            total.expert_act_ns += timing.expert_act_ns;
+            for (&i, row) in bin(id).iter().zip(results.into_iter().flatten()) {
+                outputs[i] = row;
+            }
+            zeros
+        },
+    );
+    if small {
+        cache.decode.order = order;
+    }
+    result?;
     let (outputs, timing, _) = results_by_route.into_inner().unwrap();
     stats.expert_decode_ns += timing.expert_decode_ns;
     stats.expert_act_ns += timing.expert_act_ns;
@@ -1545,7 +1592,15 @@ fn moe(
     type PendingRoutes = (Vec<usize>, Vec<f32>, Option<crate::cache::Pending>);
     let route = |cache: &mut Cache, stats: &mut Stats| -> Result<PendingRoutes> {
         let start = Instant::now();
-        let (ids, weights) = route(w, &input, cache, b, resident_only)?;
+        let (ids, weights) = if r.len() <= 8 {
+            let mut router = std::mem::take(&mut cache.decode.router);
+            let routes = std::mem::take(&mut cache.decode.routes);
+            let result = route_into(w, &input, cache, b, resident_only, routes, &mut router);
+            cache.decode.router = router;
+            result?
+        } else {
+            route(w, &input, cache, b, resident_only)?
+        };
         if b < 40 {
             stats.router_ns += start.elapsed().as_nanos();
         }
@@ -1572,11 +1627,12 @@ fn moe(
                     stats: &mut Stats,
                     routes: Result<PendingRoutes>,
                     latent: Batch,
-                    mut resident: Option<Batch>|
+                    resident: bool|
      -> Result<Option<Batch>> {
         let (ids, weights, pending) = routes?;
         // With no resident mass the shared expert alone supplies the draft.
         if ids.is_empty() {
+            cache.decode.routes = (ids, weights);
             return Ok(None);
         }
         let sum = if r.len() > 8 {
@@ -1594,7 +1650,7 @@ fn moe(
                 None,
             )?
         } else {
-            let mut sum = vec![vec![0.; latent[0].len()]; r.len()];
+            cache.decode.reset_sum(r.len());
             let mut pending = pending;
             for (index, group) in ids.chunks(chunk).enumerate() {
                 let offset = index * chunk;
@@ -1602,29 +1658,37 @@ fn moe(
                     pending = cache.submit(b, &w.experts, group, stats)?;
                 }
                 let rows = &latent[offset / 10..(offset + group.len()).div_ceil(10)];
-                let outputs = if let Some(mut outputs) = resident.take() {
-                    if let Some(reads) = pending.take() {
-                        let cold = reads.cold;
-                        finish(cache, reads, stats)?;
-                        let x = expert_inputs(rows, compact, stats);
-                        evaluate_routes(cache, b, group, &x, stats, cold, &mut outputs);
-                    }
-                    outputs
-                } else {
-                    routed(cache, b, group, rows, compact, stats, pending.take())?
-                };
-                for (i, y) in outputs.into_iter().enumerate() {
+                let cold = pending.as_ref().map_or(0, |p| p.cold);
+                if !resident || index != 0 {
+                    evaluate_routes(cache, b, group, rows, compact, stats, !cold, 0);
+                }
+                if let Some(reads) = pending.take() {
+                    finish(cache, reads, stats)?;
+                    evaluate_routes(
+                        cache,
+                        b,
+                        group,
+                        rows,
+                        compact,
+                        stats,
+                        cold,
+                        group.len() - cold.count_ones() as usize,
+                    );
+                }
+                for i in 0..group.len() {
                     let route = offset + i;
-                    for (a, v) in sum[route / 10].iter_mut().zip(y) {
-                        *a += v * weights[route]
-                    }
+                    cache.decode.accumulate(route / 10, i, weights[route]);
                 }
             }
-            sum
+            cache.decode.routes = (ids, weights);
+            std::mem::take(&mut cache.decode.sum)
         };
         let sum = normalized(sum, &w.v["ffn_routed_norm"]);
         let start = Instant::now();
         let up = w.m["ffn_latent_up"].apply(&sum);
+        if r.len() <= 8 {
+            cache.decode.sum = sum;
+        }
         if b < 40 {
             stats.latent_proj_ns += start.elapsed().as_nanos();
         }
@@ -1643,15 +1707,22 @@ fn moe(
         let shortcut = || {
             let (routes, (latent, ns)) = rayon::join(|| route(cache, stats), latent_down);
             let ready = Instant::now();
-            let resident = routes.as_ref().ok().map(|(ids, _, pending)| {
+            let resident = routes.as_ref().is_ok_and(|(ids, _, pending)| {
                 let group = &ids[..chunk.min(ids.len())];
                 let cold = pending.as_ref().map_or(0, |p| p.cold);
-                let mut outputs = vec![vec![]; group.len()];
                 if cold.count_ones() as usize != group.len() {
-                    let x = expert_inputs(&latent[..group.len().div_ceil(10)], compact, stats);
-                    evaluate_routes(cache, b, group, &x, stats, !cold, &mut outputs);
+                    evaluate_routes(
+                        cache,
+                        b,
+                        group,
+                        &latent[..group.len().div_ceil(10)],
+                        compact,
+                        stats,
+                        !cold,
+                        0,
+                    );
                 }
-                outputs
+                true
             });
             (routes, latent, ns, ready, resident)
         };
@@ -1674,7 +1745,7 @@ fn moe(
         } else {
             rayon::join(|| route(cache, stats), mix)
         };
-        ((routes, latent, ns, Instant::now(), None), shared)
+        ((routes, latent, ns, Instant::now(), false), shared)
     };
     let up = evaluate(cache, stats, routes, latent, resident);
     let prep = ready.duration_since(start).as_nanos();
@@ -1716,27 +1787,21 @@ pub(crate) fn fleet_routed(
     owned: std::ops::Range<usize>,
 ) -> Batch {
     stats.activations += (ids.len() * cache.shape().hidden) as u64;
-
-    let order: Vec<_> = (0..ids.len())
-        .filter(|&i| owned.contains(&ids[i]))
-        .collect();
     let mut outputs = vec![vec![]; ids.len()];
-    evaluate_order(cache, b, ids, x, stats, order, &mut outputs);
-    outputs
-}
-
-fn evaluate_order(
-    cache: &Cache,
-    b: usize,
-    ids: &[usize],
-    x: &[mxfp4::Input<'_>],
-    stats: &mut Stats,
-    mut order: Vec<usize>,
-    outputs: &mut Batch,
-) {
-    order.sort_unstable_by_key(|&i| ids[i]);
+    let mut local = [0; 320];
+    let mut large;
+    let order = if ids.len() <= local.len() {
+        let n = mxfp4::scatter(ids, |i| owned.contains(&ids[i]), &mut local);
+        &local[..n]
+    } else {
+        large = (0..ids.len())
+            .filter(|&i| owned.contains(&ids[i]))
+            .collect::<Vec<_>>();
+        large.sort_unstable_by_key(|&i| ids[i]);
+        &large[..]
+    };
     if order.is_empty() {
-        return;
+        return outputs;
     }
     let groups: Vec<_> = order
         .chunk_by(|&i, &j| ids[i] == ids[j])
@@ -1757,7 +1822,9 @@ fn evaluate_order(
             outputs[i] = row
         }
     }
+    outputs
 }
+#[cfg(test)]
 pub(crate) fn routed(
     cache: &mut Cache,
     b: usize,
@@ -1768,14 +1835,23 @@ pub(crate) fn routed(
     pending: Option<crate::cache::Pending>,
 ) -> Result<Batch> {
     let cold = pending.as_ref().map_or(0, |p| p.cold);
-    let mut outputs = vec![vec![]; ids.len()];
-    let x = expert_inputs(latent, compact, stats);
-    evaluate_routes(cache, b, ids, &x, stats, !cold, &mut outputs);
+    evaluate_routes(cache, b, ids, latent, compact, stats, !cold, 0);
     if let Some(reads) = pending {
         finish(cache, reads, stats)?;
-        evaluate_routes(cache, b, ids, &x, stats, cold, &mut outputs);
+        evaluate_routes(
+            cache,
+            b,
+            ids,
+            latent,
+            compact,
+            stats,
+            cold,
+            ids.len() - cold.count_ones() as usize,
+        );
     }
-    Ok(outputs)
+    Ok((0..ids.len())
+        .map(|i| cache.decode.row(i).to_vec())
+        .collect())
 }
 
 fn finish(cache: &mut Cache, reads: crate::cache::Pending, stats: &mut Stats) -> Result<()> {
@@ -1785,34 +1861,22 @@ fn finish(cache: &mut Cache, reads: crate::cache::Pending, stats: &mut Stats) ->
     Ok(())
 }
 
-fn expert_inputs<'a>(latent: &'a [Row], compact: bool, stats: &mut Stats) -> Vec<mxfp4::Input<'a>> {
-    let start = Instant::now();
-    let x: Vec<_> = latent
-        .iter()
-        .map(|v| mxfp4::Input::new(v, compact))
-        .collect();
-    stats.expert += start.elapsed();
-    x
-}
-
-// The mask selects route ranks, including every occurrence of repeated IDs.
+// The arena lock gives this pass exclusive ownership of the workspace.
+// Borrow the weights only for the duration of the synchronous dispatch.
+#[allow(clippy::too_many_arguments)]
 fn evaluate_routes(
-    cache: &Cache,
+    cache: &mut Cache,
     b: usize,
     ids: &[usize],
-    x: &[mxfp4::Input<'_>],
+    latent: &[Row],
+    compact: bool,
     stats: &mut Stats,
     mask: u128,
-    outputs: &mut Batch,
+    base: usize,
 ) {
-    let start = Instant::now();
-    let order: Vec<_> = (0..ids.len()).filter(|&i| mask & (1 << i) != 0).collect();
-    if order.is_empty() {
-        return;
-    }
-    stats.activations += (order.len() * cache.shape().hidden) as u64;
-    evaluate_order(cache, b, ids, x, stats, order, outputs);
-    stats.expert += start.elapsed();
+    let mut scratch = std::mem::take(&mut cache.decode);
+    scratch.run(cache, b, ids, latent, compact, mask, base, stats);
+    cache.decode = scratch;
 }
 
 pub(crate) struct Graph {
@@ -2260,22 +2324,30 @@ impl Graph {
             &root.v["output_norm"],
         )
     }
-    fn mtp_input(&mut self, tokens: &[u32], prev: &[Row]) -> Result<Batch> {
+    fn mtp_input<'a>(
+        &mut self,
+        tokens: &[u32],
+        prev: impl IntoIterator<Item = &'a Row>,
+    ) -> Result<Batch> {
         let w = &self.shared.plan.blocks[40].1;
         let v = &w.v;
         let mut input = vec![];
         for (&t, h) in tokens.iter().zip(prev) {
             let mut e = embedding(&mut self.embeddings, &self.shared.plan.root, t)?;
-            let mut h = h.clone();
             norm(&mut e, &v["nextn.enorm"], None);
-            norm(&mut h, &v["nextn.hnorm"], None);
-            e.extend(h);
+            let offset = e.len();
+            e.extend_from_slice(h);
+            norm(&mut e[offset..], &v["nextn.hnorm"], None);
             input.push(e);
         }
         Ok(w.m["nextn.eh_proj"].apply(&input))
     }
 
-    pub fn teacher_rows(&mut self, tokens: &[u32], prev: &[Row]) -> Result<Kv> {
+    pub fn teacher_rows<'a>(
+        &mut self,
+        tokens: &[u32],
+        prev: impl IntoIterator<Item = &'a Row>,
+    ) -> Result<Kv> {
         let x = self.mtp_input(tokens, prev)?;
         let w = &self.shared.plan.blocks[40].1;
         let a = normalized(x, &w.v["attn_norm"]);
@@ -2285,22 +2357,23 @@ impl Graph {
     }
 
     // Teacher forcing needs only the MTP input and its K/V projections.
-    pub fn mtp(
+    pub fn mtp<'a>(
         &mut self,
         cache: &mut Cache,
         tokens: &[u32],
-        prev: &[Row],
+        prev: impl IntoIterator<Item = &'a Row>,
         draft: bool,
     ) -> Result<Batch> {
         let mut x = self.mtp_input(tokens, prev)?;
         let w = &self.shared.plan.blocks[40].1;
         let v = &w.v;
-        let a = normalized(x.clone(), &v["attn_norm"]);
         let kv = &mut self.kv[40];
         if !draft {
+            let a = normalized(x, &v["attn_norm"]);
             kv.append(w, &crate::q8::Shared::new(&a));
             return Ok(vec![]);
         }
+        let a = normalized(x.clone(), &v["attn_norm"]);
         let r = normalized(x.clone(), &v["ffn_pre_exp_norm"]);
         let s = self.s;
         let y = moe(
@@ -2736,5 +2809,125 @@ fn mixer_channels_match_scalar_bits() {
             assert_eq!(out[j].to_bits(), sum.to_bits());
         }
         assert_eq!(bits(&state), bits(&reference));
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+#[ignore = "native eight-core dispatch benchmark"]
+fn nano_dispatch_bench() {
+    use std::hint::black_box;
+    fn measure(label: &str, mut run: impl FnMut()) {
+        for _ in 0..20 {
+            run();
+        }
+        let mut samples = [0; 1000];
+        for ns in &mut samples {
+            let start = Instant::now();
+            run();
+            *ns = start.elapsed().as_nanos();
+        }
+        samples.sort_unstable();
+        eprintln!(
+            "{label}: median {} ns, p95 {} ns",
+            samples[500], samples[950]
+        );
+    }
+    let cpus = sched::online_allowed_cpus();
+    let cpus = &cpus[..8];
+    let run = || {
+        let mut lanes = [0u32; 8];
+        measure("8 tiny tiles", || {
+            crate::dispatch::chunks(&mut lanes, 1, 1, |i, x| {
+                x[0] = black_box(i as u32);
+            })
+        });
+        let x = vec![vec![0.125; 256]];
+        let input = crate::q8::Shared::new(&x);
+        let mut bits = Vec::new();
+        for q5 in [false, true] {
+            let w = vec![0x31; 256 * 8 * if q5 { 22 } else { 18 }];
+            let mut buffers = Buffers::default();
+            let mut project = || {
+                if q5 {
+                    crate::q4::project::<true>(&input, &w, 256, &mut buffers)
+                } else {
+                    crate::q4::project::<false>(&input, &w, 256, &mut buffers)
+                }
+            };
+            measure(if q5 { "Q5" } else { "Q4" }, || {
+                black_box(project());
+            });
+            bits.extend(project().into_iter().flatten().map(f32::to_bits));
+        }
+        let s = Shape {
+            hidden: 256,
+            latent: 128,
+            ..crate::NANO
+        };
+        let mut cache = Cache::new(s, 10).unwrap();
+        let ids: Vec<_> = (0..10).collect();
+        for &id in &ids {
+            let mut w = vec![0x11 + id as u8; 34 * s.hidden * s.latent / 32];
+            let (up, down) = w.split_at_mut(17 * s.hidden * s.latent / 32);
+            for block in up.as_chunks_mut::<17>().0 {
+                block[0] = 124;
+            }
+            down[..s.hidden * s.latent / 32].fill(124);
+            cache.admit_hint(id, &w);
+        }
+        let x = vec![vec![0.25; s.latent]];
+        let mut stats = Stats::default();
+        measure("10 experts", || {
+            evaluate_routes(&mut cache, 0, &ids, &x, true, &mut stats, !0, 0)
+        });
+        for i in 0..10 {
+            bits.extend(cache.decode.row(i).iter().map(|v| v.to_bits()));
+        }
+        let n = s.heads * (4 * s.dk + 3 * s.dv);
+        let mut w = Weights::default();
+        w.v.insert("ssm_conv1d".into(), vec![0.1; 4 * n]);
+        let mut g = Gdp::default();
+        let delta = [Delta {
+            raw: vec![0.25; n],
+            decay: vec![0.95; s.heads],
+            beta: vec![0.3; s.heads * 3],
+        }];
+        let mut heads = Vec::new();
+        measure("GDP 24", || g.decode(&w, s, &delta, None, None, &mut heads));
+        bits.extend(heads.into_iter().map(f32::to_bits));
+        bits
+    };
+    let pool = |n| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(n)
+            .build()
+            .unwrap()
+    };
+    eprintln!("Rayon");
+    let rayon = pool(8);
+    rayon.broadcast(|ctx| sched::pin_current_thread(cpus[ctx.index()]).unwrap());
+    let reference = rayon.install(run);
+    drop(rayon);
+    eprintln!("sched");
+    let spin = pool(1);
+    spin.install(|| crate::dispatch::start(cpus).unwrap());
+    assert_eq!(reference, spin.install(run));
+    drop(spin);
+    for n in [10, 80, 320] {
+        let ids: Vec<_> = (0..n).map(|i| (i * 179 + i * i * 13) % 512).collect();
+        let mut order = [0; 320];
+        eprintln!("routes={n}");
+        measure("unstable", || {
+            for (i, x) in order[..n].iter_mut().enumerate() {
+                *x = i;
+            }
+            order[..n].sort_unstable_by_key(|&i| ids[i]);
+            black_box(&order);
+        });
+        measure("scatter", || {
+            mxfp4::scatter(&ids, |_| true, &mut order);
+            black_box(&order);
+        });
     }
 }

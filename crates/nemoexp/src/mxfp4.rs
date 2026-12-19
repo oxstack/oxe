@@ -874,6 +874,285 @@ fn up_rows(up: &[u8], stride: usize, inputs: &[&Input<'_>], a: &mut [&mut [f32]]
     }
 }
 
+// Decode has at most eight tokens and ten routes per token. Process 35
+// activations at a time so even dense activations fit the 2 MiB budget.
+const WAVE: usize = 35;
+const ROUTES: usize = 80;
+#[derive(Default)]
+pub(crate) struct DecodeScratch {
+    hidden: Vec<f32>,
+    active: Vec<(Vec<f32>, Vec<u32>)>,
+    blocks: [Vec<crate::q8::Block>; 8],
+    output: Vec<f32>,
+    slots: Vec<usize>,
+    pub sum: crate::Batch,
+    spare: crate::Batch,
+    pub routes: (Vec<usize>, crate::Row),
+    pub router: (crate::Row, Vec<usize>),
+    pub order: Vec<usize>,
+}
+
+impl DecodeScratch {
+    pub fn new(s: crate::Shape) -> Self {
+        assert!(
+            s.hidden <= crate::NANO.hidden && s.latent <= crate::NANO.latent && s.experts <= 512
+        );
+        Self {
+            hidden: vec![0.; WAVE * s.hidden],
+            active: (0..WAVE)
+                .map(|_| (vec![0.; s.hidden], vec![0; s.hidden / 32]))
+                .collect(),
+            blocks: std::array::from_fn(|_| Vec::with_capacity(s.latent / 32)),
+            output: vec![0.; ROUTES * s.latent],
+            slots: vec![0; ROUTES],
+            sum: vec![vec![0.; s.latent]; 8],
+            spare: Vec::with_capacity(8),
+            routes: (Vec::with_capacity(ROUTES), Vec::with_capacity(ROUTES)),
+            router: (
+                Vec::with_capacity(8 * s.experts),
+                Vec::with_capacity(s.experts),
+            ),
+            order: Vec::with_capacity(320),
+        }
+    }
+
+    pub fn reset_sum(&mut self, n: usize) {
+        while self.sum.len() > n {
+            self.spare.push(self.sum.pop().unwrap());
+        }
+        while self.sum.len() < n {
+            self.sum.push(self.spare.pop().unwrap());
+        }
+        for row in &mut self.sum {
+            row.fill(0.);
+        }
+    }
+    pub fn accumulate(&mut self, token: usize, rank: usize, weight: f32) {
+        let width = self.sum[token].len();
+        let offset = self.slots[rank] * width;
+        for (a, &v) in self.sum[token]
+            .iter_mut()
+            .zip(&self.output[offset..][..width])
+        {
+            *a += v * weight;
+        }
+    }
+
+    #[cfg(test)]
+    pub fn row(&self, rank: usize) -> &[f32] {
+        let width = self.output.len() / ROUTES;
+        &self.output[self.slots[rank] * width..][..width]
+    }
+
+    // The second (cold) pass appends after the resident rows. Original
+    // rank is always used for the final weighted reduction.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run(
+        &mut self,
+        cache: &crate::cache::Cache,
+        b: usize,
+        ids: &[usize],
+        latent: &[crate::Row],
+        compact: bool,
+        mask: u128,
+        base: usize,
+        stats: &mut crate::stats::Stats,
+    ) {
+        let start = std::time::Instant::now();
+        let mut order = [0; ROUTES];
+        let len = scatter(ids, |i| mask & (1 << i) != 0, &mut order);
+        if len == 0 {
+            return;
+        }
+        let s = cache.shape();
+        let inputs: [Input; 8] = std::array::from_fn(|i| {
+            let x = latent.get(i).map_or(&[][..], Vec::as_slice);
+            let mut blocks = std::mem::take(&mut self.blocks[i]);
+            blocks.clear();
+            if compact {
+                blocks.extend(x.as_chunks::<32>().0.iter().map(crate::q8::Block::quant));
+            }
+            Input { x, blocks }
+        });
+        stats.activations += (len * s.hidden) as u64;
+        for (i, &rank) in order[..len].iter().enumerate() {
+            self.slots[rank] = base + i;
+        }
+        let stride = s.latent / 32 * 17;
+        for (wave, ranks) in order[..len].chunks(WAVE).enumerate() {
+            let begin = std::time::Instant::now();
+            let n = ranks.len();
+            let weights: [_; WAVE] = std::array::from_fn(|i| {
+                ranks
+                    .get(i)
+                    .map(|&r| cache.weights(b, ids[r]))
+                    .unwrap_or_default()
+            });
+            let hidden = &mut self.hidden[..n * s.hidden];
+            // Lay repeated experts out tile-first so a worker loads the
+            // weight tile once for up to eight inputs. The usual single
+            // token uses contiguous rows with independent work per expert.
+            let shared = ranks.windows(2).any(|r| ids[r[0]] == ids[r[1]]);
+            if shared {
+                crate::dispatch::chunks(hidden, n * 32, 1, |i, dst| {
+                    let mut rows = dst.as_chunks_mut::<32>().0.iter_mut();
+                    let mut first = 0;
+                    for group in ranks
+                        .chunk_by(|&a, &b| ids[a] == ids[b])
+                        .flat_map(|g| g.chunks(8))
+                    {
+                        let up = &weights[first].0[i * 32 * stride..][..32 * stride];
+                        let x: [_; 8] = std::array::from_fn(|j| {
+                            &inputs[group.get(j).copied().unwrap_or(0) / 10]
+                        });
+                        let mut y: [&mut [f32]; 8] = std::array::from_fn(|j| {
+                            if j < group.len() {
+                                rows.next().unwrap().as_mut_slice()
+                            } else {
+                                &mut []
+                            }
+                        });
+                        up_rows(up, stride, &x[..group.len()], &mut y[..group.len()]);
+                        first += group.len();
+                    }
+                });
+            } else {
+                let tile = if s.hidden.is_multiple_of(ROWS) {
+                    ROWS
+                } else {
+                    32
+                };
+                crate::dispatch::chunks(hidden, tile, 1, |i, dst| {
+                    let lane = i * tile / s.hidden;
+                    let offset = i * tile % s.hidden;
+                    let up = &weights[lane].0[offset * stride..][..tile * stride];
+                    up_rows(up, stride, &[&inputs[ranks[lane] / 10]], &mut [dst]);
+                });
+            }
+            stats.expert_decode_ns += begin.elapsed().as_nanos();
+            let begin = std::time::Instant::now();
+            let active = &mut self.active[..n];
+            crate::dispatch::chunks(active, 1, 1, |i, slot| {
+                // Repeated experts produce interleaved tiles. Gather only
+                // those lanes so W2 can read contiguous rows and masks.
+                let (row, masks) = &mut slot[0];
+                for (tile, mask) in masks.iter_mut().enumerate() {
+                    let offset = if shared {
+                        (tile * n + i) * 32
+                    } else {
+                        i * s.hidden + tile * 32
+                    };
+                    let values = &hidden[offset..][..32];
+                    if shared {
+                        row[tile * 32..][..32].copy_from_slice(values);
+                    }
+                    *mask = activity(values);
+                }
+            });
+            stats.zeros += active
+                .iter()
+                .flat_map(|(_, masks)| masks)
+                .map(|m| u64::from(m.count_zeros()))
+                .sum::<u64>();
+            let out = &mut self.output[(base + wave * WAVE) * s.latent..][..n * s.latent];
+            let width = strip_width(n);
+            let width = if s.latent.is_multiple_of(width) {
+                width
+            } else {
+                32
+            };
+            crate::dispatch::chunks(out, width, 1, |i, dst| {
+                let lane = i * width / s.latent;
+                let (scales, codes) = weights[lane].1.split_at(s.hidden * s.latent / 32);
+                strip(
+                    s.latent,
+                    scales,
+                    codes,
+                    if shared {
+                        &active[lane].0
+                    } else {
+                        &hidden[lane * s.hidden..][..s.hidden]
+                    },
+                    &active[lane].1,
+                    i * width % s.latent,
+                    dst,
+                );
+            });
+            stats.expert_act_ns += begin.elapsed().as_nanos();
+        }
+        for (slot, input) in self.blocks.iter_mut().zip(inputs) {
+            *slot = input.blocks;
+        }
+        stats.expert += start.elapsed();
+    }
+}
+
+// Stable scatter by expert, then ascending token/rank. Prefixes fit u16
+// for both the resident window and the 32-token streaming window.
+pub(crate) fn scatter(
+    ids: &[usize],
+    include: impl Fn(usize) -> bool,
+    order: &mut [usize],
+) -> usize {
+    // A full single-token route fits in ten lanes. Count smaller keys
+    // directly to avoid clearing 512 buckets. Low bits break ties by
+    // rank, so repeated IDs have exactly the same order as the scatter.
+    if ids.len() == 10 && (0..10).all(&include) {
+        let keys: [u16; 10] = std::array::from_fn(|i| {
+            assert!(ids[i] < 512);
+            (ids[i] as u16) << 4 | i as u16
+        });
+        let mut slots = [0u16; 10];
+        for key in keys {
+            for i in 0..10 {
+                slots[i] += u16::from(keys[i] > key);
+            }
+        }
+        for (i, slot) in slots.into_iter().enumerate() {
+            order[usize::from(slot)] = i;
+        }
+        return 10;
+    }
+    scatter_into(ids, include, order, &mut [0; 512])
+}
+
+// After the scatter each cursor is the exclusive end of its bucket.
+pub(crate) fn stream_order(
+    ids: &[usize],
+    owned: std::ops::Range<usize>,
+    order: &mut [usize],
+    ends: &mut [u16; 512],
+) {
+    scatter_into(ids, |i| owned.contains(&ids[i]), order, ends);
+}
+
+fn scatter_into(
+    ids: &[usize],
+    include: impl Fn(usize) -> bool,
+    order: &mut [usize],
+    next: &mut [u16; 512],
+) -> usize {
+    assert!(ids.len() <= u16::MAX as usize);
+    next.fill(0);
+    for (i, &id) in ids.iter().enumerate() {
+        if include(i) {
+            next[id] += 1;
+        }
+    }
+    let mut end = 0;
+    for count in next.iter_mut() {
+        let n = *count;
+        *count = end;
+        end += n;
+    }
+    for (i, &id) in ids.iter().enumerate() {
+        if include(i) {
+            order[next[id] as usize] = i;
+            next[id] += 1;
+        }
+    }
+    end as usize
+}
 struct Hidden<'a> {
     values: crate::Batch,
     masks: &'a mut [u32],
@@ -1519,6 +1798,83 @@ mod tests {
             .collect()
     }
     #[test]
+    fn scatter_preserves_expert_and_token_order() {
+        let mut out = [0; 320];
+        for n in [0, 1, 10, 16, 17, 80, 320] {
+            let ids: Vec<_> = (0..n).map(|i| [511, 0, 63, 64, 64, 1, 9][i % 7]).collect();
+            let mut reference: Vec<_> = (0..n).filter(|i| i % 3 != 1).collect();
+            reference.sort_by_key(|&i| ids[i]);
+            let len = scatter(&ids, |i| i % 3 != 1, &mut out);
+            assert_eq!(&out[..len], reference);
+            let mut all: Vec<_> = (0..n).collect();
+            all.sort_by_key(|&i| ids[i]);
+            assert_eq!(scatter(&ids, |_| true, &mut out), n);
+            assert_eq!(&out[..n], all);
+            let mut ends = [0; 512];
+            stream_order(&ids, 0..512, &mut out, &mut ends);
+            let mut begin = 0;
+            for (id, end) in ends.into_iter().enumerate() {
+                assert!(out[begin..end as usize]
+                    .iter()
+                    .copied()
+                    .eq((0..n).filter(|&i| ids[i] == id)));
+                begin = end as usize;
+            }
+            assert_eq!(begin, n);
+        }
+    }
+
+    #[test]
+    fn resident_capacity_is_stable() {
+        let s = crate::Shape {
+            hidden: 64,
+            latent: 32,
+            ..crate::NANO
+        };
+        let mut cache = crate::cache::Cache::new(s, 10).unwrap();
+        for id in 0..10 {
+            cache.admit_hint(id, &vec![0x11; s.hidden * s.latent / 32 * 34]);
+        }
+        let mut ws = DecodeScratch::new(s);
+        let capacity = |w: &DecodeScratch| {
+            (
+                w.hidden.capacity(),
+                w.output.capacity(),
+                w.slots.capacity(),
+                w.active
+                    .iter()
+                    .map(|(row, masks)| row.capacity() + masks.capacity())
+                    .sum::<usize>(),
+                w.blocks.each_ref().map(Vec::capacity),
+                w.sum.capacity(),
+                w.spare.capacity(),
+                w.sum
+                    .iter()
+                    .chain(&w.spare)
+                    .map(Vec::capacity)
+                    .sum::<usize>(),
+            )
+        };
+        let before = capacity(&ws);
+        let ids: Vec<_> = (0..80).map(|i| i % 10).collect();
+        let rows = vec![vec![0.5; s.latent]; 8];
+        for n in [1, 8, 3, 1, 8] {
+            ws.reset_sum(n);
+            ws.run(
+                &cache,
+                0,
+                &ids[..n * 10],
+                &rows[..n],
+                true,
+                !0,
+                0,
+                &mut Default::default(),
+            );
+            assert_eq!(capacity(&ws), before);
+        }
+    }
+
+    #[test]
     fn routed_matches_nested_experts_bitwise() {
         // Cross both task boundaries, leaving short final chunks.
         let s = crate::Shape {
@@ -1544,7 +1900,7 @@ mod tests {
             packed.store(&mut data[half..]);
             cache.admit_hint(id, &data);
         }
-        for (width, unique) in [(1, 10), (4, 40), (4, 13)] {
+        for (width, unique) in [(1, 10), (4, 40), (4, 13), (8, 10), (8, 37)] {
             let ids: Vec<_> = (0..10 * width).map(|i| i * 7 % unique).collect();
             let x: crate::Batch = (0..width).map(|i| acts(s.latent, i * 35)).collect();
             for compact in [false, true] {
