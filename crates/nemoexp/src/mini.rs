@@ -3184,3 +3184,119 @@ fn prefix_legacy_corruption_fallback_and_lru() {
     }
     assert!(legacy.exists());
 }
+
+#[test]
+fn greedy_head_every_rejection() {
+    let dir = tempfile::tempdir().unwrap();
+    // Repeat the vocabulary across multiple parallel panels. Every
+    // winner has duplicates at larger indices, including the all-zero tie.
+    let mut tensors = fixtures().0;
+    let shape = Shape { vocab: 256, ..S };
+    for key in ["tok_embeddings.weight", "output.weight"] {
+        let (dims, _, data) = tensors.get_mut(key).unwrap();
+        dims[0] = shape.vocab;
+        *data = data.repeat(shape.vocab / S.vocab);
+    }
+    write_st(dir.path(), tensors);
+    let (files, desc) = weights::Files::open(dir.path()).unwrap();
+    for mode in [Bf16, Q8, Q4HadHead, Q45Had] {
+        let plan = files.plan(&desc, shape, true, mode).unwrap();
+        let head = &plan.root.m["output"];
+        let mut buffers = weights::Buffers::default();
+        for width in (2..=8).chain([16, 24]) {
+            let h: Batch = (0..width)
+                .map(|lane| {
+                    (0..S.d)
+                        .map(|j| {
+                            if lane == 0 {
+                                0.
+                            } else {
+                                ((lane * 13 + j * 29) % 37) as f32 - 19.
+                            }
+                        })
+                        .collect()
+                })
+                .collect();
+            let input = crate::q8::Shared::new(&h);
+            let full = head.shared(&input);
+            let winners: Vec<_> = full.iter().map(|r| winner(r)).collect();
+            assert_eq!(winners[0], 0);
+            assert!(full.iter().flatten().any(|&x| x < 0.));
+            for keep in 1..=width {
+                let mut draft = winners[..width - 1].to_vec();
+                if keep < width {
+                    if keep % 2 == 1 {
+                        draft[keep - 1] += S.vocab as u32;
+                    } else {
+                        draft[keep - 1] ^= 1;
+                    }
+                }
+                let rows = head.verify(&input, &draft, &mut buffers);
+                assert_eq!(rows.len(), keep, "{mode:?} width={width}");
+                for (lane, row) in rows.into_iter().enumerate() {
+                    assert_eq!(winner(&row), winners[lane]);
+                    assert_eq!(bits(&row), bits(&full[lane]));
+                    buffers.recycle(row);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn mtp_q4_only_changes_draft_projections() {
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    let build = |enabled| {
+        let (files, desc) = weights::Files::open_with_mtp(dir.path(), enabled).unwrap();
+        let plan = files.plan(&desc, S, true, Q8).unwrap();
+        assert_eq!(plan.bytes, files.plan(&desc, S, false, Q8).unwrap().bytes);
+        plan
+    };
+    let default = build(false);
+    let compact = build(true);
+    assert!(compact.bytes < default.bytes);
+    assert_ne!(compact.fingerprint, default.fingerprint);
+    weights::assert_mtp_policies(&default, &compact);
+    let engine = |plan| {
+        Engine::new(
+            (plan, 464),
+            S,
+            32,
+            INITIAL_DEPTH,
+            pool(&[]).unwrap(),
+            false,
+            || Some(u64::MAX),
+        )
+        .unwrap()
+    };
+    let mut plain = engine(default);
+    let mut spec = engine(compact);
+    let prompt = [1, 3, 4, 6];
+    let initial = plain.prefill(&prompt).unwrap();
+    assert_eq!(bits(&initial), bits(&spec.prefill(&prompt).unwrap()));
+    let mut token = winner(&initial);
+    for _ in 0..3 {
+        let (extra, rows) = spec.burst(token, &[], 3).unwrap();
+        for (i, row) in rows.iter().enumerate() {
+            let target = plain.decode(token).unwrap();
+            assert_eq!(bits(row), bits(&target));
+            token = winner(&target);
+            if i < extra.len() {
+                assert_eq!(extra[i], token);
+            }
+        }
+    }
+}
+
+#[test]
+fn greedy_head_rejects_nonfinite_logits() {
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    let mut engine = model(dir.path(), 80, Bf16);
+    let mut h = vec![vec![1.; S.d]; 3];
+    h[0][0] = f32::NAN;
+    let error = engine.head(&h, false).unwrap_err();
+    assert_eq!(error, "nonfinite Nano logits");
+    assert_eq!(engine.project_head(&h, false, &[1, 0]).unwrap_err(), error);
+}

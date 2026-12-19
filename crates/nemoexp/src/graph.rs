@@ -370,6 +370,57 @@ fn normalized_keys(s: Shape, qk: &[f32], h: usize) -> [[f32; crate::NANO.dk]; 4]
     }
     keys
 }
+// Worker indices follow the dedicated pool's CPU list. Broadcast dispatches
+// exactly once per worker, unlike a parallel iterator with work stealing.
+// Each mutex hands off disjoint slices to one worker, with no shared writes.
+fn static_heads<const N: usize>(
+    state: &mut [f32],
+    heads: &mut [f32],
+    count: usize,
+    mut stripes: [&mut [f32]; N],
+    run: impl Fn(usize, &mut [f32], &mut [f32], [&mut [f32]; N]) + Sync,
+) {
+    let workers = rayon::current_num_threads().min(count);
+    let size = state.len() / count;
+    let width = heads.len() / count;
+    let strides = stripes.each_ref().map(|stripe| stripe.len() / count);
+    let mut remaining = (state, heads);
+    let mut ranges = Vec::with_capacity(workers);
+    for i in 0..workers {
+        let first = i * count / workers;
+        let len = (i + 1) * count / workers - first;
+        let (states, rest) = remaining.0.split_at_mut(len * size);
+        let (outputs, tail) = remaining.1.split_at_mut(len * width);
+        let mut widths = strides.into_iter();
+        let parts = stripes.each_mut().map(|stripe| {
+            let stride = widths.next().unwrap();
+            stripe
+                .split_off_mut(..len * stride)
+                .unwrap()
+                .chunks_exact_mut(stride)
+        });
+        ranges.push(std::sync::Mutex::new(Some((first, states, outputs, parts))));
+        remaining = (rest, tail);
+    }
+    rayon::broadcast(|ctx| {
+        if let Some(range) = ranges.get(ctx.index()) {
+            let (first, states, outputs, mut parts) = range.lock().unwrap().take().unwrap();
+            for (i, (state, output)) in states
+                .chunks_exact_mut(size)
+                .zip(outputs.chunks_exact_mut(width))
+                .enumerate()
+            {
+                run(
+                    first + i,
+                    state,
+                    output,
+                    parts.each_mut().map(|part| part.next().unwrap()),
+                );
+            }
+        }
+    });
+}
+
 fn scan(
     s: Shape,
     state: &mut [f32],
@@ -378,34 +429,29 @@ fn scan(
     alpha: &Batch,
     beta: &Batch,
 ) {
-    let rows = alpha.len();
     let n = s.heads * (4 * s.dk + 3 * s.dv);
-    state
-        .par_chunks_mut(s.dk * s.dv)
-        .zip(heads.par_chunks_mut(rows * s.dv))
-        .enumerate()
-        .for_each(|(h, (state, output))| {
-            for (t, (row, out)) in mixed
-                .chunks_exact(n)
-                .zip(output.chunks_exact_mut(s.dv))
-                .enumerate()
-            {
-                let (qk, val) = row.split_at(4 * s.heads * s.dk);
-                let keys = normalized_keys(s, qk, h);
-                decay_project(state, alpha[t][h], &keys[0], out);
-                let mut diff = [0.; crate::NANO.dv];
-                for i in 0..3 {
-                    let j = i * s.heads + h;
-                    for ((d, &p), v) in diff.iter_mut().zip(out.iter()).zip(&val[j * s.dv..]) {
-                        *d = (v - p) * beta[t][j];
-                    }
-                    reflect_project(state, &keys[i], &diff, &keys[i + 1], out);
+    static_heads(state, heads, s.heads, [], |h, state, output, _| {
+        for (t, (row, out)) in mixed
+            .chunks_exact(n)
+            .zip(output.chunks_exact_mut(s.dv))
+            .enumerate()
+        {
+            let (qk, val) = row.split_at(4 * s.heads * s.dk);
+            let keys = normalized_keys(s, qk, h);
+            decay_project(state, alpha[t][h], &keys[0], out);
+            let mut diff = [0.; crate::NANO.dv];
+            for i in 0..3 {
+                let j = i * s.heads + h;
+                for ((d, &p), v) in diff.iter_mut().zip(out.iter()).zip(&val[j * s.dv..]) {
+                    *d = (v - p) * beta[t][j];
                 }
-                for x in out {
-                    *x /= (s.dk as f32).sqrt();
-                }
+                reflect_project(state, &keys[i], &diff, &keys[i + 1], out);
             }
-        });
+            for x in out {
+                *x /= (s.dk as f32).sqrt();
+            }
+        }
+    });
 }
 /// One independent recurrence per batch row. KV is append-only until commit.
 pub(crate) struct Peer<'a> {
@@ -569,33 +615,45 @@ impl Gdp {
         self.state.resize(s.heads * s.dk * s.dv, 0.);
         let kernel = &w.v["ssm_conv1d"];
 
-        let (conv, oldest) = base.map_or((&self.conv, self.oldest), |g| (&g.conv, g.oldest));
+        let oldest = base.map_or(self.oldest, |g| g.oldest);
+        // Three physical ring slots, each with four key and three value
+        // stripes. Hand each worker the same heads in all 21 stripes.
+        let mut history = self.conv.as_mut_slice();
+        let stripes: [_; 21] = std::array::from_fn(|i| {
+            let channels = if i % 7 < 4 { s.dk } else { s.dv };
+            history.split_off_mut(..s.heads * channels).unwrap()
+        });
         let scales = gate.map(|_| &w.v["ssm_norm"]);
         let size = s.dk * s.dv;
         heads.resize(s.heads * s.dv * deltas.len(), 0.);
-        self.state
-            .par_chunks_mut(size)
-            .zip(heads.par_chunks_mut(s.dv * deltas.len()))
-            .enumerate()
-            .for_each(|(h, (state, output))| {
+        static_heads(
+            &mut self.state,
+            heads,
+            s.heads,
+            stripes,
+            |h, state, output, history| {
                 // A single head's working set, independent of batch length.
                 let mut keys = [[0.; crate::NANO.dk]; 4];
                 let mut diff = [0.; crate::NANO.dv];
                 for (t, (delta, out)) in
                     deltas.iter().zip(output.chunks_exact_mut(s.dv)).enumerate()
                 {
-                    let input = [t, t + 1, t + 2, t + 3].map(|i| {
-                        if i < 3 {
-                            &conv[(oldest + i) % 3 * n..][..n]
-                        } else {
-                            &deltas[i - 3].raw[..]
-                        }
-                    });
-                    let mix = |offset: usize, dst: &mut [f32]| {
-                        conv_row(input.map(|r| &r[offset..]), &kernel[4 * offset..], dst);
+                    let mix = |stripe: usize, offset: usize, dst: &mut [f32]| {
+                        let input = [t, t + 1, t + 2, t + 3].map(|i| {
+                            if i < 3 {
+                                let slot = (oldest + i) % 3;
+                                match base {
+                                    Some(g) => &g.conv[slot * n + offset..],
+                                    None => &history[slot * 7 + stripe][..],
+                                }
+                            } else {
+                                &deltas[i - 3].raw[offset..]
+                            }
+                        });
+                        conv_row(input, &kernel[4 * offset..], dst);
                     };
                     for (key, index) in keys.iter_mut().zip([1, 2, 3, 0]) {
-                        mix((index * s.heads + h) * s.dk, &mut key[..s.dk]);
+                        mix(index, (index * s.heads + h) * s.dk, &mut key[..s.dk]);
                     }
                     normalize_keys(&mut keys, s.dk);
                     if let Some(g) = base.filter(|_| t == 0) {
@@ -611,7 +669,7 @@ impl Gdp {
                     }
                     for i in 0..3 {
                         let j = i * s.heads + h;
-                        mix(4 * s.heads * s.dk + j * s.dv, &mut diff[..s.dv]);
+                        mix(4 + i, 4 * s.heads * s.dk + j * s.dv, &mut diff[..s.dv]);
                         for (d, &p) in diff.iter_mut().zip(out.iter()) {
                             *d = (*d - p) * delta.beta[j];
                         }
@@ -627,22 +685,29 @@ impl Gdp {
                         norm(out, &scales[h * s.dv..], None);
                     }
                 }
-            });
-        // A speculative scratch bank may contain unrelated history. Copy
-        // only surviving slots from the snapshot, preserving physical indices.
-        let keep = 3.min(deltas.len());
-        if let Some(g) = base {
-            self.oldest = g.oldest;
-            for i in keep..3 {
-                let start = (g.oldest + i) % 3 * n;
-                self.conv[start..][..n].copy_from_slice(&g.conv[start..][..n]);
-            }
-        }
-        self.oldest = (self.oldest + deltas.len()) % 3;
-        for (i, d) in deltas.iter().rev().take(keep).enumerate() {
-            let slot = (self.oldest + 2 - i) % 3;
-            self.conv[slot * n..][..n].copy_from_slice(&d.raw);
-        }
+                // Commit the last three inputs, including surviving snapshot
+                // slots when replaying a short prefix into a dirty scratch bank.
+                for (i, dst) in history.into_iter().enumerate() {
+                    let slot = i / 7;
+                    let stripe = i % 7;
+                    let offset = if stripe < 4 {
+                        (stripe * s.heads + h) * s.dk
+                    } else {
+                        4 * s.heads * s.dk + ((stripe - 4) * s.heads + h) * s.dv
+                    };
+                    let age = (oldest + deltas.len() + 2 - slot) % 3;
+                    let src = if age < deltas.len() {
+                        &deltas[deltas.len() - 1 - age].raw[offset..]
+                    } else if let Some(g) = base {
+                        &g.conv[slot * n + offset..]
+                    } else {
+                        continue;
+                    };
+                    dst.copy_from_slice(&src[..dst.len()]);
+                }
+            },
+        );
+        self.oldest = (oldest + deltas.len()) % 3;
     }
     fn run(
         &mut self,

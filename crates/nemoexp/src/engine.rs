@@ -699,17 +699,22 @@ impl NemoSession {
         }
     }
     fn head(&mut self, h: &Batch, draft: bool) -> Result<Batch> {
+        self.project_head(h, draft, &[])
+    }
+    fn project_head(&mut self, h: &Batch, draft: bool, proposals: &[u32]) -> Result<Batch> {
         let start = std::time::Instant::now();
         let (rows, buffers) = if draft {
             (self.draft_vocab, &mut self.draft_logits)
         } else {
             (self.graph.s.vocab, &mut self.logits)
         };
-        let y = self.graph.shared.plan.root.m["output"].project(
-            &crate::q8::Shared::new(h),
-            rows,
-            buffers,
-        );
+        let head = &self.graph.shared.plan.root.m["output"];
+        let input = crate::q8::Shared::new(h);
+        let y = if proposals.is_empty() || draft {
+            head.project(&input, rows, buffers)
+        } else {
+            head.verify(&input, proposals, buffers)
+        };
         self.graph.stats.head += start.elapsed();
         if y.iter().flatten().any(|v| !v.is_finite()) {
             return Err("nonfinite Nano logits".into());
@@ -1207,7 +1212,7 @@ impl NemoSession {
                 Some(&self.bank),
                 false,
             )
-            .and_then(|h| Ok((self.head(&h, false)?, h)));
+            .and_then(|h| Ok((self.project_head(&h, false, &t[1..])?, h)));
         let (mut rows, h) = match verified {
             Ok(v) => v,
             Err(e) => {

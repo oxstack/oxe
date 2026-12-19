@@ -2288,6 +2288,7 @@ impl Host {
             "DSP_LIBRARY_PATH",
             "OXE_FAIR_QUANTUM_MS",
             "OXE_NEMO_DENSE_QUANT",
+            "OXE_NEMO_MTP_Q4",
             "OXE_NEMO_HMX_PREFILL",
             "OXE_NEMO_PREFILL_BATCH",
             "OXE_NEMO_IO_CPUS",
