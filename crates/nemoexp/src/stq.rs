@@ -180,7 +180,16 @@ fn accumulate(sum: &mut [f32; 4], dots: &[i32; 4], scales: &[f32; 4], factor: f3
     }
 }
 
+// One row per routed rank. Keep the rotated down inputs separate so
+// workers can read them while writing disjoint strips of the output.
+struct Down {
+    q: [[i8; 32]; NANO.hidden / 32],
+    factors: [f32; NANO.hidden / 32],
+    zeros: usize,
+}
+
 struct Scratch {
+    down: Vec<Down>,
     rows: Vec<f32>,
     q: Vec<[i8; 32]>,
     factors: Vec<f32>,
@@ -188,8 +197,15 @@ struct Scratch {
 }
 impl Scratch {
     fn new() -> Self {
-        let n = 8 * crate::NANO.hidden;
+        let n = 10 * NANO.hidden;
         Self {
+            down: (0..10)
+                .map(|_| Down {
+                    q: [[0; 32]; NANO.hidden / 32],
+                    factors: [0.; NANO.hidden / 32],
+                    zeros: 0,
+                })
+                .collect(),
             rows: vec![0.; n],
             q: vec![[0; 32]; n / 32],
             factors: vec![0.; n / 32],
@@ -207,6 +223,18 @@ impl Scratch {
     }
     fn project_rows<const M: usize>(&mut self, rate: Rate, w: &[u8], cols: usize) {
         let rows = w.len() / rate.tile() * 4 * 128 / cols;
+        self.prepare::<M>(cols);
+        Self::multiply::<M>(
+            rate,
+            w,
+            cols,
+            &self.q,
+            &self.factors,
+            &mut self.rows[..M * rows],
+        );
+    }
+
+    fn prepare<const M: usize>(&mut self, cols: usize) {
         for a in 0..M {
             let x = &mut self.rows[a * cols..][..cols];
             rotation::rotate(x);
@@ -217,6 +245,17 @@ impl Scratch {
                 self.q[k] = q.values;
             }
         }
+    }
+
+    fn multiply<const M: usize>(
+        rate: Rate,
+        w: &[u8],
+        cols: usize,
+        q: &[[i8; 32]],
+        factors: &[f32],
+        dst: &mut [f32],
+    ) {
+        let rows = dst.len() / M;
         for (i, group) in w.chunks_exact(cols / 128 * rate.tile()).enumerate() {
             let mut sum = [[0.; 4]; M];
             for (j, tile) in group.chunks_exact(rate.tile()).enumerate() {
@@ -226,24 +265,93 @@ impl Scratch {
                 for (b, block) in tile[8..].chunks_exact(rate.bytes()).enumerate() {
                     let mut dots = [[0; 4]; M];
                     let offset = (j * 4 + b) * M;
-                    dot(rate, block, &self.q[offset..][..M], &mut dots);
+                    dot(rate, block, &q[offset..][..M], &mut dots);
                     for a in 0..M {
-                        accumulate(&mut sum[a], &dots[a], &scales, self.factors[offset + a]);
+                        accumulate(&mut sum[a], &dots[a], &scales, factors[offset + a]);
                     }
                 }
             }
             for (a, v) in sum.iter().enumerate() {
-                self.rows[a * rows + i * 4..][..4].copy_from_slice(v);
+                dst[a * rows + i * 4..][..4].copy_from_slice(v);
             }
         }
     }
-    fn expert(&mut self, rate: Rate, w: &[u8], cols: usize, hidden: usize, m: usize) {
+    // The router emits ten distinct IDs for one token. Split both
+    // projections across output rows so even a 12-worker team stays busy.
+    fn decode(
+        &mut self,
+        jobs: &[(Rate, usize)],
+        arena: &[u8],
+        first: usize,
+        stats: &mut crate::stats::Stats,
+    ) {
+        let hidden = &mut self.rows[..jobs.len() * NANO.hidden];
+        let start = std::time::Instant::now();
+        crate::dispatch::chunks(hidden, 64, 1, |i, dst| {
+            let row = i * 64;
+            let (rate, pos) = jobs[row / NANO.hidden];
+            let stride = NANO.latent / 128 * rate.tile();
+            let offset = pos + row % NANO.hidden / 4 * stride;
+            Self::multiply::<1>(
+                rate,
+                &arena[offset..][..16 * stride],
+                NANO.latent,
+                &self.q,
+                &self.factors,
+                dst,
+            );
+            for v in dst {
+                *v = mxfp4::squared_relu(*v);
+            }
+        });
+        stats.expert_decode_ns += start.elapsed().as_nanos();
+        let start = std::time::Instant::now();
+        let down = &mut self.down[..jobs.len()];
+        let mut pairs = hidden
+            .as_chunks_mut::<{ NANO.hidden }>()
+            .0
+            .iter_mut()
+            .zip(down.iter_mut());
+        let mut inputs: [_; 10] = std::array::from_fn(|_| pairs.next());
+        crate::dispatch::chunks(&mut inputs[..jobs.len()], 1, 1, |_, slot| {
+            let (row, d) = slot[0].take().unwrap();
+            d.zeros = row.iter().filter(|&&x| x == 0.).count();
+            rotation::rotate(row);
+            for (j, v) in row.as_chunks::<32>().0.iter().enumerate() {
+                let block = crate::q8::Block::quant(v);
+                d.q[j] = block.values;
+                d.factors[j] = block.scale;
+            }
+        });
+        stats.zeros += down.iter().map(|d| d.zeros as u64).sum::<u64>();
+        let out = &mut self.outputs[first * NANO.latent..][..jobs.len() * NANO.latent];
+        crate::dispatch::chunks(out, 32, 1, |i, dst| {
+            let row = i * 32;
+            let rank = row / NANO.latent;
+            let (rate, pos) = jobs[rank];
+            let stride = NANO.hidden / 128 * rate.tile();
+            let offset = pos + length(rate) / 2 + row % NANO.latent / 4 * stride;
+            Self::multiply::<1>(
+                rate,
+                &arena[offset..][..8 * stride],
+                NANO.hidden,
+                &down[rank].q,
+                &down[rank].factors,
+                dst,
+            );
+        });
+        stats.expert_act_ns += start.elapsed().as_nanos();
+    }
+
+    fn expert(&mut self, rate: Rate, w: &[u8], cols: usize, hidden: usize, m: usize) -> u64 {
         let (up, down) = w.split_at(w.len() / 2);
         self.project(rate, up, cols, m);
         for x in &mut self.rows[..hidden * m] {
             *x = mxfp4::squared_relu(*x);
         }
+        let zeros = self.rows[..hidden * m].iter().filter(|&&x| x == 0.).count();
         self.project(rate, down, hidden, m);
+        zeros as u64
     }
 }
 
@@ -498,6 +606,84 @@ impl Store {
     }
 }
 impl Store {
+    fn lookup(
+        &mut self,
+        k: usize,
+        arena: &mut [u8],
+        ranks: usize,
+        stats: &mut crate::stats::Stats,
+    ) -> Result<(Rate, usize)> {
+        let hit = self.entries[k]
+            .as_ref()
+            .is_some_and(|e| e.resident.is_some());
+        let job = self.fetch(k, arena)?;
+        stats.routes += ranks as u64;
+        if hit {
+            stats.hits += ranks as u64;
+        } else {
+            stats.misses += 1;
+            if k / NANO.experts == 40 {
+                stats.mtp_misses += 1;
+            } else if stats.prefilling {
+                stats.prefill_misses += 1;
+            } else {
+                stats.decode_misses += 1;
+            }
+        }
+        Ok(job)
+    }
+
+    // Repeated experts share M4/M8 tiles across tokens. Also used as
+    // the serial reference for single-token decode in tests.
+    fn grouped(
+        &mut self,
+        arena: &mut [u8],
+        block: usize,
+        group: &[usize],
+        x: &[crate::Row],
+        stats: &mut crate::stats::Stats,
+    ) -> Result<()> {
+        let mut order: [usize; 80] = std::array::from_fn(|i| i);
+        let order = &mut order[..group.len()];
+        order.sort_unstable_by_key(|&i| group[i]);
+        for ranks in order.chunk_by(|&i, &j| group[i] == group[j]) {
+            let k = block * NANO.experts + group[ranks[0]];
+            let (rate, pos) = self.lookup(k, arena, ranks.len(), stats)?;
+            let mut remaining = ranks;
+            while !remaining.is_empty() {
+                let m = match remaining.len() {
+                    8 => 8,
+                    4.. => 4,
+                    _ => 1,
+                };
+                let (lanes, rest) = remaining.split_at(m);
+                remaining = rest;
+                let s = &mut self.scratch;
+                for (dst, &i) in s
+                    .rows
+                    .as_chunks_mut::<{ NANO.latent }>()
+                    .0
+                    .iter_mut()
+                    .zip(lanes)
+                {
+                    dst.copy_from_slice(&x[i / 10]);
+                }
+                stats.zeros += s.expert(
+                    rate,
+                    &arena[pos..pos + length(rate)],
+                    NANO.latent,
+                    NANO.hidden,
+                    m,
+                );
+                for (row, &i) in s.rows.as_chunks::<{ NANO.latent }>().0.iter().zip(lanes) {
+                    s.outputs[i * NANO.latent..][..NANO.latent].copy_from_slice(row);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn run(
         &mut self,
         arena: &mut [u8],
@@ -506,46 +692,35 @@ impl Store {
         weights: &[f32],
         latent: &[crate::Row],
         sum: &mut [crate::Row],
+        stats: &mut crate::stats::Stats,
     ) -> Result<()> {
         for (batch, x) in latent.chunks(8).enumerate() {
             let start = batch * 80;
             let group = &ids[start..][..x.len() * 10];
-            let mut order: [usize; 80] = std::array::from_fn(|i| i);
-            let order = &mut order[..group.len()];
-            order.sort_unstable_by_key(|&i| group[i]);
-            for ranks in order.chunk_by(|&i, &j| group[i] == group[j]) {
-                let k = block * NANO.experts + group[ranks[0]];
-                let (rate, pos) = self.fetch(k, arena)?;
-                let mut remaining = ranks;
-                while !remaining.is_empty() {
-                    let m = match remaining.len() {
-                        8 => 8,
-                        4.. => 4,
-                        _ => 1,
-                    };
-                    let (lanes, rest) = remaining.split_at(m);
-                    remaining = rest;
-                    let s = &mut self.scratch;
-                    for (dst, &i) in s
-                        .rows
-                        .as_chunks_mut::<{ NANO.latent }>()
-                        .0
-                        .iter_mut()
-                        .zip(lanes)
+            stats.activations += (group.len() * NANO.hidden) as u64;
+            if x.len() == 1 {
+                let s = &mut self.scratch;
+                s.rows[..NANO.latent].copy_from_slice(&x[0]);
+                s.prepare::<1>(NANO.latent);
+                // Finish all borrowed records before a miss can wrap the
+                // ring and overwrite one. Hits never move the FIFO cursor.
+                let mut jobs = [(Rate::Two, 0); 10];
+                let mut first = 0;
+                for (i, &id) in group.iter().enumerate() {
+                    let key = block * NANO.experts + id;
+                    if i > first
+                        && self.entries[key]
+                            .as_ref()
+                            .is_none_or(|e| e.resident.is_none())
                     {
-                        dst.copy_from_slice(&x[i / 10]);
+                        self.scratch.decode(&jobs[first..i], arena, first, stats);
+                        first = i;
                     }
-                    s.expert(
-                        rate,
-                        &arena[pos..pos + length(rate)],
-                        NANO.latent,
-                        NANO.hidden,
-                        m,
-                    );
-                    for (row, &i) in s.rows.as_chunks::<{ NANO.latent }>().0.iter().zip(lanes) {
-                        s.outputs[i * NANO.latent..][..NANO.latent].copy_from_slice(row);
-                    }
+                    jobs[i] = self.lookup(key, arena, 1, stats)?;
                 }
+                self.scratch.decode(&jobs[first..], arena, first, stats);
+            } else {
+                self.grouped(arena, block, group, x, stats)?;
             }
             for (i, row) in self
                 .scratch

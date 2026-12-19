@@ -537,6 +537,7 @@ impl Cache {
         weights: &[f32],
         latent: &[crate::Row],
         reuse: bool,
+        stats: &mut crate::stats::Stats,
     ) -> Result<crate::Batch> {
         let mut sum = if reuse {
             self.decode.reset_sum(latent.len());
@@ -544,13 +545,15 @@ impl Cache {
         } else {
             vec![vec![0.; self.s.latent]; latent.len()]
         };
+        let start = Instant::now();
         let (store, arena) = self.stq_ring();
-        if let Err(err) = store.run(arena, b, ids, weights, latent, &mut sum) {
+        if let Err(err) = store.run(arena, b, ids, weights, latent, &mut sum, stats) {
             if reuse {
                 self.decode.sum = sum;
             }
             return Err(err);
         }
+        stats.expert += start.elapsed();
         Ok(sum)
     }
     pub fn limits(&self) -> [usize; 2] {

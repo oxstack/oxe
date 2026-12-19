@@ -33,6 +33,10 @@ fn optimal_survivor() {
 }
 
 fn synthetic(seed: &mut u32, cols: usize, hidden: usize, gain: f32) -> Vec<u8> {
+    biased(seed, cols, hidden, gain, &[])
+}
+
+fn biased(seed: &mut u32, cols: usize, hidden: usize, gain: f32, input: &[f32]) -> Vec<u8> {
     let mut raw = vec![0; WEIGHTS / 32 * 17];
     let half = raw.len() / 2;
     for (matrix, n) in raw.chunks_exact_mut(half).zip([cols, hidden]) {
@@ -42,6 +46,12 @@ fn synthetic(seed: &mut u32, cols: usize, hidden: usize, gain: f32) -> Vec<u8> {
                 *v = (random(seed) as f32 + random(seed) as f32 + random(seed) as f32 - 382.5)
                     * gain
                     / (128. * (n as f32).sqrt());
+            }
+            if n == cols {
+                // Shift the up logits by about -0.85 standard deviations.
+                for (v, &a) in x.iter_mut().zip(input) {
+                    *v -= 0.85 * a / cols as f32;
+                }
             }
             mxfp4::pack_row(&x, row).unwrap();
         }
@@ -224,8 +234,21 @@ fn checked_store_and_resident_routes() {
     let mut arena = vec![0; payload.len()];
     let latent = vec![vec![0.1; NANO.latent]];
     let mut sum = vec![vec![0.; NANO.latent]];
-    let ids: Vec<_> = (0..10).collect();
-    for _ in 0..2 {
+    let ids = [7, 0, 2, 4, 3, 9, 8, 1, 6, 5];
+    let block = keys[0] / NANO.experts;
+    store
+        .grouped(&mut arena, block, &ids, &latent, &mut Default::default())
+        .unwrap();
+    let expected = store.scratch.outputs[..10 * NANO.latent].to_vec();
+    store.clear();
+    let mut stats = crate::stats::Stats::default();
+    rayon::current_num_threads();
+    for pass in 0..3 {
+        if pass == 2 {
+            // Force wrap and eviction between ranks.
+            store.clear();
+            arena.truncate(2 * length(Rate::Three));
+        }
         sum[0].fill(0.);
         let before = local_count();
         store
@@ -236,9 +259,15 @@ fn checked_store_and_resident_routes() {
                 &[0.1; 10],
                 &latent,
                 &mut sum,
+                &mut stats,
             )
             .unwrap();
         assert_eq!(before, local_count());
+        assert_eq!(&store.scratch.outputs[..expected.len()], expected);
+        assert_eq!(
+            (stats.hits, stats.decode_misses),
+            [(0, 10), (10, 10), (10, 20)][pass]
+        );
         assert!(sum[0].iter().all(|v| v.is_finite()));
     }
 }
@@ -383,5 +412,131 @@ fn scaling_preserves_rounded_products() {
             expected[r] += (dots[r] as f32 * scales[r]) * factor;
         }
         assert_eq!(sum.map(f32::to_bits), expected.map(f32::to_bits));
+    }
+}
+
+#[test]
+#[ignore = "full Nano warm routed layer, run alone for allocation counting"]
+fn bench_routed_decode() {
+    use crate::test_alloc::{ACTIVE, COUNT};
+    use std::{hint::black_box, sync::atomic::Ordering::Relaxed};
+    let mut seed = 73;
+    let latent = vec![(0..NANO.latent)
+        .map(|_| (random(&mut seed) as f32 - 127.5) / 74.)
+        .collect::<Vec<_>>()];
+    let ids = [7, 0, 2, 4, 3, 9, 8, 1, 6, 5];
+    let weights = std::array::from_fn::<_, 10, _>(|i| (i + 1) as f32 / 55.);
+    let mut cache = crate::cache::Cache::new(NANO, 10).unwrap();
+    let raw: Vec<_> = (0..10)
+        .map(|id| {
+            let bytes = biased(&mut seed, NANO.latent, NANO.hidden, 1., &latent[0]);
+            let mut packed = bytes.clone();
+            let half = bytes.len() / 2;
+            mxfp4::PackedW2::pack(&bytes[half..], NANO.hidden, NANO.latent)
+                .unwrap()
+                .store(&mut packed[half..]);
+            cache.admit_hint(id, &packed);
+            bytes
+        })
+        .collect();
+    let mut mx = mxfp4::DecodeScratch::new(NANO);
+    for rate in [Rate::TwoAndHalf, Rate::Three] {
+        let mut plan = crate::engine::mini::stq_plan();
+        for (_, w) in &mut plan.blocks {
+            w.experts.truncate(10);
+        }
+        let block = keys(&plan).next().unwrap() / NANO.experts;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bench.stq");
+        write_pack(&plan, &path, Target::Uniform(rate), |k| {
+            Ok(raw[k % NANO.experts].clone())
+        })
+        .unwrap();
+        let mut store = Store::open(&path, &mut plan).unwrap();
+        let mut arena = vec![0; store.payload_bytes()];
+        let mut sum = vec![vec![0.; NANO.latent]];
+        let mut reference = vec![0f32; NANO.latent];
+        let mut times = [[0u128; 11]; 3];
+        let mut zeros = [0; 3];
+        for round in 0..14 {
+            for index in 0..3 {
+                let k = (round + index) % 3;
+                let mut stats = crate::stats::Stats::default();
+                let start = Instant::now();
+                match k {
+                    0 => {
+                        reference.fill(0.);
+                        store
+                            .grouped(&mut arena, block, &ids, &latent, &mut stats)
+                            .unwrap();
+                        for (&weight, row) in weights.iter().zip(
+                            store
+                                .scratch
+                                .outputs
+                                .as_chunks::<{ NANO.latent }>()
+                                .0
+                                .iter(),
+                        ) {
+                            for (dst, v) in reference.iter_mut().zip(row) {
+                                *dst += weight * v;
+                            }
+                        }
+                        black_box(&reference);
+                    }
+                    1 => {
+                        sum[0].fill(0.);
+                        store
+                            .run(
+                                &mut arena, block, &ids, &weights, &latent, &mut sum, &mut stats,
+                            )
+                            .unwrap();
+                        black_box(&sum);
+                    }
+                    _ => {
+                        mx.reset_sum(1);
+                        mx.run(&cache, 0, &ids, &latent, true, !0, 0, &mut stats);
+                        for (i, &w) in weights.iter().enumerate() {
+                            mx.accumulate(0, i, w);
+                        }
+                        black_box(&mx.sum);
+                    }
+                }
+                if round >= 3 {
+                    times[k][round - 3] = start.elapsed().as_micros();
+                    assert_eq!(stats.misses, 0);
+                    zeros[k] = stats.zeros;
+                }
+            }
+            assert_eq!(
+                bytemuck::cast_slice::<_, u32>(&reference),
+                bytemuck::cast_slice::<_, u32>(&sum[0])
+            );
+        }
+        COUNT.store(0, Relaxed);
+        ACTIVE.store(true, Relaxed);
+        sum[0].fill(0.);
+        let result = store.run(
+            &mut arena,
+            block,
+            &ids,
+            &weights,
+            &latent,
+            &mut sum,
+            &mut Default::default(),
+        );
+        ACTIVE.store(false, Relaxed);
+        result.unwrap();
+        assert_eq!(COUNT.load(Relaxed), 0);
+        let us = times.map(|mut t| {
+            t.sort_unstable();
+            t[5]
+        });
+        let pct = zeros.map(|z| 100. * z as f64 / (10 * NANO.hidden) as f64);
+        println!(
+            "{rate:?} workers={} serial/parallel/MXFP4 us={us:?} zero%={pct:.2?} speedup={:.2}x",
+            crate::dispatch::workers(),
+            us[0] as f64 / us[1] as f64
+        );
+        assert!(pct.iter().all(|p| (75.0..85.0).contains(p)));
     }
 }
