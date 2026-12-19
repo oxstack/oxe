@@ -189,6 +189,8 @@ impl<const B: usize> Inputs<'_, B> {
         let mut sums = [vdupq_n_f32(0.); B];
         let k = self.0[0].len();
         let tiles = w[row * k * BYTES..][..4 * k * BYTES].as_chunks::<72>().0;
+        // Check all activation lengths once, outside the K loop.
+        let inputs = self.0.map(|x| &x[..tiles.len()]);
         for (j, tile) in tiles.iter().enumerate() {
             // SAFETY: fixed 72-byte tile contains four unaligned BF16s
             // and four 16-byte vectors. Each activation has 32 bytes.
@@ -198,19 +200,22 @@ impl<const B: usize> Inputs<'_, B> {
                 .map(|v| vreinterpretq_s8_u8(vsubq_u8(vandq_u8(v, vdupq_n_u8(15)), vdupq_n_u8(8))));
             let high =
                 packed.map(|v| vreinterpretq_s8_u8(vsubq_u8(vshrq_n_u8::<4>(v), vdupq_n_u8(8))));
-            for (sum, x) in sums.iter_mut().zip(self.0) {
+            for (sum, x) in sums.iter_mut().zip(inputs) {
                 let block = &x[j];
                 let a = vld1q_s8(block.values.as_ptr());
                 let b = vld1q_s8(block.values[16..].as_ptr());
-                let mut lo = vdotq_laneq_s32::<0>(vdupq_n_s32(0), low[0], a);
-                let mut hi = vdotq_laneq_s32::<0>(vdupq_n_s32(0), high[0], b);
-                lo = vdotq_laneq_s32::<1>(lo, low[1], a);
-                hi = vdotq_laneq_s32::<1>(hi, high[1], b);
-                lo = vdotq_laneq_s32::<2>(lo, low[2], a);
-                hi = vdotq_laneq_s32::<2>(hi, high[2], b);
-                lo = vdotq_laneq_s32::<3>(lo, low[3], a);
-                hi = vdotq_laneq_s32::<3>(hi, high[3], b);
-                let d = vcvtq_f32_s32(vaddq_s32(lo, hi));
+                // One integer chain avoids a second zero and a vector add.
+                // Every partial sum is bounded by 32 * 8 * 128.
+                let mut dot = vdupq_n_s32(0);
+                dot = vdotq_laneq_s32::<0>(dot, low[0], a);
+                dot = vdotq_laneq_s32::<1>(dot, low[1], a);
+                dot = vdotq_laneq_s32::<2>(dot, low[2], a);
+                dot = vdotq_laneq_s32::<3>(dot, low[3], a);
+                dot = vdotq_laneq_s32::<0>(dot, high[0], b);
+                dot = vdotq_laneq_s32::<1>(dot, high[1], b);
+                dot = vdotq_laneq_s32::<2>(dot, high[2], b);
+                dot = vdotq_laneq_s32::<3>(dot, high[3], b);
+                let d = vcvtq_f32_s32(dot);
                 *sum = vaddq_f32(*sum, vmulq_f32(d, vmulq_n_f32(ws, block.scale)));
             }
         }
@@ -238,7 +243,11 @@ mod tests {
     }
     #[test]
     fn scalar_parity() {
-        const K: usize = 4;
+        check_parity::<4>();
+        check_parity::<96>();
+    }
+
+    fn check_parity<const K: usize>() {
         let mut data = vec![0; 11 * K * BYTES];
         for (j, b) in data.as_chunks_mut::<BYTES>().0.iter_mut().enumerate() {
             b[..2].copy_from_slice(&bf16::from_f32((j as f32 - 22.) / 31.).to_le_bytes());
@@ -248,6 +257,20 @@ mod tests {
         }
         data[2..18].fill(0xf0);
         data[20..36].fill(0x0f);
+        if K == 96 {
+            // Signed zeros, smallest BF16 subnormals and opposite scales.
+            for (row, bits) in [0u16, 0x8000, 1, 0x8001, 0x3f80, 0xbf80]
+                .into_iter()
+                .enumerate()
+            {
+                for block in data[row * K * BYTES..][..K * BYTES]
+                    .as_chunks_mut::<BYTES>()
+                    .0
+                {
+                    block[..2].copy_from_slice(&bits.to_le_bytes());
+                }
+            }
+        }
         let original = data.clone();
         interleave(&mut data, K * 32);
         let x: Batch = (0..9)
@@ -261,7 +284,7 @@ mod tests {
             for (i, a) in input.rotated().chunks(K).enumerate() {
                 for (r, row) in original.chunks(K * BYTES).enumerate() {
                     let expected = Inputs([a]).scalar(row, 0)[0].to_bits();
-                    assert_eq!(y[i][r].to_bits(), expected);
+                    assert_eq!(y[i][r].to_bits(), expected, "K={K} B={b} input={i} row={r}");
                     if r < 7 {
                         assert_eq!(prefix[i][r].to_bits(), expected);
                     }

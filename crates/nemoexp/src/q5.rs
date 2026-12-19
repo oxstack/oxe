@@ -103,6 +103,8 @@ pub(crate) unsafe fn sdot<const B: usize>(
     let mut sums = [vdupq_n_f32(0.); B];
     let k = input.0[0].len();
     let tiles = w[row * k * BYTES..][..4 * k * BYTES].as_chunks::<88>().0;
+    // Check all activation lengths once, outside the K loop.
+    let inputs = input.0.map(|x| &x[..tiles.len()]);
     for (j, tile) in tiles.iter().enumerate() {
         // SAFETY: 88-byte tile holds 8 scale, 16 sign and 64 nibble bytes.
         // Activation blocks have 32 lanes and the caller checked dotprod.
@@ -114,19 +116,22 @@ pub(crate) unsafe fn sdot<const B: usize>(
             |v, bit| vreinterpretq_s8_u8(vbslq_u8(mask, v, vtstq_u8(signs, vdupq_n_u8(bit))));
         let low = std::array::from_fn::<_, 4, _>(|i| extend(packed[i], 1 << i));
         let high = std::array::from_fn::<_, 4, _>(|i| extend(vshrq_n_u8::<4>(packed[i]), 16 << i));
-        for (sum, x) in sums.iter_mut().zip(input.0) {
+        for (sum, x) in sums.iter_mut().zip(inputs) {
             let block = &x[j];
             let a = vld1q_s8(block.values.as_ptr());
             let b = vld1q_s8(block.values[16..].as_ptr());
-            let mut lo = vdotq_laneq_s32::<0>(vdupq_n_s32(0), low[0], a);
-            let mut hi = vdotq_laneq_s32::<0>(vdupq_n_s32(0), high[0], b);
-            lo = vdotq_laneq_s32::<1>(lo, low[1], a);
-            hi = vdotq_laneq_s32::<1>(hi, high[1], b);
-            lo = vdotq_laneq_s32::<2>(lo, low[2], a);
-            hi = vdotq_laneq_s32::<2>(hi, high[2], b);
-            lo = vdotq_laneq_s32::<3>(lo, low[3], a);
-            hi = vdotq_laneq_s32::<3>(hi, high[3], b);
-            let d = vcvtq_f32_s32(vaddq_s32(lo, hi));
+            // One integer chain avoids a second zero and a vector add.
+            // Every partial sum is bounded by 32 * 16 * 128.
+            let mut dot = vdupq_n_s32(0);
+            dot = vdotq_laneq_s32::<0>(dot, low[0], a);
+            dot = vdotq_laneq_s32::<1>(dot, low[1], a);
+            dot = vdotq_laneq_s32::<2>(dot, low[2], a);
+            dot = vdotq_laneq_s32::<3>(dot, low[3], a);
+            dot = vdotq_laneq_s32::<0>(dot, high[0], b);
+            dot = vdotq_laneq_s32::<1>(dot, high[1], b);
+            dot = vdotq_laneq_s32::<2>(dot, high[2], b);
+            dot = vdotq_laneq_s32::<3>(dot, high[3], b);
+            let d = vcvtq_f32_s32(dot);
             *sum = vaddq_f32(*sum, vmulq_f32(d, vmulq_n_f32(ws, block.scale)));
         }
     }
@@ -161,12 +166,42 @@ mod tests {
 
     #[test]
     fn scalar_parity() {
-        const K: usize = 4;
+        check_parity::<4>();
+        check_parity::<96>();
+    }
+
+    fn check_parity<const K: usize>() {
         let mut data = vec![0; 11 * K * BYTES];
         for (j, b) in data.as_chunks_mut::<BYTES>().0.iter_mut().enumerate() {
             b[..2].copy_from_slice(&f16::from_f32((j + 1) as f32 / 31.).to_le_bytes());
             for (i, v) in b[2..].iter_mut().enumerate() {
                 *v = (j * 17 + i * 31) as u8;
+            }
+        }
+        if K == 96 {
+            // Include all sign bits set (even -16), alternating signs,
+            // signed zero, the smallest FP16 subnormal and largest finite scale.
+            for (row, (bits, signs)) in [
+                (0u16, 0),
+                (0x8000, 255),
+                (1, 0x55),
+                (0x7bff, 0xaa),
+                (0x3c00, 255),
+                (0xbc00, 0),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                for block in data[row * K * BYTES..][..K * BYTES]
+                    .as_chunks_mut::<BYTES>()
+                    .0
+                {
+                    block[..2].copy_from_slice(&bits.to_le_bytes());
+                    block[2..6].fill(signs);
+                    if row == 4 {
+                        block[6..].fill(0);
+                    }
+                }
             }
         }
         let original = data.clone();
@@ -183,7 +218,7 @@ mod tests {
                     for (r, row) in original.chunks(K * BYTES).take(rows).enumerate() {
                         let expected = scalar(&Inputs([a]), row, 0)[0].to_bits();
                         assert_eq!(scalar(&Inputs([a]), &data, r)[0].to_bits(), expected);
-                        assert_eq!(y[i][r].to_bits(), expected);
+                        assert_eq!(y[i][r].to_bits(), expected, "K={K} B={b} input={i} row={r}");
                     }
                 }
             }
