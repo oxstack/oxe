@@ -123,7 +123,7 @@ static void set_err(char * err, size_t errlen, const char * fmt, ...) {
     va_end(ap);
 }
 
-/* a failure of any call: sticky, text in err, returns -1 */
+/* Pass NULL for local refusals. Only a session failure trips the latch. */
 static int fail(struct oxn_host * h, char * err, size_t errlen, const char * fmt, ...) {
     char msg[512];
     va_list ap;
@@ -323,14 +323,21 @@ static int raw_cmd(struct oxn_host * h, int si, uint32_t op, const uint32_t * a,
         const char * what = (code == 0) ? "reply magic or op mismatch" : oxn_strerror(code);
         set_err(err, errlen, "session %d op %u rc %d status 0x%08x detail 0x%08x: %s", si, (unsigned) op, rc,
                 (unsigned) rsp->status, (unsigned) rsp->v[OXN_V_DETAIL], what);
-        /* The DSP leaves g.vdraft_loaded intact on OXN_E_VDRAFT_ARGS (e.g. expired REWIND_KV). */
-        if (op == OXN_OP_VTCM_DRAFT
-            && (rc == 0 || rc == OXN_E_VDRAFT_ARGS)
-            && rsp->status == OXN_E_VDRAFT_ARGS
-            && rsp->magic == OXN_MAGIC
-            && rsp->op == op) {
+        /* Only a matching, completed rejection is safe. Batch execution
+         * errors (including partial writes) always use GEMM_KERNEL. */
+        const int e = rsp->status;
+        if (rsp->magic == OXN_MAGIC && rsp->op == op && (!rc || rc == e) &&
+            ((e == OXN_E_BAD_OP && op != OXN_OP_MMAP && op != OXN_OP_MUNMAP && op != OXN_OP_RESMODE) ||
+             (op == OXN_OP_VTCM_DRAFT && e == OXN_E_VDRAFT_ARGS) ||
+             (op == OXN_OP_K1 && e == OXN_E_K1_ARGS) ||
+             (op == OXN_OP_DMATEST && e == OXN_E_DMATEST_ARGS) ||
+             (op == OXN_OP_BATCH && e == OXN_E_BATCH_ARGS) ||
+             ((op == OXN_OP_ATTN || op == OXN_OP_BATCH) && e == OXN_E_ATTN_ARGS) ||
+             ((op == OXN_OP_DSA || op == OXN_OP_BATCH) && e == OXN_E_DSA_ARGS) ||
+             ((op == OXN_OP_BATCH || op == OXN_OP_GEMM || op == OXN_OP_GEMM_W8A8 ||
+               op == OXN_OP_NATIVE_BATCH || op == OXN_OP_MOE_FFN || op == OXN_OP_HC_CHAIN) &&
+              e >= OXN_E_GEMM_DIMS && e <= OXN_E_GEMM_FLAGS)))
             return -2;
-        }
         return -1;
     }
     return 0;
@@ -340,112 +347,115 @@ static int raw_cmd(struct oxn_host * h, int si, uint32_t op, const uint32_t * a,
 static int checked_cmd(struct oxn_host * h, int si, uint32_t op, const uint32_t * a, int na, struct oxn_rsp * rsp,
                        double * wall_s, char * err, size_t errlen) {
     if (h->failed) { set_err(err, errlen, "session failed earlier: no device call"); return -1; }
-    if (na < 0 || na > OXN_NARGS || (na > 0 && !a)) return fail(h, err, errlen, "cmd: bad argument count %d", na);
-    if (op == OXN_OP_STREAM) return fail(h, err, errlen, "stream setup is internal");
+    if (na < 0 || na > OXN_NARGS || (na > 0 && !a)) return fail(NULL, err, errlen, "cmd: bad argument count %d", na);
+    if (op == OXN_OP_STREAM) return fail(NULL, err, errlen, "stream setup is internal");
     if (op == OXN_OP_Q4K_PROBE || op == OXN_OP_DOORBELL) {
         int out = op == OXN_OP_DOORBELL ? 0 : 2;
         if (na <= out || a[out] >= h->s[si].nbuf || h->s[si].bufs[a[out]].borrowed_readonly)
-            return fail(h, err, errlen, "probe requires writable output");
+            return fail(NULL, err, errlen, "probe requires writable output");
     }
     if (op == OXN_OP_GEMM) {
-        if (na < OXN_GEMM_NARGS) return fail(h, err, errlen, "GEMM: %d args, need %d", na, OXN_GEMM_NARGS);
+        if (na < OXN_GEMM_NARGS) return fail(NULL, err, errlen, "GEMM: %d args, need %d", na, OXN_GEMM_NARGS);
         uint32_t detail = 0;
         const int lc = oxn_gemm_check(a, h->s[si].sv, h->s[si].vtcm, &detail);
         if (lc) {
-            return fail(h, err, errlen, "local refusal: session %d oxn_gemm_check 0x%08x detail %u: %s", si,
+            return fail(NULL, err, errlen, "local refusal: session %d oxn_gemm_check 0x%08x detail %u: %s", si,
                         (unsigned) lc, (unsigned) detail, oxn_strerror(lc));
         }
         if (h->s[si].bufs[a[OXN_GEMM_Y_SLOT]].borrowed_readonly)
-            return fail(h, err, errlen, "GEMM output is a read-only imported weight slot");
+            return fail(NULL, err, errlen, "GEMM output is a read-only imported weight slot");
     }
     if (op == OXN_OP_K1) {
-        if (na != OXN_NARGS) return fail(h, err, errlen, "K1: need fourteen arguments");
+        if (na != OXN_NARGS) return fail(NULL, err, errlen, "K1: need fourteen arguments");
         struct oxn_k1_plan plan;
         uint32_t detail = 0;
         int rc = oxn_k1_check(a, h->s[si].sv, h->s[si].vtcm, &plan, &detail);
-        if (rc) return fail(h, err, errlen, "K1 local bounds rc %d detail %u", rc, detail);
+        if (rc) return fail(NULL, err, errlen, "K1 local bounds rc %d detail %u", rc, detail);
         if (h->s[si].bufs[a[K1_Y]].borrowed_readonly)
-            return fail(h, err, errlen, "K1 output is a read-only imported weight slot");
+            return fail(NULL, err, errlen, "K1 output is a read-only imported weight slot");
     }
     if(op==OXN_OP_NATIVE_BATCH){
-        if(na!=OXN_NATIVE_NARGS)return fail(h,err,errlen,"native batch needs fourteen arguments");
+        if(na!=OXN_NATIVE_NARGS)return fail(NULL,err,errlen,"native batch needs fourteen arguments");
         uint32_t detail=0;int lc=oxn_native_batch_check(a,h->s[si].sv,h->s[si].vtcm,&detail);
-        if(lc)return fail(h,err,errlen,"native batch local bounds rc %d detail %u",lc,detail);
-        if(h->s[si].bufs[a[4]].borrowed_readonly)return fail(h,err,errlen,"native output is read-only weight slot");
+        if(lc)return fail(NULL,err,errlen,"native batch local bounds rc %d detail %u",lc,detail);
+        if(h->s[si].bufs[a[4]].borrowed_readonly)return fail(NULL,err,errlen,"native output is read-only weight slot");
     }
     if (op == OXN_OP_MOE_FFN) {
-        if (na != OXN_MOE_NARGS) return fail(h, err, errlen, "moe ffn needs fourteen arguments");
+        if (na != OXN_MOE_NARGS) return fail(NULL, err, errlen, "moe ffn needs fourteen arguments");
         uint32_t detail = 0;
         int lc = oxn_moe_ffn_check(a, h->s[si].sv, h->s[si].vtcm, &detail);
-        if (lc) return fail(h, err, errlen, "moe ffn local bounds rc 0x%x detail %u", (unsigned) lc, detail);
-        if (h->s[si].bufs[a[4]].borrowed_readonly) return fail(h, err, errlen, "moe output is read-only weight slot");
+        if (lc) return fail(NULL, err, errlen, "moe ffn local bounds rc 0x%x detail %u", (unsigned) lc, detail);
+        if (h->s[si].bufs[a[4]].borrowed_readonly) return fail(NULL, err, errlen, "moe output is read-only weight slot");
     }
     if (op == OXN_OP_HC_CHAIN) {
-        if (na != OXN_HC_NARGS) return fail(h, err, errlen, "hc_chain needs fourteen arguments");
+        if (na != OXN_HC_NARGS) return fail(NULL, err, errlen, "hc_chain needs fourteen arguments");
         uint32_t detail = 0;
         int lc = oxn_hc_chain_check(a, h->s[si].sv, h->s[si].vtcm, &detail);
-        if (lc) return fail(h, err, errlen, "hc_chain local bounds rc 0x%x detail %u", (unsigned) lc, detail);
-        if (h->s[si].bufs[a[OXN_HC_Y_SLOT]].borrowed_readonly) return fail(h, err, errlen, "hc_chain output is read-only weight slot");
+        if (lc) return fail(NULL, err, errlen, "hc_chain local bounds rc 0x%x detail %u", (unsigned) lc, detail);
+        if (h->s[si].bufs[a[OXN_HC_Y_SLOT]].borrowed_readonly) return fail(NULL, err, errlen, "hc_chain output is read-only weight slot");
     }
     if (op == OXN_OP_GEMM_W8A8) {
         /* Legacy callers supply 13 words. Only RELU2T16 reads the last word. */
-        if (na < OXN_W8A8_AUX_OFF) return fail(h, err, errlen, "GEMM_W8A8: short arguments");
+        if (na < OXN_W8A8_AUX_OFF) return fail(NULL, err, errlen, "GEMM_W8A8: short arguments");
         if ((a[OXN_W8A8_FLAGS] & OXN_W8A8_F_X_NONNEG) &&
             !(h->s[si].caps & OXN_CAP_W8A8_XU8))
-            return fail(h, err, errlen, "GEMM_W8A8: missing X_NONNEG capability");
+            return fail(NULL, err, errlen, "GEMM_W8A8: missing X_NONNEG capability");
         if ((a[OXN_W8A8_FLAGS] & OXN_W8A8_F_RELU2T16) &&
             (na < OXN_W8A8_NARGS || !(h->s[si].caps & OXN_CAP_W8A8_RELU2)))
-            return fail(h, err, errlen, "GEMM_W8A8: missing RELU2T16 argument or capability");
+            return fail(NULL, err, errlen, "GEMM_W8A8: missing RELU2T16 argument or capability");
         uint32_t detail = 0;
         int lc = oxn_w8a8_check(a, h->s[si].sv, h->s[si].vtcm, &detail);
         if (lc) {
-            return fail(h, err, errlen, "local refusal: session %d oxn_w8a8_check 0x%08x detail %u: %s", si,
+            return fail(NULL, err, errlen, "local refusal: session %d oxn_w8a8_check 0x%08x detail %u: %s", si,
                         (unsigned) lc, (unsigned) detail, oxn_strerror(lc));
         }
         if (h->s[si].bufs[a[OXN_W8A8_Y_SLOT]].borrowed_readonly)
-            return fail(h, err, errlen, "GEMM_W8A8 output is a read-only imported weight slot");
+            return fail(NULL, err, errlen, "GEMM_W8A8 output is a read-only imported weight slot");
     }
     if (op == OXN_OP_ATTN) {
-        if (na < OXN_ATTN_NARGS) return fail(h, err, errlen, "ATTN: %d args, need %d", na, OXN_ATTN_NARGS);
+        if (na < OXN_ATTN_NARGS) return fail(NULL, err, errlen, "ATTN: %d args, need %d", na, OXN_ATTN_NARGS);
         uint32_t detail = 0;
         int lc = oxn_attn_check(a, h->s[si].sv, h->s[si].vtcm, &detail);
         if (lc) {
-            return fail(h, err, errlen, "local refusal: session %d oxn_attn_check 0x%08x detail %u: %s", si,
+            return fail(NULL, err, errlen, "local refusal: session %d oxn_attn_check 0x%08x detail %u: %s", si,
                         (unsigned) lc, (unsigned) detail, oxn_strerror(lc));
         }
         if (h->s[si].bufs[a[OXN_ATTN_O_SLOT]].borrowed_readonly)
-            return fail(h, err, errlen, "ATTN output is a read-only imported weight slot");
+            return fail(NULL, err, errlen, "ATTN output is a read-only imported weight slot");
     }
     if (op == OXN_OP_DSA) {
-        if (na < OXN_DSA_NARGS) return fail(h, err, errlen, "DSA: %d args, need %d", na, OXN_DSA_NARGS);
+        if (na < OXN_DSA_NARGS) return fail(NULL, err, errlen, "DSA: %d args, need %d", na, OXN_DSA_NARGS);
         uint32_t detail = 0;
         int lc = oxn_dsa_check(a, h->s[si].sv, h->s[si].vtcm, &detail);
         if (lc) {
-            return fail(h, err, errlen, "local refusal: session %d oxn_dsa_check 0x%08x detail %u: %s", si,
+            return fail(NULL, err, errlen, "local refusal: session %d oxn_dsa_check 0x%08x detail %u: %s", si,
                         (unsigned) lc, (unsigned) detail, oxn_strerror(lc));
         }
         if (h->s[si].bufs[a[OXN_DSA_O_SLOT]].borrowed_readonly)
-            return fail(h, err, errlen, "DSA output is a read-only imported weight slot");
+            return fail(NULL, err, errlen, "DSA output is a read-only imported weight slot");
     }
     if (op == OXN_OP_VTCM_DRAFT) {
-        if (na < OXN_VDRAFT_NARGS) return fail(h, err, errlen, "VTCM_DRAFT: %d args, need %d", na, OXN_VDRAFT_NARGS);
+        if (na < OXN_VDRAFT_NARGS) return fail(NULL, err, errlen, "VTCM_DRAFT: %d args, need %d", na, OXN_VDRAFT_NARGS);
         if (!(h->s[si].caps & OXN_CAP_VTCM_DRAFT))
-            return fail(h, err, errlen, "VTCM_DRAFT: missing OXN_CAP_VTCM_DRAFT capability");
+            return fail(NULL, err, errlen, "VTCM_DRAFT: missing OXN_CAP_VTCM_DRAFT capability");
         uint32_t detail = 0;
         int lc = oxn_vdraft_check(a, h->s[si].sv, h->s[si].vtcm, &detail);
         if (lc) {
-            return fail(h, err, errlen, "local refusal: session %d oxn_vdraft_check 0x%08x detail %u: %s", si,
+            return fail(NULL, err, errlen, "local refusal: session %d oxn_vdraft_check 0x%08x detail %u: %s", si,
                         (unsigned) lc, (unsigned) detail, oxn_strerror(lc));
         }
     }
     if (op == OXN_OP_BATCH) {
-        if (na < OXN_BATCH_NARGS) return fail(h, err, errlen, "BATCH: %d args, need %d", na, OXN_BATCH_NARGS);
+        if (na < OXN_BATCH_NARGS) return fail(NULL, err, errlen, "BATCH: %d args, need %d", na, OXN_BATCH_NARGS);
         uint32_t detail = 0;
         int lc = oxn_batch_check(a, h->s[si].sv, &detail);
         if (lc) {
-            return fail(h, err, errlen, "local refusal: session %d oxn_batch_check 0x%08x detail %u: %s", si,
+            return fail(NULL, err, errlen, "local refusal: session %d oxn_batch_check 0x%08x detail %u: %s", si,
                         (unsigned) lc, (unsigned) detail, oxn_strerror(lc));
         }
+        if (!(h->s[si].caps & OXN_CAP_BATCH) ||
+            (a[OXN_BATCH_FLAGS] == OXN_BATCH_F_FULL_PASS && !(h->s[si].caps & OXN_CAP_FULL_PASS)))
+            return fail(NULL, err, errlen, "BATCH: unsupported mode");
         const struct oxn_buf * cbuf = &h->s[si].bufs[a[OXN_BATCH_CMD_SLOT]];
         if (!cbuf->p) return fail(h, err, errlen, "BATCH: cmd slot has null host pointer");
         const struct oxn_cmd * cmds = (const struct oxn_cmd *)((const uint8_t *)cbuf->p + a[OXN_BATCH_CMD_OFF]);
@@ -453,7 +463,7 @@ static int checked_cmd(struct oxn_host * h, int si, uint32_t op, const uint32_t 
         for (uint32_t i = 0; i < count; i++) {
             const struct oxn_cmd * sub = &cmds[i];
             if (sub->ver != OXN_PROTO_VER) {
-                return fail(h, err, errlen, "BATCH[%u]: bad proto ver %u", (unsigned) i, (unsigned) sub->ver);
+                return fail(NULL, err, errlen, "BATCH[%u]: bad proto ver %u", (unsigned) i, (unsigned) sub->ver);
             }
             uint32_t sd = 0;
             int sc = 0;
@@ -481,10 +491,10 @@ static int checked_cmd(struct oxn_host * h, int si, uint32_t op, const uint32_t 
                 case OXN_OP_GEMM_W8A8:
                     if ((sub->a[OXN_W8A8_FLAGS] & OXN_W8A8_F_X_NONNEG) &&
                         !(h->s[si].caps & OXN_CAP_W8A8_XU8))
-                        return fail(h, err, errlen, "BATCH: missing X_NONNEG capability");
+                        return fail(NULL, err, errlen, "BATCH: missing X_NONNEG capability");
                     if ((sub->a[OXN_W8A8_FLAGS] & OXN_W8A8_F_RELU2T16) &&
                         !(h->s[si].caps & OXN_CAP_W8A8_RELU2))
-                        return fail(h, err, errlen, "BATCH: missing RELU2T16 capability");
+                        return fail(NULL, err, errlen, "BATCH: missing RELU2T16 capability");
                     sc = oxn_w8a8_check(sub->a, h->s[si].sv, h->s[si].vtcm, &sd);
                     y_slot = sub->a[OXN_W8A8_Y_SLOT];
                     break;
@@ -497,23 +507,29 @@ static int checked_cmd(struct oxn_host * h, int si, uint32_t op, const uint32_t 
                     y_slot = sub->a[OXN_DSA_O_SLOT];
                     break;
                 default:
-                    return fail(h, err, errlen, "BATCH[%u]: unsupported sub-op %u", (unsigned) i, (unsigned) sub->op);
+                    return fail(NULL, err, errlen, "BATCH[%u]: unsupported sub-op %u", (unsigned) i, (unsigned) sub->op);
             }
             if (sc) {
-                return fail(h, err, errlen, "BATCH[%u] op %u local check 0x%08x detail %u: %s",
+                return fail(NULL, err, errlen, "BATCH[%u] op %u local check 0x%08x detail %u: %s",
                             (unsigned) i, (unsigned) sub->op, (unsigned) sc, (unsigned) sd, oxn_strerror(sc));
             }
             if (a[OXN_BATCH_FLAGS] &&
                 (y_slot >= OXN_MAX_SLOTS || h->s[si].bufs[y_slot].fd == cbuf->fd))
-                return fail(h, err, errlen, "BATCH[%u]: output aliases command store", (unsigned)i);
+                return fail(NULL, err, errlen, "BATCH[%u]: output aliases command store", (unsigned)i);
             if (y_slot < OXN_MAX_SLOTS && h->s[si].bufs[y_slot].borrowed_readonly) {
-                return fail(h, err, errlen, "BATCH[%u]: output slot %u is read-only imported weight slot",
+                return fail(NULL, err, errlen, "BATCH[%u]: output slot %u is read-only imported weight slot",
                             (unsigned) i, (unsigned) y_slot);
             }
         }
-        if ((a[OXN_BATCH_FLAGS] & OXN_BATCH_F_VTCM_FFN) &&
-            !oxn_ffn_edge_bytes(cmds, h->s[si].vtcm))
-            return fail(h, err, errlen, "BATCH: invalid VTCM FFN pair");
+        const uint32_t flags = a[OXN_BATCH_FLAGS];
+        if (flags == OXN_BATCH_F_MULTI_FFN || flags == OXN_BATCH_F_VTCM_FFN) {
+            const uint32_t cap = flags == OXN_BATCH_F_MULTI_FFN ? OXN_CAP_MULTI_FFN : OXN_CAP_VTCM_FFN;
+            if (!(h->s[si].caps & cap))
+                return fail(NULL, err, errlen, "BATCH: unsupported FFN mode");
+            for (uint32_t i = 0; i < count; i += 2)
+                if (!oxn_ffn_edge_bytes(cmds + i, h->s[si].vtcm))
+                    return fail(NULL, err, errlen, "BATCH: invalid VTCM FFN pair %u", i / 2);
+        }
     }
     const int cmd_rc = raw_cmd(h, si, op, a, na, rsp, wall_s, err, errlen, 1);
     if (cmd_rc) {
@@ -717,12 +733,12 @@ int oxn_host_alloc_map(struct oxn_host * h, int session, size_t bytes, uint32_t 
     if (!h) return -1;
     if (session < 0 || session >= h->n) { set_err(err, errlen, "alloc_map: session %d out of range", session); return -1; }
     if (h->failed) { set_err(err, errlen, "session failed earlier: no device call"); return -1; }
-    if (!slot || !ptr) return fail(h, err, errlen, "alloc_map: null output");
+    if (!slot || !ptr) return fail(NULL, err, errlen, "alloc_map: null output");
     if (bytes == 0 || bytes % OXN_HOST_PAGE || bytes > OXN_HOST_MAX_BYTES)
-        return fail(h, err, errlen, "alloc_map: bytes %zu must be a non-zero multiple of 4096 and <= 512 MiB", bytes);
+        return fail(NULL, err, errlen, "alloc_map: bytes %zu must be a non-zero multiple of 4096 and <= 512 MiB", bytes);
     if (oxn_host_window_admit(h,session,bytes,err,errlen)) return -1;
     struct oxn_sess * s = &h->s[session];
-    if (s->nbuf >= OXN_MAX_SLOTS) return fail(h, err, errlen, "alloc_map: session %d: all %d slots in use", session, OXN_MAX_SLOTS);
+    if (s->nbuf >= OXN_MAX_SLOTS) return fail(NULL, err, errlen, "alloc_map: session %d: all %d slots in use", session, OXN_MAX_SLOTS);
 
     const uint32_t sl = s->nbuf;
     struct oxn_buf * b = &s->bufs[sl];
@@ -763,15 +779,15 @@ int oxn_host_alloc_map(struct oxn_host * h, int session, size_t bytes, uint32_t 
 }
 
 /* Window-latency probe: preserve host allocation/CPU pointers across map cycles.
- * The first error remains sticky; normal teardown still owns every allocation. */
+ * Mapping and transport failures remain sticky; normal teardown still owns every allocation. */
 int oxn_host_unmap_keep(struct oxn_host * h, int session, uint32_t slot, char * err, size_t errlen) {
     if (!h || session < 0 || session >= h->n) { set_err(err, errlen, "unmap: invalid session"); return -1; }
     if (h->failed) { set_err(err, errlen, "session failed earlier"); return -1; }
     struct oxn_sess * s = &h->s[session];
-    if (slot >= s->nbuf) return fail(h, err, errlen, "unmap: invalid slot %u", slot);
+    if (slot >= s->nbuf) return fail(NULL, err, errlen, "unmap: invalid slot %u", slot);
     struct oxn_buf * b = &s->bufs[slot];
-    if (b->borrowed_readonly) return fail(h, err, errlen, "unmap: use release_weight for borrowed slots");
-    if (!b->p || !b->host_mapped || !b->dsp_mapped) return fail(h, err, errlen, "unmap: slot %u is not mapped", slot);
+    if (b->borrowed_readonly) return fail(NULL, err, errlen, "unmap: use release_weight for borrowed slots");
+    if (!b->p || !b->host_mapped || !b->dsp_mapped) return fail(NULL, err, errlen, "unmap: slot %u is not mapped", slot);
     struct oxn_rsp rsp;
     if (checked_cmd(h, session, OXN_OP_MUNMAP, &slot, 1, &rsp, NULL, err, errlen)) return -1;
     b->dsp_mapped = 0;
@@ -786,10 +802,10 @@ int oxn_host_remap(struct oxn_host * h, int session, uint32_t slot, char * err, 
     if (!h || session < 0 || session >= h->n) { set_err(err, errlen, "remap: invalid session"); return -1; }
     if (h->failed) { set_err(err, errlen, "session failed earlier"); return -1; }
     struct oxn_sess * s = &h->s[session];
-    if (slot >= s->nbuf) return fail(h, err, errlen, "remap: invalid slot %u", slot);
+    if (slot >= s->nbuf) return fail(NULL, err, errlen, "remap: invalid slot %u", slot);
     struct oxn_buf * b = &s->bufs[slot];
-    if (b->borrowed_readonly) return fail(h, err, errlen, "remap: borrowed slot is not an owned allocation");
-    if (!b->p || b->host_mapped || b->dsp_mapped) return fail(h, err, errlen, "remap: slot %u is not unmapped", slot);
+    if (b->borrowed_readonly) return fail(NULL, err, errlen, "remap: borrowed slot is not an owned allocation");
+    if (!b->p || b->host_mapped || b->dsp_mapped) return fail(NULL, err, errlen, "remap: slot %u is not unmapped", slot);
     if (oxn_host_window_admit(h,session,b->bytes,err,errlen)) return -1;
     const int rc = h->mmap_(s->dom, b->fd, b->p, 0, b->bytes, FASTRPC_MAP_FD_DELAYED);
     if (rc) return fail(h, err, errlen, "fastrpc_mmap existing slot %u: 0x%x", slot, (unsigned) rc);
@@ -819,7 +835,7 @@ int oxn_host_cmd(struct oxn_host * h, int session, uint32_t op, const uint32_t *
                  double * wall_s, char * err, size_t errlen) {
     if (!h) return -1;
     if (session < 0 || session >= h->n) { set_err(err, errlen, "cmd: session %d out of range", session); return -1; }
-    if (!rsp) return fail(h, err, errlen, "cmd: null response");
+    if (!rsp) return fail(NULL, err, errlen, "cmd: null response");
     return checked_cmd(h, session, op, a, na, rsp, wall_s, err, errlen);
 }
 

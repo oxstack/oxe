@@ -107,7 +107,9 @@ pub const CAP_W8A8_XU8: u32 = 1 << 21;
 pub const CAP_DSA: u32 = 1 << 22;
 /// Phase 5F.2: `OXN_OP_VTCM_DRAFT` 100%-VTCM-resident INT8 micro-drafter (bit 23).
 pub const CAP_VTCM_DRAFT: u32 = 1 << 23;
-pub const CAPS_ALL: u32 = 0xffffff;
+/// Independent private FFN pairs can share a single submission.
+pub const CAP_MULTI_FFN: u32 = 1 << 24;
+pub const CAPS_ALL: u32 = 0x1ffffff;
 
 /// `OXN_OP_HC_CHAIN` flags (`HcChainArgs::flags`).
 pub const HC_F_YCOL: u32 = 0;
@@ -123,7 +125,9 @@ pub const FULL_PASS_MAX: usize = 256;
 pub const BATCH_F_FULL_PASS: u32 = 1;
 /// Exactly two W8A8 records. The SwiGLU or RELU2T16 result is private to the pair.
 pub const BATCH_F_VTCM_FFN: u32 = 2;
-pub const BATCH_F_KNOWN: u32 = BATCH_F_FULL_PASS | BATCH_F_VTCM_FFN;
+/// Two through 32 private FFN pairs. Mutually exclusive with other batch modes.
+pub const BATCH_F_MULTI_FFN: u32 = 4;
+pub const BATCH_F_KNOWN: u32 = BATCH_F_MULTI_FFN | BATCH_F_FULL_PASS | BATCH_F_VTCM_FFN;
 
 /// `OXN_OP_ATTN` (Wave 10/10B Hexagon v73 HMX FlashAttention-2) flags & constants
 /// (`npu/oxn/common/oxn_proto.h`, `npu/oxn/common/oxn_attn_check.h`).
@@ -1416,6 +1420,14 @@ pub trait Backend: Send {
     }
     /// True when the loaded accelerator skeleton advertises `OXN_OP_BATCH` (bit 7 of `OXN_OP_INFO` `v[4]`).
     fn supports_batch(&mut self) -> bool {
+        false
+    }
+    /// Whether a failed submission left the session unsafe to reuse.
+    fn session_failed(&self) -> bool {
+        false
+    }
+    /// Supports multiple independent private edges under one batch lock.
+    fn supports_multi_ffn(&mut self) -> bool {
         false
     }
     /// Supports a private VTCM activation edge under a single batch lock.

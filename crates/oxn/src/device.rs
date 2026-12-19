@@ -1253,6 +1253,12 @@ impl Backend for Device {
         (self.query_info_caps() & crate::CAP_GEMM_NATIVE_QUANT) != 0
     }
 
+    fn session_failed(&self) -> bool {
+        self.failed()
+    }
+    fn supports_multi_ffn(&mut self) -> bool {
+        self.query_info_caps() & crate::CAP_MULTI_FFN != 0
+    }
     fn supports_vtcm_ffn(&mut self) -> bool {
         self.query_info_caps() & crate::CAP_VTCM_FFN != 0
     }
@@ -1383,6 +1389,9 @@ impl Backend for Device {
         }
         if session >= self.sessions() {
             return Err("batch session out of range".into());
+        }
+        if b.flags & crate::BATCH_F_MULTI_FFN != 0 && !self.supports_multi_ffn() {
+            return Err("device lacks multi-FFN support".into());
         }
         if b.flags & crate::BATCH_F_VTCM_FFN != 0 && !self.supports_vtcm_ffn() {
             return Err("device lacks VTCM FFN support".into());
@@ -5331,6 +5340,11 @@ static int fake_invoke(remote_handle64 h, uint32_t sc, remote_arg *ra) {
     struct oxn_rsp *rsp = (struct oxn_rsp *)ra[1].buf.pv;
     rsp->op = cmd->op;
     rsp->magic = OXN_MAGIC;
+    if (mode >= 5) {
+        rsp->status = mode == 6 ? OXN_E_GEMM_KERNEL : OXN_E_BATCH_ARGS;
+        if (mode == 7) rsp->op = OXN_OP_GEMM;
+        return mode == 8 ? -1 : rsp->status;
+    }
     if (mode == 1) {
         rsp->status = OXN_E_VDRAFT_ARGS;
         rsp->v[OXN_V_DETAIL] = cmd->a[OXN_VDRAFT_NEW_POS];
@@ -5386,6 +5400,22 @@ int main(void) {
     assert(oxn_host_cmd(h, 0, OXN_OP_VTCM_DRAFT, reset, 9, &rsp, NULL, err, sizeof err) == 0);
     assert(oxn_host_cmd(h, 0, OXN_OP_VTCM_DRAFT, step, 9, &rsp, NULL, err, sizeof err) == 0);
     assert(oxn_host_close_device(h, -1, 0) == 0);
+
+    /* Only a confirmed pre-execution rejection permits the next batch. */
+    struct oxn_cmd list = { .op = OXN_OP_ECHO, .ver = OXN_PROTO_VER };
+    uint32_t batch[] = {0, 0, 1, 0};
+    for (int m = 5; m <= 8; ++m) {
+        h = make_host();
+        h->s[0].caps |= OXN_CAP_BATCH;
+        h->s[0].bufs[0].p = &list;
+        mode = m;
+        assert(oxn_host_cmd(h, 0, OXN_OP_BATCH, batch, 4, &rsp, NULL, err, sizeof err) == -1);
+        assert(oxn_host_failed(h) == (m != 5));
+        mode = 0;
+        assert(oxn_host_cmd(h, 0, OXN_OP_BATCH, batch, 4, &rsp, NULL, err, sizeof err) == (m == 5 ? 0 : -1));
+        h->s[0].bufs[0].p = NULL;
+        assert(oxn_host_close_device(h, -1, 0) == 0);
+    }
 
     /* Bad magic, transport error, and OXN_E_VDRAFT_KERNEL must still poison h->failed. */
     for (int m = 2; m <= 4; ++m) {
