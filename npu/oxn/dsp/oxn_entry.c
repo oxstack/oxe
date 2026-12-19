@@ -659,11 +659,17 @@ static int op_batch(const struct oxn_cmd * c, struct oxn_rsp * r) {
     }
 
     uint32_t edge_bytes = 0;
-    if (c->a[OXN_BATCH_FLAGS] & OXN_BATCH_F_VTCM_FFN) {
-        edge_bytes = oxn_ffn_edge_bytes(g.batch_cmds, g.res.vtcm_bytes);
-        if (!edge_bytes) {
-            if (g.perop) oxn_res_op_end(&g.res);
-            return fail(r, OXN_E_BATCH_ARGS, n_cmds);
+    if (c->a[OXN_BATCH_FLAGS] & (OXN_BATCH_F_VTCM_FFN | OXN_BATCH_F_MULTI_FFN)) {
+        /* Reserve one common tail. Each synchronous W8A8 call drains
+         * its DMA queue before the next producer can overwrite it. */
+        for (uint32_t i = 0; i < n_cmds; i += 2) {
+            uint32_t bytes = oxn_ffn_edge_bytes(g.batch_cmds + i, g.res.vtcm_bytes);
+            if (!bytes) {
+                if (g.perop) oxn_res_op_end(&g.res);
+                r->v[6] = i;
+                return fail(r, OXN_E_BATCH_ARGS, i / 2);
+            }
+            if (bytes > edge_bytes) edge_bytes = bytes;
         }
     }
 

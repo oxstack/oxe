@@ -997,6 +997,9 @@ impl Backend for Emu {
         (self.moe_caps & CAP_GEMM_NATIVE_QUANT) != 0
     }
 
+    fn supports_multi_ffn(&mut self) -> bool {
+        self.moe_caps & crate::CAP_MULTI_FFN != 0
+    }
     fn supports_vtcm_ffn(&mut self) -> bool {
         self.moe_caps & crate::CAP_VTCM_FFN != 0
     }
@@ -1920,9 +1923,14 @@ impl Backend for Emu {
                 self.sessions.len()
             ));
         }
-        let resident = b.flags & crate::BATCH_F_VTCM_FFN != 0;
-        if resident
-            && (b.flags != crate::BATCH_F_VTCM_FFN || b.count != 2 || !self.supports_vtcm_ffn())
+        let multi = b.flags == crate::BATCH_F_MULTI_FFN;
+        let resident = b.flags & (crate::BATCH_F_VTCM_FFN | crate::BATCH_F_MULTI_FFN) != 0;
+        if (multi && (b.count < 4 || b.count % 2 != 0 || !self.supports_multi_ffn()))
+            || (resident
+                && !multi
+                && (b.flags != crate::BATCH_F_VTCM_FFN
+                    || b.count != 2
+                    || !self.supports_vtcm_ffn()))
         {
             return Err("BATCH_ARGS: invalid or unsupported VTCM FFN".into());
         }
@@ -2085,8 +2093,13 @@ impl Backend for Emu {
         checked?;
         let mut tot = GemmStats::default();
         if resident {
-            let bytes = crate::ffn_edge_bytes(&self.snapshot[..count], self.vtcm)
-                .ok_or("BATCH_ARGS: invalid VTCM FFN edge")?;
+            let mut bytes = 0;
+            for pair in self.snapshot[..count].as_chunks::<2>().0 {
+                bytes = bytes.max(
+                    crate::ffn_edge_bytes(pair, self.vtcm)
+                        .ok_or("BATCH_ARGS: invalid VTCM FFN edge")?,
+                );
+            }
             self.ffn_edge = Some(vec![0; bytes]);
         }
         self.batch_reuses = 0;
@@ -3374,6 +3387,127 @@ mod tests {
     fn read_u16(buf: &Buf, byte_off: usize, count: usize) -> Vec<u16> {
         let s = unsafe { std::slice::from_raw_parts(buf.ptr.add(byte_off), 2 * count) };
         (0..count).map(|i| u16_at(s, 2 * i)).collect()
+    }
+
+    // Compare disjoint outputs, including a shorter tail. An invalid
+    // second pair must leave even the first output untouched.
+    fn check_multi_ffn(dev: &mut dyn Backend) {
+        use crate::{BatchCmd, BATCH_F_MULTI_FFN, BATCH_F_VTCM_FFN};
+        let x = dev.alloc(0, 16384).unwrap();
+        let y = dev.alloc(0, 16384).unwrap();
+        let mid = dev.alloc(0, 8192).unwrap();
+        let cmd = dev.alloc(0, 4096).unwrap();
+        let mut seed = 1234;
+        let mut weight = |o| {
+            let mut packed = vec![0; crate::w8a8_weight_bytes(o, 64, 64)];
+            let values: Vec<_> = (0..o * 64).map(|_| rand_f(&mut seed, 0.1)).collect();
+            crate::wfmt::pack_w8a8_from_f32(&mut packed, &values, o as usize, 64, 64, false);
+            let buf = dev.alloc(0, round_up(packed.len())).unwrap();
+            // SAFETY: the fresh exclusive mapping covers the packed records.
+            unsafe { std::ptr::copy_nonoverlapping(packed.as_ptr(), buf.ptr, packed.len()) };
+            buf.slot
+        };
+        let gu = weight(128);
+        let down = weight(64);
+        let input: Vec<_> = (0..8192)
+            .map(|_| f32_to_half(rand_f(&mut seed, 1.)))
+            .collect();
+        write_u16(&x, 0, &input);
+        let poison = vec![0x7e01; 4096];
+        write_u16(&mid, 0, &poison);
+        let pair = |t, offset| {
+            let up = GemmW8a8Args {
+                x_slot: x.slot,
+                x_off: offset,
+                w_slot: gu,
+                y_slot: mid.slot,
+                t,
+                k: 64,
+                o: 128,
+                k_blk: 64,
+                flags: W8A8_F_SWIGLU,
+                ..Default::default()
+            };
+            let dn = GemmW8a8Args {
+                x_slot: mid.slot,
+                x_off: 0,
+                w_slot: down,
+                y_slot: y.slot,
+                y_off: offset,
+                o: 64,
+                flags: W8A8_F_X_TILES,
+                ..up
+            };
+            [BatchCmd::gemm_w8a8(&up), BatchCmd::gemm_w8a8(&dn)]
+        };
+        let [a, b] = pair(64, 0);
+        let [c, d] = pair(32, 8192);
+        let upload = |list: [BatchCmd; 4]| {
+            // SAFETY: the exclusive command mapping covers four 64-byte records.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    list.as_ptr().cast::<u8>(),
+                    cmd.ptr,
+                    std::mem::size_of_val(&list),
+                )
+            };
+        };
+        upload([a, b, c, d]);
+        for cmd_off in [0, 128] {
+            dev.batch(
+                0,
+                &BatchArgs {
+                    cmd_slot: cmd.slot,
+                    cmd_off,
+                    count: 2,
+                    flags: BATCH_F_VTCM_FFN,
+                },
+            )
+            .unwrap();
+        }
+        let expected = read_u16(&y, 0, 6144);
+        assert!(expected.iter().any(|&v| v != 0));
+        let multi = BatchArgs {
+            cmd_slot: cmd.slot,
+            cmd_off: 0,
+            count: 4,
+            flags: BATCH_F_MULTI_FFN,
+        };
+        let zeros = vec![0; 6144];
+        write_u16(&y, 0, &zeros);
+        for invalid in [
+            BatchArgs { count: 3, ..multi },
+            BatchArgs {
+                flags: BATCH_F_MULTI_FFN | BATCH_F_VTCM_FFN,
+                ..multi
+            },
+        ] {
+            assert!(dev.batch(0, &invalid).is_err());
+        }
+        let mut bad = d;
+        bad.a[10] = 0;
+        upload([a, b, c, bad]);
+        assert!(dev.batch(0, &multi).is_err());
+        assert!(!dev.session_failed());
+        assert_eq!(read_u16(&y, 0, 6144), zeros);
+        upload([a, b, c, d]);
+        dev.batch(0, &multi).unwrap();
+        assert_eq!(read_u16(&y, 0, 6144), expected);
+        assert_eq!(read_u16(&mid, 0, 4096), poison);
+    }
+
+    #[test]
+    fn multi_ffn_recovery() {
+        check_multi_ffn(&mut Emu::with_moe_caps(8 << 20, 1, crate::CAPS_ALL));
+    }
+
+    #[cfg(feature = "device")]
+    #[test]
+    #[ignore = "requires an attended v73 with the multi-FFN skeleton"]
+    fn multi_ffn_recovery_live() {
+        let mut dev = crate::device::Device::open(1).unwrap();
+        check_multi_ffn(&mut dev);
+        dev.close().unwrap();
     }
 
     // Isolate the packed transport from the existing Vhf vs scalar
@@ -5208,6 +5342,18 @@ mod tests {
             assert!(crate::ffn_edge_bytes(&invalid, 8 << 20).is_none());
         }
         assert!(crate::ffn_edge_bytes(&cmds, (2 << 20) + (t * ff * 2) as u32 - 1).is_none());
+
+        emu.moe_caps &= !crate::CAP_MULTI_FFN;
+        assert!(emu
+            .batch(
+                0,
+                &BatchArgs {
+                    count: 4,
+                    flags: crate::BATCH_F_MULTI_FFN,
+                    ..resident
+                }
+            )
+            .is_err());
 
         // 3. Rejections: O % 64 != 0, missing CAP_W8A8_SWIGLU, short Y buffer, Y overlap
         assert!(emu
