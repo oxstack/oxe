@@ -193,6 +193,21 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_NEMO_DRAFT_VOCAB", Kind::Uint(0, u64::MAX)),
     ("OXE_NEMO_MTP_ADAPTIVE_VOCAB", Kind::Uint(0, u64::MAX)),
     ("OXE_NEMO_LMHEAD_EARLY_DROP", Kind::Bool01),
+    (
+        "OXE_NEMO_VTCM_DRAFTER",
+        Kind::Check(|v| {
+            let path = std::path::Path::new(v);
+            if !path
+                .metadata()
+                .is_ok_and(|m| m.is_file() && m.len() == 6_926_464)
+            {
+                return Err("expected a regular 6,926,464-byte OXVD01 pack".into());
+            }
+            #[cfg(feature = "npu-prefill")]
+            oxn::vdraft::OxvdPack::from_file(path)?;
+            Ok(())
+        }),
+    ),
     ("OXE_NEMO_HMX_DSA", Kind::Bool01),
     ("OXE_NEMO_SPIN_POOL", Kind::Bool01),
     ("OXE_NEMO_GDP_PREFIX", Kind::Bool01),
@@ -553,6 +568,7 @@ fn check_one(name: &str, kind: Kind, v: &str) -> Result<serde_json::Value, Strin
     }
     // Match metal_option in flash_graph.cpp, including vertical tabs.
     let t = match name {
+        "OXE_NEMO_VTCM_DRAFTER" | "OXE_NEMO_HMX_DSA" => v,
         "OXE_METAL" | "OXE_METAL_RESIDENT" | "OXE_METAL_QWEN_PREFILL" | "OXE_METAL_QWEN_STEP" => {
             v.trim_matches(|c: char| c.is_ascii_whitespace() || c == '\x0b')
         }
@@ -560,7 +576,8 @@ fn check_one(name: &str, kind: Kind, v: &str) -> Result<serde_json::Value, Strin
     };
     // an empty value is read as unset (the default) by the number and word readers; not by the 0/1 switches
     // (`v != "0"`: empty = ON, which is not the default of OXE_PF_GROUP_UNALIGNED): those must say 0 or 1
-    if t.is_empty() && !matches!(kind, Kind::Any | Kind::Bool01) {
+    if t.is_empty() && name != "OXE_NEMO_VTCM_DRAFTER" && !matches!(kind, Kind::Any | Kind::Bool01)
+    {
         return Ok(J::String("default".into()));
     }
     match kind {
@@ -717,5 +734,20 @@ fn nano_decode_cores_uses_affinity_parser() {
     assert!(report.errors.is_empty() && report.warnings.is_empty());
     for v in ["", "4-2", "0,x", " 0"] {
         assert_eq!(check(v).errors.len(), 1);
+    }
+}
+
+#[test]
+fn nano_accelerator_settings() {
+    let check = |key: &str, v: &str| check_env(&[(key.into(), v.into())]).errors.len();
+    for v in ["0", "1"] {
+        assert_eq!(check("OXE_NEMO_HMX_DSA", v), 0)
+    }
+    for v in ["", "2", "true", " 1"] {
+        assert_eq!(check("OXE_NEMO_HMX_DSA", v), 1)
+    }
+    let short = tempfile::NamedTempFile::new().unwrap();
+    for v in ["", ".", short.path().to_str().unwrap()] {
+        assert_eq!(check("OXE_NEMO_VTCM_DRAFTER", v), 1)
     }
 }

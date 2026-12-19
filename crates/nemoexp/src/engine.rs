@@ -1,5 +1,7 @@
 mod depth;
 pub(crate) mod overlap;
+#[cfg(feature = "npu-prefill")]
+mod vtcm;
 use overlap::Mode;
 mod shortlist;
 use shortlist::AdaptiveDraftShortlist;
@@ -28,6 +30,8 @@ pub fn prefill_batch() -> usize {
 /// Shared weights and one LFU arena. Lock before entering Rayon so a
 /// nested parallel job cannot block a worker on its own cache.
 pub struct NemoShared {
+    #[cfg(feature = "npu-prefill")]
+    drafter: Option<vtcm::Drafter>,
     pub(crate) expert_overlap: Mode,
     lane: Option<Lane>,
     pub(crate) plan: Plan,
@@ -290,6 +294,8 @@ fn compute_pool(cpus: &[usize], n: usize) -> Result<Arc<rayon::ThreadPool>> {
 }
 /// One independent sequence, including tentative MTP and replay state.
 pub struct NemoSession {
+    #[cfg(feature = "npu-prefill")]
+    draft_id: Arc<()>,
     #[cfg(test)]
     trace: Option<Batch>,
     route_path: Option<std::path::PathBuf>,
@@ -402,7 +408,22 @@ impl NemoSession {
         )?;
         #[cfg(feature = "npu-prefill")]
         let mut plan = plan;
+        #[cfg(feature = "npu-prefill")]
+        let drafter = if max_depth > 0 && !plan.fleet {
+            std::env::var_os("OXE_NEMO_VTCM_DRAFTER").and_then(|path| {
+                vtcm::Drafter::open(plan.hmx.as_ref(), Path::new(&path), s.vocab).unwrap_or_else(
+                    |err| {
+                        eprintln!("Nano VTCM drafter unavailable, using CPU MTP: {err}");
+                        None
+                    },
+                )
+            })
+        } else {
+            None
+        };
         let shared = Arc::new(NemoShared {
+            #[cfg(feature = "npu-prefill")]
+            drafter,
             #[cfg(feature = "npu-prefill")]
             hmx: plan.hmx.take(),
             expert_overlap: Mode::read("OXE_NEMO_EXPERT_OVERLAP")?,
@@ -449,6 +470,8 @@ impl NemoSession {
             .filter(|p| !p.is_empty())
             .map(Into::into);
         Ok(Self {
+            #[cfg(feature = "npu-prefill")]
+            draft_id: Arc::new(()),
             adaptive: match AdaptiveDraftShortlist::eligible_head(&shared.plan) {
                 Some(head) => AdaptiveDraftShortlist::configured(
                     head,
@@ -691,6 +714,10 @@ impl NemoSession {
         Ok(())
     }
     fn truncate(&mut self, n: usize) {
+        #[cfg(feature = "npu-prefill")]
+        if let Some(d) = &self.graph.shared.drafter {
+            d.truncate(self.graph.shared.hmx.as_ref(), &self.draft_id, n);
+        }
         self.tokens.truncate(n);
         for (i, kv) in self.graph.kv.iter_mut().enumerate() {
             kv.truncate(self.graph.s, n.saturating_sub(usize::from(i == 40)))
@@ -1286,6 +1313,47 @@ impl NemoSession {
         if !copy.is_empty() {
             t.extend_from_slice(&copy[..copy.len().min(room)])
         } else if self.graph.shared.mtp_enabled && room > 0 && draft > 0 && !self.last.is_empty() {
+            #[cfg(feature = "npu-prefill")]
+            if let Some(d) = &self.graph.shared.drafter {
+                let start = std::time::Instant::now();
+                if let Some(ids) = d.propose(
+                    self.graph.shared.hmx.as_ref(),
+                    &self.draft_id,
+                    base,
+                    token,
+                    &self.last,
+                    room.min(draft),
+                ) {
+                    let elapsed = start.elapsed();
+                    self.graph.stats.draft += elapsed;
+                    self.graph.stats.vtcm_steps += ids.len() as u64;
+                    for i in 0..ids.len() {
+                        self.control.attempt(
+                            i,
+                            elapsed.as_secs_f64() * 1000. / ids.len() as f64,
+                            true,
+                        );
+                    }
+                    t.extend_from_slice(&ids);
+                    if let Err(e) = self
+                        .check(&t)
+                        .and_then(|_| crate::graph::check_cancel(self.graph.cancel.as_deref()))
+                    {
+                        self.truncate(base);
+                        return Err(e);
+                    }
+                    // No native MTP anchor was run. Teach all committed inputs
+                    // so a missing seed or a lost accelerator can resume on CPU.
+                    return Ok(DraftProposal {
+                        tokens: t,
+                        mtp: ids.len(),
+                        attempts: 0,
+                        episodic: false,
+                        confidence,
+                        verify_start: std::time::Instant::now(),
+                    });
+                }
+            }
             let mut h = Vec::new();
             let mut chain = 1.;
             let result = (|| -> Result<()> {

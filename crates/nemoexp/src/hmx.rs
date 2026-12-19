@@ -129,7 +129,11 @@ impl HmxRuntime {
             emu,
             policy,
             list,
-            oxn::CAP_W8A8_RELU2 | oxn::CAP_W8A8_XU8 | oxn::CAP_VTCM_FFN | oxn::CAP_DSA,
+            oxn::CAP_W8A8_RELU2
+                | oxn::CAP_W8A8_XU8
+                | oxn::CAP_VTCM_FFN
+                | oxn::CAP_DSA
+                | oxn::CAP_VTCM_DRAFT,
         )
     }
     pub fn open_with_caps(
@@ -635,6 +639,16 @@ pub(crate) struct Slot {
     pub(crate) runtime: Mutex<HmxRuntime>,
 }
 impl Slot {
+    pub(crate) fn with_ctx<T: Send>(
+        &self,
+        run: impl FnOnce(&mut NpuCtx) -> Result<T> + Send,
+    ) -> Result<T> {
+        self.submit.project(Priority::High, move || {
+            let mut rt = self.runtime.lock().map_err(|_| "HMX mutex poisoned")?;
+            let ctx = &mut rt.ctx;
+            self.submit.install(move || run(ctx))
+        })
+    }
     pub fn new(rt: HmxRuntime, config: Option<experts::Config>, s: Shape) -> Result<Self> {
         let experts = config
             .filter(|_| rt.fused)

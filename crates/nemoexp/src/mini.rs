@@ -4167,3 +4167,153 @@ fn hmx_fused_experts() {
     engine.reset();
     assert_eq!(first, bits(&engine.prefill(&prompt).unwrap()));
 }
+
+#[cfg(all(test, feature = "npu-prefill"))]
+#[test]
+fn vtcm_target_parity_and_recovery() {
+    use oxn::vdraft::*;
+    // A zero INT8 model always emits shortlist index zero. Exercise both
+    // mappings so a leaked shortlist index cannot silently pass the test.
+    if std::env::var_os("NEMO_TEST_DRAFT_ID").is_none() {
+        let mut payload = vec![128; VDRAFT_PAYLOAD_BYTES];
+        for m in VDRAFT_MATRICES {
+            payload[m.scales_off..][..m.rows * 4]
+                .copy_from_slice(&1f32.to_le_bytes().repeat(m.rows));
+        }
+        payload[VDRAFT_PACKED_BYTES..]
+            .copy_from_slice(&1f32.to_le_bytes().repeat(VDRAFT_NORM_BYTES / 4));
+        for id in [0, 7] {
+            let mut map = std::array::from_fn(|i| i as u32);
+            map.swap(0, id);
+            let pack = OxvdPack::from_payload_and_vocab(&payload, map).unwrap();
+            let file = tempfile::NamedTempFile::new().unwrap();
+            fs::write(file.path(), pack.to_bytes()).unwrap();
+            assert!(std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("vtcm_target_parity_and_recovery")
+                .env("NEMO_TEST_DRAFT_ID", id.to_string())
+                .env("OXE_NEMO_VTCM_DRAFTER", file.path())
+                .env("OXE_NEMO_MTP_MAX_DEPTH", "4")
+                .status()
+                .unwrap()
+                .success());
+        }
+        return;
+    }
+    let id = std::env::var("NEMO_TEST_DRAFT_ID")
+        .unwrap()
+        .parse::<u32>()
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let shape = Shape { vocab: 16384, ..S };
+    let (mut tensors, _) = fixtures();
+    let emb = tensors.get_mut("tok_embeddings.weight").unwrap();
+    emb.0[0] = shape.vocab;
+    emb.2 = emb.2.repeat(shape.vocab / S.vocab);
+    let head = tensors.get_mut("output.weight").unwrap();
+    head.0[0] = shape.vocab;
+    // A nonuniform target with a known winner and a long sampled tail.
+    head.2 = vec![0; shape.vocab * S.d * 2];
+    head.2[..S.d * 2].copy_from_slice(&half::bf16::from_f32(0.125).to_le_bytes().repeat(S.d));
+    write_st(dir.path(), tensors);
+    let (files, desc) = weights::Files::open(dir.path()).unwrap();
+    let plan = files
+        .plan_with(&desc, shape, true, Q8, Some(weights::Accelerator::Emu))
+        .unwrap();
+    let mut spec = Engine::new(
+        (plan, 464),
+        shape,
+        128,
+        4,
+        pool(&[]).unwrap(),
+        false,
+        || Some(u64::MAX),
+    )
+    .unwrap();
+    let mut plain = spec.shared().new_session().unwrap();
+    let shared = spec.shared();
+    let slot = shared.hmx.as_ref().unwrap();
+    let pos = || slot.with_ctx(|ctx| ctx.vtcm_draft_crc().map(|r| r.kv_pos));
+    assert_eq!(pos().unwrap(), 0);
+    let prompt = [1; 64];
+    assert_eq!(
+        bits(&spec.prefill(&prompt).unwrap()),
+        bits(&plain.prefill(&prompt).unwrap())
+    );
+    assert!(pos().is_err(), "HMX prefill must evict the pack");
+    let mut token = 1;
+    let mut expected = 0;
+    for steps in 1..=4 {
+        spec.control = Default::default();
+        let before = spec.graph.stats.vtcm_steps;
+        let (extra, rows) = spec.burst(token, &[], steps).unwrap();
+        assert_eq!(spec.graph.stats.vtcm_steps - before, steps as u64);
+        if id == 0 {
+            assert_eq!(extra, vec![0; steps]);
+        } else {
+            assert!(extra.is_empty());
+            assert_eq!(spec.rejection().unwrap().0, id);
+        }
+        assert_eq!(pos().unwrap(), expected + extra.len() as u32);
+        let sampled = steps == 3;
+        for (i, row) in rows.iter().enumerate() {
+            let reference = plain.decode(token).unwrap();
+            assert_eq!(bits(row), bits(&reference));
+            if sampled {
+                // Inverse CDF on complete target logits with the same draw.
+                let sample = |v: &Row| {
+                    let peak = v[winner(v) as usize];
+                    let weights: Vec<_> = v
+                        .iter()
+                        .map(|&x| (f64::from(x - peak) / 0.8).exp())
+                        .collect();
+                    let mut left = 0.31 * weights.iter().sum::<f64>();
+                    weights
+                        .iter()
+                        .position(|w| {
+                            left -= w;
+                            left <= 0.
+                        })
+                        .unwrap() as u32
+                };
+                token = sample(&reference);
+                assert_eq!(token, sample(row));
+                assert_ne!(token, 0);
+                spec.rewind(1).unwrap();
+                break;
+            }
+            token = winner(&reference);
+            if i < extra.len() {
+                assert_eq!(extra[i], token)
+            }
+        }
+        if !sampled {
+            expected += extra.len() as u32
+        }
+        assert_eq!(pos().unwrap(), expected);
+        assert_eq!(spec.tokens(), plain.tokens());
+        assert!(spec.bank == plain.bank);
+    }
+    if id == 0 {
+        let mut other = shared.new_session().unwrap();
+        other.prefill(&[2, 3]).unwrap();
+        let (extra, _) = other.burst(1, &[], 2).unwrap();
+        assert_eq!(extra.len(), 2);
+        assert_eq!(pos().unwrap(), 2, "a different session must start fresh");
+        spec.restore(&spec.snapshot()).unwrap();
+        assert_eq!(
+            pos().unwrap(),
+            2,
+            "a stale owner must not rewind another sequence"
+        );
+        other.reset();
+        assert_eq!(pos().unwrap(), 0);
+    }
+    // An out-of-shortlist input must still have usable native teacher KV.
+    spec.control = Default::default();
+    let before = spec.graph.stats.vtcm_steps;
+    let (_, rows) = spec.burst(9000, &[], 1).unwrap();
+    assert_eq!(bits(&rows[0]), bits(&plain.decode(9000).unwrap()));
+    assert_eq!(spec.graph.stats.vtcm_steps, before);
+    spec.reset();
+    assert_eq!(pos().unwrap(), 0);
+}
