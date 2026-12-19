@@ -1,12 +1,12 @@
-//! OXQSTQ1 routed projections. The four-row codec and dot schedule are
-//! adapted from NeMo E17. Qwen uses SwiGLU and separate gate/up matrices.
+//! OXQSTQ1 and OXQSTQ2 routed projections. The four-row codec and dot schedule are
+//! adapted from NeMo E17. Qwen uses SwiGLU with paired gate/up rows in v2.
 use crate::qwen4_experts::{EXPERTS, FF_EXP, LAYERS, N_EMBD, TOP_K};
 use half::f16;
 mod kernel;
 use kernel::{dot, Rate};
 mod store;
 pub(crate) use store::Sidecar;
-pub use store::{check_mapped_fallback, pack};
+pub use store::{check_mapped_fallback, pack, pack_format, Format};
 
 const MATRIX: usize = N_EMBD * FF_EXP;
 
@@ -94,7 +94,7 @@ fn update(
 
 // Four independent paths in parallel. The low bit of each branch selects
 // the destination state. Store both survivor paths as eight packed nibbles.
-fn search(rate: Rate, x: &[f32; 32], scale: f32, w: &mut [u8], row: usize) {
+fn search(rate: Rate, x: &[f32; 32], scale: f32, w: &mut [u8], row: usize) -> [u32; 4] {
     let lut = rate.levels().map(|v| v as f32 * scale);
     let mut cost = [[0.; 4], [f32::INFINITY; 4]];
     let mut path = [[0u32; 4]; 2];
@@ -118,8 +118,8 @@ fn search(rate: Rate, x: &[f32; 32], scale: f32, w: &mut [u8], row: usize) {
         cost = best;
         path = next;
     }
-    for lane in 0..4 {
-        let p = path[usize::from(cost[1][lane] < cost[0][lane])][lane];
+    let paths = std::array::from_fn(|lane| path[usize::from(cost[1][lane] < cost[0][lane])][lane]);
+    for (lane, &p) in paths.iter().enumerate() {
         let i = row * 4 + lane;
         for t in 0..8 {
             let q = (p >> (4 * t)) as u8 & 7;
@@ -133,120 +133,233 @@ fn search(rate: Rate, x: &[f32; 32], scale: f32, w: &mut [u8], row: usize) {
             }
         }
     }
+    paths
 }
 
-fn pack_matrix(rate: Rate, src: &mut [f32], cols: usize) -> Result<Vec<u8>, String> {
-    let mut result = vec![0; src.len() / 512 * rate.tile()];
-    for (tiles, rows) in result
-        .chunks_exact_mut(cols / 128 * rate.tile())
-        .zip(src.chunks_exact_mut(4 * cols))
-    {
-        for (r, x) in rows.chunks_exact_mut(cols).enumerate() {
-            rotate(x);
-            for (tile, values) in tiles
-                .chunks_exact_mut(rate.tile())
-                .zip(x.as_chunks::<128>().0)
-            {
-                let rms = (values.iter().map(|v| v * v).sum::<f32>() / 128.).sqrt();
-                let scale = f16::from_f32(rms / 42.);
-                if !scale.is_finite() {
-                    return Err("invalid STQ weight scale".into());
-                }
-                tile[2 * r..2 * r + 2].copy_from_slice(&scale.to_le_bytes());
-                for (block, v) in tile[8..]
-                    .chunks_exact_mut(rate.bytes())
-                    .zip(values.as_chunks::<32>().0)
-                {
-                    search(rate, v, scale.to_f32(), block, r);
+// Fit the signed scale to the selected paths. This offline least-squares
+// step matters for symmetric inputs where mirroring alone need not help.
+fn fit(values: &[f32; 32], paths: [u32; 4], rate: Rate, stats: &mut [f32; 2]) {
+    let lut = rate.levels();
+    for (lane, path) in paths.into_iter().enumerate() {
+        let mut state = 0;
+        for t in 0..8 {
+            let q = ((path >> (4 * t)) & 7) as usize;
+            let level = lut[2 * q + state] as f32;
+            stats[0] += values[t * 4 + lane] * level;
+            stats[1] += level * level;
+            state = q & 1;
+        }
+    }
+}
+
+// In v2 zip gate and up so each four-row dot produces two SwiGLU
+// channels from the same Q8 activation loads. Down remains row-major.
+fn pack_matrix(
+    format: Format,
+    rate: Rate,
+    src: &mut [f32],
+    cols: usize,
+    up: Option<&mut [f32]>,
+) -> Result<Vec<u8>, String> {
+    let paired = up.is_some();
+    let mut result = vec![0; src.len() / 512 * rate.tile() * if paired { 2 } else { 1 }];
+    let mut extra = up.unwrap_or_default().chunks_exact_mut(cols);
+    let rows = src
+        .chunks_exact_mut(cols)
+        .flat_map(|row| std::iter::once(row).chain(extra.next()));
+    for (i, x) in rows.enumerate() {
+        let r = i % 4;
+        let stride = cols / 128 * rate.tile();
+        let tiles = &mut result[i / 4 * stride..][..stride];
+        let channel = if paired { i / 2 } else { i };
+        rotate(x);
+        for (tile, values) in tiles
+            .chunks_exact_mut(rate.tile())
+            .zip(x.as_chunks::<128>().0)
+        {
+            let rms = (values.iter().map(|v| v * v).sum::<f32>() / 128.).sqrt();
+            let mut scale = f16::from_f32(rms / 42.);
+            if !scale.is_finite() {
+                return Err("invalid STQ weight scale".into());
+            }
+            if format == Format::V2 {
+                // Even a zero row needs a nonzero scale in v2.
+                scale = scale.max(f16::from_bits(1));
+                if channel % 2 == 1 {
+                    scale = -scale;
                 }
             }
+            let mut stats = [0.; 2];
+            for (block, v) in tile[8..]
+                .chunks_exact_mut(rate.bytes())
+                .zip(values.as_chunks::<32>().0)
+            {
+                let paths = search(rate, v, scale.to_f32(), block, r);
+                if format == Format::V2 {
+                    fit(v, paths, rate, &mut stats);
+                }
+            }
+            if format == Format::V2 && stats[1] > 0. {
+                let fitted = f16::from_f32(stats[0] / stats[1]);
+                if fitted.is_finite() && fitted.to_f32() * scale.to_f32() > 0. {
+                    scale = fitted;
+                }
+            }
+            tile[2 * r..2 * r + 2].copy_from_slice(&scale.to_le_bytes());
         }
     }
     Ok(result)
 }
 
+const MAX_BATCH: usize = 64;
+
+// Match the native kernels without padding or changing reduction order.
+fn panels(m: usize, mut visit: impl FnMut(usize, usize)) {
+    // Portable decoding can apply each reconstructed level to all
+    // hits at once, without the register limits of the SDOT kernels.
+    #[cfg(qsa_asm)]
+    let native = std::arch::is_aarch64_feature_detected!("dotprod");
+    #[cfg(not(qsa_asm))]
+    let native = false;
+    if !native {
+        visit(0, m);
+        return;
+    }
+    let mut start = 0;
+    while start < m {
+        let width = match m - start {
+            8.. => 8,
+            4.. => 4,
+            _ => 1,
+        };
+        visit(start, width);
+        start += width;
+    }
+}
+
 struct Scratch {
     rows: Vec<f32>,
-    gate: Vec<f32>,
     q: Vec<[i8; 32]>,
     factors: Vec<f32>,
 }
 impl Scratch {
     fn new() -> Self {
-        let n = 8 * N_EMBD;
+        let n = MAX_BATCH * N_EMBD;
         Self {
             rows: vec![0.; n],
-            gate: vec![0.; 8 * FF_EXP],
             q: vec![[0; 32]; n / 32],
             factors: vec![0.; n / 32],
         }
     }
     fn prepare(&mut self, cols: usize, m: usize) {
-        for a in 0..m {
-            let x = &mut self.rows[a * cols..][..cols];
-            rotate(x);
-            for (j, v) in x.as_chunks::<32>().0.iter().enumerate() {
-                let k = j * m + a;
-                let scale = v.iter().fold(0f32, |p, x| p.max(x.abs())) / 127.;
-                self.factors[k] = scale;
-                let inv = if scale == 0. { 0. } else { scale.recip() };
-                self.q[k] = v.map(|x| (x * inv).round_ties_even() as i8);
+        panels(m, |start, width| {
+            for a in start..start + width {
+                let x = &mut self.rows[a * cols..][..cols];
+                rotate(x);
+                for (j, v) in x.as_chunks::<32>().0.iter().enumerate() {
+                    let k = start * (cols / 32) + j * width + a - start;
+                    let scale = v.iter().fold(0f32, |p, x| p.max(x.abs())) / 127.;
+                    self.factors[k] = scale;
+                    let inv = if scale == 0. { 0. } else { scale.recip() };
+                    self.q[k] = v.map(|x| (x * inv).round_ties_even() as i8);
+                }
             }
-        }
+        });
     }
     fn project<const REF: bool>(&mut self, rate: Rate, w: &[u8], cols: usize, m: usize) {
-        match m {
-            1 => self.project_rows::<1, REF>(rate, w, cols),
-            4 => self.project_rows::<4, REF>(rate, w, cols),
-            8 => self.project_rows::<8, REF>(rate, w, cols),
-            _ => unreachable!(),
-        }
+        self.project_groups::<REF, false>(rate, w, cols, m)
     }
-    fn project_rows<const M: usize, const REF: bool>(&mut self, rate: Rate, w: &[u8], cols: usize) {
-        let rows = MATRIX / cols;
+    fn project_groups<const REF: bool, const PAIRED: bool>(
+        &mut self,
+        rate: Rate,
+        w: &[u8],
+        cols: usize,
+        m: usize,
+    ) {
+        // Keep the weight group (at most 3.2 KiB) in L1 across all
+        // panels before advancing, even for 64 hits on one expert.
         for (i, group) in w.chunks_exact(cols / 128 * rate.tile()).enumerate() {
-            let mut sum = [[0.; 4]; M];
-            #[cfg(qsa_asm)]
-            if !REF && std::arch::is_aarch64_feature_detected!("dotprod") {
-                kernel::rows(rate, group, &self.q, &self.factors, &mut sum);
-                for (a, v) in sum.iter().enumerate() {
-                    self.rows[a * rows + i * 4..][..4].copy_from_slice(v);
+            panels(m, |start, width| match width {
+                1 => self.group::<1, REF, PAIRED>(rate, group, cols, i, start, width),
+                4 => self.group::<4, REF, PAIRED>(rate, group, cols, i, start, width),
+                8 => self.group::<8, REF, PAIRED>(rate, group, cols, i, start, width),
+                _ => self.group::<MAX_BATCH, true, PAIRED>(rate, group, cols, i, start, width),
+            });
+        }
+    }
+    fn group<const M: usize, const REF: bool, const PAIRED: bool>(
+        &mut self,
+        rate: Rate,
+        group: &[u8],
+        cols: usize,
+        i: usize,
+        start: usize,
+        width: usize,
+    ) {
+        let q = &self.q[start * (cols / 32)..];
+        let factors = &self.factors[start * (cols / 32)..];
+        let sum = Self::dots::<M, REF>(rate, group, q, factors, width);
+        let rows = MATRIX / cols;
+        for (a, v) in sum[..width].iter().enumerate() {
+            let dst = &mut self.rows[(start + a) * rows..][..rows];
+            if PAIRED {
+                for (j, &[g, u]) in v.as_chunks::<2>().0.iter().enumerate() {
+                    dst[2 * i + j] = u * (g / (1. + (-g).exp()));
                 }
-                continue;
-            }
-            for (j, tile) in group.chunks_exact(rate.tile()).enumerate() {
-                let scales: [f32; 4] = std::array::from_fn(|r| {
-                    f16::from_le_bytes([tile[2 * r], tile[2 * r + 1]]).to_f32()
-                });
-                for (b, block) in tile[8..].chunks_exact(rate.bytes()).enumerate() {
-                    let mut dots = [[0; 4]; M];
-                    let offset = (j * 4 + b) * M;
-                    if REF {
-                        kernel::reference(rate, block, &self.q[offset..][..M], &mut dots)
-                    } else {
-                        dot(rate, block, &self.q[offset..][..M], &mut dots)
-                    }
-                    for a in 0..M {
-                        for (r, scale) in scales.iter().enumerate() {
-                            sum[a][r] += (dots[a][r] as f32 * scale) * self.factors[offset + a];
-                        }
-                    }
-                }
-            }
-            for (a, v) in sum.iter().enumerate() {
-                self.rows[a * rows + i * 4..][..4].copy_from_slice(v);
+            } else {
+                dst[4 * i..][..4].copy_from_slice(v);
             }
         }
     }
-    fn expert(&mut self, rate: Rate, w: &[u8], m: usize) {
+    fn dots<const M: usize, const REF: bool>(
+        rate: Rate,
+        group: &[u8],
+        q: &[[i8; 32]],
+        factors: &[f32],
+        width: usize,
+    ) -> [[f32; 4]; M] {
+        let mut sum = [[0.; 4]; M];
+        #[cfg(qsa_asm)]
+        if !REF && std::arch::is_aarch64_feature_detected!("dotprod") {
+            kernel::rows(rate, group, q, factors, &mut sum);
+            return sum;
+        }
+        for (j, tile) in group.chunks_exact(rate.tile()).enumerate() {
+            let scales: [f32; 4] = std::array::from_fn(|r| {
+                f16::from_le_bytes([tile[2 * r], tile[2 * r + 1]]).to_f32()
+            });
+            for (b, block) in tile[8..].chunks_exact(rate.bytes()).enumerate() {
+                let mut dots = [[0; 4]; M];
+                let offset = (j * 4 + b) * width;
+                if REF {
+                    kernel::reference(rate, block, &q[offset..][..width], &mut dots[..width])
+                } else {
+                    dot(rate, block, &q[offset..][..width], &mut dots[..width])
+                }
+                for a in 0..width {
+                    for (r, scale) in scales.iter().enumerate() {
+                        sum[a][r] += (dots[a][r] as f32 * scale) * factors[offset + a];
+                    }
+                }
+            }
+        }
+        sum
+    }
+    fn expert(&mut self, format: Format, rate: Rate, w: &[u8], m: usize) {
         let size = w.len() / 3;
         self.prepare(N_EMBD, m);
-        self.project::<false>(rate, &w[..size], N_EMBD, m);
-        let n = m * FF_EXP;
-        self.gate[..n].copy_from_slice(&self.rows[..n]);
-        self.project::<false>(rate, &w[size..2 * size], N_EMBD, m);
-        for (u, g) in self.rows[..n].iter_mut().zip(&self.gate) {
-            *u *= g / (1. + (-g).exp());
+        if format == Format::V2 {
+            self.project_groups::<false, true>(rate, &w[..2 * size], N_EMBD, m);
+        } else {
+            self.project::<false>(rate, &w[..size], N_EMBD, m);
+            let n = m * FF_EXP;
+            // The input is already quantized. Reuse the spare row space.
+            self.rows.copy_within(..n, n);
+            self.project::<false>(rate, &w[size..2 * size], N_EMBD, m);
+            let (up, gate) = self.rows.split_at_mut(n);
+            for (u, g) in up.iter_mut().zip(gate.iter()) {
+                *u *= g / (1. + (-g).exp());
+            }
         }
         self.prepare(FF_EXP, m);
         self.project::<false>(rate, &w[2 * size..], FF_EXP, m);
