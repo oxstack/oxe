@@ -402,9 +402,9 @@ pub const W8A8_F_X_TILES: u32 = 0x08;
 pub const W8A8_F_SWIGLU: u32 = 0x10;
 /// Packed pairs of 128-byte vectors with q+8 nibbles and unchanged metadata.
 pub const W8A8_F_W4: u32 = 0x20;
-/// Apply a W-slot FP16 lookup table after the final three-pass readout.
+/// Apply register-only `squared_relu` epilogue after the final readout (2-pass or 3-pass).
 pub const W8A8_F_RELU2T16: u32 = 0x40;
-/// Unsigned zero-point-zero tiled activations for three-pass blocks up to 256.
+/// Unsigned zero-point-zero tiled activations (3-pass `K_blk <= 256`; 2-pass `K_blk <= 1024` with safe shift).
 pub const W8A8_F_X_NONNEG: u32 = 0x80;
 pub const W8A8_F_KNOWN: u32 = 0xff;
 #[allow(dead_code)]
@@ -462,6 +462,20 @@ pub const fn w8a8_auto_shift(k_blk: u32) -> u32 {
         4
     } else {
         5
+    }
+}
+
+/// Effective 2-pass arithmetic right shift matching `oxn_w8a8_eff_shift`.
+#[inline]
+pub const fn w8a8_eff_shift(k_blk: u32, flags: u32, sh1: u32) -> u32 {
+    if sh1 != 0 {
+        return sh1 - 1;
+    }
+    let sh = w8a8_auto_shift(k_blk);
+    if (flags & (W8A8_F_X_NONNEG | W8A8_F_2PASS)) == (W8A8_F_X_NONNEG | W8A8_F_2PASS) {
+        sh + 1
+    } else {
+        sh
     }
 }
 
@@ -869,8 +883,8 @@ impl BatchCmd {
         }
     }
 
-    /// Build a three-pass producer with a 128-byte aligned LUT offset
-    /// relative to the W slot (independent of the packed weights' offset).
+    /// Build a W8A8 producer with `W8A8_F_RELU2T16` and a 128-byte aligned `aux_off`
+    /// retained for wire compatibility with legacy LUT callers.
     pub const fn gemm_w8a8_relu2(w: &GemmW8a8Args, aux_off: u32) -> Self {
         let mut cmd = Self::gemm_w8a8(w);
         cmd.a[10] |= W8A8_F_RELU2T16;

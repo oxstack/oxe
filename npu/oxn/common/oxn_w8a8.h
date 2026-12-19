@@ -85,6 +85,16 @@ static inline uint32_t oxn_w8a8_auto_shift(uint32_t K_blk) {
     return 5u;
 }
 
+static inline uint32_t oxn_w8a8_eff_shift(uint32_t K_blk, uint32_t flags, uint32_t sh1) {
+    if (sh1) return sh1 - 1u;
+    uint32_t sh = oxn_w8a8_auto_shift(K_blk);
+    if ((flags & (OXN_W8A8_F_X_NONNEG | OXN_W8A8_F_2PASS)) ==
+        (OXN_W8A8_F_X_NONNEG | OXN_W8A8_F_2PASS)) {
+        sh += 1u;
+    }
+    return sh;
+}
+
 /* Minimum VTCM bytes for R64 = 1 (64 rows), C32 = 1 (or C32 = 2 for OXN_W8A8_F_SWIGLU). */
 static inline uint32_t oxn_w8a8_vtcm_min(uint32_t K, uint32_t K_blk, uint32_t flags) {
     const uint32_t nkt = K / 32u;
@@ -130,20 +140,36 @@ static inline int oxn_w8a8_check(const uint32_t * a, const struct oxn_slot_view 
     }
     if ((flags & OXN_W8A8_F_W4) && (K_blk != 64u && K_blk != 128u)) { *detail = K_blk; return OXN_E_GEMM_DIMS; }
     if (flags & ~OXN_W8A8_F_KNOWN) { *detail = flags; return OXN_E_GEMM_FLAGS; }
-    /* 255 * 127 * 256 fits signed 24-bit readout. A 512-wide dot may overflow. */
-    if ((flags & OXN_W8A8_F_X_NONNEG) &&
-        (!(flags & OXN_W8A8_F_X_TILES) || (flags & (OXN_W8A8_F_FWHT64 | OXN_W8A8_F_2PASS)) || K_blk > 256u)) {
-        *detail = flags;
-        return OXN_E_GEMM_FLAGS;
+    if (sh1 > 9u) { *detail = sh1; return OXN_E_GEMM_FLAGS; }
+    /* X_NONNEG (q_a in [0, 255], zero point 0):
+     *   - 3-pass: K_blk <= 256 fits worst-case signed 24-bit readout (255*127*256 = 8,290,560 < 2^23).
+     *   - 2-pass: K_blk <= 256 at shift == 8 fits worst-case signed 16-bit (32,385 <= 32,767).
+     *     For sparse RELU2T16 activations, K_blk <= 512 (shift >= 4, cap 524,272 = 3.16% of 16,581,120)
+     *     and K_blk <= 1024 (shift >= 5, cap 1,048,544 = 3.16% of 33,162,240) match signed 2-pass headroom;
+     *     auto-shift adds +1 for X_NONNEG | 2PASS (4 for <=512, 5 for <=1024). */
+    if (flags & OXN_W8A8_F_X_NONNEG) {
+        if (!(flags & OXN_W8A8_F_X_TILES) || (flags & OXN_W8A8_F_FWHT64)) {
+            *detail = flags;
+            return OXN_E_GEMM_FLAGS;
+        }
+        if (flags & OXN_W8A8_F_2PASS) {
+            const uint32_t eff_sh = oxn_w8a8_eff_shift(K_blk, flags, sh1);
+            if (K_blk > 1024u || (K_blk > 512u && eff_sh < 5u) || (K_blk > 256u && eff_sh < 4u)) {
+                *detail = flags;
+                return OXN_E_GEMM_FLAGS;
+            }
+        } else if (K_blk > 256u) {
+            *detail = flags;
+            return OXN_E_GEMM_FLAGS;
+        }
     }
     const uint32_t relu2 = flags & OXN_W8A8_F_RELU2T16;
-    if (relu2 && (flags & (OXN_W8A8_F_SWIGLU | OXN_W8A8_F_FWHT64 | OXN_W8A8_F_2PASS))) {
+    if (relu2 && (flags & OXN_W8A8_F_SWIGLU)) {
         *detail = flags;
         return OXN_E_GEMM_FLAGS;
     }
     const uint32_t swiglu = (flags & OXN_W8A8_F_SWIGLU) != 0u;
     if (swiglu && (O % 64u)) { *detail = O; return OXN_E_GEMM_DIMS; }
-    if (sh1 > 9u) { *detail = sh1; return OXN_E_GEMM_FLAGS; }
 
     const uint32_t sl[3]  = { a[OXN_W8A8_X_SLOT], a[OXN_W8A8_W_SLOT], a[OXN_W8A8_Y_SLOT] };
     const uint32_t off[3] = { a[OXN_W8A8_X_OFF],  a[OXN_W8A8_W_OFF],  a[OXN_W8A8_Y_OFF] };
