@@ -63,41 +63,43 @@ OXE_VL_INLINE void oxe_q6k_dots(const uint8_t *l, const uint8_t *h, const int8_t
         .if \sb < 2
         ldr q24, [%[h], #(\sb*128)]
         ldr q25, [%[h], #(\sb*128 + 64)]
-        .else
-        ushr v24.16b, v24.16b, #2
-        ushr v25.16b, v25.16b, #2
+        // Flip bit 5 in all four codes. Keep this plane for sb+2.
+        eor v24.16b, v24.16b, v30.16b
+        eor v25.16b, v25.16b, v30.16b
         .endif
-        ldr q20, [%[l], #(\sb*128)]
-        ldr q21, [%[l], #(\sb*128 + 64)]
+        ldr q14, [%[l], #(\sb*128)]
+        ldr q15, [%[l], #(\sb*128 + 64)]
         ldr h26, [%[s], #(\sb*8)]
         ldr h27, [%[s], #(\sb*8 + 32)]
         tbl v26.16b, {v26.16b}, %[repeat].16b
         tbl v27.16b, {v27.16b}, %[repeat].16b
-        .if !%c[fused] || \sb < 2
-        and v22.16b, v24.16b, v29.16b
-        and v23.16b, v25.16b, v29.16b
-        .endif
-        and v12.16b, v24.16b, v28.16b
-        and v13.16b, v25.16b, v28.16b
-        .if %c[fused] && \sb >= 2
-        // USHR already cleared the top two bits, SRI replaces the low four.
-        sri v24.16b, v20.16b, #4
-        sri v25.16b, v21.16b, #4
-        sub v22.16b, v24.16b, v30.16b
-        sub v23.16b, v25.16b, v30.16b
+        // Signed byte = 4*(code-32). SRI supplies the upper nibble
+        // in bits 5:2, then AND clears the two stray low bits.
+        shl v20.16b, v14.16b, #2
+        shl v21.16b, v15.16b, #2
+        .if \sb < 2
+        shl v22.16b, v24.16b, #2
+        shl v23.16b, v25.16b, #2
+        sli v20.16b, v24.16b, #6
+        sli v21.16b, v25.16b, #6
         .else
-        sri v22.16b, v20.16b, #4
-        sri v23.16b, v21.16b, #4
+        ushr v22.16b, v24.16b, #2
+        ushr v23.16b, v25.16b, #2
+        sli v20.16b, v22.16b, #6
+        sli v21.16b, v23.16b, #6
         .endif
-        sli v20.16b, v12.16b, #4
-        sli v21.16b, v13.16b, #4
         sshr v26.4s, v26.4s, #24
         sshr v27.4s, v27.4s, #24
-        sub v20.16b, v20.16b, v30.16b
-        sub v21.16b, v21.16b, v30.16b
-        .if !%c[fused] || \sb < 2
-        sub v22.16b, v22.16b, v30.16b
-        sub v23.16b, v23.16b, v30.16b
+        .if \sb < 2
+        sri v22.16b, v14.16b, #2
+        sri v23.16b, v15.16b, #2
+        and v22.16b, v22.16b, v28.16b
+        and v23.16b, v23.16b, v28.16b
+        .else
+        sri v24.16b, v14.16b, #2
+        sri v25.16b, v15.16b, #2
+        and v22.16b, v24.16b, v28.16b
+        and v23.16b, v25.16b, v28.16b
         .endif
         group \ptr, 0, %0.4s, %1.4s
         group \ptr, 2, %2.4s, %3.4s
@@ -107,9 +109,8 @@ OXE_VL_INLINE void oxe_q6k_dots(const uint8_t *l, const uint8_t *h, const int8_t
         add \ptr, \ptr, #(%c[np]*128)
         .endif
         .endm
-        movi v28.16b, #3
-        movi v29.16b, #48
-        movi v30.16b, #32
+        movi v28.16b, #252
+        movi v30.16b, #170
         mov w9, #2
         .macro clear reg, idx
         .if !%c[fused] || %c[np] > \idx
