@@ -1090,7 +1090,9 @@ struct Routes {
     latent: Batch,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn stream_routes(
+    #[cfg(feature = "npu-prefill")] expert: Option<(crate::hmx::Layer<'_>, usize)>,
     w: &Weights,
     b: usize,
     cache: &mut Cache,
@@ -1105,6 +1107,8 @@ fn stream_routes(
         latent,
     } = routes;
     let mut wide = mxfp4::Wide::default();
+    #[cfg(feature = "npu-prefill")]
+    let mut scratch = Vec::new();
     let mut timing = Stats::default();
     let mut sum = vec![vec![0.; latent[0].len()]; latent.len()];
     let s = cache.shape();
@@ -1140,12 +1144,33 @@ fn stream_routes(
                 inputs: group.iter().map(|&i| &x[i / 10]).collect(),
             })
             .collect();
-        let (results, zeros) = mxfp4::evaluate(&mut wide, &jobs, s, &mut timing);
+        #[cfg(feature = "npu-prefill")]
+        let projected = if let Some((layer, _)) = expert.filter(|(_, min)| bins[id].len() >= *min) {
+            let rows: Vec<_> = bins[id]
+                .iter()
+                .map(|&i| latent[i / 10].as_slice())
+                .collect();
+            Some(layer.expert_w1(s, up, &rows, &mut scratch, &mut timing)?)
+        } else {
+            None
+        };
+        #[cfg(not(feature = "npu-prefill"))]
+        let projected: Option<Batch> = None;
+        let (results, zeros) = match projected {
+            Some(rows) => mxfp4::evaluate_wide(&jobs, s, &mut timing, &mut wide, Some(&rows)),
+            None => mxfp4::evaluate(&mut wide, &jobs, s, &mut timing),
+        };
         for (&i, row) in bins[id].iter().zip(results.into_iter().flatten()) {
             outputs[i] = row;
         }
-        zeros
+        Ok(zeros)
     })?;
+    stats.hmx_expert_w1_calls += timing.hmx_expert_w1_calls;
+    stats.hmx_expert_w1_rows += timing.hmx_expert_w1_rows;
+    stats.hmx_expert_repack_ns += timing.hmx_expert_repack_ns;
+    stats.hmx_expert_dsp_ns += timing.hmx_expert_dsp_ns;
+    stats.hmx_dsp_ns += timing.hmx_dsp_ns;
+    stats.hmx_marshal_ns += timing.hmx_marshal_ns;
     stats.expert_decode_ns += timing.expert_decode_ns;
     stats.expert_act_ns += timing.expert_act_ns;
     for (route, y) in outputs.into_iter().enumerate() {
@@ -1226,6 +1251,8 @@ fn moe(
         }
         let sum = if r.len() > 8 {
             stream_routes(
+                #[cfg(feature = "npu-prefill")]
+                None,
                 w,
                 b,
                 cache,
@@ -1363,6 +1390,8 @@ pub(crate) fn routed(
 }
 
 pub(crate) struct Graph {
+    #[cfg(feature = "npu-prefill")]
+    pub cpu_fallback: bool,
     pub cancel: Option<std::sync::Arc<AtomicBool>>,
     pub tile: usize,
     #[cfg(test)]
@@ -1429,7 +1458,9 @@ impl Graph {
                 .shared
                 .hmx
                 .as_ref()
-                .filter(|_| prefilling && streams.len() >= crate::hmx::MIN_ROWS)
+                .filter(|_| {
+                    !self.cpu_fallback && prefilling && streams.len() >= crate::hmx::MIN_ROWS
+                })
                 .map(|rt| crate::hmx::Layer(rt, b));
             #[cfg(feature = "npu-prefill")]
             let accelerated = hmx.is_some();
@@ -1560,25 +1591,40 @@ impl Graph {
                     detail: self.stats.detail,
                     ..Default::default()
                 };
-                let (sum, shared) = rayon::join(
-                    || stream_routes(w, b, cache, routes, compact, &mut self.stats, cancel),
-                    || -> Result<Batch> {
-                        let mut shared = Vec::with_capacity(streams.len());
-                        for chunk in streams.chunks_mut(tile) {
-                            check_cancel(cancel)?;
-                            let x = read(chunk, &v["hc_attn_read"], None).0;
-                            let h = mix(chunk, x, &mut timing)?;
-                            let start = Instant::now();
-                            shared.extend(tile_ffn(&h, true, &mut timing)?);
-                            timing.shared_ffn_ns += start.elapsed().as_nanos();
-                            #[cfg(test)]
-                            if self.cancel_after_tile {
-                                cancel.unwrap().store(true, Ordering::Relaxed);
-                            }
+                #[cfg(feature = "npu-prefill")]
+                let expert = hmx
+                    .zip(self.shared.plan.expert_min)
+                    .filter(|(_, min)| streams.len() >= *min);
+                let sweep = || {
+                    stream_routes(
+                        #[cfg(feature = "npu-prefill")]
+                        expert,
+                        w,
+                        b,
+                        cache,
+                        routes,
+                        compact,
+                        &mut self.stats,
+                        cancel,
+                    )
+                };
+                let mixer = || -> Result<Batch> {
+                    let mut shared = Vec::with_capacity(streams.len());
+                    for chunk in streams.chunks_mut(tile) {
+                        check_cancel(cancel)?;
+                        let x = read(chunk, &v["hc_attn_read"], None).0;
+                        let h = mix(chunk, x, &mut timing)?;
+                        let start = Instant::now();
+                        shared.extend(tile_ffn(&h, true, &mut timing)?);
+                        timing.shared_ffn_ns += start.elapsed().as_nanos();
+                        #[cfg(test)]
+                        if self.cancel_after_tile {
+                            cancel.unwrap().store(true, Ordering::Relaxed);
                         }
-                        Ok(shared)
-                    },
-                );
+                    }
+                    Ok(shared)
+                };
+                let (sum, shared) = rayon::join(sweep, mixer);
                 merge_mixer(&mut self.stats, &timing);
                 let mut sum = sum?.into_iter();
                 let mut shared = shared?.into_iter();

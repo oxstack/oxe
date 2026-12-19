@@ -307,6 +307,8 @@ impl NemoSession {
             trace: None,
             warm_worker: None,
             graph: Graph {
+                #[cfg(feature = "npu-prefill")]
+                cpu_fallback: false,
                 cancel: None,
                 tile: crate::graph::MIXER_TILE,
                 #[cfg(test)]
@@ -531,17 +533,25 @@ impl NemoSession {
         self.bank = vec![Gdp::default(); 40];
         self.depth = INITIAL_DEPTH;
     }
+    fn snapshot_identity(&self) -> [u8; 32] {
+        let id = self.graph.shared.plan.fingerprint;
+        #[cfg(feature = "npu-prefill")]
+        if self.graph.cpu_fallback {
+            return blake3::derive_key("Nano expert HMX CPU replay v1", &id);
+        }
+        id
+    }
     pub fn snapshot(&self) -> Snapshot {
         Snapshot {
             depth: self.depth,
-            fingerprint: self.graph.shared.plan.fingerprint,
+            fingerprint: self.snapshot_identity(),
             gdp: self.bank.clone(),
             tokens: self.tokens.clone(),
             last: self.last.clone(),
         }
     }
     pub fn restore(&mut self, s: &Snapshot) -> Result<()> {
-        if s.fingerprint != self.graph.shared.plan.fingerprint {
+        if s.fingerprint != self.snapshot_identity() {
             return Err("Nano snapshot model or dense quantization mismatch".into());
         }
         if !self.tokens.starts_with(&s.tokens) {
@@ -670,7 +680,32 @@ impl NemoSession {
         self.graph.cancel = flag;
     }
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<Row> {
-        self.timed(|this| this.forward_checked(tokens, true))
+        self.timed(|this| {
+            #[cfg(feature = "npu-prefill")]
+            if this.graph.shared.plan.expert_min.is_some()
+                && !this.graph.cpu_fallback
+                && tokens.len().min(this.graph.shared.batch) >= crate::hmx::MIN_ROWS
+            {
+                this.check(tokens)?;
+                // A failed trunk resets the session. Retain only token IDs,
+                // bounded by the context, never a second copy of the KV.
+                let prefix = this.tokens.clone();
+                let result = this.forward_checked(tokens, true);
+                if let Err(ref error) = result {
+                    if crate::hmx::failed() && !error.starts_with("[cancelled]") {
+                        eprintln!("Nano HMX disabled, replaying on CPU: {error}");
+                        this.reset();
+                        this.graph.cpu_fallback = true;
+                        if !prefix.is_empty() {
+                            this.forward_checked(&prefix, true)?;
+                        }
+                        return this.forward_checked(tokens, true);
+                    }
+                }
+                return result;
+            }
+            this.forward_checked(tokens, true)
+        })
     }
     pub fn decode(&mut self, token: u32) -> Result<Row> {
         self.timed(|this| this.forward_checked(&[token], false))
@@ -681,7 +716,10 @@ impl NemoSession {
         let mut arena = shared.lock()?;
         self.ensure(&mut arena, tokens.len())?;
         #[cfg(feature = "npu-prefill")]
-        let _stream = if prefilling && tokens.len().min(shared.batch) >= crate::hmx::MIN_ROWS {
+        let _stream = if !self.graph.cpu_fallback
+            && prefilling
+            && tokens.len().min(shared.batch) >= crate::hmx::MIN_ROWS
+        {
             match shared
                 .hmx
                 .as_ref()
