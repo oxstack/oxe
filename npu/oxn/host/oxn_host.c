@@ -323,6 +323,14 @@ static int raw_cmd(struct oxn_host * h, int si, uint32_t op, const uint32_t * a,
         const char * what = (code == 0) ? "reply magic or op mismatch" : oxn_strerror(code);
         set_err(err, errlen, "session %d op %u rc %d status 0x%08x detail 0x%08x: %s", si, (unsigned) op, rc,
                 (unsigned) rsp->status, (unsigned) rsp->v[OXN_V_DETAIL], what);
+        /* The DSP leaves g.vdraft_loaded intact on OXN_E_VDRAFT_ARGS (e.g. expired REWIND_KV). */
+        if (op == OXN_OP_VTCM_DRAFT
+            && (rc == 0 || rc == OXN_E_VDRAFT_ARGS)
+            && rsp->status == OXN_E_VDRAFT_ARGS
+            && rsp->magic == OXN_MAGIC
+            && rsp->op == op) {
+            return -2;
+        }
         return -1;
     }
     return 0;
@@ -507,7 +515,11 @@ static int checked_cmd(struct oxn_host * h, int si, uint32_t op, const uint32_t 
             !oxn_ffn_edge_bytes(cmds, h->s[si].vtcm))
             return fail(h, err, errlen, "BATCH: invalid VTCM FFN pair");
     }
-    if (raw_cmd(h, si, op, a, na, rsp, wall_s, err, errlen, 1)) { h->failed = 1; return -1; }
+    const int cmd_rc = raw_cmd(h, si, op, a, na, rsp, wall_s, err, errlen, 1);
+    if (cmd_rc) {
+        if (cmd_rc != -2) h->failed = 1;
+        return -1;
+    }
     return 0;
 }
 

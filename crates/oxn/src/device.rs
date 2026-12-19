@@ -5298,3 +5298,127 @@ mod probes;
 
 #[cfg(test)]
 mod jit_lab;
+
+#[cfg(all(test, target_os = "linux"))]
+mod vdraft_host_recovery_tests {
+    use std::path::Path;
+    use std::process::Command;
+
+    #[test]
+    fn vdraft_args_rejection_keeps_host_healthy_and_fatal_errors_poison() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../npu/oxn");
+        let inc = std::env::var("FASTRPC_INC").unwrap_or_else(|_| "/usr/include/fastrpc".into());
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("test_vdraft_recovery.c");
+        let bin = dir.path().join("test_vdraft_recovery");
+        std::fs::write(
+            &src,
+            r#"
+#define dlopen fake_dlopen
+#define dlclose fake_dlclose
+#define dlsym fake_dlsym
+#include "oxn_host.c"
+#include <assert.h>
+
+static int mode;
+void *fake_dlopen(const char *p, int f) { (void)p; (void)f; return &mode; }
+int fake_dlclose(void *p) { (void)p; return 0; }
+void *fake_dlsym(void *p, const char *n) { (void)p; (void)n; return NULL; }
+static int fake_close(remote_handle64 h) { (void)h; return 0; }
+static int fake_invoke(remote_handle64 h, uint32_t sc, remote_arg *ra) {
+    (void)h; (void)sc;
+    const struct oxn_cmd *cmd = (const struct oxn_cmd *)ra[0].buf.pv;
+    struct oxn_rsp *rsp = (struct oxn_rsp *)ra[1].buf.pv;
+    rsp->op = cmd->op;
+    rsp->magic = OXN_MAGIC;
+    if (mode == 1) {
+        rsp->status = OXN_E_VDRAFT_ARGS;
+        rsp->v[OXN_V_DETAIL] = cmd->a[OXN_VDRAFT_NEW_POS];
+        return OXN_E_VDRAFT_ARGS;
+    }
+    if (mode == 2) {
+        rsp->status = OXN_E_VDRAFT_ARGS;
+        rsp->magic = 0;
+        return OXN_E_VDRAFT_ARGS;
+    }
+    if (mode == 3) {
+        rsp->status = OXN_E_VDRAFT_ARGS;
+        return -1;
+    }
+    if (mode == 4) {
+        rsp->status = OXN_E_VDRAFT_KERNEL;
+        return OXN_E_VDRAFT_KERNEL;
+    }
+    rsp->status = 0;
+    return 0;
+}
+
+static struct oxn_host *make_host(void) {
+    struct oxn_host *h = calloc(1, sizeof *h);
+    assert(h);
+    h->n = 1;
+    h->s[0].handle_open = 1;
+    h->s[0].caps = OXN_CAP_VTCM_DRAFT;
+    h->s[0].vtcm = OXN_VDRAFT_VTCM_MIN_BYTES;
+    h->s[0].sv[0].bytes = OXN_VDRAFT_TARGET_H_BYTES;
+    h->invoke = fake_invoke;
+    h->close_ = fake_close;
+    g_host = h;
+    return h;
+}
+
+int main(void) {
+    struct oxn_rsp rsp;
+    char err[256];
+    uint32_t rewind[9] = { OXN_VDRAFT_REWIND_KV, 0, 0, 0, 0, 0, 511, 0, 0 };
+    uint32_t crc[9]    = { OXN_VDRAFT_CRC, 0, 0, 0, 0, 0, 0, 0, 0 };
+    uint32_t reset[9]  = { OXN_VDRAFT_RESET_KV, 0, 0, 0, 0, 0, 0, 0, 0 };
+    uint32_t step[9]   = { OXN_VDRAFT_STEP, 0, 0, OXN_VDRAFT_TARGET_H_BYTES, 1, 3, 0, 0, 0 };
+
+    /* Recoverable OXN_E_VDRAFT_ARGS on REWIND_KV must not poison h->failed. */
+    struct oxn_host *h = make_host();
+    mode = 1;
+    assert(oxn_host_cmd(h, 0, OXN_OP_VTCM_DRAFT, rewind, 9, &rsp, NULL, err, sizeof err) == -1);
+    assert(oxn_host_failed(h) == 0);
+    assert(rsp.status == OXN_E_VDRAFT_ARGS);
+    mode = 0;
+    assert(oxn_host_cmd(h, 0, OXN_OP_VTCM_DRAFT, crc, 9, &rsp, NULL, err, sizeof err) == 0);
+    assert(oxn_host_cmd(h, 0, OXN_OP_VTCM_DRAFT, reset, 9, &rsp, NULL, err, sizeof err) == 0);
+    assert(oxn_host_cmd(h, 0, OXN_OP_VTCM_DRAFT, step, 9, &rsp, NULL, err, sizeof err) == 0);
+    assert(oxn_host_close_device(h, -1, 0) == 0);
+
+    /* Bad magic, transport error, and OXN_E_VDRAFT_KERNEL must still poison h->failed. */
+    for (int m = 2; m <= 4; ++m) {
+        h = make_host();
+        mode = m;
+        assert(oxn_host_cmd(h, 0, OXN_OP_VTCM_DRAFT, rewind, 9, &rsp, NULL, err, sizeof err) == -1);
+        assert(oxn_host_failed(h) == 1);
+        assert(oxn_host_close_device(h, -1, 0) == 0);
+    }
+    return 0;
+}
+"#,
+        )
+        .unwrap();
+        let cc = std::env::var("CC").unwrap_or_else(|_| "cc".into());
+        let status = Command::new(&cc)
+            .arg("-std=gnu11")
+            .arg("-Wall")
+            .arg("-Wextra")
+            .arg(format!("-I{}", root.join("host").display()))
+            .arg(format!("-I{}", root.join("common").display()))
+            .arg(format!("-I{inc}"))
+            .arg(&src)
+            .arg("-o")
+            .arg(&bin)
+            .arg("-ldl")
+            .arg("-pthread")
+            .status()
+            .expect("compile fake-transport oxn_host recovery test");
+        assert!(status.success(), "cc failed: {status}");
+        let status = Command::new(&bin)
+            .status()
+            .expect("run fake-transport oxn_host recovery test");
+        assert!(status.success(), "test binary failed: {status}");
+    }
+}

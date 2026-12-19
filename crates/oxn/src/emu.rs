@@ -7773,10 +7773,12 @@ mod tests {
         assert!(err.contains("VDRAFT_ARGS"));
         assert_eq!(emu.vdraft.as_ref().unwrap().kv_pos, 520);
         assert!(full == snapshot(&emu));
+        assert!(emu.vtcm_draft_crc(0).unwrap().ok);
         emu.vtcm_draft_rewind_kv(0, 516).unwrap();
         assert!(emu.vtcm_draft_rewind_kv(0, 515).is_err());
+        assert!(emu.vtcm_draft_crc(0).unwrap().ok);
         emu.vtcm_draft_reset_kv(0).unwrap();
-        step(&mut emu, 1, 3);
+        assert_eq!(step(&mut emu, 1, 3).kv_pos, 1);
         emu.vtcm_draft_rewind_kv(0, 0).unwrap();
     }
 }
