@@ -179,6 +179,37 @@ mod tests {
     }
 
     #[test]
+    fn swiglu_group_and_tail_bits() {
+        for n in [15, 16, 17, 28, 32, 49, 512, 2048] {
+            let mut x: Vec<_> = data(n).into_iter().map(|v| v * 0.125).collect();
+            let up = data(n + 1);
+            x[0] = -0.;
+            x[1] = f32::from_bits(1);
+            for exceptional in [false, true] {
+                if exceptional {
+                    x[n / 2] = -100.;
+                    x[n / 2 + 1] = 150.;
+                }
+                let mut want = vec![0.; n];
+                let mut got = vec![0.; n];
+                // A single vector at a time exercises the original
+                // exponent split and preserves the scalar tail.
+                for (j, dst) in want.chunks_mut(4).enumerate() {
+                    let start = j * 4;
+                    crate::ops::swiglu(&x[start..start + dst.len()], &up[start..], dst);
+                }
+                crate::ops::swiglu(&x, &up, &mut got);
+                assert!(
+                    got.iter()
+                        .zip(&want)
+                        .all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "n={n}"
+                );
+            }
+        }
+    }
+
+    #[test]
     #[expect(clippy::chunks_exact_to_as_chunks)]
     fn draft_gate_and_rotations() {
         for n in [

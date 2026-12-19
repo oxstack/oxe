@@ -868,6 +868,7 @@ finish oxe_w2_top1
 
 entry oxe_w2_silu
     poly_init
+#include "oxe_swiglu16.S"
     movi v31.4s, #0
 1:
     ldr q30, [x0], #16

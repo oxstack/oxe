@@ -87,6 +87,7 @@ fn main() {
         pf_m1
             .define("FG_WAVE4", None)
             .file("csrc/iq4xs_decode.S")
+            .file("csrc/iq4xs_four.S")
             .file("csrc/oxe_lowrank_asm.S");
     }
     if use_asm {
@@ -96,6 +97,7 @@ fn main() {
             .file("csrc/pf_lut4.S")
             .file("csrc/wave11_prefill.S")
             .file("csrc/iq4xs_decode.S")
+            .file("csrc/iq4xs_four.S")
             .file("csrc/oxe_lowrank_asm.S");
     } else {
         pf.define("NO_ASM_KERNELS", None);
