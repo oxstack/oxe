@@ -183,11 +183,18 @@ fn full_shape() {
 
 #[test]
 fn checked_store_and_resident_routes() {
+    check_routes(Format::Stq1);
+    check_routes(Format::Stq2);
+}
+fn check_routes(format: Format) {
     let mut plan = crate::engine::mini::stq_plan();
     let keys: Vec<_> = keys(&plan).collect();
     assert_eq!(keys.len(), 12);
     let original = plan.fingerprint;
     let mut h = header(&plan);
+    if format == Format::Stq2 {
+        h[..8].copy_from_slice(MAGIC2);
+    }
     let mut payload = Vec::new();
     for i in 0..12 {
         let r = RATES[i % 3];
@@ -195,6 +202,12 @@ fn checked_store_and_resident_routes() {
         for tile in bytes.chunks_exact_mut(r.tile()) {
             tile[..8].copy_from_slice(&f16::from_f32(0.0001).to_le_bytes().repeat(4));
             tile[8..].fill(i as u8);
+        }
+        if format == Format::Stq2 {
+            for tile in bytes[length(r) / 2..].chunks_exact_mut(r.bytes() + 2) {
+                tile[..2].copy_from_slice(&f16::from_f32(0.0001).to_le_bytes());
+                tile[2..].fill(i as u8);
+            }
         }
         h.push(r as u8);
         h.extend(blake3::hash(&bytes).as_bytes());
@@ -237,9 +250,30 @@ fn checked_store_and_resident_routes() {
     let mut sum = vec![vec![0.; NANO.latent]];
     let ids = [7, 0, 2, 4, 3, 9, 8, 1, 6, 5];
     let block = keys[0] / NANO.experts;
-    store
-        .grouped(&mut arena, block, &ids, &latent, &mut Default::default())
-        .unwrap();
+    if format == Format::Stq1 {
+        store
+            .grouped(&mut arena, block, &ids, &latent, &mut Default::default())
+            .unwrap();
+    } else {
+        let mut batch = vec![vec![0.; NANO.latent]; 3];
+        let mut stats = crate::stats::Stats::default();
+        store
+            .run(
+                &mut arena,
+                block,
+                &ids.repeat(3),
+                &[0.1; 30],
+                &vec![latent[0].clone(); 3],
+                &mut batch,
+                &mut stats,
+            )
+            .unwrap();
+        assert_eq!((stats.routes, stats.misses), (30, 10));
+        assert_eq!(batch[0], batch[1]);
+        assert_eq!(batch[0], batch[2]);
+        sum[0].copy_from_slice(&batch[0]);
+    }
+    let grouped_sum = sum[0].clone();
     let expected = store.scratch.outputs[..10 * NANO.latent].to_vec();
     store.clear();
     let mut stats = crate::stats::Stats::default();
@@ -276,6 +310,9 @@ fn checked_store_and_resident_routes() {
                     [(0, 10), (10, 10), (10, 20)][pass]
                 );
                 assert!(sum[0].iter().all(|v| v.is_finite()));
+                if format == Format::Stq2 {
+                    assert_eq!(sum[0], grouped_sum);
+                }
             }
         });
 }
@@ -293,7 +330,14 @@ fn streamed_round_trip() {
         assert_eq!(k, key);
         Ok(synthetic(&mut 42, NANO.latent, NANO.hidden, 1.))
     };
-    write_pack(&plan, &output, Target::Uniform(Rate::Two), source).unwrap();
+    write_pack(
+        &plan,
+        &output,
+        Target::Uniform(Rate::Two),
+        Format::Stq1,
+        source,
+    )
+    .unwrap();
     let mut store = Store::open(&output, &mut plan).unwrap();
     let mut arena = vec![0; length(Rate::Two)];
     assert_eq!(store.fetch(key, &mut arena).unwrap(), (Rate::Two, 0));
@@ -391,6 +435,7 @@ impl Store {
                 })
                 .collect(),
             scratch: Scratch::new(),
+            columns: Vec::new(),
             fifo: Default::default(),
             cursor: 0,
             used: 0,
@@ -466,7 +511,7 @@ fn routed_decode_timings() {
         let block = keys(&plan).next().unwrap() / NANO.experts;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("bench.stq");
-        write_pack(&plan, &path, Target::Uniform(rate), |k| {
+        write_pack(&plan, &path, Target::Uniform(rate), Format::Stq1, |k| {
             Ok(raw[k % NANO.experts].clone())
         })
         .unwrap();
@@ -560,5 +605,232 @@ fn routed_decode_timings() {
             blake3::hash(bytemuck::cast_slice(&sum[0]))
         );
         assert!(pct.iter().all(|p| (75.0..85.0).contains(p)));
+    }
+}
+
+fn column_error(rate: Rate, raw: &[u8], bytes: &[u8]) -> f64 {
+    let mut err = 0.;
+    for (c, col) in bytes.chunks_exact(bytes.len() / NANO.hidden).enumerate() {
+        let mut y = [0.; NANO.latent];
+        for (tile, dst) in col
+            .chunks_exact(rate.bytes() + 2)
+            .zip(y.as_chunks_mut::<128>().0.iter_mut())
+        {
+            let scale = f16::from_le_bytes([tile[0], tile[1]]).to_f32();
+            decode(rate, &tile[2..], |r, i, q| {
+                dst[i / 4 * 16 + r * 4 + i % 4] = scale * q as f32
+            });
+        }
+        rotation::inverse(&mut y);
+        for (v, row) in y
+            .iter()
+            .zip(raw.as_chunks::<{ NANO.hidden / 32 * 17 }>().0.iter())
+        {
+            let mut x = [0.; 32];
+            expand(&row[c / 32 * 17..][..17], &mut x);
+            err += ((v - x[c % 32]) as f64).powi(2);
+        }
+    }
+    err
+}
+
+#[test]
+#[ignore = "synthetic sparse routed layer, run alone for allocation counting"]
+fn bench_sparse_layer() {
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(12)
+        .build()
+        .unwrap()
+        .install(sparse_timings);
+}
+
+fn sparse_timings() {
+    use crate::test_alloc::{ACTIVE, COUNT};
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut seed = 73;
+    let base: Vec<_> = (0..NANO.latent)
+        .map(|_| (random(&mut seed) as f32 - 127.5) / 74.)
+        .collect();
+    let latent: Vec<crate::Row> = (0..8)
+        .map(|_| {
+            base.iter()
+                .map(|x| x + (random(&mut seed) as f32 - 127.5) / 370.)
+                .collect()
+        })
+        .collect();
+    let ids = [7, 0, 2, 4, 3, 9, 8, 1, 6, 5].repeat(8);
+    let weights: Vec<_> = (0..80).map(|i| (i % 10 + 1) as f32 / 55.).collect();
+    let mut cache = crate::cache::Cache::new(NANO, 10).unwrap();
+    let mut raw = Vec::new();
+    let mut exact = vec![vec![0.; NANO.latent]; 8];
+    for id in 0..10 {
+        let bytes = biased(&mut seed, NANO.latent, NANO.hidden, 1., &base);
+        let (up, down) = bytes.split_at(bytes.len() / 2);
+        let mut packed = bytes.clone();
+        mxfp4::PackedW2::pack(down, NANO.hidden, NANO.latent)
+            .unwrap()
+            .store(&mut packed[up.len()..]);
+        cache.admit_hint(id, &packed);
+        let weight = weights[ids.iter().position(|&i| i == id).unwrap()];
+        for (x, sum) in latent.iter().zip(&mut exact) {
+            let mut h = vec![0.; NANO.hidden];
+            let mut y = vec![0.; NANO.latent];
+            mxfp4::gemv_ref(up, x, &mut h).unwrap();
+            for v in &mut h {
+                *v = mxfp4::squared_relu(*v);
+            }
+            mxfp4::gemv_ref(down, &h, &mut y).unwrap();
+            for (a, b) in sum.iter_mut().zip(y) {
+                *a += weight * b;
+            }
+        }
+        raw.push(bytes);
+    }
+    let mut mx = mxfp4::DecodeScratch::new(NANO);
+    let energy: f64 = raw.iter().map(|x| energy(x)).sum();
+    let cosine = |ys: &[crate::Row]| {
+        exact
+            .iter()
+            .zip(ys)
+            .map(|(a, b)| metrics(a, b)[0])
+            .sum::<f64>()
+            / ys.len() as f64
+    };
+    for rate in RATES {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut stores = [Format::Stq1, Format::Stq2].map(|format| {
+            let mut plan = crate::engine::mini::stq_plan();
+            for (_, w) in &mut plan.blocks {
+                w.experts.truncate(10);
+            }
+            let block = keys(&plan).next().unwrap() / NANO.experts;
+            let path = tmp.path().join(format!("{format:?}"));
+            write_pack(&plan, &path, Target::Uniform(rate), format, |k| {
+                Ok(raw[k % NANO.experts].clone())
+            })
+            .unwrap();
+            let mut store = Store::open(&path, &mut plan).unwrap();
+            let mut arena = vec![0; store.payload_bytes()];
+            let mut err = 0.;
+            for (id, bytes) in raw.iter().enumerate() {
+                let (_, pos) = store.fetch(block * NANO.experts + id, &mut arena).unwrap();
+                let packed = &arena[pos..][..length(rate)];
+                if format == Format::Stq1 {
+                    err += error(rate, bytes, packed, NANO.latent, NANO.hidden);
+                } else {
+                    let (up, down) = bytes.split_at(bytes.len() / 2);
+                    let (a, b) = packed.split_at(packed.len() / 2);
+                    err += error(rate, up, a, NANO.latent, NANO.latent);
+                    err += column_error(rate, down, b);
+                }
+            }
+            println!(
+                "{rate:?} {format:?} SNR={:.4} RMSE={:.7}",
+                10. * (energy / err).log10(),
+                (err / (10 * WEIGHTS) as f64).sqrt()
+            );
+            (store, arena, block)
+        });
+        for m in [1, 4, 8] {
+            let mut sums = [
+                vec![vec![0.; NANO.latent]; m],
+                vec![vec![0.; NANO.latent]; m],
+            ];
+            let mut times = [[0u128; 7]; 3];
+            let mut zeros = [0; 3];
+            let ids = &ids[..10 * m];
+            for round in 0..9 {
+                for j in 0..3 {
+                    let k = (round + j) % 3;
+                    let mut stats = crate::stats::Stats::default();
+                    COUNT.store(0, Relaxed);
+                    ACTIVE.store(round == 1 && k == 1, Relaxed);
+                    let start = Instant::now();
+                    if k == 2 {
+                        mx.reset_sum(m);
+                        mx.run(&cache, 0, ids, &latent[..m], true, !0, 0, &mut stats);
+                        for (i, &w) in weights[..ids.len()].iter().enumerate() {
+                            mx.accumulate(i / 10, i, w);
+                        }
+                        std::hint::black_box(&mx.sum);
+                    } else {
+                        let (store, arena, block) = &mut stores[k];
+                        for row in &mut sums[k] {
+                            row.fill(0.);
+                        }
+                        store
+                            .run(
+                                arena,
+                                *block,
+                                ids,
+                                &weights,
+                                &latent[..m],
+                                &mut sums[k],
+                                &mut stats,
+                            )
+                            .unwrap();
+                        std::hint::black_box(&sums[k]);
+                    }
+                    let elapsed = start.elapsed().as_micros();
+                    ACTIVE.store(false, Relaxed);
+                    if round == 1 && k == 1 {
+                        assert_eq!(COUNT.load(Relaxed), 0);
+                    }
+                    assert_eq!(stats.misses, 0);
+                    if round >= 2 {
+                        times[k][round - 2] = elapsed;
+                    }
+                    zeros[k] = stats.zeros;
+                }
+            }
+            let us = times.map(|mut t| {
+                t.sort_unstable();
+                t[3]
+            });
+            let pct = zeros.map(|v| 100. * v as f64 / (m * 10 * NANO.hidden) as f64);
+            println!(
+                "{rate:?} M{m} STQ1/STQ2/MX us={us:?} zeros={pct:.2?} cosine={:.5}/{:.5}/{:.5}",
+                cosine(&sums[0]),
+                cosine(&sums[1]),
+                cosine(&mx.sum)
+            );
+        }
+    }
+}
+
+#[test]
+fn sparse_union_skips_inactive_columns() {
+    for rate in RATES {
+        let stride = 6 * (rate.bytes() + 2);
+        let mut w = vec![0xff; NANO.hidden * stride]; // NaN scales on unused columns
+        let channels = [0, 17, NANO.hidden - 1];
+        for c in channels {
+            for tile in w[c * stride..][..stride].chunks_exact_mut(2 + rate.bytes()) {
+                tile[..2].copy_from_slice(&f16::from_f32(0.5).to_le_bytes());
+                tile[2..].fill(c as u8);
+            }
+        }
+        for m in 1..=8 {
+            let mut h = vec![0.; m * NANO.hidden];
+            let mut expected = vec![0.; m * NANO.latent];
+            for (i, row) in h
+                .as_chunks_mut::<{ NANO.hidden }>()
+                .0
+                .iter_mut()
+                .enumerate()
+            {
+                row[channels[i % 3]] = i as f32 + 1.;
+                row[17] = 0.25;
+                let mut single = [0.; NANO.latent];
+                sparse::project(rate, &w, row, &mut single);
+                expected[i * NANO.latent..][..NANO.latent].copy_from_slice(&single);
+            }
+            let mut out = vec![0.; expected.len()];
+            let zeros = sparse::project(rate, &w, &h, &mut out);
+            assert_eq!(zeros, h.iter().filter(|&&v| v == 0.).count() as u64);
+            assert_eq!(out, expected);
+            assert!(out.iter().all(|v| v.is_finite()));
+            assert!(out.iter().any(|&v| v != 0.));
+        }
     }
 }

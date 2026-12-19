@@ -6,13 +6,15 @@
     fsub \b\().4s, \a\().4s, \b\().4s
     mov \a\().16b, v4.16b
 .endm
-.macro four a,b,c,d
+.macro four a,b,c,d,inverse
     ld4 {v0.4s-v3.4s}, [x3], #64
+.if !\inverse
     ld4 {v16.4s-v19.4s}, [x1], #64
     fmul v0.4s, v0.4s, v16.4s
     fmul v1.4s, v1.4s, v17.4s
     fmul v2.4s, v2.4s, v18.4s
     fmul v3.4s, v3.4s, v19.4s
+.endif
     fadd v4.4s,v0.4s,v1.4s
     fsub v5.4s,v0.4s,v1.4s
     fadd v6.4s,v2.4s,v3.4s
@@ -38,24 +40,24 @@
     fsub \c\().4s,v0.4s,v2.4s
     fsub \d\().4s,v1.4s,v3.4s
 .endm
-.macro chunk
-    four v24,v25,v26,v27
-    four v20,v21,v22,v23
+.macro chunk inverse
+    four v24,v25,v26,v27,\inverse
+    four v20,v21,v22,v23,\inverse
     pair v24,v20
     pair v25,v21
     pair v26,v22
     pair v27,v23
 .endm
-.macro rotate n
-.global nemo_rotate_\n
-.hidden nemo_rotate_\n
-.type nemo_rotate_\n,%function
-nemo_rotate_\n:
+.macro rotate n, name, inverse=0
+.global \name
+.hidden \name
+.type \name,%function
+\name:
     dup v31.4s, v0.s[0]
     mov x3, x0
 1:
 .rept (\n / 32)
-    chunk
+    chunk \inverse
 .if \n == 32
     fmul v24.4s, v24.4s, v31.4s
     fmul v25.4s, v25.4s, v31.4s
@@ -100,6 +102,21 @@ nemo_rotate_\n:
     fmul v1.4s,v1.4s,v31.4s
     fmul v2.4s,v2.4s,v31.4s
     fmul v3.4s,v3.4s,v31.4s
+.if \inverse
+    ldp q16,q17,[x1,#256]
+    ldp q18,q19,[x1,#384]
+    fmul v0.4s,v0.4s,v16.4s
+    fmul v1.4s,v1.4s,v17.4s
+    fmul v2.4s,v2.4s,v18.4s
+    fmul v3.4s,v3.4s,v19.4s
+    ldp q16,q17,[x1]
+    ldp q18,q19,[x1,#128]
+    add x1,x1,#32
+    fmul v4.4s,v4.4s,v16.4s
+    fmul v5.4s,v5.4s,v17.4s
+    fmul v6.4s,v6.4s,v18.4s
+    fmul v7.4s,v7.4s,v19.4s
+.endif
     stp q0,q1,[x5,#256]
     stp q2,q3,[x5,#384]
 .endif
@@ -111,12 +128,16 @@ nemo_rotate_\n:
     stp q4,q5,[x5],#32
 .endr
 .endif
+.if \inverse
+    add x1,x1,#384
+.endif
     subs x2,x2,#1
     b.ne 1b
     ret
-.size nemo_rotate_\n, .-nemo_rotate_\n
+.size \name, .-\name
 .endm
-rotate 32
-rotate 64
-rotate 128
+rotate 32,nemo_rotate_32
+rotate 64,nemo_rotate_64
+rotate 128,nemo_rotate_128
+rotate 128,nemo_inverse_128,1
 .section .note.GNU-stack,"",%progbits
