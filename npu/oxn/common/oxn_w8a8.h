@@ -44,6 +44,7 @@ enum {
     OXN_W8A8_FLAGS,        /* OXN_W8A8_F_* */
     OXN_W8A8_SHIFT_PLUS_1, /* 0 = auto shift for 2-pass; 1..9 = explicit shift (a[11]-1 in 0..8) */
     OXN_W8A8_VTCM_CAP,     /* 0 = use all acquired VTCM */
+    OXN_W8A8_AUX_OFF = 13, /* RELU2T16 LUT byte offset from W slot base */
     OXN_W8A8_NARGS
 };
 
@@ -56,7 +57,9 @@ enum {
 /* Pairs of consecutive 128-byte HMX vectors share a byte per lane,
  * low vector first, signed q stored as q+8. FP32 scales and i32 bias unchanged. */
 #define OXN_W8A8_F_W4      0x20u
-#define OXN_W8A8_F_KNOWN   0x3fu
+#define OXN_W8A8_F_RELU2T16 0x40u
+#define OXN_W8A8_F_KNOWN    0x7fu
+#define OXN_W8A8_LUT_BYTES  65536u
 
 static inline size_t oxn_w8a8_wt_byte_idx(uint32_t kl, uint32_t nl) {
     return (size_t)(kl >> 2) * 128u + (size_t)nl * 4u + (kl & 3u);
@@ -122,6 +125,11 @@ static inline int oxn_w8a8_check(const uint32_t * a, const struct oxn_slot_view 
     }
     if ((flags & OXN_W8A8_F_W4) && (K_blk != 64u && K_blk != 128u)) { *detail = K_blk; return OXN_E_GEMM_DIMS; }
     if (flags & ~OXN_W8A8_F_KNOWN) { *detail = flags; return OXN_E_GEMM_FLAGS; }
+    const uint32_t relu2 = flags & OXN_W8A8_F_RELU2T16;
+    if (relu2 && (flags & (OXN_W8A8_F_SWIGLU | OXN_W8A8_F_FWHT64 | OXN_W8A8_F_2PASS))) {
+        *detail = flags;
+        return OXN_E_GEMM_FLAGS;
+    }
     const uint32_t swiglu = (flags & OXN_W8A8_F_SWIGLU) != 0u;
     if (swiglu && (O % 64u)) { *detail = O; return OXN_E_GEMM_DIMS; }
     if (sh1 > 9u) { *detail = sh1; return OXN_E_GEMM_FLAGS; }
@@ -160,9 +168,22 @@ static inline int oxn_w8a8_check(const uint32_t * a, const struct oxn_slot_view 
             return OXN_E_GEMM_OVERLAP;
         }
     }
+    if (relu2) {
+        const uint32_t aux = a[OXN_W8A8_AUX_OFF];
+        const uint64_t end = (uint64_t)aux + OXN_W8A8_LUT_BYTES;
+        if (aux & 127u) { *detail = aux; return OXN_E_GEMM_ALIGN; }
+        if (end > slots[sl[1]].bytes) {
+            *detail = oxn_sat_kib(end - slots[sl[1]].bytes);
+            return OXN_E_GEMM_BOUNDS_W;
+        }
+        if (sl[1] == sl[2] && aux < off[2] + len[2] && off[2] < end) {
+            *detail = 1;
+            return OXN_E_GEMM_OVERLAP;
+        }
+    }
     uint32_t cap = a[OXN_W8A8_VTCM_CAP];
     if (!cap || cap > vtcm_bytes) cap = vtcm_bytes;
-    const uint32_t vmin = oxn_w8a8_vtcm_min(K, K_blk, flags);
+    const uint32_t vmin = oxn_w8a8_vtcm_min(K, K_blk, flags) + (relu2 ? OXN_W8A8_LUT_BYTES : 0u);
     if (cap < vmin) {
         *detail = vmin;
         return OXN_E_GEMM_VTCM_CAP;
@@ -244,15 +265,18 @@ static inline void oxn_w8a8_pack_wt_from_f32(uint8_t * dst, const float * w,
  * strip planner, including double buffers and per-worker scratch. */
 static inline uint32_t oxn_ffn_edge_bytes(const struct oxn_cmd *pair, uint32_t vtcm) {
     const uint32_t *g = pair[0].a, *d = pair[1].a;
+    const uint32_t activations = OXN_W8A8_F_SWIGLU | OXN_W8A8_F_RELU2T16;
+    const uint32_t producer = g[OXN_W8A8_FLAGS] & (activations | OXN_W8A8_F_YCOL);
+    const int relu2 = producer == OXN_W8A8_F_RELU2T16;
     if (pair[0].op != OXN_OP_GEMM_W8A8 || pair[1].op != OXN_OP_GEMM_W8A8 ||
-        (g[OXN_W8A8_FLAGS] & (OXN_W8A8_F_SWIGLU | OXN_W8A8_F_YCOL)) != OXN_W8A8_F_SWIGLU ||
-        (d[OXN_W8A8_FLAGS] & (OXN_W8A8_F_SWIGLU | OXN_W8A8_F_X_TILES)) != OXN_W8A8_F_X_TILES ||
+        (!relu2 && producer != OXN_W8A8_F_SWIGLU) ||
+        (d[OXN_W8A8_FLAGS] & (activations | OXN_W8A8_F_X_TILES)) != OXN_W8A8_F_X_TILES ||
         g[OXN_W8A8_Y_SLOT] != d[OXN_W8A8_X_SLOT] || g[OXN_W8A8_Y_OFF] != d[OXN_W8A8_X_OFF] ||
-        g[OXN_W8A8_T] != d[OXN_W8A8_T] || g[OXN_W8A8_O] != 2ull * d[OXN_W8A8_K] ||
+        g[OXN_W8A8_T] != d[OXN_W8A8_T] || g[OXN_W8A8_O] != (relu2 ? 1ull : 2ull) * d[OXN_W8A8_K] ||
         g[OXN_W8A8_K] > 8192u || d[OXN_W8A8_K] > 8192u ||
         g[OXN_W8A8_VTCM_CAP] || d[OXN_W8A8_VTCM_CAP]) return 0;
-    const uint64_t bytes = (uint64_t)g[OXN_W8A8_T] * g[OXN_W8A8_O];
-    return bytes <= (2u << 20) && bytes + (2u << 20) <= vtcm ? (uint32_t)bytes : 0;
+    const uint64_t bytes = 2ull * g[OXN_W8A8_T] * d[OXN_W8A8_K];
+    return bytes <= (2u << 20) && bytes + (2u << 20) + (relu2 ? OXN_W8A8_LUT_BYTES : 0u) <= vtcm ? (uint32_t)bytes : 0;
 }
 
 #endif /* OXN_W8A8_H */

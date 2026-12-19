@@ -750,6 +750,14 @@ impl NpuCtx {
             .unwrap_or(false)
     }
 
+    /// Whether W8A8 producers can apply a RELU2T16 table.
+    pub fn supports_w8a8_relu2(&self) -> bool {
+        self.backend
+            .lock()
+            .map(|mut b| b.be.supports_w8a8_relu2())
+            .unwrap_or(false)
+    }
+
     /// True if the underlying backend advertises `OXN_CAP_W8A8_SWIGLU` (Wave 11B: `OXN_W8A8_F_SWIGLU`).
     pub fn supports_w8a8_swiglu(&self) -> bool {
         self.backend

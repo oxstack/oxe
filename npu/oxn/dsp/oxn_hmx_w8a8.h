@@ -127,6 +127,7 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
                       const uint16_t * x_ddr, const uint8_t * w_ddr, uint16_t * y_ddr,
                       uint32_t T, uint32_t K, uint32_t O, uint32_t K_blk,
                       uint32_t flags, uint32_t shift_plus_1,
-                      int resident_edge, struct oxn_w8a8_input *prev, struct oxn_gemm_stats * st);
+                      int resident_edge, const uint8_t *lut_ddr,
+                      struct oxn_w8a8_input *prev, struct oxn_gemm_stats * st);
 
 #endif /* OXN_HMX_W8A8_H */

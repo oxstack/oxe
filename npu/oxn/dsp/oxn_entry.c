@@ -289,19 +289,22 @@ static int exec_gemm_w8a8_locked(const struct oxn_cmd * c, struct oxn_gemm_stats
     uint16_t       *y = (uint16_t       *)(uintptr_t)(g.slot[c->a[OXN_W8A8_Y_SLOT]].va + c->a[OXN_W8A8_Y_OFF]);
     uint32_t cap = c->a[OXN_W8A8_VTCM_CAP];
     if (!cap || cap > g.res.vtcm_bytes) cap = g.res.vtcm_bytes;
+    const uint8_t *lut = NULL;
+    if (c->a[OXN_W8A8_FLAGS] & OXN_W8A8_F_RELU2T16)
+        lut = (const uint8_t *)(uintptr_t)(g.slot[c->a[OXN_W8A8_W_SLOT]].va + c->a[OXN_W8A8_AUX_OFF]);
     if (edge_bytes) {
         /* Only the validated pair reaches here. Preserve the tail across
          * both plans, even if they select different row and column strips. */
         cap = (cap - edge_bytes) & ~2047u;
         uint16_t *edge = (uint16_t *)((uint8_t *)g.res.vtcm + cap);
-        if (c->a[OXN_W8A8_FLAGS] & OXN_W8A8_F_SWIGLU) y = edge;
+        if (c->a[OXN_W8A8_FLAGS] & (OXN_W8A8_F_SWIGLU | OXN_W8A8_F_RELU2T16)) y = edge;
         else x = edge;
         prev = NULL;
     }
     return oxn_gemm_w8a8_hmx(g.res.vtcm, cap, g.dq, &g.pool, x, w, y,
                              c->a[OXN_W8A8_T], c->a[OXN_W8A8_K], c->a[OXN_W8A8_O],
                              c->a[OXN_W8A8_K_BLK], c->a[OXN_W8A8_FLAGS],
-                             c->a[OXN_W8A8_SHIFT_PLUS_1], edge_bytes != 0u, prev, st);
+                             c->a[OXN_W8A8_SHIFT_PLUS_1], edge_bytes != 0u, lut, prev, st);
 }
 
 static int exec_attn_locked(const struct oxn_cmd * c, struct oxn_gemm_stats * st) {
