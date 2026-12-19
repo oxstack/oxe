@@ -1156,7 +1156,9 @@ fn stream_routes(
     Ok(sum)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn moe(
+    overlap: bool,
     w: &Weights,
     b: usize,
     cache: &mut Cache,
@@ -1185,94 +1187,116 @@ fn moe(
         detail: stats.detail,
         ..Default::default()
     };
-    let (routes, ((latent, down_ns), (mut shared, shared_ns))) = rayon::join(
-        || -> Result<_> {
-            let start = Instant::now();
-            let (ids, weights) = route(w, &input, cache, b, resident_only)?;
-            if b < 40 {
-                stats.router_ns += start.elapsed().as_nanos();
+    type PendingRoutes = (Vec<usize>, Vec<f32>, Option<crate::cache::Pending>);
+    let route = |cache: &mut Cache, stats: &mut Stats| -> Result<PendingRoutes> {
+        let start = Instant::now();
+        let (ids, weights) = route(w, &input, cache, b, resident_only)?;
+        if b < 40 {
+            stats.router_ns += start.elapsed().as_nanos();
+        }
+        let pending = if resident_only || r.len() > 8 {
+            None
+        } else {
+            cache.submit(b, &w.experts, &ids[..chunk.min(ids.len())], stats)?
+        };
+        Ok((ids, weights, pending))
+    };
+    let latent_down = || {
+        let start = Instant::now();
+        (
+            w.m["ffn_latent_down"].shared(&input),
+            start.elapsed().as_nanos(),
+        )
+    };
+    let mix_shared = || {
+        let x = mixer(&mut timing);
+        let start = Instant::now();
+        (ffn(w, &x, true, &mut timing), start.elapsed().as_nanos())
+    };
+    let evaluate = |cache: &mut Cache,
+                    stats: &mut Stats,
+                    routes: Result<PendingRoutes>,
+                    latent: Batch|
+     -> Result<Option<Batch>> {
+        let (ids, weights, pending) = routes?;
+        // With no resident mass the shared expert alone supplies the draft.
+        if ids.is_empty() {
+            return Ok(None);
+        }
+        let sum = if r.len() > 8 {
+            stream_routes(
+                w,
+                b,
+                cache,
+                Routes {
+                    ids,
+                    weights,
+                    latent,
+                },
+                compact,
+                stats,
+                None,
+            )?
+        } else {
+            let mut sum = vec![vec![0.; latent[0].len()]; r.len()];
+            let mut pending = pending;
+            for (index, group) in ids.chunks(chunk).enumerate() {
+                let offset = index * chunk;
+                if index > 0 {
+                    pending = cache.submit(b, &w.experts, group, stats)?;
+                }
+                let outputs = routed(
+                    cache,
+                    b,
+                    group,
+                    &latent[offset / 10..(offset + group.len()).div_ceil(10)],
+                    compact,
+                    stats,
+                    pending.take(),
+                )?;
+                for (i, y) in outputs.into_iter().enumerate() {
+                    let route = offset + i;
+                    for (a, v) in sum[route / 10].iter_mut().zip(y) {
+                        *a += v * weights[route]
+                    }
+                }
             }
-            let pending = if resident_only || r.len() > 8 {
-                None
-            } else {
-                cache.submit(b, &w.experts, &ids[..chunk.min(ids.len())], stats)?
-            };
-            Ok((ids, weights, pending))
-        },
-        || {
-            rayon::join(
-                || {
-                    let start = Instant::now();
-                    (
-                        w.m["ffn_latent_down"].shared(&input),
-                        start.elapsed().as_nanos(),
-                    )
-                },
-                || {
-                    let x = mixer(&mut timing);
-                    let start = Instant::now();
-                    (ffn(w, &x, true, &mut timing), start.elapsed().as_nanos())
-                },
-            )
-        },
-    );
+            sum
+        };
+        let sum = normalized(sum, &w.v["ffn_routed_norm"]);
+        let start = Instant::now();
+        let up = w.m["ffn_latent_up"].apply(&sum);
+        if b < 40 {
+            stats.latent_proj_ns += start.elapsed().as_nanos();
+        }
+        Ok(Some(up))
+    };
+
+    // Both projections read the pre-mixer shortcut. Only the routed side
+    // owns the cache. Join the mixer even if routing or expert reads fail.
+    let ((up, down_ns), (mut shared, shared_ns)) = if overlap {
+        rayon::join(
+            || {
+                let (routes, (latent, ns)) = rayon::join(|| route(cache, stats), latent_down);
+                (evaluate(cache, stats, routes, latent), ns)
+            },
+            mix_shared,
+        )
+    } else {
+        let (routes, ((latent, ns), shared)) = rayon::join(
+            || route(cache, stats),
+            || rayon::join(latent_down, mix_shared),
+        );
+        ((evaluate(cache, stats, routes, latent), ns), shared)
+    };
     if b < 40 {
         stats.shared_ffn_ns += shared_ns;
         stats.latent_proj_ns += down_ns;
     }
     merge_mixer(stats, &timing);
-    let (ids, weights, pending) = routes?;
-    // With no resident mass the shared expert alone supplies the draft.
-    if ids.is_empty() {
-        return Ok(shared);
+    if let Some(up) = up? {
+        add(&mut shared, up);
     }
-    let sum = if r.len() > 8 {
-        stream_routes(
-            w,
-            b,
-            cache,
-            Routes {
-                ids,
-                weights,
-                latent,
-            },
-            compact,
-            stats,
-            None,
-        )?
-    } else {
-        let mut sum = vec![vec![0.; latent[0].len()]; r.len()];
-        let mut pending = pending;
-        for (index, group) in ids.chunks(chunk).enumerate() {
-            let offset = index * chunk;
-            if index > 0 {
-                pending = cache.submit(b, &w.experts, group, stats)?;
-            }
-            let outputs = routed(
-                cache,
-                b,
-                group,
-                &latent[offset / 10..(offset + group.len()).div_ceil(10)],
-                compact,
-                stats,
-                pending.take(),
-            )?;
-            for (i, y) in outputs.into_iter().enumerate() {
-                let route = offset + i;
-                for (a, v) in sum[route / 10].iter_mut().zip(y) {
-                    *a += v * weights[route]
-                }
-            }
-        }
-        sum
-    };
-    let sum = normalized(sum, &w.v["ffn_routed_norm"]);
-    let start = Instant::now();
-    let up = w.m["ffn_latent_up"].apply(&sum);
-    if b < 40 {
-        stats.latent_proj_ns += start.elapsed().as_nanos();
-    }
-    add(&mut shared, up);
     Ok(shared)
 }
 
@@ -1576,6 +1600,7 @@ impl Graph {
                     y
                 }
                 Ffn::Moe => moe(
+                    self.shared.expert_overlap && r.len() <= 8,
                     w,
                     b,
                     cache,
@@ -1622,6 +1647,7 @@ impl Graph {
         let r = normalized(x.clone(), &v["ffn_pre_exp_norm"]);
         let s = self.s;
         let y = moe(
+            self.shared.expert_overlap && r.len() <= 8,
             w,
             40,
             cache,
