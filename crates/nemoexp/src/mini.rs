@@ -1796,3 +1796,123 @@ fn cancel_between_mixer_tiles() {
         reference.reset();
     }
 }
+
+#[test]
+fn fused_verify_and_rewind_match_serial_state() {
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    let prompt = [7, 0, 0, 0, 0, 0, 0, 0, 9];
+    let mut spec = model(dir.path(), 464, Bf16);
+    spec.graph.stats.detail = true;
+    for accepted in 0..=4 {
+        spec.reset();
+        spec.begin_request();
+        spec.prefill(&prompt).unwrap();
+        let (extra, rows) = spec
+            .burst_with_tail(7, &[], 7, |prefix, cap| {
+                assert_eq!(prefix, [7, 0, 0, 0]);
+                assert_eq!(cap, 4);
+                let mut tail = vec![0; 4];
+                if accepted < 4 {
+                    tail[accepted] = 8;
+                }
+                tail
+            })
+            .unwrap();
+        assert_eq!(extra, vec![0; 3 + accepted]);
+        assert_eq!(rows.len(), 4 + accepted);
+        let stats = &spec.graph.stats;
+        assert_eq!(stats.proposals, [1; 3]);
+        assert_eq!(stats.accepts, [1; 3]);
+        assert_eq!(stats.fused_mtp_sam_drafts, 4);
+        assert_eq!(stats.fused_mtp_sam_accepted, accepted as u64);
+        let mut plain = spec.shared().new_session().unwrap();
+        plain.prefill(&prompt).unwrap();
+        let mut states = vec![checkpoint(&plain)];
+        for (row, token) in rows.iter().zip(std::iter::once(7).chain(extra)) {
+            assert_eq!(bits(row), bits(&plain.decode(token).unwrap()));
+            states.push(checkpoint(&plain));
+        }
+        // Serialized bytes include the conv ring, GDP, hidden state and DSA KV.
+        assert!(checkpoint(&spec) == states[rows.len()]);
+        assert!(spec.graph.kv == plain.graph.kv);
+        spec.rewind(accepted + 1).unwrap();
+        assert!(checkpoint(&spec) == states[accepted + 1]);
+        for row in &rows[accepted + 1..] {
+            assert_eq!(bits(row), bits(&spec.decode(0).unwrap()));
+        }
+        assert!(checkpoint(&spec) == checkpoint(&plain));
+    }
+}
+
+#[test]
+fn fused_rejection_inside_mtp_discards_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let prompt = [7, 0, 0, 0, 0, 0, 0, 0, 9];
+    // Separate the anchor and next hidden vectors with a cold output row.
+    // A one-token draft vocabulary still confidently proposes three zeros.
+    write_st(dir.path(), fixtures().0);
+    let mut probe = model(dir.path(), 464, Bf16);
+    probe.prefill(&prompt).unwrap();
+    probe.decode(7).unwrap();
+    let unit = |h: &[f32]| {
+        let norm = h.iter().map(|x| x * x).sum::<f32>().sqrt();
+        h.iter().map(|x| x / norm).collect::<Vec<_>>()
+    };
+    let first = unit(&probe.last);
+    probe.decode(0).unwrap();
+    let second = unit(&probe.last);
+    let mut head = vec![0.; S.vocab * S.d];
+    for i in 0..S.d {
+        head[S.d + i] = second[i] - first[i];
+    }
+    let (_, mut b) = fixtures();
+    b.get_mut("output.weight").unwrap().2 = floats(&head);
+    let gg = dir.path().join("mini.gguf");
+    write_gg(&gg, b);
+    let mut spec = model(&gg, 464, Bf16);
+    let mut plain = spec.shared().new_session().unwrap();
+    spec.draft_vocab = 1;
+    spec.prefill(&prompt).unwrap();
+    plain.prefill(&prompt).unwrap();
+    let (extra, rows) = spec.burst_with_tail(7, &[], 7, |_, _| vec![0; 4]).unwrap();
+    assert_eq!(extra, [0]);
+    assert_eq!(spec.counters(), (7, 1));
+    assert_eq!(spec.graph.stats.fused_mtp_sam_accepted, 0);
+    assert_eq!(bits(&rows[0]), bits(&plain.decode(7).unwrap()));
+    assert_eq!(bits(&rows[1]), bits(&plain.decode(0).unwrap()));
+    assert_eq!(winner(&rows[1]), 1);
+    assert_eq!(spec.depth, 2);
+    plain.depth = spec.depth;
+    assert!(checkpoint(&spec) == checkpoint(&plain));
+    assert_eq!(
+        bits(&spec.decode(1).unwrap()),
+        bits(&plain.decode(1).unwrap())
+    );
+}
+
+#[test]
+fn fused_tail_skips_uncertain_prefix_and_pure_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let gg = dir.path().join("mini.gguf");
+    let (_, mut tensors) = fixtures();
+    tensors.get_mut("output.weight").unwrap().2 = floats(&vec![0.; S.vocab * S.d]);
+    write_gg(&gg, tensors);
+    let mut spec = model(&gg, 80, Bf16);
+    spec.draft_vocab = 2;
+    spec.draft_conf = 0.4;
+    spec.prefill(&[3, 4, 5]).unwrap();
+    for depth in [1, 3] {
+        // At p=0.5 the first proposal clears the neural gate alone.
+        spec.depth = depth;
+        let (extra, _) = spec
+            .burst_with_tail(0, &[], 7, |_, _| panic!("weak prefix"))
+            .unwrap();
+        assert_eq!(extra, [0]);
+    }
+    let (extra, _) = spec
+        .burst_with_tail(0, &[0; 7], 7, |_, _| panic!("pure copy"))
+        .unwrap();
+    assert_eq!(extra, [0; 7]);
+    assert_eq!(spec.graph.stats.fused_mtp_sam_drafts, 0);
+}

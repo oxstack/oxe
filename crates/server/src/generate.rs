@@ -4894,6 +4894,7 @@ impl<E: Engine> Worker<E> {
                             depth = ev.choose(depth, self.engine.n_past());
                         }
                     }
+                    depth = depth.min(self.engine.spec_budget(p.n_predict, run.n_decoded));
                     if depth > 0 && depth != run.cur_depth {
                         self.engine.spec_set_depth(depth);
                         run.cur_depth = depth;
