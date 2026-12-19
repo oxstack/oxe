@@ -1101,6 +1101,7 @@ fn activate(h: &mut Batch, shared: bool, stats: &mut Stats) {
         }
     }
 }
+pub(crate) const MAX_PREFILL_BATCH: usize = 4096;
 pub(crate) const MIXER_TILE: usize = 512;
 use std::sync::atomic::{AtomicBool, Ordering};
 pub(crate) fn check_cancel(cancel: Option<&AtomicBool>) -> Result<()> {
@@ -1524,6 +1525,10 @@ pub(crate) struct Graph {
     pub tile: usize,
     #[cfg(test)]
     pub cancel_after_tile: bool,
+    #[cfg(test)]
+    pub serial_prep: bool,
+    #[cfg(test)]
+    pub moe_outputs: Option<Vec<u32>>,
     pub gdp_buffers: GdpScratch,
     pub stats: Stats,
     pub shared: std::sync::Arc<crate::NemoShared>,
@@ -1591,6 +1596,8 @@ impl Graph {
         let start = Instant::now();
         let prefilling = self.stats.prefilling;
         self.stats.tokens += streams.len() as u64;
+        // One wide shortcut per layers call, reused by every MoE block.
+        let mut shortcut: Vec<Batch> = Vec::new();
         for b in range {
             let (block, w) = &self.shared.plan.blocks[b];
             if let Some(rx) = &self.warm {
@@ -1700,16 +1707,16 @@ impl Graph {
                     }
                     continue;
                 }
-                // Router reads the pre-attention streams. Keep only compact
-                // routes and latents while the mixer revisits each tile.
-                let mut routes = Routes::default();
-                for chunk in streams.chunks(tile) {
-                    check_cancel(cancel)?;
-                    let r = normalized(
-                        read(chunk, &v["hc_moe_read"], None).0,
-                        &v["ffn_pre_exp_norm"],
-                    );
-                    let input = crate::q8::Shared::new(&r);
+                let mut timing = Stats {
+                    detail: self.stats.detail,
+                    ..Default::default()
+                };
+                let prepare = |r: &Batch,
+                               routes: &mut Routes,
+                               stats: &mut Stats,
+                               cache: &Cache|
+                 -> Result<()> {
+                    let input = crate::q8::Shared::new(r);
                     let prep = Instant::now();
                     let ((rank, router_ns), (latent, down_ns)) = rayon::join(
                         || {
@@ -1722,26 +1729,84 @@ impl Graph {
                         || {
                             let start = Instant::now();
                             (
-                                latent_projection("ffn_latent_down", &input, &mut self.stats),
+                                latent_projection("ffn_latent_down", &input, stats),
                                 start.elapsed().as_nanos(),
                             )
                         },
                     );
-                    self.stats.moe_prep_wall_ns += prep.elapsed().as_nanos();
+                    stats.moe_prep_wall_ns += prep.elapsed().as_nanos();
                     let (ids, weights) = rank?;
                     routes.ids.extend(ids);
                     routes.weights.extend(weights);
                     routes.latent.extend(latent?);
-                    self.stats.router_ns += router_ns;
-                    self.stats.latent_proj_ns += down_ns;
-                }
-                let mut timing = Stats {
-                    detail: self.stats.detail,
-                    ..Default::default()
+                    stats.router_ns += router_ns;
+                    stats.latent_proj_ns += down_ns;
+                    Ok(())
                 };
-                let body = Instant::now();
+                // Keep the original read and prep-before-mix schedule as an oracle.
+                #[cfg(test)]
+                let prepared = if self.serial_prep {
+                    let mut routes = Routes::default();
+                    for chunk in streams.chunks(tile) {
+                        check_cancel(cancel)?;
+                        let r = normalized(
+                            read(chunk, &v["hc_moe_read"], None).0,
+                            &v["ffn_pre_exp_norm"],
+                        );
+                        prepare(&r, &mut routes, &mut self.stats, cache)?;
+                    }
+                    Some(routes)
+                } else {
+                    None
+                };
+                #[cfg(not(test))]
+                let prepared: Option<Routes> = None;
+                if prepared.is_none() {
+                    if streams.len() > MAX_PREFILL_BATCH {
+                        return Err("wide shortcut exceeds prefill batch limit".into());
+                    }
+                    if shortcut.is_empty() {
+                        shortcut = streams
+                            .chunks(tile)
+                            .map(|chunk| vec![vec![0.; s.d]; chunk.len()])
+                            .collect();
+                    }
+                    // Same channel order and positive-zero accumulator as read().
+                    // Only this read must finish before mix overwrites streams.
+                    for (chunk, rows) in streams.chunks(tile).zip(&mut shortcut) {
+                        check_cancel(cancel)?;
+                        let coeff = &v["hc_moe_read"];
+                        rows.par_iter_mut().zip(chunk).for_each(|(dst, src)| {
+                            dst.fill(0.);
+                            for i in 0..3 {
+                                for (out, val) in dst.iter_mut().zip(&src[i]) {
+                                    *out += coeff[i] * val;
+                                }
+                            }
+                        });
+                    }
+                }
+                // Prep still measures router + down per tile. Body starts at
+                // routes-ready, so overlapped mixer time isn't counted twice.
+                let mut body = Instant::now();
                 let (sum, shared) = rayon::join(
-                    || stream_routes(w, b, cache, routes, compact, &mut self.stats, cancel),
+                    || {
+                        let routes = if let Some(routes) = prepared {
+                            routes
+                        } else {
+                            let mut routes = Routes::default();
+                            for rows in &mut shortcut {
+                                check_cancel(cancel)?;
+                                for row in rows.iter_mut() {
+                                    norm(row, &v["ffn_pre_exp_norm"], None);
+                                }
+                                prepare(rows, &mut routes, &mut self.stats, cache)?;
+                            }
+                            routes
+                        };
+                        body = Instant::now();
+                        stream_routes(w, b, cache, routes, compact, &mut self.stats, cancel)
+                    },
                     || -> Result<Batch> {
                         let mut shared = Vec::with_capacity(streams.len());
                         for chunk in streams.chunks_mut(tile) {
@@ -1776,6 +1841,10 @@ impl Graph {
                     let mut y = shared.by_ref().take(tile).collect();
                     add(&mut y, up);
                     write(chunk, y, &v["hc_ffn_mix"], &v["hc_ffn_write"]);
+                }
+                #[cfg(test)]
+                if let Some(out) = &mut self.moe_outputs {
+                    out.extend(streams.iter().flatten().flatten().map(|x| x.to_bits()));
                 }
                 continue;
             }
