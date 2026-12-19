@@ -3253,10 +3253,9 @@ impl Qwen4NpuPrefill {
         !self.failed.load(Ordering::Acquire) && self.shexp_w8a8_swiglu
     }
 
-    /// Stable arithmetic identity tag for Wave 11B W8A8 dense prefill (`"off"` when inactive so
-    /// default `:strict` caches stay unchanged; `"w8a8-2p-cert[-swiglu]"` when any placed linear
-    /// uses pack-time certified `Σ|q_w|` readout shifts or `k_blk > 512`; otherwise
-    /// `"w8a8-{2p|3p}[-nofwht][-swiglu]"`).
+    /// Stable arithmetic identity for W8A8 dense prefill. Only fused SwiGLU uses the
+    /// tuned Q15 sigmoid (v2). Persisted KV keys omit the DSP binary identity, so
+    /// these tags must distinguish its arithmetic from the original sigmoid.
     pub fn w8a8_identity(&self) -> &'static str {
         if !self.w8a8_active() {
             return "off";
@@ -3275,15 +3274,15 @@ impl Qwen4NpuPrefill {
             certified,
         ) {
             (false, true, false, _) => "w8a8-3p",
-            (false, true, true, _) => "w8a8-3p-swiglu",
+            (false, true, true, _) => "w8a8-3p-swiglu-v2",
             (false, false, false, _) => "w8a8-3p-nofwht",
-            (false, false, true, _) => "w8a8-3p-nofwht-swiglu",
+            (false, false, true, _) => "w8a8-3p-nofwht-swiglu-v2",
             (true, true, false, true) => "w8a8-2p-cert",
-            (true, true, true, true) => "w8a8-2p-cert-swiglu",
+            (true, true, true, true) => "w8a8-2p-cert-swiglu-v2",
             (true, true, false, false) => "w8a8-2p",
-            (true, true, true, false) => "w8a8-2p-swiglu",
+            (true, true, true, false) => "w8a8-2p-swiglu-v2",
             (true, false, false, _) => "w8a8-2p-nofwht",
-            (true, false, true, _) => "w8a8-2p-nofwht-swiglu",
+            (true, false, true, _) => "w8a8-2p-nofwht-swiglu-v2",
         }
     }
 
@@ -12628,7 +12627,7 @@ mod tests {
         let ctx = Arc::new(Mutex::new(ctx));
         let (async_slot, async_cv, async_done, moe_ready, async_thread) =
             Qwen4NpuPrefill::spawn_async_worker(Arc::clone(&ctx));
-        let npu = Qwen4NpuPrefill {
+        let mut npu = Qwen4NpuPrefill {
             ctx,
             act_bufs,
             next_act_buf: vec![CacheLine(AtomicUsize::new(0))],
@@ -12682,7 +12681,9 @@ mod tests {
             fmt: WFmt::W8,
             placed_bytes: 0,
         };
-        assert_eq!(npu.w8a8_identity(), "w8a8-2p-cert-swiglu");
+        assert_eq!(npu.w8a8_identity(), "w8a8-2p-cert-swiglu-v2");
+        npu.shexp_w8a8_swiglu = false;
+        assert_eq!(npu.w8a8_identity(), "w8a8-2p-cert");
     }
 
     #[test]
@@ -12850,7 +12851,7 @@ mod tests {
                 fwht64: true,
                 two_pass,
             };
-            let npu = Qwen4NpuPrefill {
+            let mut npu = Qwen4NpuPrefill {
                 ctx,
                 act_bufs,
                 next_act_buf: (0..ns).map(|_| CacheLine(AtomicUsize::new(0))).collect(),
@@ -12910,9 +12911,9 @@ mod tests {
             assert_eq!(
                 npu.w8a8_identity(),
                 if two_pass {
-                    "w8a8-2p-swiglu"
+                    "w8a8-2p-swiglu-v2"
                 } else {
-                    "w8a8-3p-swiglu"
+                    "w8a8-3p-swiglu-v2"
                 }
             );
 
@@ -12955,6 +12956,15 @@ mod tests {
                 c_gu > 0.99,
                 "W8A8 de-interleaved gate_up (cross={cross_sess}, 2p={two_pass}) cos={c_gu:.6} <= 0.99"
             );
+
+            // Both FWHT settings share the tuned sigmoid. Dense-only keys stay unchanged.
+            let base = if two_pass { "w8a8-2p" } else { "w8a8-3p" };
+            npu.w8a8_cfg.fwht64 = false;
+            assert_eq!(npu.w8a8_identity(), format!("{base}-nofwht-swiglu-v2"));
+            npu.shexp_w8a8_swiglu = false;
+            assert_eq!(npu.w8a8_identity(), format!("{base}-nofwht"));
+            npu.w8a8_cfg.fwht64 = true;
+            assert_eq!(npu.w8a8_identity(), base);
         }
     }
 
@@ -13082,7 +13092,7 @@ mod tests {
             .expect("W8A8 placement");
             assert!(npu.w8a8_active());
             assert!(npu.shexp_w8a8_swiglu_active());
-            assert_eq!(npu.w8a8_identity(), "w8a8-3p-swiglu");
+            assert_eq!(npu.w8a8_identity(), "w8a8-3p-swiglu-v2");
             for name in [
                 "blk.0.attn_qkv_gate.fused",
                 "blk.0.ssm_out.weight",
