@@ -454,6 +454,13 @@ impl Acts {
 
 mod witness;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HeadScan {
+    Full,
+    Masked,
+    LinearDrop,
+}
+
 struct ThreadState {
     xin: Vec<f32>,
     xn: Vec<f32>,
@@ -13113,6 +13120,30 @@ impl<'a> Engine<'a> {
             return;
         }
         if mask == lanes_mask(active) && self.witness_enabled(run, active) {
+            // Every worker has captured the original trunk width before
+            // the barrier. Only the head may shrink it from here on.
+            if cfg!(target_os = "linux")
+                && run.tree.is_none()
+                && active <= 16
+                && self.head_rows.is_empty()
+            {
+                if tid == 0 {
+                    self.linear_thresholds(run, &mut tss[..active], xin_ready);
+                }
+                self.ibar(ctx);
+                self.head(
+                    run,
+                    tss,
+                    tid,
+                    rows,
+                    mask,
+                    run.head_norm,
+                    false,
+                    xin_ready,
+                    HeadScan::LinearDrop,
+                );
+                return;
+            }
             if tid == 0 {
                 let live = self.witness_mask(run, &mut tss[..active], xin_ready);
                 self.head_live.store(live, Release);
@@ -13133,7 +13164,7 @@ impl<'a> Engine<'a> {
                     run.head_norm,
                     false,
                     xin_ready,
-                    true,
+                    HeadScan::Masked,
                 );
                 return;
             }
@@ -13164,7 +13195,7 @@ impl<'a> Engine<'a> {
                 run.head_norm,
                 false,
                 xin_ready,
-                true,
+                HeadScan::Masked,
             );
             self.ibar(ctx);
             if tid == 0 {
@@ -13226,7 +13257,7 @@ impl<'a> Engine<'a> {
                     run.head_norm,
                     false,
                     xin_ready,
-                    true,
+                    HeadScan::Masked,
                 );
             }
         } else {
@@ -13239,7 +13270,7 @@ impl<'a> Engine<'a> {
                 run.head_norm,
                 run.mtp,
                 xin_ready,
-                false,
+                HeadScan::Full,
             );
         }
     }
@@ -13276,7 +13307,7 @@ impl<'a> Engine<'a> {
 
     /// `mtp`: an MTP draft run; with a restricted draft head (WP-D3b) the rows are that head's
     /// and the argmax maps back through its id list (no logits row: drafts need only the argmax).
-    /// `only_mask_lanes`: when true (Two-Wave Conditional Head), only normalize and write `hout`
+    /// In masked waves, only normalize and write `hout`
     /// and `argmax` for lanes whose bit is set in `mask` (preserving the other wave's slots).
     #[allow(clippy::too_many_arguments)]
     fn head(
@@ -13289,8 +13320,10 @@ impl<'a> Engine<'a> {
         norm: Tid,
         mtp: bool,
         xin_ready: bool,
-        only_mask_lanes: bool,
+        scan: HeadScan,
     ) {
+        let only_mask_lanes = scan == HeadScan::Masked;
+        let linear_drop = scan == HeadScan::LinearDrop;
         let d = &self.plan.desc;
         let lane_off = run.lane_offset;
         let draft = if mtp {
@@ -13389,7 +13422,7 @@ impl<'a> Engine<'a> {
             return;
         }
         let mut selected = false;
-        if !alternate
+        if !linear_drop && !alternate
             && d.arch == "minicpm5_moe"
             && (!self.cfg.logits || self.argmax_scopes.load(Relaxed) != 0)
             && self.trace.is_none()
@@ -13612,7 +13645,8 @@ impl<'a> Engine<'a> {
             // is allocated, run ONE single wide SMMLA call directly into `self.scratch.logits[ln][rows]` —
             // eliminating 80x-260x redundant `x_pre` hoisting + prefetch stalls + `ts.tmp` copies!
             let mut direct_done = false;
-            if vl_head
+            if !linear_drop
+                && vl_head
                 && n_mask > 1
                 && n_mask <= vl_max
                 && self.cfg.logits
@@ -13666,13 +13700,22 @@ impl<'a> Engine<'a> {
             if !direct_done {
                 let nr = if w.is_f32() { 1 } else { w.qtype().nr() };
                 let tmp_cap = (tss[0].tmp.len() / nr * nr).max(self.plan.head_chunk);
-                let head_step = if vl_head && n_mask > vl_max {
+                let head_step = if linear_drop {
+                    tmp_cap.min(512)
+                } else if vl_head && n_mask > vl_max {
                     ((vl_l2_chunk(&w).min(tmp_cap)) / nr * nr).max(nr)
                 } else {
                     tmp_cap
                 };
                 let mut r = rows.start;
                 while r < rows.end && mask != 0 {
+                    // A stale width only computes extra lanes. Retain every
+                    // strip of the first rejected lane for its exact top two.
+                    let mask = if linear_drop {
+                        lanes_mask(run.active_lanes.load(Relaxed))
+                    } else {
+                        mask
+                    };
                     let c = head_step.min(rows.end - r);
                     self.prof_w(&w, c);
                     // OD-6b / v0.5.15: the chunk's rows for lane groups up to `vl_max`
@@ -13714,6 +13757,12 @@ impl<'a> Engine<'a> {
                         // thread-ordered gather this is exactly the server's sampling::argmax
                         d.cap_logits(&mut ts.tmp[..c]);
                         head_top2(&ts.tmp[..c], r, b, b2);
+                        if linear_drop && mask >> (ln + 1) != 0 {
+                            let draft = f32::from_bits(self.cand_val[ln + 1].load(Relaxed));
+                            if witness::beats_draft(*b, run.toks[ln + 1], draft) {
+                                run.active_lanes.fetch_min(ln + 1, Relaxed);
+                            }
+                        }
                         if cand_parent_mask & (1u32 << ln) != 0 {
                             for &(par, child_ln, tok) in &cand_hits[..n_cand_hits] {
                                 if par as usize == ln && tok >= r && tok < r + c {
@@ -15978,6 +16027,26 @@ mod w5c_tests {
             fused.route_forest = true;
             fused.reject_witness = true;
             let _head = fused.argmax_head_scope();
+            for reject in 1..=16 {
+                fused.read_state(&mut states[0].as_slice(), base).unwrap();
+                let mut tokens = greedy[..16].to_vec();
+                if reject < 16 {
+                    tokens[reject] ^= 1;
+                }
+                let (got, active) = fused.verify_with_survivals(&pool, &tokens, None, &[1.; 16]);
+                if cfg!(target_os = "linux") {
+                    assert_eq!(active, reject);
+                }
+                assert_eq!(&got[..reject], &greedy[1..=reject]);
+                for (i, &token) in got[..reject].iter().enumerate() {
+                    assert_eq!(
+                        fused.gather_argmax_val(i).1.to_bits(),
+                        logits[i][token as usize].to_bits()
+                    );
+                }
+                fused.commit(reject);
+                assert!(state(&fused) == states[reject]);
+            }
             for reject in 1..=15 {
                 fused.read_state(&mut states[0].as_slice(), base).unwrap();
                 let mut hint = greedy[1..16].to_vec();
