@@ -340,6 +340,9 @@ impl NemoSession {
         }
         self.bank = bank;
         self.tokens = tokens;
+        if let Some(list) = &mut self.adaptive {
+            list.reset(&self.tokens);
+        }
         self.last = last;
         self.depth = depth;
         self.control = Default::default();

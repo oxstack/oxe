@@ -1,6 +1,8 @@
 mod depth;
 pub(crate) mod overlap;
 use overlap::Mode;
+mod shortlist;
+use shortlist::AdaptiveDraftShortlist;
 mod state;
 use super::{
     cache::Cache,
@@ -237,6 +239,7 @@ pub struct NemoSession {
     scratch: Vec<Gdp>,
     window: Option<Window>,
     draft_vocab: usize,
+    adaptive: Option<AdaptiveDraftShortlist>,
     draft_conf: f32,
     logits: weights::Buffers,
     draft_logits: weights::Buffers,
@@ -375,6 +378,14 @@ impl NemoSession {
             .filter(|p| !p.is_empty())
             .map(Into::into);
         Ok(Self {
+            // Fleet partitions without the output head never draft locally.
+            adaptive: match shared.plan.root.m.get("output") {
+                Some(head) => AdaptiveDraftShortlist::configured(
+                    head,
+                    std::env::var_os("OXE_NEMO_DRAFT_VOCAB").is_some(),
+                )?,
+                None => None,
+            },
             route_pass: 0,
             #[cfg(test)]
             trace: None,
@@ -614,6 +625,9 @@ impl NemoSession {
     }
     pub fn reset(&mut self) {
         self.truncate(0);
+        if let Some(list) = &mut self.adaptive {
+            list.reset(&self.tokens);
+        }
         self.last.clear();
         self.window = None;
         self.bank = vec![Gdp::default(); 40];
@@ -637,6 +651,9 @@ impl NemoSession {
             return Err("Nano snapshot no longer matches KV prefix".into());
         }
         self.truncate(s.tokens.len());
+        if let Some(list) = &mut self.adaptive {
+            list.reset(&self.tokens);
+        }
         self.window = None;
         self.last.clone_from(&s.last);
         self.bank.clone_from(&s.gdp);
@@ -996,8 +1013,12 @@ impl NemoSession {
                 }
             }
         }
-        self.head(&vec![self.last.clone()], false)
-            .map(|mut rows| rows.pop().unwrap())
+        let row = self.head(&vec![self.last.clone()], false)?.pop().unwrap();
+        if let Some(list) = &mut self.adaptive {
+            list.observe(tokens);
+            list.learn(&row);
+        }
+        Ok(row)
     }
     pub fn burst(&mut self, token: u32, copy: &[u32], limit: usize) -> Result<(Vec<u32>, Batch)> {
         self.burst_with_tail(token, copy, limit, |_, _| Vec::new())
@@ -1117,24 +1138,43 @@ impl NemoSession {
         {
             let mut h = vec![self.last.clone()];
             let mut chain = 1.;
+            let survival = self.control.acceptance().unwrap_or(0.5) as f32;
             let result = (|| -> Result<()> {
                 for _ in 0..room.min(self.depth) {
+                    if self.adaptive.is_some() && attempts > 0 && chain * survival < self.draft_conf
+                    {
+                        break;
+                    }
                     attempts += 1;
                     let start = self.detailed_stats().then(std::time::Instant::now);
                     h = self.graph.mtp(cache, &t[t.len() - 1..], &h, true)?;
                     if let Some(start) = start {
                         self.graph.stats.draft += start.elapsed();
                     }
-                    let row = self.head(&h, true)?.pop().unwrap();
-                    let best = winner(&row);
-                    let mass = row
-                        .iter()
-                        .map(|x| (*x - row[best as usize]).exp())
-                        .sum::<f32>();
-                    self.draft_logits.recycle(row);
-                    if !confident(&mut chain, mass, self.draft_conf) {
-                        break;
-                    }
+                    let best = if let Some(list) = &mut self.adaptive {
+                        // Probe the first edge even after a losing streak. Tail
+                        // decisions use measured survival, never subset softmax.
+                        chain *= survival;
+                        let start = std::time::Instant::now();
+                        let id =
+                            list.argmax_subset(&self.graph.shared.plan.root.m["output"], &h[0])?;
+                        self.graph.stats.mtp_draft_vocab_rows += list.rows() as u64;
+                        self.graph.stats.head += start.elapsed();
+                        id
+                    } else {
+                        let row = self.head(&h, true)?.pop().unwrap();
+                        self.graph.stats.mtp_draft_vocab_rows += row.len() as u64;
+                        let best = winner(&row);
+                        let mass = row
+                            .iter()
+                            .map(|x| (*x - row[best as usize]).exp())
+                            .sum::<f32>();
+                        self.draft_logits.recycle(row);
+                        if !confident(&mut chain, mass, self.draft_conf) {
+                            break;
+                        }
+                        best
+                    };
                     t.push(best);
                 }
                 Ok(())
@@ -1197,6 +1237,8 @@ impl NemoSession {
         } = self.propose_with_tail(cache, token, proposal, room, tail)?;
         let mut journal = self.window.take().map(|w| w.journal).unwrap_or_default();
         journal.resize_with(40, Vec::new);
+        let misses = self.graph.stats.decode_misses;
+        self.graph.stats.verify_union = Some(0);
         let verified = self
             .graph
             .trunk(
@@ -1208,6 +1250,7 @@ impl NemoSession {
                 false,
             )
             .and_then(|h| Ok((self.head(&h, false)?, h)));
+        let union = self.graph.stats.verify_union.take().unwrap();
         let (mut rows, h) = match verified {
             Ok(v) => v,
             Err(e) => {
@@ -1219,6 +1262,8 @@ impl NemoSession {
         if let Some(trace) = &mut self.trace {
             trace.extend_from_slice(&h);
         }
+        let stats = &mut self.graph.stats;
+        stats.record_verify(t.len(), union, stats.decode_misses - misses);
         let mut rejected = None;
         let keep = 1 + t[1..]
             .iter()
@@ -1243,7 +1288,12 @@ impl NemoSession {
                     stats.accepts[i - 1] += u64::from(i < keep);
                 }
                 stats.first_reject_outside_draft_vocab += u64::from(
-                    keep <= mtp && rejected.is_some_and(|v| v as usize >= self.draft_vocab),
+                    keep <= mtp
+                        && rejected.is_some_and(|v| {
+                            self.adaptive
+                                .as_ref()
+                                .map_or(v as usize >= self.draft_vocab, |list| !list.contains(v))
+                        }),
                 );
             }
             stats.drafted += mtp as u64;
@@ -1277,6 +1327,15 @@ impl NemoSession {
             std::mem::swap(&mut self.bank, &mut self.scratch);
             self.truncate(base);
             return Err(e);
+        }
+        if let Some(list) = &mut self.adaptive {
+            if episodic {
+                list.observe(&t[1 + mtp..]);
+            }
+            list.observe(&t[..keep]);
+            for row in &rows[..keep] {
+                list.learn(row);
+            }
         }
         self.control.observe(
             t.len(),
@@ -1315,6 +1374,9 @@ impl NemoSession {
             .committed
             .saturating_sub((self.tokens.len() - w.base - keep) as u64);
         self.truncate(w.base + keep);
+        if let Some(list) = &mut self.adaptive {
+            list.reset(&self.tokens);
+        }
         if keep == 0 {
             std::mem::swap(&mut self.bank, &mut self.scratch);
             self.last = w.previous;

@@ -377,6 +377,64 @@ pub(crate) struct Matrix {
     pub(crate) cols: usize,
     pub(crate) rows: usize,
 }
+/// Single-lane workspace retained across all proposals in a session.
+pub(crate) struct SubsetScratch {
+    rotated: Row,
+    blocks: Vec<q8::Block>,
+    pub scores: Row,
+}
+impl SubsetScratch {
+    pub fn new(cols: usize, rows: usize) -> Self {
+        Self {
+            rotated: vec![0.; cols],
+            blocks: Vec::with_capacity(cols / 32),
+            scores: vec![0.; rows],
+        }
+    }
+}
+
+impl Matrix {
+    pub fn supports_subset(&self) -> bool {
+        matches!(self.policy, MatrixPolicy::Rotated | MatrixPolicy::Q5Had)
+            || !self.packed.codes.is_empty()
+    }
+
+    /// Groups index complete four-row tiles in the original packed matrix.
+    pub fn project_subset(&self, x: &[f32], groups: &[usize], scratch: &mut SubsetScratch) {
+        assert_eq!(x.len(), self.cols);
+        assert_eq!(groups.len(), scratch.scores.len() / 4);
+        let x = if matches!(self.policy, MatrixPolicy::Rotated | MatrixPolicy::Q5Had) {
+            scratch.rotated.copy_from_slice(x);
+            crate::rotation::rotate(&mut scratch.rotated);
+            &scratch.rotated[..]
+        } else {
+            assert!(!self.packed.codes.is_empty());
+            x
+        };
+        scratch.blocks.clear();
+        scratch
+            .blocks
+            .extend(x.as_chunks::<32>().0.iter().map(q8::Block::quant));
+        let input = [scratch.blocks.as_slice()];
+        let out = scratch.scores.as_chunks_mut::<1>().0;
+        out.par_chunks_mut(4)
+            .with_min_len(4)
+            .zip(groups)
+            .for_each(|(dst, &group)| {
+                assert!(group < self.rows / 4);
+                let offset = 4 * group;
+                match self.policy {
+                    MatrixPolicy::Q5Had => {
+                        crate::q4::Inputs(input).tile::<true>(&self.data, offset, dst, &[])
+                    }
+                    MatrixPolicy::Rotated => {
+                        crate::q4::Inputs(input).tile::<false>(&self.data, offset, dst, &[])
+                    }
+                    _ => q8::QuantizedBatch(input).tile(&self.packed, offset, dst),
+                }
+            });
+    }
+}
 // A single lane writes directly into its returned row. Wider kernels
 // share one interleaved scratch and reuse the deinterleaved rows.
 #[derive(Default)]
@@ -1485,4 +1543,61 @@ impl Matrix {
             .flat_map(|&v| bf16::from_f32(v).to_le_bytes())
             .collect();
     }
+}
+
+#[test]
+#[ignore = "native 553 MB synthetic Q5 head benchmark"]
+fn bench_adaptive_head() {
+    use std::{hint::black_box, time::Instant};
+    let (rows, cols) = (262144, 3072);
+    let mut head = bench_decay(0, cols);
+    head.rows = rows;
+    head.policy = MatrixPolicy::Q5Had;
+    head.data.resize(rows * cols / 32 * crate::q5::BYTES, 0);
+    // Synthetic interleaved tiles with finite FP16 scales.
+    for (i, tile) in head
+        .data
+        .as_chunks_mut::<{ 4 * crate::q5::BYTES }>()
+        .0
+        .iter_mut()
+        .enumerate()
+    {
+        tile[..8].copy_from_slice(&[0, 32, 0, 32, 0, 32, 0, 32]);
+        tile[8..].fill((i.wrapping_mul(131) >> 5) as u8);
+    }
+    let x = vec![(0..cols).map(|i| (i % 113) as f32 / 113. - 0.5).collect()];
+    let mut groups: Vec<_> = (0..1024).collect();
+    groups.extend((0..1024).map(|i| 1024 + 63 * i));
+    let mut scratch = SubsetScratch::new(cols, 8192);
+    let mut buffers = Buffers::default();
+    let mut samples = [Vec::new(), Vec::new()];
+    for i in 0..111 {
+        for j in [i % 2, 1 - i % 2] {
+            let start = Instant::now();
+            if j == 0 {
+                let row = head
+                    .project(&q8::Shared::new(&x), 32768, &mut buffers)
+                    .pop()
+                    .unwrap();
+                buffers.recycle(black_box(row));
+            } else {
+                head.project_subset(&x[0], &groups, &mut scratch);
+                black_box(&scratch.scores);
+            }
+            let ms = start.elapsed().as_secs_f64() * 1000.;
+            if i >= 10 {
+                samples[j].push(ms);
+            }
+        }
+    }
+    let [fixed, adaptive] = samples.map(|mut v| {
+        v.sort_by(f64::total_cmp);
+        v[50]
+    });
+    println!(
+        "threads={} dotprod={} median fixed={fixed:.6} ms adaptive={adaptive:.6} ms speedup={:.4}x",
+        rayon::current_num_threads(),
+        q8::use_dotprod(),
+        fixed / adaptive
+    );
 }
