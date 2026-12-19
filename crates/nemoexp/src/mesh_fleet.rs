@@ -1081,7 +1081,7 @@ fn stage_draft(
             cache,
             seed,
             (&[], false),
-            (room, e.depth.min(e.graph.shared.max_depth)),
+            (room, e.depth.min(e.graph.shared.mtp_max)),
             |graph, id| {
                 if graph.embeddings.iter().any(|(t, _)| *t == id) {
                     return Ok(true);
@@ -1163,7 +1163,7 @@ fn settle(e: &mut Engine, p: Pending, keep: usize) -> Result<()> {
             &e.bank,
             &p.journal,
             &mut e.graph.gdp_buffers,
-            keep,
+            0..keep,
         );
     }
     if keep > 0 {

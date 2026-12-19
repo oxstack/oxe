@@ -376,7 +376,8 @@ fn static_heads<const N: usize>(
     heads: &mut [f32],
     count: usize,
     mut stripes: [&mut [f32]; N],
-    run: impl Fn(usize, &mut [f32], &mut [f32], [&mut [f32]; N]) + Sync,
+    mut seed: Option<&mut [f32]>,
+    run: impl Fn(usize, &mut [f32], &mut [f32], [&mut [f32]; N], Option<&mut [f32]>) + Sync,
 ) {
     let workers = crate::dispatch::workers().min(count);
     let size = state.len() / count;
@@ -397,12 +398,20 @@ fn static_heads<const N: usize>(
                 .unwrap()
                 .chunks_exact_mut(stride)
         });
-        ranges.push(std::sync::Mutex::new(Some((first, states, outputs, parts))));
+        let seeds = seed.as_mut().map(|v| {
+            v.split_off_mut(..len * size)
+                .unwrap()
+                .chunks_exact_mut(size)
+        });
+        ranges.push(std::sync::Mutex::new(Some((
+            first, states, outputs, parts, seeds,
+        ))));
         remaining = (rest, tail);
     }
     crate::dispatch::broadcast(|worker| {
         if let Some(range) = ranges.get(worker) {
-            let (first, states, outputs, mut parts) = range.lock().unwrap().take().unwrap();
+            let (first, states, outputs, mut parts, mut seeds) =
+                range.lock().unwrap().take().unwrap();
             for (i, (state, output)) in states
                 .chunks_exact_mut(size)
                 .zip(outputs.chunks_exact_mut(width))
@@ -413,6 +422,7 @@ fn static_heads<const N: usize>(
                     state,
                     output,
                     parts.each_mut().map(|part| part.next().unwrap()),
+                    seeds.as_mut().and_then(Iterator::next),
                 );
             }
         }
@@ -428,7 +438,7 @@ fn scan(
     beta: &Batch,
 ) {
     let n = s.heads * (4 * s.dk + 3 * s.dv);
-    static_heads(state, heads, s.heads, [], |h, state, output, _| {
+    static_heads(state, heads, s.heads, [], None, |h, state, output, _, _| {
         for (t, (row, out)) in mixed
             .chunks_exact(n)
             .zip(output.chunks_exact_mut(s.dv))
@@ -460,7 +470,7 @@ pub(crate) struct Peer<'a> {
 
 enum Scan<'a, 'p> {
     Commit,
-    Verify(&'a Gdp, &'a mut Vec<Delta>),
+    Verify(&'a Gdp, &'a mut Vec<Delta>, Option<&'a mut Gdp>),
     Sessions(&'a Gdp, usize, &'a mut [Peer<'p>]),
 }
 
@@ -584,7 +594,7 @@ impl Gdp {
     #[cfg(test)]
     fn step_batch(&mut self, w: &Weights, s: Shape, deltas: &[Delta], base: Option<&Gdp>) -> Batch {
         let mut heads = Row::new();
-        self.decode(w, s, deltas, base, None, &mut heads);
+        self.decode(w, s, deltas, base.map(|g| (g, None)), None, &mut heads);
         let mut rows = vec![vec![0.; s.heads * s.dv]; deltas.len()];
         scatter_heads(&heads, s, &mut rows);
         rows
@@ -595,7 +605,7 @@ impl Gdp {
         w: &Weights,
         s: Shape,
         deltas: &[Delta],
-        base: Option<&Gdp>,
+        source: Option<(&Gdp, Option<&mut Gdp>)>,
         gate: Option<&[Row]>,
         heads: &mut Row,
     ) {
@@ -603,6 +613,10 @@ impl Gdp {
             return;
         }
         let n = deltas[0].raw.len();
+        let (base, prefix) = match source {
+            Some((g, p)) => (Some(g), p),
+            None => (None, None),
+        };
         if base.is_some_and(|g| g.state.is_empty()) {
             self.conv.clear();
             self.oldest = 0;
@@ -616,6 +630,14 @@ impl Gdp {
         let oldest = base.map_or(self.oldest, |g| g.oldest);
         // Three physical ring slots, each with four key and three value
         // stripes. Hand each worker the same heads in all 21 stripes.
+        let seed = prefix.map(|p| {
+            let conv = base.map_or(&self.conv, |g| &g.conv);
+            p.conv.clone_from(conv);
+            p.conv[oldest * n..][..n].copy_from_slice(&deltas[0].raw);
+            p.oldest = (oldest + 1) % 3;
+            p.state.resize(s.heads * s.dk * s.dv, 0.);
+            p.state.as_mut_slice()
+        });
         let mut history = self.conv.as_mut_slice();
         let stripes: [_; 21] = std::array::from_fn(|i| {
             let channels = if i % 7 < 4 { s.dk } else { s.dv };
@@ -629,7 +651,8 @@ impl Gdp {
             heads,
             s.heads,
             stripes,
-            |h, state, output, history| {
+            seed,
+            |h, state, output, history, mut seed| {
                 // A single head's working set, independent of batch length.
                 let mut keys = [[0.; crate::NANO.dk]; 4];
                 let mut diff = [0.; crate::NANO.dv];
@@ -672,6 +695,9 @@ impl Gdp {
                             *d = (*d - p) * delta.beta[j];
                         }
                         reflect_project(state, &keys[i], &diff, &keys[i + 1], out);
+                    }
+                    if let Some(dst) = seed.take() {
+                        dst.copy_from_slice(state);
                     }
                     for x in &mut *out {
                         *x /= (s.dk as f32).sqrt();
@@ -796,7 +822,7 @@ impl Gdp {
             return result;
         }
         let (base, journal, independent) = match scan_mode {
-            Scan::Verify(base, journal) => (Some(base), journal, None),
+            Scan::Verify(base, journal, prefix) => (Some((base, prefix)), journal, None),
             Scan::Commit => (None, &mut scratch.committed, None),
             Scan::Sessions(base, b, peers) => {
                 (None, &mut scratch.committed, Some((base, b, peers)))
@@ -806,6 +832,7 @@ impl Gdp {
         append_deltas(w, journal, [raw, k, v, alpha, beta], k_buf, v_buf);
         stats.gdp_glue_ns += glue.elapsed().as_nanos();
         let scan = Instant::now();
+        let committed = base.is_none();
         let mut y = gate;
         if let Some((first, b, peers)) = independent {
             let states = std::iter::once((self, first))
@@ -815,7 +842,7 @@ impl Gdp {
                     w,
                     s,
                     std::slice::from_ref(delta),
-                    Some(source),
+                    Some((source, None)),
                     Some(std::slice::from_ref(row)),
                     &mut scratch.heads,
                 );
@@ -829,7 +856,7 @@ impl Gdp {
         let glue = Instant::now();
         // Prefill commits immediately. Speculative rows stay owned by
         // the journal until replay and any server rewind have finished.
-        if base.is_none() {
+        if committed {
             for d in journal.drain(start..) {
                 q_buf.recycle(d.raw);
                 a_buf.recycle(d.decay);
@@ -854,15 +881,18 @@ pub(crate) fn replay(
     base: &[Gdp],
     journal: &Journal,
     scratch: &mut GdpScratch,
-    keep: usize,
+    rows: std::ops::Range<usize>,
 ) {
     for (((state, (_, w)), deltas), old) in gdp.iter_mut().zip(&plan.blocks).zip(journal).zip(base)
     {
+        if deltas.is_empty() {
+            continue;
+        }
         state.decode(
             w,
             s,
-            &deltas[..keep.min(deltas.len())],
-            Some(old),
+            &deltas[rows.clone()],
+            Some((old, None)),
             None,
             &mut scratch.heads,
         );
@@ -2062,6 +2092,7 @@ fn evaluate_routes(
 }
 
 pub(crate) struct Graph {
+    pub prefix1: Option<Vec<Gdp>>,
     pub overlap: Controller,
     pub cancel: Option<std::sync::Arc<AtomicBool>>,
     pub tile: usize,
@@ -2271,7 +2302,14 @@ impl Graph {
                             &mut self.gdp_buffers,
                             match (base, peers.as_deref_mut()) {
                                 (Some(v), Some(rest)) => Scan::Sessions(&v[b], b, rest),
-                                (Some(v), None) => Scan::Verify(&v[b], &mut journal[b]),
+                                (Some(v), None) => Scan::Verify(
+                                    &v[b],
+                                    &mut journal[b],
+                                    self.prefix1
+                                        .as_mut()
+                                        .filter(|_| x.len() > 1)
+                                        .map(|p| &mut p[b]),
+                                ),
                                 _ => Scan::Commit,
                             },
                             stats,

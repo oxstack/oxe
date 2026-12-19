@@ -182,6 +182,7 @@ fn decode_and_replay_bits() {
     let mut scratch = Gdp::default();
     let mut heads = Row::new();
     let mut stats = Stats::default();
+    let mut seed = Gdp::default();
     for b in [8, 1, 6, 2, 4, 3, 5, 7] {
         let d = &deltas[..b];
         let mut reference = base.clone();
@@ -195,7 +196,14 @@ fn decode_and_replay_bits() {
                 scratch.conv.fill(f32::NAN);
             }
             let mut y = gate[..b].to_vec();
-            scratch.decode(&w, s, d, source, Some(&y), &mut heads);
+            scratch.decode(
+                &w,
+                s,
+                d,
+                source.map(|g| (g, Some(&mut seed))),
+                Some(&y),
+                &mut heads,
+            );
             scatter_heads(&heads, s, &mut y);
             for (out, want) in y.iter().zip(&expected) {
                 same(out, want);
@@ -207,16 +215,29 @@ fn decode_and_replay_bits() {
         for keep in (1..=b).rev() {
             let mut want = Gdp::default();
             let outputs = want.unfused(&w, s, &d[..keep], Some(&base), &mut stats);
-            scratch.decode(&w, s, &d[..keep], Some(&base), None, &mut heads);
+            scratch.decode(&w, s, &d[..keep], Some((&base, None)), None, &mut heads);
             let mut rows = gate[..keep].to_vec();
             scatter_heads(&heads, s, &mut rows);
             for (out, expected) in rows.iter().zip(outputs) {
                 same(out, &expected);
             }
             same_bank(&scratch, &want);
+            if keep == 1 {
+                same_bank(&seed, &want);
+            } else {
+                scratch.decode(&w, s, &d[1..keep], Some((&seed, None)), None, &mut heads);
+                same_bank(&scratch, &want);
+            }
         }
     }
-    scratch.decode(&w, s, &deltas, Some(&Gdp::default()), None, &mut heads);
+    scratch.decode(
+        &w,
+        s,
+        &deltas,
+        Some((&Gdp::default(), None)),
+        None,
+        &mut heads,
+    );
     let mut fresh = Gdp::default();
     fresh.unfused(&w, s, &deltas, None, &mut stats);
     same_bank(&scratch, &fresh);
@@ -321,12 +342,21 @@ fn contiguous_worker_ownership() {
                 let mut state = [0.; 24];
                 let mut output = [0.; 24];
                 for _ in 0..32 {
-                    static_heads(&mut state, &mut output, 24, [], |h, state, output, _| {
-                        let worker = rayon::current_thread_index().unwrap();
-                        assert!((worker * 24 / workers..(worker + 1) * 24 / workers).contains(&h));
-                        state[0] += 1.;
-                        output[0] = h as f32;
-                    });
+                    static_heads(
+                        &mut state,
+                        &mut output,
+                        24,
+                        [],
+                        None,
+                        |h, state, output, _, _| {
+                            let worker = rayon::current_thread_index().unwrap();
+                            assert!(
+                                (worker * 24 / workers..(worker + 1) * 24 / workers).contains(&h)
+                            );
+                            state[0] += 1.;
+                            output[0] = h as f32;
+                        },
+                    );
                 }
                 assert_eq!(state, [32.; 24]);
                 assert_eq!(output, std::array::from_fn(|i| i as f32));

@@ -17,11 +17,11 @@ pub(crate) struct Stats {
     pub detail: bool,
     pub shared_ffn: [u64; 2],
     pub dense_ffn: [u64; 2],
-    pub attempted: [u64; 3],
-    pub vetoed: [u64; 3],
-    pub verified: [u64; 3],
-    pub proposals: [u64; 3],
-    pub accepts: [u64; 3],
+    pub attempted: [u64; 7],
+    pub vetoed: [u64; 7],
+    pub verified: [u64; 7],
+    pub proposals: [u64; 7],
+    pub accepts: [u64; 7],
     pub first_reject_outside_draft_vocab: u64,
     pub outside: Duration,
     pub sampling: Duration,
@@ -166,7 +166,7 @@ impl std::fmt::Display for Stats {
                 self.committed,
                 self.first_reject_outside_draft_vocab
             )?;
-            for i in 0..3 {
+            for i in 0..self.proposals.len() {
                 write!(
                     f,
                     " mtp_attempted{}={} mtp_vetoed{}={} mtp_verified{}={}",

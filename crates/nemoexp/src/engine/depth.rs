@@ -13,7 +13,7 @@ struct Position {
 pub(super) struct Controller {
     verify: [f64; super::MAX_VERIFY_ROWS],
     copy_survival: Option<f64>,
-    positions: [Position; 3],
+    positions: [Position; 7],
     teacher: f64,
     replay: f64,
     skipped: usize,
@@ -215,8 +215,8 @@ fn measured_economics() {
 fn censor_after_miss() {
     let mut c = Controller::default();
     c.observe(4, 50., &[0.9; 3], 1);
-    assert_eq!(c.positions.map(|p| p.verified), [1., 1., 0.]);
-    assert_eq!(c.positions.map(|p| p.accepted), [1., 0., 0.]);
+    assert_eq!(c.positions.map(|p| p.verified)[..3], [1., 1., 0.]);
+    assert_eq!(c.positions.map(|p| p.accepted)[..3], [1., 0., 0.]);
 }
 
 #[test]
@@ -234,4 +234,29 @@ fn copy_backoff_and_recovery() {
     }
     assert_eq!(c.copy_cap(), 23);
     assert_eq!(c.next(3, 3), 3);
+}
+pub(super) fn parse_max(value: Option<&str>) -> crate::Result<usize> {
+    match value {
+        None => Ok(super::INITIAL_DEPTH),
+        Some(v) => v
+            .parse()
+            .ok()
+            .filter(|d| (1..=7).contains(d))
+            .ok_or_else(|| "invalid OXE_NEMO_MTP_MAX_DEPTH (expected 1..=7)".into()),
+    }
+}
+
+#[test]
+fn depth_bounds() {
+    assert_eq!(parse_max(None).unwrap(), 3);
+    for d in 1..=7 {
+        assert_eq!(parse_max(Some(&d.to_string())).unwrap(), d);
+        let mut c = Controller::default();
+        assert_eq!(c.next(d, d), d);
+        c.observe(d + 1, 20., &vec![1.; d], d);
+        assert_eq!(c.next(d, d), 0);
+    }
+    for invalid in ["0", "8", "bad"] {
+        assert!(parse_max(Some(invalid)).is_err());
+    }
 }

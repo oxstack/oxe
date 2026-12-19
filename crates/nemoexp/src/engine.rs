@@ -35,7 +35,8 @@ pub struct NemoShared {
     prefill_pool: Option<Arc<rayon::ThreadPool>>,
     shape: Shape,
     mtp_enabled: bool,
-    max_depth: usize,
+    mtp_max: usize,
+    prefix_enabled: bool,
     ctx: usize,
     grow: bool,
     batch: usize,
@@ -83,6 +84,11 @@ const SESSION: u64 = 128 << 20;
 // 16 additional positions: 32 MiB for flat and transposed full-vocab
 // logits, up to 42 MiB of GDP deltas, plus projection and route scratch.
 const WIDE_SESSION: u64 = 96 << 20;
+
+fn prefix_bytes(s: Shape) -> u64 {
+    let (state, conv) = state::gdp_lengths(s);
+    (32 * (state + conv) * size_of::<f32>() + 40 * size_of::<Gdp>()) as u64
+}
 
 impl Arena {
     fn release(&mut self, bytes: u64, available: fn() -> Option<u64>) {
@@ -337,13 +343,13 @@ struct DraftProposal {
     mtp: usize,
     attempts: usize,
     episodic: bool,
-    confidence: [f64; 3],
+    confidence: [f64; 7],
     verify_start: std::time::Instant,
 }
 
 impl NemoSession {
     pub fn open(path: &Path, ctx: usize, available: u64) -> Result<Self> {
-        Self::open_with_memory(path, ctx, available, false, INITIAL_DEPTH, system_available)
+        Self::open_with_memory(path, ctx, available, false, 7, system_available)
     }
     /// Supply a live memory probe that includes any process or cgroup limit.
     /// A missing reading refuses growth and additional sessions.
@@ -406,7 +412,9 @@ impl NemoSession {
             prefill_pool: pool.prefill,
             shape: s,
             mtp_enabled: max_depth > 0,
-            max_depth: max_depth.min(INITIAL_DEPTH),
+            mtp_max: depth::parse_max(std::env::var("OXE_NEMO_MTP_MAX_DEPTH").ok().as_deref())?
+                .min(max_depth.max(1)),
+            prefix_enabled: std::env::var("OXE_NEMO_GDP_PREFIX").as_deref() == Ok("1"),
             ctx,
             grow,
             batch: prefill_batch(),
@@ -425,6 +433,7 @@ impl NemoSession {
         self.graph.shared.clone()
     }
     fn empty(shared: Arc<NemoShared>) -> Result<Self> {
+        let mtp_max = shared.mtp_max;
         let s = shared.shape;
         let ctx = shared.ctx;
         let reserved = weights::initial(ctx, shared.grow);
@@ -452,6 +461,7 @@ impl NemoSession {
             trace: None,
             warm_worker: None,
             graph: Graph {
+                prefix1: None,
                 overlap: Default::default(),
                 cancel: None,
                 tile: crate::graph::MIXER_TILE,
@@ -506,7 +516,7 @@ impl NemoSession {
                 Err(_) => return Err("invalid OXE_NEMO_DRAFT_VOCAB".into()),
             },
             window: None,
-            depth: INITIAL_DEPTH,
+            depth: mtp_max,
             control: Default::default(),
             counts: (0, 0),
         })
@@ -694,7 +704,7 @@ impl NemoSession {
         self.last.clear();
         self.window = None;
         self.bank = vec![Gdp::default(); 40];
-        self.depth = INITIAL_DEPTH;
+        self.depth = self.graph.shared.mtp_max;
         self.control = Default::default();
     }
     pub fn snapshot(&self) -> Snapshot {
@@ -720,7 +730,7 @@ impl NemoSession {
         self.window = None;
         self.last.clone_from(&s.last);
         self.bank.clone_from(&s.gdp);
-        self.depth = s.depth;
+        self.depth = s.depth.min(self.graph.shared.mtp_max);
         self.control = Default::default();
         Ok(())
     }
@@ -1190,7 +1200,7 @@ impl NemoSession {
                 0
             } else {
                 self.control
-                    .next(room.min(self.graph.shared.max_depth), self.depth)
+                    .next(room.min(self.graph.shared.mtp_max), self.depth)
             }
         } else {
             copy.len()
@@ -1198,6 +1208,17 @@ impl NemoSession {
         let shared = self.graph.shared.clone();
         let mut arena = shared.lock()?;
         self.ensure(&mut arena, 1 + room.min(draft).min(7))?;
+        // Reserve once per session, only for speculative requests. The
+        // original two-bank path remains available under memory pressure.
+        if shared.prefix_enabled && draft.min(room) > 0 && self.graph.prefix1.is_none() {
+            let bytes = prefix_bytes(shared.shape);
+            if (shared.available)()
+                .is_some_and(|free| free >= RESERVE + arena.cache.unused_bytes() + bytes)
+                && arena.charge(bytes, shared.available).is_ok()
+            {
+                self.graph.prefix1 = Some(vec![Gdp::default(); 40]);
+            }
+        }
         // Optional copy rows must never trigger an extra KV chunk allocation.
         let room = room.min(self.reserved - self.tokens.len() - 1);
         // Retained journal and projection buffers live until session drop.
@@ -1237,7 +1258,7 @@ impl NemoSession {
                 cache,
                 token,
                 (copy, false),
-                (room, self.depth.min(self.graph.shared.max_depth)),
+                (room, self.depth.min(self.graph.shared.mtp_max)),
                 |_, _| Ok(true),
                 |_, _| (Vec::new(), false),
             )
@@ -1261,7 +1282,7 @@ impl NemoSession {
         let (copy, mut episodic) = proposal;
         let mut mtp = 0;
         let mut attempts = 0;
-        let mut confidence = [0.; 3];
+        let mut confidence = [0.; 7];
         if !copy.is_empty() {
             t.extend_from_slice(&copy[..copy.len().min(room)])
         } else if self.graph.shared.mtp_enabled && room > 0 && draft > 0 && !self.last.is_empty() {
@@ -1416,10 +1437,10 @@ impl NemoSession {
                 false,
             )
             .and_then(|h| {
-                Ok((
-                    self.project_head(&h, false, if self.early_drop { &t[1..] } else { &[] })?,
-                    h,
-                ))
+                let rows =
+                    self.project_head(&h, false, if self.early_drop { &t[1..] } else { &[] })?;
+                crate::graph::check_cancel(self.graph.cancel.as_deref())?;
+                Ok((rows, h))
             });
         let union = self.graph.stats.verify_union.take().unwrap();
         let (mut rows, h) = match verified {
@@ -1483,15 +1504,7 @@ impl NemoSession {
         if keep < t.len() {
             let start = std::time::Instant::now();
             self.truncate(base + keep);
-            replay(
-                &self.graph.shared.plan,
-                self.graph.s,
-                &mut self.scratch,
-                &self.bank,
-                &journal,
-                &mut self.graph.gdp_buffers,
-                keep,
-            );
+            self.select_prefix(&journal, keep);
             self.control.replay(start.elapsed().as_secs_f64() * 1000.);
         }
         // A full accept only swaps bank ownership. Keep the original available
@@ -1535,6 +1548,26 @@ impl NemoSession {
         t.remove(0);
         Ok((t, rows))
     }
+    // Build a proper, nonempty prefix in scratch, leaving S0 in bank.
+    fn select_prefix(&mut self, journal: &Journal, keep: usize) {
+        let (base, start) = match &mut self.graph.prefix1 {
+            Some(seed) if keep == 1 => {
+                std::mem::swap(&mut self.scratch, seed);
+                return;
+            }
+            Some(seed) => (&*seed, 1),
+            None => (&self.bank, 0),
+        };
+        replay(
+            &self.graph.shared.plan,
+            self.graph.s,
+            &mut self.scratch,
+            base,
+            journal,
+            &mut self.graph.gdp_buffers,
+            start..keep,
+        );
+    }
     pub fn rewind(&mut self, keep: usize) -> Result<()> {
         self.shared().pool.install(|| self.rewind_inner(keep))
     }
@@ -1542,6 +1575,9 @@ impl NemoSession {
         let w = self.window.take().ok_or("no provisional Nano burst")?;
         if keep > self.tokens.len() - w.base {
             return Err("invalid burst length".into());
+        }
+        if keep == self.tokens.len() - w.base {
+            return Ok(());
         }
         self.graph.stats.committed = self
             .graph
@@ -1557,15 +1593,10 @@ impl NemoSession {
             self.last = w.previous;
             return Ok(());
         }
-        replay(
-            &self.graph.shared.plan,
-            self.graph.s,
-            &mut self.bank,
-            &self.scratch,
-            &w.journal,
-            &mut self.graph.gdp_buffers,
-            keep,
-        );
+        // A shorter nonempty rewind implies the seed bank was never consumed.
+        std::mem::swap(&mut self.bank, &mut self.scratch);
+        self.select_prefix(&w.journal, keep);
+        std::mem::swap(&mut self.bank, &mut self.scratch);
         self.last.clone_from(&w.hidden[keep - 1]);
         Ok(())
     }
@@ -1587,7 +1618,14 @@ impl Drop for NemoSession {
         self.graph.kv.clear();
         if let Ok(mut arena) = self.graph.shared.lock() {
             arena.release(
-                SESSION + self.wide_charge + self.reserved as u64 * KV_BYTES,
+                SESSION
+                    + self.wide_charge
+                    + self.reserved as u64 * KV_BYTES
+                    + if self.graph.prefix1.is_some() {
+                        prefix_bytes(self.graph.s)
+                    } else {
+                        0
+                    },
                 self.graph.shared.available,
             );
         }
