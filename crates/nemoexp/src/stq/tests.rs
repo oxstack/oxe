@@ -266,6 +266,7 @@ fn check_routes(format: Format) {
                 &vec![latent[0].clone(); 3],
                 &mut batch,
                 &mut stats,
+                None,
             )
             .unwrap();
         assert_eq!((stats.routes, stats.misses), (30, 10));
@@ -301,6 +302,7 @@ fn check_routes(format: Format) {
                         &latent,
                         &mut sum,
                         &mut stats,
+                        None,
                     )
                     .unwrap();
                 assert_eq!(before, local_count());
@@ -551,6 +553,7 @@ fn routed_decode_timings() {
                         store
                             .run(
                                 &mut arena, block, &ids, &weights, &latent, &mut sum, &mut stats,
+                                None,
                             )
                             .unwrap();
                         black_box(&sum);
@@ -586,6 +589,7 @@ fn routed_decode_timings() {
             &latent,
             &mut sum,
             &mut Default::default(),
+            None,
         );
         ACTIVE.store(false, Relaxed);
         result.unwrap();
@@ -767,6 +771,7 @@ fn sparse_timings() {
                                 &latent[..m],
                                 &mut sums[k],
                                 &mut stats,
+                                None,
                             )
                             .unwrap();
                         std::hint::black_box(&sums[k]);
@@ -833,4 +838,19 @@ fn sparse_union_skips_inactive_columns() {
             assert!(out.iter().any(|&v| v != 0.));
         }
     }
+}
+
+#[test]
+fn cancellation_stops_before_next_stq_group() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let cancel = AtomicBool::new(false);
+    let latent = vec![vec![]; 17];
+    let mut completed = 0;
+    let result = for_each_group(&latent, Some(&cancel), |_, rows| {
+        completed += rows.len();
+        cancel.store(true, Ordering::Relaxed);
+        Ok(())
+    });
+    assert_eq!(result.unwrap_err(), "[cancelled] Nano prefill");
+    assert_eq!(completed, 8);
 }

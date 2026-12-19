@@ -803,8 +803,9 @@ impl Store {
         latent: &[crate::Row],
         sum: &mut [crate::Row],
         stats: &mut crate::stats::Stats,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<()> {
-        for (batch, x) in latent.chunks(8).enumerate() {
+        for_each_group(latent, cancel, |batch, x| {
             let start = batch * 80;
             let group = &ids[start..][..x.len() * 10];
             stats.activations += (group.len() * NANO.hidden) as u64;
@@ -823,7 +824,7 @@ impl Store {
                         *a += v;
                     }
                 }
-                continue;
+                return Ok(());
             }
             if x.len() == 1 {
                 let s = &mut self.scratch;
@@ -862,9 +863,21 @@ impl Store {
                     *dst += weights[start + i] * v;
                 }
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
+}
+
+fn for_each_group(
+    latent: &[crate::Row],
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    mut process: impl FnMut(usize, &[crate::Row]) -> Result<()>,
+) -> Result<()> {
+    for (batch, rows) in latent.chunks(8).enumerate() {
+        crate::graph::check_cancel(cancel)?;
+        process(batch, rows)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
