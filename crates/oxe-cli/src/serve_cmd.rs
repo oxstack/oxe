@@ -2343,6 +2343,7 @@ impl Host {
             "OXE_NEMO_LAN_BUSY_POLL_US",
             "OXE_NEMO_FLEET_SPEC_AHEAD",
             "OXE_NEMO_STATS",
+            "OXE_QWEN4_STQ_SIDECAR",
             "OXE_QWEN4_LAST_LAYER_TAIL",
             "OXE_QWEN4_MTP_2BIT_SCREEN",
             "OXE_QWEN4_MTP_2BIT_K",

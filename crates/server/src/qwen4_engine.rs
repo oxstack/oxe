@@ -2997,7 +2997,7 @@ pub struct Qwen4Engine {
     _gpu: Option<Box<qwen4exp::vk_prefill::Qwen4VkPrefill>>,
     _model: GraphModel,
     sleeping: bool,
-    expert_path: Option<std::path::PathBuf>,
+    expert_path: std::path::PathBuf,
     #[cfg(feature = "flash-npu")]
     npu_profile: Option<(String, bool, &'static str, bool, &'static str)>,
     context: usize,
@@ -3755,7 +3755,7 @@ impl Qwen4Engine {
         Ok(Self {
             ctx,
             sleeping: false,
-            expert_path: experts.as_ref().map(|_| path.to_owned()),
+            expert_path: path.to_owned(),
             #[cfg(feature = "flash-npu")]
             npu_profile: effective_npu_mode.map(|mode| {
                 (
@@ -6919,14 +6919,25 @@ impl Engine for Qwen4Engine {
             }
         }
     }
+    fn prepare_decode(&self, mode: FastMode) -> Result<()> {
+        if let Some(exp) = &self._experts {
+            exp.prepare_stq(mode.is_fast() && !mode.is_turbo())
+                .map_err(EngineError)?;
+        } else if mode.is_fast() && !mode.is_turbo() {
+            qwen4exp::stq::check_mapped_fallback(&self.expert_path).map_err(EngineError)?;
+        }
+        Ok(())
+    }
     fn set_decode_mode(&mut self, mode: FastMode) {
         self.set_fast_mode(mode);
         if let Some(exp) = &self._experts {
+            exp.set_stq_decode(mode.is_fast() && !mode.is_turbo());
             exp.set_lowrank_decode(mode.is_fast().then_some(mode.is_turbo()));
         }
     }
     fn set_fast_mode(&mut self, mode: FastMode) {
         if let Some(exp) = &self._experts {
+            exp.set_stq_decode(false);
             exp.set_lowrank_decode(None);
         }
         match mode {
@@ -6979,7 +6990,7 @@ impl Engine for Qwen4Engine {
         if self.sleeping {
             return true;
         }
-        if self.expert_path.is_none() || self.state_id.is_none() {
+        if self._experts.is_none() || self.state_id.is_none() {
             return false;
         }
         if let Err(err) = self.materialize_logits() {
@@ -7008,7 +7019,7 @@ impl Engine for Qwen4Engine {
             return Ok(());
         }
         let wake = std::time::Instant::now();
-        let path = self.expert_path.as_ref().unwrap();
+        let path = &self.expert_path;
         let weights = gguf::qwen4::Weights::open(path).map_err(EngineError)?;
         let mut suffix = String::new();
         for shard in &weights.files {

@@ -2725,6 +2725,7 @@ impl RouteCapture {
 }
 
 pub struct Qwen4Experts {
+    stq: crate::stq::Sidecar,
     lowrank: Option<crate::lowrank_experts::Bank>,
     geom: Vec<LayerGeom>,
     pools: UnsafeCell<Vec<LayerPool>>,
@@ -3208,6 +3209,26 @@ fn build_sidecar(
         total as f64 / 1e9 / t0.elapsed().as_secs_f64().max(1e-3)
     );
     checked_sidecar(out, want, total).ok_or_else(|| "published sidecar failed validation".into())
+}
+
+#[cfg(all(test, target_arch = "aarch64"))]
+pub(crate) unsafe fn stq_baseline(
+    w: W,
+    k: usize,
+    weights: &[u8],
+    acts: &[*const u8],
+    outs: &[*mut f32],
+) {
+    Qwen4Experts::matvec_chunk_lanes(
+        w,
+        ExpertLayout::for_weight(w),
+        k,
+        weights.as_ptr(),
+        0,
+        N_EMBD * FF_EXP / k,
+        acts,
+        outs,
+    );
 }
 
 impl Qwen4Experts {
@@ -3777,6 +3798,7 @@ impl Qwen4Experts {
         }
         residency::start(&geom, &pools);
         Ok(Box::new(Self {
+            stq: crate::stq::Sidecar::new(weights, model_path),
             lowrank,
             geom,
             pools: UnsafeCell::new(pools),
@@ -6716,6 +6738,13 @@ impl Qwen4Experts {
         self.barrier.wait(nth);
     }
 
+    /// Validate and map on the first fast generation, before graph workers start.
+    pub fn prepare_stq(&self, fast: bool) -> Result<(), String> {
+        self.stq.prepare(fast, self.scratch.len())
+    }
+    pub fn set_stq_decode(&self, on: bool) {
+        self.stq.enable(on)
+    }
     /// None restores exact dispatch. Only the generation loop opts in.
     pub fn set_lowrank_decode(&self, turbo: Option<bool>) {
         if let Some(bank) = &self.lowrank {
@@ -10255,12 +10284,20 @@ struct ExpertView {
 
 unsafe extern "C" fn expert_cb(call: *const FgExpertCall, ud: *mut c_void) {
     let this = &*(ud as *const Qwen4Experts);
+    if this.stq.dispatch(&*call) {
+        return;
+    }
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     {
         let c = &*call;
         // Private prefill query from the graph before its worker team
         // starts. The prewarm pause covers the full synchronous dispatch.
         if c.kind == 0x4d54 {
+            // The resident Metal graph only understands exact weight views.
+            // Declining its probe routes fast steps through the CPU callback.
+            if this.stq.active() {
+                return;
+            }
             let l = c.il as usize;
             if l >= this.geom.len()
                 || c.dst.is_null()
@@ -10777,6 +10814,7 @@ mod mid_verify_tests {
             },
         );
         let mut exp = Box::new(Qwen4Experts {
+            stq: Default::default(),
             lowrank: None,
             geom,
             pools: UnsafeCell::new(pools),
@@ -12435,6 +12473,7 @@ mod tests {
         }
 
         let exp = Qwen4Experts {
+            stq: Default::default(),
             lowrank: None,
             geom,
             pools: UnsafeCell::new(vec![pool]),
@@ -12853,6 +12892,7 @@ mod tests {
             pool.state[slot].store(READY, Release);
         }
         Box::new(Qwen4Experts {
+            stq: Default::default(),
             lowrank: None,
             geom: vec![g],
             pools: UnsafeCell::new(vec![pool]),
@@ -13961,6 +14001,7 @@ mod tests {
         pool.all_warm = true;
 
         let exp = Qwen4Experts {
+            stq: Default::default(),
             lowrank: None,
             geom,
             pools: UnsafeCell::new(vec![pool]),
@@ -14906,6 +14947,7 @@ mod tests {
         let drop_enabled = AtomicU8::new(0);
 
         let mut exp = Box::new(Qwen4Experts {
+            stq: Default::default(),
             lowrank: None,
             geom,
             pools: UnsafeCell::new(pools),

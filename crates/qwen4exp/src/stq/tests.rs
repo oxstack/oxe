@@ -1,0 +1,210 @@
+use super::*;
+use std::{
+    alloc::{GlobalAlloc, Layout, System},
+    cell::Cell,
+};
+
+struct Probe;
+#[global_allocator]
+static PROBE: Probe = Probe;
+thread_local! { pub(super) static ALLOCS:Cell<usize>=const{Cell::new(0)}; }
+// SAFETY: counts only this thread and forwards layouts and pointers unchanged.
+unsafe impl GlobalAlloc for Probe {
+    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        ALLOCS.with(|n| n.set(n.get().wrapping_add(1)));
+        unsafe { System.alloc(l) }
+    }
+    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        unsafe { System.dealloc(p, l) }
+    }
+}
+fn random(seed: &mut u32) -> u8 {
+    *seed ^= *seed << 13;
+    *seed ^= *seed >> 17;
+    *seed ^= *seed << 5;
+    *seed as u8
+}
+const RATES: [Rate; 3] = [Rate::Two, Rate::TwoAndHalf, Rate::Three];
+
+#[test]
+fn full_projections() {
+    let mut seed = 777;
+    let mut s = Scratch::new();
+    for cols in [N_EMBD, FF_EXP] {
+        for rate in RATES {
+            let mut w = vec![0; MATRIX / 512 * rate.tile()];
+            for block in w.chunks_exact_mut(rate.tile()) {
+                block[..8].copy_from_slice(&[0, 32, 1, 29, 22, 27, 55, 31]);
+                for x in &mut block[8..] {
+                    *x = random(&mut seed);
+                }
+            }
+            for m in [1, 4, 8] {
+                s.rows.fill_with(|| random(&mut seed) as i8 as f32);
+                s.prepare(cols, m);
+                s.project::<true>(rate, &w, cols, m);
+                let reference = s.rows[..m * MATRIX / cols].to_vec();
+                let before = ALLOCS.get();
+                s.project::<false>(rate, &w, cols, m);
+                assert_eq!(ALLOCS.get(), before);
+                assert!(reference
+                    .iter()
+                    .zip(&s.rows)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()));
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+#[ignore = "CPU-pinned release measurement"]
+fn measure() {
+    use crate::ffi::{self, W};
+    use kernels_sys::{ActType, QType};
+    use std::{hint::black_box, time::Instant};
+    fn time(mut run: impl FnMut()) -> f64 {
+        run();
+        let mut samples = [0.; 21];
+        for v in &mut samples {
+            let start = Instant::now();
+            run();
+            *v = start.elapsed().as_secs_f64() * 1e6;
+        }
+        samples.sort_by(f64::total_cmp);
+        samples[10]
+    }
+    let mut seed = 2026;
+    let mut s = Scratch::new();
+    for cols in [N_EMBD, FF_EXP] {
+        let rows = MATRIX / cols;
+        let mut draw = || (random(&mut seed) as f32 - 127.5) / 128.;
+        let x: Vec<_> = (0..cols * 8).map(|_| draw()).collect();
+        let weights: Vec<_> = (0..MATRIX).map(|_| draw() * 0.05).collect();
+        let exact: Vec<_> = x
+            .chunks_exact(cols)
+            .flat_map(|a| {
+                weights
+                    .chunks_exact(cols)
+                    .map(move |w| a.iter().zip(w).map(|(v, u)| v * u).sum::<f32>())
+            })
+            .collect();
+        let mut mixed = [0f64; 4];
+        for rate in RATES {
+            let w = pack_matrix(rate, &mut weights.clone(), cols).unwrap();
+            for m in [1, 4, 8] {
+                let mut run = |reference| {
+                    s.rows[..m * cols].copy_from_slice(&x[..m * cols]);
+                    s.prepare(cols, m);
+                    if reference {
+                        s.project::<true>(rate, &w, cols, m)
+                    } else {
+                        s.project::<false>(rate, &w, cols, m)
+                    }
+                    black_box(&s.rows);
+                };
+                let portable = time(|| run(true));
+                let native = time(|| run(false));
+                println!("time {cols} {rate:?} {m} {native:.2} {portable:.2}");
+            }
+            let mut stats = [0f64; 4];
+            for (&a, &b) in exact.iter().zip(&s.rows) {
+                let (a, b) = (a as f64, b as f64);
+                stats[0] += a * a;
+                stats[1] += (a - b).powi(2);
+                stats[2] += b * b;
+                stats[3] += a * b;
+            }
+            let report = |name: &str, [a, e, b, d]: [f64; 4]| {
+                println!(
+                    "quality {cols} {name} {:.3} {:.6} {:.6}",
+                    10. * (a / e).log10(),
+                    (e / exact.len() as f64).sqrt(),
+                    d / (a * b).sqrt()
+                )
+            };
+            report(&format!("{rate:?}"), stats);
+            if rate != Rate::Three {
+                for (a, b) in mixed.iter_mut().zip(stats) {
+                    *a += b / 2.;
+                }
+            }
+            if rate == Rate::TwoAndHalf {
+                report("mixed", mixed);
+            }
+        }
+        for (ty, bytes) in [(W::Iq4Xs, 136), (W::Q4K, 144)] {
+            let mut raw = vec![0; MATRIX / 256 * bytes];
+            raw.fill_with(|| random(&mut seed));
+            for b in raw.chunks_exact_mut(bytes) {
+                b[..4].copy_from_slice(&[0, 32, 0, 32]);
+            }
+            let mut packed = vec![0; MATRIX / 256 * if bytes == 136 { 140 } else { 144 }];
+            if bytes == 136 {
+                // SAFETY: full rows of IQ4_XS and 140-byte LUT4 output blocks.
+                assert_eq!(
+                    unsafe {
+                        ffi::pf_lut4_transcode_rows(
+                            0,
+                            cols as i64,
+                            rows as i64,
+                            raw.as_ptr(),
+                            packed.as_mut_ptr(),
+                        )
+                    },
+                    0
+                );
+            } else {
+                kernels_sys::repack_8x8(QType::Q4K, &raw, &mut packed, rows, cols);
+            }
+            let stride = ActType::Q8K.bytes(cols);
+            let mut q = vec![0; stride * 8];
+            let acts: Vec<_> = q.chunks_exact(stride).map(|a| a.as_ptr()).collect();
+            let outs: Vec<_> = s
+                .rows
+                .chunks_exact_mut(rows)
+                .map(|a| a.as_mut_ptr())
+                .collect();
+            for m in [1, 4, 8] {
+                let us = time(|| {
+                    for (a, b) in x.chunks_exact(cols).zip(q.chunks_exact_mut(stride)).take(m) {
+                        kernels_sys::quantize_act(ActType::Q8K, a, b);
+                    }
+                    // SAFETY: matching production layout, initialized Q8K rows and disjoint outputs.
+                    unsafe {
+                        crate::qwen4_experts::stq_baseline(
+                            ty,
+                            cols,
+                            &packed,
+                            &acts[..m],
+                            &outs[..m],
+                        )
+                    }
+                });
+                println!("base {cols} {ty:?} {m} {us:.2}");
+            }
+        }
+    }
+}
+#[test]
+fn optimal_survivor() {
+    let x: [f32; 32] = std::array::from_fn(|i| (i * 37 % 150) as f32 - 75.);
+    let mut w = [0; 32];
+    search(Rate::Two, &x, 1., &mut w, 0);
+    let lut = Rate::Two.levels();
+    let score = |path: usize| {
+        let mut state = 0;
+        let mut cost = 0.;
+        for t in 0..8 {
+            let q = (path >> (2 * t)) & 3;
+            cost += (x[t * 4] - lut[2 * q + state] as f32).powi(2);
+            state = q & 1;
+        }
+        cost
+    };
+    let path = w[0] as usize + 256 * w[16] as usize;
+    assert_eq!(
+        score(path),
+        (0..65536).map(score).fold(f32::INFINITY, f32::min)
+    );
+}
