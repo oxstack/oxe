@@ -189,6 +189,7 @@ struct Down {
     zeros: usize,
 }
 
+#[derive(Default)]
 struct Scratch {
     down: Vec<Down>,
     rows: Vec<f32>,
@@ -197,6 +198,12 @@ struct Scratch {
     outputs: Vec<f32>,
 }
 impl Scratch {
+    fn outputs_only() -> Self {
+        Self {
+            outputs: vec![0.; 80 * NANO.latent],
+            ..Self::default()
+        }
+    }
     fn new() -> Self {
         let n = 10 * NANO.hidden;
         Self {
@@ -210,7 +217,7 @@ impl Scratch {
             rows: vec![0.; n],
             q: vec![[0; 32]; n / 32],
             factors: vec![0.; n / 32],
-            outputs: vec![0.; 80 * crate::NANO.latent],
+            ..Self::outputs_only()
         }
     }
     fn project(&mut self, rate: Rate, w: &[u8], cols: usize, m: usize) {
@@ -597,10 +604,17 @@ impl Store {
         hash.update(&plan.fingerprint);
         hash.update(&checksum);
         plan.fingerprint = *hash.finalize().as_bytes();
+        // Keep the index, FIFO and panels inside open_stq's 4 MiB reserve.
+        // Sparse workers only share the rank-ordered output staging area.
+        drop(h);
         Ok(Self {
             file,
             entries,
-            scratch: Scratch::new(),
+            scratch: if sparse {
+                Scratch::outputs_only()
+            } else {
+                Scratch::new()
+            },
             columns: if sparse {
                 (0..10).map(|_| sparse::Worker::new()).collect()
             } else {
