@@ -1203,21 +1203,17 @@ static __attribute__((noinline)) void oxn_hvx_w8a8_combine_2pass_batch_asm(
         "{ v15.hf = v15.qf16; v29:28.qf32 = vmpy(v18.hf,v12.hf) }\n\t"
         "{ v16.hf = v16.qf16; v17.qf16 = vmpy(v31.hf,v25.hf); v12 = vmem(%[wp]+#0) }\n\t"
         "{ v4.qf32 = vadd(v26.qf32,v4.qf32); v18.qf16 = vmpy(v22.hf,v13.hf) }\n\t"
-        "{ v6.qf32 = vadd(v27.qf32,v6.qf32) }\n\t"
-        "{ v5.qf32 = vadd(v28.qf32,v5.qf32) }\n\t"
+        "{ v6.qf32 = vadd(v27.qf32,v6.qf32); v25:24.qf32 = vmpy(v15.hf,v12.hf) }\n\t"
+        "{ v5.qf32 = vadd(v28.qf32,v5.qf32); v31:30.qf32 = vmpy(v16.hf,v12.hf) }\n\t"
         "{ v7.qf32 = vadd(v29.qf32,v7.qf32) }\n\t"
         "{ v17.hf = v17.qf16 }\n\t"
         "{ v18.hf = v18.qf16 }\n\t"
-        "{ v27:26.qf32 = vmpy(v15.hf,v12.hf) }\n\t"
-        "{ v29:28.qf32 = vmpy(v16.hf,v12.hf) }\n\t"
-        "{ v31:30.qf32 = vmpy(v17.hf,v12.hf) }\n\t"
-        "{ v21:20.qf32 = vmpy(v18.hf,v12.hf) }\n\t"
-        "{ v0.qf32 = vadd(v26.qf32,v0.qf32) }\n\t"
-        "{ v2.qf32 = vadd(v27.qf32,v2.qf32) }\n\t"
-        "{ v1.qf32 = vadd(v28.qf32,v1.qf32) }\n\t"
-        "{ v3.qf32 = vadd(v29.qf32,v3.qf32) }\n\t"
-        "{ v4.qf32 = vadd(v30.qf32,v4.qf32) }\n\t"
-        "{ v6.qf32 = vadd(v31.qf32,v6.qf32) }\n\t"
+        "{ v0.qf32 = vadd(v24.qf32,v0.qf32) }\n\t"
+        "{ v2.qf32 = vadd(v25.qf32,v2.qf32); v23:22.qf32 = vmpy(v17.hf,v12.hf) }\n\t"
+        "{ v1.qf32 = vadd(v30.qf32,v1.qf32); v21:20.qf32 = vmpy(v18.hf,v12.hf) }\n\t"
+        "{ v3.qf32 = vadd(v31.qf32,v3.qf32) }\n\t"
+        "{ v4.qf32 = vadd(v22.qf32,v4.qf32) }\n\t"
+        "{ v6.qf32 = vadd(v23.qf32,v6.qf32) }\n\t"
         "{ v5.qf32 = vadd(v20.qf32,v5.qf32) }\n\t"
         "{ v7.qf32 = vadd(v21.qf32,v7.qf32) }\n\t"
         : [p0]"+r"(r_p0), [p1]"+r"(r_p1), [ap]"+r"(r_ap), [wp]"+r"(r_wp),
@@ -1582,16 +1578,12 @@ static __attribute__((noinline)) void oxn_hvx_w8a8_combine_3pass_batch_out(
                     "{ v2.qf32 = vadd(v19.qf32,v2.qf32) }\n\t"
                     "{ v17.sf = v10.w }\n\t"
                     "{ v18.sf = v11.w }\n\t"
-                    "{ v19.sf = v12.w }\n\t"
-                    "{ v16.sf = v13.w }\n\t"
-                    "{ v17.qf32 = vmpy(v17.sf,v20.sf) }\n\t"
-                    "{ v18.qf32 = vmpy(v18.sf,v21.sf) }\n\t"
-                    "{ v19.qf32 = vmpy(v19.sf,v22.sf) }\n\t"
-                    "{ v16.qf32 = vmpy(v16.sf,v23.sf) }\n\t"
-                    "{ v0.qf32 = vadd(v17.qf32,v0.qf32) }\n\t"
-                    "{ v1.qf32 = vadd(v18.qf32,v1.qf32) }\n\t"
-                    "{ v2.qf32 = vadd(v19.qf32,v2.qf32) }\n\t"
-                    "{ v3.qf32 = vadd(v16.qf32,v3.qf32) }\n\t"
+                    "{ v19.sf = v12.w; v24.qf32 = vmpy(v17.sf,v20.sf) }\n\t"
+                    "{ v16.sf = v13.w; v25.qf32 = vmpy(v18.sf,v21.sf) }\n\t"
+                    "{ v0.qf32 = vadd(v24.qf32,v0.qf32); v26.qf32 = vmpy(v19.sf,v22.sf) }\n\t"
+                    "{ v1.qf32 = vadd(v25.qf32,v1.qf32); v27.qf32 = vmpy(v16.sf,v23.sf) }\n\t"
+                    "{ v2.qf32 = vadd(v26.qf32,v2.qf32) }\n\t"
+                    "{ v3.qf32 = vadd(v27.qf32,v3.qf32) }\n\t"
                     : [p2]"+r"(r_p2), [p1]"+r"(r_p1), [p0]"+r"(r_p0),
                       [as]"+r"(r_as), [ws]"+r"(r_ws),
                       [a0]"=v"(r_a0), [a1]"=v"(r_a1), [a2]"=v"(r_a2), [a3]"=v"(r_a3),
@@ -2816,13 +2808,16 @@ static __attribute__((noinline)) void w8a8_prep_worker(void *arg, uint32_t tid, 
             }
         }
 
-        float inv_s[4];
+        float amax4[4], inv_s[4];
         float *sc4 = j->act_scales_kb + m0;
+        #pragma unroll
+        for (uint32_t r = 0; r < 4u; ++r) amax4[r] = hvx_hmax_abs_f32(vmax4[r]);
+        w8a8_f32_div2_pos(127.0f, 127.0f, amax4[0], amax4[1], &inv_s[0], &inv_s[1]);
+        w8a8_f32_div2_pos(127.0f, 127.0f, amax4[2], amax4[3], &inv_s[2], &inv_s[3]);
+        #pragma unroll
         for (uint32_t r = 0; r < 4u; ++r) {
-            const float amax = hvx_hmax_abs_f32(vmax4[r]);
-            if (amax > 1e-30f) {
-                sc4[r]   = amax * scale_mul;
-                inv_s[r] = 127.0f / amax;
+            if (amax4[r] > 1e-30f) {
+                sc4[r] = amax4[r] * scale_mul;
             } else {
                 sc4[r]   = 0.0f;
                 inv_s[r] = 0.0f;
@@ -4678,7 +4673,8 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
         uint32_t R_prep = best_Rprep_a;
         uint32_t M_bat  = 1u;
         uint32_t bat_depth = 0u;
-        if (w4 && !nonneg && nkb >= 2u && use_pool && !t0_hvx) {
+        if (((w4 && !nonneg) || (!w4 && nonneg && K_blk <= 256u)) &&
+            nkb >= 2u && use_pool && !t0_hvx) {
             const uint64_t act_ub_sz_b = w8a8_au2048(R64 * nkt * OXN_W8A8_ACT_BYTES);
             const uint64_t act_sc_sz_b = w8a8_au2048(nkb * R64 * 64u * 4u);
             const uint64_t as_hf_sz_b  = two_pass ? w8a8_au2048(nkb * R64 * 128u) : 0ull;
@@ -4997,28 +4993,41 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
                             kbc, Cb, rec_b, w_blk_sz, bias_buf_sz, bias_off,
                             w4, !nonneg, two_pass, shift
                         };
-                        if (w4 || !nonneg) {
+                        if (w4 || !nonneg || ws_hf_buf[wb]) {
                             oxn_hvx_pool_submit(pool, w8a8_unpack_bias_worker, &ubj);
                             oxn_hvx_pool_wait(pool);
                         }
                         bias_ready[wb] = 1u;
                     }
+                    int ubj1_pending = 0;
+                    struct w8a8_unpack_bias_job ubj1;
                     if (b_idx == 0u && depth >= 3u && total_batches > 1u && !bias_ready[1]) {
-                        const uint32_t cb1  = 1u / n_kb_bat;
-                        const uint32_t mb1  = 1u - cb1 * n_kb_bat;
-                        const uint32_t kb1  = mb1 * M_bat;
-                        const uint32_t kbc1 = (nkb - kb1 < M_bat) ? (nkb - kb1) : M_bat;
-                        const uint32_t c1_0 = cb1 * C32;
-                        const uint32_t Cb1  = (not_ - c1_0) < C32 ? (not_ - c1_0) : C32;
-                        st->wait_pcycles += w8a8_wait(dq, &popped, w_seq[1]);
-                        struct w8a8_unpack_bias_job ubj1 = {
-                            wbuf[1], nonneg ? NULL : bias_buf[1], ws_hf_buf[1],
-                            kbc1, Cb1, rec_b, w_blk_sz, bias_buf_sz, bias_off,
-                            w4, !nonneg, two_pass, shift
-                        };
-                        oxn_hvx_pool_submit(pool, w8a8_unpack_bias_worker, &ubj1);
-                        oxn_hvx_pool_wait(pool);
-                        bias_ready[1] = 1u;
+                        if (w4 || !nonneg || ws_hf_buf[1]) {
+                            if (w8a8_wait_ready(dq, &popped, w_seq[1])) {
+                                const uint32_t cb1  = 1u / n_kb_bat;
+                                const uint32_t mb1  = 1u - cb1 * n_kb_bat;
+                                const uint32_t kb1  = mb1 * M_bat;
+                                const uint32_t kbc1 = (nkb - kb1 < M_bat) ? (nkb - kb1) : M_bat;
+                                const uint32_t c1_0 = cb1 * C32;
+                                const uint32_t Cb1  = (not_ - c1_0) < C32 ? (not_ - c1_0) : C32;
+                                ubj1.w_base      = wbuf[1];
+                                ubj1.bias_base   = nonneg ? NULL : bias_buf[1];
+                                ubj1.ws_hf_base  = ws_hf_buf[1];
+                                ubj1.kb_cnt      = kbc1;
+                                ubj1.cols        = Cb1;
+                                ubj1.rec_b       = rec_b;
+                                ubj1.w_blk_sz    = w_blk_sz;
+                                ubj1.bias_blk_sz = bias_buf_sz;
+                                ubj1.bias_off    = bias_off;
+                                ubj1.do_w4       = w4;
+                                ubj1.do_bias     = !nonneg;
+                                ubj1.two_pass    = two_pass;
+                                ubj1.shift       = shift;
+                                oxn_hvx_pool_submit(pool, w8a8_unpack_bias_worker, &ubj1);
+                                ubj1_pending = 1;
+                                bias_ready[1] = 1u;
+                            }
+                        }
                     }
 
                     /* Thread 0 runs all kbc HMX dots back-to-back into out_slot[oslot] */
@@ -5051,6 +5060,11 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
                         }
                         asm volatile("syncht" ::: "memory");
                         st->hmx_pcycles += w8a8_cycles() - h0;
+                    }
+                    if (ubj1_pending) {
+                        const uint64_t d0 = w8a8_cycles();
+                        oxn_hvx_pool_wait(pool);
+                        st->deq_pcycles += w8a8_cycles() - d0;
                     }
 
                     /* Join previous batch combine (+ ahead unpack/bias) */
@@ -5140,7 +5154,7 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
 
                     /* Overlap unpack+bias of batch b_idx + 2 (disjoint from HMX(b+1) and combine(b)!).
                      * Joined unconditionally at end of HMX(b+1), strictly before HMX(b+2) reads it. */
-                    if (depth >= 3u && (w4 || !nonneg) && b_idx + 2u < total_batches) {
+                    if (depth >= 3u && (w4 || !nonneg || ws_hf_buf[0]) && b_idx + 2u < total_batches) {
                         const uint32_t ab   = b_idx + 2u;
                         const uint32_t awb  = ab % depth;
                         if (!bias_ready[awb] && (depth >= 4u || w8a8_wait_ready(dq, &popped, w_seq[awb]))) {
