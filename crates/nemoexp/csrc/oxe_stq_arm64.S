@@ -48,7 +48,7 @@
     sli \prev\().16b,\cur\().16b,#1
     tbl v31.16b,{v24.16b},\prev\().16b
 .if \m == 0
-    sparse_add
+    sparse_add \lane
 .else
     sdot v16.4s,v31.16b,v0.4b[\lane]
 .if \m >= 4
@@ -122,17 +122,26 @@ oxe_stq_\m\()_\rate:
 // x0: one column of 128-weight tiles, x1: active row offsets (bytes),
 // x2: output base, x3: LUT, x4: compact h, x5: active count, x6: tiles.
 // Keep the trellis state live across steps. Each TBL serves every active row.
-.macro sparse_add
+.macro sparse_expand a,b,c,d
     sshll v16.8h,v31.8b,#0
     sshll2 v17.8h,v31.16b,#0
-    sshll v18.4s,v16.4h,#0
-    sshll2 v19.4s,v16.8h,#0
-    sshll v20.4s,v17.4h,#0
-    sshll2 v21.4s,v17.8h,#0
-    scvtf v18.4s,v18.4s
-    scvtf v19.4s,v19.4s
-    scvtf v20.4s,v20.4s
-    scvtf v21.4s,v21.4s
+    sshll \a\().4s,v16.4h,#0
+    sshll2 \b\().4s,v16.8h,#0
+    sshll \c\().4s,v17.4h,#0
+    sshll2 \d\().4s,v17.8h,#0
+    scvtf \a\().4s,\a\().4s
+    scvtf \b\().4s,\b\().4s
+    scvtf \c\().4s,\c\().4s
+    scvtf \d\().4s,\d\().4s
+.endm
+
+.macro sparse_add lane
+    // Decode adjacent steps in pairs. Keep the first 16 floats in
+    // v6/v7/v22/v23 so both steps share the row lookup and scale.
+.if (\lane & 1) == 0
+    sparse_expand v6,v7,v22,v23
+.else
+    sparse_expand v18,v19,v20,v21
     mov x7,#0
 1:
     ldr x9,[x1,x7,lsl #3]
@@ -142,15 +151,24 @@ oxe_stq_\m\()_\rate:
     ldp q0,q1,[x9]
     ldp q2,q3,[x9,#32]
     add x7,x7,#1
+    fmla v0.4s,v6.4s,v4.s[0]
+    fmla v1.4s,v7.4s,v4.s[0]
+    fmla v2.4s,v22.4s,v4.s[0]
+    fmla v3.4s,v23.4s,v4.s[0]
+    stp q0,q1,[x9]
+    stp q2,q3,[x9,#32]
+    ldp q0,q1,[x9,#64]
+    ldp q2,q3,[x9,#96]
     fmla v0.4s,v18.4s,v4.s[0]
     fmla v1.4s,v19.4s,v4.s[0]
     fmla v2.4s,v20.4s,v4.s[0]
     fmla v3.4s,v21.4s,v4.s[0]
     cmp x7,x5
-    stp q0,q1,[x9]
-    stp q2,q3,[x9,#32]
+    stp q0,q1,[x9,#64]
+    stp q2,q3,[x9,#96]
     b.lo 1b
-    add x2,x2,#64
+    add x2,x2,#128
+.endif
 .endm
 
 .macro sparse rate
