@@ -84,6 +84,11 @@ pub fn project<const Q5: bool>(
         return vec![];
     };
     let k = first.len() / 32;
+    if input.rows.len() > 8 {
+        return crate::q8::panels(input.rotated(), k, rows, |x, row, dst| {
+            Inputs(x).tile::<Q5>(w, row, dst)
+        });
+    }
     input
         .rotated()
         .chunks(8 * k)
@@ -145,35 +150,37 @@ impl<const B: usize> Inputs<'_, B> {
         rows: usize,
         buffers: &mut crate::weights::Buffers,
     ) -> Batch {
-        #[cfg(target_arch = "aarch64")]
-        let neon = crate::q8::use_dotprod();
         let mut flat = buffers.output(B, rows);
         let out = flat.as_chunks_mut::<B>().0;
         out.par_chunks_mut(4)
             .with_min_len(4)
             .enumerate()
-            .for_each(|(i, dst)| {
-                #[cfg(target_arch = "aarch64")]
-                if neon && dst.len() == 4 {
-                    // SAFETY: dotprod detected and four complete rows available.
-                    unsafe {
-                        if Q5 {
-                            crate::q5::sdot(self, w, 4 * i, dst)
-                        } else {
-                            self.sdot(w, 4 * i, dst)
-                        }
-                    };
-                    return;
-                }
-                for (j, row) in dst.iter_mut().enumerate() {
-                    *row = if Q5 {
-                        crate::q5::scalar(self, w, 4 * i + j)
-                    } else {
-                        self.scalar(w, 4 * i + j)
-                    }
-                }
-            });
+            .for_each(|(i, dst)| self.tile::<Q5>(w, 4 * i, dst));
         buffers.finish(flat, B)
+    }
+    fn tile<const Q5: bool>(&self, w: &[u8], offset: usize, dst: &mut [[f32; B]]) {
+        #[cfg(target_arch = "aarch64")]
+        let neon = crate::q8::use_dotprod();
+
+        #[cfg(target_arch = "aarch64")]
+        if neon && dst.len() == 4 {
+            // SAFETY: dotprod detected and four complete rows available.
+            unsafe {
+                if Q5 {
+                    crate::q5::sdot(self, w, offset, dst)
+                } else {
+                    self.sdot(w, offset, dst)
+                }
+            };
+            return;
+        }
+        for (j, row) in dst.iter_mut().enumerate() {
+            *row = if Q5 {
+                crate::q5::scalar(self, w, offset + j)
+            } else {
+                self.scalar(w, offset + j)
+            }
+        }
     }
     #[cfg(target_arch = "aarch64")]
     #[target_feature(enable = "dotprod")]

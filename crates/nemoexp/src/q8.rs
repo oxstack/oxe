@@ -52,6 +52,20 @@ pub(crate) fn use_dotprod() -> bool {
 // Store four output rows together. Each SDOT lane consumes four consecutive
 // columns from its own row. Leave incomplete final groups in row order.
 impl Packed {
+    fn block(&self, row: usize, k: usize, j: usize) -> ([i8; 32], u16) {
+        let idx = row * k + j;
+
+        let base = row / 4 * 4 * k;
+        if use_dotprod() && base + 4 * k <= self.codes.len() {
+            let tile = self.codes[base + j * 4..][..4].as_flattened();
+            (
+                std::array::from_fn(|i| tile[i / 4 * 16 + row % 4 * 4 + i % 4]),
+                self.peaks[base + 4 * j + row % 4],
+            )
+        } else {
+            (self.codes[idx], self.peaks[idx])
+        }
+    }
     pub fn interleave(mut self, cols: usize) -> Self {
         if !use_dotprod() {
             return self;
@@ -170,6 +184,15 @@ impl<'a> Shared<'a> {
                 .flat_map(|row| row.as_chunks::<32>().0.iter().map(Block::quant))
                 .collect()
         });
+        if self.rows.len() > 8 {
+            #[cfg(target_arch = "aarch64")]
+            if self.rows.len() >= 16 && std::arch::is_aarch64_feature_detected!("i8mm") {
+                return blocked(blocks, k, w, rows);
+            }
+            return panels(blocks, k, rows, |x, row, dst| {
+                QuantizedBatch(x).tile(w, row, dst)
+            });
+        }
         blocks
             .chunks(k * 8)
             .flat_map(|x| {
@@ -194,24 +217,106 @@ impl<'a> Shared<'a> {
             .collect()
     }
 }
+// Assign a panel to one worker, then visit every token group while its
+// packed weights are hot. Only the final group may need duplicate lanes.
+const PANEL: usize = 128;
+pub(crate) fn panels(
+    blocks: &[Block],
+    k: usize,
+    rows: usize,
+    tile: impl Fn([&[Block]; 8], usize, &mut [[f32; 8]]) + Sync,
+) -> Batch {
+    let width = blocks.len() / k;
+    let mut flat = vec![0.; rows * width];
+    flat.par_chunks_mut(PANEL * width)
+        .enumerate()
+        .for_each(|(p, out)| {
+            for (t, x) in blocks.chunks(8 * k).enumerate() {
+                let n = x.len() / k;
+                let lanes = std::array::from_fn(|i| &x[i.min(n - 1) * k..][..k]);
+                for (j, chunk) in out.chunks_mut(4 * width).enumerate() {
+                    let mut dst = [[0.; 8]; 4];
+                    tile(lanes, p * PANEL + j * 4, &mut dst[..chunk.len() / width]);
+                    for (row, values) in chunk.chunks_mut(width).zip(dst) {
+                        row[8 * t..][..n].copy_from_slice(&values[..n]);
+                    }
+                }
+            }
+        });
+    crate::weights::Buffers::default().finish(flat, width)
+}
+
+// PeakQ8 uses ties-to-even codes and BF16 peaks. Transfer the codes and
+// reconstructed scales directly, without a second quantization or a second
+// resident copy of the matrix. Only one panel per worker is repacked.
+#[cfg(any(test, target_arch = "aarch64"))]
+fn blocked(blocks: &[Block], k: usize, w: &Packed, rows: usize) -> Batch {
+    use int8_gemm::{Order, Packed as Operand};
+    let width = blocks.len() / k;
+    let mut x = Operand::zeroed(width, k * 32, 32);
+    for (t, row) in blocks.chunks_exact(k).enumerate() {
+        for (j, b) in row.iter().enumerate() {
+            x.set_codes(t, j * 32, &b.values, &[b.scale]);
+        }
+    }
+    let mut flat = vec![0.; rows * width];
+    flat.par_chunks_mut(PANEL * width)
+        .enumerate()
+        .for_each(|(p, out)| {
+            let n = out.len() / width;
+            let mut panel = Operand::zeroed(n, k * 32, 32);
+            for i in 0..n {
+                for j in 0..k {
+                    let (codes, peak) = w.block(p * PANEL + i, k, j);
+                    panel.set_codes(i, j * 32, &codes, &[scale(peak)]);
+                }
+            }
+            let stride = panel.groups() * 8;
+            let sink = |first: usize, _: usize, data: &[f32]| {
+                for (t, row) in data.chunks_exact(stride).take(width - first).enumerate() {
+                    for (dst, v) in out.chunks_exact_mut(width).zip(row) {
+                        dst[first + t] = *v;
+                    }
+                }
+            };
+            #[cfg(target_arch = "aarch64")]
+            int8_gemm::gemm_blocked(
+                &x,
+                &panel,
+                0..x.groups(),
+                0..panel.groups(),
+                1,
+                Order::MulAdd,
+                &mut Vec::new(),
+                sink,
+            );
+            // Hosted builds deliberately stub the native entry points.
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                let mut data = vec![0.; x.groups() * 8 * stride];
+                int8_gemm::gemm_ref(
+                    &x,
+                    &panel,
+                    0..x.groups(),
+                    0..panel.groups(),
+                    &mut data,
+                    stride,
+                    Order::MulAdd,
+                    false,
+                );
+                let mut sink = sink;
+                sink(0, width, &data);
+            }
+        });
+    crate::weights::Buffers::default().finish(flat, width)
+}
 struct QuantizedBatch<'a, const B: usize>([&'a [Block]; B]);
 impl<const B: usize> QuantizedBatch<'_, B> {
     fn scalar(&self, w: &Packed, row: usize) -> [f32; B] {
         let mut sum = [0.; B];
         let k = self.0[0].len();
         for j in 0..k {
-            let idx = row * k + j;
-
-            let base = row / 4 * 4 * k;
-            let (codes, peak) = if use_dotprod() && base + 4 * k <= w.codes.len() {
-                let tile = w.codes[base + j * 4..][..4].as_flattened();
-                (
-                    std::array::from_fn(|i| tile[i / 4 * 16 + row % 4 * 4 + i % 4]),
-                    w.peaks[base + 4 * j + row % 4],
-                )
-            } else {
-                (w.codes[idx], w.peaks[idx])
-            };
+            let (codes, peak) = w.block(row, k, j);
             let ws = scale(peak);
 
             for (a, x) in sum.iter_mut().zip(self.0) {
@@ -227,25 +332,27 @@ impl<const B: usize> QuantizedBatch<'_, B> {
         sum
     }
     fn multiply(&self, w: &Packed, rows: usize, buffers: &mut crate::weights::Buffers) -> Batch {
-        #[cfg(target_arch = "aarch64")]
-        let neon = use_dotprod();
         let mut flat = buffers.output(B, rows);
         let out = flat.as_chunks_mut::<B>().0;
         out.par_chunks_mut(4)
             .with_min_len(4)
             .enumerate()
-            .for_each(|(i, dst)| {
-                #[cfg(target_arch = "aarch64")]
-                if neon && dst.len() == 4 {
-                    // SAFETY: dotprod detected and four complete rows available.
-                    unsafe { self.sdot(w, 4 * i, dst) };
-                    return;
-                }
-                for (j, row) in dst.iter_mut().enumerate() {
-                    *row = self.scalar(w, 4 * i + j)
-                }
-            });
+            .for_each(|(i, dst)| self.tile(w, 4 * i, dst));
         buffers.finish(flat, B)
+    }
+    fn tile(&self, w: &Packed, offset: usize, dst: &mut [[f32; B]]) {
+        #[cfg(target_arch = "aarch64")]
+        let neon = use_dotprod();
+
+        #[cfg(target_arch = "aarch64")]
+        if neon && dst.len() == 4 {
+            // SAFETY: dotprod detected and four complete rows available.
+            unsafe { self.sdot(w, offset, dst) };
+            return;
+        }
+        for (j, row) in dst.iter_mut().enumerate() {
+            *row = self.scalar(w, offset + j)
+        }
     }
     #[cfg(target_arch = "aarch64")]
     #[target_feature(enable = "dotprod")]
@@ -400,4 +507,40 @@ fn subnormal_peak() {
     assert!((-64..=-63).contains(&b.values[1]));
     assert_eq!(b.values[2], 1);
     assert_eq!(Block::quant(&[f32::from_bits(1); 32]).values, [0; 32]);
+}
+
+#[test]
+fn blocked_panel_and_token_tails_match_scalar_bits() {
+    let (rows, k, width) = (PANEL + 5, 7, 19);
+    let data: Vec<_> = (0..rows * k * 32)
+        .flat_map(|i| bf16::from_f32(((i * 53 % 379) as f32 - 187.) / 319.).to_le_bytes())
+        .collect();
+    let w = pack(&data, k * 32).unwrap();
+    let x: Batch = (0..width)
+        .map(|t| {
+            (0..k * 32)
+                .map(|i| ((i * 11 + t * 13) % 239) as f32 / 79. - 1.)
+                .collect()
+        })
+        .collect();
+    let blocks: Vec<_> = x
+        .iter()
+        .flat_map(|r| r.as_chunks::<32>().0.iter().map(Block::quant))
+        .collect();
+    let mut outputs = vec![Shared::new(&x).apply(&w, rows)];
+    #[cfg(target_arch = "aarch64")]
+    let native = std::arch::is_aarch64_feature_detected!("i8mm");
+    #[cfg(not(target_arch = "aarch64"))]
+    let native = true;
+    if native {
+        outputs.push(blocked(&blocks, k, &w, rows));
+    }
+    for (t, lane) in blocks.chunks_exact(k).enumerate() {
+        for i in 0..rows {
+            let expected = QuantizedBatch([lane]).scalar(&w, i)[0].to_bits();
+            for y in &outputs {
+                assert_eq!(y[t][i].to_bits(), expected);
+            }
+        }
+    }
 }

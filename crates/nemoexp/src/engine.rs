@@ -10,6 +10,14 @@ use std::{
 };
 use weights::{CHUNK, KV_BYTES, RESERVE};
 
+pub fn prefill_batch() -> usize {
+    std::env::var("OXE_NEMO_PREFILL_BATCH")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(256)
+        .clamp(8, 1024)
+}
+
 /// Shared weights and one LFU arena. Lock before entering Rayon so a
 /// nested parallel job cannot block a worker on its own cache.
 pub struct NemoShared {
@@ -19,6 +27,7 @@ pub struct NemoShared {
     mtp_enabled: bool,
     ctx: usize,
     grow: bool,
+    batch: usize,
     arena: Mutex<Arena>,
     available: fn() -> Option<u64>,
 }
@@ -123,6 +132,8 @@ fn pool(cpus: &[usize]) -> Result<Arc<rayon::ThreadPool>> {
 }
 /// One independent sequence, including tentative MTP and replay state.
 pub struct NemoSession {
+    #[cfg(test)]
+    trace: Option<Batch>,
     warm_worker: Option<std::thread::JoinHandle<()>>,
     reserved: usize,
     graph: Graph,
@@ -215,6 +226,7 @@ impl NemoSession {
             mtp_enabled: max_depth > 0,
             ctx,
             grow,
+            batch: prefill_batch(),
             arena: Mutex::new(Arena {
                 cache,
                 budget: slots as u64 * SLOT + initial,
@@ -241,6 +253,8 @@ impl NemoSession {
             kv.push(cache);
         }
         Ok(Self {
+            #[cfg(test)]
+            trace: None,
             warm_worker: None,
             graph: Graph {
                 gdp_buffers: Default::default(),
@@ -611,7 +625,11 @@ impl NemoSession {
         prefilling: bool,
     ) -> Result<Row> {
         self.window = None;
-        for t in tokens.chunks(8) {
+        for t in tokens.chunks(if prefilling {
+            self.graph.shared.batch
+        } else {
+            8
+        }) {
             let mut journal = Journal::new();
             journal.resize_with(40, Vec::new);
             let h = match self
@@ -624,6 +642,10 @@ impl NemoSession {
                     return Err(e);
                 }
             };
+            #[cfg(test)]
+            if let Some(trace) = &mut self.trace {
+                trace.extend_from_slice(&h);
+            }
             if let Err(e) = self.catch_up(cache, t, &h) {
                 self.reset();
                 return Err(e);

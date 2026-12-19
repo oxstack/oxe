@@ -2466,7 +2466,7 @@ impl<E: Engine> Worker<E> {
             if pause(self) {
                 return Ok(true);
             }
-            let step = u * chunk_ubatches(seg.len() - i, u);
+            let step = (u * chunk_ubatches(seg.len() - i, u)).min(self.engine.prefill_limit());
             let cur = self.cache.tokens.len();
             let next = base + ((cur.saturating_sub(base)) / step + 1) * step;
             // A cold resident graph has its own bounded row capacity.
@@ -2553,7 +2553,7 @@ impl<E: Engine> Worker<E> {
             if pause(self) {
                 return Ok(None);
             }
-            let step = u * chunk_ubatches(seg.len() - i, u);
+            let step = (u * chunk_ubatches(seg.len() - i, u)).min(self.engine.prefill_limit());
             let cur = self.cache.tokens.len();
             let next = base + ((cur.saturating_sub(base)) / step + 1) * step;
             // A cold resident graph has its own bounded row capacity.

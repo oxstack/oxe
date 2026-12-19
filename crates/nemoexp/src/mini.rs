@@ -1434,3 +1434,58 @@ fn dense_plan_bytes_and_fingerprints() {
     assert_eq!(k - mixed, 16 * (34 - 22));
     assert_eq!(base - head, 16 * (34 - 18));
 }
+
+#[test]
+fn wide_prefill_bits_and_hotset() {
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    let prompt: Vec<_> = (0..256).map(|i| (7 * i + 3) % 16).collect();
+    for mode in [Q8, Q4Had, Q45Had] {
+        let run = |batch: usize| {
+            let (files, desc) = weights::Files::open(dir.path()).unwrap();
+            let mut e = Engine::new(
+                (files.plan(&desc, S, true, mode).unwrap(), 464),
+                S,
+                256,
+                INITIAL_DEPTH,
+                Arc::new(
+                    rayon::ThreadPoolBuilder::new()
+                        .num_threads(2)
+                        .build()
+                        .unwrap(),
+                ),
+                false,
+                || Some(u64::MAX),
+            )
+            .unwrap();
+            Arc::get_mut(&mut e.graph.shared).unwrap().batch = batch.max(8);
+            e.decode(2).unwrap();
+            e.reset();
+            let profile = e.profile();
+            e.trace = Some(vec![]);
+            let mut logits = vec![];
+            for chunk in prompt.chunks(if batch == 1 { 1 } else { 256 }) {
+                logits = e.prefill(chunk).unwrap();
+            }
+            if batch > 8 {
+                assert_eq!(profile, e.profile());
+                assert!(e.graph.stats.distinct_cold_experts > 0);
+                assert_eq!(
+                    e.graph.stats.distinct_cold_experts,
+                    e.graph.stats.prefill_misses
+                );
+            }
+            let hidden: Vec<_> = e.trace.take().unwrap().iter().map(bits).collect();
+            assert_eq!(hidden.len(), 256);
+            (e, hidden, bits(&logits))
+        };
+        let (base, hidden, logits) = run(8);
+        for batch in [1, 32, 64, 128, 256] {
+            let (e, h, l) = run(batch);
+            assert_eq!(h, hidden, "hidden {mode:?} B={batch}");
+            assert!(e.bank == base.bank, "GDP {mode:?} B={batch}");
+            assert!(e.graph.kv == base.graph.kv, "DSA {mode:?} B={batch}");
+            assert_eq!(l, logits, "logits {mode:?} B={batch}");
+        }
+    }
+}
