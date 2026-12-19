@@ -398,13 +398,19 @@ impl Remote {
     }
 }
 
-pub(super) fn fleet_reserve(batch: usize) -> Result<u64> {
+pub(super) fn fleet_reserve(batch: usize, stage_width: usize) -> Result<u64> {
     let scratch = if batch <= 8 {
         0
     } else {
         // Account for frame encoding, decoding and one bounded I/O buffer.
+        // Wide LayerSplit keeps one FP32 embedding per token for B's MTP pass.
+        let embeddings = (batch as u64)
+            .checked_mul(stage_width as u64)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or("stage embedding overflow")?;
         weights::prefill_scratch(batch, true)
-            .checked_add(8 << 20)
+            .checked_add(embeddings)
+            .and_then(|n| n.checked_add(8 << 20))
             .ok_or("fleet scratch overflow")?
     };
     RESERVE
@@ -484,7 +490,14 @@ impl Node {
         let reserve = if matches!(mode, LayerSplit { .. }) && accelerator.is_none() {
             RESERVE
         } else {
-            fleet_reserve(batch)?
+            fleet_reserve(
+                batch,
+                if matches!(mode, LayerSplit { .. }) {
+                    s.d
+                } else {
+                    0
+                },
+            )?
         };
         let (split, plan) = match mode {
             LayerSplit { split } if (1..40).contains(&split) => {
@@ -671,7 +684,8 @@ impl Node {
                     .filter_map(|(i, (b, _))| (b.ffn == Ffn::Moe).then_some(i as u32)),
             );
         } else if let Some(split) = self.split {
-            layout.push(split as u32)
+            // Stage protocol v3. Reject old peers before exchanging any rows.
+            layout.extend([split as u32, oxe_mesh::nemo::STAGE_PROTOCOL])
         } else {
             layout.extend(
                 self.engine
@@ -748,6 +762,8 @@ impl Node {
             engine: &mut self.engine,
             stage,
             pending: None,
+            next: vec![],
+            stagger: std::env::var("OXE_NEMO_FLEET_STAGGER").as_deref() == Ok("1"),
             valid: true,
         })
     }
@@ -761,6 +777,7 @@ impl Node {
         }
         let result = self.session(link);
         self.engine.reset();
+        self.engine.graph.embeddings.clear();
         result
     }
     fn session(&mut self, mut link: Link) -> Result<()> {
@@ -779,12 +796,14 @@ impl Node {
                     }
                     let mut tokens = Vec::with_capacity(n);
                     let mut streams = Vec::with_capacity(n);
+                    let mut inputs = Vec::with_capacity(n * s.d);
                     while tokens.len() < n {
                         let NemoStageBoundary {
                             output: Output::None,
                             base,
                             split: cut,
                             tokens: part,
+                            embeddings,
                             wide,
                         } = rpc(link.recv())?
                         else {
@@ -793,10 +812,12 @@ impl Node {
                         if cut as usize != split
                             || base as usize != e.tokens.len() + tokens.len()
                             || part.len() != (n - tokens.len()).min(8)
+                            || embeddings.len() != part.len() * s.d
                             || wide.len() != part.len() * 3 * s.d
                         {
                             return Err("invalid stage chunk".into());
                         }
+                        inputs.extend(embeddings);
                         tokens.extend(part);
                         streams
                             .extend(wide.chunks_exact(3 * s.d).map(|row| {
@@ -804,7 +825,16 @@ impl Node {
                             }));
                     }
                     e.check(&tokens)?;
-                    prefill_layers(e, &tokens, &mut streams, split..40)?;
+                    prefill_layers(e, &tokens, &mut streams, split..40, &inputs)?;
+                    for (&id, row) in tokens
+                        .iter()
+                        .zip(inputs.chunks_exact(s.d))
+                        .rev()
+                        .take(8)
+                        .rev()
+                    {
+                        remember(&mut e.graph, id, row.to_vec());
+                    }
                     let logits = compute(e, |e, _| e.head(&vec![e.last.clone()], false))?;
                     rpc(link.send(Logits(logits.into_iter().next().unwrap())))?;
                 }
@@ -841,16 +871,18 @@ impl Node {
                     })?;
                     rpc(link.send(NemoLatentExpertResp(rows.into_iter().flatten().collect())))?;
                 }
-                (Some(_), Draft { base, seed, depth }) if base as usize == e.tokens.len() => {
+                (
+                    Some(_),
+                    Draft {
+                        base,
+                        seed,
+                        depth,
+                        embedding,
+                    },
+                ) if base as usize == e.tokens.len() && embedding.len() == s.d => {
                     e.check(&[seed])?;
-                    let t = compute(e, |e, cache| {
-                        e.propose(
-                            cache,
-                            seed,
-                            &[],
-                            (depth as usize).min(e.ctx - e.tokens.len() - 1),
-                        )
-                    })?;
+                    remember(&mut e.graph, seed, embedding);
+                    let t = stage_draft(e, seed, depth as usize, Some(&mut link))?;
                     rpc(link.send(Proposal(t)))?;
                 }
                 (
@@ -861,20 +893,33 @@ impl Node {
                         split: cut,
                         tokens,
                         wide,
+                        embeddings,
                     },
                 ) if base as usize == e.tokens.len()
                     && cut as usize == split
+                    && embeddings.len() == tokens.len() * s.d
                     && wide.len() == tokens.len() * 3 * s.d =>
                 {
                     e.check(&tokens)?;
+                    for (&id, row) in tokens.iter().zip(embeddings.chunks_exact(s.d)) {
+                        remember(&mut e.graph, id, row.to_vec());
+                    }
                     let mut streams = wide
                         .chunks_exact(3 * s.d)
                         .map(|row| std::array::from_fn(|i| row[i * s.d..][..s.d].to_vec()))
                         .collect();
                     let window = verify(e, tokens, &mut streams, split..40)?;
                     let (rows, ids) = project(e, &window.hidden, output)?;
-                    if output == Output::Greedy {
-                        rpc(link.send(Winners(ids)))?
+                    if matches!(output, Output::Greedy | Output::Step) {
+                        let (keep, seed) = decision(&window.tokens, &ids);
+                        settle(e, window, keep)?;
+                        let proposal = if output == Output::Greedy && e.tokens.len() < e.ctx {
+                            stage_draft(e, seed, 3, None)?
+                        } else {
+                            vec![seed]
+                        };
+                        rpc(link.send(Winners { ids, proposal }))?;
+                        continue;
                     }
                     for row in rows {
                         rpc(link.send(Logits(row)))?
@@ -966,6 +1011,7 @@ fn prefill_layers(
     tokens: &[u32],
     streams: &mut Streams,
     layers: std::ops::Range<usize>,
+    inputs: &[f32],
 ) -> Result<()> {
     let shared = e.shared();
     #[cfg(feature = "npu-prefill")]
@@ -990,8 +1036,13 @@ fn prefill_layers(
             .layers(cache, layers, streams, &mut e.bank, &mut journal, None)?;
         if last {
             let h = e.graph.readout(streams);
-            for (t, hidden) in tokens.chunks(e.graph.tile).zip(h.chunks(e.graph.tile)) {
-                e.catch_up(cache, t, hidden)?;
+            let tile = e.graph.tile;
+            for ((t, hidden), rows) in tokens
+                .chunks(tile)
+                .zip(h.chunks(tile))
+                .zip(inputs.chunks(tile * e.graph.s.d))
+            {
+                e.catch_up_with_inputs(cache, t, hidden, Some(rows))?;
             }
         } else {
             e.tokens.extend_from_slice(tokens);
@@ -1000,6 +1051,62 @@ fn prefill_layers(
     });
     e.graph.stats.prefilling = false;
     result
+}
+
+fn remember(graph: &mut Graph, id: u32, row: Row) {
+    let recent = &mut graph.embeddings;
+    recent.retain(|(t, _)| *t != id);
+    if recent.len() == 8 {
+        recent.remove(0);
+    }
+    recent.push((id, row));
+}
+
+// Explicit drafts can ask A for missing rows. During self-settlement the
+// winner is still unknown to A, so stop at the first unavailable input.
+fn stage_draft(
+    e: &mut Engine,
+    seed: u32,
+    depth: usize,
+    mut link: Option<&mut Link>,
+) -> Result<Vec<u32>> {
+    let room = depth.min(e.ctx - e.tokens.len() - 1);
+    compute(e, |e, cache| {
+        let draft = e.propose_with_tail(
+            cache,
+            seed,
+            (&[], false),
+            room,
+            |graph, id| {
+                if graph.embeddings.iter().any(|(t, _)| *t == id) {
+                    return Ok(true);
+                }
+                let Some(link) = link.as_mut() else {
+                    return Ok(false);
+                };
+                rpc(link.send(NeedRow(id)))?;
+                let Embedding(row) = rpc(link.recv())? else {
+                    return Err("expected embedding".into());
+                };
+                if row.len() != graph.s.d {
+                    return Err("invalid embedding width".into());
+                }
+                remember(graph, id, row);
+                Ok(true)
+            },
+            |_, _| (vec![], false),
+        )?;
+        Ok(draft.tokens)
+    })
+}
+
+fn decision(tokens: &[u32], ids: &[u32]) -> (usize, u32) {
+    let keep = 1 + tokens[1..]
+        .iter()
+        .zip(ids)
+        .take_while(|(a, b)| a == b)
+        .count();
+    (keep, ids[keep - 1])
 }
 
 struct Pending {
@@ -1072,21 +1179,105 @@ fn project(e: &mut Engine, h: &Batch, output: Output) -> Result<(Batch, Vec<u32>
             Output::None => (vec![], vec![]),
             Output::Last => (e.head(&vec![h.last().unwrap().clone()], false)?, vec![]),
             Output::All => (e.head(h, false)?, vec![]),
-            Output::Greedy => (
-                vec![],
-                e.head(h, false)?.iter().map(|row| winner(row)).collect(),
-            ),
+            Output::Greedy | Output::Step => {
+                let rows = e.head(h, false)?;
+                #[cfg(test)]
+                if let Some(trace) = &mut e.trace {
+                    trace.extend_from_slice(&rows);
+                }
+                (vec![], rows.iter().map(|row| winner(row)).collect())
+            }
         })
     })
 }
+fn first_stage(e: &mut Engine, tokens: &[u32], end: usize) -> Result<(Pending, Streams, Row)> {
+    let mut streams = e.graph.embed(tokens)?;
+    let embeddings = if end == 40 {
+        vec![]
+    } else {
+        streams.iter().flat_map(|r| r[0].iter().copied()).collect()
+    };
+    let pending = verify(e, tokens.to_vec(), &mut streams, 0..end)?;
+    Ok((pending, streams, embeddings))
+}
+
+// Only speculate one local row ahead. The current seed is already
+// verified, so A can advance its bank before reading the corresponding
+// reply. Any transport or compute failure invalidates the entire session.
+fn stage_greedy(
+    e: &mut Engine,
+    link: &mut Link,
+    split: usize,
+    tokens: &[u32],
+    stagger: bool,
+) -> Result<(usize, u32, Vec<u32>)> {
+    let width = if stagger { 1 } else { tokens.len() };
+    let mut prepared = first_stage(e, &tokens[..width], split)?;
+    for (i, chunk) in tokens.chunks(width).enumerate() {
+        let (pending, streams, embeddings) = prepared;
+        let candidate = tokens.get(i + width);
+        let output = if candidate.is_some() {
+            Output::Step
+        } else {
+            Output::Greedy
+        };
+        rpc(link.send(NemoStageBoundary {
+            output,
+            base: e.tokens.len() as u32,
+            split: split as u32,
+            tokens: chunk.to_vec(),
+            embeddings,
+            wide: streams.into_iter().flatten().flatten().collect(),
+        }))?;
+        let mut current = Some(pending);
+        let lookahead = if let Some(&id) = candidate {
+            settle(e, current.take().unwrap(), 1)?;
+            Some(first_stage(e, &[id], split)?)
+        } else {
+            None
+        };
+        let Winners { ids, proposal } = rpc(link.recv())? else {
+            return Err("expected settled winners".into());
+        };
+        crate::graph::check_cancel(e.graph.cancel.as_deref())?;
+        if ids.len() != chunk.len()
+            || ids
+                .iter()
+                .chain(&proposal)
+                .any(|&t| t as usize >= e.graph.s.vocab)
+        {
+            return Err("invalid target winners".into());
+        }
+        let (keep, seed) = decision(chunk, &ids);
+        if let Some(p) = current {
+            settle(e, p, keep)?;
+        }
+        if proposal.first() != Some(&seed) || proposal.len() > (e.ctx - e.tokens.len()).max(1) {
+            return Err("invalid next proposal".into());
+        }
+        if let Some(next) = lookahead {
+            if candidate == Some(&seed) {
+                prepared = next;
+                continue;
+            }
+            settle(e, next.0, 0)?;
+        }
+        return Ok((i + keep, seed, proposal));
+    }
+    unreachable!()
+}
+
 pub struct Fleet<'a> {
     engine: &'a mut Engine,
     stage: Option<(Link, usize)>,
     pending: Option<Pending>,
+    next: Vec<u32>,
+    stagger: bool,
     valid: bool,
 }
 impl Drop for Fleet<'_> {
     fn drop(&mut self) {
+        self.engine.set_cancel(None);
         self.engine.graph.remote = None;
         self.engine.reset();
     }
@@ -1120,8 +1311,19 @@ impl Fleet<'_> {
     /// Return the seed and up to three MTP candidates without advancing KV.
     pub fn propose(&mut self, seed: u32) -> Result<Vec<u32>> {
         self.ready()?;
+        if self.next.first() == Some(&seed) {
+            self.engine.check(&[seed])?;
+            return Ok(self.next.clone());
+        }
+        self.propose_full(seed)
+    }
+    /// Request a fresh draft even if the previous greedy reply contained
+    /// a shorter one. Later MTP inputs may need additional row exchanges.
+    pub fn propose_full(&mut self, seed: u32) -> Result<Vec<u32>> {
+        self.ready()?;
         let e = &mut *self.engine;
         e.check(&[seed])?;
+        self.next.clear();
         self.valid = false;
         let room = (e.ctx - e.tokens.len() - 1).min(3);
         let t = if let Some((link, _)) = &mut self.stage {
@@ -1129,9 +1331,19 @@ impl Fleet<'_> {
                 base: e.tokens.len() as u32,
                 seed,
                 depth: room as u32,
+                embedding: e.graph.shared.plan.root.m["token_embd"].embed(seed)?,
             }))?;
-            let Proposal(t) = rpc(link.recv())? else {
-                return Err("expected proposal".into());
+            let mut requests = 0;
+            let t = loop {
+                match rpc(link.recv())? {
+                    NeedRow(id) if requests + 1 < room => {
+                        requests += 1;
+                        let row = e.graph.shared.plan.root.m["token_embd"].embed(id)?;
+                        rpc(link.send(Embedding(row)))?;
+                    }
+                    Proposal(t) => break t,
+                    _ => return Err("expected proposal".into()),
+                }
             };
             if t.first() != Some(&seed) || t.len() > room + 1 {
                 return Err("invalid proposal".into());
@@ -1153,14 +1365,32 @@ impl Fleet<'_> {
     /// Returns the number of inputs kept and the next verified token.
     /// Only token IDs travel back from the final stage.
     pub fn greedy(&mut self, tokens: &[u32]) -> Result<(usize, u32)> {
+        self.ready()?;
+        if let Some((link, split)) = &mut self.stage {
+            self.engine.check(tokens)?;
+            if tokens.len() > 8 {
+                return Err("verification exceeds eight positions".into());
+            }
+            self.valid = false;
+            let base = self.engine.tokens.len();
+            let (keep, seed, next) = stage_greedy(self.engine, link, *split, tokens, self.stagger)
+                .inspect_err(|_| {
+                    // The failed session is unusable. Expose only the last
+                    // acknowledged prefix to callers collecting replay tokens.
+                    self.engine.tokens.truncate(base);
+                })?;
+            self.next = next;
+            self.valid = true;
+            return Ok((keep, seed));
+        }
         let (_, ids) = self.run(tokens, Output::Greedy)?;
-        let keep = 1 + tokens[1..]
-            .iter()
-            .zip(&ids)
-            .take_while(|(a, b)| a == b)
-            .count();
-        self.commit(keep)?;
-        Ok((keep, ids[keep - 1]))
+        let result = decision(tokens, &ids);
+        self.commit(result.0)?;
+        Ok(result)
+    }
+    /// A cancelled stage session must be dropped and replayed on fresh links.
+    pub fn set_cancel(&mut self, flag: Option<Arc<std::sync::atomic::AtomicBool>>) {
+        self.engine.set_cancel(flag);
     }
     fn run(&mut self, tokens: &[u32], output: Output) -> Result<(Batch, Vec<u32>)> {
         self.ready()?;
@@ -1170,42 +1400,31 @@ impl Fleet<'_> {
         let e = &mut *self.engine;
         e.check(tokens)?;
         self.valid = false;
-        let mut streams = e.graph.embed(tokens)?;
+        self.next.clear();
         let end = self.stage.as_ref().map_or(40, |(_, split)| *split);
-        let p = verify(e, tokens.to_vec(), &mut streams, 0..end)?;
+        let (p, streams, embeddings) = first_stage(e, tokens, end)?;
         let rows = if let Some((link, split)) = &mut self.stage {
             rpc(link.send(NemoStageBoundary {
                 output,
                 base: e.tokens.len() as u32,
                 split: *split as u32,
                 tokens: tokens.to_vec(),
+                embeddings,
                 wide: streams.into_iter().flatten().flatten().collect(),
             }))?;
-            if output == Output::Greedy {
-                match rpc(link.recv())? {
-                    Winners(ids)
-                        if ids.len() == tokens.len()
-                            && ids.iter().all(|&id| (id as usize) < e.graph.s.vocab) =>
-                    {
-                        (vec![], ids)
-                    }
-                    _ => return Err("invalid target winners".into()),
-                }
+            let mut rows = vec![];
+            let count = if output == Output::All {
+                tokens.len()
             } else {
-                let mut rows = vec![];
-                let count = if output == Output::All {
-                    tokens.len()
-                } else {
-                    usize::from(output == Output::Last)
-                };
-                for _ in 0..count {
-                    match rpc(link.recv())? {
-                        Logits(row) if row.len() == e.graph.s.vocab => rows.push(row),
-                        _ => return Err("invalid stage output".into()),
-                    }
+                usize::from(output == Output::Last)
+            };
+            for _ in 0..count {
+                match rpc(link.recv())? {
+                    Logits(row) if row.len() == e.graph.s.vocab => rows.push(row),
+                    _ => return Err("invalid stage output".into()),
                 }
-                (rows, vec![])
             }
+            (rows, vec![])
         } else {
             project(e, &p.hidden, output)?
         };
@@ -1259,7 +1478,8 @@ impl Fleet<'_> {
                 }
                 let base = e.tokens.len();
                 let mut streams = e.graph.embed(chunk)?;
-                prefill_layers(e, chunk, &mut streams, 0..*split)?;
+                let inputs: Vec<_> = streams.iter().flat_map(|r| r[0].iter().copied()).collect();
+                prefill_layers(e, chunk, &mut streams, 0..*split, &[])?;
                 rpc(link.send(StagePrefill(chunk.len() as u32)))?;
                 for (i, part) in chunk.chunks(8).enumerate() {
                     rpc(link.send(NemoStageBoundary {
@@ -1267,6 +1487,8 @@ impl Fleet<'_> {
                         base: (base + i * 8) as u32,
                         split: *split as u32,
                         tokens: part.to_vec(),
+                        embeddings: inputs[i * 8 * e.graph.s.d..][..part.len() * e.graph.s.d]
+                            .to_vec(),
                         wide: streams[i * 8..][..part.len()]
                             .iter()
                             .flatten()
@@ -1456,5 +1678,185 @@ mod tests {
             fleet.close().unwrap();
             worker.join().unwrap().unwrap();
         }
+    }
+}
+
+#[cfg(test)]
+mod stage_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+    use weights::DenseQuantMode::Bf16;
+
+    // Link flushes once per authenticated frame. Optionally cancel as soon
+    // as the first boundary is on the wire, before speculative work starts.
+    struct Counted {
+        io: UnixStream,
+        frames: Arc<AtomicUsize>,
+        cancel: Option<Arc<AtomicBool>>,
+    }
+    impl Read for Counted {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.io.read(buf)
+        }
+    }
+    impl Write for Counted {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.io.write(buf)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            if self.frames.fetch_add(1, Relaxed) == 0 {
+                if let Some(flag) = &self.cancel {
+                    flag.store(true, Relaxed);
+                }
+            }
+            self.io.flush()
+        }
+    }
+    fn bits(row: &Row) -> Vec<u32> {
+        row.iter().map(|x| x.to_bits()).collect()
+    }
+
+    #[test]
+    fn settled_and_staggered_logits_and_exchanges() {
+        for (split, stagger) in [(20, false), (21, true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("stage.gguf");
+            let mut plain = mini::stage_fixture(&path);
+            let s = plain.graph.s;
+            let node = |worker| {
+                Node::load(&path, 32, 32 << 30, LayerSplit { split }, worker, s, Bf16).unwrap()
+            };
+            let mut a = node(false);
+            let mut b = node(true);
+            let (files, desc) = Files::open(&path).unwrap();
+            let full = files.partition(&desc, s, false, Bf16, 0..41, None).unwrap();
+            let left = &a.engine.graph.shared.plan;
+            let right = &b.engine.graph.shared.plan;
+            assert!(left.root.m.contains_key("token_embd"));
+            assert!(!right.root.m.contains_key("token_embd"));
+            assert_eq!(left.bytes + right.bytes, full.bytes);
+            assert_eq!(NANO.d * NANO.vocab * 2, 3 << 29);
+            assert!(!a.streaming && !b.streaming);
+            b.engine.trace = Some(vec![]);
+            let (client, server) = UnixStream::pair().unwrap();
+            let worker = std::thread::spawn(move || {
+                b.serve(Link::new(server, [9; 32], true)).unwrap();
+                b.engine.trace.take().unwrap()
+            });
+            let frames = Arc::new(AtomicUsize::new(0));
+            let client = Counted {
+                io: client,
+                frames: frames.clone(),
+                cancel: None,
+            };
+            let mut fleet = a.connect(Link::new(client, [9; 32], false)).unwrap();
+            fleet.stagger = stagger;
+            let mut seed = winner(&plain.prefill(&[2, 3]).unwrap());
+            assert_eq!(seed, winner(&fleet.prefill(&[2, 3]).unwrap()));
+            let mut expected = vec![];
+            let mut drafted = false;
+            // Full, partial, consecutive first-draft misses and recovery.
+            for keep in [4, 2, 1, 1, 4] {
+                let snap = plain.snapshot();
+                let mut inputs = vec![seed];
+                let mut next = seed;
+                for i in 1..=4 {
+                    let row = plain.decode(inputs[i - 1]).unwrap();
+                    let id = winner(&row);
+                    if i == keep {
+                        next = id;
+                    }
+                    if !stagger || i <= keep {
+                        expected.push(bits(&row));
+                    }
+                    if i < 4 {
+                        inputs.push(if i == keep {
+                            (id + 1) % s.vocab as u32
+                        } else {
+                            id
+                        });
+                    }
+                }
+                plain.restore(&snap).unwrap();
+                for &id in &inputs[..keep] {
+                    plain.decode(id).unwrap();
+                }
+                frames.store(0, Relaxed);
+                assert_eq!(fleet.greedy(&inputs).unwrap(), (keep, next));
+                assert_eq!(fleet.tokens(), plain.tokens());
+                let proposal = fleet.propose(next).unwrap();
+                let draft = compute(&mut plain, |e, c| e.propose(c, next, &[], 3)).unwrap();
+                assert!(draft.starts_with(&proposal));
+                drafted |= proposal.len() > 1;
+                assert_eq!(frames.load(Relaxed), if stagger { keep } else { 1 });
+                seed = next;
+            }
+            assert!(drafted);
+            assert_eq!(
+                fleet.propose_full(seed).unwrap(),
+                compute(&mut plain, |e, c| e.propose(c, seed, &[], 3)).unwrap()
+            );
+            let row = fleet.verify(&[seed]).unwrap().pop().unwrap();
+            fleet.commit(0).unwrap();
+            assert_eq!(bits(&row), bits(&plain.decode(seed).unwrap()));
+            assert_eq!(bits(&row), bits(&fleet.prefill(&[seed]).unwrap()));
+            fleet.close().unwrap();
+            let actual = worker.join().unwrap();
+            assert_eq!(actual.iter().map(bits).collect::<Vec<_>>(), expected);
+        }
+    }
+
+    #[test]
+    fn cancel_stagger_then_reconnect() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cancel.gguf");
+        let mut plain = mini::stage_fixture(&path);
+        let node = |worker| {
+            Node::load(
+                &path,
+                32,
+                32 << 30,
+                LayerSplit { split: 20 },
+                worker,
+                plain.graph.s,
+                Bf16,
+            )
+            .unwrap()
+        };
+        let mut a = node(false);
+        let mut b = node(true);
+        let (client, server) = UnixStream::pair().unwrap();
+        let (fresh, peer) = UnixStream::pair().unwrap();
+        let worker = std::thread::spawn(move || {
+            assert!(b.serve(Link::new(server, [1; 32], true)).is_err());
+            assert!(b.engine.tokens().is_empty());
+            b.serve(Link::new(peer, [2; 32], true)).unwrap();
+        });
+        let frames = Arc::new(AtomicUsize::new(1));
+        let flag = Arc::new(AtomicBool::new(false));
+        let client = Counted {
+            io: client,
+            frames: frames.clone(),
+            cancel: Some(flag.clone()),
+        };
+        let mut fleet = a.connect(Link::new(client, [1; 32], false)).unwrap();
+        fleet.stagger = true;
+        fleet.prefill(&[2, 3]).unwrap();
+        fleet.set_cancel(Some(flag));
+        frames.store(0, Relaxed);
+        assert!(fleet.greedy(&[1, 2]).unwrap_err().contains("cancelled"));
+        assert_eq!(fleet.tokens(), &[2, 3]);
+        assert!(fleet.verify(&[1]).is_err());
+        drop(fleet);
+        let mut fleet = a.connect(Link::new(fresh, [2; 32], false)).unwrap();
+        assert!(fleet.tokens().is_empty());
+        assert_eq!(
+            bits(&fleet.prefill(&[2, 3, 1]).unwrap()),
+            bits(&plain.prefill(&[2, 3, 1]).unwrap())
+        );
+        fleet.close().unwrap();
+        worker.join().unwrap();
     }
 }
