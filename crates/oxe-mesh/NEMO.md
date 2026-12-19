@@ -27,19 +27,23 @@ expert banks require full residency on both peers.
   `Mode::FromEnv`, or use `Mode::AutoWhole`. B loads as many complete
   trunk MoE banks as fit after the reserve, up to 16. Admission fails if
   even one bank cannot fit. After the authenticated layout check, B sends
-  its admitted count to A. Both use the first N trunk MoE blocks in model
-  order. Reopen A to change the count after a disconnect.
-* Use `whole:N` to fix the count at 1–16. B rejects a count that exceeds
-  its budget. With `whole:16`, B owns 16 banks (25.5 GiB) and A owns the
+  its admitted count to A. Both prioritize the DSA MoE blocks 3, 7, 12, 17,
+  22, 27, 32 and 36 in that order to overlap remote execution with the
+  longer mixer. They fill remaining slots with GDP MoE blocks in model
+  order. MTP stays local. Reopen A to change the count after a disconnect.
+* Use `whole:N` to fix the count at 1–16 with the same DSA priority.
+  B rejects a count that exceeds its budget. With `whole:16`, B owns 16 banks (25.5 GiB) and A owns the
   remaining 12 plus MTP. To mix strategies, pass
   `Mode::Planned(Arc::new(plan))` with a `FleetPlan` indexed by model
   block (0–39 for the trunk, 40 for MTP). Set each MoE entry to
-  `Local`, `RemoteWholeLayer` or `SplitAt(k)`. Non-MoE entries are unused.
+  `Local`, `RemoteWholeLayer` or `SplitAt(k)`. Explicit plans bypass
+  automatic placement. Non-MoE entries are unused.
 
 ## Coordinator cache for whole banks
 
-A reserves dense weights, embeddings, the full context KV allowance and
-3 GiB of headroom. Each local expert slot uses 3,342,336 bytes.
+A reserves dense weights, embeddings, the full context KV allowance,
+wide scratch, any HMX allocation and 3 GiB of headroom. Each local
+expert slot uses 3,342,336 bytes.
 A must fit at least 80 slots for eight positions with ten routes each.
 If all local experts fit, A loads them before inference. In auto mode this
 happens during the first `connect`, so allow time for loading in transport
@@ -66,8 +70,8 @@ Resident sessions skip profile loading.
 Set the same `OXE_NEMO_PREFILL_BATCH` on both peers (default 256, range
 8–4096). Both peers reserve scratch for the effective batch, capped by
 context, before admitting banks. The capacity examples above assume B=8.
-Use B=8 to keep the original prompt schedule. Layer splits and speculative
-verification retain their eight-position limit.
+Use B=8 to keep the original prompt schedule. CPU-only layer splits and
+speculative verification retain their eight-position limit.
 
 For a wider expert pass, A sends a block and row count followed by chunks
 of at most 332 positions. B checks the declared size against admission and
@@ -76,6 +80,24 @@ assembles the entire batch before grouping by expert. Each frame body fits
 For split banks A puts each returned vector back at its router rank before
 the FP32 sum. For whole banks B performs the same ordered sum. Local cold
 experts stream once per pass without changing the decode hotset.
+
+## Partitioned HMX prefill
+
+Set `OXE_NEMO_HMX_PREFILL=1` on both peers for device execution with
+`npu-device`, or `emu` with `npu-prefill` for testing. The handshake binds
+the backend, HMX policy and effective prompt batch. Each trunk owner charges
+its selected matrices rounded up to whole weight slabs, plus activation,
+output and command buffers, before sizing its expert cache. Admission,
+runtime preflight and placement checks use the same selection. In expert
+parallel mode only A owns trunk layers. B needs no HMX session or buffers.
+Use a layer split for HMX execution on both nodes.
+
+HMX runs on eligible prompt tiles of at least 64 rows. With HMX configured,
+a layer-split prompt batch over eight rows starts with a stage-prefill frame
+(tag 15 and row count), followed by contiguous stage boundaries of up to
+eight rows each. B validates the count against context and admitted batch,
+assembles the rows and returns last-position logits. This commits the
+prompt directly. Verification and smaller tails stay on CPU.
 
 ## Expert wire sizes
 
@@ -86,16 +108,29 @@ position. B groups repeated IDs for parallel evaluation. Split replies
 contain one FP32 vector per remote route, ordered by position then rank.
 Whole-bank replies contain one rank-ordered weighted sum per position.
 
-| Positions | Request bytes | Split reply bytes at 6 remote routes per position | Whole-bank reply bytes |
-| --- | ---: | ---: | ---: |
-| 1 | 3,213 | 18,485 | 3,125 |
-| 4 | 12,669 | 73,781 | 12,341 |
-| 8 | 25,277 | 147,509 | 24,629 |
+| Positions | FP32 request B | Compact request B | Split reply B at 6 remote routes per position | Whole-bank reply B |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 3,213 | 1,005 | 18,485 | 3,125 |
+| 4 | 12,669 | 3,837 | 73,781 | 12,341 |
+| 8 | 25,277 | 7,613 | 147,509 | 24,629 |
 
-Sizes include the 17-byte header and 32-byte HMAC per frame. Each request
-adds 12 bytes plus 3,072 latent bytes and 80 routing bytes per position.
-Replies add a 4-byte tag and 3,072 bytes per vector. Split counts depend
-on routing. These figures exclude session setup and transport overhead.
+Sizes include a 17-byte header and 32-byte HMAC per frame. Requests start
+with three little-endian u32 words (tag, block, count), then all ten
+(expert ID, FP32 weight) pairs per row in rank order, then the latent rows.
+BF16 keeps tag 6 and 3,072 FP32 bytes per row. Compact modes use tag 14
+and the canonical `mxfp4::Input` representation. Each row has 768 signed
+INT8 bytes in channel order followed by 24 little-endian FP32 scales,
+one per 32 channels. B uses the received bits directly for all ten routes.
+Replies add a 4-byte tag and 3,072 bytes per vector. For split banks, A restores the
+remote vectors to their original ranks and calls `weighted_routed_sum`.
+For whole banks, B calls the same function in the same rank order.
+
+The 864-byte latent is 28.125% of the FP32 size (3.56× compression).
+For 4,096 rows across 16 whole banks, outgoing latent data falls from
+192 MiB to 54 MiB, saving 138 MiB. Including 80 routing bytes and one
+3,072-byte reply per row, the whole-bank exchange falls from 6,224 to
+4,016 bytes per row (35.5% less before framing). Split savings depend
+on route counts. These are byte counts, excluding transport and setup.
 
 ## Embedding the executor
 
@@ -108,7 +143,8 @@ on routing. These figures exclude session setup and transport overhead.
    protocol version, direction and a shared sequence counter. Version 2
    derives the frame key from fresh 32-byte challenges from both peers.
    The authenticated handshake checks dense quantization, a floating-point
-   math probe, context and layout. The probe detects differing results on
+   math probe, context, layout, compact expert encoding, automatic placement
+   policy and HMX configuration. The probe detects differing results on
    fixed inputs and cannot certify all possible math library differences. TCP is plaintext.
    Set TCP deadlines and TCP_NODELAY. For encrypted transport use
    `Quic(handle, send, recv)` on an authenticated iroh bidirectional stream.
@@ -129,5 +165,6 @@ on routing. These figures exclude session setup and transport overhead.
    drop the fleet, reconnect with fresh links and replay the committed prefix.
    Both nodes retain the loaded weights. Each worker serves one session at a time.
 
-The parity tests use synthetic weights over TCP and QUIC loopback. They do not measure
-95B checkpoint fit, physical memory bandwidth or throughput on Snapdragon.
+The parity tests use synthetic weights over local sockets, TCP and QUIC
+loopback. They do not measure 95B checkpoint fit, physical memory bandwidth
+or throughput on Snapdragon.
