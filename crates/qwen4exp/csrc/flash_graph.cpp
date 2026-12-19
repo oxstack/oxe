@@ -19,6 +19,7 @@
 // custom node that produces the [n_embd, n_used, n_tokens] down outputs (the engine's streaming
 // cache path). Everything around it (router, softmax, top-k, weights, the weighted sum) stays.
 
+#include "mtp_screen.h"
 #include <cmath>
 #include <mutex>
 #include "../../kernels-sys/csrc/oxe_plane_head.h"
@@ -379,6 +380,8 @@ static_assert(sizeof(FgQsaEnvelope) == 1028);
 extern "C" bool fg_qsa_exact_enabled();
 
 struct fg_ctx {
+    int test_last_query = -1;
+    int test_last_query_count = 0;
 #ifdef __APPLE__
     MetalStep *step=nullptr;
     bool stepVerify=false;
@@ -11048,6 +11051,7 @@ struct G {
     int vmode = 0;
     bool cols_exact = false;
     bool skip_output = false;
+    bool trim_query = false;
     bool skip_index_q = false;
     bool skip_index_q_a = false, skip_index_q_b = false;
     int cols_fallback = 0;
@@ -12163,7 +12167,7 @@ struct G {
             k = ggml_permute(ctx0, k, 0, 2, 1, 3);
             v = ggml_permute(ctx0, v, 0, 2, 1, 3);
             const float kq_scale = 1.0f / sqrtf(float(HEAD_D));
-            if (m.shape.layers == qwen4_35b_shape.layers) {
+            if (fg_is_qwen4_fast(m)) {
                 ggml_tensor * inputs[] = {q, k, v, sel};
                 attn_out = ggml_custom_4d(ctx0, GGML_TYPE_F32, HEAD_D, m.shape.heads, 1, 1, inputs, 4,
                                           qwen4_attention, GGML_N_TASKS_MAX, c.qwen4_attn);
@@ -14765,14 +14769,30 @@ struct G {
             hc_mix attn_mix = build_hc_mix(res_hc, L.hc_attn_norm, L.hc_attn_down, L.hc_attn_up, L.hc_attn_inject, il, /*is_attn=*/true);
             ggml_tensor * cur = attn_mix.cur;
             ggml_build_forward_expand(gf, cur);
-            cur = slots ? multi_attention(slots, cur, il)
+            // MTP history and verify require every residual. For ordinary
+            // prefill reuse the MTP all-KV/last-Q builder. Keep graph inputs
+            // at their original widths for the earlier attention layers.
+            const bool last_query = trim_query && !slots && !vmode && n_outputs == 1 &&
+                                    il == m.shape.layers - 1 && !is_recr(il);
+            if (last_query) {
+                if (c.test_last_query == 1) ++c.test_last_query_count;
+                auto * masks = pool_mask;
+                auto * tails = tail_idxs;
+                pool_mask = column(masks, n_tokens - 1);
+                tail_idxs = column(tails, n_tokens - 1);
+                inp_pos_last = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, 4);
+                ggml_set_input(inp_pos_last);
+                cur = build_layer_attn_q_last_only(cur, il);
+                pool_mask = masks;
+                tail_idxs = tails;
+            } else cur = slots ? multi_attention(slots, cur, il)
                         : is_recr(il) ? build_layer_attn_linear(cur, il) : build_layer_attn(cur, il);
             if (il == m.shape.layers - 1 && vmode == 2) {
                 // Only force per-column kernels on small batches (<= FG_GRAPH_SLOTS) for bitwise MTP selftests;
                 // large prefill chunks (e.g. 256-512) keep full Hexagon HMX + repack_gemm on layer 39!
                 if (n_tokens <= FG_GRAPH_SLOTS) cols_exact = true;
             } else if (il == m.shape.layers - 1 && n_tokens != n_outputs) {
-                cur = ggml_get_rows(ctx0, cur, inp_out_ids);
+                if (!last_query) cur = ggml_get_rows(ctx0, cur, inp_out_ids);
                 attn_mix.inject = ggml_get_rows(ctx0, attn_mix.inject, inp_out_ids);
                 res_hc = ggml_reshape_2d(ctx0, res_hc, m.shape.embedding * HC, res_hc->ne[2]);
                 res_hc = ggml_get_rows(ctx0, res_hc, inp_out_ids);
@@ -17659,6 +17679,15 @@ static int fg_decode_impl(fg_ctx * c, const int32_t * tokens, int n_tokens, int 
         gp = new G{m, *c, ctx0, gf, n_tokens, vmode == 1 ? n_tokens : 1, n_kv, n_pool, n_new_g, n_sel};
         gp->rs_z = c->fresh ? 0 : -1;
         gp->vmode = vmode;
+        // Changing projection width can change backend dispatch. Keep this CPU
+        // experiment off until graph parity is established on the target.
+        if (!vmode && n_tokens > 1 && !use_dual_mb && fg_is_qwen4_fast(m) &&
+            !c->trace && !(dump && dump->dir) && !c->dflash_taps.active &&
+            !c->npu_mm_fn && !c->gpu_mm_fn && !c->opts.fuse) {
+            const char * env = std::getenv("OXE_QWEN4_LAST_LAYER_TAIL");
+            gp->trim_query = c->test_last_query >= 0 ? c->test_last_query != 0 :
+                             env && std::strcmp(env, "1") == 0;
+        }
         gp->cols_exact = vmode == 1;
         gp->skip_output = skip_output;
         gp->skip_index_q = skip_index_q;
@@ -17765,6 +17794,11 @@ static int fg_decode_impl(fg_ctx * c, const int32_t * tokens, int n_tokens, int 
                 pos_b[i] = pos_b[n_b_cand + i] = pos_b[2 * n_b_cand + i] = pp;
                 pos_b[3 * n_b_cand + i] = 0;
             }
+        }
+        if (g.inp_pos_last) {
+            auto * last = (int32_t *)g.inp_pos_last->data;
+            last[0] = last[1] = last[2] = (int32_t)(p0 + n_tokens - 1);
+            last[3] = 0;
         }
         if (g.inp_out_ids && g.inp_out_ids->data) {
             if (vmode == 1) for (int i = 0; i < n_tokens; ++i) ((int32_t *) g.inp_out_ids->data)[i] = i;
@@ -22859,6 +22893,8 @@ int fg_selftest_qsa_skip_iq(int nth) {
         }
     };
 
+    ctx_ref->test_last_query = 0;
+    ctx_opt->test_last_query = 1;
     // 1. Prefill 2045 tokens in 2 chunks (1024 + 1021) — both <= 2048 so skip_iq MUST skip index_q!
     std::vector<int32_t> p1(1024), p2(1021);
     for (int i = 0; i < 1024; ++i) p1[i] = (i * 19 + 3) % VOC_TOK;
@@ -22873,6 +22909,7 @@ int fg_selftest_qsa_skip_iq(int nth) {
     g_qsa_iq_skipped_count.store(0, std::memory_order_relaxed);
     if (fg_decode(ctx_opt, p1.data(), (int) p1.size(), nth, nullptr, nullptr) != 0 ||
         fg_decode(ctx_opt, p2.data(), (int) p2.size(), nth, lg_opt.data(), nullptr) != 0) ok = false;
+    if (ctx_opt->test_last_query_count != 2) ok = false;
     if (g_qsa_iq_skipped_count.load() < 2 || g_qsa_iq_built_count.load() != 0) {
         std::fprintf(stderr, "fg_selftest_qsa_skip_iq FAIL prefill counts skipped=%llu built=%llu\n",
                      (unsigned long long) g_qsa_iq_skipped_count.load(),
@@ -22974,6 +23011,26 @@ int fg_selftest_qsa_skip_iq(int nth) {
         std::snprintf(tag, sizeof tag, "post_rewind_step_%d", step);
         check_exact(tag, lg_ref.data(), lg_opt.data(), (size_t) N_VOCAB);
     }
+
+    // Above budget the final query must use its own position, mask and
+    // unpooled tail. History prefill must still produce all three residuals.
+    const int32_t chunk[] = {31, 37, 41};
+    if (fg_decode(ctx_ref, chunk, 3, nth, lg_ref.data(), nullptr) ||
+        fg_decode(ctx_opt, chunk, 3, nth, lg_opt.data(), nullptr)) ok = false;
+    check_exact("scored_tail", lg_ref.data(), lg_opt.data(), N_VOCAB);
+    std::vector<float> hr(3*HC_DIM), ho(hr.size());
+    const fg_ext er = {2, nullptr, hr.data(), nullptr, nullptr};
+    const fg_ext eo = {2, nullptr, ho.data(), nullptr, nullptr};
+    if (fg_decode_impl(ctx_ref, chunk, 3, nth, lg_ref.data(), nullptr, &er) ||
+        fg_decode_impl(ctx_opt, chunk, 3, nth, lg_opt.data(), nullptr, &eo) ||
+        ctx_opt->test_last_query_count != 3) ok = false;
+    check_exact("history", hr.data(), ho.data(), hr.size());
+    check_exact("history_logits", lg_ref.data(), lg_opt.data(), N_VOCAB);
+    const auto pos = fg_ctx_pos(ctx_ref);
+    std::vector<uint8_t> sr(fg_ctx_compact_bytes(ctx_ref, pos));
+    std::vector<uint8_t> so(fg_ctx_compact_bytes(ctx_opt, pos));
+    if (fg_ctx_pos(ctx_opt) != pos || fg_ctx_save_compact(ctx_ref, sr.data()) ||
+        fg_ctx_save_compact(ctx_opt, so.data()) || sr != so) ok = false;
 
     g_qsa_skip_iq_override.store(-1, std::memory_order_relaxed);
     fg_ctx_free(ctx_ref);

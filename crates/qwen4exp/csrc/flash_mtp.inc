@@ -107,7 +107,78 @@ struct MtpTail {
     }
 };
 
+// The screen is private to the draft graph. The verifier always uses m.output.
+// Keep mutable tail groups on their original exact projection, so replacements
+// and duplicate masking cannot leave stale proxy rows in a cached graph.
+struct DraftScreen {
+    std::vector<mtp_screen::Block> rows;
+    int k = 32;
+    const ggml_tensor * source = nullptr;
+
+    void init(const ggml_tensor * w, bool force = false) {
+        const char * mode = std::getenv("OXE_QWEN4_MTP_2BIT_SCREEN");
+        if ((!force && (!mode || std::strcmp(mode, "1"))) || !w || !w->data || fg_is_repacked(w) ||
+            !ggml_is_contiguous(w) || w->ne[0] <= 0 || w->ne[0] > 2048 ||
+            w->ne[0] % 64 || w->ne[1] < 128 || w->ne[1] > N_VOCAB ||
+            w->ne[2] != 1 || w->ne[3] != 1) return;
+        const auto * t = ggml_get_type_traits_cpu(w->type);
+        const auto convert = ggml_get_type_traits(w->type)->to_float;
+        if (!t->vec_dot || (!convert && w->type != GGML_TYPE_F32)) return;
+        if (t->vec_dot_type != GGML_TYPE_F32 &&
+            (!ggml_get_type_traits_cpu(t->vec_dot_type)->from_float ||
+             ggml_row_size(t->vec_dot_type, w->ne[0]) > 4096)) return;
+        if (auto * val = std::getenv("OXE_QWEN4_MTP_2BIT_K")) {
+            char * end = nullptr;
+            long count = std::strtol(val, &end, 10);
+            if (!*end && count >= 8 && count <= 128) k = (int)count;
+        }
+        const int d = (int)w->ne[0];
+        std::vector<float> tmp(d);
+        source = w;
+        rows.resize(w->ne[1] * (d/64));
+        for (int i = 0; i < w->ne[1]; ++i) {
+            const auto * p = (const char *)w->data + i*w->nb[1];
+            if (w->type == GGML_TYPE_F32) std::memcpy(tmp.data(), p, d*sizeof(float));
+            else convert(p, tmp.data(), d);
+            for (int j = 0; j < d/64; ++j)
+                rows[i*(d/64)+j] = mtp_screen::pack(tmp.data()+64*j);
+        }
+    }
+
+    static void score(ggml_tensor * dst, int ith, int nth, void * ud) {
+        auto & s = *static_cast<DraftScreen *>(ud);
+        const auto * x = dst->src[0];
+        const int n = (int)dst->ne[0];
+        for (int i = 0; i < dst->ne[1]; ++i)
+            mtp_screen::score(s.rows.data(), (const float *)x->data+i*x->ne[0],
+                              (int)x->ne[0]/64, n*ith/nth, n*(ith+1)/nth, (float *)dst->data+i*n);
+    }
+
+    static void exact(ggml_tensor * dst, int ith, int nth, void * ud) {
+        const auto * w = dst->src[0];
+        const auto * x = dst->src[1];
+        const int n = (int)w->ne[1], d = (int)w->ne[0];
+        const auto * t = ggml_get_type_traits_cpu(w->type);
+        alignas(64) uint8_t tmp[4096];
+        for (int i = ith; i < dst->ne[1]; i += nth) {
+            const float * v = (const float *)x->data+i*d;
+            const void * act = v;
+            if (t->vec_dot_type != GGML_TYPE_F32) {
+                ggml_get_type_traits_cpu(t->vec_dot_type)->from_float(v,tmp,d);
+                act = tmp;
+            }
+            mtp_screen::rescore((const float *)dst->src[2]->data+i*n, n,
+                static_cast<DraftScreen *>(ud)->k, (float *)dst->data+i*n, [&](int r) {
+                    float value;
+                    t->vec_dot(d, &value, 0, (const char *)w->data+r*w->nb[1], 0, act, 0, 1);
+                    return value;
+                });
+        }
+    }
+};
+
 struct fg_mtp_ctx {
+    DraftScreen screen;
     MtpTail tail;
     ggml_context * sctx = nullptr;
     ggml_backend_buffer_t sbuf = nullptr;
@@ -973,6 +1044,8 @@ int fg_mtp_ctx_init(fg_ctx * c) {
     const int64_t il = c->m->shape.layers;
     if (!c->mtp) {
         c->mtp = new fg_mtp_ctx();
+        auto * sub = c->m->mtp->out_sub;
+        c->mtp->screen.init(sub ? sub : c->m->output);
         c->mtp->tail.enabled = fg_mtp_tail_enabled() && MtpTail::supported(*c->m);
         ggml_init_params ip = {8 * ggml_tensor_overhead(), nullptr, true};
         c->mtp->sctx = ggml_init(ip);
@@ -1124,7 +1197,19 @@ static void mtp_extract_topk(const float * l, int64_t nv, const std::vector<int3
 
 static ggml_tensor * mtp_project(G & g, ggml_tensor * x, int width) {
     auto & h = *g.m.mtp;
-    auto * out = g.mm(h.out_sub ? h.out_sub : g.m.output, x);
+    auto * weights = h.out_sub ? h.out_sub : g.m.output;
+    auto & screen = g.c.mtp->screen;
+    ggml_tensor * out;
+    if (screen.source == weights && !screen.rows.empty() && x->type == GGML_TYPE_F32 && ggml_is_contiguous(x) &&
+        x->ne[0] == weights->ne[0] && x->ne[2] == 1 && x->ne[3] == 1) {
+        auto * proxy = ggml_custom_4d(g.ctx0, GGML_TYPE_F32, weights->ne[1], x->ne[1], 1, 1,
+                                     &x, 1, DraftScreen::score, GGML_N_TASKS_MAX, &screen);
+        ggml_tensor * inputs[] = {weights, x, proxy};
+        out = ggml_custom_4d(g.ctx0, GGML_TYPE_F32, weights->ne[1], x->ne[1], 1, 1,
+                             inputs, 3, DraftScreen::exact, 1, &screen);
+    } else {
+        out = g.mm(weights, x);
+    }
     if (!width) return out;
     auto * w = g.m.output;
     auto * extra = ggml_new_tensor_2d(g.ctx0, w->type, w->ne[0], width);
@@ -2258,13 +2343,22 @@ static bool selftest_mtp_tail(fg_model * m, int nth) {
             const auto * row = (const ggml_fp16_t *) m->output->data + k * expected[j];
             for (int i = 0; i < k; ++i) ((float *) x->data)[j*k+i] = ggml_fp16_to_fp32(row[i]);
         }
+        auto * baseline = mtp_project(g, x, width);
+        ggml_build_forward_expand(gf, baseline);
+        ggml_set_output(baseline);
+        a->mtp->screen.init(m->mtp->out_sub, true);
         auto * out = mtp_project(g, x, width);
         ggml_build_forward_expand(gf, out);
         bool exact = ggml_graph_compute_with_ctx(ctx, gf, nth) == GGML_STATUS_SUCCESS;
         for (int j = 0; j < 2 && exact; ++j) {
             int32_t token = -1;
             mtp_draft_topk(a, out, j, 1, &token, nullptr);
-            exact = token == expected[j];
+            exact = token == expected[j] && !a->mtp->screen.rows.empty();
+            const float * scores = (const float *)out->data + j*out->ne[0];
+            int kept = 0;
+            for (int i = 0; i < base; ++i) kept += std::isfinite(scores[i]);
+            mtp_draft_topk(a, baseline, j, 1, &token, nullptr);
+            exact = exact && token == expected[j] && kept == a->mtp->screen.k;
         }
         ggml_free(ctx);
         if (!exact || fg_ctx_restore_recurrent(a, saved.data(), 1) ||
@@ -2277,6 +2371,51 @@ static bool selftest_mtp_tail(fg_model * m, int nth) {
     fg_ctx_free(a);
     fg_ctx_free(b);
     fg_mtp_model_free(m);
+    return ok;
+}
+
+// Reuse the synthetic trunk's last QSA layer as a one-block MTP model.
+// Compare writable state after crossing a pool boundary, then consume it.
+static bool selftest_cache_only(fg_model * m, int nth) {
+    const int d = (int)m->shape.embedding;
+    const int il = (int)m->shape.layers;
+    m->layers[il] = m->layers[il-1];
+    m->mtp = new fg_mtp_model();
+    auto & h = *m->mtp;
+    h.hnorm = h.hc_head_norm = m->hc_head_norm;
+    h.hc_head_down = m->hc_head_down;
+    h.hc_head_up = m->hc_head_up;
+    h.enorm = ggml_new_tensor_1d(m->ctx, GGML_TYPE_F32, d);
+    h.enorm->data = m->hc_head_norm->data;
+    h.eh_proj = ggml_new_tensor_2d(m->ctx, GGML_TYPE_F32, 2*d, d);
+    std::vector<float> proj(2*d*d);
+    for (int i = 0; i < 2*d*d; ++i) proj[i] = (i%37-18)*0.003f;
+    h.eh_proj->data = proj.data();
+    auto * a = fg_ctx_new(m, 512);
+    auto * b = fg_ctx_new(m, 512);
+    auto check = [&]() {
+        int32_t vocab[128];
+        for (int i = 0; i < 128; ++i) vocab[i] = i;
+        if (fg_mtp_set_vocab(m, vocab, 128) || fg_mtp_ctx_init(a) || fg_mtp_ctx_init(b)) return false;
+        const int32_t toks[] = {3, 11, 19, 91, 7, 2};
+        std::vector<float> x(6*HC*d), y(HC*d), z(HC*d);
+        for (size_t i = 0; i < x.size(); ++i) x[i] = (int(i%43)-21)*0.03f;
+        int32_t u = -1, v = -1;
+        if (fg_mtp_step(a,toks,x.data(),5,0,nth,0,nullptr,nullptr,nullptr) ||
+            fg_mtp_step(b,toks,x.data(),5,0,nth,1,&v,nullptr,z.data())) return false;
+        std::vector<uint8_t> left(fg_mtp_compact_bytes(a,5)), right(left.size());
+        if (left.empty() || fg_mtp_save_compact(a,left.data(),5) ||
+            fg_mtp_save_compact(b,right.data(),5) || left != right) return false;
+        const auto * next = x.data()+5*HC*d;
+        return !fg_mtp_step(a,toks+5,next,1,5,nth,1,&u,nullptr,y.data()) &&
+               !fg_mtp_step(b,toks+5,next,1,5,nth,1,&v,nullptr,z.data()) &&
+               u == v && !std::memcmp(y.data(),z.data(),y.size()*sizeof(float));
+    };
+    bool ok = check();
+    fg_ctx_free(a);
+    fg_ctx_free(b);
+    fg_mtp_model_free(m);
+    m->layers[il] = {};
     return ok;
 }
 
@@ -2440,7 +2579,7 @@ int fg_selftest_compact_idx(int nth) {
     fg_ctx_set_options(ctx_c, &opts);
     fg_ctx_set_options(ctx_l, &opts);
 
-    bool ok = tail_ok;
+    bool ok = selftest_cache_only(m_compact, nth) && tail_ok;
     // 1. Check compact indexer eliminates ik_l and cuts state_bytes + compact_bytes.
     if (ctx_c->ik_l[3] != nullptr || ctx_c->ik_tail[3] == nullptr || ctx_c->pk_l[3] == nullptr || ctx_c->pk_sbuf != nullptr) {
         std::fprintf(stderr, "fg_selftest_compact_idx FAIL layout pointers\n");
