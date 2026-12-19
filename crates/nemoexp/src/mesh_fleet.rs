@@ -4,12 +4,13 @@
 //! A lost connection discards the session. Reconnect and replay the committed prefix.
 use super::*;
 use crate::{
-    descriptor::{Block, Ffn},
+    descriptor::{Block, Ffn, Mixer},
     graph::{fleet_routed as routed, weighted_routed_sum, Routes, Streams},
+    mxfp4::Input,
     weights::Files,
     KV_BYTES, RESERVE,
 };
-use oxe_mesh::nemo::{Frame::*, Link, Output, EXPERT_ROWS, EXPERT_VALUES};
+use oxe_mesh::nemo::{Frame, Frame::*, Link, Output, EXPERT_ROWS, EXPERT_VALUES};
 use std::io;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,11 +64,13 @@ use Mode::*;
 
 fn whole_plan(blocks: impl Iterator<Item = Block>, banks: usize) -> FleetPlan {
     let mut plan = FleetPlan([Local; 41]);
-    for (b, _) in blocks
+    let mut eligible: Vec<_> = blocks
         .enumerate()
         .filter(|(_, b)| b.ffn == Ffn::Moe)
-        .take(banks)
-    {
+        .collect();
+    // Stable within each mixer class. DSA gives the longest overlap.
+    eligible.sort_by_key(|(_, block)| block.mixer != Mixer::Dsa);
+    for (b, _) in eligible.into_iter().take(banks) {
         plan.0[b] = RemoteWholeLayer;
     }
     plan
@@ -171,6 +174,89 @@ fn live_budget() -> Result<u64> {
 fn rpc<T>(r: io::Result<T>) -> Result<T> {
     r.map_err(|e| e.to_string())
 }
+fn expert_request(
+    block: u32,
+    routes: Vec<[(u32, f32); 10]>,
+    rows: &[Row],
+    inputs: &[Input<'_>],
+) -> Frame {
+    if let Some(latent) = inputs
+        .iter()
+        .map(Input::to_wire)
+        .collect::<Option<Vec<_>>>()
+    {
+        CompactExpertReq {
+            block,
+            routes,
+            latent,
+        }
+    } else {
+        NemoLatentExpertReq {
+            block,
+            routes,
+            latent: rows.iter().flatten().copied().collect(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Received {
+    batch: Routes,
+    packed: Vec<Input<'static>>,
+}
+
+impl Received {
+    fn append(&mut self, frame: Frame, b: usize, n: usize, s: Shape, compact: bool) -> Result<()> {
+        let routes = match frame {
+            CompactExpertReq {
+                block,
+                routes,
+                latent,
+            } if compact
+                && s.latent == 768
+                && block as usize == b
+                && routes.len() == n
+                && latent.len() == n
+                && self.batch.latent.is_empty() =>
+            {
+                self.packed.extend(latent.iter().map(Input::from_wire));
+                routes
+            }
+            NemoLatentExpertReq {
+                block,
+                routes,
+                latent,
+            } if block as usize == b
+                && routes.len() == n
+                && latent.len() == n * s.latent
+                && self.packed.is_empty() =>
+            {
+                self.batch
+                    .latent
+                    .extend(latent.chunks_exact(s.latent).map(<[f32]>::to_vec));
+                routes
+            }
+            _ => return Err("invalid remote expert chunk".into()),
+        };
+        for (id, p) in routes.into_iter().flatten() {
+            if id as usize >= s.experts {
+                return Err("invalid remote expert".into());
+            }
+            self.batch.ids.push(id as usize);
+            self.batch.weights.push(p);
+        }
+        Ok(())
+    }
+
+    fn inputs(&self, compact: bool) -> std::borrow::Cow<'_, [Input<'_>]> {
+        if self.packed.is_empty() {
+            std::borrow::Cow::Owned(Input::batch(&self.batch.latent, compact))
+        } else {
+            std::borrow::Cow::Borrowed(&self.packed)
+        }
+    }
+}
+
 pub(crate) struct Remote {
     link: Link,
     streaming: bool,
@@ -187,6 +273,7 @@ impl Remote {
         &mut self,
         b: usize,
         batch: &Routes,
+        inputs: &[Input<'_>],
         local: impl FnOnce(std::ops::Range<usize>) -> Result<Batch>,
     ) -> Result<Batch> {
         let Routes {
@@ -200,6 +287,7 @@ impl Remote {
         let width = latent.first().ok_or("empty wide expert batch")?.len();
         if !(9..=4096).contains(&n)
             || !(1..=768).contains(&width)
+            || inputs.len() != n
             || ids.len() != n * 10
             || weights.len() != ids.len()
             || latent.iter().any(|r| r.len() != width)
@@ -213,7 +301,11 @@ impl Remote {
             block: b as u32,
             rows: n as u32,
         }))?;
-        for (index, chunk) in latent.chunks(EXPERT_ROWS).enumerate() {
+        for (index, (chunk, prepared)) in latent
+            .chunks(EXPERT_ROWS)
+            .zip(inputs.chunks(EXPERT_ROWS))
+            .enumerate()
+        {
             let routes = (0..chunk.len())
                 .map(|i| {
                     std::array::from_fn(|j| {
@@ -222,11 +314,9 @@ impl Remote {
                     })
                 })
                 .collect();
-            rpc(self.link.send(NemoLatentExpertReq {
-                block: b as u32,
-                routes,
-                latent: chunk.iter().flatten().copied().collect(),
-            }))?;
+            rpc(self
+                .link
+                .send(expert_request(b as u32, routes, chunk, prepared)))?;
         }
         let mut rows = if first == 0 {
             vec![vec![]; n]
@@ -268,6 +358,7 @@ impl Remote {
         ids: &[usize],
         weights: &[f32],
         latent: &Batch,
+        inputs: &[Input<'_>],
         local: impl FnOnce(usize) -> (Batch, Batch),
     ) -> Result<(Batch, Batch)> {
         let first = self.plan.cut(b, self.experts);
@@ -284,11 +375,9 @@ impl Remote {
                 })
             })
             .collect();
-        rpc(self.link.send(NemoLatentExpertReq {
-            block: b as u32,
-            routes,
-            latent: latent.iter().flatten().copied().collect(),
-        }))?;
+        rpc(self
+            .link
+            .send(expert_request(b as u32, routes, latent, inputs)))?;
         let (shared, mut rows) = local(first);
         let width = latent[0].len();
         let expected = if first == 0 { latent.len() } else { count };
@@ -352,6 +441,29 @@ impl Node {
         s: Shape,
         compact: weights::DenseQuantMode,
     ) -> Result<Self> {
+        Self::load_with(
+            path,
+            ctx,
+            available,
+            mode,
+            worker,
+            s,
+            compact,
+            weights::configured()?,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn load_with(
+        path: &Path,
+        ctx: usize,
+        available: u64,
+        mode: Mode,
+        worker: bool,
+        s: Shape,
+        compact: weights::DenseQuantMode,
+        accelerator: Option<weights::Accelerator>,
+    ) -> Result<Self> {
         if !(1..=1048576).contains(&ctx) {
             return Err("invalid context".into());
         }
@@ -369,7 +481,7 @@ impl Node {
         };
         let auto = matches!(mode, AutoWhole);
         let batch = prefill_batch().min(ctx);
-        let reserve = if matches!(mode, LayerSplit { .. }) {
+        let reserve = if matches!(mode, LayerSplit { .. }) && accelerator.is_none() {
             RESERVE
         } else {
             fleet_reserve(batch)?
@@ -416,7 +528,7 @@ impl Node {
             (true, None) => 0..0,
             (false, None) => 0..41,
         };
-        let meta = files.partition(&desc, s, false, compact, Some(layers.clone()))?;
+        let meta = files.partition(&desc, s, false, compact, layers.clone(), accelerator)?;
         let mut slots = 0;
         let mut banks = 0;
         let mut mixed = false;
@@ -457,7 +569,7 @@ impl Node {
         let pool = pool(&[])?;
         let loaded = pool
             .decode
-            .install(|| files.partition(&desc, s, true, compact, Some(layers)))?;
+            .install(|| files.partition(&desc, s, true, compact, layers, accelerator))?;
         let engine = Engine::new(
             (loaded, capacity),
             s,
@@ -585,6 +697,25 @@ impl Node {
             Q4HadK => layout.push(6),
             Q45HadV => layout.push(7),
         }
+        if self.auto {
+            layout.push(0x44534131); // DSA-first placement v1
+        }
+        if self.engine.graph.shared.plan.dense != Bf16 {
+            layout.push(0x51423836); // canonical Q8 expert requests
+        }
+        if let Some(mode) = self.engine.graph.shared.plan.accelerator {
+            layout.push(0x484d5800 | mode as u32);
+            layout.extend(
+                blake3::hash(weights::HMX_POLICY).as_bytes()[..16]
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|&w| u32::from_le_bytes(w)),
+            );
+            if self.split.is_some() {
+                layout.push(self.engine.graph.shared.batch.min(self.engine.ctx) as u32);
+            }
+        }
         rpc(link.handshake(
             self.engine.graph.shared.plan.dense != weights::DenseQuantMode::Bf16,
             libm_probe(),
@@ -641,49 +772,69 @@ impl Node {
                     let first = self.plan.cut(block as usize, s.experts);
                     serve_wide(e, &mut link, block, rows, first)?;
                 }
+                (Some(split), StagePrefill(rows)) if e.graph.shared.plan.accelerator.is_some() => {
+                    let n = rows as usize;
+                    if n > e.graph.shared.batch.min(e.ctx - e.tokens.len()) {
+                        return Err("unadmitted stage batch".into());
+                    }
+                    let mut tokens = Vec::with_capacity(n);
+                    let mut streams = Vec::with_capacity(n);
+                    while tokens.len() < n {
+                        let NemoStageBoundary {
+                            output: Output::None,
+                            base,
+                            split: cut,
+                            tokens: part,
+                            wide,
+                        } = rpc(link.recv())?
+                        else {
+                            return Err("missing stage chunk".into());
+                        };
+                        if cut as usize != split
+                            || base as usize != e.tokens.len() + tokens.len()
+                            || part.len() != (n - tokens.len()).min(8)
+                            || wide.len() != part.len() * 3 * s.d
+                        {
+                            return Err("invalid stage chunk".into());
+                        }
+                        tokens.extend(part);
+                        streams
+                            .extend(wide.chunks_exact(3 * s.d).map(|row| {
+                                std::array::from_fn(|i| row[i * s.d..][..s.d].to_vec())
+                            }));
+                    }
+                    e.check(&tokens)?;
+                    prefill_layers(e, &tokens, &mut streams, split..40)?;
+                    let logits = compute(e, |e, _| e.head(&vec![e.last.clone()], false))?;
+                    rpc(link.send(Logits(logits.into_iter().next().unwrap())))?;
+                }
                 (_, Close) => return rpc(link.send(Ack)),
-                (
-                    None,
-                    NemoLatentExpertReq {
-                        block,
-                        routes,
-                        latent,
-                    },
-                ) => {
-                    let b = block as usize;
+                (None, frame @ (NemoLatentExpertReq { .. } | CompactExpertReq { .. })) => {
+                    let (b, n) = match &frame {
+                        NemoLatentExpertReq { block, routes, .. }
+                        | CompactExpertReq { block, routes, .. } => (*block as usize, routes.len()),
+                        _ => unreachable!(),
+                    };
                     let first = self.plan.cut(b, s.experts);
-                    if routes.len() > 8
+                    if n > 8
                         || e.graph.shared.plan.blocks[b].0.ffn != Ffn::Moe
                         || first == s.experts
-                        || latent.len() != s.latent * routes.len()
-                        || routes
-                            .iter()
-                            .flatten()
-                            .any(|&(id, _)| id as usize >= s.experts)
                     {
                         return Err("invalid remote expert".into());
                     }
-                    let (ids, weights): (Vec<_>, Vec<_>) = routes
-                        .into_iter()
-                        .flatten()
-                        .map(|(id, p)| (id as usize, p))
-                        .unzip();
+                    let compact = e.graph.shared.plan.dense != weights::DenseQuantMode::Bf16;
+                    let mut received = Received::default();
+                    received.append(frame, b, n, s, compact)?;
+                    let Routes { ids, weights, .. } = &received.batch;
                     if ids.iter().all(|&id| id < first) {
                         return Err("empty remote assignment".into());
                     }
-                    let latent = latent.chunks_exact(s.latent).map(<[f32]>::to_vec).collect();
+                    let inputs = received.inputs(compact);
                     let rows = compute(e, |e, cache| {
-                        let rows = routed(
-                            cache,
-                            b,
-                            &ids,
-                            &latent,
-                            e.graph.shared.plan.dense != weights::DenseQuantMode::Bf16,
-                            &mut e.graph.stats,
-                            first..s.experts,
-                        );
+                        let rows =
+                            routed(cache, b, ids, &inputs, &mut e.graph.stats, first..s.experts);
                         Ok(if first == 0 {
-                            weighted_routed_sum(rows, &weights)
+                            weighted_routed_sum(rows, weights)
                         } else {
                             rows
                         })
@@ -751,33 +902,18 @@ fn serve_wide(e: &mut Engine, link: &mut Link, block: u32, rows: u32, first: usi
     {
         return Err("unadmitted wide expert request".into());
     }
-    let mut batch = Routes::default();
-    while batch.latent.len() < n {
-        let NemoLatentExpertReq {
-            block: part,
-            routes,
-            latent,
-        } = rpc(link.recv())?
-        else {
-            return Err("missing wide expert chunk".into());
-        };
-        if part != block
-            || routes.len() != (n - batch.latent.len()).min(EXPERT_ROWS)
-            || routes.len().checked_mul(s.latent) != Some(latent.len())
-        {
-            return Err("invalid wide expert chunk".into());
-        }
-        for (id, p) in routes.into_iter().flatten() {
-            if id as usize >= s.experts {
-                return Err("invalid remote expert".into());
-            }
-            batch.ids.push(id as usize);
-            batch.weights.push(p);
-        }
-        batch
-            .latent
-            .extend(latent.chunks_exact(s.latent).map(<[f32]>::to_vec));
+    let compact = e.graph.shared.plan.dense != weights::DenseQuantMode::Bf16;
+    let mut received = Received::default();
+    for start in (0..n).step_by(EXPERT_ROWS) {
+        received.append(
+            rpc(link.recv())?,
+            b,
+            (n - start).min(EXPERT_ROWS),
+            s,
+            compact,
+        )?;
     }
+    let batch = &received.batch;
     if batch.ids.iter().all(|&id| id < first) {
         return Err("empty remote assignment".into());
     }
@@ -790,8 +926,8 @@ fn serve_wide(e: &mut Engine, link: &mut Link, block: u32, rows: u32, first: usi
             &shared.plan.blocks[b].1,
             b,
             cache,
-            &batch,
-            shared.plan.dense != weights::DenseQuantMode::Bf16,
+            batch,
+            &received.inputs(compact),
             &mut e.graph.stats,
             None,
             first..s.experts,
@@ -821,6 +957,49 @@ pub(super) fn compute<T: Send>(
     let mut arena = shared.lock()?;
     let cache = &mut arena.cache;
     shared.pool.install(|| run(e, cache))
+}
+
+// Prompt-only stage pass. Commit directly like Engine::forward_inner. A
+// failed transfer invalidates the session, so there is no speculative journal.
+fn prefill_layers(
+    e: &mut Engine,
+    tokens: &[u32],
+    streams: &mut Streams,
+    layers: std::ops::Range<usize>,
+) -> Result<()> {
+    let shared = e.shared();
+    #[cfg(feature = "npu-prefill")]
+    let _stream = if tokens.len() >= crate::hmx::MIN_ROWS {
+        shared
+            .hmx
+            .as_ref()
+            .map(crate::hmx::Stream::start)
+            .transpose()?
+    } else {
+        None
+    };
+    let mut arena = shared.lock()?;
+    let pool = shared.prefill_pool.as_ref().unwrap_or(&shared.pool);
+    e.graph.stats.prefilling = true;
+    let cache = &mut arena.cache;
+    let result = pool.install(|| {
+        let mut journal = Journal::new();
+        journal.resize_with(40, Vec::new);
+        let last = layers.end == 40;
+        e.graph
+            .layers(cache, layers, streams, &mut e.bank, &mut journal, None)?;
+        if last {
+            let h = e.graph.readout(streams);
+            for (t, hidden) in tokens.chunks(e.graph.tile).zip(h.chunks(e.graph.tile)) {
+                e.catch_up(cache, t, hidden)?;
+            }
+        } else {
+            e.tokens.extend_from_slice(tokens);
+        }
+        Ok(())
+    });
+    e.graph.stats.prefilling = false;
+    result
 }
 
 struct Pending {
@@ -1060,6 +1239,52 @@ impl Fleet<'_> {
             self.valid = result.is_ok();
             return result;
         }
+        // Coalesce bounded stage frames only for committed HMX prompts.
+        let batch = self.engine.graph.shared.batch;
+        if self.stage.is_some()
+            && self.engine.graph.shared.plan.accelerator.is_some()
+            && batch > 8
+            && tokens.len() > 8
+        {
+            self.ready()?;
+            self.valid = false;
+            let (link, split) = self.stage.as_mut().unwrap();
+            let e = &mut self.engine;
+            let mut last = vec![];
+            for chunk in tokens.chunks(batch) {
+                if chunk.len() <= 8 {
+                    self.valid = true;
+                    return self.prefill(chunk);
+                }
+                let base = e.tokens.len();
+                let mut streams = e.graph.embed(chunk)?;
+                prefill_layers(e, chunk, &mut streams, 0..*split)?;
+                rpc(link.send(StagePrefill(chunk.len() as u32)))?;
+                for (i, part) in chunk.chunks(8).enumerate() {
+                    rpc(link.send(NemoStageBoundary {
+                        output: Output::None,
+                        base: (base + i * 8) as u32,
+                        split: *split as u32,
+                        tokens: part.to_vec(),
+                        wide: streams[i * 8..][..part.len()]
+                            .iter()
+                            .flatten()
+                            .flatten()
+                            .copied()
+                            .collect(),
+                    }))?;
+                }
+                let Logits(row) = rpc(link.recv())? else {
+                    return Err("missing stage logits".into());
+                };
+                if row.len() != e.graph.s.vocab {
+                    return Err("invalid stage logits".into());
+                }
+                last = row;
+            }
+            self.valid = true;
+            return Ok(last);
+        }
         // Stage boundaries and speculative decisions stay limited to eight.
         let mut last = vec![];
         let mut chunks = tokens.chunks(8);
@@ -1084,5 +1309,151 @@ impl Fleet<'_> {
             return Err("missing close acknowledgement".into());
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn whole_banks_prioritize_dsa() {
+        let desc = crate::descriptor::Descriptor::from_params(include_bytes!("../tests/nano.json"))
+            .unwrap();
+        let order = [3, 7, 12, 17, 22, 27, 32, 36, 4, 5, 8, 9, 10, 13, 14, 15];
+        for n in 1..=16 {
+            let Planned(plan) = parse_mode(&desc, &format!("whole:{n}")).unwrap() else {
+                panic!()
+            };
+            for (i, &owner) in plan.0.iter().enumerate() {
+                assert_eq!(
+                    owner,
+                    if order[..n].contains(&i) {
+                        RemoteWholeLayer
+                    } else {
+                        Local
+                    }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn canonical_wire_matches_fp32_and_local_bits() {
+        use std::os::unix::net::UnixStream;
+        use weights::DenseQuantMode::Q8;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wire.gguf");
+        let s = super::super::mini::wire_fixture(&path);
+        let load = |owner, worker| {
+            let mut plan = FleetPlan([Local; 41]);
+            plan.0[3] = owner;
+            let mut node =
+                Node::load(&path, 512, u64::MAX, Planned(Arc::new(plan)), worker, s, Q8).unwrap();
+            Arc::get_mut(&mut node.engine.graph.shared).unwrap().batch = 512;
+            node
+        };
+        let reference = load(Local, false);
+        let mut reference_cache = reference.engine.graph.shared.lock().unwrap();
+        for owner in [RemoteWholeLayer, SplitAt(8)] {
+            let mut a = load(owner, false);
+            let mut b = load(owner, true);
+            let (client, server) = UnixStream::pair().unwrap();
+            let worker = std::thread::spawn(move || b.serve(Link::new(server, [8; 32], true)));
+            let fleet = a.connect(Link::new(client, [8; 32], false)).unwrap();
+            let shared = fleet.engine.shared();
+            let mut arena = shared.lock().unwrap();
+            let peer = fleet.engine.graph.remote.as_mut().unwrap();
+
+            for n in [1, 4, 8, 64, 512] {
+                let routes = Routes {
+                    ids: (0..10 * n).map(|i| (i * 7 + i / 10 * 3) % 16).collect(),
+                    weights: (0..10 * n)
+                        .map(|i| ((i * 17) % 31 + 1) as f32 / 71.)
+                        .collect(),
+                    latent: (0..n)
+                        .map(|i| {
+                            (0..768)
+                                .map(|j| {
+                                    if j < 32 {
+                                        0.
+                                    } else {
+                                        ((i * 79 + j * 13) % 257) as f32 / 67. - 1.9
+                                    }
+                                })
+                                .collect()
+                        })
+                        .collect(),
+                };
+                let inputs = Input::batch(&routes.latent, true);
+                let run = |cache: &mut Cache, owned| {
+                    if n <= 8 {
+                        Ok(routed(
+                            cache,
+                            3,
+                            &routes.ids,
+                            &inputs,
+                            &mut Default::default(),
+                            owned,
+                        ))
+                    } else {
+                        crate::graph::stream_outputs(
+                            &shared.plan.blocks[3].1,
+                            3,
+                            cache,
+                            &routes,
+                            &inputs,
+                            &mut Default::default(),
+                            None,
+                            owned,
+                        )
+                    }
+                };
+                let expected = weighted_routed_sum(
+                    run(&mut reference_cache.cache, 0..s.experts).unwrap(),
+                    &routes.weights,
+                );
+                assert!(expected.iter().flatten().any(|&v| v != 0.));
+                for compact in [false, true] {
+                    let fp32 = Input::batch(&routes.latent, false);
+                    let wire = if compact { &inputs } else { &fp32 };
+                    assert_eq!(
+                        matches!(
+                            expert_request(3, vec![], &routes.latent[..1], &wire[..1]),
+                            CompactExpertReq { .. }
+                        ),
+                        compact
+                    );
+                    let actual = if n <= 8 {
+                        peer.evaluate(
+                            3,
+                            &routes.ids,
+                            &routes.weights,
+                            &routes.latent,
+                            wire,
+                            |first| (vec![], run(&mut arena.cache, 0..first).unwrap()),
+                        )
+                        .unwrap()
+                        .1
+                    } else {
+                        peer.wide(3, &routes, wire, |owned| run(&mut arena.cache, owned))
+                            .unwrap()
+                    };
+                    assert_eq!(actual.len(), n);
+                    for (i, (got, want)) in actual.iter().zip(&expected).enumerate() {
+                        assert_eq!(got.len(), 768);
+                        for (j, (x, y)) in got.iter().zip(want).enumerate() {
+                            assert_eq!(
+                                x.to_bits(),
+                                y.to_bits(),
+                                "{owner:?} B={n} compact={compact} [{i},{j}]"
+                            );
+                        }
+                    }
+                }
+            }
+            drop(arena);
+            fleet.close().unwrap();
+            worker.join().unwrap().unwrap();
+        }
     }
 }

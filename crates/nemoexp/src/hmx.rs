@@ -38,7 +38,8 @@ fn geometry(o: usize, k: usize) -> (usize, usize, u32) {
 }
 
 // Only the validated Nano descriptor and the internal test fixture reach here.
-pub(crate) fn matrices(desc: &Descriptor, s: Shape) -> Vec<(usize, &'static str, usize, usize)> {
+pub(crate) type Placement = (usize, &'static str, usize, usize);
+pub(crate) fn matrices(desc: &Descriptor, s: Shape) -> Vec<Placement> {
     let mut list = vec![];
     for (b, block) in desc.trunk.iter().enumerate() {
         if block.mixer == Mixer::Gdp {
@@ -63,10 +64,11 @@ pub(crate) fn matrices(desc: &Descriptor, s: Shape) -> Vec<(usize, &'static str,
     }
     list
 }
-pub(crate) fn planned(desc: &Descriptor, s: Shape) -> usize {
+pub(crate) fn planned(list: &[Placement]) -> usize {
     // Each record is 32 rows of K_blk INT8 weights and 256 bytes of metadata.
-    let bytes: usize = matrices(desc, s)
-        .into_iter()
+    let bytes: usize = list
+        .iter()
+        .copied()
         .map(|(_, _, o, k)| {
             let (o, k, blk) = geometry(o, k);
             oxn::w8a8_weight_bytes(o as u32, k as u32, blk)
@@ -107,7 +109,7 @@ pub(crate) struct HmxRuntime {
     submit: Submit,
 }
 impl HmxRuntime {
-    pub fn open(emu: bool, desc: &Descriptor, s: Shape) -> Result<Self> {
+    pub fn open(emu: bool, list: &[Placement]) -> Result<Self> {
         if FAILED.load(Ordering::Acquire) {
             return Err("Nano HMX disabled after failure".into());
         }
@@ -125,7 +127,7 @@ impl HmxRuntime {
             #[cfg(not(feature = "npu-device"))]
             return Err("Nano HMX requires npu-device".into());
         };
-        let budget = planned(desc, s);
+        let budget = planned(list);
         let mut ctx = NpuCtx::single_activation(
             backend,
             NpuConfig {
@@ -146,7 +148,7 @@ impl HmxRuntime {
         }
         ctx.alloc_batch_cmd_buf(0)?;
         let mut lens = vec![];
-        for (_, _, o, k) in matrices(desc, s) {
+        for &(_, _, o, k) in list {
             let (o, k, k_blk) = geometry(o, k);
             let fmt = DenseWFmt::W8A8 {
                 k_blk,
@@ -195,11 +197,11 @@ impl HmxRuntime {
         Ok(())
     }
 
-    pub fn check(&self, desc: &Descriptor, s: Shape) -> Result<()> {
-        if self.ctx.stats().allocated_bytes > planned(desc, s) {
+    pub fn check(&self, list: &[Placement]) -> Result<()> {
+        if self.ctx.stats().allocated_bytes > planned(list) {
             return Err("Nano HMX exceeded planned allocation".into());
         }
-        for (b, key, o, k) in matrices(desc, s) {
+        for &(b, key, o, k) in list {
             let placed = self.layers[b]
                 .get(key)
                 .map(|(_, rows, cols)| (*rows, *cols));
@@ -549,7 +551,7 @@ mod tests {
         assert!(list.iter().all(|(_, name, _, _)| *name != "ffn_gate_inp"));
         let weights: usize = list.iter().map(|(_, _, o, k)| o * k).sum();
         assert_eq!(weights, 2958 << 20);
-        assert_eq!(planned(&d, crate::NANO), 24 * SLAB + ACT + OUT + COMMANDS);
+        assert_eq!(planned(&list), 24 * SLAB + ACT + OUT + COMMANDS);
     }
 
     #[test]
@@ -557,7 +559,7 @@ mod tests {
     fn nano_reserves_24_slabs() {
         let _guard = TEST_LOCK.lock().unwrap();
         let d = Descriptor::from_params(include_bytes!("../tests/nano.json")).unwrap();
-        let rt = HmxRuntime::open(true, &d, crate::NANO).unwrap();
+        let rt = HmxRuntime::open(true, &matrices(&d, crate::NANO)).unwrap();
         let stats = rt.ctx.stats();
         assert_eq!(stats.weight_capacity_bytes, 24 * SLAB);
         assert!(stats.allocated_bytes <= 3584 << 20);
@@ -576,7 +578,7 @@ mod tests {
             hidden: 64,
             ..crate::NANO
         };
-        let mut rt = HmxRuntime::open(true, &d, shape).unwrap();
+        let mut rt = HmxRuntime::open(true, &matrices(&d, shape)).unwrap();
         let mut references = vec![];
         for (id, name) in GROUP.into_iter().enumerate() {
             let o = 32 * (id + 1);
