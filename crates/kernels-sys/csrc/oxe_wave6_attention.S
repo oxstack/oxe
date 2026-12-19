@@ -121,6 +121,18 @@ entry oxe_w6_pv_\heads
 .if \heads == 8
     adr x7,.Lextend
     ldp q2,q3,[x7]
+.else
+    // Like PV8, gather each signed byte into bits 31:24 for SCVTF.
+    // ORR selects bytes 8..15 without changing the 0xff zero-fill indices.
+    fmov x8,d8
+    fmov x9,d9
+    fmov x10,d10
+    fmov x11,d11
+    adr x7,.Lextend
+    ldp q8,q9,[x7]
+    movi v10.16b,8
+    orr v11.16b,v9.16b,v10.16b
+    orr v10.16b,v8.16b,v10.16b
 .endif
     .irp i,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
     clearvec \i
@@ -151,17 +163,15 @@ entry oxe_w6_pv_\heads
     ldr q4,[x2],#16
     fcvt s5,h5
     add x0,x0,x1
-    sshll2 v7.8h,v6.16b,#0
-    sshll v6.8h,v6.8b,#0
     fmul v4.4s,v4.4s,v5.s[0]
-    sshll v2.4s,v7.4h,#0
-    sshll2 v3.4s,v7.8h,#0
-    sshll v0.4s,v6.4h,#0
-    sshll2 v1.4s,v6.8h,#0
-    scvtf v0.4s,v0.4s
-    scvtf v1.4s,v1.4s
-    scvtf v2.4s,v2.4s
-    scvtf v3.4s,v3.4s
+    tbl v0.16b,{v6.16b},v8.16b
+    tbl v1.16b,{v6.16b},v9.16b
+    tbl v2.16b,{v6.16b},v10.16b
+    tbl v3.16b,{v6.16b},v11.16b
+    scvtf v0.4s,v0.4s,#24
+    scvtf v1.4s,v1.4s,#24
+    scvtf v2.4s,v2.4s,#24
+    scvtf v3.4s,v3.4s,#24
     pv4step 16,17,18,19,0
     pv4step 20,21,22,23,1
     pv4step 24,25,26,27,2
@@ -189,6 +199,10 @@ entry oxe_w6_pv_\heads
 .else
     stp q16,q17,[x3]
     stp q18,q19,[x3,#32]
+    fmov d8,x8
+    fmov d9,x9
+    fmov d10,x10
+    fmov d11,x11
     add x3,x3,x4
     stp q20,q21,[x3]
     stp q22,q23,[x3,#32]

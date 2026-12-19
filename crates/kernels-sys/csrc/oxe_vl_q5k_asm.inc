@@ -23,6 +23,8 @@ struct OxeQ5 {
     // Visit those rows before advancing the block, using the same
     // scale indices. Up to three pairs can hoist d and dmin products
     // out of the four-step loop (v16..17, v28..29, v30..31).
+    // With four pairs, cache the first two products in v28..31 and
+    // keep v16..17 unscaled for the remaining two pairs.
     template<int NP>
     static inline __attribute__((always_inline)) void run(const Block *w, const OxeKTile<NP,true> &pre,
                                                          int count, int q, float32x4_t *acc) {
@@ -79,7 +81,7 @@ struct OxeQ5 {
             mul v18.4s, v18.4s, v14.4s
             mul v19.4s, v19.4s, v15.4s
             zip1 v20.4s, v20.4s, v20.4s
-            .if %c[np] > 3
+            .if %c[np] > 4 || (%c[np] == 4 && \p >= 2)
             ldr q22, [%[d], #(16*\p)]
             fmul v23.4s, v16.4s, v22.4s
             fmul v22.4s, v17.4s, v22.4s
@@ -89,7 +91,11 @@ struct OxeQ5 {
             scvtf v19.4s, v19.4s
             smlal2 v21.4s, v12.8h, v20.8h
             scvtf v21.4s, v21.4s
-            .if %c[np] > 3
+            .if %c[np] == 4 && \p == 0
+            apply \f,28,29
+            .elseif %c[np] == 4 && \p == 1
+            apply \f,30,31
+            .elseif %c[np] > 3
             apply \f,23,22
             .elseif \p == 0
             apply \f,16,17
@@ -120,7 +126,13 @@ struct OxeQ5 {
             zip1 v17.4h, v17.4h, v17.4h
             fcvtl v16.4s, v16.4h
             fcvtl v17.4s, v17.4h
-            .if %c[np] <= 3
+            .if %c[np] == 4
+            ldp q18, q19, [%[d]]
+            fmul v28.4s, v16.4s, v18.4s
+            fmul v29.4s, v17.4s, v18.4s
+            fmul v30.4s, v16.4s, v19.4s
+            fmul v31.4s, v17.4s, v19.4s
+            .elseif %c[np] <= 3
             ldr q18, [%[d]]
             .if %c[np] >= 2
             ldr q19, [%[d], #16]
