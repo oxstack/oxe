@@ -761,6 +761,23 @@ impl NpuCtx {
             .unwrap_or(false)
     }
 
+    /// Submit a producer and consumer with a private VTCM intermediate.
+    pub fn run_vtcm_ffn(&self, session: usize, pair: &[BatchCmd; 2]) -> Result<GemmStats, String> {
+        let mut st = self
+            .backend
+            .lock()
+            .map_err(|_| "npu: backend mutex poisoned")?;
+        if self.packing_failed
+            || !st.be.supports_vtcm_ffn()
+            || crate::ffn_edge_bytes(pair, st.be.vtcm_bytes()).is_none()
+        {
+            return Err("npu: unsupported private FFN edge".into());
+        }
+        let stats = st.submit(session, pair, crate::BATCH_F_VTCM_FFN)?;
+        self.record_gemm_stats(1, &stats);
+        Ok(stats)
+    }
+
     /// Whether W8A8 producers can apply a RELU2T16 table.
     pub fn supports_w8a8_relu2(&self) -> bool {
         self.backend

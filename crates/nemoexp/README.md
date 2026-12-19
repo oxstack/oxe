@@ -90,6 +90,16 @@ require larger shifts than the automatic defaults. These settings remain
 experimental pending the Yoga 62-position full-logit KL gate.
 An accelerator failure resets the session and disables HMX until restart.
 
+With HMX prefill enabled, set `OXE_NEMO_HMX_EXPERTS=1` to try fused
+routed experts. The reader pool repacks MXFP4 into alternating W8A8
+banks while CPU experts and the accelerator run. The default selects the
+busiest 40% of experts with at least 64 rows in each block, rounding down.
+Tune these limits with `OXE_NEMO_HMX_EXPERT_FRAC` and
+`OXE_NEMO_HMX_EXPERT_MIN_ROWS`. Expert settings and capability fallback
+are part of the snapshot identity. Compare `hmx_experts` and
+`hmx_expert_ms` alongside whole-prompt wall time. This backend stays
+opt-in pending physical Yoga 4K throughput and full-logit KL checks.
+
 ## Storage and memory
 
 The official shard headers describe BF16 text matrices, F32 router biases,

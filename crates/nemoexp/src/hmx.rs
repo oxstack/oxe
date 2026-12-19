@@ -1,4 +1,5 @@
 //! Set A and B prefill with a single dedicated FastRPC submitter.
+pub(crate) mod experts;
 use crate::stats::Stats;
 use crate::{
     descriptor::{Descriptor, Ffn, Mixer},
@@ -119,17 +120,31 @@ pub(crate) struct HmxRuntime {
     layers: Vec<HashMap<&'static str, (NpuLinear, usize, usize)>>,
     ctx: NpuCtx,
     submit: Arc<Submit>,
+    pub fused: bool,
 }
 impl HmxRuntime {
     pub fn open(emu: bool, policy: HmxPolicy, list: &[Placement]) -> Result<Self> {
+        Self::open_with_caps(
+            emu,
+            policy,
+            list,
+            oxn::CAP_W8A8_RELU2 | oxn::CAP_W8A8_XU8 | oxn::CAP_VTCM_FFN,
+        )
+    }
+    pub fn open_with_caps(
+        emu: bool,
+        policy: HmxPolicy,
+        list: &[Placement],
+        extra: u32,
+    ) -> Result<Self> {
         if FAILED.load(Ordering::Acquire) {
             return Err("Nano HMX disabled after failure".into());
         }
-        let backend: Box<dyn oxn::Backend> = if emu {
+        let mut backend: Box<dyn oxn::Backend> = if emu {
             Box::new(oxn::emu::Emu::with_moe_caps(
                 8 << 20,
                 1,
-                oxn::CAP_BATCH | oxn::CAP_FULL_PASS | oxn::CAP_GEMM_W8A8,
+                oxn::CAP_BATCH | oxn::CAP_FULL_PASS | oxn::CAP_GEMM_W8A8 | extra,
             ))
         } else {
             #[cfg(feature = "npu-device")]
@@ -139,6 +154,10 @@ impl HmxRuntime {
             #[cfg(not(feature = "npu-device"))]
             return Err("Nano HMX requires npu-device".into());
         };
+        let fused = backend.supports_w8a8_relu2()
+            && backend.supports_w8a8_xu8()
+            && backend.supports_vtcm_ffn()
+            && backend.vtcm_bytes() >= (4 << 20) + oxn::W8A8_LUT_BYTES as u32;
         let budget = planned(list);
         let mut ctx = NpuCtx::single_activation(
             backend,
@@ -182,6 +201,7 @@ impl HmxRuntime {
         Ok(Self {
             policy,
             ctx,
+            fused,
             submit: Arc::new(Submit::new()?),
             layers: vec![HashMap::new(); 40],
         })
@@ -500,15 +520,21 @@ impl Drop for Submit {
 }
 
 pub(crate) struct Slot {
+    pub experts: Option<experts::Experts>,
     submit: Arc<Submit>,
     pub(crate) runtime: Mutex<HmxRuntime>,
 }
 impl Slot {
-    pub fn new(rt: HmxRuntime) -> Self {
-        Self {
+    pub fn new(rt: HmxRuntime, config: Option<experts::Config>, s: Shape) -> Result<Self> {
+        let experts = config
+            .filter(|_| rt.fused)
+            .map(|c| experts::Experts::new(&rt.ctx, c, s))
+            .transpose()?;
+        Ok(Self {
+            experts,
             submit: rt.submit.clone(),
             runtime: Mutex::new(rt),
-        }
+        })
     }
 }
 #[derive(Clone, Copy)]
