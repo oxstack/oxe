@@ -731,11 +731,13 @@ fn hmx_flag_values() {
     assert!(accelerator(Some("auto")).is_err());
 }
 
-fn configured() -> Result<Option<Accelerator>> {
+pub(crate) fn configured() -> Result<Option<Accelerator>> {
     accelerator(std::env::var("OXE_NEMO_HMX_PREFILL").ok().as_deref())
 }
 
+pub(crate) const HMX_POLICY: &[u8] = b"hmx-w8a8:kblk512:fwht64:min64:tile512:setb-latent:v3";
 pub(crate) struct Plan {
+    pub accelerator: Option<Accelerator>,
     #[cfg(feature = "npu-prefill")]
     pub hmx: Option<crate::hmx::Slot>,
     pub fleet: bool,
@@ -784,9 +786,10 @@ impl Files {
         s: Shape,
         load: bool,
         dense: DenseQuantMode,
-        layers: Option<std::ops::Range<usize>>,
+        layers: std::ops::Range<usize>,
+        accelerator: Option<Accelerator>,
     ) -> Result<Plan> {
-        self.build_plan(desc, s, load, dense, None, layers)
+        self.build_plan(desc, s, load, dense, accelerator, Some(layers))
     }
     fn build_plan(
         &self,
@@ -805,32 +808,39 @@ impl Files {
         hash.update(b"Nano plan v1");
         hash.update(&self.fingerprint);
         hash.update(dense.name().as_bytes());
+        if let Some(mode) = accelerator {
+            hash.update(HMX_POLICY);
+            if fleet {
+                hash.update(&[mode as u8, layers.start as u8, layers.end as u8]);
+            }
+        }
+        let active = accelerator.filter(|_| !layers.is_empty());
         #[cfg(not(feature = "npu-prefill"))]
-        if accelerator.is_some() {
+        if active.is_some() {
             return Err("Nano HMX requires npu-prefill".into());
         }
         #[cfg(feature = "npu-prefill")]
-        let mut hmx_bytes = 0;
+        let mut placements = Vec::new();
         #[cfg(feature = "npu-prefill")]
         let mut selected = HashMap::new();
         #[cfg(feature = "npu-prefill")]
         let mut runtime = None;
         #[cfg(feature = "npu-prefill")]
-        if let Some(mode) = accelerator {
-            hash.update(b"hmx-w8a8:kblk512:fwht64:min64:tile512:setb-latent:v3");
-            hmx_bytes = crate::hmx::planned(desc, s) as u64;
+        if let Some(mode) = active {
+            placements = crate::hmx::matrices(desc, s);
+            placements.retain(|(b, ..)| layers.contains(b));
             if load {
                 runtime = Some(crate::hmx::HmxRuntime::open(
                     matches!(mode, Accelerator::Emu),
-                    desc,
-                    s,
+                    &placements,
                 )?);
-                for (b, name, _, _) in crate::hmx::matrices(desc, s) {
+                for &(b, name, _, _) in &placements {
                     selected.entry(b).or_insert_with(Vec::new).push(name);
                 }
             }
         }
         let mut plan = Plan {
+            accelerator,
             #[cfg(feature = "npu-prefill")]
             hmx: None,
             fleet,
@@ -1188,12 +1198,17 @@ impl Files {
         }
         #[cfg(feature = "npu-prefill")]
         {
+            let hmx_bytes = if placements.is_empty() {
+                0
+            } else {
+                crate::hmx::planned(&placements) as u64
+            };
             plan.bytes = plan
                 .bytes
                 .checked_add(hmx_bytes)
                 .ok_or("HMX plan overflow")?;
             if let Some(rt) = runtime {
-                rt.check(desc, s)?;
+                rt.check(&placements)?;
                 plan.hmx = Some(crate::hmx::Slot::new(rt));
             }
         }

@@ -46,6 +46,18 @@ pub const EXPERT_ROWS: usize = (MAX_WORDS - 3) / (20 + 768);
 pub const EXPERT_VALUES: usize = MAX_WORDS - 1;
 
 #[derive(Debug, PartialEq)]
+pub struct CompactRow {
+    pub values: [i8; 768],
+    pub scales: [f32; 24],
+}
+
+impl CompactRow {
+    fn valid(&self) -> bool {
+        !self.values.contains(&i8::MIN) && self.scales.iter().all(|&s| s.is_finite() && s >= 0.)
+    }
+}
+
+#[derive(Debug, PartialEq)]
 pub enum Frame {
     Hello {
         compact: bool,
@@ -75,11 +87,17 @@ pub enum Frame {
         routes: Vec<[(u32, f32); 10]>,
         latent: Vec<f32>,
     },
+    CompactExpertReq {
+        block: u32,
+        routes: Vec<[(u32, f32); 10]>,
+        latent: Vec<CompactRow>,
+    },
     NemoLatentExpertResp(Vec<f32>),
     WideExperts {
         block: u32,
         rows: u32,
     },
+    StagePrefill(u32),
     WholeBanks(u32),
     Ack,
     Close,
@@ -135,25 +153,38 @@ impl Frame {
                 v.push(if logits { 5 } else { 7 });
                 v.extend(x.iter().map(|x| x.to_bits()))
             }
-            NemoLatentExpertReq {
-                block,
-                routes,
-                latent,
-            } => {
+            NemoLatentExpertReq { block, routes, .. } | CompactExpertReq { block, routes, .. } => {
                 let n = routes.len();
                 check(
                     *block <= 40
                         && (1..=EXPERT_ROWS).contains(&n)
-                        && routes.iter().all(valid_routes)
-                        && (n..=n * 768).contains(&latent.len())
-                        && latent.len().is_multiple_of(n)
-                        && latent.iter().all(|x| x.is_finite()),
+                        && routes.iter().all(valid_routes),
                 )?;
-                v.extend([6, *block, n as u32]);
+                let compact = matches!(self, CompactExpertReq { .. });
+                v.extend([if compact { 14 } else { 6 }, *block, n as u32]);
                 for (id, p) in routes.iter().flatten() {
                     v.extend([*id, p.to_bits()]);
                 }
-                v.extend(latent.iter().map(|x| x.to_bits()))
+                if let CompactExpertReq { latent, .. } = self {
+                    check(latent.len() == n && latent.iter().all(CompactRow::valid))?;
+                    for row in latent {
+                        v.extend(
+                            row.values
+                                .as_chunks::<4>()
+                                .0
+                                .iter()
+                                .map(|a| u32::from_le_bytes(a.map(|x| x as u8))),
+                        );
+                        v.extend(row.scales.map(f32::to_bits));
+                    }
+                } else if let NemoLatentExpertReq { latent, .. } = self {
+                    check(
+                        (n..=n * 768).contains(&latent.len())
+                            && latent.len().is_multiple_of(n)
+                            && latent.iter().all(|x| x.is_finite()),
+                    )?;
+                    v.extend(latent.iter().map(|x| x.to_bits()))
+                }
             }
             Winners(t) => {
                 check((1..=8).contains(&t.len()))?;
@@ -163,6 +194,10 @@ impl Frame {
             WideExperts { block, rows } => {
                 check(*block < 40 && (9..=4096).contains(rows))?;
                 v.extend([13, *block, *rows]);
+            }
+            StagePrefill(n) => {
+                check((9..=4096).contains(n))?;
+                v.extend([15, *n]);
             }
             WholeBanks(n) => {
                 check((1..=16).contains(n))?;
@@ -205,7 +240,9 @@ impl Frame {
                 probe: u64::from(lo) | (u64::from(hi) << 32),
                 partition: plan.to_vec(),
             }),
-            [6, block @ 0..=40, n, ref rest @ ..] if (1..=EXPERT_ROWS).contains(&(n as usize)) => {
+            [tag @ (6 | 14), block @ 0..=40, n, ref rest @ ..]
+                if (1..=EXPERT_ROWS).contains(&(n as usize)) =>
+            {
                 let n = n as usize;
                 check((21 * n..=788 * n).contains(&rest.len()) && rest.len().is_multiple_of(n))?;
                 let (pairs, x) = rest.split_at(20 * n);
@@ -216,6 +253,25 @@ impl Frame {
                     check(valid_routes(&route))?;
                     routes.push(route);
                 }
+                if tag == 14 {
+                    check(x.len() == n * 216)?;
+                    let mut latent = Vec::with_capacity(n);
+                    for words in x.as_chunks::<216>().0 {
+                        let row = CompactRow {
+                            values: std::array::from_fn(|i| {
+                                words[i / 4].to_le_bytes()[i % 4] as i8
+                            }),
+                            scales: std::array::from_fn(|i| f32::from_bits(words[192 + i])),
+                        };
+                        check(row.valid())?;
+                        latent.push(row);
+                    }
+                    return Ok(CompactExpertReq {
+                        block,
+                        routes,
+                        latent,
+                    });
+                }
                 Ok(NemoLatentExpertReq {
                     block,
                     routes,
@@ -224,6 +280,7 @@ impl Frame {
             }
             [7, ref x @ ..] if x.len() <= EXPERT_VALUES => Ok(NemoLatentExpertResp(floats(x)?)),
             [13, block @ 0..=39, rows @ 9..=4096] => Ok(WideExperts { block, rows }),
+            [15, n @ 9..=4096] => Ok(StagePrefill(n)),
             [12, n @ 1..=16] => Ok(WholeBanks(n)),
             [8] => Ok(Ack),
             [9] => Ok(Close),
@@ -477,6 +534,17 @@ mod tests {
                 routes: vec![std::array::from_fn(|i| (204 + i as u32, 0.25)); n],
                 latent: vec![0.; n * 768],
             })?;
+            let compact = measure(CompactExpertReq {
+                block: 7,
+                routes: vec![std::array::from_fn(|i| (204 + i as u32, 0.25)); n],
+                latent: (0..n)
+                    .map(|_| CompactRow {
+                        values: [-127; 768],
+                        scales: [0.125; 24],
+                    })
+                    .collect(),
+            })?;
+            assert_eq!(compact, 61 + 944 * n);
             let whole = measure(NemoLatentExpertResp(vec![1.; 768 * n]))?;
             let split = measure(NemoLatentExpertResp(vec![1.; 768 * 6 * n]))?;
             println!("B={n} request={req} whole={whole} split(6)={split}");
@@ -485,6 +553,31 @@ mod tests {
                 (61 + 3152 * n, 53 + 3072 * n, 53 + 18432 * n)
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn compact_layout_and_invalid_rows() -> io::Result<()> {
+        let frame = CompactExpertReq {
+            block: 3,
+            routes: vec![std::array::from_fn(|i| (i as u32, 0.1))],
+            latent: vec![CompactRow {
+                values: std::array::from_fn(|i| ((i % 255) as i16 - 127) as i8),
+                scales: std::array::from_fn(|i| f32::from_bits(1 + i as u32)),
+            }],
+        };
+        let mut words = frame.encode()?;
+        assert_eq!(words[23].to_le_bytes(), [129, 130, 131, 132]);
+        assert_eq!(words[23 + 192], 1);
+        assert_eq!(Frame::decode(&words)?, frame);
+        assert!(Frame::decode(&words[..words.len() - 1]).is_err());
+        for bad in [f32::NAN, f32::INFINITY, -1.] {
+            words[23 + 192] = bad.to_bits();
+            assert!(Frame::decode(&words).is_err());
+        }
+        words[23 + 192] = 1;
+        words[23] = 128;
+        assert!(Frame::decode(&words).is_err());
         Ok(())
     }
 
