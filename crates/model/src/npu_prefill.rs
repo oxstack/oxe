@@ -3883,6 +3883,14 @@ fn swiglu_down_blobs_ok(gate_up: &NpuLinear, down: &NpuLinear, limit: usize) -> 
     true
 }
 
+fn w8a8_weights_fmt(cfg: oxn::wfmt::W8a8Config, fused_swiglu: bool) -> String {
+    let pass = if cfg.two_pass { "2p" } else { "3p" };
+    let rot = if cfg.fwht64 { "" } else { "-nofwht" };
+    // Separate persisted KV from the previous Q15 sigmoid approximation.
+    let sw = if fused_swiglu { "-swiglu-v2" } else { "" };
+    format!("w8a8-{pass}{rot}{sw}")
+}
+
 /// Pick the largest valid Wave 11B W8A8 `k_blk` dividing both `k` and `kc` whose VTCM footprint
 /// fits `vtcm_bytes`.
 /// - 3-pass (`!cfg.two_pass`): caps `k_blk <= 512` (`512 * 127 * 127 = 8,258,048 < 2^23`) so
@@ -6598,14 +6606,7 @@ impl Prefill {
                     reserved_dma_bytes: reserved_pd,
                     occupied_weight_bytes: s.weights_bytes,
                     weights_fmt: if w8a8_active {
-                        let pass = if w8a8_cfg.two_pass { "2p" } else { "3p" };
-                        let rot = if w8a8_cfg.fwht64 { "" } else { "-nofwht" };
-                        let sw = if swiglu_supported && swiglu_ffns > 0 {
-                            "-swiglu"
-                        } else {
-                            ""
-                        };
-                        format!("w8a8-{pass}{rot}{sw}")
+                        w8a8_weights_fmt(w8a8_cfg, swiglu_supported && swiglu_ffns > 0)
                     } else {
                         match cfg.weights {
                             WFmt::W8 => "w8".into(),
@@ -15767,6 +15768,22 @@ mod tests {
     }
 
     #[test]
+    fn w8a8_weights_fmt_versions_only_fused_swiglu() {
+        let mut cfg = oxn::wfmt::W8a8Config::safe_auto();
+        for (two_pass, fwht64, base) in [
+            (false, true, "w8a8-3p"),
+            (false, false, "w8a8-3p-nofwht"),
+            (true, true, "w8a8-2p"),
+            (true, false, "w8a8-2p-nofwht"),
+        ] {
+            cfg.two_pass = two_pass;
+            cfg.fwht64 = fwht64;
+            assert_eq!(w8a8_weights_fmt(cfg, false), base);
+            assert_eq!(w8a8_weights_fmt(cfg, true), format!("{base}-swiglu-v2"));
+        }
+    }
+
+    #[test]
     fn v0515_wave11b_w8a8_swiglu_down_dualpipe_parity() {
         use crate::engine::{Engine, EngineConfig};
         use crate::testkit::GgufWriter;
@@ -15940,7 +15957,7 @@ mod tests {
         let st_w11b_pre = eng_w11b_dual.npu_prefill_stats().unwrap();
         let st_w10b_pre = eng_w10b_dual.npu_prefill_stats().unwrap();
         let st_w8_pre = eng_w8.npu_prefill_stats().unwrap();
-        assert_eq!(st_w11b_pre.weights_fmt, "w8a8-3p-swiglu");
+        assert_eq!(st_w11b_pre.weights_fmt, "w8a8-3p-swiglu-v2");
         assert_eq!(st_w10b_pre.weights_fmt, "w8a8-3p");
         assert_eq!(st_w8_pre.weights_fmt, "w8");
 

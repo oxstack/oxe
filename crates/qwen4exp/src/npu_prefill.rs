@@ -96,8 +96,13 @@ pub(crate) fn w8a8_prepare_config() -> oxn::wfmt::W8a8Config {
 }
 
 /// Pick a valid Wave 11B W8A8 `k_blk` dividing both `k` and `kc` whose VTCM footprint fits
-/// `vtcm_bytes`. Keeps `k_blk = cfg.k_blk` (512) so 3-pass signed 24-bit HMX readouts
-/// (`512 * 127 * 127 = 8,258,048 < 2^23`) are mathematically wrap-proof on correlated rows.
+/// `vtcm_bytes`.
+/// - 3-pass (`!cfg.two_pass`): pins `k_blk = cfg.k_blk.min(512)` so signed 24-bit HMX readouts
+///   (`512 * 127 * 127 = 8,258,048 < 2^23`) are mathematically wrap-proof on correlated rows.
+/// - 2-pass with FWHT64 (`cfg.two_pass && cfg.fwht64`): selects up to `1536` (`1024` on Qwen4's
+///   `K=2048` and `K=4096` shapes), capping below `2048` to avoid v73 UDMA wait cliffs; callers
+///   pair this with `NpuCtx::add_certified_w8a8*` so every selected block size and readout shift
+///   is mathematically certified against worst-case `127 * sum|q_w|` overflow at pack time.
 #[expect(clippy::manual_is_multiple_of)]
 fn pick_w8a8_k_blk(
     k: usize,
@@ -121,20 +126,74 @@ fn pick_w8a8_k_blk(
     } else {
         flags |= oxn::W8A8_F_YCOL;
     }
-    let kb = cfg.k_blk;
-    if kb == 0
-        || kb % 64 != 0
-        || kb > oxn::W8A8_MAX_K_BLK
-        || k % kb as usize != 0
-        || kc % kb as usize != 0
-    {
-        return None;
-    }
-    if vtcm_bytes >= oxn::w8a8_vtcm_min(kc as u32, kb, flags) {
-        Some(kb)
+    let cands: &[u32] = if cfg.two_pass && cfg.fwht64 {
+        &[1536, 1024, 768, 512, 256]
     } else {
-        None
+        &[cfg.k_blk.min(512)]
+    };
+    for &kb in cands {
+        if kb == 0
+            || kb % 64 != 0
+            || kb > oxn::W8A8_MAX_K_BLK
+            || k % kb as usize != 0
+            || kc % kb as usize != 0
+        {
+            continue;
+        }
+        if vtcm_bytes >= oxn::w8a8_vtcm_min(kc as u32, kb, flags) {
+            return Some(kb);
+        }
     }
+    None
+}
+
+/// Place a W8A8 dense (or interleaved `SWIGLU`) projection using Wave B pack-time `Σ|q_w|`
+/// certification (`add_certified_w8a8*`) whenever `cfg.two_pass && cfg.fwht64` and the tensor
+/// fits in a single slab blob; otherwise falls back cleanly to multi-blob safe `k_blk <= 512`
+/// without silently dropping tensors to CPU.
+#[allow(clippy::too_many_arguments)]
+fn place_w8a8_linear(
+    ctx: &mut NpuCtx,
+    name: &str,
+    rows: &dyn WeightRows,
+    k_blk: u32,
+    cfg: oxn::wfmt::W8a8Config,
+    preferred_session: Option<usize>,
+    swiglu: bool,
+) -> Result<Option<NpuLinear>, String> {
+    let (o, k) = rows.shape();
+    if cfg.two_pass && cfg.fwht64 && o >= 32 && o.is_multiple_of(32) && k >= 64 {
+        let fallback = (1..=8)
+            .rev()
+            .map(|i| i * 64)
+            .find(|&b| k.is_multiple_of(b))
+            .unwrap_or(0) as u32;
+        if fallback > 0 && k_blk >= fallback && (!swiglu || o.is_multiple_of(64)) {
+            let strip = oxn::wfmt::DenseWFmt::W8A8 {
+                k_blk: fallback,
+                fwht64: true,
+                two_pass: true,
+            }
+            .strip_bytes(k);
+            if strip <= ctx.max_blob_bytes() / (o / 32) {
+                let sess = preferred_session.unwrap_or(0).min(ctx.sessions() - 1);
+                return if swiglu {
+                    ctx.add_certified_w8a8_swiglu(name, rows, k_blk, true, true, sess)
+                } else {
+                    ctx.add_certified_w8a8(name, rows, k_blk, true, true, sess)
+                };
+            }
+        }
+    }
+    ctx.add_linear_w8a8_rows_on_session_aligned(
+        name,
+        rows,
+        k_blk.min(512),
+        cfg.fwht64,
+        cfg.two_pass,
+        preferred_session,
+        if swiglu { 2 } else { 1 },
+    )
 }
 
 /// Maximum per-PD DMA-heap reservation (matches `oxn_host.c` `OXN_HOST_WINDOW_MAX` = 3.5 GiB).
@@ -2159,13 +2218,14 @@ impl Qwen4NpuPrefill {
                                         c: GgufWeightRows::new(qt, &raw3[..n3])?,
                                         d: GgufWeightRows::new(kt, &raw4[..n4])?,
                                     };
-                                    ctx.add_linear_w8a8_rows_on_session(
+                                    place_w8a8_linear(
+                                        &mut ctx,
                                         &fused_name,
                                         &rows,
                                         k_blk,
-                                        w8a8_cfg.fwht64,
-                                        w8a8_cfg.two_pass,
+                                        w8a8_cfg,
                                         pref,
+                                        false,
                                     )?
                                 } else if fmt == WFmt::W8
                                     && t.ty == GgmlType::Q8_0
@@ -2247,14 +2307,14 @@ impl Qwen4NpuPrefill {
                                 gate: GgufWeightRows::new(t, &raw[..n1])?,
                                 up: GgufWeightRows::new(ut, &raw2[..n2])?,
                             };
-                            let res = ctx.add_linear_w8a8_rows_on_session_aligned(
+                            let res = place_w8a8_linear(
+                                &mut ctx,
                                 &fused_name,
                                 &rows,
                                 k_blk,
-                                w8a8_cfg.fwht64,
-                                w8a8_cfg.two_pass,
+                                w8a8_cfg,
                                 pref,
-                                2,
+                                true,
                             )?;
                             placed_interleaved = res.is_some();
                             res
@@ -2263,13 +2323,14 @@ impl Qwen4NpuPrefill {
                                 a: GgufWeightRows::new(t, &raw[..n1])?,
                                 b: GgufWeightRows::new(ut, &raw2[..n2])?,
                             };
-                            ctx.add_linear_w8a8_rows_on_session(
+                            place_w8a8_linear(
+                                &mut ctx,
                                 &fused_name,
                                 &rows,
                                 k_blk,
-                                w8a8_cfg.fwht64,
-                                w8a8_cfg.two_pass,
+                                w8a8_cfg,
                                 pref,
+                                false,
                             )?
                         } else if fmt == WFmt::W8
                             && t.ty == GgmlType::Q8_0
@@ -2341,13 +2402,14 @@ impl Qwen4NpuPrefill {
                                 a: GgufWeightRows::new(t, &raw[..n1])?,
                                 b: GgufWeightRows::new(gt, &raw2[..n2])?,
                             };
-                            ctx.add_linear_w8a8_rows_on_session(
+                            place_w8a8_linear(
+                                &mut ctx,
                                 &fused_name,
                                 &rows,
                                 k_blk,
-                                w8a8_cfg.fwht64,
-                                w8a8_cfg.two_pass,
+                                w8a8_cfg,
                                 pref,
+                                false,
                             )?
                         } else if fmt == WFmt::W8
                             && t.ty == GgmlType::Q8_0
@@ -2417,13 +2479,14 @@ impl Qwen4NpuPrefill {
             };
             let placed = if let Some(k_blk) = w8a8_k_blk {
                 let rows = GgufWeightRows::new(t, &raw[..nbytes])?;
-                ctx.add_linear_w8a8_rows_on_session(
+                place_w8a8_linear(
+                    &mut ctx,
                     &t.name,
                     &rows,
                     k_blk,
-                    w8a8_cfg.fwht64,
-                    w8a8_cfg.two_pass,
+                    w8a8_cfg,
                     preferred_session,
+                    false,
                 )?
             } else if fmt == WFmt::W8 && t.ty == GgmlType::Q8_0 {
                 if keep_w8_for_hc {
@@ -3190,25 +3253,36 @@ impl Qwen4NpuPrefill {
         !self.failed.load(Ordering::Acquire) && self.shexp_w8a8_swiglu
     }
 
-    /// Stable arithmetic identity tag for Wave 11B W8A8 dense prefill (`"off"` when inactive so
-    /// default `:strict` caches stay unchanged; otherwise `"w8a8-{2p|3p}[-nofwht][-swiglu]"`).
+    /// Stable arithmetic identity for W8A8 dense prefill. Only fused SwiGLU uses the
+    /// tuned Q15 sigmoid (v2). Persisted KV keys omit the DSP binary identity, so
+    /// these tags must distinguish its arithmetic from the original sigmoid.
     pub fn w8a8_identity(&self) -> &'static str {
         if !self.w8a8_active() {
             return "off";
         }
+        let certified = self.linears.values().any(|l| {
+            l.certified_shift().is_some()
+                || matches!(
+                    l.dense_fmt(),
+                    oxn::wfmt::DenseWFmt::W8A8 { k_blk, .. } if k_blk > 512
+                )
+        });
         match (
             self.w8a8_cfg.two_pass,
             self.w8a8_cfg.fwht64,
             self.shexp_w8a8_swiglu,
+            certified,
         ) {
-            (false, true, false) => "w8a8-3p",
-            (false, true, true) => "w8a8-3p-swiglu",
-            (false, false, false) => "w8a8-3p-nofwht",
-            (false, false, true) => "w8a8-3p-nofwht-swiglu",
-            (true, true, false) => "w8a8-2p",
-            (true, true, true) => "w8a8-2p-swiglu",
-            (true, false, false) => "w8a8-2p-nofwht",
-            (true, false, true) => "w8a8-2p-nofwht-swiglu",
+            (false, true, false, _) => "w8a8-3p",
+            (false, true, true, _) => "w8a8-3p-swiglu-v2",
+            (false, false, false, _) => "w8a8-3p-nofwht",
+            (false, false, true, _) => "w8a8-3p-nofwht-swiglu-v2",
+            (true, true, false, true) => "w8a8-2p-cert",
+            (true, true, true, true) => "w8a8-2p-cert-swiglu-v2",
+            (true, true, false, false) => "w8a8-2p",
+            (true, true, true, false) => "w8a8-2p-swiglu-v2",
+            (true, false, false, _) => "w8a8-2p-nofwht",
+            (true, false, true, _) => "w8a8-2p-nofwht-swiglu-v2",
         }
     }
 
@@ -12422,6 +12496,194 @@ mod tests {
         assert_eq!(pick_w8a8_k_blk(2048, 2048, auto, 1 << 20, true), Some(512));
         // Unaligned K=300 cannot use W8A8.
         assert_eq!(pick_w8a8_k_blk(300, 300, auto, 8 << 20, false), None);
+
+        // 4. In explicit opt-in `OXN_W8A8=2pass` (FWHT64), `pick_w8a8_k_blk` unlocks `k_blk = 1024`
+        //    on Qwen4's K=2048 and K=4096 dense & SwiGLU shapes (capped at 1536, never 2048).
+        assert_eq!(
+            pick_w8a8_k_blk(2048, 2048, on_2p, 8 << 20, false),
+            Some(1024)
+        );
+        assert_eq!(
+            pick_w8a8_k_blk(2048, 2048, on_2p, 8 << 20, true),
+            Some(1024)
+        );
+        assert_eq!(
+            pick_w8a8_k_blk(4096, 4096, on_2p, 8 << 20, false),
+            Some(1024)
+        );
+        assert_eq!(pick_w8a8_k_blk(512, 512, on_2p, 8 << 20, false), Some(512));
+        assert_eq!(
+            pick_w8a8_k_blk(6144, 6144, on_2p, 8 << 20, false),
+            Some(1536)
+        );
+        // 1 MiB VTCM fits k_blk = 1024; 512 KiB steps down cleanly from 1024 to 512.
+        assert_eq!(
+            pick_w8a8_k_blk(2048, 2048, on_2p, 1 << 20, true),
+            Some(1024)
+        );
+        assert_eq!(
+            pick_w8a8_k_blk(2048, 2048, on_2p, 512 << 10, true),
+            Some(512)
+        );
+    }
+
+    #[test]
+    fn hyperdrive_d4_qwen4_2pass_certifies_k1024_and_isolates_identity() {
+        struct NormalRows {
+            o: usize,
+            k: usize,
+            data: Vec<f32>,
+        }
+        impl WeightRows for NormalRows {
+            fn shape(&self) -> (usize, usize) {
+                (self.o, self.k)
+            }
+            fn read_row(&self, i: usize, dst: &mut [f32]) -> Result<(), String> {
+                dst.copy_from_slice(&self.data[i * self.k..(i + 1) * self.k]);
+                Ok(())
+            }
+        }
+        let mut s = 0xd4a1_5e1f_2048_1024u64;
+        let mut norm = || {
+            let mut sum = 0.0f32;
+            for _ in 0..6 {
+                s ^= s >> 12;
+                s ^= s << 25;
+                s ^= s >> 27;
+                let u = ((s.wrapping_mul(0x2545_f491_4f6c_dd1d)) >> 40) as f32 / 16_777_216.0;
+                sum += u;
+            }
+            (sum - 3.0) * 0.04
+        };
+        let on_2p = oxn::wfmt::parse_w8a8_env(Some("2pass"));
+        let mut ctx = NpuCtx::new(
+            Box::new(oxn::emu::Emu::with_moe_caps(8 << 20, 1, oxn::CAPS_ALL)),
+            NpuConfig {
+                budget_bytes: 1 << 30,
+                kc_max: 0,
+                ycol: true,
+                pack_threads: 1,
+                cpu_rows_pct: 0,
+                weights: WFmt::W8,
+                max_blob_bytes: 64 << 20,
+                audit: false,
+                act_bytes: 8 << 20,
+                out_bytes: 8 << 20,
+            },
+        )
+        .unwrap();
+        let dense_rows = NormalRows {
+            o: 64,
+            k: 2048,
+            data: (0..64 * 2048).map(|_| norm()).collect(),
+        };
+        let dense_lin = place_w8a8_linear(
+            &mut ctx,
+            "blk.0.attn_q.weight",
+            &dense_rows,
+            1024,
+            on_2p,
+            Some(0),
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            dense_lin.dense_fmt(),
+            oxn::wfmt::DenseWFmt::W8A8 {
+                k_blk: 1024,
+                fwht64: true,
+                two_pass: true
+            }
+        );
+        assert!(dense_lin.certified_shift().is_some());
+
+        let swiglu_lin = place_w8a8_linear(
+            &mut ctx,
+            "blk.0.ffn_gate_up_shexp.fused",
+            &dense_rows,
+            1024,
+            on_2p,
+            Some(0),
+            true,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            swiglu_lin.dense_fmt(),
+            oxn::wfmt::DenseWFmt::W8A8 {
+                k_blk: 1024,
+                fwht64: true,
+                two_pass: true
+            }
+        );
+        assert!(swiglu_lin.certified_shift().is_some());
+
+        // Verify `w8a8_identity()` isolates certified 2-pass caches from legacy `"w8a8-2p"`.
+        let mut linears = HashMap::new();
+        linears.insert("blk.0.attn_q.weight".to_string(), dense_lin);
+        linears.insert("blk.0.ffn_gate_up_shexp.fused".to_string(), swiglu_lin);
+        let act_bufs = Qwen4NpuPrefill::collect_act_bufs(&ctx);
+        let ctx = Arc::new(Mutex::new(ctx));
+        let (async_slot, async_cv, async_done, moe_ready, async_thread) =
+            Qwen4NpuPrefill::spawn_async_worker(Arc::clone(&ctx));
+        let mut npu = Qwen4NpuPrefill {
+            ctx,
+            act_bufs,
+            next_act_buf: vec![CacheLine(AtomicUsize::new(0))],
+            last_dense_session: AtomicUsize::new(0),
+            direct_act_enabled: false,
+            direct_act: DirectActSlot::default(),
+            direct_act_hits: AtomicU64::new(0),
+            hc_out_buf: vec![None],
+            hc_out_cache: [HcOutActSlot::default(), HcOutActSlot::default()],
+            hc_out_pending: HcOutPending::default(),
+            hc_out_act_hits: AtomicU64::new(0),
+            pd_usage: Arc::new(PdUsage::new(1)),
+            linears,
+            moe: vec![None],
+            n_trunk_layers: 40,
+            act_bytes: 8 << 20,
+            out_bytes: 8 << 20,
+            vtcm_bytes: 8 << 20,
+            moe_slab_supported: false,
+            moe_gather_rows_supported: false,
+            moe_w4a8_supported: false,
+            moe_w4a8_active: false,
+            hc_chain_supported: false,
+            hc_pre_gated_supported: false,
+            hc_swiglu_supported: false,
+            batch_supported: true,
+            hc_out_act_supported: false,
+            w8a8_supported: true,
+            w8a8_swiglu_supported: true,
+            w8a8_active: true,
+            w8a8_cfg: on_2p,
+            shexp_w8a8_swiglu: true,
+            mt_bar: SpinBarrier::default(),
+            tile_next: CacheLine(AtomicUsize::new(0)),
+            mt_slot: UnsafeCell::new(MtSlot::default()),
+            async_slot,
+            async_cv,
+            async_done,
+            moe_ready,
+            async_thread: Some(async_thread),
+            pack_err: AtomicBool::new(false),
+            unpack_err: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
+            calls: AtomicU64::new(0),
+            rows: AtomicU64::new(0),
+            moe_calls: AtomicU64::new(0),
+            moe_experts: AtomicU64::new(0),
+            moe_zero_copy_experts: AtomicU64::new(0),
+            qsa_attn: QsaAttnState::default(),
+            min_tokens: 32,
+            fmt: WFmt::W8,
+            placed_bytes: 0,
+        };
+        assert_eq!(npu.w8a8_identity(), "w8a8-2p-cert-swiglu-v2");
+        npu.shexp_w8a8_swiglu = false;
+        assert_eq!(npu.w8a8_identity(), "w8a8-2p-cert");
     }
 
     #[test]
@@ -12589,7 +12851,7 @@ mod tests {
                 fwht64: true,
                 two_pass,
             };
-            let npu = Qwen4NpuPrefill {
+            let mut npu = Qwen4NpuPrefill {
                 ctx,
                 act_bufs,
                 next_act_buf: (0..ns).map(|_| CacheLine(AtomicUsize::new(0))).collect(),
@@ -12649,9 +12911,9 @@ mod tests {
             assert_eq!(
                 npu.w8a8_identity(),
                 if two_pass {
-                    "w8a8-2p-swiglu"
+                    "w8a8-2p-swiglu-v2"
                 } else {
-                    "w8a8-3p-swiglu"
+                    "w8a8-3p-swiglu-v2"
                 }
             );
 
@@ -12694,6 +12956,15 @@ mod tests {
                 c_gu > 0.99,
                 "W8A8 de-interleaved gate_up (cross={cross_sess}, 2p={two_pass}) cos={c_gu:.6} <= 0.99"
             );
+
+            // Both FWHT settings share the tuned sigmoid. Dense-only keys stay unchanged.
+            let base = if two_pass { "w8a8-2p" } else { "w8a8-3p" };
+            npu.w8a8_cfg.fwht64 = false;
+            assert_eq!(npu.w8a8_identity(), format!("{base}-nofwht-swiglu-v2"));
+            npu.shexp_w8a8_swiglu = false;
+            assert_eq!(npu.w8a8_identity(), format!("{base}-nofwht"));
+            npu.w8a8_cfg.fwht64 = true;
+            assert_eq!(npu.w8a8_identity(), base);
         }
     }
 
@@ -12821,7 +13092,7 @@ mod tests {
             .expect("W8A8 placement");
             assert!(npu.w8a8_active());
             assert!(npu.shexp_w8a8_swiglu_active());
-            assert_eq!(npu.w8a8_identity(), "w8a8-3p-swiglu");
+            assert_eq!(npu.w8a8_identity(), "w8a8-3p-swiglu-v2");
             for name in [
                 "blk.0.attn_qkv_gate.fused",
                 "blk.0.ssm_out.weight",
