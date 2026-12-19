@@ -1,10 +1,10 @@
 //! GGML MXFP4 rows. A partial final block still occupies 17 bytes.
 use int8_gemm::{Order, Packed};
 use rayon::prelude::*;
-const LUT: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
+pub(crate) const LUT: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
 
 #[inline]
-const fn scale(e: u8) -> f32 {
+pub(crate) const fn scale(e: u8) -> f32 {
     f32::from_bits(match e {
         0 => 1 << 21,
         1 => 1 << 22,
@@ -723,7 +723,17 @@ pub(crate) fn evaluate(
     s: crate::Shape,
     timing: &mut crate::stats::Stats,
 ) -> (Vec<crate::Batch>, usize) {
+    evaluate_with_up(jobs, s, timing, None)
+}
+pub(crate) fn evaluate_with_up(
+    jobs: &[Expert<'_>],
+    s: crate::Shape,
+    timing: &mut crate::stats::Stats,
+    projected: Option<crate::Batch>,
+) -> (Vec<crate::Batch>, usize) {
     let start = std::time::Instant::now();
+    let offloaded = projected.is_some();
+    let mut projected = projected.unwrap_or_default().into_iter();
     const ROWS: usize = 256;
     const TILES: usize = 3;
     #[cfg(target_arch = "aarch64")]
@@ -733,7 +743,8 @@ pub(crate) fn evaluate(
     let stride = s.latent / 32 * 17;
     // A streamed expert owns all groups, including any short tail.
     // Decode jobs may refer to different weights and stay independent.
-    let together = native
+    let together = !offloaded
+        && native
         && jobs.len() > 1
         && jobs[0].inputs.len() == GROUP
         && !jobs[0].inputs[0].blocks.is_empty()
@@ -744,13 +755,21 @@ pub(crate) fn evaluate(
             assert!((1..=GROUP).contains(&job.inputs.len()));
             let n = job.inputs.len();
             Hidden {
-                values: vec![vec![0.; s.hidden]; n],
+                values: if offloaded {
+                    projected.by_ref().take(n).collect()
+                } else {
+                    vec![vec![0.; s.hidden]; n]
+                },
                 masks: vec![0u32; s.hidden / 32],
                 lanes: vec![0u16; if n > 1 { s.hidden } else { 0 }],
                 // At least one full 8-token tile. Keep short and float groups
                 // on the decode kernels, with SDOT where supported.
-                packed: (!together && native && n >= 8 && !job.inputs[0].blocks.is_empty())
-                    .then(|| pack_inputs(&job.inputs)),
+                packed: (!offloaded
+                    && !together
+                    && native
+                    && n >= 8
+                    && !job.inputs[0].blocks.is_empty())
+                .then(|| pack_inputs(&job.inputs)),
             }
         })
         .collect();
@@ -800,7 +819,13 @@ pub(crate) fn evaluate(
             let job = &jobs[slot];
             let a = &mut rows[..job.inputs.len()];
             let up = &job.up[i * ROWS * stride..][..a[0].len() * stride];
-            if let Some(x) = packed {
+            if offloaded {
+                for row in a.iter_mut() {
+                    for v in row.iter_mut() {
+                        *v = squared_relu(*v)
+                    }
+                }
+            } else if let Some(x) = packed {
                 wide_up(up, stride, x, a);
             } else if !together {
                 for (inputs, dst) in job.inputs.chunks(8).zip(a.chunks_mut(8)) {

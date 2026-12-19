@@ -603,7 +603,7 @@ impl Cache {
         bins: &[Vec<usize>],
         stats: &mut crate::stats::Stats,
         cancel: Option<&std::sync::atomic::AtomicBool>,
-        mut evaluate: impl FnMut(usize, &[u8], &[u8]) -> usize,
+        mut evaluate: impl FnMut(usize, &[u8], &[u8]) -> Result<usize>,
     ) -> Result<()> {
         let (resident, cold): (Vec<_>, Vec<_>) = (0..bins.len())
             .filter(|&id| !bins[id].is_empty())
@@ -644,7 +644,13 @@ impl Cache {
                 break;
             }
             let (up, down) = self.weights(b, id);
-            stats.zeros += evaluate(id, up, down) as u64;
+            match evaluate(id, up, down) {
+                Ok(n) => stats.zeros += n as u64,
+                Err(e) => {
+                    status = Err(e);
+                    break;
+                }
+            }
         }
         stats.expert += start.elapsed();
         while active != 0 {
@@ -663,7 +669,14 @@ impl Cache {
                     stats.nvme_io += io;
                     stats.expert_pack += now - wait - io;
                     let (up, down) = slot[..self.stride].split_at(self.stride / 2);
-                    stats.zeros += evaluate(id, up, down) as u64;
+                    match evaluate(id, up, down) {
+                        Ok(n) => stats.zeros += n as u64,
+                        Err(e) => {
+                            status = Err(e);
+                            self.staging.push(slot);
+                            continue;
+                        }
+                    }
                     stats.expert += now.elapsed();
                     if let Some(next) = cold.next() {
                         submit(next, slot);
@@ -1057,7 +1070,7 @@ fn stream_recycles_slots_without_lfu_admission() {
         .stream(0, &experts, &bins, &mut stats, None, |id, up, _| {
             assert_eq!(up[0], id as u8);
             seen[id] += 1;
-            0
+            Ok(0)
         })
         .unwrap();
     assert_eq!(seen, vec![1; shape.experts]);
@@ -1074,7 +1087,7 @@ fn stream_recycles_slots_without_lfu_admission() {
         Some(&cancelled),
         |_, _, _| {
             cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
-            0
+            Ok(0)
         },
     );
     assert!(result.unwrap_err().starts_with("[cancelled]"));
@@ -1082,7 +1095,7 @@ fn stream_recycles_slots_without_lfu_admission() {
     assert_eq!(cache.profile(), before);
     file.as_file().set_len(0).unwrap();
     assert!(cache
-        .stream(0, &experts, &bins, &mut stats, None, |_, _, _| 0)
+        .stream(0, &experts, &bins, &mut stats, None, |_, _, _| Ok(0))
         .is_err());
     assert_eq!(cache.staging.len(), STREAM_SLOTS);
     assert_eq!(cache.profile(), before);

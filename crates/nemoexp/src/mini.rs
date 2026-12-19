@@ -1435,12 +1435,22 @@ fn dense_plan_bytes_and_fingerprints() {
     #[cfg(feature = "npu-prefill")]
     {
         let estimate = files
-            .plan_with(&desc, S, false, Q8, Some(weights::Accelerator::Emu))
+            .plan_with(
+                &desc,
+                S,
+                false,
+                Q8,
+                Some(weights::Accelerator {
+                    emu: true,
+                    expert_min: None,
+                }),
+            )
             .unwrap();
         assert!(fingerprints.insert(estimate.fingerprint));
         assert_eq!(
             estimate.bytes,
-            files.plan(&desc, S, false, Q8).unwrap().bytes + crate::hmx::planned(&desc, S) as u64
+            files.plan(&desc, S, false, Q8).unwrap().bytes
+                + crate::hmx::planned(&desc, S, false) as u64
         );
     }
     let gdp = desc.trunk.iter().filter(|b| b.mixer == Mixer::Gdp).count() as u64;
@@ -1947,7 +1957,10 @@ fn hmx_prefill_isolated_and_lossless_mtp() {
         .unwrap()
     };
     let mut cpu = make(None);
-    let mut spec = make(Some(weights::Accelerator::Emu));
+    let mut spec = make(Some(weights::Accelerator {
+        emu: true,
+        expert_min: None,
+    }));
     let mut plain = spec.shared().new_session().unwrap();
     let prompt: Vec<_> = (0..65).map(|i| (7 * i + 3) % 16).collect();
     let calls = |e: &Engine| {
@@ -2018,7 +2031,16 @@ fn hmx_tiled_4096_matches_512_and_recovers_from_cancel() {
     write_st(dir.path(), fixtures().0);
     let (files, desc) = weights::Files::open(dir.path()).unwrap();
     let plan = files
-        .plan_with(&desc, S, true, Q8, Some(weights::Accelerator::Emu))
+        .plan_with(
+            &desc,
+            S,
+            true,
+            Q8,
+            Some(weights::Accelerator {
+                emu: true,
+                expert_min: None,
+            }),
+        )
         .unwrap();
     let mut e = Engine::new(
         (plan, 464),
@@ -2274,4 +2296,123 @@ fn expert_overlap_read_error_resets_session() {
         bits(&plain.prefill(&[1, 2]).unwrap())
     );
     assert!(e.bank == plain.bank && e.graph.kv == plain.graph.kv);
+}
+
+#[cfg(feature = "npu-prefill")]
+#[test]
+fn hmx_expert_prefill_reuses_slot() {
+    let _guard = crate::hmx::TEST_LOCK.lock().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    let (files, desc) = weights::Files::open(dir.path()).unwrap();
+    let mode = |expert_min| {
+        Some(weights::Accelerator {
+            emu: true,
+            expert_min,
+        })
+    };
+    let make = |mode| {
+        let plan = files.plan_with(&desc, S, true, Q8, mode).unwrap();
+        let mut e = Engine::new((plan, 464), S, 520, 3, pool(&[]).unwrap(), false, || {
+            Some(u64::MAX)
+        })
+        .unwrap();
+        Arc::get_mut(&mut e.graph.shared).unwrap().batch = 512;
+        e
+    };
+    let mut cpu = make(None);
+    let mut spec = make(mode(Some(64)));
+    for other in [None, mode(None), mode(Some(128))] {
+        assert_ne!(
+            spec.graph.shared.plan.fingerprint,
+            files
+                .plan_with(&desc, S, false, Q8, other)
+                .unwrap()
+                .fingerprint
+        );
+    }
+    let slots = || {
+        spec.shared()
+            .hmx
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .mapped_slots()
+    };
+    let before = slots();
+    let mut plain = spec.shared().new_session().unwrap();
+    for m in [128, 512] {
+        let prompt: Vec<_> = (0..m).map(|i| (7 * i + 3) % 16).collect();
+        cpu.reset();
+        spec.reset();
+        plain.reset();
+        let a = cpu.prefill(&prompt).unwrap();
+        let b = spec.prefill(&prompt).unwrap();
+        let dot = |x: &Row, y: &Row| {
+            x.iter()
+                .zip(y)
+                .map(|(&v, &w)| v as f64 * w as f64)
+                .sum::<f64>()
+        };
+        let cosine = dot(&a, &b) / (dot(&a, &a) * dot(&b, &b)).sqrt();
+        let stats = &spec.graph.stats;
+        eprintln!(
+            "B={m} expert calls {} rows {} cosine {cosine:.12}",
+            stats.hmx_expert_w1_calls, stats.hmx_expert_w1_rows
+        );
+        assert!(
+            cosine >= 0.9999 && stats.hmx_expert_w1_calls >= 100 && stats.hmx_expert_repack_ns > 0
+        );
+        let mut logits = plain.prefill(&prompt).unwrap();
+        assert_eq!(bits(&b), bits(&logits));
+        let first = winner(&b);
+        let (extra, rows) = spec.burst(first, &[], 3).unwrap();
+        assert_eq!(extra.len(), 3);
+        for (id, verified) in std::iter::once(first).chain(extra).zip(rows) {
+            assert_eq!(winner(&logits), id);
+            logits = plain.decode(id).unwrap();
+            assert_eq!(bits(&logits), bits(&verified));
+        }
+        assert_eq!(
+            before,
+            spec.shared()
+                .hmx
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .mapped_slots()
+        );
+    }
+
+    // Inject a staging failure after a successful accelerated prefix.
+    spec.reset();
+    cpu.reset();
+    let prefix = vec![1; 128];
+    let tail = vec![2; 128];
+    spec.prefill(&prefix).unwrap();
+    let old = spec.snapshot();
+    cpu.prefill(&prefix).unwrap();
+    let expected = cpu.prefill(&tail).unwrap();
+    spec.shared()
+        .hmx
+        .as_ref()
+        .unwrap()
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .remove_expert();
+    let replay = spec.prefill(&tail);
+    let latched = crate::hmx::failed();
+    crate::hmx::clear_failure();
+    assert!(latched && spec.graph.cpu_fallback);
+    assert_eq!(bits(&expected), bits(&replay.unwrap()));
+    assert!(spec.restore(&old).is_err());
+    assert!(spec.restore(&cpu.snapshot()).is_err());
 }
