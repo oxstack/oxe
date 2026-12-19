@@ -1,0 +1,311 @@
+use super::*;
+
+// Frozen decode reference from 4e77d922.
+impl Gdp {
+    fn unfused(
+        &mut self,
+        w: &Weights,
+        s: Shape,
+        deltas: &[Delta],
+        base: Option<&Gdp>,
+        stats: &mut Stats,
+    ) -> Batch {
+        let start = Instant::now();
+        if deltas.is_empty() {
+            return vec![];
+        }
+        let n = deltas[0].raw.len();
+        if base.is_some_and(|g| g.state.is_empty()) {
+            self.conv.clear();
+            self.oldest = 0;
+            self.state.clear()
+        }
+        let base = base.filter(|g| !g.state.is_empty());
+        self.conv.resize(3 * n, 0.);
+        self.state.resize(s.heads * s.dk * s.dv, 0.);
+        let kernel = &w.v["ssm_conv1d"];
+        let source = base.unwrap_or(self);
+        let history = |i: usize| {
+            if i < 3 {
+                &source.conv[(source.oldest + i) % 3 * n..][..n]
+            } else {
+                &deltas[i - 3].raw[..]
+            }
+        };
+        let mut mixed = vec![0.; n * deltas.len()];
+        mixed.par_chunks_mut(n).enumerate().for_each(|(t, row)| {
+            let input = [t, t + 1, t + 2, t + 3].map(history);
+            row.par_chunks_mut(512).enumerate().for_each(|(i, block)| {
+                conv_row(input.map(|r| &r[i * 512..]), &kernel[i * 2048..], block);
+            });
+        });
+        // A speculative scratch bank may contain unrelated history. Copy
+        // only surviving slots from the snapshot, preserving physical indices.
+        let keep = 3.min(deltas.len());
+        if let Some(g) = base {
+            self.oldest = g.oldest;
+            for i in keep..3 {
+                let start = (g.oldest + i) % 3 * n;
+                self.conv[start..][..n].copy_from_slice(&g.conv[start..][..n]);
+            }
+        }
+        self.oldest = (self.oldest + deltas.len()) % 3;
+        for (i, d) in deltas.iter().rev().take(keep).enumerate() {
+            let slot = (self.oldest + 2 - i) % 3;
+            self.conv[slot * n..][..n].copy_from_slice(&d.raw);
+        }
+        stats.gdp_conv_ns += start.elapsed().as_nanos();
+        let start = Instant::now();
+        let size = s.dk * s.dv;
+        let mut heads = vec![0.; s.heads * s.dv * deltas.len()];
+        self.state
+            .par_chunks_mut(size)
+            .zip(heads.par_chunks_mut(s.dv * deltas.len()))
+            .enumerate()
+            .for_each(|(h, (state, output))| {
+                for (t, ((delta, row), out)) in deltas
+                    .iter()
+                    .zip(mixed.chunks_exact(n))
+                    .zip(output.chunks_exact_mut(s.dv))
+                    .enumerate()
+                {
+                    if let Some(g) = base.filter(|_| t == 0) {
+                        for (dst, src) in state.iter_mut().zip(&g.state[h * size..]) {
+                            *dst = src * delta.decay[h]
+                        }
+                    } else {
+                        for v in &mut *state {
+                            *v *= delta.decay[h]
+                        }
+                    }
+                    let (qk, val) = row.split_at(4 * s.heads * s.dk);
+                    // One key or query at a time, with the original ordered dot.
+                    let mut tmp = [0.; crate::NANO.dk];
+                    let unit = |index: usize, dst: &mut [f32]| {
+                        let x = &qk[index * s.dk..][..s.dk];
+                        let r = (dot(x, x) + 1e-6).sqrt().recip();
+                        for (y, &v) in dst.iter_mut().zip(x) {
+                            *y = v * r;
+                        }
+                    };
+                    let key = &mut tmp[..s.dk];
+                    for i in 0..3 {
+                        let j = i * s.heads + h;
+                        unit(s.heads + j, key);
+                        project(state, key, out);
+                        for (d, v) in out.iter_mut().zip(&val[j * s.dv..]) {
+                            *d = (v - *d) * delta.beta[j]
+                        }
+                        reflect(state, key, out);
+                    }
+                    unit(h, key);
+                    project(state, key, out);
+                    for x in out {
+                        *x /= (s.dk as f32).sqrt()
+                    }
+                }
+            });
+        stats.gdp_scan_ns += start.elapsed().as_nanos();
+        let mut result = vec![vec![0.; s.heads * s.dv]; deltas.len()];
+        for (h, head) in heads.chunks_exact(s.dv * deltas.len()).enumerate() {
+            for (dst, src) in result.iter_mut().zip(head.chunks_exact(s.dv)) {
+                dst[h * s.dv..][..s.dv].copy_from_slice(src)
+            }
+        }
+        result
+    }
+}
+
+fn fixture() -> (Weights, Gdp, Vec<Delta>, Batch) {
+    let s = crate::NANO;
+    let n = s.heads * (4 * s.dk + 3 * s.dv);
+    let mut seed = 714u32;
+    let mut row = |len| {
+        (0..len)
+            .map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                seed as i32 as f32 / 2147483648.
+            })
+            .collect::<Row>()
+    };
+    let mut w = Weights::default();
+    w.v.insert("ssm_conv1d".into(), row(4 * n));
+    w.v.insert("ssm_norm".into(), row(s.heads * s.dv));
+    let base = Gdp {
+        conv: row(3 * n),
+        oldest: 2,
+        state: row(s.heads * s.dk * s.dv),
+    };
+    let deltas = (0..8)
+        .map(|_| {
+            let mut raw = row(n);
+            raw[..2].copy_from_slice(&[-0., 0.]);
+            Delta {
+                raw,
+                decay: row(s.heads).into_iter().map(|x| 0.9 + x * 0.09).collect(),
+                beta: row(3 * s.heads).into_iter().map(sig).collect(),
+            }
+        })
+        .collect();
+    let gate = (0..8).map(|_| row(s.heads * s.dv)).collect();
+    (w, base, deltas, gate)
+}
+
+fn old_gate(w: &Weights, y: &mut Batch, gate: &Batch) {
+    let dv = crate::NANO.dv;
+    for (out, g) in y.iter_mut().zip(gate) {
+        for (a, &v) in out.iter_mut().zip(g) {
+            *a *= v * sig(v);
+        }
+        for (o, scale) in out.chunks_mut(dv).zip(w.v["ssm_norm"].chunks(dv)) {
+            norm(o, scale, None);
+        }
+    }
+}
+
+fn same(a: &[f32], b: &[f32]) {
+    assert_eq!(a.len(), b.len());
+    for (i, (x, y)) in a.iter().zip(b).enumerate() {
+        assert_eq!(x.to_bits(), y.to_bits(), "word {i}");
+    }
+}
+fn same_bank(a: &Gdp, b: &Gdp) {
+    assert_eq!(a.oldest, b.oldest);
+    same(&a.conv, &b.conv);
+    same(&a.state, &b.state);
+}
+
+#[test]
+fn decode_and_replay_bits() {
+    let (w, base, deltas, gate) = fixture();
+    let s = crate::NANO;
+    let mut scratch = Gdp::default();
+    let mut heads = Row::new();
+    let mut stats = Stats::default();
+    for b in [8, 1, 6, 2, 4, 3] {
+        let d = &deltas[..b];
+        let mut reference = base.clone();
+        let mut expected = reference.unfused(&w, s, d, None, &mut stats);
+        old_gate(&w, &mut expected, &gate);
+        for source in [None, Some(&base)] {
+            if source.is_none() {
+                scratch.clone_from(&base);
+            } else {
+                scratch.state.fill(f32::NAN);
+                scratch.conv.fill(f32::NAN);
+            }
+            let mut y = gate[..b].to_vec();
+            scratch.decode(&w, s, d, source, Some(&y), &mut heads);
+            scatter_heads(&heads, s, &mut y);
+            for (out, want) in y.iter().zip(&expected) {
+                same(out, want);
+            }
+            same_bank(&scratch, &reference);
+        }
+        // The session tests exercise the zero-length bank swap. Replay
+        // every nonempty prefix into a bank containing rejected suffixes.
+        for keep in (1..=b).rev() {
+            let mut want = Gdp::default();
+            let outputs = want.unfused(&w, s, &d[..keep], Some(&base), &mut stats);
+            scratch.decode(&w, s, &d[..keep], Some(&base), None, &mut heads);
+            let mut rows = gate[..keep].to_vec();
+            scatter_heads(&heads, s, &mut rows);
+            for (out, expected) in rows.iter().zip(outputs) {
+                same(out, &expected);
+            }
+            same_bank(&scratch, &want);
+        }
+    }
+    scratch.decode(&w, s, &deltas, Some(&Gdp::default()), None, &mut heads);
+    let mut fresh = Gdp::default();
+    fresh.unfused(&w, s, &deltas, None, &mut stats);
+    same_bank(&scratch, &fresh);
+}
+
+#[test]
+#[ignore = "native release microbenchmark"]
+fn bench_decode_32_layers() {
+    use std::hint::black_box;
+    let (w, base, deltas, gate) = fixture();
+    let s = crate::NANO;
+    for b in [1, 4, 8] {
+        let mut banks = [vec![base.clone(); 32], vec![base.clone(); 32]];
+        let mut heads = Row::new();
+        let mut times = [Vec::new(), Vec::new()];
+        for round in 0..35 {
+            for i in [round % 2, 1 - round % 2] {
+                let mut y = gate[..b].to_vec();
+                let start = Instant::now();
+                for bank in &mut banks[i] {
+                    if i == 0 {
+                        let mut out =
+                            bank.unfused(&w, s, &deltas[..b], None, &mut Stats::default());
+                        old_gate(&w, &mut out, &gate);
+                        black_box(out);
+                    } else {
+                        bank.decode(&w, s, &deltas[..b], None, Some(&gate), &mut heads);
+                        scatter_heads(&heads, s, &mut y);
+                        black_box(&y);
+                    }
+                }
+                let ms = start.elapsed().as_secs_f64() * 1000.;
+                if round >= 4 {
+                    times[i].push(ms);
+                }
+            }
+        }
+        for (a, b) in banks[0].iter().zip(&banks[1]) {
+            same_bank(a, b);
+        }
+        let [before, after] = times.map(|mut v| {
+            v.sort_by(f64::total_cmp);
+            v[v.len() / 2]
+        });
+        eprintln!(
+            "B={b} before={before:.6} ms after={after:.6} ms speedup={:.4}x",
+            before / after
+        );
+    }
+}
+
+#[test]
+fn recycled_journal_bits() {
+    let (mut w, _, deltas, _) = fixture();
+    let s = crate::NANO;
+    let q = s.heads * s.dk;
+    w.v.insert("ssm_dt.bias".into(), vec![-0.94; s.heads]);
+    w.v.insert("ssm_a".into(), vec![-0.25; s.heads]);
+    let mut journal = Vec::new();
+    let [mut qb, mut kb, mut vb] = [Buffers::default(), Buffers::default(), Buffers::default()];
+    for b in [8, 1, 2, 3, 4, 6, 8] {
+        let mut inputs: [Batch; 5] = Default::default();
+        for d in &deltas[..b] {
+            let [queries, keys, values, a, beta] = &mut inputs;
+            for (dst, buf, src) in [
+                (queries, &mut qb, &d.raw[..q]),
+                (keys, &mut kb, &d.raw[q..4 * q]),
+                (values, &mut vb, &d.raw[4 * q..]),
+            ] {
+                let mut row = buf.output(1, src.len());
+                row.copy_from_slice(src);
+                dst.push(row);
+            }
+            a.push(d.decay.clone());
+            beta.push(d.beta.clone());
+        }
+        append_deltas(&w, &mut journal, inputs, &mut kb, &mut vb);
+        assert_eq!(journal.len(), b);
+        for (entry, d) in journal.drain(..).zip(&deltas) {
+            same(&entry.raw, &d.raw);
+            for (&v, &a) in entry.decay.iter().zip(&d.decay) {
+                let t = a - 0.94;
+                let expected = ((t.max(0.) + (-t.abs()).exp().ln_1p()) * -0.25).exp();
+                assert_eq!(v.to_bits(), expected.to_bits());
+            }
+            for (&v, &b) in entry.beta.iter().zip(&d.beta) {
+                assert_eq!(v.to_bits(), sig(b).to_bits());
+            }
+            qb.recycle(entry.raw);
+        }
+    }
+}

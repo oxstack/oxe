@@ -780,7 +780,6 @@ impl NemoSession {
             8
         }) {
             let mut journal = Journal::new();
-            journal.resize_with(40, Vec::new);
             if let Some(rows) = &mut self.graph.stats.trace {
                 rows.clear();
             }
@@ -1017,9 +1016,7 @@ impl NemoSession {
             draft_ms,
             verify_start,
         } = self.propose_with_tail(cache, token, proposal, room, tail)?;
-        self.window = None;
-
-        let mut journal = Journal::new();
+        let mut journal = self.window.take().map(|w| w.journal).unwrap_or_default();
         journal.resize_with(40, Vec::new);
         let verified = self
             .graph
@@ -1089,6 +1086,7 @@ impl NemoSession {
                 &mut self.scratch,
                 &self.bank,
                 &journal,
+                &mut self.graph.gdp_buffers,
                 keep,
             );
         }
@@ -1149,6 +1147,7 @@ impl NemoSession {
             &mut self.bank,
             &self.scratch,
             &w.journal,
+            &mut self.graph.gdp_buffers,
             keep,
         );
         self.last.clone_from(&w.hidden[keep - 1]);
