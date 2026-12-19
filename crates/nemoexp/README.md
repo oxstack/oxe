@@ -212,14 +212,9 @@ of schedules per session for each GDP/DSA and batch bucket (1, 2, 3–4,
 5–8). Each bucket tracks total prep and body wall time with EWMA weight
 0.2 and retries the other schedule every 64 observations.
 
-On Linux, `OXE_NEMO_SHORTCUT_LANE=1` enables overlap for one or two rows
-with four persistent workers on CPUs 8–11 and eight decode workers on
-0–7. With only CPUs 0–7 available the mixer uses 0–3 and the shortcut
-uses 4–7 during overlap. Larger batches and incompatible CPU layouts
-follow the ordinary overlap setting. Lane auto alone probes small batches.
-With overlap auto and the lane enabled, auto compares the ordinary
-schedule against lane overlap for small batches. Both settings default
-to off pending Yoga A/B measurements.
+With `OXE_NEMO_SPIN_POOL=1`, only plain single-row decode uses the sched
+team. Multi-session batches above one row, speculative verification and
+all prefill calls stay on Rayon.
 
 The trunk MoE wall counters cover disjoint intervals. In tiled prefill,
 `moe_prep_wall_ns` measures the router and latent-down join per tile.

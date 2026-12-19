@@ -1674,7 +1674,7 @@ fn compare_prefill(len: usize, baseline: usize, schedules: &[(usize, usize)]) {
                 len,
                 INITIAL_DEPTH,
                 Pools {
-                    lane: None,
+                    spin: None,
                     decode: compute_pool(&[], 2).unwrap(),
                     prefill: None,
                 },
@@ -2365,7 +2365,7 @@ fn overlap_model(
 ) -> Engine {
     let mut e = model(path, slots, mode);
     let shared = Arc::get_mut(&mut e.graph.shared).unwrap();
-    shared.lane = None;
+    shared.spin = None;
     shared.expert_overlap = if overlap { Mode::On } else { Mode::Off };
     shared.pool = Arc::new(
         rayon::ThreadPoolBuilder::new()
@@ -2488,21 +2488,10 @@ fn expert_overlap_mixed_cold_routes() {
             (bits(&last), logits.iter().map(bits).collect::<Vec<_>>())
         };
         let expected = run(&mut reference);
-        for (mode, lane, split) in [
-            (Mode::On, false, false),
-            (Mode::Auto, false, false),
-            (Mode::Off, true, false),
-            (Mode::Auto, true, false),
-            (Mode::On, true, true),
-        ] {
+        for mode in [Mode::On, Mode::Auto] {
             let mut e = overlap_model(dir.path(), Q8, 640, 8, false);
             let shared = Arc::get_mut(&mut e.graph.shared).unwrap();
             shared.expert_overlap = mode;
-            shared.lane = lane.then(|| Lane {
-                mode: Mode::On,
-                shortcut_pool: compute_pool(&[], 4).unwrap(),
-                mixer: split.then(|| compute_pool(&[], 4).unwrap()),
-            });
             assert_eq!(run(&mut e), expected);
             assert_overlap_state(&reference, &e);
         }
@@ -2983,7 +2972,7 @@ fn early_shortcut_matches_serial_prep_bits() {
                     batch,
                     INITIAL_DEPTH,
                     Pools {
-                        lane: None,
+                        spin: None,
                         decode: compute_pool(&[], 4).unwrap(),
                         prefill: None,
                     },
@@ -3940,12 +3929,28 @@ fn wave_a_greedy_and_sampled_rewind() {
         Pools {
             decode: compute_pool(&[], 2).unwrap(),
             prefill: None,
-            lane: None,
+            spin: None,
         },
     );
     assert!(spec.early_drop);
-    assert_eq!(spec.graph.shared.pool.install(crate::dispatch::workers), 2);
-    assert_eq!(spec.graph.shared.pool.current_num_threads(), 1);
+    assert_eq!(
+        spec.graph
+            .shared
+            .decode_pool(1)
+            .install(crate::dispatch::workers),
+        2
+    );
+    assert_eq!(spec.graph.shared.decode_pool(1).current_num_threads(), 1);
+    for rows in [2, 3, 8, 64, 512] {
+        let rayon = spec.graph.shared.decode_pool(rows);
+        assert_eq!(rayon.current_num_threads(), 2);
+        assert!(!rayon.install(crate::dispatch::has_team));
+    }
+    assert!(spec
+        .graph
+        .shared
+        .decode_pool(1)
+        .install(crate::dispatch::has_team));
     assert_eq!(spec.adaptive.as_ref().unwrap().rows(), 8192);
     spec.draft_conf = Some(0.); // Force all five probes irrespective of measured timing.
     let prompt = [1, 2, 3];

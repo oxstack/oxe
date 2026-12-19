@@ -2008,17 +2008,7 @@ fn moe(
             });
             (routes, latent, ns, ready, resident)
         };
-        if let Some(lane) = schedule.lane {
-            rayon::join(
-                || lane.shortcut_pool.install(shortcut),
-                || match &lane.mixer {
-                    Some(pool) => pool.install(mix_shared),
-                    None => mix_shared(),
-                },
-            )
-        } else {
-            rayon::join(shortcut, mix_shared)
-        }
+        rayon::join(shortcut, mix_shared)
     } else {
         let mix = || rayon::join(latent_down, mix_shared);
         // Launch hybrid misses before the mixer takes the pool.

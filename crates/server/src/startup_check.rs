@@ -221,10 +221,6 @@ const KNOWN: &[(&str, Kind)] = &[
         Kind::Word(&["0", "1", "auto", "true", "false", "on", "off"]),
     ),
     (
-        "OXE_NEMO_SHORTCUT_LANE",
-        Kind::Word(&["0", "1", "auto", "true", "false", "on", "off"]),
-    ),
-    (
         "OXE_NEMO_HMX_PREFILL",
         Kind::Word(&["0", "false", "off", "1", "true", "on", "emu"]),
     ),
