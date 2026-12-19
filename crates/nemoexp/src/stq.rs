@@ -1,0 +1,569 @@
+//! OXSTQ1 routed weights. Rates are in half bits per weight.
+use crate::{mxfp4, rotation, Result};
+use half::f16;
+use rayon::prelude::*;
+
+mod kernel;
+#[cfg(test)]
+use kernel::decode;
+pub use kernel::{dot, Rate};
+
+// One survivor for each of four interleaved coordinates. Strict comparison
+// preserves first-branch tie breaking on all three implementations.
+#[inline(always)]
+fn update(
+    x: &[f32; 4],
+    level: f32,
+    cost: &[f32; 4],
+    path: &[u32; 4],
+    code: u32,
+    best: &mut [f32; 4],
+    next: &mut [u32; 4],
+) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::*;
+        // SAFETY: SSE2 is baseline. Every slice spans exactly one unaligned vector.
+        unsafe {
+            let delta = _mm_sub_ps(_mm_loadu_ps(x.as_ptr()), _mm_set1_ps(level));
+            let score = _mm_add_ps(_mm_loadu_ps(cost.as_ptr()), _mm_mul_ps(delta, delta));
+            let old = _mm_loadu_ps(best.as_ptr());
+            let mask = _mm_castps_si128(_mm_cmplt_ps(score, old));
+            let candidate = _mm_or_si128(
+                _mm_loadu_si128(path.as_ptr().cast()),
+                _mm_set1_epi32(code as i32),
+            );
+            let kept = _mm_andnot_si128(mask, _mm_loadu_si128(next.as_ptr().cast()));
+            _mm_storeu_si128(
+                next.as_mut_ptr().cast(),
+                _mm_or_si128(kept, _mm_and_si128(mask, candidate)),
+            );
+            _mm_storeu_ps(best.as_mut_ptr(), _mm_min_ps(score, old));
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::*;
+        // SAFETY: NEON is baseline. Each input and destination has four lanes.
+        unsafe {
+            let delta = vsubq_f32(vld1q_f32(x.as_ptr()), vdupq_n_f32(level));
+            let score = vaddq_f32(vld1q_f32(cost.as_ptr()), vmulq_f32(delta, delta));
+            let old = vld1q_f32(best.as_ptr());
+            let mask = vcltq_f32(score, old);
+            let candidate = vorrq_u32(vld1q_u32(path.as_ptr()), vdupq_n_u32(code));
+            vst1q_u32(
+                next.as_mut_ptr(),
+                vbslq_u32(mask, candidate, vld1q_u32(next.as_ptr())),
+            );
+            vst1q_f32(best.as_mut_ptr(), vbslq_f32(mask, score, old));
+        }
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    for i in 0..4 {
+        let delta = x[i] - level;
+        let score = cost[i] + delta * delta;
+        if score < best[i] {
+            best[i] = score;
+            next[i] = path[i] | code;
+        }
+    }
+}
+
+// Four independent paths in parallel. The low bit of each branch selects
+// the destination state. Store both survivor paths as eight packed nibbles.
+fn search(rate: Rate, x: &[f32; 32], scale: f32, w: &mut [u8], row: usize) {
+    let lut = rate.levels().map(|v| v as f32 * scale);
+    let mut cost = [[0.; 4], [f32::INFINITY; 4]];
+    let mut path = [[0u32; 4]; 2];
+    for t in 0..8 {
+        let mut best = [[f32::INFINITY; 4]; 2];
+        let mut next = [[0u32; 4]; 2];
+        for q in 0..if rate.wide(t) { 8 } else { 4 } {
+            for prev in 0..2 {
+                let d = q & 1;
+                update(
+                    &x.as_chunks::<4>().0[t],
+                    lut[2 * q + prev],
+                    &cost[prev],
+                    &path[prev],
+                    (q as u32) << (4 * t),
+                    &mut best[d],
+                    &mut next[d],
+                );
+            }
+        }
+        cost = best;
+        path = next;
+    }
+    for lane in 0..4 {
+        let p = path[usize::from(cost[1][lane] < cost[0][lane])][lane];
+        let i = row * 4 + lane;
+        for t in 0..8 {
+            let q = (p >> (4 * t)) as u8 & 7;
+            w[i + 16 * (t / 4)] |= (q & 3) << (2 * (t % 4));
+            match rate {
+                Rate::TwoAndHalf if t % 2 == 1 => {
+                    w[32 + i % 8] |= (q >> 2) << (t / 2 + 4 * (i / 8))
+                }
+                Rate::Three => w[32 + i] |= (q >> 2) << t,
+                _ => {}
+            }
+        }
+    }
+}
+
+fn expand(src: &[u8], dst: &mut [f32]) {
+    for (b, y) in src
+        .as_chunks::<17>()
+        .0
+        .iter()
+        .zip(dst.as_chunks_mut::<32>().0)
+    {
+        for (j, v) in y.iter_mut().enumerate() {
+            *v = mxfp4::dequant(b[0], (b[1 + j % 16] >> (4 * (j / 16))) & 15);
+        }
+    }
+}
+
+fn pack_matrix(rate: Rate, src: &[u8], cols: usize) -> Result<Vec<u8>> {
+    let mut result = vec![0; src.len() / 17 / 16 * rate.tile()];
+    let stride = cols / 32 * 17;
+    result
+        .par_chunks_mut(cols / 128 * rate.tile())
+        .zip(src.par_chunks(4 * stride))
+        .try_for_each(|(tiles, rows)| -> Result<()> {
+            for (r, row) in rows.chunks_exact(stride).enumerate() {
+                let mut x = [0.; crate::NANO.hidden];
+                let x = &mut x[..cols];
+                expand(row, x);
+                rotation::rotate(x);
+                for (tile, values) in tiles
+                    .chunks_exact_mut(rate.tile())
+                    .zip(x.as_chunks::<128>().0)
+                {
+                    let rms = (values.iter().map(|v| v * v).sum::<f32>() / 128.).sqrt();
+                    let scale = f16::from_f32(rms / 42.);
+                    if !scale.is_finite() {
+                        return Err("invalid STQ weight scale".into());
+                    }
+                    tile[2 * r..2 * r + 2].copy_from_slice(&scale.to_le_bytes());
+                    for (block, v) in tile[8..]
+                        .chunks_exact_mut(rate.bytes())
+                        .zip(values.as_chunks::<32>().0)
+                    {
+                        search(rate, v, scale.to_f32(), block, r);
+                    }
+                }
+            }
+            Ok(())
+        })?;
+    Ok(result)
+}
+
+#[inline(always)]
+fn accumulate(sum: &mut [f32; 4], dots: &[i32; 4], scales: &[f32; 4], factor: f32) {
+    #[cfg(all(target_arch = "aarch64", not(feature = "portable-stq")))]
+    {
+        use std::arch::aarch64::*;
+        // SAFETY: baseline NEON, exactly four lanes per array. Preserve
+        // both rounded multiplies before adding to the running sum.
+        unsafe {
+            let d = vcvtq_f32_s32(vld1q_s32(dots.as_ptr()));
+            let w = vmulq_f32(d, vld1q_f32(scales.as_ptr()));
+            let result = vaddq_f32(vld1q_f32(sum.as_ptr()), vmulq_n_f32(w, factor));
+            vst1q_f32(sum.as_mut_ptr(), result);
+        }
+    }
+    #[cfg(any(not(target_arch = "aarch64"), feature = "portable-stq"))]
+    for r in 0..4 {
+        sum[r] += (dots[r] as f32 * scales[r]) * factor;
+    }
+}
+
+struct Scratch {
+    rows: Vec<f32>,
+    q: Vec<[i8; 32]>,
+    factors: Vec<f32>,
+    outputs: Vec<f32>,
+}
+impl Scratch {
+    fn new() -> Self {
+        let n = 8 * crate::NANO.hidden;
+        Self {
+            rows: vec![0.; n],
+            q: vec![[0; 32]; n / 32],
+            factors: vec![0.; n / 32],
+            outputs: vec![0.; 80 * crate::NANO.latent],
+        }
+    }
+    fn project(&mut self, rate: Rate, w: &[u8], cols: usize, m: usize) {
+        // Specialize the scale/reduction loop once per projection.
+        match m {
+            1 => self.project_rows::<1>(rate, w, cols),
+            4 => self.project_rows::<4>(rate, w, cols),
+            8 => self.project_rows::<8>(rate, w, cols),
+            _ => unreachable!("unsupported STQ batch"),
+        }
+    }
+    fn project_rows<const M: usize>(&mut self, rate: Rate, w: &[u8], cols: usize) {
+        let rows = w.len() / rate.tile() * 4 * 128 / cols;
+        for a in 0..M {
+            let x = &mut self.rows[a * cols..][..cols];
+            rotation::rotate(x);
+            for (j, v) in x.as_chunks::<32>().0.iter().enumerate() {
+                let k = j * M + a;
+                let q = crate::q8::Block::quant(v);
+                self.factors[k] = q.scale;
+                self.q[k] = q.values;
+            }
+        }
+        for (i, group) in w.chunks_exact(cols / 128 * rate.tile()).enumerate() {
+            let mut sum = [[0.; 4]; M];
+            for (j, tile) in group.chunks_exact(rate.tile()).enumerate() {
+                let scales: [f32; 4] = std::array::from_fn(|r| {
+                    f16::from_le_bytes([tile[2 * r], tile[2 * r + 1]]).to_f32()
+                });
+                for (b, block) in tile[8..].chunks_exact(rate.bytes()).enumerate() {
+                    let mut dots = [[0; 4]; M];
+                    let offset = (j * 4 + b) * M;
+                    dot(rate, block, &self.q[offset..][..M], &mut dots);
+                    for a in 0..M {
+                        accumulate(&mut sum[a], &dots[a], &scales, self.factors[offset + a]);
+                    }
+                }
+            }
+            for (a, v) in sum.iter().enumerate() {
+                self.rows[a * rows + i * 4..][..4].copy_from_slice(v);
+            }
+        }
+    }
+    fn expert(&mut self, rate: Rate, w: &[u8], cols: usize, hidden: usize, m: usize) {
+        let (up, down) = w.split_at(w.len() / 2);
+        self.project(rate, up, cols, m);
+        for x in &mut self.rows[..hidden * m] {
+            *x = mxfp4::squared_relu(*x);
+        }
+        self.project(rate, down, hidden, m);
+    }
+}
+
+use crate::{
+    weights::{Files, Plan},
+    NANO,
+};
+use std::{
+    fs::File,
+    io::{Read, Seek, SeekFrom, Write},
+    os::unix::fs::FileExt,
+    path::Path,
+};
+
+const MAGIC: &[u8] = b"OXSTQ1\0\x01";
+const WEIGHTS: usize = 2 * NANO.latent * NANO.hidden;
+const KEYS: usize = 41 * NANO.experts;
+fn length(rate: Rate) -> usize {
+    WEIGHTS / 512 * rate.tile()
+}
+fn keys(plan: &Plan) -> impl Iterator<Item = usize> + '_ {
+    plan.blocks
+        .iter()
+        .enumerate()
+        .flat_map(|(b, (_, w))| (0..w.experts.len()).map(move |i| b * NANO.experts + i))
+}
+
+#[derive(Clone, Copy)]
+pub enum Target {
+    Uniform(Rate),
+    MixedQuarter,
+    MixedHalf,
+}
+fn allocation(target: Target, scores: &mut [(usize, f64)]) -> Vec<Rate> {
+    let mut rates = vec![Rate::Two; KEYS];
+    if let Target::Uniform(r) = target {
+        rates.fill(r);
+    } else {
+        scores.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        for &(k, _) in scores.iter().take(
+            scores.len()
+                / if matches!(target, Target::MixedQuarter) {
+                    4
+                } else {
+                    2
+                },
+        ) {
+            rates[k] = Rate::Three;
+        }
+    }
+    rates
+}
+fn energy(raw: &[u8]) -> f64 {
+    let mut x = [0.; 32];
+    raw.as_chunks::<17>()
+        .0
+        .iter()
+        .map(|b| {
+            expand(b, &mut x);
+            x.iter().map(|v| (*v as f64).powi(2)).sum::<f64>()
+        })
+        .sum()
+}
+fn encode(raw: &[u8], rate: Rate, cols: usize, hidden: usize) -> Result<Vec<u8>> {
+    let (up, down) = raw.split_at(raw.len() / 2);
+    let mut out = pack_matrix(rate, up, cols)?;
+    out.extend(pack_matrix(rate, down, hidden)?);
+    Ok(out)
+}
+
+// Fixed checkpoint-derived record count and order. No untrusted sizes or offsets.
+fn header(plan: &Plan) -> Vec<u8> {
+    let mut h = MAGIC.to_vec();
+    h.extend(plan.checkpoint_fingerprint);
+    h
+}
+/// Stream a Nano GGUF or safetensors checkpoint to a new local pack.
+/// Mixed targets rank experts by energy in a separate bounded pass.
+pub fn convert(checkpoint: &Path, output: &Path, target: Target) -> Result<()> {
+    let plan = Files::stq_source(checkpoint)?;
+    let source = |k: usize| plan.blocks[k / NANO.experts].1.experts[k % NANO.experts].raw();
+    write_pack(&plan, output, target, source)
+}
+
+fn write_pack(
+    plan: &Plan,
+    output: &Path,
+    target: Target,
+    source: impl Fn(usize) -> Result<Vec<u8>>,
+) -> Result<()> {
+    let mut scores = Vec::new();
+    if !matches!(target, Target::Uniform(_)) {
+        for k in keys(plan) {
+            scores.push((k, energy(&source(k)?)));
+        }
+    }
+    let rates = allocation(target, &mut scores);
+    let mut h = header(plan);
+    let mut tmp = tempfile::NamedTempFile::new_in(output.parent().unwrap_or(Path::new(".")))
+        .map_err(io_error)?;
+    tmp.seek(SeekFrom::Start(
+        (h.len() + 33 * keys(plan).count() + 32) as u64,
+    ))
+    .map_err(io_error)?;
+    for k in keys(plan) {
+        let rate = rates[k];
+        let packed = encode(&source(k)?, rate, NANO.latent, NANO.hidden)?;
+        h.push(rate as u8);
+        h.extend(blake3::hash(&packed).as_bytes());
+        tmp.write_all(&packed).map_err(io_error)?;
+    }
+    h.extend(blake3::hash(&h).as_bytes());
+    tmp.rewind().map_err(io_error)?;
+    tmp.write_all(&h).map_err(io_error)?;
+    tmp.as_file().sync_all().map_err(io_error)?;
+    tmp.persist_noclobber(output).map_err(|e| e.to_string())?;
+    Ok(())
+}
+fn io_error(e: std::io::Error) -> String {
+    e.to_string()
+}
+
+struct Entry {
+    offset: u64,
+    rate: Rate,
+    hash: [u8; 32],
+    resident: Option<usize>,
+}
+pub(crate) struct Store {
+    file: File,
+    entries: Vec<Option<Entry>>,
+    scratch: Scratch,
+    fifo: std::collections::VecDeque<(usize, usize)>,
+    cursor: usize,
+    used: usize,
+    mean: usize,
+    count: usize,
+}
+impl Store {
+    pub(crate) fn open(path: &Path, plan: &mut Plan) -> Result<Self> {
+        let mut file = File::open(path).map_err(io_error)?;
+        let count = keys(plan).count();
+        let mut h = vec![0; 40 + 33 * count];
+        let mut checksum = [0; 32];
+        file.read_exact(&mut h).map_err(io_error)?;
+        file.read_exact(&mut checksum).map_err(io_error)?;
+        if count == 0 || !h.starts_with(&header(plan)) || blake3::hash(&h).as_bytes() != &checksum {
+            return Err("invalid OXSTQ1 header or checkpoint".into());
+        }
+        let mut entries: Vec<_> = (0..KEYS).map(|_| None).collect();
+        let start = h.len() + 32;
+        let mut offset = start;
+        for (k, item) in keys(plan).zip(h[40..].as_chunks::<33>().0) {
+            let rate = match item[0] {
+                4 => Rate::Two,
+                5 => Rate::TwoAndHalf,
+                6 => Rate::Three,
+                _ => return Err("invalid STQ rate".into()),
+            };
+            entries[k] = Some(Entry {
+                offset: offset as u64,
+                rate,
+                hash: item[1..].try_into().unwrap(),
+                resident: None,
+            });
+            offset = offset
+                .checked_add(length(rate))
+                .ok_or("STQ size overflow")?;
+        }
+        if file.metadata().map_err(io_error)?.len() != offset as u64 {
+            return Err("wrong OXSTQ1 length".into());
+        }
+        let mut hash = blake3::Hasher::new();
+        hash.update(&plan.fingerprint);
+        hash.update(&checksum);
+        plan.fingerprint = *hash.finalize().as_bytes();
+        Ok(Self {
+            file,
+            entries,
+            scratch: Scratch::new(),
+            fifo: std::collections::VecDeque::with_capacity(count),
+            cursor: 0,
+            used: 0,
+            mean: (offset - start).div_ceil(count),
+            count,
+        })
+    }
+    pub(crate) fn payload_bytes(&self) -> usize {
+        self.mean * self.count
+    }
+    pub(crate) fn capacity(&self, bytes: usize) -> usize {
+        (bytes / self.mean).min(self.count)
+    }
+    pub(crate) fn unused(&self, bytes: usize) -> u64 {
+        (bytes.min(self.payload_bytes()) - self.used) as u64
+    }
+    pub(crate) fn clear(&mut self) {
+        for (k, _) in self.fifo.drain(..) {
+            self.entries[k].as_mut().unwrap().resident = None;
+        }
+        self.cursor = 0;
+        self.used = 0;
+    }
+    // FIFO byte ring. A wrap can leave a short unused suffix. Evict all
+    // overlapping records before reading so a failed read cannot publish data.
+    fn fetch(&mut self, k: usize, arena: &mut [u8]) -> Result<(Rate, usize)> {
+        let entry = self.entries[k].as_ref().ok_or("missing STQ expert")?;
+        let rate = entry.rate;
+        if let Some(pos) = entry.resident {
+            return Ok((rate, pos));
+        }
+        let size = length(rate);
+        if size > arena.len() {
+            return Err("short STQ arena".into());
+        }
+        if self.cursor > usize::MAX - 2 * arena.len() {
+            self.clear();
+        }
+        let mut pos = self.cursor % arena.len();
+        if pos + size > arena.len() {
+            self.cursor += arena.len() - pos;
+            pos = 0;
+        }
+        while let Some(&(old, at)) = self.fifo.front() {
+            if self.cursor + size - at <= arena.len() {
+                break;
+            }
+            let e = self.entries[old].as_mut().unwrap();
+            self.used -= length(e.rate);
+            e.resident = None;
+            self.fifo.pop_front();
+        }
+        let e = self.entries[k].as_mut().unwrap();
+        let dst = &mut arena[pos..pos + size];
+        self.file.read_exact_at(dst, e.offset).map_err(io_error)?;
+        if blake3::hash(dst).as_bytes() != &e.hash
+            || dst.chunks_exact(e.rate.tile()).any(|t| {
+                t[..8]
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .any(|v| !f16::from_le_bytes([v[0], v[1]]).is_finite())
+            })
+        {
+            return Err("corrupt STQ expert".into());
+        }
+        self.fifo.push_back((k, self.cursor));
+        self.cursor += size;
+        self.used += size;
+        e.resident = Some(pos);
+        Ok((rate, pos))
+    }
+}
+impl Store {
+    pub(crate) fn run(
+        &mut self,
+        arena: &mut [u8],
+        block: usize,
+        ids: &[usize],
+        weights: &[f32],
+        latent: &[crate::Row],
+        sum: &mut [crate::Row],
+    ) -> Result<()> {
+        for (batch, x) in latent.chunks(8).enumerate() {
+            let start = batch * 80;
+            let group = &ids[start..][..x.len() * 10];
+            let mut order: [usize; 80] = std::array::from_fn(|i| i);
+            let order = &mut order[..group.len()];
+            order.sort_unstable_by_key(|&i| group[i]);
+            for ranks in order.chunk_by(|&i, &j| group[i] == group[j]) {
+                let k = block * NANO.experts + group[ranks[0]];
+                let (rate, pos) = self.fetch(k, arena)?;
+                let mut remaining = ranks;
+                while !remaining.is_empty() {
+                    let m = match remaining.len() {
+                        8 => 8,
+                        4.. => 4,
+                        _ => 1,
+                    };
+                    let (lanes, rest) = remaining.split_at(m);
+                    remaining = rest;
+                    let s = &mut self.scratch;
+                    for (dst, &i) in s
+                        .rows
+                        .as_chunks_mut::<{ NANO.latent }>()
+                        .0
+                        .iter_mut()
+                        .zip(lanes)
+                    {
+                        dst.copy_from_slice(&x[i / 10]);
+                    }
+                    s.expert(
+                        rate,
+                        &arena[pos..pos + length(rate)],
+                        NANO.latent,
+                        NANO.hidden,
+                        m,
+                    );
+                    for (row, &i) in s.rows.as_chunks::<{ NANO.latent }>().0.iter().zip(lanes) {
+                        s.outputs[i * NANO.latent..][..NANO.latent].copy_from_slice(row);
+                    }
+                }
+            }
+            for (i, row) in self
+                .scratch
+                .outputs
+                .as_chunks::<{ NANO.latent }>()
+                .0
+                .iter()
+                .take(group.len())
+                .enumerate()
+            {
+                for (dst, v) in sum[batch * 8 + i / 10].iter_mut().zip(row) {
+                    *dst += weights[start + i] * v;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;
