@@ -59,15 +59,17 @@ impl Controller {
         (self.trials > 0.).then(|| self.hits / self.trials)
     }
 
-    pub fn next(&mut self) -> usize {
-        let Some(p) = self.acceptance() else { return 3 };
+    pub fn next(&mut self, max: usize) -> usize {
+        let Some(p) = self.acceptance() else {
+            return max;
+        };
         if p >= 0.65 {
-            return 3;
+            return max;
         }
         let mut best = 0;
         let mut rate = 1. / self.cost(0);
         let mut expected = 1.;
-        for d in 1..=if p < 0.35 { 1 } else { 3 } {
+        for d in 1..=if p < 0.35 { 1 } else { max } {
             expected += p.powi(d as i32);
             let candidate = expected / (self.cost(d) + self.draft * d as f64);
             if candidate > rate {
@@ -96,17 +98,43 @@ fn conditional_depth_and_recovery() {
     for i in 0..4 {
         c.observe(i + 1, 33. + 5. * i as f64, i, i as f64, i, 0);
     }
-    assert_eq!([c.next(), c.next(), c.next(), c.next()], [0, 0, 0, 1]);
+    assert_eq!([c.next(3), c.next(3), c.next(3), c.next(3)], [0, 0, 0, 1]);
     for _ in 0..10 {
         c.observe(4, 48., 3, 3., 3, 3);
     }
-    assert_eq!(c.next(), 3);
+    assert_eq!(c.next(3), 3);
     let mut c = Controller::default();
     c.observe(4, 48., 3, 3., 3, 1);
     assert_eq!(c.acceptance(), Some(0.5));
-    assert_eq!(c.next(), 2);
+    assert_eq!(c.next(3), 2);
     c.observe(1, 20., 0, 0., 0, 0);
     c.observe(2, 40., 1, 1., 0, 0);
     c.observe(3, 47., 2, 2., 0, 0);
-    assert_eq!(c.next(), 0);
+    assert_eq!(c.next(3), 0);
+}
+
+pub(super) fn parse_max(value: Option<&str>) -> crate::Result<usize> {
+    match value {
+        None => Ok(super::INITIAL_DEPTH),
+        Some(v) => v
+            .parse()
+            .ok()
+            .filter(|d| (1..=7).contains(d))
+            .ok_or_else(|| "invalid OXE_NEMO_MTP_MAX_DEPTH (expected 1..=7)".into()),
+    }
+}
+
+#[test]
+fn depth_bounds() {
+    assert_eq!(parse_max(None).unwrap(), 3);
+    for d in 1..=7 {
+        assert_eq!(parse_max(Some(&d.to_string())).unwrap(), d);
+        let mut c = Controller::default();
+        assert_eq!(c.next(d), d);
+        c.observe(d + 1, 20., d, 1., d, d);
+        assert_eq!(c.next(d), d);
+    }
+    for invalid in ["0", "8", "bad"] {
+        assert!(parse_max(Some(invalid)).is_err());
+    }
 }

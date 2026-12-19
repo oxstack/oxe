@@ -871,7 +871,7 @@ fn settle(e: &mut Engine, p: Pending, keep: usize) -> Result<()> {
             &e.bank,
             &p.journal,
             &mut e.graph.gdp_buffers,
-            keep,
+            0..keep,
         );
     }
     if keep > 0 {
