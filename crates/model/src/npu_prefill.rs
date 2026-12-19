@@ -3887,8 +3887,10 @@ fn swiglu_down_blobs_ok(gate_up: &NpuLinear, down: &NpuLinear, limit: usize) -> 
 /// fits `vtcm_bytes`.
 /// - 3-pass (`!cfg.two_pass`): caps `k_blk <= 512` (`512 * 127 * 127 = 8,258,048 < 2^23`) so
 ///   signed 24-bit HMX readouts are mathematically wrap-proof on correlated rows.
-/// - 2-pass (`cfg.two_pass && cfg.fwht64`): prefers larger K-blocks (`2048`/`1792`/`1024`) for
-///   64-wide HVX combine efficiency, falling back cleanly to `cfg.k_blk` (default `512`).
+/// - 2-pass with FWHT64 caps automatic selection at 1536, the largest verified fast
+///   block on v73 (8 MiB VTCM). 2048 hit an 8.2x UDMA wait cliff. At 1792 a raw
+///   64-row FP16 slab takes 224 KiB vs 192 KiB at 1536 (two buffers). Both fit,
+///   but 1792 has no verified UDMA timing.
 #[expect(clippy::manual_is_multiple_of)]
 fn pick_w8a8_k_blk(
     k: usize,
@@ -3912,21 +3914,14 @@ fn pick_w8a8_k_blk(
     } else {
         flags |= oxn::W8A8_F_YCOL;
     }
-    let mut cands = [0u32; 4];
-    let n_cands = if cfg.two_pass && cfg.fwht64 {
-        cands[0] = 2048;
-        cands[1] = 1792;
-        cands[2] = 1024;
-        cands[3] = cfg.k_blk;
-        4
+    let cands: &[u32] = if cfg.two_pass && cfg.fwht64 {
+        &[1536, 1024, 768, 512, 256]
     } else if !cfg.two_pass {
-        cands[0] = cfg.k_blk.min(512);
-        1
+        &[cfg.k_blk.min(512)]
     } else {
-        cands[0] = cfg.k_blk;
-        1
+        &[cfg.k_blk.min(1536)]
     };
-    for &kb in &cands[..n_cands] {
+    for &kb in cands {
         if kb == 0
             || kb % 64 != 0
             || kb > oxn::W8A8_MAX_K_BLK
@@ -15748,6 +15743,30 @@ mod tests {
     }
 
     #[test]
+    fn w8a8_two_pass_k_blk_stays_within_v73_measured_range() {
+        let cfg = oxn::wfmt::parse_w8a8_env(Some("2pass"));
+        for (k, expected) in [
+            (2048, 1024),
+            (3072, 1536),
+            (4096, 1024),
+            (6144, 1536),
+            (8192, 1024),
+            (10752, 1536),
+        ] {
+            for swiglu in [false, true] {
+                assert_eq!(
+                    pick_w8a8_k_blk(k, k, cfg, 8 << 20, swiglu),
+                    Some(expected),
+                    "K={k}, swiglu={swiglu}"
+                );
+            }
+        }
+        // Chunk divisibility and the VTCM budget can each force a smaller block.
+        assert_eq!(pick_w8a8_k_blk(3072, 768, cfg, 8 << 20, false), Some(768));
+        assert_eq!(pick_w8a8_k_blk(6144, 6144, cfg, 1 << 20, true), Some(1024));
+    }
+
+    #[test]
     fn v0515_wave11b_w8a8_swiglu_down_dualpipe_parity() {
         use crate::engine::{Engine, EngineConfig};
         use crate::testkit::GgufWriter;
@@ -15757,8 +15776,6 @@ mod tests {
         // 1. Verify Wave 11B `k_blk` selection:
         //    - 3-pass (`safe_auto`: `two_pass = false`) caps `k_blk = 512` for mathematical 24-bit
         //      HMX wrap-safety (`512 * 127 * 127 < 2^23`) even when FWHT-64 is enabled!
-        //    - 2-pass (`two_pass = true, fwht64 = true`) picks larger `1024`/`1792`/`2048` blocks
-        //      and steps down cleanly on 1 MiB VTCM.
         let safe_auto = oxn::wfmt::W8a8Config::safe_auto();
         assert_eq!(
             pick_w8a8_k_blk(3072, 3072, safe_auto, 8 << 20, true),
@@ -15772,30 +15789,6 @@ mod tests {
             pick_w8a8_k_blk(2048, 2048, safe_auto, 8 << 20, true),
             Some(512)
         );
-        let two_pass_fwht = oxn::wfmt::W8a8Config {
-            two_pass: true,
-            ..safe_auto
-        };
-        assert_eq!(
-            pick_w8a8_k_blk(3072, 3072, two_pass_fwht, 8 << 20, true),
-            Some(1024)
-        );
-        assert_eq!(
-            pick_w8a8_k_blk(10752, 10752, two_pass_fwht, 8 << 20, false),
-            Some(1792)
-        );
-        assert_eq!(
-            pick_w8a8_k_blk(6144, 6144, two_pass_fwht, 8 << 20, false),
-            Some(2048)
-        );
-        assert_eq!(
-            pick_w8a8_k_blk(2048, 2048, two_pass_fwht, 8 << 20, true),
-            Some(2048)
-        );
-        assert_eq!(
-            pick_w8a8_k_blk(8192, 8192, two_pass_fwht, 8 << 20, false),
-            Some(2048)
-        );
         let nofwht = oxn::wfmt::W8a8Config {
             fwht64: false,
             two_pass: true,
@@ -15804,11 +15797,6 @@ mod tests {
         assert_eq!(
             pick_w8a8_k_blk(2048, 2048, nofwht, 8 << 20, true),
             Some(512)
-        );
-        // 1 MiB VTCM cannot fit `k_blk=2048` prep scratch (~1.16 MiB) -> steps down to 1024.
-        assert_eq!(
-            pick_w8a8_k_blk(2048, 2048, two_pass_fwht, 1 << 20, true),
-            Some(1024)
         );
 
         let dir =
