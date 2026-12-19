@@ -36,7 +36,7 @@ impl Gdp {
         mixed.par_chunks_mut(n).enumerate().for_each(|(t, row)| {
             let input = [t, t + 1, t + 2, t + 3].map(history);
             row.par_chunks_mut(512).enumerate().for_each(|(i, block)| {
-                conv_row(input.map(|r| &r[i * 512..]), &kernel[i * 2048..], block);
+                conv_reference(input.map(|r| &r[i * 512..]), &kernel[i * 2048..], block);
             });
         });
         // A speculative scratch bank may contain unrelated history. Copy
@@ -136,7 +136,7 @@ fn fixture() -> (Weights, Gdp, Vec<Delta>, Batch) {
         oldest: 2,
         state: row(s.heads * s.dk * s.dv),
     };
-    let deltas = (0..8)
+    let deltas = (0..24)
         .map(|_| {
             let mut raw = row(n);
             raw[..2].copy_from_slice(&[-0., 0.]);
@@ -147,7 +147,7 @@ fn fixture() -> (Weights, Gdp, Vec<Delta>, Batch) {
             }
         })
         .collect();
-    let gate = (0..8).map(|_| row(s.heads * s.dv)).collect();
+    let gate = (0..24).map(|_| row(s.heads * s.dv)).collect();
     (w, base, deltas, gate)
 }
 
@@ -183,7 +183,7 @@ fn decode_and_replay_bits() {
     let mut heads = Row::new();
     let mut stats = Stats::default();
     let mut seed = Gdp::default();
-    for b in [8, 1, 6, 2, 4, 3, 5, 7] {
+    for b in [24, 16, 8, 1, 6, 2, 4, 3, 5, 7] {
         let d = &deltas[..b];
         let mut reference = base.clone();
         let mut expected = reference.unfused(&w, s, d, None, &mut stats);
@@ -298,7 +298,7 @@ fn recycled_journal_bits() {
     w.v.insert("ssm_a".into(), vec![-0.25; s.heads]);
     let mut journal = Vec::new();
     let [mut qb, mut kb, mut vb] = [Buffers::default(), Buffers::default(), Buffers::default()];
-    for b in [8, 1, 2, 3, 4, 6, 8] {
+    for b in [24, 16, 8, 1, 2, 3, 4, 6, 8] {
         let mut inputs: [Batch; 5] = Default::default();
         for d in &deltas[..b] {
             let [queries, keys, values, a, beta] = &mut inputs;

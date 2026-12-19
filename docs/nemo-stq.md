@@ -12,7 +12,7 @@ cargo run --release --locked -p nemoexp --bin nemo_stq_pack -- /models/nano /mod
 
 Start the server with the original checkpoint and append `:fast` to the model name in the request. To select a different file, set `OXE_NEMO_STQ_PATH=/models/custom.oxstq` in the server or `oxe serve` environment. An explicit path takes precedence. An absent sibling leaves `:fast` on MXFP4. A missing explicit file or an invalid selected pack fails the fast request. The server validates the header, checkpoint identity, rates and derived file length before generation. It checks each payload against its BLAKE3 digest on a cache miss, so a corrupt expert can fail a stream in progress. Restart the server to replace a loaded pack.
 
-The first `:fast` request reserves 4 MiB for metadata and scratch. Decode borrows budget from the MXFP4 expert cache, keeping at least 80 MXFP4 slots for prefill. Consecutive fast requests can reuse the STQ ring. KV growth or a strict or turbo request can reclaim it. The server keeps the strict checkpoint identity and limits strict reuse and disk persistence to the untainted prefix.
+The first `:fast` request reserves 4 MiB for fixed metadata and scratch plus worker panels and buffers for up to 25 decode or verification rows. Decode borrows budget from the MXFP4 expert cache, keeping at least 80 MXFP4 slots for prefill. Consecutive fast requests can reuse the STQ ring. KV growth or a strict or turbo request can reclaim it. The server keeps the strict checkpoint identity and limits strict reuse and disk persistence to the untainted prefix.
 
 Read the Nano request log for `stq_format` (`oxstq1` or `oxstq2`), `stq_capacity_estimate`, `stq_resident`, `stq_routes` and `stq_misses`. Routes and misses count only STQ work in this request, including draft and verification. A loaded format with zero routes indicates no STQ execution.
 
@@ -28,6 +28,17 @@ Choose `2`, `2.5` or `3` for uniform payload rates. Use `2.25` or `mixed-2.5` to
 
 Open with `nemoexp::Engine::open_stq(checkpoint, pack, context, available_bytes)`. The base checkpoint supplies all other weights under the existing dense policy. The pack is tied to the same checkpoint identity as the Nano loader, including canonical paths and file metadata. Moving or touching checkpoint files may require repacking. A distinct plan fingerprint separates snapshots. This standalone API uses STQ throughout the local session. It bypasses MXFP4 sidecars and rejects MXFP4 warmup hints and profiles.
 
+## Pack a survey
+
+Run both commands against the same unchanged checkpoint. Choose unused output paths and leave `OXE_NEMO_PACK_CACHE` unset.
+
+```sh
+cargo run --release --locked -p nemoexp --bin nemo_xray -- model.gguf --output xray_profile.json
+cargo run --release --locked -p nemoexp --bin nemo_stq_pack -- --format stq2 --xray-profile xray_profile.json model.gguf mixed.oxstq
+```
+
+The profile replaces the positional rate. Version 1 must match the checkpoint fingerprint and list each routed block and expert exactly once, including MTP block 40. The packer checks both the bucket and its numeric `bpw` before encoding. High uses 3.0, SafeUnknown uses 2.5 and ForeignSpecialist uses 2.0. All experts remain present. Use `--format stq1` for the same allocation with dense down projections. The survey guides lossy compression. Test quality on your own workload before switching packs.
+
 ## Sparse down projection with OXSTQ2
 
 Pass `--format stq2` to the same packer at any of the rates above. The default remains `stq1`. An external profile can supply a rate per (block, expert) through `stq::convert_with_rates`. Include the MTP block in that mapping.
@@ -38,9 +49,9 @@ Packing rotates each column by R = H D. Every expert uses the same signs, so the
 
 The column packer alternates the sign of the FP16 scale by hidden channel. The initial trellis state limits the first step to even LUT indices, which have an asymmetric range. Using the same orientation for every column can give the reconstruction error a common component that accumulates under nonnegative squared ReLU. A negative scale mirrors the reconstruction levels during both search and decoding. This uses the existing scale field and leaves the rotation and kernel unchanged. Existing positive-scale packs remain readable. Repack to use the new orientation.
 
-Workers scan the union of active channels for each routed expert across up to eight tokens. Only active columns are decoded, with FP32 fused accumulation for the participating rows. A cache miss still reads and verifies the entire expert. The final reduction follows route order and applies the inverse once per token. Ten preallocated workers each hold eight hidden and output rows plus Q8 input scratch. Set `OXE_ASM_KERNELS=off` at build time to disable assembly.
+Workers scan the union of active channels for each routed expert across up to eight tokens. Only active columns are decoded, with FP32 fused accumulation for the participating rows. A cache miss still reads and verifies the entire expert. The final reduction follows route order and applies the inverse once per token. Both formats group the entire layer batch by expert. Each expert is fetched once and split into tiles of up to eight rows. Independent tiles run in parallel with one preallocated panel per compute worker. A ring write that overlaps a pending tile waits for that work to finish. Cancellation is checked between dispatches. The engine reserves roughly 30 KiB per batch token for rank-ordered results and up to 192 KiB per panel. Set `OXE_ASM_KERNELS=off` at build time to disable assembly.
 
-Run the synthetic comparison with `cargo test --locked -p nemoexp --lib bench_sparse_layer -- --ignored --nocapture`. The Rayon pool uses up to 12 available CPUs. On Linux, prefix the command with `taskset -c 7` for a one-worker comparison on CPU 7. OXSTQ1 evaluates grouped experts serially at M4 and M8, while OXSTQ2 can distribute them across workers. The benchmark uses ten resident experts, a shared input with independent perturbations and a negative shift in up weights to target 80% zeros. It reports median batch latency over seven interleaved rounds after two warmups. SNR and RMSE cover both matrices against the source MXFP4 weights. Output cosine compares weighted layer outputs with FP32 MXFP4 evaluation. The ARM64 test `column_parity` checks 30,000 six-tile columns per rate across one to eight active rows.
+Run the synthetic comparison with `cargo test --locked -p nemoexp --lib bench_sparse_layer -- --ignored --nocapture`. The Rayon pool uses up to 12 available CPUs. On Linux, prefix the command with `taskset -c 7` for a one-worker comparison on CPU 7. Both formats distribute grouped experts across workers at M4 and M8. The benchmark uses ten resident experts, a shared input with independent perturbations and a negative shift in up weights to target 80% zeros. It reports median batch latency over seven interleaved rounds after two warmups. SNR and RMSE cover both matrices against the source MXFP4 weights. Output cosine compares weighted layer outputs with FP32 MXFP4 evaluation. The ARM64 test `column_parity` checks 30,000 six-tile columns per rate across one to eight active rows.
 
 ## OXSTQ1 layout and shared accounting
 
@@ -60,7 +71,7 @@ Linux little-endian ARM64 dot-product kernels return M × 4 signed integer sums 
 | 2.5 uniform or mixed mean | 2,064,384 | 1.62× | 28.547 |
 | 3 | 2,457,600 | 1.36× | 33.984 |
 
-The STQ file adds 490,056 header bytes. The table excludes dense weights, KV, working memory and OS page cache. These are byte counts, not measured hit rates. The loader reserves 4 MiB for the STQ index, header and scratch before budgeting arena space.
+The STQ file adds 490,056 header bytes. The table excludes dense weights, KV, working memory and OS page cache. These are byte counts, not measured hit rates. Before sizing the arena, the loader reserves 4 MiB for fixed STQ state plus the worker panels and batch buffers described above.
 
 ## Routed decode and memory accounting
 

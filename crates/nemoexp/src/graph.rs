@@ -248,6 +248,18 @@ pub(crate) struct GdpScratch {
 }
 
 fn conv_row(input: [&[f32]; 4], kernel: &[f32], out: &mut [f32]) {
+    #[cfg(nemo_graph_asm)]
+    if matches!(out.len(), 64 | 128) {
+        neon::conv(input, kernel, out);
+        for v in out {
+            *v *= sig(*v);
+        }
+        return;
+    }
+    conv_reference(input, kernel, out);
+}
+
+fn conv_reference(input: [&[f32]; 4], kernel: &[f32], out: &mut [f32]) {
     let [a, b, c, d] = input;
     #[cfg(not(target_arch = "aarch64"))]
     let start = 0;
@@ -1024,6 +1036,16 @@ fn stage_keys(src: &[f16], stride: usize, width: usize) -> Row {
     keys
 }
 
+fn widen(src: &[f16], dst: &mut [f32]) {
+    #[cfg(nemo_graph_asm)]
+    if matches!(dst.len(), 256 | 512) && src.len() == dst.len() {
+        return neon::widen(src, dst);
+    }
+    for (a, b) in dst.iter_mut().zip(src) {
+        *a = b.to_f32();
+    }
+}
+
 fn append_keys(keys: &mut [f32], src: &[f16], stride: usize, width: usize, old: usize) {
     let base = old / LANES * LANES;
     keys[base * width..]
@@ -1032,6 +1054,10 @@ fn append_keys(keys: &mut [f32], src: &[f16], stride: usize, width: usize, old: 
         .enumerate()
         .for_each(|(tile, (dst, block))| {
             let skip = if tile == 0 { old - base } else { 0 };
+            #[cfg(nemo_graph_asm)]
+            if skip == 0 && block.len() == stride * LANES && matches!(width, 128 | 256) {
+                return neon::stage(block, dst, stride, width);
+            }
             for (i, row) in block.chunks_exact(stride).enumerate().skip(skip) {
                 for (c, &v) in row[..width].iter().enumerate() {
                     dst[c * LANES + i] = v.to_f32();
@@ -1134,6 +1160,10 @@ fn ordered_scores_wide(head: &[f32], keys: &[f32], n: usize) -> Row {
 }
 
 fn index_scores(s: Shape, q: &[f32], proj: &[f32], keys: &[f32], n: usize) -> Row {
+    #[cfg(nemo_graph_asm)]
+    if s.idx == 128 && s.ih == 4 && q.len() == 512 && proj.len() == 4 {
+        return neon::index(q, proj, keys, n);
+    }
     let mut scores = vec![-0.; n];
     for (head, &p) in q.chunks_exact(s.idx).zip(proj) {
         let scale = p / ((s.idx * s.ih) as f32).sqrt();
@@ -1269,9 +1299,7 @@ impl Kv {
                     .par_chunks_mut(s.att)
                     .zip(self.rows[old * stride..].par_chunks_exact(stride))
                     .for_each(|(dst, row)| {
-                        for (v, x) in dst.iter_mut().zip(&row[s.att..]) {
-                            *v = x.to_f32();
-                        }
+                        widen(&row[s.att..], dst);
                     });
             },
         );
@@ -1422,7 +1450,12 @@ impl Kv {
         if stage.positions != 0 {
             *stage = DsaStage::default();
         }
-        if !iq.is_empty() {
+        let packed_index = cfg!(nemo_graph_asm)
+            && s.idx == 128
+            && s.ih == 4
+            && iq.iter().all(|r| r.len() == 512)
+            && proj.iter().all(|r| r.len() == 4);
+        if !iq.is_empty() && !packed_index {
             let start = Instant::now();
             for kv in std::iter::once(&mut *self).chain(others.iter_mut().map(|v| &mut **v)) {
                 if kv.rows.len() / stride > s.top {
@@ -1445,21 +1478,31 @@ impl Kv {
             let kv = |i: usize| &src.rows[i * stride..][..stride];
             let start = Instant::now();
             let ids = if n > s.top {
-                let ranked: Vec<_> = src.decode_index[..n * s.idx]
-                    .par_chunks_exact(s.idx)
-                    .with_min_len(128)
-                    .enumerate()
-                    .map(|(i, key)| {
-                        let score: f32 = iq[t]
-                            .chunks(s.idx)
-                            .zip(&proj[t])
-                            .map(|(q, p)| {
-                                dot(q, key).max(0.) * (p / ((s.idx * s.ih) as f32).sqrt())
-                            })
-                            .sum();
-                        (score, i)
-                    })
-                    .collect();
+                let reference = || {
+                    src.decode_index[..n * s.idx]
+                        .par_chunks_exact(s.idx)
+                        .with_min_len(128)
+                        .enumerate()
+                        .map(|(i, key)| {
+                            let score: f32 = iq[t]
+                                .chunks(s.idx)
+                                .zip(&proj[t])
+                                .map(|(q, p)| {
+                                    dot(q, key).max(0.) * (p / ((s.idx * s.ih) as f32).sqrt())
+                                })
+                                .sum();
+                            (score, i)
+                        })
+                        .collect()
+                };
+                #[cfg(nemo_graph_asm)]
+                let ranked = if packed_index {
+                    neon::rank(&iq[t], &proj[t], &src.index[..n * s.idx])
+                } else {
+                    reference()
+                };
+                #[cfg(not(nemo_graph_asm))]
+                let ranked = reference();
                 top_ids(ranked, s.top)
             } else {
                 (0..n).collect()
@@ -1471,9 +1514,7 @@ impl Kv {
                 .par_chunks_mut(stride)
                 .zip(&ids)
                 .for_each(|(dst, &i)| {
-                    for (a, b) in dst.iter_mut().zip(kv(i)) {
-                        *a = b.to_f32();
-                    }
+                    widen(kv(i), dst);
                 });
             stats.dsa_convert_ns += start.elapsed().as_nanos();
             let start = Instant::now();
@@ -1488,6 +1529,10 @@ impl Kv {
                 };
                 softmax(&mut scores);
                 head.fill(0.);
+                #[cfg(nemo_graph_asm)]
+                if head.len() == 256 && stride == 512 && scores.len() >= 8 {
+                    return neon::decode_pv(head, &selected, &scores);
+                }
                 for (pair, p) in selected.chunks_exact(stride).zip(scores) {
                     add_value(head, p, &pair[s.att..]);
                 }
@@ -1850,12 +1895,14 @@ fn moe(
     r: Batch,
     compact: bool,
     stats: &mut Stats,
+    cancel: Option<&AtomicBool>,
     mixer: impl FnOnce(&mut Stats) -> Batch + Send,
 ) -> Result<Batch> {
     // Block 40 is proposal-only. Teacher forcing ends at KV append.
     let [trunk, mtp] = cache.limits();
     let streaming = remote.as_ref().is_some_and(|peer| peer.streams(b));
     let stq = cache.stq.is_some() || (stats.fast_stq && !stats.prefilling);
+    let reuse_routes = r.len() <= 8 || (stq && r.len() <= crate::MAX_VERIFY_ROWS + 1);
     if stq && remote.is_some() {
         return Err("STQ requires local experts".into());
     }
@@ -1902,7 +1949,7 @@ fn moe(
     type PendingRoutes = (Vec<usize>, Vec<f32>, Option<crate::cache::Pending>);
     let route = |cache: &mut Cache, stats: &mut Stats| -> Result<PendingRoutes> {
         let start = Instant::now();
-        let (ids, weights) = if r.len() <= 8 {
+        let (ids, weights) = if reuse_routes {
             let mut router = std::mem::take(&mut cache.decode.router);
             let routes = std::mem::take(&mut cache.decode.routes);
             let result = route_into(w, &input, cache, b, resident_only, routes, &mut router);
@@ -2010,13 +2057,13 @@ fn moe(
         }
         let sum = if stq {
             let sum = match prepared_stq {
-                Some(result) => result?,
-                None => cache.stq_sum(b, &ids, &weights, &latent, r.len() <= 8, stats, None)?,
+                Some(result) => result,
+                None => cache.stq_sum(b, &ids, &weights, &latent, reuse_routes, stats, cancel),
             };
-            if r.len() <= 8 {
+            if reuse_routes {
                 cache.decode.routes = (ids, weights);
             }
-            sum
+            sum?
         } else if wide {
             let Wide {
                 mut outputs,
@@ -2106,7 +2153,7 @@ fn moe(
         let sum = normalized(sum, &w.v["ffn_routed_norm"]);
         let start = Instant::now();
         let up = w.m["ffn_latent_up"].apply(&sum);
-        if r.len() <= 8 {
+        if reuse_routes {
             cache.decode.sum = sum;
         }
         if b < 40 {
@@ -2131,7 +2178,7 @@ fn moe(
             let prepared = routes.as_ref().ok().and_then(|(ids, weights, pending)| {
                 if stq {
                     prepared_stq =
-                        Some(cache.stq_sum(b, ids, weights, &latent, r.len() <= 8, stats, None));
+                        Some(cache.stq_sum(b, ids, weights, &latent, reuse_routes, stats, cancel));
                     return None;
                 }
                 if wide {
@@ -2859,6 +2906,9 @@ impl Graph {
                     },
                     compact,
                     &mut self.stats,
+                    self.cancel
+                        .as_deref()
+                        .filter(|_| prefilling || base.is_some()),
                     mixer,
                 )?,
             };
@@ -2952,6 +3002,7 @@ impl Graph {
             r,
             self.shared.plan.dense != crate::weights::DenseQuantMode::Bf16,
             &mut self.stats,
+            None,
             |stats| {
                 let begin = Instant::now();
                 add(&mut x, kv.run(w, s, &a, stats, &mut DsaStage::default()));
@@ -3306,6 +3357,21 @@ fn ordered_score_lanes_match_scalar_bits() {
             .iter()
             .map(|v| v.to_bits())
             .eq(expected.iter().map(|v| v.to_bits())));
+        #[cfg(nemo_graph_asm)]
+        {
+            let packed: Vec<_> = rows
+                .as_chunks::<512>()
+                .0
+                .iter()
+                .take(n)
+                .flat_map(|row| row[..128].iter().copied())
+                .collect();
+            let ranked = neon::rank(iq, &proj, &packed);
+            assert!(ranked
+                .iter()
+                .map(|(x, i)| (x.to_bits(), *i))
+                .eq(expected.iter().enumerate().map(|(i, x)| (x.to_bits(), i))));
+        }
         if n > 8 {
             let rank =
                 |v: Row| top_ids(v.into_iter().enumerate().map(|(i, x)| (x, i)).collect(), 8);
