@@ -21,11 +21,19 @@ static inline float iq4xs_f16_to_f32(ggml_half h) {
     return (float) f;
 }
 
+#ifdef PF_UNPACK_ASM
+_Static_assert(sizeof(block_iq4_xs) == 136, "pf_unpack.S block stride");
+extern void pf_unpack_xs(const block_iq4_xs *, int64_t, int8_t *, int16_t *, float *, const int8_t *);
+#endif
+
 // Decode one group of 4 row-major IQ4_XS rows (each nb block_iq4_xs) ->
 //   wc  [ne00 / 8 steps][4 rows][8]  (interleaved for pf_tile8x4_two)
 //   wsc [nb][8][4]                   (int16 signed sub-block scales ls - 32)
 //   wd  [nb][4]                      (f32 block scales)
 static void pf_iq4xs_decode4(const block_iq4_xs * rows, int64_t nb, int8_t * wc, int16_t * wsc, float * wd) {
+#ifdef PF_UNPACK_ASM
+    pf_unpack_xs(rows, nb, wc, wsc, wd, kvalues_iq4nl);
+#else
     const int8x16_t lut = vld1q_s8(kvalues_iq4nl);
     const uint8x16_t m4 = vdupq_n_u8(0x0f);
     // Block-major outer loop keeps wc writes sequential (one 1 KiB block at a time instead of
@@ -64,6 +72,7 @@ static void pf_iq4xs_decode4(const block_iq4_xs * rows, int64_t nb, int8_t * wc,
             }
         }
     }
+#endif
 }
 
 size_t pf_expert_iq4xs_scratch(int64_t ne00, int64_t nrows) {
