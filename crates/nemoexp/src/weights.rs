@@ -273,7 +273,7 @@ impl DenseQuantMode {
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum MatrixPolicy {
+pub(crate) enum MatrixPolicy {
     Native,
     PeakQ8,
     Rotated,
@@ -379,11 +379,11 @@ fn beats(score: f32, i: usize, threshold: f32, proposed: usize) -> bool {
 }
 
 pub(crate) struct Matrix {
-    policy: MatrixPolicy,
+    pub(crate) policy: MatrixPolicy,
     disk: Option<Span>,
-    packed: q8::Packed,
+    pub(crate) packed: q8::Packed,
     kind: Kind,
-    data: Vec<u8>,
+    pub(crate) data: Vec<u8>,
     scales: Vec<u8>,
     pub(crate) cols: usize,
     pub(crate) rows: usize,
@@ -864,7 +864,7 @@ impl Matrix {
         buffers.finish_prefix(flat, width, live.into_inner())
     }
 
-    fn native_row(&self, i: usize, w: &mut [f32], x: &[Row], y: &mut [f32]) {
+    pub(crate) fn native_row(&self, i: usize, w: &mut [f32], x: &[Row], y: &mut [f32]) {
         self.row(i, w);
         for (dst, v) in y.iter_mut().zip(x) {
             let mut a = [0.; 8];
