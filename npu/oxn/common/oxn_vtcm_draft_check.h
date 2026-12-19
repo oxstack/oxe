@@ -25,6 +25,7 @@
 #define OXN_VDRAFT_VOCAB          8192u
 #define OXN_VDRAFT_WINDOW         512u
 #define OXN_VDRAFT_MAX_STEPS      4u
+#define OXN_VDRAFT_ROLLBACK_SLOTS OXN_VDRAFT_MAX_STEPS
 #define OXN_VDRAFT_NORMS          5u
 #define OXN_VDRAFT_TILE_O         32u
 #define OXN_VDRAFT_TILE_K         4u

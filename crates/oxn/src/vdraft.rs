@@ -20,6 +20,7 @@ pub const VDRAFT_FF: usize = 1024;
 pub const VDRAFT_VOCAB: usize = 8192;
 pub const VDRAFT_WINDOW: usize = 512;
 pub const VDRAFT_MAX_STEPS: usize = 4;
+pub(crate) const VDRAFT_ROLLBACK_SLOTS: usize = VDRAFT_MAX_STEPS;
 pub const VDRAFT_NORMS: usize = 5;
 pub const VDRAFT_TILE_O: usize = 32;
 pub const VDRAFT_TILE_K: usize = 4;
@@ -252,8 +253,21 @@ impl OxvdPack {
 
     /// Read, parse, and validate an `OXVD01` pack from disk.
     pub fn from_file(path: &Path) -> Result<Self, String> {
-        let blob = std::fs::read(path)
-            .map_err(|e| format!("OXVD01: failed to read {}: {e}", path.display()))?;
+        use std::io::Read;
+
+        let io_error = |e| format!("OXVD01: failed to read {}: {e}", path.display());
+        let file = std::fs::File::open(path).map_err(io_error)?;
+        let len = file.metadata().map_err(io_error)?.len();
+        if len != VDRAFT_FILE_BYTES as u64 {
+            return Err(format!(
+                "OXVD01: wrong file length {len} (expected {VDRAFT_FILE_BYTES})"
+            ));
+        }
+        // Bound even a file that grows after metadata(). from_bytes checks the exact length.
+        let mut blob = Vec::with_capacity(VDRAFT_FILE_BYTES + 1);
+        file.take((VDRAFT_FILE_BYTES + 1) as u64)
+            .read_to_end(&mut blob)
+            .map_err(io_error)?;
         Self::from_bytes(&blob)
     }
 
@@ -419,6 +433,15 @@ pub fn dequant_packed_row(payload: &[u8], spec: &MatrixSpec, row: usize, dst: &m
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oversized_sparse_pack_is_rejected_before_reading() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let len = 1_u64 << 33;
+        file.as_file().set_len(len).unwrap();
+        let err = OxvdPack::from_file(file.path()).err().unwrap();
+        assert!(err.contains(&format!("wrong file length {len}")));
+    }
 
     fn make_synthetic_pack() -> OxvdPack {
         let mut payload = vec![0u8; VDRAFT_PAYLOAD_BYTES];

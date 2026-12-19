@@ -8,7 +8,7 @@ drivers = re.compile(
     r"oxn_native_batch|oxn_skel_handle_invoke|op_.*|probe_copy|exec_.*_locked|session_stop|power_(vote|release)|"
     r"oxn_gemm_hmx[23]?|oxn_hmx_.*dot_block.*|oxn_gemm_w8a8_hmx|"
     r"oxn_(attn|dsa|hc_chain|moe_ffn|moe_w4a8|k1)_run|oxn_dmatest|"
-    r"oxn_vdraft_.*|vdraft_bar_reset|vdraft_sincos_f64|"
+    r"oxn_vdraft_.*|vdraft_(?:bar_reset|sincos_f64|rope_row|kt_offset|transfer_slot)|"
     r"hc_run_.*|moe_.*run_proj|moe_w4a8_dot_block.*|(?:attn|dsa)_hmx_dot_strided|"
     r"oxn_hvx_(pool_.*|t0_lock|worker_main)|oxn_.*_check|oxn_.*_vtcm_.*|"
     r"(attn_|dsa_|hc_|moe_|w8a8_)?(wait.*|push_.*)|moe_w4a8_push_obuf|"

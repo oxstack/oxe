@@ -41,7 +41,8 @@ struct vdraft_hdr {
     uint32_t tail_magic;
     uint32_t kv_pos;
     uint32_t step_count;
-    uint32_t pad[26];
+    uint32_t kv_floor; /* oldest recoverable cursor since LOAD/RESET */
+    uint32_t pad[25];
 };
 
 struct vdraft_max_slot {
@@ -59,7 +60,8 @@ struct vdraft_attn_part {
 
 struct vdraft_scratch {
     struct vdraft_hdr hdr;                                                       /* 128 B */
-    uint8_t pad_hdr[3968];                                                       /* -> 4,096 B */
+    float step_cos[32], step_sin[32];
+    uint8_t pad_hdr[3712];                                                       /* -> 4,096 B */
     float rope_cos[OXN_VDRAFT_WINDOW][32];                                       /* 65,536 B */
     float rope_sin[OXN_VDRAFT_WINDOW][32];                                       /* 65,536 B */
     uint16_t target_h_f16[OXN_VDRAFT_H];                                         /* 6,144 B */
@@ -80,6 +82,8 @@ struct vdraft_scratch {
     uint32_t out_toks[OXN_VDRAFT_MAX_STEPS];                                     /* 16 B */
     float out_logits[OXN_VDRAFT_MAX_STEPS];                                      /* 16 B */
     uint32_t pad_out[24];                                                        /* -> 128 B */
+    uint16_t rollback[OXN_VDRAFT_ROLLBACK_SLOTS][OXN_VDRAFT_LAYERS * OXN_VDRAFT_KV_HEADS]
+                     [2][OXN_VDRAFT_HEAD_DIM];                                   /* 4,096 B */
 };
 
 _Static_assert(sizeof(struct vdraft_hdr) == 128u, "vdraft_hdr 128B");
@@ -135,12 +139,13 @@ static int oxn_vdraft_vtcm_valid(uint8_t * vtcm, uint32_t vtcm_bytes, uint32_t s
     return 1;
 }
 
-/* Pure-scalar double-precision Cody-Waite sin/cos for W=512 RoPE table init in LOAD.
+/* Pure-scalar double-precision Cody-Waite sin/cos for absolute RoPE positions.
  * Zero libm sinf/cosf imports required (open_abi/imports.txt clean). */
 static void vdraft_sincos_f64(double x, double * out_s, double * out_c) {
     const double inv_pi2 = 0.63661977236758134307553505349006;
-    const double pi2_hi  = 1.570796326734125614166259765625;
-    const double pi2_lo  = 6.077100506506192249321588751869e-11;
+    /* 21 significant bits keep q * pi2_hi exact even for a 32-bit quadrant. */
+    const double pi2_hi  = 1.57079601287841796875;
+    const double pi2_lo  = 3.139164786504813216916397514E-7;
 
     double qd = x * inv_pi2;
     int64_t q = (qd >= 0.0) ? (int64_t)(qd + 0.5) : (int64_t)(qd - 0.5);
@@ -170,22 +175,45 @@ static void vdraft_sincos_f64(double x, double * out_s, double * out_c) {
     }
 }
 
-static __attribute__((noinline)) void oxn_vdraft_init_rope(struct vdraft_scratch * sc) {
-    /* 10000^(-2/64) = 10000^(-1/32) */
-    const double step = 0.74989420933245585118;
-    double freqs[32];
-    double f = 1.0;
-    for (uint32_t j = 0u; j < 32u; ++j) {
-        freqs[j] = f;
-        f *= step;
+static void vdraft_rope_row(uint32_t pos, float * cos_row, float * sin_row) {
+    double freq = 1.0;
+    for (uint32_t j = 0; j < 32u; ++j) {
+        double s, c;
+        vdraft_sincos_f64((double)pos * freq, &s, &c);
+        sin_row[j] = (float)s;
+        cos_row[j] = (float)c;
+        freq *= 0.74989420933245585118; /* 10000^(-1/32) */
     }
-    for (uint32_t pos = 0u; pos < OXN_VDRAFT_WINDOW; ++pos) {
-        const double pd = (double)pos;
-        for (uint32_t j = 0u; j < 32u; ++j) {
-            double s = 0.0, c = 1.0;
-            vdraft_sincos_f64(pd * freqs[j], &s, &c);
-            sc->rope_sin[pos][j] = (float)s;
-            sc->rope_cos[pos][j] = (float)c;
+}
+
+static __attribute__((noinline)) void oxn_vdraft_init_rope(struct vdraft_scratch * sc) {
+    for (uint32_t pos = 0; pos < OXN_VDRAFT_WINDOW; ++pos)
+        vdraft_rope_row(pos, sc->rope_cos[pos], sc->rope_sin[pos]);
+}
+
+static inline uint32_t vdraft_kt_offset(uint32_t slot) {
+    return (slot & ~63u) + ((slot & 31u) << 1) + ((slot >> 5) & 1u);
+}
+
+/* Write p evicts p-W. Contiguous writes make p % depth an implicit tag for
+ * max(W, kv_floor) <= p < kv_pos. Volatile halfwords keep T0 restore scalar. */
+static void vdraft_transfer_slot(struct vdraft_scratch * sc, volatile uint16_t * kv,
+                                 uint32_t p, int restore) {
+    const uint32_t slot = p & (OXN_VDRAFT_WINDOW - 1u);
+    const uint32_t col = vdraft_kt_offset(slot);
+    const uint32_t plane = OXN_VDRAFT_WINDOW * OXN_VDRAFT_HEAD_DIM;
+    for (uint32_t h = 0; h < OXN_VDRAFT_LAYERS * OXN_VDRAFT_KV_HEADS; ++h) {
+        volatile uint16_t * k = kv + h * 2u * plane + col;
+        volatile uint16_t * v = kv + (h * 2u + 1u) * plane + slot * OXN_VDRAFT_HEAD_DIM;
+        volatile uint16_t (*backup)[OXN_VDRAFT_HEAD_DIM] = sc->rollback[p % OXN_VDRAFT_ROLLBACK_SLOTS][h];
+        for (uint32_t d = 0; d < OXN_VDRAFT_HEAD_DIM; ++d) {
+            if (restore) {
+                k[d * OXN_VDRAFT_WINDOW] = backup[0][d];
+                v[d] = backup[1][d];
+            } else {
+                backup[0][d] = k[d * OXN_VDRAFT_WINDOW];
+                backup[1][d] = v[d];
+            }
         }
     }
 }
@@ -243,6 +271,7 @@ __attribute__((noinline)) int oxn_vdraft_reset_kv(
 {
     if (!oxn_vdraft_vtcm_valid(vtcm, vtcm_bytes, saved_crc)) return -1;
     struct vdraft_hdr * hdr = &vdraft_sc(vtcm)->hdr;
+    hdr->kv_floor = 0u;
     hdr->kv_pos = 0u;
     if (out_kv_pos) *out_kv_pos = 0u;
     return 0;
@@ -254,7 +283,9 @@ __attribute__((noinline)) int oxn_vdraft_rewind_kv(
 {
     if (!oxn_vdraft_vtcm_valid(vtcm, vtcm_bytes, saved_crc)) return -1;
     struct vdraft_hdr * hdr = &vdraft_sc(vtcm)->hdr;
-    if (new_pos > hdr->kv_pos) return -2;
+    if (new_pos > hdr->kv_pos || new_pos < hdr->kv_floor) return -2;
+    for (uint32_t p = hdr->kv_pos; p > new_pos && p > OXN_VDRAFT_WINDOW; --p)
+        vdraft_transfer_slot(vdraft_sc(vtcm), (uint16_t *)(vtcm + OXN_VDRAFT_OFF_KV), p - 1u, 1);
     hdr->kv_pos = new_pos;
     if (out_kv_pos) *out_kv_pos = new_pos;
     return 0;
@@ -809,15 +840,12 @@ static __attribute__((noinline)) void vdraft_hvx_head_argmax(
  * Runs on tid == 0 only. K_T stores lanes in Q6_Wqf32_vmpy_VhfVhf (lo=0..31, hi=32..63) order;
  * V stores dims in (lo=0..31, hi=32..63) interleaved order so Q*K^T and PV need zero vshuff/vdeal! */
 static __attribute__((noinline)) void vdraft_hvx_rope_kv_write(
-    struct vdraft_scratch * sc, uint16_t * kv_layer, uint32_t pos_slot)
+    struct vdraft_scratch * sc, uint16_t * kv_layer, uint32_t pos)
 {
-    const uint32_t chunk = pos_slot >> 6;
-    const uint32_t sub   = pos_slot & 63u;
-    const uint32_t lane  = (sub < 32u) ? (sub * 2u) : (((sub - 32u) << 1) | 1u);
-    const uint32_t kt_off = chunk * 64u + lane;
-
-    const HVX_Vector vcos = hvx_vmem(sc->rope_cos[pos_slot]);
-    const HVX_Vector vsin = hvx_vmem(sc->rope_sin[pos_slot]);
+    const uint32_t pos_slot = pos & (OXN_VDRAFT_WINDOW - 1u);
+    const uint32_t kt_off = vdraft_kt_offset(pos_slot);
+    const HVX_Vector vcos = hvx_vmem(pos < OXN_VDRAFT_WINDOW ? sc->rope_cos[pos] : sc->step_cos);
+    const HVX_Vector vsin = hvx_vmem(pos < OXN_VDRAFT_WINDOW ? sc->rope_sin[pos] : sc->step_sin);
 
     /* Rotate Q[0..5] in-place inside sc->qkv (each head = 64 floats = 2 vectors). */
     for (uint32_t qh = 0u; qh < OXN_VDRAFT_Q_HEADS; ++qh) {
@@ -1056,7 +1084,14 @@ static __attribute__((noinline)) void vdraft_step_worker(void * arg, uint32_t ti
 
     for (uint32_t step = 0u; step < ctx->steps; ++step) {
         const uint32_t pos      = ctx->kv_pos0 + step;
-        const uint32_t pos_slot = pos & (OXN_VDRAFT_WINDOW - 1u);
+        if (tid == 0u && pos >= OXN_VDRAFT_WINDOW) {
+            vdraft_rope_row(pos, sc->step_cos, sc->step_sin);
+            vdraft_transfer_slot(sc, kv_base, pos, 0);
+            if (pos >= OXN_VDRAFT_WINDOW + OXN_VDRAFT_ROLLBACK_SLOTS) {
+                const uint32_t floor = pos + 1u - OXN_VDRAFT_ROLLBACK_SLOTS;
+                if (floor > sc->hdr.kv_floor) sc->hdr.kv_floor = floor;
+            }
+        }
         const uint32_t n_valid  = (pos + 1u < OXN_VDRAFT_WINDOW) ? (pos + 1u) : OXN_VDRAFT_WINDOW;
 
         /* 1. Fast XOR-0x80 embed(cur_tok)[384] -> W_emb slice + base_h -> h[384] */
@@ -1079,7 +1114,7 @@ static __attribute__((noinline)) void vdraft_step_worker(void * arg, uint32_t ti
 
             /* 2b. RoPE + KV write (tid 0) */
             if (tid == 0u) {
-                vdraft_hvx_rope_kv_write(sc, kv_layer, pos_slot);
+                vdraft_hvx_rope_kv_write(sc, kv_layer, pos);
             }
             vdraft_hvx_bar_sync(tid, nw, &my_phase);
 

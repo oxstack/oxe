@@ -105,8 +105,9 @@ struct VtcmDraftEmuState {
     raw_payload: Vec<u8>,
     weights: Vec<Vec<f32>>, // row-major [O * K] matching crate::vdraft::VDRAFT_MATRICES
     norms: Vec<Vec<f32>>,   // 5 x 384
-    rope_cos: Vec<[f32; 32]>,
-    rope_sin: Vec<[f32; 32]>,
+    kv_floor: u32,
+    rollback_k: Vec<f32>,
+    rollback_v: Vec<f32>,
     kv_k: Vec<f32>, // [2][2][512][64]
     kv_v: Vec<f32>, // [2][2][512][64]
 }
@@ -148,16 +149,10 @@ impl VtcmDraftEmuState {
             }
             norms.push(v);
         }
-        let mut rope_cos = vec![[0.0f32; 32]; VDRAFT_WINDOW];
-        let mut rope_sin = vec![[0.0f32; 32]; VDRAFT_WINDOW];
-        for pos in 0..VDRAFT_WINDOW {
-            for j in 0..32 {
-                let freq = 10000.0f64.powf(-(2.0 * j as f64) / VDRAFT_HEAD_DIM as f64);
-                let ang = pos as f64 * freq;
-                rope_cos[pos][j] = ang.cos() as f32;
-                rope_sin[pos][j] = ang.sin() as f32;
-            }
-        }
+        let saved_len = VDRAFT_LAYERS
+            * VDRAFT_KV_HEADS
+            * crate::vdraft::VDRAFT_ROLLBACK_SLOTS
+            * VDRAFT_HEAD_DIM;
         let kv_len = VDRAFT_LAYERS * VDRAFT_KV_HEADS * VDRAFT_WINDOW * VDRAFT_HEAD_DIM;
         Ok(Self {
             session,
@@ -166,8 +161,9 @@ impl VtcmDraftEmuState {
             raw_payload: payload.to_vec(),
             weights,
             norms,
-            rope_cos,
-            rope_sin,
+            kv_floor: 0,
+            rollback_k: vec![0.0; saved_len],
+            rollback_v: vec![0.0; saved_len],
             kv_k: vec![0.0f32; kv_len],
             kv_v: vec![0.0f32; kv_len],
         })
@@ -195,6 +191,43 @@ impl VtcmDraftEmuState {
         }
     }
 
+    fn rope_row(pos: u32) -> ([f32; 32], [f32; 32]) {
+        let mut cos = [0.0; 32];
+        let mut sin = [0.0; 32];
+        let mut freq = 1.0;
+        for j in 0..32 {
+            let (s, c) = (f64::from(pos) * freq).sin_cos();
+            cos[j] = c as f32;
+            sin[j] = s as f32;
+            freq *= 0.749_894_209_332_455_9; // 10000^(-1/32), as in vdraft_rope_row
+        }
+        (cos, sin)
+    }
+
+    // Write p evicts p-W. Only writes in [max(W, kv_floor), kv_pos) are live.
+    fn transfer_slot(&mut self, p: usize, restore: bool) {
+        use crate::vdraft::{
+            VDRAFT_HEAD_DIM as D, VDRAFT_KV_HEADS, VDRAFT_LAYERS, VDRAFT_ROLLBACK_SLOTS as DEPTH,
+            VDRAFT_WINDOW as W,
+        };
+        for h in 0..VDRAFT_LAYERS * VDRAFT_KV_HEADS {
+            let slot = (h * W + p % W) * D;
+            let saved = (h * DEPTH + p % DEPTH) * D;
+            for (kv, backup) in [
+                (&mut self.kv_k, &mut self.rollback_k),
+                (&mut self.kv_v, &mut self.rollback_v),
+            ] {
+                let row = &mut kv[slot..slot + D];
+                let copy = &mut backup[saved..saved + D];
+                if restore {
+                    row.copy_from_slice(copy);
+                } else {
+                    copy.copy_from_slice(row);
+                }
+            }
+        }
+    }
+
     fn step_one(&mut self, target_h: &[f32], tok: u32, pos: u32) -> (u32, f32) {
         use crate::vdraft::{
             VDRAFT_D, VDRAFT_FF, VDRAFT_H, VDRAFT_HEAD_DIM, VDRAFT_KV_HEADS, VDRAFT_LAYERS,
@@ -202,6 +235,15 @@ impl VtcmDraftEmuState {
         };
         let pos_slot = (pos as usize) & (VDRAFT_WINDOW - 1);
         let n_valid = (pos as usize + 1).min(VDRAFT_WINDOW);
+
+        let (cos, sin) = Self::rope_row(pos);
+        if pos as usize >= VDRAFT_WINDOW {
+            self.transfer_slot(pos as usize, false);
+            let depth = crate::vdraft::VDRAFT_ROLLBACK_SLOTS;
+            if pos as usize >= VDRAFT_WINDOW + depth {
+                self.kv_floor = self.kv_floor.max(pos + 1 - depth as u32);
+            }
+        }
 
         let emb_mat = &self.weights[9];
         let mut x_in = vec![0.0f32; VDRAFT_H + VDRAFT_D];
@@ -225,9 +267,6 @@ impl VtcmDraftEmuState {
         let mut ff = vec![0.0f32; VDRAFT_FF];
         let mut scores = vec![0.0f32; VDRAFT_WINDOW];
         let scale = 1.0f32 / (VDRAFT_HEAD_DIM as f32).sqrt();
-        let cos = &self.rope_cos[pos_slot];
-        let sin = &self.rope_sin[pos_slot];
-
         for l in 0..VDRAFT_LAYERS {
             let wi = 1 + l * 4;
             let ni = l * 2;
@@ -3136,6 +3175,7 @@ impl Backend for Emu {
             .filter(|st| st.session == session)
             .ok_or_else(|| "VDRAFT_KERNEL: model not loaded".to_string())?;
         st.kv_pos = 0;
+        st.kv_floor = 0;
         let wall_s = t0.elapsed().as_secs_f64();
         Ok(VtcmDraftKvStats {
             crc: st.crc,
@@ -3165,6 +3205,15 @@ impl Backend for Emu {
                 "VDRAFT_ARGS: rewind new_pos {new_pos} > current kv_pos {}",
                 st.kv_pos
             ));
+        }
+        if new_pos < st.kv_floor {
+            return Err(format!(
+                "VDRAFT_ARGS: rewind {new_pos} precedes oldest recoverable position {}",
+                st.kv_floor
+            ));
+        }
+        for p in (new_pos.max(crate::vdraft::VDRAFT_WINDOW as u32)..st.kv_pos).rev() {
+            st.transfer_slot(p as usize, true);
         }
         st.kv_pos = new_pos;
         let wall_s = t0.elapsed().as_secs_f64();
@@ -7646,6 +7695,21 @@ mod tests {
     }
 
     #[test]
+    fn vdraft_rope_relative_phase_across_wrap() {
+        for pos in 511..515 {
+            let (c, s) = VtcmDraftEmuState::rope_row(pos);
+            let (next_c, next_s) = VtcmDraftEmuState::rope_row(pos + 1);
+            for j in 0..32 {
+                let theta = 10000_f64.powf(-(j as f64) / 32.0);
+                let dot = c[j] * next_c[j] + s[j] * next_s[j];
+                let cross = c[j] * next_s[j] - s[j] * next_c[j];
+                assert!((dot - theta.cos() as f32).abs() < 2e-7);
+                assert!((cross - theta.sin() as f32).abs() < 2e-7);
+            }
+        }
+    }
+
+    #[test]
     fn vdraft_emu_sliding_window_wrap() {
         use crate::vdraft::{VDRAFT_PAYLOAD_BYTES, VDRAFT_TARGET_H_BYTES};
         let pack = vdraft_make_pack();
@@ -7660,13 +7724,59 @@ mod tests {
         vdraft_fill_target_h(tbuf, 0x1111);
         emu.vtcm_draft_load(0, wbuf.slot, 0, VDRAFT_PAYLOAD_BYTES as u32, None)
             .unwrap();
-        // Fast-forward state to pos 510 and step past W=512 cleanly.
-        emu.vdraft.as_mut().unwrap().kv_pos = 510;
-        let r = emu
-            .vtcm_draft_step(0, tbuf.slot, 0, VDRAFT_TARGET_H_BYTES as u32, 4, 3)
-            .unwrap();
+        // Seed distinct nonzero history for every layer, head and lane.
+        let st = emu.vdraft.as_mut().unwrap();
+        st.kv_pos = 510;
+        for (i, (k, v)) in st.kv_k.iter_mut().zip(&mut st.kv_v).enumerate() {
+            *k = i as f32 / 262144.0;
+            *v = -*k - 0.25;
+        }
+        let snapshot = |emu: &Emu| {
+            let st = emu.vdraft.as_ref().unwrap();
+            st.kv_k
+                .iter()
+                .chain(&st.kv_v)
+                .map(|x| x.to_bits())
+                .collect::<Vec<_>>()
+        };
+        let step = |emu: &mut Emu, steps, seed| {
+            emu.vtcm_draft_step(0, tbuf.slot, 0, VDRAFT_TARGET_H_BYTES as u32, steps, seed)
+                .unwrap()
+        };
+        let first = step(&mut emu, 1, 3);
+        let before = snapshot(&emu);
+        let r = step(&mut emu, 3, first.tokens[0]);
         assert_eq!(r.kv_pos, 514);
         assert!(r.tokens.iter().all(|&t| t < 8192));
         assert!(r.logits.iter().all(|v| v.is_finite()));
+        let after = snapshot(&emu);
+        emu.vtcm_draft_rewind_kv(0, 511).unwrap();
+        let restored = snapshot(&emu);
+        // Slot 511 is outside the live prefix until replay writes it.
+        for (a, b) in restored
+            .as_chunks::<{ 512 * 64 }>()
+            .0
+            .iter()
+            .zip(before.as_chunks::<{ 512 * 64 }>().0.iter())
+        {
+            assert!(a[..511 * 64] == b[..511 * 64]);
+        }
+        let replay = step(&mut emu, 3, first.tokens[0]);
+        assert_eq!(r.tokens, replay.tokens);
+        assert_eq!(r.logits.map(f32::to_bits), replay.logits.map(f32::to_bits));
+        assert!(after == snapshot(&emu));
+
+        step(&mut emu, 4, 7);
+        assert_eq!(step(&mut emu, 2, 9).kv_pos, 520);
+        let full = snapshot(&emu);
+        let err = emu.vtcm_draft_rewind_kv(0, 511).err().unwrap();
+        assert!(err.contains("VDRAFT_ARGS"));
+        assert_eq!(emu.vdraft.as_ref().unwrap().kv_pos, 520);
+        assert!(full == snapshot(&emu));
+        emu.vtcm_draft_rewind_kv(0, 516).unwrap();
+        assert!(emu.vtcm_draft_rewind_kv(0, 515).is_err());
+        emu.vtcm_draft_reset_kv(0).unwrap();
+        step(&mut emu, 1, 3);
+        emu.vtcm_draft_rewind_kv(0, 0).unwrap();
     }
 }

@@ -293,7 +293,7 @@ enum {
  *                 compute/verify FNV-1a-32 CRC. Returns v[0]=crc, v[1]=payload_bytes,
  *                 v[2]=vtcm_min_bytes, v[8]=kv_pos(0), v[9]=qtimer_us, v[10]=pcycles_lo, v[11]=magic.
  *     RESET_KV  : O(1) kv_pos = 0 without reloading weights.
- *     REWIND_KV : O(1) kv_pos = a[OXN_VDRAFT_NEW_POS] (must be <= current kv_pos).
+ *     REWIND_KV : restore evictions back to NEW_POS. Forward or expired history returns VDRAFT_ARGS.
  *     STEP      : 1..=4 sequential autoregressive draft steps in one hvx_pool_submit
  *                 (0 DDR weight bytes; reads 6,144 B target_h_fp16[3072] from SLOT+OFF).
  *                 Returns v[0..3]=draft shortlist token indices, v[4..7]=top logit f32 bits,

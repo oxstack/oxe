@@ -1498,7 +1498,8 @@ pub trait Backend: Send {
     fn vtcm_draft_reset_kv(&mut self, _session: usize) -> Result<VtcmDraftKvStats, String> {
         Err("oxn: vtcm_draft unsupported by backend".into())
     }
-    /// O(1) sliding-window KV rewind to `new_pos <= kv_pos` (`OXN_VDRAFT_REWIND_KV`).
+    /// Rewind to `new_pos <= kv_pos`. Only the last four evictions are recoverable.
+    /// Expired history returns VDRAFT_ARGS without changing KV. Use RESET_KV to restart.
     fn vtcm_draft_rewind_kv(
         &mut self,
         _session: usize,
