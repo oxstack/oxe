@@ -370,6 +370,7 @@ impl Readers {
 }
 
 pub struct Cache {
+    pub decode: crate::mxfp4::DecodeScratch,
     staging: Vec<MmapMut>,
     pub io: Readers,
     prefill_io: Option<Readers>,
@@ -436,6 +437,7 @@ impl Cache {
         Ok(Self {
             io,
             prefill_io,
+            decode: crate::mxfp4::DecodeScratch::new(s),
             staging: Vec::new(),
             arena,
             images: (0..capacity).map(|_| None).collect(),
@@ -600,16 +602,19 @@ impl Cache {
         &mut self,
         b: usize,
         experts: &[Expert],
-        bins: &[Vec<usize>],
+        ends: &[u16],
         stats: &mut crate::stats::Stats,
         cancel: Option<&std::sync::atomic::AtomicBool>,
         mut evaluate: impl FnMut(usize, &[u8], &[u8]) -> usize,
     ) -> Result<()> {
-        let (resident, cold): (Vec<_>, Vec<_>) = (0..bins.len())
-            .filter(|&id| !bins[id].is_empty())
+        let (resident, cold): (Vec<_>, Vec<_>) = (0..ends.len() - 1)
+            .filter(|&id| ends[id] != ends[id + 1])
             .partition(|&id| self.resident(b, id));
-        stats.routes += bins.iter().map(Vec::len).sum::<usize>() as u64;
-        stats.hits += resident.iter().map(|&i| bins[i].len()).sum::<usize>() as u64;
+        stats.routes += u64::from(ends[ends.len() - 1]);
+        stats.hits += resident
+            .iter()
+            .map(|&i| u64::from(ends[i + 1] - ends[i]))
+            .sum::<u64>();
         let s = self.s;
         let (tx, rx) = std::sync::mpsc::channel();
         let readers = &self.io.readers;
@@ -1050,7 +1055,7 @@ fn stream_recycles_slots_without_lfu_admission() {
         cache.count[key] = 17;
     }
     let before = cache.profile();
-    let bins = vec![vec![0, 1, 2]; shape.experts];
+    let bins: Vec<_> = (0..=shape.experts).map(|i| 3 * i as u16).collect();
     let mut stats = crate::stats::Stats::default();
     let mut seen = vec![0; shape.experts];
     cache

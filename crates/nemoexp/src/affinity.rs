@@ -6,6 +6,10 @@ use rustix::thread::{sched_getaffinity, sched_setaffinity, CpuSet};
 #[derive(Clone, Copy)]
 pub(crate) struct Mask(CpuSet);
 impl Mask {
+    pub fn decode_cores() -> Result<Option<Vec<usize>>> {
+        Ok(Self::configured("OXE_NEMO_DECODE_CORES")?
+            .map(|mask| (0..CpuSet::MAX_CPU).filter(|&i| mask.0.is_set(i)).collect()))
+    }
     pub fn io() -> Result<Option<Self>> {
         Self::configured("OXE_NEMO_IO_CPUS")
     }

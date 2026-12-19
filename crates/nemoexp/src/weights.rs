@@ -641,20 +641,23 @@ impl Matrix {
     pub fn shared(&self, x: &q8::Shared<'_>) -> Batch {
         self.project(x, self.rows, &mut Buffers::default())
     }
-    pub fn router(&self, input: &q8::Shared<'_>) -> Batch {
-        if self.kind != Kind::Bfloat {
-            return self.shared(input);
-        }
-        // Keep the checkpoint bytes resident. Widen only the next eight lanes,
-        // preserving the original FP32 dot and horizontal reduction order.
+    pub fn router_flat(&self, input: &q8::Shared<'_>, flat: &mut Row) {
         let width = input.rows.len();
-        let mut flat = vec![0.; self.rows * width];
-        // Visit all batch lanes while the same weight row is still hot.
-        flat.par_chunks_mut(width)
-            .with_min_len(16)
-            .zip(self.data.par_chunks_exact(self.cols * 2))
-            .for_each(|(dst, row)| router_row(row, input.rows, dst));
-        Buffers::default().finish(flat, width)
+        flat.resize(self.rows * width, 0.);
+        if self.kind != Kind::Bfloat {
+            for (lane, row) in self.shared(input).into_iter().enumerate() {
+                for (dst, v) in flat[lane..].iter_mut().step_by(width).zip(row) {
+                    *dst = v;
+                }
+            }
+            return;
+        }
+        // Visit all lanes while each BF16 row is hot. Keep the FP32
+        // horizontal reduction inside router_row in its original order.
+        crate::dispatch::chunks(flat, width, 16, |i, dst| {
+            let stride = self.cols * 2;
+            router_row(&self.data[i * stride..][..stride], input.rows, dst);
+        });
     }
     pub fn project(&self, input: &q8::Shared<'_>, rows: usize, buffers: &mut Buffers) -> Batch {
         let x = input.rows;
@@ -1346,7 +1349,9 @@ fn bf16_router_matches_expanded_fp32_bits() {
                 .collect()
         })
         .collect();
-    let got = m.router(&q8::Shared::new(&x));
+    let mut flat = Vec::new();
+    m.router_flat(&q8::Shared::new(&x), &mut flat);
+    let got = Buffers::default().finish(flat, x.len());
     m.data = m
         .data
         .as_chunks::<2>()

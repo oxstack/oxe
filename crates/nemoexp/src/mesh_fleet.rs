@@ -573,7 +573,10 @@ fn project(e: &mut Engine, h: &Batch, output: Output) -> Result<(Batch, Vec<u32>
     e.shared().pool.install(|| {
         Ok(match output {
             Output::None => (vec![], vec![]),
-            Output::Last => (e.head(&vec![h.last().unwrap().clone()], false)?, vec![]),
+            Output::Last => (
+                e.head(std::slice::from_ref(h.last().unwrap()), false)?,
+                vec![],
+            ),
             Output::All => (e.head(h, false)?, vec![]),
             Output::Greedy => (
                 vec![],

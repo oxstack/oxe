@@ -2,6 +2,7 @@
 mod affinity;
 mod cache;
 pub mod descriptor;
+mod dispatch;
 mod engine;
 pub mod fp8_e4m3;
 pub mod gdp_ref;

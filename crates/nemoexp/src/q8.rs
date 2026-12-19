@@ -145,12 +145,12 @@ pub fn pack(bytes: &[u8], cols: usize) -> Result<Packed> {
 
 // Lazy so mixed BF16/Q8 groups never quantize the reference-only path.
 pub(crate) struct Shared<'a> {
-    pub rows: &'a Batch,
+    pub rows: &'a [crate::Row],
     rotated: std::sync::OnceLock<Vec<Block>>,
     blocks: std::sync::OnceLock<Vec<Block>>,
 }
 impl<'a> Shared<'a> {
-    pub fn new(rows: &'a Batch) -> Self {
+    pub fn new(rows: &'a [crate::Row]) -> Self {
         Self {
             rows,
             rotated: Default::default(),
@@ -334,10 +334,7 @@ impl<const B: usize> QuantizedBatch<'_, B> {
     fn multiply(&self, w: &Packed, rows: usize, buffers: &mut crate::weights::Buffers) -> Batch {
         let mut flat = buffers.output(B, rows);
         let out = flat.as_chunks_mut::<B>().0;
-        out.par_chunks_mut(4)
-            .with_min_len(4)
-            .enumerate()
-            .for_each(|(i, dst)| self.tile(w, 4 * i, dst));
+        crate::dispatch::chunks(out, 4, 4, |i, dst| self.tile(w, 4 * i, dst));
         buffers.finish(flat, B)
     }
     fn tile(&self, w: &Packed, offset: usize, dst: &mut [[f32; B]]) {
@@ -423,7 +420,7 @@ fn accuracy_and_width() {
         .collect();
     let matrix = pack(&bytes, 32).unwrap();
     for width in 1..=8 {
-        let out = Shared::new(&extreme[..width].to_vec()).apply(&matrix, 5);
+        let out = Shared::new(&extreme[..width]).apply(&matrix, 5);
         for (i, row) in out.iter().enumerate() {
             for (j, v) in row.iter().enumerate() {
                 let expected = extreme[i]
@@ -457,7 +454,7 @@ fn accuracy_and_width() {
         })
         .collect();
     // Prefix cuts through an interleaved tile, forcing scalar extraction.
-    let prefix = Shared::new(&x[..4].to_vec()).apply(&packed, 7);
+    let prefix = Shared::new(&x[..4]).apply(&packed, 7);
     for (row, reference) in prefix.iter().zip(&full) {
         assert!(row
             .iter()
@@ -467,7 +464,7 @@ fn accuracy_and_width() {
     assert!(packed.codes.iter().flatten().any(|&v| v == 127));
     assert!(packed.codes.iter().flatten().any(|&v| v == -127));
     for b in 1..=32 {
-        let y = Shared::new(&x[..b].to_vec()).apply(&packed, 128);
+        let y = Shared::new(&x[..b]).apply(&packed, 128);
         assert_eq!(y.len(), b);
         assert!(y
             .iter()

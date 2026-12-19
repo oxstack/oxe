@@ -532,7 +532,7 @@ impl Layer<'_> {
             stats,
         )
     }
-    pub fn project_one(self, name: &str, x: &Batch, stats: &mut Stats) -> Result<Batch> {
+    pub fn project_one(self, name: &str, x: &[crate::Row], stats: &mut Stats) -> Result<Batch> {
         let mut rows = vec![];
         self.run(
             &[name],
