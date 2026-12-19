@@ -37,11 +37,14 @@ pub enum Output {
     Last,
     Greedy,
     None,
+    Step,
 }
 
 // Body words, including the tag. Reserve the request header and ten
 // (expert, weight) pairs per row even for the widest Nano latent.
 const MAX_WORDS: usize = 262145;
+/// Authenticated layout marker for the LayerSplit frame schema.
+pub const STAGE_PROTOCOL: u32 = 0x4e530003;
 pub const EXPERT_ROWS: usize = (MAX_WORDS - 3) / (20 + 768);
 pub const EXPERT_VALUES: usize = MAX_WORDS - 1;
 
@@ -70,6 +73,7 @@ pub enum Frame {
         split: u32,
         tokens: Vec<u32>,
         wide: Vec<f32>,
+        embeddings: Vec<f32>,
     },
     Decide {
         keep: u32,
@@ -78,10 +82,16 @@ pub enum Frame {
         base: u32,
         seed: u32,
         depth: u32,
+        embedding: Vec<f32>,
     },
     Proposal(Vec<u32>),
     Logits(Vec<f32>),
-    Winners(Vec<u32>),
+    Winners {
+        ids: Vec<u32>,
+        proposal: Vec<u32>,
+    },
+    NeedRow(u32),
+    Embedding(Vec<f32>),
     NemoLatentExpertReq {
         block: u32,
         routes: Vec<[(u32, f32); 10]>,
@@ -115,6 +125,52 @@ fn valid_routes(row: &[(u32, f32); 10]) -> bool {
         id < 512 && (0.0..=3.16).contains(&p) && !row[..i].iter().any(|&(other, _)| other == id)
     })
 }
+// Send two BF16 values per word only when every low half is zero.
+// Other checkpoint formats retain their entire expanded FP32 value.
+fn put_rows(v: &mut Vec<u32>, rows: &[f32], n: usize) -> io::Result<()> {
+    check(
+        !rows.is_empty()
+            && rows.len() <= 3072 * n
+            && rows.len().is_multiple_of(n)
+            && rows.iter().all(|x| x.is_finite()),
+    )?;
+    let packed = rows.len().is_multiple_of(2) && rows.iter().all(|x| x.to_bits() & 65535 == 0);
+    v.push((rows.len() as u32) * 2 + u32::from(packed));
+    if packed {
+        v.extend(
+            rows.as_chunks::<2>()
+                .0
+                .iter()
+                .map(|x| x[0].to_bits() >> 16 | x[1].to_bits()),
+        );
+    } else {
+        v.extend(rows.iter().map(|x| x.to_bits()));
+    }
+    Ok(())
+}
+fn get_rows(data: &[u32], n: usize) -> io::Result<(Vec<f32>, &[u32])> {
+    let (&tag, data) = data.split_first().ok_or(InvalidData)?;
+    let len = (tag >> 1) as usize;
+    check(len > 0 && len <= 3072 * n && len.is_multiple_of(n))?;
+    let packed = tag & 1 != 0;
+    let words = if packed {
+        check(len.is_multiple_of(2))?;
+        len / 2
+    } else {
+        len
+    };
+    check(data.len() >= words)?;
+    let (src, rest) = data.split_at(words);
+    let rows: Vec<_> = if packed {
+        src.iter()
+            .flat_map(|&w| [f32::from_bits(w << 16), f32::from_bits(w & 0xffff0000)])
+            .collect()
+    } else {
+        src.iter().copied().map(f32::from_bits).collect()
+    };
+    check(rows.iter().all(|x| x.is_finite()))?;
+    Ok((rows, rest))
+}
 impl Frame {
     fn encode(&self) -> io::Result<Vec<u32>> {
         let mut v = vec![];
@@ -125,14 +181,25 @@ impl Frame {
                 split,
                 tokens,
                 wide,
+                embeddings,
             } => {
                 check((1..=8).contains(&tokens.len()) && wide.len() <= tokens.len() * 9216)?;
                 v.extend([1, *output as u32, *base, *split, tokens.len() as u32]);
                 v.extend(tokens);
+                put_rows(&mut v, embeddings, tokens.len())?;
                 v.extend(wide.iter().map(|x| x.to_bits()));
             }
             Decide { keep } => v.extend([2, *keep]),
-            Draft { base, seed, depth } => v.extend([3, *base, *seed, *depth]),
+            Draft {
+                base,
+                seed,
+                depth,
+                embedding,
+            } => {
+                check(*depth <= 3)?;
+                v.extend([3, *base, *seed, *depth]);
+                put_rows(&mut v, embedding, 1)?;
+            }
             Proposal(t) => {
                 check(t.len() <= 4)?;
                 v.push(4);
@@ -186,10 +253,16 @@ impl Frame {
                     v.extend(latent.iter().map(|x| x.to_bits()))
                 }
             }
-            Winners(t) => {
-                check((1..=8).contains(&t.len()))?;
-                v.push(10);
-                v.extend(t)
+            Winners { ids, proposal } => {
+                check((1..=8).contains(&ids.len()) && (1..=4).contains(&proposal.len()))?;
+                v.extend([10, ids.len() as u32]);
+                v.extend(ids);
+                v.extend(proposal)
+            }
+            NeedRow(id) => v.extend([16, *id]),
+            Embedding(row) => {
+                v.push(17);
+                put_rows(&mut v, row, 1)?;
             }
             WideExperts { block, rows } => {
                 check(*block < 40 && (9..=4096).contains(rows))?;
@@ -214,25 +287,39 @@ impl Frame {
             Ok(x.iter().copied().map(f32::from_bits).collect())
         };
         match *v {
-            [1, out @ 0..=3, base, split, n, ref rest @ ..]
+            [1, out @ 0..=4, base, split, n, ref rest @ ..]
                 if (1..40).contains(&split) && (1..=8).contains(&n) && base <= 1048576 - n =>
             {
                 let n = n as usize;
-                check(
-                    rest.len() > n
-                        && rest.len() <= n * (9216 + 1)
-                        && (rest.len() - n).is_multiple_of(n * 3),
-                )?;
+                check(rest.len() > n)?;
+                let (embeddings, wide) = get_rows(&rest[n..], n)?;
+                check(wide.len() == embeddings.len() * 3)?;
                 Ok(NemoStageBoundary {
-                    output: [Output::All, Output::Last, Output::Greedy, Output::None][out as usize],
+                    output: [
+                        Output::All,
+                        Output::Last,
+                        Output::Greedy,
+                        Output::None,
+                        Output::Step,
+                    ][out as usize],
                     base,
                     split,
                     tokens: rest[..n].to_vec(),
-                    wide: floats(&rest[n..])?,
+                    wide: floats(wide)?,
+                    embeddings,
                 })
             }
             [2, keep @ 0..=8] => Ok(Decide { keep }),
-            [3, base, seed, depth @ 0..=3] => Ok(Draft { base, seed, depth }),
+            [3, base, seed, depth @ 0..=3, ref data @ ..] => {
+                let (embedding, tail) = get_rows(data, 1)?;
+                check(tail.is_empty())?;
+                Ok(Draft {
+                    base,
+                    seed,
+                    depth,
+                    embedding,
+                })
+            }
             [4, ref t @ ..] if (1..=4).contains(&t.len()) => Ok(Proposal(t.to_vec())),
             [5, ref x @ ..] if x.len() <= 262144 => Ok(Logits(floats(x)?)),
             [11, c @ 0..=1, lo, hi, ref plan @ ..] if plan.len() <= 42 => Ok(Hello {
@@ -284,7 +371,20 @@ impl Frame {
             [12, n @ 1..=16] => Ok(WholeBanks(n)),
             [8] => Ok(Ack),
             [9] => Ok(Close),
-            [10, ref t @ ..] if (1..=8).contains(&t.len()) => Ok(Winners(t.to_vec())),
+            [10, n @ 1..=8, ref t @ ..]
+                if (1..=4).contains(&t.len().saturating_sub(n as usize)) =>
+            {
+                Ok(Winners {
+                    ids: t[..n as usize].to_vec(),
+                    proposal: t[n as usize..].to_vec(),
+                })
+            }
+            [16, id] => Ok(NeedRow(id)),
+            [17, ref data @ ..] => {
+                let (row, tail) = get_rows(data, 1)?;
+                check(tail.is_empty())?;
+                Ok(Embedding(row))
+            }
             _ => Err(InvalidData.into()),
         }
     }
@@ -439,8 +539,37 @@ mod tests {
             split: 20,
             tokens: vec![2],
             wide: vec![1.; 9216],
+            embeddings: vec![-0.; 3072],
         };
-        assert_eq!(stage.encode()?.len() * 4, 36864 + 24);
+        assert_eq!(stage.encode()?.len() * 4, 36864 + 6144 + 28);
+        for f in [
+            stage,
+            StagePrefill(64),
+            Embedding(vec![1.234567, -0.]),
+            NeedRow(7),
+            Draft {
+                base: 7,
+                seed: 12,
+                depth: 3,
+                embedding: vec![1., -2.],
+            },
+            Winners {
+                ids: vec![2, 3],
+                proposal: vec![3, 4],
+            },
+        ] {
+            let words = f.encode()?;
+            assert_eq!(Frame::decode(&words)?, f);
+            assert!(Frame::decode(&words[..1]).is_err());
+        }
+        for bad in [
+            &[17, 5, 0x7f800000][..],
+            &[17, 3],
+            &[17, 6146],
+            &[10, 2, 1, 2],
+        ] {
+            assert!(Frame::decode(bad).is_err());
+        }
         assert_eq!(req.encode()?.len() * 4, 3072 + 92);
         // Isolate framing from the challenge exchange in this byte-level test.
         link.established = true;
