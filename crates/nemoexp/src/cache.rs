@@ -285,21 +285,32 @@ impl MtpSlots {
 // Read directly into the reusable mapping. Unaligned checkpoint spans need
 // at most two extra pages each. A packed sidecar needs no conversion.
 impl Job {
-    fn stage(&self, s: Shape, cache: Option<&PackCache>, slot: &mut [u8]) -> Result<Instant> {
+    fn stage(
+        &self,
+        s: Shape,
+        cache: Option<&PackCache>,
+        slot: &mut [u8],
+        loaded: bool,
+    ) -> Result<Instant> {
         let stride = s.latent * s.hidden / 32 * 34;
         if let (Some(span), Some(cache)) = (&self.packed, cache) {
-            if span.read_into(slot).is_ok() {
+            if loaded || span.read_into(slot).is_ok() {
                 let end = Instant::now();
                 if cache.valid(self.key, &slot[..stride]) {
                     return Ok(end);
                 }
             }
         }
+        let loaded = loaded && self.packed.is_none();
         let mut ranges = Vec::with_capacity(4);
         let mut offset = 0;
         for (codes, scale) in &self.expert.0 {
             for span in std::iter::once(codes).chain(scale) {
-                let range = span.read_into(&mut slot[offset..])?;
+                let range = if loaded {
+                    0..span.len
+                } else {
+                    span.read_into(&mut slot[offset..])?
+                };
                 ranges.push(offset + range.start..offset + range.end);
                 offset += range.end.next_multiple_of(4096);
             }
@@ -338,7 +349,37 @@ impl Span {
     }
 }
 
+type StreamResult = (usize, MmapMut, Result<Instant>);
+// Cache is shared for read-only routing. Only its owner takes the receiver.
+struct Prefetch {
+    block: usize,
+    result: std::sync::Mutex<std::sync::mpsc::Receiver<StreamResult>>,
+}
+struct StreamTask {
+    id: usize,
+    job: Job,
+    slot: MmapMut,
+    shape: Shape,
+    cache: Option<Arc<PackCache>>,
+    tx: std::sync::mpsc::Sender<StreamResult>,
+}
+impl StreamTask {
+    fn finish(mut self, loaded: bool) {
+        let result = self
+            .job
+            .stage(self.shape, self.cache.as_deref(), &mut self.slot, loaded);
+        let _ = self.tx.send((self.id, self.slot, result));
+    }
+}
+
 pub(crate) const STREAM_SLOTS: usize = 16;
+const READER_THREADS: usize = 3;
+fn stream_limit(bytes: usize) -> usize {
+    // A raw conversion may hold a packed expert and two half-size matrices
+    // beside its mapping. Reserve that scratch even on sidecar retry.
+    let pages = bytes.checked_next_multiple_of(4096).unwrap_or(usize::MAX);
+    STREAM_SLOTS.min(((64usize << 20) / pages).saturating_sub(2 * READER_THREADS))
+}
 // io-wq can retain the submitting thread's affinity. Keep the ring
 // and its submitters together for the entire lifetime of each phase.
 pub(crate) struct Readers {
@@ -351,7 +392,7 @@ pub(crate) struct Readers {
 impl Readers {
     fn new(#[cfg(target_os = "linux")] io_mask: Option<crate::affinity::Mask>) -> Result<Self> {
         let readers = rayon::ThreadPoolBuilder::new()
-            .num_threads(3)
+            .num_threads(READER_THREADS)
             .thread_name(|i| format!("nano-read-{i}"))
             .build()
             .map_err(|e| e.to_string())?;
@@ -371,6 +412,10 @@ impl Readers {
 
 pub struct Cache {
     staging: Vec<MmapMut>,
+    #[cfg(target_os = "linux")]
+    stream_qd: usize,
+    hint: Option<Prefetch>,
+    prefetch: bool,
     pub io: Readers,
     prefill_io: Option<Readers>,
     arena: Option<MmapMut>,
@@ -437,6 +482,14 @@ impl Cache {
             io,
             prefill_io,
             staging: Vec::new(),
+            #[cfg(target_os = "linux")]
+            stream_qd: std::env::var("OXE_NEMO_PREFILL_IO_QD")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(32)
+                .min(64),
+            hint: None,
+            prefetch: std::env::var("OXE_NEMO_PREFILL_PREFETCH").as_deref() == Ok("1"),
             arena,
             images: (0..capacity).map(|_| None).collect(),
             sidecar,
@@ -594,6 +647,37 @@ impl Cache {
         let k = b * self.s.experts + id;
         self.slots[self.partition(k)].contains_key(&k)
     }
+    // Borrow one idle stream slot across the mixer. A hint never admits to LFU.
+    pub fn prefetch_hint(&mut self, b: usize, experts: &[Expert]) {
+        if !self.prefetch || self.hint.is_some() || self.staging.is_empty() {
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        if self.stream_qd == 0 {
+            return;
+        }
+        let start = b * self.s.experts;
+        let Some(id) = (0..experts.len())
+            .filter(|&id| !self.resident(b, id))
+            .max_by_key(|&id| (self.count[start + id], std::cmp::Reverse(id)))
+        else {
+            return;
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let task = StreamTask {
+            id,
+            job: Job::new(start + id, &experts[id], self.sidecar.as_deref()),
+            slot: self.staging.pop().unwrap(),
+            shape: self.s,
+            cache: self.sidecar.clone(),
+            tx,
+        };
+        self.io.readers.spawn_fifo(move || task.finish(false));
+        self.hint = Some(Prefetch {
+            block: b,
+            result: std::sync::Mutex::new(rx),
+        });
+    }
     // Each nonempty bin owns exactly one job or references one resident.
     // Slots travel with jobs, never enter LFU, and return in completion order.
     pub fn stream(
@@ -612,30 +696,67 @@ impl Cache {
         stats.hits += resident.iter().map(|&i| bins[i].len()).sum::<usize>() as u64;
         let s = self.s;
         let (tx, rx) = std::sync::mpsc::channel();
-        let readers = &self.io.readers;
-        let sidecar = &self.sidecar;
-        let mut submit = |id: usize, mut slot: MmapMut| {
-            let tx = tx.clone();
-            let cache = sidecar.clone();
-            let job = Job::new(b * s.experts + id, &experts[id], cache.as_deref());
-            stats.distinct_cold_experts += 1;
-            stats.prefill_misses += 1;
-            stats.misses += 1;
-            readers.spawn_fifo(move || {
-                let result = job.stage(s, cache.as_deref(), &mut slot);
-                drop(cache);
-                let _ = tx.send((id, slot, result));
-            });
-        };
-        let mut active = cold.len().min(STREAM_SLOTS);
+        let mut cold = cold;
+        let mut hinted = 0;
+        if let Some(Prefetch { block, result: rx }) = self.hint.take() {
+            if let Ok((id, slot, result)) = rx.into_inner().unwrap().recv() {
+                if block == b && result.is_ok() && cold.contains(&id) {
+                    cold.retain(|&x| x != id);
+                    tx.send((id, slot, result)).unwrap();
+                    hinted = 1;
+                } else {
+                    self.staging.push(slot);
+                }
+            }
+        }
+        let bytes = self
+            .stride
+            .checked_add(8 * 4096)
+            .ok_or("Nano staging overflow")?;
+        let limit = stream_limit(bytes);
+        if limit == 0 {
+            return Err("Nano expert exceeds stream budget".into());
+        }
+        let mut active = cold.len().min(limit - hinted);
         while self.staging.len() < active {
             self.staging
-                .push(MmapMut::map_anon(self.stride + 8 * 4096).map_err(|e| e.to_string())?);
+                .push(MmapMut::map_anon(bytes).map_err(|e| e.to_string())?);
         }
+        #[cfg(target_os = "linux")]
+        let (mut available, mut stream) = (self.io.ring.take(), None);
+        #[cfg(target_os = "linux")]
+        let depth = self.stream_qd;
+        let readers = &self.io.readers;
+        let sidecar = &self.sidecar;
+        let mut misses = hinted;
+        let mut submit = |id: usize, slot: MmapMut| {
+            misses += 1;
+            let task = StreamTask {
+                id,
+                job: Job::new(b * s.experts + id, &experts[id], sidecar.as_deref()),
+                slot,
+                shape: s,
+                cache: sidecar.clone(),
+                tx: tx.clone(),
+            };
+            #[cfg(target_os = "linux")]
+            if depth > 0 && ring::eligible(&task.job) {
+                // Keep all three readers available on unaligned checkpoints.
+                if let Some(ring) = available.take() {
+                    stream = Some(ring::Stream::start(ring, depth, readers.clone()));
+                }
+                if let Some(stream) = &stream {
+                    stream.send(task);
+                    return;
+                }
+            }
+            readers.spawn_fifo(move || task.finish(false));
+        };
         let mut cold = cold.into_iter();
         for id in cold.by_ref().take(active) {
             submit(id, self.staging.pop().unwrap());
         }
+        active += hinted;
         let start = Instant::now();
         let mut status = Ok(());
         for id in resident {
@@ -675,6 +796,13 @@ impl Cache {
             }
             // Drain outstanding jobs even when one read failed.
             self.staging.push(slot);
+        }
+        stats.distinct_cold_experts += misses as u64;
+        stats.prefill_misses += misses as u64;
+        stats.misses += misses as u64;
+        #[cfg(target_os = "linux")]
+        {
+            self.io.ring = stream.map_or(available, ring::Stream::finish);
         }
         status
     }
@@ -1111,4 +1239,183 @@ fn phase_readers_reuse_pinned_workers() {
         assert!(Arc::ptr_eq(&cache.io.readers, &decode));
     }
     assert_eq!(sched_getaffinity(None).unwrap(), allowed);
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn stream_direct_pack_matches_blocking_and_drains() {
+    use crate::{
+        descriptor::{Block, Ffn, Mixer},
+        weights::{DenseQuantMode, Plan, Weights},
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = tempfile::tempdir().unwrap();
+    // Two full chunks and a 32 KiB tail. The empty checkpoint cannot
+    // accidentally satisfy a corrupt or missing sidecar read.
+    let shape = Shape {
+        latent: 256,
+        hidden: 2048,
+        experts: 37,
+        ..crate::NANO
+    };
+    let mut cache = Cache::new(shape, 2).unwrap();
+    let raw = tempfile::NamedTempFile::new().unwrap();
+    let src = Source::open(raw.path()).unwrap();
+    let empty = Span::new(&src, 0, 0).unwrap();
+    let experts = vec![Expert([(empty.clone(), None), (empty, None)]); shape.experts];
+    let plan = Plan {
+        #[cfg(feature = "npu-prefill")]
+        hmx: None,
+        fleet: false,
+        checkpoint_fingerprint: [0; 32],
+        fingerprint: [0; 32],
+        blocks: (0..2)
+            .map(|_| {
+                (
+                    Block {
+                        mixer: Mixer::Gdp,
+                        ffn: Ffn::Moe,
+                    },
+                    Weights {
+                        experts: experts.clone(),
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect(),
+        root: Default::default(),
+        bytes: 0,
+        dense: DenseQuantMode::Bf16,
+    };
+    let pack = Arc::new(PackCache::open(&dir.path().join("test.pack"), &plan, shape).unwrap());
+    let mut bytes: Vec<u8> = (0..cache.stride).map(|i| (i ^ (i >> 13)) as u8).collect();
+    for id in 0..=shape.experts {
+        bytes[0] = id as u8;
+        pack.store(id, &bytes).unwrap();
+    }
+    cache.sidecar = Some(pack.clone());
+    let bins = vec![vec![0]; shape.experts];
+    let before = cache.profile();
+    let run = |cache: &mut Cache, qd, n| {
+        cache.stream_qd = qd;
+        let mut stats = crate::stats::Stats::default();
+        let mut out = vec![Vec::new(); n];
+        cache
+            .stream(0, &experts, &bins[..n], &mut stats, None, |id, up, down| {
+                assert!(out[id].is_empty());
+                out[id].extend_from_slice(up);
+                out[id].extend_from_slice(down);
+                0
+            })
+            .unwrap();
+        assert_eq!(stats.prefill_misses, n as u64);
+        assert_eq!(cache.profile(), before);
+        out
+    };
+    let direct = cache.io.ring.is_some() && pack.span(0).unwrap().src.direct.is_some();
+    let baseline = run(&mut cache, 0, shape.experts);
+    let initial = ring::COMPLETED.load(Ordering::Relaxed);
+    for qd in [1, 32, 64] {
+        assert_eq!(run(&mut cache, qd, 1), baseline[..1]);
+        assert_eq!(run(&mut cache, qd, shape.experts), baseline);
+    }
+    if direct {
+        assert!(ring::COMPLETED.load(Ordering::Relaxed) - initial >= 3 * (shape.experts + 1));
+    } else {
+        eprintln!("io_uring or direct I/O unavailable, tested fallback only");
+    }
+    cache.prefetch = true;
+    cache.prefetch_hint(1, &experts);
+    assert_eq!(cache.staging.len(), STREAM_SLOTS - 1);
+    cache
+        .stream(
+            1,
+            &experts,
+            &bins[..1],
+            &mut Default::default(),
+            None,
+            |_, up, _| {
+                assert_eq!(up[0], shape.experts as u8);
+                0
+            },
+        )
+        .unwrap();
+    let cancel = AtomicBool::new(false);
+    let mut calls = 0;
+    let result = cache.stream(
+        0,
+        &experts,
+        &bins,
+        &mut Default::default(),
+        Some(&cancel),
+        |_, _, _| {
+            calls += 1;
+            cancel.store(true, Ordering::Relaxed);
+            0
+        },
+    );
+    assert!(result.unwrap_err().starts_with("[cancelled]"));
+    assert_eq!(calls, 1);
+    assert_eq!(run(&mut cache, 32, shape.experts), baseline);
+    pack.span(0).unwrap().src.file.set_len(0).unwrap();
+    assert!(cache
+        .stream(
+            0,
+            &experts,
+            &bins,
+            &mut Default::default(),
+            None,
+            |_, _, _| panic!("short read")
+        )
+        .is_err());
+    assert_eq!(cache.staging.len(), STREAM_SLOTS);
+    assert_eq!(cache.profile(), before);
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn stream_raw_spans_and_unaligned_fallback() {
+    for (latent, hidden, offset) in [(256, 512, 0), (256, 512, 37), (32, 32, 1)] {
+        let shape = Shape {
+            latent,
+            hidden,
+            experts: 1,
+            ..crate::NANO
+        };
+        let mut cache = Cache::new(shape, 1).unwrap();
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let bytes: Vec<_> = (0..cache.stride).map(|i| (i ^ (i >> 8)) as u8).collect();
+        file.as_file().write_all_at(&bytes, offset).unwrap();
+        let src = Source::open(file.path()).unwrap();
+        let span = Span::new(&src, offset, bytes.len()).unwrap();
+        let half = bytes.len() / 2;
+        let experts = [Expert([
+            (span.part(0, half), None),
+            (span.part(half, half), None),
+        ])];
+        let job = Job::new(0, &experts[0], None);
+        assert_eq!(ring::eligible(&job), offset == 0 && src.direct.is_some());
+        let mut read = |depth| {
+            cache.stream_qd = depth;
+            let mut data = Vec::new();
+            cache
+                .stream(
+                    0,
+                    &experts,
+                    &[vec![0]],
+                    &mut Default::default(),
+                    None,
+                    |_, up, down| {
+                        data.extend_from_slice(up);
+                        data.extend_from_slice(down);
+                        0
+                    },
+                )
+                .unwrap();
+            data
+        };
+        let baseline = read(0);
+        assert_eq!(baseline.len(), bytes.len());
+        assert_eq!(read(32), baseline);
+    }
 }

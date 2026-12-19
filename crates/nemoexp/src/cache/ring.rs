@@ -202,3 +202,206 @@ fn split_and_whole_read_identical() {
         }
     }
 }
+
+// One reader drives the SQ while the other two validate or pack completed
+// experts. The consumer supplies the only slots, bounding both channels.
+use super::StreamTask;
+use std::sync::mpsc;
+pub(super) struct Stream {
+    tx: mpsc::Sender<StreamTask>,
+    done: mpsc::Receiver<IoUring>,
+}
+
+impl Stream {
+    pub(super) fn start(ring: IoUring, depth: usize, pool: Arc<rayon::ThreadPool>) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let (ret, done) = mpsc::channel();
+        pool.clone().spawn_fifo(move || {
+            let mut pump = Pump::new(ring);
+            if pump.run(rx, depth, &pool) {
+                let _ = ret.send(pump.ring.take().unwrap());
+            }
+        });
+        Self { tx, done }
+    }
+    pub(super) fn send(&self, task: StreamTask) {
+        if let Err(e) = self.tx.send(task) {
+            e.0.finish(false);
+        }
+    }
+    pub(super) fn finish(self) -> Option<IoUring> {
+        drop(self.tx);
+        self.done.recv().ok()
+    }
+}
+
+struct InFlight {
+    task: StreamTask,
+    left: usize,
+    valid: bool,
+}
+#[cfg(test)]
+pub(super) static COMPLETED: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+const CHUNK: usize = 256 << 10;
+pub(super) fn eligible(job: &super::Job) -> bool {
+    let aligned = |s: &Span| {
+        s.src.direct.is_some()
+            && s.off.is_multiple_of(PAGE as u64)
+            && s.len != 0
+            && s.len.is_multiple_of(PAGE)
+    };
+    if let Some(span) = &job.packed {
+        return aligned(span);
+    }
+    job.expert
+        .0
+        .iter()
+        .all(|(codes, scale)| aligned(codes) && scale.as_ref().is_none_or(aligned))
+}
+
+fn chunks(task: &mut StreamTask, index: usize) -> Option<Vec<io_uring::squeue::Entry>> {
+    let mut entries = Vec::new();
+    let mut start = 0;
+    let capacity = task.slot.len();
+    let base = task.slot.as_mut_ptr();
+    let mut add = |span: &Span| {
+        let fd = types::Fd(span.src.direct.as_ref()?.as_raw_fd());
+        if !span.off.is_multiple_of(PAGE as u64)
+            || !span.len.is_multiple_of(PAGE)
+            || span.len == 0
+            || span.len > capacity - start
+        {
+            return None;
+        }
+        for offset in (0..span.len).step_by(CHUNK) {
+            let size = CHUNK.min(span.len - offset);
+            entries.push(
+                opcode::Read::new(fd, base.wrapping_add(start + offset), size as u32)
+                    .offset(span.off + offset as u64)
+                    .build()
+                    .user_data((index as u64) << 32 | size as u64),
+            );
+        }
+        start += span.len;
+        Some(())
+    };
+    if let Some(span) = &task.job.packed {
+        add(span)?;
+    } else {
+        for (codes, scale) in &task.job.expert.0 {
+            add(codes)?;
+            if let Some(span) = scale {
+                add(span)?;
+            }
+        }
+    }
+    Some(entries)
+}
+
+struct Pump {
+    ring: Option<IoUring>,
+    jobs: Vec<Option<InFlight>>,
+    outstanding: usize,
+}
+impl Pump {
+    fn new(ring: IoUring) -> Self {
+        Self {
+            ring: Some(ring),
+            jobs: (0..super::STREAM_SLOTS).map(|_| None).collect(),
+            outstanding: 0,
+        }
+    }
+    fn run(
+        &mut self,
+        rx: mpsc::Receiver<StreamTask>,
+        depth: usize,
+        pool: &rayon::ThreadPool,
+    ) -> bool {
+        let ring = self.ring.as_mut().unwrap();
+        let mut pending = std::collections::VecDeque::new();
+        loop {
+            while self.outstanding < depth {
+                if let Some(entry) = pending.pop_front() {
+                    // SAFETY: each SQE targets a disjoint aligned chunk. Its job
+                    // owns the mapping and fd until all its CQEs have arrived.
+                    unsafe {
+                        ring.submission().push(&entry).unwrap();
+                    }
+                    self.outstanding += 1;
+                    continue;
+                }
+                let mut task = if self.outstanding == 0 {
+                    let Ok(task) = rx.recv() else {
+                        return true;
+                    };
+                    task
+                } else if let Ok(task) = rx.try_recv() {
+                    task
+                } else {
+                    break;
+                };
+                let index = self.jobs.iter().position(Option::is_none).unwrap();
+                if let Some(entries) = chunks(&mut task, index) {
+                    self.jobs[index] = Some(InFlight {
+                        task,
+                        left: entries.len(),
+                        valid: true,
+                    });
+                    pending.extend(entries);
+                } else {
+                    pool.spawn_fifo(move || task.finish(false));
+                }
+            }
+            match ring.submit_and_wait(1) {
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    self.drain();
+                    for job in self.jobs.iter_mut().filter_map(Option::take) {
+                        pool.spawn_fifo(move || job.task.finish(false));
+                    }
+                    for task in rx {
+                        pool.spawn_fifo(move || task.finish(false));
+                    }
+                    return false;
+                }
+                Ok(_) => {}
+            }
+            for c in ring.completion() {
+                self.outstanding -= 1;
+                let slot = &mut self.jobs[(c.user_data() >> 32) as usize];
+                let job = slot.as_mut().unwrap();
+                job.valid &= c.result() == c.user_data() as u32 as i32;
+                job.left -= 1;
+                if job.left == 0 {
+                    let job = slot.take().unwrap();
+                    #[cfg(test)]
+                    if job.valid {
+                        COMPLETED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    pool.spawn_fifo(move || job.task.finish(job.valid));
+                }
+            }
+        }
+    }
+    // No SQPOLL: entries still in the SQ cannot start without another enter.
+    // Even if enter fails, ordinary (non-deferred) CQEs remain readable.
+    fn drain(&mut self) {
+        if self.outstanding == 0 {
+            return;
+        }
+        let ring = self.ring.as_mut().unwrap();
+        self.outstanding -= ring.submission().len();
+        while self.outstanding > 0 {
+            self.outstanding -= ring.completion().count();
+            if self.outstanding > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+    }
+}
+impl Drop for Pump {
+    fn drop(&mut self) {
+        self.drain();
+    }
+}

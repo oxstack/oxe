@@ -1733,6 +1733,7 @@ impl Graph {
         self.stats.tokens += streams.len() as u64;
         // One wide shortcut per layers call, reused by every MoE block.
         let mut shortcut: Vec<Batch> = Vec::new();
+        let end = range.end;
         for b in range {
             let (block, w) = &self.shared.plan.blocks[b];
             // A previous verification window is now expired. Reuse its rows
@@ -1971,6 +1972,9 @@ impl Graph {
                 self.stats.moe_body_wall_ns += body.elapsed().as_nanos();
                 merge_mixer(&mut self.stats, &timing);
                 let mut sum = sum?.into_iter();
+                if b + 1 < end {
+                    cache.prefetch_hint(b + 1, &self.shared.plan.blocks[b + 1].1.experts);
+                }
                 let mut shared = shared?.into_iter();
                 for chunk in streams.chunks_mut(tile) {
                     check_cancel(cancel)?;
@@ -2019,6 +2023,9 @@ impl Graph {
                     mixer,
                 )?,
             };
+            if prefilling && b + 1 < end {
+                cache.prefetch_hint(b + 1, &self.shared.plan.blocks[b + 1].1.experts);
+            }
             write(streams, y, &v["hc_ffn_mix"], &v["hc_ffn_write"]);
         }
         self.stats.backbone += start.elapsed();
