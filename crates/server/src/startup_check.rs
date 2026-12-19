@@ -342,6 +342,19 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_GDN_WY_CHUNK", Kind::Word(&["32", "64"])),
     ("OXE_GDN_PAIRED_GRAM", Kind::Bool01),
     ("OXE_NPU_RESIDENT_MOE", Kind::Bool01),
+    (
+        "OXE_QWEN4_STQ_SIDECAR",
+        Kind::Check(|v| {
+            if std::path::Path::new(v)
+                .extension()
+                .is_some_and(|s| s == "oxstq")
+            {
+                Ok(())
+            } else {
+                Err("expected a .oxstq path".into())
+            }
+        }),
+    ),
     ("OXE_QWEN4_PROFILE", Kind::Bool01),
     ("OXE_SPIRV_RESIDENT", Kind::Bool01),
     ("OXE_EV_DEPTH", Kind::Bool01),
@@ -829,4 +842,11 @@ fn nano_spec_ahead_switch() {
     for value in ["", "2", "true"] {
         assert_eq!(check(value).errors.len(), 1);
     }
+}
+
+#[test]
+fn stq_path_is_syntax_checked_without_opening_weights() {
+    let check = |s: &str| check_env(&[("OXE_QWEN4_STQ_SIDECAR".to_owned(), s.to_owned())]);
+    assert!(check("/missing/model.oxstq").errors.is_empty());
+    assert!(!check("model.gguf").errors.is_empty());
 }

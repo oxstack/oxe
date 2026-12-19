@@ -318,6 +318,10 @@ pub trait Engine: Send + 'static {
     /// Scope automatic proposals to one greedy decode slice.
     /// Explicit horizon settings bypass this hook.
     fn set_auto_horizon(&mut self, _enabled: bool) {}
+    /// Resolve optional decode weights before entering the infallible mode switch.
+    fn prepare_decode(&self, _mode: FastMode) -> Result<()> {
+        Ok(())
+    }
     /// Generation only. Even an explicitly relaxed prompt stays outside this scope.
     fn set_decode_mode(&mut self, mode: FastMode) {
         self.set_fast_mode(mode);

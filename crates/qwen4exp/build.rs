@@ -120,6 +120,12 @@ fn main() {
     }
     let csrc = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("csrc");
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
+    if use_asm {
+        println!("cargo:rerun-if-changed=csrc/oxe_qwen4_stq.S");
+        cc::Build::new()
+            .file(csrc.join("oxe_qwen4_stq.S"))
+            .compile("oxe_qwen4_stq");
+    }
     let all = graph_object(&prod, &csrc, use_asm, false);
     if darwin {
         let baseline = graph_object(&prod, &csrc, use_asm, true);
