@@ -298,7 +298,14 @@ static __attribute__((noinline)) void oxe_vl_q80_run(int n, float *const *s, con
 }
 } // namespace
 #ifdef KERNELS_SYS_WAVE14
-extern "C" void oxe_w14_q80_pairs(int, float *const *, const void *, const void *const *, int, int);
+extern "C" void oxe_w14_q80_packed(int, float *const *, const void *, const void *const *, int, void *);
+
+// Keep the 9 KiB worker frame off all other dispatch paths.
+static __attribute__((noinline)) void oxe_w14_q80_pairs(
+        int n, float *const *s, const void *vx, const void *const *vy, int nc) {
+    alignas(16) unsigned char pairs[128][72];
+    oxe_w14_q80_packed(n, s, vx, vy, nc, pairs);
+}
 #endif
 static void oxe_vl_gemv_q8_0(int n, float * const * s, const void * vx, const void * const * vy, int nl, int nc) {
     if (n < QK8_0) return oxe_vl_zero(s, nl, nc/4*4);
@@ -309,7 +316,7 @@ static void oxe_vl_gemv_q8_0(int n, float * const * s, const void * vx, const vo
         // A second 64-block tile would revisit every panel. Keep both
         // accumulators live across the entire K dimension instead.
         if (nl == 2 && nc == 2048 && (n == 2560 || n == 3072 || n == 4096))
-            return oxe_w14_q80_pairs(n, s, vx, vy, nc, nl);
+            return oxe_w14_q80_pairs(n, s, vx, vy, nc);
 #endif
         oxe_vl_q80_run<1>(n, s, vx, vy, nl, nc);
     } else if (nl <= 4) {

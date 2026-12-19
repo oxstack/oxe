@@ -59,6 +59,45 @@ pub struct Barrier {
 // Bit zero is the sense. A waiter sets bit one before sleeping on that same word.
 const PARKED: u32 = 2;
 
+// A monitor notification covers publication, but an idle worker also needs
+// periodic events to reach the futex timeout check without any publisher.
+const ACTIVE_SPINS: u32 = 32;
+
+#[inline]
+fn has_events() -> bool {
+    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+    {
+        static HAVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        // SAFETY: getauxval reads the process auxiliary vector without pointers.
+        *HAVE.get_or_init(|| unsafe { libc::getauxval(libc::AT_HWCAP) & libc::HWCAP_EVTSTRM != 0 })
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_os = "linux")))]
+    false
+}
+
+#[inline]
+fn event_wait(_word: &AtomicU32, _old: u32) {
+    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+    // SAFETY: the aligned atomic stays live. Drain the local event before
+    // arming the monitor. A racing store either changes the LDAXR result
+    // or signals the monitor, even between CMP and WFE. Clear the monitor
+    // on both exits. Callers recheck with Acquire after any spurious wake.
+    unsafe {
+        std::arch::asm!(
+            "sevl",
+            "wfe",
+            "ldaxr {tmp:w}, [{ptr}]",
+            "cmp {tmp:w}, {old:w}",
+            "b.ne 2f",
+            "wfe",
+            "2:",
+            "clrex",
+            tmp = out(reg) _, ptr = in(reg) _word.as_ptr(), old = in(reg) _old,
+            options(nostack)
+        );
+    }
+}
+
 impl Barrier {
     pub fn new(n: usize) -> Barrier {
         assert!(n >= 1);
@@ -92,13 +131,21 @@ impl Barrier {
                 futex_wake_all(&self.sense);
             }
         } else {
-            for _ in 0..1024 {
+            let events = has_events();
+            let attempts = if events { ACTIVE_SPINS + 2 } else { 1024 };
+            for i in 0..attempts {
                 if self.sense.load(Acquire) & 1 == s {
                     return;
                 }
-                spin_loop();
+                if events && i >= ACTIVE_SPINS {
+                    event_wait(&self.sense, s ^ 1);
+                } else {
+                    spin_loop();
+                }
             }
-            self.park(s);
+            if self.sense.load(Acquire) & 1 != s {
+                self.park(s);
+            }
         }
     }
 
@@ -517,6 +564,7 @@ fn run_job(sh: &Shared, tid: usize, sense: &mut u32) {
 }
 
 fn worker_loop(sh: &Shared, tid: usize, mut seen: u32) {
+    let events = !sh.idle_spin.is_zero() && has_events();
     // SAFETY: slot tid belongs to this thread only.
     let sense = unsafe { &mut *sh.senses[tid].get() };
     loop {
@@ -532,9 +580,17 @@ fn worker_loop(sh: &Shared, tid: usize, mut seen: u32) {
             if sh.shutdown.load(Relaxed) {
                 return;
             }
-            spin_loop();
+            let event = events && spins >= ACTIVE_SPINS;
+            if event {
+                event_wait(&sh.epoch, seen);
+                if sh.epoch.load(Relaxed) != seen {
+                    continue;
+                }
+            } else {
+                spin_loop();
+            }
             spins = spins.wrapping_add(1);
-            if spins.is_multiple_of(1024) && start.elapsed() >= sh.idle_spin {
+            if (event || spins.is_multiple_of(1024)) && start.elapsed() >= sh.idle_spin {
                 std::thread::yield_now();
                 sh.sleepers.fetch_add(1, SeqCst);
                 if sh.epoch.load(SeqCst) == seen && !sh.shutdown.load(SeqCst) {
