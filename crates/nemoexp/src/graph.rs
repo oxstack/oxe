@@ -1254,10 +1254,10 @@ fn merge_mixer(stats: &mut Stats, timing: &Stats) {
 }
 
 #[derive(Default)]
-struct Routes {
-    ids: Vec<usize>,
-    weights: Row,
-    latent: Batch,
+pub(crate) struct Routes {
+    pub ids: Vec<usize>,
+    pub weights: Row,
+    pub latent: Batch,
 }
 
 fn stream_routes(
@@ -1269,6 +1269,31 @@ fn stream_routes(
     stats: &mut Stats,
     cancel: Option<&AtomicBool>,
 ) -> Result<Batch> {
+    let outputs = stream_outputs(
+        w,
+        b,
+        cache,
+        &routes,
+        compact,
+        stats,
+        cancel,
+        0..cache.shape().experts,
+    )?;
+    Ok(weighted_routed_sum(outputs, &routes.weights))
+}
+
+// Keep a slot for every original rank, including the other peer's ranks.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn stream_outputs(
+    w: &Weights,
+    b: usize,
+    cache: &mut Cache,
+    routes: &Routes,
+    compact: bool,
+    stats: &mut Stats,
+    cancel: Option<&AtomicBool>,
+    owned: std::ops::Range<usize>,
+) -> Result<Batch> {
     let Routes {
         ids,
         weights,
@@ -1276,13 +1301,15 @@ fn stream_routes(
     } = routes;
     let mut wide = mxfp4::Wide::default();
     let mut timing = Stats::default();
-    let mut sum = vec![vec![0.; latent[0].len()]; latent.len()];
+
     let s = cache.shape();
     let mut bins = vec![Vec::new(); s.experts];
     // A flattened route retains token (route / 10), rank (route % 10)
     // and its original weight even when experts repeat across tokens.
     for (route, &id) in ids.iter().enumerate() {
-        bins[id].push(route);
+        if owned.contains(&id) {
+            bins[id].push(route);
+        }
     }
     if let Some(trace) = &mut stats.trace {
         for (id, bin) in bins.iter().enumerate().filter(|(_, bin)| !bin.is_empty()) {
@@ -1318,13 +1345,7 @@ fn stream_routes(
     })?;
     stats.expert_decode_ns += timing.expert_decode_ns;
     stats.expert_act_ns += timing.expert_act_ns;
-    for (route, y) in outputs.into_iter().enumerate() {
-        for (a, v) in sum[route / 10].iter_mut().zip(y) {
-            *a += v * weights[route]
-        }
-    }
-
-    Ok(sum)
+    Ok(outputs)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1341,10 +1362,11 @@ fn moe(
 ) -> Result<Batch> {
     // Block 40 is proposal-only. Teacher forcing ends at KV append.
     let [trunk, mtp] = cache.limits();
-    let resident_only = b == 40 && mtp == 0;
+    let streaming = remote.as_ref().is_some_and(|peer| peer.streams(b));
+    let resident_only = b == 40 && mtp == 0 && !streaming;
     // A tiny partition may need multiple reads for one route. Keep trunk
     // chunks on token boundaries so grouped kernels see the correct inputs.
-    let chunk = if resident_only {
+    let chunk = if resident_only || (streaming && b == 40) {
         10
     } else if b == 40 {
         mtp
@@ -1355,7 +1377,7 @@ fn moe(
         assert_eq!(r.len(), 1);
     }
     let input = crate::q8::Shared::new(&r);
-    if let Some(peer) = remote {
+    if let Some(peer) = remote.as_mut().filter(|_| !streaming) {
         let (routes, latent) = rayon::join(
             || route(w, &input, cache, b, false),
             || w.m["ffn_latent_down"].shared(&input),
@@ -1505,10 +1527,13 @@ fn moe(
             rayon::join(shortcut, mix_shared)
         }
     } else {
-        let (routes, ((latent, ns), shared)) = rayon::join(
-            || route(cache, stats),
-            || rayon::join(latent_down, mix_shared),
-        );
+        let mix = || rayon::join(latent_down, mix_shared);
+        // Launch hybrid misses before the mixer takes the pool.
+        let (routes, ((latent, ns), shared)) = if streaming {
+            (route(cache, stats), mix())
+        } else {
+            rayon::join(|| route(cache, stats), mix)
+        };
         ((routes, latent, ns, Instant::now(), None), shared)
     };
     let up = evaluate(cache, stats, routes, latent, resident);
@@ -1765,7 +1790,8 @@ impl Graph {
             #[cfg(not(feature = "npu-prefill"))]
             let accelerated = false;
             // Use the same overlapping expert sweep even for a single HMX tile.
-            let tiled = prefilling && (streams.len() > self.tile || accelerated);
+            let fleet_wide = self.remote.is_some() && streams.len() > 8;
+            let tiled = prefilling && (streams.len() > self.tile || accelerated || fleet_wide);
             let tile_ffn = |x: &Batch, shared: bool, stats: &mut Stats| -> Result<Batch> {
                 #[cfg(feature = "npu-prefill")]
                 if let Some(layer) = hmx.filter(|_| x.len() >= crate::hmx::MIN_ROWS) {
@@ -1949,7 +1975,22 @@ impl Graph {
                             routes
                         };
                         body = Instant::now();
-                        stream_routes(w, b, cache, routes, compact, &mut self.stats, cancel)
+                        if let Some(peer) = self.remote.as_mut().filter(|p| p.has_remote(b)) {
+                            peer.wide(b, &routes, |owned| {
+                                stream_outputs(
+                                    w,
+                                    b,
+                                    cache,
+                                    &routes,
+                                    compact,
+                                    &mut self.stats,
+                                    cancel,
+                                    owned,
+                                )
+                            })
+                        } else {
+                            stream_routes(w, b, cache, routes, compact, &mut self.stats, cancel)
+                        }
                     },
                     || -> Result<Batch> {
                         let mut shared = Vec::with_capacity(streams.len());
