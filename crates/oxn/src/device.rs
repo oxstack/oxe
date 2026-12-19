@@ -11,8 +11,8 @@ use std::os::fd::{AsFd, AsRawFd};
 use std::sync::Mutex;
 
 use crate::{
-    AttnParams, Backend, BatchArgs, Buf, GemmArgs, GemmStats, GemmW8a8Args, HcChainArgs,
-    MoeFfnArgs, OP_ATTN, OP_BATCH, OP_GEMM_W8A8,
+    AttnParams, Backend, BatchArgs, Buf, DsaParams, GemmArgs, GemmStats, GemmW8a8Args, HcChainArgs,
+    MoeFfnArgs, OP_ATTN, OP_BATCH, OP_DSA, OP_GEMM_W8A8,
 };
 
 #[repr(C)]
@@ -720,6 +720,63 @@ impl Device {
             == (crate::CAP_ATTN | crate::CAP_ATTN_V2)
     }
 
+    /// True when the loaded DSP skeleton advertises `OXN_CAP_DSA` (`OXN_OP_DSA = 25`).
+    pub fn has_dsa(&mut self) -> bool {
+        (self.query_info_caps() & crate::CAP_DSA) != 0
+    }
+
+    /// Execute Phase 5G VTCM-resident FP16 HMX DeepSeek Sparse Attention (`OXN_OP_DSA = 25`).
+    pub fn dsa(&mut self, session: usize, p: &DsaParams) -> Result<GemmStats, String> {
+        if self.failed() {
+            return Err("device failed or closed".into());
+        }
+        if session >= self.sessions() {
+            return Err("dsa session out of range".into());
+        }
+        if self.imports.is_readonly(session as u32, p.o_slot) {
+            return Err("dsa output is read-only weight slot".into());
+        }
+        let a = p.try_to_wire_args()?;
+        let mut rsp = OxnRsp {
+            status: 0,
+            op: 0,
+            v: [0; 12],
+            magic: 0,
+            pad: 0,
+        };
+        let mut wall = 0f64;
+        let mut err = [0 as c_char; ERR_LEN];
+        let rc = unsafe {
+            oxn_host_cmd(
+                self.h,
+                session as c_int,
+                OP_DSA,
+                a.as_ptr(),
+                a.len() as c_int,
+                &mut rsp,
+                &mut wall,
+                err.as_mut_ptr(),
+                ERR_LEN,
+            )
+        };
+        if rc != 0 {
+            return Err(format!("oxn DSA: {}", err_text(&err)));
+        }
+        let v = &rsp.v;
+        let q = |lo: usize| v[lo] as u64 | ((v[lo + 1] as u64) << 32);
+        Ok(GemmStats {
+            wall_s: wall,
+            dsp_us: v[GV_QTIMER_US],
+            pcycles: q(0),
+            wait_pcycles: q(2),
+            hmx_pcycles: q(9),
+            deq_pcycles: v[GV_DEQ] as u64,
+            steps: v[GV_STEPS],
+            r: v[GV_ROWBLK],
+            c: v[GV_COLBLK],
+        })
+    }
+
     /// Execute Wave 10 Hexagon v73 HMX FlashAttention-2 (`OXN_OP_ATTN = 19`).
     pub fn attn(&mut self, session: usize, p: &AttnParams) -> Result<GemmStats, String> {
         if self.failed() {
@@ -1093,6 +1150,14 @@ impl Backend for Device {
 
     fn supports_attn_v2(&mut self) -> bool {
         Device::has_attn_v2(self)
+    }
+
+    fn dsa(&mut self, session: usize, d: &DsaParams) -> Result<GemmStats, String> {
+        Device::dsa(self, session, d)
+    }
+
+    fn supports_dsa(&mut self) -> bool {
+        Device::has_dsa(self)
     }
 
     fn supports_w8a8_relu2(&mut self) -> bool {

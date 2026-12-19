@@ -57,6 +57,7 @@ enum oxn_op {
     OXN_OP_STREAM = 24, /* dedicated rpcmem fd, first sequence */
     OXN_OP_ECHO_LOOP = 23, /* count */
     OXN_OP_ROOF   = 20, /* a[0] = bitmask 1 HMX, 2 HVX. Returns elapsed us, workers, tiles, vectors/worker. */
+    OXN_OP_DSA    = 25, /* VTCM-resident FP16 HMX DeepSeek Sparse Attention; see common/oxn_dsa_check.h */
 };
 
 /* Capability bits reported in OXN_OP_INFO rsp.v[4] and OXN_OP_START rsp.v[6]. */
@@ -82,7 +83,8 @@ enum oxn_op {
 #define OXN_CAP_GEMM_W4A8           (1u << 19)
 #define OXN_CAP_W8A8_RELU2           (1u << 20)
 #define OXN_CAP_W8A8_XU8             (1u << 21)
-#define OXN_CAPS_ALL                 0x3fffffu
+#define OXN_CAP_DSA                  (1u << 22) /* OXN_OP_DSA VTCM-resident FP16 HMX DeepSeek Sparse Attention */
+#define OXN_CAPS_ALL                 0x7fffffu
 
 /* OXN_OP_BATCH arguments */
 enum {
@@ -203,6 +205,8 @@ enum oxn_err {
     OXN_E_BATCH_ARGS      = OXN_E_BASE + 0x70, /* bad batch slot/bounds/count/flags/sub-op */
     OXN_E_ATTN_ARGS       = OXN_E_BASE + 0x80, /* bad FlashAttention-2 dims/slots/bounds/align/flags */
     OXN_E_ATTN_KERNEL     = OXN_E_BASE + 0x81, /* FlashAttention-2 DSP kernel returned an error */
+    OXN_E_DSA_ARGS        = OXN_E_BASE + 0x82, /* bad DSA dims/slots/bounds/align/overlap/flags */
+    OXN_E_DSA_KERNEL      = OXN_E_BASE + 0x83, /* DSA DSP kernel returned an error */
 };
 
 /* OXN_OP_ATTN (op 19) FlashAttention-2 tensor layouts & arguments:
@@ -246,6 +250,37 @@ enum {
 #define OXN_ATTN_F_FAST_EXP      0x10u
 #define OXN_ATTN_F_KNOWN         (OXN_ATTN_F_CAUSAL | OXN_ATTN_F_GATED | OXN_ATTN_F_KV_Q8 | OXN_ATTN_F_OUT_HMX_TILES | OXN_ATTN_F_FAST_EXP)
 #define OXN_ATTN_GATE_NONE       0xffffffffu
+
+/* OXN_OP_DSA (op 25) VTCM-resident FP16 HMX DeepSeek Sparse Attention:
+ *   Fixed geometry: Hq=16, Hkv=1, D=256, ih=4, d_idx=128, top_k=2048, nkv <= 4096,
+ *   scale = 1/sqrt(256) = 1/16, indexer scale = 1/sqrt(512). All DDR offsets 128B-aligned.
+ *   - Q     (q_slot,   q_off):    [nq, 16, 256] row-major fp16
+ *   - K     (kv_slot,  k_off):    [nkv, 256]    row-major fp16
+ *   - V     (kv_slot,  v_off):    [nkv, 256]    row-major fp16
+ *   - idx_K (kv_slot,  idxk_off): [nkv, 128]    row-major fp16
+ *   - idx_Q (idx_slot, idxq_off): [nq, 4, 128]  row-major fp16
+ *   - proj  (idx_slot, proj_off): [nq, 4]       row-major f32 (padded to 128 B for UDMA)
+ *   - O     (o_slot,   o_off):    [nq, 16, 256] row-major fp16
+ */
+enum {
+    OXN_DSA_Q_SLOT = 0,
+    OXN_DSA_Q_OFF,
+    OXN_DSA_KV_SLOT,
+    OXN_DSA_K_OFF,
+    OXN_DSA_V_OFF,
+    OXN_DSA_IDXK_OFF,
+    OXN_DSA_IDX_SLOT,
+    OXN_DSA_IDXQ_OFF,
+    OXN_DSA_PROJ_OFF,
+    OXN_DSA_O_SLOT,
+    OXN_DSA_O_OFF,
+    OXN_DSA_NQ_NKV,      /* (nq & 0xffff) | ((nkv & 0xffff) << 16) */
+    OXN_DSA_POS0_TOPK,   /* (q_pos0 & 0xffff) | ((top_k & 0xffff) << 16) */
+    OXN_DSA_FLAGS,       /* OXN_DSA_F_* */
+    OXN_DSA_NARGS
+};
+#define OXN_DSA_F_CAUSAL 0x01u
+#define OXN_DSA_F_KNOWN  (OXN_DSA_F_CAUSAL)
 
 struct oxn_cmd {
     uint32_t op;

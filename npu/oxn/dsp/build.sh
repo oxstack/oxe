@@ -259,6 +259,7 @@ SRCS=(
   oxn_moe_ffn
   oxn_hc_chain
   oxn_attn
+  oxn_hmx_dsa
 )
 
 OBJS=()

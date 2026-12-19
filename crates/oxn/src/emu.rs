@@ -11,20 +11,21 @@ use crate::{
     attn_head_dim_supported, attn_kv_q8_row_bytes, moe_ffn_vtcm_min, moe_matrix_bytes,
     w8a8_eff_shift, w8a8_kblk_col_bytes, w8a8_weight_bytes,
     wfmt::{fwht64_inplace, w8a8_wt_byte_idx},
-    AttnParams, Backend, BatchArgs, BatchCmd, Buf, GemmArgs, GemmStats, GemmW8a8Args, HcChainArgs,
-    MoeDesc, MoeFfnArgs, ATTN_F_CAUSAL, ATTN_F_GATED, ATTN_F_KNOWN, ATTN_F_KV_Q8,
+    AttnParams, Backend, BatchArgs, BatchCmd, Buf, DsaParams, GemmArgs, GemmStats, GemmW8a8Args,
+    HcChainArgs, MoeDesc, MoeFfnArgs, ATTN_F_CAUSAL, ATTN_F_GATED, ATTN_F_KNOWN, ATTN_F_KV_Q8,
     ATTN_F_OUT_HMX_TILES, ATTN_HEAD_DIM_256, ATTN_Q8_BLK_BYTES, BATCH_F_KNOWN, BATCH_MAX, CAP_ATTN,
-    CAP_ATTN_V2, CAP_BATCH, CAP_GEMM_NATIVE_QUANT, CAP_GEMM_SWIGLU, CAP_GEMM_W8A8, CAP_W4A8_MOE,
-    CAP_W8A8_SWIGLU, GF_KNOWN, GF_LUT4_IQ3_S, GF_LUT4_IQ3_XXS, GF_LUT4_IQ4_XS, GF_NO_HMX,
+    CAP_ATTN_V2, CAP_BATCH, CAP_DSA, CAP_GEMM_NATIVE_QUANT, CAP_GEMM_SWIGLU, CAP_GEMM_W8A8,
+    CAP_W4A8_MOE, CAP_W8A8_SWIGLU, DSA_D, DSA_D_IDX, DSA_F_CAUSAL, DSA_F_KNOWN, DSA_HQ, DSA_IH,
+    DSA_MAX_N, DSA_TOPK, GF_KNOWN, GF_LUT4_IQ3_S, GF_LUT4_IQ3_XXS, GF_LUT4_IQ4_XS, GF_NO_HMX,
     GF_NO_WFETCH, GF_NO_YWRITE, GF_Q4K, GF_Q5K, GF_Q6K, GF_SWIGLU, GF_W8, GF_WFMT_MASK, GF_YCOL,
     HC_CAP_CHAIN, HC_CAP_OUT_ACT, HC_CAP_PRE_GATED, HC_CAP_SWIGLU, HC_F_KNOWN, HC_F_OUT_ACT,
     HC_F_PRE_GATED, HC_F_SWIGLU, HC_MAX_M, MAX_SLOTS, MAX_SLOT_BYTES, MOE_CAP_FFN,
     MOE_CAP_GATHER_ROWS, MOE_CAP_PER_EXPERT_WSLOT, MOE_CAP_Q6K_8X8, MOE_F_GATE_ONLY,
     MOE_F_GATHER_ROWS, MOE_F_KNOWN, MOE_F_PER_EXPERT_WSLOT, MOE_GATHER_PAD, MOE_KIND_LUT4_IQ3_S,
     MOE_KIND_LUT4_IQ3_XXS, MOE_KIND_LUT4_IQ4_XS, MOE_KIND_Q4K_8X8, MOE_KIND_Q5K_8X8,
-    MOE_KIND_Q6K_8X8, MOE_KIND_W4A8, OP_ATTN, OP_GEMM, OP_GEMM_W8A8, OP_HC_CHAIN, OP_MOE_FFN,
-    OXN_PROTO_VER, W8A8_F_2PASS, W8A8_F_FWHT64, W8A8_F_KNOWN, W8A8_F_SWIGLU, W8A8_F_X_TILES,
-    W8A8_F_YCOL, W8A8_MAX_K_BLK, W8A8_WT_TILE_BYTES,
+    MOE_KIND_Q6K_8X8, MOE_KIND_W4A8, OP_ATTN, OP_DSA, OP_GEMM, OP_GEMM_W8A8, OP_HC_CHAIN,
+    OP_MOE_FFN, OXN_PROTO_VER, W8A8_F_2PASS, W8A8_F_FWHT64, W8A8_F_KNOWN, W8A8_F_SWIGLU,
+    W8A8_F_X_TILES, W8A8_F_YCOL, W8A8_MAX_K_BLK, W8A8_WT_TILE_BYTES,
 };
 
 const ALIGN: usize = 4096;
@@ -740,6 +741,10 @@ impl Backend for Emu {
 
     fn supports_attn_v2(&mut self) -> bool {
         (self.moe_caps & (CAP_ATTN | CAP_ATTN_V2)) == (CAP_ATTN | CAP_ATTN_V2)
+    }
+
+    fn supports_dsa(&mut self) -> bool {
+        (self.moe_caps & CAP_DSA) != 0
     }
 
     fn supports_w8a8_relu2(&mut self) -> bool {
@@ -1663,6 +1668,7 @@ impl Backend for Emu {
         }
         for (i, c) in cmds.iter().enumerate() {
             let output = match c.op {
+                OP_DSA => c.a[9],
                 OP_ATTN => c.a[5],
                 OP_HC_CHAIN => c.a[6],
                 _ => c.a[4],
@@ -1675,7 +1681,7 @@ impl Backend for Emu {
             }
             if !matches!(
                 c.op,
-                OP_GEMM | OP_MOE_FFN | OP_HC_CHAIN | OP_GEMM_W8A8 | OP_ATTN
+                OP_GEMM | OP_MOE_FFN | OP_HC_CHAIN | OP_GEMM_W8A8 | OP_ATTN | OP_DSA
             ) {
                 return Err(format!("BATCH[{i}]: unsupported sub-op {}", c.op));
             }
@@ -1757,6 +1763,7 @@ impl Backend for Emu {
                     c.a[crate::W8A8_AUX_OFF],
                 ),
                 OP_ATTN => emu.attn(session, &AttnParams::from_wire_args(&c.a)),
+                OP_DSA => emu.dsa(session, &DsaParams::from_wire_args(&c.a)),
                 _ => Err(format!("BATCH[{i}]: unsupported sub-op {}", c.op)),
             }
             .map_err(|e| format!("BATCH[{i}]: {e}"))
@@ -2507,6 +2514,280 @@ impl Backend for Emu {
         Ok(GemmStats {
             wall_s: t0.elapsed().as_secs_f64(),
             steps: (hkv * nq.div_ceil(16) * nkv.div_ceil(128)) as u32,
+            ..Default::default()
+        })
+    }
+
+    fn dsa(&mut self, session: usize, d: &DsaParams) -> Result<GemmStats, String> {
+        let t0 = Instant::now();
+        if (self.moe_caps & CAP_DSA) == 0 {
+            return Err("oxn: dsa unsupported by backend".into());
+        }
+        if session >= self.sessions.len() {
+            return Err(format!(
+                "DSA_SESSION: session {session} out of range (have {})",
+                self.sessions.len()
+            ));
+        }
+
+        // Mirror `oxn_dsa_check` in npu/oxn/common/oxn_dsa_check.h strictly.
+        if d.nq == 0 || d.nq > DSA_MAX_N {
+            return Err(format!("DSA_ARGS: invalid nq {}", d.nq));
+        }
+        if d.nkv == 0 || d.nkv > DSA_MAX_N {
+            return Err(format!("DSA_ARGS: invalid nkv {}", d.nkv));
+        }
+        if d.q_pos0 as u64 + d.nq as u64 > d.nkv as u64 {
+            return Err(format!(
+                "DSA_ARGS: causal q_pos0({}) + nq({}) > nkv({})",
+                d.q_pos0, d.nq, d.nkv
+            ));
+        }
+        if d.top_k != DSA_TOPK {
+            return Err(format!(
+                "DSA_ARGS: unsupported top_k {} (expected {DSA_TOPK})",
+                d.top_k
+            ));
+        }
+        let flags = d.flags.bits();
+        if (flags & !DSA_F_KNOWN) != 0 || (flags & DSA_F_CAUSAL) == 0 {
+            return Err(format!("DSA_ARGS: invalid flags 0x{flags:x}"));
+        }
+
+        let tab = &self.sessions[session];
+        for (name, sl) in [
+            ("Q", d.q_slot),
+            ("KV", d.kv_slot),
+            ("IDX", d.idx_slot),
+            ("O", d.o_slot),
+        ] {
+            if sl as usize >= tab.len() {
+                return Err(format!("DSA_ARGS: {name} slot {sl} not mapped"));
+            }
+        }
+        for (name, off) in [
+            ("q_off", d.q_off),
+            ("k_off", d.k_off),
+            ("v_off", d.v_off),
+            ("idxk_off", d.idxk_off),
+            ("idxq_off", d.idxq_off),
+            ("proj_off", d.proj_off),
+            ("o_off", d.o_off),
+        ] {
+            if !off.is_multiple_of(128) {
+                return Err(format!("DSA_ARGS: {name} {off} not 128B aligned"));
+            }
+        }
+
+        let nq = d.nq as usize;
+        let nkv = d.nkv as usize;
+        let q_pos0 = d.q_pos0 as usize;
+        let top_k = d.top_k as usize;
+        let hq = DSA_HQ as usize;
+        let dim = DSA_D as usize;
+        let ih = DSA_IH as usize;
+        let d_idx = DSA_D_IDX as usize;
+
+        let q_bytes = nq as u64 * hq as u64 * dim as u64 * 2;
+        let kv_bytes = nkv as u64 * dim as u64 * 2;
+        let idxk_bytes = nkv as u64 * d_idx as u64 * 2;
+        let idxq_bytes = nq as u64 * ih as u64 * d_idx as u64 * 2;
+        let proj_bytes = (nq as u64 * ih as u64 * 4 + 127) & !127u64;
+        let o_bytes = q_bytes;
+
+        let check_bounds = |name: &str, sl: u32, off: u32, len: u64| -> Result<(), String> {
+            let cap = tab[sl as usize].len as u64;
+            if off as u64 + len > cap {
+                Err(format!(
+                    "DSA_ARGS: {name} {off} + {len} past slot len {cap}"
+                ))
+            } else {
+                Ok(())
+            }
+        };
+        check_bounds("Q", d.q_slot, d.q_off, q_bytes)?;
+        check_bounds("K", d.kv_slot, d.k_off, kv_bytes)?;
+        check_bounds("V", d.kv_slot, d.v_off, kv_bytes)?;
+        check_bounds("idx_K", d.kv_slot, d.idxk_off, idxk_bytes)?;
+        check_bounds("idx_Q", d.idx_slot, d.idxq_off, idxq_bytes)?;
+        check_bounds("proj", d.idx_slot, d.proj_off, proj_bytes)?;
+        check_bounds("O", d.o_slot, d.o_off, o_bytes)?;
+
+        let overlaps = |s0: u32, o0: u32, l0: u64, s1: u32, o1: u32, l1: u64| -> bool {
+            s0 == s1 && (o0 as u64) < (o1 as u64 + l1) && (o1 as u64) < (o0 as u64 + l0)
+        };
+        if overlaps(d.o_slot, d.o_off, o_bytes, d.q_slot, d.q_off, q_bytes)
+            || overlaps(d.o_slot, d.o_off, o_bytes, d.kv_slot, d.k_off, kv_bytes)
+            || overlaps(d.o_slot, d.o_off, o_bytes, d.kv_slot, d.v_off, kv_bytes)
+            || overlaps(
+                d.o_slot, d.o_off, o_bytes, d.kv_slot, d.idxk_off, idxk_bytes,
+            )
+            || overlaps(
+                d.o_slot, d.o_off, o_bytes, d.idx_slot, d.idxq_off, idxq_bytes,
+            )
+            || overlaps(
+                d.o_slot, d.o_off, o_bytes, d.idx_slot, d.proj_off, proj_bytes,
+            )
+        {
+            return Err("DSA_ARGS: output buffer overlaps an input buffer".into());
+        }
+
+        let nkv_eff = d.q_pos0 + d.nq;
+        let n_kblk = nkv_eff.div_ceil(crate::DSA_BK);
+        let need_idx = nkv_eff > d.top_k;
+        let vtcm_req = crate::dsa_vtcm_bytes(n_kblk, need_idx);
+        if (self.vtcm as u64) < vtcm_req {
+            return Err(format!(
+                "DSA_ARGS: vtcm {} below required {vtcm_req}",
+                self.vtcm
+            ));
+        }
+
+        if self.validating {
+            return Ok(GemmStats::default());
+        }
+
+        let q_bytes_s = unsafe {
+            std::slice::from_raw_parts(
+                tab[d.q_slot as usize].ptr.add(d.q_off as usize),
+                q_bytes as usize,
+            )
+        };
+        let k_bytes_s = unsafe {
+            std::slice::from_raw_parts(
+                tab[d.kv_slot as usize].ptr.add(d.k_off as usize),
+                kv_bytes as usize,
+            )
+        };
+        let v_bytes_s = unsafe {
+            std::slice::from_raw_parts(
+                tab[d.kv_slot as usize].ptr.add(d.v_off as usize),
+                kv_bytes as usize,
+            )
+        };
+        let idxk_bytes_s = unsafe {
+            std::slice::from_raw_parts(
+                tab[d.kv_slot as usize].ptr.add(d.idxk_off as usize),
+                idxk_bytes as usize,
+            )
+        };
+        let idxq_bytes_s = unsafe {
+            std::slice::from_raw_parts(
+                tab[d.idx_slot as usize].ptr.add(d.idxq_off as usize),
+                idxq_bytes as usize,
+            )
+        };
+        let proj_raw_bytes = nq * ih * 4;
+        let proj_bytes_s = unsafe {
+            std::slice::from_raw_parts(
+                tab[d.idx_slot as usize].ptr.add(d.proj_off as usize),
+                proj_raw_bytes,
+            )
+        };
+        let o_ptr = unsafe { tab[d.o_slot as usize].ptr.add(d.o_off as usize) };
+
+        let scale = 1.0f64 / (dim as f64).sqrt();
+        let idx_scale = 1.0f64 / ((ih * d_idx) as f64).sqrt();
+        let mut cands = Vec::<(f64, usize)>::with_capacity(nkv);
+        let mut sel = vec![false; nkv];
+        let mut scores = vec![0.0f64; nkv];
+        let mut acc = vec![0.0f64; dim];
+        let mut q_row = vec![0.0f64; dim];
+        let mut iq_row = vec![0.0f64; ih * d_idx];
+
+        let mut total_steps = 0u32;
+        for t in 0..nq {
+            let n_keys = (q_pos0 + t + 1).min(nkv);
+            sel[..n_keys].fill(false);
+            if n_keys <= top_k {
+                sel[..n_keys].fill(true);
+            } else {
+                for (x, slot) in iq_row.iter_mut().enumerate().take(ih * d_idx) {
+                    *slot = half_to_f32(u16_at(idxq_bytes_s, (t * ih * d_idx + x) * 2)) as f64;
+                }
+                let p_vals: [f64; 4] = std::array::from_fn(|h| {
+                    let off = (t * ih + h) * 4;
+                    let bits = u32::from_le_bytes(proj_bytes_s[off..off + 4].try_into().unwrap());
+                    f32::from_bits(bits) as f64 * idx_scale
+                });
+                cands.clear();
+                for i in 0..n_keys {
+                    let mut sc = 0.0f64;
+                    let ik_base = i * d_idx * 2;
+                    for (h, &ph) in p_vals.iter().enumerate() {
+                        let mut dot = 0.0f64;
+                        let iq_h = &iq_row[h * d_idx..(h + 1) * d_idx];
+                        for (j, &qv) in iq_h.iter().enumerate() {
+                            dot += qv * half_to_f32(u16_at(idxk_bytes_s, ik_base + j * 2)) as f64;
+                        }
+                        if dot > 0.0 {
+                            sc += dot * ph;
+                        }
+                    }
+                    if sc == 0.0 {
+                        sc = 0.0; // canonicalize -0.0 to +0.0
+                    }
+                    cands.push((sc, i));
+                }
+                cands.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+                for &(_, idx) in &cands[..top_k] {
+                    sel[idx] = true;
+                }
+            }
+
+            for h in 0..hq {
+                let q_base = (t * hq + h) * dim * 2;
+                for (j, qv) in q_row.iter_mut().enumerate() {
+                    *qv = half_to_f32(u16_at(q_bytes_s, q_base + j * 2)) as f64;
+                }
+                let mut mx = f64::NEG_INFINITY;
+                for i in 0..n_keys {
+                    if !sel[i] {
+                        continue;
+                    }
+                    let k_base = i * dim * 2;
+                    let mut dot = 0.0f64;
+                    for (j, &qv) in q_row.iter().enumerate() {
+                        dot += qv * half_to_f32(u16_at(k_bytes_s, k_base + j * 2)) as f64;
+                    }
+                    let s = dot * scale;
+                    scores[i] = s;
+                    if s > mx {
+                        mx = s;
+                    }
+                }
+                let mut lsum = 0.0f64;
+                acc.fill(0.0);
+                for i in 0..n_keys {
+                    if !sel[i] {
+                        continue;
+                    }
+                    let w = (scores[i] - mx).exp();
+                    lsum += w;
+                    let v_base = i * dim * 2;
+                    for (j, av) in acc.iter_mut().enumerate() {
+                        *av += w * half_to_f32(u16_at(v_bytes_s, v_base + j * 2)) as f64;
+                    }
+                }
+                let inv_l = 1.0 / lsum;
+                let o_base = (t * hq + h) * dim * 2;
+                for (j, &av) in acc.iter().enumerate() {
+                    let oh = f32_to_half((av * inv_l) as f32).to_le_bytes();
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(oh.as_ptr(), o_ptr.add(o_base + j * 2), 2);
+                    }
+                }
+            }
+            if t.is_multiple_of(16) {
+                total_steps += (q_pos0 + t + 1).min(nkv).div_ceil(crate::DSA_BK as usize) as u32;
+            }
+        }
+
+        Ok(GemmStats {
+            wall_s: t0.elapsed().as_secs_f64(),
+            steps: total_steps,
+            r: crate::DSA_R,
+            c: crate::DSA_CK,
             ..Default::default()
         })
     }
@@ -6141,5 +6422,499 @@ mod tests {
             emu.free_last(wb).unwrap();
             emu.free_last(xb).unwrap();
         }
+    }
+
+    fn write_f32(buf: &Buf, byte_off: usize, vals: &[f32]) {
+        for (i, v) in vals.iter().enumerate() {
+            let b = v.to_le_bytes();
+            unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), buf.ptr.add(byte_off + 4 * i), 4) };
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dsa_ref_f64(
+        q: &[u16],
+        k: &[u16],
+        v: &[u16],
+        ik: &[u16],
+        iq: &[u16],
+        proj: &[f32],
+        nq: usize,
+        nkv: usize,
+        q_pos0: usize,
+    ) -> Vec<f64> {
+        let hq = DSA_HQ as usize;
+        let dim = DSA_D as usize;
+        let ih = DSA_IH as usize;
+        let d_idx = DSA_D_IDX as usize;
+        let top_k = DSA_TOPK as usize;
+        let scale = 1.0f64 / (dim as f64).sqrt();
+        let idx_scale = 1.0f64 / ((ih * d_idx) as f64).sqrt();
+        let mut out = vec![0.0f64; nq * hq * dim];
+        for t in 0..nq {
+            let n_keys = (q_pos0 + t + 1).min(nkv);
+            let mut sel = vec![false; nkv];
+            if n_keys <= top_k {
+                sel[..n_keys].fill(true);
+            } else {
+                let mut cands = Vec::with_capacity(n_keys);
+                for i in 0..n_keys {
+                    let mut sc = 0.0f64;
+                    for h in 0..ih {
+                        let mut dot = 0.0f64;
+                        for d in 0..d_idx {
+                            dot += half_to_f32(iq[(t * ih + h) * d_idx + d]) as f64
+                                * half_to_f32(ik[i * d_idx + d]) as f64;
+                        }
+                        if dot > 0.0 {
+                            sc += dot * proj[t * ih + h] as f64 * idx_scale;
+                        }
+                    }
+                    if sc == 0.0 {
+                        sc = 0.0;
+                    }
+                    cands.push((sc, i));
+                }
+                cands.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+                for &(_, idx) in &cands[..top_k] {
+                    sel[idx] = true;
+                }
+            }
+            for h in 0..hq {
+                let mut mx = f64::NEG_INFINITY;
+                let mut scores = vec![0.0f64; n_keys];
+                for (i, s_slot) in scores.iter_mut().enumerate() {
+                    if !sel[i] {
+                        continue;
+                    }
+                    let mut dot = 0.0f64;
+                    for d in 0..dim {
+                        dot += half_to_f32(q[(t * hq + h) * dim + d]) as f64
+                            * half_to_f32(k[i * dim + d]) as f64;
+                    }
+                    let s = dot * scale;
+                    *s_slot = s;
+                    if s > mx {
+                        mx = s;
+                    }
+                }
+                let mut lsum = 0.0f64;
+                let o_base = (t * hq + h) * dim;
+                for (i, &s) in scores.iter().enumerate() {
+                    if !sel[i] {
+                        continue;
+                    }
+                    let w = (s - mx).exp();
+                    lsum += w;
+                    for d in 0..dim {
+                        out[o_base + d] += w * half_to_f32(v[i * dim + d]) as f64;
+                    }
+                }
+                for d in 0..dim {
+                    out[o_base + d] /= lsum;
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn dsa_emu_shapes_ties_negative_proj_and_batch() {
+        let mut emu = Emu::with_moe_caps(8 << 20, 1, CAP_DSA | CAP_BATCH | crate::CAP_FULL_PASS);
+        assert!(emu.supports_dsa());
+        let mut seed = 0x51a7_3021u32;
+
+        // (nq, nkv, q_pos0, sharp, exact_tie, neg_proj, via_batch)
+        let cases = [
+            (64usize, 64usize, 0usize, false, false, false, false),
+            (4, 512, 508, false, false, false, false),
+            (4, 1024, 1020, false, false, false, false),
+            (4, 2048, 2044, false, false, false, false),
+            (24, 2064, 2040, false, false, false, true), // crosses 2048 boundary + OP_BATCH
+            (4, 4096, 4092, false, false, false, false),
+            (4, 4096, 4092, true, false, false, false),
+            (2, 4096, 4094, false, true, false, false), // exact ascending-index tie-break
+            (2, 4096, 4094, false, false, true, false), // all-negative proj
+        ];
+
+        for (nq, nkv, q_pos0, sharp, exact_tie, neg_proj, via_batch) in cases {
+            let hq = DSA_HQ as usize;
+            let dim = DSA_D as usize;
+            let ih = DSA_IH as usize;
+            let d_idx = DSA_D_IDX as usize;
+
+            let q: Vec<u16> = (0..nq * hq * dim)
+                .map(|_| f32_to_half(rand_f(&mut seed, if sharp { 1.0 } else { 0.5 })))
+                .collect();
+            let mut k: Vec<u16> = (0..nkv * dim)
+                .map(|_| f32_to_half(rand_f(&mut seed, if sharp { 1.0 } else { 0.5 })))
+                .collect();
+            let mut v: Vec<u16> = (0..nkv * dim)
+                .map(|_| f32_to_half(rand_f(&mut seed, 0.5)))
+                .collect();
+            let mut ik: Vec<u16> = (0..nkv * d_idx)
+                .map(|_| {
+                    if exact_tie {
+                        f32_to_half(0.25)
+                    } else {
+                        f32_to_half(rand_f(&mut seed, 0.5))
+                    }
+                })
+                .collect();
+            let iq: Vec<u16> = (0..nq * ih * d_idx)
+                .map(|_| {
+                    if exact_tie {
+                        f32_to_half(0.25)
+                    } else {
+                        f32_to_half(rand_f(&mut seed, 0.5))
+                    }
+                })
+                .collect();
+            let proj: Vec<f32> = (0..nq * ih)
+                .map(|i| {
+                    if exact_tie {
+                        1.0
+                    } else if neg_proj {
+                        -(rand_f(&mut seed, 0.6).abs() + 0.2)
+                    } else if sharp && i % ih == 2 {
+                        -0.6
+                    } else {
+                        rand_f(&mut seed, 1.5)
+                    }
+                })
+                .collect();
+            if sharp {
+                for &idx in &[0usize, 1, nkv / 2, nkv - 1] {
+                    for d in 0..16 {
+                        k[idx * dim + d] = f32_to_half(2.5);
+                    }
+                    for d in 0..d_idx {
+                        ik[idx * d_idx + d] = f32_to_half(1.5);
+                    }
+                }
+            }
+            if exact_tie {
+                // Plant distinct values at keys 2047 (must be kept) and 2048 (must be dropped).
+                for d in 0..dim {
+                    v[2047 * dim + d] = f32_to_half(4.0);
+                    v[2048 * dim + d] = f32_to_half(-8.0);
+                }
+            }
+
+            let v_off = round_up(nkv * dim * 2);
+            let ik_off = v_off + round_up(nkv * dim * 2);
+            let kv_len = ik_off + round_up(nkv * d_idx * 2);
+            let proj_off = round_up(nq * ih * d_idx * 2);
+            let idx_len = proj_off + round_up(((nq * ih * 4) + 127) & !127);
+            let q_len = round_up(nq * hq * dim * 2);
+
+            let q_buf = emu.alloc(0, q_len).unwrap();
+            let kv_buf = emu.alloc(0, kv_len).unwrap();
+            let idx_buf = emu.alloc(0, idx_len).unwrap();
+            let o_buf = emu.alloc(0, q_len).unwrap();
+            write_u16(&q_buf, 0, &q);
+            write_u16(&kv_buf, 0, &k);
+            write_u16(&kv_buf, v_off, &v);
+            write_u16(&kv_buf, ik_off, &ik);
+            write_u16(&idx_buf, 0, &iq);
+            write_f32(&idx_buf, proj_off, &proj);
+
+            let params = DsaParams {
+                q_slot: q_buf.slot,
+                q_off: 0,
+                kv_slot: kv_buf.slot,
+                k_off: 0,
+                v_off: v_off as u32,
+                idxk_off: ik_off as u32,
+                idx_slot: idx_buf.slot,
+                idxq_off: 0,
+                proj_off: proj_off as u32,
+                o_slot: o_buf.slot,
+                o_off: 0,
+                nq: nq as u32,
+                nkv: nkv as u32,
+                q_pos0: q_pos0 as u32,
+                top_k: DSA_TOPK,
+                flags: crate::DsaFlags::CAUSAL,
+            };
+
+            let cmd_buf = if via_batch {
+                let cb = emu.alloc(0, ALIGN).unwrap();
+                let cmd = BatchCmd::try_dsa(&params).unwrap();
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        std::ptr::from_ref(&cmd).cast::<u8>(),
+                        cb.ptr,
+                        std::mem::size_of::<BatchCmd>(),
+                    );
+                }
+                emu.batch(
+                    0,
+                    &BatchArgs {
+                        cmd_slot: cb.slot,
+                        cmd_off: 0,
+                        count: 1,
+                        flags: crate::BATCH_F_FULL_PASS,
+                    },
+                )
+                .unwrap();
+                Some(cb)
+            } else {
+                emu.dsa(0, &params).unwrap();
+                None
+            };
+
+            let got_u16 = read_u16(&o_buf, 0, nq * hq * dim);
+            let want = dsa_ref_f64(&q, &k, &v, &ik, &iq, &proj, nq, nkv, q_pos0);
+            let mut max_abs = 0.0f64;
+            for (g, &w) in got_u16.iter().zip(want.iter()) {
+                let gf = half_to_f32(*g) as f64;
+                assert!(gf.is_finite());
+                max_abs = max_abs.max((gf - w).abs());
+            }
+            assert!(
+                max_abs < 0.01,
+                "DSA emu mismatch for ({nq},{nkv},{q_pos0}): max_abs={max_abs}"
+            );
+
+            if let Some(cb) = cmd_buf {
+                emu.free_last(cb).unwrap();
+            }
+            emu.free_last(o_buf).unwrap();
+            emu.free_last(idx_buf).unwrap();
+            emu.free_last(kv_buf).unwrap();
+            emu.free_last(q_buf).unwrap();
+        }
+    }
+
+    #[test]
+    fn dsa_emu_invalid_args_rejected() {
+        let mut legacy = Emu::with_moe_caps(8 << 20, 1, CAP_BATCH);
+        assert!(!legacy.supports_dsa());
+        let qb = legacy.alloc(0, ALIGN).unwrap();
+        let base_legacy = DsaParams {
+            q_slot: qb.slot,
+            kv_slot: qb.slot,
+            idx_slot: qb.slot,
+            o_slot: qb.slot,
+            nq: 1,
+            nkv: 1,
+            q_pos0: 0,
+            top_k: DSA_TOPK,
+            flags: crate::DsaFlags::CAUSAL,
+            ..Default::default()
+        };
+        assert!(legacy.dsa(0, &base_legacy).is_err());
+
+        let mut emu = Emu::with_moe_caps(8 << 20, 1, CAP_DSA | CAP_BATCH | crate::CAP_FULL_PASS);
+        let q_buf = emu.alloc(0, 16 * 1024).unwrap();
+        let kv_buf = emu.alloc(0, 16 * 1024).unwrap();
+        let idx_buf = emu.alloc(0, 4096).unwrap();
+        let o_buf = emu.alloc(0, 16 * 1024).unwrap();
+        let valid = DsaParams {
+            q_slot: q_buf.slot,
+            q_off: 0,
+            kv_slot: kv_buf.slot,
+            k_off: 0,
+            v_off: 4096,
+            idxk_off: 8192,
+            idx_slot: idx_buf.slot,
+            idxq_off: 0,
+            proj_off: 2048,
+            o_slot: o_buf.slot,
+            o_off: 0,
+            nq: 1,
+            nkv: 8,
+            q_pos0: 0,
+            top_k: DSA_TOPK,
+            flags: crate::DsaFlags::CAUSAL,
+        };
+        assert!(emu.dsa(0, &valid).is_ok());
+        assert!(emu.dsa(1, &valid).is_err());
+        assert!(emu.dsa(0, &DsaParams { nq: 0, ..valid }).is_err());
+        assert!(emu.dsa(0, &DsaParams { nkv: 4097, ..valid }).is_err());
+        assert!(emu.dsa(0, &DsaParams { q_pos0: 8, ..valid }).is_err());
+        assert!(emu
+            .dsa(
+                0,
+                &DsaParams {
+                    top_k: 1024,
+                    ..valid
+                }
+            )
+            .is_err());
+        assert!(emu
+            .dsa(
+                0,
+                &DsaParams {
+                    flags: crate::DsaFlags::NONE,
+                    ..valid
+                }
+            )
+            .is_err());
+        assert!(emu
+            .dsa(
+                0,
+                &DsaParams {
+                    flags: crate::DsaFlags(DSA_F_CAUSAL | 0x2),
+                    ..valid
+                }
+            )
+            .is_err());
+        // 128B alignment checks
+        assert!(emu.dsa(0, &DsaParams { q_off: 64, ..valid }).is_err());
+        assert!(emu.dsa(0, &DsaParams { k_off: 64, ..valid }).is_err());
+        assert!(emu
+            .dsa(
+                0,
+                &DsaParams {
+                    v_off: 4096 + 64,
+                    ..valid
+                }
+            )
+            .is_err());
+        assert!(emu
+            .dsa(
+                0,
+                &DsaParams {
+                    idxk_off: 8192 + 64,
+                    ..valid
+                }
+            )
+            .is_err());
+        assert!(emu
+            .dsa(
+                0,
+                &DsaParams {
+                    idxq_off: 64,
+                    ..valid
+                }
+            )
+            .is_err());
+        assert!(emu
+            .dsa(
+                0,
+                &DsaParams {
+                    proj_off: 2048 + 64,
+                    ..valid
+                }
+            )
+            .is_err());
+        assert!(emu.dsa(0, &DsaParams { o_off: 64, ..valid }).is_err());
+        // Short proj 128B tail
+        assert!(emu
+            .dsa(
+                0,
+                &DsaParams {
+                    proj_off: 4096,
+                    ..valid
+                }
+            )
+            .is_err());
+        // Output overlaps each of the 6 inputs
+        assert!(emu
+            .dsa(
+                0,
+                &DsaParams {
+                    o_slot: valid.q_slot,
+                    o_off: valid.q_off,
+                    ..valid
+                }
+            )
+            .is_err());
+        assert!(emu
+            .dsa(
+                0,
+                &DsaParams {
+                    o_slot: valid.kv_slot,
+                    o_off: valid.k_off,
+                    ..valid
+                }
+            )
+            .is_err());
+        assert!(emu
+            .dsa(
+                0,
+                &DsaParams {
+                    o_slot: valid.kv_slot,
+                    o_off: valid.v_off,
+                    ..valid
+                }
+            )
+            .is_err());
+        assert!(emu
+            .dsa(
+                0,
+                &DsaParams {
+                    o_slot: valid.kv_slot,
+                    o_off: valid.idxk_off,
+                    ..valid
+                }
+            )
+            .is_err());
+        assert!(emu
+            .dsa(
+                0,
+                &DsaParams {
+                    o_slot: valid.idx_slot,
+                    o_off: valid.idxq_off,
+                    ..valid
+                }
+            )
+            .is_err());
+        assert!(emu
+            .dsa(
+                0,
+                &DsaParams {
+                    o_slot: valid.idx_slot,
+                    o_off: valid.proj_off,
+                    ..valid
+                }
+            )
+            .is_err());
+        // Insufficient VTCM
+        let mut tiny = Emu::with_moe_caps(1024, 1, CAP_DSA);
+        let tq = tiny.alloc(0, 16 * 1024).unwrap();
+        let tkv = tiny.alloc(0, 16 * 1024).unwrap();
+        let ti = tiny.alloc(0, 4096).unwrap();
+        let to = tiny.alloc(0, 16 * 1024).unwrap();
+        assert!(tiny
+            .dsa(
+                0,
+                &DsaParams {
+                    q_slot: tq.slot,
+                    kv_slot: tkv.slot,
+                    idx_slot: ti.slot,
+                    o_slot: to.slot,
+                    ..valid
+                }
+            )
+            .is_err());
+        // OP_BATCH command store alias rejection
+        let cb = emu.alloc(0, ALIGN).unwrap();
+        let alias_cmd = BatchCmd::try_dsa(&DsaParams {
+            o_slot: cb.slot,
+            o_off: 0,
+            ..valid
+        })
+        .unwrap();
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                std::ptr::from_ref(&alias_cmd).cast::<u8>(),
+                cb.ptr,
+                std::mem::size_of::<BatchCmd>(),
+            );
+        }
+        assert!(emu
+            .batch(
+                0,
+                &BatchArgs {
+                    cmd_slot: cb.slot,
+                    cmd_off: 0,
+                    count: 1,
+                    flags: crate::BATCH_F_FULL_PASS,
+                }
+            )
+            .is_err());
     }
 }

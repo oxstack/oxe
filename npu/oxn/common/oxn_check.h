@@ -150,6 +150,8 @@ static inline const char * oxn_strerror(int e) {
         case OXN_E_BATCH_ARGS:      return "BATCH_ARGS: bad batch slot, bounds, count, flags, or sub-op";
         case OXN_E_ATTN_ARGS:       return "ATTN_ARGS: bad attention dims, slots, bounds, alignment, overlap, or flags";
         case OXN_E_ATTN_KERNEL:     return "ATTN_KERNEL: attention DSP kernel error";
+        case OXN_E_DSA_ARGS:        return "DSA_ARGS: bad DSA dims, slots, bounds, alignment, overlap, or flags";
+        case OXN_E_DSA_KERNEL:      return "DSA_KERNEL: DSA DSP kernel error";
         default:                    return (uint32_t) e >= 0x80000400u && (uint32_t) e < 0x80000600u
                                            ? "remote framework error (raw code retained)" : "unknown";
     }
