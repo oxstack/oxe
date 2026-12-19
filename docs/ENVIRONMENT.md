@@ -219,7 +219,7 @@ Switches that select an arithmetic path are part of the state cache identity (`s
 | `OXE_DSPARK_SAM` | model/src/dflash.rs | `0` disables; `1` or unset: on | O(1) Suffix Automaton (SAM) lossless draft bypass ahead of DSpark | experiment |
 | `OXE_DSPARK_TRACE` | model/src/dflash.rs | any value enables; unset: off | per-step DSpark acceptance trace on stderr | tuning |
 | `OXE_DSPARK_TREE` | model/src/dflash.rs | `0` disables (linear chain); `1` or unset: on | enables lossless best-first Tree-DSpark speculative verification | experiment |
-| `OXE_EPISODIC_DRAFT` | model/src/episodic.rs | `auto` (default, on with horizon mode), `on`/`1`, or `off`/`0` | opt-in lossless session-adapted episodic fast-weights drafter memory (`<= 1 MiB` context-hash + cosine prototype cache) | experiment |
+| `OXE_EPISODIC_DRAFT` | model/src/episodic.rs | `auto` (default, on for Nano speculation or with horizon mode), `on`/`1`, or `off`/`0` | opt-in lossless session-adapted episodic fast-weights drafter memory (`<= 1 MiB` context-hash + cosine prototype cache) | experiment |
 | `OXE_ATTN_OUT_FUSED` | model/src/engine.rs | `0` disables; `1` enables; unset: on for `minicpm5_moe`/`nanbeige` | fuses `AttnCore + AttnOut` into one barrier-free `T=1` decode phase (`-28`/`-44` barriers/tok) | experiment |
 | `OXE_SAM_TREE_MIN_MATCH` | model/src/dflash.rs | integer `2..=16` or `0`/`off`; default `2` | minimum SAM / N-gram match length merged into unified best-first verify trees | tuning |
 | `OXE_NANBEIGE_SPEC` | model/src/engine.rs | `0` disables; `1`/`sam` or unset: SAM-only; `loop1`: SAM + Loop-1 self-spec | enables zero-RAM lossless SAM (and optional Loop-1-cached self-speculation) for `Arch::Nanbeige` | option |
