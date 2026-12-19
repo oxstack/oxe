@@ -119,7 +119,7 @@ impl Arena {
         let limit = (self.budget - self.charged) / SLOT;
         if limit > self.cache.capacity() as u64 {
             if let Some(live) = available() {
-                let spare = live.saturating_sub(RESERVE + self.cache.unused_bytes());
+                let spare = live.saturating_sub(RESERVE + self.cache.uncommitted_bytes());
                 let target = limit.min(self.cache.capacity() as u64 + spare / SLOT);
                 self.cache.restore_capacity(target as usize);
             }
@@ -133,11 +133,11 @@ impl Arena {
         let live = || available().ok_or("cannot determine Nano memory headroom");
         let needed = RESERVE + bytes;
         let free = live()?;
-        let deficit = (needed + self.cache.unused_bytes()).saturating_sub(free);
+        let deficit = (needed + self.cache.uncommitted_bytes()).saturating_sub(free);
         let target = (remaining / SLOT)
             .min((self.cache.capacity() as u64).saturating_sub(deficit.div_ceil(SLOT)));
         self.cache.shrink(target as usize)?;
-        if live()? < needed + self.cache.unused_bytes() {
+        if live()? < needed + self.cache.uncommitted_bytes() {
             return Err("insufficient MemAvailable for Nano session or KV growth".into());
         }
         self.charged += bytes;
@@ -360,17 +360,60 @@ impl NemoSession {
         grow: bool,
         available: fn() -> Option<u64>,
     ) -> Result<Self> {
+        Self::create(
+            (plan, slots),
+            s,
+            ctx,
+            max_depth,
+            pool,
+            grow,
+            available,
+            None,
+        )
+    }
+    /// Explicit local OXSTQ1 session. The checkpoint still supplies every dense tensor.
+    pub fn open_stq(path: &Path, pack: &Path, ctx: usize, available: u64) -> Result<Self> {
+        let pool = pool(&[])?;
+        let (mut plan, slots) = pool
+            .decode
+            // Reserve the fixed record index, verification header, FIFO and panels.
+            .install(|| weights::load(path, ctx, available.saturating_sub(4 << 20), false))?;
+        let store = crate::stq::Store::open(pack, &mut plan)?;
+        let slots = slots.min(store.payload_bytes().div_ceil(SLOT as usize));
+        Self::create(
+            (plan, slots),
+            NANO,
+            ctx,
+            7,
+            pool,
+            false,
+            system_available,
+            Some(Box::new(store)),
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn create(
+        (plan, slots): (Plan, usize),
+        s: Shape,
+        ctx: usize,
+        max_depth: usize,
+        pool: Pools,
+        grow: bool,
+        available: fn() -> Option<u64>,
+        stq: Option<Box<crate::stq::Store>>,
+    ) -> Result<Self> {
         let initial = weights::initial(ctx, grow) as u64 * KV_BYTES + SESSION;
-        let cache = Cache::init(
+        let mut cache = Cache::init(
             s,
             slots,
-            Some(&plan),
+            stq.is_none().then_some(&plan),
             if plan.fleet {
                 crate::cache::MtpSlots::Fixed(0)
             } else {
                 crate::cache::MtpSlots::configured(max_depth)?
             },
         )?;
+        cache.stq = stq;
         #[cfg(feature = "npu-prefill")]
         let mut plan = plan;
         #[cfg(feature = "npu-prefill")]
@@ -553,6 +596,9 @@ impl NemoSession {
     }
     fn preload_owned(&mut self, profile: &[u8], local: impl Fn(usize) -> bool) -> Result<usize> {
         let mut arena = self.graph.shared.lock()?;
+        if arena.cache.stq.is_some() {
+            return Err("MXFP4 profiles cannot preload STQ".into());
+        }
         let n = self.graph.s.experts;
         let keys = 41 * n;
         let (data, counts, stride) = if let Some(bytes) = profile.strip_prefix(b"NEMOLF02") {
@@ -632,6 +678,9 @@ impl NemoSession {
         let mut jobs = vec![];
         let (sidecar, readers) = {
             let arena = self.graph.shared.lock()?;
+            if arena.cache.stq.is_some() {
+                return Err("MXFP4 hints cannot warm STQ".into());
+            }
             let mut remaining = arena.cache.limits();
             let mut seen = vec![false; 41 * s.experts];
             for bytes in hint.as_chunks::<4>().0.iter().take(41 * s.experts) {
@@ -802,12 +851,18 @@ impl NemoSession {
         Ok(result)
     }
     pub fn stats(&self) -> String {
-        let stats = format!(
+        let mut stats = format!(
             "dense={} {} expert_overlap={}",
             self.graph.shared.plan.dense.name(),
             self.graph.stats,
             self.graph.shared.expert_overlap
         );
+        // Never wait on a concurrent forward just to report diagnostics.
+        if let Ok(arena) = self.graph.shared.arena.try_lock() {
+            if let Some(store) = &arena.cache.stq {
+                stats.push_str(&store.stats(arena.cache.capacity() * SLOT as usize));
+            }
+        }
         #[cfg(feature = "npu-prefill")]
         if let Some(o) = self.graph.shared.online() {
             return stats + &o.stats();
@@ -1341,7 +1396,7 @@ impl NemoSession {
         if shared.prefix_enabled && draft.min(room) > 0 && self.graph.prefix1.is_none() {
             let bytes = prefix_bytes(shared.shape);
             if (shared.available)()
-                .is_some_and(|free| free >= RESERVE + arena.cache.unused_bytes() + bytes)
+                .is_some_and(|free| free >= RESERVE + arena.cache.uncommitted_bytes() + bytes)
                 && arena.charge(bytes, shared.available).is_ok()
             {
                 self.graph.prefix1 = Some(vec![Gdp::default(); 40]);

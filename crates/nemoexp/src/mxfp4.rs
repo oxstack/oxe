@@ -840,7 +840,7 @@ fn lane_chunks<'a, T: 'a, const N: usize>(
     })
 }
 
-fn up_rows(up: &[u8], stride: usize, inputs: &[&Input<'_>], a: &mut [&mut [f32]]) {
+pub(crate) fn up_rows(up: &[u8], stride: usize, inputs: &[&Input<'_>], a: &mut [&mut [f32]]) {
     #[cfg(target_arch = "aarch64")]
     let dotprod = std::arch::is_aarch64_feature_detected!("dotprod");
     if let [x] = inputs {
