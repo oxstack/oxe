@@ -19,7 +19,7 @@ use model::dflash::horizon;
 
 use crate::engine::{Engine, EngineError, FastMode, Result};
 use proposal_spans::{Source, Trie};
-use qwen4exp::graph::{FgOptions, GraphCtx, GraphModel};
+use qwen4exp::graph::{active_threads, FgOptions, GraphCtx, GraphModel};
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::os::unix::fs::MetadataExt;
@@ -2125,38 +2125,6 @@ fn select_dflash2_pool_cpus(sysfs_root: &Path, base_cpus: &[usize], threads: usi
     cpus
 }
 
-/// Minimum speculative verify width (`T >= 4`) on `<= 8`-core hosts (e.g. 8c Purwa)
-/// at which unclamping `dec_t1` (`6`) -> `verify_threads` (`8`) boosts edit/code verify `+33%..+38%`.
-const QWEN4_VERIFY_UNCLAMP_MIN_TOKENS: usize = 4;
-
-/// Minimum speculative verify width (`T >= 12`) when unclamping beyond 8 cores (e.g. 12c X Elite):
-/// empirically verified on 12c Snapdragon X Elite where narrow DFlash2 trees (`T = 4..11`) run
-/// `+37%..+72%` faster on 8 cores (matching Qwen4's top-8 routed experts across 2 L2 clusters),
-/// while wide `SAM-15` / `Burst-24` warm edits (`T >= 12`) jump `+15%` (`113.7 -> 130.73 tok/s`) on 12 cores!
-const QWEN4_VERIFY_UNCLAMP_MIN_TOKENS_WIDE: usize = 12;
-
-/// Select effective thread count for a Qwen4 verify pass of width `n_tokens`:
-/// - When `verify_threads <= 8` (8c Purwa `6 -> 8`): unclamps at `T >= 4`.
-/// - When `verify_threads > 8` (12c X Elite `8 -> 12`): keeps narrow `T < 12` on `dec_threads` (`8`)
-///   and unclamps wide `T >= 12` (`SAM-15` / `Burst-24`) to full `verify_threads` (`12`).
-#[inline]
-pub(crate) fn select_qwen4_verify_threads(
-    n_tokens: usize,
-    dec_threads: usize,
-    verify_threads: usize,
-) -> usize {
-    let min_tokens = if verify_threads > 8 {
-        QWEN4_VERIFY_UNCLAMP_MIN_TOKENS_WIDE
-    } else {
-        QWEN4_VERIFY_UNCLAMP_MIN_TOKENS
-    };
-    if n_tokens >= min_tokens {
-        verify_threads
-    } else {
-        dec_threads
-    }
-}
-
 /// Decide whether to chain Block 2 for DFlash2 and return the maximum verify width (`Some(cap)`):
 /// - Explicit `OXE_SPEC_2BLOCK=1`: full budget (`T <= 15`) via `SpecCostModel::should_chain_second_block_cost`.
 /// - EcoSpec default in every tier (when `OXE_SPEC_2BLOCK` is unset): unlocks conditional 2-block chaining
@@ -3412,6 +3380,7 @@ impl Qwen4Engine {
         // The graph pads visible attention cells to 256 positions.
         let padded_ctx = context.next_multiple_of(256) as u32;
         let mut ctx = GraphCtx::try_new_kv(&model, padded_ctx, kv_v_q4).map_err(EngineError)?;
+        ctx.set_executor_capacity(threads.max(threads_batch));
         if kv_v_q4 {
             eprintln!("qwen4-kv: enabled opt-in Q4_0 V-cache (K=Q8_0, V=Q4_0)");
         }
@@ -4064,11 +4033,7 @@ impl Qwen4Engine {
         let start = std::time::Instant::now();
         while off < ids.len() {
             let chunk = (ids.len() - off).min(MTP_CATCHUP_CHUNK);
-            let n_threads = if chunk == 1 {
-                self.threads
-            } else {
-                self.threads_batch
-            };
+            let n_threads = active_threads(chunk, self.threads, self.threads_batch);
             self.ctx
                 .mtp_step(
                     &ids[off..off + chunk],
@@ -4196,11 +4161,7 @@ impl Qwen4Engine {
         }
         self.logits_dirty_row = None;
         let ids = tokens.iter().map(|&t| t as i32).collect::<Vec<_>>();
-        let n_threads = if ids.len() == 1 {
-            self.threads
-        } else {
-            self.threads_batch
-        };
+        let n_threads = active_threads(ids.len(), self.threads, self.threads_batch);
         #[cfg(feature = "flash-npu")]
         let _npu_lease = self._npu.as_deref().map(|n| {
             let stream_tokens = if tokens.len() >= qwen4exp::npu_prefill::PREFILL_STREAM_MIN
@@ -5343,7 +5304,7 @@ impl Qwen4Engine {
             self.ctx.set_verify_survival(&[]);
         }
 
-        let v_threads = select_qwen4_verify_threads(n, self.threads, self.threads_verify);
+        let v_threads = active_threads(n, self.threads, self.threads_verify);
         if let Some(ref exp) = self._experts {
             exp.reset_verify_expert_stats();
         }
@@ -6102,7 +6063,7 @@ impl Qwen4Engine {
                         &ancestors,
                         &[(d - 1) as i32; 3][..count],
                         d - 1,
-                        self.threads,
+                        active_threads(count, self.threads, self.threads_verify),
                         3,
                         &mut outputs,
                         &mut scores,
@@ -6591,7 +6552,7 @@ impl Qwen4Engine {
         let path_len;
         let mut argmaxes = Vec::<u32>::with_capacity(n);
 
-        let v_threads = select_qwen4_verify_threads(n, self.threads, self.threads_verify);
+        let v_threads = active_threads(n, self.threads, self.threads_verify);
         if let Some(ref exp) = self._experts {
             exp.reset_verify_expert_stats();
         }
@@ -7273,7 +7234,12 @@ impl Engine for Qwen4Engine {
         let tokens: Vec<_> = tree.tokens.iter().map(|&t| t as i32).collect();
         tree.scores = self
             .ctx
-            .verify_legal(&tokens, &tree.parents, self.threads, &tree.legal)
+            .verify_legal(
+                &tokens,
+                &tree.parents,
+                active_threads(tokens.len(), self.threads, self.threads_verify),
+                &tree.legal,
+            )
             .map_err(EngineError)?;
         Ok(())
     }
@@ -11042,21 +11008,14 @@ mod tests {
     }
 
     #[test]
-    fn v0515_split_dec_t1_vs_verify_threads_8c_and_12c() {
-        // 8c X Plus: dec_t1 = 6 for T < 4, verify_threads = 8 for T >= 4 (verify / verify_tree / Burst-24).
-        for n in 1..4 {
-            assert_eq!(select_qwen4_verify_threads(n, 6, 8), 6, "8c n={n}");
-        }
-        for n in [4usize, 8, 12, 16, 25] {
-            assert_eq!(select_qwen4_verify_threads(n, 6, 8), 8, "8c n={n}");
-        }
-        // 12c X1 Elite: dec_t1 = 8 for T < 12 (top-8 MoE 2-cluster sweet spot),
-        // verify_threads = 12 for wide T >= 12 (SAM-15 / Burst-24 warm edits = 130.7 tok/s!).
-        for n in [1usize, 4, 8, 11] {
-            assert_eq!(select_qwen4_verify_threads(n, 8, 12), 8, "12c n={n}");
-        }
-        for n in [12usize, 16, 25] {
-            assert_eq!(select_qwen4_verify_threads(n, 8, 12), 12, "12c n={n}");
+    fn qwen4_thread_width_boundary() {
+        for (decode, wide) in [(6, 8), (8, 12), (4, 4)] {
+            for width in [1, 2, 3, 4, 8, 12, 16, 24, 1024] {
+                assert_eq!(
+                    active_threads(width, decode, wide),
+                    if width <= 2 { decode } else { wide }
+                );
+            }
         }
     }
 
