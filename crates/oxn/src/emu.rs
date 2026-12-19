@@ -9,7 +9,7 @@ use std::time::Instant;
 
 use crate::{
     attn_head_dim_supported, attn_kv_q8_row_bytes, moe_ffn_vtcm_min, moe_matrix_bytes,
-    w8a8_auto_shift, w8a8_kblk_col_bytes, w8a8_weight_bytes,
+    w8a8_eff_shift, w8a8_kblk_col_bytes, w8a8_weight_bytes,
     wfmt::{fwht64_inplace, w8a8_wt_byte_idx},
     AttnParams, Backend, BatchArgs, BatchCmd, Buf, GemmArgs, GemmStats, GemmW8a8Args, HcChainArgs,
     MoeDesc, MoeFfnArgs, ATTN_F_CAUSAL, ATTN_F_GATED, ATTN_F_KNOWN, ATTN_F_KV_Q8,
@@ -42,8 +42,8 @@ struct PackedInput {
     scales: Vec<f32>,
 }
 
-/// Branchless register-only `squared_relu(x) = clamp_tanh(max(x, 0))^2` mirroring
-/// `oxn_hvx_w8a8_relu2_pairs` in `npu/oxn/dsp/oxn_hmx_w8a8.c`.
+/// Branchless register-only `squared_relu(x) = (16 * tanh(x / 16))^2` via Lambert
+/// continued fraction `[7/6]` mirroring `oxn_hvx_w8a8_relu2_pairs` in `npu/oxn/dsp/oxn_hmx_w8a8.c`.
 pub(crate) fn relu2_f32_approx(x: f32) -> u16 {
     if x.is_nan() || x <= 0.0 {
         return 0;
@@ -51,20 +51,18 @@ pub(crate) fn relu2_f32_approx(x: f32) -> u16 {
     if x > 80.0 {
         return 0x5c00;
     }
-    let y = x * 0.180_336_88_f32;
-    let ni = y as i32;
-    let f = ni as f32 - y;
-    let f2 = f * f;
-    let a = 0.693_139_1_f32 * f + 1.0f32;
-    let b = 0.054_154_027_f32 * f + 0.239_963_79_f32;
-    let p = (0.007_336_974_f32 * f2 + b) * f2 + a;
-    let pow2 = f32::from_bits(((126 - ni) << 23) as u32);
-    let e = p * pow2;
-    let t = 0.5f32 - e;
-    let t2 = t * t;
-    let t4 = t2 * t2;
-    let t8 = t4 * t4;
-    let u = (t * 16.0f32) * ((1.0f32 + t) * (1.0f32 + t2)) * ((1.0f32 + t4) * (1.0f32 + t8));
+    let x2 = x * x;
+    let x4 = x2 * x2;
+    let na = 5.008_013e-4_f32 * x2 + 1.0_f32;
+    let nb = 4.410_748e-13_f32 * x2 + 4.268_193e-8_f32;
+    let da = 1.802_884_6e-3_f32 * x2 + 1.0_f32;
+    let db = 1.235_009_5e-11_f32 * x2 + 3.556_827_2e-7_f32;
+    let num = (x4 * nb + na) * x;
+    let den = x4 * db + da;
+    let mut r = f32::from_bits(0x7ef4_a300u32.wrapping_sub(den.to_bits()));
+    r *= 2.0_f32 - den * r;
+    r *= 2.0_f32 - den * r;
+    let u = num * r;
     f32_to_half(u * u)
 }
 
@@ -1841,19 +1839,26 @@ impl Backend for Emu {
         if (a.flags & !W8A8_F_KNOWN) != 0 {
             return Err(format!("W8A8_FLAGS: unknown flags 0x{:x}", a.flags));
         }
+        if a.shift_plus_1 > 9 {
+            return Err(format!("W8A8_FLAGS: shift_plus_1 {} > 9", a.shift_plus_1));
+        }
         let nonneg = a.flags & crate::W8A8_F_X_NONNEG != 0;
-        if nonneg
-            && (self.moe_caps & crate::CAP_W8A8_XU8 == 0
-                || a.flags & (W8A8_F_X_TILES | W8A8_F_FWHT64 | W8A8_F_2PASS) != W8A8_F_X_TILES
-                || a.k_blk > 256)
-        {
-            return Err("W8A8_FLAGS: unsupported X_NONNEG combination or capability".into());
+        if nonneg {
+            let eff_sh = w8a8_eff_shift(a.k_blk, a.flags, a.shift_plus_1);
+            let bad_kb = if a.flags & W8A8_F_2PASS != 0 {
+                a.k_blk > 1024 || (a.k_blk > 512 && eff_sh < 5) || (a.k_blk > 256 && eff_sh < 4)
+            } else {
+                a.k_blk > 256
+            };
+            if self.moe_caps & crate::CAP_W8A8_XU8 == 0
+                || a.flags & (W8A8_F_X_TILES | W8A8_F_FWHT64) != W8A8_F_X_TILES
+                || bad_kb
+            {
+                return Err("W8A8_FLAGS: unsupported X_NONNEG combination or capability".into());
+            }
         }
         let relu2 = a.flags & crate::W8A8_F_RELU2T16 != 0;
-        if relu2
-            && (!self.supports_w8a8_relu2()
-                || a.flags & (W8A8_F_SWIGLU | W8A8_F_FWHT64 | W8A8_F_2PASS) != 0)
-        {
+        if relu2 && (!self.supports_w8a8_relu2() || a.flags & W8A8_F_SWIGLU != 0) {
             return Err("W8A8_FLAGS: unsupported RELU2T16 combination or capability".into());
         }
         let swiglu = (a.flags & W8A8_F_SWIGLU) != 0;
@@ -1865,9 +1870,6 @@ impl Backend for Emu {
                 "W8A8_DIMS: W8A8_F_SWIGLU requires O % 64 == 0 (O={})",
                 a.o
             ));
-        }
-        if a.shift_plus_1 > 9 {
-            return Err(format!("W8A8_FLAGS: shift_plus_1 {} > 9", a.shift_plus_1));
         }
 
         let tab = &self.sessions[session];
@@ -1935,11 +1937,7 @@ impl Backend for Emu {
         let use_fwht = (a.flags & W8A8_F_FWHT64) != 0;
         let two_pass = (a.flags & W8A8_F_2PASS) != 0;
         let x_tiles = (a.flags & W8A8_F_X_TILES) != 0;
-        let shift = if a.shift_plus_1 != 0 {
-            a.shift_plus_1 - 1
-        } else {
-            w8a8_auto_shift(a.k_blk)
-        };
+        let shift = w8a8_eff_shift(a.k_blk, a.flags, a.shift_plus_1);
 
         let nkt = k / 32;
         let nkb = k / k_blk;
