@@ -292,7 +292,13 @@ impl Sidecar {
             size
         );
         let scratch = (0..threads.clamp(1, 64))
-            .map(|_| Mutex::new(Scratch::new()))
+            .map(|_| {
+                let m = Mutex::new(Scratch::new());
+                // Touch once at load time so platforms with lazy mutex init
+                // (e.g. macOS os_unfair_lock) never allocate on first dispatch.
+                drop(m.lock());
+                m
+            })
             .collect();
         let _ = self.bank.set(Bank {
             data,
