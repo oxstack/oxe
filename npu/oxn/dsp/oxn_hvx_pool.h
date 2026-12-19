@@ -77,6 +77,8 @@ static inline void oxn_hvx_worker_main(void *arg) {
                         asm volatile("syncht" ::: "memory");
                     }
                     atomic_fetch_add_explicit(&p->done, 1, memory_order_release);
+                } else {
+                    asm volatile("pause(#255)");
                 }
             }
             qurt_hvx_unlock();
@@ -86,6 +88,8 @@ static inline void oxn_hvx_worker_main(void *arg) {
                 if (g != seen_gen) {
                     seen_gen = g;
                     atomic_fetch_add_explicit(&p->done, 1, memory_order_release);
+                } else {
+                    asm volatile("pause(#255)");
                 }
             }
         }
@@ -209,6 +213,7 @@ static inline void oxn_hvx_pool_submit(struct oxn_hvx_pool *p, oxn_pool_fn fn, v
 
 static inline void oxn_hvx_pool_wait(struct oxn_hvx_pool *p) {
     while (atomic_load_explicit(&p->done, memory_order_acquire) < p->n_workers) {
+        asm volatile("pause(#255)");
     }
     asm volatile("syncht" ::: "memory");
 }
