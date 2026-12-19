@@ -210,6 +210,7 @@ const KNOWN: &[(&str, Kind)] = &[
     ),
     ("OXE_NEMO_HMX_DSA", Kind::Bool01),
     ("OXE_NEMO_SPIN_POOL", Kind::Bool01),
+    ("OXE_NEMO_REGISTERED_IO", Kind::Bool01),
     ("OXE_NEMO_GDP_PREFIX", Kind::Bool01),
     ("OXE_NEMO_MTP_MAX_DEPTH", Kind::Uint(1, 7)),
     ("OXE_NEMO_SAM_MAX_DRAFT", Kind::Uint(0, u64::MAX)),
