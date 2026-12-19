@@ -164,6 +164,7 @@ impl BatchSpec {
 pub struct BatchCoordinator {
     #[cfg(feature = "flash")]
     qwen4: bool,
+    nano: bool,
     spec: BatchSpec,
     max_seqs: AtomicUsize,
     explicit: AtomicBool,
@@ -186,6 +187,7 @@ impl BatchCoordinator {
         Self {
             #[cfg(feature = "flash")]
             qwen4: false,
+            nano: false,
             spec: BatchSpec::Auto,
             max_seqs: AtomicUsize::new(max_seqs.clamp(1, MAX_BATCH_SEQS)),
             explicit: AtomicBool::new(false),
@@ -267,9 +269,29 @@ impl BatchCoordinator {
         }
     }
 
+    pub(crate) fn enable_nano<E: Engine>(&mut self) -> Result<(), String> {
+        if std::any::TypeId::of::<E>() == std::any::TypeId::of::<crate::nemo::Nano>() {
+            let limit = match std::env::var("OXE_NEMO_MAX_BATCH") {
+                Err(std::env::VarError::NotPresent) => 1,
+                raw => raw
+                    .ok()
+                    .and_then(|s| s.trim().parse::<usize>().ok())
+                    .filter(|n| (1..=4).contains(n))
+                    .ok_or("expected OXE_NEMO_MAX_BATCH=1..=4")?,
+            };
+            self.nano = limit > 1;
+            self.set_max_seqs(limit.min(self.max_seqs()));
+        }
+        Ok(())
+    }
+
     /// True if continuous batching should handle requests for engine type `E`.
     #[inline]
     pub fn handles_engine<E: Engine>(&self) -> bool {
+        if self.nano {
+            return self.max_seqs() > 1
+                && std::any::TypeId::of::<E>() == std::any::TypeId::of::<crate::nemo::Nano>();
+        }
         #[cfg(feature = "flash")]
         if self.qwen4 {
             return self.max_seqs() > 1
@@ -1755,13 +1777,22 @@ fn admit_extra_slot<E: Engine>(
     }
 }
 
-#[cfg(any(feature = "flash", test))]
 #[path = "qwen4_driver.rs"]
 pub(crate) mod qwen4_driver;
 
 /// Main continuous batching loop executed while holding `Worker<E>` for `OxeEngine`.
 fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
     let _qos = sched::CpuDmaLatencyGuard::acquire(sched::CpuDmaLatencyGuard::DEFAULT_US);
+    if st.batch.nano {
+        use crate::nemo::Nano;
+        let state = (st.as_ref() as &dyn Any)
+            .downcast_ref::<State<Nano>>()
+            .expect("Nano batch state");
+        let worker = (w as &mut dyn Any)
+            .downcast_mut::<Worker<Nano>>()
+            .expect("Nano batch worker");
+        return qwen4_driver::drive(state, worker);
+    }
     #[cfg(feature = "flash")]
     if st.batch.qwen4 {
         use crate::qwen4_engine::Qwen4Engine;
