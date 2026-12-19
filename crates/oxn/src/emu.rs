@@ -42,8 +42,30 @@ struct PackedInput {
     scales: Vec<f32>,
 }
 
-fn relu2_lookup(table: &[u8], bits: u16) -> u16 {
-    u16_at(table, 2 * (bits as i16).max(0) as usize)
+/// Branchless register-only `squared_relu(x) = clamp_tanh(max(x, 0))^2` mirroring
+/// `oxn_hvx_w8a8_relu2_pairs` in `npu/oxn/dsp/oxn_hmx_w8a8.c`.
+pub(crate) fn relu2_f32_approx(x: f32) -> u16 {
+    if x.is_nan() || x <= 0.0 {
+        return 0;
+    }
+    if x > 80.0 {
+        return 0x5c00;
+    }
+    let y = x * 0.180_336_88_f32;
+    let ni = y as i32;
+    let f = ni as f32 - y;
+    let f2 = f * f;
+    let a = 0.693_139_1_f32 * f + 1.0f32;
+    let b = 0.054_154_027_f32 * f + 0.239_963_79_f32;
+    let p = (0.007_336_974_f32 * f2 + b) * f2 + a;
+    let pow2 = f32::from_bits(((126 - ni) << 23) as u32);
+    let e = p * pow2;
+    let t = 0.5f32 - e;
+    let t2 = t * t;
+    let t4 = t2 * t2;
+    let t8 = t4 * t4;
+    let u = (t * 16.0f32) * ((1.0f32 + t) * (1.0f32 + t2)) * ((1.0f32 + t4) * (1.0f32 + t8));
+    f32_to_half(u * u)
 }
 
 fn shared_activation(a: &BatchCmd, b: &BatchCmd) -> bool {
@@ -1949,28 +1971,12 @@ impl Backend for Emu {
                 return Err("W8A8_OVERLAP: Y overlaps LUT".into());
             }
         }
-        if crate::w8a8_vtcm_min(a.k, a.k_blk, a.flags)
-            + lut_bytes
-            + if relu2 { crate::W8A8_LUT_PAD } else { 0 }
-            > cap
-        {
+        if crate::w8a8_vtcm_min(a.k, a.k_blk, a.flags) > cap {
             return Err("W8A8_VTCM_CAP: insufficient VTCM".into());
         }
         if self.validating {
             return Ok(GemmStats::default());
         }
-
-        let lut = relu2.then(|| {
-            // SAFETY: checked the complete span in the mapped W slot and
-            // rejected Y overlap above. Match the DSP's pre-write DMA snapshot.
-            unsafe {
-                std::slice::from_raw_parts(
-                    tab[a.w_slot as usize].ptr.add(aux_off as usize),
-                    lut_bytes,
-                )
-            }
-            .to_vec()
-        });
         let cached = self.packed.take();
         if cached.is_some() {
             self.batch_reuses += 1;
@@ -2161,8 +2167,11 @@ impl Backend for Emu {
         } else {
             for m in 0..t {
                 for n in 0..o {
-                    let yh = f32_to_half(acc_f32[m * o + n]);
-                    let yh = lut.as_ref().map_or(yh, |table| relu2_lookup(table, yh));
+                    let yh = if relu2 {
+                        relu2_f32_approx(acc_f32[m * o + n])
+                    } else {
+                        f32_to_half(acc_f32[m * o + n])
+                    };
                     let tile = if ycol {
                         (n / 32) * nrt + m / 32
                     } else {

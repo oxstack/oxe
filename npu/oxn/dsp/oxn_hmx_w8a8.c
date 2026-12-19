@@ -35,6 +35,19 @@ static inline uint64_t w8a8_wait(dma_queue * dq, uint32_t * popped, uint32_t seq
     return w8a8_cycles() - t0;
 }
 
+static inline int w8a8_wait_ready(dma_queue * dq, uint32_t * popped, uint32_t seq) {
+    if (*popped > seq) return 1;
+    dma_ring *r = dq->ring0;
+    dmpoll();
+    while (*popped <= seq && r->pop_idx != r->push_idx) {
+        volatile dma_descriptor_2d *desc = &r->desc[r->pop_idx];
+        if (!desc->done) return 0;
+        dma_queue_pop_nowait(dq);
+        (*popped)++;
+    }
+    return (*popped > seq) ? 1 : 0;
+}
+
 /* Build fp16 power-of-2 scale 2^e (e in [-14..15]) in low 16 bits of bias.lo */
 static inline uint32_t fp16_pow2_bits(int32_t e) {
     return (uint32_t)(e + 15) << 10;
@@ -189,39 +202,163 @@ void oxn_hmx_w8a8_dot_block_3pass(uint8_t * restrict out0,
     }
 }
 
-/* Record-strided 3-pass variant: reads weight.b croutons and bias_i32 directly from
- * common/oxn_w8a8.h records (zero VTCM copy!). */
-static void oxn_hmx_w8a8_dot_block_3pass_rec(uint8_t * restrict out0,
-                                             uint8_t * restrict out1,
-                                             uint8_t * restrict out2,
-                                             const uint8_t * restrict act,
-                                             const uint8_t * restrict wt_recs,
-                                             size_t rec_bytes,
-                                             uint32_t * restrict bias_scratch,
-                                             uint32_t R64, uint32_t C32, uint32_t nkt, int nonneg) {
-    static const int32_t zero_bias[32] __attribute__((aligned(128))) = {0};
-    uint32_t *b0 = bias_scratch;
-    uint32_t *b1 = bias_scratch + 64;
-    uint32_t *b2 = bias_scratch + 128;
+/* One-time pure-scalar init of 3x256 B zero bias tables for X_NONNEG (zero HVX). */
+static inline void init_zero_bias_3pass(uint32_t * restrict zero_bias3) {
+    static const int32_t zero_hi[32] __attribute__((aligned(128))) = {0};
+    uint32_t *b0 = zero_bias3;
+    uint32_t *b1 = zero_bias3 + 64u;
+    uint32_t *b2 = zero_bias3 + 128u;
+    fill_bias_scale_128(b0, fp16_pow2_bits(9));
+    fill_bias_scale_128(b1, fp16_pow2_bits(1));
+    fill_bias_scale_128(b2, fp16_pow2_bits(-7));
+    fill_bias_hi_3(b0, b1, b2, zero_hi);
+    asm volatile("syncht" ::: "memory");
+}
+
+/* Pure-scalar batched fallback builder for prebuilt per-column bias tables (zero HVX).
+ * Pipelines 4x memd loads before storing across all columns and issues ONE syncht at end
+ * (vs 16 serialized fill_bias_hi_3 + syncht stalls inside the HMX column loop). */
+static inline void build_bias_strip_scalar(uint32_t * restrict dst_bias,
+                                           const uint8_t * restrict wt_recs,
+                                           uint32_t cols, uint32_t rec_b, uint32_t bias_off,
+                                           int two_pass, uint32_t shift) {
+    if (two_pass) {
+        const uint32_t sc0 = fp16_pow2_bits(9 - (int32_t)shift);
+        const uint32_t sc1 = fp16_pow2_bits(1 - (int32_t)shift);
+        const uint64_t s0  = ((uint64_t)sc0 << 32) | (uint64_t)sc0;
+        const uint64_t s1  = ((uint64_t)sc1 << 32) | (uint64_t)sc1;
+        for (uint32_t c = 0; c < cols; ++c) {
+            const uint64_t * restrict src = (const uint64_t *)(wt_recs + (size_t)c * rec_b + bias_off);
+            uint64_t * restrict b0 = (uint64_t *)(dst_bias + (size_t)c * 128u);
+            uint64_t * restrict b1 = b0 + 32u;
+            #pragma unroll(4)
+            for (uint32_t i = 0; i < 16u; ++i) { b0[i] = s0; b1[i] = s1; }
+            for (uint32_t i = 0; i < 16u; i += 4u) {
+                uint64_t v0 = src[i + 0u], v1 = src[i + 1u], v2 = src[i + 2u], v3 = src[i + 3u];
+                b0[16u + i + 0u] = v0; b0[16u + i + 1u] = v1; b0[16u + i + 2u] = v2; b0[16u + i + 3u] = v3;
+                b1[16u + i + 0u] = v0; b1[16u + i + 1u] = v1; b1[16u + i + 2u] = v2; b1[16u + i + 3u] = v3;
+            }
+        }
+    } else {
+        const uint32_t sc0 = fp16_pow2_bits(9);
+        const uint32_t sc1 = fp16_pow2_bits(1);
+        const uint32_t sc2 = fp16_pow2_bits(-7);
+        const uint64_t s0  = ((uint64_t)sc0 << 32) | (uint64_t)sc0;
+        const uint64_t s1  = ((uint64_t)sc1 << 32) | (uint64_t)sc1;
+        const uint64_t s2  = ((uint64_t)sc2 << 32) | (uint64_t)sc2;
+        for (uint32_t c = 0; c < cols; ++c) {
+            const uint64_t * restrict src = (const uint64_t *)(wt_recs + (size_t)c * rec_b + bias_off);
+            uint64_t * restrict b0 = (uint64_t *)(dst_bias + (size_t)c * 192u);
+            uint64_t * restrict b1 = b0 + 32u;
+            uint64_t * restrict b2 = b1 + 32u;
+            #pragma unroll(4)
+            for (uint32_t i = 0; i < 16u; ++i) { b0[i] = s0; b1[i] = s1; b2[i] = s2; }
+            for (uint32_t i = 0; i < 16u; i += 4u) {
+                uint64_t v0 = src[i + 0u], v1 = src[i + 1u], v2 = src[i + 2u], v3 = src[i + 3u];
+                b0[16u + i + 0u] = v0; b0[16u + i + 1u] = v1; b0[16u + i + 2u] = v2; b0[16u + i + 3u] = v3;
+                b1[16u + i + 0u] = v0; b1[16u + i + 1u] = v1; b1[16u + i + 2u] = v2; b1[16u + i + 3u] = v3;
+                b2[16u + i + 0u] = v0; b2[16u + i + 1u] = v1; b2[16u + i + 2u] = v2; b2[16u + i + 3u] = v3;
+            }
+        }
+    }
+    asm volatile("syncht" ::: "memory");
+}
+
+/* X_NONNEG 3-pass variant: b0/b1/b2 are hoisted loop-invariant zero-bias tables
+ * initialized once before the step loop (zero fill_bias_hi_3, zero per-column syncht!). */
+static void oxn_hmx_w8a8_dot_block_3pass_nonneg(uint8_t * restrict out0,
+                                                uint8_t * restrict out1,
+                                                uint8_t * restrict out2,
+                                                const uint8_t * restrict act,
+                                                const uint8_t * restrict wt_recs,
+                                                size_t rec_bytes,
+                                                const uint32_t * restrict zero_bias3,
+                                                uint32_t R64, uint32_t C32, uint32_t nkt) {
+    const uint32_t *b0 = zero_bias3;
+    const uint32_t *b1 = zero_bias3 + 64u;
+    const uint32_t *b2 = zero_bias3 + 128u;
 
     const size_t act_row_stride = (size_t)nkt * OXN_W8A8_ACT_BYTES;
-    const size_t bias_off       = (size_t)nkt * OXN_W8A8_WT_BYTES + 128u;
     const uint32_t n_loops      = nkt / 32u;
     const uint32_t rem          = nkt % 32u;
     const uint32_t rem_act_rng  = rem * OXN_W8A8_ACT_BYTES - 1u;
     const uint32_t rem_wt_rng   = rem * OXN_W8A8_WT_BYTES - 1u;
 
-    fill_bias_scale_128(b0, fp16_pow2_bits(9));
-    fill_bias_scale_128(b1, fp16_pow2_bits(1));
-    fill_bias_scale_128(b2, fp16_pow2_bits(-7));
+    for (uint32_t c = 0; c < C32; ++c) {
+        const int8_t  *col_base = (const int8_t *)(wt_recs + (size_t)c * rec_bytes);
+        const uint8_t *row_base = act;
+        uint8_t *o0 = out0 + (size_t)c * R64 * OXN_W8A8_OUT_BYTES;
+        uint8_t *o1 = out1 + (size_t)c * R64 * OXN_W8A8_OUT_BYTES;
+        uint8_t *o2 = out2 + (size_t)c * R64 * OXN_W8A8_OUT_BYTES;
+
+        for (uint32_t r = 0; r < R64; ++r) {
+            const uint8_t *ap = row_base;
+            const int8_t  *wp = col_base;
+            asm volatile("mxclracc\n" ::: "memory");
+            for (uint32_t l = 0; l < n_loops; ++l) {
+                asm volatile(
+                    "{\n"
+                    "  activation.ub = mxmem(%0, %2):deep\n"
+                    "  weight.b = mxmem(%1, %3)\n"
+                    "}\n"
+                    :: "r"(ap), "r"(wp),
+                       "r"(32u * OXN_W8A8_ACT_BYTES - 1u),
+                       "r"(32u * OXN_W8A8_WT_BYTES - 1u)
+                    : "memory"
+                );
+                ap += 32u * OXN_W8A8_ACT_BYTES;
+                wp += 32u * OXN_W8A8_WT_BYTES;
+            }
+            if (rem) {
+                asm volatile(
+                    "{\n"
+                    "  activation.ub = mxmem(%0, %2):deep\n"
+                    "  weight.b = mxmem(%1, %3)\n"
+                    "}\n"
+                    :: "r"(ap), "r"(wp), "r"(rem_act_rng), "r"(rem_wt_rng)
+                    : "memory"
+                );
+            }
+            asm volatile(
+                "bias = mxmem2(%0)\n"
+                "mxmem(%3, %6):after:retain.ub = acc\n"
+                "bias = mxmem2(%1)\n"
+                "mxmem(%4, %6):after:retain.ub = acc\n"
+                "bias = mxmem2(%2)\n"
+                "mxmem(%5, %6):after.ub = acc\n"
+                :: "r"(b0), "r"(b1), "r"(b2),
+                   "r"(o0), "r"(o1), "r"(o2), "r"(0)
+                : "memory"
+            );
+            row_base += act_row_stride;
+            o0 += OXN_W8A8_OUT_BYTES;
+            o1 += OXN_W8A8_OUT_BYTES;
+            o2 += OXN_W8A8_OUT_BYTES;
+        }
+    }
+}
+
+/* Record-strided 3-pass prebias variant (modelled on moe_w4a8_dot_block_2pass_prebias):
+ * reads distinct 256B-aligned per-column bias triples directly (zero fill_bias, zero syncht!). */
+static void oxn_hmx_w8a8_dot_block_3pass_rec_prebias(uint8_t * restrict out0,
+                                                     uint8_t * restrict out1,
+                                                     uint8_t * restrict out2,
+                                                     const uint8_t * restrict act,
+                                                     const uint8_t * restrict wt_recs,
+                                                     size_t rec_bytes,
+                                                     const uint32_t * restrict bias_tbl,
+                                                     uint32_t R64, uint32_t C32, uint32_t nkt) {
+    const size_t act_row_stride = (size_t)nkt * OXN_W8A8_ACT_BYTES;
+    const uint32_t n_loops      = nkt / 32u;
+    const uint32_t rem          = nkt % 32u;
+    const uint32_t rem_act_rng  = rem * OXN_W8A8_ACT_BYTES - 1u;
+    const uint32_t rem_wt_rng   = rem * OXN_W8A8_WT_BYTES - 1u;
 
     for (uint32_t c = 0; c < C32; ++c) {
-        const uint8_t *rec      = wt_recs + (size_t)c * rec_bytes;
-        const int32_t *col_bias = (const int32_t *)(rec + bias_off);
-        fill_bias_hi_3(b0, b1, b2, nonneg ? zero_bias : col_bias);
-        asm volatile("syncht" ::: "memory");
-
-        const int8_t  *col_base = (const int8_t *)rec;
+        const uint32_t *b0      = bias_tbl + (size_t)c * 192u;
+        const uint32_t *b1      = b0 + 64u;
+        const uint32_t *b2      = b1 + 64u;
+        const int8_t  *col_base = (const int8_t *)(wt_recs + (size_t)c * rec_bytes);
         const uint8_t *row_base = act;
         uint8_t *o0 = out0 + (size_t)c * R64 * OXN_W8A8_OUT_BYTES;
         uint8_t *o1 = out1 + (size_t)c * R64 * OXN_W8A8_OUT_BYTES;
@@ -356,39 +493,25 @@ void oxn_hmx_w8a8_dot_block_2pass(uint8_t * restrict out0,
     }
 }
 
-/* Record-strided 2-pass variant: reads weight.b croutons and bias_i32 directly from
- * common/oxn_w8a8.h records (zero VTCM copy!). */
-static void oxn_hmx_w8a8_dot_block_2pass_rec(uint8_t * restrict out0,
-                                             uint8_t * restrict out1,
-                                             const uint8_t * restrict act,
-                                             const uint8_t * restrict wt_recs,
-                                             size_t rec_bytes,
-                                             uint32_t * restrict bias_scratch,
-                                             uint32_t R64, uint32_t C32, uint32_t nkt,
-                                             uint32_t shift) {
-    uint32_t *b0 = bias_scratch;
-    uint32_t *b1 = bias_scratch + 64;
-
-    const uint32_t sc0 = fp16_pow2_bits(9 - (int32_t)shift);
-    const uint32_t sc1 = fp16_pow2_bits(1 - (int32_t)shift);
-
+/* Record-strided 2-pass prebias variant (modelled on moe_w4a8_dot_block_2pass_prebias):
+ * reads distinct 256B-aligned per-column bias pairs directly (zero fill_bias, zero syncht!). */
+static void oxn_hmx_w8a8_dot_block_2pass_rec_prebias(uint8_t * restrict out0,
+                                                     uint8_t * restrict out1,
+                                                     const uint8_t * restrict act,
+                                                     const uint8_t * restrict wt_recs,
+                                                     size_t rec_bytes,
+                                                     const uint32_t * restrict bias_tbl,
+                                                     uint32_t R64, uint32_t C32, uint32_t nkt) {
     const size_t act_row_stride = (size_t)nkt * OXN_W8A8_ACT_BYTES;
-    const size_t bias_off       = (size_t)nkt * OXN_W8A8_WT_BYTES + 128u;
     const uint32_t n_loops      = nkt / 32u;
     const uint32_t rem          = nkt % 32u;
     const uint32_t rem_act_rng  = rem * OXN_W8A8_ACT_BYTES - 1u;
     const uint32_t rem_wt_rng   = rem * OXN_W8A8_WT_BYTES - 1u;
 
-    fill_bias_scale_128(b0, sc0);
-    fill_bias_scale_128(b1, sc1);
-
     for (uint32_t c = 0; c < C32; ++c) {
-        const uint8_t *rec      = wt_recs + (size_t)c * rec_bytes;
-        const int32_t *col_bias = (const int32_t *)(rec + bias_off);
-        fill_bias_hi_2(b0, b1, col_bias);
-        asm volatile("syncht" ::: "memory");
-
-        const int8_t  *col_base = (const int8_t *)rec;
+        const uint32_t *b0      = bias_tbl + (size_t)c * 128u;
+        const uint32_t *b1      = b0 + 64u;
+        const int8_t  *col_base = (const int8_t *)(wt_recs + (size_t)c * rec_bytes);
         const uint8_t *row_base = act;
         uint8_t *o0 = out0 + (size_t)c * R64 * OXN_W8A8_OUT_BYTES;
         uint8_t *o1 = out1 + (size_t)c * R64 * OXN_W8A8_OUT_BYTES;
@@ -1150,6 +1273,13 @@ struct w8a8_prep_job {
     float          *x_f32;
     uint8_t        *act_ub_kb;
     float          *act_scales_kb;
+    uint32_t       *bias_dst;
+    const uint8_t  *bias_wt;
+    uint32_t        bias_cols;
+    uint32_t        bias_rec_b;
+    uint32_t        bias_off;
+    int             bias_two_pass;
+    uint32_t        bias_shift;
     uint32_t        R32;        /* actual 32-row tiles in this block (1 .. 2*R64) */
     uint32_t        R64;
     uint32_t        K_blk;
@@ -1160,7 +1290,65 @@ struct w8a8_prep_job {
     int             use_fwht;
     int             static_split;
     atomic_uint     next_quad;
+    atomic_uint     next_bias;
 };
+
+/* Prebuild 256B-aligned per-column HMX bias tables via 1-cycle HVX vmem stores. */
+static inline void oxn_hvx_w8a8_build_bias_cols(uint32_t * restrict dst_bias,
+                                                const uint8_t * restrict wt_recs,
+                                                uint32_t cols, uint32_t rec_b, uint32_t bias_off,
+                                                int two_pass, uint32_t shift,
+                                                uint32_t tid, uint32_t nw,
+                                                atomic_uint *next_col) {
+    if (two_pass) {
+        const HVX_Vector s0 = Q6_V_vsplat_R((int32_t)fp16_pow2_bits(9 - (int32_t)shift));
+        const HVX_Vector s1 = Q6_V_vsplat_R((int32_t)fp16_pow2_bits(1 - (int32_t)shift));
+        for (uint32_t idx = tid;; idx += nw) {
+            const uint32_t c = next_col
+                ? atomic_fetch_add_explicit(next_col, 1u, memory_order_relaxed)
+                : idx;
+            if (c >= cols) break;
+            const HVX_Vector bi = hvx_vmem(wt_recs + (size_t)c * rec_b + bias_off);
+            HVX_Vector *b = (HVX_Vector *)(dst_bias + (size_t)c * 128u);
+            b[0] = s0; b[1] = bi;
+            b[2] = s1; b[3] = bi;
+        }
+    } else {
+        const HVX_Vector s0 = Q6_V_vsplat_R((int32_t)fp16_pow2_bits(9));
+        const HVX_Vector s1 = Q6_V_vsplat_R((int32_t)fp16_pow2_bits(1));
+        const HVX_Vector s2 = Q6_V_vsplat_R((int32_t)fp16_pow2_bits(-7));
+        for (uint32_t idx = tid;; idx += nw) {
+            const uint32_t c = next_col
+                ? atomic_fetch_add_explicit(next_col, 1u, memory_order_relaxed)
+                : idx;
+            if (c >= cols) break;
+            const HVX_Vector bi = hvx_vmem(wt_recs + (size_t)c * rec_b + bias_off);
+            HVX_Vector *b = (HVX_Vector *)(dst_bias + (size_t)c * 192u);
+            b[0] = s0; b[1] = bi;
+            b[2] = s1; b[3] = bi;
+            b[4] = s2; b[5] = bi;
+        }
+    }
+}
+
+struct w8a8_bias_job {
+    uint32_t      *dst;
+    const uint8_t *wt_recs;
+    uint32_t       cols;
+    uint32_t       rec_b;
+    uint32_t       bias_off;
+    int            two_pass;
+    uint32_t       shift;
+    int            static_split;
+    atomic_uint    next_col;
+};
+
+static __attribute__((noinline)) void oxn_hvx_w8a8_build_bias_worker(void *arg, uint32_t tid, uint32_t nw) {
+    struct w8a8_bias_job *j = (struct w8a8_bias_job *)arg;
+    oxn_hvx_w8a8_build_bias_cols(j->dst, j->wt_recs, j->cols, j->rec_b, j->bias_off,
+                                 j->two_pass, j->shift, tid, nw,
+                                 j->static_split ? NULL : &j->next_col);
+}
 
 /* Wave 11B 64-wide Vhf/qf16 FWHT-64 + 2-K-tile quantize-pack (2.5x faster Phase A!):
  *   - Butterflies TWO rows x 64 FP16 elements simultaneously via 7-bit cyclic vdeal(-2)!
@@ -1258,6 +1446,11 @@ static inline void hvx_quant_pack_4rows_hf_inv(uint8_t * restrict dst_croutons,
 
 static __attribute__((noinline)) void w8a8_prep_worker(void *arg, uint32_t tid, uint32_t nw) {
     struct w8a8_prep_job *j = (struct w8a8_prep_job *)arg;
+    if (j->bias_dst) {
+        oxn_hvx_w8a8_build_bias_cols(j->bias_dst, j->bias_wt, j->bias_cols,
+                                     j->bias_rec_b, j->bias_off, j->bias_two_pass, j->bias_shift,
+                                     tid, nw, j->static_split ? NULL : &j->next_bias);
+    }
     const uint32_t total_quads = j->R64 * 16u;
     const uint32_t K_blk       = j->K_blk;
     const uint32_t nkt_blk     = j->nkt_blk;
@@ -1482,6 +1675,11 @@ static __attribute__((noinline)) void oxn_hvx_w8a8_dense_w4_swiglu(
 struct w8a8_combine_job {
     int w4;
     struct dense_unpack unpack;
+    uint32_t      *bias_dst;
+    const uint8_t *bias_wt;
+    uint32_t       bias_cols;
+    uint32_t       bias_rec_b;
+    uint32_t       bias_off;
     float         *acc_f32;    /* may be NULL when first_kblk && y_fp16 != NULL (nkb == 1) */
     const uint8_t *out0;
     const uint8_t *out1;
@@ -1498,7 +1696,7 @@ struct w8a8_combine_job {
     int            first_kblk;
     int            ycol;
     int            swiglu;
-    const uint8_t *relu2_lut;
+    int            relu2;
     uint32_t       h_stride_tiles;
     int            static_split;
     atomic_uint    next_tile;
@@ -1518,53 +1716,254 @@ static inline uint32_t w8a8_claim_tile(atomic_uint *next, uint32_t idx,
     return striped + atomic_fetch_add_explicit(next, 1u, memory_order_relaxed);
 }
 
-/* Gather from the final register value. Do not stage pre-activations in the edge. */
-static inline void gather_relu2(HVX_Vector *d, HVX_Vector h, const uint8_t *lut) {
-    const HVX_Vector off = Q6_Vh_vasl_VhR(Q6_Vh_vmax_VhVh(h, Q6_V_vzero()), 1);
-    Q6_vgather_ARMVh(d, (uintptr_t)lut, OXN_W8A8_LUT_BYTES - 1u, off);
+/* Branchless register-only squared_relu(x) = clamp_tanh(max(x, 0))^2 in HVX qf32:
+ *   - x <= 0 or NaN  -> 0.0 (explicit NaN mask since v73 vcmp_gt treats 0x7fffffff > 0)
+ *   - 0 < x <= 80    -> trunc(y) + Estrin deg-5 minimax 2^f on [-1, 0] + Euler product 1/(1-t)
+ *                       where t = 0.5 - e_half in [0, 0.5), 1/(1-t) ~= (1+t)(1+t^2)(1+t^4)(1+t^8)
+ *   - x > 80         -> 256.0
+ * Hoists all constants outside the tile loop with zero stack spills and zero VTCM LUT/gather.
+ * Supports safe in-place dst_hf == src_sf because each iteration reads src[2*p, 2*p+1]
+ * and writes dst[p] (2*p >= p). */
+static __attribute__((noinline)) void oxn_hvx_w8a8_relu2_pairs(
+        HVX_Vector * restrict dst_hf,
+        const HVX_Vector * restrict src_sf,
+        uint32_t n_pairs) {
+    const HVX_Vector zero     = Q6_V_vzero();
+    const HVX_Vector abs_mask = Q6_V_vsplat_R(0x7fffffffu);
+    const HVX_Vector exp_inf  = Q6_V_vsplat_R(0x7f800000u);
+    const HVX_Vector c_sat    = hvx_vec_splat_f32(80.0f);
+    const HVX_Vector c_256_qf = Q6_Vqf32_vadd_VsfVsf(hvx_vec_splat_f32(256.0f), zero);
+    const HVX_Vector k_pos    = hvx_vec_splat_f32(0.18033688011112042f);
+    /* Minimax 2^f = 1 + f * q(f) on [-1, 0] (exact 1.0 at f = 0, deg-4 Estrin). */
+    const HVX_Vector c4_q     = Q6_Vqf32_vadd_VsfVsf(hvx_vec_splat_f32(0.007336974f), zero);
+    const HVX_Vector c3       = hvx_vec_splat_f32(0.054154027f);
+    const HVX_Vector c2       = hvx_vec_splat_f32(0.239963785f);
+    const HVX_Vector c1       = hvx_vec_splat_f32(0.693139076f);
+    const HVX_Vector one      = hvx_vec_splat_f32(1.0f);
+    const HVX_Vector half     = hvx_vec_splat_f32(0.5f);
+    const HVX_Vector c16      = hvx_vec_splat_f32(16.0f);
+    const HVX_Vector v126     = Q6_V_vsplat_R(126);
+
+    #pragma clang loop unroll(disable)
+    for (uint32_t i = 0; i < n_pairs; ++i) {
+        const HVX_Vector x0 = src_sf[2u * i + 0u];
+        const HVX_Vector x1 = src_sf[2u * i + 1u];
+        const HVX_VectorPred nnan0 = Q6_Q_not_Q(Q6_Q_vcmp_gt_VwVw(Q6_V_vand_VV(x0, abs_mask), exp_inf));
+        const HVX_VectorPred nnan1 = Q6_Q_not_Q(Q6_Q_vcmp_gt_VwVw(Q6_V_vand_VV(x1, abs_mask), exp_inf));
+        const HVX_VectorPred pos0  = Q6_Q_and_QQ(Q6_Q_vcmp_gt_VsfVsf(x0, zero), nnan0);
+        const HVX_VectorPred pos1  = Q6_Q_and_QQ(Q6_Q_vcmp_gt_VsfVsf(x1, zero), nnan1);
+        const HVX_VectorPred sat0  = Q6_Q_and_QQ(Q6_Q_vcmp_gt_VsfVsf(x0, c_sat), nnan0);
+        const HVX_VectorPred sat1  = Q6_Q_and_QQ(Q6_Q_vcmp_gt_VsfVsf(x1, c_sat), nnan1);
+        HVX_Vector xc0 = Q6_V_vmux_QVV(sat0, c_sat, Q6_V_vmux_QVV(pos0, x0, zero));
+        HVX_Vector xc1 = Q6_V_vmux_QVV(sat1, c_sat, Q6_V_vmux_QVV(pos1, x1, zero));
+
+        /* Hardware trunc for y in [0, 14.43]: avoids qf32 magic-add rounding quirks on v73. */
+        HVX_Vector y0  = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(xc0, k_pos));
+        HVX_Vector y1  = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(xc1, k_pos));
+        HVX_Vector ni0 = Q6_Vw_equals_Vsf(y0);
+        HVX_Vector ni1 = Q6_Vw_equals_Vsf(y1);
+        HVX_Vector nf0 = Q6_Vsf_equals_Vw(ni0);
+        HVX_Vector nf1 = Q6_Vsf_equals_Vw(ni1);
+        HVX_Vector f0s = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(nf0, y0));
+        HVX_Vector f1s = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(nf1, y1));
+
+        /* Estrin deg-4 evaluation (depth 3): a + f2*(b + f2*c4). */
+        HVX_Vector f2_0 = Q6_Vqf32_vmpy_VsfVsf(f0s, f0s);
+        HVX_Vector f2_1 = Q6_Vqf32_vmpy_VsfVsf(f1s, f1s);
+        HVX_Vector a0   = Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(c1, f0s), one);
+        HVX_Vector a1   = Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(c1, f1s), one);
+        HVX_Vector b0   = Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(c3, f0s), c2);
+        HVX_Vector b1   = Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(c3, f1s), c2);
+        HVX_Vector p0   = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vmpy_Vqf32Vqf32(f2_0, c4_q), b0);
+        HVX_Vector p1   = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vmpy_Vqf32Vqf32(f2_1, c4_q), b1);
+        p0 = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vmpy_Vqf32Vqf32(p0, f2_0), a0);
+        p1 = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_Vqf32_vmpy_Vqf32Vqf32(p1, f2_1), a1);
+
+        HVX_Vector e0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(p0),
+                            Q6_Vw_vasl_VwR(Q6_Vw_vsub_VwVw(v126, ni0), 23)));
+        HVX_Vector e1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(p1),
+                            Q6_Vw_vasl_VwR(Q6_Vw_vsub_VwVw(v126, ni1), 23)));
+        HVX_Vector th0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(half, e0));
+        HVX_Vector th1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(half, e1));
+
+        /* Euler product: 16*t / (1-t) ~= (16*t) * (1+t)(1+t^2)(1+t^4)(1+t^8) */
+        HVX_Vector t2_0 = Q6_Vqf32_vmpy_VsfVsf(th0, th0);
+        HVX_Vector t2_1 = Q6_Vqf32_vmpy_VsfVsf(th1, th1);
+        HVX_Vector u0   = Q6_Vqf32_vmpy_VsfVsf(th0, c16);
+        HVX_Vector u1   = Q6_Vqf32_vmpy_VsfVsf(th1, c16);
+        HVX_Vector q0a  = Q6_Vqf32_vadd_VsfVsf(one, th0);
+        HVX_Vector q1a  = Q6_Vqf32_vadd_VsfVsf(one, th1);
+        HVX_Vector q0b  = Q6_Vqf32_vadd_Vqf32Vsf(t2_0, one);
+        HVX_Vector q1b  = Q6_Vqf32_vadd_Vqf32Vsf(t2_1, one);
+        HVX_Vector t4_0 = Q6_Vqf32_vmpy_Vqf32Vqf32(t2_0, t2_0);
+        HVX_Vector t4_1 = Q6_Vqf32_vmpy_Vqf32Vqf32(t2_1, t2_1);
+        u0 = Q6_Vqf32_vmpy_Vqf32Vqf32(u0, Q6_Vqf32_vmpy_Vqf32Vqf32(q0a, q0b));
+        u1 = Q6_Vqf32_vmpy_Vqf32Vqf32(u1, Q6_Vqf32_vmpy_Vqf32Vqf32(q1a, q1b));
+        HVX_Vector q0c  = Q6_Vqf32_vadd_Vqf32Vsf(t4_0, one);
+        HVX_Vector q1c  = Q6_Vqf32_vadd_Vqf32Vsf(t4_1, one);
+        HVX_Vector t8_0 = Q6_Vqf32_vmpy_Vqf32Vqf32(t4_0, t4_0);
+        HVX_Vector t8_1 = Q6_Vqf32_vmpy_Vqf32Vqf32(t4_1, t4_1);
+        HVX_Vector q0d  = Q6_Vqf32_vadd_Vqf32Vsf(t8_0, one);
+        HVX_Vector q1d  = Q6_Vqf32_vadd_Vqf32Vsf(t8_1, one);
+        u0 = Q6_Vqf32_vmpy_Vqf32Vqf32(u0, Q6_Vqf32_vmpy_Vqf32Vqf32(q0c, q0d));
+        u1 = Q6_Vqf32_vmpy_Vqf32Vqf32(u1, Q6_Vqf32_vmpy_Vqf32Vqf32(q1c, q1d));
+
+        HVX_Vector o0 = Q6_V_vmux_QVV(sat0, c_256_qf, Q6_Vqf32_vmpy_Vqf32Vqf32(u0, u0));
+        HVX_Vector o1 = Q6_V_vmux_QVV(sat1, c_256_qf, Q6_Vqf32_vmpy_Vqf32Vqf32(u1, u1));
+        o0 = Q6_V_vmux_QVV(pos0, o0, zero);
+        o1 = Q6_V_vmux_QVV(pos1, o1, zero);
+        dst_hf[i] = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(o1, o0));
+    }
 }
 
 static __attribute__((noinline)) void oxn_hvx_w8a8_combine_3pass_relu2(
         float * restrict acc_qf32,
         uint16_t * restrict dst0,
         uint16_t * restrict dst1,
-        const uint8_t * restrict out0,
-        const uint8_t * restrict out1,
+        uint8_t * restrict out0,
+        uint8_t * restrict out1,
         const uint8_t * restrict out2,
         const float * restrict act_scales_64,
         const float * restrict wt_scales_32,
-        int first_kblk, const uint8_t *lut) {
+        int first_kblk) {
     const HVX_Vector v_sw = hvx_vmem(wt_scales_32);
     const HVX_Vector *p0  = (const HVX_Vector *)out0;
     const HVX_Vector *p1  = (const HVX_Vector *)out1;
     const HVX_Vector *p2  = (const HVX_Vector *)out2;
     HVX_Vector *acc       = (HVX_Vector *)acc_qf32;
 
-    for (uint32_t tile = 0; tile < (dst1 ? 2u : 1u); ++tile) {
-        HVX_Vector *d = (HVX_Vector *)(tile ? dst1 : dst0);
-        #pragma clang loop unroll(disable)
-        for (uint32_t g = 0; g < 8u; ++g) {
-            HVX_Vector i0, i1, i2, i3, r0, r1, r2, r3;
-            const uint32_t q = tile * 8u + g;
-            const uint32_t m = q * 4u;
-            hvx_w8a8_unpack_3pass_4rows(p0[q], p1[q], p2[q], &i0, &i1, &i2, &i3);
-            w8a8_scale_quad(i0, i1, i2, i3, v_sw, act_scales_64, m, &r0, &r1, &r2, &r3);
-            if (!first_kblk) {
-                r0 = Q6_Vqf32_vadd_Vqf32Vqf32(r0, acc[m + 0u]);
-                r1 = Q6_Vqf32_vadd_Vqf32Vqf32(r1, acc[m + 1u]);
-                r2 = Q6_Vqf32_vadd_Vqf32Vqf32(r2, acc[m + 2u]);
-                r3 = Q6_Vqf32_vadd_Vqf32Vqf32(r3, acc[m + 3u]);
+    if (first_kblk) {
+        HVX_Vector *d0 = (HVX_Vector *)dst0;
+        HVX_Vector *d1 = (HVX_Vector *)dst1;
+        if (d1) {
+            /* Tile 0: write 16 sf vectors into d0 and 16 into d1 (non-contiguous tiles). */
+            #pragma clang loop unroll(disable)
+            for (uint32_t g = 0; g < 4u; ++g) {
+                HVX_Vector i0, i1, i2, i3, r0, r1, r2, r3;
+                hvx_w8a8_unpack_3pass_4rows(p0[g], p1[g], p2[g], &i0, &i1, &i2, &i3);
+                w8a8_scale_quad(i0, i1, i2, i3, v_sw, act_scales_64, g * 4u, &r0, &r1, &r2, &r3);
+                d0[4u * g + 0u] = Q6_Vsf_equals_Vqf32(r0);
+                d0[4u * g + 1u] = Q6_Vsf_equals_Vqf32(r1);
+                d0[4u * g + 2u] = Q6_Vsf_equals_Vqf32(r2);
+                d0[4u * g + 3u] = Q6_Vsf_equals_Vqf32(r3);
             }
-            gather_relu2(&d[2u * g], Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(r1, r0)), lut);
-            gather_relu2(&d[2u * g + 1u], Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(r3, r2)), lut);
+            #pragma clang loop unroll(disable)
+            for (uint32_t g = 4u; g < 8u; ++g) {
+                HVX_Vector i0, i1, i2, i3, r0, r1, r2, r3;
+                const uint32_t o = (g - 4u) * 4u;
+                hvx_w8a8_unpack_3pass_4rows(p0[g], p1[g], p2[g], &i0, &i1, &i2, &i3);
+                w8a8_scale_quad(i0, i1, i2, i3, v_sw, act_scales_64, g * 4u, &r0, &r1, &r2, &r3);
+                d1[o + 0u] = Q6_Vsf_equals_Vqf32(r0);
+                d1[o + 1u] = Q6_Vsf_equals_Vqf32(r1);
+                d1[o + 2u] = Q6_Vsf_equals_Vqf32(r2);
+                d1[o + 3u] = Q6_Vsf_equals_Vqf32(r3);
+            }
+            oxn_hvx_w8a8_relu2_pairs(d0, d0, 8u);
+            oxn_hvx_w8a8_relu2_pairs(d0 + 8u, d1, 8u);
+            /* Tile 1: g=8..11 -> d1[0..15]; g=12..15 -> dead out0[0..11] + out1[0..3] (disjoint from [12..15]). */
+            #pragma clang loop unroll(disable)
+            for (uint32_t g = 8u; g < 12u; ++g) {
+                HVX_Vector i0, i1, i2, i3, r0, r1, r2, r3;
+                const uint32_t o = (g - 8u) * 4u;
+                hvx_w8a8_unpack_3pass_4rows(p0[g], p1[g], p2[g], &i0, &i1, &i2, &i3);
+                w8a8_scale_quad(i0, i1, i2, i3, v_sw, act_scales_64, g * 4u, &r0, &r1, &r2, &r3);
+                d1[o + 0u] = Q6_Vsf_equals_Vqf32(r0);
+                d1[o + 1u] = Q6_Vsf_equals_Vqf32(r1);
+                d1[o + 2u] = Q6_Vsf_equals_Vqf32(r2);
+                d1[o + 3u] = Q6_Vsf_equals_Vqf32(r3);
+            }
+            oxn_hvx_w8a8_relu2_pairs(d1, d1, 8u);
+            HVX_Vector *s0 = (HVX_Vector *)out0;
+            HVX_Vector *s1 = (HVX_Vector *)out1;
+            #pragma clang loop unroll(disable)
+            for (uint32_t g = 12u; g < 15u; ++g) {
+                HVX_Vector i0, i1, i2, i3, r0, r1, r2, r3;
+                const uint32_t o = (g - 12u) * 4u;
+                hvx_w8a8_unpack_3pass_4rows(p0[g], p1[g], p2[g], &i0, &i1, &i2, &i3);
+                w8a8_scale_quad(i0, i1, i2, i3, v_sw, act_scales_64, g * 4u, &r0, &r1, &r2, &r3);
+                s0[o + 0u] = Q6_Vsf_equals_Vqf32(r0);
+                s0[o + 1u] = Q6_Vsf_equals_Vqf32(r1);
+                s0[o + 2u] = Q6_Vsf_equals_Vqf32(r2);
+                s0[o + 3u] = Q6_Vsf_equals_Vqf32(r3);
+            }
+            {
+                HVX_Vector i0, i1, i2, i3, r0, r1, r2, r3;
+                hvx_w8a8_unpack_3pass_4rows(p0[15], p1[15], p2[15], &i0, &i1, &i2, &i3);
+                w8a8_scale_quad(i0, i1, i2, i3, v_sw, act_scales_64, 60u, &r0, &r1, &r2, &r3);
+                s1[0] = Q6_Vsf_equals_Vqf32(r0);
+                s1[1] = Q6_Vsf_equals_Vqf32(r1);
+                s1[2] = Q6_Vsf_equals_Vqf32(r2);
+                s1[3] = Q6_Vsf_equals_Vqf32(r3);
+            }
+            oxn_hvx_w8a8_relu2_pairs(d1 + 8u, s0, 6u);
+            oxn_hvx_w8a8_relu2_pairs(d1 + 14u, s1, 2u);
+        } else {
+            /* Tail 32-row tile (d1 == NULL): g=0..3 -> d0; g=4..7 -> unused out0[8..15] + out1[8..15]. */
+            #pragma clang loop unroll(disable)
+            for (uint32_t g = 0; g < 4u; ++g) {
+                HVX_Vector i0, i1, i2, i3, r0, r1, r2, r3;
+                hvx_w8a8_unpack_3pass_4rows(p0[g], p1[g], p2[g], &i0, &i1, &i2, &i3);
+                w8a8_scale_quad(i0, i1, i2, i3, v_sw, act_scales_64, g * 4u, &r0, &r1, &r2, &r3);
+                d0[4u * g + 0u] = Q6_Vsf_equals_Vqf32(r0);
+                d0[4u * g + 1u] = Q6_Vsf_equals_Vqf32(r1);
+                d0[4u * g + 2u] = Q6_Vsf_equals_Vqf32(r2);
+                d0[4u * g + 3u] = Q6_Vsf_equals_Vqf32(r3);
+            }
+            oxn_hvx_w8a8_relu2_pairs(d0, d0, 8u);
+            HVX_Vector *s0 = (HVX_Vector *)out0 + 8u;
+            HVX_Vector *s1 = (HVX_Vector *)out1 + 8u;
+            #pragma clang loop unroll(disable)
+            for (uint32_t g = 4u; g < 6u; ++g) {
+                HVX_Vector i0, i1, i2, i3, r0, r1, r2, r3;
+                const uint32_t o = (g - 4u) * 4u;
+                hvx_w8a8_unpack_3pass_4rows(p0[g], p1[g], p2[g], &i0, &i1, &i2, &i3);
+                w8a8_scale_quad(i0, i1, i2, i3, v_sw, act_scales_64, g * 4u, &r0, &r1, &r2, &r3);
+                s0[o + 0u] = Q6_Vsf_equals_Vqf32(r0);
+                s0[o + 1u] = Q6_Vsf_equals_Vqf32(r1);
+                s0[o + 2u] = Q6_Vsf_equals_Vqf32(r2);
+                s0[o + 3u] = Q6_Vsf_equals_Vqf32(r3);
+            }
+            #pragma clang loop unroll(disable)
+            for (uint32_t g = 6u; g < 8u; ++g) {
+                HVX_Vector i0, i1, i2, i3, r0, r1, r2, r3;
+                const uint32_t o = (g - 6u) * 4u;
+                hvx_w8a8_unpack_3pass_4rows(p0[g], p1[g], p2[g], &i0, &i1, &i2, &i3);
+                w8a8_scale_quad(i0, i1, i2, i3, v_sw, act_scales_64, g * 4u, &r0, &r1, &r2, &r3);
+                s1[o + 0u] = Q6_Vsf_equals_Vqf32(r0);
+                s1[o + 1u] = Q6_Vsf_equals_Vqf32(r1);
+                s1[o + 2u] = Q6_Vsf_equals_Vqf32(r2);
+                s1[o + 3u] = Q6_Vsf_equals_Vqf32(r3);
+            }
+            oxn_hvx_w8a8_relu2_pairs(d0 + 8u, s0, 4u);
+            oxn_hvx_w8a8_relu2_pairs(d0 + 12u, s1, 4u);
         }
+    } else {
+        /* acc_qf32 is dead after the final K-block combine: materialize sf there with 0 extra VTCM. */
+        const uint32_t nq = dst1 ? 16u : 8u;
+        #pragma clang loop unroll(disable)
+        for (uint32_t g = 0; g < nq; ++g) {
+            HVX_Vector i0, i1, i2, i3, r0, r1, r2, r3;
+            const uint32_t m = g * 4u;
+            hvx_w8a8_unpack_3pass_4rows(p0[g], p1[g], p2[g], &i0, &i1, &i2, &i3);
+            w8a8_scale_quad(i0, i1, i2, i3, v_sw, act_scales_64, m, &r0, &r1, &r2, &r3);
+            acc[m + 0u] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(r0, acc[m + 0u]));
+            acc[m + 1u] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(r1, acc[m + 1u]));
+            acc[m + 2u] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(r2, acc[m + 2u]));
+            acc[m + 3u] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(r3, acc[m + 3u]));
+        }
+        oxn_hvx_w8a8_relu2_pairs((HVX_Vector *)dst0, acc, 16u);
+        if (dst1) oxn_hvx_w8a8_relu2_pairs((HVX_Vector *)dst1, acc + 32u, 16u);
     }
-    hvx_gather_sync(dst1 ? dst1 : dst0);
 }
 
 static __attribute__((noinline)) void w8a8_combine_worker(void *arg, uint32_t tid, uint32_t nw) {
     struct w8a8_combine_job *j = (struct w8a8_combine_job *)arg;
     if (j->unpack.count) dense_unpack_worker(&j->unpack, tid, nw);
+    if (j->bias_dst) {
+        oxn_hvx_w8a8_build_bias_cols(j->bias_dst, j->bias_wt, j->bias_cols,
+                                     j->bias_rec_b, j->bias_off, j->two_pass, j->shift,
+                                     tid, nw, NULL);
+    }
     const uint32_t R64 = j->R64;
     const uint32_t R32 = j->R32;
     const uint32_t Cb  = j->Cb;
@@ -1661,8 +2060,8 @@ static __attribute__((noinline)) void w8a8_combine_worker(void *arg, uint32_t ti
             oxn_hvx_w8a8_combine_2pass_out(acc, dst0, dst1, o0, o1, as, ws, j->shift, j->first_kblk);
         } else {
             const uint8_t *o2 = j->out2 + (size_t)idx * OXN_W8A8_OUT_BYTES;
-            if (j->relu2_lut && dst0)
-                oxn_hvx_w8a8_combine_3pass_relu2(acc, dst0, dst1, o0, o1, o2, as, ws, j->first_kblk, j->relu2_lut);
+            if (j->relu2 && dst0)
+                oxn_hvx_w8a8_combine_3pass_relu2(acc, dst0, dst1, (uint8_t *)o0, (uint8_t *)o1, o2, as, ws, j->first_kblk);
             else
                 oxn_hvx_w8a8_combine_3pass_out(acc, dst0, dst1, o0, o1, o2, as, ws, j->first_kblk);
         }
@@ -1830,26 +2229,14 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
     const int relu2 = (flags & OXN_W8A8_F_RELU2T16) != 0u;
     const int local_y = resident_edge && (swiglu || relu2);
     const int local_x = resident_edge && !local_y;
-    uint8_t *lut = NULL;
-    uint32_t lut_reserved = 0;
-    if (relu2) {
-        if (!lut_ddr || swiglu || use_fwht || two_pass) return OXN_GEMM_EDIM;
-        /* Keep the gather region inside a single VTCM mapping page even
-         * for a partial edge or a caller-specified, unaligned cap. */
-        const uint32_t pad = ((uintptr_t)vtcm + vtcm_bytes) & (OXN_W8A8_LUT_BYTES - 1u);
-        lut_reserved = OXN_W8A8_LUT_BYTES + pad;
-        if (vtcm_bytes < lut_reserved) return OXN_GEMM_EVTCM;
-        vtcm_bytes -= lut_reserved;
-        lut = vtcm + vtcm_bytes;
-        const uint32_t n = OXN_W8A8_LUT_BYTES;
-        if (!dma_queue_push(dq, dma_make_data(lut, lut_ddr), n, n, n, 1)) return OXN_GEMM_EDMA;
-        dma_queue_pop(dq);
-    }
+    (void)lut_ddr;
+    if (relu2 && (swiglu || use_fwht || two_pass)) return OXN_GEMM_EDIM;
     const uint32_t not_out = swiglu ? (not_ >> 1) : not_;
     const uint32_t rec_b   = (uint32_t)oxn_w8a8_kblk_col_bytes(K_blk);
     const int w4 = (flags & OXN_W8A8_F_W4) != 0u;
     const uint32_t wire = w4 ? 16u * K_blk + 256u : rec_b;
     const size_t   sc_off  = (size_t)nkt_blk * OXN_W8A8_WT_BYTES;
+    const uint32_t bias_off = (uint32_t)sc_off + 128u;
 
     /* Acquire HVX pool first so VTCM scratch sizing knows exact thread slot count
      * (4 dedicated HVX workers + non-HVX T0 on v73; up to 7+T0 on v81). */
@@ -1883,15 +2270,16 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
         for (uint32_t R = r64_cap_lim; R >= 1u; --R) {
             const uint64_t act_ub_sz   = w8a8_au2048(R * nkt * OXN_W8A8_ACT_BYTES);
             const uint64_t act_sc_sz   = w8a8_au2048(nkb * R * 64u * 4u);
-            const uint64_t fixed       = 2048ull + act_ub_sz + act_sc_sz;
+            const uint64_t fixed       = (nonneg ? 2048ull : 0ull) + act_ub_sz + act_sc_sz;
             if (fixed >= vtcm_bytes) continue;
             const uint64_t avail       = vtcm_bytes - fixed;
 
             const uint64_t w_blk_sz    = w8a8_au2048(C * rec_b);
+            const uint64_t bias_buf_sz = nonneg ? 0ull : w8a8_au2048(C * n_passes * 256u);
             const uint64_t out_slot_sz = w8a8_au2048(n_passes * R * C * OXN_W8A8_OUT_BYTES);
             const uint64_t acc_sz      = (nkb > 1u) ? (uint64_t)w8a8_au2048(R * C * 64u * 32u * 4u) : 0ull;
             const uint64_t y_blk_sz    = local_y ? 0u : w8a8_au2048(2u * R * C_out * OXN_TILE_BYTES);
-            const uint64_t ov_gemm     = (uint64_t)n_wbuf * w_blk_sz
+            const uint64_t ov_gemm     = (uint64_t)n_wbuf * (w_blk_sz + bias_buf_sz)
                                        + 2ull * out_slot_sz + acc_sz + (uint64_t)n_ybuf * y_blk_sz;
             if (ov_gemm > avail) continue;
 
@@ -1936,8 +2324,9 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
             const uint32_t C_out    = swiglu ? (C >> 1) : C;
             const uint32_t n_cb_c   = (not_ + C - 1u) / C;
             const uint32_t n_wbuf   = (n_cb_c > 1u) ? 2u : 1u;
-            const uint64_t wfull_sz = w8a8_au2048(nkb * C * rec_b);
-            const uint64_t w_fixed  = 2048ull + (uint64_t)n_wbuf * wfull_sz + (uint64_t)x_f32_sz;
+            const uint64_t wfull_sz    = w8a8_au2048(nkb * C * rec_b);
+            const uint64_t bias_buf_sz = nonneg ? 0ull : w8a8_au2048(C * n_passes * 256u);
+            const uint64_t w_fixed     = (nonneg ? 2048ull : 0ull) + (uint64_t)n_wbuf * wfull_sz + bias_buf_sz + (uint64_t)x_f32_sz;
             if (w_fixed >= vtcm_bytes) continue;
             const uint64_t avail    = vtcm_bytes - w_fixed;
 
@@ -2000,7 +2389,11 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
         const uint32_t n_ybuf = (n_rb64 > 1u) ? 2u : 1u;
 
         uint8_t *p = vtcm;
-        uint32_t *bias_scratch = (uint32_t *)p;             p += 2048u;
+        uint32_t *zero_bias3 = NULL;
+        if (nonneg) { zero_bias3 = (uint32_t *)p;           p += 2048u; }
+        const uint32_t bias_buf_sz = nonneg ? 0u : w8a8_au2048(C32 * n_passes * 256u);
+        uint32_t *bias_buf = nonneg ? zero_bias3 : (uint32_t *)p;
+        p += bias_buf_sz;
         const uint32_t wfull_sz = w8a8_au2048(nkb * C32 * rec_b);
         uint8_t *wbuf_full[2];
         wbuf_full[0] = p;                                   p += wfull_sz;
@@ -2027,6 +2420,7 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
             if (use_pool) oxn_hvx_pool_leave(pool);
             return OXN_GEMM_EVTCM;
         }
+        if (nonneg) init_zero_bias_3pass(zero_bias3);
 
         uint32_t w_seq[2] = { 0u, 0u };
         {
@@ -2102,7 +2496,9 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
 
                 if (!local_x) st->wait_pcycles += w8a8_wait(dq, &popped, x_seq[xb]);
 
-                /* HVX activation prep (1 K_blk -> act_ub_blk) */
+                const uint8_t *w_kb = wbuf_full[wb] + (size_t)kb * Cb * rec_b;
+
+                /* HVX activation prep (1 K_blk -> act_ub_blk) + prebuilt per-column bias table */
                 {
                     const uint64_t d0 = w8a8_cycles();
                     struct w8a8_prep_job pj;
@@ -2113,6 +2509,13 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
                     pj.x_f32         = x_f32;
                     pj.act_ub_kb     = act_ub_blk;
                     pj.act_scales_kb = act_sc_blk;
+                    pj.bias_dst      = nonneg ? NULL : bias_buf;
+                    pj.bias_wt       = w_kb;
+                    pj.bias_cols     = Cb;
+                    pj.bias_rec_b    = rec_b;
+                    pj.bias_off      = bias_off;
+                    pj.bias_two_pass = two_pass;
+                    pj.bias_shift    = shift;
                     pj.R32           = R32;
                     pj.R64           = Rb64;
                     pj.K_blk         = K_blk;
@@ -2123,6 +2526,7 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
                     pj.use_fwht      = use_fwht;
                     pj.static_split  = (use_pool && !t0_hvx);
                     atomic_init(&pj.next_quad, 0u);
+                    atomic_init(&pj.next_bias, 0u);
                     if (use_pool) {
                         oxn_hvx_pool_submit(pool, w8a8_prep_worker, &pj);
                         if (t0_hvx) {
@@ -2142,15 +2546,17 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
                 uint8_t *o0 = out_buf;
                 uint8_t *o1 = o0 + out_stride_pass;
                 uint8_t *o2 = o1 + out_stride_pass;
-                const uint8_t *w_kb = wbuf_full[wb] + (size_t)kb * Cb * rec_b;
                 {
                     const uint64_t h0 = w8a8_cycles();
                     if (two_pass) {
-                        oxn_hmx_w8a8_dot_block_2pass_rec(o0, o1, act_ub_blk, w_kb, rec_b,
-                                                         bias_scratch, Rb64, Cb, nkt_blk, shift);
+                        oxn_hmx_w8a8_dot_block_2pass_rec_prebias(o0, o1, act_ub_blk, w_kb, rec_b,
+                                                                 bias_buf, Rb64, Cb, nkt_blk);
+                    } else if (nonneg) {
+                        oxn_hmx_w8a8_dot_block_3pass_nonneg(o0, o1, o2, act_ub_blk, w_kb, rec_b,
+                                                            zero_bias3, Rb64, Cb, nkt_blk);
                     } else {
-                        oxn_hmx_w8a8_dot_block_3pass_rec(o0, o1, o2, act_ub_blk, w_kb, rec_b,
-                                                         bias_scratch, Rb64, Cb, nkt_blk, nonneg);
+                        oxn_hmx_w8a8_dot_block_3pass_rec_prebias(o0, o1, o2, act_ub_blk, w_kb, rec_b,
+                                                                 bias_buf, Rb64, Cb, nkt_blk);
                     }
                     asm volatile("syncht" ::: "memory");
                     st->hmx_pcycles += w8a8_cycles() - h0;
@@ -2186,7 +2592,7 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
                     cj.ycol         = ycol;
                     cj.w4           = w4;
                     cj.swiglu       = swiglu;
-                    cj.relu2_lut    = lut;
+                    cj.relu2        = relu2;
                     cj.static_split = (use_pool && !t0_hvx);
                     atomic_init(&cj.next_tile, 0u);
                     if (use_pool) {
@@ -2233,7 +2639,8 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
 
         /* Fixed VTCM prefix */
         uint8_t  *p = vtcm;
-        uint32_t *bias_scratch = (uint32_t *)p;             p += 2048u;
+        uint32_t *zero_bias3 = NULL;
+        if (nonneg) { zero_bias3 = (uint32_t *)p;           p += 2048u; }
         uint8_t  *act_ub       = p;                         p += w8a8_au2048(R64 * nkt * OXN_W8A8_ACT_BYTES);
         float    *act_scales   = (float *)p;                p += w8a8_au2048(nkb * R64 * 64u * 4u);
         uint8_t  *ov_base      = p;
@@ -2265,19 +2672,29 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
 
         /* Put strip zero at the high end so its DMA can run alongside
          * the last ping-pong X preparation without growing either overlay. */
-        uint8_t *wbuf[3];
+        const uint32_t bias_buf_sz = nonneg ? 0u : w8a8_au2048(C32 * n_passes * 256u);
+        uint8_t *bias_base = pb;
+        pb += n_wbuf * bias_buf_sz;
         uint8_t *weight_base = pb;
         pb += n_wbuf * w_blk_sz;
         const uint32_t used_a = (uint32_t)(pa - vtcm);
         /* A record stays live until the previous HVX combine has read its
-         * scales. Use spare overlay space for a third strip when available. */
+         * scales. Use spare overlay space for up to 4 strips so non-blocking
+         * ahead prebias building stays 100% hidden behind HMX + combine. */
         uint32_t depth = n_wbuf;
-        if ((uint64_t)n_cb * nkb >= 3u && (uint64_t)(pb - vtcm) + w_blk_sz <= vtcm_bytes) {
+        const uint32_t max_depth = (!nonneg && !w4) ? 4u : 3u;
+        while (depth < max_depth && (uint64_t)n_cb * nkb >= (uint64_t)(depth + 1u) &&
+               (uint64_t)(pb - vtcm) + w_blk_sz + bias_buf_sz <= vtcm_bytes) {
             ++depth;
-            pb += w_blk_sz;
+            pb += w_blk_sz + bias_buf_sz;
         }
-        for (uint32_t i = 0; i < depth; ++i)
-            wbuf[i] = weight_base + (depth - 1u - i) * w_blk_sz;
+        uint32_t *bias_buf[4] = { NULL, NULL, NULL, NULL };
+        uint8_t  *wbuf[4]     = { NULL, NULL, NULL, NULL };
+        weight_base = bias_base + depth * bias_buf_sz;
+        for (uint32_t i = 0; i < depth; ++i) {
+            bias_buf[i] = nonneg ? zero_bias3 : (uint32_t *)(bias_base + i * bias_buf_sz);
+            wbuf[i]     = weight_base + (depth - 1u - i) * w_blk_sz;
+        }
         const uint32_t used_b = (uint32_t)(pb - vtcm);
         st->vtcm_used = used_a > used_b ? used_a : used_b;
         if (st->vtcm_used > vtcm_bytes) {
@@ -2285,6 +2702,7 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
             if (use_pool) oxn_hvx_pool_leave(pool);
             return OXN_GEMM_EVTCM;
         }
+        if (nonneg) init_zero_bias_3pass(zero_bias3);
 
         const uint32_t total_steps = n_cb * nkb;
 
@@ -2299,7 +2717,8 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
 
             /* ===== Phase A: HVX unpack/FWHT64 + dynamic quantize into act_ub[nkb] ===== */
             const uint32_t n_chunks = (Rb64 + R_prep - 1u) / R_prep;
-            uint32_t w_seq[3] = { 0u };
+            uint32_t w_seq[4] = { 0u };
+            uint8_t  bias_ready[4] = { 0u };
             uint32_t primed = 0u;
             const uint32_t total_pk = reuse ? 0u : n_chunks * nkb;
             uint32_t x_seq[2] = { 0u, 0u };
@@ -2350,6 +2769,7 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
                 pj.x_f32         = x_f32;
                 pj.act_ub_kb     = act_ub + ((size_t)kb * Rb64 + rp) * nkt_blk * OXN_W8A8_ACT_BYTES;
                 pj.act_scales_kb = act_scales + ((size_t)kb * Rb64 + rp) * 64u;
+                pj.bias_dst      = NULL;
                 pj.R32           = rp_R32;
                 pj.R64           = rp_cnt;
                 pj.K_blk         = K_blk;
@@ -2360,6 +2780,7 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
                 pj.use_fwht      = use_fwht;
                 pj.static_split  = (use_pool && !t0_hvx);
                 atomic_init(&pj.next_quad, 0u);
+                atomic_init(&pj.next_bias, 0u);
                 if (use_pool) {
                     oxn_hvx_pool_submit(pool, w8a8_prep_worker, &pj);
                     if (t0_hvx) {
@@ -2413,12 +2834,12 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
                 const uint32_t b   = step & 1u;
                 const size_t out_stride_pass = (size_t)Rb64 * Cb * OXN_W8A8_OUT_BYTES;
 
-                const uint32_t wb = depth == 3u ? step % 3u : b;
+                const uint32_t wb = (depth > 2u) ? (step % depth) : b;
                 st->wait_pcycles += w8a8_wait(dq, &popped, w_seq[wb]);
 
                 /* With three strips, combine s expands s+2 while T0 runs
                  * HMX s+1. The join before refill publishes both results. */
-                const int pipeline = w4 && depth == 3u && use_pool && !t0_hvx;
+                const int pipeline = w4 && depth >= 3u && use_pool && !t0_hvx;
                 if (w4 && (!pipeline || step < 2u)) {
                     struct dense_unpack job = {wbuf[wb], Cb, rec_b};
                     if (use_pool) {
@@ -2430,6 +2851,50 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
                         asm volatile("syncht" ::: "memory");
                     }
                 }
+                if (!nonneg && !bias_ready[wb]) {
+                    if (use_pool) {
+                        if (pool_pending) {
+                            const uint64_t d0 = w8a8_cycles();
+                            if (t0_hvx) {
+                                w8a8_combine_worker(&cj, t0_tid, prep_slots);
+                                asm volatile("syncht" ::: "memory");
+                            }
+                            oxn_hvx_pool_wait(pool);
+                            pool_pending = 0;
+                            st->deq_pcycles += w8a8_cycles() - d0;
+                            if (pending_is_last && !local_y) {
+                                const uint32_t pyb = pending_cb & 1u;
+                                rc = w8a8_push_y_block(dq, &pushed, &popped, y_ddr, y_fp16[pyb],
+                                                       r32_0, R32,
+                                                       swiglu ? (pending_c0 >> 1) : pending_c0,
+                                                       swiglu ? (pending_Cb >> 1) : pending_Cb,
+                                                       nrt, not_out, ycol, &st->wait_pcycles);
+                                if (rc) break;
+                                out_seq[pyb]   = pushed - 1u;
+                                out_valid[pyb] = 1;
+                            }
+                        }
+                        struct w8a8_bias_job bj;
+                        bj.dst          = bias_buf[wb];
+                        bj.wt_recs      = wbuf[wb];
+                        bj.cols         = Cb;
+                        bj.rec_b        = rec_b;
+                        bj.bias_off     = bias_off;
+                        bj.two_pass     = two_pass;
+                        bj.shift        = shift;
+                        bj.static_split = !t0_hvx;
+                        atomic_init(&bj.next_col, 0u);
+                        oxn_hvx_pool_submit(pool, oxn_hvx_w8a8_build_bias_worker, &bj);
+                        if (t0_hvx) {
+                            oxn_hvx_w8a8_build_bias_worker(&bj, t0_tid, prep_slots);
+                            asm volatile("syncht" ::: "memory");
+                        }
+                        oxn_hvx_pool_wait(pool);
+                    } else {
+                        build_bias_strip_scalar(bias_buf[wb], wbuf[wb], Cb, rec_b, bias_off, two_pass, shift);
+                    }
+                    bias_ready[wb] = 1u;
+                }
                 uint8_t *o0 = out_slot[b];
                 uint8_t *o1 = o0 + out_stride_pass;
                 uint8_t *o2 = o1 + out_stride_pass;
@@ -2439,11 +2904,14 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
                 {
                     const uint64_t h0 = w8a8_cycles();
                     if (two_pass) {
-                        oxn_hmx_w8a8_dot_block_2pass_rec(o0, o1, act_kb, wbuf[wb], rec_b,
-                                                         bias_scratch, Rb64, Cb, nkt_blk, shift);
+                        oxn_hmx_w8a8_dot_block_2pass_rec_prebias(o0, o1, act_kb, wbuf[wb], rec_b,
+                                                                 bias_buf[wb], Rb64, Cb, nkt_blk);
+                    } else if (nonneg) {
+                        oxn_hmx_w8a8_dot_block_3pass_nonneg(o0, o1, o2, act_kb, wbuf[wb], rec_b,
+                                                            zero_bias3, Rb64, Cb, nkt_blk);
                     } else {
-                        oxn_hmx_w8a8_dot_block_3pass_rec(o0, o1, o2, act_kb, wbuf[wb], rec_b,
-                                                         bias_scratch, Rb64, Cb, nkt_blk, nonneg);
+                        oxn_hmx_w8a8_dot_block_3pass_rec_prebias(o0, o1, o2, act_kb, wbuf[wb], rec_b,
+                                                                 bias_buf[wb], Rb64, Cb, nkt_blk);
                     }
                     asm volatile("syncht" ::: "memory");
                     st->hmx_pcycles += w8a8_cycles() - h0;
@@ -2473,10 +2941,35 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
                     }
                 }
 
+                /* The pool is now idle; ensure step+1's bias table is built before HMX(step+1)
+                 * (e.g. step 0 or depth==3 where ahead DMA was just pushed in step-1). */
+                if (!nonneg && use_pool && !t0_hvx && step + 1u < total_steps) {
+                    const uint32_t s1_wb = (depth > 2u) ? ((step + 1u) % depth) : ((step + 1u) & 1u);
+                    if (!bias_ready[s1_wb]) {
+                        const uint32_t c1_cb = (step + 1u) / nkb;
+                        const uint32_t c1_c0 = c1_cb * C32;
+                        const uint32_t c1_Cb = (not_ - c1_c0) < C32 ? (not_ - c1_c0) : C32;
+                        st->wait_pcycles += w8a8_wait(dq, &popped, w_seq[s1_wb]);
+                        struct w8a8_bias_job bj;
+                        bj.dst          = bias_buf[s1_wb];
+                        bj.wt_recs      = wbuf[s1_wb];
+                        bj.cols         = c1_Cb;
+                        bj.rec_b        = rec_b;
+                        bj.bias_off     = bias_off;
+                        bj.two_pass     = two_pass;
+                        bj.shift        = shift;
+                        bj.static_split = 1;
+                        atomic_init(&bj.next_col, 0u);
+                        oxn_hvx_pool_submit(pool, oxn_hvx_w8a8_build_bias_worker, &bj);
+                        oxn_hvx_pool_wait(pool);
+                        bias_ready[s1_wb] = 1u;
+                    }
+                }
+
                 /* Refill the strip released by the step-1 join. */
                 const uint32_t next = step + depth - 1u;
                 if (step && next < total_steps) {
-                    const uint32_t next_wb = wb ? wb - 1u : depth - 1u;
+                    const uint32_t next_wb = (depth > 2u) ? (next % depth) : (wb ^ 1u);
                     const uint32_t ncb  = next / nkb;
                     const uint32_t nkb2 = next - ncb * nkb;
                     const uint32_t nc0  = ncb * C32;
@@ -2489,6 +2982,7 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
                         rc = OXN_GEMM_EDMA; break;
                     }
                     w_seq[next_wb] = pushed++;
+                    bias_ready[next_wb] = 0u;
                 }
 
                 /* Launch combine for step: overlapped with step+1 HMX even across cb boundaries! */
@@ -2519,16 +3013,37 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
                 cj.ycol         = ycol;
                 cj.w4           = w4;
                 cj.swiglu       = swiglu;
-                cj.relu2_lut    = lut;
+                cj.relu2        = relu2;
                 cj.static_split = (use_pool && !t0_hvx);
                 atomic_store_explicit(&cj.next_tile, 0u, memory_order_relaxed);
 
                 cj.unpack.count = 0;
+                cj.bias_dst = NULL;
                 if (pipeline && step + 2u < total_steps) {
-                    uint32_t ahead = (step + 2u) % 3u;
+                    uint32_t ahead = (step + 2u) % depth;
                     uint32_t left = not_ - ((step + 2u) / nkb) * C32;
+                    uint32_t a_cb = left < C32 ? left : C32;
                     st->wait_pcycles += w8a8_wait(dq, &popped, w_seq[ahead]);
-                    cj.unpack = (struct dense_unpack){wbuf[ahead], left < C32 ? left : C32, rec_b};
+                    cj.unpack = (struct dense_unpack){wbuf[ahead], a_cb, rec_b};
+                    if (!nonneg && !bias_ready[ahead]) {
+                        cj.bias_dst   = bias_buf[ahead];
+                        cj.bias_wt    = wbuf[ahead];
+                        cj.bias_cols  = a_cb;
+                        cj.bias_rec_b = rec_b;
+                        cj.bias_off   = bias_off;
+                        bias_ready[ahead] = 1u;
+                    }
+                } else if (!nonneg && depth >= 3u && use_pool && !t0_hvx && step + 2u < total_steps) {
+                    uint32_t ahead = (step + 2u) % depth;
+                    if (!bias_ready[ahead] && w8a8_wait_ready(dq, &popped, w_seq[ahead])) {
+                        uint32_t left = not_ - ((step + 2u) / nkb) * C32;
+                        cj.bias_dst   = bias_buf[ahead];
+                        cj.bias_wt    = wbuf[ahead];
+                        cj.bias_cols  = left < C32 ? left : C32;
+                        cj.bias_rec_b = rec_b;
+                        cj.bias_off   = bias_off;
+                        bias_ready[ahead] = 1u;
+                    }
                 }
                 if (use_pool && step + 1u < total_steps) {
                     oxn_hvx_pool_submit(pool, w8a8_combine_worker, &cj);
@@ -2584,7 +3099,6 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
     if (t0_hvx) oxn_hvx_t0_unlock(pool);
     if (use_pool) oxn_hvx_pool_leave(pool);
 
-    st->vtcm_used += lut_reserved;
     st->pcycles = w8a8_cycles() - t_start;
     return rc;
 }

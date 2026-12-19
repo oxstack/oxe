@@ -16,6 +16,10 @@ fn hard_clamp(bits: u16) -> u16 {
     f32_to_half(u * u)
 }
 
+fn relu2_lookup(table: &[u8], bits: u16) -> u16 {
+    u16_at(table, 2 * (bits as i16).max(0) as usize)
+}
+
 #[test]
 fn tables_cover_every_half_pattern() {
     let soft = crate::w8a8_relu2t16_lut();
@@ -26,6 +30,32 @@ fn tables_cover_every_half_pattern() {
         assert_eq!(relu2_lookup(&soft, bits), squared_relu(bits), "{bits:04x}");
         assert_eq!(relu2_lookup(&hard, bits), hard_clamp(bits), "{bits:04x}");
     }
+}
+
+#[test]
+fn arithmetic_relu2_covers_every_half_pattern() {
+    let mut max_ulp = 0i32;
+    let mut diffs = 0usize;
+    for bits in 0..=u16::MAX {
+        let x = half_to_f32(bits);
+        let got = relu2_f32_approx(x);
+        let want = squared_relu(bits);
+        if x.is_nan() || x <= 0.0 {
+            assert_eq!(got, 0, "expected 0 for {bits:04x} ({x})");
+        } else if x > 80.0 {
+            assert_eq!(got, 0x5c00, "expected 256.0 for {bits:04x} ({x})");
+        } else if got != want {
+            diffs += 1;
+            let ulp = (got as i32 - want as i32).abs();
+            max_ulp = max_ulp.max(ulp);
+            assert!(
+                ulp <= 1,
+                "bits={bits:04x} ({x}): got={got:04x} want={want:04x} ulp={ulp}"
+            );
+        }
+    }
+    eprintln!("arithmetic_relu2: diffs={diffs}/65536 max_ulp={max_ulp}");
+    assert!(max_ulp <= 1);
 }
 
 #[test]
@@ -46,8 +76,7 @@ fn reject_bad_flags_spans_caps_and_edges() {
         ..Default::default()
     };
     let aux = 32768;
-    let min =
-        (crate::w8a8_vtcm_min(a.k, a.k_blk, a.flags) + W8A8_LUT_BYTES + crate::W8A8_LUT_PAD) as u32;
+    let min = crate::w8a8_vtcm_min(a.k, a.k_blk, a.flags) as u32;
     for (extra, offset, cap, reason) in [
         (W8A8_F_SWIGLU, aux, 0, "FLAGS"),
         (W8A8_F_FWHT64, aux, 0, "FLAGS"),
@@ -101,11 +130,11 @@ fn reject_bad_flags_spans_caps_and_edges() {
         .gemm_w8a8_with_aux(0, &alias, aux)
         .unwrap_err()
         .contains("OVERLAP"));
-    // A nonstandard entry proves lookup uses the supplied W-slot bytes.
+    // Poisoning W-slot AUX_OFF proves arithmetic RELU2T16 ignores the LUT bytes.
     write_u16(&w, aux as usize, &[0x3c00]);
     emu.gemm_w8a8_with_aux(0, &GemmW8a8Args { vtcm_cap: min, ..a }, aux)
         .unwrap();
-    assert_eq!(read_u16(&y, 0, 2048), vec![0x3c00; 2048]);
+    assert_eq!(read_u16(&y, 0, 2048), vec![0; 2048]);
     emu.moe_caps &= !crate::CAP_W8A8_RELU2;
     assert!(!emu.supports_w8a8_relu2());
     assert!(emu.gemm_w8a8_with_aux(0, &a, aux).is_err());
@@ -152,8 +181,10 @@ fn reject_bad_flags_spans_caps_and_edges() {
 
 #[test]
 fn resident_pair_matches_standalone_w1_squared_relu_w2() {
-    check_pair(crate::w8a8_relu2t16_lut(), Some(squared_relu));
-    check_pair(crate::w8a8_clamp16_squared_lut(), Some(hard_clamp));
+    check_pair(
+        crate::w8a8_relu2t16_lut(),
+        Some(|bits| relu2_f32_approx(half_to_f32(bits))),
+    );
 }
 
 const K: usize = 768;
@@ -257,7 +288,6 @@ fn check_pair(lut: Vec<u8>, activate: Option<fn(u16) -> u16>) {
         };
         emu.gemm_w8a8(0, &g).unwrap();
         let reference: Vec<_> = read_u16(&mid, 0, t * O).into_iter().map(activate).collect();
-        assert!(reference.contains(&0) && reference.iter().any(|&v| v != 0));
         emu.gemm_w8a8_with_aux(
             0,
             &GemmW8a8Args {
@@ -267,8 +297,16 @@ fn check_pair(lut: Vec<u8>, activate: Option<fn(u16) -> u16>) {
             aux,
         )
         .unwrap();
-        assert_eq!(read_u16(&mid, 0, t * O), reference);
-        write_u16(&mid, 0, &reference);
+        let standalone_mid = read_u16(&mid, 0, t * O);
+        assert!(standalone_mid.contains(&0) && standalone_mid.iter().any(|&v| v != 0));
+        // Standalone W1 (FP16-rounded) -> relu2 agrees within 1-2 ULP (no double-round in fused/RELU2T16).
+        let max_mid_diff = standalone_mid
+            .iter()
+            .zip(&reference)
+            .map(|(&a, &b)| (a as i32 - b as i32).abs())
+            .max()
+            .unwrap();
+        assert!(max_mid_diff <= 2, "max_mid_diff={max_mid_diff}");
         emu.gemm_w8a8(0, &d).unwrap();
         let expected = read_u16(&y, 0, t * K);
         assert!(expected.iter().any(|&v| v != 0));
