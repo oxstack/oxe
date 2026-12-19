@@ -17,7 +17,7 @@ pub fn prefill_batch() -> usize {
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(256)
-        .clamp(8, 4096)
+        .clamp(8, crate::graph::MAX_PREFILL_BATCH)
 }
 
 /// Shared weights and one LFU arena. Lock before entering Rayon so a
@@ -327,6 +327,10 @@ impl NemoSession {
                 tile: crate::graph::MIXER_TILE,
                 #[cfg(test)]
                 cancel_after_tile: false,
+                #[cfg(test)]
+                serial_prep: false,
+                #[cfg(test)]
+                moe_outputs: None,
                 gdp_buffers: Default::default(),
                 stats: crate::stats::Stats {
                     trace: route_path.as_ref().map(|_| Vec::new()),

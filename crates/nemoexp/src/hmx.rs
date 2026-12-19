@@ -15,7 +15,7 @@ use std::{
     collections::HashMap,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Mutex,
+        Arc, Condvar, Mutex,
     },
 };
 
@@ -104,7 +104,7 @@ impl WeightRows for Rows<'_> {
 pub(crate) struct HmxRuntime {
     layers: Vec<HashMap<&'static str, (NpuLinear, usize, usize)>>,
     ctx: NpuCtx,
-    submit: Submit,
+    submit: Arc<Submit>,
 }
 impl HmxRuntime {
     pub fn open(emu: bool, desc: &Descriptor, s: Shape) -> Result<Self> {
@@ -167,7 +167,7 @@ impl HmxRuntime {
         }
         Ok(Self {
             ctx,
-            submit: Submit::new()?,
+            submit: Arc::new(Submit::new()?),
             layers: vec![HashMap::new(); 40],
         })
     }
@@ -375,15 +375,45 @@ enum Destination<'a> {
     Rows(&'a mut Batch),
 }
 
-// Cross-pool install lets the calling Rayon worker steal CPU work during RPC.
-// One synchronous job at a time, with no detached tasks or borrowed buffers left
-// on cancellation. Explicitly join the OS thread after signalling pool shutdown.
+#[derive(Clone, Copy)]
+enum Priority {
+    High,
+    Normal,
+}
+
+// FIFO tickets within each class. Only the finite mixer chain can interrupt
+// the normal queue, and only between complete projections.
+#[derive(Default)]
+struct Tickets {
+    next: [u64; 2],
+    served: [u64; 2],
+    busy: bool,
+}
+
+struct Admission<'a>(&'a Submit, usize);
+impl Drop for Admission<'_> {
+    fn drop(&mut self) {
+        let mut q = self.0.queue.lock().unwrap();
+        q.served[self.1] += 1;
+        q.busy = false;
+        self.0.ready.notify_all();
+    }
+}
+
 struct Submit {
+    queue: Mutex<Tickets>,
+    ready: Condvar,
+    staging: rayon::ThreadPool,
     pool: Option<rayon::ThreadPool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 impl Submit {
     fn new() -> Result<Self> {
+        let staging = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .thread_name(|i| format!("nemo-stage-{i}"))
+            .build()
+            .map_err(|e| e.to_string())?;
         let mut thread = None;
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(1)
@@ -398,8 +428,33 @@ impl Submit {
             .build()
             .map_err(|e| e.to_string())?;
         Ok(Self {
+            queue: Mutex::default(),
+            ready: Condvar::new(),
+            staging,
             pool: Some(pool),
             thread,
+        })
+    }
+    // Admission covers activation packing through output readback: the DSP
+    // has a single shared bank. Release *inside* the staging pool so a caller
+    // stealing the other branch during install can never wait on its own stack.
+    fn project<T: Send>(&self, priority: Priority, f: impl FnOnce() -> T + Send) -> T {
+        let class = priority as usize;
+        let mut q = self.queue.lock().unwrap();
+        let ticket = q.next[class];
+        q.next[class] += 1;
+        while q.busy
+            || ticket != q.served[class]
+            || (class == Priority::Normal as usize && q.next[0] != q.served[0])
+        {
+            q = self.ready.wait(q).unwrap();
+        }
+        q.busy = true;
+        drop(q);
+        let admission = Admission(self, class);
+        self.staging.install(move || {
+            let _guard = admission;
+            f()
         })
     }
     fn install<T: Send>(&self, f: impl FnOnce() -> T + Send) -> T {
@@ -415,7 +470,18 @@ impl Drop for Submit {
     }
 }
 
-pub(crate) type Slot = Mutex<Option<HmxRuntime>>;
+pub(crate) struct Slot {
+    submit: Arc<Submit>,
+    pub(crate) runtime: Mutex<HmxRuntime>,
+}
+impl Slot {
+    pub fn new(rt: HmxRuntime) -> Self {
+        Self {
+            submit: rt.submit.clone(),
+            runtime: Mutex::new(rt),
+        }
+    }
+}
 #[derive(Clone, Copy)]
 pub(crate) struct Layer<'a>(pub &'a Slot, pub usize);
 impl Layer<'_> {
@@ -426,23 +492,23 @@ impl Layer<'_> {
         dst: Destination<'_>,
         stats: &mut Stats,
     ) -> Result<()> {
-        if FAILED.load(Ordering::Acquire) {
-            return Err("Nano HMX disabled after failure".into());
-        }
-        // The arena serializes forwards. Move out the staging owner, releasing
-        // the slot lock before doing any Rayon work or blocking submission.
-        let mut rt = self
-            .0
-            .lock()
-            .map_err(|_| "HMX mutex poisoned")?
-            .take()
-            .ok_or("HMX unavailable")?;
-        let result = rt.project_group_into(self.1, names, x, dst, stats);
-        *self.0.lock().map_err(|_| "HMX mutex poisoned")? = Some(rt);
-        if result.is_err() {
-            FAILED.store(true, Ordering::Release)
-        }
-        result
+        let priority = match names[0] {
+            "attn_q" | "attn_k" | "attn_v" | "attn_gate" | "attn_output" | "ffn_up_shexp"
+            | "ffn_down_shexp" | "ffn_up" | "ffn_down" => Priority::High,
+            // Latent projections and future expert work are fillers.
+            _ => Priority::Normal,
+        };
+        self.0.submit.project(priority, move || {
+            if FAILED.load(Ordering::Acquire) {
+                return Err("Nano HMX disabled after failure".into());
+            }
+            let mut rt = self.0.runtime.lock().map_err(|_| "HMX mutex poisoned")?;
+            let result = rt.project_group_into(self.1, names, x, dst, stats);
+            if result.is_err() {
+                FAILED.store(true, Ordering::Release)
+            }
+            result
+        })
     }
     pub fn gdp(
         self,
@@ -483,19 +549,20 @@ impl<'a> Stream<'a> {
         if FAILED.load(Ordering::Acquire) {
             return Err("Nano HMX disabled after failure".into());
         }
-        rt.lock()
+        rt.runtime
+            .lock()
             .map_err(|_| "HMX mutex poisoned")?
-            .as_mut()
-            .ok_or("HMX unavailable")?
             .stream(true);
         Ok(Self(rt))
     }
 }
 impl Drop for Stream<'_> {
     fn drop(&mut self) {
-        if let Some(rt) = self.0.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-            rt.stream(false);
-        }
+        self.0
+            .runtime
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stream(false);
     }
 }
 
@@ -670,6 +737,51 @@ mod tests {
                 .unwrap();
             assert_eq!(id, std::thread::current().id());
         });
+    }
+
+    #[test]
+    fn submit_priority_is_nonpreemptive_and_fifo() {
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+        let submit = Submit::new().unwrap();
+        let (tx, rx) = channel();
+        let (release, wait) = channel();
+        let timeout = Duration::from_secs(5);
+        std::thread::scope(|scope| {
+            let submit = &submit;
+            let started = tx.clone();
+            scope.spawn(move || {
+                submit.project(Priority::Normal, || {
+                    submit.install(move || {
+                        started.send(0).unwrap();
+                        wait.recv_timeout(timeout).unwrap();
+                        started.send(1).unwrap();
+                    })
+                })
+            });
+            assert_eq!(rx.recv_timeout(timeout).unwrap(), 0);
+            for (id, class) in [
+                (2, Priority::Normal),
+                (3, Priority::High),
+                (4, Priority::Normal),
+                (5, Priority::High),
+            ] {
+                let tx = tx.clone();
+                scope.spawn(move || {
+                    submit.project(class, || submit.install(move || tx.send(id).unwrap()))
+                });
+                let start = Instant::now();
+                while submit.queue.lock().unwrap().next.iter().sum::<u64>() < id {
+                    assert!(start.elapsed() < timeout);
+                    std::thread::yield_now();
+                }
+            }
+            release.send(()).unwrap();
+            for id in [1, 3, 5, 2, 4] {
+                assert_eq!(rx.recv_timeout(timeout).unwrap(), id);
+            }
+        });
+        drop(submit);
     }
 
     #[test]

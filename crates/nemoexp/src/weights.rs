@@ -1194,7 +1194,7 @@ impl Files {
                 .ok_or("HMX plan overflow")?;
             if let Some(rt) = runtime {
                 rt.check(desc, s)?;
-                plan.hmx = Some(std::sync::Mutex::new(Some(rt)));
+                plan.hmx = Some(crate::hmx::Slot::new(rt));
             }
         }
         Ok(plan)
@@ -1270,9 +1270,17 @@ pub(crate) fn load(path: &Path, ctx: usize, avail: u64, grow: bool) -> Result<(P
         // FFN 12 KiB, latents, quantized inputs, masks and worst-case
         // single-expert values and indices. Projections and GDP are tile-local.
         // One decoded 4096 x 64 FP32 W2 tile per pool worker.
+        // Wide MoE keeps one pre-mixer FP32 shortcut (48 MiB at 4096)
+        // plus row metadata and allocator overhead until the last block.
+        let shortcut = if batch > crate::graph::MIXER_TILE || hmx.is_some() {
+            batch as u64 * (NANO.d as u64 * 4 + 128)
+        } else {
+            0
+        };
         let threads = rayon::current_num_threads() as u64;
         let tile = batch.min(crate::graph::MIXER_TILE);
         ((tile as u64 * 384 + (batch - tile) as u64 * 116) << 10)
+            + shortcut
             + (threads << 20)
             + (crate::cache::STREAM_SLOTS as u64 * Descriptor::expert_bytes(1).unwrap() as u64)
             + (96 << 20)
