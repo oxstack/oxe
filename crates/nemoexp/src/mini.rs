@@ -3868,3 +3868,147 @@ fn configured_mtp_five_matches_plain() {
         assert_eq!(spec.depth, 5);
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn wave_a_greedy_and_sampled_rewind() {
+    // Keep the environment local to this test, including the spin coordinator.
+    let cpus = sched::online_allowed_cpus();
+    if cpus.len() < 2 {
+        return;
+    }
+    let settings = [
+        ("OXE_NEMO_SPIN_POOL", "1"),
+        ("OXE_NEMO_THREADS", "2"),
+        ("OXE_NEMO_MTP_ADAPTIVE_VOCAB", "1"),
+        ("OXE_NEMO_MTP_Q4", "1"),
+        ("OXE_NEMO_LMHEAD_EARLY_DROP", "1"),
+        ("OXE_NEMO_MTP_MAX_DEPTH", "5"),
+        ("OXE_NEMO_GDP_PREFIX", "1"),
+        ("OXE_NEMO_SAM_MAX_DRAFT", "23"),
+    ];
+    if settings
+        .iter()
+        .any(|&(key, v)| std::env::var(key).as_deref() != Ok(v))
+    {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("wave_a_greedy_and_sampled_rewind")
+            .envs(settings)
+            .env_remove("OXE_NEMO_DRAFT_VOCAB")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let gg = dir.path();
+    let shape = Shape { vocab: 16384, ..S };
+    let (mut tensors, _) = fixtures();
+    let emb = tensors.get_mut("tok_embeddings.weight").unwrap();
+    emb.0[0] = shape.vocab;
+    emb.2 = emb.2.repeat(shape.vocab / S.vocab);
+    // The only nonzero head row starts outside the 8K shortlist.
+    let head = tensors.get_mut("output.weight").unwrap();
+    head.0[0] = shape.vocab;
+    head.2 = vec![0; (shape.vocab - 1) * shape.d * 2];
+    head.2
+        .extend(half::bf16::from_f32(0.125).to_le_bytes().repeat(S.d));
+    write_st(gg, tensors);
+    let (files, desc) = weights::Files::open(gg).unwrap();
+    let compact = files.plan(&desc, shape, true, Q8).unwrap();
+    let (files, desc) = weights::Files::open_with_mtp(gg, false).unwrap();
+    let default = files.plan(&desc, shape, true, Q8).unwrap();
+    weights::assert_mtp_policies(&default, &compact);
+    let build = |plan, depth, pools| {
+        Engine::new((plan, 464), shape, 96, depth, pools, false, || {
+            Some(u64::MAX)
+        })
+        .unwrap()
+    };
+    let mut spec = build(compact, 23, pool(&cpus[..2]).unwrap());
+    let mut plain = build(
+        default,
+        0,
+        Pools {
+            decode: compute_pool(&[], 2).unwrap(),
+            prefill: None,
+            lane: None,
+        },
+    );
+    assert!(spec.early_drop);
+    assert_eq!(spec.graph.shared.pool.install(crate::dispatch::workers), 2);
+    assert_eq!(spec.graph.shared.pool.current_num_threads(), 1);
+    assert_eq!(spec.adaptive.as_ref().unwrap().rows(), 8192);
+    spec.draft_conf = Some(0.); // Force all five probes irrespective of measured timing.
+    let prompt = [1, 2, 3];
+    assert_eq!(
+        bits(&spec.prefill(&prompt).unwrap()),
+        bits(&plain.prefill(&prompt).unwrap())
+    );
+    spec.restore(&spec.snapshot()).unwrap();
+    let cold = shape.vocab as u32 - 1;
+    assert!(!spec.adaptive.as_ref().unwrap().contains(cold));
+    let (extra, rows) = spec.burst(0, &[], 7).unwrap();
+    assert_eq!(spec.graph.stats.mtp_draft_vocab_rows, 5 * 8192);
+    assert!(spec.graph.prefix1.is_some());
+    assert!(extra.is_empty());
+    assert_eq!(rows.len(), 1);
+    assert_eq!(bits(&rows[0]), bits(&plain.decode(0).unwrap()));
+    assert_eq!(winner(&rows[0]), cold);
+    assert!(spec.adaptive.as_ref().unwrap().contains(cold));
+    assert!(spec.bank == plain.bank);
+
+    // Build SAM-length proposals from plain greedy steps, then reject
+    // inside the second panel of eight. Only complete logits may escape.
+    for width in [24, 16] {
+        let mut reference = Vec::new();
+        let mut ids = vec![cold];
+        let keep = if width == 24 { width } else { 10 };
+        for i in 0..keep {
+            let row = plain.decode(ids[i]).unwrap();
+            ids.push(winner(&row));
+            reference.push(bits(&row));
+        }
+        if keep < width {
+            ids[keep] ^= 1;
+        }
+        ids.resize(width, 0);
+        let (extra, rows) = spec.burst(ids[0], &ids[1..], width - 1).unwrap();
+        assert_eq!(spec.graph.stats.verify_by_width[width - 1][0], 1);
+        assert_eq!(extra, ids[1..keep]);
+        assert_eq!(rows.iter().map(bits).collect::<Vec<_>>(), reference);
+        assert!(spec.bank == plain.bank);
+    }
+
+    // Sample from the complete target distribution at T=0.8. A sampled
+    // disagreement consumes just its input and rolls back the greedy tail.
+    let sample = |row: &Row, u: f64| {
+        let peak = row[winner(row) as usize];
+        let weight = |v: f32| (f64::from(v - peak) / 0.8).exp();
+        let mut left = u * row.iter().copied().map(weight).sum::<f64>();
+        row.iter()
+            .position(|&v| {
+                left -= weight(v);
+                left <= 0.
+            })
+            .unwrap() as u32
+    };
+    let mut token = cold;
+    for u in [0.12, 0.51, 0.83] {
+        let target = plain.decode(token).unwrap();
+        let proposed = winner(&target);
+        let (extra, rows) = spec.burst(token, &[proposed; 7], 7).unwrap();
+        assert!(!extra.is_empty());
+        assert_eq!(bits(&rows[0]), bits(&target));
+        token = sample(&target, u);
+        assert_eq!(sample(&rows[0], u), token);
+        assert_ne!(token, proposed);
+        spec.rewind(1).unwrap();
+        assert_eq!(spec.tokens(), plain.tokens());
+        assert!(spec.bank == plain.bank);
+    }
+    assert_eq!(
+        bits(&spec.decode(token).unwrap()),
+        bits(&plain.decode(token).unwrap())
+    );
+}
