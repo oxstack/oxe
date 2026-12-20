@@ -485,6 +485,7 @@ impl Readers {
 
 // A server ring borrows budget from retired MXFP4 slots. Separate mappings
 // also work with the packed MXFP4 reader, whose slots are not contiguous.
+// Drop the store (including its Metal registration) before the mapped pages.
 struct FastRing {
     store: crate::stq::Store,
     mapping: Option<MmapMut>,
@@ -694,8 +695,9 @@ impl Cache {
     pub(crate) fn release_ring(&mut self) {
         let capacity = self.capacity();
         if let Some(ring) = &mut self.fast_ring {
-            if ring.mapping.take().is_some() {
+            if ring.mapping.is_some() {
                 ring.store.resize(0);
+                ring.mapping = None;
                 self.restore_capacity(capacity);
             }
         }

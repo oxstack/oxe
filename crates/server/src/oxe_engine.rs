@@ -4097,6 +4097,17 @@ impl Engine for OxeEngine {
             .map(|d| d.stats.sam_steps)
             .or_else(|| self.dflash2.as_ref().map(|d| d.stats.sam_steps))
     }
+    fn spec_times(&self) -> (f64, f64) {
+        if let Some(d) = &self.dspark {
+            return (d.stats.draft_s, d.stats.verify_s);
+        }
+        if let Some(d) = &self.dflash2 {
+            return (d.stats.draft_s, d.stats.verify_s);
+        }
+        self.mtp
+            .as_ref()
+            .map_or((0., 0.), |d| (d.stats.draft_s, d.stats.verify_s))
+    }
     fn spec_counters(&self) -> (u64, u64) {
         if let Some(d) = &self.dspark {
             return (d.stats.drafted, d.stats.accepted);

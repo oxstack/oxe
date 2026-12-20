@@ -10116,6 +10116,55 @@ static void fg_hc_pre_gated_op(ggml_tensor * dst, int ith, int nth, void *) {
     }
 }
 
+#ifdef FG_WAVE8
+extern "C" void fg_hc_tap4(float *, const float *, const float *, float *, const float *, size_t, size_t);
+extern "C" void fg_hc_ffn4(float *, const float *, const float *, const float *, const float *, size_t, size_t);
+
+// Partition short batches across features too. Each worker owns complete
+// 128-byte stripes in all four streams and the corresponding tap, if any.
+template<bool FFN>
+static bool fg_hc_stripes(ggml_tensor *dst, int ith, int nth, float *tap = nullptr, size_t tap_stride = 0) {
+    const auto *res = dst->src[0];
+    const auto *block = dst->src[1];
+    const auto *inj = dst->src[FFN ? 4 : 2];
+    const int64_t width = dst->ne[0], nt = dst->ne[2];
+    if (dst->ne[1] != 4 || width < 32 || width % 32 || nt < 1 ||
+        res->nb[1] != (size_t)width * sizeof(float) || !fg_wave3_enabled()) return false;
+
+    const int64_t stripes = width / 32;
+    const int64_t total = nt * stripes;
+    // Keep whole tokens together for prefill.
+    const int64_t units = nt < nth ? total : nt;
+    const int64_t step = nt < nth ? 1 : stripes;
+    const int64_t end = (units * (ith + 1) / nth) * step;
+    for (int64_t u = (units * ith / nth) * step; u < end;) {
+        const int64_t t = u / stripes;
+        const int64_t offset = (u % stripes) * 32;
+        const int64_t count = std::min(end - u, stripes - u % stripes);
+        auto row = [t](const ggml_tensor *x) {
+            return (const char *)x->data + t * x->nb[1];
+        };
+        float weights[5];
+        for (int s = 0; s < 4; ++s) {
+            const float iv = *(const float *)(row(inj) + s * inj->nb[0]);
+            weights[s] = 2.0f / (1.0f + expf(-iv));
+        }
+        float *out = (float *)dst->data + t * 4 * width + offset;
+        const float *r = (const float *)((const char *)res->data + t * res->nb[2]) + offset;
+        const float *b = (const float *)row(block) + offset;
+        if constexpr (FFN) {
+            weights[4] = *(const float *)row(dst->src[3]);
+            fg_hc_ffn4(out, r, b, (const float *)row(dst->src[2]) + offset,
+                       weights, res->nb[1], count * 4);
+        } else {
+            fg_hc_tap4(out, r, b, tap + t * tap_stride + offset, weights, res->nb[1], count * 4);
+        }
+        u += count;
+    }
+    return true;
+}
+#endif
+
 // Fast NEON fused hc_combine for arbitrary nt (prefill + decode):
 // dst[e, s, t] = residual[e, s, t] + block_out[e, t] * (2 * sigmoid(inject[s, t])).
 // When ud != nullptr (fg_ctx::TapUd *), also piggybacks DFlash2 hc_stream_mean = 0.25 * sum_{s=0..3} dst[e, s, t].
@@ -10134,6 +10183,11 @@ static void fg_hc_post_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     const int64_t tap_skip = do_tap ? tap_c->dflash_taps.last_skip : 0;
     const int64_t tap_tok_off = do_tap ? tap_u->tok_off : 0;
     float * tap_base = do_tap ? (tap_c->dflash_taps.buf.data() + (size_t) tap_u->tap_slot * (size_t) embd) : nullptr;
+
+#ifdef FG_WAVE8
+    if (do_tap && tap_tok_off >= tap_skip &&
+        fg_hc_stripes<false>(dst, ith, nth, tap_base + (tap_tok_off - tap_skip) * tap_stride, tap_stride)) return;
+#endif
 
     if (!do_tap && (embd & 3) == 0 && nt < nth) {
         const int64_t nvec = embd / 4;
@@ -10265,6 +10319,9 @@ static void fg_dflash_tap_vec_op(ggml_tensor * dst, int ith, int nth, void * ud)
 // Eliminates 160 ggml_mul/ggml_add nodes & ~11 GiB DRAM traffic across 40-layer prefill.
 // src = {res [embd, HC, nt], moe_out [embd, nt], shexp_dn [embd, nt], sh_gate [1, nt], inj [HC, nt]}.
 static void fg_hc_post_ffn_op(ggml_tensor * dst, int ith, int nth, void *) {
+#ifdef FG_WAVE8
+    if (fg_hc_stripes<true>(dst, ith, nth)) return;
+#endif
     const ggml_tensor * res   = dst->src[0];
     const ggml_tensor * moe   = dst->src[1];
     const ggml_tensor * shexp = dst->src[2];

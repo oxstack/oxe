@@ -245,7 +245,7 @@ fn decode_and_replay_bits() {
 
 #[cfg(feature = "npu-prefill")]
 #[test]
-fn decode_hvx_empty_base_and_speculative_path_consistency() {
+fn hvx_dispatch_cpu_projection_and_speculative_path_consistency() {
     let _guard = crate::hmx::TEST_LOCK.lock().unwrap();
     let (w, base, deltas, gate) = fixture();
     let s = crate::NANO;
@@ -253,10 +253,23 @@ fn decode_hvx_empty_base_and_speculative_path_consistency() {
     let list = &[(0, "attn_q", 64, 64)];
     let mut rt =
         crate::hmx::HmxRuntime::open_with_caps(true, policy, list, oxn::CAP_NEMO_GDP).unwrap();
-    rt.gdp_hvx = true;
+    rt.gdp_hvx = crate::hmx::gdp::Mode::Auto;
     let slot = crate::hmx::Slot::new(rt, None, s).unwrap();
-    let layer = crate::hmx::Layer(&slot, 0).for_gdp(s).unwrap();
+    let prefill = Stats {
+        prefilling: true,
+        ..Stats::default()
+    };
     let mut stats = Stats::default();
+    for rows in (1..=crate::hmx::MIN_ROWS).chain([512]) {
+        let dispatch = |stats: &Stats| cpu_projection_gdp(&slot, 0, s, rows, stats);
+        assert_eq!(
+            dispatch(&prefill).is_some(),
+            rows <= 16,
+            "prefill rows={rows}"
+        );
+        assert!(dispatch(&stats).is_some(), "decode/verify rows={rows}");
+    }
+    let layer = cpu_projection_gdp(&slot, 0, s, 8, &stats).unwrap();
     let mut heads = Row::new();
 
     // P1 #1: dirty scratch must be cleared when supplied base is empty.

@@ -628,17 +628,49 @@ OXE_SYM(nemo_mx_down_group_2l_fp16):
     tbl v3.16b, {v12.16b}, v3.16b
     tbl v4.16b, {v12.16b}, v4.16b
     shll v5.8h, v3.8b, #8
-    fcvtl v0.4s, v5.4h; load_f32_scale4 v6, x0, 0, w20; fmul v0.4s, v0.4s, v6.4s; fmul v0.4s, v0.4s, v7.s[0]; fadd v16.4s, v16.4s, v0.4s
-    fcvtl2 v0.4s, v5.8h; load_f32_scale4 v6, x0, 4, w20; fmul v0.4s, v0.4s, v6.4s; fmul v0.4s, v0.4s, v7.s[0]; fadd v17.4s, v17.4s, v0.4s
+    fcvtl v0.4s, v5.4h
+    load_f32_scale4 v6, x0, 0, w20
+    fmul v0.4s, v0.4s, v6.4s
+    fmul v0.4s, v0.4s, v7.s[0]
+    fadd v16.4s, v16.4s, v0.4s
+    fcvtl2 v0.4s, v5.8h
+    load_f32_scale4 v6, x0, 4, w20
+    fmul v0.4s, v0.4s, v6.4s
+    fmul v0.4s, v0.4s, v7.s[0]
+    fadd v17.4s, v17.4s, v0.4s
     shll2 v5.8h, v3.16b, #8
-    fcvtl v0.4s, v5.4h; load_f32_scale4 v6, x0, 8, w20; fmul v0.4s, v0.4s, v6.4s; fmul v0.4s, v0.4s, v7.s[0]; fadd v18.4s, v18.4s, v0.4s
-    fcvtl2 v0.4s, v5.8h; load_f32_scale4 v6, x0, 12, w20; fmul v0.4s, v0.4s, v6.4s; fmul v0.4s, v0.4s, v7.s[0]; fadd v19.4s, v19.4s, v0.4s
+    fcvtl v0.4s, v5.4h
+    load_f32_scale4 v6, x0, 8, w20
+    fmul v0.4s, v0.4s, v6.4s
+    fmul v0.4s, v0.4s, v7.s[0]
+    fadd v18.4s, v18.4s, v0.4s
+    fcvtl2 v0.4s, v5.8h
+    load_f32_scale4 v6, x0, 12, w20
+    fmul v0.4s, v0.4s, v6.4s
+    fmul v0.4s, v0.4s, v7.s[0]
+    fadd v19.4s, v19.4s, v0.4s
     shll v5.8h, v4.8b, #8
-    fcvtl v0.4s, v5.4h; load_f32_scale4 v6, x0, 16, w20; fmul v0.4s, v0.4s, v6.4s; fmul v0.4s, v0.4s, v7.s[0]; fadd v20.4s, v20.4s, v0.4s
-    fcvtl2 v0.4s, v5.8h; load_f32_scale4 v6, x0, 20, w20; fmul v0.4s, v0.4s, v6.4s; fmul v0.4s, v0.4s, v7.s[0]; fadd v21.4s, v21.4s, v0.4s
+    fcvtl v0.4s, v5.4h
+    load_f32_scale4 v6, x0, 16, w20
+    fmul v0.4s, v0.4s, v6.4s
+    fmul v0.4s, v0.4s, v7.s[0]
+    fadd v20.4s, v20.4s, v0.4s
+    fcvtl2 v0.4s, v5.8h
+    load_f32_scale4 v6, x0, 20, w20
+    fmul v0.4s, v0.4s, v6.4s
+    fmul v0.4s, v0.4s, v7.s[0]
+    fadd v21.4s, v21.4s, v0.4s
     shll2 v5.8h, v4.16b, #8
-    fcvtl v0.4s, v5.4h; load_f32_scale4 v6, x0, 24, w20; fmul v0.4s, v0.4s, v6.4s; fmul v0.4s, v0.4s, v7.s[0]; fadd v22.4s, v22.4s, v0.4s
-    fcvtl2 v0.4s, v5.8h; load_f32_scale4 v6, x0, 28, w20; fmul v0.4s, v0.4s, v6.4s; fmul v0.4s, v0.4s, v7.s[0]; fadd v23.4s, v23.4s, v0.4s
+    fcvtl v0.4s, v5.4h
+    load_f32_scale4 v6, x0, 24, w20
+    fmul v0.4s, v0.4s, v6.4s
+    fmul v0.4s, v0.4s, v7.s[0]
+    fadd v22.4s, v22.4s, v0.4s
+    fcvtl2 v0.4s, v5.8h
+    load_f32_scale4 v6, x0, 28, w20
+    fmul v0.4s, v0.4s, v6.4s
+    fmul v0.4s, v0.4s, v7.s[0]
+    fadd v23.4s, v23.4s, v0.4s
 81:
     tbz w22, #1, 82f
     ldr s7, [x11, x21, lsl #2]
@@ -648,17 +680,49 @@ OXE_SYM(nemo_mx_down_group_2l_fp16):
     tbl v3.16b, {v12.16b}, v3.16b
     tbl v4.16b, {v12.16b}, v4.16b
     shll v5.8h, v3.8b, #8
-    fcvtl v0.4s, v5.4h; load_f32_scale4 v6, x0, 0, w20; fmul v0.4s, v0.4s, v6.4s; fmul v0.4s, v0.4s, v7.s[0]; fadd v24.4s, v24.4s, v0.4s
-    fcvtl2 v0.4s, v5.8h; load_f32_scale4 v6, x0, 4, w20; fmul v0.4s, v0.4s, v6.4s; fmul v0.4s, v0.4s, v7.s[0]; fadd v25.4s, v25.4s, v0.4s
+    fcvtl v0.4s, v5.4h
+    load_f32_scale4 v6, x0, 0, w20
+    fmul v0.4s, v0.4s, v6.4s
+    fmul v0.4s, v0.4s, v7.s[0]
+    fadd v24.4s, v24.4s, v0.4s
+    fcvtl2 v0.4s, v5.8h
+    load_f32_scale4 v6, x0, 4, w20
+    fmul v0.4s, v0.4s, v6.4s
+    fmul v0.4s, v0.4s, v7.s[0]
+    fadd v25.4s, v25.4s, v0.4s
     shll2 v5.8h, v3.16b, #8
-    fcvtl v0.4s, v5.4h; load_f32_scale4 v6, x0, 8, w20; fmul v0.4s, v0.4s, v6.4s; fmul v0.4s, v0.4s, v7.s[0]; fadd v26.4s, v26.4s, v0.4s
-    fcvtl2 v0.4s, v5.8h; load_f32_scale4 v6, x0, 12, w20; fmul v0.4s, v0.4s, v6.4s; fmul v0.4s, v0.4s, v7.s[0]; fadd v27.4s, v27.4s, v0.4s
+    fcvtl v0.4s, v5.4h
+    load_f32_scale4 v6, x0, 8, w20
+    fmul v0.4s, v0.4s, v6.4s
+    fmul v0.4s, v0.4s, v7.s[0]
+    fadd v26.4s, v26.4s, v0.4s
+    fcvtl2 v0.4s, v5.8h
+    load_f32_scale4 v6, x0, 12, w20
+    fmul v0.4s, v0.4s, v6.4s
+    fmul v0.4s, v0.4s, v7.s[0]
+    fadd v27.4s, v27.4s, v0.4s
     shll v5.8h, v4.8b, #8
-    fcvtl v0.4s, v5.4h; load_f32_scale4 v6, x0, 16, w20; fmul v0.4s, v0.4s, v6.4s; fmul v0.4s, v0.4s, v7.s[0]; fadd v28.4s, v28.4s, v0.4s
-    fcvtl2 v0.4s, v5.8h; load_f32_scale4 v6, x0, 20, w20; fmul v0.4s, v0.4s, v6.4s; fmul v0.4s, v0.4s, v7.s[0]; fadd v29.4s, v29.4s, v0.4s
+    fcvtl v0.4s, v5.4h
+    load_f32_scale4 v6, x0, 16, w20
+    fmul v0.4s, v0.4s, v6.4s
+    fmul v0.4s, v0.4s, v7.s[0]
+    fadd v28.4s, v28.4s, v0.4s
+    fcvtl2 v0.4s, v5.8h
+    load_f32_scale4 v6, x0, 20, w20
+    fmul v0.4s, v0.4s, v6.4s
+    fmul v0.4s, v0.4s, v7.s[0]
+    fadd v29.4s, v29.4s, v0.4s
     shll2 v5.8h, v4.16b, #8
-    fcvtl v0.4s, v5.4h; load_f32_scale4 v6, x0, 24, w20; fmul v0.4s, v0.4s, v6.4s; fmul v0.4s, v0.4s, v7.s[0]; fadd v30.4s, v30.4s, v0.4s
-    fcvtl2 v0.4s, v5.8h; load_f32_scale4 v6, x0, 28, w20; fmul v0.4s, v0.4s, v6.4s; fmul v0.4s, v0.4s, v7.s[0]; fadd v31.4s, v31.4s, v0.4s
+    fcvtl v0.4s, v5.4h
+    load_f32_scale4 v6, x0, 24, w20
+    fmul v0.4s, v0.4s, v6.4s
+    fmul v0.4s, v0.4s, v7.s[0]
+    fadd v30.4s, v30.4s, v0.4s
+    fcvtl2 v0.4s, v5.8h
+    load_f32_scale4 v6, x0, 28, w20
+    fmul v0.4s, v0.4s, v6.4s
+    fmul v0.4s, v0.4s, v7.s[0]
+    fadd v31.4s, v31.4s, v0.4s
 82:
     cbnz w19, 80b
     ldp x21, x22, [sp, #16]
@@ -754,17 +818,33 @@ OXE_FUNC_END(nemo_mx_down_group_2l_fp16)
     tbl v3.16b, {v30.16b}, v3.16b
     tbl v4.16b, {v30.16b}, v4.16b
     shll v24.8h, v3.8b, #8
-    fcvtl v16.4s, v24.4h; load_f32_scale4 v6, x13, 0, w14; fmul v16.4s, v16.4s, v6.4s
-    fcvtl2 v17.4s, v24.8h; load_f32_scale4 v6, x13, 4, w14; fmul v17.4s, v17.4s, v6.4s
+    fcvtl v16.4s, v24.4h
+    load_f32_scale4 v6, x13, 0, w14
+    fmul v16.4s, v16.4s, v6.4s
+    fcvtl2 v17.4s, v24.8h
+    load_f32_scale4 v6, x13, 4, w14
+    fmul v17.4s, v17.4s, v6.4s
     shll2 v24.8h, v3.16b, #8
-    fcvtl v18.4s, v24.4h; load_f32_scale4 v6, x13, 8, w14; fmul v18.4s, v18.4s, v6.4s
-    fcvtl2 v19.4s, v24.8h; load_f32_scale4 v6, x13, 12, w14; fmul v19.4s, v19.4s, v6.4s
+    fcvtl v18.4s, v24.4h
+    load_f32_scale4 v6, x13, 8, w14
+    fmul v18.4s, v18.4s, v6.4s
+    fcvtl2 v19.4s, v24.8h
+    load_f32_scale4 v6, x13, 12, w14
+    fmul v19.4s, v19.4s, v6.4s
     shll v24.8h, v4.8b, #8
-    fcvtl v20.4s, v24.4h; load_f32_scale4 v6, x13, 16, w14; fmul v20.4s, v20.4s, v6.4s
-    fcvtl2 v21.4s, v24.8h; load_f32_scale4 v6, x13, 20, w14; fmul v21.4s, v21.4s, v6.4s
+    fcvtl v20.4s, v24.4h
+    load_f32_scale4 v6, x13, 16, w14
+    fmul v20.4s, v20.4s, v6.4s
+    fcvtl2 v21.4s, v24.8h
+    load_f32_scale4 v6, x13, 20, w14
+    fmul v21.4s, v21.4s, v6.4s
     shll2 v24.8h, v4.16b, #8
-    fcvtl v22.4s, v24.4h; load_f32_scale4 v6, x13, 24, w14; fmul v22.4s, v22.4s, v6.4s
-    fcvtl2 v23.4s, v24.8h; load_f32_scale4 v6, x13, 28, w14; fmul v23.4s, v23.4s, v6.4s
+    fcvtl v22.4s, v24.4h
+    load_f32_scale4 v6, x13, 24, w14
+    fmul v22.4s, v22.4s, v6.4s
+    fcvtl2 v23.4s, v24.8h
+    load_f32_scale4 v6, x13, 28, w14
+    fmul v23.4s, v23.4s, v6.4s
     mov w25, w28
 \lbl:
     rbit w26, w25

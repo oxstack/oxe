@@ -353,6 +353,11 @@ pub fn timings_json(t: &Timings) -> Json {
     j["restore_ms"] = json!(t.restore_ms);
     j["ckpt_ms"] = json!(t.ckpt_ms);
     j["mode"] = json!(if t.mode.is_empty() { "strict" } else { t.mode });
+    let a = &t.adaptive;
+    j["adaptive_drafter_mode"] = json!(if a.mode.is_empty() { "off" } else { a.mode });
+    j["adaptive_escalations"] = json!(a.escalations);
+    j["adaptive_throttles"] = json!(a.throttles);
+    j["mean_accepted_len"] = json!(a.mean());
     if t.draft_n > 0 {
         // llama-server's speculative counters
         j["draft_n"] = json!(t.draft_n);

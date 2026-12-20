@@ -7,7 +7,14 @@ use crate::{
 };
 use half::f16;
 use rayon::prelude::*;
-#[cfg(test)]
+#[cfg(all(
+    test,
+    nemo_stq_asm,
+    not(feature = "portable-stq"),
+    target_arch = "aarch64",
+    any(target_os = "linux", target_os = "macos"),
+    target_endian = "little"
+))]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::{
     collections::VecDeque,
@@ -1914,9 +1921,23 @@ mod arm {
     pub(super) const Q4H_W2_BATCH8: Q4hW2Batch8Fn = oxe_q4h_w2_batch8;
 }
 
-#[cfg(test)]
+#[cfg(all(
+    test,
+    nemo_stq_asm,
+    not(feature = "portable-stq"),
+    target_arch = "aarch64",
+    any(target_os = "linux", target_os = "macos"),
+    target_endian = "little"
+))]
 static NATIVE_W1_CALLS: AtomicU64 = AtomicU64::new(0);
-#[cfg(test)]
+#[cfg(all(
+    test,
+    nemo_stq_asm,
+    not(feature = "portable-stq"),
+    target_arch = "aarch64",
+    any(target_os = "linux", target_os = "macos"),
+    target_endian = "little"
+))]
 static NATIVE_W2_CALLS: AtomicU64 = AtomicU64::new(0);
 
 #[inline]
