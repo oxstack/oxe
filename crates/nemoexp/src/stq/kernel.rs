@@ -42,6 +42,7 @@ mod arm {
     std::arch::global_asm!(
         include_str!("../../csrc/oxe_stq_arm64.S"),
         include_str!("../../csrc/oxe_stq_rows_arm64.S"),
+        include_str!("../../csrc/oxe_stq_wide_arm64.S"),
         options(raw)
     );
     type Kernel = unsafe extern "C" fn(*const u8, *const i8, *mut i32, *const i8);
