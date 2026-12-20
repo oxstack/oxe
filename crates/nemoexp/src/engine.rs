@@ -193,7 +193,7 @@ impl Arena {
         let n_moe = blocks
             .iter()
             .take(40)
-            .filter(|(_, w)| !w.experts.is_empty())
+            .filter(|(_, w)| w.expert_count() != 0)
             .count();
         let with_worker = self.cache.stq.is_none();
         let shape = self.cache.shape();
@@ -480,7 +480,7 @@ fn load_local_plan(
     let available = available
         .saturating_sub(if mask.is_some() { 4 << 20 } else { 0 })
         .saturating_sub(oracle_reserve);
-    let (plan, slots) = weights::load(path, ctx, available, grow, mask)?;
+    let (plan, slots) = weights::load(path, ctx, available, grow, mask, stq)?;
     Ok((plan, slots, oracle_reserve))
 }
 
@@ -634,7 +634,7 @@ impl NemoSession {
             .blocks
             .iter()
             .take(40)
-            .map(|(_, w)| w.experts.len())
+            .map(|(_, w)| w.expert_count())
             .sum();
         let oracle_mode = crate::oracle::parse_mode(std::env::var("OXE_NEMO_ORACLE_PREFETCH"))?;
         let oracle_horizon =

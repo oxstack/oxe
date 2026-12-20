@@ -5674,3 +5674,91 @@ pub fn mini_stitch_engine() -> Engine {
     )
     .unwrap()
 }
+
+#[test]
+fn thin_bundle_packed_roundtrip() {
+    use crate::stq::{Format, Store};
+    let source = tempfile::tempdir().unwrap();
+    write_st(source.path(), fixtures().0);
+    for name in [
+        "tekken.json",
+        "generation_config.json",
+        "tokenizer_config.json",
+        "unrelated.json",
+    ] {
+        fs::write(source.path().join(name), b"{}").unwrap();
+    }
+    let dest = tempfile::tempdir().unwrap();
+    let thin = dest.path().join("bundle");
+    let pack = dest.path().join("model.oxstq");
+    let plan = |dir: &Path| {
+        let (files, desc) = weights::Files::open_dense_only(dir).unwrap();
+        files.plan(&desc, S, true, Bf16).unwrap()
+    };
+    let run = |mut plan: Plan| {
+        let pool = pool(&[]).unwrap();
+        let store =
+            Store::open_sized(&pack, &mut plan, pool.decode.current_num_threads(), 32).unwrap();
+        let mut e = Engine::create(
+            (plan, 32768),
+            S,
+            32,
+            3,
+            pool,
+            false,
+            || Some(u64::MAX),
+            Some(Box::new(store)),
+            0,
+        )
+        .unwrap();
+        let rows = [1, 2].map(|id| bits(&e.decode(id).unwrap()));
+        assert!(e.graph.stats.stq_misses > 0);
+        rows
+    };
+    let full = plan(source.path());
+    let fingerprint = full.checkpoint_fingerprint;
+    crate::stq::write_mini_pack(&pack, &full, Format::Stq2);
+    let expected = run(full);
+    weights::thin::export(source.path(), &thin, S).unwrap();
+    assert!(weights::thin::export(source.path(), &thin, S).is_err());
+    source.close().unwrap();
+    assert_eq!(fs::read_dir(&thin).unwrap().count(), 6);
+    for name in [
+        "params.json",
+        "tekken.json",
+        "generation_config.json",
+        "tokenizer_config.json",
+    ] {
+        assert!(thin.join(name).is_file());
+    }
+    let dense = thin.join("dense.safetensors");
+    let mut data = fs::read(&dense).unwrap();
+    let n = u64::from_le_bytes(data[..8].try_into().unwrap()) as usize;
+    let header = std::str::from_utf8(&data[8..8 + n]).unwrap();
+    assert!(header.contains(".shared_experts."));
+    assert!(!header.contains(".experts."));
+    let mut loaded = plan(&thin);
+    assert_eq!(loaded.checkpoint_fingerprint, fingerprint);
+    assert!(loaded.blocks.iter().all(|(_, w)| w.experts.is_empty()));
+    loaded.checkpoint_fingerprint[0] ^= 1;
+    assert!(Store::validated(&pack, &loaded, 1, 32).is_err());
+    loaded.checkpoint_fingerprint = fingerprint;
+    assert_eq!(run(loaded), expected);
+    let error = Engine::open(&thin, 32, 1 << 34).err().unwrap();
+    assert!(
+        error.contains("thin bundle lacks MXFP4") && error.contains("open_stq"),
+        "{error}"
+    );
+    let manifest = thin.join("thin_manifest.json");
+    let original = fs::read(&manifest).unwrap();
+    let mut value: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    value["checkpoint_fingerprint"] = json!("00".repeat(32));
+    fs::write(&manifest, value.to_string()).unwrap();
+    assert!(weights::Files::open_dense_only(&thin).is_err());
+    fs::write(&manifest, original).unwrap();
+    *data.last_mut().unwrap() ^= 1;
+    fs::write(&dense, &data).unwrap();
+    assert!(weights::Files::open_dense_only(&thin).is_err());
+    fs::remove_file(dense).unwrap();
+    assert!(weights::Files::open_dense_only(&thin).is_err());
+}

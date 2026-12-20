@@ -33,7 +33,10 @@ pub use engine::mini::{
 pub use engine::{
     prefill_batch, Engine, NemoSession, NemoShared, PrefixStore, Snapshot, MAX_VERIFY_ROWS,
 };
-pub use weights::{inspect, inspect_with_env, is_directory, kv_budget, kv_fp8, KV_BYTES, RESERVE};
+pub use weights::{
+    inspect, inspect_with_env, is_directory, kv_budget, kv_fp8, write_thin_bundle, KV_BYTES,
+    RESERVE,
+};
 
 /// Check a Linux CPU list with the same bounds and range rules as Nano affinity.
 #[cfg(target_os = "linux")]

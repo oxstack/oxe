@@ -43,6 +43,18 @@ Choose `2`, `2.5` or `3` for uniform payload rates. Use `2.25` or `mixed-2.5` to
 
 Open with `nemoexp::Engine::open_stq(checkpoint, pack, context, available_bytes)`. The base checkpoint supplies all other weights under the existing dense policy. The pack is tied to the same checkpoint identity as the Nano loader, including canonical paths and file metadata. Moving or touching checkpoint files may require repacking. A distinct plan fingerprint separates snapshots. This standalone API uses STQ throughout the local session. It bypasses MXFP4 sidecars and rejects MXFP4 warmup hints and profiles.
 
+### Portable thin bundles
+
+On the machine holding the full safetensors checkpoint, export the dense tensors from the same unchanged checkpoint used to create the pack. Choose a new output directory.
+
+```sh
+nemo_stq_pack --write-thin-bundle CHECKPOINT OUT_DIR
+```
+
+Transfer the exported directory and the matching pack together. The exporter leaves the pack in place so you can reuse it without making another copy. The directory contains `dense.safetensors`, `thin_manifest.json`, `params.json`, `tekken.json` and available tokenizer and generation metadata. Shared experts stay in the dense file. The destination needs no original shards.
+
+Pass the exported directory and pack to `Engine::open_stq`. Opening reads the dense file to verify the bundle checksum and checks the original checkpoint fingerprint against the pack. The checksum detects corruption. Use a trusted source for both artifacts. This standalone session uses packed experts throughout, including prefill. Strict inference and the server's decode-only `:fast` mode still require the full checkpoint.
+
 ## Pack a survey
 
 Run both commands against the same unchanged checkpoint. Choose unused output paths and leave `OXE_NEMO_PACK_CACHE` unset.
