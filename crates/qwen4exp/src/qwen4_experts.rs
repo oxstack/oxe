@@ -6791,14 +6791,7 @@ impl Qwen4Experts {
     /// Validate and map on the first fast generation, before graph workers start.
     pub fn prepare_stq(&self, fast: bool) -> Result<(), String> {
         self.stq
-            .prepare(fast, self.scratch.len(), || self.release_cpu_arena(true))?;
-        #[cfg(target_os = "linux")]
-        if fast && self.attn.mode != attn::Mode::Off && self.attn.file.get().is_none() {
-            if let Some(file) = self.stq.advice_file() {
-                let _ = self.attn.file.set(file);
-            }
-        }
-        Ok(())
+            .prepare(fast, self.scratch.len(), || self.release_cpu_arena(true))
     }
     pub fn set_stq_decode(&self, on: bool) {
         // Called on the quiescent engine thread after strict prefill or a

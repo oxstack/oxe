@@ -1085,8 +1085,12 @@ void predict_before_attention(ggml_tensor * dst, int ith, int nth, void * ud) {
     const auto & L = c.m->layers[b.layer_idx];
     auto * w = L.ffn_gate_inp;
     const auto d = c.m->shape.embedding, ne = c.m->shape.experts, k = c.m->shape.active;
-    if (!w || w->type != GGML_TYPE_F32 || w->ne[0] != d || w->ne[1] != ne ||
-        d > N_EMBD || ne > N_EXPERT || k > N_USED || k > ne ||
+    auto * x = dst->src[0];
+    if (!x || x->type != GGML_TYPE_F32 || x->ne[0] != d || x->ne[1] != HC ||
+        x->ne[2] != 1 || x->ne[3] != 1 || x->nb[0] != sizeof(float) ||
+        !w || w->type != GGML_TYPE_F32 || w->ne[0] != d || w->ne[1] != ne ||
+        d <= 0 || d > N_EMBD || ne > N_EXPERT || k <= 0 || k > N_USED || k > ne ||
+        !L.hc_ffn_norm || !L.hc_ffn_down || !L.hc_ffn_up ||
         !fuse_hc_mix_supported(1, L.hc_ffn_down, L.hc_ffn_up, nullptr, true)) return;
 
     // Run the actual four-stream FFN RMSNorm and gated mix on x_in.
@@ -1094,8 +1098,10 @@ void predict_before_attention(ggml_tensor * dst, int ith, int nth, void * ud) {
     ggml_tensor mixed{};
     mixed.type = GGML_TYPE_F32;
     mixed.ne[0] = d;
+    mixed.ne[1] = mixed.ne[2] = mixed.ne[3] = 1;
     mixed.nb[0] = sizeof(float);
-    mixed.src[0] = dst->src[0];
+    mixed.nb[1] = mixed.nb[2] = mixed.nb[3] = d * sizeof(float);
+    mixed.src[0] = x;
     mixed.src[1] = L.hc_ffn_norm;
     mixed.src[2] = L.hc_ffn_down;
     mixed.src[3] = L.hc_ffn_up;
@@ -11487,16 +11493,12 @@ struct G {
                     bar->tap_slot = tap_slot;
                     bar->tap_tok_off = 0;
                 }
-                ggml_tensor * f;
                 if (predict) {
                     bar->tap_ctx = &c;
                     bar->layer_idx = il;
-                    ggml_tensor * a[] = {x, w_norm, w_down, w_up, w_inject};
-                    f = ggml_custom_4d(ctx0, GGML_TYPE_F32, m.shape.embedding + w_inject->ne[1],
-                                      1, 1, 1, a, 5, attention_mix, GGML_N_TASKS_MAX, bar);
-                } else {
-                    f = fuse_build_hc_mix(ctx0, bar, x, w_norm, w_down, w_up, w_inject, cols_exact);
                 }
+                ggml_tensor * f = fuse_build_hc_mix(ctx0, bar, x, w_norm, w_down, w_up, w_inject,
+                                                    cols_exact, predict ? attention_mix : fuse_hc_mix_op);
                 cb(f, "hc_mix_fused", il);
                 ggml_tensor * mixed = ggml_view_2d(ctx0, f, m.shape.embedding, nt, m.shape.embedding * sizeof(float), 0);
                 cb(mixed, "hc_mixed", il);
@@ -15415,6 +15417,8 @@ fg_ctx * fg_ctx_new_kv(fg_model * m, uint32_t n_ctx, int kv_v_q4) {
 
 fg_ctx * fg_ctx_new_kv_paged(fg_model * m, uint32_t n_ctx, int kv_v_q4, const fg_kv_pager_ops * pager_ops) {
     auto * c = new fg_ctx();
+    // Prediction always writes one embedding, even when attention itself is unfolded.
+    c->prediction_bar.param = 1;
     c->m = m;
     c->n_ctx = n_ctx;
     c->drop_layer.store((int) m->shape.layers, std::memory_order_relaxed);
@@ -17769,7 +17773,6 @@ static int fg_decode_impl(fg_ctx * c, const int32_t * tokens, int n_tokens, int 
         if (vmode == 0 && n_tokens == 1 && fg_is_qwen4_fast(m)) q.dst_nb1 = sizeof(cap);
         c->expert_fn(&q, c->expert_ud);
         c->attn_gate = cap[1];
-        c->prediction_bar.param = 1;
         if (cap[0] >= 1.0f) c->per_tok_cap = (int) cap[0];
     }
     const bool skip_output = (vmode != 1) && (logits == nullptr) && !(dump && dump->dir);
@@ -20612,7 +20615,7 @@ static int synthetic_graph(int nth, float * solo, float * packed, int multi_fuse
         return rc;
     }
 
-    if (multi_fuse == -1) {
+    if (multi_fuse == -1 || multi_fuse == -2) {
         m->shape.active = 8;
         // Same weights, tokens and decode cache reuse for off / auto / on.
         // Auto simulates 16 hit-only layers and skips the last decode tick.
@@ -20622,9 +20625,15 @@ static int synthetic_graph(int nth, float * solo, float * packed, int multi_fuse
             experts.prediction_mode = mode;
             fg_options opts{};
             opts.rs_view = opts.batch_min_tokens = 1;
-            opts.fuse = 63;
+            opts.fuse = multi_fuse == -1 ? 63 : (63 & ~FG_FUSE_HC);
             opts.shexp_first = 1;
             auto * ctx = fg_ctx_new(m, N_CTX);
+            // Check before the first CAP query, so a decode-time assignment cannot mask a bad default.
+            if (ctx->prediction_bar.param != 1) {
+                fg_ctx_free(ctx);
+                rc = 4;
+                break;
+            }
             fg_ctx_set_options(ctx, &opts);
             fg_ctx_set_expert_fn(ctx, mock_expert_cb, &experts);
             int32_t prompt[] = {1, 5, 7};
@@ -21417,9 +21426,9 @@ int fg_selftest_adaptive_threads(fg_ex_pool_run_fn fn, void * pool_ud) {
 }
 
 int fg_selftest_dual_microbatch(int nth) { return synthetic_graph(nth, nullptr, nullptr); }
-extern "C" int fg_selftest_attn_prefetch(int nth, float * rows, size_t capacity) {
+extern "C" int fg_selftest_attn_prefetch(int nth, int folded, float * rows, size_t capacity) {
     if (!rows || capacity < 9 * N_VOCAB) return -1;
-    return synthetic_graph(nth, rows, nullptr, -1);
+    return synthetic_graph(nth, rows, nullptr, folded ? -1 : -2);
 }
 
 int fg_selftest_multi(int nth, float * solo, float * packed, size_t capacity) {
