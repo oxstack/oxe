@@ -2,6 +2,8 @@
 //! adapted from NeMo E17. Qwen uses SwiGLU with paired gate/up rows in v2.
 use crate::qwen4_experts::{EXPERTS, FF_EXP, LAYERS, N_EMBD, TOP_K};
 use half::f16;
+#[path = "../../stq_fisher.rs"]
+mod fisher;
 mod kernel;
 use kernel::{dot, Rate};
 mod store {
@@ -256,6 +258,17 @@ fn pack_matrix(
     cols: usize,
     up: Option<&mut [f32]>,
 ) -> Result<Vec<u8>, String> {
+    pack_weighted(format, rate, src, cols, up, None)
+}
+
+fn pack_weighted(
+    format: Format,
+    rate: Rate,
+    src: &mut [f32],
+    cols: usize,
+    up: Option<&mut [f32]>,
+    importance: Option<&[f64]>,
+) -> Result<Vec<u8>, String> {
     let paired = up.is_some();
     let mut result = vec![0; src.len() / 512 * rate.tile() * if paired { 2 } else { 1 }];
     let mut extra = up.unwrap_or_default().chunks_exact_mut(cols);
@@ -283,6 +296,10 @@ fn pack_matrix(
                 if channel % 2 == 1 {
                     scale = -scale;
                 }
+            }
+            if let Some(weights) = importance {
+                fisher::pack_row(rate, values, scale, weights[channel], tile, r);
+                continue;
             }
             let mut stats = [0.; 2];
             for (block, v) in tile[8..]

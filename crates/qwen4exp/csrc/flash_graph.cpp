@@ -2298,7 +2298,30 @@ extern "C" bool fg_qsa_shared_scores(const uint16_t * keys, size_t count,
                                      const void * const * queries, bool half,
                                      float * const * scores, size_t branches, FgQsaEnvelope * blocks, size_t k);
 
-static void fg_qsa_select_op(ggml_tensor * dst, int ith, int nth, void * ud) {
+// The key-split graph has at most 25 rows. Larger batches stream strips
+// through four-row microtiles, without retaining a full score matrix.
+constexpr int64_t FG_QSA_STRIP = 32;
+constexpr size_t FG_QSA_FLOATS = (64u << 20) / sizeof(float);
+static_assert(FG_GRAPH_SLOTS <= FG_QSA_STRIP);
+
+static void fg_qsa_scratch(std::vector<float> & scores, int64_t rows, int64_t pools) {
+    GGML_ASSERT(rows > 0 && rows <= FG_QSA_STRIP && pools >= 0 &&
+                (uint64_t) pools <= FG_QSA_FLOATS / (size_t) rows);
+    const size_t need = (size_t) rows * (size_t) pools;
+    if (need <= scores.size()) return;
+    // Bound geometric growth too. Discard old scores before allocating.
+    if (need > scores.capacity()) {
+        // Avoid doubling just below 1M context (one MiB per row).
+        const size_t at_1m = (size_t) rows * ((1u << 20) / KPOOL);
+        const size_t limit = need <= at_1m ? at_1m : FG_QSA_FLOATS;
+        const size_t next = std::min(limit, std::max(need, 2 * scores.capacity()));
+        std::vector<float>().swap(scores);
+        scores.reserve(next);
+    }
+    scores.resize(need);
+}
+
+static void fg_qsa_select(ggml_tensor * dst, int ith, int nth, void * ud, float * test_scores) {
     const ggml_tensor * pooled_st  = dst->src[0]; // F16 [IDX_D, n_cells] or contiguous pk_l [IDX_D, n_ctx/KPOOL+1]
     const ggml_tensor * q          = dst->src[1]; // F32 [IDX_D, IDX_H, n_tokens] (or dummy when skip_q != 0)
     const ggml_tensor * pool_cells = dst->src[2]; // I32 [n_pool]
@@ -2427,7 +2450,8 @@ static void fg_qsa_select_op(ggml_tensor * dst, int ith, int nth, void * ud) {
 
     // Parallel key-split path for decode / MTP verify (nt <= FG_GRAPH_SLOTS): shares every F16 pooled key load
     // across all nt tokens and stripes n_pool linearly across all nth cores.
-    if (sh && nt <= FG_GRAPH_SLOTS && (nth > 1 || nt >= 2 || bounds)) {
+    if (sh && nt <= FG_GRAPH_SLOTS && (nth > 1 || nt >= 2 || bounds) &&
+        (uint64_t) n_pool <= FG_QSA_FLOATS / (size_t) nt) {
         int64_t max_nv = 0;
         int64_t nv_t[FG_GRAPH_SLOTS] = {};
         for (int64_t t = 0; t < nt; ++t) {
@@ -2443,8 +2467,7 @@ static void fg_qsa_select_op(ggml_tensor * dst, int ith, int nth, void * ud) {
             return;
         }
         if (ith == 0) {
-            const size_t need = (size_t) nt * (size_t) n_pool;
-            if (sh->qsa_scores.size() < need) sh->qsa_scores.resize(need);
+            fg_qsa_scratch(sh->qsa_scores, nt, n_pool);
         }
         sh->bar.wait(ith, nth);
 
@@ -2577,8 +2600,9 @@ static void fg_qsa_select_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     thread_local std::vector<float> tscores;
     const int64_t t0 = nt * ith / nth;
     const int64_t t1 = nt * (ith + 1) / nth;
-    for (int64_t tb = t0; tb < t1; tb += 4) {
-        const int64_t bn = std::min<int64_t>(4, t1 - tb);
+    const int64_t step = std::min<int64_t>(4, FG_QSA_FLOATS / (size_t) n_pool);
+    GGML_ASSERT(step > 0);
+    auto score_tile = [&](int64_t tb, int64_t bn) {
         bool need_score = false;
         int64_t nv_b[4] = {};
         const uint16_t * pm_raw[4];
@@ -2599,7 +2623,7 @@ static void fg_qsa_select_op(ggml_tensor * dst, int ith, int nth, void * ud) {
                 int32_t * out_row = (int32_t *) ((char *) dst->data + (size_t) (tb + j) * dst->nb[1]);
                 fg_qsa_emit_all_valid(pm_raw[j], n_pool, n_kv, pool_idxs, tail_idxs, tb + j, out_row, out_cap, sh);
             }
-            continue;
+            return;
         }
         for (int64_t j = 0; j < bn; ++j) {
             if (nv_b[j] <= n_top_pool) continue;
@@ -2615,7 +2639,7 @@ static void fg_qsa_select_op(ggml_tensor * dst, int ith, int nth, void * ud) {
 #endif
             }
         }
-        tscores.resize((size_t) bn * (size_t) n_pool);
+        fg_qsa_scratch(tscores, bn, n_pool);
         const auto start = shared_prefix(0, n_pool, bn, nv_b, pm_raw,
 #if defined(__ARM_FEATURE_FP16_FML)
                                          qh,
@@ -2697,12 +2721,25 @@ static void fg_qsa_select_op(ggml_tensor * dst, int ith, int nth, void * ud) {
                         }
                     }
                 }
+                if (test_scores) {
+                    std::copy_n(tscores.data() + j * n_pool, n_pool, test_scores + (tb + j) * n_pool);
+                }
                 fg_qsa_emit_from_scores(tscores.data() + (size_t) j * (size_t) n_pool,
                                         n_pool, n_top_pool, n_kv, pool_idxs, tail_idxs, tb + j, out_row, out_cap, sh,
                                         nvp, vscores, pin_sink_local);
             }
         }
+    };
+    for (int64_t base = t0; base < t1; base += FG_QSA_STRIP) {
+        const int64_t end = std::min(t1, base + FG_QSA_STRIP);
+        for (int64_t tb = base; tb < end; tb += step) {
+            score_tile(tb, std::min(step, end - tb));
+        }
     }
+}
+
+static void fg_qsa_select_op(ggml_tensor * dst, int ith, int nth, void * ud) {
+    fg_qsa_select(dst, ith, nth, ud, nullptr);
 }
 
 #include "qsa_union.inc"
@@ -22993,6 +23030,24 @@ int fg_selftest_qsa_fast_topk(int nth) {
         row[0] = ggml_fp32_to_fp16(s_val);
     }
 
+    bool ok = true;
+    // Exercise actual retained capacity at 1M tokens, including growth.
+    {
+        std::vector<float> scratch;
+        constexpr int64_t pools = (1 << 20) / KPOOL;
+        fg_qsa_scratch(scratch, 4, pools - 1);
+        for (int64_t base = 0; base < 512; base += FG_QSA_STRIP) {
+            for (int64_t row = 0; row < FG_QSA_STRIP; row += 4)
+                fg_qsa_scratch(scratch, 4, pools);
+            if (scratch.capacity() > 4 * pools) ok = false;
+        }
+        fg_qsa_scratch(scratch, FG_GRAPH_SLOTS, pools - 1);
+        fg_qsa_scratch(scratch, FG_GRAPH_SLOTS, pools);
+        if (scratch.capacity() > FG_GRAPH_SLOTS * pools) ok = false;
+        fg_qsa_scratch(scratch, FG_GRAPH_SLOTS, 2 * pools);
+        fg_qsa_scratch(scratch, FG_GRAPH_SLOTS, 2 * pools + 1);
+        if (scratch.capacity() > FG_QSA_FLOATS) ok = false;
+    }
     auto run_case = [&](int64_t nt, int top_k_cfg, int64_t & out_count, bool & has_sinks, bool & has_locals, bool & has_top_sem) {
         auto fc = std::make_unique<fg_ctx>();
         fg_ctx_set_qsa_topk(fc.get(), top_k_cfg);
@@ -23005,7 +23060,7 @@ int fg_selftest_qsa_fast_topk(int nth) {
         std::memset(q->data, 0, ggml_nbytes(q));
         for (int64_t t = 0; t < nt; ++t) {
             for (int h = 0; h < IDX_H; ++h) {
-                ((float *) q->data)[(t * IDX_H + h) * IDX_D + 0] = 1.0f;
+                ((float *) q->data)[(t * IDX_H + h) * IDX_D + 0] = 1.0f + (float) t / 128;
             }
             for (int64_t ip = 0; ip < N_POOL; ++ip) {
                 ((ggml_fp16_t *) pmask->data)[t * N_POOL + ip] = ggml_fp32_to_fp16(0.0f);
@@ -23026,6 +23081,25 @@ int fg_selftest_qsa_fast_topk(int nth) {
         ggml_build_forward_expand(gf, sel);
         ggml_graph_compute_with_ctx(ctx, gf, nth);
 
+        if (nt > FG_GRAPH_SLOTS) {
+            // Compare each score bit and selected index with an untiled matrix.
+            std::vector<float> scores(nt * N_POOL), reference(nt * N_POOL);
+            std::vector<int32_t> expected(OUT_CAP);
+            for (int64_t t = 0; t < nt; ++t) {
+                const float * heads[IDX_H];
+                for (int h = 0; h < IDX_H; ++h)
+                    heads[h] = (const float *) q->data + (t * IDX_H + h) * IDX_D;
+                for (int64_t ip = 0; ip < N_POOL; ++ip)
+                    reference[t * N_POOL + ip] = fg_qsa_score_key_f16(
+                        (const ggml_fp16_t *) pk->data + ip * IDX_D, heads, 1.f / sqrtf((float) IDX_D));
+                fg_qsa_emit_from_scores(reference.data() + t * N_POOL, N_POOL, TOP_BASE, N_KV,
+                                        pidxs, tidxs, t, expected.data(), OUT_CAP, &sh);
+                const auto * actual = (const int32_t *) sel->data + t * OUT_CAP;
+                if (!std::equal(expected.begin(), expected.begin() + 1 + expected[0], actual)) ok = false;
+            }
+            for (int i = 0; i < nth; ++i) fg_qsa_select(sel, i, nth, &sh, scores.data());
+            if (std::memcmp(scores.data(), reference.data(), scores.size() * sizeof(float))) ok = false;
+        }
         const int32_t * row0 = (const int32_t *) sel->data;
         const int32_t na = row0[0];
         out_count = na;
@@ -23041,12 +23115,11 @@ int fg_selftest_qsa_fast_topk(int nth) {
         for (int64_t p = 100 * KPOOL; p < 140 * KPOOL; ++p) if (!present[(size_t) p]) has_top_sem = false;
     };
 
-    bool ok = true;
     int64_t cnt = 0;
     bool hs = false, hl = false, hsem = false;
 
     // 1. Prefill (nt > FG_GRAPH_SLOTS) with top_k = 256 MUST stay untouched at 512 * 4 = 2048!
-    run_case(FG_GRAPH_SLOTS + 4, 256, cnt, hs, hl, hsem);
+    run_case(2 * FG_QSA_STRIP + 3, 256, cnt, hs, hl, hsem);
     if (cnt != TOP_BASE * KPOOL) {
         std::fprintf(stderr, "fg_selftest_qsa_fast_topk FAIL prefill cnt=%lld exp=%lld\n",
                      (long long) cnt, (long long) (TOP_BASE * KPOOL));

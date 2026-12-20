@@ -387,3 +387,37 @@ fn first_shard_sidecar_priority() {
     std::fs::remove_file(legacy).unwrap();
     assert!(check_mapped_fallback(&model).is_err());
 }
+
+#[test]
+fn clamped_fisher_reconstruction() {
+    let mut seed = 7921;
+    let mut matrix = || {
+        (0..64 * 128)
+            .map(|_| (random(&mut seed) as f32 - 127.5) / 128.)
+            .collect::<Vec<_>>()
+    };
+    let (gate, up) = (matrix(), matrix());
+    let mut rows = Vec::new();
+    for (g, u) in gate
+        .as_chunks::<128>()
+        .0
+        .iter()
+        .zip(up.as_chunks::<128>().0)
+    {
+        for mut row in [*g, *u] {
+            rotate(&mut row);
+            rows.push(row);
+        }
+    }
+    fisher::reconstruction(&rows, true, |rate, importance| {
+        pack_weighted(
+            Format::V2,
+            rate,
+            &mut gate.clone(),
+            128,
+            Some(&mut up.clone()),
+            importance,
+        )
+        .unwrap()
+    });
+}
