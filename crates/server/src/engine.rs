@@ -212,6 +212,14 @@ pub trait Engine: Send + 'static {
     fn future_job(&self, _rows: usize) -> Option<FutureJob> {
         None
     }
+    /// An exact stitch must leave the engine untouched on a miss.
+    fn stitch_prompt(
+        &mut self,
+        _cache: &crate::cache::PrefixCache<Self::Snapshot>,
+        _prompt: &[u32],
+    ) -> Option<(Vec<f32>, usize)> {
+        None
+    }
     /// Optional backend-native full checkpoints. Only called for cacheable prompts.
     fn restore_prefix(&mut self, _prompt: &[u32], _past: usize) -> Result<Option<PrefixHit>> {
         Ok(None)

@@ -1,4 +1,5 @@
 mod depth;
+mod hypic;
 mod logits;
 pub(crate) mod overlap;
 #[cfg(feature = "vdraft")]
