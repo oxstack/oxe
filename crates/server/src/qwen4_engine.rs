@@ -4367,7 +4367,7 @@ impl Qwen4Engine {
     )]
     fn run_dflash2_cycle(
         &mut self,
-        triple: Option<&[u32; 16]>,
+        triple: Option<&[u32]>,
         token: u32,
         need_all_logits: bool,
         mut choose: Option<&mut dyn FnMut(usize, &[f32], Option<u32>) -> u32>,
@@ -5727,7 +5727,7 @@ impl Qwen4Engine {
     /// (with batched sibling `blk.40` calls and exact GDN+QSA tree verification).
     fn run_spec_cycle(
         &mut self,
-        triple: Option<&[u32; 16]>,
+        triple: Option<&[u32]>,
         token: u32,
         need_all_logits: bool,
         choose: Option<TreeChoice<'_>>,
@@ -5780,7 +5780,7 @@ impl Qwen4Engine {
 
     fn run_spec_cycle_inner(
         &mut self,
-        triple: Option<&[u32; 16]>,
+        triple: Option<&[u32]>,
         token: u32,
         need_all_logits: bool,
         mut choose: Option<TreeChoice<'_>>,
@@ -5998,11 +5998,11 @@ impl Qwen4Engine {
         });
         let mut planned = None;
         if let Some(block) = triple {
-            for i in 1..16 {
+            for i in 1..block.len() {
                 vtoks[i] = block[i] as i32;
                 parents[i] = (i - 1) as i32;
             }
-            n_nodes = 16;
+            n_nodes = block.len();
         } else if let Some(ids) = self
             .vdraft
             .as_mut()
@@ -7407,17 +7407,23 @@ impl Engine for Qwen4Engine {
     fn triple_capable(&self) -> bool {
         self.spec_enabled && self.verify_cap() >= 16 && self.extent.is_none()
     }
-    fn decode_triple(
+    fn linear_capable(&self) -> bool {
+        self.spec_enabled && self.verify_cap() >= 3 && self.extent.is_none()
+    }
+    fn decode_linear(
         &mut self,
-        block: &[u32; 16],
+        block: &[u32],
         retain: bool,
     ) -> Result<Option<crate::engine::VerifiedBlock>> {
-        if !self.triple_capable()
-            || self.context.saturating_sub(self.ctx.pos()) < 16
+        if !(2..=25).contains(&block.len())
+            || !self.linear_capable()
+            || self.context.saturating_sub(self.ctx.pos()) < block.len()
             || block.iter().any(|&t| t as usize >= self.logits.len())
         {
             return Ok(None);
         }
+        let limit = if self.dflash2.is_some() { 25 } else { 16 };
+        let block = &block[..block.len().min(self.verify_cap()).min(limit)];
         Ok(self
             .run_spec_cycle(Some(block), block[0], retain, None, 0, None)?
             .map(|(e, m, g)| {

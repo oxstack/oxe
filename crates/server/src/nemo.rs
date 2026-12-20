@@ -228,6 +228,65 @@ impl Nano {
         })
     }
 }
+impl Nano {
+    fn burst(
+        &mut self,
+        token: u32,
+        proposal: Option<&[u32]>,
+    ) -> Result<Option<(Vec<u32>, Vec<Vec<f32>>)>> {
+        let base = self.n_past();
+        let gate = self.inner.row_gate();
+        let mut draft = proposal.map_or_else(
+            || copy_proposal(&self.sam, token, self.depth),
+            <[u32]>::to_vec,
+        );
+        let episodic = draft.is_empty() && self.episodes.memory.is_enabled();
+        if episodic {
+            draft = self.episodes.chain(
+                self.inner.tokens(),
+                &[token],
+                self.depth,
+                Some(self.inner.last_hidden()),
+                &gate,
+            );
+        }
+        let (extra, rows) = self
+            .inner
+            .burst_with_sources(
+                token,
+                (&draft, episodic && !draft.is_empty()),
+                self.depth,
+                |prefix, cap| {
+                    let tail = fused_tail(&self.sam, prefix, cap);
+                    if tail.is_empty() && self.episodes.memory.is_enabled() {
+                        (
+                            self.episodes
+                                .chain(self.sam.tokens(), prefix, cap, None, &gate),
+                            true,
+                        )
+                    } else {
+                        (tail, false)
+                    }
+                },
+            )
+            .map_err(EngineError)?;
+        self.sam.extend_slice(&self.inner.tokens()[base..]);
+        self.episodes.commit(self.inner.tokens(), base);
+        // A correction is still only a prediction until the caller commits it.
+        if self.episodes.memory.is_enabled() {
+            self.episodes.pending = self.inner.rejection().map(|(draft, target, h)| {
+                let mut sketch = [0.; EPISODIC_PROTO_DIM];
+                let sketch = EpisodicDraftMemory::sketch_hidden(h, &mut sketch).then_some(sketch);
+                Correction {
+                    draft,
+                    target,
+                    sketch,
+                }
+            });
+        }
+        Ok(Some((extra, rows)))
+    }
+}
 impl Engine for Nano {
     type Snapshot = nemoexp::Snapshot;
     #[cfg(feature = "npu-prefill")]
@@ -414,54 +473,35 @@ impl Engine for Nano {
         self.inner.counters()
     }
     fn decode_spec(&mut self, token: u32) -> Result<Option<(Vec<u32>, Vec<Vec<f32>>)>> {
-        let base = self.n_past();
-        let gate = self.inner.row_gate();
-        let mut draft = copy_proposal(&self.sam, token, self.depth);
-        let episodic = draft.is_empty() && self.episodes.memory.is_enabled();
-        if episodic {
-            draft = self.episodes.chain(
-                self.inner.tokens(),
-                &[token],
-                self.depth,
-                Some(self.inner.last_hidden()),
-                &gate,
-            );
+        self.burst(token, None)
+    }
+    fn linear_capable(&self) -> bool {
+        self.max_depth > 0
+    }
+    fn decode_linear(
+        &mut self,
+        block: &[u32],
+        retain: bool,
+    ) -> Result<Option<crate::engine::VerifiedBlock>> {
+        if block.len() < 2 || self.depth == 0 || block.iter().any(|&t| t as usize >= self.n_vocab())
+        {
+            return Ok(None);
         }
-        let (extra, rows) = self
-            .inner
-            .burst_with_sources(
-                token,
-                (&draft, episodic && !draft.is_empty()),
-                self.depth,
-                |prefix, cap| {
-                    let tail = fused_tail(&self.sam, prefix, cap);
-                    if tail.is_empty() && self.episodes.memory.is_enabled() {
-                        (
-                            self.episodes
-                                .chain(self.sam.tokens(), prefix, cap, None, &gate),
-                            true,
-                        )
-                    } else {
-                        (tail, false)
-                    }
-                },
-            )
-            .map_err(EngineError)?;
-        self.sam.extend_slice(&self.inner.tokens()[base..]);
-        self.episodes.commit(self.inner.tokens(), base);
-        // A correction is still only a prediction until the caller commits it.
-        if self.episodes.memory.is_enabled() {
-            self.episodes.pending = self.inner.rejection().map(|(draft, target, h)| {
-                let mut sketch = [0.; EPISODIC_PROTO_DIM];
-                let sketch = EpisodicDraftMemory::sketch_hidden(h, &mut sketch).then_some(sketch);
-                Correction {
-                    draft,
-                    target,
-                    sketch,
-                }
-            });
+        let end = block.len().min(self.depth + 1);
+        let Some((extra, mut rows)) = self.burst(block[0], Some(&block[1..end]))? else {
+            return Ok(None);
+        };
+        let winners = rows.iter().map(|row| Top1::from_row(row).token).collect();
+        if !retain {
+            for row in rows.drain(..) {
+                self.inner.recycle_logits(row);
+            }
         }
-        Ok(Some((extra, rows)))
+        Ok(Some(crate::engine::VerifiedBlock {
+            extra,
+            winners,
+            rows,
+        }))
     }
     fn decode_top1(&mut self, token: u32) -> Result<Top1> {
         let timed = self.time_sampling();
@@ -1157,4 +1197,28 @@ mod nano_stq {
             .unwrap();
         assert!(other_model.stq_loaded);
     }
+}
+
+#[test]
+fn tool_sam_linear_rejection_and_rewind() {
+    let mut nano = Nano::fixture(nemoexp::mini_engine());
+    nano.max_depth = 7;
+    nano.spec_set_depth(7);
+    let mut plain = nemoexp::mini_engine();
+    let prompt = [1, 2, 3, 4, 5];
+    nano.prefill(&prompt).unwrap();
+    plain.prefill(&prompt).unwrap();
+    let block = nano.decode_linear(&[7, 0, 0, 9, 0], true).unwrap().unwrap();
+    assert_eq!(block.extra, [0, 0]);
+    assert_eq!(block.winners, [0, 0, 0]);
+    assert_eq!(block.rows.len(), 3);
+    for (row, t) in block.rows.iter().zip([7, 0, 0]) {
+        assert!(row
+            .iter()
+            .zip(plain.decode(t).unwrap())
+            .all(|(a, b)| a.to_bits() == b.to_bits()));
+    }
+    nano.spec_rewind(1).unwrap();
+    assert_eq!(nano.sam.tokens(), nano.inner.tokens());
+    assert_eq!(nano.n_past(), prompt.len() + 1);
 }

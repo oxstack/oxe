@@ -181,6 +181,9 @@ const MAX_STOP_BYTES: usize = 1024;
 pub fn gen_params(body: &Json, chat: bool) -> Result<GenParams, String> {
     let d = SamplingParams::default();
     let mut p = GenParams::default();
+    if crate::tool_sam::schema_enabled() {
+        p.tool_templates = crate::tool_sam::templates(&body["tools"]).map(std::sync::Arc::new);
+    }
     p.n_predict = num(
         body,
         &["n_predict", "max_completion_tokens", "max_tokens"],

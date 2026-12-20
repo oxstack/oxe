@@ -495,6 +495,8 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_SAM_TREE_MIN_MATCH", Kind::Any),
     ("OXE_VK_ZEROCOPY", Kind::Any),
     ("OXE_W4A8_HOST_BANK_MB", Kind::Any),
+    ("OXE_TOOL_ESCAPE_SAM", Kind::Bool01),
+    ("OXE_TOOL_SCHEMA_SPEC", Kind::Bool01),
     ("OXE_WORKSPACE_SAM", Kind::Any),
     ("OXE_ECHO_COMPACT_BYTES", Kind::Any),
     ("OXE_EX_POOL", Kind::Any),
@@ -898,14 +900,19 @@ fn nano_accelerator_settings() {
 
 #[cfg(test)]
 #[test]
-fn nano_spec_ahead_switch() {
-    let key = "OXE_NEMO_FLEET_SPEC_AHEAD";
-    let check = |v: &str| check_env(&[(key.into(), v.into())]);
-    for (value, enabled) in [("0", false), ("1", true), (" 1 ", true)] {
-        assert_eq!(check(value).effective[key]["effective"], enabled);
-    }
-    for value in ["", "2", "true"] {
-        assert_eq!(check(value).errors.len(), 1);
+fn nano_spec_ahead_and_tool_switches() {
+    for key in [
+        "OXE_NEMO_FLEET_SPEC_AHEAD",
+        "OXE_TOOL_ESCAPE_SAM",
+        "OXE_TOOL_SCHEMA_SPEC",
+    ] {
+        let check = |v: &str| check_env(&[(key.into(), v.into())]);
+        for (value, enabled) in [("0", false), ("1", true), (" 1 ", true)] {
+            assert_eq!(check(value).effective[key]["effective"], enabled);
+        }
+        for value in ["", "2", "true"] {
+            assert_eq!(check(value).errors.len(), 1);
+        }
     }
 }
 

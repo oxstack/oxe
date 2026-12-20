@@ -730,3 +730,29 @@ fn stop_strings_are_capped() {
     let ok = json!({"prompt":"x","stop":["a","b","c","d"]});
     assert_eq!(crate::api::gen_params(&ok, false).unwrap().stop.len(), 4);
 }
+
+/// Real BPE merges for proposal and token-boundary tests.
+pub(crate) fn qwen36_tokenizer() -> tokenizer::Tokenizer {
+    use tokenizer::gguf_meta::Meta;
+    fn convert(v: &serde_json::Value) -> Meta {
+        match v {
+            serde_json::Value::Array(a) => Meta::Array(a.iter().map(convert).collect()),
+            serde_json::Value::String(s) => Meta::Str(s.clone()),
+            serde_json::Value::Bool(b) => Meta::Bool(*b),
+            _ => Meta::Int(v.as_i64().unwrap()),
+        }
+    }
+    let data = std::process::Command::new("gzip")
+        .args(["-dc", "../../tests/fixtures/qwen36-tokenizer.json.gz"])
+        .output()
+        .unwrap();
+    assert!(data.status.success());
+    let fixture: serde_json::Value = serde_json::from_slice(&data.stdout).unwrap();
+    let metadata = fixture["tokenizer"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .map(|(k, v)| (format!("tokenizer.ggml.{k}"), convert(v)))
+        .collect();
+    tokenizer::Tokenizer::from_metadata(&metadata).unwrap()
+}
