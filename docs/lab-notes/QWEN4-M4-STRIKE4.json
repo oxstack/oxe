@@ -1,0 +1,497 @@
+{
+  "base": "60551ad474382136b1935246bbbc4cd2a94a5c9a",
+  "prefill_ms": {
+    "4096": {
+      "panel16": 2057.545,
+      "panel_pair16": 156.559,
+      "qwen_pair_iq4": 254.567,
+      "qwen_swish": 49.874,
+      "qwen_down": 602.216,
+      "panel17": 53.076,
+      "qwen_pair4": 944.419
+    },
+    "16384": {
+      "panel16": 6603.985,
+      "panel_pair16": 493.292,
+      "qwen_pair_iq4": 988.164,
+      "qwen_swish": 152.048,
+      "qwen_down": 1906.991,
+      "panel17": 181.321,
+      "qwen_pair4": 2817.418
+    }
+  },
+  "plain": {
+    "4k": {
+      "rows": 63,
+      "sha256": "9b7c81743ebb606c2e0020513501185af4d96dde3d1d30c57190cb4481d4c5f6"
+    },
+    "16k": {
+      "rows": 63,
+      "sha256": "c733c185e410802875af26b05badcaa8d9e7e631f221cb98eb2d7e0789d3dad9"
+    },
+    "prose": {
+      "rows": 127,
+      "sha256": "6654b72725c3cb0764e82965756ac77e0a689aacf57524a4c8a7ebacfc95dce2"
+    },
+    "code": {
+      "rows": 159,
+      "sha256": "cbe95074492ed43d824a41b0b2c1a9b729ba6ed8da4335225f6bf9681da2de79"
+    },
+    "edit": {
+      "rows": 191,
+      "sha256": "96f2529eaaf6b6b5e87c99ef7faa73e0e069a1c974586d7ee643c6b315d2cfda"
+    },
+    "warm": {
+      "rows": 191,
+      "sha256": "96f2529eaaf6b6b5e87c99ef7faa73e0e069a1c974586d7ee643c6b315d2cfda"
+    },
+    "sample": {
+      "rows": 47,
+      "sha256": "ddb251f69c26bf752719ed5fa7ca996ace1330c3e20ec72115f396fd7b64feb0"
+    }
+  },
+  "binary_sha256": {
+    "A": "17d04945a0dd3aa104ae7eb1cbcf7c3c69271b6ae27b69104aba6529f07aa885",
+    "B": "4dc0bb683476cb82adf8812c07c657b2fa7c62028f76934022b2fa2f53c04216"
+  },
+  "cases": {
+    "4k": {
+      "receipt": {
+        "input_sha256": "3d245d4dcb6289bda45c03dbae91997e9074999acce64374c21889bbe1257cba",
+        "input": 4096,
+        "cache": 0,
+        "output": 64,
+        "ids_sha256": "3d05bc7db3bee9e7df7d27261f331cf70977cce6a106f4a958e0dd0388db3b3c",
+        "scores_sha256": "51ba30a200b419b1866f8fb369911dbc0a5743bffd78d9606acfe734262ce4b8"
+      },
+      "A": [
+        695.6842,
+        700.7252,
+        624.4918,
+        687.662
+      ],
+      "B": [
+        697.196,
+        698.7795,
+        678.4964,
+        697.3805
+      ]
+    },
+    "16k": {
+      "receipt": {
+        "input_sha256": "ddcea0ee2c08a8902e8d07e0d3f5f2e0b73d2dc8d8bb99ef48171d6b4b8cb4c2",
+        "input": 16384,
+        "cache": 0,
+        "output": 64,
+        "ids_sha256": "f27b843ff27b4c145958bfd479716f3bdf89bb20666dc8b769abadfe1ae086d2",
+        "scores_sha256": "8a9d8fe45cbfed88540d69b65fb482201cd23c87748f3758bb5e04613a901c41"
+      },
+      "A": [
+        698.8677,
+        718.1407,
+        629.3702,
+        705.1002
+      ],
+      "B": [
+        719.3389,
+        720.7196,
+        677.2958,
+        703.8026
+      ]
+    },
+    "prose": {
+      "receipt": {
+        "input_sha256": "53d6534611b2ed92f2a2af8e8efea977b590746b8d2f7a3498a7402722a38d06",
+        "input": 44,
+        "cache": 0,
+        "output": 128,
+        "ids_sha256": "1661f9bbbfa69d9d00cef2a1b96dbe174a1764b6ea613bc2ee219e6ae303404c",
+        "scores_sha256": "af0f87699e90c13889ee6f03ae6359a52a48745da7d5c6f2d00495a2cfe805cd"
+      },
+      "A": [
+        69.2667,
+        70.091,
+        68.5221,
+        69.3313
+      ],
+      "B": [
+        70.8221,
+        69.9805,
+        70.1083,
+        70.6595
+      ]
+    },
+    "code": {
+      "receipt": {
+        "input_sha256": "1e9a1d7bdb4b7392ee6618862247b2f385d0d2d0c8ffdd87f88f00a5ba24aba5",
+        "input": 53,
+        "cache": 0,
+        "output": 160,
+        "ids_sha256": "3156a1abda8aa4d33259a7e93da414cbb1be8e8aea0085c909f11764781f5637",
+        "scores_sha256": "3d829034dbcfdd315a7a276a7fd468992c56ba0e2ea911657068f14da25c46c6"
+      },
+      "A": [
+        74.2335,
+        73.9925,
+        73.9466,
+        74.0822
+      ],
+      "B": [
+        75.084,
+        75.308,
+        74.2297,
+        74.9373
+      ]
+    },
+    "edit": {
+      "receipt": {
+        "input_sha256": "51b8ceb37594dbb87c2664d7a060e5103154143832072b811e6f20486b5127d7",
+        "input": 985,
+        "cache": 0,
+        "output": 192,
+        "ids_sha256": "374e6115264531ff22dcd551a3ff6ab4cf51882f828d4308ee75852e3e40f6c3",
+        "scores_sha256": "075da1f217ee13e11b25c1559ddff78c1e98a296be603f8c36cdd665cb422005"
+      },
+      "A": [
+        110.3647,
+        117.7938,
+        102.2382,
+        108.9005
+      ],
+      "B": [
+        119.0699,
+        112.9537,
+        112.7429,
+        121.7257
+      ]
+    },
+    "warm": {
+      "receipt": {
+        "input_sha256": "51b8ceb37594dbb87c2664d7a060e5103154143832072b811e6f20486b5127d7",
+        "input": 985,
+        "cache": 985,
+        "output": 192,
+        "ids_sha256": "374e6115264531ff22dcd551a3ff6ab4cf51882f828d4308ee75852e3e40f6c3",
+        "scores_sha256": "075da1f217ee13e11b25c1559ddff78c1e98a296be603f8c36cdd665cb422005"
+      },
+      "A": [
+        145.4276,
+        140.6056,
+        138.1504,
+        146.9453
+      ],
+      "B": [
+        149.0871,
+        149.3485,
+        149.1431,
+        149.2832
+      ]
+    },
+    "sample": {
+      "receipt": {
+        "input_sha256": "53d6534611b2ed92f2a2af8e8efea977b590746b8d2f7a3498a7402722a38d06",
+        "input": 44,
+        "cache": 0,
+        "output": 48,
+        "ids_sha256": "b7b50ce3c29215d99513cf6084a19fe3fe482b9847af350a95b4a6001336d18e",
+        "scores_sha256": null
+      },
+      "A": [
+        76.8306,
+        76.3348,
+        71.707,
+        71.191
+      ],
+      "B": [
+        72.2477,
+        72.6803,
+        72.583,
+        77.3189
+      ]
+    }
+  },
+  "expert_only": {
+    "binary_sha256": {
+      "A": "17d04945a0dd3aa104ae7eb1cbcf7c3c69271b6ae27b69104aba6529f07aa885",
+      "B": "17e78edc5f2b430f1cc510e327f16639f7f136de99447096d469746bcdc0f0bd"
+    },
+    "cases": {
+      "4k": {
+        "receipt": {
+          "input_sha256": "3d245d4dcb6289bda45c03dbae91997e9074999acce64374c21889bbe1257cba",
+          "input": 4096,
+          "cache": 0,
+          "output": 64,
+          "ids_sha256": "3d05bc7db3bee9e7df7d27261f331cf70977cce6a106f4a958e0dd0388db3b3c",
+          "scores_sha256": "51ba30a200b419b1866f8fb369911dbc0a5743bffd78d9606acfe734262ce4b8"
+        },
+        "A": [
+          699.2282,
+          704.0008,
+          698.1768,
+          699.0685
+        ],
+        "B": [
+          699.8618,
+          704.3933,
+          702.6256,
+          704.3984
+        ]
+      },
+      "16k": {
+        "receipt": {
+          "input_sha256": "ddcea0ee2c08a8902e8d07e0d3f5f2e0b73d2dc8d8bb99ef48171d6b4b8cb4c2",
+          "input": 16384,
+          "cache": 0,
+          "output": 64,
+          "ids_sha256": "f27b843ff27b4c145958bfd479716f3bdf89bb20666dc8b769abadfe1ae086d2",
+          "scores_sha256": "8a9d8fe45cbfed88540d69b65fb482201cd23c87748f3758bb5e04613a901c41"
+        },
+        "A": [
+          721.4507,
+          717.8382,
+          718.2253,
+          711.1322
+        ],
+        "B": [
+          721.5176,
+          723.5999,
+          721.6356,
+          722.1422
+        ]
+      },
+      "prose": {
+        "receipt": {
+          "input_sha256": "53d6534611b2ed92f2a2af8e8efea977b590746b8d2f7a3498a7402722a38d06",
+          "input": 44,
+          "cache": 0,
+          "output": 128,
+          "ids_sha256": "1661f9bbbfa69d9d00cef2a1b96dbe174a1764b6ea613bc2ee219e6ae303404c",
+          "scores_sha256": "af0f87699e90c13889ee6f03ae6359a52a48745da7d5c6f2d00495a2cfe805cd"
+        },
+        "A": [
+          69.2476,
+          68.8268,
+          69.048,
+          69.4794
+        ],
+        "B": [
+          70.8987,
+          71.4032,
+          71.4977,
+          71.0282
+        ]
+      },
+      "code": {
+        "receipt": {
+          "input_sha256": "1e9a1d7bdb4b7392ee6618862247b2f385d0d2d0c8ffdd87f88f00a5ba24aba5",
+          "input": 53,
+          "cache": 0,
+          "output": 160,
+          "ids_sha256": "3156a1abda8aa4d33259a7e93da414cbb1be8e8aea0085c909f11764781f5637",
+          "scores_sha256": "3d829034dbcfdd315a7a276a7fd468992c56ba0e2ea911657068f14da25c46c6"
+        },
+        "A": [
+          73.8921,
+          75.2447,
+          74.6732,
+          74.4627
+        ],
+        "B": [
+          75.7973,
+          69.6952,
+          76.8148,
+          75.5545
+        ]
+      },
+      "edit": {
+        "receipt": {
+          "input_sha256": "51b8ceb37594dbb87c2664d7a060e5103154143832072b811e6f20486b5127d7",
+          "input": 985,
+          "cache": 0,
+          "output": 192,
+          "ids_sha256": "374e6115264531ff22dcd551a3ff6ab4cf51882f828d4308ee75852e3e40f6c3",
+          "scores_sha256": "075da1f217ee13e11b25c1559ddff78c1e98a296be603f8c36cdd665cb422005"
+        },
+        "A": [
+          109.7941,
+          116.9894,
+          119.704,
+          110.5647
+        ],
+        "B": [
+          113.0005,
+          113.1083,
+          113.0041,
+          112.6623
+        ]
+      },
+      "warm": {
+        "receipt": {
+          "input_sha256": "51b8ceb37594dbb87c2664d7a060e5103154143832072b811e6f20486b5127d7",
+          "input": 985,
+          "cache": 985,
+          "output": 192,
+          "ids_sha256": "374e6115264531ff22dcd551a3ff6ab4cf51882f828d4308ee75852e3e40f6c3",
+          "scores_sha256": "075da1f217ee13e11b25c1559ddff78c1e98a296be603f8c36cdd665cb422005"
+        },
+        "A": [
+          146.9011,
+          146.0834,
+          145.9445,
+          146.3905
+        ],
+        "B": [
+          149.2551,
+          148.6175,
+          149.5134,
+          150.3769
+        ]
+      },
+      "sample": {
+        "receipt": {
+          "input_sha256": "53d6534611b2ed92f2a2af8e8efea977b590746b8d2f7a3498a7402722a38d06",
+          "input": 44,
+          "cache": 0,
+          "output": 48,
+          "ids_sha256": "b7b50ce3c29215d99513cf6084a19fe3fe482b9847af350a95b4a6001336d18e",
+          "scores_sha256": null
+        },
+        "A": [
+          77.0263,
+          73.1898,
+          75.9802,
+          77.6838
+        ],
+        "B": [
+          77.8598,
+          73.505,
+          73.0178,
+          73.4705
+        ]
+      }
+    },
+    "t4": {
+      "matched": 115,
+      "base": {
+        "gate_ms": 7.695,
+        "down_ms": 4.224,
+        "total_ms": 11.909,
+        "GB_s": 124.589
+      },
+      "trial": {
+        "gate_ms": 6.951,
+        "down_ms": 4.213,
+        "total_ms": 11.169,
+        "GB_s": 132.565
+      }
+    }
+  },
+  "t4_medians": {
+    "base": {
+      "steps": 125,
+      "Norm": 1.2,
+      "HyperDown": 2.755,
+      "HyperRaise": 1.533,
+      "Head": 2.448,
+      "Argmax": 0.018,
+      "Router": 1.622,
+      "SharedDown": 4.185,
+      "Down": 4.224,
+      "GateUp": 7.709,
+      "pass_sum_less_gpu": 9.544,
+      "combined": 11.935,
+      "GB_s": 124.525
+    },
+    "trial": {
+      "steps": 125,
+      "Norm": 1.274,
+      "HyperDown": 2.929,
+      "HyperRaise": 1.656,
+      "Head": 2.448,
+      "Argmax": 0.021,
+      "Router": 1.597,
+      "SharedDown": 4.035,
+      "Down": 4.241,
+      "GateUp": 6.937,
+      "pass_sum_less_gpu": 9.287,
+      "combined": 11.176,
+      "GB_s": 132.586
+    }
+  },
+  "switch_check": {
+    "binary_sha256": "b66604d372bedd27eda96938d0f925db6d76507e04bce748c6d705b7166c1fa4",
+    "rates": {
+      "4k": {
+        "A": [
+          701.9048,
+          700.1135
+        ],
+        "B": [
+          697.657,
+          699.5135
+        ]
+      },
+      "16k": {
+        "A": [
+          719.5073,
+          715.7374
+        ],
+        "B": [
+          715.2458,
+          700.5589
+        ]
+      },
+      "prose": {
+        "A": [
+          69.587,
+          69.0761
+        ],
+        "B": [
+          70.6215,
+          70.6035
+        ]
+      },
+      "code": {
+        "A": [
+          74.1177,
+          73.5767
+        ],
+        "B": [
+          75.9547,
+          75.0821
+        ]
+      },
+      "edit": {
+        "A": [
+          110.6538,
+          119.6432
+        ],
+        "B": [
+          121.3069,
+          119.2372
+        ]
+      },
+      "warm": {
+        "A": [
+          145.9836,
+          146.2739
+        ],
+        "B": [
+          149.2168,
+          148.8143
+        ]
+      },
+      "sample": {
+        "A": [
+          71.9843,
+          71.7105
+        ],
+        "B": [
+          78.0093,
+          77.5806
+        ]
+      }
+    }
+  }
+}
