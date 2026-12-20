@@ -2,6 +2,19 @@ use super::*;
 use crate::test_alloc::local_count;
 use std::time::Instant;
 
+fn allocation_pool() -> std::result::Result<rayon::ThreadPool, rayon::ThreadPoolBuildError> {
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build()?;
+    #[cfg(target_os = "macos")]
+    {
+        // Darwin allocates a pthread mutex and condition variable the
+        // first time a Rayon worker parks. Warm every worker, then give
+        // the pool an idle interval before measuring the routed code.
+        pool.broadcast(|_| ());
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    Ok(pool)
+}
+
 const RATES: [Rate; 3] = [Rate::Two, Rate::TwoAndHalf, Rate::Three];
 fn random(seed: &mut u32) -> u8 {
     *seed ^= *seed << 13;
@@ -258,43 +271,39 @@ fn check_routes(format: Format) {
     let mut stats = crate::stats::Stats::default();
     // Match Engine::decode. Injecting work from outside the Rayon
     // pool can grow its injector independently of the routed hot loop.
-    rayon::ThreadPoolBuilder::new()
-        .num_threads(4)
-        .build()
-        .unwrap()
-        .install(|| {
-            for pass in 0..3 {
-                if pass == 2 {
-                    // Force wrap and eviction between ranks.
-                    arena.truncate(2 * length(Rate::Three));
-                    store.resize(arena.len());
-                }
-                sum[0].fill(0.);
-                let before = local_count();
-                store
-                    .run(
-                        &mut arena,
-                        keys[0] / NANO.experts,
-                        &ids,
-                        &[0.1; 10],
-                        &latent,
-                        &mut sum,
-                        &mut stats,
-                        None,
-                    )
-                    .unwrap();
-                assert_eq!(before, local_count());
-                assert_eq!(&store.scratch.outputs[..expected.len()], expected);
-                assert_eq!(
-                    (stats.hits, stats.decode_misses),
-                    [(0, 10), (10, 10), (10, 20)][pass]
-                );
-                assert!(sum[0].iter().all(|v| v.is_finite()));
-                if format == Format::Stq2 {
-                    assert_eq!(sum[0], grouped_sum);
-                }
+    allocation_pool().unwrap().install(|| {
+        for pass in 0..3 {
+            if pass == 2 {
+                // Force wrap and eviction between ranks.
+                arena.truncate(2 * length(Rate::Three));
+                store.resize(arena.len());
             }
-        });
+            sum[0].fill(0.);
+            let before = local_count();
+            store
+                .run(
+                    &mut arena,
+                    keys[0] / NANO.experts,
+                    &ids,
+                    &[0.1; 10],
+                    &latent,
+                    &mut sum,
+                    &mut stats,
+                    None,
+                )
+                .unwrap();
+            assert_eq!(before, local_count());
+            assert_eq!(&store.scratch.outputs[..expected.len()], expected);
+            assert_eq!(
+                (stats.hits, stats.decode_misses),
+                [(0, 10), (10, 10), (10, 20)][pass]
+            );
+            assert!(sum[0].iter().all(|v| v.is_finite()));
+            if format == Format::Stq2 {
+                assert_eq!(sum[0], grouped_sum);
+            }
+        }
+    });
 }
 
 #[test]
@@ -1038,9 +1047,7 @@ fn xray_round_trip() {
     file.write_all_at(&[Rate::Two as u8], 40 + 33 * index as u64)
         .unwrap();
     let mut arena = vec![0; store.payload_bytes()];
-    rayon::ThreadPoolBuilder::new()
-        .num_threads(4)
-        .build()
+    allocation_pool()
         .unwrap()
         .install(|| check_batch(&mut store, &mut arena, block, 5, false));
 }
@@ -1216,19 +1223,15 @@ fn fixture_store(format: Format) -> (Store, usize) {
 
 #[test]
 fn wide_routes() {
-    rayon::ThreadPoolBuilder::new()
-        .num_threads(4)
-        .build()
-        .unwrap()
-        .install(|| {
-            for format in [Format::Stq1, Format::Stq2] {
-                let (mut store, block) = fixture_store(format);
-                let mut arena = vec![0; length(Rate::Three) * 3];
-                for n in [24, 64] {
-                    check_batch(&mut store, &mut arena, block, n, true);
-                }
+    allocation_pool().unwrap().install(|| {
+        for format in [Format::Stq1, Format::Stq2] {
+            let (mut store, block) = fixture_store(format);
+            let mut arena = vec![0; length(Rate::Three) * 3];
+            for n in [24, 64] {
+                check_batch(&mut store, &mut arena, block, n, true);
             }
-        });
+        }
+    });
 }
 
 #[test]
@@ -1236,41 +1239,37 @@ fn wide_routes() {
 fn warm_wide_allocations() {
     use crate::test_alloc::{ACTIVE, COUNT};
     use std::sync::atomic::Ordering::Relaxed;
-    rayon::ThreadPoolBuilder::new()
-        .num_threads(4)
-        .build()
-        .unwrap()
-        .install(|| {
-            for format in [Format::Stq1, Format::Stq2] {
-                let (mut store, block) = fixture_store(format);
-                let mut arena = vec![0; store.payload_bytes()];
-                let ids = [7, 0, 2, 4, 3, 9, 8, 1, 6, 5].repeat(25);
-                let latent = vec![vec![0.1; NANO.latent]; 25];
-                let mut sum = vec![vec![0.; NANO.latent]; 25];
-                for n in [1, 24, 25] {
-                    let mut stats = crate::stats::Stats::default();
-                    COUNT.store(0, Relaxed);
-                    ACTIVE.store(n > 1, Relaxed);
-                    store
-                        .run(
-                            &mut arena,
-                            block,
-                            &ids,
-                            &[0.1; 250],
-                            &latent[..n],
-                            &mut sum[..n],
-                            &mut stats,
-                            None,
-                        )
-                        .unwrap();
-                    ACTIVE.store(false, Relaxed);
-                    if n > 1 {
-                        assert_eq!(stats.misses, 0);
-                        assert_eq!(COUNT.load(Relaxed), 0);
-                    }
+    allocation_pool().unwrap().install(|| {
+        for format in [Format::Stq1, Format::Stq2] {
+            let (mut store, block) = fixture_store(format);
+            let mut arena = vec![0; store.payload_bytes()];
+            let ids = [7, 0, 2, 4, 3, 9, 8, 1, 6, 5].repeat(25);
+            let latent = vec![vec![0.1; NANO.latent]; 25];
+            let mut sum = vec![vec![0.; NANO.latent]; 25];
+            for n in [1, 24, 25] {
+                let mut stats = crate::stats::Stats::default();
+                COUNT.store(0, Relaxed);
+                ACTIVE.store(n > 1, Relaxed);
+                store
+                    .run(
+                        &mut arena,
+                        block,
+                        &ids,
+                        &[0.1; 250],
+                        &latent[..n],
+                        &mut sum[..n],
+                        &mut stats,
+                        None,
+                    )
+                    .unwrap();
+                ACTIVE.store(false, Relaxed);
+                if n > 1 {
+                    assert_eq!(stats.misses, 0);
+                    assert_eq!(COUNT.load(Relaxed), 0);
                 }
             }
-        });
+        }
+    });
 }
 
 #[cfg(target_os = "linux")]
