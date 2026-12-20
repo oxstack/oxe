@@ -2775,6 +2775,7 @@ version = "0.9.3"
 dependencies = [
  "iroh",
  "model",
+ "netdev",
  "ring",
  "serde",
  "serde_json",

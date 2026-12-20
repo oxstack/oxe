@@ -1,4 +1,56 @@
-# Two-node Nano inference
+# Nano fleet inference
+
+## Strict wavefront ring
+
+Set `OXE_MESH_WAVEFRONT=1` on every rank to use
+`nemoexp::mesh_fleet::wavefront::RingNode`. This opt-in library API needs
+an explicit layout and connected peers. Existing two-node callers keep their
+original protocol. The ring supports resident CPU inference and greedy
+verification with one outstanding child. Each host independently checks its
+live memory allowance, including a third GDP bank and 32 MiB for the child.
+
+1. On each of two to five hosts, call
+   `RingNode::open(path, context, available, &cuts, rank)`. Use identical
+   checkpoints, context, dense quantization and strictly increasing cuts
+   inside 1–39. For example, with `[7, 21, 33]`, rank 0 runs blocks 0–6
+   and 33–39, embeddings, head and MTP. Ranks 1 and 2 run blocks 7–20 and
+   21–32 respectively. Size the ranges for the banks each machine can hold.
+2. Establish one directed link per edge, including the last rank back to
+   rank 0. Use `Link::preferred` concurrently on both ends of each edge
+   with an independent fresh session secret as described below. The sender
+   uses `worker=false`, the receiver `worker=true`. Even two ranks need
+   separate outbound and return links. Setup checks the source rank,
+   checkpoint fingerprint, layout, context, quantization and math probe.
+3. Run `node.serve(incoming, outgoing)` on each worker and
+   `let mut ring = node.connect(outgoing, incoming)?;` on rank 0.
+   Select the first greedy seed from `ring.prefill(prompt)?`.
+   Call `ring.step(seed, remaining)?` for local MTP drafting and a history
+   prediction, or `ring.greedy(parent, Some(child))?` to supply drafts of
+   one to eight inputs each. Use `None` to run without overlap.
+   Both return `(accepted, next_seed)`. Emit the last `accepted` inputs
+   from `ring.tokens()` up to the stop token. Close with `ring.close()?`.
+   On any error discard all links and replay the committed prefix.
+
+Each wave forwards three unquantized FP32 residual streams per token.
+Workers check monotonically increasing IDs, parent references, absolute
+positions and rollback epochs. The child reads the parent's provisional GDP
+state and appends KV. Only full parent acceptance and a matching target
+winner promote it. Otherwise a decision advances the cancellation epoch,
+workers truncate KV and replay the accepted parent journal if needed, and
+the coordinator drains the cancelled result. Promotion requires no separate
+acknowledgement. The activation traversal and target computation still cost
+time.
+
+`ring.counters()` reports waves sent (including prefill), promotions,
+cancellations and scheduled activation hops. `ring.transport()` reports the
+outgoing edge and its measured setup RTT in microseconds. Run the isolated
+five-node fixture with
+`cargo test --locked -p nemoexp --lib mesh_wavefront_rtt -- --ignored --nocapture`.
+It uses known correct child seeds and a 2 ms delay per activation hop.
+It measures overlap under full acceptance. It does not measure fleet
+capacity, predictor hit rate or physical USB4 bandwidth.
+
+## Two-node Nano inference
 
 The library exposes one coordinator and one worker per session. Both hosts need
 the same verified Nano checkpoint at startup. Assign the same mode, context and
@@ -220,6 +272,23 @@ compute with the same small matrices, run
 `OXE_NEMO_THREADS=1 cargo test --locked -p nemoexp --config 'profile.test.package.nemoexp.opt-level=0' spec_ahead_lan -- --ignored --nocapture`.
 Report that build separately from optimized timings. Production throughput needs
 a separate full-model run on both devices.
+
+## USB4 and Thunderbolt preference
+
+Set `OXE_MESH_THUNDERBOLT_PREF=1` on both updated peers. During
+`Link::preferred` setup the receiving peer offers up to eight temporary TCP
+listeners on bridge*, thunderbolt*, usb* or link-local interfaces via the
+authenticated iroh stream. The sender tries on-link routes, remapping IPv6
+link-local scopes to local interface indices. A failed fast path falls
+back to the configured LAN address, then iroh. Direct sockets request
+TCP_NODELAY and 4 MiB send and receive buffers. The OS may cap these.
+Linux busy polling remains opt-in through `OXE_NEMO_LAN_BUSY_POLL_US`.
+
+`Link::mesh_transport_kind()` returns `thunderbolt_direct` for a preferred
+candidate, `lan_direct` for ordinary TCP and `relay` for the iroh fallback.
+These are selection labels. A bridge can be virtual and iroh can itself
+route directly. `Link::mesh_transport_rtt_us()` measures the initiator's
+authenticated setup exchange, including protocol processing.
 
 ## Direct LAN transport
 
