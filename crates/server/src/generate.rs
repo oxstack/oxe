@@ -265,6 +265,31 @@ fn chunk_ubatches(left: usize, u: usize) -> usize {
     }
 }
 
+#[test]
+fn m3_turn_chunk_preserves_message_and_grid_boundaries() {
+    let starts = [0, 37, 519, 702];
+    assert_eq!(turn_chunk(0, 1024, 4096, &starts), 37);
+    assert_eq!(turn_chunk(37, 1024, 4096, &starts), 475);
+    assert_eq!(turn_chunk(512, 1024, 4096, &starts), 7);
+    assert_eq!(turn_chunk(519, 10, 4096, &starts), 10);
+    assert_eq!(turn_chunk(702, 1024, 4095, &starts), 1024);
+}
+
+fn turn_chunk(cur: usize, take: usize, n: usize, starts: &[usize]) -> usize {
+    let grid = if n >= 4096 {
+        take.min(512 - cur % 512)
+    } else {
+        take
+    };
+    starts
+        .iter()
+        .filter_map(|p| p.checked_sub(cur))
+        .filter(|&d| d > 0)
+        .min()
+        .unwrap_or(grid)
+        .min(grid)
+}
+
 impl Default for GenParams {
     fn default() -> Self {
         GenParams {
@@ -2452,6 +2477,33 @@ impl<E: Engine> Worker<E> {
         }
     }
 
+    fn prompt_chunk(&self, cur: usize, mut take: usize, n: usize, p: &GenParams) -> usize {
+        if !p.cache_prompt || p.ephemeral || self.cache.strict_taint_pos().is_some() {
+            return take;
+        }
+        if self.engine.turn_ladder_enabled() {
+            take = turn_chunk(cur, take, n, &p.msg_starts);
+            take = turn_chunk(cur, take, n, &p.tool_starts);
+        }
+        self.engine.checkpoint_chunk(take)
+    }
+
+    fn capture_prompt_chunk(&mut self, n: usize, p: &GenParams) -> Result<(), GenError> {
+        if p.cache_prompt && !p.ephemeral && self.cache.strict_taint_pos().is_none() {
+            let pos = self.cache.tokens.len();
+            self.engine.checkpoint_prefix(pos == n);
+            if pos < n
+                && self.engine.turn_ladder_enabled()
+                && ((n >= 4096 && pos.is_multiple_of(512))
+                    || p.msg_starts.contains(&pos)
+                    || p.tool_starts.contains(&pos))
+            {
+                self.engine.capture_turn()?;
+            }
+        }
+        Ok(())
+    }
+
     /// Prefill `seg` (which starts on the checkpoint grid `base + k*u`) in calls cut at grid
     /// points every CANCEL_UBATCHES ubatches, checking for a cancel before each call. The
     /// engine chunks each call by `u` from its start, so the ubatch boundaries, and therefore
@@ -2481,17 +2533,14 @@ impl<E: Engine> Worker<E> {
             // A cold resident graph has its own bounded row capacity.
             // Preserve explicit checkpoint splits. Avoid a second graph
             // just for the ordinary two-ubatch cancellation boundary.
-            let take = if cur == 0 && self.engine.strict_resident_prompt(seg.len()) {
+            let take = if let Some(rows) = self.engine.resident_append(seg.len() - i) {
+                rows
+            } else if cur == 0 && self.engine.strict_resident_prompt(seg.len()) {
                 self.engine.strict_resident_chunk(seg.len())
             } else {
                 (next - cur).min(seg.len() - i)
             };
-            let take = if p.cache_prompt && !p.ephemeral && self.cache.strict_taint_pos().is_none()
-            {
-                self.engine.checkpoint_chunk(take)
-            } else {
-                take
-            };
+            let take = self.prompt_chunk(cur, take, prompt_len, p);
             let chunk = &seg[i..i + take];
             let resident =
                 cur == 0 && p.fast_mode.is_turbo() && self.engine.resident_prompt(chunk.len());
@@ -2546,10 +2595,7 @@ impl<E: Engine> Worker<E> {
                 self.cache.clean = false;
             }
             self.cache.appended(chunk);
-            if p.cache_prompt && !p.ephemeral && self.cache.strict_taint_pos().is_none() {
-                self.engine
-                    .checkpoint_prefix(self.cache.tokens.len() == prompt_len);
-            }
+            self.capture_prompt_chunk(prompt_len, p)?;
             // everything in the state is prompt so far: a cancel here leaves a session that
             // parking keeps (P1), so a retry after another request still resumes it
             self.cache.prompt_len = self.cache.tokens.len();
@@ -2588,7 +2634,9 @@ impl<E: Engine> Worker<E> {
             // A cold resident graph has its own bounded row capacity.
             // Preserve explicit checkpoint splits. Avoid a second graph
             // just for the ordinary two-ubatch cancellation boundary.
-            let take = if cur == 0 && self.engine.strict_resident_prompt(seg.len()) {
+            let take = if let Some(rows) = self.engine.resident_append(seg.len() - i) {
+                rows
+            } else if cur == 0 && self.engine.strict_resident_prompt(seg.len()) {
                 self.engine.strict_resident_chunk(seg.len())
             } else if i == 0
                 && p.msg_starts.is_empty()
@@ -2604,12 +2652,7 @@ impl<E: Engine> Worker<E> {
             } else {
                 (next - cur).min(seg.len() - i)
             };
-            let take = if p.cache_prompt && !p.ephemeral && self.cache.strict_taint_pos().is_none()
-            {
-                self.engine.checkpoint_chunk(take)
-            } else {
-                take
-            };
+            let take = self.prompt_chunk(cur, take, prompt_len, p);
             let chunk = &seg[i..i + take];
             let is_last = i + take == seg.len();
             let resident =
@@ -2673,10 +2716,7 @@ impl<E: Engine> Worker<E> {
                 self.cache.clean = false;
             }
             self.cache.appended(chunk);
-            if p.cache_prompt && !p.ephemeral && self.cache.strict_taint_pos().is_none() {
-                self.engine
-                    .checkpoint_prefix(self.cache.tokens.len() == prompt_len);
-            }
+            self.capture_prompt_chunk(prompt_len, p)?;
             self.cache.prompt_len = self.cache.tokens.len();
             i += take;
             p.note_progress(self.cache.tokens.len(), None);

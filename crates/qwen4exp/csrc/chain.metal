@@ -433,6 +433,13 @@ template [[host_name("qsa_indices")]] kernel void qsa_indices<16>(
 template [[host_name("qsa_indices_long")]] kernel void qsa_indices<24>(
     device const float4 *,device const half4 *,device uint *,device uint *,constant uint &,uint,uint);
 
+#ifdef M3_LAB
+// 8192 pools exactly fill the dead wide slice (8192 uints per row).
+template [[host_name("qsa_indices_32k")]] kernel void qsa_indices<32>(
+    device const float4 *,device const half4 *,device uint *,device uint *,constant uint &,uint,uint);
+
+#endif
+
 // Two independent Q8_0 projections with the same 2048-wide input.
 // Fold the second set of 512 output channels into the dispatch X axis.
 kernel void expand_pair8(device const uchar *left, device const uchar *right,
