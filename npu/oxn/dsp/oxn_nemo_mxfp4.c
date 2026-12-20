@@ -735,6 +735,33 @@ static __attribute__((noinline)) void nemo_mxfp4_y_unpack_worker(void *arg, uint
     }
 }
 
+struct nemo_accum_dup_job {
+    float          *acc_row;    /* x_raw (reused after W2): old_y[0..K] loaded from DDR */
+    const float    *y_raw;      /* cnt x K scaled contributions from current 32-row chunk */
+    const struct oxn_nemo_mxfp4_route *routes;
+    uint32_t        first_i;    /* first index in 0..cnt matching dst_idx */
+    uint32_t        cnt;
+    uint32_t        dst_idx;
+    uint32_t        K;
+};
+
+/* Pure-HVX sequential FP32 accumulation for duplicate dst_idx rows within one 32-row chunk.
+ * Preserves exact route order matching the emulator/reference without extra VTCM. */
+static __attribute__((noinline)) void nemo_mxfp4_accum_dup_worker(void *arg, uint32_t tid, uint32_t nw) {
+    struct nemo_accum_dup_job *j = (struct nemo_accum_dup_job *)arg;
+    const uint32_t nkt = j->K / 32u;
+    for (uint32_t ot = tid; ot < nkt; ot += nw) {
+        HVX_Vector acc = hvx_vmemu(j->acc_row + ot * 32u);
+        for (uint32_t r = j->first_i; r < j->cnt; ++r) {
+            if (j->routes[r].dst_idx == j->dst_idx) {
+                const HVX_Vector addv = hvx_vmemu(j->y_raw + (size_t)r * j->K + ot * 32u);
+                acc = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(acc, addv));
+            }
+        }
+        hvx_vmemu(j->acc_row + ot * 32u) = acc;
+    }
+}
+
 /* =========================================================================
  * T0 HMX systolic FP16 dot (zero HVX). Weight-column-outer for locality.
  * ========================================================================= */
@@ -1100,6 +1127,64 @@ int oxn_nemo_mxfp4_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
             for (uint32_t rt = 0u; rt < R; ++rt) {
                 const uint32_t base_r = row0 + rt * 32u;
                 const uint32_t cnt = (d->m_rows - base_r < 32u) ? (d->m_rows - base_r) : 32u;
+                int has_dup = 0;
+                if (is_accum) {
+                    for (uint32_t i = 0u; i < cnt && !has_dup; ++i) {
+                        const uint32_t di = rp[base_r + i].dst_idx;
+                        for (uint32_t j = i + 1u; j < cnt; ++j) {
+                            if (rp[base_r + j].dst_idx == di) {
+                                has_dup = 1;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (is_accum && has_dup) {
+                    /* Unpack all scaled contributions into y_raw (no overwrite), then reuse
+                     * x_raw (dead after step 3) to accumulate each unique dst_idx sequentially. */
+                    struct nemo_y_unpack_job yj = {
+                        .y_tiles = y_tiles, .tile_shift = tile_shift, .y_raw = y_raw,
+                        .routes = rp + base_r, .rt = rt, .valid_rows = cnt, .K = K, .accum = 0u
+                    };
+                    const uint64_t hv0 = nemo_cycles();
+                    oxn_hvx_pool_submit(pool, nemo_mxfp4_y_unpack_worker, &yj);
+                    oxn_hvx_pool_wait(pool);
+                    hvx_cycles += nemo_cycles() - hv0;
+
+                    for (uint32_t i = 0u; i < cnt; ++i) {
+                        const uint32_t d0 = rp[base_r + i].dst_idx;
+                        int seen = 0;
+                        for (uint32_t prev = 0u; prev < i; ++prev) {
+                            if (rp[base_r + prev].dst_idx == d0) { seen = 1; break; }
+                        }
+                        if (seen) continue;
+                        uint32_t seq = 0u;
+                        if (nemo_push_1d(dq, &pushed, &popped, &wait_cycles,
+                                         x_raw, y_base + (size_t)d0 * y_row_bytes,
+                                         y_row_bytes, &seq) != 0) {
+                            rc = -7;
+                            goto out;
+                        }
+                        wait_cycles += nemo_wait_seq(dq, &popped, seq);
+                        struct nemo_accum_dup_job aj = {
+                            .acc_row = (float *)x_raw, .y_raw = y_raw,
+                            .routes = rp + base_r, .first_i = i, .cnt = cnt,
+                            .dst_idx = d0, .K = K
+                        };
+                        const uint64_t ah0 = nemo_cycles();
+                        oxn_hvx_pool_submit(pool, nemo_mxfp4_accum_dup_worker, &aj);
+                        oxn_hvx_pool_wait(pool);
+                        hvx_cycles += nemo_cycles() - ah0;
+                        if (nemo_push_1d(dq, &pushed, &popped, &wait_cycles,
+                                         y_base + (size_t)d0 * y_row_bytes, x_raw,
+                                         y_row_bytes, &seq) != 0) {
+                            rc = -8;
+                            goto out;
+                        }
+                        wait_cycles += nemo_wait_seq(dq, &popped, seq);
+                    }
+                    continue;
+                }
                 if (is_accum) {
                     uint32_t last_rseq = 0u;
                     uint32_t i = 0u;

@@ -261,6 +261,7 @@ SRCS=(
   oxn_attn
   oxn_hmx_dsa
   oxn_vtcm_draft
+  oxn_nemo_mxfp4
 )
 
 OBJS=()

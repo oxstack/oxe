@@ -8446,5 +8446,45 @@ mod tests {
         for (a, b) in y_rm.iter().zip(y_tr.iter()) {
             assert_eq!((2.0 * a).to_bits(), b.to_bits());
         }
+
+        // Duplicate dst_idx within the same expert's 32-row chunk under Y_ACCUM.
+        let routes = [
+            crate::NemoMxfp4Route {
+                src_idx: 0,
+                dst_idx: 0,
+                weight: 0.25,
+                reserved: 0,
+            },
+            crate::NemoMxfp4Route {
+                src_idx: 0,
+                dst_idx: 0,
+                weight: 0.50,
+                reserved: 0,
+            },
+        ];
+        let dup_desc = crate::NemoMxfp4Desc { m_rows: 2, ..desc };
+        unsafe {
+            std::ptr::write_bytes(y_ptr, 0, k as usize * 4);
+            std::ptr::copy_nonoverlapping(
+                (&dup_desc as *const crate::NemoMxfp4Desc).cast::<u8>(),
+                d_ptr,
+                size_of::<crate::NemoMxfp4Desc>(),
+            );
+            std::ptr::copy_nonoverlapping(
+                routes.as_ptr().cast::<u8>(),
+                r_ptr,
+                routes.len() * size_of::<crate::NemoMxfp4Route>(),
+            );
+        }
+        let args_dup = crate::NemoMxfp4Args {
+            total_r: 2,
+            ..args_tr
+        };
+        emu.nemo_mxfp4_moe(0, &args_dup).unwrap();
+        let y_dup: Vec<f32> =
+            unsafe { std::slice::from_raw_parts(y_ptr.cast::<f32>(), k as usize) }.to_vec();
+        for (a, b) in y_rm.iter().zip(y_dup.iter()) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
     }
 }

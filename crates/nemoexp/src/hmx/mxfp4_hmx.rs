@@ -297,12 +297,12 @@ impl Mxfp4Sweep<'_> {
                     .lock()
                     .map_err(|_| "HMX mutex poisoned")?;
                 let ctx = &mut rt.ctx;
-                let res = self
-                    .layer
-                    .0
-                    .submit
-                    .install(move || ctx.nemo_mxfp4_moe(&args));
-                if res.is_err() && ctx.session_failed() {
+                let (res, failed) = self.layer.0.submit.install(move || {
+                    let res = ctx.nemo_mxfp4_moe(&args);
+                    let failed = res.is_err() && ctx.session_failed();
+                    (res, failed)
+                });
+                if failed {
                     FAILED.store(true, Ordering::Release);
                 }
                 res
