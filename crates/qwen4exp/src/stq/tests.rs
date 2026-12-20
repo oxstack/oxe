@@ -288,3 +288,57 @@ fn signed_zero_rows() {
         }
     }
 }
+
+#[cfg(qsa_asm)]
+#[test]
+fn packed_window_panels() {
+    if !std::arch::is_aarch64_feature_detected!("dotprod") {
+        return;
+    }
+    fn check<const M: usize>(seed: &mut u32, rate: Rate, tiles: usize) {
+        let mut bytes = vec![0; 1 + tiles * rate.tile()];
+        let w = &mut bytes[1..];
+        let mut q = vec![[0; 32]; tiles * 4 * M];
+        let mut factors = vec![0.; q.len()];
+        for case in 0..64 {
+            for tile in w.chunks_exact_mut(rate.tile()) {
+                tile.fill_with(|| random(seed));
+                for pair in tile[..8].as_chunks_mut::<2>().0 {
+                    // Keep half scales finite, including signed zero and subnormals.
+                    pair[1] &= 0xfb;
+                }
+                tile[..2].copy_from_slice(&[0u16, 0x8000, 1, 0x83ff][case % 4].to_le_bytes());
+            }
+            if case != 0 {
+                q.as_flattened_mut().fill_with(|| random(seed) as i8);
+            }
+            factors.fill_with(|| random(seed) as i8 as f32 / 128.);
+            factors[0] = [0., -0., f32::from_bits(1), -f32::from_bits(1)][case % 4];
+            let expected = Scratch::dots::<M, true>(rate, w, &q, &factors, M);
+            let actual = Scratch::dots::<M, false>(rate, w, &q, &factors, M);
+            assert_eq!(
+                actual.map(|v| v.map(f32::to_bits)),
+                expected.map(|v| v.map(f32::to_bits)),
+                "{rate:?} M={M} tiles={tiles} case={case}"
+            );
+        }
+    }
+    let mut seed = 49;
+    for rate in RATES {
+        for tiles in [4, 16] {
+            check::<1>(&mut seed, rate, tiles);
+            check::<4>(&mut seed, rate, tiles);
+            check::<8>(&mut seed, rate, tiles);
+        }
+    }
+    // Empty batches issue no calls. Every tail uses only complete panels.
+    for m in 0..=MAX_BATCH {
+        let mut covered = 0;
+        panels(m, |start, width| {
+            assert_eq!(start, covered);
+            assert!(matches!(width, 1 | 4 | 8));
+            covered += width;
+        });
+        assert_eq!(covered, m);
+    }
+}

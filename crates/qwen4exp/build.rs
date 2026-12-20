@@ -125,8 +125,10 @@ fn main() {
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     if use_asm {
         println!("cargo:rerun-if-changed=csrc/oxe_qwen4_stq.S");
+        println!("cargo:rerun-if-changed=csrc/oxe_qwen4_stq_rows.S");
         cc::Build::new()
             .file(csrc.join("oxe_qwen4_stq.S"))
+            .file(csrc.join("oxe_qwen4_stq_rows.S"))
             .compile("oxe_qwen4_stq");
     }
     let all = graph_object(&prod, &csrc, use_asm, false);
