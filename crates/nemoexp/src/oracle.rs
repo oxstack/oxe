@@ -232,6 +232,29 @@ pub(crate) struct Oracle {
     advised_head: usize,
 }
 
+/// Worst-case memory (in bytes) retained by an enabled oracle runtime:
+/// oracle tables, page-rounded ready speculative images, and one in-flight
+/// read + conversion/ring staging window.
+pub(crate) fn reserved_bytes(
+    shape: Shape,
+    n_moe: usize,
+    horizon: usize,
+    max_ready: usize,
+    with_worker: bool,
+) -> u64 {
+    let tables = Oracle::estimate_bytes(n_moe, shape.experts, horizon) as u64;
+    if !with_worker {
+        return tables;
+    }
+    let stride = (shape.latent * shape.hidden / 32 * 34) as u64;
+    let ready_stride = stride.next_multiple_of(4096);
+    let ready = max_ready as u64 * ready_stride;
+    // One in-flight read (`ring::Reads` + scale/interleave conversion + pack buffer)
+    // plus io_uring ring/page-rounding headroom.
+    let staging = 3 * ready_stride + (1 << 20);
+    tables + ready + staging
+}
+
 impl Oracle {
     pub(crate) fn new(moe_blocks: &[usize], n_experts: usize, horizon: usize) -> Result<Self> {
         let horizon = horizon.clamp(MIN_HORIZON, MAX_HORIZON);
@@ -285,6 +308,20 @@ impl Oracle {
         Ok(oracle)
     }
 
+    /// Exact memory owned by an `Oracle` with the given dimensions, in bytes.
+    pub(crate) fn estimate_bytes(n_moe: usize, n_experts: usize, horizon: usize) -> usize {
+        let horizon = horizon.clamp(MIN_HORIZON, MAX_HORIZON);
+        let seen_len = n_moe * horizon * n_experts;
+        let trans_len = seen_len * TRANS_WIDTH;
+        let tok_len = TOKEN_SLOTS * n_moe * TOKEN_WIDTH;
+        std::mem::size_of::<Self>()
+            + trans_len * std::mem::size_of::<u32>()
+            + seen_len * std::mem::size_of::<u16>()
+            + tok_len * std::mem::size_of::<u32>()
+            + TOKEN_SLOTS * std::mem::size_of::<u32>()
+            + TOKEN_SLOTS * std::mem::size_of::<u16>()
+    }
+
     /// Total memory owned by the Oracle tables and inline state, in bytes.
     #[cfg(test)]
     pub(crate) fn memory_bytes(&self) -> usize {
@@ -294,6 +331,11 @@ impl Oracle {
             + self.tok_entries.len() * std::mem::size_of::<u32>()
             + self.tok_tags.len() * std::mem::size_of::<u32>()
             + self.tok_seen.len() * std::mem::size_of::<u16>()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn step_tokens(&self) -> &[u32] {
+        &self.step_tokens[..self.step_tokens_len]
     }
 
     #[inline]
@@ -966,10 +1008,16 @@ mod tests {
         let moe_blocks: Vec<usize> = (0..28).collect();
         let oracle = Oracle::new(&moe_blocks, 512, MAX_HORIZON).unwrap();
         let bytes = oracle.memory_bytes();
+        assert_eq!(bytes, Oracle::estimate_bytes(28, 512, MAX_HORIZON));
         assert!(
             bytes < 4 * 1024 * 1024,
             "oracle memory {bytes} bytes must stay < 4 MiB"
         );
+        let tables_only = reserved_bytes(crate::NANO, 28, MAX_HORIZON, 16, false);
+        assert_eq!(tables_only, bytes as u64);
+        let with_worker = reserved_bytes(crate::NANO, 28, MAX_HORIZON, 16, true);
+        let stride = (crate::NANO.latent * crate::NANO.hidden / 32 * 34) as u64;
+        assert!(with_worker >= bytes as u64 + 16 * stride + 3 * stride);
     }
 
     #[test]

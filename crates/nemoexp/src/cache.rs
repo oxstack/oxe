@@ -674,11 +674,15 @@ impl Cache {
             Mode::Auto => self.stq_exceeds_budget(),
         }
     }
-    pub(crate) fn configure_oracle(
+    pub(crate) fn disable_oracle(&mut self) {
+        self.oracle = None;
+    }
+    pub(crate) fn configure_oracle_with_ready(
         &mut self,
         mode: crate::engine::overlap::Mode,
         horizon: usize,
         blocks: &[(crate::descriptor::Block, crate::weights::Weights)],
+        max_ready: usize,
     ) -> Result<()> {
         if mode == crate::engine::overlap::Mode::Off {
             self.oracle = None;
@@ -691,8 +695,7 @@ impl Cache {
             .filter(|(_, (_, w))| !w.experts.is_empty())
             .map(|(b, _)| b)
             .collect();
-        let with_worker = self.stq.is_none();
-        let max_ready = crate::oracle::MAX_READY_SLOTS.min(self.capacity.max(1));
+        let with_worker = self.stq.is_none() && max_ready > 0;
         #[cfg(target_os = "linux")]
         let io_mask = if with_worker {
             crate::affinity::Mask::io()?

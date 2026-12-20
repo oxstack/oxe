@@ -2651,6 +2651,7 @@ impl Graph {
     ) -> Result<Batch> {
         self.stats.prefilling = false;
         let mut streams = self.embed(tokens)?;
+        cache.oracle_begin_step(tokens, &self.shared.plan.blocks, &mut self.stats);
         self.layers_inner(
             cache,
             0..40,
