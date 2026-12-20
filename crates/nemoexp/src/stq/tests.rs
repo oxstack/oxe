@@ -1988,10 +1988,9 @@ pub(crate) fn metal_fixture<'a>(
             for (j, tile) in mat.chunks_exact_mut(n * (rate.bytes() + 2)).enumerate() {
                 for scale in tile[..2 * n].as_chunks_mut::<2>().0 {
                     let sign = if n == 1 && (j / 6) % 2 != 0 { -1. } else { 1. };
-                    scale.copy_from_slice(
-                        &f16::from_f32(sign * (1. + (scale[0] % 16) as f32 / 16.) / 4096.)
-                            .to_le_bytes(),
-                    );
+                    let seed = scale[0];
+                    *scale =
+                        f16::from_f32(sign * (1. + (seed % 16) as f32 / 16.) / 4096.).to_le_bytes();
                 }
             }
         }
