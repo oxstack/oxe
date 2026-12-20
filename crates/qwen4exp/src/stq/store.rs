@@ -48,12 +48,23 @@ impl Checksum {
 const HEADER: usize = 48;
 const COUNT: usize = LAYERS * EXPERTS;
 
-#[derive(Clone, Copy)]
 enum Plan {
     Fixed(Rate),
     Mixed,
+    Indexed(Vec<(Rate, usize)>),
 }
 impl Plan {
+    // Offsets include the one-byte-per-expert index. A sentinel ends the last record.
+    fn indexed(rates: &[Rate]) -> Self {
+        let mut offset = rates.len();
+        let mut rows = Vec::with_capacity(rates.len() + 1);
+        for &rate in rates {
+            rows.push((rate, offset));
+            offset += record_bytes(rate);
+        }
+        rows.push((Rate::Two, offset));
+        Self::Indexed(rows)
+    }
     fn parse(name: &str) -> Result<Self, String> {
         match name {
             "2.0" => Ok(Self::Fixed(Rate::Two)),
@@ -63,16 +74,24 @@ impl Plan {
             _ => Err("expected 2.0, 2.25, 2.5 or 3.0".into()),
         }
     }
-    // Even and odd expert IDs form a fixed-size pair, including in mixed files.
-    fn index(self, key: usize) -> (Rate, usize) {
+    // Legacy plans use fixed-size pairs. Indexed offsets include the rate table.
+    fn index(&self, key: usize) -> (Rate, usize) {
         let (a, b) = match self {
-            Self::Fixed(r) => (r, r),
+            Self::Indexed(rows) => return rows[key],
+            Self::Fixed(r) => (*r, *r),
             Self::Mixed => (Rate::Two, Rate::TwoAndHalf),
         };
         let offset = (key / 2 * (a.tile() + b.tile()) + key % 2 * a.tile()) * (3 * MATRIX / 512);
         (if key.is_multiple_of(2) { a } else { b }, offset)
     }
-    fn header(self, format: Format, id: [u8; 32]) -> [u8; HEADER] {
+    fn prefix(&self, format: Format, id: [u8; 32]) -> Vec<u8> {
+        let mut bytes = self.header(format, id).to_vec();
+        if let Self::Indexed(rows) = self {
+            bytes.extend(rows[..rows.len() - 1].iter().map(|r| r.0 as u8));
+        }
+        bytes
+    }
+    fn header(&self, format: Format, id: [u8; 32]) -> [u8; HEADER] {
         let mut h = [0; HEADER];
         h[..8].copy_from_slice(match format {
             Format::V1 => b"OXQSTQ1\0",
@@ -80,12 +99,22 @@ impl Plan {
         });
         h[8] = format as u8;
         h[9] = match self {
-            Self::Fixed(r) => r as u8,
+            Self::Indexed(_) => 10,
+            Self::Fixed(r) => *r as u8,
             Self::Mixed => 9,
         };
         h[16..].copy_from_slice(&id);
         h
     }
+}
+
+pub(super) fn record_bytes(rate: Rate) -> usize {
+    rate.tile() * (3 * MATRIX / 512)
+}
+pub(super) const OVERHEAD: usize = HEADER + 32;
+
+pub(crate) fn checkpoint(weights: &Weights) -> Result<[u8; 32], String> {
+    fingerprint(weights.files.iter().map(|f| f.file())).map_err(err)
 }
 
 fn fingerprint<'a>(files: impl Iterator<Item = &'a File>) -> io::Result<[u8; 32]> {
@@ -170,7 +199,28 @@ pub fn pack(model: &Path, output: &Path, rate: &str) -> Result<(), String> {
 pub fn pack_format(model: &Path, output: &Path, rate: &str, format: Format) -> Result<(), String> {
     let plan = Plan::parse(rate)?;
     let weights = Weights::open(model)?;
-    let id = fingerprint(weights.files.iter().map(|f| f.file())).map_err(err)?;
+    write_pack_identified(&weights, output, format, plan, checkpoint(&weights)?)
+}
+
+pub fn pack_profile(
+    model: &Path,
+    output: &Path,
+    path: &Path,
+    target: Option<f64>,
+) -> Result<(), String> {
+    let weights = Weights::open(model)?;
+    let id = checkpoint(&weights)?;
+    let rates = super::profile_rates(path, id, target)?;
+    write_pack_identified(&weights, output, Format::V2, Plan::indexed(&rates), id)
+}
+
+fn write_pack_identified(
+    weights: &Weights,
+    output: &Path,
+    format: Format,
+    plan: Plan,
+    id: [u8; 32],
+) -> Result<(), String> {
     let mut tmp =
         tempfile::NamedTempFile::new_in(output.parent().unwrap_or(Path::new("."))).map_err(err)?;
     let mut hash = Checksum::new(format);
@@ -178,7 +228,7 @@ pub fn pack_format(model: &Path, output: &Path, rate: &str, format: Format) -> R
         hash.update(data);
         tmp.write_all(data).map_err(err)
     };
-    write(&plan.header(format, id))?;
+    write(&plan.prefix(format, id))?;
     let mut values = vec![0.; MATRIX];
     let mut gate = if format == Format::V2 {
         vec![0.; MATRIX]
@@ -232,6 +282,20 @@ fn validate(data: &[u8], id: [u8; 32], count: usize) -> Result<(Plan, Format), S
         5 => Plan::Fixed(Rate::TwoAndHalf),
         6 => Plan::Fixed(Rate::Three),
         9 => Plan::Mixed,
+        10 if h[8] == 2 => {
+            let rates = data
+                .get(HEADER..HEADER + count)
+                .ok_or("short STQ index")?
+                .iter()
+                .map(|b| match b {
+                    4 => Ok(Rate::Two),
+                    5 => Ok(Rate::TwoAndHalf),
+                    6 => Ok(Rate::Three),
+                    _ => Err("invalid STQ index"),
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            Plan::indexed(&rates)
+        }
         _ => return Err("unknown STQ rate".into()),
     };
     let format = match h[8] {
@@ -247,7 +311,7 @@ fn validate(data: &[u8], id: [u8; 32], count: usize) -> Result<(Plan, Format), S
         return Err("incorrect STQ length".into());
     }
     let mut hash = Checksum::new(format);
-    hash.update(h);
+    hash.update(&data[..HEADER + plan.index(0).1]);
     // V1 accepts +0 only among signed zeros. V2 requires finite nonzero scales.
     for key in 0..count {
         let (rate, start) = plan.index(key);
@@ -394,9 +458,8 @@ impl Sidecar {
         let size = meta.len();
         if !meta.is_file()
             || size > isize::MAX as u64
-            || !["2.0", "2.25", "2.5", "3.0"]
-                .iter()
-                .any(|r| size == (HEADER + Plan::parse(r).unwrap().index(count).1 + 32) as u64)
+            || size < (OVERHEAD + count * record_bytes(Rate::Two)) as u64
+            || size > (OVERHEAD + count * (1 + record_bytes(Rate::Three))) as u64
         {
             return Err("invalid STQ file size".into());
         }
@@ -644,10 +707,61 @@ mod tests {
             }
         }
         side.enable(true);
-        check_wide(&side, format);
+        check_wide(&side, format, 2);
     }
 
-    fn check_wide(side: &Sidecar, format: Format) {
+    #[test]
+    fn indexed_pack_roundtrip() {
+        let file = tempfile::tempfile().unwrap();
+        let id = fingerprint([&file].into_iter()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let side = Sidecar {
+            files: Some(Ok(vec![file])),
+            sibling: dir.path().join("mixed.oxstq"),
+            ..Default::default()
+        };
+        let rates = [Rate::Three, Rate::Two, Rate::TwoAndHalf];
+        let plan = Plan::indexed(&rates);
+        let mut bytes = plan.prefix(Format::V2, id);
+        assert_eq!(&bytes[HEADER..], &[6, 4, 5]);
+        // Pack a four-row group per projection, repeating it to full geometry.
+        for rate in rates {
+            let values = |n| {
+                (0..n)
+                    .map(|i| ((i * 31 % 79) as f32 - 39.) / 1024.)
+                    .collect::<Vec<_>>()
+            };
+            let pair = pack_matrix(
+                Format::V2,
+                rate,
+                &mut values(2 * N_EMBD),
+                N_EMBD,
+                Some(&mut values(2 * N_EMBD)),
+            )
+            .unwrap();
+            let down =
+                pack_matrix(Format::V2, rate, &mut values(4 * FF_EXP), FF_EXP, None).unwrap();
+            bytes.extend(pair.repeat(FF_EXP / 2));
+            bytes.extend(down.repeat(N_EMBD / 4));
+        }
+        bytes.extend_from_slice(blake3::hash(&bytes).as_bytes());
+        assert_eq!(
+            bytes.len(),
+            budget(&mut rates.clone(), vec![], None).unwrap()
+        );
+        for pos in [HEADER, HEADER + 3 + 10, bytes.len() - 1] {
+            bytes[pos] ^= 1;
+            assert!(validate(&bytes, id, 3).is_err());
+            bytes[pos] ^= 1;
+        }
+        std::fs::write(&side.sibling, bytes).unwrap();
+        side.resolve(None, 2, 3).unwrap();
+        side.enable(true);
+        check_wide(&side, Format::V2, 3);
+    }
+
+    fn check_wide(side: &Sidecar, format: Format, count: usize) {
+        let third = if count == 3 { 2 } else { -1 };
         use crate::stq::tests::ALLOCS;
         let x: Vec<f32> = (0..MAX_BATCH * N_EMBD)
             .map(|i| ((i * 37 % 257) as f32 - 128.) / 128.)
@@ -655,9 +769,9 @@ mod tests {
         let ids: Vec<i32> = (0..MAX_BATCH)
             .flat_map(|i| {
                 if i % 2 == 0 {
-                    [1, 0, -1, -1, -1, -1, -1, -1]
+                    [1, 0, third, -1, -1, -1, -1, -1]
                 } else {
-                    [-1, 0, -1, 1, -1, -1, -1, -1]
+                    [-1, 0, third, 1, -1, -1, -1, -1]
                 }
             })
             .collect();
@@ -691,21 +805,21 @@ mod tests {
         };
         let mut expected = vec![f32::NAN; MAX_BATCH * STRIDE];
         for (i, row) in expected.as_chunks_mut::<STRIDE>().0.iter_mut().enumerate() {
-            assert_eq!(run(i, 1, 1, row), 2);
+            assert_eq!(run(i, 1, 1, row), count);
         }
         assert!(expected.iter().all(|v| v.is_finite()));
         assert!(expected.iter().any(|v| *v != 0.));
         for n in [1, 4, 15, 16, 24, 25, 64] {
             let mut actual = vec![f32::NAN; n * STRIDE];
             let passes = run(0, n, 2, &mut actual);
-            assert_eq!(passes, 2);
+            assert_eq!(passes, count);
             assert!(actual
                 .iter()
                 .zip(&expected)
                 .all(|(a, b)| a.to_bits() == b.to_bits()));
             println!(
                 "{format:?} B={n}: {} single passes, {passes} grouped",
-                2 * n
+                count * n
             );
         }
     }

@@ -24,6 +24,27 @@ Strict prompt prefill can populate the native CPU expert arena. Before scanning 
 
 Leaving STQ decode discards the mapping’s resident pages with `MADV_DONTNEED`. Strict and turbo can then refill the original CPU arena on demand. The first strict turn may need to reread expert records. Accelerator-owned rpcmem slots remain separate.
 
+## Profile and budget the routed weights
+
+On an AArch64 inference host, run the survey with the first GGUF shard. It opens the normal CPU expert cache and may build its R4 sidecar. Use a new output path. The vocabulary audit and packer also work on x86-64.
+
+```sh
+cargo run --release --locked -p qwen4exp --bin qwen4_xray -- --vocab-only model.gguf
+cargo run --release --locked -p qwen4exp --bin qwen4_xray -- model.gguf --out profile.json
+cargo run --release --locked -p qwen4exp --bin qwen4-stq-pack -- \
+  --format oxqstq2 model.gguf model.oxstq --xray-profile profile.json --target-gb 11.5
+```
+
+The profiler clears the graph between prompts and records normalized top-eight router weights for every input token across 40 layers. The Nemo v1 profile uses `layers[].layer` and `experts[].expert_id`, category masses, keep and foreign mass, hits, distinct positive-mass prompts, bucket and bpw. The checkpoint field contains the sidecar SHA-256 fingerprint. The vocabulary breakdown uses the shared tokenizer classifier and leaves every token available.
+
+Use `--prompts-json atlas.json` to replace the built-in prompts. Each JSON key maps to an array of nonempty strings. The protected categories are `en_everyday` (including cooking and childcare), `en_world`, `no_general`, `nordic_eu` and `coding`. The comparison groups are `cjk`, `arabic` and `other_nonlatin`.
+
+* Any positive protected mass gives High (3.0 bpw), including multilingual experts.
+* ForeignSpecialist (2.0 bpw) requires all protected categories to be sampled, zero protected mass, at least three hits across two prompts and at least one unit of mass.
+* SafeUnknown (2.5 bpw) covers the remainder, including unobserved experts. All 10,240 experts remain present.
+
+Omit `--target-gb` to use the recommendations unchanged. The optional decimal GB limit covers the complete sidecar file only. Process RSS also depends on dense weights, context and caches. Each High to 2.5 demotion saves exactly 196,608 bytes. The packer stops as soon as the file fits, choosing the smallest (keep mass, hits, prompts, layer, expert) first. It rejects a budget below the protected floor. Profile mode replaces the positional rate and requires OXQSTQ2. Evaluate output quality on your workload before deploying.
+
 ## OXQSTQ1 layout
 
 The 48-byte header contains eight bytes `OXQSTQ1\0` (a final NUL), version byte 1, rate byte 4/9/5/6 respectively, six reserved zero bytes and a SHA-256 fingerprint. Hash the four dimensions (40, 256, 2048, 512) as little-endian u64s followed by each shard's little-endian u64 length and full contents in loader order. The final 32 bytes are SHA-256 over the header and all records. Cold validation reads all source shards and the sidecar once.
@@ -32,7 +53,7 @@ Records are in layer, expert, gate/up/down order. In mixed files even expert IDs
 
 ## OXQSTQ2 layout
 
-The header uses `OXQSTQ2\0` and version 2. The model fingerprint stays SHA-256. The final 32 bytes contain BLAKE3 over the header and all records. Rates, record offsets, tile sizes and total bytes match v1.
+The header uses `OXQSTQ2\0` and version 2. The model fingerprint stays SHA-256. The final 32 bytes contain BLAKE3 over the header and all records. Positional rates retain the v1 offsets and sizes. Profile packs use header rate byte 10 and add a 10,240-byte layer-major index immediately after the header. Each byte gives twice the nominal bpw (4, 5 or 6). Record offsets follow from cumulative tile sizes. BLAKE3 covers the index too. Older readers reject this new rate code.
 
 Gate and up alternate by row within the first two matrices of each record, starting with gate. A four-row dot produces two gate/up pairs. The callback writes `silu(gate) * up` directly into 512 FP32 values per token. Down retains the v1 input rotation and dense layout. SwiGLU has no hard negative cutoff, so every channel contributes.
 
@@ -40,7 +61,7 @@ All three matrices use finite nonzero signed FP16 scales. The packer alternates 
 
 ## Routed weight footprint
 
-The 40 × 256 × 3 × 2048 × 512 weights total 32,212,254,720 values. Scales cost 0.125 bpw. The file adds 80 bytes to the payload. The uniform Q4_K baseline uses 144 bytes per 256 weights (16.875 GiB). Uniform IQ4_XS uses 136 bytes (15.9375 GiB) or 140 bytes after the existing LUT4 transcode (16.40625 GiB).
+The 40 × 256 × 3 × 2048 × 512 weights total 32,212,254,720 values. Scales cost 0.125 bpw. Positional packs add 80 bytes to the payload and indexed packs add 10,320 bytes. The uniform Q4_K baseline uses 144 bytes per 256 weights (16.875 GiB). Uniform IQ4_XS uses 136 bytes (15.9375 GiB) or 140 bytes after the existing LUT4 transcode (16.40625 GiB).
 
 | Nominal bpw | Effective bpw | File bytes | Payload GiB | GiB saved vs Q4_K | GiB saved vs LUT4 |
 |---:|---:|---:|---:|---:|---:|
