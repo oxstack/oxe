@@ -323,7 +323,8 @@ kernel void step_tiles(device Pick *picks,device const uint *counts,
 // One aligned load covers eight K values in both R4 rows. Each 2048-wide
 // gate/up row has eight 256-value blocks. Keep unpack4's final half rounding.
 inline void step_r4_pair(device const uchar *w,uint n,uint k,thread half4 (&v)[2][2]) {
-    constexpr char lut[]={-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113};
+    // Each lane owns eight adjacent K values in a 256-value block.
+    float level=iq4_level(k/8);
     w+=(n/4*8+k/256)*560;
     uint sub=k%256/32;
     uint2 bits=*(device const uint2 *)(w+48+sub*64+k%32/8*16+n%2*8);
@@ -332,7 +333,7 @@ inline void step_r4_pair(device const uchar *w,uint n,uint k,thread half4 (&v)[2
         float d=((device const float *)w)[i]*char(w[16+sub*4+i]);
         for(uint h=0;h<2;++h) {
             uchar4 c=as_type<uchar4>((bits[h]>>(r*4))&0x0f0f0f0fu);
-            v[r][h]=half4(d*float4(lut[c.x],lut[c.y],lut[c.z],lut[c.w]));
+            v[r][h]=half4(d*iq4_lookup(level,c));
         }
     }
 }
@@ -370,8 +371,24 @@ inline void step_pair(device const uchar *w,uint n,uint k,uint width,thread half
     uint r=n%8,j=k%256/8;
     w+=(n/8*(width/256)+k/256)*(Q==4 ? 1152 : 1408);
     uint4 code=step_codes<Q,uint4>(w+128+j%4*64+r*8,j);
-    step_unpack(w,r,j,code.xy,v[0]);
-    step_unpack(w,r+1,j,code.zw,v[1]);
+    // Each stripe starts at an even channel. Fetch both channels'
+    // scale and minimum together, sharing the packed high bits.
+    auto a=w+32+j/4*12+r%4;
+    uint2 sc=uint2(*(device const uchar2 *)a);
+    uint2 bias=uint2(*(device const uchar2 *)(a+4));
+    if(r<4) {
+        sc&=63;
+        bias&=63;
+    } else {
+        uint2 hi=uint2(*(device const uchar2 *)(a+8));
+        sc=(hi&15)|((sc>>6)<<4);
+        bias=(hi>>4)|((bias>>6)<<4);
+    }
+    auto scales=(device const half2 *)w;
+    float2 d=float2(scales[r/2])*float2(sc);
+    float2 m=float2(scales[4+r/2])*float2(bias);
+    for(uint i=0;i<2;++i) for(uint h=0;h<2;++h)
+        v[i][h]=half4(d[i]*float4(as_type<uchar4>(code[2*i+h]))-m[i]);
 }
 
 // Specialize common route counts so the K loop has no per-token
