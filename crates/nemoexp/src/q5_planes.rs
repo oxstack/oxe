@@ -978,6 +978,7 @@ mod tests {
             planes.err1_l2.len() as f64 * 4.0 / 1e6
         );
         // Interleaved 1T 16K-row kernel comparison.
+        #[cfg(nemo_block_asm)]
         {
             let test_tiles = 4096usize;
             let x0: Batch = vec![(0..cols).map(|i| (i as f32 * 0.01).sin()).collect()];
@@ -1002,7 +1003,6 @@ mod tests {
                 }
                 black_box(&out_q5);
                 t5.push(t.elapsed().as_secs_f64() * 1000.0);
-                #[cfg(nemo_block_asm)]
                 {
                     unsafe extern "C" {
                         fn nemo_q5_41_hi_m1_tiles(
