@@ -299,7 +299,11 @@ impl Qwen4SpecCost {
         }
         static PROFILE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *PROFILE.get_or_init(|| {
-            metal_step_enabled() && std::env::var("OXE_METAL_STEP_PROFILE").as_deref() == Ok("1")
+            metal_step_enabled()
+                && matches!(
+                    std::env::var("OXE_METAL_STEP_PROFILE").as_deref(),
+                    Ok("1" | "isolated")
+                )
         }) {
             eprintln!("metal_step_mtp_ms {wall_ms:.6}");
         }

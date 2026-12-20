@@ -706,7 +706,7 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
             assert(cmd.status==MTLCommandBufferStatusCompleted);
             unsigned distinct=8+(rows-1)*spacing;
             unsigned groups=rows>=2 ? 4 : 1;
-            unsigned expectedGrid[]={256/groups,distinct,1,rows==4 ? 512u : 1024/groups,distinct,1};
+            unsigned expectedGrid[]={256/groups,distinct,1,1024/groups,distinct,1};
             assert(!memcmp(grid.contents,expectedGrid,sizeof(expectedGrid)));
             auto refPick=static_cast<unsigned *>(oracle.contents);
             auto pick=static_cast<unsigned *>(picks.contents);
@@ -725,6 +725,93 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
                 }
             }
             for(unsigned i=0;i<routes;++i) assert(seen[i]);
+        }
+        // Compare every live channel of each routed panel specialization
+        // with the original two projections and FP32 swish dispatch.
+        opt.preprocessorMacros=@{};
+        auto standard=[dev newLibraryWithSource:[NSString stringWithUTF8String:src] options:opt error:&err];
+        if(!standard) { NSLog(@"%@",err); return 1; }
+        for(auto panels:{standard,lib}) for(unsigned format:{4,23}) {
+            unsigned block=format==23 ? 560 : 1152;
+            auto weights=buffer(2*block*(format==23 ? 1024 : 512)/4);
+            auto raw=static_cast<unsigned char *>(weights.contents);
+            for(unsigned i=0;i<weights.length;i+=block) {
+                for(unsigned j=0;j<block;++j) raw[i+j]=rng();
+                if(format==23) {
+                    for(unsigned j=0;j<4;++j)
+                        reinterpret_cast<float *>(raw+i)[j]=(1+rng()%8)*1.e-6f;
+                } else {
+                    for(unsigned j=0;j<16;++j)
+                        reinterpret_cast<__fp16 *>(raw+i)[j]=(1+rng()%8)*1.e-4f;
+                }
+            }
+            auto gate=buffer(64*512),up=buffer(64*512),product=buffer(64*512);
+            auto desc=static_cast<unsigned *>(tiles.contents);
+            auto pipeline=[&](NSString *name) {
+                auto pipe=[dev newComputePipelineStateWithFunction:[panels newFunctionWithName:name] error:nil];
+                assert(pipe);
+                return pipe;
+            };
+            auto pair=pipeline(format==23 ? @"qwen_pair_iq4" : @"qwen_pair4");
+            auto fused=pipeline([NSString stringWithFormat:@"qwen_swiglu%u",format]);
+            auto swish=pipeline(@"qwen_swish");
+            for(unsigned live:{1,16,17,32,33,48,49,64}) {
+                desc[0]=0;
+                for(unsigned j=0;j<64;++j) desc[j+1]=j<live ? (j*13)%200 : UINT_MAX;
+                memset(product.contents,0xff,product.length);
+                auto cmd=[queue commandBuffer];
+                auto enc=[cmd computeCommandEncoder];
+                for(auto pipe:{pair,fused}) {
+                    [enc setComputePipelineState:pipe];
+                    unsigned index=0,rows=25;
+                    for(auto b:{weights,q,pipe==pair ? gate : product,up,tiles})
+                        [enc setBuffer:b offset:0 atIndex:index++];
+                    [enc setBytes:&rows length:4 atIndex:5];
+                    [enc dispatchThreadgroups:MTLSizeMake(16,1,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+                }
+                [enc setComputePipelineState:swish];
+                [enc setBuffer:gate offset:0 atIndex:0];
+                [enc setBuffer:up offset:0 atIndex:1];
+                [enc dispatchThreadgroups:MTLSizeMake(256,1,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+                [enc endEncoding];
+                [cmd commit]; [cmd waitUntilCompleted];
+                assert(cmd.status==MTLCommandBufferStatusCompleted);
+                assert(!memcmp(product.contents,gate.contents,live*512*4));
+                auto values=static_cast<float *>(product.contents);
+                assert(std::all_of(values,values+live*512,[](float v){return std::isfinite(v);}));
+                assert(std::any_of(values,values+live*512,[](float v){return v!=0;}));
+            }
+        }
+        puts("Fused Q4_K and IQ4_XS SwiGLU matched all four prefill tile sizes");
+        // FFN prefill must publish both the updated four-stream residual
+        // and its normalization exactly as the two-dispatch path does.
+        {
+            constexpr unsigned rows=17, words=rows*8192;
+            auto res=buffer(words),ref=buffer(words),gamma=buffer(8192),inj=buffer(rows*4);
+            auto norm=buffer(words),baseline=buffer(words);
+            for(auto b:{res,gamma,inj}) {
+                auto data=static_cast<float *>(b.contents);
+                for(unsigned i=0;i<b.length/4;++i) data[i]=(int(rng()%2001)-1000)*.001f;
+            }
+            memcpy(ref.contents,res.contents,res.length);
+            auto cmd=[queue commandBuffer];
+            auto enc=[cmd computeCommandEncoder];
+            auto launch=[&](NSString *name,std::initializer_list<Buffer> args,unsigned groups) {
+                auto pipe=[dev newComputePipelineStateWithFunction:[standard newFunctionWithName:name] error:nil];
+                assert(pipe);
+                [enc setComputePipelineState:pipe];
+                unsigned i=0;
+                for(auto b:args) [enc setBuffer:b offset:0 atIndex:i++];
+                [enc dispatchThreadgroups:MTLSizeMake(groups,1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+            };
+            launch(@"hc_post",{ref,q,inj},words/4/32);
+            launch(@"hc_norm",{ref,gamma,baseline},rows*4);
+            launch(@"step_post_norm",{res,q,inj,gamma,norm},rows*4);
+            [enc endEncoding];
+            [cmd commit]; [cmd waitUntilCompleted];
+            assert(cmd.status==MTLCommandBufferStatusCompleted);
+            assert(!memcmp(ref.contents,res.contents,res.length));
+            assert(!memcmp(baseline.contents,norm.contents,norm.length));
         }
         // Compare the fused path to the old gate + up + activation
         // sequence, including partial tiles and seven consecutive tiles.
@@ -1000,8 +1087,10 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
                     [enc setBuffer:b offset:0 atIndex:index++];
                 [enc setBytes:&bytes length:4 atIndex:index];
                 // Exercise the same SIMD widths as the indirect step dispatch.
-                unsigned groups=down && width==4 ? 2 : width>=2 ? 4 : 1;
-                [enc dispatchThreadgroups:MTLSizeMake(stride/2/groups,count,1)
+                bool quad=down && width>=2 && width<=4;
+                unsigned groups=quad ? 2 : width>=2 ? 4 : 1;
+                unsigned channels=quad ? 4 : 2;
+                [enc dispatchThreadgroups:MTLSizeMake(stride/channels/groups,count,1)
                      threadsPerThreadgroup:MTLSizeMake(32*groups,1,1)];
                 [enc endEncoding];
                 [cmd commit];
