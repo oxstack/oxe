@@ -282,6 +282,15 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_NEMO_W1_SIGMA_PRUNE", Kind::NonnegativeF32),
     ("OXE_NEMO_REGISTERED_IO", Kind::Bool01),
     ("OXE_NEMO_GDP_PREFIX", Kind::Bool01),
+    (
+        "OXE_NEMO_DRAFT_RESIDENT_K",
+        Kind::Word(&[
+            "off", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10",
+        ]),
+    ),
+    ("OXE_NEMO_DRAFT_RAW", Kind::Bool01),
+    ("OXE_NEMO_MISS_GATE", Kind::Word(&["off", "on", "auto"])),
+    ("OXE_NEMO_MISS_GATE_MAX_COLD", Kind::Uint(0, 10)),
     ("OXE_NEMO_MTP_MAX_DEPTH", Kind::Uint(1, 7)),
     ("OXE_NEMO_SAM_MAX_DRAFT", Kind::Uint(0, u64::MAX)),
     ("OXE_NEMO_LAST_LAYER_TAIL", Kind::Bool01),
@@ -293,6 +302,11 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_NEMO_ROUTE_TRACE", Kind::Any),
     ("OXE_NEMO_PREFILL_BATCH", Kind::Uint(8, 4096)),
     ("OXE_NEMO_ATTN_PREFETCH", Kind::Word(&["auto", "on", "off"])),
+    (
+        "OXE_NEMO_ORACLE_PREFETCH",
+        Kind::Word(&["auto", "on", "off"]),
+    ),
+    ("OXE_NEMO_ORACLE_HORIZON", Kind::Uint(1, 4)),
     (
         "OXE_QWEN4_ATTN_PREFETCH",
         Kind::Word(&["auto", "on", "off"]),
@@ -977,6 +991,32 @@ fn qwen4_stq_mode() {
         assert!(report.errors.is_empty() && report.warnings.is_empty());
     }
     assert_eq!(check("yes").errors.len(), 1);
+}
+
+#[test]
+fn nano_oracle_prefetch_settings() {
+    for mode in ["", "off", "auto", "on", " AUTO ", " On "] {
+        let report = check_env(&[("OXE_NEMO_ORACLE_PREFETCH".into(), mode.into())]);
+        assert!(report.errors.is_empty() && report.warnings.is_empty());
+    }
+    assert_eq!(
+        check_env(&[("OXE_NEMO_ORACLE_PREFETCH".into(), "maybe".into())])
+            .errors
+            .len(),
+        1
+    );
+    for horizon in ["", "1", "2", "3", "4", " 2 "] {
+        let report = check_env(&[("OXE_NEMO_ORACLE_HORIZON".into(), horizon.into())]);
+        assert!(report.errors.is_empty() && report.warnings.is_empty());
+    }
+    for bad in ["0", "5", "abc", "0x2"] {
+        assert_eq!(
+            check_env(&[("OXE_NEMO_ORACLE_HORIZON".into(), bad.into())])
+                .errors
+                .len(),
+            1
+        );
+    }
 }
 
 #[test]

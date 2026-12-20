@@ -4534,6 +4534,7 @@ fn stq_wide_charge_does_not_rebudget_the_retained_prefix() {
         cache,
         budget: 120 * SLOT,
         charged: 0,
+        oracle_charged: 0,
     };
     // Enough for the wide journal, but paying for the retained pages
     // a second time would make the post-shrink check fail.
@@ -4850,9 +4851,400 @@ fn attn_prefetch_stq_bits() {
     }
 }
 
+#[test]
+fn oracle_prefetch_bit_exact_greedy_sampled_and_hits() {
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    let sample_token = |logits: &[f32], state: &mut u64| -> u32 {
+        let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let weights: Vec<f32> = logits.iter().map(|&x| (x - max).exp()).collect();
+        let sum: f32 = weights.iter().sum();
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        let target = (*state as f64 / u64::MAX as f64) as f32 * sum;
+        let mut acc = 0.0f32;
+        for (i, &w) in weights.iter().enumerate() {
+            acc += w;
+            if acc >= target {
+                return i as u32;
+            }
+        }
+        (logits.len() - 1) as u32
+    };
+    let argmax = |logits: &[f32]| -> u32 {
+        logits
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .unwrap()
+            .0 as u32
+    };
+    for overlap in [false, true] {
+        let run = |mode, horizon, sampled: bool| {
+            let mut e = overlap_model(dir.path(), Q8, 100, 4, overlap);
+            {
+                let shared = e.shared();
+                let mut arena = shared.lock().unwrap();
+                arena
+                    .configure_oracle(mode, horizon, &shared.plan.blocks, shared.available)
+                    .unwrap();
+            }
+            let mut rng = 0x5EED_CAFE_u64;
+            let mut outputs = Vec::new();
+            let mut chosen = Vec::new();
+            // Repeated structured trajectory triggers token hotset + cross-layer transitions.
+            let trajectory = [1u32, 3, 2, 1, 3, 2, 1, 3, 2, 1, 3, 2];
+            for &tok in &trajectory {
+                let logits = e.decode(tok).unwrap();
+                let pick = if sampled {
+                    sample_token(&logits, &mut rng)
+                } else {
+                    argmax(&logits)
+                };
+                chosen.push(pick);
+                outputs.push(bits(&logits));
+            }
+            let saved = checkpoint(&e);
+            let s = &e.graph.stats;
+            let stats_line = e.stats();
+            if mode == Mode::On {
+                assert!(s.oracle_enqueued > 0, "expected oracle_enqueued > 0");
+                assert!(
+                    s.oracle_hits > 0,
+                    "expected oracle_hits > 0 on repeated trajectory (enqueued={}, evicted={})",
+                    s.oracle_enqueued,
+                    s.oracle_evicted_unused
+                );
+                assert!(stats_line.contains("oracle_enqueued="));
+                assert!(stats_line.contains("oracle_hits="));
+                assert!(stats_line.contains("oracle_evicted_unused="));
+                assert!(stats_line.contains("oracle_hit_rate="));
+            } else {
+                assert_eq!(s.oracle_enqueued, 0);
+                assert_eq!(s.oracle_hits, 0);
+                assert!(!stats_line.contains("oracle_enqueued="));
+            }
+            (outputs, chosen, saved)
+        };
+        for sampled in [false, true] {
+            let baseline = run(Mode::Off, 2, sampled);
+            for horizon in [1, 2, 4] {
+                assert!(
+                    baseline == run(Mode::On, horizon, sampled),
+                    "parity mismatch overlap={overlap} sampled={sampled} horizon={horizon}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn oracle_prefetch_burst_presweep_and_anti_thrash() {
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    let run_burst = |mode| {
+        let mut e = overlap_model(dir.path(), Q8, 100, 4, false);
+        {
+            let shared = e.shared();
+            let mut arena = shared.lock().unwrap();
+            arena
+                .configure_oracle(mode, 2, &shared.plan.blocks, shared.available)
+                .unwrap();
+        }
+        let mut results = Vec::new();
+        for _ in 0..3 {
+            let (toks, rows) = e.burst(1, &[3, 2, 4], 4).unwrap();
+            results.push((toks, rows.iter().map(bits).collect::<Vec<_>>()));
+        }
+        if mode == Mode::On {
+            assert!(e.graph.stats.oracle_enqueued > 0);
+        }
+        (results, checkpoint(&e))
+    };
+    assert!(run_burst(Mode::Off) == run_burst(Mode::On));
+
+    // Anti-thrash: prefetches never touch LFU counts/ages or evict resident slots.
+    let mut e = overlap_model(dir.path(), Q8, 100, 4, false);
+    e.decode(1).unwrap();
+    let shared = e.shared();
+    let mut arena = shared.lock().unwrap();
+    arena
+        .configure_oracle(Mode::On, 2, &shared.plan.blocks, shared.available)
+        .unwrap();
+    let before_profile = arena.cache.profile();
+    let before_resident = arena.cache.resident_count();
+    let mut stats = crate::stats::Stats::default();
+    // Run oracle_begin_step + oracle_after_route with cold ids that are not demanded.
+    arena
+        .cache
+        .oracle_begin_step(&[7], &shared.plan.blocks, &mut stats);
+    for (b, (block, _)) in shared.plan.blocks.iter().enumerate().take(40) {
+        if block.ffn == Ffn::Moe {
+            arena
+                .cache
+                .oracle_after_route(b, &[0, 1, 2, 3], &shared.plan.blocks, &mut stats);
+        }
+    }
+    // Second step for token 7 triggers cold prefetches without any demand submit.
+    arena
+        .cache
+        .oracle_begin_step(&[7], &shared.plan.blocks, &mut stats);
+    assert!(stats.oracle_enqueued > 0);
+    assert_eq!(arena.cache.profile(), before_profile);
+    // Shrinking clears queued/ready speculative entries without disturbing kept LFU slots.
+    arena.cache.shrink(90).unwrap();
+    assert_eq!(
+        arena.cache.resident_count(),
+        before_resident.min(arena.cache.limits()[0])
+    );
+    arena.cache.oracle_sync_stats(&mut stats);
+    assert!(stats.oracle_evicted_unused <= stats.oracle_enqueued);
+}
+
+#[test]
+fn oracle_prefetch_auto_gate() {
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    // 465 gives 464 slots after charging the oracle reservation, fitting all 448 trunk experts.
+    for slots in [100, 465] {
+        let mut e = overlap_model(dir.path(), Q8, slots, 2, false);
+        {
+            let shared = e.shared();
+            let mut arena = shared.lock().unwrap();
+            arena
+                .configure_oracle(Mode::Auto, 2, &shared.plan.blocks, shared.available)
+                .unwrap();
+        }
+        e.graph.stats.oracle_hit_streak = crate::oracle::AUTO_PAUSE_STREAK;
+        for &tok in &[1u32, 3, 2, 1, 3, 2] {
+            e.decode(tok).unwrap();
+        }
+        let s = &e.graph.stats;
+        if slots == 100 {
+            assert!(s.oracle_enqueued > 0);
+        } else {
+            assert_eq!(s.oracle_enqueued, 0);
+        }
+    }
+}
+
+#[test]
+fn oracle_arena_budget_accounts_for_worker_and_retains_charge() {
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    // Full Nano shape accounting on an arena with 120 slots: worker + tables + staging
+    // reserves ~20 slots and retains that charge across subsequent charge/release cycles.
+    let e = overlap_model(dir.path(), Q8, 100, 2, false);
+    let blocks = &e.shared().plan.blocks;
+    let n_moe = blocks
+        .iter()
+        .take(40)
+        .filter(|(_, w)| !w.experts.is_empty())
+        .count();
+    let probe = || Some(64u64 << 30);
+    let initial = 128u64 << 20;
+    let expected =
+        crate::oracle::reserved_bytes(NANO, n_moe, 2, crate::oracle::MAX_READY_SLOTS, true);
+    let mut arena = Arena {
+        prefill_scratch: Default::default(),
+        cache: Cache::init(NANO, 120, None, crate::cache::MtpSlots::Fixed(0)).unwrap(),
+        budget: 120 * SLOT + initial,
+        charged: initial,
+        oracle_charged: 0,
+    };
+    arena.configure_oracle(Mode::On, 2, blocks, probe).unwrap();
+    assert_eq!(arena.oracle_charged, expected);
+    assert_eq!(arena.charged, initial + expected);
+    let cap_after_oracle = arena.cache.capacity();
+    let max_allowed = ((arena.budget - arena.charged) / SLOT) as usize;
+    assert_eq!(cap_after_oracle, max_allowed);
+    assert!(cap_after_oracle < 120);
+
+    // Subsequent charge + release must retain the oracle reservation.
+    let extra = 10 * SLOT;
+    arena.charge(extra, probe).unwrap();
+    assert_eq!(arena.cache.capacity(), cap_after_oracle - 10);
+    arena.release(extra, probe);
+    assert_eq!(arena.cache.capacity(), cap_after_oracle);
+    assert_eq!(arena.oracle_charged, expected);
+
+    // Disabling oracle releases the reserved charge cleanly.
+    arena.configure_oracle(Mode::Off, 2, blocks, probe).unwrap();
+    assert_eq!(arena.oracle_charged, 0);
+    assert_eq!(arena.charged, initial);
+    assert_eq!(arena.cache.capacity(), 120);
+
+    // Under tight memory (only 8 slots above min 80), ready budget degrades cleanly.
+    let mut tight = Arena {
+        prefill_scratch: Default::default(),
+        cache: Cache::init(NANO, 88, None, crate::cache::MtpSlots::Fixed(0)).unwrap(),
+        budget: 88 * SLOT + initial,
+        charged: initial,
+        oracle_charged: 0,
+    };
+    tight.configure_oracle(Mode::On, 2, blocks, probe).unwrap();
+    assert!(tight.cache.capacity() >= 80);
+    assert!(tight.oracle_charged < expected);
+    assert!(tight.cache.capacity() as u64 * SLOT <= tight.budget - tight.charged);
+}
+
+#[test]
+fn oracle_prefetch_batched_sessions_and_mode_switch() {
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    let run = |mode| {
+        let mut s1 = overlap_model(dir.path(), Q8, 160, 4, false);
+        let shared = s1.shared();
+        let mut s2 = shared.new_session().unwrap();
+        {
+            let mut arena = shared.lock().unwrap();
+            arena
+                .configure_oracle(mode, 2, &shared.plan.blocks, shared.available)
+                .unwrap();
+        }
+        let mut results = Vec::new();
+        // Fresh batched workload before any single-session decode.
+        for pair in [[1u32, 3], [2, 4], [1, 3], [2, 4], [1, 3], [2, 4]] {
+            let rows = NemoSession::decode_batch(&mut [&mut s1, &mut s2], &pair).unwrap();
+            results.push(rows.iter().map(bits).collect::<Vec<_>>());
+            if mode == Mode::On {
+                let arena = shared.lock().unwrap();
+                let rt = arena.cache.oracle.as_ref().unwrap();
+                assert_eq!(rt.oracle.step_tokens(), &pair);
+            }
+        }
+        // Interleave single-session decode and batched decode; step_tokens must refresh each time.
+        results.push(vec![bits(&s1.decode(5).unwrap())]);
+        if mode == Mode::On {
+            let arena = shared.lock().unwrap();
+            let rt = arena.cache.oracle.as_ref().unwrap();
+            assert_eq!(rt.oracle.step_tokens(), &[5]);
+        }
+        let pair = [6u32, 7];
+        let rows = NemoSession::decode_batch(&mut [&mut s1, &mut s2], &pair).unwrap();
+        results.push(rows.iter().map(bits).collect::<Vec<_>>());
+        if mode == Mode::On {
+            let arena = shared.lock().unwrap();
+            let rt = arena.cache.oracle.as_ref().unwrap();
+            assert_eq!(rt.oracle.step_tokens(), &pair);
+            assert!(s1.graph.stats.oracle_enqueued > 0);
+            assert!(
+                s1.graph.stats.oracle_hits > 0,
+                "expected batched oracle_hits > 0 (enqueued={})",
+                s1.graph.stats.oracle_enqueued
+            );
+        }
+        (results, checkpoint(&s1), checkpoint(&s2))
+    };
+    assert!(run(Mode::Off) == run(Mode::On));
+}
+
+#[cfg(all(target_os = "linux", feature = "testkit"))]
+#[test]
+fn oracle_prefetch_stq_parity() {
+    use crate::stq::Format;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mini_oracle.stq");
+    let mut e = mini_stq_engine(&path, Format::Stq2);
+    e.attach_fast_stq(&path).unwrap();
+    let mut run = |mode| {
+        e.reset();
+        e.release_fast_stq_ring().unwrap();
+        e.begin_request();
+        e.set_fast_stq_decode(true);
+        {
+            let shared = e.shared();
+            let mut arena = shared.lock().unwrap();
+            arena
+                .configure_oracle(mode, 2, &shared.plan.blocks, shared.available)
+                .unwrap();
+        }
+        let mut outputs = Vec::new();
+        for &tok in &[1u32, 1, 1, 1] {
+            outputs.push(bits(&e.decode(tok).unwrap()));
+        }
+        (outputs, checkpoint(&e))
+    };
+    let baseline = run(Mode::Off);
+    assert!(baseline == run(Mode::On));
+}
+
 #[cfg(test)]
 pub(crate) fn attn_prefetch_fixture() -> (Arc<NemoShared>, Shape) {
     let dir = tempfile::tempdir().unwrap();
     write_st(dir.path(), fixtures().0);
     (overlap_model(dir.path(), Q8, 100, 2, false).shared(), S)
+}
+
+#[test]
+fn resident_draft_never_loads_or_evicts() {
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    for k in [0, 4, 10] {
+        let mut e = partitioned_model(dir.path(), 80, crate::cache::MtpSlots::Fixed(16));
+        e.graph.stats.draft_resident = Some(k);
+        e.prefill(&[1, 2, 3]).unwrap();
+        let shared = e.shared();
+        let mut arena = shared.lock().unwrap();
+        let cache = &mut arena.cache;
+        for warm in [false, true] {
+            if warm {
+                for (id, expert) in shared.plan.blocks[40].1.experts.iter().enumerate() {
+                    let key = 40 * S.experts + id;
+                    cache
+                        .admit_image(key, crate::cache::load_hint(key, expert, S, None).unwrap())
+                        .unwrap();
+                }
+            }
+            let before = cache.profile();
+            let h = shared
+                .pool
+                .install(|| {
+                    e.graph
+                        .mtp(cache, &[0], std::slice::from_ref(&e.last), true)
+                })
+                .unwrap();
+            assert!(h[0].iter().all(|x| x.is_finite()));
+            assert_eq!(cache.profile(), before);
+            assert_eq!(e.graph.stats.mtp_misses, 0);
+            assert_eq!(e.graph.stats.mtp_draft_cold_skipped, 10);
+            assert_eq!(
+                e.graph.stats.mtp_draft_resident_hits,
+                if warm { k as u64 } else { 0 }
+            );
+        }
+    }
+}
+
+#[test]
+fn miss_gate_matches_serial_state() {
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    let mut spec = model(dir.path(), 160, Q8);
+    let mut plain = model(dir.path(), 160, Q8);
+    let prompt = [7, 0, 9];
+    spec.prefill(&prompt).unwrap();
+    plain.prefill(&prompt).unwrap();
+    spec.graph.stats.miss_budget = Some(0);
+    for token in 1..16 {
+        let (extra, rows) = spec.burst(token, &[0, 0, 0], 3).unwrap();
+        let initial = checkpoint(&plain);
+        for (row, id) in rows.iter().zip(std::iter::once(token).chain(extra)) {
+            assert_eq!(bits(row), bits(&plain.decode(id).unwrap()));
+        }
+        assert!(checkpoint(&spec) == checkpoint(&plain));
+        assert!(spec.graph.kv == plain.graph.kv);
+        if spec.graph.stats.miss_gate_truncations > 0 {
+            assert!(spec.graph.stats.miss_gate_cold_reads_saved > 0);
+            spec.rewind(0).unwrap();
+            assert!(checkpoint(&spec) == initial);
+            return;
+        }
+        spec.reset();
+        plain.reset();
+        spec.prefill(&prompt).unwrap();
+        plain.prefill(&prompt).unwrap();
+    }
+    panic!("gate never truncated");
 }

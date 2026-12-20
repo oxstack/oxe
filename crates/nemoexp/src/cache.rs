@@ -273,6 +273,34 @@ impl Job {
 pub fn load_hint(k: usize, expert: &Expert, s: Shape, cache: Option<&PackCache>) -> Result<Image> {
     Job::new(k, expert, cache).load(s, cache).result
 }
+#[cfg(target_os = "linux")]
+pub(crate) fn load_with_ring(
+    k: usize,
+    expert: &Expert,
+    s: Shape,
+    cache: Option<&PackCache>,
+    ring: &mut Option<io_uring::IoUring>,
+) -> Result<Image> {
+    let job = Job::new(k, expert, cache);
+    if ring.is_some() {
+        let reads = match &job.packed {
+            Some(span) => ring::Reads::packed(span.clone(), None),
+            None => ring::Reads::new(&job.expert),
+        };
+        if let Some(flight) = reads.and_then(|r| ring::Flight::submit(ring, vec![r])) {
+            if let Some((returned, data)) = flight.wait() {
+                *ring = Some(returned);
+                if let Some(mut v) = data {
+                    let end = Instant::now();
+                    return job.finish_ring(s, cache, end, v.pop().unwrap()).result;
+                }
+            } else {
+                *ring = None;
+            }
+        }
+    }
+    job.load(s, cache).result
+}
 // Each pending batch is bounded by 8 positions times 10 routes.
 pub struct Pending {
     pub cold: u128,
@@ -416,6 +444,7 @@ pub struct Cache {
     pub(crate) sigma: f32,
     norms: HashMap<usize, Vec<f32>>,
     pub(crate) attn_prefetch: crate::engine::overlap::Mode,
+    pub(crate) oracle: Option<Box<crate::oracle::OracleRuntime>>,
     pub(crate) trunk_experts: usize,
     fast_ring: Option<Box<FastRing>>,
     pub(crate) stq: Option<Box<crate::stq::Store>>,
@@ -535,6 +564,7 @@ impl Cache {
             io,
             prefill_io,
             attn_prefetch: crate::engine::overlap::Mode::Off,
+            oracle: None,
             trunk_experts: 0,
             fast_ring: None,
             stq: None,
@@ -618,6 +648,19 @@ impl Cache {
         let ring = self.fast_ring.as_mut().unwrap();
         Ok((&mut ring.store, ring.mapping.as_deref_mut().unwrap()))
     }
+    fn stq_exceeds_budget(&self) -> bool {
+        if let Some(store) = &self.stq {
+            store.payload_bytes() > self.capacity * self.stride
+        } else {
+            self.fast_ring.as_ref().is_some_and(|ring| {
+                let bytes = ring.mapping.as_ref().map_or_else(
+                    || self.capacity.saturating_sub(80) * crate::engine::SLOT as usize,
+                    |m| m.len(),
+                );
+                ring.store.payload_bytes() > bytes
+            })
+        }
+    }
     pub(crate) fn early_route(&self, stq: bool, streak: u8) -> bool {
         use crate::engine::overlap::Mode;
         if stq && !cfg!(target_os = "linux") {
@@ -628,18 +671,234 @@ impl Cache {
             Mode::On => true,
             Mode::Auto if streak >= 16 => false,
             Mode::Auto if !stq => self.limits()[0] < self.trunk_experts,
-            Mode::Auto => {
-                if let Some(store) = &self.stq {
-                    store.payload_bytes() > self.capacity * self.stride
-                } else {
-                    self.fast_ring.as_ref().is_some_and(|ring| {
-                        let bytes = ring.mapping.as_ref().map_or_else(
-                            || self.capacity.saturating_sub(80) * crate::engine::SLOT as usize,
-                            |m| m.len(),
-                        );
-                        ring.store.payload_bytes() > bytes
-                    })
+            Mode::Auto => self.stq_exceeds_budget(),
+        }
+    }
+    pub(crate) fn disable_oracle(&mut self) {
+        self.oracle = None;
+    }
+    pub(crate) fn configure_oracle_with_ready(
+        &mut self,
+        mode: crate::engine::overlap::Mode,
+        horizon: usize,
+        blocks: &[(crate::descriptor::Block, crate::weights::Weights)],
+        max_ready: usize,
+    ) -> Result<()> {
+        if mode == crate::engine::overlap::Mode::Off {
+            self.oracle = None;
+            return Ok(());
+        }
+        let moe_blocks: Vec<usize> = blocks
+            .iter()
+            .enumerate()
+            .take(40)
+            .filter(|(_, (_, w))| !w.experts.is_empty())
+            .map(|(b, _)| b)
+            .collect();
+        let with_worker = self.stq.is_none() && max_ready > 0;
+        #[cfg(target_os = "linux")]
+        let io_mask = if with_worker {
+            crate::affinity::Mask::io()?
+        } else {
+            None
+        };
+        let rt = crate::oracle::OracleRuntime::new(
+            mode,
+            horizon,
+            self.s,
+            &moe_blocks,
+            self.sidecar.clone(),
+            max_ready,
+            with_worker,
+            #[cfg(target_os = "linux")]
+            io_mask,
+        )?;
+        self.oracle = Some(Box::new(rt));
+        Ok(())
+    }
+    pub(crate) fn oracle_enabled(&self) -> bool {
+        self.oracle.is_some()
+    }
+    pub(crate) fn oracle_peek_evicted(&self) -> u64 {
+        self.oracle
+            .as_ref()
+            .and_then(|rt| rt.worker.as_ref())
+            .map_or(0, |w| w.peek_evicted_unused())
+    }
+    pub(crate) fn oracle_sync_stats(&self, stats: &mut crate::stats::Stats) {
+        if let Some(worker) = self.oracle.as_ref().and_then(|rt| rt.worker.as_ref()) {
+            stats.oracle_evicted_unused += worker.take_evicted_unused();
+        }
+    }
+    fn oracle_should_predict(
+        mode: crate::engine::overlap::Mode,
+        stq: bool,
+        streak: u8,
+        trunk_limit: usize,
+        trunk_experts: usize,
+        stq_exceeds: bool,
+    ) -> bool {
+        use crate::engine::overlap::Mode;
+        if stq && !cfg!(target_os = "linux") {
+            return false;
+        }
+        match mode {
+            Mode::Off => false,
+            Mode::On => true,
+            Mode::Auto if streak >= crate::oracle::AUTO_PAUSE_STREAK => false,
+            Mode::Auto if !stq => trunk_limit < trunk_experts,
+            Mode::Auto => stq_exceeds,
+        }
+    }
+    pub(crate) fn oracle_begin_step(
+        &mut self,
+        tokens: &[u32],
+        blocks: &[(crate::descriptor::Block, crate::weights::Weights)],
+        stats: &mut crate::stats::Stats,
+    ) {
+        if self.oracle.is_none() || stats.prefilling {
+            return;
+        }
+        let stq = self.stq.is_some() || stats.fast_stq;
+        let trunk_limit = self.limits()[0];
+        let trunk_experts = self.trunk_experts;
+        let stq_exceeds = stq && self.stq_exceeds_budget();
+        let n_experts = self.s.experts;
+        let Some(rt) = self.oracle.as_mut() else {
+            return;
+        };
+        let predict = Self::oracle_should_predict(
+            rt.mode,
+            stq,
+            stats.oracle_hit_streak,
+            trunk_limit,
+            trunk_experts,
+            stq_exceeds,
+        );
+        if stq {
+            let store = self
+                .stq
+                .as_deref()
+                .or_else(|| self.fast_ring.as_ref().map(|r| &r.store));
+            let Some(store) = store else { return };
+            let n = if predict {
+                rt.fill_predictions_begin(tokens, |b, id| store.is_resident(b, id))
+            } else {
+                rt.oracle.begin_step(tokens, |_, _| true, &mut []);
+                0
+            };
+            for pred in &rt.preds[..n] {
+                let b = pred.block as usize;
+                let id = pred.expert as usize;
+                if store.advise(b, &[id]) == 1 {
+                    let (added, evicted) = rt.oracle.record_stq_advised(b, id);
+                    if added {
+                        stats.oracle_enqueued += 1;
+                    }
+                    stats.oracle_evicted_unused += evicted;
                 }
+            }
+        } else {
+            let slots = &self.slots[0];
+            let zip_records = &self.zip.records;
+            let n = if predict {
+                rt.fill_predictions_begin(tokens, |b, id| {
+                    let k = b * n_experts + id;
+                    slots.contains_key(&k) || zip_records.contains_key(&k)
+                })
+            } else {
+                rt.oracle.begin_step(tokens, |_, _| true, &mut []);
+                0
+            };
+            if let Some(worker) = &rt.worker {
+                let jobs = rt.preds[..n].iter().filter_map(|pred| {
+                    let b = pred.block as usize;
+                    let id = pred.expert as usize;
+                    let expert = blocks.get(b)?.1.experts.get(id)?;
+                    Some(crate::oracle::PrefetchJob {
+                        key: b * n_experts + id,
+                        expert: expert.clone(),
+                    })
+                });
+                stats.oracle_enqueued += worker.enqueue(jobs);
+                stats.oracle_evicted_unused += worker.take_evicted_unused();
+            }
+        }
+    }
+    pub(crate) fn oracle_after_route(
+        &mut self,
+        b: usize,
+        ids: &[usize],
+        blocks: &[(crate::descriptor::Block, crate::weights::Weights)],
+        stats: &mut crate::stats::Stats,
+    ) {
+        if self.oracle.is_none() || b >= 40 || stats.prefilling {
+            return;
+        }
+        let stq = self.stq.is_some() || stats.fast_stq;
+        let trunk_limit = self.limits()[0];
+        let trunk_experts = self.trunk_experts;
+        let stq_exceeds = stq && self.stq_exceeds_budget();
+        let n_experts = self.s.experts;
+        let Some(rt) = self.oracle.as_mut() else {
+            return;
+        };
+        let predict = Self::oracle_should_predict(
+            rt.mode,
+            stq,
+            stats.oracle_hit_streak,
+            trunk_limit,
+            trunk_experts,
+            stq_exceeds,
+        );
+        if stq {
+            stats.oracle_hits += rt.oracle.claim_stq_hits(b, ids);
+            let store = self
+                .stq
+                .as_deref()
+                .or_else(|| self.fast_ring.as_ref().map(|r| &r.store));
+            let Some(store) = store else { return };
+            let n = if predict {
+                rt.fill_predictions_after_route(b, ids, |lb, id| store.is_resident(lb, id))
+            } else {
+                rt.oracle.observe_and_predict(b, ids, |_, _| true, &mut []);
+                0
+            };
+            for pred in &rt.preds[..n] {
+                let lb = pred.block as usize;
+                let id = pred.expert as usize;
+                if store.advise(lb, &[id]) == 1 {
+                    let (added, evicted) = rt.oracle.record_stq_advised(lb, id);
+                    if added {
+                        stats.oracle_enqueued += 1;
+                    }
+                    stats.oracle_evicted_unused += evicted;
+                }
+            }
+        } else {
+            let slots = &self.slots[0];
+            let zip_records = &self.zip.records;
+            let n = if predict {
+                rt.fill_predictions_after_route(b, ids, |lb, id| {
+                    let k = lb * n_experts + id;
+                    slots.contains_key(&k) || zip_records.contains_key(&k)
+                })
+            } else {
+                rt.oracle.observe_and_predict(b, ids, |_, _| true, &mut []);
+                0
+            };
+            if let Some(worker) = &rt.worker {
+                let jobs = rt.preds[..n].iter().filter_map(|pred| {
+                    let lb = pred.block as usize;
+                    let id = pred.expert as usize;
+                    let expert = blocks.get(lb)?.1.experts.get(id)?;
+                    Some(crate::oracle::PrefetchJob {
+                        key: lb * n_experts + id,
+                        expert: expert.clone(),
+                    })
+                });
+                stats.oracle_enqueued += worker.enqueue(jobs);
+                stats.oracle_evicted_unused += worker.take_evicted_unused();
             }
         }
     }
@@ -854,6 +1113,9 @@ impl Cache {
         if target >= self.capacity() {
             return Ok(());
         }
+        if let Some(worker) = self.oracle.as_ref().and_then(|rt| rt.worker.as_ref()) {
+            worker.clear();
+        }
         #[cfg(target_os = "linux")]
         drop(self.collapse.take());
         // KV/session growth takes priority. The next fast forward can
@@ -970,6 +1232,10 @@ impl Cache {
         }
         // Auto changes tiers at 512 slots.
         self.trim(self.capacity);
+    }
+    #[cfg(test)]
+    pub(crate) fn resident_count(&self) -> usize {
+        self.slots[0].len() + self.slots[1].len()
     }
     #[cfg(test)]
     pub(crate) fn touched(&self, b: usize) -> bool {
@@ -1212,7 +1478,13 @@ impl Cache {
             }
         }
         if missing.is_empty() {
+            if part == 0 && !stats.prefilling {
+                stats.oracle_hit_streak = stats.oracle_hit_streak.saturating_add(1);
+            }
             return Ok(None);
+        }
+        if part == 0 && !stats.prefilling {
+            stats.oracle_hit_streak = 0;
         }
         // Pin cold hits across victim selection. Promotions complete before
         // the overlap scheduler can evaluate the resident mask.
@@ -1262,7 +1534,7 @@ impl Cache {
                 }
             }
         }
-        if limit - slots.len() < needed {
+        if limit - self.slots[part].len() < needed {
             return Err("batch exceeds cache".into());
         }
         if !promoted.is_empty() || !decoded.is_empty() {
@@ -1283,6 +1555,38 @@ impl Cache {
                     stats.hits += 1;
                 }
             }
+            if missing.is_empty() {
+                return Ok(None);
+            }
+        }
+        if part == 0
+            && !stats.prefilling
+            && self.oracle.as_ref().is_some_and(|r| r.worker.is_some())
+        {
+            let mut remaining = Vec::with_capacity(missing.len());
+            for k in missing {
+                let held = self
+                    .oracle
+                    .as_ref()
+                    .and_then(|r| r.worker.as_ref())
+                    .and_then(|worker| worker.take_or_wait(k));
+                if let Some(held) = held {
+                    held.consume(|image| self.admit_image(k, image))?;
+                    for (rank, &id) in ids.iter().enumerate() {
+                        if start + id == k {
+                            cold &= !(1u128 << rank);
+                            stats.hits += 1;
+                        }
+                    }
+                    stats.oracle_hits += 1;
+                } else {
+                    remaining.push(k);
+                }
+            }
+            if let Some(worker) = self.oracle.as_ref().and_then(|r| r.worker.as_ref()) {
+                stats.oracle_evicted_unused += worker.take_evicted_unused();
+            }
+            missing = remaining;
             if missing.is_empty() {
                 return Ok(None);
             }

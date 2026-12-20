@@ -116,6 +116,7 @@ struct Arena {
     cache: Cache,
     budget: u64,
     charged: u64,
+    oracle_charged: u64,
 }
 pub const MAX_VERIFY_ROWS: usize = 24;
 const INITIAL_DEPTH: usize = 3;
@@ -159,6 +160,63 @@ impl Arena {
             return Err("insufficient MemAvailable for Nano session or KV growth".into());
         }
         self.charged += bytes;
+        Ok(())
+    }
+    pub(crate) fn configure_oracle(
+        &mut self,
+        mode: Mode,
+        horizon: usize,
+        blocks: &[(crate::descriptor::Block, crate::weights::Weights)],
+        available: fn() -> Option<u64>,
+    ) -> Result<()> {
+        if self.oracle_charged > 0 {
+            self.cache.disable_oracle();
+            let old = std::mem::take(&mut self.oracle_charged);
+            self.release(old, available);
+        }
+        if mode == Mode::Off {
+            self.cache.disable_oracle();
+            return Ok(());
+        }
+        let n_moe = blocks
+            .iter()
+            .take(40)
+            .filter(|(_, w)| !w.experts.is_empty())
+            .count();
+        let with_worker = self.cache.stq.is_none();
+        let shape = self.cache.shape();
+        let candidates: &[usize] = if with_worker { &[16, 8, 4, 2, 1] } else { &[0] };
+        let mut last_err = None;
+        for &cap in candidates {
+            let max_ready = if with_worker {
+                cap.min(self.cache.capacity().max(1))
+            } else {
+                0
+            };
+            let bytes =
+                crate::oracle::reserved_bytes(shape, n_moe, horizon, max_ready, with_worker);
+            match self.charge(bytes, available) {
+                Ok(()) => {
+                    match self
+                        .cache
+                        .configure_oracle_with_ready(mode, horizon, blocks, max_ready)
+                    {
+                        Ok(()) => {
+                            self.oracle_charged = bytes;
+                            return Ok(());
+                        }
+                        Err(e) => {
+                            self.release(bytes, available);
+                            return Err(e);
+                        }
+                    }
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        if let Some(err) = last_err {
+            eprintln!("Nano oracle prefetch disabled (insufficient headroom): {err}");
+        }
         Ok(())
     }
 }
@@ -359,7 +417,8 @@ fn load_local_plan(
     available: u64,
     grow: bool,
     max_depth: usize,
-) -> Result<(Plan, usize)> {
+    stq: bool,
+) -> Result<(Plan, usize, u64)> {
     let mask = if std::env::var("OXE_NEMO_LATIN_VOCAB_ONLY").as_deref() == Ok("1") {
         let tokenizer = tokenizer::Tokenizer::from_gguf(path).map_err(|e| e.to_string())?;
         if tokenizer.n_vocab() != NANO.vocab {
@@ -373,9 +432,25 @@ fn load_local_plan(
     } else {
         None
     };
-    // Reserve the remap and scatter workspace before admitting the dense plan.
-    let available = available.saturating_sub(if mask.is_some() { 4 << 20 } else { 0 });
-    weights::load(path, ctx, available, grow, mask)
+    let oracle_mode = crate::oracle::parse_mode(std::env::var("OXE_NEMO_ORACLE_PREFETCH"))?;
+    let oracle_horizon = crate::oracle::parse_horizon(std::env::var("OXE_NEMO_ORACLE_HORIZON"))?;
+    let oracle_reserve = if oracle_mode == Mode::Off {
+        0
+    } else {
+        crate::oracle::reserved_bytes(
+            NANO,
+            40,
+            oracle_horizon,
+            crate::oracle::MAX_READY_SLOTS,
+            !stq,
+        )
+    };
+    // Reserve remap/scatter and oracle speculative buffers before sizing LFU slots.
+    let available = available
+        .saturating_sub(if mask.is_some() { 4 << 20 } else { 0 })
+        .saturating_sub(oracle_reserve);
+    let (plan, slots) = weights::load(path, ctx, available, grow, mask)?;
+    Ok((plan, slots, oracle_reserve))
 }
 
 fn attn_prefetch_mode(value: std::result::Result<String, std::env::VarError>) -> Result<Mode> {
@@ -430,12 +505,22 @@ impl NemoSession {
         cpus: &[usize],
     ) -> Result<Self> {
         let pool = pool(cpus)?;
-        let loaded = pool
+        let (plan, slots, oracle_reserve) = pool
             .prefill
             .as_ref()
             .unwrap_or(&pool.decode)
-            .install(|| load_local_plan(path, ctx, available, grow, max_depth))?;
-        Self::new(loaded, NANO, ctx, max_depth, pool, grow, probe)
+            .install(|| load_local_plan(path, ctx, available, grow, max_depth, false))?;
+        Self::create(
+            (plan, slots),
+            NANO,
+            ctx,
+            max_depth,
+            pool,
+            grow,
+            probe,
+            None,
+            oracle_reserve,
+        )
     }
     pub(crate) fn new(
         (plan, slots): (Plan, usize),
@@ -455,6 +540,7 @@ impl NemoSession {
             grow,
             available,
             None,
+            0,
         )
     }
     /// Explicit local OXSTQ1 or OXSTQ2 session. The checkpoint still supplies every dense tensor.
@@ -467,9 +553,9 @@ impl NemoSession {
             .current_num_threads();
         let tokens = prefill_batch().min(ctx).max(MAX_VERIFY_ROWS + 1);
         let reserve = crate::stq::reserve(workers, tokens);
-        let (mut plan, slots) = pool
-            .decode
-            .install(|| load_local_plan(path, ctx, available.saturating_sub(reserve), false, 7))?;
+        let (mut plan, slots, oracle_reserve) = pool.decode.install(|| {
+            load_local_plan(path, ctx, available.saturating_sub(reserve), false, 7, true)
+        })?;
         let store = crate::stq::Store::open_sized(pack, &mut plan, workers, tokens)?;
         let slots = slots.min(store.payload_bytes().div_ceil(SLOT as usize));
         Self::create(
@@ -481,6 +567,7 @@ impl NemoSession {
             false,
             system_available,
             Some(Box::new(store)),
+            oracle_reserve,
         )
     }
     #[allow(clippy::too_many_arguments)]
@@ -493,6 +580,7 @@ impl NemoSession {
         grow: bool,
         available: fn() -> Option<u64>,
         stq: Option<Box<crate::stq::Store>>,
+        oracle_pre_reserved: u64,
     ) -> Result<Self> {
         let initial = weights::initial(ctx, grow) as u64 * KV_BYTES + SESSION;
         let mut cache = Cache::init(
@@ -516,6 +604,9 @@ impl NemoSession {
             .take(40)
             .map(|(_, w)| w.experts.len())
             .sum();
+        let oracle_mode = crate::oracle::parse_mode(std::env::var("OXE_NEMO_ORACLE_PREFETCH"))?;
+        let oracle_horizon =
+            crate::oracle::parse_horizon(std::env::var("OXE_NEMO_ORACLE_HORIZON"))?;
         #[cfg(feature = "npu-prefill")]
         let mut plan = plan;
         #[cfg(feature = "npu-prefill")]
@@ -534,9 +625,13 @@ impl NemoSession {
         let mut arena = Arena {
             prefill_scratch: Default::default(),
             cache,
-            budget: slots as u64 * SLOT + initial,
+            budget: slots as u64 * SLOT + initial + oracle_pre_reserved,
             charged: initial,
+            oracle_charged: 0,
         };
+        if oracle_mode != Mode::Off {
+            arena.configure_oracle(oracle_mode, oracle_horizon, &plan.blocks, available)?;
+        }
         #[cfg(feature = "npu-prefill")]
         if let Some(d) = drafter.as_mut() {
             match std::env::var("OXE_NEMO_ONLINE_DISTILL").as_deref() {
@@ -640,6 +735,20 @@ impl NemoSession {
                 moe_outputs: None,
                 gdp_buffers: Default::default(),
                 stats: crate::stats::Stats {
+                    draft_resident: std::env::var("OXE_NEMO_DRAFT_RESIDENT_K")
+                        .ok()
+                        .and_then(|v| v.parse().ok())
+                        .filter(|&k| k <= 10),
+                    draft_raw: std::env::var("OXE_NEMO_DRAFT_RAW").as_deref() == Ok("1"),
+                    miss_budget: match std::env::var("OXE_NEMO_MISS_GATE").as_deref() {
+                        Ok("on" | "auto") => Some(
+                            std::env::var("OXE_NEMO_MISS_GATE_MAX_COLD")
+                                .ok()
+                                .and_then(|v| v.parse().ok())
+                                .unwrap_or(2),
+                        ),
+                        _ => None,
+                    },
                     trace: route_path.as_ref().map(|_| Vec::new()),
                     detail: std::env::var("OXE_NEMO_STATS").as_deref() != Ok("0"),
                     ..Default::default()
@@ -961,6 +1070,9 @@ impl NemoSession {
         self.graph.stats = crate::stats::Stats {
             trace: self.route_path.as_ref().map(|_| Vec::new()),
             detail: self.graph.stats.detail,
+            draft_resident: self.graph.stats.draft_resident,
+            draft_raw: self.graph.stats.draft_raw,
+            miss_budget: self.graph.stats.miss_budget,
             ..Default::default()
         }
     }
@@ -1018,6 +1130,27 @@ impl NemoSession {
                 stats.push_str(&format!(
                     " stq_routes={} stq_misses={}",
                     self.graph.stats.stq_routes, self.graph.stats.stq_misses
+                ));
+            }
+            let evicted =
+                self.graph.stats.oracle_evicted_unused + arena.cache.oracle_peek_evicted();
+            if arena.cache.oracle_enabled()
+                || self.graph.stats.oracle_enqueued > 0
+                || self.graph.stats.oracle_hits > 0
+                || evicted > 0
+            {
+                let rate = if self.graph.stats.oracle_enqueued == 0 {
+                    0.0
+                } else {
+                    100.0 * self.graph.stats.oracle_hits as f64
+                        / self.graph.stats.oracle_enqueued as f64
+                };
+                stats.push_str(&format!(
+                    " oracle_enqueued={} oracle_hits={} oracle_evicted_unused={} oracle_hit_rate={:.2}%",
+                    self.graph.stats.oracle_enqueued,
+                    self.graph.stats.oracle_hits,
+                    evicted,
+                    rate
                 ));
             }
         }
@@ -1784,8 +1917,10 @@ impl NemoSession {
                                 && self.control.worth_verifying(i, survival)
                         }
                     };
+                    let elapsed = paid.elapsed();
+                    self.graph.stats.draft_time += elapsed;
                     self.control
-                        .attempt(i, paid.elapsed().as_secs_f64() * 1000., passed);
+                        .attempt(i, elapsed.as_secs_f64() * 1000., passed);
                     self.graph.stats.attempted[i] += 1;
                     self.graph.stats.vetoed[i] += u64::from(!passed);
                     if !passed {
@@ -1876,6 +2011,22 @@ impl NemoSession {
                 TrunkMode::Decode,
             )
             .and_then(|h| {
+                // The first MoE runs before the first DSA append. Only blocks
+                // 0..3 have advanced beyond the gated prefix. Replay those GDP
+                // journals from the immutable bank even on full acceptance.
+                if h.len() < t.len() {
+                    t.truncate(h.len());
+                    self.truncate(base + t.len());
+                    replay(
+                        &self.graph.shared.plan,
+                        self.graph.s,
+                        &mut self.scratch[..3],
+                        &self.bank,
+                        &journal,
+                        &mut self.graph.gdp_buffers,
+                        0..t.len(),
+                    );
+                }
                 let rows =
                     self.project_head(&h, false, if self.early_drop { &t[1..] } else { &[] })?;
                 crate::graph::check_cancel(self.graph.cancel.as_deref())?;
@@ -1894,6 +2045,7 @@ impl NemoSession {
             trace.extend_from_slice(&h);
         }
         let stats = &mut self.graph.stats;
+        let mtp = mtp.min(t.len() - 1);
         stats.record_verify(t.len(), union, stats.decode_misses - misses);
         let mut rejected = None;
         let keep = 1 + t[1..]
@@ -1909,7 +2061,9 @@ impl NemoSession {
                 }
             })
             .count();
-        let verify_ms = verify_start.elapsed().as_secs_f64() * 1000.;
+        let elapsed = verify_start.elapsed();
+        self.graph.stats.verify_time += elapsed;
+        let verify_ms = elapsed.as_secs_f64() * 1000.;
         self.counts.0 += (t.len() - 1) as u64;
         self.counts.1 += (keep - 1) as u64;
         if copy.is_empty() {

@@ -1960,14 +1960,75 @@ pub(crate) fn stream_outputs(
     Ok(outputs)
 }
 
+// Count each cold key once, including keys shared with the anchor.
+// Continue scanning after the first veto to account for the omitted union.
+fn gate_prefix(
+    ids: &[usize],
+    budget: usize,
+    resident: impl Fn(usize) -> bool,
+    stats: &mut Stats,
+) -> usize {
+    let mut seen = [false; crate::NANO.experts];
+    let rows = ids.len() / 10;
+    let mut keep = rows;
+    stats.miss_gate_checks += 1;
+    for (lane, group) in ids.as_chunks::<10>().0.iter().enumerate() {
+        let cold = group
+            .iter()
+            .filter(|&&id| !std::mem::replace(&mut seen[id], true) && !resident(id))
+            .count();
+        if lane > 0 && cold > budget {
+            keep = keep.min(lane);
+        }
+        if lane >= keep {
+            stats.miss_gate_cold_reads_saved += cold as u64;
+        }
+    }
+    if keep < rows {
+        stats.miss_gate_truncations += 1;
+        stats.miss_gate_lanes_dropped += (rows - keep) as u64;
+    }
+    keep
+}
+
+fn resident_draft(
+    ids: &mut Vec<usize>,
+    weights: &mut Row,
+    k: usize,
+    resident: impl Fn(usize) -> bool,
+    stats: &mut Stats,
+) {
+    let mut kept = 0;
+    for i in 0..ids.len() {
+        if !resident(ids[i]) {
+            stats.mtp_draft_cold_skipped += 1;
+        } else if kept < k && weights[i] > 0. {
+            ids[kept] = ids[i];
+            weights[kept] = weights[i];
+            kept += 1;
+        }
+    }
+    ids.truncate(kept);
+    weights.truncate(kept);
+    stats.mtp_draft_resident_hits += kept as u64;
+    if !stats.draft_raw && kept > 0 {
+        let mass = weights.iter().sum::<f32>();
+        for w in weights {
+            *w = *w / mass * 3.16;
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn moe(
     schedule: Schedule,
     w: &Weights,
     b: usize,
+    blocks: &[(crate::descriptor::Block, Weights)],
     cache: &mut Cache,
     remote: &mut Option<crate::mesh_fleet::Remote>,
     r: Batch,
+    mut gated: Option<(Vec<usize>, Row)>,
     compact: bool,
     stats: &mut Stats,
     cancel: Option<&AtomicBool>,
@@ -1981,7 +2042,9 @@ fn moe(
     if stq && remote.is_some() {
         return Err("STQ requires local experts".into());
     }
-    let resident_only = b == 40 && mtp == 0 && !streaming && !stq;
+    let limit = stats.draft_resident.filter(|_| b == 40 && remote.is_none());
+    let legacy = b == 40 && mtp == 0 && !streaming && !stq && limit.is_none();
+    let resident_only = legacy || limit.is_some();
     // A tiny partition may need multiple reads for one route. Keep trunk
     // chunks on token boundaries so grouped kernels see the correct inputs.
     let chunk = if resident_only || (streaming && b == 40) {
@@ -2027,17 +2090,28 @@ fn moe(
         ..Default::default()
     };
     type PendingRoutes = (Vec<usize>, Vec<f32>, Option<crate::cache::Pending>);
-    let route = |cache: &mut Cache, stats: &mut Stats| -> Result<PendingRoutes> {
+    let mut route = |cache: &mut Cache, stats: &mut Stats| -> Result<PendingRoutes> {
         let start = Instant::now();
-        let (ids, weights) = if reuse_routes {
+        let (mut ids, mut weights) = if let Some(routes) = gated.take() {
+            routes
+        } else if reuse_routes {
             let mut router = std::mem::take(&mut cache.decode.router);
             let routes = std::mem::take(&mut cache.decode.routes);
-            let result = route_into(w, &input, cache, b, resident_only, routes, &mut router);
+            let result = route_into(w, &input, cache, b, legacy, routes, &mut router);
             cache.decode.router = router;
             result?
         } else {
-            route(w, &input, cache, b, resident_only)?
+            route(w, &input, cache, b, legacy)?
         };
+        if let Some(k) = limit {
+            resident_draft(
+                &mut ids,
+                &mut weights,
+                k,
+                |id| !stq && cache.resident(b, id),
+                stats,
+            );
+        }
         if b < 40 {
             stats.router_ns += start.elapsed().as_nanos();
         }
@@ -2057,6 +2131,9 @@ fn moe(
         } else {
             cache.submit(b, &w.experts, &ids[..chunk.min(ids.len())], stats)?
         };
+        if b < 40 && !stats.prefilling && !streaming {
+            cache.oracle_after_route(b, &ids, blocks, stats);
+        }
         Ok((ids, weights, pending))
     };
     let latent_down = || {
@@ -2256,6 +2333,7 @@ fn moe(
     let single = b < 40 && r.len() == 1 && !stats.prefilling && !streaming;
     let early = single && cache.early_route(stq, stats.attn_hit_streak);
     let before = stats.decode_misses;
+    let before_stq = stats.stq_misses;
     let mut submitted = 0;
     let ready_routes = if early {
         let routes = route(cache, stats)?;
@@ -2284,6 +2362,9 @@ fn moe(
             let (routes, (latent, ns)) = rayon::join(|| route(cache, stats), latent_down);
             let ready = Instant::now();
             let prepared = routes.as_ref().ok().and_then(|(ids, weights, pending)| {
+                if ids.is_empty() {
+                    return None;
+                }
                 if stq {
                     prepared_stq =
                         Some(cache.stq_sum(b, ids, weights, &latent, reuse_routes, stats, cancel));
@@ -2334,6 +2415,13 @@ fn moe(
             } else {
                 0
             };
+            if stq {
+                stats.oracle_hit_streak = if stats.stq_misses == before_stq {
+                    stats.oracle_hit_streak.saturating_add(1)
+                } else {
+                    0
+                };
+            }
         }
         schedule.observe(prep + body);
     }
@@ -2600,6 +2688,9 @@ impl Graph {
         let start = Instant::now();
         let mut streams = self.embed(tokens)?;
         self.stats.backbone += start.elapsed();
+        if !prefilling {
+            cache.oracle_begin_step(tokens, &self.shared.plan.blocks, &mut self.stats);
+        }
         let tail = matches!(mode, TrunkMode::PrefillLast);
         self.layers_inner(cache, 0..40, &mut streams, gdp, journal, base, None, tail)?;
         Ok(self.readout(&streams))
@@ -2636,6 +2727,7 @@ impl Graph {
     ) -> Result<Batch> {
         self.stats.prefilling = false;
         let mut streams = self.embed(tokens)?;
+        cache.oracle_begin_step(tokens, &self.shared.plan.blocks, &mut self.stats);
         self.layers_inner(
             cache,
             0..40,
@@ -3027,6 +3119,36 @@ impl Graph {
             #[cfg(nemo_asm)]
             let (x, r) = fused_read
                 .unwrap_or_else(|| read(streams, &v["hc_attn_read"], v.get("hc_moe_read")));
+            let (mut x, mut r) = (x, r);
+            let mut gated = None;
+            if block.ffn == Ffn::Moe && !fused {
+                r = normalized(r, &v["ffn_pre_exp_norm"]);
+            }
+            // Only verify_burst sets verify_union. Gate the independent shortcut
+            // before the mixer or any submission and reuse the exact routes.
+            if let Some(budget) = self.stats.miss_budget.filter(|_| {
+                b == 3
+                    && r.len() > 1
+                    && self.stats.verify_union.is_some()
+                    && self.remote.is_none()
+                    && cache.stq.is_none()
+                    && !self.stats.fast_stq
+            }) {
+                let start = Instant::now();
+                let (mut ids, mut weights) =
+                    route(w, &crate::q8::Shared::new(&r), cache, b, false)?;
+                let n = gate_prefix(&ids, budget, |id| cache.resident(b, id), &mut self.stats);
+                let dropped = (r.len() - n) as u64;
+                self.stats.tokens -= dropped;
+                self.stats.decode_tokens -= dropped;
+                streams.truncate(n);
+                x.truncate(n);
+                r.truncate(n);
+                ids.truncate(n * 10);
+                weights.truncate(n * 10);
+                gated = Some((ids, weights));
+                self.stats.router_ns += start.elapsed().as_nanos();
+            }
             let mixer = |stats: &mut Stats| mix(streams, x, stats);
             let y = match block.ffn {
                 Ffn::None => {
@@ -3045,13 +3167,11 @@ impl Graph {
                         .schedule(&self.shared, r.len(), block.mixer, base.is_some()),
                     w,
                     b,
+                    &self.shared.plan.blocks,
                     cache,
                     &mut self.remote,
-                    if fused {
-                        r
-                    } else {
-                        normalized(r, &v["ffn_pre_exp_norm"])
-                    },
+                    r,
+                    gated,
                     compact,
                     &mut self.stats,
                     self.cancel
@@ -3062,6 +3182,7 @@ impl Graph {
             };
             write(streams, y, &v["hc_ffn_mix"], &v["hc_ffn_write"]);
         }
+        cache.oracle_sync_stats(&mut self.stats);
         self.stats.backbone += start.elapsed();
         Ok(())
     }
@@ -3145,9 +3266,11 @@ impl Graph {
                 .schedule(&self.shared, r.len(), Mixer::Dsa, false),
             w,
             40,
+            &self.shared.plan.blocks,
             cache,
             &mut self.remote,
             r,
+            None,
             self.shared.plan.dense != crate::weights::DenseQuantMode::Bf16,
             &mut self.stats,
             None,
@@ -3947,9 +4070,11 @@ fn attn_prefetch_drains_on_mixer_error() {
             control.schedule(&shared, 1, block.mixer, false),
             w,
             b,
+            &shared.plan.blocks,
             &mut cache,
             &mut None,
             vec![vec![1.; s.d]],
+            None,
             true,
             &mut stats,
             None,
@@ -3970,5 +4095,38 @@ fn attn_prefetch_drains_on_mixer_error() {
         // must reuse every slot without another submission.
         assert_eq!(stats.attn_prefetch_submitted, 10);
         assert_eq!(stats.decode_misses, 10);
+    }
+}
+
+#[test]
+fn miss_gate_counts_incremental_union() {
+    let ids: Vec<_> = (0..10).chain(2..12).chain(5..15).chain(6..16).collect();
+    for (budget, keep, saved) in [(0, 1, 5), (1, 2, 4), (3, 4, 0)] {
+        let mut stats = Stats::default();
+        assert_eq!(gate_prefix(&ids, budget, |id| id == 11, &mut stats), keep);
+        assert_eq!(stats.miss_gate_cold_reads_saved, saved);
+        assert_eq!(stats.miss_gate_lanes_dropped, 4 - keep as u64);
+    }
+}
+
+#[test]
+fn resident_draft_preserves_rank_and_filters_before_capping() {
+    for raw in [false, true] {
+        let mut stats = Stats {
+            draft_raw: raw,
+            ..Default::default()
+        };
+        let mut ids = vec![8, 4, 1, 0, 3];
+        let mut weights = vec![0.8, 0.4, 0.2, 0.1, 0.05];
+        resident_draft(&mut ids, &mut weights, 2, |id| id < 4, &mut stats);
+        assert_eq!(ids, [1, 0]);
+        assert_eq!(stats.mtp_draft_cold_skipped, 2);
+        assert_eq!(stats.mtp_draft_resident_hits, 2);
+        if raw {
+            assert_eq!(weights, [0.2, 0.1]);
+        } else {
+            assert!((weights.iter().sum::<f32>() - 3.16).abs() < 1e-6);
+            assert_eq!(weights[0], 2. * weights[1]);
+        }
     }
 }
