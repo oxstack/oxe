@@ -201,6 +201,9 @@ impl Mxfp4Sweep<'_> {
                     FAILED.store(true, Ordering::Release);
                     return Err("invalid Nano MXFP4 HMX input".into());
                 }
+                if src.iter().any(|v| v.abs() > 65_504.0) {
+                    return Err("Nano MXFP4 HMX input exceeds FP16 range".into());
+                }
                 row_dst.copy_from_slice(src);
             }
         }

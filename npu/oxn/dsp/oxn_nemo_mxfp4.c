@@ -792,7 +792,11 @@ static __attribute__((noinline)) void nemo_mxfp4_x_pack_worker(void *arg, uint32
     const HVX_Vector vzero = Q6_V_vzero();
     const HVX_Vector abs_h = Q6_Vh_vsplat_R(0x7fffu);
     const HVX_Vector exp_h = Q6_Vh_vsplat_R(0x7c00u);
+    const HVX_Vector abs_f32 = Q6_V_vsplat_R(0x7fffffffu);
+    const HVX_Vector max_f16_in_f32 = Q6_V_vsplat_R(0x477fe000u); /* 65504.0f */
+    const HVX_Vector vone = Q6_Vh_vsplat_R(1u);
     HVX_Vector vx_max = vzero;
+    HVX_Vector vbad = vzero;
     uint16_t *rt_base = j->x_tiles + (size_t)j->rt * nkt * OXN_TILE_ELMS;
 
     /* Each worker packs a disjoint set of row-pairs p in [0..15]. */
@@ -823,6 +827,10 @@ static __attribute__((noinline)) void nemo_mxfp4_x_pack_worker(void *arg, uint32
                     if (r0 < valid) {
                         const HVX_Vector a = hvx_vmemu(s0);
                         const HVX_Vector b = hvx_vmemu(s0 + 32u);
+                        vbad = Q6_V_vor_VV(vbad, Q6_V_vmux_QVV(
+                            Q6_Q_vcmp_gt_VwVw(Q6_V_vand_VV(a, abs_f32), max_f16_in_f32), vone, vzero));
+                        vbad = Q6_V_vor_VV(vbad, Q6_V_vmux_QVV(
+                            Q6_Q_vcmp_gt_VwVw(Q6_V_vand_VV(b, abs_f32), max_f16_in_f32), vone, vzero));
                         /* Q6_Vhf_equals_Wqf32 interleaves lo/hi halfwords; vdeal_Vh restores sequential order. */
                         v0 = Q6_Vh_vdeal_Vh(Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(
                             Q6_Vqf32_vadd_VsfVsf(b, vzero), Q6_Vqf32_vadd_VsfVsf(a, vzero))));
@@ -830,17 +838,25 @@ static __attribute__((noinline)) void nemo_mxfp4_x_pack_worker(void *arg, uint32
                     if (r1 < valid) {
                         const HVX_Vector a = hvx_vmemu(s1);
                         const HVX_Vector b = hvx_vmemu(s1 + 32u);
+                        vbad = Q6_V_vor_VV(vbad, Q6_V_vmux_QVV(
+                            Q6_Q_vcmp_gt_VwVw(Q6_V_vand_VV(a, abs_f32), max_f16_in_f32), vone, vzero));
+                        vbad = Q6_V_vor_VV(vbad, Q6_V_vmux_QVV(
+                            Q6_Q_vcmp_gt_VwVw(Q6_V_vand_VV(b, abs_f32), max_f16_in_f32), vone, vzero));
                         v1 = Q6_Vh_vdeal_Vh(Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(
                             Q6_Vqf32_vadd_VsfVsf(b, vzero), Q6_Vqf32_vadd_VsfVsf(a, vzero))));
                     }
                 } else {
                     if (r0 < valid) {
                         const HVX_Vector a = hvx_vmemu(s0);
+                        vbad = Q6_V_vor_VV(vbad, Q6_V_vmux_QVV(
+                            Q6_Q_vcmp_gt_VwVw(Q6_V_vand_VV(a, abs_f32), max_f16_in_f32), vone, vzero));
                         v0 = Q6_Vh_vdeal_Vh(Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(
                             vzero, Q6_Vqf32_vadd_VsfVsf(a, vzero))));
                     }
                     if (r1 < valid) {
                         const HVX_Vector a = hvx_vmemu(s1);
+                        vbad = Q6_V_vor_VV(vbad, Q6_V_vmux_QVV(
+                            Q6_Q_vcmp_gt_VwVw(Q6_V_vand_VV(a, abs_f32), max_f16_in_f32), vone, vzero));
                         v1 = Q6_Vh_vdeal_Vh(Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(
                             vzero, Q6_Vqf32_vadd_VsfVsf(a, vzero))));
                     }
@@ -848,8 +864,12 @@ static __attribute__((noinline)) void nemo_mxfp4_x_pack_worker(void *arg, uint32
             }
             const HVX_Vector m0 = Q6_V_vand_VV(v0, abs_h);
             const HVX_Vector m1 = Q6_V_vand_VV(v1, abs_h);
-            vx_max = Q6_Vh_vmax_VhVh(vx_max, Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VhVh(exp_h, m0), m0, vzero));
-            vx_max = Q6_Vh_vmax_VhVh(vx_max, Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VhVh(exp_h, m1), m1, vzero));
+            const HVX_VectorPred fin0 = Q6_Q_vcmp_gt_VhVh(exp_h, m0);
+            const HVX_VectorPred fin1 = Q6_Q_vcmp_gt_VhVh(exp_h, m1);
+            vbad = Q6_V_vor_VV(vbad, Q6_V_vmux_QVV(fin0, vzero, vone));
+            vbad = Q6_V_vor_VV(vbad, Q6_V_vmux_QVV(fin1, vzero, vone));
+            vx_max = Q6_Vh_vmax_VhVh(vx_max, Q6_V_vmux_QVV(fin0, m0, vzero));
+            vx_max = Q6_Vh_vmax_VhVh(vx_max, Q6_V_vmux_QVV(fin1, m1, vzero));
             const HVX_VectorPair vp = Q6_W_vshuff_VVR(v1, v0, -2);
             ((HVX_Vector *)(rt_base + (size_t)kt * OXN_TILE_ELMS))[p] = Q6_V_lo_W(vp);
             if (kt + 1u < nkt) {
@@ -857,7 +877,7 @@ static __attribute__((noinline)) void nemo_mxfp4_x_pack_worker(void *arg, uint32
             }
         }
     }
-    const uint32_t xmax = nemo_hvx_max_h16_abs(vx_max);
+    const uint32_t xmax = nemo_hvx_max_h16_abs(vbad) ? 0x7c00u : nemo_hvx_max_h16_abs(vx_max);
     if (j->x_max_w && xmax > j->x_max_w[tid]) j->x_max_w[tid] = xmax;
 }
 
@@ -1195,6 +1215,11 @@ int oxn_nemo_mxfp4_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
             uint32_t x_max_h = 0u;
             for (uint32_t t = 0u; t < nw; ++t) {
                 if (x_max_w[t] > x_max_h) x_max_h = x_max_w[t];
+            }
+            if (x_max_h >= 0x7c00u) {
+                /* Reject non-finite or >65504 FP32 inputs before HMX W1 matmul. */
+                rc = -9;
+                goto out;
             }
             const uint32_t w1_e_cap = nemo_calc_e_cap(x_max_h, K);
 
