@@ -154,8 +154,8 @@ mod tests {
     fn slot_is_128_byte_aligned_and_dispatches_exact_ranges() {
         assert_eq!(std::mem::align_of::<Slot<(&mut [u32], &mut [u32])>>(), 128);
         assert!(std::mem::size_of::<Slot<(&mut [u32], &mut [u32])>>() >= 128);
-        let cpus: Vec<_> =
-            (0..std::thread::available_parallelism().unwrap().get().min(8)).collect();
+        let mut cpus = sched::online_allowed_cpus();
+        cpus.truncate(8);
         std::thread::spawn(move || {
             start(&cpus).unwrap();
             for len in [0usize, 1, 2, 7, 8, 9, 17, 63, 64, 131] {
