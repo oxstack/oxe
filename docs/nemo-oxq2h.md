@@ -37,7 +37,7 @@ Add `--fast-codecs` with `--xray-profile` to map `High`/`SafeUnknown`/`ForeignSp
 
 Exact `±0.0` dead neurons (both `+0.0` and `-0.0` / MXFP4 E2M1 nibbles `0` and `8`) in `W1` rows or `W2` columns are stripped offline in lockstep so the handwritten ARM64 `.S` kernel (`crates/nemoexp/csrc/oxe_vq_arm64.S`) loops `0..n_live_g` with zero branches or masks.
 
-## Measured Qualcomm Oryon silicon data (`oscar-mini`, `2.96 GHz`, 8 cores)
+## Measured Qualcomm Oryon silicon data (`2.96 GHz`, 8 cores)
 
 Holdout `N(0,1)` SQNR (`1.2M` train / `153.6K` test, `i8` codebook + optimal `xy/yy` scale per 768 weights; baseline `OXSTQ2 2.0` fixed `rms/42` = `9.34 dB`, opt scale = `9.83 dB`):
 
@@ -49,7 +49,7 @@ Holdout `N(0,1)` SQNR (`1.2M` train / `153.6K` test, `i8` codebook + optimal `xy
 | 3 | `vq2_4` | `2.000 / 2.021` | `9.62 dB` | `tbl1` (`3.96/cyc`) | `42.7 us` | `67.95 GB/s` |
 | 4 | `vq3_anti4` | `1.667 / 1.688` | `8.08 dB` | preneg `tbl2` (`3.95/cyc`) | `61.8 us` | `37.10 GB/s` |
 
-Controlled isolated A/B on `oscar-mini` confirmed native `tbl4` beats `2×tbl2+sub+orr` for `vq4_6` (`89.1 us` / `6.62 GB/s` vs `94.4 us` / `6.25 GB/s`, 3 ops shorter) and `vq3_6` (`86.1 us` / `9.14 GB/s` vs `91.5 us`), so `oxe_vq_arm64.S` uses native `tbl4` for rate IDs `0`, `1`, and `2`.
+Controlled isolated A/B on an 8-core Qualcomm Oryon host confirmed native `tbl4` beats `2×tbl2+sub+orr` for `vq4_6` (`89.1 us` / `6.62 GB/s` vs `94.4 us` / `6.25 GB/s`, 3 ops shorter) and `vq3_6` (`86.1 us` / `9.14 GB/s` vs `91.5 us`), so `oxe_vq_arm64.S` uses native `tbl4` for rate IDs `0`, `1`, and `2`.
 
 ## Runtime
 

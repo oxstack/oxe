@@ -1051,9 +1051,9 @@ impl crate::batch::qwen4_driver::BatchEngine for Nano {
     fn continuous_cpu(&self) -> bool {
         true
     }
-    fn chat_fits(&self, count: usize, history: usize) -> bool {
+    fn chat_fits(&self, count: usize, history: usize, _: usize) -> bool {
         // The shared arena charges GDP and KV independently at allocation.
-        count <= 4 && self.inner.shared().session_fits(history as u64)
+        count <= 8 && self.inner.shared().session_fits(history as u64)
     }
     fn fork_chats(&self, count: usize, limit: usize) -> Result<Vec<NanoChat>> {
         (0..count)

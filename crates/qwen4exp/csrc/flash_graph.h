@@ -122,6 +122,8 @@ void fg_ctx_free(fg_ctx * c);
 void fg_ctx_clear(fg_ctx * c);
 size_t fg_ctx_release_prefill_scratch(fg_ctx * c);
 size_t fg_ctx_state_bytes(const fg_ctx * c);
+void fg_ctx_before_kv_write(fg_ctx * c, size_t first_token);
+size_t fg_ctx_cohort_credit(const fg_ctx * c);
 void fg_ctx_set_expert_fn(fg_ctx * c, fg_expert_fn fn, void * userdata);
 void fg_ctx_set_expert_async(fg_ctx * c, int on);
 void fg_ctx_set_dual_microbatch(fg_ctx * c, int on);

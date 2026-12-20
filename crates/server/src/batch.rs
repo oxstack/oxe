@@ -276,8 +276,8 @@ impl BatchCoordinator {
                 raw => raw
                     .ok()
                     .and_then(|s| s.trim().parse::<usize>().ok())
-                    .filter(|n| (1..=4).contains(n))
-                    .ok_or("expected OXE_NEMO_MAX_BATCH=1..=4")?,
+                    .filter(|n| (1..=8).contains(n))
+                    .ok_or("expected OXE_NEMO_MAX_BATCH=1..=8")?,
             };
             self.nano = limit > 1;
             self.set_max_seqs(limit.min(self.max_seqs()));
