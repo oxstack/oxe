@@ -138,6 +138,12 @@ fn available_memory() -> Option<u64> {
     available
 }
 impl Nano {
+    pub fn attach_dflash2(&mut self, path: &std::path::Path, tree: bool) -> Result<()> {
+        self.inner.attach_dflash2(path, tree).map_err(EngineError)?;
+        // On-disk prefixes only contain the target cache.
+        self.prefixes = None;
+        Ok(())
+    }
     #[cfg(test)]
     pub(crate) fn evaluated_tokens(&self) -> u64 {
         self.inner.evaluated_tokens()
@@ -1156,5 +1162,65 @@ mod nano_stq {
             .discover_stq(Some(dir.path().join("a")))
             .unwrap();
         assert!(other_model.stq_loaded);
+    }
+}
+
+#[test]
+fn dflash2_seeded_point_verification_matches_plain() {
+    use crate::sampling::{Sampler, SamplingParams};
+    use model::spec_tree::Proposal;
+    let dir = nemoexp::mini_dflash();
+    for tree in [false, true] {
+        for temperature in [0., 4.] {
+            let params = SamplingParams {
+                temperature,
+                seed: 1234,
+                top_k: 16,
+                top_p: 1.,
+                min_p: 0.,
+                ..Default::default()
+            };
+            let mut serial = Sampler::new(params.clone());
+            let mut sampled = Sampler::new(params);
+            let mut plain = nemoexp::mini_copy_engine();
+            let mut nano = Nano::fixture(nemoexp::mini_copy_engine());
+            nano.attach_dflash2(dir.path(), tree).unwrap();
+            let prompt = [8, 9, 10, 11, 12, 13, 14];
+            let mut logits = plain.prefill(&prompt).unwrap();
+            assert_eq!(nano.prefill(&prompt).unwrap(), logits);
+            // Anchor 15 exercises at least one accepted edge before the
+            // cyclic head diverges from the repeated mask prediction.
+            let mut token = 15;
+            let mut draws = 0;
+            while draws < 32 {
+                let (extra, rows) = nano.decode_spec(token).unwrap().unwrap();
+                assert_eq!(rows.len(), extra.len() + 1);
+                let mut keep = 0;
+                for (i, row) in rows.iter().enumerate() {
+                    keep += 1;
+                    serial.accept(token);
+                    sampled.accept(token);
+                    logits = plain.decode(token).unwrap();
+                    assert_eq!(row.len(), logits.len());
+                    assert!(row
+                        .iter()
+                        .zip(&logits)
+                        .all(|(a, b)| a.to_bits() == b.to_bits()));
+                    let proposal = extra
+                        .get(i)
+                        .map_or(Proposal::None, |&token| Proposal::Point { token });
+                    let verified = sampled.verify(row, proposal);
+                    token = serial.sample(&logits);
+                    assert_eq!(verified.token, token);
+                    draws += 1;
+                    if !verified.accepted {
+                        break;
+                    }
+                }
+                nano.spec_rewind(keep).unwrap();
+                assert_eq!(nano.inner.tokens(), plain.tokens());
+            }
+            assert!(nano.spec_counters().0 > 0);
+        }
     }
 }
