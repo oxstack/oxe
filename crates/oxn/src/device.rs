@@ -13,8 +13,8 @@ use std::sync::Mutex;
 use crate::{
     AttnParams, Backend, BatchArgs, Buf, DsaParams, GemmArgs, GemmStats, GemmW8a8Args, HcChainArgs,
     MoeFfnArgs, VtcmDraftCrcStats, VtcmDraftKvStats, VtcmDraftLoadStats, VtcmDraftStepStats,
-    OP_ATTN, OP_BATCH, OP_DSA, OP_GEMM_W8A8, OP_VTCM_DRAFT, VDRAFT_F_CHECK_CRC, VDRAFT_SUB_CRC,
-    VDRAFT_SUB_LOAD, VDRAFT_SUB_RESET_KV, VDRAFT_SUB_REWIND_KV, VDRAFT_SUB_STEP,
+    OP_ATTN, OP_BATCH, OP_DSA, OP_GEMM_W8A8, OP_NEMO_GDP, OP_VTCM_DRAFT, VDRAFT_F_CHECK_CRC,
+    VDRAFT_SUB_CRC, VDRAFT_SUB_LOAD, VDRAFT_SUB_RESET_KV, VDRAFT_SUB_REWIND_KV, VDRAFT_SUB_STEP,
 };
 
 #[repr(C)]
@@ -789,6 +789,69 @@ impl Device {
     /// True when the loaded DSP skeleton advertises `OXN_CAP_VTCM_DRAFT` (`OXN_OP_VTCM_DRAFT = 26`).
     pub fn has_vtcm_draft(&mut self) -> bool {
         (self.query_info_caps() & crate::CAP_VTCM_DRAFT) != 0
+    }
+
+    /// True when the loaded DSP skeleton advertises `OXN_CAP_NEMO_GDP` (`OXN_OP_NEMO_GDP = 28`).
+    pub fn has_nemo_gdp(&mut self) -> bool {
+        (self.query_info_caps() & crate::CAP_NEMO_GDP) != 0
+    }
+
+    /// Execute Strike #12 in-VTCM HVX FP32/qf32 NemoChonk GDP recurrence (`OXN_OP_NEMO_GDP = 28`).
+    pub fn nemo_gdp(
+        &mut self,
+        session: usize,
+        p: &crate::NemoGdpParams,
+    ) -> Result<crate::NemoGdpStats, String> {
+        if self.failed() {
+            return Err("device failed or closed".into());
+        }
+        if session >= self.sessions() {
+            return Err("nemo_gdp session out of range".into());
+        }
+        if self.imports.is_readonly(session as u32, p.state_out_slot)
+            || self.imports.is_readonly(session as u32, p.out_slot)
+        {
+            return Err("nemo_gdp output is read-only weight slot".into());
+        }
+        let a = p.try_to_wire_args()?;
+        let mut rsp = OxnRsp {
+            status: 0,
+            op: 0,
+            v: [0; 12],
+            magic: 0,
+            pad: 0,
+        };
+        let mut wall = 0f64;
+        let mut err = [0 as c_char; ERR_LEN];
+        let rc = unsafe {
+            oxn_host_cmd(
+                self.h,
+                session as c_int,
+                OP_NEMO_GDP,
+                a.as_ptr(),
+                a.len() as c_int,
+                &mut rsp,
+                &mut wall,
+                err.as_mut_ptr(),
+                ERR_LEN,
+            )
+        };
+        if rc != 0 {
+            return Err(format!("oxn NEMO_GDP: {}", err_text(&err)));
+        }
+        let v = &rsp.v;
+        let q = |lo: usize| v[lo] as u64 | ((v[lo + 1] as u64) << 32);
+        Ok(crate::NemoGdpStats {
+            wall_s: wall,
+            dsp_us: v[4],
+            pcycles: q(0),
+            wait_pcycles: q(2),
+            compute_pcycles: q(9),
+            chunk_t: v[5],
+            nchunks: v[6],
+            nw: v[7],
+            vtcm_used: v[8],
+        })
     }
 
     fn vtcm_draft_cmd(&mut self, session: usize, a: &[u32; 9]) -> Result<([u32; 12], f64), String> {
@@ -1655,6 +1718,18 @@ impl Backend for Device {
 
     fn supports_vtcm_draft(&mut self) -> bool {
         Device::has_vtcm_draft(self)
+    }
+
+    fn supports_nemo_gdp(&mut self) -> bool {
+        Device::has_nemo_gdp(self)
+    }
+
+    fn nemo_gdp(
+        &mut self,
+        session: usize,
+        p: &crate::NemoGdpParams,
+    ) -> Result<crate::NemoGdpStats, String> {
+        Device::nemo_gdp(self, session, p)
     }
 
     fn vtcm_draft_load(

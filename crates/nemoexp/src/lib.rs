@@ -9,6 +9,9 @@ pub mod gdp_ref;
 mod graph;
 #[cfg(feature = "npu-prefill")]
 mod hmx;
+pub mod hypic;
+#[cfg(target_os = "macos")]
+mod metal;
 pub mod mtp_screen;
 pub mod mxfp4;
 mod oracle;
@@ -24,7 +27,9 @@ pub mod stq;
 mod test_alloc;
 mod weights;
 #[cfg(feature = "testkit")]
-pub use engine::mini::{mini_batch_engine, mini_copy_engine, mini_engine, mini_stq_engine};
+pub use engine::mini::{
+    mini_batch_engine, mini_copy_engine, mini_engine, mini_stitch_engine, mini_stq_engine,
+};
 pub use engine::{
     prefill_batch, Engine, NemoSession, NemoShared, PrefixStore, Snapshot, MAX_VERIFY_ROWS,
 };

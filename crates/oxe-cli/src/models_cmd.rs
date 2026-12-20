@@ -288,7 +288,14 @@ impl Config {
                 }
             };
             let fast_mode = match table.get("fast_mode") {
-                None => kind == "image",
+                None => {
+                    kind == "image"
+                        || (kind == "chat"
+                            && !id.ends_with(":fast")
+                            && !id.ends_with(":strict")
+                            && !id.ends_with(":turbo")
+                            && id.len() + ":fast".len() <= 128)
+                }
                 Some(value) => value.as_bool().ok_or_else(|| {
                     format!(
                         "{}: models.{id}.fast_mode must be a boolean",
@@ -395,7 +402,7 @@ impl Config {
                 }
             }
             for (alias, mode) in model.routes(id).into_iter().skip(1) {
-                if (model.image() && alias.len() > 128)
+                if alias.len() > 128
                     || cfg.models.contains_key(&alias)
                     || !seen_aliases.insert(alias.clone())
                 {
@@ -461,7 +468,7 @@ impl Config {
             if let Some(fast_alias) = &model.fast_alias {
                 table["fast_alias"] = toml_edit::value(fast_alias.as_str());
             }
-            if model.image() || model.fast_mode {
+            if model.audio_kind().is_none() {
                 table["fast_mode"] = toml_edit::value(model.fast_mode);
             }
             if let Some(turbo_alias) = &model.turbo_alias {
@@ -996,7 +1003,14 @@ pub fn register(
     spec: Option<&str>,
 ) -> Result<ModelConfig, String> {
     let report = admission_report_with_opts(gguf, ctx, npu, draft, spec)?;
-    let model = model_from_admission(gguf, &report)?;
+    let mut model = model_from_admission(gguf, &report)?;
+    if id.ends_with(":fast")
+        || id.ends_with(":strict")
+        || id.ends_with(":turbo")
+        || id.len() + ":fast".len() > 128
+    {
+        model.fast_mode = false;
+    }
     save_model(path, id, model)
 }
 
@@ -1138,7 +1152,7 @@ pub fn model_from_admission(gguf: &Path, report: &Value) -> Result<ModelConfig, 
             margin_bytes: bytes("margin_bytes")?,
         },
         fast_alias: None,
-        fast_mode: false,
+        fast_mode: true,
         long_ctx_1m: false,
         turbo_alias: None,
         turbo_mode: false,
@@ -1339,7 +1353,13 @@ fn import_value(value: &Value) -> Result<Config, String> {
         };
         let image = arguments.windows(2).any(|a| a == ["--engine", "image"]);
         let fast_mode = match entry.get("fast_mode") {
-            None | Some(Value::Null) => image,
+            None | Some(Value::Null) => {
+                image
+                    || (!id.ends_with(":fast")
+                        && !id.ends_with(":strict")
+                        && !id.ends_with(":turbo")
+                        && id.len() + ":fast".len() <= 128)
+            }
             Some(Value::Bool(b)) => *b,
             Some(_) => return Err(format!("oxa.local.models.{id}.fast_mode must be a boolean")),
         };
@@ -1667,5 +1687,67 @@ margin_bytes = 1048576
         // Collision between turbo_alias and another model's fast_alias is refused.
         let colliding = toml.replace("minicpm5-max", "qwen4:fast");
         assert!(Config::parse(Path::new("/tmp/models.toml"), &colliding).is_err());
+    }
+
+    #[test]
+    fn llm_defaults_to_fast_mode_and_explicit_opt_out_round_trips() {
+        let toml = r#"
+version = 1
+
+[models.nano]
+model = "/models/nano"
+arguments = ["--engine", "nemochonk"]
+context_window = 32768
+max_output = 4096
+
+[models.nano.allocation_budget]
+kv_bytes_per_position = 1024
+scratch_bytes = 1024
+mtp_state_bytes = 0
+margin_bytes = 1048576
+
+[models.strict_only]
+model = "/models/strict.gguf"
+arguments = ["--engine", "qwen4"]
+context_window = 16384
+max_output = 4096
+fast_mode = false
+
+[models.strict_only.allocation_budget]
+kv_bytes_per_position = 1024
+scratch_bytes = 1024
+mtp_state_bytes = 0
+margin_bytes = 1048576
+"#;
+        let path = Path::new("/tmp/models.toml");
+        let cfg = Config::parse(path, toml).unwrap();
+        assert!(cfg.models["nano"].fast_mode);
+        assert_eq!(
+            cfg.models["nano"].routes("nano"),
+            vec![("nano".into(), "strict"), ("nano:fast".into(), "fast")]
+        );
+        assert!(!cfg.models["strict_only"].fast_mode);
+        assert_eq!(
+            cfg.models["strict_only"].routes("strict_only"),
+            vec![("strict_only".into(), "strict")]
+        );
+
+        let saved = cfg.to_toml();
+        assert!(saved.contains("fast_mode = false"), "{saved}");
+        let reparsed = Config::parse(path, &saved).unwrap();
+        assert_eq!(reparsed, cfg);
+
+        // Collision with a literal `nano:fast` model id fails unless nano opts out.
+        let colliding = format!(
+            "{toml}\n[models.'nano:fast']\nmodel = \"/models/other.gguf\"\narguments = []\ncontext_window = 4096\nmax_output = 1024\n[models.'nano:fast'.allocation_budget]\nkv_bytes_per_position = 1\nscratch_bytes = 0\nmtp_state_bytes = 0\nmargin_bytes = 1048576\n"
+        );
+        assert!(Config::parse(path, &colliding).is_err());
+
+        // Audio models never expose :fast and refuse fast_mode = true.
+        let audio = "[models.voice]\nkind='audio'\nmodel='dual-ar-fixture-v1'\n";
+        let audio_cfg = Config::parse(path, audio).unwrap();
+        assert!(!audio_cfg.models["voice"].fast_mode);
+        assert!(!audio_cfg.to_toml().contains("fast_mode"));
+        assert!(Config::parse(path, &format!("{audio}fast_mode = true\n")).is_err());
     }
 }

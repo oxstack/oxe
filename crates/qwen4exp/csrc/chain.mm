@@ -60,6 +60,13 @@ namespace {
 constexpr bool long_enabled(const char *opt) {
     return !opt || (opt[0]=='1' && opt[1]=='\0');
 }
+bool q8_self() {
+    static const bool enabled=[] {
+        const char *opt=std::getenv("OXE_METAL_KV_Q8_SELF");
+        return opt && long_enabled(opt);
+    }();
+    return enabled;
+}
 constexpr unsigned chain_rows(const char *opt, unsigned long long budget) {
     if(!long_enabled(opt) || budget<(32ull<<30)) return 6144u;
     // 8K additional rows need another 3 GiB including the host graph.
@@ -84,16 +91,14 @@ extern "C" unsigned fg_metal_chain_limit() {
         if(!long_enabled(opt)) return 6144u;
         @autoreleasepool {
             auto dev=MTLCreateSystemDefaultDevice();
-#if M3_LAB
             auto enabled=[](const char *name) {
                 const char *s=std::getenv(name);
                 return s && long_enabled(s);
             };
             // 32K logical positions, never more than 16K activations.
             if(dev.recommendedMaxWorkingSetSize>=(35ull<<30) &&
-               (enabled("OXE_METAL_LONG_CHAIN_SEGMENT") || enabled("OXE_TURN_STATE_LADDER")))
+               (q8_self() || enabled("OXE_METAL_LONG_CHAIN_SEGMENT") || enabled("OXE_TURN_STATE_LADDER")))
                 return 32768u;
-#endif
             return chain_rows(opt,dev.recommendedMaxWorkingSetSize);
         }
     }();
@@ -282,7 +287,10 @@ extern "C" bool fg_metal_chain(RecurrentLayer *layers,unsigned count,unsigned ro
         if (@available(macOS 12.0, *)) {
             // Preserve the existing Q4_K_S overlap schedule. Low-bit
             // expert chains keep the recurrent Z projection on Metal.
-            bool overlap=rows>=768;
+            // SGEMM consumes FP32 inputs, Metal consumes half panels. Use
+            // the same overlap path for full ladder rungs and large chunks.
+            // A common short tail still takes the Metal path.
+            bool overlap=rows>=(q8_self() ? 512u : 768u);
             for(unsigned l=0;l<count;++l) {
                 auto &a=layers[l];
                 if(a.experts.down_format!=5 || (!a.query && a.z->type!=GGML_TYPE_Q8_0))
@@ -443,13 +451,14 @@ extern "C" bool fg_metal_chain(RecurrentLayer *layers,unsigned count,unsigned ro
                     start("qsa_prefix",{kc,k}); flat(base*512);
                     start("qsa_prefix",{vc,q}); flat(base*512);
                 }
-                bool pairKV=preview && a.key->type==GGML_TYPE_Q8_0 && a.value->type==GGML_TYPE_Q8_0;
+                bool pairKV=(preview || rows>=1024) && a.key->type==GGML_TYPE_Q8_0 && a.value->type==GGML_TYPE_Q8_0;
                 if(pairKV) pair(a.key,a.value,low,v);
                 else dense(a.key,mixed,low);
                 rope(low,a.k_norm,up,256,2,256,1);
-                start("qsa_cache",{up,advance(kc,base*544),Arg(k,base*1024)});send(rows*16);
+                const char *cacheKernel=q8_self() ? "qsa_cache_self" : "qsa_cache";
+                start(cacheKernel,{up,advance(kc,base*544),Arg(k,base*1024)});send(rows*16);
                 if(!pairKV) dense(a.value,mixed,low);
-                start("qsa_cache",{pairKV ? v : low,advance(vc,base*544),Arg(q,base*1024)});send(rows*16);
+                start(cacheKernel,{pairKV ? v : low,advance(vc,base*544),Arg(q,base*1024)});send(rows*16);
                 dense(a.query,mixed,wide);
                 rope(wide,a.q_norm,v,256,16,512,1);
                 unsigned dims[]={2052,16,8,0};
@@ -506,7 +515,7 @@ extern "C" bool fg_metal_chain(RecurrentLayer *layers,unsigned count,unsigned ro
             mix(1);
             auto &e=a.experts;
             auto arena=expertBuffer(dev,e);
-            if(preview && a.shared_gate->type==GGML_TYPE_Q8_0 && a.shared_up->type==GGML_TYPE_Q8_0) pair(a.shared_gate,a.shared_up,low,up);
+            if((preview || rows>=1024) && a.shared_gate->type==GGML_TYPE_Q8_0 && a.shared_up->type==GGML_TYPE_Q8_0) pair(a.shared_gate,a.shared_up,low,up);
             else {
                 dense(a.shared_gate,mixed,low);
                 dense(a.shared_up,mixed,up);

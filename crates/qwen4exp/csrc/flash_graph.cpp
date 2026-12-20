@@ -448,7 +448,7 @@ struct fg_ctx {
         ggml_tensor * out = nullptr;
         void * g = nullptr;
         void (*del)(void *) = nullptr;
-        uint64_t key[6] = {};
+        uint64_t key[7] = {};
         bool valid = false;
         // S-b executor schedule for this graph (built on first use): node index, fused partner (-1), barrier before
         std::vector<int> ex_node, ex_fused;
@@ -11514,7 +11514,8 @@ struct G {
                 ggml_build_forward_expand(gf, tn);
             }
         };
-        const bool fused = (c.opts.fuse & FG_FUSE_HC) &&
+        const bool hc_verify_npu = w_inject && can_npu_hc_chain_verify_weights(w_down, w_up, nt);
+        const bool fused = !hc_verify_npu && (c.opts.fuse & FG_FUSE_HC) &&
                            fuse_hc_mix_supported(nt, w_down, w_up, w_inject, cols_exact);
         // Also exercise the folded attention path on the top-eight F32 fixture.
         const bool folded = fused && !c.trace &&
@@ -11582,7 +11583,7 @@ struct G {
         }
         ggml_tensor * xn = nullptr;
         ggml_tensor * inject = nullptr;
-        if (!try_build_hc_norm_inject(x, w_norm, w_inject, nt, il, "hc_norm", "hc_inject", xn, inject)) {
+        if (hc_verify_npu || !try_build_hc_norm_inject(x, w_norm, w_inject, nt, il, "hc_norm", "hc_inject", xn, inject)) {
             xn = build_norm(x, w_norm, -1);
             xn = ggml_reshape_2d(ctx0, xn, hc_dim, nt);
             cb(xn, "hc_norm", il);
@@ -12607,7 +12608,10 @@ struct G {
         const Layer & L = m.layers[il];
         const int64_t n_seqs = 1, n_seq_tokens = n_tokens;
         const int64_t head_k_dim = SSM_D, num_k_heads = SSM_KH, num_v_heads = m.shape.value_heads, head_v_dim = SSM_D;
-        if (!p && (c.opts.fuse & FG_FUSE_GDN) && c.opts.rs_view && rs_z < 0) {
+        const bool gdn_verify_npu = !p && c.npu_mm_fn && !c.npu_failed && m.npu_fused_qkv_gate.count(L.wqkv) &&
+                                    cur->type == GGML_TYPE_F32 && ggml_is_contiguous(cur) &&
+                                    npu_verify_fits(n_seq_tokens, L.wqkv->ne[0], L.wqkv->ne[1] + L.wqkv_gate->ne[1]);
+        if (!p && !gdn_verify_npu && (c.opts.fuse & FG_FUSE_GDN) && c.opts.rs_view && rs_z < 0) {
             // S-c P3 + P4 (bitwise = the nodes below, model-free tested): P3 = projections, gates, conv (+ the conv
             // state write in decode, or saved conv_input view in verify), silu, q/k norms; fast GDN op; P4 = gated norm,
             // ssm_out (+ ssm state write in decode, skipped in verify where fg_commit writes the accepted snapshot).
@@ -12711,9 +12715,9 @@ struct G {
         ggml_tensor * z = nullptr;
         ggml_tensor * beta = nullptr;
         ggml_tensor * gate = nullptr;
-        if (!cols_exact && c.npu_mm_fn && !c.npu_failed && m.npu_fused_qkv_gate.count(L.wqkv) &&
+        if (c.npu_mm_fn && !c.npu_failed && m.npu_fused_qkv_gate.count(L.wqkv) &&
             cur->type == GGML_TYPE_F32 && ggml_is_contiguous(cur) &&
-            (npu_fits(n_seq_tokens, L.wqkv->ne[0], L.wqkv->ne[1] + L.wqkv_gate->ne[1]) ||
+            ((!cols_exact && npu_fits(n_seq_tokens, L.wqkv->ne[0], L.wqkv->ne[1] + L.wqkv_gate->ne[1])) ||
              npu_verify_fits(n_seq_tokens, L.wqkv->ne[0], L.wqkv->ne[1] + L.wqkv_gate->ne[1]))) {
             // Overlap Hexagon HMX fused `qkv_gate` with CPU `ssm_beta` + `ssm_alpha` + `sigmoid/softplus/gate`.
             ggml_tensor * la[3] = {L.wqkv, L.wqkv_gate, cur};
@@ -13019,7 +13023,7 @@ struct G {
         return cur;
     }
 
-    ggml_tensor * build_moe_ffn(ggml_tensor * cur, int il) {
+    ggml_tensor * build_moe_ffn(ggml_tensor * cur, int il, bool skip_fuse_comb = false) {
         const Layer & L = m.layers[il];
         ggml_tensor * cur_in = cur;
         fused_ffn_out = nullptr;
@@ -13128,7 +13132,7 @@ struct G {
             experts = ggml_mul_mat_id(ctx0, L.ffn_down_exps, act, selected_experts);
             cb(experts, "ffn_moe_down", il);
         }
-        if (!shexp_pre && (c.opts.fuse & FG_FUSE_COMB)) {
+        if (!shexp_pre && !skip_fuse_comb && (c.opts.fuse & FG_FUSE_COMB)) {
             // S-c P6: shared expert + the weighted sum of the routed experts + the final add in one node
             // (bitwise = the nodes below and build_shexp + build_layer_ffn's add); build_layer_ffn returns it as ffn_out
             ggml_tensor * fc = fuse_build_shexp_combine(ctx0, c.fuse_barrier(), cur_in, experts, weights, L.ffn_gate_shexp,
@@ -13184,11 +13188,11 @@ struct G {
         shexp_pre = nullptr;
         // Overlap Hexagon HMX fused [ffn_gate_shexp || ffn_up_shexp] with CPU routed MoE across all 40 layers
         // during prefill (when P6 shexp_combine is inactive).
-        const bool npu_shexp = !cols_exact && c.npu_mm_fn && !c.npu_failed &&
+        const bool npu_shexp = c.npu_mm_fn && !c.npu_failed &&
                                m.npu_fused_shexp.count(L.ffn_gate_shexp) &&
                                cur->type == GGML_TYPE_F32 && ggml_is_contiguous(cur) &&
-                               (npu_fits(n_tokens, L.ffn_gate_shexp->ne[0],
-                                         L.ffn_gate_shexp->ne[1] + L.ffn_up_shexp->ne[1]) ||
+                               ((!cols_exact && npu_fits(n_tokens, L.ffn_gate_shexp->ne[0],
+                                                         L.ffn_gate_shexp->ne[1] + L.ffn_up_shexp->ne[1])) ||
                                 npu_verify_fits(n_tokens, L.ffn_gate_shexp->ne[0],
                                                 L.ffn_gate_shexp->ne[1] + L.ffn_up_shexp->ne[1]));
         ggml_tensor * shexp_tok = nullptr;
@@ -13198,7 +13202,7 @@ struct G {
             cb(shexp_tok, "npu_shexp_launch", il);
             ggml_build_forward_expand(gf, shexp_tok);
         }
-        ggml_tensor * moe_out = build_moe_ffn(cur, il);
+        ggml_tensor * moe_out = build_moe_ffn(cur, il, npu_shexp);
         if (fused_ffn_out) {
             cb(fused_ffn_out, "ffn_out", il);
             return fused_ffn_out;
@@ -13217,7 +13221,8 @@ struct G {
             ggml_tensor * g = ggml_swiglu(ctx0, comb);
             cb(g, "ffn_swiglu", il);
             if (m.npu_tensors.count(L.ffn_down_shexp) && g->type == GGML_TYPE_F32 && ggml_is_contiguous(g) &&
-                npu_fits(n_tokens, L.ffn_down_shexp->ne[0], L.ffn_down_shexp->ne[1])) {
+                ((!cols_exact && npu_fits(n_tokens, L.ffn_down_shexp->ne[0], L.ffn_down_shexp->ne[1])) ||
+                 npu_verify_fits(n_tokens, L.ffn_down_shexp->ne[0], L.ffn_down_shexp->ne[1]))) {
                 // Overlap Hexagon HMX ffn_down_shexp [512 -> 2048] with CPU shared_gate + sigmoid.
                 ggml_tensor * la[2] = {L.ffn_down_shexp, g};
                 ggml_tensor * dn_tok = ggml_custom_4d(ctx0, GGML_TYPE_F32, 1, 1, 1, 1, la, 2, npu_mm_launch_op, GGML_N_TASKS_MAX, &c);
@@ -13430,10 +13435,10 @@ struct G {
         return can_npu_hc_chain_weights(w_down, w_up, xn->ne[1]);
     }
 
-    bool can_npu_hc_chain_verify(ggml_tensor * w_down, ggml_tensor * w_up, ggml_tensor * xn) const {
+    bool can_npu_hc_chain_verify_weights(ggml_tensor * w_down, ggml_tensor * w_up, int64_t nt) const {
         const int64_t hc_dim = HC * m.shape.embedding;
-        if (cols_exact || !c.npu_hc_chain_fn || c.npu_failed ||
-            !w_down || !w_up || !xn || xn->type != GGML_TYPE_F32 || !ggml_is_contiguous(xn) ||
+        if (!c.npu_hc_chain_fn || c.npu_failed ||
+            !w_down || !w_up ||
             !m.npu_tensors.count(w_down) || !m.npu_tensors.count(w_up) ||
             w_down->ne[2] != 1 || w_down->ne[3] != 1 ||
             w_up->ne[2] != 1 || w_up->ne[3] != 1 ||
@@ -13442,7 +13447,14 @@ struct G {
             (m.shape.embedding % 32) != 0) {
             return false;
         }
-        return npu_verify_fits(xn->ne[1], hc_dim, hc_dim);
+        return npu_verify_fits(nt, hc_dim, hc_dim);
+    }
+
+    bool can_npu_hc_chain_verify(ggml_tensor * w_down, ggml_tensor * w_up, ggml_tensor * xn) const {
+        if (!xn || xn->type != GGML_TYPE_F32 || !ggml_is_contiguous(xn)) {
+            return false;
+        }
+        return can_npu_hc_chain_verify_weights(w_down, w_up, xn->ne[1]);
     }
 
     bool can_npu_hc_chain_sync(ggml_tensor * w_down, ggml_tensor * w_up, ggml_tensor * xn) const {
@@ -13565,9 +13577,9 @@ struct G {
     NpuAsyncOp launch_qkv_gate_full(const Layer & L, ggml_tensor * cur, int il) {
         const int64_t K = L.wqkv->ne[0], O = L.wqkv->ne[1] + L.wqkv_gate->ne[1];
         const int64_t nt = cur->ne[1];
-        if (!cols_exact && c.npu_mm_fn && !c.npu_failed && m.npu_fused_qkv_gate.count(L.wqkv) &&
+        if (c.npu_mm_fn && !c.npu_failed && m.npu_fused_qkv_gate.count(L.wqkv) &&
             cur->type == GGML_TYPE_F32 && ggml_is_contiguous(cur) &&
-            (npu_fits(nt, K, O) || npu_verify_fits(nt, K, O))) {
+            ((!cols_exact && npu_fits(nt, K, O)) || npu_verify_fits(nt, K, O))) {
             ggml_tensor * la[3] = {L.wqkv, L.wqkv_gate, cur};
             ggml_tensor * tok = ggml_custom_4d(ctx0, GGML_TYPE_F32, 1, 1, 1, 1, la, 3,
                                                npu_qkv_gate_launch_op, GGML_N_TASKS_MAX, &c);
@@ -13624,7 +13636,7 @@ struct G {
     };
 
     bool can_npu_shexp_chain(const Layer & L, ggml_tensor * cur) const {
-        if (cols_exact || !fg_npu_shexp_chain_enabled() || !c.npu_shexp_chain_fn || c.npu_failed ||
+        if (!fg_npu_shexp_chain_enabled() || !c.npu_shexp_chain_fn || c.npu_failed ||
             !L.ffn_gate_shexp || !L.ffn_up_shexp || !L.ffn_down_shexp ||
             !m.npu_fused_shexp.count(L.ffn_gate_shexp) || !m.npu_tensors.count(L.ffn_down_shexp) ||
             !cur || cur->type != GGML_TYPE_F32 || !ggml_is_contiguous(cur)) {
@@ -13638,7 +13650,7 @@ struct G {
             M <= 0 || M > 512 || (M % 32) != 0 || (K % 32) != 0 || (O % 32) != 0) {
             return false;
         }
-        return npu_fits(cur->ne[1], K, O) || npu_verify_fits(cur->ne[1], K, O);
+        return (!cols_exact && npu_fits(cur->ne[1], K, O)) || npu_verify_fits(cur->ne[1], K, O);
     }
 
     NpuShexpChainOp launch_shexp_chain_full(const Layer & L, ggml_tensor * cur, int il) {
@@ -17857,12 +17869,16 @@ static int fg_decode_impl(fg_ctx * c, const int32_t * tokens, int n_tokens, int 
     const bool skip_index_q = fg_is_qwen4_fast(m) && fg_qsa_skip_iq_enabled() &&
                               !(dump && dump->dir) && !c->trace &&
                               ((int64_t) (n_cells / KPOOL) <= eff_top_pool);
-    const uint64_t key[6] = {n_kv, n_pool, n_new_g,
+    const uint64_t key[7] = {n_kv, n_pool, n_new_g,
                              (uint64_t) n_sel | ((uint64_t) std::min(c->per_tok_cap, 0xffff) << 32) | ((uint64_t) (skip_index_q ? 1 : 0) << 48),
                              (uint64_t) (uintptr_t) c->expert_fn ^ ((uint64_t) (uintptr_t) m.ple_fn << 1),
                              (uint64_t) c->opts.fixed_attn | (uint64_t) c->opts.shexp_first << 8 | (uint64_t) c->opts.batch_min_tokens << 16 |
                              (uint64_t) (c->dflash_taps.active ? (1 + c->dflash_taps.tap_mode) : 0) << 37 |
-                             (uint64_t) (skip_output ? 1 : 0) << 39 | (uint64_t) c->opts.rs_view << 40 | (uint64_t) c->opts.fuse << 48};
+                             (uint64_t) (skip_output ? 1 : 0) << 39 | (uint64_t) c->opts.rs_view << 40 | (uint64_t) c->opts.fuse << 48,
+                             (uint64_t) (uint32_t) c->npu_verify_min_tokens |
+                             ((uint64_t) (c->npu_mm_fn && !c->npu_failed ? 1 : 0) << 32) |
+                             ((uint64_t) (c->npu_hc_chain_fn ? 1 : 0) << 33) |
+                             ((uint64_t) (c->npu_shexp_chain_fn ? 1 : 0) << 34)};
     const bool use_plain_galloc = (dslot == &c->dcs[0]);
     // All verify slots (dcs[1..]) share ONE `c->verify_galloc`. Because `ggml_gallocr_alloc_graph`
     // skips tensors whose `tensor->data` is already non-null, a cached verify slot whose shared
@@ -23480,6 +23496,292 @@ int fg_selftest_qsa_skip_iq(int nth) {
     g_qsa_skip_iq_override.store(-1, std::memory_order_relaxed);
     fg_ctx_free(ctx_ref);
     fg_ctx_free(ctx_opt);
+    fg_model_free(m);
+    return ok ? 0 : 1;
+}
+
+// Model-free selftest verifying that `OXE_QWEN4_VERIFY_HMX` (`npu_verify_min_tokens > 0`)
+// routes speculative linear & tree verify (`vmode = 1`, `cols_exact == true`, with fused
+// megakernels enabled) through concurrent HMX `hc_chain`, `qkv_gate`, `shexp_gate_up`, and
+// `shexp_down` launch/wait ops, while default `off` (`npu_verify_min_tokens == 0`) stays
+// strictly CPU-only and toggling on the same `fg_ctx` invalidates the cached verify graph.
+int fg_selftest_verify_hmx_eligibility(int nth) {
+    if (nth < 1) nth = 1;
+    constexpr ModelShape S{64, 4, 4, 16, 4, 32, 16, 16, 262144};
+    constexpr int64_t HC_DIM = HC * S.embedding;
+    constexpr int64_t HC_LR_T = 32;
+    constexpr int64_t VOC_TOK = 128;
+    constexpr int64_t PLE_ROWS_TOT = 512;
+    constexpr uint32_t N_CTX = 256;
+
+    auto * m = new fg_model();
+    m->shape = S;
+    m->test_fast_ops = true;
+    m->ple_mult[0] = 1000003ULL; m->ple_mult[1] = 2000003ULL; m->ple_mult[2] = 3000017ULL;
+    for (int i = 0; i < PLE_HEADS; ++i) {
+        m->ple_off[i] = (uint32_t) (i * 32);
+        m->ple_voc[i] = 32u;
+    }
+    m->ple_eos = 0;
+
+    std::vector<std::vector<float>> f32_bufs;
+    std::vector<ggml_fp16_t> out_w_f16;
+    f32_bufs.reserve(160);
+    ggml_init_params ip = {(size_t) 256 * ggml_tensor_overhead(), nullptr, true};
+    m->ctx = ggml_init(ip);
+
+    uint64_t rng = 0x9e3779b97f4a7c15ULL;
+    auto next_f32 = [&](float scale) -> float {
+        rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+        const int32_t v = (int32_t) ((rng >> 40) & 0xFFFF) - 32768;
+        return ((float) v / 32768.0f) * scale;
+    };
+    auto make_f32 = [&](const std::string & name, int64_t n0, int64_t n1 = 1, int64_t n2 = 1,
+                        float scale = 0.05f, float bias = 0.0f) -> ggml_tensor * {
+        int nd = 1;
+        int64_t ne[4] = {n0, n1, n2, 1};
+        if (n2 > 1) nd = 3;
+        else if (n1 > 1) nd = 2;
+        ggml_tensor * t = ggml_new_tensor(m->ctx, GGML_TYPE_F32, nd, ne);
+        ggml_set_name(t, name.c_str());
+        f32_bufs.emplace_back((size_t) (n0 * n1 * n2));
+        auto & buf = f32_bufs.back();
+        for (size_t i = 0; i < buf.size(); ++i) buf[i] = bias + next_f32(scale);
+        t->data = buf.data();
+        m->by_name[name] = t;
+        return t;
+    };
+
+    m->tok_embd = make_f32("token_embd.weight", S.embedding, VOC_TOK, 1, 0.2f);
+    {
+        out_w_f16.resize((size_t) S.embedding * (size_t) N_VOCAB);
+        for (size_t i = 0; i < out_w_f16.size(); ++i) out_w_f16[i] = ggml_fp32_to_fp16(next_f32(0.05f));
+        ggml_tensor * ow = ggml_new_tensor_2d(m->ctx, GGML_TYPE_F16, S.embedding, N_VOCAB);
+        ggml_set_name(ow, "output.weight");
+        ow->data = out_w_f16.data();
+        m->by_name["output.weight"] = ow;
+        m->output = ow;
+    }
+    m->hc_head_norm = make_f32("output_hc_norm.weight", S.embedding, HC, 1, 0.1f, 1.0f);
+    m->hc_head_down = make_f32("output_hc_down.weight", HC_DIM, HC_LR_T, 1, 0.05f);
+    m->hc_head_up   = make_f32("output_hc_up.weight", HC_LR_T, HC_DIM, 1, 0.05f);
+    m->per_layer_tok_embd = make_f32("per_layer_token_embd.weight", S.ple_width, PLE_ROWS_TOT, 1, 0.1f);
+
+    for (int il = 0; il < S.layers; ++il) {
+        Layer & L = m->layers[il];
+        auto n = [&](const char * s) { return "blk." + std::to_string(il) + "." + s; };
+        L.hc_attn_norm   = make_f32(n("hc_attn_norm.weight"), S.embedding, HC, 1, 0.1f, 1.0f);
+        L.hc_attn_down   = make_f32(n("hc_attn_down.weight"), HC_DIM, HC_LR_T, 1, 0.05f);
+        L.hc_attn_up     = make_f32(n("hc_attn_up.weight"), HC_LR_T, HC_DIM, 1, 0.05f);
+        L.hc_attn_inject = make_f32(n("hc_attn_inject.weight"), HC_DIM, HC, 1, 0.05f);
+        L.hc_ffn_norm    = make_f32(n("hc_ffn_norm.weight"), S.embedding, HC, 1, 0.1f, 1.0f);
+        L.hc_ffn_down    = make_f32(n("hc_ffn_down.weight"), HC_DIM, HC_LR_T, 1, 0.05f);
+        L.hc_ffn_up      = make_f32(n("hc_ffn_up.weight"), HC_LR_T, HC_DIM, 1, 0.05f);
+        L.hc_ffn_inject  = make_f32(n("hc_ffn_inject.weight"), HC_DIM, HC, 1, 0.05f);
+        if (is_recr(il)) {
+            const int64_t cch = S.conv_channels();
+            const int64_t vh_dim = SSM_D * S.value_heads;
+            L.wqkv       = make_f32(n("attn_qkv.weight"), S.embedding, cch, 1, 0.04f);
+            L.wqkv_gate  = make_f32(n("attn_gate.weight"), S.embedding, vh_dim, 1, 0.04f);
+            L.ssm_conv1d = make_f32(n("ssm_conv1d.weight"), SSM_CONV, cch, 1, 0.1f);
+            L.ssm_dt     = make_f32(n("ssm_dt.bias"), S.value_heads, 1, 1, 0.1f, -0.5f);
+            L.ssm_a      = make_f32(n("ssm_a"), S.value_heads, 1, 1, 0.1f, -0.5f);
+            L.ssm_beta   = make_f32(n("ssm_beta.weight"), S.embedding, S.value_heads, 1, 0.05f);
+            L.ssm_alpha  = make_f32(n("ssm_alpha.weight"), S.embedding, S.value_heads, 1, 0.05f);
+            L.ssm_norm   = make_f32(n("ssm_norm.weight"), SSM_D, 1, 1, 0.1f, 1.0f);
+            L.ssm_out    = make_f32(n("ssm_out.weight"), vh_dim, S.embedding, 1, 0.03f);
+        } else {
+            L.wq           = make_f32(n("attn_q.weight"), S.embedding, HEAD_D * S.heads * 2, 1, 0.04f);
+            L.wk           = make_f32(n("attn_k.weight"), S.embedding, HEAD_D * N_HEAD_KV, 1, 0.05f);
+            L.wv           = make_f32(n("attn_v.weight"), S.embedding, HEAD_D * N_HEAD_KV, 1, 0.05f);
+            L.wo           = make_f32(n("attn_output.weight"), HEAD_D * S.heads, S.embedding, 1, 0.03f);
+            L.attn_q_norm  = make_f32(n("attn_q_norm.weight"), HEAD_D, 1, 1, 0.1f, 1.0f);
+            L.attn_k_norm  = make_f32(n("attn_k_norm.weight"), HEAD_D, 1, 1, 0.1f, 1.0f);
+            L.index_q_proj = make_f32(n("indexer.q_proj.weight"), S.embedding, IDX_D * IDX_H, 1, 0.05f);
+            L.index_k_proj = make_f32(n("indexer.k_proj.weight"), S.embedding, IDX_D, 1, 0.05f);
+            L.index_q_norm = make_f32(n("indexer.q_norm.weight"), IDX_D, 1, 1, 0.1f, 1.0f);
+            L.index_k_norm = make_f32(n("indexer.k_norm.weight"), IDX_D, 1, 1, 0.1f, 1.0f);
+        }
+        if (il == PLE_LAYER) {
+            L.ple_key        = make_f32(n("ple_key.weight"), S.ple_width * PLE_HEADS, HC_DIM, 1, 0.05f);
+            L.ple_value      = make_f32(n("ple_value.weight"), S.ple_width * PLE_HEADS, S.embedding, 1, 0.05f);
+            L.ple_norm_key   = make_f32(n("ple_norm_key.weight"), S.embedding, HC, 1, 0.1f, 1.0f);
+            L.ple_norm_query = make_f32(n("ple_norm_query.weight"), S.embedding, HC, 1, 0.1f, 1.0f);
+            L.ple_norm_conv  = make_f32(n("ple_norm_conv.weight"), S.embedding, HC, 1, 0.1f, 1.0f);
+            L.ple_conv1d     = make_f32(n("ple_conv1d.weight"), PLE_KERN, HC_DIM, 1, 0.1f);
+        }
+        L.ffn_gate_inp       = make_f32(n("ffn_gate_inp.weight"), S.embedding, S.experts, 1, 0.05f);
+        L.ffn_gate_exps      = make_f32(n("ffn_gate_exps.weight"), S.embedding, S.expert_width, S.experts, 0.04f);
+        L.ffn_up_exps        = make_f32(n("ffn_up_exps.weight"), S.embedding, S.expert_width, S.experts, 0.04f);
+        L.ffn_down_exps      = make_f32(n("ffn_down_exps.weight"), S.expert_width, S.embedding, S.experts, 0.04f);
+        L.ffn_gate_inp_shexp = make_f32(n("ffn_gate_inp_shexp.weight"), S.embedding, 1, 1, 0.05f);
+        L.ffn_gate_shexp     = make_f32(n("ffn_gate_shexp.weight"), S.embedding, S.expert_width, 1, 0.04f);
+        L.ffn_up_shexp       = make_f32(n("ffn_up_shexp.weight"), S.embedding, S.expert_width, 1, 0.04f);
+        L.ffn_down_shexp     = make_f32(n("ffn_down_shexp.weight"), S.expert_width, S.embedding, 1, 0.04f);
+
+        // Register NPU weights across all 4 layers.
+        fg_model_mark_npu(m, n("hc_attn_down.weight").c_str());
+        fg_model_mark_npu(m, n("hc_attn_up.weight").c_str());
+        fg_model_mark_npu(m, n("hc_ffn_down.weight").c_str());
+        fg_model_mark_npu(m, n("hc_ffn_up.weight").c_str());
+        if (is_recr(il)) fg_model_mark_npu(m, n("attn_qkv_gate.fused").c_str());
+        fg_model_mark_npu(m, n("ffn_gate_up_shexp.fused").c_str());
+        fg_model_mark_npu(m, n("ffn_down_shexp.weight").c_str());
+    }
+
+    struct Counters {
+        int hc_launch = 0, hc_wait = 0;
+        int qkv_launch = 0, qkv_wait = 0;
+        int shexp_gu_launch = 0, shexp_gu_wait = 0;
+        int shexp_dn_launch = 0, shexp_dn_wait = 0;
+        int unexpected_mm = 0;
+        void reset() { *this = Counters{}; }
+    } ctr;
+
+    auto mm_cb = [](const char * name, int64_t K, int64_t O, int64_t T,
+                    const float * x, float * y, int ith, int nth, void * ud) -> int {
+        (void) K; (void) x; (void) nth;
+        auto * st = (Counters *) ud;
+        if (ith != 0) return 0;
+        const bool is_launch = (y == nullptr);
+        const std::string s(name ? name : "");
+        if (s.find(".attn_qkv_gate.fused") != std::string::npos) {
+            if (is_launch) st->qkv_launch++;
+            else { st->qkv_wait++; std::fill(y, y + T * O, 0.01f); }
+        } else if (s.find(".ffn_gate_up_shexp.fused") != std::string::npos) {
+            if (is_launch) st->shexp_gu_launch++;
+            else { st->shexp_gu_wait++; std::fill(y, y + T * O, 0.02f); }
+        } else if (s.find(".ffn_down_shexp.weight") != std::string::npos) {
+            if (is_launch) st->shexp_dn_launch++;
+            else { st->shexp_dn_wait++; std::fill(y, y + T * O, 0.03f); }
+        } else {
+            st->unexpected_mm++;
+            return -1;
+        }
+        return 0;
+    };
+
+    auto hc_cb = [](int phase, const char * w_down, const char * w_up,
+                    int64_t K, int64_t M, int64_t embd, int64_t hc, int64_t T,
+                    const float * xn, float * out, int ith, int nth, void * ud) -> int {
+        (void) w_down; (void) w_up; (void) K; (void) M; (void) hc; (void) xn; (void) nth;
+        auto * st = (Counters *) ud;
+        if (ith != 0) return 0;
+        if (phase == FG_HC_CHAIN_LAUNCH) st->hc_launch++;
+        else if (phase == FG_HC_CHAIN_WAIT) {
+            st->hc_wait++;
+            std::fill(out, out + T * embd, 0.04f);
+        } else {
+            return -1;
+        }
+        return 0;
+    };
+
+    fg_options opts{};
+    opts.rs_view = 1;
+    opts.executor = 1;
+    opts.fuse = FG_FUSE_HC | FG_FUSE_GDN | FG_FUSE_COMB | FG_FUSE_ROUTER;
+    fg_ctx * ctx = fg_ctx_new(m, N_CTX);
+    if (!ctx) { fg_model_free(m); return 1; }
+    fg_ctx_set_options(ctx, &opts);
+    fg_ctx_set_npu_mm_fn(ctx, mm_cb, &ctr, 32);
+    fg_ctx_set_npu_hc_chain_fn(ctx, hc_cb, &ctr);
+    fg_ctx_set_npu_limits(ctx, 32LL << 20, 64LL << 20);
+
+    bool ok = true;
+    std::vector<float> logits(6 * (size_t) N_VOCAB);
+    auto all_finite = [&](int n) {
+        for (size_t i = 0; i < (size_t) n * N_VOCAB; ++i) {
+            if (!std::isfinite(logits[i])) return false;
+        }
+        return true;
+    };
+
+    // Prime KV/state with 4 tokens (below npu_min_tokens=32).
+    const int32_t prompt[4] = {1, 2, 3, 4};
+    if (fg_decode(ctx, prompt, 4, nth, logits.data(), nullptr) != 0) ok = false;
+
+    const int32_t vtoks4[4] = {5, 6, 7, 8};
+    const int32_t vtoks3[3] = {5, 6, 7};
+    const int32_t vtoks6[6] = {10, 11, 12, 13, 14, 15};
+    const int32_t vpars6[6] = {-1, 0, 1, 0, 3, 2};
+
+    // 1. Default off (`npu_verify_min_tokens == 0`): vmode=1 must stay strictly CPU-only.
+    ctr.reset();
+    fg_ctx_set_npu_verify_min_tokens(ctx, 0);
+    int rc = fg_verify(ctx, vtoks4, 4, nth, logits.data(), nullptr);
+    int crc = (rc == 0) ? fg_commit(ctx, 1) : -1;
+    if (rc != 0 || crc != 0 || !all_finite(4) ||
+        ctr.hc_launch != 0 || ctr.qkv_launch != 0 || ctr.shexp_gu_launch != 0 || ctr.shexp_dn_launch != 0 ||
+        ctr.unexpected_mm != 0 || ctx->npu_failed) {
+        std::fprintf(stderr, "fg_selftest_verify_hmx_eligibility FAIL off(4) rc=%d crc=%d hc=%d qkv=%d gu=%d dn=%d unexp=%d failed=%d\n",
+                     rc, crc, ctr.hc_launch, ctr.qkv_launch, ctr.shexp_gu_launch, ctr.shexp_dn_launch, ctr.unexpected_mm, (int) ctx->npu_failed);
+        ok = false;
+    }
+
+    // 2. Opt in (`npu_verify_min_tokens == 4`) on the SAME ctx: must bust DecCache and route
+    //    linear verify (n=4) through hc_chain, qkv_gate, shexp_gate_up, and shexp_down!
+    ctr.reset();
+    fg_ctx_set_npu_verify_min_tokens(ctx, 4);
+    rc = fg_verify(ctx, vtoks4, 4, nth, logits.data(), nullptr);
+    crc = (rc == 0) ? fg_commit(ctx, 1) : -1;
+    if (rc != 0 || crc != 0 || !all_finite(4) ||
+        ctr.hc_launch != 8 || ctr.hc_wait != 8 ||
+        ctr.qkv_launch != 3 || ctr.qkv_wait != 3 ||
+        ctr.shexp_gu_launch != 4 || ctr.shexp_gu_wait != 4 ||
+        ctr.shexp_dn_launch != 4 || ctr.shexp_dn_wait != 4 ||
+        ctr.unexpected_mm != 0 || ctx->npu_failed) {
+        std::fprintf(stderr, "fg_selftest_verify_hmx_eligibility FAIL on(4) rc=%d crc=%d hc=%d/%d qkv=%d/%d gu=%d/%d dn=%d/%d unexp=%d failed=%d\n",
+                     rc, crc, ctr.hc_launch, ctr.hc_wait, ctr.qkv_launch, ctr.qkv_wait,
+                     ctr.shexp_gu_launch, ctr.shexp_gu_wait, ctr.shexp_dn_launch, ctr.shexp_dn_wait,
+                     ctr.unexpected_mm, (int) ctx->npu_failed);
+        ok = false;
+    }
+
+    // 3. Below threshold (n=3 < 4): must remain CPU-only.
+    ctr.reset();
+    rc = fg_verify(ctx, vtoks3, 3, nth, logits.data(), nullptr);
+    crc = (rc == 0) ? fg_commit(ctx, 1) : -1;
+    if (rc != 0 || crc != 0 || !all_finite(3) ||
+        ctr.hc_launch != 0 || ctr.qkv_launch != 0 || ctr.shexp_gu_launch != 0 || ctr.shexp_dn_launch != 0 ||
+        ctr.unexpected_mm != 0 || ctx->npu_failed) {
+        std::fprintf(stderr, "fg_selftest_verify_hmx_eligibility FAIL on(3) rc=%d crc=%d hc=%d qkv=%d gu=%d dn=%d\n",
+                     rc, crc, ctr.hc_launch, ctr.qkv_launch, ctr.shexp_gu_launch, ctr.shexp_dn_launch);
+        ok = false;
+    }
+
+    // 4. Tree verify (n=6 >= 4): must also take the concurrent HMX verify split cleanly.
+    const int32_t commit_path[2] = {0, 1};
+    ctr.reset();
+    rc = fg_verify_tree(ctx, vtoks6, vpars6, 6, nth, logits.data(), nullptr);
+    crc = (rc == 0) ? fg_commit_tree(ctx, commit_path, 2) : -1;
+    if (rc != 0 || crc != 0 || !all_finite(6) ||
+        ctr.hc_launch != 8 || ctr.hc_wait != 8 ||
+        ctr.qkv_launch != 3 || ctr.qkv_wait != 3 ||
+        ctr.shexp_gu_launch != 4 || ctr.shexp_gu_wait != 4 ||
+        ctr.shexp_dn_launch != 4 || ctr.shexp_dn_wait != 4 ||
+        ctr.unexpected_mm != 0 || ctx->npu_failed) {
+        std::fprintf(stderr, "fg_selftest_verify_hmx_eligibility FAIL tree(6) rc=%d crc=%d hc=%d/%d qkv=%d/%d gu=%d/%d dn=%d/%d unexp=%d failed=%d\n",
+                     rc, crc, ctr.hc_launch, ctr.hc_wait, ctr.qkv_launch, ctr.qkv_wait,
+                     ctr.shexp_gu_launch, ctr.shexp_gu_wait, ctr.shexp_dn_launch, ctr.shexp_dn_wait,
+                     ctr.unexpected_mm, (int) ctx->npu_failed);
+        ok = false;
+    }
+
+    // 5. Toggle back off on the SAME ctx: DecCache must invalidate back to 0 NPU launches.
+    ctr.reset();
+    fg_ctx_set_npu_verify_min_tokens(ctx, 0);
+    rc = fg_verify(ctx, vtoks4, 4, nth, logits.data(), nullptr);
+    crc = (rc == 0) ? fg_commit(ctx, 1) : -1;
+    if (rc != 0 || crc != 0 || !all_finite(4) ||
+        ctr.hc_launch != 0 || ctr.qkv_launch != 0 || ctr.shexp_gu_launch != 0 || ctr.shexp_dn_launch != 0 ||
+        ctr.unexpected_mm != 0 || ctx->npu_failed) {
+        std::fprintf(stderr, "fg_selftest_verify_hmx_eligibility FAIL toggle_off(4) rc=%d crc=%d hc=%d qkv=%d gu=%d dn=%d\n",
+                     rc, crc, ctr.hc_launch, ctr.qkv_launch, ctr.shexp_gu_launch, ctr.shexp_dn_launch);
+        ok = false;
+    }
+
+    fg_ctx_free(ctx);
     fg_model_free(m);
     return ok ? 0 : 1;
 }

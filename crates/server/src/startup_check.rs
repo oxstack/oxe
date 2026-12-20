@@ -256,6 +256,7 @@ const KNOWN: &[(&str, Kind)] = &[
             }
         }),
     ),
+    ("OXE_HYPIC_STITCH", Kind::Word(&["off", "on", "0", "1"])),
     // Nano opens or creates this file. Relative paths and arbitrary extensions are valid.
     ("OXE_NEMO_PACK_CACHE", Kind::Any),
     ("OXE_NEMO_KV_FP8", Kind::Bool01),
@@ -275,7 +276,10 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_NEMO_VTCM_DRAFTER", VTCM_PACK),
     ("OXE_QWEN4_VTCM_DRAFTER", VTCM_PACK),
     ("OXE_NEMO_HMX_DSA", Kind::Bool01),
+    ("OXN_NEMO_GDP_HVX", Kind::Word(&["off", "auto", "on"])),
     ("OXE_NEMO_SPIN_POOL", Kind::Bool01),
+    ("OXE_NEMO_METAL", Kind::Word(&["off", "auto", "on"])),
+    ("OXE_NEMO_METAL_OXMX4Z", Kind::Bool01),
     ("OXE_NEMO_MXFP4_ZIP", Kind::Bool01),
     (
         "OXE_NEMO_MXFP4_HOT_UNPACKED_SLOTS",
@@ -438,6 +442,7 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_METAL_QWEN_PLE", Kind::Bool01),
     ("OXE_METAL_STEP_PROFILE", Kind::Bool01),
     ("OXE_METAL_HEAD_AUDIT", Kind::Bool01),
+    ("OXE_METAL_KV_Q8_SELF", Kind::Bool01),
     ("OXE_METAL_LONG_CHAIN_SEGMENT", Kind::Bool01),
     ("OXE_TURN_STATE_LADDER", Kind::Bool01),
     ("OXE_TURN_STATE_LADDER_MB", Kind::Uint(0, u32::MAX as u64)),
@@ -681,6 +686,14 @@ fn parse_u64(s: &str) -> Option<u64> {
 /// Validate one value; Ok(effective) or Err(why).
 fn check_one(name: &str, kind: Kind, v: &str) -> Result<serde_json::Value, String> {
     use serde_json::Value as J;
+    // The Metal step encoder reads the raw value, including whitespace.
+    if name == "OXE_METAL_PLE_ASYNC_L0" {
+        return match v {
+            "1" => Ok(J::Bool(true)),
+            "0" | "off" => Ok(J::Bool(false)),
+            _ => Err(format!("{name}={v:?}: 0, off or 1")),
+        };
+    }
     if name == "OXE_NEMO_PACK_CACHE" && v.is_empty() {
         return Err(format!("{name} must name a cache file"));
     }
@@ -785,8 +798,12 @@ fn check_one(name: &str, kind: Kind, v: &str) -> Result<serde_json::Value, Strin
 /// Validate the `OXE_*` variables of `env` (name, value).
 pub fn check_env(env: &[(String, String)]) -> EnvReport {
     let mut r = EnvReport::default();
-    let mut env: Vec<&(String, String)> =
-        env.iter().filter(|(k, _)| k.starts_with("OXE_")).collect();
+    let mut env: Vec<&(String, String)> = env
+        .iter()
+        .filter(|(k, _)| {
+            k.starts_with("OXE_") || (k.starts_with("OXN_") && KNOWN.iter().any(|(n, _)| n == k))
+        })
+        .collect();
     env.sort();
     for (k, v) in env {
         match KNOWN.iter().find(|(n, _)| n == k) {
@@ -919,11 +936,27 @@ fn nano_thread_overrides() {
 #[test]
 fn nano_accelerator_settings() {
     let check = |key: &str, v: &str| check_env(&[(key.into(), v.into())]).errors.len();
+    for mode in ["off", "auto", "on"] {
+        assert_eq!(check("OXE_NEMO_METAL", mode), 0);
+    }
+    for v in ["1", "0", "on", "off"] {
+        assert_eq!(check("OXE_HYPIC_STITCH", v), 0);
+    }
+    assert_eq!(check("OXE_HYPIC_STITCH", "auto"), 1);
+    assert_eq!(check("OXE_NEMO_METAL", "enabled"), 1);
+    assert_eq!(check("OXE_NEMO_METAL_OXMX4Z", "on"), 1);
     for v in ["0", "1"] {
+        assert_eq!(check("OXE_NEMO_METAL_OXMX4Z", v), 0);
         assert_eq!(check("OXE_NEMO_HMX_DSA", v), 0)
     }
     for v in ["", "2", "true", " 1"] {
         assert_eq!(check("OXE_NEMO_HMX_DSA", v), 1)
+    }
+    for v in ["off", "auto", "on"] {
+        assert_eq!(check("OXN_NEMO_GDP_HVX", v), 0)
+    }
+    for v in ["1", "true", "bogus"] {
+        assert_eq!(check("OXN_NEMO_GDP_HVX", v), 1)
     }
     for v in ["0", "65537", "bad"] {
         assert_eq!(check("OXE_NEMO_ONLINE_DISTILL_INTERVAL", v), 1);
@@ -966,6 +999,18 @@ fn nano_spec_ahead_and_tool_switches() {
         for value in ["", "2", "true"] {
             assert_eq!(check(value).errors.len(), 1);
         }
+    }
+}
+
+#[test]
+fn metal_ple_async_overrides() {
+    let key = "OXE_METAL_PLE_ASYNC_L0";
+    let check = |v: &str| check_env(&[(key.into(), v.into())]);
+    for (v, enabled) in [("0", false), ("off", false), ("1", true)] {
+        assert_eq!(check(v).effective[key]["effective"], enabled);
+    }
+    for v in ["", " 1 ", "10"] {
+        assert_eq!(check(v).errors.len(), 1);
     }
 }
 

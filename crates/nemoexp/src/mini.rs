@@ -449,7 +449,7 @@ pub fn mini_batch_engine() -> Engine {
 }
 
 /// A real miniature trunk with a cyclic next-token head for server stop tests.
-#[cfg(feature = "testkit")]
+#[cfg(any(feature = "testkit", all(test, target_os = "macos")))]
 pub fn mini_copy_engine() -> Engine {
     let dir = tempfile::tempdir().unwrap();
     let mut st = fixtures().0;
@@ -5310,4 +5310,107 @@ fn kv_fp8_checkpoint_identity() {
         .status()
         .unwrap()
         .success());
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+#[ignore = "invoked in isolated processes by metal_decode_parity"]
+fn metal_sequence() {
+    for sampled in [false, true] {
+        let mut engine = mini_copy_engine();
+        assert_eq!(
+            engine.state_id().starts_with("nano-metal-fp32-"),
+            crate::metal::enabled()
+        );
+        let mut logits = engine.prefill(&[1, 2, 3, 4]).unwrap();
+        let mut ids = Vec::new();
+        let mut rows = Vec::new();
+        for draw in [0.31, 0.7, 0.95, 0.02, 0.51, 0.38, 0.82, 0.12] {
+            let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let id = if sampled {
+                let p: Vec<_> = logits.iter().map(|v| ((v - max) / 2.5).exp()).collect();
+                let mut u = draw * p.iter().sum::<f32>();
+                p.iter()
+                    .position(|v| {
+                        u -= v;
+                        u <= 0.
+                    })
+                    .unwrap()
+            } else {
+                logits.iter().position(|&v| v == max).unwrap()
+            };
+            ids.push(id);
+            rows.push(logits);
+            logits = engine.decode(id as u32).unwrap();
+        }
+        println!("sequence {}", json!([ids, rows]));
+    }
+    let calls = crate::metal::DISPATCHES.load(std::sync::atomic::Ordering::Relaxed);
+    println!("dispatches {calls}");
+    assert_eq!(
+        calls > 0,
+        std::env::var("OXE_NEMO_METAL").as_deref() == Ok("on")
+    );
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+#[ignore = "physical Apple GPU"]
+fn metal_decode_parity() {
+    let run = |mode: &str| {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["metal_sequence", "--ignored", "--nocapture"])
+            .env("OXE_NEMO_METAL", mode)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            output.status.success(),
+            "{stdout} {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let mut data = vec![];
+        for line in stdout.lines() {
+            if let Some((_, sequence)) = line.split_once("sequence [") {
+                data.push(
+                    serde_json::from_str::<(Vec<usize>, Batch)>(&format!("[{sequence}")).unwrap(),
+                );
+            } else if line.contains("dispatches") {
+                println!("{mode} {line}")
+            }
+        }
+        assert_eq!(data.len(), 2);
+        data
+    };
+    for ((ids, a), (other, b)) in run("off").into_iter().zip(run("on")) {
+        println!("tokens={ids:?}");
+        assert_eq!(ids, other);
+        assert!(crate::metal::tests::metrics("mini", &a, &b).0 < 1e-5);
+    }
+}
+
+/// Long-context test fixture. Two vocabulary IDs intentionally share one
+/// embedding so a replacement can provably leave every causal row unchanged.
+#[cfg(feature = "testkit")]
+pub fn mini_stitch_engine() -> Engine {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut tensors, _) = fixtures();
+    let row = 2 * S.d;
+    tensors
+        .get_mut("tok_embeddings.weight")
+        .unwrap()
+        .2
+        .copy_within(row..2 * row, 2 * row);
+    write_st(dir.path(), tensors);
+    let (f, d) = weights::Files::open(dir.path()).unwrap();
+    Engine::new(
+        (f.plan(&d, S, true, Bf16).unwrap(), 2048),
+        S,
+        2048,
+        0,
+        pool(&[]).unwrap(),
+        false,
+        || Some(u64::MAX),
+    )
+    .unwrap()
 }

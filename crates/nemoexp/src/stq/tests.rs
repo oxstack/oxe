@@ -2,6 +2,19 @@ use super::*;
 use crate::test_alloc::local_count;
 use std::time::Instant;
 
+fn allocation_pool() -> std::result::Result<rayon::ThreadPool, rayon::ThreadPoolBuildError> {
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build()?;
+    #[cfg(target_os = "macos")]
+    {
+        // Darwin allocates a pthread mutex and condition variable the
+        // first time a Rayon worker parks. Warm every worker, then give
+        // the pool an idle interval before measuring the routed code.
+        pool.broadcast(|_| ());
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    Ok(pool)
+}
+
 const RATES: [Rate; 3] = [Rate::Two, Rate::TwoAndHalf, Rate::Three];
 fn random(seed: &mut u32) -> u8 {
     *seed ^= *seed << 13;
@@ -258,43 +271,39 @@ fn check_routes(format: Format) {
     let mut stats = crate::stats::Stats::default();
     // Match Engine::decode. Injecting work from outside the Rayon
     // pool can grow its injector independently of the routed hot loop.
-    rayon::ThreadPoolBuilder::new()
-        .num_threads(4)
-        .build()
-        .unwrap()
-        .install(|| {
-            for pass in 0..3 {
-                if pass == 2 {
-                    // Force wrap and eviction between ranks.
-                    arena.truncate(2 * length(Rate::Three));
-                    store.resize(arena.len());
-                }
-                sum[0].fill(0.);
-                let before = local_count();
-                store
-                    .run(
-                        &mut arena,
-                        keys[0] / NANO.experts,
-                        &ids,
-                        &[0.1; 10],
-                        &latent,
-                        &mut sum,
-                        &mut stats,
-                        None,
-                    )
-                    .unwrap();
-                assert_eq!(before, local_count());
-                assert_eq!(&store.scratch.outputs[..expected.len()], expected);
-                assert_eq!(
-                    (stats.hits, stats.decode_misses),
-                    [(0, 10), (10, 10), (10, 20)][pass]
-                );
-                assert!(sum[0].iter().all(|v| v.is_finite()));
-                if format == Format::Stq2 {
-                    assert_eq!(sum[0], grouped_sum);
-                }
+    allocation_pool().unwrap().install(|| {
+        for pass in 0..3 {
+            if pass == 2 {
+                // Force wrap and eviction between ranks.
+                arena.truncate(2 * length(Rate::Three));
+                store.resize(arena.len());
             }
-        });
+            sum[0].fill(0.);
+            let before = local_count();
+            store
+                .run(
+                    &mut arena,
+                    keys[0] / NANO.experts,
+                    &ids,
+                    &[0.1; 10],
+                    &latent,
+                    &mut sum,
+                    &mut stats,
+                    None,
+                )
+                .unwrap();
+            assert_eq!(before, local_count());
+            assert_eq!(&store.scratch.outputs[..expected.len()], expected);
+            assert_eq!(
+                (stats.hits, stats.decode_misses),
+                [(0, 10), (10, 10), (10, 20)][pass]
+            );
+            assert!(sum[0].iter().all(|v| v.is_finite()));
+            if format == Format::Stq2 {
+                assert_eq!(sum[0], grouped_sum);
+            }
+        }
+    });
 }
 
 #[test]
@@ -514,8 +523,506 @@ fn projection_preserves_block_rounding_and_lane_order() {
     for rate in RATES {
         for cols in [128, 768, 1024, 3072, 4096] {
             check::<1>(rate, cols);
+            check::<2>(rate, cols);
+            check::<3>(rate, cols);
             check::<4>(rate, cols);
             check::<8>(rate, cols);
+        }
+    }
+}
+
+#[cfg(all(
+    target_arch = "aarch64",
+    any(target_os = "linux", target_os = "macos"),
+    target_endian = "little",
+    not(feature = "portable-stq")
+))]
+#[test]
+fn zero_fallback_on_aarch64_for_all_m() {
+    const {
+        assert!(
+            cfg!(nemo_stq_asm),
+            "nemo_stq_asm must be enabled on Linux/macOS aarch64"
+        );
+    }
+    assert!(
+        std::arch::is_aarch64_feature_detected!("dotprod"),
+        "dotprod must be present for native STQ asm"
+    );
+    for m in 1..=8 {
+        assert!(
+            kernel::uses_native_asm(m),
+            "kernel must use native asm for M={m}"
+        );
+        assert!(
+            sparse::uses_native_asm(m),
+            "sparse W2 must use native asm for M={m}"
+        );
+    }
+    // Verify dot() tile primitive matches reference for every M=1..=8 and rate.
+    let mut seed = 555u32;
+    for rate in RATES {
+        for m in 1..=8 {
+            for _ in 0..256 {
+                let w: Vec<u8> = (0..rate.bytes()).map(|_| random(&mut seed)).collect();
+                let x: Vec<[i8; 32]> = (0..m)
+                    .map(|_| std::array::from_fn(|_| random(&mut seed) as i8))
+                    .collect();
+                let mut expected = vec![[0i32; 4]; m];
+                decode(rate, &w, |r, c, v| {
+                    for (y, a) in expected.iter_mut().zip(&x) {
+                        y[r] += i32::from(v) * i32::from(a[c]);
+                    }
+                });
+                let mut actual = vec![[0i32; 4]; m];
+                dot(rate, &w, &x, &mut actual);
+                assert_eq!(actual, expected, "dot M={m} {rate:?}");
+            }
+        }
+    }
+}
+
+#[cfg(all(nemo_stq_asm, not(feature = "portable-stq")))]
+#[test]
+fn verify_mat_and_sparse_batch_0ulp_parity() {
+    fn check_mat<const M: usize>(rate: Rate, cols: usize, ngroups: usize, row_stride: usize) {
+        let mut seed = 1337u32 ^ (M as u32 * 97) ^ (ngroups as u32 * 31) ^ (cols as u32);
+        let tiles = cols / 128;
+        let mut weights = vec![0u8; ngroups * tiles * rate.tile()];
+        for tile in weights.chunks_exact_mut(rate.tile()) {
+            for b in &mut *tile {
+                *b = random(&mut seed);
+            }
+            for scale in tile[..8].as_chunks_mut::<2>().0 {
+                scale[1] &= 0xbb; // finite, including negative and subnormal
+            }
+        }
+        let q: Vec<[i8; 32]> = (0..tiles * 4 * M)
+            .map(|_| std::array::from_fn(|_| random(&mut seed) as i8))
+            .collect();
+        let factors: Vec<f32> = (0..q.len())
+            .map(|_| (random(&mut seed) as f32 - 127.5) / 1000.)
+            .collect();
+        let mut expected = vec![f32::from_bits(0x7fc0_1234); M * row_stride];
+        for (i, tile) in weights.chunks_exact(rate.tile()).enumerate() {
+            let group = i / tiles;
+            for (j, block) in tile[8..].chunks_exact(rate.bytes()).enumerate() {
+                let base = ((i % tiles) * 4 + j) * M;
+                let mut dots = [[0_i32; 4]; M];
+                decode(rate, block, |r, c, value| {
+                    for a in 0..M {
+                        dots[a][r] += i32::from(q[base + a][c]) * i32::from(value);
+                    }
+                });
+                for a in 0..M {
+                    for r in 0..4 {
+                        let scale = f16::from_le_bytes([tile[2 * r], tile[2 * r + 1]]).to_f32();
+                        let idx = a * row_stride + group * 4 + r;
+                        if i % tiles == 0 && j == 0 {
+                            expected[idx] = 0.;
+                        }
+                        expected[idx] += (dots[a][r] as f32 * scale) * factors[base + a];
+                    }
+                }
+            }
+        }
+        let variants = if (2..=4).contains(&M) {
+            &[0, 1][..]
+        } else {
+            &[0][..]
+        };
+        for &v in variants {
+            let mut actual = vec![f32::from_bits(0x7fc0_1234); M * row_stride];
+            kernel::test_mat_variant::<M>(
+                v,
+                rate,
+                &weights,
+                cols,
+                &q,
+                &factors,
+                &mut actual,
+                row_stride,
+            );
+            assert_eq!(
+                bytemuck::cast_slice::<_, u32>(&actual),
+                bytemuck::cast_slice::<_, u32>(&expected),
+                "mat v={v} M={M} {rate:?} cols={cols} ngroups={ngroups} stride={row_stride}"
+            );
+        }
+    }
+    for rate in RATES {
+        for (cols, ngroups) in [
+            (128, 1),
+            (128, 2),
+            (128, 3),
+            (768, 1),
+            (768, 2),
+            (768, 3),
+            (768, 5),
+            (768, 7),
+            (768, 16),
+            (2688, 3),
+            (4096, 5),
+        ] {
+            let stride = ngroups * 4 + 3; // unaligned odd stride
+            check_mat::<1>(rate, cols, ngroups, stride);
+            check_mat::<2>(rate, cols, ngroups, stride);
+            check_mat::<3>(rate, cols, ngroups, stride);
+            check_mat::<4>(rate, cols, ngroups, stride);
+            check_mat::<5>(rate, cols, ngroups, stride);
+            check_mat::<6>(rate, cols, ngroups, stride);
+            check_mat::<7>(rate, cols, ngroups, stride);
+            check_mat::<8>(rate, cols, ngroups, stride);
+        }
+    }
+    // Sparse batch (n=1..4) and batch8 (n=1..8) 0-ULP parity, aligned & unaligned.
+    let mut seed = 991u32;
+    let mut rand_u32 = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed
+    };
+    for rate in RATES {
+        let tiles = 6usize;
+        let col_stride = tiles * (2 + rate.bytes());
+        let ncols = 130usize;
+        let mut w = vec![0u8; 1 + ncols * col_stride];
+        for col in w[1..].chunks_exact_mut(col_stride) {
+            for t in col.chunks_exact_mut(2 + rate.bytes()) {
+                for b in &mut t[2..] {
+                    *b = rand_u32() as u8;
+                }
+                t[..2].copy_from_slice(
+                    &(((rand_u32() % 0x7c00) as u16) | ((rand_u32() as u16 & 1) << 15))
+                        .to_le_bytes(),
+                );
+            }
+        }
+        let w = &w[1..];
+        for start in [0usize, 1] {
+            let mut expected = vec![0f32; start + 8 * tiles * 128];
+            for v in &mut expected[start..] {
+                *v = rand_u32() as i32 as f32 / 1e8;
+            }
+            let init = expected.clone();
+            let mut cols4 = Vec::new();
+            let mut cols8 = Vec::new();
+            for c in (0..ncols).step_by(2) {
+                let n4 = (c / 2) % 4 + 1;
+                let mut col4 = sparse::SparseCol {
+                    w_off: (c * col_stride) as u32,
+                    n: n4 as u32,
+                    off: [0; 4],
+                    val: [0.; 4],
+                };
+                for r in 0..n4 {
+                    let row = (r + c) % 4;
+                    col4.off[r] = (row * tiles * 128 * 4) as u16;
+                    col4.val[r] = match (c + r) % 9 {
+                        0 => -0.0,
+                        1 => f32::from_bits(1),
+                        _ => (rand_u32() as i32 as f32) / 1e9,
+                    };
+                }
+                cols4.push(col4);
+                let n8 = (c / 2) % 8 + 1;
+                let mut col8 = sparse::SparseCol8 {
+                    w_off: (c * col_stride) as u32,
+                    n: n8 as u32,
+                    off: [0; 8],
+                    val: [0.; 8],
+                };
+                for r in 0..n8 {
+                    let row = (r + c) % 8;
+                    col8.off[r] = (row * tiles * 128 * 4) as u16;
+                    col8.val[r] = match (c + r) % 9 {
+                        0 => -0.0,
+                        1 => f32::from_bits(1),
+                        _ => (rand_u32() as i32 as f32) / 1e9,
+                    };
+                }
+                cols8.push(col8);
+            }
+            let mut ref4 = init[start..].to_vec();
+            for col in &cols4 {
+                let bytes = &w[col.w_off as usize..][..col_stride];
+                for (b, tile) in bytes.chunks_exact(2 + rate.bytes()).enumerate() {
+                    let scale = f16::from_le_bytes([tile[0], tile[1]]).to_f32();
+                    let mut weights = [0f32; 128];
+                    decode(rate, &tile[2..], |r, i, q| {
+                        weights[i / 4 * 16 + r * 4 + i % 4] = q as f32;
+                    });
+                    for r in 0..col.n as usize {
+                        let factor = col.val[r] * scale;
+                        let dst = &mut ref4[col.off[r] as usize / 4 + b * 128..][..128];
+                        for (y, &q) in dst.iter_mut().zip(&weights) {
+                            *y = q.mul_add(factor, *y);
+                        }
+                    }
+                }
+            }
+            let mut actual4 = init.clone();
+            sparse::flush_batch(rate, w, &cols4, &mut actual4[start..], tiles);
+            assert_eq!(
+                bytemuck::cast_slice::<_, u32>(&actual4[start..]),
+                bytemuck::cast_slice::<_, u32>(&ref4),
+                "sparse batch4 {rate:?} start={start}"
+            );
+            let mut ref8 = init[start..].to_vec();
+            for col in &cols8 {
+                let bytes = &w[col.w_off as usize..][..col_stride];
+                for (b, tile) in bytes.chunks_exact(2 + rate.bytes()).enumerate() {
+                    let scale = f16::from_le_bytes([tile[0], tile[1]]).to_f32();
+                    let mut weights = [0f32; 128];
+                    decode(rate, &tile[2..], |r, i, q| {
+                        weights[i / 4 * 16 + r * 4 + i % 4] = q as f32;
+                    });
+                    for r in 0..col.n as usize {
+                        let factor = col.val[r] * scale;
+                        let dst = &mut ref8[col.off[r] as usize / 4 + b * 128..][..128];
+                        for (y, &q) in dst.iter_mut().zip(&weights) {
+                            *y = q.mul_add(factor, *y);
+                        }
+                    }
+                }
+            }
+            let mut actual8 = init.clone();
+            sparse::flush_batch8(rate, w, &cols8, &mut actual8[start..], tiles);
+            assert_eq!(
+                bytemuck::cast_slice::<_, u32>(&actual8[start..]),
+                bytemuck::cast_slice::<_, u32>(&ref8),
+                "sparse batch8 {rate:?} start={start}"
+            );
+        }
+    }
+    // Full Worker::run fused OXSTQ2 vs separate reference 0-ULP parity for M=1..=8.
+    let raw = biased(
+        &mut seed,
+        NANO.latent,
+        NANO.hidden,
+        1.,
+        &vec![0.1; NANO.latent],
+    );
+    let (up_raw, down_raw) = raw.split_at(raw.len() / 2);
+    let x: Vec<crate::Row> = (0..8)
+        .map(|i| {
+            (0..NANO.latent)
+                .map(|j| ((i * 17 + j * 31) % 251) as f32 / 128. - 1.)
+                .collect()
+        })
+        .collect();
+    for rate in RATES {
+        let mut packed = pack_matrix(rate, up_raw, NANO.latent).unwrap();
+        packed.extend(sparse::pack(rate, down_raw).unwrap());
+        let (up, down) = packed.split_at(packed.len() / 2);
+        for m in 1..=8 {
+            let mut panel = Scratch::panel(8 * NANO.hidden);
+            panel.outputs.resize(8 * NANO.latent, 0.);
+            let mut worker = Worker { panel, zeros: 0 };
+            let ranks: Vec<usize> = (0..m).map(|i| i * 10).collect();
+            worker.run(rate, &packed, &ranks, &x);
+            let mut ref_panel = Scratch::panel(8 * NANO.hidden);
+            for (dst, &rank) in ref_panel
+                .rows
+                .as_chunks_mut::<{ NANO.latent }>()
+                .0
+                .iter_mut()
+                .zip(&ranks)
+            {
+                dst.copy_from_slice(&x[rank / 10]);
+            }
+            ref_panel.project(rate, up, NANO.latent, m);
+            let h = &mut ref_panel.rows[..m * NANO.hidden];
+            for v in &mut *h {
+                *v = mxfp4::squared_relu(*v);
+            }
+            let mut ref_out = vec![0f32; m * NANO.latent];
+            let ref_zeros = sparse::project(rate, down, h, &mut ref_out);
+            assert_eq!(worker.zeros, ref_zeros, "fused zeros M={m} {rate:?}");
+            assert_eq!(
+                bytemuck::cast_slice::<_, u32>(&worker.panel.outputs[..m * NANO.latent]),
+                bytemuck::cast_slice::<_, u32>(&ref_out),
+                "fused Worker::run 0-ULP mismatch M={m} {rate:?}"
+            );
+        }
+    }
+}
+
+#[cfg(all(nemo_stq_asm, not(feature = "portable-stq")))]
+#[test]
+#[ignore = "native Oryon OXSTQ2 M=1..8 microbenchmark"]
+fn bench_oxstq2_verify() {
+    use std::hint::black_box;
+    let mut seed = 73u32;
+    let base: Vec<_> = (0..NANO.latent)
+        .map(|_| (random(&mut seed) as f32 - 127.5) / 74.)
+        .collect();
+    let inputs: Vec<Vec<f32>> = (0..8)
+        .map(|_| {
+            base.iter()
+                .map(|x| x + (random(&mut seed) as f32 - 127.5) / 370.)
+                .collect()
+        })
+        .collect();
+    let n_experts = 24usize;
+    let raw_experts: Vec<_> = (0..n_experts)
+        .map(|_| biased(&mut seed, NANO.latent, NANO.hidden, 1., &base))
+        .collect();
+    let ranks8: [usize; 8] = std::array::from_fn(|i| i * 10);
+
+    for rate in RATES {
+        let experts: Vec<Vec<u8>> = raw_experts
+            .iter()
+            .map(|raw| {
+                let (up, down) = raw.split_at(raw.len() / 2);
+                let mut b = pack_matrix(rate, up, NANO.latent).unwrap();
+                b.extend(sparse::pack(rate, down).unwrap());
+                b
+            })
+            .collect();
+        let half = experts[0].len() / 2;
+        println!(
+            "=== {rate:?} (expert={} B, up={} B, down={} B) ===",
+            experts[0].len(),
+            half,
+            half
+        );
+        // Single-core & 6-core Worker::run baseline (padded 1/4/8 + rows_orig + old col/wide)
+        // vs production fused Worker::run (exact M=1..8 + mat_g1/g2 + sparse_batch/batch8 f16).
+        let run_old = |sp: &mut Scratch, e: &[u8], m: usize, out: &mut [f32]| {
+            let (up, down) = e.split_at(half);
+            let mp = match m {
+                1 => 1,
+                2..=4 => 4,
+                _ => 8,
+            };
+            for r in 0..m {
+                sp.rows[r * NANO.latent..][..NANO.latent].copy_from_slice(&inputs[r]);
+            }
+            sp.rows[m * NANO.latent..mp * NANO.latent].fill(0.);
+            match mp {
+                1 => {
+                    sp.prepare::<1>(NANO.latent);
+                    kernel::test_rows_orig::<1>(
+                        rate,
+                        up,
+                        NANO.latent,
+                        &sp.q,
+                        &sp.factors,
+                        &mut sp.rows[..NANO.hidden],
+                    );
+                }
+                4 => {
+                    sp.prepare::<4>(NANO.latent);
+                    kernel::test_rows_orig::<4>(
+                        rate,
+                        up,
+                        NANO.latent,
+                        &sp.q,
+                        &sp.factors,
+                        &mut sp.rows[..4 * NANO.hidden],
+                    );
+                }
+                _ => {
+                    sp.prepare::<8>(NANO.latent);
+                    kernel::test_rows_orig::<8>(
+                        rate,
+                        up,
+                        NANO.latent,
+                        &sp.q,
+                        &sp.factors,
+                        &mut sp.rows[..8 * NANO.hidden],
+                    );
+                }
+            }
+            let h = &mut sp.rows[..m * NANO.hidden];
+            for v in &mut *h {
+                *v = mxfp4::squared_relu(*v);
+            }
+            sparse::test_old_project(rate, down, h, out);
+        };
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(6)
+            .build()
+            .unwrap();
+        for m in 1..=8usize {
+            let mut sp = Scratch::panel(8 * NANO.hidden);
+            let mut panel = Scratch::panel(8 * NANO.hidden);
+            panel.outputs.resize(8 * NANO.latent, 0.);
+            let mut w = Worker { panel, zeros: 0 };
+            let mut out_old = vec![0f32; m * NANO.latent];
+            let mut t_old = vec![0u128; 16];
+            let mut t_new = vec![0u128; 16];
+            for round in 0..16 {
+                let e = &experts[round % n_experts];
+                let t0 = Instant::now();
+                run_old(&mut sp, e, m, &mut out_old);
+                t_old[round] = t0.elapsed().as_nanos();
+                black_box(&out_old);
+                let t1 = Instant::now();
+                w.run(rate, e, &ranks8[..m], &inputs);
+                t_new[round] = t1.elapsed().as_nanos();
+                black_box(&w.panel.outputs[..m * NANO.latent]);
+            }
+            t_old.sort_unstable();
+            t_new.sort_unstable();
+            let (u0, u1) = (t_old[8] as f64 / 1000., t_new[8] as f64 / 1000.);
+            let gb = |u: f64| experts[0].len() as f64 / (u * 1e3);
+            println!(
+                "  1C M={m}: base={u0:.1}us ({:.1}GB/s) | fused={u1:.1}us ({:.2}x, {:.1}GB/s)",
+                gb(u0),
+                u0 / u1,
+                gb(u1)
+            );
+            // 6-core 10-expert layer
+            pool.install(|| {
+                let njobs = 10usize;
+                let mut sb: Vec<Scratch> = (0..njobs)
+                    .map(|_| Scratch::panel(8 * NANO.hidden))
+                    .collect();
+                let mut ob = vec![vec![0f32; m * NANO.latent]; njobs];
+                let mut wn: Vec<Worker> = (0..njobs)
+                    .map(|_| {
+                        let mut p = Scratch::panel(8 * NANO.hidden);
+                        p.outputs.resize(8 * NANO.latent, 0.);
+                        Worker { panel: p, zeros: 0 }
+                    })
+                    .collect();
+                let mut tb = vec![0u128; 15];
+                let mut tn = vec![0u128; 15];
+                for round in 0..15 {
+                    let ebase = (round % 2) * 10;
+                    let t0 = Instant::now();
+                    sb.par_iter_mut()
+                        .zip(ob.par_iter_mut())
+                        .enumerate()
+                        .for_each(|(j, (s, o))| {
+                            run_old(s, &experts[(ebase + j) % n_experts], m, o)
+                        });
+                    tb[round] = t0.elapsed().as_nanos();
+                    let t1 = Instant::now();
+                    wn.par_iter_mut().enumerate().for_each(|(j, wk)| {
+                        wk.run(
+                            rate,
+                            &experts[(ebase + j) % n_experts],
+                            &ranks8[..m],
+                            &inputs,
+                        )
+                    });
+                    tn[round] = t1.elapsed().as_nanos();
+                }
+                tb.sort_unstable();
+                tn.sort_unstable();
+                let (b, n) = (tb[7] as f64 / 1000., tn[7] as f64 / 1000.);
+                let gbs = |u: f64| (njobs * experts[0].len()) as f64 / (u * 1e3);
+                println!(
+                    "  6T M={m}: base={b:.1}us ({:.1}GB/s) | fused={n:.1}us ({:.2}x, {:.1}GB/s)",
+                    gbs(b),
+                    b / n,
+                    gbs(n)
+                );
+            });
         }
     }
 }
@@ -809,7 +1316,7 @@ fn sparse_timings() {
             }
             (store, arena, block)
         });
-        for m in [1, 4, 8] {
+        for m in 1..=8 {
             let mut sums = [
                 vec![vec![0.; NANO.latent]; m],
                 vec![vec![0.; NANO.latent]; m],
@@ -856,6 +1363,7 @@ fn sparse_timings() {
                         assert_eq!(COUNT.load(Relaxed), 0);
                     }
                     assert_eq!(stats.misses, 0);
+                    assert_eq!(stats.stq_misses, 0);
                     if round >= 2 {
                         times[k][round - 2] = elapsed;
                     }
@@ -867,6 +1375,8 @@ fn sparse_timings() {
                 t[3]
             });
             let pct = zeros.map(|v| 100. * v as f64 / (m * 10 * NANO.hidden) as f64);
+            let hash = blake3::hash(bytemuck::cast_slice(&sums[1].concat()));
+            println!("{rate:?} M{m} STQ2 bits={hash}");
             println!(
                 "{rate:?} M{m} STQ1/STQ2/MX us={us:?} zeros={pct:.2?} cosine={:.5}/{:.5}/{:.5}",
                 cosine(&sums[0]),
@@ -1038,9 +1548,7 @@ fn xray_round_trip() {
     file.write_all_at(&[Rate::Two as u8], 40 + 33 * index as u64)
         .unwrap();
     let mut arena = vec![0; store.payload_bytes()];
-    rayon::ThreadPoolBuilder::new()
-        .num_threads(4)
-        .build()
+    allocation_pool()
         .unwrap()
         .install(|| check_batch(&mut store, &mut arena, block, 5, false));
 }
@@ -1216,19 +1724,15 @@ fn fixture_store(format: Format) -> (Store, usize) {
 
 #[test]
 fn wide_routes() {
-    rayon::ThreadPoolBuilder::new()
-        .num_threads(4)
-        .build()
-        .unwrap()
-        .install(|| {
-            for format in [Format::Stq1, Format::Stq2] {
-                let (mut store, block) = fixture_store(format);
-                let mut arena = vec![0; length(Rate::Three) * 3];
-                for n in [24, 64] {
-                    check_batch(&mut store, &mut arena, block, n, true);
-                }
+    allocation_pool().unwrap().install(|| {
+        for format in [Format::Stq1, Format::Stq2] {
+            let (mut store, block) = fixture_store(format);
+            let mut arena = vec![0; length(Rate::Three) * 3];
+            for n in [24, 64] {
+                check_batch(&mut store, &mut arena, block, n, true);
             }
-        });
+        }
+    });
 }
 
 #[test]
@@ -1236,41 +1740,37 @@ fn wide_routes() {
 fn warm_wide_allocations() {
     use crate::test_alloc::{ACTIVE, COUNT};
     use std::sync::atomic::Ordering::Relaxed;
-    rayon::ThreadPoolBuilder::new()
-        .num_threads(4)
-        .build()
-        .unwrap()
-        .install(|| {
-            for format in [Format::Stq1, Format::Stq2] {
-                let (mut store, block) = fixture_store(format);
-                let mut arena = vec![0; store.payload_bytes()];
-                let ids = [7, 0, 2, 4, 3, 9, 8, 1, 6, 5].repeat(25);
-                let latent = vec![vec![0.1; NANO.latent]; 25];
-                let mut sum = vec![vec![0.; NANO.latent]; 25];
-                for n in [1, 24, 25] {
-                    let mut stats = crate::stats::Stats::default();
-                    COUNT.store(0, Relaxed);
-                    ACTIVE.store(n > 1, Relaxed);
-                    store
-                        .run(
-                            &mut arena,
-                            block,
-                            &ids,
-                            &[0.1; 250],
-                            &latent[..n],
-                            &mut sum[..n],
-                            &mut stats,
-                            None,
-                        )
-                        .unwrap();
-                    ACTIVE.store(false, Relaxed);
-                    if n > 1 {
-                        assert_eq!(stats.misses, 0);
-                        assert_eq!(COUNT.load(Relaxed), 0);
-                    }
+    allocation_pool().unwrap().install(|| {
+        for format in [Format::Stq1, Format::Stq2] {
+            let (mut store, block) = fixture_store(format);
+            let mut arena = vec![0; store.payload_bytes()];
+            let ids = [7, 0, 2, 4, 3, 9, 8, 1, 6, 5].repeat(25);
+            let latent = vec![vec![0.1; NANO.latent]; 25];
+            let mut sum = vec![vec![0.; NANO.latent]; 25];
+            for n in [1, 24, 25] {
+                let mut stats = crate::stats::Stats::default();
+                COUNT.store(0, Relaxed);
+                ACTIVE.store(n > 1, Relaxed);
+                store
+                    .run(
+                        &mut arena,
+                        block,
+                        &ids,
+                        &[0.1; 250],
+                        &latent[..n],
+                        &mut sum[..n],
+                        &mut stats,
+                        None,
+                    )
+                    .unwrap();
+                ACTIVE.store(false, Relaxed);
+                if n > 1 {
+                    assert_eq!(stats.misses, 0);
+                    assert_eq!(COUNT.load(Relaxed), 0);
                 }
             }
-        });
+        }
+    });
 }
 
 #[cfg(target_os = "linux")]

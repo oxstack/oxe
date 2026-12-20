@@ -273,7 +273,10 @@ kernel void step_route(device const float *scores,device Pick *picks,
     uint slot=simd_prefix_exclusive_sum(first);
     uint count=simd_sum(first);
     if(!lane) {
-        grid[0]=256; grid[3]=1024;
+        // The down projection has four times as many channel pairs.
+        // At T=4 group two adjacent pairs there, keeping the gate/up
+        // dispatch at one SIMD group per threadgroup.
+        grid[0]=256; grid[3]=routes==32 ? 512 : 1024;
         grid[1]=grid[4]=count;
         grid[2]=grid[5]=1;
     }

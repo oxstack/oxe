@@ -4,6 +4,19 @@ Use this local format to fit more Nano routed experts in the same cache. It is l
 
 For experimental OXSTQ2 packing, add `--features stq-fisher` before `--bin` in the pack command. The packer uses down-column energy to try three to five trellis scales per tile for up rows. This costs extra packing time. The output size, reader and decode path stay the same. The default packer remains unchanged.
 
+## Apple Silicon
+
+On little-endian ARM64 macOS, the resident store uses the same STQ tiles, row projections and sparse down kernels as ARM64 Linux. The build selects these kernels independently of the Linux-only graph assembly. The projection checks for dot product support at runtime. Build with `--features portable-stq` for the Rust reference.
+
+At 2.5 bits per weight plus scales, 14,336 trunk experts require 27.5625 GiB of payload. The additional 512 experts bring the total to 28.547 GiB. A 48 GiB machine still needs room for dense weights, KV, the retained MXFP4 slots, scratch and the rest of the system. Records enter the arena on demand. Check the resident count and miss counters on the actual workload before assuming all routes hit.
+
+To compare native and portable output bits, run these tests separately and compare the `STQ2 bits=` lines for each rate and batch width. The fixture uses ten warm experts with identical routing across rows and checks for zero misses. It measures a single routed layer.
+
+```sh
+cargo test --locked --release -p nemoexp --lib bench_sparse_layer -- --ignored --nocapture
+cargo test --locked --release -p nemoexp --features portable-stq --lib bench_sparse_layer -- --ignored --nocapture
+```
+
 ## Server discovery
 
 For a safetensors checkpoint at `/models/nano`, create `/models/nano/model.oxstq`. For `/models/nano.gguf`, create `/models/nano.oxstq`.
@@ -106,7 +119,7 @@ Both STQ weighted sums matched their original BLAKE3 hashes. The parallel path r
 
 ```sh
 cargo test --locked -p nemoexp --lib stq::tests::full_shape -- --ignored --nocapture
-rustc --cfg nemo_asm --edition=2021 --test -O --target aarch64-unknown-linux-musl -C linker=rust-lld crates/nemoexp/src/stq/kernel.rs -o /tmp/stq-test
+rustc --cfg nemo_stq_asm --edition=2021 --test -O --target aarch64-unknown-linux-musl -C linker=rust-lld crates/nemoexp/src/stq/kernel.rs -o /tmp/stq-test
 qemu-aarch64 -cpu max /tmp/stq-test
 llvm-objdump -d /tmp/stq-test | sed -n '/<oxe_stq_[148]_[456]>:/,/ret$/p'
 ```
@@ -172,7 +185,7 @@ for features in '' portable-stq; do
   cargo test --locked -p nemoexp --lib --features "$features" --no-run
   taskset -c 7 cargo test --locked -p nemoexp --lib --features "$features" bench_projection -- --ignored --nocapture
 done
-rustc --cfg nemo_asm --edition=2021 --test -O -C target-cpu=native crates/nemoexp/src/stq/kernel.rs -o "$TMPDIR/stq-test"
+rustc --cfg nemo_stq_asm --edition=2021 --test -O -C target-cpu=native crates/nemoexp/src/stq/kernel.rs -o "$TMPDIR/stq-test"
 taskset -c 7 "$TMPDIR/stq-test" bench_tiles --ignored --nocapture
 llvm-objdump -d "$TMPDIR/stq-test" | sed -n '/<oxe_stq_[148]_[456]>:/,/ret$/p'
 ```

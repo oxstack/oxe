@@ -72,7 +72,7 @@ fn full_projections() {
                     *x = random(&mut seed);
                 }
             }
-            for m in [1, 4, 8] {
+            for m in [1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 16] {
                 s.rows.fill_with(|| random(&mut seed) as i8 as f32);
                 s.prepare(cols, m);
                 s.project::<true>(rate, &w, cols, m);
@@ -356,7 +356,12 @@ fn packed_window_panels() {
     for rate in RATES {
         for tiles in [4, 16] {
             check::<1>(&mut seed, rate, tiles);
+            check::<2>(&mut seed, rate, tiles);
+            check::<3>(&mut seed, rate, tiles);
             check::<4>(&mut seed, rate, tiles);
+            check::<5>(&mut seed, rate, tiles);
+            check::<6>(&mut seed, rate, tiles);
+            check::<7>(&mut seed, rate, tiles);
             check::<8>(&mut seed, rate, tiles);
         }
     }
@@ -365,7 +370,7 @@ fn packed_window_panels() {
         let mut covered = 0;
         panels(m, |start, width| {
             assert_eq!(start, covered);
-            assert!(matches!(width, 1 | 4 | 8));
+            assert!((1..=8).contains(&width));
             covered += width;
         });
         assert_eq!(covered, m);

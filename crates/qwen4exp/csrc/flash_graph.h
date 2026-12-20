@@ -376,6 +376,7 @@ int fg_selftest_moe_prune(int nth);
 int fg_selftest_gdn_verify_slab(int nth);
 int fg_selftest_qsa_fast_topk(int nth);
 int fg_selftest_qsa_skip_iq(int nth);
+int fg_selftest_verify_hmx_eligibility(int nth);
 int fg_selftest_qsa_hybrid(
     int n_kv, int n_rows, int nth,
     fg_vk_qsa_submit_fn submit_fn, fg_vk_qsa_wait_fn wait_fn, void * ud,

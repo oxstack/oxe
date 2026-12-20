@@ -3053,7 +3053,7 @@ impl<E: Engine> Worker<E> {
                     self.execute_prompt(prompt, p, fold_tail, &mut plan, &mut |_| false)?;
                 Ok((plan.cached, logits))
             }
-            PromptStart::Repeat(logits) => Ok((prompt.len(), Some(logits))),
+            PromptStart::Repeat(logits, cached) => Ok((cached, Some(logits))),
         }
     }
 
@@ -3072,10 +3072,26 @@ impl<E: Engine> Worker<E> {
         // without re-evaluating the last token when the live state or a live checkpoint sits at `n`.
         if fold_tail && p.cache_prompt && !p.ephemeral {
             let t_resume = Instant::now();
-            if let Some(logits) =
+            let repeat =
                 self.cache
-                    .try_exact_prompt_repeat_with_taint(&mut self.engine, prompt, reuse)?
-            {
+                    .try_exact_prompt_repeat_with_taint(&mut self.engine, prompt, reuse)?;
+            let mut cached = prompt.len();
+            let repeat = repeat.or_else(|| {
+                if p.fast_mode != FastMode::Strict || p.snap_at.is_some() || p.cancelled() {
+                    return None;
+                }
+                let (logits, evaluated) = self.engine.stitch_prompt(&self.cache, prompt)?;
+                cached -= evaluated;
+                self.cache.adopt(prompt, true);
+                self.cache.record_last_prompt(prompt, &logits);
+                self.live_blocks.clear();
+                self.cache.last_src = "hypic";
+                if let Some(scope) = p.sam_scope.as_ref() {
+                    scope.observe_tokens(prompt);
+                }
+                Some(logits)
+            });
+            if let Some(logits) = repeat {
                 let n = prompt.len();
                 self.live_hint = p.session.clone();
                 self.state_dirty = true;
@@ -3109,7 +3125,7 @@ impl<E: Engine> Worker<E> {
                         }
                     }
                 }
-                return Ok(PromptStart::Repeat(logits));
+                return Ok(PromptStart::Repeat(logits, cached));
             }
         }
         let park_ms = self.park_to_states(prompt, p);
@@ -3273,7 +3289,7 @@ impl<E: Engine> Worker<E> {
                         self.progress_mark = n_cached;
                         self.snap_chosen = None;
                         self.snap_why = None;
-                        return Ok(PromptStart::Repeat(logits));
+                        return Ok(PromptStart::Repeat(logits, prompt.len()));
                     }
                 }
             }
@@ -3963,17 +3979,10 @@ impl<E: Engine> Worker<E> {
                 .plan_prompt(prompt, p, fold)
                 .map_err(|e| self.gen_failed(e))?
             {
-                PromptStart::Repeat(logits) => {
+                PromptStart::Repeat(logits, cached) => {
                     sr.run = Some(
-                        self.begin_decode(
-                            prompt,
-                            p,
-                            (started, 0.0),
-                            stats,
-                            prompt.len(),
-                            Some(logits),
-                        )
-                        .map_err(|e| self.gen_failed(e))?,
+                        self.begin_decode(prompt, p, (started, 0.0), stats, cached, Some(logits))
+                            .map_err(|e| self.gen_failed(e))?,
                     );
                     return Ok(());
                 }
@@ -5757,7 +5766,7 @@ impl<S> SlicedRun<S> {
 // Keep the original checkpoint and batching schedule across worker switches.
 // In particular, a resumed message must still use its original grid origin.
 enum PromptStart {
-    Repeat(Vec<f32>),
+    Repeat(Vec<f32>, usize),
     Evaluate(PrefillPlan),
 }
 

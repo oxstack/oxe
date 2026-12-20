@@ -1,5 +1,6 @@
 //! Set A and B prefill with a single dedicated FastRPC submitter.
 pub(crate) mod experts;
+pub(crate) mod gdp;
 use crate::stats::Stats;
 use crate::{
     descriptor::{Descriptor, Ffn, Mixer},
@@ -121,6 +122,7 @@ pub(crate) struct HmxRuntime {
     ctx: NpuCtx,
     pub(crate) dsa: bool,
     pub(crate) dsa_stream: bool,
+    pub(crate) gdp_hvx: bool,
     submit: Arc<Submit>,
     pub fused: bool,
 }
@@ -136,7 +138,8 @@ impl HmxRuntime {
                 | oxn::CAP_VTCM_FFN
                 | oxn::CAP_DSA
                 | oxn::CAP_DSA_STREAM
-                | oxn::CAP_VTCM_DRAFT,
+                | oxn::CAP_VTCM_DRAFT
+                | oxn::CAP_NEMO_GDP,
         )
     }
     pub fn open_with_caps(
@@ -164,6 +167,11 @@ impl HmxRuntime {
         };
         let dsa = std::env::var("OXE_NEMO_HMX_DSA").as_deref() == Ok("1") && backend.supports_dsa();
         let dsa_stream = dsa && backend.supports_dsa_stream();
+        let gdp_mode = gdp::Mode::read(|k| std::env::var(k).ok())?;
+        let gdp_hvx = gdp_mode.enabled() && backend.supports_nemo_gdp();
+        if matches!(gdp_mode, gdp::Mode::On) && !gdp_hvx {
+            eprintln!("nemoexp: OXN_NEMO_GDP_HVX=on requested but backend lacks OXN_CAP_NEMO_GDP; falling back to CPU");
+        }
         let fused = backend.supports_w8a8_relu2()
             && backend.supports_w8a8_xu8()
             && backend.supports_vtcm_ffn()
@@ -214,6 +222,7 @@ impl HmxRuntime {
             fused,
             dsa,
             dsa_stream,
+            gdp_hvx,
             submit: Arc::new(Submit::new()?),
             layers: vec![HashMap::new(); 40],
         })
@@ -689,6 +698,7 @@ pub(crate) struct Slot {
     pub experts: Option<experts::Experts>,
     pub(crate) dsa: bool,
     pub(crate) dsa_stream: bool,
+    pub(crate) gdp_hvx: bool,
     submit: Arc<Submit>,
     pub(crate) runtime: Mutex<HmxRuntime>,
 }
@@ -713,6 +723,7 @@ impl Slot {
             submit: rt.submit.clone(),
             dsa: rt.dsa,
             dsa_stream: rt.dsa_stream,
+            gdp_hvx: rt.gdp_hvx,
             runtime: Mutex::new(rt),
         })
     }
@@ -805,6 +816,44 @@ impl Layer<'_> {
             stats,
         )?;
         Ok(rows)
+    }
+    pub fn for_gdp(self, s: Shape) -> Option<Self> {
+        (self.0.gdp_hvx
+            && s.heads > 0
+            && s.heads <= oxn::NEMO_GDP_MAX_H as usize
+            && s.dk.is_multiple_of(32)
+            && s.dk <= oxn::NEMO_GDP_MAX_DK as usize
+            && s.dv.is_multiple_of(32)
+            && s.dv <= oxn::NEMO_GDP_MAX_DV as usize)
+            .then_some(self)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdp_scan(
+        self,
+        s: Shape,
+        rows: usize,
+        mixed: &[f32],
+        alpha: &[&[f32]],
+        beta: &[&[f32]],
+        state_in: Option<&[f32]>,
+        state_out: &mut [f32],
+        out_heads: &mut [f32],
+        pre_norm: bool,
+        stats: &mut Stats,
+    ) -> Result<()> {
+        self.0.submit.project(Priority::High, move || {
+            if FAILED.load(Ordering::Acquire) {
+                return Err("Nano HMX disabled after failure".into());
+            }
+            let mut rt = self.0.runtime.lock().map_err(|_| "HMX mutex poisoned")?;
+            let result = rt.gdp_scan_impl(
+                s, rows, mixed, alpha, beta, state_in, state_out, out_heads, pre_norm, stats,
+            );
+            if result.is_err() && rt.ctx.session_failed() {
+                FAILED.store(true, Ordering::Release)
+            }
+            result
+        })
     }
 }
 pub(crate) struct Stream<'a>(&'a Slot);

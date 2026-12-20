@@ -1,0 +1,369 @@
+use super::*;
+use crate::{mxfp4, oxmx4z::tests::fixture};
+use std::time::Instant;
+
+pub(crate) fn metrics(label: &str, a: &[Row], b: &[Row]) -> (f32, u32) {
+    assert_eq!(a.len(), b.len());
+    let (mut aa, mut bb, mut ab) = (0., 0., 0.);
+    let (mut abs, mut ulp) = (0f32, 0);
+    for (x, y) in a.iter().zip(b) {
+        assert_eq!(x.len(), y.len());
+        for (&u, &v) in x.iter().zip(y) {
+            assert!(u.is_finite() && v.is_finite());
+            abs = abs.max((u - v).abs());
+            let key = |v: f32| {
+                if v.is_sign_negative() {
+                    !v.to_bits()
+                } else {
+                    v.to_bits() | 0x80000000
+                }
+            };
+            ulp = ulp.max(key(u).abs_diff(key(v)));
+            aa += f64::from(u).powi(2);
+            bb += f64::from(v).powi(2);
+            ab += f64::from(u) * f64::from(v);
+        }
+    }
+    println!(
+        "{label} abs={abs:e} ulp={ulp} cos={:.15}",
+        ab / (aa * bb).sqrt()
+    );
+    (abs, ulp)
+}
+
+fn timed<T>(mut run: impl FnMut() -> T) -> (T, f64) {
+    let mut result = run();
+    let mut times = [0.; 7];
+    for t in &mut times {
+        let start = Instant::now();
+        result = std::hint::black_box(run());
+        *t = start.elapsed().as_secs_f64() * 1e3;
+    }
+    times.sort_by(f64::total_cmp);
+    (result, times[3])
+}
+
+fn inputs(m: usize, d: usize) -> Batch {
+    (0..m)
+        .map(|t| {
+            (0..d)
+                .map(|i| ((i * 137 + t * 71) % 503) as f32 / 251. - 1.)
+                .collect()
+        })
+        .collect()
+}
+fn unpack(record: &Record) {
+    let image = Expert::Zip(record).image(768, 4096, 1.).unwrap();
+    let mut cpu = vec![0u8; 768 * 4096 / 32 * 34];
+    let mut gpu = vec![0u8; cpu.len()];
+    record.decode(&mut cpu);
+    // SAFETY: private full Nano image and exactly one raw output image.
+    assert!(unsafe {
+        nemo_metal_run(
+            &Run {
+                op: 2,
+                shape: [768, 4096, 1, 1],
+                images: &image,
+                x: ptr::null(),
+                nx: 0,
+                y: gpu.as_mut_ptr().cast(),
+                ny: gpu.len(),
+                aux: TABLE.as_ptr().cast(),
+                na: 512,
+                ids: ptr::null_mut(),
+            },
+            1,
+        )
+    });
+    assert!(
+        cpu == gpu,
+        "first mismatch {:?}",
+        cpu.iter().zip(gpu).position(|(&u, v)| u != v)
+    );
+}
+
+#[test]
+#[ignore = "physical Apple GPU, OXE_NEMO_METAL=on OXE_NEMO_METAL_OXMX4Z=1"]
+fn wave_n1() {
+    assert!(compressed());
+    let (d, h) = (NANO.latent, NANO.hidden);
+    let seed = fixture(d, h);
+    // A uniform-nibble stress case alongside the compressible codec fixture.
+    for uniform in [true, false] {
+        let mut rng = 123456789;
+        let mut raw: Vec<_> = (0..10)
+            .map(|i| {
+                let mut v = memmap2::MmapMut::map_anon(seed.len()).unwrap();
+                v.copy_from_slice(&seed);
+                for (j, b) in v[..seed.len() / 2]
+                    .as_chunks_mut::<17>()
+                    .0
+                    .iter_mut()
+                    .enumerate()
+                {
+                    b[0] = 119 + ((j + i) % 5) as u8;
+                    b[1..].rotate_left(i);
+                }
+                if uniform {
+                    for block in v.as_chunks_mut::<17>().0 {
+                        block[0] = 119 + crate::oxmx4z::tests::random(&mut rng) % 5;
+                        for c in &mut block[1..] {
+                            *c = crate::oxmx4z::tests::random(&mut rng);
+                        }
+                    }
+                }
+                v
+            })
+            .collect();
+        let mut ggml = Vec::new();
+        if uniform {
+            for image in &mut raw {
+                let mut original = memmap2::MmapMut::map_anon(image.len()).unwrap();
+                original.copy_from_slice(image);
+                let n = image.len() / 2;
+                mxfp4::PackedW2::pack(&original[n..], h, d)
+                    .unwrap()
+                    .store(&mut image[n..]);
+                ggml.push(original);
+            }
+        }
+        println!("uniform={uniform}");
+        let zip: Vec<_> = raw
+            .iter()
+            .filter(|_| !uniform)
+            .map(|v| Record::encode(v).unwrap())
+            .collect();
+        for r in &zip {
+            unpack(r)
+        }
+        if !uniform {
+            // Every lane can use a different expert order and a mix of
+            // compressed and raw slots, including partial MTP routes.
+            let x = inputs(3, d);
+            for k in 1..=10 {
+                let mut routes = Vec::new();
+                let mut plain = Vec::new();
+                for i in 0..3 * k {
+                    let id = (i + i / k) % 10;
+                    plain.push(Expert::Raw(&raw[id]));
+                    routes.push(if i % 2 == 0 {
+                        Expert::Zip(&zip[id])
+                    } else {
+                        Expert::Raw(&raw[id])
+                    });
+                }
+                let w = vec![1. / k as f32; 3 * k];
+                assert_eq!(
+                    moe(&routes, &w, &x, h).unwrap(),
+                    moe(&plain, &w, &x, h).unwrap()
+                );
+            }
+        }
+        let regs: Vec<Registration> = (0..10).map(|_| Default::default()).collect();
+        let bytes = seed.len() * 10;
+        let zbytes = zip
+            .iter()
+            .map(|r| r.len() + r.indexed().unwrap().1.len() * 16)
+            .sum::<usize>();
+        println!(
+            "threads={} raw={bytes} zip={zbytes}",
+            rayon::current_num_threads()
+        );
+        for m in [1, 2, 4, 8, 16, 32] {
+            let x = inputs(m, d);
+            let weights: Vec<_> = (0..10 * m).map(|i| ((i % 10 + 1) as f32) / 55.).collect();
+            let images: Vec<_> = raw
+                .iter()
+                .zip(&regs)
+                .map(|(v, reg)| Expert::Resident(v, reg))
+                .cycle()
+                .take(m * 10)
+                .collect();
+            let records: Vec<_> = zip.iter().map(Expert::Zip).cycle().take(m * 10).collect();
+            let (cpu, tc) = timed(|| {
+                let input = mxfp4::Input::batch(&x, false);
+                let mut jobs = vec![];
+                for chunk in input.chunks(mxfp4::GROUP) {
+                    for v in &raw {
+                        let (up, down) = v.split_at(v.len() / 2);
+                        jobs.push(mxfp4::Expert {
+                            up,
+                            down,
+                            inputs: chunk.iter().collect(),
+                        });
+                    }
+                }
+                let (rows, _) = mxfp4::evaluate(
+                    &mut Default::default(),
+                    &jobs,
+                    NANO,
+                    &mut Default::default(),
+                );
+                let mut out = vec![vec![0.; d]; m];
+                for (i, batch) in rows.iter().enumerate() {
+                    for (j, row) in batch.iter().enumerate() {
+                        let t = i / 10 * mxfp4::GROUP + j;
+                        for (y, &v) in out[t].iter_mut().zip(row) {
+                            *y += v * weights[t * 10 + i % 10]
+                        }
+                    }
+                }
+                out
+            });
+            let (gpu, tg) = timed(|| moe(&images, &weights, &x, h).unwrap());
+            if uniform && m == 1 {
+                assert!(regs.iter().all(|reg| reg.0.get().unwrap().0 != 0));
+                let mut layers = [Layer {
+                    experts: &images,
+                    weights: &weights,
+                    x: &x,
+                    h,
+                }; 28];
+                let reversed: Vec<_> = weights.iter().copied().rev().collect();
+                layers[1].weights = &reversed;
+                let other = moe(&images, &reversed, &x, h).unwrap();
+                assert_ne!(other, gpu);
+                let (sweep, ts) = timed(|| moe_sweep(&layers).unwrap());
+                for (i, row) in sweep.iter().enumerate() {
+                    assert_eq!(row, if i == 1 { &other } else { &gpu });
+                }
+                println!("28 independent sweeps {ts:.6} ms");
+            }
+            if uniform {
+                let routes: Vec<_> = ggml.iter().map(|v| &v[..]).cycle().take(m * 10).collect();
+                let (direct, td) = timed(|| mxfp4::metal_moe(&routes, &weights, &x).unwrap());
+                println!("M={m} cpu={tc:.6} raw={tg:.6} direct={td:.6}");
+                assert!(metrics("cpu/raw", &cpu, &gpu).0 < 1e-5);
+                assert_eq!(metrics("raw/direct", &gpu, &direct).1, 0);
+                continue;
+            }
+            let (compressed, tz) = timed(|| moe(&records, &weights, &x, h).unwrap());
+            println!("M={m} cpu={tc:.6} raw={tg:.6} zip={tz:.6}");
+            assert!(metrics("cpu/raw", &cpu, &gpu).0 < 1e-5);
+            assert_eq!(metrics("raw/zip", &gpu, &compressed).1, 0);
+        }
+    }
+    let head = crate::weights::bench_matrix(NANO.vocab, NANO.d);
+    for m in [1, 4] {
+        let x = inputs(m, NANO.d);
+        let ((cpu, expected), tc) = timed(|| {
+            let y = q8::Shared::new(&x).apply(&head.packed, NANO.vocab);
+            let ids = crate::engine::head_winners(&y);
+            (y, ids)
+        });
+        let ((gpu, ids), tg) = timed(|| {
+            dense(
+                &head.registration,
+                Dense::Q8(&head.packed),
+                &q8::Shared::new(&x),
+                NANO.d,
+                NANO.vocab,
+            )
+            .unwrap()
+        });
+        println!("head M={m} cpu={tc:.6} gpu={tg:.6} ids={ids:?}");
+        assert_eq!(ids, expected);
+        assert_eq!(metrics("head", &cpu, &gpu).1, 0);
+    }
+    drop(head);
+    let mut head = crate::weights::bench_decay(NANO.vocab, NANO.d);
+    for (i, w) in head.data.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+        *w = half::bf16::from_f32(((i as u32).wrapping_mul(2654435761) as i32) as f32 * 1e-11)
+            .to_le_bytes();
+    }
+    for m in [1, 4] {
+        let x = inputs(m, NANO.d);
+        let ((cpu, expected), tc) = timed(|| {
+            let y = head.project_cpu(&q8::Shared::new(&x), NANO.vocab, &mut Default::default());
+            let ids = crate::engine::head_winners(&y);
+            (y, ids)
+        });
+        let ((gpu, ids), tg) = timed(|| {
+            dense(
+                &head.registration,
+                Dense::Bf16(&head.data),
+                &q8::Shared::new(&x),
+                NANO.d,
+                NANO.vocab,
+            )
+            .unwrap()
+        });
+        println!("bf16 M={m} cpu={tc:.6} gpu={tg:.6} ids={ids:?}");
+        assert_eq!(ids, expected);
+        assert_eq!(metrics("bf16", &cpu, &gpu).1, 0);
+    }
+}
+
+#[test]
+#[ignore = "physical Apple GPU, OXE_NEMO_METAL=on"]
+fn dense_formats() {
+    let (d, rows) = (256, 128);
+    let x = inputs(4, d);
+    let input = q8::Shared::new(&x);
+    let w = inputs(rows, d);
+    for half in [true, false] {
+        let bits: Vec<u16> = w
+            .iter()
+            .flatten()
+            .map(|&v| {
+                if half {
+                    half::f16::from_f32(v).to_bits()
+                } else {
+                    half::bf16::from_f32(v).to_bits()
+                }
+            })
+            .collect();
+        let bytes = bytemuck::cast_slice(&bits);
+        let weights = if half {
+            Dense::F16(bytes)
+        } else {
+            Dense::Bf16(bytes)
+        };
+        let cpu: Batch = x
+            .iter()
+            .map(|x| {
+                bits.chunks_exact(d)
+                    .map(|row| {
+                        let mut a = [0.; 8];
+                        for (i, &b) in row.iter().enumerate() {
+                            let v = if half {
+                                half::f16::from_bits(b).to_f32()
+                            } else {
+                                half::bf16::from_bits(b).to_f32()
+                            };
+                            a[i % 8] += v * x[i];
+                        }
+                        a.iter().sum()
+                    })
+                    .collect()
+            })
+            .collect();
+        let gpu = dense(&Registration::default(), weights, &input, d, rows)
+            .unwrap()
+            .0;
+        assert_eq!(metrics(if half { "F16" } else { "BF16" }, &cpu, &gpu).1, 0);
+    }
+    let mut q = vec![0; rows * d / 32 * 18];
+    for (mut row, dst) in w.into_iter().zip(q.chunks_exact_mut(d / 32 * 18)) {
+        crate::q4::pack_row(&mut row, dst).unwrap();
+    }
+    crate::q4::interleave(&mut q, d);
+    let cpu = crate::q4::project::<false>(&input, &q, rows, &mut Default::default());
+    let gpu = dense(&Registration::default(), Dense::Q4(&q), &input, d, rows)
+        .unwrap()
+        .0;
+    assert_eq!(metrics("Q4", &cpu, &gpu).1, 0);
+    let head = crate::weights::bench_matrix(rows, d);
+    let cpu = input.apply(&head.packed, rows);
+    let gpu = dense(&head.registration, Dense::Q8(&head.packed), &input, d, rows)
+        .unwrap()
+        .0;
+    assert!(metrics("Q8", &cpu, &gpu).0 < 1e-5);
+}
+
+#[test]
+fn invalid_shapes() {
+    assert!(Expert::Raw(&[0; 16]).image(32, 32, 1.).is_none());
+    assert!(moe(&[], &[], &[], 32).is_none());
+    assert!(moe(&[Expert::Raw(&[])], &[1.], &[vec![0.; 32]], 4096).is_none());
+}

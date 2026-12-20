@@ -127,8 +127,13 @@
 .endm
 .macro kernel m, rate
 .p2align 4
+.ifdef OXE_DARWIN
+.globl _oxe_stq_\m\()_\rate
+_oxe_stq_\m\()_\rate:
+.else
 .global oxe_stq_\m\()_\rate
 oxe_stq_\m\()_\rate:
+.endif
     ldr q24,[x3]
     block \m,\rate
 .if \m == 1
@@ -278,8 +283,13 @@ oxe_stq_\m\()_\rate:
 
 .macro sparse rate
 .p2align 4
+.ifdef OXE_DARWIN
+.globl _oxe_stq_column_\rate
+_oxe_stq_column_\rate:
+.else
 .global oxe_stq_column_\rate
 oxe_stq_column_\rate:
+.endif
     ldr q24,[x3]
     column_tiles 0,\rate
     ret

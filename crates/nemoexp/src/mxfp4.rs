@@ -111,9 +111,30 @@ fn integer_ref(block: &[u8], v: &[i8]) -> i32 {
         .sum()
 }
 
+/// Run up to 32 Nano inputs with 1..=10 token-major routes each.
+/// Each image concatenates W1 and W2 in GGML row order (17 bytes per
+/// 32 weights). Returns None for disabled or unsupported Metal calls.
+#[cfg(target_os = "macos")]
+pub fn metal_moe(images: &[&[u8]], weights: &[f32], x: &[Vec<f32>]) -> Option<Vec<Vec<f32>>> {
+    if images.len() > 320 {
+        return None;
+    }
+    let routes: Vec<_> = images
+        .iter()
+        .copied()
+        .map(crate::metal::Expert::RowMajor)
+        .collect();
+    crate::metal::moe(&routes, weights, x, crate::NANO.hidden)
+}
+
 pub fn squared_relu(x: f32) -> f32 {
-    if x <= 0. {
+    if x <= 0. || x.is_nan() {
         return 0.;
+    }
+    // Exact 0-ULP IEEE FP32 tanhf upper saturation boundary:
+    // for z = x / 16 >= 9.01091385, tanhf(z) == 1.0 exactly across IEEE FP32 libm.
+    if x >= 144.17464 {
+        return 256.;
     }
     let u = (16. * (x / 16.).tanh()).max(0.);
     u * u
@@ -225,11 +246,12 @@ const STRIPE: usize = 256;
 // each decoded tile through the ascending neuron and lane bitmaps.
 const DECODE_LANES: usize = 1;
 
-// Keep eight independent tasks for a single 768-output expert. With
+// Keep twelve independent 64-byte-pair tasks for a single 768-output expert
+// (perfect balance across 6 Oryon cores and exact 2-tile asm pairs). With
 // enough experts, each full strip consumes two aligned lines in the cache.
 fn strip_width(experts: usize) -> usize {
     match experts {
-        1 => 96,
+        1 => 64,
         2 => 128,
         _ => STRIPE,
     }
@@ -266,6 +288,89 @@ fn strip_rows(
     }
 }
 
+#[cfg(nemo_block_asm)]
+fn down_strip_asm(
+    outputs: usize,
+    scales: &[u8],
+    codes: &[u8],
+    a: &[f32],
+    masks: &[u32],
+    offset: usize,
+    dst: &mut [f32],
+) -> bool {
+    let blocks = masks.len();
+    if blocks == 0
+        || a.len() < blocks * 32
+        || !outputs.is_multiple_of(32)
+        || !offset.is_multiple_of(32)
+        || offset >= outputs
+        || dst.len() > outputs - offset
+        || !dst.len().is_multiple_of(32)
+        || outputs > scales.len() / blocks
+        || outputs > codes.len() / (blocks * 16)
+    {
+        return false;
+    }
+    let fp16 = std::arch::is_aarch64_feature_detected!("fp16");
+    let tiles = dst.len() / 32;
+    let mut i = 0;
+    if fp16 {
+        while i + 2 <= tiles {
+            let col = offset + 32 * i;
+            // SAFETY: checked bounds cover blocks * 32 activations, two consecutive
+            // 32-output tiles of scales/codes, and 64 destination floats.
+            let ok = unsafe {
+                nemo_mx_down_2t_fp16(
+                    scales[col..].as_ptr(),
+                    codes[col / 2..].as_ptr(),
+                    masks.as_ptr(),
+                    blocks,
+                    outputs,
+                    a.as_ptr(),
+                    dst[i * 32..].as_mut_ptr(),
+                )
+            };
+            if ok == 0 {
+                return false;
+            }
+            i += 2;
+        }
+    }
+    while i < tiles {
+        let col = offset + 32 * i;
+        // SAFETY: checked bounds cover blocks * 32 activations, one 32-output
+        // tile of scales/codes, and 32 destination floats.
+        let ok = unsafe {
+            if fp16 {
+                nemo_mx_down_1t_fp16(
+                    scales[col..].as_ptr(),
+                    codes[col / 2..].as_ptr(),
+                    masks.as_ptr(),
+                    blocks,
+                    outputs,
+                    a.as_ptr(),
+                    dst[i * 32..].as_mut_ptr(),
+                )
+            } else {
+                nemo_mx_down(
+                    scales[col..].as_ptr(),
+                    codes[col / 2..].as_ptr(),
+                    masks.as_ptr(),
+                    blocks,
+                    outputs,
+                    a.as_ptr(),
+                    dst[i * 32..].as_mut_ptr(),
+                )
+            }
+        };
+        if ok == 0 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
 fn strip(
     outputs: usize,
     scales: &[u8],
@@ -275,62 +380,16 @@ fn strip(
     offset: usize,
     dst: &mut [f32],
 ) {
-    // On sparse strips the whole reduction fits in registers. Dense
-    // strips benefit from revisiting adjacent bytes every 64 live rows.
+    if masks.iter().all(|&m| m == 0) {
+        dst.fill(0.);
+        return;
+    }
+    // Native ARM64 sparse W_down handles arbitrary hidden block counts and
+    // arbitrary active neuron counts (0..=hidden) plus inline cold full-scale
+    // handling for all exponents 0..=255. Zero active<=320 bailout.
     #[cfg(nemo_block_asm)]
-    if masks.len() == 128
-        && a.len() >= 4096
-        && outputs.is_multiple_of(32)
-        && offset.is_multiple_of(32)
-        && offset < outputs
-        && dst.len() <= outputs - offset
-        && dst.len().is_multiple_of(32)
-        && outputs <= scales.len() / 128
-        && outputs <= codes.len() / (128 * 16)
-    {
-        let active = masks.iter().map(|m| m.count_ones()).sum::<u32>();
-        if active == 0 {
-            dst.fill(0.);
-            return;
-        }
-        // On M2 the advantage narrows as the active set grows. Limit the
-        // single-pass walk to the low-density end of the measured range.
-        if active <= 320
-            && dst
-                .as_chunks_mut::<32>()
-                .0
-                .iter_mut()
-                .enumerate()
-                .all(|(i, tile)| {
-                    unsafe extern "C" {
-                        fn nemo_mx_down(
-                            sc: *const u8,
-                            c: *const u8,
-                            m: *const u32,
-                            n: usize,
-                            width: usize,
-                            a: *const f32,
-                            y: *mut f32,
-                        ) -> u32;
-                    }
-                    let col = offset + 32 * i;
-                    // SAFETY: each mask spans 32 valid activations and packed rows.
-                    // The aligned tile fits every row. Fallback resets all tiles.
-                    unsafe {
-                        nemo_mx_down(
-                            scales[col..].as_ptr(),
-                            codes[col / 2..].as_ptr(),
-                            masks.as_ptr(),
-                            masks.len(),
-                            outputs,
-                            a.as_ptr(),
-                            tile.as_mut_ptr(),
-                        ) != 0
-                    }
-                })
-        {
-            return;
-        }
+    if down_strip_asm(outputs, scales, codes, a, masks, offset, dst) {
+        return;
     }
     dst.fill(0.);
     let mut end = 0;
@@ -904,6 +963,55 @@ fn lane_chunks<'a, T: 'a, const N: usize>(
 
 #[cfg(nemo_block_asm)]
 unsafe extern "C" {
+    fn nemo_mx_down(
+        sc: *const u8,
+        c: *const u8,
+        m: *const u32,
+        n: usize,
+        width: usize,
+        a: *const f32,
+        y: *mut f32,
+    ) -> u32;
+    fn nemo_mx_down_1t_fp16(
+        sc: *const u8,
+        c: *const u8,
+        m: *const u32,
+        n: usize,
+        width: usize,
+        a: *const f32,
+        y: *mut f32,
+    ) -> u32;
+    fn nemo_mx_down_2t_fp16(
+        sc: *const u8,
+        c: *const u8,
+        m: *const u32,
+        n: usize,
+        width: usize,
+        a: *const f32,
+        y: *mut f32,
+    ) -> u32;
+    fn nemo_mx_down_group_2l_fp16(
+        sc: *const u8,
+        c: *const u8,
+        m: *const u32,
+        lanes: *const u16,
+        blocks: usize,
+        outputs: usize,
+        a_ptrs: *const *const f32,
+        dst_ptrs: *const *mut f32,
+    ) -> u32;
+    fn nemo_mx_down_group1_fp16(args: *const DownGroupArgs) -> u32;
+    fn nemo_mx_down_group2_fp16(args: *const DownGroupArgs) -> u32;
+    fn nemo_mx_down_group3_fp16(args: *const DownGroupArgs) -> u32;
+    fn nemo_mx_down_group4_fp16(args: *const DownGroupArgs) -> u32;
+    fn nemo_mx_up_i8_1(w: *const u8, x: *const crate::q8::Block, stride: usize, y: *mut f32);
+    fn nemo_mx_up_i8_2(w: *const u8, x: *const *const crate::q8::Block, stride: usize, y: *mut f32);
+    fn nemo_mx_up_i8_3(w: *const u8, x: *const *const crate::q8::Block, stride: usize, y: *mut f32);
+    fn nemo_mx_up_i8_4(w: *const u8, x: *const *const crate::q8::Block, stride: usize, y: *mut f32);
+    fn nemo_mx_up_i8_5(w: *const u8, x: *const *const crate::q8::Block, stride: usize, y: *mut f32);
+    fn nemo_mx_up_i8_6(w: *const u8, x: *const *const crate::q8::Block, stride: usize, y: *mut f32);
+    fn nemo_mx_up_i8_7(w: *const u8, x: *const *const crate::q8::Block, stride: usize, y: *mut f32);
+    fn nemo_mx_up_i8_8(w: *const u8, x: *const *const crate::q8::Block, stride: usize, y: *mut f32);
     fn nemo_mxfp4_up2(w: *const u8, x: *const *const f32, blocks: usize, y: *mut f32);
     fn nemo_mxfp4_up3(w: *const u8, x: *const *const f32, blocks: usize, y: *mut f32);
     fn nemo_mxfp4_up4(w: *const u8, x: *const *const f32, blocks: usize, y: *mut f32);
@@ -913,6 +1021,7 @@ unsafe extern "C" {
     fn nemo_mxfp4_up8(w: *const u8, x: *const *const f32, blocks: usize, y: *mut f32);
     fn nemo_mxfp4_up2_4r(w: *const u8, x: *const *const f32, blocks: usize, y: *mut f32) -> u32;
     fn nemo_mxfp4_up3_2r(w: *const u8, x: *const *const f32, blocks: usize, y: *mut f32) -> u32;
+    fn nemo_mxfp4_up3_4r(w: *const u8, x: *const *const f32, blocks: usize, y: *mut f32) -> u32;
     fn nemo_mxfp4_up4_2r(w: *const u8, x: *const *const f32, blocks: usize, y: *mut f32) -> u32;
 }
 
@@ -1008,6 +1117,29 @@ fn up_rows_shared_asm(
             i += 4;
         }
     } else if n == 3 {
+        while i + 4 <= rows {
+            let w = &up[i * stride..][..4 * stride];
+            let mut sums = [0.; 12];
+            // SAFETY: four full rows, 32 floats per complete 17-byte block, writes 12 floats
+            // (tok0 r0..3, tok1 r0..3, tok2 r0..3).
+            if unsafe { nemo_mxfp4_up3_4r(w.as_ptr(), ptrs.as_ptr(), blocks, sums.as_mut_ptr()) }
+                != 0
+            {
+                for (l, lane) in a[..3].iter_mut().enumerate() {
+                    lane[i..][..4].copy_from_slice(&[
+                        squared_relu(sums[l * 4]),
+                        squared_relu(sums[l * 4 + 1]),
+                        squared_relu(sums[l * 4 + 2]),
+                        squared_relu(sums[l * 4 + 3]),
+                    ]);
+                }
+            } else {
+                for r in 0..4 {
+                    row_fallback(&w[r * stride..][..stride], i + r, a);
+                }
+            }
+            i += 4;
+        }
         while i + 2 <= rows {
             let w = &up[i * stride..][..2 * stride];
             let mut sums = [0.; 8];
@@ -1058,10 +1190,79 @@ unsafe extern "C" {
     fn nemo_mx_up1(w: *const u8, x: *const f32, stride: usize, y: *mut f32) -> u32;
 }
 
+#[cfg(nemo_block_asm)]
+fn up_rows_i8_asm(up: &[u8], stride: usize, inputs: &[&Input<'_>], a: &mut [&mut [f32]]) -> bool {
+    let n = inputs.len();
+    if !(1..=8).contains(&n)
+        || stride == 0
+        || !stride.is_multiple_of(17)
+        || a.len() < n
+        || a[0].is_empty()
+        || !a[0].len().is_multiple_of(4)
+        || a[..n].iter().any(|l| l.len() < a[0].len())
+        || a[0].len() > up.len() / stride
+    {
+        return false;
+    }
+    let blocks = stride / 17;
+    if inputs.iter().any(|v| v.blocks.len() != blocks) {
+        return false;
+    }
+    let rows = a[0].len();
+    if n == 1 {
+        let bx = inputs[0].blocks.as_ptr();
+        for (w, dst) in up
+            .chunks_exact(4 * stride)
+            .zip(a[0].as_chunks_mut::<4>().0.iter_mut())
+        {
+            let mut sums = [0.; 4];
+            // SAFETY: four full rows, stride/17 complete q8::Blocks, four output floats.
+            unsafe { nemo_mx_up_i8_1(w.as_ptr(), bx, stride, sums.as_mut_ptr()) };
+            dst.copy_from_slice(&sums.map(squared_relu));
+        }
+        return true;
+    }
+    let mut ptrs = [std::ptr::null(); 8];
+    for (p, v) in ptrs.iter_mut().zip(inputs) {
+        *p = v.blocks.as_ptr();
+    }
+    for i in (0..rows).step_by(4) {
+        let w = &up[i * stride..][..4 * stride];
+        let mut sums = [0.; 32];
+        // SAFETY: four full rows, all n pointers cover stride/17 complete q8::Blocks,
+        // each kernel writes exactly n * 4 floats.
+        unsafe {
+            match n {
+                2 => nemo_mx_up_i8_2(w.as_ptr(), ptrs.as_ptr(), stride, sums.as_mut_ptr()),
+                3 => nemo_mx_up_i8_3(w.as_ptr(), ptrs.as_ptr(), stride, sums.as_mut_ptr()),
+                4 => nemo_mx_up_i8_4(w.as_ptr(), ptrs.as_ptr(), stride, sums.as_mut_ptr()),
+                5 => nemo_mx_up_i8_5(w.as_ptr(), ptrs.as_ptr(), stride, sums.as_mut_ptr()),
+                6 => nemo_mx_up_i8_6(w.as_ptr(), ptrs.as_ptr(), stride, sums.as_mut_ptr()),
+                7 => nemo_mx_up_i8_7(w.as_ptr(), ptrs.as_ptr(), stride, sums.as_mut_ptr()),
+                8 => nemo_mx_up_i8_8(w.as_ptr(), ptrs.as_ptr(), stride, sums.as_mut_ptr()),
+                _ => unreachable!(),
+            }
+        }
+        for (l, lane) in a[..n].iter_mut().enumerate() {
+            lane[i..][..4].copy_from_slice(&[
+                squared_relu(sums[l * 4]),
+                squared_relu(sums[l * 4 + 1]),
+                squared_relu(sums[l * 4 + 2]),
+                squared_relu(sums[l * 4 + 3]),
+            ]);
+        }
+    }
+    true
+}
+
 pub(crate) fn up_rows(up: &[u8], stride: usize, inputs: &[&Input<'_>], a: &mut [&mut [f32]]) {
     #[cfg(target_arch = "aarch64")]
     let dotprod = std::arch::is_aarch64_feature_detected!("dotprod");
     if let [x] = inputs {
+        #[cfg(nemo_block_asm)]
+        if !x.blocks.is_empty() && dotprod && up_rows_i8_asm(up, stride, inputs, a) {
+            return;
+        }
         #[cfg(nemo_block_asm)]
         if x.blocks.is_empty()
             && x.x.len().is_multiple_of(32)
@@ -1125,6 +1326,10 @@ pub(crate) fn up_rows(up: &[u8], stride: usize, inputs: &[&Input<'_>], a: &mut [
             dst.copy_from_slice(&sums.map(squared_relu));
         });
     } else if !inputs[0].blocks.is_empty() {
+        #[cfg(nemo_block_asm)]
+        if dotprod && up_rows_i8_asm(up, stride, inputs, a) {
+            return;
+        }
         let sums = up.chunks_exact(4 * stride).map(|tile| {
             let rows: [&[u8]; 4] = std::array::from_fn(|i| &tile[i * stride..][..stride]);
             #[cfg(target_arch = "aarch64")]
@@ -1190,6 +1395,7 @@ const ROUTES: usize = 80;
 #[derive(Default)]
 pub(crate) struct DecodeScratch {
     hidden: Vec<f32>,
+    masks: Vec<u32>,
     active: Vec<(Vec<f32>, Vec<u32>)>,
     blocks: [Vec<crate::q8::Block>; 8],
     output: Vec<f32>,
@@ -1208,6 +1414,7 @@ impl DecodeScratch {
         );
         Self {
             hidden: vec![0.; WAVE * s.hidden],
+            masks: vec![0; WAVE * (s.hidden / 32)],
             active: (0..WAVE)
                 .map(|_| (vec![0.; s.hidden], vec![0; s.hidden / 32]))
                 .collect(),
@@ -1319,6 +1526,9 @@ impl DecodeScratch {
             // weight tile once for up to eight inputs. The usual single
             // token uses contiguous rows with independent work per expert.
             let shared = !prune && ranks.windows(2).any(|r| ids[r[0]] == ids[r[1]]);
+            let mut inline_masks = false;
+            let blocks = s.hidden / 32;
+            let wave_masks = &mut self.masks[..n * blocks];
             if prune {
                 let mut counts = [sigma::Counts::default(); WAVE];
                 hidden
@@ -1341,66 +1551,102 @@ impl DecodeScratch {
                     c.record(stats, s.hidden)
                 }
             } else if shared {
-                crate::dispatch::chunks(hidden, n * 32, 1, |i, dst| {
-                    let mut rows = dst.as_chunks_mut::<32>().0.iter_mut();
-                    let mut first = 0;
-                    for group in ranks
-                        .chunk_by(|&a, &b| ids[a] == ids[b])
-                        .flat_map(|g| g.chunks(8))
-                    {
-                        let up = &weights[first].0[i * 32 * stride..][..32 * stride];
-                        let x: [_; 8] = std::array::from_fn(|j| {
-                            &inputs[group.get(j).copied().unwrap_or(0) / 10]
-                        });
-                        let mut y: [&mut [f32]; 8] = std::array::from_fn(|j| {
-                            if j < group.len() {
-                                rows.next().unwrap().as_mut_slice()
-                            } else {
-                                &mut []
+                // Fuse activity mask extraction inline with W1 (eliminates Barrier #2!).
+                inline_masks = true;
+                crate::dispatch::chunks_pair(
+                    hidden,
+                    wave_masks,
+                    (n * 32, n),
+                    1,
+                    |i, dst, m_out| {
+                        let mut rows = dst.as_chunks_mut::<32>().0.iter_mut();
+                        let mut first = 0;
+                        for group in ranks
+                            .chunk_by(|&a, &b| ids[a] == ids[b])
+                            .flat_map(|g| g.chunks(8))
+                        {
+                            let up = &weights[first].0[i * 32 * stride..][..32 * stride];
+                            let x: [_; 8] = std::array::from_fn(|j| {
+                                &inputs[group.get(j).copied().unwrap_or(0) / 10]
+                            });
+                            let mut y: [&mut [f32]; 8] = std::array::from_fn(|j| {
+                                if j < group.len() {
+                                    rows.next().unwrap().as_mut_slice()
+                                } else {
+                                    &mut []
+                                }
+                            });
+                            up_rows(up, stride, &x[..group.len()], &mut y[..group.len()]);
+                            for j in 0..group.len() {
+                                m_out[first + j] = activity(y[j]);
                             }
-                        });
-                        up_rows(up, stride, &x[..group.len()], &mut y[..group.len()]);
-                        first += group.len();
-                    }
-                });
+                            first += group.len();
+                        }
+                    },
+                );
             } else {
+                // Fuse activity mask extraction inline with W1 (eliminates Barrier #2!).
+                inline_masks = true;
                 let tile = if s.hidden.is_multiple_of(ROWS) {
                     ROWS
                 } else {
                     32
                 };
-                crate::dispatch::chunks(hidden, tile, 1, |i, dst| {
-                    let lane = i * tile / s.hidden;
-                    let offset = i * tile % s.hidden;
-                    let up = &weights[lane].0[offset * stride..][..tile * stride];
-                    up_rows(up, stride, &[&inputs[ranks[lane] / 10]], &mut [dst]);
-                });
+                crate::dispatch::chunks_pair(
+                    hidden,
+                    wave_masks,
+                    (tile, tile / 32),
+                    1,
+                    |i, dst, m_out| {
+                        let lane = i * tile / s.hidden;
+                        let offset = i * tile % s.hidden;
+                        let up = &weights[lane].0[offset * stride..][..tile * stride];
+                        up_rows(up, stride, &[&inputs[ranks[lane] / 10]], &mut [dst]);
+                        for (mask, values) in m_out.iter_mut().zip(dst.as_chunks::<32>().0) {
+                            *mask = activity(values);
+                        }
+                    },
+                );
             }
             stats.expert_decode_ns += begin.elapsed().as_nanos();
             let begin = std::time::Instant::now();
             let active = &mut self.active[..n];
-            crate::dispatch::chunks(active, 1, 1, |i, slot| {
-                // Repeated experts produce interleaved tiles. Gather only
-                // those lanes so W2 can read contiguous rows and masks.
-                let (row, masks) = &mut slot[0];
-                for (tile, mask) in masks.iter_mut().enumerate() {
-                    let offset = if shared {
-                        (tile * n + i) * 32
-                    } else {
-                        i * s.hidden + tile * 32
-                    };
-                    let values = &hidden[offset..][..32];
-                    if shared {
-                        row[tile * 32..][..32].copy_from_slice(values);
+            if shared {
+                // Gather interleaved tiles for W2 and transpose inline masks without Barrier #2.
+                for (i, slot) in active.iter_mut().enumerate() {
+                    let (row, masks) = slot;
+                    for (tile, mask) in masks.iter_mut().enumerate() {
+                        let offset = (tile * n + i) * 32;
+                        row[tile * 32..][..32].copy_from_slice(&hidden[offset..][..32]);
+                        *mask = if inline_masks {
+                            wave_masks[tile * n + i]
+                        } else {
+                            activity(&hidden[offset..][..32])
+                        };
                     }
-                    *mask = activity(values);
                 }
-            });
-            stats.zeros += active
-                .iter()
-                .flat_map(|(_, masks)| masks)
-                .map(|m| u64::from(m.count_zeros()))
-                .sum::<u64>();
+            } else if !inline_masks {
+                crate::dispatch::chunks(active, 1, 1, |i, slot| {
+                    let (_, masks) = &mut slot[0];
+                    for (tile, mask) in masks.iter_mut().enumerate() {
+                        *mask = activity(&hidden[i * s.hidden + tile * 32..][..32]);
+                    }
+                });
+            }
+            let mask_slice: &[u32] = if inline_masks && !shared {
+                wave_masks
+            } else {
+                &[]
+            };
+            stats.zeros += if !mask_slice.is_empty() {
+                mask_slice.iter().map(|m| u64::from(m.count_zeros())).sum()
+            } else {
+                active
+                    .iter()
+                    .flat_map(|(_, masks)| masks)
+                    .map(|m| u64::from(m.count_zeros()))
+                    .sum::<u64>()
+            };
             let out = &mut self.output[(base + wave * WAVE) * s.latent..][..n * s.latent];
             let width = strip_width(n);
             let width = if s.latent.is_multiple_of(width) {
@@ -1420,7 +1666,11 @@ impl DecodeScratch {
                     } else {
                         &hidden[lane * s.hidden..][..s.hidden]
                     },
-                    &active[lane].1,
+                    if !mask_slice.is_empty() {
+                        &mask_slice[lane * blocks..][..blocks]
+                    } else {
+                        &active[lane].1
+                    },
                     i * width % s.latent,
                     dst,
                 );
@@ -1555,9 +1805,50 @@ fn grouped_strip(
             && scales.len() >= blocks * latent
             && codes.len() >= blocks * 32 * (latent / 2)
         {
+            let fp16 = std::arch::is_aarch64_feature_detected!("fp16");
+            if n == 1
+                && down_strip_asm(
+                    latent,
+                    scales,
+                    codes,
+                    &hidden.values[0],
+                    hidden.masks,
+                    tile_start * 32,
+                    rows[0],
+                )
+            {
+                return;
+            }
             let mut a_ptrs = [std::ptr::null(); GROUP];
             for (p, v) in a_ptrs.iter_mut().zip(&hidden.values) {
                 *p = v.as_ptr();
+            }
+            if n == 2 && fp16 {
+                for done in 0..tiles {
+                    let t = tile_start + done;
+                    let dst_ptrs = [
+                        rows[0][done * 32..][..32].as_mut_ptr(),
+                        rows[1][done * 32..][..32].as_mut_ptr(),
+                    ];
+                    // SAFETY: checked bounds cover blocks * 32 activations, one 32-output
+                    // tile of scales/codes, and two disjoint 32-float destinations.
+                    let ok = unsafe {
+                        nemo_mx_down_group_2l_fp16(
+                            scales[t * 32..].as_ptr(),
+                            codes[t * 16..].as_ptr(),
+                            hidden.masks.as_ptr(),
+                            hidden.lanes.as_ptr(),
+                            blocks,
+                            latent,
+                            a_ptrs.as_ptr(),
+                            dst_ptrs.as_ptr(),
+                        )
+                    };
+                    if ok == 0 {
+                        grouped_tile(latent, scales, codes, hidden, t, done * 32, rows);
+                    }
+                }
+                return;
             }
             let mut done = 0;
             while done < tiles {
@@ -1582,11 +1873,15 @@ fn grouped_strip(
                 // disjoint output strips of ntiles * 32 floats, and the kernels do not
                 // retain any pointer past return.
                 let ok = unsafe {
-                    match ntiles {
-                        4 => nemo_mx_down_group4(&args),
-                        3 => nemo_mx_down_group3(&args),
-                        2 => nemo_mx_down_group2(&args),
-                        1 => nemo_mx_down_group1(&args),
+                    match (fp16, ntiles) {
+                        (true, 4) => nemo_mx_down_group4_fp16(&args),
+                        (true, 3) => nemo_mx_down_group3_fp16(&args),
+                        (true, 2) => nemo_mx_down_group2_fp16(&args),
+                        (true, 1) => nemo_mx_down_group1_fp16(&args),
+                        (false, 4) => nemo_mx_down_group4(&args),
+                        (false, 3) => nemo_mx_down_group3(&args),
+                        (false, 2) => nemo_mx_down_group2(&args),
+                        (false, 1) => nemo_mx_down_group1(&args),
                         _ => unreachable!(),
                     }
                 };
@@ -2326,12 +2621,11 @@ mod tests {
             let sums = neon::four_float(rows, x);
             let mut raw = [0.; 4];
             // SAFETY: the generated tile contains four rows with one
-            // exponent per 32 floats. Compare before ReLU can hide errors.
+            // exponent per 32 floats. Inline cold scaling guarantees ok == 1
+            // even for e=0, 1, 113, 129. Compare before ReLU can hide errors.
             let ok = unsafe { nemo_mx_up1(up.as_ptr(), x.as_ptr(), stride, raw.as_mut_ptr()) };
-            assert_eq!(ok != 0, case % 12 != 0);
-            if ok != 0 {
-                assert_eq!(raw.map(f32::to_bits), sums.map(f32::to_bits));
-            }
+            assert_eq!(ok, 1, "case {case}");
+            assert_eq!(raw.map(f32::to_bits), sums.map(f32::to_bits), "case {case}");
             let mut y = [0.; 4];
             up_rows(up, stride, &[&Input::new(x, false)], &mut [&mut y]);
             assert_eq!(
@@ -3549,12 +3843,311 @@ mod tests {
             dst_ptrs: dst_ptrs.as_ptr(),
             n: 8,
         };
-        assert_eq!(unsafe { nemo_mx_down_group4(&args_fail) }, 0);
+        assert_eq!(unsafe { nemo_mx_down_group4(&args_fail) }, 1);
+        for l in 0..8 {
+            assert_eq!(
+                out_clean[l].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                exp[l].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "inline cold group4 l={l}"
+            );
+        }
         let args_ok = DownGroupArgs {
             scales: w_clean.scales.as_ptr(),
             ..args_fail
         };
         assert_eq!(unsafe { nemo_mx_down_group4(&args_ok) }, 1);
+        if std::arch::is_aarch64_feature_detected!("fp16") {
+            let mut out_fp16 = vec![vec![999.0f32; 128]; 8];
+            let dst_fp16: [*mut f32; 8] = std::array::from_fn(|l| out_fp16[l].as_mut_ptr());
+            let args_fp16 = DownGroupArgs {
+                dst_ptrs: dst_fp16.as_ptr(),
+                ..args_fail
+            };
+            assert_eq!(unsafe { nemo_mx_down_group4_fp16(&args_fp16) }, 1);
+            for l in 0..8 {
+                assert_eq!(
+                    out_fp16[l].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    exp[l].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "inline cold group4_fp16 l={l}"
+                );
+            }
+        }
+    }
+
+    #[cfg(nemo_block_asm)]
+    #[test]
+    fn strike1a_zero_fallback_all_nano_shapes() {
+        let mut seed = 0x51a1_c0deu32;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        // 1. Verify squared_relu exact 0-ULP domain fast paths vs formula.
+        let ref_relu2 = |x: f32| {
+            if x <= 0. {
+                0.
+            } else {
+                let u = (16. * (x / 16.).tanh()).max(0.);
+                u * u
+            }
+        };
+        for &x in &[
+            f32::NAN,
+            f32::NEG_INFINITY,
+            f32::INFINITY,
+            -0.0,
+            0.0,
+            f32::from_bits(1),
+            1e-10,
+            0.005633,
+            0.005633787,
+            0.005633788,
+            0.005634,
+            0.01,
+            1.0,
+            16.0,
+            144.1746,
+            144.17462,
+            144.17464,
+            144.175,
+            1e6,
+        ] {
+            assert_eq!(
+                squared_relu(x).to_bits(),
+                ref_relu2(x).to_bits(),
+                "squared_relu({x:?})"
+            );
+        }
+        // Exhaustively sweep around both boundaries!
+        let lin_b = 0.005633787f32.to_bits();
+        for bits in (lin_b - 512)..=(lin_b + 512) {
+            let x = f32::from_bits(bits);
+            assert_eq!(squared_relu(x).to_bits(), ref_relu2(x).to_bits());
+        }
+        let sat_b = 144.17464f32.to_bits();
+        for bits in (sat_b - 512)..=(sat_b + 512) {
+            let x = f32::from_bits(bits);
+            assert_eq!(squared_relu(x).to_bits(), ref_relu2(x).to_bits());
+        }
+
+        // 2. W2 single-lane & grouped: 0-ULP + zero fallback for arbitrary hidden
+        // (including 2688 & 4096), arbitrary active counts (0..=4096), and ALL
+        // extreme exponents (0, 1, 2, 103, 104, 113, 114, 128, 140, 141, 254, 255).
+        let fp16 = std::arch::is_aarch64_feature_detected!("fp16");
+        let extreme = [0u8, 1, 2, 103, 104, 113, 114, 128, 140, 141, 254, 255];
+        for &(hidden, outputs) in &[(2688usize, 64usize), (4096, 96), (4096, 128)] {
+            let blocks = hidden / 32;
+            let mut scales = vec![0u8; blocks * outputs];
+            let mut codes = vec![0u8; hidden * (outputs / 2)];
+            for (i, s) in scales.iter_mut().enumerate() {
+                *s = if i % 29 == 0 {
+                    extreme[(i / 29) % extreme.len()]
+                } else {
+                    114 + (next() % 27) as u8
+                };
+            }
+            for c in &mut codes {
+                *c = next() as u8;
+            }
+            let counts: &[usize] = if hidden == 4096 && outputs == 96 {
+                &[0, 1, 7, 320, 321, 819, 2688, 4096]
+            } else {
+                &[1, 321, 819, hidden]
+            };
+            for &act in counts {
+                let mut a = vec![-0.0f32; hidden];
+                for i in 0..act {
+                    let j = (i * hidden) / act;
+                    a[j] = match i % 7 {
+                        0 => f32::from_bits(1),
+                        _ => ((next() % 1000) as f32 + 1.) / 128. - 4.,
+                    };
+                }
+                let masks: Vec<u32> = a.chunks(32).map(activity).collect();
+                let mut got = vec![123.45f32; outputs];
+                if act != 0 {
+                    assert!(down_strip_asm(
+                        outputs, &scales, &codes, &a, &masks, 0, &mut got
+                    ));
+                } else {
+                    strip(outputs, &scales, &codes, &a, &masks, 0, &mut got);
+                }
+                let mut exp = vec![0f32; outputs];
+                for (t, tile) in exp.as_chunks_mut::<32>().0.iter_mut().enumerate() {
+                    micro(outputs, &scales, &codes, &a, &masks, t * 32, tile);
+                }
+                assert_eq!(
+                    got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    exp.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "W2 H={hidden} O={outputs} act={act}"
+                );
+                // Also test baseline non-fp16 nemo_mx_down explicitly on every tile!
+                if act != 0 {
+                    for (t, tile) in exp.as_chunks::<32>().0.iter().enumerate() {
+                        let mut base_out = [99.0f32; 32];
+                        let ok = unsafe {
+                            nemo_mx_down(
+                                scales[t * 32..].as_ptr(),
+                                codes[t * 16..].as_ptr(),
+                                masks.as_ptr(),
+                                blocks,
+                                outputs,
+                                a.as_ptr(),
+                                base_out.as_mut_ptr(),
+                            )
+                        };
+                        assert_eq!(ok, 1, "nemo_mx_down bailout H={hidden} act={act} t={t}");
+                        assert_eq!(
+                            base_out.map(f32::to_bits),
+                            tile.map(f32::to_bits),
+                            "nemo_mx_down bits H={hidden} act={act} t={t}"
+                        );
+                    }
+                }
+            }
+            // Test grouped 2-lane register-resident + group1..4_fp16 with extreme exponents!
+            if fp16 {
+                for n in [2usize, 3, 4, 8] {
+                    let mut u_masks = vec![0u32; blocks];
+                    let h = shared_hidden(
+                        (0..n)
+                            .map(|l| {
+                                let mut a = vec![-0.0f32; hidden];
+                                for i in 0..819.min(hidden) {
+                                    let j = ((i * hidden) / 819.min(hidden) + l * 3) % hidden;
+                                    a[j] = ((next() % 500) as f32 + 1.) / 100. - 2.5;
+                                }
+                                a
+                            })
+                            .collect(),
+                        &mut u_masks,
+                    );
+                    let mut got = vec![vec![777.0f32; outputs]; n];
+                    let mut exp = vec![vec![-777.0f32; outputs]; n];
+                    {
+                        let mut g_refs: Vec<&mut [f32]> =
+                            got.iter_mut().map(Vec::as_mut_slice).collect();
+                        grouped_strip(outputs, &scales, &codes, &h.0, 0, &mut g_refs);
+                    }
+                    {
+                        let mut e_refs: Vec<&mut [f32]> =
+                            exp.iter_mut().map(Vec::as_mut_slice).collect();
+                        for t in 0..outputs / 32 {
+                            grouped_tile(outputs, &scales, &codes, &h.0, t, t * 32, &mut e_refs);
+                        }
+                    }
+                    for l in 0..n {
+                        assert_eq!(
+                            got[l].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                            exp[l].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                            "grouped H={hidden} O={outputs} n={n} l={l}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // 3. W1 strict FP32 (up1, up2_4r, up3_4r, up3_2r, up4_2r) & compact INT8 SDOT (M=1..=8)
+        // with extreme exponents e=0..=255: assert ok == 1 (ZERO fallback) and 0-ULP!
+        let dotprod = std::arch::is_aarch64_feature_detected!("dotprod");
+        for &k in &[768usize, 2688, 4096] {
+            let blocks = k / 32;
+            let stride = blocks * 17;
+            let rows = 8;
+            let mut up = vec![0u8; rows * stride];
+            for (i, b) in up.as_chunks_mut::<17>().0.iter_mut().enumerate() {
+                b[0] = if i % 7 == 0 {
+                    extreme[(i / 7) % extreme.len()]
+                } else {
+                    114 + (next() % 15) as u8
+                };
+                for byte in &mut b[1..] {
+                    *byte = next() as u8;
+                }
+            }
+            let xs: Vec<Vec<f32>> = (0..8)
+                .map(|_| {
+                    (0..k)
+                        .map(|_| {
+                            let r = next();
+                            f32::from_bits(match r & 15 {
+                                0 => 0,
+                                1 => 0x80000000,
+                                2 => 1,
+                                _ => (r & 0x807fffff) | 0x3e800000,
+                            })
+                        })
+                        .collect()
+                })
+                .collect();
+            let fp_in: Vec<_> = xs.iter().map(|v| Input::new(v, false)).collect();
+            let fp_refs: Vec<_> = fp_in.iter().collect();
+            let x_ptrs: [*const f32; 4] = std::array::from_fn(|i| xs[i].as_ptr());
+            // up1, up2_4r, up3_4r, up3_2r, up4_2r all return 1 even with extreme exponents!
+            let mut s4 = [0f32; 4];
+            assert_eq!(
+                unsafe { nemo_mx_up1(up.as_ptr(), xs[0].as_ptr(), stride, s4.as_mut_ptr()) },
+                1
+            );
+            let mut s8 = [0f32; 8];
+            assert_eq!(
+                unsafe { nemo_mxfp4_up2_4r(up.as_ptr(), x_ptrs.as_ptr(), blocks, s8.as_mut_ptr()) },
+                1
+            );
+            let mut s12 = [0f32; 12];
+            assert_eq!(
+                unsafe {
+                    nemo_mxfp4_up3_4r(up.as_ptr(), x_ptrs.as_ptr(), blocks, s12.as_mut_ptr())
+                },
+                1
+            );
+            assert_eq!(
+                unsafe { nemo_mxfp4_up3_2r(up.as_ptr(), x_ptrs.as_ptr(), blocks, s8.as_mut_ptr()) },
+                1
+            );
+            assert_eq!(
+                unsafe { nemo_mxfp4_up4_2r(up.as_ptr(), x_ptrs.as_ptr(), blocks, s8.as_mut_ptr()) },
+                1
+            );
+            // Verify 0-ULP parity for up3_4r against neon::shared_row
+            for r in 0..4 {
+                let mut exp = [0f32; 8];
+                neon::shared_row(&up[r * stride..][..stride], &fp_refs[..3], &mut exp);
+                for l in 0..3 {
+                    assert_eq!(
+                        s12[l * 4 + r].to_bits(),
+                        exp[l].to_bits(),
+                        "up3_4r k={k} r={r} l={l}"
+                    );
+                }
+            }
+            if dotprod {
+                let i8_in: Vec<_> = xs.iter().map(|v| Input::new(v, true)).collect();
+                let i8_refs: Vec<_> = i8_in.iter().collect();
+                for n in 1..=8 {
+                    let mut got = vec![vec![f32::NAN; rows]; n];
+                    let mut g_refs: Vec<&mut [f32]> =
+                        got.iter_mut().map(Vec::as_mut_slice).collect();
+                    assert!(
+                        up_rows_i8_asm(&up, stride, &i8_refs[..n], &mut g_refs),
+                        "up_rows_i8_asm failed k={k} n={n}"
+                    );
+                    for r in 0..rows {
+                        let mut exp = [0f32; 8];
+                        batch_scalar(&up[r * stride..][..stride], &i8_refs[..n], &mut exp);
+                        for l in 0..n {
+                            assert_eq!(
+                                got[l][r].to_bits(),
+                                squared_relu(exp[l]).to_bits(),
+                                "i8 asm k={k} n={n} r={r} l={l}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[cfg(target_arch = "aarch64")]
@@ -3961,6 +4554,334 @@ mod tests {
             measure(&format!("w2 {z}%"), bytes, || {
                 packed.apply(black_box(&a), black_box(&mut y)).unwrap()
             });
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    #[ignore = "release microbenchmark for Strike 1A (W2 active>320, tanh, DecodeScratch 1c/6c)"]
+    fn bench_strike1a() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        fn median_us(iters: usize, mut f: impl FnMut()) -> f64 {
+            for _ in 0..3 {
+                f();
+            }
+            let mut s = [0f64; 15];
+            for t in &mut s {
+                let t0 = Instant::now();
+                for _ in 0..iters {
+                    f();
+                }
+                *t = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+            }
+            s.sort_by(f64::total_cmp);
+            s[s.len() / 2]
+        }
+
+        // 1. W2 single-core: current strip() vs direct nemo_mx_down (no active<=320 cap).
+        println!("=== 1. W2 single-core: strip() vs raw nemo_mx_down (no 320 cap) ===");
+        let active_bytes = |a: &[f32], outputs: usize| {
+            let act_rows = a.iter().filter(|&&v| v != 0.).count();
+            let act_blocks = a.chunks(32).filter(|b| b.iter().any(|&v| v != 0.)).count();
+            act_rows * (outputs / 2) + act_blocks * outputs
+        };
+        for &(hidden, outputs) in &[(4096usize, 768usize), (2688, 2688), (4096, 4096)] {
+            let mut scales = vec![0u8; hidden.div_ceil(32) * outputs];
+            let mut codes = vec![0u8; hidden * (outputs / 2)];
+            let mut s0 = 715u32;
+            for v in &mut scales {
+                s0 = s0.wrapping_mul(1664525).wrapping_add(1013904223);
+                *v = 119 + (s0 % 10) as u8;
+            }
+            for v in &mut codes {
+                s0 = s0.wrapping_mul(1664525).wrapping_add(1013904223);
+                *v = (s0 >> 24) as u8;
+            }
+            let counts: &[usize] = if hidden == 4096 && outputs == 768 {
+                &[1, 64, 320, 321, 573, 819, 1500, 2688, 4096]
+            } else {
+                &[819]
+            };
+            for &act in counts {
+                let mut a = vec![0f32; hidden];
+                for i in 0..act {
+                    let j = (i * hidden) / act;
+                    a[j] = (i % 41 + 1) as f32 / 17.;
+                }
+                let masks: Vec<u32> = a.chunks(32).map(activity).collect();
+                let bytes = active_bytes(&a, outputs);
+                let mut y = vec![0f32; outputs];
+                let width = strip_width(1);
+                let us_strip = median_us(5, || {
+                    for (i, dst) in y.chunks_mut(width).enumerate() {
+                        strip(
+                            outputs,
+                            &scales,
+                            &codes,
+                            &a,
+                            &masks,
+                            i * width,
+                            black_box(dst),
+                        );
+                    }
+                    black_box(&y);
+                });
+                let us_micro = median_us(5, || {
+                    for (i, dst) in y.chunks_mut(width).enumerate() {
+                        dst.fill(0.);
+                        for (t, out) in dst.as_chunks_mut::<32>().0.iter_mut().enumerate() {
+                            micro(
+                                outputs,
+                                &scales,
+                                &codes,
+                                &a,
+                                &masks,
+                                i * width + t * 32,
+                                black_box(out),
+                            );
+                        }
+                    }
+                    black_box(&y);
+                });
+                #[cfg(nemo_block_asm)]
+                let us_asm = {
+                    unsafe extern "C" {
+                        fn nemo_mx_down(
+                            sc: *const u8,
+                            c: *const u8,
+                            m: *const u32,
+                            n: usize,
+                            width: usize,
+                            a: *const f32,
+                            y: *mut f32,
+                        ) -> u32;
+                    }
+                    median_us(5, || {
+                        for col in (0..outputs).step_by(32) {
+                            let ok = unsafe {
+                                nemo_mx_down(
+                                    scales[col..].as_ptr(),
+                                    codes[col / 2..].as_ptr(),
+                                    masks.as_ptr(),
+                                    masks.len(),
+                                    outputs,
+                                    a.as_ptr(),
+                                    y[col..].as_mut_ptr(),
+                                )
+                            };
+                            debug_assert_eq!(ok, 1);
+                        }
+                        black_box(&y);
+                    })
+                };
+                #[cfg(not(nemo_block_asm))]
+                let us_asm = us_micro;
+                println!(
+                    "W2 H={hidden} O={outputs} act={act}: strip={us_strip:.1} us ({:.2} GB/s) micro={us_micro:.1} us asm_1t={us_asm:.1} us ({:.2} GB/s) asm/strip={:.2}x",
+                    bytes as f64 / us_strip / 1e3,
+                    bytes as f64 / us_asm / 1e3,
+                    us_strip / us_asm
+                );
+            }
+        }
+
+        // 2. W1 + squared_relu tanh breakdown (768 -> 4096, 80% zeros -> ~819 positives)
+        println!("=== 2. W1 + squared_relu (tanh) cost (768 -> 4096, 1-core) ===");
+        let up = weights(768, 4096);
+        let stride = 24 * 17;
+        let xs: Vec<Vec<f32>> = (0..4)
+            .map(|i| {
+                (0..768)
+                    .map(|j| {
+                        let s = ((j * 1103515245 + i * 12345 + 77) >> 16) - 16384;
+                        s as f32 / 16384.
+                    })
+                    .collect()
+            })
+            .collect();
+        let mut fake_sums = vec![0f32; 4096];
+        for (i, v) in fake_sums.iter_mut().enumerate() {
+            *v = if i % 5 == 0 {
+                (i as f32 * 0.037) % 160.0 + 0.01
+            } else {
+                -1.0
+            };
+        }
+        let mut out_act = vec![0f32; 4096];
+        let us_relu2_80 = median_us(20, || {
+            for (d, &x) in out_act.iter_mut().zip(&fake_sums) {
+                *d = squared_relu(black_box(x));
+            }
+            black_box(&out_act);
+        });
+        println!("squared_relu(4096, 20% pos=820): {us_relu2_80:.2} us");
+        for compact in [false, true] {
+            let inputs: Vec<_> = xs.iter().map(|v| Input::new(v, compact)).collect();
+            let refs: Vec<_> = inputs.iter().collect();
+            for m in [1usize, 2, 3, 4] {
+                let mut dst = vec![vec![0f32; 4096]; m];
+                let us = median_us(5, || {
+                    let mut a_refs: Vec<&mut [f32]> =
+                        dst.iter_mut().map(Vec::as_mut_slice).collect();
+                    up_rows(
+                        black_box(&up),
+                        stride,
+                        black_box(&refs[..m]),
+                        black_box(&mut a_refs),
+                    );
+                    black_box(&dst);
+                });
+                println!(
+                    "W1 compact={compact} M={m}: {us:.1} us ({:.2} GB/s)",
+                    up.len() as f64 / us / 1e3
+                );
+            }
+        }
+
+        // 3. DecodeScratch::run (10 distinct experts M=1, and 20/30/35 routes M=2,3,4 shared)
+        // on 1-core (current thread rayon/serial) and 6-core sched::Pool.
+        println!("=== 3. DecodeScratch::run (NANO 768->4096->768, ~80% zeros) ===");
+        let s = crate::NANO;
+        let mut cache = crate::cache::Cache::new(s, 40).unwrap();
+        let raw_down = weights(s.hidden, s.latent);
+        let packed = PackedW2::pack(&raw_down, s.hidden, s.latent).unwrap();
+        // Bias first block negatively so ~80% of W1 outputs are <= 0 (active ~819).
+        let mut up_bias = weights(s.latent, s.hidden);
+        for row in up_bias.as_chunks_mut::<{ 24 * 17 }>().0 {
+            row[0] = 127;
+            row[1..17].fill(0xbb);
+        }
+        let mut blob = vec![0u8; up_bias.len() * 2];
+        blob[..up_bias.len()].copy_from_slice(&up_bias);
+        packed.store(&mut blob[up_bias.len()..]);
+        for id in 0..40 {
+            cache.admit_hint(id, &blob);
+        }
+        let mut seed = 71u32;
+        let latent: Vec<Vec<f32>> = (0..4)
+            .map(|_| {
+                (0..s.latent)
+                    .map(|j| {
+                        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                        if j < 32 {
+                            0.55
+                        } else {
+                            seed as i32 as f32 / i32::MAX as f32
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        for &(label, m, shared_ids) in &[
+            ("M=1 distinct(10)", 1usize, false),
+            ("M=2 distinct(20)", 2, false),
+            ("M=2 shared(20)", 2, true),
+            ("M=3 shared(30)", 3, true),
+            ("M=4 shared(40)", 4, true),
+        ] {
+            let ids: Vec<usize> = (0..m * 10)
+                .map(|i| if shared_ids { i % 10 } else { i })
+                .collect();
+            for compact in [false, true] {
+                let run_once = |scratch: &mut DecodeScratch, stats: &mut crate::stats::Stats| {
+                    scratch.reset_sum(m);
+                    scratch.run(&cache, 0, &ids, &latent[..m], compact, !0, 0, stats);
+                    black_box(&scratch.output);
+                };
+                let run_bench = |pool_label: &str| {
+                    let mut scratch = DecodeScratch::new(s);
+                    let mut st_warm = crate::stats::Stats::default();
+                    for _ in 0..2 {
+                        run_once(&mut scratch, &mut st_warm);
+                    }
+                    let zeros_pct = st_warm.zeros as f64 * 100. / st_warm.activations as f64;
+                    let mut totals = [0f64; 11];
+                    let mut w1s = [0f64; 11];
+                    let mut w2s = [0f64; 11];
+                    for k in 0..11 {
+                        let mut st = crate::stats::Stats::default();
+                        let t0 = Instant::now();
+                        run_once(&mut scratch, &mut st);
+                        totals[k] = t0.elapsed().as_secs_f64() * 1e6;
+                        w1s[k] = st.expert_decode_ns as f64 / 1e3;
+                        w2s[k] = st.expert_act_ns as f64 / 1e3;
+                    }
+                    totals.sort_by(f64::total_cmp);
+                    w1s.sort_by(f64::total_cmp);
+                    w2s.sort_by(f64::total_cmp);
+                    println!(
+                        "{pool_label} {label} compact={compact} z={zeros_pct:.1}%: total={:.1} us (w1={:.1} us, act+w2={:.1} us)",
+                        totals[5], w1s[5], w2s[5]
+                    );
+                };
+                let p1 = rayon::ThreadPoolBuilder::new()
+                    .num_threads(1)
+                    .build()
+                    .unwrap();
+                p1.install(|| run_bench("1c"));
+                let p6 = rayon::ThreadPoolBuilder::new()
+                    .num_threads(6)
+                    .build()
+                    .unwrap();
+                p6.install(|| run_bench("6c-rayon"));
+            }
+        }
+        // Also test real sched::Pool(6) on Linux!
+        #[cfg(target_os = "linux")]
+        {
+            let th = std::thread::spawn(move || {
+                crate::dispatch::start(&[0, 1, 2, 3, 4, 5]).unwrap();
+                for &(label, m, shared_ids) in &[
+                    ("M=1 distinct(10)", 1usize, false),
+                    ("M=2 shared(20)", 2, true),
+                    ("M=3 shared(30)", 3, true),
+                    ("M=4 shared(40)", 4, true),
+                ] {
+                    let ids: Vec<usize> = (0..m * 10)
+                        .map(|i| if shared_ids { i % 10 } else { i })
+                        .collect();
+                    for compact in [false, true] {
+                        let mut scratch = DecodeScratch::new(s);
+                        let mut st_warm = crate::stats::Stats::default();
+                        for _ in 0..2 {
+                            scratch.reset_sum(m);
+                            scratch.run(
+                                &cache,
+                                0,
+                                &ids,
+                                &latent[..m],
+                                compact,
+                                !0,
+                                0,
+                                &mut st_warm,
+                            );
+                        }
+                        let mut totals = [0f64; 15];
+                        let mut w1s = [0f64; 15];
+                        let mut w2s = [0f64; 15];
+                        for k in 0..15 {
+                            let mut st = crate::stats::Stats::default();
+                            let t0 = Instant::now();
+                            scratch.reset_sum(m);
+                            scratch.run(&cache, 0, &ids, &latent[..m], compact, !0, 0, &mut st);
+                            totals[k] = t0.elapsed().as_secs_f64() * 1e6;
+                            w1s[k] = st.expert_decode_ns as f64 / 1e3;
+                            w2s[k] = st.expert_act_ns as f64 / 1e3;
+                            black_box(&scratch.output);
+                        }
+                        totals.sort_by(f64::total_cmp);
+                        w1s.sort_by(f64::total_cmp);
+                        w2s.sort_by(f64::total_cmp);
+                        println!(
+                            "6c-sched {label} compact={compact}: total={:.1} us (w1={:.1} us, act+w2={:.1} us)",
+                            totals[7], w1s[7], w2s[7]
+                        );
+                    }
+                }
+            });
+            th.join().unwrap();
         }
     }
 }
