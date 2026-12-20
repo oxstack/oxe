@@ -742,7 +742,11 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             mix(a.norm[1],a.down[1],a.up[1],a.inject[1],true);
             stage(Router);
             unsigned routes=rows*8, expertThreads=rows>=2 ? 128 : 32;
-            start(StepOp::expert_scores,{mixed,weight(a.router),low}); send(32,rows);
+            if(rows==4 && routedEnabled()) {
+                start(StepOp::step_scores4,{mixed,weight(a.router),low}); send(256);
+            } else {
+                start(StepOp::expert_scores,{mixed,weight(a.router),low}); send(32,rows);
+            }
             // Shared gate/up and router scores only read mixed. The
             // route selection barrier joins them before shared down
             // runs alongside expert gate/up (disjoint out and norm).
