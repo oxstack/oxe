@@ -14,7 +14,7 @@ impl Rate {
     pub(crate) fn tile(self) -> usize {
         8 + 4 * self.bytes()
     }
-    pub(crate) fn levels(self) -> [i8; 16] {
+    pub(crate) const fn levels(self) -> [i8; 16] {
         match self {
             Self::Two => [-90, -60, -34, -11, 11, 34, 60, 90, 0, 0, 0, 0, 0, 0, 0, 0],
             Self::TwoAndHalf => [
@@ -52,6 +52,30 @@ mod arm {
         oxe_qwen4_stq_8_5,
         oxe_qwen4_stq_8_6
     );
+    // Each index is a window of the packed low plane. Bit 0 carries
+    // state, bits 2..3 the current pair and bit 1 the optional high bit.
+    const fn windows(rate: super::Rate) -> [i8; 16] {
+        let levels = rate.levels();
+        let mut table = [0; 16];
+        let mut i = 0;
+        while i < 16 {
+            let high = if matches!(rate, super::Rate::Two) {
+                0
+            } else {
+                (i & 2) << 2
+            };
+            table[i] = levels[high | ((i & 12) >> 1) | (i & 1)];
+            i += 1;
+        }
+        table
+    }
+
+    pub(super) static WINDOWS: [[i8; 16]; 3] = [
+        windows(super::Rate::Two),
+        windows(super::Rate::TwoAndHalf),
+        windows(super::Rate::Three),
+    ];
+
     type Rows = unsafe extern "C" fn(*const u8, *const i8, *mut f32, *const i8, *const f32, usize);
     macro_rules! row_symbols {
         ($($name:ident),*) => {
@@ -148,7 +172,7 @@ pub(super) fn rows<const M: usize>(
             w.as_ptr(),
             q.as_ptr().cast(),
             out.as_mut_ptr().cast(),
-            rate.levels().as_ptr(),
+            arm::WINDOWS[rate as usize - 4].as_ptr(),
             factors.as_ptr(),
             tiles,
         )
