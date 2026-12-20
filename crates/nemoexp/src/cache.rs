@@ -968,6 +968,14 @@ impl Cache {
             .map_or(0, |store| store.advise(block, ids))
     }
 
+    #[cfg(all(test, target_os = "linux", feature = "testkit"))]
+    pub(crate) fn stq_has_direct(&self) -> bool {
+        self.stq
+            .as_deref()
+            .or_else(|| self.fast_ring.as_ref().map(|r| &r.store))
+            .is_some_and(crate::stq::Store::has_direct)
+    }
+
     pub(crate) fn stq_ring(&mut self) -> (&mut crate::stq::Store, &mut [u8]) {
         let arena = &mut self.arena.as_mut().unwrap()[self.base..][..self.capacity * self.stride];
         (self.stq.as_deref_mut().unwrap(), arena)

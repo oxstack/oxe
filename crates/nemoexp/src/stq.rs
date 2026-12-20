@@ -1007,6 +1007,11 @@ impl Store {
             .is_some_and(|e| e.resident.is_some())
     }
 
+    #[cfg(all(test, target_os = "linux", feature = "testkit"))]
+    pub(crate) fn has_direct(&self) -> bool {
+        self.direct.is_some()
+    }
+
     // Advisory only. Never advance CLOCK or publish unverified records.
     pub(crate) fn advise(&self, block: usize, ids: &[usize]) -> u64 {
         #[cfg(target_os = "linux")]

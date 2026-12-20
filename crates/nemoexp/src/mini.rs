@@ -4866,12 +4866,13 @@ fn attn_prefetch_stq_bits() {
             e.begin_request();
             e.set_fast_stq_decode(true);
             e.graph.shared.lock().unwrap().cache.attn_prefetch = mode;
+            let direct = e.graph.shared.lock().unwrap().cache.stq_has_direct();
             let out = bits(&e.decode(1).unwrap());
             let s = &e.graph.stats;
             assert_eq!(s.stq_misses, 10);
             assert_eq!(
                 s.attn_prefetch_submitted,
-                if mode == Mode::On { 10 } else { 0 }
+                if mode == Mode::On && !direct { 10 } else { 0 }
             );
             assert_eq!(s.attn_prefetch_hits, s.attn_prefetch_submitted);
             let saved = checkpoint(&e);
