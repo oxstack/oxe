@@ -412,6 +412,9 @@ struct FastRing {
     mapping: Option<MmapMut>,
 }
 pub struct Cache {
+    zip: crate::oxmx4z::Tier,
+    pub(crate) sigma: f32,
+    norms: HashMap<usize, Vec<f32>>,
     pub(crate) attn_prefetch: crate::engine::overlap::Mode,
     pub(crate) trunk_experts: usize,
     fast_ring: Option<Box<FastRing>>,
@@ -495,7 +498,19 @@ impl Cache {
         };
         // With a sidecar, individual mappings move between the arena and
         // asynchronous readers. Never reserve a second full-size arena.
-        let (arena, base) = if sidecar.is_some() {
+        let zip = plan.is_some() && std::env::var("OXE_NEMO_MXFP4_ZIP").as_deref() == Ok("1");
+        let hot = zip.then(|| {
+            std::env::var("OXE_NEMO_MXFP4_HOT_UNPACKED_SLOTS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(1024)
+        });
+        let sigma = std::env::var("OXE_NEMO_W1_SIGMA_PRUNE")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|v| plan.is_some() && s.latent.is_multiple_of(64) && v.is_finite() && *v > 0.)
+            .unwrap_or(0.);
+        let (arena, base) = if sidecar.is_some() || zip {
             (None, 0)
         } else {
             let align = 2 << 20;
@@ -511,6 +526,12 @@ impl Cache {
         };
         let n = s.experts * 41;
         Ok(Self {
+            zip: crate::oxmx4z::Tier {
+                hot,
+                ..Default::default()
+            },
+            sigma,
+            norms: Default::default(),
             io,
             prefill_io,
             attn_prefetch: crate::engine::overlap::Mode::Off,
@@ -688,7 +709,52 @@ impl Cache {
         if let Some(store) = &self.stq {
             return [store.capacity(self.capacity * self.stride), 0];
         }
-        self.policy.limits(self.capacity)
+        self.raw_limits(self.capacity)
+    }
+    fn raw_limits(&self, total: usize) -> [usize; 2] {
+        let [trunk, mtp] = self.policy.limits(total);
+        // Reserve norm storage even if every raw trunk slot fills. Leave
+        // enough staging space for a complete submit wave.
+        let reserve = if self.sigma > 0. {
+            (trunk * self.s.hidden * 4).div_ceil(self.stride)
+        } else {
+            0
+        };
+        let raw = trunk
+            .saturating_sub(reserve)
+            .min(self.zip.hot.unwrap_or(usize::MAX).max(80));
+        [raw.max(10.min(trunk)), mtp]
+    }
+    fn cold_budget(&self, total: usize) -> usize {
+        if self.zip.hot.is_none() {
+            return 0;
+        }
+        let [raw, mtp] = self.raw_limits(total);
+        let norms = if self.sigma > 0. {
+            raw * self.s.hidden * 4
+        } else {
+            0
+        };
+        // Two slots cover the encoder scratch and one outgoing record.
+        ((total - raw - mtp).saturating_sub(2) * self.stride).saturating_sub(norms)
+    }
+    pub(crate) fn tail_norms(&self, b: usize, id: usize) -> &[f32] {
+        &self.norms[&(b * self.s.experts + id)]
+    }
+    pub(crate) fn zip_stats(&self) -> String {
+        if self.zip.hot.is_none() {
+            return String::new();
+        }
+        let n = self.zip.records.len();
+        let raw = n * self.stride;
+        let bytes = self.zip.records.values().map(|r| r.len()).sum::<usize>();
+        let hits = self.zip.hits.load(std::sync::atomic::Ordering::Relaxed);
+        format!(" oxmx4z_compressed_slots={n} oxmx4z_raw_bytes={raw} oxmx4z_compressed_bytes={bytes} oxmx4z_decode_hits={hits}")
+    }
+    pub(crate) fn hint_limits(&self) -> [usize; 2] {
+        let [raw, mtp] = self.limits();
+        // A two-bit minimum code bounds the number of candidate records.
+        [raw + 2 * self.cold_budget(self.capacity) / self.stride, mtp]
     }
     // An explicit zero-slot override allows resident-only drafts in the shared
     // arena. With drafting disabled, route MTP hints to the empty partition
@@ -701,6 +767,7 @@ impl Cache {
     }
     pub fn hint(&self) -> Vec<u8> {
         let mut ids: Vec<_> = self.slots.iter().flat_map(|m| m.keys().copied()).collect();
+        ids.extend(self.zip.records.keys().copied());
         ids.sort_by_key(|&k| std::cmp::Reverse((self.count[k], self.age[k])));
         ids.into_iter()
             .flat_map(|k| (k as u32).to_le_bytes())
@@ -740,11 +807,11 @@ impl Cache {
                     .collect::<Result<Vec<_>>>()
             })?;
             for ((k, count, _), bytes) in chunk.iter().zip(loaded) {
-                self.admit_image(*k, bytes)?;
                 self.count[*k] = *count;
                 let part = self.partition(*k);
                 self.age[*k] = age[part];
                 age[part] -= 1;
+                self.admit_image(*k, bytes)?;
             }
         }
         Ok(())
@@ -844,12 +911,16 @@ impl Cache {
         Ok(())
     }
     fn trim(&mut self, target: usize) {
-        for (slots, limit) in self.slots.iter_mut().zip(self.policy.limits(target)) {
+        self.zip
+            .trim(self.cold_budget(target), &self.count, &self.age);
+        let limits = self.raw_limits(target);
+        for (slots, limit) in self.slots.iter_mut().zip(limits) {
             if slots.len() > limit {
                 let mut cold: Vec<_> = slots.keys().copied().collect();
                 cold.sort_unstable_by_key(|&k| (self.count[k], self.age[k], k));
                 for k in cold.into_iter().take(slots.len() - limit) {
                     let slot = slots.remove(&k).unwrap();
+                    self.norms.remove(&k);
                     self.images[slot] = None;
                     self.free.push(slot);
                 }
@@ -867,7 +938,7 @@ impl Cache {
                     .as_ref()
                     .and_then(|r| r.mapping.as_ref().map(|m| r.store.uncommitted(m.len())))
                     .unwrap_or(0);
-                (self.free.len() * self.stride) as u64 + future
+                (self.free.len() * self.stride - self.zip.bytes) as u64 + future
             }
         }
     }
@@ -880,7 +951,7 @@ impl Cache {
             .as_ref()
             .and_then(|r| r.mapping.as_ref().map(|m| r.store.unused(m.len())))
             .unwrap_or(0);
-        (self.free.len() * self.stride) as u64 + unused
+        (self.free.len() * self.stride - self.zip.bytes) as u64 + unused
     }
     pub fn restore_capacity(&mut self, target: usize) {
         let target = target.saturating_sub(self.ring_slots());
@@ -923,7 +994,9 @@ impl Cache {
     ) -> Result<()> {
         let (resident, cold): (Vec<_>, Vec<_>) = (0..ends.len() - 1)
             .filter(|&id| ends[id] != ends[id + 1])
-            .partition(|&id| self.resident(b, id));
+            .partition(|&id| {
+                self.resident(b, id) || self.zip.records.contains_key(&(b * self.s.experts + id))
+            });
         stats.routes += u64::from(ends[ends.len() - 1]);
         stats.hits += resident
             .iter()
@@ -955,14 +1028,15 @@ impl Cache {
                 .filter_map(|r| r.registered.as_ref())
                 .map(|r| r.slots)
                 .sum::<usize>();
-        let active = cold.len().min(budget);
+        let zipped = resident.iter().any(|&id| !self.resident(b, id));
+        let active = cold.len().min(budget - usize::from(zipped));
         let parallel = active > 1
             && rayon::current_num_threads() > 1
             && cold
                 .iter()
                 .all(|&id| usize::from(ends[id + 1] - ends[id]) <= mxfp4::GROUP);
         let mut staging = self.staging.lock().map_err(|_| "Nano staging poisoned")?;
-        while staging.len() < active {
+        while staging.len() < active + usize::from(zipped) {
             staging.push(MmapMut::map_anon(self.stride + 8 * 4096).map_err(|e| e.to_string())?);
         }
         let total = cold.len();
@@ -977,7 +1051,16 @@ impl Cache {
             if status.is_err() {
                 break;
             }
-            let (up, down) = self.weights(b, id);
+            let (up, down) = if let Some(rec) = self.zip.records.get(&(b * s.experts + id)) {
+                let dst = &mut staging.last_mut().unwrap()[..self.stride];
+                rec.decode(dst);
+                self.zip
+                    .hits
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                dst.split_at(self.stride / 2)
+            } else {
+                self.weights(b, id)
+            };
             stats.zeros += evaluate(id, up, down) as u64;
         }
         stats.expert += start.elapsed();
@@ -1105,6 +1188,11 @@ impl Cache {
         let start = b * self.s.experts;
         let part = self.partition(start);
         let limit = self.limits()[part];
+        let budget = if part == 0 {
+            self.cold_budget(self.capacity)
+        } else {
+            0
+        };
         let tick = self.next_tick(part);
         let slots = &mut self.slots[part];
         stats.routes += ids.len() as u64;
@@ -1126,6 +1214,79 @@ impl Cache {
         if missing.is_empty() {
             return Ok(None);
         }
+        // Pin cold hits across victim selection. Promotions complete before
+        // the overlap scheduler can evaluate the resident mask.
+        let mut promoted = Vec::new();
+        if budget > 0 {
+            missing.retain(|&k| {
+                if let Some(r) = self.zip.remove(k) {
+                    promoted.push((k, r));
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        let mut pinned = promoted.iter().map(|(_, r)| r.charge()).sum::<usize>();
+        let needed = missing.len() + promoted.len();
+        let mut decoded = Vec::with_capacity(promoted.len());
+        let available = limit - slots.len();
+        if needed > available {
+            let mut victims: Vec<_> = slots
+                .keys()
+                .copied()
+                .filter(|&k| self.age[k] != tick)
+                .collect();
+            let need = needed - available;
+            if need < victims.len() {
+                victims.select_nth_unstable_by_key(need, |&k| (self.count[k], self.age[k], k));
+            }
+            for k in victims.into_iter().take(need) {
+                let slot = slots.remove(&k).unwrap();
+                self.norms.remove(&k);
+                self.free.push(slot);
+                if budget > 0 {
+                    let mut image = self.images[slot].take().unwrap();
+                    // Exchange one pair at a time. Reuse the victim mapping
+                    // and release its replacement's cold credit immediately.
+                    let next = promoted.pop();
+                    if let Some((_, record)) = &next {
+                        pinned -= record.charge();
+                    }
+                    self.zip
+                        .insert(k, &image, budget - pinned, &self.count, &self.age)?;
+                    if let Some((key, record)) = next {
+                        record.decode(&mut image);
+                        decoded.push((key, image));
+                    }
+                }
+            }
+        }
+        if limit - slots.len() < needed {
+            return Err("batch exceeds cache".into());
+        }
+        if !promoted.is_empty() || !decoded.is_empty() {
+            for (k, r) in promoted {
+                let mut map = MmapMut::map_anon(self.stride).map_err(|e| e.to_string())?;
+                r.decode(&mut map);
+                decoded.push((k, Slot::Plain(map)));
+            }
+            for (k, image) in decoded {
+                self.admit_image(k, Image::Slot(image))?;
+                self.zip
+                    .hits
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            for (i, &id) in ids.iter().enumerate() {
+                if cold & (1 << i) != 0 && self.slots[part].contains_key(&(start + id)) {
+                    cold &= !(1 << i);
+                    stats.hits += 1;
+                }
+            }
+            if missing.is_empty() {
+                return Ok(None);
+            }
+        }
         let misses = missing.len() as u64;
         stats.misses += misses;
         if b == 40 {
@@ -1134,24 +1295,6 @@ impl Cache {
             stats.prefill_misses += misses;
         } else {
             stats.decode_misses += misses;
-        }
-        let available = limit - slots.len();
-        if missing.len() > available {
-            let mut victims: Vec<_> = slots
-                .keys()
-                .copied()
-                .filter(|&k| self.age[k] != tick)
-                .collect();
-            let need = missing.len() - available;
-            if need < victims.len() {
-                victims.select_nth_unstable_by_key(need, |&k| (self.count[k], self.age[k], k));
-            }
-            for k in victims.into_iter().take(need) {
-                self.free.push(slots.remove(&k).unwrap())
-            }
-        }
-        if limit - slots.len() < missing.len() {
-            return Err("batch exceeds cache".into());
         }
         let s = self.s;
         let (tx, rx) = std::sync::mpsc::channel();
@@ -1280,12 +1423,28 @@ impl Cache {
     }
     pub fn admit_image(&mut self, k: usize, image: Image) -> Result<()> {
         let part = self.partition(k);
-        if self.slots[part].len() >= self.limits()[part] || self.slots[part].contains_key(&k) {
+        if self.slots[part].contains_key(&k) {
+            return Ok(());
+        }
+        if self.slots[part].len() >= self.limits()[part] {
+            if part == 0 && self.zip.hot.is_some() {
+                let bytes: &[u8] = match &image {
+                    Image::Converted(v) => v,
+                    Image::Slot(m) => m,
+                };
+                self.zip.insert(
+                    k,
+                    bytes,
+                    self.cold_budget(self.capacity),
+                    &self.count,
+                    &self.age,
+                )?;
+            }
             return Ok(());
         }
         let slot = *self.free.last().unwrap();
         match image {
-            Image::Converted(bytes) if self.sidecar.is_none() => {
+            Image::Converted(bytes) if self.arena.is_some() => {
                 let off = self.base + slot * self.stride;
                 self.arena.as_mut().unwrap()[off..][..self.stride].copy_from_slice(&bytes);
             }
@@ -1296,8 +1455,13 @@ impl Cache {
                 self.images[slot] = Some(Slot::Plain(mapping));
             }
         }
+        self.zip.remove(k);
         self.free.pop();
         self.slots[part].insert(k, slot);
+        if self.sigma > 0. && part == 0 && k < 40 * self.s.experts {
+            let up = self.weights(k / self.s.experts, k % self.s.experts).0;
+            self.norms.insert(k, mxfp4::tail_norms(up, self.s.latent));
+        }
         Ok(())
     }
     #[cfg(test)]
@@ -1675,4 +1839,88 @@ fn server_stq_budget_returns_to_mxfp4_on_growth_and_strict_switch() {
     assert_eq!(cache.uncommitted_bytes(), 83 * stride);
     cache.restore_capacity(86);
     assert_eq!(cache.free.len(), 86);
+}
+
+#[test]
+fn zip_promotes_without_reads_and_releases_cold_pages() {
+    let s = Shape {
+        latent: 256,
+        hidden: 1024,
+        ..crate::NANO
+    };
+    let mut c = Cache::new(s, 120).unwrap();
+    c.arena = None;
+    c.zip.hot = Some(80);
+    let bytes = vec![0x88; c.stride];
+    for k in 0..150 {
+        c.admit_hint(k, &bytes)
+    }
+    assert_eq!(c.slots[0].len(), 80);
+    assert!(c.zip.records.len() > 40);
+    assert!(c.zip.bytes <= c.cold_budget(120));
+    let k = *c.zip.records.keys().next().unwrap();
+    let mut stats = crate::stats::Stats::default();
+    assert!(c.submit(0, &[], &[k, k, 1], &mut stats).unwrap().is_none());
+    assert_eq!((stats.hits, stats.misses), (3, 0));
+    assert!(c.resident(0, k) && c.resident(0, 1));
+    assert!(!c.zip.records.contains_key(&k));
+    assert_eq!(c.weights(0, k).0[0], 0x88);
+    assert_eq!(c.weights(0, k).0[1], 0);
+    assert_eq!(c.zip.hits.load(std::sync::atomic::Ordering::Relaxed), 1);
+    c.shrink(80).unwrap();
+    assert_eq!(c.zip.bytes, 0);
+    assert!(c.zip.records.is_empty());
+    assert_eq!(c.uncommitted_bytes(), 0);
+    c.restore_capacity(120);
+    assert_eq!(c.limits()[0], 80);
+}
+
+#[test]
+fn sigma_cached_decode_switches_back_to_strict() {
+    let s = Shape {
+        latent: 64,
+        hidden: 64,
+        ..crate::NANO
+    };
+    let mut cache = Cache::new(s, 80).unwrap();
+    cache.sigma = 3.5;
+    let mut data = vec![0x11; cache.stride];
+    for (i, row) in data[..64 * 34]
+        .as_chunks_mut::<34>()
+        .0
+        .iter_mut()
+        .enumerate()
+    {
+        row[0] = 127;
+        row[17] = 127;
+        if i < 32 {
+            row[1..17].fill(0x99);
+            // Partial dot crosses the statistical threshold only.
+            row[18..].fill(0x11);
+            row[18..22].fill(0x22);
+        }
+    }
+    data[64 * 34..][..128].fill(120);
+    cache.admit_hint(4 * s.experts, &data);
+    let mut scratch = mxfp4::DecodeScratch::new(s);
+    let mut evaluate = |fast_sigma, prefilling| {
+        let mut stats = crate::stats::Stats {
+            fast_sigma,
+            prefilling,
+            ..Default::default()
+        };
+        scratch.run(&cache, 4, &[0], &[vec![1.; 64]], false, 1, 0, &mut stats);
+        (
+            scratch.row(0).to_vec(),
+            stats.w1_sigma_rows_pruned,
+            stats.w1_sigma_exact_cs_pruned,
+        )
+    };
+    let strict = evaluate(false, false);
+    let fast = evaluate(true, false);
+    assert_eq!((fast.1, fast.2), (32, 0));
+    assert_ne!(fast.0, strict.0);
+    assert_eq!(strict.1, 0);
+    assert_eq!(evaluate(true, true), strict);
+    assert_eq!(evaluate(false, false), strict);
 }

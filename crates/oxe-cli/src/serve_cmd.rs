@@ -2305,6 +2305,9 @@ impl Host {
             "OXE_NEMO_MTP_Q4",
             "OXE_NEMO_LMHEAD_EARLY_DROP",
             "OXE_NEMO_SPIN_POOL",
+            "OXE_NEMO_MXFP4_ZIP",
+            "OXE_NEMO_MXFP4_HOT_UNPACKED_SLOTS",
+            "OXE_NEMO_W1_SIGMA_PRUNE",
             "OXE_NEMO_REGISTERED_IO",
             "OXE_NEMO_MTP_ADAPTIVE_VOCAB",
             "OXE_NEMO_SAM_MAX_DRAFT",
@@ -3982,6 +3985,9 @@ margin_bytes = 1
     #[test]
     fn supervised_child_inherits_nano_overrides() {
         let settings = [
+            ("OXE_NEMO_MXFP4_ZIP", "1"),
+            ("OXE_NEMO_MXFP4_HOT_UNPACKED_SLOTS", "128"),
+            ("OXE_NEMO_W1_SIGMA_PRUNE", "3.5"),
             ("OXE_NEMO_STQ_PATH", "/models/custom.oxstq"),
             ("OXE_QWEN4_STQ", "off"),
             ("OXE_QWEN4_STQ_PATH", "/models/custom.oxqstq"),
