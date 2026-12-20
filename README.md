@@ -25,7 +25,7 @@ Run Qwen4 locally on **Snapdragon X Elite Linux with 32 GiB**. In a v0.9.1 previ
 
 ## Mistral NemoChonk-Nano-95B-A7B-Preview (v0.9.3 · Snapdragon X Elite · 32 GiB)
 
-On the [Linux Yoga preview build](https://github.com/oxstack/oxe/blob/main/docs/lab-notes/V093-SNAPDRAGON-X-ELITE-FINAL.md), **`:fast` used 4.72 GiB less peak RAM** and sped up Rust and warm edits. Prose slowed by 3.19%, so `:strict` remains the default. Rates are tok/s within oxe. A dash means no reported measurement.
+On the [Linux Yoga preview build](https://github.com/oxstack/oxe/blob/v0.9.3/docs/lab-notes/V093-SNAPDRAGON-X-ELITE-FINAL.md), **`:fast` used 4.72 GiB less peak RAM** and sped up Rust and warm edits. Prose slowed by 3.19%, so `:strict` remains the default. Rates are tok/s within oxe. A dash means no reported measurement.
 
 | Mode | 4K HMX | Prose | Rust code | Prose MTP-3 | Warm edit SAM-24 | Peak RSS |
 |---|---:|---:|---:|---:|---:|---:|
@@ -37,8 +37,8 @@ All nine fast requests recorded **zero warm SSD expert misses**. The session use
 
 ## More in v0.9.3
 
-- [Snapdragon X](https://github.com/oxstack/oxe/blob/main/docs/lab-notes/V093-SNAPDRAGON-X-ELITE-FINAL.md) recovered Linux huge pages without a reboot, raising Qwen4 coverage from 69.9% to 90.1%. Qwen4 defaults to (8,8,8) on 12-core X Elite and (6,6,6) on 8-core X Plus.
-- [Apple M4 Pro](https://github.com/oxstack/oxe/blob/main/docs/lab-notes/V093-APPLE-M4-PRO-FINAL.md) peaked at **16.51 GiB** RSS, down a reported 0.85 GiB in the same-day comparison and 3.05 GiB from the historical v0.9.1 peak of 19.56 GiB. Same-day rates were 0.01–1.36% lower.
+- [Snapdragon X](https://github.com/oxstack/oxe/blob/v0.9.3/docs/lab-notes/V093-SNAPDRAGON-X-ELITE-FINAL.md) recovered Linux huge pages without a reboot, raising Qwen4 coverage from 69.9% to 90.1%. Qwen4 defaults to (8,8,8) on 12-core X Elite and (6,6,6) on 8-core X Plus.
+- [Apple M4 Pro](https://github.com/oxstack/oxe/blob/v0.9.3/docs/lab-notes/V093-APPLE-M4-PRO-FINAL.md) peaked at **16.51 GiB** RSS, down a reported 0.85 GiB in the same-day comparison and 3.05 GiB from the historical v0.9.1 peak of 19.56 GiB. Same-day rates were 0.01–1.36% lower.
 - Run `oxe status` to inspect the local server.
 
 ## v0.9.1 comparison notes
