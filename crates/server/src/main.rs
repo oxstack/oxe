@@ -68,7 +68,7 @@ const USAGE: &str = "usage: oxe-server --model PATH [--alias NAME] [--image-stri
   [--pf-pfg-fold 16|32|QK:PV (16:32) --pf-pfg-ch N (128; 32..256, multiple of 32) --pf-pfg-tb 8|16|32 (16)
    --pf-pfg-mk ld1r|elem (ld1r): pfg kernel parameters (env OXE_PF_PFG_FOLD / _CH / _TB / _MK)]
   [--mtp-max-ctx N (no MTP speculation at or beyond context position N; decided per verify)]
-  [--mtp-sampled | --no-mtp-sampled (exact Leviathan T>0 speculation for sampled requests; default on)]
+  [--mtp-sampled | --no-mtp-sampled (sampled speculation, Nano opt-in, otherwise default on)]
   [--attn-out legacy|pb (env OXE_ATTN_OUT; default legacy): V^T . p kernel of the tiled decode / verify
    attention; pb = position-blocked oxe_dot_f16_tile_pb, bit-identical, not in the state identity]
   (per request: \"speculative\": false turns speculation off, \"spec_draft_n_max\": n sets the depth)
@@ -358,7 +358,7 @@ fn main() {
     // F82: no MTP speculation at or beyond this context position (--mtp-max-ctx N; unset = no cap)
     let mut mtp_max_ctx: Option<usize> = None;
     // v0.5.11: exact Leviathan rejection sampling (T > 0) enabled by default (`--no-mtp-sampled` disables)
-    let mut mtp_sampled = true;
+    let mut mtp_sampled = None;
     let mut prompt_cache = true;
     let mut prefix_dir: Option<String> = None;
     let mut prefix_max: u64 = 4 << 30;
@@ -888,11 +888,11 @@ fn main() {
             "--cache-type-k" | "-ctk" => cache_k = need(i),
             "--cache-type-v" | "-ctv" => cache_v = need(i),
             "--mtp-sampled" => {
-                mtp_sampled = true;
+                mtp_sampled = Some(true);
                 used = 1
             }
             "--no-mtp-sampled" => {
-                mtp_sampled = false;
+                mtp_sampled = Some(false);
                 used = 1
             }
             "--mtp" => {
@@ -1401,7 +1401,9 @@ fn main() {
                 repeat_watchdog,
                 None,
                 None,
-                false,
+                // Nano proposes point tokens. Draw each target row with the
+                // serial sampler and rewind at the first mismatch.
+                mtp_sampled.unwrap_or(false),
                 access,
             )
         }
@@ -1831,7 +1833,7 @@ fn main() {
                 repeat_watchdog,
                 table,
                 mtp_max_ctx,
-                mtp_sampled,
+                mtp_sampled.unwrap_or(true),
                 access,
             )
         }
@@ -1977,7 +1979,7 @@ fn main() {
                 repeat_watchdog,
                 None,
                 mtp_max_ctx,
-                mtp_sampled,
+                mtp_sampled.unwrap_or(true),
                 access,
             )
         }
@@ -2066,7 +2068,7 @@ fn main() {
                 repeat_watchdog,
                 None,
                 None,
-                mtp_sampled,
+                mtp_sampled.unwrap_or(true),
                 access,
             )
         }

@@ -282,6 +282,15 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_NEMO_W1_SIGMA_PRUNE", Kind::NonnegativeF32),
     ("OXE_NEMO_REGISTERED_IO", Kind::Bool01),
     ("OXE_NEMO_GDP_PREFIX", Kind::Bool01),
+    (
+        "OXE_NEMO_DRAFT_RESIDENT_K",
+        Kind::Word(&[
+            "off", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10",
+        ]),
+    ),
+    ("OXE_NEMO_DRAFT_RAW", Kind::Bool01),
+    ("OXE_NEMO_MISS_GATE", Kind::Word(&["off", "on", "auto"])),
+    ("OXE_NEMO_MISS_GATE_MAX_COLD", Kind::Uint(0, 10)),
     ("OXE_NEMO_MTP_MAX_DEPTH", Kind::Uint(1, 7)),
     ("OXE_NEMO_SAM_MAX_DRAFT", Kind::Uint(0, u64::MAX)),
     ("OXE_NEMO_LAST_LAYER_TAIL", Kind::Bool01),
