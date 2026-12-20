@@ -2370,6 +2370,7 @@ impl Host {
             "OXE_QWEN4_ATTN_PREFETCH",
             "OXE_NEMO_EXPERT_OVERLAP",
             "OXE_NEMO_MTP_SLOTS",
+            "OXE_HYPIC_STITCH",
             "OXE_NEMO_PACK_CACHE",
             "OXE_NEMO_PACK_VERIFY",
             "OXE_NEMO_ROUTE_TRACE",
@@ -4012,6 +4013,7 @@ margin_bytes = 1
     #[test]
     fn supervised_child_inherits_nano_overrides() {
         let settings = [
+            ("OXE_HYPIC_STITCH", "on"),
             ("OXE_NEMO_KV_FP8", "1"),
             ("OXE_SNAPSHOT_DELTA_ZSTD", "1"),
             ("OXE_NEMO_METAL", "on"),

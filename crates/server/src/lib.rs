@@ -19,6 +19,7 @@ pub mod flash_engine;
 pub mod flash_switches;
 pub mod generate;
 pub mod http;
+mod hypic;
 mod memo;
 pub mod mlx;
 pub mod mtp_guard;

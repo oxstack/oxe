@@ -256,6 +256,7 @@ const KNOWN: &[(&str, Kind)] = &[
             }
         }),
     ),
+    ("OXE_HYPIC_STITCH", Kind::Word(&["off", "on", "0", "1"])),
     // Nano opens or creates this file. Relative paths and arbitrary extensions are valid.
     ("OXE_NEMO_PACK_CACHE", Kind::Any),
     ("OXE_NEMO_KV_FP8", Kind::Bool01),
@@ -937,6 +938,10 @@ fn nano_accelerator_settings() {
     for mode in ["off", "auto", "on"] {
         assert_eq!(check("OXE_NEMO_METAL", mode), 0);
     }
+    for v in ["1", "0", "on", "off"] {
+        assert_eq!(check("OXE_HYPIC_STITCH", v), 0);
+    }
+    assert_eq!(check("OXE_HYPIC_STITCH", "auto"), 1);
     assert_eq!(check("OXE_NEMO_METAL", "enabled"), 1);
     assert_eq!(check("OXE_NEMO_METAL_OXMX4Z", "on"), 1);
     for v in ["0", "1"] {
