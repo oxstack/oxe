@@ -75,7 +75,12 @@ impl Controller {
     }
 
     pub fn observe(&mut self, width: usize, ms: f64, confidence: &[f64], hits: usize) {
-        update(&mut self.verify[width - 1], ms);
+        // A copy suffix changes expert overlap and verify width. Its
+        // latency cannot price the neural prefix alone. Still learn the
+        // observed neural outcomes, including a rejection before the tail.
+        if width == confidence.len() + 1 {
+            update(&mut self.verify[width - 1], ms);
+        }
         // A miss censors all later proposals, even though we paid for them.
         for (i, &prob) in confidence.iter().take(hits + 1).enumerate() {
             let p = &mut self.positions[i];
@@ -103,7 +108,7 @@ impl Controller {
     }
 
     pub fn next(&mut self, max: usize, initial: usize) -> usize {
-        if self.verify.iter().all(|&v| v == 0.) {
+        if self.positions[0].verified == 0. && self.verify.iter().all(|&v| v == 0.) {
             return initial.min(max);
         }
         // Sample plain verification once before relying on extrapolated
@@ -149,20 +154,25 @@ impl Controller {
                 rate = candidate;
             }
         }
+        if best > 0 {
+            self.probes = 0;
+        }
         if best == max {
             self.skipped = 0;
-            self.probes = 0;
             return best;
         }
         self.skipped += 1;
-        if self.skipped <= 8 << self.probes.min(4) {
+        // Revisit a losing region after eight skipped bursts, even if a
+        // long run of misses preceded a change in the text.
+        if self.skipped <= 8 {
             return best;
         }
         self.skipped = 0;
-        self.probes += 1;
-        if best == 0 && max >= 2 && self.positions[0].accepted > 0. && self.probes.is_multiple_of(4)
-        {
-            return 2;
+        if best == 0 {
+            self.probes = (self.probes + 1) % 4;
+            if max >= 2 && self.positions[0].accepted > 0. && self.probes == 0 {
+                return 2;
+            }
         }
         best + 1
     }
@@ -187,7 +197,7 @@ fn measured_economics() {
     assert!(c.worth_verifying(0, 0.25));
     assert!(!c.worth_verifying(0, 0.15));
     assert_eq!(c.next(3, 3), 0);
-    let probes: Vec<_> = (0..256).map(|_| c.next(3, 3)).filter(|&d| d > 0).collect();
+    let probes: Vec<_> = (0..45).map(|_| c.next(3, 3)).filter(|&d| d > 0).collect();
     assert_eq!(probes, [1, 1, 1, 2, 1]);
     c.verify[..4].copy_from_slice(&[76., 82., 88., 94.]);
     for p in &mut c.positions {
@@ -207,8 +217,28 @@ fn measured_economics() {
         p.accepted = 6.5;
     }
     assert_eq!(c.next(3, 3), 2);
+    assert_eq!(c.probes, 0);
     c.positions[1].accepted = 0.;
     assert_eq!(c.next(3, 3), 1);
+}
+
+#[test]
+fn copy_latency_cannot_price_neural_widths() {
+    let mut c = Controller::default();
+    c.observe(8, 500., &[], 0);
+    assert_eq!(c.next(3, 3), 3);
+    c.attempt(0, 1., true);
+    c.observe(5, 900., &[0.8], 1);
+    assert_eq!(c.next(3, 3), 0); // Still collect a plain baseline after a fused probe.
+    let mut c = Controller::default();
+    c.observe(1, 50., &[], 0);
+    c.observe(3, 60., &[0.8; 2], 2);
+    let before = c.verify;
+    c.observe(3, 800., &[], 0);
+    c.observe(5, 900., &[0.8; 2], 1);
+    assert_eq!(c.verify, before);
+    assert_eq!(c.positions[0].accepted, 1.9);
+    assert_eq!(c.positions[1].accepted, 0.9);
 }
 
 #[test]

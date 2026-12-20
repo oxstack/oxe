@@ -1,6 +1,7 @@
 use super::{
+    draft_winner,
     weights::{Matrix, SubsetScratch},
-    winner, Result,
+    Result,
 };
 use std::collections::VecDeque;
 
@@ -122,7 +123,7 @@ impl AdaptiveDraftShortlist {
         self.scratch.scores.len()
     }
 
-    pub fn argmax_subset(&mut self, head: &Matrix, x: &[f32]) -> Result<u32> {
+    pub fn argmax_subset(&mut self, head: &Matrix, x: &[f32]) -> Result<(u32, f32)> {
         if self.dirty {
             self.groups.clear();
             for (i, &word) in self.bits.iter().enumerate() {
@@ -136,10 +137,11 @@ impl AdaptiveDraftShortlist {
         }
         head.project_subset(x, &self.groups, &mut self.scratch);
         let scores = &self.scratch.scores;
-        if scores.iter().any(|v| !v.is_finite()) {
+        if !super::finite_logits(scores) {
             return Err("nonfinite Nano logits".into());
         }
-        let i = winner(scores) as usize;
-        Ok((4 * self.groups[i / 4] + i % 4) as u32)
+        let (i, mass) = draft_winner(scores);
+        let i = i as usize;
+        Ok(((4 * self.groups[i / 4] + i % 4) as u32, mass))
     }
 }

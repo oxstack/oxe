@@ -16,8 +16,8 @@ use std::{
     path::Path,
 };
 
-// Per DSA layer: FP16 K/V and index, plus the FP32 decode index.
-pub const KV_BYTES: u64 = 9 * ((256 * 2 + 128) * 2 + 128 * 4) + 512;
+// Per DSA layer: FP16 K/V and index. Decode widens at most one key per worker.
+pub const KV_BYTES: u64 = 9 * (256 * 2 + 128) * 2 + 512;
 pub const RESERVE: u64 = 3 << 30;
 pub fn is_directory(path: &Path) -> bool {
     path.join("params.json").is_file() && path.join("tekken.json").is_file()
@@ -487,18 +487,67 @@ impl Buffers {
         if width == 1 {
             return vec![flat];
         }
-        let rows = (0..keep)
-            .map(|i| {
+        // Process a vocabulary tile while its interleaved scores are hot.
+        // A constant stride lets LLVM use deinterleaving loads for short
+        // bursts. Only materialize the surviving prefix, including rejection.
+        fn unpack<const W: usize>(flat: &[f32], rows: &mut [Row]) {
+            for tile in flat.as_chunks::<W>().0.chunks(1024) {
+                for (i, row) in rows.iter_mut().enumerate() {
+                    row.extend(tile.iter().map(|scores| scores[i]));
+                }
+            }
+        }
+        let mut rows: Batch = (0..keep)
+            .map(|_| {
                 let mut row = self.rows.pop().unwrap_or_default();
                 row.clear();
-                row.extend(flat[i..].iter().step_by(width).copied());
+                row.reserve_exact(flat.len() / width);
                 row
             })
             .collect();
+        match width {
+            2 => unpack::<2>(&flat, &mut rows),
+            3 => unpack::<3>(&flat, &mut rows),
+            4 => unpack::<4>(&flat, &mut rows),
+            5 => unpack::<5>(&flat, &mut rows),
+            6 => unpack::<6>(&flat, &mut rows),
+            7 => unpack::<7>(&flat, &mut rows),
+            8 => unpack::<8>(&flat, &mut rows),
+            16 if keep > 1 => unpack::<16>(&flat, &mut rows),
+            24 if keep > 1 => unpack::<24>(&flat, &mut rows),
+            _ => {
+                for (i, row) in rows.iter_mut().enumerate() {
+                    row.extend(flat[i..].iter().step_by(width).copied());
+                }
+            }
+        }
         if width <= crate::MAX_VERIFY_ROWS {
             self.scratch = flat;
         }
         rows
+    }
+}
+
+#[test]
+fn verify_rows_preserve_bits_across_tile_boundaries() {
+    let mut buffers = Buffers::default();
+    for width in 2..=crate::MAX_VERIFY_ROWS {
+        let value = |i: usize| f32::from_bits((i as u32).wrapping_mul(0x9e37_79b9));
+        for keep in [1, width / 2, width] {
+            let mut flat = buffers.output(width, 2051);
+            for (i, v) in flat.iter_mut().enumerate() {
+                *v = value(i);
+            }
+            let rows = buffers.finish_prefix(flat, width, keep);
+            assert_eq!(rows.len(), keep);
+            for (lane, row) in rows.into_iter().enumerate() {
+                assert_eq!(row.len(), 2051);
+                for (id, score) in row.iter().enumerate() {
+                    assert_eq!(score.to_bits(), value(id * width + lane).to_bits());
+                }
+                buffers.recycle(row);
+            }
+        }
     }
 }
 

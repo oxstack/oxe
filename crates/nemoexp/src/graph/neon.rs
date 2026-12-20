@@ -7,8 +7,8 @@ pub(super) fn squares(x: [&[f32]; 4]) -> [f32; 4] {
     // SAFETY: indexing all four slices checks every source, out holds four lanes.
     unsafe {
         let mut sum = vdupq_n_f32(-0.);
-        for i in 0..x[0].len() {
-            let v = vld1q_f32([x[0][i], x[1][i], x[2][i], x[3][i]].as_ptr());
+        for (i, &first) in x[0].iter().enumerate() {
+            let v = vld1q_f32([first, x[1][i], x[2][i], x[3][i]].as_ptr());
             sum = vaddq_f32(sum, vmulq_f32(v, v));
         }
         vst1q_f32(out.as_mut_ptr(), sum);
