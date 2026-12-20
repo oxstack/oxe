@@ -3241,6 +3241,39 @@ async fn chat_completion<E: Engine>(
     let require_call = !prefill_only
         && pcfg.format.mistral_tools()
         && pcfg.tool_choice == chat::ToolChoice::Required;
+    if require_call
+        && gp.json_schema.is_none()
+        && !pc
+            .applied
+            .generation_prompt
+            .trim_end()
+            .ends_with("[TOOL_CALLS]")
+    {
+        if let Some(tool_calls_id) = st.tok.token_id("[TOOL_CALLS]") {
+            let named_tool = b
+                .pointer("/tool_choice/function/name")
+                .and_then(Json::as_str);
+            let use_args = pcfg.format == chat::Format::Nano || tmpl.source.contains("[ARGS]");
+            let named_args = use_args
+                .then(|| named_tool.zip(st.tok.token_id("[ARGS]")))
+                .flatten();
+            let opened = [("[THINK]", "[/THINK]"), ("<think>", "</think>")]
+                .iter()
+                .any(|(open, close)| {
+                    pc.applied
+                        .generation_prompt
+                        .rfind(open)
+                        .is_some_and(|i| !pc.applied.generation_prompt[i..].contains(close))
+                });
+            gp.forced_tool = crate::forced_tool::Spec::new(
+                &st.tok,
+                tool_calls_id,
+                named_args,
+                pc.inputs.enable_thinking,
+                opened,
+            );
+        }
+    }
     const MISSING_CALL: &str = "Model stopped without producing the required tool call";
     let meta = Arc::new(ChatMeta {
         id: format!("chatcmpl-{}", chat::random_string()),

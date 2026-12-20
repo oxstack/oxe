@@ -27,6 +27,8 @@ pub struct GenParams {
     pub thinking_budget: Option<usize>,
     /// Resolved from the chat template/tokenizer, never supplied as token ids by the caller.
     pub thinking_markers: Option<crate::thinking_budget::Markers>,
+    /// Optional generation-time forcing for Mistral/Nano `tool_choice` (`required` or named).
+    pub forced_tool: Option<crate::forced_tool::Spec>,
     pub sampling: SamplingParams,
     pub stop: Vec<String>,
     pub n_probs: usize,
@@ -125,6 +127,7 @@ impl GenParams {
             || self.sampling.adjusts_logits()
             || self.json_schema.is_some()
             || self.thinking_budget.is_some()
+            || self.forced_tool.is_some()
         {
             return Err("exactness requires strict temperature 0 without penalties, bias, schema or thinking budget");
         }
@@ -300,6 +303,7 @@ impl Default for GenParams {
             n_predict: -1,
             thinking_budget: None,
             thinking_markers: None,
+            forced_tool: None,
             sampling: SamplingParams::default(),
             stop: Vec::new(),
             n_probs: 0,
@@ -4473,6 +4477,10 @@ impl<E: Engine> Worker<E> {
                     )
                 },
             ),
+            forced_tool: p
+                .forced_tool
+                .clone()
+                .map(crate::forced_tool::ForcedTool::new),
             t1,
             spec0,
             // Keep one block of clean KV while a prompt echo is still
@@ -4666,7 +4674,7 @@ impl<E: Engine> Worker<E> {
         leading_tok: Option<Token>,
         on_partial: &mut dyn FnMut(Partial) -> bool,
     ) -> Result<Option<bool>, GenError> {
-        if !p.json_ff || run.thinking_budget.is_some() {
+        if !p.json_ff || run.thinking_budget.is_some() || run.forced_tool.is_some() {
             return Ok(None);
         }
         let forced = match run.json_state.as_ref() {
@@ -4816,6 +4824,7 @@ impl<E: Engine> Worker<E> {
             && !p.fast_mode.is_fast()
             && run.max_d > 0
             && run.thinking_budget.is_none()
+            && run.forced_tool.is_none()
             && self.engine.linear_capable()
         {
             run.tool_sam = Some(Box::new(crate::tool_sam::ToolSam::new(
@@ -4879,7 +4888,11 @@ impl<E: Engine> Worker<E> {
             {
                 run.sampler.adjust(&run.logits);
             }
-            let forced = run.thinking_budget.as_ref().and_then(|b| b.forced());
+            let forced = run
+                .thinking_budget
+                .as_ref()
+                .and_then(|b| b.forced())
+                .or_else(|| run.forced_tool.as_ref().and_then(|f| f.forced()));
             let mut json_forced_singleton = false;
             let mut masked_logits: Option<Vec<f32>> = None;
             let sampling_start = self.engine.time_sampling().then(Instant::now);
@@ -4930,6 +4943,9 @@ impl<E: Engine> Worker<E> {
             }
             if let Some(budget) = run.thinking_budget.as_mut() {
                 budget.accepted(t);
+            }
+            if let Some(ft) = run.forced_tool.as_mut() {
+                ft.accepted(tok, t);
             }
             run.n_decoded += 1;
             if diag {
@@ -5167,7 +5183,8 @@ impl<E: Engine> Worker<E> {
                         && run.spec_ok
                         && popped.is_none()
                         && depth > 0
-                        && run.thinking_budget.is_none();
+                        && run.thinking_budget.is_none()
+                        && run.forced_tool.is_none();
                     let mut linear = None;
                     if popped.is_none() && depth > 0 {
                         if let Some(o) = &mut run.oracle {
@@ -5657,6 +5674,7 @@ pub struct GenRun {
     prompt_ms: f64,
     prefill_only: bool,
     thinking_budget: Option<crate::thinking_budget::Budget>,
+    forced_tool: Option<crate::forced_tool::ForcedTool>,
     /// start of the decode loop (predicted_ms)
     t1: Instant,
     /// the engine's (drafted, accepted) counters at the loop start

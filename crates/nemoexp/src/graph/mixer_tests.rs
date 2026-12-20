@@ -232,6 +232,103 @@ fn density() {
 }
 
 #[test]
+fn gdp_wy_matches_reference() {
+    let s = crate::NANO;
+    for rows in [8, 9, 15, 16, 17, 32, 33, 64, 512] {
+        let (mixed, a, b) = gdp_inputs(rows, s);
+        let mut expected_state = data(s.heads * 8192, 313);
+        let mut expected_out = vec![0.; s.heads * 64 * rows];
+        baseline(s, &mut expected_state, &mut expected_out, &mixed, &a, &b);
+
+        for wy_kind in [8usize, 16, 32] {
+            let mut st = data(s.heads * 8192, 313);
+            let mut out = vec![0.; s.heads * 64 * rows];
+            match wy_kind {
+                8 => gdp_wy::scan_wy::<8, 24>(s, &mut st, &mut out, &mixed, &a, &b),
+                16 => gdp_wy::scan_wy::<16, 48>(s, &mut st, &mut out, &mixed, &a, &b),
+                _ => gdp_wy::scan_wy::<32, 96>(s, &mut st, &mut out, &mixed, &a, &b),
+            }
+            let max_out = out
+                .iter()
+                .zip(&expected_out)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max);
+            let max_st = st
+                .iter()
+                .zip(&expected_state)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_out <= 1e-6 && max_st <= 1e-6,
+                "C={wy_kind} rows={rows}: max_out={max_out:e} max_st={max_st:e}"
+            );
+        }
+    }
+    // Edge case: zero decay (alpha=0) and full Householder reflections (beta=2.0).
+    let rows = 32;
+    let (mixed, mut a, mut b) = gdp_inputs(rows, s);
+    a[5].fill(0.0);
+    a[15].fill(0.0);
+    for row in &mut b {
+        for v in row {
+            *v = (*v * 2.0).min(2.0);
+        }
+    }
+    let mut expected_state = data(s.heads * 8192, 999);
+    let mut expected_out = vec![0.; s.heads * 64 * rows];
+    baseline(s, &mut expected_state, &mut expected_out, &mixed, &a, &b);
+    let mut st = data(s.heads * 8192, 999);
+    let mut out = vec![0.; s.heads * 64 * rows];
+    gdp_wy::scan_wy::<16, 48>(s, &mut st, &mut out, &mixed, &a, &b);
+    let max_out = out
+        .iter()
+        .zip(&expected_out)
+        .map(|(x, y)| (x - y).abs())
+        .fold(0.0f32, f32::max);
+    let max_st = st
+        .iter()
+        .zip(&expected_state)
+        .map(|(x, y)| (x - y).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_out <= 1e-5 && max_st <= 1e-5,
+        "edge alpha=0 beta=2: max_out={max_out:e} max_st={max_st:e}"
+    );
+}
+
+#[test]
+#[ignore]
+fn bench_gdp_wy_4k() {
+    let s = crate::NANO;
+    let (mixed, a, b) = gdp_inputs(4096, s);
+    let mut output = vec![0.; s.heads * 64 * 4096];
+    let mut ref_out = output.clone();
+    let mut ref_state = data(s.heads * 8192, 4);
+    scan(s, &mut ref_state, &mut ref_out, &mixed, &a, &b);
+    for round in 0..5 {
+        for m in 0..4 {
+            let mut state = data(s.heads * 8192, 4);
+            let now = Instant::now();
+            match m {
+                0 => scan(s, &mut state, &mut output, &mixed, &a, &b),
+                1 => gdp_wy::scan_wy::<8, 24>(s, &mut state, &mut output, &mixed, &a, &b),
+                2 => gdp_wy::scan_wy::<16, 48>(s, &mut state, &mut output, &mixed, &a, &b),
+                _ => gdp_wy::scan_wy::<32, 96>(s, &mut state, &mut output, &mixed, &a, &b),
+            }
+            let elapsed = now.elapsed();
+            std::hint::black_box(&output);
+            let max_out = output
+                .iter()
+                .zip(&ref_out)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max);
+            let name = ["scan_ref", "wy_c8", "wy_c16", "wy_c32"][m];
+            eprintln!("gdp4k r{round} {name} {:?} max_err={max_out:e}", elapsed);
+        }
+    }
+}
+
+#[test]
 fn gdp_bits() {
     let s = crate::NANO;
     for rows in (1..=8).chain([64, 512, 1024]) {

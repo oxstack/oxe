@@ -645,6 +645,7 @@ struct ActiveSlot {
     sampler: Sampler,
     guard: Option<crate::mtp_guard::MtpGuard>,
     thinking_budget: Option<Budget>,
+    forced_tool: Option<crate::forced_tool::ForcedTool>,
     dec: StreamDecoder,
     generated: String,
     n_sent: usize,
@@ -680,6 +681,7 @@ impl ActiveSlot {
             || self.gp.sampling.adjusts_logits()
             || self.gp.n_probs > 0
             || self.thinking_budget.is_some()
+            || self.forced_tool.is_some()
     }
 
     #[inline]
@@ -688,6 +690,7 @@ impl ActiveSlot {
             && !self.gp.sampling.adjusts_logits()
             && self.gp.n_probs == 0
             && self.thinking_budget.is_none()
+            && self.forced_tool.is_none()
             && self.gp.spec_depth != Some(0)
     }
 
@@ -708,7 +711,11 @@ impl ActiveSlot {
     }
 
     fn sample_from_logits(&mut self, logits: &[f32]) -> (Token, Option<TokenProbs>, Vec<u8>, bool) {
-        let forced = self.thinking_budget.as_ref().and_then(|b| b.forced());
+        let forced = self
+            .thinking_budget
+            .as_ref()
+            .and_then(|b| b.forced())
+            .or_else(|| self.forced_tool.as_ref().and_then(|f| f.forced()));
         let t = match forced {
             Some(t) => t,
             None => self.sampler.sample(logits),
@@ -756,6 +763,9 @@ impl ActiveSlot {
     ) -> Result<bool, GenError> {
         if let Some(budget) = self.thinking_budget.as_mut() {
             budget.accepted(t);
+        }
+        if let Some(ft) = self.forced_tool.as_mut() {
+            ft.accepted(tok, t);
         }
         self.n_decoded += 1;
         let piece_for = |id| {
@@ -1256,6 +1266,11 @@ fn start_slot<E: Engine>(
         }
         _ => None,
     };
+    let forced_tool = req
+        .gp
+        .forced_tool
+        .clone()
+        .map(crate::forced_tool::ForcedTool::new);
     let sampler = Sampler::new(req.gp.sampling.clone());
     let fast_taint_pos = req.gp.fast_mode.is_fast().then_some(n);
     ActiveSlot {
@@ -1271,6 +1286,7 @@ fn start_slot<E: Engine>(
         sampler,
         guard: w.mtp_guard.clone(),
         thinking_budget,
+        forced_tool,
         dec: StreamDecoder::default(),
         generated: String::new(),
         n_sent: 0,
@@ -1720,6 +1736,11 @@ fn admit_extra_slot<E: Engine>(
         }
         _ => None,
     };
+    let forced_tool = req
+        .gp
+        .forced_tool
+        .clone()
+        .map(crate::forced_tool::ForcedTool::new);
     let sampler = Sampler::new(req.gp.sampling.clone());
     let fast_taint_pos = req.gp.fast_mode.is_fast().then_some(n);
     let mut slot = ActiveSlot {
@@ -1735,6 +1756,7 @@ fn admit_extra_slot<E: Engine>(
         sampler,
         guard: w.mtp_guard.clone(),
         thinking_budget,
+        forced_tool,
         dec: StreamDecoder::default(),
         generated: String::new(),
         n_sent: 0,
@@ -2535,6 +2557,7 @@ fn step_single_slot_fast<E: Engine>(
         && slot.gp.fast_mode == FastMode::Strict
         && slot.gp.json_schema.is_none()
         && slot.thinking_budget.is_none()
+        && slot.forced_tool.is_none()
         && !w.mtp_max_ctx.is_some_and(|m| pos0 >= m)
         && w.engine.spec_max_depth() > 0
     {
@@ -4384,6 +4407,7 @@ mod tests {
             sampler: Sampler::new(crate::sampling::SamplingParams::default()),
             guard: None,
             thinking_budget: None,
+            forced_tool: None,
             dec: StreamDecoder::default(),
             generated: String::new(),
             n_sent: 0,

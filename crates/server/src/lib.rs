@@ -94,6 +94,7 @@ mod tests_v020_timings;
 #[cfg(test)]
 mod tests_thinking_budget;
 
+mod forced_tool;
 pub mod json_ff;
 mod thinking_budget;
 mod tool_sam;
