@@ -826,6 +826,7 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
         }
         if(!submitStep()) return false;
         double encoded=profile ? elapsed(before)-commit_ms : 0;
+        if(oxe_qwen4_after_commit) oxe_qwen4_after_commit();
         [cmd waitUntilCompleted];
         double wake=profile ? NSProcessInfo.processInfo.systemUptime : 0;
         if(prefix && prefix.status!=MTLCommandBufferStatusCompleted) {

@@ -596,4 +596,5 @@ extern "C" bool fg_metal_chain(RecurrentLayer *layers,unsigned count,unsigned ro
     }
 }
 
+extern "C" void oxe_qwen4_after_commit(void) __attribute__((weak_import));
 #include "step_encoder.inc"

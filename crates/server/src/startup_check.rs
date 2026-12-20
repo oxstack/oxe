@@ -500,6 +500,8 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_TOOL_ESCAPE_SAM", Kind::Bool01),
     ("OXE_TOOL_SCHEMA_SPEC", Kind::Bool01),
     ("OXE_WORKSPACE_SAM", Kind::Any),
+    ("OXE_ONLINE_FAST_WEIGHTS", Kind::Bool01),
+    ("OXE_ASYNC_DRAFT_OVERLAP", Kind::Bool01),
     ("OXE_ECHO_COMPACT_BYTES", Kind::Any),
     ("OXE_EX_POOL", Kind::Any),
     ("OXE_KV_V_THP", Kind::Any),

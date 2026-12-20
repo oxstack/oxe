@@ -9,6 +9,7 @@ pub(super) struct Race {
 }
 
 pub(super) struct Copy {
+    pub matched: usize,
     pub tokens: Vec<u32>,
     pub confidence: f32,
 }
@@ -58,7 +59,11 @@ impl Race {
             };
             tokens.truncate(limit.min(confirmed));
         }
-        Copy { tokens, confidence }
+        Copy {
+            matched,
+            tokens,
+            confidence,
+        }
     }
 
     // A cold cost model sees only short MTP windows. Let confident
