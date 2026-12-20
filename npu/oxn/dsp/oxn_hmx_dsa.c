@@ -206,7 +206,7 @@ static inline uint32_t dsa_hor_u32(HVX_Vector v) {
 static inline HVX_VectorPair dsa_exp2_neg_pair_f32(HVX_Vector y0, HVX_Vector y1, int32_t bias_exp) {
     const HVX_Vector c_lo    = hvx_vec_splat_f32(-126.0f);
     const HVX_Vector zero    = Q6_V_vzero();
-    const HVX_Vector one     = hvx_vec_splat_f32(1.0f);
+    const HVX_Vector one     = Q6_V_vsplat_R(bias_exp << 23);
     const HVX_VectorPred neg0 = Q6_Q_vcmp_gt_VsfVsf(zero, y0);
     const HVX_VectorPred neg1 = Q6_Q_vcmp_gt_VsfVsf(zero, y1);
     const HVX_VectorPred ok0 = Q6_Q_vcmp_gt_VsfVsf(y0, c_lo);
@@ -214,28 +214,21 @@ static inline HVX_VectorPair dsa_exp2_neg_pair_f32(HVX_Vector y0, HVX_Vector y1,
     y0 = Q6_V_vmux_QVV(ok0, y0, c_lo);
     y1 = Q6_V_vmux_QVV(ok1, y1, c_lo);
 
-    /* Hexagon v73 Vsf=Vqf32 forces bit 0 to 1 on exact-zero-low-bit results
-     * (e.g. 0.0 + 12582912.0 -> 0x4b400001 instead of 0x4b400000, shifting ni by +1
-     * and f by -1.0 for every y in [-0.5, 0]). Use magic = 6291456.0 (unit 0.5)
-     * and mask off bit 0 before extracting ni/nf, then mux exact 1.0f at y == 0. */
-    const HVX_Vector magic   = hvx_vec_splat_f32(6291456.0f);
-    const HVX_Vector magic_i = Q6_V_vsplat_R(0x4ac00000);
-    const HVX_Vector even_m  = Q6_V_vsplat_R(-2);
-
-    HVX_Vector t0  = Q6_V_vand_VV(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(y0, magic)), even_m);
-    HVX_Vector t1  = Q6_V_vand_VV(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(y1, magic)), even_m);
-    HVX_Vector nf0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(t0, magic));
-    HVX_Vector nf1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(t1, magic));
-    HVX_Vector ni0 = Q6_Vw_vasr_VwR(Q6_Vw_vsub_VwVw(t0, magic_i), 1);
-    HVX_Vector ni1 = Q6_Vw_vasr_VwR(Q6_Vw_vsub_VwVw(t1, magic_i), 1);
+    /* Native Hexagon v73 int32<->float32 (CVI_VS, 1 cycle): eliminates magic-add
+     * rounding and the v73 Vsf=Vqf32 bit-0 quirk (0x4b400000->+1 and 0x4abffffc->-1.5). */
+    HVX_Vector ni0 = Q6_Vw_equals_Vsf(y0);
+    HVX_Vector ni1 = Q6_Vw_equals_Vsf(y1);
+    HVX_Vector nf0 = Q6_Vsf_equals_Vw(ni0);
+    HVX_Vector nf1 = Q6_Vsf_equals_Vw(ni1);
     HVX_Vector f0  = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(y0, nf0));
     HVX_Vector f1  = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(y1, nf1));
 
-    const HVX_Vector c5 = hvx_vec_splat_f32(0.0013333558f);
-    const HVX_Vector c4 = hvx_vec_splat_f32(0.0096181291f);
-    const HVX_Vector c3 = hvx_vec_splat_f32(0.0555041087f);
-    const HVX_Vector c2 = hvx_vec_splat_f32(0.2402265070f);
-    const HVX_Vector c1 = hvx_vec_splat_f32(0.6931471806f);
+    /* Relative-minimax degree-5 fit for 2^f on [-1, 0] (worst rel err 3.07e-7, exact 1.0 at f=0). */
+    const HVX_Vector c5 = hvx_vec_splat_f32(0.0009944173f);
+    const HVX_Vector c4 = hvx_vec_splat_f32(0.0093253793f);
+    const HVX_Vector c3 = hvx_vec_splat_f32(0.0553963927f);
+    const HVX_Vector c2 = hvx_vec_splat_f32(0.2402121348f);
+    const HVX_Vector c1 = hvx_vec_splat_f32(0.6931468577f);
     const HVX_Vector c0 = hvx_vec_splat_f32(1.0f);
 
     HVX_Vector p0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(c5, f0), c4));
