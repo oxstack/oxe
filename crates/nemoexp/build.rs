@@ -26,6 +26,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/native16.S");
     println!("cargo:rerun-if-changed=src/q5_batch.S");
     println!("cargo:rustc-check-cfg=cfg(nemo_asm)");
+    println!("cargo:rustc-check-cfg=cfg(nemo_stq_asm)");
     println!("cargo:rustc-check-cfg=cfg(nemo_graph_asm)");
     println!("cargo:rerun-if-changed=src/gdp.S");
     println!("cargo:rerun-if-changed=src/graph/dsa.S");
@@ -50,6 +51,7 @@ fn main() {
     {
         let os = var("CARGO_CFG_TARGET_OS").unwrap();
         if matches!(os.as_str(), "linux" | "macos") {
+            println!("cargo:rustc-cfg=nemo_stq_asm");
             cc::Build::new()
                 .files([
                     "src/mxfp4_up.S",

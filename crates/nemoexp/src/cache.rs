@@ -439,6 +439,30 @@ struct FastRing {
     store: crate::stq::Store,
     mapping: Option<MmapMut>,
 }
+// A registration belongs to one physical slot. It must drop before a
+// standalone mapping, or before the enclosing arena for in-place images.
+#[derive(Default)]
+struct ResidentSlot {
+    #[cfg(target_os = "macos")]
+    registration: crate::metal::Registration,
+    mapping: Option<Slot>,
+}
+
+impl ResidentSlot {
+    fn take(&mut self) -> Option<Slot> {
+        // In-place writes keep the same address and are serialized with GPU reads.
+        self.mapping.as_ref()?;
+        std::mem::take(self).mapping
+    }
+    fn replace(&mut self, mapping: Slot) {
+        *self = Self {
+            #[cfg(target_os = "macos")]
+            registration: Default::default(),
+            mapping: Some(mapping),
+        };
+    }
+}
+
 pub struct Cache {
     zip: crate::oxmx4z::Tier,
     pub(crate) sigma: f32,
@@ -455,8 +479,8 @@ pub struct Cache {
     // Field drop order joins the advisory worker before unmapping the arena.
     #[cfg(target_os = "linux")]
     collapse: Option<sched::thp::Worker>,
+    images: Vec<ResidentSlot>,
     arena: Option<MmapMut>,
-    images: Vec<Option<Slot>>,
     pub sidecar: Option<Arc<PackCache>>,
     base: usize,
     stride: usize,
@@ -573,7 +597,7 @@ impl Cache {
             #[cfg(target_os = "linux")]
             collapse: None,
             arena,
-            images: (0..capacity).map(|_| None).collect(),
+            images: (0..capacity).map(|_| ResidentSlot::default()).collect(),
             sidecar,
             base,
             stride,
@@ -1145,7 +1169,7 @@ impl Cache {
         self.trim(target);
         while self.capacity > target {
             let slot = self.free.pop().unwrap();
-            self.images[slot] = None;
+            self.images[slot] = ResidentSlot::default();
             let offset = self.base + slot * self.stride;
             // Production slots are 51 x 64 KiB. Never advise a partial
             // page shared with another slot (e.g. tiny test fixtures).
@@ -1183,7 +1207,7 @@ impl Cache {
                 for k in cold.into_iter().take(slots.len() - limit) {
                     let slot = slots.remove(&k).unwrap();
                     self.norms.remove(&k);
-                    self.images[slot] = None;
+                    self.images[slot] = ResidentSlot::default();
                     self.free.push(slot);
                 }
             }
@@ -1752,11 +1776,11 @@ impl Cache {
                 let off = self.base + slot * self.stride;
                 self.arena.as_mut().unwrap()[off..][..self.stride].copy_from_slice(&bytes);
             }
-            Image::Slot(mapping) => self.images[slot] = Some(mapping),
+            Image::Slot(mapping) => self.images[slot].replace(mapping),
             Image::Converted(bytes) => {
                 let mut mapping = MmapMut::map_anon(self.stride).map_err(|e| e.to_string())?;
                 mapping.copy_from_slice(&bytes);
-                self.images[slot] = Some(Slot::Plain(mapping));
+                self.images[slot].replace(Slot::Plain(mapping));
             }
         }
         self.zip.remove(k);
@@ -1807,7 +1831,12 @@ impl Cache {
             .iter()
             .map(|&id| {
                 if self.resident(b, id) {
-                    Some(Expert::Raw(self.image(b, id)))
+                    let key = base + id;
+                    let slot = self.slots[self.partition(key)][&key];
+                    Some(Expert::Resident(
+                        self.image(b, id),
+                        &self.images[slot].registration,
+                    ))
                 } else {
                     self.zip.records.get(&(base + id)).map(Expert::Zip)
                 }
@@ -1835,6 +1864,7 @@ impl Cache {
         let slot = self.slots[self.partition(k)][&k];
         let off = self.base + slot * self.stride;
         self.images[slot]
+            .mapping
             .as_deref()
             .unwrap_or_else(|| &self.arena.as_ref().unwrap()[off..][..self.stride])
     }

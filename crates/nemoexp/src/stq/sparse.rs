@@ -1,4 +1,4 @@
-#[cfg(any(test, not(nemo_asm), feature = "portable-stq"))]
+#[cfg(any(test, not(nemo_stq_asm), feature = "portable-stq"))]
 use super::kernel::decode;
 use super::{f16, mxfp4, rotation, search, Rate, Result, NANO};
 
@@ -48,7 +48,7 @@ pub(super) fn pack(rate: Rate, raw: &[u8]) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-#[cfg(any(test, not(nemo_asm), feature = "portable-stq"))]
+#[cfg(any(test, not(nemo_stq_asm), feature = "portable-stq"))]
 fn reference(rate: Rate, col: &[u8], offsets: &[usize], values: &[f32], out: &mut [f32]) {
     for (b, w) in col.chunks_exact(2 + rate.bytes()).enumerate() {
         let scale = f16::from_le_bytes([w[0], w[1]]).to_f32();
@@ -66,7 +66,7 @@ fn reference(rate: Rate, col: &[u8], offsets: &[usize], values: &[f32], out: &mu
     }
 }
 
-#[cfg(all(nemo_asm, not(feature = "portable-stq")))]
+#[cfg(all(nemo_stq_asm, not(feature = "portable-stq")))]
 #[repr(C, align(8))]
 #[derive(Clone, Copy)]
 pub(super) struct SparseCol {
@@ -76,7 +76,7 @@ pub(super) struct SparseCol {
     pub val: [f32; 4],
 }
 
-#[cfg(all(nemo_asm, not(feature = "portable-stq")))]
+#[cfg(all(nemo_stq_asm, not(feature = "portable-stq")))]
 #[repr(C, align(8))]
 #[derive(Clone, Copy)]
 pub(super) struct SparseCol8 {
@@ -86,7 +86,7 @@ pub(super) struct SparseCol8 {
     pub val: [f32; 8],
 }
 
-#[cfg(all(nemo_asm, not(feature = "portable-stq")))]
+#[cfg(all(nemo_stq_asm, not(feature = "portable-stq")))]
 mod arm {
     use super::{SparseCol, SparseCol8};
     #[cfg(test)]
@@ -179,23 +179,23 @@ mod arm {
 #[cfg(all(
     test,
     target_arch = "aarch64",
-    target_os = "linux",
+    any(target_os = "linux", target_os = "macos"),
     target_endian = "little",
     not(feature = "portable-stq")
 ))]
 pub(super) fn uses_native_asm(rows: usize) -> bool {
-    #[cfg(nemo_asm)]
+    #[cfg(nemo_stq_asm)]
     {
         (1..=8).contains(&rows) && std::arch::is_aarch64_feature_detected!("dotprod")
     }
-    #[cfg(not(nemo_asm))]
+    #[cfg(not(nemo_stq_asm))]
     {
         let _ = rows;
         false
     }
 }
 
-#[cfg(all(nemo_asm, not(feature = "portable-stq")))]
+#[cfg(all(nemo_stq_asm, not(feature = "portable-stq")))]
 #[inline(always)]
 pub(super) fn flush_batch(rate: Rate, w: &[u8], cols: &[SparseCol], out: &mut [f32], tiles: usize) {
     if cols.is_empty() {
@@ -216,7 +216,7 @@ pub(super) fn flush_batch(rate: Rate, w: &[u8], cols: &[SparseCol], out: &mut [f
     }
 }
 
-#[cfg(all(nemo_asm, not(feature = "portable-stq")))]
+#[cfg(all(nemo_stq_asm, not(feature = "portable-stq")))]
 #[inline(always)]
 pub(super) fn flush_batch8(
     rate: Rate,
@@ -243,10 +243,12 @@ pub(super) fn flush_batch8(
     }
 }
 
-#[cfg(all(test, nemo_asm, not(feature = "portable-stq")))]
+#[cfg(all(test, nemo_stq_asm, not(feature = "portable-stq")))]
 pub(super) fn test_old_project(rate: Rate, w: &[u8], h: &[f32], out: &mut [f32]) -> u64 {
     let stride = NANO.latent / 128 * (2 + rate.bytes());
     out.fill(0.);
+    // Select once per panel. The unrolled stores favor aligned rows,
+    // and narrow panels cannot reliably amortize the register setup.
     let column = if h.len() >= 4 * NANO.hidden && out.as_ptr().cast::<u128>().is_aligned() {
         arm::WIDE[rate as usize - 4]
     } else {
@@ -269,6 +271,8 @@ pub(super) fn test_old_project(rate: Rate, w: &[u8], h: &[f32], out: &mut [f32])
         }
         active += n;
         let col = &w[c * stride..][..stride];
+        // SAFETY: a complete column, 1..=8 offsets to full output rows,
+        // both arrays initialized to eight entries, and a live 16-entry LUT.
         unsafe {
             column(
                 col.as_ptr(),
@@ -290,7 +294,7 @@ pub(super) fn project(rate: Rate, w: &[u8], h: &[f32], out: &mut [f32]) -> u64 {
     assert!(h.len().is_multiple_of(NANO.hidden) && h.len() <= 8 * NANO.hidden);
     assert_eq!(out.len(), h.len() / NANO.hidden * NANO.latent);
     out.fill(0.);
-    #[cfg(all(nemo_asm, not(feature = "portable-stq")))]
+    #[cfg(all(nemo_stq_asm, not(feature = "portable-stq")))]
     {
         assert!(
             std::arch::is_aarch64_feature_detected!("dotprod"),
@@ -377,7 +381,7 @@ pub(super) fn project(rate: Rate, w: &[u8], h: &[f32], out: &mut [f32]) -> u64 {
         }
         (h.len() - active) as u64
     }
-    #[cfg(any(not(nemo_asm), feature = "portable-stq"))]
+    #[cfg(any(not(nemo_stq_asm), feature = "portable-stq"))]
     {
         let mut active = 0;
         let mut offsets = [0; 8];
@@ -402,7 +406,7 @@ pub(super) fn project(rate: Rate, w: &[u8], h: &[f32], out: &mut [f32]) -> u64 {
     }
 }
 
-#[cfg(all(test, nemo_asm, not(feature = "portable-stq")))]
+#[cfg(all(test, nemo_stq_asm, not(feature = "portable-stq")))]
 #[test]
 fn column_parity() {
     let mut seed = 73u32;

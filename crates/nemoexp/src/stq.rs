@@ -275,7 +275,7 @@ impl Scratch {
         }
     }
 
-    #[cfg(all(nemo_asm, not(feature = "portable-stq")))]
+    #[cfg(all(nemo_stq_asm, not(feature = "portable-stq")))]
     fn fused_stq2<const M: usize>(&mut self, rate: Rate, up: &[u8], down: &[u8]) -> u64 {
         const CHUNK_GROUPS: usize = 256;
         let tiles = NANO.latent / 128;
@@ -409,7 +409,7 @@ impl Scratch {
         factors: &[f32],
         dst: &mut [f32],
     ) {
-        #[cfg(all(nemo_asm, not(feature = "portable-stq")))]
+        #[cfg(all(nemo_stq_asm, not(feature = "portable-stq")))]
         if std::arch::is_aarch64_feature_detected!("dotprod") {
             return kernel::multiply::<M>(rate, w, cols, q, factors, dst);
         }
@@ -901,7 +901,7 @@ impl Worker {
         {
             dst.copy_from_slice(&x[rank / 10]);
         }
-        #[cfg(all(nemo_asm, not(feature = "portable-stq")))]
+        #[cfg(all(nemo_stq_asm, not(feature = "portable-stq")))]
         if !s.outputs.is_empty() && std::arch::is_aarch64_feature_detected!("dotprod") {
             self.zeros = match m {
                 1 => s.fused_stq2::<1>(rate, up, down),

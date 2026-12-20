@@ -9,8 +9,13 @@
 .endm
 .macro rows m, rate
 .p2align 4
+.ifdef OXE_DARWIN
+.globl _oxe_stq_rows_\m\()_\rate
+_oxe_stq_rows_\m\()_\rate:
+.else
 .global oxe_stq_rows_\m\()_\rate
 oxe_stq_rows_\m\()_\rate:
+.endif
     ldr q24,[x3]
 .if \m == 8
 .irp i,8,9,10,11,12,13,14,15

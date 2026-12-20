@@ -8,7 +8,7 @@
 
 .macro vfn_begin name
 .p2align 4
-.ifdef __APPLE__
+.ifdef OXE_DARWIN
 .globl _\name
 _\name:
 .else
@@ -19,7 +19,7 @@ _\name:
 .endm
 
 .macro vfn_end name
-.ifndef __APPLE__
+.ifndef OXE_DARWIN
 .size \name,.-\name
 .endif
 .endm
@@ -1003,7 +1003,7 @@ vfn_end oxe_stq_sparse_batch8_\rate
     sparse_batch8_f16 \rate
 .endr
 
-.ifndef __APPLE__
+.ifndef OXE_DARWIN
 .section .note.GNU-stack,"",%progbits
 .previous
 .endif
