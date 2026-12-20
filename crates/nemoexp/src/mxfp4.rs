@@ -131,13 +131,10 @@ pub fn squared_relu(x: f32) -> f32 {
     if x <= 0. || x.is_nan() {
         return 0.;
     }
-    // Exact 0-ULP IEEE FP32 tanhf domain boundaries (verified against libm tanhf):
-    // for z = x / 16 >= 9.01091385, tanhf(z) == 1.0; for z < 0.000352111732, tanhf(z) == z.
+    // Exact 0-ULP IEEE FP32 tanhf upper saturation boundary:
+    // for z = x / 16 >= 9.01091385, tanhf(z) == 1.0 exactly across IEEE FP32 libm.
     if x >= 144.17464 {
         return 256.;
-    }
-    if x < 0.005633787 {
-        return x * x;
     }
     let u = (16. * (x / 16.).tanh()).max(0.);
     u * u
