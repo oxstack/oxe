@@ -730,37 +730,33 @@ pub fn completion_partial(
     Json::Object(o)
 }
 
-/// The message of a refused `n` above 1.
-const N_REFUSED: &str =
-    "\"n\" > 1 is not supported: this local model server returns one choice per request. \
-Send n=1 (or omit it) and repeat the request for more choices.";
-
-/// `n` (choices per request). Absent, null or 1 is the one choice this server returns. An integer
-/// above 1 is refused (`unsupported_value`); any other value is `invalid_value`. Both are 400 with
-/// `param: "n"`. Checked on the chat and the legacy completions routes.
-pub fn check_n(body: &Json) -> Result<(), Json> {
-    let int = match body.get("n") {
-        None | Some(Json::Null) => return Ok(()),
-        Some(Json::Number(x)) => x
-            .as_i64()
-            .map(i128::from)
-            .or_else(|| x.as_u64().map(i128::from)),
-        Some(_) => None,
-    };
-    match int {
-        Some(1) => Ok(()),
-        Some(v) if v > 1 => Err(error_json_with(
-            400,
-            N_REFUSED,
-            "unsupported_value",
-            Some("n"),
-        )),
-        _ => Err(error_json_with(
-            400,
-            "\"n\" must be a positive integer.",
-            "invalid_value",
-            Some("n"),
-        )),
+/// Validate OpenAI choice count before tokenization or preemption.
+pub fn check_n(body: &Json) -> Result<usize, Json> {
+    match body.get("n") {
+        None | Some(Json::Null) => Ok(1),
+        Some(v) => match v.as_u64() {
+            Some(2..=8) if body.get("stream").and_then(Json::as_bool) == Some(true) => {
+                Err(error_json_with(
+                    400,
+                    "Multiple choices require stream=false.",
+                    "unsupported_value",
+                    Some("stream"),
+                ))
+            }
+            Some(n @ 1..=8) => Ok(n as usize),
+            Some(9..) => Err(error_json_with(
+                400,
+                "At most 8 choices per request are supported.",
+                "unsupported_value",
+                Some("n"),
+            )),
+            _ => Err(error_json_with(
+                400,
+                "Expected a positive integer for n.",
+                "invalid_value",
+                Some("n"),
+            )),
+        },
     }
 }
 

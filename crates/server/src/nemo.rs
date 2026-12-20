@@ -283,8 +283,13 @@ impl Nano {
     }
 }
 
+pub struct NanoPoint(Point);
+enum Point {
+    Raw(nemoexp::Snapshot),
+    Packed(crate::cache::Frame, usize, bool),
+}
 impl Engine for Nano {
-    type Snapshot = nemoexp::Snapshot;
+    type Snapshot = NanoPoint;
     #[cfg(feature = "npu-prefill")]
     fn set_distill_mode(&mut self, mode: crate::engine::FastMode) {
         self.inner.set_distill_fast(mode.is_fast());
@@ -408,13 +413,36 @@ impl Engine for Nano {
         Ok(true)
     }
     fn snapshot(&mut self) -> Result<Self::Snapshot> {
-        Ok(self.inner.snapshot())
+        Ok(NanoPoint(Point::Raw(self.inner.snapshot())))
     }
     fn restore(&mut self, s: &Self::Snapshot) -> Result<()> {
-        self.inner.restore(s).map_err(EngineError)?;
-        self.sam.rewind(s.tokens().len());
+        match &s.0 {
+            Point::Raw(raw) => self.inner.restore(raw),
+            Point::Packed(f, n, cooldown) => {
+                self.inner
+                    .restore_ram_point(&mut &f.decode()?[..], *n, *cooldown)
+            }
+        }
+        .map_err(EngineError)?;
+        self.sam.rewind(self.inner.tokens().len());
         self.episodes.rebuild(self.inner.tokens());
         Ok(())
+    }
+    fn arith_id(&self) -> String {
+        if self.inner.kv_fp8_enabled() {
+            "kv_fp8=q8-v2".into()
+        } else {
+            String::new()
+        }
+    }
+    fn compress_snapshot(&self, s: &mut NanoPoint) -> Option<(usize, usize)> {
+        let Point::Raw(raw) = &s.0 else { return None };
+        let mut bytes = Vec::new();
+        self.inner.save_snapshot(raw, &mut bytes).ok()?;
+        let f = crate::cache::Frame::pack(&bytes)?;
+        let sizes = f.sizes();
+        s.0 = Point::Packed(f, raw.tokens().len(), raw.cooldown());
+        Some(sizes)
     }
     fn state_id(&self) -> Option<String> {
         Some(self.inner.state_id())
@@ -440,7 +468,12 @@ impl Engine for Nano {
         self.inner.load_rows(a, b, r).map_err(EngineError)
     }
     fn snap_save(&mut self, s: &Self::Snapshot, w: &mut dyn std::io::Write) -> Result<()> {
-        self.inner.save_snapshot(s, w).map_err(EngineError)
+        match &s.0 {
+            Point::Raw(raw) => self.inner.save_snapshot(raw, w).map_err(EngineError),
+            Point::Packed(f, _, _) => w
+                .write_all(&f.decode()?)
+                .map_err(|e| EngineError(e.to_string())),
+        }
     }
     fn snap_save_live(&mut self, w: &mut dyn std::io::Write) -> Result<()> {
         self.inner.save_live_snapshot(w).map_err(EngineError)
@@ -454,7 +487,10 @@ impl Engine for Nano {
         (32 << 20) + 4 * self.n_past()
     }
     fn snapshot_bytes(snapshot: &Self::Snapshot) -> usize {
-        (32 << 20) + 4 * snapshot.tokens().len()
+        match &snapshot.0 {
+            Point::Raw(raw) => (32 << 20) + 4 * raw.tokens().len(),
+            Point::Packed(f, _, _) => f.len(),
+        }
     }
     fn spec_max_depth(&self) -> usize {
         self.max_depth
@@ -946,6 +982,16 @@ impl crate::batch::qwen4_driver::BatchEngine for Nano {
         // The shared arena charges GDP and KV independently at allocation.
         count <= 4 && self.inner.shared().session_fits(history as u64)
     }
+    fn fork_chats(&self, count: usize, limit: usize) -> Result<Vec<NanoChat>> {
+        (0..count)
+            .map(|_| {
+                Ok(NanoChat {
+                    engine: self.inner.fork_prefix(limit).map_err(EngineError)?,
+                    logits: vec![],
+                })
+            })
+            .collect()
+    }
     fn new_chat(&self) -> Result<NanoChat> {
         Ok(NanoChat {
             engine: self.inner.shared().new_session().map_err(EngineError)?,
@@ -1241,4 +1287,52 @@ fn tool_sam_linear_rejection_and_rewind() {
     nano.spec_rewind(1).unwrap();
     assert_eq!(nano.sam.tokens(), nano.inner.tokens());
     assert_eq!(nano.n_past(), prompt.len() + 1);
+}
+
+#[test]
+fn nano_snapshot_zstd_replay() {
+    let mut nano = Nano::fixture(nemoexp::mini_engine());
+    let mut cache = crate::cache::PrefixCache::new(2);
+    cache.zstd = true;
+    let mut original = vec![];
+    let mut encode = std::time::Duration::ZERO;
+    let mut decode = std::time::Duration::ZERO;
+    for i in 1..=3 {
+        let tokens = [i, 2, 3, 4];
+        nano.prefill(&tokens).unwrap();
+        cache.appended(&tokens);
+        let mut raw = Vec::new();
+        nano.snap_save_live(&mut raw).unwrap();
+        let start = std::time::Instant::now();
+        cache.checkpoint(&mut nano).unwrap();
+        encode += start.elapsed();
+        let start = std::time::Instant::now();
+        let mut restored = vec![];
+        nano.snap_save(cache.checkpoints().last().unwrap().3, &mut restored)
+            .unwrap();
+        decode += start.elapsed();
+        assert_eq!(raw, restored);
+        if i == 2 {
+            original = raw;
+        }
+    }
+    eprintln!(
+        "mini GDP raw={} stored={} checkpoint_ms={:.3} export_ms={:.3}",
+        cache.stats.snapshot_zstd_raw_bytes,
+        cache.stats.snapshot_zstd_compressed_bytes,
+        encode.as_secs_f64() * 1000. / 3.,
+        decode.as_secs_f64() * 1000. / 3.
+    );
+    assert_eq!(cache.snapshot_positions(), [8, 12]);
+    assert_eq!(cache.stats.snapshot_zstd_stored, 3);
+    assert!(cache.live_snap_bytes() < cache.stats.snapshot_zstd_compressed_bytes as usize);
+    let mut expected = vec![];
+    nano.snap_save(cache.checkpoints()[0].3, &mut expected)
+        .unwrap();
+    cache.rewind_to(&mut nano, 8).unwrap();
+    let mut got = vec![];
+    nano.snap_save_live(&mut got).unwrap();
+    assert_eq!(expected, got);
+    assert_eq!(original, got);
+    assert_eq!(cache.stats.snapshot_zstd_restores, 1);
 }

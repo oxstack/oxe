@@ -452,6 +452,7 @@ fn report_with_memory(
             && gguf::Gguf::open(&model).is_ok_and(|g| g.header.architecture() == Some("nemochonk")))
     {
         let bytes = nemoexp::inspect(&model)?;
+        let fp8 = nemoexp::kv_fp8();
         let ctx = p.ctx.unwrap_or(8192);
         if !(1..=1048576).contains(&ctx)
             || p.draft_model.as_deref().is_some_and(|d| d != "none")
@@ -481,7 +482,7 @@ fn report_with_memory(
                 "resident_backbone_bytes": bytes,
                 "n_ctx_train": 1048576
             },
-            "launch": {"context":ctx, "kv_type":"f16"},
+            "launch": {"context":ctx, "kv_type":if fp8 {"q8"}else{"f16"}},
             "arguments": [
                 "--engine", "nemochonk", "--ctx-size", ctx.to_string(),
                 "--spec-draft-n-max", depth.to_string(), "--session-ram-bytes", "268435456"
@@ -491,7 +492,7 @@ fn report_with_memory(
                 "context_window":ctx,
                 "max_output":ctx.min(4096),
                 "allocation_budget": {
-                    "kv_bytes_per_position":nemoexp::KV_BYTES,
+                    "kv_bytes_per_position":nemoexp::kv_budget(fp8),
                     "scratch_bytes":nemoexp::RESERVE,
                     "mtp_state_bytes":0,
                     "margin_bytes":p.margin.unwrap_or(512<<20)

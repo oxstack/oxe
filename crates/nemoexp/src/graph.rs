@@ -1058,6 +1058,7 @@ pub(crate) fn replay(
 
 #[derive(Default)]
 pub(crate) struct Kv {
+    pub(crate) fp8: bool,
     pub(crate) rows: Vec<f16>,
     pub(crate) index: Vec<f16>,
 }
@@ -1065,7 +1066,9 @@ pub(crate) struct Kv {
 impl PartialEq for Kv {
     fn eq(&self, other: &Self) -> bool {
         let bits = |v: &Vec<f16>| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
-        bits(&self.rows) == bits(&other.rows) && bits(&self.index) == bits(&other.index)
+        self.fp8 == other.fp8
+            && bits(&self.rows) == bits(&other.rows)
+            && bits(&self.index) == bits(&other.index)
     }
 }
 
@@ -1295,7 +1298,124 @@ fn independent(s: Shape, row: &mut [f32], keys: &[f32], values: &[f32], ids: &[u
         }
     });
 }
+
+// Packed rows use the same 16-bit backing words as the legacy checkpoint
+// path. Each head starts with a native f32 scale followed by signed bytes.
+fn pack_head(dst: &mut Vec<f16>, head: &[f32]) {
+    let scale = head.iter().fold(0f32, |a, b| a.max(b.abs())) / 127.;
+    let bits = scale.to_bits();
+    dst.extend([
+        f16::from_bits(bits as u16),
+        f16::from_bits((bits >> 16) as u16),
+    ]);
+    let quant = |x: f32| {
+        if scale == 0. {
+            0
+        } else {
+            (x / scale).round() as i8 as u8
+        }
+    };
+    dst.extend(
+        head.as_chunks::<2>()
+            .0
+            .iter()
+            .map(|v| f16::from_bits(u16::from_le_bytes([quant(v[0]), quant(v[1])]))),
+    );
+}
+fn unpack_head(src: &[f16], dst: &mut [f32]) {
+    use half::slice::HalfFloatSliceExt;
+    let scale = f32::from_bits(u32::from(src[0].to_bits()) | (u32::from(src[1].to_bits()) << 16));
+    let bytes: &[i8] = bytemuck::cast_slice(src[2..].reinterpret_cast());
+    for (d, &x) in dst.iter_mut().zip(bytes) {
+        *d = x as f32 * scale;
+    }
+}
+// Top-k selection is discontinuous. Use more precision for the sparse
+// index than for the K/V heads, packing four signed 12-bit lanes per 48 bits.
+fn pack_index(dst: &mut Vec<f16>, head: &[f32]) {
+    let scale = head.iter().map(|v| v.abs()).fold(0., f32::max) / 2047.;
+    let bits = scale.to_bits();
+    dst.extend([
+        f16::from_bits(bits as u16),
+        f16::from_bits((bits >> 16) as u16),
+    ]);
+    for &group in head.as_chunks::<4>().0 {
+        let [a, b, c, d] = group.map(|x| {
+            let x = f16::from_f32(x).to_f32();
+            let q = if scale == 0. {
+                0
+            } else {
+                (x / scale).round().clamp(-2047., 2047.) as i16
+            };
+            q as u16 & 4095
+        });
+        dst.extend([a | (d << 12), b | ((d >> 4) << 12), c | ((d >> 8) << 12)].map(f16::from_bits));
+    }
+}
+fn unpack_index(src: &[f16], dst: &mut [f32]) {
+    let scale = f32::from_bits(u32::from(src[0].to_bits()) | (u32::from(src[1].to_bits()) << 16));
+    for (out, &group) in dst
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(src[2..].as_chunks::<3>().0)
+    {
+        let [a, b, c] = group.map(f16::to_bits);
+        let d = (a >> 12) | ((b >> 12) << 4) | ((c >> 12) << 8);
+        *out = [a, b, c, d].map(|q| ((q << 4) as i16 >> 4) as f32 * scale);
+    }
+}
 impl Kv {
+    pub(crate) fn index_words(&self, width: usize) -> usize {
+        if self.fp8 {
+            width * 3 / 4 + 2
+        } else {
+            width
+        }
+    }
+    pub(crate) fn new(fp8: bool) -> Self {
+        Self {
+            fp8,
+            ..Self::default()
+        }
+    }
+    pub(crate) fn words(&self, width: usize) -> usize {
+        if self.fp8 {
+            width / 2 + 2
+        } else {
+            width
+        }
+    }
+    fn stage_keys(&self, keys: &mut [f32], src: &[f16], stride: usize, width: usize, old: usize) {
+        if !self.fp8 {
+            return append_keys(keys, src, stride, width, old);
+        }
+        let base = old / LANES * LANES;
+        keys[base * width..]
+            .par_chunks_mut(width * LANES)
+            .zip(src[base * stride..].par_chunks(stride * LANES))
+            .enumerate()
+            .for_each_init(
+                || vec![0.; width],
+                |tmp, (tile, (dst, block))| {
+                    for (i, row) in block.chunks_exact(stride).enumerate().skip(if tile == 0 {
+                        old - base
+                    } else {
+                        0
+                    }) {
+                        if stride == self.index_words(width) {
+                            unpack_index(row, tmp)
+                        } else {
+                            unpack_head(&row[..self.words(width)], tmp);
+                        }
+                        for (c, &v) in tmp.iter().enumerate() {
+                            dst[c * LANES + i] = v;
+                        }
+                    }
+                },
+            );
+    }
+
     fn wide(
         &self,
         s: Shape,
@@ -1306,9 +1426,14 @@ impl Kv {
         #[cfg(feature = "npu-prefill")] hmx: Option<crate::hmx::Layer<'_>>,
     ) -> Result<()> {
         let stride = 2 * s.att;
-        let end = self.rows.len() / stride;
+        let stored = 2 * self.words(s.att);
+        let index_words = self.index_words(s.idx);
+        let end = self.rows.len() / stored;
         #[cfg(feature = "npu-prefill")]
-        if let Some(layer) = hmx.and_then(|l| l.for_dsa(s, end, q.len())) {
+        if let Some(layer) = hmx
+            .filter(|_| !self.fp8)
+            .and_then(|l| l.for_dsa(s, end, q.len()))
+        {
             return layer.dsa(self, q, iq, proj, stats);
         }
         let first = end - q.len() + 1;
@@ -1327,7 +1452,7 @@ impl Kv {
                 .index
                 .reserve_exact(padded * s.idx - stage.index.len());
             stage.index.resize(padded * s.idx, 0.);
-            append_keys(&mut stage.index, &self.index, s.idx, s.idx, from);
+            self.stage_keys(&mut stage.index, &self.index, index_words, s.idx, from);
         }
         stats.dsa_convert_ns += start.elapsed().as_nanos();
         let start = Instant::now();
@@ -1359,16 +1484,20 @@ impl Kv {
             || {
                 keys.reserve_exact(padded * s.att - keys.len());
                 keys.resize(padded * s.att, 0.);
-                append_keys(keys, &self.rows, stride, s.att, old);
+                self.stage_keys(keys, &self.rows, stored, s.att, old);
             },
             || {
                 values.reserve_exact(end * s.att - values.len());
                 values.resize(end * s.att, 0.);
                 values[old * s.att..]
                     .par_chunks_mut(s.att)
-                    .zip(self.rows[old * stride..].par_chunks_exact(stride))
+                    .zip(self.rows[old * stored..].par_chunks_exact(stored))
                     .for_each(|(dst, row)| {
-                        widen(&row[s.att..], dst);
+                        if self.fp8 {
+                            unpack_head(&row[stored / 2..], dst)
+                        } else {
+                            widen(&row[s.att..], dst);
+                        }
                     });
             },
         );
@@ -1389,16 +1518,16 @@ impl Kv {
     }
     pub fn reserve(&mut self, s: Shape, n: usize) -> Result<()> {
         self.rows
-            .try_reserve_exact((n * s.att * 2).saturating_sub(self.rows.len()))
+            .try_reserve_exact((n * self.words(s.att) * 2).saturating_sub(self.rows.len()))
             .map_err(|e| e.to_string())?;
         self.index
-            .try_reserve_exact((n * s.idx).saturating_sub(self.index.len()))
+            .try_reserve_exact((n * self.index_words(s.idx)).saturating_sub(self.index.len()))
             .map_err(|e| e.to_string())
     }
 
     pub fn truncate(&mut self, s: Shape, n: usize) {
-        self.rows.truncate(n * 2 * s.att);
-        self.index.truncate(n * s.idx);
+        self.rows.truncate(n * 2 * self.words(s.att));
+        self.index.truncate(n * self.index_words(s.idx));
     }
     fn append(&mut self, w: &Weights, input: &crate::q8::Shared<'_>) {
         let mut idx = w.m["indexer.attn_k"].shared(input);
@@ -1411,6 +1540,12 @@ impl Kv {
             .zip(w.m["attn_v"].shared(input))
             .zip(idx)
         {
+            if self.fp8 {
+                pack_head(&mut self.rows, &k);
+                pack_head(&mut self.rows, &v);
+                pack_index(&mut self.index, &i);
+                continue;
+            }
             self.rows.extend(k.into_iter().chain(v).map(f16::from_f32));
             self.index.extend(i.into_iter().map(f16::from_f32));
         }
@@ -1447,7 +1582,7 @@ impl Kv {
             self.append(w, input);
             return;
         }
-        let mut packed = Kv::default();
+        let mut packed = Kv::new(self.fp8);
         packed.append(w, input);
         packed.distribute(
             s,
@@ -1456,8 +1591,8 @@ impl Kv {
     }
     pub fn distribute<'a>(&self, s: Shape, dest: impl Iterator<Item = &'a mut Kv>) {
         for ((dst, row), idx) in dest
-            .zip(self.rows.chunks_exact(2 * s.att))
-            .zip(self.index.chunks_exact(s.idx))
+            .zip(self.rows.chunks_exact(2 * self.words(s.att)))
+            .zip(self.index.chunks_exact(self.index_words(s.idx)))
         {
             dst.rows.extend_from_slice(row);
             dst.index.extend_from_slice(idx);
@@ -1478,12 +1613,13 @@ impl Kv {
         let input = crate::q8::Shared::new(x);
         self.append_rows(w, s, &input, others);
         let stride = 2 * s.att;
-        let end = self.rows.len() / stride;
+        let stored = 2 * self.words(s.att);
+        let end = self.rows.len() / stored;
         let mut q = w.m["attn_q"].shared(&input);
         let mut iq = vec![];
         let mut proj = vec![];
         let start = Instant::now();
-        if end > s.top || others.iter().any(|kv| kv.rows.len() / stride > s.top) {
+        if end > s.top || others.iter().any(|kv| kv.rows.len() / stored > s.top) {
             let mut nq = x.clone();
             for a in &mut nq {
                 norm(a, &w.v["indexer.q_norm"], Some(&w.v["indexer.q_norm.bias"]))
@@ -1510,8 +1646,26 @@ impl Kv {
         if stage.positions != 0 {
             *stage = DsaStage::default();
         }
+        self.decode_attention(s, &mut q, &iq, &proj, stats, others);
+        Ok(w.m["attn_output"].apply(&q))
+    }
+    fn decode_attention(
+        &self,
+        s: Shape,
+        q: &mut Batch,
+        iq: &Batch,
+        proj: &Batch,
+        stats: &mut Stats,
+        others: &[&mut Kv],
+    ) {
+        let count = q.len();
+        let stride = 2 * s.att;
+        let stored = 2 * self.words(s.att);
+        let index_words = self.index_words(s.idx);
+        let end = self.rows.len() / stored;
         #[cfg(nemo_graph_asm)]
-        let packed_index = s.idx == 128
+        let packed_index = !self.fp8
+            && s.idx == 128
             && s.ih == 4
             && iq.iter().all(|r| r.len() == 512)
             && proj.iter().all(|r| r.len() == 4);
@@ -1522,22 +1676,26 @@ impl Kv {
                 others[t - 1]
             };
             let n = if others.is_empty() {
-                end - x.len() + t + 1
+                end - count + t + 1
             } else {
-                src.rows.len() / stride
+                src.rows.len() / stored
             };
-            let kv = |i: usize| &src.rows[i * stride..][..stride];
+            let kv = |i: usize| &src.rows[i * stored..][..stored];
             let start = Instant::now();
             let ids = if n > s.top {
                 let reference = || {
-                    src.index[..n * s.idx]
-                        .par_chunks_exact(s.idx)
+                    src.index[..n * index_words]
+                        .par_chunks_exact(index_words)
                         .with_min_len(128)
                         .enumerate()
                         .map_init(
                             || vec![0.; s.idx],
                             |key, (i, half)| {
-                                widen(half, key);
+                                if src.fp8 {
+                                    unpack_index(half, key)
+                                } else {
+                                    widen(half, key);
+                                }
                                 let score: f32 = iq[t]
                                     .chunks(s.idx)
                                     .zip(&proj[t])
@@ -1569,12 +1727,18 @@ impl Kv {
                 .par_chunks_mut(stride)
                 .zip(&ids)
                 .for_each(|(dst, &i)| {
-                    widen(kv(i), dst);
+                    if src.fp8 {
+                        let row = kv(i);
+                        unpack_head(&row[..stored / 2], &mut dst[..s.att]);
+                        unpack_head(&row[stored / 2..], &mut dst[s.att..]);
+                    } else {
+                        widen(kv(i), dst);
+                    }
                 });
             stats.dsa_convert_ns += start.elapsed().as_nanos();
             let start = Instant::now();
             row.par_chunks_mut(s.att).for_each(|head| {
-                let mut scores: Row = if x.len() > 8 {
+                let mut scores: Row = if count > 8 {
                     ordered_scores(head, &selected, stride)
                 } else {
                     selected
@@ -1594,7 +1758,6 @@ impl Kv {
             });
             stats.dsa_score_ns += start.elapsed().as_nanos();
         }
-        Ok(w.m["attn_output"].apply(&q))
     }
 }
 
@@ -3185,7 +3348,7 @@ impl Graph {
         let x = self.mtp_input(tokens, prev, None)?;
         let w = &self.shared.plan.blocks[40].1;
         let a = normalized(x, &w.v["attn_norm"]);
-        let mut packed = Kv::default();
+        let mut packed = Kv::new(self.kv[40].fp8);
         packed.append(w, &crate::q8::Shared::new(&a));
         Ok(packed)
     }
@@ -4089,5 +4252,78 @@ fn resident_draft_preserves_rank_and_filters_before_capping() {
             assert!((weights.iter().sum::<f32>() - 3.16).abs() < 1e-6);
             assert_eq!(weights[0], 2. * weights[1]);
         }
+    }
+}
+
+#[test]
+fn kv_fp8_attention() {
+    compare_kv(1);
+}
+
+#[test]
+#[ignore = "DSA decode timing, run with RAYON_NUM_THREADS=8"]
+fn kv_fp8_benchmark() {
+    compare_kv(31);
+}
+
+#[cfg(test)]
+fn compare_kv(repeats: usize) {
+    let s = crate::NANO;
+    let mut seed = 999u32;
+    let mut sample = |n: usize| {
+        (0..n)
+            .map(|_| {
+                (0..6)
+                    .map(|_| {
+                        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                        (seed >> 8) as f32 / 16777216. - 0.5
+                    })
+                    .sum::<f32>()
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut full = Kv::default();
+    let mut small = Kv::new(true);
+    let q = vec![sample(s.q * s.att)];
+    let iq = vec![sample(s.idx * s.ih)];
+    let proj = vec![vec![1.; s.ih]];
+    for n in [4096, 8192, 16384] {
+        while full.index.len() < n * s.idx {
+            for _ in 0..2 {
+                let row = sample(s.att);
+                pack_head(&mut small.rows, &row);
+                full.rows.extend(row.into_iter().map(f16::from_f32));
+            }
+            let row = sample(s.idx);
+            pack_index(&mut small.index, &row);
+            full.index.extend(row.into_iter().map(f16::from_f32));
+        }
+        let run = |kv: &Kv| {
+            let mut times = vec![];
+            let mut out = q.clone();
+            for _ in 0..repeats {
+                out.clone_from(&q);
+                let now = Instant::now();
+                kv.decode_attention(s, &mut out, &iq, &proj, &mut Stats::default(), &[]);
+                times.push(now.elapsed().as_secs_f64() * 1000.);
+            }
+            times.sort_by(f64::total_cmp);
+            (
+                out.remove(0),
+                times[times.len() / 2],
+                2 * (kv.rows.len() + kv.index.len()),
+            )
+        };
+        let (a, t, b) = run(&full);
+        let (c, u, d) = run(&small);
+        let cos = dot(&a, &c) / (dot(&a, &a) * dot(&c, &c)).sqrt();
+        let err = a
+            .iter()
+            .zip(c)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0., f32::max);
+        eprintln!("{n} bytes/layer={b}/{d} median_ms={t:.4}/{u:.4} speedup={:.3} cos={cos:.7} max_abs={err:.6}",t/u);
+        assert_eq!((b, d), (1280 * n, 716 * n));
+        assert!(cos > 0.999);
     }
 }
