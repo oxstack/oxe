@@ -220,6 +220,22 @@ pub trait Engine: Send + 'static {
         rows
     }
     fn checkpoint_prefix(&mut self, _final_prompt: bool) {}
+    /// Live recurrent rungs borrow the immutable KV prefix of this engine.
+    fn turn_ladder_enabled(&self) -> bool {
+        false
+    }
+    fn capture_turn(&mut self) -> Result<()> {
+        Ok(())
+    }
+    fn turn_position(&self, _prefix: &[u32]) -> usize {
+        0
+    }
+    fn restore_turn(&mut self, _prefix: &[u32], _ordinary: usize) -> Result<()> {
+        Err(EngineError("missing turn checkpoint".into()))
+    }
+    fn resident_append(&self, _remaining: usize) -> Option<usize> {
+        None
+    }
     /// Maximum prompt rows between cancellation checks.
     fn prefill_limit(&self) -> usize {
         usize::MAX
