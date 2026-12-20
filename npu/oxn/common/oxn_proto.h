@@ -57,7 +57,7 @@ enum oxn_op {
     OXN_OP_STREAM = 24, /* dedicated rpcmem fd, first sequence */
     OXN_OP_ECHO_LOOP = 23, /* count */
     OXN_OP_ROOF   = 20, /* a[0] = bitmask 1 HMX, 2 HVX. Returns elapsed us, workers, tiles, vectors/worker. */
-    OXN_OP_DSA    = 25, /* VTCM-resident FP16 HMX DeepSeek Sparse Attention; see common/oxn_dsa_check.h */
+    OXN_OP_DSA    = 25, /* FP16 HMX DeepSeek Sparse Attention (resident <=4096, streaming <=65535); see common/oxn_dsa_check.h */
     OXN_OP_VTCM_DRAFT = 26, /* 100%-VTCM-resident INT8 2-layer Transformer micro-drafter; see common/oxn_vtcm_draft_check.h */
 };
 
@@ -87,7 +87,8 @@ enum oxn_op {
 #define OXN_CAP_DSA                  (1u << 22) /* OXN_OP_DSA VTCM-resident FP16 HMX DeepSeek Sparse Attention */
 #define OXN_CAP_VTCM_DRAFT           (1u << 23) /* OXN_OP_VTCM_DRAFT 100%-VTCM INT8 micro-drafter */
 #define OXN_CAP_MULTI_FFN            (1u << 24)
-#define OXN_CAPS_ALL                 0x1ffffffu
+#define OXN_CAP_DSA_STREAM           (1u << 25) /* Tiled streaming OXN_OP_DSA for nkv > 4096 (up to 65535) */
+#define OXN_CAPS_ALL                 0x3ffffffu
 
 /* OXN_OP_BATCH arguments */
 enum {
@@ -257,8 +258,9 @@ enum {
 #define OXN_ATTN_F_KNOWN         (OXN_ATTN_F_CAUSAL | OXN_ATTN_F_GATED | OXN_ATTN_F_KV_Q8 | OXN_ATTN_F_OUT_HMX_TILES | OXN_ATTN_F_FAST_EXP)
 #define OXN_ATTN_GATE_NONE       0xffffffffu
 
-/* OXN_OP_DSA (op 25) VTCM-resident FP16 HMX DeepSeek Sparse Attention:
- *   Fixed geometry: Hq=16, Hkv=1, D=256, ih=4, d_idx=128, top_k=2048, nkv <= 4096,
+/* OXN_OP_DSA (op 25) FP16 HMX DeepSeek Sparse Attention:
+ *   Fixed geometry: Hq=16, Hkv=1, D=256, ih=4, d_idx=128, top_k=2048,
+ *   nkv <= 4096 (resident), or nkv <= 65535 (tiled streaming with OXN_CAP_DSA_STREAM),
  *   scale = 1/sqrt(256) = 1/16, indexer scale = 1/sqrt(512). All DDR offsets 128B-aligned.
  *   - Q     (q_slot,   q_off):    [nq, 16, 256] row-major fp16
  *   - K     (kv_slot,  k_off):    [nkv, 256]    row-major fp16

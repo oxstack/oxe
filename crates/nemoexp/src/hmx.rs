@@ -120,6 +120,7 @@ pub(crate) struct HmxRuntime {
     layers: Vec<HashMap<&'static str, (NpuLinear, usize, usize)>>,
     ctx: NpuCtx,
     pub(crate) dsa: bool,
+    pub(crate) dsa_stream: bool,
     submit: Arc<Submit>,
     pub fused: bool,
 }
@@ -134,6 +135,7 @@ impl HmxRuntime {
                 | oxn::CAP_MULTI_FFN
                 | oxn::CAP_VTCM_FFN
                 | oxn::CAP_DSA
+                | oxn::CAP_DSA_STREAM
                 | oxn::CAP_VTCM_DRAFT,
         )
     }
@@ -161,6 +163,7 @@ impl HmxRuntime {
             return Err("Nano HMX requires npu-device".into());
         };
         let dsa = std::env::var("OXE_NEMO_HMX_DSA").as_deref() == Ok("1") && backend.supports_dsa();
+        let dsa_stream = dsa && backend.supports_dsa_stream();
         let fused = backend.supports_w8a8_relu2()
             && backend.supports_w8a8_xu8()
             && backend.supports_vtcm_ffn()
@@ -210,13 +213,18 @@ impl HmxRuntime {
             ctx,
             fused,
             dsa,
+            dsa_stream,
             submit: Arc::new(Submit::new()?),
             layers: vec![HashMap::new(); 40],
         })
     }
 
     // The graph supplies at most one 1024-row mixer tile. All planes together
-    // take <15 MiB at 4096 keys, so reuse ACT and OUT without another RPC slot.
+    // fit in the 32 MiB ACT buffer without another RPC slot (4096 keys resident,
+    // or up to ACT capacity when the skeleton advertises OXN_CAP_DSA_STREAM).
+    fn dsa_act_bytes(n: usize, m: usize) -> usize {
+        n * 1280 + m * 9216 + (m * 16).next_multiple_of(128)
+    }
     fn dsa_tile(
         &mut self,
         kv: &crate::graph::Kv,
@@ -229,9 +237,15 @@ impl HmxRuntime {
         let start = Instant::now();
         let n = kv.index.len() / 128;
         let m = q.len();
+        let max_n = if self.dsa_stream {
+            oxn::DSA_STREAM_MAX_N as usize
+        } else {
+            oxn::DSA_MAX_N as usize
+        };
         if !self.dsa
             || !(1..=1024).contains(&m)
-            || !(m..=4096).contains(&n)
+            || !(m..=max_n).contains(&n)
+            || Self::dsa_act_bytes(n, m) > ACT
             || kv.rows.len() != n * 512
             || kv.index.len() != n * 128
             || (n > 2048 && (iq.len() != m || proj.len() != m))
@@ -662,6 +676,7 @@ impl Drop for Submit {
 pub(crate) struct Slot {
     pub experts: Option<experts::Experts>,
     pub(crate) dsa: bool,
+    pub(crate) dsa_stream: bool,
     submit: Arc<Submit>,
     pub(crate) runtime: Mutex<HmxRuntime>,
 }
@@ -685,6 +700,7 @@ impl Slot {
             experts,
             submit: rt.submit.clone(),
             dsa: rt.dsa,
+            dsa_stream: rt.dsa_stream,
             runtime: Mutex::new(rt),
         })
     }
@@ -692,8 +708,15 @@ impl Slot {
 #[derive(Clone, Copy)]
 pub(crate) struct Layer<'a>(pub &'a Slot, pub usize);
 impl Layer<'_> {
-    pub fn for_dsa(self, s: Shape, end: usize) -> Option<Self> {
-        (self.0.dsa && end <= 4096 && (s.q, s.att, s.idx, s.ih, s.top) == (16, 256, 128, 4, 2048))
+    pub fn for_dsa(self, s: Shape, end: usize, m: usize) -> Option<Self> {
+        let fits = end <= oxn::DSA_MAX_N as usize
+            || (self.0.dsa_stream
+                && end <= oxn::DSA_STREAM_MAX_N as usize
+                && HmxRuntime::dsa_act_bytes(end, m) <= ACT);
+        (self.0.dsa
+            && fits
+            && (1..=1024).contains(&m)
+            && (s.q, s.att, s.idx, s.ih, s.top) == (16, 256, 128, 4, 2048))
             .then_some(self)
     }
     pub fn dsa(

@@ -425,6 +425,11 @@ static int checked_cmd(struct oxn_host * h, int si, uint32_t op, const uint32_t 
     }
     if (op == OXN_OP_DSA) {
         if (na < OXN_DSA_NARGS) return fail(NULL, err, errlen, "DSA: %d args, need %d", na, OXN_DSA_NARGS);
+        const uint32_t dsa_nkv = a[OXN_DSA_NQ_NKV] >> 16;
+        if (dsa_nkv > OXN_DSA_MAX_N && !(h->s[si].caps & OXN_CAP_DSA_STREAM)) {
+            return fail(NULL, err, errlen, "DSA: nkv %u > %u requires OXN_CAP_DSA_STREAM",
+                        (unsigned) dsa_nkv, (unsigned) OXN_DSA_MAX_N);
+        }
         uint32_t detail = 0;
         int lc = oxn_dsa_check(a, h->s[si].sv, h->s[si].vtcm, &detail);
         if (lc) {
@@ -503,6 +508,11 @@ static int checked_cmd(struct oxn_host * h, int si, uint32_t op, const uint32_t 
                     y_slot = sub->a[OXN_ATTN_O_SLOT];
                     break;
                 case OXN_OP_DSA:
+                    if ((sub->a[OXN_DSA_NQ_NKV] >> 16) > OXN_DSA_MAX_N &&
+                        !(h->s[si].caps & OXN_CAP_DSA_STREAM)) {
+                        return fail(NULL, err, errlen, "BATCH[%u]: DSA nkv %u > %u requires OXN_CAP_DSA_STREAM",
+                                    (unsigned) i, (unsigned)(sub->a[OXN_DSA_NQ_NKV] >> 16), (unsigned) OXN_DSA_MAX_N);
+                    }
                     sc = oxn_dsa_check(sub->a, h->s[si].sv, h->s[si].vtcm, &sd);
                     y_slot = sub->a[OXN_DSA_O_SLOT];
                     break;
