@@ -19,6 +19,11 @@
 #define OXN_DSA_NI                4u    /* d_idx / 32 */
 #define OXN_DSA_TOPK              2048u
 #define OXN_DSA_MAX_N             4096u
+#define OXN_DSA_STREAM_MAX_N      65535u
+#define OXN_DSA_STR_CHUNK_BK      8u    /* 2048 keys per streaming chunk */
+#define OXN_DSA_STR_CHUNK_K       2048u
+#define OXN_DSA_STR_MAX_KBLK      256u  /* ceil(65535 / 256) */
+#define OXN_DSA_STR_MASK_BYTES    8192u /* 1 bit/key for up to 65536 keys */
 #define OXN_DSA_BQ_TOK            16u
 #define OXN_DSA_R                 8u    /* BQ_TOK * HQ / 32 */
 #define OXN_DSA_BK                256u
@@ -69,6 +74,41 @@ static inline uint64_t oxn_dsa_vtcm_bytes(uint32_t n_kblk, int need_idx) {
     return total;
 }
 
+/* Streaming VTCM layout sizing for nkv_eff > OXN_DSA_MAX_N (up to 65535 keys).
+ * Fixed across all nkv in (4096, 65535]: 8,228,864 B (7.848 MiB <= 8.00 MiB).
+ * Phase 1 (2048-key idx_K streaming + exact Top-2048 merge) and Phase 2
+ * (double-buffered 2048-key active K/V streaming) share a 6.00 MiB union. */
+static inline uint64_t oxn_dsa_stream_vtcm_bytes(void) {
+    const uint64_t hdr          = 4096ull;
+    const uint64_t q_raw_sz     = (uint64_t)OXN_DSA_R * OXN_DSA_ND * 2048ull;     /* 131072 */
+    const uint64_t q_tile_sz    = (uint64_t)OXN_DSA_R * OXN_DSA_ND * 2048ull;     /* 131072 */
+    const uint64_t sp_sz        = (uint64_t)OXN_DSA_R * OXN_DSA_CK * 2048ull;     /* 131072 */
+    const uint64_t pv_sz        = (uint64_t)OXN_DSA_R * OXN_DSA_ND * 2048ull;     /* 131072 */
+    const uint64_t o_acc_sz     = (uint64_t)OXN_DSA_R * OXN_DSA_ND * 4096ull;     /* 262144 */
+    const uint64_t ml_sz        = 12288ull;
+    const uint64_t m_hf_sz      = (uint64_t)OXN_DSA_R * 16ull * 128ull;           /* 16384 */
+    const uint64_t o_out_sz     = (uint64_t)OXN_DSA_BQ_TOK * OXN_DSA_HQ * OXN_DSA_D * 2ull; /* 131072 */
+    const uint64_t idx_q_raw_sz = (uint64_t)OXN_DSA_BQ_TOK * OXN_DSA_IH * OXN_DSA_D_IDX * 2ull; /* 16384 */
+    const uint64_t idx_q_tl_sz  = (uint64_t)OXN_DSA_R_IDX * OXN_DSA_NI * 2048ull; /* 16384 */
+    const uint64_t mask_bits_sz = (uint64_t)OXN_DSA_BQ_TOK * OXN_DSA_STR_MASK_BYTES; /* 131072 */
+    const uint64_t blk_st_sz    = (uint64_t)OXN_DSA_BQ_TOK * OXN_DSA_STR_MAX_KBLK;   /* 4096 */
+    const uint64_t union_sz     = 6ull * 1024ull * 1024ull;                       /* 6291456 */
+    return hdr
+         + 2ull * q_raw_sz
+         + q_tile_sz
+         + 2ull * sp_sz
+         + 2ull * pv_sz
+         + 2ull * o_acc_sz
+         + ml_sz
+         + m_hf_sz
+         + 2ull * o_out_sz
+         + 2ull * idx_q_raw_sz
+         + 2ull * idx_q_tl_sz
+         + mask_bits_sz
+         + blk_st_sz
+         + union_sz;
+}
+
 static inline int oxn_dsa_ranges_overlap(uint32_t s0, uint32_t off0, uint64_t len0,
                                          uint32_t s1, uint32_t off1, uint64_t len1) {
     if (s0 != s1) return 0;
@@ -100,7 +140,7 @@ static inline int oxn_dsa_check(const uint32_t * a, const struct oxn_slot_view *
     const uint32_t flags    = a[OXN_DSA_FLAGS];
 
     if (nq == 0u || nq > OXN_DSA_MAX_N) { *detail = nq; return OXN_E_DSA_ARGS; }
-    if (nkv == 0u || nkv > OXN_DSA_MAX_N) { *detail = nkv; return OXN_E_DSA_ARGS; }
+    if (nkv == 0u || nkv > OXN_DSA_STREAM_MAX_N) { *detail = nkv; return OXN_E_DSA_ARGS; }
     if ((uint64_t)q_pos0 + (uint64_t)nq > (uint64_t)nkv) {
         *detail = q_pos0 + nq;
         return OXN_E_DSA_ARGS;
@@ -171,7 +211,9 @@ static inline int oxn_dsa_check(const uint32_t * a, const struct oxn_slot_view *
     const uint32_t nkv_eff  = q_pos0 + nq;
     const uint32_t n_kblk   = (nkv_eff + OXN_DSA_BK - 1u) / OXN_DSA_BK;
     const int need_idx      = (nkv_eff > OXN_DSA_TOPK) ? 1 : 0;
-    const uint64_t vtcm_req = oxn_dsa_vtcm_bytes(n_kblk, need_idx);
+    const uint64_t vtcm_req = (nkv_eff > OXN_DSA_MAX_N)
+        ? oxn_dsa_stream_vtcm_bytes()
+        : oxn_dsa_vtcm_bytes(n_kblk, need_idx);
     if (vtcm_req > (uint64_t)vtcm_bytes) {
         *detail = vtcm_req > 0xffffffffull ? 0xffffffffu : (uint32_t)vtcm_req;
         return OXN_E_DSA_ARGS;

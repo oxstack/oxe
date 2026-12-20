@@ -754,6 +754,12 @@ impl Device {
         (self.query_info_caps() & crate::CAP_DSA) != 0
     }
 
+    /// True when the loaded DSP skeleton advertises `OXN_CAP_DSA_STREAM` (`nkv > 4096`).
+    pub fn has_dsa_stream(&mut self) -> bool {
+        (self.query_info_caps() & (crate::CAP_DSA | crate::CAP_DSA_STREAM))
+            == (crate::CAP_DSA | crate::CAP_DSA_STREAM)
+    }
+
     /// True when the loaded DSP skeleton advertises `OXN_CAP_VTCM_DRAFT` (`OXN_OP_VTCM_DRAFT = 26`).
     pub fn has_vtcm_draft(&mut self) -> bool {
         (self.query_info_caps() & crate::CAP_VTCM_DRAFT) != 0
@@ -1338,6 +1344,10 @@ impl Backend for Device {
 
     fn supports_dsa(&mut self) -> bool {
         Device::has_dsa(self)
+    }
+
+    fn supports_dsa_stream(&mut self) -> bool {
+        Device::has_dsa_stream(self)
     }
 
     fn supports_vtcm_draft(&mut self) -> bool {

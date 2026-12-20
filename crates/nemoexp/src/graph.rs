@@ -1311,7 +1311,7 @@ impl Kv {
         let stride = 2 * s.att;
         let end = self.rows.len() / stride;
         #[cfg(feature = "npu-prefill")]
-        if let Some(layer) = hmx.and_then(|l| l.for_dsa(s, end)) {
+        if let Some(layer) = hmx.and_then(|l| l.for_dsa(s, end, q.len())) {
             return layer.dsa(self, q, iq, proj, stats);
         }
         let first = end - q.len() + 1;
@@ -3759,7 +3759,16 @@ mod dsa_tests {
         let list = &[(0, "attn_q", 64, 64)];
         let slot = Slot::new(HmxRuntime::open(true, policy, list).unwrap(), None, NANO).unwrap();
         let layer = Layer(&slot, 0);
-        assert!(layer.for_dsa(NANO, 4097).is_none());
+        assert!(layer.for_dsa(NANO, 4097, 1).is_some());
+        assert!(layer.for_dsa(NANO, 27000, 1).is_none());
+        let resident_only = Slot::new(
+            HmxRuntime::open_with_caps(true, policy, list, oxn::CAP_DSA).unwrap(),
+            None,
+            NANO,
+        )
+        .unwrap();
+        assert!(Layer(&resident_only, 0).for_dsa(NANO, 4096, 1).is_some());
+        assert!(Layer(&resident_only, 0).for_dsa(NANO, 4097, 1).is_none());
         let mut kv = Kv::default();
         let mut seed = 42u32;
         let mut sample = || {
@@ -3767,7 +3776,7 @@ mod dsa_tests {
             ((seed >> 24) as f32 - 128.) / 128.
         };
         let mut stats = Stats::default();
-        for n in [64, 512, 1024, 2048, 2064, 4096] {
+        for n in [64, 512, 1024, 2048, 2064, 4096, 4200] {
             let mut pos = kv.rows.len() / 512;
             if !full {
                 pos = n - 1;
@@ -3820,7 +3829,7 @@ mod dsa_tests {
         )
         .unwrap();
         let elapsed = stats.hmx_dsa;
-        for (end, fallback) in [(4096, Layer(&disabled, 0)), (4097, layer)] {
+        for (end, fallback) in [(4096, Layer(&disabled, 0)), (27000, layer)] {
             kv.rows.resize(end * 512, f16::ZERO);
             kv.index.resize(end * 128, f16::ZERO);
             let iq = vec![vec![0.; 512]];

@@ -1043,6 +1043,10 @@ impl Backend for Emu {
         (self.moe_caps & CAP_DSA) != 0
     }
 
+    fn supports_dsa_stream(&mut self) -> bool {
+        (self.moe_caps & (CAP_DSA | crate::CAP_DSA_STREAM)) == (CAP_DSA | crate::CAP_DSA_STREAM)
+    }
+
     fn supports_vtcm_draft(&mut self) -> bool {
         (self.moe_caps & CAP_VTCM_DRAFT) != 0
     }
@@ -2857,8 +2861,14 @@ impl Backend for Emu {
         if d.nq == 0 || d.nq > DSA_MAX_N {
             return Err(format!("DSA_ARGS: invalid nq {}", d.nq));
         }
-        if d.nkv == 0 || d.nkv > DSA_MAX_N {
+        if d.nkv == 0 || d.nkv > crate::DSA_STREAM_MAX_N {
             return Err(format!("DSA_ARGS: invalid nkv {}", d.nkv));
+        }
+        if d.nkv > DSA_MAX_N && (self.moe_caps & crate::CAP_DSA_STREAM) == 0 {
+            return Err(format!(
+                "DSA_ARGS: nkv {} > {DSA_MAX_N} requires CAP_DSA_STREAM",
+                d.nkv
+            ));
         }
         if d.q_pos0 as u64 + d.nq as u64 > d.nkv as u64 {
             return Err(format!(
@@ -2958,7 +2968,11 @@ impl Backend for Emu {
         let nkv_eff = d.q_pos0 + d.nq;
         let n_kblk = nkv_eff.div_ceil(crate::DSA_BK);
         let need_idx = nkv_eff > d.top_k;
-        let vtcm_req = crate::dsa_vtcm_bytes(n_kblk, need_idx);
+        let vtcm_req = if nkv_eff > DSA_MAX_N {
+            crate::dsa_stream_vtcm_bytes()
+        } else {
+            crate::dsa_vtcm_bytes(n_kblk, need_idx)
+        };
         if (self.vtcm as u64) < vtcm_req {
             return Err(format!(
                 "DSA_ARGS: vtcm {} below required {vtcm_req}",
@@ -7215,6 +7229,8 @@ mod tests {
     fn dsa_emu_shapes_ties_negative_proj_and_batch() {
         let mut emu = Emu::with_moe_caps(8 << 20, 1, CAP_DSA | CAP_BATCH | crate::CAP_FULL_PASS);
         assert!(emu.supports_dsa());
+        assert!(!emu.supports_dsa_stream());
+        assert!(emu.supports_dsa());
         let mut seed = 0x51a7_3021u32;
 
         // (nq, nkv, q_pos0, sharp, exact_tie, neg_proj, via_batch)
@@ -7381,6 +7397,124 @@ mod tests {
     }
 
     #[test]
+    fn dsa_emu_streaming_shapes_and_cross_chunk_ties() {
+        let mut emu = Emu::with_moe_caps(
+            8 << 20,
+            1,
+            CAP_DSA | crate::CAP_DSA_STREAM | CAP_BATCH | crate::CAP_FULL_PASS,
+        );
+        assert!(emu.supports_dsa_stream());
+        let hq = DSA_HQ as usize;
+        let dim = crate::DSA_D as usize;
+        let ih = DSA_IH as usize;
+        let d_idx = crate::DSA_D_IDX as usize;
+
+        for (nq, nkv, q_pos0, tie_mode) in [
+            (1usize, 4097usize, 4096usize, false),
+            (17, 4097, 4080, false),
+            (2, 6144, 6142, true),
+            (4, 8192, 0, false),
+            (4, 8192, 8188, false),
+        ] {
+            let mut seed = 0x517cc1b7u32 ^ (nkv as u32) ^ ((q_pos0 as u32) << 8);
+            let mut next = || {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                ((seed >> 16) as f32 / 32768.0) - 1.0
+            };
+            let q: Vec<u16> = (0..nq * hq * dim)
+                .map(|_| f32_to_half(next() * 0.5))
+                .collect();
+            let k: Vec<u16> = (0..nkv * dim).map(|_| f32_to_half(next() * 0.5)).collect();
+            let v: Vec<u16> = (0..nkv * dim).map(|_| f32_to_half(next() * 0.5)).collect();
+            let ik: Vec<u16> = if tie_mode {
+                vec![f32_to_half(0.25); nkv * d_idx]
+            } else {
+                (0..nkv * d_idx)
+                    .map(|_| f32_to_half(next() * 0.5))
+                    .collect()
+            };
+            let iq: Vec<u16> = if tie_mode {
+                vec![f32_to_half(0.25); nq * ih * d_idx]
+            } else {
+                (0..nq * ih * d_idx)
+                    .map(|_| f32_to_half(next() * 0.5))
+                    .collect()
+            };
+            let proj: Vec<f32> = if tie_mode {
+                vec![1.0; nq * ih]
+            } else {
+                (0..nq * ih).map(|_| next()).collect()
+            };
+
+            let q_buf = emu.alloc(0, (q.len() * 2).next_multiple_of(4096)).unwrap();
+            let kv_k = (k.len() * 2).next_multiple_of(4096);
+            let kv_v = (v.len() * 2).next_multiple_of(4096);
+            let kv_ik = (ik.len() * 2).next_multiple_of(4096);
+            let kv_buf = emu.alloc(0, kv_k + kv_v + kv_ik).unwrap();
+            let iq_b = (iq.len() * 2).next_multiple_of(4096);
+            let pr_b = (proj.len() * 4 + 128).next_multiple_of(4096);
+            let idx_buf = emu.alloc(0, iq_b + pr_b).unwrap();
+            let o_buf = emu.alloc(0, (q.len() * 2).next_multiple_of(4096)).unwrap();
+
+            let write_u16 = |buf: &Buf, off: usize, vals: &[u16]| unsafe {
+                for (i, &val) in vals.iter().enumerate() {
+                    let le = val.to_le_bytes();
+                    std::ptr::copy_nonoverlapping(le.as_ptr(), buf.ptr.add(off + i * 2), 2);
+                }
+            };
+            write_u16(&q_buf, 0, &q);
+            write_u16(&kv_buf, 0, &k);
+            write_u16(&kv_buf, kv_k, &v);
+            write_u16(&kv_buf, kv_k + kv_v, &ik);
+            write_u16(&idx_buf, 0, &iq);
+            unsafe {
+                for (i, &val) in proj.iter().enumerate() {
+                    let le = val.to_le_bytes();
+                    std::ptr::copy_nonoverlapping(le.as_ptr(), idx_buf.ptr.add(iq_b + i * 4), 4);
+                }
+            }
+            let params = DsaParams {
+                q_slot: q_buf.slot,
+                q_off: 0,
+                kv_slot: kv_buf.slot,
+                k_off: 0,
+                v_off: kv_k as u32,
+                idxk_off: (kv_k + kv_v) as u32,
+                idx_slot: idx_buf.slot,
+                idxq_off: 0,
+                proj_off: iq_b as u32,
+                o_slot: o_buf.slot,
+                o_off: 0,
+                nq: nq as u32,
+                nkv: nkv as u32,
+                q_pos0: q_pos0 as u32,
+                top_k: DSA_TOPK,
+                flags: crate::DsaFlags::CAUSAL,
+            };
+            emu.dsa(0, &params).unwrap();
+            let got: Vec<u16> = (0..nq * hq * dim)
+                .map(|i| unsafe {
+                    u16::from_le_bytes([*o_buf.ptr.add(i * 2), *o_buf.ptr.add(i * 2 + 1)])
+                })
+                .collect();
+            let want = dsa_ref_f64(&q, &k, &v, &ik, &iq, &proj, nq, nkv, q_pos0);
+            let max_abs = got
+                .iter()
+                .zip(want.iter())
+                .map(|(g, &w)| (half_to_f32(*g) as f64 - w).abs())
+                .fold(0.0f64, f64::max);
+            assert!(
+                max_abs < 0.01,
+                "streaming DSA mismatch ({nq},{nkv},{q_pos0}): max_abs={max_abs}"
+            );
+            emu.free_last(o_buf).unwrap();
+            emu.free_last(idx_buf).unwrap();
+            emu.free_last(kv_buf).unwrap();
+            emu.free_last(q_buf).unwrap();
+        }
+    }
+
+    #[test]
     fn dsa_emu_invalid_args_rejected() {
         let mut legacy = Emu::with_moe_caps(8 << 20, 1, CAP_BATCH);
         assert!(!legacy.supports_dsa());
@@ -7400,6 +7534,8 @@ mod tests {
         assert!(legacy.dsa(0, &base_legacy).is_err());
 
         let mut emu = Emu::with_moe_caps(8 << 20, 1, CAP_DSA | CAP_BATCH | crate::CAP_FULL_PASS);
+        assert!(emu.supports_dsa());
+        assert!(!emu.supports_dsa_stream());
         let q_buf = emu.alloc(0, 16 * 1024).unwrap();
         let kv_buf = emu.alloc(0, 16 * 1024).unwrap();
         let idx_buf = emu.alloc(0, 4096).unwrap();
@@ -7426,6 +7562,15 @@ mod tests {
         assert!(emu.dsa(1, &valid).is_err());
         assert!(emu.dsa(0, &DsaParams { nq: 0, ..valid }).is_err());
         assert!(emu.dsa(0, &DsaParams { nkv: 4097, ..valid }).is_err());
+        assert!(emu
+            .dsa(
+                0,
+                &DsaParams {
+                    nkv: crate::DSA_STREAM_MAX_N + 1,
+                    ..valid
+                }
+            )
+            .is_err());
         assert!(emu.dsa(0, &DsaParams { q_pos0: 8, ..valid }).is_err());
         assert!(emu
             .dsa(
