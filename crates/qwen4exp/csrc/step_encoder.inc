@@ -553,10 +553,7 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
         }
         // Layer zero never binds emb. On the same tracked queue, submit
         // it before draining host I/O and dequantizing into shared memory.
-        static const bool async=[] {
-            auto v=std::getenv("OXE_METAL_PLE_ASYNC_L0");
-            return v && !strcmp(v,"1");
-        }();
+        static const bool async=step_async_l0(std::getenv("OXE_METAL_PLE_ASYNC_L0"));
         unsigned split=step_split_layer(async,in.table!=nullptr,s.warmed || s.resident);
         id<MTLCommandBuffer> prefix=nil;
         double wait=0,submit=0,commit_ms=0;

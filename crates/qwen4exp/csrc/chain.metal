@@ -303,6 +303,7 @@ kernel void qsa_cache(device const float *x,device QsaBlock *cache,device half *
 kernel void qsa_cache_self(device const float *x,device QsaBlock *cache,device half *prompt,
                            uint row [[threadgroup_position_in_grid]],uint lane [[thread_index_in_simdgroup]]) {
     uint i=row*32+lane;
+    // Write reconstructed FP16 directly to QSA scratch once per element.
     prompt[i]=qsa_append(x[i],cache,row,lane);
 }
 kernel void qsa_gate(device float *y,device const float *full,uint i [[thread_position_in_grid]]) {
@@ -442,12 +443,9 @@ template [[host_name("qsa_indices")]] kernel void qsa_indices<16>(
 template [[host_name("qsa_indices_long")]] kernel void qsa_indices<24>(
     device const float4 *,device const half4 *,device uint *,device uint *,constant uint &,uint,uint);
 
-#ifdef M3_LAB
 // 8192 pools exactly fill the dead wide slice (8192 uints per row).
 template [[host_name("qsa_indices_32k")]] kernel void qsa_indices<32>(
     device const float4 *,device const half4 *,device uint *,device uint *,constant uint &,uint,uint);
-
-#endif
 
 // Two independent Q8_0 projections with the same 2048-wide input.
 // Fold the second set of 512 output channels into the dispatch X axis.

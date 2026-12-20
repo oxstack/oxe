@@ -4004,7 +4004,7 @@ margin_bytes = 1
             ("OXE_NEMO_MXFP4_HOT_UNPACKED_SLOTS", "128"),
             ("OXE_NEMO_W1_SIGMA_PRUNE", "3.5"),
             ("OXE_NEMO_STQ_PATH", "/models/custom.oxstq"),
-            ("OXE_METAL_PLE_ASYNC_L0", "1"),
+            ("OXE_METAL_PLE_ASYNC_L0", "off"),
             ("OXE_METAL_HEAD_EARLY_STOP", "1"),
             ("OXE_QWEN4_PLE_PERSIST_CACHE_MB", "256"),
             ("OXE_QWEN4_STQ", "off"),

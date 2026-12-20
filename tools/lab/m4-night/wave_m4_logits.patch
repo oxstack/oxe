@@ -48,7 +48,7 @@
 +++ b/tools/lab/m4-night/wave_m3.py
 @@ -100,4 +100,7 @@
              for case in prompts:
-                 row = measure(*case, sampled)
+                 row = measure_case(*case, sampled)
 +                probe = Path(home) / "probe.bin"
 +                if probe.exists():
 +                    probe.rename(args.out / (label+"-"+row["case"]+".bin"))

@@ -11,6 +11,9 @@
 #include "../csrc/step_policy.h"
 
 static void check_step_policy() {
+    static_assert(step_async_l0(nullptr) && step_async_l0("1"));
+    static_assert(!step_async_l0("0") && !step_async_l0("off"));
+    static_assert(!step_async_l0("") && !step_async_l0("10"));
     assert(step_split_layer(true,false,true)==1);
     assert(step_split_layer(true,false,false)==1);
     assert(step_split_layer(true,true,true)==3);
@@ -116,6 +119,18 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
             assert(!memcmp(cache.contents,baseline.contents,cache.length));
             assert(!memcmp(current.contents,prior.contents,current.length));
             assert(memcmp(current.contents,original.contents,current.length));
+            // Independently decode the wire bytes. A shared mistake in
+            // qsa_restore would also affect the prefix dispatch above.
+            auto bytes=static_cast<const int8_t *>(cache.contents);
+            auto staged=static_cast<const __fp16 *>(current.contents);
+            for(unsigned block=0;block<blocks;++block) {
+                __fp16 scale;
+                memcpy(&scale,bytes+34*block,sizeof(scale));
+                for(unsigned lane=0;lane<32;++lane) {
+                    __fp16 expected=float(bytes[34*block+2+lane])*float(scale);
+                    assert(!memcmp(&expected,staged+32*block+lane,sizeof(expected)));
+                }
+            }
         }
         // Prefill must preserve all 256 router scores, including partial
         // four-token tiles. Guard the first row beyond the logical extent.

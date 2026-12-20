@@ -61,15 +61,11 @@ constexpr bool long_enabled(const char *opt) {
     return !opt || (opt[0]=='1' && opt[1]=='\0');
 }
 bool q8_self() {
-#if M3_LAB
     static const bool enabled=[] {
         const char *opt=std::getenv("OXE_METAL_KV_Q8_SELF");
         return opt && long_enabled(opt);
     }();
     return enabled;
-#else
-    return false;
-#endif
 }
 constexpr unsigned chain_rows(const char *opt, unsigned long long budget) {
     if(!long_enabled(opt) || budget<(32ull<<30)) return 6144u;
@@ -95,7 +91,6 @@ extern "C" unsigned fg_metal_chain_limit() {
         if(!long_enabled(opt)) return 6144u;
         @autoreleasepool {
             auto dev=MTLCreateSystemDefaultDevice();
-#if M3_LAB
             auto enabled=[](const char *name) {
                 const char *s=std::getenv(name);
                 return s && long_enabled(s);
@@ -104,7 +99,6 @@ extern "C" unsigned fg_metal_chain_limit() {
             if(dev.recommendedMaxWorkingSetSize>=(35ull<<30) &&
                (q8_self() || enabled("OXE_METAL_LONG_CHAIN_SEGMENT") || enabled("OXE_TURN_STATE_LADDER")))
                 return 32768u;
-#endif
             return chain_rows(opt,dev.recommendedMaxWorkingSetSize);
         }
     }();
@@ -293,9 +287,10 @@ extern "C" bool fg_metal_chain(RecurrentLayer *layers,unsigned count,unsigned ro
         if (@available(macOS 12.0, *)) {
             // Preserve the existing Q4_K_S overlap schedule. Low-bit
             // expert chains keep the recurrent Z projection on Metal.
-            // SGEMM takes FP32 inputs while the Metal panels round both
-            // operands to half. Keep Z on one path across ladder splits.
-            bool overlap=rows>=768 && !q8_self();
+            // SGEMM consumes FP32 inputs, Metal consumes half panels. Use
+            // the same overlap path for full ladder rungs and large chunks.
+            // A common short tail still takes the Metal path.
+            bool overlap=rows>=(q8_self() ? 512u : 768u);
             for(unsigned l=0;l<count;++l) {
                 auto &a=layers[l];
                 if(a.experts.down_format!=5 || (!a.query && a.z->type!=GGML_TYPE_Q8_0))
