@@ -108,16 +108,25 @@ fn stq_path(checkpoint: &Path, explicit: Option<PathBuf>) -> Result<Option<PathB
         }
         return Ok(Some(path));
     }
-    let sibling = if checkpoint.is_dir() {
-        checkpoint.join("model.oxstq")
+    let candidates = if checkpoint.is_dir() {
+        [
+            checkpoint.join("model.oxq2h"),
+            checkpoint.join("model.oxstq"),
+        ]
     } else {
-        checkpoint.with_extension("oxstq")
+        [
+            checkpoint.with_extension("oxq2h"),
+            checkpoint.with_extension("oxstq"),
+        ]
     };
-    match sibling.symlink_metadata() {
-        Ok(_) => Ok(Some(sibling)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(EngineError(format!("Nano STQ {}: {e}", sibling.display()))),
+    for sibling in candidates {
+        match sibling.symlink_metadata() {
+            Ok(_) => return Ok(Some(sibling)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(EngineError(format!("Nano STQ {}: {e}", sibling.display()))),
+        }
     }
+    Ok(None)
 }
 
 pub struct Nano {

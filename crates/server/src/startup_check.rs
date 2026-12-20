@@ -226,6 +226,7 @@ const KNOWN: &[(&str, Kind)] = &[
             "q45_had",
             "q45_had_v",
             "q4_had_head",
+            "all_q4_head_q5",
         ]),
     ),
     (
@@ -248,11 +249,11 @@ const KNOWN: &[(&str, Kind)] = &[
         Kind::Check(|v| {
             if std::path::Path::new(v)
                 .extension()
-                .is_some_and(|s| s == "oxstq")
+                .is_some_and(|s| s == "oxstq" || s == "oxq2h")
             {
                 Ok(())
             } else {
-                Err("expected a .oxstq path".into())
+                Err("expected a .oxq2h or .oxstq path".into())
             }
         }),
     ),
@@ -967,6 +968,8 @@ fn nano_accelerator_settings() {
     assert_eq!(check("OXE_NEMO_STQ_PATH", ""), 1);
     assert_eq!(check("OXE_NEMO_STQ_PATH", "model.oxqstq"), 1);
     assert_eq!(check("OXE_NEMO_STQ_PATH", "/models/custom.oxstq"), 0);
+    assert_eq!(check("OXE_NEMO_STQ_PATH", "/models/custom.oxq2h"), 0);
+    assert_eq!(check("OXE_NEMO_DENSE_QUANT", "all_q4_head_q5"), 0);
     assert_eq!(check("OXE_NEMO_ONLINE_DISTILL_SAVE", "relative"), 1);
     assert_eq!(check("OXE_NEMO_ONLINE_DISTILL", "true"), 1);
     assert_eq!(check("OXE_QWEN4_ONLINE_DISTILL", "auto"), 0);

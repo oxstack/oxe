@@ -274,6 +274,7 @@ pub(crate) enum DenseQuantMode {
     Q45Had,
     Q45HadV,
     Q4HadK,
+    AllQ4HeadQ5,
 }
 
 impl DenseQuantMode {
@@ -287,6 +288,7 @@ impl DenseQuantMode {
             Self::Q45Had => "q45_had",
             Self::Q45HadV => "q45_had_v",
             Self::Q4HadK => "q4_had_k",
+            Self::AllQ4HeadQ5 => "all_q4_head_q5",
         }
     }
 }
@@ -312,6 +314,10 @@ impl DenseQuantMode {
         match self {
             Self::Bf16 => Native,
             Self::Q8 => protected,
+            Self::AllQ4HeadQ5 => match key {
+                "output" => Q5Had,
+                _ => Rotated,
+            },
             Self::Q4Had
             | Self::Q4HadAgg
             | Self::Q45Had
@@ -1795,7 +1801,8 @@ fn dense_mode(value: Option<&str>) -> Result<DenseQuantMode> {
         Some("q45_had") => Ok(DenseQuantMode::Q45Had),
         Some("q45_had_v") => Ok(DenseQuantMode::Q45HadV),
         Some("q4_had_k") => Ok(DenseQuantMode::Q4HadK),
-        _ => Err("expected OXE_NEMO_DENSE_QUANT=bf16|q8_0|q4_had|q4_had_agg|q4_had_k|q45_had|q45_had_v|q4_had_head".into()),
+        Some("all_q4_head_q5") => Ok(DenseQuantMode::AllQ4HeadQ5),
+        _ => Err("expected OXE_NEMO_DENSE_QUANT=bf16|q8_0|q4_had|q4_had_agg|q4_had_k|q45_had|q45_had_v|q4_had_head|all_q4_head_q5".into()),
     }
 }
 
@@ -2070,6 +2077,33 @@ fn q4_policy() {
         );
         assert_eq!(
             mode.policy("attn_output", Mixer::Gdp, Kind::Bfloat, 8),
+            Native
+        );
+    }
+    assert_eq!(dense_mode(Some("all_q4_head_q5")).unwrap(), AllQ4HeadQ5);
+    assert_eq!(
+        AllQ4HeadQ5.policy("output", Mixer::Gdp, Kind::Bfloat, 3072),
+        Q5Had
+    );
+    for key in [
+        "attn_q",
+        "attn_k",
+        "attn_v",
+        "ffn_latent_down",
+        "ffn_up_shexp",
+    ] {
+        assert_eq!(
+            AllQ4HeadQ5.policy(key, Mixer::Dsa, Kind::Bfloat, 3072),
+            Rotated
+        );
+        assert_eq!(
+            AllQ4HeadQ5.policy(key, Mixer::Gdp, Kind::Bfloat, 3072),
+            Rotated
+        );
+    }
+    for key in ["token_embd", "ffn_gate_inp", "ssm_alpha", "ssm_beta"] {
+        assert_eq!(
+            AllQ4HeadQ5.policy(key, Mixer::Gdp, Kind::Bfloat, 3072),
             Native
         );
     }

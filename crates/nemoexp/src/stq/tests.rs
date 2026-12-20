@@ -412,6 +412,7 @@ impl Store {
         file.write_all(&bytes).unwrap();
         let hash = *blake3::hash(&bytes).as_bytes();
         Self {
+            vq: None,
             file,
             entries: (0..count)
                 .map(|_| {

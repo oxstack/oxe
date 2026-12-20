@@ -556,7 +556,7 @@ impl NemoSession {
             0,
         )
     }
-    /// Explicit local OXSTQ1 or OXSTQ2 session. The checkpoint still supplies every dense tensor.
+    /// Explicit local OXSTQ1, OXSTQ2, or OXQ2H session. The checkpoint still supplies every dense tensor.
     pub fn open_stq(path: &Path, pack: &Path, ctx: usize, available: u64) -> Result<Self> {
         let pool = pool(&[])?;
         let workers = pool
@@ -611,6 +611,12 @@ impl NemoSession {
             cache.decode.reserve_stq(s);
         }
         cache.stq = stq;
+        if let Some(store) = &mut cache.stq {
+            if store.is_vq() {
+                let (store, arena) = cache.stq_ring();
+                store.preload_if_full(arena)?;
+            }
+        }
         cache.attn_prefetch = attn_prefetch_mode(std::env::var("OXE_NEMO_ATTN_PREFETCH"))?;
         cache.trunk_experts = plan
             .blocks

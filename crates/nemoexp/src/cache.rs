@@ -666,11 +666,17 @@ impl Cache {
             }
             let mapping = MmapMut::map_anon(slots.checked_mul(slot).ok_or("STQ arena overflow")?)
                 .map_err(|e| e.to_string())?;
+            #[cfg(target_os = "linux")]
+            let _ = mapping.advise(memmap2::Advice::HugePage);
             self.shrink(self.capacity - slots)?;
             self.fast_ring.as_mut().unwrap().mapping = Some(mapping);
         }
         let ring = self.fast_ring.as_mut().unwrap();
-        Ok((&mut ring.store, ring.mapping.as_deref_mut().unwrap()))
+        let arena = ring.mapping.as_deref_mut().unwrap();
+        if ring.store.is_vq() {
+            ring.store.preload_if_full(arena)?;
+        }
+        Ok((&mut ring.store, arena))
     }
     fn stq_exceeds_budget(&self) -> bool {
         if let Some(store) = &self.stq {

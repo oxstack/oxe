@@ -936,10 +936,12 @@ type Job<'a> = (Rate, usize, &'a [usize]);
 // Includes the index, FIFO, single-token scratch and router buffers.
 // Each additional panel is at most 188 KiB plus its vector headers.
 pub(crate) fn reserve(workers: usize, tokens: usize) -> u64 {
-    (4 << 20) + (workers * (192 << 10) + tokens * 10 * (4 * NANO.latent + 8)) as u64
+    (4 << 20).max(crate::vq::reserve(0, 0))
+        + (workers * (192 << 10) + tokens * 10 * (4 * NANO.latent + 8)) as u64
 }
 
 pub(crate) struct Store {
+    vq: Option<Box<crate::vq::VqStore>>,
     file: File,
     entries: Vec<Option<Entry>>,
     scratch: Scratch,
@@ -983,6 +985,29 @@ impl Store {
         workers: usize,
         tokens: usize,
     ) -> Result<(Self, [u8; 32])> {
+        if crate::vq::is_oxq2h(path) {
+            let (vq, checksum) = crate::vq::VqStore::validated(path, plan, workers, tokens)?;
+            let file = File::open(path).map_err(io_error)?;
+            return Ok((
+                Self {
+                    vq: Some(Box::new(vq)),
+                    file,
+                    entries: Vec::new(),
+                    scratch: Scratch::default(),
+                    sparse: true,
+                    order: Vec::new(),
+                    workers: Vec::new(),
+                    ring: std::collections::VecDeque::new(),
+                    refs: Vec::new(),
+                    cursor: 0,
+                    used: 0,
+                    written: 0,
+                    mean: 0,
+                    count: 0,
+                },
+                checksum,
+            ));
+        }
         let mut file = File::open(path).map_err(io_error)?;
         let count = keys(plan).count();
         let mut h = vec![0; index_bytes(count) - 32];
@@ -1029,6 +1054,7 @@ impl Store {
         scratch.outputs.resize(tokens * 10 * NANO.latent, 0.);
         Ok((
             Self {
+                vq: None,
                 file,
                 entries,
                 scratch,
@@ -1054,23 +1080,51 @@ impl Store {
             checksum,
         ))
     }
+    pub(crate) fn is_vq(&self) -> bool {
+        self.vq.is_some()
+    }
+    pub(crate) fn preload_if_full(&mut self, arena: &mut [u8]) -> Result<()> {
+        if let Some(vq) = &mut self.vq {
+            return vq.ensure_full_resident(arena);
+        }
+        Ok(())
+    }
     pub(crate) fn payload_bytes(&self) -> usize {
+        if let Some(vq) = &self.vq {
+            return vq.payload_bytes();
+        }
         self.mean * self.count
     }
     pub(crate) fn capacity(&self, bytes: usize) -> usize {
+        if let Some(vq) = &self.vq {
+            return vq.capacity(bytes);
+        }
         (bytes / self.mean).min(self.count)
     }
     pub(crate) fn unused(&self, bytes: usize) -> u64 {
+        if let Some(vq) = &self.vq {
+            return vq.unused(bytes);
+        }
         (bytes.min(self.payload_bytes()) - self.used) as u64
     }
     pub(crate) fn uncommitted(&self, bytes: usize) -> u64 {
+        if let Some(vq) = &self.vq {
+            return vq.uncommitted(bytes);
+        }
         bytes.min(self.payload_bytes()).saturating_sub(self.written) as u64
     }
     pub(crate) fn resize(&mut self, bytes: usize) {
+        if let Some(vq) = &mut self.vq {
+            vq.resize(bytes);
+            return;
+        }
         self.written = self.written.min(bytes);
         self.clear();
     }
     pub(crate) fn stats(&self, bytes: usize) -> String {
+        if let Some(vq) = &self.vq {
+            return vq.stats(bytes);
+        }
         format!(" stq_format={} stq_arena_bytes={bytes} stq_capacity_estimate={} stq_resident={} stq_used_bytes={} stq_written_bytes={}",
             if self.sparse {"oxstq2"} else {"oxstq1"}, self.capacity(bytes), self.ring.len(), self.used, self.written)
     }
@@ -1115,6 +1169,9 @@ impl Store {
     }
 
     pub(crate) fn is_resident(&self, block: usize, id: usize) -> bool {
+        if let Some(vq) = &self.vq {
+            return vq.is_resident(block, id);
+        }
         self.entries
             .get(block * NANO.experts + id)
             .and_then(|e| e.as_ref())
@@ -1123,6 +1180,9 @@ impl Store {
 
     // Advisory only. Never advance CLOCK or publish unverified records.
     pub(crate) fn advise(&self, block: usize, ids: &[usize]) -> u64 {
+        if let Some(vq) = &self.vq {
+            return vq.advise(block, ids);
+        }
         #[cfg(target_os = "linux")]
         {
             use std::os::fd::AsRawFd;
@@ -1384,6 +1444,9 @@ impl Store {
         stats: &mut crate::stats::Stats,
         cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<()> {
+        if let Some(vq) = &mut self.vq {
+            return vq.run(arena, block, ids, weights, latent, sum, stats, cancel);
+        }
         crate::graph::check_cancel(cancel)?;
         let count = latent.len() * 10;
         if count > self.scratch.outputs.len() / NANO.latent {

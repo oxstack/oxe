@@ -4675,6 +4675,28 @@ pub fn mini_stq_engine(path: &Path, format: crate::stq::Format) -> Engine {
     .unwrap()
 }
 
+pub fn mini_vq_engine(path: &Path) -> Engine {
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    let (files, desc) = weights::Files::open(dir.path()).unwrap();
+    let mut plan = files.plan(&desc, S, true, Bf16).unwrap();
+    let mut routed = false;
+    for (block, w) in &mut plan.blocks[..40] {
+        if block.ffn == Ffn::Moe {
+            if routed {
+                block.ffn = Ffn::None;
+                w.experts.clear();
+            }
+            routed = true;
+        }
+    }
+    crate::vq::write_mini_pack(path, &plan);
+    Engine::new((plan, 256), S, 32, 3, pool(&[]).unwrap(), false, || {
+        Some(u64::MAX)
+    })
+    .unwrap()
+}
+
 #[cfg(test)]
 pub(crate) fn stq_survey() -> (Plan, serde_json::Value) {
     let dir = tempfile::tempdir().unwrap();
