@@ -253,9 +253,13 @@ fn decode_hvx_empty_base_and_speculative_path_consistency() {
     let list = &[(0, "attn_q", 64, 64)];
     let mut rt =
         crate::hmx::HmxRuntime::open_with_caps(true, policy, list, oxn::CAP_NEMO_GDP).unwrap();
-    rt.gdp_hvx = true;
+    rt.gdp_hvx = crate::hmx::gdp::Mode::Auto;
     let slot = crate::hmx::Slot::new(rt, None, s).unwrap();
-    let layer = crate::hmx::Layer(&slot, 0).for_gdp(s).unwrap();
+    let layer = crate::hmx::Layer(&slot, 0);
+    for rows in [1, 4, 8, 16, 17, 64, 512] {
+        assert_eq!(layer.for_gdp(s, rows).is_some(), rows <= 16);
+    }
+    let layer = layer.for_gdp(s, 8).unwrap();
     let mut stats = Stats::default();
     let mut heads = Row::new();
 
