@@ -4788,11 +4788,16 @@ fn attn_prefetch_auto_gate() {
 fn attn_prefetch_stq_bits() {
     use crate::stq::Format;
     for format in [Format::Stq1, Format::Stq2] {
-        let run = |mode| {
-            let dir = tempfile::tempdir().unwrap();
-            let path = dir.path().join("mini.stq");
-            let mut e = mini_stq_engine(&path, format);
-            e.attach_fast_stq(&path).unwrap();
+        // Keep the exact same checkpoint identity across runs. Release
+        // the ring between modes so each starts with ten cold records.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mini.stq");
+        let mut e = mini_stq_engine(&path, format);
+        e.attach_fast_stq(&path).unwrap();
+        let mut run = |mode| {
+            e.reset();
+            e.release_fast_stq_ring().unwrap();
+            e.begin_request();
             e.set_fast_stq_decode(true);
             e.graph.shared.lock().unwrap().cache.attn_prefetch = mode;
             let out = bits(&e.decode(1).unwrap());
@@ -4803,7 +4808,14 @@ fn attn_prefetch_stq_bits() {
                 if mode == Mode::On { 10 } else { 0 }
             );
             assert_eq!(s.attn_prefetch_hits, s.attn_prefetch_submitted);
-            (out, checkpoint(&e))
+            let saved = checkpoint(&e);
+            e.reset();
+            e.begin_request();
+            e.set_fast_stq_decode(true);
+            assert_eq!(bits(&e.decode(1).unwrap()), out);
+            assert_eq!(e.graph.stats.stq_misses, 0);
+            assert_eq!(e.graph.stats.attn_prefetch_submitted, 0);
+            (out, saved)
         };
         let baseline = run(Mode::Off);
         for mode in [Mode::Auto, Mode::On] {
