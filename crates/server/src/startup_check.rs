@@ -160,6 +160,7 @@ enum Kind {
     Word(&'static [&'static str]),
     /// checked by a function (the engine's own parser); the error text is the function's reason
     Check(fn(&str) -> Result<(), String>),
+    NonnegativeF32,
     /// a positive finite number
     PosFloat,
     /// presence matters (or a path / free text): not validated
@@ -271,6 +272,12 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_QWEN4_VTCM_DRAFTER", VTCM_PACK),
     ("OXE_NEMO_HMX_DSA", Kind::Bool01),
     ("OXE_NEMO_SPIN_POOL", Kind::Bool01),
+    ("OXE_NEMO_MXFP4_ZIP", Kind::Bool01),
+    (
+        "OXE_NEMO_MXFP4_HOT_UNPACKED_SLOTS",
+        Kind::Uint(0, usize::MAX as u64),
+    ),
+    ("OXE_NEMO_W1_SIGMA_PRUNE", Kind::NonnegativeF32),
     ("OXE_NEMO_REGISTERED_IO", Kind::Bool01),
     ("OXE_NEMO_GDP_PREFIX", Kind::Bool01),
     ("OXE_NEMO_MTP_MAX_DEPTH", Kind::Uint(1, 7)),
@@ -734,6 +741,10 @@ fn check_one(name: &str, kind: Kind, v: &str) -> Result<serde_json::Value, Strin
         Kind::Check(f) => f(t)
             .map(|()| J::String(t.to_string()))
             .map_err(|e| format!("{name}={v:?}: {e}")),
+        Kind::NonnegativeF32 => match t.parse::<f32>() {
+            Ok(x) if x.is_finite() && x >= 0. => Ok(J::from(x)),
+            _ => Err(format!("{name}={v:?}: expected finite nonnegative f32")),
+        },
         Kind::PosFloat => match t.parse::<f64>() {
             Ok(x) if x.is_finite() && x > 0.0 => Ok(J::from(x)),
             _ => Err(format!("{name}={v:?}: a positive number")),

@@ -26,7 +26,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json.workspace = true
 half = "2.7"
 rayon = "1.11"
-rustix = { version = "1.1", features = ["thread", "process"] }
+rustix = { version = "1.1", features = ["thread", "process", "param"] }
 memmap2.workspace = true
 libc.workspace = true
 blake3 = "1.8"
