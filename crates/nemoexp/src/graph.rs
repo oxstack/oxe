@@ -319,9 +319,41 @@ fn decay_project(state: &mut [f32], decay: f32, key: &[f32], out: &mut [f32]) {
         }
     }
 }
+#[cfg(nemo_graph_asm)]
+std::arch::global_asm!(include_str!("graph/reflect.S"), options(raw));
+
 fn reflect_project(state: &mut [f32], key: &[f32], diff: &[f32], next: &[f32], out: &mut [f32]) {
     if out.len() == 64 {
         let diff = &diff.as_chunks::<64>().0[0];
+        #[cfg(nemo_graph_asm)]
+        {
+            unsafe extern "C" {
+                fn nemo_reflect64(
+                    state: *mut f32,
+                    key: *const f32,
+                    diff: *const f32,
+                    next: *const f32,
+                    out: *mut f32,
+                    rows: usize,
+                );
+            }
+            let rows = (state.len() / 64).min(key.len()).min(next.len());
+            if rows != 0 {
+                // SAFETY: rows counts complete, disjoint state rows and available
+                // key pairs. Both diff and out span exactly 64 floats.
+                unsafe {
+                    nemo_reflect64(
+                        state.as_mut_ptr(),
+                        key.as_ptr(),
+                        diff.as_ptr(),
+                        next.as_ptr(),
+                        out.as_mut_ptr(),
+                        rows,
+                    );
+                }
+                return;
+            }
+        }
         let mut sums = [-0.; 64];
         for ((row, &k), &q) in state.as_chunks_mut::<64>().0.iter_mut().zip(key).zip(next) {
             for j in 0..64 {
@@ -337,6 +369,46 @@ fn reflect_project(state: &mut [f32], key: &[f32], diff: &[f32], next: &[f32], o
         for ((x, y), &d) in row.iter_mut().zip(&mut *out).zip(diff) {
             *x += d * k;
             *y += *x * q;
+        }
+    }
+}
+
+#[test]
+fn reflect_project_order_and_bounds() {
+    let mut seed = 39u32;
+    let mut sample = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        (seed as i32 as f32) * 1e-9
+    };
+    for (rows, nk, nq) in [
+        (0, 2, 2),
+        (1, 1, 1),
+        (17, 12, 17),
+        (64, 64, 31),
+        (128, 128, 128),
+    ] {
+        let mut state: Vec<_> = (0..rows * 64 + 3).map(|_| sample()).collect();
+        let key: Vec<_> = (0..nk).map(|_| sample()).collect();
+        let next: Vec<_> = (0..nq).map(|_| sample()).collect();
+        let mut diff: [f32; 64] = std::array::from_fn(|_| sample());
+        diff[..5].copy_from_slice(&[-0., 0., f32::from_bits(1), -f32::MIN_POSITIVE, 1.]);
+        let mut expected = state.clone();
+        for _ in 0..3 {
+            let mut out = [0.; 64];
+            reflect_project(&mut state, &key, &diff, &next, &mut out);
+            for j in 0..64 {
+                let mut sum = -0.0f32;
+                for i in 0..rows.min(nk).min(nq) {
+                    let x = &mut expected[i * 64 + j];
+                    *x += diff[j] * key[i];
+                    sum += *x * next[i];
+                }
+                assert_eq!(sum.to_bits(), out[j].to_bits());
+            }
+            assert!(expected
+                .iter()
+                .zip(&state)
+                .all(|(a, b)| a.to_bits() == b.to_bits()));
         }
     }
 }
