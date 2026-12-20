@@ -450,3 +450,399 @@ fn q4k() {
     }
     d.close().unwrap();
 }
+
+#[inline]
+fn f32_to_f16_bits(f: f32) -> u16 {
+    let x = f.to_bits();
+    let sign = ((x >> 16) & 0x8000) as u16;
+    let exp = ((x >> 23) & 0xff) as i32;
+    let man = x & 0x7f_ffff;
+    if exp == 0xff {
+        return sign | if man != 0 { 0x7e00 } else { 0x7c00 };
+    }
+    let e = exp - 127 + 15;
+    if e >= 31 {
+        return sign | 0x7c00;
+    }
+    if e <= 0 {
+        if e < -10 {
+            return sign;
+        }
+        let m = man | 0x80_0000;
+        let shift = (14 - e) as u32;
+        let mut hm = m >> shift;
+        let rem = m & ((1u32 << shift) - 1);
+        let half = 1u32 << (shift - 1);
+        if rem > half || (rem == half && hm & 1 != 0) {
+            hm += 1;
+        }
+        return sign | hm as u16;
+    }
+    let hm = man >> 13;
+    let rem = man & 0x1fff;
+    let mut h = sign | ((e as u16) << 10) | hm as u16;
+    if rem > 0x1000 || (rem == 0x1000 && hm & 1 != 0) {
+        h += 1;
+    }
+    h
+}
+
+#[test]
+#[ignore = "attended live CDSP v73 async doorbell overlap + stress benchmark"]
+fn async_stream_overlap_and_stress() {
+    let mut d = open();
+    assert!(d.supports_stream(), "skeleton lacks OXN_CAP_STREAM");
+    d.prefill_stream(true);
+    assert!(d.stream_ready(0), "stream ring not active");
+
+    let t = 128u32;
+    let k = 2048u32;
+    let o = 4096u32;
+    let x_bytes = (t * k * 2) as usize;
+    let w_bytes = (o * k * 2) as usize;
+    let y_bytes = (t * o * 2) as usize;
+    let x = d.alloc(0, x_bytes.next_multiple_of(4096)).unwrap();
+    let w = d.alloc(0, w_bytes.next_multiple_of(4096)).unwrap();
+    let y = d.alloc(0, y_bytes.next_multiple_of(4096)).unwrap();
+
+    // Populate deterministic finite FP16 inputs.
+    unsafe {
+        let xp = std::slice::from_raw_parts_mut(x.ptr.cast::<u16>(), (t * k) as usize);
+        let wp = std::slice::from_raw_parts_mut(w.ptr.cast::<u16>(), (o * k) as usize);
+        for (i, v) in xp.iter_mut().enumerate() {
+            let f = ((i % 97) as f32 - 48.0) * 0.015625;
+            *v = f32_to_f16_bits(f);
+        }
+        for (i, v) in wp.iter_mut().enumerate() {
+            let f = ((i % 89) as f32 - 44.0) * 0.0078125;
+            *v = f32_to_f16_bits(f);
+        }
+    }
+    let args = GemmArgs {
+        x_slot: x.slot,
+        w_slot: w.slot,
+        y_slot: y.slot,
+        t,
+        k,
+        o,
+        flags: crate::GF_YCOL,
+        ..Default::default()
+    };
+
+    // Warmup + synchronous 0-ULP reference output.
+    let ref_stats = d.gemm(0, &args).unwrap();
+    let y_ref = unsafe { std::slice::from_raw_parts(y.ptr, y_bytes).to_vec() };
+    println!(
+        "ref sync gemm {t}x{k}x{o}: wall={:.3}ms dsp_us={}",
+        ref_stats.wall_s * 1e3,
+        ref_stats.dsp_us
+    );
+
+    // Clear Y, run one async op, verify 0-ULP bit-identical output + single-flight refusal.
+    unsafe { std::ptr::write_bytes(y.ptr, 0, y_bytes) };
+    d.stream_submit_gemm(0, &args).unwrap();
+    assert!(!d.stream_ready(0), "ready must be false while in flight");
+    assert!(
+        d.stream_submit_gemm(0, &args).is_err(),
+        "single-flight must refuse concurrent second submit"
+    );
+    let _ = d.stream_wait_stats(0).unwrap();
+    assert!(d.stream_ready(0));
+    let y_async = unsafe { std::slice::from_raw_parts(y.ptr, y_bytes) };
+    assert_eq!(
+        y_async,
+        y_ref.as_slice(),
+        "async GEMM must be 0-ULP bit-identical"
+    );
+
+    // Measure pure async stream_submit dispatch latency across 200 back-to-back ops.
+    let mut submit_ns = Vec::with_capacity(200);
+    let mut dsp_us = Vec::with_capacity(200);
+    let mut poll_hits = 0usize;
+    for i in 0..200 {
+        let t0 = Instant::now();
+        d.stream_submit_gemm(0, &args).unwrap();
+        submit_ns.push(t0.elapsed().as_nanos());
+        // Poll once immediately to prove non-blocking, then wait.
+        let stats = if let Some(s) = d.stream_poll_stats(0).unwrap() {
+            poll_hits += 1;
+            s
+        } else {
+            d.stream_wait_stats(0).unwrap()
+        };
+        dsp_us.push(stats.dsp_us as u128);
+        if i == 100 {
+            // Exercise >50ms DSP idle timeout restart race.
+            std::thread::sleep(Duration::from_millis(80));
+        }
+    }
+    report("async_submit_ns", submit_ns, 1);
+    report("async_dsp_us", dsp_us, 1);
+    println!("stress 200 ops complete (immediate_poll_hits={poll_hits})");
+    let y_after = unsafe { std::slice::from_raw_parts(y.ptr, y_bytes) };
+    assert_eq!(
+        y_after,
+        y_ref.as_slice(),
+        "post-stress GEMM must be 0-ULP bit-identical"
+    );
+
+    // Measure real physical Hexagon v73 + 6-core Oryon CPU overlap!
+    let n_cpu = 6usize;
+    let m_cpu = 256usize;
+    let k_cpu = 256usize;
+    let a_cpu: Vec<f32> = (0..m_cpu * k_cpu)
+        .map(|i| ((i % 127) as f32 - 63.0) * 0.01)
+        .collect();
+    let b_cpu: Vec<f32> = (0..n_cpu * m_cpu * k_cpu)
+        .map(|i| ((i % 113) as f32 - 56.0) * 0.01)
+        .collect();
+    let cpu_work = |iters: usize| -> f32 {
+        std::thread::scope(|sc| {
+            let mut hs = Vec::with_capacity(n_cpu);
+            for tid in 0..n_cpu {
+                let a = &a_cpu;
+                let b = &b_cpu[tid * m_cpu * k_cpu..(tid + 1) * m_cpu * k_cpu];
+                hs.push(sc.spawn(move || {
+                    let mut acc = 0.0f32;
+                    for _ in 0..iters {
+                        for r in 0..m_cpu {
+                            let row_a = &a[r * k_cpu..(r + 1) * k_cpu];
+                            let row_b = &b[r * k_cpu..(r + 1) * k_cpu];
+                            let mut s = 0.0f32;
+                            for c in 0..k_cpu {
+                                s += row_a[c] * row_b[c];
+                            }
+                            acc += s;
+                        }
+                    }
+                    std::hint::black_box(acc)
+                }));
+            }
+            hs.into_iter().map(|h| h.join().unwrap()).sum()
+        })
+    };
+
+    // Calibrate CPU workload duration to roughly match T_dsp (~1-3ms).
+    let mut t_dsp_samples = Vec::with_capacity(15);
+    for _ in 0..15 {
+        let t0 = Instant::now();
+        d.stream_submit_gemm(0, &args).unwrap();
+        let _ = d.stream_wait_stats(0).unwrap();
+        t_dsp_samples.push(t0.elapsed().as_secs_f64() * 1e6);
+    }
+    t_dsp_samples.sort_by(f64::total_cmp);
+    let t_dsp_med = t_dsp_samples[t_dsp_samples.len() / 2];
+
+    let _ = cpu_work(2);
+    let tc0 = Instant::now();
+    let _ = cpu_work(4);
+    let cal_us = tc0.elapsed().as_secs_f64() * 1e6;
+    let iters = ((t_dsp_med / (cal_us / 4.0)).round() as usize).clamp(1, 200);
+
+    // Measure standalone CPU, standalone DSP (warm), and concurrent DSP+CPU!
+    let mut t_cpu_s = Vec::with_capacity(15);
+    let mut t_dsp_s = Vec::with_capacity(15);
+    let mut t_conc_s = Vec::with_capacity(15);
+    let mut submit_ov_ns = Vec::with_capacity(15);
+    for _ in 0..15 {
+        let c0 = Instant::now();
+        let _ = cpu_work(iters);
+        t_cpu_s.push(c0.elapsed().as_secs_f64() * 1e6);
+
+        let d0 = Instant::now();
+        d.stream_submit_gemm(0, &args).unwrap();
+        let _ = d.stream_wait_stats(0).unwrap();
+        t_dsp_s.push(d0.elapsed().as_secs_f64() * 1e6);
+
+        let o0 = Instant::now();
+        d.stream_submit_gemm(0, &args).unwrap();
+        submit_ov_ns.push(o0.elapsed().as_nanos());
+        let _ = cpu_work(iters);
+        let _ = d.stream_wait_stats(0).unwrap();
+        t_conc_s.push(o0.elapsed().as_secs_f64() * 1e6);
+    }
+    t_cpu_s.sort_by(f64::total_cmp);
+    t_dsp_s.sort_by(f64::total_cmp);
+    t_conc_s.sort_by(f64::total_cmp);
+    submit_ov_ns.sort_unstable();
+    let t_cpu = t_cpu_s[7];
+    let t_dsp = t_dsp_s[7];
+    let t_conc = t_conc_s[7];
+    let eff = ((t_dsp + t_cpu - t_conc) / t_dsp.min(t_cpu)) * 100.0;
+    println!(
+        "OVERLAP (6c Oryon + Hexagon v73 GEMM {t}x{k}x{o}, iters={iters}): \
+         submit_med={}ns T_dsp={t_dsp:.1}us T_cpu={t_cpu:.1}us T_seq={:.1}us T_conc={t_conc:.1}us overlap_eff={eff:.1}%",
+        submit_ov_ns[7],
+        t_dsp + t_cpu,
+    );
+    let y_ov = unsafe { std::slice::from_raw_parts(y.ptr, y_bytes) };
+    assert_eq!(
+        y_ov,
+        y_ref.as_slice(),
+        "overlapped GEMM must be 0-ULP bit-identical"
+    );
+    assert!(eff > 80.0, "overlap efficiency {eff:.1}% <= 80%");
+
+    d.prefill_stream(false);
+    d.close().unwrap();
+}
+
+#[test]
+#[ignore = "attended live CDSP v73 OXN_OP_VTCM_DRAFT stream vs FastRPC benchmark"]
+fn vtcm_draft_stream_and_preserve() {
+    use crate::vdraft::{
+        pack_matrix_f32, OxvdPack, VDRAFT_D, VDRAFT_MATRICES, VDRAFT_NORMS, VDRAFT_PAYLOAD_BYTES,
+        VDRAFT_TARGET_H_BYTES, VDRAFT_VOCAB,
+    };
+    let mut payload = vec![0u8; VDRAFT_PAYLOAD_BYTES];
+    let mut state: u32 = 0x9e37_79b9;
+    let mut next_f32 = || {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        ((state >> 8) as f32 / (1u32 << 24) as f32) * 2.0 - 1.0
+    };
+    for m in &VDRAFT_MATRICES {
+        let inv = 1.0 / (m.cols as f32).sqrt();
+        let mut w = vec![0.0f32; m.rows * m.cols];
+        for v in &mut w {
+            *v = next_f32() * inv;
+        }
+        let packed = pack_matrix_f32(&w, m.rows, m.cols).unwrap();
+        payload[m.weights_off..m.weights_off + packed.len()].copy_from_slice(&packed);
+    }
+    for n in 0..VDRAFT_NORMS {
+        let base = crate::vdraft::VDRAFT_PACKED_BYTES + n * VDRAFT_D * 4;
+        for i in 0..VDRAFT_D {
+            payload[base + i * 4..base + (i + 1) * 4].copy_from_slice(&1.0f32.to_le_bytes());
+        }
+    }
+    let mut vocab = [0u32; VDRAFT_VOCAB];
+    for (i, v) in vocab.iter_mut().enumerate() {
+        *v = i as u32;
+    }
+    let pack = OxvdPack::from_payload_and_vocab(&payload, vocab).unwrap();
+
+    let mut d = open();
+    assert!(d.has_vtcm_draft(), "skeleton lacks OXN_CAP_VTCM_DRAFT");
+    assert!(d.supports_stream(), "skeleton lacks OXN_CAP_STREAM");
+    let wbuf = d
+        .alloc(0, VDRAFT_PAYLOAD_BYTES.next_multiple_of(4096))
+        .unwrap();
+    let hbuf = d.alloc(0, 4096 * 2).unwrap();
+    let cbuf = d.alloc(0, 4096).unwrap();
+    unsafe {
+        std::ptr::copy_nonoverlapping(pack.payload.as_ptr(), wbuf.ptr, VDRAFT_PAYLOAD_BYTES);
+        let hp = std::slice::from_raw_parts_mut(hbuf.ptr.cast::<u16>(), VDRAFT_TARGET_H_BYTES / 2);
+        for (i, v) in hp.iter_mut().enumerate() {
+            *v = f32_to_f16_bits(((i % 53) as f32 - 26.0) * 0.03125);
+        }
+        // Single ECHO command in cbuf for ECHO-only batch preservation test.
+        let mut echo = [0u8; 64];
+        put(&mut echo, 0, 1);
+        put(&mut echo, 4, 3);
+        put(&mut echo, 8, 42);
+        std::ptr::copy_nonoverlapping(echo.as_ptr(), cbuf.ptr, 64);
+    }
+
+    let load = d
+        .vtcm_draft_load(
+            0,
+            wbuf.slot,
+            0,
+            VDRAFT_PAYLOAD_BYTES as u32,
+            Some(pack.checksum),
+        )
+        .unwrap();
+    println!(
+        "vdraft load: crc=0x{:08x} dsp_us={} wall={:.3}ms",
+        load.crc,
+        load.dsp_us,
+        load.wall_s * 1e3
+    );
+
+    // 1. ECHO-only batch must preserve the resident VTCM draft bank!
+    let echo_rsp = command(&mut d, 17, &[cbuf.slot, 0, 1, 0]);
+    assert_eq!(echo_rsp[7], 42);
+    let crc = d.vtcm_draft_crc(0).unwrap();
+    assert!(
+        crc.ok,
+        "ECHO-only batch must preserve resident VTCM draft bank!"
+    );
+    assert_eq!(crc.live_crc, pack.checksum);
+    println!(
+        "vdraft preserve after ECHO-only batch: OK (crc=0x{:08x})",
+        crc.live_crc
+    );
+
+    // 2. Benchmark 4-step draft via blocking FastRPC (prefill_stream=false).
+    d.prefill_stream(false);
+    let _ = d.vtcm_draft_reset_kv(0).unwrap();
+    let ref_step = d
+        .vtcm_draft_step(0, hbuf.slot, 0, VDRAFT_TARGET_H_BYTES as u32, 4, 7)
+        .unwrap();
+    let mut rpc_us = Vec::with_capacity(64);
+    let mut rpc_dsp = Vec::with_capacity(64);
+    for _ in 0..64 {
+        let _ = d.vtcm_draft_reset_kv(0).unwrap();
+        let t0 = Instant::now();
+        let st = d
+            .vtcm_draft_step(0, hbuf.slot, 0, VDRAFT_TARGET_H_BYTES as u32, 4, 7)
+            .unwrap();
+        rpc_us.push(t0.elapsed().as_nanos());
+        rpc_dsp.push(st.dsp_us as u128);
+        assert_eq!(st.tokens, ref_step.tokens);
+        assert_eq!(
+            st.logits.map(f32::to_bits),
+            ref_step.logits.map(f32::to_bits)
+        );
+    }
+
+    // 3. Benchmark 4-step draft via OXN_OP_STREAM doorbell (prefill_stream=true).
+    d.prefill_stream(true);
+    let _ = d.vtcm_draft_reset_kv(0).unwrap();
+    let warm = d
+        .vtcm_draft_step(0, hbuf.slot, 0, VDRAFT_TARGET_H_BYTES as u32, 4, 7)
+        .unwrap();
+    assert_eq!(warm.tokens, ref_step.tokens);
+    assert_eq!(
+        warm.logits.map(f32::to_bits),
+        ref_step.logits.map(f32::to_bits)
+    );
+    let mut stm_us = Vec::with_capacity(64);
+    let mut stm_dsp = Vec::with_capacity(64);
+    for _ in 0..64 {
+        let _ = d.vtcm_draft_reset_kv(0).unwrap();
+        let t0 = Instant::now();
+        let st = d
+            .vtcm_draft_step(0, hbuf.slot, 0, VDRAFT_TARGET_H_BYTES as u32, 4, 7)
+            .unwrap();
+        stm_us.push(t0.elapsed().as_nanos());
+        stm_dsp.push(st.dsp_us as u128);
+        assert_eq!(st.tokens, ref_step.tokens);
+        assert_eq!(
+            st.logits.map(f32::to_bits),
+            ref_step.logits.map(f32::to_bits)
+        );
+    }
+    report("vdraft_4step_fastrpc_ns", rpc_us, 1);
+    report("vdraft_4step_fastrpc_dsp_us", rpc_dsp, 1);
+    report("vdraft_4step_stream_ns", stm_us, 1);
+    report("vdraft_4step_stream_dsp_us", stm_dsp, 1);
+
+    // 4. Also test async submit/wait on OXN_VDRAFT_STEP with 0-ULP parity!
+    let _ = d.vtcm_draft_reset_kv(0).unwrap();
+    d.stream_submit_vtcm_draft_step(0, hbuf.slot, 0, VDRAFT_TARGET_H_BYTES as u32, 4, 7)
+        .unwrap();
+    let ast = d.stream_wait_vtcm_draft_step(0, 4).unwrap();
+    assert_eq!(ast.tokens, ref_step.tokens);
+    assert_eq!(
+        ast.logits.map(f32::to_bits),
+        ref_step.logits.map(f32::to_bits)
+    );
+    println!(
+        "vdraft async stream_submit/wait 4-step parity: EXACT (toks={:?})",
+        ast.tokens
+    );
+
+    d.prefill_stream(false);
+    d.close().unwrap();
+}

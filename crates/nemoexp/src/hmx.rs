@@ -341,6 +341,7 @@ impl HmxRuntime {
             flags: oxn::DsaFlags::CAUSAL,
         };
         let ctx = &mut self.ctx;
+        self.submit.mark_vtcm_evicted();
         let timing = self.submit.install(move || ctx.dsa(&params))?;
         // SAFETY: OUT has the checked length above and the RPC has completed.
         let out = unsafe { std::slice::from_raw_parts(o.ptr.cast::<f16>(), m * 4096) };
@@ -484,7 +485,10 @@ impl HmxRuntime {
         // has one output bank, so no tile may be read until submit returns.
         let (outputs, dsp) = if let Destination::Rows(rows) = &mut dst {
             let ((result, done), ()) = rayon::join(
-                || (submit(), Instant::now()),
+                || {
+                    self.submit.mark_vtcm_evicted();
+                    (submit(), Instant::now())
+                },
                 || {
                     **rows = (0..x.len())
                         .into_par_iter()
@@ -496,6 +500,7 @@ impl HmxRuntime {
             stats.hmx_marshal_ns += done.elapsed().as_nanos();
             result
         } else {
+            self.submit.mark_vtcm_evicted();
             submit()
         };
         stats.hmx_dsp_ns += u128::from(dsp) * 1000;
@@ -648,8 +653,15 @@ impl Submit {
     // Admission covers activation packing through output readback: the DSP
     // has a single shared bank. Release *inside* the staging pool so a caller
     // stealing the other branch during install can never wait on its own stack.
+    fn mark_vtcm_evicted(&self) {
+        let mut q = self.queue.lock().unwrap();
+        q.vtcm_evict_epoch = next_epoch();
+    }
     fn project<T: Send>(&self, priority: Priority, f: impl FnOnce() -> T + Send) -> T {
         self.admit(priority, true, move |_| f())
+    }
+    fn project_checked<T: Send>(&self, priority: Priority, f: impl FnOnce() -> T + Send) -> T {
+        self.admit(priority, false, move |_| f())
     }
     fn admit<T: Send>(
         &self,
@@ -764,7 +776,7 @@ impl Layer<'_> {
         proj: &Batch,
         stats: &mut Stats,
     ) -> Result<()> {
-        self.0.submit.project(Priority::High, move || {
+        self.0.submit.project_checked(Priority::High, move || {
             let mut rt = self.0.runtime.lock().map_err(|_| "HMX mutex poisoned")?;
             let result = rt.dsa_tile(kv, q, iq, proj, stats);
             if result.is_err() && rt.ctx.session_failed() {
@@ -787,7 +799,7 @@ impl Layer<'_> {
             // Latent projections and future expert work are fillers.
             _ => Priority::Normal,
         };
-        self.0.submit.project(priority, move || {
+        self.0.submit.project_checked(priority, move || {
             if FAILED.load(Ordering::Acquire) {
                 return Err("Nano HMX disabled after failure".into());
             }

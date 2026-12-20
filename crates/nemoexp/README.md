@@ -72,8 +72,8 @@ or disable profile replay and report the cache conditions.
 
 Set `OXE_NEMO_HMX_PREFILL=1` with `npu-device` for physical W8A8 execution,
 or use `emu` with `npu-prefill` for functional tests. CPU is the default.
-With `OXE_NEMO_PREFILL_BATCH=4096`, one routed expert sweep overlaps eight
-512-row mixer tiles by default, or four with `OXE_NEMO_MIXER_TILE=1024`.
+With `OXE_NEMO_PREFILL_BATCH=4096`, one routed expert sweep overlaps four
+1024-row mixer tiles by default, or eight with `OXE_NEMO_MIXER_TILE=512`.
 Tiles of at least 64 rows offload GDP Q/K/V, gate and
 output projections, dense/shared FFNs and both MoE latent projections.
 The BF16 router, smaller tails and decode stay on CPU.
