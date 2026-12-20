@@ -19,7 +19,23 @@ impl Prefix {
         self.resident.last().map_or(0, |p| p.1)
     }
 }
+// Private to one live slot. The root owns all KV pages through this
+// suffix. On a branch, discard the incomplete page before the next save.
+struct Turn {
+    suffix: Vec<u32>,
+    recurrent: Vec<u8>,
+    logits: Vec<f32>,
+}
+impl crate::hot_session::Point for Turn {
+    fn prefix(&self) -> &[u32] {
+        &self.suffix
+    }
+    fn bytes(&self) -> usize {
+        self.recurrent.capacity() + 4 * (self.logits.capacity() + self.suffix.capacity())
+    }
+}
 struct Root {
+    hot: crate::hot_session::HotSessionPool<Turn>,
     id: SlotId,
     prefix: Arc<Prefix>,
     recurrent: Vec<u8>,
@@ -67,6 +83,9 @@ impl Root {
     }
 }
 trait Graph {
+    fn recurrent_bytes(&self) -> usize;
+    fn capture(&self) -> Vec<u8>;
+    fn rewind(&mut self, pos: usize, recurrent: &[u8]) -> Result<()>;
     fn save(&mut self, r: &mut Root) -> Result<()>;
     fn load(&mut self, r: &Root) -> Result<()>;
     fn run(&mut self, tokens: &[i32], logits: &mut [f32]) -> Result<()>;
@@ -78,6 +97,7 @@ struct Coordinator<G> {
     current: Weak<AtomicBool>,
     context: usize,
     vocab: usize,
+    hot_per_slot: usize,
     limit: usize,
     poisoned: bool,
 }
@@ -101,6 +121,7 @@ impl<G: Graph> Coordinator<G> {
         let mut tail = Vec::with_capacity(room);
         tail.extend(suffix.iter().map(|&t| t as i32));
         self.roots.push(Root {
+            hot: crate::hot_session::HotSessionPool::new(self.hot_per_slot),
             id: id.clone(),
             prefix: self.prefix.clone(),
             recurrent: Vec::new(),
@@ -113,9 +134,57 @@ impl<G: Graph> Coordinator<G> {
         Ok(id)
     }
 
-    // Save only on a root change. A lone decoder stays resident.
-    fn dispatch(&mut self, i: usize, t: Option<u32>) -> Result<()> {
+    fn pin(&mut self, i: usize) {
+        let r = &mut self.roots[i];
+        if !r.hot.enabled() {
+            return;
+        }
+        let bytes = self
+            .graph
+            .recurrent_bytes()
+            .saturating_add(r.committed.saturating_add(r.logits.len()).saturating_mul(4));
+        if r.hot.prepare(r.committed, bytes) {
+            r.hot.put(Turn {
+                suffix: r.tail[..r.committed].iter().map(|&t| t as u32).collect(),
+                recurrent: self.graph.capture(),
+                logits: r.logits.clone(),
+            });
+        }
+    }
+
+    fn rewind(&mut self, id: &SlotId, suffix: &[u32]) -> Result<bool> {
+        if self.poisoned || !id.live() {
+            return Err(error("invalid Qwen4 rewind"));
+        }
+        let i = self
+            .roots
+            .iter()
+            .position(|r| r.matches(id))
+            .ok_or_else(|| error("foreign slot"))?;
+        let r = &self.roots[i];
+        if suffix.is_empty() || !r.ready() || r.hot.nearest(suffix) != suffix.len() {
+            return Ok(false);
+        }
         self.poisoned = true;
+        self.activate(i)?;
+        let r = &mut self.roots[i];
+        let point = r
+            .hot
+            .take(suffix)
+            .ok_or_else(|| error("changed Qwen4 checkpoint"))?;
+        r.committed = suffix.len();
+        r.tail.truncate(r.committed);
+        self.graph.rewind(r.pos(), &point.recurrent)?;
+        r.table.truncate((r.pos() - r.prefix.start()) / PAGE);
+        r.logits.copy_from_slice(&point.logits);
+        r.hot.put(point);
+        r.steps = 0;
+        self.poisoned = false;
+        Ok(true)
+    }
+
+    // Save only on a root change. A lone decoder stays resident.
+    fn activate(&mut self, i: usize) -> Result<()> {
         if self.current.as_ptr() != Arc::as_ptr(&self.roots[i].id.0) {
             if let Some(prev) = self
                 .roots
@@ -127,6 +196,12 @@ impl<G: Graph> Coordinator<G> {
             self.graph.load(&self.roots[i])?;
             self.current = Arc::downgrade(&self.roots[i].id.0);
         }
+        Ok(())
+    }
+
+    fn dispatch(&mut self, i: usize, t: Option<u32>) -> Result<()> {
+        self.poisoned = true;
+        self.activate(i)?;
         let r = &mut self.roots[i];
         if let Some(t) = t {
             r.tail.push(t as i32);
@@ -135,6 +210,9 @@ impl<G: Graph> Coordinator<G> {
         self.graph.run(&r.tail[r.committed..end], &mut r.logits)?;
         if r.id.live() {
             r.committed = end;
+            if t.is_none() && r.ready() {
+                self.pin(i);
+            }
         }
         self.poisoned = false;
         Ok(())
@@ -245,6 +323,18 @@ mod native {
     }
 
     impl Graph for Cpu {
+        fn recurrent_bytes(&self) -> usize {
+            self.engine.ctx.recurrent_bytes()
+        }
+        fn capture(&self) -> Vec<u8> {
+            self.engine.ctx.save_recurrent().1
+        }
+        fn rewind(&mut self, pos: usize, recurrent: &[u8]) -> Result<()> {
+            self.engine
+                .ctx
+                .restore_recurrent(pos, recurrent)
+                .map_err(EngineError)
+        }
         fn save(&mut self, r: &mut Root) -> Result<()> {
             let ctx = &self.engine.ctx;
             if ctx.save_recurrent_into(&mut r.recurrent) != r.pos() {
@@ -348,6 +438,8 @@ mod native {
                 current: Default::default(),
                 context,
                 vocab,
+                hot_per_slot: crate::hot_session::HotSessionPool::<Turn>::configured_bytes()
+                    / slots,
                 limit: slots,
 
                 poisoned: false,
@@ -361,6 +453,11 @@ mod native {
         /// one chunk, if any. Read newly committed rows with logits.
         pub fn tick(&mut self, inputs: &[(SlotId, u32)]) -> Result<Option<SlotId>> {
             self.0.tick(inputs)
+        }
+        /// Restore a completed prompt suffix on the same slot. A cancelled
+        /// ID stays retired. A miss leaves the live cursor untouched.
+        pub fn rewind(&mut self, id: &SlotId, suffix: &[u32]) -> Result<bool> {
+            self.0.rewind(id, suffix)
         }
         /// Absolute committed position, including the shared prompt.
         pub fn position(&self, id: &SlotId) -> Option<usize> {
@@ -406,6 +503,17 @@ mod tests {
         state.wrapping_mul(31).wrapping_add(t as u8)
     }
     impl Graph for Fixture {
+        fn recurrent_bytes(&self) -> usize {
+            1
+        }
+        fn capture(&self) -> Vec<u8> {
+            vec![self.state]
+        }
+        fn rewind(&mut self, pos: usize, recurrent: &[u8]) -> Result<()> {
+            self.kv.truncate(pos);
+            self.state = recurrent[0];
+            Ok(())
+        }
         fn save(&mut self, r: &mut Root) -> Result<()> {
             self.saves += 1;
             r.recurrent = vec![self.state];
@@ -458,9 +566,48 @@ mod tests {
             current: Weak::new(),
             context: 512,
             vocab: 256,
+            hot_per_slot: 0,
             limit: LIMIT,
             poisoned: false,
         }
+    }
+
+    #[test]
+    fn hot_rewind_slot() {
+        let mut c = batch();
+        c.hot_per_slot = 1 << 20;
+        let suffix = [3; 70];
+        let id = c.join(&suffix).unwrap();
+        c.tick(&[]).unwrap();
+        c.tick(&[]).unwrap();
+        let expected = c.roots[0].logits.clone();
+        let kv = c.graph.kv.clone();
+        let old = c.graph.state;
+        let peer = c.join(&[]).unwrap();
+        let mut times = vec![];
+        for _ in 0..17 {
+            c.tick(&[(peer.clone(), 4)]).unwrap();
+            c.tick(&[(id.clone(), 9)]).unwrap();
+            let peer_logits = c.roots[1].logits.clone();
+            assert!(!c.rewind(&id, &[8; 70]).unwrap());
+            let ptr = c.graph.kv.as_ptr();
+            let start = std::time::Instant::now();
+            assert!(c.rewind(&id, &suffix).unwrap());
+            times.push(start.elapsed());
+            assert_eq!(ptr, c.graph.kv.as_ptr());
+            assert_eq!(c.graph.kv, kv);
+            assert_eq!(c.graph.state, old);
+            assert_eq!(c.roots[0].logits, expected);
+            assert_eq!(c.roots[1].logits, peer_logits);
+        }
+        times.sort();
+        eprintln!(
+            "Qwen4 slot fixture median={:?} max={:?}",
+            times[8], times[16]
+        );
+        assert!(times[8] < std::time::Duration::from_millis(1));
+        id.cancel();
+        assert!(c.rewind(&id, &suffix).is_err());
     }
 
     #[test]

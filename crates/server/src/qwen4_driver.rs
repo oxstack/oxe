@@ -63,6 +63,22 @@ fn finish(slot: ActiveSlot, result: Result<bool, GenError>) {
     }
 }
 
+// A cancelled primary may have verified rows beyond what was emitted.
+// The cache still describes its prompt. Restore that exact cursor or reset.
+fn cancel_primary<E: Engine>(w: &mut Worker<E>, slot: &ActiveSlot) {
+    if slot.cache_live_synced
+        && slot.gp.cache_prompt
+        && !slot.gp.ephemeral
+        && w.cache.tokens == slot.prompt
+        && w.cache.strict_taint_pos().is_none()
+        && w.engine.hot_position(&slot.prompt) == slot.prompt.len()
+        && w.cache.rewind_to(&mut w.engine, slot.prompt.len()).is_ok()
+    {
+        return;
+    }
+    w.cache.reset(&mut w.engine);
+}
+
 pub(super) fn drive<E: BatchEngine>(st: &State<E>, w: &mut Worker<E>) {
     let ctx = w.engine.n_ctx();
     let cap = st.batch.max_seqs().min(if st.batch.nano { 4 } else { 8 });
@@ -179,10 +195,11 @@ pub(super) fn drive<E: BatchEngine>(st: &State<E>, w: &mut Worker<E>) {
 
             if primary.as_ref().is_some_and(|s| s.gp.cancelled()) {
                 blocked = false;
-                finish(primary.take().unwrap(), Err(GenError::Cancelled));
+                let slot = primary.take().unwrap();
                 w.engine.set_cancel(None);
                 w.engine.set_sam_scope(None);
-                w.cache.reset(&mut w.engine);
+                cancel_primary(w, &slot);
+                finish(slot, Err(GenError::Cancelled));
             }
             for (slot, _) in peers.extract_if(.., |(s, _)| s.gp.cancelled()) {
                 blocked = false;
@@ -249,6 +266,8 @@ pub(super) fn drive<E: BatchEngine>(st: &State<E>, w: &mut Worker<E>) {
                 let committed = w.engine.n_past().saturating_sub(done.prompt.len());
                 if done.cache_live_synced && result.is_ok() && committed <= done.tokens.len() {
                     w.cache.appended(&done.tokens[..committed]);
+                } else if matches!(result, Err(GenError::Cancelled)) {
+                    cancel_primary(w, &done);
                 } else {
                     w.cache.reset(&mut w.engine);
                 }
@@ -344,7 +363,10 @@ mod tests {
             engine_status: None,
         };
         let tok = super::super::tests::test_tokenizer(16, false);
-        let worker = Worker::new(Nano::fixture(nemoexp::mini_engine()), 4);
+        let mut nano = Nano::fixture(nemoexp::mini_engine());
+        nano.enable_fixture_ring();
+        let mut worker = Worker::new(nano, 4);
+        worker.adaptive_mode = "on";
         let mut state = State::new(cfg, tok, worker).unwrap();
         state.batch.nano = true;
         state.batch.set_max_seqs(4);
@@ -404,6 +426,20 @@ mod tests {
             assert_eq!(result.unwrap().tokens, expected);
         }
         assert_eq!(st.batch.peak_active.load(Ordering::Relaxed), 4);
+
+        // Cancel the resident primary after decode has advanced past its prompt.
+        let prompt = vec![5, 4, 3, 2, 1, 4, 3, 2];
+        let mut gp = crate::tests::greedy();
+        gp.cache_prompt = true;
+        gp.ignore_eos = true;
+        gp.n_predict = 8;
+        let cancelled = run_batched(&st, prompt.clone(), gp.clone(), Instant::now(), |part| {
+            part.n_decoded < 3
+        });
+        assert!(matches!(cancelled, Err(GenError::Cancelled)));
+        let retry = run_batched(&st, prompt.clone(), gp, Instant::now(), |_| true).unwrap();
+        assert_eq!(retry.timings.cache_n, prompt.len());
+        assert_eq!(retry.timings.adaptive.mode, "on");
     }
 
     #[test]
