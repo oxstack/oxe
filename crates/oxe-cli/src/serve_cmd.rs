@@ -2377,6 +2377,8 @@ impl Host {
             "OXE_MESH_THUNDERBOLT_PREF",
             "OXE_NEMO_FLEET_SPEC_AHEAD",
             "OXE_NEMO_STQ_PATH",
+            "OXE_NEMO_KV_FP8",
+            "OXE_SNAPSHOT_DELTA_ZSTD",
             "OXE_NEMO_STATS",
             "OXE_QWEN4_STQ",
             "OXE_QWEN4_STQ_PATH",
@@ -4005,6 +4007,8 @@ margin_bytes = 1
     #[test]
     fn supervised_child_inherits_nano_overrides() {
         let settings = [
+            ("OXE_NEMO_KV_FP8", "1"),
+            ("OXE_SNAPSHOT_DELTA_ZSTD", "1"),
             ("OXE_NEMO_MXFP4_ZIP", "1"),
             ("OXE_NEMO_MXFP4_HOT_UNPACKED_SLOTS", "128"),
             ("OXE_NEMO_W1_SIGMA_PRUNE", "3.5"),

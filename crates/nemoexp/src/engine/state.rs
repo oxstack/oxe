@@ -45,9 +45,17 @@ pub(super) fn gdp_lengths(s: Shape) -> (usize, usize) {
 }
 
 impl NemoSession {
+    pub fn kv_fp8_enabled(&self) -> bool {
+        self.graph.shared.kv_fp8
+    }
     pub fn state_id(&self) -> String {
         format!(
-            "nano-cpu-v{VERSION} kv=f16-index-v{KV_LAYOUT} mtp={} {} {}",
+            "nano-cpu-v{VERSION} kv={} mtp={} {} {}",
+            if self.kv_fp8_enabled() {
+                "kv_fp8-q8-index-v2"
+            } else {
+                "f16-index-v1"
+            },
             self.graph.shared.mtp_enabled,
             std::env::consts::ARCH,
             blake3::Hash::from(self.graph.shared.plan.fingerprint)
@@ -69,7 +77,8 @@ impl NemoSession {
 
     pub fn kv_row_bytes(&self) -> usize {
         let s = self.graph.s;
-        self.layers(Mixer::Dsa).count() * 2 * (2 * s.att + s.idx)
+        let kv = &self.graph.kv[0];
+        self.layers(Mixer::Dsa).count() * 2 * (2 * kv.words(s.att) + kv.index_words(s.idx))
     }
 
     // A single canonical header also validates the exact checkpoint position,
@@ -80,7 +89,7 @@ impl NemoSession {
         let mut h = MAGIC.to_vec();
         h.extend(VERSION.to_le_bytes());
         h.extend(self.graph.shared.plan.fingerprint);
-        h.extend(KV_LAYOUT.to_le_bytes());
+        h.extend((KV_LAYOUT + u32::from(self.kv_fp8_enabled())).to_le_bytes());
         h.extend([
             u8::from(full),
             u8::from(self.graph.shared.mtp_enabled),
@@ -128,7 +137,8 @@ impl NemoSession {
     }
 
     pub fn save_snapshot(&self, snap: &Snapshot, w: &mut dyn Write) -> Result<()> {
-        if snap.fingerprint != self.graph.shared.plan.fingerprint
+        if snap.kv_fp8 != self.kv_fp8_enabled()
+            || snap.fingerprint != self.graph.shared.plan.fingerprint
             || !self.tokens.starts_with(&snap.tokens)
         {
             return Err("Nano snapshot does not match live prefix".into());
@@ -187,10 +197,13 @@ impl NemoSession {
             let kv = &self.graph.kv[i];
             let lag = usize::from(i == MTP);
             if lag == 1 && a == 0 && b > 0 {
-                w.write_all(&vec![0; 2 * (2 * s.att + s.idx)])
+                w.write_all(&vec![0; 2 * (2 * kv.words(s.att) + kv.index_words(s.idx))])
                     .map_err(io_error)?;
             }
-            for (data, stride) in [(&kv.rows, 2 * s.att), (&kv.index, s.idx)] {
+            for (data, stride) in [
+                (&kv.rows, 2 * kv.words(s.att)),
+                (&kv.index, kv.index_words(s.idx)),
+            ] {
                 let part = data
                     .get(a.saturating_sub(lag) * stride..b.saturating_sub(lag) * stride)
                     .ok_or("incomplete Nano KV")?;
@@ -215,6 +228,19 @@ impl NemoSession {
         read_rows(&shared, &mut self.graph.kv, a, b, r)
     }
 
+    /// RAM points reuse the current KV and preserve transient draft cooldown.
+    pub fn restore_ram_point(&mut self, r: &mut dyn Read, n: usize, cooldown: bool) -> Result<()> {
+        let prefix = self
+            .tokens
+            .get(..n)
+            .ok_or("missing Nano RAM prefix")?
+            .to_vec();
+        self.read_checkpoint(r, n, false, Some(&prefix))?;
+        if cooldown {
+            self.depth = 0;
+        }
+        Ok(())
+    }
     pub fn load_snapshot(&mut self, r: &mut dyn Read, n: usize) -> Result<()> {
         self.read_checkpoint(r, n, false, None)
     }
@@ -290,10 +316,11 @@ impl NemoSession {
                     self.truncate(0);
                     if self.reserved > reserved {
                         for kv in &mut self.graph.kv {
-                            kv.rows.shrink_to(reserved * 2 * s.att);
-                            kv.index.shrink_to(reserved * s.idx);
+                            kv.rows.shrink_to(reserved * 2 * kv.words(s.att));
+                            kv.index.shrink_to(reserved * kv.index_words(s.idx));
                         }
-                        let growth = (self.reserved - reserved) as u64 * KV_BYTES;
+                        let growth =
+                            (self.reserved - reserved) as u64 * weights::kv_budget(shared.kv_fp8);
                         shared.lock()?.release(growth, shared.available);
                         self.reserved = reserved;
                     }
@@ -305,10 +332,12 @@ impl NemoSession {
                     .next_multiple_of(CHUNK)
                     .min(self.ctx)
                     .max(weights::initial(self.ctx, shared.grow));
-                let bytes = next as u64 * KV_BYTES;
+                let bytes = next as u64 * weights::kv_budget(shared.kv_fp8);
                 let mut arena = shared.lock()?;
                 arena.charge(bytes, shared.available)?;
-                let mut staged: Vec<Kv> = (0..self.graph.kv.len()).map(|_| Kv::default()).collect();
+                let mut staged: Vec<Kv> = (0..self.graph.kv.len())
+                    .map(|_| Kv::new(shared.kv_fp8))
+                    .collect();
                 let result = (|| {
                     for i in self.layers(Mixer::Dsa) {
                         staged[i].reserve(s, next)?;
@@ -322,7 +351,10 @@ impl NemoSession {
                     return Err(e);
                 }
                 self.graph.kv = staged;
-                arena.release(self.reserved as u64 * KV_BYTES, shared.available);
+                arena.release(
+                    self.reserved as u64 * weights::kv_budget(shared.kv_fp8),
+                    shared.available,
+                );
                 self.reserved = next;
             }
         } else {
@@ -330,7 +362,9 @@ impl NemoSession {
             for i in self.layers(Mixer::Dsa) {
                 let len = n.saturating_sub(usize::from(i == MTP));
                 let kv = &self.graph.kv[i];
-                if kv.rows.len() < len * 2 * s.att || kv.index.len() < len * s.idx {
+                if kv.rows.len() < len * 2 * kv.words(s.att)
+                    || kv.index.len() < len * kv.index_words(s.idx)
+                {
                     return Err("missing Nano checkpoint KV".into());
                 }
             }
@@ -376,15 +410,17 @@ fn read_rows(
         if block.mixer != Mixer::Dsa || (i == MTP && !shared.mtp_enabled) {
             continue;
         }
+        let stride = 2 * k.words(s.att);
+        let idx = k.index_words(s.idx);
         let lag = usize::from(i == MTP);
         if lag == 1 && a == 0 && b > 0 {
-            let mut pad = vec![0; 2 * (2 * s.att + s.idx)];
+            let mut pad = vec![0; 2 * (stride + idx)];
             r.read_exact(&mut pad).map_err(io_error)?;
             if pad.iter().any(|&v| v != 0) {
                 return Err("invalid Nano MTP padding".into());
             }
         }
-        for (data, stride) in [(&mut k.rows, 2 * s.att), (&mut k.index, s.idx)] {
+        for (data, stride) in [(&mut k.rows, stride), (&mut k.index, idx)] {
             let start = a.saturating_sub(lag) * stride;
             if data.len() < start {
                 return Err("gap in Nano KV blocks".into());

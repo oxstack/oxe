@@ -4,6 +4,8 @@
 use super::*;
 use crate::descriptor::{Descriptor, Ffn, Mixer};
 use crate::weights::DenseQuantMode::{self, *};
+#[cfg(test)]
+use crate::KV_BYTES;
 use serde_json::json;
 use std::{collections::BTreeMap, fs};
 
@@ -5247,4 +5249,44 @@ fn miss_gate_matches_serial_state() {
         plain.prefill(&prompt).unwrap();
     }
     panic!("gate never truncated");
+}
+
+#[test]
+fn kv_fp8_checkpoint_identity() {
+    // Set the switch in a child so concurrent engine fixtures remain strict.
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    let mut e = model(dir.path(), 256, Bf16);
+    let prompt: Vec<_> = (0..20).map(|i| i % 16).collect();
+    let _ = e.prefill(&prompt).unwrap();
+    let data = checkpoint(&e);
+    if let Some(path) = std::env::var_os("NANO_TEST_REFERENCE") {
+        assert!(e.kv_fp8_enabled());
+        assert!(e.state_id().contains("kv_fp8"));
+        let reference = fs::read(path).unwrap();
+        assert!(e
+            .load_state(&mut reference.as_slice(), prompt.len())
+            .is_err());
+        let mut loaded = e.shared().new_session().unwrap();
+        loaded
+            .load_state(&mut data.as_slice(), prompt.len())
+            .unwrap();
+        assert_eq!(checkpoint(&loaded), data);
+        assert_eq!(
+            bits(&e.decode(2).unwrap()),
+            bits(&loaded.decode(2).unwrap())
+        );
+        return;
+    }
+    assert!(!e.kv_fp8_enabled());
+    assert!(e.state_id().contains("kv=f16-index-v1"));
+    let path = dir.path().join("reference.bin");
+    fs::write(&path, data).unwrap();
+    assert!(std::process::Command::new(std::env::current_exe().unwrap())
+        .arg("kv_fp8_checkpoint_identity")
+        .env("NANO_TEST_REFERENCE", path)
+        .env("OXE_NEMO_KV_FP8", "1")
+        .status()
+        .unwrap()
+        .success());
 }

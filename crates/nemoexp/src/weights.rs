@@ -16,7 +16,17 @@ use std::{
     path::Path,
 };
 
-// Per DSA layer: FP16 K/V and index. Decode widens at most one key per worker.
+// Nine DSA layers including MTP. Preserve the separate 512-byte allowance.
+pub fn kv_fp8() -> bool {
+    std::env::var("OXE_NEMO_KV_FP8").is_ok_and(|v| v.trim() == "1")
+}
+pub fn kv_budget(fp8: bool) -> u64 {
+    if fp8 {
+        9 * (256 * 2 + 192 + 3 * 4) + 512
+    } else {
+        KV_BYTES
+    }
+}
 pub const KV_BYTES: u64 = 9 * (256 * 2 + 128) * 2 + 512;
 pub const RESERVE: u64 = 3 << 30;
 pub fn is_directory(path: &Path) -> bool {
@@ -1807,7 +1817,7 @@ pub(crate) fn initial(ctx: usize, grow: bool) -> usize {
     }
 }
 pub(crate) fn slots(bytes: u64, positions: usize, avail: u64) -> usize {
-    (avail.saturating_sub(bytes + positions as u64 * KV_BYTES + RESERVE)
+    (avail.saturating_sub(bytes + positions as u64 * kv_budget(kv_fp8()) + RESERVE)
         / Descriptor::expert_bytes(1).unwrap() as u64)
         .min(29 * 512) as usize
 }

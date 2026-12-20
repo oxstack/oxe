@@ -2934,6 +2934,7 @@ fn segment_rows(rows: usize) -> usize {
 }
 
 pub struct Qwen4Snapshot {
+    packed: Option<crate::cache::Frame>,
     pos: usize,
     rec: Vec<u8>,
     mtp: Option<(bool, Vec<f32>)>,
@@ -4213,6 +4214,7 @@ impl Qwen4Engine {
         let mtp = self.mtp.as_ref().map(|m| (m.synced, m.pending_h.clone()));
         let toks = self.ctx.tokens_u32();
         Ok(Qwen4Snapshot {
+            packed: None,
             pos,
             rec,
             mtp,
@@ -7900,6 +7902,13 @@ impl Engine for Qwen4Engine {
     fn snapshot(&mut self) -> Result<Self::Snapshot> {
         self.snapshot_into(Vec::new())
     }
+    fn compress_snapshot(&self, s: &mut Self::Snapshot) -> Option<(usize, usize)> {
+        let f = crate::cache::Frame::pack(&s.rec)?;
+        let sizes = f.sizes();
+        s.rec = Vec::new();
+        s.packed = Some(f);
+        Some(sizes)
+    }
     fn snapshot_reuse(&mut self, old: Self::Snapshot) -> Result<Self::Snapshot> {
         // Recycle only storage from the evicted point, never its position,
         // token history or draft state.
@@ -7911,8 +7920,13 @@ impl Engine for Qwen4Engine {
             d.reset();
         }
         let prev_pos = self.ctx.pos();
+        let bytes = s
+            .packed
+            .as_ref()
+            .map(crate::cache::Frame::decode)
+            .transpose()?;
         self.ctx
-            .restore_recurrent(s.pos, &s.rec)
+            .restore_recurrent(s.pos, bytes.as_deref().unwrap_or(&s.rec))
             .map_err(EngineError)?;
         self.repair = None;
         self.extent = None;
@@ -7968,7 +7982,11 @@ impl Engine for Qwen4Engine {
             .saturating_add(self.ctx.pos().saturating_add(hidden).saturating_mul(4))
     }
     fn snapshot_bytes(s: &Self::Snapshot) -> usize {
-        s.rec.len() + s.toks.len() * 4 + s.mtp.as_ref().map_or(0, |(_, h)| h.len() * 4)
+        s.packed
+            .as_ref()
+            .map_or(s.rec.capacity(), crate::cache::Frame::len)
+            + s.toks.capacity() * 4
+            + s.mtp.as_ref().map_or(0, |(_, h)| h.len() * 4)
     }
     fn state_id(&self) -> Option<String> {
         self.state_id.clone()
@@ -7987,6 +8005,12 @@ impl Engine for Qwen4Engine {
         self.ctx.kv_rows_load(a, b, r).map_err(state_io_error)
     }
     fn snap_save(&mut self, s: &Self::Snapshot, w: &mut dyn Write) -> Result<()> {
+        let bytes = s
+            .packed
+            .as_ref()
+            .map(crate::cache::Frame::decode)
+            .transpose()?;
+        let rec = bytes.as_deref().unwrap_or(&s.rec);
         if self.mtp.is_some() {
             if s.pos == self.ctx.pos() && self.mtp.as_ref().is_some_and(|m| m.synced) {
                 if let Some((true, ref h)) = s.mtp {
@@ -7995,15 +8019,15 @@ impl Engine for Qwen4Engine {
                     return write_qwen4_snap(
                         w,
                         s.pos,
-                        &s.rec,
+                        rec,
                         &s.toks,
                         Qwen4SnapMtp::Compact(&mtp_buf, h),
                     );
                 }
             }
-            return write_qwen4_snap(w, s.pos, &s.rec, &s.toks, Qwen4SnapMtp::Unsynced);
+            return write_qwen4_snap(w, s.pos, rec, &s.toks, Qwen4SnapMtp::Unsynced);
         }
-        write_qwen4_snap(w, s.pos, &s.rec, &s.toks, Qwen4SnapMtp::None)
+        write_qwen4_snap(w, s.pos, rec, &s.toks, Qwen4SnapMtp::None)
     }
     fn snap_save_live(&mut self, w: &mut dyn Write) -> Result<()> {
         self.flush_mtp_catchup()?;
