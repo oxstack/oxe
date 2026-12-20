@@ -79,6 +79,84 @@ static inline uint64_t wait_seq(dma_queue * dq, uint32_t * popped, uint32_t seq)
     return oxn_cycles() - t0;
 }
 
+/* Wave E56 (B3): Push a contiguous batch of 1D descriptors onto ring0 using a
+ * single dmlink() at the tail, avoiding per-row DMA frontend stalls in WRITE_OUT.
+ * Wait: preserves exact dma_ring push_idx/data/desc semantics and returns count pushed. */
+static inline int gemm_dma_push_batch_1d(dma_queue * dq, uint32_t * pushed, uint32_t * popped,
+                                         struct oxn_gemm_stats * st,
+                                         uint8_t * const * dsts, const uint8_t * const * srcs,
+                                         uint32_t size, uint32_t count) {
+    if (count == 0u) return 0;
+    if (size == 0u || size > DMA_MAX_SIZE_24B || count == 1u) {
+        const uint32_t _rcap = dma_queue_capacity(dq);
+        for (uint32_t i = 0u; i < count; ++i) {
+            if (_rcap > 4u && (*pushed - *popped) >= _rcap - 2u) {
+                st->wait_pcycles += wait_seq(dq, popped, *popped);
+            }
+            if (!dma_queue_push(dq, dma_make_data(dsts[i], srcs[i]), size, size, size, 1)) return -1;
+            (*pushed)++;
+        }
+        return 0;
+    }
+    dma_ring * r = dq->ring0;
+    const uint32_t _rcap = r->capacity;
+    while (_rcap > count + 2u && (*pushed - *popped) + count >= _rcap - 1u) {
+        st->wait_pcycles += wait_seq(dq, popped, *popped);
+    }
+    /* Ensure room in ring0 */
+    if (r->trace != NULL || ((r->push_idx + count) & r->idx_mask) == r->pop_idx ||
+        dma_ring_depth(r) + count >= r->capacity - 1u) {
+        for (uint32_t i = 0u; i < count; ++i) {
+            if (_rcap > 4u && (*pushed - *popped) >= _rcap - 2u) {
+                st->wait_pcycles += wait_seq(dq, popped, *popped);
+            }
+            if (!dma_queue_push(dq, dma_make_data(dsts[i], srcs[i]), size, size, size, 1)) return -1;
+            (*pushed)++;
+        }
+        return 0;
+    }
+    uint32_t idx0 = r->push_idx;
+    dma_descriptor_1d * first = (dma_descriptor_1d *) &r->desc[idx0];
+    dma_descriptor_1d * prev  = NULL;
+    uint32_t cur = idx0;
+    for (uint32_t i = 0u; i < count; ++i) {
+        dma_descriptor_1d * d = (dma_descriptor_1d *) &r->desc[cur];
+        d->next       = NULL;
+        d->size       = size;
+        d->desc_size  = 0;
+        d->dst_comp   = 0;
+        d->src_comp   = 0;
+        d->dst_bypass = 1;
+        d->src_bypass = 1;
+        d->order      = 0;
+        d->done       = 0;
+        d->src        = (uint32_t)(dma_addr_t)srcs[i];
+        d->dst        = (uint32_t)(dma_addr_t)dsts[i];
+        r->data[cur]  = dma_make_data(dsts[i], srcs[i]);
+        if (prev) prev->next = d;
+        prev = d;
+        cur = (cur + 1u) & r->idx_mask;
+    }
+    /* Release each distinct 128B cache line tail-to-head (4x fewer release:at ops);
+     * skip `first`'s cache line here because dmlink() releases `first` last. */
+    const uintptr_t first_line = (uintptr_t)first & ~(uintptr_t)127u;
+    uintptr_t prev_line = 0u;
+    for (int i = (int)count - 1; i >= 1; --i) {
+        uint32_t ci = (idx0 + (uint32_t)i) & r->idx_mask;
+        const uintptr_t line = (uintptr_t)&r->desc[ci] & ~(uintptr_t)127u;
+        if (line != first_line && line != prev_line) {
+            asm volatile(" release(%0):at" : : "r"((void *)line) : "memory");
+            prev_line = line;
+        }
+    }
+    dmlink(r->tail, first);
+    r->tail     = (dma_descriptor_2d *)prev;
+    r->push_idx = cur;
+    *pushed    += count;
+    return 0;
+}
+
+
 int oxn_gemm_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
                  const uint16_t * xt, const uint16_t * wt, uint16_t * yt,
                  uint32_t T, uint32_t K, uint32_t O, struct oxn_gemm_stats * st) {
@@ -358,6 +436,22 @@ int oxn_gemm_hmx3(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
     const uint32_t c_min  = swiglu ? 2u : 1u;
     const uint32_t c_step = swiglu ? 2u : 1u;
     uint32_t C = opt->C ? (opt->C < not_ ? opt->C : not_) : (not_ < 4u ? not_ : 4u), R = 0;
+    /* Wave E56 (B2): For FP16 row-major GEMM with K<=2048 and O>=4096, C=8 halves
+     * WRITE_OUT dmlink transactions while keeping n_rb unchanged. */
+    if (!opt->C && !is_quant && !swiglu && !ycol && K <= 2048u && O >= 4096u) {
+        const uint32_t c4 = not_ < 4u ? not_ : 4u;
+        uint32_t base_r = 0u;
+        const uint64_t f4 = 2ull * c4 * tk;
+        if (f4 < budget) base_r = (uint32_t)((budget - f4) / ((uint64_t)tk + 2ull * c4 * OXN_TB));
+        if (base_r > nrt) base_r = nrt;
+        const uint32_t base_nrb = base_r ? ((nrt + base_r - 1u) / base_r) : 0xffffffffu;
+        const uint32_t c8 = not_ < 8u ? not_ : 8u;
+        if (c8 > c4 && 2u * (c8 + 2u) + 2u <= 48u && 2ull * c8 * tk < budget) {
+            uint32_t r8 = (uint32_t)((budget - 2ull * c8 * tk) / ((uint64_t)tk + 2ull * c8 * OXN_TB));
+            if (r8 > nrt) r8 = nrt;
+            if (r8 >= 1u && ((nrt + r8 - 1u) / r8) <= base_nrb) C = c8;
+        }
+    }
     if (swiglu && (C & 1u)) C &= ~1u;
     if (C < c_min) return OXN_GEMM_EDIM;
     if (q_pipe) {
@@ -492,7 +586,8 @@ int oxn_gemm_hmx3(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
     if (swiglu) {
         const uint32_t h_blk_sz = R * (C >> 1) * OXN_TB;
         const uint64_t cur_used = (uint64_t)(p - vtcm) + (uint64_t)o_blk_sz + 2ull * h_blk_sz;
-        dbl_obuf = (q_pipe && cb_outer && cur_used + (uint64_t)o_blk_sz <= vtcm_bytes) ? 1 : 0;
+        dbl_obuf = (((q_pipe && cb_outer) || (!q_pipe && !cb_outer && !is_quant && pool != NULL && pool->n_workers > 0u && !nohmx))
+                    && cur_used + (uint64_t)o_blk_sz <= vtcm_bytes) ? 1 : 0;
         obuf[0] = (uint16_t *) p;                    p += o_blk_sz;
         if (dbl_obuf) {
             obuf[1] = (uint16_t *) p;                p += o_blk_sz;
@@ -591,35 +686,79 @@ int oxn_gemm_hmx3(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
                 const uint32_t _Ch = (CB_VAL) >> 1;                                           \
                 const uint32_t _Ch_str = C >> 1;                                              \
                 if (ycol) {                                                                   \
+                    uint8_t * _dsts[16]; const uint8_t * _srcs[16]; uint32_t _nb = 0u;        \
+                    const uint32_t _sz = (RB_VAL) * OXN_TB;                                   \
                     for (uint32_t _p = 0; _p < _Ch; _p++) {                                   \
-                        uint8_t * _dst = (uint8_t *) yt + ((size_t)((CB_IDX) * _Ch_str + _p) * nrt + (size_t)(RB_IDX) * R) * OXN_TB; \
-                        const uint8_t * _src = (const uint8_t *)(hbuf[(SLOT_IDX)] + (size_t)_p * R * OXN_TILE_ELMS); \
-                        PUSH(_dst, _src, (RB_VAL) * OXN_TB, (RB_VAL) * OXN_TB, (RB_VAL) * OXN_TB, 1); \
+                        _dsts[_nb] = (uint8_t *) yt + ((size_t)((CB_IDX) * _Ch_str + _p) * nrt + (size_t)(RB_IDX) * R) * OXN_TB; \
+                        _srcs[_nb] = (const uint8_t *)(hbuf[(SLOT_IDX)] + (size_t)_p * R * OXN_TILE_ELMS); \
+                        if (++_nb == 16u || _p + 1u == _Ch) {                                 \
+                            if (gemm_dma_push_batch_1d(dq, &pushed, &popped, st, _dsts, _srcs, _sz, _nb)) { \
+                                while (popped < pushed) { dma_queue_pop(dq); popped++; }      \
+                                if (deq_pending || sw_pending) { oxn_hvx_pool_wait(pool); deq_pending = 0; sw_pending = 0; } \
+                                if (t0_hvx) oxn_hvx_t0_unlock(pool);                          \
+                                if (q_pipe_entered) oxn_hvx_pool_leave(pool);                 \
+                                return OXN_GEMM_EDMA;                                         \
+                            }                                                                 \
+                            _nb = 0u;                                                         \
+                        }                                                                     \
                     }                                                                         \
                 } else if (not_h * OXN_TB <= 65535u) {                                        \
                     uint8_t * _dst = (uint8_t *) yt + ((size_t)(RB_IDX) * R * not_h + (size_t)(CB_IDX) * _Ch_str) * OXN_TB; \
                     PUSH(_dst, hbuf[(SLOT_IDX)], not_h * OXN_TB, _Ch_str * OXN_TB, _Ch * OXN_TB, (RB_VAL)); \
                 } else {                                                                      \
+                    uint8_t * _dsts[16]; const uint8_t * _srcs[16]; uint32_t _nb = 0u;        \
+                    const uint32_t _sz = _Ch * OXN_TB;                                        \
                     for (uint32_t _r = 0; _r < (RB_VAL); _r++) {                              \
-                        uint8_t * _dst = (uint8_t *) yt + (((size_t)(RB_IDX) * R + _r) * not_h + (size_t)(CB_IDX) * _Ch_str) * OXN_TB; \
-                        const uint8_t * _src = (const uint8_t *)(hbuf[(SLOT_IDX)] + (size_t)_r * _Ch_str * OXN_TILE_ELMS); \
-                        PUSH(_dst, _src, _Ch * OXN_TB, _Ch * OXN_TB, _Ch * OXN_TB, 1);        \
+                        _dsts[_nb] = (uint8_t *) yt + (((size_t)(RB_IDX) * R + _r) * not_h + (size_t)(CB_IDX) * _Ch_str) * OXN_TB; \
+                        _srcs[_nb] = (const uint8_t *)(hbuf[(SLOT_IDX)] + (size_t)_r * _Ch_str * OXN_TILE_ELMS); \
+                        if (++_nb == 16u || _r + 1u == (RB_VAL)) {                            \
+                            if (gemm_dma_push_batch_1d(dq, &pushed, &popped, st, _dsts, _srcs, _sz, _nb)) { \
+                                while (popped < pushed) { dma_queue_pop(dq); popped++; }      \
+                                if (deq_pending || sw_pending) { oxn_hvx_pool_wait(pool); deq_pending = 0; sw_pending = 0; } \
+                                if (t0_hvx) oxn_hvx_t0_unlock(pool);                          \
+                                if (q_pipe_entered) oxn_hvx_pool_leave(pool);                 \
+                                return OXN_GEMM_EDMA;                                         \
+                            }                                                                 \
+                            _nb = 0u;                                                         \
+                        }                                                                     \
                     }                                                                         \
                 }                                                                             \
             } else if (ycol) {                                                                \
+                uint8_t * _dsts[16]; const uint8_t * _srcs[16]; uint32_t _nb = 0u;            \
+                const uint32_t _sz = (RB_VAL) * OXN_TB;                                       \
                 for (uint32_t _c = 0; _c < (CB_VAL); _c++) {                                  \
-                    uint8_t * _dst = (uint8_t *) yt + ((size_t)((CB_IDX) * C + _c) * nrt + (size_t)(RB_IDX) * R) * OXN_TB; \
-                    const uint8_t * _src = (const uint8_t *)(obuf[(SLOT_IDX)] + (size_t)_c * R * OXN_TILE_ELMS); \
-                    PUSH(_dst, _src, (RB_VAL) * OXN_TB, (RB_VAL) * OXN_TB, (RB_VAL) * OXN_TB, 1); \
+                    _dsts[_nb] = (uint8_t *) yt + ((size_t)((CB_IDX) * C + _c) * nrt + (size_t)(RB_IDX) * R) * OXN_TB; \
+                    _srcs[_nb] = (const uint8_t *)(obuf[(SLOT_IDX)] + (size_t)_c * R * OXN_TILE_ELMS); \
+                    if (++_nb == 16u || _c + 1u == (CB_VAL)) {                                \
+                        if (gemm_dma_push_batch_1d(dq, &pushed, &popped, st, _dsts, _srcs, _sz, _nb)) { \
+                            while (popped < pushed) { dma_queue_pop(dq); popped++; }          \
+                            if (deq_pending || sw_pending) { oxn_hvx_pool_wait(pool); deq_pending = 0; sw_pending = 0; } \
+                            if (t0_hvx) oxn_hvx_t0_unlock(pool);                              \
+                            if (q_pipe_entered) oxn_hvx_pool_leave(pool);                     \
+                            return OXN_GEMM_EDMA;                                             \
+                        }                                                                     \
+                        _nb = 0u;                                                             \
+                    }                                                                         \
                 }                                                                             \
             } else if (not_ * OXN_TB <= 65535u) {                                             \
                 uint8_t * _dst = (uint8_t *) yt + ((size_t)(RB_IDX) * R * not_ + (size_t)(CB_IDX) * C) * OXN_TB; \
                 PUSH(_dst, obuf[(SLOT_IDX)], not_ * OXN_TB, C * OXN_TB, (CB_VAL) * OXN_TB, (RB_VAL)); \
             } else {                                                                          \
+                uint8_t * _dsts[16]; const uint8_t * _srcs[16]; uint32_t _nb = 0u;            \
+                const uint32_t _sz = (CB_VAL) * OXN_TB;                                       \
                 for (uint32_t _r = 0; _r < (RB_VAL); _r++) {                                  \
-                    uint8_t * _dst = (uint8_t *) yt + (((size_t)(RB_IDX) * R + _r) * not_ + (size_t)(CB_IDX) * C) * OXN_TB; \
-                    const uint8_t * _src = (const uint8_t *)(obuf[(SLOT_IDX)] + (size_t)_r * C * OXN_TILE_ELMS); \
-                    PUSH(_dst, _src, (CB_VAL) * OXN_TB, (CB_VAL) * OXN_TB, (CB_VAL) * OXN_TB, 1); \
+                    _dsts[_nb] = (uint8_t *) yt + (((size_t)(RB_IDX) * R + _r) * not_ + (size_t)(CB_IDX) * C) * OXN_TB; \
+                    _srcs[_nb] = (const uint8_t *)(obuf[(SLOT_IDX)] + (size_t)_r * C * OXN_TILE_ELMS); \
+                    if (++_nb == 16u || _r + 1u == (RB_VAL)) {                                \
+                        if (gemm_dma_push_batch_1d(dq, &pushed, &popped, st, _dsts, _srcs, _sz, _nb)) { \
+                            while (popped < pushed) { dma_queue_pop(dq); popped++; }          \
+                            if (deq_pending || sw_pending) { oxn_hvx_pool_wait(pool); deq_pending = 0; sw_pending = 0; } \
+                            if (t0_hvx) oxn_hvx_t0_unlock(pool);                              \
+                            if (q_pipe_entered) oxn_hvx_pool_leave(pool);                     \
+                            return OXN_GEMM_EDMA;                                             \
+                        }                                                                     \
+                        _nb = 0u;                                                             \
+                    }                                                                         \
                 }                                                                             \
             }                                                                                 \
             out_seq[(SLOT_IDX)] = pushed - 1u;                                                \
@@ -1023,6 +1162,9 @@ int oxn_gemm_hmx3(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
     }
 
     /* rb-outer non-pipelined path (fp16 tiles or single-buf quant fallback) */
+    struct gemm_swiglu_job rb_async_sj;
+    memset(&rb_async_sj, 0, sizeof(rb_async_sj));
+    uint32_t rb_sw_slot = 0u, rb_sw_rb = 0u, rb_sw_cb = 0u, rb_sw_Rb = 0u, rb_sw_Cb = 0u;
     {
         const uint32_t Cb0 = not_ < C ? not_ : C;
         if (is_quant) {
@@ -1081,7 +1223,7 @@ int oxn_gemm_hmx3(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
 
         uint32_t need = a_seq[0];
         if (!is_quant && !nowf && w_seq[s & 1u] > need) need = w_seq[s & 1u];
-        if (!noyw && s >= 2u && out_seq[s & 1u] > need) need = out_seq[s & 1u];
+        if (!noyw && !(swiglu && dbl_obuf && q_pipe_entered && !t0_hvx) && s >= 2u && out_seq[s & 1u] > need) need = out_seq[s & 1u];
         st->wait_pcycles += wait_seq(dq, &popped, need);
 
         if (!nohmx) {
@@ -1089,10 +1231,53 @@ int oxn_gemm_hmx3(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
             oxn_hmx_dot_block(obuf[s & 1u], os_r, os_c, abuf[0], wb, scales, Rb, Cb, nkt);
             asm volatile("syncht" ::: "memory");
             st->hmx_pcycles += oxn_cycles() - h0;
-            if (swiglu) RUN_SWIGLU(s & 1u, Rb, Cb);
+            if (swiglu) {
+                if (dbl_obuf && q_pipe_entered && !t0_hvx) {
+                    if (sw_pending) {
+                        const uint64_t _s0 = oxn_cycles();
+                        oxn_hvx_pool_wait(pool);
+                        sw_pending = 0;
+                        st->deq_pcycles += oxn_cycles() - _s0;
+                        WRITE_OUT(rb_sw_slot, rb_sw_rb, rb_sw_cb, rb_sw_Rb, rb_sw_Cb);
+                    }
+                    if (!noyw && s >= 2u) st->wait_pcycles += wait_seq(dq, &popped, out_seq[s & 1u]);
+                    if (s + 1u < n_steps) {
+                        rb_async_sj.hbuf     = hbuf[s & 1u];
+                        rb_async_sj.obuf     = obuf[s & 1u];
+                        rb_async_sj.Rb       = Rb;
+                        rb_async_sj.Ch       = Cb >> 1;
+                        rb_async_sj.R_stride = R;
+                        rb_async_sj.C_stride = C;
+                        rb_async_sj.ycol     = (uint32_t)ycol;
+                        rb_async_sj.total_nw = pool->active_workers ? pool->active_workers : 1u;
+                        oxn_hvx_pool_submit(pool, gemm_swiglu_worker, &rb_async_sj);
+                        sw_pending = 1;
+                        rb_sw_slot = s & 1u;
+                        rb_sw_rb   = rb;
+                        rb_sw_cb   = cb;
+                        rb_sw_Rb   = Rb;
+                        rb_sw_Cb   = Cb;
+                    } else {
+                        RUN_SWIGLU(s & 1u, Rb, Cb);
+                        WRITE_OUT(s & 1u, rb, cb, Rb, Cb);
+                    }
+                } else {
+                    RUN_SWIGLU(s & 1u, Rb, Cb);
+                    WRITE_OUT(s & 1u, rb, cb, Rb, Cb);
+                }
+            } else {
+                WRITE_OUT(s & 1u, rb, cb, Rb, Cb);
+            }
+        } else {
+            WRITE_OUT(s & 1u, rb, cb, Rb, Cb);
         }
-
-        WRITE_OUT(s & 1u, rb, cb, Rb, Cb);
+    }
+    if (sw_pending) {
+        const uint64_t _s0 = oxn_cycles();
+        oxn_hvx_pool_wait(pool);
+        sw_pending = 0;
+        st->deq_pcycles += oxn_cycles() - _s0;
+        WRITE_OUT(rb_sw_slot, rb_sw_rb, rb_sw_cb, rb_sw_Rb, rb_sw_Cb);
     }
     if (pushed) st->wait_pcycles += wait_seq(dq, &popped, pushed - 1u);
     if (t0_hvx) oxn_hvx_t0_unlock(pool);
