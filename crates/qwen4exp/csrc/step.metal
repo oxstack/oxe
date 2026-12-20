@@ -273,10 +273,8 @@ kernel void step_route(device const float *scores,device Pick *picks,
     uint slot=simd_prefix_exclusive_sum(first);
     uint count=simd_sum(first);
     if(!lane) {
-        // The down projection has four times as many channel pairs.
-        // At T=4 group two adjacent pairs there, keeping the gate/up
-        // dispatch at one SIMD group per threadgroup.
-        grid[0]=256; grid[3]=routes==32 ? 512 : 1024;
+        uint groups=routes>=16 ? 4 : 1;
+        grid[0]=256/groups; grid[3]=routes==32 ? 512 : 1024/groups;
         grid[1]=grid[4]=count;
         grid[2]=grid[5]=1;
     }
@@ -304,9 +302,9 @@ kernel void step_tiles(device Pick *picks,device const uint *counts,
     // MTLDispatchThreadgroupsIndirectArguments is three tightly packed
     // uints. The last prefix plus its own flag counts all live experts.
     if(tid==255) {
-        // At eight or more tokens, bundle four adjacent channel pairs.
-        uint groups=routes>=64 ? 4 : 1;
-        grid[0]=256/groups; grid[3]=1024/groups;
+        // The general selector always launches 128 threads, including
+        // short prefill windows. Only step_route varies the SIMD count.
+        grid[0]=64; grid[3]=256;
         grid[1]=grid[4]=n+live;
         grid[2]=grid[5]=1;
     }
@@ -397,7 +395,7 @@ inline void step_routes(device const uchar *w,device const float4 *x,device floa
         if(paired && Q==23) {
             step_r4_pair(w,row,j*4,va);
             step_r4_pair(w+bytes,row,j*4,vb);
-        } else if(paired && W<=2) {
+        } else if(paired && W<=4) {
             step_pair<Q>(w,row,j*4,width,va);
             if(!down) step_pair<Q>(w+bytes,row,j*4,width,vb);
         } else if(paired) for(uint r=0;r<2;++r) {
