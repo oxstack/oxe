@@ -7,6 +7,7 @@ publish = false
 
 [dependencies]
 ring = "0.17"
+netdev = { version = "0.48.1", default-features = false }
 socket2 = { version = "0.6.5", features = ["all"] }
 iroh = { version = "=1.7.0", default-features = false, features = ["tls-ring-ml-kem"] }
 serde = { version = "1", features = ["derive"] }

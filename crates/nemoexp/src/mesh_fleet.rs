@@ -3,6 +3,8 @@
 //! One remote window (up to eight positions) and one private local seed may be outstanding.
 //! A lost connection discards the session. Reconnect and replay the committed prefix.
 use super::*;
+#[path = "wavefront.rs"]
+pub mod wavefront;
 use crate::{
     descriptor::{Block, Ffn, Mixer},
     graph::{fleet_routed as routed, weighted_routed_sum, Routes, Streams},
@@ -576,6 +578,30 @@ impl Node {
         compact: weights::DenseQuantMode,
         accelerator: Option<weights::Accelerator>,
     ) -> Result<Self> {
+        Self::load_partition(
+            path,
+            ctx,
+            available,
+            mode,
+            worker,
+            s,
+            compact,
+            accelerator,
+            None,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn load_partition(
+        path: &Path,
+        ctx: usize,
+        available: u64,
+        mode: Mode,
+        worker: bool,
+        s: Shape,
+        compact: weights::DenseQuantMode,
+        accelerator: Option<weights::Accelerator>,
+        ring: Option<std::ops::Range<usize>>,
+    ) -> Result<Self> {
         if !(1..=1048576).contains(&ctx) {
             return Err("invalid context".into());
         }
@@ -648,7 +674,12 @@ impl Node {
             (true, None) => 0..0,
             (false, None) => 0..41,
         };
-        let meta = files.partition(&desc, s, false, compact, layers.clone(), accelerator)?;
+        let partition = |load| match &ring {
+            Some(range) if !worker => files.bookends(&desc, s, load, compact, range.clone()),
+            Some(range) => files.partition(&desc, s, load, compact, range.clone(), None),
+            None => files.partition(&desc, s, load, compact, layers.clone(), accelerator),
+        };
+        let meta = partition(false)?;
         let mut slots = 0;
         let mut banks = 0;
         let mut mixed = false;
@@ -671,7 +702,10 @@ impl Node {
             && !worker
             && std::env::var("OXE_NEMO_FLEET_SPEC_AHEAD").is_ok_and(|v| v.trim() == "1");
         // The third bank and one retained row (journal, streams and embedding).
-        let ahead_bytes = if spec_ahead {
+        let ahead_bytes = if ring.is_some() {
+            // Eight child journals plus FP32 residuals, embeddings and logits.
+            prefix_bytes(s) + (32 << 20)
+        } else if spec_ahead {
             prefix_bytes(s) + (4 << 20)
         } else {
             0
@@ -689,8 +723,9 @@ impl Node {
         };
         // When the MXFP4 partition cannot fit, retain the same bounded
         // streaming working set used for whole-bank hybrid execution.
-        let constrained =
-            split.is_some() && available.saturating_sub(fixed) / stride < slots as u64;
+        let constrained = ring.is_none()
+            && split.is_some()
+            && available.saturating_sub(fixed) / stride < slots as u64;
         // Eight positions can need ten distinct local routes each.
         let minimum = if hybrid || (constrained && sidecar.path().is_some()) {
             slots.min(80)
@@ -709,9 +744,7 @@ impl Node {
         let capacity = ((available - fixed) / stride).min(slots as u64) as usize;
         drop(meta);
         let pool = pool(&[])?;
-        let loaded = pool
-            .decode
-            .install(|| files.partition(&desc, s, true, compact, layers, accelerator))?;
+        let loaded = pool.decode.install(|| partition(true))?;
         let engine = Engine::new(
             (loaded, capacity),
             s,

@@ -239,6 +239,8 @@ const KNOWN: &[(&str, Kind)] = &[
     ),
     ("OXE_NEMO_LAN_QUICKACK", Kind::Bool01),
     ("OXE_NEMO_LAN_BUSY_POLL_US", Kind::Uint(0, 100)),
+    ("OXE_MESH_WAVEFRONT", Kind::Bool01),
+    ("OXE_MESH_THUNDERBOLT_PREF", Kind::Bool01),
     ("OXE_NEMO_FLEET_SPEC_AHEAD", Kind::Bool01),
     (
         "OXE_NEMO_STQ_PATH",
@@ -905,6 +907,8 @@ fn nano_accelerator_settings() {
 #[test]
 fn nano_spec_ahead_and_tool_switches() {
     for key in [
+        "OXE_MESH_WAVEFRONT",
+        "OXE_MESH_THUNDERBOLT_PREF",
         "OXE_NEMO_FLEET_SPEC_AHEAD",
         "OXE_TOOL_ESCAPE_SAM",
         "OXE_TOOL_SCHEMA_SPEC",
