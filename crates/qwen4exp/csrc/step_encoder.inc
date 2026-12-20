@@ -383,6 +383,7 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
         // One depth and up to 25 root-to-node indices per row. Parent
         // bounds and topological order were checked in fg_decode_impl.
         auto paths=tmp(MaxRows*(MaxRows+1));
+        auto lists=in.sampleK ? tmp(25*256*64*2) : nil;
         if(in.auditHead) {
             alloc(s.headNorm,248320);
             alloc(s.bounds,2*MaxRows*248320);
@@ -830,6 +831,13 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             send(n,1,256);
         };
         head(0,in.earlyHead ? 2 : rows);
+        if(in.sampleK) {
+            // Reuse the projection scratch for final (logit, ID) pairs.
+            start(StepOp::step_topk_stripe,{logits,lists});
+            bytes(2,&in.sampleK,4); send(256,rows);
+            start(StepOp::step_topk_merge,{lists,proj});
+            bytes(2,&in.sampleK,4); send(rows);
+        }
         unsigned dims[]={248320,rows};
         if(in.auditHead) {
             stage(Screen);
@@ -950,7 +958,7 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             if(ready) s.advance=pipes[StepOp::step_advance];
             if(!s.advance) for(auto &l:s.layers) l.advanced=nil;
         }
-        result={fp(logits),fp(res),fp(watch),static_cast<const int32_t *>(ids.contents),evaluated};
+        result={fp(logits),fp(res),fp(watch),static_cast<const int32_t *>(ids.contents),evaluated,static_cast<const uint32_t *>(proj.contents)};
         return true;
     }
 }
