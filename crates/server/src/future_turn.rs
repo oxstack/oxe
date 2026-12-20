@@ -1,10 +1,12 @@
 //! One in-flight file read and one private, single-use tokenized prefix per model.
 //! Capture a bounded clean base, then run all inference on private CPU state.
 use super::*;
+#[cfg(target_os = "linux")]
+use std::path::Component;
 use std::{
     fs::File,
     io::Read,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     sync::atomic::AtomicU64,
     time::SystemTime,
 };
