@@ -15661,9 +15661,6 @@ size_t fg_ctx_indexer_k_bytes(const fg_ctx * c) {
 
 void fg_ctx_clear(fg_ctx * c) {
     c->finish_recurrent();
-#if defined(__linux__)
-    c->cohort.clear();
-#endif
     c->invalidate_bounds();
     char * base = (char *) ggml_backend_buffer_get_base(c->sbuf);
     const size_t total = ggml_backend_buffer_get_size(c->sbuf);
@@ -15673,6 +15670,10 @@ void fg_ctx_clear(fg_ctx * c) {
         fg_madvise_dontneed(ggml_backend_buffer_get_base(c->pk_sbuf), ggml_backend_buffer_get_size(c->pk_sbuf));
     }
     c->restore_failed = false;
+#if defined(__linux__)
+    // Clear file-backed pages after DONTNEED, which restores the sealed image.
+    c->restore_failed = !c->cohort.clear();
+#endif
     if (c->kv_paged && c->kv_pager.truncate_to) {
         c->restore_failed = c->kv_pager.truncate_to(0, c->kv_pager.userdata) != 0;
     }
@@ -15813,6 +15814,15 @@ void fg_ctx_set_dual_microbatch(fg_ctx * c, int on) {
     if (c) c->dual_microbatch = (on != 0);
 }
 
+void fg_ctx_before_kv_write(fg_ctx * c, size_t first_token) {
+#if defined(__linux__)
+    c->cohort.before_write(first_token);
+#else
+    (void) c;
+    (void) first_token;
+#endif
+}
+
 size_t fg_ctx_cohort_credit(const fg_ctx * c) {
 #if defined(__linux__)
     return c->cohort.credit();
@@ -15833,6 +15843,7 @@ int fg_ctx_copy_state(fg_ctx * dst, const fg_ctx * src) {
     if (dst->kv_sbuf_off != src->kv_sbuf_off) return -2;
     src->finish_recurrent();
     dst->finish_recurrent();
+    fg_ctx_before_kv_write(dst, 0);
     dst->restore_failed = true;
     dst->pend.rewind_ok = false;
     const uint32_t pos = (uint32_t) src->toks.size();
@@ -15949,6 +15960,7 @@ void * fg_ctx_state_data(fg_ctx * c) {
 void fg_ctx_get_tokens(const fg_ctx * c, int32_t * out) { std::copy(c->toks.begin(), c->toks.end(), out); }
 void fg_ctx_set_tokens(fg_ctx * c, const int32_t * toks, uint32_t n) {
     c->finish_recurrent();
+    fg_ctx_before_kv_write(c, n);
     c->pend.rewind_ok = false;
     c->invalidate_bounds();
     c->toks.assign(toks, toks + n);
@@ -15992,6 +16004,7 @@ int fg_ctx_restore_recurrent(fg_ctx * c, const void * buf, uint32_t pos) {
     if (c->restore_failed) return -7;
     c->finish_recurrent();
     if (pos > c->toks.size()) return -1;
+    fg_ctx_before_kv_write(c, pos);
     if (c->kv_paged && c->kv_pager.truncate_to) {
         if (c->kv_pager.truncate_to(pos, c->kv_pager.userdata) != 0) { c->restore_failed = true; return -2; }
     }
@@ -16573,6 +16586,7 @@ int fg_ctx_load_compact(fg_ctx * c, const void * buf, uint32_t pos) {
     if (c->restore_failed) return -7;
     if (pos > c->n_ctx || !buf) return -1;
     c->finish_recurrent();
+    fg_ctx_before_kv_write(c, 0);
     c->restore_failed = true;
     c->pend.active = false;
     c->invalidate_bounds();

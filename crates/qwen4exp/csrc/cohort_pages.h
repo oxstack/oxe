@@ -9,6 +9,7 @@
 #include <memory>
 #include <sys/mman.h>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 struct CohortPages {
@@ -25,6 +26,7 @@ struct CohortPages {
     char * base = nullptr;
     size_t size = 0;
     bool attempted = false;
+    bool needs_reset = false;
 
     CohortPages() = default;
     CohortPages(const CohortPages &) = delete;
@@ -40,11 +42,12 @@ struct CohortPages {
 
     // mremap moves a fully formed mapping. On failure the original pages
     // stay live. MAP_PRIVATE makes even an in-prefix rewind lane-local.
-    bool replace(Span s, int fd) {
+    bool replace(Span s, int fd, bool preserve = false) {
         if (s.offset > size || s.size > size - s.offset) return false;
         const int flags = MAP_PRIVATE | (fd < 0 ? MAP_ANONYMOUS : 0);
         void * p = mmap(nullptr, s.size, PROT_READ | PROT_WRITE, flags, fd, fd < 0 ? 0 : s.offset);
         if (p == MAP_FAILED) return false;
+        if (preserve) std::memcpy(p, base + s.offset, s.size);
         if (mremap(p, s.size, s.size, MREMAP_MAYMOVE | MREMAP_FIXED, base + s.offset) != MAP_FAILED) return true;
         munmap(p, s.size);
         return false;
@@ -58,13 +61,29 @@ struct CohortPages {
         return n - (n / owners + (n % owners != 0));
     }
 
-    void clear() {
+    // A rewind can keep live rows in the same page as the next write.
+    // Copy one bounded span at a time, preserving cached tensor addresses.
+    // Failed remaps remain MAP_PRIVATE, but never count as shared again.
+    void before_write(size_t first_token) {
+        if (!prefix || first_token >= prefix->tokens) return;
+        auto old = std::move(prefix);
         attempted = false;
-        if (!prefix) return;
-        for (auto s : prefix->spans) {
-            if (!replace(s, -1)) std::memset(base + s.offset, 0, s.size);
+        for (auto s : old->spans) {
+            if (!replace(s, -1, true)) needs_reset = true;
         }
-        prefix.reset();
+    }
+
+    bool clear() {
+        attempted = false;
+        if (prefix) {
+            for (auto s : prefix->spans) {
+                if (!replace(s, -1)) needs_reset = true;
+            }
+            prefix.reset();
+        }
+        // DONTNEED on a leftover file mapping would resurrect old KV.
+        if (needs_reset) needs_reset = !replace({0, size}, -1);
+        return !needs_reset;
     }
 
     // Append one tensor at a time to bound transient RAM. A failed write
@@ -89,6 +108,7 @@ struct CohortPages {
     }
 
     size_t join(const std::shared_ptr<const Prefix> & p) {
+        if (!p || prefix) return 0;
         attempted = true;
         size_t bytes = 0;
         for (auto s : p->spans) {
