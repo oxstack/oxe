@@ -242,7 +242,21 @@ pub struct Snapshot {
     tokens: Vec<u32>,
     last: Row,
 }
+// Snapshot clones allocate exactly the initialized rows, without KV.
+fn point_bytes(bank: &[Gdp], tokens: &[u32], last: &[f32]) -> usize {
+    size_of::<Snapshot>()
+        + size_of_val(bank)
+        + size_of_val(tokens)
+        + size_of_val(last)
+        + bank
+            .iter()
+            .map(|g| size_of_val(g.conv.as_slice()) + size_of_val(g.state.as_slice()))
+            .sum::<usize>()
+}
 impl Snapshot {
+    pub fn bytes(&self) -> usize {
+        point_bytes(&self.gdp, &self.tokens, &self.last)
+    }
     pub fn cooldown(&self) -> bool {
         self.depth == 0
     }
@@ -1049,6 +1063,9 @@ impl NemoSession {
         self.depth = self.graph.shared.mtp_max;
         self.control = Default::default();
     }
+    pub fn snapshot_bytes(&self) -> usize {
+        point_bytes(&self.bank, &self.tokens, &self.last)
+    }
     pub fn snapshot(&self) -> Snapshot {
         Snapshot {
             depth: self.depth,
@@ -1176,6 +1193,10 @@ impl NemoSession {
             .saturating_sub(self.graph.stats.backbone - before);
         self.graph.stats.committed += (self.tokens.len() - base) as u64;
         Ok(result)
+    }
+    pub fn spec_times(&self) -> (f64, f64) {
+        let s = &self.graph.stats;
+        (s.draft_time.as_secs_f64(), s.verify_time.as_secs_f64())
     }
     pub fn stats(&self) -> String {
         let mut stats = format!(
