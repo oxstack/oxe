@@ -195,3 +195,33 @@ fn relaxed_text_aliases_are_not_choices() {
         assert!(!visible_text(&format!("local:{mode}"), None));
     }
 }
+
+/// File presence only. The engine checks compatibility when loading a sidecar.
+pub fn stq_sidecar_bytes(model: &std::path::Path) -> Option<u64> {
+    let stem = if model.is_dir() {
+        model.join("model")
+    } else {
+        model.to_owned()
+    };
+    ["oxstq", "oxqstq"].into_iter().find_map(|ext| {
+        let meta = stem.with_extension(ext).metadata().ok()?;
+        meta.is_file().then_some(meta.len())
+    })
+}
+
+#[test]
+fn sidecar_metadata_prefers_standard_file_and_skips_directories() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = dir.path().join("model.gguf");
+    std::fs::write(&model, []).unwrap();
+    assert_eq!(stq_sidecar_bytes(&model), None);
+    let standard = model.with_extension("oxstq");
+    std::fs::create_dir(&standard).unwrap();
+    assert_eq!(stq_sidecar_bytes(&model), None);
+    std::fs::write(model.with_extension("oxqstq"), [1, 2]).unwrap();
+    assert_eq!(stq_sidecar_bytes(&model), Some(2));
+    std::fs::remove_dir(&standard).unwrap();
+    std::fs::write(standard, [1]).unwrap();
+    assert_eq!(stq_sidecar_bytes(&model), Some(1));
+    assert_eq!(stq_sidecar_bytes(dir.path()), Some(1));
+}

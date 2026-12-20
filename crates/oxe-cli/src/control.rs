@@ -287,6 +287,8 @@ impl Host {
             .and_then(oxe_supervisor::memory::process_rss_bytes)
             .unwrap_or(0);
         let mut installed = self.models_body();
+        // Strict, fast and turbo aliases share one filesystem observation.
+        let mut sidecars = BTreeMap::new();
         for row in installed["data"].as_array_mut().unwrap() {
             if row.get("oxe_hints").is_some() {
                 // /v1/models distinguishes realtime from transcription.
@@ -298,6 +300,16 @@ impl Host {
             let Some(model) = self.models.get(base) else {
                 continue;
             };
+            let sidecar = sidecars.entry(base).or_insert_with(|| {
+                self.cfg
+                    .models
+                    .get(base)
+                    .filter(|m| !m.image())
+                    .and_then(|m| oxe_control::catalog::stq_sidecar_bytes(&m.model))
+            });
+            if let Some(bytes) = sidecar {
+                row["stq_sidecar_bytes"] = json!(bytes);
+            }
             let required = model.required_available_bytes;
             let loaded = pid.is_some() && active.as_deref() == Some(base);
             row["required_available_bytes"] = json!(required);
@@ -358,6 +370,7 @@ impl Host {
             }
         }
         ControlStatus {
+            latin_vocab_only: None,
             hardware: HardwareSnapshot {
                 silicon: silicon().into(),
                 os: std::env::consts::OS.into(),
@@ -437,6 +450,11 @@ impl Host {
         } else {
             Default::default()
         };
+        let enabled = |key: &str| self.cfg.environment.get(key).is_some_and(|v| v == "1");
+        snapshot.latin_vocab_only = Some(oxe_control::status::LatinVocabOnly {
+            qwen4: enabled("OXE_QWEN4_LATIN_VOCAB_ONLY"),
+            nemo: enabled("OXE_NEMO_LATIN_VOCAB_ONLY"),
+        });
         snapshot.model = model;
         snapshot.state = state;
         snapshot.warm_kv_tokens = sleeping.map(|(_, n, _)| n);

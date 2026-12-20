@@ -22,8 +22,17 @@ pub enum ModelState {
     Offline,
 }
 
+/// Effective launch switches, including environment overrides.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct LatinVocabOnly {
+    pub qwen4: bool,
+    pub nemo: bool,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ControlStatus {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latin_vocab_only: Option<LatinVocabOnly>,
     pub hardware: HardwareSnapshot,
     pub state: ModelState,
     pub model: Option<String>,
@@ -32,9 +41,18 @@ pub struct ControlStatus {
     pub queued_requests: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct HexagonV73 {
+    pub hmx_w4a8: bool,
+    pub dsa: bool,
+    pub vtcm_draft: bool,
+}
+
 /// Optional fields attested by a single supervised engine process.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct EngineTelemetry {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hexagon_v73: Option<HexagonV73>,
     pub active_backend: Option<String>,
     pub expert_slots_per_layer: Option<u64>,
     pub experts_per_layer: Option<u64>,

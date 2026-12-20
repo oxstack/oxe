@@ -318,6 +318,14 @@ fn err_text(err: &[c_char; ERR_LEN]) -> String {
     String::from_utf8_lossy(&buf[..end]).into_owned()
 }
 
+// One device per process. Health readers never open a session or issue an RPC.
+static LIVE_CAPS: Mutex<Option<u32>> = Mutex::new(None);
+
+/// INFO mask for the currently open skeleton. A reported zero is distinct from unknown.
+pub fn live_caps() -> Option<u32> {
+    *LIVE_CAPS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// An open oxn device object: 1..8 FastRPC sessions on the DSP. One per process (the C library enforces it).
 pub struct Device {
     h: *mut Opaque,
@@ -597,6 +605,7 @@ impl Device {
         if self.h.is_null() {
             return Ok(());
         }
+        *LIVE_CAPS.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let held = self.held_session.take().map_or(-1, |s| s as c_int);
         let imports = !self.imports.is_empty();
         let uncertain = imports && self.failed();
@@ -716,6 +725,7 @@ impl Device {
             return 0;
         };
         self.caps = Some(rsp.v[4]);
+        *LIVE_CAPS.lock().unwrap_or_else(|e| e.into_inner()) = self.caps;
         rsp.v[4]
     }
 
