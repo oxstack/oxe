@@ -1289,7 +1289,7 @@ fn sparse_timings() {
             })
             .unwrap();
             let mut store = Store::open(&path, &mut plan).unwrap();
-            let mut arena = vec![0; store.payload_bytes()];
+            let mut arena = memmap2::MmapMut::map_anon(store.payload_bytes()).unwrap();
             let mut err = 0.;
             let mut bias = vec![0.; NANO.latent];
             for (id, bytes) in raw.iter().enumerate() {
@@ -1375,6 +1375,51 @@ fn sparse_timings() {
                 t[3]
             });
             let pct = zeros.map(|v| 100. * v as f64 / (m * 10 * NANO.hidden) as f64);
+            #[cfg(target_os = "macos")]
+            if crate::metal::trellis_enabled() {
+                let (store, arena, block) = &mut stores[1];
+                let mut gpu = vec![vec![0.; NANO.latent]; m];
+                let mut timings = [0u128; 7];
+                for round in 0..9 {
+                    let mut stats = crate::stats::Stats {
+                        fast_stq: true,
+                        ..Default::default()
+                    };
+                    let before = crate::metal::STQ_DISPATCHES.load(Relaxed);
+                    let start = Instant::now();
+                    for row in &mut gpu {
+                        row.fill(0.);
+                    }
+                    store
+                        .run(
+                            arena,
+                            *block,
+                            ids,
+                            &weights,
+                            &latent[..m],
+                            &mut gpu,
+                            &mut stats,
+                            None,
+                        )
+                        .unwrap();
+                    let elapsed = start.elapsed().as_micros();
+                    assert_eq!(crate::metal::STQ_DISPATCHES.load(Relaxed) - before, 10);
+                    assert_eq!(stats.stq_misses, 0);
+                    assert_eq!(stats.zeros, zeros[1]);
+                    if round >= 2 {
+                        timings[round - 2] = elapsed;
+                    }
+                }
+                timings.sort_unstable();
+                let (abs, _, cos) = crate::metal::tests::metrics("warm ring", &sums[1], &gpu);
+                assert!(abs <= 1e-4 && cos >= 0.999999);
+                let kb = 10. * length(rate) as f64 / 1000.;
+                println!(
+                    "{rate:?} M={m} CPU={:.2} GPU={:.2} GB/s",
+                    kb / us[1] as f64,
+                    kb / timings[3] as f64
+                );
+            }
             let hash = blake3::hash(bytemuck::cast_slice(&sums[1].concat()));
             println!("{rate:?} M{m} STQ2 bits={hash}");
             println!(

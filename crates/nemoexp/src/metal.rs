@@ -400,7 +400,12 @@ pub(crate) fn stq<'a>(
     }
     // SAFETY: checked complete records and panel spans above. Exclusive output
     // borrows and all shared inputs remain live until the joined command returns.
-    unsafe { nemo_metal_stq(jobs.as_ptr(), count as u32, cols as u32, sparse) }
+    let ok = unsafe { nemo_metal_stq(jobs.as_ptr(), count as u32, cols as u32, sparse) };
+    #[cfg(test)]
+    if ok {
+        STQ_DISPATCHES.fetch_add(count, std::sync::atomic::Ordering::Relaxed);
+    }
+    ok
 }
 
 #[cfg(test)]
@@ -408,3 +413,7 @@ pub(crate) static DISPATCHES: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 #[cfg(test)]
 pub(crate) mod tests;
+
+#[cfg(test)]
+pub(crate) static STQ_DISPATCHES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
