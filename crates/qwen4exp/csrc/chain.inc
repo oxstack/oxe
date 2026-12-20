@@ -135,6 +135,16 @@ static ggml_status chain_compute(fg_ctx *c,ggml_cgraph *gf,int rows,unsigned bas
     // The two embedding nodes can alias. The chain copies the input to
     // its own buffer before running gather on this same caller thread.
     auto gather_to=[&](float *dst) {
+        if(c->m->ple_fn && features->src[2] && ((const float *)features->src[2]->data)[0]>0.5f) {
+            const uint8_t *packed=nullptr;
+            const int64_t count=int64_t(rows)*16;
+            if(!c->m->ple_fn(FG_PLE_WAIT_PACKED,
+                             static_cast<const int32_t *>(features->src[1]->data),
+                             count,&packed,0,1,c->m->ple_ud) && packed) {
+                memcpy(dst,packed,size_t(rows)*2048*sizeof(float));
+                return true;
+            }
+        }
         status=run(gather,gather+1);
         if(status!=GGML_STATUS_SUCCESS) return false;
         memcpy(dst,features->data,size_t(rows)*2048*sizeof(float));
@@ -248,7 +258,13 @@ static int run_step(fg_ctx *c,const int32_t *tokens,unsigned rows,unsigned base,
     gather(m.tok_embd,tokens,rows,input.data(),nullptr);
     auto finish=[&](float *dst) {
         const uint8_t *raw=nullptr;
-        if(pending && m.ple_fn(FG_PLE_WAIT,pleRows,count,&raw,0,1,m.ple_ud)) raw=nullptr;
+        if(pending) {
+            if(!m.ple_fn(FG_PLE_WAIT_PACKED,pleRows,count,&raw,0,1,m.ple_ud) && raw) {
+                memcpy(dst,raw,size_t(count)*table->ne[0]*sizeof(float));
+                return true;
+            }
+            if(m.ple_fn(FG_PLE_WAIT,pleRows,count,&raw,0,1,m.ple_ud)) raw=nullptr;
+        }
         gather(table,pleRows,count,dst,raw);
         return true;
     };

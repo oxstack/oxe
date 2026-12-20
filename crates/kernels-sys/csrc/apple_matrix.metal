@@ -9,12 +9,29 @@ using PanelMatrix = simdgroup_half8x8;
 #endif
 
 #ifdef QWEN_GROUPED
+#ifdef QWEN_ROUTED
+constexpr bool routedPairs() { return true; }
+// Four signed IQ4_XS levels per word, in little-endian code order.
+// Select a word with the upper two bits, then sign-extend its chosen
+// byte. This avoids a cross-lane shuffle for every decoded weight.
+inline float4 iq4_lookup(uchar4 codes) {
+    uint4 c=uint4(codes);
+    uint4 lo=select(uint4(0xbfad9881u),uint4(0xf6eaddcfu),(c&4)!=0);
+    uint4 hi=select(uint4(0x26190d01u),uint4(0x71594535u),(c&4)!=0);
+    uint4 words=select(lo,hi,c>=8);
+    return float4(as_type<char4>(uchar4(words>>((c&3)*8))));
+}
+
+#else
+constexpr bool routedPairs() { return false; }
 // A constant-address-space codebook allows independent indexed reads
 // without a cross-lane shuffle for each weight.
 constant char iq4_levels[]={-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113};
 inline float4 iq4_lookup(uchar4 c) {
     return float4(iq4_levels[c.x],iq4_levels[c.y],iq4_levels[c.z],iq4_levels[c.w]);
 }
+
+#endif
 
 // Dense Q3_K and Q4_0 stay in GGUF order. Neither 110 nor 18 is a
 // multiple of four, so load two aligned byte pairs per vector.

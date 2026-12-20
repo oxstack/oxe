@@ -2527,6 +2527,32 @@ impl<E: Engine> Worker<E> {
     /// engine chunks each call by `u` from its start, so the ubatch boundaries, and therefore
     /// the numerics, are those of one unsplit call. On a cancel the engine and the cache hold
     /// a consistent prefix of the prompt (a retry resumes from it).
+    fn next_prefill_chunk_len(
+        &self,
+        seg_rest: &[Token],
+        next_cur: usize,
+        base: usize,
+        u: usize,
+        prompt_len: usize,
+        p: &GenParams,
+    ) -> Option<usize> {
+        let rem = seg_rest.len();
+        if rem == 0 {
+            return None;
+        }
+        let step = (u * chunk_ubatches(rem, u)).min(self.engine.prefill_limit());
+        let next = base + ((next_cur.saturating_sub(base)) / step + 1) * step;
+        let take = if let Some(rows) = self.engine.resident_append(rem) {
+            rows
+        } else if next_cur == 0 && self.engine.strict_resident_prompt(rem) {
+            self.engine.strict_resident_chunk(rem)
+        } else {
+            (next - next_cur).min(rem)
+        };
+        let take = self.prompt_chunk(next_cur, take, prompt_len, p);
+        (take > 0).then_some(take)
+    }
+
     fn prefill_chunks(
         &mut self,
         seg: &[Token],
@@ -2540,9 +2566,11 @@ impl<E: Engine> Worker<E> {
         p.note_progress(self.cache.tokens.len(), None);
         while i < seg.len() {
             if p.cancelled() {
+                self.engine.clear_prefill_lookahead();
                 return Err(GenError::Cancelled);
             }
             if pause(self) {
+                self.engine.clear_prefill_lookahead();
                 return Ok(true);
             }
             let step = (u * chunk_ubatches(seg.len() - i, u)).min(self.engine.prefill_limit());
@@ -2592,6 +2620,13 @@ impl<E: Engine> Worker<E> {
             {
                 Ok(())
             } else {
+                let seg_rest = &seg[i + take..];
+                if let Some(next_take) =
+                    self.next_prefill_chunk_len(seg_rest, cur + take, base, u, prompt_len, p)
+                {
+                    self.engine
+                        .hint_next_prefill_chunk(chunk, &seg_rest[..next_take]);
+                }
                 self.engine.prefill_quiet(chunk)
             };
             #[cfg(feature = "flash")]
@@ -2604,9 +2639,13 @@ impl<E: Engine> Worker<E> {
                 // F4: the engine stopped inside this call and rolled back to its start: nothing of the chunk is in
                 // the state, so the cache (not yet advanced) and the engine agree
                 Err(e) if e.0.starts_with(crate::engine::CANCELLED_MARK) => {
-                    return Err(GenError::Cancelled)
+                    self.engine.clear_prefill_lookahead();
+                    return Err(GenError::Cancelled);
                 }
-                Err(e) => return Err(e.into()),
+                Err(e) => {
+                    self.engine.clear_prefill_lookahead();
+                    return Err(e.into());
+                }
             }
             if keep_pct_opt.is_some() || resident {
                 self.cache.mark_prefill_taint(cur);
@@ -2641,9 +2680,11 @@ impl<E: Engine> Worker<E> {
         p.note_progress(self.cache.tokens.len(), None);
         while i < seg.len() {
             if p.cancelled() {
+                self.engine.clear_prefill_lookahead();
                 return Err(GenError::Cancelled);
             }
             if pause(self) {
+                self.engine.clear_prefill_lookahead();
                 return Ok(None);
             }
             let step = (u * chunk_ubatches(seg.len() - i, u)).min(self.engine.prefill_limit());
@@ -2711,6 +2752,13 @@ impl<E: Engine> Worker<E> {
                     .prefill(chunk)
                     .map(|l| Some((l.to_vec(), chunk.len())))
             } else {
+                let seg_rest = &seg[i + take..];
+                if let Some(next_take) =
+                    self.next_prefill_chunk_len(seg_rest, cur + take, base, u, prompt_len, p)
+                {
+                    self.engine
+                        .hint_next_prefill_chunk(chunk, &seg_rest[..next_take]);
+                }
                 self.engine.prefill_quiet(chunk).map(|()| None)
             };
             #[cfg(feature = "flash")]
@@ -2725,9 +2773,13 @@ impl<E: Engine> Worker<E> {
                     }
                 }
                 Err(e) if e.0.starts_with(crate::engine::CANCELLED_MARK) => {
-                    return Err(GenError::Cancelled)
+                    self.engine.clear_prefill_lookahead();
+                    return Err(GenError::Cancelled);
                 }
-                Err(e) => return Err(e.into()),
+                Err(e) => {
+                    self.engine.clear_prefill_lookahead();
+                    return Err(e.into());
+                }
             }
             if keep_pct_opt.is_some() || resident {
                 self.cache.mark_prefill_taint(cur);

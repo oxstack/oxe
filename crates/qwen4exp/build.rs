@@ -292,6 +292,7 @@ fn graph_object(
             .file(csrc.join("wave9.S"))
             .file(csrc.join("hc_post.S"))
             .file(csrc.join("qsa_decode.S"))
+            .file(csrc.join("mtp_raw.S"))
             .define("FG_WAVE3", None)
             .define("FG_WAVE4", None)
             .file(csrc.join("oxe_gdn_qsa_asm.S"));
@@ -367,6 +368,7 @@ fn graph_object(
         "fg_mtp_q45",
         "fg_w8_qk",
         "fg_w8_pv",
+        "fg_mtp_raw",
         "fg_w8_gdn",
         "fg_w9_qk2",
         "fg_w9_combine",

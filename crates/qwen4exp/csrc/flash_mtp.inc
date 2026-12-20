@@ -297,6 +297,11 @@ void mm_cols_op(ggml_tensor * dst, int ith, int nth, void * ud) {
         stride = rs;
     }
     const int64_t r0 = M * ith / nth, r1 = M * (ith + 1) / nth;
+#ifdef FG_WAVE3
+    // Selected heads write sparse rows only. Keep their individual dots below.
+    if (r0 < r1 && (!ud || (int64_t)static_cast<const fg_ctx *>(ud)->head_rows.size() != n) &&
+        mtp_raw_dense(w, cols, stride, n, (float *)dst->data + r0, dst->nb[1], r0, r1 - r0)) return;
+#endif
     const auto * c = static_cast<const fg_ctx *>(ud);
 #ifdef FG_WAVE3
     // Only full raw rows. Sparse heads below must leave unselected logits alone.

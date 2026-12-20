@@ -128,6 +128,21 @@ kernel void step_hc(device const uchar *down,device const uchar *inject,
     bool scale=p.x>=256;
     auto w=scale ? inject : down;
     float sum[W]={};
+#ifdef QWEN_ROUTED
+    // Each eight-lane subgroup reads its common scale directly from
+    // the same R4 block as the codes. Keep the 32-float4 lane stride.
+    w+=(p.x%256)/4*256*136;
+    uint row=p.x%4;
+    for(uint j=lane;j<2048;j+=32) {
+        auto block=w+j/8*136;
+        half d=((device const half *)block)[row];
+        auto codes=*(device const char4 *)(block+8+j%8/2*32+row*8+j%2*4);
+        half4 a=d*half4(codes);
+        #pragma unroll
+        for(uint t=0;t<W;++t)
+            sum[t]+=dot(float4(a),x[min(first+t,rows-1)*2048+j]);
+    }
+#else
     // R4 stores four half scales and four interleaved rows per block.
     // Load one scale per lane for 32 blocks, then broadcast within
     // each eight-lane subgroup. Preserve the original per-lane dot order.
@@ -146,6 +161,7 @@ kernel void step_hc(device const uchar *down,device const uchar *inject,
                 sum[t]+=dot(float4(a),x[min(first+t,rows-1)*2048+(base+k)*8+lane]);
         }
     }
+#endif
     for(uint t=0;t<W;++t) if(first+t<rows) {
         float v=simd_sum(sum[t])*.25f;
         if(!lane) {
@@ -231,6 +247,22 @@ kernel void step_shared(device const uchar *gate,device const uchar *up,
 #define SHARED(W) template [[host_name("step_shared_" #W)]] kernel void step_shared<W>(device const uchar *,device const uchar *,device const float4 *,device float *,constant uint &,uint2,uint);
 SHARED(1) SHARED(2) SHARED(3) SHARED(4) SHARED(6) SHARED(8) SHARED(13)
 #undef SHARED
+
+// One SIMD group per expert on four-row verification. Reuse each
+// FP32 router weight four times without changing the lane reduction.
+kernel void step_scores4(device const float4 *x,device const float4 *w,device float *scores,
+                         uint expert [[threadgroup_position_in_grid]],
+                         uint lane [[thread_index_in_simdgroup]]) {
+    float sums[4]={};
+    for(uint j=lane;j<512;j+=32) {
+        float4 b=w[expert*512+j];
+        for(uint t=0;t<4;++t) sums[t]+=dot(x[t*512+j],b);
+    }
+    for(uint t=0;t<4;++t) {
+        float score=simd_sum(sums[t]);
+        if(!lane) scores[t*256+expert]=score;
+    }
+}
 
 // One compact descriptor per active expert. Lanes for each expert are
 // contiguous. A token visits an expert at most once, hence <=25 entries.
@@ -390,10 +422,11 @@ inline void step_routes(device const uchar *w,device const float4 *x,device floa
     // R4 stores channel pairs (0,2) and (1,3) in the same bytes.
     constexpr uint delta=Q==23 ? 2 : 1;
     if(Q==23) row=row/4*4+row%4/2;
-    // At eight routes the gate/up kernel already holds 32 accumulators.
-    // Decode four values at a time there to limit register pressure.
+    // Reuse both channels even at eight routes for Q4_K and IQ4_XS.
+    // Keep the narrower Q5_K loads for the eight-route projection.
     constexpr bool low=Q==2 || Q==3 || Q==42;
-    constexpr bool paired=!low && (down || W<=4);
+    constexpr bool widePair=routedPairs() && (Q==4 || Q==23);
+    constexpr bool paired=!low && (down || W<=4 || widePair);
     uint routes[W];
     float2 g[W]={},u[W]={};
     for(uint t=0;t<W;++t) routes[t]=ids[min(t,n-1)];
@@ -402,7 +435,7 @@ inline void step_routes(device const uchar *w,device const float4 *x,device floa
         if(paired && Q==23) {
             step_r4_pair(w,row,j*4,va);
             step_r4_pair(w+bytes,row,j*4,vb);
-        } else if(paired && W<=4) {
+        } else if(paired && (W<=4 || widePair)) {
             step_pair<Q>(w,row,j*4,width,va);
             if(!down) step_pair<Q>(w+bytes,row,j*4,width,vb);
         } else if(paired) for(uint r=0;r<2;++r) {

@@ -40,7 +40,7 @@ static void check_step_policy() {
 int main(int argc,char **argv) {
     check_step_policy();
     bool full=argc==2 && !strcmp(argv[1],"--full-head");
-    @autoreleasepool {
+    for(bool routed:{false,true}) @autoreleasepool {
         const char *src=
 #include "step_source.h"
         R"metal(
@@ -73,7 +73,7 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
         auto dev=MTLCreateSystemDefaultDevice();
         auto queue=[dev newCommandQueue];
         auto opt=[MTLCompileOptions new];
-        opt.preprocessorMacros=@{@"QWEN_SLAB_PREFILL": @1};
+        opt.preprocessorMacros=routed ? @{@"QWEN_ROUTED": @1} : @{@"QWEN_SLAB_PREFILL": @1};
         opt.mathMode=MTLMathModeSafe;
         opt.mathFloatingPointFunctions=MTLMathFloatingPointFunctionsPrecise;
         NSError *err=nil;
@@ -133,7 +133,7 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
                 }
             }
         }
-        // Prefill must preserve all 256 router scores, including partial
+        // Both tiled kernels preserve all 256 router scores, including partial
         // four-token tiles. Guard the first row beyond the logical extent.
         {
             constexpr unsigned k=2048,n=256;
@@ -141,19 +141,20 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
             std::mt19937 random(147);
             for(Buffer b:{w,x}) for(unsigned i=0;i<b.length/4;++i)
                 ((float *)b.contents)[i]=float(int(random()%2001)-1000)/997.f;
-            for(unsigned rows=5;rows<=8;++rows) {
+            for(unsigned rows=4;rows<=8;++rows) {
                 auto cmd=[queue commandBuffer];
                 auto enc=[cmd computeCommandEncoder];
                 for(bool tiled:{false,true}) {
-                    auto fn=[lib newFunctionWithName:tiled ? @"expert_scores4" : @"expert_scores"];
+                    bool step=tiled && rows==4;
+                    auto fn=[lib newFunctionWithName:step ? @"step_scores4" : tiled ? @"expert_scores4" : @"expert_scores"];
                     auto pipe=[dev newComputePipelineStateWithFunction:fn error:nil];
                     assert(pipe);
                     [enc setComputePipelineState:pipe];
                     [enc setBuffer:x offset:0 atIndex:0];
                     [enc setBuffer:w offset:0 atIndex:1];
                     [enc setBuffer:tiled ? out : ref offset:0 atIndex:2];
-                    if(tiled) [enc setBytes:&rows length:4 atIndex:3];
-                    [enc dispatchThreadgroups:MTLSizeMake(tiled ? 64 : 32,tiled ? (rows+3)/4 : rows,1)
+                    if(tiled && !step) [enc setBytes:&rows length:4 atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake(step ? 256 : tiled ? 64 : 32,tiled ? (rows+3)/4 : rows,1)
                          threadsPerThreadgroup:MTLSizeMake(32,1,1)];
                 }
                 [enc endEncoding];
@@ -1043,6 +1044,13 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
             unsigned block=down ? 1408 : format==23 ? 560 : 1152;
             for(unsigned i=0;i<arena.length;++i)
                 data[i]=i%block<(format==23 ? 16 : 32) ? 0x21 : rng();
+            if(format==23) {
+                // R4 starts with four FP32 scales. A repeated 0x21 byte
+                // makes every IQ4 weight round to zero in half precision.
+                const float scales[]={0x1p-14f,0x1p-15f,-0x1p-14f,-0x1p-15f};
+                for(unsigned i=0;i<2*bytes;i+=block)
+                    memcpy(data+i,scales,sizeof(scales));
+            }
             {
                 constexpr unsigned stripes=2048*512/8;
                 auto errors=buffer(stripes);
@@ -1098,7 +1106,7 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
                 assert(cmd.status==MTLCommandBufferStatusCompleted);
             };
             project(1,one);
-            for(unsigned width:{2,3,4,5,7,8,9,25}) {
+            for(unsigned width:{2,3,4,5,6,7,8,9,25}) {
                 project(width,many);
                 assert(!memcmp(one.contents,many.contents,one.length));
                 for(unsigned i=0;i<25;++i)

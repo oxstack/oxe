@@ -10,8 +10,16 @@ use serde_json::json;
 use std::{collections::BTreeMap, fs};
 
 #[cfg(test)]
-const DENSE_MODES: [DenseQuantMode; 8] = [
-    Bf16, Q8, Q4Had, Q4HadAgg, Q4HadK, Q45Had, Q45HadV, Q4HadHead,
+const DENSE_MODES: [DenseQuantMode; 9] = [
+    Bf16,
+    Q8,
+    Q4Had,
+    Q4HadAgg,
+    Q4HadK,
+    Q45Had,
+    Q45HadV,
+    Q4HadHead,
+    AllQ4HeadQ5,
 ];
 
 const S: Shape = Shape {
@@ -1645,7 +1653,7 @@ fn dense_plan_bytes_and_fingerprints() {
     write_st(dir.path(), fixtures().0);
     let (files, desc) = weights::Files::open(dir.path()).unwrap();
     let mut fingerprints = std::collections::HashSet::new();
-    let [_, _, base, _, k, mixed, mixed_v, head] = DENSE_MODES.map(|mode| {
+    let [_, _, base, _, k, mixed, mixed_v, head, all_q4_q5] = DENSE_MODES.map(|mode| {
         let estimate = files.plan(&desc, S, false, mode).unwrap();
         let loaded = files.plan(&desc, S, true, mode).unwrap();
         assert_eq!(estimate.bytes, loaded.bytes);
@@ -1668,8 +1676,43 @@ fn dense_plan_bytes_and_fingerprints() {
     let gdp = desc.trunk.iter().filter(|b| b.mixer == Mixer::Gdp).count() as u64;
     assert_eq!(base - k, gdp * 48 * (34 - 18));
     assert_eq!(k - mixed, 16 * (34 - 22));
+    assert!(all_q4_q5 < mixed_v);
     assert_eq!(mixed - mixed_v, gdp * 24 * (34 - 18));
     assert_eq!(base - head, 16 * (34 - 18));
+}
+
+#[test]
+fn decode_top1_matches_decode_all_q4_head_q5() {
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    let make = || {
+        let (files, desc) = weights::Files::open(dir.path()).unwrap();
+        Engine::new(
+            (files.plan(&desc, S, true, AllQ4HeadQ5).unwrap(), 464),
+            S,
+            32,
+            INITIAL_DEPTH,
+            Pools {
+                spin: None,
+                decode: compute_pool(&[], 2).unwrap(),
+                prefill: None,
+            },
+            false,
+            || Some(u64::MAX),
+        )
+        .unwrap()
+    };
+    let mut a = make();
+    let mut b = make();
+    assert!(a.graph.shared.plan.root.m["output"].q5_planes.is_some());
+    for tok in [1u32, 3, 7, 2] {
+        let row = a.decode(tok).unwrap();
+        let want_id = crate::engine::winner_row(&row);
+        let want_score = row[want_id as usize];
+        let (got_id, got_score) = b.decode_top1(tok).unwrap();
+        assert_eq!(got_id, want_id);
+        assert_eq!(got_score.to_bits(), want_score.to_bits());
+    }
 }
 
 #[test]
