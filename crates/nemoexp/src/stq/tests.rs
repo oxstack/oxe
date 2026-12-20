@@ -1986,7 +1986,7 @@ pub(crate) fn metal_fixture<'a>(
         for (i, mat) in [up, down].into_iter().enumerate() {
             let n = if i == 1 && sparse { 1 } else { 4 };
             for (j, tile) in mat.chunks_exact_mut(n * (rate.bytes() + 2)).enumerate() {
-                for scale in tile[..2 * n].chunks_exact_mut(2) {
+                for scale in tile[..2 * n].as_chunks_mut::<2>().0 {
                     let sign = if n == 1 && (j / 6) % 2 != 0 { -1. } else { 1. };
                     scale.copy_from_slice(
                         &f16::from_f32(sign * (1. + (scale[0] % 16) as f32 / 16.) / 4096.)
@@ -2034,7 +2034,9 @@ pub(crate) fn metal_fixture<'a>(
                     &w.panel.rows
                 };
                 v[..m * NANO.latent]
-                    .chunks_exact(NANO.latent)
+                    .as_chunks::<{ NANO.latent }>()
+                    .0
+                    .iter()
                     .map(|r| r.to_vec())
             })
             .collect();
