@@ -420,7 +420,107 @@ pub(super) fn fleet_reserve(batch: usize, hmx: bool, stage_width: usize) -> Resu
         .ok_or_else(|| "fleet reserve overflow".into())
 }
 
+// Layer-split request protocol v1. Hello's bounded word vector carries
+// the BLAKE3 digest of the validated index (magic, checkpoint, rates and
+// every record hash). An empty vector means no usable pack.
+const REQUEST: u64 = u64::from_le_bytes(*b"STQREQ01");
+
+struct Sidecar {
+    checkpoint: std::path::PathBuf,
+    digest: Option<[u8; 32]>,
+}
+impl Sidecar {
+    fn path(&self) -> Option<std::path::PathBuf> {
+        let path = std::env::var_os("OXE_NEMO_STQ_PATH")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                if self.checkpoint.is_dir() {
+                    self.checkpoint.join("model.oxstq")
+                } else {
+                    self.checkpoint.with_extension("oxstq")
+                }
+            });
+        (!path
+            .as_os_str()
+            .as_encoded_bytes()
+            .iter()
+            .all(u8::is_ascii_whitespace)
+            && path.is_file())
+        .then_some(path)
+    }
+
+    fn attach(&mut self, e: &Engine) -> Result<[u8; 32]> {
+        if let Some(id) = self.digest {
+            return Ok(id);
+        }
+        let path = self.path().ok_or("missing Nano STQ file")?;
+        let shared = &e.graph.shared;
+        // A stage plan omits unowned experts. Validate the complete index
+        // against metadata only, keeping the actual weights partitioned.
+        let (files, desc) = Files::open(&self.checkpoint)?;
+        let full = files.partition(&desc, e.graph.s, false, shared.plan.dense, 0..41, None)?;
+        if full.checkpoint_fingerprint != shared.plan.checkpoint_fingerprint {
+            return Err("Nano checkpoint changed".into());
+        }
+        let workers = shared.pool.current_num_threads();
+        let tokens = MAX_VERIFY_ROWS + 1;
+        let reserve = crate::stq::reserve(workers, tokens);
+        let mut arena = shared.lock()?;
+        arena.charge(reserve, shared.available)?;
+        let result = crate::stq::Store::validated(&path, &full, workers, tokens);
+        let (store, digest) = match result {
+            Ok(pair) if arena.cache.capacity() > 80 => pair,
+            other => {
+                arena.release(reserve, shared.available);
+                return Err(other
+                    .err()
+                    .unwrap_or_else(|| "insufficient STQ ring capacity".into()));
+            }
+        };
+        arena.cache.decode.reserve_stq(shared.shape);
+        arena.cache.attach_stq(store);
+        self.digest = Some(digest);
+        Ok(digest)
+    }
+
+    fn offer(&mut self, e: &Engine, fast: bool) -> Vec<u32> {
+        if fast {
+            if let Ok(id) = self.attach(e) {
+                return id
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(u32::from_le_bytes)
+                    .collect();
+            }
+        }
+        vec![]
+    }
+}
+
+fn request(fast: bool, digest: Vec<u32>) -> Frame {
+    Hello {
+        compact: fast,
+        probe: REQUEST,
+        partition: digest,
+    }
+}
+
+fn reset_stage(e: &mut Engine) {
+    e.reset();
+    e.graph.embeddings.clear();
+    e.begin_request();
+}
+
+// The negotiated mode is immutable until the next acknowledged reset.
+// None/Last boundaries are committed prompt chunks, including short tails.
+fn stage_mode(e: &mut Engine, fast: bool, output: Output) {
+    e.set_fast_stq_decode(fast && !matches!(output, Output::None | Output::Last));
+}
+
 pub struct Node {
+    sidecar: Sidecar,
     pub(super) engine: Engine,
     split: Option<usize>,
     spec_ahead: bool,
@@ -583,8 +683,20 @@ impl Node {
             .and_then(|n| n.checked_add(reserve))
             .ok_or("fleet memory overflow")?;
         let hybrid = !worker && !mixed && (auto || banks > 0);
+        let mut sidecar = Sidecar {
+            checkpoint: path.to_owned(),
+            digest: None,
+        };
+        // When the MXFP4 partition cannot fit, retain the same bounded
+        // streaming working set used for whole-bank hybrid execution.
+        let constrained =
+            split.is_some() && available.saturating_sub(fixed) / stride < slots as u64;
         // Eight positions can need ten distinct local routes each.
-        let minimum = if hybrid { slots.min(80) } else { slots };
+        let minimum = if hybrid || (constrained && sidecar.path().is_some()) {
+            slots.min(80)
+        } else {
+            slots
+        };
         let required = (minimum as u64)
             .checked_mul(stride)
             .and_then(|n| n.checked_add(fixed))
@@ -612,7 +724,11 @@ impl Node {
         if engine.graph.shared.batch.min(ctx) != batch {
             return Err("Nano prefill batch changed during admission".into());
         }
+        if constrained {
+            sidecar.attach(&engine)?;
+        }
         let node = Self {
+            sidecar,
             engine,
             spec_ahead,
             epoch: 0,
@@ -705,8 +821,12 @@ impl Node {
                     .filter_map(|(i, (b, _))| (b.ffn == Ffn::Moe).then_some(i as u32)),
             );
         } else if let Some(split) = self.split {
-            // Stage protocol v3. Reject old peers before exchanging any rows.
-            layout.extend([split as u32, oxe_mesh::nemo::STAGE_PROTOCOL])
+            // Bind the request extension to stage v3 before exchanging rows.
+            layout.extend([
+                split as u32,
+                oxe_mesh::nemo::STAGE_PROTOCOL,
+                u32::from_le_bytes(*b"STQ1"),
+            ])
         } else {
             layout.extend(
                 self.engine
@@ -807,6 +927,7 @@ impl Node {
         };
         self.epoch = self.epoch.checked_add(1).ok_or("session epoch exhausted")?;
         Ok(Fleet {
+            sidecar: &mut self.sidecar,
             ahead: self.spec_ahead.then(|| Ahead::new(self.epoch)),
             engine: &mut self.engine,
             stage,
@@ -827,13 +948,33 @@ impl Node {
         let result = self.session(link);
         self.engine.reset();
         self.engine.graph.embeddings.clear();
+        self.engine.set_fast_stq_decode(false);
+        self.engine.release_fast_stq_ring()?;
         result
     }
     fn session(&mut self, mut link: Link) -> Result<()> {
         let e = &mut self.engine;
         let s = e.graph.s;
+        let mut active = false;
         loop {
             match (self.split, rpc(link.recv())?) {
+                (
+                    Some(_),
+                    Hello {
+                        compact: fast,
+                        probe: REQUEST,
+                        partition: peer,
+                    },
+                ) if peer.is_empty() || (fast && peer.len() == 8) => {
+                    reset_stage(e);
+                    let local = self.sidecar.offer(e, fast);
+                    active = fast && !local.is_empty() && local == peer;
+                    if !active {
+                        e.release_fast_stq_ring()?;
+                    }
+                    e.set_fast_stq_decode(active);
+                    rpc(link.send(request(active, local)))?;
+                }
                 (None, WideExperts { block, rows }) => {
                     let first = self.plan.cut(block as usize, s.experts);
                     serve_wide(e, &mut link, block, rows, first)?;
@@ -964,6 +1105,7 @@ impl Node {
                         .collect();
                     #[cfg(test)]
                     let start = Instant::now();
+                    stage_mode(e, active, output);
                     let window = verify(e, tokens, &mut streams, split..40)?;
                     let (rows, ids) = project(e, &window.hidden, output)?;
                     if matches!(output, Output::Greedy | Output::Step) {
@@ -986,6 +1128,7 @@ impl Node {
                         return Err("expected decision".into());
                     };
                     settle(e, window, keep as usize)?;
+                    e.set_fast_stq_decode(active);
                     rpc(link.send(Ack))?;
                 }
                 _ => return Err("unexpected Nano request".into()),
@@ -1486,6 +1629,7 @@ fn stage_greedy(
 }
 
 pub struct Fleet<'a> {
+    sidecar: &'a mut Sidecar,
     engine: &'a mut Engine,
     stage: Option<(Link, usize)>,
     pending: Option<Pending>,
@@ -1499,9 +1643,50 @@ impl Drop for Fleet<'_> {
         self.engine.set_cancel(None);
         self.engine.graph.remote = None;
         self.engine.reset();
+        self.engine.graph.embeddings.clear();
+        self.engine.set_fast_stq_decode(false);
+        let _ = self.engine.release_fast_stq_ring();
     }
 }
 impl Fleet<'_> {
+    /// Start a fresh layer-split request, discarding all prior KV and
+    /// predictions. Pass true only for explicit :fast. Returns the agreed
+    /// decode mode. Existing callers that omit this remain strict.
+    pub fn begin_request(&mut self, fast: bool) -> Result<bool> {
+        self.ready()?;
+        let Some((link, _)) = &mut self.stage else {
+            return Err("request negotiation requires a layer split".into());
+        };
+        self.valid = false;
+        self.next.clear();
+        if let Some(a) = &mut self.ahead {
+            *a = Ahead::new(a.epoch);
+        }
+        reset_stage(self.engine);
+        let local = self.sidecar.offer(self.engine, fast);
+        rpc(link.send(request(fast, local.clone())))?;
+        let Hello {
+            compact: active,
+            probe: REQUEST,
+            partition: peer,
+        } = rpc(link.recv())?
+        else {
+            return Err("missing Nano request acknowledgement".into());
+        };
+        if active != (fast && !local.is_empty() && local == peer) || !matches!(peer.len(), 0 | 8) {
+            return Err("invalid Nano STQ negotiation".into());
+        }
+        if !active {
+            self.engine.release_fast_stq_ring()?;
+            if fast {
+                eprintln!("Nano fleet :fast falling back to strict MXFP4 (missing, invalid or mismatched STQ sidecar)");
+            }
+        }
+        self.engine.set_fast_stq_decode(active);
+        self.valid = true;
+        Ok(active)
+    }
+
     /// Local keys and LFU counts in the Nano server's hotset.bin format.
     pub fn profile(&self) -> Vec<u8> {
         self.engine.profile()
@@ -1686,6 +1871,13 @@ impl Fleet<'_> {
     }
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<Row> {
         self.ready()?;
+        let active = self.engine.graph.stats.fast_stq;
+        self.engine.set_fast_stq_decode(false);
+        let result = self.strict_prefill(tokens);
+        self.engine.set_fast_stq_decode(active);
+        result
+    }
+    fn strict_prefill(&mut self, tokens: &[u32]) -> Result<Row> {
         self.engine.check(tokens)?;
         if let Some(a) = &mut self.ahead {
             if a.child.take().is_some() {
@@ -1963,6 +2155,191 @@ mod stage_tests {
         row.iter().map(|x| x.to_bits()).collect()
     }
 
+    #[test]
+    fn request_falls_back_on_missing_or_different_pack() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("copy.gguf");
+        let mut plain = mini::stage_fixture(&path);
+        let s = plain.graph.s;
+        let node = |worker| {
+            Node::load(
+                &path,
+                32,
+                32 << 30,
+                LayerSplit { split: 20 },
+                worker,
+                s,
+                Bf16,
+            )
+            .unwrap()
+        };
+        let mut a = node(false);
+        // Sparse zero records with valid digests, as in write_mini_pack.
+        use crate::stq::Rate;
+        let write = |version: u8, rate: Rate| {
+            let mut index = b"OXSTQ1\0\x01".to_vec();
+            index[5] = version;
+            index.extend(plain.graph.shared.plan.checkpoint_fingerprint);
+            let count: usize = plain
+                .graph
+                .shared
+                .plan
+                .blocks
+                .iter()
+                .map(|(_, w)| w.experts.len())
+                .sum();
+            let size = 2 * NANO.latent * NANO.hidden / 512 * rate.tile();
+            let digest = blake3::hash(&vec![0; size]);
+            for _ in 0..count {
+                index.push(rate as u8);
+                index.extend(digest.as_bytes());
+            }
+            index.extend(blake3::hash(&index).as_bytes());
+            let mut f = std::fs::File::create(path.with_extension("oxstq")).unwrap();
+            f.write_all(&index).unwrap();
+            f.set_len((index.len() + size * count) as u64).unwrap();
+        };
+        write(b'2', Rate::Two);
+        let (files, desc) = Files::open(&path).unwrap();
+        let meta = files
+            .partition(&desc, s, false, Bf16, 20..41, None)
+            .unwrap();
+        let fixed = meta.bytes + 32 * KV_BYTES + RESERVE;
+        let stride = (s.latent * s.hidden / 32 * 34) as u64;
+        let limited = |slots| {
+            Node::load(
+                &path,
+                32,
+                fixed + slots * stride,
+                LayerSplit { split: 20 },
+                true,
+                s,
+                Bf16,
+            )
+        };
+        assert!(limited(80u64).is_err());
+        let stage = limited(128u64).unwrap();
+        assert!(stage.streaming && stage.sidecar.digest.is_some());
+        drop(stage);
+        let id = a.sidecar.attach(&a.engine).unwrap();
+        std::fs::remove_file(path.with_extension("oxstq")).unwrap();
+        let missing = node(true);
+        write(b'1', Rate::Two);
+        let mut different = node(true);
+        assert_ne!(id, different.sidecar.attach(&different.engine).unwrap());
+        std::fs::remove_file(path.with_extension("oxstq")).unwrap();
+        write(b'2', Rate::Three);
+        let mut rates = node(true);
+        assert_ne!(id, rates.sidecar.attach(&rates.engine).unwrap());
+        std::fs::remove_file(path.with_extension("oxstq")).unwrap();
+        for mut b in [missing, different, rates] {
+            let (client, server) = UnixStream::pair().unwrap();
+            let worker = std::thread::spawn(move || {
+                b.serve(Link::new(server, [6; 32], true)).unwrap();
+                assert_eq!(b.engine.graph.stats.stq_routes, 0);
+            });
+            let mut fleet = a.connect(Link::new(client, [6; 32], false)).unwrap();
+            assert!(!fleet.begin_request(true).unwrap());
+            plain.reset();
+            assert_eq!(
+                bits(&plain.prefill(&[1, 2]).unwrap()),
+                bits(&fleet.prefill(&[1, 2]).unwrap())
+            );
+            assert_eq!(
+                bits(&plain.decode(3).unwrap()),
+                bits(&fleet.verify(&[3]).unwrap()[0])
+            );
+            assert!(fleet.begin_request(false).is_err());
+            fleet.commit(1).unwrap();
+            assert_eq!(fleet.engine.graph.stats.stq_routes, 0);
+            fleet.close().unwrap();
+            worker.join().unwrap();
+        }
+    }
+
+    // testkit pads the miniature 32-wide latents for production STQ kernels.
+    #[cfg(feature = "testkit")]
+    #[test]
+    fn stq2_live_stage_parity() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("copy.gguf");
+        let pack = path.with_extension("oxstq");
+        let mut plain = mini::stage_fixture(&path);
+        let s = plain.graph.s;
+        crate::stq::write_mini_pack(&pack, &plain.graph.shared.plan, crate::stq::Format::Stq2);
+        plain.attach_fast_stq(&pack).unwrap();
+        let node = |worker| {
+            Node::load(
+                &path,
+                32,
+                32 << 30,
+                LayerSplit { split: 20 },
+                worker,
+                s,
+                Bf16,
+            )
+            .unwrap()
+        };
+        let mut a = node(false);
+        let mut b = node(true);
+        for ahead in [false, true] {
+            a.spec_ahead = ahead;
+            let (client, server) = UnixStream::pair().unwrap();
+            let worker = std::thread::spawn(move || {
+                b.serve(Link::new(server, [7; 32], true)).unwrap();
+                assert_eq!(b.engine.graph.stats.stq_routes, 0);
+                b
+            });
+            let mut fleet = a.connect(Link::new(client, [7; 32], false)).unwrap();
+            let mut baseline = vec![];
+            for fast in [false, true, false] {
+                assert_eq!(fleet.begin_request(fast).unwrap(), fast);
+                assert!(fleet.tokens().is_empty());
+                plain.reset();
+                plain.begin_request();
+                let prompt = [2, 3, 1];
+                let row = plain.prefill(&prompt).unwrap();
+                assert_eq!(bits(&row), bits(&fleet.prefill(&prompt).unwrap()));
+                assert_eq!(fleet.engine.graph.stats.stq_routes, 0);
+                plain.set_fast_stq_decode(fast);
+                let mut seed = winner(&row);
+                let mut actual = vec![];
+                for _ in 0..3 {
+                    let target = plain.decode(seed).unwrap();
+                    let next = winner(&target);
+                    if let Some(a) = &mut fleet.ahead {
+                        a.source = Some(vec![seed, next]);
+                    }
+                    let got = fleet.verify(&[seed]).unwrap();
+                    assert_eq!(bits(&target), bits(&got[0]));
+                    assert_eq!(winner(&got[0]), next);
+                    actual.push(bits(&got[0]));
+                    fleet.commit(1).unwrap();
+                    seed = next;
+                }
+                if ahead {
+                    assert_eq!(fleet.ahead.as_ref().unwrap().reused, 2);
+                }
+                fleet.verify(&[seed, 1]).unwrap();
+                fleet.commit(0).unwrap();
+                assert_eq!(
+                    fleet.greedy(&[seed]).unwrap(),
+                    (1, winner(&plain.decode(seed).unwrap()))
+                );
+                assert_eq!(fleet.tokens(), plain.tokens());
+                assert_eq!(fleet.engine.graph.stats.stq_routes > 0, fast);
+                if baseline.is_empty() {
+                    baseline = actual;
+                } else if fast {
+                    assert_ne!(baseline, actual);
+                } else {
+                    assert_eq!(baseline, actual);
+                }
+            }
+            fleet.close().unwrap();
+            b = worker.join().unwrap();
+        }
+    }
     #[test]
     fn spec_ahead_plain_parity() {
         let dir = tempfile::tempdir().unwrap();
