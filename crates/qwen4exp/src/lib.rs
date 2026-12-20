@@ -78,3 +78,93 @@ pub fn ggml_prod_cpu_sha256() -> &'static str {
     }
 }
 pub mod xray;
+
+#[cfg(all(test, qsa_asm))]
+mod hc_post_tests {
+    unsafe extern "C" {
+        fn fg_hc_tap4(
+            out: *mut f32,
+            residual: *const f32,
+            block: *const f32,
+            tap: *mut f32,
+            weights: *const f32,
+            stride: usize,
+            tiles: usize,
+        );
+        fn fg_hc_ffn4(
+            out: *mut f32,
+            residual: *const f32,
+            moe: *const f32,
+            shared: *const f32,
+            weights: *const f32,
+            stride: usize,
+            tiles: usize,
+        );
+    }
+
+    #[test]
+    fn hc_post_matches_scalar_fma_and_preserves_stripe_edges() {
+        let mut seed = 47_u32;
+        let mut value = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed as i32) as f32 * 1.0e-9
+        };
+        let weights = [0.17, 1.33, 0.51, 1.91, 0.735];
+        for tiles in [1, 4, 28, 320] {
+            let n = tiles * 8;
+            let stride = n + 2;
+            let residual: Vec<_> = (0..4 * stride).map(|_| value()).collect();
+            let block: Vec<_> = (0..n).map(|_| value()).collect();
+            let shared: Vec<_> = (0..n).map(|_| value()).collect();
+            for ffn in [false, true] {
+                let mut expected = vec![99.0_f32; residual.len()];
+                let mut mean = vec![99.0_f32; stride];
+                for i in 0..n {
+                    let b = if ffn {
+                        shared[i].mul_add(weights[4], block[i])
+                    } else {
+                        block[i]
+                    };
+                    let y = core::array::from_fn::<_, 4, _>(|s| {
+                        let j = s * stride + i + 1;
+                        expected[j] = b.mul_add(weights[s], residual[j]);
+                        expected[j]
+                    });
+                    if !ffn {
+                        mean[i + 1] = ((y[0] + y[1]) + (y[2] + y[3])) * 0.25;
+                    }
+                }
+                let mut out = vec![99.0_f32; residual.len()];
+                let mut tap = vec![99.0_f32; stride];
+                // SAFETY: four disjoint n-float stripes with a guard on each
+                // side, n inputs, five weights and a positive n/8 tile count.
+                unsafe {
+                    if ffn {
+                        fg_hc_ffn4(
+                            out.as_mut_ptr().add(1),
+                            residual.as_ptr().add(1),
+                            block.as_ptr(),
+                            shared.as_ptr(),
+                            weights.as_ptr(),
+                            stride * 4,
+                            tiles,
+                        );
+                    } else {
+                        fg_hc_tap4(
+                            out.as_mut_ptr().add(1),
+                            residual.as_ptr().add(1),
+                            block.as_ptr(),
+                            tap.as_mut_ptr().add(1),
+                            weights.as_ptr(),
+                            stride * 4,
+                            tiles,
+                        );
+                    }
+                }
+                for (got, want) in out.iter().chain(&tap).zip(expected.iter().chain(&mean)) {
+                    assert_eq!(got.to_bits(), want.to_bits());
+                }
+            }
+        }
+    }
+}

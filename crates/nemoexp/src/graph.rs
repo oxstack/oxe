@@ -683,7 +683,15 @@ impl Gdp {
                 }
             });
         stats.gdp_glue_ns += start.elapsed().as_nanos();
-        self.flat_scan(w, s, scratch, &alpha, &beta, layer.for_gdp(s), stats)?;
+        self.flat_scan(
+            w,
+            s,
+            scratch,
+            &alpha,
+            &beta,
+            layer.for_gdp(s, rows, true),
+            stats,
+        )?;
         let start = Instant::now();
         let scales = &w.v["ssm_norm"];
         scratch
@@ -1233,7 +1241,10 @@ pub(crate) fn replay(
         #[cfg(not(feature = "npu-prefill"))]
         let _ = b;
         #[cfg(feature = "npu-prefill")]
-        if let Some(layer) = hmx.and_then(|rt| crate::hmx::Layer(rt, b).for_gdp(s)) {
+        // Keep replay on the exact same decode/verification recurrence backend.
+        if let Some(layer) =
+            hmx.and_then(|rt| crate::hmx::Layer(rt, b).for_gdp(s, deltas.len(), false))
+        {
             state.decode_hvx(
                 w,
                 s,
@@ -3622,7 +3633,7 @@ impl Graph {
                 .shared
                 .hmx
                 .as_ref()
-                .and_then(|rt| crate::hmx::Layer(rt, b).for_gdp(s));
+                .and_then(|rt| cpu_projection_gdp(rt, b, s, streams.len(), &self.stats));
             #[cfg(feature = "npu-prefill")]
             let accelerated = hmx.is_some();
             #[cfg(not(feature = "npu-prefill"))]
@@ -5349,6 +5360,17 @@ fn compare_kv(repeats: usize) {
         assert_eq!((b, d), (1280 * n, 716 * n));
         assert!(cos > 0.999);
     }
+}
+
+#[cfg(feature = "npu-prefill")]
+fn cpu_projection_gdp<'a>(
+    slot: &'a crate::hmx::Slot,
+    b: usize,
+    s: Shape,
+    rows: usize,
+    stats: &Stats,
+) -> Option<crate::hmx::Layer<'a>> {
+    crate::hmx::Layer(slot, b).for_gdp(s, rows, stats.prefilling)
 }
 
 #[cfg(feature = "npu-prefill")]
