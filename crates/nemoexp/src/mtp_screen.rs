@@ -1,4 +1,4 @@
-//! Draft-only signed FWHT screen. Scores are never used as target logits.
+//! Draft-only signed FWHT screens. Scores are never used as target logits.
 //!
 //! The sign mask is the Walsh pattern (-1)^popcount(a & b) at 8a+b.
 //! Its transform is flat even for constant inputs. Both operands use H/8.
@@ -270,7 +270,7 @@ fn scan(rows: &[[Block; N]], q: &[Query; N], dst: &mut [f32]) {
 // Nemo's matching rotation for Q4/Q5 before the signed FWHT.
 fn unpack(m: &Matrix, row: usize, w: &mut [f32; D]) {
     if !m.supports_subset() {
-        m.row(row, w);
+        m.row(row, &mut w[..m.cols]);
         return;
     }
     let r = row % 4;
@@ -317,27 +317,166 @@ fn unpack(m: &Matrix, row: usize, w: &mut [f32; D]) {
     }
 }
 
+// Two bipolar planes encode h as 2*high + low in {-3,-1,1,3}.
+// Count mismatches instead of complementing each XOR for XNOR:
+// dot = 3D - 2*(2*high_misses + low_misses).
+mod signs {
+    use super::{D, N};
+    pub(super) type Bits = [u64; N];
+    pub(super) type Planes = [Bits; 2];
+
+    #[inline]
+    fn portable(w: &Bits, [lo, hi]: &Planes) -> i32 {
+        let mut misses = 0;
+        for i in 0..N {
+            misses += (w[i] ^ lo[i]).count_ones() + 2 * (w[i] ^ hi[i]).count_ones();
+        }
+        3 * D as i32 - 2 * misses as i32
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "popcnt")]
+    fn popcnt(w: &Bits, q: &Planes) -> i32 {
+        portable(w, q)
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[target_feature(enable = "neon")]
+    fn neon(w: &Bits, [lo, hi]: &Planes) -> i32 {
+        use std::arch::aarch64::*;
+        // 24 vectors contribute at most 192 per byte in each accumulator.
+        const _: () = assert!(N == 48);
+        let mut a = vdupq_n_u8(0);
+        let mut b = a;
+        for i in (0..N).step_by(2) {
+            // SAFETY: i is even and i+1 < N in all three arrays.
+            unsafe {
+                let row = vld1q_u64(w.as_ptr().add(i));
+                let count = |x: &Bits| {
+                    vcntq_u8(vreinterpretq_u8_u64(veorq_u64(
+                        row,
+                        vld1q_u64(x.as_ptr().add(i)),
+                    )))
+                };
+                a = vaddq_u8(a, count(lo));
+                b = vaddq_u8(b, count(hi));
+            }
+        }
+        3 * D as i32 - 2 * i32::from(vaddlvq_u8(a) + 2 * vaddlvq_u8(b))
+    }
+
+    #[inline]
+    pub(super) fn dot(w: &Bits, q: &Planes) -> i32 {
+        // SAFETY: each target feature is checked before use.
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("popcnt") {
+            return unsafe { popcnt(w, q) };
+        }
+        #[cfg(target_arch = "aarch64")]
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            return unsafe { neon(w, q) };
+        }
+        portable(w, q)
+    }
+
+    #[test]
+    fn coarse2_dot() {
+        let mut seed = 47u64;
+        let mut bits = || {
+            std::array::from_fn(|_| {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                seed
+            })
+        };
+        for _ in 0..128 {
+            let w = bits();
+            let q = [bits(), bits()];
+            assert_eq!(dot(&w, &q), portable(&w, &q));
+        }
+        for (lo, hi, value) in [(0, 0, -3), (!0, 0, -1), (0, !0, 1), (!0, !0, 3)] {
+            assert_eq!(dot(&[!0; N], &[[lo; N], [hi; N]]), value * D as i32);
+        }
+    }
+}
+
+const COARSE_K: usize = 128;
+const COARSE_BYTES: usize = crate::NANO.vocab * (size_of::<signs::Bits>() + 2 + 4) + 32768;
+
+enum Rows {
+    Lloyd(Vec<[Block; N]>),
+    Coarse {
+        bits: Vec<signs::Bits>,
+        norms: Vec<half::f16>,
+    },
+}
+
+// Use the same signed FWHT on both sides to spread activation outliers.
+// Common positive factors (query scale and 1/sqrt(D)) don't affect rank.
+fn planes(v: &mut [f32; D]) -> signs::Planes {
+    for block in v.as_chunks_mut::<64>().0 {
+        *block = rotate(*block);
+    }
+    let scale = 0.498 * (v.iter().map(|x| x * x).sum::<f32>() / D as f32).sqrt();
+    let mut q = [[0; N]; 2];
+    for (j, block) in v.as_chunks::<64>().0.iter().enumerate() {
+        for (i, &x) in block.iter().enumerate() {
+            let c = code(x, scale);
+            q[0][j] |= u64::from(c & 1) << i;
+            q[1][j] |= u64::from(c >> 1) << i;
+        }
+    }
+    q
+}
+
 pub(crate) struct Screen {
-    rows: Vec<[Block; N]>,
+    rows: Rows,
     scores: Row,
     ids: [usize; MAX],
     scratch: crate::weights::SubsetScratch,
 }
 impl Screen {
     pub(crate) fn len(&self) -> usize {
-        self.rows.len()
+        self.scores.len()
+    }
+    pub(crate) fn coarse(&self) -> bool {
+        matches!(self.rows, Rows::Coarse { .. })
     }
     pub(crate) fn configured(
         plan: &crate::weights::Plan,
         charge: impl FnOnce(u64) -> Result<()>,
     ) -> Result<Option<Self>> {
-        if plan.fleet || std::env::var("OXE_NEMO_MTP_2BIT_SCREEN").as_deref() != Ok("1") {
+        if plan.fleet {
             return Ok(None);
         }
         let Some(m) = plan.root.m.get("output") else {
             return Ok(None);
         };
         if m.cols != D || plan.latin.as_ref().map_or(m.rows, |v| v.vocab()) != crate::NANO.vocab {
+            return Ok(None);
+        }
+        let mode = std::env::var("OXE_NEMO_MTP_COARSE2").map(|v| v.trim().to_ascii_lowercase());
+        let auto = match mode.as_deref() {
+            Ok("auto") => Some(true),
+            Ok("on") => Some(false),
+            Err(std::env::VarError::NotPresent) | Ok("off") => None,
+            _ => return Err("expected OXE_NEMO_MTP_COARSE2=auto, on or off".into()),
+        };
+        let adaptive = std::env::var_os("OXE_NEMO_DRAFT_VOCAB").is_none()
+            && std::env::var("OXE_NEMO_MTP_ADAPTIVE_VOCAB").is_ok_and(|v| v != "0" && v != "32768");
+        if adaptive {
+            return Ok(None);
+        }
+        if let Some(auto) = auto {
+            let overridden = std::env::var_os("OXE_NEMO_MTP_2BIT_SCREEN").is_some()
+                || std::env::var_os("OXE_NEMO_DRAFT_VOCAB").is_some();
+            if plan.latin.is_none() && m.rows == crate::NANO.vocab && (!auto || !overridden) {
+                if let Err(e) = charge(COARSE_BYTES as u64) {
+                    return if auto { Ok(None) } else { Err(e) };
+                }
+                return Ok(Some(Self::new_coarse(m, COARSE_K)));
+            }
+        }
+        if std::env::var("OXE_NEMO_MTP_2BIT_SCREEN").as_deref() != Ok("1") {
             return Ok(None);
         }
         let n = match std::env::var("OXE_NEMO_DRAFT_VOCAB") {
@@ -347,11 +486,6 @@ impl Screen {
             },
             Err(_) => 32768,
         };
-        if std::env::var_os("OXE_NEMO_DRAFT_VOCAB").is_none()
-            && std::env::var("OXE_NEMO_MTP_ADAPTIVE_VOCAB").is_ok_and(|v| v != "0" && v != "32768")
-        {
-            return Ok(None);
-        }
         let k = std::env::var("OXE_NEMO_MTP_2BIT_K")
             .unwrap_or_else(|_| "128".into())
             .parse::<usize>()
@@ -383,6 +517,33 @@ impl Screen {
                 std::array::from_fn(|j| Block::pack(&w.as_chunks::<64>().0[j]))
             })
             .collect();
+        Self::with_rows(Rows::Lloyd(rows), n, k)
+    }
+
+    pub(crate) fn new_coarse(m: &Matrix, k: usize) -> Self {
+        assert!(m.cols == D || (cfg!(test) && m.cols < D && !m.supports_subset()));
+        assert!((1..=MAX).contains(&k) && k <= m.rows);
+        let (mut bits, mut norms) = (Vec::new(), Vec::new());
+        (0..m.rows)
+            .into_par_iter()
+            .map(|i| {
+                let mut w = [0.; D];
+                unpack(m, i, &mut w);
+                let norm = half::f16::from_f32(w.iter().map(|x| x * x).sum::<f32>().sqrt());
+                let row = std::array::from_fn(|j| {
+                    let block = rotate(w.as_chunks::<64>().0[j]);
+                    block
+                        .iter()
+                        .enumerate()
+                        .fold(0, |bits, (i, &x)| bits | (u64::from(x >= 0.) << i))
+                });
+                (row, norm)
+            })
+            .unzip_into_vecs(&mut bits, &mut norms);
+        Self::with_rows(Rows::Coarse { bits, norms }, m.rows, k)
+    }
+
+    fn with_rows(rows: Rows, n: usize, k: usize) -> Self {
         Self {
             rows,
             scores: vec![0.; n],
@@ -392,14 +553,30 @@ impl Screen {
     }
     pub(crate) fn winner(&mut self, m: &Matrix, x: &Row) -> Result<(u32, f32)> {
         let mut v = [0.; D];
-        v.copy_from_slice(x);
+        v[..m.cols].copy_from_slice(x);
         if matches!(m.policy, MatrixPolicy::Rotated | MatrixPolicy::Q5Had) {
             crate::rotation::rotate(&mut v);
         }
-        let q = std::array::from_fn(|j| prepare(&v.as_chunks::<64>().0[j]));
-        crate::dispatch::chunks(&mut self.scores, 256, 1, |i, out| {
-            scan(&self.rows[i * 256..], &q, out)
-        });
+        match &self.rows {
+            Rows::Lloyd(rows) => {
+                let q = std::array::from_fn(|j| prepare(&v.as_chunks::<64>().0[j]));
+                crate::dispatch::chunks(&mut self.scores, 256, 1, |i, out| {
+                    scan(&rows[i * 256..], &q, out)
+                });
+            }
+            Rows::Coarse { .. } if v.iter().all(|&x| x == 0.) => self.scores.fill(0.),
+            Rows::Coarse { bits, norms } => {
+                let q = planes(&mut v);
+                crate::dispatch::chunks(&mut self.scores, 256, 1, |i, out| {
+                    let start = i * 256;
+                    for ((dst, row), norm) in
+                        out.iter_mut().zip(&bits[start..]).zip(&norms[start..])
+                    {
+                        *dst = signs::dot(row, &q) as f32 * norm.to_f32();
+                    }
+                });
+            }
+        }
         let k = self.scratch.scores.len() / 4;
         let ids = &mut self.ids[..k];
         // Strict comparisons preserve the lower ID at the cutoff.
@@ -429,7 +606,12 @@ impl Screen {
                 .iter()
                 .zip(self.scratch.scores.as_chunks_mut::<4>().0)
             {
-                m.native_row(id, &mut w, std::slice::from_ref(x), &mut dst[id % 4..]);
+                m.native_row(
+                    id,
+                    &mut w[..m.cols],
+                    std::slice::from_ref(x),
+                    &mut dst[id % 4..],
+                );
             }
         }
         let mut best = (f32::NEG_INFINITY, 0);
@@ -559,6 +741,24 @@ mod tests {
     }
 
     #[test]
+    fn coarse2_norm_breaks_sign_tie_in_last_chunk() {
+        // All rows have identical signs, only the last row has twice the norm.
+        let n = 260;
+        let mut m = crate::weights::bench_decay(n, D);
+        for (i, row) in m.data.as_chunks_mut::<{ 2 * D }>().0.iter_mut().enumerate() {
+            let w = if i + 1 == n { 2. } else { 1. };
+            for dst in row.as_chunks_mut::<2>().0 {
+                dst.copy_from_slice(&half::bf16::from_f32(w).to_le_bytes());
+            }
+        }
+        let mut screen = Screen::new_coarse(&m, COARSE_K);
+        let (id, mass) = screen.winner(&m, &vec![1.; D]).unwrap();
+        assert_eq!(id as usize, n - 1);
+        assert_eq!(mass, 1.);
+        assert!(screen.ids[1..COARSE_K].iter().copied().eq(0..COARSE_K - 1));
+    }
+
+    #[test]
     fn production_survivors() {
         exercise_formats(false);
     }
@@ -623,8 +823,12 @@ mod tests {
                 n,
                 &mut Default::default(),
             );
-            for k in [8, 128, 256] {
-                let mut screen = Screen::new(&m, n, k);
+            for (k, coarse) in [(8, false), (128, false), (256, false), (128, true)] {
+                let mut screen = if coarse {
+                    Screen::new_coarse(&m, k)
+                } else {
+                    Screen::new(&m, n, k)
+                };
                 let (id, mass) = screen.winner(&m, &x).unwrap();
                 let expected: f32 = screen.ids[..k]
                     .iter()
@@ -641,7 +845,7 @@ mod tests {
                     assert_eq!(COUNT.load(Relaxed), 0);
                 }
                 let hit = check(&screen, &full[0], id);
-                if k >= 128 {
+                if k >= 128 && !coarse {
                     assert!(hit);
                 }
                 assert_eq!(screen.winner(&m, &vec![0.; D]).unwrap(), (0, k as f32));
@@ -676,6 +880,54 @@ mod tests {
             .build()
             .unwrap()
             .install(run_benchmark);
+    }
+
+    #[test]
+    #[ignore = "full 262K BF16 head, run alone with optimizations"]
+    fn coarse2_benchmark() {
+        rayon::ThreadPoolBuilder::new()
+            .build()
+            .unwrap()
+            .install(|| {
+                let n = crate::NANO.vocab;
+                let m = bf16(n, 37);
+                let mut lloyd = Screen::new(&m, n, COARSE_K);
+                let mut coarse = Screen::new_coarse(&m, COARSE_K);
+                let mut rng = Rng(37);
+                let mut x = vec![0.; D];
+                m.row(n - 1, &mut x);
+                assert_eq!(coarse.winner(&m, &x).unwrap().0 as usize, n - 1);
+                let mut times = [0.; 3];
+                let mut hits = [0; 2];
+                const RUNS: usize = 64;
+                for i in 0..=RUNS {
+                    rng.gaussian(&mut x);
+                    let start = Instant::now();
+                    let full = m.project(
+                        &q8::Shared::new(std::slice::from_ref(&x)),
+                        n,
+                        &mut Default::default(),
+                    );
+                    if i > 0 {
+                        times[0] += start.elapsed().as_secs_f64();
+                    }
+                    for (j, screen) in [&mut lloyd, &mut coarse].into_iter().enumerate() {
+                        let start = Instant::now();
+                        let (id, _) = screen.winner(&m, &x).unwrap();
+                        let elapsed = start.elapsed().as_secs_f64();
+                        let hit = check(screen, &full[0], id);
+                        if i > 0 {
+                            times[j + 1] += elapsed;
+                            hits[j] += usize::from(hit);
+                        }
+                    }
+                }
+                eprintln!(
+                    "threads={} runs={RUNS} full/lloyd/coarse2 ms={:?} hits={hits:?}",
+                    rayon::current_num_threads(),
+                    times.map(|s| s * 1000. / RUNS as f64)
+                );
+            });
     }
 
     fn run_benchmark() {
