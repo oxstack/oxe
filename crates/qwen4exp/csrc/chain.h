@@ -48,6 +48,7 @@ struct StepIn {
     const int32_t *pleRows;
     bool forceOwnedKv, auditHead, earlyHead;
     unsigned sampleK;
+    bool isolate;
 };
 struct StepOut {
     const float *logits, *hidden, *watched;

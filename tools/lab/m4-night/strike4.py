@@ -14,7 +14,7 @@ def run(args):
     for i, arm in enumerate("ABBA" * args.blocks):
         args.binary = args.base if arm == "A" else args.trial
         label = f"{arm}{i // 2 + 1}"
-        flags = {"OXE_METAL_ROUTED": "1"} if arm == "B" else {}
+        flags = {"OXE_METAL_ROUTED": "1"} if arm == "B" and not args.defaults else {}
         data = wave_m3.run(args, label, False, flags=flags, prepare=topk.cases,
                            measure_case=topk.measure)
         (args.out / f"{label}.json").write_text(json.dumps(data))
@@ -41,6 +41,8 @@ if __name__ == "__main__":
     for key in ("base", "trial", "model", "out"):
         parser.add_argument(key, type=Path)
     parser.add_argument("--blocks", type=int, default=2)
+    parser.add_argument("--defaults", action="store_true",
+                        help="Compare both binaries at defaults without enabling OXE_METAL_ROUTED on B")
     args = parser.parse_args()
     if args.blocks < 1:
         parser.error("--blocks must be positive")

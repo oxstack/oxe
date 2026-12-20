@@ -5,7 +5,7 @@ struct RoutedTile {
     uint route[64];
 };
 
-template<uint Q>
+template<uint Q,bool Fused=false>
 kernel void qwen_pair(device const uchar *arena, device const float *x, device float *gate,
                       device float *up, device const RoutedTile *tiles, constant uint &rows,
                       uint2 p [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
@@ -13,14 +13,17 @@ kernel void qwen_pair(device const uchar *arena, device const float *x, device f
     auto tile = tiles+p.y;
     if (tile->offset==UINT_MAX) return;
     constexpr uint bytes=Q==42 ? 72 : Q==2 ? 84 : Q==3 ? 110 : Q==4 ? 144 : Q==5 ? 176 : 140;
-    uint offset = tile->offset+(p.x/8)*bytes*4096;
+    constexpr uint pairBytes=Fused ? bytes*4096 : 0;
+    uint offset=tile->offset+(Fused ? 0 : (p.x/8)*bytes*4096);
+    auto dst=Fused || p.x<8 ? gate : up;
+    uint2 tilePos=Fused ? p : uint2(p.x%8,p.y);
     auto routes = tiles[p.y].route;
     uint parts = routes[16]==UINT_MAX ? 1 : routes[32]==UINT_MAX ? 2 : routes[48]==UINT_MAX ? 3 : 4;
     switch (parts) {
-        case 1: matrix_tile<1>(arena+offset,x,p.x<8 ? gate : up,uint4(Q,2048,512,rows),uint2(p.x%8,p.y),tid,tile->route[tid/2]/8,a,b); break;
-        case 2: matrix_tile<2>(arena+offset,x,p.x<8 ? gate : up,uint4(Q,2048,512,rows),uint2(p.x%8,p.y),tid,tile->route[tid/2]/8,a,b); break;
-        case 3: matrix_tile<3>(arena+offset,x,p.x<8 ? gate : up,uint4(Q,2048,512,rows),uint2(p.x%8,p.y),tid,tile->route[tid/2]/8,a,b); break;
-        case 4: matrix_tile<4>(arena+offset,x,p.x<8 ? gate : up,uint4(Q,2048,512,rows),uint2(p.x%8,p.y),tid,tile->route[tid/2]/8,a,b); break;
+        case 1: matrix_tile<1,pairBytes>(arena+offset,x,dst,uint4(Q,2048,512,rows),tilePos,tid,tile->route[tid/2]/8,a,b); break;
+        case 2: matrix_tile<2,pairBytes>(arena+offset,x,dst,uint4(Q,2048,512,rows),tilePos,tid,tile->route[tid/2]/8,a,b); break;
+        case 3: matrix_tile<3,pairBytes>(arena+offset,x,dst,uint4(Q,2048,512,rows),tilePos,tid,tile->route[tid/2]/8,a,b); break;
+        case 4: matrix_tile<4,pairBytes>(arena+offset,x,dst,uint4(Q,2048,512,rows),tilePos,tid,tile->route[tid/2]/8,a,b); break;
     }
 }
 
@@ -32,6 +35,10 @@ PAIR(5,"qwen_pair5")
 PAIR(23,"qwen_pair_iq4")
 PAIR(42,"qwen_pair42")
 #undef PAIR
+#define FUSED(Q) template [[host_name("qwen_swiglu" #Q)]] kernel void qwen_pair<Q,true>(device const uchar *, device const float *, device float *, device float *, device const RoutedTile *, constant uint &, uint2, uint);
+FUSED(4)
+FUSED(23)
+#undef FUSED
 
 kernel void qwen_swish(device float *gate, device const float *up, uint2 pos [[thread_position_in_grid]]) {
     uint i = pos.y*32768+pos.x;
