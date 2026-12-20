@@ -7,9 +7,11 @@
  *   - ZERO host repacking: streams packed MXFP4 directly from DDR via UDMA.
  *   - ZERO weight quantization error: every E2M1 nibble maps to an exact FP16
  *     value via Q6_Wh_vlut16_VbVhI and scales by exact UE8M0 2^(e-127).
- *   - Zero-overflow safety: per-32-col-tile max exponent scan sets shift =
- *     max(0, max_e - 140) (ignoring reserved e=255 -> 0) and restores 2^shift
- *     in FP32 inside ReLU^2 (W1) or Y epilogue (W2).
+ *   - Zero-overflow safety: tracks finite activation magnitude (x_max/h_max) and
+ *     per-32-col-tile max UE8M0 exponent (ignoring reserved e=255 -> 0), then
+ *     pre-scales activations and/or weights by exact powers of 2 so every W1/W2
+ *     dot product stays < 32,768 before HMX FP16 store and restores 2^shift in
+ *     FP32 inside ReLU^2 (W1) or Y epilogue (W2).
  *   - Double-buffered DDR <-> VTCM ping-pong between W1 and W2 and across
  *     consecutive experts, plus double-buffered HVX <-> HMX ping-pong across
  *     weight column blocks.
@@ -57,13 +59,83 @@ static inline int nemo_push_1d(dma_queue *dq, uint32_t *pushed, uint32_t *popped
 }
 
 static inline uint32_t nemo_f32_pow2_bits(uint32_t shift) {
-    /* shift in [0..114] -> exact IEEE binary32 2^shift. */
+    /* shift in [0..127] -> exact IEEE binary32 2^shift. */
     return (127u + shift) << 23;
 }
 
 static inline float nemo_f32_pow2(uint32_t shift) {
     union { uint32_t u; float f; } c = { nemo_f32_pow2_bits(shift) };
     return c.f;
+}
+
+static inline uint32_t nemo_hvx_max_h16_abs(HVX_Vector v) {
+    v = Q6_Vh_vmax_VhVh(v, Q6_V_vror_VR(v, 64));
+    v = Q6_Vh_vmax_VhVh(v, Q6_V_vror_VR(v, 32));
+    v = Q6_Vh_vmax_VhVh(v, Q6_V_vror_VR(v, 16));
+    v = Q6_Vh_vmax_VhVh(v, Q6_V_vror_VR(v, 8));
+    v = Q6_Vh_vmax_VhVh(v, Q6_V_vror_VR(v, 4));
+    v = Q6_Vh_vmax_VhVh(v, Q6_V_vror_VR(v, 2));
+    return (uint32_t)Q6_R_vextract_VR(v, 0) & 0xffffu;
+}
+
+static inline int32_t nemo_act_exp_hi(uint32_t act_max_h) {
+    /* Exact integer ceil(log2(act_max)) for finite FP16 magnitude in [1..0x7bff]. */
+    const uint32_t exp_f = (act_max_h >> 10) & 0x1fu;
+    if (exp_f == 0u) return -14; /* subnormal <= 2^-14 */
+    return (int32_t)exp_f - 15 + ((act_max_h & 0x03ffu) ? 1 : 0);
+}
+
+static inline uint32_t nemo_red_bits(uint32_t red_len) {
+    return (red_len > 1u) ? (uint32_t)(32 - __builtin_clz(red_len - 1u)) : 0u;
+}
+
+static inline uint32_t nemo_calc_max_a_shift(uint32_t act_max_h) {
+    if (act_max_h == 0u) return 0u;
+    const int32_t e = nemo_act_exp_hi(act_max_h);
+    return (e > 0) ? (uint32_t)e : 0u;
+}
+
+static inline uint32_t nemo_calc_e_cap(uint32_t act_max_h, uint32_t red_len) {
+    /* Keep red_len * (act_max * 2^-max_a_shift) * 6 * 2^(e_eff - 127) < 32768.
+     * Pre-scaling activations down by up to max_a_shift keeps act_max <= 1.0 (act_e_hi <= 0),
+     * and w_shift handles any remaining exponent above e_cap so HMX acc.hf never saturates. */
+    if (act_max_h == 0u) return 140u;
+    const int32_t eff_act_e = nemo_act_exp_hi(act_max_h) - (int32_t)nemo_calc_max_a_shift(act_max_h);
+    int32_t cap = 139 - eff_act_e - (int32_t)nemo_red_bits(red_len);
+    if (cap > 140) cap = 140;
+    if (cap < 0) cap = 0;
+    return (uint32_t)cap;
+}
+
+static inline uint32_t nemo_calc_a_shift(uint32_t act_max_h, uint32_t red_len, uint32_t e_eff) {
+    /* Minimum activation pre-scale 2^(-a_shift) so |dot| < 32768 inside HMX acc.hf. */
+    if (act_max_h == 0u) return 0u;
+    int32_t need = nemo_act_exp_hi(act_max_h) + (int32_t)nemo_red_bits(red_len) + (int32_t)e_eff - 139;
+    if (need <= 0) return 0u;
+    const uint32_t max_a = nemo_calc_max_a_shift(act_max_h);
+    return ((uint32_t)need > max_a) ? max_a : (uint32_t)need;
+}
+
+struct nemo_scale_tiles_job {
+    uint16_t *tiles;
+    uint32_t  n_tiles;
+    uint32_t  shift;
+};
+
+/* Exact IEEE-754 FP16 power-of-2 downscale (2^-shift, shift in 1..=16) before HMX dot. */
+static __attribute__((noinline)) void nemo_mxfp4_scale_tiles_worker(void *arg, uint32_t tid, uint32_t nw) {
+    struct nemo_scale_tiles_job *j = (struct nemo_scale_tiles_job *)arg;
+    const uint16_t h_sc = (j->shift <= 14u)
+        ? (uint16_t)((15u - j->shift) << 10)
+        : (uint16_t)(1u << (24u - j->shift));
+    const HVX_Vector v_sc = Q6_Vh_vsplat_R(h_sc);
+    for (uint32_t idx = tid; idx < j->n_tiles; idx += nw) {
+        HVX_Vector *d = (HVX_Vector *)(j->tiles + (size_t)idx * OXN_TILE_ELMS);
+        for (uint32_t i = 0u; i < 16u; ++i) {
+            const HVX_VectorPair p = Q6_Wqf32_vmpy_VhfVhf(d[i], v_sc);
+            d[i] = Q6_Vhf_equals_Wqf32(p);
+        }
+    }
 }
 
 static inline int nemo_is_finite_f32(float v) {
@@ -249,9 +321,11 @@ struct nemo_unpack_job {
     const uint16_t *e2m1_lut64;   /* VTCM aligned 128 B */
     const uint16_t *sub_m0_lut64; /* VTCM aligned 128 B */
     const uint16_t *sub_m1_lut64; /* VTCM aligned 128 B */
-    uint8_t        *tile_shift;   /* VTCM [not_] */
+    uint8_t        *tile_w_shift; /* VTCM [not_]: weight pre-scale shift */
+    uint8_t        *tile_emax_w;  /* VTCM [8 * 128]: per-worker max non-255 UE8M0 exponent */
     uint8_t        *worker_tmp;   /* VTCM [8 * 6144] */
-    atomic_uint    *ovf_flag;     /* set to 1 if any block has 140 < e < 255 */
+    atomic_uint    *ovf_flag;     /* set to 1 if any block has e_cap < e < 255 */
+    uint32_t        e_cap;        /* max allowed effective UE8M0 exponent (<= 140) */
     uint32_t        ot0;          /* first output tile */
     uint32_t        cb_cnt;       /* output tiles in this block */
     uint32_t        nkt;          /* K / 32 */
@@ -363,13 +437,14 @@ retry_shift:
             }
             if (pass == 0) {
                 const uint32_t e_max = nemo_hvx_max_u8_32(vmax);
-                if (e_max > 140u) {
-                    shift = e_max - 140u;
-                    j->tile_shift[ot] = (uint8_t)shift;
+                j->tile_emax_w[tid * 128u + ot] = (uint8_t)e_max;
+                if (e_max > j->e_cap) {
+                    shift = e_max - j->e_cap;
+                    j->tile_w_shift[ot] = (uint8_t)shift;
                     pass = 1;
                     goto retry_shift;
                 }
-                j->tile_shift[ot] = 0u;
+                j->tile_w_shift[ot] = 0u;
             }
         }
     }
@@ -392,9 +467,10 @@ static __attribute__((noinline)) void nemo_mxfp4_unpack_w2_tr_worker(void *arg, 
     const HVX_Vector v_sub_m1  = hvx_vmem(j->sub_m1_lut64);
     const HVX_Vector mask0f    = Q6_Vb_vsplat_R(0x0f);
     const HVX_Vector v_255b    = Q6_Vb_vsplat_R(0xff);
-    const HVX_Vector v_140b    = Q6_Vb_vsplat_R(140u);
     const HVX_Vector vzero     = Q6_V_vzero();
+    const uint32_t e_cap       = j->e_cap;
     uint32_t local_ovf = 0u;
+    uint32_t local_emax[4] = {0u, 0u, 0u, 0u};
 
     for (uint32_t kt = tid; kt < nkt; kt += nw) {
         const HVX_Vector v_e_all = hvx_vmemu(scales_base + (size_t)kt * O + ot0 * 32u);
@@ -405,15 +481,16 @@ static __attribute__((noinline)) void nemo_mxfp4_unpack_w2_tr_worker(void *arg, 
         for (uint32_t c = 0u; c < cb_cnt; ++c) {
             const HVX_Vector ve_c = c ? Q6_V_vror_VR(v_e_all, c * 32u) : v_e_all;
             const HVX_Vector vc_c = c ? Q6_V_vror_VR(v_e_clean, c * 32u) : v_e_clean;
-            const uint32_t sh = j->tile_shift[ot0 + c];
-            if (sh == 0u) {
-                /* Fast path: flag overflow if any byte in [0..31] > 140. */
-                if (nemo_hvx_max_u8_32(vc_c) > 140u) local_ovf = 1u;
+            const uint32_t sh = j->tile_w_shift[ot0 + c];
+            const uint32_t em = nemo_hvx_max_u8_32(vc_c);
+            if (em > local_emax[c]) local_emax[c] = em;
+            if (sh == 0u && em > e_cap) {
+                /* Flag overflow when tile exponent exceeds activation/reduction-aware e_cap. */
+                local_ovf = 1u;
             }
             tile_sub[c] = (uint8_t)(nemo_hvx_min_u8_32(ve_c) < 114u + sh);
             v_dl[c] = nemo_hvx_ue8m0_delta(ve_c, sh, &v_ac[c]);
         }
-        (void)v_140b;
 
         const uint8_t *cp = codes_base + (size_t)(kt * 32u) * half_O + ot0 * 16u;
         #pragma clang loop unroll(disable)
@@ -467,12 +544,17 @@ static __attribute__((noinline)) void nemo_mxfp4_unpack_w2_tr_worker(void *arg, 
             }
         }
     }
+    for (uint32_t c = 0u; c < cb_cnt; ++c) {
+        if (local_emax[c] > j->tile_emax_w[tid * 128u + ot0 + c]) {
+            j->tile_emax_w[tid * 128u + ot0 + c] = (uint8_t)local_emax[c];
+        }
+    }
     if (local_ovf && j->ovf_flag) {
         atomic_store_explicit(j->ovf_flag, 1u, memory_order_relaxed);
     }
 }
 
-/* Rare fallback (0.0001% of tiles): compute exact per-ot shift for W2_tr when 140 < e < 255. */
+/* Compute exact per-ot weight shift for W2_tr when e_max > e_cap. */
 static __attribute__((noinline)) void nemo_mxfp4_scan_w2_tr_worker(void *arg, uint32_t tid, uint32_t nw) {
     struct nemo_unpack_job *j = (struct nemo_unpack_job *)arg;
     const uint32_t nkt = j->nkt;
@@ -488,7 +570,8 @@ static __attribute__((noinline)) void nemo_mxfp4_scan_w2_tr_worker(void *arg, ui
             vmax = Q6_Vub_vmax_VubVub(vmax, Q6_V_vmux_QVV(Q6_Q_vcmp_eq_VbVb(ve, v_255b), vzero, ve));
         }
         const uint32_t e_max = nemo_hvx_max_u8_32(vmax);
-        j->tile_shift[ot] = (uint8_t)((e_max > 140u) ? (e_max - 140u) : 0u);
+        j->tile_emax_w[tid * 128u + ot] = (uint8_t)e_max;
+        j->tile_w_shift[ot] = (uint8_t)((e_max > j->e_cap) ? (e_max - j->e_cap) : 0u);
     }
 }
 
@@ -504,6 +587,7 @@ struct nemo_relu2_job {
     const uint16_t *r2h_p0;
     const uint16_t *r2h_p1;
     const uint16_t *r2h_p2;
+    uint32_t       *h_max_w;
     uint32_t        R;
     uint32_t        nff;
 };
@@ -585,6 +669,7 @@ static __attribute__((noinline)) void nemo_mxfp4_relu2_worker(void *arg, uint32_
     const HVX_Vector t_p0   = hvx_vmem(j->r2h_p0);
     const HVX_Vector t_p1   = hvx_vmem(j->r2h_p1);
     const HVX_Vector t_p2   = hvx_vmem(j->r2h_p2);
+    HVX_Vector vh_max       = zero;
 
     for (uint32_t idx = tid; idx < total; idx += nw) {
         const uint32_t ot = idx % j->nff;
@@ -634,10 +719,16 @@ static __attribute__((noinline)) void nemo_mxfp4_relu2_worker(void *arg, uint32_
                 const HVX_Vector x2A1 = Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_V_hi_W(xpAw), Q6_V_hi_W(xpAw));
                 const HVX_Vector x2B0 = Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_V_lo_W(xpBw), Q6_V_lo_W(xpBw));
                 const HVX_Vector x2B1 = Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_V_hi_W(xpBw), Q6_V_hi_W(xpBw));
-                d[i]      = Q6_V_vmux_QVV(satA, c_256h, Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(
+                const HVX_Vector outA = Q6_V_vmux_QVV(satA, c_256h, Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(
                                 Q6_Vqf32_vmpy_Vqf32Vqf32(x2A1, vA1), Q6_Vqf32_vmpy_Vqf32Vqf32(x2A0, vA0))));
-                d[i + 1u] = Q6_V_vmux_QVV(satB, c_256h, Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(
+                const HVX_Vector outB = Q6_V_vmux_QVV(satB, c_256h, Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(
                                 Q6_Vqf32_vmpy_Vqf32Vqf32(x2B1, vB1), Q6_Vqf32_vmpy_Vqf32Vqf32(x2B0, vB0))));
+                d[i]      = outA;
+                d[i + 1u] = outB;
+                const HVX_Vector mA = Q6_V_vand_VV(outA, abs_h);
+                const HVX_Vector mB = Q6_V_vand_VV(outB, abs_h);
+                vh_max = Q6_Vh_vmax_VhVh(vh_max, Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VhVh(exp_h, mA), mA, zero));
+                vh_max = Q6_Vh_vmax_VhVh(vh_max, Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VhVh(exp_h, mB), mB, zero));
             }
         } else {
             /* Rare overflow-safe path: widen FP16 -> FP32, multiply by 2^shift, Pade [7/6] ReLU^2. */
@@ -654,16 +745,30 @@ static __attribute__((noinline)) void nemo_mxfp4_relu2_worker(void *arg, uint32_
             const HVX_Vector one       = hvx_vec_splat_f32(1.0f);
             const HVX_Vector two_q     = Q6_Vqf32_vadd_VsfVsf(hvx_vec_splat_f32(2.0f), zero);
             const HVX_Vector rcp_magic = Q6_V_vsplat_R(0x7ef4a300u);
-            const HVX_Vector v_gain_qf = Q6_Vqf32_vadd_VsfVsf(hvx_vec_splat_f32(nemo_f32_pow2(shift)), zero);
+            const uint32_t sa = (shift <= 127u) ? shift : (shift >> 1);
+            const uint32_t sb = (shift <= 127u) ? 0u : (shift - sa);
+            const HVX_Vector v_ga = Q6_Vqf32_vadd_VsfVsf(hvx_vec_splat_f32(nemo_f32_pow2(sa)), zero);
+            const HVX_Vector v_gb = sb ? Q6_Vqf32_vadd_VsfVsf(hvx_vec_splat_f32(nemo_f32_pow2(sb)), zero) : zero;
             for (uint32_t i = 0u; i < 16u; ++i) {
                 const HVX_VectorPair xw = Q6_Wqf32_vmpy_VhfVhf(d[i], v_1hf);
-                const HVX_Vector x0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_V_lo_W(xw), v_gain_qf));
-                const HVX_Vector x1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_V_hi_W(xw), v_gain_qf));
-                d[i] = nemo_relu2_pair_sf(x0, x1, zero, abs_mask, exp_inf, c_sat, c_256_qf,
-                                          n3_q, n2, n1_q, d3_q, d2, d1_q, one, two_q, rcp_magic);
+                HVX_Vector x0q = Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_V_lo_W(xw), v_ga);
+                HVX_Vector x1q = Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_V_hi_W(xw), v_ga);
+                if (sb) {
+                    x0q = Q6_Vqf32_vmpy_Vqf32Vqf32(x0q, v_gb);
+                    x1q = Q6_Vqf32_vmpy_Vqf32Vqf32(x1q, v_gb);
+                }
+                const HVX_Vector x0 = Q6_Vsf_equals_Vqf32(x0q);
+                const HVX_Vector x1 = Q6_Vsf_equals_Vqf32(x1q);
+                const HVX_Vector outV = nemo_relu2_pair_sf(x0, x1, zero, abs_mask, exp_inf, c_sat, c_256_qf,
+                                           n3_q, n2, n1_q, d3_q, d2, d1_q, one, two_q, rcp_magic);
+                d[i] = outV;
+                const HVX_Vector mV = Q6_V_vand_VV(outV, abs_h);
+                vh_max = Q6_Vh_vmax_VhVh(vh_max, Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VhVh(exp_h, mV), mV, zero));
             }
         }
     }
+    const uint32_t hmax = nemo_hvx_max_h16_abs(vh_max);
+    if (j->h_max_w) j->h_max_w[tid] = hmax;
 }
 
 /* =========================================================================
@@ -673,6 +778,7 @@ static __attribute__((noinline)) void nemo_mxfp4_relu2_worker(void *arg, uint32_
 struct nemo_x_pack_job {
     uint16_t      *x_tiles;   /* dst tile row rt */
     const uint8_t *x_raw;     /* up to 32 rows of K fp32 or fp16 */
+    uint32_t      *x_max_w;   /* per-worker max finite FP16 magnitude across packed rows */
     uint32_t       rt;
     uint32_t       valid_rows;/* 1..=32 */
     uint32_t       K;         /* multiple of 64 or 32 */
@@ -684,6 +790,9 @@ static __attribute__((noinline)) void nemo_mxfp4_x_pack_worker(void *arg, uint32
     const uint32_t nkt = j->K / 32u;
     const uint32_t valid = j->valid_rows;
     const HVX_Vector vzero = Q6_V_vzero();
+    const HVX_Vector abs_h = Q6_Vh_vsplat_R(0x7fffu);
+    const HVX_Vector exp_h = Q6_Vh_vsplat_R(0x7c00u);
+    HVX_Vector vx_max = vzero;
     uint16_t *rt_base = j->x_tiles + (size_t)j->rt * nkt * OXN_TILE_ELMS;
 
     /* Each worker packs a disjoint set of row-pairs p in [0..15]. */
@@ -737,6 +846,10 @@ static __attribute__((noinline)) void nemo_mxfp4_x_pack_worker(void *arg, uint32
                     }
                 }
             }
+            const HVX_Vector m0 = Q6_V_vand_VV(v0, abs_h);
+            const HVX_Vector m1 = Q6_V_vand_VV(v1, abs_h);
+            vx_max = Q6_Vh_vmax_VhVh(vx_max, Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VhVh(exp_h, m0), m0, vzero));
+            vx_max = Q6_Vh_vmax_VhVh(vx_max, Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VhVh(exp_h, m1), m1, vzero));
             const HVX_VectorPair vp = Q6_W_vshuff_VVR(v1, v0, -2);
             ((HVX_Vector *)(rt_base + (size_t)kt * OXN_TILE_ELMS))[p] = Q6_V_lo_W(vp);
             if (kt + 1u < nkt) {
@@ -744,6 +857,8 @@ static __attribute__((noinline)) void nemo_mxfp4_x_pack_worker(void *arg, uint32
             }
         }
     }
+    const uint32_t xmax = nemo_hvx_max_h16_abs(vx_max);
+    if (j->x_max_w && xmax > j->x_max_w[tid]) j->x_max_w[tid] = xmax;
 }
 
 struct nemo_y_unpack_job {
@@ -776,9 +891,12 @@ static __attribute__((noinline)) void nemo_mxfp4_y_unpack_worker(void *arg, uint
 
         for (uint32_t ot = 0u; ot < nkt; ++ot) {
             const uint32_t shift = j->tile_shift[ot];
-            const HVX_Vector vsh = shift ? Q6_Vqf32_vadd_VsfVsf(hvx_vec_splat_f32(nemo_f32_pow2(shift)), vzero) : vzero;
-            const HVX_Vector g0 = shift ? Q6_Vqf32_vmpy_Vqf32Vqf32(vw0, vsh) : vw0;
-            const HVX_Vector g1 = shift ? Q6_Vqf32_vmpy_Vqf32Vqf32(vw1, vsh) : vw1;
+            const uint32_t sa = (shift <= 127u) ? shift : (shift >> 1);
+            const uint32_t sb = (shift <= 127u) ? 0u : (shift - sa);
+            const HVX_Vector vsa = sa ? Q6_Vqf32_vadd_VsfVsf(hvx_vec_splat_f32(nemo_f32_pow2(sa)), vzero) : vzero;
+            const HVX_Vector vsb = sb ? Q6_Vqf32_vadd_VsfVsf(hvx_vec_splat_f32(nemo_f32_pow2(sb)), vzero) : vzero;
+            const HVX_Vector g0 = sa ? Q6_Vqf32_vmpy_Vqf32Vqf32(vw0, vsa) : vw0;
+            const HVX_Vector g1 = sa ? Q6_Vqf32_vmpy_Vqf32Vqf32(vw1, vsa) : vw1;
 
             const HVX_Vector vp_pair = ((const HVX_Vector *)(rt_base + (size_t)ot * OXN_TILE_ELMS))[p];
             /* Deinterleave [r0[0], r1[0], r0[1], r1[1], ..., r0[31], r1[31]] -> even=r0, odd=r1. */
@@ -787,12 +905,11 @@ static __attribute__((noinline)) void nemo_mxfp4_y_unpack_worker(void *arg, uint
             const HVX_Vector h1 = Q6_V_hi_W(d); /* low 32 halfwords = r1[0..31] */
 
             const HVX_VectorPair f0 = Q6_Wqf32_vmpy_VhfVhf(h0, v_1hf);
-            /* Q6_Wqf32_vmpy_VhfVhf maps even halfwords to lo, odd halfwords to hi ->
-             * use vshuff on halfwords? NO! For 32 elements in low half of h0,
-             * lo has [0,2,4,...,30] and hi has [1,3,5,...,31] -> wait: Q6_V_vcombine_VV?
-             * Better: vshuffe/vshuffo on words! Even cleaner: use Q6_W_vshuff_VVR(s0, s0, -4)! */
-            const HVX_Vector s0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_V_lo_W(f0), g0));
-            const HVX_Vector s1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_V_hi_W(f0), g0));
+            /* If shift > 127, apply 2^sb to the widened dot product and 2^sa to weight so neither overflows. */
+            const HVX_Vector f0_lo = sb ? Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_V_lo_W(f0), vsb) : Q6_V_lo_W(f0);
+            const HVX_Vector f0_hi = sb ? Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_V_hi_W(f0), vsb) : Q6_V_hi_W(f0);
+            const HVX_Vector s0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_Vqf32Vqf32(f0_lo, g0));
+            const HVX_Vector s1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_Vqf32Vqf32(f0_hi, g0));
             const HVX_VectorPair r0_inter = Q6_W_vshuff_VVR(s1, s0, -4);
             float *d0 = j->y_raw + (size_t)r0 * j->K + ot * 32u;
             if (j->accum) {
@@ -802,8 +919,10 @@ static __attribute__((noinline)) void nemo_mxfp4_y_unpack_worker(void *arg, uint
             }
             if (r1 < valid) {
                 const HVX_VectorPair f1 = Q6_Wqf32_vmpy_VhfVhf(h1, v_1hf);
-                const HVX_Vector t0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_V_lo_W(f1), g1));
-                const HVX_Vector t1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_V_hi_W(f1), g1));
+                const HVX_Vector f1_lo = sb ? Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_V_lo_W(f1), vsb) : Q6_V_lo_W(f1);
+                const HVX_Vector f1_hi = sb ? Q6_Vqf32_vmpy_Vqf32Vqf32(Q6_V_hi_W(f1), vsb) : Q6_V_hi_W(f1);
+                const HVX_Vector t0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_Vqf32Vqf32(f1_lo, g1));
+                const HVX_Vector t1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_Vqf32Vqf32(f1_hi, g1));
                 const HVX_VectorPair r1_inter = Q6_W_vshuff_VVR(t1, t0, -4);
                 float *d1 = j->y_raw + (size_t)r1 * j->K + ot * 32u;
                 if (j->accum) {
@@ -971,7 +1090,11 @@ int oxn_nemo_mxfp4_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
     uint16_t *sub_m0_lut64 = (uint16_t *)(p + 1024u);
     uint16_t *sub_m1_lut64 = (uint16_t *)(p + 1152u);
     atomic_uint *ovf_flag  = (atomic_uint *)(p + 1280u);
-    uint8_t  *worker_tmp   = p + 1408u;
+    uint32_t *x_max_w      = (uint32_t *)(p + 1312u); /* 8 * 4 B -> 1344 B */
+    uint32_t *h_max_w      = (uint32_t *)(p + 1344u); /* 8 * 4 B -> 1376 B */
+    uint8_t  *worker_tmp   = p + 1408u; /* 8 * 6144 = 49152 B -> ends at 50560 B */
+    uint8_t  *tile_emax_w  = p + 51200u; /* 8 * 128 B -> 52224 B */
+    uint8_t  *tile_w_shift = p + 52224u; /* 128 B -> 52352 B (< 65536 hdr_sz) */
     p += plan.hdr_sz;
 
     uint8_t  *pbuf[2];
@@ -991,7 +1114,7 @@ int oxn_nemo_mxfp4_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
     st->cblk = plan.c1 | (plan.c2 << 16);
     if (st->vtcm_used > vtcm_bytes) return -3;
 
-    /* Initialize HMX identity column scale (1.0h) and VTCM LUTs. */
+    /* Initialize HMX identity column scale (1.0h, zero bias) and VTCM LUTs. */
     {
         volatile uint32_t *s32 = (volatile uint32_t *)scales;
         for (uint32_t i = 0; i < 32u; ++i) s32[i] = 0x00003c00u;
@@ -1041,6 +1164,7 @@ int oxn_nemo_mxfp4_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
             const int is_last_chunk  = (row0 + strip_rows >= d->m_rows);
 
             /* 1. Gather X rows into x_raw (32 rows at a time) and pack into X_tiles. */
+            memset(x_max_w, 0, nw * sizeof(uint32_t));
             for (uint32_t rt = 0u; rt < R; ++rt) {
                 const uint32_t base_r = row0 + rt * 32u;
                 const uint32_t cnt = (d->m_rows - base_r < 32u) ? (d->m_rows - base_r) : 32u;
@@ -1060,14 +1184,19 @@ int oxn_nemo_mxfp4_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
                 }
                 wait_cycles += nemo_wait_seq(dq, &popped, last_xseq);
                 struct nemo_x_pack_job xj = {
-                    .x_tiles = x_tiles, .x_raw = x_raw, .rt = rt,
-                    .valid_rows = cnt, .K = K, .is_fp16 = is_x_fp16
+                    .x_tiles = x_tiles, .x_raw = x_raw, .x_max_w = x_max_w,
+                    .rt = rt, .valid_rows = cnt, .K = K, .is_fp16 = is_x_fp16
                 };
                 const uint64_t hv0 = nemo_cycles();
                 oxn_hvx_pool_submit(pool, nemo_mxfp4_x_pack_worker, &xj);
                 oxn_hvx_pool_wait(pool);
                 hvx_cycles += nemo_cycles() - hv0;
             }
+            uint32_t x_max_h = 0u;
+            for (uint32_t t = 0u; t < nw; ++t) {
+                if (x_max_w[t] > x_max_h) x_max_h = x_max_w[t];
+            }
+            const uint32_t w1_e_cap = nemo_calc_e_cap(x_max_h, K);
 
             /* 2. Wait for W1 packed MXFP4 in pbuf[0] (only on first chunk). */
             if (is_first_chunk) {
@@ -1075,12 +1204,16 @@ int oxn_nemo_mxfp4_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
             }
 
             /* 3. W1 GEMM: double-buffered HVX E2M1->FP16 unpack overlapped with FP16 HMX. */
+            memset(tile_w_shift, 0, nff);
+            memset(tile_shift, 0, nff);
+            memset(tile_emax_w, 0, nw * 128u);
+            uint32_t x_a_shift = 0u;
             const uint32_t n_cb1 = (nff + plan.c1 - 1u) / plan.c1;
             struct nemo_unpack_job uj_cur = {
                 .dst_wt = w_fp16[0], .src_pbuf = pbuf[0], .e2m1_lut64 = e2m1_lut64,
                 .sub_m0_lut64 = sub_m0_lut64, .sub_m1_lut64 = sub_m1_lut64,
-                .tile_shift = tile_shift, .worker_tmp = worker_tmp,
-                .ot0 = 0u, .cb_cnt = (nff < plan.c1) ? nff : plan.c1,
+                .tile_w_shift = tile_w_shift, .tile_emax_w = tile_emax_w, .worker_tmp = worker_tmp,
+                .e_cap = w1_e_cap, .ot0 = 0u, .cb_cnt = (nff < plan.c1) ? nff : plan.c1,
                 .nkt = nkt, .O = FF
             };
             {
@@ -1092,6 +1225,33 @@ int oxn_nemo_mxfp4_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
             for (uint32_t cb = 0u; cb < n_cb1; ++cb) {
                 const uint32_t ot0 = cb * plan.c1;
                 const uint32_t cb_cnt = (nff - ot0 < plan.c1) ? (nff - ot0) : plan.c1;
+                uint32_t need_a = x_a_shift;
+                for (uint32_t c = 0u; c < cb_cnt; ++c) {
+                    const uint32_t ot = ot0 + c;
+                    uint32_t em = 0u;
+                    for (uint32_t t = 0u; t < nw; ++t) {
+                        const uint32_t v = tile_emax_w[t * 128u + ot];
+                        if (v > em) em = v;
+                    }
+                    const uint32_t ws = tile_w_shift[ot];
+                    const uint32_t e_eff = (em > ws) ? (em - ws) : 0u;
+                    const uint32_t ash = nemo_calc_a_shift(x_max_h, K, e_eff);
+                    if (ash > need_a) need_a = ash;
+                }
+                if (need_a > x_a_shift) {
+                    struct nemo_scale_tiles_job sj = {
+                        .tiles = x_tiles, .n_tiles = R * nkt, .shift = need_a - x_a_shift
+                    };
+                    const uint64_t hv0 = nemo_cycles();
+                    oxn_hvx_pool_submit(pool, nemo_mxfp4_scale_tiles_worker, &sj);
+                    oxn_hvx_pool_wait(pool);
+                    hvx_cycles += nemo_cycles() - hv0;
+                    x_a_shift = need_a;
+                }
+                for (uint32_t c = 0u; c < cb_cnt; ++c) {
+                    const uint32_t ot = ot0 + c;
+                    tile_shift[ot] = (uint8_t)(tile_w_shift[ot] + x_a_shift);
+                }
                 const int has_next = (cb + 1u < n_cb1);
                 struct nemo_unpack_job uj_next;
                 if (has_next) {
@@ -1099,8 +1259,9 @@ int oxn_nemo_mxfp4_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
                     uj_next = (struct nemo_unpack_job){
                         .dst_wt = w_fp16[(cb + 1u) & 1u], .src_pbuf = pbuf[0], .e2m1_lut64 = e2m1_lut64,
                         .sub_m0_lut64 = sub_m0_lut64, .sub_m1_lut64 = sub_m1_lut64,
-                        .tile_shift = tile_shift, .worker_tmp = worker_tmp,
-                        .ot0 = next_ot0, .cb_cnt = (nff - next_ot0 < plan.c1) ? (nff - next_ot0) : plan.c1,
+                        .tile_w_shift = tile_w_shift, .tile_emax_w = tile_emax_w, .worker_tmp = worker_tmp,
+                        .e_cap = w1_e_cap, .ot0 = next_ot0,
+                        .cb_cnt = (nff - next_ot0 < plan.c1) ? (nff - next_ot0) : plan.c1,
                         .nkt = nkt, .O = FF
                     };
                     oxn_hvx_pool_submit(pool, nemo_mxfp4_unpack_rm_worker, &uj_next);
@@ -1128,17 +1289,23 @@ int oxn_nemo_mxfp4_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
             }
 
             /* 4. In-place soft-clamped ReLU^2 on H_tiles (restores W1 tile_shift if > 0). */
+            memset(h_max_w, 0, nw * sizeof(uint32_t));
             {
                 struct nemo_relu2_job rj = {
                     .h_tiles = h_tiles, .tile_shift = tile_shift,
                     .r2h_c0 = r2h_c0, .r2h_p0 = r2h_p0, .r2h_p1 = r2h_p1, .r2h_p2 = r2h_p2,
-                    .R = R, .nff = nff
+                    .h_max_w = h_max_w, .R = R, .nff = nff
                 };
                 const uint64_t hv0 = nemo_cycles();
                 oxn_hvx_pool_submit(pool, nemo_mxfp4_relu2_worker, &rj);
                 oxn_hvx_pool_wait(pool);
                 hvx_cycles += nemo_cycles() - hv0;
             }
+            uint32_t h_max_h = 0u;
+            for (uint32_t t = 0u; t < nw; ++t) {
+                if (h_max_w[t] > h_max_h) h_max_h = h_max_w[t];
+            }
+            const uint32_t w2_e_cap = nemo_calc_e_cap(h_max_h, FF);
 
             /* 5. Wait for W2 packed MXFP4 in pbuf[1] (only on first chunk). */
             if (is_first_chunk) {
@@ -1146,14 +1313,18 @@ int oxn_nemo_mxfp4_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
             }
 
             /* 6. W2 GEMM: double-buffered HVX E2M1->FP16 unpack overlapped with FP16 HMX. */
+            memset(tile_w_shift, 0, nkt);
             memset(tile_shift, 0, nkt);
+            memset(tile_emax_w, 0, nw * 128u);
+            uint32_t h_a_shift = 0u;
             const oxn_pool_fn w2_fn = is_w2_tr ? nemo_mxfp4_unpack_w2_tr_worker : nemo_mxfp4_unpack_rm_worker;
             const uint32_t n_cb2 = (nkt + plan.c2 - 1u) / plan.c2;
             atomic_store_explicit(ovf_flag, 0u, memory_order_relaxed);
             uj_cur = (struct nemo_unpack_job){
                 .dst_wt = w_fp16[0], .src_pbuf = pbuf[1], .e2m1_lut64 = e2m1_lut64,
                 .sub_m0_lut64 = sub_m0_lut64, .sub_m1_lut64 = sub_m1_lut64,
-                .tile_shift = tile_shift, .worker_tmp = worker_tmp, .ovf_flag = ovf_flag,
+                .tile_w_shift = tile_w_shift, .tile_emax_w = tile_emax_w, .worker_tmp = worker_tmp,
+                .ovf_flag = ovf_flag, .e_cap = w2_e_cap,
                 .ot0 = 0u, .cb_cnt = (nkt < plan.c2) ? nkt : plan.c2,
                 .nkt = nff, .O = K
             };
@@ -1173,6 +1344,33 @@ int oxn_nemo_mxfp4_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
             for (uint32_t cb = 0u; cb < n_cb2; ++cb) {
                 const uint32_t ot0 = cb * plan.c2;
                 const uint32_t cb_cnt = (nkt - ot0 < plan.c2) ? (nkt - ot0) : plan.c2;
+                uint32_t need_a = h_a_shift;
+                for (uint32_t c = 0u; c < cb_cnt; ++c) {
+                    const uint32_t ot = ot0 + c;
+                    uint32_t em = 0u;
+                    for (uint32_t t = 0u; t < nw; ++t) {
+                        const uint32_t v = tile_emax_w[t * 128u + ot];
+                        if (v > em) em = v;
+                    }
+                    const uint32_t ws = tile_w_shift[ot];
+                    const uint32_t e_eff = (em > ws) ? (em - ws) : 0u;
+                    const uint32_t ash = nemo_calc_a_shift(h_max_h, FF, e_eff);
+                    if (ash > need_a) need_a = ash;
+                }
+                if (need_a > h_a_shift) {
+                    struct nemo_scale_tiles_job sj = {
+                        .tiles = h_tiles, .n_tiles = R * nff, .shift = need_a - h_a_shift
+                    };
+                    const uint64_t hv0 = nemo_cycles();
+                    oxn_hvx_pool_submit(pool, nemo_mxfp4_scale_tiles_worker, &sj);
+                    oxn_hvx_pool_wait(pool);
+                    hvx_cycles += nemo_cycles() - hv0;
+                    h_a_shift = need_a;
+                }
+                for (uint32_t c = 0u; c < cb_cnt; ++c) {
+                    const uint32_t ot = ot0 + c;
+                    tile_shift[ot] = (uint8_t)(tile_w_shift[ot] + h_a_shift);
+                }
                 const int has_next = (cb + 1u < n_cb2);
                 struct nemo_unpack_job uj_next;
                 if (has_next) {
@@ -1181,7 +1379,8 @@ int oxn_nemo_mxfp4_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
                     uj_next = (struct nemo_unpack_job){
                         .dst_wt = w_fp16[(cb + 1u) & 1u], .src_pbuf = pbuf[1], .e2m1_lut64 = e2m1_lut64,
                         .sub_m0_lut64 = sub_m0_lut64, .sub_m1_lut64 = sub_m1_lut64,
-                        .tile_shift = tile_shift, .worker_tmp = worker_tmp, .ovf_flag = ovf_flag,
+                        .tile_w_shift = tile_w_shift, .tile_emax_w = tile_emax_w, .worker_tmp = worker_tmp,
+                        .ovf_flag = ovf_flag, .e_cap = w2_e_cap,
                         .ot0 = next_ot0, .cb_cnt = (nkt - next_ot0 < plan.c2) ? (nkt - next_ot0) : plan.c2,
                         .nkt = nff, .O = K
                     };
