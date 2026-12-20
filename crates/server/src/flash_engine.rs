@@ -221,6 +221,7 @@ pub struct FlashEngine {
 }
 
 pub struct FlashSnapshot {
+    packed: Option<crate::cache::Frame>,
     pending: Option<Vec<f32>>,
     logits: Vec<f32>,
     pos: usize,
@@ -886,9 +887,17 @@ impl Engine for FlashEngine {
     fn set_cancel(&mut self, flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>) {
         self.cancel = flag;
     }
+    fn compress_snapshot(&self, s: &mut FlashSnapshot) -> Option<(usize, usize)> {
+        let f = crate::cache::Frame::pack(&s.rec)?;
+        let sizes = f.sizes();
+        s.rec = Vec::new();
+        s.packed = Some(f);
+        Some(sizes)
+    }
     fn snapshot(&mut self) -> Result<FlashSnapshot> {
         let (pos, rec) = self.ctx.save_recurrent();
         Ok(FlashSnapshot {
+            packed: None,
             pos,
             rec,
             pending: self.spec.as_ref().map(|s| s.pending.clone()),
@@ -969,7 +978,10 @@ impl Engine for FlashEngine {
             })
     }
     fn snapshot_bytes(s: &FlashSnapshot) -> usize {
-        s.rec.len() + 4 * (s.logits.len() + s.pending.as_ref().map_or(0, Vec::len))
+        s.packed
+            .as_ref()
+            .map_or(s.rec.capacity(), crate::cache::Frame::len)
+            + 4 * (s.logits.len() + s.pending.as_ref().map_or(0, Vec::len))
     }
     fn warm_hint(&mut self) -> Option<Vec<u8>> {
         // SAFETY: engine thread, no compute in progress.
@@ -1089,8 +1101,13 @@ impl Engine for FlashEngine {
                 "restore of a snapshot ahead of the current position".into(),
             ));
         }
+        let bytes = s
+            .packed
+            .as_ref()
+            .map(crate::cache::Frame::decode)
+            .transpose()?;
         self.ctx
-            .restore_recurrent(s.pos, &s.rec)
+            .restore_recurrent(s.pos, bytes.as_deref().unwrap_or(&s.rec))
             .map_err(EngineError)?;
         self.logits.copy_from_slice(&s.logits);
         if let Some(spec) = &mut self.spec {

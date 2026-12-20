@@ -10,7 +10,7 @@ use crate::{
     graph::{fleet_routed as routed, weighted_routed_sum, Routes, Streams},
     mxfp4::Input,
     weights::Files,
-    KV_BYTES, RESERVE,
+    RESERVE,
 };
 use oxe_mesh::nemo::{Frame, Frame::*, Link, Output, EXPERT_ROWS, EXPERT_VALUES};
 use std::io;
@@ -696,7 +696,7 @@ impl Node {
         let kv = if layers.is_empty() {
             0
         } else {
-            ctx as u64 * KV_BYTES
+            ctx as u64 * crate::kv_budget(crate::kv_fp8())
         };
         let spec_ahead = split.is_some()
             && !worker
@@ -2237,7 +2237,7 @@ mod stage_tests {
         let meta = files
             .partition(&desc, s, false, Bf16, 20..41, None)
             .unwrap();
-        let fixed = meta.bytes + 32 * KV_BYTES + RESERVE;
+        let fixed = meta.bytes + 32 * crate::KV_BYTES + RESERVE;
         let stride = (s.latent * s.hidden / 32 * 34) as u64;
         let limited = |slots| {
             Node::load(

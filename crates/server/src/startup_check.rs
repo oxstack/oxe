@@ -258,6 +258,8 @@ const KNOWN: &[(&str, Kind)] = &[
     ),
     // Nano opens or creates this file. Relative paths and arbitrary extensions are valid.
     ("OXE_NEMO_PACK_CACHE", Kind::Any),
+    ("OXE_NEMO_KV_FP8", Kind::Bool01),
+    ("OXE_SNAPSHOT_DELTA_ZSTD", Kind::Bool01),
     ("OXE_NEMO_STATS", Kind::Bool01),
     ("OXE_NEMO_ONLINE_DISTILL", ONLINE_MODE),
     ("OXE_QWEN4_ONLINE_DISTILL", ONLINE_MODE),
@@ -948,6 +950,8 @@ fn nano_spec_ahead_and_tool_switches() {
     for key in [
         "OXE_MESH_WAVEFRONT",
         "OXE_MESH_THUNDERBOLT_PREF",
+        "OXE_NEMO_KV_FP8",
+        "OXE_SNAPSHOT_DELTA_ZSTD",
         "OXE_NEMO_FLEET_SPEC_AHEAD",
         "OXE_TOOL_ESCAPE_SAM",
         "OXE_TOOL_SCHEMA_SPEC",
