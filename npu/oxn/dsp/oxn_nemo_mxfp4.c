@@ -97,10 +97,17 @@ static const uint16_t nemo_r2h_p2_src[16] = {
     0x98dcu, 0x9497u, 0x07d1u, 0x1180u, 0x11dbu, 0x10adu, 0x0eb8u, 0x0ca4u,
     0x0a5du, 0x0866u, 0x062cu, 0x046au, 0x0338u, 0x0264u, 0x01cfu, 0x0164u,
 };
-/* Subnormal FP16 powers of 2: 2^(e-127) for e in [103..112] -> 1 << (e - 103). */
-static const uint16_t nemo_sub_pow2_src[16] = {
-    0x0001u, 0x0002u, 0x0004u, 0x0008u, 0x0010u, 0x0020u, 0x0040u, 0x0080u,
-    0x0100u, 0x0200u, 0x0000u, 0x0000u, 0x0000u, 0x0000u, 0x0000u, 0x0000u,
+/* Exact IEEE-754 FP16 round-to-nearest-even subnormal mantissas for E2M1 nibbles:
+ *   m0 (0x0400 >> r): {0.5, 1.0, 2.0, 4.0}
+ *   m1 (0x0600 >> r): {1.5, 3.0, 6.0}
+ * indexed by r = 1 - new_exp in [1..11] (entries 0 and 12..15 are 0). */
+static const uint16_t nemo_sub_m0_src[16] = {
+    0x0000u, 0x0200u, 0x0100u, 0x0080u, 0x0040u, 0x0020u, 0x0010u, 0x0008u,
+    0x0004u, 0x0002u, 0x0001u, 0x0000u, 0x0000u, 0x0000u, 0x0000u, 0x0000u,
+};
+static const uint16_t nemo_sub_m1_src[16] = {
+    0x0000u, 0x0300u, 0x0180u, 0x00c0u, 0x0060u, 0x0030u, 0x0018u, 0x000cu,
+    0x0006u, 0x0003u, 0x0002u, 0x0001u, 0x0000u, 0x0000u, 0x0000u, 0x0000u,
 };
 
 static inline void nemo_init_lut64(uint16_t *dst64, const uint16_t *src16) {
@@ -108,31 +115,76 @@ static inline void nemo_init_lut64(uint16_t *dst64, const uint16_t *src16) {
     for (uint32_t i = 0; i < 16u; ++i) dst64[2u * i] = src16[i];
 }
 
-/* Pure-HVX UE8M0 exponent -> duplicated FP16 scale vector [sc0,sc0, sc1,sc1, ..., sc31,sc31].
- * Input v_e_bytes holds e[0..31] in bytes [0..31]. Zero scalar loads/stores, zero VTCM stalls. */
-static inline HVX_Vector nemo_hvx_ue8m0_scale(HVX_Vector v_e_bytes, uint32_t shift,
-                                            HVX_Vector v_sub_lut) {
+/* Pure-HVX UE8M0 exponent -> duplicated signed exponent delta (e_eff - 127) and
+ * active mask (0x0000 for reserved e == 255, else 0xffff). Zero QF16/FP16 rounding:
+ * avoids HVX Q6_Vqf16_vmpy_VhfVhf / Q6_Vhf_equals_Vqf16 subnormal flushing and +/-1 ULP
+ * artifacts so all 4096 (E2M1, UE8M0) combinations are bit-exact IEEE-754 FP16. */
+static inline HVX_Vector nemo_hvx_ue8m0_delta(HVX_Vector v_e_bytes, uint32_t shift,
+                                            HVX_Vector *out_active) {
     const HVX_Vector zero   = Q6_V_vzero();
     const HVX_Vector v_255  = Q6_Vh_vsplat_R(255u);
-    const HVX_Vector v_112  = Q6_Vh_vsplat_R(112u);
-    const HVX_Vector v_102  = Q6_Vh_vsplat_R(102u);
-    const HVX_Vector v_103  = Q6_Vh_vsplat_R(103u);
+    const HVX_Vector v_127  = Q6_Vh_vsplat_R(127u);
     const HVX_Vector v_sh   = Q6_Vh_vsplat_R(shift);
-    const HVX_Vector v_0f   = Q6_Vb_vsplat_R(0x0fu);
+    const HVX_Vector v_ffff = Q6_Vh_vsplat_R(0xffffu);
     /* Zero-extend bytes [0..31] -> halfwords [0..31] (sequential order). */
     const HVX_VectorPair up = Q6_Wuh_vzxt_Vub(v_e_bytes);
     const HVX_Vector e_h    = Q6_V_lo_W(Q6_W_vshuff_VVR(Q6_V_hi_W(up), Q6_V_lo_W(up), -2));
-    const HVX_VectorPred is_255  = Q6_Q_vcmp_eq_VhVh(e_h, v_255);
-    const HVX_Vector e_eff       = Q6_Vuh_vsub_VuhVuh_sat(e_h, v_sh);
-    const HVX_VectorPred is_norm = Q6_Q_vcmp_gt_VhVh(e_eff, v_112);
-    const HVX_VectorPred is_sub  = Q6_Q_vcmp_gt_VhVh(e_eff, v_102);
-    const HVX_Vector norm        = Q6_Vh_vasl_VhR(Q6_Vh_vsub_VhVh(e_eff, v_112), 10);
-    /* sub_idx_h holds (e_eff - 103) at even bytes 2*j; vlut16.lo reads even bytes directly! */
-    const HVX_Vector sub_idx_h   = Q6_V_vand_VV(Q6_Vuh_vsub_VuhVuh_sat(e_eff, v_103), v_0f);
-    const HVX_Vector sub_pair    = Q6_V_lo_W(Q6_Wh_vlut16_VbVhI(sub_idx_h, v_sub_lut, 0));
-    const HVX_Vector sc_sub      = Q6_V_vmux_QVV(is_sub, sub_pair, zero);
-    const HVX_Vector sc_h        = Q6_V_vmux_QVV(is_255, zero, Q6_V_vmux_QVV(is_norm, norm, sc_sub));
-    return Q6_V_lo_W(Q6_W_vshuff_VVR(sc_h, sc_h, -2));
+    const HVX_VectorPred is_255 = Q6_Q_vcmp_eq_VhVh(e_h, v_255);
+    const HVX_Vector e_eff      = Q6_Vuh_vsub_VuhVuh_sat(e_h, v_sh);
+    const HVX_Vector d_h        = Q6_Vh_vsub_VhVh(e_eff, v_127);
+    const HVX_Vector act_h      = Q6_V_vmux_QVV(is_255, zero, v_ffff);
+    *out_active = Q6_V_lo_W(Q6_W_vshuff_VVR(act_h, act_h, -2));
+    return Q6_V_lo_W(Q6_W_vshuff_VVR(d_h, d_h, -2));
+}
+
+/* Exact IEEE-754 FP16 synthesis for E2M1_FP16 * 2^(e_eff - 127) (0-ULP, zero QF16). */
+static inline HVX_Vector nemo_hvx_apply_scale(HVX_Vector base,
+                                              HVX_Vector v_delta,
+                                              HVX_Vector v_delta_sh,
+                                              HVX_Vector v_active,
+                                              HVX_Vector v_sub_m0,
+                                              HVX_Vector v_sub_m1) {
+    const HVX_Vector zero  = Q6_V_vzero();
+    const HVX_Vector v_abs = Q6_Vh_vsplat_R(0x7fffu);
+    const HVX_Vector v_sgn = Q6_Vh_vsplat_R(0x8000u);
+    const HVX_Vector v_m1  = Q6_Vh_vsplat_R(0x0200u);
+    const HVX_Vector v_one = Q6_Vh_vsplat_R(1u);
+    const HVX_Vector v_12  = Q6_Vh_vsplat_R(12u);
+    const HVX_Vector sign  = Q6_V_vand_VV(base, v_sgn);
+    const HVX_Vector mag   = Q6_V_vand_VV(base, v_abs);
+    const HVX_VectorPred is_nz   = Q6_Q_vcmp_gt_VhVh(mag, zero);
+    const HVX_VectorPred is_m1   = Q6_Q_vcmp_eq_VhVh(Q6_V_vand_VV(mag, v_m1), v_m1);
+    const HVX_Vector exp16       = Q6_Vuh_vlsr_VuhR(mag, 10);
+    const HVX_Vector new_e       = Q6_Vh_vadd_VhVh(exp16, v_delta);
+    const HVX_VectorPred is_norm = Q6_Q_vcmp_gt_VhVh(new_e, zero);
+    const HVX_Vector norm_mag    = Q6_Vh_vadd_VhVh(mag, v_delta_sh);
+    const HVX_Vector r = Q6_Vh_vmin_VhVh(Q6_Vh_vmax_VhVh(Q6_Vh_vsub_VhVh(v_one, new_e), zero), v_12);
+    const HVX_Vector sub0    = Q6_V_lo_W(Q6_Wh_vlut16_VbVhI(r, v_sub_m0, 0));
+    const HVX_Vector sub1    = Q6_V_lo_W(Q6_Wh_vlut16_VbVhI(r, v_sub_m1, 0));
+    const HVX_Vector sub_mag = Q6_V_vmux_QVV(is_m1, sub1, sub0);
+    const HVX_Vector out_mag = Q6_V_vmux_QVV(is_norm, norm_mag, sub_mag);
+    const HVX_Vector out_nz  = Q6_V_vmux_QVV(is_nz, Q6_V_vor_VV(sign, out_mag), zero);
+    return Q6_V_vand_VV(out_nz, v_active);
+}
+
+/* Fast 4-op exact IEEE-754 FP16 synthesis when all lanes satisfy e_eff >= 114
+ * (so 1 <= new_exp <= 30 for every nonzero E2M1 nibble; zero carry into sign bit). */
+static inline HVX_Vector nemo_hvx_apply_scale_fast(HVX_Vector base,
+                                                   HVX_Vector v_delta_sh,
+                                                   HVX_Vector v_active) {
+    const HVX_Vector zero  = Q6_V_vzero();
+    const HVX_Vector v_abs = Q6_Vh_vsplat_R(0x7fffu);
+    const HVX_VectorPred is_nz = Q6_Q_vcmp_gt_VhVh(Q6_V_vand_VV(base, v_abs), zero);
+    return Q6_V_vand_VV(Q6_V_vmux_QVV(is_nz, Q6_Vh_vadd_VhVh(base, v_delta_sh), zero), v_active);
+}
+
+static inline uint32_t nemo_hvx_min_u8_32(HVX_Vector v) {
+    v = Q6_Vub_vmin_VubVub(v, Q6_V_vror_VR(v, 16));
+    v = Q6_Vub_vmin_VubVub(v, Q6_V_vror_VR(v, 8));
+    v = Q6_Vub_vmin_VubVub(v, Q6_V_vror_VR(v, 4));
+    v = Q6_Vub_vmin_VubVub(v, Q6_V_vror_VR(v, 2));
+    v = Q6_Vub_vmin_VubVub(v, Q6_V_vror_VR(v, 1));
+    return (uint32_t)Q6_R_vextract_VR(v, 0) & 0xffu;
 }
 
 /* =========================================================================
@@ -150,7 +202,9 @@ static inline HVX_Vector nemo_hvx_vlut16(HVX_Vector k_b, HVX_Vector tbl) {
 static inline void nemo_hvx_emit_rm_half(uint16_t * restrict dst,
                                          HVX_Vector v0, HVX_Vector v1,
                                          HVX_Vector v2, HVX_Vector v3,
-                                         HVX_Vector v_lut, HVX_Vector v_scale) {
+                                         HVX_Vector v_lut, HVX_Vector v_delta,
+                                         HVX_Vector v_active, HVX_Vector v_sub_m0,
+                                         HVX_Vector v_sub_m1, int has_sub) {
     HVX_VectorPair p0, p1;
     p0 = Q6_W_vdeal_VVR(v1, v0, -16);
     p1 = Q6_W_vdeal_VVR(v3, v2, -16);
@@ -169,13 +223,23 @@ static inline void nemo_hvx_emit_rm_half(uint16_t * restrict dst,
     HVX_VectorPair z0 = Q6_W_vshuff_VVR(Q6_V_lo_W(y1), Q6_V_lo_W(y0), -32);
     HVX_VectorPair z1 = Q6_W_vshuff_VVR(Q6_V_hi_W(y1), Q6_V_hi_W(y0), -32);
 
+    const HVX_Vector v_delta_sh = Q6_Vh_vasl_VhR(v_delta, 10);
     HVX_Vector *d = (HVX_Vector *)dst;
     const HVX_Vector zs[4] = { Q6_V_lo_W(z0), Q6_V_hi_W(z0), Q6_V_lo_W(z1), Q6_V_hi_W(z1) };
-    #pragma unroll
-    for (uint32_t q = 0; q < 4u; ++q) {
-        const HVX_VectorPair vp = Q6_Wh_vlut16_VbVhI(Q6_Vb_vshuff_Vb(zs[q]), v_lut, 0);
-        d[2u * q + 0u] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_V_lo_W(vp), v_scale));
-        d[2u * q + 1u] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_V_hi_W(vp), v_scale));
+    if (!has_sub) {
+        #pragma unroll
+        for (uint32_t q = 0; q < 4u; ++q) {
+            const HVX_VectorPair vp = Q6_Wh_vlut16_VbVhI(Q6_Vb_vshuff_Vb(zs[q]), v_lut, 0);
+            d[2u * q + 0u] = nemo_hvx_apply_scale_fast(Q6_V_lo_W(vp), v_delta_sh, v_active);
+            d[2u * q + 1u] = nemo_hvx_apply_scale_fast(Q6_V_hi_W(vp), v_delta_sh, v_active);
+        }
+    } else {
+        #pragma unroll
+        for (uint32_t q = 0; q < 4u; ++q) {
+            const HVX_VectorPair vp = Q6_Wh_vlut16_VbVhI(Q6_Vb_vshuff_Vb(zs[q]), v_lut, 0);
+            d[2u * q + 0u] = nemo_hvx_apply_scale(Q6_V_lo_W(vp), v_delta, v_delta_sh, v_active, v_sub_m0, v_sub_m1);
+            d[2u * q + 1u] = nemo_hvx_apply_scale(Q6_V_hi_W(vp), v_delta, v_delta_sh, v_active, v_sub_m0, v_sub_m1);
+        }
     }
 }
 
@@ -183,7 +247,8 @@ struct nemo_unpack_job {
     uint16_t       *dst_wt;       /* w_fp16[buf]: [cb_cnt, nkt] tiles */
     const uint8_t  *src_pbuf;     /* packed MXFP4 matrix in VTCM (+128 B tail pad) */
     const uint16_t *e2m1_lut64;   /* VTCM aligned 128 B */
-    const uint16_t *sub_lut64;    /* VTCM aligned 128 B */
+    const uint16_t *sub_m0_lut64; /* VTCM aligned 128 B */
+    const uint16_t *sub_m1_lut64; /* VTCM aligned 128 B */
     uint8_t        *tile_shift;   /* VTCM [not_] */
     uint8_t        *worker_tmp;   /* VTCM [8 * 6144] */
     atomic_uint    *ovf_flag;     /* set to 1 if any block has 140 < e < 255 */
@@ -210,7 +275,8 @@ static __attribute__((noinline)) void nemo_mxfp4_unpack_rm_worker(void *arg, uin
     const uint32_t nkt = j->nkt;
     const uint32_t row_stride = nkt * 17u;
     const HVX_Vector v_lut     = hvx_vmem(j->e2m1_lut64);
-    const HVX_Vector v_sub_lut = hvx_vmem(j->sub_lut64);
+    const HVX_Vector v_sub_m0  = hvx_vmem(j->sub_m0_lut64);
+    const HVX_Vector v_sub_m1  = hvx_vmem(j->sub_m1_lut64);
     const HVX_Vector mask0f    = Q6_Vb_vsplat_R(0x0f);
     const HVX_Vector v_255b    = Q6_Vb_vsplat_R(0xff);
     const HVX_Vector vzero     = Q6_V_vzero();
@@ -278,19 +344,21 @@ retry_shift:
                         const HVX_Vector ve_clean = Q6_V_vmux_QVV(Q6_Q_vcmp_eq_VbVb(ve, v_255b), vzero, ve);
                         vmax = Q6_Vub_vmax_VubVub(vmax, ve_clean);
                     }
-                    const HVX_Vector v_scale = nemo_hvx_ue8m0_scale(ve, shift, v_sub_lut);
+                    HVX_Vector v_active;
+                    const HVX_Vector v_delta = nemo_hvx_ue8m0_delta(ve, shift, &v_active);
+                    const int has_sub = (nemo_hvx_min_u8_32(ve) < 114u + shift);
                     uint16_t *dst_tile = j->dst_wt + ((size_t)c * nkt + kt) * OXN_TILE_ELMS;
                     const HVX_Vector *rp = rv_buf + sub * 4u;
                     nemo_hvx_emit_rm_half(dst_tile,
                         Q6_V_vand_VV(rp[0], mask0f), Q6_V_vand_VV(rp[1], mask0f),
                         Q6_V_vand_VV(rp[2], mask0f), Q6_V_vand_VV(rp[3], mask0f),
-                        v_lut, v_scale);
+                        v_lut, v_delta, v_active, v_sub_m0, v_sub_m1, has_sub);
                     nemo_hvx_emit_rm_half(dst_tile + 512u,
                         Q6_V_vand_VV(Q6_Vub_vlsr_VubR(rp[0], 4), mask0f),
                         Q6_V_vand_VV(Q6_Vub_vlsr_VubR(rp[1], 4), mask0f),
                         Q6_V_vand_VV(Q6_Vub_vlsr_VubR(rp[2], 4), mask0f),
                         Q6_V_vand_VV(Q6_Vub_vlsr_VubR(rp[3], 4), mask0f),
-                        v_lut, v_scale);
+                        v_lut, v_delta, v_active, v_sub_m0, v_sub_m1, has_sub);
                 }
             }
             if (pass == 0) {
@@ -320,7 +388,8 @@ static __attribute__((noinline)) void nemo_mxfp4_unpack_w2_tr_worker(void *arg, 
     const uint8_t *scales_base = j->src_pbuf;
     const uint8_t *codes_base  = j->src_pbuf + (size_t)nkt * O;
     const HVX_Vector v_lut     = hvx_vmem(j->e2m1_lut64);
-    const HVX_Vector v_sub_lut = hvx_vmem(j->sub_lut64);
+    const HVX_Vector v_sub_m0  = hvx_vmem(j->sub_m0_lut64);
+    const HVX_Vector v_sub_m1  = hvx_vmem(j->sub_m1_lut64);
     const HVX_Vector mask0f    = Q6_Vb_vsplat_R(0x0f);
     const HVX_Vector v_255b    = Q6_Vb_vsplat_R(0xff);
     const HVX_Vector v_140b    = Q6_Vb_vsplat_R(140u);
@@ -330,7 +399,9 @@ static __attribute__((noinline)) void nemo_mxfp4_unpack_w2_tr_worker(void *arg, 
     for (uint32_t kt = tid; kt < nkt; kt += nw) {
         const HVX_Vector v_e_all = hvx_vmemu(scales_base + (size_t)kt * O + ot0 * 32u);
         const HVX_Vector v_e_clean = Q6_V_vmux_QVV(Q6_Q_vcmp_eq_VbVb(v_e_all, v_255b), vzero, v_e_all);
-        HVX_Vector v_sc[4];
+        HVX_Vector v_dl[4];
+        HVX_Vector v_ac[4];
+        uint8_t tile_sub[4] = {0, 0, 0, 0};
         for (uint32_t c = 0u; c < cb_cnt; ++c) {
             const HVX_Vector ve_c = c ? Q6_V_vror_VR(v_e_all, c * 32u) : v_e_all;
             const HVX_Vector vc_c = c ? Q6_V_vror_VR(v_e_clean, c * 32u) : v_e_clean;
@@ -339,7 +410,8 @@ static __attribute__((noinline)) void nemo_mxfp4_unpack_w2_tr_worker(void *arg, 
                 /* Fast path: flag overflow if any byte in [0..31] > 140. */
                 if (nemo_hvx_max_u8_32(vc_c) > 140u) local_ovf = 1u;
             }
-            v_sc[c] = nemo_hvx_ue8m0_scale(ve_c, sh, v_sub_lut);
+            tile_sub[c] = (uint8_t)(nemo_hvx_min_u8_32(ve_c) < 114u + sh);
+            v_dl[c] = nemo_hvx_ue8m0_delta(ve_c, sh, &v_ac[c]);
         }
         (void)v_140b;
 
@@ -377,12 +449,21 @@ static __attribute__((noinline)) void nemo_mxfp4_unpack_w2_tr_worker(void *arg, 
                 const HVX_VectorPair zp = Q6_W_vshuff_VVR(Q6_V_lo_W(op), Q6_V_lo_W(ep), -1);
                 const HVX_VectorPair vp0 = Q6_Wh_vlut16_VbVhI(Q6_Vb_vshuff_Vb(Q6_V_lo_W(zp)), v_lut, 0);
                 const HVX_VectorPair vp1 = Q6_Wh_vlut16_VbVhI(Q6_Vb_vshuff_Vb(Q6_V_hi_W(zp)), v_lut, 0);
-                const HVX_Vector vs = v_sc[c];
+                const HVX_Vector vd = v_dl[c];
+                const HVX_Vector vds = Q6_Vh_vasl_VhR(vd, 10);
+                const HVX_Vector va = v_ac[c];
                 HVX_Vector *d = (HVX_Vector *)(j->dst_wt + ((size_t)c * nkt + kt) * OXN_TILE_ELMS);
-                d[4u * g + 0u] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_V_lo_W(vp0), vs));
-                d[4u * g + 1u] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_V_hi_W(vp0), vs));
-                d[4u * g + 2u] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_V_lo_W(vp1), vs));
-                d[4u * g + 3u] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_V_hi_W(vp1), vs));
+                if (!tile_sub[c]) {
+                    d[4u * g + 0u] = nemo_hvx_apply_scale_fast(Q6_V_lo_W(vp0), vds, va);
+                    d[4u * g + 1u] = nemo_hvx_apply_scale_fast(Q6_V_hi_W(vp0), vds, va);
+                    d[4u * g + 2u] = nemo_hvx_apply_scale_fast(Q6_V_lo_W(vp1), vds, va);
+                    d[4u * g + 3u] = nemo_hvx_apply_scale_fast(Q6_V_hi_W(vp1), vds, va);
+                } else {
+                    d[4u * g + 0u] = nemo_hvx_apply_scale(Q6_V_lo_W(vp0), vd, vds, va, v_sub_m0, v_sub_m1);
+                    d[4u * g + 1u] = nemo_hvx_apply_scale(Q6_V_hi_W(vp0), vd, vds, va, v_sub_m0, v_sub_m1);
+                    d[4u * g + 2u] = nemo_hvx_apply_scale(Q6_V_lo_W(vp1), vd, vds, va, v_sub_m0, v_sub_m1);
+                    d[4u * g + 3u] = nemo_hvx_apply_scale(Q6_V_hi_W(vp1), vd, vds, va, v_sub_m0, v_sub_m1);
+                }
             }
         }
     }
@@ -887,9 +968,10 @@ int oxn_nemo_mxfp4_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
     uint16_t *r2h_p0      = (uint16_t *)(p + 640u);
     uint16_t *r2h_p1      = (uint16_t *)(p + 768u);
     uint16_t *r2h_p2      = (uint16_t *)(p + 896u);
-    uint16_t *sub_lut64   = (uint16_t *)(p + 1024u);
-    atomic_uint *ovf_flag = (atomic_uint *)(p + 1152u);
-    uint8_t  *worker_tmp  = p + 1280u;
+    uint16_t *sub_m0_lut64 = (uint16_t *)(p + 1024u);
+    uint16_t *sub_m1_lut64 = (uint16_t *)(p + 1152u);
+    atomic_uint *ovf_flag  = (atomic_uint *)(p + 1280u);
+    uint8_t  *worker_tmp   = p + 1408u;
     p += plan.hdr_sz;
 
     uint8_t  *pbuf[2];
@@ -919,7 +1001,8 @@ int oxn_nemo_mxfp4_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
         nemo_init_lut64(r2h_p0, nemo_r2h_p0_src);
         nemo_init_lut64(r2h_p1, nemo_r2h_p1_src);
         nemo_init_lut64(r2h_p2, nemo_r2h_p2_src);
-        nemo_init_lut64(sub_lut64, nemo_sub_pow2_src);
+        nemo_init_lut64(sub_m0_lut64, nemo_sub_m0_src);
+        nemo_init_lut64(sub_m1_lut64, nemo_sub_m1_src);
         asm volatile("syncht" ::: "memory");
     }
 
@@ -995,7 +1078,7 @@ int oxn_nemo_mxfp4_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
             const uint32_t n_cb1 = (nff + plan.c1 - 1u) / plan.c1;
             struct nemo_unpack_job uj_cur = {
                 .dst_wt = w_fp16[0], .src_pbuf = pbuf[0], .e2m1_lut64 = e2m1_lut64,
-                .sub_lut64 = sub_lut64,
+                .sub_m0_lut64 = sub_m0_lut64, .sub_m1_lut64 = sub_m1_lut64,
                 .tile_shift = tile_shift, .worker_tmp = worker_tmp,
                 .ot0 = 0u, .cb_cnt = (nff < plan.c1) ? nff : plan.c1,
                 .nkt = nkt, .O = FF
@@ -1015,7 +1098,7 @@ int oxn_nemo_mxfp4_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
                     const uint32_t next_ot0 = (cb + 1u) * plan.c1;
                     uj_next = (struct nemo_unpack_job){
                         .dst_wt = w_fp16[(cb + 1u) & 1u], .src_pbuf = pbuf[0], .e2m1_lut64 = e2m1_lut64,
-                        .sub_lut64 = sub_lut64,
+                        .sub_m0_lut64 = sub_m0_lut64, .sub_m1_lut64 = sub_m1_lut64,
                         .tile_shift = tile_shift, .worker_tmp = worker_tmp,
                         .ot0 = next_ot0, .cb_cnt = (nff - next_ot0 < plan.c1) ? (nff - next_ot0) : plan.c1,
                         .nkt = nkt, .O = FF
@@ -1069,7 +1152,7 @@ int oxn_nemo_mxfp4_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
             atomic_store_explicit(ovf_flag, 0u, memory_order_relaxed);
             uj_cur = (struct nemo_unpack_job){
                 .dst_wt = w_fp16[0], .src_pbuf = pbuf[1], .e2m1_lut64 = e2m1_lut64,
-                .sub_lut64 = sub_lut64,
+                .sub_m0_lut64 = sub_m0_lut64, .sub_m1_lut64 = sub_m1_lut64,
                 .tile_shift = tile_shift, .worker_tmp = worker_tmp, .ovf_flag = ovf_flag,
                 .ot0 = 0u, .cb_cnt = (nkt < plan.c2) ? nkt : plan.c2,
                 .nkt = nff, .O = K
@@ -1097,7 +1180,7 @@ int oxn_nemo_mxfp4_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
                     atomic_store_explicit(ovf_flag, 0u, memory_order_relaxed);
                     uj_next = (struct nemo_unpack_job){
                         .dst_wt = w_fp16[(cb + 1u) & 1u], .src_pbuf = pbuf[1], .e2m1_lut64 = e2m1_lut64,
-                        .sub_lut64 = sub_lut64,
+                        .sub_m0_lut64 = sub_m0_lut64, .sub_m1_lut64 = sub_m1_lut64,
                         .tile_shift = tile_shift, .worker_tmp = worker_tmp, .ovf_flag = ovf_flag,
                         .ot0 = next_ot0, .cb_cnt = (nkt - next_ot0 < plan.c2) ? (nkt - next_ot0) : plan.c2,
                         .nkt = nff, .O = K

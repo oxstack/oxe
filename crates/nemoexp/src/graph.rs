@@ -3009,12 +3009,9 @@ impl Graph {
             let compact = self.shared.plan.dense != crate::weights::DenseQuantMode::Bf16;
             let mut stage = DsaStage::default();
             #[cfg(feature = "npu-prefill")]
-            let hmx = self
-                .shared
-                .hmx
-                .as_ref()
-                .filter(|_| prefilling && streams.len() >= crate::hmx::MIN_ROWS)
-                .map(|rt| crate::hmx::Layer(rt, b));
+            let hmx = self.shared.hmx.as_ref().and_then(|rt| {
+                prefill_hmx(rt, b, prefilling, block.ffn == Ffn::Moe, streams.len())
+            });
             #[cfg(feature = "npu-prefill")]
             let accelerated = hmx.is_some();
             #[cfg(not(feature = "npu-prefill"))]
@@ -3024,7 +3021,7 @@ impl Graph {
             let tiled = prefilling && (streams.len() > self.tile || accelerated || fleet_wide);
             let tile_ffn = |x: &Batch, shared: bool, stats: &mut Stats| -> Result<Batch> {
                 #[cfg(feature = "npu-prefill")]
-                if let Some(layer) = hmx.filter(|_| x.len() >= crate::hmx::MIN_ROWS) {
+                if let Some(layer) = dense_hmx_layer(hmx, x.len()) {
                     let (up, down) = if shared {
                         ("ffn_up_shexp", "ffn_down_shexp")
                     } else {
@@ -3039,7 +3036,7 @@ impl Graph {
             let latent_projection =
                 |name: &str, input: &crate::q8::Shared<'_>, _stats: &mut Stats| -> Result<Batch> {
                     #[cfg(feature = "npu-prefill")]
-                    if let Some(layer) = hmx.filter(|_| input.rows.len() >= crate::hmx::MIN_ROWS) {
+                    if let Some(layer) = dense_hmx_layer(hmx, input.rows.len()) {
                         return layer.project_one(name, input.rows, _stats);
                     }
                     Ok(w.m[name].shared(input))
@@ -3076,7 +3073,7 @@ impl Graph {
                     let begin = Instant::now();
                     #[cfg(feature = "npu-prefill")]
                     if let Some(layer) =
-                        hmx.filter(|_| block.mixer == Mixer::Gdp && x.len() >= crate::hmx::MIN_ROWS)
+                        dense_hmx_layer(hmx, x.len()).filter(|_| block.mixer == Mixer::Gdp)
                     {
                         gdp[b].run_hmx(w, s, &x, &mut self.gdp_buffers, layer, stats)?;
                         stats.gdp += begin.elapsed();
@@ -3123,7 +3120,7 @@ impl Graph {
                                 &mut stage,
                                 &mut others,
                                 #[cfg(feature = "npu-prefill")]
-                                hmx,
+                                dense_hmx_layer(hmx, x.len()),
                             )?
                         }
                     };
@@ -4427,5 +4424,99 @@ fn compare_kv(repeats: usize) {
         eprintln!("{n} bytes/layer={b}/{d} median_ms={t:.4}/{u:.4} speedup={:.3} cos={cos:.7} max_abs={err:.6}",t/u);
         assert_eq!((b, d), (1280 * n, 716 * n));
         assert!(cos > 0.999);
+    }
+}
+
+#[cfg(feature = "npu-prefill")]
+fn prefill_hmx<'a>(
+    slot: &'a crate::hmx::Slot,
+    b: usize,
+    prefilling: bool,
+    is_moe: bool,
+    rows: usize,
+) -> Option<crate::hmx::Layer<'a>> {
+    if !prefilling {
+        return None;
+    }
+    let mxfp4_ok = is_moe
+        && slot
+            .mxfp4_experts
+            .as_ref()
+            .is_some_and(|e| rows >= e.mode.min_rows());
+    (rows >= crate::hmx::MIN_ROWS || mxfp4_ok).then_some(crate::hmx::Layer(slot, b))
+}
+
+#[cfg(feature = "npu-prefill")]
+fn dense_hmx_layer<'a>(
+    hmx: Option<crate::hmx::Layer<'a>>,
+    rows: usize,
+) -> Option<crate::hmx::Layer<'a>> {
+    hmx.filter(|_| rows >= crate::hmx::MIN_ROWS)
+}
+
+#[cfg(all(test, feature = "npu-prefill"))]
+mod mxfp4_gate_tests {
+    use super::*;
+    use crate::{
+        hmx::{mxfp4_hmx::Mode, HmxRuntime, Slot, TEST_LOCK},
+        NANO,
+    };
+
+    #[test]
+    fn mxfp4_passes_below_dense_min_rows_while_dense_stays_gated() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let policy = crate::weights::HmxPolicy::configured();
+        let list = &[(0, "attn_q", 64, 64)];
+        let make_slot = |mode: Mode| {
+            let rt =
+                HmxRuntime::open_with_caps(true, policy, list, oxn::CAP_NEMO_MXFP4_MOE).unwrap();
+            Slot::new(rt, None, NANO)
+                .unwrap()
+                .with_mxfp4(mode, NANO)
+                .unwrap()
+        };
+
+        let on = make_slot(Mode::On);
+        assert!(on.mxfp4_experts.is_some());
+        assert!(prefill_hmx(&on, 0, false, true, 64).is_none());
+        assert!(prefill_hmx(&on, 0, true, true, 15).is_none());
+        for rows in [16, 32, 63] {
+            let layer = prefill_hmx(&on, 0, true, true, rows);
+            assert!(layer.is_some(), "on mode should pass {rows} rows to MoE");
+            assert!(
+                dense_hmx_layer(layer, rows).is_none(),
+                "dense/W8A8/GDP/DSA must stay gated at MIN_ROWS for {rows} rows"
+            );
+            assert!(
+                prefill_hmx(&on, 0, true, false, rows).is_none(),
+                "non-MoE layer must stay gated at MIN_ROWS for {rows} rows"
+            );
+        }
+        let layer64 = prefill_hmx(&on, 0, true, true, 64);
+        assert!(dense_hmx_layer(layer64, 64).is_some());
+        assert!(prefill_hmx(&on, 0, true, false, 64).is_some());
+
+        let auto = make_slot(Mode::Auto);
+        assert!(auto.mxfp4_experts.is_some());
+        assert!(prefill_hmx(&auto, 0, true, true, 16).is_none());
+        assert!(prefill_hmx(&auto, 0, true, true, 31).is_none());
+        for rows in [32, 48, 63] {
+            let layer = prefill_hmx(&auto, 0, true, true, rows);
+            assert!(layer.is_some(), "auto mode should pass {rows} rows to MoE");
+            assert!(
+                dense_hmx_layer(layer, rows).is_none(),
+                "dense/W8A8/GDP/DSA must stay gated at MIN_ROWS for {rows} rows"
+            );
+            assert!(
+                prefill_hmx(&auto, 0, true, false, rows).is_none(),
+                "non-MoE layer must stay gated at MIN_ROWS for {rows} rows"
+            );
+        }
+        assert!(dense_hmx_layer(prefill_hmx(&auto, 0, true, true, 64), 64).is_some());
+
+        let off = make_slot(Mode::Off);
+        assert!(off.mxfp4_experts.is_none());
+        assert!(prefill_hmx(&off, 0, true, true, 63).is_none());
+        assert!(dense_hmx_layer(prefill_hmx(&off, 0, true, true, 64), 64).is_some());
     }
 }
