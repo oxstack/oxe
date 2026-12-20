@@ -496,6 +496,21 @@ impl NemoSession {
             cache.decode.reserve_stq(s);
         }
         cache.stq = stq;
+        cache.attn_prefetch = match std::env::var("OXE_NEMO_ATTN_PREFETCH")
+            .map(|v| v.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Err(std::env::VarError::NotPresent) | Ok("auto") => Mode::Auto,
+            Ok("on") => Mode::On,
+            Ok("off") => Mode::Off,
+            _ => return Err("expected OXE_NEMO_ATTN_PREFETCH=auto, on or off".into()),
+        };
+        cache.trunk_experts = plan
+            .blocks
+            .iter()
+            .take(40)
+            .map(|(_, w)| w.experts.len())
+            .sum();
         #[cfg(feature = "npu-prefill")]
         let mut plan = plan;
         #[cfg(feature = "npu-prefill")]
@@ -959,9 +974,12 @@ impl NemoSession {
     }
     pub fn stats(&self) -> String {
         let mut stats = format!(
-            "dense={} {} expert_overlap={}",
+            "dense={} {} attn_prefetch_layers={} attn_prefetch_submitted={} attn_prefetch_hits={} expert_overlap={}",
             self.graph.shared.plan.dense.name(),
             self.graph.stats,
+            self.graph.stats.attn_prefetch_layers,
+            self.graph.stats.attn_prefetch_submitted,
+            self.graph.stats.attn_prefetch_hits,
             self.graph.shared.expert_overlap
         );
         // Never wait on a concurrent forward just to report diagnostics.
