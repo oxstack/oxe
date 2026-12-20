@@ -2295,6 +2295,9 @@ impl Host {
             "OXN_ATTENDED",
             "FASTRPC_LIB",
             "DSP_LIBRARY_PATH",
+            "OXE_WORKSPACE_SAM",
+            "OXE_ONLINE_FAST_WEIGHTS",
+            "OXE_ASYNC_DRAFT_OVERLAP",
             "OXE_FAIR_QUANTUM_MS",
             "OXE_NEMO_DENSE_QUANT",
             "OXE_NEMO_LAST_LAYER_TAIL",
@@ -4031,8 +4034,11 @@ margin_bytes = 1
     }
 
     #[test]
-    fn forwards_nano_hmx_switches_to_supervised_children() {
+    fn forwards_draft_and_nano_hmx_switches_to_supervised_children() {
         let ambient = std::collections::BTreeMap::from([
+            ("OXE_WORKSPACE_SAM", "/tmp/test repo"),
+            ("OXE_ONLINE_FAST_WEIGHTS", "1"),
+            ("OXE_ASYNC_DRAFT_OVERLAP", "0"),
             ("OXE_NEMO_HMX_WIDE_KBLK", "1"),
             ("OXE_NEMO_HMX_2PASS", "1"),
             ("OXE_NEMO_MIXER_TILE", "1024"),

@@ -10,6 +10,8 @@ pub mod proposal_spans;
 pub mod qwen4_batch;
 #[path = "route_repair.rs"]
 pub mod route_repair;
+#[path = "qwen4_sources.rs"]
+mod sources;
 #[path = "spec_tree.rs"]
 mod spec_tree;
 #[path = "qwen4_vdraft.rs"]
@@ -516,6 +518,7 @@ impl Qwen4SpecCost {
 /// persistent 32K-token cross-turn 5-gram history ring that survives `reset()`.
 /// Proposes up to `PL_MAX_DEPTH` tokens without a neural draft call.
 struct PromptLookup {
+    sources: sources::Sources,
     race: native_sam::Race,
     native_sam: Option<model::dflash::SuffixAutomaton>,
     toks: Vec<u32>,
@@ -532,6 +535,7 @@ struct PromptLookup {
 impl PromptLookup {
     fn new() -> Self {
         Self {
+            sources: Default::default(),
             race: Default::default(),
             native_sam: None,
             toks: Vec::new(),
@@ -662,6 +666,7 @@ impl PromptLookup {
             }
             return false;
         }
+        self.sources.reset();
         self.history_owner = key.cloned();
         self.hist_toks.clear();
         self.hist_idx5.clear();
@@ -715,6 +720,7 @@ impl PromptLookup {
 
     fn clear(&mut self) {
         self.archive_to_history();
+        self.sources.ready = None;
         if let Some(sam) = &mut self.native_sam {
             sam.reset();
         }
@@ -727,6 +733,8 @@ impl PromptLookup {
     }
 
     fn push(&mut self, t: u32) {
+        self.sources.ready = None;
+        self.sources.learn(&self.toks, t);
         if let Some(sam) = &mut self.native_sam {
             sam.extend(t);
         }
@@ -776,6 +784,9 @@ impl PromptLookup {
     }
 
     fn truncate(&mut self, len: usize) {
+        if len < self.toks.len() {
+            self.sources.rewind(&self.toks[..len]);
+        }
         if len == 0 {
             self.clear();
         } else if len < self.toks.len() {
@@ -808,8 +819,17 @@ impl PromptLookup {
             return [None, None];
         };
         let mut out = Vec::new();
-        let local = sam
-            .try_draft_with_match_len(anchor, 4, 4, cap, &mut out)
+        let local = self
+            .sources
+            .ready
+            .filter(|(winner, h)| {
+                wide_greedy && *winner == anchor && h.source == sources::Source::Local
+            })
+            .map(|(_, h)| {
+                out.extend_from_slice(h.tokens(cap));
+                h.matched
+            })
+            .or_else(|| sam.try_draft_with_match_len(anchor, 4, 4, cap, &mut out))
             .map(|len| {
                 out.truncate(match len {
                     4 => 4,
@@ -3753,18 +3773,21 @@ impl Qwen4Engine {
                 "qwen4-spec: standalone prompt-lookup enabled (max_depth={PL_MAX_DEPTH}, no blk.40 MTP head)"
             );
         }
-        let (tool_call_jump, indent_table, lexicon) = match tokenizer::Tokenizer::from_gguf(path) {
-            Ok(tok) => (
-                ToolCallJumpTable::from_tokenizer(&tok),
-                indent_table_from_tokenizer(&tok),
-                crate::workspace_sam::Lexicon::from_tokenizer(&tok),
-            ),
-            Err(_) => (
-                ToolCallJumpTable::default(),
-                model::dflash::IndentReanchorTable::default(),
-                Default::default(),
-            ),
-        };
+        let (tool_call_jump, indent_table, lexicon, sources) =
+            match tokenizer::Tokenizer::from_gguf(path) {
+                Ok(tok) => (
+                    ToolCallJumpTable::from_tokenizer(&tok),
+                    indent_table_from_tokenizer(&tok),
+                    crate::workspace_sam::Lexicon::from_tokenizer(&tok),
+                    sources::Sources::load(&tok),
+                ),
+                Err(_) => (
+                    ToolCallJumpTable::default(),
+                    model::dflash::IndentReanchorTable::default(),
+                    Default::default(),
+                    Default::default(),
+                ),
+            };
         let mut spec_cost = ModeSpecCost::new();
         if let Some(ref exp) = experts {
             spec_cost.set_expert_bytes(exp.avg_expert_bytes());
@@ -3822,6 +3845,7 @@ impl Qwen4Engine {
             strict_greedy: false,
             pending_history: false,
             lookup: PromptLookup {
+                sources,
                 native_sam: (mtp.is_some() && model::dflash::sam_enabled_from_env())
                     .then(model::dflash::SuffixAutomaton::new),
                 ..PromptLookup::new()
@@ -5448,17 +5472,19 @@ impl Qwen4Engine {
             (na, cm)
         } else {
             let mut am = [0i32; qwen4exp::mtp_graph::MAX_VERIFY];
-            let verified = if is_tree {
-                self.ctx.verify_tree_argmax(
-                    vslice,
-                    pslice,
-                    v_threads,
-                    &mut am[..n],
-                    &mut self.spec_hbuf,
-                )
-            } else {
-                self.ctx
-                    .verify_argmax(vslice, v_threads, &mut am[..n], &mut self.spec_hbuf)
+            let verified = {
+                if is_tree {
+                    self.ctx.verify_tree_argmax(
+                        vslice,
+                        pslice,
+                        v_threads,
+                        &mut am[..n],
+                        &mut self.spec_hbuf,
+                    )
+                } else {
+                    self.ctx
+                        .verify_argmax(vslice, v_threads, &mut am[..n], &mut self.spec_hbuf)
+                }
             };
             if protect_copy {
                 self.ctx.set_verify_relax_v2(
@@ -5907,15 +5933,40 @@ impl Qwen4Engine {
             &self.lexicon,
             wide_greedy,
         );
+        let ready = self.lookup.sources.ready.take();
+        let hint = if wide_greedy && copy_cap >= 4 && self.lookup.toks.len() == pos {
+            ready
+                .filter(|(winner, _)| *winner == token)
+                .map(|(_, h)| h)
+                .or_else(|| self.lookup.sources.query(&self.lookup.toks, &[token]))
+                .filter(|h| {
+                    h.source != sources::Source::Local
+                        && copies.iter().flatten().all(|c| c.matched < h.matched)
+                })
+        } else {
+            None
+        };
         let wide_copy = if wide_greedy {
             native_sam::Race::confident_copy(&copies)
         } else {
             None
         };
-        let selected =
-            wide_copy.or_else(|| native_sam::Race::select(&copies, &self.spec_cost, mtp_best));
+        let selected = if hint.is_some() {
+            None
+        } else {
+            wide_copy.or_else(|| native_sam::Race::select(&copies, &self.spec_cost, mtp_best))
+        };
         let hit = self.lookup.hit_ewma;
-        let (pl_drafts, pl_chosen) = if let Some((source, k)) = selected {
+        let (pl_drafts, pl_chosen) = if let Some(h) = hint {
+            let limit = match h.matched {
+                0..=7 => 4,
+                8..=11 => 8,
+                12..=15 => 12,
+                _ => 24,
+            };
+            let ids = h.tokens(copy_cap.min(limit));
+            (ids.iter().map(|&t| t as i32).collect(), Some(ids.len()))
+        } else if let Some((source, k)) = selected {
             let draft = copies[source].as_ref().unwrap().tokens[..k]
                 .iter()
                 .map(|&t| t as i32)
@@ -6152,7 +6203,8 @@ impl Qwen4Engine {
             planned = Some(plan);
         } else if let Some(pl_n) = pl_chosen {
             // Fast path: high-confidence verbatim copy streak -> pure zero-cost PromptLookup chain.
-            if selected.is_some()
+            if hint.is_some()
+                || selected.is_some()
                 || sampler.is_some()
                 || mtp_best.is_none()
                 || hit >= 0.80
@@ -6592,6 +6644,7 @@ impl Qwen4Engine {
         path[0] = 0;
         let path_len;
         let mut argmaxes = Vec::<u32>::with_capacity(n);
+        let mut prepared = None;
 
         let v_threads = active_threads(n, self.threads, self.threads_verify);
         if let Some(ref exp) = self._experts {
@@ -6698,17 +6751,29 @@ impl Qwen4Engine {
             let mut am = [0i32; qwen4exp::mtp_graph::MAX_VERIFY];
             // Arm only head witnesses. Hidden and recurrent rows stay complete.
             self.ctx.arm_verify(&[], !self.is_fast_mode_active());
-            let verified = if is_tree {
-                self.ctx.verify_tree_argmax(
-                    vslice,
-                    &parents[..n],
-                    v_threads,
-                    &mut am[..n],
-                    &mut self.spec_hbuf,
+            let mut verify = || {
+                if is_tree {
+                    self.ctx.verify_tree_argmax(
+                        vslice,
+                        &parents[..n],
+                        v_threads,
+                        &mut am[..n],
+                        &mut self.spec_hbuf,
+                    )
+                } else {
+                    self.ctx
+                        .verify_argmax(vslice, v_threads, &mut am[..n], &mut self.spec_hbuf)
+                }
+            };
+            let verified = if wide_greedy && self.lookup.sources.overlap {
+                qwen4exp::overlap::during_verify(
+                    || {
+                        prepared = Some(sources::prepare(&self.lookup, vslice, &parents[..n]));
+                    },
+                    verify,
                 )
             } else {
-                self.ctx
-                    .verify_argmax(vslice, v_threads, &mut am[..n], &mut self.spec_hbuf)
+                verify()
             };
             self.ctx.set_verify_survival(&[]);
             verified.map_err(EngineError)?;
@@ -6782,6 +6847,21 @@ impl Qwen4Engine {
             let idx = path[r] as usize;
             committed_toks[r] = vtoks[idx];
             self.lookup.push(vtoks[idx] as u32);
+        }
+        if let Some(prepared) = &prepared {
+            let winner = argmaxes[commit_m - 1];
+            self.lookup.sources.ready =
+                sources::confirmed(prepared, path[commit_m - 1] as usize, winner)
+                    .map(|h| (winner, h));
+        }
+        if trace_start.is_some() {
+            eprintln!(
+                "mtp-source {:?} {} {} {}",
+                hint.map(|h| h.source),
+                accepted,
+                prepared.is_some(),
+                self.lookup.sources.ready.is_some()
+            );
         }
         // The generation queue stages the suffix until consume_spec_token.
         self.observe_workspace_sam(&[token]);
@@ -7597,6 +7677,14 @@ impl Engine for Qwen4Engine {
     fn set_sam_scope(&mut self, scope: Option<crate::workspace_sam::WorkspaceSamScope>) {
         self.tree_budget = Default::default();
         self.lookup.race = Default::default();
+        self.lookup.sources.ready = None;
+        if scope
+            .as_ref()
+            .is_some_and(|s| s.key.scope_key == crate::workspace_sam::DEFAULT_SCOPE_KEY)
+            || (scope.is_none() && self.sam_scope.is_none())
+        {
+            self.lookup.sources.reset();
+        }
         if let Some(m) = &mut self.mtp {
             m.calibration = Default::default();
         }
