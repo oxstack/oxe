@@ -51,7 +51,7 @@ impl NemoSession {
     pub fn state_id(&self) -> String {
         #[cfg(target_os = "macos")]
         let backend = if crate::metal::enabled() {
-            "metal-fp32"
+            "metal-fp32-wy8"
         } else {
             "cpu"
         };

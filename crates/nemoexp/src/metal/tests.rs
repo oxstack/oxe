@@ -367,3 +367,80 @@ fn invalid_shapes() {
     assert!(moe(&[], &[], &[], 32).is_none());
     assert!(moe(&[Expert::Raw(&[])], &[1.], &[vec![0.; 32]], 4096).is_none());
 }
+
+#[test]
+#[ignore = "physical Apple GPU, OXE_NEMO_METAL=on"]
+fn gdp_wy_parity() {
+    use crate::graph::{
+        mixer_tests::{data, gdp_inputs},
+        scan,
+    };
+    assert!(enabled());
+    for t in [1, 9, 16, 64, 256, 1024, 4096] {
+        let (x, a, b) = gdp_inputs(t, NANO);
+        for seeded in [false, true] {
+            let mut state = if seeded {
+                data(24 * 8192, 313)
+            } else {
+                vec![0.; 24 * 8192]
+            };
+            let mut expected = state.clone();
+            let mut y = vec![0.; 24 * 64 * t];
+            let mut reference = y.clone();
+            scan(NANO, &mut expected, &mut reference, &x, &a, &b);
+            assert!(gdp_wy(&mut state, &mut y, &x, &a, &b));
+            for (name, got, want) in [("output", y, reference), ("state", state, expected)] {
+                let mut max = 0f32;
+                let (mut aa, mut ab, mut bb) = (0., 0., 0.);
+                for (u, v) in got.into_iter().zip(want) {
+                    assert!(u.is_finite() && v.is_finite());
+                    max = max.max((u - v).abs());
+                    let (u, v) = (f64::from(u), f64::from(v));
+                    aa += u * u;
+                    ab += u * v;
+                    bb += v * v;
+                }
+                let cos = ab / (aa * bb).sqrt();
+                println!("T={t} seeded={seeded} {name} abs={max:e} cos={cos:.15}");
+                assert!(max <= 1e-5 && cos >= 0.999999);
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "physical Apple GPU, OXE_NEMO_METAL=on, release"]
+fn gdp_wy_bench() {
+    use crate::graph::{
+        mixer_tests::{data, gdp_inputs},
+        scan,
+    };
+    assert!(enabled());
+    for t in [64, 256, 1024, 4096] {
+        let (x, a, b) = gdp_inputs(t, NANO);
+        let initial = data(24 * 8192, 313);
+        let mut state = initial.clone();
+        let mut y = vec![0.; 24 * 64 * t];
+        let mut times = [[0.; 7]; 2];
+        for round in 0..8 {
+            for i in 0..2 {
+                let gpu = (i + round) % 2;
+                state.copy_from_slice(&initial);
+                let start = Instant::now();
+                if gpu == 1 {
+                    assert!(gdp_wy(&mut state, &mut y, &x, &a, &b));
+                } else {
+                    scan(NANO, &mut state, &mut y, &x, &a, &b);
+                }
+                if round > 0 {
+                    times[gpu][round - 1] = start.elapsed().as_secs_f64() * 1e3;
+                }
+            }
+        }
+        for arm in &mut times {
+            arm.sort_by(f64::total_cmp);
+        }
+        let [cpu, gpu] = times.map(|arm| arm[3]);
+        println!("T={t} CPU={cpu:.4} GPU={gpu:.4} speedup={:.3}x", cpu / gpu);
+    }
+}

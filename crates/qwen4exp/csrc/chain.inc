@@ -263,10 +263,11 @@ static int run_step(fg_ctx *c,const int32_t *tokens,unsigned rows,unsigned base,
     static const bool early=metal_option(std::getenv("OXE_METAL_HEAD_EARLY_STOP"))=="1";
     bool greedy=c->strictGreedy && !c->fused_am.sample_k && ext &&
                 ext->argmax_out && !ext->logits_all && ext->vmode==1;
+    static const bool topk=metal_option(std::getenv("OXE_METAL_TOPK"))=="1";
     StepIn in={base,rows,tokens,input.data(),
                m.hc_head_norm,m.hc_head_down,m.hc_head_up,m.output,profile ? (ggml_time_us()-before)*.001 : -1.,
                ext ? ext->tree_parent : nullptr,gpu,pleRows,c->forceOwnedKv,
-               audit && greedy,early && greedy && !audit && !profile && rows>=4};
+               audit && greedy,early && greedy && !audit && !profile && rows>=4, topk ? unsigned(c->fused_am.sample_k) : 0};
     StepOut out{};
     // Before submission the CPU graph can resume from the last accepted
     // bank. A failed command may have written KV, so fail closed after commit.
@@ -281,6 +282,27 @@ static int run_step(fg_ctx *c,const int32_t *tokens,unsigned rows,unsigned base,
     c->active_lanes.store(rows,std::memory_order_relaxed);
     c->drop_layer.store(40,std::memory_order_relaxed);
     c->fused_am.logits_skipped=c->fused_am.active=c->fused_am.done=false;
+    c->fused_am.saved_k=0;
+    if(in.sampleK) {
+        auto &am=c->fused_am;
+        auto &part=am.sample_hits[0];
+        part.resize(rows*in.sampleK);
+        bool valid=true;
+        for(size_t i=0;i<part.size();++i) {
+            memcpy(&part[i].score,out.hits+2*i,4);
+            part[i].id=out.hits[2*i+1];
+            valid &= std::isfinite(part[i].score) && unsigned(part[i].id)<N_VOCAB;
+        }
+        am.nt=rows;
+        am.nth=1;
+        am.done=valid;
+        am.metal_hits=valid;
+        static std::once_flag reported;
+        if(valid) std::call_once(reported,[&] {
+            fprintf(stderr,"Qwen4 Metal sampled top-k k=%u rows=%u\n",in.sampleK,rows);
+        });
+        if(profile) fprintf(stderr,"metal_topk rows=%u k=%u valid=%d\n",rows,in.sampleK,valid);
+    }
     c->last_verify_logits=out.logits;
     c->last_verify_n=rows;
     c->skipped_head=((1u<<rows)-1) & ~out.evaluated;
