@@ -6,7 +6,7 @@
 // 1. Verify (fg_verify / fg_commit). A verify evaluates [t, d_1..d_k] at the next positions with every row
 //    computed exactly as that token's one-token decode:
 //      - dense matmuls: mm_cols_op, per column production's one-token path (from_float of the column into the
-//        weight type's vec_dot_type, then vec_dot nrc = 1 per weight row). ggml's own mul_mat at 2+ columns may
+//        weight type's vec_dot_type, then the nrc = 1 fold per weight row). ggml's own mul_mat at 2+ columns may
 //        take llamafile sgemm (Q8_0 / F32) or the 2-row i8mm kernels (even widths), which round differently;
 //        at one column it is exactly this (sgemm returns false for n < 2, the tiled path needs >= 8 columns);
 //      - attention: the fixed-chunk routine (row alone == row in a batch, selftest);
@@ -263,6 +263,38 @@ static size_t fg_mtp_release_prefill_scratch(fg_ctx * c) {
 
 namespace {
 
+#ifdef FG_WAVE3
+extern "C" void fg_mtp_q6(const void *, const void *, size_t, float *, size_t, size_t, size_t);
+
+// The production archive is supplied separately. Check its nrc=1 contraction
+// once before using the fused fold. -3 + 3*(1+2^-23) distinguishes FMADD
+// from FMUL followed by FADD. Both columns use valid Q8_K block sums.
+static bool mtp_q6_compatible(ggml_vec_dot_t dot) {
+    static const bool compatible = [dot] {
+        alignas(16) unsigned char w[2][210] = {};
+        alignas(16) unsigned char a[2][2][292] = {};
+        for (int b = 0; b < 2; ++b) {
+            w[b][0] = 1;
+            std::memset(w[b] + 128, 0xaa, 64);
+            w[b][192] = 1;
+            w[b][209] = 0x3c; // FP16 1
+            const float d = b ? 0x1.000002p0f : -1.0f;
+            for (auto & col : a) {
+                std::memcpy(col[b], &d, sizeof(d));
+                col[b][4] = col[b][260] = 3;
+            }
+        }
+        float ref, got[2];
+        dot(512, &ref, 0, w, 0, a, 0, 1);
+        fg_mtp_q6(w, a, sizeof(a[0]), got, sizeof(float), 2, 2);
+        if (got[0] == ref && got[1] == ref) return true;
+        std::fprintf(stderr, "Q6_K MTP SDOT differs from linked ggml, using one-column dots\n");
+        return false;
+    }();
+    return compatible;
+}
+#endif
+
 void mm_cols_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     const ggml_tensor * w = dst->src[0];
     const ggml_tensor * x = dst->src[1];
@@ -296,6 +328,17 @@ void mm_cols_op(ggml_tensor * dst, int ith, int nth, void * ud) {
         }
         return;
     }
+#ifdef FG_WAVE3
+    // Only full rows share weights. Leave sparse head selections above untouched.
+    if (w->type == GGML_TYPE_Q6_K && vdt == GGML_TYPE_Q8_K && n >= 2 && n <= 8 &&
+        K > 0 && K % 256 == 0 && fg_wave3_enabled() && mtp_q6_compatible(vec_dot)) {
+        for (int64_t r = r0; r < r1; ++r) {
+            fg_mtp_q6((const char *) w->data + r * w->nb[1], cols, stride,
+                      (float *) dst->data + r, dst->nb[1], K / 256, n);
+        }
+        return;
+    }
+#endif
     for (int64_t r = r0; r < r1; ++r) {
         const char * wr = (const char *) w->data + r * w->nb[1];
         for (int64_t i = 0; i < n; ++i) {
@@ -2054,8 +2097,8 @@ int fg_selftest_tree(int nth) {
 
 // Model-free self-test, 0 = pass:
 // (a) mm_cols_op vs a one-column ggml_mul_mat graph per column (bitwise) for F32 / BF16 / Q8_0 / Q3_K / Q4_K / Q4_0 / Q5_0 / Q6_K
-//     weights at widths 2, 3, 4 (width 2 and 4 are where ggml's own multi-column mul_mat is allowed to differ;
-//     its difference from the one-column result is reported, not required);
+//     weights at widths 1–4 and up to 8 for Q6_K. Report ggml's multi-column result separately
+//     because it can use a different fold.
 // (b) GDN: snapshot slot n - m of a K = n pass over n tokens == the final state of a K = 1 pass over the first
 //     m tokens, and the first m score rows agree (bitwise), for the model's GDN shape;
 // (c) the conv-state window rule of fg_commit == the state write of an m-token graph (bitwise).
@@ -2066,7 +2109,7 @@ int fg_selftest_mtp(int nth) {
     ggml_context * ctx = ggml_init(ip);
     uint64_t x = 0xD1B54A32D192ED03ull;
     auto rnd = [&]() { x ^= x << 13; x ^= x >> 7; x ^= x << 17; return (float) ((x >> 11) * (1.0 / 9007199254740992.0)) * 2.0f - 1.0f; };
-    const int64_t K = 2560, M = 640, W = 4;
+    const int64_t K = 2560, M = 640, W = 8;
     bool ok = true;
     ggml_tensor * xin = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, W);
     for (int64_t i = 0; i < K * W; ++i) ((float *) xin->data)[i] = rnd() * 2.0f;
@@ -2078,8 +2121,9 @@ int fg_selftest_mtp(int nth) {
         ggml_tensor * w = ggml_new_tensor_2d(ctx, ty, K, M);
         ggml_quantize_chunk(ty, wf.data(), w->data, 0, M, K, nullptr);
         // reference: each column alone through production's mul_mat
-        std::vector<std::vector<float>> ref(W);
-        for (int64_t i = 0; i < W; ++i) {
+        const int64_t widths = ty == GGML_TYPE_Q6_K ? W : 4;
+        std::vector<std::vector<float>> ref(widths);
+        for (int64_t i = 0; i < widths; ++i) {
             ggml_tensor * col = ggml_view_2d(ctx, xin, K, 1, xin->nb[1], i * xin->nb[1]);
             ggml_tensor * y = ggml_mul_mat(ctx, w, col);
             ggml_cgraph * gf = ggml_new_graph(ctx);
@@ -2087,7 +2131,7 @@ int fg_selftest_mtp(int nth) {
             ggml_graph_compute_with_ctx(ctx, gf, nth);
             ref[i].assign((float *) y->data, (float *) y->data + M);
         }
-        for (int64_t wd = 2; wd <= W; ++wd) {
+        for (int64_t wd = 1; wd <= widths; ++wd) {
             ggml_tensor * xs = ggml_view_2d(ctx, xin, K, wd, xin->nb[1], 0);
             ggml_tensor * a[2] = {w, xs};
             ggml_tensor * y = ggml_custom_4d(ctx, GGML_TYPE_F32, M, wd, 1, 1, a, 2, mm_cols_op, GGML_N_TASKS_MAX, nullptr);
