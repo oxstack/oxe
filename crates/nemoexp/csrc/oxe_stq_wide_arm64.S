@@ -2,7 +2,28 @@
 // arrays. Preserve d8-d11 in caller-saved GPRs across the tile loop.
 // x8..x15 hold independent output cursors. Each row consumes 32
 // weights and advances by 128 bytes. Only active cursors are dereferenced.
-.macro apply_row ptr, scale, count
+.macro apply_row ptr, scale, count, rate
+.if \rate == 6
+    // The window LUT lives in v27, freeing v24 for one broadcast.
+    // Finish each 64-byte half separately to keep M5/M6 ahead on M2.
+    dup v24.4s,\scale
+    ldp q0,q1,[\ptr]
+    ldp q2,q3,[\ptr,#32]
+    fmla v0.4s,v6.4s,v24.4s
+    fmla v1.4s,v7.4s,v24.4s
+    fmla v2.4s,v22.4s,v24.4s
+    fmla v3.4s,v23.4s,v24.4s
+    stp q0,q1,[\ptr]
+    stp q2,q3,[\ptr,#32]
+    ldp q4,q5,[\ptr,#64]
+    ldp q16,q17,[\ptr,#96]
+    fmla v4.4s,v18.4s,v24.4s
+    fmla v5.4s,v19.4s,v24.4s
+    fmla v16.4s,v20.4s,v24.4s
+    fmla v17.4s,v21.4s,v24.4s
+    stp q4,q5,[\ptr,#64]
+    stp q16,q17,[\ptr,#96]
+.else
     ldp q0,q1,[\ptr]
     ldp q2,q3,[\ptr,#32]
     ldp q4,q5,[\ptr,#64]
@@ -19,6 +40,7 @@
     stp q2,q3,[\ptr,#32]
     stp q4,q5,[\ptr,#64]
     stp q16,q17,[\ptr,#96]
+.endif
     add \ptr,\ptr,#128
 .if \count < 8
     cmp x5,#\count
@@ -26,19 +48,19 @@
 .endif
 .endm
 
-.macro wide_add lane
+.macro wide_add lane, rate
 .if (\lane & 1) == 0
     sparse_expand v6,v7,v22,v23
 .else
     sparse_expand v18,v19,v20,v21
-    apply_row x8,v10.s[0],1
-    apply_row x9,v10.s[1],2
-    apply_row x10,v10.s[2],3
-    apply_row x11,v10.s[3],4
-    apply_row x12,v11.s[0],5
-    apply_row x13,v11.s[1],6
-    apply_row x14,v11.s[2],7
-    apply_row x15,v11.s[3],8
+    apply_row x8,v10.s[0],1,\rate
+    apply_row x9,v10.s[1],2,\rate
+    apply_row x10,v10.s[2],3,\rate
+    apply_row x11,v10.s[3],4,\rate
+    apply_row x12,v11.s[0],5,\rate
+    apply_row x13,v11.s[1],6,\rate
+    apply_row x14,v11.s[2],7,\rate
+    apply_row x15,v11.s[3],8,\rate
 1:
 .endif
 .endm
