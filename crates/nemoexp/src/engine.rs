@@ -1110,6 +1110,15 @@ impl NemoSession {
         let workers = shared.pool.current_num_threads();
         let tokens = MAX_VERIFY_ROWS + 1;
         let reserve = crate::stq::reserve(workers, tokens);
+        // Maximum Metal submission is ten eight-row panels including
+        // the split W2 reduction and the shared activation staging area.
+        #[cfg(target_os = "macos")]
+        let reserve = reserve
+            + if crate::metal::trellis_enabled() {
+                17 << 20
+            } else {
+                0
+            };
         arena.charge(reserve, shared.available)?;
         match crate::stq::Store::validated(path, &shared.plan, workers, tokens) {
             Ok((store, _)) => {
