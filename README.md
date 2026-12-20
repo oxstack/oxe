@@ -6,7 +6,7 @@ Run Qwen4 locally on **Snapdragon X Elite Linux with 32 GiB**. In a v0.9.1 previ
 
 ## oxe v0.9.1 vs llama.cpp v1.2.0
 
-**Preview · tok/s** · Each chip and model compares **oxe v0.9.1 preview** (with speedup from the JSON medians) directly against **llama.cpp v1.2.0** on the row below. Higher is faster. Three passes per workload, with 4,096 uncached tokens for prefill and a repeated prompt for warm edits. LLMs use lossless decoding. Only image models offer `:fast`, `:turbo` and `:strict` modes.
+**Preview · tok/s** · Each chip and model compares **oxe v0.9.1 preview** (with speedup from the JSON medians) directly against **llama.cpp v1.2.0** on the row below. Higher is faster. Three passes per workload, with 4,096 uncached tokens for prefill and a repeated prompt for warm edits. LLMs default to lossless `:strict` decoding. Supported MoE models offer STQ-Trellis `:fast` as a standard opt-in choice. Making it the default requires a ≥30% speedup over `:strict` across target workloads. Image models offer `:fast` (default), `:turbo` and `:strict`.
 
 | Hardware and model | Engine | 4K prefill | Prose | Code | Cold edit | Warm edit | Sampled |
 |---|---|---:|---:|---:|---:|---:|---:|
@@ -22,6 +22,26 @@ Run Qwen4 locally on **Snapdragon X Elite Linux with 32 GiB**. In a v0.9.1 previ
 | *Omarchy Linux · 16 GiB* | llama.cpp 1.2.0 | 39.07 | 11.29 | 12.74 | 8.24 | 17.09 | — |
 | **Apple M2** · Nanbeige4.3-3B Q6_K | **oxe preview** | **45.98** (1.79×) | **9.01** (1.30×) | **17.44** (2.40×) | **9.45** (1.40×) | **37.77** (5.55×) | — |
 | *Omarchy Linux · 16 GiB* | llama.cpp 1.2.0 | 25.70 | 6.95 | 7.27 | 6.76 | 6.80 | — |
+
+## Mistral NemoChonk-Nano-95B-A7B-Preview (v0.9.3 · Snapdragon X Elite · 32 GiB)
+
+On the [Linux Yoga preview build](https://github.com/oxstack/oxe/blob/fd56de249e4e76a5db4987472d50d763425cecc1/docs/lab-notes/V093-SNAPDRAGON-X-ELITE-FINAL.md), **`:fast` used 4.72 GiB less peak RAM** and sped up Rust and warm edits. Prose slowed by 3.19%, so `:strict` remains the default. Rates are tok/s within oxe. A dash means no reported measurement.
+
+| Mode | 4K HMX | Prose | Rust code | Prose MTP-3 | Warm edit SAM-24 | Peak RSS |
+|---|---:|---:|---:|---:|---:|---:|
+| `:strict` · q45_had + MXFP4 | 146.47 | 21.57 | 13.46 | 17.98 | 35.31 | **19.74 GiB** |
+| `:fast` · q45_had + OXSTQ2-2.5 STQ-Trellis | — | 20.88 | **21.00 (+56.0%)** | — | **47.23 (+33.8%)** | **15.02 GiB** |
+| `:strict` · checkpoint-exact bf16 dense control | 77.65 | 7.60 | — | — | 12.08 | 19.66 GiB |
+
+All nine fast requests recorded **zero warm SSD expert misses**. The session used 0 kB swap. Speculation matched plain decoding within each tested mode. Changing quantization can change outputs.
+
+## More in v0.9.3
+
+- [Snapdragon X](https://github.com/oxstack/oxe/blob/fd56de249e4e76a5db4987472d50d763425cecc1/docs/lab-notes/V093-SNAPDRAGON-X-ELITE-FINAL.md) recovered Linux huge pages without a reboot, raising Qwen4 coverage from 69.9% to 90.1%. Qwen4 defaults to (8,8,8) on 12-core X Elite and (6,6,6) on 8-core X Plus.
+- [Apple M4 Pro](https://github.com/oxstack/oxe/blob/fd56de249e4e76a5db4987472d50d763425cecc1/docs/lab-notes/V093-APPLE-M4-PRO-FINAL.md) peaked at **16.51 GiB** RSS, down a reported 0.85 GiB in the same-day comparison and 3.05 GiB from the historical v0.9.1 peak of 19.56 GiB. Same-day rates were 0.01–1.36% lower.
+- Run `oxe status` to inspect the local server.
+
+## v0.9.1 comparison notes
 
 **[Snapdragon X Elite · 12 cores · Linux · 32 GiB · Hexagon v73 HMX](https://github.com/oxstack/oxe/blob/85c667ed98c54acf44a761a53d6a85c70d0e51c0/docs/lab-notes/V091-SNAPDRAGON-X-ELITE-FINAL.md)** · Post-reboot Yoga `961776f6` matched plain oxe on 45/45 greedy requests with 0 B swap. Qwen4 held 256/256 experts per layer and peaked at **21.53 vs 24.26 GiB** server RSS, excluding separate DSP allocations. MiniCPM5 and Nanbeige used 262,144 and 131,072 positions. The [archived llama.cpp CPU runs](https://github.com/oxstack/oxe/blob/6d09d53ef9e952e95dee2e8b54281a08486249b5/docs/lab-notes/V091-SNAPDRAGON-X-ELITE-FINAL.md#text-diagnostics) used 16,384 positions on the same Yoga with matching weights and prompt IDs. That earlier session reported memory pressure after an oxe abort.
 
