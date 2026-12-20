@@ -33,7 +33,7 @@ On the [Linux Yoga preview build](https://github.com/oxstack/oxe/blob/v0.9.3/doc
 | `:fast` · q45_had + OXSTQ2-2.5 STQ-Trellis | — | 20.88 | **21.00 (+56.0%)** | — | **47.23 (+33.8%)** | **15.02 GiB** |
 | `:strict` · checkpoint-exact bf16 dense control | 77.65 | 7.60 | — | — | 12.08 | 19.66 GiB |
 
-All nine fast requests recorded **zero warm SSD expert misses**. The session used 0 kB swap. Speculation matched plain decoding within each tested mode. Changing quantization can change outputs.
+Workloads ran greedy decoding at an 8,192-token context with `cache_prompt` disabled (**0 reused KV tokens**, one warmup pass excluded per process): 4K HMX `4,096 → 16`, Prose `35 → 128`, Rust `75 → 128`, and Warm edit SAM-24 `260 → 128` (three passes; one pass for bf16). All nine fast requests recorded **zero warm SSD expert misses** with 0 kB swap, and speculation matched plain decoding within each tested mode (`3/3` MTP-3, `3/3` compact SAM-24, `3/3` fast SAM-24). Changing quantization can change outputs.
 
 ## More in v0.9.3
 

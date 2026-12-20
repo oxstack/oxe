@@ -44,7 +44,7 @@ On the [Linux Yoga preview build](https://github.com/oxstack/oxe/blob/v0.9.3/doc
 | `:fast` · q45_had + OXSTQ2-2.5 STQ-Trellis | — | 20.88 | **21.00 (+56.0%)** | — | **47.23 (+33.8%)** | **15.02 GiB** |
 | `:strict` · checkpoint-exact bf16 dense control | 77.65 | 7.60 | — | — | 12.08 | 19.66 GiB |
 
-All nine fast requests recorded **zero warm SSD expert misses**. The session used 0 kB swap. Speculation matched plain decoding within each tested mode. Changing quantization can change outputs.
+Workloads ran greedy decoding at an 8,192-token context with `cache_prompt` disabled (**0 reused KV tokens**, one warmup pass excluded per process): 4K HMX `4,096 → 16`, Prose `35 → 128`, Rust `75 → 128`, and Warm edit SAM-24 `260 → 128` (three passes; one pass for bf16). All nine fast requests recorded **zero warm SSD expert misses** with 0 kB swap, and speculation matched plain decoding within each tested mode (`3/3` MTP-3, `3/3` compact SAM-24, `3/3` fast SAM-24). Changing quantization can change outputs.
 
 ### More in v0.9.3
 
@@ -91,7 +91,7 @@ Compare oxe v0.9.1 preview with llama.cpp v1.2.0 on the same model and prompts. 
             "ram": {
               "minGiB": 15.02,
               "maxGiB": 19.74,
-              "basis": "Peak process RSS for prose, Rust and warm edits on Yoga. The endpoints show fast and strict modes."
+              "basis": "Peak process RSS across 8,192-context greedy runs on Yoga (35→128 prose, 75→128 Rust, 260→128 SAM-24 edit, 0 reused KV tokens). Endpoints show :fast (15.02 GiB) and :strict (19.74 GiB)."
             },
             "detail": ":strict default (19.74 GiB) · :fast STQ-Trellis (15.02 GiB, 0 warm SSD misses)",
             "evidence": {
@@ -244,7 +244,7 @@ Compare oxe v0.9.1 preview with llama.cpp v1.2.0 on the same model and prompts. 
         "buyerGroup": "elite",
         "ramBadge": "32 GiB · Linux",
         "title": "NemoChonk-Nano-95B · 4K prefill (HMX)",
-        "context": "4K prompt · strict dense weight comparison",
+        "context": "4,096 fresh → 16 · 8K ctx · 0 KV reuse · strict dense comparison",
         "metric": "prefill",
         "unit": "tok/s",
         "series": [
@@ -267,7 +267,7 @@ Compare oxe v0.9.1 preview with llama.cpp v1.2.0 on the same model and prompts. 
         "buyerGroup": "elite",
         "ramBadge": "32 GiB · Linux",
         "title": "NemoChonk-Nano-95B · Rust code",
-        "context": "q45_had · OXSTQ2-2.5 vs MXFP4",
+        "context": "75 → 128 · 8K ctx · 0 KV reuse · q45_had · OXSTQ2-2.5 vs MXFP4",
         "metric": "decode",
         "unit": "tok/s",
         "series": [
@@ -290,7 +290,7 @@ Compare oxe v0.9.1 preview with llama.cpp v1.2.0 on the same model and prompts. 
         "buyerGroup": "elite",
         "ramBadge": "32 GiB · Linux",
         "title": "NemoChonk-Nano-95B · Warm edit (SAM-24)",
-        "context": "Warm reuse · q45_had · OXSTQ2-2.5 vs MXFP4",
+        "context": "260 → 128 · warm expert cache · 0 KV reuse · q45_had · OXSTQ2-2.5 vs MXFP4",
         "metric": "decode",
         "unit": "tok/s",
         "series": [

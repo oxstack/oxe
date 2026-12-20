@@ -4,18 +4,21 @@
 
 Yoga, 12 cores, 32 GiB, Linux, Hexagon v73 HMX, build [3de2443f](https://github.com/oxstack/oxe/commit/3de2443f60296ccb3a568f3b7e40b4d95ad5e1c5). The session recorded 0 kB swap, no CMA leak and no reboots. Rates are tokens per second. A dash means the run summary supplied no rate.
 
-| Workload | `:strict` MXFP4 | `:fast` OXSTQ2-2.5 | Checkpoint-exact bf16 dense control |
-|---|---:|---:|---:|
-| 4K prefill · HMX | 146.47 | — | 77.65 |
-| Prose | 21.57 | 20.88 (−3.19%) | 7.60 |
-| Rust code | 13.46 | **21.00 (+55.96%)** | — |
-| Prose · MTP-3 | 17.98 | — | — |
-| Warm edit · SAM-24 | 35.31 | **47.23 (+33.77%)** | 12.08 |
-| Peak RSS | 19.74 GiB | **15.02 GiB (−4.72 GiB)** | 19.66 GiB |
+| Workload | Prompt → output | `:strict` MXFP4 | `:fast` OXSTQ2-2.5 | Checkpoint-exact bf16 dense control |
+|---|---|---:|---:|---:|
+| 4K prefill · HMX | 4,096 → 16 | 146.47 | — | 77.65 |
+| Prose | 35 → 128 | 21.57 | 20.88 (−3.19%) | 7.60 |
+| Rust code | 75 → 128 | 13.46 | **21.00 (+55.96%)** | — |
+| Prose · MTP-3 | 35 → 128 | 17.98 | — | — |
+| Warm edit · SAM-24 | 260 → 128 | 35.31 | **47.23 (+33.77%)** | 12.08 |
+| Peak RSS | max across runs | 19.74 GiB | **15.02 GiB (−4.72 GiB)** | 19.66 GiB |
 
-Both main runs used `OXE_NEMO_DENSE_QUANT=q45_had`. The control kept dense weights at `OXE_NEMO_DENSE_QUANT=bf16`. The percentages are reported changes against strict, with rates rounded for display. All nine fast requests together recorded **zero warm SSD expert misses**.
+### Nemo workload protocol and cache state
 
-Speculative decoding achieved **100% parity** within each tested mode. This check does not establish identical outputs across expert quantizations. STQ-Trellis is a standard opt-in choice. Prose slowed by 3.19%, so the run falls short of the ≥30% speedup required across target workloads to change the lossless `:strict` default.
+- **Context & launch:** Default `8,192`-token context, `--flash-hotset off`, `OXE_NEMO_HMX_PREFILL=1`, `OXE_NEMO_PREFILL_BATCH=4096`, `OXE_NEMO_PACK_CACHE` enabled, `OXE_NEMO_ATTN_PREFETCH=off`, and `OXE_THP_COLLAPSE=auto`. Both main runs used `OXE_NEMO_DENSE_QUANT=q45_had`; the dense control kept `OXE_NEMO_DENSE_QUANT=bf16`.
+- **Passes & cache reuse:** Three timed passes per workload (one pass for the bf16 control), each excluding one warmup pass in a fresh process. Every request ran greedy decoding with `cache_prompt` disabled (**0 reused KV tokens**); "warm" refers to the warmed expert cache and repeated prompt suffix for SAM-24 copy matching (`260 → 128`).
+- **Per-workload peak RSS:** Compact `:strict` peaked at `10.38 GiB` (4K HMX), `19.63 GiB` (Prose), `19.72 GiB` (Rust), `19.74 GiB` (Prose MTP-3), and `13.58 GiB` (SAM-24). `:fast` (`OXSTQ2-2.5`) peaked at `12.44 GiB` (Prose, 4,813 experts), `15.02 GiB` (Rust, 6,143 experts), and `11.82 GiB` (SAM-24, 4,224 experts), with **zero warm SSD expert misses across all nine fast requests** (`0` on every pass). The bf16 control peaked at `15.32 GiB` (4K HMX), `19.66 GiB` (Prose), and `13.18 GiB` (SAM-24).
+- **Parity:** Speculative decoding matched plain decoding on every token ID and content hash within each tested mode (`3/3` compact MTP-3, `3/3` compact SAM-24, `3/3` fast SAM-24, `1/1` bf16 SAM-24); each 4K HMX pass also reproduced its own mode's 16 warmup tokens. This check does not establish identical outputs across expert quantizations. STQ-Trellis is a standard opt-in choice: prose slowed by 3.19%, below the ≥30% speedup required across target workloads to change the lossless `:strict` default.
 
 ## Automatic Linux transparent huge page recovery
 
