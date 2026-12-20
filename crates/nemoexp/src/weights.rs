@@ -1219,8 +1219,18 @@ impl Files {
             load,
             dense,
             hmx_plan(accelerator, |_| None)?,
-            Some(layers),
+            Some((layers, None)),
         )
+    }
+    pub(crate) fn bookends(
+        &self,
+        desc: &Descriptor,
+        s: Shape,
+        load: bool,
+        dense: DenseQuantMode,
+        gap: std::ops::Range<usize>,
+    ) -> Result<Plan> {
+        self.build_plan(desc, s, load, dense, None, Some((0..41, Some(gap))))
     }
     fn build_plan(
         &self,
@@ -1229,12 +1239,12 @@ impl Files {
         load: bool,
         dense: DenseQuantMode,
         accelerator: Option<HmxPlan>,
-        fleet_layers: Option<std::ops::Range<usize>>,
+        fleet_layers: Option<(std::ops::Range<usize>, Option<std::ops::Range<usize>>)>,
     ) -> Result<Plan> {
         // A fleet partition must remain usable after the checkpoint goes
         // offline. Charge its embedding table during admission as well.
         let fleet = fleet_layers.is_some();
-        let layers = fleet_layers.unwrap_or(0..41);
+        let (layers, gap) = fleet_layers.unwrap_or((0..41, None));
         let mixer_tile = crate::graph::mixer_tile(accelerator.is_some());
         let mut hash = blake3::Hasher::new();
         hash.update(b"Nano plan v1");
@@ -1325,7 +1335,10 @@ impl Files {
             .enumerate()
             .chain([(41, &desc.mtp)])
         {
-            if b < 41 && !layers.contains(&b) && !layers.is_empty() {
+            if b < 41
+                && ((!layers.contains(&b) && !layers.is_empty())
+                    || gap.as_ref().is_some_and(|r| r.contains(&b)))
+            {
                 plan.blocks.push((block, Weights::default()));
                 continue;
             }

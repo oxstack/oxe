@@ -78,6 +78,20 @@ pub enum Frame {
         wide: Vec<f32>,
         embeddings: Vec<f32>,
     },
+    Wave {
+        id: u32,
+        parent: u32,
+        epoch: u32,
+        base: u32,
+        tokens: Vec<u32>,
+        wide: Vec<f32>,
+    },
+    Resolve {
+        id: u32,
+        epoch: u32,
+        keep: u32,
+        promote: bool,
+    },
     Decide {
         keep: u32,
     },
@@ -192,6 +206,29 @@ impl Frame {
                 put_rows(&mut v, embeddings, tokens.len())?;
                 v.extend(wide.iter().map(|x| x.to_bits()));
             }
+            Wave {
+                id,
+                parent,
+                epoch,
+                base,
+                tokens,
+                wide,
+            } => {
+                check(
+                    (1..=8).contains(&tokens.len())
+                        && !wide.is_empty()
+                        && wide.len() <= 9216 * tokens.len(),
+                )?;
+                v.extend([18, *id, *parent, *epoch, *base, tokens.len() as u32]);
+                v.extend(tokens);
+                v.extend(wide.iter().map(|x| x.to_bits()));
+            }
+            Resolve {
+                id,
+                epoch,
+                keep,
+                promote,
+            } => v.extend([19, *id, *epoch, *keep, u32::from(*promote)]),
             Decide { keep } => v.extend([2, *keep]),
             Draft {
                 base,
@@ -372,6 +409,27 @@ impl Frame {
             [13, block @ 0..=39, rows @ 9..=4096] => Ok(WideExperts { block, rows }),
             [15, n @ 9..=4096] => Ok(StagePrefill(n)),
             [12, n @ 1..=16] => Ok(WholeBanks(n)),
+            [18, id, parent, epoch, base, n @ 1..=8, ref data @ ..]
+                if base <= 1048576 - n
+                    && data.len() > n as usize
+                    && data.len() <= 9217 * n as usize =>
+            {
+                let (tokens, wide) = data.split_at(n as usize);
+                Ok(Wave {
+                    id,
+                    parent,
+                    epoch,
+                    base,
+                    tokens: tokens.to_vec(),
+                    wide: floats(wide)?,
+                })
+            }
+            [19, id, epoch, keep @ 1..=8, promote @ 0..=1] => Ok(Resolve {
+                id,
+                epoch,
+                keep,
+                promote: promote == 1,
+            }),
             [8] => Ok(Ack),
             [9] => Ok(Close),
             [10, n @ 1..=8, ref t @ ..]
@@ -406,6 +464,8 @@ pub struct Link {
     io: io::BufReader<Box<dyn Duplex>>,
     established: bool,
     direct: bool,
+    fast_link: bool,
+    rtt_us: Option<u64>,
     cipher: Option<aead::LessSafeKey>,
     deadline: Option<direct::Deadline>,
     key: hmac::Key,
@@ -422,6 +482,8 @@ impl Link {
             io: io::BufReader::with_capacity(32768, Box::new(io)),
             established: false,
             direct: false,
+            fast_link: false,
+            rtt_us: None,
             cipher: None,
             deadline: None,
             key: hmac::Key::new(hmac::HMAC_SHA256, &key),
@@ -475,6 +537,9 @@ impl Link {
             probe,
             partition: partition.clone(),
         };
+        // Time one layout round trip, excluding the initial nonce exchange.
+        self.establish()?;
+        let start = std::time::Instant::now();
         let peer = if self.worker {
             let f = self.recv()?;
             self.send(hello)?;
@@ -483,6 +548,9 @@ impl Link {
             self.send(hello)?;
             self.recv()?
         };
+        if !self.worker {
+            self.rtt_us = Some(start.elapsed().as_micros() as u64);
+        }
         let Hello {
             compact: c,
             probe: p,
