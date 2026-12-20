@@ -17,10 +17,10 @@ static const StepPipelines &stepPipelines() {
 // Request residency without blocking an arriving request on a GPU fence.
 extern "C" void *fg_metal_prewarm_experts(void *const *bases,const size_t *slots,void **views) {
     @autoreleasepool {
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
         auto dev=step_chain().dev;
-        auto desc=[MTLResidencySetDescriptor new];
-        desc.initialCapacity=40;
-        auto set=[dev newResidencySetWithDescriptor:desc error:nil];
+        WeightSet weights(dev);
+        auto set=weights.set;
         if(!set) return nullptr;
         Buffer buffers[40]={};
         for(unsigned i=0;i<40;++i) {
@@ -29,19 +29,24 @@ extern "C" void *fg_metal_prewarm_experts(void *const *bases,const size_t *slots
             if(slots[i]%4096 || slots[i]<216*4096 || slots[i]>528*4096) return nullptr;
             buffers[i]=qwen_scratch().borrow(dev,bases[i],slots[i]*256);
             if(!buffers[i]) return nullptr;
-            [set addAllocation:buffers[i]];
+            if(!weights.add(buffers[i])) return nullptr;
         }
         [set commit];
         [set requestResidency];
         for(unsigned i=0;i<40;++i) views[i]=(__bridge_retained void *)buffers[i];
         return (__bridge_retained void *)set;
+#else
+        return nullptr;
+#endif
     }
 }
 
 extern "C" void fg_metal_end_residency(void *handle) {
     @autoreleasepool {
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
         auto set=(__bridge_transfer id<MTLResidencySet>)handle;
         [set endResidency];
+#endif
     }
 }
 
@@ -211,13 +216,19 @@ struct MetalStep {
     }
     // The pool set is shared and immutable. Keep context-specific dense
     // weights in a separate set so they can be released independently.
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
     id<MTLResidencySet> warmed=nil,resident=nil;
+#else
+    static constexpr bool warmed=false,resident=false;
+#endif
     bool triedAdvance=false;
     void detach() {
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
         if(warmed) [queue removeResidencySet:warmed];
         warmed=nil;
         if(resident) [queue removeResidencySet:resident];
         resident=nil;
+#endif
     }
     ~MetalStep() {
         drain();
@@ -556,10 +567,12 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             }
             if(!l.arena) { [enc endEncoding]; return false; }
         }
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
         if(!s.warmed && layers[0].experts.residency) {
             s.warmed=(__bridge id<MTLResidencySet>)layers[0].experts.residency;
             [s.queue addResidencySet:s.warmed];
         }
+#endif
         // Layer zero never binds emb. On the same tracked queue, submit
         // it before draining host I/O and dequantizing into shared memory.
         static const bool async=step_async_l0(std::getenv("OXE_METAL_PLE_ASYNC_L0"));
@@ -727,7 +740,7 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             stage(Norm);
             mix(a.norm[1],a.down[1],a.up[1],a.inject[1],true);
             stage(Router);
-            unsigned routes=rows*8, expertThreads=rows>=8 ? 128 : 32;
+            unsigned routes=rows*8, expertThreads=rows>=2 ? 128 : 32;
             start(StepOp::expert_scores,{mixed,weight(a.router),low}); send(32,rows);
             // Shared gate/up and router scores only read mixed. The
             // route selection barrier joins them before shared down
@@ -845,18 +858,18 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             [prefix waitUntilCompleted];
             return false;
         }
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
         if(!s.resident) {
-            auto desc=[MTLResidencySetDescriptor new];
-            desc.initialCapacity=s.weights.size()+40;
-            auto set=[dev newResidencySetWithDescriptor:desc error:nil];
-            if(set) {
-                if(!s.warmed) for(auto &l:s.layers) [set addAllocation:l.arena];
-                for(auto &entry:s.weights) [set addAllocation:entry.second.b];
-                [set commit];
-                [s.queue addResidencySet:set];
-                s.resident=set;
+            WeightSet weights(dev,s.warmed);
+            if(weights.set) {
+                if(!s.warmed) for(auto &l:s.layers) weights.add(l.arena);
+                for(auto &entry:s.weights) weights.add(entry.second.b);
+                [weights.set commit];
+                [s.queue addResidencySet:weights.set];
+                s.resident=weights.set;
             }
         }
+#endif
         if(!submitStep()) return false;
         double encoded=profile ? elapsed(before)-commit_ms : 0;
         if(oxe_qwen4_after_commit) oxe_qwen4_after_commit();
