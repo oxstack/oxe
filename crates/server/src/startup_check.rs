@@ -276,6 +276,8 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_QWEN4_VTCM_DRAFTER", VTCM_PACK),
     ("OXE_NEMO_HMX_DSA", Kind::Bool01),
     ("OXE_NEMO_SPIN_POOL", Kind::Bool01),
+    ("OXE_NEMO_METAL", Kind::Word(&["off", "auto", "on"])),
+    ("OXE_NEMO_METAL_OXMX4Z", Kind::Bool01),
     ("OXE_NEMO_MXFP4_ZIP", Kind::Bool01),
     (
         "OXE_NEMO_MXFP4_HOT_UNPACKED_SLOTS",
@@ -916,7 +918,13 @@ fn nano_thread_overrides() {
 #[test]
 fn nano_accelerator_settings() {
     let check = |key: &str, v: &str| check_env(&[(key.into(), v.into())]).errors.len();
+    for mode in ["off", "auto", "on"] {
+        assert_eq!(check("OXE_NEMO_METAL", mode), 0);
+    }
+    assert_eq!(check("OXE_NEMO_METAL", "enabled"), 1);
+    assert_eq!(check("OXE_NEMO_METAL_OXMX4Z", "on"), 1);
     for v in ["0", "1"] {
+        assert_eq!(check("OXE_NEMO_METAL_OXMX4Z", v), 0);
         assert_eq!(check("OXE_NEMO_HMX_DSA", v), 0)
     }
     for v in ["", "2", "true", " 1"] {

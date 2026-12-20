@@ -2314,6 +2314,8 @@ impl Host {
             "OXE_NEMO_MTP_Q4",
             "OXE_NEMO_LMHEAD_EARLY_DROP",
             "OXE_NEMO_SPIN_POOL",
+            "OXE_NEMO_METAL",
+            "OXE_NEMO_METAL_OXMX4Z",
             "OXE_NEMO_MXFP4_ZIP",
             "OXE_NEMO_MXFP4_HOT_UNPACKED_SLOTS",
             "OXE_NEMO_W1_SIGMA_PRUNE",
@@ -4009,6 +4011,8 @@ margin_bytes = 1
         let settings = [
             ("OXE_NEMO_KV_FP8", "1"),
             ("OXE_SNAPSHOT_DELTA_ZSTD", "1"),
+            ("OXE_NEMO_METAL", "on"),
+            ("OXE_NEMO_METAL_OXMX4Z", "1"),
             ("OXE_NEMO_MXFP4_ZIP", "1"),
             ("OXE_NEMO_MXFP4_HOT_UNPACKED_SLOTS", "128"),
             ("OXE_NEMO_W1_SIGMA_PRUNE", "3.5"),

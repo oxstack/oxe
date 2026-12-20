@@ -9,6 +9,8 @@ pub mod gdp_ref;
 mod graph;
 #[cfg(feature = "npu-prefill")]
 mod hmx;
+#[cfg(target_os = "macos")]
+mod metal;
 pub mod mtp_screen;
 pub mod mxfp4;
 mod oracle;
