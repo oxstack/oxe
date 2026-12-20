@@ -51,6 +51,7 @@ pub const OP_GEMM_W8A8: u32 = 18;
 pub const OP_ATTN: u32 = 19;
 pub const OP_DSA: u32 = 25;
 pub const OP_VTCM_DRAFT: u32 = 26;
+pub const OP_NEMO_GDP: u32 = 28;
 
 /// `OXN_OP_RESMODE` mode values (`npu/oxn/common/oxn_proto.h`: `OXN_RES_HOLD = 0`, `OXN_RES_PEROP = 1`).
 pub const RES_HOLD: u32 = 0;
@@ -131,7 +132,10 @@ pub const CAP_VTCM_DRAFT: u32 = 1 << 23;
 pub const CAP_MULTI_FFN: u32 = 1 << 24;
 /// Tiled streaming `OXN_OP_DSA` past `nkv = 4096` (up to `65535` keys, bit 25).
 pub const CAP_DSA_STREAM: u32 = 1 << 25;
-pub const CAPS_ALL: u32 = 0x3ffffff;
+// Bit 26 (1 << 26) is reserved by Strike #11 (`OXN_OP_NEMO_MXFP4_MOE = 27`).
+/// Strike #12: `OXN_OP_NEMO_GDP` in-VTCM HVX FP32/qf32 Gated Delta Product recurrence (bit 27).
+pub const CAP_NEMO_GDP: u32 = 1 << 27;
+pub const CAPS_ALL: u32 = 0x0bffffff;
 
 /// `OXN_OP_HC_CHAIN` flags (`HcChainArgs::flags`).
 pub const HC_F_YCOL: u32 = 0;
@@ -457,6 +461,128 @@ pub const VDRAFT_SUB_REWIND_KV: u32 = 3;
 pub const VDRAFT_SUB_STEP: u32 = 4;
 pub const VDRAFT_SUB_CRC: u32 = 5;
 pub const VDRAFT_F_CHECK_CRC: u32 = 0x01;
+
+/// `OXN_OP_NEMO_GDP = 28` (Strike #12 in-VTCM HVX FP32/qf32 Gated Delta Product recurrence).
+pub const NEMO_GDP_F_OUT_THD: u32 = 0x01;
+pub const NEMO_GDP_F_PRE_NORM: u32 = 0x02;
+pub const NEMO_GDP_F_KNOWN: u32 = NEMO_GDP_F_OUT_THD | NEMO_GDP_F_PRE_NORM;
+pub const NEMO_GDP_MAX_T: u32 = 4096;
+pub const NEMO_GDP_MAX_H: u32 = 64;
+pub const NEMO_GDP_MAX_DK: u32 = 256;
+pub const NEMO_GDP_MAX_DV: u32 = 128;
+pub const NEMO_GDP_MAX_STATE_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Parameters for `OXN_OP_NEMO_GDP = 28`.
+/// All DDR offsets must be 128-byte aligned; `alpha` and `beta` slot bounds are rounded up to 128 B.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NemoGdpParams {
+    pub mixed_slot: u32,
+    pub mixed_off: u32,
+    pub ab_slot: u32,
+    pub alpha_off: u32,
+    pub beta_off: u32,
+    pub state_in_slot: u32,
+    pub state_in_off: u32,
+    pub state_out_slot: u32,
+    pub state_out_off: u32,
+    pub out_slot: u32,
+    pub out_off: u32,
+    pub t: u32,
+    pub h: u32,
+    pub dk: u32,
+    pub dv: u32,
+    pub flags: u32,
+}
+
+impl NemoGdpParams {
+    /// Checked packing into the 14-word wire argument array for `OXN_OP_NEMO_GDP = 28`.
+    #[inline]
+    pub fn try_to_wire_args(&self) -> Result<[u32; 14], String> {
+        if self.t == 0 || self.t > NEMO_GDP_MAX_T {
+            return Err(format!("NEMO_GDP_ARGS: invalid t {}", self.t));
+        }
+        if self.h == 0 || self.h > NEMO_GDP_MAX_H {
+            return Err(format!("NEMO_GDP_ARGS: invalid h {}", self.h));
+        }
+        if self.dk == 0 || !self.dk.is_multiple_of(32) || self.dk > NEMO_GDP_MAX_DK {
+            return Err(format!("NEMO_GDP_ARGS: invalid dk {}", self.dk));
+        }
+        if self.dv == 0 || !self.dv.is_multiple_of(32) || self.dv > NEMO_GDP_MAX_DV {
+            return Err(format!("NEMO_GDP_ARGS: invalid dv {}", self.dv));
+        }
+        if (self.flags & !NEMO_GDP_F_KNOWN) != 0 {
+            return Err(format!("NEMO_GDP_ARGS: invalid flags {:#x}", self.flags));
+        }
+        Ok([
+            self.mixed_slot,
+            self.mixed_off,
+            self.ab_slot,
+            self.alpha_off,
+            self.beta_off,
+            self.state_in_slot,
+            self.state_in_off,
+            self.state_out_slot,
+            self.state_out_off,
+            self.out_slot,
+            self.out_off,
+            (self.t & 0xffff) | (self.h << 16),
+            (self.dk & 0xffff) | (self.dv << 16),
+            self.flags,
+        ])
+    }
+
+    /// Unpack from the 14-word wire argument array of `OXN_OP_NEMO_GDP = 28`.
+    #[inline]
+    pub const fn from_wire_args(a: &[u32; 14]) -> Self {
+        Self {
+            mixed_slot: a[0],
+            mixed_off: a[1],
+            ab_slot: a[2],
+            alpha_off: a[3],
+            beta_off: a[4],
+            state_in_slot: a[5],
+            state_in_off: a[6],
+            state_out_slot: a[7],
+            state_out_off: a[8],
+            out_slot: a[9],
+            out_off: a[10],
+            t: a[11] & 0xffff,
+            h: a[11] >> 16,
+            dk: a[12] & 0xffff,
+            dv: a[12] >> 16,
+            flags: a[13],
+        }
+    }
+}
+
+/// Telemetry returned by `OXN_OP_NEMO_GDP = 28`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NemoGdpStats {
+    pub wall_s: f64,
+    pub dsp_us: u32,
+    pub pcycles: u64,
+    pub wait_pcycles: u64,
+    pub compute_pcycles: u64,
+    pub chunk_t: u32,
+    pub nchunks: u32,
+    pub nw: u32,
+    pub vtcm_used: u32,
+}
+
+/// VTCM bytes required for a minimum single-token `OXN_OP_NEMO_GDP` invocation.
+#[inline]
+pub const fn nemo_gdp_vtcm_min_bytes(h: u32, dk: u32, dv: u32) -> u64 {
+    const fn a128(n: u64) -> u64 {
+        (n + 127) & !127
+    }
+    let state = a128(h as u64 * dk as u64 * dv as u64 * 4);
+    let scratch = 7 * a128(16 * dk as u64 * 4 + 28 * dv as u64 * 4);
+    let mixed = a128(h as u64 * (4 * dk as u64 + 3 * dv as u64) * 4);
+    let alpha = a128(h as u64 * 4 + 128);
+    let beta = a128(3 * h as u64 * 4 + 128);
+    let out = a128(h as u64 * dv as u64 * 4);
+    state + scratch + mixed + alpha + beta + out
+}
 
 /// Response from `OXN_VDRAFT_LOAD`.
 #[derive(Clone, Copy, Debug, Default)]
@@ -1560,6 +1686,14 @@ pub trait Backend: Send {
     /// True when the loaded accelerator skeleton advertises `OXN_CAP_VTCM_DRAFT` (`OXN_OP_VTCM_DRAFT = 26`, bit 23).
     fn supports_vtcm_draft(&mut self) -> bool {
         false
+    }
+    /// True when the loaded accelerator skeleton advertises `OXN_CAP_NEMO_GDP` (`OXN_OP_NEMO_GDP = 28`, bit 27).
+    fn supports_nemo_gdp(&mut self) -> bool {
+        false
+    }
+    /// Execute Strike #12 in-VTCM HVX FP32/qf32 NemoChonk GDP recurrence (`OXN_OP_NEMO_GDP = 28`).
+    fn nemo_gdp(&mut self, _session: usize, _p: &NemoGdpParams) -> Result<NemoGdpStats, String> {
+        Err("oxn: nemo_gdp unsupported by backend".into())
     }
     /// Load a `6,893,568 B` `OXVD01` payload into `OXN_RES_HOLD` VTCM (`OXN_VDRAFT_LOAD`).
     fn vtcm_draft_load(

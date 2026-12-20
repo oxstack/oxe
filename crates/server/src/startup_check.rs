@@ -275,6 +275,7 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_NEMO_VTCM_DRAFTER", VTCM_PACK),
     ("OXE_QWEN4_VTCM_DRAFTER", VTCM_PACK),
     ("OXE_NEMO_HMX_DSA", Kind::Bool01),
+    ("OXN_NEMO_GDP_HVX", Kind::Word(&["off", "auto", "on"])),
     ("OXE_NEMO_SPIN_POOL", Kind::Bool01),
     ("OXE_NEMO_METAL", Kind::Word(&["off", "auto", "on"])),
     ("OXE_NEMO_METAL_OXMX4Z", Kind::Bool01),
@@ -786,8 +787,12 @@ fn check_one(name: &str, kind: Kind, v: &str) -> Result<serde_json::Value, Strin
 /// Validate the `OXE_*` variables of `env` (name, value).
 pub fn check_env(env: &[(String, String)]) -> EnvReport {
     let mut r = EnvReport::default();
-    let mut env: Vec<&(String, String)> =
-        env.iter().filter(|(k, _)| k.starts_with("OXE_")).collect();
+    let mut env: Vec<&(String, String)> = env
+        .iter()
+        .filter(|(k, _)| {
+            k.starts_with("OXE_") || (k.starts_with("OXN_") && KNOWN.iter().any(|(n, _)| n == k))
+        })
+        .collect();
     env.sort();
     for (k, v) in env {
         match KNOWN.iter().find(|(n, _)| n == k) {
@@ -931,6 +936,12 @@ fn nano_accelerator_settings() {
     }
     for v in ["", "2", "true", " 1"] {
         assert_eq!(check("OXE_NEMO_HMX_DSA", v), 1)
+    }
+    for v in ["off", "auto", "on"] {
+        assert_eq!(check("OXN_NEMO_GDP_HVX", v), 0)
+    }
+    for v in ["1", "true", "bogus"] {
+        assert_eq!(check("OXN_NEMO_GDP_HVX", v), 1)
     }
     for v in ["0", "65537", "bad"] {
         assert_eq!(check("OXE_NEMO_ONLINE_DISTILL_INTERVAL", v), 1);
