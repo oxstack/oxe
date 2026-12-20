@@ -3,6 +3,7 @@
 #include <unistd.h>
 #include <unordered_map>
 #include <mutex>
+#include <algorithm>
 
 static const char source[] =
 #include "nemo.inc"
@@ -11,12 +12,12 @@ static const char source[] =
 struct Backend {
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
-    id<MTLComputePipelineState> pipeline[9];
+    id<MTLComputePipelineState> pipeline[17];
 };
 static Backend gpu;
 
 // Called exactly once through Rust OnceLock. All dispatch state is call-local.
-extern "C" bool nemo_metal_init(bool verbose) {
+extern "C" bool nemo_metal_init(bool verbose, bool trellis) {
     @autoreleasepool {
         gpu.device = MTLCreateSystemDefaultDevice();
         if (@available(macOS 15.0, *)) {
@@ -29,6 +30,8 @@ extern "C" bool nemo_metal_init(bool verbose) {
         if (!gpu.queue)
             return false;
         MTLCompileOptions *opts = [MTLCompileOptions new];
+        if (trellis)
+            opts.preprocessorMacros = @{@"NEMO_STQ": @1};
         opts.languageVersion = MTLLanguageVersion3_2;
         {
             opts.mathMode = MTLMathModeSafe;
@@ -39,13 +42,20 @@ extern "C" bool nemo_metal_init(bool verbose) {
         NSString *names[] = {@"nemo_up",      @"nemo_oxmx4z_decode_and_moe",
                              @"nemo_unpack",  @"nemo_dense_gemv",
                              @"nemo_lm_head", @"nemo_down",
-                             @"nemo_combine", @"nemo_q8", @"nemo_gdp_wy_prefill"};
-        for (unsigned i = 0; i < 9; ++i) {
+                             @"nemo_combine", @"nemo_q8", @"nemo_gdp_wy_prefill",
+                             @"nemo_stq_project1", @"nemo_stq_sparse1",
+                             @"nemo_stq_project2", @"nemo_stq_sparse2",
+                             @"nemo_stq_project4", @"nemo_stq_sparse4",
+                             @"nemo_stq_project8", @"nemo_stq_sparse8"};
+        for (unsigned i = 0; i < (trellis ? 17u : 9u); ++i) {
             id<MTLFunction> fn = [lib newFunctionWithName:names[i]];
             if (fn)
                 gpu.pipeline[i] = [gpu.device newComputePipelineStateWithFunction:fn error:&error];
+            unsigned threads = i == 1 || i == 4 ? 1024u : 128u;
+            if (i >= 10 && i % 2 == 0)
+                threads = 512;
             if (!gpu.pipeline[i] || gpu.pipeline[i].threadExecutionWidth != 32 ||
-                gpu.pipeline[i].maxTotalThreadsPerThreadgroup < (i == 1 || i == 4 ? 1024u : 128u)) {
+                gpu.pipeline[i].maxTotalThreadsPerThreadgroup < threads) {
                 if (verbose)
                     NSLog(@"Nano Metal unavailable at %@ (%@)", names[i], error);
                 return false;
@@ -275,6 +285,119 @@ extern "C" bool nemo_metal_run(const Run *runs, size_t count) {
             }
             if (runs[i].ids)
                 memcpy(runs[i].ids, results[i].winners.contents, runs[i].shape[3] * 4);
+        }
+        return true;
+    }
+}
+
+// A submission borrows complete page-aligned records from the STQ ring.
+// The synchronous join precedes eviction, reuse and unmapping.
+struct StqJob {
+    size_t offset;
+    const void *input, *factors;
+    float *output;
+    uint32_t rate, m;
+    int8_t levels[16];
+    uint64_t *zeros;
+};
+struct Trellis {
+    uint64_t offset;
+    uint32_t rate, m;
+    int8_t levels[16];
+    int8_t pairs[128][2];
+};
+static_assert(sizeof(Trellis) == 288);
+
+// Largest staging layout includes W1 activations and sparse W2 outputs.
+extern "C" uintptr_t nemo_metal_stq_scratch() {
+    @autoreleasepool {
+        return uintptr_t((__bridge_retained void *)[gpu.device
+            newBufferWithLength:80 * (768 + 768 / 8 + 4096 * 4 + 768 * 4)
+            options:MTLResourceStorageModeShared]);
+    }
+}
+
+extern "C" bool nemo_metal_stq(uintptr_t handle, uintptr_t workspace,
+                               const void *arena, size_t length, const StqJob *jobs,
+                               unsigned count, unsigned cols, bool sparse) {
+    @autoreleasepool {
+        Buffer weights = (__bridge Buffer)(void *)handle;
+        if (!weights || weights.contents != arena || weights.length != length ||
+            !gpu.pipeline[16] || !count || count > 10 || (cols != 768 && cols != 4096) ||
+            (sparse && cols != 768))
+            return false;
+        unsigned rows = sparse || cols == 4096 ? 768 : 4096;
+        unsigned m = 0;
+        for (unsigned i = 0; i < count; ++i) {
+            if (!jobs[i].m || jobs[i].m > 8 || jobs[i].rate < 4 || jobs[i].rate > 6)
+                return false;
+            m = std::max(m, jobs[i].m);
+        }
+        // At most 80 rows. W2 reduces stripes in threadgroup memory.
+        size_t slots = count * m;
+        size_t n = slots * cols;
+        size_t h = slots * 4096 * 4;
+        size_t y = slots * rows * 4;
+        size_t bytes = n + n / 8 + y + (sparse ? h : 0);
+        Buffer scratch = (__bridge Buffer)(void *)workspace;
+        if (!scratch || bytes > scratch.length)
+            return false;
+        auto ptr = (uint8_t *)scratch.contents;
+        auto cb = [gpu.queue commandBuffer];
+        auto enc = [cb computeCommandEncoder];
+        if (!enc)
+            return false;
+        Trellis desc[10] = {};
+        for (unsigned i = 0; i < count; ++i) {
+            const auto &job = jobs[i];
+            size_t len = 4096 * 12 * (2 + job.rate * 8);
+            if (job.offset > weights.length || len > weights.length - job.offset) {
+                [enc endEncoding];
+                return false;
+            }
+            desc[i] = {job.offset, job.rate, job.m, {}, {}};
+            memcpy(desc[i].levels, job.levels, 16);
+            // The low bit of the first symbol becomes the next predecessor.
+            for (unsigned k = 0; k < 128; ++k) {
+                desc[i].pairs[k][0] = job.levels[(k & 7) | ((k >> 2) & 8)];
+                desc[i].pairs[k][1] = job.levels[((k >> 1) & 1) | ((k >> 2) & 6) | ((k >> 3) & 8)];
+            }
+            memcpy(ptr + i * m * cols, job.input, job.m * cols);
+            memcpy(ptr + n + i * m * cols / 8, job.factors, job.m * cols / 8);
+        }
+        size_t dst = n + n / 8;
+        unsigned op = m == 1 ? 9 : m == 2 ? 11 : m <= 4 ? 13 : 15;
+        [enc setBytes:desc length:count * sizeof(Trellis) atIndex:0];
+        [enc setBuffer:scratch offset:0 atIndex:1];
+        [enc setBuffer:scratch offset:n atIndex:2];
+        [enc setBuffer:scratch offset:dst atIndex:3];
+        [enc setBytes:&cols length:4 atIndex:4];
+        [enc setBuffer:weights offset:0 atIndex:5];
+        [enc setBytes:&m length:4 atIndex:6];
+        [enc setComputePipelineState:gpu.pipeline[op]];
+        [enc dispatchThreads:MTLSizeMake((cols == 768 ? 4096 : 768) * 8, 1, count)
+            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        if (sparse) {
+            [enc setBuffer:scratch offset:dst atIndex:1];
+            [enc setBuffer:scratch offset:dst + h atIndex:2];
+            [enc setBuffer:weights offset:0 atIndex:3];
+            [enc setBytes:&m length:4 atIndex:4];
+            [enc setComputePipelineState:gpu.pipeline[op + 1]];
+            [enc dispatchThreadgroups:MTLSizeMake(6, 1, count)
+                threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+        }
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted)
+            return false;
+        for (unsigned i = 0; i < count; ++i) {
+            if (cols == 768) {
+                auto hidden = (const float *)(ptr + dst) + i * m * 4096;
+                *jobs[i].zeros = std::count(hidden, hidden + jobs[i].m * 4096, 0.f);
+            }
+            size_t offset = dst + (sparse ? h : 0);
+            memcpy(jobs[i].output, ptr + offset + i * m * rows * 4, jobs[i].m * rows * 4);
         }
         return true;
     }

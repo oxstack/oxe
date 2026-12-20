@@ -1290,7 +1290,7 @@ fn sparse_timings() {
             })
             .unwrap();
             let mut store = Store::open(&path, &mut plan).unwrap();
-            let mut arena = vec![0; store.payload_bytes()];
+            let mut arena = memmap2::MmapMut::map_anon(store.payload_bytes()).unwrap();
             let mut err = 0.;
             let mut bias = vec![0.; NANO.latent];
             for (id, bytes) in raw.iter().enumerate() {
@@ -1376,6 +1376,51 @@ fn sparse_timings() {
                 t[3]
             });
             let pct = zeros.map(|v| 100. * v as f64 / (m * 10 * NANO.hidden) as f64);
+            #[cfg(target_os = "macos")]
+            if crate::metal::trellis_enabled() {
+                let (store, arena, block) = &mut stores[1];
+                let mut gpu = vec![vec![0.; NANO.latent]; m];
+                let mut timings = [0u128; 7];
+                for round in 0..9 {
+                    let mut stats = crate::stats::Stats {
+                        fast_stq: true,
+                        ..Default::default()
+                    };
+                    let before = crate::metal::STQ_DISPATCHES.load(Relaxed);
+                    let start = Instant::now();
+                    for row in &mut gpu {
+                        row.fill(0.);
+                    }
+                    store
+                        .run(
+                            arena,
+                            *block,
+                            ids,
+                            &weights,
+                            &latent[..m],
+                            &mut gpu,
+                            &mut stats,
+                            None,
+                        )
+                        .unwrap();
+                    let elapsed = start.elapsed().as_micros();
+                    assert_eq!(crate::metal::STQ_DISPATCHES.load(Relaxed) - before, 10);
+                    assert_eq!(stats.stq_misses, 0);
+                    assert_eq!(stats.zeros, zeros[1]);
+                    if round >= 2 {
+                        timings[round - 2] = elapsed;
+                    }
+                }
+                timings.sort_unstable();
+                let (abs, _, cos) = crate::metal::tests::metrics("warm ring", &sums[1], &gpu);
+                assert!(abs <= 5e-5 && cos >= 0.999999);
+                let kb = 10. * length(rate) as f64 / 1000.;
+                println!(
+                    "{rate:?} M={m} CPU={:.2} GPU={:.2} GB/s",
+                    kb / us[1] as f64,
+                    kb / timings[3] as f64
+                );
+            }
             let hash = blake3::hash(bytemuck::cast_slice(&sums[1].concat()));
             println!("{rate:?} M{m} STQ2 bits={hash}");
             println!(
@@ -1915,4 +1960,95 @@ fn clamped_fisher_reconstruction() {
     fisher::reconstruction(&rows, false, |rate, importance| {
         pack_weighted(rate, &up, 128, importance).unwrap()
     });
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn metal_fixture<'a>(
+    records: &'a [(Rate, usize)],
+    sparse: bool,
+    x: &'a [crate::Row],
+) -> impl FnMut(bool, bool) -> (crate::Batch, u64) + 'a {
+    // Fill all trellis symbols directly, with bounded normal half scales
+    // and mirrored sparse columns. No external pack or model is required.
+    let mut data =
+        memmap2::MmapMut::map_anon(records.iter().map(|&(r, _)| length(r)).sum()).unwrap();
+    let mut seed = 47u32;
+    for v in data.iter_mut() {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        *v = (seed >> 24) as u8;
+    }
+    let mut offset = 0;
+    let mut offsets = Vec::new();
+    for &(rate, _) in records {
+        offsets.push(offset);
+        let size = length(rate);
+        let (up, down) = data[offset..][..size].split_at_mut(size / 2);
+        offset += size;
+        for (i, mat) in [up, down].into_iter().enumerate() {
+            let n = if i == 1 && sparse { 1 } else { 4 };
+            for (j, tile) in mat.chunks_exact_mut(n * (rate.bytes() + 2)).enumerate() {
+                for scale in tile[..2 * n].as_chunks_mut::<2>().0 {
+                    let sign = if n == 1 && (j / 6) % 2 != 0 { -1. } else { 1. };
+                    let seed = scale[0];
+                    *scale =
+                        f16::from_f32(sign * (1. + (seed % 16) as f32 / 16.) / 4096.).to_le_bytes();
+                }
+            }
+        }
+    }
+    let ranks: Vec<_> = (0..x.len()).map(|i| 10 * i).collect();
+    let mut workers: Vec<_> = records
+        .iter()
+        .map(|&(_, m)| {
+            let mut panel = Scratch::panel(m * NANO.hidden);
+            if sparse {
+                panel.outputs.resize(m * NANO.latent, 0.);
+            }
+            Worker { panel, zeros: 0 }
+        })
+        .collect();
+    let mut ring = (crate::metal::StqBuffers::default(), data);
+    move |gpu, clear| {
+        let (buffers, data) = &mut ring;
+        if clear {
+            data.fill(0);
+        }
+        if gpu {
+            let jobs: Vec<_> = records
+                .iter()
+                .zip(&offsets)
+                .map(|(&(rate, m), &pos)| (rate, pos, &ranks[..m]))
+                .collect();
+            assert!(metal_dispatch(
+                buffers,
+                &mut workers,
+                &jobs,
+                data,
+                x,
+                sparse
+            ));
+        } else {
+            crate::dispatch::chunks(&mut workers, 1, 1, |i, w| {
+                let (rate, m) = records[i];
+                w[0].run(rate, &data[offsets[i]..][..length(rate)], &ranks[..m], x)
+            });
+        }
+        let rows = workers
+            .iter()
+            .zip(records)
+            .flat_map(|(w, &(_, m))| {
+                let v = if sparse {
+                    &w.panel.outputs
+                } else {
+                    &w.panel.rows
+                };
+                v[..m * NANO.latent]
+                    .as_chunks::<{ NANO.latent }>()
+                    .0
+                    .iter()
+                    .map(|r| r.to_vec())
+            })
+            .collect();
+        (rows, workers.iter().map(|w| w.zeros).sum())
+    }
 }
