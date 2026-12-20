@@ -1413,7 +1413,7 @@ fn sparse_timings() {
                 }
                 timings.sort_unstable();
                 let (abs, _, cos) = crate::metal::tests::metrics("warm ring", &sums[1], &gpu);
-                assert!(abs <= 1e-4 && cos >= 0.999999);
+                assert!(abs <= 5e-5 && cos >= 0.999999);
                 let kb = 10. * length(rate) as f64 / 1000.;
                 println!(
                     "{rate:?} M={m} CPU={:.2} GPU={:.2} GB/s",
@@ -2007,7 +2007,9 @@ pub(crate) fn metal_fixture<'a>(
             Worker { panel, zeros: 0 }
         })
         .collect();
+    let mut ring = (crate::metal::StqBuffers::default(), data);
     move |gpu, clear| {
+        let (buffers, data) = &mut ring;
         if clear {
             data.fill(0);
         }
@@ -2017,7 +2019,14 @@ pub(crate) fn metal_fixture<'a>(
                 .zip(&offsets)
                 .map(|(&(rate, m), &pos)| (rate, pos, &ranks[..m]))
                 .collect();
-            assert!(metal_dispatch(&mut workers, &jobs, &data, x, sparse));
+            assert!(metal_dispatch(
+                buffers,
+                &mut workers,
+                &jobs,
+                data,
+                x,
+                sparse
+            ));
         } else {
             crate::dispatch::chunks(&mut workers, 1, 1, |i, w| {
                 let (rate, m) = records[i];

@@ -398,7 +398,7 @@ fn trellis() {
                     println!("{rate:?} M={m} CPU={:.2} GPU={:.2} GB/s", mb / a, mb / b);
                 }
                 let (abs, _, cos) = metrics(&format!("{rate:?} sparse={sparse} M={m}"), &cpu, &gpu);
-                assert!(abs <= 1e-4 && cos >= 0.999999);
+                assert!(abs <= 5e-5 && cos >= 0.999999);
             }
         }
     }
@@ -416,7 +416,7 @@ fn trellis_mixed_ring() {
         let (gpu, count) = run(true, false);
         assert_eq!(zeros, count);
         let (abs, _, cos) = metrics("mixed", &cpu, &gpu);
-        assert!(abs <= 1e-4 && cos >= 0.999999);
+        assert!(abs <= 5e-5 && cos >= 0.999999);
         assert_eq!(gpu, run(true, false).0);
         // Overwrite the same complete pages immediately after a joined
         // submission. Previously resident weights must no longer contribute.

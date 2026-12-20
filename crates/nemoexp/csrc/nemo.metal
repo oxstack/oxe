@@ -346,9 +346,10 @@ kernel void nemo_lm_head(device const float *y [[buffer(2)]], constant uint4 &s 
 // STQ paths start in state zero. The predecessor is the low bit of
 // the previous symbol, even when the current symbol has a third bit.
 struct Trellis {
-    device const uchar *w;
+    ulong offset;
     uint rate, m;
     char levels[16];
+    char2 pairs[128];
 };
 
 inline uint stq_path(device const uchar *p, uint i, uint rate) {
@@ -368,76 +369,133 @@ inline uint stq_index(uint path, uint t) {
     return prev | (((path >> (2*t)) & 3) << 1) | (((path >> (16+t)) & 1) << 3);
 }
 
-// One thread owns a row. Accumulate integer dots in 32-element blocks,
-// then apply the two rounded products in ARM projection order.
+// Four consecutive lanes load all 16 paths of a block in 32-bit words.
+// One SIMD group covers two tiles (eight blocks) of the same four rows.
+// Integer products and their sums fit exactly in FP32. Apply the two
+// rounded scales and add blocks in ARM order to preserve activation signs.
+template<uint M>
 kernel void nemo_stq_project(constant Trellis *jobs, device const char4 *input,
                              device const float *factors, device float *out,
-                             constant uint &cols, uint3 id [[thread_position_in_grid]], uint3 grid [[threads_per_grid]]) {
+                             constant uint &cols, device const uchar *arena,
+                             constant uint &pitch, uint3 id [[thread_position_in_grid]]) {
     constant Trellis &job = jobs[id.z];
-    if (id.y >= job.m) return;
-    // Each SIMD half holds a complete codebook. All 32 lanes visit
-    // the same tile and token, including the sparse skip below.
-    int level = job.levels[id.x%16];
-    uint bytes = job.rate*8, tile = 8+4*bytes;
-    uint rows = cols == 768 ? 4096 : 768;
-    device const uchar *w = job.w + (cols == 768 ? 0 : 6144*tile)
-                            + id.x/4*(cols/128)*tile;
-    float sum = 0;
-    for (uint j=0; j<cols/128; ++j, w+=tile) {
-        float scale = float(((device const half *)w)[id.x%4]);
-        for (uint b=0; b<4; ++b) {
-            uint k = id.z*grid.y*(cols/32)+(4*j+b)*job.m+id.y;
-            device const uchar *p = w+8+b*bytes;
-            uint4 paths;
-            for (uint i=0; i<4; ++i) paths[i]=stq_path(p,4*(id.x%4)+i,job.rate);
-            int total = 0;
+    uint lane=id.x%32, row=lane%4, group=id.x/32;
+    uint bytes=job.rate*8, tile=8+4*bytes, blocks=cols/32;
+    uint rows=cols==768?4096:768, base=id.z*pitch;
+    device const uchar *start=arena+job.offset+(cols==768?0:6144*tile)+group*(cols/128)*tile;
+    float sums[M]={};
+    for (uint b=0;b<blocks;b+=8) {
+        uint block=b+lane/4;
+        device const uchar *w=start+(block/4)*tile;
+        float scale=float(((device const half *)w)[row]);
+        device const uint *p=(device const uint *)(w+8+(block%4)*bytes);
+        uint lo=p[row], hi=p[row+4], extra=0;
+        if(job.rate==6) extra=p[row+8];
+        // At 2.5 bits the upper planes for paths 8..15 share bytes
+        // with paths 0..7. Spread four bits to odd steps in each byte.
+        if(job.rate==5) {
+            uint nib=(p[8+row%2]>>(4*(row/2)))&0x0f0f0f0f;
+            nib=(nib|(nib<<2))&0x33333333;
+            extra=((nib|(nib<<1))&0x55555555)<<1;
+        }
+        uint k=base*blocks+block*job.m;
+        float dots[M]={};
+        // Two successive steps need one predecessor bit, two low
+        // symbols and two optional high bits. One lookup returns both
+        // signed levels, independently in each of the four byte lanes.
+        #pragma unroll
+        for (uint t=0; t<8; t+=2) {
+            uint sym=t<4?lo:hi;
+            uint prev=t==0?0:((t<=4?lo:hi)>>(2*((t+3)%4)))&0x01010101;
+            uint idx=prev|(((sym>>(2*(t%4)))&0x0f0f0f0f)<<1)|(((extra>>t)&0x03030303)<<5);
+            float4 first, second;
             #pragma unroll
-            for (uint t=0; t<8; ++t) {
-                char4 x = input[8*k+t];
-                for (uint i=0; i<4; ++i)
-                    total += int(x[i])*simd_shuffle(level,ushort(stq_index(paths[i],t)));
+            for (uint i=0;i<4;++i) {
+                char2 pair=job.pairs[(idx>>(8*i))&127];
+                first[i]=pair.x;
+                second[i]=pair.y;
             }
-            sum += (float(total)*scale)*factors[k];
+            #pragma unroll
+            for (uint a=0;a<M;++a) {
+                if (a>=job.m) break;
+                uint q=8*(k+a)+t;
+                dots[a]+=dot(first,float4(input[q]))+dot(second,float4(input[q+1]));
+            }
+        }
+        #pragma unroll
+        for(uint a=0;a<M;++a) {
+            if(a>=job.m) break;
+            float v=(dots[a]*scale)*factors[k+a];
+            for(uint i=0;i<8;++i) sums[a]+=simd_shuffle(v,ushort(row+i*4));
         }
     }
-    if (cols == 768) {
-        float a = precise::tanh(max(sum,0.f)/16.f)*16.f;
-        sum = a*a;
+    if(lane>=4) return;
+    #pragma unroll
+    for(uint a=0;a<M;++a) {
+        if(a>=job.m) break;
+        float sum = sums[a];
+        if (cols == 768) {
+            float v = precise::tanh(max(sum,0.f)/16.f)*16.f;
+            sum = v*v;
+        }
+        out[(base+a)*rows+group*4+row] = sum;
     }
-    out[(id.z*grid.y+id.y)*rows+id.x] = sum;
 }
 
-// Each group of 16 adjacent lanes follows the 16 interleaved paths in
-// a sparse column. Skip zero activations before touching column data.
+// One group owns 128 output rows. Its 32 stripes scan disjoint ranges of
+// columns. Reuse the same 16 KiB reduction storage for each token.
+template<uint M>
 kernel void nemo_stq_sparse(constant Trellis *jobs, device const float *h,
-                            device float *partial, uint3 id [[thread_position_in_grid]], uint3 grid [[threads_per_grid]]) {
-    constant Trellis &job = jobs[id.z];
-    if (id.y >= job.m) return;
-    uint row=id.z*grid.y+id.y, stripe=id.x/96, tile=id.x%96/16, lane=id.x%16;
-    int level=job.levels[lane];
+                            device float *out, device const uchar *arena,
+                            constant uint &pitch, uint3 group [[threadgroup_position_in_grid]],
+                            uint tid [[thread_index_in_threadgroup]]) {
+    constant Trellis &job = jobs[group.z];
+    uint base=group.z*pitch, stripe=tid/16, lane=tid%16;
     uint stride=2+job.rate*8;
-    device const uchar *down=job.w+4096*6*stride;
-    float sums[8]={};
-    for (uint c=stripe*64; c<(stripe+1)*64; ++c) {
-        float a=h[row*4096+c];
-        if (a==0) continue;
-        device const uchar *p=down+(6*c+tile)*stride;
-        float factor=a*float(*(device const half *)p);
+    device const uchar *down=arena+job.offset+4096*6*stride;
+    int lut = job.levels[lane];
+    float sums[M][8]={};
+    for (uint c=stripe*128; c<(stripe+1)*128; ++c) {
+        float act[M]={};
+        bool active=false;
+        #pragma unroll
+        for (uint a=0;a<M;++a) {
+            if (a<job.m) act[a]=h[(base+a)*4096+c];
+            active |= act[a]!=0;
+        }
+        if (!active) continue;
+        device const uchar *p=down+(6*c+group.x)*stride;
+        float scale=float(*(device const half *)p);
         uint path=stq_path(p+2,lane,job.rate);
         #pragma unroll
-        for (uint t=0; t<8; ++t)
-            sums[t]=fma(float(simd_shuffle(level,ushort(stq_index(path,t)))),factor,sums[t]);
+        for (uint t=0; t<8; ++t) {
+            // The other half of this SIMD group may have skipped c.
+            float level=simd_shuffle(lut,ushort(stq_index(path,t)+(tid&16)));
+            #pragma unroll
+            for (uint a=0;a<M;++a)
+                sums[a][t]=fma(level,act[a]*scale,sums[a][t]);
+        }
     }
-    for (uint t=0; t<8; ++t)
-        partial[(row*64+stripe)*768+tile*128+t*16+lane]=sums[t];
+    threadgroup float scratch[32*128];
+    #pragma unroll
+    for (uint a=0;a<M;++a) {
+        if (a>=job.m) break;
+        if (a) threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint t=0;t<8;++t) scratch[stripe*128+t*16+lane]=sums[a][t];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid<128) {
+            float sum=0;
+            for (uint s=0;s<32;++s) sum+=scratch[s*128+tid];
+            out[(base+a)*768+group.x*128+tid]=sum;
+        }
+    }
 }
 
-kernel void nemo_stq_reduce(constant Trellis *jobs, device const float *partial,
-                            device float *out, uint3 id [[thread_position_in_grid]], uint3 grid [[threads_per_grid]]) {
-    if (id.y >= jobs[id.z].m) return;
-    uint row=id.z*grid.y+id.y;
-    float sum=0;
-    for (uint s=0; s<64; ++s) sum+=partial[(row*64+s)*768+id.x];
-    out[row*768+id.x]=sum;
-}
+#define STQ_KERNELS(M) \
+template [[host_name("nemo_stq_project" #M)]] kernel void nemo_stq_project<M>(constant Trellis *, device const char4 *, device const float *, device float *, constant uint &, device const uchar *, constant uint &, uint3); \
+template [[host_name("nemo_stq_sparse" #M)]] kernel void nemo_stq_sparse<M>(constant Trellis *, device const float *, device float *, device const uchar *, constant uint &, uint3, uint);
+STQ_KERNELS(1)
+STQ_KERNELS(2)
+STQ_KERNELS(4)
+STQ_KERNELS(8)
 #endif

@@ -340,7 +340,7 @@ pub(crate) fn trellis_enabled() -> bool {
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct StqJob {
-    weights: *const u8,
+    offset: usize,
     input: *const [i8; 32],
     factors: *const f32,
     output: *mut f32,
@@ -350,11 +350,21 @@ struct StqJob {
     zeros: *mut u64,
 }
 unsafe extern "C" {
-    fn nemo_metal_stq(jobs: *const StqJob, count: u32, cols: u32, sparse: bool) -> bool;
+    fn nemo_metal_stq_scratch() -> usize;
+    fn nemo_metal_stq(
+        handle: usize,
+        scratch: usize,
+        arena: *const u8,
+        length: usize,
+        jobs: *const StqJob,
+        count: u32,
+        cols: u32,
+        sparse: bool,
+    ) -> bool;
 }
 
 pub(crate) struct StqPanel<'a> {
-    pub weights: &'a [u8],
+    pub offset: usize,
     pub input: &'a [[i8; 32]],
     pub factors: &'a [f32],
     pub output: &'a mut [f32],
@@ -363,7 +373,15 @@ pub(crate) struct StqPanel<'a> {
     pub zeros: &'a mut u64,
 }
 
+#[derive(Default)]
+pub(crate) struct StqBuffers {
+    weights: OnceLock<Mapping>,
+    scratch: OnceLock<Mapping>,
+}
+
 pub(crate) fn stq<'a>(
+    buffers: &mut StqBuffers,
+    arena: &[u8],
     panels: impl ExactSizeIterator<Item = StqPanel<'a>>,
     cols: usize,
     sparse: bool,
@@ -380,7 +398,9 @@ pub(crate) fn stq<'a>(
     let mut jobs = [StqJob::default(); 10];
     for (job, p) in jobs.iter_mut().zip(panels) {
         if !(1..=8).contains(&p.m)
-            || p.weights.len() != 2 * NANO.latent * NANO.hidden / 512 * p.rate.tile()
+            || !p.offset.is_multiple_of(8)
+            || arena.len().saturating_sub(p.offset)
+                < 2 * NANO.latent * NANO.hidden / 512 * p.rate.tile()
             || p.input.len() < p.m * cols / 32
             || p.factors.len() < p.m * cols / 32
             || p.output.len() < p.m * rows
@@ -388,7 +408,7 @@ pub(crate) fn stq<'a>(
             return false;
         }
         *job = StqJob {
-            weights: p.weights.as_ptr(),
+            offset: p.offset,
             input: p.input.as_ptr(),
             factors: p.factors.as_ptr(),
             output: p.output.as_mut_ptr(),
@@ -398,9 +418,29 @@ pub(crate) fn stq<'a>(
             zeros: p.zeros,
         };
     }
+    let handle = Registration::map(&buffers.weights, arena);
+    if handle == 0 {
+        return false;
+    }
+    // SAFETY: one fixed-size retained allocation per registered ring.
+    let scratch = buffers
+        .scratch
+        .get_or_init(|| Mapping(unsafe { nemo_metal_stq_scratch() }))
+        .0;
     // SAFETY: checked complete records and panel spans above. Exclusive output
     // borrows and all shared inputs remain live until the joined command returns.
-    let ok = unsafe { nemo_metal_stq(jobs.as_ptr(), count as u32, cols as u32, sparse) };
+    let ok = unsafe {
+        nemo_metal_stq(
+            handle,
+            scratch,
+            arena.as_ptr(),
+            arena.len(),
+            jobs.as_ptr(),
+            count as u32,
+            cols as u32,
+            sparse,
+        )
+    };
     #[cfg(test)]
     if ok {
         STQ_DISPATCHES.fetch_add(count, std::sync::atomic::Ordering::Relaxed);

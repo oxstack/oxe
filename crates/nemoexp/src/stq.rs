@@ -940,6 +940,7 @@ impl Worker {
 
 #[cfg(target_os = "macos")]
 fn metal_dispatch(
+    buffers: &mut crate::metal::StqBuffers,
     workers: &mut [Worker],
     jobs: &[Job<'_>],
     arena: &[u8],
@@ -969,7 +970,7 @@ fn metal_dispatch(
                     }
                     s.prepare_rows(cols, m);
                     crate::metal::StqPanel {
-                        weights: &arena[pos..][..length(rate)],
+                        offset: pos,
                         input: &s.q,
                         factors: &s.factors,
                         output: if sparse { &mut s.outputs } else { &mut s.rows },
@@ -978,7 +979,7 @@ fn metal_dispatch(
                         zeros: &mut worker.zeros,
                     }
                 });
-            if !crate::metal::stq(panels, cols, sparse) {
+            if !crate::metal::stq(buffers, arena, panels, cols, sparse) {
                 return false;
             }
         }
@@ -1002,6 +1003,8 @@ pub(crate) fn reserve(workers: usize, tokens: usize) -> u64 {
 }
 
 pub(crate) struct Store {
+    #[cfg(target_os = "macos")]
+    buffers: crate::metal::StqBuffers,
     file: File,
     direct: Option<(std::sync::Arc<crate::cache::Source>, memmap2::MmapMut)>,
     entries: Vec<Option<Entry>>,
@@ -1110,6 +1113,8 @@ impl Store {
             .flatten();
         Ok((
             Self {
+                #[cfg(target_os = "macos")]
+                buffers: Default::default(),
                 file,
                 direct,
                 entries,
@@ -1149,6 +1154,10 @@ impl Store {
         bytes.min(self.payload_bytes()).saturating_sub(self.written) as u64
     }
     pub(crate) fn resize(&mut self, bytes: usize) {
+        #[cfg(target_os = "macos")]
+        {
+            self.buffers = Default::default();
+        }
         self.written = self.written.min(bytes);
         self.clear();
     }
@@ -1360,7 +1369,8 @@ impl Store {
         let start = std::time::Instant::now();
         let workers = &mut self.workers[..jobs.len()];
         #[cfg(target_os = "macos")]
-        let metal = Self::use_metal(stats) && metal_dispatch(workers, jobs, arena, x, self.sparse);
+        let metal = Self::use_metal(stats)
+            && metal_dispatch(&mut self.buffers, workers, jobs, arena, x, self.sparse);
         #[cfg(not(target_os = "macos"))]
         let metal = false;
         if !metal {
