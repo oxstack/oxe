@@ -2837,6 +2837,14 @@ struct TurnLadder {
 }
 
 impl TurnLadder {
+    fn default_mib(physical: Option<u64>) -> u32 {
+        match physical.unwrap_or(0) >> 30 {
+            48.. => 768,
+            32.. => 256,
+            _ => 0,
+        }
+    }
+
     fn truncate(&mut self, pos: usize) {
         while self.rungs.back().is_some_and(|r| r.pos > pos) {
             self.bytes -= self.rungs.pop_back().unwrap().allocation();
@@ -2889,6 +2897,14 @@ fn m3_segment_boundaries_are_contiguous() {
         assert_eq!(segment_rows(n - split), n - split);
     }
     assert_eq!(segment_rows(16456), 16384);
+}
+
+#[test]
+fn turn_ladder_budget_uses_physical_capacity() {
+    assert_eq!(TurnLadder::default_mib(None), 0);
+    for (gib, mib) in [(16, 0), (31, 0), (32, 256), (47, 256), (48, 768), (64, 768)] {
+        assert_eq!(TurnLadder::default_mib(Some(gib << 30)), mib);
+    }
 }
 
 #[test]
@@ -2976,11 +2992,18 @@ fn metal_step_enabled() -> bool {
     })
 }
 
-fn qwen4_metal_tag(kv_v_q4: bool, profile: bool, native: bool, window: bool) -> String {
+fn qwen4_metal_tag(
+    kv_v_q4: bool,
+    profile: bool,
+    native: bool,
+    window: bool,
+    q8_self: bool,
+) -> String {
     let layout = if kv_v_q4 { "q80k_q40v" } else { "q80k_q80v" };
     // Earlier native servers tagged CPU prefill as Metal despite bypassing the chain.
     let capture = if native { ":mtp-all-rows" } else { "" };
-    format!(" prefill=metal-qsa-wy-grouped-v12:{layout}:profile={profile}:window={window}{capture}")
+    let operands = if q8_self { ":kv-q8-self-v2" } else { "" };
+    format!(" prefill=metal-qsa-wy-grouped-v12:{layout}:profile={profile}:window={window}{capture}{operands}")
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -3001,7 +3024,8 @@ impl MetalAdmission {
         let window = qwen4exp::qwen4_experts::metal_window_enabled();
         #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
         let window = false;
-        let mut tag = qwen4_metal_tag(kv_v_q4, profile, native, window);
+        let q8_self = std::env::var("OXE_METAL_KV_Q8_SELF").as_deref() == Ok("1");
+        let mut tag = qwen4_metal_tag(kv_v_q4, profile, native, window, q8_self);
         // Continuation chunks can use individual panels even on fallback.
         if self.low_dense {
             tag.push_str(":dense-low-v1");
@@ -3097,12 +3121,15 @@ fn greedy_verify_budget_accounts_for_prefill_and_context() {
 
 #[test]
 fn qwen4_metal_identity_separates_layout_and_profile() {
-    let tag = qwen4_metal_tag(false, false, false, false);
+    let tag = qwen4_metal_tag(false, false, false, false, false);
     assert!(tag.contains("grouped-v12:"));
-    assert_ne!(tag, qwen4_metal_tag(false, false, false, true));
-    assert_ne!(tag, qwen4_metal_tag(false, false, true, false));
-    assert_ne!(tag, qwen4_metal_tag(true, false, false, false));
-    assert_ne!(tag, qwen4_metal_tag(false, true, false, false));
+    let rounded = qwen4_metal_tag(false, false, false, false, true);
+    assert_ne!(tag, rounded);
+    assert!(rounded.contains(":kv-q8-self-v2"));
+    assert_ne!(tag, qwen4_metal_tag(false, false, false, true, false));
+    assert_ne!(tag, qwen4_metal_tag(false, false, true, false, false));
+    assert_ne!(tag, qwen4_metal_tag(true, false, false, false, false));
+    assert_ne!(tag, qwen4_metal_tag(false, true, false, false, false));
 }
 
 fn format_qwen4_state_id_prefix(
@@ -3844,8 +3871,7 @@ impl Qwen4Engine {
         let admission = metal_admission(&mut ctx, experts.as_deref())?;
         let gpu_mode = gpu.as_ref().map(|_| "vulkan");
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        let lab = cfg!(feature = "m3-lab")
-            && admission.resident
+        let lab = admission.resident
             && dflash2.is_none()
             && qwen4exp::qwen4_experts::metal_chain_limit() == 32768;
         #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
@@ -3855,7 +3881,7 @@ impl Qwen4Engine {
             let mb = std::env::var("OXE_TURN_STATE_LADDER_MB")
                 .ok()
                 .and_then(|v| v.parse::<u32>().ok())
-                .unwrap_or(256);
+                .unwrap_or_else(|| TurnLadder::default_mib(crate::cache::meminfo().0));
             // The 35 GiB lab admission leaves 3 GiB beyond the 16K plan.
             // Reserve at least 1 GiB of that margin for KV and staging.
             (mb.min(2048) as usize) << 20
@@ -3864,7 +3890,7 @@ impl Qwen4Engine {
         };
         let mut tag = admission.tag(kv_v_q4, mtp.is_some());
         if lab {
-            eprintln!("qwen4: experimental M3 prompt schedule, baseline token parity unverified");
+            eprintln!("qwen4: experimental Metal prompt schedule may change strict outputs");
             tag.push_str(&format!(":m3-seg={segmented}:ladder={budget}"));
         }
         if gpu_mode.is_some() {

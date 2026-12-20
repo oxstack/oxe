@@ -8,6 +8,11 @@ pub mod xray;
 #[cfg(feature = "npu-prefill")]
 use crate::vdraft_train::{online, Edge};
 use logits::{draft_winner, finite_logits, winner};
+
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn head_winners(rows: &[crate::Row]) -> Vec<u32> {
+    rows.iter().map(|r| winner(r)).collect()
+}
 use overlap::Mode;
 mod shortlist;
 use shortlist::AdaptiveDraftShortlist;
@@ -2068,7 +2073,11 @@ impl NemoSession {
                         &journal,
                         &mut self.graph.gdp_buffers,
                         0..t.len(),
-                    );
+                        #[cfg(feature = "npu-prefill")]
+                        self.graph.shared.hmx.as_ref(),
+                        #[cfg(feature = "npu-prefill")]
+                        &mut self.graph.stats,
+                    )?;
                 }
                 let rows =
                     self.project_head(&h, false, if self.early_drop { &t[1..] } else { &[] })?;
@@ -2140,7 +2149,10 @@ impl NemoSession {
         if keep < t.len() {
             let start = std::time::Instant::now();
             self.truncate(base + keep);
-            self.select_prefix(&journal, keep);
+            if let Err(e) = self.select_prefix(&journal, keep) {
+                self.truncate(base);
+                return Err(e);
+            }
             if keep <= mtp {
                 self.control.replay(start.elapsed().as_secs_f64() * 1000.);
             }
@@ -2193,11 +2205,11 @@ impl NemoSession {
         Ok((t, rows))
     }
     // Build a proper, nonempty prefix in scratch, leaving S0 in bank.
-    fn select_prefix(&mut self, journal: &Journal, keep: usize) {
+    fn select_prefix(&mut self, journal: &Journal, keep: usize) -> Result<()> {
         let (base, start) = match &mut self.graph.prefix1 {
             Some(seed) if keep == 1 => {
                 std::mem::swap(&mut self.scratch, seed);
-                return;
+                return Ok(());
             }
             Some(seed) => (&*seed, 1),
             None => (&self.bank, 0),
@@ -2210,7 +2222,11 @@ impl NemoSession {
             journal,
             &mut self.graph.gdp_buffers,
             start..keep,
-        );
+            #[cfg(feature = "npu-prefill")]
+            self.graph.shared.hmx.as_ref(),
+            #[cfg(feature = "npu-prefill")]
+            &mut self.graph.stats,
+        )
     }
     pub fn rewind(&mut self, keep: usize) -> Result<()> {
         self.shared().pool.install(|| self.rewind_inner(keep))
@@ -2247,13 +2263,19 @@ impl NemoSession {
         }
         // A shorter nonempty rewind implies the seed bank was never consumed.
         std::mem::swap(&mut self.bank, &mut self.scratch);
-        self.select_prefix(&w.journal, keep);
+        // Leave committed S0 in bank if HVX replay returns an error.
+        self.select_prefix(&w.journal, keep)?;
         std::mem::swap(&mut self.bank, &mut self.scratch);
         self.last.clone_from(&w.hidden[keep - 1]);
         Ok(())
     }
 }
 
+#[cfg(target_os = "macos")]
+fn system_available() -> Option<u64> {
+    sched::available_memory().ok()
+}
+#[cfg(not(target_os = "macos"))]
 fn system_available() -> Option<u64> {
     let text = std::fs::read_to_string("/proc/meminfo").ok()?;
     text.lines()

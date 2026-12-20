@@ -33,10 +33,12 @@ def cases(arm):
             yield str(pos), ids, 16, True
 
 
-def measure(name, ids, limit, cache, sampled):
+def measure(name, ids, limit, cache, sampled, tools=None):
     payload = dict(prompt=ids, n_predict=limit, cache_prompt=cache, return_tokens=True,
                    temperature=0.6 if sampled else 0, seed=42, repeat_penalty=1, stream=True,
                    exactness=not sampled)
+    if tools:
+        payload["tools"] = tools
     start = time.monotonic()
     tokens, first, final = [], None, None
     with urllib.request.urlopen(agent.request(live.URL + "/completion", payload), timeout=900) as res:
@@ -61,7 +63,7 @@ def measure(name, ids, limit, cache, sampled):
                 ttft_ms=round((first-start)*1000, 2), **{k: t.get(k) for k in keys})
 
 
-def run(args, arm, sampled, replay=None):
+def run(args, arm, sampled, replay=None, *, flags=None, prepare=cases, measure_case=measure):
     label = arm + ("-sample" if sampled else "-greedy")
     if replay:
         label += "-cold-" + replay
@@ -78,6 +80,9 @@ def run(args, arm, sampled, replay=None):
                    OXE_METAL_LONG_CHAIN_SEGMENT=str(int(arm in ("segment", "both"))),
                    OXE_TURN_STATE_LADDER=str(int(arm in ("ladder", "both", "default"))),
                    OXE_TURN_STATE_LADDER_MB="256" if arm == "default" else "768")
+        if flags is not None:
+            env = {k: v for k, v in env.items() if not k.startswith(("OXE_", "OXN_", "OXF_"))}
+            env.update(flags)
         child = subprocess.Popen(command, env=env, stderr=log, stdout=log)
         try:
             for _ in range(1800):
@@ -92,13 +97,13 @@ def run(args, arm, sampled, replay=None):
                 time.sleep(.1)
             else:
                 raise TimeoutError(label)
-            prompts = list(cases(arm))
+            prompts = list(prepare(arm))
             if replay:
                 prompts = [case for case in prompts if case[0] == replay]
                 assert len(prompts) == 1
             time.sleep(6)
             for case in prompts:
-                row = measure(*case, sampled)
+                row = measure_case(*case, sampled)
                 rows.append(row)
                 print(label, row["case"], row["cache_n"], row["ttft_ms"], row["tokens"][:6], flush=True)
         finally:

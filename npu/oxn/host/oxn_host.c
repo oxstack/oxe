@@ -27,6 +27,7 @@
 #include "oxn_attn_check.h"
 #include "oxn_dsa_check.h"
 #include "oxn_vtcm_draft_check.h"
+#include "oxn_nemo_gdp_check.h"
 #include "oxn_host.h"
 
 #define RPCMEM_HEAP_ID_SYSTEM_ 25
@@ -329,6 +330,7 @@ static int raw_cmd(struct oxn_host * h, int si, uint32_t op, const uint32_t * a,
         if (rsp->magic == OXN_MAGIC && rsp->op == op && (!rc || rc == e) &&
             ((e == OXN_E_BAD_OP && op != OXN_OP_MMAP && op != OXN_OP_MUNMAP && op != OXN_OP_RESMODE) ||
              (op == OXN_OP_VTCM_DRAFT && e == OXN_E_VDRAFT_ARGS) ||
+             (op == OXN_OP_NEMO_GDP && e == OXN_E_NEMO_GDP_ARGS) ||
              (op == OXN_OP_K1 && e == OXN_E_K1_ARGS) ||
              (op == OXN_OP_DMATEST && e == OXN_E_DMATEST_ARGS) ||
              (op == OXN_OP_BATCH && e == OXN_E_BATCH_ARGS) ||
@@ -450,6 +452,21 @@ static int checked_cmd(struct oxn_host * h, int si, uint32_t op, const uint32_t 
             return fail(NULL, err, errlen, "local refusal: session %d oxn_vdraft_check 0x%08x detail %u: %s", si,
                         (unsigned) lc, (unsigned) detail, oxn_strerror(lc));
         }
+    }
+    if (op == OXN_OP_NEMO_GDP) {
+        if (na < OXN_GDP_NARGS) return fail(NULL, err, errlen, "NEMO_GDP: %d args, need %d", na, OXN_GDP_NARGS);
+        if (!(h->s[si].caps & OXN_CAP_NEMO_GDP))
+            return fail(NULL, err, errlen, "NEMO_GDP: missing OXN_CAP_NEMO_GDP capability");
+        uint32_t detail = 0;
+        int lc = oxn_nemo_gdp_check(a, h->s[si].sv, h->s[si].vtcm, &detail);
+        if (lc) {
+            return fail(NULL, err, errlen, "local refusal: session %d oxn_nemo_gdp_check 0x%08x detail %u: %s", si,
+                        (unsigned) lc, (unsigned) detail, oxn_strerror(lc));
+        }
+        if (h->s[si].bufs[a[OXN_GDP_STATE_OUT_SLOT]].borrowed_readonly)
+            return fail(NULL, err, errlen, "NEMO_GDP state_out is a read-only imported weight slot");
+        if (h->s[si].bufs[a[OXN_GDP_OUT_SLOT]].borrowed_readonly)
+            return fail(NULL, err, errlen, "NEMO_GDP out is a read-only imported weight slot");
     }
     if (op == OXN_OP_BATCH) {
         if (na < OXN_BATCH_NARGS) return fail(NULL, err, errlen, "BATCH: %d args, need %d", na, OXN_BATCH_NARGS);

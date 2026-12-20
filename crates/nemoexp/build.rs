@@ -1,5 +1,21 @@
 fn main() {
     use std::env::var;
+    if var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        println!("cargo:rerun-if-changed=csrc/nemo.metal");
+        println!("cargo:rerun-if-changed=csrc/nemo_metal.mm");
+        let out = std::path::PathBuf::from(var("OUT_DIR").unwrap());
+        let src = std::fs::read_to_string("csrc/nemo.metal").unwrap();
+        std::fs::write(out.join("nemo.inc"), format!(r#"R"msl({src})msl""#)).unwrap();
+        cc::Build::new()
+            .cpp(true)
+            .std("c++17")
+            .flag("-fobjc-arc")
+            .include(out)
+            .file("csrc/nemo_metal.mm")
+            .compile("nemo_metal");
+        println!("cargo:rustc-link-lib=framework=Metal");
+        println!("cargo:rustc-link-lib=framework=Foundation");
+    }
     println!("cargo:rustc-check-cfg=cfg(nemo_block_asm)");
     println!("cargo:rerun-if-changed=src/mxfp4_up.S");
     println!("cargo:rerun-if-changed=src/mxfp4_decode.S");

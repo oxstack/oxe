@@ -1475,6 +1475,189 @@ mod tests {
 
     #[test]
     #[cfg(target_arch = "aarch64")]
+    fn iq4xs_verify_all_widths_and_edges_bitwise() {
+        let mut s = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            s
+        };
+        for (k, nrows) in [
+            (256usize, 1usize),
+            (256, 3),
+            (512, 4),
+            (512, 7),
+            (2048, 12),
+            (4096, 8),
+        ] {
+            let nb = k / 256;
+            let rb = W::Iq4Xs.row_bytes(k);
+            let mut raw = vec![0u8; nrows * rb];
+            for b in &mut raw {
+                *b = (next() >> 56) as u8;
+            }
+            for r in 0..nrows {
+                for b in 0..nb {
+                    let off = r * rb + b * 136;
+                    let d = [0x0000u16, 0x8000, 0x0001, 0x8001, 0x3400, 0xb555, 0x7bff]
+                        [(r * 3 + b) % 7];
+                    raw[off..off + 2].copy_from_slice(&d.to_le_bytes());
+                }
+            }
+            let act_rb = kernels_sys::ActType::Q8K.bytes(k);
+            let mut acts = vec![0u8; 16 * act_rb];
+            for (t, chunk) in acts.chunks_exact_mut(act_rb).enumerate() {
+                let d = [0.0f32, -0.0f32, f32::from_bits(1), -0.125, 0.03125, 1.0][t % 6];
+                for b in 0..nb {
+                    chunk[b * 292..b * 292 + 4].copy_from_slice(&d.to_le_bytes());
+                    for byte in &mut chunk[b * 292 + 4..b * 292 + 260] {
+                        *byte = (next() >> 56) as u8;
+                    }
+                }
+            }
+            let mut want = vec![0f32; 16 * nrows];
+            for t in 0..16 {
+                for r in 0..nrows {
+                    // SAFETY: valid complete IQ4_XS row and Q8_K activation row.
+                    unsafe {
+                        oxf_vec_dot_iq4_xs_q8_K(
+                            k as c_int,
+                            want.as_mut_ptr().add(t * nrows + r),
+                            0,
+                            raw[r * rb..].as_ptr(),
+                            0,
+                            acts[t * act_rb..].as_ptr(),
+                            0,
+                            1,
+                        );
+                    }
+                }
+            }
+            for nl in 1..=4usize {
+                let mut got = vec![0f32; nl * nrows];
+                let vy: Vec<*const u8> = (0..nl).map(|t| acts[t * act_rb..].as_ptr()).collect();
+                let sp: Vec<*mut f32> = (0..nl)
+                    .map(|t| unsafe { got.as_mut_ptr().add(t * nrows) })
+                    .collect();
+                // SAFETY: complete IQ4_XS rows, nl Q8_K activations, disjoint outputs.
+                unsafe {
+                    pf_expert_iq4xs_vl(
+                        k as i64,
+                        raw.as_ptr(),
+                        nrows as i64,
+                        vy.as_ptr(),
+                        sp.as_ptr(),
+                        nl as c_int,
+                    );
+                }
+                for i in 0..nl * nrows {
+                    assert_eq!(
+                        got[i].to_bits(),
+                        want[i].to_bits(),
+                        "vl mismatch k={k} nrows={nrows} nl={nl} idx={i}"
+                    );
+                }
+            }
+            if nrows.is_multiple_of(4) {
+                let mut xc = vec![0i8; 2 * k * 8];
+                let mut xd = vec![0f32; 2 * nb * 8];
+                let mut scratch = vec![
+                    0u32;
+                    unsafe { pf_expert_iq4xs_scratch(k as i64, nrows as i64) }
+                        .div_ceil(4)
+                ];
+                for m in 1..=16usize {
+                    let ng = m.div_ceil(8);
+                    for g in 0..ng {
+                        let n = (m - g * 8).min(8);
+                        let vy: [*const u8; 8] = std::array::from_fn(|j| {
+                            if j < n {
+                                acts[(g * 8 + j) * act_rb..].as_ptr()
+                            } else {
+                                std::ptr::null()
+                            }
+                        });
+                        // SAFETY: packed buffer sized for 2 groups of 8.
+                        unsafe {
+                            pf_expert_pack_x8(
+                                k as i64,
+                                n as c_int,
+                                vy.as_ptr(),
+                                xc[g * k * 8..].as_mut_ptr(),
+                                xd[g * nb * 8..].as_mut_ptr(),
+                            );
+                        }
+                    }
+                    let mut got = vec![0f32; m * nrows];
+                    let sp: Vec<*mut f32> = (0..ng * 8)
+                        .map(|t| {
+                            if t < m {
+                                unsafe { got.as_mut_ptr().add(t * nrows) }
+                            } else {
+                                std::ptr::null_mut()
+                            }
+                        })
+                        .collect();
+                    // SAFETY: complete rows, packed inputs, and sized scratch.
+                    unsafe {
+                        pf_expert_iq4xs_rows(
+                            k as i64,
+                            raw.as_ptr(),
+                            nrows as i64,
+                            xc.as_ptr(),
+                            xd.as_ptr(),
+                            ng as i64,
+                            sp.as_ptr(),
+                            scratch.as_mut_ptr().cast(),
+                        );
+                    }
+                    for i in 0..m * nrows {
+                        assert_eq!(
+                            got[i].to_bits(),
+                            want[i].to_bits(),
+                            "rows mismatch k={k} nrows={nrows} m={m} idx={i}"
+                        );
+                    }
+                }
+                let mut got = vec![0xdead_beefu32; 16 * nrows];
+                let sp: Vec<*mut f32> = (0..16)
+                    .map(|t| {
+                        if matches!(t, 0 | 2 | 4 | 9 | 10) {
+                            unsafe { (got.as_mut_ptr() as *mut f32).add(t * nrows) }
+                        } else {
+                            std::ptr::null_mut()
+                        }
+                    })
+                    .collect();
+                // SAFETY: non-null entries point to disjoint rows of `got`.
+                unsafe {
+                    pf_expert_iq4xs_rows(
+                        k as i64,
+                        raw.as_ptr(),
+                        nrows as i64,
+                        xc.as_ptr(),
+                        xd.as_ptr(),
+                        2,
+                        sp.as_ptr(),
+                        scratch.as_mut_ptr().cast(),
+                    );
+                }
+                for t in 0..16 {
+                    for r in 0..nrows {
+                        if matches!(t, 0 | 2 | 4 | 9 | 10) {
+                            assert_eq!(got[t * nrows + r], want[t * nrows + r].to_bits());
+                        } else {
+                            assert_eq!(got[t * nrows + r], 0xdead_beef);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(target_arch = "aarch64")]
     fn lut4_transcode_and_kernels_match_ggml_exact() {
         let k = 512usize;
         let nb = k / 256;

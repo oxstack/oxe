@@ -243,6 +243,183 @@ fn decode_and_replay_bits() {
     same_bank(&scratch, &fresh);
 }
 
+#[cfg(feature = "npu-prefill")]
+#[test]
+fn decode_hvx_empty_base_and_speculative_path_consistency() {
+    let _guard = crate::hmx::TEST_LOCK.lock().unwrap();
+    let (w, base, deltas, gate) = fixture();
+    let s = crate::NANO;
+    let policy = crate::weights::HmxPolicy::configured();
+    let list = &[(0, "attn_q", 64, 64)];
+    let mut rt =
+        crate::hmx::HmxRuntime::open_with_caps(true, policy, list, oxn::CAP_NEMO_GDP).unwrap();
+    rt.gdp_hvx = true;
+    let slot = crate::hmx::Slot::new(rt, None, s).unwrap();
+    let layer = crate::hmx::Layer(&slot, 0).for_gdp(s).unwrap();
+    let mut stats = Stats::default();
+    let mut heads = Row::new();
+
+    // P1 #1: dirty scratch must be cleared when supplied base is empty.
+    let mut dirty = base.clone();
+    dirty.state.fill(f32::NAN);
+    dirty.conv.fill(123.0);
+    dirty.oldest = 2;
+    let mut fresh = Gdp::default();
+    let mut y_dirty = gate[..4].to_vec();
+    let mut y_fresh = gate[..4].to_vec();
+    let mut seed_dirty = Gdp::default();
+    let mut heads_fresh = Row::new();
+    dirty
+        .decode_hvx(
+            &w,
+            s,
+            &deltas[..4],
+            Some((&Gdp::default(), Some(&mut seed_dirty))),
+            Some(&y_dirty),
+            &mut heads,
+            layer,
+            &mut stats,
+        )
+        .unwrap();
+    scatter_heads(&heads, s, &mut y_dirty);
+    fresh
+        .decode_hvx(
+            &w,
+            s,
+            &deltas[..4],
+            None,
+            Some(&y_fresh),
+            &mut heads_fresh,
+            layer,
+            &mut stats,
+        )
+        .unwrap();
+    scatter_heads(&heads_fresh, s, &mut y_fresh);
+    for (a, b) in y_dirty.iter().zip(&y_fresh) {
+        same(a, b);
+    }
+    same_bank(&dirty, &fresh);
+
+    // P1 #2: plain token-by-token decode_hvx, multi-token verify (with & without prefix1),
+    // and rejected-prefix replay must execute the identical numerical path (bit-exact).
+    let mut plain_states = Vec::new();
+    let mut plain_outputs = Vec::new();
+    let mut cur = base.clone();
+    for t in 0..8 {
+        let mut y = gate[t..t + 1].to_vec();
+        cur.decode_hvx(
+            &w,
+            s,
+            &deltas[t..t + 1],
+            None,
+            Some(&y),
+            &mut heads,
+            layer,
+            &mut stats,
+        )
+        .unwrap();
+        scatter_heads(&heads, s, &mut y);
+        plain_outputs.push(y.pop().unwrap());
+        plain_states.push(cur.clone());
+    }
+
+    let mut scratch = Gdp::default();
+    let mut seed = Gdp::default();
+    let plan = crate::weights::Plan {
+        latin: None,
+        accelerator: None,
+        hmx_policy: blake3::hash(b"test"),
+        mixer_tile: 1,
+        hmx: None,
+        fleet: false,
+        checkpoint_fingerprint: [0; 32],
+        fingerprint: [0; 32],
+        blocks: vec![(
+            crate::descriptor::Block {
+                mixer: crate::descriptor::Mixer::Gdp,
+                ffn: crate::descriptor::Ffn::None,
+            },
+            w,
+        )],
+        root: Weights {
+            m: Default::default(),
+            v: Default::default(),
+            experts: Vec::new(),
+        },
+        bytes: 0,
+        dense: crate::weights::DenseQuantMode::Bf16,
+    };
+    let w_ref = &plan.blocks[0].1;
+    let journal: Journal = vec![deltas[..8]
+        .iter()
+        .map(|d| Delta {
+            raw: d.raw.clone(),
+            decay: d.decay.clone(),
+            beta: d.beta.clone(),
+        })
+        .collect()];
+    for b in 1..=8 {
+        for capture_prefix in [false, true] {
+            scratch.state.fill(f32::NAN);
+            scratch.conv.fill(f32::NAN);
+            scratch.oldest = 2;
+            seed = Gdp::default();
+            let mut y = gate[..b].to_vec();
+            let src = Some((&base, capture_prefix.then_some(&mut seed)));
+            scratch
+                .decode_hvx(
+                    w_ref,
+                    s,
+                    &deltas[..b],
+                    src,
+                    Some(&y),
+                    &mut heads,
+                    layer,
+                    &mut stats,
+                )
+                .unwrap();
+            scatter_heads(&heads, s, &mut y);
+            for (out, want) in y.iter().zip(&plain_outputs[..b]) {
+                same(out, want);
+            }
+            same_bank(&scratch, &plain_states[b - 1]);
+            if capture_prefix {
+                same_bank(&seed, &plain_states[0]);
+            }
+        }
+        // Replay from base (0..b) and from captured prefix1 (1..b).
+        let mut r_gdp = vec![Gdp::default()];
+        replay(
+            &plan,
+            s,
+            &mut r_gdp,
+            std::slice::from_ref(&base),
+            &journal,
+            &mut GdpScratch::default(),
+            0..b,
+            Some(&slot),
+            &mut stats,
+        )
+        .unwrap();
+        same_bank(&r_gdp[0], &plain_states[b - 1]);
+        if b > 1 {
+            replay(
+                &plan,
+                s,
+                &mut r_gdp,
+                std::slice::from_ref(&seed),
+                &journal,
+                &mut GdpScratch::default(),
+                1..b,
+                Some(&slot),
+                &mut stats,
+            )
+            .unwrap();
+            same_bank(&r_gdp[0], &plain_states[b - 1]);
+        }
+    }
+}
+
 #[test]
 #[ignore = "native release microbenchmark"]
 fn bench_decode_32_layers() {

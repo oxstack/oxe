@@ -239,7 +239,12 @@ impl Scratch {
         // Specialize the scale/reduction loop once per projection.
         match m {
             1 => self.project_rows::<1>(rate, w, cols),
+            2 => self.project_rows::<2>(rate, w, cols),
+            3 => self.project_rows::<3>(rate, w, cols),
             4 => self.project_rows::<4>(rate, w, cols),
+            5 => self.project_rows::<5>(rate, w, cols),
+            6 => self.project_rows::<6>(rate, w, cols),
+            7 => self.project_rows::<7>(rate, w, cols),
             8 => self.project_rows::<8>(rate, w, cols),
             _ => unreachable!("unsupported STQ batch"),
         }
@@ -268,6 +273,132 @@ impl Scratch {
                 self.q[k] = q.values;
             }
         }
+    }
+
+    #[cfg(all(nemo_asm, not(feature = "portable-stq")))]
+    fn fused_stq2<const M: usize>(&mut self, rate: Rate, up: &[u8], down: &[u8]) -> u64 {
+        const CHUNK_GROUPS: usize = 256;
+        let tiles = NANO.latent / 128;
+        let g_bytes = tiles * rate.tile();
+        let c_stride = tiles * (2 + rate.bytes());
+        let total_groups = NANO.hidden / 4;
+        self.prepare::<M>(NANO.latent);
+        let out = &mut self.outputs[..M * NANO.latent];
+        out.fill(0.);
+        let mut active = 0usize;
+        let mut g0 = 0usize;
+        if M <= 4 {
+            let mut batch = [sparse::SparseCol {
+                w_off: 0,
+                n: 0,
+                off: [0; 4],
+                val: [0.; 4],
+            }; 64];
+            while g0 < total_groups {
+                let g = (total_groups - g0).min(CHUNK_GROUPS);
+                let ch = g * 4;
+                let w_up = &up[g0 * g_bytes..][..g * g_bytes];
+                let h_buf = &mut self.rows[..M * ch];
+                kernel::multiply_with_stride::<M>(
+                    rate,
+                    w_up,
+                    NANO.latent,
+                    &self.q,
+                    &self.factors,
+                    h_buf,
+                    ch,
+                );
+                let mut nb = 0usize;
+                for j in 0..ch {
+                    let mut col = sparse::SparseCol {
+                        w_off: ((g0 * 4 + j) * c_stride) as u32,
+                        n: 0,
+                        off: [0; 4],
+                        val: [0.; 4],
+                    };
+                    let mut n = 0usize;
+                    for r in 0..M {
+                        let x = h_buf[r * ch + j];
+                        if x > 0. || x.is_nan() {
+                            let v = mxfp4::squared_relu(x);
+                            if v != 0. {
+                                col.off[n] = (r * NANO.latent * 4) as u16;
+                                col.val[n] = v;
+                                n += 1;
+                            }
+                        }
+                    }
+                    if n != 0 {
+                        col.n = n as u32;
+                        active += n;
+                        batch[nb] = col;
+                        nb += 1;
+                        if nb == batch.len() {
+                            sparse::flush_batch(rate, down, &batch[..nb], out, tiles);
+                            nb = 0;
+                        }
+                    }
+                }
+                sparse::flush_batch(rate, down, &batch[..nb], out, tiles);
+                g0 += g;
+            }
+        } else {
+            let mut batch = [sparse::SparseCol8 {
+                w_off: 0,
+                n: 0,
+                off: [0; 8],
+                val: [0.; 8],
+            }; 64];
+            while g0 < total_groups {
+                let g = (total_groups - g0).min(CHUNK_GROUPS);
+                let ch = g * 4;
+                let w_up = &up[g0 * g_bytes..][..g * g_bytes];
+                let h_buf = &mut self.rows[..M * ch];
+                kernel::multiply_with_stride::<M>(
+                    rate,
+                    w_up,
+                    NANO.latent,
+                    &self.q,
+                    &self.factors,
+                    h_buf,
+                    ch,
+                );
+                let mut nb = 0usize;
+                for j in 0..ch {
+                    let mut col = sparse::SparseCol8 {
+                        w_off: ((g0 * 4 + j) * c_stride) as u32,
+                        n: 0,
+                        off: [0; 8],
+                        val: [0.; 8],
+                    };
+                    let mut n = 0usize;
+                    for r in 0..M {
+                        let x = h_buf[r * ch + j];
+                        if x > 0. || x.is_nan() {
+                            let v = mxfp4::squared_relu(x);
+                            if v != 0. {
+                                col.off[n] = (r * NANO.latent * 4) as u16;
+                                col.val[n] = v;
+                                n += 1;
+                            }
+                        }
+                    }
+                    if n != 0 {
+                        col.n = n as u32;
+                        active += n;
+                        batch[nb] = col;
+                        nb += 1;
+                        if nb == batch.len() {
+                            sparse::flush_batch8(rate, down, &batch[..nb], out, tiles);
+                            nb = 0;
+                        }
+                    }
+                }
+                sparse::flush_batch8(rate, down, &batch[..nb], out, tiles);
+                g0 += g;
+            }
+        }
+        (M * NANO.hidden - active) as u64
     }
 
     fn multiply<const M: usize>(
@@ -758,11 +889,8 @@ struct Worker {
 impl Worker {
     fn run(&mut self, rate: Rate, w: &[u8], ranks: &[usize], x: &[crate::Row]) {
         let (up, down) = w.split_at(w.len() / 2);
-        let m = match ranks.len() {
-            1 => 1,
-            2..=4 => 4,
-            _ => 8,
-        };
+        let m = ranks.len();
+        debug_assert!((1..=8).contains(&m));
         let s = &mut self.panel;
         for (dst, &rank) in s
             .rows
@@ -773,9 +901,23 @@ impl Worker {
         {
             dst.copy_from_slice(&x[rank / 10]);
         }
-        s.rows[ranks.len() * NANO.latent..m * NANO.latent].fill(0.);
+        #[cfg(all(nemo_asm, not(feature = "portable-stq")))]
+        if !s.outputs.is_empty() && std::arch::is_aarch64_feature_detected!("dotprod") {
+            self.zeros = match m {
+                1 => s.fused_stq2::<1>(rate, up, down),
+                2 => s.fused_stq2::<2>(rate, up, down),
+                3 => s.fused_stq2::<3>(rate, up, down),
+                4 => s.fused_stq2::<4>(rate, up, down),
+                5 => s.fused_stq2::<5>(rate, up, down),
+                6 => s.fused_stq2::<6>(rate, up, down),
+                7 => s.fused_stq2::<7>(rate, up, down),
+                8 => s.fused_stq2::<8>(rate, up, down),
+                _ => unreachable!("unsupported STQ batch"),
+            };
+            return;
+        }
         s.project(rate, up, NANO.latent, m);
-        let h = &mut s.rows[..ranks.len() * NANO.hidden];
+        let h = &mut s.rows[..m * NANO.hidden];
         for v in &mut *h {
             *v = mxfp4::squared_relu(*v);
         }
@@ -784,7 +926,7 @@ impl Worker {
             s.project(rate, down, NANO.hidden, m);
             zeros as u64
         } else {
-            sparse::project(rate, down, h, &mut s.outputs[..ranks.len() * NANO.latent])
+            sparse::project(rate, down, h, &mut s.outputs[..m * NANO.latent])
         };
     }
 }

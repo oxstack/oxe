@@ -262,6 +262,7 @@ SRCS=(
   oxn_hmx_dsa
   oxn_vtcm_draft
   oxn_nemo_mxfp4
+  oxn_nemo_gdp
 )
 
 OBJS=()

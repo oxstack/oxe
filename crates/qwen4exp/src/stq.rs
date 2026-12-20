@@ -339,11 +339,7 @@ fn panels(m: usize, mut visit: impl FnMut(usize, usize)) {
     }
     let mut start = 0;
     while start < m {
-        let width = match m - start {
-            8.. => 8,
-            4.. => 4,
-            _ => 1,
-        };
+        let width = (m - start).min(8);
         visit(start, width);
         start += width;
     }
@@ -393,7 +389,12 @@ impl Scratch {
         for (i, group) in w.chunks_exact(cols / 128 * rate.tile()).enumerate() {
             panels(m, |start, width| match width {
                 1 => self.group::<1, REF, PAIRED>(rate, group, cols, i, start, width),
+                2 => self.group::<2, REF, PAIRED>(rate, group, cols, i, start, width),
+                3 => self.group::<3, REF, PAIRED>(rate, group, cols, i, start, width),
                 4 => self.group::<4, REF, PAIRED>(rate, group, cols, i, start, width),
+                5 => self.group::<5, REF, PAIRED>(rate, group, cols, i, start, width),
+                6 => self.group::<6, REF, PAIRED>(rate, group, cols, i, start, width),
+                7 => self.group::<7, REF, PAIRED>(rate, group, cols, i, start, width),
                 8 => self.group::<8, REF, PAIRED>(rate, group, cols, i, start, width),
                 _ => self.group::<MAX_BATCH, true, PAIRED>(rate, group, cols, i, start, width),
             });
@@ -443,7 +444,7 @@ impl Scratch {
             for (b, block) in tile[8..].chunks_exact(rate.bytes()).enumerate() {
                 let mut dots = [[0; 4]; M];
                 let offset = (j * 4 + b) * width;
-                if REF {
+                if REF || !matches!(width, 1 | 4 | 8) {
                     kernel::reference(rate, block, &q[offset..][..width], &mut dots[..width])
                 } else {
                     dot(rate, block, &q[offset..][..width], &mut dots[..width])

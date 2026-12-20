@@ -41,6 +41,7 @@
 #include "oxn_hmx_dsa.h"
 #include "oxn_vtcm_draft.h"
 #include "oxn_nemo_mxfp4.h"
+#include "oxn_nemo_gdp.h"
 #include "../common/oxn_native_check.h"
 #include "../common/oxn_moe_check.h"
 #include "../common/oxn_hc_check.h"
@@ -49,6 +50,7 @@
 #include "../common/oxn_dsa_check.h"
 #include "../common/oxn_vtcm_draft_check.h"
 #include "../common/oxn_nemo_mxfp4_check.h"
+#include "../common/oxn_nemo_gdp_check.h"
 
 #define EXPORT __attribute__((visibility("default")))
 
@@ -507,6 +509,64 @@ static int op_vtcm_draft(const struct oxn_cmd * c, struct oxn_rsp * r, int * use
         default:
             return fail(r, OXN_E_VDRAFT_ARGS, sub);
     }
+}
+
+static int op_nemo_gdp(const struct oxn_cmd * c, struct oxn_rsp * r) {
+    if (!g.started) return fail(r, OXN_E_NOT_STARTED, 0);
+    if (!g.res.rctx || !g.res.vtcm || !g.dq) return fail(r, OXN_E_RES_NOT_HELD, 0);
+
+    struct oxn_slot_view sv[OXN_MAX_SLOTS];
+    for (int i = 0; i < OXN_MAX_SLOTS; i++) sv[i].bytes = g.slot[i].bytes;
+    uint32_t detail = 0;
+    int e = oxn_nemo_gdp_check(c->a, sv, g.res.vtcm_bytes, &detail);
+    if (e) return fail(r, e, detail);
+
+    const float * mixed_ddr =
+        (const float *)(uintptr_t)(g.slot[c->a[OXN_GDP_MIXED_SLOT]].va + c->a[OXN_GDP_MIXED_OFF]);
+    const float * alpha_ddr =
+        (const float *)(uintptr_t)(g.slot[c->a[OXN_GDP_AB_SLOT]].va + c->a[OXN_GDP_ALPHA_OFF]);
+    const float * beta_ddr =
+        (const float *)(uintptr_t)(g.slot[c->a[OXN_GDP_AB_SLOT]].va + c->a[OXN_GDP_BETA_OFF]);
+    const float * si_ddr =
+        (const float *)(uintptr_t)(g.slot[c->a[OXN_GDP_STATE_IN_SLOT]].va + c->a[OXN_GDP_STATE_IN_OFF]);
+    float * so_ddr =
+        (float *)(uintptr_t)(g.slot[c->a[OXN_GDP_STATE_OUT_SLOT]].va + c->a[OXN_GDP_STATE_OUT_OFF]);
+    float * out_ddr =
+        (float *)(uintptr_t)(g.slot[c->a[OXN_GDP_OUT_SLOT]].va + c->a[OXN_GDP_OUT_OFF]);
+
+    const uint32_t T     = c->a[OXN_GDP_T_H] & 0xffffu;
+    const uint32_t H     = c->a[OXN_GDP_T_H] >> 16;
+    const uint32_t DK    = c->a[OXN_GDP_DK_DV] & 0xffffu;
+    const uint32_t DV    = c->a[OXN_GDP_DK_DV] >> 16;
+    const uint32_t flags = c->a[OXN_GDP_FLAGS];
+
+    uint64_t q0 = HAP_perf_get_qtimer_count();
+    if (g.perop) {
+        uint32_t d2 = 0;
+        int pe = oxn_res_op_begin(&g.res, &d2);
+        if (pe) return fail(r, pe, d2);
+    }
+    struct oxn_nemo_gdp_stats st;
+    int rc = oxn_nemo_gdp_run(g.res.vtcm, g.res.vtcm_bytes, g.dq, &g.pool,
+                              mixed_ddr, alpha_ddr, beta_ddr, si_ddr, so_ddr, out_ddr,
+                              T, H, DK, DV, flags, &st);
+    if (g.perop) oxn_res_op_end(&g.res);
+    uint64_t q1 = HAP_perf_get_qtimer_count();
+    if (rc) return fail(r, OXN_E_NEMO_GDP_KERNEL, (uint32_t)rc);
+
+    r->v[0]  = (uint32_t)st.pcycles;
+    r->v[1]  = (uint32_t)(st.pcycles >> 32);
+    r->v[2]  = (uint32_t)st.wait_pcycles;
+    r->v[3]  = (uint32_t)(st.wait_pcycles >> 32);
+    r->v[4]  = (uint32_t)HAP_perf_qtimer_count_to_us(q1 - q0);
+    r->v[5]  = st.chunk_t;
+    r->v[6]  = st.nchunks;
+    r->v[7]  = st.nw;
+    r->v[8]  = st.vtcm_used;
+    r->v[9]  = (uint32_t)st.compute_pcycles;
+    r->v[10] = (uint32_t)(st.compute_pcycles >> 32);
+    r->v[11] = 0u;
+    return 0;
 }
 
 static int op_attn(const struct oxn_cmd * c, struct oxn_rsp * r) {
@@ -1215,6 +1275,7 @@ static __attribute__((noinline)) int op_stream(const struct oxn_cmd *c, struct o
             case OXN_OP_ATTN: g.vdraft_loaded = 0; g.vdraft_crc = 0; rsp.status = op_attn(&cmd, &rsp); break;
             case OXN_OP_DSA: g.vdraft_loaded = 0; g.vdraft_crc = 0; rsp.status = op_dsa(&cmd, &rsp); break;
             case OXN_OP_NEMO_MXFP4_MOE: g.vdraft_loaded = 0; g.vdraft_crc = 0; rsp.status = op_nemo_mxfp4_moe(&cmd, &rsp); break;
+            case OXN_OP_NEMO_GDP: g.vdraft_loaded = 0; g.vdraft_crc = 0; rsp.status = op_nemo_gdp(&cmd, &rsp); break;
             default: rsp.status = OXN_E_BAD_OP;
         }
         if (g.dq) { dma_queue_flush(g.dq); dmwait(); }
@@ -1272,6 +1333,7 @@ static int do_cmd(oxn_remote_arg * pra) {
         case OXN_OP_DSA:          g.vdraft_loaded = 0; g.vdraft_crc = 0; rc = op_dsa(c, r); used_dma = 1; break;
         case OXN_OP_VTCM_DRAFT:   rc = op_vtcm_draft(c, r, &used_dma); break;
         case OXN_OP_NEMO_MXFP4_MOE: g.vdraft_loaded = 0; g.vdraft_crc = 0; rc = op_nemo_mxfp4_moe(c, r); used_dma = 1; break;
+        case OXN_OP_NEMO_GDP:     g.vdraft_loaded = 0; g.vdraft_crc = 0; rc = op_nemo_gdp(c, r); used_dma = 1; break;
         case OXN_OP_DMATEST: g.vdraft_loaded = 0; g.vdraft_crc = 0; rc = op_dmatest(c, r); used_dma = 1; break;
         case OXN_OP_POWER:  rc = op_power(c, r); break;
         case OXN_OP_RESMODE: rc = op_resmode(c, r); break;
