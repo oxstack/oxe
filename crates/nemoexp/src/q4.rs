@@ -7,6 +7,8 @@ use crate::{
 use half::bf16;
 use rayon::prelude::*;
 
+#[cfg(target_arch = "x86_64")]
+mod avx2;
 #[cfg(target_arch = "aarch64")]
 mod i8mm;
 
@@ -165,17 +167,12 @@ impl<const B: usize> Inputs<'_, B> {
                 (b, b[2..].try_into().unwrap())
             };
             let d = bf16::from_le_bytes([s[0], s[1]]).to_f32();
-            // Expand once per weight block, then reuse across all lanes.
-            let signed = std::array::from_fn::<_, 32, _>(|i| {
-                let b = codes[i % 16];
-                (if i < 16 { b & 15 } else { b >> 4 }) as i8 - 8
-            });
             for (sum, x) in sums.iter_mut().zip(self.0) {
-                let dot: i32 = signed
-                    .iter()
-                    .zip(x[j].values)
-                    .map(|(&a, b)| i32::from(a) * i32::from(b))
-                    .sum();
+                let mut dot = 0;
+                for (i, &b) in codes.iter().enumerate() {
+                    dot += (i32::from(b & 15) - 8) * i32::from(x[j].values[i])
+                        + (i32::from(b >> 4) - 8) * i32::from(x[j].values[i + 16]);
+                }
                 *sum += dot as f32 * (d * x[j].scale);
             }
         }
@@ -355,6 +352,10 @@ impl DraftPanels {
         let k = w.len() / (BYTES * rows);
         let x = &self.blocks[..b * k];
         self.flat.resize(b * rows, 0.);
+        #[cfg(target_arch = "x86_64")]
+        if avx2::project(x, k, w, &mut self.flat) {
+            return self.transpose(out);
+        }
         #[cfg(target_arch = "aarch64")]
         if std::arch::is_aarch64_feature_detected!("i8mm") {
             match b {

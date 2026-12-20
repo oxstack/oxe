@@ -29,7 +29,7 @@ OXE_NEMO_DFLASH_QUANT=q4_had OXE_NEMO_DFLASH_VOCAB=65536 \
   oxe serve --model "$NANO" --draft-model "$DRAFT" --spec-type tree-dflash2
 ```
 
-Signed Hadamard Q4 uses 18 bytes per 32 weights instead of 34 for the five layers. The tap mixer and selector stay Q8. The shortlist uses the first N Tekken IDs and the resident head's existing quantization, including Q5. Either option can change draft acceptance. Neither changes the target vocabulary, target weights or sampling rule. Measure acceptance, expert misses, peak memory and end-to-end speed on the intended hardware before choosing either option.
+Signed Hadamard Q4 uses 18 bytes per 32 weights instead of 34 for the five layers. The tap mixer and selector stay Q8. The draft uses the same four-row layout on ARM64 and x86-64. ARM64 dispatches to I8MM or SDOT where available. The x86-64 draft uses AVX2 when available and otherwise falls back to scalar arithmetic. The shortlist uses the first N Tekken IDs and the resident head's existing quantization, including Q5. Either option can change draft acceptance. Neither changes the target vocabulary, target weights or sampling rule. Measure acceptance, expert misses, peak memory and end-to-end speed on the intended hardware before choosing either option.
 
 ## Memory and persistence
 

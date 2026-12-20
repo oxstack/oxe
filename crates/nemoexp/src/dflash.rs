@@ -375,6 +375,11 @@ impl Draft {
             w.y[..n]
                 .par_iter_mut()
                 .zip(&mut w.scores)
+                .with_min_len(if self.g.d * (pos + BLOCK) < 4096 {
+                    n
+                } else {
+                    1
+                })
                 .enumerate()
                 .for_each(|(b, (out, scores))| {
                     let start = if i == 4 {
@@ -394,6 +399,7 @@ impl Draft {
             w.gate[..n]
                 .par_iter_mut()
                 .zip(&w.up)
+                .with_min_len(if self.g.d < 256 { n } else { 1 })
                 .for_each(|(gate, up)| {
                     for (a, b) in gate.iter_mut().zip(up) {
                         *a = *a / (1. + (-*a).exp()) * b;
