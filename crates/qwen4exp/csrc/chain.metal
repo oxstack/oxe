@@ -140,6 +140,25 @@ kernel void expert_scores(device const float4 *x,device const float4 *w,device f
         if(!lane) scores[p.y*256+p.x*8+i]=f;
     }
 }
+// Prefill shares each FP32 router weight across four tokens. Keep the
+// same lane ownership, dot order and final reduction as expert_scores.
+kernel void expert_scores4(device const float4 *x,device const float4 *w,device float *scores,
+                           constant uint &rows,uint2 p [[threadgroup_position_in_grid]],
+                           uint lane [[thread_index_in_simdgroup]]) {
+    float sum[4][4]={};
+    for(uint j=lane;j<512;j+=32) {
+        float4 a[4];
+        for(uint t=0;t<4;++t) a[t]=x[min(p.y*4+t,rows-1)*512+j];
+        for(uint i=0;i<4;++i) {
+            float4 b=w[(p.x*4+i)*512+j];
+            for(uint t=0;t<4;++t) sum[t][i]+=dot(a[t],b);
+        }
+    }
+    for(uint t=0;t<4 && p.y*4+t<rows;++t) for(uint i=0;i<4;++i) {
+        float f=simd_sum(sum[t][i]);
+        if(!lane) scores[(p.y*4+t)*256+p.x*4+i]=f;
+    }
+}
 // Both routing paths use the same tie break, mass and reduction order.
 inline void expert_top8(device const float *scores,uint row,uint lane,thread Pick *best8) {
     float s[8];
