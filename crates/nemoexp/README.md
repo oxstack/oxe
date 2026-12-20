@@ -1,5 +1,7 @@
 # NemoChonk Nano preview
 
+For the experimental macOS sparse attention path, see [Metal DSA verification and synthetic benchmarks](METAL_DSA.md).
+
 For in-process VTCM drafter training and evaluation, see [nemo_distill](../../docs/nemo-distill.md).
 
 This experimental CPU engine runs the text trunk and the native MTP layer.
