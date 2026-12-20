@@ -1051,6 +1051,10 @@ impl Backend for Emu {
         (self.moe_caps & CAP_VTCM_DRAFT) != 0
     }
 
+    fn supports_nemo_gdp(&mut self) -> bool {
+        (self.moe_caps & crate::CAP_NEMO_GDP) != 0
+    }
+
     fn supports_w8a8_xu8(&mut self) -> bool {
         self.moe_caps & crate::CAP_W8A8_XU8 != 0
     }
@@ -3125,6 +3129,275 @@ impl Backend for Emu {
             steps: total_steps,
             r: crate::DSA_R,
             c: crate::DSA_CK,
+            ..Default::default()
+        })
+    }
+
+    fn nemo_gdp(
+        &mut self,
+        session: usize,
+        p: &crate::NemoGdpParams,
+    ) -> Result<crate::NemoGdpStats, String> {
+        self.vdraft = None;
+        let t0 = Instant::now();
+        if (self.moe_caps & crate::CAP_NEMO_GDP) == 0 {
+            return Err("oxn: nemo_gdp unsupported by backend".into());
+        }
+        if session >= self.sessions.len() {
+            return Err(format!(
+                "NEMO_GDP_SESSION: session {session} out of range (have {})",
+                self.sessions.len()
+            ));
+        }
+        let _ = p.try_to_wire_args()?;
+        let t_len = p.t as usize;
+        let h_len = p.h as usize;
+        let dk = p.dk as usize;
+        let dv = p.dv as usize;
+        let state_bytes = h_len * dk * dv * 4;
+        if state_bytes as u64 > crate::NEMO_GDP_MAX_STATE_BYTES {
+            return Err(format!(
+                "NEMO_GDP_ARGS: state_bytes {state_bytes} exceeds limit"
+            ));
+        }
+        let vtcm_min = crate::nemo_gdp_vtcm_min_bytes(p.h, p.dk, p.dv);
+        if vtcm_min > self.vtcm_bytes() as u64 {
+            return Err(format!(
+                "NEMO_GDP_ARGS: vtcm {} < min {vtcm_min}",
+                self.vtcm_bytes()
+            ));
+        }
+        let tab = &self.sessions[session];
+        for (name, sl) in [
+            ("MIXED", p.mixed_slot),
+            ("AB", p.ab_slot),
+            ("STATE_IN", p.state_in_slot),
+            ("STATE_OUT", p.state_out_slot),
+            ("OUT", p.out_slot),
+        ] {
+            if sl as usize >= tab.len() {
+                return Err(format!("NEMO_GDP_ARGS: {name} slot {sl} not mapped"));
+            }
+        }
+        for (name, off) in [
+            ("mixed_off", p.mixed_off),
+            ("alpha_off", p.alpha_off),
+            ("beta_off", p.beta_off),
+            ("state_in_off", p.state_in_off),
+            ("state_out_off", p.state_out_off),
+            ("out_off", p.out_off),
+        ] {
+            if off & 127 != 0 {
+                return Err(format!("NEMO_GDP_ARGS: {name} {off} not 128B aligned"));
+            }
+        }
+        let align128 = |n: usize| (n + 127) & !127;
+        let mixed_bytes = t_len * h_len * (4 * dk + 3 * dv) * 4;
+        let alpha_bytes = align128(t_len * h_len * 4);
+        let beta_bytes = align128(t_len * 3 * h_len * 4);
+        let out_bytes = t_len * h_len * dv * 4;
+        let check_bounds = |name: &str, sl: u32, off: u32, len: usize| -> Result<(), String> {
+            let cap = tab[sl as usize].len;
+            if (off as u64) + (len as u64) > cap as u64 {
+                return Err(format!("NEMO_GDP_ARGS: {name} out of bounds"));
+            }
+            Ok(())
+        };
+        check_bounds("mixed", p.mixed_slot, p.mixed_off, mixed_bytes)?;
+        check_bounds("alpha", p.ab_slot, p.alpha_off, alpha_bytes)?;
+        check_bounds("beta", p.ab_slot, p.beta_off, beta_bytes)?;
+        check_bounds("state_in", p.state_in_slot, p.state_in_off, state_bytes)?;
+        check_bounds("state_out", p.state_out_slot, p.state_out_off, state_bytes)?;
+        check_bounds("out", p.out_slot, p.out_off, out_bytes)?;
+        let overlap = |s0: u32, o0: u32, l0: usize, s1: u32, o1: u32, l1: usize| {
+            s0 == s1
+                && (o0 as u64) < (o1 as u64) + (l1 as u64)
+                && (o1 as u64) < (o0 as u64) + (l0 as u64)
+        };
+        if overlap(
+            p.ab_slot,
+            p.alpha_off,
+            alpha_bytes,
+            p.ab_slot,
+            p.beta_off,
+            beta_bytes,
+        ) {
+            return Err("NEMO_GDP_ARGS: alpha overlaps beta".into());
+        }
+        let inplace = p.state_out_slot == p.state_in_slot && p.state_out_off == p.state_in_off;
+        if !inplace
+            && overlap(
+                p.state_out_slot,
+                p.state_out_off,
+                state_bytes,
+                p.state_in_slot,
+                p.state_in_off,
+                state_bytes,
+            )
+        {
+            return Err("NEMO_GDP_ARGS: partial state overlap".into());
+        }
+        if overlap(
+            p.state_out_slot,
+            p.state_out_off,
+            state_bytes,
+            p.mixed_slot,
+            p.mixed_off,
+            mixed_bytes,
+        ) || overlap(
+            p.state_out_slot,
+            p.state_out_off,
+            state_bytes,
+            p.ab_slot,
+            p.alpha_off,
+            alpha_bytes,
+        ) || overlap(
+            p.state_out_slot,
+            p.state_out_off,
+            state_bytes,
+            p.ab_slot,
+            p.beta_off,
+            beta_bytes,
+        ) || overlap(
+            p.out_slot,
+            p.out_off,
+            out_bytes,
+            p.mixed_slot,
+            p.mixed_off,
+            mixed_bytes,
+        ) || overlap(
+            p.out_slot,
+            p.out_off,
+            out_bytes,
+            p.ab_slot,
+            p.alpha_off,
+            alpha_bytes,
+        ) || overlap(
+            p.out_slot, p.out_off, out_bytes, p.ab_slot, p.beta_off, beta_bytes,
+        ) || overlap(
+            p.out_slot,
+            p.out_off,
+            out_bytes,
+            p.state_in_slot,
+            p.state_in_off,
+            state_bytes,
+        ) || overlap(
+            p.out_slot,
+            p.out_off,
+            out_bytes,
+            p.state_out_slot,
+            p.state_out_off,
+            state_bytes,
+        ) {
+            return Err("NEMO_GDP_ARGS: buffer overlap".into());
+        }
+
+        // Snapshot all inputs before mutating state_out or out (handles in-place cleanly).
+        let read_f32s = |sl: u32, off: u32, count: usize| -> Vec<f32> {
+            let b = &tab[sl as usize];
+            let mut out = vec![0f32; count];
+            // SAFETY: bounds checked above against b.len.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    b.ptr.add(off as usize),
+                    out.as_mut_ptr().cast::<u8>(),
+                    count * 4,
+                );
+            }
+            out
+        };
+        let n_tok = h_len * (4 * dk + 3 * dv);
+        let mixed = read_f32s(p.mixed_slot, p.mixed_off, t_len * n_tok);
+        let alpha = read_f32s(p.ab_slot, p.alpha_off, t_len * h_len);
+        let beta = read_f32s(p.ab_slot, p.beta_off, t_len * 3 * h_len);
+        let mut state = read_f32s(p.state_in_slot, p.state_in_off, h_len * dk * dv);
+        let mut out = vec![0f32; t_len * h_len * dv];
+
+        let pre_norm = (p.flags & crate::NEMO_GDP_F_PRE_NORM) != 0;
+        let out_thd = (p.flags & crate::NEMO_GDP_F_OUT_THD) != 0;
+        let inv_dk = (dk as f32).sqrt().recip();
+        let map = [1usize, 2, 3, 0];
+        let mut keys = vec![0f32; 4 * dk];
+        let mut acc = vec![0f32; dv];
+        let mut diff = vec![0f32; dv];
+
+        for h in 0..h_len {
+            let sh = &mut state[h * dk * dv..(h + 1) * dk * dv];
+            for t in 0..t_len {
+                let qk = &mixed[t * n_tok..][..4 * h_len * dk];
+                let val = &mixed[t * n_tok + 4 * h_len * dk..][..3 * h_len * dv];
+                for (i, &stripe) in map.iter().enumerate() {
+                    let src = &qk[(stripe * h_len + h) * dk..][..dk];
+                    let dst = &mut keys[i * dk..(i + 1) * dk];
+                    if pre_norm {
+                        dst.copy_from_slice(src);
+                    } else {
+                        let sum: f32 = src.iter().map(|x| x * x).sum();
+                        let r = (sum + 1e-6f32).sqrt().recip();
+                        for (d, &x) in dst.iter_mut().zip(src) {
+                            *d = x * r;
+                        }
+                    }
+                }
+                let a = alpha[t * h_len + h];
+                acc.fill(-0.0);
+                for (k, &kk) in keys[..dk].iter().enumerate() {
+                    let row = &mut sh[k * dv..(k + 1) * dv];
+                    for (x, y) in row.iter_mut().zip(&mut acc) {
+                        *x *= a;
+                        *y += *x * kk;
+                    }
+                }
+                for i in 0..3 {
+                    let vi = &val[(i * h_len + h) * dv..][..dv];
+                    let bi = beta[t * 3 * h_len + i * h_len + h];
+                    for ((d, &v), &pred) in diff.iter_mut().zip(vi).zip(&acc) {
+                        *d = (v - pred) * bi;
+                    }
+                    acc.fill(-0.0);
+                    for k in 0..dk {
+                        let kk = keys[i * dk + k];
+                        let qn = keys[(i + 1) * dk + k];
+                        let row = &mut sh[k * dv..(k + 1) * dv];
+                        for ((x, y), &d) in row.iter_mut().zip(&mut acc).zip(&diff) {
+                            *x += d * kk;
+                            *y += *x * qn;
+                        }
+                    }
+                }
+                let dst = if out_thd {
+                    &mut out[(t * h_len + h) * dv..][..dv]
+                } else {
+                    &mut out[(h * t_len + t) * dv..][..dv]
+                };
+                for (d, &v) in dst.iter_mut().zip(&acc) {
+                    *d = v * inv_dk;
+                }
+            }
+        }
+
+        let so_buf = &self.sessions[session][p.state_out_slot as usize];
+        let o_buf = &self.sessions[session][p.out_slot as usize];
+        // SAFETY: bounds, non-readonly, and non-overlap verified above.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                state.as_ptr().cast::<u8>(),
+                so_buf.ptr.add(p.state_out_off as usize),
+                state_bytes,
+            );
+            std::ptr::copy_nonoverlapping(
+                out.as_ptr().cast::<u8>(),
+                o_buf.ptr.add(p.out_off as usize),
+                out_bytes,
+            );
+        }
+
+        Ok(crate::NemoGdpStats {
+            wall_s: t0.elapsed().as_secs_f64(),
+            chunk_t: p.t.min(48),
+            nchunks: p.t.div_ceil(p.t.min(48)),
+            nw: 1,
+            vtcm_used: vtcm_min as u32,
             ..Default::default()
         })
     }
@@ -8071,5 +8344,124 @@ mod tests {
         emu.vtcm_draft_reset_kv(0).unwrap();
         assert_eq!(step(&mut emu, 1, 3).kv_pos, 1);
         emu.vtcm_draft_rewind_kv(0, 0).unwrap();
+    }
+
+    #[test]
+    fn nemo_gdp_emu_matches_reference_and_rejects_bad_args() {
+        let mut emu = Emu::with_moe_caps(8 << 20, 1, crate::CAP_NEMO_GDP);
+        assert!(emu.supports_nemo_gdp());
+        let (t, h, dk, dv) = (5usize, 3usize, 64usize, 32usize);
+        let n_tok = h * (4 * dk + 3 * dv);
+        let a128 = |n: usize| (n + 127) & !127;
+        let off_mixed = 0usize;
+        let off_alpha = a128(t * n_tok * 4);
+        let off_beta = off_alpha + a128(t * h * 4);
+        let off_si = off_beta + a128(t * 3 * h * 4);
+        let off_so = off_si + a128(h * dk * dv * 4);
+        let off_out = off_so + a128(h * dk * dv * 4);
+        let total = (off_out + a128(t * h * dv * 4)).next_multiple_of(4096);
+        let buf = emu.alloc(0, total).unwrap();
+        let mut seed = 42u32;
+        let mut rng = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            ((seed >> 8) as f32) / (1u32 << 24) as f32 - 0.5
+        };
+        let mixed: Vec<f32> = (0..t * n_tok).map(|_| rng()).collect();
+        let alpha: Vec<f32> = (0..t * h).map(|_| 0.9 + 0.05 * rng()).collect();
+        let beta: Vec<f32> = (0..t * 3 * h).map(|_| 0.5 + 0.4 * rng()).collect();
+        let state_in: Vec<f32> = (0..h * dk * dv).map(|_| rng() * 0.1).collect();
+        unsafe {
+            let write_f = |off: usize, v: &[f32]| {
+                std::ptr::copy_nonoverlapping(
+                    v.as_ptr().cast::<u8>(),
+                    buf.ptr.add(off),
+                    v.len() * 4,
+                );
+            };
+            write_f(off_mixed, &mixed);
+            write_f(off_alpha, &alpha);
+            write_f(off_beta, &beta);
+            write_f(off_si, &state_in);
+        }
+        let p = crate::NemoGdpParams {
+            mixed_slot: buf.slot,
+            mixed_off: off_mixed as u32,
+            ab_slot: buf.slot,
+            alpha_off: off_alpha as u32,
+            beta_off: off_beta as u32,
+            state_in_slot: buf.slot,
+            state_in_off: off_si as u32,
+            state_out_slot: buf.slot,
+            state_out_off: off_so as u32,
+            out_slot: buf.slot,
+            out_off: off_out as u32,
+            t: t as u32,
+            h: h as u32,
+            dk: dk as u32,
+            dv: dv as u32,
+            flags: 0,
+        };
+        emu.nemo_gdp(0, &p).unwrap();
+        let mut out_htd = vec![0f32; t * h * dv];
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                buf.ptr.add(off_out),
+                out_htd.as_mut_ptr().cast::<u8>(),
+                out_htd.len() * 4,
+            );
+        }
+        let mut p_thd = p;
+        p_thd.flags = crate::NEMO_GDP_F_OUT_THD;
+        emu.nemo_gdp(0, &p_thd).unwrap();
+        let mut out_thd = vec![0f32; t * h * dv];
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                buf.ptr.add(off_out),
+                out_thd.as_mut_ptr().cast::<u8>(),
+                out_thd.len() * 4,
+            );
+        }
+        for hi in 0..h {
+            for ti in 0..t {
+                assert_eq!(
+                    &out_htd[(hi * t + ti) * dv..][..dv],
+                    &out_thd[(ti * h + hi) * dv..][..dv]
+                );
+            }
+        }
+        // In-place update must match out-of-place state identically.
+        let mut state_oop = vec![0f32; h * dk * dv];
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                buf.ptr.add(off_so),
+                state_oop.as_mut_ptr().cast::<u8>(),
+                state_oop.len() * 4,
+            );
+        }
+        let mut p_ip = p;
+        p_ip.state_out_off = off_si as u32;
+        emu.nemo_gdp(0, &p_ip).unwrap();
+        let mut state_ip = vec![0f32; h * dk * dv];
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                buf.ptr.add(off_si),
+                state_ip.as_mut_ptr().cast::<u8>(),
+                state_ip.len() * 4,
+            );
+        }
+        assert_eq!(state_ip, state_oop);
+        // Reject bad flags, misalignment, partial overlap, and missing cap.
+        let mut bad = p;
+        bad.flags = 0x80;
+        assert!(emu.nemo_gdp(0, &bad).is_err());
+        let mut bad = p;
+        bad.mixed_off = 4;
+        assert!(emu.nemo_gdp(0, &bad).is_err());
+        let mut bad = p;
+        bad.state_out_off = (off_si + 128) as u32;
+        assert!(emu.nemo_gdp(0, &bad).is_err());
+        let mut nocap = Emu::with_moe_caps(8 << 20, 1, 0);
+        assert!(!nocap.supports_nemo_gdp());
+        assert!(nocap.nemo_gdp(0, &p).is_err());
     }
 }

@@ -683,7 +683,7 @@ impl Gdp {
                 }
             });
         stats.gdp_glue_ns += start.elapsed().as_nanos();
-        self.flat_scan(w, s, scratch, &alpha, &beta, stats);
+        self.flat_scan(w, s, scratch, &alpha, &beta, layer.for_gdp(s), stats)?;
         let start = Instant::now();
         let scales = &w.v["ssm_norm"];
         scratch
@@ -707,6 +707,7 @@ impl Gdp {
         stats.gdp_proj_ns += start.elapsed().as_nanos();
         Ok(())
     }
+    #[allow(clippy::too_many_arguments)]
     fn flat_scan(
         &mut self,
         w: &Weights,
@@ -714,8 +715,9 @@ impl Gdp {
         buf: &mut GdpScratch,
         alpha: &Batch,
         beta: &Batch,
+        #[cfg(feature = "npu-prefill")] gdp_hvx: Option<crate::hmx::Layer<'_>>,
         stats: &mut Stats,
-    ) {
+    ) -> Result<()> {
         let start = Instant::now();
         let rows = alpha.len();
         let n = s.heads * (4 * s.dk + 3 * s.dv);
@@ -744,8 +746,114 @@ impl Gdp {
         stats.gdp_conv_ns += start.elapsed().as_nanos();
         let start = Instant::now();
         buf.heads.resize(s.heads * s.dv * rows, 0.);
+        #[cfg(feature = "npu-prefill")]
+        if let Some(layer) = gdp_hvx {
+            let a_refs: Vec<&[f32]> = alpha.iter().map(Vec::as_slice).collect();
+            let b_refs: Vec<&[f32]> = beta.iter().map(Vec::as_slice).collect();
+            layer.gdp_scan(
+                s,
+                rows,
+                &buf.mixed,
+                &a_refs,
+                &b_refs,
+                None,
+                &mut self.state,
+                &mut buf.heads,
+                false,
+                stats,
+            )?;
+            return Ok(());
+        }
         scan(s, &mut self.state, &mut buf.heads, &buf.mixed, alpha, beta);
         stats.gdp_scan_ns += start.elapsed().as_nanos();
+        Ok(())
+    }
+
+    #[cfg(feature = "npu-prefill")]
+    #[allow(clippy::too_many_arguments)]
+    fn decode_hvx(
+        &mut self,
+        w: &Weights,
+        s: Shape,
+        deltas: &[Delta],
+        base: Option<&Gdp>,
+        gate: Option<&[Row]>,
+        heads: &mut Row,
+        layer: crate::hmx::Layer<'_>,
+        stats: &mut Stats,
+    ) -> Result<()> {
+        if deltas.is_empty() {
+            return Ok(());
+        }
+        let n = deltas[0].raw.len();
+        let base = base.filter(|g| !g.state.is_empty());
+        if base.is_none() && self.state.is_empty() {
+            self.conv.clear();
+            self.oldest = 0;
+        }
+        self.conv.resize(3 * n, 0.);
+        self.state.resize(s.heads * s.dk * s.dv, 0.);
+        let kernel = &w.v["ssm_conv1d"];
+        let oldest = base.map_or(self.oldest, |g| g.oldest);
+        let rows = deltas.len();
+        let mut mixed = vec![0f32; rows * n];
+        for (t, row) in mixed.chunks_exact_mut(n).enumerate() {
+            let input = [t, t + 1, t + 2, t + 3].map(|i| {
+                if i < 3 {
+                    let slot = (oldest + i) % 3;
+                    match base {
+                        Some(g) => &g.conv[slot * n..][..n],
+                        None => &self.conv[slot * n..][..n],
+                    }
+                } else {
+                    &deltas[i - 3].raw[..n]
+                }
+            });
+            conv_row(input, kernel, row);
+        }
+        // Commit last three raw rows matching decode().
+        for slot in 0..3 {
+            let age = (oldest + rows + 2 - slot) % 3;
+            let src = if age < rows {
+                &deltas[rows - 1 - age].raw[..n]
+            } else if let Some(g) = base {
+                &g.conv[slot * n..][..n]
+            } else {
+                continue;
+            };
+            self.conv[slot * n..][..n].copy_from_slice(src);
+        }
+        self.oldest = (oldest + rows) % 3;
+
+        let a_refs: Vec<&[f32]> = deltas.iter().map(|d| d.decay.as_slice()).collect();
+        let b_refs: Vec<&[f32]> = deltas.iter().map(|d| d.beta.as_slice()).collect();
+        heads.resize(s.heads * s.dv * rows, 0.);
+        let state_in = base.map(|g| g.state.as_slice());
+        layer.gdp_scan(
+            s,
+            rows,
+            &mixed,
+            &a_refs,
+            &b_refs,
+            state_in,
+            &mut self.state,
+            heads,
+            false,
+            stats,
+        )?;
+        if let Some(gate) = gate {
+            let scales = &w.v["ssm_norm"];
+            for h in 0..s.heads {
+                for (t, g_row) in gate.iter().enumerate().take(rows) {
+                    let out = &mut heads[(h * rows + t) * s.dv..][..s.dv];
+                    for (x, &g) in out.iter_mut().zip(&g_row[h * s.dv..]) {
+                        *x *= g * sig(g);
+                    }
+                    norm(out, &scales[h * s.dv..], None);
+                }
+            }
+        }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -890,6 +998,7 @@ impl Gdp {
         );
         self.oldest = (oldest + deltas.len()) % 3;
     }
+    #[allow(clippy::too_many_arguments)]
     fn run(
         &mut self,
         w: &Weights,
@@ -897,8 +1006,9 @@ impl Gdp {
         x: &Batch,
         scratch: &mut GdpScratch,
         scan_mode: Scan<'_, '_>,
+        #[cfg(feature = "npu-prefill")] gdp_hvx: Option<crate::hmx::Layer<'_>>,
         stats: &mut Stats,
-    ) -> Batch {
+    ) -> Result<Batch> {
         let start = Instant::now();
         let input = crate::q8::Shared::new(x);
         let [q_buf, k_buf, v_buf, g_buf, a_buf, b_buf] = &mut scratch.buffers;
@@ -953,7 +1063,16 @@ impl Gdp {
                 });
             drop((raw, k, v, gate));
             stats.gdp_glue_ns += glue.elapsed().as_nanos();
-            self.flat_scan(w, s, scratch, &alpha, &beta, stats);
+            self.flat_scan(
+                w,
+                s,
+                scratch,
+                &alpha,
+                &beta,
+                #[cfg(feature = "npu-prefill")]
+                gdp_hvx,
+                stats,
+            )?;
             let start = Instant::now();
             let scales = &w.v["ssm_norm"];
             let y: Batch = scratch
@@ -976,7 +1095,7 @@ impl Gdp {
             let start = Instant::now();
             let result = w.m["attn_output"].apply(&y);
             stats.gdp_proj_ns += start.elapsed().as_nanos();
-            return result;
+            return Ok(result);
         }
         let (base, journal, independent) = match scan_mode {
             Scan::Verify(base, journal, prefix) => (Some((base, prefix)), journal, None),
@@ -1006,6 +1125,33 @@ impl Gdp {
                 scatter_heads(&scratch.heads, s, std::slice::from_mut(row));
             }
         } else {
+            #[cfg(feature = "npu-prefill")]
+            let mut ran_hvx = false;
+            #[cfg(feature = "npu-prefill")]
+            if let Some(layer) = gdp_hvx {
+                let (b_ref, has_prefix) = match base {
+                    Some((g, ref p)) => (Some(g), p.is_some()),
+                    None => (None, false),
+                };
+                if !has_prefix {
+                    self.decode_hvx(
+                        w,
+                        s,
+                        &journal[start..],
+                        b_ref,
+                        Some(&y),
+                        &mut scratch.heads,
+                        layer,
+                        stats,
+                    )?;
+                    ran_hvx = true;
+                }
+            }
+            #[cfg(feature = "npu-prefill")]
+            if !ran_hvx {
+                self.decode(w, s, &journal[start..], base, Some(&y), &mut scratch.heads);
+            }
+            #[cfg(not(feature = "npu-prefill"))]
             self.decode(w, s, &journal[start..], base, Some(&y), &mut scratch.heads);
             scatter_heads(&scratch.heads, s, &mut y);
         }
@@ -1027,7 +1173,7 @@ impl Gdp {
         for row in y {
             g_buf.recycle(row);
         }
-        result
+        Ok(result)
     }
 }
 pub(crate) type Journal = Vec<Vec<Delta>>;
@@ -1872,6 +2018,7 @@ fn route_into(
 fn merge_mixer(stats: &mut Stats, timing: &Stats) {
     stats.hmx_dsa += timing.hmx_dsa;
     stats.hmx_dsa_dsp_us += timing.hmx_dsa_dsp_us;
+    stats.hmx_gdp_dsp_us += timing.hmx_gdp_dsp_us;
     stats.hmx_dsp_ns += timing.hmx_dsp_ns;
     stats.hmx_marshal_ns += timing.hmx_marshal_ns;
     stats.shared_ffn_ns += timing.shared_ffn_ns;
@@ -2953,6 +3100,12 @@ impl Graph {
                 .filter(|_| prefilling && streams.len() >= crate::hmx::MIN_ROWS)
                 .map(|rt| crate::hmx::Layer(rt, b));
             #[cfg(feature = "npu-prefill")]
+            let gdp_hvx = self
+                .shared
+                .hmx
+                .as_ref()
+                .and_then(|rt| crate::hmx::Layer(rt, b).for_gdp(s));
+            #[cfg(feature = "npu-prefill")]
             let accelerated = hmx.is_some();
             #[cfg(not(feature = "npu-prefill"))]
             let accelerated = false;
@@ -3043,8 +3196,10 @@ impl Graph {
                                 ),
                                 _ => Scan::Commit,
                             },
+                            #[cfg(feature = "npu-prefill")]
+                            gdp_hvx,
                             stats,
-                        ),
+                        )?,
                         Mixer::Dsa => {
                             let mut others: Vec<_> = peers
                                 .as_deref_mut()
@@ -3606,6 +3761,8 @@ mod bench {
                         &one,
                         &mut buffers,
                         Scan::Commit,
+                        #[cfg(feature = "npu-prefill")]
+                        None,
                         &mut Stats::default(),
                     )
                 });
@@ -3713,14 +3870,18 @@ fn ordered_gdp_matches_every_commit_prefix() {
             .iter()
             .flat_map(|d| d.raw.iter().copied())
             .collect();
-        fused.flat_scan(
-            &w,
-            s,
-            &mut flat,
-            &vec![vec![0.95]; b],
-            &vec![vec![0.2, 0.7, 0.4]; b],
-            &mut Stats::default(),
-        );
+        fused
+            .flat_scan(
+                &w,
+                s,
+                &mut flat,
+                &vec![vec![0.95]; b],
+                &vec![vec![0.2, 0.7, 0.4]; b],
+                #[cfg(feature = "npu-prefill")]
+                None,
+                &mut Stats::default(),
+            )
+            .unwrap();
         assert!(fused == prefixes[b - 1]);
         assert!(flat
             .heads

@@ -2330,6 +2330,7 @@ impl Host {
             "OXE_NEMO_ONLINE_DISTILL_SAVE",
             "OXE_NEMO_VTCM_DRAFTER",
             "OXE_NEMO_HMX_DSA",
+            "OXN_NEMO_GDP_HVX",
             "OXE_NEMO_HMX_PREFILL",
             "OXE_NEMO_HMX_WIDE_KBLK",
             "OXE_NEMO_HMX_2PASS",
