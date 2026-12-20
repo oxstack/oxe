@@ -2,6 +2,7 @@
 //! real weights and kernels, static per-thread plan, expert streaming from an R4 sidecar
 //! through an io_uring cache, replayed routing; activations are dummy.
 
+pub mod overlap;
 /// Declares kernel entry points of the Flash C/C++ side: `extern "C"` on aarch64 (the objects
 /// `build.rs` builds and links); on any other target a stub of the same signature that refuses by
 /// panicking, because `build.rs` compiles nothing there and a fabricated result would be a fake
