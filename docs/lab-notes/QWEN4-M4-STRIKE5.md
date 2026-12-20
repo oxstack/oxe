@@ -34,7 +34,7 @@ archives. Set `CARGO_PROFILE_RELEASE_LTO=off` and
 Keep both binaries. From the repository root run
 
 ```sh
-python3 tools/lab/m4-night/strike5.py "$BASE" "$TRIAL" "$LOCAL_SHARD_ONE" "$RESULTS" --blocks 2
+python3 tools/lab/m4-night/strike4.py "$BASE" "$TRIAL" "$LOCAL_SHARD_ONE" "$RESULTS" --blocks 2 --defaults
 ```
 
 The harness uses the v0.5.18 source fixture and a fresh home and cache
@@ -69,6 +69,17 @@ conversion and four-channel down projection. The receipts keep these
 two experiments separate. A is main in both, B is the respective trial.
 The binary hashes label the original main, initial and final builds
 A, B and C respectively.
+
+## Integration check
+
+After the main comparison, [main advanced to 0e1ad212](https://github.com/oxstack/oxe/commit/0e1ad2120ad623759ee2170923a24ba6e16a0074).
+It now includes the optional routed projections and PLE lookahead.
+One additional ABBA block compared that revision with the integrated
+build using the same harness and `--blocks 1 --defaults`. In table
+order, the paired changes were +0.50%, +1.19%, +6.68%, +4.99%, +4.43%, +4.10%, +8.88%.
+Both arms matched the original IDs and score receipts. The JSON keeps
+this comparison separate under `integration`. The isolated profiles
+and full-logit captures below are from the original comparison.
 
 ## Isolated GPU times
 

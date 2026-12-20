@@ -533,5 +533,136 @@
       "calls": 205,
       "timing_inputs": "fixed for parity only"
     }
+  },
+  "integration": {
+    "base": "0e1ad2120ad623759ee2170923a24ba6e16a0074",
+    "binary_sha256": {
+      "A": "fde290c732665487299926e372b5aa8746c24bd2ead7ba10c644acdc72c529eb",
+      "B": "97de9aa9f33847c184fd0f7a98949cf042c0b34c586d9096bb363a006b717eda"
+    },
+    "order": [
+      "4k",
+      "16k",
+      "prose",
+      "code",
+      "edit",
+      "warm",
+      "sample"
+    ],
+    "processes": {
+      "A1": {
+        "peak_rss_bytes": 14022524928,
+        "rates": [
+          698.43974,
+          713.32739,
+          70.33383,
+          74.2988,
+          109.35621,
+          146.04203,
+          76.89293
+        ]
+      },
+      "A2": {
+        "peak_rss_bytes": 14122336256,
+        "rates": [
+          694.77755,
+          714.4,
+          69.83979,
+          74.02708,
+          110.63629,
+          146.27709,
+          71.16776
+        ]
+      },
+      "B1": {
+        "peak_rss_bytes": 14041038848,
+        "rates": [
+          694.01931,
+          718.34027,
+          74.68779,
+          76.38686,
+          114.49745,
+          151.77047,
+          79.83569
+        ]
+      },
+      "B2": {
+        "peak_rss_bytes": 14183628800,
+        "rates": [
+          706.15892,
+          726.45116,
+          74.85028,
+          79.34026,
+          115.23343,
+          152.52553,
+          81.07786
+        ]
+      }
+    },
+    "summary": {
+      "4k": {
+        "main": 696.60865,
+        "trial": 700.08911,
+        "mean_paired_percent": 0.503,
+        "paired_percent": [
+          -0.633,
+          1.638
+        ]
+      },
+      "16k": {
+        "main": 713.8637,
+        "trial": 722.39572,
+        "mean_paired_percent": 1.195,
+        "paired_percent": [
+          0.703,
+          1.687
+        ]
+      },
+      "prose": {
+        "main": 70.08681,
+        "trial": 74.76903,
+        "mean_paired_percent": 6.682,
+        "paired_percent": [
+          6.19,
+          7.174
+        ]
+      },
+      "code": {
+        "main": 74.16294,
+        "trial": 77.86356,
+        "mean_paired_percent": 4.994,
+        "paired_percent": [
+          2.81,
+          7.177
+        ]
+      },
+      "edit": {
+        "main": 109.99625,
+        "trial": 114.86544,
+        "mean_paired_percent": 4.428,
+        "paired_percent": [
+          4.701,
+          4.155
+        ]
+      },
+      "warm": {
+        "main": 146.15956,
+        "trial": 152.148,
+        "mean_paired_percent": 4.097,
+        "paired_percent": [
+          3.922,
+          4.272
+        ]
+      },
+      "sample": {
+        "main": 74.03035,
+        "trial": 80.45677,
+        "mean_paired_percent": 8.876,
+        "paired_percent": [
+          3.827,
+          13.925
+        ]
+      }
+    }
   }
 }
