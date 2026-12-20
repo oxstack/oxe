@@ -755,6 +755,8 @@ impl NemoSession {
             }
         }
         arena.cache.preload(&jobs)?;
+        #[cfg(target_os = "linux")]
+        arena.cache.collapse_preloaded();
         if let Some(mut table) = counts {
             for (b, bank) in table.chunks_exact_mut(n).enumerate() {
                 if !local(b) {

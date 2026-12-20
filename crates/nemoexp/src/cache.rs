@@ -420,6 +420,9 @@ pub struct Cache {
     staging: std::sync::Mutex<Vec<MmapMut>>,
     pub io: Readers,
     prefill_io: Option<Readers>,
+    // Field drop order joins the advisory worker before unmapping the arena.
+    #[cfg(target_os = "linux")]
+    collapse: Option<sched::thp::Worker>,
     arena: Option<MmapMut>,
     images: Vec<Option<Slot>>,
     pub sidecar: Option<Arc<PackCache>>,
@@ -516,6 +519,8 @@ impl Cache {
             stq: None,
             decode: crate::mxfp4::DecodeScratch::new(s),
             staging: Default::default(),
+            #[cfg(target_os = "linux")]
+            collapse: None,
             arena,
             images: (0..capacity).map(|_| None).collect(),
             sidecar,
@@ -744,6 +749,32 @@ impl Cache {
         }
         Ok(())
     }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn collapse_preloaded(&mut self) {
+        let Some(arena) = &self.arena else { return };
+        if self.collapse.is_some() || self.sidecar.is_some() || self.stq.is_some() {
+            return;
+        }
+        // Admissions initially fill slots in order. Stop at the first hole
+        // even if a prior resize left live slots beyond it.
+        let slots = self
+            .free
+            .iter()
+            .chain(&self.retired)
+            .copied()
+            .min()
+            .unwrap_or(self.capacity);
+        let len = slots * self.stride;
+        if sched::thp::enabled(len) {
+            let addr = arena.as_ptr().addr() + self.base;
+            self.collapse = sched::thp::Worker::start("nemo", move |pass| {
+                // SAFETY: the worker is joined before shrink or arena drop.
+                unsafe { pass.collapse(addr as *mut u8, len) };
+            });
+        }
+    }
+
     pub fn capacity(&self) -> usize {
         self.capacity + self.ring_slots()
     }
@@ -756,6 +787,8 @@ impl Cache {
         if target >= self.capacity() {
             return Ok(());
         }
+        #[cfg(target_os = "linux")]
+        drop(self.collapse.take());
         // KV/session growth takes priority. The next fast forward can
         // reborrow the smaller budget after admission.
         self.release_ring();
@@ -1309,6 +1342,22 @@ fn shrink_preserves_hot_slots() {
     assert!(cache.shrink(79).is_err());
     cache.restore_capacity(82);
     assert_eq!(cache.free.len(), 2);
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn collapse_only_after_admission_and_join_before_shrink() {
+    let mut cache = Cache::new(crate::NANO, 81).unwrap();
+    cache.collapse_preloaded();
+    assert!(cache.collapse.is_none());
+    cache
+        .admit_image(0, Image::Converted(vec![42; cache.stride]))
+        .unwrap();
+    cache.collapse_preloaded();
+    assert_eq!(cache.collapse.is_some(), sched::thp::enabled(cache.stride));
+    cache.shrink(80).unwrap();
+    assert!(cache.collapse.is_none());
+    assert_eq!(cache.arena.as_ref().unwrap()[cache.base], 42);
 }
 
 #[cfg(all(test, target_os = "linux"))]

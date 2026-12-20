@@ -147,3 +147,33 @@ pub fn open_direct_file(path: &std::path::Path) -> io::Result<std::fs::File> {
         .custom_flags(DIRECT_FLAG)
         .open(path)
 }
+
+// Shared with Nemo's anonymous expert cache.
+#[cfg(target_os = "linux")]
+pub use sched::thp::collapse_hugepages_bounded;
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn bounded_collapse_preserves_arena() {
+    use std::time::Duration;
+    let a = Arena::new(6 << 20, true).unwrap();
+    let p = a.ptr.wrapping_add(a.ptr.align_offset(2 << 20));
+    let len = 4 << 20;
+    // SAFETY: even with alignment disabled, four aligned MiB fit in this live mapping.
+    unsafe {
+        p.write(42);
+        assert_eq!(
+            collapse_hugepages_bounded(p, len, Duration::ZERO).attempted_bytes,
+            0
+        );
+        assert_eq!(
+            collapse_hugepages_bounded(p.add(1), len - 2, Duration::from_secs(1)).attempted_bytes,
+            0
+        );
+        let stats = collapse_hugepages_bounded(p, len, Duration::from_millis(1500));
+        assert_eq!(stats.attempted_bytes, len);
+        assert!(stats.collapsed_bytes == 0 || stats.collapsed_bytes == len);
+        assert!(!stats.unsupported || stats.collapsed_bytes == 0);
+        assert_eq!(p.read(), 42);
+    }
+}
