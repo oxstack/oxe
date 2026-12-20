@@ -505,6 +505,7 @@ fn scatter_heads(heads: &[f32], s: Shape, rows: &mut [Row]) {
     }
 }
 
+mod gdp_wy;
 #[cfg(test)]
 pub(crate) mod mixer_tests;
 #[cfg(target_arch = "aarch64")]
@@ -780,7 +781,14 @@ impl Gdp {
             stats.gdp_scan_ns += start.elapsed().as_nanos();
             return Ok(());
         }
-        scan(s, &mut self.state, &mut buf.heads, &buf.mixed, alpha, beta);
+        // Keep speculative verify widths (<= MAX_VERIFY_ROWS) bit-exact with `scan()`;
+        // accelerate real Nano prefill chunks via bare-metal ARM64 NEON Chunkwise WY.
+        if s.dk == crate::NANO.dk && s.dv == crate::NANO.dv && alpha.len() > crate::MAX_VERIFY_ROWS
+        {
+            gdp_wy::scan_wy::<8, 24>(s, &mut self.state, &mut buf.heads, &buf.mixed, alpha, beta);
+        } else {
+            scan(s, &mut self.state, &mut buf.heads, &buf.mixed, alpha, beta);
+        }
         stats.gdp_scan_ns += start.elapsed().as_nanos();
         Ok(())
     }
