@@ -4,8 +4,10 @@ use oxe_control::settings::{index_help, TERMINALS, THEMES};
 
 fn help() -> String {
     format!(
-        "usage: oxe settings [set endpoint|theme|terminal|multi_stream|online_distill|auto_check|login_hint_dismissed VALUE]
-endpoint uses a local HTTP origin. {} Switches use true or false. multi_stream (default on) and online_distill accept on or off.
+        "usage: oxe settings [set endpoint|theme|terminal|multi_stream|online_distill|latin_vocab_only|auto_check|login_hint_dismissed VALUE]
+endpoint uses a local HTTP origin. {} Switches use true or false. multi_stream (default on), online_distill and latin_vocab_only accept on or off.
+latin_vocab_only restricts Qwen4 and Nemo CPU output even in strict mode.
+oxe settings unset latin_vocab_only restores the default (off).
 online_distill defaults to auto (fast only) for configured NemoChonk and Qwen4 VTCM packs.
 oxe settings reset-drafter clears both managed caches. Stop serving first to prevent a running trainer from saving again.
 Restart oxe serve to apply these changes.
@@ -28,6 +30,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mut new = old.clone();
     match args {
         [] => {}
+        [cmd, key] if cmd == "unset" && key == "latin_vocab_only" => {
+            new.latin_vocab_only = false;
+            preferences::save(&old, &new).map_err(|e| e.to_string())?;
+        }
         [set, key, value] if set == "set" => {
             let index = |valid: &[usize]| {
                 value
@@ -42,7 +48,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 "endpoint" => {
                     new.endpoint = format!("http://{}", oxe_control::launch::endpoint(value)?)
                 }
-                "multi_stream" | "online_distill" => {
+                "multi_stream" | "latin_vocab_only" | "online_distill" => {
                     let choice = match value.as_str() {
                         "true" | "on" => Some(true),
                         "false" | "off" => Some(false),
@@ -51,6 +57,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
                     };
                     if key == "multi_stream" {
                         new.multi_stream = choice.ok_or_else(help)?;
+                    } else if key == "latin_vocab_only" {
+                        new.latin_vocab_only = choice.ok_or_else(help)?;
                     } else {
                         new.online_distill = choice;
                     }

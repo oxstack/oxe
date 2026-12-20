@@ -2358,10 +2358,21 @@ impl Host {
                 base_environment.insert(key.to_string(), value);
             }
         }
-        base_environment.extend(cfg.environment.clone());
         // Resolve once per catalog, never on the request path. Arcade and login
         // services both start this router, so neither needs a frozen settings copy.
         let settings = crate::preferences::load().unwrap_or_default();
+        // Keep effective vocabulary switches in the catalog identity so reload
+        // cannot retain a child with a different target distribution.
+        for switch in ["OXE_NEMO_LATIN_VOCAB_ONLY", "OXE_QWEN4_LATIN_VOCAB_ONLY"] {
+            if let Some(explicit) = base_environment.get(switch) {
+                cfg.environment.insert(switch.into(), explicit.clone());
+            } else if settings.latin_vocab_only {
+                cfg.environment
+                    .entry(switch.into())
+                    .or_insert_with(|| "1".into());
+            }
+        }
+        base_environment.extend(cfg.environment.clone());
         for (switch, save, path, pack) in [
             (
                 "OXE_NEMO_ONLINE_DISTILL",

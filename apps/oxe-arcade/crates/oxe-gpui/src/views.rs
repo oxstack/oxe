@@ -151,6 +151,32 @@ fn silicon_name(node: &Json) -> String {
     }
 }
 
+fn latin_status(local: &Json) -> Option<String> {
+    let switches = &local["latin_vocab_only"];
+    let state = |on| if on { "On" } else { "Off" };
+    Some(format!(
+        "Server settings · Qwen4 {} · Nemo {}",
+        state(switches["qwen4"].as_bool()?),
+        state(switches["nemo"].as_bool()?),
+    ))
+}
+
+fn hexagon_status(local: &Json) -> Option<String> {
+    let caps = &local["hardware"]["hexagon_v73"];
+    let support = |yes| if yes { "yes" } else { "no" };
+    Some(format!(
+        "Hexagon v73 · HMX W4A8 {} · DSA {} · VTCM draft {}",
+        support(caps["hmx_w4a8"].as_bool()?),
+        support(caps["dsa"].as_bool()?),
+        support(caps["vtcm_draft"].as_bool()?),
+    ))
+}
+
+fn stq_badge(row: &Json) -> Option<String> {
+    let bytes = row["stq_sidecar_bytes"].as_u64()?;
+    Some(format!("STQ :fast file · {:.2} GB", bytes as f64 / 1e9))
+}
+
 fn residency(local: &Json) -> String {
     let hw = &local["hardware"];
     let swap = match hw["process_swap_bytes"].as_u64() {
@@ -660,7 +686,8 @@ impl OxeArcadeView {
                     ))
                     .child(meter(ratio, p.phosphor))
                     .child(label(ram, NIGHT.secondary))
-                    .child(label(residency(local), NIGHT.secondary)),
+                    .child(label(residency(local), NIGHT.secondary))
+                    .children(hexagon_status(local).map(|s| label(s, NIGHT.secondary))),
             ),
         )
         .child(keys)
@@ -887,7 +914,15 @@ impl OxeArcadeView {
                     .child(div().w(px(26.)).h(px(9.)).bg(rgb(p.canvas)).rounded_sm()),
             )
             .child(title(name).text_size(px(18.)))
-            .child(row().child(led(fit.1)).child(label(fit.0, p.secondary)));
+            .child(row().child(led(fit.1)).child(label(fit.0, p.secondary)))
+            .children(
+                self.snapshot
+                    .iter()
+                    .flat_map(|s| &s.models)
+                    .find(|r| r["id"] == id)
+                    .and_then(stq_badge)
+                    .map(|s| label(s, p.secondary)),
+            );
         if ram > 0 {
             cart = cart
                 .child(
@@ -1710,6 +1745,11 @@ impl OxeArcadeView {
                 let _ = v.save(|s| s.multi_stream = !s.multi_stream);
             }))
             .child(label("Let local chats and agents take turns. Applies on the next engine start.", p.secondary))
+            .child(key(p, toggle("Latin-Only Fast Vocab", self.settings.latin_vocab_only), self.settings.latin_vocab_only, cx, |v, _, _| {
+                let _ = v.save(|s| s.latin_vocab_only = !s.latin_vocab_only);
+            }))
+            .child(label("Skip non-Latin tokens for faster Qwen4 and Nemo CPU decode and lower RAM use. Restricts output even in strict mode. Restart or reload serving to apply.", p.secondary))
+            .children(latin_status(self.local()).map(|s| label(s, p.secondary)))
             .child(label("Self-training drafter · NemoChonk and Qwen4", p.secondary))
             .child(row().children([("Auto (fast only)", None), ("On", Some(true)), ("Off", Some(false))].map(|(name, choice)| {
                 key(p, name, self.settings.online_distill == choice, cx, move |v, _, _| {
@@ -1882,7 +1922,12 @@ impl OxeArcadeView {
                         .flat_map(|s| &s.models)
                         .find(|r| r["id"] == id)
                         .unwrap_or(&Json::Null);
-                    format!("{name}  ·  {}", route_badge(row))
+                    let mut text = format!("{name}  ·  {}", route_badge(row));
+                    if let Some(badge) = stq_badge(row) {
+                        text.push_str("  ·  ");
+                        text.push_str(&badge);
+                    }
+                    text
                 } else {
                     name.clone()
                 },
@@ -2035,6 +2080,46 @@ impl Render for OxeArcadeView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn capability_labels_require_reported_data() {
+        assert_eq!(latin_status(&Json::Null), None);
+        assert_eq!(
+            latin_status(&json!({"latin_vocab_only":{"qwen4":false,"nemo":true}})).unwrap(),
+            "Server settings · Qwen4 Off · Nemo On"
+        );
+        assert_eq!(hexagon_status(&Json::Null), None);
+        assert_eq!(stq_badge(&Json::Null), None);
+        assert_eq!(
+            stq_badge(&json!({"stq_sidecar_bytes": 1250000000})).unwrap(),
+            "STQ :fast file · 1.25 GB"
+        );
+        let local =
+            json!({"hardware":{"hexagon_v73":{"hmx_w4a8":true,"dsa":false,"vtcm_draft":true}}});
+        assert_eq!(
+            hexagon_status(&local).unwrap(),
+            "Hexagon v73 · HMX W4A8 yes · DSA no · VTCM draft yes"
+        );
+    }
+
+    #[test]
+    fn latin_vocab_toggle_commits_to_shared_preferences() {
+        let mut settings = Settings::default();
+        assert!(!settings.latin_vocab_only);
+        commit_settings(
+            &mut settings,
+            |s| s.latin_vocab_only = !s.latin_vocab_only,
+            |_, next| {
+                assert_eq!(
+                    serde_json::to_value(next).unwrap()["latin_vocab_only"],
+                    true
+                );
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(settings.latin_vocab_only);
+    }
+
     #[test]
     fn concurrency_toggle_commits_to_shared_preferences() {
         let mut settings = Settings::default();
