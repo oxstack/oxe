@@ -412,6 +412,8 @@ struct FastRing {
     mapping: Option<MmapMut>,
 }
 pub struct Cache {
+    pub(crate) attn_prefetch: crate::engine::overlap::Mode,
+    pub(crate) trunk_experts: usize,
     fast_ring: Option<Box<FastRing>>,
     pub(crate) stq: Option<Box<crate::stq::Store>>,
     pub decode: crate::mxfp4::DecodeScratch,
@@ -508,6 +510,8 @@ impl Cache {
         Ok(Self {
             io,
             prefill_io,
+            attn_prefetch: crate::engine::overlap::Mode::Off,
+            trunk_experts: 0,
             fast_ring: None,
             stq: None,
             decode: crate::mxfp4::DecodeScratch::new(s),
@@ -588,6 +592,39 @@ impl Cache {
         let ring = self.fast_ring.as_mut().unwrap();
         Ok((&mut ring.store, ring.mapping.as_deref_mut().unwrap()))
     }
+    pub(crate) fn early_route(&self, stq: bool, streak: u8) -> bool {
+        use crate::engine::overlap::Mode;
+        if stq && !cfg!(target_os = "linux") {
+            return false;
+        }
+        match self.attn_prefetch {
+            Mode::Off => false,
+            Mode::On => true,
+            Mode::Auto if streak >= 16 => false,
+            Mode::Auto if !stq => self.limits()[0] < self.trunk_experts,
+            Mode::Auto => {
+                if let Some(store) = &self.stq {
+                    store.payload_bytes() > self.capacity * self.stride
+                } else {
+                    self.fast_ring.as_ref().is_some_and(|ring| {
+                        let bytes = ring.mapping.as_ref().map_or_else(
+                            || self.capacity.saturating_sub(80) * crate::engine::SLOT as usize,
+                            |m| m.len(),
+                        );
+                        ring.store.payload_bytes() > bytes
+                    })
+                }
+            }
+        }
+    }
+
+    pub(crate) fn advise_stq(&self, block: usize, ids: &[usize]) -> u64 {
+        self.stq
+            .as_deref()
+            .or_else(|| self.fast_ring.as_ref().map(|r| &r.store))
+            .map_or(0, |store| store.advise(block, ids))
+    }
+
     pub(crate) fn stq_ring(&mut self) -> (&mut crate::stq::Store, &mut [u8]) {
         let arena = &mut self.arena.as_mut().unwrap()[self.base..][..self.capacity * self.stride];
         (self.stq.as_deref_mut().unwrap(), arena)

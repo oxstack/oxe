@@ -940,6 +940,42 @@ impl Store {
         }
     }
 
+    // Advisory only. Never advance CLOCK or publish unverified records.
+    pub(crate) fn advise(&self, block: usize, ids: &[usize]) -> u64 {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            let mut submitted = 0;
+            for &id in ids {
+                let Some(e) = &self.entries[block * NANO.experts + id] else {
+                    continue;
+                };
+                if e.resident.is_some() {
+                    continue;
+                }
+                let Ok(offset) = libc::off_t::try_from(e.offset) else {
+                    continue;
+                };
+                // SAFETY: the file stays open throughout this pointer-free call.
+                let rc = unsafe {
+                    libc::posix_fadvise(
+                        self.file.as_raw_fd(),
+                        offset,
+                        length(e.rate) as libc::off_t,
+                        libc::POSIX_FADV_WILLNEED,
+                    )
+                };
+                submitted += u64::from(rc == 0);
+            }
+            submitted
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (block, ids);
+            0
+        }
+    }
+
     fn fetch(&mut self, k: usize, arena: &mut [u8]) -> Result<(Rate, usize)> {
         let entry = self.entries[k].as_ref().ok_or("missing STQ expert")?;
         let rate = entry.rate;

@@ -1968,7 +1968,7 @@ fn moe(
     compact: bool,
     stats: &mut Stats,
     cancel: Option<&AtomicBool>,
-    mixer: impl FnOnce(&mut Stats) -> Batch + Send,
+    mixer: impl FnOnce(&mut Stats) -> Result<Batch> + Send,
 ) -> Result<Batch> {
     // Block 40 is proposal-only. Teacher forcing ends at KV append.
     let [trunk, mtp] = cache.limits();
@@ -2000,7 +2000,12 @@ fn moe(
         let (ids, weights) = routes?;
         let inputs = mxfp4::Input::batch(&latent, compact);
         let (mut shared, sum) = peer.evaluate(b, &ids, &weights, &latent, &inputs, |first| {
-            let shared = ffn(w, &mixer(stats), true, stats);
+            let shared = ffn(
+                w,
+                &mixer(stats).expect("CPU fleet mixer is infallible"),
+                true,
+                stats,
+            );
             let rows = if first == 0 {
                 vec![]
             } else {
@@ -2061,7 +2066,10 @@ fn moe(
     let mix_shared = || {
         let x = mixer(&mut timing);
         let start = Instant::now();
-        (ffn(w, &x, true, &mut timing), start.elapsed().as_nanos())
+        (
+            x.map(|x| ffn(w, &x, true, &mut timing)),
+            start.elapsed().as_nanos(),
+        )
     };
     let wide = !stats.prefilling && (9..=crate::MAX_VERIFY_ROWS).contains(&r.len());
     // A resident may be evicted as soon as cold submissions start. Finish
@@ -2239,9 +2247,34 @@ fn moe(
     // Split at the routing join. With overlap the mixer starts alongside
     // prep, otherwise it finishes inside prep before evaluation starts.
     let start = Instant::now();
+    // Nano routes the independent hc_moe_read shortcut. Its exact top ten
+    // are known before the mixer, so move the one demand submission ahead
+    // of attention without speculative admission or a second router pass.
+    let single = b < 40 && r.len() == 1 && !stats.prefilling && !streaming;
+    let early = single && cache.early_route(stq, stats.attn_hit_streak);
+    let before = stats.decode_misses;
+    let mut submitted = 0;
+    let ready_routes = if early {
+        let routes = route(cache, stats)?;
+        submitted = if stq {
+            cache.advise_stq(b, &routes.0)
+        } else {
+            stats.decode_misses - before
+        };
+        stats.attn_prefetch_layers += 1;
+        stats.attn_prefetch_submitted += submitted;
+        Some(routes)
+    } else {
+        None
+    };
+    // Even on mixer failure keep Pending on the normal evaluate
+    // path, which drains all completions (including errors) before reuse.
+    let route = |cache: &mut Cache, stats: &mut Stats| match ready_routes {
+        Some(routes) => Ok(routes),
+        None => route(cache, stats),
+    };
     let mut prepared_stq = None;
-    let ((routes, latent, down_ns, ready, prepared), (mut shared, shared_ns)) = if schedule.overlap
-    {
+    let ((routes, latent, down_ns, ready, prepared), (shared, shared_ns)) = if schedule.overlap {
         // Only the first group owns cache slots until its reads complete.
         // Later groups may evict them, so submit those after the join.
         let shortcut = || {
@@ -2278,7 +2311,7 @@ fn moe(
     } else {
         let mix = || rayon::join(latent_down, mix_shared);
         // Launch hybrid misses before the mixer takes the pool.
-        let (routes, ((latent, ns), shared)) = if streaming {
+        let (routes, ((latent, ns), shared)) = if streaming || early {
             (route(cache, stats), mix())
         } else {
             rayon::join(|| route(cache, stats), mix)
@@ -2286,9 +2319,19 @@ fn moe(
         ((routes, latent, ns, Instant::now(), None), shared)
     };
     let up = evaluate(cache, stats, routes, latent, prepared, prepared_stq);
+    // Propagate mixer errors only after evaluate has returned the reader.
+    let mut shared = shared?;
     let prep = ready.duration_since(start).as_nanos();
     let body = ready.elapsed().as_nanos();
     if up.is_ok() {
+        if single {
+            stats.attn_prefetch_hits += submitted;
+            stats.attn_hit_streak = if stats.decode_misses == before {
+                stats.attn_hit_streak.saturating_add(1)
+            } else {
+                0
+            };
+        }
         schedule.observe(prep + body);
     }
     if b < 40 {
@@ -2950,15 +2993,14 @@ impl Graph {
             #[cfg(nemo_asm)]
             let (x, r) = fused_read
                 .unwrap_or_else(|| read(streams, &v["hc_attn_read"], v.get("hc_moe_read")));
-            let mixer =
-                |stats: &mut Stats| mix(streams, x, stats).expect("CPU mixer is infallible");
+            let mixer = |stats: &mut Stats| mix(streams, x, stats);
             let y = match block.ffn {
                 Ffn::None => {
-                    mixer(&mut self.stats);
+                    mixer(&mut self.stats)?;
                     continue;
                 }
                 Ffn::Dense => {
-                    let x = mixer(&mut self.stats);
+                    let x = mixer(&mut self.stats)?;
                     let start = Instant::now();
                     let y = ffn(w, &x, false, &mut self.stats);
                     self.stats.dense_ffn_ns += start.elapsed().as_nanos();
@@ -3079,7 +3121,7 @@ impl Graph {
                 let begin = Instant::now();
                 add(&mut x, kv.run(w, s, &a, stats, &mut DsaStage::default()));
                 stats.dsa += begin.elapsed();
-                normalized(x.clone(), &v["ffn_norm"])
+                Ok(normalized(x.clone(), &v["ffn_norm"]))
             },
         )?;
         add(&mut x, y);
@@ -3832,5 +3874,50 @@ fn shortcut_and_write_match_scalar_bits() {
                 .collect::<Vec<_>>()
         };
         assert_eq!(words(&streams), words(&expected));
+    }
+}
+
+#[test]
+fn attn_prefetch_drains_on_mixer_error() {
+    let (shared, s) = crate::engine::mini::attn_prefetch_fixture();
+    let mut cache = Cache::new(s, 100).unwrap();
+    cache.attn_prefetch = crate::engine::overlap::Mode::On;
+    let mut stats = Stats::default();
+    let mut control = Controller::default();
+    let (b, (block, w)) = shared
+        .plan
+        .blocks
+        .iter()
+        .enumerate()
+        .find(|(_, (block, _))| block.ffn == Ffn::Moe)
+        .unwrap();
+    for fail in [true, false] {
+        let result = moe(
+            control.schedule(&shared, 1, block.mixer, false),
+            w,
+            b,
+            &mut cache,
+            &mut None,
+            vec![vec![1.; s.d]],
+            true,
+            &mut stats,
+            None,
+            |_| {
+                if fail {
+                    Err("[cancelled] mixer".into())
+                } else {
+                    Ok(vec![vec![1.; s.d]])
+                }
+            },
+        );
+        if fail {
+            assert_eq!(result.unwrap_err(), "[cancelled] mixer");
+        } else {
+            result.unwrap();
+        }
+        // All ten images were admitted before cancellation escaped. Retry
+        // must reuse every slot without another submission.
+        assert_eq!(stats.attn_prefetch_submitted, 10);
+        assert_eq!(stats.decode_misses, 10);
     }
 }

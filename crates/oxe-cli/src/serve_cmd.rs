@@ -2334,6 +2334,7 @@ impl Host {
             "OXE_NEMO_MTP_CONFIDENCE",
             "OXE_NEMO_GDP_PREFIX",
             "OXE_NEMO_MTP_MAX_DEPTH",
+            "OXE_NEMO_ATTN_PREFETCH",
             "OXE_NEMO_EXPERT_OVERLAP",
             "OXE_NEMO_MTP_SLOTS",
             "OXE_NEMO_PACK_CACHE",

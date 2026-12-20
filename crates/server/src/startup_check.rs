@@ -257,6 +257,7 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_NEMO_MTP_Q4", Kind::Bool01),
     ("OXE_NEMO_ROUTE_TRACE", Kind::Any),
     ("OXE_NEMO_PREFILL_BATCH", Kind::Uint(8, 4096)),
+    ("OXE_NEMO_ATTN_PREFETCH", Kind::Word(&["auto", "on", "off"])),
     (
         "OXE_NEMO_EXPERT_OVERLAP",
         Kind::Word(&["0", "1", "auto", "true", "false", "on", "off"]),
