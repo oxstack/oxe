@@ -462,6 +462,36 @@ fn pack_roundtrip_full_resident_ring_fallback_and_corruption() {
     assert_eq!(stats_r.stq_misses, 10);
     assert_eq!(sum_full, sum_ring);
 
+    // Shrinking a full-resident store below total_payload must invalidate every offset
+    // before dropping full_resident, so subsequent fetch/run refills via ring safely.
+    store.resize(arena.len());
+    assert!(store.full_resident);
+    let shrunk_len = max_one * 3;
+    store.resize(shrunk_len);
+    assert!(!store.full_resident);
+    assert!(!store.preload_attempted);
+    assert!(store.entries.iter().flatten().all(|e| e.resident.is_none()));
+    for id in 0..10 {
+        assert!(!store.is_resident(block, id));
+    }
+    let mut sum_shrunk = vec![vec![0.0f32; NANO.latent]; 4];
+    let mut stats_s = crate::stats::Stats::default();
+    store
+        .run(
+            &mut arena[..shrunk_len],
+            block,
+            &ids,
+            &weights,
+            &latent,
+            &mut sum_shrunk,
+            &mut stats_s,
+            None,
+        )
+        .unwrap();
+    assert!(!store.full_resident);
+    assert_eq!(stats_s.stq_misses, 10);
+    assert_eq!(sum_full, sum_shrunk);
+
     // Reject invalid n_salient_g > n_live_g cleanly
     let bad_path = tmp.path().join("bad_salient.oxq2h");
     let mut bytes = std::fs::read(&path).unwrap();

@@ -2857,10 +2857,11 @@ impl VqStore {
         if self.full_resident && bytes >= self.total_payload {
             return;
         }
-        self.full_resident = false;
+        // Clear resident offsets before `clear()` resets `full_resident` (full-resident
+        // admission does not populate `ring`).
+        self.clear();
         self.preload_attempted = false;
         self.written = self.written.min(bytes);
-        self.clear();
     }
 
     pub(crate) fn stats(&self, bytes: usize) -> String {

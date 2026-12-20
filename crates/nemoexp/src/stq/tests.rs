@@ -414,6 +414,7 @@ impl Store {
         Self {
             vq: None,
             file,
+            direct: None,
             entries: (0..count)
                 .map(|_| {
                     Some(Entry {
