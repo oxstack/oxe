@@ -2368,6 +2368,7 @@ dependencies = [
  "memmap2",
  "model",
  "oxe-mesh",
+ "oxe-safetensors",
  "oxn",
  "rayon",
  "rustix",

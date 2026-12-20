@@ -2,7 +2,9 @@
 mod affinity;
 mod cache;
 pub mod descriptor;
+mod dflash;
 mod dispatch;
+pub use dflash::dflash_bytes;
 mod engine;
 pub mod fp8_e4m3;
 pub mod gdp_ref;
@@ -21,6 +23,8 @@ pub mod stq;
 #[cfg(test)]
 mod test_alloc;
 mod weights;
+#[cfg(feature = "testkit")]
+pub use dflash::mini_dflash;
 #[cfg(feature = "testkit")]
 pub use engine::mini::{mini_copy_engine, mini_engine, mini_stq_engine};
 pub use engine::{

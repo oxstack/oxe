@@ -26,10 +26,10 @@ Print JSON allocation bounds from the model header without loading model weights
   --oxe-cpus LIST                  Set the decode CPU list
   --oxe-prefill-cpus LIST          Set the prefill CPU list
   --engine oxe|qwen4|nemochonk              Select a native CPU engine (default: detect from GGUF)
-  --spec-type TYPE                 Select mtp, draft-mtp, draft-dspark, draft-dflash2, or none
+  --spec-type TYPE                 Select mtp, draft-mtp, draft-dspark, draft-dflash2, tree-dflash2, or none
   --spec-draft-n-max N             Set the draft depth
   --draft, --draft-max, --draft-n N  Enable speculation and set its draft depth
-  --draft-model, -md PATH|none     Select a companion DFlash/DSpark draft GGUF (or none to disable auto-discovery)
+  --draft-model, -md PATH|none     Select a Nano DFlash2 directory or companion draft GGUF (or none to disable auto-discovery)
   --oxe-npu-prefill MODE           NPU prefill offload (auto, device, emu, none)
   --oxe-kv-quant TYPE              Select f16 (oxe only), q8_0 or mixed q4_0
   --cache-type-k, -ctk TYPE         Set the key cache format (f16 or q8_0)
@@ -103,6 +103,7 @@ struct Parsed {
     cpus: Option<String>,
     prefill_cpus: Option<String>,
     spec_mtp: Option<bool>,
+    nemo_tree: bool,
     draft_n_max: Option<usize>,
     draft_model: Option<String>,
     npu_prefill: Option<String>,
@@ -170,10 +171,14 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
                         "draft-mtp" | "draft-dspark" | "draft-dflash" | "draft-dflash2" => {
                             p.spec_mtp = Some(true)
                         }
+                        "tree-dflash2" => {
+                            p.nemo_tree = true;
+                            p.spec_mtp = Some(true)
+                        }
                         "none" => p.spec_mtp = Some(false),
                         x => {
                             return Err(format!(
-                                "--spec-type {x}: mtp, draft-mtp, draft-dspark, draft-dflash2, or none"
+                                "--spec-type {x}: mtp, draft-mtp, draft-dspark, draft-dflash2, tree-dflash2, or none"
                             ))
                         }
                     }
@@ -440,6 +445,45 @@ pub fn report_json(args: &[String]) -> Result<Value, String> {
     report_with_memory(args, (total, available))
 }
 
+fn nano_arguments(p: &Parsed, ctx: usize) -> Result<(Vec<String>, u64), String> {
+    let draft = p
+        .draft_model
+        .as_deref()
+        .filter(|d| *d != "none" && p.spec_mtp != Some(false));
+    let depth = if p.spec_mtp == Some(false) {
+        0
+    } else if draft.is_some() {
+        p.draft_n_max
+            .unwrap_or(15)
+            .min(nemoexp::MAX_VERIFY_ROWS - 1)
+    } else {
+        p.draft_n_max.unwrap_or(7).min(7)
+    };
+    let mut arguments = vec![
+        "--engine".to_string(),
+        "nemochonk".into(),
+        "--ctx-size".into(),
+        ctx.to_string(),
+        "--spec-draft-n-max".into(),
+        depth.to_string(),
+        "--session-ram-bytes".into(),
+        "268435456".into(),
+    ];
+    let mut draft_bytes = 0;
+    if let Some(dir) = draft.filter(|_| depth > 0) {
+        let path = std::fs::canonicalize(dir).map_err(|e| format!("Nano DFlash2 {dir}: {e}"))?;
+        if !path.join("config.json").is_file() || !path.join("model.safetensors").is_file() {
+            return Err("expected a Nano DFlash2 checkpoint directory".into());
+        }
+        arguments.extend(["--draft-model".into(), path.display().to_string()]);
+        if p.nemo_tree {
+            arguments.extend(["--spec-type".into(), "tree-dflash2".into()]);
+        }
+        draft_bytes = nemoexp::dflash_bytes(ctx)?;
+    }
+    Ok((arguments, draft_bytes))
+}
+
 fn report_with_memory(
     args: &[String],
     (mem_total, mem_available): (Option<u64>, Option<u64>),
@@ -454,7 +498,6 @@ fn report_with_memory(
         let bytes = nemoexp::inspect(&model)?;
         let ctx = p.ctx.unwrap_or(8192);
         if !(1..=1048576).contains(&ctx)
-            || p.draft_model.as_deref().is_some_and(|d| d != "none")
             || p.engine.as_deref() == Some("qwen4")
             || p.npu_prefill
                 .as_deref()
@@ -466,11 +509,7 @@ fn report_with_memory(
         if tok.n_vocab() != 262144 {
             return Err("invalid Nano vocabulary".into());
         }
-        let depth = if p.spec_mtp == Some(false) {
-            0
-        } else {
-            p.draft_n_max.unwrap_or(7).min(7)
-        };
+        let (arguments, draft_bytes) = nano_arguments(&p, ctx)?;
         return Ok(json!({
             "schema": SCHEMA,
             "engine": "nemochonk",
@@ -482,17 +521,14 @@ fn report_with_memory(
                 "n_ctx_train": 1048576
             },
             "launch": {"context":ctx, "kv_type":"f16"},
-            "arguments": [
-                "--engine", "nemochonk", "--ctx-size", ctx.to_string(),
-                "--spec-draft-n-max", depth.to_string(), "--session-ram-bytes", "268435456"
-            ],
+            "arguments":arguments,
             "warnings": [],
             "limits": {
                 "context_window":ctx,
                 "max_output":ctx.min(4096),
                 "allocation_budget": {
                     "kv_bytes_per_position":nemoexp::KV_BYTES,
-                    "scratch_bytes":nemoexp::RESERVE,
+                    "scratch_bytes":nemoexp::RESERVE+draft_bytes,
                     "mtp_state_bytes":0,
                     "margin_bytes":p.margin.unwrap_or(512<<20)
                 }
@@ -865,6 +901,35 @@ mod tests {
         default_cpu_list, default_session_ram_bytes as ram, qwen4_workspace_bytes,
         validate_npu_prefill_mode, QWEN4_DFLASH2_NET_SAVINGS_BYTES,
     };
+
+    #[test]
+    fn nano_dflash2_admission() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut opts = super::Parsed::default();
+        let (plain, bytes) = super::nano_arguments(&opts, 8192).unwrap();
+        assert_eq!(bytes, 0);
+        assert_eq!(plain[5], "7");
+        opts.draft_model = Some(dir.path().display().to_string());
+        assert!(super::nano_arguments(&opts, 8192).is_err());
+        opts.spec_mtp = Some(false);
+        let (off, bytes) = super::nano_arguments(&opts, 8192).unwrap();
+        assert_eq!(bytes, 0);
+        assert_eq!(off[5], "0");
+        for file in ["config.json", "model.safetensors"] {
+            std::fs::write(dir.path().join(file), []).unwrap();
+        }
+        let args = [
+            "--draft-model",
+            opts.draft_model.as_deref().unwrap(),
+            "--spec-type",
+            "tree-dflash2",
+        ]
+        .map(String::from);
+        let (tree, bytes) = super::nano_arguments(&super::parse(&args).unwrap(), 8192).unwrap();
+        assert_eq!(tree[5], "15");
+        assert_eq!(tree.last().unwrap(), "tree-dflash2");
+        assert_eq!(bytes, nemoexp::dflash_bytes(8192).unwrap());
+    }
 
     #[test]
     fn session_ram_tiers() {

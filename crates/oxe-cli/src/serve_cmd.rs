@@ -57,7 +57,7 @@ pub(crate) const FORWARD_HEADERS: &[(&str, &str)] = &[
 ];
 
 const USAGE: &str = "\
-usage: oxe serve [--model GGUF_OR_CHECKPOINT] [--fair-quantum-ms N] [--mesh-gguf MODEL@IP] [--allow-empty] [--config PATH] [--listen 127.0.0.1:8090] [--allow-remote] [--api-key-file PATH]
+usage: oxe serve [--model GGUF_OR_CHECKPOINT [--draft-model PATH] [--spec-type TYPE]] [--fair-quantum-ms N] [--mesh-gguf MODEL@IP] [--allow-empty] [--config PATH] [--listen 127.0.0.1:8090] [--allow-remote] [--api-key-file PATH]
 
 Concurrent chats take turns every 250 ms by default. Use --fair-quantum-ms 0 for FIFO.
 Serve every model in ~/.config/oxe/models.toml behind one OpenAI-compatible listener.
@@ -151,6 +151,8 @@ pub fn run(args: &[String]) -> ! {
     let mut mesh_spec = None;
     let mut fair_ms = None;
     let mut direct = None;
+    let mut draft = None;
+    let mut spec = None;
     let mut allow_empty = false;
     let mut allow_remote = false;
     let mut api_key_file = None;
@@ -178,6 +180,14 @@ pub fn run(args: &[String]) -> ! {
                         .filter(|n| *n <= 600_000)
                         .unwrap_or_else(|| fail("--fair-quantum-ms expects 0..=600000")),
                 );
+            }
+            "--draft-model" | "-md" => {
+                i += 1;
+                draft = Some(value(args, i, "--draft-model"));
+            }
+            "--spec-type" => {
+                i += 1;
+                spec = Some(value(args, i, "--spec-type"));
             }
             "--model" => {
                 i += 1;
@@ -209,8 +219,11 @@ pub fn run(args: &[String]) -> ! {
         Config::load
     };
     let mut cfg = if let Some(path) = direct {
-        models_cmd::direct_config(path).unwrap_or_else(|e| fail(&e))
+        models_cmd::direct_config_with_spec(path, draft, spec).unwrap_or_else(|e| fail(&e))
     } else {
+        if draft.is_some() || spec.is_some() {
+            fail("--draft-model and --spec-type require --model")
+        }
         let loaded = match &migration {
             Some(change) => Config::parse(&config, change.migrated()),
             None => load(&config),
