@@ -1288,12 +1288,19 @@ impl Files {
         #[cfg(feature = "npu-prefill")]
         let expert_config = if fleet { None } else { expert_config };
         #[cfg(feature = "npu-prefill")]
+        let mxfp4_mode = if fleet {
+            crate::hmx::mxfp4_hmx::Mode::Off
+        } else {
+            crate::hmx::mxfp4_hmx::Mode::from_env()?
+        };
+        #[cfg(feature = "npu-prefill")]
         if let Some(mode) = active {
             placements = crate::hmx::matrices(desc, s);
             placements.retain(|(b, ..)| layers.contains(b));
             if let Some(c) = expert_config {
                 c.hash(&mut hash);
             }
+            mxfp4_mode.hash(&mut hash);
             if load {
                 let rt = match mode {
                     #[cfg(test)]
@@ -1308,6 +1315,9 @@ impl Files {
                 };
                 if expert_config.is_some() && !rt.fused {
                     hash.update(b":cpu-expert-fallback");
+                }
+                if mxfp4_mode.enabled() && !rt.mxfp4_moe {
+                    hash.update(b":cpu-mxfp4-fallback");
                 }
                 runtime = Some(rt);
                 if runtime.as_ref().is_some_and(|rt| rt.dsa) {
@@ -1729,6 +1739,12 @@ impl Files {
                     .checked_add(crate::hmx::experts::planned(s)? as u64)
                     .ok_or("HMX expert budget overflow")?;
             }
+            if mxfp4_mode.enabled() {
+                plan.bytes = plan
+                    .bytes
+                    .checked_add(crate::hmx::mxfp4_hmx::planned(s)? as u64)
+                    .ok_or("MXFP4 HMX expert budget overflow")?;
+            }
             plan.bytes = plan
                 .bytes
                 .checked_add(hmx_bytes)
@@ -1738,7 +1754,8 @@ impl Files {
                 // Only a loaded plan can resolve weight- and VTCM-dependent fallbacks.
                 rt.hash_readouts(&mut hash, &placements);
                 plan.fingerprint = *hash.finalize().as_bytes();
-                plan.hmx = Some(crate::hmx::Slot::new(rt, expert_config, s)?);
+                plan.hmx =
+                    Some(crate::hmx::Slot::new(rt, expert_config, s)?.with_mxfp4(mxfp4_mode, s)?);
             }
         }
         Ok(plan)

@@ -1047,6 +1047,262 @@ impl Backend for Emu {
         (self.moe_caps & (CAP_DSA | crate::CAP_DSA_STREAM)) == (CAP_DSA | crate::CAP_DSA_STREAM)
     }
 
+    fn supports_nemo_mxfp4_moe(&mut self) -> bool {
+        (self.moe_caps & crate::CAP_NEMO_MXFP4_MOE) != 0
+    }
+
+    fn nemo_mxfp4_moe(
+        &mut self,
+        session: usize,
+        p: &crate::NemoMxfp4Args,
+    ) -> Result<GemmStats, String> {
+        self.vdraft = None;
+        let t0 = Instant::now();
+        if (self.moe_caps & crate::CAP_NEMO_MXFP4_MOE) == 0 {
+            return Err("oxn: nemo_mxfp4_moe unsupported by backend".into());
+        }
+        if session >= self.sessions.len() {
+            return Err(format!(
+                "NEMO_MOE_ARGS: session {session} out of range (have {})",
+                self.sessions.len()
+            ));
+        }
+        p.try_to_wire_args()?;
+        let tab = &self.sessions[session];
+        let x_elem = if (p.flags & crate::NEMO_MOE_F_X_FP16) != 0 {
+            2u64
+        } else {
+            4u64
+        };
+        let lens = [
+            (p.x_slot, p.x_off, (p.n_x as u64) * (p.k as u64) * x_elem),
+            (p.y_slot, p.y_off, (p.n_y as u64) * (p.k as u64) * 4u64),
+            (
+                p.d_slot,
+                p.d_off,
+                (p.e as u64) * size_of::<crate::NemoMxfp4Desc>() as u64,
+            ),
+            (
+                p.r_slot,
+                p.r_off,
+                (p.total_r as u64) * size_of::<crate::NemoMxfp4Route>() as u64,
+            ),
+        ];
+        for (slot, off, need) in lens {
+            if slot as usize >= tab.len() || tab[slot as usize].len == 0 {
+                return Err(format!("NEMO_MOE_ARGS: unmapped slot {slot}"));
+            }
+            if (off & 127) != 0 {
+                return Err(format!("NEMO_MOE_ARGS: unaligned offset {off}"));
+            }
+            let cap = tab[slot as usize].len as u64;
+            if (off as u64) > cap || need > cap - (off as u64) {
+                return Err(format!("NEMO_MOE_ARGS: slot {slot} out of bounds"));
+            }
+        }
+        let overlaps = |s0: u32, o0: u32, n0: u64, s1: u32, o1: u32, n1: u64| {
+            s0 == s1
+                && n0 > 0
+                && n1 > 0
+                && (o0 as u64) < (o1 as u64) + n1
+                && (o1 as u64) < (o0 as u64) + n0
+        };
+        for &(s, o, n) in &[lens[0], lens[2], lens[3]] {
+            if overlaps(lens[1].0, lens[1].1, lens[1].2, s, o, n) {
+                return Err("NEMO_MOE_ARGS: output Y overlaps input buffer".into());
+            }
+        }
+        let vtcm_min = crate::nemo_mxfp4_vtcm_min(p.k, p.ff);
+        if (self.vtcm as u64) < vtcm_min {
+            return Err(format!(
+                "GEMM_VTCM_CAP: vtcm {} below minimum {vtcm_min}",
+                self.vtcm
+            ));
+        }
+        if self.validating {
+            return Ok(GemmStats::default());
+        }
+        const LUT: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
+        let mx_deq = |e: u8, code: u8| -> f32 {
+            if e == 255 || code == 8 {
+                return 0.0;
+            }
+            let sc = f32::from_bits(match e {
+                0 => 1 << 21,
+                1 => 1 << 22,
+                _ => ((e - 1) as u32) << 23,
+            });
+            LUT[(code & 15) as usize] as f32 * sc
+        };
+        let relu2 = |x: f32| -> f32 {
+            if x <= 0.0 {
+                0.0
+            } else {
+                let u = (16.0 * (x / 16.0).tanh()).max(0.0);
+                u * u
+            }
+        };
+        let mat_bytes = crate::nemo_mxfp4_matrix_bytes(p.k, p.ff);
+        let k = p.k as usize;
+        let ff = p.ff as usize;
+        let nb1 = k / 32;
+        let nb2 = ff / 32;
+        let is_x_fp16 = (p.flags & crate::NEMO_MOE_F_X_FP16) != 0;
+        let is_accum = (p.flags & crate::NEMO_MOE_F_Y_ACCUM) != 0;
+        let is_w2_tr = (p.flags & crate::NEMO_MOE_F_W2_TRANSPOSED) != 0;
+
+        // SAFETY: all four ranges were checked against mapped session slots above.
+        let (x_ptr, y_ptr, d_ptr, r_ptr) = unsafe {
+            (
+                tab[p.x_slot as usize].ptr.add(p.x_off as usize),
+                tab[p.y_slot as usize].ptr.add(p.y_off as usize),
+                tab[p.d_slot as usize].ptr.add(p.d_off as usize),
+                tab[p.r_slot as usize].ptr.add(p.r_off as usize),
+            )
+        };
+        let mut descs = vec![crate::NemoMxfp4Desc::default(); p.e as usize];
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                d_ptr,
+                descs.as_mut_ptr().cast::<u8>(),
+                descs.len() * size_of::<crate::NemoMxfp4Desc>(),
+            );
+        }
+        let r_total_bytes = lens[3].2 as usize;
+        let r_bytes = unsafe { std::slice::from_raw_parts(r_ptr, r_total_bytes) };
+        for d in &descs {
+            if d.reserved != [0, 0] || d.m_rows == 0 || d.m_rows > p.total_r {
+                return Err("NEMO_MOE_KERNEL: bad descriptor".into());
+            }
+            for (ws, wo) in [(d.w1_slot, d.w1_off), (d.w2_slot, d.w2_off)] {
+                if ws as usize >= tab.len() || tab[ws as usize].len == 0 || (wo & 127) != 0 {
+                    return Err("NEMO_MOE_KERNEL: bad weight slot/align".into());
+                }
+                let cap = tab[ws as usize].len as u64;
+                if (wo as u64) > cap || mat_bytes > cap - (wo as u64) {
+                    return Err("NEMO_MOE_KERNEL: weight out of bounds".into());
+                }
+                if overlaps(lens[1].0, lens[1].1, lens[1].2, ws, wo, mat_bytes) {
+                    return Err("NEMO_MOE_KERNEL: output Y overlaps weight".into());
+                }
+            }
+            if (d.route_off & 15) != 0 {
+                return Err("NEMO_MOE_KERNEL: unaligned route_off".into());
+            }
+            let r_need = (d.m_rows as u64) * size_of::<crate::NemoMxfp4Route>() as u64;
+            if (d.route_off as u64) > lens[3].2 || r_need > lens[3].2 - (d.route_off as u64) {
+                return Err("NEMO_MOE_KERNEL: route range out of bounds".into());
+            }
+        }
+        let mut h = vec![0f32; ff];
+        let mut x_row = vec![0f32; k];
+        let mut total_steps = 0u32;
+        for d in &descs {
+            let w1 = unsafe {
+                std::slice::from_raw_parts(
+                    tab[d.w1_slot as usize].ptr.add(d.w1_off as usize),
+                    mat_bytes as usize,
+                )
+            };
+            let w2 = unsafe {
+                std::slice::from_raw_parts(
+                    tab[d.w2_slot as usize].ptr.add(d.w2_off as usize),
+                    mat_bytes as usize,
+                )
+            };
+            let mut routes = vec![crate::NemoMxfp4Route::default(); d.m_rows as usize];
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    r_bytes.as_ptr().add(d.route_off as usize),
+                    routes.as_mut_ptr().cast::<u8>(),
+                    routes.len() * size_of::<crate::NemoMxfp4Route>(),
+                );
+            }
+            for rt in &routes {
+                if rt.reserved != 0
+                    || rt.src_idx >= p.n_x
+                    || rt.dst_idx >= p.n_y
+                    || !rt.weight.is_finite()
+                {
+                    return Err("NEMO_MOE_KERNEL: invalid route".into());
+                }
+                if is_x_fp16 {
+                    let s = unsafe {
+                        std::slice::from_raw_parts(
+                            x_ptr.cast::<u16>().add(rt.src_idx as usize * k),
+                            k,
+                        )
+                    };
+                    for (dst, &bits) in x_row.iter_mut().zip(s) {
+                        *dst = crate::tiles::half_to_f32(bits);
+                    }
+                } else {
+                    let s = unsafe {
+                        std::slice::from_raw_parts(
+                            x_ptr.cast::<f32>().add(rt.src_idx as usize * k),
+                            k,
+                        )
+                    };
+                    x_row.copy_from_slice(s);
+                }
+                for (f, hf) in h.iter_mut().enumerate() {
+                    let mut acc = 0f32;
+                    let row = &w1[f * nb1 * 17..];
+                    for b in 0..nb1 {
+                        let blk = &row[b * 17..];
+                        for j in 0..32 {
+                            let nib = (blk[1 + j % 16] >> (4 * (j / 16))) & 15;
+                            acc += mx_deq(blk[0], nib) * x_row[b * 32 + j];
+                        }
+                    }
+                    *hf = relu2(acc);
+                }
+                let y_dst = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        y_ptr.cast::<f32>().add(rt.dst_idx as usize * k),
+                        k,
+                    )
+                };
+                for (o, yo) in y_dst.iter_mut().enumerate() {
+                    let mut acc = 0f32;
+                    if is_w2_tr {
+                        let (scales, codes) = w2.split_at(nb2 * k);
+                        for b in 0..nb2 {
+                            let e = scales[b * k + o];
+                            for j in 0..32 {
+                                let byte = codes[(b * 32 + j) * (k / 2) + (o / 32) * 16 + (o % 16)];
+                                let nib = (byte >> (4 * ((o / 16) % 2))) & 15;
+                                acc += mx_deq(e, nib) * h[b * 32 + j];
+                            }
+                        }
+                    } else {
+                        let row = &w2[o * nb2 * 17..];
+                        for b in 0..nb2 {
+                            let blk = &row[b * 17..];
+                            for j in 0..32 {
+                                let nib = (blk[1 + j % 16] >> (4 * (j / 16))) & 15;
+                                acc += mx_deq(blk[0], nib) * h[b * 32 + j];
+                            }
+                        }
+                    }
+                    let val = rt.weight * acc;
+                    if is_accum {
+                        *yo += val;
+                    } else {
+                        *yo = val;
+                    }
+                }
+                total_steps += 1;
+            }
+        }
+        Ok(GemmStats {
+            wall_s: t0.elapsed().as_secs_f64(),
+            dsp_us: t0.elapsed().as_micros().min(u32::MAX as u128) as u32,
+            steps: total_steps,
+            ..Default::default()
+        })
+    }
+
     fn supports_vtcm_draft(&mut self) -> bool {
         (self.moe_caps & CAP_VTCM_DRAFT) != 0
     }
@@ -8071,5 +8327,124 @@ mod tests {
         emu.vtcm_draft_reset_kv(0).unwrap();
         assert_eq!(step(&mut emu, 1, 3).kv_pos, 1);
         emu.vtcm_draft_rewind_kv(0, 0).unwrap();
+    }
+
+    #[test]
+    fn nemo_mxfp4_moe_emu_rm_tr_and_accum() {
+        let (k, ff) = (64u32, 64u32);
+        let mat = crate::nemo_mxfp4_matrix_bytes(k, ff) as usize;
+        let mut emu = Emu::with_moe_caps(8 << 20, 1, crate::CAPS_ALL);
+        assert!(emu.supports_nemo_mxfp4_moe());
+        let no_cap =
+            &mut Emu::with_moe_caps(8 << 20, 1, crate::CAPS_ALL & !crate::CAP_NEMO_MXFP4_MOE);
+        assert!(!no_cap.supports_nemo_mxfp4_moe());
+
+        let w = emu.alloc(0, (2 * mat).next_multiple_of(4096)).unwrap();
+        let x_buf = emu.alloc(0, 4096).unwrap();
+        let y_buf = emu.alloc(0, 4096).unwrap();
+        let d_buf = emu.alloc(0, 4096).unwrap();
+        let r_buf = emu.alloc(0, 4096).unwrap();
+        let (w_slot, w_ptr) = (w.slot, w.ptr);
+        let (x_slot, x_ptr) = (x_buf.slot, x_buf.ptr);
+        let (y_slot, y_ptr) = (y_buf.slot, y_buf.ptr);
+        let (d_slot, d_ptr) = (d_buf.slot, d_buf.ptr);
+        let (r_slot, r_ptr) = (r_buf.slot, r_buf.ptr);
+
+        let mut w1 = vec![0u8; mat];
+        let mut w2_rm = vec![0u8; mat];
+        for (i, b) in w1.iter_mut().enumerate() {
+            *b = if i % 17 == 0 {
+                125
+            } else {
+                ((i * 7 + 3) & 0xff) as u8
+            };
+        }
+        for (i, b) in w2_rm.iter_mut().enumerate() {
+            *b = if i % 17 == 0 {
+                124
+            } else {
+                ((i * 11 + 5) & 0xff) as u8
+            };
+        }
+        let nb2 = (ff / 32) as usize;
+        let mut w2_tr = vec![0u8; mat];
+        let (scales, codes) = w2_tr.split_at_mut(nb2 * k as usize);
+        for n in 0..k as usize {
+            for b in 0..nb2 {
+                let blk = &w2_rm[(n * nb2 + b) * 17..];
+                scales[b * k as usize + n] = blk[0];
+                for j in 0..32usize {
+                    let nib = (blk[1 + j % 16] >> (4 * (j / 16))) & 15;
+                    let idx = (b * 32 + j) * (k as usize / 2) + (n / 32) * 16 + (n % 16);
+                    codes[idx] |= nib << (4 * ((n / 16) % 2));
+                }
+            }
+        }
+        let x: Vec<f32> = (0..k as usize).map(|i| (i as f32 - 31.5) * 0.02).collect();
+        let desc = crate::NemoMxfp4Desc {
+            w1_slot: w_slot,
+            w1_off: 0,
+            w2_slot: w_slot,
+            w2_off: mat as u32,
+            route_off: 0,
+            m_rows: 1,
+            reserved: [0, 0],
+        };
+        let route = crate::NemoMxfp4Route {
+            src_idx: 0,
+            dst_idx: 0,
+            weight: 0.75,
+            reserved: 0,
+        };
+        unsafe {
+            std::ptr::copy_nonoverlapping(w1.as_ptr(), w_ptr, mat);
+            std::ptr::copy_nonoverlapping(w2_rm.as_ptr(), w_ptr.add(mat), mat);
+            std::ptr::copy_nonoverlapping(x.as_ptr().cast::<u8>(), x_ptr, k as usize * 4);
+            std::ptr::copy_nonoverlapping(
+                (&desc as *const crate::NemoMxfp4Desc).cast::<u8>(),
+                d_ptr,
+                size_of::<crate::NemoMxfp4Desc>(),
+            );
+            std::ptr::copy_nonoverlapping(
+                (&route as *const crate::NemoMxfp4Route).cast::<u8>(),
+                r_ptr,
+                size_of::<crate::NemoMxfp4Route>(),
+            );
+        }
+        let args = crate::NemoMxfp4Args {
+            x_slot,
+            x_off: 0,
+            y_slot,
+            y_off: 0,
+            d_slot,
+            d_off: 0,
+            r_slot,
+            r_off: 0,
+            n_x: 1,
+            n_y: 1,
+            k,
+            ff,
+            e: 1,
+            flags: 0,
+            total_r: 1,
+        };
+        emu.nemo_mxfp4_moe(0, &args).unwrap();
+        let y_rm: Vec<f32> =
+            unsafe { std::slice::from_raw_parts(y_ptr.cast::<f32>(), k as usize) }.to_vec();
+        assert!(y_rm.iter().all(|v| v.is_finite()));
+
+        unsafe {
+            std::ptr::copy_nonoverlapping(w2_tr.as_ptr(), w_ptr.add(mat), mat);
+        }
+        let args_tr = crate::NemoMxfp4Args {
+            flags: crate::NEMO_MOE_F_W2_TRANSPOSED | crate::NEMO_MOE_F_Y_ACCUM,
+            ..args
+        };
+        emu.nemo_mxfp4_moe(0, &args_tr).unwrap();
+        let y_tr: Vec<f32> =
+            unsafe { std::slice::from_raw_parts(y_ptr.cast::<f32>(), k as usize) }.to_vec();
+        for (a, b) in y_rm.iter().zip(y_tr.iter()) {
+            assert_eq!((2.0 * a).to_bits(), b.to_bits());
+        }
     }
 }

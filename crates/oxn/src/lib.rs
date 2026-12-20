@@ -51,6 +51,7 @@ pub const OP_GEMM_W8A8: u32 = 18;
 pub const OP_ATTN: u32 = 19;
 pub const OP_DSA: u32 = 25;
 pub const OP_VTCM_DRAFT: u32 = 26;
+pub const OP_NEMO_MXFP4_MOE: u32 = 27;
 
 /// `OXN_OP_RESMODE` mode values (`npu/oxn/common/oxn_proto.h`: `OXN_RES_HOLD = 0`, `OXN_RES_PEROP = 1`).
 pub const RES_HOLD: u32 = 0;
@@ -131,7 +132,138 @@ pub const CAP_VTCM_DRAFT: u32 = 1 << 23;
 pub const CAP_MULTI_FFN: u32 = 1 << 24;
 /// Tiled streaming `OXN_OP_DSA` past `nkv = 4096` (up to `65535` keys, bit 25).
 pub const CAP_DSA_STREAM: u32 = 1 << 25;
-pub const CAPS_ALL: u32 = 0x3ffffff;
+/// Exact in-VTCM HVX `E2M1 -> FP16` + FP16 HMX `ReLU^2` MoE op (`OXN_OP_NEMO_MXFP4_MOE = 27`, bit 26).
+pub const CAP_NEMO_MXFP4_MOE: u32 = 1 << 26;
+pub const CAPS_ALL: u32 = 0x7ffffff;
+
+/// `OXN_OP_NEMO_MXFP4_MOE = 27` constants (mirrors `npu/oxn/common/oxn_nemo_mxfp4_check.h`).
+pub const NEMO_MOE_MAX_K: u32 = 1024;
+pub const NEMO_MOE_MAX_FF: u32 = 4096;
+pub const NEMO_MOE_MAX_E: u32 = 512;
+pub const NEMO_MOE_MAX_ROUTES: u32 = 65535;
+pub const NEMO_MOE_F_X_FP16: u32 = 1 << 0;
+pub const NEMO_MOE_F_Y_ACCUM: u32 = 1 << 1;
+pub const NEMO_MOE_F_W2_TRANSPOSED: u32 = 1 << 2;
+pub const NEMO_MOE_F_KNOWN: u32 = NEMO_MOE_F_X_FP16 | NEMO_MOE_F_Y_ACCUM | NEMO_MOE_F_W2_TRANSPOSED;
+
+#[inline]
+pub const fn nemo_mxfp4_matrix_bytes(k: u32, ff: u32) -> u64 {
+    (ff as u64) * ((k / 32) as u64) * 17
+}
+
+#[inline]
+const fn nemo_au2048(v: u32) -> u32 {
+    (v + 2047) & !2047
+}
+
+#[inline]
+pub const fn nemo_mxfp4_vtcm_min(k: u32, ff: u32) -> u64 {
+    let nkt = k / 32;
+    let nff = ff / 32;
+    let pbuf_sz = nemo_au2048(nemo_mxfp4_matrix_bytes(k, ff) as u32 + 128) as u64;
+    let raw_chunk_sz = nemo_au2048(32 * k * 4) as u64;
+    let w1_s = (nkt as u64) * 2048;
+    let w2_s = (nff as u64) * 2048;
+    let wfp16_sz = nemo_au2048(if w1_s > w2_s { w1_s } else { w2_s } as u32) as u64;
+    65536 + 2 * pbuf_sz + 2 * raw_chunk_sz + ((nkt + nff + nkt) as u64) * 2048 + 2 * wfp16_sz
+}
+
+/// Per-expert descriptor (`32 B`, little-endian), matching `struct oxn_nemo_mxfp4_desc`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NemoMxfp4Desc {
+    pub w1_slot: u32,
+    pub w1_off: u32,
+    pub w2_slot: u32,
+    pub w2_off: u32,
+    pub route_off: u32,
+    pub m_rows: u32,
+    pub reserved: [u32; 2],
+}
+
+/// Per-route entry (`16 B`, little-endian), matching `struct oxn_nemo_mxfp4_route`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct NemoMxfp4Route {
+    pub src_idx: u32,
+    pub dst_idx: u32,
+    pub weight: f32,
+    pub reserved: u32,
+}
+
+/// Wire arguments for `OXN_OP_NEMO_MXFP4_MOE = 27`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NemoMxfp4Args {
+    pub x_slot: u32,
+    pub x_off: u32,
+    pub y_slot: u32,
+    pub y_off: u32,
+    pub d_slot: u32,
+    pub d_off: u32,
+    pub r_slot: u32,
+    pub r_off: u32,
+    pub n_x: u32,
+    pub n_y: u32,
+    pub k: u32,
+    pub ff: u32,
+    pub e: u32,
+    pub flags: u32,
+    pub total_r: u32,
+}
+
+impl NemoMxfp4Args {
+    pub fn try_to_wire_args(&self) -> Result<[u32; 14], String> {
+        if self.k == 0 || !self.k.is_multiple_of(32) || self.k > NEMO_MOE_MAX_K {
+            return Err(format!("oxn NEMO_MXFP4_MOE: invalid k {}", self.k));
+        }
+        if (self.flags & NEMO_MOE_F_X_FP16) != 0 && !self.k.is_multiple_of(64) {
+            return Err(format!(
+                "oxn NEMO_MXFP4_MOE: X_FP16 requires k % 64 == 0, got {}",
+                self.k
+            ));
+        }
+        if self.ff == 0 || !self.ff.is_multiple_of(32) || self.ff > NEMO_MOE_MAX_FF {
+            return Err(format!("oxn NEMO_MXFP4_MOE: invalid ff {}", self.ff));
+        }
+        if self.e == 0 || self.e > NEMO_MOE_MAX_E {
+            return Err(format!("oxn NEMO_MXFP4_MOE: invalid e {}", self.e));
+        }
+        if self.n_x == 0 || self.n_x > 0xffff || self.n_y == 0 || self.n_y > 0xffff {
+            return Err(format!(
+                "oxn NEMO_MXFP4_MOE: invalid n_x={} n_y={}",
+                self.n_x, self.n_y
+            ));
+        }
+        if self.total_r == 0 || self.total_r > NEMO_MOE_MAX_ROUTES {
+            return Err(format!(
+                "oxn NEMO_MXFP4_MOE: invalid total_r {}",
+                self.total_r
+            ));
+        }
+        if (self.flags & !NEMO_MOE_F_KNOWN) != 0 {
+            return Err(format!(
+                "oxn NEMO_MXFP4_MOE: unknown flags 0x{:x}",
+                self.flags
+            ));
+        }
+        Ok([
+            self.x_slot,
+            self.x_off,
+            self.y_slot,
+            self.y_off,
+            self.d_slot,
+            self.d_off,
+            self.r_slot,
+            self.r_off,
+            self.n_x | (self.n_y << 16),
+            self.k,
+            self.ff,
+            self.e,
+            self.flags,
+            self.total_r,
+        ])
+    }
+}
 
 /// `OXN_OP_HC_CHAIN` flags (`HcChainArgs::flags`).
 pub const HC_F_YCOL: u32 = 0;
@@ -1557,6 +1689,18 @@ pub trait Backend: Send {
     fn supports_dsa_stream(&mut self) -> bool {
         false
     }
+    /// True when the loaded accelerator skeleton advertises `OXN_CAP_NEMO_MXFP4_MOE` (bit 26).
+    fn supports_nemo_mxfp4_moe(&mut self) -> bool {
+        false
+    }
+    /// Execute `OXN_OP_NEMO_MXFP4_MOE = 27` (exact in-VTCM E2M1->FP16 HMX ReLU^2 MoE batch).
+    fn nemo_mxfp4_moe(
+        &mut self,
+        _session: usize,
+        _args: &NemoMxfp4Args,
+    ) -> Result<GemmStats, String> {
+        Err("oxn: nemo_mxfp4_moe unsupported by backend".into())
+    }
     /// True when the loaded accelerator skeleton advertises `OXN_CAP_VTCM_DRAFT` (`OXN_OP_VTCM_DRAFT = 26`, bit 23).
     fn supports_vtcm_draft(&mut self) -> bool {
         false
@@ -1702,6 +1846,12 @@ mod attn_wire_tests {
         assert!(dsa_vtcm_bytes(16, true) <= 8 * 1024 * 1024);
         assert_eq!(dsa_stream_vtcm_bytes(), 8_228_864);
         assert!(dsa_stream_vtcm_bytes() <= 8 * 1024 * 1024);
+        assert_eq!(size_of::<NemoMxfp4Desc>(), 32);
+        assert_eq!(size_of::<NemoMxfp4Route>(), 16);
+        assert_eq!(nemo_mxfp4_matrix_bytes(768, 4096), 1_671_168);
+        assert!(nemo_mxfp4_vtcm_min(768, 4096) <= 8 * 1024 * 1024);
+        assert_eq!(CAP_NEMO_MXFP4_MOE, 1 << 26);
+        assert_eq!(CAPS_ALL, 0x7ffffff);
 
         let stream_base = DsaParams {
             nkv: 8192,

@@ -2002,38 +2002,70 @@ pub(crate) fn stream_outputs(
     #[cfg(not(feature = "npu-prefill"))]
     let cpu_ends = &ends;
     #[cfg(feature = "npu-prefill")]
-    let offload = hmx
-        .filter(|_| latent.len() >= crate::hmx::MIN_ROWS)
-        .and_then(|layer| {
-            let experts = layer.0.experts.as_ref()?;
-            let selected = experts.config.select(&ends[..=s.experts]);
-            if selected.is_empty() {
-                return None;
-            }
-            let jobs: Vec<_> = selected
-                .into_iter()
-                .map(|id| {
-                    let routes = bin(id).to_vec();
-                    cpu_ends[id + 1] = ends[id];
-                    stats.routes += routes.len() as u64;
-                    if cache.resident(b, id) {
-                        stats.hits += routes.len() as u64;
-                    } else {
-                        stats.distinct_cold_experts += 1;
-                        stats.prefill_misses += 1;
-                        stats.misses += 1;
+    enum ExpertOffload<'a> {
+        W8a8(&'a crate::hmx::experts::Experts, Vec<(usize, Vec<usize>)>),
+        Mxfp4(
+            &'a crate::hmx::mxfp4_hmx::Mxfp4Experts,
+            Vec<(usize, Vec<usize>)>,
+        ),
+    }
+    #[cfg(feature = "npu-prefill")]
+    let offload = hmx.and_then(|layer| {
+        if let Some(mxfp4) = layer.0.mxfp4_experts.as_ref() {
+            if latent.len() >= mxfp4.mode.min_rows() {
+                let selected = mxfp4.select(b, cache, &ends[..=s.experts]);
+                if !selected.is_empty() {
+                    let jobs: Vec<_> = selected
+                        .into_iter()
+                        .map(|id| {
+                            let routes = bin(id).to_vec();
+                            cpu_ends[id + 1] = ends[id];
+                            stats.routes += routes.len() as u64;
+                            stats.hits += routes.len() as u64;
+                            (id, routes)
+                        })
+                        .collect();
+                    let mut removed = 0;
+                    for i in 1..=s.experts {
+                        removed += ends[i] - cpu_ends[i];
+                        cpu_ends[i] = ends[i] - removed;
                     }
-                    (id, routes)
-                })
-                .collect();
-            // Rebuild CPU counts without moving the route indices used by bin().
-            let mut removed = 0;
-            for i in 1..=s.experts {
-                removed += ends[i] - cpu_ends[i];
-                cpu_ends[i] = ends[i] - removed;
+                    return Some((layer, ExpertOffload::Mxfp4(mxfp4, jobs)));
+                }
             }
-            Some((layer, experts, jobs))
-        });
+        }
+        if latent.len() < crate::hmx::MIN_ROWS {
+            return None;
+        }
+        let experts = layer.0.experts.as_ref()?;
+        let selected = experts.config.select(&ends[..=s.experts]);
+        if selected.is_empty() {
+            return None;
+        }
+        let jobs: Vec<_> = selected
+            .into_iter()
+            .map(|id| {
+                let routes = bin(id).to_vec();
+                cpu_ends[id + 1] = ends[id];
+                stats.routes += routes.len() as u64;
+                if cache.resident(b, id) {
+                    stats.hits += routes.len() as u64;
+                } else {
+                    stats.distinct_cold_experts += 1;
+                    stats.prefill_misses += 1;
+                    stats.misses += 1;
+                }
+                (id, routes)
+            })
+            .collect();
+        // Rebuild CPU counts without moving the route indices used by bin().
+        let mut removed = 0;
+        for i in 1..=s.experts {
+            removed += ends[i] - cpu_ends[i];
+            cpu_ends[i] = ends[i] - removed;
+        }
+        Some((layer, ExpertOffload::W8a8(experts, jobs)))
+    });
     let results_by_route = std::sync::Mutex::new((
         vec![vec![]; ids.len()],
         Stats::default(),
@@ -2080,35 +2112,66 @@ pub(crate) fn stream_outputs(
         )
     };
     #[cfg(feature = "npu-prefill")]
-    if let Some((layer, experts, jobs)) = offload {
-        let sweep = crate::hmx::experts::Sweep {
-            layer,
-            cache: cache_ref,
-            weights: &w.experts,
-            latent,
-            cancel,
+    if let Some((layer, kind)) = offload {
+        let jobs = match kind {
+            ExpertOffload::W8a8(experts, jobs) => {
+                let sweep = crate::hmx::experts::Sweep {
+                    layer,
+                    cache: cache_ref,
+                    weights: &w.experts,
+                    latent,
+                    cancel,
+                };
+                // Start the reader pipeline even with a single CPU compute worker.
+                let count = jobs.iter().map(|(_, r)| r.len()).sum();
+                let mut rows = vec![vec![0.; s.latent]; count];
+                let mut result = None;
+                cache_ref.io.readers.in_place_scope(|scope| {
+                    scope.spawn(|_| {
+                        let start = Instant::now();
+                        result = Some(
+                            sweep
+                                .run(experts, &jobs, &mut rows)
+                                .map(|_| start.elapsed()),
+                        );
+                    });
+                    cpu()
+                })?;
+                let elapsed = result.expect("reader scope joined")?;
+                stats.hmx_experts += jobs.len() as u64;
+                stats.hmx_expert += elapsed;
+                for (&route, row) in jobs.iter().flat_map(|(_, r)| r).zip(rows) {
+                    results_by_route.lock().unwrap().0[route] = row;
+                }
+                jobs
+            }
+            ExpertOffload::Mxfp4(mxfp4, jobs) => {
+                let sweep = crate::hmx::mxfp4_hmx::Mxfp4Sweep {
+                    layer,
+                    cache: cache_ref,
+                    latent,
+                    cancel,
+                };
+                let count = jobs.iter().map(|(_, r)| r.len()).sum();
+                let mut rows = vec![vec![0.; s.latent]; count];
+                let mut result = None;
+                rayon::in_place_scope(|scope| {
+                    scope.spawn(|_| {
+                        let start = Instant::now();
+                        result = Some(sweep.run(mxfp4, &jobs, &mut rows).map(|_| start.elapsed()));
+                    });
+                    cpu()
+                })?;
+                let elapsed = result.expect("mxfp4 scope joined")?;
+                stats.hmx_experts += jobs.len() as u64;
+                stats.hmx_expert += elapsed;
+                for (&route, row) in jobs.iter().flat_map(|(_, r)| r).zip(rows) {
+                    results_by_route.lock().unwrap().0[route] = row;
+                }
+                jobs
+            }
         };
-        // Start the reader pipeline even with a single CPU compute worker.
-        let count = jobs.iter().map(|(_, r)| r.len()).sum();
-        let mut rows = vec![vec![0.; s.latent]; count];
-        let mut result = None;
-        cache_ref.io.readers.in_place_scope(|scope| {
-            scope.spawn(|_| {
-                let start = Instant::now();
-                result = Some(
-                    sweep
-                        .run(experts, &jobs, &mut rows)
-                        .map(|_| start.elapsed()),
-                );
-            });
-            cpu()
-        })?;
-        let elapsed = result.expect("reader scope joined")?;
-        stats.hmx_experts += jobs.len() as u64;
-        stats.hmx_expert += elapsed;
-        for (&route, row) in jobs.iter().flat_map(|(_, r)| r).zip(rows) {
-            results_by_route.lock().unwrap().0[route] = row;
-        }
+        let _ = jobs;
     } else {
         cpu()?;
     }

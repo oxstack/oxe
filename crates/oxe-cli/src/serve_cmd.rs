@@ -2335,6 +2335,7 @@ impl Host {
             "OXE_NEMO_HMX_2PASS",
             "OXE_NEMO_MIXER_TILE",
             "OXE_NEMO_HMX_EXPERTS",
+            "OXN_NEMO_MXFP4_HMX",
             "OXE_NEMO_HMX_EXPERT_MIN_ROWS",
             "OXE_NEMO_HMX_EXPERT_FRAC",
             "OXE_NEMO_PREFILL_BATCH",

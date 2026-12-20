@@ -1,5 +1,6 @@
 //! Set A and B prefill with a single dedicated FastRPC submitter.
 pub(crate) mod experts;
+pub(crate) mod mxfp4_hmx;
 use crate::stats::Stats;
 use crate::{
     descriptor::{Descriptor, Ffn, Mixer},
@@ -121,6 +122,7 @@ pub(crate) struct HmxRuntime {
     ctx: NpuCtx,
     pub(crate) dsa: bool,
     pub(crate) dsa_stream: bool,
+    pub(crate) mxfp4_moe: bool,
     submit: Arc<Submit>,
     pub fused: bool,
 }
@@ -136,7 +138,8 @@ impl HmxRuntime {
                 | oxn::CAP_VTCM_FFN
                 | oxn::CAP_DSA
                 | oxn::CAP_DSA_STREAM
-                | oxn::CAP_VTCM_DRAFT,
+                | oxn::CAP_VTCM_DRAFT
+                | oxn::CAP_NEMO_MXFP4_MOE,
         )
     }
     pub fn open_with_caps(
@@ -164,6 +167,9 @@ impl HmxRuntime {
         };
         let dsa = std::env::var("OXE_NEMO_HMX_DSA").as_deref() == Ok("1") && backend.supports_dsa();
         let dsa_stream = dsa && backend.supports_dsa_stream();
+        let mxfp4_moe = backend.supports_nemo_mxfp4_moe()
+            && (backend.vtcm_bytes() as u64)
+                >= oxn::nemo_mxfp4_vtcm_min(crate::NANO.latent as u32, crate::NANO.hidden as u32);
         let fused = backend.supports_w8a8_relu2()
             && backend.supports_w8a8_xu8()
             && backend.supports_vtcm_ffn()
@@ -214,6 +220,7 @@ impl HmxRuntime {
             fused,
             dsa,
             dsa_stream,
+            mxfp4_moe,
             submit: Arc::new(Submit::new()?),
             layers: vec![HashMap::new(); 40],
         })
@@ -675,6 +682,7 @@ impl Drop for Submit {
 
 pub(crate) struct Slot {
     pub experts: Option<experts::Experts>,
+    pub mxfp4_experts: Option<mxfp4_hmx::Mxfp4Experts>,
     pub(crate) dsa: bool,
     pub(crate) dsa_stream: bool,
     submit: Arc<Submit>,
@@ -698,11 +706,25 @@ impl Slot {
             .transpose()?;
         Ok(Self {
             experts,
+            mxfp4_experts: None,
             submit: rt.submit.clone(),
             dsa: rt.dsa,
             dsa_stream: rt.dsa_stream,
             runtime: Mutex::new(rt),
         })
+    }
+
+    pub fn with_mxfp4(mut self, mode: mxfp4_hmx::Mode, s: Shape) -> Result<Self> {
+        if mode.enabled() {
+            let attach = {
+                let rt = self.runtime.lock().map_err(|_| "HMX mutex poisoned")?;
+                rt.mxfp4_moe
+                    .then(|| mxfp4_hmx::Mxfp4Experts::new(&rt.ctx, mode, s))
+                    .transpose()?
+            };
+            self.mxfp4_experts = attach;
+        }
+        Ok(self)
     }
 }
 #[derive(Clone, Copy)]

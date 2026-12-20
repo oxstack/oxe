@@ -13,8 +13,8 @@ use std::sync::Mutex;
 use crate::{
     AttnParams, Backend, BatchArgs, Buf, DsaParams, GemmArgs, GemmStats, GemmW8a8Args, HcChainArgs,
     MoeFfnArgs, VtcmDraftCrcStats, VtcmDraftKvStats, VtcmDraftLoadStats, VtcmDraftStepStats,
-    OP_ATTN, OP_BATCH, OP_DSA, OP_GEMM_W8A8, OP_VTCM_DRAFT, VDRAFT_F_CHECK_CRC, VDRAFT_SUB_CRC,
-    VDRAFT_SUB_LOAD, VDRAFT_SUB_RESET_KV, VDRAFT_SUB_REWIND_KV, VDRAFT_SUB_STEP,
+    OP_ATTN, OP_BATCH, OP_DSA, OP_GEMM_W8A8, OP_NEMO_MXFP4_MOE, OP_VTCM_DRAFT, VDRAFT_F_CHECK_CRC,
+    VDRAFT_SUB_CRC, VDRAFT_SUB_LOAD, VDRAFT_SUB_RESET_KV, VDRAFT_SUB_REWIND_KV, VDRAFT_SUB_STEP,
 };
 
 #[repr(C)]
@@ -760,6 +760,67 @@ impl Device {
             == (crate::CAP_DSA | crate::CAP_DSA_STREAM)
     }
 
+    /// True when the loaded DSP skeleton advertises `OXN_CAP_NEMO_MXFP4_MOE` (`OP 27`).
+    pub fn has_nemo_mxfp4_moe(&mut self) -> bool {
+        (self.query_info_caps() & crate::CAP_NEMO_MXFP4_MOE) != 0
+    }
+
+    /// Execute `OXN_OP_NEMO_MXFP4_MOE = 27` (exact in-VTCM E2M1->FP16 HMX ReLU^2 MoE batch).
+    pub fn nemo_mxfp4_moe(
+        &mut self,
+        session: usize,
+        p: &crate::NemoMxfp4Args,
+    ) -> Result<GemmStats, String> {
+        if self.failed() {
+            return Err("device failed or closed".into());
+        }
+        if session >= self.sessions() {
+            return Err("nemo_mxfp4_moe session out of range".into());
+        }
+        if self.imports.is_readonly(session as u32, p.y_slot) {
+            return Err("nemo_mxfp4_moe output is read-only weight slot".into());
+        }
+        let a = p.try_to_wire_args()?;
+        let mut rsp = OxnRsp {
+            status: 0,
+            op: 0,
+            v: [0; 12],
+            magic: 0,
+            pad: 0,
+        };
+        let mut wall = 0f64;
+        let mut err = [0 as c_char; ERR_LEN];
+        let rc = unsafe {
+            oxn_host_cmd(
+                self.h,
+                session as c_int,
+                OP_NEMO_MXFP4_MOE,
+                a.as_ptr(),
+                a.len() as c_int,
+                &mut rsp,
+                &mut wall,
+                err.as_mut_ptr(),
+                ERR_LEN,
+            )
+        };
+        if rc != 0 {
+            return Err(format!("oxn NEMO_MXFP4_MOE: {}", err_text(&err)));
+        }
+        let v = &rsp.v;
+        let q = |lo: usize| v[lo] as u64 | ((v[lo + 1] as u64) << 32);
+        Ok(GemmStats {
+            wall_s: wall,
+            dsp_us: v[GV_QTIMER_US],
+            pcycles: q(0),
+            wait_pcycles: q(2),
+            hmx_pcycles: q(9),
+            deq_pcycles: v[11] as u64,
+            steps: v[5],
+            r: v[6],
+            c: v[7],
+        })
+    }
+
     /// True when the loaded DSP skeleton advertises `OXN_CAP_VTCM_DRAFT` (`OXN_OP_VTCM_DRAFT = 26`).
     pub fn has_vtcm_draft(&mut self) -> bool {
         (self.query_info_caps() & crate::CAP_VTCM_DRAFT) != 0
@@ -1348,6 +1409,18 @@ impl Backend for Device {
 
     fn supports_dsa_stream(&mut self) -> bool {
         Device::has_dsa_stream(self)
+    }
+
+    fn supports_nemo_mxfp4_moe(&mut self) -> bool {
+        Device::has_nemo_mxfp4_moe(self)
+    }
+
+    fn nemo_mxfp4_moe(
+        &mut self,
+        session: usize,
+        args: &crate::NemoMxfp4Args,
+    ) -> Result<GemmStats, String> {
+        Device::nemo_mxfp4_moe(self, session, args)
     }
 
     fn supports_vtcm_draft(&mut self) -> bool {
