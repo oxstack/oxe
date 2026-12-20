@@ -1679,7 +1679,7 @@ impl<S> PrefixCache<S> {
         if limit == self.tokens.len() {
             return false;
         }
-        let raw_live_snap = deepest(&self.snaps, limit);
+        let raw_live_snap = deepest(&self.snaps, limit).max(eng.turn_position(&prompt[..limit]));
         let live_snap = if self.tokens.len() > 256 && raw_live_snap < 64 {
             0
         } else {
@@ -1901,7 +1901,7 @@ impl<S> PrefixCache<S> {
                 restore_ms: 0.0,
             };
         }
-        let raw_live_snap = deepest(&self.snaps, limit);
+        let raw_live_snap = deepest(&self.snaps, limit).max(eng.turn_position(&prompt[..limit]));
         // Never restore a tiny `< 64`-token live checkpoint (e.g. a 1-token BOS overlap) after a
         // long (`> 256`-token) prompt: starting fresh from `reset()` keeps drafters 100% clean.
         let live_snap = if self.tokens.len() > 256 && raw_live_snap < 64 {
@@ -2149,14 +2149,18 @@ impl<S> PrefixCache<S> {
             return Ok(0);
         }
         let clock = self.clock;
-        let s = self
-            .snaps
-            .iter_mut()
-            .find(|s| s.pos == pos)
-            .expect("checkpoint at pos");
-        s.used = clock;
-        eng.restore(&s.s)?;
-        self.clean = s.clean;
+        if let Some(s) = self.snaps.iter_mut().find(|s| s.pos == pos) {
+            s.used = clock;
+            eng.restore(&s.s)?;
+            self.clean = s.clean;
+        } else {
+            let prefix = self
+                .tokens
+                .get(..pos)
+                .ok_or_else(|| crate::engine::EngineError("invalid turn position".into()))?;
+            eng.restore_turn(prefix, deepest(&self.snaps, pos))?;
+            self.clean = false;
+        }
         self.epoch += 1;
         self.tokens.truncate(pos);
         self.live_blocks.truncate(pos / RADIX_BLOCK);
@@ -3174,6 +3178,7 @@ mod kv_truncate_tests {
     use crate::engine::{EngineError, Result};
 
     struct KvStub {
+        rung: usize,
         pure_attn: bool,
         tokens: Vec<u32>,
         logits: Vec<f32>,
@@ -3182,6 +3187,7 @@ mod kv_truncate_tests {
     impl KvStub {
         fn new(pure_attn: bool) -> Self {
             Self {
+                rung: 0,
                 pure_attn,
                 tokens: Vec::new(),
                 logits: vec![0.0; 64],
@@ -3189,7 +3195,43 @@ mod kv_truncate_tests {
         }
     }
 
+    #[test]
+    fn m3_prepare_selects_deepest_clean_live_rung() {
+        for (taint, expected) in [(None, 512), (Some(511), 256)] {
+            let mut eng = KvStub::new(false);
+            let mut cache = PrefixCache::new(4);
+            let mut prompt: Vec<_> = (0..800).collect();
+            eng.prefill(&prompt[..256]).unwrap();
+            cache.appended(&prompt[..256]);
+            cache.checkpoint(&mut eng).unwrap();
+            eng.prefill(&prompt[256..]).unwrap();
+            cache.appended(&prompt[256..]);
+            eng.rung = 512;
+            if let Some(pos) = taint {
+                cache.mark_fast_taint(pos);
+            }
+            prompt[650] = 0;
+            assert_eq!(cache.prepare(&mut eng, &prompt, true).unwrap(), expected);
+            assert_eq!(cache.tokens, prompt[..expected]);
+            assert_eq!(eng.tokens, cache.tokens);
+        }
+    }
+
     impl Engine for KvStub {
+        fn turn_position(&self, prefix: &[u32]) -> usize {
+            if self.rung <= prefix.len() {
+                self.rung
+            } else {
+                0
+            }
+        }
+        fn restore_turn(&mut self, prefix: &[u32], ordinary: usize) -> Result<()> {
+            assert_eq!(ordinary, 256);
+            assert_eq!(prefix.len(), self.rung);
+            assert!(self.tokens.starts_with(prefix));
+            self.tokens.truncate(self.rung);
+            Ok(())
+        }
         type Snapshot = usize;
         fn n_ctx(&self) -> usize {
             1024

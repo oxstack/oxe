@@ -2823,6 +2823,116 @@ impl Drop for PinCpu0Guard {
     }
 }
 
+/// Engine-local only. Unlike parked/disk state these records reference the
+/// current KV allocation. Invalidate on reset, KV replacement or rewind.
+/// Store raw bytes so FP32 signed zeros and NaN payloads survive unchanged.
+#[derive(Default)]
+struct TurnLadder {
+    budget: usize,
+    bytes: usize,
+    rungs: std::collections::VecDeque<Qwen4Snapshot>,
+    stored: u64,
+    hits: u64,
+    saved: u64,
+}
+
+impl TurnLadder {
+    fn truncate(&mut self, pos: usize) {
+        while self.rungs.back().is_some_and(|r| r.pos > pos) {
+            self.bytes -= self.rungs.pop_back().unwrap().allocation();
+        }
+    }
+
+    fn reserve(&mut self, bytes: usize) -> bool {
+        if bytes > self.budget {
+            return false;
+        }
+        while self.bytes > self.budget - bytes {
+            self.bytes -= self.rungs.pop_front().unwrap().allocation();
+        }
+        true
+    }
+
+    fn push(&mut self, snap: Qwen4Snapshot) {
+        let bytes = snap.allocation();
+        if self.reserve(bytes) {
+            self.bytes += bytes;
+            self.rungs.push_back(snap);
+            self.stored += 1;
+        }
+    }
+
+    fn nearest(&self, prefix: &[u32]) -> usize {
+        self.rungs
+            .iter()
+            .rev()
+            .find(|s| s.pos <= prefix.len() && prefix.starts_with(&s.toks))
+            .map_or(0, |s| s.pos)
+    }
+}
+
+impl Qwen4Snapshot {
+    fn allocation(&self) -> usize {
+        size_of::<Self>()
+            + self.rec.capacity()
+            + self.toks.capacity() * 4
+            + self.mtp.as_ref().map_or(0, |(_, h)| h.capacity() * 4)
+    }
+}
+
+#[test]
+fn m3_segment_boundaries_are_contiguous() {
+    for n in 16385..=32768 {
+        let split = segment_rows(n);
+        assert!(split.is_multiple_of(64) && split <= 16384);
+        assert!((24..=16384).contains(&(n - split)));
+        assert_eq!(segment_rows(n - split), n - split);
+    }
+    assert_eq!(segment_rows(16456), 16384);
+}
+
+#[test]
+fn m3_turn_ladder_raw_bytes_fifo_and_branch_isolation() {
+    let rung = |pos| Qwen4Snapshot {
+        pos,
+        rec: [0x80000000u32, 0x7fc00001, 0x00000001]
+            .into_iter()
+            .flat_map(u32::to_ne_bytes)
+            .collect(),
+        mtp: Some((true, vec![f32::from_bits(0x80000000)])),
+        toks: (0..pos as u32).collect(),
+    };
+    let mut l = TurnLadder::default();
+    l.push(rung(64));
+    assert_eq!(l.bytes, 0);
+    l.budget = rung(128).allocation() + rung(192).allocation();
+    for p in [64, 128, 192] {
+        l.push(rung(p));
+    }
+    assert_eq!(l.bytes, l.budget);
+    assert_eq!(l.nearest(&rung(100).toks), 0);
+    assert_eq!(l.nearest(&rung(192).toks), 192);
+    let mut edited = rung(200).toks;
+    edited[160] = 0;
+    assert_eq!(l.nearest(&edited), 128);
+    edited[0] = 3;
+    assert_eq!(l.nearest(&edited), 0);
+    l.truncate(160);
+    assert_eq!(l.rungs[0].rec, rung(128).rec);
+    assert_eq!(l.rungs[0].mtp.as_ref().unwrap().1[0].to_bits(), 0x80000000);
+    l.truncate(0);
+    assert_eq!(l.bytes, 0);
+}
+
+fn segment_rows(rows: usize) -> usize {
+    // Reserve a complete continuation even one token over the ceiling.
+    if (16385..16408).contains(&rows) {
+        16384 - 64
+    } else {
+        rows.min(16384)
+    }
+}
+
 pub struct Qwen4Snapshot {
     pos: usize,
     rec: Vec<u8>,
@@ -3030,6 +3140,8 @@ pub struct Qwen4Engine {
     graph_options: FgOptions,
     kv_v_q4: bool,
     admission: MetalAdmission,
+    segmented: bool,
+    ladder: TurnLadder,
     _experts: Option<Box<qwen4exp::qwen4_experts::Qwen4Experts>>,
     #[cfg(feature = "flash-npu")]
     _npu: Option<Box<qwen4exp::npu_prefill::Qwen4NpuPrefill>>,
@@ -3730,7 +3842,30 @@ impl Qwen4Engine {
         }
         let admission = metal_admission(&mut ctx, experts.as_deref())?;
         let gpu_mode = gpu.as_ref().map(|_| "vulkan");
-        let tag = admission.tag(kv_v_q4, mtp.is_some());
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let lab = cfg!(feature = "m3-lab")
+            && admission.resident
+            && dflash2.is_none()
+            && qwen4exp::qwen4_experts::metal_chain_limit() == 32768;
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        let lab = false;
+        let segmented = lab && std::env::var("OXE_METAL_LONG_CHAIN_SEGMENT").as_deref() == Ok("1");
+        let budget = if lab && std::env::var("OXE_TURN_STATE_LADDER").as_deref() == Ok("1") {
+            let mb = std::env::var("OXE_TURN_STATE_LADDER_MB")
+                .ok()
+                .and_then(|v| v.parse::<u32>().ok())
+                .unwrap_or(256);
+            // The 35 GiB lab admission leaves 3 GiB beyond the 16K plan.
+            // Reserve at least 1 GiB of that margin for KV and staging.
+            (mb.min(2048) as usize) << 20
+        } else {
+            0
+        };
+        let mut tag = admission.tag(kv_v_q4, mtp.is_some());
+        if lab {
+            eprintln!("qwen4: experimental M3 prompt schedule, baseline token parity unverified");
+            tag.push_str(&format!(":m3-seg={segmented}:ladder={budget}"));
+        }
         if gpu_mode.is_some() {
             prefix.push_str(" gpu=vulkan");
         }
@@ -3817,6 +3952,11 @@ impl Qwen4Engine {
                 )
             }),
             admission,
+            segmented,
+            ladder: TurnLadder {
+                budget,
+                ..Default::default()
+            },
             _experts: experts,
             #[cfg(feature = "flash-npu")]
             _npu: npu,
@@ -7256,6 +7396,7 @@ impl Engine for Qwen4Engine {
         }
     }
     fn reset(&mut self) {
+        self.ladder.truncate(0);
         if let Some(d) = &mut self.vdraft {
             d.reset();
         }
@@ -7390,6 +7531,9 @@ impl Engine for Qwen4Engine {
         self.ctx.pos() == 0
             && (rows <= 6144 || self.admission.resident)
             && (128..=qwen4exp::qwen4_experts::metal_chain_limit()).contains(&rows)
+            && (rows <= 16384
+                || self.segmented
+                || qwen4exp::qwen4_experts::metal_chain_limit() == 24576)
             && qwen4exp::qwen4_experts::metal_qwen_enabled()
     }
 
@@ -7399,7 +7543,7 @@ impl Engine for Qwen4Engine {
         // index pools before the split are immutable and remain in place.
         (self.admission.resident
             && self.dflash2.is_none()
-            && qwen4exp::qwen4_experts::metal_chain_limit() > 16384
+            && qwen4exp::qwen4_experts::metal_chain_limit() == 24576
             && (8192..=qwen4exp::qwen4_experts::metal_chain_limit()).contains(&rows))
         .then(|| ((rows / 2 + 2048) / 4096) * 4096)
     }
@@ -7691,6 +7835,68 @@ impl Engine for Qwen4Engine {
         self.sam_scope_new_turn = scope.is_some();
         self.sam_scope = scope;
     }
+    fn resident_append(&self, remaining: usize) -> Option<usize> {
+        if !self.segmented {
+            return None;
+        }
+        let pos = self.ctx.pos();
+        (remaining <= 32768usize.saturating_sub(pos)
+            && (pos > 0 || remaining > 16384)
+            && remaining >= 24)
+            .then(|| segment_rows(remaining))
+    }
+
+    fn turn_ladder_enabled(&self) -> bool {
+        self.ladder.budget > 0
+            && self.ctx.pos() < 32768
+            && self.ladder.budget >= self.snapshot_size_hint() + size_of::<Qwen4Snapshot>()
+    }
+
+    fn capture_turn(&mut self) -> Result<()> {
+        let pos = self.ctx.pos();
+        if !(64..=32768).contains(&pos) {
+            return Ok(());
+        }
+        self.ladder.truncate(pos - 1);
+        if self
+            .ladder
+            .reserve(self.snapshot_size_hint() + size_of::<Qwen4Snapshot>())
+        {
+            let snap = self.snapshot()?;
+            self.ladder.push(snap);
+        }
+        Ok(())
+    }
+
+    fn turn_position(&self, prefix: &[u32]) -> usize {
+        self.ladder.nearest(prefix)
+    }
+
+    fn restore_turn(&mut self, prefix: &[u32], ordinary: usize) -> Result<()> {
+        let pos = prefix.len();
+        self.ladder.truncate(pos);
+        let Some(s) = self.ladder.rungs.pop_back() else {
+            return Err(EngineError("missing rung".into()));
+        };
+        self.ladder.bytes -= s.allocation();
+        if s.pos != pos || s.toks != prefix {
+            return Err(EngineError("turn prefix changed".into()));
+        }
+        self.restore(&s)?;
+        self.ladder.bytes += s.allocation();
+        self.ladder.rungs.push_back(s);
+        self.ladder.hits += 1;
+        self.ladder.saved += pos.saturating_sub(ordinary) as u64;
+        Ok(())
+    }
+
+    fn report_stats(&self) {
+        let l = &self.ladder;
+        if l.budget > 0 {
+            eprintln!("turn_ladder_rungs_stored={} turn_ladder_hits={} turn_ladder_tokens_saved={} turn_ladder_bytes={}",l.stored,l.hits,l.saved,l.bytes);
+        }
+    }
+
     fn snapshot(&mut self) -> Result<Self::Snapshot> {
         self.snapshot_into(Vec::new())
     }
@@ -7700,6 +7906,7 @@ impl Engine for Qwen4Engine {
         self.snapshot_into(old.rec)
     }
     fn restore(&mut self, s: &Self::Snapshot) -> Result<()> {
+        self.ladder.truncate(s.pos);
         if let Some(d) = &mut self.vdraft {
             d.reset();
         }
@@ -7776,6 +7983,7 @@ impl Engine for Qwen4Engine {
         self.ctx.kv_rows_save(a, b, w).map_err(state_io_error)
     }
     fn kv_rows_load(&mut self, a: usize, b: usize, r: &mut dyn Read) -> Result<()> {
+        self.ladder.truncate(0);
         self.ctx.kv_rows_load(a, b, r).map_err(state_io_error)
     }
     fn snap_save(&mut self, s: &Self::Snapshot, w: &mut dyn Write) -> Result<()> {
@@ -7817,6 +8025,7 @@ impl Engine for Qwen4Engine {
         write_qwen4_snap(w, pos, &rec, &toks, Qwen4SnapMtp::None)
     }
     fn snap_load(&mut self, r: &mut dyn Read, n_pos: usize) -> Result<()> {
+        self.ladder.truncate(0);
         if let Some(d) = &mut self.vdraft {
             d.reset();
         }
@@ -7940,6 +8149,7 @@ impl Engine for Qwen4Engine {
     }
     #[expect(clippy::chunks_exact_to_as_chunks)]
     fn load_state(&mut self, r: &mut dyn Read, n_pos: usize) -> Result<()> {
+        self.ladder.truncate(0);
         if let Some(d) = &mut self.vdraft {
             d.reset();
         }

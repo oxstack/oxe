@@ -173,6 +173,11 @@ fn main() {
             format!("R\"moe(#include <metal_stdlib>\nusing namespace metal;\n#define RESIDENT_PANEL 1\n#define QWEN_GROUPED 1\n{panels}\n{grouped})moe\""))
             .expect("embed Metal experts");
         let chain = std::fs::read_to_string(csrc.join("chain.metal")).expect("read Metal chain");
+        let chain = if cfg!(feature = "m3-lab") {
+            format!("#define M3_LAB 1\n{chain}")
+        } else {
+            chain
+        };
         std::fs::write(out.join("chain_source.h"),
             format!("R\"metal(#include <metal_stdlib>\nusing namespace metal;\n#define RESIDENT_PANEL 1\n#define QWEN_GROUPED 1\n{panels}\n{grouped}\n{source}\n{qsa}\n{chain})metal\""))
             .expect("embed Metal chain");
@@ -189,6 +194,7 @@ fn main() {
             .file(csrc.join("gdn_audit.mm"))
             .file(csrc.join("grouped.mm"))
             .file(csrc.join("chain.mm"))
+            .define("M3_LAB", if cfg!(feature = "m3-lab") { "1" } else { "0" })
             .define(
                 "PROFILE_ENV",
                 Some(format!("\"{}\"", "OXE_METAL_RESIDENT_PROFILE").as_str()),
