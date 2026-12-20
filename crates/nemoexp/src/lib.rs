@@ -27,6 +27,7 @@ mod stats;
 pub mod stq;
 #[cfg(test)]
 mod test_alloc;
+pub mod tq4;
 mod weights;
 #[cfg(feature = "testkit")]
 pub use engine::mini::{
@@ -35,7 +36,10 @@ pub use engine::mini::{
 pub use engine::{
     prefill_batch, Engine, NemoSession, NemoShared, PrefixStore, Snapshot, MAX_VERIFY_ROWS,
 };
-pub use weights::{inspect, inspect_with_env, is_directory, kv_budget, kv_fp8, KV_BYTES, RESERVE};
+pub use weights::{
+    inspect, inspect_with_env, is_directory, kv_budget, kv_budget_mode, kv_fp8, kv_mode, kv_tq4,
+    KvMode, KV_BYTES, RESERVE,
+};
 
 /// Check a Linux CPU list with the same bounds and range rules as Nano affinity.
 #[cfg(target_os = "linux")]

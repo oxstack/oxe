@@ -53,7 +53,7 @@ pub fn prefill_batch() -> usize {
 pub struct NemoShared {
     pub(crate) rendezvous: bool,
     hybrid: bool,
-    kv_fp8: bool,
+    kv_mode: weights::KvMode,
     screen: Option<Mutex<crate::mtp_screen::Screen>>,
     #[cfg(feature = "npu-prefill")]
     drafter: Option<vtcm::Drafter>,
@@ -112,7 +112,7 @@ impl NemoShared {
     /// queue. The arena still charges the actual allocation under its lock.
     pub fn session_fits(&self, history: u64) -> bool {
         let bytes = SESSION
-            + weights::initial(self.ctx, self.grow) as u64 * weights::kv_budget(self.kv_fp8);
+            + weights::initial(self.ctx, self.grow) as u64 * weights::kv_budget_mode(self.kv_mode);
         (self.available)().is_some_and(|free| free.saturating_sub(RESERVE + bytes) >= history)
             && self
                 .lock()
@@ -122,7 +122,7 @@ impl NemoShared {
     pub fn new_session(self: &Arc<Self>) -> Result<NemoSession> {
         let mut arena = self.lock()?;
         let bytes = SESSION
-            + weights::initial(self.ctx, self.grow) as u64 * weights::kv_budget(self.kv_fp8);
+            + weights::initial(self.ctx, self.grow) as u64 * weights::kv_budget_mode(self.kv_mode);
         arena.charge(bytes, self.available)?;
         let result = NemoSession::empty(self.clone());
         if result.is_err() {
@@ -243,7 +243,7 @@ impl Arena {
 pub type Engine = NemoSession;
 
 pub struct Snapshot {
-    kv_fp8: bool,
+    kv_mode: weights::KvMode,
     depth: usize,
     fingerprint: [u8; 32],
     gdp: Vec<Gdp>,
@@ -621,8 +621,9 @@ impl NemoSession {
         stq: Option<Box<crate::stq::Store>>,
         oracle_pre_reserved: u64,
     ) -> Result<Self> {
-        let kv_fp8 = weights::kv_fp8();
-        let initial = weights::initial(ctx, grow) as u64 * weights::kv_budget(kv_fp8) + SESSION;
+        let kv_mode = weights::kv_mode();
+        let initial =
+            weights::initial(ctx, grow) as u64 * weights::kv_budget_mode(kv_mode) + SESSION;
         let mut cache = Cache::init(
             s,
             slots,
@@ -692,7 +693,7 @@ impl NemoSession {
                 .as_deref()
                 == Ok("1"),
             hybrid: std::env::var("OXE_COHORT_KV_HYBRID").as_deref() == Ok("1"),
-            kv_fp8,
+            kv_mode,
             screen: screen.map(Mutex::new),
             #[cfg(feature = "npu-prefill")]
             drafter,
@@ -771,7 +772,7 @@ impl NemoSession {
         let reserved = weights::initial(ctx, shared.grow);
         let mut kv = Vec::new();
         for (block, w) in &shared.plan.blocks {
-            let mut cache = super::graph::Kv::new(shared.kv_fp8);
+            let mut cache = super::graph::Kv::new(shared.kv_mode);
             if !w.m.is_empty() && block.mixer == super::descriptor::Mixer::Dsa {
                 cache.reserve(s, reserved)?
             }
@@ -1077,7 +1078,7 @@ impl NemoSession {
     pub fn snapshot(&self) -> Snapshot {
         Snapshot {
             depth: self.depth,
-            kv_fp8: self.graph.shared.kv_fp8,
+            kv_mode: self.graph.shared.kv_mode,
             fingerprint: self.graph.shared.plan.fingerprint,
             gdp: self.bank.clone(),
             tokens: self.tokens.clone(),
@@ -1085,7 +1086,7 @@ impl NemoSession {
         }
     }
     pub fn restore(&mut self, s: &Snapshot) -> Result<()> {
-        if s.kv_fp8 != self.graph.shared.kv_fp8
+        if s.kv_mode != self.graph.shared.kv_mode
             || s.fingerprint != self.graph.shared.plan.fingerprint
         {
             return Err("Nano snapshot model or dense quantization mismatch".into());
@@ -1208,8 +1209,8 @@ impl NemoSession {
     }
     pub fn stats(&self) -> String {
         let mut stats = format!(
-            "dense={} kv_fp8_enabled={} kv_bytes_per_token={} {} attn_prefetch_layers={} attn_prefetch_submitted={} attn_prefetch_hits={} expert_overlap={}",
-            self.graph.shared.plan.dense.name(), self.kv_fp8_enabled(), self.kv_row_bytes(),
+            "dense={} kv_fp8_enabled={} kv_tq4_enabled={} kv_bytes_per_token={} {} attn_prefetch_layers={} attn_prefetch_submitted={} attn_prefetch_hits={} expert_overlap={}",
+            self.graph.shared.plan.dense.name(), self.kv_fp8_enabled(), self.kv_tq4_enabled(), self.kv_row_bytes(),
             self.graph.stats,
             self.graph.stats.attn_prefetch_layers,
             self.graph.stats.attn_prefetch_submitted,
@@ -1330,7 +1331,8 @@ impl NemoSession {
             return Ok(());
         }
         let next = end.next_multiple_of(CHUNK).min(self.ctx);
-        let bytes = (next - self.reserved) as u64 * weights::kv_budget(self.graph.shared.kv_fp8);
+        let bytes =
+            (next - self.reserved) as u64 * weights::kv_budget_mode(self.graph.shared.kv_mode);
         arena.charge(bytes, self.graph.shared.available)?;
         for (kv, (block, _)) in self.graph.kv.iter_mut().zip(&self.graph.shared.plan.blocks) {
             if block.mixer == super::descriptor::Mixer::Dsa {
