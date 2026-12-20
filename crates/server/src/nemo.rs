@@ -701,6 +701,29 @@ fn parked_nano_only_reuses_a_saved_position() {
 }
 
 #[test]
+fn compiler_oracle_linear_rows_are_bit_exact_on_rejection() {
+    let mut nano = Nano::fixture(nemoexp::mini_engine());
+    nano.max_depth = 7;
+    nano.spec_set_depth(7);
+    let prompt = [1, 2, 3];
+    nano.prefill(&prompt).unwrap();
+    let checked = nano.decode_linear(&[7, 0, 0, 9, 1], true).unwrap().unwrap();
+    assert_eq!(checked.extra, [0, 0]);
+    let mut plain = nemoexp::mini_engine();
+    plain.prefill(&prompt).unwrap();
+    for (row, t) in checked.rows.iter().zip([7, 0, 0]) {
+        let want = plain.decode(t).unwrap();
+        assert!(row
+            .iter()
+            .zip(want)
+            .all(|(a, b)| a.to_bits() == b.to_bits()));
+    }
+    nano.spec_rewind(1).unwrap();
+    assert_eq!(nano.inner.tokens(), [1, 2, 3, 7]);
+    assert_eq!(nano.sam.tokens(), nano.inner.tokens());
+}
+
+#[test]
 fn fused_edit_commits_only_verified_tokens() {
     for (budget, accepted) in [(7, 7), (7, 5), (7, 3), (5, 5), (3, 3), (1, 1)] {
         let mut nano = Nano::fixture(nemoexp::mini_engine());

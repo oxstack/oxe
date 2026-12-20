@@ -3361,6 +3361,87 @@ impl Engine for OxeEngine {
             + s.dflash2.as_ref().map_or(0, DsparkSnapshot::bytes)
             + s.nanbeige_sam.as_ref().map_or(0, |v| v.len() * 4)
     }
+    #[cfg(target_os = "linux")]
+    fn future_job(&self, rows: usize) -> Option<crate::engine::FutureJob> {
+        // Only the plain CPU constructor. No shared scratch, device queues,
+        // mutable draft drivers or speculative modes on the private engine.
+        if self.eng.verify_lanes() != 1
+            || self.mtp.is_some()
+            || self.dflash2.is_some()
+            || self.dspark.is_some()
+            || self.nanbeige_spec.is_some()
+            || self.kv_growth.is_some()
+            || self.eng.streams_experts()
+            || self.eng.plan.desc.n_expert != 0
+            || self.eng.arena_bytes() > 128 << 20
+            || self.prefill_scratch_bytes() > 128 << 20
+            || self.eng.prefill_ctx_bytes_allocated()? > 128 << 20
+            || self.eng.prefill_scratch_rows() < rows
+            || self.eng.pos() + rows > self.eng.n_ctx
+            || self
+                .eng
+                .state_bytes()
+                .checked_add(self.eng.kv_row_bytes().checked_mul(rows)?)?
+                > 32 << 20
+        {
+            return None;
+        }
+        #[cfg(feature = "npu-prefill")]
+        if self.npu_prefill_identity.is_some() {
+            return None;
+        }
+        #[cfg(all(feature = "resident", target_arch = "aarch64"))]
+        if self.eng.has_spirv() {
+            return None;
+        }
+        let plan = self.eng.plan;
+        let ws = self.eng.weights();
+        let pos = self.eng.pos();
+        let cpus = team_for(&self.prefill_pool, &self.pool, rows)
+            .cpus()
+            .to_vec();
+        let ubatch = self.ubatch;
+        let n_ctx = self.eng.n_ctx;
+        let layout = self.eng.state_layout();
+        let attn = self.eng.pf_attn();
+        let threads = self.eng.pf_attn_threads();
+        Some(Box::new(move |base, suffix, cancel| {
+            if cancel()
+                || suffix.len() != rows
+                || crate::cache::launch_available_memory(crate::cache::meminfo().1?)? < 1024 << 20
+            {
+                return None;
+            }
+            let mut core = Core::new(
+                plan,
+                ws,
+                EngineConfig {
+                    n_ctx,
+                    logits: true,
+                    trace: false,
+                    profile: false,
+                },
+            )
+            .ok()?;
+            if core.state_layout() != layout || cancel() {
+                return None;
+            }
+            core.set_pf_attn(attn);
+            core.set_pf_attn_threads(threads);
+            core.read_state(&mut &base[..], pos).ok()?;
+            let team = DetachedPool::new(&cpus, Duration::ZERO).ok()?;
+            if cancel() {
+                return None;
+            }
+            core.prefill(&team, suffix, ubatch);
+            if cancel() || core.pos() != pos + rows {
+                return None;
+            }
+            let mut state = Vec::with_capacity(core.state_bytes());
+            core.write_state(&mut state).ok()?;
+            Some((state, core.logits().to_vec()))
+        }))
+    }
     fn state_id(&self) -> Option<String> {
         // Both disk stores and parked sessions derive their keys from this
         // layout. Keep the historical CPU identity byte-for-byte unchanged.

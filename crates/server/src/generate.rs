@@ -15,6 +15,8 @@ use tokenizer::{StreamDecoder, Token, Tokenizer};
 pub struct GenParams {
     pub tool_templates: Option<std::sync::Arc<Vec<String>>>,
     pub tool_escape_sam: bool,
+    #[doc(hidden)]
+    pub future_prefix: Option<std::sync::Arc<crate::service::FuturePrefix>>,
     /// Request a committed-token digest, optionally with an isolated plain replay.
     pub exactness: bool,
     pub verify: bool,
@@ -266,6 +268,7 @@ fn chunk_ubatches(left: usize, u: usize) -> usize {
 impl Default for GenParams {
     fn default() -> Self {
         GenParams {
+            future_prefix: None,
             exactness: false,
             verify: false,
             priority: Default::default(),
@@ -627,6 +630,7 @@ pub struct Worker<E: Engine> {
     pub mtp_sampled: bool,
     /// diagnostic env knobs, read once when the worker is built
     pub diag: DiagKnobs,
+    pub(crate) compiler_oracle: bool,
     /// repetition-loop watchdog (`--repeat-watchdog N`, 0 = off): stop with finish_reason
     /// "length" when the last N generated tokens end in a loop (see [`repeat_loop`])
     pub repeat_watchdog: usize,
@@ -1367,6 +1371,7 @@ impl<E: Engine> Worker<E> {
             mtp_guard_trips: 0,
             mtp_sampled: false,
             diag: DiagKnobs::from_env(),
+            compiler_oracle: std::env::var("OXE_COMPILER_ORACLE").as_deref() == Ok("1"),
             msg_split: false,
             warm: None,
             states: None,
@@ -2509,6 +2514,16 @@ impl<E: Engine> Worker<E> {
             // nobody reads these logits: the last prompt token is evaluated on its own below
             let res = if resident {
                 self.engine.prefill_resident(chunk).map(|_| ())
+            } else if p
+                .future_prefix
+                .as_ref()
+                .filter(|_| p.fast_mode == FastMode::Strict && p.cache_prompt && !p.ephemeral)
+                .map(|f| f.promote(self, chunk))
+                .transpose()?
+                .flatten()
+                .is_some()
+            {
+                Ok(())
             } else {
                 self.engine.prefill_quiet(chunk)
             };
@@ -2619,6 +2634,17 @@ impl<E: Engine> Worker<E> {
                 self.engine
                     .prefill_resident(chunk)
                     .map(|l| is_last.then(|| (l.to_vec(), chunk.len())))
+            } else if let Some(logits) = p
+                .future_prefix
+                .as_ref()
+                .filter(|_| {
+                    p.fast_mode == FastMode::Strict && is_last && p.cache_prompt && !p.ephemeral
+                })
+                .map(|f| f.promote(self, chunk))
+                .transpose()?
+                .flatten()
+            {
+                Ok(Some((logits, chunk.len())))
             } else if is_last {
                 self.engine
                     .prefill(chunk)
@@ -4274,6 +4300,7 @@ impl<E: Engine> Worker<E> {
         let receipt = p.exactness || p.verify;
         let fast = fast && !audit && !receipt;
         Ok(GenRun {
+            oracle: None,
             receipt: receipt.then(Box::default),
             next_score: None,
             compact_scores: receipt && !audit && p.n_probs == 0 && self.trace_logits.is_none(),
@@ -4657,6 +4684,17 @@ impl<E: Engine> Worker<E> {
                 p,
             )));
         }
+        if self.compiler_oracle
+            && run.spec_ok
+            && run.max_d > 0
+            && !p.fast_mode.is_fast()
+            && run.oracle.is_none()
+            && run.n_decoded == 0
+        {
+            run.oracle = Some(Box::new(
+                crate::compiler_oracle::CompilerOracle::from_prompt(tok, &self.cache.tokens),
+            ));
+        }
         if let Some(schema) = p.json_schema.as_ref() {
             if run.json_state.is_none() {
                 if tok.n_vocab() != self.engine.n_vocab() || run.logits.len() != tok.n_vocab() {
@@ -4831,7 +4869,11 @@ impl<E: Engine> Worker<E> {
             }
             // process_token: append text, stop strings, send the partial
             let piece = piece_for(t);
-            run.generated.push_str(&run.dec.push(&piece));
+            let decoded = run.dec.push(&piece);
+            if let Some(o) = &mut run.oracle {
+                o.commit(&decoded, t);
+            }
+            run.generated.push_str(&decoded);
             let incomplete = run.dec.has_pending();
             let mut has_next = true;
             let mut send = true;
@@ -4986,6 +5028,25 @@ impl<E: Engine> Worker<E> {
                         && popped.is_none()
                         && depth > 0
                         && run.thinking_budget.is_none();
+                    let mut linear = None;
+                    if popped.is_none() && depth > 0 {
+                        if let Some(o) = &mut run.oracle {
+                            let cap = depth.min(n_ctx.saturating_sub(self.engine.n_past() + 1));
+                            if let Some(block) = o.block(tok, t, cap) {
+                                linear = self.engine.decode_linear(&block, !run.fast)?;
+                                if let Some(v) = &linear {
+                                    let n = v
+                                        .extra
+                                        .iter()
+                                        .zip(&block[1..])
+                                        .take_while(|(a, b)| a == b)
+                                        .count();
+                                    o.attempted(&block[..=n]);
+                                }
+                            }
+                        }
+                    }
+                    let sampled = sampled && linear.is_none();
                     let tree = if sampled {
                         sample_tree(
                             &mut self.engine,
@@ -5039,18 +5100,21 @@ impl<E: Engine> Worker<E> {
                             } else {
                                 None
                             };
-                            let mut verified = None;
+                            let mut verified = linear;
                             let mut trial = None;
-                            if let Some(tool) = &mut run.tool_sam {
-                                let room =
-                                    n_ctx.saturating_sub(self.engine.n_past()).saturating_sub(1);
-                                let left = usize::try_from(p.n_predict)
-                                    .unwrap_or(usize::MAX)
-                                    .saturating_sub(run.n_decoded);
-                                if let Some(block) =
-                                    tool.propose(&run.tokens, room.min(left).min(24))
-                                {
-                                    verified = self.engine.decode_linear(block, false)?;
+                            if verified.is_none() {
+                                if let Some(tool) = &mut run.tool_sam {
+                                    let room = n_ctx
+                                        .saturating_sub(self.engine.n_past())
+                                        .saturating_sub(1);
+                                    let left = usize::try_from(p.n_predict)
+                                        .unwrap_or(usize::MAX)
+                                        .saturating_sub(run.n_decoded);
+                                    if let Some(block) =
+                                        tool.propose(&run.tokens, room.min(left).min(24))
+                                    {
+                                        verified = self.engine.decode_linear(block, false)?;
+                                    }
                                 }
                             }
                             if let Some(look) = run.triple.as_mut().filter(|_| verified.is_none()) {
@@ -5066,7 +5130,7 @@ impl<E: Engine> Worker<E> {
                                         look.propose(&self.cache.tokens, t, remaining >= 32)
                                     {
                                         trial = Some(Instant::now());
-                                        verified = self.engine.decode_triple(&block, !run.fast)?;
+                                        verified = self.engine.decode_linear(&block, !run.fast)?;
                                         if verified.as_ref().is_none_or(|v| v.extra.len() != 15) {
                                             look.disable();
                                         }
@@ -5419,6 +5483,7 @@ fn edit_candidate(cached: usize, prompt: usize) -> bool {
 /// stop at a token boundary and go on later with exactly the state an uninterrupted loop has.
 pub struct GenRun {
     tool_sam: Option<Box<crate::tool_sam::ToolSam>>,
+    oracle: Option<Box<crate::compiler_oracle::CompilerOracle>>,
     triple: Option<model::triple::Lookahead>,
     receipt: Option<Box<crate::prefix_store::Sha256>>,
     next_score: Option<f32>,
