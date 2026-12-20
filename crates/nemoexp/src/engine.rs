@@ -391,6 +391,32 @@ fn load_local_plan(
     weights::load(path, ctx, available, grow, mask)
 }
 
+fn attn_prefetch_mode(value: std::result::Result<String, std::env::VarError>) -> Result<Mode> {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Err(std::env::VarError::NotPresent) | Ok("" | "off") => Ok(Mode::Off),
+        Ok("auto") => Ok(Mode::Auto),
+        Ok("on") => Ok(Mode::On),
+        _ => Err("expected OXE_NEMO_ATTN_PREFETCH=auto, on or off".into()),
+    }
+}
+
+#[test]
+fn attn_prefetch_defaults_off() {
+    assert!(attn_prefetch_mode(Err(std::env::VarError::NotPresent)).unwrap() == Mode::Off);
+    for (value, expected) in [
+        ("", Mode::Off),
+        ("off", Mode::Off),
+        ("auto", Mode::Auto),
+        ("on", Mode::On),
+    ] {
+        assert!(
+            attn_prefetch_mode(Ok(value.into())).unwrap() == expected,
+            "{value:?}"
+        );
+    }
+    assert!(attn_prefetch_mode(Ok("invalid".into())).is_err());
+}
+
 impl NemoSession {
     pub fn open(path: &Path, ctx: usize, available: u64) -> Result<Self> {
         Self::open_with_memory(path, ctx, available, false, 7, system_available)
@@ -496,15 +522,7 @@ impl NemoSession {
             cache.decode.reserve_stq(s);
         }
         cache.stq = stq;
-        cache.attn_prefetch = match std::env::var("OXE_NEMO_ATTN_PREFETCH")
-            .map(|v| v.trim().to_ascii_lowercase())
-            .as_deref()
-        {
-            Err(std::env::VarError::NotPresent) | Ok("auto") => Mode::Auto,
-            Ok("on") => Mode::On,
-            Ok("off") => Mode::Off,
-            _ => return Err("expected OXE_NEMO_ATTN_PREFETCH=auto, on or off".into()),
-        };
+        cache.attn_prefetch = attn_prefetch_mode(std::env::var("OXE_NEMO_ATTN_PREFETCH"))?;
         cache.trunk_experts = plan
             .blocks
             .iter()
