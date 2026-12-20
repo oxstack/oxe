@@ -1,3 +1,4 @@
+mod cohort;
 mod depth;
 mod logits;
 pub(crate) mod overlap;
@@ -36,6 +37,8 @@ pub fn prefill_batch() -> usize {
 /// Shared weights and one LFU arena. Lock before entering Rayon so a
 /// nested parallel job cannot block a worker on its own cache.
 pub struct NemoShared {
+    pub(crate) rendezvous: bool,
+    hybrid: bool,
     screen: Option<Mutex<crate::mtp_screen::Screen>>,
     #[cfg(feature = "npu-prefill")]
     drafter: Option<vtcm::Drafter>,
@@ -349,6 +352,7 @@ pub struct NemoSession {
     route_path: Option<std::path::PathBuf>,
     route_pass: u64,
     warm_worker: Option<std::thread::JoinHandle<()>>,
+    cohort: bool,
     reserved: usize,
     wide_charge: u64,
     graph: Graph,
@@ -647,6 +651,8 @@ impl NemoSession {
         };
         let coarse = screen.as_ref().is_some_and(|s| s.coarse());
         let shared = Arc::new(NemoShared {
+            rendezvous: std::env::var("OXE_EXPERT_RENDEZVOUS").as_deref() == Ok("1"),
+            hybrid: std::env::var("OXE_COHORT_KV_HYBRID").as_deref() == Ok("1"),
             screen: screen.map(Mutex::new),
             #[cfg(feature = "npu-prefill")]
             drafter,
@@ -762,6 +768,7 @@ impl NemoSession {
             },
             route_path,
             ctx,
+            cohort: false,
             reserved,
             wide_charge: 0,
             tokens: vec![],
@@ -1118,6 +1125,9 @@ impl NemoSession {
                 s.w1_sigma_rows_total, s.w1_sigma_rows_pruned, s.w1_sigma_exact_cs_pruned
             ));
         }
+        if self.graph.shared.rendezvous || self.graph.shared.hybrid {
+            stats.push_str(&format!(" rendezvous_batches={} rendezvous_tokens={} rendezvous_unique_experts={} rendezvous_expert_reuses={} rendezvous_weight_bytes_saved={} cohort_hybrid_sessions={} cohort_hybrid_shared_tokens={} cohort_hybrid_kv_bytes_saved={}",s.rendezvous_batches,s.rendezvous_tokens,s.rendezvous_unique_experts,s.rendezvous_expert_reuses,s.rendezvous_weight_bytes_saved,s.cohort_hybrid_sessions,s.cohort_hybrid_shared_tokens,s.cohort_hybrid_kv_bytes_saved));
+        }
         // Never wait on a concurrent forward just to report diagnostics.
         if let Ok(arena) = self.graph.shared.arena.try_lock() {
             stats.push_str(&arena.cache.zip_stats());
@@ -1206,6 +1216,15 @@ impl NemoSession {
         Ok(y)
     }
     fn ensure(&mut self, arena: &mut Arena, additional: usize) -> Result<()> {
+        if self.cohort
+            && self.graph.kv.iter().any(|k| {
+                k.prefix
+                    .as_ref()
+                    .is_some_and(|p| p.index.len() != k.shared * self.graph.s.idx)
+            })
+        {
+            self.detach(arena)?;
+        }
         let end = self.tokens.len() + additional;
         if end <= self.reserved {
             return Ok(());
@@ -1314,12 +1333,12 @@ impl NemoSession {
     pub fn decode(&mut self, token: u32) -> Result<Row> {
         self.timed(|this| this.forward_checked(&[token], false))
     }
-    /// Advance one to four independent sessions in input order. All rows
+    /// Advance one to eight independent sessions in input order. All rows
     /// must share one model arena. Commit only after the complete head and
     /// teacher pass succeed, so a failed round can be retried unchanged.
     pub fn decode_batch(sessions: &mut [&mut Self], tokens: &[u32]) -> Result<Batch> {
-        if !(1..=4).contains(&sessions.len()) || sessions.len() != tokens.len() {
-            return Err("expected one token per Nano session (1..=4)".into());
+        if !(1..=8).contains(&sessions.len()) || sessions.len() != tokens.len() {
+            return Err("expected one token per Nano session (1..=8)".into());
         }
         let shared = sessions[0].shared();
         for (e, t) in sessions.iter().zip(tokens) {
@@ -1332,6 +1351,9 @@ impl NemoSession {
         #[cfg(feature = "npu-prefill")]
         let _active = shared.online().map(online::Online::enter);
         let mut arena = shared.lock()?;
+        if shared.hybrid && sessions.len() > 1 {
+            Self::coalesce(sessions, &mut arena);
+        }
         for e in &mut *sessions {
             e.ensure(&mut arena, 1)?;
         }
@@ -1447,6 +1469,9 @@ impl NemoSession {
         #[cfg(feature = "npu-prefill")]
         let _active = shared.online().map(online::Online::enter);
         let mut arena = shared.lock()?;
+        if prefilling && self.cohort {
+            self.detach(&mut arena)?;
+        }
         self.ensure(&mut arena, tokens.len())?;
         #[cfg(feature = "npu-prefill")]
         let _stream = if prefilling && tokens.len().min(shared.batch) >= crate::hmx::MIN_ROWS {
@@ -2224,12 +2249,13 @@ fn system_available() -> Option<u64> {
 impl Drop for NemoSession {
     fn drop(&mut self) {
         self.stop_warmup();
-        self.graph.kv.clear();
         if let Ok(mut arena) = self.graph.shared.lock() {
+            let private = self.private_bytes();
+            self.graph.kv.clear();
             arena.release(
                 SESSION
                     + self.wide_charge
-                    + self.reserved as u64 * KV_BYTES
+                    + private
                     + if self.graph.prefix1.is_some() {
                         prefix_bytes(self.graph.s)
                     } else {

@@ -264,6 +264,7 @@ kernel_decls! {
     fn fg_ctx_clear(c: *mut FgCtx);
     fn fg_ctx_release_prefill_scratch(c: *mut FgCtx) -> usize;
     fn fg_ctx_state_bytes(c: *const FgCtx) -> usize;
+    fn fg_ctx_cohort_credit(c: *const FgCtx) -> usize;
     fn fg_ctx_set_expert_fn(c: *mut FgCtx, f: Option<ExpertFn>, ud: *mut c_void);
     fn fg_ctx_set_expert_async(c: *mut FgCtx, on: c_int);
     fn fg_ctx_set_gdn_delta_replay(c: *mut FgCtx, on: c_int);
@@ -2289,6 +2290,11 @@ impl GraphCtx {
                 r => Err(format!("fg_ctx_restore_recurrent: {r}")),
             }
         }
+    }
+    /// Shared page credit during append-only multi-chat admission.
+    pub fn cohort_credit(&self) -> usize {
+        // SAFETY: the context owns the live page mappings.
+        unsafe { fg_ctx_cohort_credit(self.c) }
     }
     pub fn state_bytes(&self) -> usize {
         unsafe { fg_ctx_state_bytes(self.c) }

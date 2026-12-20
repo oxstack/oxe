@@ -1056,8 +1056,15 @@ pub(crate) fn replay(
     }
 }
 
+pub(crate) struct SharedPrefixKv {
+    pub rows: Box<[f16]>,
+    pub index: Box<[f16]>,
+}
+
 #[derive(Default)]
 pub(crate) struct Kv {
+    pub prefix: Option<std::sync::Arc<SharedPrefixKv>>,
+    pub shared: usize,
     pub(crate) rows: Vec<f16>,
     pub(crate) index: Vec<f16>,
 }
@@ -1296,6 +1303,27 @@ fn independent(s: Shape, row: &mut [f32], keys: &[f32], values: &[f32], ids: &[u
     });
 }
 impl Kv {
+    pub fn len(&self, s: Shape) -> usize {
+        self.shared + self.rows.len() / (2 * s.att)
+    }
+    pub fn parts(&self, index: bool, stride: usize) -> (&[f16], &[f16]) {
+        let head = self.prefix.as_ref().map_or(&[][..], |p| {
+            let data = if index { &p.index } else { &p.rows };
+            &data[..self.shared * stride]
+        });
+        (head, if index { &self.index } else { &self.rows })
+    }
+
+    pub fn credit(&self) -> u64 {
+        self.prefix.as_ref().map_or(0, |p| {
+            if std::sync::Arc::strong_count(p) > 1 {
+                ((p.rows.len() + p.index.len()) * 2) as u64
+            } else {
+                0
+            }
+        })
+    }
+
     fn wide(
         &self,
         s: Shape,
@@ -1388,6 +1416,7 @@ impl Kv {
         self.rows.is_empty() && self.index.is_empty()
     }
     pub fn reserve(&mut self, s: Shape, n: usize) -> Result<()> {
+        let n = n.saturating_sub(self.shared);
         self.rows
             .try_reserve_exact((n * s.att * 2).saturating_sub(self.rows.len()))
             .map_err(|e| e.to_string())?;
@@ -1397,6 +1426,8 @@ impl Kv {
     }
 
     pub fn truncate(&mut self, s: Shape, n: usize) {
+        self.shared = self.shared.min(n);
+        let n = n - self.shared;
         self.rows.truncate(n * 2 * s.att);
         self.index.truncate(n * s.idx);
     }
@@ -1478,12 +1509,12 @@ impl Kv {
         let input = crate::q8::Shared::new(x);
         self.append_rows(w, s, &input, others);
         let stride = 2 * s.att;
-        let end = self.rows.len() / stride;
+        let end = self.len(s);
         let mut q = w.m["attn_q"].shared(&input);
         let mut iq = vec![];
         let mut proj = vec![];
         let start = Instant::now();
-        if end > s.top || others.iter().any(|kv| kv.rows.len() / stride > s.top) {
+        if end > s.top || others.iter().any(|kv| kv.len(s) > s.top) {
             let mut nq = x.clone();
             for a in &mut nq {
                 norm(a, &w.v["indexer.q_norm"], Some(&w.v["indexer.q_norm.bias"]))
@@ -1493,6 +1524,7 @@ impl Kv {
         }
         stats.dsa_index_ns += start.elapsed().as_nanos();
         if others.is_empty()
+            && self.prefix.is_none()
             && (x.len() > 8 || stage.positions != 0)
             && DsaStage::fits(end, stride.max(s.idx))
         {
@@ -1524,15 +1556,25 @@ impl Kv {
             let n = if others.is_empty() {
                 end - x.len() + t + 1
             } else {
-                src.rows.len() / stride
+                src.len(s)
             };
-            let kv = |i: usize| &src.rows[i * stride..][..stride];
+            let (head, tail) = src.parts(false, stride);
+            let kv = |i: usize| {
+                if i < src.shared {
+                    &head[i * stride..][..stride]
+                } else {
+                    &tail[(i - src.shared) * stride..][..stride]
+                }
+            };
+            let (index_head, index_tail) = src.parts(true, s.idx);
+            let index_tail = &index_tail[..(n - src.shared) * s.idx];
             let start = Instant::now();
             let ids = if n > s.top {
                 let reference = || {
-                    src.index[..n * s.idx]
+                    index_head
                         .par_chunks_exact(s.idx)
                         .with_min_len(128)
+                        .chain(index_tail.par_chunks_exact(s.idx).with_min_len(128))
                         .enumerate()
                         .map_init(
                             || vec![0.; s.idx],
@@ -1552,7 +1594,17 @@ impl Kv {
                 };
                 #[cfg(nemo_graph_asm)]
                 let ranked = if packed_index {
-                    neon::rank(&iq[t], &proj[t], &src.index[..n * s.idx])
+                    let mut scores = neon::rank(&iq[t], &proj[t], index_head);
+                    let mut tail = neon::rank(&iq[t], &proj[t], index_tail);
+                    if scores.is_empty() {
+                        tail
+                    } else {
+                        for (_, i) in &mut tail {
+                            *i += src.shared;
+                        }
+                        scores.extend(tail);
+                        scores
+                    }
                 } else {
                     reference()
                 };
@@ -2038,6 +2090,7 @@ fn moe(
     let [trunk, mtp] = cache.limits();
     let streaming = remote.as_ref().is_some_and(|peer| peer.streams(b));
     let stq = cache.stq.is_some() || (stats.fast_stq && !stats.prefilling);
+    let rendezvous = stats.rendezvous && b < 40 && !stq;
     let reuse_routes = r.len() <= 8 || (stq && r.len() <= crate::MAX_VERIFY_ROWS + 1);
     if stq && remote.is_some() {
         return Err("STQ requires local experts".into());
@@ -2126,7 +2179,29 @@ fn moe(
                 .map(|word| u64::from(word.count_ones()))
                 .sum::<u64>();
         }
-        let pending = if stq || resident_only || r.len() > 8 {
+        let pending = if rendezvous {
+            // Pin the first union chunk while the mixer runs. Keep rank order separately for the final FP32 fold.
+            let mut keys = [0; 80];
+            keys[..ids.len()].copy_from_slice(&ids);
+            let keys = &mut keys[..ids.len()];
+            keys.sort_unstable();
+            let mut n = 0;
+            for i in 0..keys.len() {
+                if n == 0 || keys[i] != keys[n - 1] {
+                    keys[n] = keys[i];
+                    n += 1;
+                }
+            }
+            let reused = (ids.len() - n) as u64;
+            let s = cache.shape();
+            stats.rendezvous_batches += 1;
+            stats.rendezvous_tokens += r.len() as u64;
+            stats.rendezvous_unique_experts += n as u64;
+            stats.rendezvous_expert_reuses += reused;
+            stats.rendezvous_weight_bytes_saved +=
+                reused * (2 * s.hidden * s.latent / 32 * 17) as u64;
+            cache.submit(b, &w.experts, &keys[..n.min(trunk)], stats)?
+        } else if stq || resident_only || r.len() > 8 {
             None
         } else {
             cache.submit(b, &w.experts, &ids[..chunk.min(ids.len())], stats)?
@@ -2224,6 +2299,41 @@ fn moe(
                 cache.decode.routes = (ids, weights);
             }
             sum?
+        } else if rendezvous {
+            let x = expert_inputs(&latent, compact, stats);
+            let mut order = [0; 80];
+            let n = mxfp4::scatter(&ids, |_| true, &mut order);
+            let mut outputs = vec![vec![]; n];
+            if let Some(reads) = pending {
+                finish(cache, reads, stats)?;
+            }
+            let start = Instant::now();
+            stats.activations += (n * cache.shape().hidden) as u64;
+            let mut ranks = &order[..n];
+            let mut first = true;
+            while !ranks.is_empty() {
+                let mut keys = [0; 80];
+                let mut len = 0;
+                let mut count = 0;
+                for group in ranks.chunk_by(|&i, &j| ids[i] == ids[j]).take(trunk) {
+                    keys[count] = ids[group[0]];
+                    count += 1;
+                    len += group.len();
+                }
+                if let Some(reads) = if first {
+                    None
+                } else {
+                    cache.submit(b, &w.experts, &keys[..count], stats)?
+                } {
+                    finish(cache, reads, stats)?;
+                }
+                evaluate_order(cache, b, &ids, &x, stats, &ranks[..len], &mut outputs);
+                ranks = &ranks[len..];
+                first = false;
+            }
+            stats.expert += start.elapsed();
+            cache.decode.routes = (ids, weights);
+            weighted_routed_sum(outputs, &cache.decode.routes.1)
         } else if wide {
             let Wide {
                 mut outputs,
@@ -2368,6 +2478,9 @@ fn moe(
                 if stq {
                     prepared_stq =
                         Some(cache.stq_sum(b, ids, weights, &latent, reuse_routes, stats, cancel));
+                    return None;
+                }
+                if rendezvous {
                     return None;
                 }
                 if wide {
@@ -2728,7 +2841,11 @@ impl Graph {
         self.stats.prefilling = false;
         let mut streams = self.embed(tokens)?;
         cache.oracle_begin_step(tokens, &self.shared.plan.blocks, &mut self.stats);
-        self.layers_inner(
+        self.stats.rendezvous = self.shared.rendezvous
+            && tokens.len() > 1
+            && cache.stq.is_none()
+            && !self.stats.fast_stq;
+        let result = self.layers_inner(
             cache,
             0..40,
             &mut streams,
@@ -2737,7 +2854,9 @@ impl Graph {
             Some(bank),
             Some(peers),
             false,
-        )?;
+        );
+        self.stats.rendezvous = false;
+        result?;
         Ok(self.readout(&streams))
     }
 

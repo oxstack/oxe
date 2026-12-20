@@ -273,6 +273,9 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_NEMO_VTCM_DRAFTER", VTCM_PACK),
     ("OXE_QWEN4_VTCM_DRAFTER", VTCM_PACK),
     ("OXE_NEMO_HMX_DSA", Kind::Bool01),
+    ("OXE_NEMO_MAX_BATCH", Kind::Uint(1, 8)),
+    ("OXE_EXPERT_RENDEZVOUS", Kind::Bool01),
+    ("OXE_COHORT_KV_HYBRID", Kind::Bool01),
     ("OXE_NEMO_SPIN_POOL", Kind::Bool01),
     ("OXE_NEMO_MXFP4_ZIP", Kind::Bool01),
     (
@@ -1039,5 +1042,16 @@ fn astra_proposal_flags() {
     assert!(report.errors.is_empty() && report.warnings.is_empty());
     for (key, _) in &env[..2] {
         assert_eq!(check_env(&[(key.clone(), "2".into())]).errors.len(), 1);
+    }
+}
+
+#[test]
+fn nano_cohort_flags() {
+    for key in ["OXE_EXPERT_RENDEZVOUS", "OXE_COHORT_KV_HYBRID"] {
+        for value in ["0", "1"] {
+            let report = check_env(&[(key.into(), value.into())]);
+            assert!(report.errors.is_empty() && report.warnings.is_empty());
+        }
+        assert_eq!(check_env(&[(key.into(), "auto".into())]).errors.len(), 1);
     }
 }

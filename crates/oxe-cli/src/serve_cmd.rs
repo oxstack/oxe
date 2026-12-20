@@ -2313,6 +2313,10 @@ impl Host {
             "OXE_NEMO_MTP_2BIT_K",
             "OXE_NEMO_MTP_Q4",
             "OXE_NEMO_LMHEAD_EARLY_DROP",
+            "OXE_BATCH_MAX_SEQS",
+            "OXE_NEMO_MAX_BATCH",
+            "OXE_EXPERT_RENDEZVOUS",
+            "OXE_COHORT_KV_HYBRID",
             "OXE_NEMO_SPIN_POOL",
             "OXE_NEMO_MXFP4_ZIP",
             "OXE_NEMO_MXFP4_HOT_UNPACKED_SLOTS",
@@ -4054,7 +4058,7 @@ margin_bytes = 1
     }
 
     #[test]
-    fn forwards_draft_and_nano_hmx_switches_to_supervised_children() {
+    fn forwards_draft_batch_and_nano_hmx_switches_to_supervised_children() {
         let ambient = std::collections::BTreeMap::from([
             ("OXE_WORKSPACE_SAM", "/tmp/test repo"),
             ("OXE_ONLINE_FAST_WEIGHTS", "1"),
@@ -4065,6 +4069,10 @@ margin_bytes = 1
             ("OXE_METAL_LONG_CHAIN_SEGMENT", "1"),
             ("OXE_TURN_STATE_LADDER", "1"),
             ("OXE_TURN_STATE_LADDER_MB", "256"),
+            ("OXE_BATCH_MAX_SEQS", "8"),
+            ("OXE_NEMO_MAX_BATCH", "8"),
+            ("OXE_EXPERT_RENDEZVOUS", "1"),
+            ("OXE_COHORT_KV_HYBRID", "1"),
             ("OXE_NEMO_HMX_WIDE_KBLK", "1"),
             ("OXE_NEMO_HMX_2PASS", "1"),
             ("OXE_NEMO_MIXER_TILE", "1024"),

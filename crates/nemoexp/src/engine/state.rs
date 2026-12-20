@@ -190,12 +190,19 @@ impl NemoSession {
                 w.write_all(&vec![0; 2 * (2 * s.att + s.idx)])
                     .map_err(io_error)?;
             }
-            for (data, stride) in [(&kv.rows, 2 * s.att), (&kv.index, s.idx)] {
-                let part = data
-                    .get(a.saturating_sub(lag) * stride..b.saturating_sub(lag) * stride)
+            for (index, stride) in [(false, 2 * s.att), (true, s.idx)] {
+                let (head, tail) = kv.parts(index, stride);
+                let lo = a.saturating_sub(lag) * stride;
+                let hi = b.saturating_sub(lag) * stride;
+                let rest = tail
+                    .get(lo.saturating_sub(head.len())..hi.saturating_sub(head.len()))
                     .ok_or("incomplete Nano KV")?;
-                w.write_all(bytemuck::cast_slice(part.reinterpret_cast()))
-                    .map_err(io_error)?;
+                for part in [&head[lo.min(head.len())..hi.min(head.len())], rest] {
+                    if !part.is_empty() {
+                        w.write_all(bytemuck::cast_slice(part.reinterpret_cast()))
+                            .map_err(io_error)?;
+                    }
+                }
             }
         }
         Ok(())
@@ -208,6 +215,9 @@ impl NemoSession {
             return Err("invalid Nano KV range".into());
         }
         let shared = self.shared();
+        if self.cohort {
+            self.detach(&mut *shared.lock()?)?;
+        }
         if b > self.reserved {
             let mut arena = shared.lock()?;
             self.ensure(&mut arena, b - self.tokens.len())?;
@@ -321,8 +331,10 @@ impl NemoSession {
                     arena.release(bytes, shared.available);
                     return Err(e);
                 }
+                let release = self.private_bytes();
                 self.graph.kv = staged;
-                arena.release(self.reserved as u64 * KV_BYTES, shared.available);
+                self.cohort = false;
+                arena.release(release, shared.available);
                 self.reserved = next;
             }
         } else {
@@ -330,7 +342,7 @@ impl NemoSession {
             for i in self.layers(Mixer::Dsa) {
                 let len = n.saturating_sub(usize::from(i == MTP));
                 let kv = &self.graph.kv[i];
-                if kv.rows.len() < len * 2 * s.att || kv.index.len() < len * s.idx {
+                if kv.len(s) < len || kv.shared * s.idx + kv.index.len() < len * s.idx {
                     return Err("missing Nano checkpoint KV".into());
                 }
             }

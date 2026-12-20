@@ -631,6 +631,9 @@ mod continuous {
     }
 
     impl ChatState for Chat {
+        fn cohort_credit(&self) -> usize {
+            self.ctx.cohort_credit()
+        }
         fn logits(&self) -> &[f32] {
             &self.logits
         }
@@ -652,7 +655,7 @@ mod continuous {
                 && self._experts.is_some()
         }
 
-        fn chat_fits(&self, count: usize, history: usize) -> bool {
+        fn chat_fits(&self, count: usize, history: usize, shared: usize) -> bool {
             // Account for untouched KV in every context, the optional 32 MiB
             // index directory, graph workspaces, and one joining prefill.
             let bytes = self.ctx.state_bytes().saturating_add(192 << 20);
@@ -660,7 +663,10 @@ mod continuous {
                 cow_pool::headroom(),
                 &[
                     cow_pool::reserve(self.context),
-                    bytes.saturating_mul(count),
+                    bytes
+                        .saturating_mul(count)
+                        .saturating_sub(shared)
+                        .saturating_sub(self.ctx.cohort_credit()),
                     history,
                     512 << 20,
                 ],
@@ -728,7 +734,15 @@ mod continuous {
             }
             let threads =
                 qwen4exp::graph::active_threads(rows.len(), self.threads, self.threads_batch);
+            let guard = self
+                ._experts
+                .as_ref()
+                .filter(|_| {
+                    rows.len() > 1 && std::env::var("OXE_EXPERT_RENDEZVOUS").as_deref() == Ok("1")
+                })
+                .map(|e| e.rendezvous());
             GraphCtx::step_multi(&mut rows, threads).map_err(EngineError)?;
+            drop(guard);
             drop(rows);
             drop(pause);
             if let Some(t) = primary {
@@ -751,7 +765,7 @@ mod continuous {
 
         let path = std::env::var("OXE_MODEL_QWEN4").unwrap();
         let mut e = Qwen4Engine::open(std::path::Path::new(&path), 4096, 8, 8).unwrap();
-        assert!(e.continuous_cpu() && e.chat_fits(4, 0));
+        assert!(e.continuous_cpu() && e.chat_fits(4, 0, 0));
         e.set_decode_mode(FastMode::Strict);
         let signature = |row: &[f32]| {
             let mut h = Sha256::new();
@@ -763,8 +777,13 @@ mod continuous {
         };
         // Cross the QSA selection threshold at different times and join
         // the final two conversations after the first pair has advanced.
+        let hybrid = std::env::var("OXE_COHORT_KV_HYBRID").as_deref() == Ok("1");
         let prompts: Vec<Vec<_>> = (0..4)
-            .map(|i| (1..=2045 + i).map(|t| t + 100 * i).collect())
+            .map(|i| {
+                (1..=2045 + i)
+                    .map(|t| if hybrid && t <= 2040 { t } else { t + 100 * i })
+                    .collect()
+            })
             .collect();
         let mut reference = Vec::new();
         for prompt in &prompts {
@@ -807,6 +826,10 @@ mod continuous {
                 let actual = signature(row);
                 assert_eq!(actual, reference[i][cursor[i]], "chat {i} tick {tick}");
                 next[i] = actual.0;
+            }
+            if hybrid {
+                assert!(e.ctx.cohort_credit() > 0);
+                assert!(peers.iter().all(|c| c.cohort_credit() > 0));
             }
         }
     }
