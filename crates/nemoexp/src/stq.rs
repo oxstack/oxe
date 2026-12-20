@@ -287,7 +287,44 @@ impl Scratch {
         out.fill(0.);
         let mut active = 0usize;
         let mut g0 = 0usize;
-        if M <= 4 {
+        if M == 1 {
+            let mut batch = [sparse::SparseCol1 { w_off: 0, val: 0. }; 64];
+            while g0 < total_groups {
+                let g = (total_groups - g0).min(CHUNK_GROUPS);
+                let ch = g * 4;
+                let w_up = &up[g0 * g_bytes..][..g * g_bytes];
+                let h_buf = &mut self.rows[..ch];
+                kernel::multiply_with_stride::<M>(
+                    rate,
+                    w_up,
+                    NANO.latent,
+                    &self.q,
+                    &self.factors,
+                    h_buf,
+                    ch,
+                );
+                let mut nb = 0usize;
+                for (j, &x) in h_buf.iter().enumerate() {
+                    if x > 0. || x.is_nan() {
+                        let v = mxfp4::squared_relu(x);
+                        if v != 0. {
+                            active += 1;
+                            batch[nb] = sparse::SparseCol1 {
+                                w_off: ((g0 * 4 + j) * c_stride) as u32,
+                                val: v,
+                            };
+                            nb += 1;
+                            if nb == batch.len() {
+                                sparse::flush_batch1(rate, down, &batch[..nb], out, tiles);
+                                nb = 0;
+                            }
+                        }
+                    }
+                }
+                sparse::flush_batch1(rate, down, &batch[..nb], out, tiles);
+                g0 += g;
+            }
+        } else if M <= 4 {
             let mut batch = [sparse::SparseCol {
                 w_off: 0,
                 n: 0,
