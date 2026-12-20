@@ -384,6 +384,11 @@ pub trait Engine: Send + 'static {
     fn recycle_logits(&mut self, _row: Vec<f32>) {}
     /// Save the state at the current position.
     fn snapshot(&mut self) -> Result<Self::Snapshot>;
+    /// Optionally replace the recurrent allocation, retaining driver metadata.
+    /// Return the raw and compressed payload lengths on success.
+    fn compress_snapshot(&self, _snap: &mut Self::Snapshot) -> Option<(usize, usize)> {
+        None
+    }
     /// Go back to a saved position; `n_past` becomes the snapshot's position.
     fn restore(&mut self, snap: &Self::Snapshot) -> Result<()>;
     /// As [`Engine::snapshot`], reusing an evicted snapshot's buffers when the engine can.

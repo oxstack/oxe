@@ -4099,6 +4099,13 @@ impl<E: Engine> Worker<E> {
         let now = &self.cache.stats;
         stats0.parks += now.parks - s.stats.parks;
         stats0.unparks += now.unparks - s.stats.unparks;
+        stats0.snapshot_zstd_stored += now.snapshot_zstd_stored - s.stats.snapshot_zstd_stored;
+        stats0.snapshot_zstd_raw_bytes +=
+            now.snapshot_zstd_raw_bytes - s.stats.snapshot_zstd_raw_bytes;
+        stats0.snapshot_zstd_compressed_bytes +=
+            now.snapshot_zstd_compressed_bytes - s.stats.snapshot_zstd_compressed_bytes;
+        stats0.snapshot_zstd_restores +=
+            now.snapshot_zstd_restores - s.stats.snapshot_zstd_restores;
         stats0.park_evictions += now.park_evictions - s.stats.park_evictions;
         stats0.park_ms += now.park_ms - s.stats.park_ms;
         stats0.unpark_ms += now.unpark_ms - s.stats.unpark_ms;
@@ -5397,6 +5404,10 @@ impl<E: Engine> Worker<E> {
                 "draft_n": spec1.0 - spec0.0, "draft_n_accepted": spec1.1 - spec0.1,
                 "parks": s.parks - stats0.parks, "unparks": s.unparks - stats0.unparks,
                 "park_ms": s.park_ms - stats0.park_ms, "unpark_ms": s.unpark_ms - stats0.unpark_ms,
+                "snapshot_zstd_stored": s.snapshot_zstd_stored - stats0.snapshot_zstd_stored,
+                "snapshot_zstd_raw_bytes": s.snapshot_zstd_raw_bytes - stats0.snapshot_zstd_raw_bytes,
+                "snapshot_zstd_compressed_bytes": s.snapshot_zstd_compressed_bytes - stats0.snapshot_zstd_compressed_bytes,
+                "snapshot_zstd_restores": s.snapshot_zstd_restores - stats0.snapshot_zstd_restores,
                 "park_evictions": s.park_evictions - stats0.park_evictions,
                 "checkpoints": self.cache.snapshot_positions().len(), "parked": self.cache.parked_lengths().len(),
                 "parked_mib": self.cache.parked_bytes() >> 20,
