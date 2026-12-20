@@ -273,8 +273,63 @@ fn strip(
     offset: usize,
     dst: &mut [f32],
 ) {
-    // Revisit adjacent code bytes while the panel is hot. Keep scale
-    // blocks intact and never split a neuron's contribution across sums.
+    // On sparse strips the whole reduction fits in registers. Dense
+    // strips benefit from revisiting adjacent bytes every 64 live rows.
+    #[cfg(nemo_block_asm)]
+    if masks.len() == 128
+        && a.len() >= 4096
+        && outputs.is_multiple_of(32)
+        && offset.is_multiple_of(32)
+        && offset < outputs
+        && dst.len() <= outputs - offset
+        && dst.len().is_multiple_of(32)
+        && outputs <= scales.len() / 128
+        && outputs <= codes.len() / (128 * 16)
+    {
+        let active = masks.iter().map(|m| m.count_ones()).sum::<u32>();
+        if active == 0 {
+            dst.fill(0.);
+            return;
+        }
+        // On M2 the advantage narrows as the active set grows. Limit the
+        // single-pass walk to the low-density end of the measured range.
+        if active <= 320
+            && dst
+                .as_chunks_mut::<32>()
+                .0
+                .iter_mut()
+                .enumerate()
+                .all(|(i, tile)| {
+                    unsafe extern "C" {
+                        fn nemo_mx_down(
+                            sc: *const u8,
+                            c: *const u8,
+                            m: *const u32,
+                            n: usize,
+                            width: usize,
+                            a: *const f32,
+                            y: *mut f32,
+                        ) -> u32;
+                    }
+                    let col = offset + 32 * i;
+                    // SAFETY: each mask spans 32 valid activations and packed rows.
+                    // The aligned tile fits every row. Fallback resets all tiles.
+                    unsafe {
+                        nemo_mx_down(
+                            scales[col..].as_ptr(),
+                            codes[col / 2..].as_ptr(),
+                            masks.as_ptr(),
+                            masks.len(),
+                            outputs,
+                            a.as_ptr(),
+                            tile.as_mut_ptr(),
+                        ) != 0
+                    }
+                })
+        {
+            return;
+        }
+    }
     dst.fill(0.);
     let mut end = 0;
     while end < masks.len() {
@@ -864,10 +919,40 @@ fn shared_asm(row: &[u8], inputs: &[&Input<'_>], sums: &mut [f32; 8]) -> bool {
     true
 }
 
+#[cfg(nemo_block_asm)]
+unsafe extern "C" {
+    fn nemo_mx_up1(w: *const u8, x: *const f32, stride: usize, y: *mut f32) -> u32;
+}
+
 pub(crate) fn up_rows(up: &[u8], stride: usize, inputs: &[&Input<'_>], a: &mut [&mut [f32]]) {
     #[cfg(target_arch = "aarch64")]
     let dotprod = std::arch::is_aarch64_feature_detected!("dotprod");
     if let [x] = inputs {
+        #[cfg(nemo_block_asm)]
+        if x.blocks.is_empty()
+            && x.x.len().is_multiple_of(32)
+            && stride != 0
+            && stride.is_multiple_of(17)
+            && x.x.len() / 32 == stride / 17
+            && !a[0].is_empty()
+            && a[0].len().is_multiple_of(4)
+            && a[0].len() <= up.len() / stride
+        {
+            for (w, dst) in up
+                .chunks_exact(4 * stride)
+                .zip(a[0].as_chunks_mut::<4>().0.iter_mut())
+            {
+                let mut sums = [0.; 4];
+                // SAFETY: four full rows, 32 floats per block, four sums.
+                if unsafe { nemo_mx_up1(w.as_ptr(), x.x.as_ptr(), stride, sums.as_mut_ptr()) } == 0
+                {
+                    let rows = std::array::from_fn(|k| &w[k * stride..][..stride]);
+                    sums = neon::four_float(rows, x.x);
+                }
+                dst.copy_from_slice(&sums.map(squared_relu));
+            }
+            return;
+        }
         a[0].chunks_mut(4).enumerate().for_each(|(i, dst)| {
             let rows: [&[u8]; 4] = std::array::from_fn(|k| &up[(4 * i + k) * stride..][..stride]);
             let sums = if x.blocks.is_empty() {
@@ -1937,6 +2022,129 @@ impl Rotated {
 mod tests {
     use super::*;
 
+    #[cfg(nemo_block_asm)]
+    #[test]
+    fn decode_tiles_bits() {
+        let mut state = 13579u32;
+        let mut next = || {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            state
+        };
+        for case in 0..1152 {
+            let blocks = 1 + case % 5;
+            let k = blocks * 32;
+            let mut w = vec![0; 1 + 4 * blocks * 17];
+            for b in w[1..].as_chunks_mut::<17>().0 {
+                b[0] = 114 + (next() % 15) as u8;
+                for v in &mut b[1..] {
+                    *v = (next() >> 24) as u8;
+                }
+            }
+            if case % 12 == 0 {
+                w[1 + (blocks - 1) * 17] = [0, 1, 113, 129][case / 12 % 4];
+            }
+            let mut input = || match next() % 16 {
+                0 => -0.,
+                1 => 0.,
+                2 => f32::from_bits(1),
+                3 => -f32::from_bits(0x7fffff),
+                _ => next() as i32 as f32 / 1e9,
+            };
+            let data: Vec<_> = (0..=k).map(|_| input()).collect();
+            let x = &data[1..];
+            let stride = blocks * 17;
+            let up = &w[1..1 + 4 * stride];
+            let rows = std::array::from_fn(|i| &up[i * stride..][..stride]);
+            let sums = neon::four_float(rows, x);
+            let mut raw = [0.; 4];
+            // SAFETY: the generated tile contains four rows with one
+            // exponent per 32 floats. Compare before ReLU can hide errors.
+            let ok = unsafe { nemo_mx_up1(up.as_ptr(), x.as_ptr(), stride, raw.as_mut_ptr()) };
+            assert_eq!(ok != 0, case % 12 != 0);
+            if ok != 0 {
+                assert_eq!(raw.map(f32::to_bits), sums.map(f32::to_bits));
+            }
+            let mut y = [0.; 4];
+            up_rows(up, stride, &[&Input::new(x, false)], &mut [&mut y]);
+            assert_eq!(
+                y.map(f32::to_bits),
+                sums.map(squared_relu).map(f32::to_bits)
+            );
+        }
+    }
+
+    #[cfg(nemo_block_asm)]
+    #[test]
+    fn sparse_strip_bits() {
+        let mut state = 789u32;
+        let mut next = || {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            state
+        };
+        let mut scales = vec![0; 1 + 128 * 64];
+        let mut codes = vec![0; 1 + 4096 * 32];
+        let mut a = vec![0.; 4097];
+        for case in 0..1152 {
+            for v in &mut scales[1..] {
+                *v = 114 + (next() % 15) as u8;
+            }
+            for v in &mut codes[1..] {
+                *v = (next() >> 24) as u8;
+            }
+            a.fill(-0.);
+            for _ in 0..case % 321 {
+                let j = 1 + (next() >> 20) as usize;
+                a[j] = match next() % 16 {
+                    0 => f32::from_bits(1),
+                    1 => -f32::from_bits(17),
+                    _ => next() as i32 as f32 / 1e9,
+                };
+            }
+            if case % 16 == 1 {
+                // Fail on the final block of the second tile after the first store.
+                scales[128 * 64] = 113;
+                a[4096] = 1.;
+            }
+            let masks: Vec<_> = a[1..]
+                .as_chunks::<32>()
+                .0
+                .iter()
+                .map(|b| activity(b))
+                .collect();
+            let mut actual = [1.; 66];
+            strip(
+                64,
+                &scales[1..],
+                &codes[1..],
+                &a[1..],
+                &masks,
+                0,
+                &mut actual[1..65],
+            );
+            let mut expected = [0.; 32];
+            for col in [0, 32] {
+                expected.fill(0.);
+                micro(
+                    64,
+                    &scales[1..],
+                    &codes[1..],
+                    &a[1..],
+                    &masks,
+                    col,
+                    &mut expected,
+                );
+                assert!(
+                    actual[1 + col..]
+                        .iter()
+                        .zip(expected)
+                        .all(|(v, e)| v.to_bits() == e.to_bits()),
+                    "case {case} col {col}"
+                );
+            }
+            assert_eq!(actual[0], 1.);
+            assert_eq!(actual[65], 1.);
+        }
+    }
     #[cfg(nemo_block_asm)]
     #[test]
     fn shared_up_bits() {
