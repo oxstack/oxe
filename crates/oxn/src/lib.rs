@@ -129,7 +129,9 @@ pub const CAP_DSA: u32 = 1 << 22;
 pub const CAP_VTCM_DRAFT: u32 = 1 << 23;
 /// Independent private FFN pairs can share a single submission.
 pub const CAP_MULTI_FFN: u32 = 1 << 24;
-pub const CAPS_ALL: u32 = 0x1ffffff;
+/// Tiled streaming `OXN_OP_DSA` past `nkv = 4096` (up to `65535` keys, bit 25).
+pub const CAP_DSA_STREAM: u32 = 1 << 25;
+pub const CAPS_ALL: u32 = 0x3ffffff;
 
 /// `OXN_OP_HC_CHAIN` flags (`HcChainArgs::flags`).
 pub const HC_F_YCOL: u32 = 0;
@@ -433,6 +435,11 @@ pub const DSA_IH: u32 = 4;
 pub const DSA_D_IDX: u32 = 128;
 pub const DSA_TOPK: u32 = 2048;
 pub const DSA_MAX_N: u32 = 4096;
+pub const DSA_STREAM_MAX_N: u32 = 65535;
+pub const DSA_STR_CHUNK_BK: u32 = 8;
+pub const DSA_STR_CHUNK_K: u32 = 2048;
+pub const DSA_STR_MAX_KBLK: u32 = 256;
+pub const DSA_STR_MASK_BYTES: u32 = 8192;
 pub const DSA_BQ_TOK: u32 = 16;
 pub const DSA_R: u32 = 8;
 pub const DSA_BK: u32 = 256;
@@ -541,6 +548,40 @@ pub const fn dsa_vtcm_bytes(n_kblk: u32, need_idx: bool) -> u64 {
     total
 }
 
+/// Fixed VTCM bytes required by tiled streaming `OXN_OP_DSA` for `nkv_eff > 4096` (up to `65535`).
+/// Mirrors `oxn_dsa_stream_vtcm_bytes` in `npu/oxn/common/oxn_dsa_check.h` byte-for-byte:
+/// `8,228,864` B (`7.848 MiB <= 8.00 MiB`).
+#[inline]
+pub const fn dsa_stream_vtcm_bytes() -> u64 {
+    let hdr = 4096u64;
+    let q_raw_sz = DSA_R as u64 * (DSA_D / 32) as u64 * 2048;
+    let q_tile_sz = DSA_R as u64 * (DSA_D / 32) as u64 * 2048;
+    let sp_sz = DSA_R as u64 * DSA_CK as u64 * 2048;
+    let pv_sz = DSA_R as u64 * (DSA_D / 32) as u64 * 2048;
+    let o_acc_sz = DSA_R as u64 * (DSA_D / 32) as u64 * 4096;
+    let ml_sz = 12288u64;
+    let m_hf_sz = DSA_R as u64 * 16 * 128;
+    let o_out_sz = DSA_BQ_TOK as u64 * DSA_HQ as u64 * DSA_D as u64 * 2;
+    let idx_q_raw_sz = DSA_BQ_TOK as u64 * DSA_IH as u64 * DSA_D_IDX as u64 * 2;
+    let idx_q_tl_sz = DSA_R_IDX as u64 * (DSA_D_IDX / 32) as u64 * 2048;
+    let mask_bits_sz = DSA_BQ_TOK as u64 * DSA_STR_MASK_BYTES as u64;
+    let blk_st_sz = DSA_BQ_TOK as u64 * DSA_STR_MAX_KBLK as u64;
+    let union_sz = 6u64 * 1024 * 1024;
+    hdr + 2 * q_raw_sz
+        + q_tile_sz
+        + 2 * sp_sz
+        + 2 * pv_sz
+        + 2 * o_acc_sz
+        + ml_sz
+        + m_hf_sz
+        + 2 * o_out_sz
+        + 2 * idx_q_raw_sz
+        + 2 * idx_q_tl_sz
+        + mask_bits_sz
+        + blk_st_sz
+        + union_sz
+}
+
 /// Strongly-typed bitflags for [`DsaParams::flags`].
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -574,7 +615,8 @@ impl DsaFlags {
 /// Parameters for `OXN_OP_DSA = 25` (VTCM-resident FP16 HMX DeepSeek Sparse Attention).
 ///
 /// Fixed geometry: `Hq = 16`, `Hkv = 1`, `D = 256`, `ih = 4`, `d_idx = 128`, `top_k = 2048`,
-/// `nkv <= 4096`, `scale = 1 / sqrt(256) = 1/16`, indexer scale = `1 / sqrt(512)`.
+/// `nkv <= 4096` (resident) or `nkv <= 65535` (tiled streaming with `CAP_DSA_STREAM`),
+/// `scale = 1 / sqrt(256) = 1/16`, indexer scale = `1 / sqrt(512)`.
 /// All DDR byte offsets must be 128-byte aligned:
 /// - **Q** (`q_slot`, `q_off`): row-major FP16 `[nq, 16, 256]`
 /// - **K** (`kv_slot`, `k_off`): row-major FP16 `[nkv, 256]`
@@ -613,9 +655,9 @@ impl DsaParams {
                 self.nq
             ));
         }
-        if self.nkv == 0 || self.nkv > DSA_MAX_N {
+        if self.nkv == 0 || self.nkv > DSA_STREAM_MAX_N {
             return Err(format!(
-                "oxn DSA: nkv={} out of 1..={DSA_MAX_N} wire range",
+                "oxn DSA: nkv={} out of 1..={DSA_STREAM_MAX_N} wire range",
                 self.nkv
             ));
         }
@@ -677,7 +719,7 @@ impl DsaParams {
             "oxn DSA: nq out of range"
         );
         assert!(
-            self.nkv > 0 && self.nkv <= DSA_MAX_N,
+            self.nkv > 0 && self.nkv <= DSA_STREAM_MAX_N,
             "oxn DSA: nkv out of range"
         );
         assert!(self.q_pos0 <= 0xffff, "oxn DSA: q_pos0 out of range");
@@ -1511,6 +1553,10 @@ pub trait Backend: Send {
     fn supports_dsa(&mut self) -> bool {
         false
     }
+    /// True when the loaded accelerator skeleton advertises `OXN_CAP_DSA_STREAM` (bit 25).
+    fn supports_dsa_stream(&mut self) -> bool {
+        false
+    }
     /// True when the loaded accelerator skeleton advertises `OXN_CAP_VTCM_DRAFT` (`OXN_OP_VTCM_DRAFT = 26`, bit 23).
     fn supports_vtcm_draft(&mut self) -> bool {
         false
@@ -1654,10 +1700,36 @@ mod attn_wire_tests {
         assert_eq!(BatchOp::Dsa(base).to_cmd().a, wire);
         assert_eq!(dsa_vtcm_bytes(16, true), 8_331_264);
         assert!(dsa_vtcm_bytes(16, true) <= 8 * 1024 * 1024);
+        assert_eq!(dsa_stream_vtcm_bytes(), 8_228_864);
+        assert!(dsa_stream_vtcm_bytes() <= 8 * 1024 * 1024);
+
+        let stream_base = DsaParams {
+            nkv: 8192,
+            q_pos0: 8176,
+            ..base
+        };
+        assert_eq!(
+            DsaParams::from_wire_args(&stream_base.try_to_wire_args().unwrap()),
+            stream_base
+        );
+        let max_stream = DsaParams {
+            nkv: DSA_STREAM_MAX_N,
+            q_pos0: DSA_STREAM_MAX_N - 16,
+            ..base
+        };
+        assert_eq!(
+            DsaParams::from_wire_args(&max_stream.try_to_wire_args().unwrap()),
+            max_stream
+        );
 
         assert!(DsaParams { nq: 0, ..base }.try_to_wire_args().is_err());
         assert!(DsaParams { nq: 4097, ..base }.try_to_wire_args().is_err());
-        assert!(DsaParams { nkv: 4097, ..base }.try_to_wire_args().is_err());
+        assert!(DsaParams {
+            nkv: DSA_STREAM_MAX_N + 1,
+            ..base
+        }
+        .try_to_wire_args()
+        .is_err());
         assert!(DsaParams {
             q_pos0: 4081,
             ..base

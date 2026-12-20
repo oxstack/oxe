@@ -1480,14 +1480,15 @@ struct dsa_sm_job {
     HVX_Vector     * l_blk_v;
     HVX_Vector     * m_hf_buf;     /* [8][16] */
     const uint32_t * row_valid_end;
-    const uint8_t  * mask_b;       /* [16][4096] (used when use_mask != 0) */
-    const uint8_t  * blk_state;    /* [16][16]   (used when use_mask != 0) */
+    const uint8_t  * mask_b;       /* [16][4096] byte mask, or [16][8192] bitmask when use_bitmask != 0 */
+    const uint8_t  * blk_state;    /* [16][16] (or [16][256] when use_bitmask != 0) */
     uint32_t         r_qb;
     uint32_t         kb;
     uint32_t         k0;
     uint32_t         c_eff;
     int              full_valid;   /* 1 => all 8 tiles unmasked for all rows */
     int              use_mask;     /* 1 => top-k mask active */
+    int              use_bitmask;  /* 1 => streaming 1-bit/key mask_b and 256-col blk_state */
 };
 
 /* Zero-spill unmasked 8-tile softmax for pair_v range [pv0, pv1) within rt_base.
@@ -1969,6 +1970,21 @@ static __attribute__((noinline)) void dsa_sm_causal_tok(
     dsa_sm_masked_pass2_tok(sp_tok, m_hf_buf_tok, c_eff, m_tile_io, l_tile_io);
 }
 
+static __attribute__((noinline)) void dsa_sm_unpack_mask32(const uint8_t * mb32, uint8_t * mb_out) {
+    const uint32_t * src = (const uint32_t *)mb32;
+    uint32_t * dst = (uint32_t *)mb_out;
+    for (uint32_t wi = 0u; wi < 8u; ++wi) {
+        const uint32_t w = src[wi];
+        for (uint32_t k = 0u; k < 4u; ++k) {
+            const uint32_t b  = (w >> (k * 8u)) & 0xffu;
+            const uint32_t lo = ((b & 1u) | ((b & 2u) << 7) | ((b & 4u) << 14) | ((b & 8u) << 21)) * 0xffu;
+            const uint32_t hi = (((b >> 4) & 1u) | (((b >> 4) & 2u) << 7) | (((b >> 4) & 4u) << 14) | (((b >> 4) & 8u) << 21)) * 0xffu;
+            dst[8u * wi + 2u * k + 0u] = lo;
+            dst[8u * wi + 2u * k + 1u] = hi;
+        }
+    }
+}
+
 static __attribute__((noinline)) void dsa_softmax_worker(void * arg, uint32_t tid, uint32_t nw) {
     const struct dsa_sm_job * j = (const struct dsa_sm_job *)arg;
     const uint32_t r0 = (nw == 4u) ? ((j->r_qb * tid) >> 2) : ((j->r_qb * tid) / nw);
@@ -1983,18 +1999,26 @@ static __attribute__((noinline)) void dsa_softmax_worker(void * arg, uint32_t ti
         if (j->full_valid) {
             dsa_sm_full_pairs_hf(rt_base, 0u, 8u, &m_tile, &l_tile);
         } else if (j->use_mask) {
-            const uint32_t ti0 = 2u * rt;
-            const uint32_t ti1 = ti0 + 1u;
-            const uint8_t s0   = j->blk_state[ti0 * DSA_MAX_N_KBLK + j->kb];
-            const uint8_t s1   = j->blk_state[ti1 * DSA_MAX_N_KBLK + j->kb];
-            HVX_Vector * mh0   = j->m_hf_buf + (size_t)rt * 16u;
-            HVX_Vector * mh1   = mh0 + 8u;
+            const uint32_t ti0        = 2u * rt;
+            const uint32_t ti1        = ti0 + 1u;
+            const uint32_t blk_stride = j->use_bitmask ? OXN_DSA_STR_MAX_KBLK : DSA_MAX_N_KBLK;
+            const uint8_t s0          = j->blk_state[ti0 * blk_stride + j->kb];
+            const uint8_t s1          = j->blk_state[ti1 * blk_stride + j->kb];
+            HVX_Vector * mh0          = j->m_hf_buf + (size_t)rt * 16u;
+            HVX_Vector * mh1          = mh0 + 8u;
+            uint8_t mb_exp[256] __attribute__((aligned(128)));
             if (s0 == DSA_FULL) {
                 dsa_sm_full_pairs_hf(rt_base, 0u, 4u, &m_tile, &l_tile);
             } else if (s0 == DSA_FUTURE || s0 == DSA_EMPTY) {
                 dsa_sm_zero_tok(rt_base, j->c_eff, &m_tile, &l_tile);
             } else {
-                const HVX_Vector * mkb = (const HVX_Vector *)(j->mask_b + (size_t)ti0 * OXN_DSA_MAX_N + j->kb * OXN_DSA_BK);
+                const HVX_Vector * mkb;
+                if (j->use_bitmask) {
+                    dsa_sm_unpack_mask32(j->mask_b + (size_t)ti0 * OXN_DSA_STR_MASK_BYTES + j->kb * 32u, mb_exp);
+                    mkb = (const HVX_Vector *)mb_exp;
+                } else {
+                    mkb = (const HVX_Vector *)(j->mask_b + (size_t)ti0 * OXN_DSA_MAX_N + j->kb * OXN_DSA_BK);
+                }
                 dsa_sm_masked_pass1_tok(rt_base, mkb, j->c_eff, mh0);
                 dsa_sm_masked_pass2_tok(rt_base, mh0, j->c_eff, &m_tile, &l_tile);
             }
@@ -2003,7 +2027,13 @@ static __attribute__((noinline)) void dsa_softmax_worker(void * arg, uint32_t ti
             } else if (s1 == DSA_FUTURE || s1 == DSA_EMPTY) {
                 dsa_sm_zero_tok(rt_base + 8u * 64u, j->c_eff, &m_tile, &l_tile);
             } else {
-                const HVX_Vector * mkb = (const HVX_Vector *)(j->mask_b + (size_t)ti1 * OXN_DSA_MAX_N + j->kb * OXN_DSA_BK);
+                const HVX_Vector * mkb;
+                if (j->use_bitmask) {
+                    dsa_sm_unpack_mask32(j->mask_b + (size_t)ti1 * OXN_DSA_STR_MASK_BYTES + j->kb * 32u, mb_exp);
+                    mkb = (const HVX_Vector *)mb_exp;
+                } else {
+                    mkb = (const HVX_Vector *)(j->mask_b + (size_t)ti1 * OXN_DSA_MAX_N + j->kb * OXN_DSA_BK);
+                }
                 dsa_sm_masked_pass1_tok(rt_base + 8u * 64u, mkb, j->c_eff, mh1);
                 dsa_sm_masked_pass2_tok(rt_base + 8u * 64u, mh1, j->c_eff, &m_tile, &l_tile);
             }
@@ -2322,6 +2352,1109 @@ static __attribute__((noinline)) void dsa_epilogue_worker(void * arg, uint32_t t
 }
 
 /* =========================================================================
+ * Tiled streaming OXN_OP_DSA (nkv_eff in (4096, 65535])
+ *   Phase 1: Stream idx_K in 2048-key chunks with exact streaming Top-2048
+ *            merge (ascending global key-index tie-break, 0 ULP diff).
+ *   Phase 2: Stream ONLY active 256-key K/V blocks in double-buffered
+ *            up-to-2048-key chunks, reusing the exact HMX+HVX attention loop.
+ * ========================================================================= */
+struct dsa_pack_idxk_job {
+    const uint16_t * idxk_raw;
+    uint16_t       * idxk_wt;
+    uint32_t         ck;
+};
+
+static __attribute__((noinline)) void dsa_pack_idxk_worker(void * arg, uint32_t tid, uint32_t nw) {
+    const struct dsa_pack_idxk_job * j = (const struct dsa_pack_idxk_job *)arg;
+    const uint32_t total_pairs = OXN_DSA_BK >> 1; /* 128 */
+    const uint32_t p0 = (nw == 4u) ? (tid << 5) : ((total_pairs * tid) / nw);
+    const uint32_t p1 = (nw == 4u) ? ((tid + 1u) << 5) : ((total_pairs * (tid + 1u)) / nw);
+    if (p1 <= p0) return;
+
+    const uint32_t r0 = p0 * 2u;
+    const uint32_t r1 = p1 * 2u;
+    const uint32_t cb = (j->ck + OXN_DSA_BK - 1u) / OXN_DSA_BK;
+    const size_t idxk_wt_blk_elms = (size_t)OXN_DSA_CK * OXN_DSA_NI * OXN_TILE_ELMS;
+    for (uint32_t bi = 0u; bi < cb; ++bi) {
+        const uint32_t k0 = bi * OXN_DSA_BK;
+        const uint32_t bk = (j->ck - k0 > OXN_DSA_BK) ? OXN_DSA_BK : (j->ck - k0);
+        uint16_t * dst = j->idxk_wt + (size_t)bi * idxk_wt_blk_elms;
+        hmx_interleave_rows_to_tiles((__fp16 *)dst,
+                                     (const __fp16 *)(j->idxk_raw + (size_t)k0 * OXN_DSA_D_IDX),
+                                     bk, OXN_DSA_D_IDX, OXN_DSA_D_IDX, r0, r1);
+        hvx_gather_sync(dst);
+    }
+}
+
+struct dsa_pack_kv_batch_job {
+    const uint16_t * k_raw_base;
+    const uint16_t * v_raw_base;
+    uint16_t       * k_wt_base;
+    uint16_t       * v_wt_base;
+    uint16_t         bks[OXN_DSA_STR_CHUNK_BK];
+    uint32_t         cb;
+};
+
+static __attribute__((noinline)) void dsa_pack_kv_batch_worker(void * arg, uint32_t tid, uint32_t nw) {
+    const struct dsa_pack_kv_batch_job * j = (const struct dsa_pack_kv_batch_job *)arg;
+    const uint32_t total_pairs = OXN_DSA_BK >> 1; /* 128 */
+    const uint32_t p0 = (nw == 4u) ? (tid << 5) : ((total_pairs * tid) / nw);
+    const uint32_t p1 = (nw == 4u) ? ((tid + 1u) << 5) : ((total_pairs * (tid + 1u)) / nw);
+    if (p1 <= p0) return;
+
+    const uint32_t r0 = p0 * 2u;
+    const uint32_t r1 = p1 * 2u;
+    const HVX_Vector vzero = Q6_V_vzero();
+    const size_t kv_raw_blk_elms = (size_t)OXN_DSA_BK * OXN_DSA_D;
+    const size_t kv_wt_blk_elms  = (size_t)OXN_DSA_CK * OXN_DSA_ND * OXN_TILE_ELMS;
+    const size_t dt_stride       = (size_t)OXN_DSA_CK * OXN_TILE_ELMS;
+
+    for (uint32_t bi = 0u; bi < j->cb; ++bi) {
+        const uint32_t bk      = j->bks[bi];
+        const uint16_t * k_raw = j->k_raw_base + (size_t)bi * kv_raw_blk_elms;
+        const uint16_t * v_raw = j->v_raw_base + (size_t)bi * kv_raw_blk_elms;
+        uint16_t * k_wt        = j->k_wt_base + (size_t)bi * kv_wt_blk_elms;
+        uint16_t * v_wt        = j->v_wt_base + (size_t)bi * kv_wt_blk_elms;
+        hmx_interleave_rows_to_tiles((__fp16 *)k_wt, (const __fp16 *)k_raw,
+                                     bk, OXN_DSA_D, OXN_DSA_D, r0, r1);
+        hvx_gather_sync(k_wt);
+        for (uint32_t r = r0; r < r1; r += 2u) {
+            const uint32_t ct    = r >> 5;
+            const uint32_t v_idx = (r & 31u) >> 1;
+            const uint16_t * vp0 = (r < bk) ? (v_raw + (size_t)r * OXN_DSA_D) : NULL;
+            const uint16_t * vp1 = (r + 1u < bk) ? (v_raw + (size_t)(r + 1u) * OXN_DSA_D) : NULL;
+            uint16_t * dst       = v_wt + (size_t)ct * OXN_TILE_ELMS + (size_t)v_idx * 64u;
+            for (uint32_t i = 0u; i < 4u; ++i) {
+                HVX_Vector v0 = vp0 ? hvx_vmem(vp0 + (size_t)i * 64u) : vzero;
+                HVX_Vector v1 = vp1 ? hvx_vmem(vp1 + (size_t)i * 64u) : vzero;
+                HVX_VectorPair vp = Q6_W_vshuff_VVR(v1, v0, -2);
+                hvx_vmem(dst + (size_t)(2u * i + 0u) * dt_stride) = Q6_V_lo_W(vp);
+                hvx_vmem(dst + (size_t)(2u * i + 1u) * dt_stride) = Q6_V_hi_W(vp);
+            }
+        }
+    }
+}
+
+static __attribute__((noinline)) void dsa_topk_stats_khi_2048(
+    const HVX_Vector * best_in,
+    HVX_Vector * key_out,
+    HVX_Vector * khi_out,
+    int32_t * out_min,
+    int32_t * out_max,
+    uint32_t * out_gt0,
+    uint32_t * out_eq0)
+{
+    const HVX_Vector vzero = Q6_V_vzero();
+    const HVX_Vector v_one = Q6_V_vsplat_R(1);
+    HVX_Vector vmin  = Q6_V_vsplat_R(0x7fffffff);
+    HVX_Vector vmax  = Q6_V_vsplat_R((int32_t)0x80000000u);
+    HVX_Vector c_gt0 = vzero;
+    HVX_Vector c_eq0 = vzero;
+    #pragma clang loop unroll(disable)
+    for (uint32_t pi = 0u; pi < 32u; ++pi) {
+        const HVX_Vector ka = best_in[2u * pi + 0u];
+        const HVX_Vector kb = best_in[2u * pi + 1u];
+        key_out[2u * pi + 0u] = ka;
+        key_out[2u * pi + 1u] = kb;
+        khi_out[pi] = Q6_Vh_vshuffo_VhVh(kb, ka);
+        vmin  = Q6_Vw_vmin_VwVw(vmin, Q6_Vw_vmin_VwVw(ka, kb));
+        vmax  = Q6_Vw_vmax_VwVw(vmax, Q6_Vw_vmax_VwVw(ka, kb));
+        c_gt0 = Q6_Vw_vadd_VwVw(c_gt0, Q6_V_vand_QV(Q6_Q_vcmp_gt_VwVw(ka, vzero), v_one));
+        c_gt0 = Q6_Vw_vadd_VwVw(c_gt0, Q6_V_vand_QV(Q6_Q_vcmp_gt_VwVw(kb, vzero), v_one));
+        c_eq0 = Q6_Vw_vadd_VwVw(c_eq0, Q6_V_vand_QV(Q6_Q_vcmp_eq_VwVw(ka, vzero), v_one));
+        c_eq0 = Q6_Vw_vadd_VwVw(c_eq0, Q6_V_vand_QV(Q6_Q_vcmp_eq_VwVw(kb, vzero), v_one));
+    }
+    *out_min = (int32_t)Q6_R_vextract_VR(dsa_hmin_i32(vmin), 0);
+    *out_max = (int32_t)Q6_R_vextract_VR(dsa_hmax_i32(vmax), 0);
+    *out_gt0 = dsa_hsum_i32(c_gt0);
+    *out_eq0 = dsa_hsum_i32(c_eq0);
+}
+
+struct dsa_topk_stream_job {
+    const uint16_t * idx_s_tiles;  /* [R_idx][64] */
+    const float    * proj_raw;     /* [bq, 4] */
+    HVX_Vector     * score_buf;    /* [7][192] */
+    uint8_t        * sel_mask_buf; /* [7][4096] */
+    HVX_Vector     * best_key;     /* [16][64] (int32_t[16][2048]) */
+    uint16_t       * best_idx;     /* [16][2048] */
+    uint32_t         t0;
+    uint32_t         bq;
+    uint32_t         q_pos0;
+    uint32_t         nkv;
+    uint32_t         top_k;
+    uint32_t         k0;
+    uint32_t         ck;
+    int              is_first;
+};
+
+static __attribute__((noinline)) void dsa_topk_stream_worker(void * arg, uint32_t tid, uint32_t nw) {
+    const struct dsa_topk_stream_job * j = (const struct dsa_topk_stream_job *)arg;
+    const uint32_t eff_nw = (nw > OXN_DSA_MAX_TOPK_WORKERS) ? OXN_DSA_MAX_TOPK_WORKERS : nw;
+    if (tid >= eff_nw) return;
+
+    const uint32_t ti0 = (j->bq * tid) / eff_nw;
+    const uint32_t ti1 = (j->bq * (tid + 1u)) / eff_nw;
+    if (ti1 <= ti0) return;
+
+    HVX_Vector * key_buf = j->score_buf + (size_t)tid * ((OXN_DSA_MAX_N / 32u) + (OXN_DSA_MAX_N / 64u));
+    HVX_Vector * khi_buf = key_buf + (OXN_DSA_MAX_N / 32u);
+    uint8_t * sel_mask   = j->sel_mask_buf + (size_t)tid * OXN_DSA_MAX_N;
+    const uint32_t top_k = j->top_k;
+    uint8_t dummy_blk[DSA_MAX_N_KBLK];
+
+    for (uint32_t ti = ti0; ti < ti1; ++ti) {
+        uint32_t n_keys = j->q_pos0 + j->t0 + ti + 1u;
+        if (n_keys > j->nkv) n_keys = j->nkv;
+        if (n_keys <= top_k || j->k0 >= n_keys) continue;
+
+        const uint32_t ck = (n_keys - j->k0 > j->ck) ? j->ck : (n_keys - j->k0);
+        const uint32_t n_vec_c = (ck + 31u) >> 5;
+        const uint32_t n_hi_c  = (n_vec_c + 1u) >> 1;
+        const uint32_t rt_idx  = ti >> 3;
+        const uint32_t v_idx_0 = (ti & 7u) * 2u;
+        const uint16_t * idx_s_rt = j->idx_s_tiles + (size_t)rt_idx * 64u * OXN_TILE_ELMS;
+        const float * proj_tok = j->proj_raw + (size_t)ti * OXN_DSA_IH;
+        HVX_Vector * best_key_tok = j->best_key + (size_t)ti * 64u;
+        uint16_t * best_idx_tok   = j->best_idx + (size_t)ti * OXN_DSA_TOPK;
+
+        if (j->is_first) {
+            int32_t dummy_min = 0, dummy_max = 0;
+            uint32_t dummy_gt0 = 0u, dummy_eq0 = 0u;
+            dsa_topk_build_keys(idx_s_rt, v_idx_0, proj_tok,
+                                best_key_tok, khi_buf, OXN_DSA_TOPK, 64u,
+                                &dummy_min, &dummy_max, &dummy_gt0, &dummy_eq0);
+            uint16_t id0[64] __attribute__((aligned(128)));
+            for (uint32_t i = 0u; i < 64u; ++i) id0[i] = (uint16_t)i;
+            HVX_Vector v_id = *(const HVX_Vector *)id0;
+            const HVX_Vector v_64 = Q6_Vh_vsplat_R(64);
+            HVX_Vector * bi_v = (HVX_Vector *)best_idx_tok;
+            for (uint32_t vi = 0u; vi < 32u; ++vi) {
+                bi_v[vi] = v_id;
+                v_id = Q6_Vh_vadd_VhVh(v_id, v_64);
+            }
+            continue;
+        }
+
+        int32_t b_min = 0, b_max = 0, c_min = 0, c_max = 0;
+        uint32_t b_gt0 = 0u, b_eq0 = 0u, c_gt0 = 0u, c_eq0 = 0u;
+        dsa_topk_stats_khi_2048(best_key_tok, key_buf, khi_buf, &b_min, &b_max, &b_gt0, &b_eq0);
+        dsa_topk_build_keys(idx_s_rt, v_idx_0, proj_tok,
+                            key_buf + 64u, khi_buf + 32u, ck, n_vec_c,
+                            &c_min, &c_max, &c_gt0, &c_eq0);
+        /* Every key in best_idx has strictly smaller global index than j->k0,
+         * so equal keys in the new chunk always lose tie-breaks. */
+        if (c_max <= b_min) continue;
+
+        const int32_t min_k  = (b_min < c_min) ? b_min : c_min;
+        const int32_t max_k  = (b_max > c_max) ? b_max : c_max;
+        const uint32_t gt0   = b_gt0 + c_gt0;
+        const uint32_t eq0   = b_eq0 + c_eq0;
+        const uint32_t n_tot = OXN_DSA_TOPK + ck;
+        const uint32_t n_vec = 64u + n_vec_c;
+        const uint32_t n_hi  = 32u + n_hi_c;
+
+        int32_t thr_k = 0;
+        uint32_t n_gt = 0u;
+        if (gt0 < top_k && gt0 + eq0 >= top_k) {
+            thr_k = 0;
+            n_gt  = gt0;
+        } else {
+            uint32_t lo_u, hi_u, n_gt_hi;
+            const uint32_t min_u = (uint32_t)min_k ^ 0x80000000u;
+            const uint32_t max_u = (uint32_t)max_k ^ 0x80000000u;
+            if (gt0 >= top_k) {
+                lo_u    = (min_u > 0x80000001u) ? min_u : 0x80000001u;
+                hi_u    = max_u;
+                n_gt_hi = 0u;
+            } else {
+                lo_u    = min_u;
+                hi_u    = (gt0 + eq0 == 0u) ? max_u : 0x7fffffffu;
+                n_gt_hi = gt0 + eq0;
+            }
+            uint32_t thr_hi_u = 0u, n_gt_h = 0u;
+            dsa_topk_search_hi16(khi_buf, n_hi, top_k, lo_u >> 16, hi_u >> 16, n_gt_hi, &thr_hi_u, &n_gt_h);
+            dsa_topk_resolve_bucket(key_buf, khi_buf, n_tot, n_vec, top_k, thr_hi_u, n_gt_h, &thr_k, &n_gt);
+        }
+        (void)dsa_topk_emit_mask_b(key_buf, khi_buf, sel_mask, dummy_blk, n_tot, n_vec, top_k, thr_k, n_gt);
+
+        /* Pure HVX+L1D branchless stable forward compaction (0 scalar VTCM loads/stores,
+         * 0 ctzll mispredicts!). Preserves strictly ascending best_idx order; <= 896 B stack. */
+        uint64_t s_l1[16]    __attribute__((aligned(128)));
+        uint16_t i_l1[64]    __attribute__((aligned(128)));
+        int32_t  k_l1[32]    __attribute__((aligned(128)));
+        int32_t  bk_buf[64]  __attribute__((aligned(128)));
+        uint16_t bi_buf[128] __attribute__((aligned(128)));
+        const HVX_Vector * sel_v = (const HVX_Vector *)sel_mask;
+        const HVX_Vector * bi_in = (const HVX_Vector *)best_idx_tok;
+        HVX_Vector * bk_out_v    = best_key_tok;
+        HVX_Vector * bi_out_v    = (HVX_Vector *)best_idx_tok;
+        uint32_t bk_n = 0u, bk_vec = 0u;
+        uint32_t bi_n = 0u, bi_vec = 0u;
+
+        for (uint32_t g = 0u; g < 16u; ++g) {
+            *(HVX_Vector *)s_l1 = sel_v[g];
+            for (uint32_t q = 0u; q < 2u; ++q) {
+                uint64_t any_s = s_l1[q * 8u] | s_l1[q * 8u + 1u] | s_l1[q * 8u + 2u] | s_l1[q * 8u + 3u]
+                               | s_l1[q * 8u + 4u] | s_l1[q * 8u + 5u] | s_l1[q * 8u + 6u] | s_l1[q * 8u + 7u];
+                if (!any_s) continue;
+                *(HVX_Vector *)i_l1 = bi_in[g * 2u + q];
+                for (uint32_t sub = 0u; sub < 2u; ++sub) {
+                    *(HVX_Vector *)k_l1 = key_buf[g * 4u + q * 2u + sub];
+                    for (uint32_t w = 0u; w < 4u; ++w) {
+                        const uint64_t m = s_l1[q * 8u + sub * 4u + w];
+                        if (!m) continue;
+                        const uint32_t i0  = sub * 32u + w * 8u;
+                        const uint32_t k0w = w * 8u;
+                        if (m == ~0ull) {
+                            for (uint32_t b = 0u; b < 8u; ++b) {
+                                bk_buf[bk_n + b] = k_l1[k0w + b];
+                                bi_buf[bi_n + b] = i_l1[i0 + b];
+                            }
+                            bk_n += 8u;
+                            bi_n += 8u;
+                        } else {
+                            uint32_t lo = (uint32_t)m;
+                            uint32_t hi = (uint32_t)(m >> 32);
+                            for (uint32_t b = 0u; b < 4u; ++b) {
+                                const uint32_t keep = lo & 1u;
+                                lo >>= 8;
+                                bk_buf[bk_n] = k_l1[k0w + b];
+                                bi_buf[bi_n] = i_l1[i0 + b];
+                                bk_n += keep;
+                                bi_n += keep;
+                            }
+                            for (uint32_t b = 4u; b < 8u; ++b) {
+                                const uint32_t keep = hi & 1u;
+                                hi >>= 8;
+                                bk_buf[bk_n] = k_l1[k0w + b];
+                                bi_buf[bi_n] = i_l1[i0 + b];
+                                bk_n += keep;
+                                bi_n += keep;
+                            }
+                        }
+                        if (bk_n >= 32u && bk_vec < 64u) {
+                            bk_out_v[bk_vec++] = *(const HVX_Vector *)bk_buf;
+                            const uint32_t rem = bk_n - 32u;
+                            for (uint32_t t = 0u; t < rem; ++t) bk_buf[t] = bk_buf[32u + t];
+                            bk_n = rem;
+                        }
+                        if (bi_n >= 64u && bi_vec < 32u) {
+                            bi_out_v[bi_vec++] = *(const HVX_Vector *)bi_buf;
+                            const uint32_t rem = bi_n - 64u;
+                            for (uint32_t t = 0u; t < rem; ++t) bi_buf[t] = bi_buf[64u + t];
+                            bi_n = rem;
+                        }
+                    }
+                }
+            }
+        }
+        const uint32_t n_grp_c = (ck + 127u) >> 7;
+        for (uint32_t g = 0u; g < n_grp_c && bk_vec < 64u; ++g) {
+            *(HVX_Vector *)s_l1 = sel_v[16u + g];
+            for (uint32_t q = 0u; q < 2u && bk_vec < 64u; ++q) {
+                uint64_t any_s = s_l1[q * 8u] | s_l1[q * 8u + 1u] | s_l1[q * 8u + 2u] | s_l1[q * 8u + 3u]
+                               | s_l1[q * 8u + 4u] | s_l1[q * 8u + 5u] | s_l1[q * 8u + 6u] | s_l1[q * 8u + 7u];
+                if (!any_s) continue;
+                for (uint32_t sub = 0u; sub < 2u && bk_vec < 64u; ++sub) {
+                    const uint32_t c_base = g * 128u + q * 64u + sub * 32u;
+                    if (c_base >= ck) break;
+                    *(HVX_Vector *)k_l1 = key_buf[64u + g * 4u + q * 2u + sub];
+                    for (uint32_t w = 0u; w < 4u && bk_vec < 64u; ++w) {
+                        const uint64_t m = s_l1[q * 8u + sub * 4u + w];
+                        if (!m) continue;
+                        const uint32_t idx_base = j->k0 + c_base + w * 8u;
+                        const uint32_t k0w = w * 8u;
+                        if (m == ~0ull && c_base + w * 8u + 8u <= ck) {
+                            for (uint32_t b = 0u; b < 8u; ++b) {
+                                bk_buf[bk_n + b] = k_l1[k0w + b];
+                                bi_buf[bi_n + b] = (uint16_t)(idx_base + b);
+                            }
+                            bk_n += 8u;
+                            bi_n += 8u;
+                        } else if (c_base + w * 8u + 8u <= ck) {
+                            uint32_t lo = (uint32_t)m;
+                            uint32_t hi = (uint32_t)(m >> 32);
+                            for (uint32_t b = 0u; b < 4u; ++b) {
+                                const uint32_t keep = lo & 1u;
+                                lo >>= 8;
+                                bk_buf[bk_n] = k_l1[k0w + b];
+                                bi_buf[bi_n] = (uint16_t)(idx_base + b);
+                                bk_n += keep;
+                                bi_n += keep;
+                            }
+                            for (uint32_t b = 4u; b < 8u; ++b) {
+                                const uint32_t keep = hi & 1u;
+                                hi >>= 8;
+                                bk_buf[bk_n] = k_l1[k0w + b];
+                                bi_buf[bi_n] = (uint16_t)(idx_base + b);
+                                bk_n += keep;
+                                bi_n += keep;
+                            }
+                        } else {
+                            for (uint32_t b = 0u; b < 8u; ++b) {
+                                if (c_base + w * 8u + b >= ck) break;
+                                const uint32_t keep = (uint32_t)((m >> (b * 8u)) & 1u);
+                                bk_buf[bk_n] = k_l1[k0w + b];
+                                bi_buf[bi_n] = (uint16_t)(idx_base + b);
+                                bk_n += keep;
+                                bi_n += keep;
+                            }
+                        }
+                        if (bk_n >= 32u && bk_vec < 64u) {
+                            bk_out_v[bk_vec++] = *(const HVX_Vector *)bk_buf;
+                            const uint32_t rem = bk_n - 32u;
+                            for (uint32_t t = 0u; t < rem; ++t) bk_buf[t] = bk_buf[32u + t];
+                            bk_n = rem;
+                        }
+                        if (bi_n >= 64u && bi_vec < 32u) {
+                            bi_out_v[bi_vec++] = *(const HVX_Vector *)bi_buf;
+                            const uint32_t rem = bi_n - 64u;
+                            for (uint32_t t = 0u; t < rem; ++t) bi_buf[t] = bi_buf[64u + t];
+                            bi_n = rem;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct dsa_topk_stream_mask_job {
+    const uint16_t * best_idx;   /* [16][2048] */
+    uint8_t        * mask_bits;  /* [16][8192] */
+    uint8_t        * blk_state;  /* [16][256] */
+    uint32_t         t0;
+    uint32_t         bq;
+    uint32_t         q_pos0;
+    uint32_t         nkv;
+    uint32_t         top_k;
+    uint32_t         n_kblk_qb;
+    uint32_t         act_bits[8];
+    uint32_t         full_bits[8];
+};
+
+static __attribute__((noinline)) void dsa_topk_stream_mask_worker(void * arg, uint32_t tid, uint32_t nw) {
+    struct dsa_topk_stream_mask_job * j = (struct dsa_topk_stream_mask_job *)arg;
+    const uint32_t eff_nw = (nw > OXN_DSA_MAX_TOPK_WORKERS) ? OXN_DSA_MAX_TOPK_WORKERS : nw;
+    if (tid >= eff_nw) return;
+
+    const uint32_t ti0 = (j->bq * tid) / eff_nw;
+    const uint32_t ti1 = (j->bq * (tid + 1u)) / eff_nw;
+    if (ti1 <= ti0) return;
+
+    const uint32_t n_kblk = j->n_kblk_qb;
+    const uint32_t n_words = (n_kblk + 31u) >> 5;
+    uint32_t loc_act[8]  = { 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u };
+    uint32_t loc_full[8] = { ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u };
+    const HVX_Vector vzero = Q6_V_vzero();
+    uint8_t win[256]  __attribute__((aligned(128)));
+    uint16_t bi_l1[64] __attribute__((aligned(128)));
+
+    for (uint32_t ti = ti0; ti < ti1; ++ti) {
+        uint32_t n_keys = j->q_pos0 + j->t0 + ti + 1u;
+        if (n_keys > j->nkv) n_keys = j->nkv;
+        uint8_t * mb = j->mask_bits + (size_t)ti * OXN_DSA_STR_MASK_BYTES;
+        uint8_t * bs = j->blk_state + (size_t)ti * OXN_DSA_STR_MAX_KBLK;
+        uint32_t tok_act[8]  = { 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u };
+        uint32_t tok_full[8] = { 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u };
+
+        if (n_keys <= j->top_k) {
+            const HVX_Vector v_all1 = Q6_V_vsplat_R(-1);
+            const uint32_t n_bytes  = n_kblk * 32u;
+            const uint32_t full_b   = n_keys >> 3;
+            const uint32_t rem_b    = n_keys & 7u;
+            HVX_Vector * mb_v = (HVX_Vector *)mb;
+            const uint32_t n_v = (n_bytes + 127u) >> 7;
+            for (uint32_t vi = 0u; vi < n_v; ++vi) {
+                const uint32_t b0 = vi * 128u;
+                if (b0 + 128u <= full_b) {
+                    mb_v[vi] = v_all1;
+                } else if (b0 >= full_b + (rem_b ? 1u : 0u)) {
+                    mb_v[vi] = vzero;
+                } else {
+                    memset(win, 0, 128u);
+                    if (full_b > b0) memset(win, 0xff, full_b - b0);
+                    if (rem_b) win[full_b - b0] = (uint8_t)((1u << rem_b) - 1u);
+                    mb_v[vi] = *(const HVX_Vector *)win;
+                }
+            }
+            for (uint32_t kb = 0u; kb < n_kblk; ++kb) {
+                const uint32_t k0 = kb * OXN_DSA_BK;
+                if (k0 >= n_keys) {
+                    bs[kb] = DSA_FUTURE;
+                } else if (k0 + OXN_DSA_BK <= n_keys) {
+                    bs[kb] = DSA_FULL;
+                    tok_act[kb >> 5]  |= (1u << (kb & 31u));
+                    tok_full[kb >> 5] |= (1u << (kb & 31u));
+                } else {
+                    bs[kb] = DSA_PARTIAL;
+                    tok_act[kb >> 5]  |= (1u << (kb & 31u));
+                }
+            }
+        } else {
+            /* best_idx is strictly ascending: build 1-bit/key mask inside a 256 B L1D
+             * sliding window (2048 keys = 8 blocks) -> 0 scalar VTCM reads/RMWs! */
+            const HVX_Vector * bi_v = (const HVX_Vector *)(j->best_idx + (size_t)ti * OXN_DSA_TOPK);
+            HVX_Vector * mb_v = (HVX_Vector *)mb;
+            uint32_t win_blk = 0u;
+            int win_dirty = 0;
+            *(HVX_Vector *)(win + 0u)   = vzero;
+            *(HVX_Vector *)(win + 128u) = vzero;
+
+            for (uint32_t vi = 0u; vi < 32u; ++vi) {
+                *(HVX_Vector *)bi_l1 = bi_v[vi];
+                for (uint32_t e = 0u; e < 64u; ++e) {
+                    const uint32_t idx = bi_l1[e];
+                    const uint32_t kb_i = idx >> 8;
+                    const uint32_t target_blk = kb_i & ~7u;
+                    while (win_blk < target_blk) {
+                        mb_v[win_blk >> 2]      = *(const HVX_Vector *)(win + 0u);
+                        mb_v[(win_blk >> 2) + 1u] = *(const HVX_Vector *)(win + 128u);
+                        const uint32_t b_end = (win_blk + 8u < n_kblk) ? (win_blk + 8u) : n_kblk;
+                        if (win_dirty) {
+                            for (uint32_t kb = win_blk; kb < b_end; ++kb) {
+                                if (kb * OXN_DSA_BK >= n_keys) { bs[kb] = DSA_FUTURE; continue; }
+                                const uint32_t * w = (const uint32_t *)(win + (kb - win_blk) * 32u);
+                                const uint32_t any = w[0] | w[1] | w[2] | w[3] | w[4] | w[5] | w[6] | w[7];
+                                const uint32_t all = w[0] & w[1] & w[2] & w[3] & w[4] & w[5] & w[6] & w[7];
+                                if (!any) bs[kb] = DSA_EMPTY;
+                                else if (all == 0xffffffffu) {
+                                    bs[kb] = DSA_FULL;
+                                    tok_act[kb >> 5]  |= (1u << (kb & 31u));
+                                    tok_full[kb >> 5] |= (1u << (kb & 31u));
+                                } else {
+                                    bs[kb] = DSA_PARTIAL;
+                                    tok_act[kb >> 5]  |= (1u << (kb & 31u));
+                                }
+                            }
+                            *(HVX_Vector *)(win + 0u)   = vzero;
+                            *(HVX_Vector *)(win + 128u) = vzero;
+                            win_dirty = 0;
+                        } else {
+                            for (uint32_t kb = win_blk; kb < b_end; ++kb) {
+                                bs[kb] = (kb * OXN_DSA_BK >= n_keys) ? DSA_FUTURE : DSA_EMPTY;
+                            }
+                        }
+                        win_blk += 8u;
+                    }
+                    const uint32_t off_k = idx - (win_blk << 8);
+                    win[off_k >> 3] |= (uint8_t)(1u << (off_k & 7u));
+                    win_dirty = 1;
+                }
+            }
+            while (win_blk < n_kblk) {
+                mb_v[win_blk >> 2] = *(const HVX_Vector *)(win + 0u);
+                if (win_blk + 4u < n_kblk) {
+                    mb_v[(win_blk >> 2) + 1u] = *(const HVX_Vector *)(win + 128u);
+                }
+                const uint32_t b_end = (win_blk + 8u < n_kblk) ? (win_blk + 8u) : n_kblk;
+                if (win_dirty) {
+                    for (uint32_t kb = win_blk; kb < b_end; ++kb) {
+                        if (kb * OXN_DSA_BK >= n_keys) { bs[kb] = DSA_FUTURE; continue; }
+                        const uint32_t * w = (const uint32_t *)(win + (kb - win_blk) * 32u);
+                        const uint32_t any = w[0] | w[1] | w[2] | w[3] | w[4] | w[5] | w[6] | w[7];
+                        const uint32_t all = w[0] & w[1] & w[2] & w[3] & w[4] & w[5] & w[6] & w[7];
+                        if (!any) bs[kb] = DSA_EMPTY;
+                        else if (all == 0xffffffffu) {
+                            bs[kb] = DSA_FULL;
+                            tok_act[kb >> 5]  |= (1u << (kb & 31u));
+                            tok_full[kb >> 5] |= (1u << (kb & 31u));
+                        } else {
+                            bs[kb] = DSA_PARTIAL;
+                            tok_act[kb >> 5]  |= (1u << (kb & 31u));
+                        }
+                    }
+                    *(HVX_Vector *)(win + 0u)   = vzero;
+                    *(HVX_Vector *)(win + 128u) = vzero;
+                    win_dirty = 0;
+                } else {
+                    for (uint32_t kb = win_blk; kb < b_end; ++kb) {
+                        bs[kb] = (kb * OXN_DSA_BK >= n_keys) ? DSA_FUTURE : DSA_EMPTY;
+                    }
+                }
+                win_blk += 8u;
+            }
+        }
+        for (uint32_t wi = 0u; wi < n_words; ++wi) {
+            loc_act[wi]  |= tok_act[wi];
+            loc_full[wi] &= tok_full[wi];
+        }
+    }
+    for (uint32_t wi = 0u; wi < n_words; ++wi) {
+        __atomic_fetch_or(&j->act_bits[wi], loc_act[wi], __ATOMIC_RELAXED);
+        __atomic_fetch_and(&j->full_bits[wi], loc_full[wi], __ATOMIC_RELAXED);
+    }
+}
+
+/* Thread-0 streaming driver (ZERO HVX instructions!). */
+static __attribute__((noinline)) int oxn_dsa_run_stream(
+    uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
+    struct oxn_hvx_pool * pool,
+    const uint16_t * q_ddr,
+    const uint16_t * k_ddr,
+    const uint16_t * v_ddr,
+    const uint16_t * idxk_ddr,
+    const uint16_t * idxq_ddr,
+    const float    * proj_ddr,
+    uint16_t       * o_ddr,
+    uint32_t nq, uint32_t nkv,
+    uint32_t q_pos0, uint32_t top_k,
+    struct oxn_gemm_stats * st,
+    uint64_t c_start)
+{
+    const uint64_t vtcm_req = oxn_dsa_stream_vtcm_bytes();
+    if (vtcm_req > (uint64_t)vtcm_bytes) return OXN_GEMM_EVTCM;
+
+    /* Partition VTCM (exact match with oxn_dsa_stream_vtcm_bytes). */
+    const uint32_t hdr_sz        = 4096u;
+    const uint32_t q_raw_sz      = OXN_DSA_R * OXN_DSA_ND * 2048u;     /* 131072 */
+    const uint32_t q_tile_sz     = OXN_DSA_R * OXN_DSA_ND * 2048u;     /* 131072 */
+    const uint32_t sp_sz         = OXN_DSA_R * OXN_DSA_CK * 2048u;     /* 131072 */
+    const uint32_t pv_sz         = OXN_DSA_R * OXN_DSA_ND * 2048u;     /* 131072 */
+    const uint32_t o_acc_sz      = OXN_DSA_R * OXN_DSA_ND * 4096u;     /* 262144 */
+    const uint32_t ml_sz         = 12288u;
+    const uint32_t m_hf_sz       = OXN_DSA_R * 16u * 128u;             /* 16384 */
+    const uint32_t o_out_sz      = OXN_DSA_BQ_TOK * OXN_DSA_HQ * OXN_DSA_D * 2u; /* 131072 */
+    const uint32_t idx_q_raw_sz  = OXN_DSA_BQ_TOK * OXN_DSA_IH * OXN_DSA_D_IDX * 2u; /* 16384 */
+    const uint32_t idx_q_tl_sz   = OXN_DSA_R_IDX * OXN_DSA_NI * 2048u; /* 16384 */
+    const uint32_t mask_bits_sz  = OXN_DSA_BQ_TOK * OXN_DSA_STR_MASK_BYTES; /* 131072 */
+    const uint32_t blk_st_sz     = OXN_DSA_BQ_TOK * OXN_DSA_STR_MAX_KBLK;   /* 4096 */
+    const uint32_t union_sz      = 6u * 1024u * 1024u;                 /* 6291456 */
+
+    const uint32_t kv_wt_blk_b    = OXN_DSA_CK * OXN_DSA_ND * 2048u;   /* 131072 */
+    const uint32_t kv_raw_blk_b   = OXN_DSA_BK * OXN_DSA_D * 2u;       /* 131072 */
+    const uint32_t idxk_wt_ch_b   = OXN_DSA_STR_CHUNK_BK * OXN_DSA_CK * OXN_DSA_NI * 2048u; /* 524288 */
+    const uint32_t idxk_raw_ch_b  = OXN_DSA_STR_CHUNK_K * OXN_DSA_D_IDX * 2u; /* 524288 */
+    const uint32_t idx_s_ch_b     = OXN_DSA_R_IDX * (OXN_DSA_STR_CHUNK_BK * OXN_DSA_CK) * 2048u; /* 262144 */
+    const uint32_t idx_scr_sz     = OXN_DSA_MAX_TOPK_WORKERS * OXN_DSA_IDX_SCORE_STRIDE; /* 172032 */
+    const uint32_t best_key_sz    = OXN_DSA_BQ_TOK * OXN_DSA_TOPK * 4u; /* 131072 */
+    const uint32_t best_idx_sz    = OXN_DSA_BQ_TOK * OXN_DSA_TOPK * 2u; /* 65536 */
+    const uint32_t sel_mask_sz    = OXN_DSA_MAX_TOPK_WORKERS * OXN_DSA_MAX_N; /* 28672 */
+
+    const size_t kv_wt_blk_elms  = (size_t)OXN_DSA_CK * OXN_DSA_ND * OXN_TILE_ELMS;
+    const size_t kv_wt_ch_elms   = (size_t)OXN_DSA_STR_CHUNK_BK * kv_wt_blk_elms;
+    const size_t kv_raw_blk_elms = (size_t)OXN_DSA_BK * OXN_DSA_D;
+    const uint32_t kv_row_b      = OXN_DSA_D * 2u;     /* 512 */
+    const uint32_t idxk_row_b    = OXN_DSA_D_IDX * 2u; /* 256 */
+
+    uint8_t * p = vtcm;
+    uint16_t * scales_qk     = (uint16_t *)(p + 0u);
+    uint16_t * scales_pv     = (uint16_t *)(p + 256u);
+    uint16_t * scales_idx    = (uint16_t *)(p + 512u);
+    uint32_t * row_valid_end = (uint32_t *)(p + 1024u);
+    float    * proj_raw[2]   = { (float *)(p + 2048u), (float *)(p + 2304u) };
+    p += hdr_sz;
+
+    uint16_t * q_raw[2]    = { (uint16_t *)p, (uint16_t *)(p + q_raw_sz) };    p += 2u * q_raw_sz;
+    uint16_t * q_tiles     = (uint16_t *)p;                                     p += q_tile_sz;
+    uint16_t * sp_tiles[2] = { (uint16_t *)p, (uint16_t *)(p + sp_sz) };       p += 2u * sp_sz;
+    uint16_t * pv_tiles[2] = { (uint16_t *)p, (uint16_t *)(p + pv_sz) };       p += 2u * pv_sz;
+    HVX_Vector * o_acc[2]  = { (HVX_Vector *)p, (HVX_Vector *)(p + o_acc_sz) }; p += 2u * o_acc_sz;
+
+    HVX_Vector * ml_base    = (HVX_Vector *)p; p += ml_sz;
+    HVX_Vector * m_run_v[2] = { ml_base + 0u * OXN_DSA_R, ml_base + 1u * OXN_DSA_R };
+    HVX_Vector * l_run_v[2] = { ml_base + 2u * OXN_DSA_R, ml_base + 3u * OXN_DSA_R };
+    HVX_Vector * m_blk_v[2] = { ml_base + 4u * OXN_DSA_R, ml_base + 5u * OXN_DSA_R };
+    HVX_Vector * l_blk_v[2] = { ml_base + 6u * OXN_DSA_R, ml_base + 7u * OXN_DSA_R };
+    HVX_Vector * ab_vtcm    = ml_base + 8u * OXN_DSA_R;
+    HVX_Vector * inv_l_v[2] = { ml_base + 10u * OXN_DSA_R, ml_base + 11u * OXN_DSA_R };
+
+    HVX_Vector * m_hf_buf     = (HVX_Vector *)p;                                  p += m_hf_sz;
+    uint16_t * o_out[2]       = { (uint16_t *)p, (uint16_t *)(p + o_out_sz) };    p += 2u * o_out_sz;
+    uint16_t * idx_q_raw[2]   = { (uint16_t *)p, (uint16_t *)(p + idx_q_raw_sz) }; p += 2u * idx_q_raw_sz;
+    uint16_t * idx_q_tiles[2] = { (uint16_t *)p, (uint16_t *)(p + idx_q_tl_sz) }; p += 2u * idx_q_tl_sz;
+    uint8_t * mask_bits       = p;                                                p += mask_bits_sz;
+    uint8_t * blk_state       = p;                                                p += blk_st_sz;
+
+    uint8_t * u_base = p;
+    p += union_sz;
+
+    st->vtcm_used = (uint32_t)(p - vtcm);
+    st->rblk      = OXN_DSA_R;
+    st->cblk      = OXN_DSA_CK;
+    if (st->vtcm_used > vtcm_bytes) return OXN_GEMM_EVTCM;
+
+    /* Phase 1 view inside the 6.00 MiB shared union (2.88 MiB used). */
+    uint8_t * up1             = u_base;
+    uint16_t * idxk_wt[2]     = { (uint16_t *)up1, (uint16_t *)(up1 + idxk_wt_ch_b) };  up1 += 2u * idxk_wt_ch_b;
+    uint16_t * idxk_raw[2]    = { (uint16_t *)up1, (uint16_t *)(up1 + idxk_raw_ch_b) }; up1 += 2u * idxk_raw_ch_b;
+    uint16_t * idx_s_tiles[2] = { (uint16_t *)up1, (uint16_t *)(up1 + idx_s_ch_b) };    up1 += 2u * idx_s_ch_b;
+    HVX_Vector * idx_score_buf = (HVX_Vector *)up1;                                     up1 += idx_scr_sz;
+    HVX_Vector * best_key     = (HVX_Vector *)up1;                                      up1 += best_key_sz;
+    uint16_t * best_idx       = (uint16_t *)up1;                                        up1 += best_idx_sz;
+    uint8_t * sel_mask_buf    = up1;
+
+    /* Phase 2 view inside the 6.00 MiB shared union (exact 6.00 MiB used). */
+    uint16_t * k_wt_ch[2] = { (uint16_t *)u_base, (uint16_t *)(u_base + 2u * OXN_DSA_STR_CHUNK_BK * kv_wt_blk_b) };
+    uint16_t * v_wt_ch[2] = { k_wt_ch[0] + kv_wt_ch_elms, k_wt_ch[1] + kv_wt_ch_elms };
+    uint16_t * k_raw_ch   = (uint16_t *)(u_base + 4u * OXN_DSA_STR_CHUNK_BK * kv_wt_blk_b);
+    uint16_t * v_raw_ch   = k_raw_ch + (size_t)OXN_DSA_STR_CHUNK_BK * kv_raw_blk_elms;
+    (void)kv_raw_blk_b;
+
+    {
+        const uint32_t qk_bias = (uint32_t)oxn_f2h(DSA_SCALE_ATTN * DSA_LOG2E);
+        volatile uint32_t * sqk = (volatile uint32_t *)scales_qk;
+        volatile uint32_t * spv = (volatile uint32_t *)scales_pv;
+        volatile uint32_t * six = (volatile uint32_t *)scales_idx;
+        for (int i = 0; i < 32; i++) {
+            sqk[i] = qk_bias;
+            spv[i] = DSA_HMX_SCALE_PV;
+            six[i] = DSA_IDX_BIAS_F16;
+        }
+        for (int i = 32; i < 64; i++) {
+            sqk[i] = 0u;
+            spv[i] = 0u;
+            six[i] = 0u;
+        }
+        asm volatile("syncht" ::: "memory");
+    }
+
+    uint32_t nw = (pool && pool->n_workers > 0u) ? oxn_hvx_pool_enter(pool) : 0u;
+    int t0_hvx  = 0;
+    if (nw == 0u) {
+        t0_hvx = oxn_hvx_t0_lock(pool);
+        if (!t0_hvx) return OXN_GEMM_EDIM;
+    }
+
+    const uint32_t nkv_eff = q_pos0 + nq;
+    const uint32_t n_qb    = (nq + OXN_DSA_BQ_TOK - 1u) / OXN_DSA_BQ_TOK;
+    uint32_t pushed = 0u, popped = 0u;
+    uint64_t wait_cyc = 0u, hmx_cyc = 0u, slot1_cyc = 0u;
+    uint32_t steps = 0u;
+    int rc = 0;
+
+    uint32_t q_seq[2]    = { 0u, 0u };
+    uint32_t idxq_seq[2] = { 0u, 0u };
+    uint32_t proj_seq[2] = { 0u, 0u };
+    uint32_t out_seq[2]  = { 0u, 0u };
+    int out_inflight[2]  = { 0, 0 };
+
+    uint32_t qb_first_sparse = n_qb;
+    for (uint32_t qb = 0u; qb < n_qb; ++qb) {
+        const uint32_t t0 = qb * OXN_DSA_BQ_TOK;
+        const uint32_t bq = (nq - t0 > OXN_DSA_BQ_TOK) ? OXN_DSA_BQ_TOK : (nq - t0);
+        if (q_pos0 + t0 + bq > top_k) {
+            qb_first_sparse = qb;
+            break;
+        }
+    }
+
+    const uint32_t bq0  = (nq > OXN_DSA_BQ_TOK) ? OXN_DSA_BQ_TOK : nq;
+    const uint32_t q0_b = bq0 * OXN_DSA_HQ * OXN_DSA_D * 2u;
+    if (!dma_queue_push(dq, dma_make_data(q_raw[0], q_ddr), q0_b, q0_b, q0_b, 1)) { rc = OXN_GEMM_EDMA; goto done; }
+    q_seq[0] = pushed++;
+    const int sp0 = (0u >= qb_first_sparse) ? 1 : 0;
+    if (sp0) {
+        const uint32_t i0_b = bq0 * OXN_DSA_IH * OXN_DSA_D_IDX * 2u;
+        if (!dma_queue_push(dq, dma_make_data(idx_q_raw[0], idxq_ddr), i0_b, i0_b, i0_b, 1)) { rc = OXN_GEMM_EDMA; goto done; }
+        idxq_seq[0] = pushed++;
+        if (!dsa_push_proj_dma(dq, &pushed, &proj_seq[0], proj_raw[0], proj_ddr, bq0)) { rc = OXN_GEMM_EDMA; goto done; }
+    }
+
+    wait_cyc += dsa_wait_seq(dq, &popped, q_seq[0]);
+    if (sp0) {
+        wait_cyc += dsa_wait_seq(dq, &popped, idxq_seq[0]);
+        wait_cyc += dsa_wait_seq(dq, &popped, proj_seq[0]);
+    }
+    if (n_qb > 1u) {
+        const uint32_t tn   = OXN_DSA_BQ_TOK;
+        const uint32_t bqn  = (nq - tn > OXN_DSA_BQ_TOK) ? OXN_DSA_BQ_TOK : (nq - tn);
+        const uint32_t qn_b = bqn * OXN_DSA_HQ * OXN_DSA_D * 2u;
+        if (!dma_queue_push(dq, dma_make_data(q_raw[1], q_ddr + (size_t)tn * OXN_DSA_HQ * OXN_DSA_D), qn_b, qn_b, qn_b, 1)) { rc = OXN_GEMM_EDMA; goto done; }
+        q_seq[1] = pushed++;
+        if (1u >= qb_first_sparse) {
+            const uint32_t in_b = bqn * OXN_DSA_IH * OXN_DSA_D_IDX * 2u;
+            if (!dma_queue_push(dq, dma_make_data(idx_q_raw[1], idxq_ddr + (size_t)tn * OXN_DSA_IH * OXN_DSA_D_IDX), in_b, in_b, in_b, 1)) { rc = OXN_GEMM_EDMA; goto done; }
+            idxq_seq[1] = pushed++;
+            if (!dsa_push_proj_dma(dq, &pushed, &proj_seq[1], proj_raw[1], proj_ddr + (size_t)tn * OXN_DSA_IH, bqn)) { rc = OXN_GEMM_EDMA; goto done; }
+        }
+    }
+    {
+        const uint32_t r_qb0 = (bq0 * OXN_DSA_HQ + 31u) / 32u;
+        struct dsa_prep_q_job pqj = {
+            q_raw[0], q_tiles, m_run_v[0], l_run_v[0], bq0 * OXN_DSA_HQ, r_qb0,
+            sp0, sp0 ? idx_q_raw[0] : NULL, sp0 ? idx_q_tiles[0] : NULL, bq0
+        };
+        dsa_run_sync(pool, nw, dsa_prep_q_worker, &pqj);
+    }
+
+    for (uint32_t qb = 0u; qb < n_qb; ++qb) {
+        const uint32_t qs    = qb & 1u;
+        const uint32_t os    = qb & 1u;
+        const uint32_t t0    = qb * OXN_DSA_BQ_TOK;
+        const uint32_t bq    = (nq - t0 > OXN_DSA_BQ_TOK) ? OXN_DSA_BQ_TOK : (nq - t0);
+        const uint32_t m_val = bq * OXN_DSA_HQ;
+        const uint32_t r_qb  = (m_val + 31u) / 32u;
+        const int is_sparse  = (qb >= qb_first_sparse) ? 1 : 0;
+        const uint32_t min_ve       = (q_pos0 + t0 + 1u < nkv) ? (q_pos0 + t0 + 1u) : nkv;
+        const uint32_t max_ve       = (q_pos0 + t0 + bq < nkv) ? (q_pos0 + t0 + bq) : nkv;
+        const int has_pad_rows      = (m_val < r_qb * 32u);
+        const uint32_t n_kblk_qb    = (max_ve + OXN_DSA_BK - 1u) / OXN_DSA_BK;
+        dsa_fill_row_valid_end(row_valid_end, t0, bq, r_qb, q_pos0, nkv);
+        if (has_pad_rows && bq < OXN_DSA_BQ_TOK) {
+            memset(blk_state + (size_t)bq * OXN_DSA_STR_MAX_KBLK, DSA_FUTURE, n_kblk_qb);
+        }
+
+        uint8_t active_kbs[OXN_DSA_STR_MAX_KBLK];
+        uint32_t n_active = 0u;
+        uint32_t full_bits[8] = { 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u };
+
+        if (is_sparse) {
+            /* Phase 1: Double-buffered 2048-key idx_K streaming + exact Top-2048 merge. */
+            const uint32_t n_ch  = (max_ve + OXN_DSA_STR_CHUNK_K - 1u) / OXN_DSA_STR_CHUNK_K;
+            const uint32_t r_idx = (bq * OXN_DSA_IH + 31u) / 32u;
+            uint32_t idxk_seq[2] = { 0u, 0u };
+            const uint32_t ck0   = (max_ve > OXN_DSA_STR_CHUNK_K) ? OXN_DSA_STR_CHUNK_K : max_ve;
+            const uint32_t bi0   = ck0 * idxk_row_b;
+            if (!dma_queue_push(dq, dma_make_data(idxk_raw[0], idxk_ddr), bi0, bi0, bi0, 1)) { rc = OXN_GEMM_EDMA; goto done; }
+            idxk_seq[0] = pushed++;
+
+            uint32_t prev_k0 = 0u, prev_ck = 0u, prev_cs = 0u;
+            for (uint32_t ch = 0u; ch < n_ch; ++ch) {
+                const uint32_t cs  = ch & 1u;
+                const uint32_t ns  = cs ^ 1u;
+                const uint32_t k0  = ch * OXN_DSA_STR_CHUNK_K;
+                const uint32_t ck  = (max_ve - k0 > OXN_DSA_STR_CHUNK_K) ? OXN_DSA_STR_CHUNK_K : (max_ve - k0);
+                if (ch + 1u < n_ch) {
+                    const uint32_t kn  = (ch + 1u) * OXN_DSA_STR_CHUNK_K;
+                    const uint32_t ckn = (max_ve - kn > OXN_DSA_STR_CHUNK_K) ? OXN_DSA_STR_CHUNK_K : (max_ve - kn);
+                    const uint32_t bin = ckn * idxk_row_b;
+                    if (!dma_queue_push(dq, dma_make_data(idxk_raw[ns], idxk_ddr + (size_t)kn * OXN_DSA_D_IDX), bin, bin, bin, 1)) { rc = OXN_GEMM_EDMA; goto done; }
+                    idxk_seq[ns] = pushed++;
+                }
+                wait_cyc += dsa_wait_seq(dq, &popped, idxk_seq[cs]);
+                struct dsa_pack_idxk_job pkj = { idxk_raw[cs], idxk_wt[cs], ck };
+                dsa_run_sync(pool, nw, dsa_pack_idxk_worker, &pkj);
+
+                const uint32_t c_idx = (ck + 31u) >> 5;
+                if (ch > 0u) {
+                    struct dsa_topk_stream_job tkj = {
+                        idx_s_tiles[prev_cs], proj_raw[qs], idx_score_buf, sel_mask_buf,
+                        best_key, best_idx, t0, bq, q_pos0, nkv, top_k,
+                        prev_k0, prev_ck, (ch == 1u) ? 1 : 0
+                    };
+                    if (nw > 0u) {
+                        oxn_hvx_pool_submit(pool, dsa_topk_stream_worker, &tkj);
+                        uint64_t ht0 = dsa_cycles();
+                        dsa_hmx_dot_strided(idx_s_tiles[cs], idx_q_tiles[qs], idxk_wt[cs], scales_idx,
+                                            r_idx, c_idx, OXN_DSA_NI, OXN_DSA_NI, OXN_DSA_NI, 64u);
+                        hmx_cyc += dsa_cycles() - ht0;
+                        oxn_hvx_pool_wait(pool);
+                    } else {
+                        dsa_topk_stream_worker(&tkj, 0u, 1u);
+                        uint64_t ht0 = dsa_cycles();
+                        dsa_hmx_dot_strided(idx_s_tiles[cs], idx_q_tiles[qs], idxk_wt[cs], scales_idx,
+                                            r_idx, c_idx, OXN_DSA_NI, OXN_DSA_NI, OXN_DSA_NI, 64u);
+                        hmx_cyc += dsa_cycles() - ht0;
+                    }
+                } else {
+                    uint64_t ht0 = dsa_cycles();
+                    dsa_hmx_dot_strided(idx_s_tiles[cs], idx_q_tiles[qs], idxk_wt[cs], scales_idx,
+                                        r_idx, c_idx, OXN_DSA_NI, OXN_DSA_NI, OXN_DSA_NI, 64u);
+                    hmx_cyc += dsa_cycles() - ht0;
+                }
+                prev_k0 = k0;
+                prev_ck = ck;
+                prev_cs = cs;
+            }
+            {
+                struct dsa_topk_stream_job tkj = {
+                    idx_s_tiles[prev_cs], proj_raw[qs], idx_score_buf, sel_mask_buf,
+                    best_key, best_idx, t0, bq, q_pos0, nkv, top_k,
+                    prev_k0, prev_ck, (n_ch == 1u) ? 1 : 0
+                };
+                dsa_run_sync(pool, nw, dsa_topk_stream_worker, &tkj);
+            }
+            struct dsa_topk_stream_mask_job mkj;
+            mkj.best_idx  = best_idx;
+            mkj.mask_bits = mask_bits;
+            mkj.blk_state = blk_state;
+            mkj.t0        = t0;
+            mkj.bq        = bq;
+            mkj.q_pos0    = q_pos0;
+            mkj.nkv       = nkv;
+            mkj.top_k     = top_k;
+            mkj.n_kblk_qb = n_kblk_qb;
+            for (uint32_t wi = 0u; wi < 8u; ++wi) {
+                mkj.act_bits[wi]  = 0u;
+                mkj.full_bits[wi] = ~0u;
+            }
+            dsa_run_sync(pool, nw, dsa_topk_stream_mask_worker, &mkj);
+
+            const uint32_t n_words = (n_kblk_qb + 31u) >> 5;
+            for (uint32_t wi = 0u; wi < n_words; ++wi) {
+                full_bits[wi] = __atomic_load_n(&mkj.full_bits[wi], __ATOMIC_RELAXED);
+                uint32_t am   = __atomic_load_n(&mkj.act_bits[wi], __ATOMIC_RELAXED);
+                if (wi + 1u == n_words && (n_kblk_qb & 31u)) {
+                    am &= (1u << (n_kblk_qb & 31u)) - 1u;
+                }
+                while (am) {
+                    const uint32_t b = (uint32_t)__builtin_ctz(am);
+                    am &= am - 1u;
+                    active_kbs[n_active++] = (uint8_t)(wi * 32u + b);
+                }
+            }
+            if (n_active == 0u) active_kbs[n_active++] = 0u;
+        } else {
+            for (uint32_t kb = 0u; kb < n_kblk_qb; ++kb) active_kbs[n_active++] = (uint8_t)kb;
+        }
+
+        /* Phase 2: Stream ONLY active 256-key K/V blocks in double-buffered <=8-block chunks. */
+        const uint32_t n_kch = (n_active + OXN_DSA_STR_CHUNK_BK - 1u) / OXN_DSA_STR_CHUNK_BK;
+        uint32_t kv_seq = 0u;
+        struct dsa_pack_kv_batch_job pkj_kv;
+        pkj_kv.k_raw_base = k_raw_ch;
+        pkj_kv.v_raw_base = v_raw_ch;
+
+        {
+            const uint32_t cb0 = (n_active > OXN_DSA_STR_CHUNK_BK) ? OXN_DSA_STR_CHUNK_BK : n_active;
+            for (uint32_t bi = 0u; bi < cb0; ++bi) {
+                const uint32_t kb = active_kbs[bi];
+                const uint32_t k0 = kb * OXN_DSA_BK;
+                const uint32_t bk = (nkv_eff - k0 > OXN_DSA_BK) ? OXN_DSA_BK : (nkv_eff - k0);
+                const uint32_t bn = bk * kv_row_b;
+                pkj_kv.bks[bi] = (uint16_t)bk;
+                if (!dma_queue_push(dq, dma_make_data(k_raw_ch + (size_t)bi * kv_raw_blk_elms, k_ddr + (size_t)k0 * OXN_DSA_D), bn, bn, bn, 1)) { rc = OXN_GEMM_EDMA; goto done; }
+                pushed++;
+                if (!dma_queue_push(dq, dma_make_data(v_raw_ch + (size_t)bi * kv_raw_blk_elms, v_ddr + (size_t)k0 * OXN_DSA_D), bn, bn, bn, 1)) { rc = OXN_GEMM_EDMA; goto done; }
+                kv_seq = pushed++;
+            }
+            pkj_kv.cb        = cb0;
+            pkj_kv.k_wt_base = k_wt_ch[0];
+            pkj_kv.v_wt_base = v_wt_ch[0];
+            wait_cyc += dsa_wait_seq(dq, &popped, kv_seq);
+            dsa_run_sync(pool, nw, dsa_pack_kv_batch_worker, &pkj_kv);
+        }
+
+        uint32_t r_qb_next = 0u;
+        for (uint32_t kch = 0u; kch < n_kch; ++kch) {
+            const uint32_t ks  = kch & 1u;
+            const uint32_t kns = ks ^ 1u;
+            const uint32_t a0  = kch * OXN_DSA_STR_CHUNK_BK;
+            const uint32_t cb  = (n_active - a0 > OXN_DSA_STR_CHUNK_BK) ? OXN_DSA_STR_CHUNK_BK : (n_active - a0);
+
+            uint32_t next_seq = 0u;
+            uint32_t cb_next  = 0u;
+            if (kch + 1u < n_kch) {
+                const uint32_t an = (kch + 1u) * OXN_DSA_STR_CHUNK_BK;
+                cb_next = (n_active - an > OXN_DSA_STR_CHUNK_BK) ? OXN_DSA_STR_CHUNK_BK : (n_active - an);
+                for (uint32_t bi = 0u; bi < cb_next; ++bi) {
+                    const uint32_t kb = active_kbs[an + bi];
+                    const uint32_t k0 = kb * OXN_DSA_BK;
+                    const uint32_t bk = (nkv_eff - k0 > OXN_DSA_BK) ? OXN_DSA_BK : (nkv_eff - k0);
+                    const uint32_t bn = bk * kv_row_b;
+                    pkj_kv.bks[bi] = (uint16_t)bk;
+                    if (!dma_queue_push(dq, dma_make_data(k_raw_ch + (size_t)bi * kv_raw_blk_elms, k_ddr + (size_t)k0 * OXN_DSA_D), bn, bn, bn, 1)) { rc = OXN_GEMM_EDMA; goto done; }
+                    pushed++;
+                    if (!dma_queue_push(dq, dma_make_data(v_raw_ch + (size_t)bi * kv_raw_blk_elms, v_ddr + (size_t)k0 * OXN_DSA_D), bn, bn, bn, 1)) { rc = OXN_GEMM_EDMA; goto done; }
+                    next_seq = pushed++;
+                }
+            }
+
+            {
+                const uint32_t kb0_c = active_kbs[a0];
+                const uint32_t c0_c  = dsa_c_eff(kb0_c * OXN_DSA_BK, max_ve);
+                uint64_t ht0 = dsa_cycles();
+                dsa_hmx_dot_strided(sp_tiles[0], q_tiles, k_wt_ch[ks],
+                                    scales_qk, r_qb, c0_c, OXN_DSA_ND, OXN_DSA_ND, OXN_DSA_ND, OXN_DSA_CK);
+                hmx_cyc += dsa_cycles() - ht0;
+            }
+
+            uint32_t cur = 0u, prev_slot = 0u;
+            for (uint32_t bi = 0u; bi < cb; ++bi) {
+                const uint32_t kb    = active_kbs[a0 + bi];
+                const uint32_t next  = cur ^ 1u;
+                const uint32_t k0    = kb * OXN_DSA_BK;
+                const uint32_t c_cur = dsa_c_eff(k0, max_ve);
+
+                int blk_full = (!has_pad_rows && (k0 + OXN_DSA_BK <= min_ve)) ? 1 : 0;
+                if (is_sparse && blk_full) {
+                    blk_full = ((full_bits[kb >> 5] >> (kb & 31u)) & 1u) ? 1 : 0;
+                }
+
+                struct dsa_sm_job smj;
+                smj.sp_tiles      = sp_tiles[cur];
+                smj.m_blk_v       = m_blk_v[cur];
+                smj.l_blk_v       = l_blk_v[cur];
+                smj.m_hf_buf      = m_hf_buf;
+                smj.row_valid_end = row_valid_end;
+                smj.mask_b        = mask_bits;
+                smj.blk_state     = blk_state;
+                smj.r_qb          = r_qb;
+                smj.kb            = kb;
+                smj.k0            = k0;
+                smj.c_eff         = c_cur;
+                smj.full_valid    = blk_full;
+                smj.use_mask      = is_sparse;
+                smj.use_bitmask   = is_sparse;
+
+                uint64_t s1_t0 = dsa_cycles();
+                if (nw > 0u) {
+                    oxn_hvx_pool_submit(pool, dsa_softmax_worker, &smj);
+                    if (bi + 1u < cb) {
+                        const uint32_t kb_n  = active_kbs[a0 + bi + 1u];
+                        const uint32_t c_nxt = dsa_c_eff(kb_n * OXN_DSA_BK, max_ve);
+                        uint64_t ht0 = dsa_cycles();
+                        dsa_hmx_dot_strided(sp_tiles[next], q_tiles,
+                                            k_wt_ch[ks] + (size_t)(bi + 1u) * kv_wt_blk_elms,
+                                            scales_qk, r_qb, c_nxt, OXN_DSA_ND, OXN_DSA_ND, OXN_DSA_ND, OXN_DSA_CK);
+                        hmx_cyc += dsa_cycles() - ht0;
+                    }
+                    oxn_hvx_pool_wait(pool);
+                } else {
+                    dsa_softmax_worker(&smj, 0u, 1u);
+                    if (bi + 1u < cb) {
+                        const uint32_t kb_n  = active_kbs[a0 + bi + 1u];
+                        const uint32_t c_nxt = dsa_c_eff(kb_n * OXN_DSA_BK, max_ve);
+                        uint64_t ht0 = dsa_cycles();
+                        dsa_hmx_dot_strided(sp_tiles[next], q_tiles,
+                                            k_wt_ch[ks] + (size_t)(bi + 1u) * kv_wt_blk_elms,
+                                            scales_qk, r_qb, c_nxt, OXN_DSA_ND, OXN_DSA_ND, OXN_DSA_ND, OXN_DSA_CK);
+                        hmx_cyc += dsa_cycles() - ht0;
+                    }
+                }
+                slot1_cyc += dsa_cycles() - s1_t0;
+
+                if (bi > 0u) {
+                    struct dsa_merge_job mgj;
+                    mgj.pv_tiles      = pv_tiles[prev_slot];
+                    mgj.m_blk_v       = m_blk_v[prev_slot];
+                    mgj.l_blk_v       = l_blk_v[prev_slot];
+                    mgj.o_acc         = o_acc[os];
+                    mgj.m_run_v       = m_run_v[os];
+                    mgj.l_run_v       = l_run_v[os];
+                    mgj.ab_vtcm       = ab_vtcm;
+                    mgj.inv_l_v       = inv_l_v[os];
+                    mgj.r_qb          = r_qb;
+                    mgj.first_kb      = (kch == 0u && bi == 1u) ? 1 : 0;
+                    mgj.compute_inv_l = 0;
+                    mgj.also_prep_q   = 0;
+                    if (nw > 0u) {
+                        oxn_hvx_pool_submit(pool, dsa_merge_worker, &mgj);
+                        uint64_t ht0 = dsa_cycles();
+                        dsa_hmx_dot_strided(pv_tiles[cur], sp_tiles[cur],
+                                            v_wt_ch[ks] + (size_t)bi * kv_wt_blk_elms,
+                                            scales_pv, r_qb, OXN_DSA_ND, c_cur, OXN_DSA_CK, OXN_DSA_CK, OXN_DSA_ND);
+                        hmx_cyc += dsa_cycles() - ht0;
+                        oxn_hvx_pool_wait(pool);
+                    } else {
+                        dsa_merge_worker(&mgj, 0u, 1u);
+                        uint64_t ht0 = dsa_cycles();
+                        dsa_hmx_dot_strided(pv_tiles[cur], sp_tiles[cur],
+                                            v_wt_ch[ks] + (size_t)bi * kv_wt_blk_elms,
+                                            scales_pv, r_qb, OXN_DSA_ND, c_cur, OXN_DSA_CK, OXN_DSA_CK, OXN_DSA_ND);
+                        hmx_cyc += dsa_cycles() - ht0;
+                    }
+                } else {
+                    uint64_t ht0 = dsa_cycles();
+                    dsa_hmx_dot_strided(pv_tiles[cur], sp_tiles[cur],
+                                        v_wt_ch[ks] + (size_t)bi * kv_wt_blk_elms,
+                                        scales_pv, r_qb, OXN_DSA_ND, c_cur, OXN_DSA_CK, OXN_DSA_CK, OXN_DSA_ND);
+                    hmx_cyc += dsa_cycles() - ht0;
+                }
+                prev_slot = cur;
+                cur = next;
+                steps++;
+            }
+
+            const int is_last_ch = (kch + 1u == n_kch) ? 1 : 0;
+            struct dsa_merge_job mgj;
+            mgj.pv_tiles      = pv_tiles[prev_slot];
+            mgj.m_blk_v       = m_blk_v[prev_slot];
+            mgj.l_blk_v       = l_blk_v[prev_slot];
+            mgj.o_acc         = o_acc[os];
+            mgj.m_run_v       = m_run_v[os];
+            mgj.l_run_v       = l_run_v[os];
+            mgj.ab_vtcm       = ab_vtcm;
+            mgj.inv_l_v       = inv_l_v[os];
+            mgj.r_qb          = r_qb;
+            mgj.first_kb      = (kch == 0u && cb == 1u) ? 1 : 0;
+            mgj.compute_inv_l = is_last_ch;
+            mgj.also_prep_q   = 0;
+
+            if (is_last_ch && qb + 1u < n_qb) {
+                const uint32_t qsn     = (qb + 1u) & 1u;
+                const uint32_t osn     = (qb + 1u) & 1u;
+                const uint32_t tn      = (qb + 1u) * OXN_DSA_BQ_TOK;
+                const uint32_t bqn     = (nq - tn > OXN_DSA_BQ_TOK) ? OXN_DSA_BQ_TOK : (nq - tn);
+                const uint32_t m_val_n = bqn * OXN_DSA_HQ;
+                const int sp_next      = ((qb + 1u) >= qb_first_sparse) ? 1 : 0;
+                r_qb_next              = (m_val_n + 31u) / 32u;
+
+                wait_cyc += dsa_wait_seq(dq, &popped, q_seq[qsn]);
+                if (sp_next) {
+                    wait_cyc += dsa_wait_seq(dq, &popped, idxq_seq[qsn]);
+                    wait_cyc += dsa_wait_seq(dq, &popped, proj_seq[qsn]);
+                }
+                mgj.also_prep_q       = 1;
+                mgj.pq_job.q_raw      = q_raw[qsn];
+                mgj.pq_job.q_tiles    = q_tiles;
+                mgj.pq_job.m_run_v    = m_run_v[osn];
+                mgj.pq_job.l_run_v    = l_run_v[osn];
+                mgj.pq_job.m_valid    = m_val_n;
+                mgj.pq_job.r_qb       = r_qb_next;
+                mgj.pq_job.pack_idxq  = sp_next;
+                mgj.pq_job.idxq_raw   = sp_next ? idx_q_raw[qsn] : NULL;
+                mgj.pq_job.idxq_tiles = sp_next ? idx_q_tiles[qsn] : NULL;
+                mgj.pq_job.bq_idx     = bqn;
+            }
+            dsa_run_sync(pool, nw, dsa_merge_worker, &mgj);
+
+            if (!is_last_ch) {
+                pkj_kv.cb        = cb_next;
+                pkj_kv.k_wt_base = k_wt_ch[kns];
+                pkj_kv.v_wt_base = v_wt_ch[kns];
+                wait_cyc += dsa_wait_seq(dq, &popped, next_seq);
+                dsa_run_sync(pool, nw, dsa_pack_kv_batch_worker, &pkj_kv);
+            }
+        }
+        (void)r_qb_next;
+
+        if (qb + 2u < n_qb) {
+            const uint32_t qs2  = (qb + 2u) & 1u;
+            const uint32_t t2   = (qb + 2u) * OXN_DSA_BQ_TOK;
+            const uint32_t bq2  = (nq - t2 > OXN_DSA_BQ_TOK) ? OXN_DSA_BQ_TOK : (nq - t2);
+            const uint32_t q2_b = bq2 * OXN_DSA_HQ * OXN_DSA_D * 2u;
+            if (!dma_queue_push(dq, dma_make_data(q_raw[qs2], q_ddr + (size_t)t2 * OXN_DSA_HQ * OXN_DSA_D), q2_b, q2_b, q2_b, 1)) { rc = OXN_GEMM_EDMA; goto done; }
+            q_seq[qs2] = pushed++;
+            if ((qb + 2u) >= qb_first_sparse) {
+                const uint32_t i2_b = bq2 * OXN_DSA_IH * OXN_DSA_D_IDX * 2u;
+                if (!dma_queue_push(dq, dma_make_data(idx_q_raw[qs2], idxq_ddr + (size_t)t2 * OXN_DSA_IH * OXN_DSA_D_IDX), i2_b, i2_b, i2_b, 1)) { rc = OXN_GEMM_EDMA; goto done; }
+                idxq_seq[qs2] = pushed++;
+                if (!dsa_push_proj_dma(dq, &pushed, &proj_seq[qs2], proj_raw[qs2], proj_ddr + (size_t)t2 * OXN_DSA_IH, bq2)) { rc = OXN_GEMM_EDMA; goto done; }
+            }
+        }
+
+        if (out_inflight[qs]) {
+            wait_cyc += dsa_wait_seq(dq, &popped, out_seq[qs]);
+            out_inflight[qs] = 0;
+        }
+        struct dsa_epilogue_job ej = { o_acc[os], inv_l_v[os], o_out[qs], bq };
+        dsa_run_sync(pool, nw, dsa_epilogue_worker, &ej);
+        if (!dsa_push_out_dma(dq, &pushed, &out_seq[qs], &out_inflight[qs], o_ddr, o_out[qs], t0, bq)) {
+            rc = OXN_GEMM_EDMA;
+            goto done;
+        }
+    }
+
+done:
+    if (out_inflight[0]) wait_cyc += dsa_wait_seq(dq, &popped, out_seq[0]);
+    if (out_inflight[1]) wait_cyc += dsa_wait_seq(dq, &popped, out_seq[1]);
+    dma_queue_flush(dq);
+    dmwait();
+
+    if (nw > 0u) oxn_hvx_pool_leave(pool);
+    if (t0_hvx) oxn_hvx_t0_unlock(pool);
+
+    st->pcycles      = dsa_cycles() - c_start;
+    st->wait_pcycles = wait_cyc;
+    st->hmx_pcycles  = hmx_cyc;
+    st->deq_pcycles  = slot1_cyc;
+    st->steps        = steps;
+    return rc;
+}
+
+/* =========================================================================
  * Main entry: oxn_dsa_run (Thread 0: HMX + UDMA only, ZERO HVX!)
  * ========================================================================= */
 int oxn_dsa_run(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
@@ -2341,12 +3474,19 @@ int oxn_dsa_run(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
     const uint64_t c_start = dsa_cycles();
     memset(st, 0, sizeof(*st));
 
-    if (!nq || !nkv || nkv > OXN_DSA_MAX_N || q_pos0 > nkv || nq > nkv - q_pos0 || top_k != OXN_DSA_TOPK ||
+    if (!nq || nq > OXN_DSA_MAX_N || !nkv || nkv > OXN_DSA_STREAM_MAX_N ||
+        q_pos0 > nkv || nq > nkv - q_pos0 || top_k != OXN_DSA_TOPK ||
         (flags & ~OXN_DSA_F_KNOWN) || !(flags & OXN_DSA_F_CAUSAL)) {
         return OXN_GEMM_EDIM;
     }
 
-    const uint32_t nkv_eff  = q_pos0 + nq;
+    const uint32_t nkv_eff = q_pos0 + nq;
+    if (nkv_eff > OXN_DSA_MAX_N) {
+        return oxn_dsa_run_stream(vtcm, vtcm_bytes, dq, pool,
+                                  q_ddr, k_ddr, v_ddr, idxk_ddr, idxq_ddr, proj_ddr, o_ddr,
+                                  nq, nkv, q_pos0, top_k, st, c_start);
+    }
+
     const uint32_t n_kblk   = (nkv_eff + OXN_DSA_BK - 1u) / OXN_DSA_BK;
     const int need_idx      = (nkv_eff > OXN_DSA_TOPK) ? 1 : 0;
     const uint64_t vtcm_req = oxn_dsa_vtcm_bytes(n_kblk, need_idx);
@@ -2713,6 +3853,7 @@ int oxn_dsa_run(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
             smj.c_eff         = c_cur;
             smj.full_valid    = blk_full;
             smj.use_mask      = is_sparse;
+            smj.use_bitmask   = 0;
 
             const uint32_t kb_nxt = (ai + 1u < n_active) ? active_kbs[ai + 1u] : 0xffffffffu;
             const int need_nxt_qk = (kb_nxt != 0xffffffffu && sp_slot_kb[next] != kb_nxt);
