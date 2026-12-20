@@ -16,6 +16,7 @@ const USAGE: &str = "usage: oxe-server --model PATH [--alias NAME] [--image-stri
   [--oxe-kv-quant f16|q8_0|q4_0 (f16 only on oxe, q4_0 uses Q8_0 K + Q4_0 V, lossy)]
   [--oxe-idle-release-secs N (drop anonymous Qwen4 expert arena pages via MADV_DONTNEED after N idle seconds; 0 = off)]
   [--spec-type mtp|draft-mtp|draft-dspark|draft-dflash2|none] [--spec-draft-n-max N (1-3 mtp, up to 5 Qwen4 MTP, 1-7 dspark/dflash2)] [--draft-model|-md|--oxe-dspark PATH] [--mtp] [--draft N] [--mtp-guard off|RATIO[:WINDOW:COOLDOWN] (MTP acceptance guard, default off)]
+  [--threads N] [--threads-batch N] (qwen4 decode and verification/prefill, 1–64)
   [--flash-threads 4] [--flash-threads-batch 6] [--flash-cache-gib 16|auto (auto: 20 / 18 / 16 / 14 GiB, the largest tier MemAvailable covers, else refuse = exit 74; W5-C, F122, O-27)] [--flash-cache-pref auto|20|18|16|14 (preferred tier; falls back to the largest that fits with a NOTE; implies auto; 20 / 18 use the swap-tolerant MemTotal rule)] [--flash-desktop-floor-gib 3.0] [--flash-psi-some 10 --flash-psi-full 2 (percent avg10; default 0 = off on release main, 064 proposes 10 / 2)] [--flash-admit-harness-gib 0.80 (F118 growth)] [--flash-admit-dry-run] [--flash-pf-admit 0|1 (long-prompt guard, default 1)] [--flash-fuse N (S-c fused phases, 63 = all, default 0)] [--flash-pf-order 0|1|2 (default 1; 2 = F123 residents then misses, each by last use in the prompt)] [--flash-pf-readahead N|auto (default 0)] [--flash-pf-max-pass N|auto (default 0)] [--flash-io-cpu-prefill LIST] [--flash-io-cpu N] [--flash-sidecar PATH] [--flash-lookahead TABLE.lat [--flash-la-max 2] [--flash-la-pending 2]] [--flash-cache-policy lfu|clock] [--flash-quota-weights builtin|equal|FILE] [--flash-exact] (--engine flash: needs the `flash` feature)
   [--prompt-cache on|off (off disables prompt reuse and disk stores)]
   [--prefix-cache DIR|default (off unless given; default = ~/.cache/local-ai/snapdragon-engine/prefix)]
@@ -81,9 +82,7 @@ const USAGE: &str = "usage: oxe-server --model PATH [--alias NAME] [--image-stri
 
 /// llama-server flags accepted for drop-in argv compatibility (flag, takes a value)
 const IGNORED: &[(&str, bool)] = &[
-    ("--threads", true),
     ("-t", true),
-    ("--threads-batch", true),
     ("-tb", true),
     ("--n-gpu-layers", true),
     ("-ngl", true),
@@ -119,8 +118,7 @@ fn build_version() -> &'static str {
 #[cfg(test)]
 use server::cpu_pools::default_oxe_cpu_pools_from;
 
-/// Keep narrow decode on up to eight CPUs and use the full performance
-/// cluster for verification and prefill.
+/// Choose Qwen4 decode, verification and prefill workers for the detected topology.
 #[cfg(any(test, feature = "flash"))]
 fn default_qwen4_thread_tiers_from(
     total_cpus: usize,
@@ -139,6 +137,13 @@ fn default_qwen4_thread_tiers_from(
             }
         }
     }
+    // Leave four cores for the OS and FastRPC on homogeneous X Elite to reduce
+    // spin-barrier contention. Yoga (6455b5f6), 8 vs 12 threads in tok/s:
+    // warm 4K HMX prefill 464.62 vs 338.35, MTP-5 prose 25.67 vs 17.33,
+    // MTP-5 code 39.17 vs 29.34.
+    if total_cpus == 12 {
+        return (8, 8, 8);
+    }
     let batch = total_cpus.clamp(1, 64);
     let dec = if batch > 8 {
         8
@@ -155,6 +160,10 @@ fn default_qwen4_threads_from(
 ) -> (usize, usize) {
     let (dec, _verify, prefill) = default_qwen4_thread_tiers_from(total_cpus, sysfs_cpu_root);
     (dec, prefill)
+}
+
+fn qwen4_thread_count(value: &str) -> Option<usize> {
+    value.parse().ok().filter(|n| (1..=64).contains(n))
 }
 
 #[cfg(any(test, feature = "flash"))]
@@ -279,6 +288,8 @@ fn main() {
     let mut ubatch = model::engine::UBATCH;
     let mut ubatch_set = false;
     // --engine flash (cargo feature `flash`): Qwen3.8-Flash-Next, graph port + streaming experts
+    let mut qwen4_decode = None;
+    let mut qwen4_batch = None;
     let mut flash_threads: usize = 4;
     let mut flash_threads_set = false;
     let mut flash_threads_batch: usize = 6;
@@ -665,6 +676,8 @@ fn main() {
             ),
             "--oxe-cpus" => oxe_cpus = Some(need(i)),
             "--oxe-prefill-cpus" => oxe_prefill_cpus = Some(need(i)),
+            "--threads" => qwen4_decode = qwen4_thread_count(&need(i)),
+            "--threads-batch" => qwen4_batch = qwen4_thread_count(&need(i)),
             "--flash-threads" => {
                 flash_threads_set = true;
                 flash_threads = need(i).parse().unwrap_or(4);
@@ -1054,6 +1067,8 @@ fn main() {
         &flash_psi_some,
         &flash_quota_weights,
         &flash_sidecar,
+        &qwen4_decode,
+        &qwen4_batch,
         &flash_threads,
         &flash_threads_batch,
         &flash_threads_batch_set,
@@ -1820,15 +1835,11 @@ fn main() {
                 .unwrap_or(8);
             let (qwen4_threads, qwen4_threads_batch) = qwen4_thread_settings(
                 default_qwen4_threads_from(cpus, std::path::Path::new("/sys/devices/system/cpu")),
-                flash_threads_set.then_some(flash_threads),
-                flash_threads_batch_set.then_some(flash_threads_batch),
-                |key| {
-                    std::env::var(key)
-                        .ok()?
-                        .parse()
-                        .ok()
-                        .filter(|n| (1..=64).contains(n))
-                },
+                flash_threads_set.then_some(flash_threads).or(qwen4_decode),
+                flash_threads_batch_set
+                    .then_some(flash_threads_batch)
+                    .or(qwen4_batch),
+                |key| qwen4_thread_count(&std::env::var(key).ok()?),
             );
             let qwen4_npu_auto = oxe_npu_prefill
                 .as_deref()
@@ -2749,10 +2760,10 @@ mod default_pool_tests {
         let _ = std::fs::remove_dir_all(&empty);
         // 8-core homogeneous host (X Plus): dec=6, verify=8 (T>=3), prefill=8.
         assert_eq!(default_qwen4_thread_tiers_from(8, &empty), (6, 8, 8));
-        // 12-core homogeneous host (X1 Elite): use all cores for wide graphs.
-        assert_eq!(default_qwen4_thread_tiers_from(12, &empty), (8, 12, 12));
+        assert_eq!(default_qwen4_thread_tiers_from(12, &empty), (8, 8, 8));
+        let defaults = super::default_qwen4_threads_from(12, &empty);
         let settings = |decode, batch, env: &[(&str, usize)]| {
-            super::qwen4_thread_settings((8, 12), decode, batch, |key| {
+            super::qwen4_thread_settings(defaults, decode, batch, |key| {
                 env.iter().find(|e| e.0 == key).map(|e| e.1)
             })
         };
@@ -2761,7 +2772,13 @@ mod default_pool_tests {
             ("OXE_THREADS", 9),
             ("OXE_QWEN4_THREADS", 10),
         ];
-        assert_eq!(settings(None, None, &pins[..1]), (5, 12));
+        assert_eq!(settings(None, None, &[]), (8, 8));
+        assert_eq!(
+            settings(None, super::qwen4_thread_count("12"), &[]),
+            (8, 12)
+        );
+        assert_eq!(settings(Some(6), None, &[]), (6, 8));
+        assert_eq!(settings(None, None, &pins[..1]), (5, 8));
         assert_eq!(settings(None, None, &pins[..2]), (9, 9));
         assert_eq!(settings(None, None, &pins), (10, 10));
         assert_eq!(settings(Some(3), Some(7), &pins), (3, 7));
