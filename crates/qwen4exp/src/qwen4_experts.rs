@@ -6889,11 +6889,14 @@ impl Qwen4Experts {
     /// Validate and map on the first fast generation, before graph workers start.
     pub fn prepare_stq(&self, fast: bool) -> Result<(), String> {
         self.stq
-            .prepare(fast, self.scratch.len(), || self.release_cpu_arena(true))
+            .prepare(fast, self.is_fully_resident(), self.scratch.len(), || {
+                self.release_cpu_arena(true)
+            })
     }
     pub fn set_stq_decode(&self, on: bool) {
         // Called on the quiescent engine thread after strict prefill or a
         // strict copy interval, including re-entry with an already checked bank.
+        let on = on && self.stq.allowed(self.is_fully_resident());
         if on && self.stq.loaded() && !self.stq.active() {
             let _pause = self.pause_prewarm();
             if let Err(e) = self.release_cpu_arena(true) {
@@ -11102,6 +11105,56 @@ mod mid_verify_tests {
             .filter(|b| u64::from_ne_bytes(**b) >> 63 != 0)
             .count()
             * page
+    }
+
+    #[test]
+    fn stq_discovery_respects_resident_arena() {
+        for (mode, full, override_key, expected) in [
+            (None, true, "", false),
+            (Some(""), true, "", false),
+            (Some("auto"), true, "", false),
+            (Some("auto"), false, "", true),
+            (Some("auto"), true, "OXE_QWEN4_STQ_PATH", true),
+            (None, true, "OXE_QWEN4_STQ_SIDECAR", true),
+            (Some(" On "), true, "", true),
+            (Some("on"), true, "OXE_QWEN4_STQ_PATH", true),
+            (Some("off"), false, "", false),
+            (Some(" OFF "), true, "OXE_QWEN4_STQ_PATH", false),
+            (Some("off"), false, "OXE_QWEN4_STQ_SIDECAR", false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let model = dir.path().join("model.gguf");
+            let mut exp = prewarm_fixture();
+            drop(exp.pause_for_resident_prefill().unwrap());
+            assert_eq!(exp.warm_progress(), (2, 2));
+            if !full {
+                exp.quota_per_layer = EXPERTS - 1;
+            }
+            exp.stq = crate::stq::Sidecar::test_pack(&model, |key| match key {
+                "OXE_QWEN4_STQ" => mode.map(Into::into),
+                k if k == override_key => Some(dir.path().join("custom.oxstq").into_os_string()),
+                _ => None,
+            });
+            exp.prepare_stq(false).unwrap();
+            assert!(!exp.stq.loaded());
+            assert_eq!(exp.warm_progress(), (2, 2));
+            exp.prepare_stq(true).unwrap();
+            assert_eq!(exp.stq.loaded(), expected, "{mode:?} {full} {override_key}");
+            let warm = if expected { 0 } else { 2 };
+            assert_eq!(exp.warm_progress(), (warm, 2));
+            exp.set_stq_decode(true);
+            assert_eq!(exp.stq.active(), expected);
+            assert_eq!(exp.warm_progress(), (warm, 2));
+            exp.set_stq_decode(false);
+            if !full && expected {
+                // A validated bank alone must not authorize re-entry.
+                exp.quota_per_layer = EXPERTS;
+                drop(exp.pause_for_resident_prefill().unwrap());
+                exp.set_stq_decode(true);
+                assert!(!exp.stq.active());
+                assert_eq!(exp.warm_progress(), (2, 2));
+            }
+        }
     }
 
     #[test]

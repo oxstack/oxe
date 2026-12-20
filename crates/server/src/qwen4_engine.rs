@@ -2125,6 +2125,12 @@ fn select_dflash2_pool_cpus(sysfs_root: &Path, base_cpus: &[usize], threads: usi
     cpus
 }
 
+// Residency and overrides belong to the expert store. Keep the other
+// fast-mode levers independent of whether STQ is selected.
+fn stq_decode_mode(mode: FastMode) -> bool {
+    mode.is_fast() && !mode.is_turbo()
+}
+
 /// Decide whether to chain Block 2 for DFlash2 and return the maximum verify width (`Some(cap)`):
 /// - Explicit `OXE_SPEC_2BLOCK=1`: full budget (`T <= 15`) via `SpecCostModel::should_chain_second_block_cost`.
 /// - EcoSpec default in every tier (when `OXE_SPEC_2BLOCK` is unset): unlocks conditional 2-block chaining
@@ -6885,9 +6891,9 @@ impl Engine for Qwen4Engine {
     }
     fn prepare_decode(&self, mode: FastMode) -> Result<()> {
         if let Some(exp) = &self._experts {
-            exp.prepare_stq(mode.is_fast() && !mode.is_turbo())
+            exp.prepare_stq(stq_decode_mode(mode))
                 .map_err(EngineError)?;
-        } else if mode.is_fast() && !mode.is_turbo() {
+        } else if stq_decode_mode(mode) {
             qwen4exp::stq::check_mapped_fallback(&self.expert_path).map_err(EngineError)?;
         }
         Ok(())
@@ -6895,7 +6901,7 @@ impl Engine for Qwen4Engine {
     fn set_decode_mode(&mut self, mode: FastMode) {
         self.set_fast_mode(mode);
         if let Some(exp) = &self._experts {
-            exp.set_stq_decode(mode.is_fast() && !mode.is_turbo());
+            exp.set_stq_decode(stq_decode_mode(mode));
             exp.set_lowrank_decode(mode.is_fast().then_some(mode.is_turbo()));
         }
     }
@@ -8174,6 +8180,18 @@ mod qwen4_strict_gate;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn qwen4_stq_only_for_fast_decode() {
+        use crate::engine::FastConfig;
+        assert!(!stq_decode_mode(FastMode::Strict));
+        assert!(stq_decode_mode(FastMode::NearLossless(
+            FastConfig::default_near_lossless()
+        )));
+        assert!(!stq_decode_mode(FastMode::Turbo(
+            FastConfig::default_turbo()
+        )));
+    }
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     #[test]

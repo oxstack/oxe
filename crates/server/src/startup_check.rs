@@ -376,6 +376,7 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_GDN_WY_CHUNK", Kind::Word(&["32", "64"])),
     ("OXE_GDN_PAIRED_GRAM", Kind::Bool01),
     ("OXE_NPU_RESIDENT_MOE", Kind::Bool01),
+    ("OXE_QWEN4_STQ", Kind::Word(&["auto", "on", "off"])),
     ("OXE_QWEN4_STQ_PATH", QWEN4_STQ),
     ("OXE_QWEN4_STQ_SIDECAR", QWEN4_STQ),
     ("OXE_QWEN4_PROFILE", Kind::Bool01),
@@ -906,6 +907,16 @@ fn nano_spec_ahead_switch() {
     for value in ["", "2", "true"] {
         assert_eq!(check(value).errors.len(), 1);
     }
+}
+
+#[test]
+fn qwen4_stq_mode() {
+    let check = |s: &str| check_env(&[("OXE_QWEN4_STQ".to_owned(), s.to_owned())]);
+    for mode in ["", "auto", "on", "off", "  AuTo ", " ON ", " Off "] {
+        let report = check(mode);
+        assert!(report.errors.is_empty() && report.warnings.is_empty());
+    }
+    assert_eq!(check("yes").errors.len(), 1);
 }
 
 #[test]

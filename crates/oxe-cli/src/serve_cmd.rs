@@ -2351,6 +2351,7 @@ impl Host {
             "OXE_NEMO_FLEET_SPEC_AHEAD",
             "OXE_NEMO_STQ_PATH",
             "OXE_NEMO_STATS",
+            "OXE_QWEN4_STQ",
             "OXE_QWEN4_STQ_PATH",
             "OXE_QWEN4_STQ_SIDECAR",
             "OXE_QWEN4_LAST_LAYER_TAIL",
@@ -3978,6 +3979,7 @@ margin_bytes = 1
     fn supervised_child_inherits_nano_overrides() {
         let settings = [
             ("OXE_NEMO_STQ_PATH", "/models/custom.oxstq"),
+            ("OXE_QWEN4_STQ", "off"),
             ("OXE_QWEN4_STQ_PATH", "/models/custom.oxqstq"),
             ("OXE_QWEN4_STQ_SIDECAR", "/models/legacy.oxstq"),
             ("OXE_NEMO_THREADS", "8"),
