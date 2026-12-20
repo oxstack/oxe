@@ -13,7 +13,38 @@ use std::{
     },
 };
 
-const MAGIC: &[u8; 8] = b"OXQSTQ1\0";
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Format {
+    V1 = 1,
+    V2 = 2,
+}
+
+struct Checksum {
+    sha: Sha256,
+    blake: Option<Box<blake3::Hasher>>,
+}
+impl Checksum {
+    fn new(format: Format) -> Self {
+        Self {
+            sha: Sha256::new(),
+            blake: (format == Format::V2).then(|| Box::new(blake3::Hasher::new())),
+        }
+    }
+    fn update(&mut self, data: &[u8]) {
+        if let Some(h) = &mut self.blake {
+            h.update(data);
+        } else {
+            self.sha.update(data);
+        }
+    }
+    fn finalize(self) -> [u8; 32] {
+        match self.blake {
+            Some(h) => *h.finalize().as_bytes(),
+            None => self.sha.finalize().into(),
+        }
+    }
+}
 const HEADER: usize = 48;
 const COUNT: usize = LAYERS * EXPERTS;
 
@@ -41,10 +72,13 @@ impl Plan {
         let offset = (key / 2 * (a.tile() + b.tile()) + key % 2 * a.tile()) * (3 * MATRIX / 512);
         (if key.is_multiple_of(2) { a } else { b }, offset)
     }
-    fn header(self, id: [u8; 32]) -> [u8; HEADER] {
+    fn header(self, format: Format, id: [u8; 32]) -> [u8; HEADER] {
         let mut h = [0; HEADER];
-        h[..8].copy_from_slice(MAGIC);
-        h[8] = 1;
+        h[..8].copy_from_slice(match format {
+            Format::V1 => b"OXQSTQ1\0",
+            Format::V2 => b"OXQSTQ2\0",
+        });
+        h[8] = format as u8;
         h[9] = match self {
             Self::Fixed(r) => r as u8,
             Self::Mixed => 9,
@@ -130,18 +164,27 @@ fn expand(ty: u32, data: &[u8], out: &mut [f32]) -> Result<(), String> {
 
 /// Stream one expert matrix at a time. Publish atomically without overwriting a GGUF.
 pub fn pack(model: &Path, output: &Path, rate: &str) -> Result<(), String> {
+    pack_format(model, output, rate, Format::V1)
+}
+
+pub fn pack_format(model: &Path, output: &Path, rate: &str, format: Format) -> Result<(), String> {
     let plan = Plan::parse(rate)?;
     let weights = Weights::open(model)?;
     let id = fingerprint(weights.files.iter().map(|f| f.file())).map_err(err)?;
     let mut tmp =
         tempfile::NamedTempFile::new_in(output.parent().unwrap_or(Path::new("."))).map_err(err)?;
-    let mut hash = Sha256::new();
+    let mut hash = Checksum::new(format);
     let mut write = |data: &[u8]| {
         hash.update(data);
         tmp.write_all(data).map_err(err)
     };
-    write(&plan.header(id))?;
+    write(&plan.header(format, id))?;
     let mut values = vec![0.; MATRIX];
+    let mut gate = if format == Format::V2 {
+        vec![0.; MATRIX]
+    } else {
+        Vec::new()
+    };
     for layer in 0..LAYERS {
         let matrices = ["gate", "up", "down"].map(|part| {
             let name = format!("blk.{layer}.ffn_{part}_exps.weight");
@@ -158,7 +201,17 @@ pub fn pack(model: &Path, output: &Path, rate: &str) -> Result<(), String> {
                 let data = weights.files[*shard].tensor_data(t);
                 let stride = data.len() / EXPERTS;
                 expand(t.ty.0, &data[expert * stride..][..stride], &mut values)?;
-                write(&pack_matrix(rate, &mut values, cols)?)?;
+                match (format, i) {
+                    (Format::V2, 0) => std::mem::swap(&mut gate, &mut values),
+                    (Format::V2, 1) => write(&pack_matrix(
+                        format,
+                        rate,
+                        &mut gate,
+                        cols,
+                        Some(&mut values),
+                    )?)?,
+                    _ => write(&pack_matrix(format, rate, &mut values, cols, None)?)?,
+                }
             }
         }
         eprintln!("packed layer {}/{LAYERS}", layer + 1);
@@ -172,7 +225,7 @@ fn err(e: io::Error) -> String {
     e.to_string()
 }
 
-fn validate(data: &[u8], id: [u8; 32], count: usize) -> Result<Plan, String> {
+fn validate(data: &[u8], id: [u8; 32], count: usize) -> Result<(Plan, Format), String> {
     let h = data.get(..HEADER).ok_or("short STQ header")?;
     let plan = match h[9] {
         4 => Plan::Fixed(Rate::Two),
@@ -181,22 +234,30 @@ fn validate(data: &[u8], id: [u8; 32], count: usize) -> Result<Plan, String> {
         9 => Plan::Mixed,
         _ => return Err("unknown STQ rate".into()),
     };
-    if h != plan.header(id) {
+    let format = match h[8] {
+        1 => Format::V1,
+        2 => Format::V2,
+        _ => return Err("unknown STQ version".into()),
+    };
+    if h != plan.header(format, id) {
         return Err("STQ magic, version or model fingerprint mismatch".into());
     }
     let end = HEADER + plan.index(count).1;
     if data.len() != end + 32 {
         return Err("incorrect STQ length".into());
     }
-    let mut hash = Sha256::new();
+    let mut hash = Checksum::new(format);
     hash.update(h);
-    // Reject nonfinite or negative scales even in a checksummed file.
+    // V1 accepts +0 only among signed zeros. V2 requires finite nonzero scales.
     for key in 0..count {
         let (rate, start) = plan.index(key);
         let record = &data[HEADER + start..HEADER + plan.index(key + 1).1];
         hash.update(record);
         for tile in record.chunks_exact(rate.tile()) {
-            if [1, 3, 5, 7].iter().any(|&i| tile[i] >= 0x7c) {
+            if tile[..8].as_chunks::<2>().0.iter().any(|&b| match format {
+                Format::V1 => b[1] >= 0x7c,
+                Format::V2 => !(1..0x7c00).contains(&(u16::from_le_bytes(b) & 0x7fff)),
+            }) {
                 return Err("invalid STQ scale".into());
             }
         }
@@ -204,7 +265,7 @@ fn validate(data: &[u8], id: [u8; 32], count: usize) -> Result<Plan, String> {
     if hash.finalize()[..] != data[end..] {
         return Err("STQ checksum mismatch".into());
     }
-    Ok(plan)
+    Ok((plan, format))
 }
 
 fn explicit_path() -> Option<PathBuf> {
@@ -226,6 +287,7 @@ pub fn check_mapped_fallback(model: &Path) -> Result<(), String> {
 struct Bank {
     data: memmap2::Mmap,
     plan: Plan,
+    format: Format,
     scratch: Vec<Mutex<Scratch>>,
 }
 #[derive(Default)]
@@ -285,7 +347,7 @@ impl Sidecar {
             .ok_or("missing model")?
             .as_ref()
             .map_err(|e| e.to_string())?;
-        let plan = validate(&data, fingerprint(files.iter()).map_err(err)?, count)?;
+        let (plan, format) = validate(&data, fingerprint(files.iter()).map_err(err)?, count)?;
         eprintln!(
             "qwen4-stq: validated {} ({} bytes) for :fast decode",
             path.display(),
@@ -303,6 +365,7 @@ impl Sidecar {
         let _ = self.bank.set(Bank {
             data,
             plan,
+            format,
             scratch,
         });
         Ok(())
@@ -317,13 +380,16 @@ impl Sidecar {
     // SAFETY: unified graph callback. Each token has TOP_K contiguous IDs,
     // one input and TOP_K disjoint output vectors with graph-provided strides.
     pub(crate) unsafe fn dispatch(&self, c: &FgExpertCall) -> bool {
-        if !self.active() || !(1..=25).contains(&c.n_tokens) || c.il as usize >= LAYERS {
+        if !self.active()
+            || !(1..=MAX_BATCH).contains(&(c.n_tokens as usize))
+            || c.il as usize >= LAYERS
+        {
             return false;
         }
         if c.kind == FG_EXP_FETCH {
             return !c.router.is_null();
         }
-        if c.kind != FG_EXP_BATCH {
+        if c.kind != FG_EXP_BATCH || c.ith < 0 || c.ith >= c.nth {
             return false;
         }
         let Some(bank) = self.bank.get() else {
@@ -335,12 +401,19 @@ impl Sidecar {
             .unwrap_or_else(|e| e.into_inner());
         // Each distinct expert belongs to one worker. Preserve token order
         // when gathering shared verify rows, then scatter into router slots.
-        let mut seen = [false; EXPERTS];
+        const END: u16 = u16::MAX;
+        const {
+            assert!(MAX_BATCH * TOP_K < END as usize);
+            assert!(EXPERTS <= END as usize);
+        }
+        let mut head = [END; EXPERTS];
+        let mut next = [END; MAX_BATCH * TOP_K];
+        let mut owned = [0u16; EXPERTS];
+        let mut count = 0;
         let mut group = 0;
         let pairs = c.n_tokens as usize * TOP_K;
-        let id = |p: usize| *c.ids.byte_add(p / TOP_K * c.ids_nb1).add(p % TOP_K) as usize;
-        for p in 0..pairs {
-            let e = id(p);
+        for p in (0..pairs).rev() {
+            let e = *c.ids.byte_add(p / TOP_K * c.ids_nb1).add(p % TOP_K) as usize;
             if e >= EXPERTS {
                 if ith == 0 {
                     c.dst
@@ -349,51 +422,43 @@ impl Sidecar {
                 }
                 continue;
             }
-            if std::mem::replace(&mut seen[e], true) {
-                continue;
+            if head[e] == END {
+                if group % c.nth as usize == ith {
+                    owned[count] = e as u16;
+                    count += 1;
+                }
+                group += 1;
             }
-            group += 1;
-            if (group - 1) % c.nth as usize != ith {
-                continue;
-            }
+            next[p] = std::mem::replace(&mut head[e], p as u16);
+        }
+        for &expert in &owned[..count] {
+            let e = expert as usize;
             let key = c.il as usize * EXPERTS + e;
             let (rate, start) = bank.plan.index(key);
             let w = &bank.data[HEADER + start..HEADER + bank.plan.index(key + 1).1];
-            let mut slots = [0; 8];
-            let mut n = 0;
-            for q in p..=pairs {
-                if q < pairs {
-                    if id(q) != e {
-                        continue;
-                    }
-                    slots[n] = q;
+            let mut slots = [0; MAX_BATCH];
+            let mut p = head[e];
+            // A router normally selects distinct IDs per token. Bound
+            // scratch even for a malformed row with repeated IDs.
+            while p != END {
+                let mut n = 0;
+                while p != END && n < MAX_BATCH {
+                    slots[n] = p as usize;
+                    let x = c.src.byte_add(p as usize / TOP_K * c.src_nb2);
+                    work.rows[n * N_EMBD..][..N_EMBD]
+                        .copy_from_slice(std::slice::from_raw_parts(x, N_EMBD));
                     n += 1;
-                    if n < 8 {
-                        continue;
-                    }
+                    p = next[p as usize];
                 }
-                let mut left = &slots[..n];
-                while !left.is_empty() {
-                    let m = match left.len() {
-                        8 => 8,
-                        4.. => 4,
-                        _ => 1,
-                    };
-                    for (a, &slot) in left[..m].iter().enumerate() {
-                        let x = c.src.byte_add(slot / TOP_K * c.src_nb2);
-                        work.rows[a * N_EMBD..][..N_EMBD]
-                            .copy_from_slice(std::slice::from_raw_parts(x, N_EMBD));
-                    }
-                    work.expert(rate, w, m);
-                    for (a, &slot) in left[..m].iter().enumerate() {
-                        let y = c
-                            .dst
-                            .byte_add(slot / TOP_K * c.dst_nb2 + slot % TOP_K * c.dst_nb1);
-                        y.copy_from_nonoverlapping(work.rows.as_ptr().add(a * N_EMBD), N_EMBD);
-                    }
-                    left = &left[m..];
+                #[cfg(test)]
+                PASSES.set(PASSES.get() + 1);
+                work.expert(bank.format, rate, w, n);
+                for (a, &slot) in slots[..n].iter().enumerate() {
+                    let y = c
+                        .dst
+                        .byte_add(slot / TOP_K * c.dst_nb2 + slot % TOP_K * c.dst_nb1);
+                    y.copy_from_nonoverlapping(work.rows.as_ptr().add(a * N_EMBD), N_EMBD);
                 }
-                n = 0;
             }
         }
         true
@@ -401,10 +466,18 @@ impl Sidecar {
 }
 
 #[cfg(test)]
+thread_local! {static PASSES:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};}
+#[cfg(test)]
 mod tests {
     use super::*;
     #[test]
     fn mode_switch_and_checked_sibling() {
+        for format in [Format::V1, Format::V2] {
+            check_sidecar(format);
+        }
+    }
+
+    fn check_sidecar(format: Format) {
         let dir = tempfile::tempdir().unwrap();
         let model = dir.path().join("model.gguf");
         std::fs::write(&model, b"fixture").unwrap();
@@ -422,18 +495,39 @@ mod tests {
         assert!(side.resolve(None, 1, 2).is_err());
         assert!(side.bank.get().is_none());
         let plan = Plan::Mixed;
-        let mut bytes = plan.header(id).to_vec();
+        let mut bytes = plan.header(format, id).to_vec();
         bytes.resize(HEADER + plan.index(2).1, 0);
         for key in 0..2 {
             let (rate, start) = plan.index(key);
             for tile in
                 bytes[HEADER + start..HEADER + plan.index(key + 1).1].chunks_exact_mut(rate.tile())
             {
-                tile[..8].copy_from_slice(&[0, 16, 0, 16, 0, 16, 0, 16]);
+                let high = if format == Format::V2 { 144 } else { 16 };
+                tile[..8].copy_from_slice(&[0, 16, 1, 16, 2, high, 3, high]);
+                for (i, v) in tile[8..].iter_mut().enumerate() {
+                    *v = (i * 71 + key) as u8;
+                }
             }
         }
-        bytes.extend_from_slice(&Sha256::digest(&bytes));
-        for pos in [0, 8, 9, 16, HEADER + 11, bytes.len() - 1] {
+        let end = bytes.len();
+        let digest = |data: &[u8]| -> [u8; 32] {
+            match format {
+                Format::V1 => Sha256::digest(data).into(),
+                Format::V2 => *blake3::hash(data).as_bytes(),
+            }
+        };
+        bytes.extend_from_slice(&digest(&bytes));
+        for bits in [0x7c00u16, 0xfc00, 0x7e01, 0xfe01, 0x8000, 0, 0xbc00] {
+            let mut bad = bytes.clone();
+            bad[HEADER..HEADER + 2].copy_from_slice(&bits.to_le_bytes());
+            let checksum = digest(&bad[..end]);
+            bad[end..].copy_from_slice(&checksum);
+            assert_eq!(
+                validate(&bad, id, 2).is_ok(),
+                matches!((format, bits), (Format::V1, 0) | (Format::V2, 0xbc00))
+            );
+        }
+        for pos in [0, 8, 9, 10, 16, HEADER + 11, bytes.len() - 1] {
             bytes[pos] ^= 1;
             assert!(validate(&bytes, id, 2).is_err());
             bytes[pos] ^= 1;
@@ -441,7 +535,7 @@ mod tests {
         assert!(validate(&bytes, [0; 32], 2).is_err());
         assert!(validate(&bytes[..bytes.len() - 1], id, 2).is_err());
         std::fs::write(&side.sibling, bytes).unwrap();
-        side.resolve(None, 1, 2).unwrap();
+        side.resolve(None, 2, 2).unwrap();
         let x = vec![1f32; N_EMBD];
         let mut y = vec![123f32; TOP_K * N_EMBD];
         let ids = [1, 0, -1, -1, -1, -1, -1, -1];
@@ -474,6 +568,71 @@ mod tests {
             } else {
                 assert!(y.iter().all(|v| v.to_bits() == 123f32.to_bits()));
             }
+        }
+        side.enable(true);
+        check_wide(&side, format);
+    }
+
+    fn check_wide(side: &Sidecar, format: Format) {
+        use crate::stq::tests::ALLOCS;
+        let x: Vec<f32> = (0..MAX_BATCH * N_EMBD)
+            .map(|i| ((i * 37 % 257) as f32 - 128.) / 128.)
+            .collect();
+        let ids: Vec<i32> = (0..MAX_BATCH)
+            .flat_map(|i| {
+                if i % 2 == 0 {
+                    [1, 0, -1, -1, -1, -1, -1, -1]
+                } else {
+                    [-1, 0, -1, 1, -1, -1, -1, -1]
+                }
+            })
+            .collect();
+        const STRIDE: usize = TOP_K * N_EMBD;
+        let run = |start: usize, n: usize, nth: i32, dst: &mut [f32]| {
+            assert!(start + n <= MAX_BATCH && dst.len() >= n * STRIDE);
+            PASSES.set(0);
+            for ith in 0..nth {
+                let call = FgExpertCall {
+                    kind: FG_EXP_BATCH,
+                    il: 0,
+                    ith,
+                    nth,
+                    n_tokens: n as i32,
+                    ids: ids[start * TOP_K..].as_ptr(),
+                    ids_nb1: TOP_K * 4,
+                    src: x[start * N_EMBD..].as_ptr(),
+                    src_nb1: N_EMBD * 4,
+                    src_nb2: N_EMBD * 4,
+                    dst: dst.as_mut_ptr(),
+                    dst_nb1: N_EMBD * 4,
+                    dst_nb2: STRIDE * 4,
+                    router: std::ptr::null(),
+                };
+                let before = ALLOCS.get();
+                // SAFETY: each input has eight IDs and eight disjoint, complete output rows.
+                assert!(unsafe { side.dispatch(&call) });
+                assert_eq!(ALLOCS.get(), before);
+            }
+            PASSES.get()
+        };
+        let mut expected = vec![f32::NAN; MAX_BATCH * STRIDE];
+        for (i, row) in expected.as_chunks_mut::<STRIDE>().0.iter_mut().enumerate() {
+            assert_eq!(run(i, 1, 1, row), 2);
+        }
+        assert!(expected.iter().all(|v| v.is_finite()));
+        assert!(expected.iter().any(|v| *v != 0.));
+        for n in [1, 4, 15, 16, 24, 25, 64] {
+            let mut actual = vec![f32::NAN; n * STRIDE];
+            let passes = run(0, n, 2, &mut actual);
+            assert_eq!(passes, 2);
+            assert!(actual
+                .iter()
+                .zip(&expected)
+                .all(|(a, b)| a.to_bits() == b.to_bits()));
+            println!(
+                "{format:?} B={n}: {} single passes, {passes} grouped",
+                2 * n
+            );
         }
     }
     #[cfg(target_arch = "aarch64")]
