@@ -9,17 +9,12 @@ using PanelMatrix = simdgroup_half8x8;
 #endif
 
 #ifdef QWEN_GROUPED
-// The default lookup shuffles register values from SIMD lanes 0..15.
-inline float iq4_level(uint lane) {
-    constexpr char lut[]={-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113};
-    return lut[lane%16];
-}
 #ifdef QWEN_ROUTED
 constexpr bool routedPairs() { return true; }
 // Four signed IQ4_XS levels per word, in little-endian code order.
 // Select a word with the upper two bits, then sign-extend its chosen
 // byte. This avoids a cross-lane shuffle for every decoded weight.
-inline float4 iq4_lookup(float,uchar4 codes) {
+inline float4 iq4_lookup(uchar4 codes) {
     uint4 c=uint4(codes);
     uint4 lo=select(uint4(0xbfad9881u),uint4(0xf6eaddcfu),(c&4)!=0);
     uint4 hi=select(uint4(0x26190d01u),uint4(0x71594535u),(c&4)!=0);
@@ -29,9 +24,11 @@ inline float4 iq4_lookup(float,uchar4 codes) {
 
 #else
 constexpr bool routedPairs() { return false; }
-inline float4 iq4_lookup(float level,uchar4 c) {
-    return float4(simd_shuffle(level,ushort(c.x)),simd_shuffle(level,ushort(c.y)),
-                  simd_shuffle(level,ushort(c.z)),simd_shuffle(level,ushort(c.w)));
+// A constant-address-space codebook allows independent indexed reads
+// without a cross-lane shuffle for each weight.
+constant char iq4_levels[]={-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113};
+inline float4 iq4_lookup(uchar4 c) {
+    return float4(iq4_levels[c.x],iq4_levels[c.y],iq4_levels[c.z],iq4_levels[c.w]);
 }
 
 #endif
@@ -126,13 +123,12 @@ inline Panel4 unpack4(device const uchar *w, uint q, uint n, uint k, uint stride
     }
     if (q == 23) {
         // block_lut4_r4 stores rows 0/1 in low nibbles and 2/3 in high.
-        constexpr char lut[] = {-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113};
         w += (n/4*(stride/256)+k/256)*560;
         uint sub = j/4;
         float scale = ((device const float *)w)[n%4]*char(w[16+sub*4+n%4]);
         uchar4 codes = *(device const uchar4 *)(w+48+sub*64+j%4*16+n%2*8+k%8);
         codes = (codes >> (n/2%2*4)) & 15;
-        return Panel4(scale*float4(lut[codes.x],lut[codes.y],lut[codes.z],lut[codes.w]));
+        return Panel4(scale*iq4_lookup(codes));
     }
 #endif
     if (q == 8) {
@@ -166,12 +162,17 @@ inline Panel4 unpack4(device const uchar *w, uint q, uint n, uint k, uint stride
 
 // Four SIMD groups share a 64x32 panel of each operand. Each group owns
 // 32x32 outputs, with FP32 accumulators persistent across the K loop.
-template<uint U=4>
+template<uint U=4, uint PairBytes=0>
 inline void matrix_tile(device const uchar *w, device const float *x, device float *y,
                         uint4 p, uint2 tile, uint tid, uint input,
                         threadgroup PanelScalar *a, threadgroup PanelScalar *b) {
-    uint m = tile.y*64, n = tile.x*64;
-    uint i = tid/64*(8*U), j = tid/32%2*32;
+    // A paired tile loads 32 gate and 32 up channels. Both panels
+    // have 512 rows. The upper half of the group already indexes
+    // rows 32..63, so advance by the remaining 480 packed rows.
+    constexpr uint span=PairBytes ? 16 : 32;
+    uint m=tile.y*64, n=tile.x*(2*span);
+    uint i=tid/64*(8*U), j=tid/32%2*span;
+    if(PairBytes && tid>=64) w+=PairBytes/16*15;
     simdgroup_float8x8 c[U][4];
     for (uint u=0; u<U; ++u)
         for (uint v=0; v<4; ++v)
@@ -189,15 +190,9 @@ inline void matrix_tile(device const uchar *w, device const float *x, device flo
         // both eight-code stripes. Q5_K stores the high bits in the first
         // four stripes, before the 256-byte nibble planes.
 #ifdef QWEN_GROUPED
-#ifdef QWEN_SLAB_PREFILL
-        constexpr bool pairIQ=true;
-#else
-        constexpr bool pairIQ=routedPairs() || U<=2;
-#endif
-        if(p.x==23 && pairIQ) {
+        if(p.x==23) {
             // One load supplies channels (0,2) or (1,3) of an R4
             // quartet. Split the nibbles into separate MMA rows.
-            float level=iq4_level(tid);
             uint sub=k/32%8, r=tid/4%2;
             auto block=w+((n/4+tid/8)*(p.y/256)+k/256)*560;
             uint2 bits=*(device const uint2 *)(block+48+sub*64+tid%4*16+r*8);
@@ -206,7 +201,7 @@ inline void matrix_tile(device const uchar *w, device const float *x, device flo
                 float d=((device const float *)block)[channel]*char(block[16+sub*4+channel]);
                 for(uint v=0;v<2;++v) {
                     uchar4 c=as_type<uchar4>((bits[v]>>(h*4))&0x0f0f0f0fu);
-                    weights[h*2+v]=Panel4(d*iq4_lookup(level,c));
+                    weights[h*2+v]=Panel4(d*iq4_lookup(c));
                 }
             }
         } else
@@ -268,7 +263,7 @@ inline void matrix_tile(device const uchar *w, device const float *x, device flo
             uint offset = (col+h*4)/8*512+tid/2*8+h%2*4;
             *(threadgroup Panel4 *)(a+offset) = acts[h];
 #if defined(QWEN_GROUPED) && defined(RESIDENT_PANEL)
-            if(p.x==23 && pairIQ) offset=tid%4*512+(tid/8*4+tid/4%2+h/2*2)*8+h%2*4;
+            if(p.x==23) offset=tid%4*512+(tid/8*4+tid/4%2+h/2*2)*8+h%2*4;
 #endif
 #if defined(QWEN_SLAB_PREFILL) && defined(RESIDENT_PANEL)
             if(p.x==4 || p.x==5) offset=tid%4*512+tid/4*16+h*4;
@@ -283,17 +278,31 @@ inline void matrix_tile(device const uchar *w, device const float *x, device flo
                 simdgroup_load(l[u],a+(i+8*u)*8+t*64,8);
             }
             for (uint u=0; u<4; ++u) {
-                simdgroup_load(r[u],b+(j+8*u)*8+t*64,8,ulong2(0),true);
+                uint channel=PairBytes ? j+8*(u%2)+32*(u/2) : j+8*u;
+                simdgroup_load(r[u],b+channel*8+t*64,8,ulong2(0),true);
             }
             for (uint u=0; u<U; ++u)
                 for (uint v=0; v<4; ++v)
                     simdgroup_multiply_accumulate(c[u][v],l[u],r[v],c[u][v]);
         }
     }
-    // Output allocations round up to 64 rows. Consumers read only p.w.
-    for (uint u=0; u<U; ++u)
-        for (uint v=0; v<4; ++v)
-            simdgroup_store(c[u][v],y+(m+i+8*u)*p.z+n+j+8*v,p.z);
+    // Fuse SwiGLU while both FP32 fragments are in registers.
+    // Keep the division order of qwen_swish and constant fragment indices.
+    #pragma unroll
+    for(uint u=0;u<U;++u) {
+        #pragma unroll
+        for(uint v=0;v<(PairBytes ? 2 : 4);++v) {
+            if(PairBytes) {
+                float2 g=float2(c[u][v].thread_elements()[0],c[u][v].thread_elements()[1]);
+                float2 z=float2(c[u][v+2].thread_elements()[0],c[u][v+2].thread_elements()[1]);
+                float2 out=(g/(1.f+exp(-g)))*z;
+                simdgroup_float8x8 o;
+                o.thread_elements()[0]=out.x;
+                o.thread_elements()[1]=out.y;
+                simdgroup_store(o,y+(m+i+8*u)*p.z+n+j+8*v,p.z);
+            } else simdgroup_store(c[u][v],y+(m+i+8*u)*p.z+n+j+8*v,p.z);
+        }
+    }
 }
 
 kernel void matrix_panel(device const uchar *w, device const float *x, device float *y,

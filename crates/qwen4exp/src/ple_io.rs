@@ -389,6 +389,7 @@ struct PleShared {
     packed_len_atomic: AtomicUsize,
     la_cancel_atomic: AtomicBool,
     packed_dirty: AtomicBool,
+    #[cfg(target_os = "linux")]
     worker_tid: std::sync::atomic::AtomicI32,
     packed_mode: std::sync::atomic::AtomicU8,
     mu: Mutex<BatchState>,
@@ -1247,6 +1248,7 @@ impl PleIo {
             packed_len_atomic: AtomicUsize::new(0),
             la_cancel_atomic: AtomicBool::new(false),
             packed_dirty: AtomicBool::new(false),
+            #[cfg(target_os = "linux")]
             worker_tid: std::sync::atomic::AtomicI32::new(0),
             packed_mode: std::sync::atomic::AtomicU8::new(packed_mode as u8),
             mu: Mutex::new(BatchState {
