@@ -3412,6 +3412,39 @@ mod s1_tests {
     }
 
     #[test]
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn attn_prefetch_full_logit_parity() {
+        unsafe extern "C" {
+            fn fg_selftest_attn_prefetch(nth: i32, rows: *mut f32, capacity: usize) -> i32;
+        }
+        let vocab = crate::model::N_VOCAB;
+        let mut rows = vec![f32::NAN; 9 * vocab];
+        // SAFETY: three modes, each writing three full vocabulary rows.
+        assert_eq!(
+            unsafe { fg_selftest_attn_prefetch(4, rows.as_mut_ptr(), rows.len()) },
+            0
+        );
+        let winner = |row: &[f32]| {
+            row.iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .unwrap()
+                .0
+        };
+        for (i, row) in rows.chunks_exact(vocab).enumerate() {
+            let baseline = &rows[i % 3 * vocab..(i % 3 + 1) * vocab];
+            assert!(row.iter().all(|v| v.is_finite()));
+            assert_eq!(winner(row), winner(baseline));
+            assert!(
+                row.iter()
+                    .zip(baseline)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "row {i}"
+            );
+        }
+    }
+
+    #[test]
     #[cfg(target_os = "linux")]
     #[cfg(target_arch = "aarch64")]
     fn multi_chat_full_logit_parity() {

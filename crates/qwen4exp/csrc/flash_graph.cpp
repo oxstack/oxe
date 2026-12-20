@@ -510,6 +510,11 @@ struct fg_ctx {
     const unsigned char * abort_flag = nullptr; // a Rust AtomicBool (one byte)
     // tokens the per-token expert op may take (FG_EXP_CAP query at each graph build; wider -> batched op)
     int per_tok_cap = 1 << 30;
+    // Set on every decode, including graph reuse. Worker zero publishes the
+    // next gate at the true route, before the following layer's graph barrier.
+    float attn_gate = 0;
+    FuseBarrier prediction_bar;
+    alignas(64) float predicted_x[N_EMBD], predicted_logits[N_EXPERT], predicted_prob[N_EXPERT];
     bool rs_dirty = false;
     bool restore_failed = false; // unlike decode cancellation, only clear can recover
 
@@ -1069,6 +1074,59 @@ static inline double fg_neon_sum_sq_f64(const float * x, int64_t n) {
 
 namespace {
 
+// Private extension negotiated via the two-float CAP reply. Other expert
+// callbacks leave gate zero. -1 = dormant, 1 = observe, 2 = predict and observe.
+constexpr int FG_ATTN_SUBMIT = 0x4150, FG_ATTN_OBSERVE = 0x4151;
+
+void predict_before_attention(ggml_tensor * dst, int ith, int nth, void * ud) {
+    auto & b = *static_cast<FuseBarrier *>(ud);
+    auto & c = *static_cast<fg_ctx *>(b.tap_ctx);
+    if (c.attn_gate != 2) return;
+    const auto & L = c.m->layers[b.layer_idx];
+    auto * w = L.ffn_gate_inp;
+    const auto d = c.m->shape.embedding, ne = c.m->shape.experts, k = c.m->shape.active;
+    if (!w || w->type != GGML_TYPE_F32 || w->ne[0] != d || w->ne[1] != ne ||
+        d > N_EMBD || ne > N_EXPERT || k > N_USED || k > ne ||
+        !fuse_hc_mix_supported(1, L.hc_ffn_down, L.hc_ffn_up, nullptr, true)) return;
+
+    // Run the actual four-stream FFN RMSNorm and gated mix on x_in.
+    // No injection, taps, lane dropping, pruning or writes to graph tensors.
+    ggml_tensor mixed{};
+    mixed.type = GGML_TYPE_F32;
+    mixed.ne[0] = d;
+    mixed.nb[0] = sizeof(float);
+    mixed.src[0] = dst->src[0];
+    mixed.src[1] = L.hc_ffn_norm;
+    mixed.src[2] = L.hc_ffn_down;
+    mixed.src[3] = L.hc_ffn_up;
+    mixed.data = c.predicted_x;
+    auto & sync = c.prediction_bar;
+    fuse_hc_mix_op(&mixed, ith, nth, &sync);
+    sync.wait(ith, nth);
+    int64_t lo, hi;
+    fuse_split(ne, ith, nth, 1, lo, hi);
+    fuse_matvec_rows(w, reinterpret_cast<const char *>(mixed.data), d * sizeof(float),
+                     1, c.predicted_logits, ne, lo, hi);
+    sync.wait(ith, nth);
+    if (ith == 0) {
+        int32_t ids[N_USED];
+        float weights[N_USED];
+        fuse_router_token_fast(c.predicted_logits, c.predicted_prob, ids, weights, ne, k);
+        fg_expert_call q{};
+        q.kind = FG_ATTN_SUBMIT;
+        q.il = b.layer_idx;
+        q.nth = q.n_tokens = 1;
+        q.ids = ids;
+        q.ids_nb1 = k * sizeof(int32_t);
+        c.expert_fn(&q, c.expert_ud);
+    }
+}
+
+void attention_mix(ggml_tensor * dst, int ith, int nth, void * ud) {
+    predict_before_attention(dst, ith, nth, ud);
+    fuse_hc_mix_op(dst, ith, nth, ud);
+}
+
 template <int KIND>
 void expert_trampoline(ggml_tensor * dst, int ith, int nth, void * ud) {
     auto * call = (fg_ctx::Call *) ud;
@@ -1102,6 +1160,16 @@ void expert_trampoline(ggml_tensor * dst, int ith, int nth, void * ud) {
     const int lanes_before = (ith == 0 && call->c->lane_drop_enabled != 0)
         ? call->c->active_lanes.load(std::memory_order_relaxed)
         : 0;
+    if constexpr (KIND == FG_EXP_FETCH || KIND == FG_EXP_BATCH) {
+        // A BATCH with a fetch dependency has already been credited.
+        if (ith == 0 && nt_ids == 1 && call->c->attn_gate > 0 &&
+            (KIND == FG_EXP_FETCH || !dst->src[3])) {
+            auto observation = e;
+            observation.kind = FG_ATTN_OBSERVE;
+            observation.dst = &call->c->attn_gate;
+            call->c->expert_fn(&observation, call->c->expert_ud);
+        }
+    }
     call->c->expert_fn(&e, call->c->expert_ud);
     if (ith == 0 && call->c->lane_drop_enabled != 0) {
         const int lanes_after = call->c->active_lanes.load(std::memory_order_acquire);
@@ -11381,6 +11449,7 @@ struct G {
         const int64_t hc_dim = HC * m.shape.embedding;
         const int64_t nt = x->ne[2];
         const int tap_slot = (is_attn && c.dflash_taps.tap_mode == 1) ? c.dflash_taps.slot_for_layer(il) : -1;
+        const bool predict = is_attn && nt == 1 && c.attn_gate != 0 && !vmode;
         auto maybe_tap_mixed = [&](ggml_tensor * mixed) {
             if (tap_slot >= 0) {
                 ggml_tensor * ta[1] = {mixed};
@@ -11389,11 +11458,26 @@ struct G {
                 ggml_build_forward_expand(gf, tn);
             }
         };
-        if ((c.opts.fuse & FG_FUSE_HC) && !fuse_hc_mix_supported(nt, w_down, w_up, w_inject, cols_exact)) c.fuse_fallback[0]++;
-        if ((c.opts.fuse & FG_FUSE_HC) && fuse_hc_mix_supported(nt, w_down, w_up, w_inject, cols_exact)) {
+        const bool fused = (c.opts.fuse & FG_FUSE_HC) &&
+                           fuse_hc_mix_supported(nt, w_down, w_up, w_inject, cols_exact);
+        // Also exercise the folded attention path on the top-eight F32 fixture.
+        const bool folded = fused && !c.trace &&
+            ((m.shape.layers == qwen4_35b_shape.layers && m.shape.embedding % 256 == 0) ||
+             (m.test_fast_ops && is_attn && m.shape.active == 8));
+        if (predict && !folded) {
+            auto * bar = c.fuse_barrier();
+            bar->tap_ctx = &c;
+            bar->layer_idx = il;
+            ggml_tensor * a[] = {x};
+            auto * hint = ggml_custom_4d(ctx0, GGML_TYPE_F32, 1, 1, 1, 1, a, 1,
+                                         predict_before_attention, GGML_N_TASKS_MAX, bar);
+            ggml_build_forward_expand(gf, hint);
+        }
+        if ((c.opts.fuse & FG_FUSE_HC) && !fused) c.fuse_fallback[0]++;
+        if (fused) {
             c.fuse_built[0]++;
 #if defined(__ARM_NEON)
-            if (m.shape.layers == qwen4_35b_shape.layers && (m.shape.embedding % 256) == 0 && !c.trace) {
+            if (folded) {
                 // Folded megakernel P1: RMSNorm + quant + w_down/w_inject + SiLU + quant + w_up + hc_pre_gated
                 // in ONE node (3 spin barriers total, eliminates 80 fg_hc_pre_gated_op nodes & 12.8 MB gate DRAM!).
                 FuseBarrier * bar = c.fuse_barrier();
@@ -11403,7 +11487,16 @@ struct G {
                     bar->tap_slot = tap_slot;
                     bar->tap_tok_off = 0;
                 }
-                ggml_tensor * f = fuse_build_hc_mix(ctx0, bar, x, w_norm, w_down, w_up, w_inject, cols_exact);
+                ggml_tensor * f;
+                if (predict) {
+                    bar->tap_ctx = &c;
+                    bar->layer_idx = il;
+                    ggml_tensor * a[] = {x, w_norm, w_down, w_up, w_inject};
+                    f = ggml_custom_4d(ctx0, GGML_TYPE_F32, m.shape.embedding + w_inject->ne[1],
+                                      1, 1, 1, a, 5, attention_mix, GGML_N_TASKS_MAX, bar);
+                } else {
+                    f = fuse_build_hc_mix(ctx0, bar, x, w_norm, w_down, w_up, w_inject, cols_exact);
+                }
                 cb(f, "hc_mix_fused", il);
                 ggml_tensor * mixed = ggml_view_2d(ctx0, f, m.shape.embedding, nt, m.shape.embedding * sizeof(float), 0);
                 cb(mixed, "hc_mixed", il);
@@ -17665,15 +17758,19 @@ static int fg_decode_impl(fg_ctx * c, const int32_t * tokens, int n_tokens, int 
     // pend_gdn / pend_conv tensors and the output flags are fixed at build time, inp_out_ids is rewritten per call)
     fg_ctx::DecCache * dslot = cacheable ? &c->dcs[n_tokens - 1 + (vmode == 1 ? FG_GRAPH_SLOTS : 0)] : nullptr;
     // F38: the per-token op's cap (the pools may change size: governor); part of the graph identity
+    c->attn_gate = 0;
     c->per_tok_cap = 1 << 30;
     if (c->expert_fn) {
-        float capf = 0.0f;
+        float cap[2] = {};
         fg_expert_call q{};
         q.kind = FG_EXP_CAP;
         q.nth = 1;
-        q.dst = &capf;
+        q.dst = cap;
+        if (vmode == 0 && n_tokens == 1 && fg_is_qwen4_fast(m)) q.dst_nb1 = sizeof(cap);
         c->expert_fn(&q, c->expert_ud);
-        if (capf >= 1.0f) c->per_tok_cap = (int) capf;
+        c->attn_gate = cap[1];
+        c->prediction_bar.param = 1;
+        if (cap[0] >= 1.0f) c->per_tok_cap = (int) cap[0];
     }
     const bool skip_output = (vmode != 1) && (logits == nullptr) && !(dump && dump->dir);
     // Every token (including tree-verify virtual pools: p0/KPOOL + ((p0%KPOOL)+depth+1)/KPOOL <= n_cells/KPOOL)
@@ -20133,6 +20230,7 @@ static int synthetic_graph(int nth, float * solo, float * packed, int multi_fuse
     // Strict mock async NPU + async MoE harness enforcing exact single-in-flight `async_slot` discipline.
     struct MockNpu {
         fg_model * m = nullptr;
+        int prediction_mode = 0, hints = 0, observed = 0;
         FuseBarrier bar;
         bool dense_in_flight = false;
         bool moe_in_flight = false;
@@ -20339,6 +20437,19 @@ static int synthetic_graph(int nth, float * solo, float * packed, int multi_fuse
 
     auto mock_expert_cb = [](const fg_expert_call * call, void * ud) {
         auto * npu = (MockNpu *) ud;
+        if (call->kind == FG_ATTN_SUBMIT) {
+            ++npu->hints;
+            for (int i = 0; i < npu->m->shape.active; ++i)
+                if (call->ids[i] < 0 || call->ids[i] >= npu->m->shape.experts) npu->protocol_err = true;
+            return;
+        }
+        if (call->kind == FG_ATTN_OBSERVE) {
+            ++npu->observed;
+            if (npu->prediction_mode == 1 && npu->observed >= 16) *call->dst = 1;
+            return;
+        }
+        if (call->kind == FG_EXP_CAP && call->dst_nb1 == 2 * sizeof(float) && npu->prediction_mode)
+            call->dst[1] = npu->prediction_mode == 1 && npu->observed >= 16 ? 1 : 2;
         if (call->kind == FG_EXP_CAP) {
             if (call->dst) call->dst[0] = 0.0f;
             return;
@@ -20497,6 +20608,35 @@ static int synthetic_graph(int nth, float * solo, float * packed, int multi_fuse
         }
         fg_ctx_free(fixed);
         fg_ctx_free(adaptive);
+        fg_model_free(m);
+        return rc;
+    }
+
+    if (multi_fuse == -1) {
+        m->shape.active = 8;
+        // Same weights, tokens and decode cache reuse for off / auto / on.
+        // Auto simulates 16 hit-only layers and skips the last decode tick.
+        int rc = 0;
+        for (int mode : {0, 1, 2}) {
+            MockNpu experts{m};
+            experts.prediction_mode = mode;
+            fg_options opts{};
+            opts.rs_view = opts.batch_min_tokens = 1;
+            opts.fuse = 63;
+            opts.shexp_first = 1;
+            auto * ctx = fg_ctx_new(m, N_CTX);
+            fg_ctx_set_options(ctx, &opts);
+            fg_ctx_set_expert_fn(ctx, mock_expert_cb, &experts);
+            int32_t prompt[] = {1, 5, 7};
+            if (fg_decode(ctx, prompt, 3, nth, nullptr, nullptr)) rc = 1;
+            for (int t = 0; t < 3; ++t) {
+                int32_t token = 11 + t;
+                if (fg_decode(ctx, &token, 1, nth, solo + (3 * mode + t) * N_VOCAB, nullptr)) rc = 2;
+            }
+            if (experts.protocol_err || experts.hints != (mode == 0 ? 0 : mode == 1 ? 16 : 24) ||
+                experts.observed != (mode ? 24 : 0)) rc = 3;
+            fg_ctx_free(ctx);
+        }
         fg_model_free(m);
         return rc;
     }
@@ -21277,6 +21417,11 @@ int fg_selftest_adaptive_threads(fg_ex_pool_run_fn fn, void * pool_ud) {
 }
 
 int fg_selftest_dual_microbatch(int nth) { return synthetic_graph(nth, nullptr, nullptr); }
+extern "C" int fg_selftest_attn_prefetch(int nth, float * rows, size_t capacity) {
+    if (!rows || capacity < 9 * N_VOCAB) return -1;
+    return synthetic_graph(nth, rows, nullptr, -1);
+}
+
 int fg_selftest_multi(int nth, float * solo, float * packed, size_t capacity) {
     if (!solo || !packed || capacity < 20 * N_VOCAB) return -1;
     // Also exercise shared projections on the small F32 model. Compare

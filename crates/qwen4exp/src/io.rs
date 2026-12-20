@@ -66,6 +66,31 @@ struct Join {
 unsafe impl Send for Join {}
 unsafe impl Sync for Join {}
 
+/// Single-part completion records recycled only after all queue and ring
+/// references have gone away. Allocated once by the decode planner.
+pub(crate) struct HintPool(Vec<Arc<Join>>);
+
+impl Default for HintPool {
+    fn default() -> Self {
+        Self(
+            (0..64)
+                .map(|_| {
+                    Arc::new(Join {
+                        state: std::ptr::null(),
+                        left: AtomicU32::new(1),
+                        failed: AtomicBool::new(false),
+                        t0: Instant::now(),
+                        push_ns: 0,
+                        submit_ns: AtomicU64::new(0),
+                        len: 0,
+                        class: ReqClass::Prefetch,
+                    })
+                })
+                .collect(),
+        )
+    }
+}
+
 struct Part {
     /// queue class (a promoted prefetch part is Demand here; `Join::class` keeps the original for the counters)
     class: ReqClass,
@@ -165,10 +190,16 @@ pub struct IoQueue {
 
 impl IoQueue {
     pub fn new() -> IoQueue {
-        IoQueue {
+        let queue = IoQueue {
             q: Mutex::new(
                 (0..MAX_WORKERS)
-                    .map(|_| [VecDeque::new(), VecDeque::new(), VecDeque::new()])
+                    .map(|_| {
+                        [
+                            VecDeque::with_capacity(64),
+                            VecDeque::new(),
+                            VecDeque::with_capacity(64),
+                        ]
+                    })
                     .collect(),
             ),
             w: Default::default(),
@@ -184,7 +215,13 @@ impl IoQueue {
             stop: AtomicBool::new(false),
             error: Mutex::new(None),
             counters: IoCounters::default(),
+        };
+        // Pre-warm lazy OS mutex/condvar boxes (macOS) so hot-path try_hints allocates zero times.
+        drop(queue.q.lock());
+        for w in &queue.w {
+            w.cv.notify_one();
         }
+        queue
     }
 
     /// Set by `spawn_tuned` before the workers start.
@@ -254,6 +291,71 @@ impl IoQueue {
             // SeqCst pair with the worker's (sleeping = true; read pushed): one of the two sees the other
             self.w[wi].pushed.fetch_add(1, SeqCst);
             self.wake(wi);
+        }
+    }
+
+    /// Opportunistic single-part reads. Reserve queue space and an exclusive
+    /// completion record BEFORE the planner can mark a slot PENDING. No
+    /// waiting, allocation, or fallible operation between reservation and push.
+    pub(crate) fn try_hints(
+        &self,
+        pool: &mut HintPool,
+        count: usize,
+        mut plan: impl FnMut(usize) -> Option<Req>,
+    ) {
+        let Ok(mut queues) = self.q.try_lock() else {
+            return;
+        };
+        if self.stop.load(Acquire) {
+            return;
+        }
+        let n = self.workers.load(Relaxed).max(1);
+        let mut free = pool.0.iter_mut().filter(|a| Arc::strong_count(a) == 1);
+        let mut touched = [false; MAX_WORKERS];
+        let mut issued = 0;
+        for i in 0..count {
+            let wi = self.rr.load(Relaxed) % n;
+            let q = &mut queues[wi][ReqClass::Prefetch as usize];
+            if q.len() == q.capacity() {
+                break;
+            }
+            let Some(join) = free.next() else { break };
+            let Some(j) = Arc::get_mut(join) else {
+                continue;
+            };
+            let Some(r) = plan(i) else { continue };
+            j.state = r.state;
+            j.len = r.len;
+            j.t0 = Instant::now();
+            j.push_ns = if self.trace_on.load(Relaxed) {
+                now_ns().max(1)
+            } else {
+                0
+            };
+            *j.left.get_mut() = 1;
+            *j.failed.get_mut() = false;
+            *j.submit_ns.get_mut() = 0;
+            q.push_back(Part {
+                class: ReqClass::Prefetch,
+                fd: r.fd,
+                buf: r.buf,
+                len: r.len,
+                off: r.off,
+                retried: false,
+                bounce_dst: None,
+                bounce_slot: None,
+                join: Arc::clone(join),
+            });
+            self.rr.fetch_add(1, Relaxed);
+            touched[wi] = true;
+            issued += 1;
+        }
+        self.counters.parts.fetch_add(issued, Relaxed);
+        for (i, hit) in touched.iter().enumerate().take(n) {
+            if *hit {
+                self.w[i].pushed.fetch_add(1, SeqCst);
+                self.w[i].cv.notify_one();
+            }
         }
     }
 
@@ -757,7 +859,7 @@ fn io_loop(q: &IoQueue, wi: usize, cfg: &IoConfig, t: &IoTuning) {
     let mut seen = 0u64;
     let mut backlog = false;
     let mut cap_changed = false;
-    let mut batch: VecDeque<Part> = VecDeque::new();
+    let mut batch: VecDeque<Part> = VecDeque::with_capacity(ring_cap(cfg));
     let mut flights: Vec<Option<Flight>> = (0..ring_cap(cfg)).map(|_| None).collect();
     let mut free: Vec<usize> = (0..flights.len()).rev().collect();
     let mut pf_inflight = 0u32;
@@ -1110,6 +1212,17 @@ fn ring_cap(cfg: &IoConfig) -> usize {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn busy_or_stopped_queue_never_reserves_a_hint_slot() {
+        let queue = IoQueue::new();
+        let mut pool = HintPool::default();
+        let lock = queue.q.lock().unwrap();
+        queue.try_hints(&mut pool, 8, |_| panic!("busy"));
+        drop(lock);
+        queue.stop();
+        queue.try_hints(&mut pool, 8, |_| panic!("stopped"));
+    }
+
     #[test]
     fn eviction_requires_every_worker_even_during_startup() {
         let q = IoQueue::new();
