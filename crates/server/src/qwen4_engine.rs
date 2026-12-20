@@ -2170,26 +2170,6 @@ impl ToolCallJumpTable {
     }
 }
 
-/// Select DFlash2 worker pool CPUs using `sched::placement::select` so hybrid CPUs
-/// (e.g. Snapdragon X2 Elite) automatically run on Prime cores first, while homogeneous CPUs
-/// (e.g. Snapdragon X1) keep the exact cluster-strided selection (no-op).
-fn select_dflash2_pool_cpus(sysfs_root: &Path, base_cpus: &[usize], threads: usize) -> Vec<usize> {
-    if let Ok(data) = sched::placement::read_cpu_tree(sysfs_root) {
-        if let Ok(pl) = sched::placement::select(&data, None, Some(base_cpus), threads) {
-            if !pl.cpus.is_empty() {
-                return pl.cpus;
-            }
-        }
-    }
-    let mut cpus = sched::placement::cluster_strided_cpus_from(
-        sysfs_root,
-        base_cpus,
-        sched::placement::cluster_stride_enabled(),
-    );
-    cpus.truncate(threads);
-    cpus
-}
-
 // Residency and overrides belong to the expert store. Keep the other
 // fast-mode levers independent of whether STQ is selected.
 fn stq_decode_mode(mode: FastMode) -> bool {
@@ -2783,46 +2763,6 @@ fn slice_dflash_prompt_tail(
     }
 }
 
-/// Temporarily pin the caller thread to CPU 0 while executing a `sched::Pool` job whose workers
-/// are pinned to CPUs `1..N`, preventing `tid = 0` from colliding on the same core as a worker
-/// thread while leaving the process's default affinity mask unpinned for OpenMP / ggml threads.
-struct PinCpu0Guard {
-    #[cfg(target_os = "linux")]
-    prev: Option<libc::cpu_set_t>,
-}
-
-impl PinCpu0Guard {
-    #[inline]
-    fn enter() -> Self {
-        #[cfg(target_os = "linux")]
-        unsafe {
-            let mut prev: libc::cpu_set_t = std::mem::zeroed();
-            let got =
-                libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut prev) == 0;
-            let mut one: libc::cpu_set_t = std::mem::zeroed();
-            libc::CPU_SET(0, &mut one);
-            libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &one);
-            Self {
-                prev: got.then_some(prev),
-            }
-        }
-        #[cfg(not(target_os = "linux"))]
-        Self {}
-    }
-}
-
-impl Drop for PinCpu0Guard {
-    #[inline]
-    fn drop(&mut self) {
-        #[cfg(target_os = "linux")]
-        if let Some(prev) = self.prev {
-            unsafe {
-                libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &prev);
-            }
-        }
-    }
-}
-
 /// Engine-local only. Unlike parked/disk state these records reference the
 /// current KV allocation. Invalidate on reset, KV replacement or rewind.
 /// Store raw bytes so FP32 signed zeros and NaN payloads survive unchanged.
@@ -3302,10 +3242,20 @@ impl Qwen4Engine {
     ) -> std::result::Result<Box<qwen4exp::qwen4_experts::Qwen4Experts>, String> {
         let extra_buf = qwen4exp::qwen4_experts::Qwen4Experts::graph_reserve(ctx, has_mtp);
         #[cfg(feature = "flash-npu")]
-        let exp_res =
-            qwen4exp::qwen4_experts::Qwen4Experts::open_with_npu(weights, path, extra_buf, npu);
+        let exp_res = qwen4exp::qwen4_experts::Qwen4Experts::open_with_npu_for_executor(
+            weights,
+            path,
+            extra_buf,
+            ctx.executor_cpus(),
+            npu,
+        );
         #[cfg(not(feature = "flash-npu"))]
-        let exp_res = qwen4exp::qwen4_experts::Qwen4Experts::open(weights, path, extra_buf);
+        let exp_res = qwen4exp::qwen4_experts::Qwen4Experts::open_for_executor(
+            weights,
+            path,
+            extra_buf,
+            ctx.executor_cpus(),
+        );
         let mut exp = exp_res?;
 
         #[cfg(feature = "flash-npu")]
@@ -3482,6 +3432,13 @@ impl Qwen4Engine {
                 "invalid Qwen4 context size or thread count".into(),
             ));
         }
+        // Keep explicit widths larger than a restricted mask from triggering
+        // the oversubscribed OpenMP fallback on every graph dispatch.
+        #[cfg(target_os = "linux")]
+        let (threads, threads_batch) = {
+            let available = sched::online_allowed_cpus().len().max(1);
+            (threads.min(available), threads_batch.min(available))
+        };
         let use_dflash2 = spec_depth > 0 && draft_model.is_some_and(model::dflash::is_dflash2_gguf);
         let weights = gguf::qwen4::Weights::open(path).map_err(EngineError)?;
         let mut model = GraphModel::qwen4_35b_from_weights(&weights).map_err(EngineError)?;
@@ -3694,42 +3651,26 @@ impl Qwen4Engine {
                 .and_then(|s| s.trim().parse::<f32>().ok())
                 .filter(|v| v.is_finite() && *v >= 0.0)
                 .unwrap_or(model::dflash::DEFAULT_DFLASH2_TREE_TAU_STOP);
-            let n_avail = std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(threads)
-                .max(threads);
-            let all_cpus: Vec<usize> = (0..n_avail).collect();
-            let (allowed_cpus, _) = sched::clamp_to_allowed(&all_cpus);
-            let base_cpus = if allowed_cpus.is_empty() {
-                all_cpus
+            let cpus = if ctx.executor_cpus().is_empty() {
+                qwen4exp::graph::executor_cpus(
+                    Path::new("/sys/devices/system/cpu"),
+                    &sched::online_allowed_cpus(),
+                    threads,
+                )
             } else {
-                allowed_cpus
+                ctx.executor_cpus().iter().copied().take(threads).collect()
             };
-            let cpus =
-                select_dflash2_pool_cpus(Path::new("/sys/devices/system/cpu"), &base_cpus, threads);
             // Short 100 us idle spin so DFlash2's worker threads stay warm across consecutive
             // layer barriers during drafting, then park cleanly during ggml's verify!
             // `sched::Pool::new` pins the caller thread to `cpus[0]`; save & restore the caller's
             // CPU affinity mask right after creation so ggml's OpenMP / `ex_tp` worker threads
             // spawned later do NOT inherit a 1-core mask and pile onto CPU 0!
-            #[cfg(target_os = "linux")]
-            let saved_affinity = unsafe {
-                let mut set: libc::cpu_set_t = std::mem::zeroed();
-                if libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) == 0
-                {
-                    Some(set)
-                } else {
-                    None
-                }
-            };
+            let saved_affinity = sched::thread_affinity(0)
+                .map_err(|e| EngineError(format!("dflash2 affinity: {e}")))?;
             let pool = sched::Pool::new(&cpus, std::time::Duration::from_micros(100))
                 .map_err(|e| EngineError(format!("dflash2 pool: {e}")))?;
-            #[cfg(target_os = "linux")]
-            if let Some(set) = saved_affinity {
-                unsafe {
-                    libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
-                }
-            }
+            sched::set_thread_affinity(0, &saved_affinity)
+                .map_err(|e| EngineError(format!("restore dflash2 affinity: {e}")))?;
             eprintln!(
                 "qwen4-dflash2: enabled {} (quant={}, vocab={}, hot_prefix={}, depth={max_d}, tree={tree_enabled}, hybrid_tree={hybrid_tree_enabled}, two_block={two_block_enabled}, tap={}@{:?}, swa={}, causal={}, sam={}, {:.1} MiB, loaded in {:.0}ms; skipped blk.40 MTP)",
                 draft_path.display(),
@@ -3795,6 +3736,8 @@ impl Qwen4Engine {
         } else {
             None
         };
+        eprintln!("qwen4: threads(dec,verify,prefill)=({threads},{threads_batch},{threads_batch}) compute_cpus={:?} dflash2_cpus={:?}",
+            ctx.executor_cpus(), dflash2.as_ref().map_or(&[][..], |df| df.pool.cpus()));
         let experts = if cfg!(target_arch = "aarch64") {
             match Self::open_experts(
                 &mut ctx,
@@ -5129,7 +5072,8 @@ impl Qwen4Engine {
                                     .then_some((&df.episodic, ep_hist_tail));
                                 let td = std::time::Instant::now();
                                 let mut c = {
-                                    let _pin = PinCpu0Guard::enter();
+                                    let _pin =
+                                        qwen4exp::graph::PinCpuGuard::enter(df.pool.cpus()[0]);
                                     df.model.draft_candidate_tree_seeded_with_episodic(
                                         &df.pool,
                                         token,
@@ -5221,7 +5165,8 @@ impl Qwen4Engine {
                             } else {
                                 let td = std::time::Instant::now();
                                 let draft = {
-                                    let _pin = PinCpu0Guard::enter();
+                                    let _pin =
+                                        qwen4exp::graph::PinCpuGuard::enter(df.pool.cpus()[0]);
                                     df.model.draft_block(
                                         &df.pool,
                                         token,
@@ -5312,7 +5257,9 @@ impl Qwen4Engine {
                                                 .map_err(EngineError)?;
                                             let tb2 = std::time::Instant::now();
                                             let b2 = {
-                                                let _pin = PinCpu0Guard::enter();
+                                                let _pin = qwen4exp::graph::PinCpuGuard::enter(
+                                                    df.pool.cpus()[0],
+                                                );
                                                 df.model.draft_block(
                                                     &df.pool,
                                                     d7_tok,
@@ -11450,7 +11397,7 @@ mod tests {
             std::fs::write(cdir.join("cache/index2/shared_cpu_list"), list).unwrap();
         }
         let base: Vec<usize> = (0..12).collect();
-        let chosen = select_dflash2_pool_cpus(&root, &base, 6);
+        let chosen = qwen4exp::graph::executor_cpus(&root, &base, 6);
         assert_eq!(chosen.len(), 6);
         assert!(
             chosen.iter().all(|&c| c >= 4),

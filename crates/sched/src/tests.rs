@@ -483,7 +483,26 @@ fn oversubscribed_dispatch_and_join() {
     handle.join().unwrap();
 }
 
-#[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+#[cfg(target_os = "linux")]
+#[test]
+fn delayed_participant_causes_barrier_to_park_and_wake() {
+    let barrier = Barrier::new(2);
+    std::thread::scope(|scope| {
+        scope.spawn(|| barrier.wait(&mut 0));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while barrier.sense.load(Acquire) & PARKED == 0 && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        let parked = barrier.sense.load(Acquire) & PARKED != 0;
+        // Release the waiter even if registration timed out.
+        barrier.wait(&mut 0);
+        assert!(parked);
+    });
+    assert_eq!(barrier.episodes(), 1);
+    assert_eq!(barrier.sense.load(Acquire) & PARKED, 0);
+}
+
+#[cfg(target_os = "linux")]
 #[test]
 fn dispatch_and_barrier_with_competing_worker() {
     let cpus = online_allowed_cpus();
