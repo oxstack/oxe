@@ -652,6 +652,31 @@ fn exact_asm_tiles() {
         check::<4>(k);
         check::<8>(k);
     }
+    // Verify nemo_q8_1 f64 *(1/127.0) matches exact f32 /127.0f across all finite BF16 peaks.
+    let one = Block {
+        values: [1; 32],
+        scale: 1.0,
+    };
+    let x = QuantizedBatch::<1>([std::slice::from_ref(&one)]);
+    for base in (0..=0x7f7fu16).step_by(4) {
+        let peaks: [u16; 4] = std::array::from_fn(|i| (base + i as u16).min(0x7f7f));
+        let packed = Packed {
+            codes: vec![[1; 32]; 4],
+            peaks: peaks.to_vec(),
+        };
+        let mut a = [[0.; 1]; 4];
+        let mut b = a;
+        // SAFETY: runtime dotprod check, four rows and one complete block.
+        unsafe {
+            x.sdot::<false>(&packed, 0, &mut a);
+            x.sdot::<true>(&packed, 0, &mut b);
+        }
+        assert_eq!(
+            a.map(|r| r.map(f32::to_bits)),
+            b.map(|r| r.map(f32::to_bits)),
+            "peak base {base:#x}"
+        );
+    }
 }
 
 #[test]

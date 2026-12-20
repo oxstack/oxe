@@ -12,7 +12,7 @@ static const char source[] =
 struct Backend {
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
-    id<MTLComputePipelineState> pipeline[16];
+    id<MTLComputePipelineState> pipeline[17];
 };
 static Backend gpu;
 
@@ -42,17 +42,17 @@ extern "C" bool nemo_metal_init(bool verbose, bool trellis) {
         NSString *names[] = {@"nemo_up",      @"nemo_oxmx4z_decode_and_moe",
                              @"nemo_unpack",  @"nemo_dense_gemv",
                              @"nemo_lm_head", @"nemo_down",
-                             @"nemo_combine", @"nemo_q8",
+                             @"nemo_combine", @"nemo_q8", @"nemo_gdp_wy_prefill",
                              @"nemo_stq_project1", @"nemo_stq_sparse1",
                              @"nemo_stq_project2", @"nemo_stq_sparse2",
                              @"nemo_stq_project4", @"nemo_stq_sparse4",
                              @"nemo_stq_project8", @"nemo_stq_sparse8"};
-        for (unsigned i = 0; i < (trellis ? 16u : 8u); ++i) {
+        for (unsigned i = 0; i < (trellis ? 17u : 9u); ++i) {
             id<MTLFunction> fn = [lib newFunctionWithName:names[i]];
             if (fn)
                 gpu.pipeline[i] = [gpu.device newComputePipelineStateWithFunction:fn error:&error];
             unsigned threads = i == 1 || i == 4 ? 1024u : 128u;
-            if (i >= 9 && i % 2)
+            if (i >= 10 && i % 2 == 0)
                 threads = 512;
             if (!gpu.pipeline[i] || gpu.pipeline[i].threadExecutionWidth != 32 ||
                 gpu.pipeline[i].maxTotalThreadsPerThreadgroup < threads) {
@@ -323,7 +323,7 @@ extern "C" bool nemo_metal_stq(uintptr_t handle, uintptr_t workspace,
     @autoreleasepool {
         Buffer weights = (__bridge Buffer)(void *)handle;
         if (!weights || weights.contents != arena || weights.length != length ||
-            !gpu.pipeline[15] || !count || count > 10 || (cols != 768 && cols != 4096) ||
+            !gpu.pipeline[16] || !count || count > 10 || (cols != 768 && cols != 4096) ||
             (sparse && cols != 768))
             return false;
         unsigned rows = sparse || cols == 4096 ? 768 : 4096;
@@ -366,7 +366,7 @@ extern "C" bool nemo_metal_stq(uintptr_t handle, uintptr_t workspace,
             memcpy(ptr + n + i * m * cols / 8, job.factors, job.m * cols / 8);
         }
         size_t dst = n + n / 8;
-        unsigned op = m == 1 ? 8 : m == 2 ? 10 : m <= 4 ? 12 : 14;
+        unsigned op = m == 1 ? 9 : m == 2 ? 11 : m <= 4 ? 13 : 15;
         [enc setBytes:desc length:count * sizeof(Trellis) atIndex:0];
         [enc setBuffer:scratch offset:0 atIndex:1];
         [enc setBuffer:scratch offset:n atIndex:2];
@@ -399,6 +399,43 @@ extern "C" bool nemo_metal_stq(uintptr_t handle, uintptr_t workspace,
             size_t offset = dst + (sparse ? h : 0);
             memcpy(jobs[i].output, ptr + offset + i * m * rows * 4, jobs[i].m * rows * 4);
         }
+        return true;
+    }
+}
+
+// Stage mutable buffers privately so a failed submission can fall back
+// without applying the recurrence twice to a partially updated state.
+extern "C" bool nemo_metal_gdp(const float *mixed, const float *ab, float *state,
+                               float *out, unsigned rows) {
+    @autoreleasepool {
+        if (!rows || rows > 4096 || gpu.pipeline[8].maxTotalThreadsPerThreadgroup < 512)
+            return false;
+        const size_t ns = 24 * 128 * 64 * sizeof(float), ny = rows * 24 * 64 * sizeof(float);
+        auto copy = [](const float *p, size_t n) {
+            return [gpu.device newBufferWithBytes:p length:n options:MTLResourceStorageModeShared];
+        };
+        size_t nx = rows * 16896 * sizeof(float);
+        Buffer x = shared(mixed, nx);
+        if (!x) x = copy(mixed, nx);
+        Buffer gates = copy(ab, rows * 96 * sizeof(float)), s = copy(state, ns);
+        Buffer y = [gpu.device newBufferWithLength:ny options:MTLResourceStorageModeShared];
+        if (!x || !gates || !s || !y) return false;
+        auto cmd = [gpu.queue commandBuffer];
+        auto enc = [cmd computeCommandEncoder];
+        if (!enc) return false;
+        [enc setComputePipelineState:gpu.pipeline[8]];
+        [enc setBuffer:x offset:0 atIndex:0];
+        [enc setBuffer:gates offset:0 atIndex:1];
+        [enc setBuffer:s offset:0 atIndex:2];
+        [enc setBuffer:y offset:0 atIndex:3];
+        [enc setBytes:&rows length:4 atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(24,1,1) threadsPerThreadgroup:MTLSizeMake(512,1,1)];
+        [enc endEncoding];
+        [cmd commit];
+        [cmd waitUntilCompleted];
+        if (cmd.status != MTLCommandBufferStatusCompleted) return false;
+        memcpy(state, s.contents, ns);
+        memcpy(out, y.contents, ny);
         return true;
     }
 }

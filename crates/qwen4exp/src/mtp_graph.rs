@@ -41,6 +41,7 @@ kernel_decls! {
         h_all: *mut f32,
     ) -> c_int;
     fn fg_verify_topk(c:*mut FgCtx,tokens:*const i32,parents:*const i32,n:c_int,nth:c_int,k:c_int,winners:*mut i32,hidden:*mut f32)->c_int;
+    fn fg_verify_compact(c:*const FgCtx,row:c_int,scores:*mut f32,ids:*mut u32)->c_int;
     fn fg_verify_candidate_row(c:*const FgCtx,row:c_int,dst:*mut f32)->c_int;
     fn fg_verify_copy_row(c: *const FgCtx, row_idx: c_int, dst: *mut f32) -> c_int;
     fn fg_verify_tree(
@@ -596,6 +597,16 @@ impl GraphCtx {
             return Err(format!("fg_verify_topk: {rc}"));
         }
         Ok(ids)
+    }
+    /// Sorted global candidates from a single Metal partition.
+    pub fn verify_compact(&self, row: usize, scores: &mut [f32; 64], ids: &mut [u32; 64]) -> usize {
+        if row >= MAX_VERIFY {
+            return 0;
+        }
+        // SAFETY: C checks the live row and caps both writes at 64 entries.
+        unsafe {
+            fg_verify_compact(self.c, row as c_int, scores.as_mut_ptr(), ids.as_mut_ptr()) as usize
+        }
     }
     /// Includes at least the exact top k, with omitted scores set to negative infinity.
     pub fn verify_candidate_row(&self, row: usize, dst: &mut [f32]) -> Result<(), String> {

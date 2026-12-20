@@ -177,7 +177,7 @@ static unsigned denseLowFormat(ggml_tensor *t) {
     X(head_norm8) X(head_refine5) X(head_refine6) X(head_refine8) X(ple_mix) X(qsa)\
     X(qsa_gate) X(qsa_pool_store) X(qsa_rope) X(recurrent3) X(recurrent4) X(recurrent40)\
     X(recurrent_bf16) X(recurrent_conv) X(recurrent_f32) X(recurrent_gates) X(recurrent_norm)\
-    X(shared_act) X(shared_scale) X(step_advance) X(step_argmax) X(step_down2) X(step_down3)\
+    X(shared_act) X(shared_scale) X(step_advance) X(step_argmax) X(step_topk_stripe) X(step_topk_merge) X(step_down2) X(step_down3)\
     X(step_down4) X(step_down42) X(step_down_one) X(step_down_small) X(step_embedding)\
     X(step_expert2) X(step_expert23) X(step_expert3) X(step_expert4) X(step_expert42)\
     X(step_expert5) X(step_gate5) X(step_gdn) X(step_hc_1) X(step_hc_2) X(step_hc_3)\

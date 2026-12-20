@@ -465,6 +465,7 @@ int fg_verify_topk(fg_ctx *c, const int32_t *tokens, const int32_t *parents, int
     auto &am = c->fused_am;
     for (auto &part : am.sample_hits) part.clear();
     am.sample_k = k;
+    am.metal_hits = false;
     // No greedy reachability proof applies to a sampled tree.
     c->lane_drop_armed = 0;
     const int rc = parents ? fg_verify_tree_argmax(c, tokens, parents, n, nth, winners, hidden)
@@ -477,6 +478,23 @@ int fg_verify_topk(fg_ctx *c, const int32_t *tokens, const int32_t *parents, int
         am.saved_k = k;
     }
     return rc;
+}
+
+// A single sorted partition is already the global top k. Multiple
+// CPU partitions and invalid rows keep the exhaustive sampler path.
+int fg_verify_compact(const fg_ctx *c, int row, float *scores, uint32_t *ids) {
+    if (!c || !scores || !ids || row < 0 || row >= c->last_verify_n) return 0;
+    const auto &am = c->fused_am;
+    int k = am.saved_k;
+    if (!am.metal_hits || k <= 0 || k > 64 || am.nth != 1 ||
+        am.sample_hits[0].size() < size_t(row + 1) * k) return 0;
+    for (int j = 0; j < k; ++j) {
+        const auto hit = am.sample_hits[0][row * k + j];
+        if (!std::isfinite(hit.score) || hit.score == 0 || unsigned(hit.id) >= N_VOCAB) return 0;
+        scores[j] = hit.score;
+        ids[j] = hit.id;
+    }
+    return k;
 }
 
 int fg_verify_candidate_row(const fg_ctx *c, int row, float *dst) {
@@ -875,9 +893,10 @@ int fg_rewind(fg_ctx * c, int keep) {
     c->deferred.finish();
     auto & p = c->pend;
     if (p.active || !p.rewind_ok || keep < 1 || keep >= p.committed) return -1;
+    if (p.tree_mode && !p.two_bank) return -1;
+    fg_ctx_before_kv_write(c, p.p0 + keep);
     fg_reset_mtp_tail(c);
     if (p.tree_mode) {
-        if (!p.two_bank) return -1;
 #if defined(__ARM_NEON)
         fg_gdn_replay_two_bank_path(c, p.commit_path, keep, c->gdn_bank ^ 1, c->gdn_bank);
 #endif
