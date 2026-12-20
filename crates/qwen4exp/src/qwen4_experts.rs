@@ -4076,8 +4076,16 @@ impl Qwen4Experts {
 
     fn warm_step_bounded(&self, max_reqs: usize, max_inflight: usize) -> WarmStepStatus {
         let _lock = self.prewarm.lock.lock().unwrap();
-        if self.prewarm.pauses.load(SeqCst) != 0 || self.prewarm.stop.load(SeqCst) {
+        if self.stq.active()
+            || self.prewarm.pauses.load(SeqCst) != 0
+            || self.prewarm.stop.load(SeqCst)
+        {
             return WarmStepStatus::Yielded;
+        }
+        // A background step may have passed its outer check just before
+        // release_cpu_arena parked the worker. Recheck under the pool lock.
+        if self.prewarm.done.load(Acquire) && max_inflight != usize::MAX {
+            return WarmStepStatus::Complete;
         }
         self.warm_locked(max_reqs, max_inflight)
     }
@@ -4088,7 +4096,10 @@ impl Qwen4Experts {
     /// Drive I/O ourselves even if the worker is disabled or parked after idle.
     pub fn pause_for_resident_prefill(&self) -> Result<PrewarmPauseGuard, String> {
         let pause = self.pause_prewarm();
-        if !self.is_fully_resident() || self.prewarm.resident_ready.load(Acquire) {
+        if self.stq.active()
+            || !self.is_fully_resident()
+            || self.prewarm.resident_ready.load(Acquire)
+        {
             return Ok(pause);
         }
         let deadline = Instant::now() + Duration::from_secs(120);
@@ -4320,6 +4331,9 @@ impl Qwen4Experts {
     /// non-blocking `io_uring` `Prefetch` burst into empty hot/Main slots (seeding `cnt[e] >= 1`)
     /// and places any remainder at the head of the background pre-warm priority queue.
     pub fn apply_warm_hint_list(&self, pairs: &[(u16, u16)]) -> usize {
+        if self.stq.active() {
+            return 0;
+        }
         let _pause = self.pause_prewarm();
         // SAFETY: `pause_prewarm` guarantees exclusive access to `self.pools` on the engine thread.
         let pools = unsafe { &mut *self.pools.get() };
@@ -4861,6 +4875,12 @@ impl Qwen4Experts {
     /// resetting CPU-arena slots `[hot_n..n)` so the next request re-streams only cold CPU experts.
     /// Must only be called when no inference callback is active on this engine.
     pub fn release_pages(&self) {
+        if let Err(e) = self.release_cpu_arena(false) {
+            eprintln!("qwen4: {e}");
+        }
+    }
+
+    fn release_cpu_arena(&self, for_stq: bool) -> Result<(), String> {
         let _pause = self.pause_prewarm();
         self.prewarm.resident_ready.store(false, Release);
         // Keep background pre-warm parked after explicit idle memory release so pages stay freed
@@ -4873,14 +4893,21 @@ impl Qwen4Experts {
         unsafe {
             let pools = &mut *self.pools.get();
             for pool in pools.iter_mut() {
+                // Idle eviction drops the optional compressed cold tier.
+                // STQ is temporary, so preserve its original strict capacity.
+                let vault = if for_stq { pool.vault.take() } else { None };
                 pool.release_cpu_pages();
+                pool.vault = vault.and_then(|mut v| v.discard_records().then_some(v));
             }
-            (&mut *self.sh.get()).spec_prefetch.reset_pending();
+            let shared = &mut *self.sh.get();
+            shared.spec_prefetch.reset_pending();
+            shared.fetched_layer = usize::MAX;
+            shared.b_prep_layer = usize::MAX;
             // Unregister any `IORING_REGISTER_BUFFERS` pinning `self._arena` BEFORE
             // `MADV_DONTNEED` discards PTEs, so subsequent `O_DIRECT` reads never DMA into
             // orphaned pinned physical pages.
             if !self.io.unregister_fixed_buffers() {
-                return;
+                return Err("could not unpin strict expert arena".into());
             }
             if let Some(ref arena) = self._arena {
                 // Arena::new owns a page-aligned, private anonymous mapping.
@@ -4897,18 +4924,17 @@ impl Qwen4Experts {
                     0,
                 ) != libc::MAP_FAILED
                 {
-                    return;
+                    return Ok(());
                 }
-                let ps = libc::sysconf(libc::_SC_PAGESIZE) as usize;
-                let p0 = arena.ptr as usize;
-                let p1 = p0 + arena.len;
-                let a0 = (p0 + ps - 1) & !(ps - 1);
-                let a1 = p1 & !(ps - 1);
-                if a1 > a0 {
-                    libc::madvise(a0 as *mut c_void, a1 - a0, libc::MADV_DONTNEED);
+                if libc::madvise(arena.ptr.cast(), arena.len, libc::MADV_DONTNEED) != 0 {
+                    return Err(format!(
+                        "discard strict expert pages: {}",
+                        std::io::Error::last_os_error()
+                    ));
                 }
             }
         }
+        Ok(())
     }
 
     pub fn callback() -> crate::graph::ExpertFn {
@@ -6740,10 +6766,22 @@ impl Qwen4Experts {
 
     /// Validate and map on the first fast generation, before graph workers start.
     pub fn prepare_stq(&self, fast: bool) -> Result<(), String> {
-        self.stq.prepare(fast, self.scratch.len())
+        self.stq
+            .prepare(fast, self.scratch.len(), || self.release_cpu_arena(true))
     }
     pub fn set_stq_decode(&self, on: bool) {
-        self.stq.enable(on)
+        // Called on the quiescent engine thread after strict prefill or a
+        // strict copy interval, including re-entry with an already checked bank.
+        if on && self.stq.loaded() && !self.stq.active() {
+            let _pause = self.pause_prewarm();
+            if let Err(e) = self.release_cpu_arena(true) {
+                eprintln!("qwen4-stq: {e}, keeping native experts");
+                return;
+            }
+            self.stq.enable(true);
+        } else {
+            self.stq.enable(on);
+        }
     }
     /// None restores exact dispatch. Only the generation loop opts in.
     pub fn set_lowrank_decode(&self, turbo: Option<bool>) {
@@ -10764,25 +10802,21 @@ mod mid_verify_tests {
         assert_eq!(fresh.warm_cursor, EXPERTS);
     }
 
-    #[test]
-    #[expect(clippy::needless_range_loop)]
-    fn qwen4_experts_warm_step_preempts_on_busy_and_completes() {
+    fn prewarm_fixture() -> Box<Qwen4Experts> {
         let slot_sz = 4096usize;
         let n_layers = 2usize;
         let total_bytes = n_layers * EXPERTS * slot_sz;
-        let tmp =
-            std::env::temp_dir().join(format!("oxe-qwen4-prewarm-test-{}.bin", std::process::id()));
-        {
-            let mut f = File::create(&tmp).unwrap();
-            let mut page = vec![0u8; slot_sz];
-            for l in 0..n_layers {
-                for e in 0..EXPERTS {
-                    page[0] = (l as u8).wrapping_mul(31).wrapping_add(e as u8);
-                    std::io::Write::write_all(&mut f, &page).unwrap();
-                }
+        let mut file = tempfile::tempfile().unwrap();
+        let mut page = vec![0u8; slot_sz];
+        for l in 0..n_layers {
+            for e in 0..EXPERTS {
+                page[0] = (l as u8).wrapping_mul(31).wrapping_add(e as u8);
+                // Valid IQ4_XS block at the start of every synthetic record.
+                page[1] = 0x20;
+                page[8..136].fill(e as u8);
+                std::io::Write::write_all(&mut file, &page).unwrap();
             }
         }
-        let file = File::open(&tmp).unwrap();
         let fd = unsafe { libc::dup(file.as_raw_fd()) };
         assert!(fd >= 0);
         let arena = Arena::new(total_bytes, false).unwrap();
@@ -10813,7 +10847,7 @@ mod mid_verify_tests {
                 cpu: None,
             },
         );
-        let mut exp = Box::new(Qwen4Experts {
+        Box::new(Qwen4Experts {
             stq: Default::default(),
             lowrank: None,
             geom,
@@ -10905,8 +10939,147 @@ mod mid_verify_tests {
             hot_tier_bytes: 0,
             total_sidecar_bytes: total_bytes as u64,
             cache_bytes: total_bytes,
-        });
+        })
+    }
 
+    // mincore also counts unmapped clean file-cache pages. Read present PTEs
+    // instead, so we measure the two mappings' contribution to process RSS.
+    #[cfg(target_os = "linux")]
+    fn mapped_bytes(ptr: *const u8, len: usize) -> usize {
+        // SAFETY: sysconf has no pointer arguments.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+        let mut entries = vec![0; len.div_ceil(page) * 8];
+        File::open("/proc/self/pagemap")
+            .unwrap()
+            .read_exact_at(&mut entries, (ptr as usize / page * 8) as u64)
+            .unwrap();
+        entries
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .filter(|b| u64::from_ne_bytes(**b) >> 63 != 0)
+            .count()
+            * page
+    }
+
+    #[test]
+    fn stq_and_strict_prefill_share_one_resident_budget() {
+        let mut exp = prewarm_fixture();
+        // SAFETY: no background worker or graph is running. Copy every
+        // record in expert order, independent of the slot allocation order.
+        let snapshot = |exp: &Qwen4Experts| unsafe {
+            let mut bytes = Vec::new();
+            for pool in &*exp.pools.get() {
+                for &slot in &pool.map {
+                    if slot >= 0 {
+                        assert_eq!(pool.state[slot as usize].load(Acquire), READY);
+                        bytes.extend_from_slice(std::slice::from_raw_parts(
+                            pool.slot_ptr(slot as usize),
+                            pool.slot,
+                        ));
+                    }
+                }
+            }
+            bytes
+        };
+        drop(exp.pause_for_resident_prefill().unwrap());
+        let strict = snapshot(&exp);
+        assert_eq!(strict.len(), exp.cache_bytes);
+        // Portable IQ4_XS reference on hosts without the Arm graph kernels.
+        let project = |records: &[u8]| {
+            records
+                .chunks_exact(exp.geom[0].slot)
+                .map(|record| {
+                    let mut row = [0f32; 256];
+                    crate::stq::expand(23, &record[..136], &mut row).unwrap();
+                    row.iter()
+                        .enumerate()
+                        .map(|(i, w)| w * (i + 1) as f32)
+                        .sum::<f32>()
+                        .to_bits()
+                })
+                .collect::<Vec<_>>()
+        };
+        let baseline = project(&strict);
+        assert!(baseline.iter().any(|&bits| bits != 0));
+        exp.prepare_stq(false).unwrap();
+        exp.set_stq_decode(true); // No sidecar.
+        assert_eq!(snapshot(&exp), strict);
+        exp.stq = crate::stq::Sidecar::test_bank(|| exp.release_cpu_arena(true));
+        assert!(snapshot(&exp).is_empty());
+
+        #[cfg(target_os = "linux")]
+        let check_rss = |fast: bool| {
+            let arena = exp._arena.as_ref().unwrap();
+            let map = exp.stq.test_mapping();
+            let native = mapped_bytes(arena.ptr, arena.len);
+            let stq = mapped_bytes(map.as_ptr(), map.len());
+            eprintln!("strict={native} STQ={stq} bytes");
+            // SAFETY: sysconf takes no pointers.
+            let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+            let sidecar_budget = map.len().next_multiple_of(page);
+            assert!(native + stq <= arena.len.max(sidecar_budget));
+            if fast {
+                assert_eq!(native, 0);
+                assert_eq!(stq, sidecar_budget);
+            } else {
+                assert_eq!(native, exp.cache_bytes);
+                assert_eq!(stq, 0);
+            }
+        };
+        for _ in 0..2 {
+            // A strict prompt or copy probe can refill the entire arena.
+            drop(exp.pause_for_resident_prefill().unwrap());
+            assert_eq!(snapshot(&exp), strict);
+            #[cfg(target_os = "linux")]
+            check_rss(false);
+            exp.set_stq_decode(true);
+            assert!(exp.stq.active());
+            assert!(snapshot(&exp).is_empty());
+            assert_eq!(exp.warm_step(16), WarmStepStatus::Yielded);
+            assert_eq!(exp.apply_warm_hint_list(&[(0, 7)]), 0);
+            drop(exp.pause_for_resident_prefill().unwrap());
+            let x = vec![1f32; N_EMBD];
+            let mut y = vec![123f32; TOP_K * N_EMBD];
+            let ids = [0, 1, 0, 1, 0, 1, 0, 1];
+            let call = FgExpertCall {
+                kind: FG_EXP_BATCH,
+                il: 0,
+                ith: 0,
+                nth: 1,
+                n_tokens: 1,
+                ids: ids.as_ptr(),
+                ids_nb1: TOP_K * 4,
+                src: x.as_ptr(),
+                src_nb1: N_EMBD * 4,
+                src_nb2: N_EMBD * 4,
+                dst: y.as_mut_ptr(),
+                dst_nb1: N_EMBD * 4,
+                dst_nb2: TOP_K * N_EMBD * 4,
+                router: std::ptr::null(),
+            };
+            // SAFETY: one token with eight valid IDs and disjoint output rows.
+            assert!(unsafe { exp.stq.dispatch(&call) });
+            assert!(y.iter().all(|&v| v == 0.0));
+            assert!(snapshot(&exp).is_empty());
+            #[cfg(target_os = "linux")]
+            check_rss(true);
+            exp.set_stq_decode(false);
+            assert!(!exp.stq.active());
+            drop(exp.pause_for_resident_prefill().unwrap());
+            let restored = snapshot(&exp);
+            assert_eq!(project(&restored), baseline);
+            assert_eq!(restored, strict);
+            #[cfg(target_os = "linux")]
+            check_rss(false);
+        }
+    }
+
+    #[test]
+    #[expect(clippy::needless_range_loop)]
+    fn qwen4_experts_warm_step_preempts_on_busy_and_completes() {
+        let mut exp = prewarm_fixture();
+        let n_layers = exp.geom.len();
         // 1. Preemption check: holding `pause_prewarm()` forces immediate Yielded.
         {
             let _busy = exp.pause_prewarm();
@@ -10957,7 +11130,6 @@ mod mid_verify_tests {
 
         drop(request);
         drop(exp);
-        let _ = std::fs::remove_file(&tmp);
     }
 }
 
