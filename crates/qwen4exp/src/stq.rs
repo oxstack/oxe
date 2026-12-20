@@ -54,6 +54,7 @@ mod store {
             bytes.extend_from_slice(&digest.finalize());
             file.write_all(&bytes).unwrap();
             let side = Self {
+                discovery: Discovery::On,
                 files: Some(Ok(Vec::new())),
                 ..Default::default()
             };
