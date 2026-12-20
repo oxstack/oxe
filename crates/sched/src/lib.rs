@@ -494,6 +494,27 @@ impl Pool {
     pub fn thread_ids(&self) -> Vec<u32> {
         self.tids.iter().map(|t| t.load(Relaxed)).collect()
     }
+    /// Run on the first active lanes. Only these lanes participate in job
+    /// barriers. The outer pool join still covers the whole persistent team.
+    pub fn run_active<F: Fn(&mut Ctx) + Sync>(&self, active: usize, job: F) {
+        assert!((1..=self.nthreads()).contains(&active));
+        if active == self.nthreads() {
+            return self.run(job);
+        }
+        let barrier = Barrier::new(active);
+        self.run(|ctx| {
+            if ctx.tid < active {
+                let mut sense = 0;
+                job(&mut Ctx {
+                    tid: ctx.tid,
+                    nthreads: active,
+                    barrier: &barrier,
+                    sense: &mut sense,
+                });
+            }
+        });
+    }
+
     /// Barrier episodes completed so far (including the join barrier of every run).
     pub fn barrier_episodes(&self) -> u64 {
         self.shared.barrier.episodes()

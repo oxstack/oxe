@@ -343,6 +343,8 @@ kernel_decls! {
     fn fg_model_set_ple_fn(m: *mut FgModel, f: Option<crate::ple_io::PleIoFn>, ud: *mut c_void);
     fn fg_selftest_ple_conv(nth: c_int) -> c_int;
     #[allow(dead_code)]
+    fn fg_selftest_adaptive_threads(f: Option<FgExPoolRunFn>, pool_ud: *mut c_void) -> c_int;
+    #[allow(dead_code)]
     fn fg_selftest_multi(nth: c_int, solo: *mut f32, packed: *mut f32, capacity: usize) -> c_int;
     #[allow(dead_code)]
     fn fg_selftest_dual_microbatch(nth: c_int) -> c_int;
@@ -1572,16 +1574,28 @@ impl Drop for PinCpuGuard {
     }
 }
 
+/// One or two rows use the decode team. MTP-3 and wider bursts use the batch team.
+#[inline]
+pub fn active_threads(n_tokens: usize, dec_threads: usize, verify_threads: usize) -> usize {
+    if n_tokens >= 3 {
+        verify_threads
+    } else {
+        dec_threads
+    }
+}
+
 /// Persistent L2-cluster-strided `sched::Pool` cache backing `ex_run` in `flash_graph.cpp`.
-/// Lazily constructs one pinned pool per requested thread count `nth` (`2 <= nth <= allowed_cpus`),
+/// Lazily constructs a pinned pool large enough for the configured wide step,
 /// saving and restoring caller thread affinity so other thread pools / OpenMP never inherit a 1-core mask.
 pub(crate) struct ExPoolCache {
+    capacity: usize,
     pools: std::sync::Mutex<Vec<(usize, usize, sched::Pool)>>,
 }
 
 impl ExPoolCache {
     pub(crate) fn new() -> Box<Self> {
         Box::new(Self {
+            capacity: 0,
             pools: std::sync::Mutex::new(Vec::new()),
         })
     }
@@ -1602,46 +1616,9 @@ impl ExPoolCache {
             }
             return Ok(());
         }
-        // `try_lock` prevents deadlock if a custom op ever re-entered `ex_run` (falls back to OpenMP).
-        let mut guard = self.pools.try_lock().map_err(|_| ())?;
-        let idx = if let Some(i) = guard.iter().position(|(n, _, _)| *n == nth) {
-            i
-        } else {
-            let n_avail = std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(nth)
-                .max(nth);
-            let all_cpus: Vec<usize> = (0..n_avail).collect();
-            let (allowed, _) = sched::clamp_to_allowed(&all_cpus);
-            let base = if allowed.is_empty() {
-                all_cpus
-            } else {
-                allowed
-            };
-            // Never oversubscribe spin barriers on fewer allowed cores than `nth`.
-            if nth > base.len() {
-                return Err(());
-            }
-            let mut cpus = sched::placement::cluster_strided_cpus(&base);
-            cpus.truncate(nth);
-            let cpu0 = cpus[0];
-            // Save caller affinity before `Pool::new` (which pins caller to `cpus[0]`), and restore immediately.
-            #[cfg(target_os = "linux")]
-            let saved = sched::thread_affinity(0).ok();
-            let pool =
-                sched::Pool::new(&cpus, std::time::Duration::from_micros(150)).map_err(|_| ())?;
-            #[cfg(target_os = "linux")]
-            if let Some(ref set) = saved {
-                let _ = sched::set_thread_affinity(0, set);
-            }
-            guard.push((nth, cpu0, pool));
-            guard.len() - 1
-        };
-        let (_, cpu0, ref pool) = guard[idx];
-        let _pin = PinCpuGuard::enter(cpu0);
         let worker_addr = worker as usize;
         let ud_addr = ud as usize;
-        pool.run(|ctx: &mut sched::Ctx| {
+        self.run(nth, |ctx: &mut sched::Ctx| {
             let f: FgExWorkerFn = unsafe { std::mem::transmute(worker_addr) };
             let ctx_ptr = (ctx as *mut sched::Ctx) as *mut c_void;
             // SAFETY: `f` and `ud_addr` remain valid until `pool.run` join barrier finishes.
@@ -1654,7 +1631,38 @@ impl ExPoolCache {
                     ud_addr as *mut c_void,
                 );
             }
-        });
+        })
+    }
+
+    fn run(&self, nth: usize, job: impl Fn(&mut sched::Ctx) + Sync) -> Result<(), ()> {
+        // `try_lock` prevents deadlock if a custom op ever re-entered `ex_run` (falls back to OpenMP).
+        let mut guard = self.pools.try_lock().map_err(|_| ())?;
+        let size = nth.max(self.capacity);
+        let idx = if let Some(i) = guard.iter().position(|(n, _, _)| *n >= size) {
+            i
+        } else {
+            let base = sched::online_allowed_cpus();
+            if size > base.len() {
+                return Err(());
+            }
+            let mut cpus = sched::placement::cluster_strided_cpus(&base);
+            cpus.truncate(size);
+            let cpu0 = cpus[0];
+            // Save caller affinity before `Pool::new` (which pins caller to `cpus[0]`), and restore immediately.
+            #[cfg(target_os = "linux")]
+            let saved = sched::thread_affinity(0).ok();
+            let pool =
+                sched::Pool::new(&cpus, std::time::Duration::from_micros(150)).map_err(|_| ())?;
+            #[cfg(target_os = "linux")]
+            if let Some(ref set) = saved {
+                let _ = sched::set_thread_affinity(0, set);
+            }
+            guard.push((size, cpu0, pool));
+            guard.len() - 1
+        };
+        let (_, cpu0, ref pool) = guard[idx];
+        let _pin = PinCpuGuard::enter(cpu0);
+        pool.run_active(nth, job);
         Ok(())
     }
 }
@@ -1706,6 +1714,14 @@ pub struct Dump {
 }
 
 impl GraphCtx {
+    /// Configure before the first dispatch so a narrow first token also
+    /// allocates the full worker team. ggml keeps width-specific plan state.
+    pub fn set_executor_capacity(&mut self, threads: usize) {
+        if let Some(cache) = &mut self._ex_pool {
+            cache.capacity = threads;
+        }
+    }
+
     /// A context of `n_ctx` positions; panics when the C side cannot allocate it (CLI tools). Servers use
     /// [`GraphCtx::try_new`].
     pub fn new(m: &GraphModel, n_ctx: u32) -> GraphCtx {
@@ -2997,6 +3013,74 @@ unsafe extern "C" fn fg_metal_q80(
 #[cfg(test)]
 mod s1_tests {
     use super::tensor_in_mapping;
+
+    #[test]
+    #[cfg(target_arch = "aarch64")]
+    fn adaptive_threads_full_graph_logit_and_greedy_parity() {
+        let mut cache = super::ExPoolCache::new();
+        cache.capacity = 4;
+        let ptr = std::ptr::from_mut(&mut *cache).cast();
+        // SAFETY: the fixture joins all workers and frees both contexts before returning.
+        let rc = unsafe { super::fg_selftest_adaptive_threads(Some(super::ex_pool_run_cb), ptr) };
+        assert_eq!(rc, 0, "first failing graph width {rc}");
+    }
+
+    #[test]
+    fn adaptive_threads_row_partition_logit_and_greedy_parity() {
+        use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+        let cpus = sched::online_allowed_cpus();
+        if cpus.len() < 4 {
+            return;
+        }
+        let mut pool = super::ExPoolCache::new();
+        pool.capacity = 4;
+        let run = |width: usize, active| {
+            let logits = (0..width * 257)
+                .map(|_| AtomicU32::new(f32::NAN.to_bits()))
+                .collect::<Vec<_>>();
+            pool.run(active, |ctx| {
+                for row in 0..width {
+                    for col in (ctx.tid..257).step_by(ctx.nthreads) {
+                        let mut dot = 0f32;
+                        for k in 0..64 {
+                            let x = ((row * 7 + k * 13) % 31) as f32 - 14.;
+                            let w = ((col * 11 + k * 5) % 67) as f32 / 37. - 1.;
+                            dot = x.mul_add(w, dot);
+                        }
+                        logits[row * 257 + col].store(dot.to_bits(), Relaxed);
+                    }
+                    ctx.barrier();
+                }
+            })
+            .unwrap();
+            let bits = logits.iter().map(|x| x.load(Relaxed)).collect::<Vec<_>>();
+            assert!(bits.iter().all(|&x| f32::from_bits(x).is_finite()));
+            let greedy = bits
+                .as_chunks::<257>()
+                .0
+                .iter()
+                .map(|row| {
+                    (0..257).fold(0, |best, i| {
+                        if f32::from_bits(row[i]) > f32::from_bits(row[best]) {
+                            i
+                        } else {
+                            best
+                        }
+                    })
+                })
+                .collect::<Vec<_>>();
+            (bits, greedy)
+        };
+        for width in [1, 64, 1, 2, 3, 1, 16, 24, 1] {
+            assert_eq!(
+                run(width, super::active_threads(width, 2, 4)),
+                run(width, 4)
+            );
+        }
+        let pools = pool.pools.lock().unwrap();
+        assert_eq!(pools.len(), 1);
+        assert_eq!(pools[0].2.nthreads(), 4);
+    }
 
     #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
     #[test]

@@ -277,11 +277,7 @@ mod native {
         fn run(&mut self, tokens: &[i32], logits: &mut [f32]) -> Result<()> {
             let e = &mut self.engine;
             let _pause = e._experts.as_ref().map(|x| x.pause_prewarm());
-            let threads = if tokens.len() == 1 {
-                e.threads
-            } else {
-                e.threads_batch
-            };
+            let threads = qwen4exp::graph::active_threads(tokens.len(), e.threads, e.threads_batch);
             e.ctx
                 .decode(tokens, threads, logits, None)
                 .map_err(EngineError)
@@ -684,6 +680,7 @@ mod continuous {
                 None,
             )
             .map_err(EngineError)?;
+            ctx.set_executor_capacity(self.threads.max(self.threads_batch));
             ctx.set_options(&self.graph_options);
             // SAFETY: the boxed expert arena is stable and the driver drops all
             // peers before releasing the worker. Calls are strictly serialized.
@@ -703,11 +700,8 @@ mod continuous {
         fn chat_prefill(&self, chat: &mut Chat, tokens: &[u32], last: bool) -> Result<()> {
             let _pause = self._experts.as_ref().map(|e| e.pause_prewarm());
             let ids: Vec<_> = tokens.iter().map(|&t| t as i32).collect();
-            let threads = if ids.len() == 1 {
-                self.threads
-            } else {
-                self.threads_batch
-            };
+            let threads =
+                qwen4exp::graph::active_threads(ids.len(), self.threads, self.threads_batch);
             if last {
                 chat.ctx
                     .decode(&ids, threads, &mut chat.logits, None)
@@ -732,7 +726,9 @@ mod continuous {
             for (chat, token) in peers {
                 rows.push((&mut chat.ctx, token, chat.logits.as_mut_slice()));
             }
-            GraphCtx::step_multi(&mut rows, self.threads).map_err(EngineError)?;
+            let threads =
+                qwen4exp::graph::active_threads(rows.len(), self.threads, self.threads_batch);
+            GraphCtx::step_multi(&mut rows, threads).map_err(EngineError)?;
             drop(rows);
             drop(pause);
             if let Some(t) = primary {
