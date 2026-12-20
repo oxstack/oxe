@@ -305,9 +305,12 @@ impl Host {
                     .models
                     .get(base)
                     .filter(|m| !m.image())
-                    .and_then(|m| oxe_control::catalog::stq_sidecar_bytes(&m.model))
+                    .and_then(|m| {
+                        oxe_control::catalog::stq_sidecar(&m.model, self.endpoints.get(base)?.nemo)
+                    })
             });
-            if let Some(bytes) = sidecar {
+            if let Some((extension, bytes)) = sidecar {
+                row["stq_sidecar_extension"] = json!(extension);
                 row["stq_sidecar_bytes"] = json!(bytes);
             }
             let required = model.required_available_bytes;

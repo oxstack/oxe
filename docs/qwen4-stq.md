@@ -8,10 +8,12 @@ Run the packer once using the same first shard the server opens. Choose `2.0`, `
 
 ```sh
 cargo run --release --locked -p qwen4exp --bin qwen4-stq-pack -- \
-  /models/model.gguf /models/model.oxstq 2.25
+  /models/model.gguf /models/model.oxqstq 2.25
 ```
 
-Serve the original GGUF using the Qwen4 engine with a fast alias enabled. For example, with the alias `qwen4:fast`, request that alias for approximate decode and the base model for strict decode. The CLI forwards `OXE_QWEN4_STQ_SIDECAR=/other/path/model.oxstq` to the server. This setting chooses the file for fast requests only. An unset or empty value selects the sibling obtained by replacing the first shard's extension with `.oxstq`.
+Serve the original GGUF using the Qwen4 engine with a fast alias enabled. For example, with the alias `qwen4:fast`, request that alias for approximate decode and the base model for strict decode. For fast requests, `oxe serve` forwards both overrides. The first nonempty value wins, starting with `OXE_QWEN4_STQ_PATH` and then the existing `OXE_QWEN4_STQ_SIDECAR`. Both accept lowercase `.oxqstq` and `.oxstq` extensions. For example, set `OXE_QWEN4_STQ_PATH=/other/path/model.oxqstq`.
+
+Without an override, the engine replaces the first shard's extension and looks for `model.oxqstq` first, then `model.oxstq`. An invalid selected pack fails validation even if the other file is valid. Run `oxe status` to see sibling files. A badge reports file presence only. It does not confirm validation or use.
 
 * Strict requests, prompt prefill, strict copy verification and turbo never activate STQ. Generation resets the selector when leaving the decode loop. Existing fast KV taint limits still apply to reuse and persistence.
 * The first fast decode validates the file. A missing automatic sibling keeps the existing GGUF path. An explicit missing file, invalid sidecar or unavailable unified expert graph fails the fast request. The server keeps the validated read-only mapping until it releases the expert cache. Keep the GGUF and sidecar immutable while in use. Restart to change files.
@@ -32,7 +34,7 @@ On an AArch64 inference host, run the survey with the first GGUF shard. It opens
 cargo run --release --locked -p qwen4exp --bin qwen4_xray -- --vocab-only model.gguf
 cargo run --release --locked -p qwen4exp --bin qwen4_xray -- model.gguf --out profile.json
 cargo run --release --locked -p qwen4exp --bin qwen4-stq-pack -- \
-  --format oxqstq2 model.gguf model.oxstq --xray-profile profile.json --target-gb 11.5
+  --format oxqstq2 model.gguf model.oxqstq --xray-profile profile.json --target-gb 11.5
 ```
 
 The profiler clears the graph between prompts and records normalized top-eight router weights for every input token across 40 layers. The Nemo v1 profile uses `layers[].layer` and `experts[].expert_id`, category masses, keep and foreign mass, hits, distinct positive-mass prompts, bucket and bpw. The checkpoint field contains the sidecar SHA-256 fingerprint. The vocabulary breakdown uses the shared tokenizer classifier and leaves every token available.

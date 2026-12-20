@@ -333,14 +333,32 @@ fn validate(data: &[u8], id: [u8; 32], count: usize) -> Result<(Plan, Format), S
 }
 
 fn explicit_path() -> Option<PathBuf> {
-    std::env::var_os("OXE_QWEN4_STQ_SIDECAR")
-        .filter(|s| !s.is_empty())
+    override_path(|key| std::env::var_os(key))
+}
+
+fn override_path(lookup: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    ["OXE_QWEN4_STQ_PATH", "OXE_QWEN4_STQ_SIDECAR"]
+        .into_iter()
+        .find_map(|key| lookup(key).filter(|s| !s.is_empty()))
         .map(PathBuf::from)
+}
+
+pub(super) fn discover(model: &Path) -> Result<Option<PathBuf>, String> {
+    for extension in ["oxqstq", "oxstq"] {
+        let path = model.with_extension(extension);
+        match path.metadata() {
+            Ok(meta) if meta.is_file() => return Ok(Some(path)),
+            Ok(_) => continue,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        }
+    }
+    Ok(None)
 }
 
 /// Called only for fast requests when the unified expert graph is unavailable.
 pub fn check_mapped_fallback(model: &Path) -> Result<(), String> {
-    if explicit_path().is_some() || model.with_extension("oxstq").try_exists().map_err(err)? {
+    if explicit_path().is_some() || discover(model)?.is_some() {
         return Err(
             "Qwen4 STQ requires the unified expert callback, which failed admission".into(),
         );
@@ -357,7 +375,7 @@ struct Bank {
 #[derive(Default)]
 pub(crate) struct Sidecar {
     files: Option<io::Result<Vec<File>>>,
-    sibling: PathBuf,
+    model: PathBuf,
     bank: OnceLock<Bank>,
     active: AtomicBool,
 }
@@ -405,7 +423,7 @@ impl Sidecar {
     pub(crate) fn new(weights: &Weights, path: &Path) -> Self {
         Self {
             files: Some(weights.files.iter().map(|f| f.file().try_clone()).collect()),
-            sibling: path.with_extension("oxstq"),
+            model: path.to_owned(),
             ..Self::default()
         }
     }
@@ -433,11 +451,14 @@ impl Sidecar {
         count: usize,
         reclaim: impl FnOnce() -> Result<(), String>,
     ) -> Result<(), String> {
-        let path = explicit.unwrap_or(&self.sibling);
-        if explicit.is_none() && !path.try_exists().map_err(err)? {
-            return Ok(());
-        }
-        self.load(path, threads, count, reclaim)
+        let path = match explicit {
+            Some(path) => path.to_owned(),
+            None => match discover(&self.model)? {
+                Some(path) => path,
+                None => return Ok(()),
+            },
+        };
+        self.load(&path, threads, count, reclaim)
             .map_err(|e| format!("{}: {e}", path.display()))
     }
     fn load(
@@ -607,13 +628,28 @@ thread_local! {static PASSES:std::cell::Cell<usize>=const{std::cell::Cell::new(0
 mod tests {
     use super::*;
     #[test]
+    fn first_nonempty_override_wins() {
+        for (primary, expected) in [("custom.oxqstq", "custom.oxqstq"), ("", "legacy.oxstq")] {
+            let selected = override_path(|key| match key {
+                "OXE_QWEN4_STQ_PATH" => Some(primary.into()),
+                "OXE_QWEN4_STQ_SIDECAR" => Some("legacy.oxstq".into()),
+                _ => None,
+            });
+            assert_eq!(selected.as_deref(), Some(Path::new(expected)));
+        }
+        assert_eq!(override_path(|_| None), None);
+    }
+
+    #[test]
     fn mode_switch_and_checked_sibling() {
         for format in [Format::V1, Format::V2] {
-            check_sidecar(format);
+            for ext in ["oxqstq", "oxstq"] {
+                check_sidecar(format, ext);
+            }
         }
     }
 
-    fn check_sidecar(format: Format) {
+    fn check_sidecar(format: Format, ext: &str) {
         let dir = tempfile::tempdir().unwrap();
         let model = dir.path().join("model.gguf");
         std::fs::write(&model, b"fixture").unwrap();
@@ -621,13 +657,15 @@ mod tests {
         let id = fingerprint([&file].into_iter()).unwrap();
         let side = Sidecar {
             files: Some(Ok(vec![file])),
-            sibling: model.with_extension("oxstq"),
+            model: model.clone(),
             ..Default::default()
         };
         side.resolve_with_reclaim(None, 1, 2, || unreachable!())
             .unwrap();
-        assert!(side.resolve(Some(&side.sibling), 1, 2).is_err());
-        std::fs::write(&side.sibling, b"bad").unwrap();
+        assert!(side
+            .resolve(Some(&model.with_extension(ext)), 1, 2)
+            .is_err());
+        std::fs::write(model.with_extension(ext), b"bad").unwrap();
         side.prepare(false, 1, || unreachable!()).unwrap();
         assert!(side.resolve(None, 1, 2).is_err());
         assert!(side.bank.get().is_none());
@@ -671,7 +709,7 @@ mod tests {
         }
         assert!(validate(&bytes, [0; 32], 2).is_err());
         assert!(validate(&bytes[..bytes.len() - 1], id, 2).is_err());
-        std::fs::write(&side.sibling, bytes).unwrap();
+        std::fs::write(model.with_extension(ext), bytes).unwrap();
         side.resolve(None, 2, 2).unwrap();
         let x = vec![1f32; N_EMBD];
         let mut y = vec![123f32; TOP_K * N_EMBD];
@@ -717,7 +755,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let side = Sidecar {
             files: Some(Ok(vec![file])),
-            sibling: dir.path().join("mixed.oxstq"),
+            model: dir.path().join("mixed.gguf"),
             ..Default::default()
         };
         let rates = [Rate::Three, Rate::Two, Rate::TwoAndHalf];
@@ -754,7 +792,7 @@ mod tests {
             assert!(validate(&bytes, id, 3).is_err());
             bytes[pos] ^= 1;
         }
-        std::fs::write(&side.sibling, bytes).unwrap();
+        std::fs::write(side.model.with_extension("oxstq"), bytes).unwrap();
         side.resolve(None, 2, 3).unwrap();
         side.enable(true);
         check_wide(&side, Format::V2, 3);

@@ -10,7 +10,7 @@ latin_vocab_only restricts Qwen4 and Nemo CPU output even in strict mode.
 oxe settings unset latin_vocab_only restores the default (off).
 online_distill defaults to auto (fast only) for configured NemoChonk and Qwen4 VTCM packs.
 oxe settings reset-drafter clears both managed caches. Stop serving first to prevent a running trainer from saving again.
-Restart oxe serve to apply these changes.
+Restart oxe serve to apply these changes. Run oxe status to see effective settings, live Hexagon capabilities and STQ siblings.
 Use oxe update --channel stable|dev for release selection.",
         index_help()
     )

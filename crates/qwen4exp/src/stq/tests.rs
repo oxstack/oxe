@@ -342,3 +342,19 @@ fn packed_window_panels() {
         assert_eq!(covered, m);
     }
 }
+
+#[test]
+fn first_shard_sidecar_priority() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = dir.path().join("model.v2-00001-of-00002.gguf");
+    let legacy = model.with_extension("oxstq");
+    let preferred = model.with_extension("oxqstq");
+    assert_eq!(store::discover(&model).unwrap(), None);
+    std::fs::write(&legacy, []).unwrap();
+    assert_eq!(store::discover(&model).unwrap(), Some(legacy.clone()));
+    assert!(check_mapped_fallback(&model).is_err());
+    std::fs::write(&preferred, []).unwrap();
+    assert_eq!(store::discover(&model).unwrap(), Some(preferred));
+    std::fs::remove_file(legacy).unwrap();
+    assert!(check_mapped_fallback(&model).is_err());
+}
