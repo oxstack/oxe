@@ -68,6 +68,8 @@ pub struct Options {
     pub mcp: bool,
     #[serde(default)]
     pub mcp_command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fast_model: Option<String>,
 }
 impl Default for Options {
     fn default() -> Self {
@@ -76,6 +78,7 @@ impl Default for Options {
             model: "qwen4".into(),
             mcp: true,
             mcp_command: None,
+            fast_model: None,
         }
     }
 }
@@ -112,20 +115,18 @@ struct Spec {
     add: Value,
 }
 fn specs(agent: Agent, o: &Options) -> Result<Vec<Spec>> {
-    specs_with_fast(agent, o, true)
-}
-
-fn specs_with_fast(agent: Agent, o: &Options, include_fast: bool) -> Result<Vec<Spec>> {
     let base = format!("http://{}", endpoint(&o.url)?);
     let api = format!("{base}/v1");
     let model = select(&[&o.model], Some(&o.model), None)?;
     let command = o.mcp_command.as_deref().unwrap_or("oxe");
     let mut server = json!({"command":command,"args":["mcp","--endpoint",base]});
-    let fast_model = (include_fast
-        && !model.ends_with(":fast")
-        && !model.ends_with(":turbo")
-        && !model.ends_with(":strict"))
-    .then(|| format!("{model}:fast"));
+    let fast_model = match o.fast_model.as_deref() {
+        Some(fast) => {
+            let valid = select(&[fast], Some(fast), None)?;
+            (valid != model).then(|| valid.to_string())
+        }
+        None => None,
+    };
     let mut add = match agent {
         Agent::ClaudeCode => {
             json!({"env":{"ANTHROPIC_BASE_URL":base,"ANTHROPIC_API_KEY":"oxe-local","ANTHROPIC_MODEL":model}})
@@ -638,52 +639,6 @@ fn prepare(dir: &Path, a: Agent, requested: Option<&Options>, remove: bool) -> R
             .as_ref()
             .map_or(current, |s| s.originals[i].as_deref().unwrap_or_default());
         normalize_spec(a, &options, before, &mut spec)?;
-        if snapshot.is_some()
-            && matches!(a, Agent::Opencode | Agent::Continue)
-            && !current.is_empty()
-            && current != before
-        {
-            let matches_current = render(&spec, current, before, Action::Check).is_ok()
-                || (a == Agent::Continue
-                    && !current.contains('#')
-                    && parse(before, true)
-                        .ok()
-                        .and_then(|mut root| {
-                            edit(&mut root, &spec.add, &Value::Null, Action::Install).ok()?;
-                            serde_yaml_ng::to_string(&root).ok()
-                        })
-                        .as_deref()
-                        == Some(current));
-            if !matches_current {
-                if let Ok(mut legacy_files) = specs_with_fast(a, &options, false) {
-                    if let Some(mut legacy_spec) = legacy_files.drain(..).nth(i) {
-                        if normalize_spec(a, &options, before, &mut legacy_spec).is_ok() {
-                            let matches_legacy =
-                                render(&legacy_spec, current, before, Action::Check).is_ok()
-                                    || (a == Agent::Continue
-                                        && !current.contains('#')
-                                        && parse(before, true)
-                                            .ok()
-                                            .and_then(|mut root| {
-                                                edit(
-                                                    &mut root,
-                                                    &legacy_spec.add,
-                                                    &Value::Null,
-                                                    Action::Install,
-                                                )
-                                                .ok()?;
-                                                serde_yaml_ng::to_string(&root).ok()
-                                            })
-                                            .as_deref()
-                                            == Some(current));
-                            if matches_legacy {
-                                spec = legacy_spec;
-                            }
-                        }
-                    }
-                }
-            }
-        }
         let new = if let Some(s) = &snapshot {
             let prior = &s.originals[i];
             if !remove {
@@ -1161,77 +1116,97 @@ mod tests {
     }
 
     #[test]
-    fn opencode_and_continue_register_both_strict_and_fast_routes() {
-        let opts = Options {
+    fn opencode_and_continue_register_configured_fast_route_only() {
+        let dual = Options {
             model: "nemochonk-nano-95b".into(),
+            fast_model: Some("nemochonk-nano-95b:fast".into()),
             ..Default::default()
         };
-        let oc = specs(Agent::Opencode, &opts).unwrap().remove(0);
+        let oc = specs(Agent::Opencode, &dual).unwrap().remove(0);
         let oc_models = oc.add["provider"]["oxe"]["models"].as_object().unwrap();
         assert!(oc_models.contains_key("nemochonk-nano-95b"));
         assert!(oc_models.contains_key("nemochonk-nano-95b:fast"));
 
-        let cont = specs(Agent::Continue, &opts).unwrap().remove(0);
+        let cont = specs(Agent::Continue, &dual).unwrap().remove(0);
         let cont_models = cont.add["models"].as_array().unwrap();
         assert_eq!(cont_models.len(), 2);
         assert_eq!(cont_models[0]["model"], "nemochonk-nano-95b");
         assert_eq!(cont_models[1]["model"], "nemochonk-nano-95b:fast");
         assert_ne!(cont_models[0]["name"], cont_models[1]["name"]);
 
-        // Already-suffixed model IDs do not duplicate the mode suffix.
-        for suffixed in [
-            "nemochonk-nano-95b:fast",
-            "nemochonk-nano-95b:strict",
-            "nemochonk-nano-95b:turbo",
-        ] {
-            let suff_opts = Options {
-                model: suffixed.into(),
-                ..Default::default()
-            };
-            let oc_s = specs(Agent::Opencode, &suff_opts).unwrap().remove(0);
-            assert_eq!(
-                oc_s.add["provider"]["oxe"]["models"]
-                    .as_object()
-                    .unwrap()
-                    .len(),
-                1
-            );
-            let cont_s = specs(Agent::Continue, &suff_opts).unwrap().remove(0);
-            assert_eq!(cont_s.add["models"].as_array().unwrap().len(), 1);
-        }
+        // Custom fast_alias is honored verbatim.
+        let custom = Options {
+            model: "nemochonk-nano-95b".into(),
+            fast_model: Some("nano-quick".into()),
+            ..Default::default()
+        };
+        let oc_c = specs(Agent::Opencode, &custom).unwrap().remove(0);
+        assert!(oc_c.add["provider"]["oxe"]["models"]
+            .as_object()
+            .unwrap()
+            .contains_key("nano-quick"));
+
+        // When fast_model is None (e.g. fast_mode = false), only the base model is registered.
+        let strict_only = Options {
+            model: "nemochonk-nano-95b".into(),
+            fast_model: None,
+            ..Default::default()
+        };
+        let oc_s = specs(Agent::Opencode, &strict_only).unwrap().remove(0);
+        assert_eq!(
+            oc_s.add["provider"]["oxe"]["models"]
+                .as_object()
+                .unwrap()
+                .len(),
+            1
+        );
+        let cont_s = specs(Agent::Continue, &strict_only).unwrap().remove(0);
+        assert_eq!(cont_s.add["models"].as_array().unwrap().len(), 1);
     }
 
     #[test]
-    fn legacy_single_model_opencode_and_continue_snapshots_check_and_uninstall_cleanly() {
+    fn legacy_snapshot_uninstalls_and_edited_dual_continue_reports_conflict() {
+        // 1) Legacy pre-fast JSON snapshots (no fast_model key) still check & uninstall cleanly.
         for agent in [Agent::Opencode, Agent::Continue] {
             let dir = tempfile::tempdir().unwrap();
-            let opts = Options {
+            let legacy_opts = Options {
                 model: "qwen4".into(),
+                fast_model: None,
                 ..Default::default()
             };
-            let mut legacy = specs_with_fast(agent, &opts, false).unwrap().remove(0);
-            normalize_spec(agent, &opts, "", &mut legacy).unwrap();
-            let installed = render(&legacy, "", "", Action::Install).unwrap();
-            let target = dir.path().join(agent.path());
-            fs::create_dir_all(target.parent().unwrap()).unwrap();
-            fs::write(&target, &installed).unwrap();
-            let snap = Snapshot {
-                options: opts.clone(),
-                originals: vec![None],
-            };
+            let tx = prepare(dir.path(), agent, Some(&legacy_opts), false).unwrap();
+            tx.commit().unwrap();
             let snap_path = marker(dir.path(), agent);
-            fs::create_dir_all(snap_path.parent().unwrap()).unwrap();
-            fs::write(&snap_path, serde_json::to_string(&snap).unwrap()).unwrap();
+            // Strip fast_model if present to simulate an older snapshot schema.
+            let raw = fs::read_to_string(&snap_path).unwrap();
+            assert!(!raw.contains("fast_model"));
 
-            // Check succeeds without reporting a conflict.
             let check_tx = prepare(dir.path(), agent, None, false).unwrap();
             assert!(check_tx.updates.is_empty());
 
-            // Uninstall cleanly removes the legacy installation and snapshot.
             let rm_tx = prepare(dir.path(), agent, None, true).unwrap();
             rm_tx.commit().unwrap();
-            assert!(!target.exists());
+            assert!(!dir.path().join(agent.path()).exists());
             assert!(!snap_path.exists());
         }
+
+        // 2) Editing apiBase on the managed OXE (Fast) entry of a dual-model Continue install
+        // must fail both --check and --uninstall rather than downgrading to a single-model check.
+        let dir = tempfile::tempdir().unwrap();
+        let dual_opts = Options {
+            model: "qwen4".into(),
+            fast_model: Some("qwen4:fast".into()),
+            ..Default::default()
+        };
+        let tx = prepare(dir.path(), Agent::Continue, Some(&dual_opts), false).unwrap();
+        tx.commit().unwrap();
+        let target = dir.path().join(Agent::Continue.path());
+        let text = fs::read_to_string(&target).unwrap();
+        let edited = text.replacen("qwen4:fast", "qwen4:tampered", 1);
+        assert_ne!(text, edited);
+        fs::write(&target, edited).unwrap();
+
+        assert!(prepare(dir.path(), Agent::Continue, None, false).is_err());
+        assert!(prepare(dir.path(), Agent::Continue, None, true).is_err());
     }
 }
