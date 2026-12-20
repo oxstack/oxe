@@ -5306,6 +5306,14 @@ fn cohort_fork_preserves_packed_prefix_and_tail() {
     assert_eq!(bits(&fork.decode(4).unwrap()), expected);
     assert_eq!(bits(&live[0].decode(4).unwrap()), expected);
     let tokens = live[0].tokens().to_vec();
+    let mut inserted = tokens.clone();
+    inserted.insert(12, 5);
+    let mut deleted = tokens.clone();
+    deleted.remove(12);
+    for shifted in [inserted, deleted] {
+        assert_eq!(live[0].stitch_at(&shifted, None, &seam, None), None);
+        assert_eq!(checkpoint(&live[0]), checkpoint(&solo));
+    }
     assert_eq!(live[0].stitch_at(&tokens, None, &seam, None), Some(25));
     assert_eq!(checkpoint(&live[0]), checkpoint(&solo));
     drop((live, fork, solo));

@@ -12,7 +12,7 @@ use tokenizer::gguf_meta::Meta;
 use tokenizer::Tokenizer;
 
 const TEMPLATE: &str = include_str!("../../chat/src/fixtures/qwen38-flash-next.jinja");
-const SPECIALS: &[(&str, i64)] = &[
+pub(crate) const SPECIALS: &[(&str, i64)] = &[
     ("<|endoftext|>", 3),
     ("<|im_start|>", 3),
     ("<|im_end|>", 3),
@@ -143,7 +143,7 @@ fn kv(st: &State<StubEngine>) -> Vec<u32> {
 }
 
 const SYS: &str = "You are a test system.";
-const TOOLS: &str = r#"[{"type":"function","function":{"name":"read_file","description":"read","parameters":{"type":"object","properties":{"path":{"type":"string"},"limit":{"type":"integer"}},"required":["path"]}}}]"#;
+pub(crate) const TOOLS: &str = r#"[{"type":"function","function":{"name":"read_file","description":"read","parameters":{"type":"object","properties":{"path":{"type":"string"},"limit":{"type":"integer"}},"required":["path"]}}}]"#;
 
 fn body(msgs: Json, kwargs: Json) -> Json {
     json!({"messages": msgs, "temperature": 0, "chat_template_kwargs": kwargs})

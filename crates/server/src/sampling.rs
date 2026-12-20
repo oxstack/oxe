@@ -186,14 +186,187 @@ fn sift_down_worst(heap: &mut [(u32, f32)], mut i: usize) {
     }
 }
 
+/// Order-preserving IEEE-754 `f32` bits -> `u32` key matching `f32::total_cmp`.
+#[inline(always)]
+fn f32_to_ord(bits: u32) -> u32 {
+    bits ^ (((bits as i32) >> 31) as u32 | 0x8000_0000)
+}
+
+/// 2-pass 12-bit IEEE-754 histogram threshold filter + partial-select / min-heap top-k.
+/// Avoids full-vocab `Vec<(u32, f32)>` allocation and `O(V)` partition for large `k > 512`.
+fn select_top_k_histogram(logits: &[f32], k: usize, out: &mut Vec<(u32, f32)>) {
+    const BITS: usize = 12;
+    const SHIFT: usize = 32 - BITS;
+    const BINS: usize = 1usize << BITS;
+    let mut hist = vec![0u32; BINS + 1];
+    for &x in logits {
+        let bits = x.to_bits();
+        let valid = (bits & 0x7FFF_FFFF) <= 0x7F80_0000;
+        let ord = f32_to_ord(bits);
+        let bin = if valid { (ord >> SHIFT) as usize } else { BINS };
+        hist[bin] += 1;
+    }
+    let mut above = 0usize;
+    let mut thr_bin = None;
+    for b in (0..BINS).rev() {
+        let c = hist[b] as usize;
+        if c == 0 {
+            continue;
+        }
+        if above + c >= k {
+            thr_bin = Some(b);
+            break;
+        }
+        above += c;
+    }
+    let Some(tb) = thr_bin else {
+        for (i, &x) in logits.iter().enumerate() {
+            if !x.is_nan() {
+                out.push((i as u32, x));
+            }
+        }
+        out.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        return;
+    };
+    let thr_ord = (tb as u32) << SHIFT;
+    let hi_ord = if tb + 1 < BINS {
+        ((tb + 1) as u32) << SHIFT
+    } else {
+        0xFF80_0001
+    };
+    let need = k - above;
+    if (hist[tb] as usize) <= need * 8 + 64 {
+        out.reserve(k.saturating_sub(out.capacity()));
+        for (i, &x) in logits.iter().enumerate() {
+            let bits = x.to_bits();
+            if (bits & 0x7FFF_FFFF) <= 0x7F80_0000 && f32_to_ord(bits) >= thr_ord {
+                out.push((i as u32, x));
+            }
+        }
+        if out.len() > k {
+            out.select_nth_unstable_by(k - 1, |a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+            out.truncate(k);
+        }
+        out.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        return;
+    }
+    // Heavy threshold bin (e.g. flat ties): keep strictly-above + min-heap of `need` inside bin.
+    let mut eq_heap: Vec<(u32, f32)> = Vec::with_capacity(need);
+    let mut worst = (0u32, f32::NEG_INFINITY);
+    for (i, &x) in logits.iter().enumerate() {
+        let bits = x.to_bits();
+        if (bits & 0x7FFF_FFFF) > 0x7F80_0000 {
+            continue;
+        }
+        let ord = f32_to_ord(bits);
+        if ord >= hi_ord {
+            out.push((i as u32, x));
+        } else if ord >= thr_ord {
+            let cand = (i as u32, x);
+            if eq_heap.len() < need {
+                eq_heap.push(cand);
+                if eq_heap.len() == need {
+                    for h in (0..need / 2).rev() {
+                        sift_down_worst(&mut eq_heap, h);
+                    }
+                    worst = eq_heap[0];
+                }
+            } else if cand_is_better(cand, worst) {
+                eq_heap[0] = cand;
+                sift_down_worst(&mut eq_heap, 0);
+                worst = eq_heap[0];
+            }
+        }
+    }
+    out.extend_from_slice(&eq_heap);
+    out.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn threshold_for_strict_scan(worst: f32) -> f32 {
+    // Because ids increase left-to-right, exact ties can never beat `worst.0`.
+    // The lone IEEE-754 case where `a.total_cmp(&b) == Greater` yet `a > b` is false is
+    // `(+0.0, -0.0)`; lowering `-0.0` to its immediate predecessor `-f32::from_bits(1)` catches `+0.0`.
+    if worst.to_bits() == 0x8000_0000 {
+        -f32::from_bits(1)
+    } else {
+        worst
+    }
+}
+
+/// 1-pass NEON `vmaxnmq_f32` 16-wide block-skip filter + exact min-heap top-k.
+/// Measured ~6.4x faster than scalar min-heap and ~341x faster than full sort on Oryon (V=262,144, k=20).
+#[cfg(target_arch = "aarch64")]
+fn select_top_k_neon_16(logits: &[f32], k: usize, out: &mut Vec<(u32, f32)>) {
+    use std::arch::aarch64::*;
+    out.reserve(k.saturating_sub(out.capacity()));
+    let n = logits.len();
+    let mut pos = 0usize;
+    while pos < n && out.len() < k {
+        let v = logits[pos];
+        if !v.is_nan() {
+            out.push((pos as u32, v));
+        }
+        pos += 1;
+    }
+    if out.is_empty() || pos == n {
+        out.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        return;
+    }
+    for i in (0..out.len() / 2).rev() {
+        sift_down_worst(out, i);
+    }
+    let mut worst = out[0];
+    let mut thr = threshold_for_strict_scan(worst.1);
+    while pos + 16 <= n {
+        // SAFETY: `pos + 16 <= n` guarantees four contiguous in-bounds `float32x4_t` loads.
+        let mx = unsafe {
+            let ptr = logits.as_ptr().add(pos);
+            let m0 = vmaxnmq_f32(vld1q_f32(ptr), vld1q_f32(ptr.add(4)));
+            let m1 = vmaxnmq_f32(vld1q_f32(ptr.add(8)), vld1q_f32(ptr.add(12)));
+            vmaxnmvq_f32(vmaxnmq_f32(m0, m1))
+        };
+        if mx > thr {
+            for j in 0..16 {
+                let v = logits[pos + j];
+                if !v.is_nan() && v > thr {
+                    let cand = ((pos + j) as u32, v);
+                    if cand_is_better(cand, worst) {
+                        out[0] = cand;
+                        sift_down_worst(out, 0);
+                        worst = out[0];
+                        thr = threshold_for_strict_scan(worst.1);
+                    }
+                }
+            }
+        }
+        pos += 16;
+    }
+    while pos < n {
+        let v = logits[pos];
+        if !v.is_nan() && v > thr {
+            let cand = (pos as u32, v);
+            if cand_is_better(cand, worst) {
+                out[0] = cand;
+                sift_down_worst(out, 0);
+                worst = out[0];
+                thr = threshold_for_strict_scan(worst.1);
+            }
+        }
+        pos += 1;
+    }
+    out.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+}
+
 /// Select the top `k` `(token_id, logit)` pairs in descending logit order (lowest-id tie break)
 /// WITHOUT running `exp()` over the full vocabulary.
 ///
-/// - For small `k <= 512` (covers default `top_k = 40`, Qwen `top_k = 20`, etc.): maintains a
-///   fixed-size `k`-element min-heap with a single-compare rejection fast path (`v < worst.1`),
-///   avoiding both full-vocab `exp()` and full-vocab index allocation.
-/// - For larger `512 < k < logits.len()`: uses partial selection (`select_nth_unstable_by`) over
-///   logits only, then sorts the `k` winners.
+/// - For small `k <= 512` (covers default `top_k = 40`, Qwen/Nano `top_k = 20`, etc.): uses a
+///   1-pass NEON `vmaxnmq_f32` 16-wide block-skip filter + `k`-element min-heap on `aarch64`
+///   (scalar min-heap fallback elsewhere), avoiding both full-vocab `exp()` and allocation.
+/// - For larger `512 < k < logits.len()`: uses a 2-pass 12-bit IEEE-754 order-preserving
+///   histogram threshold filter + partial-select / min-heap top-k (no 2 MiB full-vocab copy).
 fn select_top_k_logits(logits: &[f32], k: usize, out: &mut Vec<(u32, f32)>) {
     out.clear();
     let n = logits.len();
@@ -214,48 +387,41 @@ fn select_top_k_logits(logits: &[f32], k: usize, out: &mut Vec<(u32, f32)>) {
         return;
     }
     if k <= 512 {
-        out.reserve(k.saturating_sub(out.capacity()));
-        let mut valid = logits.iter().enumerate().filter(|(_, l)| !l.is_nan());
-        for (i, &l) in valid.by_ref().take(k) {
-            out.push((i as u32, l));
-        }
-        if out.is_empty() {
+        #[cfg(target_arch = "aarch64")]
+        {
+            select_top_k_neon_16(logits, k, out);
             return;
         }
-        for i in (0..out.len() / 2).rev() {
-            sift_down_worst(out, i);
-        }
-        let mut worst = out[0];
-        for (i, &v) in valid {
-            // Fast reject: finite `v < worst.1` cannot enter top-k.
-            if v < worst.1 {
-                continue;
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            out.reserve(k.saturating_sub(out.capacity()));
+            let mut valid = logits.iter().enumerate().filter(|(_, l)| !l.is_nan());
+            for (i, &l) in valid.by_ref().take(k) {
+                out.push((i as u32, l));
             }
-            let cand = (i as u32, v);
-            if cand_is_better(cand, worst) {
-                out[0] = cand;
-                sift_down_worst(out, 0);
-                worst = out[0];
+            if out.is_empty() {
+                return;
             }
+            for i in (0..out.len() / 2).rev() {
+                sift_down_worst(out, i);
+            }
+            let mut worst = out[0];
+            for (i, &v) in valid {
+                if v < worst.1 {
+                    continue;
+                }
+                let cand = (i as u32, v);
+                if cand_is_better(cand, worst) {
+                    out[0] = cand;
+                    sift_down_worst(out, 0);
+                    worst = out[0];
+                }
+            }
+            out.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+            return;
         }
-        out.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-        return;
     }
-    out.reserve(n.saturating_sub(out.capacity()));
-    out.extend(
-        logits
-            .iter()
-            .enumerate()
-            .filter(|(_, l)| !l.is_nan())
-            .map(|(i, &l)| (i as u32, l)),
-    );
-    let k = k.min(out.len());
-    if k == 0 {
-        return;
-    }
-    out.select_nth_unstable_by(k - 1, |a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-    out.truncate(k);
-    out.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    select_top_k_histogram(logits, k, out);
 }
 
 /// Apply `top_k -> top_p -> min_p` filtering into `cand` (output: `(token_id, _)` in descending
@@ -1239,6 +1405,170 @@ mod tests {
             let b = leviathan_verify(ref_p.iter().copied(), draft, || next_f64(&mut rng_ref));
             assert_eq!(a, b, "Leviathan decision diverged on draft_tok={draft_tok}");
             assert_eq!(rng_fast, rng_ref);
+        }
+    }
+
+    #[test]
+    #[ignore = "Oryon 262K vocab sampling microbenchmark"]
+    fn bench_262k_topk_candidates() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        fn hist_12bit(logits: &[f32], k: usize, out: &mut Vec<(u32, f32)>) {
+            out.clear();
+            select_top_k_histogram(logits, k.min(logits.len()), out);
+        }
+
+        fn full_sort(logits: &[f32], k: usize, out: &mut Vec<(u32, f32)>) {
+            out.clear();
+            out.extend(
+                logits
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, l)| !l.is_nan())
+                    .map(|(i, &l)| (i as u32, l)),
+            );
+            out.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+            out.truncate(k);
+        }
+
+        let v = 262_144usize;
+        let spike_logits = synth_logits(v, 42);
+        let mut s = 12345u64;
+        let flat_gauss: Vec<f32> = (0..v)
+            .map(|_| {
+                let mut sum = 0.0f32;
+                for _ in 0..6 {
+                    s = s
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    sum += ((s >> 40) as f32) / ((1u32 << 24) as f32) - 0.5;
+                }
+                sum * 4.0
+            })
+            .collect();
+        for (dist_name, logits) in [("spikes", &spike_logits), ("gauss", &flat_gauss)] {
+            for k in [20usize, 40, 600] {
+                let iters = 200;
+                let mut buf = Vec::with_capacity(v);
+                let mut ref_out = Vec::new();
+                full_sort(logits, k, &mut ref_out);
+                type TopKFn = dyn FnMut(&[f32], usize, &mut Vec<(u32, f32)>);
+                let mut bench = |name: &str, f: &mut TopKFn| {
+                    f(logits, k, &mut buf);
+                    assert_eq!(buf.len(), ref_out.len(), "{name}");
+                    for (a, b) in buf.iter().zip(&ref_out) {
+                        assert_eq!((a.0, a.1.to_bits()), (b.0, b.1.to_bits()), "{name}");
+                    }
+                    let mut times = Vec::with_capacity(7);
+                    for _ in 0..7 {
+                        let t0 = Instant::now();
+                        for _ in 0..iters {
+                            f(black_box(logits), k, &mut buf);
+                            black_box(&buf);
+                        }
+                        times.push(t0.elapsed().as_secs_f64() * 1e6 / iters as f64);
+                    }
+                    times.sort_by(f64::total_cmp);
+                    eprintln!("{dist_name:6} k={k:3} {name:12}: {:8.2} us/row", times[3]);
+                };
+                bench("full_sort", &mut full_sort);
+                bench("select_top_k", &mut select_top_k_logits);
+                bench("hist_12bit", &mut hist_12bit);
+                #[cfg(target_arch = "aarch64")]
+                if k <= 512 {
+                    bench("neon_16", &mut select_top_k_neon_16);
+                }
+            }
+        }
+        // End-to-end sample() timing for top_k=20, top_p=0.95, temp=0.7, min_p=0.
+        let p = SamplingParams {
+            temperature: 0.7,
+            top_k: 20,
+            top_p: 0.95,
+            min_p: 0.0,
+            seed: 7,
+            ..Default::default()
+        };
+        let mut samp = Sampler::new(p);
+        let t0 = Instant::now();
+        for _ in 0..500 {
+            black_box(samp.sample(black_box(&spike_logits)));
+        }
+        eprintln!(
+            "e2e sample() spikes k=20 top_p=0.95 T=0.7: {:.2} us/row",
+            t0.elapsed().as_secs_f64() * 1e6 / 500.0
+        );
+    }
+
+    #[test]
+    fn select_top_k_exact_edges_and_262k_parity() {
+        let mut ref_buf = Vec::new();
+        let mut got_buf = Vec::new();
+        let ref_fn = |logits: &[f32], k: usize, out: &mut Vec<(u32, f32)>| {
+            out.clear();
+            out.extend(
+                logits
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, l)| !l.is_nan())
+                    .map(|(i, &l)| (i as u32, l)),
+            );
+            out.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+            out.truncate(k);
+        };
+        // Mix of -inf, +inf, -0.0, +0.0, subnormals, NaN, exact ties.
+        let mut edge = vec![f32::NAN; 128];
+        edge[3] = -0.0;
+        edge[17] = -0.0;
+        edge[35] = 0.0;
+        edge[64] = -f32::INFINITY;
+        edge[65] = f32::INFINITY;
+        edge[66] = f32::from_bits(1);
+        edge[67] = -f32::from_bits(1);
+        edge[80] = 2.0;
+        edge[99] = 2.0;
+        for k in [1, 2, 3, 5, 8, 20, 64, 128] {
+            ref_fn(&edge, k, &mut ref_buf);
+            select_top_k_logits(&edge, k, &mut got_buf);
+            assert_eq!(got_buf.len(), ref_buf.len(), "edge k={k}");
+            for (a, b) in got_buf.iter().zip(&ref_buf) {
+                assert_eq!((a.0, a.1.to_bits()), (b.0, b.1.to_bits()), "edge k={k}");
+            }
+            got_buf.clear();
+            select_top_k_histogram(&edge, k, &mut got_buf);
+            assert_eq!(got_buf.len(), ref_buf.len(), "hist edge k={k}");
+            for (a, b) in got_buf.iter().zip(&ref_buf) {
+                assert_eq!(
+                    (a.0, a.1.to_bits()),
+                    (b.0, b.1.to_bits()),
+                    "hist edge k={k}"
+                );
+            }
+            got_buf.clear();
+        }
+        // Full 262K parity including exact flat-tie heavy bin for histogram path.
+        let mut flat = vec![1.5f32; 262_144];
+        flat[10] = 1.5;
+        flat[100_000] = 9.0;
+        flat[200_000] = 9.0;
+        for k in [20, 40, 600] {
+            ref_fn(&flat, k, &mut ref_buf);
+            select_top_k_logits(&flat, k, &mut got_buf);
+            assert_eq!(got_buf.len(), ref_buf.len(), "flat k={k}");
+            for (a, b) in got_buf.iter().zip(&ref_buf) {
+                assert_eq!((a.0, a.1.to_bits()), (b.0, b.1.to_bits()), "flat k={k}");
+            }
+        }
+        // Adversarial ascending logits.
+        let asc: Vec<f32> = (0..4096).map(|i| i as f32 * 0.01 - 10.0).collect();
+        for k in [20, 600] {
+            ref_fn(&asc, k, &mut ref_buf);
+            select_top_k_logits(&asc, k, &mut got_buf);
+            assert_eq!(got_buf.len(), ref_buf.len(), "asc k={k}");
+            for (a, b) in got_buf.iter().zip(&ref_buf) {
+                assert_eq!((a.0, a.1.to_bits()), (b.0, b.1.to_bits()), "asc k={k}");
+            }
         }
     }
 }

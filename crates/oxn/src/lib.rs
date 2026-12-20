@@ -1683,6 +1683,70 @@ pub struct GemmStats {
 pub trait Backend: Send {
     /// Bracket multi-token prefill. Device backends join any automatic stream on exit.
     fn prefill_stream(&mut self, _active: bool) {}
+    /// True when the loaded accelerator skeleton advertises `OXN_CAP_STREAM`.
+    fn supports_stream(&mut self) -> bool {
+        false
+    }
+    /// True when `session` has an active `OXN_OP_STREAM` doorbell ring and no command in flight.
+    fn stream_ready(&self, _session: usize) -> bool {
+        false
+    }
+    /// Non-blocking submit of an FP16/W8/native `OXN_OP_GEMM` over the async doorbell ring.
+    fn stream_submit_gemm(&mut self, _session: usize, _g: &GemmArgs) -> Result<(), String> {
+        Err("oxn: async stream unsupported by backend".into())
+    }
+    /// Non-blocking submit of `OXN_OP_GEMM_W8A8` over the async doorbell ring.
+    fn stream_submit_gemm_w8a8(
+        &mut self,
+        _session: usize,
+        _w: &GemmW8a8Args,
+    ) -> Result<(), String> {
+        Err("oxn: async stream unsupported by backend".into())
+    }
+    /// Non-blocking submit of `OXN_OP_HC_CHAIN` over the async doorbell ring.
+    fn stream_submit_hc_chain(&mut self, _session: usize, _h: &HcChainArgs) -> Result<(), String> {
+        Err("oxn: async stream unsupported by backend".into())
+    }
+    /// Non-blocking submit of `OXN_OP_BATCH` over the async doorbell ring.
+    fn stream_submit_batch(&mut self, _session: usize, _b: &BatchArgs) -> Result<(), String> {
+        Err("oxn: async stream unsupported by backend".into())
+    }
+    /// Non-blocking submit of `OXN_OP_VTCM_DRAFT` `STEP` over the async doorbell ring.
+    fn stream_submit_vtcm_draft_step(
+        &mut self,
+        _session: usize,
+        _target_h_slot: u32,
+        _target_h_off: u32,
+        _target_h_bytes: u32,
+        _steps: u32,
+        _seed_tok: u32,
+    ) -> Result<(), String> {
+        Err("oxn: async stream unsupported by backend".into())
+    }
+    /// Non-blocking poll for an in-flight stats-returning async stream command.
+    fn stream_poll_stats(&mut self, _session: usize) -> Result<Option<GemmStats>, String> {
+        Err("oxn: async stream unsupported by backend".into())
+    }
+    /// Wait for an in-flight stats-returning async stream command.
+    fn stream_wait_stats(&mut self, _session: usize) -> Result<GemmStats, String> {
+        Err("oxn: async stream unsupported by backend".into())
+    }
+    /// Non-blocking poll for an in-flight `OXN_VDRAFT_STEP` async stream command.
+    fn stream_poll_vtcm_draft_step(
+        &mut self,
+        _session: usize,
+        _steps: u32,
+    ) -> Result<Option<VtcmDraftStepStats>, String> {
+        Err("oxn: async stream unsupported by backend".into())
+    }
+    /// Wait for an in-flight `OXN_VDRAFT_STEP` async stream command.
+    fn stream_wait_vtcm_draft_step(
+        &mut self,
+        _session: usize,
+        _steps: u32,
+    ) -> Result<VtcmDraftStepStats, String> {
+        Err("oxn: async stream unsupported by backend".into())
+    }
 
     fn name(&self) -> &'static str;
     /// Number of sessions (independent address spaces on the accelerator), 1 or more.

@@ -327,6 +327,7 @@ kernel_decls! {
     fn fg_selftest_tok_embd(nth: c_int) -> c_int;
     fn fg_model_mark_npu(m: *mut FgModel, name: *const c_char) -> c_int;
     fn fg_ctx_set_npu_mm_fn(c: *mut FgCtx, f: Option<NpuMmFn>, ud: *mut c_void, min_tokens: c_int);
+    fn fg_ctx_set_npu_verify_min_tokens(c: *mut FgCtx, min_tokens: c_int);
     fn fg_ctx_set_npu_limits(c: *mut FgCtx, max_act_bytes: usize, max_out_bytes: usize);
     fn fg_ctx_set_npu_hc_mix_fn(c: *mut FgCtx, f: Option<NpuHcMixFn>, ud: *mut c_void);
     fn fg_ctx_set_npu_hc_chain_fn(c: *mut FgCtx, f: Option<NpuHcChainFn>, ud: *mut c_void);
@@ -358,6 +359,8 @@ kernel_decls! {
     fn fg_selftest_router_6x8(nth: c_int, out4: *mut f64) -> c_int;
     #[allow(dead_code)]
     fn fg_selftest_qsa_skip_iq(nth: c_int) -> c_int;
+    #[allow(dead_code)]
+    fn fg_selftest_verify_hmx_eligibility(nth: c_int) -> c_int;
     #[allow(dead_code)]
     fn fg_selftest_v0517_parity(nth: c_int) -> c_int;
     #[allow(dead_code)]
@@ -2455,6 +2458,11 @@ impl GraphCtx {
     pub unsafe fn set_npu_mm_fn(&mut self, f: Option<NpuMmFn>, ud: *mut c_void, min_tokens: usize) {
         fg_ctx_set_npu_mm_fn(self.c, f, ud, min_tokens as c_int)
     }
+    /// Set opt-in minimum verify width (`0` disables; e.g. `4` enables `M=4..31` async HMX overlap).
+    pub fn set_npu_verify_min_tokens(&mut self, min_tokens: usize) {
+        // SAFETY: valid context; plain scalar threshold update.
+        unsafe { fg_ctx_set_npu_verify_min_tokens(self.c, min_tokens as c_int) }
+    }
     /// Set the NPU activation and output staging buffer size limits (bytes) used to guard dispatch.
     pub fn set_npu_limits(&mut self, max_act_bytes: usize, max_out_bytes: usize) {
         // SAFETY: valid context; plain scalar limit update.
@@ -3934,6 +3942,21 @@ mod s1_tests {
             unsafe { super::fg_selftest_qsa_skip_iq(4) },
             0,
             "fg_selftest_qsa_skip_iq(4) failed"
+        );
+    }
+
+    #[test]
+    #[cfg(target_arch = "aarch64")]
+    fn selftest_verify_hmx_eligibility_vmode1() {
+        assert_eq!(
+            unsafe { super::fg_selftest_verify_hmx_eligibility(1) },
+            0,
+            "fg_selftest_verify_hmx_eligibility(1) failed"
+        );
+        assert_eq!(
+            unsafe { super::fg_selftest_verify_hmx_eligibility(4) },
+            0,
+            "fg_selftest_verify_hmx_eligibility(4) failed"
         );
     }
 

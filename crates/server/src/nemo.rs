@@ -373,9 +373,6 @@ impl Engine for Nano {
         let edit = detect(old, prompt)?;
         ATTEMPTS.fetch_add(1, Relaxed);
         let mut try_stitch = || {
-            if edit.delta != 0 {
-                return None;
-            }
             let logits = cache.cached_prompt_logits_for(old, crate::cache::TaintReuse::Strict)?;
             if !logits.iter().all(|x| x.is_finite()) {
                 return None;
@@ -392,14 +389,21 @@ impl Engine for Nano {
             let (_, anchor) = raw()
                 .filter(|(n, _)| *n <= edit.prefix)
                 .max_by_key(|v| v.0)?;
-            let (cut, seam) = raw()
-                .filter(|(n, _)| *n >= edit.new_end + 64 && *n < prompt.len())
+            // Checkpoints are in the old prompt's coordinates. Charge replay
+            // against the corresponding cut in the edited prompt.
+            let old_end = old.len() - edit.suffix;
+            let (old_cut, seam) = raw()
+                .filter(|(n, _)| *n >= old_end + 64 && *n < old.len())
                 .min_by_key(|v| v.0)?;
+            let cut = old_cut.checked_add_signed(edit.delta)?;
             // Do not replay an unbounded gap between checkpoints.
             if cut - anchor.tokens().len() > 1024 {
                 return None;
             }
-            let end = raw().find(|v| v.0 == prompt.len()).map(|v| v.1);
+            let end = raw().find(|v| v.0 == old.len()).map(|v| v.1);
+            if end.is_none() && self.inner.tokens().len() != old.len() {
+                return None;
+            }
             let evaluated = self.inner.stitch_at(prompt, Some(anchor), seam, end)?;
             self.restored();
             SAVED.fetch_add(
@@ -1460,7 +1464,7 @@ fn hypic_live_worker() {
     p.first_user = Some(256);
     p.msg_starts = vec![256, 321];
     let model = nemoexp::mini_stitch_engine();
-    let run = |mode: &str, replacement: u32| {
+    let run = |mode: &str, replacement: &[u32]| {
         // Serialized checkpoints include the file identity. Use independent
         // sessions on the same model for the byte-for-byte comparison.
         let mut w = Worker::new(Nano::fixture(model.shared().new_session().unwrap()), 8);
@@ -1472,7 +1476,7 @@ fn hypic_live_worker() {
         let mut prompt = vec![3; 1281];
         prompt[256] = 1;
         w.generate(&tok, &prompt, &p, &mut |_| true).unwrap();
-        prompt[256] = replacement;
+        prompt.splice(256..257, replacement.iter().copied());
         let result = w.generate(&tok, &prompt, &p, &mut |_| true).unwrap();
         assert_eq!(w.engine.inner.tokens(), prompt);
         let mut bytes = vec![];
@@ -1492,20 +1496,24 @@ fn hypic_live_worker() {
             result.timings.prompt_n,
         )
     };
-    let on = run("1", 2);
+    let on = run("1", &[2]);
     assert_eq!(on.3, "hypic");
-    let off = run("off", 2);
+    let off = run("off", &[2]);
     assert_ne!(off.3, "hypic");
     eprintln!("Nano replay rows on={} off={}", on.4, off.4);
     assert_eq!((on.4, off.4), (65, 1025));
     assert_eq!(on.0, off.0);
     assert!(on.1 == off.1);
     assert_eq!(on.2, off.2);
-    let drift = run("on", 4);
-    assert_ne!(drift.3, "hypic");
-    let reference = run("off", 4);
-    assert!(drift.1 == reference.1);
-    assert_eq!(drift.2, reference.2);
+    for replacement in [&[4][..], &[], &[2, 2]] {
+        let drift = run("on", replacement);
+        assert_ne!(drift.3, "hypic");
+        let reference = run("off", replacement);
+        assert_eq!(drift.0, reference.0);
+        assert!(drift.1 == reference.1);
+        assert_eq!(drift.2, reference.2);
+        assert_eq!(drift.4, reference.4);
+    }
 }
 
 #[test]

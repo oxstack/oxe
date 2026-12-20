@@ -131,6 +131,9 @@ static void fuse_matvec_rows_at(const ggml_tensor * w, const char * qin, size_t 
         }
         return;
     }
+#ifdef FG_WAVE3
+    if (mtp_raw_dense(w, qin, qin_stride, nt, out, ldo * sizeof(float), r0, nc)) return;
+#endif
     const auto * tr = ggml_get_type_traits_cpu(w->type);
     for (int64_t j = 0; j < nc; ++j) {
         const char * row = (const char *) w->data + (r0 + j) * w->nb[1];
