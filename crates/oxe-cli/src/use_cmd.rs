@@ -64,17 +64,28 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let text: Vec<_> = rows
         .iter()
         .filter(|r| {
-            ModelRoute::deserialize(*r).is_ok_and(|route| route.strict_text())
+            ModelRoute::deserialize(*r).is_ok_and(|route| route.selectable_text())
                 && r.get("oxe_hints").is_none()
                 && r["owned_by"].as_str().is_none_or(|v| v == "local")
         })
         .filter_map(|r| r["id"].as_str())
         .collect();
-    let preferred = catalog["recommended"].as_str().or_else(|| {
-        rows.iter()
-            .find(|r| r["ready"] == true || r["recommended"] == true || r["state"] == "ready")
-            .and_then(|r| r["id"].as_str())
-    });
+    let preferred = catalog["recommended"]
+        .as_str()
+        .or_else(|| {
+            rows.iter()
+                .find(|r| r["ready"] == true || r["recommended"] == true || r["state"] == "ready")
+                .and_then(|r| r["id"].as_str())
+        })
+        .or_else(|| {
+            rows.iter()
+                .find(|r| {
+                    ModelRoute::deserialize(*r).is_ok_and(|route| route.strict_text())
+                        && r.get("oxe_hints").is_none()
+                        && r["owned_by"].as_str().is_none_or(|v| v == "local")
+                })
+                .and_then(|r| r["id"].as_str())
+        });
     let model = select(&text, requested, preferred)?;
     let plan = integration.plan(addr, &text, model)?;
     if print {

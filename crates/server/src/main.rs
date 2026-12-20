@@ -7,7 +7,7 @@ use server::generate::Worker;
 use server::service::{Config, State};
 use std::sync::Arc;
 
-const USAGE: &str = "usage: oxe-server --model PATH [--alias NAME] [--image-strict-default] [--no-image-turbo] [--fast-alias NAME] [--turbo-alias NAME] [--host 127.0.0.1 (non-loopback needs an API key)] [--port 8080]
+const USAGE: &str = "usage: oxe-server --model PATH [--alias NAME] [--image-strict-default] [--no-image-turbo] [--fast-alias NAME | --no-fast-alias] [--turbo-alias NAME] [--host 127.0.0.1 (non-loopback needs an API key)] [--port 8080]
   [--ctx-size N] [--kv-grow (Linux oxe GGUF 4096-pos chunks; Nano 8192-pos chunks)] [--ctx-checkpoints N (12)] [--chat-template-kwargs JSON] [--reasoning-format none|auto|deepseek]
   [--reasoning on|off] [--slots] [--idle-reprefill [on|off] | --no-idle-reprefill (SX-2, on by default)] [--engine oxe|stub|flash|qwen4|nemochonk|image (default oxe: HF/MLX checkpoint directory or GGUF (Llama/Mistral/Mixtral/Qwen2/3/3.5/Gemma2/3/Phi3/MiniCPM5/Nanbeige) and, with feature flash, Qwen4-35B-A3B; stub: tokenizer + template only, no weights, explicit only)] [--stub-reply TEXT] [--stub-prefill-us N (stub only, test aid: wall time per prefilled token, default 0)] [--stub-decode-us N (stub only, test aid: wall time per decoded token, default 0)] [--echo on|off (CACHE-PERFECT ECHO, default on)] [--echo-max-tokens 4194304] [--echo-ttl-secs 604800] [--oxe-cpus 0-7]
   [--oxe-prefill-cpus LIST (default: --oxe-cpus)] [--ubatch-size 256 (oxe prefill ubatch)]
@@ -271,6 +271,7 @@ fn main() {
     let mut image_fast = true;
     let mut image_turbo = true;
     let mut fast_alias: Option<String> = None;
+    let mut no_fast_alias = false;
     let mut turbo_alias: Option<String> = None;
     let mut host = "127.0.0.1".to_string();
     let mut api_key_file: Option<String> = None;
@@ -426,6 +427,12 @@ fn main() {
                     std::process::exit(2);
                 }
                 fast_alias = Some(v);
+                no_fast_alias = false;
+            }
+            "--no-fast-alias" => {
+                no_fast_alias = true;
+                fast_alias = None;
+                used = 1;
             }
             "--turbo-alias" => {
                 let v = need(i);
@@ -1264,6 +1271,16 @@ fn main() {
         session_ram = Some(0);
         idle_reprefill = false;
     }
+    let fast_alias = if no_fast_alias {
+        None
+    } else {
+        fast_alias.or_else(|| {
+            (!model_name.ends_with(":fast")
+                && !model_name.ends_with(":strict")
+                && !model_name.ends_with(":turbo"))
+            .then(|| format!("{model_name}:fast"))
+        })
+    };
     let cfg = Config {
         model_name,
         fast_alias,
