@@ -17,15 +17,40 @@ use std::{
 };
 
 // Nine DSA layers including MTP. Preserve the separate 512-byte allowance.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u32)]
+pub enum KvMode {
+    #[default]
+    F16 = 0,
+    Fp8 = 1,
+    Tq4 = 2,
+}
 pub fn kv_fp8() -> bool {
     std::env::var("OXE_NEMO_KV_FP8").is_ok_and(|v| v.trim() == "1")
 }
-pub fn kv_budget(fp8: bool) -> u64 {
-    if fp8 {
-        9 * (256 * 2 + 192 + 3 * 4) + 512
+pub fn kv_tq4() -> bool {
+    crate::tq4::enabled()
+}
+pub fn kv_mode() -> KvMode {
+    if kv_tq4() {
+        KvMode::Tq4
+    } else if kv_fp8() {
+        KvMode::Fp8
     } else {
-        KV_BYTES
+        KvMode::F16
     }
+}
+pub fn kv_budget_mode(mode: KvMode) -> u64 {
+    match mode {
+        KvMode::F16 => KV_BYTES,
+        KvMode::Fp8 => 9 * (256 * 2 + 192 + 3 * 4) + 512,
+        // 340 B/tok/layer TQ4 payload (4*34 K + 4*34 V + 2*34 index) plus
+        // 17 B/tok/layer Quest page bounds (16-token pages).
+        KvMode::Tq4 => 9 * (2 * 4 * 34 + 2 * 34 + 17) + 512,
+    }
+}
+pub fn kv_budget(fp8: bool) -> u64 {
+    kv_budget_mode(if fp8 { KvMode::Fp8 } else { KvMode::F16 })
 }
 pub const KV_BYTES: u64 = 9 * (256 * 2 + 128) * 2 + 512;
 pub const RESERVE: u64 = 3 << 30;
@@ -1855,7 +1880,7 @@ pub(crate) fn initial(ctx: usize, grow: bool) -> usize {
     }
 }
 pub(crate) fn slots(bytes: u64, positions: usize, avail: u64) -> usize {
-    (avail.saturating_sub(bytes + positions as u64 * kv_budget(kv_fp8()) + RESERVE)
+    (avail.saturating_sub(bytes + positions as u64 * kv_budget_mode(kv_mode()) + RESERVE)
         / Descriptor::expert_bytes(1).unwrap() as u64)
         .min(29 * 512) as usize
 }

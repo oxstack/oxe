@@ -46,7 +46,10 @@ pub(super) fn gdp_lengths(s: Shape) -> (usize, usize) {
 
 impl NemoSession {
     pub fn kv_fp8_enabled(&self) -> bool {
-        self.graph.shared.kv_fp8
+        self.graph.shared.kv_mode == weights::KvMode::Fp8
+    }
+    pub fn kv_tq4_enabled(&self) -> bool {
+        self.graph.shared.kv_mode == weights::KvMode::Tq4
     }
     pub fn state_id(&self) -> String {
         #[cfg(target_os = "macos")]
@@ -59,10 +62,10 @@ impl NemoSession {
         let backend = "cpu";
         format!(
             "nano-{backend}-v{VERSION} kv={} mtp={} {} {}",
-            if self.kv_fp8_enabled() {
-                "kv_fp8-q8-index-v2"
-            } else {
-                "f16-index-v1"
+            match self.graph.shared.kv_mode {
+                weights::KvMode::Tq4 => "kv_tq4-v1",
+                weights::KvMode::Fp8 => "kv_fp8-q8-index-v2",
+                weights::KvMode::F16 => "f16-index-v1",
             },
             self.graph.shared.mtp_enabled,
             std::env::consts::ARCH,
@@ -97,7 +100,7 @@ impl NemoSession {
         let mut h = MAGIC.to_vec();
         h.extend(VERSION.to_le_bytes());
         h.extend(self.graph.shared.plan.fingerprint);
-        h.extend((KV_LAYOUT + u32::from(self.kv_fp8_enabled())).to_le_bytes());
+        h.extend((KV_LAYOUT + self.graph.shared.kv_mode as u32).to_le_bytes());
         h.extend([
             u8::from(full),
             u8::from(self.graph.shared.mtp_enabled),
@@ -145,7 +148,7 @@ impl NemoSession {
     }
 
     pub fn save_snapshot(&self, snap: &Snapshot, w: &mut dyn Write) -> Result<()> {
-        if snap.kv_fp8 != self.kv_fp8_enabled()
+        if snap.kv_mode != self.graph.shared.kv_mode
             || snap.fingerprint != self.graph.shared.plan.fingerprint
             || !self.tokens.starts_with(&snap.tokens)
         {
@@ -327,8 +330,8 @@ impl NemoSession {
                             kv.rows.shrink_to(reserved * 2 * kv.words(s.att));
                             kv.index.shrink_to(reserved * kv.index_words(s.idx));
                         }
-                        let growth =
-                            (self.reserved - reserved) as u64 * weights::kv_budget(shared.kv_fp8);
+                        let growth = (self.reserved - reserved) as u64
+                            * weights::kv_budget_mode(shared.kv_mode);
                         shared.lock()?.release(growth, shared.available);
                         self.reserved = reserved;
                     }
@@ -340,11 +343,11 @@ impl NemoSession {
                     .next_multiple_of(CHUNK)
                     .min(self.ctx)
                     .max(weights::initial(self.ctx, shared.grow));
-                let bytes = next as u64 * weights::kv_budget(shared.kv_fp8);
+                let bytes = next as u64 * weights::kv_budget_mode(shared.kv_mode);
                 let mut arena = shared.lock()?;
                 arena.charge(bytes, shared.available)?;
                 let mut staged: Vec<Kv> = (0..self.graph.kv.len())
-                    .map(|_| Kv::new(shared.kv_fp8))
+                    .map(|_| Kv::new(shared.kv_mode))
                     .collect();
                 let result = (|| {
                     for i in self.layers(Mixer::Dsa) {
@@ -360,7 +363,7 @@ impl NemoSession {
                 }
                 self.graph.kv = staged;
                 arena.release(
-                    self.reserved as u64 * weights::kv_budget(shared.kv_fp8),
+                    self.reserved as u64 * weights::kv_budget_mode(shared.kv_mode),
                     shared.available,
                 );
                 self.reserved = next;
@@ -439,6 +442,7 @@ fn read_rows(
             ))
             .map_err(io_error)?;
         }
+        k.sync_quest_pages(s);
     }
     Ok(())
 }

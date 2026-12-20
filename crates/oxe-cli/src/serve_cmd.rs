@@ -2381,6 +2381,7 @@ impl Host {
             "OXE_NEMO_FLEET_SPEC_AHEAD",
             "OXE_NEMO_STQ_PATH",
             "OXE_NEMO_KV_FP8",
+            "OXE_KV_TQ4",
             "OXE_SNAPSHOT_DELTA_ZSTD",
             "OXE_NEMO_STATS",
             "OXE_QWEN4_STQ",
@@ -4011,6 +4012,7 @@ margin_bytes = 1
     fn supervised_child_inherits_nano_overrides() {
         let settings = [
             ("OXE_NEMO_KV_FP8", "1"),
+            ("OXE_KV_TQ4", "on"),
             ("OXE_SNAPSHOT_DELTA_ZSTD", "1"),
             ("OXE_NEMO_METAL", "on"),
             ("OXE_NEMO_METAL_OXMX4Z", "1"),

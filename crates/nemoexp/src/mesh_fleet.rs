@@ -696,7 +696,7 @@ impl Node {
         let kv = if layers.is_empty() {
             0
         } else {
-            ctx as u64 * crate::kv_budget(crate::kv_fp8())
+            ctx as u64 * crate::kv_budget_mode(crate::weights::kv_mode())
         };
         let spec_ahead = split.is_some()
             && !worker
