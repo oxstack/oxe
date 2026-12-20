@@ -684,6 +684,37 @@ impl NemoSession {
         });
         Self::empty(shared)
     }
+    /// Fork a committed local prefix into a private session. Charge the arena
+    /// for the entire requested trajectory before copying any prompt rows.
+    pub fn fork_prefix(&self, limit: usize) -> Result<Self> {
+        if self.graph.remote.is_some()
+            || self.graph.shared.plan.fleet
+            || self.window.is_some()
+            || !(self.tokens.len()..=self.ctx).contains(&limit)
+        {
+            return Err("Nano fork requires a committed local prefix".into());
+        }
+        let shared = self.shared();
+        let mut peer = shared.new_session()?;
+        {
+            let mut arena = shared.lock()?;
+            peer.ensure(&mut arena, limit)?;
+        }
+        for (dst, src) in peer.graph.kv.iter_mut().zip(&self.graph.kv) {
+            dst.rows.extend_from_slice(&src.rows);
+            dst.index.extend_from_slice(&src.index);
+        }
+        peer.tokens.clone_from(&self.tokens);
+        peer.bank.clone_from(&self.bank);
+        peer.last.clone_from(&self.last);
+        peer.depth = self.depth;
+        peer.graph.cancel.clone_from(&self.graph.cancel);
+        if let Some(list) = &mut peer.adaptive {
+            list.reset(&peer.tokens);
+        }
+        Ok(peer)
+    }
+
     /// Clone the model handle so another thread can open independent chats.
     pub fn shared(&self) -> Arc<NemoShared> {
         self.graph.shared.clone()

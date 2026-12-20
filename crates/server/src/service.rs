@@ -109,6 +109,7 @@ pub struct State<E: Engine> {
     pub fair: crate::fair::Fair,
     /// continuous multi-slot agent batching (`batch.rs`; `OXE_BATCH_MAX_SEQS`, default `auto` = 4)
     pub batch: crate::batch::BatchCoordinator,
+    quantum: crate::batch::quantum::Counters,
     pub(crate) memo: Option<Mutex<crate::memo::Memo>>,
     /// the diagnostic env knobs, read once by the worker (`OXE_SERVER_LEGACY` ...)
     pub diag: crate::generate::DiagKnobs,
@@ -265,6 +266,7 @@ impl<E: Engine> State<E> {
             echo_dir_off: Mutex::new(None),
             work: Default::default(),
             fair,
+            quantum: Default::default(),
             batch,
             memo: std::env::var("OXE_EXACT_MEMO")
                 .is_ok_and(|v| v.trim().eq_ignore_ascii_case("on"))
@@ -491,6 +493,10 @@ impl<E: Engine> State<E> {
             "default_generation_settings": {"params": api::generation_settings(&GenParams { n_predict: self.default_max_tokens, ..GenParams::default() }), "n_ctx": self.n_ctx, "max_output_tokens": self.max_output_json()},
             "thinking_budget": self.tmpl.as_ref().is_some_and(|t| t.supports_thinking
                 && t.format.thinking_markers().iter().all(|m| self.tok.token_id(m).is_some())),
+            "quantum_fork_requests": self.quantum.requests.load(Ordering::Relaxed),
+            "quantum_fork_branches": self.quantum.branches.load(Ordering::Relaxed),
+            "quantum_fork_prefill_tokens_saved": self.quantum.saved.load(Ordering::Relaxed),
+            "quantum_fork_batched_steps": self.quantum.steps.load(Ordering::Relaxed),
             "total_slots": 1,
             "model_alias": self.cfg.model_name,
             "model_path": self.cfg.model_path,
@@ -1873,6 +1879,96 @@ fn gen_error_json(e: GenError) -> Json {
     }
 }
 
+/// Sets the cancel flag if this future is dropped before the generation returns: hyper
+/// drops a non-streamed request's future when its client disconnects.
+struct DropCancel(Arc<AtomicBool>, bool);
+impl Drop for DropCancel {
+    fn drop(&mut self) {
+        if !self.1 {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+}
+/// Clears `running` on every exit, unwinding included.
+struct ClearRunning<'a>(&'a Mutex<Option<Arc<AtomicBool>>>);
+impl Drop for ClearRunning<'_> {
+    fn drop(&mut self) {
+        *self.0.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    }
+}
+pub(crate) async fn run_choices<E: Engine>(
+    st: &Arc<State<E>>,
+    prompt: Vec<Token>,
+    mut gp: GenParams,
+    n: usize,
+    mut render: impl FnMut(&mut GenResult) -> Result<Json, Reply>,
+) -> Reply {
+    let queued = std::time::Instant::now();
+    let work = st.begin_work();
+    let st = st.clone();
+    let flag = gp.cancel.get_or_insert_with(Default::default).clone();
+    let mut guard = DropCancel(flag.clone(), false);
+    let outcome = tokio::task::spawn_blocking(move || {
+        let _work = work;
+        let mut w = st.lock_worker();
+        if gp.cancelled() {
+            return Err(GenError::Cancelled);
+        }
+        register_running(&st.running, &st.shutting_down, flag)?;
+        let _running = ClearRunning(&st.running);
+        gp.queue_ms = crate::generate::ms_since(queued);
+        let enabled =
+            !std::env::var("OXE_QUANTUM_FORK").is_ok_and(|v| v.trim().eq_ignore_ascii_case("off"));
+        let start = std::time::Instant::now();
+        let rows = w.generate_choices(&st.tok, &prompt, &gp, n, enabled, &st.quantum)?;
+        Ok((rows, crate::generate::ms_since(start)))
+    })
+    .await;
+    guard.1 = true;
+    let (mut results, elapsed_ms) = match outcome {
+        Ok(Ok(rows)) => rows,
+        Ok(Err(e)) => return gen_error_reply(e),
+        Err(e) => return Reply::Json(500, api::error_json(500, &format!("worker panicked: {e}"))),
+    };
+    let mut response = Json::Null;
+    let mut choices = Vec::with_capacity(n);
+    for (i, r) in results.iter_mut().enumerate() {
+        let mut row = match render(r) {
+            Ok(row) => row,
+            Err(e) => return e,
+        };
+        let mut choice = row["choices"][0].take();
+        choice["index"] = i.into();
+        if r.timings.exactness_sha256.is_some() {
+            choice["timings"] = row["timings"].take();
+        }
+        choices.push(choice);
+        if i == 0 {
+            response = row;
+        }
+    }
+    let decoded: usize = results.iter().map(|r| r.n_decoded).sum();
+    let evaluated: usize = results.iter().map(|r| r.timings.prompt_n).sum();
+    let reasoning: usize = results.iter().map(|r| r.reasoning_tokens).sum();
+    response["choices"] = choices.into();
+    response["usage"]["completion_tokens"] = decoded.into();
+    response["usage"]["total_tokens"] = (results[0].n_prompt + decoded).into();
+    response["usage"]["completion_tokens_details"]["reasoning_tokens"] = reasoning.into();
+    // Report elapsed worker time once, including when choice zero retired early.
+    let mut totals = results[0].timings.clone();
+    totals.exactness_sha256 = None;
+    totals.exactness_verified = None;
+    totals.prompt_n = evaluated;
+    totals.prompt_ms = results.iter().map(|r| r.timings.prompt_ms).sum();
+    totals.predicted_n = decoded;
+    totals.predicted_ms = (elapsed_ms - totals.prompt_ms).max(0.);
+    totals.draft_n = results.iter().map(|r| r.timings.draft_n).sum();
+    totals.draft_n_accepted = results.iter().map(|r| r.timings.draft_n_accepted).sum();
+    response["timings"] = api::timings_json(&totals);
+    response["timings"]["evaluated_prompt_tokens"] = evaluated.into();
+    Reply::Json(200, response)
+}
+
 /// Only completed non-streaming requests can bypass the worker.
 async fn run_final<E: Engine>(
     st: &Arc<State<E>>,
@@ -1912,16 +2008,6 @@ where
 {
     // `timings.queue_ms`: from here until the generation first holds the worker
     let queued = std::time::Instant::now();
-    /// Sets the cancel flag if this future is dropped before the generation returns: hyper
-    /// drops a non-streamed request's future when its client disconnects.
-    struct DropCancel(Arc<AtomicBool>, bool);
-    impl Drop for DropCancel {
-        fn drop(&mut self) {
-            if !self.1 {
-                self.0.store(true, Ordering::Relaxed);
-            }
-        }
-    }
     let flag = gp
         .cancel
         .get_or_insert_with(|| Arc::new(AtomicBool::new(false)))
@@ -1956,13 +2042,6 @@ where
         // SIGTERM cancels the running generation (the bounded shutdown write needs the worker)
         let flag = gp.cancel.get_or_insert_with(Default::default).clone();
         crate::service::register_running(&st.running, &st.shutting_down, flag)?;
-        /// Clears `running` on every exit, unwinding included.
-        struct ClearRunning<'a>(&'a Mutex<Option<Arc<AtomicBool>>>);
-        impl Drop for ClearRunning<'_> {
-            fn drop(&mut self) {
-                *self.0.lock().unwrap_or_else(|p| p.into_inner()) = None;
-            }
-        }
         let r = {
             let _running = ClearRunning(&st.running);
             w.generate(&st.tok, &prompt, &gp, &mut on_partial)
@@ -2647,9 +2726,10 @@ async fn v1_completion<E: Engine>(
     header_mode: Option<&str>,
     digest: Option<crate::prefix_store::Sha256>,
 ) -> Reply {
-    if let Err(j) = api::check_n(&b) {
-        return Reply::Json(400, j);
-    }
+    let n = match api::check_n(&b) {
+        Ok(n) => n,
+        Err(j) => return Reply::Json(400, j),
+    };
     if let Some(m) = unsupported_constraint(&b) {
         return bad(m);
     }
@@ -2772,6 +2852,17 @@ async fn v1_completion<E: Engine>(
         fingerprint: st.cfg.fingerprint.clone(),
     });
     let echo_chars = echo.as_deref().map_or(0, |e| e.chars().count());
+    if n > 1 {
+        return run_choices(&st, prompt, gp, n, |r| {
+            let mut offset = echo_chars;
+            let logprobs = top_n
+                .filter(|_| !r.probs.is_empty())
+                .map(|n| api::legacy_logprobs(&r.probs, n, &mut offset));
+            let text = format!("{}{}", echo.as_deref().unwrap_or_default(), r.text);
+            Ok(api::text_completion(&meta, &text, r, logprobs))
+        })
+        .await;
+    }
     if !stream {
         let r = match run_final(&st, prompt, gp, digest).await {
             Ok(r) => r,
@@ -2897,9 +2988,10 @@ async fn chat_completion<E: Engine>(
     digest: Option<crate::prefix_store::Sha256>,
     wire: ChatWire,
 ) -> Reply {
-    if let Err(j) = api::check_n(&b) {
-        return Reply::Json(400, j);
-    }
+    let n = match api::check_n(&b) {
+        Ok(n) => n,
+        Err(j) => return Reply::Json(400, j),
+    };
     if let Some(m) = unsupported_constraint(&b) {
         return bad(m);
     }
@@ -3119,6 +3211,34 @@ async fn chat_completion<E: Engine>(
     } else {
         pc.applied.generation_prompt.clone()
     };
+    if n > 1 {
+        if wire != ChatWire::OpenAi {
+            return bad("Multiple choices require the OpenAI API");
+        }
+        return run_choices(&st, prompt, gp, n, |r| {
+            r.reasoning_tokens =
+                reasoning_tokens_with_markers(&st.tok, &r.tokens, &gen_prompt, markers);
+            let mut sess = Session::new(
+                pcfg.clone(),
+                gen_prompt.clone(),
+                Box::new(chat::random_string),
+            );
+            sess.incremental = !st.diag.legacy;
+            if !prefill_only {
+                sess.feed(&r.text, true)
+                    .map_err(|e| Reply::Json(500, api::error_json(500, &e)))?;
+            }
+            if require_call
+                && api::finish_reason(r.stop, !sess.msg().tool_calls.is_empty()) == "stop"
+            {
+                return Err(Reply::Json(500, api::error_json(500, MISSING_CALL)));
+            }
+            let mut resp = api::chat_response(&meta, sess.msg(), r, want_probs, false);
+            add_echo_timings(&mut resp, &echo_json);
+            Ok(resp)
+        })
+        .await;
+    }
     let prompt_kept = prompt.clone();
     if !stream {
         let mut r = match run_final(&st, prompt, gp, digest).await {

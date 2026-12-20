@@ -766,11 +766,14 @@ async fn try_handle_json_schema_request<E: Engine>(
     }
 
     let is_chat = path == "/v1/chat/completions";
-    if is_chat {
-        if let Err(j) = crate::api::check_n(&b) {
-            return Some(Reply::Json(400, j));
+    let choices = if is_chat {
+        match crate::api::check_n(&b) {
+            Ok(n) => n,
+            Err(j) => return Some(Reply::Json(400, j)),
         }
-    }
+    } else {
+        1
+    };
     let schema = match crate::json_ff::parse_response_format(rf) {
         Ok(Some(s)) => Arc::new(s),
         Ok(None) => return None,
@@ -889,6 +892,25 @@ async fn try_handle_json_schema_request<E: Engine>(
         .unwrap_or(false);
     let fingerprint = st.cfg.fingerprint.clone();
 
+    if choices > 1 {
+        let meta = crate::api::ChatMeta {
+            id: format!("chatcmpl-{}", crate::api::random_hex()),
+            model,
+            created: crate::api::now_secs(),
+            fingerprint,
+        };
+        let probs = gp.n_probs > 0;
+        return Some(
+            crate::service::run_choices(&st, prompt, gp, choices, |r| {
+                let msg = chat::ChatMsg {
+                    content: r.text.clone(),
+                    ..Default::default()
+                };
+                Ok(crate::api::chat_response(&meta, &msg, r, probs, post))
+            })
+            .await,
+        );
+    }
     let work = Arc::new(st.begin_work());
     if !stream {
         let res = run_structured_blocking(st, work, prompt, gp.clone(), |_| true).await;

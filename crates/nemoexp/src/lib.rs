@@ -24,7 +24,7 @@ pub mod stq;
 mod test_alloc;
 mod weights;
 #[cfg(feature = "testkit")]
-pub use engine::mini::{mini_copy_engine, mini_engine, mini_stq_engine};
+pub use engine::mini::{mini_batch_engine, mini_copy_engine, mini_engine, mini_stq_engine};
 pub use engine::{
     prefill_batch, Engine, NemoSession, NemoShared, PrefixStore, Snapshot, MAX_VERIFY_ROWS,
 };

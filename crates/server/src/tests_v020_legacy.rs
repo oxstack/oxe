@@ -360,7 +360,7 @@ async fn legacy_refusals_name_the_field() {
             "invalid_value",
             "echo",
         ),
-        (json!({"prompt": "a", "n": 2}), "unsupported_value", "n"),
+        (json!({"prompt": "a", "n": 9}), "unsupported_value", "n"),
     ];
     for (extra, code, param) in cases {
         let (c, e) = call(
@@ -434,7 +434,7 @@ async fn a_session_header_gives_a_cache_hit_on_the_repeat() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn n_is_one_choice_or_a_400_on_both_routes() {
+async fn n_is_bounded_on_both_routes() {
     let st = srv(false, &[REPLY; 40], None);
     for path in ["/v1/chat/completions", "/v1/completions"] {
         let base = || {
@@ -450,7 +450,7 @@ async fn n_is_one_choice_or_a_400_on_both_routes() {
             let (c, r) = call(&st, path, merged(base(), json!({"n": ok}))).await;
             assert_eq!(c, 200, "{path} n={ok}: {r}");
         }
-        for n in [json!(2), json!(5)] {
+        for n in [json!(9), json!(u64::MAX)] {
             let (c, e) = call(&st, path, merged(base(), json!({"n": n}))).await;
             assert_eq!(c, 400, "{path} n={n}: {e}");
             assert_error(&e, "unsupported_value", "n");
@@ -458,7 +458,7 @@ async fn n_is_one_choice_or_a_400_on_both_routes() {
                 e["error"]["message"]
                     .as_str()
                     .unwrap()
-                    .contains("one choice per request"),
+                    .contains("8 choices per request"),
                 "{e}"
             );
         }
@@ -760,4 +760,51 @@ fn props_background_preload_warms_turn_one() {
         "{first}"
     );
     assert!(first["usage"]["completion_tokens"].as_u64().unwrap() > 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn quantum_routes_share_one_prefill_and_account_for_every_choice() {
+    for path in ["/v1/chat/completions", "/v1/completions"] {
+        let st = srv(false, &[REPLY; 12], None);
+        let args = json!({"n":4,"max_tokens":4});
+        let body = if path.starts_with("/v1/chat") {
+            chat_body(args)
+        } else {
+            legacy(args)
+        };
+        let (code, r) = call(&st, path, body.clone()).await;
+        assert_eq!(code, 200, "{r}");
+        let choices = r["choices"].as_array().unwrap();
+        assert_eq!(choices.len(), 4);
+        for (i, c) in choices.iter().enumerate() {
+            assert_eq!(c["index"], i);
+            assert_eq!(c["message"], choices[0]["message"]);
+            assert_eq!(c["text"], choices[0]["text"]);
+        }
+        let prompt = r["usage"]["prompt_tokens"].as_u64().unwrap() as usize;
+        assert_eq!(r["usage"]["completion_tokens"], 16);
+        assert_eq!(r["usage"]["total_tokens"], prompt + 16);
+        assert_eq!(r["timings"]["evaluated_prompt_tokens"], prompt);
+        let evaluated: usize = st
+            .lock_worker()
+            .engine
+            .calls
+            .iter()
+            .filter(|c| c.0 == "prefill")
+            .map(|c| c.2)
+            .sum();
+        assert_eq!(evaluated, prompt);
+        let Reply::Json(200, props) = handle(st.clone(), "GET", "/props", "", b"").await else {
+            panic!()
+        };
+        assert_eq!(props["quantum_fork_requests"], 1);
+        assert_eq!(props["quantum_fork_branches"], 4);
+        assert_eq!(props["quantum_fork_prefill_tokens_saved"], 3 * prompt);
+        assert_eq!(
+            call(&st, path, merged(body, json!({"stream":true})))
+                .await
+                .0,
+            400
+        );
+    }
 }

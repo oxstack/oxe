@@ -13,6 +13,7 @@ pub(crate) trait BatchEngine: Engine {
     type Chat: ChatState + 'static;
     fn continuous_cpu(&self) -> bool;
     fn chat_fits(&self, count: usize, history: usize) -> bool;
+    fn fork_chats(&self, count: usize, _limit: usize) -> EngineResult<Vec<Self::Chat>>;
     fn new_chat(&self) -> EngineResult<Self::Chat>;
     fn chat_prefill(&self, chat: &mut Self::Chat, tokens: &[u32], last: bool) -> EngineResult<()>;
     fn chat_step<'a>(
@@ -37,7 +38,7 @@ struct Joining<Chat> {
     start: Instant,
 }
 
-fn emit(
+pub(super) fn emit(
     slot: &mut ActiveSlot,
     tok: &Tokenizer,
     logits: &[f32],
@@ -286,6 +287,9 @@ mod tests {
     // tests the HTTP driver on stub builds. Native graph arithmetic has a
     // separate full-vocabulary fixture in qwen4exp.
     impl BatchEngine for StubEngine {
+        fn fork_chats(&self, _: usize, _: usize) -> EngineResult<Vec<Peer>> {
+            unreachable!()
+        }
         type Chat = Peer;
         fn continuous_cpu(&self) -> bool {
             true
