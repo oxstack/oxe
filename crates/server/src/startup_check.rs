@@ -440,6 +440,7 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_METAL_QWEN_PLE", Kind::Bool01),
     ("OXE_METAL_STEP_PROFILE", Kind::Bool01),
     ("OXE_METAL_HEAD_AUDIT", Kind::Bool01),
+    ("OXE_METAL_KV_Q8_SELF", Kind::Bool01),
     ("OXE_METAL_LONG_CHAIN_SEGMENT", Kind::Bool01),
     ("OXE_TURN_STATE_LADDER", Kind::Bool01),
     ("OXE_TURN_STATE_LADDER_MB", Kind::Uint(0, u32::MAX as u64)),
@@ -683,6 +684,14 @@ fn parse_u64(s: &str) -> Option<u64> {
 /// Validate one value; Ok(effective) or Err(why).
 fn check_one(name: &str, kind: Kind, v: &str) -> Result<serde_json::Value, String> {
     use serde_json::Value as J;
+    // The Metal step encoder reads the raw value, including whitespace.
+    if name == "OXE_METAL_PLE_ASYNC_L0" {
+        return match v {
+            "1" => Ok(J::Bool(true)),
+            "0" | "off" => Ok(J::Bool(false)),
+            _ => Err(format!("{name}={v:?}: 0, off or 1")),
+        };
+    }
     if name == "OXE_NEMO_PACK_CACHE" && v.is_empty() {
         return Err(format!("{name} must name a cache file"));
     }
@@ -984,6 +993,18 @@ fn nano_spec_ahead_and_tool_switches() {
         for value in ["", "2", "true"] {
             assert_eq!(check(value).errors.len(), 1);
         }
+    }
+}
+
+#[test]
+fn metal_ple_async_overrides() {
+    let key = "OXE_METAL_PLE_ASYNC_L0";
+    let check = |v: &str| check_env(&[(key.into(), v.into())]);
+    for (v, enabled) in [("0", false), ("off", false), ("1", true)] {
+        assert_eq!(check(v).effective[key]["effective"], enabled);
+    }
+    for v in ["", " 1 ", "10"] {
+        assert_eq!(check(v).errors.len(), 1);
     }
 }
 

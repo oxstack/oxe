@@ -271,7 +271,10 @@ kernel void qsa_rope(device float *x,device const float *gamma,device float *y,
     y[lane+32]=a*sin(angle)+b*cos(angle);
     for(uint j=64+lane;j<d;j+=32) y[j]=x[j]*s*gamma[j];
 }
-inline void qsa_append(float v,device QsaBlock *cache,uint row,uint lane) {
+inline half qsa_restore(char code,half scale) {
+    return half(code)*scale;
+}
+inline half qsa_append(float v,device QsaBlock *cache,uint row,uint lane) {
     // Retain each block's length, and choose the direction with the
     // lowest squared reconstruction error after rounding the stored scale.
     float peak=simd_max(abs(v)), norm=simd_sum(v*v);
@@ -288,6 +291,8 @@ inline void qsa_append(float v,device QsaBlock *cache,uint row,uint lane) {
     }
     if(!lane) cache[row].d=half(scale);
     cache[row].x[lane]=char(code);
+    // Cast through the actual storage types, including signed zero.
+    return qsa_restore(char(code),half(scale));
 }
 kernel void qsa_cache(device const float *x,device QsaBlock *cache,device half *prompt,
                       uint row [[threadgroup_position_in_grid]],uint lane [[thread_index_in_simdgroup]]) {
@@ -295,14 +300,19 @@ kernel void qsa_cache(device const float *x,device QsaBlock *cache,device half *
     prompt[row*32+lane]=half(v);
     qsa_append(v,cache,row,lane);
 }
+kernel void qsa_cache_self(device const float *x,device QsaBlock *cache,device half *prompt,
+                           uint row [[threadgroup_position_in_grid]],uint lane [[thread_index_in_simdgroup]]) {
+    uint i=row*32+lane;
+    // Write reconstructed FP16 directly to QSA scratch once per element.
+    prompt[i]=qsa_append(x[i],cache,row,lane);
+}
 kernel void qsa_gate(device float *y,device const float *full,uint i [[thread_position_in_grid]]) {
     y[i]*=logistic(full[i/256*512+256+i%256]);
 }
-// Prior rows use the same Q8 reconstruction as step attention. New
-// rows retain their projected FP16 operands until the end of this pass.
+// Reconstruct prior rows using the same arithmetic as qsa_cache_self.
 kernel void qsa_prefix(device const QsaBlock *cache,device half *prompt,
                        uint i [[thread_position_in_grid]]) {
-    prompt[i]=half(cache[i/32].x[i%32])*cache[i/32].d;
+    prompt[i]=qsa_restore(cache[i/32].x[i%32],cache[i/32].d);
 }
 
 // Read the partial pool before updating the circular raw-key history.
@@ -433,12 +443,9 @@ template [[host_name("qsa_indices")]] kernel void qsa_indices<16>(
 template [[host_name("qsa_indices_long")]] kernel void qsa_indices<24>(
     device const float4 *,device const half4 *,device uint *,device uint *,constant uint &,uint,uint);
 
-#ifdef M3_LAB
 // 8192 pools exactly fill the dead wide slice (8192 uints per row).
 template [[host_name("qsa_indices_32k")]] kernel void qsa_indices<32>(
     device const float4 *,device const half4 *,device uint *,device uint *,constant uint &,uint,uint);
-
-#endif
 
 // Two independent Q8_0 projections with the same 2048-wide input.
 // Fold the second set of 512 output channels into the dispatch X axis.
