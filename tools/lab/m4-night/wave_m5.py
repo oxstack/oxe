@@ -33,6 +33,10 @@ trait Store {
 
 def cases(arm):
     standard = live.prepare()
+    if arm in ("repeat-main", "repeat-auto", "repeat-q8"):
+        for _ in range(5):
+            yield "4k", *standard["4k"], False
+        return
     if arm == "q8":
         yield "4k", *standard["4k"], False
         yield from long_cases(include_segment=True)
@@ -76,19 +80,25 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for key in ("binary", "model", "out"):
         parser.add_argument(key, type=Path)
-    parser.add_argument("arms", nargs="+", choices=["main", "auto", "ple", "head", "tools", "q8"])
+    drafts = {"escape": "OXE_TOOL_ESCAPE_SAM", "schema": "OXE_TOOL_SCHEMA_SPEC",
+              "oracle": "OXE_COMPILER_ORACLE"}
+    parser.add_argument("arms", nargs="+", choices=[
+        "main", "auto", "ple", "head", "tools", "q8", *drafts,
+        "repeat-main", "repeat-auto", "repeat-q8"])
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     for arm in args.arms:
         flags = {}
-        if arm in ("ple", "head", "tools"):
+        if arm in ("ple", "head", "tools", *drafts):
             flags["OXE_METAL_PLE_ASYNC_L0"] = "1"
             flags["OXE_METAL_HEAD_EARLY_STOP"] = str(int(arm == "head"))
-        if arm == "q8":
+        if arm in ("q8", "repeat-q8"):
             flags.update(OXE_METAL_KV_Q8_SELF="1", OXE_METAL_LONG_CHAIN_SEGMENT="1",
                          OXE_TURN_STATE_LADDER="1")
         if arm == "tools":
-            flags.update(OXE_COMPILER_ORACLE="1", OXE_TOOL_ESCAPE_SAM="1", OXE_TOOL_SCHEMA_SPEC="1")
+            flags.update(dict.fromkeys(drafts.values(), "1"))
+        elif arm in drafts:
+            flags[drafts[arm]] = "1"
         result = bench.run(args, arm, False, flags=flags, prepare=cases, measure_case=measure)
         (args.out / (arm+".json")).write_text(json.dumps(result, indent=2)+"\n")
         if arm == "auto":
