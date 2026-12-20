@@ -227,13 +227,8 @@ impl Nano {
             logits: vec![],
         })
     }
-}
-impl Nano {
-    fn burst(
-        &mut self,
-        token: u32,
-        proposal: Option<&[u32]>,
-    ) -> Result<Option<(Vec<u32>, Vec<Vec<f32>>)>> {
+
+    fn burst(&mut self, token: u32, proposal: Option<&[u32]>) -> Result<(Vec<u32>, Vec<Vec<f32>>)> {
         let base = self.n_past();
         let gate = self.inner.row_gate();
         let mut draft = proposal.map_or_else(
@@ -284,9 +279,10 @@ impl Nano {
                 }
             });
         }
-        Ok(Some((extra, rows)))
+        Ok((extra, rows))
     }
 }
+
 impl Engine for Nano {
     type Snapshot = nemoexp::Snapshot;
     #[cfg(feature = "npu-prefill")]
@@ -473,7 +469,7 @@ impl Engine for Nano {
         self.inner.counters()
     }
     fn decode_spec(&mut self, token: u32) -> Result<Option<(Vec<u32>, Vec<Vec<f32>>)>> {
-        self.burst(token, None)
+        self.burst(token, None).map(Some)
     }
     fn linear_capable(&self) -> bool {
         self.max_depth > 0
@@ -488,9 +484,7 @@ impl Engine for Nano {
             return Ok(None);
         }
         let end = block.len().min(self.depth + 1);
-        let Some((extra, mut rows)) = self.burst(block[0], Some(&block[1..end]))? else {
-            return Ok(None);
-        };
+        let (extra, mut rows) = self.burst(block[0], Some(&block[1..end]))?;
         let winners = rows.iter().map(|row| Top1::from_row(row).token).collect();
         if !retain {
             for row in rows.drain(..) {
