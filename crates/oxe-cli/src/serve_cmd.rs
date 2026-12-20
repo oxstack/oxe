@@ -2295,6 +2295,9 @@ impl Host {
             "OXN_ATTENDED",
             "FASTRPC_LIB",
             "DSP_LIBRARY_PATH",
+            "OXE_METAL_LONG_CHAIN_SEGMENT",
+            "OXE_TURN_STATE_LADDER",
+            "OXE_TURN_STATE_LADDER_MB",
             "OXE_FAIR_QUANTUM_MS",
             "OXE_NEMO_DENSE_QUANT",
             "OXE_NEMO_LAST_LAYER_TAIL",
@@ -4015,8 +4018,11 @@ margin_bytes = 1
     }
 
     #[test]
-    fn forwards_nano_hmx_switches_to_supervised_children() {
+    fn forwards_nano_hmx_and_qwen4_metal_switches_to_supervised_children() {
         let ambient = std::collections::BTreeMap::from([
+            ("OXE_METAL_LONG_CHAIN_SEGMENT", "1"),
+            ("OXE_TURN_STATE_LADDER", "1"),
+            ("OXE_TURN_STATE_LADDER_MB", "256"),
             ("OXE_NEMO_HMX_WIDE_KBLK", "1"),
             ("OXE_NEMO_HMX_2PASS", "1"),
             ("OXE_NEMO_MIXER_TILE", "1024"),

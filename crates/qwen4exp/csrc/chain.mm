@@ -25,6 +25,7 @@ struct Chain {
     id<MTLLibrary> lib;
     std::map<std::string,id<MTLComputePipelineState>> pipes;
     Buffer scratch[25]={};
+    Buffer history[40]={}, carry[40]={};
     explicit Chain(bool step=false) {
         const char *source = step ?
 #include "step_source.h"
@@ -83,6 +84,16 @@ extern "C" unsigned fg_metal_chain_limit() {
         if(!long_enabled(opt)) return 6144u;
         @autoreleasepool {
             auto dev=MTLCreateSystemDefaultDevice();
+#if M3_LAB
+            auto enabled=[](const char *name) {
+                const char *s=std::getenv(name);
+                return s && long_enabled(s);
+            };
+            // 32K logical positions, never more than 16K activations.
+            if(dev.recommendedMaxWorkingSetSize>=(35ull<<30) &&
+               (enabled("OXE_METAL_LONG_CHAIN_SEGMENT") || enabled("OXE_TURN_STATE_LADDER")))
+                return 32768u;
+#endif
             return chain_rows(opt,dev.recommendedMaxWorkingSetSize);
         }
     }();
@@ -109,6 +120,8 @@ extern "C" void fg_metal_chain_release() {
         auto &hybrid=qwen_scratch();
         std::scoped_lock guard(chain.lock,hybrid.lock);
         for(auto &b:chain.scratch) b=nil;
+        for(auto &b:chain.history) b=nil;
+        for(auto &b:chain.carry) b=nil;
         for(auto &b:hybrid.buffers) b=nil;
     }
 }
@@ -216,6 +229,7 @@ extern "C" bool fg_metal_chain(RecurrentLayer *layers,unsigned count,unsigned ro
         std::lock_guard guard(chain.lock);
         auto dev=chain.dev;
         if (!chain.lib || rows<(base ? 24u : 128u) || rows>fg_metal_chain_limit() ||
+            (fg_metal_chain_limit()==32768 && rows>16384) ||
             base>fg_metal_chain_limit()-rows || count!=40 || !ple ||
             !dev.hasUnifiedMemory || dev.recommendedMaxWorkingSetSize<(28ull<<30) ||
             skip>=rows || ntaps>8 || (ntaps && !tapData)) return false;
@@ -226,13 +240,13 @@ extern "C" bool fg_metal_chain(RecurrentLayer *layers,unsigned count,unsigned ro
             if(next>=25 || words>(192ull<<20) || words>dev.maxBufferLength/4) { ok=false; return nil; }
             auto &b=chain.scratch[next++];
             if(b && b.length>=words*4) return b;
-            // Reuse small panels, but keep growth beyond 4K local to this
+            // Outside the segmented lab, keep growth beyond 4K local to this
             // submission. Drop the undersized buffer before allocating its
             // replacement so the long path needs no extra working set.
             b=nil;
             auto buf=[dev newBufferWithLength:words*4 options:MTLResourceStorageModeShared];
             if(!buf) ok=false;
-            if(rows<=4096) b=buf;
+            if(rows<=4096 || fg_metal_chain_limit()==32768) b=buf;
             return buf;
         };
         // The hyper-connection norm dies at hc_mix. During attention its
@@ -423,7 +437,7 @@ extern "C" bool fg_metal_chain(RecurrentLayer *layers,unsigned count,unsigned ro
                 start("qsa_pool_store",{low,advance(pk,base/4*256)});flat(pools*128);
                 dense(a.iq,mixed,low);
                 rope(low,a.iq_norm,up,128,4,128,1);
-                start(total>16384 ? "qsa_indices_long" : "qsa_indices",{up,pk,proj,wide});
+                start(total>24576 ? "qsa_indices_32k" : total>16384 ? "qsa_indices_long" : "qsa_indices",{up,pk,proj,wide});
                 [enc setBytes:&base length:4 atIndex:4]; send(rows,1,256);
                 if(base) {
                     start("qsa_prefix",{kc,k}); flat(base*512);
@@ -451,9 +465,19 @@ extern "C" bool fg_metal_chain(RecurrentLayer *layers,unsigned count,unsigned ro
                     if(!enc) return false;
                 }
                 dense(a.qkv,mixed,wide);
-                history[l]=[dev newBufferWithLength:24576*4 options:MTLResourceStorageModeShared];
+                // Only cache owned scratch. Borrowed graph views cannot
+                // survive a context change. Each submission reloads its own
+                // history and GDN bank before dispatch, under chain.lock.
+                const bool reuse=fg_metal_chain_limit()==32768;
+                history[l]=reuse ? chain.history[l] : nil;
+                if(!history[l]) history[l]=[dev newBufferWithLength:24576*4 options:MTLResourceStorageModeShared];
+                if(reuse) chain.history[l]=history[l];
                 state[l]=qwen_scratch().borrow(dev,a.state,524288*4);
-                if(!state[l]) state[l]=[dev newBufferWithLength:524288*4 options:MTLResourceStorageModeShared];
+                if(!state[l]) {
+                    state[l]=reuse ? chain.carry[l] : nil;
+                    if(!state[l]) state[l]=[dev newBufferWithLength:524288*4 options:MTLResourceStorageModeShared];
+                    if(reuse) chain.carry[l]=state[l];
+                }
                 if(!history[l] || !state[l]) { [enc endEncoding]; return false; }
                 if(base) {
                     memcpy(history[l].contents,a.history->data,24576*4);
@@ -590,6 +614,10 @@ extern "C" bool fg_metal_chain(RecurrentLayer *layers,unsigned count,unsigned ro
         }
         if(ntaps && tapData!=taps.contents)
             memcpy(tapData,taps.contents,tapWords*sizeof(float));
+        if(fg_metal_chain_limit()==32768) {
+            static unsigned long long segments=0; // protected by chain.lock
+            fprintf(stderr,"metal_long_chain_segments=%llu\n",++segments);
+        }
         fprintf(stderr,"Qwen4 Metal chain layers=%u rows=%u base=%u gpu_ms=%.3f\n",
                 count,rows,base,(cmd.GPUEndTime-cmd.GPUStartTime)*1000);
         return true;

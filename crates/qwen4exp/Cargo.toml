@@ -26,6 +26,7 @@ tempfile = "3"
 lz4_flex = { version = "0.14.2", default-features = false, features = ["safe-encode", "safe-decode", "std"] }
 
 [features]
+m3-lab = []
 # Offline v2 packing only. Allocate trellis searches by down-column energy.
 stq-fisher = []
 hyperdrive = ["dep:model", "npu-prefill"]
