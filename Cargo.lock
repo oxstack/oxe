@@ -2847,6 +2847,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxq2h"
+version = "0.9.3"
+dependencies = [
+ "cc",
+ "crc32fast",
+ "half",
+]
+
+[[package]]
 name = "oxw"
 version = "0.9.3"
 dependencies = [
