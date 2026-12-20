@@ -286,6 +286,7 @@ fn graph_object(
         println!("cargo:rustc-cfg=qsa_asm");
         graph_cc
             .define("FG_WAVE8", None)
+            .file(csrc.join("mtp_q45.S"))
             .file(csrc.join("wave11_prefill.S"))
             .file(csrc.join("wave8.S"))
             .file(csrc.join("wave9.S"))
@@ -363,6 +364,7 @@ fn graph_object(
     // localization, independently of which server features consume the graph.
     let required = [
         "pf_wave11_v4",
+        "fg_mtp_q45",
         "fg_w8_qk",
         "fg_w8_pv",
         "fg_w8_gdn",
