@@ -53,7 +53,9 @@ pub fn run(usage: &str) {
     }
     let env: Vec<(String, String)> = std::env::vars_os()
         .filter_map(|(k, v)| Some((k.into_string().ok()?, v.to_string_lossy().into_owned())))
-        .filter(|(k, _)| k.starts_with("OXE_"))
+        .filter(|(k, _)| {
+            k.starts_with("OXE_") || (k.starts_with("OXN_") && KNOWN.iter().any(|(n, _)| n == k))
+        })
         .collect();
     let rep = check_env(&env);
     for w in &rep.warnings {
@@ -279,6 +281,11 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_NEMO_VTCM_DRAFTER", VTCM_PACK),
     ("OXE_QWEN4_VTCM_DRAFTER", VTCM_PACK),
     ("OXE_NEMO_HMX_DSA", Kind::Bool01),
+    ("OXE_NEMO_MAX_BATCH", Kind::Uint(1, 8)),
+    ("OXE_NEMO_EXPERT_RENDEZVOUS", Kind::Bool01),
+    ("OXE_QWEN4_HYBRID_COHORT", Kind::Bool01),
+    ("OXE_EXPERT_RENDEZVOUS", Kind::Bool01),
+    ("OXE_COHORT_KV_HYBRID", Kind::Bool01),
     ("OXN_NEMO_GDP_HVX", Kind::Word(&["off", "auto", "on"])),
     ("OXE_NEMO_SPIN_POOL", Kind::Bool01),
     ("OXE_NEMO_METAL", Kind::Word(&["off", "auto", "on"])),
@@ -289,7 +296,7 @@ const KNOWN: &[(&str, Kind)] = &[
         Kind::Uint(0, usize::MAX as u64),
     ),
     ("OXE_NEMO_W1_SIGMA_PRUNE", Kind::NonnegativeF32),
-    ("OXE_NEMO_REGISTERED_IO", Kind::Bool01),
+    ("OXE_NEMO_REGISTERED_IO", Kind::Word(&["0", "1", "auto"])),
     ("OXE_NEMO_GDP_PREFIX", Kind::Bool01),
     (
         "OXE_NEMO_DRAFT_RESIDENT_K",
@@ -332,6 +339,7 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_NEMO_HMX_2PASS", Kind::Word(&["0", "1"])),
     ("OXE_NEMO_MIXER_TILE", Kind::Word(&["512", "1024"])),
     ("OXE_NEMO_HMX_EXPERTS", Kind::Word(&["0", "1"])),
+    ("OXN_NEMO_MXFP4_HMX", Kind::Word(&["off", "auto", "on"])),
     ("OXE_NEMO_HMX_EXPERT_MIN_ROWS", Kind::Uint(64, u64::MAX)),
     ("OXE_NEMO_HMX_EXPERT_FRAC", Kind::Uint(1, 100)),
     ("OXE_NEMO_DRAFT_CONF", MTP_CONFIDENCE),
@@ -955,6 +963,12 @@ fn nano_accelerator_settings() {
     for v in ["", "2", "true", " 1"] {
         assert_eq!(check("OXE_NEMO_HMX_DSA", v), 1)
     }
+    for v in ["", "off", "auto", "on"] {
+        assert_eq!(check("OXN_NEMO_MXFP4_HMX", v), 0)
+    }
+    for v in ["0", "1", "true", "invalid"] {
+        assert_eq!(check("OXN_NEMO_MXFP4_HMX", v), 1)
+    }
     for v in ["off", "auto", "on"] {
         assert_eq!(check("OXN_NEMO_GDP_HVX", v), 0)
     }
@@ -1067,6 +1081,15 @@ fn stq_path_is_syntax_checked_without_opening_weights() {
 }
 
 #[test]
+fn nano_registered_io_mode() {
+    let check = |v: &str| check_env(&[("OXE_NEMO_REGISTERED_IO".into(), v.into())]);
+    for mode in ["auto", "1", "0"] {
+        assert!(check(mode).errors.is_empty());
+    }
+    assert_eq!(check("2").errors.len(), 1);
+}
+
+#[test]
 fn nano_coarse2_and_quantum_fork_modes() {
     for key in ["OXE_NEMO_MTP_COARSE2", "OXE_QUANTUM_FORK"] {
         let check = |v: &str| check_env(&[(key.into(), v.into())]);
@@ -1109,5 +1132,21 @@ fn adaptive_and_rewind_settings() {
     }
     for (n, ok) in [("0", true), ("2048", true), ("2049", false), ("-1", false)] {
         assert_eq!(valid("OXE_HOT_REWIND_RING_MB", n), ok);
+    }
+}
+
+#[test]
+fn nano_cohort_flags() {
+    for key in [
+        "OXE_NEMO_EXPERT_RENDEZVOUS",
+        "OXE_QWEN4_HYBRID_COHORT",
+        "OXE_EXPERT_RENDEZVOUS",
+        "OXE_COHORT_KV_HYBRID",
+    ] {
+        for value in ["0", "1"] {
+            let report = check_env(&[(key.into(), value.into())]);
+            assert!(report.errors.is_empty() && report.warnings.is_empty());
+        }
+        assert_eq!(check_env(&[(key.into(), "auto".into())]).errors.len(), 1);
     }
 }

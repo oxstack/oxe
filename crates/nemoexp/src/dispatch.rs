@@ -1,7 +1,15 @@
 //! The decode coordinator owns worker zero. Creating and dropping the team
 //! on that thread keeps sched's affinity changes off the calling thread.
 use rayon::prelude::*;
-use std::{cell::OnceCell, sync::Mutex};
+use std::cell::{OnceCell, UnsafeCell};
+
+#[repr(align(128))]
+struct Slot<T>(UnsafeCell<Option<T>>);
+
+// SAFETY: `Slot` is private to `run`, initialized before `pool.run` publishes the
+// epoch with SeqCst, indexed strictly by unique `ctx.tid` once per `pool.run`,
+// and dropped only after the `pool.run` join barrier completes.
+unsafe impl<T: Send> Sync for Slot<T> {}
 
 thread_local! {
     static TEAM: OnceCell<sched::Pool> = const { OnceCell::new() };
@@ -29,6 +37,8 @@ fn split<T: Send, U: Send>(
 ) {
     if pool.nthreads() <= 8 {
         run::<8, _, _>(pool, a, b, widths, f);
+    } else if pool.nthreads() <= 16 {
+        run::<16, _, _>(pool, a, b, widths, f);
     } else {
         run::<64, _, _>(pool, a, b, widths, f);
     }
@@ -51,10 +61,16 @@ fn run<const N: usize, T: Send, U: Send>(
     let mut left = a.chunks_mut(wa * per);
     let mut right = b.chunks_mut((wb * per).max(1));
     let parts: [_; N] = std::array::from_fn(|_| {
-        Mutex::new(left.next().map(|s| (s, right.next().unwrap_or_default())))
+        Slot(UnsafeCell::new(
+            left.next().map(|s| (s, right.next().unwrap_or_default())),
+        ))
     });
     pool.run(|ctx| {
-        if let Some((x, y)) = parts[ctx.tid].lock().unwrap().take() {
+        // SAFETY: `sched::Pool::run` invokes each unique `tid` in `0..n`
+        // (`n <= N`) once per run after the SeqCst epoch publish and joins
+        // all workers at the barrier before `parts` is dropped.
+        let taken = unsafe { (*parts[ctx.tid].0.get()).take() };
+        if let Some((x, y)) = taken {
             let mut right = y.chunks_mut(wb.max(1));
             for (i, dst) in x.chunks_mut(wa).enumerate() {
                 f(ctx.tid * per + i, dst, right.next().unwrap_or_default());
@@ -128,4 +144,50 @@ pub fn normalize(rows: &mut crate::Batch, f: impl Fn(&mut [f32]) + Sync) {
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slot_is_128_byte_aligned_and_dispatches_exact_ranges() {
+        assert_eq!(std::mem::align_of::<Slot<(&mut [u32], &mut [u32])>>(), 128);
+        assert!(std::mem::size_of::<Slot<(&mut [u32], &mut [u32])>>() >= 128);
+        let mut cpus = sched::online_allowed_cpus();
+        cpus.truncate(8);
+        std::thread::spawn(move || {
+            start(&cpus).unwrap();
+            for len in [0usize, 1, 2, 7, 8, 9, 17, 63, 64, 131] {
+                let mut a = vec![0usize; len];
+                chunks(&mut a, 3, 1, |i, dst| {
+                    for (j, x) in dst.iter_mut().enumerate() {
+                        *x = i * 100 + j + 1;
+                    }
+                });
+                for (idx, &v) in a.iter().enumerate() {
+                    assert_eq!(v, (idx / 3) * 100 + (idx % 3) + 1);
+                }
+                let mut b = vec![0usize; len];
+                let mut c = vec![0usize; len];
+                chunks_pair(&mut b, &mut c, (3, 3), 1, |i, x, y| {
+                    for j in 0..x.len() {
+                        x[j] = i * 10 + j + 1;
+                        y[j] = i * 100 + j + 2;
+                    }
+                });
+                for idx in 0..len {
+                    assert_eq!(b[idx], (idx / 3) * 10 + (idx % 3) + 1);
+                    assert_eq!(c[idx], (idx / 3) * 100 + (idx % 3) + 2);
+                }
+            }
+            let mut rows: crate::Batch = (0..7).map(|i| vec![i as f32; 4]).collect();
+            normalize(&mut rows, |r| r.iter_mut().for_each(|v| *v = *v * 2. + 1.));
+            for (i, r) in rows.iter().enumerate() {
+                assert!(r.iter().all(|&v| v == i as f32 * 2. + 1.));
+            }
+        })
+        .join()
+        .unwrap();
+    }
 }

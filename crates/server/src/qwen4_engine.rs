@@ -2701,6 +2701,22 @@ fn walk_candidates(
         if error.is_some() {
             return 0;
         }
+        // Keep one masked slot so k < row.len() even at a power-of-two
+        // cutoff. Equal logits are already in ascending token-ID order.
+        let mut scores = [f32::NEG_INFINITY; 65];
+        let mut ids = [0; 64];
+        let k = ctx.verify_compact(lane, scores.first_chunk_mut().unwrap(), &mut ids);
+        if k > 0 {
+            let draft = point
+                .and_then(|id| ids[..k].iter().position(|&x| x == id))
+                .map(|i| i as u32);
+            let selected = draw(lane, &scores[..=k], draft) as usize;
+            if selected >= k {
+                error = Some("invalid compact sample index".into());
+                return 0;
+            }
+            return ids[selected];
+        }
         if let Err(e) = ctx.verify_candidate_row(lane, scratch) {
             error = Some(e);
             return 0;
@@ -4289,7 +4305,17 @@ impl Qwen4Engine {
         &mut self,
         tokens: &[u32],
         quiet: bool,
+        winner: Option<&mut u32>,
+    ) -> Result<()> {
+        self.run_passes(tokens, quiet, winner, 0)
+    }
+
+    fn run_passes(
+        &mut self,
+        tokens: &[u32],
+        quiet: bool,
         mut winner: Option<&mut u32>,
+        rank: i32,
     ) -> Result<()> {
         // Pause the shared idle worker for prefill as well as single-token decode.
         let bank = self.vdraft.as_ref().and_then(|d| d.bank.clone());
@@ -4339,6 +4365,7 @@ impl Qwen4Engine {
                 pass,
                 quiet || !last,
                 if last { winner.take() } else { None },
+                rank,
             )
         });
         if let Some(options) = profile {
@@ -4358,6 +4385,7 @@ impl Qwen4Engine {
         tokens: &[u32],
         quiet: bool,
         mut winner: Option<&mut u32>,
+        rank: i32,
     ) -> Result<()> {
         if let Some(d) = &mut self.vdraft {
             d.settle(self.ctx.pos());
@@ -4418,7 +4446,12 @@ impl Qwen4Engine {
                     let n_vocab = self.logits.len();
                     self.spec_lbuf.resize(n_vocab, 0.0);
                     let tv = std::time::Instant::now();
-                    if let Some(out) = winner {
+                    if rank > 0 {
+                        self.ctx
+                            .verify_topk(&ids, None, n_threads, rank, hidden)
+                            .map_err(EngineError)?;
+                        self.logits_dirty_row = Some(0);
+                    } else if let Some(out) = winner {
                         let mut am = [-1];
                         self.ctx
                             .verify_argmax(&ids, n_threads, &mut am, hidden)
@@ -4476,7 +4509,16 @@ impl Qwen4Engine {
                 .map_err(EngineError)?;
         } else {
             let tv = std::time::Instant::now();
-            if let Some(out) = winner.as_deref_mut() {
+            if rank > 0 {
+                // Width-one verification uses the same resident step as plain
+                // decode. Commit the anchor before returning its sample.
+                self.spec_hbuf.resize(self.ctx.h_dim(), 0.);
+                self.ctx
+                    .verify_topk(&ids, None, n_threads, rank, &mut self.spec_hbuf)
+                    .map_err(EngineError)?;
+                self.ctx.commit(1).map_err(EngineError)?;
+                self.logits_dirty_row = Some(0);
+            } else if let Some(out) = winner.as_deref_mut() {
                 if let Some(id) = self
                     .ctx
                     .decode_head_argmax(ids[0], n_threads, &mut self.logits)
@@ -5914,6 +5956,16 @@ impl Qwen4Engine {
             return Ok(None);
         }
         let rank = if !retain_logits
+            && (1..=64).contains(&rank)
+            && !self.is_fast_mode_active()
+            && cfg!(target_os = "macos")
+            && self.use_metal_steps()
+            && std::env::var("OXE_METAL_TOPK").as_deref() == Ok("1")
+        {
+            // Request a superset supported by the ranked graph. The sampler
+            // applies the original k before top-p and temperature.
+            (rank as u32).next_power_of_two().max(8) as i32
+        } else if !retain_logits
             && matches!(rank, 8 | 16 | 32 | 64)
             && !self.is_fast_mode_active()
             && std::env::var("OXE_PLANE_V2").as_deref() == Ok("1")
@@ -7463,6 +7515,42 @@ impl Engine for Qwen4Engine {
             df.copy_survivals.reset();
             df.hot_vocab.reset();
         }
+    }
+    fn decode_sample_compact(
+        &mut self,
+        token: u32,
+        sampler: &mut crate::sampling::Sampler,
+    ) -> Result<Option<u32>> {
+        let k = sampler.p.top_k;
+        if !cfg!(target_os = "macos")
+            || !(1..=64).contains(&k)
+            || sampler.p.temperature <= 0.
+            || sampler.p.adjusts_logits()
+            || self.is_fast_mode_active()
+            || !self.use_metal_steps()
+            || self.dflash2.is_some()
+            || self.vdraft.is_some()
+            || self.extent.is_some()
+            || std::env::var("OXE_METAL_TOPK").as_deref() != Ok("1")
+        {
+            return Ok(None);
+        }
+        let rank = (k as u32).next_power_of_two().max(8) as i32;
+        self.run_passes(&[token], false, None, rank)?;
+        let mut scores = [f32::NEG_INFINITY; 65];
+        let mut ids = [0; 64];
+        let n = self
+            .ctx
+            .verify_compact(0, scores.first_chunk_mut().unwrap(), &mut ids);
+        if n == 0 {
+            self.materialize_logits()?;
+            return Ok(Some(sampler.sample(&self.logits)));
+        }
+        let index = sampler.sample(&scores[..=n]) as usize;
+        if index >= n {
+            return Err(EngineError("invalid compact sample index".into()));
+        }
+        Ok(Some(ids[index]))
     }
     fn decode_argmax(&mut self, token: u32) -> Result<u32> {
         if self.vdraft.as_ref().is_some_and(|d| d.enabled()) || !self._model.plane_head_eligible() {

@@ -333,5 +333,52 @@ pub(crate) fn dense(
 #[cfg(test)]
 pub(crate) static DISPATCHES: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
+pub(crate) fn gdp_wy(
+    state: &mut [f32],
+    out: &mut [f32],
+    mixed: &[f32],
+    alpha: &Batch,
+    beta: &Batch,
+) -> bool {
+    let t = alpha.len();
+    if !(1..=4096).contains(&t)
+        || beta.len() != t
+        || mixed.len() != t * 16896
+        || state.len() != 24 * 128 * 64
+        || out.len() != t * 24 * 64
+        || !enabled()
+    {
+        return false;
+    }
+    let mut ab = Vec::with_capacity(t * 96);
+    for (a, b) in alpha.iter().zip(beta) {
+        if a.len() != 24 || b.len() != 72 {
+            return false;
+        }
+        ab.extend_from_slice(a);
+        ab.extend_from_slice(b);
+    }
+    unsafe extern "C" {
+        fn nemo_metal_gdp(
+            x: *const f32,
+            ab: *const f32,
+            state: *mut f32,
+            out: *mut f32,
+            t: u32,
+        ) -> bool;
+    }
+    // SAFETY: fixed Nano spans checked above, t <= 4096, exclusive outputs,
+    // and all Metal work completes before returning to the caller.
+    unsafe {
+        nemo_metal_gdp(
+            mixed.as_ptr(),
+            ab.as_ptr(),
+            state.as_mut_ptr(),
+            out.as_mut_ptr(),
+            t as u32,
+        )
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests;

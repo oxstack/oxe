@@ -368,7 +368,7 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
         }
         // Verify final and partial stripes, ties across SIMD groups,
         // watched logits and non-multiple-of-8192 vocabulary length.
-        {
+        for(unsigned k : {8u,16u,32u,64u}) {
             constexpr unsigned width=248320,rows=4;
             auto x=buffer(rows*width),partial=buffer(rows*256);
             auto ids=buffer(rows),tokens=buffer(rows),watch=buffer(rows);
@@ -377,6 +377,10 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
             for(unsigned i=0;i<rows*width;++i) data[i]=-float(i%100+1);
             for(unsigned t=0;t<rows;++t) input[t]=t*57;
             data[width-1]=1;
+            data[3]=-0.f;
+            data[7]=0.f;
+            // A whole top-64 in one stripe, including 22 in one lane.
+            for(unsigned j=0;j<64;++j) data[width+32+j%3+(j/3)*8192]=float(j+3);
             data[width+256]=data[width+8192]=2;
             data[2*width+8192]=data[2*width+32]=3;
             std::fill(data+3*width,data+4*width,-1.f);
@@ -401,12 +405,32 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
             [enc setBytes:dims length:8 atIndex:4];
             [enc setBuffer:partial offset:0 atIndex:5];
             [enc dispatchThreadgroups:MTLSizeMake(rows,1,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
+            auto lists=buffer(rows*256*k*2), hits=buffer(rows*k*2);
+            bind(@"step_topk_stripe");
+            [enc setBuffer:lists offset:0 atIndex:1];
+            [enc setBytes:&k length:4 atIndex:2];
+            [enc dispatchThreadgroups:MTLSizeMake(256,rows,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+            bind(@"step_topk_merge");
+            [enc setBuffer:lists offset:0 atIndex:0];
+            [enc setBuffer:hits offset:0 atIndex:1];
+            [enc dispatchThreadgroups:MTLSizeMake(rows,1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
             [enc endEncoding];
             [cmd commit];
             [cmd waitUntilCompleted];
             assert(cmd.status==MTLCommandBufferStatusCompleted);
             for(unsigned t=0;t<rows;++t) {
                 auto row=data+t*width;
+                std::vector<unsigned> order(width);
+                for(unsigned i=0;i<width;++i) order[i]=i;
+                std::partial_sort(order.begin(),order.begin()+k,order.end(),[&](unsigned a,unsigned b) {
+                    if(row[a]==row[b] && std::signbit(row[a])!=std::signbit(row[b]))
+                        return !std::signbit(row[a]);
+                    return row[a]==row[b] ? a<b : row[a]>row[b];
+                });
+                for(unsigned i=0;i<k;++i) {
+                    auto hit=static_cast<unsigned *>(hits.contents)+2*(t*k+i);
+                    assert(hit[1]==order[i] && !memcmp(hit,row+order[i],4));
+                }
                 assert(static_cast<unsigned *>(ids.contents)[t]==std::max_element(row,row+width)-row);
                 assert(static_cast<float *>(watch.contents)[t]==(t+1<rows ? row[input[t+1]] : -INFINITY));
             }
@@ -577,6 +601,20 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
             }
             for(unsigned j=0;j<n%4;++j) { ++count; assert(ids[count]==4*pools+j); }
             assert(ids[0]==count);
+        }
+        // Exhaust the tie budget one lane before a SIMD boundary.
+        // A late winner in a partial group must displace the 512th zero,
+        // and the masked lanes must not participate in the zero tie.
+        {
+            constexpr unsigned pools=545;
+            memset(pk.contents,0,pk.length);
+            keys[(pools-1)*128]=1;
+            run(@"step_indices",{q,pk,mask,scores,paths,pk},4*pools-1);
+            auto ids=static_cast<unsigned *>(mask.contents);
+            assert(ids[0]==2048);
+            for(unsigned i=0;i<2044;++i) assert(ids[1+i]==i);
+            for(unsigned j=0;j<4;++j) assert(ids[2045+j]==(pools-1)*4+j);
+            for(unsigned i=0;i<16384;++i) keys[128*i]=i%3==1 ? 2 : 1;
         }
         // A new high-scoring pool straddles the prefix and a fork.
         // Feed just the leaf's path to the selector. It must skip row 1
@@ -961,7 +999,8 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
                 for(auto b:{arena,down ? selected : q,result,tiles})
                     [enc setBuffer:b offset:0 atIndex:index++];
                 [enc setBytes:&bytes length:4 atIndex:index];
-                unsigned groups=width>=8 ? 4 : down && width==4 ? 2 : 1;
+                // Exercise the same SIMD widths as the indirect step dispatch.
+                unsigned groups=down && width==4 ? 2 : width>=2 ? 4 : 1;
                 [enc dispatchThreadgroups:MTLSizeMake(stride/2/groups,count,1)
                      threadsPerThreadgroup:MTLSizeMake(32*groups,1,1)];
                 [enc endEncoding];
@@ -979,6 +1018,6 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
         }
         puts("Q4_K, R4 and Q5_K routed tiles matched singleton execution");
         puts("11 hyperconnection and shared expert widths matched the unfused path");
-        puts("25 GDN replay widths, 7 QSA contexts and 15 indirect grids passed");
+        puts("25 GDN replay widths, 8 QSA contexts and 15 indirect grids passed");
     }
 }

@@ -1,6 +1,15 @@
 use std::time::Duration;
 #[derive(Default)]
 pub(crate) struct Stats {
+    pub rendezvous: bool,
+    pub rendezvous_batches: u64,
+    pub rendezvous_tokens: u64,
+    pub rendezvous_unique_experts: u64,
+    pub rendezvous_expert_reuses: u64,
+    pub rendezvous_weight_bytes_saved: u64,
+    pub cohort_hybrid_sessions: u64,
+    pub cohort_hybrid_shared_tokens: u64,
+    pub cohort_hybrid_kv_bytes_saved: u64,
     #[allow(clippy::type_complexity)]
     pub trace: Option<Vec<(u8, u16, u32, f32, bool)>>,
     pub hmx_experts: u64,
