@@ -493,6 +493,10 @@ impl<E: Engine> State<E> {
             "default_generation_settings": {"params": api::generation_settings(&GenParams { n_predict: self.default_max_tokens, ..GenParams::default() }), "n_ctx": self.n_ctx, "max_output_tokens": self.max_output_json()},
             "thinking_budget": self.tmpl.as_ref().is_some_and(|t| t.supports_thinking
                 && t.format.thinking_markers().iter().all(|m| self.tok.token_id(m).is_some())),
+            "hypic_attempts": crate::hypic::ATTEMPTS.load(Ordering::Relaxed),
+            "hypic_hits": crate::hypic::HITS.load(Ordering::Relaxed),
+            "hypic_tokens_saved": crate::hypic::SAVED.load(Ordering::Relaxed),
+            "hypic_drift_fallbacks": crate::hypic::FALLBACKS.load(Ordering::Relaxed),
             "quantum_fork_requests": self.quantum.requests.load(Ordering::Relaxed),
             "quantum_fork_branches": self.quantum.branches.load(Ordering::Relaxed),
             "quantum_fork_prefill_tokens_saved": self.quantum.saved.load(Ordering::Relaxed),
