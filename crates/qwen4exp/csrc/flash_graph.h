@@ -219,6 +219,9 @@ size_t fg_row_size(int32_t type, int64_t n);
 void fg_from_float(int32_t vec_dot_type, const float * x, void * y, int64_t n);
 void fg_vec_dot(int32_t type, int n, float * s, const void * x, const void * y);
 
+int fg_raw_expert_cols(int32_t type, int64_t k, const void *weights, size_t stride, size_t rows,
+                       const void *const *acts, float *const *out, size_t n);
+
 // i8mm repacked dense matmul callbacks (supplied by Rust from kernels-sys so liboxf_flash_graph.a
 // stays isolated from kernels-sys's vendored ggml symbols)
 typedef struct {
