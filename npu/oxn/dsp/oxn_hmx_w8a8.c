@@ -4322,15 +4322,17 @@ struct w8a8_hf_aux_job {
     uint32_t        Cb_sw;
     uint32_t        h_stride_tiles;
     int             ycol;
+    uint32_t        total_slots;
 };
 
 static __attribute__((noinline)) void oxn_hvx_w8a8_hf_aux_worker(void *arg, uint32_t tid, uint32_t nw) {
     const struct w8a8_hf_aux_job *j = (const struct w8a8_hf_aux_job *)arg;
+    const uint32_t stride = j->total_slots ? j->total_slots : nw;
     if (j->gu_src) {
         const uint32_t Ch = j->Cb_sw >> 1;
         const uint32_t R  = j->R_sw;
         const uint32_t total = Ch * R;
-        for (uint32_t idx = tid; idx < total; idx += nw) {
+        for (uint32_t idx = tid; idx < total; idx += stride) {
             const uint32_t p = idx / R;
             const uint32_t r = idx - p * R;
             const uint16_t *g_src = j->gu_src + ((size_t)(2u * p) * R + r) * OXN_TILE_ELMS;
@@ -4347,7 +4349,7 @@ static __attribute__((noinline)) void oxn_hvx_w8a8_hf_aux_worker(void *arg, uint
     if (j->dst_hf) {
         const size_t col_hf_elms = (size_t)j->nkb * j->nkt_blk * OXN_TILE_ELMS;
         const uint32_t kb_stride = j->Cb_u * j->wire;
-        for (uint32_t c = tid; c < j->Cb_u; c += nw) {
+        for (uint32_t c = tid; c < j->Cb_u; c += stride) {
             oxn_hvx_w8a8_hf_unpack_col(
                 j->dst_hf + (size_t)c * col_hf_elms,
                 j->bias_hf + (size_t)c * 64u,
@@ -4563,10 +4565,12 @@ found_plan:;
                 aj.gu_src = NULL;
                 const uint64_t d0 = w8a8_cycles();
                 if (use_pool) {
+                    aj.total_slots = t0_hvx ? prep_slots : pool->active_workers;
                     oxn_hvx_pool_submit(pool, oxn_hvx_w8a8_hf_aux_worker, &aj);
                     if (t0_hvx) oxn_hvx_w8a8_hf_aux_worker(&aj, pool->active_workers, prep_slots);
                     oxn_hvx_pool_wait(pool);
                 } else {
+                    aj.total_slots = 1u;
                     oxn_hvx_w8a8_hf_aux_worker(&aj, 0u, 1u);
                 }
                 st->deq_pcycles += w8a8_cycles() - d0;
@@ -4622,9 +4626,44 @@ found_plan:;
                     pend_yb = pyb; pend_c0 = pc0 >> 1; pend_Cb = pCb >> 1; pend_has_y = 1;
                 }
                 if (aj.dst_hf || aj.gu_src) {
+                    aj.total_slots = pool->active_workers;
                     oxn_hvx_pool_submit(pool, oxn_hvx_w8a8_hf_aux_worker, &aj);
                     aux_pending = 1;
                     submitted = 1;
+                }
+            } else if (need_prev_sw) {
+                const uint32_t pyb = (cb - 1u) & 1u;
+                const uint32_t pc0 = (cb - 1u) * C;
+                const uint32_t pCb = (not_ - pc0) < C ? (not_ - pc0) : C;
+                if (!local_y && y_val[pyb]) {
+                    st->wait_pcycles += w8a8_wait(dq, &popped, y_seq[pyb]);
+                    y_val[pyb] = 0;
+                }
+                memset(&aj, 0, sizeof(aj));
+                aj.gu_src = gu_buf[pyb];
+                aj.y_dst  = local_y
+                    ? (y_ddr + (ycol ? ((size_t)(pc0 >> 1) * nrt + r0) : ((size_t)r0 * not_out + (pc0 >> 1))) * OXN_TILE_ELMS)
+                    : y_buf[pyb];
+                aj.R_sw = Rb; aj.Cb_sw = pCb;
+                aj.h_stride_tiles = local_y ? not_out : (pCb >> 1);
+                aj.ycol = ycol;
+                const uint64_t d0 = w8a8_cycles();
+                if (use_pool) {
+                    aj.total_slots = t0_hvx ? prep_slots : pool->active_workers;
+                    oxn_hvx_pool_submit(pool, oxn_hvx_w8a8_hf_aux_worker, &aj);
+                    if (t0_hvx) oxn_hvx_w8a8_hf_aux_worker(&aj, pool->active_workers, prep_slots);
+                    oxn_hvx_pool_wait(pool);
+                } else {
+                    aj.total_slots = 1u;
+                    oxn_hvx_w8a8_hf_aux_worker(&aj, 0u, 1u);
+                }
+                st->deq_pcycles += w8a8_cycles() - d0;
+                if (!local_y) {
+                    const int rc = w8a8_push_y_block(dq, &pushed, &popped, y_ddr, y_buf[pyb],
+                                                     r0, Rb, pc0 >> 1, pCb >> 1, nrt, not_out, ycol, &st->wait_pcycles);
+                    if (rc) return rc;
+                    y_seq[pyb] = pushed - 1u;
+                    y_val[pyb] = 1;
                 }
             }
 
@@ -4696,10 +4735,12 @@ found_plan:;
             aj.ycol = ycol;
             const uint64_t d0 = w8a8_cycles();
             if (use_pool) {
+                aj.total_slots = t0_hvx ? prep_slots : pool->active_workers;
                 oxn_hvx_pool_submit(pool, oxn_hvx_w8a8_hf_aux_worker, &aj);
                 if (t0_hvx) oxn_hvx_w8a8_hf_aux_worker(&aj, pool->active_workers, prep_slots);
                 oxn_hvx_pool_wait(pool);
             } else {
+                aj.total_slots = 1u;
                 oxn_hvx_w8a8_hf_aux_worker(&aj, 0u, 1u);
             }
             st->deq_pcycles += w8a8_cycles() - d0;
