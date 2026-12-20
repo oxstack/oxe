@@ -94,6 +94,7 @@ mod tests_thinking_budget;
 
 pub mod json_ff;
 mod thinking_budget;
+mod tool_sam;
 
 pub mod images;
 pub mod realtime;

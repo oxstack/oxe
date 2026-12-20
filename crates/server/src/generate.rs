@@ -13,6 +13,8 @@ use tokenizer::{StreamDecoder, Token, Tokenizer};
 
 #[derive(Clone, Debug)]
 pub struct GenParams {
+    pub tool_templates: Option<std::sync::Arc<Vec<String>>>,
+    pub tool_escape_sam: bool,
     /// Request a committed-token digest, optionally with an isolated plain replay.
     pub exactness: bool,
     pub verify: bool,
@@ -298,6 +300,8 @@ impl Default for GenParams {
             tokenize_ms: 0.0,
             sam_scope: None,
             fast_mode: FastMode::Strict,
+            tool_templates: None,
+            tool_escape_sam: crate::tool_sam::escape_enabled(),
             json_schema: None,
             json_ff: crate::json_ff::fast_forward_enabled(),
         }
@@ -4329,6 +4333,7 @@ impl<E: Engine> Worker<E> {
             } else {
                 None
             },
+            tool_sam: None,
             triple,
             cur_depth: usize::MAX, // depth last set on the engine
             next_tok: None,
@@ -4638,6 +4643,20 @@ impl<E: Engine> Worker<E> {
     ) -> Result<bool, GenError> {
         let n_ctx = self.engine.n_ctx();
         let diag = run.diag;
+        if run.n_decoded == 0
+            && (p.tool_escape_sam || p.tool_templates.is_some())
+            && run.fast
+            && !p.fast_mode.is_fast()
+            && run.max_d > 0
+            && run.thinking_budget.is_none()
+            && self.engine.linear_capable()
+        {
+            run.tool_sam = Some(Box::new(crate::tool_sam::ToolSam::new(
+                tok,
+                &self.cache.tokens,
+                p,
+            )));
+        }
         if let Some(schema) = p.json_schema.as_ref() {
             if run.json_state.is_none() {
                 if tok.n_vocab() != self.engine.n_vocab() || run.logits.len() != tok.n_vocab() {
@@ -4801,6 +4820,9 @@ impl<E: Engine> Worker<E> {
                 hash.update(record.as_flattened());
             }
             run.tokens.push(t);
+            if let Some(tool) = &mut run.tool_sam {
+                tool.commit(tok, t);
+            }
             if let Some(pp) = probs {
                 run.probs_all.push(pp);
             }
@@ -5019,7 +5041,19 @@ impl<E: Engine> Worker<E> {
                             };
                             let mut verified = None;
                             let mut trial = None;
-                            if let Some(look) = run.triple.as_mut() {
+                            if let Some(tool) = &mut run.tool_sam {
+                                let room =
+                                    n_ctx.saturating_sub(self.engine.n_past()).saturating_sub(1);
+                                let left = usize::try_from(p.n_predict)
+                                    .unwrap_or(usize::MAX)
+                                    .saturating_sub(run.n_decoded);
+                                if let Some(block) =
+                                    tool.propose(&run.tokens, room.min(left).min(24))
+                                {
+                                    verified = self.engine.decode_linear(block, false)?;
+                                }
+                            }
+                            if let Some(look) = run.triple.as_mut().filter(|_| verified.is_none()) {
                                 let pos = self.engine.n_past();
                                 let room = n_ctx.saturating_sub(pos);
                                 let remaining = if p.n_predict < 0 {
@@ -5384,6 +5418,7 @@ fn edit_candidate(cached: usize, prompt: usize) -> bool {
 /// One generation between its prefill and its end: every local of the decode loop, so the loop can
 /// stop at a token boundary and go on later with exactly the state an uninterrupted loop has.
 pub struct GenRun {
+    tool_sam: Option<Box<crate::tool_sam::ToolSam>>,
     triple: Option<model::triple::Lookahead>,
     receipt: Option<Box<crate::prefix_store::Sha256>>,
     next_score: Option<f32>,

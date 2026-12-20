@@ -469,7 +469,18 @@ pub trait Engine: Send + 'static {
     }
     fn decode_triple(
         &mut self,
-        _block: &[u32; 16],
+        block: &[u32; 16],
+        retain: bool,
+    ) -> Result<Option<crate::engine::VerifiedBlock>> {
+        self.decode_linear(block, retain)
+    }
+    fn linear_capable(&self) -> bool {
+        self.triple_capable()
+    }
+    /// As for decode_triple, with a variable number of proposed tokens.
+    fn decode_linear(
+        &mut self,
+        _block: &[u32],
         _retain: bool,
     ) -> Result<Option<crate::engine::VerifiedBlock>> {
         Ok(None)

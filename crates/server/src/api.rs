@@ -187,6 +187,9 @@ pub fn gen_params(body: &Json, chat: bool) -> Result<GenParams, String> {
         Json::as_i64,
         -1,
     );
+    if crate::tool_sam::schema_enabled() {
+        p.tool_templates = crate::tool_sam::templates(&body["tools"]).map(std::sync::Arc::new);
+    }
     if matches!(
         body.get("priority").and_then(Json::as_str),
         Some("high" | "interactive")
