@@ -291,6 +291,117 @@ impl Q5Planes {
         }
     }
 
+    #[inline]
+    fn exact_tile_4(&self, tile: usize, ptrs: [*const Block; 4], out: &mut [[f32; 4]; 4]) {
+        #[cfg(nemo_block_asm)]
+        if crate::q8::use_dotprod() && self.cols > 0 {
+            unsafe extern "C" {
+                fn nemo_q5_41_4(
+                    hi: *const u8,
+                    b0: *const u8,
+                    x: *const *const Block,
+                    k: usize,
+                    dst: *mut f32,
+                );
+            }
+            let k = self.cols / 32;
+            unsafe {
+                nemo_q5_41_4(
+                    self.hi[tile * k * HI_TILE..].as_ptr(),
+                    self.b0[tile * 4 * k * BIT_BYTES..].as_ptr(),
+                    ptrs.as_ptr(),
+                    k,
+                    out.as_mut_ptr().cast(),
+                );
+            }
+            return;
+        }
+        for (r, dst) in out.iter_mut().enumerate() {
+            for (y, &ptr) in dst.iter_mut().zip(&ptrs) {
+                let bx = unsafe { std::slice::from_raw_parts(ptr, self.cols / 32) };
+                *y = self.row_dot_exact(tile * 4 + r, bx);
+            }
+        }
+    }
+
+    #[inline]
+    fn exact_tile_8(&self, tile: usize, ptrs: [*const Block; 8], out: &mut [[f32; 8]; 4]) {
+        #[cfg(nemo_block_asm)]
+        if crate::q8::use_dotprod() && self.cols > 0 {
+            unsafe extern "C" {
+                fn nemo_q5_41_8(
+                    hi: *const u8,
+                    b0: *const u8,
+                    x: *const *const Block,
+                    k: usize,
+                    dst: *mut f32,
+                );
+            }
+            let k = self.cols / 32;
+            unsafe {
+                nemo_q5_41_8(
+                    self.hi[tile * k * HI_TILE..].as_ptr(),
+                    self.b0[tile * 4 * k * BIT_BYTES..].as_ptr(),
+                    ptrs.as_ptr(),
+                    k,
+                    out.as_mut_ptr().cast(),
+                );
+            }
+            return;
+        }
+        for (r, dst) in out.iter_mut().enumerate() {
+            for (y, &ptr) in dst.iter_mut().zip(&ptrs) {
+                let bx = unsafe { std::slice::from_raw_parts(ptr, self.cols / 32) };
+                *y = self.row_dot_exact(tile * 4 + r, bx);
+            }
+        }
+    }
+
+    /// Vectorized multi-lane 4-row tile projection for any `width >= 1` using `nemo_q5_41_8`,
+    /// `nemo_q5_41_4`, and `nemo_q5_41_exact_tile_m1` (zero extra weight RAM, zero scalar fallback
+    /// on aligned 4-row tiles).
+    fn exact_tile_lanes(&self, tile: usize, blocks: &[Block], width: usize, dst: &mut [f32]) {
+        let k = self.cols / 32;
+        let mut lane = 0;
+        while lane < width {
+            let rem = width - lane;
+            if rem >= 8 {
+                let ptrs = std::array::from_fn(|i| blocks[(lane + i) * k..].as_ptr());
+                let mut out = [[0.0f32; 8]; 4];
+                self.exact_tile_8(tile, ptrs, &mut out);
+                for (r, vals) in out.iter().enumerate() {
+                    dst[r * width + lane..][..8].copy_from_slice(vals);
+                }
+                lane += 8;
+            } else if rem == 1 {
+                let mut out = [0.0f32; 4];
+                self.exact_tile_m1(tile, &blocks[lane * k..][..k], &mut out);
+                for (r, &v) in out.iter().enumerate() {
+                    dst[r * width + lane] = v;
+                }
+                lane += 1;
+            } else if rem <= 4 {
+                let last = width - 1;
+                let ptrs = std::array::from_fn(|i| blocks[(lane + i).min(last) * k..].as_ptr());
+                let mut out = [[0.0f32; 4]; 4];
+                self.exact_tile_4(tile, ptrs, &mut out);
+                for (r, vals) in out.iter().enumerate() {
+                    dst[r * width + lane..][..rem].copy_from_slice(&vals[..rem]);
+                }
+                lane += rem;
+            } else {
+                let last = width - 1;
+                let ptrs = std::array::from_fn(|i| blocks[(lane + i).min(last) * k..].as_ptr());
+                let mut out = [[0.0f32; 8]; 4];
+                self.exact_tile_8(tile, ptrs, &mut out);
+                for (r, vals) in out.iter().enumerate() {
+                    dst[r * width + lane..][..rem].copy_from_slice(&vals[..rem]);
+                }
+                lane += rem;
+            }
+        }
+    }
+
     pub(crate) fn project_exact(
         &self,
         blocks: &[Block],
@@ -312,18 +423,19 @@ impl Q5Planes {
                     self.exact_tile_m1(t, blocks, &mut out);
                     dst.copy_from_slice(&out);
                 });
-            for (r, y) in flat.iter_mut().enumerate().take(rows).skip(full) {
-                *y = self.row_dot_exact(r, blocks);
-            }
         } else {
-            flat.par_chunks_mut(width)
+            flat[..full * width]
+                .par_chunks_exact_mut(4 * width)
                 .with_min_len(64)
                 .enumerate()
-                .for_each(|(r, dst)| {
-                    for (lane, y) in dst.iter_mut().enumerate() {
-                        *y = self.row_dot_exact(r, &blocks[lane * k..][..k]);
-                    }
+                .for_each(|(t, dst)| {
+                    self.exact_tile_lanes(t, blocks, width, dst);
                 });
+        }
+        for r in full..rows {
+            for lane in 0..width {
+                flat[r * width + lane] = self.row_dot_exact(r, &blocks[lane * k..][..k]);
+            }
         }
         buffers.finish(flat, width)
     }
@@ -334,11 +446,39 @@ impl Q5Planes {
         offset: usize,
         dst: &mut [[f32; B]],
     ) {
-        if B == 1 && dst.len() == 4 && offset.is_multiple_of(4) {
-            let mut out = [0.0f32; 4];
-            self.exact_tile_m1(offset / 4, inputs[0], &mut out);
-            for (row, v) in dst.iter_mut().zip(out) {
-                row[0] = v;
+        if dst.len() == 4 && offset.is_multiple_of(4) && B > 0 {
+            let tile = offset / 4;
+            if B == 1 {
+                let mut out = [0.0f32; 4];
+                self.exact_tile_m1(tile, inputs[0], &mut out);
+                for (row, v) in dst.iter_mut().zip(out) {
+                    row[0] = v;
+                }
+                return;
+            }
+            let mut lane = 0;
+            while lane < B {
+                let rem = B - lane;
+                if rem <= 4 {
+                    let last = B - 1;
+                    let ptrs = std::array::from_fn(|i| inputs[(lane + i).min(last)].as_ptr());
+                    let mut out = [[0.0f32; 4]; 4];
+                    self.exact_tile_4(tile, ptrs, &mut out);
+                    for (row, vals) in dst.iter_mut().zip(&out) {
+                        row[lane..lane + rem].copy_from_slice(&vals[..rem]);
+                    }
+                    lane += rem;
+                } else {
+                    let take = rem.min(8);
+                    let last = B - 1;
+                    let ptrs = std::array::from_fn(|i| inputs[(lane + i).min(last)].as_ptr());
+                    let mut out = [[0.0f32; 8]; 4];
+                    self.exact_tile_8(tile, ptrs, &mut out);
+                    for (row, vals) in dst.iter_mut().zip(&out) {
+                        row[lane..lane + take].copy_from_slice(&vals[..take]);
+                    }
+                    lane += take;
+                }
             }
             return;
         }
@@ -740,6 +880,67 @@ mod tests {
         let nan_planes = Q5Planes::from_interleaved_q5(&nan_raw, rows, cols);
         let ((_, nan_score), _) = nan_planes.argmax_m1(&blocks[..k], rows, 16);
         assert!(nan_score.is_nan(), "expected NaN sentinel, got {nan_score}");
+        // Verify vectorized multi-lane `project_exact` and `tile_exact` match `q5::scalar` 0-ULP
+        // across every width 1..=9 (covering m1, m4, m8, partial-lane clamping, and tail rows).
+        let many: Vec<Vec<f32>> = (0..9)
+            .map(|l| (0..cols).map(|i| ((i * 19 + l * 7) as f32).sin()).collect())
+            .collect();
+        let sh_many = q8::Shared::new(&many);
+        let bl_many = sh_many.blocks();
+        for w in 1..=9 {
+            let got = planes.project_exact(&bl_many[..w * k], rows - 1, &mut Default::default());
+            for (lane, row) in got.iter().enumerate() {
+                assert_eq!(row.len(), rows - 1);
+                for r in (0..12).chain(rows - 8..rows - 1) {
+                    let want = q5::scalar(
+                        &crate::q4::Inputs([&bl_many[lane * k..][..k]]),
+                        &interleaved,
+                        r,
+                    )[0];
+                    assert_eq!(
+                        row[r].to_bits(),
+                        want.to_bits(),
+                        "proj w={w} lane={lane} r={r}"
+                    );
+                }
+            }
+        }
+        let mut t4 = [[0.0f32; 4]; 4];
+        planes.tile_exact(std::array::from_fn(|i| &bl_many[i * k..][..k]), 8, &mut t4);
+        for (r, vals) in t4.iter().enumerate() {
+            for (l, &v) in vals.iter().enumerate() {
+                let want = q5::scalar(
+                    &crate::q4::Inputs([&bl_many[l * k..][..k]]),
+                    &interleaved,
+                    8 + r,
+                )[0];
+                assert_eq!(v.to_bits(), want.to_bits(), "tile4 r={r} l={l}");
+            }
+        }
+        let mut t8 = [[0.0f32; 8]; 4];
+        planes.tile_exact(std::array::from_fn(|i| &bl_many[i * k..][..k]), 12, &mut t8);
+        for (r, vals) in t8.iter().enumerate() {
+            for (l, &v) in vals.iter().enumerate() {
+                let want = q5::scalar(
+                    &crate::q4::Inputs([&bl_many[l * k..][..k]]),
+                    &interleaved,
+                    12 + r,
+                )[0];
+                assert_eq!(v.to_bits(), want.to_bits(), "tile8 r={r} l={l}");
+            }
+        }
+        let mut t9 = [[0.0f32; 9]; 4];
+        planes.tile_exact(std::array::from_fn(|i| &bl_many[i * k..][..k]), 16, &mut t9);
+        for (r, vals) in t9.iter().enumerate() {
+            for (l, &v) in vals.iter().enumerate() {
+                let want = q5::scalar(
+                    &crate::q4::Inputs([&bl_many[l * k..][..k]]),
+                    &interleaved,
+                    16 + r,
+                )[0];
+                assert_eq!(v.to_bits(), want.to_bits(), "tile9 r={r} l={l}");
+            }
+        }
     }
 
     #[test]
@@ -890,57 +1091,65 @@ mod tests {
                 base_ms[4], scr_ms[4], base_ms[4] / scr_ms[4]
             );
         }
-        // M=4 verify batch.
-        let xs: Batch = (0..4)
-            .map(|l| {
-                let cos = 0.20f32;
-                let s_n = (1.0 - cos * cos).sqrt();
-                (0..cols)
-                    .map(|i| {
-                        cos * winner_row[i] / wn
-                            + s_n
-                                * (((i + l * 997) as u32).wrapping_mul(2654435761) as i32 as f32
-                                    / 2147483648.0)
-                                / nn
-                    })
-                    .collect()
-            })
-            .collect();
-        let shared = q8::Shared::new(&xs);
-        let blocks = shared.rotated();
-        let mut buffers = Default::default();
-        for _ in 0..2 {
-            black_box(crate::q4::project::<true>(
-                &shared,
-                &data,
-                rows,
-                &mut buffers,
-            ));
-            black_box(planes.argmax_batch(blocks, rows, 64));
+        // M=4 and M=8 verify batch using vectorized 4+1 multi-lane SDOT kernels vs q5_batch.S.
+        for width in [4usize, 8usize] {
+            let xs: Batch = (0..width)
+                .map(|l| {
+                    let cos = 0.20f32;
+                    let s_n = (1.0 - cos * cos).sqrt();
+                    (0..cols)
+                        .map(|i| {
+                            cos * winner_row[i] / wn
+                                + s_n
+                                    * (((i + l * 997) as u32).wrapping_mul(2654435761) as i32
+                                        as f32
+                                        / 2147483648.0)
+                                    / nn
+                        })
+                        .collect()
+                })
+                .collect();
+            let shared = q8::Shared::new(&xs);
+            let blocks = shared.rotated();
+            let mut buffers = Default::default();
+            for _ in 0..2 {
+                black_box(crate::q4::project::<true>(
+                    &shared,
+                    &data,
+                    rows,
+                    &mut buffers,
+                ));
+                black_box(planes.project_exact(blocks, rows, &mut buffers));
+            }
+            let mut base_ms = Vec::new();
+            let mut vec_ms = Vec::new();
+            for _ in 0..7 {
+                let t = Instant::now();
+                let y = crate::q4::project::<true>(&shared, &data, rows, &mut buffers);
+                black_box(&y);
+                base_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+                let t = Instant::now();
+                let y = planes.project_exact(blocks, rows, &mut buffers);
+                black_box(&y);
+                vec_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+            }
+            base_ms.sort_by(f64::total_cmp);
+            vec_ms.sort_by(f64::total_cmp);
+            let want = crate::q4::project::<true>(&shared, &data, rows, &mut buffers);
+            let got = planes.project_exact(blocks, rows, &mut buffers);
+            assert_eq!(got.len(), want.len());
+            for (l, (g, w)) in got.iter().zip(&want).enumerate() {
+                assert_eq!(g.len(), w.len());
+                for (r, (&gv, &wv)) in g.iter().zip(w).enumerate() {
+                    assert_eq!(gv.to_bits(), wv.to_bits(), "M={width} l={l} r={r}");
+                }
+            }
+            println!(
+                "M={width} vectorized exact (553.6 MB): q5_batch={:.3} ms | q5_41_vec={:.3} ms | ratio={:.3}x EXACT=OK",
+                base_ms[3],
+                vec_ms[3],
+                base_ms[3] / vec_ms[3]
+            );
         }
-        let mut base_ms = Vec::new();
-        let mut scr_ms = Vec::new();
-        let mut last = 0u64;
-        for _ in 0..9 {
-            let t = Instant::now();
-            black_box(crate::q4::project::<true>(
-                &shared,
-                &data,
-                rows,
-                &mut buffers,
-            ));
-            base_ms.push(t.elapsed().as_secs_f64() * 1000.0);
-            let t = Instant::now();
-            let (w, cnt) = planes.argmax_batch(blocks, rows, 64);
-            black_box(w);
-            scr_ms.push(t.elapsed().as_secs_f64() * 1000.0);
-            last = cnt;
-        }
-        base_ms.sort_by(f64::total_cmp);
-        scr_ms.sort_by(f64::total_cmp);
-        println!(
-            "M=4 cos=0.20: baseline={:.3} ms (553.6 MB) | 4+1_screen={:.3} ms (b0={last}) | speedup={:.3}x",
-            base_ms[4], scr_ms[4], base_ms[4] / scr_ms[4]
-        );
     }
 }

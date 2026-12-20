@@ -5,6 +5,9 @@ use crate::engine::Result as EngineResult;
 
 pub(crate) trait ChatState {
     fn set_prefill_cancel(&mut self, _flag: Option<Arc<AtomicBool>>) {}
+    fn cohort_credit(&self) -> usize {
+        0
+    }
     fn pos(&self) -> usize;
     fn logits(&self) -> &[f32];
 }
@@ -12,7 +15,7 @@ pub(crate) trait ChatState {
 pub(crate) trait BatchEngine: Engine {
     type Chat: ChatState + 'static;
     fn continuous_cpu(&self) -> bool;
-    fn chat_fits(&self, count: usize, history: usize) -> bool;
+    fn chat_fits(&self, count: usize, history: usize, shared: usize) -> bool;
     fn fork_chats(&self, count: usize, _limit: usize) -> EngineResult<Vec<Self::Chat>>;
     fn new_chat(&self) -> EngineResult<Self::Chat>;
     fn chat_prefill(&self, chat: &mut Self::Chat, tokens: &[u32], last: bool) -> EngineResult<()>;
@@ -65,7 +68,7 @@ fn finish(slot: ActiveSlot, result: Result<bool, GenError>) {
 
 pub(super) fn drive<E: BatchEngine>(st: &State<E>, w: &mut Worker<E>) {
     let ctx = w.engine.n_ctx();
-    let cap = st.batch.max_seqs().min(if st.batch.nano { 4 } else { 8 });
+    let cap = st.batch.max_seqs().min(8);
     let watchdog = w.repeat_watchdog;
     let step = w
         .ubatch
@@ -108,7 +111,8 @@ pub(super) fn drive<E: BatchEngine>(st: &State<E>, w: &mut Worker<E>) {
                         .fold(history_bytes(ctx, probs), |bytes, s| {
                             bytes.saturating_add(history_bytes(ctx, s.gp.n_probs))
                         });
-                    w.engine.chat_fits(2 + peers.len(), history)
+                    let shared = peers.iter().map(|(_, c)| c.cohort_credit()).sum();
+                    w.engine.chat_fits(2 + peers.len(), history, shared)
                 });
                 if fits {
                     let mut req = st.batch.pop_pending().expect("single queue consumer");
@@ -294,7 +298,7 @@ mod tests {
         fn continuous_cpu(&self) -> bool {
             true
         }
-        fn chat_fits(&self, _: usize, _: usize) -> bool {
+        fn chat_fits(&self, _: usize, _: usize, _: usize) -> bool {
             true
         }
         fn new_chat(&self) -> EngineResult<Peer> {

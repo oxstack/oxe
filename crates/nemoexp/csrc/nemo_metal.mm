@@ -11,7 +11,7 @@ static const char source[] =
 struct Backend {
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
-    id<MTLComputePipelineState> pipeline[8];
+    id<MTLComputePipelineState> pipeline[9];
 };
 static Backend gpu;
 
@@ -39,8 +39,8 @@ extern "C" bool nemo_metal_init(bool verbose) {
         NSString *names[] = {@"nemo_up",      @"nemo_oxmx4z_decode_and_moe",
                              @"nemo_unpack",  @"nemo_dense_gemv",
                              @"nemo_lm_head", @"nemo_down",
-                             @"nemo_combine", @"nemo_q8"};
-        for (unsigned i = 0; i < 8; ++i) {
+                             @"nemo_combine", @"nemo_q8", @"nemo_gdp_wy_prefill"};
+        for (unsigned i = 0; i < 9; ++i) {
             id<MTLFunction> fn = [lib newFunctionWithName:names[i]];
             if (fn)
                 gpu.pipeline[i] = [gpu.device newComputePipelineStateWithFunction:fn error:&error];
@@ -276,6 +276,43 @@ extern "C" bool nemo_metal_run(const Run *runs, size_t count) {
             if (runs[i].ids)
                 memcpy(runs[i].ids, results[i].winners.contents, runs[i].shape[3] * 4);
         }
+        return true;
+    }
+}
+
+// Stage mutable buffers privately so a failed submission can fall back
+// without applying the recurrence twice to a partially updated state.
+extern "C" bool nemo_metal_gdp(const float *mixed, const float *ab, float *state,
+                               float *out, unsigned rows) {
+    @autoreleasepool {
+        if (!rows || rows > 4096 || gpu.pipeline[8].maxTotalThreadsPerThreadgroup < 512)
+            return false;
+        const size_t ns = 24 * 128 * 64 * sizeof(float), ny = rows * 24 * 64 * sizeof(float);
+        auto copy = [](const float *p, size_t n) {
+            return [gpu.device newBufferWithBytes:p length:n options:MTLResourceStorageModeShared];
+        };
+        size_t nx = rows * 16896 * sizeof(float);
+        Buffer x = shared(mixed, nx);
+        if (!x) x = copy(mixed, nx);
+        Buffer gates = copy(ab, rows * 96 * sizeof(float)), s = copy(state, ns);
+        Buffer y = [gpu.device newBufferWithLength:ny options:MTLResourceStorageModeShared];
+        if (!x || !gates || !s || !y) return false;
+        auto cmd = [gpu.queue commandBuffer];
+        auto enc = [cmd computeCommandEncoder];
+        if (!enc) return false;
+        [enc setComputePipelineState:gpu.pipeline[8]];
+        [enc setBuffer:x offset:0 atIndex:0];
+        [enc setBuffer:gates offset:0 atIndex:1];
+        [enc setBuffer:s offset:0 atIndex:2];
+        [enc setBuffer:y offset:0 atIndex:3];
+        [enc setBytes:&rows length:4 atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(24,1,1) threadsPerThreadgroup:MTLSizeMake(512,1,1)];
+        [enc endEncoding];
+        [cmd commit];
+        [cmd waitUntilCompleted];
+        if (cmd.status != MTLCommandBufferStatusCompleted) return false;
+        memcpy(state, s.contents, ns);
+        memcpy(out, y.contents, ny);
         return true;
     }
 }
