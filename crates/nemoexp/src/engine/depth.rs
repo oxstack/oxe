@@ -9,6 +9,10 @@ struct Position {
     draft: f64,
 }
 
+/// Low cold-expert miss threshold under which the dense trunk dominates verify cost,
+/// so an `M=2` (`depth=1`) window stays profitable whenever `tau` beats its marginal cost.
+const LOW_MISS_RATE: f64 = 0.05;
+
 #[derive(Default, Clone, Copy)]
 pub(super) struct Controller {
     verify: [f64; super::MAX_VERIFY_ROWS],
@@ -16,6 +20,8 @@ pub(super) struct Controller {
     positions: [Position; 7],
     teacher: f64,
     replay: f64,
+    miss_rate: f64,
+    residency_seen: bool,
     skipped: usize,
     probes: usize,
 }
@@ -103,6 +109,46 @@ impl Controller {
         (prob + (p.accepted - p.confidence) / (4. + p.verified)).clamp(0., 1.)
     }
 
+    pub fn observe_residency(&mut self, misses: u64, union: u64) {
+        let rate = if union == 0 {
+            if misses == 0 {
+                0.
+            } else {
+                1.
+            }
+        } else {
+            (misses as f64 / union as f64).clamp(0., 1.)
+        };
+        if !self.residency_seen {
+            self.miss_rate = rate;
+            self.residency_seen = true;
+        } else {
+            self.miss_rate = 0.8 * self.miss_rate + 0.2 * rate;
+        }
+    }
+
+    pub fn keep_m2_floor(&self) -> bool {
+        if !self.residency_seen || self.miss_rate > LOW_MISS_RATE {
+            return false;
+        }
+        if self.verify[0] <= 0. || self.verify[1] <= 0. {
+            return false;
+        }
+        let p0 = self.positions[0];
+        if p0.verified <= 0. {
+            return false;
+        }
+        let tau = p0.accepted / p0.verified;
+        let base = self.cost(0);
+        let cost_ratio = ((self.cost(1) - base) / base).max(0.);
+        if tau <= cost_ratio {
+            return false;
+        }
+        let m1_rate = 1. / (base + self.teacher);
+        let m2_cost = self.cost(1) + p0.draft + (1. - tau) * self.replay + tau * self.teacher;
+        (1. + tau) / m2_cost > m1_rate
+    }
+
     pub fn worth_verifying(&self, i: usize, survival: f64) -> bool {
         survival > ((self.cost(i + 1) - self.cost(i)) / self.cost(0)).clamp(0., 1.)
     }
@@ -153,6 +199,12 @@ impl Controller {
                 best = i + 1;
                 rate = candidate;
             }
+        }
+        // Trunk-amortized M=2 (depth=1) floor: when experts are resident (low miss rate)
+        // and position-0 acceptance beats the marginal verify + draft cost ratio, keep
+        // one speculative draft active instead of collapsing to M=1 after a hard streak.
+        if best == 0 && max >= 1 && self.keep_m2_floor() {
+            best = 1;
         }
         if best > 0 {
             self.probes = 0;
@@ -290,4 +342,78 @@ fn depth_bounds() {
     for invalid in ["0", "8", "bad"] {
         assert!(parse_max(Some(invalid), true).is_err());
     }
+}
+
+#[test]
+fn resident_m2_floor_preserves_depth_one_without_hurting_cold_or_slow_cases() {
+    let mut c = Controller {
+        verify: std::array::from_fn(|i| match i {
+            0 => 50.,
+            1 => 56., // 1.12x of M=1 (cost_ratio = 0.12)
+            _ => 0.,
+        }),
+        ..Default::default()
+    };
+    // Hard prose drove the confidence-gate pass rate down (`reached` ~ 0.10),
+    // while actual pos-0 acceptance when verified stays ~0.55 with cheap draft (4ms).
+    for i in 0..20 {
+        c.attempt(0, 4., i == 0);
+    }
+    for i in 0..20 {
+        c.observe(2, 56., &[0.6], usize::from(i % 20 < 11));
+    }
+    // Without residency evidence, existing conservative behavior stays unchanged.
+    assert!(!c.keep_m2_floor());
+    assert_eq!(c.next(3, 3), 0);
+
+    // Once resident experts are observed (0% cold misses), M=2 floor holds across hard streaks
+    // (returning depth=1 instead of 0, with the existing periodic +1 recovery probe every 9th call;
+    // the earlier `c.next(3, 3) == 0` call already incremented `skipped` to 1).
+    c.observe_residency(0, 400);
+    assert!(c.keep_m2_floor());
+    let depths: Vec<_> = (0..18).map(|_| c.next(3, 3)).collect();
+    assert!(depths.iter().all(|&d| d >= 1), "depths={depths:?}");
+    assert_eq!(&depths[..9], &[1, 1, 1, 1, 1, 1, 1, 2, 1]);
+    assert_eq!(&depths[9..], &[1, 1, 1, 1, 1, 1, 1, 2, 1]);
+
+    // Cold expert streaming lifts the floor so depth can collapse to 0.
+    for _ in 0..30 {
+        c.observe_residency(100, 400);
+    }
+    assert!(!c.keep_m2_floor());
+    assert_eq!(c.next(3, 3), 0);
+
+    // Even when resident, if pos-0 acceptance drops below cost_ratio (0.12), floor lifts.
+    let mut low_tau = Controller {
+        verify: std::array::from_fn(|i| match i {
+            0 => 50.,
+            1 => 56.,
+            _ => 0.,
+        }),
+        ..Default::default()
+    };
+    low_tau.observe_residency(0, 400);
+    for _ in 0..20 {
+        low_tau.attempt(0, 4., false);
+        low_tau.observe(2, 56., &[0.2], 0);
+    }
+    assert!(!low_tau.keep_m2_floor());
+    assert_eq!(low_tau.next(3, 3), 0);
+
+    // Even when resident and tau > verify cost_ratio, an overly slow draft lifts the floor.
+    let mut slow_draft = Controller {
+        verify: std::array::from_fn(|i| match i {
+            0 => 50.,
+            1 => 56.,
+            _ => 0.,
+        }),
+        ..Default::default()
+    };
+    slow_draft.observe_residency(0, 400);
+    for i in 0..20 {
+        slow_draft.attempt(0, 30., i == 0);
+        slow_draft.observe(2, 56., &[0.4], usize::from(i < 5));
+    }
+    assert!(!slow_draft.keep_m2_floor());
+    assert_eq!(slow_draft.next(3, 3), 0);
 }
