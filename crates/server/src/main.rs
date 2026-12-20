@@ -119,15 +119,24 @@ fn build_version() -> &'static str {
 use server::cpu_pools::default_oxe_cpu_pools_from;
 
 /// Choose Qwen4 decode, verification and prefill workers for the detected topology.
-#[cfg(any(test, feature = "flash"))]
+#[cfg(test)]
 fn default_qwen4_thread_tiers_from(
     total_cpus: usize,
     sysfs_cpu_root: &std::path::Path,
 ) -> (usize, usize, usize) {
     let all: Vec<usize> = (0..total_cpus).collect();
+    qwen4_thread_tiers_for_mask(&all, total_cpus, sysfs_cpu_root)
+}
+
+#[cfg(any(test, feature = "flash"))]
+fn qwen4_thread_tiers_for_mask(
+    allowed: &[usize],
+    total_cpus: usize,
+    sysfs_cpu_root: &std::path::Path,
+) -> (usize, usize, usize) {
     if let Ok(data) = sched::placement::read_cpu_tree(sysfs_cpu_root) {
         if let Ok(placed) =
-            sched::placement::select_with_stride(&data, None, Some(&all), total_cpus, false)
+            sched::placement::select_with_stride(&data, None, Some(allowed), total_cpus, false)
         {
             if placed.cpus.len() < total_cpus {
                 let prime_n = placed.cpus.len();
@@ -160,7 +169,7 @@ fn default_qwen4_thread_tiers_from(
     (dec, batch, batch)
 }
 
-#[cfg(any(test, feature = "flash"))]
+#[cfg(test)]
 fn default_qwen4_threads_from(
     total_cpus: usize,
     sysfs_cpu_root: &std::path::Path,
@@ -1842,8 +1851,14 @@ fn main() {
             let cpus = std::thread::available_parallelism()
                 .map(|n| n.get())
                 .unwrap_or(8);
+            // available_parallelism also respects CPU quota, but is not a list of CPU IDs.
+            let (decode, _, prefill) = qwen4_thread_tiers_for_mask(
+                &sched::online_allowed_cpus(),
+                cpus,
+                std::path::Path::new("/sys/devices/system/cpu"),
+            );
             let (qwen4_threads, qwen4_threads_batch) = qwen4_thread_settings(
-                default_qwen4_threads_from(cpus, std::path::Path::new("/sys/devices/system/cpu")),
+                (decode, prefill),
                 flash_threads_set.then_some(flash_threads).or(qwen4_decode),
                 flash_threads_batch_set
                     .then_some(flash_threads_batch)

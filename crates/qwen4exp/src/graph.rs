@@ -1556,17 +1556,19 @@ pub fn ex_pool_enabled() -> bool {
 }
 
 /// RAII guard that temporarily pins the calling thread to `cpu` and restores its previous affinity mask on drop.
-struct PinCpuGuard {
+pub struct PinCpuGuard {
     #[cfg(target_os = "linux")]
     saved: Option<libc::cpu_set_t>,
 }
 
 impl PinCpuGuard {
-    fn enter(cpu: usize) -> Self {
+    pub fn enter(cpu: usize) -> Self {
         #[cfg(target_os = "linux")]
         {
             let saved = sched::thread_affinity(0).ok();
-            let _ = sched::pin_current_thread(cpu);
+            if saved.is_some() {
+                let _ = sched::pin_current_thread(cpu);
+            }
             Self { saved }
         }
         #[cfg(not(target_os = "linux"))]
@@ -1596,18 +1598,43 @@ pub fn active_threads(n_tokens: usize, dec_threads: usize, verify_threads: usize
     }
 }
 
+/// Reserve the widest team before assigning I/O. Prefer Prime cores on hybrid
+/// machines. Stride inside the reservation so the spare cores stay contiguous
+/// on homogeneous machines even when L2 topology is visible.
+pub fn executor_cpus(root: &std::path::Path, allowed: &[usize], width: usize) -> Vec<usize> {
+    let mut cpus = sched::placement::read_cpu_tree(root)
+        .ok()
+        .and_then(|data| {
+            sched::placement::select_with_stride(&data, None, Some(allowed), width, false).ok()
+        })
+        .map_or_else(Vec::new, |p| p.cpus);
+    for &cpu in allowed {
+        if cpus.len() >= width {
+            break;
+        }
+        if !cpus.contains(&cpu) {
+            cpus.push(cpu);
+        }
+    }
+    sched::placement::cluster_strided_cpus_from(
+        root,
+        &cpus,
+        sched::placement::cluster_stride_enabled(),
+    )
+}
+
 /// Persistent L2-cluster-strided `sched::Pool` cache backing `ex_run` in `flash_graph.cpp`.
 /// Lazily constructs a pinned pool large enough for the configured wide step,
 /// saving and restoring caller thread affinity so other thread pools / OpenMP never inherit a 1-core mask.
 pub(crate) struct ExPoolCache {
-    capacity: usize,
+    cpus: Vec<usize>,
     pools: std::sync::Mutex<Vec<(usize, usize, sched::Pool)>>,
 }
 
 impl ExPoolCache {
     pub(crate) fn new() -> Box<Self> {
         Box::new(Self {
-            capacity: 0,
+            cpus: Vec::new(),
             pools: std::sync::Mutex::new(Vec::new()),
         })
     }
@@ -1622,6 +1649,7 @@ impl ExPoolCache {
             return Err(());
         }
         if nth == 1 {
+            let _pin = self.cpus.first().copied().map(PinCpuGuard::enter);
             // SAFETY: caller guarantees `worker` and `ud` are valid for single-thread execution.
             unsafe {
                 worker(0, 1, ex_pool_noop_barrier, std::ptr::null_mut(), ud);
@@ -1649,16 +1677,23 @@ impl ExPoolCache {
     fn run(&self, nth: usize, job: impl Fn(&mut sched::Ctx) + Sync) -> Result<(), ()> {
         // `try_lock` prevents deadlock if a custom op ever re-entered `ex_run` (falls back to OpenMP).
         let mut guard = self.pools.try_lock().map_err(|_| ())?;
-        let size = nth.max(self.capacity);
+        let size = nth.max(self.cpus.len());
         let idx = if let Some(i) = guard.iter().position(|(n, _, _)| *n >= size) {
             i
         } else {
             let base = sched::online_allowed_cpus();
-            if size > base.len() {
-                return Err(());
-            }
-            let mut cpus = sched::placement::cluster_strided_cpus(&base);
-            cpus.truncate(size);
+            let cpus = if self.cpus.is_empty() {
+                if size > base.len() {
+                    return Err(());
+                }
+                sched::placement::cluster_strided_cpus(&base)[..size].to_vec()
+            } else {
+                // Never grow a configured pool into the CPUs reserved for I/O.
+                if size > self.cpus.len() || !self.cpus.iter().all(|c| base.contains(c)) {
+                    return Err(());
+                }
+                self.cpus.clone()
+            };
             let cpu0 = cpus[0];
             // Save caller affinity before `Pool::new` (which pins caller to `cpus[0]`), and restore immediately.
             #[cfg(target_os = "linux")]
@@ -1730,8 +1765,17 @@ impl GraphCtx {
     /// allocates the full worker team. ggml keeps width-specific plan state.
     pub fn set_executor_capacity(&mut self, threads: usize) {
         if let Some(cache) = &mut self._ex_pool {
-            cache.capacity = threads;
+            cache.cpus = executor_cpus(
+                std::path::Path::new("/sys/devices/system/cpu"),
+                &sched::online_allowed_cpus(),
+                threads,
+            );
         }
+    }
+
+    /// Configured persistent team, including the calling thread.
+    pub fn executor_cpus(&self) -> &[usize] {
+        self._ex_pool.as_ref().map_or(&[], |cache| &cache.cpus)
     }
 
     /// A context of `n_ctx` positions; panics when the C side cannot allocate it (CLI tools). Servers use
@@ -3027,10 +3071,33 @@ mod s1_tests {
     use super::tensor_in_mapping;
 
     #[test]
+    #[cfg(target_os = "linux")]
+    fn executor_pins_each_participant_and_restores_caller() {
+        let allowed = sched::online_allowed_cpus();
+        if allowed.len() < 3 {
+            return;
+        }
+        let mut cache = super::ExPoolCache::new();
+        cache.cpus = vec![allowed[2], allowed[1]];
+        let masks = std::sync::Mutex::new([Vec::new(), Vec::new()]);
+        cache
+            .run(2, |ctx| {
+                masks.lock().unwrap()[ctx.tid] = sched::online_allowed_cpus();
+            })
+            .unwrap();
+        assert_eq!(
+            masks.into_inner().unwrap(),
+            [vec![allowed[2]], vec![allowed[1]]]
+        );
+        assert_eq!(sched::online_allowed_cpus(), allowed);
+        assert!(cache.run(3, |_| {}).is_err());
+    }
+
+    #[test]
     #[cfg(target_arch = "aarch64")]
     fn adaptive_threads_full_graph_logit_and_greedy_parity() {
         let mut cache = super::ExPoolCache::new();
-        cache.capacity = 4;
+        cache.cpus = sched::online_allowed_cpus().into_iter().take(4).collect();
         let ptr = std::ptr::from_mut(&mut *cache).cast();
         // SAFETY: the fixture joins all workers and frees both contexts before returning.
         let rc = unsafe { super::fg_selftest_adaptive_threads(Some(super::ex_pool_run_cb), ptr) };
@@ -3045,7 +3112,7 @@ mod s1_tests {
             return;
         }
         let mut pool = super::ExPoolCache::new();
-        pool.capacity = 4;
+        pool.cpus = cpus[..4].to_vec();
         let run = |width: usize, active| {
             let logits = (0..width * 257)
                 .map(|_| AtomicU32::new(f32::NAN.to_bits()))
