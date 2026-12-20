@@ -78,11 +78,18 @@ impl NemoSession {
         }
         // DSA has no rotary pairs. A future global query can still select
         // ANY edited row, even if the hidden seam and GDP have converged.
+        let s = self.graph.s;
         for (new, old) in probe.graph.kv.iter().zip(&self.graph.kv) {
-            for (a, b) in [(&new.rows, &old.rows), (&new.index, &old.index)] {
+            for (a, index, stride) in [
+                (&new.rows, false, 2 * old.words(s.att)),
+                (&new.index, true, old.index_words(s.idx)),
+            ] {
+                let (head, tail) = old.parts(index, stride);
+                let prefix = &head[..head.len().min(a.len())];
+                let rest = tail.get(..a.len() - prefix.len())?;
                 if !a
                     .iter()
-                    .zip(b.get(..a.len())?)
+                    .zip(prefix.iter().chain(rest))
                     .all(|(x, y)| x.to_bits() == y.to_bits())
                 {
                     return None;
