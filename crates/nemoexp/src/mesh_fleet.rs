@@ -696,7 +696,7 @@ impl Node {
         let kv = if layers.is_empty() {
             0
         } else {
-            ctx as u64 * crate::kv_budget(crate::kv_fp8())
+            ctx as u64 * crate::kv_budget_mode(crate::weights::kv_mode())
         };
         let spec_ahead = split.is_some()
             && !worker
@@ -884,6 +884,7 @@ impl Node {
             Q45Had => layout.push(5),
             Q4HadK => layout.push(6),
             Q45HadV => layout.push(7),
+            AllQ4HeadQ5 => layout.push(8),
         }
         if self.auto {
             layout.push(0x44534131); // DSA-first placement v1

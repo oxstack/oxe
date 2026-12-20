@@ -228,6 +228,7 @@ const KNOWN: &[(&str, Kind)] = &[
             "q45_had",
             "q45_had_v",
             "q4_had_head",
+            "all_q4_head_q5",
         ]),
     ),
     (
@@ -262,6 +263,7 @@ const KNOWN: &[(&str, Kind)] = &[
     // Nano opens or creates this file. Relative paths and arbitrary extensions are valid.
     ("OXE_NEMO_PACK_CACHE", Kind::Any),
     ("OXE_NEMO_KV_FP8", Kind::Bool01),
+    ("OXE_KV_TQ4", Kind::Word(&["off", "on", "0", "1"])),
     ("OXE_ADAPTIVE_DRAFTER", Kind::Word(&["off", "auto", "on"])),
     ("OXE_HOT_REWIND_RING", Kind::Word(&["off", "auto", "on"])),
     ("OXE_HOT_REWIND_RING_MB", Kind::Uint(0, 2048)),
@@ -451,6 +453,7 @@ const KNOWN: &[(&str, Kind)] = &[
         "OXE_QWEN4_PLE_PERSIST_CACHE_MB",
         Kind::Uint(0, u32::MAX as u64),
     ),
+    ("OXE_QWEN4_PLE_PACKED", Kind::Word(&["auto", "on", "off"])),
     ("OXE_METAL_QWEN_PLE", Kind::Bool01),
     ("OXE_METAL_STEP_PROFILE", Kind::Bool01),
     ("OXE_METAL_HEAD_AUDIT", Kind::Bool01),
@@ -1017,6 +1020,26 @@ fn nano_spec_ahead_and_tool_switches() {
         for value in ["", "2", "true"] {
             assert_eq!(check(value).errors.len(), 1);
         }
+    }
+    for (v, want) in [
+        ("off", "off"),
+        ("on", "on"),
+        ("0", "0"),
+        ("1", "1"),
+        (" ON ", "on"),
+    ] {
+        let rep = check_env(&[("OXE_KV_TQ4".into(), v.into())]);
+        assert!(rep.errors.is_empty(), "{:?}", rep.errors);
+        assert_eq!(rep.effective["OXE_KV_TQ4"]["effective"], want);
+    }
+    let empty = check_env(&[("OXE_KV_TQ4".into(), "".into())]);
+    assert!(empty.errors.is_empty());
+    assert_eq!(empty.effective["OXE_KV_TQ4"]["effective"], "default");
+    for v in ["2", "true", "auto"] {
+        assert_eq!(
+            check_env(&[("OXE_KV_TQ4".into(), v.into())]).errors.len(),
+            1
+        );
     }
 }
 

@@ -10,8 +10,16 @@ use serde_json::json;
 use std::{collections::BTreeMap, fs};
 
 #[cfg(test)]
-const DENSE_MODES: [DenseQuantMode; 8] = [
-    Bf16, Q8, Q4Had, Q4HadAgg, Q4HadK, Q45Had, Q45HadV, Q4HadHead,
+const DENSE_MODES: [DenseQuantMode; 9] = [
+    Bf16,
+    Q8,
+    Q4Had,
+    Q4HadAgg,
+    Q4HadK,
+    Q45Had,
+    Q45HadV,
+    Q4HadHead,
+    AllQ4HeadQ5,
 ];
 
 const S: Shape = Shape {
@@ -1645,7 +1653,7 @@ fn dense_plan_bytes_and_fingerprints() {
     write_st(dir.path(), fixtures().0);
     let (files, desc) = weights::Files::open(dir.path()).unwrap();
     let mut fingerprints = std::collections::HashSet::new();
-    let [_, _, base, _, k, mixed, mixed_v, head] = DENSE_MODES.map(|mode| {
+    let [_, _, base, _, k, mixed, mixed_v, head, all_q4_q5] = DENSE_MODES.map(|mode| {
         let estimate = files.plan(&desc, S, false, mode).unwrap();
         let loaded = files.plan(&desc, S, true, mode).unwrap();
         assert_eq!(estimate.bytes, loaded.bytes);
@@ -1668,8 +1676,43 @@ fn dense_plan_bytes_and_fingerprints() {
     let gdp = desc.trunk.iter().filter(|b| b.mixer == Mixer::Gdp).count() as u64;
     assert_eq!(base - k, gdp * 48 * (34 - 18));
     assert_eq!(k - mixed, 16 * (34 - 22));
+    assert!(all_q4_q5 < mixed_v);
     assert_eq!(mixed - mixed_v, gdp * 24 * (34 - 18));
     assert_eq!(base - head, 16 * (34 - 18));
+}
+
+#[test]
+fn decode_top1_matches_decode_all_q4_head_q5() {
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    let make = || {
+        let (files, desc) = weights::Files::open(dir.path()).unwrap();
+        Engine::new(
+            (files.plan(&desc, S, true, AllQ4HeadQ5).unwrap(), 464),
+            S,
+            32,
+            INITIAL_DEPTH,
+            Pools {
+                spin: None,
+                decode: compute_pool(&[], 2).unwrap(),
+                prefill: None,
+            },
+            false,
+            || Some(u64::MAX),
+        )
+        .unwrap()
+    };
+    let mut a = make();
+    let mut b = make();
+    assert!(a.graph.shared.plan.root.m["output"].q5_planes.is_some());
+    for tok in [1u32, 3, 7, 2] {
+        let row = a.decode(tok).unwrap();
+        let want_id = crate::engine::winner_row(&row);
+        let want_score = row[want_id as usize];
+        let (got_id, got_score) = b.decode_top1(tok).unwrap();
+        assert_eq!(got_id, want_id);
+        assert_eq!(got_score.to_bits(), want_score.to_bits());
+    }
 }
 
 #[test]
@@ -5567,6 +5610,47 @@ fn kv_fp8_checkpoint_identity() {
         .arg("kv_fp8_checkpoint_identity")
         .env("NANO_TEST_REFERENCE", path)
         .env("OXE_NEMO_KV_FP8", "1")
+        .status()
+        .unwrap()
+        .success());
+}
+
+#[test]
+fn kv_tq4_checkpoint_identity() {
+    // Set the switch in a child so concurrent engine fixtures remain strict.
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    let mut e = model(dir.path(), 256, Bf16);
+    let prompt: Vec<_> = (0..20).map(|i| i % 16).collect();
+    let _ = e.prefill(&prompt).unwrap();
+    let data = checkpoint(&e);
+    if let Some(path) = std::env::var_os("NANO_TEST_REFERENCE") {
+        assert!(e.kv_tq4_enabled());
+        assert!(!e.kv_fp8_enabled());
+        assert!(e.state_id().contains("kv_tq4-v1"));
+        let reference = fs::read(path).unwrap();
+        assert!(e
+            .load_state(&mut reference.as_slice(), prompt.len())
+            .is_err());
+        let mut loaded = e.shared().new_session().unwrap();
+        loaded
+            .load_state(&mut data.as_slice(), prompt.len())
+            .unwrap();
+        assert_eq!(checkpoint(&loaded), data);
+        assert_eq!(
+            bits(&e.decode(2).unwrap()),
+            bits(&loaded.decode(2).unwrap())
+        );
+        return;
+    }
+    assert!(!e.kv_tq4_enabled());
+    assert!(e.state_id().contains("kv=f16-index-v1"));
+    let path = dir.path().join("reference.bin");
+    fs::write(&path, data).unwrap();
+    assert!(std::process::Command::new(std::env::current_exe().unwrap())
+        .arg("kv_tq4_checkpoint_identity")
+        .env("NANO_TEST_REFERENCE", path)
+        .env("OXE_KV_TQ4", "1")
         .status()
         .unwrap()
         .success());

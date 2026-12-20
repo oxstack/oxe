@@ -9,16 +9,32 @@ using PanelMatrix = simdgroup_half8x8;
 #endif
 
 #ifdef QWEN_GROUPED
-// Call with a complete SIMD group. Lanes 0..15 hold the IQ4_XS
-// codebook so each nibble selects a register without a table read.
+// The default lookup shuffles register values from SIMD lanes 0..15.
 inline float iq4_level(uint lane) {
     constexpr char lut[]={-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113};
     return lut[lane%16];
 }
+#ifdef QWEN_ROUTED
+constexpr bool routedPairs() { return true; }
+// Four signed IQ4_XS levels per word, in little-endian code order.
+// Select a word with the upper two bits, then sign-extend its chosen
+// byte. This avoids a cross-lane shuffle for every decoded weight.
+inline float4 iq4_lookup(float,uchar4 codes) {
+    uint4 c=uint4(codes);
+    uint4 lo=select(uint4(0xbfad9881u),uint4(0xf6eaddcfu),(c&4)!=0);
+    uint4 hi=select(uint4(0x26190d01u),uint4(0x71594535u),(c&4)!=0);
+    uint4 words=select(lo,hi,c>=8);
+    return float4(as_type<char4>(uchar4(words>>((c&3)*8))));
+}
+
+#else
+constexpr bool routedPairs() { return false; }
 inline float4 iq4_lookup(float level,uchar4 c) {
     return float4(simd_shuffle(level,ushort(c.x)),simd_shuffle(level,ushort(c.y)),
                   simd_shuffle(level,ushort(c.z)),simd_shuffle(level,ushort(c.w)));
 }
+
+#endif
 
 // Dense Q3_K and Q4_0 stay in GGUF order. Neither 110 nor 18 is a
 // multiple of four, so load two aligned byte pairs per vector.
@@ -176,9 +192,7 @@ inline void matrix_tile(device const uchar *w, device const float *x, device flo
 #ifdef QWEN_SLAB_PREFILL
         constexpr bool pairIQ=true;
 #else
-        // Up to 32 routes, unpack paired IQ4 rows once. Larger tiles
-        // amortize the original layout across more matrix products.
-        constexpr bool pairIQ=U<=2;
+        constexpr bool pairIQ=routedPairs() || U<=2;
 #endif
         if(p.x==23 && pairIQ) {
             // One load supplies channels (0,2) or (1,3) of an R4

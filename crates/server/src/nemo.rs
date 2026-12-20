@@ -540,7 +540,9 @@ impl Engine for Nano {
         Ok(())
     }
     fn arith_id(&self) -> String {
-        if self.inner.kv_fp8_enabled() {
+        if self.inner.kv_tq4_enabled() {
+            "kv_tq4=v1".into()
+        } else if self.inner.kv_fp8_enabled() {
             "kv_fp8=q8-v2".into()
         } else {
             String::new()
@@ -652,14 +654,10 @@ impl Engine for Nano {
         }))
     }
     fn decode_top1(&mut self, token: u32) -> Result<Top1> {
-        let timed = self.time_sampling();
-        let row = self.decode(token)?;
-        let start = timed.then(std::time::Instant::now);
-        let top = Top1::from_row(row);
-        if let Some(start) = start {
-            self.record_sampling(start.elapsed());
-        }
-        Ok(top)
+        let (tok, score) = self.inner.decode_top1(token).map_err(EngineError)?;
+        self.sam.extend(token);
+        self.episodes.commit(self.inner.tokens(), self.n_past() - 1);
+        Ok(Top1 { token: tok, score })
     }
     fn decode_argmax(&mut self, token: u32) -> Result<u32> {
         Ok(self.decode_top1(token)?.token)

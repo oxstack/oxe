@@ -344,6 +344,32 @@ kernel_decls! {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     fn fg_model_prepare_metal_ple(m: *mut FgModel, available: u64) -> bool;
     fn fg_model_set_ple_fn(m: *mut FgModel, f: Option<crate::ple_io::PleIoFn>, ud: *mut c_void);
+    #[allow(dead_code)]
+    fn fg_ple_dequant_rows(
+        ggml_ty: i32,
+        ne0: i64,
+        src: *const u8,
+        dst: *mut f32,
+        n_rows: i64,
+    ) -> c_int;
+    #[allow(dead_code)]
+    fn fg_compute_ple_rows_seq(
+        m: *const FgModel,
+        hist: *const i32,
+        n_hist: c_int,
+        tokens: *const i32,
+        n_tokens: c_int,
+        rows_out: *mut i32,
+    ) -> c_int;
+    fn fg_ctx_arm_ple_lookahead(
+        c: *mut FgCtx,
+        cur_tokens: *const i32,
+        n_cur: c_int,
+        next_tokens: *const i32,
+        n_next: c_int,
+    ) -> c_int;
+    fn fg_ctx_cancel_ple_lookahead(c: *mut FgCtx);
+    fn fg_ctx_release_ple_packed(c: *mut FgCtx);
     fn fg_selftest_ple_conv(nth: c_int) -> c_int;
     #[allow(dead_code)]
     fn fg_selftest_adaptive_threads(f: Option<FgExPoolRunFn>, pool_ud: *mut c_void) -> c_int;
@@ -721,7 +747,7 @@ impl GraphModel {
         }
         let mut names = Vec::new();
         let mut refs = Vec::new();
-        let mut ple_backing: Option<(std::path::PathBuf, u64, u64, usize, u64)> = None;
+        let mut ple_backing: Option<(std::path::PathBuf, u64, u64, usize, u64, i32, i64)> = None;
         for t in &s.tensors {
             let is_exp = t.name.contains("_exps.");
             let (data, region) = if let Some(m) = d.mats.get(&t.name) {
@@ -745,6 +771,8 @@ impl GraphModel {
                             mp.len as u64,
                             (t.bytes / n_rows) as usize,
                             n_rows,
+                            t.w.ggml_type(),
+                            t.shape[0] as i64,
                         ));
                     }
                 }
@@ -796,8 +824,8 @@ impl GraphModel {
             .meta_u64_pub("qwen4exp.ple.eos_token_id")
             .ok_or("ple eos")? as i32;
         let mut model = Self::from_refs(maps, None, names, &refs, &regions, &ple)?;
-        if let Some((path, off, file_len, row_bytes, n_rows)) = ple_backing {
-            model.try_attach_ple_io(&path, off, file_len, row_bytes, n_rows);
+        if let Some((path, off, file_len, row_bytes, n_rows, ggml_ty, ne0)) = ple_backing {
+            model.try_attach_ple_io(&path, off, file_len, row_bytes, n_rows, ggml_ty, ne0);
         }
         Ok(model)
     }
@@ -902,7 +930,7 @@ impl GraphModel {
         let mut names = Vec::with_capacity(weights.tensors.len());
         let mut repack_jobs = Vec::new();
         let mut dense_reads = Vec::new();
-        let mut ple_backing: Option<(std::path::PathBuf, u64, u64, usize, u64)> = None;
+        let mut ple_backing: Option<(std::path::PathBuf, u64, u64, usize, u64, i32, i64)> = None;
         let mut cold_mmap_ranges: Vec<(usize, usize)> = Vec::new();
         let mut repacked_output: Option<(kernels_sys::QType, usize, usize, usize)> = None;
         let mut dense_off = 0usize;
@@ -920,6 +948,8 @@ impl GraphModel {
                         mp.len as u64,
                         (tbytes / n_rows) as usize,
                         n_rows,
+                        t.ty.0 as i32,
+                        t.shape[0] as i64,
                     ));
                 }
                 cold_mmap_ranges.push(((mp.ptr as usize) + off as usize, t.bytes() as usize));
@@ -1038,8 +1068,8 @@ impl GraphModel {
         }
         model.dense_reads = dense_reads;
         model.dense_repack = repack_jobs;
-        if let Some((path, off, file_len, row_bytes, n_rows)) = ple_backing {
-            model.try_attach_ple_io(&path, off, file_len, row_bytes, n_rows);
+        if let Some((path, off, file_len, row_bytes, n_rows, ggml_ty, ne0)) = ple_backing {
+            model.try_attach_ple_io(&path, off, file_len, row_bytes, n_rows, ggml_ty, ne0);
         }
         // Pre-warm the hot BPE prefix (0..8192) + 4096-slot dynamic raw-row cache (~13.5-16.5 MiB)
         // for `token_embd.weight` so both trunk `model.input_embed` and `blk.40` `mtp_tok_embd`
@@ -1061,6 +1091,7 @@ impl GraphModel {
         Ok(model)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn try_attach_ple_io(
         &mut self,
         path: &std::path::Path,
@@ -1068,6 +1099,8 @@ impl GraphModel {
         file_len: u64,
         row_bytes: usize,
         n_rows: u64,
+        ggml_ty: i32,
+        ne0: i64,
     ) {
         match crate::ple_io::PleIo::open(
             path,
@@ -1078,15 +1111,26 @@ impl GraphModel {
             crate::ple_io::DEFAULT_CACHE_BYTES,
         ) {
             Ok(ple_io) => {
+                #[cfg(target_arch = "aarch64")]
+                if ne0 > 0 {
+                    ple_io.set_pack_format(crate::ple_io::PlePackFormat {
+                        ggml_ty,
+                        ne0,
+                        dequant_fn: fg_ple_dequant_rows,
+                    });
+                }
+                #[cfg(not(target_arch = "aarch64"))]
+                let _ = (ggml_ty, ne0);
                 let st = ple_io.stats();
                 let ud = (&*ple_io as *const crate::ple_io::PleIo) as *mut c_void;
                 // SAFETY: `_ple_io` is boxed (stable heap address) and dropped after `fg_model_free`.
                 unsafe {
                     fg_model_set_ple_fn(self.m, Some(crate::ple_io::PleIo::callback()), ud);
                 }
+                let packed_mode = st.packed_mode;
                 self._ple_io = Some(ple_io);
                 eprintln!(
-                    "qwen4-ple: async io_uring O_DIRECT enabled (row_bytes={row_bytes}, cache={:.1} MiB, {} rows)",
+                    "qwen4-ple: async io_uring O_DIRECT enabled (row_bytes={row_bytes}, cache={:.1} MiB, {} rows, packed={packed_mode:?})",
                     st.cache_bytes as f64 / (1024.0 * 1024.0),
                     st.cache_cap_rows,
                 );
@@ -1095,6 +1139,20 @@ impl GraphModel {
                 eprintln!("qwen4-ple: fallback to mmap get_rows ({e})");
             }
         }
+    }
+
+    pub fn set_ple_io_cpus(&self, cpus: &[usize]) -> bool {
+        self._ple_io.as_ref().is_some_and(|p| p.set_io_cpus(cpus))
+    }
+
+    pub fn ple_lookahead_enabled(&self) -> bool {
+        self._ple_io
+            .as_ref()
+            .is_some_and(|p| p.packed_mode() != crate::ple_io::PlePackedMode::Off)
+    }
+
+    pub fn ple_packed_dirty(&self) -> bool {
+        self._ple_io.as_ref().is_some_and(|p| p.packed_dirty())
     }
 
     pub fn save_ple_cache(&self) {
@@ -2687,6 +2745,42 @@ impl GraphCtx {
         }
     }
 
+    /// Stage chunk `N+1` PLE lookahead rows using `current_tokens` and context history so the
+    /// background PLE worker can prefetch and pre-pack FP32 rows while chunk `N` runs all 40 layers.
+    pub fn arm_ple_lookahead(&self, cur_tokens: &[i32], next_tokens: &[i32]) -> i32 {
+        if next_tokens.is_empty() {
+            return 1;
+        }
+        let (Ok(n_cur), Ok(n_next)) = (
+            c_int::try_from(cur_tokens.len()),
+            c_int::try_from(next_tokens.len()),
+        ) else {
+            return -1;
+        };
+        // SAFETY: valid context and read-only slices for the duration of the call.
+        unsafe {
+            fg_ctx_arm_ple_lookahead(
+                self.c,
+                cur_tokens.as_ptr(),
+                n_cur,
+                next_tokens.as_ptr(),
+                n_next,
+            )
+        }
+    }
+
+    /// Cancel any queued or in-flight PLE lookahead batch.
+    pub fn cancel_ple_lookahead(&self) {
+        // SAFETY: valid context.
+        unsafe { fg_ctx_cancel_ple_lookahead(self.c) };
+    }
+
+    /// Cancel pending PLE lookahead and free temporary packed FP32 buffers.
+    pub fn release_ple_packed(&self) {
+        // SAFETY: valid context.
+        unsafe { fg_ctx_release_ple_packed(self.c) };
+    }
+
     /// Serving cancel: while `flag` is non-zero, a running or new decode stops (between graph nodes) with
     /// `DECODE_ABORTED`. None = off.
     pub fn set_abort(&mut self, flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>) {
@@ -3500,6 +3594,430 @@ mod s1_tests {
             assert_eq!(rc_err, 0, "{label} fallback(err) bitwise mismatch");
         }
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn ple_packed_lookahead_0ulp_all_quant_types() {
+        use crate::ple_io::{PleIo, PlePackFormat, PlePackedMode};
+        use std::io::Write;
+        use std::path::{Path, PathBuf};
+
+        let base_dir = if Path::new("/var/tmp").is_dir() {
+            PathBuf::from("/var/tmp")
+        } else {
+            std::env::temp_dir()
+        };
+        let dir = base_dir.join(format!("oxe-ple-packed-0ulp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let cases: &[(i32, i64, &str)] = &[
+            (20, 128, "IQ4_NL_128"),
+            (20, 160, "IQ4_NL_160"),
+            (2, 128, "Q4_0_128"),
+            (12, 256, "Q4_K_256"),
+            (8, 128, "Q8_0_128"),
+            (1, 128, "F16_128"),
+            (30, 128, "BF16_128"),
+            (0, 128, "F32_128"),
+        ];
+
+        let mut rng = 0x9e37_79b9u32;
+        let mut next_f32 = || -> f32 {
+            rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+            ((rng >> 8) as i32 as f32 / 8388608.0) - 1.0
+        };
+
+        for &(ty, ne0, label) in cases {
+            let n_rows_total = 1024i64;
+            let row_bytes = unsafe { super::fg_row_size(ty, ne0) };
+            let mut src_f32 = vec![0.0f32; (n_rows_total * ne0) as usize];
+            for v in &mut src_f32 {
+                *v = next_f32() * 1.5;
+            }
+            let mut weight_buf = vec![0u8; (n_rows_total as usize) * row_bytes];
+            assert_eq!(
+                unsafe {
+                    super::fg_quantize_test_rows(
+                        ty,
+                        src_f32.as_ptr(),
+                        weight_buf.as_mut_ptr().cast(),
+                        n_rows_total,
+                        ne0,
+                    )
+                },
+                0,
+                "{label}: quantize failed"
+            );
+
+            let base_offset = 173u64;
+            let path = dir.join(format!("{label}.bin"));
+            {
+                let mut f = std::fs::File::create(&path).unwrap();
+                f.write_all(&vec![0x5Au8; base_offset as usize]).unwrap();
+                f.write_all(&weight_buf).unwrap();
+            }
+            let file_len = base_offset + weight_buf.len() as u64;
+
+            let ple = match PleIo::open(
+                &path,
+                base_offset,
+                file_len,
+                row_bytes,
+                n_rows_total as u64,
+                16 << 10,
+            ) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("O_DIRECT/io_uring unsupported here ({e}); skipping");
+                    let _ = std::fs::remove_dir_all(&dir);
+                    return;
+                }
+            };
+            ple.set_pack_format(PlePackFormat {
+                ggml_ty: ty,
+                ne0,
+                dequant_fn: super::fg_ple_dequant_rows,
+            });
+            ple.set_packed_mode(PlePackedMode::Auto);
+            let ud = (&*ple as *const PleIo) as *mut std::ffi::c_void;
+
+            // Duplicates, straddling rows, row 0, and EOF tail.
+            let mut c0 = Vec::with_capacity(512);
+            let mut c1 = Vec::with_capacity(512);
+            for i in 0..512i32 {
+                c0.push(if i % 4 == 0 {
+                    0
+                } else {
+                    (i * 7) % n_rows_total as i32
+                });
+                c1.push(if i % 5 == 0 {
+                    (n_rows_total - 1) as i32
+                } else if i % 3 == 0 {
+                    17
+                } else {
+                    (i * 13 + 3) % n_rows_total as i32
+                });
+            }
+
+            // Multi-chunk lookahead: arm C1 while C0 runs, then gather C1 via fg_selftest_ple_gather.
+            assert_eq!(ple.arm_lookahead(&c1), 0);
+            assert_eq!(
+                unsafe {
+                    super::fg_selftest_ple_gather(
+                        ty,
+                        ne0,
+                        n_rows_total,
+                        weight_buf.as_ptr().cast(),
+                        c0.as_ptr(),
+                        c0.len() as i64,
+                        8,
+                        Some(PleIo::callback()),
+                        ud,
+                    )
+                },
+                0,
+                "{label}: C0 raw gather mismatch"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            for nth in [1usize, 8usize] {
+                if nth == 8 {
+                    assert_eq!(ple.prefetch_lookahead(&c1), 0);
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                assert_eq!(
+                    unsafe {
+                        super::fg_selftest_ple_gather(
+                            ty,
+                            ne0,
+                            n_rows_total,
+                            weight_buf.as_ptr().cast(),
+                            c1.as_ptr(),
+                            c1.len() as i64,
+                            nth as std::ffi::c_int,
+                            Some(PleIo::callback()),
+                            ud,
+                        )
+                    },
+                    0,
+                    "{label}: C1 packed lookahead nth={nth} 0-ULP mismatch"
+                );
+            }
+            let st = ple.stats();
+            assert!(
+                st.lookahead_hits >= 2,
+                "{label}: expected lookahead hits, got {st:?}"
+            );
+            assert!(
+                st.packed_batches >= 2,
+                "{label}: expected packed batches, got {st:?}"
+            );
+
+            // Mismatched lookahead fallback (single row changed).
+            let mut c1_bad = c1.clone();
+            c1_bad[257] = (c1_bad[257] + 1) % n_rows_total as i32;
+            assert_eq!(ple.prefetch_lookahead(&c1), 0);
+            assert_eq!(
+                unsafe {
+                    super::fg_selftest_ple_gather(
+                        ty,
+                        ne0,
+                        n_rows_total,
+                        weight_buf.as_ptr().cast(),
+                        c1_bad.as_ptr(),
+                        c1_bad.len() as i64,
+                        8,
+                        Some(PleIo::callback()),
+                        ud,
+                    )
+                },
+                0,
+                "{label}: diverged lookahead fallback mismatch"
+            );
+
+            // Mode On single-chunk packed gather.
+            ple.set_packed_mode(PlePackedMode::On);
+            assert_eq!(
+                unsafe {
+                    super::fg_selftest_ple_gather(
+                        ty,
+                        ne0,
+                        n_rows_total,
+                        weight_buf.as_ptr().cast(),
+                        c0.as_ptr(),
+                        c0.len() as i64,
+                        8,
+                        Some(PleIo::callback()),
+                        ud,
+                    )
+                },
+                0,
+                "{label}: mode On packed gather mismatch"
+            );
+            ple.release_packed();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    #[ignore = "synthetic 16K/32K/64K multi-chunk PLE packed microbenchmark"]
+    fn ple_packed_multichunk_iq4nl_bench() {
+        use crate::ple_io::{PleIo, PlePackFormat, PlePackedMode};
+        use std::io::Write;
+        use std::path::{Path, PathBuf};
+        use std::time::{Duration, Instant};
+
+        const TY_IQ4_NL: i32 = 20;
+        const NE0: i64 = 128;
+        const PLE_HEADS: usize = 16;
+        const CHUNK_TOKS: usize = 4096;
+        const ROWS_PER_CHUNK: usize = CHUNK_TOKS * PLE_HEADS;
+        const N_ROWS_TOTAL: u64 = 1_500_000;
+
+        let base_dir = if Path::new("/var/tmp").is_dir() {
+            PathBuf::from("/var/tmp")
+        } else {
+            std::env::temp_dir()
+        };
+        let dir = base_dir.join(format!("oxe-ple-bench-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("iq4nl_ple.bin");
+        let row_bytes = unsafe { super::fg_row_size(TY_IQ4_NL, NE0) };
+        assert_eq!(row_bytes, 72);
+
+        let base_offset = 137u64;
+        let mut seed_f32 = vec![0.0f32; 4096 * NE0 as usize];
+        let mut rng = 0x1234_abcd_5678_ef01u64;
+        for v in &mut seed_f32 {
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            *v = ((rng >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0;
+        }
+        let mut seed_q = vec![0u8; 4096 * row_bytes];
+        assert_eq!(
+            unsafe {
+                super::fg_quantize_test_rows(
+                    TY_IQ4_NL,
+                    seed_f32.as_ptr(),
+                    seed_q.as_mut_ptr().cast(),
+                    4096,
+                    NE0,
+                )
+            },
+            0
+        );
+        {
+            let mut f = std::fs::File::create(&path).unwrap();
+            f.write_all(&vec![0u8; base_offset as usize]).unwrap();
+            let mut rem = N_ROWS_TOTAL as usize;
+            while rem > 0 {
+                let take = rem.min(4096);
+                f.write_all(&seed_q[..take * row_bytes]).unwrap();
+                rem -= take;
+            }
+            f.sync_all().unwrap();
+        }
+        let file_len = base_offset + N_ROWS_TOTAL * row_bytes as u64;
+
+        let make_rows = |chunk_idx: usize, salt: u64| -> Vec<i32> {
+            let mut out = Vec::with_capacity(ROWS_PER_CHUNK);
+            let mut s = 0x517c_c1b7_2722_0a95u64 ^ salt ^ ((chunk_idx as u64) << 20);
+            for i in 0..ROWS_PER_CHUNK {
+                if i % 5 == 0 {
+                    out.push(((i / 5) % 256 + chunk_idx * 17) as i32 % N_ROWS_TOTAL as i32);
+                } else {
+                    s = s
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    out.push(((s >> 33) % N_ROWS_TOTAL) as i32);
+                }
+            }
+            out
+        };
+
+        let run_case = |n_chunks: usize,
+                        warm: bool,
+                        mode: PlePackedMode,
+                        compute_ms: u64,
+                        salt: u64|
+         -> (f64, Vec<Vec<f32>>, crate::ple_io::PleStats) {
+            let ple = PleIo::open(
+                &path,
+                base_offset,
+                file_len,
+                row_bytes,
+                N_ROWS_TOTAL,
+                64 << 20,
+            )
+            .expect("PleIo::open O_DIRECT/io_uring");
+            ple.set_pack_format(PlePackFormat {
+                ggml_ty: TY_IQ4_NL,
+                ne0: NE0,
+                dequant_fn: super::fg_ple_dequant_rows,
+            });
+            ple.set_packed_mode(mode);
+            let chunks: Vec<Vec<i32>> = (0..n_chunks).map(|c| make_rows(c, salt)).collect();
+            let mut dst = vec![0.0f32; ROWS_PER_CHUNK * NE0 as usize];
+            let mut saved = Vec::with_capacity(n_chunks);
+            if warm {
+                let prev_mode = ple.packed_mode();
+                ple.set_packed_mode(PlePackedMode::Off);
+                for ch in &chunks {
+                    assert_eq!(ple.launch(ch), 0);
+                    let mut rp: *const u8 = std::ptr::null();
+                    assert_eq!(unsafe { ple.wait_ready(ch.len(), &mut rp) }, 0);
+                }
+                ple.set_packed_mode(prev_mode);
+            }
+            let l0 = Duration::from_micros(compute_ms * 1000 / 40);
+            let l_rest = Duration::from_micros(compute_ms * 1000 - l0.as_micros() as u64);
+            let mut gather_ms = 0.0f64;
+            for ci in 0..n_chunks {
+                if mode != PlePackedMode::Off && ci + 1 < n_chunks {
+                    assert_eq!(ple.arm_lookahead(&chunks[ci + 1]), 0);
+                }
+                assert_eq!(ple.launch(&chunks[ci]), 0);
+                if compute_ms > 0 {
+                    std::thread::sleep(l0);
+                }
+                let tg = Instant::now();
+                let mut pp: *const f32 = std::ptr::null();
+                let prc = if mode != PlePackedMode::Off {
+                    unsafe { ple.wait_packed(chunks[ci].len(), &mut pp) }
+                } else {
+                    1
+                };
+                if prc == 0 && !pp.is_null() {
+                    let src = unsafe { std::slice::from_raw_parts(pp, dst.len()) };
+                    dst.copy_from_slice(src);
+                } else {
+                    let mut rp: *const u8 = std::ptr::null();
+                    assert_eq!(unsafe { ple.wait_ready(chunks[ci].len(), &mut rp) }, 0);
+                    assert_eq!(
+                        unsafe {
+                            super::fg_ple_dequant_rows(
+                                TY_IQ4_NL,
+                                NE0,
+                                rp,
+                                dst.as_mut_ptr(),
+                                chunks[ci].len() as i64,
+                            )
+                        },
+                        0
+                    );
+                }
+                gather_ms += tg.elapsed().as_secs_f64() * 1e3;
+                saved.push(dst.clone());
+                if compute_ms > 0 {
+                    std::thread::sleep(l_rest);
+                }
+            }
+            let st = ple.stats();
+            ple.release_packed();
+            (gather_ms, saved, st)
+        };
+
+        for (i, &n_chunks) in [4usize, 8, 16].iter().enumerate() {
+            let prompt_k = n_chunks * 4;
+            for &warm in &[false, true] {
+                for &compute_ms in &[80u64, 400u64] {
+                    if compute_ms == 400 && n_chunks == 16 && warm {
+                        continue;
+                    }
+                    let salt = (i as u64 + 1) * 0x1000_0001
+                        + if warm { 0x999 } else { 0x111 }
+                        + (compute_ms << 32);
+                    let (before_ms, ref_outs, sb) =
+                        run_case(n_chunks, warm, PlePackedMode::Off, compute_ms, salt);
+                    let (after_ms, got_outs, sa) =
+                        run_case(n_chunks, warm, PlePackedMode::Auto, compute_ms, salt);
+                    let (after_all_ms, got_all, sa_on) =
+                        run_case(n_chunks, warm, PlePackedMode::On, compute_ms, salt);
+                    for ci in 0..n_chunks {
+                        let r: &[u8] = unsafe {
+                            std::slice::from_raw_parts(
+                                ref_outs[ci].as_ptr().cast(),
+                                ref_outs[ci].len() * 4,
+                            )
+                        };
+                        let g: &[u8] = unsafe {
+                            std::slice::from_raw_parts(
+                                got_outs[ci].as_ptr().cast(),
+                                got_outs[ci].len() * 4,
+                            )
+                        };
+                        let ga: &[u8] = unsafe {
+                            std::slice::from_raw_parts(
+                                got_all[ci].as_ptr().cast(),
+                                got_all[ci].len() * 4,
+                            )
+                        };
+                        assert_eq!(
+                            r, g,
+                            "{prompt_k}K warm={warm} cmp={compute_ms}ms chunk={ci} auto 0-ULP mismatch"
+                        );
+                        assert_eq!(
+                            r, ga,
+                            "{prompt_k}K warm={warm} cmp={compute_ms}ms chunk={ci} on 0-ULP mismatch"
+                        );
+                    }
+                    eprintln!(
+                        "BENCH {prompt_k}K warm={warm} chunk_compute={compute_ms}ms: before(off)={before_ms:.2}ms ({:.2}ms/ch, wake={}) | after(auto)={after_ms:.2}ms ({:.2}ms/ch, la_hits={}, packed={}) | after(on)={after_all_ms:.2}ms ({:.2}ms/ch, la_hits={}, packed={})",
+                        before_ms / n_chunks as f64,
+                        sb.worker_wakeups,
+                        after_ms / n_chunks as f64,
+                        sa.lookahead_hits,
+                        sa.packed_batches,
+                        after_all_ms / n_chunks as f64,
+                        sa_on.lookahead_hits,
+                        sa_on.packed_batches,
+                    );
+                }
+            }
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

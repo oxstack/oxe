@@ -95,7 +95,7 @@ fn index<const M: usize, const H: usize>(
         .with_min_len(128)
         .map(|packed| {
             let mut k = [0.; 128];
-            if kv.fp8 {
+            if kv.mode == crate::KvMode::Fp8 {
                 unpack_index(packed, &mut k)
             } else {
                 widen(packed, &mut k)
@@ -249,13 +249,13 @@ mod tests {
         let iq: Batch = samples(8 * 512).chunks(512).map(|x| x.to_vec()).collect();
         let proj: Batch = samples(32).chunks(4).map(|x| x.to_vec()).collect();
         let first = 257;
-        for compressed in [true, false] {
-            let mut kv = Kv::new(compressed);
+        for mode in [crate::KvMode::Fp8, crate::KvMode::F16] {
+            let mut kv = Kv::new(mode);
             let mut keys = vec![];
             for x in samples((first + 7) * 128).chunks(128) {
                 let mut key = [0.; 128];
                 let offset = kv.index.len();
-                if compressed {
+                if mode == crate::KvMode::Fp8 {
                     pack_index(&mut kv.index, x);
                     unpack_index(&kv.index[offset..], &mut key)
                 } else {
