@@ -2,7 +2,7 @@ use super::*;
 use crate::{mxfp4, oxmx4z::tests::fixture};
 use std::time::Instant;
 
-pub(crate) fn metrics(label: &str, a: &[Row], b: &[Row]) -> (f32, u32) {
+pub(crate) fn metrics(label: &str, a: &[Row], b: &[Row]) -> (f32, u32, f64) {
     assert_eq!(a.len(), b.len());
     let (mut aa, mut bb, mut ab) = (0., 0., 0.);
     let (mut abs, mut ulp) = (0f32, 0);
@@ -28,7 +28,7 @@ pub(crate) fn metrics(label: &str, a: &[Row], b: &[Row]) -> (f32, u32) {
         "{label} abs={abs:e} ulp={ulp} cos={:.15}",
         ab / (aa * bb).sqrt()
     );
-    (abs, ulp)
+    (abs, ulp, ab / (aa * bb).sqrt())
 }
 
 fn timed<T>(mut run: impl FnMut() -> T) -> (T, f64) {
@@ -366,4 +366,62 @@ fn invalid_shapes() {
     assert!(Expert::Raw(&[0; 16]).image(32, 32, 1.).is_none());
     assert!(moe(&[], &[], &[], 32).is_none());
     assert!(moe(&[Expert::Raw(&[])], &[1.], &[vec![0.; 32]], 4096).is_none());
+}
+
+#[test]
+#[ignore = "physical Apple GPU, OXE_NEMO_METAL=on"]
+fn trellis() {
+    use crate::stq::Rate;
+    assert!(enabled());
+    for rate in [Rate::Two, Rate::TwoAndHalf, Rate::Three] {
+        for sparse in [false, true] {
+            for m in 1usize..=8 {
+                let bench = sparse && m.is_power_of_two();
+                let count = if bench { 10 } else { 1 };
+                let x = inputs(m, NANO.latent);
+                let records = vec![(rate, m); count];
+                let mut run = crate::stq::tests::metal_fixture(&records, sparse, &x);
+                let ((cpu, cpu_zeros), a) = if bench {
+                    timed(|| run(false, false))
+                } else {
+                    (run(false, false), 0.)
+                };
+                let ((gpu, gpu_zeros), b) = if bench {
+                    timed(|| run(true, false))
+                } else {
+                    (run(true, false), 0.)
+                };
+                assert_eq!(cpu_zeros, gpu_zeros);
+                if bench {
+                    let mb =
+                        (count * 2 * NANO.latent * NANO.hidden / 512 * rate.tile()) as f64 / 1e6;
+                    println!("{rate:?} M={m} CPU={:.2} GPU={:.2} GB/s", mb / a, mb / b);
+                }
+                let (abs, _, cos) = metrics(&format!("{rate:?} sparse={sparse} M={m}"), &cpu, &gpu);
+                assert!(abs <= 1e-4 && cos >= 0.999999);
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "physical Apple GPU, OXE_NEMO_METAL=on"]
+fn trellis_mixed_ring() {
+    use crate::stq::Rate::*;
+    let x = inputs(8, NANO.latent);
+    let records = [(Three, 1), (TwoAndHalf, 8), (Two, 3)];
+    for sparse in [false, true] {
+        let mut run = crate::stq::tests::metal_fixture(&records, sparse, &x);
+        let (cpu, zeros) = run(false, false);
+        let (gpu, count) = run(true, false);
+        assert_eq!(zeros, count);
+        let (abs, _, cos) = metrics("mixed", &cpu, &gpu);
+        assert!(abs <= 1e-4 && cos >= 0.999999);
+        assert_eq!(gpu, run(true, false).0);
+        // Overwrite the same complete pages immediately after a joined
+        // submission. Previously resident weights must no longer contribute.
+        let (cleared, count) = run(true, true);
+        assert_eq!(count, 12 * NANO.hidden as u64);
+        assert!(cleared.iter().flatten().all(|&v| v == 0.));
+    }
 }

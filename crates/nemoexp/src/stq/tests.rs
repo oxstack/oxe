@@ -1915,3 +1915,84 @@ fn clamped_fisher_reconstruction() {
         pack_weighted(rate, &up, 128, importance).unwrap()
     });
 }
+
+#[cfg(target_os = "macos")]
+pub(crate) fn metal_fixture<'a>(
+    records: &'a [(Rate, usize)],
+    sparse: bool,
+    x: &'a [crate::Row],
+) -> impl FnMut(bool, bool) -> (crate::Batch, u64) + 'a {
+    // Fill all trellis symbols directly, with bounded normal half scales
+    // and mirrored sparse columns. No external pack or model is required.
+    let mut data =
+        memmap2::MmapMut::map_anon(records.iter().map(|&(r, _)| length(r)).sum()).unwrap();
+    let mut seed = 47u32;
+    for v in data.iter_mut() {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        *v = (seed >> 24) as u8;
+    }
+    let mut offset = 0;
+    let mut offsets = Vec::new();
+    for &(rate, _) in records {
+        offsets.push(offset);
+        let size = length(rate);
+        let (up, down) = data[offset..][..size].split_at_mut(size / 2);
+        offset += size;
+        for (i, mat) in [up, down].into_iter().enumerate() {
+            let n = if i == 1 && sparse { 1 } else { 4 };
+            for (j, tile) in mat.chunks_exact_mut(n * (rate.bytes() + 2)).enumerate() {
+                for scale in tile[..2 * n].chunks_exact_mut(2) {
+                    let sign = if n == 1 && (j / 6) % 2 != 0 { -1. } else { 1. };
+                    scale.copy_from_slice(
+                        &f16::from_f32(sign * (1. + (scale[0] % 16) as f32 / 16.) / 4096.)
+                            .to_le_bytes(),
+                    );
+                }
+            }
+        }
+    }
+    let ranks: Vec<_> = (0..x.len()).map(|i| 10 * i).collect();
+    let mut workers: Vec<_> = records
+        .iter()
+        .map(|&(_, m)| {
+            let mut panel = Scratch::panel(m * NANO.hidden);
+            if sparse {
+                panel.outputs.resize(m * NANO.latent, 0.);
+            }
+            Worker { panel, zeros: 0 }
+        })
+        .collect();
+    move |gpu, clear| {
+        if clear {
+            data.fill(0);
+        }
+        if gpu {
+            let jobs: Vec<_> = records
+                .iter()
+                .zip(&offsets)
+                .map(|(&(rate, m), &pos)| (rate, pos, &ranks[..m]))
+                .collect();
+            assert!(metal_dispatch(&mut workers, &jobs, &data, x, sparse));
+        } else {
+            crate::dispatch::chunks(&mut workers, 1, 1, |i, w| {
+                let (rate, m) = records[i];
+                w[0].run(rate, &data[offsets[i]..][..length(rate)], &ranks[..m], x)
+            });
+        }
+        let rows = workers
+            .iter()
+            .zip(records)
+            .flat_map(|(w, &(_, m))| {
+                let v = if sparse {
+                    &w.panel.outputs
+                } else {
+                    &w.panel.rows
+                };
+                v[..m * NANO.latent]
+                    .chunks_exact(NANO.latent)
+                    .map(|r| r.to_vec())
+            })
+            .collect();
+        (rows, workers.iter().map(|w| w.zeros).sum())
+    }
+}

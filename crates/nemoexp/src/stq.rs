@@ -262,12 +262,18 @@ impl Scratch {
         );
     }
 
+    #[inline]
     fn prepare<const M: usize>(&mut self, cols: usize) {
-        for a in 0..M {
+        self.prepare_rows(cols, M);
+    }
+
+    #[inline]
+    fn prepare_rows(&mut self, cols: usize, m: usize) {
+        for a in 0..m {
             let x = &mut self.rows[a * cols..][..cols];
             rotation::rotate(x);
             for (j, v) in x.as_chunks::<32>().0.iter().enumerate() {
-                let k = j * M + a;
+                let k = j * m + a;
                 let q = crate::q8::Block::quant(v);
                 self.factors[k] = q.scale;
                 self.q[k] = q.values;
@@ -931,6 +937,54 @@ impl Worker {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn metal_dispatch(
+    workers: &mut [Worker],
+    jobs: &[Job<'_>],
+    arena: &[u8],
+    x: &[crate::Row],
+    sparse: bool,
+) -> bool {
+    if workers.len() != jobs.len() {
+        return false;
+    }
+    // The native staging slot holds at most ten experts. A wider
+    // verification batch may hit more than ten distinct experts.
+    for (workers, jobs) in workers.chunks_mut(10).zip(jobs.chunks(10)) {
+        for cols in [NANO.latent, NANO.hidden] {
+            if sparse && cols == NANO.hidden {
+                break;
+            }
+            let panels = workers
+                .iter_mut()
+                .zip(jobs)
+                .map(|(worker, &(rate, pos, ranks))| {
+                    let s = &mut worker.panel;
+                    let m = ranks.len();
+                    if cols == NANO.latent {
+                        for (row, &rank) in s.rows.chunks_exact_mut(cols).zip(ranks) {
+                            row.copy_from_slice(&x[rank / 10]);
+                        }
+                    }
+                    s.prepare_rows(cols, m);
+                    crate::metal::StqPanel {
+                        weights: &arena[pos..][..length(rate)],
+                        input: &s.q,
+                        factors: &s.factors,
+                        output: if sparse { &mut s.outputs } else { &mut s.rows },
+                        rate,
+                        m,
+                        zeros: &mut worker.zeros,
+                    }
+                });
+            if !crate::metal::stq(panels, cols, sparse) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 type Job<'a> = (Rate, usize, &'a [usize]);
 
 // Includes the index, FIFO, single-token scratch and router buffers.
@@ -1233,6 +1287,17 @@ impl Store {
         Ok(job)
     }
 
+    fn use_metal(_stats: &crate::stats::Stats) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            _stats.fast_stq && !_stats.prefilling && crate::metal::trellis_enabled()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    }
+
     fn dispatch(
         &mut self,
         jobs: &[Job<'_>],
@@ -1242,10 +1307,16 @@ impl Store {
     ) {
         let start = std::time::Instant::now();
         let workers = &mut self.workers[..jobs.len()];
-        crate::dispatch::chunks(workers, 1, 1, |i, worker| {
-            let (rate, pos, ranks) = jobs[i];
-            worker[0].run(rate, &arena[pos..][..length(rate)], ranks, x);
-        });
+        #[cfg(target_os = "macos")]
+        let metal = Self::use_metal(stats) && metal_dispatch(workers, jobs, arena, x, self.sparse);
+        #[cfg(not(target_os = "macos"))]
+        let metal = false;
+        if !metal {
+            crate::dispatch::chunks(workers, 1, 1, |i, worker| {
+                let (rate, pos, ranks) = jobs[i];
+                worker[0].run(rate, &arena[pos..][..length(rate)], ranks, x);
+            });
+        }
         stats.expert_decode_ns += start.elapsed().as_nanos();
         for (worker, &(_, _, ranks)) in workers.iter().zip(jobs) {
             stats.zeros += worker.zeros;
@@ -1391,7 +1462,7 @@ impl Store {
         }
         let group = &ids[..count];
         stats.activations += (count * NANO.hidden) as u64;
-        if !self.sparse && latent.len() == 1 {
+        if !self.sparse && latent.len() == 1 && !Self::use_metal(stats) {
             let s = &mut self.scratch;
             s.rows[..NANO.latent].copy_from_slice(&latent[0]);
             s.prepare::<1>(NANO.latent);
@@ -1481,4 +1552,4 @@ pub(crate) fn write_mini_pack(path: &Path, plan: &Plan, format: Format) {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

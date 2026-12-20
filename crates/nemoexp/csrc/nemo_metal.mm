@@ -3,6 +3,7 @@
 #include <unistd.h>
 #include <unordered_map>
 #include <mutex>
+#include <algorithm>
 
 static const char source[] =
 #include "nemo.inc"
@@ -11,12 +12,12 @@ static const char source[] =
 struct Backend {
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
-    id<MTLComputePipelineState> pipeline[8];
+    id<MTLComputePipelineState> pipeline[11];
 };
 static Backend gpu;
 
 // Called exactly once through Rust OnceLock. All dispatch state is call-local.
-extern "C" bool nemo_metal_init(bool verbose) {
+extern "C" bool nemo_metal_init(bool verbose, bool trellis) {
     @autoreleasepool {
         gpu.device = MTLCreateSystemDefaultDevice();
         if (@available(macOS 15.0, *)) {
@@ -29,6 +30,8 @@ extern "C" bool nemo_metal_init(bool verbose) {
         if (!gpu.queue)
             return false;
         MTLCompileOptions *opts = [MTLCompileOptions new];
+        if (trellis)
+            opts.preprocessorMacros = @{@"NEMO_STQ": @1};
         opts.languageVersion = MTLLanguageVersion3_2;
         {
             opts.mathMode = MTLMathModeSafe;
@@ -39,8 +42,9 @@ extern "C" bool nemo_metal_init(bool verbose) {
         NSString *names[] = {@"nemo_up",      @"nemo_oxmx4z_decode_and_moe",
                              @"nemo_unpack",  @"nemo_dense_gemv",
                              @"nemo_lm_head", @"nemo_down",
-                             @"nemo_combine", @"nemo_q8"};
-        for (unsigned i = 0; i < 8; ++i) {
+                             @"nemo_combine", @"nemo_q8",
+                             @"nemo_stq_project", @"nemo_stq_sparse", @"nemo_stq_reduce"};
+        for (unsigned i = 0; i < (trellis ? 11u : 8u); ++i) {
             id<MTLFunction> fn = [lib newFunctionWithName:names[i]];
             if (fn)
                 gpu.pipeline[i] = [gpu.device newComputePipelineStateWithFunction:fn error:&error];
@@ -276,6 +280,106 @@ extern "C" bool nemo_metal_run(const Run *runs, size_t count) {
             if (runs[i].ids)
                 memcpy(runs[i].ids, results[i].winners.contents, runs[i].shape[3] * 4);
         }
+        return true;
+    }
+}
+
+// A submission borrows complete page-aligned records from the STQ ring.
+// The synchronous join precedes eviction, reuse and unmapping.
+struct StqJob {
+    const void *weights, *input, *factors;
+    float *output;
+    uint32_t rate, m;
+    int8_t levels[16];
+    uint64_t *zeros;
+};
+struct Trellis {
+    uint64_t weights;
+    uint32_t rate, m;
+    int8_t levels[16];
+};
+static_assert(sizeof(Trellis) == 32);
+
+extern "C" bool nemo_metal_stq(const StqJob *jobs, unsigned count, unsigned cols, bool sparse) {
+    @autoreleasepool {
+        if (!gpu.pipeline[10] || !count || count > 10 || (cols != 768 && cols != 4096) ||
+            (sparse && cols != 768))
+            return false;
+        unsigned rows = sparse || cols == 4096 ? 768 : 4096;
+        unsigned m = 0;
+        for (unsigned i = 0; i < count; ++i) {
+            if (!jobs[i].m || jobs[i].m > 8 || jobs[i].rate < 4 || jobs[i].rate > 6)
+                return false;
+            m = std::max(m, jobs[i].m);
+        }
+        // At most 80 rows, under 17 MiB including the 64 W2 stripes.
+        size_t slots = count * m;
+        size_t n = slots * cols;
+        size_t h = slots * 4096 * 4;
+        size_t y = slots * rows * 4;
+        size_t bytes = n + n / 8 + y + (sparse ? h + y * 64 : 0);
+        Buffer scratch = acquire(bytes);
+        if (!scratch)
+            return false;
+        auto ptr = (uint8_t *)scratch.contents;
+        auto cb = [gpu.queue commandBuffer];
+        auto enc = [cb computeCommandEncoder];
+        if (!enc)
+            return false;
+        Trellis desc[10] = {};
+        for (unsigned i = 0; i < count; ++i) {
+            const auto &job = jobs[i];
+            size_t len = 4096 * 12 * (2 + job.rate * 8);
+            if (uintptr_t(job.weights) % getpagesize() || len % getpagesize()) {
+                [enc endEncoding];
+                return false;
+            }
+            Buffer weights = shared(job.weights, len);
+            if (!weights) {
+                [enc endEncoding];
+                return false;
+            }
+            [enc useResource:weights usage:MTLResourceUsageRead];
+            desc[i] = {weights.gpuAddress, job.rate, job.m, {}};
+            memcpy(desc[i].levels, job.levels, 16);
+            memcpy(ptr + i * m * cols, job.input, job.m * cols);
+            memcpy(ptr + n + i * m * cols / 8, job.factors, job.m * cols / 8);
+        }
+        size_t dst = n + n / 8;
+        auto send = [&](unsigned op, unsigned width) {
+            [enc setComputePipelineState:gpu.pipeline[op]];
+            [enc dispatchThreads:MTLSizeMake(width, m, count)
+                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        };
+        [enc setBytes:desc length:count * sizeof(Trellis) atIndex:0];
+        [enc setBuffer:scratch offset:0 atIndex:1];
+        [enc setBuffer:scratch offset:n atIndex:2];
+        [enc setBuffer:scratch offset:dst atIndex:3];
+        [enc setBytes:&cols length:4 atIndex:4];
+        send(8, cols == 768 ? 4096 : 768);
+        if (sparse) {
+            [enc setBuffer:scratch offset:dst atIndex:1];
+            [enc setBuffer:scratch offset:dst + h atIndex:2];
+            send(9, 96 * 64);
+            [enc setBuffer:scratch offset:dst + h atIndex:1];
+            [enc setBuffer:scratch offset:dst + h + y * 64 atIndex:2];
+            send(10, 768);
+        }
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted)
+            return false;
+        for (unsigned i = 0; i < count; ++i) {
+            if (cols == 768) {
+                auto hidden = (const float *)(ptr + dst) + i * m * 4096;
+                *jobs[i].zeros = std::count(hidden, hidden + jobs[i].m * 4096, 0.f);
+            }
+            size_t offset = dst + (sparse ? h + y * 64 : 0);
+            memcpy(jobs[i].output, ptr + offset + i * m * rows * 4, jobs[i].m * rows * 4);
+        }
+        std::lock_guard<std::mutex> lock(poolLock);
+        spare = scratch;
         return true;
     }
 }

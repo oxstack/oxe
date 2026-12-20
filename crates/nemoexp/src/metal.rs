@@ -51,12 +51,13 @@ impl Drop for Mapping {
 unsafe extern "C" {
     fn nemo_metal_map(ptr: *const u8, n: usize) -> usize;
     fn nemo_metal_unmap(handle: usize);
-    fn nemo_metal_init(verbose: bool) -> bool;
+    fn nemo_metal_init(verbose: bool, trellis: bool) -> bool;
     fn nemo_metal_run(runs: *const Run, count: usize) -> bool;
 }
 
 struct MetalBackend {
     zip: bool,
+    trellis: bool,
 }
 fn backend() -> Option<&'static MetalBackend> {
     static CACHE: OnceLock<Option<MetalBackend>> = OnceLock::new();
@@ -69,8 +70,10 @@ fn backend() -> Option<&'static MetalBackend> {
             if !matches!(mode.as_str(), "auto" | "on") {
                 return None;
             }
+            let trellis = std::env::var("OXE_NEMO_METAL_STQ").as_deref() == Ok("1");
             // SAFETY: OnceLock publishes the immutable pipeline set after successful init.
-            unsafe { nemo_metal_init(mode == "on") }.then(|| MetalBackend {
+            unsafe { nemo_metal_init(mode == "on", trellis || cfg!(test)) }.then(|| MetalBackend {
+                trellis,
                 zip: std::env::var("OXE_NEMO_METAL_OXMX4Z").as_deref() == Ok("1"),
             })
         })
@@ -328,6 +331,76 @@ pub(crate) fn dense(
         .iter()
         .all(|row| row.iter().fold(true, |valid, v| valid & v.is_finite())))
     .then_some((out, ids))
+}
+
+pub(crate) fn trellis_enabled() -> bool {
+    backend().is_some_and(|b| b.trellis)
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct StqJob {
+    weights: *const u8,
+    input: *const [i8; 32],
+    factors: *const f32,
+    output: *mut f32,
+    rate: u32,
+    m: u32,
+    levels: [i8; 16],
+    zeros: *mut u64,
+}
+unsafe extern "C" {
+    fn nemo_metal_stq(jobs: *const StqJob, count: u32, cols: u32, sparse: bool) -> bool;
+}
+
+pub(crate) struct StqPanel<'a> {
+    pub weights: &'a [u8],
+    pub input: &'a [[i8; 32]],
+    pub factors: &'a [f32],
+    pub output: &'a mut [f32],
+    pub rate: crate::stq::Rate,
+    pub m: usize,
+    pub zeros: &'a mut u64,
+}
+
+pub(crate) fn stq<'a>(
+    panels: impl ExactSizeIterator<Item = StqPanel<'a>>,
+    cols: usize,
+    sparse: bool,
+) -> bool {
+    if !enabled()
+        || !(1..=10).contains(&panels.len())
+        || !matches!(cols, 768 | 4096)
+        || sparse && cols != 768
+    {
+        return false;
+    }
+    let rows = if sparse || cols == 4096 { 768 } else { 4096 };
+    let count = panels.len();
+    let mut jobs = [StqJob::default(); 10];
+    for (job, p) in jobs.iter_mut().zip(panels) {
+        if !(1..=8).contains(&p.m)
+            || p.weights.len() != 2 * NANO.latent * NANO.hidden / 512 * p.rate.tile()
+            || p.input.len() < p.m * cols / 32
+            || p.factors.len() < p.m * cols / 32
+            || p.output.len() < p.m * rows
+        {
+            return false;
+        }
+        *job = StqJob {
+            weights: p.weights.as_ptr(),
+            input: p.input.as_ptr(),
+            factors: p.factors.as_ptr(),
+            output: p.output.as_mut_ptr(),
+            rate: p.rate as u32,
+            m: p.m as u32,
+            levels: p.rate.levels(),
+            zeros: p.zeros,
+        };
+    }
+    // SAFETY: checked complete records and panel spans above. Exclusive output
+    // borrows and all shared inputs remain live until the joined command returns.
+    unsafe { nemo_metal_stq(jobs.as_ptr(), count as u32, cols as u32, sparse) }
 }
 
 #[cfg(test)]

@@ -341,3 +341,103 @@ kernel void nemo_lm_head(device const float *y [[buffer(2)]], constant uint4 &s 
         if (!lane) ids[t]=index;
     }
 }
+
+#ifdef NEMO_STQ
+// STQ paths start in state zero. The predecessor is the low bit of
+// the previous symbol, even when the current symbol has a third bit.
+struct Trellis {
+    device const uchar *w;
+    uint rate, m;
+    char levels[16];
+};
+
+inline uint stq_path(device const uchar *p, uint i, uint rate) {
+    uint lo = p[i] | (uint(p[i+16]) << 8);
+    uint hi = 0;
+    if (rate == 6) hi = p[32+i];
+    if (rate == 5) {
+        uint nibble = (p[32+i%8] >> (4*(i/8))) & 15;
+        hi = ((nibble | (nibble << 2)) & 51);
+        hi = ((hi | (hi << 1)) & 85) << 1;
+    }
+    return lo | (hi << 16);
+}
+
+inline uint stq_index(uint path, uint t) {
+    uint prev = ((path << 2) >> (2*t)) & 1;
+    return prev | (((path >> (2*t)) & 3) << 1) | (((path >> (16+t)) & 1) << 3);
+}
+
+// One thread owns a row. Accumulate integer dots in 32-element blocks,
+// then apply the two rounded products in ARM projection order.
+kernel void nemo_stq_project(constant Trellis *jobs, device const char4 *input,
+                             device const float *factors, device float *out,
+                             constant uint &cols, uint3 id [[thread_position_in_grid]], uint3 grid [[threads_per_grid]]) {
+    constant Trellis &job = jobs[id.z];
+    if (id.y >= job.m) return;
+    // Each SIMD half holds a complete codebook. All 32 lanes visit
+    // the same tile and token, including the sparse skip below.
+    int level = job.levels[id.x%16];
+    uint bytes = job.rate*8, tile = 8+4*bytes;
+    uint rows = cols == 768 ? 4096 : 768;
+    device const uchar *w = job.w + (cols == 768 ? 0 : 6144*tile)
+                            + id.x/4*(cols/128)*tile;
+    float sum = 0;
+    for (uint j=0; j<cols/128; ++j, w+=tile) {
+        float scale = float(((device const half *)w)[id.x%4]);
+        for (uint b=0; b<4; ++b) {
+            uint k = id.z*grid.y*(cols/32)+(4*j+b)*job.m+id.y;
+            device const uchar *p = w+8+b*bytes;
+            uint4 paths;
+            for (uint i=0; i<4; ++i) paths[i]=stq_path(p,4*(id.x%4)+i,job.rate);
+            int total = 0;
+            #pragma unroll
+            for (uint t=0; t<8; ++t) {
+                char4 x = input[8*k+t];
+                for (uint i=0; i<4; ++i)
+                    total += int(x[i])*simd_shuffle(level,ushort(stq_index(paths[i],t)));
+            }
+            sum += (float(total)*scale)*factors[k];
+        }
+    }
+    if (cols == 768) {
+        float a = precise::tanh(max(sum,0.f)/16.f)*16.f;
+        sum = a*a;
+    }
+    out[(id.z*grid.y+id.y)*rows+id.x] = sum;
+}
+
+// Each group of 16 adjacent lanes follows the 16 interleaved paths in
+// a sparse column. Skip zero activations before touching column data.
+kernel void nemo_stq_sparse(constant Trellis *jobs, device const float *h,
+                            device float *partial, uint3 id [[thread_position_in_grid]], uint3 grid [[threads_per_grid]]) {
+    constant Trellis &job = jobs[id.z];
+    if (id.y >= job.m) return;
+    uint row=id.z*grid.y+id.y, stripe=id.x/96, tile=id.x%96/16, lane=id.x%16;
+    int level=job.levels[lane];
+    uint stride=2+job.rate*8;
+    device const uchar *down=job.w+4096*6*stride;
+    float sums[8]={};
+    for (uint c=stripe*64; c<(stripe+1)*64; ++c) {
+        float a=h[row*4096+c];
+        if (a==0) continue;
+        device const uchar *p=down+(6*c+tile)*stride;
+        float factor=a*float(*(device const half *)p);
+        uint path=stq_path(p+2,lane,job.rate);
+        #pragma unroll
+        for (uint t=0; t<8; ++t)
+            sums[t]=fma(float(simd_shuffle(level,ushort(stq_index(path,t)))),factor,sums[t]);
+    }
+    for (uint t=0; t<8; ++t)
+        partial[(row*64+stripe)*768+tile*128+t*16+lane]=sums[t];
+}
+
+kernel void nemo_stq_reduce(constant Trellis *jobs, device const float *partial,
+                            device float *out, uint3 id [[thread_position_in_grid]], uint3 grid [[threads_per_grid]]) {
+    if (id.y >= jobs[id.z].m) return;
+    uint row=id.z*grid.y+id.y;
+    float sum=0;
+    for (uint s=0; s<64; ++s) sum+=partial[(row*64+s)*768+id.x];
+    out[row*768+id.x]=sum;
+}
+#endif
