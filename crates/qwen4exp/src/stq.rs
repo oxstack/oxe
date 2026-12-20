@@ -5,8 +5,9 @@ use half::f16;
 mod kernel;
 use kernel::{dot, Rate};
 mod store;
+pub(crate) use store::checkpoint;
 pub(crate) use store::Sidecar;
-pub use store::{check_mapped_fallback, pack, pack_format, Format};
+pub use store::{check_mapped_fallback, pack, pack_format, pack_profile, Format};
 
 const MATRIX: usize = N_EMBD * FF_EXP;
 
@@ -370,3 +371,172 @@ impl Scratch {
 pub(crate) use store::expand;
 #[cfg(test)]
 mod tests;
+
+fn profile_rates(
+    path: &std::path::Path,
+    id: [u8; 32],
+    target: Option<f64>,
+) -> Result<Vec<Rate>, String> {
+    let doc = crate::xray::read_json(path, 16 << 20)?;
+    if doc["version"] != 1 || doc["checkpoint"] != crate::xray::hex(id) {
+        return Err("unsupported xray version or checkpoint fingerprint mismatch".into());
+    }
+    let layers = doc["layers"]
+        .as_array()
+        .filter(|v| v.len() == LAYERS)
+        .ok_or("xray layer count mismatch")?;
+    let mut rates = vec![None; LAYERS * EXPERTS];
+    let mut high = Vec::new();
+    for l in layers {
+        let layer = l["layer"]
+            .as_u64()
+            .filter(|&n| n < LAYERS as u64)
+            .ok_or("invalid layer")? as usize;
+        for row in l["experts"]
+            .as_array()
+            .filter(|v| v.len() == EXPERTS)
+            .ok_or("xray expert count mismatch")?
+        {
+            let expert = row["expert_id"]
+                .as_u64()
+                .filter(|&n| n < EXPERTS as u64)
+                .ok_or("invalid expert")? as usize;
+            let key = layer * EXPERTS + expert;
+            let rate = match (row["bucket"].as_str(), row["bpw"].as_f64()) {
+                (Some("High"), Some(3.)) => Rate::Three,
+                (Some("SafeUnknown"), Some(2.5)) => Rate::TwoAndHalf,
+                (Some("ForeignSpecialist"), Some(2.)) => Rate::Two,
+                _ => return Err(format!("invalid bucket or bpw at {layer}/{expert}")),
+            };
+            if rates[key].replace(rate).is_some() {
+                return Err("duplicate xray expert".into());
+            }
+            if rate == Rate::Three && target.is_some() {
+                let mass = row["keep_mass"]
+                    .as_f64()
+                    .filter(|m| m.is_finite() && *m >= 0.)
+                    .ok_or("invalid keep_mass")?;
+                high.push((
+                    mass,
+                    row["hits"].as_u64().ok_or("invalid hits")?,
+                    row["prompts"].as_u64().ok_or("invalid prompts")?,
+                    key,
+                ));
+            }
+        }
+    }
+    let mut rates = rates
+        .into_iter()
+        .collect::<Option<Vec<_>>>()
+        .ok_or("missing expert")?;
+    let bytes = budget(&mut rates, high, target)?;
+    let [a, b, c] = [Rate::Three, Rate::TwoAndHalf, Rate::Two]
+        .map(|r| rates.iter().filter(|&&v| v == r).count());
+    eprintln!("OXQSTQ2 3.0={a} 2.5={b} 2.0={c} total_bytes={bytes}");
+    Ok(rates)
+}
+
+fn budget(
+    rates: &mut [Rate],
+    mut high: Vec<(f64, u64, u64, usize)>,
+    target: Option<f64>,
+) -> Result<usize, String> {
+    use store::record_bytes;
+    let mut bytes =
+        store::OVERHEAD + rates.len() + rates.iter().copied().map(record_bytes).sum::<usize>();
+    if let Some(gb) = target {
+        if !gb.is_finite() || gb <= 0. {
+            return Err("expected positive finite decimal GB".into());
+        }
+        let step = record_bytes(Rate::Three) - record_bytes(Rate::TwoAndHalf);
+        let floor = bytes - high.len() * step;
+        let exceeds = |n: usize| n as f64 / 1e9 > gb;
+        if exceeds(floor) {
+            return Err(format!("target below protected floor of {floor} bytes"));
+        }
+        // Finite masses and a unique layer-major key give a total ordering.
+        high.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap());
+        for (_, _, _, key) in high {
+            if !exceeds(bytes) {
+                break;
+            }
+            rates[key] = Rate::TwoAndHalf;
+            bytes -= step;
+        }
+    }
+    Ok(bytes)
+}
+
+#[test]
+fn exact_budget() {
+    use Rate::*;
+    let original = [Three, Three, Three, Three, Three, TwoAndHalf, Two];
+    let ranking = vec![
+        (1., 2, 2, 3),
+        (1., 2, 2, 2),
+        (1., 2, 1, 4),
+        (1., 1, 5, 1),
+        (2., 0, 0, 0),
+    ];
+    let mut rates = original;
+    let full = budget(&mut rates, ranking.clone(), None).unwrap();
+    assert_eq!(full, 87 + 5 * 1228800 + 1032192 + 835584);
+    let gb = |b: usize| Some(b as f64 / 1e9);
+    let mut expected = original;
+    for (n, key) in [1, 4, 2, 3, 0].into_iter().enumerate() {
+        let bytes = full - n * 196608;
+        rates = original;
+        assert_eq!(
+            budget(&mut rates, ranking.clone(), gb(bytes)).unwrap(),
+            bytes
+        );
+        assert_eq!(rates, expected);
+        expected[key] = TwoAndHalf;
+        rates = original;
+        assert_eq!(
+            budget(&mut rates, ranking.clone(), gb(bytes - 1)).unwrap(),
+            bytes - 196608
+        );
+        assert_eq!(rates, expected);
+    }
+    rates = original;
+    assert!(budget(&mut rates, ranking, gb(full - 5 * 196608 - 1)).is_err());
+    assert_eq!(rates, original);
+}
+
+#[test]
+fn complete_profile_validation() {
+    use serde_json::json;
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let id = [42; 32];
+    let mut doc = json!({"version":1,"checkpoint":crate::xray::hex(id),"layers":(0..LAYERS).rev().map(|l|json!({
+        "layer":l,"experts":(0..EXPERTS).rev().map(|i|json!({"expert_id":i,"bucket":"SafeUnknown","bpw":2.5})).collect::<Vec<_>>()
+    })).collect::<Vec<_>>()});
+    let parse = |v: &serde_json::Value| {
+        std::fs::write(file.path(), serde_json::to_vec(v).unwrap()).unwrap();
+        profile_rates(file.path(), id, Some(12.))
+    };
+    doc["layers"][0]["experts"][0] =
+        json!({"expert_id":255,"bucket":"High","bpw":3.,"keep_mass":1.0,"hits":2,"prompts":1});
+    doc["layers"][0]["experts"][1] = json!({"expert_id":254,"bucket":"ForeignSpecialist","bpw":2.});
+    let rates = parse(&doc).unwrap();
+    assert_eq!(rates.len(), 10240);
+    assert_eq!(&rates[10237..], &[Rate::TwoAndHalf, Rate::Two, Rate::Three]);
+    assert!(profile_rates(file.path(), [0; 32], None).is_err());
+    for (key, bad) in [
+        ("expert_id", json!(254)),
+        ("bpw", json!(2.)),
+        ("bucket", json!("deleted")),
+        ("hits", json!(null)),
+        ("keep_mass", json!(-1)),
+    ] {
+        let old = doc["layers"][0]["experts"][0][key].take();
+        doc["layers"][0]["experts"][0][key] = bad;
+        assert!(parse(&doc).is_err());
+        doc["layers"][0]["experts"][0][key] = old;
+    }
+    doc["layers"][0]["experts"].as_array_mut().unwrap().pop();
+    assert!(parse(&doc).is_err());
+    doc["layers"].as_array_mut().unwrap().pop();
+    assert!(parse(&doc).is_err());
+}
