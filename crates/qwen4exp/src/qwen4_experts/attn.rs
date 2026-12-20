@@ -40,8 +40,6 @@ impl Default for State {
 
 #[derive(Default)]
 pub(super) struct Planner {
-    #[cfg(target_os = "linux")]
-    pub(super) file: std::sync::OnceLock<File>,
     pub(super) mode: Mode,
     state: UnsafeCell<State>,
     layers: AtomicU64,
@@ -152,13 +150,7 @@ impl Qwen4Experts {
                 }
                 let mask = 1 << (e % 64);
                 let word = &mut s.advised[l][e / 64];
-                if *word & mask == 0
-                    && self
-                        .attn
-                        .file
-                        .get()
-                        .is_some_and(|file| self.stq.advise_expert(file, l, e))
-                {
+                if *word & mask == 0 && self.stq.advise_expert(l, e) {
                     *word |= mask;
                     bits[e / 64] |= mask;
                 }
@@ -366,9 +358,7 @@ mod tests {
         for format in [Format::V1, Format::V2] {
             let mut exp = prewarm_fixture();
             exp.attn.mode = Mode::Auto;
-            let (side, fd) = Sidecar::advice_fixture(format);
-            exp.stq = side;
-            exp.attn.file.set(fd).unwrap();
+            exp.stq = Sidecar::advice_fixture(format);
             let project = |exp: &Qwen4Experts| {
                 let input = [1.0; N_EMBD];
                 let mut output = vec![f32::NAN; TOP_K * N_EMBD];

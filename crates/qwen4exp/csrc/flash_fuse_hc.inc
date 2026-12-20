@@ -406,7 +406,8 @@ bool fuse_hc_mix_supported(int64_t nt, const ggml_tensor * w_down, const ggml_te
 // Mode bar->param == 1 (folded hc_pre_gated): returns dst F32 [(embd + n_inj) * nt, 1] where
 //   [0, embd*nt) is contiguous mixed [embd, nt] and [embd*nt, (embd+n_inj)*nt) is contiguous inject [n_inj, nt].
 ggml_tensor * fuse_build_hc_mix(ggml_context * ctx0, FuseBarrier * bar, ggml_tensor * x, ggml_tensor * w_norm,
-                                ggml_tensor * w_down, ggml_tensor * w_up, ggml_tensor * w_inject, bool exact = false) {
+                                ggml_tensor * w_down, ggml_tensor * w_up, ggml_tensor * w_inject, bool exact = false,
+                                ggml_custom_op_t folded_op = fuse_hc_mix_op) {
     const int64_t embd = x->ne[0];
     const int64_t D = HC * embd;
     const int64_t nt = x->ne[2];
@@ -415,7 +416,7 @@ ggml_tensor * fuse_build_hc_mix(ggml_context * ctx0, FuseBarrier * bar, ggml_ten
     ggml_tensor * args[5] = {x, w_norm, w_down, w_up, w_inject};
     const int n_args = w_inject ? 5 : 4;
     if (bar && bar->param == 1) {
-        return ggml_custom_4d(ctx0, GGML_TYPE_F32, (embd + n_inj) * nt, 1, 1, 1, args, n_args, fuse_hc_mix_op,
+        return ggml_custom_4d(ctx0, GGML_TYPE_F32, (embd + n_inj) * nt, 1, 1, 1, args, n_args, folded_op,
                               GGML_N_TASKS_MAX, bar);
     }
     return ggml_custom_4d(ctx0, GGML_TYPE_F32, 2 * D + n_inj, nt, 1, 1, args, n_args, fuse_hc_mix_op,
