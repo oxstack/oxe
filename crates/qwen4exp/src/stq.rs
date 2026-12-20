@@ -13,6 +13,31 @@ const MATRIX: usize = N_EMBD * FF_EXP;
 
 // Orthonormal signed Walsh-Hadamard, independent of thread and row order.
 fn rotate(row: &mut [f32]) {
+    #[cfg(qsa_asm)]
+    if matches!(row.len(), N_EMBD | FF_EXP) && row.len().is_power_of_two() && row.len() >= 16 {
+        unsafe extern "C" {
+            fn oxe_qwen4_rotate(x: *mut f32, signs: *const f32, n: usize);
+        }
+        fn signs<const N: usize>() -> [f32; N] {
+            let mut values = [1.; N];
+            normalize(&mut values);
+            values
+        }
+        static UP: std::sync::LazyLock<[f32; N_EMBD]> = std::sync::LazyLock::new(signs);
+        static DOWN: std::sync::LazyLock<[f32; FF_EXP]> = std::sync::LazyLock::new(signs);
+        let factors = if row.len() == N_EMBD {
+            UP.as_ptr()
+        } else {
+            DOWN.as_ptr()
+        };
+        // SAFETY: the immutable table matches the complete power-of-two row.
+        unsafe { oxe_qwen4_rotate(row.as_mut_ptr(), factors, row.len()) };
+        return;
+    }
+    rotate_ref(row);
+}
+
+fn normalize(row: &mut [f32]) {
     let mut seed = 0x9e3779b9u32;
     let norm = (row.len() as f32).sqrt().recip();
     for v in row.iter_mut() {
@@ -21,6 +46,10 @@ fn rotate(row: &mut [f32]) {
         seed ^= seed << 5;
         *v *= if seed & 1 == 0 { norm } else { -norm };
     }
+}
+
+fn rotate_ref(row: &mut [f32]) {
+    normalize(row);
     let mut stride = 1;
     while stride < row.len() {
         for pair in row.chunks_exact_mut(2 * stride) {

@@ -26,6 +26,35 @@ fn random(seed: &mut u32) -> u8 {
 }
 const RATES: [Rate; 3] = [Rate::Two, Rate::TwoAndHalf, Rate::Three];
 
+#[cfg(qsa_asm)]
+#[test]
+fn rotation_bits() {
+    let mut seed = 513;
+    for i in 0..2054 {
+        let n = [0, 1, 31, FF_EXP - 1, N_EMBD + 1, 768]
+            .get(i)
+            .copied()
+            .unwrap_or([FF_EXP, N_EMBD][i % 2]);
+        let mut data = vec![1.; n + 2];
+        for v in &mut data[1..1 + n] {
+            *v = match random(&mut seed) {
+                0 => -0.,
+                1 => 0.,
+                2 => f32::from_bits(1),
+                3 => -f32::from_bits(0x7fffff),
+                _ => seed as i32 as f32 / 12345.,
+            };
+        }
+        let mut expected = data.clone();
+        rotate_ref(&mut expected[1..1 + n]);
+        rotate(&mut data[1..1 + n]);
+        assert!(data
+            .iter()
+            .zip(expected)
+            .all(|(a, b)| a.to_bits() == b.to_bits()));
+    }
+}
+
 #[test]
 fn full_projections() {
     let mut seed = 777;

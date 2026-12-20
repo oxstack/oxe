@@ -2,6 +2,7 @@ fn main() {
     use std::env::var;
     println!("cargo:rustc-check-cfg=cfg(nemo_block_asm)");
     println!("cargo:rerun-if-changed=src/mxfp4_up.S");
+    println!("cargo:rerun-if-changed=src/mxfp4_decode.S");
     println!("cargo:rerun-if-changed=src/e4m3.S");
     println!("cargo:rerun-if-changed=src/quant32.S");
     println!("cargo:rerun-if-changed=src/native16.S");
@@ -34,6 +35,7 @@ fn main() {
             cc::Build::new()
                 .files([
                     "src/mxfp4_up.S",
+                    "src/mxfp4_decode.S",
                     "src/e4m3.S",
                     "src/quant32.S",
                     "src/q5_batch.S",
