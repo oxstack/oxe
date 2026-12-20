@@ -1,0 +1,56 @@
+--- a/crates/server/src/qwen4_engine.rs
++++ b/crates/server/src/qwen4_engine.rs
+@@ -4450,4 +4450,22 @@
+                     m.pending_h.copy_from_slice(last);
+                 }
++                if !quiet
++                    && tokens.len() > 1
++                    && matches!(cur_pos + tokens.len(), 16456 | 20480 | 4096)
++                {
++                    assert!(self.logits_dirty_row.is_none());
++                    let bytes: Vec<u8> = self.logits.iter().flat_map(|x| x.to_le_bytes()).collect();
++                    use std::io::Write;
++                    std::fs::OpenOptions::new()
++                        .create(true)
++                        .append(true)
++                        .open(
++                            std::path::PathBuf::from(std::env::var_os("HOME").unwrap())
++                                .join("probe.bin"),
++                        )
++                        .unwrap()
++                        .write_all(&bytes)
++                        .unwrap();
++                }
+                 if !quiet {
+                     self.ctx.release_prefill_scratch();
+@@ -4486,4 +4504,20 @@
+                 }
+                 .map_err(EngineError)?;
++            }
++            if !quiet && tokens.len() > 1 && matches!(cur_pos + tokens.len(), 16456 | 20480 | 4096)
++            {
++                assert!(self.logits_dirty_row.is_none());
++                let bytes: Vec<u8> = self.logits.iter().flat_map(|x| x.to_le_bytes()).collect();
++                use std::io::Write;
++                std::fs::OpenOptions::new()
++                    .create(true)
++                    .append(true)
++                    .open(
++                        std::path::PathBuf::from(std::env::var_os("HOME").unwrap())
++                            .join("probe.bin"),
++                    )
++                    .unwrap()
++                    .write_all(&bytes)
++                    .unwrap();
+             }
+             if ids.len() == 1 {
+--- a/tools/lab/m4-night/wave_m3.py
++++ b/tools/lab/m4-night/wave_m3.py
+@@ -100,4 +100,7 @@
+             for case in prompts:
+                 row = measure_case(*case, sampled)
++                probe = Path(home) / "probe.bin"
++                if probe.exists():
++                    probe.rename(args.out / (label+"-"+row["case"]+".bin"))
+                 rows.append(row)
+                 print(label, row["case"], row["cache_n"], row["ttft_ms"], row["tokens"][:6], flush=True)

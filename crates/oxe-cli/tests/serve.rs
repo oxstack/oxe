@@ -98,6 +98,15 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(b"0\r\n\r\n")
             self.wfile.flush()
             return
+        if self.path == "/v1/responses":
+            req = json.loads(body)
+            return self.reply(200, json.dumps({
+                "id": "resp_fake",
+                "object": "response",
+                "status": "completed",
+                "model": req.get("model", alias),
+                "output": [],
+            }).encode())
         if self.path not in ("/v1/chat/completions", "/v1/completions"):
             return self.reply(404, b'{}')
         req = json.loads(body)
@@ -504,7 +513,7 @@ fn health_and_models_list_every_configured_model() {
     assert_eq!(value["object"], "list");
     let rows = value["data"].as_array().unwrap();
     let ids: Vec<_> = rows.iter().map(|row| row["id"].as_str().unwrap()).collect();
-    assert_eq!(ids, ["other", "tiny"]);
+    assert_eq!(ids, ["other", "other:fast", "tiny", "tiny:fast"]);
     for row in rows {
         // `context_length` is the OpenRouter-style spelling clients like ox and Claude Code read;
         // without it they assume a 1M window. `context_window` and `max_output` stay as well.
@@ -512,6 +521,7 @@ fn health_and_models_list_every_configured_model() {
         assert_eq!(row["context_window"], 4096, "{row}");
         assert_eq!(row["max_output"], 64, "{row}");
     }
+    assert!(value.get("models").is_none());
 }
 
 #[test]
@@ -535,7 +545,8 @@ fn router_discovery_before_and_after_chat() {
     assert_eq!(chat(fixture.listen, "tiny").0, 200);
     let status = get("/_local/status");
     assert_eq!(status["active_model"], "tiny");
-    assert!(status["model_limits"].get("tiny:fast").is_none());
+    assert!(status["model_limits"].get("tiny:fast").is_some());
+    assert!(status["model_limits"].get("tiny:turbo").is_none());
     assert_eq!(
         status["model_limits"]["tiny"]["capabilities"]["snapshot_hint"],
         props["oxe_hints"]["snapshot_keep"]
@@ -1341,7 +1352,18 @@ fn local_control_and_use_match_ready_text_model() {
         assert!(!command.contains("secret"));
         assert!(command.trim().ends_with(" tiny"));
         assert_eq!(command.trim(), integrations[name]["command"]);
-        for alias in ["accelerated", "sprint", "missing"] {
+        for alias in ["accelerated", "aaa:fast"] {
+            let fast_out = launch(name)
+                .args(["--model", alias, "--print-command"])
+                .output()
+                .unwrap();
+            assert!(fast_out.status.success(), "{name} {alias}: {fast_out:?}");
+            assert!(String::from_utf8(fast_out.stdout)
+                .unwrap()
+                .trim()
+                .ends_with(&format!(" {alias}")));
+        }
+        for alias in ["sprint", "missing"] {
             assert!(!launch(name)
                 .args(["--model", alias, "--print-command"])
                 .output()
@@ -1577,4 +1599,76 @@ fn shared_settings_and_explicit_overrides_reach_the_child() {
             serde_json::from_str(&status.body_mut().read_to_string().unwrap()).unwrap();
         assert_eq!(body["max_concurrent"], limit);
     }
+}
+
+#[test]
+fn codex_models_discovery_and_responses_fast_hot_switch_zero_reload() {
+    let fixture = Fixture::new(&[("nano", "")]);
+    let _serve = fixture.start();
+
+    // 1. Codex discovery probe (`?client_version=`) returns both OpenAI `data` and Codex `models`.
+    let mut resp = agent()
+        .get(format!(
+            "http://127.0.0.1:{}/v1/models?client_version=0.177.4",
+            fixture.listen
+        ))
+        .call()
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body: Value = serde_json::from_str(&resp.body_mut().read_to_string().unwrap()).unwrap();
+    let data_ids: Vec<_> = body["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| (row["id"].as_str().unwrap(), row["mode"].as_str().unwrap()))
+        .collect();
+    assert_eq!(data_ids, [("nano", "strict"), ("nano:fast", "fast")]);
+    let codex_models = body["models"].as_array().unwrap();
+    assert_eq!(codex_models.len(), 2);
+    assert_eq!(codex_models[0]["slug"], "nano");
+    assert_eq!(codex_models[0]["visibility"], "list");
+    assert_eq!(codex_models[0]["supported_in_api"], true);
+    assert_eq!(codex_models[0]["context_window"], 4096);
+    assert_eq!(codex_models[0]["additional_speed_tiers"], json!(["fast"]));
+    assert_eq!(codex_models[0]["service_tiers"][0]["id"], "priority");
+    assert_eq!(codex_models[1]["slug"], "nano:fast");
+    assert_eq!(codex_models[1]["display_name"], "nano:fast (Fast)");
+    assert_eq!(codex_models[1]["visibility"], "list");
+    assert_eq!(codex_models[1]["priority"], 1);
+
+    // 2. POST /v1/responses switches strict -> :fast -> strict on the same child PID with zero reload.
+    let post_resp = |model: &str| -> Value {
+        let mut r = agent()
+            .post(format!("http://127.0.0.1:{}/v1/responses", fixture.listen))
+            .header("Content-Type", "application/json")
+            .send(json!({"model": model, "input": "hello"}).to_string())
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        serde_json::from_str(&r.body_mut().read_to_string().unwrap()).unwrap()
+    };
+
+    let r1 = post_resp("nano");
+    assert_eq!(r1["model"], "nano");
+    let pid_base = fixture.pid("nano").expect("base child pid");
+
+    let r2 = post_resp("nano:fast");
+    assert_eq!(r2["model"], "nano:fast");
+    assert_eq!(
+        fixture.pid("nano"),
+        Some(pid_base),
+        ":fast on /v1/responses must reuse the resident child with zero reload"
+    );
+
+    let r3 = post_resp("nano");
+    assert_eq!(r3["model"], "nano");
+    assert_eq!(fixture.pid("nano"), Some(pid_base));
+
+    // Verify child was launched with `--fast-alias nano:fast`.
+    let (args, _, _, _): (Vec<String>, Option<String>, Option<String>, Option<String>) =
+        serde_json::from_slice(&std::fs::read(fixture.marker("nano", ".args")).unwrap()).unwrap();
+    assert!(
+        args.windows(2)
+            .any(|w| w[0] == "--fast-alias" && w[1] == "nano:fast"),
+        "expected --fast-alias nano:fast in {args:?}"
+    );
 }

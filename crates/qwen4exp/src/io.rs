@@ -1401,16 +1401,29 @@ mod tests {
     /// audit item: an idle IO thread parks (few wake-ups) and still answers a request promptly
     #[test]
     fn idle_thread_parks_and_wakes_on_push() {
-        let p = scratch("park", 64 << 10);
+        check_park_and_wake(IoTuning::default());
+    }
+
+    #[test]
+    fn zero_spin_worker_parks_and_wakes_on_push() {
+        check_park_and_wake(IoTuning {
+            idle_spins: 0,
+            ..IoTuning::default()
+        });
+    }
+
+    fn check_park_and_wake(tuning: IoTuning) {
+        let p = scratch(&format!("park-{}", tuning.idle_spins), 64 << 10);
         let Ok(fd) = open_direct(&p.0) else { return };
         let q = Arc::new(IoQueue::new());
-        let h = spawn(
+        let h = spawn_tuned(
             q.clone(),
             IoConfig {
                 qd: 8,
                 prefetch_qd: 4,
                 cpu: None,
             },
+            tuning,
         );
         std::thread::sleep(std::time::Duration::from_millis(350));
         let parks = q.counters.parks.load(Relaxed);

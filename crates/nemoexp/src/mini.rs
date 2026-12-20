@@ -5429,3 +5429,29 @@ fn metal_decode_parity() {
         assert!(crate::metal::tests::metrics("mini", &a, &b).0 < 1e-5);
     }
 }
+
+/// Long-context test fixture. Two vocabulary IDs intentionally share one
+/// embedding so a replacement can provably leave every causal row unchanged.
+#[cfg(feature = "testkit")]
+pub fn mini_stitch_engine() -> Engine {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut tensors, _) = fixtures();
+    let row = 2 * S.d;
+    tensors
+        .get_mut("tok_embeddings.weight")
+        .unwrap()
+        .2
+        .copy_within(row..2 * row, 2 * row);
+    write_st(dir.path(), tensors);
+    let (f, d) = weights::Files::open(dir.path()).unwrap();
+    Engine::new(
+        (f.plan(&d, S, true, Bf16).unwrap(), 2048),
+        S,
+        2048,
+        0,
+        pool(&[]).unwrap(),
+        false,
+        || Some(u64::MAX),
+    )
+    .unwrap()
+}

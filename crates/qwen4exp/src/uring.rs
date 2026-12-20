@@ -245,20 +245,8 @@ impl Ring {
             };
             match Ring::with_opts(entries, sq_opts) {
                 Ok(r) => r,
-                Err(e) if spare_cpu.is_some() && is_sqpoll_fallback_err(&e) => {
-                    // Retry SQPOLL without CPU affinity in case cpuset/offline CPU rejected SQ_AFF.
-                    let sq_unpinned = RingOpts {
-                        sqpoll: true,
-                        sqpoll_cpu: None,
-                        sqpoll_idle_ms: idle_ms,
-                        defer_taskrun: false,
-                    };
-                    match Ring::with_opts(entries, sq_unpinned) {
-                        Ok(r) => r,
-                        Err(e2) if is_sqpoll_fallback_err(&e2) => open_non_sqpoll()?,
-                        Err(e2) => return Err(e2),
-                    }
-                }
+                // If SQ_AFF was rejected, fall back to a non-polling ring.
+                // An unbound poller could contend with the compute pool.
                 Err(e) if is_sqpoll_fallback_err(&e) => open_non_sqpoll()?,
                 Err(e) => return Err(e),
             }

@@ -161,7 +161,44 @@ inline void matrix_tile(device const uchar *w, device const float *x, device flo
         // Packed Q4_K and Q5_K panels share a scale and minimum across
         // both eight-code stripes. Q5_K stores the high bits in the first
         // four stripes, before the 256-byte nibble planes.
+#ifdef QWEN_SLAB_PREFILL
+        if(p.x==23) {
+            // One load supplies channels (0,2) or (1,3) of an R4
+            // quartet. Split the nibbles into separate MMA rows.
+            constexpr char lut[]={-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113};
+            uint sub=k/32%8, r=tid/4%2;
+            auto block=w+((n/4+tid/8)*(p.y/256)+k/256)*560;
+            uint2 bits=*(device const uint2 *)(block+48+sub*64+tid%4*16+r*8);
+            for(uint h=0;h<2;++h) {
+                uint channel=r+h*2;
+                float d=((device const float *)block)[channel]*char(block[16+sub*4+channel]);
+                for(uint v=0;v<2;++v) {
+                    uchar4 c=as_type<uchar4>((bits[v]>>(h*4))&0x0f0f0f0fu);
+                    weights[h*2+v]=Panel4(d*float4(lut[c.x],lut[c.y],lut[c.z],lut[c.w]));
+                }
+            }
+        } else
+#endif
         if (p.x == 4 || p.x == 5) {
+#ifdef QWEN_SLAB_PREFILL
+            // One lane owns the same eight K positions in two adjacent
+            // channels. A uint4 spans both rows, including the Q5 high plane.
+            uint row=n+tid/4*2, r=row%8, section=k/32%8;
+            auto block=w+(row/8*(p.y/256)+k/256)*(p.x==5 ? 1408 : 1152);
+            auto stripe=block+128+r*8+tid%4*64;
+            uint4 bits=*(device const uint4 *)(stripe+(p.x==5 ? 256 : 0)+section/2*256);
+            bits=(bits>>(section%2*4))&0x0f0f0f0fu;
+            if(p.x==5) bits|=((*(device const uint4 *)stripe>>section)&0x01010101u)<<4;
+            for(uint h=0;h<2;++h) {
+                auto scales=block+32+section*12+r%4+h;
+                uint scale=r<4 ? scales[0]&63 : (scales[8]&15) | ((scales[0]>>6)<<4);
+                uint bias=r<4 ? scales[4]&63 : (scales[8]>>4) | ((scales[4]>>6)<<4);
+                float d=float(((device const half *)block)[r+h])*scale;
+                float biasValue=float(((device const half *)block)[8+r+h])*bias;
+                for(uint v=0;v<2;++v)
+                    weights[2*h+v]=Panel4(float4(as_type<uchar4>(bits[2*h+v]))*d-biasValue);
+            }
+#else
             uint row = n + tid/2;
             uint r = row%8;
             uint section = k/32%8;
@@ -180,6 +217,7 @@ inline void matrix_tile(device const uchar *w, device const float *x, device flo
                 weights[j*2] = Panel4(float4(as_type<uchar4>(bits.x))*d-m);
                 weights[j*2+1] = Panel4(float4(as_type<uchar4>(bits.y))*d-m);
             }
+#endif
         } else
 #endif
         {
@@ -197,6 +235,10 @@ inline void matrix_tile(device const uchar *w, device const float *x, device flo
             // Four 64x8 slabs make each 8x8 fragment contiguous.
             uint offset = (col+h*4)/8*512+tid/2*8+h%2*4;
             *(threadgroup Panel4 *)(a+offset) = acts[h];
+#if defined(QWEN_SLAB_PREFILL) && defined(RESIDENT_PANEL)
+            if(p.x==23) offset=tid%4*512+(tid/8*4+tid/4%2+h/2*2)*8+h%2*4;
+            if(p.x==4 || p.x==5) offset=tid%4*512+tid/4*16+h*4;
+#endif
             *(threadgroup Panel4 *)(b+offset) = weights[h];
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);

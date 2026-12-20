@@ -3328,6 +3328,52 @@ pub(crate) unsafe fn stq_baseline(
     );
 }
 
+/// Empty means a single unpinned, blocking worker. Without a configured
+/// executor (e.g. OpenMP) there is no safe dedicated CPU to claim.
+fn expert_io_cpus(allowed: &[usize], compute: &[usize]) -> Vec<usize> {
+    if compute.is_empty() {
+        return Vec::new();
+    }
+    allowed
+        .iter()
+        .copied()
+        .filter(|c| !compute.contains(c))
+        .take(io::MAX_WORKERS)
+        .collect()
+}
+
+// Keep explicit tuning, but never widen the inherited affinity mask or
+// place a poller on the reserved team. An unspecified CPU means one worker.
+fn place_io_override(t: &mut io::IoTuning, allowed: &[usize], compute: &[usize]) {
+    let usable = |c: &usize| allowed.contains(c) && !compute.contains(c);
+    let workers = t.workers();
+    t.cpus.retain(usable);
+    if t.cpus.is_empty() {
+        t.cpus = expert_io_cpus(allowed, compute);
+        t.cpus.truncate(workers);
+    }
+    if t.cpus.is_empty() {
+        t.idle_spins = 0;
+        t.sqpoll = false;
+    }
+    if t.sqpoll && (t.sqpoll_cpus.len() < t.workers() || !t.sqpoll_cpus.iter().all(usable)) {
+        t.sqpoll_cpus.clone_from(&t.cpus);
+    }
+}
+
+fn place_expert_io(t: &mut io::IoTuning, spare: Vec<usize>, resident: bool) {
+    // Full capacity still needs demand reads during warmup and after eviction.
+    // Park immediately on the queue condition variable between bursts.
+    if resident || spare.is_empty() {
+        t.idle_spins = 0;
+        t.sqpoll = false;
+    }
+    if t.sqpoll {
+        t.sqpoll_cpus.clone_from(&spare);
+    }
+    t.cpus = spare;
+}
+
 impl Qwen4Experts {
     /// Build or open the R4 expert sidecar for `weights` and initialize the bounded LFU cache
     /// + `io_uring` `O_DIRECT` worker (CPU `Arena` only).
@@ -3336,10 +3382,21 @@ impl Qwen4Experts {
         model_path: &Path,
         kv_budget_bytes: u64,
     ) -> Result<Box<Self>, String> {
+        Self::open_for_executor(weights, model_path, kv_budget_bytes, &[])
+    }
+
+    /// Open with the persistent graph team's CPU reservation.
+    pub fn open_for_executor(
+        weights: &gguf::qwen4::Weights,
+        model_path: &Path,
+        kv_budget_bytes: u64,
+        compute: &[usize],
+    ) -> Result<Box<Self>, String> {
         Self::open_inner(
             weights,
             model_path,
             kv_budget_bytes,
+            compute,
             #[cfg(feature = "npu-prefill")]
             None,
         )
@@ -3357,7 +3414,18 @@ impl Qwen4Experts {
         kv_budget_bytes: u64,
         npu: Option<&crate::npu_prefill::Qwen4NpuPrefill>,
     ) -> Result<Box<Self>, String> {
-        Self::open_inner(weights, model_path, kv_budget_bytes, npu)
+        Self::open_inner(weights, model_path, kv_budget_bytes, &[], npu)
+    }
+
+    #[cfg(feature = "npu-prefill")]
+    pub fn open_with_npu_for_executor(
+        weights: &gguf::qwen4::Weights,
+        model_path: &Path,
+        kv_budget_bytes: u64,
+        compute: &[usize],
+        npu: Option<&crate::npu_prefill::Qwen4NpuPrefill>,
+    ) -> Result<Box<Self>, String> {
+        Self::open_inner(weights, model_path, kv_budget_bytes, compute, npu)
     }
 
     #[cfg_attr(feature = "npu-prefill", expect(clippy::manual_checked_ops))]
@@ -3365,6 +3433,7 @@ impl Qwen4Experts {
         weights: &gguf::qwen4::Weights,
         model_path: &Path,
         kv_budget_bytes: u64,
+        compute: &[usize],
         #[cfg(feature = "npu-prefill")] npu_opt: Option<&crate::npu_prefill::Qwen4NpuPrefill>,
     ) -> Result<Box<Self>, String> {
         let mut by_name = std::collections::HashMap::with_capacity(weights.tensors.len());
@@ -3790,36 +3859,43 @@ impl Qwen4Experts {
         let io = Arc::new(IoQueue::new());
         let io_tuning = match std::env::var("OXF_IO") {
             Ok(_) => {
-                io::IoTuning::flash_from_env().map_err(|e| format!("qwen4-r4 IO tuning: {e}"))?
+                let mut t = io::IoTuning::flash_from_env()
+                    .map_err(|e| format!("qwen4-r4 IO tuning: {e}"))?;
+                if cfg!(target_os = "linux") {
+                    place_io_override(&mut t, &sched::online_allowed_cpus(), compute);
+                }
+                t
             }
             Err(_) => {
-                // Default to up to 4 unpinned Rocket Mode io_uring workers:
-                // - Auto-probes `SQPOLL` (`sqpoll_idle_ms = 20` ms, respecting `OXE_URING_SQPOLL=0|1|auto`),
-                //   cleanly falling back to `DEFER_TASKRUN` / plain ring when unavailable.
-                // - Registers `sidecar_fd` upfront via `IOSQE_FIXED_FILE` and registers the CPU
-                //   expert-cache `arena` for zero-pin `IORING_OP_READ_FIXED` within safe
-                //   `RLIMIT_MEMLOCK` bounds (cleanly falling back to standard `READ` when bounded).
-                // - Keeps default `idle_spins` (20k) + 20 ms SQPOLL idle so workers and kernel
-                //   poll threads park quickly to ~0% CPU once warm/idle.
-                let n_workers = std::thread::available_parallelism()
-                    .map(|n| (n.get() / 2).clamp(1, io::MAX_WORKERS))
-                    .unwrap_or(1);
-                let mut t = io::IoTuning::default();
-                if n_workers > 1 {
-                    t.cpus = vec![usize::MAX; n_workers];
-                }
-                t.rocket = true;
-                t.sqpoll = crate::uring::sqpoll_env_enabled();
-                t.sqpoll_idle_ms = crate::uring::ROCKET_SQPOLL_IDLE_MS;
-                t.fixed_file = true;
-                t.fixed_fds = vec![sidecar.as_raw_fd()];
-                t.defer_taskrun = true;
-                if let Some(ref a) = arena {
-                    t.fixed_buf = Some((a.ptr as usize, a.len));
+                let mut t = io::IoTuning {
+                    rocket: true,
+                    sqpoll: crate::uring::sqpoll_env_enabled(),
+                    sqpoll_idle_ms: crate::uring::ROCKET_SQPOLL_IDLE_MS,
+                    fixed_file: true,
+                    fixed_fds: vec![sidecar.as_raw_fd()],
+                    defer_taskrun: true,
+                    fixed_buf: arena.as_ref().map(|a| (a.ptr as usize, a.len)),
+                    ..Default::default()
+                };
+                if cfg!(target_os = "linux") {
+                    let spare = expert_io_cpus(&sched::online_allowed_cpus(), compute);
+                    place_expert_io(&mut t, spare, quota >= EXPERTS);
+                } else {
+                    let workers = std::thread::available_parallelism()
+                        .map_or(1, |n| (n.get() / 2).clamp(1, io::MAX_WORKERS));
+                    t.cpus = vec![usize::MAX; workers];
                 }
                 t
             }
         };
+        eprintln!(
+            "qwen4-r4: io_cpus={:?} workers={} idle_spins={} sqpoll={} override={}",
+            io_tuning.cpus,
+            io_tuning.workers(),
+            io_tuning.idle_spins,
+            io_tuning.sqpoll,
+            std::env::var_os("OXF_IO").is_some()
+        );
         let io_thread = io::spawn_tuned(
             Arc::clone(&io),
             IoConfig {
@@ -11422,6 +11498,83 @@ mod mid_verify_tests {
 
         drop(request);
         drop(exp);
+    }
+}
+
+#[cfg(test)]
+mod placement_tests {
+    use super::*;
+    #[test]
+    fn override_cannot_escape_affinity_or_pin_on_compute() {
+        let mut t = io::IoTuning::parse("cpus=0,2,4;sqpoll=3;spins=17").unwrap();
+        place_io_override(&mut t, &[2, 3, 4, 5], &[2, 3]);
+        assert_eq!(t.cpus, [4]);
+        assert_eq!(t.sqpoll_cpus, [4]);
+        assert_eq!(t.idle_spins, 17);
+        place_io_override(&mut t, &[2, 3], &[2, 3]);
+        assert!(t.cpus.is_empty());
+        assert!(!t.sqpoll);
+        assert_eq!(t.idle_spins, 0);
+    }
+
+    #[test]
+    fn disjoint_executor_and_io_obey_affinity_and_worker_cap() {
+        let root = tempfile::tempdir().unwrap();
+        for (allowed, width, expected_io) in [
+            ((0..12).collect::<Vec<_>>(), 8, vec![8, 9, 10, 11]),
+            ((0..8).collect(), 6, vec![6, 7]),
+            ((0..4).collect(), 3, vec![3]),
+            ((0..4).collect(), 4, vec![]),
+            (vec![2, 3, 4, 5], 2, vec![4, 5]),
+            (vec![2, 7, 12, 31], 3, vec![31]),
+            (vec![2, 7, 12, 31], 8, vec![]),
+            ((0..18).collect(), 8, vec![8, 9, 10, 11]),
+            (vec![7], 1, vec![]),
+        ] {
+            let compute = crate::graph::executor_cpus(root.path(), &allowed, width);
+            assert_eq!(compute, allowed[..width.min(allowed.len())]);
+            let spare = expert_io_cpus(&allowed, &compute);
+            assert_eq!(spare, expected_io);
+            assert!(spare
+                .iter()
+                .all(|c| allowed.contains(c) && !compute.contains(c)));
+            for resident in [false, true] {
+                let mut t = io::IoTuning {
+                    sqpoll: true,
+                    ..Default::default()
+                };
+                place_expert_io(&mut t, spare.clone(), resident);
+                assert_eq!(t.workers(), spare.len().max(1));
+                assert_eq!(t.cpus, spare);
+                if resident || spare.is_empty() {
+                    assert_eq!(t.idle_spins, 0);
+                    assert!(!t.sqpoll);
+                } else {
+                    assert_eq!(t.sqpoll_cpus, spare);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cluster_stride_stays_inside_wide_compute_reservation() {
+        let root = tempfile::tempdir().unwrap();
+        let allowed: Vec<_> = (0..12).collect();
+        for id in &allowed {
+            let dir = root.path().join(format!("cpu{id}/cache/index2"));
+            std::fs::create_dir_all(&dir).unwrap();
+            let first = id / 4 * 4;
+            std::fs::write(
+                dir.join("shared_cpu_list"),
+                format!("{first}-{}", first + 3),
+            )
+            .unwrap();
+        }
+        let compute = crate::graph::executor_cpus(root.path(), &allowed, 8);
+        assert_eq!(expert_io_cpus(&allowed, &compute), [8, 9, 10, 11]);
+        let mut sorted = compute;
+        sorted.sort_unstable();
+        assert_eq!(sorted, allowed[..8]);
     }
 }
 

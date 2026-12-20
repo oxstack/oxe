@@ -11,6 +11,9 @@
 #include "../csrc/step_policy.h"
 
 static void check_step_policy() {
+    static_assert(step_async_l0(nullptr) && step_async_l0("1"));
+    static_assert(!step_async_l0("0") && !step_async_l0("off"));
+    static_assert(!step_async_l0("") && !step_async_l0("10"));
     assert(step_split_layer(true,false,true)==1);
     assert(step_split_layer(true,false,false)==1);
     assert(step_split_layer(true,true,true)==3);
@@ -70,6 +73,7 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
         auto dev=MTLCreateSystemDefaultDevice();
         auto queue=[dev newCommandQueue];
         auto opt=[MTLCompileOptions new];
+        opt.preprocessorMacros=@{@"QWEN_SLAB_PREFILL": @1};
         opt.mathMode=MTLMathModeSafe;
         opt.mathFloatingPointFunctions=MTLMathFloatingPointFunctionsPrecise;
         NSError *err=nil;
@@ -82,6 +86,53 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
             assert(b);
             return b;
         };
+        // Compare fused current-row reconstruction against a second
+        // dispatch reading the actual Q8 blocks, including a zero block.
+        {
+            constexpr unsigned blocks=128, n=32*blocks;
+            Buffer x=buffer(n), cache=buffer(blocks*34/4), baseline=buffer(blocks*34/4);
+            Buffer original=buffer(n/2), current=buffer(n/2), prior=buffer(n/2);
+            std::mt19937 rng(42);
+            for(unsigned i=0;i<n;++i)
+                ((float *)x.contents)[i]=i<32 ? 0.f : float(int(rng()%65536)-32768)/997.f;
+            auto cmd=[queue commandBuffer];
+            auto enc=[cmd computeCommandEncoder];
+            for(NSString *name in @[@"qsa_cache",@"qsa_cache_self",@"qsa_prefix"]) {
+                auto fn=[lib newFunctionWithName:name];
+                auto pipe=[dev newComputePipelineStateWithFunction:fn error:nil];
+                assert(pipe);
+                [enc setComputePipelineState:pipe];
+                if([name isEqualToString:@"qsa_prefix"]) {
+                    [enc setBuffer:cache offset:0 atIndex:0];
+                    [enc setBuffer:prior offset:0 atIndex:1];
+                } else {
+                    bool fused=[name isEqualToString:@"qsa_cache_self"];
+                    [enc setBuffer:x offset:0 atIndex:0];
+                    [enc setBuffer:fused ? cache : baseline offset:0 atIndex:1];
+                    [enc setBuffer:fused ? current : original offset:0 atIndex:2];
+                }
+                [enc dispatchThreadgroups:MTLSizeMake(blocks,1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+            }
+            [enc endEncoding];
+            [cmd commit];
+            [cmd waitUntilCompleted];
+            assert(cmd.status==MTLCommandBufferStatusCompleted);
+            assert(!memcmp(cache.contents,baseline.contents,cache.length));
+            assert(!memcmp(current.contents,prior.contents,current.length));
+            assert(memcmp(current.contents,original.contents,current.length));
+            // Independently decode the wire bytes. A shared mistake in
+            // qsa_restore would also affect the prefix dispatch above.
+            auto bytes=static_cast<const int8_t *>(cache.contents);
+            auto staged=static_cast<const __fp16 *>(current.contents);
+            for(unsigned block=0;block<blocks;++block) {
+                __fp16 scale;
+                memcpy(&scale,bytes+34*block,sizeof(scale));
+                for(unsigned lane=0;lane<32;++lane) {
+                    __fp16 expected=float(bytes[34*block+2+lane])*float(scale);
+                    assert(!memcmp(&expected,staged+32*block+lane,sizeof(expected)));
+                }
+            }
+        }
         // Prefill must preserve all 256 router scores, including partial
         // four-token tiles. Guard the first row beyond the logical extent.
         {
@@ -143,11 +194,14 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
             launch(@"expand5",{w,packed},k/32);
             launch(@"panel16",{packed,x,ref},1);
             launch(@"panel5",{w,x,out},1);
+            Buffer direct=buffer(rows*n);
+            launch(@"slab16",{packed,x,direct},1);
             [enc endEncoding];
             [cmd commit];
             [cmd waitUntilCompleted];
             assert(cmd.status==MTLCommandBufferStatusCompleted);
             assert(!memcmp(ref.contents,out.contents,out.length));
+            assert(!memcmp(ref.contents,direct.contents,direct.length));
         }
         // Short Q8 projection must agree bitwise with the padded panel,
         // including the final partial tile of the restart suffix.
@@ -544,7 +598,7 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
         auto fn=[lib newFunctionWithName:@"step_tiles"];
         auto pipe=[dev newComputePipelineStateWithFunction:fn error:nil];
         assert(pipe && pipe.threadExecutionWidth==32);
-        for(unsigned routes:{200u,432u,1016u}) for(unsigned distinct:{200u,37u,8u}) {
+        for(unsigned routes:{8u,32u,200u,432u,1016u}) for(unsigned distinct:{200u,37u,8u}) {
             memset(counts.contents,0,counts.length);
             auto freq=static_cast<unsigned *>(counts.contents);
             auto pick=static_cast<unsigned *>(picks.contents);
@@ -613,7 +667,8 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
             [cmd waitUntilCompleted];
             assert(cmd.status==MTLCommandBufferStatusCompleted);
             unsigned distinct=8+(rows-1)*spacing;
-            unsigned expectedGrid[]={256,distinct,1,1024,distinct,1};
+            unsigned groups=rows>=2 ? 4 : 1;
+            unsigned expectedGrid[]={256/groups,distinct,1,rows==4 ? 512u : 1024/groups,distinct,1};
             assert(!memcmp(grid.contents,expectedGrid,sizeof(expectedGrid)));
             auto refPick=static_cast<unsigned *>(oracle.contents);
             auto pick=static_cast<unsigned *>(picks.contents);
@@ -906,7 +961,7 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
                 for(auto b:{arena,down ? selected : q,result,tiles})
                     [enc setBuffer:b offset:0 atIndex:index++];
                 [enc setBytes:&bytes length:4 atIndex:index];
-                unsigned groups=width>=8 ? 4 : 1;
+                unsigned groups=width>=8 ? 4 : down && width==4 ? 2 : 1;
                 [enc dispatchThreadgroups:MTLSizeMake(stride/2/groups,count,1)
                      threadsPerThreadgroup:MTLSizeMake(32*groups,1,1)];
                 [enc endEncoding];
@@ -924,6 +979,6 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
         }
         puts("Q4_K, R4 and Q5_K routed tiles matched singleton execution");
         puts("11 hyperconnection and shared expert widths matched the unfused path");
-        puts("25 GDN replay widths, 7 QSA contexts and 9 indirect grids passed");
+        puts("25 GDN replay widths, 7 QSA contexts and 15 indirect grids passed");
     }
 }

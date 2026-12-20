@@ -4,7 +4,7 @@ use serde_json::json;
 const HELP: &str = "usage: oxe setup --list [--json]
        oxe setup <claude-code|codex|cursor|opencode|continue>
          [--apply] [--dry-run] [--check [--live]] [--no-mcp]
-         [--url http://127.0.0.1:8090] [--model qwen4] [--json]
+         [--url http://127.0.0.1:8090] [--model qwen4] [--fast-model ID | --no-fast] [--json]
        oxe setup <agent> --uninstall [--json]
 Preview by default. --dry-run prevents writes even with --apply.
 --live checks local /health and confirms the configured model in /v1/models.";
@@ -51,6 +51,7 @@ fn execute(args: &[String], machine: bool) -> Result<(), String> {
     let mut opts = Options::default();
     let (mut apply, mut dry, mut remove, mut check, mut live, mut explicit) =
         (false, false, false, false, false, false);
+    let mut fast_explicit = false;
     while let Some(flag) = args.next() {
         match flag {
             "--apply" => apply = true,
@@ -62,10 +63,18 @@ fn execute(args: &[String], machine: bool) -> Result<(), String> {
                 opts.mcp = false;
                 explicit = true
             }
-            "--model" | "--url" => {
+            "--no-fast" => {
+                opts.fast_model = None;
+                fast_explicit = true;
+                explicit = true
+            }
+            "--model" | "--url" | "--fast-model" => {
                 let value = args.next().filter(|s| !s.starts_with("--")).ok_or(HELP)?;
                 if flag == "--model" {
                     opts.model = value.into()
+                } else if flag == "--fast-model" {
+                    opts.fast_model = Some(value.into());
+                    fast_explicit = true;
                 } else {
                     opts.url = value.into()
                 }
@@ -73,6 +82,10 @@ fn execute(args: &[String], machine: bool) -> Result<(), String> {
             }
             _ => return Err(HELP.into()),
         }
+    }
+    if !remove && !fast_explicit && matches!(agent, setup::Agent::Opencode | setup::Agent::Continue)
+    {
+        opts.fast_model = resolve_catalog_fast_alias(&opts.model);
     }
     if (remove && (apply || check || dry || explicit)) || (live && !check) || (dry && check) {
         return Err(HELP.into());
@@ -111,4 +124,11 @@ fn execute(args: &[String], machine: bool) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn resolve_catalog_fast_alias(model: &str) -> Option<String> {
+    let cfg = crate::models_cmd::Config::load(&crate::models_cmd::default_config_path()).ok()?;
+    cfg.models
+        .get(model)
+        .and_then(|entry| entry.resolved_fast_alias(model))
 }

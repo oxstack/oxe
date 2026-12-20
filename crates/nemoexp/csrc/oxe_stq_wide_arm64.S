@@ -67,7 +67,7 @@
 
 .macro wide_column rate
 .p2align 4
-.ifdef __APPLE__
+.ifdef OXE_DARWIN
 .globl _oxe_stq_wide_\rate
 _oxe_stq_wide_\rate:
 .else

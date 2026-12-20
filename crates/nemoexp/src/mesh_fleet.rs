@@ -1403,7 +1403,11 @@ fn settle(e: &mut Engine, p: Pending, keep: usize) -> Result<()> {
             &p.journal,
             &mut e.graph.gdp_buffers,
             0..keep,
-        );
+            #[cfg(feature = "npu-prefill")]
+            e.graph.shared.hmx.as_ref(),
+            #[cfg(feature = "npu-prefill")]
+            &mut e.graph.stats,
+        )?;
     }
     if keep > 0 {
         std::mem::swap(&mut e.bank, &mut e.scratch);

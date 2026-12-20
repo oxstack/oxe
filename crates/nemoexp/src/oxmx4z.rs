@@ -54,6 +54,8 @@ pub(crate) const TABLE: [u16; 256] = {
 };
 
 pub(crate) struct Record {
+    #[cfg(target_os = "macos")]
+    pub(crate) registration: crate::metal::Registration,
     payload: MmapMut,
     offsets: Vec<[u32; 4]>,
     len: usize,
@@ -150,6 +152,8 @@ impl Record {
             .map_err(|e| e.to_string())?;
         map[..buf.len()].copy_from_slice(buf);
         Ok(Self {
+            #[cfg(target_os = "macos")]
+            registration: Default::default(),
             payload: map,
             offsets: vec![],
             len: buf.len(),

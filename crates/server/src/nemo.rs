@@ -121,6 +121,7 @@ fn stq_path(checkpoint: &Path, explicit: Option<PathBuf>) -> Result<Option<PathB
 }
 
 pub struct Nano {
+    hypic: bool,
     checkpoint: PathBuf,
     stq_loaded: bool,
     pub(crate) prefixes: Option<nemoexp::PrefixStore>,
@@ -151,6 +152,7 @@ impl Nano {
     #[cfg(test)]
     pub(crate) fn fixture(inner: nemoexp::Engine) -> Self {
         Self {
+            hypic: false,
             checkpoint: PathBuf::new(),
             stq_loaded: false,
             prefixes: None,
@@ -205,6 +207,7 @@ impl Nano {
         let available = available_memory()
             .ok_or_else(|| EngineError("cannot determine available memory for Nano".into()))?;
         Ok(Self {
+            hypic: crate::hypic::enabled(std::env::var("OXE_HYPIC_STITCH").ok().as_deref()),
             checkpoint: path.to_owned(),
             stq_loaded: false,
             prefixes: nemoexp::PrefixStore::from_env(),
@@ -334,6 +337,67 @@ impl Engine for Nano {
     }
     fn set_cancel(&mut self, flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>) {
         self.inner.set_cancel(flag);
+    }
+    fn stitch_prompt(
+        &mut self,
+        cache: &crate::cache::PrefixCache<NanoPoint>,
+        prompt: &[u32],
+    ) -> Option<(Vec<f32>, usize)> {
+        use crate::hypic::*;
+        use std::sync::atomic::Ordering::Relaxed;
+        if !self.hypic
+            || cache.strict_taint_pos().is_some()
+            || !cache.clean
+            || cache.tokens != self.inner.tokens()
+        {
+            return None;
+        }
+        let old = cache.tokens.get(..cache.prompt_len)?;
+        let edit = detect(old, prompt)?;
+        ATTEMPTS.fetch_add(1, Relaxed);
+        let mut try_stitch = || {
+            if edit.delta != 0 {
+                return None;
+            }
+            let logits = cache.cached_prompt_logits_for(old, crate::cache::TaintReuse::Strict)?;
+            if !logits.iter().all(|x| x.is_finite()) {
+                return None;
+            }
+            let points = cache.checkpoints();
+            let raw = || {
+                points.iter().filter_map(|(pos, _, clean, s)| match &s.0 {
+                    Point::Raw(point) if *clean && point.tokens().len() == *pos => {
+                        Some((*pos, point))
+                    }
+                    _ => None,
+                })
+            };
+            let (_, anchor) = raw()
+                .filter(|(n, _)| *n <= edit.prefix)
+                .max_by_key(|v| v.0)?;
+            let (cut, seam) = raw()
+                .filter(|(n, _)| *n >= edit.new_end + 64 && *n < prompt.len())
+                .min_by_key(|v| v.0)?;
+            // Do not replay an unbounded gap between checkpoints.
+            if cut - anchor.tokens().len() > 1024 {
+                return None;
+            }
+            let end = raw().find(|v| v.0 == prompt.len()).map(|v| v.1);
+            let evaluated = self.inner.stitch_at(prompt, Some(anchor), seam, end)?;
+            self.restored();
+            SAVED.fetch_add(
+                (prompt.len() - anchor.tokens().len() - evaluated) as u64,
+                Relaxed,
+            );
+            Some((logits.to_vec(), evaluated))
+        };
+        let result = try_stitch();
+        if result.is_some() {
+            HITS.fetch_add(1, Relaxed);
+        } else {
+            FALLBACKS.fetch_add(1, Relaxed);
+        }
+        result
     }
     fn restore_prefix(
         &mut self,
@@ -1337,4 +1401,62 @@ fn nano_snapshot_zstd_replay() {
     assert_eq!(expected, got);
     assert_eq!(original, got);
     assert_eq!(cache.stats.snapshot_zstd_restores, 1);
+}
+
+#[test]
+fn hypic_live_worker() {
+    use crate::generate::Worker;
+    let tok = crate::tests_hotfix::synthetic_tokenizer_with_eos(257);
+    let mut p = crate::tests::greedy();
+    p.n_predict = 1;
+    p.cache_prompt = true;
+    p.first_user = Some(256);
+    p.msg_starts = vec![256, 321];
+    let model = nemoexp::mini_stitch_engine();
+    let run = |mode: &str, replacement: u32| {
+        // Serialized checkpoints include the file identity. Use independent
+        // sessions on the same model for the byte-for-byte comparison.
+        let mut w = Worker::new(Nano::fixture(model.shared().new_session().unwrap()), 8);
+        w.engine.hypic = crate::hypic::enabled(Some(mode));
+        w.strict_t1_tail = false;
+        w.msg_split = true;
+        w.cache.zstd = false;
+        w.ubatch = 256;
+        let mut prompt = vec![3; 1281];
+        prompt[256] = 1;
+        w.generate(&tok, &prompt, &p, &mut |_| true).unwrap();
+        prompt[256] = replacement;
+        let result = w.generate(&tok, &prompt, &p, &mut |_| true).unwrap();
+        assert_eq!(w.engine.inner.tokens(), prompt);
+        let mut bytes = vec![];
+        w.engine.inner.save_state(&mut bytes).unwrap();
+        let next = w
+            .engine
+            .decode(4)
+            .unwrap()
+            .iter()
+            .map(|x| x.to_bits())
+            .collect::<Vec<_>>();
+        (
+            result.tokens,
+            bytes,
+            next,
+            w.cache.last_src,
+            result.timings.prompt_n,
+        )
+    };
+    let on = run("1", 2);
+    assert_eq!(on.3, "hypic");
+    let off = run("off", 2);
+    assert_ne!(off.3, "hypic");
+    eprintln!("Nano replay rows on={} off={}", on.4, off.4);
+    assert_eq!((on.4, off.4), (65, 1025));
+    assert_eq!(on.0, off.0);
+    assert!(on.1 == off.1);
+    assert_eq!(on.2, off.2);
+    let drift = run("on", 4);
+    assert_ne!(drift.3, "hypic");
+    let reference = run("off", 4);
+    assert!(drift.1 == reference.1);
+    assert_eq!(drift.2, reference.2);
 }

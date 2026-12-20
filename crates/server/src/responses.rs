@@ -14,6 +14,66 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 
+/// Detect Codex CLI's `GET /v1/models?client_version=...` model-picker discovery probe.
+pub fn has_client_version(query: &str) -> bool {
+    query
+        .split('&')
+        .any(|pair| pair.starts_with("client_version=") || pair == "client_version")
+}
+
+/// Build a Codex CLI `ModelInfo` entry for the `/model` picker (`GET /v1/models?client_version=`).
+pub fn codex_model_info(
+    slug: &str,
+    mode: &str,
+    context_window: u64,
+    priority: usize,
+    has_fast_tier: bool,
+) -> Json {
+    let (display_name, description) = match mode {
+        "fast" => (
+            format!("{slug} (Fast)"),
+            "Local OXE model (:fast mode, hot-switch zero reload)",
+        ),
+        "turbo" => (
+            format!("{slug} (Turbo)"),
+            "Local OXE model (:turbo mode, hot-switch zero reload)",
+        ),
+        _ => (slug.to_owned(), "Local OXE model (strict, 0-ULP lossless)"),
+    };
+    let (additional_speed_tiers, service_tiers) = if has_fast_tier {
+        (
+            json!(["fast"]),
+            json!([{
+                "id": "priority",
+                "name": "Fast",
+                "description": "Hot-switch to OXE :fast mode (zero reload)"
+            }]),
+        )
+    } else {
+        (json!([]), json!([]))
+    };
+    json!({
+        "slug": slug,
+        "display_name": display_name,
+        "description": description,
+        "default_reasoning_level": "medium",
+        "supported_reasoning_levels": [],
+        "default_reasoning_summary": "none",
+        "support_verbosity": false,
+        "shell_type": "unified_exec",
+        "visibility": "list",
+        "supported_in_api": true,
+        "priority": priority,
+        "additional_speed_tiers": additional_speed_tiers,
+        "service_tiers": service_tiers,
+        "context_window": context_window,
+        "effective_context_window_percent": 95,
+        "experimental_supported_tools": [],
+        "input_modalities": ["text"],
+        "truncation_policy": {"mode": "tokens", "limit": 10000},
+    })
+}
+
 #[derive(Default, Clone)]
 pub struct ToolRegistry {
     pub custom_tools: HashSet<String>,
@@ -419,6 +479,8 @@ pub fn parse_request(body: &Json) -> Result<PreparedResponses, Reply> {
         "stop",
         "parallel_tool_calls",
         "oxe_mode",
+        "oxe_fast",
+        "service_tier",
         "chat_template_kwargs",
         "cache_prompt",
     ] {
@@ -1667,5 +1729,76 @@ mod tests {
         assert_eq!(resp["output"][0]["type"], "function_call");
         assert_eq!(resp["output"][0]["namespace"], "mcp_ns");
         assert_eq!(resp["output"][0]["name"], "ping");
+    }
+
+    #[test]
+    fn codex_discovery_helpers_and_service_tier_forwarding() {
+        assert!(has_client_version("client_version=0.177.4"));
+        assert!(has_client_version("foo=1&client_version=0.177.4&bar=2"));
+        assert!(!has_client_version(""));
+        assert!(!has_client_version("foo=bar"));
+
+        let strict = codex_model_info("nemochonk-nano-95b", "strict", 65536, 0, true);
+        assert_eq!(strict["slug"], "nemochonk-nano-95b");
+        assert_eq!(strict["display_name"], "nemochonk-nano-95b");
+        assert_eq!(strict["visibility"], "list");
+        assert_eq!(strict["supported_in_api"], true);
+        assert_eq!(strict["context_window"], 65536);
+        assert_eq!(strict["additional_speed_tiers"], json!(["fast"]));
+        assert_eq!(strict["service_tiers"][0]["id"], "priority");
+
+        let fast = codex_model_info("nemochonk-nano-95b:fast", "fast", 65536, 1, false);
+        assert_eq!(fast["slug"], "nemochonk-nano-95b:fast");
+        assert_eq!(fast["display_name"], "nemochonk-nano-95b:fast (Fast)");
+        assert_eq!(fast["visibility"], "list");
+        assert_eq!(fast["priority"], 1);
+        assert_eq!(fast["additional_speed_tiers"], json!([]));
+        assert_eq!(fast["service_tiers"], json!([]));
+
+        let req = json!({
+            "model": "nemochonk-nano-95b",
+            "input": "hello",
+            "service_tier": "priority",
+            "oxe_fast": false,
+            "oxe_mode": "strict"
+        });
+        let prep = parse_request(&req).ok().unwrap();
+        assert_eq!(prep.chat_body["service_tier"], "priority");
+        assert_eq!(prep.chat_body["oxe_fast"], false);
+        assert_eq!(prep.chat_body["oxe_mode"], "strict");
+    }
+
+    #[test]
+    fn codex_model_info_satisfies_strict_codex_0177_schema() {
+        for (slug, mode, has_fast) in [
+            ("nemochonk-nano-95b", "strict", true),
+            ("nemochonk-nano-95b:fast", "fast", false),
+        ] {
+            let entry = codex_model_info(slug, mode, 65536, 0, has_fast);
+            let obj = entry.as_object().expect("ModelInfo must be a JSON object");
+            assert_eq!(obj["slug"].as_str(), Some(slug));
+            assert!(obj["display_name"].as_str().is_some());
+            assert!(obj["description"].as_str().is_some());
+            assert!(obj["default_reasoning_level"].as_str().is_some());
+            assert!(obj["supported_reasoning_levels"].is_array());
+            assert!(obj["default_reasoning_summary"].as_str().is_some());
+            assert_eq!(obj["support_verbosity"].as_bool(), Some(false));
+            assert_eq!(obj["shell_type"].as_str(), Some("unified_exec"));
+            assert_eq!(obj["visibility"].as_str(), Some("list"));
+            assert_eq!(obj["supported_in_api"].as_bool(), Some(true));
+            assert!(obj["priority"].as_i64().is_some());
+            assert_eq!(obj["context_window"].as_u64(), Some(65536));
+            assert_eq!(obj["effective_context_window_percent"].as_u64(), Some(95));
+            assert_eq!(
+                obj["experimental_supported_tools"].as_array().map(Vec::len),
+                Some(0)
+            );
+            assert!(obj["input_modalities"].is_array());
+            let trunc = obj["truncation_policy"]
+                .as_object()
+                .expect("truncation_policy object");
+            assert_eq!(trunc["mode"].as_str(), Some("tokens"));
+            assert!(trunc["limit"].as_u64().is_some());
+        }
     }
 }

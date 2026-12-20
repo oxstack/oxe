@@ -585,6 +585,35 @@ impl NpuCtx {
             .dsa(0, params)
     }
 
+    /// Acquired VTCM capacity reported by the backend.
+    pub fn vtcm_bytes(&mut self) -> Result<u32, String> {
+        Ok(self
+            .backend
+            .get_mut()
+            .map_err(|_| "npu: poisoned backend")?
+            .be
+            .vtcm_bytes())
+    }
+
+    /// True when the loaded backend advertises `OXN_CAP_NEMO_GDP` (`OXN_OP_NEMO_GDP = 28`).
+    pub fn supports_nemo_gdp(&mut self) -> bool {
+        self.backend
+            .get_mut()
+            .is_ok_and(|s| s.be.supports_nemo_gdp())
+    }
+
+    /// Synchronous in-VTCM HVX FP32/qf32 NemoChonk GDP recurrence using this context's staging slots.
+    pub fn nemo_gdp(
+        &mut self,
+        params: &crate::NemoGdpParams,
+    ) -> Result<crate::NemoGdpStats, String> {
+        self.backend
+            .get_mut()
+            .map_err(|_| "npu: poisoned backend")?
+            .be
+            .nemo_gdp(0, params)
+    }
+
     // Single-session VTCM commands reuse activation 0. Never expose ownership
     // of the backend (or allow callers to unmap a placed weight).
     fn draft_backend(&mut self) -> Result<&mut dyn Backend, String> {
