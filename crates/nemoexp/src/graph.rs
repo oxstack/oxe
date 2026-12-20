@@ -2524,6 +2524,7 @@ fn evaluate_routes(
 }
 
 pub(crate) struct Graph {
+    pub taps: Option<Batch>,
     pub prefix1: Option<Vec<Gdp>>,
     pub overlap: Controller,
     pub cancel: Option<std::sync::Arc<AtomicBool>>,
@@ -2568,6 +2569,11 @@ pub(crate) enum TrunkMode {
     PrefillLast,
 }
 
+fn append_readout(taps: &mut [Row], streams: &Streams, weights: &Row) {
+    for (tap, row) in taps.iter_mut().zip(read(streams, weights, None).0) {
+        tap.extend(row)
+    }
+}
 impl Graph {
     pub fn trunk(
         &mut self,
@@ -2656,7 +2662,20 @@ impl Graph {
         }
         // One wide shortcut per layers call, reused by every MoE block.
         let mut shortcut: Vec<Batch> = Vec::new();
+        // Capture on entry to the next block so tiled, fused and mixer-only
+        // exits all see the same post-write residual. No final RMSNorm here.
+        if let Some(taps) = &mut self.taps {
+            taps.resize_with(streams.len(), || Vec::with_capacity(5 * s.d));
+            for row in taps {
+                row.clear()
+            }
+        }
         for b in range {
+            if let Some(taps) = &mut self.taps {
+                if b > 0 && crate::dflash::TAPS.contains(&(b - 1)) {
+                    append_readout(taps, streams, &self.shared.plan.root.v["hc_head_read"]);
+                }
+            }
             let (block, w) = &self.shared.plan.blocks[b];
             // A previous verification window is now expired. Reuse its rows
             // once per block, before any tiles append to the new journal.
@@ -3047,6 +3066,9 @@ impl Graph {
                 )?,
             };
             write(streams, y, &v["hc_ffn_mix"], &v["hc_ffn_write"]);
+        }
+        if let Some(taps) = &mut self.taps {
+            append_readout(taps, streams, &self.shared.plan.root.v["hc_head_read"]);
         }
         self.stats.backbone += start.elapsed();
         Ok(())

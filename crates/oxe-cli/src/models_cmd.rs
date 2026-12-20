@@ -978,8 +978,15 @@ fn add(args: &[String]) -> ! {
 }
 
 pub fn direct_config(path: &str) -> Result<Config, String> {
+    direct_config_with_spec(path, None, None)
+}
+pub fn direct_config_with_spec(
+    path: &str,
+    draft: Option<&str>,
+    spec: Option<&str>,
+) -> Result<Config, String> {
     let path = absolute(Path::new(path))?;
-    let report = admission_report_with_opts(&path, None, Some("auto"), None, None)?;
+    let report = admission_report_with_opts(&path, None, Some("auto"), draft, spec)?;
     let mut cfg = Config::empty(default_config_path());
     cfg.models
         .insert("local".into(), model_from_admission(&path, &report)?);

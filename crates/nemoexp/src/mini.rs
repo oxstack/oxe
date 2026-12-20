@@ -426,7 +426,7 @@ pub fn mini_engine() -> Engine {
 }
 
 /// A real miniature trunk with a cyclic next-token head for server stop tests.
-#[cfg(feature = "testkit")]
+#[cfg(any(test, feature = "testkit"))]
 pub fn mini_copy_engine() -> Engine {
     let dir = tempfile::tempdir().unwrap();
     let mut st = fixtures().0;
@@ -4829,4 +4829,81 @@ pub(crate) fn attn_prefetch_fixture() -> (Arc<NemoShared>, Shape) {
     let dir = tempfile::tempdir().unwrap();
     write_st(dir.path(), fixtures().0);
     (overlap_model(dir.path(), Q8, 100, 2, false).shared(), S)
+}
+
+#[test]
+fn dflash_partial_accept_rewind_and_reset() {
+    let dir = crate::dflash::fixture::mini_dflash();
+    for tree in [false, true] {
+        let mut reference = mini_copy_engine();
+        let mut engine = mini_copy_engine();
+        assert!(reference.graph.taps.is_none());
+        engine.attach_dflash2(dir.path(), tree).unwrap();
+        let prompt = [9, 10, 11, 12, 13, 14];
+        assert_eq!(
+            bits(&engine.prefill(&prompt).unwrap()),
+            bits(&reference.prefill(&prompt).unwrap())
+        );
+        assert!(reference.graph.taps.is_none());
+        let taps = engine.graph.taps.as_ref().unwrap();
+        assert!(taps.iter().all(|row| row.len() == 5 * S.d));
+        assert_eq!(engine.dflash.as_ref().unwrap().len(), 6);
+        let first = reference.decode(15).unwrap();
+        let (extra, rows) = engine.burst(15, &[], 15).unwrap();
+        assert_eq!(extra.first(), Some(&0));
+        assert!(extra.len() < 15);
+        assert_eq!(bits(&first), bits(&rows[0]));
+        assert_eq!(engine.dflash.as_ref().unwrap().len(), 7 + extra.len());
+        engine.rewind(1).unwrap();
+        assert_eq!(engine.dflash.as_ref().unwrap().len(), 7);
+        let snap = engine.snapshot();
+        for t in [2, 7, 11] {
+            assert_eq!(
+                bits(&engine.decode(t).unwrap()),
+                bits(&reference.decode(t).unwrap())
+            );
+        }
+        engine.restore(&snap).unwrap();
+        assert_eq!(engine.dflash.as_ref().unwrap().len(), 7);
+        engine.reset();
+        assert_eq!(engine.dflash.as_ref().unwrap().len(), 0);
+    }
+}
+
+#[test]
+fn dflash_admission_and_batch_isolation() {
+    let dir = crate::dflash::fixture::mini_dflash();
+    let root = tempfile::tempdir().unwrap();
+    write_st(root.path(), fixtures().0);
+    let mut tight = model(root.path(), 80, Bf16);
+    assert!(tight.attach_dflash2(dir.path(), false).is_err());
+    assert!(tight.graph.taps.is_none());
+    let mut draft = mini_copy_engine();
+    let mut peer = draft.shared().new_session().unwrap();
+    let mut serial = mini_copy_engine();
+    draft.attach_dflash2(dir.path(), false).unwrap();
+    serial.attach_dflash2(dir.path(), false).unwrap();
+    draft.prefill(&[1, 2, 3]).unwrap();
+    serial.prefill(&[1, 2, 3]).unwrap();
+    peer.prefill(&[5, 6]).unwrap();
+    let rows = Engine::decode_batch(&mut [&mut peer, &mut draft], &[7, 4]).unwrap();
+    assert_eq!(bits(&rows[1]), bits(&serial.decode(4).unwrap()));
+    assert!(peer.graph.taps.is_none());
+    assert_eq!(draft.dflash.as_ref().unwrap().len(), 4);
+    assert_eq!(
+        draft.burst(15, &[], 3).unwrap(),
+        serial.burst(15, &[], 3).unwrap()
+    );
+    draft.rewind(0).unwrap();
+    assert_eq!(draft.dflash.as_ref().unwrap().len(), 4);
+    let mut state = vec![];
+    peer.save_state(&mut state).unwrap();
+    draft
+        .load_state(&mut state.as_slice(), peer.tokens().len())
+        .unwrap();
+    assert_eq!(draft.dflash.as_ref().unwrap().len(), 0);
+    assert_eq!(
+        bits(&draft.decode(8).unwrap()),
+        bits(&peer.decode(8).unwrap())
+    );
 }

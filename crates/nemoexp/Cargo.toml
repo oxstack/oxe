@@ -18,6 +18,7 @@ oxn = { path = "../oxn", optional = true }
 tempfile = "3"
 oxe-mesh = { path = "../oxe-mesh" }
 gguf = { path = "../gguf" }
+oxe-safetensors = { path = "../oxe-safetensors" }
 int8-gemm = { path = "../int8-gemm" }
 sched = { path = "../sched" }
 serde = { version = "1", features = ["derive"] }

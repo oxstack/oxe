@@ -344,6 +344,11 @@ impl NemoSession {
             d.truncate(shared.hmx.as_ref(), &self.draft_id, 0);
         }
         self.bank = bank;
+        // Target-only disk checkpoints have no readout history. Fall back
+        // to SAM/MTP until reset, never splice stale draft KV.
+        if let Some(d) = &mut self.dflash {
+            d.truncate(0)
+        }
         self.tokens = tokens;
         if let Some(list) = &mut self.adaptive {
             list.reset(&self.tokens);

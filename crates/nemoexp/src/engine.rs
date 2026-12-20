@@ -281,6 +281,7 @@ fn compute_pool(cpus: &[usize], n: usize) -> Result<Arc<rayon::ThreadPool>> {
 }
 /// One independent sequence, including tentative MTP and replay state.
 pub struct NemoSession {
+    dflash: Option<Box<crate::dflash::Draft>>,
     #[cfg(feature = "npu-prefill")]
     draft_id: Arc<()>,
     #[cfg(test)]
@@ -633,7 +634,9 @@ impl NemoSession {
             trace: None,
             warm_worker: None,
             last_layer_tail: std::env::var("OXE_NEMO_LAST_LAYER_TAIL").as_deref() == Ok("1"),
+            dflash: None,
             graph: Graph {
+                taps: None,
                 prefix1: None,
                 overlap: Default::default(),
                 cancel: None,
@@ -861,7 +864,44 @@ impl NemoSession {
         self.graph.warm = Some(rx);
         Ok(())
     }
+    pub fn attach_dflash2(&mut self, path: &Path, tree: bool) -> Result<()> {
+        if self.dflash.is_some() || !self.tokens.is_empty() || self.graph.shared.plan.fleet {
+            return Err("DFlash2 requires an empty local Nano session".into());
+        }
+        let shared = self.shared();
+        let mut arena = shared.lock()?;
+        let bytes = crate::dflash_bytes(self.ctx)?;
+        #[cfg(any(test, feature = "testkit"))]
+        let bytes = if shared.shape.d == 32 { 4 << 20 } else { bytes };
+        arena.charge(bytes, shared.available)?;
+        let draft = shared
+            .wide_pool()
+            .install(|| crate::dflash::Draft::load(path, shared.shape, self.ctx, tree, bytes));
+        match draft {
+            Ok(d) => {
+                self.dflash = Some(Box::new(d));
+                self.graph.taps = Some(vec![]);
+                Ok(())
+            }
+            Err(e) => {
+                arena.release(bytes, shared.available);
+                Err(e)
+            }
+        }
+    }
+    fn inject_taps(&mut self, n: usize) {
+        if let Some(d) = &mut self.dflash {
+            if d.len() == self.tokens.len() {
+                for chunk in self.graph.taps.as_ref().unwrap()[..n].chunks(128) {
+                    d.inject(chunk)
+                }
+            }
+        }
+    }
     fn truncate(&mut self, n: usize) {
+        if let Some(d) = &mut self.dflash {
+            d.truncate(n)
+        }
         #[cfg(feature = "npu-prefill")]
         if let Some(d) = &self.graph.shared.drafter {
             d.truncate(self.graph.shared.hmx.as_ref(), &self.draft_id, n);
@@ -1002,6 +1042,9 @@ impl NemoSession {
             self.graph.stats.attn_prefetch_hits,
             self.graph.shared.expert_overlap
         );
+        if let Some(d) = &self.dflash {
+            stats.push_str(&format!(" dflash2_kv={} dflash2_tree={}", d.len(), d.tree));
+        }
         // Never wait on a concurrent forward just to report diagnostics.
         if let Ok(arena) = self.graph.shared.arena.try_lock() {
             if let Some(store) = &arena.cache.stq {
@@ -1255,6 +1298,7 @@ impl NemoSession {
         cache: &mut Cache,
         teacher: bool,
     ) -> Result<(Batch, Batch)> {
+        let capture = sessions.iter().any(|e| e.dflash.is_some());
         let (first, rest) = sessions.split_first_mut().unwrap();
         if let Some(trace) = &mut first.graph.stats.trace {
             trace.clear();
@@ -1267,10 +1311,32 @@ impl NemoSession {
                 kv: &mut e.graph.kv,
             })
             .collect();
+        if capture {
+            first.graph.taps = Some(vec![])
+        }
         let hidden =
             first
                 .graph
-                .sessions(cache, tokens, &mut first.scratch, &first.bank, &mut peers)?;
+                .sessions(cache, tokens, &mut first.scratch, &first.bank, &mut peers);
+        if capture {
+            let taps = first.graph.taps.take().unwrap();
+            if first.dflash.is_some() {
+                first.graph.taps = Some(vec![])
+            }
+            if hidden.is_ok() {
+                for (e, tap) in std::iter::once(&mut *first)
+                    .chain(rest.iter_mut())
+                    .zip(taps)
+                {
+                    if let Some(d) = &mut e.dflash {
+                        if d.len() == e.tokens.len() {
+                            d.inject(&[tap])
+                        }
+                    }
+                }
+            }
+        }
+        let hidden = hidden?;
         let logits = first.head(&hidden, false)?;
         if teacher && rest.is_empty() {
             if !first.last.is_empty() {
@@ -1409,6 +1475,7 @@ impl NemoSession {
             // Block 40 teacher forcing consumes h[..T-1], including across
             // tiles. Only the CPU trunk without a teacher can discard them.
             let tail = prefilling
+                && self.dflash.is_none()
                 && self.last_layer_tail
                 && t.len() > 1
                 && !self.graph.shared.mtp_enabled
@@ -1451,6 +1518,7 @@ impl NemoSession {
                     self.graph.stats.trace = None;
                 }
             }
+            self.inject_taps(t.len());
             if tail {
                 self.last.clone_from(&h[0]);
                 self.tokens.extend_from_slice(t);
@@ -1513,7 +1581,72 @@ impl NemoSession {
         limit: usize,
         tail: impl FnOnce(&[u32], usize) -> (Vec<u32>, bool) + Send,
     ) -> Result<(Vec<u32>, Batch)> {
-        self.timed(|this| this.burst_checked(token, copy, limit, tail))
+        self.timed(|this| {
+            if copy.0.is_empty()
+                && limit > 0
+                && this
+                    .dflash
+                    .as_ref()
+                    .is_some_and(|d| d.len() == this.tokens.len())
+            {
+                this.check(&[token])?;
+                let limit = limit.min(this.ctx - this.tokens.len() - 1);
+                if limit > 0 {
+                    return this.dflash_burst(token, limit);
+                }
+            }
+            this.burst_checked(token, copy, limit, false, tail)
+        })
+    }
+
+    fn dflash_burst(&mut self, token: u32, limit: usize) -> Result<(Vec<u32>, Batch)> {
+        let shared = self.shared();
+        let start = std::time::Instant::now();
+        let tree = shared.wide_pool().install(|| {
+            let embed = &shared.plan.root.m["token_embd"];
+            let d = self.dflash.as_ref().unwrap();
+            let mut input = vec![embed.embed(d.mask())?; 16];
+            input[0] = embed.embed(token)?;
+            let h = d.forward(input);
+            let logits = self.head(&h, false)?;
+            let tree = self
+                .dflash
+                .as_ref()
+                .unwrap()
+                .select(token, &h, &logits, limit);
+            for row in logits {
+                self.logits.recycle(row)
+            }
+            Ok::<_, String>(tree)
+        })?;
+        self.graph.stats.draft += start.elapsed();
+        let path = tree.path(&[]);
+        let mut result =
+            self.burst_checked(token, (&path, false), limit, true, |_, _| unreachable!())?;
+        if let Some((_, target, _)) = self.rejection() {
+            let mut prefix = result.0.clone();
+            prefix.push(target);
+            let branch = tree.path(&prefix);
+            // GDP is recurrent. Never feed siblings through one causal
+            // journal. Replay only when the sibling itself has descendants.
+            if branch.len() > prefix.len() && path.len() + branch.len() + 2 <= MAX_VERIFY_ROWS {
+                // This burst has not yet been accounted by timed().
+                let committed = self.graph.stats.committed;
+                self.rewind(0)?;
+                self.graph.stats.committed = committed;
+                for row in result.1 {
+                    self.logits.recycle(row)
+                }
+                result = self.burst_checked(
+                    token,
+                    (&branch, false),
+                    limit,
+                    true,
+                    |_, _| unreachable!(),
+                )?;
+            }
+        }
+        Ok(result)
     }
 
     pub fn row_gate(&self) -> impl Fn(usize, f64, f64) -> bool + use<> {
@@ -1545,11 +1678,14 @@ impl NemoSession {
         token: u32,
         proposal: (&[u32], bool),
         limit: usize,
+        dflash: bool,
         tail: impl FnOnce(&[u32], usize) -> (Vec<u32>, bool) + Send,
     ) -> Result<(Vec<u32>, Batch)> {
         let copy = proposal.0;
         self.check(&[token])?;
-        let cap = if copy.len() > 7 && !proposal.1 && !self.graph.shared.plan.fleet {
+        let cap = if dflash {
+            15
+        } else if copy.len() > 7 && !proposal.1 && !self.graph.shared.plan.fleet {
             self.control.copy_cap()
         } else {
             7
@@ -1618,7 +1754,7 @@ impl NemoSession {
         };
         shared
             .verify_pool(proposed.tokens.len())
-            .install(|| self.verify_burst(cache, copy, proposed))
+            .install(|| self.verify_burst(cache, copy, proposed, dflash))
     }
     fn propose(
         &mut self,
@@ -1854,6 +1990,7 @@ impl NemoSession {
         cache: &mut Cache,
         copy: &[u32],
         proposed: DraftProposal,
+        dflash: bool,
     ) -> Result<(Vec<u32>, Batch)> {
         let base = self.tokens.len();
         let DraftProposal {
@@ -1914,6 +2051,7 @@ impl NemoSession {
                 }
             })
             .count();
+        self.inject_taps(keep);
         let verify_ms = verify_start.elapsed().as_secs_f64() * 1000.;
         self.counts.0 += (t.len() - 1) as u64;
         self.counts.1 += (keep - 1) as u64;
@@ -1973,7 +2111,7 @@ impl NemoSession {
                 list.learn(row);
             }
         }
-        if copy.len() > 7 && !episodic && t.len() >= 8 {
+        if !dflash && copy.len() > 7 && !episodic && t.len() >= 8 {
             self.control.observe_copy(t.len() - 1, keep - 1);
         }
         self.control
@@ -2074,9 +2212,11 @@ impl Drop for NemoSession {
     fn drop(&mut self) {
         self.stop_warmup();
         self.graph.kv.clear();
+        let draft_charge = self.dflash.take().map_or(0, |d| d.charge);
         if let Ok(mut arena) = self.graph.shared.lock() {
             arena.release(
                 SESSION
+                    + draft_charge
                     + self.wide_charge
                     + self.reserved as u64 * KV_BYTES
                     + if self.graph.prefix1.is_some() {
