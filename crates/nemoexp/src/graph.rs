@@ -1061,7 +1061,6 @@ pub(crate) struct Kv {
     pub(crate) mode: crate::KvMode,
     pub(crate) rows: Vec<f16>,
     pub(crate) index: Vec<f16>,
-    pub(crate) quest_pages: Vec<crate::tq4::QuestPage>,
 }
 #[cfg(test)]
 impl PartialEq for Kv {
@@ -1387,32 +1386,6 @@ impl Kv {
             crate::KvMode::Tq4 => crate::tq4::words_for_dim(width),
         }
     }
-    pub(crate) fn sync_quest_pages_dim(&mut self, att: usize) {
-        if self.mode != crate::KvMode::Tq4 {
-            return;
-        }
-        let stored = 2 * self.words(att);
-        let n = self.rows.len() / stored;
-        let full_pages = n / crate::tq4::PAGE_TOKENS;
-        self.quest_pages.truncate(full_pages);
-        if self.quest_pages.len() < full_pages {
-            let stride = stored * 2;
-            let n_blocks = crate::tq4::blocks_for_dim(att);
-            let raw = crate::tq4::words_as_bytes(&self.rows);
-            for p in self.quest_pages.len()..full_pages {
-                let off = p * crate::tq4::PAGE_TOKENS * stride;
-                self.quest_pages.push(crate::tq4::QuestPage::from_tq4_rows(
-                    &raw[off..],
-                    stride,
-                    crate::tq4::PAGE_TOKENS,
-                    n_blocks,
-                ));
-            }
-        }
-    }
-    pub(crate) fn sync_quest_pages(&mut self, s: Shape) {
-        self.sync_quest_pages_dim(s.att);
-    }
     fn stage_keys(&self, keys: &mut [f32], src: &[f16], stride: usize, width: usize, old: usize) {
         if self.mode == crate::KvMode::F16 {
             return append_keys(keys, src, stride, width, old);
@@ -1561,21 +1534,18 @@ impl Kv {
     pub fn truncate(&mut self, s: Shape, n: usize) {
         self.rows.truncate(n * 2 * self.words(s.att));
         self.index.truncate(n * self.index_words(s.idx));
-        self.quest_pages.truncate(n / crate::tq4::PAGE_TOKENS);
     }
     fn append(&mut self, w: &Weights, input: &crate::q8::Shared<'_>) {
         let mut idx = w.m["indexer.attn_k"].shared(input);
         for k in &mut idx {
             norm(k, &w.v["indexer.k_norm"], Some(&w.v["indexer.k_norm.bias"]))
         }
-        let mut att_dim = 0usize;
         for ((k, v), i) in w.m["attn_k"]
             .shared(input)
             .into_iter()
             .zip(w.m["attn_v"].shared(input))
             .zip(idx)
         {
-            att_dim = k.len();
             match self.mode {
                 crate::KvMode::Tq4 => {
                     crate::tq4::pack_vec_words(&mut self.rows, &k);
@@ -1592,9 +1562,6 @@ impl Kv {
                     self.index.extend(i.into_iter().map(f16::from_f32));
                 }
             }
-        }
-        if att_dim > 0 {
-            self.sync_quest_pages_dim(att_dim);
         }
     }
     fn run(
@@ -1643,7 +1610,6 @@ impl Kv {
         {
             dst.rows.extend_from_slice(row);
             dst.index.extend_from_slice(idx);
-            dst.sync_quest_pages_dim(s.att);
         }
     }
 
@@ -1936,11 +1902,12 @@ impl Kv {
     }
 
     /// Full-context TQ4 attention for a single head using 2-stage Quest page-bounds
-    /// pruning when `n >= 8192` tokens (returns `(output, kept_pages, total_pages)`).
+    /// pruning with an evaluated-max cutoff when `n >= 8192` tokens.
     #[cfg(test)]
     fn tq4_quest_head(
         &self,
         s: Shape,
+        quest: &crate::tq4::QuestIndex,
         q: &[f32],
         n: usize,
         margin: f32,
@@ -1948,30 +1915,36 @@ impl Kv {
         let stored = 2 * self.words(s.att);
         let row_stride = stored * 2;
         let k_bytes = self.words(s.att) * 2;
-        let n_blocks = s.att / crate::tq4::BLOCK_DIM;
+        let n_blocks = crate::tq4::blocks_for_dim(s.att);
         let masks: Vec<u64> = (0..n_blocks)
             .map(|b| crate::tq4::sign_mask(b as u64))
             .collect();
         let att_scale = 1.0 / (s.att as f32).sqrt();
-        let mut q_rot = vec![0.0f32; s.att];
+        let mut q_rot = vec![0.0f32; n_blocks * crate::tq4::BLOCK_DIM];
         crate::tq4::rotate_query(q, &mut q_rot);
         let all_raw = crate::tq4::words_as_bytes(&self.rows[..n * stored]);
-        let full_pages = n / crate::tq4::PAGE_TOKENS;
-        let keep_pages = crate::tq4::quest_prune_pages(
-            &self.quest_pages[..full_pages],
-            &q_rot,
-            n,
-            att_scale,
-            margin,
-        );
-        let rem = n - full_pages * crate::tq4::PAGE_TOKENS;
-        let kept_tokens = keep_pages.len() * crate::tq4::PAGE_TOKENS + rem;
-        let mut scores = vec![0.0f32; kept_tokens];
-        let mut out = vec![0.0f32; s.att];
-        if keep_pages.len() == full_pages {
-            crate::tq4::qk_dots(&q_rot, all_raw, n, n_blocks, row_stride, &mut scores);
-            for v in &mut scores {
+        let n_pages = n.div_ceil(crate::tq4::PAGE_TOKENS);
+        let kept = quest.prune_softmax_pages(&q_rot, n, att_scale, margin, |p, out| {
+            let start = p * crate::tq4::PAGE_TOKENS;
+            crate::tq4::qk_dots(
+                &q_rot,
+                &all_raw[start * row_stride..],
+                out.len(),
+                n_blocks,
+                row_stride,
+                out,
+            );
+            for v in out.iter_mut() {
                 *v *= att_scale;
+            }
+        });
+        let kept_pages = kept.len();
+        let mut scores = Vec::with_capacity(kept_pages * crate::tq4::PAGE_TOKENS);
+        let mut out = vec![0.0f32; n_blocks * crate::tq4::BLOCK_DIM];
+        if kept_pages == n_pages {
+            for (p, page_scores) in &kept {
+                let len = (n - p * crate::tq4::PAGE_TOKENS).min(crate::tq4::PAGE_TOKENS);
+                scores.extend_from_slice(&page_scores[..len]);
             }
             softmax(&mut scores);
             crate::tq4::pv_accum(
@@ -1983,25 +1956,20 @@ impl Kv {
                 &masks,
                 &mut out,
             );
-            return (out, full_pages, full_pages);
+            out.truncate(s.att);
+            return (out, n_pages, n_pages);
         }
-        // Gather surviving pages + partial tail into contiguous L2 scratch.
-        let mut buf = vec![0u8; kept_tokens * row_stride];
+        // Gather surviving pages into contiguous L2 scratch, reusing evaluated scores.
         let page_bytes = crate::tq4::PAGE_TOKENS * row_stride;
-        let mut dst_off = 0usize;
-        for &p in &keep_pages {
-            buf[dst_off..dst_off + page_bytes]
-                .copy_from_slice(&all_raw[p * page_bytes..p * page_bytes + page_bytes]);
-            dst_off += page_bytes;
+        let mut buf = Vec::with_capacity(kept_pages * page_bytes);
+        for (p, page_scores) in &kept {
+            let start = p * crate::tq4::PAGE_TOKENS;
+            let len = (n - start).min(crate::tq4::PAGE_TOKENS);
+            let off = start * row_stride;
+            buf.extend_from_slice(&all_raw[off..off + len * row_stride]);
+            scores.extend_from_slice(&page_scores[..len]);
         }
-        if rem > 0 {
-            let tail_off = full_pages * page_bytes;
-            buf[dst_off..].copy_from_slice(&all_raw[tail_off..]);
-        }
-        crate::tq4::qk_dots(&q_rot, &buf, kept_tokens, n_blocks, row_stride, &mut scores);
-        for v in &mut scores {
-            *v *= att_scale;
-        }
+        let kept_tokens = scores.len();
         softmax(&mut scores);
         crate::tq4::pv_accum(
             &scores,
@@ -2012,7 +1980,8 @@ impl Kv {
             &masks,
             &mut out,
         );
-        (out, keep_pages.len(), full_pages)
+        out.truncate(s.att);
+        (out, kept_pages, n_pages)
     }
 }
 
@@ -4668,8 +4637,6 @@ fn kv_tq4_attention() {
             crate::tq4::pack_vec_words(&mut tq4_kv.index, &idx);
             full.index.extend(idx.into_iter().map(f16::from_f32));
         }
-        tq4_kv.sync_quest_pages(s);
-        assert_eq!(tq4_kv.quest_pages.len(), n / crate::tq4::PAGE_TOKENS);
         let mut out_full = q.clone();
         let mut out_tq4 = q.clone();
         full.decode_attention(s, &mut out_full, &iq, &proj, &mut Stats::default(), &[]);
@@ -4758,7 +4725,12 @@ fn kv_tq4_benchmark() {
             f16_v_f32.extend(v.iter().map(|&x| f16::from_f32(x).to_f32()));
             built += 1;
         }
-        tq4_kv.sync_quest_pages(s);
+        let quest = crate::tq4::QuestIndex::from_tq4_rows(
+            crate::tq4::words_as_bytes(&tq4_kv.rows),
+            tq4_stride,
+            n,
+            n_blocks,
+        );
 
         let repeats = if n <= 16384 { 21 } else { 9 };
         fn median_us(repeats: usize, mut f: impl FnMut() -> Vec<f32>) -> (f64, Vec<f32>) {
@@ -4836,7 +4808,7 @@ fn kv_tq4_benchmark() {
         let mut kept_p = 0usize;
         let mut total_p = 0usize;
         let (quest_us, o_quest) = median_us(repeats, || {
-            let (out, k, tot) = tq4_kv.tq4_quest_head(s, &q_head, n, 14.0);
+            let (out, k, tot) = tq4_kv.tq4_quest_head(s, &quest, &q_head, n, 14.0);
             kept_p = k;
             total_p = tot;
             out
@@ -4908,7 +4880,7 @@ fn kv_tq4_benchmark() {
         let (mqa_quest_us, _) = median_us(repeats, || {
             let out: Vec<Vec<f32>> = q16
                 .par_iter()
-                .map(|qh| tq4_kv.tq4_quest_head(s, qh, n, 14.0).0)
+                .map(|qh| tq4_kv.tq4_quest_head(s, &quest, qh, n, 14.0).0)
                 .collect();
             out.into_iter().next().unwrap()
         });

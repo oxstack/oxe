@@ -443,33 +443,62 @@ pub fn pv_accum(
     );
 }
 
-/// Per-16-token KV page bounds for 2-stage Quest Cauchy-Schwarz upper-bound pruning.
-/// Stores exact per-block `(s_min, s_max)` in `f16` plus packed 4-bit `(c_min, c_max)`
-/// per coordinate in rotated space (`17 B/tok/layer` for 16-token pages at `D = 256`).
-#[derive(Clone, Debug, PartialEq)]
-pub struct QuestPage {
+/// Flat-backed per-16-token KV page bounds for 2-stage Quest Cauchy-Schwarz
+/// upper-bound pruning (`3` contiguous `Vec`s total regardless of context length —
+/// zero per-page heap allocations). Stores exact per-block `(s_min, s_max)` in
+/// `f16`, packed 4-bit `(c_min, c_max)` per rotated coordinate, and per-block
+/// Euclidean norm upper bounds (`17 B/tok` for 16-token pages at `D = 256`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct QuestIndex {
     pub n_blocks: usize,
-    /// Minimum and maximum `f16` block RMS scales across tokens in this page.
+    pub n_pages: usize,
+    /// Flat per-page per-block `(s_min, s_max)` in `f16` (`n_pages * n_blocks`).
     pub scale_minmax: Vec<(f16, f16)>,
-    /// Packed `c_min | (c_max << 4)` for each rotated coordinate (`n_blocks * 64` bytes).
+    /// Flat per-page packed `c_min | (c_max << 4)` (`n_pages * n_blocks * 64` bytes).
     pub code_minmax: Vec<u8>,
-    /// Exact upper bound on Euclidean norm `||k_b||_2` per 64-dim block in this page.
+    /// Flat per-page per-block upper bound on `||k_b||_2` (`n_pages * n_blocks`).
     pub block_norm_max: Vec<f32>,
 }
 
-impl QuestPage {
-    /// Build certified bounds directly from `count` (`1..=PAGE_TOKENS`) packed TQ4 key rows.
+impl QuestIndex {
+    pub fn new(n_blocks: usize) -> Self {
+        Self {
+            n_blocks,
+            ..Self::default()
+        }
+    }
+
+    /// Build certified bounds directly from `n_keys` packed TQ4 key rows
+    /// (including any partial trailing `< PAGE_TOKENS` page).
     pub fn from_tq4_rows(
         rows: &[u8],
         row_stride_bytes: usize,
-        count: usize,
+        n_keys: usize,
         n_blocks: usize,
     ) -> Self {
+        let n_pages = n_keys.div_ceil(PAGE_TOKENS);
+        let mut idx = Self {
+            n_blocks,
+            n_pages: 0,
+            scale_minmax: Vec::with_capacity(n_pages * n_blocks),
+            code_minmax: Vec::with_capacity(n_pages * n_blocks * BLOCK_DIM),
+            block_norm_max: Vec::with_capacity(n_pages * n_blocks),
+        };
+        for p in 0..n_pages {
+            let start = p * PAGE_TOKENS;
+            let count = (n_keys - start).min(PAGE_TOKENS);
+            idx.push_page(&rows[start * row_stride_bytes..], row_stride_bytes, count);
+        }
+        idx
+    }
+
+    /// Append certified bounds for one page of `count` (`1..=PAGE_TOKENS`) TQ4 key rows.
+    pub fn push_page(&mut self, rows: &[u8], row_stride_bytes: usize, count: usize) {
+        let n_blocks = self.n_blocks;
         assert!(count > 0 && count <= PAGE_TOKENS);
         assert!(rows.len() >= (count - 1) * row_stride_bytes + n_blocks * BLOCK_BYTES);
-        let mut scale_minmax = Vec::with_capacity(n_blocks);
-        let mut code_minmax = vec![0u8; n_blocks * BLOCK_DIM];
-        let mut block_norm_max = Vec::with_capacity(n_blocks);
+        let mm_base = self.code_minmax.len();
+        self.code_minmax.resize(mm_base + n_blocks * BLOCK_DIM, 0);
         for b in 0..n_blocks {
             let mut s_min = f32::INFINITY;
             let mut s_max = 0.0f32;
@@ -508,32 +537,43 @@ impl QuestPage {
                     norm_sq_max = b_norm_sq;
                 }
             }
-            scale_minmax.push((s_min_h, s_max_h));
+            self.scale_minmax.push((s_min_h, s_max_h));
+            let mm = &mut self.code_minmax[mm_base + b * BLOCK_DIM..][..BLOCK_DIM];
             for j in 0..BLOCK_DIM {
-                code_minmax[b * BLOCK_DIM + j] = c_min[j] | (c_max[j] << 4);
+                mm[j] = c_min[j] | (c_max[j] << 4);
             }
-            block_norm_max.push(norm_sq_max.sqrt());
+            self.block_norm_max.push(norm_sq_max.sqrt());
         }
-        Self {
-            n_blocks,
-            scale_minmax,
-            code_minmax,
-            block_norm_max,
+        self.n_pages += 1;
+    }
+
+    /// Truncate stored bounds to the first `n_pages` pages.
+    pub fn truncate(&mut self, n_pages: usize) {
+        if n_pages < self.n_pages {
+            self.n_pages = n_pages;
+            self.scale_minmax.truncate(n_pages * self.n_blocks);
+            self.code_minmax
+                .truncate(n_pages * self.n_blocks * BLOCK_DIM);
+            self.block_norm_max.truncate(n_pages * self.n_blocks);
         }
     }
 
-    /// Certified upper bound on `q_rot · dequant_tq4(K_t)` for every token `t` in this page.
+    /// Certified upper bound on `q_rot · dequant_tq4(K_t)` for every token `t` in `page`.
     /// Combines coordinate-wise Quest interval bound and block Cauchy-Schwarz bound (`min`).
     #[inline]
-    pub fn upper_bound(&self, q_rot: &[f32], q_block_norms: &[f32]) -> f32 {
+    pub fn upper_bound(&self, page: usize, q_rot: &[f32], q_block_norms: &[f32]) -> f32 {
+        let nb = self.n_blocks;
+        let sb = page * nb;
+        let mb = sb * BLOCK_DIM;
         let mut interval_ub = 0.0f32;
         let mut cs_ub = 0.0f32;
         let mut abs_sum = 0.0f32;
-        for b in 0..self.n_blocks {
-            let s_min = self.scale_minmax[b].0.to_f32();
-            let s_max = self.scale_minmax[b].1.to_f32();
+        for b in 0..nb {
+            let (s_min_h, s_max_h) = self.scale_minmax[sb + b];
+            let s_min = s_min_h.to_f32();
+            let s_max = s_max_h.to_f32();
             let q = &q_rot[b * BLOCK_DIM..][..BLOCK_DIM];
-            let mm = &self.code_minmax[b * BLOCK_DIM..][..BLOCK_DIM];
+            let mm = &self.code_minmax[mb + b * BLOCK_DIM..][..BLOCK_DIM];
             let mut blk_ub = 0.0f32;
             let mut blk_abs = 0.0f32;
             for j in 0..BLOCK_DIM {
@@ -549,7 +589,7 @@ impl QuestPage {
             }
             interval_ub += blk_ub;
             abs_sum += blk_abs;
-            cs_ub += q_block_norms[b] * self.block_norm_max[b];
+            cs_ub += q_block_norms[b] * self.block_norm_max[sb + b];
         }
         // Outward rounding margin guarantees zero false negatives under FP32 reordering.
         let eps_i = 1e-4 * abs_sum + 1e-6;
@@ -566,79 +606,108 @@ impl QuestPage {
             out[b] = sq.sqrt();
         }
     }
-}
 
-/// 2-stage Quest page selection returning candidate token indices whose page upper bound
-/// survives `max_page_ub - margin` (or all tokens when `n_keys < QUEST_MIN_CTX`).
-/// For exact softmax pruning use `margin >= 14.0` (discarded tail weight `< exp(-14) = 8e-7`).
-pub fn quest_prune_pages(
-    pages: &[QuestPage],
-    q_rot: &[f32],
-    n_keys: usize,
-    scale: f32,
-    margin: f32,
-) -> Vec<usize> {
-    if n_keys < QUEST_MIN_CTX || pages.is_empty() {
-        return (0..pages.len()).collect();
+    /// 2-stage Quest page pruning driven by an actual evaluated maximum score.
+    ///
+    /// Visits pages in descending upper-bound order, calls `score_page(p, out)` to
+    /// compute actual scaled scores, updates `max_actual`, and stops only once
+    /// `page_ub < max_actual - margin`. A loose upper bound can never discard a
+    /// page containing a key within `margin` of the true attention maximum.
+    ///
+    /// Returns evaluated `(page_id, scores)` entries sorted in ascending page order.
+    /// Below `QUEST_MIN_CTX`, evaluates all pages directly without bound sorting.
+    pub fn prune_softmax_pages(
+        &self,
+        q_rot: &[f32],
+        n_keys: usize,
+        scale: f32,
+        margin: f32,
+        mut score_page: impl FnMut(usize, &mut [f32]),
+    ) -> Vec<(usize, [f32; PAGE_TOKENS])> {
+        let n_pages = n_keys.div_ceil(PAGE_TOKENS);
+        assert!(self.n_pages >= n_pages);
+        if n_pages == 0 {
+            return Vec::new();
+        }
+        if n_keys < QUEST_MIN_CTX {
+            let mut kept = Vec::with_capacity(n_pages);
+            for p in 0..n_pages {
+                let len = (n_keys - p * PAGE_TOKENS).min(PAGE_TOKENS);
+                let mut scores = [0.0f32; PAGE_TOKENS];
+                score_page(p, &mut scores[..len]);
+                kept.push((p, scores));
+            }
+            return kept;
+        }
+        let n_blocks = self.n_blocks;
+        let mut q_norms = [0.0f32; 8];
+        Self::query_block_norms(q_rot, n_blocks, &mut q_norms[..n_blocks]);
+        let mut order: Vec<(f32, usize)> = (0..n_pages)
+            .map(|p| (self.upper_bound(p, q_rot, &q_norms[..n_blocks]) * scale, p))
+            .collect();
+        order.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+
+        let mut kept = Vec::new();
+        let mut max_actual = f32::NEG_INFINITY;
+        for (ub, p) in order {
+            if max_actual.is_finite() && ub < max_actual - margin {
+                break;
+            }
+            let len = (n_keys - p * PAGE_TOKENS).min(PAGE_TOKENS);
+            let mut scores = [0.0f32; PAGE_TOKENS];
+            score_page(p, &mut scores[..len]);
+            for &s in &scores[..len] {
+                if s > max_actual {
+                    max_actual = s;
+                }
+            }
+            kept.push((p, scores));
+        }
+        kept.sort_unstable_by_key(|&(p, _)| p);
+        kept
     }
-    let n_blocks = pages[0].n_blocks;
-    let mut q_norms = [0.0f32; 8];
-    QuestPage::query_block_norms(q_rot, n_blocks, &mut q_norms[..n_blocks]);
-    let mut ubs: Vec<(f32, usize)> = pages
-        .iter()
-        .enumerate()
-        .map(|(p, page)| (page.upper_bound(q_rot, &q_norms[..n_blocks]) * scale, p))
-        .collect();
-    ubs.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
-    let cutoff = ubs[0].0 - margin;
-    let mut keep: Vec<usize> = ubs
-        .into_iter()
-        .take_while(|&(ub, _)| ub >= cutoff)
-        .map(|(_, p)| p)
-        .collect();
-    keep.sort_unstable();
-    keep
-}
 
-/// Exact top-k page pruning via Quest upper bounds: returns pages that can possibly
-/// hold a top-`k` key (with guaranteed 0 false negatives against `score_page`).
-pub fn quest_exact_topk_pages(
-    pages: &[QuestPage],
-    q_rot: &[f32],
-    n_keys: usize,
-    top_k: usize,
-    mut score_page: impl FnMut(usize, &mut [f32]),
-) -> Vec<(f32, usize)> {
-    let n_blocks = pages[0].n_blocks;
-    let mut q_norms = [0.0f32; 8];
-    QuestPage::query_block_norms(q_rot, n_blocks, &mut q_norms[..n_blocks]);
-    let mut order: Vec<(f32, usize)> = pages
-        .iter()
-        .enumerate()
-        .map(|(p, page)| (page.upper_bound(q_rot, &q_norms[..n_blocks]), p))
-        .collect();
-    order.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+    /// Exact top-k page pruning via Quest upper bounds: returns pages that can possibly
+    /// hold a top-`k` key (with guaranteed 0 false negatives against `score_page`).
+    pub fn exact_topk_pages(
+        &self,
+        q_rot: &[f32],
+        n_keys: usize,
+        top_k: usize,
+        mut score_page: impl FnMut(usize, &mut [f32]),
+    ) -> Vec<(f32, usize)> {
+        let n_pages = n_keys.div_ceil(PAGE_TOKENS);
+        assert!(self.n_pages >= n_pages);
+        let n_blocks = self.n_blocks;
+        let mut q_norms = [0.0f32; 8];
+        Self::query_block_norms(q_rot, n_blocks, &mut q_norms[..n_blocks]);
+        let mut order: Vec<(f32, usize)> = (0..n_pages)
+            .map(|p| (self.upper_bound(p, q_rot, &q_norms[..n_blocks]), p))
+            .collect();
+        order.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
 
-    let mut page_scores = [0.0f32; PAGE_TOKENS];
-    let mut ranked = Vec::with_capacity(top_k.min(n_keys) + PAGE_TOKENS);
-    let mut threshold = f32::NEG_INFINITY;
-    for (ub, p) in order {
-        if ranked.len() >= top_k && ub < threshold {
-            break;
+        let mut page_scores = [0.0f32; PAGE_TOKENS];
+        let mut ranked = Vec::with_capacity(top_k.min(n_keys) + PAGE_TOKENS);
+        let mut threshold = f32::NEG_INFINITY;
+        for (ub, p) in order {
+            if ranked.len() >= top_k && ub < threshold {
+                break;
+            }
+            let start = p * PAGE_TOKENS;
+            let len = (n_keys - start).min(PAGE_TOKENS);
+            score_page(p, &mut page_scores[..len]);
+            for (j, &s) in page_scores[..len].iter().enumerate() {
+                ranked.push((s, start + j));
+            }
+            if ranked.len() >= top_k {
+                ranked.select_nth_unstable_by(top_k - 1, |a, b| {
+                    b.0.total_cmp(&a.0).then(a.1.cmp(&b.1))
+                });
+                threshold = ranked[top_k - 1].0;
+            }
         }
-        let start = p * PAGE_TOKENS;
-        let len = (n_keys - start).min(PAGE_TOKENS);
-        score_page(p, &mut page_scores[..len]);
-        for (j, &s) in page_scores[..len].iter().enumerate() {
-            ranked.push((s, start + j));
-        }
-        if ranked.len() >= top_k {
-            ranked
-                .select_nth_unstable_by(top_k - 1, |a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
-            threshold = ranked[top_k - 1].0;
-        }
+        ranked
     }
-    ranked
 }
 
 #[cfg(test)]
@@ -1086,13 +1155,8 @@ mod tests {
             pack_vec_words(&mut kw, &k);
             k_bytes.extend_from_slice(words_as_bytes(&kw));
         }
-        let pages: Vec<QuestPage> = (0..n_keys.div_ceil(PAGE_TOKENS))
-            .map(|p| {
-                let start = p * PAGE_TOKENS;
-                let count = (n_keys - start).min(PAGE_TOKENS);
-                QuestPage::from_tq4_rows(&k_bytes[start * stride..], stride, count, n_blocks)
-            })
-            .collect();
+        let quest = QuestIndex::from_tq4_rows(&k_bytes, stride, n_keys, n_blocks);
+        assert_eq!(quest.n_pages, n_keys.div_ceil(PAGE_TOKENS));
 
         // Check zero violations across 32 diverse outlier queries and every single key.
         let mut dots = vec![0.0f32; n_keys];
@@ -1101,10 +1165,10 @@ mod tests {
             let q = realistic_kv(&mut seed, dim, if q_idx % 2 == 0 { 1.0 } else { 25.0 });
             let mut q_rot = vec![0.0f32; dim];
             rotate_query(&q, &mut q_rot);
-            QuestPage::query_block_norms(&q_rot, n_blocks, &mut q_norms);
+            QuestIndex::query_block_norms(&q_rot, n_blocks, &mut q_norms);
             qk_dots(&q_rot, &k_bytes, n_keys, n_blocks, stride, &mut dots);
-            for (p, page) in pages.iter().enumerate() {
-                let ub = page.upper_bound(&q_rot, &q_norms);
+            for p in 0..quest.n_pages {
+                let ub = quest.upper_bound(p, &q_rot, &q_norms);
                 let start = p * PAGE_TOKENS;
                 let end = (start + PAGE_TOKENS).min(n_keys);
                 for (i, &d) in dots[start..end].iter().enumerate() {
@@ -1131,7 +1195,7 @@ mod tests {
             .collect();
         exact.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
         let want: Vec<usize> = exact[..top_k].iter().map(|x| x.1).collect();
-        let mut pruned = quest_exact_topk_pages(&pages, &q_rot, n_keys, top_k, |p, out| {
+        let mut pruned = quest.exact_topk_pages(&q_rot, n_keys, top_k, |p, out| {
             let start = p * PAGE_TOKENS;
             qk_dots(
                 &q_rot,
@@ -1145,5 +1209,93 @@ mod tests {
         pruned.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
         let got: Vec<usize> = pruned[..top_k].iter().map(|x| x.1).collect();
         assert_eq!(got, want, "Quest exact top-k mismatch");
+    }
+
+    #[test]
+    fn quest_loose_bound_never_discards_true_peak() {
+        // Adversarial regression test for Codex P2: page 0 holds huge-magnitude
+        // alternating keys whose dot product with `q_rot` cancels near 0 while
+        // the per-page envelope produces a massive loose upper bound. Page 300
+        // holds the true attention peak, and a partial trailing page (tok 8192)
+        // is also tested. Pruning must derive its cutoff from actual evaluated
+        // scores, never from `max_page_ub`.
+        let dim = 256;
+        let n_blocks = dim / BLOCK_DIM;
+        let stride = n_blocks * BLOCK_BYTES;
+        let n_keys = QUEST_MIN_CTX + 3; // 8195 tokens -> partial trailing page!
+        let mut k_bytes = vec![0u8; n_keys * stride];
+
+        // Choose q_rot = [+1, +1, ..., +1] (invert to original space for q).
+        let q_rot = vec![1.0f32; dim];
+        let scale = 1.0 / (dim as f32).sqrt();
+
+        // Helper to write a raw TQ4 block directly in rotated space.
+        let write_rot_row = |dst: &mut [u8], scale_val: f32, code_fn: &dyn Fn(usize) -> u8| {
+            let sh = f16::from_f32(scale_val).to_bits().to_le_bytes();
+            for b in 0..n_blocks {
+                let blk = &mut dst[b * BLOCK_BYTES..][..BLOCK_BYTES];
+                blk[0..2].copy_from_slice(&sh);
+                for j in 0..32 {
+                    let lo = code_fn(b * BLOCK_DIM + j);
+                    let hi = code_fn(b * BLOCK_DIM + j + 32);
+                    blk[2 + j] = lo | (hi << 4);
+                }
+            }
+        };
+
+        // Page 0: alternating code 0 (-2.7326) and code 15 (+2.7326) with scale 100.0.
+        // Every key cancels to exact dot == 0.0, yet page 0's envelope UB is huge (> 4000 scaled).
+        for t in 0..PAGE_TOKENS {
+            write_rot_row(&mut k_bytes[t * stride..], 100.0, &|d| {
+                if (t + d) % 2 == 0 {
+                    15
+                } else {
+                    0
+                }
+            });
+        }
+        // Background pages: tiny negative keys (code 0, scale 0.2 -> dot ~ -8.7 scaled).
+        for t in PAGE_TOKENS..n_keys {
+            write_rot_row(&mut k_bytes[t * stride..], 0.2, &|_| 0);
+        }
+        // True attention peak in page 300 (token 4805): all code 15, scale 1.0 -> dot ~ +43.7 scaled.
+        let peak_page = 300usize;
+        let peak_tok = peak_page * PAGE_TOKENS + 5;
+        write_rot_row(&mut k_bytes[peak_tok * stride..], 1.0, &|_| 15);
+
+        let quest = QuestIndex::from_tq4_rows(&k_bytes, stride, n_keys, n_blocks);
+        let mut q_norms = [0.0f32; 4];
+        QuestIndex::query_block_norms(&q_rot, n_blocks, &mut q_norms);
+        let p0_ub = quest.upper_bound(0, &q_rot, &q_norms) * scale;
+        let peak_ub = quest.upper_bound(peak_page, &q_rot, &q_norms) * scale;
+        assert!(
+            p0_ub > peak_ub * 10.0,
+            "expected page 0 loose UB ({p0_ub}) >> peak UB ({peak_ub})"
+        );
+
+        let margin = 14.0;
+        let kept = quest.prune_softmax_pages(&q_rot, n_keys, scale, margin, |p, out| {
+            let start = p * PAGE_TOKENS;
+            qk_dots(
+                &q_rot,
+                &k_bytes[start * stride..],
+                out.len(),
+                n_blocks,
+                stride,
+                out,
+            );
+            for v in out.iter_mut() {
+                *v *= scale;
+            }
+        });
+        assert!(
+            kept.iter().any(|&(p, _)| p == peak_page),
+            "true peak page {peak_page} must survive despite loose page 0 UB={p0_ub}"
+        );
+        assert!(
+            kept.len() < 10,
+            "expected background pages to be pruned, kept {}",
+            kept.len()
+        );
     }
 }

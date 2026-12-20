@@ -442,7 +442,6 @@ fn read_rows(
             ))
             .map_err(io_error)?;
         }
-        k.sync_quest_pages(s);
     }
     Ok(())
 }

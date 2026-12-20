@@ -44,9 +44,10 @@ pub fn kv_budget_mode(mode: KvMode) -> u64 {
     match mode {
         KvMode::F16 => KV_BYTES,
         KvMode::Fp8 => 9 * (256 * 2 + 192 + 3 * 4) + 512,
-        // 340 B/tok/layer TQ4 payload (4*34 K + 4*34 V + 2*34 index) plus
-        // 17 B/tok/layer Quest page bounds (16-token pages).
-        KvMode::Tq4 => 9 * (2 * 4 * 34 + 2 * 34 + 17) + 512,
+        // 340 B/tok/layer TQ4 payload (4*34 K + 4*34 V + 2*34 index).
+        // Nano DSA selects top-2048 via the sparse index so no Quest metadata
+        // is allocated on Kv rows.
+        KvMode::Tq4 => 9 * (2 * 4 * 34 + 2 * 34) + 512,
     }
 }
 pub fn kv_budget(fp8: bool) -> u64 {
