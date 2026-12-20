@@ -4916,7 +4916,11 @@ fn kv_tq4_benchmark() {
     for &n in &[4096usize, 16384, 65536, 131072] {
         while built < n {
             // Mix low-norm and high-norm pages to mimic RoPE/sink/bursty LLM KV caches.
-            let norm_boost = if (built / 16) % 8 == 0 { 2.5 } else { 0.45 };
+            let norm_boost = if (built / 16).is_multiple_of(8) {
+                2.5
+            } else {
+                0.45
+            };
             let k: Vec<f32> = sample(s.att, 12.0)
                 .into_iter()
                 .map(|x| x * norm_boost)

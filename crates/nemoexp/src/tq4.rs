@@ -335,6 +335,33 @@ pub fn qk_dots_scalar(
     }
 }
 
+#[inline]
+fn check_strided_kv_bounds(
+    n_keys: usize,
+    n_blocks: usize,
+    stride_bytes: usize,
+    buf_len: usize,
+) -> usize {
+    let vec_len = n_blocks
+        .checked_mul(BLOCK_DIM)
+        .expect("TQ4 vector length overflow");
+    vec_len
+        .checked_mul(core::mem::size_of::<f32>())
+        .expect("TQ4 vector byte size overflow");
+    if n_keys > 0 && n_blocks > 0 {
+        let row_bytes = n_blocks
+            .checked_mul(BLOCK_BYTES)
+            .expect("TQ4 row byte size overflow");
+        assert!(stride_bytes >= row_bytes, "TQ4 stride smaller than row");
+        let required = (n_keys - 1)
+            .checked_mul(stride_bytes)
+            .and_then(|off| off.checked_add(row_bytes))
+            .expect("TQ4 buffer byte size overflow");
+        assert!(buf_len >= required, "TQ4 buffer too small");
+    }
+    vec_len
+}
+
 /// Fused `q_rot · K_tq4` across `n_keys` keys without ever inverting `H_64` on keys.
 #[inline]
 pub fn qk_dots(
@@ -345,14 +372,11 @@ pub fn qk_dots(
     key_stride_bytes: usize,
     out_dots: &mut [f32],
 ) {
-    assert!(q_rot.len() >= n_blocks * BLOCK_DIM);
+    let vec_len = check_strided_kv_bounds(n_keys, n_blocks, key_stride_bytes, k_tq4.len());
+    assert!(q_rot.len() >= vec_len);
     assert!(out_dots.len() >= n_keys);
-    if n_keys > 0 && n_blocks > 0 {
-        assert!(key_stride_bytes >= n_blocks * BLOCK_BYTES);
-        assert!(k_tq4.len() >= (n_keys - 1) * key_stride_bytes + n_blocks * BLOCK_BYTES);
-    }
     #[cfg(nemo_tq4_asm)]
-    // SAFETY: bounds checked above for `q_rot`, `k_tq4`, and `out_dots`.
+    // SAFETY: checked arithmetic and bounds verified above for `q_rot`, `k_tq4`, and `out_dots`.
     unsafe {
         oxe_tq4_qk_dots_f32(
             q_rot.as_ptr(),
@@ -411,15 +435,12 @@ pub fn pv_accum(
     masks: &[u64],
     out_vec: &mut [f32],
 ) {
+    let vec_len = check_strided_kv_bounds(n_keys, n_blocks, val_stride_bytes, v_tq4.len());
     assert!(probs.len() >= n_keys);
     assert!(masks.len() >= n_blocks);
-    assert!(out_vec.len() >= n_blocks * BLOCK_DIM);
-    if n_keys > 0 && n_blocks > 0 {
-        assert!(val_stride_bytes >= n_blocks * BLOCK_BYTES);
-        assert!(v_tq4.len() >= (n_keys - 1) * val_stride_bytes + n_blocks * BLOCK_BYTES);
-    }
+    assert!(out_vec.len() >= vec_len);
     #[cfg(nemo_tq4_asm)]
-    // SAFETY: bounds checked above for `probs`, `v_tq4`, `masks`, and `out_vec`.
+    // SAFETY: checked arithmetic and bounds verified above for `probs`, `v_tq4`, `masks`, and `out_vec`.
     unsafe {
         oxe_tq4_pv_accum_f32(
             probs.as_ptr(),
@@ -476,6 +497,7 @@ impl QuestIndex {
         n_keys: usize,
         n_blocks: usize,
     ) -> Self {
+        check_strided_kv_bounds(n_keys, n_blocks, row_stride_bytes, rows.len());
         let n_pages = n_keys.div_ceil(PAGE_TOKENS);
         let mut idx = Self {
             n_blocks,
@@ -496,7 +518,7 @@ impl QuestIndex {
     pub fn push_page(&mut self, rows: &[u8], row_stride_bytes: usize, count: usize) {
         let n_blocks = self.n_blocks;
         assert!(count > 0 && count <= PAGE_TOKENS);
-        assert!(rows.len() >= (count - 1) * row_stride_bytes + n_blocks * BLOCK_BYTES);
+        check_strided_kv_bounds(count, n_blocks, row_stride_bytes, rows.len());
         let mm_base = self.code_minmax.len();
         self.code_minmax.resize(mm_base + n_blocks * BLOCK_DIM, 0);
         for b in 0..n_blocks {
@@ -880,7 +902,7 @@ mod tests {
                 let mut v_bytes = vec![0u8; n_keys * stride];
                 let mut probs = vec![0.0f32; n_keys];
                 let mut psum = 0.0f32;
-                for i in 0..n_keys {
+                for (i, slot) in probs.iter_mut().enumerate() {
                     let v = realistic_kv(&mut seed, dim, 18.0);
                     let mut tmp = vec![];
                     pack_vec_words(&mut tmp, &v);
@@ -888,7 +910,7 @@ mod tests {
                     let off = i * stride + n_blocks * BLOCK_BYTES;
                     v_bytes[off..off + vb.len()].copy_from_slice(vb);
                     let p = (lcg(&mut seed).abs() + 0.01).exp();
-                    probs[i] = p;
+                    *slot = p;
                     psum += p;
                 }
                 for p in &mut probs {
@@ -1297,5 +1319,51 @@ mod tests {
             "expected background pages to be pruned, kept {}",
             kept.len()
         );
+    }
+
+    #[test]
+    fn tq4_overflow_rejected_before_ffi() {
+        let q = [0.0f32; BLOCK_DIM];
+        let buf = [0u8; BLOCK_BYTES];
+        let probs = [1.0f32; 2];
+        let masks = [0u64; 1];
+        let mut out_dots = [0.0f32; 2];
+        let mut out_vec = [0.0f32; BLOCK_DIM];
+
+        // Wrapping stride overflow: (2 - 1) * (usize::MAX - BLOCK_BYTES + 1) + BLOCK_BYTES == 0
+        let wrap_stride = usize::MAX - BLOCK_BYTES + 1;
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            qk_dots(&q, &buf, 2, 1, wrap_stride, &mut out_dots);
+        }))
+        .is_err());
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            pv_accum(&probs, &buf, 2, 1, wrap_stride, &masks, &mut out_vec);
+        }))
+        .is_err());
+
+        // Block-count multiplication overflow: n_blocks * BLOCK_DIM wraps to 0
+        let wrap_blocks = (usize::MAX / BLOCK_DIM) + 1;
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            qk_dots(&q, &buf, 1, wrap_blocks, BLOCK_BYTES, &mut out_dots);
+        }))
+        .is_err());
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            pv_accum(
+                &probs,
+                &buf,
+                1,
+                wrap_blocks,
+                BLOCK_BYTES,
+                &masks,
+                &mut out_vec,
+            );
+        }))
+        .is_err());
+
+        // Stride smaller than row bytes
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            qk_dots(&q, &buf, 2, 1, BLOCK_BYTES - 1, &mut out_dots);
+        }))
+        .is_err());
     }
 }
