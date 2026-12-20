@@ -1307,7 +1307,7 @@ impl Files {
         hash.update(&self.fingerprint);
         #[cfg(target_os = "macos")]
         if crate::metal::enabled() {
-            hash.update(b"nano-metal-fp32-v1");
+            hash.update(b"nano-metal-fp32-wy8-v2");
             hash.update(&[crate::metal::compressed() as u8]);
         }
         hash.update(dense.name().as_bytes());

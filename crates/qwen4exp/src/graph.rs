@@ -264,6 +264,8 @@ kernel_decls! {
     fn fg_ctx_clear(c: *mut FgCtx);
     fn fg_ctx_release_prefill_scratch(c: *mut FgCtx) -> usize;
     fn fg_ctx_state_bytes(c: *const FgCtx) -> usize;
+    fn fg_ctx_before_kv_write(c: *mut FgCtx, first_token: usize);
+    fn fg_ctx_cohort_credit(c: *const FgCtx) -> usize;
     fn fg_ctx_set_expert_fn(c: *mut FgCtx, f: Option<ExpertFn>, ud: *mut c_void);
     fn fg_ctx_set_expert_async(c: *mut FgCtx, on: c_int);
     fn fg_ctx_set_gdn_delta_replay(c: *mut FgCtx, on: c_int);
@@ -2187,6 +2189,7 @@ impl GraphCtx {
             .collect();
         // SAFETY: sizes checked above.
         unsafe {
+            fg_ctx_before_kv_write(self.c, 0);
             std::ptr::copy_nonoverlapping(
                 b[o + 4 * ne..].as_ptr(),
                 fg_ctx_state_data(self.c) as *mut u8,
@@ -2337,6 +2340,11 @@ impl GraphCtx {
             }
         }
     }
+    /// Shared page credit during append-only multi-chat admission.
+    pub fn cohort_credit(&self) -> usize {
+        // SAFETY: the context owns the live page mappings.
+        unsafe { fg_ctx_cohort_credit(self.c) }
+    }
     pub fn state_bytes(&self) -> usize {
         unsafe { fg_ctx_state_bytes(self.c) }
     }
@@ -2388,7 +2396,10 @@ impl GraphCtx {
         };
         // Finish first so a later snapshot restore cannot overwrite loaded rows.
         // SAFETY: live context, no outstanding slab borrow.
-        unsafe { fg_ctx_finish_state(self.c) };
+        unsafe {
+            fg_ctx_finish_state(self.c);
+            fg_ctx_before_kv_write(self.c, a);
+        }
         // SAFETY: `&mut self` grants exclusive access to `c->sbuf`.
         let slab = unsafe { std::slice::from_raw_parts_mut(lay.sbuf_base, lay.sbuf_len) };
         kv_slab_load(slab, lay.n_ctx, &lay.tensors, a, b, r)

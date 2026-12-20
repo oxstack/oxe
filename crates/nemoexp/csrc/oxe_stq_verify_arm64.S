@@ -643,33 +643,201 @@ vfn_end oxe_stq_mat_g2_\m\()_\rate
 .endr
 
 // ============================================================================
-// Batched sparse W2 column accumulation (OXSTQ2) with exact f16 LUT decode.
-// All 16 STQ reconstruction levels are integers in [-112, 90], represented
-// with zero rounding error in IEEE-754 f16, so tbl+tbl+zip+4xfcvtl replaces
-// tbl+6xsxtl+4xscvtf (11 -> 8 ops per 16 weights) with 0-ULP bit identity.
+// Batched sparse W2 column accumulation (OXSTQ2) with static pre-split BF16
+// LUT decode. All 16 STQ reconstruction levels are exact integers in
+// [-112, 90], so their FP32 representations have zero low-16 bits and
+// tbl+tbl+zip+4xshll(#16) yields exact 0-ULP IEEE-754 bit identity without
+// s_f16_prologue or fcvtl.
 //
-// 1) oxe_stq_sparse_batch_RATE(w_base, cols4, out_base, levels, count, tiles)
+// 1) oxe_stq_sparse_batch1_RATE(w_base, cols1, out_base, _levels, count, tiles)
+//    SparseCol1 (8 B): { w_off: u32, val: f32 } — register-resident half-tiles.
+// 2) oxe_stq_sparse_batch_RATE(w_base, cols4, out_base, _levels, count, tiles)
 //    SparseCol4 (32 B): { w_off: u32, n: u32 (1..=4), off: [u16; 4], val: [f32; 4] }
-// 2) oxe_stq_sparse_batch8_RATE(w_base, cols8, out_base, levels, count, tiles)
+// 3) oxe_stq_sparse_batch8_RATE(w_base, cols8, out_base, _levels, count, tiles)
 //    SparseCol8 (56 B): { w_off: u32, n: u32 (1..=8), off: [u16; 8], val: [f32; 8] }
 // ============================================================================
-.macro s_f16_prologue
-    sshll v16.8h,v27.8b,#0
-    sshll2 v17.8h,v27.16b,#0
-    sshll v18.4s,v16.4h,#0
-    sshll2 v19.4s,v16.8h,#0
-    sshll v20.4s,v17.4h,#0
-    sshll2 v21.4s,v17.8h,#0
-    scvtf v18.4s,v18.4s
-    scvtf v19.4s,v19.4s
-    scvtf v20.4s,v20.4s
-    scvtf v21.4s,v21.4s
-    fcvtn v16.4h,v18.4s
-    fcvtn2 v16.8h,v19.4s
-    fcvtn v17.4h,v20.4s
-    fcvtn2 v17.8h,v21.4s
-    uzp1 v14.16b,v16.16b,v17.16b
-    uzp2 v15.16b,v16.16b,v17.16b
+.p2align 4
+904:
+    .byte 0xb4,0x70,0xb4,0x70,0x08,0x30,0x08,0x30,0x30,0x08,0x30,0x08,0x70,0xb4,0x70,0xb4
+    .byte 0xc2,0xc2,0xc2,0xc2,0xc2,0xc1,0xc2,0xc1,0x41,0x42,0x41,0x42,0x42,0x42,0x42,0x42
+.p2align 4
+905:
+    .byte 0xb4,0x70,0xe0,0x94,0x08,0x30,0x3c,0xb0,0x30,0x08,0x00,0xb0,0x70,0xb4,0x3c,0x94
+    .byte 0xc2,0xc2,0xc2,0xc2,0xc2,0xc1,0xc2,0xc1,0x41,0x42,0x00,0x41,0x42,0x42,0x42,0x42
+.p2align 4
+906:
+    .byte 0xe0,0xb4,0x00,0x30,0x94,0x70,0xb0,0x08,0x3c,0x08,0x3c,0x70,0xb0,0x30,0x94,0xb4
+    .byte 0xc2,0xc2,0x00,0x41,0xc2,0xc2,0x41,0x42,0xc2,0xc2,0x42,0x42,0xc1,0xc1,0x42,0x42
+
+.macro s_load_bf16_lut rate, lo_reg, hi_reg
+    adr x15, 90\rate\()b
+    ldp \lo_reg, \hi_reg, [x15]
+.if \rate == 5
+    movi v29.16b, #13
+    movi v30.16b, #2
+.elseif \rate == 6
+    movi v29.16b, #15
+    movi v30.16b, #2
+.else
+    movi v29.16b, #15
+.endif
+.endm
+
+.macro s_load_hi_u rate, ptr
+.if \rate == 5
+    ldur d26, [\ptr, #34]
+    ushr v31.8b, v26.8b, #4
+    ins v26.d[1], v31.d[0]
+.elseif \rate == 6
+    ldur q26, [\ptr, #34]
+.endif
+.endm
+
+.macro s_step_b1 rate, lane, t, a0, a1, a2, a3
+.if \lane == 0
+.if \t == 0
+    shl v28.16b, v25.16b, #2
+.else
+    sli v28.16b, v25.16b, #2
+.endif
+    and v28.16b, v28.16b, v29.16b
+.elseif \lane == 1
+    and v28.16b, v25.16b, v29.16b
+.elseif \lane == 2
+    ushr v28.16b, v25.16b, #2
+    and v28.16b, v28.16b, v29.16b
+.else
+    ushr v28.16b, v25.16b, #4
+.endif
+.if (\rate == 6) || ((\rate == 5) && (\lane & 1))
+.if \rate == 5
+    .set hi, (\t / 2)
+.else
+    .set hi, \t
+.endif
+.if hi == 0
+    shl v31.16b, v26.16b, #1
+    bit v28.16b, v31.16b, v30.16b
+.elseif hi == 1
+    bit v28.16b, v26.16b, v30.16b
+.else
+    ushr v31.16b, v26.16b, #(hi - 1)
+    bit v28.16b, v31.16b, v30.16b
+.endif
+.endif
+    tbl v22.16b, {v24.16b}, v28.16b
+    tbl v23.16b, {v27.16b}, v28.16b
+.if \t == 3
+    ushr v28.16b, v25.16b, #6
+.endif
+    zip1 v21.16b, v22.16b, v23.16b
+    zip2 v31.16b, v22.16b, v23.16b
+    shll v16.4s, v21.4h, #16
+    shll2 v17.4s, v21.8h, #16
+    shll v18.4s, v31.4h, #16
+    shll2 v19.4s, v31.8h, #16
+    fmla \a0\().4s, v16.4s, v20.s[0]
+    fmla \a1\().4s, v17.4s, v20.s[0]
+    fmla \a2\().4s, v18.4s, v20.s[0]
+    fmla \a3\().4s, v19.4s, v20.s[0]
+.endm
+
+// M=1 register-resident half-tile accumulation (v0..v15 = 64 floats across all cols).
+.macro sparse_batch1 rate
+vfn_begin oxe_stq_sparse_batch1_\rate
+    cbz x4, 9f
+    cbz x5, 9f
+    stp d8, d9, [sp, #-64]!
+    stp d10, d11, [sp, #16]
+    stp d12, d13, [sp, #32]
+    stp d14, d15, [sp, #48]
+    s_load_bf16_lut \rate, q24, q27
+    mov x10, #0
+    mov x11, x2
+1:
+    ldp q0, q1, [x11]
+    ldp q2, q3, [x11, #32]
+    ldp q4, q5, [x11, #64]
+    ldp q6, q7, [x11, #96]
+    ldp q8, q9, [x11, #128]
+    ldp q10, q11, [x11, #160]
+    ldp q12, q13, [x11, #192]
+    ldp q14, q15, [x11, #224]
+    mov x9, x1
+    mov x12, x4
+2:
+    ldr w7, [x9], #4
+    ldr s20, [x9], #4
+    add x6, x0, x7
+    add x6, x6, x10
+    ldr h21, [x6]
+    fcvt s21, h21
+    fmul s20, s20, s21
+    s_load_hi_u \rate, x6
+    ldur q25, [x6, #2]
+    s_step_b1 \rate, 0, 0, v0, v1, v2, v3
+    s_step_b1 \rate, 1, 1, v4, v5, v6, v7
+    s_step_b1 \rate, 2, 2, v8, v9, v10, v11
+    s_step_b1 \rate, 3, 3, v12, v13, v14, v15
+    subs x12, x12, #1
+    b.ne 2b
+    stp q0, q1, [x11]
+    stp q2, q3, [x11, #32]
+    stp q4, q5, [x11, #64]
+    stp q6, q7, [x11, #96]
+    stp q8, q9, [x11, #128]
+    stp q10, q11, [x11, #160]
+    stp q12, q13, [x11, #192]
+    stp q14, q15, [x11, #224]
+
+    ldp q0, q1, [x11, #256]
+    ldp q2, q3, [x11, #288]
+    ldp q4, q5, [x11, #320]
+    ldp q6, q7, [x11, #352]
+    ldp q8, q9, [x11, #384]
+    ldp q10, q11, [x11, #416]
+    ldp q12, q13, [x11, #448]
+    ldp q14, q15, [x11, #480]
+    mov x9, x1
+    mov x12, x4
+3:
+    ldr w7, [x9], #4
+    ldr s20, [x9], #4
+    add x6, x0, x7
+    add x6, x6, x10
+    ldr h21, [x6]
+    fcvt s21, h21
+    fmul s20, s20, s21
+    s_load_hi_u \rate, x6
+    ldur q25, [x6, #2]
+    ushr v28.16b, v25.16b, #6
+    ldur q25, [x6, #18]
+    s_step_b1 \rate, 0, 4, v0, v1, v2, v3
+    s_step_b1 \rate, 1, 5, v4, v5, v6, v7
+    s_step_b1 \rate, 2, 6, v8, v9, v10, v11
+    s_step_b1 \rate, 3, 7, v12, v13, v14, v15
+    subs x12, x12, #1
+    b.ne 3b
+    stp q0, q1, [x11, #256]
+    stp q2, q3, [x11, #288]
+    stp q4, q5, [x11, #320]
+    stp q6, q7, [x11, #352]
+    stp q8, q9, [x11, #384]
+    stp q10, q11, [x11, #416]
+    stp q12, q13, [x11, #448]
+    stp q14, q15, [x11, #480]
+
+    add x10, x10, #(2 + 8 * \rate)
+    add x11, x11, #512
+    subs x5, x5, #1
+    b.ne 1b
+    ldp d14, d15, [sp, #48]
+    ldp d12, d13, [sp, #32]
+    ldp d10, d11, [sp, #16]
+    ldp d8, d9, [sp], #64
+9:
+    ret
+vfn_end oxe_stq_sparse_batch1_\rate
 .endm
 
 .macro s_step_f16 rate, lane, t
@@ -712,15 +880,15 @@ vfn_end oxe_stq_mat_g2_\m\()_\rate
     zip1 v31.16b,v16.16b,v17.16b
     zip2 v24.16b,v16.16b,v17.16b
 .if (\lane & 1) == 0
-    fcvtl v6.4s,v31.4h
-    fcvtl2 v7.4s,v31.8h
-    fcvtl v22.4s,v24.4h
-    fcvtl2 v23.4s,v24.8h
+    shll v6.4s,v31.4h,#16
+    shll2 v7.4s,v31.8h,#16
+    shll v22.4s,v24.4h,#16
+    shll2 v23.4s,v24.8h,#16
 .else
-    fcvtl v18.4s,v31.4h
-    fcvtl2 v19.4s,v31.8h
-    fcvtl v20.4s,v24.4h
-    fcvtl2 v21.4s,v24.8h
+    shll v18.4s,v31.4h,#16
+    shll2 v19.4s,v31.8h,#16
+    shll v20.4s,v24.4h,#16
+    shll2 v21.4s,v24.8h,#16
 .endif
 .endm
 
@@ -828,9 +996,7 @@ vfn_begin oxe_stq_sparse_batch_\rate
     stp d8,d9,[sp,#-48]!
     stp d10,d14,[sp,#16]
     str d15,[sp,#32]
-    ldr q24,[x3]
-    windows \rate
-    s_f16_prologue
+    s_load_bf16_lut \rate, q14, q15
 1:
     ldp w7,w8,[x1]
     add x6,x0,x7
@@ -893,9 +1059,7 @@ vfn_begin oxe_stq_sparse_batch8_\rate
     stp d8,d9,[sp,#-48]!
     stp d10,d11,[sp,#16]
     stp d14,d15,[sp,#32]
-    ldr q24,[x3]
-    windows \rate
-    s_f16_prologue
+    s_load_bf16_lut \rate, q14, q15
 1:
     ldp w7,w8,[x1]
     add x6,x0,x7
@@ -999,6 +1163,7 @@ vfn_end oxe_stq_sparse_batch8_\rate
 .endm
 
 .irp rate,4,5,6
+    sparse_batch1 \rate
     sparse_batch_f16 \rate
     sparse_batch8_f16 \rate
 .endr

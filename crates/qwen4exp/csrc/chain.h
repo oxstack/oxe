@@ -47,11 +47,13 @@ struct StepIn {
     MetalPle *table;
     const int32_t *pleRows;
     bool forceOwnedKv, auditHead, earlyHead;
+    unsigned sampleK;
 };
 struct StepOut {
     const float *logits, *hidden, *watched;
     const int32_t *winners;
     uint32_t evaluated;
+    const uint32_t *hits;
 };
 bool fg_metal_step(MetalStep *&,RecurrentLayer *,const PleView &,const StepIn &,StepOut &,bool &submitted);
 void fg_step_free(MetalStep *);

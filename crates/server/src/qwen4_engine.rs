@@ -2691,6 +2691,22 @@ fn walk_candidates(
         if error.is_some() {
             return 0;
         }
+        // Keep one masked slot so k < row.len() even at a power-of-two
+        // cutoff. Equal logits are already in ascending token-ID order.
+        let mut scores = [f32::NEG_INFINITY; 65];
+        let mut ids = [0; 64];
+        let k = ctx.verify_compact(lane, scores.first_chunk_mut().unwrap(), &mut ids);
+        if k > 0 {
+            let draft = point
+                .and_then(|id| ids[..k].iter().position(|&x| x == id))
+                .map(|i| i as u32);
+            let selected = draw(lane, &scores[..=k], draft) as usize;
+            if selected >= k {
+                error = Some("invalid compact sample index".into());
+                return 0;
+            }
+            return ids[selected];
+        }
         if let Err(e) = ctx.verify_candidate_row(lane, scratch) {
             error = Some(e);
             return 0;
@@ -3162,6 +3178,7 @@ pub struct Qwen4Engine {
     fast_moe_edge_last: usize,
     fast_qsa_top_k: usize,
     fast_vocab_cap: usize,
+    fast_npu_verify: VerifyHmxModeGate,
     strict_tokens: Vec<u32>,
     token_lock_tiers: Vec<u8>,
     tool_call_jump: ToolCallJumpTable,
@@ -3202,12 +3219,42 @@ impl Drop for Qwen4Engine {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct VerifyHmxModeGate {
+    npu_verify: bool,
+}
+
+impl VerifyHmxModeGate {
+    fn set_mode(&mut self, mode: FastMode) {
+        self.npu_verify = matches!(mode, FastMode::NearLossless(cfg) if cfg.npu_verify);
+    }
+
+    fn clear_if_inactive(&mut self, fast_active: bool) {
+        if !fast_active {
+            self.npu_verify = false;
+        }
+    }
+
+    #[inline]
+    fn resolve(self, configured_min_tokens: usize, fast_active: bool) -> usize {
+        if fast_active && self.npu_verify {
+            configured_min_tokens
+        } else {
+            0
+        }
+    }
+}
+
 type TreeChoice<'a> = &'a mut dyn FnMut(usize, &[f32], Option<u32>) -> u32;
 type SpecCycle = (Vec<u32>, usize, Vec<u32>);
 
 impl Qwen4Engine {
     #[cfg(feature = "flash-npu")]
-    fn attach_npu(ctx: &mut GraphCtx, npu: &Option<Box<qwen4exp::npu_prefill::Qwen4NpuPrefill>>) {
+    fn attach_npu(
+        ctx: &mut GraphCtx,
+        npu: &Option<Box<qwen4exp::npu_prefill::Qwen4NpuPrefill>>,
+        verify_hmx_allowed: bool,
+    ) {
         if let Some(npu) = npu {
             let ud =
                 (&**npu as *const qwen4exp::npu_prefill::Qwen4NpuPrefill) as *mut std::ffi::c_void;
@@ -3218,7 +3265,12 @@ impl Qwen4Engine {
                     ud,
                     npu.min_tokens,
                 );
-                ctx.set_npu_verify_min_tokens(npu.verify_hmx_min_tokens());
+                let verify_min = if verify_hmx_allowed {
+                    npu.verify_hmx_min_tokens()
+                } else {
+                    0
+                };
+                ctx.set_npu_verify_min_tokens(verify_min);
                 ctx.set_npu_limits(npu.max_act_bytes(), npu.max_out_bytes());
                 ctx.set_npu_hc_mix_fn(
                     Some(qwen4exp::npu_prefill::Qwen4NpuPrefill::hc_mix_callback()),
@@ -3564,7 +3616,7 @@ impl Qwen4Engine {
             );
         }
         #[cfg(feature = "flash-npu")]
-        Self::attach_npu(&mut ctx, &npu);
+        Self::attach_npu(&mut ctx, &npu, false);
         if let Some(ref gpu) = gpu {
             let ud =
                 (&**gpu as *const qwen4exp::vk_prefill::Qwen4VkPrefill) as *mut std::ffi::c_void;
@@ -3988,6 +4040,7 @@ impl Qwen4Engine {
             fast_moe_edge_last: 0,
             fast_qsa_top_k: 0,
             fast_vocab_cap: 0,
+            fast_npu_verify: VerifyHmxModeGate::default(),
             strict_tokens: Vec::new(),
             token_lock_tiers: Vec::new(),
             tool_call_jump,
@@ -4074,6 +4127,16 @@ impl Qwen4Engine {
             self.fast_moe_edge_last,
         );
         self.ctx.set_qsa_topk(self.fast_qsa_top_k);
+        let fast_active = self.is_fast_mode_active();
+        self.fast_npu_verify.clear_if_inactive(fast_active);
+        #[cfg(feature = "flash-npu")]
+        {
+            let verify_min = self._npu.as_deref().map_or(0, |npu| {
+                self.fast_npu_verify
+                    .resolve(npu.verify_hmx_min_tokens(), fast_active)
+            });
+            self.ctx.set_npu_verify_min_tokens(verify_min);
+        }
     }
 
     /// Install the packed 64 KiB 2-bit syntax/digit/operator token-lock table
@@ -4265,7 +4328,17 @@ impl Qwen4Engine {
         &mut self,
         tokens: &[u32],
         quiet: bool,
+        winner: Option<&mut u32>,
+    ) -> Result<()> {
+        self.run_passes(tokens, quiet, winner, 0)
+    }
+
+    fn run_passes(
+        &mut self,
+        tokens: &[u32],
+        quiet: bool,
         mut winner: Option<&mut u32>,
+        rank: i32,
     ) -> Result<()> {
         // Pause the shared idle worker for prefill as well as single-token decode.
         let bank = self.vdraft.as_ref().and_then(|d| d.bank.clone());
@@ -4315,6 +4388,7 @@ impl Qwen4Engine {
                 pass,
                 quiet || !last,
                 if last { winner.take() } else { None },
+                rank,
             )
         });
         if let Some(options) = profile {
@@ -4334,6 +4408,7 @@ impl Qwen4Engine {
         tokens: &[u32],
         quiet: bool,
         mut winner: Option<&mut u32>,
+        rank: i32,
     ) -> Result<()> {
         if let Some(d) = &mut self.vdraft {
             d.settle(self.ctx.pos());
@@ -4394,7 +4469,12 @@ impl Qwen4Engine {
                     let n_vocab = self.logits.len();
                     self.spec_lbuf.resize(n_vocab, 0.0);
                     let tv = std::time::Instant::now();
-                    if let Some(out) = winner {
+                    if rank > 0 {
+                        self.ctx
+                            .verify_topk(&ids, None, n_threads, rank, hidden)
+                            .map_err(EngineError)?;
+                        self.logits_dirty_row = Some(0);
+                    } else if let Some(out) = winner {
                         let mut am = [-1];
                         self.ctx
                             .verify_argmax(&ids, n_threads, &mut am, hidden)
@@ -4452,7 +4532,16 @@ impl Qwen4Engine {
                 .map_err(EngineError)?;
         } else {
             let tv = std::time::Instant::now();
-            if let Some(out) = winner.as_deref_mut() {
+            if rank > 0 {
+                // Width-one verification uses the same resident step as plain
+                // decode. Commit the anchor before returning its sample.
+                self.spec_hbuf.resize(self.ctx.h_dim(), 0.);
+                self.ctx
+                    .verify_topk(&ids, None, n_threads, rank, &mut self.spec_hbuf)
+                    .map_err(EngineError)?;
+                self.ctx.commit(1).map_err(EngineError)?;
+                self.logits_dirty_row = Some(0);
+            } else if let Some(out) = winner.as_deref_mut() {
                 if let Some(id) = self
                     .ctx
                     .decode_head_argmax(ids[0], n_threads, &mut self.logits)
@@ -5589,11 +5678,16 @@ impl Qwen4Engine {
             (na, cm)
         } else {
             #[cfg(feature = "flash-npu")]
-            let _npu_lease = self
-                ._npu
-                .as_deref()
-                .filter(|npu| npu.verify_hmx_enabled() && n >= 4)
-                .map(|npu| npu.begin_prefill_lease(n));
+            let _npu_lease = {
+                let fast_allowed = self.fast_npu_verify.resolve(1, self.is_fast_mode_active()) > 0;
+                self._npu
+                    .as_deref()
+                    .filter(|npu| {
+                        let min_t = npu.verify_hmx_min_tokens();
+                        fast_allowed && min_t > 0 && n >= min_t
+                    })
+                    .map(|npu| npu.begin_prefill_lease(n))
+            };
             let mut am = [0i32; qwen4exp::mtp_graph::MAX_VERIFY];
             let verified = {
                 if is_tree {
@@ -5890,6 +5984,16 @@ impl Qwen4Engine {
             return Ok(None);
         }
         let rank = if !retain_logits
+            && (1..=64).contains(&rank)
+            && !self.is_fast_mode_active()
+            && cfg!(target_os = "macos")
+            && self.use_metal_steps()
+            && std::env::var("OXE_METAL_TOPK").as_deref() == Ok("1")
+        {
+            // Request a superset supported by the ranked graph. The sampler
+            // applies the original k before top-p and temperature.
+            (rank as u32).next_power_of_two().max(8) as i32
+        } else if !retain_logits
             && matches!(rank, 8 | 16 | 32 | 64)
             && !self.is_fast_mode_active()
             && std::env::var("OXE_PLANE_V2").as_deref() == Ok("1")
@@ -6872,11 +6976,16 @@ impl Qwen4Engine {
             self.logits_dirty_row = None;
         } else {
             #[cfg(feature = "flash-npu")]
-            let _npu_lease = self
-                ._npu
-                .as_deref()
-                .filter(|npu| npu.verify_hmx_enabled() && n >= 4)
-                .map(|npu| npu.begin_prefill_lease(n));
+            let _npu_lease = {
+                let fast_allowed = self.fast_npu_verify.resolve(1, self.is_fast_mode_active()) > 0;
+                self._npu
+                    .as_deref()
+                    .filter(|npu| {
+                        let min_t = npu.verify_hmx_min_tokens();
+                        fast_allowed && min_t > 0 && n >= min_t
+                    })
+                    .map(|npu| npu.begin_prefill_lease(n))
+            };
             let mut am = [0i32; qwen4exp::mtp_graph::MAX_VERIFY];
             // Arm only head witnesses. Hidden and recurrent rows stay complete.
             self.ctx.arm_verify(&[], !self.is_fast_mode_active());
@@ -7155,6 +7264,7 @@ impl Engine for Qwen4Engine {
             exp.set_stq_decode(false);
             exp.set_lowrank_decode(None);
         }
+        self.fast_npu_verify.set_mode(mode);
         match mode {
             FastMode::Strict => {
                 self.configure_fast_mode_v2(0.0, 0.0, 0.0, 0.0, 0, 0, 0, 0, 0);
@@ -7234,6 +7344,8 @@ impl Engine for Qwen4Engine {
             return Ok(());
         }
         let wake = std::time::Instant::now();
+        #[cfg(feature = "flash-npu")]
+        let verify_hmx_allowed = self.fast_npu_verify.resolve(1, self.is_fast_mode_active()) > 0;
         let path = &self.expert_path;
         let weights = gguf::qwen4::Weights::open(path).map_err(EngineError)?;
         let mut suffix = String::new();
@@ -7300,7 +7412,7 @@ impl Engine for Qwen4Engine {
             #[cfg(feature = "flash-npu")]
             {
                 self._npu = npu;
-                Self::attach_npu(&mut self.ctx, &self._npu);
+                Self::attach_npu(&mut self.ctx, &self._npu, verify_hmx_allowed);
             }
             if metal_admission(&mut self.ctx, self._experts.as_deref())? != self.admission {
                 return Err(EngineError(
@@ -7435,6 +7547,42 @@ impl Engine for Qwen4Engine {
             df.copy_survivals.reset();
             df.hot_vocab.reset();
         }
+    }
+    fn decode_sample_compact(
+        &mut self,
+        token: u32,
+        sampler: &mut crate::sampling::Sampler,
+    ) -> Result<Option<u32>> {
+        let k = sampler.p.top_k;
+        if !cfg!(target_os = "macos")
+            || !(1..=64).contains(&k)
+            || sampler.p.temperature <= 0.
+            || sampler.p.adjusts_logits()
+            || self.is_fast_mode_active()
+            || !self.use_metal_steps()
+            || self.dflash2.is_some()
+            || self.vdraft.is_some()
+            || self.extent.is_some()
+            || std::env::var("OXE_METAL_TOPK").as_deref() != Ok("1")
+        {
+            return Ok(None);
+        }
+        let rank = (k as u32).next_power_of_two().max(8) as i32;
+        self.run_passes(&[token], false, None, rank)?;
+        let mut scores = [f32::NEG_INFINITY; 65];
+        let mut ids = [0; 64];
+        let n = self
+            .ctx
+            .verify_compact(0, scores.first_chunk_mut().unwrap(), &mut ids);
+        if n == 0 {
+            self.materialize_logits()?;
+            return Ok(Some(sampler.sample(&self.logits)));
+        }
+        let index = sampler.sample(&scores[..=n]) as usize;
+        if index >= n {
+            return Err(EngineError("invalid compact sample index".into()));
+        }
+        Ok(Some(ids[index]))
     }
     fn decode_argmax(&mut self, token: u32) -> Result<u32> {
         if self.vdraft.as_ref().is_some_and(|d| d.enabled()) || !self._model.plane_head_eligible() {
@@ -11755,6 +11903,55 @@ mod tests {
         assert!(
             s_both.ends_with(" w4a8_moe=1 w8a8=w8a8-3p-swiglu-v2"),
             "{s_both}"
+        );
+    }
+
+    #[test]
+    fn verify_hmx_mode_gate_enables_in_fast_and_resets_in_strict() {
+        let mut gate = VerifyHmxModeGate::default();
+        assert_eq!(gate.resolve(4, false), 0, "default strict init must be 0");
+        assert_eq!(
+            gate.resolve(4, true),
+            0,
+            "default gate without NearLossless must stay 0"
+        );
+
+        let fast = FastMode::NearLossless(crate::engine::FastConfig::default_near_lossless());
+        gate.set_mode(fast);
+        assert_eq!(gate.resolve(4, true), 4, ":fast must enable configured min");
+        assert_eq!(
+            gate.resolve(4, false),
+            0,
+            "inactive fast levers must keep verify HMX disabled"
+        );
+
+        let turbo = FastMode::Turbo(crate::engine::FastConfig::default_turbo());
+        gate.set_mode(turbo);
+        assert_eq!(
+            gate.resolve(4, true),
+            4,
+            ":turbo must enable configured min"
+        );
+
+        gate.set_mode(FastMode::Strict);
+        assert_eq!(gate.resolve(4, true), 0, "Strict must reset gate to 0");
+        assert_eq!(gate.resolve(4, false), 0, "Strict must keep gate at 0");
+
+        let mut no_npu = crate::engine::FastConfig::default_near_lossless();
+        no_npu.npu_verify = false;
+        gate.set_mode(FastMode::NearLossless(no_npu));
+        assert_eq!(
+            gate.resolve(4, true),
+            0,
+            "npu_verify=false must keep verify HMX disabled"
+        );
+
+        gate.set_mode(fast);
+        gate.clear_if_inactive(false);
+        assert_eq!(
+            gate.resolve(4, true),
+            0,
+            "direct reset to inactive levers must clear gate"
         );
     }
 }

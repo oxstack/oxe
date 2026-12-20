@@ -47,7 +47,7 @@ fn baseline(
         });
 }
 
-fn data(n: usize, mut seed: u32) -> Row {
+pub(crate) fn data(n: usize, mut seed: u32) -> Row {
     (0..n)
         .map(|_| {
             seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
@@ -86,7 +86,7 @@ fn select(n: usize, seed: u32, old: bool) -> Vec<usize> {
     }
 }
 
-fn gdp_inputs(t: usize, s: Shape) -> (Row, Batch, Batch) {
+pub(crate) fn gdp_inputs(t: usize, s: Shape) -> (Row, Batch, Batch) {
     (
         data(t * s.heads * 704, 51),
         (0..t)
