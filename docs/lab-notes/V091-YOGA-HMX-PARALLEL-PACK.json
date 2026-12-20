@@ -1,7 +1,7 @@
 {
   "candidate_tree": "699b28063cba6da7afd4c696e1cce292ec4c0d1c",
   "host": "Yoga Linux aarch64 Snapdragon X Elite 12-core 32 GiB Hexagon v73",
-  "build": "oscar-mini, Rust 1.100.1, cargo build --release --locked -p server --features npu-device, oryon-1, 16 codegen units, LTO and debug info off",
+  "build": "Snapdragon X Plus, Rust 1.100.1, cargo build --release --locked -p server --features npu-device, oryon-1, 16 codegen units, LTO and debug info off",
   "base": "fc59759ead8717b0744715d7a08c7de10fc71cb6",
   "candidate": "ebec59c086e081154265839f8f7c2d8be882f2a0",
   "rebased": "5f281143404043e7c5ad830c0ec50dcb1e99ec5d",
