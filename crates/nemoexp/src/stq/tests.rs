@@ -437,6 +437,38 @@ impl Store {
 }
 
 #[test]
+fn trellis_windows_preserve_each_step() {
+    // One-hot inputs expose every reconstruction level independently, including
+    // the state transfer from bit 6 of the first byte into step four.
+    for rate in RATES {
+        let mut record = [0u8; 49];
+        let w = &mut record[1..=rate.bytes()];
+        for first in 0..=u8::MAX {
+            w[..16].fill(first);
+            w[16..32].fill(first.rotate_left(3));
+            for high in [0, 0x5a, 0xa5, 0xff] {
+                w[32..].fill(high);
+                for lane in 0..4 {
+                    let mut x = [[0; 32]; 8];
+                    for (step, row) in x.iter_mut().enumerate() {
+                        row[4 * step + lane] = 1;
+                    }
+                    let mut expected = [[0; 4]; 8];
+                    decode(rate, w, |r, c, value| {
+                        if c % 4 == lane {
+                            expected[c / 4][r] = i32::from(value);
+                        }
+                    });
+                    let mut actual = [[0; 4]; 8];
+                    dot(rate, w, &x, &mut actual);
+                    assert_eq!(actual, expected, "{rate:?} {first} {high} {lane}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn projection_preserves_block_rounding_and_lane_order() {
     fn check<const M: usize>(rate: Rate, cols: usize) {
         let mut seed = 42;
