@@ -1100,6 +1100,19 @@ struct PrefetchBytes {
 }
 
 impl LayerPool {
+    // Only during construction, before publication to workers. Normal
+    // prewarm still installs the Metal views and owns resident_ready.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn publish_sidecar_slots(&mut self) {
+        debug_assert_eq!((self.n, self.hot_n), (EXPERTS, 0));
+        for e in 0..EXPERTS {
+            self.owner[e] = e as i32;
+            self.map[e] = e as i32;
+            self.state[e].store(READY, Release);
+        }
+        self.refresh_all_warm();
+    }
+
     // A promoted in-flight read still stalls demand. Count it separately
     // from ready hits, including when the same expert is reused repeatedly.
     fn resolve_prediction(&mut self, e: usize, state: u8) {
@@ -2977,6 +2990,38 @@ fn checked_sidecar(path: &Path, want: &serde_json::Value, total: u64) -> Option<
     (got == *want && (md.dev(), md.ino()) == (current.dev(), current.ino())).then(|| file.into())
 }
 
+// Let Metal borrow clean R4 pages instead of filling a second anonymous
+// arena. The pinned inode is immutable for the model lifetime, like GGUF.
+// Idle release drops the views and replaces the mapping with anonymous
+// storage, so subsequent warmups can use the ordinary read queue.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn map_resident_sidecar(sidecar: &OwnedFd, len: usize) -> Option<Arena> {
+    let file = File::from(sidecar.try_clone().ok()?);
+    if len == 0 || len > isize::MAX as usize || file.metadata().ok()?.len() != len as u64 {
+        return None;
+    }
+    // SAFETY: map only the checked file extent. Sidecar publication uses
+    // rename, never in-place replacement. Private writes cannot modify the
+    // file. Arena owns the mapping and outlives every pool and Metal view.
+    let ptr = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            len,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE,
+            file.as_raw_fd(),
+            0,
+        )
+    };
+    if ptr == libc::MAP_FAILED {
+        return None;
+    }
+    Some(Arena {
+        ptr: ptr.cast(),
+        len,
+    })
+}
+
 fn sidecar_lock(out: &Path) -> Result<File, String> {
     let mut name = out.as_os_str().to_owned();
     name.push(".lock");
@@ -3633,7 +3678,23 @@ impl Qwen4Experts {
             .map(|((g, &h), n)| (n - h) * g.slot)
             .sum();
         debug_assert_eq!(native_hot_tier_bytes + arena_bytes, cache_bytes);
-        let arena = if arena_bytes > 0 {
+        // Only a full, CPU-only slot layout has the sidecar's exact offsets.
+        // Keep admission and the anonymous fallback unchanged.
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let mapped = (arena_bytes as u64 == total_sidecar_bytes
+            && plan.slots.iter().all(|&n| n == EXPERTS)
+            && total_hot_slots == 0
+            && geom.iter().all(|g| g.metal_formats().is_some())
+            && metal_qwen_enabled()
+            && metal_step_enabled())
+        .then(|| map_resident_sidecar(&sidecar, arena_bytes))
+        .flatten();
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        let mapped: Option<Arena> = None;
+        let direct = mapped.is_some();
+        let arena = if direct {
+            mapped
+        } else if arena_bytes > 0 {
             Some(
                 Arena::new(arena_bytes, false)
                     .map_err(|e| format!("qwen4 expert cache arena ({arena_bytes} B): {e}"))?,
@@ -3716,6 +3777,10 @@ impl Qwen4Experts {
                 cpu_base,
                 hot_slots_vec,
             ));
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            if direct {
+                pools[l].publish_sidecar_slots();
+            }
             pools[l].predict = plan.predict[l] && pools[l].staging_limit > 0;
             pools[l].vault = vault::Vault::new(vault_budget, mode == "auto");
             aoff += cpu_slots * g.slot;
@@ -10944,6 +11009,38 @@ mod mid_verify_tests {
         assert!(fresh.is_warm_complete());
         assert!(fresh.all_warm);
         assert_eq!(fresh.warm_cursor, EXPERTS);
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn resident_sidecar_slots_are_private_and_reset_on_release() {
+        use std::os::unix::fs::FileExt;
+        let file = tempfile::tempfile().unwrap();
+        let len = EXPERTS * 4096;
+        file.set_len(len as u64).unwrap();
+        file.write_all_at(&[73], (len - 4096) as u64).unwrap();
+        let fd = OwnedFd::from(file.try_clone().unwrap());
+        assert!(map_resident_sidecar(&fd, len - 4096).is_none());
+        assert!(map_resident_sidecar(&fd, len + 4096).is_none());
+        let arena = map_resident_sidecar(&fd, len).unwrap();
+        let mut pool = LayerPool::new(4096, EXPERTS, arena.ptr);
+        pool.publish_sidecar_slots();
+        assert!(pool.is_warm_complete());
+        for e in 0..EXPERTS {
+            assert_eq!((pool.owner[e], pool.map[e]), (e as i32, e as i32));
+        }
+        // SAFETY: final slot is fully mapped and no worker has been started.
+        unsafe {
+            let last = pool.slot_ptr(EXPERTS - 1);
+            assert_eq!(*last, 73);
+            *last = 99;
+        }
+        let mut raw = [0];
+        file.read_exact_at(&mut raw, (len - 4096) as u64).unwrap();
+        assert_eq!(raw, [73]);
+        pool.release_cpu_pages();
+        assert!(!pool.is_warm_complete());
+        assert!(pool.map.iter().all(|&slot| slot == -1));
     }
 
     pub(super) fn prewarm_fixture() -> Box<Qwen4Experts> {
