@@ -1,3 +1,4 @@
+#include "step_policy.h"
 #include <chrono>
 #include <memory>
 #include <sys/mman.h>
@@ -450,7 +451,9 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
         };
         // A three-row chain needs no duplicate activation or fourth accumulator.
         unsigned group=rows<=4 ? rows : rows<=8 ? 8 : 13;
-        auto dense=[&](ggml_tensor *t,Buffer x,Arg y,bool independent=false) {
+        auto dense=[&](ggml_tensor *t,Arg x,Arg y,bool independent=false,unsigned count=0) {
+            unsigned rows=count ? count : in.rows;
+            unsigned group=rows<=4 ? rows : rows<=8 ? 8 : 13;
             unsigned dims[]={unsigned(t->ne[0]),unsigned(t->ne[1]),rows,0};
             if(auto format=denseLowFormat(t)) {
                 static constexpr StepOp low[][7]={
@@ -548,15 +551,19 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             s.warmed=(__bridge id<MTLResidencySet>)layers[0].experts.residency;
             [s.queue addResidencySet:s.warmed];
         }
-        // Three layers cover the remaining host encoding on small windows.
-        // Both buffers use the same queue and tracked resources. Gather
-        // before the first commit since layer one reads the PLE buffer.
+        // Layer zero never binds emb. On the same tracked queue, submit
+        // it before draining host I/O and dequantizing into shared memory.
+        static const bool async=[] {
+            auto v=std::getenv("OXE_METAL_PLE_ASYNC_L0");
+            return v && !strcmp(v,"1");
+        }();
+        unsigned split=step_split_layer(async,in.table!=nullptr,s.warmed || s.resident);
         id<MTLCommandBuffer> prefix=nil;
         double wait=0,submit=0,commit_ms=0;
         auto submitStep=[&]() {
             auto ready=profile ? Clock::now() : before;
             if(!prefix) {
-                if(!in.table && !ple.gather(ple.context,fp(emb))) return false;
+                if(split!=1 && !in.table && !ple.gather(ple.context,fp(emb))) return false;
                 if(profile) {
                     wait=elapsed(ready);
                     submit=NSProcessInfo.processInfo.systemUptime;
@@ -569,10 +576,18 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             return true;
         };
         for(unsigned i=0;i<40 && ok;++i) {
-            if(i==3 && (s.warmed || s.resident)) {
+            if(i==split) {
                 [enc endEncoding];
                 if(!submitStep()) return false;
                 prefix=cmd;
+                if(split==1) {
+                    auto t=profile ? Clock::now() : before;
+                    if(!ple.gather(ple.context,fp(emb))) {
+                        [prefix waitUntilCompleted];
+                        return false;
+                    }
+                    if(profile) wait=elapsed(t);
+                }
                 cmd=[s.queue commandBuffer];
                 enc=profile ? probe.begin(cmd,Norm) : [cmd computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
                 if(!enc) { ok=false; break; }
@@ -776,15 +791,22 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
         }
         stage(Norm);
         mix(in.norm,in.down,in.up,nullptr,false);
-        stage(Head);
-        dense(in.head,mixed,logits);
-        stage(Argmax);
+        // Offset only the row-dependent buffers. Keep the original token
+        // horizon for the watched logit across the wave boundary.
+        auto head=[&](unsigned first,unsigned n) {
+            stage(Head);
+            Arg output(logits,first*248320*4);
+            dense(in.head,Arg(mixed,first*2048*4),output,false,n);
+            stage(Argmax);
+            unsigned dims[]={248320,rows-first};
+            start(StepOp::step_max_stripe,{output,scores}); bytes(2,dims,4); send(256,n);
+            start(StepOp::step_argmax,{output,Arg(ids,first*4),Arg(tokens,first*4),Arg(watch,first*4)});
+            bytes(4,dims,8);
+            if(ok) [enc setBuffer:scores offset:0 atIndex:5];
+            send(n,1,256);
+        };
+        head(0,in.earlyHead ? 2 : rows);
         unsigned dims[]={248320,rows};
-        // Reuse the now-dead QSA scores as 256 partial winners per row.
-        start(StepOp::step_max_stripe,{logits,scores}); bytes(2,dims,4); send(256,rows);
-        start(StepOp::step_argmax,{logits,ids,tokens,watch}); bytes(4,dims,8);
-        if(ok) [enc setBuffer:scores offset:0 atIndex:5];
-        send(rows,1,256);
         if(in.auditHead) {
             stage(Screen);
             unsigned fmt=in.head->type==GGML_TYPE_Q6_K ? 1 : in.head->type==GGML_TYPE_Q5_K ? 0 : 2;
@@ -863,6 +885,29 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             }
             fprintf(stderr,"Metal head exact rows=%u\n",rows);
         }
+        uint32_t evaluated=(1u<<rows)-1;
+        if(in.earlyHead) {
+            auto winners=static_cast<const int32_t *>(ids.contents);
+            auto tail=step_tail(rows,in.parents,in.tokens,winners);
+            evaluated=3u|tail;
+            if(tail) {
+                cmd=[s.queue commandBuffer];
+                enc=[cmd computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+                if(!enc) return false;
+                // Preserve original row indices even for interleaved siblings.
+                for(unsigned i=2;i<rows;) {
+                    if(!(tail & (1u<<i))) { ++i; continue; }
+                    unsigned first=i++;
+                    while(i<rows && (tail & (1u<<i))) ++i;
+                    head(first,i-first);
+                }
+                [enc endEncoding];
+                if(!ok) return false;
+                [cmd commit];
+                [cmd waitUntilCompleted];
+                if(cmd.status!=MTLCommandBufferStatusCompleted) { s.live=false; return false; }
+            }
+        }
         if(advanced) for(auto &l:s.layers) if(!l.layer.query) std::swap(l.state,l.advanced);
         s.bank=next; s.pos=base; s.live=false;
         // Only speculative calls can overlap the next CPU draft. One
@@ -877,7 +922,7 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             if(ready) s.advance=pipes[StepOp::step_advance];
             if(!s.advance) for(auto &l:s.layers) l.advanced=nil;
         }
-        result={fp(logits),fp(res),fp(watch),static_cast<const int32_t *>(ids.contents)};
+        result={fp(logits),fp(res),fp(watch),static_cast<const int32_t *>(ids.contents),evaluated};
         return true;
     }
 }

@@ -2329,6 +2329,9 @@ impl Host {
             "OXE_NEMO_PREFILL_IO_CPUS",
             "OXE_NEMO_DECODE_CORES",
             "OXE_THREADS",
+            "OXE_METAL_PLE_ASYNC_L0",
+            "OXE_METAL_HEAD_EARLY_STOP",
+            "OXE_QWEN4_PLE_PERSIST_CACHE_MB",
             "OXE_QWEN4_THREADS",
             "OXE_QWEN4_DECODE_THREADS",
             "OXE_NEMO_DECODE_THREADS",
@@ -3983,6 +3986,9 @@ margin_bytes = 1
     fn supervised_child_inherits_nano_overrides() {
         let settings = [
             ("OXE_NEMO_STQ_PATH", "/models/custom.oxstq"),
+            ("OXE_METAL_PLE_ASYNC_L0", "1"),
+            ("OXE_METAL_HEAD_EARLY_STOP", "1"),
+            ("OXE_QWEN4_PLE_PERSIST_CACHE_MB", "256"),
             ("OXE_QWEN4_STQ", "off"),
             ("OXE_QWEN4_STQ_PATH", "/models/custom.oxqstq"),
             ("OXE_QWEN4_STQ_SIDECAR", "/models/legacy.oxstq"),

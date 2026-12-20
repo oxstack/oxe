@@ -17,6 +17,7 @@
 //!    when I/O finished during Layer 0) and hands the contiguous raw quantized rows to all graph
 //!    threads for parallel `ggml_get_type_traits(type)->to_float` dequantization.
 
+mod snapshot;
 use crate::uring::{open_direct, Arena, Ring};
 use std::collections::HashMap;
 use std::ffi::{c_int, c_void};
@@ -607,6 +608,8 @@ pub struct PleIo {
     cache_bytes: usize,
     fd: i32,
     worker: Option<JoinHandle<()>>,
+    snapshot: Option<snapshot::Snapshot>,
+    persistent: bool,
 }
 
 impl PleIo {
@@ -650,6 +653,14 @@ impl PleIo {
             Err(_) => cache_bytes,
         };
 
+        let budget = std::env::var("OXE_QWEN4_PLE_PERSIST_CACHE_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .unwrap_or(0)
+            .min(512) as usize
+            * (1 << 20);
+        let persistent = budget != 0 && row_bytes == 72 && n_rows_total <= i32::MAX as u64;
+        let cache_bytes = if persistent { budget } else { cache_bytes };
         let fd = open_direct(path).map_err(|e| format!("open_direct {}: {e}", path.display()))?;
         // Drop any pre-existing OS page-cache pages for the 11.5 GiB PLE byte range so they
         // never compete with the resident MoE expert arena under memory pressure.
@@ -672,7 +683,19 @@ impl PleIo {
             }
         };
 
-        let cache = RowCache::new(row_bytes, cache_bytes);
+        let mut cache = RowCache::new(row_bytes, cache_bytes);
+        let snapshot = if persistent {
+            snapshot::Snapshot::new(path, base_offset, n_rows_total)
+        } else {
+            None
+        };
+        if let Some(file) = &snapshot {
+            eprintln!(
+                "ple_cache loaded={} bytes={}",
+                file.load(&mut cache),
+                cache.approx_bytes()
+            );
+        }
         let cache_cap_rows = cache.capacity();
         let actual_cache_bytes = cache.approx_bytes();
 
@@ -799,6 +822,8 @@ impl PleIo {
             cache_bytes: actual_cache_bytes,
             fd,
             worker: Some(worker),
+            snapshot,
+            persistent,
         }))
     }
 
@@ -810,6 +835,31 @@ impl PleIo {
             .route
             .as_ref()
             .map(|r| r.measurements())
+    }
+
+    // Called at quiescent boundaries only. If an abandoned worker batch
+    // still owns the cache, leave the last complete snapshot in place.
+    pub(crate) fn save_snapshot(&self) {
+        if let Some(file) = &self.snapshot {
+            if let Ok(st) = self.shared.mu.lock() {
+                if let Some(cache) = &st.cache {
+                    if file.save(cache).is_err() {
+                        eprintln!("ple_cache snapshot save skipped");
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn report_cache(&self) {
+        if self.persistent {
+            let st = self.stats();
+            eprintln!(
+                "ple_cache hits={} misses={}",
+                st.hits,
+                st.lookups.saturating_sub(st.hits)
+            );
+        }
     }
 
     pub fn stats(&self) -> PleStats {
@@ -946,6 +996,8 @@ impl Drop for PleIo {
         if let Some(h) = self.worker.take() {
             let _ = h.join();
         }
+        self.report_cache();
+        self.save_snapshot();
         // SAFETY: worker has exited so no ring operations reference `self.fd`.
         unsafe { libc::close(self.fd) };
     }
