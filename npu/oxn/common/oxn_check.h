@@ -157,6 +157,8 @@ static inline const char * oxn_strerror(int e) {
         case OXN_E_DSA_KERNEL:      return "DSA_KERNEL: DSA DSP kernel error";
         case OXN_E_VDRAFT_ARGS:     return "VDRAFT_ARGS: bad VTCM micro-drafter sub-op, slot, offset, bounds, or args";
         case OXN_E_VDRAFT_KERNEL:   return "VDRAFT_KERNEL: micro-drafter not loaded, CRC/magic mismatch, PEROP, or kernel error";
+        case OXN_E_NEMO_GDP_ARGS:   return "NEMO_GDP_ARGS: bad Nemo GDP dims, slots, bounds, alignment, overlap, flags, or VTCM";
+        case OXN_E_NEMO_GDP_KERNEL: return "NEMO_GDP_KERNEL: Nemo GDP DSP kernel error";
         default:                    return (uint32_t) e >= 0x80000400u && (uint32_t) e < 0x80000600u
                                            ? "remote framework error (raw code retained)" : "unknown";
     }
