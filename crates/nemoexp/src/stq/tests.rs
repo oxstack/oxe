@@ -1389,3 +1389,29 @@ fn clock_skewed_mixed_trace() {
         assert!(misses * 100 <= baseline * if power_law { 85 } else { 70 });
     }
 }
+
+#[test]
+fn clamped_fisher_reconstruction() {
+    let mut seed = 7921;
+    let mut up = vec![0; 64 * 4 * 17];
+    for block in up.as_chunks_mut::<17>().0 {
+        block[0] = 124;
+        for byte in &mut block[1..] {
+            *byte = random(&mut seed);
+        }
+    }
+    let rows = up
+        .as_chunks::<{ 4 * 17 }>()
+        .0
+        .iter()
+        .map(|bytes| {
+            let mut row = [0.; 128];
+            expand(bytes, &mut row);
+            rotation::rotate(&mut row);
+            row
+        })
+        .collect::<Vec<_>>();
+    fisher::reconstruction(&rows, false, |rate, importance| {
+        pack_weighted(rate, &up, 128, importance).unwrap()
+    });
+}

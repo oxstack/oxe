@@ -2,6 +2,8 @@
 
 Use this local format to fit more Nano routed experts in the same cache. It is lossy. The server uses the pack only for local NemoChonk `:fast` decode and speculative verification. Strict requests, `:turbo` and prompt prefill keep MXFP4 routed experts. Dense weights come from the original checkpoint throughout.
 
+For experimental OXSTQ2 packing, add `--features stq-fisher` before `--bin` in the pack command. The packer uses down-column energy to try three to five trellis scales per tile for up rows. This costs extra packing time. The output size, reader and decode path stay the same. The default packer remains unchanged.
+
 ## Server discovery
 
 For a safetensors checkpoint at `/models/nano`, create `/models/nano/model.oxstq`. For `/models/nano.gguf`, create `/models/nano.oxstq`.

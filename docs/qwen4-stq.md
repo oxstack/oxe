@@ -2,6 +2,8 @@
 
 Use this experimental sidecar to reduce routed weight size. It changes model outputs. Keep the GGUF for prompt prefill, shared weights and exact decoding. The M2 measurements below show a cost in warm projection latency.
 
+For experimental OXQSTQ2 packing, add `--features stq-fisher` before `--bin` in the pack command. The packer uses down-column energy to try three to five trellis scales per tile for paired gate and up rows. This costs extra packing time. The output size, reader and decode path stay the same. The default packer remains unchanged.
+
 ## Pack and serve
 
 Run the packer once using the same first shard the server opens. Choose `2.0`, `2.25`, `2.5` or `3.0`. Supported routed source blocks are IQ4_XS, Q4_K, Q5_K and Q6_K. The CLI defaults to OXQSTQ2. Pass `--format oxqstq1` for older readers. The packer buffers at most two expanded matrices, writes a temporary file beside the destination and refuses to overwrite an existing file.
