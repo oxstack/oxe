@@ -1192,7 +1192,7 @@ fn dflash2_seeded_point_verification_matches_plain() {
             // cyclic head diverges from the repeated mask prediction.
             let mut token = 15;
             let mut draws = 0;
-            while draws < 10 {
+            while draws < 32 {
                 let (extra, rows) = nano.decode_spec(token).unwrap().unwrap();
                 assert_eq!(rows.len(), extra.len() + 1);
                 let mut keep = 0;
@@ -1201,6 +1201,7 @@ fn dflash2_seeded_point_verification_matches_plain() {
                     serial.accept(token);
                     sampled.accept(token);
                     logits = plain.decode(token).unwrap();
+                    assert_eq!(row.len(), logits.len());
                     assert!(row
                         .iter()
                         .zip(&logits)

@@ -4907,3 +4907,31 @@ fn dflash_admission_and_batch_isolation() {
         bits(&peer.decode(8).unwrap())
     );
 }
+
+#[test]
+fn dflash_shortlist_never_limits_target_or_sam() {
+    let dir = crate::dflash::fixture::mini_dflash();
+    for tree in [false, true] {
+        let mut plain = mini_copy_engine();
+        let mut draft = mini_copy_engine();
+        draft.attach_dflash2(dir.path(), tree).unwrap();
+        draft.dflash.as_mut().unwrap().vocab = 4;
+        let prompt = [3, 4, 5];
+        plain.prefill(&prompt).unwrap();
+        draft.prefill(&prompt).unwrap();
+        let (extra, rows) = draft.burst(6, &[], 23).unwrap();
+        assert!(extra.is_empty());
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].len(), S.vocab);
+        assert_eq!(winner(&rows[0]), 7);
+        assert_eq!(bits(&rows[0]), bits(&plain.decode(6).unwrap()));
+        assert_eq!(draft.wide_charge, 0);
+        assert_eq!(draft.dflash.as_ref().unwrap().control.limit, 2);
+        let copy: Vec<_> = (8..31).map(|i| i % 16).collect();
+        let (extra, rows) = draft.burst(7, &copy, 23).unwrap();
+        assert_eq!(extra, copy);
+        for (row, token) in rows.iter().zip(std::iter::once(7).chain(extra)) {
+            assert_eq!(bits(row), bits(&plain.decode(token).unwrap()));
+        }
+    }
+}

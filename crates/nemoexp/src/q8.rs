@@ -70,14 +70,12 @@ pub(crate) fn use_dotprod() -> bool {
 // Store four output rows together. Each SDOT lane consumes four consecutive
 // columns from its own row. Leave incomplete final groups in row order.
 impl Packed {
-    pub(crate) fn unpack_row(&self, row: usize, cols: usize) -> crate::Row {
+    pub(crate) fn unpack_row(&self, row: usize, cols: usize) -> impl Iterator<Item = f32> + '_ {
         let k = cols / 32;
-        (0..k)
-            .flat_map(|j| {
-                let (x, p) = self.block(row, k, j);
-                x.map(|a| f32::from(a) * scale(p))
-            })
-            .collect()
+        (0..k).flat_map(move |j| {
+            let (x, p) = self.block(row, k, j);
+            x.map(|a| f32::from(a) * scale(p))
+        })
     }
     fn block(&self, row: usize, k: usize, j: usize) -> ([i8; 32], u16) {
         let idx = row * k + j;
@@ -258,6 +256,17 @@ pub(crate) fn panels(
 ) -> Batch {
     let width = blocks.len() / k;
     let mut flat = vec![0.; rows * width];
+    panels_into(blocks, k, &mut flat, tile);
+    crate::weights::Buffers::default().finish(flat, width)
+}
+
+pub(crate) fn panels_into(
+    blocks: &[Block],
+    k: usize,
+    flat: &mut [f32],
+    tile: impl Fn([&[Block]; 8], usize, &mut [[f32; 8]]) + Sync,
+) {
+    let width = blocks.len() / k;
     flat.par_chunks_mut(PANEL * width)
         .enumerate()
         .for_each(|(p, out)| {
@@ -273,7 +282,6 @@ pub(crate) fn panels(
                 }
             }
         });
-    crate::weights::Buffers::default().finish(flat, width)
 }
 
 // PeakQ8 uses ties-to-even codes and BF16 peaks. Transfer the codes and

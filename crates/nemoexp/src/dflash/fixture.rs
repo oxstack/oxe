@@ -90,18 +90,18 @@ fn contract_and_math() {
     assert_ne!(&draft.layers[0].keys[..16], &draft.layers[0].keys[16..32]);
     assert_eq!(&draft.layers[4].keys[..16], &draft.layers[4].keys[16..32]);
     let input = vec![vec![1.; 32]; 16];
-    let before = draft.forward(input.clone());
+    let before = forward(&mut draft, &input, 15);
     draft.layers[0].values[..16].fill(100.);
-    assert_eq!(before, draft.forward(input.clone()));
+    assert_eq!(before, forward(&mut draft, &input, 15));
     draft.layers[4].values[..16].fill(100.);
-    assert_ne!(before, draft.forward(input.clone()));
+    assert_ne!(before, forward(&mut draft, &input, 15));
     let mut logits = vec![vec![0.; g.vocab]; 15];
     for row in &mut logits {
         row[1] = 1.
     }
     let tree = draft.select(2, &input, &logits, 3);
     assert_eq!(tree.path(&[]), [0, 0, 0]); // bilinear score reverses the unary winner
-    assert!(tree.0.iter().any(|p| p[0] == 1));
+    assert_eq!(tree.path(&[1]), [1, 0, 0]);
     let mut config = g.contract();
     for key in ["no_rope_layers", "sliding_window", "dflash_config"] {
         let mut bad = config.clone();
@@ -152,6 +152,157 @@ fn noncausal_block_and_window_boundary() {
     let mut v = k.clone();
     v[15].fill(38.);
     // Query at position 6 sees positions 3..5 and the entire mask block.
-    let out = layer.attend(g, &q, &k, &v, 3);
+    let mut out = vec![];
+    layer.attend(g, &q, (&k, &v), 3, &mut out, &mut vec![]);
     assert!(out.iter().all(|x| (*x - 3.).abs() < 1e-6));
+}
+
+#[test]
+fn depth_requires_warm_accepts_and_respects_caps() {
+    let mut d = Depth::default();
+    assert_eq!(d.limit, 3);
+    d.observe(3, 3, 1);
+    assert_eq!(d.limit, 2);
+    for next in 3..=5 {
+        d.observe(1, 1, 0);
+        d.observe(next - 1, next - 1, 0);
+        assert_eq!(d.limit, next - 1);
+        d.observe(next - 1, next - 1, 0);
+        assert_eq!(d.limit, next);
+    }
+    d.observe(5, 5, 0);
+    d.observe(5, 5, 0);
+    assert_eq!(d.limit, 5);
+    d.observe(5, 4, 50);
+    assert_eq!(d.limit, 2);
+}
+
+#[test]
+fn retained_rows_match_full_block() {
+    let dir = mini_dflash();
+    for had in [false, true] {
+        let mut d = Draft::load_with(dir.path(), shape(), 32, true, 0, had, 16).unwrap();
+        d.inject(&vec![vec![0.5; 160]; 7]);
+        let input: Batch = (0..16)
+            .map(|i| {
+                (0..32)
+                    .map(|j| ((i * 13 + j * 7) % 17) as f32 - 8.)
+                    .collect()
+            })
+            .collect();
+        let full = forward(&mut d, &input, 15);
+        for depth in 1..=5 {
+            let kept = forward(&mut d, &input, depth);
+            assert_eq!(kept.len(), depth);
+            for (a, b) in kept.iter().flatten().zip(full.iter().flatten()) {
+                assert!(a.is_finite());
+                assert_eq!(a.to_bits(), b.to_bits());
+            }
+            let tree = d.select(1, &kept, &vec![vec![0.; 4]; depth], depth);
+            assert!(tree.primary.len + tree.alternate.len <= TREE_BUDGET);
+            assert!(tree
+                .primary
+                .slice()
+                .iter()
+                .chain(tree.alternate.slice())
+                .all(|&t| t < 4));
+        }
+    }
+}
+
+#[cfg(test)]
+fn forward(d: &mut Draft, input: &[Row], depth: usize) -> Batch {
+    let mut h = input.to_vec();
+    d.forward(&mut h, depth);
+    h[1..=depth].to_vec()
+}
+
+#[test]
+fn q4_reused_panels_match_nano_projection() {
+    for cols in [32, 128, 3072, 12288] {
+        let bytes: Vec<_> = (0..8 * cols)
+            .flat_map(|i| half::bf16::from_f32(((i * 37) % 131) as f32 / 64. - 1.).to_le_bytes())
+            .collect();
+        let m = Projection::pack(&bytes, 8, cols, true).unwrap();
+        let x: Batch = (0..BLOCK)
+            .map(|i| {
+                (0..cols)
+                    .map(|j| ((i * 97 + j) % 71) as f32 / 32. - 1.)
+                    .collect()
+            })
+            .collect();
+        let mut panels = q4::DraftPanels::default();
+        let mut out = vec![vec![]; BLOCK];
+        for n in [16, 4, 2, 3, 5, 6, 16] {
+            m.run(&mut panels, &x, &mut out[..n], n == 16);
+            let reference = m.apply(&q8::Shared::new(&x[..n]));
+            assert_eq!(out[..n], reference);
+        }
+    }
+}
+
+#[test]
+fn repeated_masks_match_independent_qkv_before_rope() {
+    let dir = mini_dflash();
+    for had in [false, true] {
+        let d = Draft::load_with(dir.path(), shape(), 32, false, 0, had, 16).unwrap();
+        let mut h = vec![vec![0.25; 32]; BLOCK];
+        h[0].fill(-0.5);
+        let mut w = Workspace::new();
+        let l = &d.layers[0];
+        l.att.prepare(&h, &mut w);
+        assert_ne!(w.pre[3], w.pre[4]);
+        for m in [&l.q, &l.k, &l.v] {
+            let full = m.apply(&q8::Shared::new(&w.pre));
+            let unique = m.apply(&q8::Shared::new(&w.pre[..5]));
+            for (i, row) in full.iter().enumerate() {
+                assert_eq!(row, &unique[i.min(4)]);
+            }
+        }
+    }
+}
+
+#[test]
+fn compact_q5_head_is_a_bitwise_prefix() {
+    let cols = 128;
+    let vocab = 96;
+    let stride = cols / 32 * crate::q5::BYTES;
+    let mut weights = vec![0; stride * vocab];
+    for (i, dst) in weights.chunks_exact_mut(stride).enumerate() {
+        let mut row: Row = (0..cols)
+            .map(|j| ((i * 13 + j * 7) % 127) as f32 / 64. - 1.)
+            .collect();
+        crate::q5::pack_row(&mut row, dst).unwrap();
+    }
+    crate::q5::interleave(&mut weights, cols);
+    let input: Batch = (0..15)
+        .map(|i| {
+            (0..cols)
+                .map(|j| ((i * 31 + j) % 99) as f32 / 32. - 1.)
+                .collect()
+        })
+        .collect();
+    let mut buffers = crate::weights::Buffers::default();
+    let mut project = |depth, rows| {
+        q4::project::<true>(
+            &q8::Shared::new(&input[..depth]),
+            &weights,
+            rows,
+            &mut buffers,
+        )
+    };
+    let full = project(15, vocab);
+    for depth in 1..=5 {
+        for rows in [32, 35, vocab] {
+            let compact = project(depth, rows);
+            assert_eq!(compact.len(), depth);
+            for (row, reference) in compact.iter().zip(&full) {
+                assert_eq!(row.len(), rows);
+                assert!(row
+                    .iter()
+                    .zip(reference)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()));
+            }
+        }
+    }
 }

@@ -4,7 +4,7 @@ use super::{correction, Batch, Block, Inputs};
 use rayon::prelude::*;
 use std::arch::aarch64::*;
 
-struct Pair {
+pub(super) struct Pair {
     x: [[i8; 16]; 4],
     scales: [f32; 2],
     bias: [i32; 2],
@@ -131,32 +131,42 @@ pub(super) fn run<const Q5: bool, const P: usize>(
     buffers: &mut crate::weights::Buffers,
 ) -> Batch {
     let b = x.len() / k;
-    let size = k * if Q5 { crate::q5::BYTES } else { super::BYTES };
     let mut flat = buffers.output(b, rows);
-    let packed: Vec<_> = x
-        .chunks(2 * P * k)
-        .flat_map(|panel| {
-            (0..k).map(move |j| {
-                std::array::from_fn::<_, P, _>(|p| {
-                    // Repeat the last valid token for a partial panel.
-                    // Stores below are bounded by the actual batch width.
-                    let pair =
-                        [2 * p, 2 * p + 1].map(|i| &panel[i.min(panel.len() / k - 1) * k + j]);
-                    Pair {
-                        x: std::array::from_fn(|l| {
-                            let mut x = [0; 16];
-                            for (part, token) in x.as_chunks_mut::<8>().0.iter_mut().zip(pair) {
-                                part.copy_from_slice(&token.values[l * 8..][..8]);
-                            }
-                            x
-                        }),
-                        scales: pair.map(|v| v.scale),
-                        bias: if Q5 { [0; 2] } else { pair.map(correction) },
-                    }
-                })
+    project_into::<Q5, P>(x, k, w, &mut flat, &mut Vec::new());
+    buffers.finish(flat, b)
+}
+
+pub(super) fn project_into<const Q5: bool, const P: usize>(
+    x: &[Block],
+    k: usize,
+    w: &[u8],
+    flat: &mut [f32],
+    packed: &mut Vec<[Pair; P]>,
+) {
+    let b = x.len() / k;
+    let size = k * if Q5 { crate::q5::BYTES } else { super::BYTES };
+    packed.clear();
+    packed.reserve(b.div_ceil(2 * P) * k);
+    packed.extend(x.chunks(2 * P * k).flat_map(|panel| {
+        (0..k).map(move |j| {
+            std::array::from_fn::<_, P, _>(|p| {
+                // Repeat the last valid token for a partial panel.
+                // Stores below are bounded by the actual batch width.
+                let pair = [2 * p, 2 * p + 1].map(|i| &panel[i.min(panel.len() / k - 1) * k + j]);
+                Pair {
+                    x: std::array::from_fn(|l| {
+                        let mut x = [0; 16];
+                        for (part, token) in x.as_chunks_mut::<8>().0.iter_mut().zip(pair) {
+                            part.copy_from_slice(&token.values[l * 8..][..8]);
+                        }
+                        x
+                    }),
+                    scales: pair.map(|v| v.scale),
+                    bias: if Q5 { [0; 2] } else { pair.map(correction) },
+                }
             })
         })
-        .collect();
+    }));
     flat.par_chunks_mut(4 * b)
         .with_min_len(4)
         .enumerate()
@@ -182,5 +192,4 @@ pub(super) fn run<const Q5: bool, const P: usize>(
                 }
             }
         });
-    buffers.finish(flat, b)
 }

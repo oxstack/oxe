@@ -1,6 +1,6 @@
 //! Nano's four-tap DFlash2 variant. Only target block readouts populate
 //! persistent KV. Mask rows and selector state are local to a single proposal.
-use crate::{q8, Batch, Result, Row, Shape};
+use crate::{q4, q8, Batch, Result, Row, Shape};
 use oxe_safetensors::{Checkpoint, Dtype};
 use rayon::prelude::*;
 use serde_json::json;
@@ -77,28 +77,121 @@ impl Matrix {
         q8::Shared::new(x).project(&self.0, self.1, &mut Default::default())
     }
 }
+
+enum Projection {
+    Q8(Matrix),
+    Had(Vec<u8>, usize),
+}
+impl Projection {
+    fn pack(bytes: &[u8], r: usize, c: usize, had: bool) -> Result<Self> {
+        if !had {
+            return Ok(Self::Q8(Matrix(q8::pack(bytes, c)?, r)));
+        }
+        let stride = c / 32 * q4::BYTES;
+        let mut data = vec![0; r * stride];
+        data.par_chunks_exact_mut(stride)
+            .zip(bytes.par_chunks_exact(c * 2))
+            .try_for_each_init(
+                || vec![0.; c],
+                |tmp, (dst, src)| {
+                    for (v, b) in tmp.iter_mut().zip(src.as_chunks::<2>().0) {
+                        *v = half::bf16::from_le_bytes(*b).to_f32()
+                    }
+                    q4::pack_row(tmp, dst)
+                },
+            )?;
+        q4::interleave(&mut data, c);
+        Ok(Self::Had(data, r))
+    }
+    fn apply(&self, x: &q8::Shared<'_>) -> Batch {
+        match self {
+            Self::Q8(m) => x.project(&m.0, m.1, &mut Default::default()),
+            Self::Had(w, r) => q4::project::<false>(x, w, *r, &mut Default::default()),
+        }
+    }
+    // The first projection in a group prepares all input lanes. Later
+    // projections may consume a prefix (the final attention queries).
+    fn run(&self, panels: &mut q4::DraftPanels, x: &[Row], out: &mut [Row], first: bool) {
+        match self {
+            Self::Had(w, r) => {
+                if first {
+                    panels.prepare(x)
+                }
+                panels.project(w, *r, out)
+            }
+            Self::Q8(m) => {
+                let n = out.len();
+                for (dst, src) in out.iter_mut().zip(m.apply(&x[..n])) {
+                    *dst = src
+                }
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct Workspace {
+    panels: q4::DraftPanels,
+    x: Batch,
+    delta: Batch,
+    pre: Batch,
+    q: Batch,
+    k: Batch,
+    v: Batch,
+    y: Batch,
+    sub: Batch,
+    gate: Batch,
+    up: Batch,
+    scores: Batch,
+}
+impl Workspace {
+    fn new() -> Self {
+        let mut w = Self::default();
+        for b in [
+            &mut w.x,
+            &mut w.delta,
+            &mut w.pre,
+            &mut w.q,
+            &mut w.k,
+            &mut w.v,
+            &mut w.y,
+            &mut w.sub,
+            &mut w.gate,
+            &mut w.up,
+            &mut w.scores,
+        ] {
+            b.resize_with(BLOCK, Vec::new);
+        }
+        w
+    }
+}
 struct Conv {
     base: Row,
-    proj: Matrix,
+    proj: Projection,
     norm: Row,
 }
 struct Layer {
     att: Conv,
     mlp: Conv,
-    q: Matrix,
-    k: Matrix,
-    v: Matrix,
-    o: Matrix,
+    q: Projection,
+    k: Projection,
+    v: Projection,
+    o: Projection,
     qn: Row,
     kn: Row,
-    gate: Matrix,
-    up: Matrix,
-    down: Matrix,
+    gate: Projection,
+    up: Projection,
+    down: Projection,
     keys: Row,
     values: Row,
 }
 pub(crate) struct Draft {
     g: Geometry,
+    work: Workspace,
+    pub control: Depth,
+    pub vocab: usize,
+    pub input: Batch,
+    pub mask_row: Row,
     fc: Matrix,
     hidden_norm: Row,
     norm: Row,
@@ -111,6 +204,31 @@ pub(crate) struct Draft {
 }
 impl Draft {
     pub fn load(dir: &Path, s: Shape, ctx: usize, tree: bool, charge: u64) -> Result<Self> {
+        let had = match std::env::var("OXE_NEMO_DFLASH_QUANT").as_deref() {
+            Ok("q4_had") => true,
+            Ok("q8") | Err(std::env::VarError::NotPresent) => false,
+            _ => return Err("expected OXE_NEMO_DFLASH_QUANT=q4_had or q8".into()),
+        };
+        let vocab = match std::env::var("OXE_NEMO_DFLASH_VOCAB") {
+            Err(std::env::VarError::NotPresent) => s.vocab,
+            Ok(v) => match v.parse::<usize>() {
+                Ok(0) => s.vocab,
+                Ok(n) if n >= Geometry::new(s).top => n.min(s.vocab),
+                _ => return Err("expected OXE_NEMO_DFLASH_VOCAB=0 or >=32".into()),
+            },
+            _ => return Err("invalid OXE_NEMO_DFLASH_VOCAB".into()),
+        };
+        Self::load_with(dir, s, ctx, tree, charge, had, vocab)
+    }
+    fn load_with(
+        dir: &Path,
+        s: Shape,
+        ctx: usize,
+        tree: bool,
+        charge: u64,
+        had: bool,
+        vocab: usize,
+    ) -> Result<Self> {
         let g = Geometry::new(s);
         let config = oxe_safetensors::json(&dir.join("config.json"), 1 << 20)?;
         for (key, value) in g.contract().as_object().unwrap() {
@@ -142,13 +260,27 @@ impl Draft {
             Ok(v)
         };
         let d = g.d;
+        let mut work = Workspace::new();
+        // Full attention only runs on the anchor and at most five masks.
+        // Reserve once so growing histories cannot reallocate score rows.
+        for (b, scores) in work.scores.iter_mut().enumerate() {
+            scores.reserve_exact(
+                BLOCK
+                    + if b <= MAX_DEPTH {
+                        ctx
+                    } else {
+                        ctx.min(g.window)
+                    },
+            );
+        }
+        let pack = |name: &str, r, c| Projection::pack(tensor(name, &[r, c])?.data, r, c, had);
         let mut layers = vec![];
         for i in 0..5 {
             let name = |suffix: &str| format!("layers.{i}.{suffix}");
             let conv = |stage: &str, norm: &str| {
                 Ok::<_, String>(Conv {
                     base: vec(&name(&format!("{stage}_conv.base_kernel")), &[2, 4, d])?,
-                    proj: mat(
+                    proj: pack(
                         &name(&format!("{stage}_conv.kernel_projection.weight")),
                         d / 2,
                         d,
@@ -156,7 +288,7 @@ impl Draft {
                     norm: vec(&name(norm), &[d])?,
                 })
             };
-            let proj = |part: &str, r, c| mat(&name(&format!("{part}_proj.weight")), r, c);
+            let proj = |part: &str, r, c| pack(&name(&format!("{part}_proj.weight")), r, c);
             layers.push(Layer {
                 att: conv("attention", "input_layernorm.weight")?,
                 mlp: conv("mlp", "post_attention_layernorm.weight")?,
@@ -177,6 +309,11 @@ impl Draft {
             g,
             tree,
             charge,
+            work,
+            input: vec![vec![0.; d]; BLOCK],
+            mask_row: vec![],
+            control: Depth::default(),
+            vocab,
             layers,
             fc: mat("fc.weight", d, 5 * d)?,
             hidden_norm: vec("hidden_norm.weight", &[d])?,
@@ -198,6 +335,7 @@ impl Draft {
     pub fn inject(&mut self, taps: &[Row]) {
         let pos = self.len();
         let h = normalized(self.fc.apply(taps), &self.hidden_norm);
+        let h = q8::Shared::new(&h);
         for (i, l) in self.layers.iter_mut().enumerate() {
             let mut k = l.k.apply(&h);
             heads(&mut k, &l.kn, pos, i != 4);
@@ -208,43 +346,66 @@ impl Draft {
     pub fn mask(&self) -> u32 {
         self.g.mask
     }
-    pub fn forward(&self, mut h: Batch) -> Batch {
+    pub fn forward(&mut self, h: &mut [Row], depth: usize) {
         let pos = self.len();
+        let w = &mut self.work;
         for (i, l) in self.layers.iter().enumerate() {
-            l.att.run(&mut h, |x| {
-                let mut q = l.q.apply(x);
-                let mut k = l.k.apply(x);
-                heads(&mut q, &l.qn, pos, i != 4);
-                heads(&mut k, &l.kn, pos, i != 4);
-                let v = l.v.apply(x);
-                let y: Batch = q
-                    .par_iter()
-                    .enumerate()
-                    .map(|(b, row)| {
-                        let start = if i == 4 {
-                            0
-                        } else {
-                            (pos + b + 1).saturating_sub(self.g.window)
-                        };
-                        l.attend(self.g, row, &k, &v, start)
-                    })
-                    .collect();
-                l.o.apply(&y)
-            });
-            l.mlp.run(&mut h, |x| {
-                let mut gate = l.gate.apply(x);
-                for (a, b) in gate
-                    .iter_mut()
-                    .flatten()
-                    .zip(l.up.apply(x).into_iter().flatten())
-                {
-                    *a = *a / (1. + (-*a).exp()) * b;
+            // Noncausal attention still needs every mask KV, including
+            // layer 4. Both output convolutions are causal, so after the
+            // last KV projection only the anchor and readouts are live.
+            let n = if i == 4 { depth + 1 } else { BLOCK };
+            // The first four-tap convolution stops seeing the anchor at
+            // row 4. Identical masks then have identical Q/K/V until RoPE.
+            let repeated = i == 0 && h[2..].iter().all(|row| row == &h[1]);
+            let kv = if repeated { 5 } else { BLOCK };
+            l.att.prepare(&h[..kv], w);
+            l.k.run(&mut w.panels, &w.pre[..kv], &mut w.k[..kv], true);
+            l.v.run(&mut w.panels, &w.pre[..kv], &mut w.v[..kv], false);
+            l.q.run(&mut w.panels, &w.pre[..kv], &mut w.q[..n.min(kv)], false);
+            if repeated {
+                for rows in [&mut w.q, &mut w.k, &mut w.v, &mut w.delta] {
+                    let (first, rest) = rows.split_at_mut(kv);
+                    for row in rest {
+                        row.clone_from(&first[kv - 1]);
+                    }
                 }
-                l.down.apply(&gate)
-            });
+            }
+            heads(&mut w.q[..n], &l.qn, pos, i != 4);
+            heads(&mut w.k, &l.kn, pos, i != 4);
+            w.y[..n]
+                .par_iter_mut()
+                .zip(&mut w.scores)
+                .enumerate()
+                .for_each(|(b, (out, scores))| {
+                    let start = if i == 4 {
+                        0
+                    } else {
+                        (pos + b + 1).saturating_sub(self.g.window)
+                    };
+                    l.attend(self.g, &w.q[b], (&w.k, &w.v), start, out, scores);
+                });
+            let h = &mut h[..n];
+            l.o.run(&mut w.panels, &w.y[..n], &mut w.sub[..n], true);
+            l.att.add(h, &w.sub, &w.delta, 1);
+            l.mlp.prepare(h, w);
+            l.gate
+                .run(&mut w.panels, &w.pre[..n], &mut w.gate[..n], true);
+            l.up.run(&mut w.panels, &w.pre[..n], &mut w.up[..n], false);
+            w.gate[..n]
+                .par_iter_mut()
+                .zip(&w.up)
+                .for_each(|(gate, up)| {
+                    for (a, b) in gate.iter_mut().zip(up) {
+                        *a = *a / (1. + (-*a).exp()) * b;
+                    }
+                });
+            l.down
+                .run(&mut w.panels, &w.gate[..n], &mut w.sub[..n], true);
+            l.mlp.add(h, &w.sub, &w.delta, 1);
         }
-        h.remove(0);
-        normalized(h, &self.norm)
+        for row in &mut h[1..=depth] {
+            rms(row, &self.norm)
+        }
     }
 }
 fn dot(a: &[f32], b: &[f32]) -> f32 {
@@ -267,10 +428,13 @@ fn heads(h: &mut [Row], w: &[f32], pos: usize, rope: bool) {
     for (b, row) in h.iter_mut().enumerate() {
         for head in row.chunks_exact_mut(w.len()) {
             rms(head, w);
-            if rope {
-                for j in 0..half {
-                    let (s, c) =
-                        ((pos + b) as f32 * 10000f32.powf(-(j as f32) / half as f32)).sin_cos();
+        }
+        if rope {
+            // Every head at a position shares the same phase.
+            for j in 0..half {
+                let (s, c) =
+                    ((pos + b) as f32 * 10000f32.powf(-(j as f32) / half as f32)).sin_cos();
+                for head in row.chunks_exact_mut(w.len()) {
                     let (a, z) = (head[j], head[j + half]);
                     head[j] = a * c - z * s;
                     head[j + half] = a * s + z * c;
@@ -280,12 +444,17 @@ fn heads(h: &mut [Row], w: &[f32], pos: usize, rope: bool) {
     }
 }
 impl Conv {
-    fn run(&self, h: &mut Batch, sub: impl FnOnce(&[Row]) -> Batch) {
-        let x = normalized(h.clone(), &self.norm);
-        let delta = self.proj.apply(&x);
-        let mut pre = vec![vec![0.; self.norm.len()]; x.len()];
-        self.add(&mut pre, &x, &delta, 0);
-        self.add(h, &sub(&pre), &delta, 1);
+    fn prepare(&self, h: &[Row], w: &mut Workspace) {
+        let n = h.len();
+        for ((dst, src), pre) in w.x.iter_mut().zip(h).zip(&mut w.pre) {
+            dst.clone_from(src);
+            rms(dst, &self.norm);
+            pre.resize(src.len(), 0.);
+            pre.fill(0.);
+        }
+        self.proj
+            .run(&mut w.panels, &w.x[..n], &mut w.delta[..n], true);
+        self.add(&mut w.pre[..n], &w.x, &w.delta, 0);
     }
     fn add(&self, y: &mut [Row], x: &[Row], delta: &[Row], side: usize) {
         let d = self.norm.len();
@@ -300,10 +469,19 @@ impl Conv {
     }
 }
 impl Layer {
-    fn attend(&self, g: Geometry, q: &[f32], k: &[Row], v: &[Row], start: usize) -> Row {
+    fn attend(
+        &self,
+        g: Geometry,
+        q: &[f32],
+        kv: (&[Row], &[Row]),
+        start: usize,
+        out: &mut Row,
+        scores: &mut Row,
+    ) {
+        let (k, v) = kv;
         let pos = self.keys.len() / g.kv;
-        let mut out = vec![0.; g.d];
-        let mut scores = Vec::with_capacity(pos + k.len() - start);
+        out.resize(g.d, 0.);
+        out.fill(0.);
         for (i, head) in q.chunks_exact(g.hd).enumerate() {
             let off = i / (g.d / g.kv) * g.hd;
             let rows = |cache, block, j| kv_head(cache, block, j, g, off);
@@ -313,7 +491,7 @@ impl Layer {
             }
             let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
             let mut total = 0.;
-            for a in &mut scores {
+            for a in scores.iter_mut() {
                 *a = (*a - max).exp();
                 total += *a
             }
@@ -324,7 +502,6 @@ impl Layer {
                 }
             }
         }
-        out
     }
 }
 fn kv_head<'a>(cache: &'a [f32], block: &'a [Row], j: usize, g: Geometry, off: usize) -> &'a [f32] {
@@ -336,84 +513,126 @@ fn kv_head<'a>(cache: &'a [f32], block: &'a [Row], j: usize, g: Geometry, off: u
     }
 }
 
-pub(crate) struct Tree(Vec<Vec<u32>>);
+const MAX_DEPTH: usize = 5;
+const TREE_BUDGET: usize = 6;
+
+#[derive(Default)]
+struct PathTokens {
+    tokens: [u32; MAX_DEPTH],
+    len: usize,
+}
+impl PathTokens {
+    fn push(&mut self, token: u32) {
+        self.tokens[self.len] = token;
+        self.len += 1;
+    }
+    fn slice(&self) -> &[u32] {
+        &self.tokens[..self.len]
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Tree {
+    primary: PathTokens,
+    alternate: PathTokens,
+}
 impl Tree {
-    // Follow the most probable child at every fork. A second walk can
-    // select a sibling after the target disambiguates a branch.
-    pub fn path(&self, prefix: &[u32]) -> Vec<u32> {
-        let mut path = prefix.to_vec();
-        for node in &self.0 {
-            if node.len() == path.len() + 1 && node.starts_with(&path) {
-                path.clone_from(node)
-            }
+    pub fn path(&self, prefix: &[u32]) -> &[u32] {
+        if prefix.is_empty() {
+            return self.primary.slice();
         }
-        path
+        let branch = self.alternate.slice();
+        if branch.starts_with(prefix) {
+            branch
+        } else {
+            &[]
+        }
     }
 }
 impl Draft {
     pub fn select(&self, anchor: u32, h: &[Row], logits: &[Row], limit: usize) -> Tree {
-        let depth = limit.min(BLOCK - 1);
+        let depth = limit.min(MAX_DEPTH);
         let gates = self.selector.apply(&h[..depth]);
-        let candidates: Vec<_> = logits[..depth]
-            .par_iter()
-            .map(|row| {
-                let mut ids: Vec<_> = (0..row.len()).collect();
-                let cmp = |&a: &usize, &b: &usize| row[b].total_cmp(&row[a]).then(a.cmp(&b));
-                ids.select_nth_unstable_by(self.g.top, cmp);
-                ids.truncate(self.g.top);
-                ids.sort_unstable_by(cmp);
-                ids.into_iter()
-                    .map(|id| (id as u32, row[id], self.succ.0.unpack_row(id, self.g.rank)))
-                    .collect::<Vec<_>>()
-            })
-            .collect();
-        let mut tree = Tree(vec![]);
-        let mut frontier = vec![(0f32, Vec::<u32>::new())];
-        let budget = if self.tree {
-            crate::MAX_VERIFY_ROWS - 1
-        } else {
-            depth
-        };
-        // Best-first expansion by cumulative log probability. Linear mode
-        // retains only the highest scoring child from each slot.
-        while tree.0.len() < budget && !frontier.is_empty() {
-            let best = frontier
-                .iter()
-                .enumerate()
-                .max_by(|(_, (a, _)), (_, (b, _))| a.total_cmp(b))
-                .unwrap()
-                .0;
-            let (parent, path) = frontier.swap_remove(best);
-            let slot = path.len();
-            if slot > 0 {
-                tree.0.push(path.clone())
-            }
-            if slot == depth {
-                continue;
-            }
-            let prev = path.last().copied().unwrap_or(anchor);
-            let mut cond = self.pred.0.unpack_row(prev as usize, self.g.rank);
-            for (a, b) in cond.iter_mut().zip(&gates[slot]) {
-                *a *= b
-            }
-            let mut scores: Vec<_> = candidates[slot]
-                .iter()
-                .map(|(id, unary, succ)| (*id, unary + dot(&cond, succ)))
-                .collect();
-            scores.sort_by(|a, b| b.1.total_cmp(&a.1));
-            let max = scores[0].1;
-            let z = scores
-                .iter()
-                .map(|(_, s)| (s - max).exp())
-                .sum::<f32>()
-                .ln();
-            for (id, score) in scores
-                .into_iter()
-                .take(if self.tree { self.g.top } else { 1 })
+        // Fixed top-k per live slot, no vocabulary-sized index arrays.
+        let mut ids = [[0usize; 32]; MAX_DEPTH];
+        ids[..depth]
+            .par_iter_mut()
+            .zip(logits)
+            .for_each(|(ids, row)| {
+                let mut n = 0;
+                for (id, &score) in row.iter().enumerate() {
+                    // Scan in ascending ID order to retain the original tie break.
+                    if n == self.g.top {
+                        if !score.total_cmp(&row[ids[n - 1]]).is_gt() {
+                            continue;
+                        }
+                        n -= 1;
+                    }
+                    let at = ids[..n].partition_point(|&a| !score.total_cmp(&row[a]).is_gt());
+                    ids.copy_within(at..n, at + 1);
+                    ids[at] = id;
+                    n += 1;
+                }
+            });
+        let rank = |slot: usize, prev: u32| {
+            let mut cond = [0.; 256];
+            for ((dst, x), y) in cond
+                .iter_mut()
+                .zip(self.pred.0.unpack_row(prev as usize, self.g.rank))
+                .zip(&gates[slot])
             {
-                let mut child = path.clone();
-                child.push(id);
-                frontier.push((parent + score - max - z, child));
+                *dst = x * y;
+            }
+            let mut scores = [(0u32, f32::NEG_INFINITY); 32];
+            for (dst, &id) in scores[..self.g.top].iter_mut().zip(&ids[slot]) {
+                let pair: f32 = self
+                    .succ
+                    .0
+                    .unpack_row(id, self.g.rank)
+                    .zip(&cond)
+                    .map(|(x, y)| x * y)
+                    .sum();
+                *dst = (id as u32, logits[slot][id] + pair);
+            }
+            scores[..self.g.top].sort_by(|a, b| b.1.total_cmp(&a.1));
+            scores
+        };
+        // A leaf-only correction buys no extra verified row. Reserve a
+        // continuation for the highest cumulative-probability runner-up
+        // that fits, charging its common prefix again for GDP replay.
+        let mut tree = Tree::default();
+        let mut fork = None;
+        let mut logp = 0.;
+        let mut prev = anchor;
+        let room = depth.min(TREE_BUDGET - depth);
+        for slot in 0..depth {
+            let scores = rank(slot, prev);
+            let (id, max) = scores[0];
+            if self.tree && slot + 2 <= room {
+                let z = scores[..self.g.top]
+                    .iter()
+                    .map(|(_, s)| (s - max).exp())
+                    .sum::<f32>()
+                    .ln();
+                logp -= z;
+                let (alt, score) = scores[1];
+                let p = logp + (score - max);
+                if fork.is_none_or(|(_, _, best)| p > best) {
+                    fork = Some((slot, alt, p));
+                }
+            }
+            tree.primary.push(id);
+            prev = id;
+        }
+        if let Some((slot, alt, _)) = fork {
+            for &id in &tree.primary.slice()[..slot] {
+                tree.alternate.push(id);
+            }
+            tree.alternate.push(alt);
+            let mut prev = alt;
+            for next in slot + 1..room {
+                prev = rank(next, prev)[0].0;
+                tree.alternate.push(prev);
             }
         }
         tree
@@ -424,3 +643,37 @@ impl Draft {
 pub(crate) mod fixture;
 #[cfg(feature = "testkit")]
 pub use fixture::mini_dflash;
+
+// Keep the verifier inside Nano's narrow journal. One miss immediately
+// backs off. Require two complete, warm paths before risking another row.
+pub(super) struct Depth {
+    pub limit: usize,
+    streak: u8,
+}
+impl Default for Depth {
+    fn default() -> Self {
+        Self {
+            limit: 3,
+            streak: 0,
+        }
+    }
+}
+impl Depth {
+    pub fn observe(&mut self, requested: usize, accepted: usize, misses: u64) {
+        if misses > 0 || accepted == 0 {
+            self.limit = 2;
+            self.streak = 0;
+        } else if requested == self.limit && accepted == requested {
+            self.streak += 1;
+            if self.streak == 2 {
+                self.limit = (self.limit + 1).min(MAX_DEPTH);
+                self.streak = 0;
+            }
+        } else {
+            self.streak = 0;
+        }
+    }
+}
+
+#[cfg(test)]
+mod bench;

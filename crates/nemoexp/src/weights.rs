@@ -726,22 +726,24 @@ impl Matrix {
         }
     }
     pub fn embed(&self, id: u32) -> Result<Row> {
-        if id as usize >= self.rows {
-            return Err("invalid embedding id".into());
+        let mut row = vec![0.; self.cols];
+        self.embed_into(id, &mut row)?;
+        Ok(row)
+    }
+    pub fn embed_into(&self, id: u32, row: &mut [f32]) -> Result<()> {
+        if id as usize >= self.rows || row.len() != self.cols {
+            return Err("invalid embedding id or width".into());
         }
         if let Some(span) = &self.disk {
             let len = self.cols * 2;
             let data = span.part(id as usize * len, len).read(false)?;
-            return Ok(data
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|b| bf16::from_le_bytes(*b).to_f32())
-                .collect());
+            for (a, b) in row.iter_mut().zip(data.as_chunks::<2>().0) {
+                *a = bf16::from_le_bytes(*b).to_f32();
+            }
+        } else {
+            self.row(id as usize, row);
         }
-        let mut row = vec![0.; self.cols];
-        self.row(id as usize, &mut row);
-        Ok(row)
+        Ok(())
     }
     // One expansion per weight row for all lanes. The reduction order is
     // independent of batch width, worker count and scheduling.

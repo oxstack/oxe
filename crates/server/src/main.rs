@@ -1363,8 +1363,15 @@ fn main() {
             let depth = if spec_mtp == Some(false) {
                 0
             } else {
+                // DFlash has its own narrow controller. Let strong SAM
+                // matches use the full journal unless explicitly capped.
+                let sam = if draft_model.as_deref().is_some_and(|p| p != "none") {
+                    nemoexp::MAX_VERIFY_ROWS - 1
+                } else {
+                    15
+                };
                 let cap = std::env::var("OXE_NEMO_SAM_MAX_DRAFT")
-                    .map_or(15, |value| {
+                    .map_or(sam, |value| {
                         value.parse::<usize>().expect("OXE_NEMO_SAM_MAX_DRAFT")
                     })
                     .min(nemoexp::MAX_VERIFY_ROWS - 1);

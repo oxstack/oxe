@@ -165,12 +165,17 @@ impl<const B: usize> Inputs<'_, B> {
                 (b, b[2..].try_into().unwrap())
             };
             let d = bf16::from_le_bytes([s[0], s[1]]).to_f32();
+            // Expand once per weight block, then reuse across all lanes.
+            let signed = std::array::from_fn::<_, 32, _>(|i| {
+                let b = codes[i % 16];
+                (if i < 16 { b & 15 } else { b >> 4 }) as i8 - 8
+            });
             for (sum, x) in sums.iter_mut().zip(self.0) {
-                let mut dot = 0;
-                for (i, &b) in codes.iter().enumerate() {
-                    dot += (i32::from(b & 15) - 8) * i32::from(x[j].values[i])
-                        + (i32::from(b >> 4) - 8) * i32::from(x[j].values[i + 16]);
-                }
+                let dot: i32 = signed
+                    .iter()
+                    .zip(x[j].values)
+                    .map(|(&a, b)| i32::from(a) * i32::from(b))
+                    .sum();
                 *sum += dot as f32 * (d * x[j].scale);
             }
         }
@@ -316,6 +321,73 @@ impl<const B: usize> Inputs<'_, B> {
             for (row, v) in dst.iter_mut().zip(lanes) {
                 row[i] = v
             }
+        }
+    }
+}
+
+// Reuse rotated inputs across sibling draft projections and retain the
+// largest activation panel and transpose scratch across all five layers.
+#[derive(Default)]
+pub(crate) struct DraftPanels {
+    tmp: crate::Row,
+    blocks: Vec<Block>,
+    flat: crate::Row,
+    #[cfg(target_arch = "aarch64")]
+    pairs: Vec<[i8mm::Pair; 4]>,
+    #[cfg(target_arch = "aarch64")]
+    two: Vec<[i8mm::Pair; 2]>,
+    #[cfg(target_arch = "aarch64")]
+    three: Vec<[i8mm::Pair; 3]>,
+}
+impl DraftPanels {
+    pub fn prepare(&mut self, rows: &[crate::Row]) {
+        self.blocks.clear();
+        for row in rows {
+            self.tmp.clone_from(row);
+            crate::rotation::rotate(&mut self.tmp);
+            self.blocks
+                .extend(self.tmp.as_chunks::<32>().0.iter().map(Block::quant));
+        }
+    }
+
+    pub fn project(&mut self, w: &[u8], rows: usize, out: &mut [crate::Row]) {
+        let b = out.len();
+        let k = w.len() / (BYTES * rows);
+        let x = &self.blocks[..b * k];
+        self.flat.resize(b * rows, 0.);
+        #[cfg(target_arch = "aarch64")]
+        if std::arch::is_aarch64_feature_detected!("i8mm") {
+            match b {
+                1..=4 => i8mm::project_into::<false, 2>(x, k, w, &mut self.flat, &mut self.two),
+                5..=6 => i8mm::project_into::<false, 3>(x, k, w, &mut self.flat, &mut self.three),
+                _ => i8mm::project_into::<false, 4>(x, k, w, &mut self.flat, &mut self.pairs),
+            }
+            return self.transpose(out);
+        }
+        if b <= 4 {
+            let lanes = std::array::from_fn::<_, 4, _>(|i| &x[i.min(b - 1) * k..][..k]);
+            self.flat
+                .par_chunks_mut(4 * b)
+                .enumerate()
+                .for_each(|(i, dst)| {
+                    let mut tile = [[0.; 4]; 4];
+                    Inputs(lanes).tile::<false>(w, i * 4, &mut tile[..dst.len() / b], &[]);
+                    for (row, src) in dst.chunks_mut(b).zip(tile) {
+                        row.copy_from_slice(&src[..b]);
+                    }
+                });
+        } else {
+            crate::q8::panels_into(x, k, &mut self.flat, |x, row, dst| {
+                Inputs(x).tile::<false>(w, row, dst, &[])
+            });
+        }
+        self.transpose(out);
+    }
+    fn transpose(&self, out: &mut [crate::Row]) {
+        let b = out.len();
+        for (i, row) in out.iter_mut().enumerate() {
+            row.clear();
+            row.extend(self.flat[i..].iter().step_by(b).copied());
         }
     }
 }

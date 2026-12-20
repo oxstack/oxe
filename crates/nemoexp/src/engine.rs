@@ -921,6 +921,9 @@ impl NemoSession {
         self.bank = vec![Gdp::default(); 40];
         self.depth = self.graph.shared.mtp_max;
         self.control = Default::default();
+        if let Some(d) = &mut self.dflash {
+            d.control = Default::default();
+        }
     }
     pub fn snapshot(&self) -> Snapshot {
         Snapshot {
@@ -947,6 +950,9 @@ impl NemoSession {
         self.bank.clone_from(&s.gdp);
         self.depth = s.depth.min(self.graph.shared.mtp_max);
         self.control = Default::default();
+        if let Some(d) = &mut self.dflash {
+            d.control = Default::default();
+        }
         Ok(())
     }
     fn check(&self, t: &[u32]) -> Result<()> {
@@ -1074,9 +1080,17 @@ impl NemoSession {
         self.project_head(h, draft, &[])
     }
     fn project_head(&mut self, h: &[Row], draft: bool, proposals: &[u32]) -> Result<Batch> {
+        self.project_rows(h, draft.then_some(self.draft_vocab), proposals)
+    }
+    fn project_rows(
+        &mut self,
+        h: &[Row],
+        draft_rows: Option<usize>,
+        proposals: &[u32],
+    ) -> Result<Batch> {
         let start = std::time::Instant::now();
-        let (rows, buffers) = if draft {
-            (self.draft_vocab, &mut self.draft_logits)
+        let (rows, buffers) = if let Some(n) = draft_rows {
+            (n, &mut self.draft_logits)
         } else {
             (self.graph.s.vocab, &mut self.logits)
         };
@@ -1099,7 +1113,7 @@ impl NemoSession {
             self.graph.stats.head += start.elapsed();
             return Ok(y);
         }
-        let y = if proposals.is_empty() || draft {
+        let y = if proposals.is_empty() || draft_rows.is_some() {
             head.project(&input, rows, buffers)
         } else {
             head.verify(&input, proposals, buffers)
@@ -1602,34 +1616,44 @@ impl NemoSession {
     fn dflash_burst(&mut self, token: u32, limit: usize) -> Result<(Vec<u32>, Batch)> {
         let shared = self.shared();
         let start = std::time::Instant::now();
+        let limit = limit.min(self.dflash.as_ref().unwrap().control.limit);
         let tree = shared.wide_pool().install(|| {
             let embed = &shared.plan.root.m["token_embd"];
-            let d = self.dflash.as_ref().unwrap();
-            let mut input = vec![embed.embed(d.mask())?; 16];
-            input[0] = embed.embed(token)?;
-            let h = d.forward(input);
-            let logits = self.head(&h, false)?;
-            let tree = self
-                .dflash
-                .as_ref()
-                .unwrap()
-                .select(token, &h, &logits, limit);
+            let d = self.dflash.as_mut().unwrap();
+            if d.mask_row.is_empty() {
+                d.mask_row = embed.embed(d.mask())?;
+            }
+            embed.embed_into(token, &mut d.input[0])?;
+            let mut input = std::mem::take(&mut d.input);
+
+            for row in &mut input[1..] {
+                row.copy_from_slice(&d.mask_row);
+            }
+            d.forward(&mut input, limit);
+            let h = &input[1..=limit];
+            let vocab = d.vocab;
+            let logits = self.project_rows(h, Some(vocab), &[]);
+            let d = self.dflash.as_mut().unwrap();
+            d.input = input;
+            let logits = logits?;
+            let tree = d.select(token, &d.input[1..=limit], &logits, limit);
             for row in logits {
-                self.logits.recycle(row)
+                self.draft_logits.recycle(row)
             }
             Ok::<_, String>(tree)
         })?;
         self.graph.stats.draft += start.elapsed();
+        let misses = self.graph.stats.decode_misses;
         let path = tree.path(&[]);
         let mut result =
-            self.burst_checked(token, (&path, false), limit, true, |_, _| unreachable!())?;
+            self.burst_checked(token, (path, false), limit, true, |_, _| unreachable!())?;
         if let Some((_, target, _)) = self.rejection() {
             let mut prefix = result.0.clone();
             prefix.push(target);
             let branch = tree.path(&prefix);
             // GDP is recurrent. Never feed siblings through one causal
             // journal. Replay only when the sibling itself has descendants.
-            if branch.len() > prefix.len() && path.len() + branch.len() + 2 <= MAX_VERIFY_ROWS {
+            if self.graph.stats.decode_misses == misses && branch.len() > prefix.len() {
                 // This burst has not yet been accounted by timed().
                 let committed = self.graph.stats.committed;
                 self.rewind(0)?;
@@ -1637,15 +1661,15 @@ impl NemoSession {
                 for row in result.1 {
                     self.logits.recycle(row)
                 }
-                result = self.burst_checked(
-                    token,
-                    (&branch, false),
-                    limit,
-                    true,
-                    |_, _| unreachable!(),
-                )?;
+                result =
+                    self.burst_checked(token, (branch, false), limit, true, |_, _| unreachable!())?;
             }
         }
+        self.dflash.as_mut().unwrap().control.observe(
+            limit,
+            result.0.len(),
+            self.graph.stats.decode_misses - misses,
+        );
         Ok(result)
     }
 
@@ -1684,7 +1708,7 @@ impl NemoSession {
         let copy = proposal.0;
         self.check(&[token])?;
         let cap = if dflash {
-            15
+            5
         } else if copy.len() > 7 && !proposal.1 && !self.graph.shared.plan.fleet {
             self.control.copy_cap()
         } else {
