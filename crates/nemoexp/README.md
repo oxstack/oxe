@@ -58,6 +58,10 @@ masks select eligible cores for the three readers and kernel workers.
   and latent projections keep the Wave 4 Q8 policy for BF16 sources.
 - `q4_had_head` extends `q4_had` to the LM head only, using Q4. GDP K/V
   and latent projections retain the Wave 4 Q8 policy.
+- `all_q4_head_q5` packs the LM head in progressive signed Hadamard Q5
+  (4+1 planes for exact 0-ULP argmax screening) and all other eligible
+  dense projections (GDP Q/K/V/O/G, DSA/indexer, latent, dense/shared FFNs,
+  MTP `eh_proj`) in Q4 Hadamard.
 
 All Hadamard modes use Q8 for eligible BF16 DSA attention and indexer
 matrices and for routed W1 inputs. The selected mode determines resident

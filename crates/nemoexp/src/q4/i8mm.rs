@@ -4,11 +4,13 @@ use super::{correction, Batch, Block, Inputs};
 use rayon::prelude::*;
 use std::arch::aarch64::*;
 
+#[repr(C)]
 struct Pair {
     x: [[i8; 16]; 4],
     scales: [f32; 2],
     bias: [i32; 2],
 }
+const _: () = assert!(size_of::<Pair>() == 80);
 
 // vmmlaq_s32 is unstable. SAFETY: only called from the i8mm kernel.
 #[inline(always)]
@@ -30,6 +32,28 @@ unsafe fn kernel<const Q5: bool, const P: usize>(
     stride: usize,
     start: usize,
 ) {
+    #[cfg(nemo_q4_asm)]
+    if !Q5 && !a.is_empty() && P == 4 {
+        unsafe extern "C" {
+            fn nemo_q4_i8mm_p4(w: *const u8, a: *const Pair, k: usize, sums: *mut f32);
+        }
+        let mut sums = [[0.0f32; 4]; 8];
+        let k = a.len();
+        debug_assert_eq!(w.len(), k * 72);
+        // SAFETY: caller verified i8mm, w spans k*72 bytes, a spans k*4 repr(C) 80-byte
+        // pairs, and sums has room for 8*4 floats.
+        unsafe {
+            nemo_q4_i8mm_p4(w.as_ptr(), a.as_ptr().cast(), k, sums.as_mut_ptr().cast());
+        }
+        for (i, lanes) in sums.iter().enumerate() {
+            for (row, &x) in out.chunks_mut(stride).zip(lanes) {
+                if let Some(y) = row.get_mut(start + i) {
+                    *y = x;
+                }
+            }
+        }
+        return;
+    }
     let mut sums = [[vdupq_n_f32(0.); 2]; P];
     for (block, t) in a.iter().zip(w.chunks_exact(if Q5 { 88 } else { 72 })) {
         // SAFETY: chunks_exact gives eight scale bytes, an optional
@@ -183,4 +207,184 @@ pub(super) fn run<const Q5: bool, const P: usize>(
             }
         });
     buffers.finish(flat, b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{q4, q8};
+
+    #[test]
+    fn i8mm_asm_matches_scalar_bits() {
+        if !std::arch::is_aarch64_feature_detected!("i8mm") {
+            return;
+        }
+        for k in [4, 24, 96] {
+            let rows = 12;
+            let mut w = vec![0u8; rows * k * q4::BYTES];
+            for (j, tile) in w.as_chunks_mut::<72>().0.iter_mut().enumerate() {
+                for (i, byte) in tile.iter_mut().enumerate() {
+                    *byte = (j * 29 + i * 73) as u8;
+                }
+                for (i, bits) in [0x3f80u16, 0xbf80, 0x0001, 0x8000].into_iter().enumerate() {
+                    tile[2 * i..2 * i + 2].copy_from_slice(&bits.to_le_bytes());
+                }
+            }
+            let x: Batch = (0..16)
+                .map(|r| {
+                    (0..k * 32)
+                        .map(|j| ((r * 31 + j * 13) as f32).sin())
+                        .collect()
+                })
+                .collect();
+            for b in [2, 4, 5, 6, 7, 8, 12, 16] {
+                let shared = q8::Shared::new(&x[..b]);
+                let got = q4::project::<false>(&shared, &w, rows, &mut Default::default());
+                let blocks = shared.rotated();
+                for (lane, a) in blocks.chunks(k).enumerate() {
+                    for (r, &val) in got[lane].iter().enumerate().take(rows) {
+                        let want = Inputs([a]).scalar(&w, r)[0];
+                        assert_eq!(
+                            val.to_bits(),
+                            want.to_bits(),
+                            "k={k} b={b} lane={lane} r={r}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "native Oryon I8MM Q4 benchmark"]
+    fn bench_i8mm_q4() {
+        use std::{hint::black_box, time::Instant};
+        if !std::arch::is_aarch64_feature_detected!("i8mm") {
+            return;
+        }
+        // Reference Rust intrinsics kernel (copied formula from above) for true A/B comparison.
+        #[target_feature(enable = "i8mm")]
+        unsafe fn kernel_ref<const P: usize>(
+            a: &[[Pair; P]],
+            w: &[u8],
+            out: &mut [f32],
+            stride: usize,
+            start: usize,
+        ) {
+            let mut sums = [[vdupq_n_f32(0.); 2]; P];
+            for (block, t) in a.iter().zip(w.as_chunks::<72>().0) {
+                let ws = vreinterpretq_f32_u32(vshll_n_u16::<16>(vld1_u16(t.as_ptr().cast())));
+                let dots = std::array::from_fn::<_, P, _>(|i| {
+                    let bias = vcombine_s32(vld1_s32(block[i].bias.as_ptr()), vdup_n_s32(0));
+                    vzip1q_s32(bias, bias)
+                });
+                let mut dots = dots.map(|v| [v, v]);
+                for j in 0..2 {
+                    let u = vld1q_u8(t[8 + 32 * j..].as_ptr());
+                    let v = vld1q_u8(t[8 + 32 * j + 16..].as_ptr());
+                    let mask = vdupq_n_u8(15);
+                    let zip = |x, y| {
+                        let a = vreinterpretq_s32_u8(x);
+                        let b = vreinterpretq_s32_u8(y);
+                        [
+                            vreinterpretq_s8_s32(vzip1q_s32(a, b)),
+                            vreinterpretq_s8_s32(vzip2q_s32(a, b)),
+                        ]
+                    };
+                    let (low, high) = if P == 4 {
+                        (
+                            zip(vandq_u8(u, mask), vandq_u8(v, mask)),
+                            zip(vshrq_n_u8::<4>(u), vshrq_n_u8::<4>(v)),
+                        )
+                    } else {
+                        let packed = zip(u, v).map(|v| vreinterpretq_u8_s8(v));
+                        (
+                            packed.map(|v| vreinterpretq_s8_u8(vandq_u8(v, mask))),
+                            packed.map(|v| vreinterpretq_s8_u8(vshrq_n_u8::<4>(v))),
+                        )
+                    };
+                    for p in 0..P {
+                        let x = vld1q_s8(block[p].x[j].as_ptr());
+                        let y = vld1q_s8(block[p].x[j + 2].as_ptr());
+                        for r in 0..2 {
+                            dots[p][r] = mma(mma(dots[p][r], x, low[r]), y, high[r]);
+                        }
+                    }
+                }
+                for p in 0..P {
+                    let [a, b] = dots[p].map(|x| vreinterpretq_s64_s32(x));
+                    let d = [vzip1q_s64(a, b), vzip2q_s64(a, b)];
+                    for (i, dot) in d.into_iter().enumerate() {
+                        let f = vcvtq_f32_s32(vreinterpretq_s32_s64(dot));
+                        sums[p][i] = vaddq_f32(
+                            sums[p][i],
+                            vmulq_f32(f, vmulq_n_f32(ws, block[p].scales[i])),
+                        );
+                    }
+                }
+            }
+            for (i, v) in sums.into_iter().flatten().enumerate() {
+                let mut lanes = [0.; 4];
+                vst1q_f32(lanes.as_mut_ptr(), v);
+                for (row, x) in out.chunks_mut(stride).zip(lanes) {
+                    if let Some(y) = row.get_mut(start + i) {
+                        *y = x;
+                    }
+                }
+            }
+        }
+        let k = 96; // D=3072
+        for rows in [3072usize, 9216usize] {
+            let w = vec![0x55u8; rows * k * q4::BYTES];
+            let x: Batch = (0..8)
+                .map(|r| (0..k * 32).map(|j| ((r + j) as f32).cos()).collect())
+                .collect();
+            let shared = q8::Shared::new(&x);
+            let blocks = shared.rotated();
+            macro_rules! bench_p {
+                ($p:literal) => {{
+                    let b = 2 * $p;
+                    let packed: Vec<[Pair; $p]> = (0..k).map(|j| std::array::from_fn(|p| {
+                        let pair = [&blocks[2 * p * k + j], &blocks[(2 * p + 1) * k + j]];
+                        Pair {
+                            x: std::array::from_fn(|l| {
+                                let mut arr = [0; 16];
+                                arr[..8].copy_from_slice(&pair[0].values[l * 8..][..8]);
+                                arr[8..].copy_from_slice(&pair[1].values[l * 8..][..8]);
+                                arr
+                            }),
+                            scales: pair.map(|v| v.scale),
+                            bias: pair.map(correction),
+                        }
+                    })).collect();
+                    let size = k * q4::BYTES;
+                    let mut flat = vec![0.0f32; rows * b];
+                    // Interleaved 1T pure kernel A/B (eliminates Rayon & background load noise).
+                    let mut r1 = Vec::new();
+                    let mut a1 = Vec::new();
+                    for _ in 0..7 {
+                        let t = Instant::now();
+                        for i in 0..rows / 4 {
+                            unsafe { kernel_ref::<$p>(&packed, &w[i * 4 * size..][..4 * size], &mut flat[i * 4 * b..][..4 * b], b, 0) }
+                        }
+                        black_box(&flat);
+                        r1.push(t.elapsed().as_secs_f64() * 1000.0);
+                        let t = Instant::now();
+                        for i in 0..rows / 4 {
+                            unsafe { kernel::<false, $p>(&packed, &w[i * 4 * size..][..4 * size], &mut flat[i * 4 * b..][..4 * b], b, 0) }
+                        }
+                        black_box(&flat);
+                        a1.push(t.elapsed().as_secs_f64() * 1000.0);
+                    }
+                    r1.sort_by(f64::total_cmp);
+                    a1.sort_by(f64::total_cmp);
+                    println!("Q4_HAD {rows}x3072 M={b} 1T: rust_i8mm={:.3} ms | asm_q4_i8mm={:.3} ms | speedup={:.3}x", r1[3], a1[3], r1[3] / a1[3]);
+                }};
+            }
+            bench_p!(1);
+            bench_p!(2);
+            bench_p!(3);
+            bench_p!(4);
+        }
+    }
 }
