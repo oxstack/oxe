@@ -130,6 +130,13 @@ impl Drop for PackCache {
     fn drop(&mut self) {
         // A retired io_uring batch can retain read-only spans indefinitely.
         // Only PackCache owns the write lock, never those spans.
+        #[cfg(target_os = "linux")]
+        {
+            // Complete deferred sidecar writes before advising clean pages
+            // away. Registered files may outlive the writer lock.
+            let _ = self.source.file.sync_data();
+            self.discard_cache();
+        }
         let _ = self.source.file.unlock();
     }
 }
@@ -269,6 +276,7 @@ impl PackCache {
             .map(Mutex::new)
             .collect();
         let source = Source::from_file(path, file).map_err(io::Error::other)?;
+        crate::cache::discard_file_cache(&source.file);
         Ok(Self {
             source,
             index,
@@ -280,6 +288,9 @@ impl PackCache {
             verify,
             key,
         })
+    }
+    pub(crate) fn discard_cache(&self) {
+        crate::cache::discard_file_cache(&self.source.file);
     }
     fn offset(&self, i: usize) -> u64 {
         (self.start + i * self.stride.next_multiple_of(PAGE)) as u64
@@ -375,7 +386,9 @@ impl PackCache {
                 Ok::<_, String>(())
             })
         })?;
-        self.source.file.sync_data().map_err(|e| e.to_string())
+        self.source.file.sync_data().map_err(|e| e.to_string())?;
+        self.discard_cache();
+        Ok(())
     }
 }
 

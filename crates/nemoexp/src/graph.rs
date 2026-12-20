@@ -2503,7 +2503,7 @@ fn moe(
                 for (i, group) in ids.chunks(size).enumerate() {
                     check_cancel(cancel)?;
                     if let Some(pending) = cache.submit(b, &w.experts, group, stats)? {
-                        finish(cache, pending, stats)?;
+                        cache.finish_each(pending, stats, |_, _, _| {})?;
                     }
                     let offset = i * size;
                     let rows = &latent[offset / 10..(offset + group.len()).div_ceil(10)];
@@ -2658,62 +2658,85 @@ fn moe(
         )
     };
     let wide = !stats.prefilling && (9..=crate::MAX_VERIFY_ROWS).contains(&r.len());
-    // A resident may be evicted as soon as cold submissions start. Finish
-    // every hot group first, retaining output by original router rank.
-    struct Wide {
-        outputs: Batch,
-        cold: Vec<usize>,
-        pending: Option<crate::cache::Pending>,
-    }
-    // Bound the submit mask and avoid splitting repeated experts where possible.
-    let group_len = |ids: &[usize], ranks: &[usize]| {
-        let mut n = ranks.len().min(chunk).min(80);
-        while n > 1 && n < ranks.len() && ids[ranks[n - 1]] == ids[ranks[n]] {
-            n -= 1;
-        }
-        n
-    };
-    let submit = |cache: &mut Cache, ids: &[usize], ranks: &[usize], stats: &mut Stats| {
-        let mut keys = [0; 80];
-        for (key, &rank) in keys.iter_mut().zip(ranks) {
-            *key = ids[rank];
-        }
-        cache.submit(b, &w.experts, &keys[..ranks.len()], stats)
-    };
+    // Group repeated ranks by expert. Reserve only distinct slots and pin
+    // every resident input until its output has been materialized.
+    let submit_wide =
+        |cache: &mut Cache, ids: &[usize], ranks: &[usize], hot: &[usize], stats: &mut Stats| {
+            let capacity = (trunk - hot.len()).min(80);
+            let mut keys = [0; 80];
+            let mut n = 0;
+            let mut len = 0;
+            for group in ranks.chunk_by(|&i, &j| ids[i] == ids[j]).take(capacity) {
+                keys[n] = ids[group[0]];
+                n += 1;
+                len += group.len();
+            }
+            if n == 0 {
+                return Ok::<_, String>((0, None));
+            }
+            let pending = cache.submit_protected(b, &w.experts, &keys[..n], hot, stats)?;
+            // Duplicate ranks consume no additional slot or read.
+            for group in ranks[..len].chunk_by(|&i, &j| ids[i] == ids[j]) {
+                cache.repeat_route(b, ids[group[0]], group.len() - 1, stats);
+            }
+            Ok((len, pending))
+        };
     let prepare_wide =
-        |cache: &mut Cache, ids: &[usize], latent: &Batch, stats: &mut Stats| -> Result<Wide> {
+        |cache: &mut Cache, ids: &[usize], latent: &Batch, stats: &mut Stats| -> Result<Batch> {
             let mut outputs = vec![vec![]; ids.len()];
             let mut order = cache.resident_ranks(b, ids, stats);
+            order.sort_unstable_by_key(|&i| ids[i]);
+            let mut hot: Vec<_> = order.iter().map(|&i| ids[i]).collect();
+            hot.dedup();
+            let mut cold: Vec<_> = (0..ids.len())
+                .filter(|&i| !cache.resident(b, ids[i]))
+                .collect();
+            cold.sort_unstable_by_key(|&i| ids[i]);
+            let (mut first, mut pending) = submit_wide(cache, ids, &cold, &hot, stats)?;
+            let x = expert_inputs(latent, compact, stats);
             if !order.is_empty() {
-                let x = expert_inputs(latent, compact, stats);
                 let start = Instant::now();
                 stats.activations += (order.len() * cache.shape().hidden) as u64;
-                order.sort_unstable_by_key(|&i| ids[i]);
                 evaluate_order(cache, b, ids, &x, stats, &order, &mut outputs);
                 stats.expert += start.elapsed();
             }
-            // Reuse the rank buffer once every resident output is materialized.
-            let mut cold = order;
-            cold.clear();
-            cold.extend((0..ids.len()).filter(|&i| outputs[i].is_empty()));
-            cold.sort_unstable_by_key(|&i| ids[i]);
-            let pending = if cold.is_empty() {
-                None
-            } else {
-                submit(cache, ids, &cold[..group_len(ids, &cold)], stats)?
-            };
-            Ok(Wide {
-                outputs,
-                cold,
-                pending,
-            })
+            if !cold.is_empty() {
+                let mut remaining = cold.as_slice();
+                while !remaining.is_empty() {
+                    // A fully pinned partition must finish its hot work first.
+                    if first == 0 {
+                        (first, pending) = submit_wide(cache, ids, remaining, &[], stats)?;
+                    }
+                    let (group, rest) = remaining.split_at(first);
+                    first = 0;
+                    remaining = rest;
+                    let mut run = |cache: &Cache, ranks: &[usize], stats: &mut Stats| {
+                        stats.activations += (ranks.len() * cache.shape().hidden) as u64;
+                        let start = Instant::now();
+                        evaluate_order(cache, b, ids, &x, stats, ranks, &mut outputs);
+                        stats.expert += start.elapsed();
+                    };
+                    // Synchronous zip/oracle promotions have no CQE.
+                    for ranks in group.chunk_by(|&i, &j| ids[i] == ids[j]) {
+                        if cache.resident(b, ids[ranks[0]]) {
+                            run(cache, ranks, stats);
+                        }
+                    }
+                    if let Some(reads) = pending.take() {
+                        cache.finish_each(reads, stats, |cache, id, stats| {
+                            let start = group.partition_point(|&i| ids[i] < id);
+                            let end = group.partition_point(|&i| ids[i] <= id);
+                            run(cache, &group[start..end], stats);
+                        })?;
+                    }
+                }
+            }
+            Ok(outputs)
         };
     let evaluate = |cache: &mut Cache,
                     stats: &mut Stats,
                     routes: Result<PendingRoutes>,
-                    latent: Batch,
-                    prepared: Option<Result<Wide>>,
-                    prepared_stq: Option<Result<Batch>>|
+                    latent: Batch|
      -> Result<Option<Batch>> {
         let (ids, weights, pending) = routes?;
         // With no resident mass the shared expert alone supplies the draft.
@@ -2722,10 +2745,7 @@ fn moe(
             return Ok(None);
         }
         let sum = if stq {
-            let sum = match prepared_stq {
-                Some(result) => result,
-                None => cache.stq_sum(b, &ids, &weights, &latent, reuse_routes, stats, cancel),
-            };
+            let sum = cache.stq_sum(b, &ids, &weights, &latent, reuse_routes, stats, cancel);
             if reuse_routes {
                 cache.decode.routes = (ids, weights);
             }
@@ -2736,7 +2756,7 @@ fn moe(
             let n = mxfp4::scatter(&ids, |_| true, &mut order);
             let mut outputs = vec![vec![]; n];
             if let Some(reads) = pending {
-                finish(cache, reads, stats)?;
+                cache.finish_each(reads, stats, |_, _, _| {})?;
             }
             let start = Instant::now();
             stats.activations += (n * cache.shape().hidden) as u64;
@@ -2756,7 +2776,7 @@ fn moe(
                 } else {
                     cache.submit(b, &w.experts, &keys[..count], stats)?
                 } {
-                    finish(cache, reads, stats)?;
+                    cache.finish_each(reads, stats, |_, _, _| {})?;
                 }
                 evaluate_order(cache, b, &ids, &x, stats, &ranks[..len], &mut outputs);
                 ranks = &ranks[len..];
@@ -2766,32 +2786,7 @@ fn moe(
             cache.decode.routes = (ids, weights);
             weighted_routed_sum(outputs, &cache.decode.routes.1)
         } else if wide {
-            let Wide {
-                mut outputs,
-                cold,
-                mut pending,
-            } = match prepared {
-                Some(result) => result?,
-                None => prepare_wide(cache, &ids, &latent, stats)?,
-            };
-            if !cold.is_empty() {
-                let x = expert_inputs(&latent, compact, stats);
-                let mut remaining = cold.as_slice();
-                while !remaining.is_empty() {
-                    let (group, rest) = remaining.split_at(group_len(&ids, remaining));
-                    if remaining.len() != cold.len() {
-                        pending = submit(cache, &ids, group, stats)?;
-                    }
-                    remaining = rest;
-                    if let Some(reads) = pending.take() {
-                        finish(cache, reads, stats)?;
-                    }
-                    stats.activations += (group.len() * cache.shape().hidden) as u64;
-                    let start = Instant::now();
-                    evaluate_order(cache, b, &ids, &x, stats, group, &mut outputs);
-                    stats.expert += start.elapsed();
-                }
-            }
+            let outputs = prepare_wide(cache, &ids, &latent, stats)?;
             weighted_routed_sum(outputs, &weights)
         } else if r.len() > 8 {
             stream_routes(
@@ -2827,21 +2822,9 @@ fn moe(
                 }
                 let rows = &latent[offset / 10..(offset + group.len()).div_ceil(10)];
                 let cold = pending.as_ref().map_or(0, |p| p.cold);
-                if !schedule.overlap || index != 0 {
-                    evaluate_routes(cache, b, group, rows, compact, stats, !cold, 0);
-                }
+                evaluate_routes(cache, b, group, rows, compact, stats, !cold, 0);
                 if let Some(reads) = pending.take() {
-                    finish(cache, reads, stats)?;
-                    evaluate_routes(
-                        cache,
-                        b,
-                        group,
-                        rows,
-                        compact,
-                        stats,
-                        cold,
-                        group.len() - cold.count_ones() as usize,
-                    );
+                    drain_routes(cache, b, group, rows, compact, stats, reads)?;
                 }
                 for i in 0..group.len() {
                     let route = offset + i;
@@ -2895,45 +2878,13 @@ fn moe(
         Some(routes) => Ok(routes),
         None => route(cache, stats),
     };
-    let mut prepared_stq = None;
-    let ((routes, latent, down_ns, ready, prepared), (shared, shared_ns)) = if schedule.overlap {
-        // Only the first group owns cache slots until its reads complete.
-        // Later groups may evict them, so submit those after the join.
+    let ((up, down_ns, ready), (shared, shared_ns)) = if schedule.overlap {
+        // Keep consuming completions alongside the mixer. Only this branch
+        // owns the cache, and the join still drains it on mixer errors.
         let shortcut = || {
             let (routes, (latent, ns)) = rayon::join(|| route(cache, stats), latent_down);
             let ready = Instant::now();
-            let prepared = routes.as_ref().ok().and_then(|(ids, weights, pending)| {
-                if ids.is_empty() {
-                    return None;
-                }
-                if stq {
-                    prepared_stq =
-                        Some(cache.stq_sum(b, ids, weights, &latent, reuse_routes, stats, cancel));
-                    return None;
-                }
-                if rendezvous {
-                    return None;
-                }
-                if wide {
-                    return Some(prepare_wide(cache, ids, &latent, stats));
-                }
-                let group = &ids[..chunk.min(ids.len())];
-                let cold = pending.as_ref().map_or(0, |p| p.cold);
-                if cold.count_ones() as usize != group.len() {
-                    evaluate_routes(
-                        cache,
-                        b,
-                        group,
-                        &latent[..group.len().div_ceil(10)],
-                        compact,
-                        stats,
-                        !cold,
-                        0,
-                    );
-                }
-                None
-            });
-            (routes, latent, ns, ready, prepared)
+            (evaluate(cache, stats, routes, latent), ns, ready)
         };
         rayon::join(shortcut, mix_shared)
     } else {
@@ -2944,9 +2895,9 @@ fn moe(
         } else {
             rayon::join(|| route(cache, stats), mix)
         };
-        ((routes, latent, ns, Instant::now(), None), shared)
+        let ready = Instant::now();
+        ((evaluate(cache, stats, routes, latent), ns, ready), shared)
     };
-    let up = evaluate(cache, stats, routes, latent, prepared, prepared_stq);
     // Propagate mixer errors only after evaluate has returned the reader.
     let mut shared = shared?;
     let prep = ready.duration_since(start).as_nanos();
@@ -3127,28 +3078,35 @@ pub(crate) fn routed(
     let cold = pending.as_ref().map_or(0, |p| p.cold);
     evaluate_routes(cache, b, ids, latent, compact, stats, !cold, 0);
     if let Some(reads) = pending {
-        finish(cache, reads, stats)?;
-        evaluate_routes(
-            cache,
-            b,
-            ids,
-            latent,
-            compact,
-            stats,
-            cold,
-            ids.len() - cold.count_ones() as usize,
-        );
+        drain_routes(cache, b, ids, latent, compact, stats, reads)?;
     }
     Ok((0..ids.len())
         .map(|i| cache.decode.row(i).to_vec())
         .collect())
 }
 
-fn finish(cache: &mut Cache, reads: crate::cache::Pending, stats: &mut Stats) -> Result<()> {
-    let wait = Instant::now();
-    cache.finish(reads, stats)?;
-    stats.wait += wait.elapsed();
-    Ok(())
+fn drain_routes(
+    cache: &mut Cache,
+    b: usize,
+    ids: &[usize],
+    latent: &[Row],
+    compact: bool,
+    stats: &mut Stats,
+    reads: crate::cache::Pending,
+) -> Result<()> {
+    let cold = reads.cold;
+    let mut base = ids.len() - cold.count_ones() as usize;
+    cache.finish_each(reads, stats, |cache, id, stats| {
+        let mut mask = 0u128;
+        for (rank, &key) in ids.iter().enumerate() {
+            if key == id {
+                mask |= 1 << rank;
+            }
+        }
+        mask &= cold;
+        evaluate_routes(cache, b, ids, latent, compact, stats, mask, base);
+        base += mask.count_ones() as usize;
+    })
 }
 
 // The arena lock gives this pass exclusive ownership of the workspace.
