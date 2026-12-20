@@ -532,6 +532,16 @@ struct PromptLookup {
     cooldown: u8,
 }
 
+// Copy-only rounds need room for native copies (four tokens) or n-grams
+// (two). A smaller ceiling can leave the controller without any observations.
+fn adaptive_min_width(has_neural: bool, has_vtcm: bool) -> usize {
+    if has_neural || has_vtcm {
+        1
+    } else {
+        4
+    }
+}
+
 impl PromptLookup {
     fn new() -> Self {
         Self {
@@ -2835,6 +2845,15 @@ impl TurnLadder {
     }
 }
 
+impl crate::hot_session::Point for Qwen4Snapshot {
+    fn prefix(&self) -> &[u32] {
+        &self.toks
+    }
+    fn bytes(&self) -> usize {
+        self.allocation()
+    }
+}
+
 impl Qwen4Snapshot {
     fn allocation(&self) -> usize {
         size_of::<Self>()
@@ -3126,6 +3145,7 @@ pub struct Qwen4Engine {
     kv_v_q4: bool,
     admission: MetalAdmission,
     segmented: bool,
+    hot: crate::hot_session::HotSessionPool<Qwen4Snapshot>,
     ladder: TurnLadder,
     _experts: Option<Box<qwen4exp::qwen4_experts::Qwen4Experts>>,
     #[cfg(feature = "flash-npu")]
@@ -3158,6 +3178,8 @@ pub struct Qwen4Engine {
     spec_lbuf: Vec<f32>,
     spec_hbuf: Vec<f32>,
     spec_win: SpecRewindWindow,
+    adaptive_limit: usize,
+    spec_times: (f64, f64),
     spec_drafted: u64,
     spec_accepted: u64,
     spec_cost: ModeSpecCost,
@@ -3178,6 +3200,7 @@ pub struct Qwen4Engine {
     fast_moe_edge_last: usize,
     fast_qsa_top_k: usize,
     fast_vocab_cap: usize,
+    fast_npu_verify: VerifyHmxModeGate,
     strict_tokens: Vec<u32>,
     token_lock_tiers: Vec<u8>,
     tool_call_jump: ToolCallJumpTable,
@@ -3218,12 +3241,42 @@ impl Drop for Qwen4Engine {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct VerifyHmxModeGate {
+    npu_verify: bool,
+}
+
+impl VerifyHmxModeGate {
+    fn set_mode(&mut self, mode: FastMode) {
+        self.npu_verify = matches!(mode, FastMode::NearLossless(cfg) if cfg.npu_verify);
+    }
+
+    fn clear_if_inactive(&mut self, fast_active: bool) {
+        if !fast_active {
+            self.npu_verify = false;
+        }
+    }
+
+    #[inline]
+    fn resolve(self, configured_min_tokens: usize, fast_active: bool) -> usize {
+        if fast_active && self.npu_verify {
+            configured_min_tokens
+        } else {
+            0
+        }
+    }
+}
+
 type TreeChoice<'a> = &'a mut dyn FnMut(usize, &[f32], Option<u32>) -> u32;
 type SpecCycle = (Vec<u32>, usize, Vec<u32>);
 
 impl Qwen4Engine {
     #[cfg(feature = "flash-npu")]
-    fn attach_npu(ctx: &mut GraphCtx, npu: &Option<Box<qwen4exp::npu_prefill::Qwen4NpuPrefill>>) {
+    fn attach_npu(
+        ctx: &mut GraphCtx,
+        npu: &Option<Box<qwen4exp::npu_prefill::Qwen4NpuPrefill>>,
+        verify_hmx_allowed: bool,
+    ) {
         if let Some(npu) = npu {
             let ud =
                 (&**npu as *const qwen4exp::npu_prefill::Qwen4NpuPrefill) as *mut std::ffi::c_void;
@@ -3234,6 +3287,12 @@ impl Qwen4Engine {
                     ud,
                     npu.min_tokens,
                 );
+                let verify_min = if verify_hmx_allowed {
+                    npu.verify_hmx_min_tokens()
+                } else {
+                    0
+                };
+                ctx.set_npu_verify_min_tokens(verify_min);
                 ctx.set_npu_limits(npu.max_act_bytes(), npu.max_out_bytes());
                 ctx.set_npu_hc_mix_fn(
                     Some(qwen4exp::npu_prefill::Qwen4NpuPrefill::hc_mix_callback()),
@@ -3579,7 +3638,7 @@ impl Qwen4Engine {
             );
         }
         #[cfg(feature = "flash-npu")]
-        Self::attach_npu(&mut ctx, &npu);
+        Self::attach_npu(&mut ctx, &npu, false);
         if let Some(ref gpu) = gpu {
             let ud =
                 (&**gpu as *const qwen4exp::vk_prefill::Qwen4VkPrefill) as *mut std::ffi::c_void;
@@ -3940,6 +3999,7 @@ impl Qwen4Engine {
             }),
             admission,
             segmented,
+            hot: crate::hot_session::HotSessionPool::configured(),
             ladder: TurnLadder {
                 budget,
                 ..Default::default()
@@ -3982,6 +4042,8 @@ impl Qwen4Engine {
             spec_lbuf: Vec::new(),
             spec_hbuf: Vec::new(),
             spec_win: SpecRewindWindow::new(),
+            adaptive_limit: usize::MAX,
+            spec_times: (0., 0.),
             spec_drafted: 0,
             spec_accepted: 0,
             spec_cost,
@@ -4003,6 +4065,7 @@ impl Qwen4Engine {
             fast_moe_edge_last: 0,
             fast_qsa_top_k: 0,
             fast_vocab_cap: 0,
+            fast_npu_verify: VerifyHmxModeGate::default(),
             strict_tokens: Vec::new(),
             token_lock_tiers: Vec::new(),
             tool_call_jump,
@@ -4089,6 +4152,16 @@ impl Qwen4Engine {
             self.fast_moe_edge_last,
         );
         self.ctx.set_qsa_topk(self.fast_qsa_top_k);
+        let fast_active = self.is_fast_mode_active();
+        self.fast_npu_verify.clear_if_inactive(fast_active);
+        #[cfg(feature = "flash-npu")]
+        {
+            let verify_min = self._npu.as_deref().map_or(0, |npu| {
+                self.fast_npu_verify
+                    .resolve(npu.verify_hmx_min_tokens(), fast_active)
+            });
+            self.ctx.set_npu_verify_min_tokens(verify_min);
+        }
     }
 
     /// Install the packed 64 KiB 2-bit syntax/digit/operator token-lock table
@@ -4601,6 +4674,7 @@ impl Qwen4Engine {
         rank: i32,
     ) -> Result<Option<(Vec<u32>, usize, Vec<u32>)>> {
         let pos = self.ctx.pos();
+        let drafting = (self.adaptive_limit != usize::MAX).then(std::time::Instant::now);
         // The first output is supplied by prefill. Avoid building a wide
         // tree just to discard and rewind its suffix at the output limit.
         let end = if !need_all_logits && triple.is_none() && self.extent.is_none() {
@@ -4631,6 +4705,7 @@ impl Qwen4Engine {
                 .is_some_and(|df| df.tree_enabled && df.conf_thresh == 0.);
         let verify_max_nodes = self
             .verify_cap()
+            .min(self.adaptive_limit.saturating_add(1))
             // The sampled walker imports linear SAM bursts too. Its child
             // masks fit 16 lanes, while greedy copy graphs can use 25.
             .min(if fusion || choose.is_some() {
@@ -5629,6 +5704,17 @@ impl Qwen4Engine {
             self.logits_dirty_row = None;
             (na, cm)
         } else {
+            #[cfg(feature = "flash-npu")]
+            let _npu_lease = {
+                let fast_allowed = self.fast_npu_verify.resolve(1, self.is_fast_mode_active()) > 0;
+                self._npu
+                    .as_deref()
+                    .filter(|npu| {
+                        let min_t = npu.verify_hmx_min_tokens();
+                        fast_allowed && min_t > 0 && n >= min_t
+                    })
+                    .map(|npu| npu.begin_prefill_lease(n))
+            };
             let mut am = [0i32; qwen4exp::mtp_graph::MAX_VERIFY];
             let verified = {
                 if is_tree {
@@ -5695,6 +5781,10 @@ impl Qwen4Engine {
             self.tree_budget.observe(&tree, &lanes[..commit_m]);
         }
         let verify_s = tv.elapsed().as_secs_f64();
+        if let Some(start) = drafting {
+            self.spec_times.0 += (tv - start).as_secs_f64();
+            self.spec_times.1 += verify_s;
+        }
         let planned_sibs = Qwen4SpecCost::count_tree_siblings(&parents[..n]);
         let active_sibs = Qwen4SpecCost::count_tree_siblings(&parents[..n_active]);
         let total_layers = qwen4exp::qwen4_experts::LAYERS;
@@ -6043,6 +6133,7 @@ impl Qwen4Engine {
             return self.run_dflash2_cycle(triple, token, need_all_logits, choose, rank);
         }
         let pos = self.ctx.pos();
+        let drafting = (self.adaptive_limit != usize::MAX).then(std::time::Instant::now);
         // As in DFlash2, avoid verifying and rewinding an unused greedy SAM suffix.
         let end =
             if !need_all_logits && choose.is_none() && triple.is_none() && self.extent.is_none() {
@@ -6051,7 +6142,11 @@ impl Qwen4Engine {
                 self.context
             };
         let avail = end.saturating_sub(pos + 1);
-        let max_draft = self.verify_cap().saturating_sub(1).min(avail);
+        let max_draft = self
+            .verify_cap()
+            .saturating_sub(1)
+            .min(avail)
+            .min(self.adaptive_limit);
         if max_draft == 0 {
             return Ok(None);
         }
@@ -6916,6 +7011,17 @@ impl Qwen4Engine {
                 .copy_from_slice(&self.spec_lbuf[last_node * n_vocab..(last_node + 1) * n_vocab]);
             self.logits_dirty_row = None;
         } else {
+            #[cfg(feature = "flash-npu")]
+            let _npu_lease = {
+                let fast_allowed = self.fast_npu_verify.resolve(1, self.is_fast_mode_active()) > 0;
+                self._npu
+                    .as_deref()
+                    .filter(|npu| {
+                        let min_t = npu.verify_hmx_min_tokens();
+                        fast_allowed && min_t > 0 && n >= min_t
+                    })
+                    .map(|npu| npu.begin_prefill_lease(n))
+            };
             let mut am = [0i32; qwen4exp::mtp_graph::MAX_VERIFY];
             // Arm only head witnesses. Hidden and recurrent rows stay complete.
             self.ctx.arm_verify(&[], !self.is_fast_mode_active());
@@ -7039,6 +7145,10 @@ impl Qwen4Engine {
             &argmaxes,
         );
 
+        if let Some(start) = drafting {
+            self.spec_times.0 += (tv - start).as_secs_f64();
+            self.spec_times.1 += tv.elapsed().as_secs_f64();
+        }
         self.spec_drafted += n_drafts as u64;
         self.spec_accepted += accepted as u64;
         self.spec_win.record_commit(commit_m, &path);
@@ -7194,6 +7304,7 @@ impl Engine for Qwen4Engine {
             exp.set_stq_decode(false);
             exp.set_lowrank_decode(None);
         }
+        self.fast_npu_verify.set_mode(mode);
         match mode {
             FastMode::Strict => {
                 self.configure_fast_mode_v2(0.0, 0.0, 0.0, 0.0, 0, 0, 0, 0, 0);
@@ -7273,6 +7384,8 @@ impl Engine for Qwen4Engine {
             return Ok(());
         }
         let wake = std::time::Instant::now();
+        #[cfg(feature = "flash-npu")]
+        let verify_hmx_allowed = self.fast_npu_verify.resolve(1, self.is_fast_mode_active()) > 0;
         let path = &self.expert_path;
         let weights = gguf::qwen4::Weights::open(path).map_err(EngineError)?;
         let mut suffix = String::new();
@@ -7339,7 +7452,7 @@ impl Engine for Qwen4Engine {
             #[cfg(feature = "flash-npu")]
             {
                 self._npu = npu;
-                Self::attach_npu(&mut self.ctx, &self._npu);
+                Self::attach_npu(&mut self.ctx, &self._npu, verify_hmx_allowed);
             }
             if metal_admission(&mut self.ctx, self._experts.as_deref())? != self.admission {
                 return Err(EngineError(
@@ -7424,6 +7537,7 @@ impl Engine for Qwen4Engine {
         }
     }
     fn reset(&mut self) {
+        self.hot.truncate(0);
         self.ladder.truncate(0);
         if let Some(d) = &mut self.vdraft {
             d.reset();
@@ -7876,6 +7990,18 @@ impl Engine for Qwen4Engine {
     fn neural_copy_rounds(&self) -> Option<u64> {
         self.dflash2.as_ref().map(|d| d.sam_steps)
     }
+    fn adaptive_min_width(&self) -> usize {
+        adaptive_min_width(
+            self.dflash2.is_some() || self.mtp.is_some(),
+            self.vdraft.is_some(),
+        )
+    }
+    fn adaptive_limit(&mut self, limit: usize) {
+        self.adaptive_limit = limit;
+    }
+    fn spec_times(&self) -> (f64, f64) {
+        self.spec_times
+    }
     fn spec_counters(&self) -> (u64, u64) {
         (self.spec_drafted, self.spec_accepted)
     }
@@ -7910,6 +8036,22 @@ impl Engine for Qwen4Engine {
             .then(|| segment_rows(remaining))
     }
 
+    fn hot_enabled(&self) -> bool {
+        self.hot.enabled()
+    }
+    fn capture_hot(&mut self) -> Result<()> {
+        let bytes = self
+            .snapshot_size_hint()
+            .saturating_add(size_of::<Qwen4Snapshot>());
+        if self.hot.prepare(self.n_past(), bytes) {
+            let snap = self.snapshot()?;
+            self.hot.put(snap);
+        }
+        Ok(())
+    }
+    fn hot_position(&self, prefix: &[u32]) -> usize {
+        self.hot.nearest(prefix)
+    }
     fn turn_ladder_enabled(&self) -> bool {
         self.ladder.budget > 0
             && self.ctx.pos() < 32768
@@ -7933,10 +8075,15 @@ impl Engine for Qwen4Engine {
     }
 
     fn turn_position(&self, prefix: &[u32]) -> usize {
-        self.ladder.nearest(prefix)
+        self.ladder.nearest(prefix).max(self.hot.nearest(prefix))
     }
 
     fn restore_turn(&mut self, prefix: &[u32], ordinary: usize) -> Result<()> {
+        if let Some(point) = self.hot.take(prefix) {
+            self.restore(&point)?;
+            self.hot.put(point);
+            return Ok(());
+        }
         let pos = prefix.len();
         self.ladder.truncate(pos);
         let Some(s) = self.ladder.rungs.pop_back() else {
@@ -7977,6 +8124,7 @@ impl Engine for Qwen4Engine {
         self.snapshot_into(old.rec)
     }
     fn restore(&mut self, s: &Self::Snapshot) -> Result<()> {
+        self.hot.truncate(s.pos);
         self.ladder.truncate(s.pos);
         if let Some(d) = &mut self.vdraft {
             d.reset();
@@ -8063,6 +8211,7 @@ impl Engine for Qwen4Engine {
         self.ctx.kv_rows_save(a, b, w).map_err(state_io_error)
     }
     fn kv_rows_load(&mut self, a: usize, b: usize, r: &mut dyn Read) -> Result<()> {
+        self.hot.truncate(0);
         self.ladder.truncate(0);
         self.ctx.kv_rows_load(a, b, r).map_err(state_io_error)
     }
@@ -8111,6 +8260,7 @@ impl Engine for Qwen4Engine {
         write_qwen4_snap(w, pos, &rec, &toks, Qwen4SnapMtp::None)
     }
     fn snap_load(&mut self, r: &mut dyn Read, n_pos: usize) -> Result<()> {
+        self.hot.truncate(0);
         self.ladder.truncate(0);
         if let Some(d) = &mut self.vdraft {
             d.reset();
@@ -8235,6 +8385,7 @@ impl Engine for Qwen4Engine {
     }
     #[expect(clippy::chunks_exact_to_as_chunks)]
     fn load_state(&mut self, r: &mut dyn Read, n_pos: usize) -> Result<()> {
+        self.hot.truncate(0);
         self.ladder.truncate(0);
         if let Some(d) = &mut self.vdraft {
             d.reset();
@@ -8735,6 +8886,40 @@ mod tests {
         .unwrap();
         assert_eq!(&path[..len], &[0, 2]);
         assert_eq!(draws, [12, 13]);
+    }
+
+    #[test]
+    fn adaptive_copy_only_proposes_widens_and_recovers() {
+        use crate::adaptive_drafter::Controller;
+
+        let cost = Qwen4SpecCost::new();
+        for (mode, rounds) in [("on", 2), ("auto", 3)] {
+            let mut lookup = PromptLookup::new();
+            lookup.extend(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 1, 2, 3, 4]);
+            let mut controller = Controller::new(mode, adaptive_min_width(false, false));
+            assert_eq!(controller.cap(1), 1);
+            for _ in 0..rounds {
+                let width = controller.cap(PL_MAX_DEPTH);
+                assert_eq!(width, 4);
+                let draft = lookup.propose(5, width);
+                assert_eq!(draft, [6, 7, 8, 9]);
+                let chosen = cost.best_pl(draft.len(), lookup.hit_ewma).unwrap();
+                lookup.observe(chosen, chosen);
+                controller.observe(chosen as u64, chosen, PL_MAX_DEPTH);
+            }
+            assert_eq!(controller.cap(PL_MAX_DEPTH), PL_MAX_DEPTH);
+            let wide = lookup.propose(5, controller.cap(PL_MAX_DEPTH));
+            assert_eq!(wide, [6, 7, 8, 9, 10, 11, 12]);
+            lookup.observe(wide.len(), 1);
+            controller.observe(wide.len() as u64, 1, PL_MAX_DEPTH);
+            let width = controller.cap(PL_MAX_DEPTH);
+            assert_eq!(width, 4);
+            assert_eq!(lookup.propose(5, width), [6, 7, 8, 9]);
+            assert_eq!(
+                (controller.report.escalations, controller.report.throttles),
+                (1, 1)
+            );
+        }
     }
 
     #[test]
@@ -11830,6 +12015,55 @@ mod tests {
         assert!(
             s_both.ends_with(" w4a8_moe=1 w8a8=w8a8-3p-swiglu-v2"),
             "{s_both}"
+        );
+    }
+
+    #[test]
+    fn verify_hmx_mode_gate_enables_in_fast_and_resets_in_strict() {
+        let mut gate = VerifyHmxModeGate::default();
+        assert_eq!(gate.resolve(4, false), 0, "default strict init must be 0");
+        assert_eq!(
+            gate.resolve(4, true),
+            0,
+            "default gate without NearLossless must stay 0"
+        );
+
+        let fast = FastMode::NearLossless(crate::engine::FastConfig::default_near_lossless());
+        gate.set_mode(fast);
+        assert_eq!(gate.resolve(4, true), 4, ":fast must enable configured min");
+        assert_eq!(
+            gate.resolve(4, false),
+            0,
+            "inactive fast levers must keep verify HMX disabled"
+        );
+
+        let turbo = FastMode::Turbo(crate::engine::FastConfig::default_turbo());
+        gate.set_mode(turbo);
+        assert_eq!(
+            gate.resolve(4, true),
+            4,
+            ":turbo must enable configured min"
+        );
+
+        gate.set_mode(FastMode::Strict);
+        assert_eq!(gate.resolve(4, true), 0, "Strict must reset gate to 0");
+        assert_eq!(gate.resolve(4, false), 0, "Strict must keep gate at 0");
+
+        let mut no_npu = crate::engine::FastConfig::default_near_lossless();
+        no_npu.npu_verify = false;
+        gate.set_mode(FastMode::NearLossless(no_npu));
+        assert_eq!(
+            gate.resolve(4, true),
+            0,
+            "npu_verify=false must keep verify HMX disabled"
+        );
+
+        gate.set_mode(fast);
+        gate.clear_if_inactive(false);
+        assert_eq!(
+            gate.resolve(4, true),
+            0,
+            "direct reset to inactive levers must clear gate"
         );
     }
 }

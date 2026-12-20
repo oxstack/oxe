@@ -27,6 +27,8 @@ pub struct GenParams {
     pub thinking_budget: Option<usize>,
     /// Resolved from the chat template/tokenizer, never supplied as token ids by the caller.
     pub thinking_markers: Option<crate::thinking_budget::Markers>,
+    /// Optional generation-time forcing for Mistral/Nano `tool_choice` (`required` or named).
+    pub forced_tool: Option<crate::forced_tool::Spec>,
     pub sampling: SamplingParams,
     pub stop: Vec<String>,
     pub n_probs: usize,
@@ -125,6 +127,7 @@ impl GenParams {
             || self.sampling.adjusts_logits()
             || self.json_schema.is_some()
             || self.thinking_budget.is_some()
+            || self.forced_tool.is_some()
         {
             return Err("exactness requires strict temperature 0 without penalties, bias, schema or thinking budget");
         }
@@ -134,6 +137,13 @@ impl GenParams {
             );
         }
         Ok(())
+    }
+
+    pub(crate) fn hot_boundary(&self, pos: usize) -> bool {
+        self.user_starts.contains(&pos)
+            || self.first_user == Some(pos)
+            || (self.user_starts.is_empty()
+                && (self.msg_starts.contains(&pos) || self.tool_starts.contains(&pos)))
     }
 
     pub fn cancelled(&self) -> bool {
@@ -300,6 +310,7 @@ impl Default for GenParams {
             n_predict: -1,
             thinking_budget: None,
             thinking_markers: None,
+            forced_tool: None,
             sampling: SamplingParams::default(),
             stop: Vec::new(),
             n_probs: 0,
@@ -555,6 +566,7 @@ pub struct Timings {
     pub prompt_ms: f64,
     pub predicted_n: usize,
     pub predicted_ms: f64,
+    pub adaptive: crate::adaptive_drafter::Report,
     /// speculative decoding (MTP): draft tokens proposed / accepted in this request
     pub draft_n: u64,
     pub draft_n_accepted: u64,
@@ -628,6 +640,7 @@ impl From<EngineError> for GenError {
 
 /// Owns the engine and its prefix cache; one generation at a time.
 pub struct Worker<E: Engine> {
+    pub(crate) adaptive_mode: &'static str,
     pub engine: E,
     pub cache: PrefixCache<E::Snapshot>,
     /// the engine's prefill ubatch (checkpoint grid; `--ubatch-size`)
@@ -1382,6 +1395,7 @@ impl<E: Engine> Worker<E> {
         let mut cache = PrefixCache::new(max_snapshots);
         cache.max_turn = turns;
         Worker {
+            adaptive_mode: crate::adaptive_drafter::mode("OXE_ADAPTIVE_DRAFTER"),
             engine,
             cache,
             ubatch: model::engine::UBATCH,
@@ -2492,6 +2506,10 @@ impl<E: Engine> Worker<E> {
         if p.cache_prompt && !p.ephemeral && self.cache.strict_taint_pos().is_none() {
             let pos = self.cache.tokens.len();
             self.engine.checkpoint_prefix(pos == n);
+            // Observe existing prefill cuts only. Extra splits can change strict rounding.
+            if pos < n && self.engine.hot_enabled() && p.hot_boundary(pos) {
+                self.engine.capture_hot()?;
+            }
             if pos < n
                 && self.engine.turn_ladder_enabled()
                 && ((n >= 4096 && pos.is_multiple_of(512))
@@ -4385,6 +4403,13 @@ impl<E: Engine> Worker<E> {
             }
             logits
         };
+        if p.cache_prompt
+            && !p.ephemeral
+            && self.cache.strict_taint_pos().is_none()
+            && self.engine.hot_enabled()
+        {
+            self.engine.capture_hot()?;
+        }
         let prompt_ms = t0.elapsed().as_secs_f64() * 1e3 - prefill_wait_ms;
         let fresh = n.saturating_sub(n_cached);
         if !p.ephemeral && fresh >= 256 {
@@ -4473,6 +4498,10 @@ impl<E: Engine> Worker<E> {
                     )
                 },
             ),
+            forced_tool: p
+                .forced_tool
+                .clone()
+                .map(crate::forced_tool::ForcedTool::new),
             t1,
             spec0,
             // Keep one block of clean KV while a prompt echo is still
@@ -4532,6 +4561,10 @@ impl<E: Engine> Worker<E> {
             restore_ms: self.req_restore_ms,
             ckpt_ms: self.req_ckpt_ms,
             cache_src: self.cache.last_src,
+            adaptive: crate::adaptive_drafter::Controller::new(
+                self.adaptive_mode,
+                self.engine.adaptive_min_width(),
+            ),
             last_drafted: 0,
             guard: self.mtp_guard.clone(),
             draft_acc: (0, 0),
@@ -4586,6 +4619,11 @@ impl<E: Engine> Worker<E> {
         }
         let res = self.gen_steps_inner(tok, p, run, on_partial, want_yield);
         let res = self.flush_json_tree(run).and(res);
+        if run.adaptive.report.mode != "off" && run.cur_depth != usize::MAX {
+            self.engine.adaptive_limit(usize::MAX);
+            self.engine.spec_set_depth(run.max_d);
+            run.cur_depth = usize::MAX;
+        }
         if run.auto_horizon {
             self.engine.set_auto_horizon(false);
         }
@@ -4666,7 +4704,7 @@ impl<E: Engine> Worker<E> {
         leading_tok: Option<Token>,
         on_partial: &mut dyn FnMut(Partial) -> bool,
     ) -> Result<Option<bool>, GenError> {
-        if !p.json_ff || run.thinking_budget.is_some() {
+        if !p.json_ff || run.thinking_budget.is_some() || run.forced_tool.is_some() {
             return Ok(None);
         }
         let forced = match run.json_state.as_ref() {
@@ -4816,6 +4854,7 @@ impl<E: Engine> Worker<E> {
             && !p.fast_mode.is_fast()
             && run.max_d > 0
             && run.thinking_budget.is_none()
+            && run.forced_tool.is_none()
             && self.engine.linear_capable()
         {
             run.tool_sam = Some(Box::new(crate::tool_sam::ToolSam::new(
@@ -4879,7 +4918,11 @@ impl<E: Engine> Worker<E> {
             {
                 run.sampler.adjust(&run.logits);
             }
-            let forced = run.thinking_budget.as_ref().and_then(|b| b.forced());
+            let forced = run
+                .thinking_budget
+                .as_ref()
+                .and_then(|b| b.forced())
+                .or_else(|| run.forced_tool.as_ref().and_then(|f| f.forced()));
             let mut json_forced_singleton = false;
             let mut masked_logits: Option<Vec<f32>> = None;
             let sampling_start = self.engine.time_sampling().then(Instant::now);
@@ -4930,6 +4973,9 @@ impl<E: Engine> Worker<E> {
             }
             if let Some(budget) = run.thinking_budget.as_mut() {
                 budget.accepted(t);
+            }
+            if let Some(ft) = run.forced_tool.as_mut() {
+                ft.accepted(tok, t);
             }
             run.n_decoded += 1;
             if diag {
@@ -5124,6 +5170,11 @@ impl<E: Engine> Worker<E> {
                             g.record(run.last_drafted as usize, run.spec_used);
                             self.mtp_guard_trips += g.trips() - before;
                         }
+                        run.adaptive.observe(
+                            run.last_drafted,
+                            run.spec_used,
+                            run.depth_at(p, self.engine.n_past()),
+                        );
                         run.last_drafted = 0;
                     }
                     if popped.is_some() {
@@ -5156,7 +5207,12 @@ impl<E: Engine> Worker<E> {
                         }
                     }
                     depth = depth.min(self.engine.spec_budget(p.n_predict, run.n_decoded));
+                    let adaptive = run.adaptive.report.mode != "off";
+                    depth = run.adaptive.cap(depth);
+                    let costs = adaptive.then(|| self.engine.spec_times());
                     if depth > 0 && depth != run.cur_depth {
+                        self.engine
+                            .adaptive_limit(if adaptive { depth } else { usize::MAX });
                         self.engine.spec_set_depth(depth);
                         run.cur_depth = depth;
                     }
@@ -5167,7 +5223,8 @@ impl<E: Engine> Worker<E> {
                         && run.spec_ok
                         && popped.is_none()
                         && depth > 0
-                        && run.thinking_budget.is_none();
+                        && run.thinking_budget.is_none()
+                        && run.forced_tool.is_none();
                     let mut linear = None;
                     if popped.is_none() && depth > 0 {
                         if let Some(o) = &mut run.oracle {
@@ -5250,9 +5307,10 @@ impl<E: Engine> Worker<E> {
                                     let left = usize::try_from(p.n_predict)
                                         .unwrap_or(usize::MAX)
                                         .saturating_sub(run.n_decoded);
-                                    if let Some(block) =
-                                        tool.propose(&run.tokens, room.min(left).min(24))
-                                    {
+                                    if let Some(block) = tool.propose(
+                                        &run.tokens,
+                                        run.adaptive.cap(room.min(left).min(24)),
+                                    ) {
                                         verified = self.engine.decode_linear(block, false)?;
                                     }
                                 }
@@ -5421,6 +5479,10 @@ impl<E: Engine> Worker<E> {
                             }
                         }
                     }
+                    if let Some((d, v)) = costs {
+                        let (after_d, after_v) = self.engine.spec_times();
+                        run.adaptive.cost = Some((after_d - d, after_v - v));
+                    }
                 }
             }
             if p.fast_mode.is_fast() {
@@ -5448,6 +5510,8 @@ impl<E: Engine> Worker<E> {
         if !run.spec_q.is_empty() {
             self.engine.spec_rewind(1 + run.spec_used)?;
         }
+        run.adaptive.observe(run.last_drafted, run.spec_used, 0);
+        run.adaptive.report.publish();
         if let Some(hash) = run.audit.take() {
             eprintln!(
                 "oxe-triple: rows={} vocab={} sha256={}",
@@ -5577,6 +5641,7 @@ impl<E: Engine> Worker<E> {
                 prompt_ms,
                 predicted_n: n_decoded,
                 predicted_ms,
+                adaptive: run.adaptive.report,
                 draft_n: spec1.0 - spec0.0,
                 draft_n_accepted: spec1.1 - spec0.1,
                 resume_src: run.last_resume.0,
@@ -5657,6 +5722,7 @@ pub struct GenRun {
     prompt_ms: f64,
     prefill_only: bool,
     thinking_budget: Option<crate::thinking_budget::Budget>,
+    forced_tool: Option<crate::forced_tool::ForcedTool>,
     /// start of the decode loop (predicted_ms)
     t1: Instant,
     /// the engine's (drafted, accepted) counters at the loop start
@@ -5697,6 +5763,7 @@ pub struct GenRun {
     last_resume: (&'static str, f64),
     last_preload_ms: Option<f64>,
     cache_src: &'static str,
+    adaptive: crate::adaptive_drafter::Controller,
     /// tokens the last verify drafted (engine counter delta; 0 = no verify yet): with `spec_used`
     /// (its drafts the loop consumed) what an acceptance guard reads
     last_drafted: u64,
@@ -6334,6 +6401,7 @@ mod v055_ttft_tests {
         use crate::tests_hotfix::synthetic_tokenizer;
 
         struct LeviathanStub {
+            width: usize,
             published: Vec<u32>,
             n_vocab: usize,
             target_logits: Vec<f32>,
@@ -6361,6 +6429,12 @@ mod v055_ttft_tests {
         }
 
         impl Engine for LeviathanStub {
+            fn spec_max_depth(&self) -> usize {
+                3
+            }
+            fn spec_set_depth(&mut self, depth: usize) {
+                self.width = depth;
+            }
             type Snapshot = Vec<u32>;
             fn n_ctx(&self) -> usize {
                 1024
@@ -6407,7 +6481,7 @@ mod v055_ttft_tests {
                 let mut extra = Vec::with_capacity(3);
                 let mut rows = vec![self.target_logits.clone()];
                 let mut probs = Vec::with_capacity(3);
-                for _ in 0..3 {
+                for _ in 0..self.width {
                     let d = self.draw_q();
                     extra.push(d);
                     self.tokens.push(d);
@@ -6441,7 +6515,10 @@ mod v055_ttft_tests {
             q_draft[10 + i] = qw;
         }
 
-        for &temp in &[0.6f32, 0.7, 1.0] {
+        for (temp, adaptive) in [0.6f32, 0.7, 1.0]
+            .into_iter()
+            .flat_map(|t| [(t, "off"), (t, "on")])
+        {
             let sp = SamplingParams {
                 temperature: temp,
                 top_k: 6,
@@ -6454,6 +6531,7 @@ mod v055_ttft_tests {
             assert_eq!(expected.len(), 6);
 
             let eng = LeviathanStub {
+                width: 3,
                 published: vec![],
                 n_vocab,
                 target_logits: target_logits.clone(),
@@ -6468,6 +6546,7 @@ mod v055_ttft_tests {
             };
             let mut w = Worker::new(eng, 4);
             w.mtp_sampled = true;
+            w.adaptive_mode = "off";
 
             if temp == 0.6 {
                 // Anchor 10 makes 11 the winner. Accept 11, then its penalty
@@ -6500,6 +6579,8 @@ mod v055_ttft_tests {
             }
 
             let mut counts = [0u64; 6];
+            // Exercise the same residual resampling gate under a changing proposal budget.
+            w.adaptive_mode = adaptive;
             let total_trials = 50_000usize;
             let per_gen = 250usize;
             let n_gens = total_trials / per_gen;
@@ -6544,6 +6625,9 @@ mod v055_ttft_tests {
                 tv += 0.5 * ((obs / n) - p_exp).abs();
                 chi2 += (obs - exp_c).powi(2) / exp_c;
             }
+            eprintln!(
+                "adaptive={adaptive} T={temp} samples={total_trials} TV={tv:.5} chi2={chi2:.3}"
+            );
             assert!(
                 tv < 0.01,
                 "T={temp}: TV distance {tv:.5} too high (counts={counts:?}, expected={expected:?})"
@@ -6651,6 +6735,8 @@ mod v055_ttft_tests {
         use crate::tests_hotfix::synthetic_tokenizer;
 
         struct BurstSpec {
+            drafted: u64,
+            widths: Vec<usize>,
             inner: StubEngine,
             depth: usize,
             before: Option<StubSnapshot>,
@@ -6658,6 +6744,15 @@ mod v055_ttft_tests {
         }
         impl Engine for BurstSpec {
             type Snapshot = StubSnapshot;
+            fn spec_max_depth(&self) -> usize {
+                8
+            }
+            fn spec_set_depth(&mut self, depth: usize) {
+                self.depth = depth;
+            }
+            fn spec_counters(&self) -> (u64, u64) {
+                (self.drafted, 0)
+            }
             fn plain_final_argmax(&self) -> bool {
                 true
             }
@@ -6693,6 +6788,12 @@ mod v055_ttft_tests {
                 let mut rows = vec![self.inner.decode(t)?.to_vec()];
                 let mut extra = Vec::new();
                 self.appended = vec![t];
+                self.widths.push(self.depth);
+                // Simulate a sudden low-acceptance span at the first wide round.
+                self.drafted += self.depth as u64;
+                if self.widths.as_slice() == [1, 1, 4, 4, 8] {
+                    return Ok(Some((extra, rows)));
+                }
                 while extra.len() < self.depth && self.inner.n_past() + 1 < self.inner.n_ctx {
                     let d = crate::sampling::argmax(rows.last().unwrap());
                     rows.push(self.inner.decode(d)?.to_vec());
@@ -6733,6 +6834,8 @@ mod v055_ttft_tests {
 
         let mut spec = Worker::new(
             BurstSpec {
+                drafted: 0,
+                widths: vec![],
                 inner: StubEngine::new(1024, tok.n_vocab(), tok.eos.unwrap(), script.clone()),
                 depth: 4,
                 before: None,
@@ -6740,6 +6843,8 @@ mod v055_ttft_tests {
             },
             4,
         );
+        spec.adaptive_mode = "off";
+        gp.spec_depth = Some(4);
         // Only the final winner is missing after the first emission.
         // No speculative block should be submitted or rewound.
         let mut short = greedy();
@@ -6801,6 +6906,14 @@ mod v055_ttft_tests {
             })
             .unwrap();
         assert_eq!(lp_emits, r_lp.n_decoded);
+        spec.adaptive_mode = "on";
+        spec.engine.widths.clear();
+        gp.cache_prompt = false;
+        gp.spec_depth = Some(8);
+        let dynamic = spec.generate(&tok, &prompt, &gp, &mut |_| true).unwrap();
+        assert_eq!(dynamic.tokens, r_plain.tokens);
+        assert!(spec.engine.widths.starts_with(&[1, 1, 4, 4, 8, 1]));
+        assert_eq!(dynamic.timings.adaptive.throttles, 1);
     }
 
     #[test]

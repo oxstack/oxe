@@ -63,6 +63,9 @@ struct oxn_sess {
     pthread_t thread;
     uint32_t seq, first, last;
     int ring_fd, running, done, error;
+    int inflight;
+    uint32_t inflight_op, inflight_seq;
+    double inflight_t0, inflight_deadline;
     int auto_stream, stream_enabled;
     int dom;                                 /* effective domain id */
     remote_handle64 handle;
@@ -201,63 +204,118 @@ static int stream_join(struct oxn_sess *s) {
     return s->error ? -1 : 0;
 }
 
-static int stream_cmd(struct oxn_sess *s, const struct oxn_cmd *cmd, struct oxn_rsp *rsp) {
-    const int stop = cmd->op == OXN_OP_STOP;
-    const double deadline = now_s() + (stop ? 2.0 : 30.0);
+static int stream_eligible(uint32_t op) {
+    return op == OXN_OP_GEMM || op == OXN_OP_GEMM_W8A8 || op == OXN_OP_BATCH ||
+           op == OXN_OP_MOE_FFN || op == OXN_OP_HC_CHAIN || op == OXN_OP_ATTN ||
+           op == OXN_OP_DSA || op == OXN_OP_VTCM_DRAFT;
+}
+
+static int stream_spawn_rpc(struct oxn_sess *s, uint32_t seq) {
+    s->first = seq;
+    __atomic_store_n(&s->done, 0, __ATOMIC_RELAXED);
+    pthread_attr_t attr;
+    if (pthread_attr_init(&attr)) return -1;
+    int rc = pthread_attr_setstacksize(&attr, 256 * 1024);
+    if (!rc) rc = pthread_create(&s->thread, &attr, stream_rpc, s);
+    pthread_attr_destroy(&attr);
+    if (rc) return -1;
+    s->running = 1;
+    return 0;
+}
+
+static int stream_submit_raw(struct oxn_sess *s, const struct oxn_cmd *cmd, double timeout_s) {
+    if (s->inflight) return -2;
     if (s->running && __atomic_load_n(&s->done, __ATOMIC_ACQUIRE)) {
         if (stream_join(s) || s->last != s->seq) return -1;
     }
-    if (stop && !s->running) return 0;
+    if (cmd->op == OXN_OP_STOP && !s->running) return 1; /* stopped already */
     if (s->seq == UINT32_MAX) return -1;
     uint32_t seq = ++s->seq;
     struct oxn_mail *m = &s->ring[seq & 63];
+    const double t0 = now_s();
     m->cmd = *cmd;
     sync_line(&m->cmd);
-    m->req = seq;
+    __atomic_store_n(&m->req, seq, __ATOMIC_RELEASE);
     sync_line(&m->req);
-    for (;;) {
-        if (!s->running) {
-            s->first = seq;
-            __atomic_store_n(&s->done, 0, __ATOMIC_RELAXED);
-            pthread_attr_t attr;
-            if (pthread_attr_init(&attr)) return -1;
-            int rc = pthread_attr_setstacksize(&attr, 256 * 1024);
-            if (!rc) rc = pthread_create(&s->thread, &attr, stream_rpc, s);
-            pthread_attr_destroy(&attr);
-            if (rc) return -1;
-            s->running = 1;
+    if (!s->running && stream_spawn_rpc(s, seq)) return -1;
+    s->inflight = 1;
+    s->inflight_op = cmd->op;
+    s->inflight_seq = seq;
+    s->inflight_t0 = t0;
+    s->inflight_deadline = t0 + timeout_s;
+    return 0;
+}
+
+/* Returns: 1 completed (*rsp filled), 0 still pending, -1 fatal error. */
+static int stream_poll_raw(struct oxn_sess *s, struct oxn_rsp *rsp, double *wall_s) {
+    if (!s->inflight) return -1;
+    const uint32_t seq = s->inflight_seq;
+    const int stop = s->inflight_op == OXN_OP_STOP;
+    struct oxn_mail *m = &s->ring[seq & 63];
+    sync_line(&m->ack);
+    if (__atomic_load_n(&m->ack, __ATOMIC_ACQUIRE) == seq) {
+        sync_line(&m->rsp);
+        *rsp = m->rsp;
+        if (wall_s) *wall_s = now_s() - s->inflight_t0;
+        s->inflight = 0;
+        if (stop && (stream_join(s) || s->last != seq)) return -1;
+        return 1;
+    }
+    if (__atomic_load_n(&s->done, __ATOMIC_ACQUIRE)) {
+        if (stream_join(s)) { s->inflight = 0; return -1; }
+        if (s->last == seq) {
+            sync_line(&m->rsp);
+            *rsp = m->rsp;
+            if (wall_s) *wall_s = now_s() - s->inflight_t0;
+            s->inflight = 0;
+            return 1;
         }
-        unsigned spins = 0;
-        for (;;) {
-            sync_line(&m->ack);
-            if (m->ack == seq) {
-                sync_line(&m->rsp);
-                *rsp = m->rsp;
-                if (stop && (stream_join(s) || s->last != seq)) return -1;
-                return 0;
-            }
-            if (__atomic_load_n(&s->done, __ATOMIC_ACQUIRE)) {
-                if (stream_join(s)) return -1;
-                if (s->last == seq) {
-                    sync_line(&m->rsp);
-                    *rsp = m->rsp;
-                    return 0;
-                }
-                /* Clean idle expiry before consumption. Never replay a failed RPC. */
-                if (s->last != seq - 1 || s->first == seq) return -1;
-                if (stop) return 0;
-                break;
-            }
-            if (++spins == 4096) {
-                if (now_s() >= deadline) return -1;
-                nanosleep(&(struct timespec){ .tv_nsec = 10000 }, NULL);
-                spins = 0;
-            }
+        /* Clean idle expiry before consumption. Never replay a failed RPC. */
+        if (s->last != seq - 1 || s->first == seq) { s->inflight = 0; return -1; }
+        if (stop) {
+            if (wall_s) *wall_s = now_s() - s->inflight_t0;
+            s->inflight = 0;
+            return 1;
+        }
+        if (stream_spawn_rpc(s, seq)) { s->inflight = 0; return -1; }
+        return 0;
+    }
+    if (now_s() >= s->inflight_deadline) { s->inflight = 0; return -1; }
+    return 0;
+}
+
+static int stream_wait_raw(struct oxn_sess *s, struct oxn_rsp *rsp, double *wall_s, double deadline_override) {
+    if (deadline_override > 0.0 && deadline_override < s->inflight_deadline)
+        s->inflight_deadline = deadline_override;
+    unsigned spins = 0;
+    for (;;) {
+        int pr = stream_poll_raw(s, rsp, wall_s);
+        if (pr != 0) return pr > 0 ? 0 : -1;
+        if (++spins == 4096) {
+            nanosleep(&(struct timespec){ .tv_nsec = 10000 }, NULL);
+            spins = 0;
         }
     }
 }
 
+static int stream_cmd(struct oxn_sess *s, const struct oxn_cmd *cmd, struct oxn_rsp *rsp) {
+    const int stop = cmd->op == OXN_OP_STOP;
+    int sr = stream_submit_raw(s, cmd, stop ? 2.0 : 30.0);
+    if (sr == 1) return 0; /* already stopped */
+    if (sr != 0) return -1;
+    return stream_wait_raw(s, rsp, NULL, 0.0);
+}
+
 static int stream_stop(struct oxn_sess *s) {
+    if (s->inflight) {
+        struct oxn_rsp pending;
+        const uint32_t pop = s->inflight_op;
+        if (stream_wait_raw(s, &pending, NULL, now_s() + 2.0)) return -1;
+        if (pending.magic != OXN_MAGIC || pending.op != pop || pending.status) {
+            if (s->running) (void)stream_join(s);
+            return -1;
+        }
+    }
     struct oxn_cmd stop = { .op = OXN_OP_STOP, .ver = OXN_PROTO_VER };
     struct oxn_rsp rsp = { .magic = OXN_MAGIC, .op = OXN_OP_STOP };
     int rc = stream_cmd(s, &stop, &rsp);
@@ -279,7 +337,7 @@ void oxn_host_prefill(struct oxn_host *h, int active) {
             continue;
         }
         s->stream_enabled = active;
-        if (!active && s->running && stream_stop(s)) h->failed = 1;
+        if (!active && (s->running || s->inflight) && stream_stop(s)) h->failed = 1;
     }
 #else
     (void)h;
@@ -287,38 +345,7 @@ void oxn_host_prefill(struct oxn_host *h, int active) {
 #endif
 }
 
-/* one raw CMD invoke on session si, no sticky check (used by teardown and by the session start) */
-static int raw_cmd(struct oxn_host * h, int si, uint32_t op, const uint32_t * a, int na, struct oxn_rsp * rsp,
-                   double * wall_s, char * err, size_t errlen, int check) {
-    struct oxn_cmd c;
-    memset(&c, 0, sizeof c);
-    c.op = op;
-    c.ver = OXN_PROTO_VER;
-    for (int i = 0; i < na && i < OXN_NARGS; i++) c.a[i] = a[i];
-    memset(rsp, 0, sizeof *rsp);
-    remote_arg ra[2];
-    ra[0].buf.pv = &c;   ra[0].buf.nLen = sizeof c;
-    ra[1].buf.pv = rsp;  ra[1].buf.nLen = sizeof *rsp;
-    const double t0 = now_s();
-    int rc;
-    struct oxn_sess *s = &h->s[si];
-#ifdef __aarch64__
-    const int eligible = op == OXN_OP_GEMM || op == OXN_OP_GEMM_W8A8 || op == OXN_OP_BATCH ||
-                         op == OXN_OP_MOE_FFN || op == OXN_OP_HC_CHAIN || op == OXN_OP_ATTN ||
-                         op == OXN_OP_DSA;
-    if (s->stream_enabled && eligible) {
-        rc = stream_cmd(s, &c, rsp);
-    } else
-#endif
-    {
-#ifdef __aarch64__
-        if (s->running && stream_stop(s)) return fail(h, err, errlen, "stream stop failed");
-#endif
-        __atomic_fetch_add(&h->invoke_count, 1, __ATOMIC_RELAXED);
-        rc = h->invoke(s->handle, OXN_SC_CMD, ra);
-    }
-    if (wall_s) *wall_s = now_s() - t0;
-    if (!check) return rc;
+static int check_rsp(int si, uint32_t op, int rc, const struct oxn_rsp *rsp, char *err, size_t errlen) {
     if (rc || rsp->status || rsp->magic != OXN_MAGIC || rsp->op != op) {
         const int code = rsp->status ? rsp->status : rc;
         const char * what = (code == 0) ? "reply magic or op mismatch" : oxn_strerror(code);
@@ -346,10 +373,43 @@ static int raw_cmd(struct oxn_host * h, int si, uint32_t op, const uint32_t * a,
     return 0;
 }
 
-/* checked command on session si: sticky kill switch, GEMM pre-check against that session's slots, error text */
-static int checked_cmd(struct oxn_host * h, int si, uint32_t op, const uint32_t * a, int na, struct oxn_rsp * rsp,
-                       double * wall_s, char * err, size_t errlen) {
+/* one raw CMD invoke on session si, no sticky check (used by teardown and by the session start) */
+static int raw_cmd(struct oxn_host * h, int si, uint32_t op, const uint32_t * a, int na, struct oxn_rsp * rsp,
+                   double * wall_s, char * err, size_t errlen, int check) {
+    struct oxn_cmd c;
+    memset(&c, 0, sizeof c);
+    c.op = op;
+    c.ver = OXN_PROTO_VER;
+    for (int i = 0; i < na && i < OXN_NARGS; i++) c.a[i] = a[i];
+    memset(rsp, 0, sizeof *rsp);
+    remote_arg ra[2];
+    ra[0].buf.pv = &c;   ra[0].buf.nLen = sizeof c;
+    ra[1].buf.pv = rsp;  ra[1].buf.nLen = sizeof *rsp;
+    const double t0 = now_s();
+    int rc;
+    struct oxn_sess *s = &h->s[si];
+#ifdef __aarch64__
+    if (s->stream_enabled && stream_eligible(op)) {
+        rc = stream_cmd(s, &c, rsp);
+    } else
+#endif
+    {
+#ifdef __aarch64__
+        if ((s->running || s->inflight) && stream_stop(s)) return fail(h, err, errlen, "stream stop failed");
+#endif
+        __atomic_fetch_add(&h->invoke_count, 1, __ATOMIC_RELAXED);
+        rc = h->invoke(s->handle, OXN_SC_CMD, ra);
+    }
+    if (wall_s) *wall_s = now_s() - t0;
+    if (!check) return rc;
+    return check_rsp(si, op, rc, rsp, err, errlen);
+}
+
+/* Local argument validation shared by checked_cmd and oxn_host_stream_submit. */
+static int validate_cmd(struct oxn_host * h, int si, uint32_t op, const uint32_t * a, int na,
+                        char * err, size_t errlen) {
     if (h->failed) { set_err(err, errlen, "session failed earlier: no device call"); return -1; }
+    if (h->s[si].inflight) return fail(NULL, err, errlen, "stream command still in flight");
     if (na < 0 || na > OXN_NARGS || (na > 0 && !a)) return fail(NULL, err, errlen, "cmd: bad argument count %d", na);
     if (op == OXN_OP_STREAM) return fail(NULL, err, errlen, "stream setup is internal");
     if (op == OXN_OP_Q4K_PROBE || op == OXN_OP_DOORBELL) {
@@ -559,12 +619,100 @@ static int checked_cmd(struct oxn_host * h, int si, uint32_t op, const uint32_t 
                     return fail(NULL, err, errlen, "BATCH: invalid VTCM FFN pair %u", i / 2);
         }
     }
+    return 0;
+}
+
+/* checked command on session si: sticky kill switch, GEMM pre-check against that session's slots, error text */
+static int checked_cmd(struct oxn_host * h, int si, uint32_t op, const uint32_t * a, int na, struct oxn_rsp * rsp,
+                       double * wall_s, char * err, size_t errlen) {
+    if (validate_cmd(h, si, op, a, na, err, errlen)) return -1;
     const int cmd_rc = raw_cmd(h, si, op, a, na, rsp, wall_s, err, errlen, 1);
     if (cmd_rc) {
         if (cmd_rc != -2) h->failed = 1;
         return -1;
     }
     return 0;
+}
+
+int oxn_host_stream_ready(const struct oxn_host *h, int session) {
+#ifdef __aarch64__
+    if (!h || h->failed || session < 0 || session >= h->n) return 0;
+    const struct oxn_sess *s = &h->s[session];
+    return s->stream_enabled && s->ring != NULL && !s->inflight;
+#else
+    (void)h; (void)session;
+    return 0;
+#endif
+}
+
+int oxn_host_stream_submit(struct oxn_host *h, int session, uint32_t op, const uint32_t *a, int na,
+                           char *err, size_t errlen) {
+#ifdef __aarch64__
+    if (!h) return -1;
+    if (session < 0 || session >= h->n) { set_err(err, errlen, "stream_submit: session %d out of range", session); return -1; }
+    if (h->failed) { set_err(err, errlen, "session failed earlier: no device call"); return -1; }
+    struct oxn_sess *s = &h->s[session];
+    if (!s->stream_enabled || !s->ring) { set_err(err, errlen, "stream_submit: stream not active"); return -2; }
+    if (s->inflight) { set_err(err, errlen, "stream_submit: command already in flight"); return -2; }
+    if (!stream_eligible(op)) { set_err(err, errlen, "stream_submit: op %u not stream-eligible", (unsigned)op); return -2; }
+    if (validate_cmd(h, session, op, a, na, err, errlen)) return -1;
+    struct oxn_cmd c;
+    memset(&c, 0, sizeof c);
+    c.op = op;
+    c.ver = OXN_PROTO_VER;
+    for (int i = 0; i < na && i < OXN_NARGS; i++) c.a[i] = a[i];
+    int sr = stream_submit_raw(s, &c, 30.0);
+    if (sr == -2) { set_err(err, errlen, "stream_submit: command already in flight"); return -2; }
+    if (sr != 0) return fail(h, err, errlen, "session %d stream_submit op %u failed", session, (unsigned)op);
+    return 0;
+#else
+    (void)h; (void)session; (void)op; (void)a; (void)na;
+    set_err(err, errlen, "async stream unsupported on this architecture");
+    return -2;
+#endif
+}
+
+int oxn_host_stream_poll(struct oxn_host *h, int session, struct oxn_rsp *rsp, double *wall_s,
+                         char *err, size_t errlen) {
+#ifdef __aarch64__
+    if (!h) return -1;
+    if (session < 0 || session >= h->n) { set_err(err, errlen, "stream_poll: session %d out of range", session); return -1; }
+    if (!rsp) { set_err(err, errlen, "stream_poll: null response"); return -1; }
+    struct oxn_sess *s = &h->s[session];
+    if (!s->inflight) { set_err(err, errlen, "stream_poll: no command in flight"); return -1; }
+    const uint32_t op = s->inflight_op;
+    int pr = stream_poll_raw(s, rsp, wall_s);
+    if (pr == 0) return 0;
+    if (pr < 0) return fail(h, err, errlen, "session %d stream_poll op %u failed or timed out", session, (unsigned)op);
+    int cr = check_rsp(session, op, 0, rsp, err, errlen);
+    if (cr == -1) h->failed = 1;
+    return cr == 0 ? 1 : cr;
+#else
+    (void)h; (void)session; (void)rsp; (void)wall_s;
+    set_err(err, errlen, "async stream unsupported on this architecture");
+    return -1;
+#endif
+}
+
+int oxn_host_stream_wait(struct oxn_host *h, int session, struct oxn_rsp *rsp, double *wall_s,
+                         char *err, size_t errlen) {
+#ifdef __aarch64__
+    if (!h) return -1;
+    if (session < 0 || session >= h->n) { set_err(err, errlen, "stream_wait: session %d out of range", session); return -1; }
+    if (!rsp) { set_err(err, errlen, "stream_wait: null response"); return -1; }
+    struct oxn_sess *s = &h->s[session];
+    if (!s->inflight) { set_err(err, errlen, "stream_wait: no command in flight"); return -1; }
+    const uint32_t op = s->inflight_op;
+    int wr = stream_wait_raw(s, rsp, wall_s, 0.0);
+    if (wr < 0) return fail(h, err, errlen, "session %d stream_wait op %u failed or timed out", session, (unsigned)op);
+    int cr = check_rsp(session, op, 0, rsp, err, errlen);
+    if (cr == -1) h->failed = 1;
+    return cr;
+#else
+    (void)h; (void)session; (void)rsp; (void)wall_s;
+    set_err(err, errlen, "async stream unsupported on this architecture");
+    return -1;
+#endif
 }
 
 /* Session si: its handle is opened and its effective domain id known. Session 0 is the default session;
@@ -766,6 +914,7 @@ int oxn_host_alloc_map(struct oxn_host * h, int session, size_t bytes, uint32_t 
         return fail(NULL, err, errlen, "alloc_map: bytes %zu must be a non-zero multiple of 4096 and <= 512 MiB", bytes);
     if (oxn_host_window_admit(h,session,bytes,err,errlen)) return -1;
     struct oxn_sess * s = &h->s[session];
+    if (s->inflight) return fail(NULL, err, errlen, "alloc_map: stream command still in flight");
     if (s->nbuf >= OXN_MAX_SLOTS) return fail(NULL, err, errlen, "alloc_map: session %d: all %d slots in use", session, OXN_MAX_SLOTS);
 
     const uint32_t sl = s->nbuf;
@@ -812,6 +961,7 @@ int oxn_host_unmap_keep(struct oxn_host * h, int session, uint32_t slot, char * 
     if (!h || session < 0 || session >= h->n) { set_err(err, errlen, "unmap: invalid session"); return -1; }
     if (h->failed) { set_err(err, errlen, "session failed earlier"); return -1; }
     struct oxn_sess * s = &h->s[session];
+    if (s->inflight) return fail(NULL, err, errlen, "unmap: stream command still in flight");
     if (slot >= s->nbuf) return fail(NULL, err, errlen, "unmap: invalid slot %u", slot);
     struct oxn_buf * b = &s->bufs[slot];
     if (b->borrowed_readonly) return fail(NULL, err, errlen, "unmap: use release_weight for borrowed slots");
@@ -830,6 +980,7 @@ int oxn_host_remap(struct oxn_host * h, int session, uint32_t slot, char * err, 
     if (!h || session < 0 || session >= h->n) { set_err(err, errlen, "remap: invalid session"); return -1; }
     if (h->failed) { set_err(err, errlen, "session failed earlier"); return -1; }
     struct oxn_sess * s = &h->s[session];
+    if (s->inflight) return fail(NULL, err, errlen, "remap: stream command still in flight");
     if (slot >= s->nbuf) return fail(NULL, err, errlen, "remap: invalid slot %u", slot);
     struct oxn_buf * b = &s->bufs[slot];
     if (b->borrowed_readonly) return fail(NULL, err, errlen, "remap: borrowed slot is not an owned allocation");
@@ -851,7 +1002,7 @@ int oxn_host_remap(struct oxn_host * h, int session, uint32_t slot, char * err, 
 int oxn_host_empty(struct oxn_host *h) {
     if (!h || h->failed || h->n < 1) return -1;
 #ifdef __aarch64__
-    if (h->s[0].running && stream_stop(&h->s[0])) { h->failed = 1; return -1; }
+    if ((h->s[0].running || h->s[0].inflight) && stream_stop(&h->s[0])) { h->failed = 1; return -1; }
 #endif
     __atomic_fetch_add(&h->invoke_count, 1, __ATOMIC_RELAXED);
     int rc = h->invoke(h->s[0].handle, OXN_SC_EMPTY, NULL);
@@ -885,6 +1036,7 @@ int oxn_host_free_last(struct oxn_host * h, int session, uint32_t slot, char * e
     if (!h || session < 0 || session >= h->n) { set_err(err, errlen, "free_last: invalid session"); return -1; }
     if (h->failed) { set_err(err, errlen, "session failed earlier"); return -1; }
     struct oxn_sess * s = &h->s[session];
+    if (s->inflight) { set_err(err, errlen, "free_last: stream command still in flight"); return -1; }
     if (s->nbuf == 0 || slot != s->nbuf - 1) {
         set_err(err, errlen, "free_last: slot %u is not top slot", (unsigned) slot);
         return -1;
@@ -920,8 +1072,8 @@ static void *close_worker(void *arg) {
     for (int si = h->n - 1; si >= 0; si--) {
         struct oxn_sess * s = &h->s[si];
 #ifdef __aarch64__
-        /* A live invoke can still access the ring and every mapping. */
-        if (s->running && stream_stop(s) && s->running) return NULL;
+        /* A live invoke or in-flight op can still access the ring and every mapping. */
+        if ((s->running || s->inflight) && stream_stop(s) && (s->running || s->inflight)) return NULL;
 #endif
         for (int i = (int) s->nbuf - 1; i >= 0; i--) {
             struct oxn_buf * b = &s->bufs[i];
@@ -976,7 +1128,7 @@ int oxn_host_close_device(struct oxn_host *h, int held, int imports) {
         return -2; /* No further access to worker-owned fields. */
     }
     for (int i = 0; i < h->n; i++) {
-        if (h->s[i].handle_open || h->s[i].running) {
+        if (h->s[i].handle_open || h->s[i].running || h->s[i].inflight) {
             h->failed = 1;
             h->closing = 0; /* explicit retry or atexit can recover */
             return -1;
@@ -1038,6 +1190,7 @@ int oxn_host_import_weight(struct oxn_host*h,int session,int fd,void*ptr,size_t 
     if(fd<0||!ptr||(uintptr_t)ptr%OXN_HOST_PAGE||!bytes||bytes%OXN_HOST_PAGE||bytes>OXN_HOST_MAX_BYTES){set_err(err,errlen,"import: invalid CPU buffer");return -1;}
     if(oxn_host_window_admit(h,session,bytes,err,errlen))return -1;
     struct oxn_sess*s=&h->s[session];uint32_t sl=0;
+    if (s->inflight) { set_err(err, errlen, "import: stream command still in flight"); return -1; }
     for(uint32_t i=0;i<s->nbuf;i++)if(s->bufs[i].p==ptr&&s->bufs[i].fd==fd){set_err(err,errlen,"import: CPU buffer already belongs to this session");return -1;}
     while(sl<s->nbuf&&s->bufs[sl].p)sl++;
     if(sl>=OXN_MAX_SLOTS){set_err(err,errlen,"import: no free slot");return -1;}
@@ -1056,6 +1209,7 @@ int oxn_host_release_weight(struct oxn_host*h,int session,uint32_t slot,char*err
     if(!h||session<0||session>=h->n){set_err(err,errlen,"release: invalid session");return -1;}
     if(h->failed){set_err(err,errlen,"session failed earlier");return -1;}
     struct oxn_sess*s=&h->s[session];
+    if (s->inflight) { set_err(err, errlen, "release: stream command still in flight"); return -1; }
     if(slot>=s->nbuf){set_err(err,errlen,"release: invalid slot");return -1;}
     struct oxn_buf*b=&s->bufs[slot];
     if(!b->p||!b->borrowed_readonly||!b->host_mapped||!b->dsp_mapped){set_err(err,errlen,"release: not a fully mapped borrowed slot");return -1;}

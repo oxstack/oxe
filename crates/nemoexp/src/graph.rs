@@ -505,6 +505,7 @@ fn scatter_heads(heads: &[f32], s: Shape, rows: &mut [Row]) {
     }
 }
 
+mod gdp_wy;
 #[cfg(test)]
 pub(crate) mod mixer_tests;
 #[cfg(target_arch = "aarch64")]
@@ -683,7 +684,15 @@ impl Gdp {
                 }
             });
         stats.gdp_glue_ns += start.elapsed().as_nanos();
-        self.flat_scan(w, s, scratch, &alpha, &beta, layer.for_gdp(s), stats)?;
+        self.flat_scan(
+            w,
+            s,
+            scratch,
+            &alpha,
+            &beta,
+            layer.for_gdp(s, rows, true),
+            stats,
+        )?;
         let start = Instant::now();
         let scales = &w.v["ssm_norm"];
         scratch
@@ -772,7 +781,14 @@ impl Gdp {
             stats.gdp_scan_ns += start.elapsed().as_nanos();
             return Ok(());
         }
-        scan(s, &mut self.state, &mut buf.heads, &buf.mixed, alpha, beta);
+        // Keep speculative verify widths (<= MAX_VERIFY_ROWS) bit-exact with `scan()`;
+        // accelerate real Nano prefill chunks via bare-metal ARM64 NEON Chunkwise WY.
+        if s.dk == crate::NANO.dk && s.dv == crate::NANO.dv && alpha.len() > crate::MAX_VERIFY_ROWS
+        {
+            gdp_wy::scan_wy::<8, 24>(s, &mut self.state, &mut buf.heads, &buf.mixed, alpha, beta);
+        } else {
+            scan(s, &mut self.state, &mut buf.heads, &buf.mixed, alpha, beta);
+        }
         stats.gdp_scan_ns += start.elapsed().as_nanos();
         Ok(())
     }
@@ -1233,7 +1249,10 @@ pub(crate) fn replay(
         #[cfg(not(feature = "npu-prefill"))]
         let _ = b;
         #[cfg(feature = "npu-prefill")]
-        if let Some(layer) = hmx.and_then(|rt| crate::hmx::Layer(rt, b).for_gdp(s)) {
+        // Keep replay on the exact same decode/verification recurrence backend.
+        if let Some(layer) =
+            hmx.and_then(|rt| crate::hmx::Layer(rt, b).for_gdp(s, deltas.len(), false))
+        {
             state.decode_hvx(
                 w,
                 s,
@@ -2043,7 +2062,7 @@ fn activate(h: &mut Batch, shared: bool, stats: &mut Stats) {
 }
 pub(crate) const MAX_PREFILL_BATCH: usize = 4096;
 pub(crate) fn mixer_tile(hmx: bool) -> usize {
-    if hmx && std::env::var("OXE_NEMO_MIXER_TILE").as_deref() == Ok("1024") {
+    if hmx && std::env::var("OXE_NEMO_MIXER_TILE").as_deref() != Ok("512") {
         1024
     } else {
         512
@@ -3370,7 +3389,7 @@ impl Graph {
                 .shared
                 .hmx
                 .as_ref()
-                .and_then(|rt| crate::hmx::Layer(rt, b).for_gdp(s));
+                .and_then(|rt| cpu_projection_gdp(rt, b, s, streams.len(), &self.stats));
             #[cfg(feature = "npu-prefill")]
             let accelerated = hmx.is_some();
             #[cfg(not(feature = "npu-prefill"))]
@@ -4792,6 +4811,17 @@ fn compare_kv(repeats: usize) {
         assert_eq!((b, d), (1280 * n, 716 * n));
         assert!(cos > 0.999);
     }
+}
+
+#[cfg(feature = "npu-prefill")]
+fn cpu_projection_gdp<'a>(
+    slot: &'a crate::hmx::Slot,
+    b: usize,
+    s: Shape,
+    rows: usize,
+    stats: &Stats,
+) -> Option<crate::hmx::Layer<'a>> {
+    crate::hmx::Layer(slot, b).for_gdp(s, rows, stats.prefilling)
 }
 
 #[cfg(feature = "npu-prefill")]

@@ -124,7 +124,7 @@ pub(crate) struct HmxRuntime {
     pub(crate) dsa: bool,
     pub(crate) dsa_stream: bool,
     pub(crate) mxfp4_moe: bool,
-    pub(crate) gdp_hvx: bool,
+    pub(crate) gdp_hvx: gdp::Mode,
     submit: Arc<Submit>,
     pub fused: bool,
 }
@@ -174,8 +174,12 @@ impl HmxRuntime {
             && (backend.vtcm_bytes() as u64)
                 >= oxn::nemo_mxfp4_vtcm_min(crate::NANO.latent as u32, crate::NANO.hidden as u32);
         let gdp_mode = gdp::Mode::read(|k| std::env::var(k).ok())?;
-        let gdp_hvx = gdp_mode.enabled() && backend.supports_nemo_gdp();
-        if matches!(gdp_mode, gdp::Mode::On) && !gdp_hvx {
+        let gdp_hvx = if backend.supports_nemo_gdp() {
+            gdp_mode
+        } else {
+            gdp::Mode::Off
+        };
+        if gdp_mode == gdp::Mode::On && gdp_hvx == gdp::Mode::Off {
             eprintln!("nemoexp: OXN_NEMO_GDP_HVX=on requested but backend lacks OXN_CAP_NEMO_GDP; falling back to CPU");
         }
         let fused = backend.supports_w8a8_relu2()
@@ -337,6 +341,7 @@ impl HmxRuntime {
             flags: oxn::DsaFlags::CAUSAL,
         };
         let ctx = &mut self.ctx;
+        self.submit.mark_vtcm_evicted();
         let timing = self.submit.install(move || ctx.dsa(&params))?;
         // SAFETY: OUT has the checked length above and the RPC has completed.
         let out = unsafe { std::slice::from_raw_parts(o.ptr.cast::<f16>(), m * 4096) };
@@ -480,7 +485,10 @@ impl HmxRuntime {
         // has one output bank, so no tile may be read until submit returns.
         let (outputs, dsp) = if let Destination::Rows(rows) = &mut dst {
             let ((result, done), ()) = rayon::join(
-                || (submit(), Instant::now()),
+                || {
+                    self.submit.mark_vtcm_evicted();
+                    (submit(), Instant::now())
+                },
                 || {
                     **rows = (0..x.len())
                         .into_par_iter()
@@ -492,6 +500,7 @@ impl HmxRuntime {
             stats.hmx_marshal_ns += done.elapsed().as_nanos();
             result
         } else {
+            self.submit.mark_vtcm_evicted();
             submit()
         };
         stats.hmx_dsp_ns += u128::from(dsp) * 1000;
@@ -644,8 +653,15 @@ impl Submit {
     // Admission covers activation packing through output readback: the DSP
     // has a single shared bank. Release *inside* the staging pool so a caller
     // stealing the other branch during install can never wait on its own stack.
+    fn mark_vtcm_evicted(&self) {
+        let mut q = self.queue.lock().unwrap();
+        q.vtcm_evict_epoch = next_epoch();
+    }
     fn project<T: Send>(&self, priority: Priority, f: impl FnOnce() -> T + Send) -> T {
         self.admit(priority, true, move |_| f())
+    }
+    fn project_checked<T: Send>(&self, priority: Priority, f: impl FnOnce() -> T + Send) -> T {
+        self.admit(priority, false, move |_| f())
     }
     fn admit<T: Send>(
         &self,
@@ -694,7 +710,7 @@ pub(crate) struct Slot {
     pub mxfp4_experts: Option<mxfp4_hmx::Mxfp4Experts>,
     pub(crate) dsa: bool,
     pub(crate) dsa_stream: bool,
-    pub(crate) gdp_hvx: bool,
+    pub(crate) gdp_hvx: gdp::Mode,
     submit: Arc<Submit>,
     pub(crate) runtime: Mutex<HmxRuntime>,
 }
@@ -760,7 +776,7 @@ impl Layer<'_> {
         proj: &Batch,
         stats: &mut Stats,
     ) -> Result<()> {
-        self.0.submit.project(Priority::High, move || {
+        self.0.submit.project_checked(Priority::High, move || {
             let mut rt = self.0.runtime.lock().map_err(|_| "HMX mutex poisoned")?;
             let result = rt.dsa_tile(kv, q, iq, proj, stats);
             if result.is_err() && rt.ctx.session_failed() {
@@ -783,7 +799,7 @@ impl Layer<'_> {
             // Latent projections and future expert work are fillers.
             _ => Priority::Normal,
         };
-        self.0.submit.project(priority, move || {
+        self.0.submit.project_checked(priority, move || {
             if FAILED.load(Ordering::Acquire) {
                 return Err("Nano HMX disabled after failure".into());
             }
@@ -827,8 +843,8 @@ impl Layer<'_> {
         )?;
         Ok(rows)
     }
-    pub fn for_gdp(self, s: Shape) -> Option<Self> {
-        (self.0.gdp_hvx
+    pub fn for_gdp(self, s: Shape, rows: usize, prefilling: bool) -> Option<Self> {
+        (self.0.gdp_hvx.use_hvx(rows, prefilling)
             && s.heads > 0
             && s.heads <= oxn::NEMO_GDP_MAX_H as usize
             && s.dk.is_multiple_of(32)

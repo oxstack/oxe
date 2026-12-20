@@ -537,10 +537,16 @@ impl<E: Engine> State<E> {
     }
 
     fn props(&self) -> Json {
+        let adaptive = crate::adaptive_drafter::totals();
         json!({
             "default_generation_settings": {"params": api::generation_settings(&GenParams { n_predict: self.default_max_tokens, ..GenParams::default() }), "n_ctx": self.n_ctx, "max_output_tokens": self.max_output_json()},
             "thinking_budget": self.tmpl.as_ref().is_some_and(|t| t.supports_thinking
                 && t.format.thinking_markers().iter().all(|m| self.tok.token_id(m).is_some())),
+            "adaptive_drafter_mode": crate::adaptive_drafter::mode("OXE_ADAPTIVE_DRAFTER"),
+            "adaptive_escalations":adaptive.escalations,
+            "adaptive_throttles":adaptive.throttles,
+            "mean_accepted_len":adaptive.mean(),
+            "hot_rewind_ring": crate::adaptive_drafter::mode("OXE_HOT_REWIND_RING"),
             "hypic_attempts": crate::hypic::ATTEMPTS.load(Ordering::Relaxed),
             "hypic_hits": crate::hypic::HITS.load(Ordering::Relaxed),
             "hypic_tokens_saved": crate::hypic::SAVED.load(Ordering::Relaxed),
@@ -2016,6 +2022,9 @@ pub(crate) async fn run_choices<E: Engine>(
     totals.prompt_ms = results.iter().map(|r| r.timings.prompt_ms).sum();
     totals.predicted_n = decoded;
     totals.predicted_ms = (elapsed_ms - totals.prompt_ms).max(0.);
+    for r in &results[1..] {
+        totals.adaptive.add(&r.timings.adaptive);
+    }
     totals.draft_n = results.iter().map(|r| r.timings.draft_n).sum();
     totals.draft_n_accepted = results.iter().map(|r| r.timings.draft_n_accepted).sum();
     response["timings"] = api::timings_json(&totals);
@@ -3241,6 +3250,39 @@ async fn chat_completion<E: Engine>(
     let require_call = !prefill_only
         && pcfg.format.mistral_tools()
         && pcfg.tool_choice == chat::ToolChoice::Required;
+    if require_call
+        && gp.json_schema.is_none()
+        && !pc
+            .applied
+            .generation_prompt
+            .trim_end()
+            .ends_with("[TOOL_CALLS]")
+    {
+        if let Some(tool_calls_id) = st.tok.token_id("[TOOL_CALLS]") {
+            let named_tool = b
+                .pointer("/tool_choice/function/name")
+                .and_then(Json::as_str);
+            let use_args = pcfg.format == chat::Format::Nano || tmpl.source.contains("[ARGS]");
+            let named_args = use_args
+                .then(|| named_tool.zip(st.tok.token_id("[ARGS]")))
+                .flatten();
+            let opened = [("[THINK]", "[/THINK]"), ("<think>", "</think>")]
+                .iter()
+                .any(|(open, close)| {
+                    pc.applied
+                        .generation_prompt
+                        .rfind(open)
+                        .is_some_and(|i| !pc.applied.generation_prompt[i..].contains(close))
+                });
+            gp.forced_tool = crate::forced_tool::Spec::new(
+                &st.tok,
+                tool_calls_id,
+                named_args,
+                pc.inputs.enable_thinking,
+                opened,
+            );
+        }
+    }
     const MISSING_CALL: &str = "Model stopped without producing the required tool call";
     let meta = Arc::new(ChatMeta {
         id: format!("chatcmpl-{}", chat::random_string()),

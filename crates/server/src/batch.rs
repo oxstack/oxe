@@ -629,6 +629,7 @@ fn group_round(active: &mut [ActiveSlot], width: usize) {
 
 /// Per-sequence decode state inside [`BatchCoordinator`].
 struct ActiveSlot {
+    adaptive: crate::adaptive_drafter::Controller,
     ev: Option<Box<crate::ev_depth::Controller>>,
     affinity: Affinity,
     /// `None` => owns the engine's primary KV cache (Slot 0).
@@ -645,6 +646,7 @@ struct ActiveSlot {
     sampler: Sampler,
     guard: Option<crate::mtp_guard::MtpGuard>,
     thinking_budget: Option<Budget>,
+    forced_tool: Option<crate::forced_tool::ForcedTool>,
     dec: StreamDecoder,
     generated: String,
     n_sent: usize,
@@ -680,6 +682,7 @@ impl ActiveSlot {
             || self.gp.sampling.adjusts_logits()
             || self.gp.n_probs > 0
             || self.thinking_budget.is_some()
+            || self.forced_tool.is_some()
     }
 
     #[inline]
@@ -688,6 +691,7 @@ impl ActiveSlot {
             && !self.gp.sampling.adjusts_logits()
             && self.gp.n_probs == 0
             && self.thinking_budget.is_none()
+            && self.forced_tool.is_none()
             && self.gp.spec_depth != Some(0)
     }
 
@@ -708,7 +712,11 @@ impl ActiveSlot {
     }
 
     fn sample_from_logits(&mut self, logits: &[f32]) -> (Token, Option<TokenProbs>, Vec<u8>, bool) {
-        let forced = self.thinking_budget.as_ref().and_then(|b| b.forced());
+        let forced = self
+            .thinking_budget
+            .as_ref()
+            .and_then(|b| b.forced())
+            .or_else(|| self.forced_tool.as_ref().and_then(|f| f.forced()));
         let t = match forced {
             Some(t) => t,
             None => self.sampler.sample(logits),
@@ -756,6 +764,9 @@ impl ActiveSlot {
     ) -> Result<bool, GenError> {
         if let Some(budget) = self.thinking_budget.as_mut() {
             budget.accepted(t);
+        }
+        if let Some(ft) = self.forced_tool.as_mut() {
+            ft.accepted(tok, t);
         }
         self.n_decoded += 1;
         let piece_for = |id| {
@@ -895,6 +906,7 @@ impl ActiveSlot {
         if self.stop != StopType::Word {
             self.generated.push_str(&self.dec.finish());
         }
+        self.adaptive.report.publish();
         let predicted_ms = ms_since(self.t_decode_start);
         let tx = self.done_tx;
         let res = GenResult {
@@ -906,6 +918,7 @@ impl ActiveSlot {
             n_prompt: self.prompt.len(),
             n_decoded: self.n_decoded,
             timings: Timings {
+                adaptive: self.adaptive.report,
                 exactness_sha256: None,
                 exactness_verified: None,
                 cache_n: self.cache_n,
@@ -1256,9 +1269,18 @@ fn start_slot<E: Engine>(
         }
         _ => None,
     };
+    let forced_tool = req
+        .gp
+        .forced_tool
+        .clone()
+        .map(crate::forced_tool::ForcedTool::new);
     let sampler = Sampler::new(req.gp.sampling.clone());
     let fast_taint_pos = req.gp.fast_mode.is_fast().then_some(n);
     ActiveSlot {
+        adaptive: crate::adaptive_drafter::Controller::new(
+            w.adaptive_mode,
+            w.engine.adaptive_min_width(),
+        ),
         ev: crate::ev_depth::Controller::for_request(&w.engine, &req.gp, w.spec_table.is_some()),
         extra: None,
         primary_draft: OxeBatchDraft::new(),
@@ -1271,6 +1293,7 @@ fn start_slot<E: Engine>(
         sampler,
         guard: w.mtp_guard.clone(),
         thinking_budget,
+        forced_tool,
         dec: StreamDecoder::default(),
         generated: String::new(),
         n_sent: 0,
@@ -1432,6 +1455,15 @@ fn admit_primary_slot<E: Engine>(
                 None
             };
             w.cache.appended(seg);
+            if w.engine.hot_enabled()
+                && !scoped
+                && req.gp.cache_prompt
+                && !req.gp.ephemeral
+                && w.cache.strict_taint_pos().is_none()
+                && (last || req.gp.hot_boundary(end))
+            {
+                w.engine.capture_hot()?;
+            }
             if can_plan && forks.max_seqs > 1 {
                 forks.boundary(st, w, &req, end, lg.as_deref(), cow.as_ref());
             }
@@ -1720,9 +1752,18 @@ fn admit_extra_slot<E: Engine>(
         }
         _ => None,
     };
+    let forced_tool = req
+        .gp
+        .forced_tool
+        .clone()
+        .map(crate::forced_tool::ForcedTool::new);
     let sampler = Sampler::new(req.gp.sampling.clone());
     let fast_taint_pos = req.gp.fast_mode.is_fast().then_some(n);
     let mut slot = ActiveSlot {
+        adaptive: crate::adaptive_drafter::Controller::new(
+            w.adaptive_mode,
+            w.engine.adaptive_min_width(),
+        ),
         ev: crate::ev_depth::Controller::for_request(&w.engine, &req.gp, w.spec_table.is_some()),
         extra: Some(extra),
         primary_draft: OxeBatchDraft::new(),
@@ -1735,6 +1776,7 @@ fn admit_extra_slot<E: Engine>(
         sampler,
         guard: w.mtp_guard.clone(),
         thinking_budget,
+        forced_tool,
         dec: StreamDecoder::default(),
         generated: String::new(),
         n_sent: 0,
@@ -2420,22 +2462,41 @@ fn step_single_slot_fast<E: Engine>(
     let pos0 = w.engine.n_past();
     let spec_before = w.engine.spec_counters();
 
+    let adaptive = slot.adaptive.report.mode != "off";
+    let costs = adaptive.then(|| w.engine.spec_times());
     if slot.greedy_spec_ok() {
-        let measurement = slot.ev.as_ref().map(|ev| {
-            let cap = w.engine.spec_max_depth();
-            let depth = ev.choose(cap, pos0);
+        let cap = w.engine.spec_max_depth();
+        let mut depth = slot.ev.as_ref().map_or(cap, |ev| ev.choose(cap, pos0));
+        if adaptive {
+            depth = slot
+                .adaptive
+                .cap(depth.min(slot.gp.spec_depth.unwrap_or(cap)));
+            w.engine.adaptive_limit(depth);
+        }
+        if (adaptive || slot.ev.is_some()) && depth > 0 {
             w.engine.spec_set_depth(depth);
-            (cap, depth, w.engine.neural_copy_rounds(), Instant::now())
-        });
+        }
+        let measurement = slot
+            .ev
+            .as_ref()
+            .map(|_| (depth, w.engine.neural_copy_rounds(), Instant::now()));
         let result = w.engine.decode_spec_argmax(t);
         // A peer may arrive on the very next step, including on error.
-        if let Some((cap, ..)) = measurement {
+        if adaptive {
+            w.engine.adaptive_limit(usize::MAX);
+        }
+        if (adaptive || measurement.is_some()) && cap > 0 {
             w.engine.spec_set_depth(cap);
         }
         match result {
             Ok(Some((extra, g_vec))) => {
                 let spec_after = w.engine.spec_counters();
-                if let (Some(ev), Some((_, depth, before, start))) = (&mut slot.ev, measurement) {
+                if let Some((d, v)) = costs {
+                    let (draft, verify) = w.engine.spec_times();
+                    slot.adaptive.cost = Some((draft - d, verify - v));
+                }
+                let drafted = spec_after.0.saturating_sub(spec_before.0);
+                if let (Some(ev), Some((depth, before, start))) = (&mut slot.ev, measurement) {
                     ev.observe(
                         pos0,
                         before != w.engine.neural_copy_rounds(),
@@ -2463,6 +2524,11 @@ fn step_single_slot_fast<E: Engine>(
                         Ok(true) => {
                             if !has_more_in_burst {
                                 slot.all_tokens.push(t);
+                                slot.adaptive.observe(
+                                    drafted,
+                                    extra.len(),
+                                    slot.gp.spec_depth.unwrap_or(cap).min(cap),
+                                );
                                 slot.all_tokens.extend_from_slice(&extra);
                                 slot.pending_tok = Some(g);
                                 return Ok(true);
@@ -2473,6 +2539,7 @@ fn step_single_slot_fast<E: Engine>(
                                 let _ = w.engine.spec_rewind(1 + i);
                             }
                             slot.all_tokens.push(t);
+                            slot.adaptive.observe(drafted, i, 0);
                             slot.all_tokens
                                 .extend_from_slice(&extra[..i.min(extra.len())]);
                             return Ok(false);
@@ -2535,6 +2602,7 @@ fn step_single_slot_fast<E: Engine>(
         && slot.gp.fast_mode == FastMode::Strict
         && slot.gp.json_schema.is_none()
         && slot.thinking_budget.is_none()
+        && slot.forced_tool.is_none()
         && !w.mtp_max_ctx.is_some_and(|m| pos0 >= m)
         && w.engine.spec_max_depth() > 0
     {
@@ -2546,7 +2614,11 @@ fn step_single_slot_fast<E: Engine>(
             .unwrap_or(max)
             .min(max);
         if depth > 0 && slot.guard.as_mut().is_none_or(|g| g.allow()) {
-            w.engine.spec_set_depth(depth);
+            let limit = slot.adaptive.cap(depth);
+            if adaptive {
+                w.engine.adaptive_limit(limit);
+            }
+            w.engine.spec_set_depth(limit);
             let tree = crate::generate::sample_tree(
                 &mut w.engine,
                 &mut slot.sampler,
@@ -2554,8 +2626,15 @@ fn step_single_slot_fast<E: Engine>(
                 slot.gp.n_probs > 0 || w.trace_logits.is_some(),
             );
             w.engine.spec_set_depth(max);
+            if adaptive {
+                w.engine.adaptive_limit(usize::MAX);
+            }
             if let Some((out, rows)) = tree? {
                 let after = w.engine.spec_counters();
+                if let Some((d, v)) = costs {
+                    let (draft, verify) = w.engine.spec_times();
+                    slot.adaptive.cost = Some((draft - d, verify - v));
+                }
                 let drafted = after.0.saturating_sub(spec_before.0);
                 slot.draft_n += drafted;
                 slot.draft_n_accepted += after.1.saturating_sub(spec_before.1);
@@ -2579,6 +2658,7 @@ fn step_single_slot_fast<E: Engine>(
                         more && slot.gp.n_probs == 0,
                     );
                     if !matches!(result, Ok(true)) {
+                        slot.adaptive.observe(drafted, i, 0);
                         if more {
                             w.engine.spec_rewind(i + 1)?;
                         }
@@ -2590,6 +2670,8 @@ fn step_single_slot_fast<E: Engine>(
                         slot.pending_tok = Some(g);
                     }
                 }
+                slot.adaptive
+                    .observe(drafted, out.len().saturating_sub(1), depth);
                 if let Some(guard) = &mut slot.guard {
                     let trips = guard.trips();
                     guard.record(drafted as usize, out.len() - 1);
@@ -4372,6 +4454,7 @@ mod tests {
             ..Default::default()
         };
         ActiveSlot {
+            adaptive: crate::adaptive_drafter::Controller::new("off", 1),
             ev: None,
             affinity: Affinity::default(),
             extra: None,
@@ -4384,6 +4467,7 @@ mod tests {
             sampler: Sampler::new(crate::sampling::SamplingParams::default()),
             guard: None,
             thinking_budget: None,
+            forced_tool: None,
             dec: StreamDecoder::default(),
             generated: String::new(),
             n_sent: 0,

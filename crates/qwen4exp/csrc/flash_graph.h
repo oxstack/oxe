@@ -289,6 +289,7 @@ typedef int (*fg_vk_qsa_wait_fn)(
     int ith, int nth, void * userdata);
 int fg_model_mark_npu(fg_model * m, const char * name);
 void fg_ctx_set_npu_mm_fn(fg_ctx * c, fg_npu_mm_fn fn, void * userdata, int min_tokens);
+void fg_ctx_set_npu_verify_min_tokens(fg_ctx * c, int min_tokens);
 void fg_ctx_set_npu_limits(fg_ctx * c, size_t max_act_bytes, size_t max_out_bytes);
 void fg_ctx_set_npu_hc_mix_fn(fg_ctx * c, fg_npu_hc_mix_fn fn, void * userdata);
 void fg_ctx_set_npu_hc_chain_fn(fg_ctx * c, fg_npu_hc_chain_fn fn, void * userdata);
@@ -377,6 +378,7 @@ int fg_selftest_moe_prune(int nth);
 int fg_selftest_gdn_verify_slab(int nth);
 int fg_selftest_qsa_fast_topk(int nth);
 int fg_selftest_qsa_skip_iq(int nth);
+int fg_selftest_verify_hmx_eligibility(int nth);
 int fg_selftest_qsa_hybrid(
     int n_kv, int n_rows, int nth,
     fg_vk_qsa_submit_fn submit_fn, fg_vk_qsa_wait_fn wait_fn, void * ud,

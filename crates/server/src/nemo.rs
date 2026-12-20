@@ -120,7 +120,17 @@ fn stq_path(checkpoint: &Path, explicit: Option<PathBuf>) -> Result<Option<PathB
     }
 }
 
+impl crate::hot_session::Point for nemoexp::Snapshot {
+    fn prefix(&self) -> &[u32] {
+        self.tokens()
+    }
+    fn bytes(&self) -> usize {
+        self.bytes()
+    }
+}
+
 pub struct Nano {
+    hot: crate::hot_session::HotSessionPool<nemoexp::Snapshot>,
     hypic: bool,
     checkpoint: PathBuf,
     stq_loaded: bool,
@@ -140,10 +150,15 @@ fn available_memory() -> Option<u64> {
 }
 impl Nano {
     #[cfg(test)]
+    pub(crate) fn enable_fixture_ring(&mut self) {
+        self.hot = crate::hot_session::HotSessionPool::new(1 << 20);
+    }
+    #[cfg(test)]
     pub(crate) fn evaluated_tokens(&self) -> u64 {
         self.inner.evaluated_tokens()
     }
     fn restored(&mut self) {
+        self.hot.truncate(0);
         self.sam.reset();
         self.episodes.rebuild(self.inner.tokens());
         self.sam.extend_slice(self.inner.tokens());
@@ -152,6 +167,7 @@ impl Nano {
     #[cfg(test)]
     pub(crate) fn fixture(inner: nemoexp::Engine) -> Self {
         Self {
+            hot: crate::hot_session::HotSessionPool::new(0),
             hypic: false,
             checkpoint: PathBuf::new(),
             stq_loaded: false,
@@ -207,6 +223,7 @@ impl Nano {
         let available = available_memory()
             .ok_or_else(|| EngineError("cannot determine available memory for Nano".into()))?;
         Ok(Self {
+            hot: crate::hot_session::HotSessionPool::configured(),
             hypic: crate::hypic::enabled(std::env::var("OXE_HYPIC_STITCH").ok().as_deref()),
             checkpoint: path.to_owned(),
             stq_loaded: false,
@@ -356,9 +373,6 @@ impl Engine for Nano {
         let edit = detect(old, prompt)?;
         ATTEMPTS.fetch_add(1, Relaxed);
         let mut try_stitch = || {
-            if edit.delta != 0 {
-                return None;
-            }
             let logits = cache.cached_prompt_logits_for(old, crate::cache::TaintReuse::Strict)?;
             if !logits.iter().all(|x| x.is_finite()) {
                 return None;
@@ -375,14 +389,21 @@ impl Engine for Nano {
             let (_, anchor) = raw()
                 .filter(|(n, _)| *n <= edit.prefix)
                 .max_by_key(|v| v.0)?;
-            let (cut, seam) = raw()
-                .filter(|(n, _)| *n >= edit.new_end + 64 && *n < prompt.len())
+            // Checkpoints are in the old prompt's coordinates. Charge replay
+            // against the corresponding cut in the edited prompt.
+            let old_end = old.len() - edit.suffix;
+            let (old_cut, seam) = raw()
+                .filter(|(n, _)| *n >= old_end + 64 && *n < old.len())
                 .min_by_key(|v| v.0)?;
+            let cut = old_cut.checked_add_signed(edit.delta)?;
             // Do not replay an unbounded gap between checkpoints.
             if cut - anchor.tokens().len() > 1024 {
                 return None;
             }
-            let end = raw().find(|v| v.0 == prompt.len()).map(|v| v.1);
+            let end = raw().find(|v| v.0 == old.len()).map(|v| v.1);
+            if end.is_none() && self.inner.tokens().len() != old.len() {
+                return None;
+            }
             let evaluated = self.inner.stitch_at(prompt, Some(anchor), seam, end)?;
             self.restored();
             SAVED.fetch_add(
@@ -446,6 +467,7 @@ impl Engine for Nano {
         self.inner.tokens().len()
     }
     fn reset(&mut self) {
+        self.hot.truncate(0);
         self.inner.reset();
         self.sam.reset();
         self.episodes.rebuild(self.inner.tokens());
@@ -476,6 +498,30 @@ impl Engine for Nano {
         self.episodes.commit(self.inner.tokens(), self.n_past() - 1);
         Ok(true)
     }
+    fn hot_enabled(&self) -> bool {
+        self.hot.enabled()
+    }
+    fn capture_hot(&mut self) -> Result<()> {
+        if self.hot.prepare(self.n_past(), self.inner.snapshot_bytes()) {
+            self.hot.put(self.inner.snapshot());
+        }
+        Ok(())
+    }
+    fn hot_position(&self, prefix: &[u32]) -> usize {
+        self.hot.nearest(prefix)
+    }
+    fn restore_turn(&mut self, prefix: &[u32], _ordinary: usize) -> Result<()> {
+        let point = self
+            .hot
+            .take(prefix)
+            .ok_or_else(|| EngineError("missing Nano turn checkpoint".into()))?;
+        self.inner.restore(&point).map_err(EngineError)?;
+        self.hot.put(point);
+        self.sam.rewind(prefix.len());
+        self.episodes.rebuild(self.inner.tokens());
+        self.logits.clear();
+        Ok(())
+    }
     fn snapshot(&mut self) -> Result<Self::Snapshot> {
         Ok(NanoPoint(Point::Raw(self.inner.snapshot())))
     }
@@ -488,6 +534,7 @@ impl Engine for Nano {
             }
         }
         .map_err(EngineError)?;
+        self.hot.truncate(self.n_past());
         self.sam.rewind(self.inner.tokens().len());
         self.episodes.rebuild(self.inner.tokens());
         Ok(())
@@ -529,6 +576,7 @@ impl Engine for Nano {
         self.inner.save_rows(a, b, w).map_err(EngineError)
     }
     fn kv_rows_load(&mut self, a: usize, b: usize, r: &mut dyn std::io::Read) -> Result<()> {
+        self.hot.truncate(0);
         self.inner.load_rows(a, b, r).map_err(EngineError)
     }
     fn snap_save(&mut self, s: &Self::Snapshot, w: &mut dyn std::io::Write) -> Result<()> {
@@ -567,6 +615,9 @@ impl Engine for Nano {
     }
     fn spec_set_depth(&mut self, depth: usize) {
         self.depth = depth.min(self.max_depth)
+    }
+    fn spec_times(&self) -> (f64, f64) {
+        self.inner.spec_times()
     }
     fn spec_counters(&self) -> (u64, u64) {
         self.inner.counters()
@@ -1411,7 +1462,7 @@ fn hypic_live_worker() {
     p.first_user = Some(256);
     p.msg_starts = vec![256, 321];
     let model = nemoexp::mini_stitch_engine();
-    let run = |mode: &str, replacement: u32| {
+    let run = |mode: &str, replacement: &[u32]| {
         // Serialized checkpoints include the file identity. Use independent
         // sessions on the same model for the byte-for-byte comparison.
         let mut w = Worker::new(Nano::fixture(model.shared().new_session().unwrap()), 8);
@@ -1423,7 +1474,7 @@ fn hypic_live_worker() {
         let mut prompt = vec![3; 1281];
         prompt[256] = 1;
         w.generate(&tok, &prompt, &p, &mut |_| true).unwrap();
-        prompt[256] = replacement;
+        prompt.splice(256..257, replacement.iter().copied());
         let result = w.generate(&tok, &prompt, &p, &mut |_| true).unwrap();
         assert_eq!(w.engine.inner.tokens(), prompt);
         let mut bytes = vec![];
@@ -1443,18 +1494,95 @@ fn hypic_live_worker() {
             result.timings.prompt_n,
         )
     };
-    let on = run("1", 2);
+    let on = run("1", &[2]);
     assert_eq!(on.3, "hypic");
-    let off = run("off", 2);
+    let off = run("off", &[2]);
     assert_ne!(off.3, "hypic");
     eprintln!("Nano replay rows on={} off={}", on.4, off.4);
     assert_eq!((on.4, off.4), (65, 1025));
     assert_eq!(on.0, off.0);
     assert!(on.1 == off.1);
     assert_eq!(on.2, off.2);
-    let drift = run("on", 4);
-    assert_ne!(drift.3, "hypic");
-    let reference = run("off", 4);
-    assert!(drift.1 == reference.1);
-    assert_eq!(drift.2, reference.2);
+    for replacement in [&[4][..], &[], &[2, 2]] {
+        let drift = run("on", replacement);
+        assert_ne!(drift.3, "hypic");
+        let reference = run("off", replacement);
+        assert_eq!(drift.0, reference.0);
+        assert!(drift.1 == reference.1);
+        assert_eq!(drift.2, reference.2);
+        assert_eq!(drift.4, reference.4);
+    }
+}
+
+#[test]
+fn hot_rewind_nano() {
+    let mut nano = Nano::fixture(nemoexp::mini_engine());
+    nano.hot = crate::hot_session::HotSessionPool::new(1 << 20);
+    let mut cache = crate::cache::PrefixCache::new(0);
+    let prefix = [1, 2, 3, 4, 5, 6, 7, 8];
+    let edit = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+    let bits = |x: &[f32]| x.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+    let expected = bits(nano.prefill(&edit).unwrap());
+    let mut state = vec![];
+    nano.save_state(&mut state).unwrap();
+    nano.reset();
+    nano.prefill(&prefix).unwrap();
+    cache.appended(&prefix);
+    nano.capture_hot().unwrap();
+    assert_eq!(nano.hot_position(&edit), 8);
+    let mut checkpoint = vec![];
+    nano.snap_save_live(&mut checkpoint).unwrap();
+    let mut times = vec![];
+    for _ in 0..17 {
+        nano.prefill(&[11, 12]).unwrap();
+        cache.appended(&[11, 12]);
+        let start = std::time::Instant::now();
+        assert_eq!(cache.prepare(&mut nano, &edit, true).unwrap(), prefix.len());
+        times.push(start.elapsed());
+        let mut got = vec![];
+        nano.snap_save_live(&mut got).unwrap();
+        assert!(got == checkpoint);
+    }
+    times.sort();
+    eprintln!("Nano mini median={:?} max={:?}", times[8], times[16]);
+    assert!(times[8] < std::time::Duration::from_millis(1));
+    assert_eq!(bits(nano.prefill(&edit[8..]).unwrap()), expected);
+    let mut actual = vec![];
+    nano.save_state(&mut actual).unwrap();
+    assert!(actual == state);
+    nano.reset();
+    assert_eq!(nano.hot_position(&edit), 0);
+}
+
+#[test]
+fn hot_rewind_cancel_retry_and_edit() {
+    use crate::generate::{GenError, Worker};
+    let mut nano = Nano::fixture(nemoexp::mini_engine());
+    nano.hot = crate::hot_session::HotSessionPool::new(1 << 20);
+    let mut worker = Worker::new(nano, 0);
+    worker.msg_split = true;
+    let tok = crate::tests_hotfix::synthetic_tokenizer();
+    let mut p = crate::tests::greedy();
+    p.n_predict = 6;
+    p.ignore_eos = true;
+    p.spec_depth = Some(0);
+    p.msg_starts = vec![0, 8];
+    p.user_starts = vec![8];
+    p.first_user = Some(8);
+    p.cache_prompt = true;
+    let mut prompt = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+    assert!(matches!(
+        worker.generate(&tok, &prompt, &p, &mut |r| r.n_decoded < 3),
+        Err(GenError::Cancelled)
+    ));
+    assert_eq!(worker.engine.hot_position(&prompt), 12);
+    let retry = worker.generate(&tok, &prompt, &p, &mut |_| true).unwrap();
+    assert_eq!(retry.timings.cache_n, 12);
+    prompt[8] = 4;
+    assert_eq!(worker.engine.hot_position(&prompt), 8);
+    let branch = worker.generate(&tok, &prompt, &p, &mut |_| true).unwrap();
+    assert_eq!(branch.timings.cache_n, 8);
+    p.cache_prompt = false;
+    let plain = worker.generate(&tok, &prompt, &p, &mut |_| true).unwrap();
+    assert_eq!(plain.tokens, branch.tokens);
 }

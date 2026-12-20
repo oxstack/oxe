@@ -252,6 +252,19 @@ static void fg_mtp_ctx_free(fg_ctx * c) {
     c->k_l[il] = c->v_l[il] = c->ik_l[il] = c->ik_tail[il] = c->pk_l[il] = nullptr;
 }
 
+#ifdef FG_WAVE3
+#include "mtp_q45.h"
+
+static int mtp_q45_mode(ggml_type type, ggml_vec_dot_t dot) {
+    if (type == GGML_TYPE_Q5_K) {
+        static const int q5 = mtp_q45_probe(dot, true);
+        return q5;
+    }
+    static const int q4 = mtp_q45_probe(dot, false);
+    return q4;
+}
+#endif
+
 static size_t fg_mtp_release_prefill_scratch(fg_ctx * c) {
     if (!c || !c->mtp || !c->mtp->galloc) return 0;
     const size_t sz = ggml_gallocr_get_buffer_size(c->mtp->galloc, 0);
@@ -317,6 +330,21 @@ void mm_cols_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     }
     const int64_t r0 = M * ith / nth, r1 = M * (ith + 1) / nth;
     const auto * c = static_cast<const fg_ctx *>(ud);
+#ifdef FG_WAVE3
+    // Only full raw rows. Sparse heads below must leave unselected logits alone.
+    if ((w->type == GGML_TYPE_Q4_K || w->type == GGML_TYPE_Q5_K) &&
+        vdt == GGML_TYPE_Q8_K && n >= 2 && n <= 8 && K > 0 && K % 256 == 0 &&
+        (!c || (int64_t)c->head_rows.size() != n) && !fg_is_repacked(w) && fg_wave3_enabled()) {
+        const int mode = mtp_q45_mode(w->type, vec_dot);
+        if (mode >= 0) {
+            for (int64_t r = r0; r < r1; ++r) {
+                fg_mtp_q45((const char *) w->data + r * w->nb[1], cols, stride,
+                           (float *) dst->data + r, dst->nb[1], K / 256, n, mode);
+            }
+            return;
+        }
+    }
+#endif
     if (c && (int64_t)c->head_rows.size() == n) {
         for (int64_t i = 0; i < n; ++i) {
             const auto & ids = c->head_rows[i];
@@ -2114,7 +2142,7 @@ int fg_selftest_mtp(int nth) {
     ggml_tensor * xin = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, W);
     for (int64_t i = 0; i < K * W; ++i) ((float *) xin->data)[i] = rnd() * 2.0f;
     const ggml_type types[] = {GGML_TYPE_F32, GGML_TYPE_BF16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_Q5_0, GGML_TYPE_Q6_K,
-                               GGML_TYPE_Q3_K, GGML_TYPE_Q4_0};
+                               GGML_TYPE_Q3_K, GGML_TYPE_Q4_0, GGML_TYPE_Q5_K};
     for (ggml_type ty : types) {
         std::vector<float> wf(K * M);
         for (auto & v : wf) v = rnd() * 0.05f;
