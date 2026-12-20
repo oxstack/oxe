@@ -10020,7 +10020,9 @@ impl DsparkGuard {
         self.cal_plain_pending = false;
     }
 
-    fn observe_horizon_miss(&mut self, missed: bool) {
+    /// Track consecutive anchor-only neural/hybrid rounds for the independent
+    /// horizon bypass controller without touching timing or EWMA calibration.
+    pub fn observe_horizon_miss(&mut self, missed: bool) {
         self.misses = if missed { self.misses + 1 } else { 0 };
         if self.misses == 3 {
             self.skip = 3;

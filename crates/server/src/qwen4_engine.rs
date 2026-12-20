@@ -320,7 +320,11 @@ impl Qwen4SpecCost {
         path: &[i32],
         active: usize,
     ) -> bool {
-        if !used_neural || used_hybrid {
+        if !used_neural {
+            return false;
+        }
+        if used_hybrid {
+            guard.observe_horizon_miss(path.len() == 1);
             return false;
         }
         if parents.len() >= 2 {
@@ -10426,12 +10430,49 @@ mod tests {
 
     #[test]
     fn qwen4_grafted_hybrid_skips_neural_feedback() {
+        use model::dflash::GuardDecision;
+
         let mut cost = Qwen4SpecCost::new();
         let mut guard = model::dflash::DsparkGuard::for_load(true, true);
         let parents = [-1, 0, 1, 2, 3];
         let surv = [1., 0.5, 0.25, 0.125, 0.0625];
         let path = [0, 1, 2, 3, 4];
         let initial = cost.calibration_factor(true);
+
+        // Two anchor-only hybrid rounds followed by a productive hybrid round
+        // must reset the horizon miss streak instead of triggering bypass.
+        for committed in [1, 1, 5, 1, 1] {
+            assert!(!cost.observe_neural_round(
+                &mut guard,
+                true,
+                true,
+                500.,
+                &parents,
+                &surv,
+                &surv,
+                &path[..committed],
+                5,
+            ));
+            assert_eq!(guard.decide_horizon(), GuardDecision::RunNeural);
+        }
+        // A third consecutive anchor-only hybrid round triggers the 3-round
+        // horizon bypass while still excluding timing and acceptance feedback.
+        assert!(!cost.observe_neural_round(
+            &mut guard,
+            true,
+            true,
+            500.,
+            &parents,
+            &surv,
+            &surv,
+            &path[..1],
+            5,
+        ));
+        for _ in 0..3 {
+            assert_eq!(guard.decide_horizon(), GuardDecision::Cooldown);
+        }
+        assert_eq!(guard.decide_horizon(), GuardDecision::RunNeural);
+
         for committed in [1, 5] {
             for _ in 0..16 {
                 cost.observe_neural_round(
