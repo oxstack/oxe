@@ -13,6 +13,45 @@ impl ModelRoute<'_> {
     pub fn strict_text(&self) -> bool {
         !self.base_id.is_empty() && self.mode == "strict" && self.kind == "text"
     }
+
+    /// Text routes directly selectable by coding agents (`strict` and `fast`).
+    pub fn selectable_text(&self) -> bool {
+        !self.base_id.is_empty() && matches!(self.mode, "strict" | "fast") && self.kind == "text"
+    }
+}
+
+#[test]
+fn selectable_text_allows_strict_and_fast_only() {
+    assert!(ModelRoute {
+        base_id: "nano",
+        mode: "strict",
+        kind: "text",
+    }
+    .selectable_text());
+    assert!(ModelRoute {
+        base_id: "nano",
+        mode: "fast",
+        kind: "text",
+    }
+    .selectable_text());
+    assert!(!ModelRoute {
+        base_id: "nano",
+        mode: "turbo",
+        kind: "text",
+    }
+    .selectable_text());
+    assert!(!ModelRoute {
+        base_id: "art",
+        mode: "fast",
+        kind: "image",
+    }
+    .selectable_text());
+    assert!(!ModelRoute {
+        base_id: "voice",
+        mode: "strict",
+        kind: "audio",
+    }
+    .selectable_text());
 }
 
 #[derive(Debug, Serialize)]

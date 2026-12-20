@@ -547,6 +547,9 @@ async fn handle(
         (&Method::GET, "/v1/models") | (&Method::GET, "/models") => {
             let mut catalog = host.models_body();
             catalog["recommended"] = json!(host.recommended());
+            if server::responses::has_client_version(request.uri().query().unwrap_or("")) {
+                catalog["models"] = json!(host.codex_models());
+            }
             json_response(StatusCode::OK, catalog)
         }
         (&Method::POST, "/v1/images/generations" | "/v1/images/edits")
@@ -2724,6 +2727,28 @@ impl Host {
             "text_models":text,"image_models":images,"audio_models":audio}})
     }
 
+    fn codex_models(&self) -> Vec<Value> {
+        let mut out = Vec::new();
+        let mut priority = 0usize;
+        for (id, model) in &self.cfg.models {
+            if model.audio_kind().is_some() || model.image() {
+                continue;
+            }
+            let has_fast_tier = model.resolved_fast_alias(id).is_some();
+            for (alias, mode) in model.routes(id) {
+                out.push(server::responses::codex_model_info(
+                    &alias,
+                    mode,
+                    u64::from(model.context_window),
+                    priority,
+                    mode == "strict" && has_fast_tier,
+                ));
+                priority += 1;
+            }
+        }
+        out
+    }
+
     fn models_body(&self) -> Value {
         let mut data = Vec::with_capacity(self.routes.len());
         let row = |id: &str, model: &ModelConfig| {
@@ -3544,6 +3569,14 @@ fn prepare_model(
         }) {
             arguments.extend(["--fast-alias".into(), fa.into()]);
         }
+    } else if !model.image()
+        && !arguments.iter().any(|word| {
+            word == "--fast-alias"
+                || word.to_string_lossy().starts_with("--fast-alias=")
+                || word == "--no-fast-alias"
+        })
+    {
+        arguments.push("--no-fast-alias".into());
     }
     if model.image() && !model.fast_mode {
         arguments.push("--image-strict-default".into());
@@ -4258,6 +4291,21 @@ margin_bytes = 1
                 .any(|w| w[0] == "--fast-alias" && w[1] == "demo:fast"),
             "missing --fast-alias demo:fast in {args:?}"
         );
+
+        let codex = host.codex_models();
+        assert_eq!(codex.len(), 2);
+        assert_eq!(codex[0]["slug"], "demo");
+        assert_eq!(codex[0]["visibility"], "list");
+        assert_eq!(codex[0]["context_window"], 4096);
+        assert_eq!(
+            codex[0]["additional_speed_tiers"],
+            serde_json::json!(["fast"])
+        );
+        assert_eq!(codex[0]["service_tiers"][0]["id"], "priority");
+        assert_eq!(codex[1]["slug"], "demo:fast");
+        assert_eq!(codex[1]["display_name"], "demo:fast (Fast)");
+        assert_eq!(codex[1]["visibility"], "list");
+        assert_eq!(codex[1]["priority"], 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

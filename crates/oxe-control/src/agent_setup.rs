@@ -68,6 +68,8 @@ pub struct Options {
     pub mcp: bool,
     #[serde(default)]
     pub mcp_command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fast_model: Option<String>,
 }
 impl Default for Options {
     fn default() -> Self {
@@ -76,6 +78,7 @@ impl Default for Options {
             model: "qwen4".into(),
             mcp: true,
             mcp_command: None,
+            fast_model: None,
         }
     }
 }
@@ -117,6 +120,13 @@ fn specs(agent: Agent, o: &Options) -> Result<Vec<Spec>> {
     let model = select(&[&o.model], Some(&o.model), None)?;
     let command = o.mcp_command.as_deref().unwrap_or("oxe");
     let mut server = json!({"command":command,"args":["mcp","--endpoint",base]});
+    let fast_model = match o.fast_model.as_deref() {
+        Some(fast) => {
+            let valid = select(&[fast], Some(fast), None)?;
+            (valid != model).then(|| valid.to_string())
+        }
+        None => None,
+    };
     let mut add = match agent {
         Agent::ClaudeCode => {
             json!({"env":{"ANTHROPIC_BASE_URL":base,"ANTHROPIC_API_KEY":"oxe-local","ANTHROPIC_MODEL":model}})
@@ -126,10 +136,23 @@ fn specs(agent: Agent, o: &Options) -> Result<Vec<Spec>> {
         }
         Agent::Cursor => json!({}),
         Agent::Opencode => {
-            json!({"provider":{"oxe":{"npm":"@ai-sdk/openai-compatible","name":"OXE","options":{"baseURL":api,"apiKey":"oxe-local"},"models":{(model):{"name":model}}}}})
+            let mut models = serde_json::Map::new();
+            models.insert(model.to_string(), json!({"name": model}));
+            if let Some(fast) = &fast_model {
+                models.insert(fast.clone(), json!({"name": format!("{fast} (Fast)")}));
+            }
+            json!({"provider":{"oxe":{"npm":"@ai-sdk/openai-compatible","name":"OXE","options":{"baseURL":api,"apiKey":"oxe-local"},"models":models}}})
         }
         Agent::Continue => {
-            json!({"models":[{"name":"OXE","provider":"openai","model":model,"apiBase":api,"apiKey":"oxe-local"}]})
+            let mut entries = vec![
+                json!({"name":"OXE","provider":"openai","model":model,"apiBase":api,"apiKey":"oxe-local"}),
+            ];
+            if let Some(fast) = &fast_model {
+                entries.push(
+                    json!({"name":"OXE (Fast)","provider":"openai","model":fast,"apiBase":api,"apiKey":"oxe-local"}),
+                );
+            }
+            json!({"models": entries})
         }
     };
     let mut files = vec![];
@@ -368,7 +391,10 @@ fn continue_yaml(raw: &str, add: &Value, expected: &Value, action: Action) -> Re
                 if value.is_string() {
                     candidate.push_str(&format!(" {value}{newline}"));
                 } else {
-                    candidate.push_str(&format!("{newline}  - {}{newline}", value[0]));
+                    for elem in value.as_array().ok_or(INVALID)? {
+                        candidate.push_str(&format!("{newline}  - {elem}"));
+                    }
+                    candidate.push_str(newline);
                 }
             }
             continue;
@@ -381,15 +407,20 @@ fn continue_yaml(raw: &str, add: &Value, expected: &Value, action: Action) -> Re
             }
             continue;
         }
-        let item = format!("- {}", value[0]);
+        let items: Vec<String> = value
+            .as_array()
+            .ok_or(INVALID)?
+            .iter()
+            .map(|elem| format!("- {elem}"))
+            .collect();
         let mut indent = None;
-        let mut owned = None;
+        let mut owned = Vec::new();
         for row in lines {
             let text = row.trim_start();
             if text.starts_with("- ") {
                 indent.get_or_insert(row.len() - text.len());
-                if text.trim_end() == item {
-                    owned = Some(end..end + row.len());
+                if items.iter().any(|item| text.trim_end() == item) {
+                    owned.push(end..end + row.len());
                 }
             } else if text == row && !text.starts_with('#') {
                 break;
@@ -399,16 +430,20 @@ fn continue_yaml(raw: &str, add: &Value, expected: &Value, action: Action) -> Re
         if action == Action::Install {
             let rest = line[header.len()..].trim_start();
             let empty = rest.starts_with("[]").then_some(header_end - rest.len());
-            candidate.insert_str(
-                end,
-                &format!("{}{item}{newline}", " ".repeat(indent.unwrap_or(2))),
-            );
+            let pad = " ".repeat(indent.unwrap_or(2));
+            let mut block = String::new();
+            for item in &items {
+                block.push_str(&format!("{pad}{item}{newline}"));
+            }
+            candidate.insert_str(end, &block);
             if let Some(pos) = empty {
                 candidate.replace_range(pos..pos + 2, "");
             }
-        } else if let Some(range) = owned {
+        } else if !owned.is_empty() {
             let remove_header = expected.get(key).is_none() && line.trim() == header;
-            candidate.replace_range(range, "");
+            for range in owned.into_iter().rev() {
+                candidate.replace_range(range, "");
+            }
             if remove_header {
                 candidate.replace_range(start..header_end, "");
             } else if expected[key] == json!([]) {
@@ -531,6 +566,36 @@ impl Transaction {
         Ok(self.report)
     }
 }
+fn normalize_spec(a: Agent, options: &Options, before: &str, spec: &mut Spec) -> Result<()> {
+    if a == Agent::Continue && empty_yaml(before) {
+        spec.add["name"] = json!("Local Config");
+        spec.add["version"] = json!("1.0.0");
+        spec.add["schema"] = json!("v1");
+    }
+    // Keep existing V1 providers in their native schema. New files use V2.
+    if a == Agent::Opencode {
+        let original = parse(before, false)?;
+        if original.get("provider").is_none()
+            && !original["mcp"]
+                .as_object()
+                .is_some_and(|m| !m.is_empty() && !m.contains_key("servers"))
+        {
+            let legacy = spec
+                .add
+                .as_object_mut()
+                .unwrap()
+                .remove("provider")
+                .unwrap();
+            let provider = &legacy["oxe"];
+            spec.add["providers"] = json!({"oxe":{"package":"aisdk:@ai-sdk/openai-compatible","name":"OXE","settings":provider["options"],"models":provider["models"]}});
+            if options.mcp {
+                spec.add["mcp"] = json!({"servers":spec.add["mcp"]});
+            }
+        }
+    }
+    Ok(())
+}
+
 fn prepare(dir: &Path, a: Agent, requested: Option<&Options>, remove: bool) -> Result<Transaction> {
     let path = marker(dir, a);
     let raw = read(&path)?;
@@ -573,32 +638,7 @@ fn prepare(dir: &Path, a: Agent, requested: Option<&Options>, remove: bool) -> R
         let before = snapshot
             .as_ref()
             .map_or(current, |s| s.originals[i].as_deref().unwrap_or_default());
-        if a == Agent::Continue && empty_yaml(before) {
-            spec.add["name"] = json!("Local Config");
-            spec.add["version"] = json!("1.0.0");
-            spec.add["schema"] = json!("v1");
-        }
-        // Keep existing V1 providers in their native schema. New files use V2.
-        if a == Agent::Opencode {
-            let original = parse(before, false)?;
-            if original.get("provider").is_none()
-                && !original["mcp"]
-                    .as_object()
-                    .is_some_and(|m| !m.is_empty() && !m.contains_key("servers"))
-            {
-                let legacy = spec
-                    .add
-                    .as_object_mut()
-                    .unwrap()
-                    .remove("provider")
-                    .unwrap();
-                let provider = &legacy["oxe"];
-                spec.add["providers"] = json!({"oxe":{"package":"aisdk:@ai-sdk/openai-compatible","name":"OXE","settings":provider["options"],"models":provider["models"]}});
-                if options.mcp {
-                    spec.add["mcp"] = json!({"servers":spec.add["mcp"]});
-                }
-            }
-        }
+        normalize_spec(a, &options, before, &mut spec)?;
         let new = if let Some(s) = &snapshot {
             let prior = &s.originals[i];
             if !remove {
@@ -1073,5 +1113,100 @@ mod tests {
         assert!(tx.commit().is_err());
         assert!(!dir.path().join(Agent::ClaudeCode.path()).exists());
         assert!(!marker(dir.path(), Agent::ClaudeCode).exists());
+    }
+
+    #[test]
+    fn opencode_and_continue_register_configured_fast_route_only() {
+        let dual = Options {
+            model: "nemochonk-nano-95b".into(),
+            fast_model: Some("nemochonk-nano-95b:fast".into()),
+            ..Default::default()
+        };
+        let oc = specs(Agent::Opencode, &dual).unwrap().remove(0);
+        let oc_models = oc.add["provider"]["oxe"]["models"].as_object().unwrap();
+        assert!(oc_models.contains_key("nemochonk-nano-95b"));
+        assert!(oc_models.contains_key("nemochonk-nano-95b:fast"));
+
+        let cont = specs(Agent::Continue, &dual).unwrap().remove(0);
+        let cont_models = cont.add["models"].as_array().unwrap();
+        assert_eq!(cont_models.len(), 2);
+        assert_eq!(cont_models[0]["model"], "nemochonk-nano-95b");
+        assert_eq!(cont_models[1]["model"], "nemochonk-nano-95b:fast");
+        assert_ne!(cont_models[0]["name"], cont_models[1]["name"]);
+
+        // Custom fast_alias is honored verbatim.
+        let custom = Options {
+            model: "nemochonk-nano-95b".into(),
+            fast_model: Some("nano-quick".into()),
+            ..Default::default()
+        };
+        let oc_c = specs(Agent::Opencode, &custom).unwrap().remove(0);
+        assert!(oc_c.add["provider"]["oxe"]["models"]
+            .as_object()
+            .unwrap()
+            .contains_key("nano-quick"));
+
+        // When fast_model is None (e.g. fast_mode = false), only the base model is registered.
+        let strict_only = Options {
+            model: "nemochonk-nano-95b".into(),
+            fast_model: None,
+            ..Default::default()
+        };
+        let oc_s = specs(Agent::Opencode, &strict_only).unwrap().remove(0);
+        assert_eq!(
+            oc_s.add["provider"]["oxe"]["models"]
+                .as_object()
+                .unwrap()
+                .len(),
+            1
+        );
+        let cont_s = specs(Agent::Continue, &strict_only).unwrap().remove(0);
+        assert_eq!(cont_s.add["models"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn legacy_snapshot_uninstalls_and_edited_dual_continue_reports_conflict() {
+        // 1) Legacy pre-fast JSON snapshots (no fast_model key) still check & uninstall cleanly.
+        for agent in [Agent::Opencode, Agent::Continue] {
+            let dir = tempfile::tempdir().unwrap();
+            let legacy_opts = Options {
+                model: "qwen4".into(),
+                fast_model: None,
+                ..Default::default()
+            };
+            let tx = prepare(dir.path(), agent, Some(&legacy_opts), false).unwrap();
+            tx.commit().unwrap();
+            let snap_path = marker(dir.path(), agent);
+            // Strip fast_model if present to simulate an older snapshot schema.
+            let raw = fs::read_to_string(&snap_path).unwrap();
+            assert!(!raw.contains("fast_model"));
+
+            let check_tx = prepare(dir.path(), agent, None, false).unwrap();
+            assert!(check_tx.updates.is_empty());
+
+            let rm_tx = prepare(dir.path(), agent, None, true).unwrap();
+            rm_tx.commit().unwrap();
+            assert!(!dir.path().join(agent.path()).exists());
+            assert!(!snap_path.exists());
+        }
+
+        // 2) Editing apiBase on the managed OXE (Fast) entry of a dual-model Continue install
+        // must fail both --check and --uninstall rather than downgrading to a single-model check.
+        let dir = tempfile::tempdir().unwrap();
+        let dual_opts = Options {
+            model: "qwen4".into(),
+            fast_model: Some("qwen4:fast".into()),
+            ..Default::default()
+        };
+        let tx = prepare(dir.path(), Agent::Continue, Some(&dual_opts), false).unwrap();
+        tx.commit().unwrap();
+        let target = dir.path().join(Agent::Continue.path());
+        let text = fs::read_to_string(&target).unwrap();
+        let edited = text.replacen("qwen4:fast", "qwen4:tampered", 1);
+        assert_ne!(text, edited);
+        fs::write(&target, edited).unwrap();
+
+        assert!(prepare(dir.path(), Agent::Continue, None, false).is_err());
+        assert!(prepare(dir.path(), Agent::Continue, None, true).is_err());
     }
 }
