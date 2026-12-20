@@ -122,26 +122,23 @@ nemo_q5_1:
     fcvtl v24.4s, v24.4h
     ldp q16, q17, [x0], #32
     ldp q18, q19, [x0], #32
+    // SRI inserts the high nibble into its sign mask before BIF overwrites the source.
     cmtst v26.16b, v25.16b, v4.16b
-    ushr v20.16b, v16.16b, #4
+    cmtst v20.16b, v25.16b, v28.16b
+    sri v20.16b, v16.16b, #4
     bif v16.16b, v26.16b, v31.16b
-    cmtst v26.16b, v25.16b, v28.16b
-    bif v20.16b, v26.16b, v31.16b
     cmtst v26.16b, v25.16b, v5.16b
-    ushr v21.16b, v17.16b, #4
+    cmtst v21.16b, v25.16b, v29.16b
+    sri v21.16b, v17.16b, #4
     bif v17.16b, v26.16b, v31.16b
-    cmtst v26.16b, v25.16b, v29.16b
-    bif v21.16b, v26.16b, v31.16b
     cmtst v26.16b, v25.16b, v6.16b
-    ushr v22.16b, v18.16b, #4
+    cmtst v22.16b, v25.16b, v2.16b
+    sri v22.16b, v18.16b, #4
     bif v18.16b, v26.16b, v31.16b
-    cmtst v26.16b, v25.16b, v2.16b
-    bif v22.16b, v26.16b, v31.16b
     cmtst v26.16b, v25.16b, v7.16b
-    ushr v23.16b, v19.16b, #4
+    cmlt v23.16b, v25.16b, #0
+    sri v23.16b, v19.16b, #4
     bif v19.16b, v26.16b, v31.16b
-    cmlt v26.16b, v25.16b, #0
-    bif v23.16b, v26.16b, v31.16b
     accumulate x6, v0
     subs x3, x3, #1
     b.ne 1b

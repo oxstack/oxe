@@ -882,9 +882,9 @@ fn kv_reservations_and_growth() {
     let ctx = 131072;
     let fixed = weights::slots(0, weights::initial(ctx, false), 32 << 30);
     let lazy = weights::slots(0, weights::initial(ctx, true), 32 << 30);
-    // Lazy reservation defers 120 Ki positions, including nine FP32 indexes.
-    assert_eq!(KV_BYTES, 16_640);
-    assert_eq!(lazy - fixed, 612);
+    // Lazy reservation defers 120 Ki positions with only FP16 index storage.
+    assert_eq!(KV_BYTES, 12_032);
+    assert_eq!(lazy - fixed, 442);
     assert_eq!(weights::initial(32, true), 32);
     let dir = tempfile::tempdir().unwrap();
     write_st(dir.path(), fixtures().0);
@@ -1937,20 +1937,16 @@ fn checkpoint_growth_and_segment_boundaries() {
     fresh.load_state(&mut bytes.as_slice(), n).unwrap();
     assert_eq!(shared.lock().unwrap().charged, charged + KV_BYTES);
     assert_eq!(checkpoint(&fresh), bytes);
-    // Overwrite an already converted suffix. The MTP layer lags by one.
-    for kv in &mut fresh.graph.kv {
-        kv.decode_index.extend(kv.index.iter().map(|v| v.to_f32()));
-    }
     let mut suffix = Vec::new();
     e.save_rows(256, n, &mut suffix).unwrap();
     fresh.load_rows(256, n, &mut suffix.as_slice()).unwrap();
     for (i, kv) in fresh.graph.kv.iter().enumerate() {
         if !kv.is_empty() {
-            assert_eq!(kv.decode_index.len(), (256 - usize::from(i == 40)) * S.idx);
+            assert_eq!(kv.index.len(), (n - usize::from(i == 40)) * S.idx);
         }
     }
     fresh.reset();
-    assert!(fresh.graph.kv.iter().all(|k| k.decode_index.is_empty()));
+    assert!(fresh.graph.kv.iter().all(|k| k.index.is_empty()));
     let mut snap = Vec::new();
     e.save_live_snapshot(&mut snap).unwrap();
     for (a, b) in [(0, 1), (1, 256), (256, n)] {
@@ -3402,13 +3398,43 @@ fn subset_head_matches_full_bits_and_ties() {
             let expected = [&full[..4], &full[12..]].concat();
             assert_eq!(bits(&scratch.scores), bits(&expected), "{mode:?}");
             let i = winner(&expected);
-            let got = list.argmax_subset(head, &x[0]).unwrap();
+            let (got, mass) = list.argmax_subset(head, &x[0]).unwrap();
+            assert_eq!(mass.to_bits(), draft_winner(&expected).1.to_bits());
             assert_eq!(got, if i < 4 { i } else { i + 8 });
             if scale == 0. {
                 assert_eq!(got, 0);
             }
         }
     }
+}
+
+#[test]
+fn copy_miss_then_flat_shortlist_matches_serial() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut tensors, _) = fixtures();
+    tensors.get_mut("output.weight").unwrap().2.fill(0);
+    write_st(dir.path(), tensors);
+    let mut spec = model(dir.path(), 464, Q45Had);
+    let mut plain = spec.shared().new_session().unwrap();
+    enable_mini_shortlist(&mut spec);
+    spec.draft_conf = None;
+    let prompt = [1, 2, 3];
+    assert_eq!(
+        bits(&spec.prefill(&prompt).unwrap()),
+        bits(&plain.prefill(&prompt).unwrap())
+    );
+    // Reject a copied edge. The first neural burst still gets a probe,
+    // then its uniform 1/8 probability vetoes even the first draft.
+    for copy in [&[1; 7][..], &[]] {
+        let (extra, rows) = spec.burst(0, copy, 7).unwrap();
+        assert!(extra.is_empty());
+        assert_eq!(rows.len(), 1);
+        assert_eq!(bits(&rows[0]), bits(&plain.decode(0).unwrap()));
+        assert!(spec.graph.kv == plain.graph.kv);
+        assert!(spec.bank == plain.bank);
+    }
+    assert_eq!(spec.graph.stats.mtp_draft_vocab_rows, 8);
+    assert_eq!(spec.graph.stats.vetoed, [1, 0, 0, 0, 0, 0, 0]);
 }
 
 #[test]
