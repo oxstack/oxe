@@ -144,6 +144,13 @@ fn default_qwen4_thread_tiers_from(
     if total_cpus == 12 {
         return (8, 8, 8);
     }
+    // Leave two cores for the OS and FastRPC on homogeneous X Plus.
+    // On oscar-mini (6455b5f6, 198/256 resident), (6, 6, 6) vs (6, 8, 8)
+    // raised 4K HMX prefill from 139.62 to 202.58 tok/s and cut wall time
+    // across five workloads from 90.28 to 74.53 s.
+    if total_cpus == 8 {
+        return (6, 6, 6);
+    }
     let batch = total_cpus.clamp(1, 64);
     let dec = if batch > 8 {
         8
@@ -2758,8 +2765,8 @@ mod default_pool_tests {
         let empty =
             std::env::temp_dir().join(format!("oxe-v0515-qwen4-tiers-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&empty);
-        // 8-core homogeneous host (X Plus): dec=6, verify=8 (T>=3), prefill=8.
-        assert_eq!(default_qwen4_thread_tiers_from(8, &empty), (6, 8, 8));
+        // Homogeneous X Plus and X Elite use the same worker count across stages.
+        assert_eq!(default_qwen4_thread_tiers_from(8, &empty), (6, 6, 6));
         assert_eq!(default_qwen4_thread_tiers_from(12, &empty), (8, 8, 8));
         let defaults = super::default_qwen4_threads_from(12, &empty);
         let settings = |decode, batch, env: &[(&str, usize)]| {
