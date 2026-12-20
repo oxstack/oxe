@@ -214,6 +214,21 @@ fn thp_collapse_modes() {
 }
 
 #[test]
+fn qwen4_verify_hmx_modes() {
+    for mode in ["off", "auto", "on"] {
+        let report = check_env(&[("OXE_QWEN4_VERIFY_HMX".into(), mode.into())]);
+        assert!(report.errors.is_empty(), "{mode}");
+        assert_eq!(report.effective["OXE_QWEN4_VERIFY_HMX"]["effective"], mode);
+    }
+    assert_eq!(
+        check_env(&[("OXE_QWEN4_VERIFY_HMX".into(), "maybe".into())])
+            .errors
+            .len(),
+        1
+    );
+}
+
+#[test]
 fn nano_hmx_switches() {
     for (name, valid, invalid) in [
         ("OXE_NEMO_HMX_WIDE_KBLK", ["0", "1"], "2"),

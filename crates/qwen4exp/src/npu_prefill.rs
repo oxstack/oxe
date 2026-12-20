@@ -24,6 +24,30 @@ use oxn::Backend;
 /// Default minimum ubatch width for offloading dense prefill projections to the NPU.
 pub const DEFAULT_MIN_TOKENS: usize = 32;
 
+/// Minimum speculative verify burst width when `OXE_QWEN4_VERIFY_HMX=auto|on`.
+pub const DEFAULT_VERIFY_MIN_TOKENS: usize = 4;
+
+/// Opt-in Qwen4 concurrent Hexagon+Oryon `M=4..31` speculative verify split (`OXE_QWEN4_VERIFY_HMX`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VerifyHmxMode {
+    Off,
+    Auto,
+    On,
+}
+
+pub fn verify_hmx_env_mode() -> VerifyHmxMode {
+    match std::env::var("OXE_QWEN4_VERIFY_HMX")
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "on" | "1" | "true" => VerifyHmxMode::On,
+        "auto" => VerifyHmxMode::Auto,
+        _ => VerifyHmxMode::Off,
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     static TEST_W4A8_MOE_MODE: std::cell::Cell<Option<oxn::wfmt::W4a8MoeMode>> =
@@ -371,10 +395,17 @@ struct PdUsage {
     resmode_releases: AtomicU64,
     lease_depth: AtomicUsize,
     stream_active: AtomicBool,
+    verify_hmx_mode: AtomicU8,
+    stream_capable: AtomicBool,
 }
 
 impl PdUsage {
     fn new(n_sessions: usize) -> Self {
+        let vmode = match verify_hmx_env_mode() {
+            VerifyHmxMode::Off => 0,
+            VerifyHmxMode::Auto => 1,
+            VerifyHmxMode::On => 2,
+        };
         Self {
             #[cfg(test)]
             invocations: AtomicUsize::new(0),
@@ -386,6 +417,8 @@ impl PdUsage {
             resmode_releases: AtomicU64::new(0),
             lease_depth: AtomicUsize::new(0),
             stream_active: AtomicBool::new(false),
+            verify_hmx_mode: AtomicU8::new(vmode),
+            stream_capable: AtomicBool::new(false),
         }
     }
 
@@ -1402,6 +1435,7 @@ struct AsyncSlot {
     // Valid only for the same HC mix and until any subsequent output writer.
     pending_q: Option<(String, NpuOut)>,
     job: Option<AsyncDenseJob>,
+    direct_stream: Option<(usize, NpuOut)>,
     in_flight: bool,
     result: Option<Result<NpuOut, String>>,
     moe_queue: VecDeque<MoeDispatch>,
@@ -2636,6 +2670,10 @@ impl Qwen4NpuPrefill {
         let next_act_buf = (0..act_bufs.len())
             .map(|_| CacheLine(AtomicUsize::new(0)))
             .collect();
+        let stream_capable = ctx.supports_stream();
+        pd_usage
+            .stream_capable
+            .store(stream_capable, Ordering::Release);
         let ctx = Arc::new(Mutex::new(ctx));
         let (async_slot, async_cv, async_done, moe_ready, async_thread) =
             Self::spawn_async_worker(Arc::clone(&ctx));
@@ -3069,7 +3107,81 @@ impl Qwen4NpuPrefill {
         guard.run(down, mid_act)
     }
 
+    fn take_or_wait_async_result(
+        &self,
+        missing_msg: impl FnOnce() -> String,
+    ) -> (Result<NpuOut, String>, u32) {
+        let direct = {
+            let mut s = self
+                .async_slot
+                .lock()
+                .expect("qwen4-npu: async_slot poisoned");
+            if let Some(d) = s.direct_stream.take() {
+                Some(d)
+            } else if let Some(res) = s.result.take() {
+                return (res, 0);
+            } else {
+                None
+            }
+        };
+        if let Some((sess, out)) = direct {
+            let tw = std::time::Instant::now();
+            let wait_res = self
+                .ctx
+                .lock()
+                .map_err(|_| "qwen4-npu: ctx mutex poisoned".to_string())
+                .and_then(|g| g.stream_wait_and_record(sess));
+            let wait_us = tw.elapsed().as_micros().min(1_000_000) as u32;
+            let mut s = self
+                .async_slot
+                .lock()
+                .expect("qwen4-npu: async_slot poisoned");
+            s.in_flight = false;
+            self.async_done.store(true, Ordering::Release);
+            self.async_cv.notify_all();
+            return (wait_res.map(|_| out), wait_us);
+        }
+        let mut s = self
+            .async_slot
+            .lock()
+            .expect("qwen4-npu: async_slot poisoned");
+        let wait_us = if s.result.is_some() {
+            0u32
+        } else {
+            let tw = std::time::Instant::now();
+            while s.result.is_none() {
+                if !s.in_flight && s.job.is_none() {
+                    return (
+                        Err(missing_msg()),
+                        tw.elapsed().as_micros().min(1_000_000) as u32,
+                    );
+                }
+                s = self.async_cv.wait(s).expect("qwen4-npu: async_cv poisoned");
+            }
+            tw.elapsed().as_micros().min(1_000_000) as u32
+        };
+        (s.result.take().expect("result checked Some"), wait_us)
+    }
+
     fn drain_async(&self) {
+        let direct = {
+            let mut s = self
+                .async_slot
+                .lock()
+                .expect("qwen4-npu: async_slot poisoned");
+            s.direct_stream.take()
+        };
+        if let Some((sess, _)) = direct {
+            if let Ok(guard) = self.ctx.lock() {
+                let _ = guard.stream_wait_and_record(sess);
+            }
+            let mut s = self
+                .async_slot
+                .lock()
+                .expect("qwen4-npu: async_slot poisoned");
+            s.in_flight = false;
+            self.async_cv.notify_all();
+        }
         let mut s = self
             .async_slot
             .lock()
@@ -3084,12 +3196,35 @@ impl Qwen4NpuPrefill {
         self.moe_ready.store(0, Ordering::Release);
     }
 
-    /// Enter a re-entrant multi-PD Session-Window HMX Lease scope for one prefill pass.
+    /// True when `OXE_QWEN4_VERIFY_HMX` enables concurrent `M=4..31` HMX+CPU verify split.
+    pub fn verify_hmx_enabled(&self) -> bool {
+        match self.pd_usage.verify_hmx_mode.load(Ordering::Acquire) {
+            2 => true,
+            1 => self.hc_chain_supported && self.pd_usage.stream_capable.load(Ordering::Acquire),
+            _ => false,
+        }
+    }
+
+    /// Minimum verify width for concurrent HMX+CPU verify (`0` when disabled).
+    pub fn verify_hmx_min_tokens(&self) -> usize {
+        if self.verify_hmx_enabled() {
+            DEFAULT_VERIFY_MIN_TOKENS
+        } else {
+            0
+        }
+    }
+
+    /// Enter a re-entrant multi-PD Session-Window HMX Lease scope for one prefill or verify pass.
     /// Dropping the outermost [`PrefillHmxLeaseGuard`] drains async RPCs and releases any held
     /// multi-session `OXN_RES_HOLD` lock back to `OXN_RES_PEROP` (even on early return or error).
     pub fn begin_prefill_lease(&self, tokens: usize) -> PrefillHmxLeaseGuard<'_> {
         let outer = self.pd_usage.lease_depth.fetch_add(1, Ordering::AcqRel) == 0;
-        if outer && tokens >= PREFILL_STREAM_MIN {
+        let min_stream = if self.verify_hmx_enabled() {
+            DEFAULT_VERIFY_MIN_TOKENS
+        } else {
+            PREFILL_STREAM_MIN
+        };
+        if outer && tokens >= min_stream {
             self.pd_usage.stream_active.store(true, Ordering::Release);
             self.ctx
                 .lock()
@@ -4140,6 +4275,10 @@ impl Qwen4NpuPrefill {
             .map(|_| CacheLine(AtomicUsize::new(0)))
             .collect();
         let hc_out_buf = vec![None; act_bufs.len()];
+        let stream_capable = ctx.supports_stream();
+        pd_usage
+            .stream_capable
+            .store(stream_capable, Ordering::Release);
         let ctx = Arc::new(Mutex::new(ctx));
         let (async_slot, async_cv, async_done, moe_ready, async_thread) =
             Self::spawn_async_worker(Arc::clone(&ctx));
@@ -4254,6 +4393,10 @@ impl Qwen4NpuPrefill {
             .map(|_| CacheLine(AtomicUsize::new(0)))
             .collect();
         let hc_out_buf = vec![None; act_bufs.len()];
+        let stream_capable = ctx.supports_stream();
+        pd_usage
+            .stream_capable
+            .store(stream_capable, Ordering::Release);
         let ctx = Arc::new(Mutex::new(ctx));
         let (async_slot, async_cv, async_done, moe_ready, async_thread) =
             Self::spawn_async_worker(Arc::clone(&ctx));
@@ -5516,27 +5659,9 @@ impl Qwen4NpuPrefill {
         nth: usize,
     ) -> Result<c_int, String> {
         if nth <= 1 {
-            let (run_res, wait_us) = {
-                let mut s = self
-                    .async_slot
-                    .lock()
-                    .expect("qwen4-npu: async_slot poisoned");
-                let wait_us = if s.result.is_some() {
-                    0u32
-                } else {
-                    let tw = std::time::Instant::now();
-                    while s.result.is_none() {
-                        if !s.in_flight && s.job.is_none() {
-                            return Err(format!(
-                                "qwen4-npu: wait({name}, o={o}, t={t}) without pending launch"
-                            ));
-                        }
-                        s = self.async_cv.wait(s).expect("qwen4-npu: async_cv poisoned");
-                    }
-                    tw.elapsed().as_micros().min(1_000_000) as u32
-                };
-                (s.result.take().expect("result checked Some"), wait_us)
-            };
+            let (run_res, wait_us) = self.take_or_wait_async_result(|| {
+                format!("qwen4-npu: wait({name}, o={o}, t={t}) without pending launch")
+            });
             let out = run_res?;
             let unpacked = if self.is_interleaved_shexp_gu(name) {
                 Self::unpack_ptr_slice_deinterleaved_swiglu(&out, o, t, y, None)
@@ -5555,27 +5680,10 @@ impl Qwen4NpuPrefill {
         if ith == 0 {
             self.unpack_err.store(false, Ordering::Relaxed);
             self.tile_next.0.store(0, Ordering::Relaxed);
-            let run_res: Result<NpuOut, String> = {
-                let mut s = self
-                    .async_slot
-                    .lock()
-                    .expect("qwen4-npu: async_slot poisoned");
-                if s.result.is_none() {
-                    let tw = std::time::Instant::now();
-                    while s.result.is_none() {
-                        if !s.in_flight && s.job.is_none() {
-                            break;
-                        }
-                        s = self.async_cv.wait(s).expect("qwen4-npu: async_cv poisoned");
-                    }
-                    wait_us = tw.elapsed().as_micros().min(1_000_000) as u32;
-                }
-                s.result.take().unwrap_or_else(|| {
-                    Err(format!(
-                        "qwen4-npu: wait({name}, o={o}, t={t}) without pending launch"
-                    ))
-                })
-            };
+            let (run_res, w_us) = self.take_or_wait_async_result(|| {
+                format!("qwen4-npu: wait({name}, o={o}, t={t}) without pending launch")
+            });
+            wait_us = w_us;
             // SAFETY: only `ith == 0` mutates `mt_slot` before the barrier.
             let st = unsafe { &mut *self.mt_slot.get() };
             match run_res {
@@ -5850,25 +5958,9 @@ impl Qwen4NpuPrefill {
     ) -> Result<c_int, String> {
         if nth <= 1 {
             self.direct_act.invalidate_if_key(xn as usize);
-            let (run_res, wait_us) = {
-                let mut s = self
-                    .async_slot
-                    .lock()
-                    .expect("qwen4-npu: async_slot poisoned");
-                let wait_us = if s.result.is_some() {
-                    0u32
-                } else {
-                    let tw = std::time::Instant::now();
-                    while s.result.is_none() {
-                        if !s.in_flight && s.job.is_none() {
-                            return Err("qwen4-npu: wait_hc_mix without pending launch".into());
-                        }
-                        s = self.async_cv.wait(s).expect("qwen4-npu: async_cv poisoned");
-                    }
-                    tw.elapsed().as_micros().min(1_000_000) as u32
-                };
-                (s.result.take().expect("result checked Some"), wait_us)
-            };
+            let (run_res, wait_us) = self.take_or_wait_async_result(|| {
+                "qwen4-npu: wait_hc_mix without pending launch".into()
+            });
             let out = run_res?;
             let ok = if out.lay.o == embd {
                 Self::unpack_ptr_slice(&out, embd, t, mixed, None)
@@ -5899,25 +5991,10 @@ impl Qwen4NpuPrefill {
             self.direct_act.invalidate_if_key(xn as usize);
             self.unpack_err.store(false, Ordering::Relaxed);
             self.tile_next.0.store(0, Ordering::Relaxed);
-            let run_res: Result<NpuOut, String> = {
-                let mut s = self
-                    .async_slot
-                    .lock()
-                    .expect("qwen4-npu: async_slot poisoned");
-                if s.result.is_none() {
-                    let tw = std::time::Instant::now();
-                    while s.result.is_none() {
-                        if !s.in_flight && s.job.is_none() {
-                            break;
-                        }
-                        s = self.async_cv.wait(s).expect("qwen4-npu: async_cv poisoned");
-                    }
-                    wait_us = tw.elapsed().as_micros().min(1_000_000) as u32;
-                }
-                s.result
-                    .take()
-                    .unwrap_or_else(|| Err("qwen4-npu: wait_hc_mix without pending launch".into()))
-            };
+            let (run_res, w_us) = self.take_or_wait_async_result(|| {
+                "qwen4-npu: wait_hc_mix without pending launch".into()
+            });
+            wait_us = w_us;
             let st = unsafe { &mut *self.mt_slot.get() };
             match run_res {
                 Ok(out) => {
@@ -6551,6 +6628,31 @@ impl Qwen4NpuPrefill {
                     self.hc_out_pending.active.store(false, Ordering::Release);
                     None
                 };
+                if t < self.min_tokens
+                    && self.verify_hmx_enabled()
+                    && same_sess
+                    && out_act_dst.is_none()
+                {
+                    if let Ok(Some(direct)) = self
+                        .ctx
+                        .lock()
+                        .map_err(|_| "qwen4-npu: ctx mutex poisoned".to_string())
+                        .and_then(|g| {
+                            g.try_stream_submit_hc_chain(down, up, &act, scale, pre_gated)
+                        })
+                    {
+                        let mut s = self
+                            .async_slot
+                            .lock()
+                            .expect("qwen4-npu: async_slot poisoned");
+                        s.result = None;
+                        s.job = None;
+                        s.direct_stream = Some(direct);
+                        s.in_flight = true;
+                        self.async_done.store(false, Ordering::Release);
+                        return Ok(());
+                    }
+                }
                 let mut s = self
                     .async_slot
                     .lock()
@@ -8005,6 +8107,10 @@ mod tests {
                 None
             };
             let act_bufs = Qwen4NpuPrefill::collect_act_bufs(&ctx);
+            let stream_capable = ctx.supports_stream();
+            pd_usage
+                .stream_capable
+                .store(stream_capable, Ordering::Release);
             let ctx = Arc::new(Mutex::new(ctx));
             let (async_slot, async_cv, async_done, moe_ready, async_thread) =
                 Qwen4NpuPrefill::spawn_async_worker(Arc::clone(&ctx));
@@ -9896,6 +10002,10 @@ mod tests {
             };
             let hc_out_act_supported = hc_out_buf.iter().any(Option::is_some);
             let act_bufs = Qwen4NpuPrefill::collect_act_bufs(&ctx);
+            let stream_capable = ctx.supports_stream();
+            pd_usage
+                .stream_capable
+                .store(stream_capable, Ordering::Release);
             let ctx = Arc::new(Mutex::new(ctx));
             let (async_slot, async_cv, async_done, moe_ready, async_thread) =
                 Qwen4NpuPrefill::spawn_async_worker(Arc::clone(&ctx));
@@ -10399,6 +10509,10 @@ mod tests {
 
         let act_bufs = Qwen4NpuPrefill::collect_act_bufs(&ctx);
         let next_act_buf = (0..ns).map(|_| CacheLine(AtomicUsize::new(0))).collect();
+        let stream_capable = ctx.supports_stream();
+        pd_usage
+            .stream_capable
+            .store(stream_capable, Ordering::Release);
         let ctx = Arc::new(Mutex::new(ctx));
         let (async_slot, async_cv, async_done, moe_ready, async_thread) =
             Qwen4NpuPrefill::spawn_async_worker(Arc::clone(&ctx));
@@ -11214,6 +11328,10 @@ mod tests {
             let mut linears = HashMap::new();
             linears.insert("blk.0.attn_q.weight".to_string(), lin);
             let act_bufs = Qwen4NpuPrefill::collect_act_bufs(&ctx);
+            let stream_capable = ctx.supports_stream();
+            pd_usage
+                .stream_capable
+                .store(stream_capable, Ordering::Release);
             let ctx = Arc::new(Mutex::new(ctx));
             let (async_slot, async_cv, async_done, moe_ready, async_thread) =
                 Qwen4NpuPrefill::spawn_async_worker(Arc::clone(&ctx));
@@ -11502,6 +11620,10 @@ mod tests {
             }
             let act_bufs = Qwen4NpuPrefill::collect_act_bufs(&ctx);
             let next_act_buf = (0..ns).map(|_| CacheLine(AtomicUsize::new(0))).collect();
+            let stream_capable = ctx.supports_stream();
+            pd_usage
+                .stream_capable
+                .store(stream_capable, Ordering::Release);
             let ctx = Arc::new(Mutex::new(ctx));
             let (async_slot, async_cv, async_done, moe_ready, async_thread) =
                 Qwen4NpuPrefill::spawn_async_worker(Arc::clone(&ctx));
@@ -11727,6 +11849,10 @@ mod tests {
             .collect();
         let act_bufs = Qwen4NpuPrefill::collect_act_bufs(&ctx);
         let next_act_buf = (0..ns).map(|_| CacheLine(AtomicUsize::new(0))).collect();
+        let stream_capable = ctx.supports_stream();
+        pd_usage
+            .stream_capable
+            .store(stream_capable, Ordering::Release);
         let ctx = Arc::new(Mutex::new(ctx));
         let (async_slot, async_cv, async_done, moe_ready, async_thread) =
             Qwen4NpuPrefill::spawn_async_worker(Arc::clone(&ctx));
@@ -12842,6 +12968,10 @@ mod tests {
             linears.insert("blk.0.ffn_gate_up_shexp.fused".to_string(), gu_lin);
             linears.insert("blk.0.ffn_down_shexp.weight".to_string(), dn_lin);
             let act_bufs = Qwen4NpuPrefill::collect_act_bufs(&ctx);
+            let stream_capable = ctx.supports_stream();
+            pd_usage
+                .stream_capable
+                .store(stream_capable, Ordering::Release);
             let ctx = Arc::new(Mutex::new(ctx));
             let (async_slot, async_cv, async_done, moe_ready, async_thread) =
                 Qwen4NpuPrefill::spawn_async_worker(Arc::clone(&ctx));

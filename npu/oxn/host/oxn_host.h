@@ -67,6 +67,18 @@ int      oxn_host_cmd(struct oxn_host * h, int session, uint32_t op, const uint3
  * mode = OXN_RES_PEROP (1) releases cached VTCM+HMX immediately and falls back to per-op acquire.
  * Returns 0 on success, -1 on failure. */
 void     oxn_host_prefill(struct oxn_host *h, int active);
+/* Non-blocking single-flight async doorbell over OXN_OP_STREAM.
+ * stream_ready returns 1 iff `session` has an active stream ring and no command is in flight.
+ * stream_submit returns 0 on enqueue, -2 on recoverable local refusal (busy / stream inactive), -1 on fatal error.
+ * stream_poll returns 1 when complete (*rsp populated), 0 while in flight, -2 on recoverable DSP *_ARGS rejection, -1 on fatal error.
+ * stream_wait blocks until completion: returns 0 on success, -2 on recoverable DSP *_ARGS rejection, -1 on fatal error. */
+int      oxn_host_stream_ready(const struct oxn_host *h, int session);
+int      oxn_host_stream_submit(struct oxn_host *h, int session, uint32_t op, const uint32_t *a, int na,
+                                char *err, size_t errlen);
+int      oxn_host_stream_poll(struct oxn_host *h, int session, struct oxn_rsp *rsp, double *wall_s,
+                              char *err, size_t errlen);
+int      oxn_host_stream_wait(struct oxn_host *h, int session, struct oxn_rsp *rsp, double *wall_s,
+                              char *err, size_t errlen);
 int      oxn_host_set_resmode(struct oxn_host * h, int session, uint32_t mode, char * err, size_t errlen);
 /* Unmap and free the most recently allocated owned buffer slot (`slot == nbuf - 1`) of `session`,
  * releasing its DSP/host IOVA window and rpcmem backing so partial staging sequences never leak. */
