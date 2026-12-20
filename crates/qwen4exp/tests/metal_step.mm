@@ -961,7 +961,8 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
                 for(auto b:{arena,down ? selected : q,result,tiles})
                     [enc setBuffer:b offset:0 atIndex:index++];
                 [enc setBytes:&bytes length:4 atIndex:index];
-                unsigned groups=width>=8 ? 4 : down && width==4 ? 2 : 1;
+                // Exercise the same SIMD widths as the indirect step dispatch.
+                unsigned groups=down && width==4 ? 2 : width>=2 ? 4 : 1;
                 [enc dispatchThreadgroups:MTLSizeMake(stride/2/groups,count,1)
                      threadsPerThreadgroup:MTLSizeMake(32*groups,1,1)];
                 [enc endEncoding];

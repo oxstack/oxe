@@ -62,7 +62,7 @@ if [[ $words != 'a6e0c011 921f40e0 9201fee0 a6fcc30e a6e5c606 a6e7e80b a6e9ea04'
     exit 1
 fi
 objects=()
-for src in oxn_entry oxn_gemm oxn_hmx_w8a8 oxn_dmatest oxn_k1 oxn_native oxn_moe_ffn oxn_hc_chain oxn_attn oxn_hmx_dsa oxn_vtcm_draft oxn_nemo_gdp ggml/dma-queue; do
+for src in oxn_entry oxn_gemm oxn_hmx_w8a8 oxn_dmatest oxn_k1 oxn_native oxn_moe_ffn oxn_hc_chain oxn_attn oxn_hmx_dsa oxn_vtcm_draft oxn_nemo_mxfp4 oxn_nemo_gdp ggml/dma-queue; do
     base=$work/${src##*/}
     "${cc[@]}" -S -fno-integrated-as "$here/$src.c" -o "$base.s"
     python3 -I "$abi/lower.py" "$base.s" | "${mc[@]}" -o "$base.o"
