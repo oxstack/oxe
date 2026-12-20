@@ -1,3 +1,4 @@
+mod dsa;
 use super::{
     cache::Cache,
     descriptor::{Ffn, Mixer},
@@ -1712,14 +1713,7 @@ impl Kv {
                     return (0..n).collect();
                 }
                 let scores = index_scores(s, &iq[t], &proj[t], &stage.index, n);
-                top_ids(
-                    scores
-                        .into_iter()
-                        .enumerate()
-                        .map(|(i, v)| (v, i))
-                        .collect(),
-                    s.top,
-                )
+                dsa::select(&scores, s.top)
             })
             .collect();
         if !retain {
@@ -1920,6 +1914,7 @@ impl Kv {
             && s.ih == 4
             && iq.iter().all(|r| r.len() == 512)
             && proj.iter().all(|r| r.len() == 4);
+        let mut pending = Vec::new().into_iter();
         for (t, row) in q.iter_mut().enumerate() {
             let src: &Kv = if t == 0 || others.is_empty() {
                 self
@@ -1942,43 +1937,53 @@ impl Kv {
             let (index_head, index_tail) = src.parts(true, index_words);
             let index_tail = &index_tail[..(n - src.shared) * index_words];
             let start = Instant::now();
-            let ids = if n > s.top {
+            let ids = if n <= s.top {
+                (0..n).collect()
+            } else if let Some(ids) = pending.next() {
+                ids
+            } else if s.idx == 128
+                && s.ih == 4
+                && (src.fp8 || (others.is_empty() && count - t > 1 && n >= 8192))
+            {
+                let stop = if others.is_empty() {
+                    count.min(t + 8)
+                } else {
+                    t + 1
+                };
+                pending = dsa::batch(src, &iq[t..stop], &proj[t..stop], n, s.top).into_iter();
+                pending.next().unwrap()
+            } else {
                 let reference = || {
                     index_head
                         .par_chunks_exact(index_words)
                         .with_min_len(128)
                         .chain(index_tail.par_chunks_exact(index_words).with_min_len(128))
-                        .enumerate()
                         .map_init(
                             || vec![0.; s.idx],
-                            |key, (i, half)| {
+                            |key, half| {
                                 if src.fp8 {
                                     unpack_index(half, key)
                                 } else {
                                     widen(half, key);
                                 }
-                                let score: f32 = iq[t]
+                                iq[t]
                                     .chunks(s.idx)
                                     .zip(&proj[t])
                                     .map(|(q, p)| {
                                         dot(q, key).max(0.) * (p / ((s.idx * s.ih) as f32).sqrt())
                                     })
-                                    .sum();
-                                (score, i)
+                                    .sum::<f32>()
                             },
                         )
                         .collect()
                 };
                 #[cfg(nemo_graph_asm)]
-                let ranked = if packed_index {
+                let scores = if packed_index {
                     let mut scores = neon::rank(&iq[t], &proj[t], index_head);
-                    let mut tail = neon::rank(&iq[t], &proj[t], index_tail);
+                    let tail = neon::rank(&iq[t], &proj[t], index_tail);
                     if scores.is_empty() {
                         tail
                     } else {
-                        for (_, i) in &mut tail {
-                            *i += src.shared;
-                        }
                         scores.extend(tail);
                         scores
                     }
@@ -1986,10 +1991,8 @@ impl Kv {
                     reference()
                 };
                 #[cfg(not(nemo_graph_asm))]
-                let ranked = reference();
-                top_ids(ranked, s.top)
-            } else {
-                (0..n).collect()
+                let scores: Row = reference();
+                dsa::select(&scores, s.top)
             };
             stats.dsa_index_ns += start.elapsed().as_nanos();
             let start = Instant::now();
@@ -2008,6 +2011,11 @@ impl Kv {
                 });
             stats.dsa_convert_ns += start.elapsed().as_nanos();
             let start = Instant::now();
+            if s.att == 256 && row.len() == 16 * 256 && ids.len() >= 512 {
+                dsa::attention(row, &selected);
+                stats.dsa_score_ns += start.elapsed().as_nanos();
+                continue;
+            }
             row.par_chunks_mut(s.att).for_each(|head| {
                 let mut scores: Row = if count > 8 {
                     ordered_scores(head, &selected, stride)
@@ -4249,8 +4257,8 @@ fn ordered_score_lanes_match_scalar_bits() {
             let ranked = neon::rank(iq, &proj, &packed);
             assert!(ranked
                 .iter()
-                .map(|(x, i)| (x.to_bits(), *i))
-                .eq(expected.iter().enumerate().map(|(i, x)| (x.to_bits(), i))));
+                .map(|x| x.to_bits())
+                .eq(expected.iter().map(|x| x.to_bits())));
         }
         if n > 8 {
             let rank =
