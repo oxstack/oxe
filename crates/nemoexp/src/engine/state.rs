@@ -49,8 +49,16 @@ impl NemoSession {
         self.graph.shared.kv_fp8
     }
     pub fn state_id(&self) -> String {
+        #[cfg(target_os = "macos")]
+        let backend = if crate::metal::enabled() {
+            "metal-fp32"
+        } else {
+            "cpu"
+        };
+        #[cfg(not(target_os = "macos"))]
+        let backend = "cpu";
         format!(
-            "nano-cpu-v{VERSION} kv={} mtp={} {} {}",
+            "nano-{backend}-v{VERSION} kv={} mtp={} {} {}",
             if self.kv_fp8_enabled() {
                 "kv_fp8-q8-index-v2"
             } else {
