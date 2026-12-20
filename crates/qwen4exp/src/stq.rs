@@ -444,7 +444,7 @@ impl Scratch {
             for (b, block) in tile[8..].chunks_exact(rate.bytes()).enumerate() {
                 let mut dots = [[0; 4]; M];
                 let offset = (j * 4 + b) * width;
-                if REF {
+                if REF || !matches!(width, 1 | 4 | 8) {
                     kernel::reference(rate, block, &q[offset..][..width], &mut dots[..width])
                 } else {
                     dot(rate, block, &q[offset..][..width], &mut dots[..width])
