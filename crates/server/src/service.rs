@@ -1,11 +1,14 @@
 //! Endpoint logic, independent of the HTTP library: a request (method, path, JSON body) gives
 //! either a complete JSON response or a stream of SSE strings.
 
+#[path = "future_turn.rs"]
+mod future_turn;
 use crate::anthropic;
 use crate::api::{self, ChatMeta};
 use crate::engine::{Engine, FastConfig, FastMode};
 use crate::generate::{GenError, GenParams, GenResult, Partial, Progress, Worker};
 use chat::{ChatTemplate, ParserConfig, ServerChatOptions, Session};
+pub use future_turn::FuturePrefix;
 use serde_json::{json, Value as Json};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -114,6 +117,7 @@ pub struct State<E: Engine> {
     /// v0.5.11: optional `:turbo` model alias advertised side-by-side in `/v1/models` on the same
     /// loaded engine (`--turbo-alias`).
     pub turbo_alias: Option<String>,
+    future_turn: Option<future_turn::FutureTurn>,
     /// v0.5.11: 4-entry LRU cache of `(rendered_text, tokens, cut_offsets -> tok_indices)` so
     /// multi-turn prompts reuse exact tokenized prefixes up to the deepest matching `<|im_start|>`.
     tok_cut_cache: Mutex<Vec<TokenCutCacheEntry>>,
@@ -267,6 +271,7 @@ impl<E: Engine> State<E> {
                 .then(Default::default),
             workspace_sam: Arc::new(crate::workspace_sam::WorkspaceSamStore::from_env()),
             turbo_alias: None,
+            future_turn: future_turn::FutureTurn::from_env(),
             tok_cut_cache: Mutex::new(Vec::with_capacity(TOK_CUT_CACHE_CAP)),
         })
     }
@@ -502,6 +507,8 @@ impl<E: Engine> State<E> {
                           "sampling": ["presence_penalty", "frequency_penalty", "logit_bias"], "count_only": true},
             // speculative decoding in effect: {"active": "draft-mtp"|"lookup"|"none", "depth",
             // "requested", "fallback": why a requested draft-mtp is not running, else null}
+            "future_turn":self.future_turn.as_ref().map(|f|f.counters()),
+            "compiler_oracle":crate::compiler_oracle::counters(),
             "speculative": self.speculative,
         })
     }
@@ -698,13 +705,24 @@ impl<E: Engine> State<E> {
     /// delimiter text inside a message becomes delimiter tokens too, so it is never counted. The
     /// tokens are exactly `encode(prompt, true, true)`.
     fn render(&self, pc: &PreparedChat, use_cache: bool) -> Rendered {
-        let text = &pc.applied.prompt;
+        self.render_for(pc, use_cache, None)
+    }
+    fn add_special(&self, text: &str) -> bool {
         // Avoid doubling BOS when the chat template already emitted `bos_token` (e.g. MiniCPM5).
-        let add_special = !self
+        !self
             .tok
             .bos
             .and_then(|t| self.tok.token_text(t))
-            .is_some_and(|b| !b.is_empty() && text.starts_with(b));
+            .is_some_and(|b| !b.is_empty() && text.starts_with(b))
+    }
+    fn render_for(
+        &self,
+        pc: &PreparedChat,
+        use_cache: bool,
+        scope: Option<(Tenant, Option<&str>)>,
+    ) -> Rendered {
+        let text = &pc.applied.prompt;
+        let add_special = self.add_special(text);
         let marks = match (&self.tmpl, &self.asst_delim) {
             (Some(t), Some(_)) => chat::request::template_marks(t, &pc.inputs, text)
                 .ok()
@@ -739,6 +757,7 @@ impl<E: Engine> State<E> {
                 None => Vec::new(),
             };
             return Rendered {
+                future: None,
                 tokens,
                 asst: None,
                 tool_starts: Vec::new(),
@@ -751,7 +770,16 @@ impl<E: Engine> State<E> {
         let mut cuts: Vec<usize> = starts.iter().chain(&ends).copied().collect();
         cuts.sort_unstable();
         cuts.dedup();
-        let (tokens, at) = if use_cache {
+        let warm = scope.and_then(|(tenant, session)| {
+            self.future_turn
+                .as_ref()?
+                .take(tenant, session, text, &starts, &ends)
+        });
+        let mut future = None;
+        let (tokens, at) = if let Some(w) = warm {
+            future = w.future;
+            (w.tokens, w.at)
+        } else if use_cache {
             self.encode_cuts_cached(text, add_special, &starts, &cuts)
         } else {
             self.tok.encode_cuts(text, add_special, true, &cuts)
@@ -802,6 +830,7 @@ impl<E: Engine> State<E> {
             asst = None;
         }
         Rendered {
+            future,
             tokens,
             asst,
             tool_starts,
@@ -1115,7 +1144,7 @@ pub async fn handle_hints_with_key_and_mode<E: Engine>(
     .await
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Tenant {
     KeyHash(u64),
     LocalLoopback,
@@ -1154,6 +1183,11 @@ pub(crate) async fn handle_for_tenant<E: Engine>(
     header_mode: Option<&str>,
     digest: Option<crate::prefix_store::Sha256>,
 ) -> Reply {
+    if method == "POST" {
+        if let Some(ft) = &st.future_turn {
+            ft.interrupt(path != "/v1/chat/completions" && path != "/v1/messages");
+        }
+    }
     let header_mode = header_mode.or_else(|| hints.fast_mode.then_some("fast"));
     // exact paths like llama-server (REVIEW S4: a trimmed `/v1/chat/completions/` ran as a chat
     // completion while the controller did not treat it as inference)
@@ -1774,6 +1808,7 @@ pub(crate) async fn handle_for_tenant<E: Engine>(
 
 /// A rendered chat prompt: tokens and the message layout from the template's delimiter offsets.
 struct Rendered {
+    future: Option<Arc<FuturePrefix>>,
     tokens: Vec<Token>,
     /// token range [`<|im_start|>`, `<|im_end|>`) of each history assistant turn; None = unknown layout
     asst: Option<Vec<(usize, usize)>>,
@@ -2913,7 +2948,20 @@ async fn chat_completion<E: Engine>(
     }
     let t_tok = std::time::Instant::now();
     // Ephemeral requests must never read or populate the shared tokenization prefix cache.
-    let rendered = st.render(&pc, !ephemeral);
+    let future = st.future_turn.is_some()
+        && !ephemeral
+        && gp.cache_prompt
+        && fast_mode == FastMode::Strict
+        && wire != ChatWire::Count;
+    let mut rendered = st.render_for(
+        &pc,
+        !ephemeral,
+        future.then_some((tenant, session.as_deref())),
+    );
+    if let Some(ft) = &st.future_turn {
+        // A non-strict, ephemeral or unmarked next request also burns the entry.
+        ft.interrupt(true);
+    }
     // ECHO: earlier assistant turns as their exact generated ids (cache keeps every token); an
     // ephemeral request never looks at this machine's echo records (its prompt is the plain render)
     let (prompt, echo) = if ephemeral {
@@ -3007,6 +3055,10 @@ async fn chat_completion<E: Engine>(
     gp.turn_kind = turn_kind
         .map(|k| ledger_label(&k))
         .filter(|k| !k.is_empty());
+    gp.future_prefix = rendered
+        .future
+        .take()
+        .filter(|f| prompt.starts_with(&f.tokens));
     drop(rendered);
     gp.query_start = b
         .get("messages")
@@ -3097,13 +3149,17 @@ async fn chat_completion<E: Engine>(
             }
         }
         if !ephemeral && !prefill_only && matches!(fin_reason, "stop" | "tool_calls") {
-            spawn_idle_reprefill(
-                &st,
-                b,
-                sess.msg().to_json(),
-                req_no,
-                fin_reason == "tool_calls",
-            );
+            if future && fin_reason == "tool_calls" {
+                future_turn::schedule(&st, b, sess.msg().to_json(), req_no, tenant, session);
+            } else {
+                spawn_idle_reprefill(
+                    &st,
+                    b,
+                    sess.msg().to_json(),
+                    req_no,
+                    fin_reason == "tool_calls",
+                );
+            }
         }
         if messages {
             return Reply::Json(
@@ -3250,7 +3306,7 @@ async fn chat_completion<E: Engine>(
             let _ = send_final(&tx, error_frame(api::error_json(500, MISSING_CALL)), stall).await;
             return;
         }
-        if let Some(blocks) = blocks {
+        let delivered_final = if let Some(blocks) = blocks {
             let tail = {
                 let mut blocks = blocks.lock().unwrap();
                 let mut tail = String::new();
@@ -3260,7 +3316,7 @@ async fn chat_completion<E: Engine>(
                 tail.push_str(&blocks.end(&r, fin_reason));
                 tail
             };
-            let _ = send_final(&tx, tail, stall).await;
+            send_final(&tx, tail, stall).await
         } else {
             let mut frames = Vec::new();
             if r.n_decoded == 0 || !sent_role.load(Ordering::Relaxed) {
@@ -3297,10 +3353,8 @@ async fn chat_completion<E: Engine>(
                     break;
                 }
             }
-            if sent_ok {
-                let _ = send_final(&tx, "data: [DONE]\n\n".to_string(), stall).await;
-            }
-        }
+            sent_ok && send_final(&tx, "data: [DONE]\n\n".to_string(), stall).await
+        };
         if !ephemeral {
             st.echo_adopt(&prompt_kept, adopt.as_ref(), session.as_deref());
             if !prefill_only {
@@ -3312,7 +3366,13 @@ async fn chat_completion<E: Engine>(
         }
         if !ephemeral && !prefill_only && matches!(fin_reason, "stop" | "tool_calls") {
             let reply = sess.lock().unwrap().msg().to_json();
-            spawn_idle_reprefill(&st, b, reply, req_no, fin_reason == "tool_calls");
+            if future && fin_reason == "tool_calls" {
+                if delivered_final {
+                    future_turn::schedule(&st, b, reply, req_no, tenant, session);
+                }
+            } else {
+                spawn_idle_reprefill(&st, b, reply, req_no, fin_reason == "tool_calls");
+            }
         }
     });
     Reply::Stream(rx)

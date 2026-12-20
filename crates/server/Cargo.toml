@@ -10,6 +10,9 @@ description = "oxe-server: OpenAI-compatible HTTP server (llama-server compatibl
 name = "oxe-server"
 path = "src/main.rs"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
 [dependencies]
 nemoexp = { path = "../nemoexp" }
 smallvec = "1"

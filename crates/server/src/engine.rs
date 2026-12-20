@@ -38,6 +38,9 @@ impl Top1 {
     }
 }
 
+pub type FutureJob =
+    Box<dyn FnOnce(&[u8], &[u32], &dyn Fn() -> bool) -> Option<(Vec<u8>, Vec<f32>)> + Send>;
+
 /// Target-verified linear path. Winners include the uncommitted bonus.
 /// Full rows in commit order are only retained for the logit audit.
 pub struct VerifiedBlock {
@@ -205,6 +208,10 @@ pub trait Engine: Send + 'static {
 
     /// Maximum sequence length (KV slots).
     fn n_ctx(&self) -> usize;
+    /// Detached strict prefill. Only immutable weights may be shared with the live engine.
+    fn future_job(&self, _rows: usize) -> Option<FutureJob> {
+        None
+    }
     /// Optional backend-native full checkpoints. Only called for cacheable prompts.
     fn restore_prefix(&mut self, _prompt: &[u32], _past: usize) -> Result<Option<PrefixHit>> {
         Ok(None)
@@ -819,6 +826,24 @@ impl Engine for StubEngine {
     }
     fn snapshot_bytes(s: &StubSnapshot) -> usize {
         4 * s.tokens.len() + 8
+    }
+    #[cfg(test)]
+    fn future_job(&self, _rows: usize) -> Option<FutureJob> {
+        let mut other = StubEngine::new(
+            self.n_ctx,
+            self.n_vocab,
+            self.eos,
+            self.default_script.clone(),
+        );
+        let pos = self.n_past();
+        Some(Box::new(move |base, suffix, cancel| {
+            if cancel() {
+                return None;
+            }
+            other.load_state(&mut &base[..], pos).ok()?;
+            let logits = other.prefill(suffix).ok()?.to_vec();
+            Some((other.save_state_vec().ok()?, logits))
+        }))
     }
     fn state_id(&self) -> Option<String> {
         Some(format!("stub vocab={}", self.n_vocab))

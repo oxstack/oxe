@@ -3626,6 +3626,7 @@ dependencies = [
  "oxe-supervisor",
  "oxn",
  "qwen4exp",
+ "rustix",
  "sched",
  "serde_json",
  "sha2 0.10.9",
