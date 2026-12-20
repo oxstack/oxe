@@ -4856,3 +4856,75 @@ pub(crate) fn attn_prefetch_fixture() -> (Arc<NemoShared>, Shape) {
     write_st(dir.path(), fixtures().0);
     (overlap_model(dir.path(), Q8, 100, 2, false).shared(), S)
 }
+
+#[test]
+fn resident_draft_never_loads_or_evicts() {
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    for k in [0, 4, 10] {
+        let mut e = partitioned_model(dir.path(), 80, crate::cache::MtpSlots::Fixed(16));
+        e.graph.stats.draft_resident = Some(k);
+        e.prefill(&[1, 2, 3]).unwrap();
+        let shared = e.shared();
+        let mut arena = shared.lock().unwrap();
+        let cache = &mut arena.cache;
+        for warm in [false, true] {
+            if warm {
+                for (id, expert) in shared.plan.blocks[40].1.experts.iter().enumerate() {
+                    let key = 40 * S.experts + id;
+                    cache
+                        .admit_image(key, crate::cache::load_hint(key, expert, S, None).unwrap())
+                        .unwrap();
+                }
+            }
+            let before = cache.profile();
+            let h = shared
+                .pool
+                .install(|| {
+                    e.graph
+                        .mtp(cache, &[0], std::slice::from_ref(&e.last), true)
+                })
+                .unwrap();
+            assert!(h[0].iter().all(|x| x.is_finite()));
+            assert_eq!(cache.profile(), before);
+            assert_eq!(e.graph.stats.mtp_misses, 0);
+            assert_eq!(e.graph.stats.mtp_draft_cold_skipped, 10);
+            assert_eq!(
+                e.graph.stats.mtp_draft_resident_hits,
+                if warm { k as u64 } else { 0 }
+            );
+        }
+    }
+}
+
+#[test]
+fn miss_gate_matches_serial_state() {
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    let mut spec = model(dir.path(), 160, Q8);
+    let mut plain = model(dir.path(), 160, Q8);
+    let prompt = [7, 0, 9];
+    spec.prefill(&prompt).unwrap();
+    plain.prefill(&prompt).unwrap();
+    spec.graph.stats.miss_budget = Some(0);
+    for token in 1..16 {
+        let (extra, rows) = spec.burst(token, &[0, 0, 0], 3).unwrap();
+        let initial = checkpoint(&plain);
+        for (row, id) in rows.iter().zip(std::iter::once(token).chain(extra)) {
+            assert_eq!(bits(row), bits(&plain.decode(id).unwrap()));
+        }
+        assert!(checkpoint(&spec) == checkpoint(&plain));
+        assert!(spec.graph.kv == plain.graph.kv);
+        if spec.graph.stats.miss_gate_truncations > 0 {
+            assert!(spec.graph.stats.miss_gate_cold_reads_saved > 0);
+            spec.rewind(0).unwrap();
+            assert!(checkpoint(&spec) == initial);
+            return;
+        }
+        spec.reset();
+        plain.reset();
+        spec.prefill(&prompt).unwrap();
+        plain.prefill(&prompt).unwrap();
+    }
+    panic!("gate never truncated");
+}
