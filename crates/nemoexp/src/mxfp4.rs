@@ -904,11 +904,22 @@ fn lane_chunks<'a, T: 'a, const N: usize>(
 fn shared_asm(row: &[u8], inputs: &[&Input<'_>], sums: &mut [f32; 8]) -> bool {
     unsafe extern "C" {
         fn nemo_mxfp4_up4(w: *const u8, x: *const *const f32, blocks: usize, y: *mut f32);
+        fn nemo_mxfp4_up8(w: *const u8, x: *const *const f32, blocks: usize, y: *mut f32);
+    }
+    let blocks = row.len() / 17;
+    if let [a, b, c, d, e, f, g, h] = inputs {
+        if blocks == 0 || inputs.iter().any(|v| v.x.len() / 32 < blocks) {
+            return false;
+        }
+        let ptrs = [a, b, c, d, e, f, g, h].map(|v| v.x.as_ptr());
+        // SAFETY: all eight pointers cover 32 floats per complete block.
+        // The kernel writes exactly eight sums.
+        unsafe { nemo_mxfp4_up8(row.as_ptr(), ptrs.as_ptr(), blocks, sums.as_mut_ptr()) };
+        return true;
     }
     let [a, b, c, d] = inputs else {
         return false;
     };
-    let blocks = row.len() / 17;
     if blocks == 0 || inputs.iter().any(|v| v.x.len() / 32 < blocks) {
         return false;
     }
@@ -2160,7 +2171,7 @@ mod tests {
             let w: Vec<_> = (0..1 + blocks * 17 + i % 17)
                 .map(|_| next() as u8)
                 .collect();
-            let x: Vec<Vec<_>> = (0..4)
+            let x: Vec<Vec<_>> = (0..8)
                 .map(|_| {
                     (0..1 + blocks * 32 + i % 32)
                         .map(|_| {
@@ -2179,15 +2190,18 @@ mod tests {
             let inputs: Vec<_> = x.iter().map(|a| Input::new(&a[1..], false)).collect();
             let refs: Vec<_> = inputs.iter().collect();
 
-            let mut expected = [0.; 8];
-            let mut actual = [0.; 8];
-            neon::shared_row(&w[1..], &refs, &mut expected);
-            assert_eq!(shared_asm(&w[1..], &refs, &mut actual), blocks != 0);
-            assert_eq!(
-                actual.map(f32::to_bits),
-                expected.map(f32::to_bits),
-                "case {i}"
-            );
+            for refs in [&refs[..4], &refs[..8]] {
+                let mut expected = [0.; 8];
+                let mut actual = [0.; 8];
+                neon::shared_row(&w[1..], refs, &mut expected);
+                assert_eq!(shared_asm(&w[1..], refs, &mut actual), blocks != 0);
+                assert_eq!(
+                    actual.map(f32::to_bits),
+                    expected.map(f32::to_bits),
+                    "case {i}, M={}",
+                    refs.len()
+                );
+            }
         }
     }
 

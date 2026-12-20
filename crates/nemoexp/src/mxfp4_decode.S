@@ -94,10 +94,10 @@ OXE_SYM(nemo_mx_up1):
     ret
 OXE_FUNC_END(nemo_mx_up1)
 
-.macro expand_half src, op, kind, a, b
-    \op v7.8h, \src\().\kind, #8
-    fcvtl \a\().4s, v7.4h
-    fcvtl2 \b\().4s, v7.8h
+.macro expand_half src, op, kind, a, b, tmp=v7
+    \op \tmp\().8h, \src\().\kind, #8
+    fcvtl \a\().4s, \tmp\().4h
+    fcvtl2 \b\().4s, \tmp\().8h
 .endm
 
 // x0 scales, x1 codes, x2 masks, x3 block count, x4 outputs,
@@ -184,4 +184,96 @@ OXE_SYM(nemo_mx_down):
     mov w0, #0
     ret
 OXE_FUNC_END(nemo_mx_down)
+
+// Decode one block for eight FP32 tokens. The common exponents use the
+// up1 tables. Other blocks take the full FP32 scale path before joining
+// the same ordered multiply/add sequence.
+.macro weights8 table
+    and v25.16b, v24.16b, v31.16b
+    ushr v24.16b, v24.16b, #4
+    tbl v25.16b, {\table\().16b}, v25.16b
+    tbl v24.16b, {\table\().16b}, v24.16b
+    expand_half v25, shll, 8b, v16, v17, v26
+    expand_half v25, shll2, 16b, v18, v19, v26
+    expand_half v24, shll, 8b, v20, v21, v26
+    expand_half v24, shll2, 16b, v22, v23, v26
+.endm
+
+.macro eight_pair ptr, acc, lo, hi
+    ldp q24, q25, [\ptr], #32
+    fmul v24.4s, \lo\().4s, v24.4s
+    fmul v25.4s, \hi\().4s, v25.4s
+    fadd \acc\().4s, \acc\().4s, v24.4s
+    fadd \acc\().4s, \acc\().4s, v25.4s
+.endm
+
+.macro tokens8 lo, hi
+    eight_pair x4, v0, \lo, \hi
+    eight_pair x5, v1, \lo, \hi
+    eight_pair x6, v2, \lo, \hi
+    eight_pair x7, v3, \lo, \hi
+    eight_pair x8, v4, \lo, \hi
+    eight_pair x9, v5, \lo, \hi
+    eight_pair x10, v6, \lo, \hi
+    eight_pair x11, v7, \lo, \hi
+.endm
+
+// x0 codes, x1 input pointer array, x2 positive block count, x3 sums
+OXE_FUNC_BEGIN(nemo_mxfp4_up8)
+OXE_SYM(nemo_mxfp4_up8):
+    adr x16, 7b
+    adr x12, 1b
+    ldr q30, [x12]
+    movi v31.16b, #15
+    ldp x4, x5, [x1]
+    ldp x6, x7, [x1, #16]
+    movi v0.4s, #0
+    movi v1.4s, #0
+    movi v2.4s, #0
+    movi v3.4s, #0
+    ldp x8, x9, [x1, #32]
+    ldp x10, x11, [x1, #48]
+    movi v4.4s, #0
+    movi v5.4s, #0
+    movi v6.4s, #0
+    movi v7.4s, #0
+    mov w14, #0x200000
+2:
+    ldrb w12, [x0], #1
+    ldr q24, [x0], #16
+    sub w13, w12, #114
+    cmp w13, #14
+    b.hi 3f
+    ldr q28, [x16, x13, lsl #4]
+    weights8 v28
+4:
+    tokens8 v16, v17
+    tokens8 v18, v19
+    tokens8 v20, v21
+    tokens8 v22, v23
+    subs x2, x2, #1
+    b.ne 2b
+    faddp v0.4s, v0.4s, v1.4s
+    faddp v2.4s, v2.4s, v3.4s
+    faddp v0.4s, v0.4s, v2.4s
+    str q0, [x3]
+    faddp v4.4s, v4.4s, v5.4s
+    faddp v6.4s, v6.4s, v7.4s
+    faddp v4.4s, v4.4s, v6.4s
+    str q4, [x3, #16]
+    ret
+3:
+    weights8 v30
+    // scale(e) uses subnormal powers for e=0,1.
+    sub w13, w12, #1
+    lsl w13, w13, #23
+    lsl w15, w14, w12
+    cmp w12, #2
+    csel w13, w15, w13, lo
+    dup v29.4s, w13
+.irp i,16,17,18,19,20,21,22,23
+    fmul v\i\().4s, v\i\().4s, v29.4s
+.endr
+    b 4b
+OXE_FUNC_END(nemo_mxfp4_up8)
 OXE_STACK_NOTE
