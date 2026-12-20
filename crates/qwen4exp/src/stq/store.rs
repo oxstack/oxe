@@ -229,6 +229,8 @@ fn write_pack_identified(
         tmp.write_all(data).map_err(err)
     };
     write(&plan.prefix(format, id))?;
+    let use_fisher = format == Format::V2 && fisher::enabled();
+    let mut importance = Vec::new();
     let mut values = vec![0.; MATRIX];
     let mut gate = if format == Format::V2 {
         vec![0.; MATRIX]
@@ -242,7 +244,10 @@ fn write_pack_identified(
         });
         for expert in 0..EXPERTS {
             let rate = plan.index(layer * EXPERTS + expert).0;
-            for (i, entry) in matrices.iter().enumerate() {
+            // Reuse the expansion buffer for a down prepass, keeping record
+            // order and peak matrix storage unchanged.
+            let load = |i: usize, values: &mut [f32]| {
+                let entry = matrices[i];
                 let (shard, t) = entry.ok_or("missing routed matrix")?;
                 let cols = if i == 2 { FF_EXP } else { N_EMBD };
                 if t.shape != [cols as u64, (MATRIX / cols) as u64, EXPERTS as u64] {
@@ -250,15 +255,29 @@ fn write_pack_identified(
                 }
                 let data = weights.files[*shard].tensor_data(t);
                 let stride = data.len() / EXPERTS;
-                expand(t.ty.0, &data[expert * stride..][..stride], &mut values)?;
+                expand(t.ty.0, &data[expert * stride..][..stride], values)
+            };
+            if use_fisher {
+                load(2, &mut values)?;
+                importance.clear();
+                importance.resize(FF_EXP, 0.);
+                for row in values.as_chunks::<FF_EXP>().0 {
+                    fisher::accumulate(&mut importance, row);
+                }
+                fisher::normalize(&mut importance)?;
+            }
+            for i in 0..3 {
+                load(i, &mut values)?;
+                let cols = if i == 2 { FF_EXP } else { N_EMBD };
                 match (format, i) {
                     (Format::V2, 0) => std::mem::swap(&mut gate, &mut values),
-                    (Format::V2, 1) => write(&pack_matrix(
+                    (Format::V2, 1) => write(&pack_weighted(
                         format,
                         rate,
                         &mut gate,
                         cols,
                         Some(&mut values),
+                        use_fisher.then_some(importance.as_slice()),
                     )?)?,
                     _ => write(&pack_matrix(format, rate, &mut values, cols, None)?)?,
                 }

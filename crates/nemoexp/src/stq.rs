@@ -3,6 +3,8 @@ use crate::{mxfp4, rotation, Result};
 use half::f16;
 use rayon::prelude::*;
 
+#[path = "../../stq_fisher.rs"]
+mod fisher;
 mod kernel;
 mod sparse;
 #[cfg(test)]
@@ -127,12 +129,22 @@ fn expand(src: &[u8], dst: &mut [f32]) {
 }
 
 fn pack_matrix(rate: Rate, src: &[u8], cols: usize) -> Result<Vec<u8>> {
+    pack_weighted(rate, src, cols, None)
+}
+
+fn pack_weighted(
+    rate: Rate,
+    src: &[u8],
+    cols: usize,
+    importance: Option<&[f64]>,
+) -> Result<Vec<u8>> {
     let mut result = vec![0; src.len() / 17 / 16 * rate.tile()];
     let stride = cols / 32 * 17;
     result
         .par_chunks_mut(cols / 128 * rate.tile())
         .zip(src.par_chunks(4 * stride))
-        .try_for_each(|(tiles, rows)| -> Result<()> {
+        .enumerate()
+        .try_for_each(|(group, (tiles, rows))| -> Result<()> {
             for (r, row) in rows.chunks_exact(stride).enumerate() {
                 let mut x = [0.; crate::NANO.hidden];
                 let x = &mut x[..cols];
@@ -146,6 +158,10 @@ fn pack_matrix(rate: Rate, src: &[u8], cols: usize) -> Result<Vec<u8>> {
                     let scale = f16::from_f32(rms / 42.);
                     if !scale.is_finite() {
                         return Err("invalid STQ weight scale".into());
+                    }
+                    if let Some(weights) = importance {
+                        fisher::pack_row(rate, values, scale, weights[group * 4 + r], tile, r);
+                        continue;
                     }
                     tile[2 * r..2 * r + 2].copy_from_slice(&scale.to_le_bytes());
                     for (block, v) in tile[8..]
@@ -673,6 +689,7 @@ fn write_records(
     rate: impl Fn(usize) -> Result<Rate>,
     source: impl Fn(usize) -> Result<Vec<u8>>,
 ) -> Result<()> {
+    let use_fisher = format == Format::Stq2 && fisher::enabled();
     let mut h = header(plan);
     if format == Format::Stq2 {
         h[..8].copy_from_slice(MAGIC2);
@@ -691,7 +708,22 @@ fn write_records(
             Format::Stq1 => encode(&raw, rate, NANO.latent, NANO.hidden)?,
             Format::Stq2 => {
                 let (up, down) = raw.split_at(raw.len() / 2);
-                let mut bytes = pack_matrix(rate, up, NANO.latent)?;
+                let mut importance = Vec::new();
+                if use_fisher {
+                    importance.resize(NANO.hidden, 0.);
+                    let mut row = vec![0.; NANO.hidden];
+                    for raw_row in down.as_chunks::<{ NANO.hidden / 32 * 17 }>().0 {
+                        expand(raw_row, &mut row);
+                        fisher::accumulate(&mut importance, &row);
+                    }
+                    fisher::normalize(&mut importance)?;
+                }
+                let mut bytes = pack_weighted(
+                    rate,
+                    up,
+                    NANO.latent,
+                    use_fisher.then_some(importance.as_slice()),
+                )?;
                 bytes.extend(sparse::pack(rate, down)?);
                 bytes
             }
