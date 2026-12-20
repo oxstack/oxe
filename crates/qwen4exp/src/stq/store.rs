@@ -367,6 +367,9 @@ pub fn check_mapped_fallback(model: &Path) -> Result<(), String> {
 }
 
 struct Bank {
+    // Advise the exact inode we validated and mapped, even after a pack rename.
+    #[cfg(target_os = "linux")]
+    file: File,
     data: memmap2::Mmap,
     plan: Plan,
     format: Format,
@@ -512,6 +515,8 @@ impl Sidecar {
             })
             .collect();
         let bank = Bank {
+            #[cfg(target_os = "linux")]
+            file,
             data,
             plan,
             format,

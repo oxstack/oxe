@@ -253,6 +253,8 @@ const KNOWN: &[(&str, Kind)] = &[
             }
         }),
     ),
+    // Nano opens or creates this file. Relative paths and arbitrary extensions are valid.
+    ("OXE_NEMO_PACK_CACHE", Kind::Any),
     ("OXE_NEMO_STATS", Kind::Bool01),
     ("OXE_NEMO_ONLINE_DISTILL", ONLINE_MODE),
     ("OXE_QWEN4_ONLINE_DISTILL", ONLINE_MODE),
@@ -632,6 +634,9 @@ fn parse_u64(s: &str) -> Option<u64> {
 /// Validate one value; Ok(effective) or Err(why).
 fn check_one(name: &str, kind: Kind, v: &str) -> Result<serde_json::Value, String> {
     use serde_json::Value as J;
+    if name == "OXE_NEMO_PACK_CACHE" && v.is_empty() {
+        return Err(format!("{name} must name a cache file"));
+    }
     // File validation belongs to the first :fast request, even for an
     // explicit override. Strict startup does not access the sidecar.
     if name == "OXE_NEMO_STQ_PATH" && v.trim().is_empty() {
@@ -830,6 +835,18 @@ fn nano_decode_cores_uses_affinity_parser() {
     for v in ["", "4-2", "0,x", " 0"] {
         assert_eq!(check(v).errors.len(), 1);
     }
+}
+
+#[test]
+fn nano_pack_cache_accepts_file_paths() {
+    let key = "OXE_NEMO_PACK_CACHE";
+    let check = |v: &str| check_env(&[(key.into(), v.into())]);
+    for path in ["/models/nano.pack", "local cache"] {
+        let report = check(path);
+        assert!(report.errors.is_empty() && report.warnings.is_empty());
+        assert_eq!(report.effective[key]["effective"], path);
+    }
+    assert_eq!(check("").errors.len(), 1);
 }
 
 #[test]

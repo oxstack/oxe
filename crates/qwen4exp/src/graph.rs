@@ -3414,14 +3414,31 @@ mod s1_tests {
     #[test]
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     fn attn_prefetch_full_logit_parity() {
+        check_attn_prefetch_parity(4, true);
+    }
+
+    #[test]
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn attn_prefetch_folded_prediction_with_unfused_attention() {
+        // Exercise the standalone hint node and hierarchical barrier across layers.
+        check_attn_prefetch_parity(5, false);
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn check_attn_prefetch_parity(nth: i32, folded: bool) {
         unsafe extern "C" {
-            fn fg_selftest_attn_prefetch(nth: i32, rows: *mut f32, capacity: usize) -> i32;
+            fn fg_selftest_attn_prefetch(
+                nth: i32,
+                folded: i32,
+                rows: *mut f32,
+                capacity: usize,
+            ) -> i32;
         }
         let vocab = crate::model::N_VOCAB;
         let mut rows = vec![f32::NAN; 9 * vocab];
         // SAFETY: three modes, each writing three full vocabulary rows.
         assert_eq!(
-            unsafe { fg_selftest_attn_prefetch(4, rows.as_mut_ptr(), rows.len()) },
+            unsafe { fg_selftest_attn_prefetch(nth, folded.into(), rows.as_mut_ptr(), rows.len()) },
             0
         );
         let winner = |row: &[f32]| {
