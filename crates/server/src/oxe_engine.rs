@@ -1354,12 +1354,7 @@ impl OxeEngine {
     /// live SAM misses and `self.sam_scope` has a verbatim continuation (`min_match >= 6`,
     /// `min_avail >= 4`). Returns `true` if handled (populating `out` with `accepted + 1` tokens
     /// matching `DsparkDriver::step` / `DFlash2Driver::step` / `NanbeigeSpecDriver::step`).
-    fn try_ws_sam_step(
-        &mut self,
-        token: u32,
-        out: &mut Vec<u32>,
-        triple: Option<&[u32; 16]>,
-    ) -> bool {
+    fn try_ws_sam_step(&mut self, token: u32, out: &mut Vec<u32>, triple: Option<&[u32]>) -> bool {
         if triple.is_none() && self.sam_scope.is_none() {
             return false;
         }
@@ -1386,7 +1381,7 @@ impl OxeEngine {
             };
             let live_min_match = model::dflash::SAM_MIN_MATCH;
             let Some((copy_src, match_len)) = (if let Some(block) = triple {
-                if sam_k_max < 15 {
+                if sam_k_max < block.len() - 1 {
                     return false;
                 }
                 self.ws_sam_draft_buf.clear();
@@ -1525,7 +1520,7 @@ impl OxeEngine {
             };
             let live_min_match = model::dflash::SAM_MIN_MATCH;
             let Some((copy_src, match_len)) = (if let Some(block) = triple {
-                if sam_k_max < 15 {
+                if sam_k_max < block.len() - 1 {
                     return false;
                 }
                 self.ws_sam_draft_buf.clear();
@@ -3770,20 +3765,27 @@ impl Engine for OxeEngine {
         Ok(next)
     }
     fn triple_capable(&self) -> bool {
-        self.eng.verify_lanes() >= 16
+        self.eng.verify_lanes() >= 16 && self.linear_capable()
+    }
+    fn linear_capable(&self) -> bool {
+        self.eng.verify_lanes() >= 5
             && (self.dspark.as_ref().is_some_and(|d| d.sam_enabled)
                 || self.dflash2.as_ref().is_some_and(|d| d.sam_enabled))
     }
-    fn decode_triple(
+    fn decode_linear(
         &mut self,
-        block: &[u32; 16],
+        block: &[u32],
         retain: bool,
     ) -> Result<Option<crate::engine::VerifiedBlock>> {
-        if !self.triple_capable() || block.iter().any(|&t| t as usize >= self.n_vocab) {
+        if !(2..=25).contains(&block.len())
+            || !self.linear_capable()
+            || block.iter().any(|&t| t as usize >= self.n_vocab)
+        {
             return Ok(None);
         }
         self.ensure_verify()?;
         let mut out = Vec::new();
+        let block = &block[..block.len().min(self.eng.verify_lanes()).min(16)];
         if !self.try_ws_sam_step(block[0], &mut out, Some(block)) {
             return Ok(None);
         }
