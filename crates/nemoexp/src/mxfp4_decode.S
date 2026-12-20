@@ -52,20 +52,44 @@
     tbl v7.16b, {\lut\().16b}, v7.16b
     shll v24.8h, v6.8b, #8
     ldp q26, q27, [\xptr]
-    fcvtl v4.4s, v24.4h; fmul v4.4s, v4.4s, v29.4s; fmul v4.4s, v4.4s, v26.4s; fadd \acc\().4s, \acc\().4s, v4.4s
-    fcvtl2 v4.4s, v24.8h; fmul v4.4s, v4.4s, v29.4s; fmul v4.4s, v4.4s, v27.4s; fadd \acc\().4s, \acc\().4s, v4.4s
+    fcvtl v4.4s, v24.4h
+    fmul v4.4s, v4.4s, v29.4s
+    fmul v4.4s, v4.4s, v26.4s
+    fadd \acc\().4s, \acc\().4s, v4.4s
+    fcvtl2 v4.4s, v24.8h
+    fmul v4.4s, v4.4s, v29.4s
+    fmul v4.4s, v4.4s, v27.4s
+    fadd \acc\().4s, \acc\().4s, v4.4s
     shll2 v24.8h, v6.16b, #8
     ldp q26, q27, [\xptr, #32]
-    fcvtl v4.4s, v24.4h; fmul v4.4s, v4.4s, v29.4s; fmul v4.4s, v4.4s, v26.4s; fadd \acc\().4s, \acc\().4s, v4.4s
-    fcvtl2 v4.4s, v24.8h; fmul v4.4s, v4.4s, v29.4s; fmul v4.4s, v4.4s, v27.4s; fadd \acc\().4s, \acc\().4s, v4.4s
+    fcvtl v4.4s, v24.4h
+    fmul v4.4s, v4.4s, v29.4s
+    fmul v4.4s, v4.4s, v26.4s
+    fadd \acc\().4s, \acc\().4s, v4.4s
+    fcvtl2 v4.4s, v24.8h
+    fmul v4.4s, v4.4s, v29.4s
+    fmul v4.4s, v4.4s, v27.4s
+    fadd \acc\().4s, \acc\().4s, v4.4s
     shll v24.8h, v7.8b, #8
     ldp q26, q27, [\xptr, #64]
-    fcvtl v4.4s, v24.4h; fmul v4.4s, v4.4s, v29.4s; fmul v4.4s, v4.4s, v26.4s; fadd \acc\().4s, \acc\().4s, v4.4s
-    fcvtl2 v4.4s, v24.8h; fmul v4.4s, v4.4s, v29.4s; fmul v4.4s, v4.4s, v27.4s; fadd \acc\().4s, \acc\().4s, v4.4s
+    fcvtl v4.4s, v24.4h
+    fmul v4.4s, v4.4s, v29.4s
+    fmul v4.4s, v4.4s, v26.4s
+    fadd \acc\().4s, \acc\().4s, v4.4s
+    fcvtl2 v4.4s, v24.8h
+    fmul v4.4s, v4.4s, v29.4s
+    fmul v4.4s, v4.4s, v27.4s
+    fadd \acc\().4s, \acc\().4s, v4.4s
     shll2 v24.8h, v7.16b, #8
     ldp q26, q27, [\xptr, #96]
-    fcvtl v4.4s, v24.4h; fmul v4.4s, v4.4s, v29.4s; fmul v4.4s, v4.4s, v26.4s; fadd \acc\().4s, \acc\().4s, v4.4s
-    fcvtl2 v4.4s, v24.8h; fmul v4.4s, v4.4s, v29.4s; fmul v4.4s, v4.4s, v27.4s; fadd \acc\().4s, \acc\().4s, v4.4s
+    fcvtl v4.4s, v24.4h
+    fmul v4.4s, v4.4s, v29.4s
+    fmul v4.4s, v4.4s, v26.4s
+    fadd \acc\().4s, \acc\().4s, v4.4s
+    fcvtl2 v4.4s, v24.8h
+    fmul v4.4s, v4.4s, v29.4s
+    fmul v4.4s, v4.4s, v27.4s
+    fadd \acc\().4s, \acc\().4s, v4.4s
 .endm
 
 // Build 4 FP32 scale(e) values into vreg from [ptr + off]. Clobbers w15..w17.
@@ -286,17 +310,49 @@ OXE_SYM(nemo_mx_down):
     tbl v3.16b, {v30.16b}, v3.16b
     tbl v4.16b, {v30.16b}, v4.16b
     shll v5.8h, v3.8b, #8
-    fcvtl v0.4s, v5.4h; load_f32_scale4_dec v6, x0, 0, w14; fmul v0.4s, v0.4s, v6.4s; fmul v0.4s, v0.4s, v7.s[0]; fadd v16.4s, v16.4s, v0.4s
-    fcvtl2 v0.4s, v5.8h; load_f32_scale4_dec v6, x0, 4, w14; fmul v0.4s, v0.4s, v6.4s; fmul v0.4s, v0.4s, v7.s[0]; fadd v17.4s, v17.4s, v0.4s
+    fcvtl v0.4s, v5.4h
+    load_f32_scale4_dec v6, x0, 0, w14
+    fmul v0.4s, v0.4s, v6.4s
+    fmul v0.4s, v0.4s, v7.s[0]
+    fadd v16.4s, v16.4s, v0.4s
+    fcvtl2 v0.4s, v5.8h
+    load_f32_scale4_dec v6, x0, 4, w14
+    fmul v0.4s, v0.4s, v6.4s
+    fmul v0.4s, v0.4s, v7.s[0]
+    fadd v17.4s, v17.4s, v0.4s
     shll2 v5.8h, v3.16b, #8
-    fcvtl v0.4s, v5.4h; load_f32_scale4_dec v6, x0, 8, w14; fmul v0.4s, v0.4s, v6.4s; fmul v0.4s, v0.4s, v7.s[0]; fadd v18.4s, v18.4s, v0.4s
-    fcvtl2 v0.4s, v5.8h; load_f32_scale4_dec v6, x0, 12, w14; fmul v0.4s, v0.4s, v6.4s; fmul v0.4s, v0.4s, v7.s[0]; fadd v19.4s, v19.4s, v0.4s
+    fcvtl v0.4s, v5.4h
+    load_f32_scale4_dec v6, x0, 8, w14
+    fmul v0.4s, v0.4s, v6.4s
+    fmul v0.4s, v0.4s, v7.s[0]
+    fadd v18.4s, v18.4s, v0.4s
+    fcvtl2 v0.4s, v5.8h
+    load_f32_scale4_dec v6, x0, 12, w14
+    fmul v0.4s, v0.4s, v6.4s
+    fmul v0.4s, v0.4s, v7.s[0]
+    fadd v19.4s, v19.4s, v0.4s
     shll v5.8h, v4.8b, #8
-    fcvtl v0.4s, v5.4h; load_f32_scale4_dec v6, x0, 16, w14; fmul v0.4s, v0.4s, v6.4s; fmul v0.4s, v0.4s, v7.s[0]; fadd v20.4s, v20.4s, v0.4s
-    fcvtl2 v0.4s, v5.8h; load_f32_scale4_dec v6, x0, 20, w14; fmul v0.4s, v0.4s, v6.4s; fmul v0.4s, v0.4s, v7.s[0]; fadd v21.4s, v21.4s, v0.4s
+    fcvtl v0.4s, v5.4h
+    load_f32_scale4_dec v6, x0, 16, w14
+    fmul v0.4s, v0.4s, v6.4s
+    fmul v0.4s, v0.4s, v7.s[0]
+    fadd v20.4s, v20.4s, v0.4s
+    fcvtl2 v0.4s, v5.8h
+    load_f32_scale4_dec v6, x0, 20, w14
+    fmul v0.4s, v0.4s, v6.4s
+    fmul v0.4s, v0.4s, v7.s[0]
+    fadd v21.4s, v21.4s, v0.4s
     shll2 v5.8h, v4.16b, #8
-    fcvtl v0.4s, v5.4h; load_f32_scale4_dec v6, x0, 24, w14; fmul v0.4s, v0.4s, v6.4s; fmul v0.4s, v0.4s, v7.s[0]; fadd v22.4s, v22.4s, v0.4s
-    fcvtl2 v0.4s, v5.8h; load_f32_scale4_dec v6, x0, 28, w14; fmul v0.4s, v0.4s, v6.4s; fmul v0.4s, v0.4s, v7.s[0]; fadd v23.4s, v23.4s, v0.4s
+    fcvtl v0.4s, v5.4h
+    load_f32_scale4_dec v6, x0, 24, w14
+    fmul v0.4s, v0.4s, v6.4s
+    fmul v0.4s, v0.4s, v7.s[0]
+    fadd v22.4s, v22.4s, v0.4s
+    fcvtl2 v0.4s, v5.8h
+    load_f32_scale4_dec v6, x0, 28, w14
+    fmul v0.4s, v0.4s, v6.4s
+    fmul v0.4s, v0.4s, v7.s[0]
+    fadd v23.4s, v23.4s, v0.4s
     cbnz w10, 90b
     b 6b
 OXE_FUNC_END(nemo_mx_down)
@@ -522,20 +578,44 @@ make_up_n nemo_mxfp4_up8, 8
     tbl v26.16b, {\lut\().16b}, v26.16b
     shll v24.8h, v25.8b, #8
     ldp q27, q28, [\xptr]
-    fcvtl v30.4s, v24.4h; fmul v30.4s, v30.4s, v29.4s; fmul v30.4s, v30.4s, v27.4s; fadd \acc\().4s, \acc\().4s, v30.4s
-    fcvtl2 v30.4s, v24.8h; fmul v30.4s, v30.4s, v29.4s; fmul v30.4s, v30.4s, v28.4s; fadd \acc\().4s, \acc\().4s, v30.4s
+    fcvtl v30.4s, v24.4h
+    fmul v30.4s, v30.4s, v29.4s
+    fmul v30.4s, v30.4s, v27.4s
+    fadd \acc\().4s, \acc\().4s, v30.4s
+    fcvtl2 v30.4s, v24.8h
+    fmul v30.4s, v30.4s, v29.4s
+    fmul v30.4s, v30.4s, v28.4s
+    fadd \acc\().4s, \acc\().4s, v30.4s
     shll2 v24.8h, v25.16b, #8
     ldp q27, q28, [\xptr, #32]
-    fcvtl v30.4s, v24.4h; fmul v30.4s, v30.4s, v29.4s; fmul v30.4s, v30.4s, v27.4s; fadd \acc\().4s, \acc\().4s, v30.4s
-    fcvtl2 v30.4s, v24.8h; fmul v30.4s, v30.4s, v29.4s; fmul v30.4s, v30.4s, v28.4s; fadd \acc\().4s, \acc\().4s, v30.4s
+    fcvtl v30.4s, v24.4h
+    fmul v30.4s, v30.4s, v29.4s
+    fmul v30.4s, v30.4s, v27.4s
+    fadd \acc\().4s, \acc\().4s, v30.4s
+    fcvtl2 v30.4s, v24.8h
+    fmul v30.4s, v30.4s, v29.4s
+    fmul v30.4s, v30.4s, v28.4s
+    fadd \acc\().4s, \acc\().4s, v30.4s
     shll v24.8h, v26.8b, #8
     ldp q27, q28, [\xptr, #64]
-    fcvtl v30.4s, v24.4h; fmul v30.4s, v30.4s, v29.4s; fmul v30.4s, v30.4s, v27.4s; fadd \acc\().4s, \acc\().4s, v30.4s
-    fcvtl2 v30.4s, v24.8h; fmul v30.4s, v30.4s, v29.4s; fmul v30.4s, v30.4s, v28.4s; fadd \acc\().4s, \acc\().4s, v30.4s
+    fcvtl v30.4s, v24.4h
+    fmul v30.4s, v30.4s, v29.4s
+    fmul v30.4s, v30.4s, v27.4s
+    fadd \acc\().4s, \acc\().4s, v30.4s
+    fcvtl2 v30.4s, v24.8h
+    fmul v30.4s, v30.4s, v29.4s
+    fmul v30.4s, v30.4s, v28.4s
+    fadd \acc\().4s, \acc\().4s, v30.4s
     shll2 v24.8h, v26.16b, #8
     ldp q27, q28, [\xptr, #96]
-    fcvtl v30.4s, v24.4h; fmul v30.4s, v30.4s, v29.4s; fmul v30.4s, v30.4s, v27.4s; fadd \acc\().4s, \acc\().4s, v30.4s
-    fcvtl2 v30.4s, v24.8h; fmul v30.4s, v30.4s, v29.4s; fmul v30.4s, v30.4s, v28.4s; fadd \acc\().4s, \acc\().4s, v30.4s
+    fcvtl v30.4s, v24.4h
+    fmul v30.4s, v30.4s, v29.4s
+    fmul v30.4s, v30.4s, v27.4s
+    fadd \acc\().4s, \acc\().4s, v30.4s
+    fcvtl2 v30.4s, v24.8h
+    fmul v30.4s, v30.4s, v29.4s
+    fmul v30.4s, v30.4s, v28.4s
+    fadd \acc\().4s, \acc\().4s, v30.4s
 .endm
 
 .macro u24_half a, b, c, d, op, kind
@@ -1139,17 +1219,33 @@ OXE_FUNC_END(nemo_mxfp4_up4_2r)
     tbl v3.16b, {v30.16b}, v3.16b
     tbl v4.16b, {v30.16b}, v4.16b
     shll v24.8h, v3.8b, #8
-    fcvtl v16.4s, v24.4h; load_f32_scale4_dec v6, x13, 0, w14; fmul v16.4s, v16.4s, v6.4s
-    fcvtl2 v17.4s, v24.8h; load_f32_scale4_dec v6, x13, 4, w14; fmul v17.4s, v17.4s, v6.4s
+    fcvtl v16.4s, v24.4h
+    load_f32_scale4_dec v6, x13, 0, w14
+    fmul v16.4s, v16.4s, v6.4s
+    fcvtl2 v17.4s, v24.8h
+    load_f32_scale4_dec v6, x13, 4, w14
+    fmul v17.4s, v17.4s, v6.4s
     shll2 v24.8h, v3.16b, #8
-    fcvtl v18.4s, v24.4h; load_f32_scale4_dec v6, x13, 8, w14; fmul v18.4s, v18.4s, v6.4s
-    fcvtl2 v19.4s, v24.8h; load_f32_scale4_dec v6, x13, 12, w14; fmul v19.4s, v19.4s, v6.4s
+    fcvtl v18.4s, v24.4h
+    load_f32_scale4_dec v6, x13, 8, w14
+    fmul v18.4s, v18.4s, v6.4s
+    fcvtl2 v19.4s, v24.8h
+    load_f32_scale4_dec v6, x13, 12, w14
+    fmul v19.4s, v19.4s, v6.4s
     shll v24.8h, v4.8b, #8
-    fcvtl v20.4s, v24.4h; load_f32_scale4_dec v6, x13, 16, w14; fmul v20.4s, v20.4s, v6.4s
-    fcvtl2 v21.4s, v24.8h; load_f32_scale4_dec v6, x13, 20, w14; fmul v21.4s, v21.4s, v6.4s
+    fcvtl v20.4s, v24.4h
+    load_f32_scale4_dec v6, x13, 16, w14
+    fmul v20.4s, v20.4s, v6.4s
+    fcvtl2 v21.4s, v24.8h
+    load_f32_scale4_dec v6, x13, 20, w14
+    fmul v21.4s, v21.4s, v6.4s
     shll2 v24.8h, v4.16b, #8
-    fcvtl v22.4s, v24.4h; load_f32_scale4_dec v6, x13, 24, w14; fmul v22.4s, v22.4s, v6.4s
-    fcvtl2 v23.4s, v24.8h; load_f32_scale4_dec v6, x13, 28, w14; fmul v23.4s, v23.4s, v6.4s
+    fcvtl v22.4s, v24.4h
+    load_f32_scale4_dec v6, x13, 24, w14
+    fmul v22.4s, v22.4s, v6.4s
+    fcvtl2 v23.4s, v24.8h
+    load_f32_scale4_dec v6, x13, 28, w14
+    fmul v23.4s, v23.4s, v6.4s
     mov w25, w28
 \lbl:
     rbit w26, w25

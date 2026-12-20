@@ -263,6 +263,9 @@ const KNOWN: &[(&str, Kind)] = &[
     // Nano opens or creates this file. Relative paths and arbitrary extensions are valid.
     ("OXE_NEMO_PACK_CACHE", Kind::Any),
     ("OXE_NEMO_KV_FP8", Kind::Bool01),
+    ("OXE_ADAPTIVE_DRAFTER", Kind::Word(&["off", "auto", "on"])),
+    ("OXE_HOT_REWIND_RING", Kind::Word(&["off", "auto", "on"])),
+    ("OXE_HOT_REWIND_RING_MB", Kind::Uint(0, 2048)),
     ("OXE_SNAPSHOT_DELTA_ZSTD", Kind::Bool01),
     ("OXE_NEMO_STATS", Kind::Bool01),
     ("OXE_NEMO_ONLINE_DISTILL", ONLINE_MODE),
@@ -1116,6 +1119,20 @@ fn astra_proposal_flags() {
     assert!(report.errors.is_empty() && report.warnings.is_empty());
     for (key, _) in &env[..2] {
         assert_eq!(check_env(&[(key.clone(), "2".into())]).errors.len(), 1);
+    }
+}
+
+#[test]
+fn adaptive_and_rewind_settings() {
+    let valid = |key: &str, value: &str| check_env(&[(key.into(), value.into())]).errors.is_empty();
+    for key in ["OXE_ADAPTIVE_DRAFTER", "OXE_HOT_REWIND_RING"] {
+        for mode in ["off", "auto", "on", " AUTO "] {
+            assert!(valid(key, mode));
+        }
+        assert!(!valid(key, "maybe"));
+    }
+    for (n, ok) in [("0", true), ("2048", true), ("2049", false), ("-1", false)] {
+        assert_eq!(valid("OXE_HOT_REWIND_RING_MB", n), ok);
     }
 }
 
