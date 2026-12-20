@@ -4723,3 +4723,110 @@ fn adaptive_pool_decode_mtp_and_sam_match_plain_bits() {
         }
     }
 }
+
+#[test]
+fn attn_prefetch_exact_routes() {
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    for overlap in [false, true] {
+        for scale in [0., -8.] {
+            let run = |mode| {
+                let mut e = overlap_model(dir.path(), Q8, 100, 4, overlap);
+                // Suppress or amplify the mixer contribution. The current
+                // route is independent of it, subsequent layers are not.
+                for (_, w) in &mut Arc::get_mut(&mut e.graph.shared).unwrap().plan.blocks[..40] {
+                    for x in w.v.get_mut("hc_attn_write").unwrap() {
+                        *x *= scale;
+                    }
+                }
+                e.graph.shared.lock().unwrap().cache.attn_prefetch = mode;
+                let mut result = Vec::new();
+                for token in [1, 3, 2] {
+                    result.push((bits(&e.decode(token).unwrap()), checkpoint(&e)));
+                }
+                let s = &e.graph.stats;
+                assert!(s.decode_misses > 0);
+                let expected = if mode == Mode::Off {
+                    0
+                } else {
+                    s.decode_misses
+                };
+                assert_eq!(s.attn_prefetch_submitted, expected);
+                assert_eq!(s.attn_prefetch_hits, expected);
+                eprintln!(
+                    "scale={scale} overlap={overlap} mode={mode} selected={}/{} misses={}",
+                    s.attn_prefetch_hits, s.attn_prefetch_submitted, s.decode_misses
+                );
+                (result, s.decode_misses)
+            };
+            let baseline = run(Mode::Off);
+            for mode in [Mode::On, Mode::Auto] {
+                assert!(baseline == run(mode));
+            }
+        }
+    }
+}
+
+#[test]
+fn attn_prefetch_auto_gate() {
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    for slots in [100, 464] {
+        let mut e = overlap_model(dir.path(), Q8, slots, 2, false);
+        e.graph.shared.lock().unwrap().cache.attn_prefetch = Mode::Auto;
+        e.graph.stats.attn_hit_streak = 16;
+        e.decode(1).unwrap();
+        let s = &e.graph.stats;
+        assert!(s.decode_misses > 0);
+        // First cold layer wakes auto, unless the entire trunk fits.
+        assert_eq!(s.attn_prefetch_layers, if slots == 100 { 27 } else { 0 });
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "testkit"))]
+#[test]
+fn attn_prefetch_stq_bits() {
+    use crate::stq::Format;
+    for format in [Format::Stq1, Format::Stq2] {
+        // Keep the exact same checkpoint identity across runs. Release
+        // the ring between modes so each starts with ten cold records.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mini.stq");
+        let mut e = mini_stq_engine(&path, format);
+        e.attach_fast_stq(&path).unwrap();
+        let mut run = |mode| {
+            e.reset();
+            e.release_fast_stq_ring().unwrap();
+            e.begin_request();
+            e.set_fast_stq_decode(true);
+            e.graph.shared.lock().unwrap().cache.attn_prefetch = mode;
+            let out = bits(&e.decode(1).unwrap());
+            let s = &e.graph.stats;
+            assert_eq!(s.stq_misses, 10);
+            assert_eq!(
+                s.attn_prefetch_submitted,
+                if mode == Mode::On { 10 } else { 0 }
+            );
+            assert_eq!(s.attn_prefetch_hits, s.attn_prefetch_submitted);
+            let saved = checkpoint(&e);
+            e.reset();
+            e.begin_request();
+            e.set_fast_stq_decode(true);
+            assert_eq!(bits(&e.decode(1).unwrap()), out);
+            assert_eq!(e.graph.stats.stq_misses, 0);
+            assert_eq!(e.graph.stats.attn_prefetch_submitted, 0);
+            (out, saved)
+        };
+        let baseline = run(Mode::Off);
+        for mode in [Mode::Auto, Mode::On] {
+            assert!(baseline == run(mode));
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn attn_prefetch_fixture() -> (Arc<NemoShared>, Shape) {
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    (overlap_model(dir.path(), Q8, 100, 2, false).shared(), S)
+}
