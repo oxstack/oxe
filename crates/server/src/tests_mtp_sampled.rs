@@ -85,6 +85,30 @@ impl Engine for Spec {
         });
         Ok(Some((path.output().to_vec(), rows)))
     }
+    fn decode_linear(
+        &mut self,
+        block: &[u32],
+        _: bool,
+    ) -> crate::engine::Result<Option<crate::engine::VerifiedBlock>> {
+        self.before = Some(self.inner.snapshot()?);
+        self.appended.clear();
+        let mut winners = Vec::new();
+        let mut rows = Vec::new();
+        for &t in block {
+            if winners.last().is_some_and(|&want| want != t) {
+                break;
+            }
+            self.appended.push(t);
+            let row = self.inner.decode(t)?;
+            winners.push(crate::sampling::argmax(row));
+            rows.push(row.to_vec());
+        }
+        Ok(Some(crate::engine::VerifiedBlock {
+            extra: self.appended[1..].to_vec(),
+            winners,
+            rows,
+        }))
+    }
     fn decode_spec(&mut self, t: u32) -> crate::engine::Result<Option<(Vec<u32>, Vec<Vec<f32>>)>> {
         self.calls += 1;
         self.before = Some(self.inner.snapshot()?);
@@ -255,4 +279,50 @@ fn sampled_tree_sibling_marginals_watchdog_and_eog() {
     assert_eq!(got.tokens, [88, eos]);
     assert_eq!(w.engine.rewinds, 1);
     assert_eq!(w.engine.inner.tokens, w.cache.tokens);
+}
+
+#[test]
+fn compiler_oracle_preserves_serial_draws_and_state() {
+    let tok = crate::tests_echo::synth_tokenizer();
+    let prompt = tok.encode("struct Pair { first: usize, second: usize }", false, false);
+    let script = tok.encode("Pair {\n    first: 1,\n    second: 2,\n}", false, false);
+    let mk = || StubEngine::new(1024, tok.n_vocab(), tok.eos.unwrap(), script.clone());
+    for temp in [0., 0.5, 1.] {
+        let mut gp = sampled(42);
+        gp.sampling.temperature = temp;
+        gp.n_predict = script.len() as i64;
+        gp.spec_depth = Some(12);
+        let mut plain = Worker::new(mk(), 4);
+        plain.compiler_oracle = false;
+        let mut w = Worker::new(
+            Spec {
+                inner: mk(),
+                depth: 0,
+                tree: false,
+                before: None,
+                appended: vec![],
+                calls: 0,
+                rewinds: 0,
+            },
+            4,
+        );
+        w.compiler_oracle = true;
+        w.mtp_sampled = true;
+        let before = crate::compiler_oracle::counters();
+        let want = plain.generate(&tok, &prompt, &gp, &mut |_| true).unwrap();
+        let got = w.generate(&tok, &prompt, &gp, &mut |_| true).unwrap();
+        assert_eq!(got.tokens, want.tokens);
+        assert_eq!(w.engine.inner.tokens, plain.engine.tokens);
+        let after = crate::compiler_oracle::counters();
+        for key in [
+            "compiler_oracle_proposals",
+            "compiler_oracle_hits",
+            "compiler_oracle_tokens_accepted",
+        ] {
+            assert!(
+                after[key].as_u64() > before[key].as_u64(),
+                "{key} temp={temp}"
+            );
+        }
+    }
 }

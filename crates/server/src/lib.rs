@@ -6,6 +6,7 @@ pub mod anthropic;
 pub mod api;
 pub mod batch;
 pub mod cache;
+mod compiler_oracle;
 mod cow_pool;
 pub mod cpu_pools;
 pub mod defaults;

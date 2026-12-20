@@ -512,6 +512,9 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_W4A8_HOST_BANK_MB", Kind::Any),
     ("OXE_TOOL_ESCAPE_SAM", Kind::Bool01),
     ("OXE_TOOL_SCHEMA_SPEC", Kind::Bool01),
+    ("OXE_COMPILER_ORACLE", Kind::Bool01),
+    ("OXE_FUTURE_TURN", Kind::Bool01),
+    ("OXE_FUTURE_TURN_ROOT", Kind::Any),
     ("OXE_WORKSPACE_SAM", Kind::Any),
     ("OXE_ONLINE_FAST_WEIGHTS", Kind::Bool01),
     ("OXE_ASYNC_DRAFT_OVERLAP", Kind::Bool01),
@@ -975,5 +978,19 @@ fn nano_coarse2_mode() {
     }
     for mode in ["", "1", "true", "yes"] {
         assert_eq!(check(mode).errors.len(), 1);
+    }
+}
+
+#[test]
+fn astra_proposal_flags() {
+    let env = [
+        ("OXE_FUTURE_TURN".into(), "1".into()),
+        ("OXE_COMPILER_ORACLE".into(), "0".into()),
+        ("OXE_FUTURE_TURN_ROOT".into(), "/tmp/project".into()),
+    ];
+    let report = check_env(&env);
+    assert!(report.errors.is_empty() && report.warnings.is_empty());
+    for (key, _) in &env[..2] {
+        assert_eq!(check_env(&[(key.clone(), "2".into())]).errors.len(), 1);
     }
 }
