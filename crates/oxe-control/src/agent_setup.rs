@@ -117,6 +117,9 @@ fn specs(agent: Agent, o: &Options) -> Result<Vec<Spec>> {
     let model = select(&[&o.model], Some(&o.model), None)?;
     let command = o.mcp_command.as_deref().unwrap_or("oxe");
     let mut server = json!({"command":command,"args":["mcp","--endpoint",base]});
+    let fast_model =
+        (!model.ends_with(":fast") && !model.ends_with(":turbo") && !model.ends_with(":strict"))
+            .then(|| format!("{model}:fast"));
     let mut add = match agent {
         Agent::ClaudeCode => {
             json!({"env":{"ANTHROPIC_BASE_URL":base,"ANTHROPIC_API_KEY":"oxe-local","ANTHROPIC_MODEL":model}})
@@ -126,10 +129,23 @@ fn specs(agent: Agent, o: &Options) -> Result<Vec<Spec>> {
         }
         Agent::Cursor => json!({}),
         Agent::Opencode => {
-            json!({"provider":{"oxe":{"npm":"@ai-sdk/openai-compatible","name":"OXE","options":{"baseURL":api,"apiKey":"oxe-local"},"models":{(model):{"name":model}}}}})
+            let mut models = serde_json::Map::new();
+            models.insert(model.to_string(), json!({"name": model}));
+            if let Some(fast) = &fast_model {
+                models.insert(fast.clone(), json!({"name": format!("{fast} (Fast)")}));
+            }
+            json!({"provider":{"oxe":{"npm":"@ai-sdk/openai-compatible","name":"OXE","options":{"baseURL":api,"apiKey":"oxe-local"},"models":models}}})
         }
         Agent::Continue => {
-            json!({"models":[{"name":"OXE","provider":"openai","model":model,"apiBase":api,"apiKey":"oxe-local"}]})
+            let mut entries = vec![
+                json!({"name":"OXE","provider":"openai","model":model,"apiBase":api,"apiKey":"oxe-local"}),
+            ];
+            if let Some(fast) = &fast_model {
+                entries.push(
+                    json!({"name":"OXE (Fast)","provider":"openai","model":fast,"apiBase":api,"apiKey":"oxe-local"}),
+                );
+            }
+            json!({"models": entries})
         }
     };
     let mut files = vec![];
@@ -368,7 +384,10 @@ fn continue_yaml(raw: &str, add: &Value, expected: &Value, action: Action) -> Re
                 if value.is_string() {
                     candidate.push_str(&format!(" {value}{newline}"));
                 } else {
-                    candidate.push_str(&format!("{newline}  - {}{newline}", value[0]));
+                    for elem in value.as_array().ok_or(INVALID)? {
+                        candidate.push_str(&format!("{newline}  - {elem}"));
+                    }
+                    candidate.push_str(newline);
                 }
             }
             continue;
@@ -381,15 +400,20 @@ fn continue_yaml(raw: &str, add: &Value, expected: &Value, action: Action) -> Re
             }
             continue;
         }
-        let item = format!("- {}", value[0]);
+        let items: Vec<String> = value
+            .as_array()
+            .ok_or(INVALID)?
+            .iter()
+            .map(|elem| format!("- {elem}"))
+            .collect();
         let mut indent = None;
-        let mut owned = None;
+        let mut owned = Vec::new();
         for row in lines {
             let text = row.trim_start();
             if text.starts_with("- ") {
                 indent.get_or_insert(row.len() - text.len());
-                if text.trim_end() == item {
-                    owned = Some(end..end + row.len());
+                if items.iter().any(|item| text.trim_end() == item) {
+                    owned.push(end..end + row.len());
                 }
             } else if text == row && !text.starts_with('#') {
                 break;
@@ -399,16 +423,20 @@ fn continue_yaml(raw: &str, add: &Value, expected: &Value, action: Action) -> Re
         if action == Action::Install {
             let rest = line[header.len()..].trim_start();
             let empty = rest.starts_with("[]").then_some(header_end - rest.len());
-            candidate.insert_str(
-                end,
-                &format!("{}{item}{newline}", " ".repeat(indent.unwrap_or(2))),
-            );
+            let pad = " ".repeat(indent.unwrap_or(2));
+            let mut block = String::new();
+            for item in &items {
+                block.push_str(&format!("{pad}{item}{newline}"));
+            }
+            candidate.insert_str(end, &block);
             if let Some(pos) = empty {
                 candidate.replace_range(pos..pos + 2, "");
             }
-        } else if let Some(range) = owned {
+        } else if !owned.is_empty() {
             let remove_header = expected.get(key).is_none() && line.trim() == header;
-            candidate.replace_range(range, "");
+            for range in owned.into_iter().rev() {
+                candidate.replace_range(range, "");
+            }
             if remove_header {
                 candidate.replace_range(start..header_end, "");
             } else if expected[key] == json!([]) {
@@ -1073,5 +1101,46 @@ mod tests {
         assert!(tx.commit().is_err());
         assert!(!dir.path().join(Agent::ClaudeCode.path()).exists());
         assert!(!marker(dir.path(), Agent::ClaudeCode).exists());
+    }
+
+    #[test]
+    fn opencode_and_continue_register_both_strict_and_fast_routes() {
+        let opts = Options {
+            model: "nemochonk-nano-95b".into(),
+            ..Default::default()
+        };
+        let oc = specs(Agent::Opencode, &opts).unwrap().remove(0);
+        let oc_models = oc.add["provider"]["oxe"]["models"].as_object().unwrap();
+        assert!(oc_models.contains_key("nemochonk-nano-95b"));
+        assert!(oc_models.contains_key("nemochonk-nano-95b:fast"));
+
+        let cont = specs(Agent::Continue, &opts).unwrap().remove(0);
+        let cont_models = cont.add["models"].as_array().unwrap();
+        assert_eq!(cont_models.len(), 2);
+        assert_eq!(cont_models[0]["model"], "nemochonk-nano-95b");
+        assert_eq!(cont_models[1]["model"], "nemochonk-nano-95b:fast");
+        assert_ne!(cont_models[0]["name"], cont_models[1]["name"]);
+
+        // Already-suffixed model IDs do not duplicate the mode suffix.
+        for suffixed in [
+            "nemochonk-nano-95b:fast",
+            "nemochonk-nano-95b:strict",
+            "nemochonk-nano-95b:turbo",
+        ] {
+            let suff_opts = Options {
+                model: suffixed.into(),
+                ..Default::default()
+            };
+            let oc_s = specs(Agent::Opencode, &suff_opts).unwrap().remove(0);
+            assert_eq!(
+                oc_s.add["provider"]["oxe"]["models"]
+                    .as_object()
+                    .unwrap()
+                    .len(),
+                1
+            );
+            let cont_s = specs(Agent::Continue, &suff_opts).unwrap().remove(0);
+            assert_eq!(cont_s.add["models"].as_array().unwrap().len(), 1);
+        }
     }
 }
