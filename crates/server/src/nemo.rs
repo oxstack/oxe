@@ -946,6 +946,16 @@ impl crate::batch::qwen4_driver::BatchEngine for Nano {
         // The shared arena charges GDP and KV independently at allocation.
         count <= 4 && self.inner.shared().session_fits(history as u64)
     }
+    fn fork_chats(&self, count: usize, limit: usize) -> Result<Vec<NanoChat>> {
+        (0..count)
+            .map(|_| {
+                Ok(NanoChat {
+                    engine: self.inner.fork_prefix(limit).map_err(EngineError)?,
+                    logits: vec![],
+                })
+            })
+            .collect()
+    }
     fn new_chat(&self) -> Result<NanoChat> {
         Ok(NanoChat {
             engine: self.inner.shared().new_session().map_err(EngineError)?,

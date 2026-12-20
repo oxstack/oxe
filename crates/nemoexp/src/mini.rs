@@ -425,6 +425,27 @@ pub fn mini_engine() -> Engine {
     model(dir.path(), 256, Bf16)
 }
 
+/// Local multi-session fixture with room for eight trajectories.
+#[cfg(feature = "testkit")]
+pub fn mini_batch_engine() -> Engine {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut tensors, _) = fixtures();
+    // Remove the standard fixture's forced token 0 so seeded draws diverge.
+    tensors.get_mut("output.weight").unwrap().2[..2 * S.d].fill(0);
+    write_st(dir.path(), tensors);
+    let (f, d) = weights::Files::open(dir.path()).unwrap();
+    Engine::new(
+        (f.plan(&d, S, true, Bf16).unwrap(), 2048),
+        S,
+        256,
+        INITIAL_DEPTH,
+        pool(&[]).unwrap(),
+        false,
+        || Some(u64::MAX),
+    )
+    .unwrap()
+}
+
 /// A real miniature trunk with a cyclic next-token head for server stop tests.
 #[cfg(feature = "testkit")]
 pub fn mini_copy_engine() -> Engine {
