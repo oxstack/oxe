@@ -17,6 +17,8 @@
 //!        tiles (`pf_expert_{iq2s,iq3,iq3s}_rows`) for gate, up, AND down.
 
 mod admission;
+mod attn;
+pub use attn::AttnPrefetchStats;
 mod residency;
 mod vault;
 
@@ -1537,15 +1539,30 @@ impl LayerPool {
         geom: &LayerGeom,
         out_reqs: &mut Vec<Req>,
     ) -> bool {
+        if let Some(r) = self.plan_prediction(e, fd, geom, false) {
+            out_reqs.push(r);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn plan_prediction(
+        &mut self,
+        e: usize,
+        fd: i32,
+        geom: &LayerGeom,
+        protect_demand: bool,
+    ) -> Option<Req> {
         if e >= EXPERTS || self.map[e] >= 0 {
-            return false;
+            return None;
         }
         if self.vault.as_ref().is_some_and(|v| v.contains(e)) {
-            return false;
+            return None;
         }
         let target = if self.n == EXPERTS {
             if self.all_warm {
-                return false;
+                return None;
             }
             self.warm_alloc_slot(e, false)
         } else if self.main_n < self.n {
@@ -1564,7 +1581,9 @@ impl LayerPool {
                 let mut best = None;
                 let mut best_key = (u8::MAX, u64::MAX);
                 for s in self.main_n..self.n {
-                    if self.state[s].load(Acquire) == PENDING {
+                    if (protect_demand && self.stamp[s] != 0)
+                        || self.state[s].load(Acquire) == PENDING
+                    {
                         continue;
                     }
                     let key = (u8::from(self.stamp[s] != 0), self.last[s]);
@@ -1579,14 +1598,12 @@ impl LayerPool {
             // Tiny pool (< 48 slots, no Window): only fill empty slots, never evict resident ones.
             (0..self.n).find(|&s| self.owner[s] < 0 && self.state[s].load(Acquire) != PENDING)
         };
-        let Some(s) = target else {
-            return false;
-        };
+        let s = target?;
         if self.n < EXPERTS {
             let outstanding =
                 self.traffic.issued - self.traffic.useful - self.traffic.late - self.traffic.wasted;
             if outstanding >= (self.staging_limit * self.slot) as u64 {
-                return false;
+                return None;
             }
             self.speculative[e] = true;
             self.traffic.issued += self.slot as u64;
@@ -1607,15 +1624,14 @@ impl LayerPool {
         if residency::ENABLED {
             residency::access(geom, e, 0, 0, 8, 0);
         }
-        out_reqs.push(Req {
+        Some(Req {
             class: ReqClass::Prefetch,
             fd,
             buf,
             len: geom.slot as u32,
             off: geom.base_off + (e * geom.slot) as u64,
             state: &self.state[s] as *const AtomicU8,
-        });
-        true
+        })
     }
 
     /// Bounded warm-state promotion of super-hot prefill experts from CPU `Arena` slots
@@ -2725,6 +2741,7 @@ impl RouteCapture {
 }
 
 pub struct Qwen4Experts {
+    attn: attn::Planner,
     stq: crate::stq::Sidecar,
     lowrank: Option<crate::lowrank_experts::Bank>,
     geom: Vec<LayerGeom>,
@@ -2770,6 +2787,11 @@ impl Drop for Qwen4Experts {
         residency::finish();
         if let Some(h) = self.io_thread.take() {
             let _ = h.join();
+        }
+        let stats = self.attn_prefetch_stats();
+        if stats.attn_prefetch_layers != 0 {
+            eprintln!("qwen4-r4: attn_prefetch_layers={} attn_prefetch_submitted={} attn_prefetch_hits={}",
+                stats.attn_prefetch_layers, stats.attn_prefetch_submitted, stats.attn_prefetch_hits);
         }
         let mut total = PrefetchBytes::default();
         for p in self.pools.get_mut() {
@@ -3798,6 +3820,7 @@ impl Qwen4Experts {
         }
         residency::start(&geom, &pools);
         Ok(Box::new(Self {
+            attn: attn::Planner::from_env(),
             stq: crate::stq::Sidecar::new(weights, model_path),
             lowrank,
             geom,
@@ -4900,6 +4923,7 @@ impl Qwen4Experts {
                 pool.vault = vault.and_then(|mut v| v.discard_records().then_some(v));
             }
             let shared = &mut *self.sh.get();
+            self.attn.reset();
             shared.spec_prefetch.reset_pending();
             shared.fetched_layer = usize::MAX;
             shared.b_prep_layer = usize::MAX;
@@ -6767,7 +6791,14 @@ impl Qwen4Experts {
     /// Validate and map on the first fast generation, before graph workers start.
     pub fn prepare_stq(&self, fast: bool) -> Result<(), String> {
         self.stq
-            .prepare(fast, self.scratch.len(), || self.release_cpu_arena(true))
+            .prepare(fast, self.scratch.len(), || self.release_cpu_arena(true))?;
+        #[cfg(target_os = "linux")]
+        if fast && self.attn.mode != attn::Mode::Off && self.attn.file.get().is_none() {
+            if let Some(file) = self.stq.advice_file() {
+                let _ = self.attn.file.set(file);
+            }
+        }
+        Ok(())
     }
     pub fn set_stq_decode(&self, on: bool) {
         // Called on the quiescent engine thread after strict prefill or a
@@ -6780,6 +6811,9 @@ impl Qwen4Experts {
             }
             self.stq.enable(true);
         } else {
+            if self.stq.active() && !on {
+                unsafe { self.attn.reset() };
+            }
             self.stq.enable(on);
         }
     }
@@ -10322,6 +10356,9 @@ struct ExpertView {
 
 unsafe extern "C" fn expert_cb(call: *const FgExpertCall, ud: *mut c_void) {
     let this = &*(ud as *const Qwen4Experts);
+    if this.attn_callback(&*call) {
+        return;
+    }
     if this.stq.dispatch(&*call) {
         return;
     }
@@ -10802,7 +10839,7 @@ mod mid_verify_tests {
         assert_eq!(fresh.warm_cursor, EXPERTS);
     }
 
-    fn prewarm_fixture() -> Box<Qwen4Experts> {
+    pub(super) fn prewarm_fixture() -> Box<Qwen4Experts> {
         let slot_sz = 4096usize;
         let n_layers = 2usize;
         let total_bytes = n_layers * EXPERTS * slot_sz;
@@ -10848,6 +10885,7 @@ mod mid_verify_tests {
             },
         );
         Box::new(Qwen4Experts {
+            attn: Default::default(),
             stq: Default::default(),
             lowrank: None,
             geom,
@@ -12645,6 +12683,7 @@ mod tests {
         }
 
         let exp = Qwen4Experts {
+            attn: Default::default(),
             stq: Default::default(),
             lowrank: None,
             geom,
@@ -13064,6 +13103,7 @@ mod tests {
             pool.state[slot].store(READY, Release);
         }
         Box::new(Qwen4Experts {
+            attn: Default::default(),
             stq: Default::default(),
             lowrank: None,
             geom: vec![g],
@@ -14173,6 +14213,7 @@ mod tests {
         pool.all_warm = true;
 
         let exp = Qwen4Experts {
+            attn: Default::default(),
             stq: Default::default(),
             lowrank: None,
             geom,
@@ -15119,6 +15160,7 @@ mod tests {
         let drop_enabled = AtomicU8::new(0);
 
         let mut exp = Box::new(Qwen4Experts {
+            attn: Default::default(),
             stq: Default::default(),
             lowrank: None,
             geom,

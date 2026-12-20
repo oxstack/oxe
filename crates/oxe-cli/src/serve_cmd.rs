@@ -2338,6 +2338,7 @@ impl Host {
             "OXE_NEMO_GDP_PREFIX",
             "OXE_NEMO_MTP_MAX_DEPTH",
             "OXE_NEMO_ATTN_PREFETCH",
+            "OXE_QWEN4_ATTN_PREFETCH",
             "OXE_NEMO_EXPERT_OVERLAP",
             "OXE_NEMO_MTP_SLOTS",
             "OXE_NEMO_PACK_CACHE",
@@ -3980,6 +3981,7 @@ margin_bytes = 1
             ("OXE_NEMO_DRAFT_VOCAB", "0"),
             ("OXE_NEMO_LATIN_VOCAB_ONLY", "1"),
             ("OXE_QWEN4_LATIN_VOCAB_ONLY", "1"),
+            ("OXE_QWEN4_ATTN_PREFETCH", "on"),
         ];
         // Isolate ambient overrides from concurrent tests.
         if settings

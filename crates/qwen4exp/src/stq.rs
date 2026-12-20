@@ -4,7 +4,87 @@ use crate::qwen4_experts::{EXPERTS, FF_EXP, LAYERS, N_EMBD, TOP_K};
 use half::f16;
 mod kernel;
 use kernel::{dot, Rate};
-mod store;
+mod store {
+
+    #[cfg(target_os = "linux")]
+    impl Sidecar {
+        // Open once during preparation. A pack may have been replaced by
+        // rename since validation, so match its size and checked trailer.
+        pub(crate) fn advice_file(&self) -> Option<File> {
+            let bank = self.bank.get()?;
+            let file = File::open(explicit_path().as_deref().unwrap_or(&self.sibling)).ok()?;
+            let end = bank.data.len().checked_sub(32)?;
+            let mut trailer = [0; 32];
+            if file.metadata().ok()?.len() != bank.data.len() as u64 {
+                return None;
+            }
+            file.read_exact_at(&mut trailer, end as u64).ok()?;
+            (trailer == bank.data[end..]).then_some(file)
+        }
+
+        pub(crate) fn advise_expert(&self, file: &File, layer: usize, expert: usize) -> bool {
+            use std::os::fd::AsRawFd;
+            let Some(bank) = self.bank.get() else {
+                return false;
+            };
+            if layer >= LAYERS || expert >= EXPERTS {
+                return false;
+            }
+            let key = layer * EXPERTS + expert;
+            let start = HEADER + bank.plan.index(key).1;
+            let end = HEADER + bank.plan.index(key + 1).1;
+            if end > bank.data.len() - 32 || start >= end {
+                return false;
+            }
+            // SAFETY: validated record bounds fit off_t, the fd remains
+            // owned throughout this call and no mapping contents change.
+            unsafe {
+                libc::posix_fadvise(
+                    file.as_raw_fd(),
+                    start as _,
+                    (end - start) as _,
+                    libc::POSIX_FADV_WILLNEED,
+                ) == 0
+            }
+        }
+
+        #[cfg(test)]
+        pub(crate) fn advice_fixture(format: Format) -> (Self, File) {
+            let mut file = tempfile::NamedTempFile::new().unwrap();
+            let id = fingerprint(std::iter::empty()).unwrap();
+            let plan = Plan::Mixed;
+            let mut bytes = vec![0; HEADER + plan.index(TOP_K).1];
+            bytes[..8].copy_from_slice(if format == Format::V1 {
+                b"OXQSTQ1\0"
+            } else {
+                b"OXQSTQ2\0"
+            });
+            bytes[8] = format as u8;
+            bytes[9] = 9;
+            bytes[16..HEADER].copy_from_slice(&id);
+            bytes[HEADER..].fill(0x10); // finite nonzero FP16 scales in both codecs
+            let mut digest = Checksum::new(format);
+            digest.update(&bytes);
+            bytes.extend_from_slice(&digest.finalize());
+            file.write_all(&bytes).unwrap();
+            let side = Self {
+                files: Some(Ok(Vec::new())),
+                sibling: file.path().to_owned(),
+                ..Default::default()
+            };
+            side.load(file.path(), 1, TOP_K, || Ok(())).unwrap();
+            let fd = side.advice_file().unwrap();
+            (side, fd)
+        }
+    }
+    include!("stq/store.rs");
+}
+
+#[cfg(test)]
+pub(crate) fn allocations() -> usize {
+    tests::ALLOCS.with(|n| n.get())
+}
+
 pub(crate) use store::checkpoint;
 pub(crate) use store::Sidecar;
 pub use store::{check_mapped_fallback, pack, pack_format, pack_profile, Format};
