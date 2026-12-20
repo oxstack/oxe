@@ -17,7 +17,7 @@ On Snapdragon X Elite Linux with 32 GiB, Qwen4 on the oxe v0.9.1 preview answere
 ## Benchmarks
 ### oxe v0.9.1 vs llama.cpp v1.2.0
 
-**Preview · tok/s** · Each chip and model compares **oxe v0.9.1 preview** (with speedup from the JSON medians) directly against **llama.cpp v1.2.0** on the row below. Higher is faster. Three passes per workload, with 4,096 uncached tokens for prefill and a repeated prompt for warm edits. LLMs use lossless decoding. Only image models offer `:fast`, `:turbo` and `:strict` modes.
+**Preview · tok/s** · Each chip and model compares **oxe v0.9.1 preview** (with speedup from the JSON medians) directly against **llama.cpp v1.2.0** on the row below. Higher is faster. Three passes per workload, with 4,096 uncached tokens for prefill and a repeated prompt for warm edits. LLMs default to lossless `:strict` decoding. Supported MoE models offer STQ-Trellis `:fast` as a standard opt-in choice. Making it the default requires a ≥30% speedup over `:strict` across target workloads. Image models offer `:fast` (default), `:turbo` and `:strict`.
 
 | Hardware and model | Engine | 4K prefill | Prose | Code | Cold edit | Warm edit | Sampled |
 |---|---|---:|---:|---:|---:|---:|---:|
@@ -33,6 +33,26 @@ On Snapdragon X Elite Linux with 32 GiB, Qwen4 on the oxe v0.9.1 preview answere
 | *Omarchy Linux · 16 GiB* | llama.cpp 1.2.0 | 39.07 | 11.29 | 12.74 | 8.24 | 17.09 | — |
 | **Apple M2** · Nanbeige4.3-3B Q6_K | **oxe preview** | **45.98** (1.79×) | **9.01** (1.30×) | **17.44** (2.40×) | **9.45** (1.40×) | **37.77** (5.55×) | — |
 | *Omarchy Linux · 16 GiB* | llama.cpp 1.2.0 | 25.70 | 6.95 | 7.27 | 6.76 | 6.80 | — |
+
+### Mistral NemoChonk-Nano-95B-A7B-Preview (v0.9.3 · Snapdragon X Elite · 32 GiB)
+
+On the [Linux Yoga preview build](https://github.com/oxstack/oxe/blob/v0.9.3/docs/lab-notes/V093-SNAPDRAGON-X-ELITE-FINAL.md), **`:fast` used 4.72 GiB less peak RAM** and sped up Rust and warm edits. Prose slowed by 3.19%, so `:strict` remains the default. Rates are tok/s within oxe. A dash means no reported measurement.
+
+| Mode | 4K HMX | Prose | Rust code | Prose MTP-3 | Warm edit SAM-24 | Peak RSS |
+|---|---:|---:|---:|---:|---:|---:|
+| `:strict` · q45_had + MXFP4 | 146.47 | 21.57 | 13.46 | 17.98 | 35.31 | **19.74 GiB** |
+| `:fast` · q45_had + OXSTQ2-2.5 STQ-Trellis | — | 20.88 | **21.00 (+56.0%)** | — | **47.23 (+33.8%)** | **15.02 GiB** |
+| `:strict` · checkpoint-exact bf16 dense control | 77.65 | 7.60 | — | — | 12.08 | 19.66 GiB |
+
+Workloads ran greedy decoding at an 8,192-token context with `cache_prompt` disabled (**0 reused KV tokens**, one warmup pass excluded per process): 4K HMX `4,096 → 16`, Prose `35 → 128`, Rust `75 → 128`, and Warm edit SAM-24 `260 → 128` (three passes; one pass for bf16). All nine fast requests recorded **zero warm SSD expert misses** with 0 kB swap, and speculation matched plain decoding within each tested mode (`3/3` MTP-3, `3/3` compact SAM-24, `3/3` fast SAM-24). Changing quantization can change outputs.
+
+### More in v0.9.3
+
+- [Snapdragon X](https://github.com/oxstack/oxe/blob/v0.9.3/docs/lab-notes/V093-SNAPDRAGON-X-ELITE-FINAL.md) recovered Linux huge pages without a reboot, raising Qwen4 coverage from 69.9% to 90.1%. Qwen4 defaults to (8,8,8) on 12-core X Elite and (6,6,6) on 8-core X Plus.
+- [Apple M4 Pro](https://github.com/oxstack/oxe/blob/v0.9.3/docs/lab-notes/V093-APPLE-M4-PRO-FINAL.md) peaked at **16.51 GiB** RSS, down a reported 0.85 GiB in the same-day comparison and 3.05 GiB from the historical v0.9.1 peak of 19.56 GiB. Same-day rates were 0.01–1.36% lower.
+- Run `oxe status` to inspect the local server.
+
+### v0.9.1 comparison notes
 
 **[Snapdragon X Elite · 12 cores · Linux · 32 GiB · Hexagon v73 HMX](https://github.com/oxstack/oxe/blob/85c667ed98c54acf44a761a53d6a85c70d0e51c0/docs/lab-notes/V091-SNAPDRAGON-X-ELITE-FINAL.md)** · Post-reboot Yoga `961776f6` matched plain oxe on 45/45 greedy requests with 0 B swap. Qwen4 held 256/256 experts per layer and peaked at **21.53 vs 24.26 GiB** server RSS, excluding separate DSP allocations. MiniCPM5 and Nanbeige used 262,144 and 131,072 positions. The [archived llama.cpp CPU runs](https://github.com/oxstack/oxe/blob/6d09d53ef9e952e95dee2e8b54281a08486249b5/docs/lab-notes/V091-SNAPDRAGON-X-ELITE-FINAL.md#text-diagnostics) used 16,384 positions on the same Yoga with matching weights and prompt IDs. That earlier session reported memory pressure after an oxe abort.
 
@@ -54,7 +74,7 @@ M4 Pro default won 5/8 turns, including 8K and 16K restarts at **245 vs 290 ms**
 **[FLUX.2 Klein 4B · Yoga · 512×512](https://github.com/oxstack/oxe/blob/85c667ed98c54acf44a761a53d6a85c70d0e51c0/docs/lab-notes/V091-SNAPDRAGON-X-ELITE-FINAL.md#flux2-klein-4b-q8_0)** · With 72/80 linears on HMX, parallel packing and stage caching, `:fast` took **14.42 s cold / 11.47 s warm** (three-pair medians, 10.59 s best warm). One warm `:turbo` request took 10.76 s. All eight PNGs were byte-identical for this prompt and seed.
 
 ### Find your chip
-Compare oxe v0.9.1 preview with llama.cpp v1.2.0 on the same model and prompts. Higher tok/s is faster. Warm edits repeat the previous request. [How we measured](#methodology)
+Compare oxe v0.9.1 preview with llama.cpp v1.2.0 on the same model and prompts. The v0.9.3 preview charts compare Nemo modes within oxe. Higher tok/s is faster. Warm edits repeat the previous request. [How we measured](#methodology)
 
 ```oxe-benchmarks
 {
@@ -63,9 +83,22 @@ Compare oxe v0.9.1 preview with llama.cpp v1.2.0 on the same model and prompts. 
     "tiers": [
       {
         "title": "32 GiB · Snapdragon X Elite",
-        "detail": "v0.9.0 sizing · Leave room for the desktop and Hexagon.",
+        "detail": "Leave room for the desktop and Hexagon.",
         "capacityGiB": 32,
         "models": [
+          {
+            "name": "Mistral NemoChonk-Nano-95B",
+            "ram": {
+              "minGiB": 15.02,
+              "maxGiB": 19.74,
+              "basis": "Peak process RSS across 8,192-context greedy runs on Yoga (35→128 prose, 75→128 Rust, 260→128 SAM-24 edit, 0 reused KV tokens). Endpoints show :fast (15.02 GiB) and :strict (19.74 GiB)."
+            },
+            "detail": ":strict default (19.74 GiB) · :fast STQ-Trellis (15.02 GiB, 0 warm SSD misses)",
+            "evidence": {
+              "label": "Preview · 3de2443f",
+              "url": "https://github.com/oxstack/oxe/blob/v0.9.3/docs/lab-notes/V093-SNAPDRAGON-X-ELITE-FINAL.md"
+            }
+          },
           {
             "name": "Qwen4 UD-Q4_K_S",
             "ram": {
@@ -207,6 +240,75 @@ Compare oxe v0.9.1 preview with llama.cpp v1.2.0 on the same model and prompts. 
     }
   },
   "charts": [
+      {
+        "buyerGroup": "elite",
+        "ramBadge": "32 GiB · Linux",
+        "title": "NemoChonk-Nano-95B · 4K prefill (HMX)",
+        "context": "4,096 fresh → 16 · 8K ctx · 0 KV reuse · strict dense comparison",
+        "metric": "prefill",
+        "unit": "tok/s",
+        "series": [
+          {
+            "label": "oxe v0.9.3 :strict q45_had",
+            "value": 146.47,
+            "highlight": true
+          },
+          {
+            "label": "oxe v0.9.3 :strict bf16",
+            "value": 77.65
+          }
+        ],
+        "evidence": {
+          "label": "Preview · 3de2443f",
+          "url": "https://github.com/oxstack/oxe/blob/v0.9.3/docs/lab-notes/V093-SNAPDRAGON-X-ELITE-FINAL.md"
+        }
+      },
+      {
+        "buyerGroup": "elite",
+        "ramBadge": "32 GiB · Linux",
+        "title": "NemoChonk-Nano-95B · Rust code",
+        "context": "75 → 128 · 8K ctx · 0 KV reuse · q45_had · OXSTQ2-2.5 vs MXFP4",
+        "metric": "decode",
+        "unit": "tok/s",
+        "series": [
+          {
+            "label": "oxe v0.9.3 :fast STQ",
+            "value": 21.0,
+            "highlight": true
+          },
+          {
+            "label": "oxe v0.9.3 :strict",
+            "value": 13.46
+          }
+        ],
+        "evidence": {
+          "label": "Preview · 3de2443f",
+          "url": "https://github.com/oxstack/oxe/blob/v0.9.3/docs/lab-notes/V093-SNAPDRAGON-X-ELITE-FINAL.md"
+        }
+      },
+      {
+        "buyerGroup": "elite",
+        "ramBadge": "32 GiB · Linux",
+        "title": "NemoChonk-Nano-95B · Warm edit (SAM-24)",
+        "context": "260 → 128 · warm expert cache · 0 KV reuse · q45_had · OXSTQ2-2.5 vs MXFP4",
+        "metric": "decode",
+        "unit": "tok/s",
+        "series": [
+          {
+            "label": "oxe v0.9.3 :fast STQ",
+            "value": 47.23,
+            "highlight": true
+          },
+          {
+            "label": "oxe v0.9.3 :strict",
+            "value": 35.31
+          }
+        ],
+        "evidence": {
+          "label": "Preview · 3de2443f",
+          "url": "https://github.com/oxstack/oxe/blob/v0.9.3/docs/lab-notes/V093-SNAPDRAGON-X-ELITE-FINAL.md"
+        }
+      },
       {
         "buyerGroup": "elite",
         "ramBadge": "32 GiB · Linux",
