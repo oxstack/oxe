@@ -408,6 +408,7 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_METAL_GROUPED_AUDIT", Kind::Bool01),
     ("OXE_METAL", Kind::Word(&["auto", "off", "on", "sme"])),
     ("OXE_WEIGHTS", Kind::Word(&["file", "anon"])),
+    ("OXE_THP_COLLAPSE", Kind::Word(&["auto", "on", "off"])),
     ("OXE_WEIGHTS_BACKING", Kind::Word(&["file", "anon"])),
     ("OXE_THP", Kind::Bool01),
     (

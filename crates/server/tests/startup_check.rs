@@ -205,6 +205,15 @@ fn cpu_feature_check_names_what_is_missing() {
 }
 
 #[test]
+fn thp_collapse_modes() {
+    let check = |v: &str| check_env(&[("OXE_THP_COLLAPSE".into(), v.into())]);
+    for mode in ["auto", "on", "off"] {
+        assert_eq!(check(mode).effective["OXE_THP_COLLAPSE"]["effective"], mode);
+    }
+    assert_eq!(check("always").errors.len(), 1);
+}
+
+#[test]
 fn nano_hmx_switches() {
     for (name, valid, invalid) in [
         ("OXE_NEMO_HMX_WIDE_KBLK", ["0", "1"], "2"),
