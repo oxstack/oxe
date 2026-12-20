@@ -6,7 +6,7 @@ The [rebased release check](V091-M4-PRO-REBASE.md) supersedes the cold-edit diag
 
 ## Agent turns
 
-One paired run on J2GDHHGP9T, a 48 GiB M4 Pro running macOS 27.3, using Qwen4-35B-A3B UD-Q4_K_S. Values are milliseconds to the first streamed token. The winner uses total latency, including explicit llama.cpp slot restoration on restart. The oxe request includes its restore. Neither restart includes process launch. Prefix columns count tokens reported by each engine.
+One paired run on an Apple M4 Pro (48 GiB) running macOS 27.3, using Qwen4-35B-A3B UD-Q4_K_S. Values are milliseconds to the first streamed token. The winner uses total latency, including explicit llama.cpp slot restoration on restart. The oxe request includes its restore. Neither restart includes process launch. Prefix columns count tokens reported by each engine.
 
 | Turn | Input | oxe prefix | llama prefix | oxe | llama request | llama restore | llama total | Winner |
 |---|---:|---:|---:|---:|---:|---:|---:|---|
