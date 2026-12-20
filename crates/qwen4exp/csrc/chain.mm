@@ -13,6 +13,33 @@
 
 namespace {
 using Buffer=id<MTLBuffer>;
+// The pool owns the R4 set. Each queue may additionally wire its own
+// dense views, but the two sets together must fit the same budget.
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
+struct WeightSet {
+    id<MTLResidencySet> set=nil;
+    uint64_t remaining=0;
+    explicit WeightSet(id<MTLDevice> dev, id<MTLResidencySet> pool=nil) {
+        if(@available(macOS 15.0,*)) {
+            if(![dev respondsToSelector:@selector(newResidencySetWithDescriptor:error:)]) return;
+            auto limit=dev.recommendedMaxWorkingSetSize/100*85;
+            if(pool.allocatedSize>=limit) return;
+            remaining=limit-pool.allocatedSize;
+            auto desc=[MTLResidencySetDescriptor new];
+            set=[dev newResidencySetWithDescriptor:desc error:nil];
+        }
+    }
+    bool add(Buffer b) {
+        if(!set || !b) return false;
+        if([set containsAllocation:b]) return true;
+        auto bytes=std::max(b.length,b.allocatedSize);
+        if(bytes>remaining) return false;
+        remaining-=bytes;
+        [set addAllocation:b];
+        return true;
+    }
+};
+#endif
 struct Arg {
     Buffer b;
     size_t offset;
@@ -26,6 +53,7 @@ struct Chain {
     std::map<std::string,id<MTLComputePipelineState>> pipes;
     Buffer scratch[25]={};
     Buffer history[40]={}, carry[40]={};
+    bool slabPrefill=false;
     explicit Chain(bool step=false) {
         const char *source = step ?
 #include "step_source.h"
@@ -33,6 +61,11 @@ struct Chain {
 #include "chain_source.h"
         ;
         auto opt=[MTLCompileOptions new];
+        // Select dense and expert variants together when compiling the
+        // prefill library. Decode has a separate, unchanged numerical path.
+        const char *mma=std::getenv("OXE_METAL_MMA_PREFILL");
+        slabPrefill=!step && mma && !strcmp(mma,"on");
+        if(slabPrefill) opt.preprocessorMacros=@{@"QWEN_SLAB_PREFILL": @1};
         opt.mathMode=MTLMathModeSafe;
         opt.mathFloatingPointFunctions=MTLMathFloatingPointFunctionsPrecise;
         NSError *err=nil;
@@ -307,6 +340,20 @@ extern "C" bool fg_metal_chain(RecurrentLayer *layers,unsigned count,unsigned ro
         if(base) memcpy(pstate.contents,ple->hist->data,9*8192*4);
         else memset(pstate.contents,0,9*8192*4);
         memcpy(mixed.contents,input,size_t(rows)*2048*4);
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
+        // Prefill borrows graph views only until the synchronous fence.
+        // Detach on every exit, including failed gathers and GPU errors.
+        struct PrefillResidency {
+            id<MTLCommandQueue> queue;
+            id<MTLResidencySet> pool, dense;
+            ~PrefillResidency() {
+                if(dense) [queue removeResidencySet:dense];
+                if(pool) [queue removeResidencySet:pool];
+            }
+        } wired{chain.queue,nil,nil};
+        auto pool=(__bridge id<MTLResidencySet>)layers[0].experts.residency;
+        WeightSet views(dev,pool);
+#endif
         auto cmd=[chain.queue commandBuffer];
         auto enc=[cmd computeCommandEncoder];
         if(!enc) return false;
@@ -332,6 +379,9 @@ extern "C" bool fg_metal_chain(RecurrentLayer *layers,unsigned count,unsigned ro
             size_t bytes=t->nb[1]*t->ne[1];
             auto b=qwen_scratch().view(dev,t,bytes,offset);
             if(!b) b=[dev newBufferWithBytes:t->data length:bytes options:MTLResourceStorageModeShared];
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
+            views.add(b);
+#endif
             return Arg(b,offset);
         };
         auto dense=[&](ggml_tensor *t,Buffer x,Buffer dest) {
@@ -349,7 +399,7 @@ extern "C" bool fg_metal_chain(RecurrentLayer *layers,unsigned count,unsigned ro
                       t->type==GGML_TYPE_Q6_K ? "expand6" : "expand8",{w,packed});
                 [enc setBytes:shape length:16 atIndex:2];
                 send(n/64,width/32,128);
-                start("panel16",{packed,x,dest});
+                start(chain.slabPrefill ? "slab16" : "panel16",{packed,x,dest});
             } else if(rows<=32 && t->type==GGML_TYPE_Q8_0) {
                 start("qwen_short8",{w,x,dest});
                 [enc setBytes:shape length:16 atIndex:3];
@@ -515,6 +565,9 @@ extern "C" bool fg_metal_chain(RecurrentLayer *layers,unsigned count,unsigned ro
             mix(1);
             auto &e=a.experts;
             auto arena=expertBuffer(dev,e);
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
+            if(!pool) views.add(arena);
+#endif
             if((preview || rows>=1024) && a.shared_gate->type==GGML_TYPE_Q8_0 && a.shared_up->type==GGML_TYPE_Q8_0) pair(a.shared_gate,a.shared_up,low,up);
             else {
                 dense(a.shared_gate,mixed,low);
@@ -576,6 +629,17 @@ extern "C" bool fg_metal_chain(RecurrentLayer *layers,unsigned count,unsigned ro
         }
         [enc endEncoding];
         if(!ok) return false;
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
+        if(pool) {
+            wired.pool=pool;
+            [chain.queue addResidencySet:pool];
+        }
+        if(views.set) {
+            [views.set commit];
+            wired.dense=views.set;
+            [chain.queue addResidencySet:views.set];
+        }
+#endif
         [cmd commit];
         if (@available(macOS 12.0, *)) {
             for(unsigned l=0;l<count;++l) {

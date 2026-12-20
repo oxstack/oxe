@@ -73,6 +73,7 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
         auto dev=MTLCreateSystemDefaultDevice();
         auto queue=[dev newCommandQueue];
         auto opt=[MTLCompileOptions new];
+        opt.preprocessorMacros=@{@"QWEN_SLAB_PREFILL": @1};
         opt.mathMode=MTLMathModeSafe;
         opt.mathFloatingPointFunctions=MTLMathFloatingPointFunctionsPrecise;
         NSError *err=nil;
@@ -193,11 +194,14 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
             launch(@"expand5",{w,packed},k/32);
             launch(@"panel16",{packed,x,ref},1);
             launch(@"panel5",{w,x,out},1);
+            Buffer direct=buffer(rows*n);
+            launch(@"slab16",{packed,x,direct},1);
             [enc endEncoding];
             [cmd commit];
             [cmd waitUntilCompleted];
             assert(cmd.status==MTLCommandBufferStatusCompleted);
             assert(!memcmp(ref.contents,out.contents,out.length));
+            assert(!memcmp(ref.contents,direct.contents,direct.length));
         }
         // Short Q8 projection must agree bitwise with the padded panel,
         // including the final partial tile of the restart suffix.
@@ -594,7 +598,7 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
         auto fn=[lib newFunctionWithName:@"step_tiles"];
         auto pipe=[dev newComputePipelineStateWithFunction:fn error:nil];
         assert(pipe && pipe.threadExecutionWidth==32);
-        for(unsigned routes:{200u,432u,1016u}) for(unsigned distinct:{200u,37u,8u}) {
+        for(unsigned routes:{8u,32u,200u,432u,1016u}) for(unsigned distinct:{200u,37u,8u}) {
             memset(counts.contents,0,counts.length);
             auto freq=static_cast<unsigned *>(counts.contents);
             auto pick=static_cast<unsigned *>(picks.contents);
@@ -663,7 +667,8 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
             [cmd waitUntilCompleted];
             assert(cmd.status==MTLCommandBufferStatusCompleted);
             unsigned distinct=8+(rows-1)*spacing;
-            unsigned expectedGrid[]={256,distinct,1,rows==4 ? 512u : 1024u,distinct,1};
+            unsigned groups=rows>=2 ? 4 : 1;
+            unsigned expectedGrid[]={256/groups,distinct,1,rows==4 ? 512u : 1024/groups,distinct,1};
             assert(!memcmp(grid.contents,expectedGrid,sizeof(expectedGrid)));
             auto refPick=static_cast<unsigned *>(oracle.contents);
             auto pick=static_cast<unsigned *>(picks.contents);
@@ -974,6 +979,6 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
         }
         puts("Q4_K, R4 and Q5_K routed tiles matched singleton execution");
         puts("11 hyperconnection and shared expert widths matched the unfused path");
-        puts("25 GDN replay widths, 7 QSA contexts and 9 indirect grids passed");
+        puts("25 GDN replay widths, 7 QSA contexts and 15 indirect grids passed");
     }
 }
