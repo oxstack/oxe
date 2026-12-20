@@ -19,6 +19,9 @@ impl Source {
         let file = File::open(path).map_err(|e| e.to_string())?;
         Self::from_file(path, file)
     }
+    pub(crate) fn has_direct(&self) -> bool {
+        self.direct.is_some()
+    }
     pub fn from_file(_path: &Path, file: File) -> Result<Arc<Self>> {
         let size = file.metadata().map_err(|e| e.to_string())?.len();
         #[cfg(target_os = "linux")]
@@ -177,6 +180,13 @@ struct Completion {
     read_end: Instant,
     result: Result<Image>,
 }
+fn slot_map(len: usize) -> std::io::Result<MmapMut> {
+    let map = MmapMut::map_anon(len)?;
+    #[cfg(target_os = "linux")]
+    let _ = map.advise(memmap2::Advice::HugePage);
+    Ok(map)
+}
+
 impl Job {
     fn new(key: usize, expert: &Expert, cache: Option<&PackCache>) -> Self {
         Self {
@@ -215,7 +225,7 @@ impl Job {
                 .slot
                 .take()
                 .map(Ok)
-                .unwrap_or_else(|| MmapMut::map_anon(span.len).map(Slot::Plain));
+                .unwrap_or_else(|| slot_map(span.len).map(Slot::Plain));
             if let Ok(mut slot) = slot {
                 let direct = span
                     .src
@@ -440,6 +450,8 @@ struct FastRing {
     mapping: Option<MmapMut>,
 }
 pub struct Cache {
+    #[cfg(test)]
+    pub(crate) completion_order: Option<bool>,
     zip: crate::oxmx4z::Tier,
     pub(crate) sigma: f32,
     norms: HashMap<usize, Vec<f32>>,
@@ -502,7 +514,11 @@ impl Cache {
         let (io, prefill_io) = {
             let mut io = io;
             let mut prefill_io = prefill_io;
-            if stride == ring::SIZE && std::env::var("OXE_NEMO_REGISTERED_IO").as_deref() == Ok("1")
+            if stride == ring::SIZE
+                && matches!(
+                    std::env::var("OXE_NEMO_REGISTERED_IO").as_deref(),
+                    Err(std::env::VarError::NotPresent) | Ok("auto" | "1")
+                )
             {
                 let mut budget = if crate::prefill_batch() > 8 {
                     STREAM_SLOTS / 2
@@ -555,6 +571,8 @@ impl Cache {
         };
         let n = s.experts * 41;
         Ok(Self {
+            #[cfg(test)]
+            completion_order: None,
             zip: crate::oxmx4z::Tier {
                 hot,
                 ..Default::default()
@@ -640,7 +658,7 @@ impl Cache {
             if slots == 0 {
                 return Err("insufficient Nano STQ expert headroom".into());
             }
-            let mapping = MmapMut::map_anon(slots.checked_mul(slot).ok_or("STQ arena overflow")?)
+            let mapping = slot_map(slots.checked_mul(slot).ok_or("STQ arena overflow")?)
                 .map_err(|e| e.to_string())?;
             self.shrink(self.capacity - slots)?;
             self.fast_ring.as_mut().unwrap().mapping = Some(mapping);
@@ -1416,7 +1434,7 @@ impl Cache {
         tick
     }
 
-    // Wide verification processes all resident routes before any eviction.
+    // Wide verification pins these ranks during the first cold submission.
     // Account for these hits once. Only the remaining ranks go to submit.
     pub fn resident_ranks(
         &mut self,
@@ -1446,6 +1464,32 @@ impl Cache {
         b: usize,
         experts: &[Expert],
         ids: &[usize],
+        stats: &mut crate::stats::Stats,
+    ) -> Result<Option<Pending>> {
+        self.submit_protected(b, experts, ids, &[], stats)
+    }
+
+    pub fn repeat_route(
+        &mut self,
+        b: usize,
+        id: usize,
+        extra: usize,
+        stats: &mut crate::stats::Stats,
+    ) {
+        let k = b * self.s.experts + id;
+        self.count[k] = self.count[k].saturating_add(extra as u32);
+        stats.routes += extra as u64;
+        if self.resident(b, id) {
+            stats.hits += extra as u64;
+        }
+    }
+
+    pub fn submit_protected(
+        &mut self,
+        b: usize,
+        experts: &[Expert],
+        ids: &[usize],
+        protected: &[usize],
         stats: &mut crate::stats::Stats,
     ) -> Result<Option<Pending>> {
         if ids.len() > 80 {
@@ -1507,7 +1551,10 @@ impl Cache {
             let mut victims: Vec<_> = slots
                 .keys()
                 .copied()
-                .filter(|&k| self.age[k] != tick)
+                .filter(|&k| {
+                    self.age[k] != tick
+                        && (k / self.s.experts != b || !protected.contains(&(k - start)))
+                })
                 .collect();
             let need = needed - available;
             if need < victims.len() {
@@ -1539,7 +1586,7 @@ impl Cache {
         }
         if !promoted.is_empty() || !decoded.is_empty() {
             for (k, r) in promoted {
-                let mut map = MmapMut::map_anon(self.stride).map_err(|e| e.to_string())?;
+                let mut map = slot_map(self.stride).map_err(|e| e.to_string())?;
                 r.decode(&mut map);
                 decoded.push((k, Slot::Plain(map)));
             }
@@ -1614,7 +1661,6 @@ impl Cache {
         }
         #[cfg(target_os = "linux")]
         if self.io.ring.is_some() || self.io.registered.is_some() {
-            use rayon::prelude::*;
             let reads = jobs
                 .iter_mut()
                 .map(|j| match &j.packed {
@@ -1624,7 +1670,7 @@ impl Cache {
                 .collect::<Option<Vec<_>>>();
             if let Some(flight) = reads.and_then(|reads| {
                 if let Some(reader) = &self.io.registered {
-                    return reader.submit(reads).map(ring::Batch::Registered);
+                    return reader.stream(reads).map(ring::Batch::Registered);
                 }
                 // io-wq may inherit the submitting task's affinity even
                 // when the ring was created on a pinned reader.
@@ -1641,18 +1687,35 @@ impl Cache {
             }) {
                 let (back, ring) = std::sync::mpsc::channel();
                 self.io.readers.spawn_fifo(move || {
-                    let (ring, reads) = flight.wait();
-                    let end = Instant::now();
-                    let buffers = reads
-                        .map(|v| v.into_iter().map(Some).collect())
-                        .unwrap_or_else(|| (0..count).map(|_| None).collect::<Vec<_>>());
-                    jobs.into_par_iter().zip(buffers).for_each(|(job, buf)| {
-                        let result = match buf {
-                            Some(data) => job.finish_ring(s, sidecar.as_deref(), end, data),
-                            None => job.load(s, sidecar.as_deref()),
+                    let mut flight = flight;
+                    let mut jobs: Vec<_> = jobs.into_iter().map(Some).collect();
+                    rayon::scope_fifo(|scope| {
+                        let dispatch = |job: Job, buf| {
+                            let end = Instant::now();
+                            let sidecar = sidecar.as_deref();
+                            let tx = &tx;
+                            let finish = move || {
+                                let result = match buf {
+                                    Some(data) => job.finish_ring(s, sidecar, end, data),
+                                    None => job.load(s, sidecar),
+                                };
+                                let _ = tx.send(result);
+                            };
+                            if rayon::current_num_threads() == 1 {
+                                finish();
+                            } else {
+                                scope.spawn_fifo(move |_| finish());
+                            }
                         };
-                        let _ = tx.send(result);
+                        while let Some((i, data)) = flight.wait_one() {
+                            dispatch(jobs[i].take().unwrap(), data);
+                        }
+                        // A failed issuer never hands back outstanding DMA buffers.
+                        for job in jobs.into_iter().flatten() {
+                            dispatch(job, None);
+                        }
                     });
+                    let ring = flight.release();
                     // finish waits for the ring (or disconnect) after the last
                     // completion. Release the batch's lock owner first.
                     drop(sidecar);
@@ -1686,7 +1749,31 @@ impl Cache {
             ring: None,
         }))
     }
+    #[cfg(test)]
     pub fn finish(&mut self, pending: Pending, stats: &mut crate::stats::Stats) -> Result<()> {
+        self.finish_each(pending, stats, |_, _, _| {})
+    }
+    pub fn finish_each(
+        &mut self,
+        pending: Pending,
+        stats: &mut crate::stats::Stats,
+        mut ready: impl FnMut(&mut Self, usize, &mut crate::stats::Stats),
+    ) -> Result<()> {
+        #[cfg(test)]
+        let pending = if let Some(reverse) = self.completion_order {
+            let mut all: Vec<_> = pending.rx.iter().take(pending.count).collect();
+            all.sort_by_key(|c| c.key);
+            if reverse {
+                all.reverse();
+            }
+            let (tx, rx) = std::sync::mpsc::channel();
+            for done in all {
+                tx.send(done).unwrap();
+            }
+            Pending { rx, ..pending }
+        } else {
+            pending
+        };
         // Drain even on errors so retries cannot accumulate background work.
         let mut result = Ok(());
         for _ in 0..pending.count {
@@ -1712,11 +1799,16 @@ impl Cache {
             if let Err(e) = self.admit_image(completion.key, image) {
                 result = Err(e);
             }
-            let tail = wait.elapsed() - io;
+            let elapsed = wait.elapsed();
+            stats.wait += elapsed;
+            let tail = elapsed - io;
             if direct {
                 stats.pack_verify += tail
             } else {
                 stats.expert_pack += tail
+            }
+            if result.is_ok() {
+                ready(self, completion.key % self.s.experts, stats);
             }
         }
         #[cfg(target_os = "linux")]
@@ -1754,7 +1846,7 @@ impl Cache {
             }
             Image::Slot(mapping) => self.images[slot] = Some(mapping),
             Image::Converted(bytes) => {
-                let mut mapping = MmapMut::map_anon(self.stride).map_err(|e| e.to_string())?;
+                let mut mapping = slot_map(self.stride).map_err(|e| e.to_string())?;
                 mapping.copy_from_slice(&bytes);
                 self.images[slot] = Some(Slot::Plain(mapping));
             }

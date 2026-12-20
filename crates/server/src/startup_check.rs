@@ -280,7 +280,7 @@ const KNOWN: &[(&str, Kind)] = &[
         Kind::Uint(0, usize::MAX as u64),
     ),
     ("OXE_NEMO_W1_SIGMA_PRUNE", Kind::NonnegativeF32),
-    ("OXE_NEMO_REGISTERED_IO", Kind::Bool01),
+    ("OXE_NEMO_REGISTERED_IO", Kind::Word(&["0", "1", "auto"])),
     ("OXE_NEMO_GDP_PREFIX", Kind::Bool01),
     (
         "OXE_NEMO_DRAFT_RESIDENT_K",
@@ -1009,6 +1009,15 @@ fn stq_path_is_syntax_checked_without_opening_weights() {
             assert!(check(path).errors[0].contains("expected a .oxqstq or .oxstq path"));
         }
     }
+}
+
+#[test]
+fn nano_registered_io_mode() {
+    let check = |v: &str| check_env(&[("OXE_NEMO_REGISTERED_IO".into(), v.into())]);
+    for mode in ["auto", "1", "0"] {
+        assert!(check(mode).errors.is_empty());
+    }
+    assert_eq!(check("2").errors.len(), 1);
 }
 
 #[test]

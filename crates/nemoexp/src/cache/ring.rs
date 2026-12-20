@@ -1,5 +1,5 @@
 //! A single outstanding layer, at most 80 experts x four physical tensors.
-//! No SQPOLL. The opt-in issuer owns all ring operations.
+//! No SQPOLL. The registered issuer owns all ring operations.
 use super::{Expert, Slot, Source, Span};
 use io_uring::{opcode, types, IoUring};
 use memmap2::MmapMut;
@@ -16,7 +16,7 @@ impl Reads {
     pub(super) fn packed(span: Span, slot: Option<Slot>) -> Option<Self> {
         let data = match slot {
             Some(slot) => slot,
-            None => Slot::Plain(MmapMut::map_anon(span.len).ok()?),
+            None => Slot::Plain(super::slot_map(span.len).ok()?),
         };
         if data.len() != span.len || !span.len.is_multiple_of(PAGE) {
             return None;
@@ -46,7 +46,7 @@ impl Reads {
         let mut regions = vec![];
         for span in ranges {
             let skip = (span.off % PAGE as u64) as usize;
-            let data = MmapMut::map_anon((skip + span.len).next_multiple_of(PAGE)).ok()?;
+            let data = super::slot_map((skip + span.len).next_multiple_of(PAGE)).ok()?;
             regions.push(Region {
                 span,
                 data: Slot::Plain(data),
@@ -90,12 +90,27 @@ fn parts(len: usize, limit: usize) -> usize {
     desired.min(limit)
 }
 
+#[derive(Default, Clone)]
+struct Parts {
+    pending: usize,
+    failed: bool,
+}
+
+impl Parts {
+    fn complete(&mut self, result: i32, need: u32) -> Option<bool> {
+        self.failed |= i64::from(result) < i64::from(need);
+        self.pending -= 1;
+        (self.pending == 0).then_some(!self.failed)
+    }
+}
+
 pub(super) struct Flight {
     ring: IoUring,
     // Kernel may still be writing on unwind or a fatal enter error. Quarantine
     // this one bounded batch in that case and retire the ring permanently.
     reads: ManuallyDrop<Vec<Reads>>,
     remaining: usize,
+    parts: Vec<Parts>,
 }
 impl Flight {
     #[cfg(test)]
@@ -121,7 +136,8 @@ impl Flight {
         let limit = split_limit(regions, sq.capacity() - sq.len())?;
         drop(sq);
         let mut entries = vec![];
-        for job in &mut reads {
+        let mut counts = vec![Parts::default(); reads.len()];
+        for (index, job) in reads.iter_mut().enumerate() {
             for r in &mut job.0 {
                 let file = r.span.src.direct.as_ref().unwrap_or(&r.span.src.file);
                 let n = parts(r.span.len, limit);
@@ -151,38 +167,61 @@ impl Flight {
                         (Some(f), None) => opcode::Read::new(f, dst, len).offset(off).build(),
                         (None, None) => opcode::Read::new(fd, dst, len).offset(off).build(),
                     };
-                    entries.push(entry.user_data(need as u64));
+                    // The requested byte count fits in the checked SQE length.
+                    entries.push(entry.user_data((index as u64) << 32 | need as u64));
+                    counts[index].pending += 1;
                     start = end;
                 }
             }
         }
         let mut ring = slot.take()?;
         // SAFETY: distinct page-aligned destinations in owned mappings. Keep
-        // mappings and files alive and inaccessible until every CQE arrives.
+        // mappings and files alive and inaccessible until every CQE for that expert arrives.
         unsafe { ring.submission().push_multiple(&entries).ok()? };
         let flight = Self {
             ring,
             reads: ManuallyDrop::new(reads),
             remaining: entries.len(),
+            parts: counts,
         };
         flight.ring.submit().ok()?;
         Some(flight)
     }
-    pub(super) fn wait(mut self) -> Option<(IoUring, Option<Vec<Reads>>)> {
-        let mut valid = true;
-        while self.remaining > 0 {
-            match self.ring.submit_and_wait(1) {
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => return None,
-                Ok(_) => {}
-            }
-            for c in self.ring.completion() {
-                valid &= i64::from(c.result()) >= c.user_data() as i64;
+    // Return ownership only after all split reads of all regions of this
+    // expert have completed. Fatal enter errors quarantine unfinished mappings.
+    fn wait_one(&mut self) -> Option<Reply> {
+        while self.remaining != 0 {
+            let next = self.ring.completion().next();
+            if let Some(c) = next {
                 self.remaining -= 1;
+                let i = (c.user_data() >> 32) as usize;
+                if let Some(ok) = self.parts[i].complete(c.result(), c.user_data() as u32) {
+                    let data = Reads(std::mem::take(&mut self.reads[i].0));
+                    return Some((i, ok.then_some(data)));
+                }
+            } else if let Err(e) = self.ring.submit_and_wait(1) {
+                if e.kind() != std::io::ErrorKind::Interrupted {
+                    return None;
+                }
             }
         }
-        let reads = ManuallyDrop::into_inner(self.reads);
-        Some((self.ring, valid.then_some(reads)))
+        None
+    }
+
+    fn release(self) -> Option<IoUring> {
+        if self.remaining != 0 {
+            return None;
+        }
+        drop(ManuallyDrop::into_inner(self.reads));
+        Some(self.ring)
+    }
+
+    pub(super) fn wait(mut self) -> Option<(IoUring, Option<Vec<Reads>>)> {
+        let mut out: Vec<_> = (0..self.reads.len()).map(|_| None).collect();
+        while let Some((i, data)) = self.wait_one() {
+            out[i] = data;
+        }
+        Some((self.release()?, out.into_iter().collect()))
     }
 }
 
@@ -392,7 +431,7 @@ impl Issuer {
             self.try_files = false
         }
     }
-    fn read(&mut self, mut reads: Vec<Reads>) -> Option<Vec<Reads>> {
+    fn start(&mut self, mut reads: Vec<Reads>) -> Option<Flight> {
         self.ring.as_ref()?;
         self.register(&reads);
         for r in reads.iter_mut().flat_map(|j| &mut j.0) {
@@ -412,24 +451,33 @@ impl Issuer {
                 }
             }
         }
-        let flight = Flight::submit_with(&mut self.ring, reads, &self.files, &self.pool)?;
-        let (ring, data) = flight.wait()?;
+        Flight::submit_with(&mut self.ring, reads, &self.files, &self.pool)
+    }
+    #[cfg(test)]
+    fn read(&mut self, reads: Vec<Reads>) -> Option<Vec<Reads>> {
+        let (ring, data) = self.start(reads)?.wait()?;
         self.ring = Some(ring);
         data
     }
 }
 
-type Reply = Option<Vec<Reads>>;
+type Reply = (usize, Option<Reads>);
 type Request = (Vec<Reads>, mpsc::Sender<Reply>);
 pub(super) enum Batch {
     Ordinary(Box<Flight>),
     Registered(mpsc::Receiver<Reply>),
 }
 impl Batch {
-    pub(super) fn wait(self) -> (Option<IoUring>, Reply) {
+    pub(super) fn wait_one(&mut self) -> Option<Reply> {
         match self {
-            Self::Ordinary(f) => f.wait().map(|(r, d)| (Some(r), d)).unwrap_or_default(),
-            Self::Registered(rx) => (None, rx.recv().ok().flatten()),
+            Self::Ordinary(f) => f.wait_one(),
+            Self::Registered(rx) => rx.recv().ok(),
+        }
+    }
+    pub(super) fn release(self) -> Option<IoUring> {
+        match self {
+            Self::Ordinary(f) => f.release(),
+            Self::Registered(_) => None,
         }
     }
 }
@@ -442,9 +490,13 @@ impl RegisteredReader {
     pub(super) fn new(budget: usize) -> Option<Self> {
         let (tx, rx) = mpsc::sync_channel::<Request>(1);
         let (ready, start) = mpsc::channel();
+        #[cfg(test)]
+        let fail_buffers = FAIL_BUFFERS.get();
         let thread = std::thread::Builder::new()
             .name("nano-issuer".into())
             .spawn(move || {
+                #[cfg(test)]
+                FAIL_BUFFERS.set(fail_buffers);
                 let Some(mut issuer) = Issuer::new(budget) else {
                     return;
                 };
@@ -452,7 +504,13 @@ impl RegisteredReader {
                     return;
                 }
                 for (reads, reply) in rx {
-                    let _ = reply.send(issuer.read(reads));
+                    if let Some(mut flight) = issuer.start(reads) {
+                        // Drain even if the caller cancels and drops the channel.
+                        while let Some(done) = flight.wait_one() {
+                            let _ = reply.send(done);
+                        }
+                        issuer.ring = flight.release();
+                    }
                     if issuer.ring.is_none() {
                         break;
                     }
@@ -467,10 +525,27 @@ impl RegisteredReader {
         reader.slots = start.recv().ok()?;
         Some(reader)
     }
-    pub(super) fn submit(&self, reads: Vec<Reads>) -> Option<mpsc::Receiver<Reply>> {
+    pub(super) fn stream(&self, reads: Vec<Reads>) -> Option<mpsc::Receiver<Reply>> {
         let (tx, rx) = mpsc::channel();
         self.tx.as_ref()?.send((reads, tx)).ok()?;
         Some(rx)
+    }
+    #[cfg(test)]
+    fn submit(&self, reads: Vec<Reads>) -> Option<Collector> {
+        Some(Collector(reads.len(), self.stream(reads)?))
+    }
+}
+#[cfg(test)]
+struct Collector(usize, mpsc::Receiver<Reply>);
+#[cfg(test)]
+impl Collector {
+    fn recv(self) -> Result<Option<Vec<Reads>>, mpsc::RecvError> {
+        let mut out: Vec<_> = (0..self.0).map(|_| None).collect();
+        for _ in 0..self.0 {
+            let (i, data) = self.1.recv()?;
+            out[i] = data;
+        }
+        Ok(out.into_iter().collect())
     }
 }
 impl Drop for RegisteredReader {
@@ -526,6 +601,31 @@ mod tests {
             }
             assert!(reads[0].0[0].data.iter().all(|&x| x == 1));
         }
+    }
+
+    #[test]
+    fn auto_registration_failure_streams_ordinary_buffers() {
+        if IoUring::new(512).is_err() {
+            return;
+        }
+        let (_file, src) = fixture(3);
+        FAIL_BUFFERS.set(true);
+        let reader = RegisteredReader::new(3).unwrap();
+        FAIL_BUFFERS.set(false);
+        assert_eq!(reader.slots, 0);
+        let mut batch = Batch::Registered(
+            reader
+                .stream((0..3).map(|i| packed(&src, i)).collect())
+                .unwrap(),
+        );
+        let mut seen = [false; 3];
+        while let Some((i, data)) = batch.wait_one() {
+            assert!(!std::mem::replace(&mut seen[i], true));
+            let slot = data.unwrap().into_slot();
+            assert!(matches!(slot, Slot::Plain(_)));
+            assert!(slot.iter().all(|&v| v == i as u8 + 1));
+        }
+        assert_eq!(seen, [true; 3]);
     }
 
     #[test]
@@ -722,4 +822,23 @@ mod tests {
             }
         }
     }
+}
+
+#[test]
+fn interleaved_parts_publish_only_complete_experts() {
+    let mut parts = [
+        Parts {
+            pending: 3,
+            failed: false,
+        },
+        Parts {
+            pending: 2,
+            failed: false,
+        },
+    ];
+    assert_eq!(parts[0].complete(4096, 4096), None);
+    assert_eq!(parts[1].complete(4096, 4096), None);
+    assert_eq!(parts[0].complete(17, 4096), None);
+    assert_eq!(parts[1].complete(1024, 1024), Some(true));
+    assert_eq!(parts[0].complete(4096, 4096), Some(false));
 }

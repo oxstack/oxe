@@ -1411,10 +1411,9 @@ impl Files {
                     None
                 };
                 let vector = r == 0 || key.contains("conv");
-                // Preserve the existing load-time conversion for FP16 and FP8
-                // checkpoints. BF16 and FP32 routers use their native storage.
-                let expand_router =
-                    key == "ffn_gate_inp" && matches!(t.kind, Kind::Half | Kind::Fp8);
+                // Keep scaled FP8 native. Its row kernel expands to the same
+                // FP32 values and uses the original eight-lane reduction.
+                let expand_router = key == "ffn_gate_inp" && t.kind == Kind::Half;
                 let policy = if vector {
                     MatrixPolicy::Native
                 } else if draft
@@ -2240,6 +2239,52 @@ fn native_fp8_projection_bits() {
                     assert_eq!(got.to_bits(), Matrix::native_dot(&w, v).to_bits());
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn compact_router_bits_across_verify_widths() {
+    for kind in [Kind::Bfloat, Kind::Fp8] {
+        let mut m = bench_decay(16, 3072);
+        m.kind = kind;
+        let n = m.rows * m.cols;
+        if kind == Kind::Fp8 {
+            m.data = (0..n)
+                .map(|j| ((j * 37) % 127) as u8 | ((j % 2) as u8) << 7)
+                .collect();
+            m.scales = (0..n / 32).map(|j| 119 + (j % 16) as u8).collect();
+        } else {
+            m.data = (0..n)
+                .flat_map(|j| bf16::from_f32(((j * 37) % 311) as f32 / 31. - 5.).to_le_bytes())
+                .collect();
+        }
+        let mut expanded = bench_decay(m.rows, m.cols);
+        expanded.kind = Kind::Float;
+        expanded.data.clear();
+        let mut row = vec![0.; m.cols];
+        for i in 0..m.rows {
+            m.row(i, &mut row);
+            expanded
+                .data
+                .extend(row.iter().flat_map(|v| v.to_le_bytes()));
+        }
+        assert!(m.data.len() + m.scales.len() <= expanded.data.len() / 2);
+        let x: Batch = (0..24)
+            .map(|i| {
+                (0..m.cols)
+                    .map(|j| ((j * 19 + i) % 73) as f32 / 7. - 4.)
+                    .collect()
+            })
+            .collect();
+        for width in [1, 3, 4, 8, 16, 24] {
+            let input = q8::Shared::new(&x[..width]);
+            let project = |matrix: &Matrix| {
+                let mut flat = vec![];
+                matrix.router_flat(&input, &mut flat);
+                flat.into_iter().map(f32::to_bits).collect::<Vec<_>>()
+            };
+            assert_eq!(project(&m), project(&expanded));
         }
     }
 }

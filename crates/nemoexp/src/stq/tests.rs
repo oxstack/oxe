@@ -404,6 +404,7 @@ impl Store {
         let hash = *blake3::hash(&bytes).as_bytes();
         Self {
             file,
+            direct: None,
             entries: (0..count)
                 .map(|_| {
                     Some(Entry {

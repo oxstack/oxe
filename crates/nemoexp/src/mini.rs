@@ -501,6 +501,10 @@ fn formats_streaming_and_rollback() {
             let mut plain = model(&gg, 464, Bf16);
             let mut streamed = model(&gg, 116, Bf16);
             let mut st = model(dir.path(), 116, Bf16);
+            // The fixed 100+16 slot assertion below exercises demand-loaded
+            // MTP without charging the optional seed bank against those slots.
+            st.graph.stats.draft_resident = None;
+            Arc::get_mut(&mut st.graph.shared).unwrap().prefix_enabled = false;
             let all: Vec<u8> = plain
                 .graph
                 .shared
@@ -618,6 +622,8 @@ fn streaming_mtp_all_backends() {
                 .unwrap(),
         );
         let mut spec = model(dir.path(), 80, compact);
+        // Exercise demand-loaded drafting explicitly, including cold admission.
+        spec.graph.stats.draft_resident = None;
         let prompt = [1, 3, 4, 6];
         for id in prompt {
             plain.prefill(&[id]).unwrap();
@@ -973,6 +979,7 @@ fn draft_never_mutates_cache() {
     let mut arena = shared.lock().unwrap();
     let cache = &mut arena.cache;
     // Exercise the S6 policy explicitly, including partial and full warm hints.
+    e.graph.stats.draft_resident = None;
     let x = vec![e.last.clone()];
     for n in [0, 8, 16] {
         let jobs: Vec<_> = shared.plan.blocks[40]
@@ -1289,6 +1296,8 @@ fn mtp_subcache_never_evicts_trunk_experts() {
     let dir = tempfile::tempdir().unwrap();
     write_st(dir.path(), fixtures().0);
     let mut e = partitioned_model(dir.path(), 80, crate::cache::MtpSlots::Fixed(3));
+    // Exercise demand-loaded drafting explicitly, including cold admission.
+    e.graph.stats.draft_resident = None;
     e.prefill(&[1, 2, 3]).unwrap();
     let shared = e.shared();
     let mut arena = shared.lock().unwrap();
@@ -1348,6 +1357,8 @@ fn mtp_subcache_hotset_roundtrip_and_strict_parity() {
         .map(|_| bits(&plain.prefill(&[0]).unwrap()))
         .collect();
     let mut source = partitioned_model(dir.path(), 80, Auto);
+    // Exercise demand-loaded drafting explicitly, including cold admission.
+    source.graph.stats.draft_resident = None;
     assert_eq!(source.preload(&legacy).unwrap(), 64);
     source.prefill(&prompt).unwrap();
     source.burst(0, &[], 3).unwrap();
@@ -1497,6 +1508,8 @@ fn lfu_evicted_keys_and_legacy_ids() {
     let dir = tempfile::tempdir().unwrap();
     write_st(dir.path(), fixtures().0);
     let mut source = model(dir.path(), 80, Q8);
+    // Generate a legacy profile with nonzero block 40 demand counts.
+    source.graph.stats.draft_resident = None;
     source.prefill(&[1, 2, 3, 4]).unwrap();
     source.burst(0, &[], 3).unwrap();
     let profile = source.profile();
@@ -4481,13 +4494,16 @@ fn vtcm_target_parity_and_recovery() {
 }
 
 #[test]
-fn wide_overlap_under_eviction() {
+fn wide_overlap_under_eviction_and_reversed_completions() {
     let dir = tempfile::tempdir().unwrap();
     write_st(dir.path(), fixtures().0);
     for workers in [1, 4] {
         let [mut serial, mut joined] =
             [false, true].map(|on| overlap_model(dir.path(), Q8, 192, workers, on));
-        for width in [16, 24] {
+        // Force opposite completion orders independently of kernel scheduling.
+        serial.shared().lock().unwrap().cache.completion_order = Some(false);
+        joined.shared().lock().unwrap().cache.completion_order = Some(true);
+        for width in [4, 8, 16, 24] {
             let run = |e: &mut Engine| {
                 e.reset();
                 e.prefill(&[1, 2, 3]).unwrap();
