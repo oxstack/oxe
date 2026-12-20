@@ -2894,6 +2894,7 @@ fn m3_segment_boundaries_are_contiguous() {
 #[test]
 fn m3_turn_ladder_raw_bytes_fifo_and_branch_isolation() {
     let rung = |pos| Qwen4Snapshot {
+        packed: None,
         pos,
         rec: [0x80000000u32, 0x7fc00001, 0x00000001]
             .into_iter()

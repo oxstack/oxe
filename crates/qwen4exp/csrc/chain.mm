@@ -443,7 +443,7 @@ extern "C" bool fg_metal_chain(RecurrentLayer *layers,unsigned count,unsigned ro
                     start("qsa_prefix",{kc,k}); flat(base*512);
                     start("qsa_prefix",{vc,q}); flat(base*512);
                 }
-                bool pairKV=preview && a.key->type==GGML_TYPE_Q8_0 && a.value->type==GGML_TYPE_Q8_0;
+                bool pairKV=(preview || rows>=1024) && a.key->type==GGML_TYPE_Q8_0 && a.value->type==GGML_TYPE_Q8_0;
                 if(pairKV) pair(a.key,a.value,low,v);
                 else dense(a.key,mixed,low);
                 rope(low,a.k_norm,up,256,2,256,1);
@@ -506,7 +506,7 @@ extern "C" bool fg_metal_chain(RecurrentLayer *layers,unsigned count,unsigned ro
             mix(1);
             auto &e=a.experts;
             auto arena=expertBuffer(dev,e);
-            if(preview && a.shared_gate->type==GGML_TYPE_Q8_0 && a.shared_up->type==GGML_TYPE_Q8_0) pair(a.shared_gate,a.shared_up,low,up);
+            if((preview || rows>=1024) && a.shared_gate->type==GGML_TYPE_Q8_0 && a.shared_up->type==GGML_TYPE_Q8_0) pair(a.shared_gate,a.shared_up,low,up);
             else {
                 dense(a.shared_gate,mixed,low);
                 dense(a.shared_up,mixed,up);

@@ -613,7 +613,7 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
             [cmd waitUntilCompleted];
             assert(cmd.status==MTLCommandBufferStatusCompleted);
             unsigned distinct=8+(rows-1)*spacing;
-            unsigned expectedGrid[]={256,distinct,1,1024,distinct,1};
+            unsigned expectedGrid[]={256,distinct,1,rows==4 ? 512u : 1024u,distinct,1};
             assert(!memcmp(grid.contents,expectedGrid,sizeof(expectedGrid)));
             auto refPick=static_cast<unsigned *>(oracle.contents);
             auto pick=static_cast<unsigned *>(picks.contents);
@@ -906,7 +906,7 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
                 for(auto b:{arena,down ? selected : q,result,tiles})
                     [enc setBuffer:b offset:0 atIndex:index++];
                 [enc setBytes:&bytes length:4 atIndex:index];
-                unsigned groups=width>=8 ? 4 : 1;
+                unsigned groups=width>=8 ? 4 : down && width==4 ? 2 : 1;
                 [enc dispatchThreadgroups:MTLSizeMake(stride/2/groups,count,1)
                      threadsPerThreadgroup:MTLSizeMake(32*groups,1,1)];
                 [enc endEncoding];
