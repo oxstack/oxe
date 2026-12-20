@@ -69,6 +69,14 @@ fn reference(rate: Rate, col: &[u8], offsets: &[usize], values: &[f32], out: &mu
 #[cfg(all(nemo_stq_asm, not(feature = "portable-stq")))]
 #[repr(C, align(8))]
 #[derive(Clone, Copy)]
+pub(super) struct SparseCol1 {
+    pub w_off: u32,
+    pub val: f32,
+}
+
+#[cfg(all(nemo_stq_asm, not(feature = "portable-stq")))]
+#[repr(C, align(8))]
+#[derive(Clone, Copy)]
 pub(super) struct SparseCol {
     pub w_off: u32,
     pub n: u32,
@@ -88,7 +96,7 @@ pub(super) struct SparseCol8 {
 
 #[cfg(all(nemo_stq_asm, not(feature = "portable-stq")))]
 mod arm {
-    use super::{SparseCol, SparseCol8};
+    use super::{SparseCol, SparseCol1, SparseCol8};
     #[cfg(test)]
     type Column = unsafe extern "C" fn(
         *const u8,
@@ -99,6 +107,8 @@ mod arm {
         usize,
         usize,
     );
+    type Batch1 =
+        unsafe extern "C" fn(*const u8, *const SparseCol1, *mut f32, *const i8, usize, usize);
     type Batch =
         unsafe extern "C" fn(*const u8, *const SparseCol, *mut f32, *const i8, usize, usize);
     type Batch8 =
@@ -115,6 +125,30 @@ mod arm {
     #[cfg(test)]
     columns!(WIDE, oxe_stq_wide_4, oxe_stq_wide_5, oxe_stq_wide_6);
     unsafe extern "C" {
+        fn oxe_stq_sparse_batch1_4(
+            w: *const u8,
+            cols: *const SparseCol1,
+            y: *mut f32,
+            lut: *const i8,
+            count: usize,
+            tiles: usize,
+        );
+        fn oxe_stq_sparse_batch1_5(
+            w: *const u8,
+            cols: *const SparseCol1,
+            y: *mut f32,
+            lut: *const i8,
+            count: usize,
+            tiles: usize,
+        );
+        fn oxe_stq_sparse_batch1_6(
+            w: *const u8,
+            cols: *const SparseCol1,
+            y: *mut f32,
+            lut: *const i8,
+            count: usize,
+            tiles: usize,
+        );
         fn oxe_stq_sparse_batch_4(
             w: *const u8,
             cols: *const SparseCol,
@@ -164,6 +198,11 @@ mod arm {
             tiles: usize,
         );
     }
+    pub(super) const BATCH1: [Batch1; 3] = [
+        oxe_stq_sparse_batch1_4,
+        oxe_stq_sparse_batch1_5,
+        oxe_stq_sparse_batch1_6,
+    ];
     pub(super) const BATCH: [Batch; 3] = [
         oxe_stq_sparse_batch_4,
         oxe_stq_sparse_batch_5,
@@ -192,6 +231,33 @@ pub(super) fn uses_native_asm(rows: usize) -> bool {
     {
         let _ = rows;
         false
+    }
+}
+
+#[cfg(all(nemo_stq_asm, not(feature = "portable-stq")))]
+#[inline(always)]
+pub(super) fn flush_batch1(
+    rate: Rate,
+    w: &[u8],
+    cols: &[SparseCol1],
+    out: &mut [f32],
+    tiles: usize,
+) {
+    if cols.is_empty() {
+        return;
+    }
+    let levels = rate.levels();
+    // SAFETY: callers validate that every col.w_off + tiles * (2 + rate.bytes()) <= w.len()
+    // and out holds at least tiles*128 floats.
+    unsafe {
+        arm::BATCH1[rate as usize - 4](
+            w.as_ptr(),
+            cols.as_ptr(),
+            out.as_mut_ptr(),
+            levels.as_ptr(),
+            cols.len(),
+            tiles,
+        );
     }
 }
 
@@ -304,7 +370,25 @@ pub(super) fn project(rate: Rate, w: &[u8], h: &[f32], out: &mut [f32]) -> u64 {
         let h_rows = h.as_chunks::<{ NANO.hidden }>().0;
         let tiles = NANO.latent / 128;
         let mut active = 0usize;
-        if rows <= 4 {
+        if rows == 1 {
+            let mut batch = [SparseCol1 { w_off: 0, val: 0. }; 64];
+            let mut nb = 0usize;
+            for (c, &v) in h_rows[0].iter().enumerate() {
+                if v != 0. {
+                    active += 1;
+                    batch[nb] = SparseCol1 {
+                        w_off: (c * stride) as u32,
+                        val: v,
+                    };
+                    nb += 1;
+                    if nb == batch.len() {
+                        flush_batch1(rate, w, &batch[..nb], out, tiles);
+                        nb = 0;
+                    }
+                }
+            }
+            flush_batch1(rate, w, &batch[..nb], out, tiles);
+        } else if rows <= 4 {
             let mut batch = [SparseCol {
                 w_off: 0,
                 n: 0,
@@ -464,6 +548,83 @@ fn column_parity() {
                 bytemuck::cast_slice::<_, u32>(&expected),
                 "{rate:?} {case}"
             );
+        }
+    }
+}
+
+#[cfg(all(test, nemo_stq_asm, not(feature = "portable-stq")))]
+#[test]
+fn sparse_batch_parity() {
+    let mut seed = 109u32;
+    let mut rand = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed
+    };
+    let tiles = NANO.latent / 128;
+    for rate in [Rate::Two, Rate::TwoAndHalf, Rate::Three] {
+        let stride = tiles * (2 + rate.bytes());
+        let mut raw = vec![0u8; 1 + 768 * stride];
+        let w = &mut raw[1..];
+        for col in w.chunks_exact_mut(stride) {
+            for tile in col.chunks_exact_mut(2 + rate.bytes()) {
+                let sc = ((rand() % 0x7c00) as u16) | ((rand() as u16 & 1) << 15);
+                tile[..2].copy_from_slice(&sc.to_le_bytes());
+                for b in &mut tile[2..] {
+                    *b = rand() as u8;
+                }
+            }
+        }
+        let mut full_w = vec![0u8; 1 + NANO.hidden * stride];
+        full_w[1..][..768 * stride].copy_from_slice(w);
+        for active_cols in [0usize, 1, 2, 3, 7, 63, 64, 65, 768] {
+            for rows in 1..=8 {
+                let mut h = vec![0f32; rows * NANO.hidden];
+                let mut expected = vec![0f32; rows * NANO.latent];
+                let mut got = expected.clone();
+                for c in 0..active_cols {
+                    for r in 0..rows {
+                        let v = if rows == 1 || (rand() % 3 == 0) {
+                            match (c + r) % 16 {
+                                0 => -0.0,
+                                1 => 0.0,
+                                2 => f32::from_bits(1),
+                                _ => (rand() as i32 as f32) / 1e9,
+                            }
+                        } else {
+                            0.0
+                        };
+                        h[r * NANO.hidden + c] = v;
+                    }
+                    let mut offsets = [0usize; 8];
+                    let mut vals = [0f32; 8];
+                    let mut n = 0usize;
+                    for r in 0..rows {
+                        let v = h[r * NANO.hidden + c];
+                        if v != 0. {
+                            offsets[n] = r * NANO.latent * 4;
+                            vals[n] = v;
+                            n += 1;
+                        }
+                    }
+                    if n != 0 {
+                        reference(
+                            rate,
+                            &full_w[1..][c * stride..][..stride],
+                            &offsets[..n],
+                            &vals[..n],
+                            &mut expected,
+                        );
+                    }
+                }
+                project(rate, &full_w[1..], &h, &mut got);
+                assert_eq!(
+                    bytemuck::cast_slice::<_, u32>(&got),
+                    bytemuck::cast_slice::<_, u32>(&expected),
+                    "{rate:?} rows={rows} active_cols={active_cols}"
+                );
+            }
         }
     }
 }

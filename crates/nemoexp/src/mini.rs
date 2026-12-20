@@ -524,6 +524,10 @@ fn formats_streaming_and_rollback() {
             let mut plain = model(&gg, 464, Bf16);
             let mut streamed = model(&gg, 116, Bf16);
             let mut st = model(dir.path(), 116, Bf16);
+            // The fixed 100+16 slot assertion below exercises demand-loaded
+            // MTP without charging the optional seed bank against those slots.
+            st.graph.stats.draft_resident = None;
+            Arc::get_mut(&mut st.graph.shared).unwrap().prefix_enabled = false;
             let all: Vec<u8> = plain
                 .graph
                 .shared
@@ -641,6 +645,8 @@ fn streaming_mtp_all_backends() {
                 .unwrap(),
         );
         let mut spec = model(dir.path(), 80, compact);
+        // Exercise demand-loaded drafting explicitly, including cold admission.
+        spec.graph.stats.draft_resident = None;
         let prompt = [1, 3, 4, 6];
         for id in prompt {
             plain.prefill(&[id]).unwrap();
@@ -996,6 +1002,7 @@ fn draft_never_mutates_cache() {
     let mut arena = shared.lock().unwrap();
     let cache = &mut arena.cache;
     // Exercise the S6 policy explicitly, including partial and full warm hints.
+    e.graph.stats.draft_resident = None;
     let x = vec![e.last.clone()];
     for n in [0, 8, 16] {
         let jobs: Vec<_> = shared.plan.blocks[40]
@@ -1312,6 +1319,8 @@ fn mtp_subcache_never_evicts_trunk_experts() {
     let dir = tempfile::tempdir().unwrap();
     write_st(dir.path(), fixtures().0);
     let mut e = partitioned_model(dir.path(), 80, crate::cache::MtpSlots::Fixed(3));
+    // Exercise demand-loaded drafting explicitly, including cold admission.
+    e.graph.stats.draft_resident = None;
     e.prefill(&[1, 2, 3]).unwrap();
     let shared = e.shared();
     let mut arena = shared.lock().unwrap();
@@ -1371,6 +1380,8 @@ fn mtp_subcache_hotset_roundtrip_and_strict_parity() {
         .map(|_| bits(&plain.prefill(&[0]).unwrap()))
         .collect();
     let mut source = partitioned_model(dir.path(), 80, Auto);
+    // Exercise demand-loaded drafting explicitly, including cold admission.
+    source.graph.stats.draft_resident = None;
     assert_eq!(source.preload(&legacy).unwrap(), 64);
     source.prefill(&prompt).unwrap();
     source.burst(0, &[], 3).unwrap();
@@ -1520,6 +1531,8 @@ fn lfu_evicted_keys_and_legacy_ids() {
     let dir = tempfile::tempdir().unwrap();
     write_st(dir.path(), fixtures().0);
     let mut source = model(dir.path(), 80, Q8);
+    // Generate a legacy profile with nonzero block 40 demand counts.
+    source.graph.stats.draft_resident = None;
     source.prefill(&[1, 2, 3, 4]).unwrap();
     source.burst(0, &[], 3).unwrap();
     let profile = source.profile();
@@ -4504,13 +4517,16 @@ fn vtcm_target_parity_and_recovery() {
 }
 
 #[test]
-fn wide_overlap_under_eviction() {
+fn wide_overlap_under_eviction_and_reversed_completions() {
     let dir = tempfile::tempdir().unwrap();
     write_st(dir.path(), fixtures().0);
     for workers in [1, 4] {
         let [mut serial, mut joined] =
             [false, true].map(|on| overlap_model(dir.path(), Q8, 192, workers, on));
-        for width in [16, 24] {
+        // Force opposite completion orders independently of kernel scheduling.
+        serial.shared().lock().unwrap().cache.completion_order = Some(false);
+        joined.shared().lock().unwrap().cache.completion_order = Some(true);
+        for width in [4, 8, 16, 24] {
             let run = |e: &mut Engine| {
                 e.reset();
                 e.prefill(&[1, 2, 3]).unwrap();
@@ -4850,12 +4866,13 @@ fn attn_prefetch_stq_bits() {
             e.begin_request();
             e.set_fast_stq_decode(true);
             e.graph.shared.lock().unwrap().cache.attn_prefetch = mode;
+            let direct = e.graph.shared.lock().unwrap().cache.stq_has_direct();
             let out = bits(&e.decode(1).unwrap());
             let s = &e.graph.stats;
             assert_eq!(s.stq_misses, 10);
             assert_eq!(
                 s.attn_prefetch_submitted,
-                if mode == Mode::On { 10 } else { 0 }
+                if mode == Mode::On && !direct { 10 } else { 0 }
             );
             assert_eq!(s.attn_prefetch_hits, s.attn_prefetch_submitted);
             let saved = checkpoint(&e);
@@ -5240,6 +5257,196 @@ fn resident_draft_never_loads_or_evicts() {
     }
 }
 
+#[cfg(test)]
+fn cohort_fixture(path: &Path, width: usize, rendezvous: bool, hybrid: bool) -> Vec<Engine> {
+    let (f, d) = weights::Files::open(path).unwrap();
+    let mut first = Engine::new(
+        (f.plan(&d, S, true, Q8).unwrap(), 800),
+        S,
+        4096,
+        INITIAL_DEPTH,
+        Pools {
+            decode: compute_pool(&[], 2).unwrap(),
+            prefill: None,
+            spin: None,
+        },
+        false,
+        || Some(u64::MAX),
+    )
+    .unwrap();
+    let shared = Arc::get_mut(&mut first.graph.shared).unwrap();
+    shared.rendezvous = rendezvous;
+    shared.hybrid = hybrid;
+    let mut engines = vec![first];
+    for _ in 1..width {
+        engines.push(engines[0].shared().new_session().unwrap());
+    }
+    engines
+}
+
+#[test]
+fn cohort_fork_preserves_packed_prefix_and_tail() {
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    let mut live = cohort_fixture(dir.path(), 2, true, true);
+    let shared = live[0].shared();
+    let mut solo = shared.new_session().unwrap();
+    let prompt: Vec<_> = (0..24).map(|i| i % 16).collect();
+    for e in live.iter_mut().chain([&mut solo]) {
+        e.prefill(&prompt).unwrap();
+    }
+    Engine::decode_batch(&mut live.iter_mut().collect::<Vec<_>>(), &[2, 3]).unwrap();
+    assert!(live[0].cohort);
+    solo.decode(2).unwrap();
+    let seam = live[0].snapshot();
+    let mut fork = live[0].fork_prefix(64).unwrap();
+    assert_eq!(checkpoint(&live[0]), checkpoint(&solo));
+    assert_eq!(checkpoint(&fork), checkpoint(&solo));
+    let expected = bits(&solo.decode(4).unwrap());
+    assert_eq!(bits(&fork.decode(4).unwrap()), expected);
+    assert_eq!(bits(&live[0].decode(4).unwrap()), expected);
+    let tokens = live[0].tokens().to_vec();
+    assert_eq!(live[0].stitch_at(&tokens, None, &seam, None), Some(25));
+    assert_eq!(checkpoint(&live[0]), checkpoint(&solo));
+    drop((live, fork, solo));
+    assert_eq!(shared.lock().unwrap().charged, 0);
+
+    if !weights::kv_fp8() {
+        assert!(std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("cohort_fork_preserves_packed_prefix_and_tail")
+            .env("OXE_NEMO_KV_FP8", "1")
+            .status()
+            .unwrap()
+            .success());
+    }
+}
+
+#[test]
+fn rendezvous_cohort_exact() {
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    let mut base = cohort_fixture(dir.path(), 1, false, false).pop().unwrap();
+    base.prefill(&[1, 2, 3]).unwrap();
+    let early = base.snapshot();
+    base.prefill(&vec![5; 2050]).unwrap();
+    let prefix = checkpoint(&base);
+    for width in [2, 4, 8] {
+        let mut live = cohort_fixture(dir.path(), width, true, true);
+        let mut solo = cohort_fixture(dir.path(), width, false, false);
+        for engines in [&mut live, &mut solo] {
+            for (i, e) in engines.iter_mut().enumerate() {
+                e.load_state(&mut prefix.as_slice(), 2053).unwrap();
+                e.decode(i as u32).unwrap();
+            }
+        }
+        let shared = live[0].shared();
+        let before = shared.lock().unwrap().charged;
+        let mark = live[0].snapshot();
+        for step in 0..3 {
+            let tokens: Vec<_> = (0..width).map(|i| ((step + i) % S.vocab) as u32).collect();
+            let rows =
+                Engine::decode_batch(&mut live.iter_mut().collect::<Vec<_>>(), &tokens).unwrap();
+            for (i, got) in rows.iter().enumerate() {
+                let expected = solo[i].decode(tokens[i]).unwrap();
+                assert_eq!(bits(got), bits(&expected));
+                assert_eq!(winner(got), winner(&expected));
+                assert_eq!(checkpoint(&live[i]), checkpoint(&solo[i]));
+            }
+            if step == 0 {
+                let s = &live[0].graph.stats;
+                assert!(s.rendezvous_expert_reuses > 0 && s.rendezvous_weight_bytes_saved > 0);
+                let saved = (2053 * base.kv_row_bytes() - 2 * (2 * S.att + S.idx)) as u64
+                    * (width - 1) as u64;
+                assert_eq!(s.cohort_hybrid_shared_tokens, 2053);
+                assert_eq!(s.cohort_hybrid_kv_bytes_saved, saved);
+                assert_eq!(before - shared.lock().unwrap().charged, saved);
+                for k in &live[0].graph.kv {
+                    if let Some(p) = &k.prefix {
+                        assert_eq!(Arc::strong_count(p), width);
+                    }
+                }
+                eprintln!(
+                    "B={width} saved={saved} prefix_and_tail_bytes={}",
+                    width * (2055 * base.kv_row_bytes() - 2 * (2 * S.att + S.idx))
+                );
+                live[0].restore(&mark).unwrap();
+                solo[0].restore(&mark).unwrap();
+            } else if step == 1 {
+                live[0].restore(&early).unwrap();
+                solo[0].restore(&early).unwrap();
+            }
+        }
+        drop(live);
+        assert_eq!(shared.lock().unwrap().charged, 0);
+    }
+}
+
+#[test]
+#[ignore = "timed miniature Nano decode, run on an idle machine"]
+fn rendezvous_benchmark() {
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    for width in [1, 2, 4, 8] {
+        let mut reference = None;
+        let mut cold = 0;
+        for mode in 0..3 {
+            let mut engines = if mode == 0 {
+                (0..width)
+                    .map(|_| cohort_fixture(dir.path(), 1, false, false).pop().unwrap())
+                    .collect()
+            } else {
+                cohort_fixture(dir.path(), width, mode == 2, false)
+            };
+            let start = std::time::Instant::now();
+            let mut digest = vec![];
+            for step in 0..12 {
+                let ids: Vec<_> = (0..width)
+                    .map(|i| ((i * 3 + step * 7) % S.vocab) as u32)
+                    .collect();
+                let rows = if mode == 0 {
+                    engines
+                        .iter_mut()
+                        .zip(ids)
+                        .map(|(e, t)| e.decode(t).unwrap())
+                        .collect()
+                } else {
+                    Engine::decode_batch(&mut engines.iter_mut().collect::<Vec<_>>(), &ids).unwrap()
+                };
+                digest.extend(rows.iter().map(bits));
+            }
+            let rate = (12 * width) as f64 / start.elapsed().as_secs_f64();
+            let s = &engines[0].graph.stats;
+            eprintln!(
+                "B={width} mode={mode} tok/s={rate:.2} cold={} unique={} reuse={} saved={}",
+                engines
+                    .iter()
+                    .map(|e| e.graph.stats.decode_misses)
+                    .sum::<u64>(),
+                s.rendezvous_unique_experts,
+                s.rendezvous_expert_reuses,
+                s.rendezvous_weight_bytes_saved
+            );
+            let misses = engines
+                .iter()
+                .map(|e| e.graph.stats.decode_misses)
+                .sum::<u64>();
+            if let Some(expected) = &reference {
+                assert_eq!(&digest, expected);
+                if mode == 2 && width > 1 {
+                    assert!(misses < cold);
+                    assert_eq!(
+                        s.rendezvous_unique_experts + s.rendezvous_expert_reuses,
+                        s.rendezvous_tokens * 10
+                    );
+                }
+            } else {
+                cold = misses;
+                reference = Some(digest);
+            }
+        }
+    }
+}
+
 #[test]
 fn miss_gate_matches_serial_state() {
     let dir = tempfile::tempdir().unwrap();
@@ -5270,6 +5477,51 @@ fn miss_gate_matches_serial_state() {
         plain.prefill(&prompt).unwrap();
     }
     panic!("gate never truncated");
+}
+
+#[test]
+fn rendezvous_cold_union_exact() {
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    for width in [2, 4, 8] {
+        let mut engines = cohort_fixture(dir.path(), width, true, false);
+        let ids: Vec<_> = (0..width as u32).collect();
+        let got = Engine::decode_batch(&mut engines.iter_mut().collect::<Vec<_>>(), &ids).unwrap();
+        let mut cold = 0;
+        for (row, t) in got.iter().zip(ids) {
+            let mut solo = cohort_fixture(dir.path(), 1, false, false).pop().unwrap();
+            assert_eq!(bits(row), bits(&solo.decode(t).unwrap()));
+            cold += solo.graph.stats.decode_misses;
+        }
+        let s = &engines[0].graph.stats;
+        assert!(s.decode_misses < cold);
+        assert_eq!(cold - s.decode_misses, s.rendezvous_expert_reuses);
+        assert_eq!(s.rendezvous_unique_experts, s.decode_misses);
+        assert_eq!(
+            s.rendezvous_weight_bytes_saved,
+            (cold - s.decode_misses) * 1088
+        );
+    }
+}
+
+#[test]
+fn cohort_rejects_different_kv_and_token_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    let mut engines = cohort_fixture(dir.path(), 3, false, true);
+    for (i, e) in engines.iter_mut().enumerate() {
+        e.prefill(&[if i == 2 { 2 } else { 1 }, 4, 5]).unwrap();
+    }
+    let cell = &mut engines[1]
+        .graph
+        .kv
+        .iter_mut()
+        .find(|k| !k.index.is_empty())
+        .unwrap()
+        .index[0];
+    *cell = half::f16::from_bits(cell.to_bits() ^ 1);
+    Engine::decode_batch(&mut engines.iter_mut().collect::<Vec<_>>(), &[2, 3, 4]).unwrap();
+    assert!(engines.iter().all(|e| !e.cohort));
 }
 
 #[test]

@@ -148,6 +148,7 @@ impl Round<'_> {
             || !engine.chat_fits(
                 n.min(width),
                 history_bytes(self.ctx, slots[0].gp.n_probs).saturating_mul(n),
+                0, // Forked chats have no verified shared pages at admission.
             )
         {
             return Ok(None);

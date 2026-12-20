@@ -690,7 +690,7 @@ must not be set in a real service.
 ## Matched Qwen4 agent turns
 
 Run [bench_agent_ttft.py](../tools/bench_agent_ttft.py) from the repository root
-on each idle host (Yoga and J2GDHHGP9T). Use Python 3.11+, both Qwen4 UD-Q4_K_S
+on each idle host (Snapdragon X Elite and Apple M4 Pro). Use Python 3.11+, both Qwen4 UD-Q4_K_S
 shards in the README layout, and a `llama-server` built from the
 [llama.cpp v1.2.0 tag](https://github.com/ggml-org/llama.cpp/tree/v1.2.0)
 on PATH. Use this branch's server for streaming IDs. On Linux with systemd,

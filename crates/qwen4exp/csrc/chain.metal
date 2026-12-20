@@ -376,6 +376,28 @@ kernel void ple_history(device const float *last,device float *hist,uint i [[thr
     hist[i]=last[i%9*8192+i/9];
 }
 
+// Compact in pool order. One SIMD group ranks ties and accepted
+// entries in parallel. Keep scores immutable while gathering winners.
+inline void select_pools(device const uint *scores,uint n,uint threshold,
+                         threadgroup const uint *above,threadgroup uint *selected,uint tid) {
+    if(tid<32) {
+        uint ties=512;
+        for(uint j=0;j<8;++j) ties-=above[j];
+        uint count=0;
+        for(uint i=0;i<n && count<512;i+=32) {
+            uint score=i+tid<n ? scores[i+tid] : 0;
+            uint equal=i+tid<n && score==threshold;
+            uint rank=simd_prefix_exclusive_sum(equal);
+            uint take=score>threshold || (equal && rank<ties);
+            uint slot=count+simd_prefix_exclusive_sum(take);
+            if(take && slot<512) selected[slot]=i+tid;
+            count+=simd_sum(take);
+            ties-=min(ties,simd_sum(equal));
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
 // Select the 512 highest-scoring complete pools. Positive FP32 score bits
 // have the same order as unsigned integers. Count ties in pool order.
 template<uint Slots>
@@ -423,19 +445,9 @@ kernel void qsa_indices(device const float4 *q,device const half4 *k,device uint
     above=simd_sum(above);
     if(tid%32==0) totals[tid/32]=above;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if(!tid) {
-        uint ties=512;
-        for(uint j=0;j<8;++j) ties-=totals[j];
-        uint count=0;
-        for(uint i=0;i<n && count<512;++i) {
-            if(scores[i]>threshold || (scores[i]==threshold && ties)) {
-                if(scores[i]==threshold) --ties;
-                scores[count++]=i;
-            }
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
-    for(uint i=tid;i<2048;i+=256) mask[i]=scores[i/4]*4+i%4;
+    threadgroup uint selected[512];
+    select_pools(scores,n,threshold,totals,selected,tid);
+    for(uint i=tid;i<2048;i+=256) mask[i]=selected[i/4]*4+i%4;
     if(tid<ntail) mask[2048+tid]=n*4+tid;
 }
 
