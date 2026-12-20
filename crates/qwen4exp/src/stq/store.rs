@@ -332,8 +332,48 @@ fn validate(data: &[u8], id: [u8; 32], count: usize) -> Result<(Plan, Format), S
     Ok((plan, format))
 }
 
-fn explicit_path() -> Option<PathBuf> {
-    override_path(|key| std::env::var_os(key))
+#[derive(Default)]
+enum Discovery {
+    #[default]
+    Auto,
+    On,
+    Off,
+    Explicit(PathBuf),
+}
+
+impl Discovery {
+    fn from_env() -> Self {
+        Self::read(|key| std::env::var_os(key))
+    }
+
+    fn read(lookup: impl Fn(&str) -> Option<std::ffi::OsString>) -> Self {
+        let mode = lookup("OXE_QWEN4_STQ").unwrap_or_default();
+        let mode = mode.to_string_lossy();
+        if mode.trim().eq_ignore_ascii_case("off") {
+            Self::Off
+        } else if let Some(path) = override_path(lookup) {
+            Self::Explicit(path)
+        } else if mode.trim().eq_ignore_ascii_case("on") {
+            Self::On
+        } else {
+            Self::Auto
+        }
+    }
+
+    fn allowed(&self, fully_resident: bool) -> bool {
+        match self {
+            Self::Off => false,
+            Self::Auto => !fully_resident,
+            Self::On | Self::Explicit(_) => true,
+        }
+    }
+
+    fn explicit(&self) -> Option<&Path> {
+        match self {
+            Self::Explicit(path) => Some(path),
+            _ => None,
+        }
+    }
 }
 
 fn override_path(lookup: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
@@ -358,7 +398,11 @@ pub(super) fn discover(model: &Path) -> Result<Option<PathBuf>, String> {
 
 /// Called only for fast requests when the unified expert graph is unavailable.
 pub fn check_mapped_fallback(model: &Path) -> Result<(), String> {
-    if explicit_path().is_some() || discover(model)?.is_some() {
+    check_mapped(model, Discovery::from_env())
+}
+
+fn check_mapped(model: &Path, discovery: Discovery) -> Result<(), String> {
+    if discovery.allowed(false) && (discovery.explicit().is_some() || discover(model)?.is_some()) {
         return Err(
             "Qwen4 STQ requires the unified expert callback, which failed admission".into(),
         );
@@ -377,6 +421,9 @@ struct Bank {
 }
 #[derive(Default)]
 pub(crate) struct Sidecar {
+    discovery: Discovery,
+    #[cfg(test)]
+    fixture_count: Option<usize>,
     files: Option<io::Result<Vec<File>>>,
     model: PathBuf,
     bank: OnceLock<Bank>,
@@ -396,6 +443,26 @@ impl Bank {
 
 impl Sidecar {
     #[cfg(test)]
+    pub(crate) fn test_pack(
+        model: &Path,
+        lookup: impl Fn(&str) -> Option<std::ffi::OsString>,
+    ) -> Self {
+        let id = fingerprint(std::iter::empty()).unwrap();
+        let mut bytes = Plan::Mixed.header(Format::V2, id).to_vec();
+        bytes.resize(HEADER + Plan::Mixed.index(2).1, 0x10);
+        bytes.extend_from_slice(blake3::hash(&bytes).as_bytes());
+        let path = override_path(&lookup).unwrap_or_else(|| model.with_extension("oxqstq"));
+        std::fs::write(path, bytes).unwrap();
+        Self {
+            discovery: Discovery::read(lookup),
+            model: model.to_owned(),
+            files: Some(Ok(Vec::new())),
+            fixture_count: Some(2),
+            ..Self::default()
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn test_bank(reclaim: impl FnOnce() -> Result<(), String>) -> Self {
         let mut file = tempfile::NamedTempFile::new().unwrap();
         let id = fingerprint(std::iter::empty()).unwrap();
@@ -407,6 +474,7 @@ impl Sidecar {
         bytes.extend_from_slice(&Sha256::digest(&bytes));
         file.write_all(&bytes).unwrap();
         let side = Self {
+            discovery: Discovery::On,
             files: Some(Ok(Vec::new())),
             ..Self::default()
         };
@@ -425,22 +493,30 @@ impl Sidecar {
 
     pub(crate) fn new(weights: &Weights, path: &Path) -> Self {
         Self {
+            discovery: Discovery::from_env(),
             files: Some(weights.files.iter().map(|f| f.file().try_clone()).collect()),
             model: path.to_owned(),
             ..Self::default()
         }
     }
+    pub(crate) fn allowed(&self, fully_resident: bool) -> bool {
+        self.discovery.allowed(fully_resident)
+    }
+
     pub(crate) fn prepare(
         &self,
         fast: bool,
+        fully_resident: bool,
         threads: usize,
         reclaim: impl FnOnce() -> Result<(), String>,
     ) -> Result<(), String> {
-        if !fast || self.bank.get().is_some() {
+        if !fast || !self.allowed(fully_resident) || self.bank.get().is_some() {
             return Ok(());
         }
-        let explicit = explicit_path();
-        self.resolve_with_reclaim(explicit.as_deref(), threads, COUNT, reclaim)
+        let count = COUNT;
+        #[cfg(test)]
+        let count = self.fixture_count.unwrap_or(count);
+        self.resolve_with_reclaim(self.discovery.explicit(), threads, count, reclaim)
     }
     #[cfg(test)]
     fn resolve(&self, explicit: Option<&Path>, threads: usize, count: usize) -> Result<(), String> {
@@ -633,6 +709,20 @@ thread_local! {static PASSES:std::cell::Cell<usize>=const{std::cell::Cell::new(0
 mod tests {
     use super::*;
     #[test]
+    fn mapped_fallback_requires_callback_only_for_selected_packs() {
+        let dir = tempfile::tempdir().unwrap();
+        let model = dir.path().join("model.gguf");
+        assert!(check_mapped(&model, Discovery::Auto).is_ok());
+        assert!(
+            check_mapped(&model, Discovery::Explicit(dir.path().join("custom.oxstq"))).is_err()
+        );
+        std::fs::write(model.with_extension("oxstq"), b"fixture").unwrap();
+        assert!(check_mapped(&model, Discovery::Off).is_ok());
+        assert!(check_mapped(&model, Discovery::Auto).is_err());
+        assert!(check_mapped(&model, Discovery::On).is_err());
+    }
+
+    #[test]
     fn first_nonempty_override_wins() {
         for (primary, expected) in [("custom.oxqstq", "custom.oxqstq"), ("", "legacy.oxstq")] {
             let selected = override_path(|key| match key {
@@ -671,7 +761,7 @@ mod tests {
             .resolve(Some(&model.with_extension(ext)), 1, 2)
             .is_err());
         std::fs::write(model.with_extension(ext), b"bad").unwrap();
-        side.prepare(false, 1, || unreachable!()).unwrap();
+        side.prepare(false, false, 1, || unreachable!()).unwrap();
         assert!(side.resolve(None, 1, 2).is_err());
         assert!(side.bank.get().is_none());
         let plan = Plan::Mixed;

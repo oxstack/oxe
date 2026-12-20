@@ -11,12 +11,20 @@ cargo run --release --locked -p qwen4exp --bin qwen4-stq-pack -- \
   /models/model.gguf /models/model.oxqstq 2.25
 ```
 
-Serve the original GGUF using the Qwen4 engine with a fast alias enabled. For example, with the alias `qwen4:fast`, request that alias for approximate decode and the base model for strict decode. For fast requests, `oxe serve` forwards both overrides. The first nonempty value wins, starting with `OXE_QWEN4_STQ_PATH` and then the existing `OXE_QWEN4_STQ_SIDECAR`. Both accept lowercase `.oxqstq` and `.oxstq` extensions. For example, set `OXE_QWEN4_STQ_PATH=/other/path/model.oxqstq`.
+Serve the original GGUF using the Qwen4 engine with a fast alias enabled. For example, with the alias `qwen4:fast`, request that alias for approximate decode and the base model for strict decode.
 
-Without an override, the engine replaces the first shard's extension and looks for `model.oxqstq` first, then `model.oxstq`. An invalid selected pack fails validation even if the other file is valid. Run `oxe status` to see sibling files. A badge reports file presence only. It does not confirm validation or use.
+Choose `OXE_QWEN4_STQ` for `:fast` decode. The server trims whitespace and ignores case.
+
+* `auto` (unset or empty) keeps native experts when all 256 experts per layer fit in RAM. The other fast-mode settings still apply. Partial residency enables sibling discovery. An explicit path selects STQ at either residency level.
+* `on` also allows sibling discovery at full residency. Selecting a pack releases the native CPU arena and can slow warm decoding.
+* `off` disables STQ even with an explicit path.
+
+`oxe serve` forwards the mode and both path overrides. The first nonempty path wins, starting with `OXE_QWEN4_STQ_PATH` and then `OXE_QWEN4_STQ_SIDECAR`. Both accept lowercase `.oxqstq` and `.oxstq` extensions. For example, set `OXE_QWEN4_STQ_PATH=/other/path/model.oxqstq`.
+
+When sibling discovery is enabled and neither path is set, the engine replaces the first shard's extension and looks for `model.oxqstq` first, then `model.oxstq`. An invalid selected pack fails validation even if the other file is valid. Run `oxe status` to see sibling files. A badge reports file presence only. It does not confirm validation or use.
 
 * Strict requests, prompt prefill, strict copy verification and turbo never activate STQ. Generation resets the selector when leaving the decode loop. Existing fast KV taint limits still apply to reuse and persistence.
-* The first fast decode validates the file. A missing automatic sibling keeps the existing GGUF path. An explicit missing file, invalid sidecar or unavailable unified expert graph fails the fast request. The server keeps the validated read-only mapping until it releases the expert cache. Keep the GGUF and sidecar immutable while in use. Restart to change files.
+* The first fast decode that selects a pack validates it. A missing automatic sibling keeps the existing GGUF path. An explicit missing file or invalid selected sidecar fails the fast request. The mapped fallback follows the partial-residency discovery rules and fails the request if a pack is selected because STQ requires the unified expert callback. The server keeps the validated read-only mapping until it releases the expert cache. Keep the GGUF and sidecar immutable while in use. Restart to change files.
 * The CPU callback assigns each active expert to one worker and gathers its hits in token order. Each four-row weight group serves all hits before the worker advances. Portable Rust decodes each block once across the batch. ARM DOTPROD processes panels of 8, 4 or 1 from the same group. Each worker reserves 656 KiB of projection scratch at sidecar load. The graph retains its original routing, combination, shared FFN, attention, GDN, embeddings and LM head. The STQ callback accepts widths 1–64. The generation graph still schedules widths 1–25. Accelerator prefill remains separate.
 * Linux AArch64 and Apple Silicon use DOTPROD when available. Set `OXE_ASM_KERNELS=off` at build time for portable Rust. The portable codec also works on x86-64. The existing full Flash graph requires AArch64.
 
