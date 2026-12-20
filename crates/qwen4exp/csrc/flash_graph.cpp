@@ -11246,11 +11246,43 @@ static void fg_ple_gather_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     const ggml_tensor * tok = dst->src[2];
     const int64_t ne0 = w->ne[0];
     const int64_t n_rows = ggml_nelements(rows_t);
+    if (n_rows <= 0 || ne0 <= 0) return;
     const int32_t * rows = (const int32_t *) rows_t->data;
     const size_t row_bytes = w->nb[1];
+    const bool ple_ok = (m && m->ple_fn && ((const float *) tok->data)[0] > 0.5f);
+    char * dbase = (char *) dst->data;
+    const size_t dnb1 = dst->nb[1];
+    if (ple_ok) {
+        const uint8_t * packed_rows = nullptr;
+        const int prc = m->ple_fn(FG_PLE_WAIT_PACKED, rows, n_rows, &packed_rows, ith, nth, m->ple_ud);
+        if (prc == 0 && packed_rows != nullptr) {
+            const size_t row_f32_bytes = (size_t) ne0 * sizeof(float);
+            if (dnb1 == row_f32_bytes) {
+                const size_t total_bytes = (size_t) n_rows * row_f32_bytes;
+                if (nth <= 1 || total_bytes <= (256u << 10)) {
+                    if (ith == 0) std::memcpy(dbase, packed_rows, total_bytes);
+                } else {
+                    const int64_t r0 = n_rows * ith / nth;
+                    const int64_t r1 = n_rows * (ith + 1) / nth;
+                    const size_t off = (size_t) r0 * row_f32_bytes;
+                    const size_t len = (size_t) (r1 - r0) * row_f32_bytes;
+                    if (len > 0) std::memcpy(dbase + off, packed_rows + off, len);
+                }
+            } else {
+                const int64_t r0 = n_rows * ith / nth;
+                const int64_t r1 = n_rows * (ith + 1) / nth;
+                for (int64_t r = r0; r < r1; ++r) {
+                    std::memcpy(dbase + (size_t) r * dnb1,
+                                packed_rows + (size_t) r * row_f32_bytes,
+                                row_f32_bytes);
+                }
+            }
+            return;
+        }
+    }
     const uint8_t * raw_rows = nullptr;
     int rc = -1;
-    if (m && m->ple_fn && ((const float *) tok->data)[0] > 0.5f) {
+    if (ple_ok) {
         rc = m->ple_fn(FG_PLE_WAIT, rows, n_rows, &raw_rows, ith, nth, m->ple_ud);
     }
     const bool use_raw = (rc == 0 && raw_rows != nullptr);
@@ -11258,8 +11290,6 @@ static void fg_ple_gather_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     const int64_t r0 = n_rows * ith / nth;
     const int64_t r1 = n_rows * (ith + 1) / nth;
     const char * wbase = (const char *) w->data;
-    char * dbase = (char *) dst->data;
-    const size_t dnb1 = dst->nb[1];
     for (int64_t r = r0; r < r1; ++r) {
         float * dst_row = (float *) (dbase + (size_t) r * dnb1);
         const void * src_row = use_raw
@@ -19004,6 +19034,102 @@ void fg_model_set_ple_fn(fg_model * m, fg_ple_io_fn fn, void * userdata) {
     if (!m) return;
     m->ple_fn = fn;
     m->ple_ud = userdata;
+}
+
+int fg_ple_dequant_rows(int32_t ggml_ty, int64_t ne0, const uint8_t * src, float * dst, int64_t n_rows) {
+    if (ne0 <= 0 || n_rows < 0) return -1;
+    if (n_rows == 0) return 0;
+    if (!src || !dst) return -1;
+    const ggml_type ty = (ggml_type) ggml_ty;
+    if (ty == GGML_TYPE_F32) {
+        if ((size_t) ne0 > SIZE_MAX / sizeof(float) ||
+            (size_t) n_rows > SIZE_MAX / ((size_t) ne0 * sizeof(float))) {
+            return -1;
+        }
+        std::memcpy(dst, src, (size_t) n_rows * (size_t) ne0 * sizeof(float));
+        return 0;
+    }
+    if (ggml_ty < 0 || ggml_ty >= (int32_t) GGML_TYPE_COUNT) return -2;
+    const ggml_type_traits * tr = ggml_get_type_traits(ty);
+    if (!tr || !tr->to_float) return -2;
+    const size_t row_bytes = ggml_row_size(ty, ne0);
+    if (row_bytes == 0) return -3;
+    for (int64_t r = 0; r < n_rows; ++r) {
+        tr->to_float(src + (size_t) r * row_bytes, dst + (size_t) r * (size_t) ne0, ne0);
+    }
+    return 0;
+}
+
+int fg_compute_ple_rows_seq(const fg_model * m, const int32_t * hist, int n_hist,
+                            const int32_t * tokens, int n_tokens, int32_t * rows_out) {
+    if (!m || n_tokens < 0 || n_hist < 0) return -1;
+    if (n_tokens == 0) return 0;
+    if (!tokens || !rows_out || (n_hist > 0 && !hist)) return -1;
+    for (int h = 0; h < PLE_HEADS; ++h) {
+        if (m->ple_voc[h] == 0) return -2;
+    }
+    for (int i = 0; i < n_tokens; ++i) {
+        int64_t ctxw[PLE_NGRAM];
+        ctxw[0] = tokens[i];
+        bool cut = false;
+        for (int64_t s = 1; s < PLE_NGRAM; ++s) {
+            const int64_t back = (int64_t) i - s;
+            const int64_t t = cut ? -1
+                : (back >= 0 ? (int64_t) tokens[back]
+                   : ((int64_t) n_hist + back >= 0 ? (int64_t) hist[(int64_t) n_hist + back] : -1));
+            cut = cut || t < 0 || t == m->ple_eos;
+            ctxw[s] = cut ? m->ple_eos : t;
+        }
+        for (int64_t ng = 2; ng <= PLE_NGRAM; ++ng) {
+            uint64_t mixed = (uint64_t) ctxw[0] * m->ple_mult[0];
+            for (int64_t j = 1; j < ng; ++j) mixed ^= (uint64_t) ctxw[j] * m->ple_mult[j];
+            const int64_t base = (ng - 2) * PLE_PER_GRAM;
+            for (int64_t gi = 0; gi < PLE_PER_GRAM; ++gi) {
+                const int64_t h = base + gi;
+                rows_out[(size_t) i * PLE_HEADS + (size_t) h] = (int32_t) (mixed % m->ple_voc[h] + m->ple_off[h]);
+            }
+        }
+    }
+    return 0;
+}
+
+int fg_ctx_arm_ple_lookahead(fg_ctx * c, const int32_t * cur_tokens, int n_cur,
+                             const int32_t * next_tokens, int n_next) {
+    if (!c || !c->m || !c->m->ple_fn || n_next <= 0 || n_cur < 0) return 1;
+    if (!next_tokens || (n_cur > 0 && !cur_tokens)) return -1;
+    const fg_model * m = c->m;
+    if (!m->per_layer_tok_embd ||
+        (m->per_layer_tok_embd->type != GGML_TYPE_F32 &&
+         ggml_get_type_traits(m->per_layer_tok_embd->type)->to_float == nullptr)) {
+        return 1;
+    }
+    if (n_next > INT32_MAX / PLE_HEADS) return -1;
+    int32_t hist[PLE_NGRAM - 1];
+    int n_hist = 0;
+    const int need = PLE_NGRAM - 1;
+    const int64_t toks_len = (int64_t) c->toks.size();
+    const int64_t total_prev = toks_len + (int64_t) n_cur;
+    const int64_t start = std::max<int64_t>(0, total_prev - need);
+    for (int64_t p = start; p < total_prev; ++p) {
+        hist[n_hist++] = (p < toks_len)
+            ? c->toks[(size_t) p]
+            : cur_tokens[(size_t) (p - toks_len)];
+    }
+    const size_t n_rows = (size_t) PLE_HEADS * (size_t) n_next;
+    std::vector<int32_t> next_rows(n_rows);
+    const int rc = fg_compute_ple_rows_seq(m, hist, n_hist, next_tokens, n_next, next_rows.data());
+    if (rc != 0) return rc;
+    return m->ple_fn(FG_PLE_ARM_LOOKAHEAD, next_rows.data(), (int64_t) n_rows, nullptr, 0, 1, m->ple_ud);
+}
+
+void fg_ctx_cancel_ple_lookahead(fg_ctx * c) {
+    if (!c || !c->m || !c->m->ple_fn) return;
+    c->m->ple_fn(FG_PLE_CANCEL_LOOKAHEAD, nullptr, 0, nullptr, 0, 1, c->m->ple_ud);
+}
+
+void fg_ctx_release_ple_packed(fg_ctx * c) {
+    if (!c || !c->m || !c->m->ple_fn) return;
+    c->m->ple_fn(FG_PLE_RELEASE_PACKED, nullptr, 0, nullptr, 0, 1, c->m->ple_ud);
 }
 
 int fg_selftest_repack(int nth) {
