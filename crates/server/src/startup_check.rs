@@ -53,7 +53,9 @@ pub fn run(usage: &str) {
     }
     let env: Vec<(String, String)> = std::env::vars_os()
         .filter_map(|(k, v)| Some((k.into_string().ok()?, v.to_string_lossy().into_owned())))
-        .filter(|(k, _)| k.starts_with("OXE_"))
+        .filter(|(k, _)| {
+            k.starts_with("OXE_") || (k.starts_with("OXN_") && KNOWN.iter().any(|(n, _)| n == k))
+        })
         .collect();
     let rep = check_env(&env);
     for w in &rep.warnings {
@@ -329,6 +331,7 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_NEMO_HMX_2PASS", Kind::Word(&["0", "1"])),
     ("OXE_NEMO_MIXER_TILE", Kind::Word(&["512", "1024"])),
     ("OXE_NEMO_HMX_EXPERTS", Kind::Word(&["0", "1"])),
+    ("OXN_NEMO_MXFP4_HMX", Kind::Word(&["off", "auto", "on"])),
     ("OXE_NEMO_HMX_EXPERT_MIN_ROWS", Kind::Uint(64, u64::MAX)),
     ("OXE_NEMO_HMX_EXPERT_FRAC", Kind::Uint(1, 100)),
     ("OXE_NEMO_DRAFT_CONF", MTP_CONFIDENCE),
@@ -951,6 +954,12 @@ fn nano_accelerator_settings() {
     }
     for v in ["", "2", "true", " 1"] {
         assert_eq!(check("OXE_NEMO_HMX_DSA", v), 1)
+    }
+    for v in ["", "off", "auto", "on"] {
+        assert_eq!(check("OXN_NEMO_MXFP4_HMX", v), 0)
+    }
+    for v in ["0", "1", "true", "invalid"] {
+        assert_eq!(check("OXN_NEMO_MXFP4_HMX", v), 1)
     }
     for v in ["off", "auto", "on"] {
         assert_eq!(check("OXN_NEMO_GDP_HVX", v), 0)
