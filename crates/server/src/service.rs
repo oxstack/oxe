@@ -1180,6 +1180,14 @@ pub(crate) async fn handle_for_tenant<E: Engine>(
                     }
                 }
             }
+            #[cfg(feature = "npu-device")]
+            if let Some(caps) = oxn::device::live_caps() {
+                health["hexagon_v73"] = json!({
+                    "hmx_w4a8": caps & oxn::CAP_GEMM_W4A8 != 0,
+                    "dsa": caps & oxn::CAP_DSA != 0,
+                    "vtcm_draft": caps & oxn::CAP_VTCM_DRAFT != 0,
+                });
+            }
             Reply::Json(200, health)
         }
         ("GET", "/v1/models") | ("GET", "/models") => Reply::Json(200, st.models()),

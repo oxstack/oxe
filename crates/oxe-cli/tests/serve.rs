@@ -31,6 +31,8 @@ if alias == "broken":
     sys.exit("Qwen4 needs --features flash")
 run = os.environ.get("FAKE_RUN_DIR", ".")
 open(os.path.join(run, alias + ".pid"), "w").write(str(os.getpid()))
+with open(os.path.join(run, alias + ".latin"), "w") as f:
+    json.dump([os.environ.get("OXE_QWEN4_LATIN_VOCAB_ONLY"), os.environ.get("OXE_NEMO_LATIN_VOCAB_ONLY")], f)
 with open(os.path.join(run, alias + ".args"), "w") as f:
     with open(os.path.join(run, alias + ".qwen"), "w") as q:
         json.dump([os.environ.get("OXE_QWEN4_ONLINE_DISTILL"),os.environ.get("OXE_QWEN4_ONLINE_DISTILL_SAVE")],q)
@@ -54,7 +56,7 @@ class Handler(BaseHTTPRequestHandler):
         self.close_connection = True
     def do_GET(self):
         if self.path == "/health":
-            self.reply(200, b'{"status":"ok","active_backend":"fixture-backend"}')
+            self.reply(200, b'{"status":"ok","active_backend":"fixture-backend","hexagon_v73":{"hmx_w4a8":true,"dsa":false,"vtcm_draft":true}}')
         elif self.path == "/props":
             self.reply(200, json.dumps({"build_info": "oxe-test"}).encode())
         else:
@@ -1253,6 +1255,7 @@ fn local_control_and_use_match_ready_text_model() {
     };
     assert_eq!(get("capabilities")["protocol"], 1);
     assert_eq!(get("status")["state"], "Empty");
+    std::fs::write(fixture.root.join("synthetic.oxstq"), b"fixture").unwrap();
     let catalog = get("models");
     let curated = catalog["curated"].as_array().unwrap();
     assert_eq!(curated.len(), oxe_control::catalog::CATALOG.len());
@@ -1277,12 +1280,17 @@ fn local_control_and_use_match_ready_text_model() {
             .unwrap();
         assert_eq!(row["mode"], mode);
         assert_eq!(row["base_id"], "tiny");
+        assert_eq!(row["stq_sidecar_bytes"], 7);
         assert_eq!(row["kind"], "text");
     }
     assert_eq!(chat(fixture.listen, "tiny").0, 200);
     let status = get("status");
     assert_eq!(status["model"], "tiny");
     assert_eq!(status["hardware"]["active_backend"], "fixture-backend");
+    assert_eq!(
+        status["hardware"]["hexagon_v73"],
+        json!({"hmx_w4a8":true,"dsa":false,"vtcm_draft":true})
+    );
     let integrations = get("integrations");
     let launch = |tool: &str| {
         let mut cmd = Command::new(OXE);
@@ -1384,6 +1392,57 @@ fn default_auto_reaches_configured_servers_and_reset_preserves_base() {
 }
 
 #[test]
+fn reload_applies_latin_preference_and_respects_each_override() {
+    let f = Fixture::new(&[("demo", "")]);
+    let catalog = std::fs::read_to_string(&f.config).unwrap();
+    std::fs::write(
+        &f.config,
+        catalog.replace(
+            "[environment]",
+            "[environment]\nOXE_NEMO_LATIN_VOCAB_ONLY = \"1\"",
+        ),
+    )
+    .unwrap();
+    let mut cmd = f.command();
+    cmd.env("OXE_NEMO_LATIN_VOCAB_ONLY", "0");
+    let _serve = f.start_command(cmd);
+    let base = format!("http://127.0.0.1:{}/_control/v1", f.listen);
+    let check = |qwen: Option<&str>| {
+        assert_eq!(chat(f.listen, "demo").0, 200);
+        let latin: Value =
+            serde_json::from_slice(&std::fs::read(f.marker("demo", ".latin")).unwrap()).unwrap();
+        assert_eq!(latin, json!([qwen, "0"]));
+        let mut reply = agent().get(format!("{base}/status")).call().unwrap();
+        let status: Value =
+            serde_json::from_str(&reply.body_mut().read_to_string().unwrap()).unwrap();
+        assert_eq!(
+            status["latin_vocab_only"],
+            json!({"qwen4": qwen.is_some(), "nemo": false})
+        );
+    };
+    check(None);
+    for (setting, expected) in [("on", Some("1")), ("off", None)] {
+        assert!(Command::new(OXE)
+            .env_clear()
+            .env("HOME", &f.root)
+            .args(["settings", "set", "latin_vocab_only", setting])
+            .output()
+            .unwrap()
+            .status
+            .success());
+        assert_eq!(
+            agent()
+                .post(format!("{base}/reload"))
+                .send_empty()
+                .unwrap()
+                .status(),
+            200
+        );
+        check(expected);
+    }
+}
+
+#[test]
 fn shared_settings_and_explicit_overrides_reach_the_child() {
     for (setting, env, flag, expected, limit) in [
         ("off", None, None, Some("0"), 1),
@@ -1406,9 +1465,17 @@ fn shared_settings_and_explicit_overrides_reach_the_child() {
             serde_json::from_slice::<Value>(&out.stdout).unwrap()
         };
         assert_eq!(settings(&[])["online_distill"], Value::Null);
+        assert_eq!(settings(&[])["latin_vocab_only"], false);
+        settings(&["set", "latin_vocab_only", "on"]);
+        assert_eq!(
+            settings(&["unset", "latin_vocab_only"])["latin_vocab_only"],
+            false
+        );
+        settings(&["set", "latin_vocab_only", setting]);
         settings(&["set", "online_distill", setting]);
         let enabled = matches!(setting, "true" | "on");
         assert_eq!(settings(&[])["online_distill"], enabled);
+        assert_eq!(settings(&[])["latin_vocab_only"], enabled);
         assert_eq!(settings(&[])["multi_stream"], true);
         settings(&["set", "multi_stream", "off"]);
         assert_eq!(settings(&[])["multi_stream"], false);
@@ -1420,6 +1487,8 @@ fn shared_settings_and_explicit_overrides_reach_the_child() {
         let mut cmd = f.command();
         if let Some(ms) = env {
             cmd.env("OXE_FAIR_QUANTUM_MS", ms)
+                .env("OXE_QWEN4_LATIN_VOCAB_ONLY", "0")
+                .env("OXE_NEMO_LATIN_VOCAB_ONLY", "1")
                 .env("OXE_NEMO_ONLINE_DISTILL", "0")
                 .env("OXE_QWEN4_ONLINE_DISTILL", "0");
         }
@@ -1428,6 +1497,17 @@ fn shared_settings_and_explicit_overrides_reach_the_child() {
         }
         let _serve = f.start_command(cmd);
         assert_eq!(chat(f.listen, "demo").0, 200);
+        let latin: Value =
+            serde_json::from_slice(&std::fs::read(f.marker("demo", ".latin")).unwrap()).unwrap();
+        let default = enabled.then_some("1");
+        assert_eq!(
+            latin,
+            if env.is_some() {
+                json!(["0", "1"])
+            } else {
+                json!([default, default])
+            }
+        );
         let (args, forwarded, online, save): (
             Vec<String>,
             Option<String>,

@@ -49,6 +49,8 @@ pub struct Settings {
     pub multi_stream: bool,
     #[serde(default)]
     pub online_distill: Option<bool>,
+    #[serde(default)]
+    pub latin_vocab_only: bool,
     pub login_hint_dismissed: bool,
 }
 impl Default for Settings {
@@ -61,6 +63,7 @@ impl Default for Settings {
             auto_check: true,
             multi_stream: default_true(),
             online_distill: None,
+            latin_vocab_only: false,
             login_hint_dismissed: false,
         }
     }
@@ -87,6 +90,14 @@ impl Settings {
             .map(|addr| format!("http://{addr}"))
             .unwrap_or_else(|_| Self::default().endpoint)
     }
+}
+
+#[test]
+fn latin_vocab_is_opt_in() {
+    assert!(!Settings::default().latin_vocab_only);
+    let old: Settings = serde_json::from_str(r#"{"online_distill":true}"#).unwrap();
+    assert!(!old.latin_vocab_only);
+    assert_eq!(old.online_distill, Some(true));
 }
 
 #[test]
