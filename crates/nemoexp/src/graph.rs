@@ -683,7 +683,7 @@ impl Gdp {
                 }
             });
         stats.gdp_glue_ns += start.elapsed().as_nanos();
-        self.flat_scan(w, s, scratch, &alpha, &beta, stats);
+        self.flat_scan(w, s, scratch, &alpha, &beta, layer.for_gdp(s), stats)?;
         let start = Instant::now();
         let scales = &w.v["ssm_norm"];
         scratch
@@ -707,6 +707,7 @@ impl Gdp {
         stats.gdp_proj_ns += start.elapsed().as_nanos();
         Ok(())
     }
+    #[allow(clippy::too_many_arguments)]
     fn flat_scan(
         &mut self,
         w: &Weights,
@@ -714,8 +715,9 @@ impl Gdp {
         buf: &mut GdpScratch,
         alpha: &Batch,
         beta: &Batch,
+        #[cfg(feature = "npu-prefill")] gdp_hvx: Option<crate::hmx::Layer<'_>>,
         stats: &mut Stats,
-    ) {
+    ) -> Result<()> {
         let start = Instant::now();
         let rows = alpha.len();
         let n = s.heads * (4 * s.dk + 3 * s.dv);
@@ -744,8 +746,133 @@ impl Gdp {
         stats.gdp_conv_ns += start.elapsed().as_nanos();
         let start = Instant::now();
         buf.heads.resize(s.heads * s.dv * rows, 0.);
+        #[cfg(feature = "npu-prefill")]
+        if let Some(layer) = gdp_hvx {
+            let a_refs: Vec<&[f32]> = alpha.iter().map(Vec::as_slice).collect();
+            let b_refs: Vec<&[f32]> = beta.iter().map(Vec::as_slice).collect();
+            layer.gdp_scan(
+                s,
+                rows,
+                &buf.mixed,
+                &a_refs,
+                &b_refs,
+                None,
+                &mut self.state,
+                &mut buf.heads,
+                false,
+                stats,
+            )?;
+            return Ok(());
+        }
         scan(s, &mut self.state, &mut buf.heads, &buf.mixed, alpha, beta);
         stats.gdp_scan_ns += start.elapsed().as_nanos();
+        Ok(())
+    }
+
+    #[cfg(feature = "npu-prefill")]
+    #[allow(clippy::too_many_arguments)]
+    fn decode_hvx(
+        &mut self,
+        w: &Weights,
+        s: Shape,
+        deltas: &[Delta],
+        source: Option<(&Gdp, Option<&mut Gdp>)>,
+        gate: Option<&[Row]>,
+        heads: &mut Row,
+        layer: crate::hmx::Layer<'_>,
+        stats: &mut Stats,
+    ) -> Result<()> {
+        if deltas.is_empty() {
+            return Ok(());
+        }
+        let n = deltas[0].raw.len();
+        let (base, mut prefix) = match source {
+            Some((g, p)) => (Some(g), p),
+            None => (None, None),
+        };
+        // Mirror CPU decode(): clear stale scratch before filtering an empty base.
+        if base.is_some_and(|g| g.state.is_empty()) {
+            self.conv.clear();
+            self.oldest = 0;
+            self.state.clear();
+        }
+        let base = base.filter(|g| !g.state.is_empty());
+        self.conv.resize(3 * n, 0.);
+        self.state.resize(s.heads * s.dk * s.dv, 0.);
+        let kernel = &w.v["ssm_conv1d"];
+        let mut oldest = if let Some(g) = base {
+            self.conv.clone_from(&g.conv);
+            g.oldest
+        } else {
+            self.oldest
+        };
+        let rows = deltas.len();
+        let head_stride = s.heads * s.dv;
+        heads.resize(head_stride * rows, 0.);
+        let mut mixed = vec![0f32; n];
+        let mut row_heads = if rows > 1 {
+            vec![0f32; head_stride]
+        } else {
+            Vec::new()
+        };
+        // Step one token per HVX call so plain decode, multi-token verify,
+        // prefix1 capture, and rejected-prefix replay execute identical ops.
+        for (t, delta) in deltas.iter().enumerate() {
+            let input = [
+                &self.conv[oldest * n..][..n],
+                &self.conv[((oldest + 1) % 3) * n..][..n],
+                &self.conv[((oldest + 2) % 3) * n..][..n],
+                &delta.raw[..n],
+            ];
+            conv_row(input, kernel, &mut mixed);
+            self.conv[oldest * n..][..n].copy_from_slice(&delta.raw[..n]);
+            oldest = (oldest + 1) % 3;
+            self.oldest = oldest;
+            let state_in = if t == 0 {
+                base.map(|g| g.state.as_slice())
+            } else {
+                None
+            };
+            let out_buf: &mut [f32] = if rows == 1 { heads } else { &mut row_heads };
+            layer.gdp_scan(
+                s,
+                1,
+                &mixed,
+                &[delta.decay.as_slice()],
+                &[delta.beta.as_slice()],
+                state_in,
+                &mut self.state,
+                out_buf,
+                false,
+                stats,
+            )?;
+            if rows > 1 {
+                for h in 0..s.heads {
+                    heads[(h * rows + t) * s.dv..][..s.dv]
+                        .copy_from_slice(&row_heads[h * s.dv..][..s.dv]);
+                }
+            }
+            if t == 0 {
+                if let Some(p) = prefix.take() {
+                    p.conv.clone_from(&self.conv);
+                    p.oldest = self.oldest;
+                    p.state.clone_from(&self.state);
+                }
+            }
+        }
+        if let Some(gate) = gate {
+            let scales = &w.v["ssm_norm"];
+            for h in 0..s.heads {
+                for (t, g_row) in gate.iter().enumerate().take(rows) {
+                    let out = &mut heads[(h * rows + t) * s.dv..][..s.dv];
+                    for (x, &g) in out.iter_mut().zip(&g_row[h * s.dv..]) {
+                        *x *= g * sig(g);
+                    }
+                    norm(out, &scales[h * s.dv..], None);
+                }
+            }
+        }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -890,6 +1017,7 @@ impl Gdp {
         );
         self.oldest = (oldest + deltas.len()) % 3;
     }
+    #[allow(clippy::too_many_arguments)]
     fn run(
         &mut self,
         w: &Weights,
@@ -897,8 +1025,9 @@ impl Gdp {
         x: &Batch,
         scratch: &mut GdpScratch,
         scan_mode: Scan<'_, '_>,
+        #[cfg(feature = "npu-prefill")] gdp_hvx: Option<crate::hmx::Layer<'_>>,
         stats: &mut Stats,
-    ) -> Batch {
+    ) -> Result<Batch> {
         let start = Instant::now();
         let input = crate::q8::Shared::new(x);
         let [q_buf, k_buf, v_buf, g_buf, a_buf, b_buf] = &mut scratch.buffers;
@@ -953,7 +1082,16 @@ impl Gdp {
                 });
             drop((raw, k, v, gate));
             stats.gdp_glue_ns += glue.elapsed().as_nanos();
-            self.flat_scan(w, s, scratch, &alpha, &beta, stats);
+            self.flat_scan(
+                w,
+                s,
+                scratch,
+                &alpha,
+                &beta,
+                #[cfg(feature = "npu-prefill")]
+                gdp_hvx,
+                stats,
+            )?;
             let start = Instant::now();
             let scales = &w.v["ssm_norm"];
             let y: Batch = scratch
@@ -976,7 +1114,7 @@ impl Gdp {
             let start = Instant::now();
             let result = w.m["attn_output"].apply(&y);
             stats.gdp_proj_ns += start.elapsed().as_nanos();
-            return result;
+            return Ok(result);
         }
         let (base, journal, independent) = match scan_mode {
             Scan::Verify(base, journal, prefix) => (Some((base, prefix)), journal, None),
@@ -995,6 +1133,21 @@ impl Gdp {
             let states = std::iter::once((self, first))
                 .chain(peers.iter_mut().map(|p| (&mut p.scratch[b], &p.bank[b])));
             for ((state, source), (delta, row)) in states.zip(journal[start..].iter().zip(&mut y)) {
+                #[cfg(feature = "npu-prefill")]
+                if let Some(layer) = gdp_hvx {
+                    state.decode_hvx(
+                        w,
+                        s,
+                        std::slice::from_ref(delta),
+                        Some((source, None)),
+                        Some(std::slice::from_ref(row)),
+                        &mut scratch.heads,
+                        layer,
+                        stats,
+                    )?;
+                    scatter_heads(&scratch.heads, s, std::slice::from_mut(row));
+                    continue;
+                }
                 state.decode(
                     w,
                     s,
@@ -1006,6 +1159,22 @@ impl Gdp {
                 scatter_heads(&scratch.heads, s, std::slice::from_mut(row));
             }
         } else {
+            #[cfg(feature = "npu-prefill")]
+            if let Some(layer) = gdp_hvx {
+                self.decode_hvx(
+                    w,
+                    s,
+                    &journal[start..],
+                    base,
+                    Some(&y),
+                    &mut scratch.heads,
+                    layer,
+                    stats,
+                )?;
+            } else {
+                self.decode(w, s, &journal[start..], base, Some(&y), &mut scratch.heads);
+            }
+            #[cfg(not(feature = "npu-prefill"))]
             self.decode(w, s, &journal[start..], base, Some(&y), &mut scratch.heads);
             scatter_heads(&scratch.heads, s, &mut y);
         }
@@ -1027,10 +1196,11 @@ impl Gdp {
         for row in y {
             g_buf.recycle(row);
         }
-        result
+        Ok(result)
     }
 }
 pub(crate) type Journal = Vec<Vec<Delta>>;
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn replay(
     plan: &Plan,
     s: Shape,
@@ -1039,10 +1209,33 @@ pub(crate) fn replay(
     journal: &Journal,
     scratch: &mut GdpScratch,
     rows: std::ops::Range<usize>,
-) {
-    for (((state, (_, w)), deltas), old) in gdp.iter_mut().zip(&plan.blocks).zip(journal).zip(base)
+    #[cfg(feature = "npu-prefill")] hmx: Option<&crate::hmx::Slot>,
+    #[cfg(feature = "npu-prefill")] stats: &mut Stats,
+) -> Result<()> {
+    for (b, (((state, (_, w)), deltas), old)) in gdp
+        .iter_mut()
+        .zip(&plan.blocks)
+        .zip(journal)
+        .zip(base)
+        .enumerate()
     {
         if deltas.is_empty() {
+            continue;
+        }
+        #[cfg(not(feature = "npu-prefill"))]
+        let _ = b;
+        #[cfg(feature = "npu-prefill")]
+        if let Some(layer) = hmx.and_then(|rt| crate::hmx::Layer(rt, b).for_gdp(s)) {
+            state.decode_hvx(
+                w,
+                s,
+                &deltas[rows.clone()],
+                Some((old, None)),
+                None,
+                &mut scratch.heads,
+                layer,
+                stats,
+            )?;
             continue;
         }
         state.decode(
@@ -1054,6 +1247,7 @@ pub(crate) fn replay(
             &mut scratch.heads,
         );
     }
+    Ok(())
 }
 
 pub(crate) struct SharedPrefixKv {
@@ -1065,6 +1259,7 @@ pub(crate) struct SharedPrefixKv {
 pub(crate) struct Kv {
     pub prefix: Option<std::sync::Arc<SharedPrefixKv>>,
     pub shared: usize,
+    pub(crate) fp8: bool,
     pub(crate) rows: Vec<f16>,
     pub(crate) index: Vec<f16>,
 }
@@ -1072,7 +1267,9 @@ pub(crate) struct Kv {
 impl PartialEq for Kv {
     fn eq(&self, other: &Self) -> bool {
         let bits = |v: &Vec<f16>| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
-        bits(&self.rows) == bits(&other.rows) && bits(&self.index) == bits(&other.index)
+        self.fp8 == other.fp8
+            && bits(&self.rows) == bits(&other.rows)
+            && bits(&self.index) == bits(&other.index)
     }
 }
 
@@ -1302,9 +1499,76 @@ fn independent(s: Shape, row: &mut [f32], keys: &[f32], values: &[f32], ids: &[u
         }
     });
 }
+
+// Packed rows use the same 16-bit backing words as the legacy checkpoint
+// path. Each head starts with a native f32 scale followed by signed bytes.
+fn pack_head(dst: &mut Vec<f16>, head: &[f32]) {
+    let scale = head.iter().fold(0f32, |a, b| a.max(b.abs())) / 127.;
+    let bits = scale.to_bits();
+    dst.extend([
+        f16::from_bits(bits as u16),
+        f16::from_bits((bits >> 16) as u16),
+    ]);
+    let quant = |x: f32| {
+        if scale == 0. {
+            0
+        } else {
+            (x / scale).round() as i8 as u8
+        }
+    };
+    dst.extend(
+        head.as_chunks::<2>()
+            .0
+            .iter()
+            .map(|v| f16::from_bits(u16::from_le_bytes([quant(v[0]), quant(v[1])]))),
+    );
+}
+fn unpack_head(src: &[f16], dst: &mut [f32]) {
+    use half::slice::HalfFloatSliceExt;
+    let scale = f32::from_bits(u32::from(src[0].to_bits()) | (u32::from(src[1].to_bits()) << 16));
+    let bytes: &[i8] = bytemuck::cast_slice(src[2..].reinterpret_cast());
+    for (d, &x) in dst.iter_mut().zip(bytes) {
+        *d = x as f32 * scale;
+    }
+}
+// Top-k selection is discontinuous. Use more precision for the sparse
+// index than for the K/V heads, packing four signed 12-bit lanes per 48 bits.
+fn pack_index(dst: &mut Vec<f16>, head: &[f32]) {
+    let scale = head.iter().map(|v| v.abs()).fold(0., f32::max) / 2047.;
+    let bits = scale.to_bits();
+    dst.extend([
+        f16::from_bits(bits as u16),
+        f16::from_bits((bits >> 16) as u16),
+    ]);
+    for &group in head.as_chunks::<4>().0 {
+        let [a, b, c, d] = group.map(|x| {
+            let x = f16::from_f32(x).to_f32();
+            let q = if scale == 0. {
+                0
+            } else {
+                (x / scale).round().clamp(-2047., 2047.) as i16
+            };
+            q as u16 & 4095
+        });
+        dst.extend([a | (d << 12), b | ((d >> 4) << 12), c | ((d >> 8) << 12)].map(f16::from_bits));
+    }
+}
+fn unpack_index(src: &[f16], dst: &mut [f32]) {
+    let scale = f32::from_bits(u32::from(src[0].to_bits()) | (u32::from(src[1].to_bits()) << 16));
+    for (out, &group) in dst
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(src[2..].as_chunks::<3>().0)
+    {
+        let [a, b, c] = group.map(f16::to_bits);
+        let d = (a >> 12) | ((b >> 12) << 4) | ((c >> 12) << 8);
+        *out = [a, b, c, d].map(|q| ((q << 4) as i16 >> 4) as f32 * scale);
+    }
+}
 impl Kv {
     pub fn len(&self, s: Shape) -> usize {
-        self.shared + self.rows.len() / (2 * s.att)
+        self.shared + self.rows.len() / (2 * self.words(s.att))
     }
     pub fn parts(&self, index: bool, stride: usize) -> (&[f16], &[f16]) {
         let head = self.prefix.as_ref().map_or(&[][..], |p| {
@@ -1323,6 +1587,55 @@ impl Kv {
             }
         })
     }
+    pub(crate) fn index_words(&self, width: usize) -> usize {
+        if self.fp8 {
+            width * 3 / 4 + 2
+        } else {
+            width
+        }
+    }
+    pub(crate) fn new(fp8: bool) -> Self {
+        Self {
+            fp8,
+            ..Self::default()
+        }
+    }
+    pub(crate) fn words(&self, width: usize) -> usize {
+        if self.fp8 {
+            width / 2 + 2
+        } else {
+            width
+        }
+    }
+    fn stage_keys(&self, keys: &mut [f32], src: &[f16], stride: usize, width: usize, old: usize) {
+        if !self.fp8 {
+            return append_keys(keys, src, stride, width, old);
+        }
+        let base = old / LANES * LANES;
+        keys[base * width..]
+            .par_chunks_mut(width * LANES)
+            .zip(src[base * stride..].par_chunks(stride * LANES))
+            .enumerate()
+            .for_each_init(
+                || vec![0.; width],
+                |tmp, (tile, (dst, block))| {
+                    for (i, row) in block.chunks_exact(stride).enumerate().skip(if tile == 0 {
+                        old - base
+                    } else {
+                        0
+                    }) {
+                        if stride == self.index_words(width) {
+                            unpack_index(row, tmp)
+                        } else {
+                            unpack_head(&row[..self.words(width)], tmp);
+                        }
+                        for (c, &v) in tmp.iter().enumerate() {
+                            dst[c * LANES + i] = v;
+                        }
+                    }
+                },
+            );
+    }
 
     fn wide(
         &self,
@@ -1334,9 +1647,14 @@ impl Kv {
         #[cfg(feature = "npu-prefill")] hmx: Option<crate::hmx::Layer<'_>>,
     ) -> Result<()> {
         let stride = 2 * s.att;
-        let end = self.rows.len() / stride;
+        let stored = 2 * self.words(s.att);
+        let index_words = self.index_words(s.idx);
+        let end = self.rows.len() / stored;
         #[cfg(feature = "npu-prefill")]
-        if let Some(layer) = hmx.and_then(|l| l.for_dsa(s, end, q.len())) {
+        if let Some(layer) = hmx
+            .filter(|_| !self.fp8)
+            .and_then(|l| l.for_dsa(s, end, q.len()))
+        {
             return layer.dsa(self, q, iq, proj, stats);
         }
         let first = end - q.len() + 1;
@@ -1355,7 +1673,7 @@ impl Kv {
                 .index
                 .reserve_exact(padded * s.idx - stage.index.len());
             stage.index.resize(padded * s.idx, 0.);
-            append_keys(&mut stage.index, &self.index, s.idx, s.idx, from);
+            self.stage_keys(&mut stage.index, &self.index, index_words, s.idx, from);
         }
         stats.dsa_convert_ns += start.elapsed().as_nanos();
         let start = Instant::now();
@@ -1387,16 +1705,20 @@ impl Kv {
             || {
                 keys.reserve_exact(padded * s.att - keys.len());
                 keys.resize(padded * s.att, 0.);
-                append_keys(keys, &self.rows, stride, s.att, old);
+                self.stage_keys(keys, &self.rows, stored, s.att, old);
             },
             || {
                 values.reserve_exact(end * s.att - values.len());
                 values.resize(end * s.att, 0.);
                 values[old * s.att..]
                     .par_chunks_mut(s.att)
-                    .zip(self.rows[old * stride..].par_chunks_exact(stride))
+                    .zip(self.rows[old * stored..].par_chunks_exact(stored))
                     .for_each(|(dst, row)| {
-                        widen(&row[s.att..], dst);
+                        if self.fp8 {
+                            unpack_head(&row[stored / 2..], dst)
+                        } else {
+                            widen(&row[s.att..], dst);
+                        }
                     });
             },
         );
@@ -1418,18 +1740,18 @@ impl Kv {
     pub fn reserve(&mut self, s: Shape, n: usize) -> Result<()> {
         let n = n.saturating_sub(self.shared);
         self.rows
-            .try_reserve_exact((n * s.att * 2).saturating_sub(self.rows.len()))
+            .try_reserve_exact((n * self.words(s.att) * 2).saturating_sub(self.rows.len()))
             .map_err(|e| e.to_string())?;
         self.index
-            .try_reserve_exact((n * s.idx).saturating_sub(self.index.len()))
+            .try_reserve_exact((n * self.index_words(s.idx)).saturating_sub(self.index.len()))
             .map_err(|e| e.to_string())
     }
 
     pub fn truncate(&mut self, s: Shape, n: usize) {
         self.shared = self.shared.min(n);
         let n = n - self.shared;
-        self.rows.truncate(n * 2 * s.att);
-        self.index.truncate(n * s.idx);
+        self.rows.truncate(n * 2 * self.words(s.att));
+        self.index.truncate(n * self.index_words(s.idx));
     }
     fn append(&mut self, w: &Weights, input: &crate::q8::Shared<'_>) {
         let mut idx = w.m["indexer.attn_k"].shared(input);
@@ -1442,6 +1764,12 @@ impl Kv {
             .zip(w.m["attn_v"].shared(input))
             .zip(idx)
         {
+            if self.fp8 {
+                pack_head(&mut self.rows, &k);
+                pack_head(&mut self.rows, &v);
+                pack_index(&mut self.index, &i);
+                continue;
+            }
             self.rows.extend(k.into_iter().chain(v).map(f16::from_f32));
             self.index.extend(i.into_iter().map(f16::from_f32));
         }
@@ -1478,7 +1806,7 @@ impl Kv {
             self.append(w, input);
             return;
         }
-        let mut packed = Kv::default();
+        let mut packed = Kv::new(self.fp8);
         packed.append(w, input);
         packed.distribute(
             s,
@@ -1487,8 +1815,8 @@ impl Kv {
     }
     pub fn distribute<'a>(&self, s: Shape, dest: impl Iterator<Item = &'a mut Kv>) {
         for ((dst, row), idx) in dest
-            .zip(self.rows.chunks_exact(2 * s.att))
-            .zip(self.index.chunks_exact(s.idx))
+            .zip(self.rows.chunks_exact(2 * self.words(s.att)))
+            .zip(self.index.chunks_exact(self.index_words(s.idx)))
         {
             dst.rows.extend_from_slice(row);
             dst.index.extend_from_slice(idx);
@@ -1542,8 +1870,26 @@ impl Kv {
         if stage.positions != 0 {
             *stage = DsaStage::default();
         }
+        self.decode_attention(s, &mut q, &iq, &proj, stats, others);
+        Ok(w.m["attn_output"].apply(&q))
+    }
+    fn decode_attention(
+        &self,
+        s: Shape,
+        q: &mut Batch,
+        iq: &Batch,
+        proj: &Batch,
+        stats: &mut Stats,
+        others: &[&mut Kv],
+    ) {
+        let count = q.len();
+        let stride = 2 * s.att;
+        let stored = 2 * self.words(s.att);
+        let index_words = self.index_words(s.idx);
+        let end = self.len(s);
         #[cfg(nemo_graph_asm)]
-        let packed_index = s.idx == 128
+        let packed_index = !self.fp8
+            && s.idx == 128
             && s.ih == 4
             && iq.iter().all(|r| r.len() == 512)
             && proj.iter().all(|r| r.len() == 4);
@@ -1554,32 +1900,36 @@ impl Kv {
                 others[t - 1]
             };
             let n = if others.is_empty() {
-                end - x.len() + t + 1
+                end - count + t + 1
             } else {
                 src.len(s)
             };
-            let (head, tail) = src.parts(false, stride);
+            let (head, tail) = src.parts(false, stored);
             let kv = |i: usize| {
                 if i < src.shared {
-                    &head[i * stride..][..stride]
+                    &head[i * stored..][..stored]
                 } else {
-                    &tail[(i - src.shared) * stride..][..stride]
+                    &tail[(i - src.shared) * stored..][..stored]
                 }
             };
-            let (index_head, index_tail) = src.parts(true, s.idx);
-            let index_tail = &index_tail[..(n - src.shared) * s.idx];
+            let (index_head, index_tail) = src.parts(true, index_words);
+            let index_tail = &index_tail[..(n - src.shared) * index_words];
             let start = Instant::now();
             let ids = if n > s.top {
                 let reference = || {
                     index_head
-                        .par_chunks_exact(s.idx)
+                        .par_chunks_exact(index_words)
                         .with_min_len(128)
-                        .chain(index_tail.par_chunks_exact(s.idx).with_min_len(128))
+                        .chain(index_tail.par_chunks_exact(index_words).with_min_len(128))
                         .enumerate()
                         .map_init(
                             || vec![0.; s.idx],
                             |key, (i, half)| {
-                                widen(half, key);
+                                if src.fp8 {
+                                    unpack_index(half, key)
+                                } else {
+                                    widen(half, key);
+                                }
                                 let score: f32 = iq[t]
                                     .chunks(s.idx)
                                     .zip(&proj[t])
@@ -1621,12 +1971,18 @@ impl Kv {
                 .par_chunks_mut(stride)
                 .zip(&ids)
                 .for_each(|(dst, &i)| {
-                    widen(kv(i), dst);
+                    if src.fp8 {
+                        let row = kv(i);
+                        unpack_head(&row[..stored / 2], &mut dst[..s.att]);
+                        unpack_head(&row[stored / 2..], &mut dst[s.att..]);
+                    } else {
+                        widen(kv(i), dst);
+                    }
                 });
             stats.dsa_convert_ns += start.elapsed().as_nanos();
             let start = Instant::now();
             row.par_chunks_mut(s.att).for_each(|head| {
-                let mut scores: Row = if x.len() > 8 {
+                let mut scores: Row = if count > 8 {
                     ordered_scores(head, &selected, stride)
                 } else {
                     selected
@@ -1646,7 +2002,6 @@ impl Kv {
             });
             stats.dsa_score_ns += start.elapsed().as_nanos();
         }
-        Ok(w.m["attn_output"].apply(&q))
     }
 }
 
@@ -1761,6 +2116,7 @@ fn route_into(
 fn merge_mixer(stats: &mut Stats, timing: &Stats) {
     stats.hmx_dsa += timing.hmx_dsa;
     stats.hmx_dsa_dsp_us += timing.hmx_dsa_dsp_us;
+    stats.hmx_gdp_dsp_us += timing.hmx_gdp_dsp_us;
     stats.hmx_dsp_ns += timing.hmx_dsp_ns;
     stats.hmx_marshal_ns += timing.hmx_marshal_ns;
     stats.shared_ffn_ns += timing.shared_ffn_ns;
@@ -2111,6 +2467,81 @@ fn moe(
         assert_eq!(r.len(), 1);
     }
     let input = crate::q8::Shared::new(&r);
+    // Borrow the whole resident route before submit can promote cold
+    // records or evict hot slots. On misses, drain reads before borrowing
+    // any image. submit pins at most eight rows at a time.
+    #[cfg(target_os = "macos")]
+    if !compact
+        && !stq
+        && remote.is_none()
+        && r.len() <= 32
+        && cache.sigma == 0.
+        && crate::metal::enabled()
+    {
+        check_cancel(cancel)?;
+        let (ids, weights) = route(w, &input, cache, b, resident_only)?;
+        if !ids.is_empty() && chunk >= 10 {
+            let trace = if stats.prefilling && stats.trace.is_some() {
+                Some(
+                    ids.iter()
+                        .zip(&weights)
+                        .map(|(&id, &weight)| {
+                            (b as u8, id as u16, 1, weight, cache.resident(b, id))
+                        })
+                        .collect::<Vec<_>>(),
+                )
+            } else {
+                None
+            };
+            let latent = w.m["ffn_latent_down"].shared(&input);
+            let start = Instant::now();
+            let sum = if cache.metal_ready(b, &ids) {
+                cache.metal_experts(b, &ids, &weights, &latent, Some(stats))
+            } else {
+                let size = chunk.min(80);
+                let mut result = Vec::with_capacity(r.len());
+                for (i, group) in ids.chunks(size).enumerate() {
+                    check_cancel(cancel)?;
+                    if let Some(pending) = cache.submit(b, &w.experts, group, stats)? {
+                        finish(cache, pending, stats)?;
+                    }
+                    let offset = i * size;
+                    let rows = &latent[offset / 10..(offset + group.len()).div_ceil(10)];
+                    let Some(y) = cache.metal_experts(
+                        b,
+                        group,
+                        &weights[offset..][..group.len()],
+                        rows,
+                        None,
+                    ) else {
+                        break;
+                    };
+                    result.extend(y);
+                }
+                (result.len() == r.len()).then_some(result)
+            };
+            if let Some(sum) = sum {
+                if let (Some(dst), Some(entries)) = (&mut stats.trace, trace) {
+                    dst.extend(entries);
+                }
+                stats.expert += start.elapsed();
+                stats.activations += (ids.len() * cache.shape().hidden) as u64;
+                if let Some(total) = &mut stats.verify_union {
+                    *total += ids
+                        .iter()
+                        .copied()
+                        .collect::<std::collections::HashSet<_>>()
+                        .len() as u64;
+                }
+                let mut shared = ffn(w, &mixer(stats)?, true, stats);
+                add(
+                    &mut shared,
+                    w.m["ffn_latent_up"].apply(&normalized(sum, &w.v["ffn_routed_norm"])),
+                );
+                return Ok(shared);
+            }
+        }
+    }
     if let Some(peer) = remote.as_mut().filter(|_| !streaming) {
         let (routes, latent) = rayon::join(
             || route(w, &input, cache, b, false),
@@ -2909,6 +3340,12 @@ impl Graph {
                 .filter(|_| prefilling && streams.len() >= crate::hmx::MIN_ROWS)
                 .map(|rt| crate::hmx::Layer(rt, b));
             #[cfg(feature = "npu-prefill")]
+            let gdp_hvx = self
+                .shared
+                .hmx
+                .as_ref()
+                .and_then(|rt| crate::hmx::Layer(rt, b).for_gdp(s));
+            #[cfg(feature = "npu-prefill")]
             let accelerated = hmx.is_some();
             #[cfg(not(feature = "npu-prefill"))]
             let accelerated = false;
@@ -2999,8 +3436,10 @@ impl Graph {
                                 ),
                                 _ => Scan::Commit,
                             },
+                            #[cfg(feature = "npu-prefill")]
+                            gdp_hvx,
                             stats,
-                        ),
+                        )?,
                         Mixer::Dsa => {
                             let mut others: Vec<_> = peers
                                 .as_deref_mut()
@@ -3343,7 +3782,7 @@ impl Graph {
         let x = self.mtp_input(tokens, prev, None)?;
         let w = &self.shared.plan.blocks[40].1;
         let a = normalized(x, &w.v["attn_norm"]);
-        let mut packed = Kv::default();
+        let mut packed = Kv::new(self.kv[40].fp8);
         packed.append(w, &crate::q8::Shared::new(&a));
         Ok(packed)
     }
@@ -3562,6 +4001,8 @@ mod bench {
                         &one,
                         &mut buffers,
                         Scan::Commit,
+                        #[cfg(feature = "npu-prefill")]
+                        None,
                         &mut Stats::default(),
                     )
                 });
@@ -3669,14 +4110,18 @@ fn ordered_gdp_matches_every_commit_prefix() {
             .iter()
             .flat_map(|d| d.raw.iter().copied())
             .collect();
-        fused.flat_scan(
-            &w,
-            s,
-            &mut flat,
-            &vec![vec![0.95]; b],
-            &vec![vec![0.2, 0.7, 0.4]; b],
-            &mut Stats::default(),
-        );
+        fused
+            .flat_scan(
+                &w,
+                s,
+                &mut flat,
+                &vec![vec![0.95]; b],
+                &vec![vec![0.2, 0.7, 0.4]; b],
+                #[cfg(feature = "npu-prefill")]
+                None,
+                &mut Stats::default(),
+            )
+            .unwrap();
         assert!(fused == prefixes[b - 1]);
         assert!(flat
             .heads
@@ -4247,5 +4692,78 @@ fn resident_draft_preserves_rank_and_filters_before_capping() {
             assert!((weights.iter().sum::<f32>() - 3.16).abs() < 1e-6);
             assert_eq!(weights[0], 2. * weights[1]);
         }
+    }
+}
+
+#[test]
+fn kv_fp8_attention() {
+    compare_kv(1);
+}
+
+#[test]
+#[ignore = "DSA decode timing, run with RAYON_NUM_THREADS=8"]
+fn kv_fp8_benchmark() {
+    compare_kv(31);
+}
+
+#[cfg(test)]
+fn compare_kv(repeats: usize) {
+    let s = crate::NANO;
+    let mut seed = 999u32;
+    let mut sample = |n: usize| {
+        (0..n)
+            .map(|_| {
+                (0..6)
+                    .map(|_| {
+                        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                        (seed >> 8) as f32 / 16777216. - 0.5
+                    })
+                    .sum::<f32>()
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut full = Kv::default();
+    let mut small = Kv::new(true);
+    let q = vec![sample(s.q * s.att)];
+    let iq = vec![sample(s.idx * s.ih)];
+    let proj = vec![vec![1.; s.ih]];
+    for n in [4096, 8192, 16384] {
+        while full.index.len() < n * s.idx {
+            for _ in 0..2 {
+                let row = sample(s.att);
+                pack_head(&mut small.rows, &row);
+                full.rows.extend(row.into_iter().map(f16::from_f32));
+            }
+            let row = sample(s.idx);
+            pack_index(&mut small.index, &row);
+            full.index.extend(row.into_iter().map(f16::from_f32));
+        }
+        let run = |kv: &Kv| {
+            let mut times = vec![];
+            let mut out = q.clone();
+            for _ in 0..repeats {
+                out.clone_from(&q);
+                let now = Instant::now();
+                kv.decode_attention(s, &mut out, &iq, &proj, &mut Stats::default(), &[]);
+                times.push(now.elapsed().as_secs_f64() * 1000.);
+            }
+            times.sort_by(f64::total_cmp);
+            (
+                out.remove(0),
+                times[times.len() / 2],
+                2 * (kv.rows.len() + kv.index.len()),
+            )
+        };
+        let (a, t, b) = run(&full);
+        let (c, u, d) = run(&small);
+        let cos = dot(&a, &c) / (dot(&a, &a) * dot(&c, &c)).sqrt();
+        let err = a
+            .iter()
+            .zip(c)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0., f32::max);
+        eprintln!("{n} bytes/layer={b}/{d} median_ms={t:.4}/{u:.4} speedup={:.3} cos={cos:.7} max_abs={err:.6}",t/u);
+        assert_eq!((b, d), (1280 * n, 716 * n));
+        assert!(cos > 0.999);
     }
 }

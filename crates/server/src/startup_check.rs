@@ -256,8 +256,11 @@ const KNOWN: &[(&str, Kind)] = &[
             }
         }),
     ),
+    ("OXE_HYPIC_STITCH", Kind::Word(&["off", "on", "0", "1"])),
     // Nano opens or creates this file. Relative paths and arbitrary extensions are valid.
     ("OXE_NEMO_PACK_CACHE", Kind::Any),
+    ("OXE_NEMO_KV_FP8", Kind::Bool01),
+    ("OXE_SNAPSHOT_DELTA_ZSTD", Kind::Bool01),
     ("OXE_NEMO_STATS", Kind::Bool01),
     ("OXE_NEMO_ONLINE_DISTILL", ONLINE_MODE),
     ("OXE_QWEN4_ONLINE_DISTILL", ONLINE_MODE),
@@ -274,9 +277,14 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_QWEN4_VTCM_DRAFTER", VTCM_PACK),
     ("OXE_NEMO_HMX_DSA", Kind::Bool01),
     ("OXE_NEMO_MAX_BATCH", Kind::Uint(1, 8)),
+    ("OXE_NEMO_EXPERT_RENDEZVOUS", Kind::Bool01),
+    ("OXE_QWEN4_HYBRID_COHORT", Kind::Bool01),
     ("OXE_EXPERT_RENDEZVOUS", Kind::Bool01),
     ("OXE_COHORT_KV_HYBRID", Kind::Bool01),
+    ("OXN_NEMO_GDP_HVX", Kind::Word(&["off", "auto", "on"])),
     ("OXE_NEMO_SPIN_POOL", Kind::Bool01),
+    ("OXE_NEMO_METAL", Kind::Word(&["off", "auto", "on"])),
+    ("OXE_NEMO_METAL_OXMX4Z", Kind::Bool01),
     ("OXE_NEMO_MXFP4_ZIP", Kind::Bool01),
     (
         "OXE_NEMO_MXFP4_HOT_UNPACKED_SLOTS",
@@ -429,6 +437,7 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_METAL_QWEN_PREFILL", Kind::Bool01),
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     ("OXE_METAL_QWEN_STEP", Kind::Bool01),
+    ("OXE_METAL_MMA_PREFILL", Kind::Word(&["auto", "on", "off"])),
     ("OXE_METAL_PLE_ASYNC_L0", Kind::Bool01),
     ("OXE_METAL_HEAD_EARLY_STOP", Kind::Bool01),
     (
@@ -438,6 +447,7 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_METAL_QWEN_PLE", Kind::Bool01),
     ("OXE_METAL_STEP_PROFILE", Kind::Bool01),
     ("OXE_METAL_HEAD_AUDIT", Kind::Bool01),
+    ("OXE_METAL_KV_Q8_SELF", Kind::Bool01),
     ("OXE_METAL_LONG_CHAIN_SEGMENT", Kind::Bool01),
     ("OXE_TURN_STATE_LADDER", Kind::Bool01),
     ("OXE_TURN_STATE_LADDER_MB", Kind::Uint(0, u32::MAX as u64)),
@@ -468,6 +478,7 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_BATCH_CPU_QKV", Kind::Bool01),
     ("OXE_NPU_VERIFY_TILES", Kind::Bool01),
     ("OXE_HTTP_BATCH", Kind::Word(&["auto", "on", "off"])),
+    ("OXE_QUANTUM_FORK", Kind::Word(&["auto", "on", "off"])),
     ("OXE_BATCH_SPEC", Kind::Word(&["auto", "on", "off"])),
     ("OXE_HTTP_BATCH_US", Kind::Uint(0, 250)),
     ("OXE_BATCH_MAX_SEQS", Kind::Check(check_batch_max_seqs)),
@@ -680,6 +691,14 @@ fn parse_u64(s: &str) -> Option<u64> {
 /// Validate one value; Ok(effective) or Err(why).
 fn check_one(name: &str, kind: Kind, v: &str) -> Result<serde_json::Value, String> {
     use serde_json::Value as J;
+    // The Metal step encoder reads the raw value, including whitespace.
+    if name == "OXE_METAL_PLE_ASYNC_L0" {
+        return match v {
+            "1" => Ok(J::Bool(true)),
+            "0" | "off" => Ok(J::Bool(false)),
+            _ => Err(format!("{name}={v:?}: 0, off or 1")),
+        };
+    }
     if name == "OXE_NEMO_PACK_CACHE" && v.is_empty() {
         return Err(format!("{name} must name a cache file"));
     }
@@ -719,6 +738,7 @@ fn check_one(name: &str, kind: Kind, v: &str) -> Result<serde_json::Value, Strin
             name,
             "OXE_NEMO_VTCM_DRAFTER"
                 | "OXE_NEMO_MTP_COARSE2"
+                | "OXE_QUANTUM_FORK"
                 | "OXE_QWEN4_VTCM_DRAFTER"
                 | "OXE_NEMO_ONLINE_DISTILL"
                 | "OXE_QWEN4_ONLINE_DISTILL"
@@ -783,8 +803,12 @@ fn check_one(name: &str, kind: Kind, v: &str) -> Result<serde_json::Value, Strin
 /// Validate the `OXE_*` variables of `env` (name, value).
 pub fn check_env(env: &[(String, String)]) -> EnvReport {
     let mut r = EnvReport::default();
-    let mut env: Vec<&(String, String)> =
-        env.iter().filter(|(k, _)| k.starts_with("OXE_")).collect();
+    let mut env: Vec<&(String, String)> = env
+        .iter()
+        .filter(|(k, _)| {
+            k.starts_with("OXE_") || (k.starts_with("OXN_") && KNOWN.iter().any(|(n, _)| n == k))
+        })
+        .collect();
     env.sort();
     for (k, v) in env {
         match KNOWN.iter().find(|(n, _)| n == k) {
@@ -917,11 +941,27 @@ fn nano_thread_overrides() {
 #[test]
 fn nano_accelerator_settings() {
     let check = |key: &str, v: &str| check_env(&[(key.into(), v.into())]).errors.len();
+    for mode in ["off", "auto", "on"] {
+        assert_eq!(check("OXE_NEMO_METAL", mode), 0);
+    }
+    for v in ["1", "0", "on", "off"] {
+        assert_eq!(check("OXE_HYPIC_STITCH", v), 0);
+    }
+    assert_eq!(check("OXE_HYPIC_STITCH", "auto"), 1);
+    assert_eq!(check("OXE_NEMO_METAL", "enabled"), 1);
+    assert_eq!(check("OXE_NEMO_METAL_OXMX4Z", "on"), 1);
     for v in ["0", "1"] {
+        assert_eq!(check("OXE_NEMO_METAL_OXMX4Z", v), 0);
         assert_eq!(check("OXE_NEMO_HMX_DSA", v), 0)
     }
     for v in ["", "2", "true", " 1"] {
         assert_eq!(check("OXE_NEMO_HMX_DSA", v), 1)
+    }
+    for v in ["off", "auto", "on"] {
+        assert_eq!(check("OXN_NEMO_GDP_HVX", v), 0)
+    }
+    for v in ["1", "true", "bogus"] {
+        assert_eq!(check("OXN_NEMO_GDP_HVX", v), 1)
     }
     for v in ["0", "65537", "bad"] {
         assert_eq!(check("OXE_NEMO_ONLINE_DISTILL_INTERVAL", v), 1);
@@ -951,6 +991,8 @@ fn nano_spec_ahead_and_tool_switches() {
     for key in [
         "OXE_MESH_WAVEFRONT",
         "OXE_MESH_THUNDERBOLT_PREF",
+        "OXE_NEMO_KV_FP8",
+        "OXE_SNAPSHOT_DELTA_ZSTD",
         "OXE_NEMO_FLEET_SPEC_AHEAD",
         "OXE_TOOL_ESCAPE_SAM",
         "OXE_TOOL_SCHEMA_SPEC",
@@ -962,6 +1004,18 @@ fn nano_spec_ahead_and_tool_switches() {
         for value in ["", "2", "true"] {
             assert_eq!(check(value).errors.len(), 1);
         }
+    }
+}
+
+#[test]
+fn metal_ple_async_overrides() {
+    let key = "OXE_METAL_PLE_ASYNC_L0";
+    let check = |v: &str| check_env(&[(key.into(), v.into())]);
+    for (v, enabled) in [("0", false), ("off", false), ("1", true)] {
+        assert_eq!(check(v).effective[key]["effective"], enabled);
+    }
+    for v in ["", " 1 ", "10"] {
+        assert_eq!(check(v).errors.len(), 1);
     }
 }
 
@@ -1015,19 +1069,20 @@ fn stq_path_is_syntax_checked_without_opening_weights() {
 }
 
 #[test]
-fn nano_coarse2_mode() {
-    let key = "OXE_NEMO_MTP_COARSE2";
-    let check = |v: &str| check_env(&[(key.into(), v.into())]);
-    for mode in ["auto", "on", "off", " ON "] {
-        let report = check(mode);
-        assert!(report.errors.is_empty() && report.warnings.is_empty());
-        assert_eq!(
-            report.effective[key]["effective"],
-            mode.trim().to_ascii_lowercase()
-        );
-    }
-    for mode in ["", "1", "true", "yes"] {
-        assert_eq!(check(mode).errors.len(), 1);
+fn nano_coarse2_and_quantum_fork_modes() {
+    for key in ["OXE_NEMO_MTP_COARSE2", "OXE_QUANTUM_FORK"] {
+        let check = |v: &str| check_env(&[(key.into(), v.into())]);
+        for mode in ["auto", "on", "off", " ON "] {
+            let report = check(mode);
+            assert!(report.errors.is_empty() && report.warnings.is_empty());
+            assert_eq!(
+                report.effective[key]["effective"],
+                mode.trim().to_ascii_lowercase()
+            );
+        }
+        for mode in ["", "1", "true", "yes"] {
+            assert_eq!(check(mode).errors.len(), 1);
+        }
     }
 }
 
@@ -1047,7 +1102,12 @@ fn astra_proposal_flags() {
 
 #[test]
 fn nano_cohort_flags() {
-    for key in ["OXE_EXPERT_RENDEZVOUS", "OXE_COHORT_KV_HYBRID"] {
+    for key in [
+        "OXE_NEMO_EXPERT_RENDEZVOUS",
+        "OXE_QWEN4_HYBRID_COHORT",
+        "OXE_EXPERT_RENDEZVOUS",
+        "OXE_COHORT_KV_HYBRID",
+    ] {
         for value in ["0", "1"] {
             let report = check_env(&[(key.into(), value.into())]);
             assert!(report.errors.is_empty() && report.warnings.is_empty());

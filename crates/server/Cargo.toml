@@ -14,6 +14,7 @@ path = "src/main.rs"
 rustix = { version = "1", features = ["fs"] }
 
 [dependencies]
+zstd = { version = "0.13", default-features = false }
 nemoexp = { path = "../nemoexp" }
 smallvec = "1"
 audio-realtime = { path = "../audio-realtime" }
@@ -50,7 +51,6 @@ sha2.workspace = true
 model = { path = "../model", features = ["testkit"] }
 
 [features]
-m3-lab = ["flash", "qwen4exp/m3-lab"]
 resident = ["model/resident"]
 hyperdrive = ["model/hyperdrive", "qwen4exp?/hyperdrive"]
 npu-prefill = ["model/npu-prefill", "dep:oxn", "nemoexp/npu-prefill"]

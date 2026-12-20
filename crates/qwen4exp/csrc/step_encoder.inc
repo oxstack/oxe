@@ -17,10 +17,10 @@ static const StepPipelines &stepPipelines() {
 // Request residency without blocking an arriving request on a GPU fence.
 extern "C" void *fg_metal_prewarm_experts(void *const *bases,const size_t *slots,void **views) {
     @autoreleasepool {
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
         auto dev=step_chain().dev;
-        auto desc=[MTLResidencySetDescriptor new];
-        desc.initialCapacity=40;
-        auto set=[dev newResidencySetWithDescriptor:desc error:nil];
+        WeightSet weights(dev);
+        auto set=weights.set;
         if(!set) return nullptr;
         Buffer buffers[40]={};
         for(unsigned i=0;i<40;++i) {
@@ -29,19 +29,24 @@ extern "C" void *fg_metal_prewarm_experts(void *const *bases,const size_t *slots
             if(slots[i]%4096 || slots[i]<216*4096 || slots[i]>528*4096) return nullptr;
             buffers[i]=qwen_scratch().borrow(dev,bases[i],slots[i]*256);
             if(!buffers[i]) return nullptr;
-            [set addAllocation:buffers[i]];
+            if(!weights.add(buffers[i])) return nullptr;
         }
         [set commit];
         [set requestResidency];
         for(unsigned i=0;i<40;++i) views[i]=(__bridge_retained void *)buffers[i];
         return (__bridge_retained void *)set;
+#else
+        return nullptr;
+#endif
     }
 }
 
 extern "C" void fg_metal_end_residency(void *handle) {
     @autoreleasepool {
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
         auto set=(__bridge_transfer id<MTLResidencySet>)handle;
         [set endResidency];
+#endif
     }
 }
 
@@ -211,13 +216,19 @@ struct MetalStep {
     }
     // The pool set is shared and immutable. Keep context-specific dense
     // weights in a separate set so they can be released independently.
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
     id<MTLResidencySet> warmed=nil,resident=nil;
+#else
+    static constexpr bool warmed=false,resident=false;
+#endif
     bool triedAdvance=false;
     void detach() {
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
         if(warmed) [queue removeResidencySet:warmed];
         warmed=nil;
         if(resident) [queue removeResidencySet:resident];
         resident=nil;
+#endif
     }
     ~MetalStep() {
         drain();
@@ -416,10 +427,16 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             if(!enc) ok=false;
         };
         if(!enc) return false;
+        bool dispatched=false;
+        unsigned barriers=0;
         auto start=[&](StepOp op,std::initializer_list<Arg> args,bool independent=false) {
             // Default to ordered dispatch. Only independent siblings may
             // share a barrier interval. Diagnostic encoders are serial.
-            if(ok && !profile && !independent) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            if(ok && dispatched && !independent) {
+                if(profile) ++barriers;
+                else [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            }
+            dispatched=true;
             if(!ok) return;
             if(op==StepOp::Count) { ok=false; return; }
             auto pipe=pipes[op];
@@ -501,7 +518,10 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
         };
         auto history=[&](Buffer old,Buffer dst,unsigned n) {
             if(!s.live) return;
-            start(StepOp::step_history,{old,dst}); bytes(2,&s.accepted,4); flat(n*8192);
+            // Private per-layer ping-pong banks. Neither the preceding HC
+            // raise nor the previous layer touches this history. The next
+            // projection barrier joins the copy before convolution.
+            start(StepOp::step_history,{old,dst},true); bytes(2,&s.accepted,4); flat(n*8192);
         };
         auto mix=[&](ggml_tensor *gamma,ggml_tensor *down,ggml_tensor *raise,
                      ggml_tensor *inject,bool post) {
@@ -512,7 +532,7 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
                 if(inject) {
                     start(injectKernel(inject),{weight(inject),norm,inj}); send(4,rows);
                 }
-                dense(down,norm,low);
+                dense(down,norm,low,inject!=nullptr);
                 start(StepOp::hc_silu,{low}); flat(rows*256);
                 dense(raise,low,wide);
                 start(StepOp::hc_mix,{norm,wide,mixed}); flat(rows*2048);
@@ -547,16 +567,15 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             }
             if(!l.arena) { [enc endEncoding]; return false; }
         }
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
         if(!s.warmed && layers[0].experts.residency) {
             s.warmed=(__bridge id<MTLResidencySet>)layers[0].experts.residency;
             [s.queue addResidencySet:s.warmed];
         }
+#endif
         // Layer zero never binds emb. On the same tracked queue, submit
         // it before draining host I/O and dequantizing into shared memory.
-        static const bool async=[] {
-            auto v=std::getenv("OXE_METAL_PLE_ASYNC_L0");
-            return v && !strcmp(v,"1");
-        }();
+        static const bool async=step_async_l0(std::getenv("OXE_METAL_PLE_ASYNC_L0"));
         unsigned split=step_split_layer(async,in.table!=nullptr,s.warmed || s.resident);
         id<MTLCommandBuffer> prefix=nil;
         double wait=0,submit=0,commit_ms=0;
@@ -580,6 +599,7 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
                 [enc endEncoding];
                 if(!submitStep()) return false;
                 prefix=cmd;
+                dispatched=false;
                 if(split==1) {
                     auto t=profile ? Clock::now() : before;
                     if(!ple.gather(ple.context,fp(emb))) {
@@ -606,10 +626,10 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
                 }
                 dense(ple.key,emb,wide); dense(ple.value,emb,out,true);
                 start(StepOp::hc_norm,{wide,weight(ple.kn),norm}); send(rows*4);
-                start(StepOp::hc_norm,{res,weight(ple.qn),wide}); send(rows*4);
-                start(StepOp::ple_mix,{norm,wide,out,proj}); send(rows*4);
-                start(StepOp::hc_norm,{proj,weight(ple.cn),Arg(current,9*8192*4)}); send(rows*4);
-                start(ple.conv->type==GGML_TYPE_BF16 ? StepOp::step_ple_bf16 : StepOp::step_ple,{current,weight(ple.conv),proj,res,paths}); flat(rows*8192);
+                start(StepOp::hc_norm,{res,weight(ple.qn),proj},true); send(rows*4);
+                start(StepOp::ple_mix,{norm,proj,out,wide}); send(rows*4);
+                start(StepOp::hc_norm,{wide,weight(ple.cn),Arg(current,9*8192*4)}); send(rows*4);
+                start(ple.conv->type==GGML_TYPE_BF16 ? StepOp::step_ple_bf16 : StepOp::step_ple,{current,weight(ple.conv),wide,res,paths}); flat(rows*8192);
             }
             stage(Norm);
             mix(a.norm[0],a.down[0],a.up[0],a.inject[0],false);
@@ -669,14 +689,31 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
                 }
                 if(profile) cache_ms+=elapsed(stamp);
                 auto rope=[&](Buffer x,ggml_tensor *gamma,Buffer dst,unsigned d,unsigned heads,
-                              unsigned stride,unsigned step,unsigned pos,unsigned n) {
+                              unsigned stride,unsigned step,unsigned pos,unsigned n,bool independent=false) {
                     unsigned shape[]={d,heads,stride,step};
-                    start(StepOp::qsa_rope,{x,weight(gamma),dst,paths});
+                    start(StepOp::qsa_rope,{x,weight(gamma),dst,paths},independent);
                     bytes(4,shape,16); bytes(5,&pos,4); send(heads,n);
                 };
                 stage(Index);
-                dense(a.ik,mixed,low);
-                start(StepOp::step_tail,{s.live ? old.conv : tail,tail,low}); bytes(3,span,8);
+                // After HC raise, q, norm and out are free until attention.
+                // Keep index projections there so all five projections can
+                // read mixed together. The second group consumes disjoint
+                // outputs for KV append, index query rotation and tail copy.
+                const bool search=base+rows>=2052;
+                dense(a.ik,mixed,q);
+                if(search) dense(a.iq,mixed,norm,true);
+                stage(Key);
+                dense(a.key,mixed,low,true);
+                stage(Value);
+                dense(a.value,mixed,up,true);
+                stage(Query);
+                dense(a.query,mixed,wide,true);
+                stage(Rope);
+                start(StepOp::step_qkv,{wide,low,up,weight(a.q_norm),weight(a.k_norm),v,kc,vc,paths});
+                bytes(9,&base,4); send(20,rows);
+                stage(Index);
+                if(search) rope(norm,a.iq_norm,out,128,4,128,1,base,rows,true);
+                start(StepOp::step_tail,{s.live ? old.conv : tail,tail,q},true); bytes(3,span,8);
                 flat((32+rows)*128);
                 unsigned off=base%4,pools=(off+rows)/4;
                 if(in.parents) {
@@ -690,22 +727,9 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
                     rope(up,a.ik_norm,low,128,1,128,4,base-off,pools);
                     start(StepOp::qsa_pool_store,{low,Arg(pk.b,pk.offset+base/4*256)}); flat(pools*128);
                 }
-                if(base+rows>=2052) {
-                    dense(a.iq,mixed,low);
-                    rope(low,a.iq_norm,up,128,4,128,1,base,rows);
-                }
                 unsigned indexing[]={base,unsigned(in.parents!=nullptr)};
-                start(StepOp::step_indices,{up,pk,proj,scores,paths,in.parents ? Arg(l.pools) : pk});
+                start(StepOp::step_indices,{out,pk,proj,scores,paths,in.parents ? Arg(l.pools) : pk});
                 bytes(6,indexing,8); send(rows,1,256);
-                stage(Key);
-                dense(a.key,mixed,low);
-                stage(Value);
-                dense(a.value,mixed,up,true);
-                stage(Query);
-                dense(a.query,mixed,wide,true);
-                stage(Rope);
-                start(StepOp::step_qkv,{wide,low,up,weight(a.q_norm),weight(a.k_norm),v,kc,vc,paths});
-                bytes(9,&base,4); send(20,rows);
                 unsigned shape[]={2052,16,8,0};
                 stage(Attention);
                 start(StepOp::qsa,{v,kc,vc,proj,norm}); bytes(5,shape,16); send(2,rows);
@@ -716,7 +740,7 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             stage(Norm);
             mix(a.norm[1],a.down[1],a.up[1],a.inject[1],true);
             stage(Router);
-            unsigned routes=rows*8, expertThreads=rows>=8 ? 128 : 32;
+            unsigned routes=rows*8, expertThreads=rows>=2 ? 128 : 32;
             start(StepOp::expert_scores,{mixed,weight(a.router),low}); send(32,rows);
             // Shared gate/up and router scores only read mixed. The
             // route selection barrier joins them before shared down
@@ -771,7 +795,7 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
                 start(downName,{l.arena,norm,proj,tiles});
                 bytes(4,&e.gate,4);
                 if(ok) [enc dispatchThreadgroupsWithIndirectBuffer:grid indirectBufferOffset:gridOffset+12
-                           threadsPerThreadgroup:MTLSizeMake(expertThreads,1,1)];
+                           threadsPerThreadgroup:MTLSizeMake(rows==4 ? 64 : expertThreads,1,1)];
             }
             if(fusedDown) {
                 stage(Down);
@@ -834,18 +858,18 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             [prefix waitUntilCompleted];
             return false;
         }
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
         if(!s.resident) {
-            auto desc=[MTLResidencySetDescriptor new];
-            desc.initialCapacity=s.weights.size()+40;
-            auto set=[dev newResidencySetWithDescriptor:desc error:nil];
-            if(set) {
-                if(!s.warmed) for(auto &l:s.layers) [set addAllocation:l.arena];
-                for(auto &entry:s.weights) [set addAllocation:entry.second.b];
-                [set commit];
-                [s.queue addResidencySet:set];
-                s.resident=set;
+            WeightSet weights(dev,s.warmed);
+            if(weights.set) {
+                if(!s.warmed) for(auto &l:s.layers) weights.add(l.arena);
+                for(auto &entry:s.weights) weights.add(entry.second.b);
+                [weights.set commit];
+                [s.queue addResidencySet:weights.set];
+                s.resident=weights.set;
             }
         }
+#endif
         if(!submitStep()) return false;
         double encoded=profile ? elapsed(before)-commit_ms : 0;
         if(oxe_qwen4_after_commit) oxe_qwen4_after_commit();
@@ -861,6 +885,9 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             return false;
         }
         if(profile) {
+            // Count the concurrent schedule. Counter collection itself
+            // uses serial passes and does not issue these barriers.
+            fprintf(stderr,"metal_step_schedule rows=%u barriers=%u\n",rows,barriers);
             double first=prefix ? prefix.GPUStartTime : cmd.GPUStartTime;
             double wall=elapsed(before),gpu=(cmd.GPUEndTime-first)*1000;
             // Buffer timestamps can overlap even on the same queue.

@@ -121,6 +121,7 @@ fn stq_path(checkpoint: &Path, explicit: Option<PathBuf>) -> Result<Option<PathB
 }
 
 pub struct Nano {
+    hypic: bool,
     checkpoint: PathBuf,
     stq_loaded: bool,
     pub(crate) prefixes: Option<nemoexp::PrefixStore>,
@@ -151,6 +152,7 @@ impl Nano {
     #[cfg(test)]
     pub(crate) fn fixture(inner: nemoexp::Engine) -> Self {
         Self {
+            hypic: false,
             checkpoint: PathBuf::new(),
             stq_loaded: false,
             prefixes: None,
@@ -205,6 +207,7 @@ impl Nano {
         let available = available_memory()
             .ok_or_else(|| EngineError("cannot determine available memory for Nano".into()))?;
         Ok(Self {
+            hypic: crate::hypic::enabled(std::env::var("OXE_HYPIC_STITCH").ok().as_deref()),
             checkpoint: path.to_owned(),
             stq_loaded: false,
             prefixes: nemoexp::PrefixStore::from_env(),
@@ -283,8 +286,13 @@ impl Nano {
     }
 }
 
+pub struct NanoPoint(Point);
+enum Point {
+    Raw(nemoexp::Snapshot),
+    Packed(crate::cache::Frame, usize, bool),
+}
 impl Engine for Nano {
-    type Snapshot = nemoexp::Snapshot;
+    type Snapshot = NanoPoint;
     #[cfg(feature = "npu-prefill")]
     fn set_distill_mode(&mut self, mode: crate::engine::FastMode) {
         self.inner.set_distill_fast(mode.is_fast());
@@ -329,6 +337,67 @@ impl Engine for Nano {
     }
     fn set_cancel(&mut self, flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>) {
         self.inner.set_cancel(flag);
+    }
+    fn stitch_prompt(
+        &mut self,
+        cache: &crate::cache::PrefixCache<NanoPoint>,
+        prompt: &[u32],
+    ) -> Option<(Vec<f32>, usize)> {
+        use crate::hypic::*;
+        use std::sync::atomic::Ordering::Relaxed;
+        if !self.hypic
+            || cache.strict_taint_pos().is_some()
+            || !cache.clean
+            || cache.tokens != self.inner.tokens()
+        {
+            return None;
+        }
+        let old = cache.tokens.get(..cache.prompt_len)?;
+        let edit = detect(old, prompt)?;
+        ATTEMPTS.fetch_add(1, Relaxed);
+        let mut try_stitch = || {
+            if edit.delta != 0 {
+                return None;
+            }
+            let logits = cache.cached_prompt_logits_for(old, crate::cache::TaintReuse::Strict)?;
+            if !logits.iter().all(|x| x.is_finite()) {
+                return None;
+            }
+            let points = cache.checkpoints();
+            let raw = || {
+                points.iter().filter_map(|(pos, _, clean, s)| match &s.0 {
+                    Point::Raw(point) if *clean && point.tokens().len() == *pos => {
+                        Some((*pos, point))
+                    }
+                    _ => None,
+                })
+            };
+            let (_, anchor) = raw()
+                .filter(|(n, _)| *n <= edit.prefix)
+                .max_by_key(|v| v.0)?;
+            let (cut, seam) = raw()
+                .filter(|(n, _)| *n >= edit.new_end + 64 && *n < prompt.len())
+                .min_by_key(|v| v.0)?;
+            // Do not replay an unbounded gap between checkpoints.
+            if cut - anchor.tokens().len() > 1024 {
+                return None;
+            }
+            let end = raw().find(|v| v.0 == prompt.len()).map(|v| v.1);
+            let evaluated = self.inner.stitch_at(prompt, Some(anchor), seam, end)?;
+            self.restored();
+            SAVED.fetch_add(
+                (prompt.len() - anchor.tokens().len() - evaluated) as u64,
+                Relaxed,
+            );
+            Some((logits.to_vec(), evaluated))
+        };
+        let result = try_stitch();
+        if result.is_some() {
+            HITS.fetch_add(1, Relaxed);
+        } else {
+            FALLBACKS.fetch_add(1, Relaxed);
+        }
+        result
     }
     fn restore_prefix(
         &mut self,
@@ -408,13 +477,36 @@ impl Engine for Nano {
         Ok(true)
     }
     fn snapshot(&mut self) -> Result<Self::Snapshot> {
-        Ok(self.inner.snapshot())
+        Ok(NanoPoint(Point::Raw(self.inner.snapshot())))
     }
     fn restore(&mut self, s: &Self::Snapshot) -> Result<()> {
-        self.inner.restore(s).map_err(EngineError)?;
-        self.sam.rewind(s.tokens().len());
+        match &s.0 {
+            Point::Raw(raw) => self.inner.restore(raw),
+            Point::Packed(f, n, cooldown) => {
+                self.inner
+                    .restore_ram_point(&mut &f.decode()?[..], *n, *cooldown)
+            }
+        }
+        .map_err(EngineError)?;
+        self.sam.rewind(self.inner.tokens().len());
         self.episodes.rebuild(self.inner.tokens());
         Ok(())
+    }
+    fn arith_id(&self) -> String {
+        if self.inner.kv_fp8_enabled() {
+            "kv_fp8=q8-v2".into()
+        } else {
+            String::new()
+        }
+    }
+    fn compress_snapshot(&self, s: &mut NanoPoint) -> Option<(usize, usize)> {
+        let Point::Raw(raw) = &s.0 else { return None };
+        let mut bytes = Vec::new();
+        self.inner.save_snapshot(raw, &mut bytes).ok()?;
+        let f = crate::cache::Frame::pack(&bytes)?;
+        let sizes = f.sizes();
+        s.0 = Point::Packed(f, raw.tokens().len(), raw.cooldown());
+        Some(sizes)
     }
     fn state_id(&self) -> Option<String> {
         Some(self.inner.state_id())
@@ -440,7 +532,12 @@ impl Engine for Nano {
         self.inner.load_rows(a, b, r).map_err(EngineError)
     }
     fn snap_save(&mut self, s: &Self::Snapshot, w: &mut dyn std::io::Write) -> Result<()> {
-        self.inner.save_snapshot(s, w).map_err(EngineError)
+        match &s.0 {
+            Point::Raw(raw) => self.inner.save_snapshot(raw, w).map_err(EngineError),
+            Point::Packed(f, _, _) => w
+                .write_all(&f.decode()?)
+                .map_err(|e| EngineError(e.to_string())),
+        }
     }
     fn snap_save_live(&mut self, w: &mut dyn std::io::Write) -> Result<()> {
         self.inner.save_live_snapshot(w).map_err(EngineError)
@@ -454,7 +551,10 @@ impl Engine for Nano {
         (32 << 20) + 4 * self.n_past()
     }
     fn snapshot_bytes(snapshot: &Self::Snapshot) -> usize {
-        (32 << 20) + 4 * snapshot.tokens().len()
+        match &snapshot.0 {
+            Point::Raw(raw) => (32 << 20) + 4 * raw.tokens().len(),
+            Point::Packed(f, _, _) => f.len(),
+        }
     }
     fn spec_max_depth(&self) -> usize {
         self.max_depth
@@ -946,6 +1046,16 @@ impl crate::batch::qwen4_driver::BatchEngine for Nano {
         // The shared arena charges GDP and KV independently at allocation.
         count <= 8 && self.inner.shared().session_fits(history as u64)
     }
+    fn fork_chats(&self, count: usize, limit: usize) -> Result<Vec<NanoChat>> {
+        (0..count)
+            .map(|_| {
+                Ok(NanoChat {
+                    engine: self.inner.fork_prefix(limit).map_err(EngineError)?,
+                    logits: vec![],
+                })
+            })
+            .collect()
+    }
     fn new_chat(&self) -> Result<NanoChat> {
         Ok(NanoChat {
             engine: self.inner.shared().new_session().map_err(EngineError)?,
@@ -1241,4 +1351,110 @@ fn tool_sam_linear_rejection_and_rewind() {
     nano.spec_rewind(1).unwrap();
     assert_eq!(nano.sam.tokens(), nano.inner.tokens());
     assert_eq!(nano.n_past(), prompt.len() + 1);
+}
+
+#[test]
+fn nano_snapshot_zstd_replay() {
+    let mut nano = Nano::fixture(nemoexp::mini_engine());
+    let mut cache = crate::cache::PrefixCache::new(2);
+    cache.zstd = true;
+    let mut original = vec![];
+    let mut encode = std::time::Duration::ZERO;
+    let mut decode = std::time::Duration::ZERO;
+    for i in 1..=3 {
+        let tokens = [i, 2, 3, 4];
+        nano.prefill(&tokens).unwrap();
+        cache.appended(&tokens);
+        let mut raw = Vec::new();
+        nano.snap_save_live(&mut raw).unwrap();
+        let start = std::time::Instant::now();
+        cache.checkpoint(&mut nano).unwrap();
+        encode += start.elapsed();
+        let start = std::time::Instant::now();
+        let mut restored = vec![];
+        nano.snap_save(cache.checkpoints().last().unwrap().3, &mut restored)
+            .unwrap();
+        decode += start.elapsed();
+        assert_eq!(raw, restored);
+        if i == 2 {
+            original = raw;
+        }
+    }
+    eprintln!(
+        "mini GDP raw={} stored={} checkpoint_ms={:.3} export_ms={:.3}",
+        cache.stats.snapshot_zstd_raw_bytes,
+        cache.stats.snapshot_zstd_compressed_bytes,
+        encode.as_secs_f64() * 1000. / 3.,
+        decode.as_secs_f64() * 1000. / 3.
+    );
+    assert_eq!(cache.snapshot_positions(), [8, 12]);
+    assert_eq!(cache.stats.snapshot_zstd_stored, 3);
+    assert!(cache.live_snap_bytes() < cache.stats.snapshot_zstd_compressed_bytes as usize);
+    let mut expected = vec![];
+    nano.snap_save(cache.checkpoints()[0].3, &mut expected)
+        .unwrap();
+    cache.rewind_to(&mut nano, 8).unwrap();
+    let mut got = vec![];
+    nano.snap_save_live(&mut got).unwrap();
+    assert_eq!(expected, got);
+    assert_eq!(original, got);
+    assert_eq!(cache.stats.snapshot_zstd_restores, 1);
+}
+
+#[test]
+fn hypic_live_worker() {
+    use crate::generate::Worker;
+    let tok = crate::tests_hotfix::synthetic_tokenizer_with_eos(257);
+    let mut p = crate::tests::greedy();
+    p.n_predict = 1;
+    p.cache_prompt = true;
+    p.first_user = Some(256);
+    p.msg_starts = vec![256, 321];
+    let model = nemoexp::mini_stitch_engine();
+    let run = |mode: &str, replacement: u32| {
+        // Serialized checkpoints include the file identity. Use independent
+        // sessions on the same model for the byte-for-byte comparison.
+        let mut w = Worker::new(Nano::fixture(model.shared().new_session().unwrap()), 8);
+        w.engine.hypic = crate::hypic::enabled(Some(mode));
+        w.strict_t1_tail = false;
+        w.msg_split = true;
+        w.cache.zstd = false;
+        w.ubatch = 256;
+        let mut prompt = vec![3; 1281];
+        prompt[256] = 1;
+        w.generate(&tok, &prompt, &p, &mut |_| true).unwrap();
+        prompt[256] = replacement;
+        let result = w.generate(&tok, &prompt, &p, &mut |_| true).unwrap();
+        assert_eq!(w.engine.inner.tokens(), prompt);
+        let mut bytes = vec![];
+        w.engine.inner.save_state(&mut bytes).unwrap();
+        let next = w
+            .engine
+            .decode(4)
+            .unwrap()
+            .iter()
+            .map(|x| x.to_bits())
+            .collect::<Vec<_>>();
+        (
+            result.tokens,
+            bytes,
+            next,
+            w.cache.last_src,
+            result.timings.prompt_n,
+        )
+    };
+    let on = run("1", 2);
+    assert_eq!(on.3, "hypic");
+    let off = run("off", 2);
+    assert_ne!(off.3, "hypic");
+    eprintln!("Nano replay rows on={} off={}", on.4, off.4);
+    assert_eq!((on.4, off.4), (65, 1025));
+    assert_eq!(on.0, off.0);
+    assert!(on.1 == off.1);
+    assert_eq!(on.2, off.2);
+    let drift = run("on", 4);
+    assert_ne!(drift.3, "hypic");
+    let reference = run("off", 4);
+    assert!(drift.1 == reference.1);
+    assert_eq!(drift.2, reference.2);
 }

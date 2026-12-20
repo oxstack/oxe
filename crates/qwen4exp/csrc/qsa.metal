@@ -4,8 +4,8 @@ using namespace metal;
 // One SIMD group handles all eight query heads sharing a KV head. The
 // compact selector belongs to a single token, including the causal tail.
 struct QsaBlock { half d; char x[32]; };
-// During cold prefill the whole causal context is still available.
-// Read the original projected operands before the Q8 cache conversion.
+// Resident prefill stages half operands. The chain chooses projected
+// or Q8-reconstructed current rows. Step attention reads Q8 directly.
 #if defined(QWEN_GROUPED) && !defined(QWEN_STEP)
 struct QsaInput { half x[32]; };
 inline half qsa_read(device const QsaInput *a,uint i,uint d) { return a[i].x[d]; }

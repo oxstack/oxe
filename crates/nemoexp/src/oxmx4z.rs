@@ -35,7 +35,7 @@ const fn leaf(bits: usize) -> (usize, usize) {
 }
 // Low byte is the packed pair. A single leaf has a zero length in
 // the upper nibble and requires another lookup.
-const TABLE: [u16; 256] = {
+pub(crate) const TABLE: [u16; 256] = {
     let mut t = [0; 256];
     let mut i = 0;
     while i < 256 {
@@ -53,15 +53,39 @@ const TABLE: [u16; 256] = {
     t
 };
 
-pub(crate) struct Record(MmapMut);
+pub(crate) struct Record {
+    #[cfg(target_os = "macos")]
+    pub(crate) registration: crate::metal::Registration,
+    payload: MmapMut,
+    offsets: Vec<[u32; 4]>,
+    len: usize,
+}
 impl Record {
     pub fn len(&self) -> usize {
-        self.0.len()
+        self.len
     }
     pub fn charge(&self) -> usize {
-        self.len().next_multiple_of(rustix::param::page_size())
+        self.len().next_multiple_of(rustix::param::page_size()) + self.offsets.capacity() * 16
     }
     pub fn encode(raw: &[u8]) -> Result<Self, String> {
+        #[cfg(target_os = "macos")]
+        let indexed = crate::metal::compressed();
+        #[cfg(not(target_os = "macos"))]
+        let indexed = false;
+        Self::encode_indexed(raw, indexed)
+    }
+    #[cfg(target_os = "macos")]
+    pub(crate) fn indexed(&self) -> Option<(&[u8], &[[u32; 4]])> {
+        (!self.offsets.is_empty()).then_some((&self.payload, &self.offsets))
+    }
+    fn encode_indexed(raw: &[u8], indexed: bool) -> Result<Self, String> {
+        // Absolute bit cursors for each W1 row and each transposed W2 neuron.
+        let mut index = if indexed && raw.len() == crate::NANO.hidden * crate::NANO.latent / 32 * 34
+        {
+            vec![[0; 4]; 2 * crate::NANO.hidden]
+        } else {
+            vec![]
+        };
         let blocks = raw.len() / 34;
         assert_eq!(blocks * 34, raw.len());
         let (up, down) = raw.split_at(raw.len() / 2);
@@ -77,13 +101,18 @@ impl Record {
             buf.extend_from_slice(&[0; 4]);
             let mut bits = 0u32;
             let mut n = 0;
-            for chunk in up
+            for (i, chunk) in up
                 .as_chunks::<17>()
                 .0
                 .iter()
                 .map(|b| &b[1..])
                 .chain(codes.as_chunks::<16>().0.iter().map(|c| c.as_slice()))
+                .enumerate()
             {
+                let stride = crate::NANO.latent / 32;
+                if !index.is_empty() && i % stride == 0 {
+                    index[i / stride][lane] = (buf.len() * 8 + n as usize) as u32;
+                }
                 for &v in chunk[lane * 4..][..4].iter() {
                     for c in [v & 15, v >> 4] {
                         let (code, l) = CODE[c as usize];
@@ -112,16 +141,27 @@ impl Record {
             buf.push(0);
             buf.extend_from_slice(raw)
         }
-        Self::copy(&buf)
+        let mut record = Self::copy(&buf)?;
+        if buf[0] == 1 {
+            record.offsets = index;
+        }
+        Ok(record)
     }
     fn copy(buf: &[u8]) -> Result<Self, String> {
-        let mut map = MmapMut::map_anon(buf.len()).map_err(|e| e.to_string())?;
-        map.copy_from_slice(buf);
-        Ok(Self(map))
+        let mut map = MmapMut::map_anon(buf.len().next_multiple_of(rustix::param::page_size()))
+            .map_err(|e| e.to_string())?;
+        map[..buf.len()].copy_from_slice(buf);
+        Ok(Self {
+            #[cfg(target_os = "macos")]
+            registration: Default::default(),
+            payload: map,
+            offsets: vec![],
+            len: buf.len(),
+        })
     }
     pub fn decode(&self, out: &mut [u8]) {
-        let src = &self.0[1..];
-        if self.0[0] == 0 {
+        let src = &self.payload[1..self.len()];
+        if self.payload[0] == 0 {
             return out.copy_from_slice(src);
         }
         let blocks = out.len() / 34;
@@ -273,7 +313,7 @@ pub(crate) mod tests {
         }
         let mut dst = vec![0; raw.len()];
         let r = Record::encode(&raw).unwrap();
-        assert_eq!(r.0[0], 1);
+        assert_eq!(r.payload[0], 1);
         r.decode(&mut dst);
         for i in 0..1024 {
             raw[17 * i + 1] = canonical(i as u8);
@@ -283,7 +323,7 @@ pub(crate) mod tests {
         let mut seed = 95;
         raw.fill_with(|| random(&mut seed));
         let r = Record::encode(&raw).unwrap();
-        assert_eq!(r.0[0], 0);
+        assert_eq!(r.payload[0], 0);
         assert!(r.len() * 1000 < raw.len() * 1001);
         r.decode(&mut dst);
         assert_eq!(raw, dst);
@@ -318,7 +358,7 @@ pub(crate) mod tests {
             }
             let mut dst = vec![0; raw.len()];
             let r = Record::encode(&raw).unwrap();
-            assert_eq!(r.0[0], 1);
+            assert_eq!(r.payload[0], 1);
             r.decode(&mut dst);
             parity(&raw, &dst, 128, 512);
         }

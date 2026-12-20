@@ -16,7 +16,17 @@ use std::{
     path::Path,
 };
 
-// Per DSA layer: FP16 K/V and index. Decode widens at most one key per worker.
+// Nine DSA layers including MTP. Preserve the separate 512-byte allowance.
+pub fn kv_fp8() -> bool {
+    std::env::var("OXE_NEMO_KV_FP8").is_ok_and(|v| v.trim() == "1")
+}
+pub fn kv_budget(fp8: bool) -> u64 {
+    if fp8 {
+        9 * (256 * 2 + 192 + 3 * 4) + 512
+    } else {
+        KV_BYTES
+    }
+}
 pub const KV_BYTES: u64 = 9 * (256 * 2 + 128) * 2 + 512;
 pub const RESERVE: u64 = 3 << 30;
 pub fn is_directory(path: &Path) -> bool {
@@ -361,6 +371,8 @@ fn repack<T: Send>(
                 };
                 let n = out.len() / stride;
                 let src = Matrix {
+                    #[cfg(target_os = "macos")]
+                    registration: Default::default(),
                     kind: t.kind,
                     cols: m.cols,
                     rows: n,
@@ -387,6 +399,9 @@ fn beats(score: f32, i: usize, threshold: f32, proposed: usize) -> bool {
 }
 
 pub(crate) struct Matrix {
+    // Drop Metal registration before the backing weight vectors.
+    #[cfg(target_os = "macos")]
+    pub(crate) registration: crate::metal::Registration,
     pub(crate) policy: MatrixPolicy,
     disk: Option<Span>,
     pub(crate) packed: q8::Packed,
@@ -1042,8 +1057,34 @@ impl Matrix {
         a.iter().sum()
     }
     pub fn project(&self, input: &q8::Shared<'_>, rows: usize, buffers: &mut Buffers) -> Batch {
-        let x = input.rows;
         let rows = rows.min(self.rows);
+        #[cfg(target_os = "macos")]
+        if rows >= 4096 && input.rows.len() <= 32 && crate::metal::enabled() {
+            use crate::metal::Dense;
+            let w = match self.policy {
+                MatrixPolicy::Rotated => Some(Dense::Q4(&self.data)),
+                MatrixPolicy::Q5Had => None,
+                _ if !self.packed.codes.is_empty() => Some(Dense::Q8(&self.packed)),
+                _ if self.kind == Kind::Half => Some(Dense::F16(&self.data)),
+                _ if self.kind == Kind::Bfloat => Some(Dense::Bf16(&self.data)),
+                _ => None,
+            };
+            if let Some((out, _)) =
+                w.and_then(|w| crate::metal::dense(&self.registration, w, input, self.cols, rows))
+            {
+                return out;
+            }
+        }
+        self.project_cpu(input, rows, buffers)
+    }
+
+    pub(crate) fn project_cpu(
+        &self,
+        input: &q8::Shared<'_>,
+        rows: usize,
+        buffers: &mut Buffers,
+    ) -> Batch {
+        let x = input.rows;
         if self.policy == MatrixPolicy::Q5Had {
             return crate::q4::project::<true>(input, &self.data, rows, buffers);
         }
@@ -1249,6 +1290,11 @@ impl Files {
         let mut hash = blake3::Hasher::new();
         hash.update(b"Nano plan v1");
         hash.update(&self.fingerprint);
+        #[cfg(target_os = "macos")]
+        if crate::metal::enabled() {
+            hash.update(b"nano-metal-fp32-v1");
+            hash.update(&[crate::metal::compressed() as u8]);
+        }
         hash.update(dense.name().as_bytes());
         let policy = HmxPolicy::configured();
         let hmx_policy = policy.fingerprint(mixer_tile);
@@ -1302,6 +1348,9 @@ impl Files {
                 runtime = Some(rt);
                 if runtime.as_ref().is_some_and(|rt| rt.dsa) {
                     hash.update(b":dsa25-f16-v1");
+                }
+                if runtime.as_ref().is_some_and(|rt| rt.gdp_hvx) {
+                    hash.update(b":gdp28-hvx-qf32-v1");
                 }
                 for &(b, name, _, _) in &placements {
                     selected.entry(b).or_insert_with(Vec::new).push(name);
@@ -1456,6 +1505,8 @@ impl Files {
                     return Ok(());
                 }
                 let mut m = Matrix {
+                    #[cfg(target_os = "macos")]
+                    registration: Default::default(),
                     kind: t.kind,
                     packed: Default::default(),
                     policy,
@@ -1807,7 +1858,7 @@ pub(crate) fn initial(ctx: usize, grow: bool) -> usize {
     }
 }
 pub(crate) fn slots(bytes: u64, positions: usize, avail: u64) -> usize {
-    (avail.saturating_sub(bytes + positions as u64 * KV_BYTES + RESERVE)
+    (avail.saturating_sub(bytes + positions as u64 * kv_budget(kv_fp8()) + RESERVE)
         / Descriptor::expert_bytes(1).unwrap() as u64)
         .min(29 * 512) as usize
 }
@@ -1889,6 +1940,8 @@ pub(crate) fn bench_matrix(rows: usize, cols: usize) -> Matrix {
     }
     .interleave(cols);
     Matrix {
+        #[cfg(target_os = "macos")]
+        registration: Default::default(),
         policy: MatrixPolicy::Native,
         disk: None,
         packed,
@@ -1902,6 +1955,8 @@ pub(crate) fn bench_matrix(rows: usize, cols: usize) -> Matrix {
 #[cfg(test)]
 pub(crate) fn bench_decay(rows: usize, cols: usize) -> Matrix {
     Matrix {
+        #[cfg(target_os = "macos")]
+        registration: Default::default(),
         policy: MatrixPolicy::Native,
         disk: None,
         packed: Default::default(),

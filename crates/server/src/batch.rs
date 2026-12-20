@@ -880,7 +880,17 @@ impl ActiveSlot {
         unreachable!("each chain has a final target winner")
     }
 
-    fn send_ok(mut self) {
+    fn send_ok(self) {
+        let (tx, result) = self.into_result();
+        let _ = tx.send(Ok(result));
+    }
+
+    fn into_result(
+        mut self,
+    ) -> (
+        std::sync::mpsc::SyncSender<Result<GenResult, GenError>>,
+        GenResult,
+    ) {
         // Match Worker::gen_end when a length cut splits a UTF-8 sequence.
         if self.stop != StopType::Word {
             self.generated.push_str(&self.dec.finish());
@@ -925,7 +935,7 @@ impl ActiveSlot {
             probs: self.probs_all,
             reasoning_tokens: 0,
         };
-        let _ = tx.send(Ok(res));
+        (tx, res)
     }
 }
 
@@ -1780,6 +1790,9 @@ fn admit_extra_slot<E: Engine>(
         }
     }
 }
+
+#[path = "quantum.rs"]
+pub(crate) mod quantum;
 
 #[path = "qwen4_driver.rs"]
 pub(crate) mod qwen4_driver;
@@ -2688,7 +2701,7 @@ mod tests {
     }
 
     #[cfg(target_arch = "aarch64")]
-    fn minicpm5_with_ubatch(
+    pub(super) fn minicpm5_with_ubatch(
         tag: &str,
         with_dspark: bool,
         ubatch: usize,

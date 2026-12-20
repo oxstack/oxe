@@ -109,6 +109,7 @@ pub struct State<E: Engine> {
     pub fair: crate::fair::Fair,
     /// continuous multi-slot agent batching (`batch.rs`; `OXE_BATCH_MAX_SEQS`, default `auto` = 4)
     pub batch: crate::batch::BatchCoordinator,
+    quantum: crate::batch::quantum::Counters,
     pub(crate) memo: Option<Mutex<crate::memo::Memo>>,
     /// the diagnostic env knobs, read once by the worker (`OXE_SERVER_LEGACY` ...)
     pub diag: crate::generate::DiagKnobs,
@@ -265,6 +266,7 @@ impl<E: Engine> State<E> {
             echo_dir_off: Mutex::new(None),
             work: Default::default(),
             fair,
+            quantum: Default::default(),
             batch,
             memo: std::env::var("OXE_EXACT_MEMO")
                 .is_ok_and(|v| v.trim().eq_ignore_ascii_case("on"))
@@ -387,7 +389,8 @@ impl<E: Engine> State<E> {
     }
 
     /// Resolve per-request `(fast_mode, echoed_model)` from `body["model"]`, `body["oxe_mode"]`,
-    /// `body["oxe_fast"]`, and the `X-Oxe-Mode` HTTP header (`fast` | `turbo` | `strict`).
+    /// `body["oxe_fast"]`, `body["service_tier"]`, and the `X-Oxe-Mode` HTTP header
+    /// (`fast` | `turbo` | `strict`).
     fn resolve_request_mode(&self, body: &Json, header_mode: Option<&str>) -> (FastMode, String) {
         let req_model = body.get("model").and_then(Json::as_str);
         let matched_turbo_alias = self
@@ -405,11 +408,22 @@ impl<E: Engine> State<E> {
             .get("oxe_fast")
             .and_then(Json::as_bool)
             .unwrap_or(false);
+        let explicit_strict = body_mode.is_some_and(|m| m.eq_ignore_ascii_case("strict"))
+            || header_mode.is_some_and(|m| m.eq_ignore_ascii_case("strict"));
+        let service_tier_fast = !explicit_strict
+            && body
+                .get("service_tier")
+                .and_then(Json::as_str)
+                .map(str::trim)
+                .is_some_and(|t| {
+                    t.eq_ignore_ascii_case("priority") || t.eq_ignore_ascii_case("fast")
+                });
         let is_turbo = matched_turbo_alias
             || body_mode.is_some_and(|m| m.eq_ignore_ascii_case("turbo"))
             || header_mode.is_some_and(|m| m.eq_ignore_ascii_case("turbo"));
         let is_fast = matched_fast_alias
             || body_fast
+            || service_tier_fast
             || body_mode.is_some_and(|m| m.eq_ignore_ascii_case("fast"))
             || header_mode.is_some_and(|m| m.eq_ignore_ascii_case("fast"));
         let fast_mode = if is_turbo {
@@ -433,18 +447,54 @@ impl<E: Engine> State<E> {
         (fast_mode, echoed)
     }
 
-    fn models(&self) -> Json {
+    fn models(&self, codex_client: bool) -> Json {
         let created = api::now_secs();
-        let mut models = vec![self.model_catalog_entry(&self.cfg.model_name)];
+        let fast_alias = self.active_fast_alias();
+        let turbo_alias = self.active_turbo_alias();
         let mut data = vec![self.model_data_entry(&self.cfg.model_name, created)];
-        if let Some(fa) = self.active_fast_alias() {
-            models.push(self.model_catalog_entry(fa));
+        if let Some(fa) = fast_alias {
             data.push(self.model_data_entry(fa, created));
         }
-        if let Some(ta) = self.active_turbo_alias() {
-            models.push(self.model_catalog_entry(ta));
+        if let Some(ta) = turbo_alias {
             data.push(self.model_data_entry(ta, created));
         }
+        let models = if codex_client {
+            let mut entries = vec![crate::responses::codex_model_info(
+                &self.cfg.model_name,
+                "strict",
+                self.n_ctx as u64,
+                0,
+                fast_alias.is_some(),
+            )];
+            if let Some(fa) = fast_alias {
+                entries.push(crate::responses::codex_model_info(
+                    fa,
+                    "fast",
+                    self.n_ctx as u64,
+                    entries.len(),
+                    false,
+                ));
+            }
+            if let Some(ta) = turbo_alias {
+                entries.push(crate::responses::codex_model_info(
+                    ta,
+                    "turbo",
+                    self.n_ctx as u64,
+                    entries.len(),
+                    false,
+                ));
+            }
+            entries
+        } else {
+            let mut entries = vec![self.model_catalog_entry(&self.cfg.model_name)];
+            if let Some(fa) = fast_alias {
+                entries.push(self.model_catalog_entry(fa));
+            }
+            if let Some(ta) = turbo_alias {
+                entries.push(self.model_catalog_entry(ta));
+            }
+            entries
+        };
         json!({
             "models": models,
             "object": "list",
@@ -491,6 +541,14 @@ impl<E: Engine> State<E> {
             "default_generation_settings": {"params": api::generation_settings(&GenParams { n_predict: self.default_max_tokens, ..GenParams::default() }), "n_ctx": self.n_ctx, "max_output_tokens": self.max_output_json()},
             "thinking_budget": self.tmpl.as_ref().is_some_and(|t| t.supports_thinking
                 && t.format.thinking_markers().iter().all(|m| self.tok.token_id(m).is_some())),
+            "hypic_attempts": crate::hypic::ATTEMPTS.load(Ordering::Relaxed),
+            "hypic_hits": crate::hypic::HITS.load(Ordering::Relaxed),
+            "hypic_tokens_saved": crate::hypic::SAVED.load(Ordering::Relaxed),
+            "hypic_drift_fallbacks": crate::hypic::FALLBACKS.load(Ordering::Relaxed),
+            "quantum_fork_requests": self.quantum.requests.load(Ordering::Relaxed),
+            "quantum_fork_branches": self.quantum.branches.load(Ordering::Relaxed),
+            "quantum_fork_prefill_tokens_saved": self.quantum.saved.load(Ordering::Relaxed),
+            "quantum_fork_batched_steps": self.quantum.steps.load(Ordering::Relaxed),
             "total_slots": 1,
             "model_alias": self.cfg.model_name,
             "model_path": self.cfg.model_path,
@@ -1224,7 +1282,9 @@ pub(crate) async fn handle_for_tenant<E: Engine>(
             }
             Reply::Json(200, health)
         }
-        ("GET", "/v1/models") | ("GET", "/models") => Reply::Json(200, st.models()),
+        ("GET", "/v1/models") | ("GET", "/models") => {
+            Reply::Json(200, st.models(crate::responses::has_client_version(query)))
+        }
         ("GET", p)
             if p.strip_prefix("/v1/models/")
                 .is_some_and(|id| !id.is_empty()) =>
@@ -1873,6 +1933,96 @@ fn gen_error_json(e: GenError) -> Json {
     }
 }
 
+/// Sets the cancel flag if this future is dropped before the generation returns: hyper
+/// drops a non-streamed request's future when its client disconnects.
+struct DropCancel(Arc<AtomicBool>, bool);
+impl Drop for DropCancel {
+    fn drop(&mut self) {
+        if !self.1 {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+}
+/// Clears `running` on every exit, unwinding included.
+struct ClearRunning<'a>(&'a Mutex<Option<Arc<AtomicBool>>>);
+impl Drop for ClearRunning<'_> {
+    fn drop(&mut self) {
+        *self.0.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    }
+}
+pub(crate) async fn run_choices<E: Engine>(
+    st: &Arc<State<E>>,
+    prompt: Vec<Token>,
+    mut gp: GenParams,
+    n: usize,
+    mut render: impl FnMut(&mut GenResult) -> Result<Json, Reply>,
+) -> Reply {
+    let queued = std::time::Instant::now();
+    let work = st.begin_work();
+    let st = st.clone();
+    let flag = gp.cancel.get_or_insert_with(Default::default).clone();
+    let mut guard = DropCancel(flag.clone(), false);
+    let outcome = tokio::task::spawn_blocking(move || {
+        let _work = work;
+        let mut w = st.lock_worker();
+        if gp.cancelled() {
+            return Err(GenError::Cancelled);
+        }
+        register_running(&st.running, &st.shutting_down, flag)?;
+        let _running = ClearRunning(&st.running);
+        gp.queue_ms = crate::generate::ms_since(queued);
+        let enabled =
+            !std::env::var("OXE_QUANTUM_FORK").is_ok_and(|v| v.trim().eq_ignore_ascii_case("off"));
+        let start = std::time::Instant::now();
+        let rows = w.generate_choices(&st.tok, &prompt, &gp, n, enabled, &st.quantum)?;
+        Ok((rows, crate::generate::ms_since(start)))
+    })
+    .await;
+    guard.1 = true;
+    let (mut results, elapsed_ms) = match outcome {
+        Ok(Ok(rows)) => rows,
+        Ok(Err(e)) => return gen_error_reply(e),
+        Err(e) => return Reply::Json(500, api::error_json(500, &format!("worker panicked: {e}"))),
+    };
+    let mut response = Json::Null;
+    let mut choices = Vec::with_capacity(n);
+    for (i, r) in results.iter_mut().enumerate() {
+        let mut row = match render(r) {
+            Ok(row) => row,
+            Err(e) => return e,
+        };
+        let mut choice = row["choices"][0].take();
+        choice["index"] = i.into();
+        if r.timings.exactness_sha256.is_some() {
+            choice["timings"] = row["timings"].take();
+        }
+        choices.push(choice);
+        if i == 0 {
+            response = row;
+        }
+    }
+    let decoded: usize = results.iter().map(|r| r.n_decoded).sum();
+    let evaluated: usize = results.iter().map(|r| r.timings.prompt_n).sum();
+    let reasoning: usize = results.iter().map(|r| r.reasoning_tokens).sum();
+    response["choices"] = choices.into();
+    response["usage"]["completion_tokens"] = decoded.into();
+    response["usage"]["total_tokens"] = (results[0].n_prompt + decoded).into();
+    response["usage"]["completion_tokens_details"]["reasoning_tokens"] = reasoning.into();
+    // Report elapsed worker time once, including when choice zero retired early.
+    let mut totals = results[0].timings.clone();
+    totals.exactness_sha256 = None;
+    totals.exactness_verified = None;
+    totals.prompt_n = evaluated;
+    totals.prompt_ms = results.iter().map(|r| r.timings.prompt_ms).sum();
+    totals.predicted_n = decoded;
+    totals.predicted_ms = (elapsed_ms - totals.prompt_ms).max(0.);
+    totals.draft_n = results.iter().map(|r| r.timings.draft_n).sum();
+    totals.draft_n_accepted = results.iter().map(|r| r.timings.draft_n_accepted).sum();
+    response["timings"] = api::timings_json(&totals);
+    response["timings"]["evaluated_prompt_tokens"] = evaluated.into();
+    Reply::Json(200, response)
+}
+
 /// Only completed non-streaming requests can bypass the worker.
 async fn run_final<E: Engine>(
     st: &Arc<State<E>>,
@@ -1912,16 +2062,6 @@ where
 {
     // `timings.queue_ms`: from here until the generation first holds the worker
     let queued = std::time::Instant::now();
-    /// Sets the cancel flag if this future is dropped before the generation returns: hyper
-    /// drops a non-streamed request's future when its client disconnects.
-    struct DropCancel(Arc<AtomicBool>, bool);
-    impl Drop for DropCancel {
-        fn drop(&mut self) {
-            if !self.1 {
-                self.0.store(true, Ordering::Relaxed);
-            }
-        }
-    }
     let flag = gp
         .cancel
         .get_or_insert_with(|| Arc::new(AtomicBool::new(false)))
@@ -1956,13 +2096,6 @@ where
         // SIGTERM cancels the running generation (the bounded shutdown write needs the worker)
         let flag = gp.cancel.get_or_insert_with(Default::default).clone();
         crate::service::register_running(&st.running, &st.shutting_down, flag)?;
-        /// Clears `running` on every exit, unwinding included.
-        struct ClearRunning<'a>(&'a Mutex<Option<Arc<AtomicBool>>>);
-        impl Drop for ClearRunning<'_> {
-            fn drop(&mut self) {
-                *self.0.lock().unwrap_or_else(|p| p.into_inner()) = None;
-            }
-        }
         let r = {
             let _running = ClearRunning(&st.running);
             w.generate(&st.tok, &prompt, &gp, &mut on_partial)
@@ -2647,9 +2780,10 @@ async fn v1_completion<E: Engine>(
     header_mode: Option<&str>,
     digest: Option<crate::prefix_store::Sha256>,
 ) -> Reply {
-    if let Err(j) = api::check_n(&b) {
-        return Reply::Json(400, j);
-    }
+    let n = match api::check_n(&b) {
+        Ok(n) => n,
+        Err(j) => return Reply::Json(400, j),
+    };
     if let Some(m) = unsupported_constraint(&b) {
         return bad(m);
     }
@@ -2772,6 +2906,17 @@ async fn v1_completion<E: Engine>(
         fingerprint: st.cfg.fingerprint.clone(),
     });
     let echo_chars = echo.as_deref().map_or(0, |e| e.chars().count());
+    if n > 1 {
+        return run_choices(&st, prompt, gp, n, |r| {
+            let mut offset = echo_chars;
+            let logprobs = top_n
+                .filter(|_| !r.probs.is_empty())
+                .map(|n| api::legacy_logprobs(&r.probs, n, &mut offset));
+            let text = format!("{}{}", echo.as_deref().unwrap_or_default(), r.text);
+            Ok(api::text_completion(&meta, &text, r, logprobs))
+        })
+        .await;
+    }
     if !stream {
         let r = match run_final(&st, prompt, gp, digest).await {
             Ok(r) => r,
@@ -2897,9 +3042,10 @@ async fn chat_completion<E: Engine>(
     digest: Option<crate::prefix_store::Sha256>,
     wire: ChatWire,
 ) -> Reply {
-    if let Err(j) = api::check_n(&b) {
-        return Reply::Json(400, j);
-    }
+    let n = match api::check_n(&b) {
+        Ok(n) => n,
+        Err(j) => return Reply::Json(400, j),
+    };
     if let Some(m) = unsupported_constraint(&b) {
         return bad(m);
     }
@@ -3119,6 +3265,34 @@ async fn chat_completion<E: Engine>(
     } else {
         pc.applied.generation_prompt.clone()
     };
+    if n > 1 {
+        if wire != ChatWire::OpenAi {
+            return bad("Multiple choices require the OpenAI API");
+        }
+        return run_choices(&st, prompt, gp, n, |r| {
+            r.reasoning_tokens =
+                reasoning_tokens_with_markers(&st.tok, &r.tokens, &gen_prompt, markers);
+            let mut sess = Session::new(
+                pcfg.clone(),
+                gen_prompt.clone(),
+                Box::new(chat::random_string),
+            );
+            sess.incremental = !st.diag.legacy;
+            if !prefill_only {
+                sess.feed(&r.text, true)
+                    .map_err(|e| Reply::Json(500, api::error_json(500, &e)))?;
+            }
+            if require_call
+                && api::finish_reason(r.stop, !sess.msg().tool_calls.is_empty()) == "stop"
+            {
+                return Err(Reply::Json(500, api::error_json(500, MISSING_CALL)));
+            }
+            let mut resp = api::chat_response(&meta, sess.msg(), r, want_probs, false);
+            add_echo_timings(&mut resp, &echo_json);
+            Ok(resp)
+        })
+        .await;
+    }
     let prompt_kept = prompt.clone();
     if !stream {
         let mut r = match run_final(&st, prompt, gp, digest).await {
@@ -3639,7 +3813,7 @@ mod v055_idle_tool_call_tests {
             engine_status: None,
         };
         let mut st_raw = State::new(cfg, tok, Worker::new(eng, 8)).unwrap();
-        let default_models = st_raw.models();
+        let default_models = st_raw.models(false);
         assert_eq!(default_models["data"].as_array().unwrap().len(), 1);
         assert_eq!(default_models["data"][0]["id"], "qwen4-local");
         st_raw.set_turbo_alias(Some("qwen4-local:turbo".into()));
@@ -3818,5 +3992,241 @@ mod v055_idle_tool_call_tests {
             );
             tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn codex_models_discovery_responses_service_tier_and_messages_hot_switch() {
+        let tok = synth_tokenizer();
+        let eng = StubEngine::new(
+            16384,
+            tok.n_vocab(),
+            tok.eos.unwrap(),
+            tok.encode("hot switch ok", false, true),
+        );
+        let cfg = Config {
+            model_name: "nemochonk-nano-95b".into(),
+            fast_alias: Some("nemochonk-nano-95b:fast".into()),
+            model_path: "/synth.gguf".into(),
+            chat_opts: chat::ServerChatOptions {
+                enable_thinking: false,
+                ..Default::default()
+            },
+            fingerprint: "oxe-test".into(),
+            slots: false,
+            idle_reprefill: false,
+            engine_status: None,
+        };
+        let mut w = Worker::new(eng, 12);
+        w.ubatch = 16;
+        let st = Arc::new(State::new(cfg, tok, w).unwrap());
+
+        // 1. GET /v1/models without client_version keeps Ollama/OpenAI format; with
+        //    client_version emits Codex ModelInfo entries in "models" while keeping "data".
+        let Reply::Json(200, plain) = handle(st.clone(), "GET", "/v1/models", "", b"").await else {
+            panic!("expected plain /v1/models");
+        };
+        assert_eq!(plain["object"], "list");
+        assert!(plain["models"][0].get("slug").is_none());
+        assert_eq!(plain["models"][0]["name"], "nemochonk-nano-95b");
+
+        let Reply::Json(200, codex) = handle(
+            st.clone(),
+            "GET",
+            "/v1/models",
+            "client_version=0.177.4",
+            b"",
+        )
+        .await
+        else {
+            panic!("expected Codex /v1/models");
+        };
+        assert_eq!(codex["object"], "list");
+        assert_eq!(codex["data"][0]["id"], "nemochonk-nano-95b");
+        assert_eq!(codex["data"][1]["id"], "nemochonk-nano-95b:fast");
+        let codex_models = codex["models"].as_array().unwrap();
+        assert_eq!(codex_models.len(), 2);
+        assert_eq!(codex_models[0]["slug"], "nemochonk-nano-95b");
+        assert_eq!(codex_models[0]["visibility"], "list");
+        assert_eq!(codex_models[0]["supported_in_api"], true);
+        assert_eq!(codex_models[0]["context_window"], 16384);
+        assert_eq!(codex_models[0]["additional_speed_tiers"], json!(["fast"]));
+        assert_eq!(codex_models[0]["service_tiers"][0]["id"], "priority");
+        assert_eq!(codex_models[1]["slug"], "nemochonk-nano-95b:fast");
+        assert_eq!(
+            codex_models[1]["display_name"],
+            "nemochonk-nano-95b:fast (Fast)"
+        );
+        assert_eq!(codex_models[1]["visibility"], "list");
+        assert_eq!(codex_models[1]["priority"], 1);
+
+        // 2. POST /v1/responses hot-switches strict -> :fast -> strict (JSON + SSE) and honors
+        //    service_tier: "priority" | "fast" unless oxe_mode overrides it.
+        let post_resp = |payload: Json| {
+            let st = st.clone();
+            async move {
+                let raw = serde_json::to_vec(&payload).unwrap();
+                handle(st, "POST", "/v1/responses", "", &raw).await
+            }
+        };
+
+        let Reply::Json(200, r_strict) = post_resp(json!({
+            "model": "nemochonk-nano-95b",
+            "input": "hello",
+            "temperature": 0,
+            "max_output_tokens": 4
+        }))
+        .await
+        else {
+            panic!("expected strict /v1/responses JSON");
+        };
+        assert_eq!(r_strict["model"], "nemochonk-nano-95b");
+        assert_eq!(r_strict["timings"]["mode"], "strict");
+
+        let Reply::Json(200, r_fast) = post_resp(json!({
+            "model": "nemochonk-nano-95b:fast",
+            "input": "hello",
+            "temperature": 0,
+            "max_output_tokens": 4
+        }))
+        .await
+        else {
+            panic!("expected fast /v1/responses JSON");
+        };
+        assert_eq!(r_fast["model"], "nemochonk-nano-95b:fast");
+        assert_eq!(r_fast["timings"]["mode"], "fast");
+
+        // SSE stream on /v1/responses echoes :fast model and fast timings.
+        let Reply::Stream(mut rx) = post_resp(json!({
+            "model": "nemochonk-nano-95b:fast",
+            "input": "hello",
+            "stream": true,
+            "temperature": 0,
+            "max_output_tokens": 4
+        }))
+        .await
+        else {
+            panic!("expected fast /v1/responses SSE");
+        };
+        let mut sse = String::new();
+        while let Some(chunk) = rx.recv().await {
+            sse.push_str(&chunk);
+        }
+        assert!(
+            sse.contains("\"model\":\"nemochonk-nano-95b:fast\""),
+            "SSE must echo :fast model: {sse}"
+        );
+        assert!(
+            sse.contains("\"mode\":\"fast\""),
+            "SSE must report fast mode: {sse}"
+        );
+
+        // Codex native /fast toggle: service_tier="priority" or "fast" activates NearLossless.
+        for tier in ["priority", "fast"] {
+            let Reply::Json(200, r_tier) = post_resp(json!({
+                "model": "nemochonk-nano-95b",
+                "service_tier": tier,
+                "input": "hello",
+                "temperature": 0,
+                "max_output_tokens": 4
+            }))
+            .await
+            else {
+                panic!("expected service_tier={tier} /v1/responses JSON");
+            };
+            assert_eq!(r_tier["model"], "nemochonk-nano-95b");
+            assert_eq!(r_tier["timings"]["mode"], "fast");
+        }
+
+        // Explicit oxe_mode="strict" or "turbo" takes precedence over service_tier="priority".
+        let Reply::Json(200, r_override_strict) = post_resp(json!({
+            "model": "nemochonk-nano-95b",
+            "service_tier": "priority",
+            "oxe_mode": "strict",
+            "input": "hello",
+            "temperature": 0,
+            "max_output_tokens": 4
+        }))
+        .await
+        else {
+            panic!("expected oxe_mode=strict override");
+        };
+        assert_eq!(r_override_strict["timings"]["mode"], "strict");
+
+        let Reply::Json(200, r_override_turbo) = post_resp(json!({
+            "model": "nemochonk-nano-95b",
+            "service_tier": "priority",
+            "oxe_mode": "turbo",
+            "input": "hello",
+            "temperature": 0,
+            "max_output_tokens": 4
+        }))
+        .await
+        else {
+            panic!("expected oxe_mode=turbo override");
+        };
+        assert_eq!(r_override_turbo["timings"]["mode"], "turbo");
+
+        // 3. POST /v1/messages (Claude Code /model) hot-switches strict <-> :fast seamlessly.
+        let post_msg = |model: &str, stream: bool| {
+            let st = st.clone();
+            let raw = serde_json::to_vec(&json!({
+                "model": model,
+                "max_tokens": 4,
+                "temperature": 0,
+                "stream": stream,
+                "messages": [{"role": "user", "content": "hi"}]
+            }))
+            .unwrap();
+            async move { handle(st, "POST", "/v1/messages", "", &raw).await }
+        };
+
+        st.lock_worker().engine.decode_fast_modes.clear();
+        let Reply::Json(200, m_strict) = post_msg("nemochonk-nano-95b", false).await else {
+            panic!("expected strict /v1/messages JSON");
+        };
+        assert_eq!(m_strict["model"], "nemochonk-nano-95b");
+        assert!(st
+            .lock_worker()
+            .engine
+            .decode_fast_modes
+            .iter()
+            .all(|m| *m == FastMode::Strict));
+
+        st.lock_worker().engine.decode_fast_modes.clear();
+        let Reply::Json(200, m_fast) = post_msg("nemochonk-nano-95b:fast", false).await else {
+            panic!("expected fast /v1/messages JSON");
+        };
+        assert_eq!(m_fast["model"], "nemochonk-nano-95b:fast");
+        assert!(st
+            .lock_worker()
+            .engine
+            .decode_fast_modes
+            .iter()
+            .any(|m| m.is_fast() && !m.is_turbo()));
+
+        let Reply::Stream(mut mrx) = post_msg("nemochonk-nano-95b:fast", true).await else {
+            panic!("expected fast /v1/messages SSE");
+        };
+        let mut msse = String::new();
+        while let Some(chunk) = mrx.recv().await {
+            msse.push_str(&chunk);
+        }
+        assert!(
+            msse.contains("\"model\":\"nemochonk-nano-95b:fast\""),
+            "Messages SSE must echo :fast model: {msse}"
+        );
+
+        // Back to strict on the same loaded engine without reload.
+        st.lock_worker().engine.decode_fast_modes.clear();
+        let Reply::Json(200, m_back) = post_msg("nemochonk-nano-95b", false).await else {
+            panic!("expected back-to-strict /v1/messages JSON");
+        };
+        assert_eq!(m_back["model"], "nemochonk-nano-95b");
+        assert!(st
+            .lock_worker()
+            .engine
+            .decode_fast_modes
+            .iter()
+            .all(|m| *m == FastMode::Strict));
     }
 }

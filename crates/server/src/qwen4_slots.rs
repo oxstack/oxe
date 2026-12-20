@@ -674,6 +674,16 @@ mod continuous {
             .is_ok()
         }
 
+        fn fork_chats(&self, count: usize, _limit: usize) -> Result<Vec<Chat>> {
+            (0..count)
+                .map(|_| {
+                    let mut peer = self.new_chat()?;
+                    peer.ctx.copy_state_from(&self.ctx).map_err(EngineError)?;
+                    Ok(peer)
+                })
+                .collect()
+        }
+
         fn new_chat(&self) -> Result<Chat> {
             let experts = self
                 ._experts
@@ -777,7 +787,10 @@ mod continuous {
         };
         // Cross the QSA selection threshold at different times and join
         // the final two conversations after the first pair has advanced.
-        let hybrid = std::env::var("OXE_COHORT_KV_HYBRID").as_deref() == Ok("1");
+        let hybrid = std::env::var("OXE_QWEN4_HYBRID_COHORT")
+            .or_else(|_| std::env::var("OXE_COHORT_KV_HYBRID"))
+            .as_deref()
+            == Ok("1");
         let prompts: Vec<Vec<_>> = (0..4)
             .map(|i| {
                 (1..=2045 + i)

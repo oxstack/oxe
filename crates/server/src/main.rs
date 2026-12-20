@@ -7,7 +7,7 @@ use server::generate::Worker;
 use server::service::{Config, State};
 use std::sync::Arc;
 
-const USAGE: &str = "usage: oxe-server --model PATH [--alias NAME] [--image-strict-default] [--no-image-turbo] [--fast-alias NAME] [--turbo-alias NAME] [--host 127.0.0.1 (non-loopback needs an API key)] [--port 8080]
+const USAGE: &str = "usage: oxe-server --model PATH [--alias NAME] [--image-strict-default] [--no-image-turbo] [--fast-alias NAME | --no-fast-alias] [--turbo-alias NAME] [--host 127.0.0.1 (non-loopback needs an API key)] [--port 8080]
   [--ctx-size N] [--kv-grow (Linux oxe GGUF 4096-pos chunks; Nano 8192-pos chunks)] [--ctx-checkpoints N (12)] [--chat-template-kwargs JSON] [--reasoning-format none|auto|deepseek]
   [--reasoning on|off] [--slots] [--idle-reprefill [on|off] | --no-idle-reprefill (SX-2, on by default)] [--engine oxe|stub|flash|qwen4|nemochonk|image (default oxe: HF/MLX checkpoint directory or GGUF (Llama/Mistral/Mixtral/Qwen2/3/3.5/Gemma2/3/Phi3/MiniCPM5/Nanbeige) and, with feature flash, Qwen4-35B-A3B; stub: tokenizer + template only, no weights, explicit only)] [--stub-reply TEXT] [--stub-prefill-us N (stub only, test aid: wall time per prefilled token, default 0)] [--stub-decode-us N (stub only, test aid: wall time per decoded token, default 0)] [--echo on|off (CACHE-PERFECT ECHO, default on)] [--echo-max-tokens 4194304] [--echo-ttl-secs 604800] [--oxe-cpus 0-7]
   [--oxe-prefill-cpus LIST (default: --oxe-cpus)] [--ubatch-size 256 (oxe prefill ubatch)]
@@ -119,15 +119,24 @@ fn build_version() -> &'static str {
 use server::cpu_pools::default_oxe_cpu_pools_from;
 
 /// Choose Qwen4 decode, verification and prefill workers for the detected topology.
-#[cfg(any(test, feature = "flash"))]
+#[cfg(test)]
 fn default_qwen4_thread_tiers_from(
     total_cpus: usize,
     sysfs_cpu_root: &std::path::Path,
 ) -> (usize, usize, usize) {
     let all: Vec<usize> = (0..total_cpus).collect();
+    qwen4_thread_tiers_for_mask(&all, total_cpus, sysfs_cpu_root)
+}
+
+#[cfg(any(test, feature = "flash"))]
+fn qwen4_thread_tiers_for_mask(
+    allowed: &[usize],
+    total_cpus: usize,
+    sysfs_cpu_root: &std::path::Path,
+) -> (usize, usize, usize) {
     if let Ok(data) = sched::placement::read_cpu_tree(sysfs_cpu_root) {
         if let Ok(placed) =
-            sched::placement::select_with_stride(&data, None, Some(&all), total_cpus, false)
+            sched::placement::select_with_stride(&data, None, Some(allowed), total_cpus, false)
         {
             if placed.cpus.len() < total_cpus {
                 let prime_n = placed.cpus.len();
@@ -160,7 +169,7 @@ fn default_qwen4_thread_tiers_from(
     (dec, batch, batch)
 }
 
-#[cfg(any(test, feature = "flash"))]
+#[cfg(test)]
 fn default_qwen4_threads_from(
     total_cpus: usize,
     sysfs_cpu_root: &std::path::Path,
@@ -262,6 +271,7 @@ fn main() {
     let mut image_fast = true;
     let mut image_turbo = true;
     let mut fast_alias: Option<String> = None;
+    let mut no_fast_alias = false;
     let mut turbo_alias: Option<String> = None;
     let mut host = "127.0.0.1".to_string();
     let mut api_key_file: Option<String> = None;
@@ -417,6 +427,12 @@ fn main() {
                     std::process::exit(2);
                 }
                 fast_alias = Some(v);
+                no_fast_alias = false;
+            }
+            "--no-fast-alias" => {
+                no_fast_alias = true;
+                fast_alias = None;
+                used = 1;
             }
             "--turbo-alias" => {
                 let v = need(i);
@@ -1255,6 +1271,16 @@ fn main() {
         session_ram = Some(0);
         idle_reprefill = false;
     }
+    let fast_alias = if no_fast_alias {
+        None
+    } else {
+        fast_alias.or_else(|| {
+            (!model_name.ends_with(":fast")
+                && !model_name.ends_with(":strict")
+                && !model_name.ends_with(":turbo"))
+            .then(|| format!("{model_name}:fast"))
+        })
+    };
     let cfg = Config {
         model_name,
         fast_alias,
@@ -1842,8 +1868,14 @@ fn main() {
             let cpus = std::thread::available_parallelism()
                 .map(|n| n.get())
                 .unwrap_or(8);
+            // available_parallelism also respects CPU quota, but is not a list of CPU IDs.
+            let (decode, _, prefill) = qwen4_thread_tiers_for_mask(
+                &sched::online_allowed_cpus(),
+                cpus,
+                std::path::Path::new("/sys/devices/system/cpu"),
+            );
             let (qwen4_threads, qwen4_threads_batch) = qwen4_thread_settings(
-                default_qwen4_threads_from(cpus, std::path::Path::new("/sys/devices/system/cpu")),
+                (decode, prefill),
                 flash_threads_set.then_some(flash_threads).or(qwen4_decode),
                 flash_threads_batch_set
                     .then_some(flash_threads_batch)

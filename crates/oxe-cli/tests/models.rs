@@ -60,7 +60,8 @@ fn add_asks_the_engine_for_arguments_and_limits_then_lists_and_removes() {
     );
     let text = std::fs::read_to_string(&config).unwrap();
     assert!(text.contains("[models.demo]"), "{text}");
-    for key in ["fast_mode", "turbo_mode", "fast_alias", "turbo_alias"] {
+    assert!(text.contains("fast_mode = true"), "{text}");
+    for key in ["turbo_mode", "fast_alias", "turbo_alias"] {
         assert!(!text.contains(key), "{text}");
     }
     assert!(text.contains("--engine"), "{text}");
@@ -68,17 +69,17 @@ fn add_asks_the_engine_for_arguments_and_limits_then_lists_and_removes() {
     assert!(text.contains("kv_bytes_per_position"), "{text}");
     assert!(text.contains("margin_bytes"), "{text}");
 
-    let opted_in = text.replace(
-        "[models.demo]",
-        "[models.demo]\nfast_mode = true\nturbo_alias = 'custom'",
+    let opted_out = text.replace(
+        "fast_mode = true",
+        "fast_mode = false\nturbo_alias = 'custom'",
     );
-    std::fs::write(&config, opted_in).unwrap();
+    std::fs::write(&config, opted_out).unwrap();
     assert!(add().status.success());
     let saved = std::fs::read_to_string(&config)
         .unwrap()
         .parse::<toml_edit::DocumentMut>()
         .unwrap();
-    assert_eq!(saved["models"]["demo"]["fast_mode"].as_bool(), Some(true));
+    assert_eq!(saved["models"]["demo"]["fast_mode"].as_bool(), Some(false));
     assert_eq!(
         saved["models"]["demo"]["turbo_alias"].as_str(),
         Some("custom")

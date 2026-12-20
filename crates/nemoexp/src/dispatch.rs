@@ -81,6 +81,25 @@ pub fn chunks<T: Send>(
     })
 }
 
+pub fn chunks_pair<T: Send, U: Send>(
+    a: &mut [T],
+    b: &mut [U],
+    widths: (usize, usize),
+    grain: usize,
+    f: impl Fn(usize, &mut [T], &mut [U]) + Send + Sync,
+) {
+    let (wa, wb) = widths;
+    TEAM.with(|slot| match slot.get() {
+        Some(pool) => split(pool, a, b, widths, f),
+        None => a
+            .par_chunks_mut(wa)
+            .zip(b.par_chunks_mut(wb))
+            .with_min_len(grain)
+            .enumerate()
+            .for_each(|(i, (x, y))| f(i, x, y)),
+    })
+}
+
 pub fn workers() -> usize {
     TEAM.with(|slot| {
         slot.get()

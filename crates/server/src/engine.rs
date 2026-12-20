@@ -212,6 +212,14 @@ pub trait Engine: Send + 'static {
     fn future_job(&self, _rows: usize) -> Option<FutureJob> {
         None
     }
+    /// An exact stitch must leave the engine untouched on a miss.
+    fn stitch_prompt(
+        &mut self,
+        _cache: &crate::cache::PrefixCache<Self::Snapshot>,
+        _prompt: &[u32],
+    ) -> Option<(Vec<f32>, usize)> {
+        None
+    }
     /// Optional backend-native full checkpoints. Only called for cacheable prompts.
     fn restore_prefix(&mut self, _prompt: &[u32], _past: usize) -> Result<Option<PrefixHit>> {
         Ok(None)
@@ -384,6 +392,11 @@ pub trait Engine: Send + 'static {
     fn recycle_logits(&mut self, _row: Vec<f32>) {}
     /// Save the state at the current position.
     fn snapshot(&mut self) -> Result<Self::Snapshot>;
+    /// Optionally replace the recurrent allocation, retaining driver metadata.
+    /// Return the raw and compressed payload lengths on success.
+    fn compress_snapshot(&self, _snap: &mut Self::Snapshot) -> Option<(usize, usize)> {
+        None
+    }
     /// Go back to a saved position; `n_past` becomes the snapshot's position.
     fn restore(&mut self, snap: &Self::Snapshot) -> Result<()>;
     /// As [`Engine::snapshot`], reusing an evicted snapshot's buffers when the engine can.

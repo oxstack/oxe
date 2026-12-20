@@ -4,6 +4,8 @@
 use super::*;
 use crate::descriptor::{Descriptor, Ffn, Mixer};
 use crate::weights::DenseQuantMode::{self, *};
+#[cfg(test)]
+use crate::KV_BYTES;
 use serde_json::json;
 use std::{collections::BTreeMap, fs};
 
@@ -425,8 +427,29 @@ pub fn mini_engine() -> Engine {
     model(dir.path(), 256, Bf16)
 }
 
-/// A real miniature trunk with a cyclic next-token head for server stop tests.
+/// Local multi-session fixture with room for eight trajectories.
 #[cfg(feature = "testkit")]
+pub fn mini_batch_engine() -> Engine {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut tensors, _) = fixtures();
+    // Remove the standard fixture's forced token 0 so seeded draws diverge.
+    tensors.get_mut("output.weight").unwrap().2[..2 * S.d].fill(0);
+    write_st(dir.path(), tensors);
+    let (f, d) = weights::Files::open(dir.path()).unwrap();
+    Engine::new(
+        (f.plan(&d, S, true, Bf16).unwrap(), 2048),
+        S,
+        256,
+        INITIAL_DEPTH,
+        pool(&[]).unwrap(),
+        false,
+        || Some(u64::MAX),
+    )
+    .unwrap()
+}
+
+/// A real miniature trunk with a cyclic next-token head for server stop tests.
+#[cfg(any(feature = "testkit", all(test, target_os = "macos")))]
 pub fn mini_copy_engine() -> Engine {
     let dir = tempfile::tempdir().unwrap();
     let mut st = fixtures().0;
@@ -5245,6 +5268,43 @@ fn cohort_fixture(path: &Path, width: usize, rendezvous: bool, hybrid: bool) -> 
 }
 
 #[test]
+fn cohort_fork_preserves_packed_prefix_and_tail() {
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    let mut live = cohort_fixture(dir.path(), 2, true, true);
+    let shared = live[0].shared();
+    let mut solo = shared.new_session().unwrap();
+    let prompt: Vec<_> = (0..24).map(|i| i % 16).collect();
+    for e in live.iter_mut().chain([&mut solo]) {
+        e.prefill(&prompt).unwrap();
+    }
+    Engine::decode_batch(&mut live.iter_mut().collect::<Vec<_>>(), &[2, 3]).unwrap();
+    assert!(live[0].cohort);
+    solo.decode(2).unwrap();
+    let seam = live[0].snapshot();
+    let mut fork = live[0].fork_prefix(64).unwrap();
+    assert_eq!(checkpoint(&live[0]), checkpoint(&solo));
+    assert_eq!(checkpoint(&fork), checkpoint(&solo));
+    let expected = bits(&solo.decode(4).unwrap());
+    assert_eq!(bits(&fork.decode(4).unwrap()), expected);
+    assert_eq!(bits(&live[0].decode(4).unwrap()), expected);
+    let tokens = live[0].tokens().to_vec();
+    assert_eq!(live[0].stitch_at(&tokens, None, &seam, None), Some(25));
+    assert_eq!(checkpoint(&live[0]), checkpoint(&solo));
+    drop((live, fork, solo));
+    assert_eq!(shared.lock().unwrap().charged, 0);
+
+    if !weights::kv_fp8() {
+        assert!(std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("cohort_fork_preserves_packed_prefix_and_tail")
+            .env("OXE_NEMO_KV_FP8", "1")
+            .status()
+            .unwrap()
+            .success());
+    }
+}
+
+#[test]
 fn rendezvous_cohort_exact() {
     let dir = tempfile::tempdir().unwrap();
     write_st(dir.path(), fixtures().0);
@@ -5445,4 +5505,147 @@ fn cohort_rejects_different_kv_and_token_ids() {
     *cell = half::f16::from_bits(cell.to_bits() ^ 1);
     Engine::decode_batch(&mut engines.iter_mut().collect::<Vec<_>>(), &[2, 3, 4]).unwrap();
     assert!(engines.iter().all(|e| !e.cohort));
+}
+
+#[test]
+fn kv_fp8_checkpoint_identity() {
+    // Set the switch in a child so concurrent engine fixtures remain strict.
+    let dir = tempfile::tempdir().unwrap();
+    write_st(dir.path(), fixtures().0);
+    let mut e = model(dir.path(), 256, Bf16);
+    let prompt: Vec<_> = (0..20).map(|i| i % 16).collect();
+    let _ = e.prefill(&prompt).unwrap();
+    let data = checkpoint(&e);
+    if let Some(path) = std::env::var_os("NANO_TEST_REFERENCE") {
+        assert!(e.kv_fp8_enabled());
+        assert!(e.state_id().contains("kv_fp8"));
+        let reference = fs::read(path).unwrap();
+        assert!(e
+            .load_state(&mut reference.as_slice(), prompt.len())
+            .is_err());
+        let mut loaded = e.shared().new_session().unwrap();
+        loaded
+            .load_state(&mut data.as_slice(), prompt.len())
+            .unwrap();
+        assert_eq!(checkpoint(&loaded), data);
+        assert_eq!(
+            bits(&e.decode(2).unwrap()),
+            bits(&loaded.decode(2).unwrap())
+        );
+        return;
+    }
+    assert!(!e.kv_fp8_enabled());
+    assert!(e.state_id().contains("kv=f16-index-v1"));
+    let path = dir.path().join("reference.bin");
+    fs::write(&path, data).unwrap();
+    assert!(std::process::Command::new(std::env::current_exe().unwrap())
+        .arg("kv_fp8_checkpoint_identity")
+        .env("NANO_TEST_REFERENCE", path)
+        .env("OXE_NEMO_KV_FP8", "1")
+        .status()
+        .unwrap()
+        .success());
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+#[ignore = "invoked in isolated processes by metal_decode_parity"]
+fn metal_sequence() {
+    for sampled in [false, true] {
+        let mut engine = mini_copy_engine();
+        assert_eq!(
+            engine.state_id().starts_with("nano-metal-fp32-"),
+            crate::metal::enabled()
+        );
+        let mut logits = engine.prefill(&[1, 2, 3, 4]).unwrap();
+        let mut ids = Vec::new();
+        let mut rows = Vec::new();
+        for draw in [0.31, 0.7, 0.95, 0.02, 0.51, 0.38, 0.82, 0.12] {
+            let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let id = if sampled {
+                let p: Vec<_> = logits.iter().map(|v| ((v - max) / 2.5).exp()).collect();
+                let mut u = draw * p.iter().sum::<f32>();
+                p.iter()
+                    .position(|v| {
+                        u -= v;
+                        u <= 0.
+                    })
+                    .unwrap()
+            } else {
+                logits.iter().position(|&v| v == max).unwrap()
+            };
+            ids.push(id);
+            rows.push(logits);
+            logits = engine.decode(id as u32).unwrap();
+        }
+        println!("sequence {}", json!([ids, rows]));
+    }
+    let calls = crate::metal::DISPATCHES.load(std::sync::atomic::Ordering::Relaxed);
+    println!("dispatches {calls}");
+    assert_eq!(
+        calls > 0,
+        std::env::var("OXE_NEMO_METAL").as_deref() == Ok("on")
+    );
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+#[ignore = "physical Apple GPU"]
+fn metal_decode_parity() {
+    let run = |mode: &str| {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["metal_sequence", "--ignored", "--nocapture"])
+            .env("OXE_NEMO_METAL", mode)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            output.status.success(),
+            "{stdout} {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let mut data = vec![];
+        for line in stdout.lines() {
+            if let Some((_, sequence)) = line.split_once("sequence [") {
+                data.push(
+                    serde_json::from_str::<(Vec<usize>, Batch)>(&format!("[{sequence}")).unwrap(),
+                );
+            } else if line.contains("dispatches") {
+                println!("{mode} {line}")
+            }
+        }
+        assert_eq!(data.len(), 2);
+        data
+    };
+    for ((ids, a), (other, b)) in run("off").into_iter().zip(run("on")) {
+        println!("tokens={ids:?}");
+        assert_eq!(ids, other);
+        assert!(crate::metal::tests::metrics("mini", &a, &b).0 < 1e-5);
+    }
+}
+
+/// Long-context test fixture. Two vocabulary IDs intentionally share one
+/// embedding so a replacement can provably leave every causal row unchanged.
+#[cfg(feature = "testkit")]
+pub fn mini_stitch_engine() -> Engine {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut tensors, _) = fixtures();
+    let row = 2 * S.d;
+    tensors
+        .get_mut("tok_embeddings.weight")
+        .unwrap()
+        .2
+        .copy_within(row..2 * row, 2 * row);
+    write_st(dir.path(), tensors);
+    let (f, d) = weights::Files::open(dir.path()).unwrap();
+    Engine::new(
+        (f.plan(&d, S, true, Bf16).unwrap(), 2048),
+        S,
+        2048,
+        0,
+        pool(&[]).unwrap(),
+        false,
+        || Some(u64::MAX),
+    )
+    .unwrap()
 }

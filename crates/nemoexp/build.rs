@@ -1,13 +1,32 @@
 fn main() {
     use std::env::var;
+    if var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        println!("cargo:rerun-if-changed=csrc/nemo.metal");
+        println!("cargo:rerun-if-changed=csrc/nemo_metal.mm");
+        let out = std::path::PathBuf::from(var("OUT_DIR").unwrap());
+        let src = std::fs::read_to_string("csrc/nemo.metal").unwrap();
+        std::fs::write(out.join("nemo.inc"), format!(r#"R"msl({src})msl""#)).unwrap();
+        cc::Build::new()
+            .cpp(true)
+            .std("c++17")
+            .flag("-fobjc-arc")
+            .include(out)
+            .file("csrc/nemo_metal.mm")
+            .compile("nemo_metal");
+        println!("cargo:rustc-link-lib=framework=Metal");
+        println!("cargo:rustc-link-lib=framework=Foundation");
+    }
     println!("cargo:rustc-check-cfg=cfg(nemo_block_asm)");
     println!("cargo:rerun-if-changed=src/mxfp4_up.S");
     println!("cargo:rerun-if-changed=src/mxfp4_decode.S");
+    println!("cargo:rerun-if-changed=src/mxfp4_fp16.S");
+    println!("cargo:rerun-if-changed=src/mxfp4_sdot.S");
     println!("cargo:rerun-if-changed=src/e4m3.S");
     println!("cargo:rerun-if-changed=src/quant32.S");
     println!("cargo:rerun-if-changed=src/native16.S");
     println!("cargo:rerun-if-changed=src/q5_batch.S");
     println!("cargo:rustc-check-cfg=cfg(nemo_asm)");
+    println!("cargo:rustc-check-cfg=cfg(nemo_stq_asm)");
     println!("cargo:rustc-check-cfg=cfg(nemo_graph_asm)");
     println!("cargo:rerun-if-changed=src/gdp.S");
     println!("cargo:rerun-if-changed=src/graph/dsa.S");
@@ -32,6 +51,7 @@ fn main() {
     {
         let os = var("CARGO_CFG_TARGET_OS").unwrap();
         if matches!(os.as_str(), "linux" | "macos") {
+            println!("cargo:rustc-cfg=nemo_stq_asm");
             cc::Build::new()
                 .files([
                     "src/mxfp4_up.S",
@@ -43,6 +63,14 @@ fn main() {
                 ])
                 .compile("nemo_blocks");
             println!("cargo:rustc-cfg=nemo_block_asm");
+            cc::Build::new()
+                .file("src/mxfp4_fp16.S")
+                .flag("-march=armv8.2-a+fp16")
+                .compile("nemo_mxfp4_fp16");
+            cc::Build::new()
+                .file("src/mxfp4_sdot.S")
+                .flag("-march=armv8.2-a+dotprod")
+                .compile("nemo_mxfp4_sdot");
             cc::Build::new().file("src/q4.S").compile("nemo_q4");
             println!("cargo:rustc-cfg=nemo_q4_asm");
             cc::Build::new().file("src/router.S").compile("nemo_router");

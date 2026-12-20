@@ -1,0 +1,337 @@
+//! Synchronous, borrowed Metal views with per-matrix no-copy registrations.
+use crate::{
+    oxmx4z::{Record, TABLE},
+    q8, Batch, Row, NANO,
+};
+use std::{ffi::c_void, ptr, sync::OnceLock};
+
+#[repr(C)]
+struct Image {
+    data: *const u8,
+    bytes: usize,
+    index: *const [u32; 4],
+    weight: f32,
+    mapping: usize,
+    row_major: u32,
+    auxiliary: usize,
+}
+
+#[derive(Default)]
+pub(crate) struct Registration(OnceLock<Mapping>, OnceLock<Mapping>);
+impl Registration {
+    fn map(slot: &OnceLock<Mapping>, data: &[u8]) -> usize {
+        // SAFETY: resident owners drop the registration before releasing
+        // or replacing the mapping. The GPU reads only during a joined run.
+        slot.get_or_init(|| Mapping(unsafe { nemo_metal_map(data.as_ptr(), data.len()) }))
+            .0
+    }
+}
+#[repr(C)]
+struct Run {
+    op: u32,
+    shape: [u32; 4],
+    images: *const Image,
+    x: *const c_void,
+    nx: usize,
+    y: *mut c_void,
+    ny: usize,
+    aux: *const c_void,
+    na: usize,
+    ids: *mut u32,
+}
+struct Mapping(usize);
+impl Drop for Mapping {
+    fn drop(&mut self) {
+        // SAFETY: the retained buffer is uniquely owned by this mapping.
+        if self.0 != 0 {
+            unsafe { nemo_metal_unmap(self.0) }
+        }
+    }
+}
+unsafe extern "C" {
+    fn nemo_metal_map(ptr: *const u8, n: usize) -> usize;
+    fn nemo_metal_unmap(handle: usize);
+    fn nemo_metal_init(verbose: bool) -> bool;
+    fn nemo_metal_run(runs: *const Run, count: usize) -> bool;
+}
+
+struct MetalBackend {
+    zip: bool,
+}
+fn backend() -> Option<&'static MetalBackend> {
+    static CACHE: OnceLock<Option<MetalBackend>> = OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            let mode = std::env::var("OXE_NEMO_METAL")
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase();
+            if !matches!(mode.as_str(), "auto" | "on") {
+                return None;
+            }
+            // SAFETY: OnceLock publishes the immutable pipeline set after successful init.
+            unsafe { nemo_metal_init(mode == "on") }.then(|| MetalBackend {
+                zip: std::env::var("OXE_NEMO_METAL_OXMX4Z").as_deref() == Ok("1"),
+            })
+        })
+        .as_ref()
+}
+pub(crate) fn enabled() -> bool {
+    backend().is_some()
+}
+pub(crate) fn compressed() -> bool {
+    backend().is_some_and(|b| b.zip)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Expert<'a> {
+    #[cfg(test)]
+    Raw(&'a [u8]),
+    Resident(&'a [u8], &'a Registration),
+    RowMajor(&'a [u8]),
+    Zip(&'a Record),
+}
+impl Expert<'_> {
+    fn image(self, d: usize, h: usize, weight: f32) -> Option<Image> {
+        let (data, index) = match self {
+            #[cfg(test)]
+            Self::Raw(v) if v.len() == d * h / 32 * 34 => (v, ptr::null()),
+            Self::Resident(v, _) | Self::RowMajor(v) if v.len() == d * h / 32 * 34 => {
+                (v, ptr::null())
+            }
+            Self::Zip(r) if d == NANO.latent && h == NANO.hidden => {
+                let (data, index) = r.indexed()?;
+                if index.len() != 2 * h {
+                    return None;
+                }
+                (data, index.as_ptr())
+            }
+            _ => return None,
+        };
+        Some(Image {
+            data: data.as_ptr(),
+            bytes: data.len(),
+            index,
+            weight,
+            mapping: match self {
+                Self::Zip(r) => Registration::map(&r.registration.0, data),
+                Self::Resident(_, reg) => Registration::map(&reg.0, data),
+                _ => 0,
+            },
+            auxiliary: match self {
+                Self::Zip(r) => {
+                    Registration::map(&r.registration.1, bytemuck::cast_slice(r.indexed()?.1))
+                }
+                _ => 0,
+            },
+            row_major: matches!(self, Self::RowMajor(_)).into(),
+        })
+    }
+}
+
+fn batch(out: Row, width: usize) -> Batch {
+    out.chunks_exact(width).map(<[f32]>::to_vec).collect()
+}
+
+pub(crate) fn moe(experts: &[Expert<'_>], weights: &[f32], x: &[Row], h: usize) -> Option<Batch> {
+    moe_sweep(&[Layer {
+        experts,
+        weights,
+        x,
+        h,
+    }])?
+    .pop()
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Layer<'a> {
+    pub experts: &'a [Expert<'a>],
+    pub weights: &'a [f32],
+    pub x: &'a [Row],
+    pub h: usize,
+}
+
+// All inputs must be available before submission. Autoregressive graph
+// layers with intervening CPU dependencies still use the single-layer call.
+pub(crate) fn moe_sweep(layers: &[Layer<'_>]) -> Option<Vec<Batch>> {
+    backend()?;
+    if !(1..=28).contains(&layers.len()) {
+        return None;
+    }
+    let mut storage = Vec::with_capacity(layers.len());
+    let mut runs = Vec::with_capacity(layers.len());
+    for &Layer {
+        experts,
+        weights,
+        x,
+        h,
+    } in layers
+    {
+        let m = x.len();
+        let d = x.first()?.len();
+        if m > 32
+            || !matches!((d, h), (32, 32) | (768, 4096))
+            || x.iter().any(|r| r.len() != d)
+            || experts.len() != weights.len()
+            || !experts.len().is_multiple_of(m)
+        {
+            return None;
+        }
+        let k = experts.len() / m;
+        if !(1..=10).contains(&k) {
+            return None;
+        }
+        let images: Vec<_> = experts
+            .iter()
+            .zip(weights)
+            .map(|(e, &w)| e.image(d, h, w))
+            .collect::<Option<_>>()?;
+        let zip = images.iter().any(|i| !i.index.is_null());
+        if zip && !compressed() {
+            return None;
+        }
+        let shape = [d as u32, h as u32, k as u32, m as u32];
+        let input = x.concat();
+        let mut out = vec![0f32; m * d];
+        runs.push(Run {
+            op: zip.into(),
+            shape,
+            images: images.as_ptr(),
+            x: input.as_ptr().cast(),
+            nx: input.len() * 4,
+            y: out.as_mut_ptr().cast(),
+            ny: out.len() * 4,
+            aux: TABLE.as_ptr().cast(),
+            na: 512,
+            ids: ptr::null_mut(),
+        });
+        storage.push((images, input, out, d));
+    }
+    // SAFETY: validated each shape and kept all backing allocations alive
+    // through the synchronized submission, with distinct writable outputs.
+    if !unsafe { nemo_metal_run(runs.as_ptr(), runs.len()) } {
+        return None;
+    }
+    #[cfg(test)]
+    DISPATCHES.fetch_add(runs.len(), std::sync::atomic::Ordering::Relaxed);
+    storage
+        .into_iter()
+        .map(|(_, _, out, d)| out.iter().all(|v| v.is_finite()).then(|| batch(out, d)))
+        .collect()
+}
+
+pub(crate) enum Dense<'a> {
+    F16(&'a [u8]),
+    Bf16(&'a [u8]),
+    Q8(&'a q8::Packed),
+    Q4(&'a [u8]),
+}
+pub(crate) fn dense(
+    registration: &Registration,
+    w: Dense<'_>,
+    x: &q8::Shared<'_>,
+    cols: usize,
+    rows: usize,
+) -> Option<(Batch, Vec<u32>)> {
+    backend()?;
+    let m = x.rows.len();
+    if !(1..=32).contains(&m)
+        || !(1..=NANO.vocab).contains(&rows)
+        || !(1..=NANO.dense).contains(&cols)
+        || !cols.is_multiple_of(32)
+        || x.rows.iter().any(|r| r.len() != cols)
+    {
+        return None;
+    }
+    let blocks = rows * cols / 32;
+    let mut aux: &[u16] = &[0];
+    let flat;
+    let (kind, data, input, nx) = match w {
+        Dense::F16(v) | Dense::Bf16(v) => {
+            flat = x.rows.concat();
+            (
+                u32::from(matches!(w, Dense::Bf16(_))),
+                v.get(..blocks * 64)?,
+                flat.as_ptr().cast(),
+                flat.len() * 4,
+            )
+        }
+        Dense::Q8(q) if rows.is_multiple_of(4) && q8::use_dotprod() => {
+            aux = q.peaks.get(..blocks)?;
+            (
+                2,
+                bytemuck::cast_slice(q.codes.get(..blocks)?),
+                x.blocks().as_ptr().cast(),
+                std::mem::size_of_val(x.blocks()),
+            )
+        }
+        Dense::Q4(v) if rows.is_multiple_of(4) => (
+            3,
+            v.get(..blocks * 18)?,
+            x.rotated().as_ptr().cast(),
+            std::mem::size_of_val(x.rotated()),
+        ),
+        _ => return None,
+    };
+    if kind >= 2 && nx != m * cols / 32 * 36 {
+        return None;
+    }
+    let shape = [cols as u32, rows as u32, kind, m as u32];
+    let image = Image {
+        data: data.as_ptr(),
+        bytes: data.len(),
+        index: ptr::null(),
+        weight: 1.,
+        row_major: 0,
+        mapping: Registration::map(&registration.0, data),
+        auxiliary: if kind == 2 {
+            Registration::map(&registration.1, bytemuck::cast_slice(aux))
+        } else {
+            0
+        },
+    };
+    let mut out = vec![vec![0f32; rows]; m];
+    let mut destinations: Vec<_> = out.iter_mut().map(Vec::as_mut_ptr).collect();
+    let mut ids = if rows == NANO.vocab {
+        vec![0; m]
+    } else {
+        vec![]
+    };
+    let winners = if ids.is_empty() {
+        ptr::null_mut()
+    } else {
+        ids.as_mut_ptr()
+    };
+    // SAFETY: complete rows and input blocks checked above. q8::Block is
+    // repr(C), 32 signed bytes and one float. The destination array has m distinct
+    // live row pointers of rows floats each. The optional ID array has m slots.
+    let ok = unsafe {
+        nemo_metal_run(
+            &Run {
+                op: 3,
+                shape,
+                images: &image,
+                x: input,
+                nx,
+                y: destinations.as_mut_ptr().cast(),
+                ny: m * rows * 4,
+                aux: aux.as_ptr().cast(),
+                na: std::mem::size_of_val(aux),
+                ids: winners,
+            },
+            1,
+        )
+    };
+    // Avoid an extra full-vocabulary copy. A non-short-circuit reduction
+    // lets LLVM check several FP32 values at once.
+    (ok && out
+        .iter()
+        .all(|row| row.iter().fold(true, |valid, v| valid & v.is_finite())))
+    .then_some((out, ids))
+}
+
+#[cfg(test)]
+pub(crate) static DISPATCHES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+pub(crate) mod tests;

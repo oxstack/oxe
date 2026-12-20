@@ -17,6 +17,7 @@ pub(crate) struct Stats {
     pub vtcm_steps: u64,
     pub hmx_dsa: Duration,
     pub hmx_dsa_dsp_us: u64,
+    pub hmx_gdp_dsp_us: u64,
     pub hmx_dsp_ns: u128,
     pub hmx_marshal_ns: u128,
     pub gdp_proj_ns: u128,
@@ -176,10 +177,10 @@ impl std::fmt::Display for Stats {
         )?;
         write!(
             f,
-            " hmx_experts={} hmx_expert_ms={:.3} vtcm_draft_steps={} hmx_dsa_ms={:.6} hmx_dsa_dsp_ms={:.3} hmx_dsp_ns={} hmx_marshal_ns={} gdp_proj_ns={} gdp_conv_ns={} gdp_scan_ns={} gdp_glue_ns={} \
+            " hmx_experts={} hmx_expert_ms={:.3} vtcm_draft_steps={} hmx_dsa_ms={:.6} hmx_dsa_dsp_ms={:.3} hmx_gdp_dsp_ms={:.3} hmx_dsp_ns={} hmx_marshal_ns={} gdp_proj_ns={} gdp_conv_ns={} gdp_scan_ns={} gdp_glue_ns={} \
              dsa_convert_ns={} dsa_score_ns={} dsa_index_ns={} \
              expert_decode_ns={} expert_act_ns={}",
-            self.hmx_experts,ms(self.hmx_expert),self.vtcm_steps,ms(self.hmx_dsa),self.hmx_dsa_dsp_us as f64/1000.,self.hmx_dsp_ns,self.hmx_marshal_ns,self.gdp_proj_ns,
+            self.hmx_experts,ms(self.hmx_expert),self.vtcm_steps,ms(self.hmx_dsa),self.hmx_dsa_dsp_us as f64/1000.,self.hmx_gdp_dsp_us as f64/1000.,self.hmx_dsp_ns,self.hmx_marshal_ns,self.gdp_proj_ns,
             self.gdp_conv_ns,
             self.gdp_scan_ns,
             self.gdp_glue_ns,

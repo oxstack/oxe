@@ -1,3 +1,4 @@
+#include <metal_simdgroup_matrix>
 // Qwen4-35B. Every group is one SIMD unless stated otherwise.
 inline float logistic(float z) { return 1.f/(1.f+exp(-z)); }
 inline float square_sum(float4 x) { return simd_sum(dot(x,x)); }
@@ -271,7 +272,10 @@ kernel void qsa_rope(device float *x,device const float *gamma,device float *y,
     y[lane+32]=a*sin(angle)+b*cos(angle);
     for(uint j=64+lane;j<d;j+=32) y[j]=x[j]*s*gamma[j];
 }
-inline void qsa_append(float v,device QsaBlock *cache,uint row,uint lane) {
+inline half qsa_restore(char code,half scale) {
+    return half(code)*scale;
+}
+inline half qsa_append(float v,device QsaBlock *cache,uint row,uint lane) {
     // Retain each block's length, and choose the direction with the
     // lowest squared reconstruction error after rounding the stored scale.
     float peak=simd_max(abs(v)), norm=simd_sum(v*v);
@@ -288,6 +292,8 @@ inline void qsa_append(float v,device QsaBlock *cache,uint row,uint lane) {
     }
     if(!lane) cache[row].d=half(scale);
     cache[row].x[lane]=char(code);
+    // Cast through the actual storage types, including signed zero.
+    return qsa_restore(char(code),half(scale));
 }
 kernel void qsa_cache(device const float *x,device QsaBlock *cache,device half *prompt,
                       uint row [[threadgroup_position_in_grid]],uint lane [[thread_index_in_simdgroup]]) {
@@ -295,14 +301,19 @@ kernel void qsa_cache(device const float *x,device QsaBlock *cache,device half *
     prompt[row*32+lane]=half(v);
     qsa_append(v,cache,row,lane);
 }
+kernel void qsa_cache_self(device const float *x,device QsaBlock *cache,device half *prompt,
+                           uint row [[threadgroup_position_in_grid]],uint lane [[thread_index_in_simdgroup]]) {
+    uint i=row*32+lane;
+    // Write reconstructed FP16 directly to QSA scratch once per element.
+    prompt[i]=qsa_append(x[i],cache,row,lane);
+}
 kernel void qsa_gate(device float *y,device const float *full,uint i [[thread_position_in_grid]]) {
     y[i]*=logistic(full[i/256*512+256+i%256]);
 }
-// Prior rows use the same Q8 reconstruction as step attention. New
-// rows retain their projected FP16 operands until the end of this pass.
+// Reconstruct prior rows using the same arithmetic as qsa_cache_self.
 kernel void qsa_prefix(device const QsaBlock *cache,device half *prompt,
                        uint i [[thread_position_in_grid]]) {
-    prompt[i]=half(cache[i/32].x[i%32])*cache[i/32].d;
+    prompt[i]=qsa_restore(cache[i/32].x[i%32],cache[i/32].d);
 }
 
 // Read the partial pool before updating the circular raw-key history.
@@ -433,12 +444,9 @@ template [[host_name("qsa_indices")]] kernel void qsa_indices<16>(
 template [[host_name("qsa_indices_long")]] kernel void qsa_indices<24>(
     device const float4 *,device const half4 *,device uint *,device uint *,constant uint &,uint,uint);
 
-#ifdef M3_LAB
 // 8192 pools exactly fill the dead wide slice (8192 uints per row).
 template [[host_name("qsa_indices_32k")]] kernel void qsa_indices<32>(
     device const float4 *,device const half4 *,device uint *,device uint *,constant uint &,uint,uint);
-
-#endif
 
 // Two independent Q8_0 projections with the same 2048-wide input.
 // Fold the second set of 512 output channels into the dispatch X axis.
@@ -507,4 +515,39 @@ kernel void qwen_short8(device const uchar *w,device const float *x,device float
     }
     for(uint i=0;i<U;i++) for(uint j=0;j<V;j++)
         simdgroup_store(acc[i][j],y+(m+i*8)*p.z+n+j*8,p.z);
+}
+
+// expand{5,6,8} already writes 64 contiguous rows of 32 halfs per
+// K slab. Load B fragments in place, without a second staging copy.
+// Four SIMD groups share the activation slab and visit K in panel16 order.
+kernel void slab16(device const half *packed, device const float4 *x, device float *y,
+                   constant uint4 &p, uint2 tile [[threadgroup_position_in_grid]],
+                   uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup half a[64*32];
+    uint m=tile.y*64, n=tile.x*64, i=tid/64*32, j=tid/32%2*32;
+    simdgroup_float8x8 acc[4][4];
+    for(uint u=0;u<4;++u) for(uint v=0;v<4;++v)
+        acc[u][v]=make_filled_simdgroup_matrix<float,8,8>(0.f);
+    for(uint k=0;k<p.y;k+=32) {
+        uint row=m+tid/2;
+        half4 values[4];
+        for(uint h=0;h<4;++h)
+            values[h]=row<p.w ? half4(x[(row*p.y+k)/4+tid%2*4+h]) : half4(0);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for(uint h=0;h<4;++h)
+            *(threadgroup half4 *)(a+(tid%2*2+h/2)*512+tid/2*8+h%2*4)=values[h];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma clang loop unroll(full)
+        for(uint t=0;t<32;t+=8) {
+            simdgroup_half8x8 l[4],r[4];
+            for(uint u=0;u<4;++u) {
+                simdgroup_load(l[u],a+(i+u*8)*8+t*64,8);
+                simdgroup_load(r[u],packed+n*p.y+k*64+(j+u*8)*32+t,32,ulong2(0),true);
+            }
+            for(uint u=0;u<4;++u) for(uint v=0;v<4;++v)
+                simdgroup_multiply_accumulate(acc[u][v],l[u],r[v],acc[u][v]);
+        }
+    }
+    for(uint u=0;u<4;++u) for(uint v=0;v<4;++v)
+        simdgroup_store(acc[u][v],y+(m+i+u*8)*p.z+n+j+v*8,p.z);
 }

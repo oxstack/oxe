@@ -1,5 +1,6 @@
 mod cohort;
 mod depth;
+mod hypic;
 mod logits;
 pub(crate) mod overlap;
 #[cfg(feature = "vdraft")]
@@ -9,6 +10,11 @@ pub mod xray;
 #[cfg(feature = "npu-prefill")]
 use crate::vdraft_train::{online, Edge};
 use logits::{draft_winner, finite_logits, winner};
+
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn head_winners(rows: &[crate::Row]) -> Vec<u32> {
+    rows.iter().map(|r| winner(r)).collect()
+}
 use overlap::Mode;
 mod shortlist;
 use shortlist::AdaptiveDraftShortlist;
@@ -24,7 +30,7 @@ use std::{
     path::Path,
     sync::{Arc, Mutex},
 };
-use weights::{CHUNK, KV_BYTES, RESERVE};
+use weights::{CHUNK, RESERVE};
 
 pub fn prefill_batch() -> usize {
     std::env::var("OXE_NEMO_PREFILL_BATCH")
@@ -39,6 +45,7 @@ pub fn prefill_batch() -> usize {
 pub struct NemoShared {
     pub(crate) rendezvous: bool,
     hybrid: bool,
+    kv_fp8: bool,
     screen: Option<Mutex<crate::mtp_screen::Screen>>,
     #[cfg(feature = "npu-prefill")]
     drafter: Option<vtcm::Drafter>,
@@ -96,7 +103,8 @@ impl NemoShared {
     /// Conservative admission check before removing a request from the
     /// queue. The arena still charges the actual allocation under its lock.
     pub fn session_fits(&self, history: u64) -> bool {
-        let bytes = SESSION + weights::initial(self.ctx, self.grow) as u64 * KV_BYTES;
+        let bytes = SESSION
+            + weights::initial(self.ctx, self.grow) as u64 * weights::kv_budget(self.kv_fp8);
         (self.available)().is_some_and(|free| free.saturating_sub(RESERVE + bytes) >= history)
             && self
                 .lock()
@@ -105,7 +113,8 @@ impl NemoShared {
     /// Start an empty sequence without loading another copy of the model.
     pub fn new_session(self: &Arc<Self>) -> Result<NemoSession> {
         let mut arena = self.lock()?;
-        let bytes = SESSION + weights::initial(self.ctx, self.grow) as u64 * KV_BYTES;
+        let bytes = SESSION
+            + weights::initial(self.ctx, self.grow) as u64 * weights::kv_budget(self.kv_fp8);
         arena.charge(bytes, self.available)?;
         let result = NemoSession::empty(self.clone());
         if result.is_err() {
@@ -226,6 +235,7 @@ impl Arena {
 pub type Engine = NemoSession;
 
 pub struct Snapshot {
+    kv_fp8: bool,
     depth: usize,
     fingerprint: [u8; 32],
     gdp: Vec<Gdp>,
@@ -233,6 +243,9 @@ pub struct Snapshot {
     last: Row,
 }
 impl Snapshot {
+    pub fn cooldown(&self) -> bool {
+        self.depth == 0
+    }
     pub fn tokens(&self) -> &[u32] {
         &self.tokens
     }
@@ -586,7 +599,8 @@ impl NemoSession {
         stq: Option<Box<crate::stq::Store>>,
         oracle_pre_reserved: u64,
     ) -> Result<Self> {
-        let initial = weights::initial(ctx, grow) as u64 * KV_BYTES + SESSION;
+        let kv_fp8 = weights::kv_fp8();
+        let initial = weights::initial(ctx, grow) as u64 * weights::kv_budget(kv_fp8) + SESSION;
         let mut cache = Cache::init(
             s,
             slots,
@@ -651,8 +665,12 @@ impl NemoSession {
         };
         let coarse = screen.as_ref().is_some_and(|s| s.coarse());
         let shared = Arc::new(NemoShared {
-            rendezvous: std::env::var("OXE_EXPERT_RENDEZVOUS").as_deref() == Ok("1"),
+            rendezvous: std::env::var("OXE_NEMO_EXPERT_RENDEZVOUS")
+                .or_else(|_| std::env::var("OXE_EXPERT_RENDEZVOUS"))
+                .as_deref()
+                == Ok("1"),
             hybrid: std::env::var("OXE_COHORT_KV_HYBRID").as_deref() == Ok("1"),
+            kv_fp8,
             screen: screen.map(Mutex::new),
             #[cfg(feature = "npu-prefill")]
             drafter,
@@ -681,6 +699,44 @@ impl NemoSession {
         });
         Self::empty(shared)
     }
+    /// Fork a committed local prefix into a private session. Charge the arena
+    /// for the entire requested trajectory before copying any prompt rows.
+    pub fn fork_prefix(&self, limit: usize) -> Result<Self> {
+        if self.graph.remote.is_some()
+            || self.graph.shared.plan.fleet
+            || self.window.is_some()
+            || !(self.tokens.len()..=self.ctx).contains(&limit)
+        {
+            return Err("Nano fork requires a committed local prefix".into());
+        }
+        let shared = self.shared();
+        let mut peer = shared.new_session()?;
+        {
+            let mut arena = shared.lock()?;
+            peer.ensure(&mut arena, limit)?;
+        }
+        for (dst, src) in peer.graph.kv.iter_mut().zip(&self.graph.kv) {
+            let s = self.graph.s;
+            for (index, dst, stride) in [
+                (false, &mut dst.rows, 2 * src.words(s.att)),
+                (true, &mut dst.index, src.index_words(s.idx)),
+            ] {
+                let (head, tail) = src.parts(index, stride);
+                dst.extend_from_slice(head);
+                dst.extend_from_slice(tail);
+            }
+        }
+        peer.tokens.clone_from(&self.tokens);
+        peer.bank.clone_from(&self.bank);
+        peer.last.clone_from(&self.last);
+        peer.depth = self.depth;
+        peer.graph.cancel.clone_from(&self.graph.cancel);
+        if let Some(list) = &mut peer.adaptive {
+            list.reset(&peer.tokens);
+        }
+        Ok(peer)
+    }
+
     /// Clone the model handle so another thread can open independent chats.
     pub fn shared(&self) -> Arc<NemoShared> {
         self.graph.shared.clone()
@@ -693,7 +749,7 @@ impl NemoSession {
         let reserved = weights::initial(ctx, shared.grow);
         let mut kv = Vec::new();
         for (block, w) in &shared.plan.blocks {
-            let mut cache = super::graph::Kv::default();
+            let mut cache = super::graph::Kv::new(shared.kv_fp8);
             if !w.m.is_empty() && block.mixer == super::descriptor::Mixer::Dsa {
                 cache.reserve(s, reserved)?
             }
@@ -995,6 +1051,7 @@ impl NemoSession {
     pub fn snapshot(&self) -> Snapshot {
         Snapshot {
             depth: self.depth,
+            kv_fp8: self.graph.shared.kv_fp8,
             fingerprint: self.graph.shared.plan.fingerprint,
             gdp: self.bank.clone(),
             tokens: self.tokens.clone(),
@@ -1002,7 +1059,9 @@ impl NemoSession {
         }
     }
     pub fn restore(&mut self, s: &Snapshot) -> Result<()> {
-        if s.fingerprint != self.graph.shared.plan.fingerprint {
+        if s.kv_fp8 != self.graph.shared.kv_fp8
+            || s.fingerprint != self.graph.shared.plan.fingerprint
+        {
             return Err("Nano snapshot model or dense quantization mismatch".into());
         }
         if !self.tokens.starts_with(&s.tokens) {
@@ -1110,8 +1169,8 @@ impl NemoSession {
     }
     pub fn stats(&self) -> String {
         let mut stats = format!(
-            "dense={} {} attn_prefetch_layers={} attn_prefetch_submitted={} attn_prefetch_hits={} expert_overlap={}",
-            self.graph.shared.plan.dense.name(),
+            "dense={} kv_fp8_enabled={} kv_bytes_per_token={} {} attn_prefetch_layers={} attn_prefetch_submitted={} attn_prefetch_hits={} expert_overlap={}",
+            self.graph.shared.plan.dense.name(), self.kv_fp8_enabled(), self.kv_row_bytes(),
             self.graph.stats,
             self.graph.stats.attn_prefetch_layers,
             self.graph.stats.attn_prefetch_submitted,
@@ -1220,7 +1279,7 @@ impl NemoSession {
             && self.graph.kv.iter().any(|k| {
                 k.prefix
                     .as_ref()
-                    .is_some_and(|p| p.index.len() != k.shared * self.graph.s.idx)
+                    .is_some_and(|p| p.index.len() != k.shared * k.index_words(self.graph.s.idx))
             })
         {
             self.detach(arena)?;
@@ -1230,7 +1289,7 @@ impl NemoSession {
             return Ok(());
         }
         let next = end.next_multiple_of(CHUNK).min(self.ctx);
-        let bytes = (next - self.reserved) as u64 * KV_BYTES;
+        let bytes = (next - self.reserved) as u64 * weights::kv_budget(self.graph.shared.kv_fp8);
         arena.charge(bytes, self.graph.shared.available)?;
         for (kv, (block, _)) in self.graph.kv.iter_mut().zip(&self.graph.shared.plan.blocks) {
             if block.mixer == super::descriptor::Mixer::Dsa {
@@ -2050,7 +2109,11 @@ impl NemoSession {
                         &journal,
                         &mut self.graph.gdp_buffers,
                         0..t.len(),
-                    );
+                        #[cfg(feature = "npu-prefill")]
+                        self.graph.shared.hmx.as_ref(),
+                        #[cfg(feature = "npu-prefill")]
+                        &mut self.graph.stats,
+                    )?;
                 }
                 let rows =
                     self.project_head(&h, false, if self.early_drop { &t[1..] } else { &[] })?;
@@ -2122,7 +2185,10 @@ impl NemoSession {
         if keep < t.len() {
             let start = std::time::Instant::now();
             self.truncate(base + keep);
-            self.select_prefix(&journal, keep);
+            if let Err(e) = self.select_prefix(&journal, keep) {
+                self.truncate(base);
+                return Err(e);
+            }
             if keep <= mtp {
                 self.control.replay(start.elapsed().as_secs_f64() * 1000.);
             }
@@ -2175,11 +2241,11 @@ impl NemoSession {
         Ok((t, rows))
     }
     // Build a proper, nonempty prefix in scratch, leaving S0 in bank.
-    fn select_prefix(&mut self, journal: &Journal, keep: usize) {
+    fn select_prefix(&mut self, journal: &Journal, keep: usize) -> Result<()> {
         let (base, start) = match &mut self.graph.prefix1 {
             Some(seed) if keep == 1 => {
                 std::mem::swap(&mut self.scratch, seed);
-                return;
+                return Ok(());
             }
             Some(seed) => (&*seed, 1),
             None => (&self.bank, 0),
@@ -2192,7 +2258,11 @@ impl NemoSession {
             journal,
             &mut self.graph.gdp_buffers,
             start..keep,
-        );
+            #[cfg(feature = "npu-prefill")]
+            self.graph.shared.hmx.as_ref(),
+            #[cfg(feature = "npu-prefill")]
+            &mut self.graph.stats,
+        )
     }
     pub fn rewind(&mut self, keep: usize) -> Result<()> {
         self.shared().pool.install(|| self.rewind_inner(keep))
@@ -2229,13 +2299,19 @@ impl NemoSession {
         }
         // A shorter nonempty rewind implies the seed bank was never consumed.
         std::mem::swap(&mut self.bank, &mut self.scratch);
-        self.select_prefix(&w.journal, keep);
+        // Leave committed S0 in bank if HVX replay returns an error.
+        self.select_prefix(&w.journal, keep)?;
         std::mem::swap(&mut self.bank, &mut self.scratch);
         self.last.clone_from(&w.hidden[keep - 1]);
         Ok(())
     }
 }
 
+#[cfg(target_os = "macos")]
+fn system_available() -> Option<u64> {
+    sched::available_memory().ok()
+}
+#[cfg(not(target_os = "macos"))]
 fn system_available() -> Option<u64> {
     let text = std::fs::read_to_string("/proc/meminfo").ok()?;
     text.lines()

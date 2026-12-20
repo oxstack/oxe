@@ -140,7 +140,69 @@ pub fn prompt_hash(tokens: &[u32]) -> String {
     s.hex()
 }
 
+// Length comes from a local checkpoint, never from the zstd frame.
+// Independent frames keep eviction and accounting independent of ancestry.
+pub(crate) struct Frame {
+    data: Box<[u8]>,
+    raw: usize,
+}
+impl Frame {
+    pub(crate) const LIMIT: usize = 128 << 20;
+    pub(crate) fn pack(src: &[u8]) -> Option<Self> {
+        if src.is_empty() || src.len() > Self::LIMIT {
+            return None;
+        }
+        let mut compressor = zstd::bulk::Compressor::new(1).ok()?;
+        compressor.include_checksum(true).ok()?;
+        let data = compressor.compress(src).ok()?;
+        (data.len() < src.len()).then(|| Self {
+            data: data.into_boxed_slice(),
+            raw: src.len(),
+        })
+    }
+    pub(crate) fn len(&self) -> usize {
+        self.data.len()
+    }
+    pub(crate) fn sizes(&self) -> (usize, usize) {
+        (self.raw, self.len())
+    }
+    pub(crate) fn decode(&self) -> Result<Vec<u8>> {
+        let bytes = zstd::bulk::decompress(&self.data, self.raw)
+            .map_err(|e| crate::engine::EngineError(e.to_string()))?;
+        if bytes.len() != self.raw {
+            return Err(crate::engine::EngineError("short snapshot".into()));
+        }
+        Ok(bytes)
+    }
+}
+enum Head {
+    Raw(Vec<u8>),
+    Packed(Frame),
+}
+impl Head {
+    fn new(raw: Vec<u8>, compress: bool) -> Self {
+        if compress {
+            if let Some(f) = Frame::pack(&raw) {
+                return Self::Packed(f);
+            }
+        }
+        Self::Raw(raw)
+    }
+    fn len(&self) -> usize {
+        match self {
+            Self::Raw(v) => v.len(),
+            Self::Packed(f) => f.len(),
+        }
+    }
+    fn load<E: Engine>(&self, eng: &mut E, n: usize) -> Result<()> {
+        match self {
+            Self::Raw(v) => eng.snap_load(&mut &v[..], n),
+            Self::Packed(f) => eng.snap_load(&mut &f.decode()?[..], n),
+        }
+    }
+}
 struct Snap<S> {
+    compressed: bool,
     pos: usize,
     s: S,
     used: u64,
@@ -178,7 +240,7 @@ enum ParkedKind {
         block_checks: Vec<(String, u64)>,
         overrides: Vec<BlockOverride>,
         tail_kv: Vec<u8>,
-        head_snap: Vec<u8>,
+        head_snap: Head,
     },
     /// Monolithic fallback for `< 256`-token sessions, engines without segmented KV
     /// (`kv_row_bytes() == 0`), or legacy monolithic `spill` mode.
@@ -1209,6 +1271,10 @@ impl<S> Held<S> {
 
 #[derive(Clone, Debug, Default)]
 pub struct CacheStats {
+    pub snapshot_zstd_stored: u64,
+    pub snapshot_zstd_raw_bytes: u64,
+    pub snapshot_zstd_compressed_bytes: u64,
+    pub snapshot_zstd_restores: u64,
     pub parks: u64,
     pub unparks: u64,
     pub park_evictions: u64,
@@ -1222,7 +1288,15 @@ pub struct CacheStats {
     pub park_snaps_stripped: u64,
 }
 
+impl CacheStats {
+    fn record_frame(&mut self, (raw, stored): (usize, usize)) {
+        self.snapshot_zstd_stored += 1;
+        self.snapshot_zstd_raw_bytes += raw as u64;
+        self.snapshot_zstd_compressed_bytes += stored as u64;
+    }
+}
 pub struct PrefixCache<S> {
+    pub(crate) zstd: bool,
     /// tokens currently in the engine state (KV positions 0..len)
     pub tokens: Vec<u32>,
     /// every position <= tokens.len()
@@ -1327,6 +1401,7 @@ fn deepest<S>(snaps: &[Snap<S>], limit: usize) -> usize {
 impl<S> PrefixCache<S> {
     pub fn new(max_snapshots: usize) -> Self {
         PrefixCache {
+            zstd: std::env::var("OXE_SNAPSHOT_DELTA_ZSTD").is_ok_and(|v| v.trim() == "1"),
             tokens: Vec::new(),
             snaps: Vec::new(),
             max_snapshots,
@@ -2152,6 +2227,7 @@ impl<S> PrefixCache<S> {
         if let Some(s) = self.snaps.iter_mut().find(|s| s.pos == pos) {
             s.used = clock;
             eng.restore(&s.s)?;
+            self.stats.snapshot_zstd_restores += u64::from(s.compressed);
             self.clean = s.clean;
         } else {
             let prefix = self
@@ -2335,7 +2411,13 @@ impl<S> PrefixCache<S> {
             (StripMode::DropAll, 0)
         };
 
-        let est_base = est_kv.saturating_add(est_head);
+        // For bounded zstd candidates defer the head charge to the actual-size
+        // check below, so a raw estimate cannot evict otherwise fitting turns.
+        let est_base = if self.zstd && est_head <= Frame::LIMIT {
+            est_kv
+        } else {
+            est_kv.saturating_add(est_head)
+        };
         let (mut strip_mode, mut going) = pick_strip_mode(
             &self.snaps,
             est_base,
@@ -2379,12 +2461,13 @@ impl<S> PrefixCache<S> {
                 return Ok(());
             }
         }
-        let mut head_snap = Vec::new();
-        if let Err(e) = eng.snap_save_live(&mut head_snap) {
+        let mut raw_head = Vec::new();
+        if let Err(e) = eng.snap_save_live(&mut raw_head) {
             eprintln!("oxe-server: park radix snap: {}", e.0);
             return Ok(());
         }
 
+        let head_snap = Head::new(raw_head, self.zstd);
         // Prepare each full block: reuse existing Arc<Vec<u8>> when bit-identical, else extract.
         enum BlockPlan {
             Reuse {
@@ -2642,6 +2725,9 @@ impl<S> PrefixCache<S> {
 
         let superseded_pin = self.radix.supersede_prefixes(&path, &self.tokens);
         let id = self.radix.alloc_session_id();
+        if let Head::Packed(f) = &head_snap {
+            self.stats.record_frame(f.sizes());
+        }
         let sess = ParkedSession {
             id,
             tokens: self.tokens.clone(),
@@ -2871,11 +2957,13 @@ impl<S> PrefixCache<S> {
                         return Ok(0);
                     }
                 }
-                if let Err(e) = eng.snap_load(&mut &head_snap[..], n) {
+                if let Err(e) = head_snap.load(eng, n) {
                     eprintln!("oxe-server: unpark radix snap: {}", e.0);
                     self.reset(eng);
                     return Ok(0);
                 }
+                self.stats.snapshot_zstd_restores +=
+                    u64::from(matches!(head_snap, Head::Packed(_)));
                 self.live_blocks = taken
                     .blocks
                     .iter()
@@ -3086,15 +3174,24 @@ impl<S> PrefixCache<S> {
             };
             spare = Some(self.snaps.remove(i).s);
         }
-        let s = match spare {
+        let mut s = match spare {
             Some(old) => eng.snapshot_reuse(old)?,
             None => eng.snapshot()?,
+        };
+        let packed = if self.zstd {
+            eng.compress_snapshot(&mut s)
+        } else {
+            None
         };
         let bytes = E::snapshot_bytes(&s);
         if self.live_snap_bytes().saturating_add(bytes) > LIVE_LIMIT {
             return Ok(());
         }
+        if let Some(sizes) = packed {
+            self.stats.record_frame(sizes);
+        }
         self.snaps.push(Snap {
+            compressed: packed.is_some(),
             pos,
             s,
             used: self.clock,
@@ -3515,6 +3612,31 @@ mod kv_truncate_tests {
     }
 
     #[test]
+    fn snapshot_zstd_radix_budget() {
+        let mut eng = HeavyRecurrentStub::new(0, 48 << 10);
+        let mut cache = PrefixCache::new(4);
+        cache.zstd = true;
+        cache.park_budget = 8 << 10;
+        cache.park_min = 256;
+        let tokens = vec![4; 512];
+        eng.prefill(&tokens).unwrap();
+        cache.appended(&tokens);
+        cache.prompt_len = tokens.len();
+        cache.prepare(&mut eng, &[8; 513], true).unwrap();
+        assert_eq!(cache.stats.snapshot_zstd_stored, 1);
+        assert_eq!(
+            cache.parked_bytes(),
+            2048 + cache.stats.snapshot_zstd_compressed_bytes as usize
+        );
+        assert!(cache.parked_bytes() <= cache.park_budget);
+        let mut next = tokens.clone();
+        next.push(2);
+        assert_eq!(cache.prepare(&mut eng, &next, true).unwrap(), 512);
+        assert_eq!(eng.tokens, tokens);
+        assert_eq!(cache.stats.snapshot_zstd_restores, 1);
+    }
+
+    #[test]
     fn agent_live_budget_evicts_oldest_turn_before_anchor() {
         let mut e = HeavyRecurrentStub::new(200 << 20, 0);
         let mut c = PrefixCache::new(12);
@@ -3833,5 +3955,49 @@ mod kv_truncate_tests {
             ":turbo may still reuse its own parked :turbo-prefilled session"
         );
         assert_eq!(r_cache.prefill_taint_pos, Some(0));
+    }
+}
+
+#[test]
+fn snapshot_zstd_corrupt_frame() {
+    let mut frame = Frame::pack(&[0; 4096]).unwrap();
+    *frame.data.last_mut().unwrap() ^= 1;
+    assert!(frame.decode().is_err());
+    assert!(Frame::pack(&[1, 2, 3]).is_none());
+}
+
+#[test]
+fn snapshot_zstd_density() {
+    // Compare dense FP32 recurrent state with a fixed-capacity buffer where
+    // one quarter of the rows are populated. Change the active rows each turn.
+    let mut seed = 37u32;
+    let mut bytes = vec![0u8; 8 << 20];
+    for active in [bytes.len() / 4, bytes.len()] {
+        let mut stored = 0;
+        let mut write = 0.;
+        let mut read = 0.;
+        for _ in 0..4 {
+            for word in bytes[..active].as_chunks_mut::<4>().0 {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                word.copy_from_slice(&((seed as i32 as f32) * 1e-11).to_le_bytes());
+            }
+            let start = std::time::Instant::now();
+            let frame = Frame::pack(&bytes).unwrap();
+            write += start.elapsed().as_secs_f64();
+            stored += frame.len();
+            let start = std::time::Instant::now();
+            let decoded = frame.decode().unwrap();
+            read += start.elapsed().as_secs_f64();
+            assert!(bytes == decoded);
+        }
+        let ratio = 4. * bytes.len() as f64 / stored as f64;
+        eprintln!(
+            "active={active} ratio={ratio:.3} encode_ms={:.3} decode_ms={:.3}",
+            write * 250.,
+            read * 250.
+        );
+        if active < bytes.len() {
+            assert!(ratio >= 2.);
+        }
     }
 }

@@ -10,13 +10,14 @@ impl NemoSession {
         } else {
             0
         };
-        self.reserved as u64 * KV_BYTES - credit
+        self.reserved as u64 * weights::kv_budget(self.graph.shared.kv_fp8) - credit
     }
 
     // A write inside the old prefix (state load, reset, deep rewind) needs
     // a fresh reservation. A failed charge leaves all logical rows intact.
     pub(super) fn detach(&mut self, arena: &mut Arena) -> Result<()> {
-        let credit = self.reserved as u64 * KV_BYTES - self.private_bytes();
+        let credit = self.reserved as u64 * weights::kv_budget(self.graph.shared.kv_fp8)
+            - self.private_bytes();
         let available = self.graph.shared.available;
         if credit != 0 {
             arena.charge(credit, available)?;
@@ -24,10 +25,11 @@ impl NemoSession {
         let s = self.graph.s;
         for k in &mut self.graph.kv {
             if let Some(p) = k.prefix.take() {
-                for (data, head, stride) in [
-                    (&mut k.rows, &p.rows, 2 * s.att),
-                    (&mut k.index, &p.index, s.idx),
-                ] {
+                let row = 2 * k.words(s.att);
+                let idx = k.index_words(s.idx);
+                for (data, head, stride) in
+                    [(&mut k.rows, &p.rows, row), (&mut k.index, &p.index, idx)]
+                {
                     let n = k.shared * stride;
                     data.reserve_exact(self.reserved * stride - data.len());
                     data.extend_from_slice(&head[..n]);
@@ -80,26 +82,32 @@ impl NemoSession {
                             return true;
                         }
                         let (rows, index) = match &x.prefix {
-                            Some(p) if x.shared == len && p.index.len() == len * s.idx => {
+                            Some(p)
+                                if x.shared == len
+                                    && p.index.len() == len * x.index_words(s.idx) =>
+                            {
                                 (&p.rows[..], &p.index[..])
                             }
                             Some(_) => return false,
                             None => (&x.rows[..], &x.index[..]),
                         };
-                        let size = len * (2 * s.att + s.idx) * 2;
+                        let size = len * (2 * x.words(s.att) + x.index_words(s.idx)) * 2;
                         bytes += size as u64;
                         peak = peak.max(size as u64);
-                        [(rows, &y.rows, 2 * s.att), (index, &y.index, s.idx)]
-                            .into_iter()
-                            .all(|(src, dst, stride)| {
-                                let end = len * stride;
-                                src.len() >= end
-                                    && dst.len() >= end
-                                    && src[..end]
-                                        .iter()
-                                        .zip(dst)
-                                        .all(|(u, v)| u.to_bits() == v.to_bits())
-                            })
+                        [
+                            (rows, &y.rows, 2 * x.words(s.att)),
+                            (index, &y.index, x.index_words(s.idx)),
+                        ]
+                        .into_iter()
+                        .all(|(src, dst, stride)| {
+                            let end = len * stride;
+                            src.len() >= end
+                                && dst.len() >= end
+                                && src[..end]
+                                    .iter()
+                                    .zip(dst)
+                                    .all(|(u, v)| u.to_bits() == v.to_bits())
+                        })
                     });
                 if !matches || bytes == 0 {
                     continue;
@@ -117,8 +125,8 @@ impl NemoSession {
                     }
                     if x.prefix.is_none() {
                         x.prefix = Some(Arc::new(SharedPrefixKv {
-                            rows: x.rows[..len * 2 * s.att].into(),
-                            index: x.index[..len * s.idx].into(),
+                            rows: x.rows[..len * 2 * x.words(s.att)].into(),
+                            index: x.index[..len * x.index_words(s.idx)].into(),
                         }));
                         trim(x, s, len, a.reserved);
                     }
@@ -140,7 +148,9 @@ impl NemoSession {
 }
 
 fn trim(k: &mut crate::graph::Kv, s: Shape, len: usize, reserved: usize) {
-    for (data, stride) in [(&mut k.rows, 2 * s.att), (&mut k.index, s.idx)] {
+    let row = 2 * k.words(s.att);
+    let idx = k.index_words(s.idx);
+    for (data, stride) in [(&mut k.rows, row), (&mut k.index, idx)] {
         data.drain(..len * stride);
         data.shrink_to((reserved - len) * stride);
     }

@@ -547,6 +547,9 @@ async fn handle(
         (&Method::GET, "/v1/models") | (&Method::GET, "/models") => {
             let mut catalog = host.models_body();
             catalog["recommended"] = json!(host.recommended());
+            if server::responses::has_client_version(request.uri().query().unwrap_or("")) {
+                catalog["models"] = json!(host.codex_models());
+            }
             json_response(StatusCode::OK, catalog)
         }
         (&Method::POST, "/v1/images/generations" | "/v1/images/edits")
@@ -2298,11 +2301,13 @@ impl Host {
             "OXE_WORKSPACE_SAM",
             "OXE_ONLINE_FAST_WEIGHTS",
             "OXE_ASYNC_DRAFT_OVERLAP",
+            "OXE_METAL_KV_Q8_SELF",
             "OXE_METAL_LONG_CHAIN_SEGMENT",
             "OXE_TURN_STATE_LADDER",
             "OXE_TURN_STATE_LADDER_MB",
             "OXE_FAIR_QUANTUM_MS",
             "OXE_COMPILER_ORACLE",
+            "OXE_QUANTUM_FORK",
             "OXE_FUTURE_TURN",
             "OXE_FUTURE_TURN_ROOT",
             "OXE_NEMO_DENSE_QUANT",
@@ -2315,9 +2320,13 @@ impl Host {
             "OXE_NEMO_LMHEAD_EARLY_DROP",
             "OXE_BATCH_MAX_SEQS",
             "OXE_NEMO_MAX_BATCH",
+            "OXE_NEMO_EXPERT_RENDEZVOUS",
+            "OXE_QWEN4_HYBRID_COHORT",
             "OXE_EXPERT_RENDEZVOUS",
             "OXE_COHORT_KV_HYBRID",
             "OXE_NEMO_SPIN_POOL",
+            "OXE_NEMO_METAL",
+            "OXE_NEMO_METAL_OXMX4Z",
             "OXE_NEMO_MXFP4_ZIP",
             "OXE_NEMO_MXFP4_HOT_UNPACKED_SLOTS",
             "OXE_NEMO_W1_SIGMA_PRUNE",
@@ -2333,6 +2342,7 @@ impl Host {
             "OXE_NEMO_ONLINE_DISTILL_SAVE",
             "OXE_NEMO_VTCM_DRAFTER",
             "OXE_NEMO_HMX_DSA",
+            "OXN_NEMO_GDP_HVX",
             "OXE_NEMO_HMX_PREFILL",
             "OXE_NEMO_HMX_WIDE_KBLK",
             "OXE_NEMO_HMX_2PASS",
@@ -2345,6 +2355,7 @@ impl Host {
             "OXE_NEMO_PREFILL_IO_CPUS",
             "OXE_NEMO_DECODE_CORES",
             "OXE_THREADS",
+            "OXE_METAL_MMA_PREFILL",
             "OXE_METAL_PLE_ASYNC_L0",
             "OXE_METAL_HEAD_EARLY_STOP",
             "OXE_QWEN4_PLE_PERSIST_CACHE_MB",
@@ -2369,6 +2380,7 @@ impl Host {
             "OXE_QWEN4_ATTN_PREFETCH",
             "OXE_NEMO_EXPERT_OVERLAP",
             "OXE_NEMO_MTP_SLOTS",
+            "OXE_HYPIC_STITCH",
             "OXE_NEMO_PACK_CACHE",
             "OXE_NEMO_PACK_VERIFY",
             "OXE_NEMO_ROUTE_TRACE",
@@ -2381,6 +2393,8 @@ impl Host {
             "OXE_MESH_THUNDERBOLT_PREF",
             "OXE_NEMO_FLEET_SPEC_AHEAD",
             "OXE_NEMO_STQ_PATH",
+            "OXE_NEMO_KV_FP8",
+            "OXE_SNAPSHOT_DELTA_ZSTD",
             "OXE_NEMO_STATS",
             "OXE_QWEN4_STQ",
             "OXE_QWEN4_STQ_PATH",
@@ -2718,6 +2732,28 @@ impl Host {
             "oxe_hints":{"protocol_version":1,"prefill_only":!text.is_empty(),"cache_warming":!text.is_empty(),"hint_clear":!text.is_empty(),
             "snapshot_keep":if text.is_empty(){0}else{server::cache::MAX_SNAP},
             "text_models":text,"image_models":images,"audio_models":audio}})
+    }
+
+    fn codex_models(&self) -> Vec<Value> {
+        let mut out = Vec::new();
+        let mut priority = 0usize;
+        for (id, model) in &self.cfg.models {
+            if model.audio_kind().is_some() || model.image() {
+                continue;
+            }
+            let has_fast_tier = model.resolved_fast_alias(id).is_some();
+            for (alias, mode) in model.routes(id) {
+                out.push(server::responses::codex_model_info(
+                    &alias,
+                    mode,
+                    u64::from(model.context_window),
+                    priority,
+                    mode == "strict" && has_fast_tier,
+                ));
+                priority += 1;
+            }
+        }
+        out
     }
 
     fn models_body(&self) -> Value {
@@ -3540,6 +3576,14 @@ fn prepare_model(
         }) {
             arguments.extend(["--fast-alias".into(), fa.into()]);
         }
+    } else if !model.image()
+        && !arguments.iter().any(|word| {
+            word == "--fast-alias"
+                || word.to_string_lossy().starts_with("--fast-alias=")
+                || word == "--no-fast-alias"
+        })
+    {
+        arguments.push("--no-fast-alias".into());
     }
     if model.image() && !model.fast_mode {
         arguments.push("--image-strict-default".into());
@@ -4009,11 +4053,17 @@ margin_bytes = 1
     #[test]
     fn supervised_child_inherits_nano_overrides() {
         let settings = [
+            ("OXE_HYPIC_STITCH", "on"),
+            ("OXE_NEMO_KV_FP8", "1"),
+            ("OXE_SNAPSHOT_DELTA_ZSTD", "1"),
+            ("OXE_NEMO_METAL", "on"),
+            ("OXE_NEMO_METAL_OXMX4Z", "1"),
             ("OXE_NEMO_MXFP4_ZIP", "1"),
             ("OXE_NEMO_MXFP4_HOT_UNPACKED_SLOTS", "128"),
             ("OXE_NEMO_W1_SIGMA_PRUNE", "3.5"),
             ("OXE_NEMO_STQ_PATH", "/models/custom.oxstq"),
-            ("OXE_METAL_PLE_ASYNC_L0", "1"),
+            ("OXE_METAL_MMA_PREFILL", "on"),
+            ("OXE_METAL_PLE_ASYNC_L0", "off"),
             ("OXE_METAL_HEAD_EARLY_STOP", "1"),
             ("OXE_QWEN4_PLE_PERSIST_CACHE_MB", "256"),
             ("OXE_QWEN4_STQ", "off"),
@@ -4064,13 +4114,17 @@ margin_bytes = 1
             ("OXE_ONLINE_FAST_WEIGHTS", "1"),
             ("OXE_ASYNC_DRAFT_OVERLAP", "0"),
             ("OXE_COMPILER_ORACLE", "1"),
+            ("OXE_QUANTUM_FORK", "off"),
             ("OXE_FUTURE_TURN", "1"),
             ("OXE_FUTURE_TURN_ROOT", "/tmp/project"),
+            ("OXE_METAL_KV_Q8_SELF", "1"),
             ("OXE_METAL_LONG_CHAIN_SEGMENT", "1"),
             ("OXE_TURN_STATE_LADDER", "1"),
             ("OXE_TURN_STATE_LADDER_MB", "256"),
             ("OXE_BATCH_MAX_SEQS", "8"),
             ("OXE_NEMO_MAX_BATCH", "8"),
+            ("OXE_NEMO_EXPERT_RENDEZVOUS", "1"),
+            ("OXE_QWEN4_HYBRID_COHORT", "1"),
             ("OXE_EXPERT_RENDEZVOUS", "1"),
             ("OXE_COHORT_KV_HYBRID", "1"),
             ("OXE_NEMO_HMX_WIDE_KBLK", "1"),
@@ -4251,6 +4305,21 @@ margin_bytes = 1
                 .any(|w| w[0] == "--fast-alias" && w[1] == "demo:fast"),
             "missing --fast-alias demo:fast in {args:?}"
         );
+
+        let codex = host.codex_models();
+        assert_eq!(codex.len(), 2);
+        assert_eq!(codex[0]["slug"], "demo");
+        assert_eq!(codex[0]["visibility"], "list");
+        assert_eq!(codex[0]["context_window"], 4096);
+        assert_eq!(
+            codex[0]["additional_speed_tiers"],
+            serde_json::json!(["fast"])
+        );
+        assert_eq!(codex[0]["service_tiers"][0]["id"], "priority");
+        assert_eq!(codex[1]["slug"], "demo:fast");
+        assert_eq!(codex[1]["display_name"], "demo:fast (Fast)");
+        assert_eq!(codex[1]["visibility"], "list");
+        assert_eq!(codex[1]["priority"], 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

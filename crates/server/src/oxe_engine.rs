@@ -82,8 +82,12 @@ pub struct OxeEngine {
 // Moved to `model::mtp` so `oxe admission` resolves the very same defaults.
 pub use model::mtp::{default_mtp_depth, mtp_head_path, ORNITH_GRAFT_DEPTH};
 
+enum RecurrentPoint {
+    Raw(RecurrentSnapshot),
+    Packed(crate::cache::Frame),
+}
 pub struct OxeSnapshot {
-    rec: RecurrentSnapshot,
+    rec: RecurrentPoint,
     /// MTP driver state at the snapshot position (CACHE-PERFECT P2b, G3): q, the pending catch-up
     /// pairs (tokens + target h rows) and the target h_nextn of position pos-1 (the draft input).
     /// A restore imports it exactly, so a resumed MTP run has the uninterrupted run's draft state.
@@ -3267,7 +3271,7 @@ impl Engine for OxeEngine {
     fn snapshot(&mut self) -> Result<OxeSnapshot> {
         let pool = &self.pool;
         Ok(OxeSnapshot {
-            rec: self.eng.save_recurrent(),
+            rec: RecurrentPoint::Raw(self.eng.save_recurrent()),
             mtp: self.mtp.as_ref().map(MtpState::of),
             dspark: self.dspark.as_mut().map(|d| d.snapshot(pool)),
             dflash2: self.dflash2.as_mut().map(|d| d.snapshot(pool)),
@@ -3277,11 +3281,28 @@ impl Engine for OxeEngine {
                 .map(NanbeigeSpecDriver::sam_tokens),
         })
     }
+    fn compress_snapshot(&self, s: &mut OxeSnapshot) -> Option<(usize, usize)> {
+        let RecurrentPoint::Raw(rec) = &s.rec else {
+            return None;
+        };
+        if rec.bytes() == 0 || rec.bytes() > crate::cache::Frame::LIMIT - 24 {
+            return None;
+        }
+        let mut bytes = Vec::with_capacity(rec.bytes() + 24);
+        rec.write_to(&mut bytes).ok()?;
+        let f = crate::cache::Frame::pack(&bytes)?;
+        let sizes = f.sizes();
+        s.rec = RecurrentPoint::Packed(f);
+        Some(sizes)
+    }
     fn snapshot_reuse(&mut self, old: OxeSnapshot) -> Result<OxeSnapshot> {
-        let rec = self.eng.save_recurrent_into(old.rec);
+        let RecurrentPoint::Raw(old) = old.rec else {
+            return self.snapshot();
+        };
+        let rec = self.eng.save_recurrent_into(old);
         let pool = &self.pool;
         Ok(OxeSnapshot {
-            rec,
+            rec: RecurrentPoint::Raw(rec),
             mtp: self.mtp.as_ref().map(MtpState::of),
             dspark: self.dspark.as_mut().map(|d| d.snapshot(pool)),
             dflash2: self.dflash2.as_mut().map(|d| d.snapshot(pool)),
@@ -3308,7 +3329,19 @@ impl Engine for OxeEngine {
                 .map_or(0, |d| self.eng.pos() * (d.kv_row_bytes() + 4))
     }
     fn restore(&mut self, s: &OxeSnapshot) -> Result<()> {
-        if s.rec.pos > self.eng.pos() {
+        let decoded;
+        let rec = match &s.rec {
+            RecurrentPoint::Raw(r) => r,
+            RecurrentPoint::Packed(frame) => {
+                decoded = RecurrentSnapshot::read_from(
+                    &mut &frame.decode()?[..],
+                    self.eng.recurrent_lens(),
+                )
+                .map_err(|e| EngineError(e.to_string()))?;
+                &decoded
+            }
+        };
+        if rec.pos > self.eng.pos() {
             return Err(EngineError(
                 "restore of a snapshot ahead of the current position".into(),
             ));
@@ -3317,7 +3350,7 @@ impl Engine for OxeEngine {
         if self.sam_scope.is_some() {
             self.sam_scope_new_turn = true;
         }
-        self.eng.restore_recurrent(&s.rec);
+        self.eng.restore_recurrent(rec);
         self.restore_mtp(s.mtp.as_ref());
         if let Some(d) = &mut self.dspark {
             if let Some(ds) = &s.dspark {
@@ -3355,7 +3388,11 @@ impl Engine for OxeEngine {
             .saturating_add(draft)
     }
     fn snapshot_bytes(s: &OxeSnapshot) -> usize {
-        s.rec.bytes()
+        let bytes = match &s.rec {
+            RecurrentPoint::Raw(r) => r.bytes(),
+            RecurrentPoint::Packed(f) => f.len(),
+        };
+        bytes
             + s.mtp.as_ref().map_or(0, MtpState::bytes)
             + s.dspark.as_ref().map_or(0, DsparkSnapshot::bytes)
             + s.dflash2.as_ref().map_or(0, DsparkSnapshot::bytes)
@@ -3516,7 +3553,10 @@ impl Engine for OxeEngine {
     }
     fn snap_save(&mut self, s: &OxeSnapshot, w: &mut dyn std::io::Write) -> Result<()> {
         let e = |e: std::io::Error| EngineError(format!("save snapshot: {e}"));
-        s.rec.write_to(w).map_err(e)?;
+        match &s.rec {
+            RecurrentPoint::Raw(rec) => rec.write_to(w).map_err(e)?,
+            RecurrentPoint::Packed(f) => w.write_all(&f.decode()?).map_err(e)?,
+        }
         if let Some(m) = &s.mtp {
             w.write_all(&[SNAP_MTP_V2]).map_err(e)?;
             m.write(w).map_err(e)

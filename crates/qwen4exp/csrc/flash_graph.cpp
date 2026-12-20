@@ -15537,7 +15537,8 @@ fg_ctx * fg_ctx_new_kv_paged(fg_model * m, uint32_t n_ctx, int kv_v_q4, const fg
     }
     c->backend = ggml_backend_cpu_init();
 #if defined(__linux__)
-    const char * hybrid = std::getenv("OXE_COHORT_KV_HYBRID");
+    const char * hybrid = std::getenv("OXE_QWEN4_HYBRID_COHORT");
+    if (!hybrid) hybrid = std::getenv("OXE_COHORT_KV_HYBRID");
     if (compact_idx && !c->kv_paged && hybrid && !std::strcmp(hybrid, "1") &&
         c->cohort.allocate(ggml_backend_alloc_ctx_tensors_from_buft_size(
             c->sctx, ggml_backend_get_default_buffer_type(c->backend)))) {

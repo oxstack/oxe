@@ -1,6 +1,10 @@
 #pragma once
 #include <cstdint>
 
+constexpr bool step_async_l0(const char *value) {
+    return !value || (value[0]=='1' && !value[1]);
+}
+
 inline unsigned step_split_layer(bool async, bool table, bool resident) {
     return async && !table ? 1 : resident ? 3 : 40;
 }
