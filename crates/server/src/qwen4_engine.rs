@@ -6877,6 +6877,7 @@ impl Engine for Qwen4Engine {
         self.observe_workspace_sam(&[token]);
     }
     fn set_strict_greedy(&mut self, enabled: bool) {
+        self._model.report_ple_cache();
         self.strict_greedy = enabled;
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         self.ctx.set_metal_strict_greedy(enabled);
@@ -7122,6 +7123,9 @@ impl Engine for Qwen4Engine {
             drop(npu);
             eprintln!("qwen4-npu: released Hexagon FastRPC CDSP sessions");
         }
+        // SIGTERM exits without running destructors. Save only after all
+        // accelerators have been released, with exclusive worker access.
+        self._model.save_ple_cache();
     }
     fn finish_decode(&mut self) {
         if let Some(d) = &mut self.vdraft {
@@ -8960,6 +8964,110 @@ mod tests {
         native.reset();
         native.prefill_quiet(&prompt).unwrap();
         assert!(capture(&native) == rows);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires OXE_MODEL_QWEN4, resident Metal and prewarm"]
+    fn native_metal_progressive_head_bits() {
+        use sha2::{Digest, Sha256};
+        let path = std::env::var_os("OXE_MODEL_QWEN4").unwrap();
+        let mut engine = Qwen4Engine::open_with_mtp(Path::new(&path), 512, 8, 8, 3, &[]).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+        while !engine.use_metal_steps() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "resident steps unavailable"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let mut hash = Sha256::new();
+        let mut record = |row: &[f32]| {
+            for value in row {
+                assert!(value.is_finite());
+                hash.update(value.to_le_bytes());
+            }
+        };
+        record(engine.prefill(&(42..196).collect::<Vec<_>>()).unwrap());
+        let (prefix, checkpoint) = engine.ctx.save_compact().unwrap();
+        let mut ids = vec![196];
+        for _ in 1..8 {
+            let row = engine.prefill(&[*ids.last().unwrap() as u32]).unwrap();
+            record(row);
+            ids.push(crate::sampling::argmax(row) as i32);
+        }
+        let vocab = engine.logits.len();
+        let mut logits = vec![0.; 8 * vocab];
+        let mut hidden = vec![0.; 8 * engine.ctx.h_dim()];
+        let mut copied = vec![0.; vocab];
+        let early = std::env::var("OXE_METAL_HEAD_EARLY_STOP").as_deref() == Ok("1");
+        engine.set_strict_greedy(true);
+        for case in 0..4 {
+            let mut tokens = ids.clone();
+            let mut parents = [-1, 0, 1, 2, 3, 4, 5, 6];
+            let mut mask = 0xff;
+            if case < 2 {
+                tokens[case + 1] = (tokens[case + 1] + 1) % vocab as i32;
+                mask = 3;
+            } else if case == 3 {
+                parents = [-1, 0, 0, 1, 2, 1, 4, 6];
+                tokens = vec![
+                    ids[0],
+                    (ids[1] + 1) % vocab as i32,
+                    ids[1],
+                    300,
+                    ids[2],
+                    400,
+                    ids[3],
+                    ids[4],
+                ];
+                mask = 0xd7;
+            }
+            engine.ctx.load_compact(&prefix, &checkpoint).unwrap();
+            engine
+                .ctx
+                .verify_tree(&tokens, &parents, 8, &mut logits, &mut hidden)
+                .unwrap();
+            record(&logits);
+            engine.ctx.commit_tree(&[0]).unwrap();
+            engine.ctx.load_compact(&prefix, &checkpoint).unwrap();
+            let mut winners = [0; 8];
+            if case == 3 {
+                engine
+                    .ctx
+                    .verify_tree_argmax(&tokens, &parents, 8, &mut winners, &mut hidden)
+                    .unwrap();
+            } else {
+                engine
+                    .ctx
+                    .verify_argmax(&tokens, 8, &mut winners, &mut hidden)
+                    .unwrap();
+            }
+            for (i, (&winner, row)) in winners.iter().zip(logits.chunks_exact(vocab)).enumerate() {
+                let result = engine.ctx.verify_copy_logits_row(i, &mut copied);
+                if early && mask & (1 << i) == 0 {
+                    assert_eq!(winner, -1);
+                    assert!(result.is_err());
+                } else {
+                    result.unwrap();
+                    assert_eq!(winner as u32, crate::sampling::argmax(row));
+                    assert!(copied
+                        .iter()
+                        .zip(row)
+                        .all(|(a, b)| a.to_bits() == b.to_bits()));
+                }
+            }
+            if case == 3 {
+                engine.ctx.commit_tree(&[0, 2, 4, 6, 7]).unwrap();
+            } else {
+                engine
+                    .ctx
+                    .commit(if case == 2 { 8 } else { case + 1 })
+                    .unwrap();
+            }
+            record(engine.prefill(&[4242]).unwrap());
+        }
+        eprintln!("progressive logits sha256={:x}", hash.finalize());
     }
 
     #[cfg(target_os = "macos")]

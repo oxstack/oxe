@@ -8,11 +8,34 @@
 #include <random>
 #include <vector>
 #include "metal_dense.mm"
+#include "../csrc/step_policy.h"
+
+static void check_step_policy() {
+    assert(step_split_layer(true,false,true)==1);
+    assert(step_split_layer(true,false,false)==1);
+    assert(step_split_layer(true,true,true)==3);
+    assert(step_split_layer(false,false,true)==3);
+    assert(step_split_layer(false,false,false)==40);
+    int32_t ids[]={1,2,3,4,5,6,7}, win[]={9,9};
+    assert(!step_tail(7,nullptr,ids,win));
+    win[0]=2;
+    assert(!step_tail(7,nullptr,ids,win));
+    win[1]=3;
+    assert(step_tail(7,nullptr,ids,win)==0x7c);
+    int32_t parents[]={-1,0,0,1,2,1,4};
+    win[0]=3;
+    assert(step_tail(7,parents,ids,win)==0x54);
+    ids[1]=3; // Same ID, earlier sibling wins.
+    assert(!step_tail(7,parents,ids,win));
+    win[1]=6;
+    assert(step_tail(7,parents,ids,win)==0x20);
+}
 
 // Compare journal replay against the direct Metal recurrence, including
 // rejected suffixes. Check exact sparse selection with deliberately tied
 // scores, across the first sparse pool and at maximum supported context.
 int main(int argc,char **argv) {
+    check_step_policy();
     bool full=argc==2 && !strcmp(argv[1],"--full-head");
     @autoreleasepool {
         const char *src=

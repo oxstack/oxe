@@ -401,6 +401,12 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_METAL_QWEN_PREFILL", Kind::Bool01),
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     ("OXE_METAL_QWEN_STEP", Kind::Bool01),
+    ("OXE_METAL_PLE_ASYNC_L0", Kind::Bool01),
+    ("OXE_METAL_HEAD_EARLY_STOP", Kind::Bool01),
+    (
+        "OXE_QWEN4_PLE_PERSIST_CACHE_MB",
+        Kind::Uint(0, u32::MAX as u64),
+    ),
     ("OXE_METAL_QWEN_PLE", Kind::Bool01),
     ("OXE_METAL_STEP_PROFILE", Kind::Bool01),
     ("OXE_METAL_HEAD_AUDIT", Kind::Bool01),

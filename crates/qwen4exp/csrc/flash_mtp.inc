@@ -498,6 +498,7 @@ int fg_verify_candidate_row(const fg_ctx *c, int row, float *dst) {
 
 int fg_verify_copy_row(const fg_ctx * c, int row_idx, float * dst) {
     if (!c || !dst || row_idx < 0 || row_idx >= c->last_verify_n) return -1;
+    if (row_idx < 32 && (c->skipped_head & (1u << row_idx))) return -1;
     if (c->fused_am.logits_skipped) {
         const ggml_tensor * w = c->fused_am.last_w;
         const int64_t K = c->fused_am.last_k;
