@@ -119,11 +119,8 @@ fn build_version() -> &'static str {
 #[cfg(test)]
 use server::cpu_pools::default_oxe_cpu_pools_from;
 
-/// Default `(dec_t1, verify_threads, prefill_threads)` for `--engine qwen4`:
-/// - Keeps barrier-sensitive single-token `T=1` decode at `dec_t1` (`6` on 8c, `8` on 12c / 12-Prime X2 Elite).
-/// - Empirically verified across 8c Purwa and 12c Snapdragon X Elite:
-///   - On 8c Purwa, unclamping `verify_threads` from `6` -> `8` boosts edit/code verify by `+33%..+38%`.
-///   - On 12c X Elite, keep both verify and prefill at eight to avoid spin-barrier contention.
+/// Keep narrow decode on up to eight CPUs and use the full performance
+/// cluster for verification and prefill.
 #[cfg(any(test, feature = "flash"))]
 fn default_qwen4_thread_tiers_from(
     total_cpus: usize,
@@ -142,17 +139,15 @@ fn default_qwen4_thread_tiers_from(
             }
         }
     }
-    let dec = total_cpus.saturating_sub(2).clamp(4, 8);
-    let batch = if total_cpus >= 10 {
-        (total_cpus - 4).clamp(8, 12)
+    let batch = total_cpus.clamp(1, 64);
+    let dec = if batch > 8 {
+        8
     } else {
-        total_cpus
+        batch.saturating_sub(2).max(4).min(batch)
     };
     (dec, batch, batch)
 }
 
-/// Default `(decode_threads, batch_threads)` for `--engine qwen4` using Prime-core capacity data
-/// when heterogeneous, preserving X1 Elite (`8` / `8`) and X Plus (`6` / `8`) defaults.
 #[cfg(any(test, feature = "flash"))]
 fn default_qwen4_threads_from(
     total_cpus: usize,
@@ -160,6 +155,23 @@ fn default_qwen4_threads_from(
 ) -> (usize, usize) {
     let (dec, _verify, prefill) = default_qwen4_thread_tiers_from(total_cpus, sysfs_cpu_root);
     (dec, prefill)
+}
+
+#[cfg(any(test, feature = "flash"))]
+fn qwen4_thread_settings(
+    defaults: (usize, usize),
+    cli_decode: Option<usize>,
+    cli_batch: Option<usize>,
+    env: impl Fn(&str) -> Option<usize>,
+) -> (usize, usize) {
+    let pin = env("OXE_QWEN4_THREADS").or_else(|| env("OXE_THREADS"));
+    let wide = cli_batch.or(pin).unwrap_or(defaults.1);
+    let decode = cli_decode.or(pin).unwrap_or_else(|| {
+        env("OXE_QWEN4_DECODE_THREADS")
+            .unwrap_or(defaults.0)
+            .min(wide)
+    });
+    (decode, wide)
 }
 
 /// Set NPU runtime environment defaults only when the user has not overridden them.
@@ -1806,18 +1818,18 @@ fn main() {
             let cpus = std::thread::available_parallelism()
                 .map(|n| n.get())
                 .unwrap_or(8);
-            let (default_qwen4_dec, default_qwen4_batch) =
-                default_qwen4_threads_from(cpus, std::path::Path::new("/sys/devices/system/cpu"));
-            let qwen4_threads = if flash_threads_set {
-                flash_threads
-            } else {
-                default_qwen4_dec
-            };
-            let qwen4_threads_batch = if flash_threads_batch_set {
-                flash_threads_batch
-            } else {
-                default_qwen4_batch
-            };
+            let (qwen4_threads, qwen4_threads_batch) = qwen4_thread_settings(
+                default_qwen4_threads_from(cpus, std::path::Path::new("/sys/devices/system/cpu")),
+                flash_threads_set.then_some(flash_threads),
+                flash_threads_batch_set.then_some(flash_threads_batch),
+                |key| {
+                    std::env::var(key)
+                        .ok()?
+                        .parse()
+                        .ok()
+                        .filter(|n| (1..=64).contains(n))
+                },
+            );
             let qwen4_npu_auto = oxe_npu_prefill
                 .as_deref()
                 .is_some_and(|m| m.eq_ignore_ascii_case("auto"));
@@ -2729,15 +2741,30 @@ mod default_pool_tests {
     }
 
     #[test]
-    fn qwen4_thread_tiers_leave_headroom_on_x_elite() {
+    fn qwen4_thread_tiers_and_pins() {
         use super::default_qwen4_thread_tiers_from;
 
         let empty =
             std::env::temp_dir().join(format!("oxe-v0515-qwen4-tiers-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&empty);
-        // 8-core homogeneous host (X Plus): dec=6, verify=8 (T>=4), prefill=8.
+        // 8-core homogeneous host (X Plus): dec=6, verify=8 (T>=3), prefill=8.
         assert_eq!(default_qwen4_thread_tiers_from(8, &empty), (6, 8, 8));
-        // 12-core homogeneous host (X1 Elite): leave four cores free.
-        assert_eq!(default_qwen4_thread_tiers_from(12, &empty), (8, 8, 8));
+        // 12-core homogeneous host (X1 Elite): use all cores for wide graphs.
+        assert_eq!(default_qwen4_thread_tiers_from(12, &empty), (8, 12, 12));
+        let settings = |decode, batch, env: &[(&str, usize)]| {
+            super::qwen4_thread_settings((8, 12), decode, batch, |key| {
+                env.iter().find(|e| e.0 == key).map(|e| e.1)
+            })
+        };
+        let pins = [
+            ("OXE_QWEN4_DECODE_THREADS", 5),
+            ("OXE_THREADS", 9),
+            ("OXE_QWEN4_THREADS", 10),
+        ];
+        assert_eq!(settings(None, None, &pins[..1]), (5, 12));
+        assert_eq!(settings(None, None, &pins[..2]), (9, 9));
+        assert_eq!(settings(None, None, &pins), (10, 10));
+        assert_eq!(settings(Some(3), Some(7), &pins), (3, 7));
+        assert_eq!(settings(None, Some(4), &pins[..1]), (4, 4));
     }
 }

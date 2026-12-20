@@ -320,7 +320,7 @@ impl Qwen4ForestBatch {
             ctx.verify_tree(
                 &tree.tokens,
                 &tree.parents,
-                self.engine.threads_verify,
+                qwen4exp::graph::active_threads(n, self.engine.threads, self.engine.threads_verify),
                 &mut self.logits,
                 &mut self.hidden,
             )

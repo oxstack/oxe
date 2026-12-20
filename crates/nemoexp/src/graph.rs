@@ -1724,6 +1724,8 @@ fn route_into(
 }
 
 fn merge_mixer(stats: &mut Stats, timing: &Stats) {
+    stats.hmx_dsa += timing.hmx_dsa;
+    stats.hmx_dsa_dsp_us += timing.hmx_dsa_dsp_us;
     stats.hmx_dsp_ns += timing.hmx_dsp_ns;
     stats.hmx_marshal_ns += timing.hmx_marshal_ns;
     stats.shared_ffn_ns += timing.shared_ffn_ns;
@@ -1741,6 +1743,24 @@ fn merge_mixer(stats: &mut Stats, timing: &Stats) {
     stats.dsa_convert_ns += timing.dsa_convert_ns;
     stats.dsa_score_ns += timing.dsa_score_ns;
     stats.dsa_index_ns += timing.dsa_index_ns;
+}
+
+#[test]
+fn merge_mixer_accumulates_hmx_dsa() {
+    let timing = Stats {
+        hmx_dsa: std::time::Duration::from_millis(350),
+        hmx_dsa_dsp_us: 345_706,
+        ..Stats::default()
+    };
+    let mut total = Stats::default();
+    for _ in 0..2 {
+        merge_mixer(&mut total, &timing);
+    }
+    assert_eq!(total.hmx_dsa, timing.hmx_dsa * 2);
+    assert_eq!(total.hmx_dsa_dsp_us, 691_412);
+    assert!(total
+        .to_string()
+        .contains("hmx_dsa_ms=700.000000 hmx_dsa_dsp_ms=691.412"));
 }
 
 #[derive(Default)]

@@ -19995,7 +19995,8 @@ int fg_selftest_fuse_barrier(void) {
 //   - Pass 1 (vmode=2, fresh p0=0, nt=131 -> n_a=64, n_b=67): all 131 h_all rows + logits + states
 //   - Pass 2 (vmode=0, non-fresh p0=131 [p0%4==3], nt=137 -> n_a=64, n_b=73): logits + argmax + states
 //   - Pass 3 (vmode=0, non-fresh p0=268, nt=161 -> n_a=64, n_b=97, total 429 > 256): logits + argmax
-static int synthetic_graph(int nth, float * solo, float * packed, int multi_fuse = 63) {
+static int synthetic_graph(int nth, float * solo, float * packed, int multi_fuse = 63,
+                           fg_ex_pool_run_fn pool = nullptr, void * pool_ud = nullptr) {
     if (nth < 1) nth = 1;
     // Synthetic 8-layer Qwen4-shaped model: L0 GDN, L1 GDN+PLE, L2 GDN, L3 QSA, L4-6 GDN, L7 QSA.
     constexpr ModelShape S{64, 8, 4, 16, 4, 64, 16, 16, 262144};
@@ -20456,6 +20457,49 @@ static int synthetic_graph(int nth, float * solo, float * packed, int multi_fuse
             npu->bar.wait(call->nth);
         }
     };
+
+    if (pool) {
+        MockNpu experts{m};
+        fg_options opts{};
+        opts.rs_view = opts.batch_min_tokens = opts.executor = 1;
+        opts.fuse = 63;
+        auto * fixed = fg_ctx_new(m, N_CTX);
+        auto * adaptive = fg_ctx_new(m, N_CTX);
+        for (auto * ctx : {fixed, adaptive}) {
+            fg_ctx_set_options(ctx, &opts);
+            fg_ctx_set_expert_fn(ctx, mock_expert_cb, &experts);
+            fg_ctx_set_ex_pool_fn(ctx, pool, pool_ud);
+        }
+        // Keep separate KV histories across prefill, plain decode, narrow
+        // verification, MTP-3 and SAM-16/24. Replay after partial commits.
+        int rc = 0;
+        int32_t tokens[288];
+        for (int i = 0; i < 288; ++i) tokens[i] = (37 * i + 11) % VOC_TOK;
+        for (int width : {288, 1, 2, 3, 1, 16, 1, 24, 1}) {
+            const bool verify = width > 1 && width <= FG_GRAPH_SLOTS;
+            const size_t count = (verify ? width : 1) * N_VOCAB;
+            std::vector<float> a(count, NAN), b(count, NAN);
+            auto step = [&](fg_ctx * ctx, int threads, float * out) {
+                if (!verify) return fg_decode(ctx, tokens, width, threads, out, nullptr);
+                if (fg_verify(ctx, tokens, width, threads, out, nullptr)) return -1;
+                return fg_commit(ctx, width - 1);
+            };
+            if (step(fixed, nth, a.data()) || step(adaptive, width <= 2 ? 2 : 4, b.data()) ||
+                !std::all_of(a.begin(), a.end(), [](float x) { return std::isfinite(x); }) ||
+                std::memcmp(a.data(), b.data(), count * sizeof(float))) rc = width;
+            for (size_t i = 0; i < count; i += N_VOCAB) {
+                auto winner = [i](const auto & v) {
+                    return std::max_element(v.begin() + i, v.begin() + i + N_VOCAB) - v.begin();
+                };
+                if (winner(a) != winner(b)) rc = width;
+            }
+            if (rc) break;
+        }
+        fg_ctx_free(fixed);
+        fg_ctx_free(adaptive);
+        fg_model_free(m);
+        return rc;
+    }
 
     if (solo) {
         // A staggered arrival after the first and second decode ticks.
@@ -21224,6 +21268,12 @@ static int synthetic_graph(int nth, float * solo, float * packed, int multi_fuse
     fg_ctx_free(ctx_chain);
     fg_model_free(m);
     return ok ? 0 : 1;
+}
+
+int fg_selftest_adaptive_threads(fg_ex_pool_run_fn fn, void * pool_ud) {
+    if (!fn) return -1;
+    const int rc = synthetic_graph(4, nullptr, nullptr, 63, fn, pool_ud);
+    return rc ? rc : synthetic_graph(2, nullptr, nullptr, 63, fn, pool_ud);
 }
 
 int fg_selftest_dual_microbatch(int nth) { return synthetic_graph(nth, nullptr, nullptr); }

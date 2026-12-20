@@ -316,6 +316,7 @@ int fg_quantize_test_rows(int32_t ggml_ty, const float * src, void * dst, int64_
 int fg_selftest_ple_gather(int32_t ggml_ty, int64_t ne0, int64_t n_rows_total, const void * weight_data,
                            const int32_t * row_ids, int64_t n_lookup, int nth,
                            fg_ple_io_fn ple_fn, void * ple_ud);
+int fg_selftest_adaptive_threads(fg_ex_pool_run_fn fn, void * pool_ud);
 int fg_selftest_multi(int nth, float * solo, float * packed, size_t capacity);
 int fg_selftest_dual_microbatch(int nth);
 int fg_selftest_hc_norm_inject(int nth);
@@ -328,6 +329,8 @@ int fg_decode_argmax(fg_ctx * c, int32_t token, int n_threads, float * fallback,
 int fg_decode(fg_ctx * c, const int32_t * tokens, int n_tokens, int n_threads, float * logits, const fg_dump * dump);
 
 // Speculative tree verification & batched top-K MTP drafting (flash_mtp.inc)
+int fg_verify(fg_ctx * c, const int32_t * tokens, int n, int n_threads, float * logits_all, float * h_all);
+int fg_commit(fg_ctx * c, int m);
 int fg_verify_tree(fg_ctx * c, const int32_t * tokens, const int32_t * parents, int n, int n_threads, float * logits_all, float * h_all);
 int fg_verify_legal(fg_ctx * c, const int32_t * tokens, const int32_t * parents, int n, int nth, float * scores, size_t count);
 int fg_verify_tree_argmax(fg_ctx * c, const int32_t * tokens, const int32_t * parents, int n, int n_threads, int32_t * argmax_out, float * h_all);
