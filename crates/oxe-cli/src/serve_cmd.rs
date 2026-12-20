@@ -2353,6 +2353,8 @@ impl Host {
             "OXE_NEMO_GDP_PREFIX",
             "OXE_NEMO_MTP_MAX_DEPTH",
             "OXE_NEMO_ATTN_PREFETCH",
+            "OXE_NEMO_ORACLE_PREFETCH",
+            "OXE_NEMO_ORACLE_HORIZON",
             "OXE_QWEN4_ATTN_PREFETCH",
             "OXE_NEMO_EXPERT_OVERLAP",
             "OXE_NEMO_MTP_SLOTS",
@@ -4052,6 +4054,8 @@ margin_bytes = 1
             ("OXE_NEMO_HMX_WIDE_KBLK", "1"),
             ("OXE_NEMO_HMX_2PASS", "1"),
             ("OXE_NEMO_MIXER_TILE", "1024"),
+            ("OXE_NEMO_ORACLE_PREFETCH", "auto"),
+            ("OXE_NEMO_ORACLE_HORIZON", "3"),
         ]);
         let host = super::Host::with_child_env(long_context_config(), None, |key| {
             ambient.get(key).map(|value| value.to_string())

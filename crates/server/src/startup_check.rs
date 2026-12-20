@@ -294,6 +294,11 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_NEMO_PREFILL_BATCH", Kind::Uint(8, 4096)),
     ("OXE_NEMO_ATTN_PREFETCH", Kind::Word(&["auto", "on", "off"])),
     (
+        "OXE_NEMO_ORACLE_PREFETCH",
+        Kind::Word(&["auto", "on", "off"]),
+    ),
+    ("OXE_NEMO_ORACLE_HORIZON", Kind::Uint(1, 4)),
+    (
         "OXE_QWEN4_ATTN_PREFETCH",
         Kind::Word(&["auto", "on", "off"]),
     ),
@@ -953,6 +958,32 @@ fn qwen4_stq_mode() {
         assert!(report.errors.is_empty() && report.warnings.is_empty());
     }
     assert_eq!(check("yes").errors.len(), 1);
+}
+
+#[test]
+fn nano_oracle_prefetch_settings() {
+    for mode in ["", "off", "auto", "on", " AUTO ", " On "] {
+        let report = check_env(&[("OXE_NEMO_ORACLE_PREFETCH".into(), mode.into())]);
+        assert!(report.errors.is_empty() && report.warnings.is_empty());
+    }
+    assert_eq!(
+        check_env(&[("OXE_NEMO_ORACLE_PREFETCH".into(), "maybe".into())])
+            .errors
+            .len(),
+        1
+    );
+    for horizon in ["", "1", "2", "3", "4", " 2 "] {
+        let report = check_env(&[("OXE_NEMO_ORACLE_HORIZON".into(), horizon.into())]);
+        assert!(report.errors.is_empty() && report.warnings.is_empty());
+    }
+    for bad in ["0", "5", "abc", "0x2"] {
+        assert_eq!(
+            check_env(&[("OXE_NEMO_ORACLE_HORIZON".into(), bad.into())])
+                .errors
+                .len(),
+            1
+        );
+    }
 }
 
 #[test]

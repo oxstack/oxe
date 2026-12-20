@@ -516,6 +516,10 @@ impl NemoSession {
             .take(40)
             .map(|(_, w)| w.experts.len())
             .sum();
+        let oracle_mode = crate::oracle::parse_mode(std::env::var("OXE_NEMO_ORACLE_PREFETCH"))?;
+        let oracle_horizon =
+            crate::oracle::parse_horizon(std::env::var("OXE_NEMO_ORACLE_HORIZON"))?;
+        cache.configure_oracle(oracle_mode, oracle_horizon, &plan.blocks)?;
         #[cfg(feature = "npu-prefill")]
         let mut plan = plan;
         #[cfg(feature = "npu-prefill")]
@@ -1018,6 +1022,27 @@ impl NemoSession {
                 stats.push_str(&format!(
                     " stq_routes={} stq_misses={}",
                     self.graph.stats.stq_routes, self.graph.stats.stq_misses
+                ));
+            }
+            let evicted =
+                self.graph.stats.oracle_evicted_unused + arena.cache.oracle_peek_evicted();
+            if arena.cache.oracle_enabled()
+                || self.graph.stats.oracle_enqueued > 0
+                || self.graph.stats.oracle_hits > 0
+                || evicted > 0
+            {
+                let rate = if self.graph.stats.oracle_enqueued == 0 {
+                    0.0
+                } else {
+                    100.0 * self.graph.stats.oracle_hits as f64
+                        / self.graph.stats.oracle_enqueued as f64
+                };
+                stats.push_str(&format!(
+                    " oracle_enqueued={} oracle_hits={} oracle_evicted_unused={} oracle_hit_rate={:.2}%",
+                    self.graph.stats.oracle_enqueued,
+                    self.graph.stats.oracle_hits,
+                    evicted,
+                    rate
                 ));
             }
         }

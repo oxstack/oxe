@@ -972,6 +972,13 @@ impl Store {
         }
     }
 
+    pub(crate) fn is_resident(&self, block: usize, id: usize) -> bool {
+        self.entries
+            .get(block * NANO.experts + id)
+            .and_then(|e| e.as_ref())
+            .is_some_and(|e| e.resident.is_some())
+    }
+
     // Advisory only. Never advance CLOCK or publish unverified records.
     pub(crate) fn advise(&self, block: usize, ids: &[usize]) -> u64 {
         #[cfg(target_os = "linux")]
