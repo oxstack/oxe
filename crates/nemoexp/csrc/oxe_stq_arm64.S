@@ -47,7 +47,9 @@
 .endif
     sli \prev\().16b,\cur\().16b,#1
     tbl v31.16b,{v24.16b},\prev\().16b
-.if \m == 0
+.if \m == -1
+    wide_add \lane
+.elseif \m == 0
     sparse_add \lane
 .else
     sdot v16.4s,v31.16b,v0.4b[\lane]
@@ -174,16 +176,17 @@ oxe_stq_\m\()_\rate:
 .endif
 .endm
 
-.macro sparse rate
-.p2align 4
-.global oxe_stq_column_\rate
-oxe_stq_column_\rate:
-    ldr q24,[x3]
+.macro column_tiles wide,rate
     movi v29.16b,#3
     movi v30.16b,#4
 2:
     ldr h5,[x0],#2
     fcvt s5,h5
+.if \wide
+    // One factor per row for all eight trellis steps in this tile.
+    fmul v10.4s,v8.4s,v5.s[0]
+    fmul v11.4s,v9.4s,v5.s[0]
+.endif
     movi v27.16b,#0
 .if \rate == 5
     ldr d26,[x0,#32]
@@ -194,14 +197,22 @@ oxe_stq_column_\rate:
 .endif
 .irp off,0,16
     ldr q25,[x0,#\off]
-    step 0,\rate,0,(\off/4+0),v27,v28
-    step 0,\rate,1,(\off/4+1),v28,v27
-    step 0,\rate,2,(\off/4+2),v27,v28
-    step 0,\rate,3,(\off/4+3),v28,v27
+    step -\wide,\rate,0,(\off/4+0),v27,v28
+    step -\wide,\rate,1,(\off/4+1),v28,v27
+    step -\wide,\rate,2,(\off/4+2),v27,v28
+    step -\wide,\rate,3,(\off/4+3),v28,v27
 .endr
     add x0,x0,#(8*\rate)
     subs x6,x6,#1
     b.ne 2b
+.endm
+
+.macro sparse rate
+.p2align 4
+.global oxe_stq_column_\rate
+oxe_stq_column_\rate:
+    ldr q24,[x3]
+    column_tiles 0,\rate
     ret
 .endm
 .irp rate,4,5,6

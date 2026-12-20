@@ -78,12 +78,13 @@ mod arm {
         usize,
     );
     macro_rules! columns {
-        ($($name:ident),*)=>{
+        ($table:ident, $($name:ident),*)=>{
             unsafe extern "C" {$(fn $name(w:*const u8,offsets:*const usize,y:*mut f32,lut:*const i8,h:*const f32,n:usize,tiles:usize);)*}
-            pub(super) const TABLE:[Column;3]=[$($name),*];
+            pub(super) const $table:[Column;3]=[$($name),*];
         }
     }
-    columns!(oxe_stq_column_4, oxe_stq_column_5, oxe_stq_column_6);
+    columns!(TABLE, oxe_stq_column_4, oxe_stq_column_5, oxe_stq_column_6);
+    columns!(WIDE, oxe_stq_wide_4, oxe_stq_wide_5, oxe_stq_wide_6);
 }
 
 pub(super) fn project(rate: Rate, w: &[u8], h: &[f32], out: &mut [f32]) -> u64 {
@@ -92,6 +93,14 @@ pub(super) fn project(rate: Rate, w: &[u8], h: &[f32], out: &mut [f32]) -> u64 {
     assert!(h.len().is_multiple_of(NANO.hidden) && h.len() <= 8 * NANO.hidden);
     assert_eq!(out.len(), h.len() / NANO.hidden * NANO.latent);
     out.fill(0.);
+    // Select once per panel. The unrolled stores favor aligned rows,
+    // and narrow panels cannot reliably amortize the register setup.
+    #[cfg(all(nemo_asm, not(feature = "portable-stq")))]
+    let column = if h.len() >= 4 * NANO.hidden && out.as_ptr().cast::<u128>().is_aligned() {
+        arm::WIDE[rate as usize - 4]
+    } else {
+        arm::TABLE[rate as usize - 4]
+    };
     let mut active = 0;
     let mut offsets = [0; 8];
     let mut values = [0.; 8];
@@ -111,9 +120,9 @@ pub(super) fn project(rate: Rate, w: &[u8], h: &[f32], out: &mut [f32]) -> u64 {
         let col = &w[c * stride..][..stride];
         #[cfg(all(nemo_asm, not(feature = "portable-stq")))]
         // SAFETY: a complete column, 1..=8 offsets to full output rows,
-        // matching coefficients and a 16-entry table live through the call.
+        // both arrays initialized to eight entries, and a live 16-entry LUT.
         unsafe {
-            arm::TABLE[rate as usize - 4](
+            column(
                 col.as_ptr(),
                 offsets.as_ptr(),
                 out.as_mut_ptr(),
@@ -140,13 +149,14 @@ fn column_parity() {
         seed
     };
     for rate in [Rate::Two, Rate::TwoAndHalf, Rate::Three] {
-        let mut col = vec![0; 6 * (rate.bytes() + 2)];
+        let mut col = vec![0; 1 + 6 * (rate.bytes() + 2)];
         let mut out = vec![0.; 8 * NANO.latent];
         let mut expected = out.clone();
-        for case in 0..30000 {
+        for case in 0..60000 {
+            let table = if case < 30000 { arm::TABLE } else { arm::WIDE };
             let n = case % 8 + 1;
-            let tiles = 6;
-            let col = &mut col[..tiles * (rate.bytes() + 2)];
+            let tiles = if case < 30000 { 6 } else { 1 + case / 8 % 6 };
+            let col = &mut col[1..][..tiles * (rate.bytes() + 2)];
             for w in col.chunks_exact_mut(rate.bytes() + 2) {
                 for b in &mut w[2..] {
                     *b = rand() as u8;
@@ -157,7 +167,12 @@ fn column_parity() {
             }
             let offsets: [usize; 8] =
                 std::array::from_fn(|i| ((i * 3 + case) % 8) * NANO.latent * 4);
-            let values: [f32; 8] = std::array::from_fn(|_| rand() as f32 / 1e9);
+            let values: [f32; 8] = std::array::from_fn(|i| match (case / 48 + i) % 16 {
+                0 => -0.0,
+                1 => 0.0,
+                2 => f32::from_bits(1),
+                _ => rand() as f32 / 1e9,
+            });
             for &offset in &offsets[..n] {
                 let range = offset / 4..offset / 4 + tiles * 128;
                 out[range.clone()].fill(rand() as i32 as f32 / 1e8);
@@ -166,7 +181,7 @@ fn column_parity() {
             reference(rate, col, &offsets[..n], &values[..n], &mut expected);
             // SAFETY: offsets select distinct full rows and col holds tiles complete records.
             unsafe {
-                arm::TABLE[rate as usize - 4](
+                table[rate as usize - 4](
                     col.as_ptr(),
                     offsets.as_ptr(),
                     out.as_mut_ptr(),
@@ -181,6 +196,30 @@ fn column_parity() {
                 bytemuck::cast_slice::<_, u32>(&expected),
                 "{rate:?} {case}"
             );
+        }
+    }
+}
+
+#[test]
+fn empty_and_partial_panels() {
+    let rate = Rate::Two;
+    let mut w = vec![0; NANO.hidden * (NANO.latent / 128) * (2 + rate.bytes())];
+    w[..2].copy_from_slice(&f16::ONE.to_le_bytes());
+    for rows in 1..=8 {
+        let mut h = vec![-0.; rows * NANO.hidden];
+        for start in 0..2 {
+            let mut dst = vec![42.; start + rows * NANO.latent];
+            let out = &mut dst[start..];
+            assert_eq!(project(rate, &w, &h, out), h.len() as u64);
+            assert!(out.iter().all(|v| v.to_bits() == 0));
+            let last = (rows - 1) * NANO.hidden;
+            h[last] = 1.;
+            assert_eq!(project(rate, &w, &h, out), h.len() as u64 - 1);
+            let base = (rows - 1) * NANO.latent;
+            assert!(out[..base].iter().all(|v| v.to_bits() == 0));
+            assert_eq!(out[base..base + 128], [-90.; 128]);
+            assert!(out[base + 128..].iter().all(|v| v.to_bits() == 0));
+            h[last] = -0.;
         }
     }
 }
