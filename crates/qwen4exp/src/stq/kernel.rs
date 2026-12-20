@@ -82,16 +82,31 @@ mod arm {
             unsafe extern "C" {
                 $(fn $name(w: *const u8, x: *const i8, y: *mut f32, l: *const i8,f:*const f32,n:usize);)*
             }
-            pub(super) const ROWS: [Rows; 9] = [$($name),*];
+            pub(super) const ROWS: [Rows; 24] = [$($name),*];
         };
     }
     row_symbols!(
         oxe_qwen4_rows_1_4,
         oxe_qwen4_rows_1_5,
         oxe_qwen4_rows_1_6,
+        oxe_qwen4_rows_2_4,
+        oxe_qwen4_rows_2_5,
+        oxe_qwen4_rows_2_6,
+        oxe_qwen4_rows_3_4,
+        oxe_qwen4_rows_3_5,
+        oxe_qwen4_rows_3_6,
         oxe_qwen4_rows_4_4,
         oxe_qwen4_rows_4_5,
         oxe_qwen4_rows_4_6,
+        oxe_qwen4_rows_5_4,
+        oxe_qwen4_rows_5_5,
+        oxe_qwen4_rows_5_6,
+        oxe_qwen4_rows_6_4,
+        oxe_qwen4_rows_6_5,
+        oxe_qwen4_rows_6_6,
+        oxe_qwen4_rows_7_4,
+        oxe_qwen4_rows_7_5,
+        oxe_qwen4_rows_7_6,
         oxe_qwen4_rows_8_4,
         oxe_qwen4_rows_8_5,
         oxe_qwen4_rows_8_6
@@ -162,9 +177,9 @@ pub(super) fn rows<const M: usize>(
     out: &mut [[f32; 4]; M],
 ) {
     let tiles = w.len() / rate.tile();
-    assert!(matches!(M, 1 | 4 | 8) && matches!(tiles, 4 | 16));
+    assert!((1..=8).contains(&M) && matches!(tiles, 4 | 16));
     assert!(q.len() >= tiles * 4 * M && factors.len() >= tiles * 4 * M);
-    let kernel = arm::ROWS[M / 4 * 3 + rate as usize - 4];
+    let kernel = arm::ROWS[(M - 1) * 3 + rate as usize - 4];
     // SAFETY: complete four-row group, four M-wide Q8 blocks per tile,
     // matched scale arrays and M output vectors. Caller checked dotprod.
     unsafe {
