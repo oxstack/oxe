@@ -590,19 +590,9 @@ kernel void step_indices(device const float4 *q,device const half4 *k,device uin
     above=simd_sum(above);
     if(tid%32==0) totals[tid/32]=above;
     threadgroup_barrier(mem_flags::mem_device|mem_flags::mem_threadgroup);
-    if(!tid) {
-        uint ties=512;
-        for(uint j=0;j<8;++j) ties-=totals[j];
-        uint count=0;
-        for(uint i=0;i<n && count<512;++i) {
-            if(scores[i]>threshold || (scores[i]==threshold && ties)) {
-                if(scores[i]==threshold) --ties;
-                scores[count++]=i;
-            }
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_device|mem_flags::mem_threadgroup);
-    for(uint i=tid;i<2048;i+=256) mask[i]=path->physical(base,scores[i/4]*4+i%4);
+    threadgroup uint selected[512];
+    select_pools(scores,n,threshold,totals,selected,tid);
+    for(uint i=tid;i<2048;i+=256) mask[i]=path->physical(base,selected[i/4]*4+i%4);
     if(tid<ntail) mask[2048+tid]=path->physical(base,n*4+tid);
 }
 

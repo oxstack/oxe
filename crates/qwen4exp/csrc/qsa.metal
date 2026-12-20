@@ -63,10 +63,14 @@ kernel void qsa(device const float *q, device const QsaInput *k, device const Qs
         subtotal+=simd_shuffle_xor(subtotal,1);
         subtotal+=simd_shuffle_xor(subtotal,8);
         mass=mass*factor+subtotal;
+        // All 32 value fragments visit the same four selected rows.
+        // Resolve the sparse mask once, including the partial last tile.
+        uint indices[4];
+        for (uint j=0;j<4;++j) indices[j]=mask[min(base+j*8+r,count-1)]*shape.y;
         for (uint i=0;i<32;++i) {
             auto acc = make_filled_simdgroup_matrix<float,8,8>(0.f);
             for (uint j=0;j<4;++j) {
-                auto a=v+mask[min(base+j*8+r,count-1)]*shape.y+i/4;
+                auto a=v+indices[j]+i/4;
                 uint d=i%4*8+c;
                 simdgroup_half8x8 value;
                 value.thread_elements()[0]=qsa_read(a,0,d);
