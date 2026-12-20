@@ -71,6 +71,7 @@ static __attribute__((noinline)) int op_q4k_probe(const struct oxn_cmd *c, struc
         return fail(r, OXN_E_RES_NOT_HELD, 1);
     }
     uint64_t start = HAP_perf_get_pcycles(), hmx = 0, hvx = 0;
+    g.vdraft_loaded = 0; g.vdraft_crc = 0;
     *(uint32_t *)(v + 99328) = lanes;
     for (uint32_t i = 0; i < rows; ++i)
     for (uint32_t j = 0; j < cols; ++j)

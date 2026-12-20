@@ -132,6 +132,8 @@ impl Drafter {
         op: impl FnOnce(&mut NpuCtx, &mut History) -> Result<T> + Send,
     ) -> Result<T> {
         let run = |ctx: &mut NpuCtx, epoch: u64| -> Result<T> {
+            // Keep OXN_OP_STREAM active so OXN_OP_VTCM_DRAFT steps ride the ~0.6 us doorbell ring.
+            ctx.prefill_stream(true);
             let mut h = self.history.lock().map_err(|_| "draft history poisoned")?;
             // Hold the same admission through LOAD and all dependent commands.
             // Probing an evicted bank would permanently fail the physical device.

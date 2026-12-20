@@ -2160,6 +2160,7 @@ impl NemoSession {
                 Ok((rows, h))
             });
         let union = self.graph.stats.verify_union.take().unwrap();
+        let delta_misses = self.graph.stats.decode_misses - misses;
         let (mut rows, h) = match verified {
             Ok(v) => v,
             Err(e) => {
@@ -2173,7 +2174,7 @@ impl NemoSession {
         }
         let stats = &mut self.graph.stats;
         let mtp = mtp.min(t.len() - 1);
-        stats.record_verify(t.len(), union, stats.decode_misses - misses);
+        stats.record_verify(t.len(), union, delta_misses);
         let mut rejected = None;
         let keep = 1 + t[1..]
             .iter()
@@ -2259,6 +2260,7 @@ impl NemoSession {
         }
         self.control
             .observe(t.len(), verify_ms, &confidence[..mtp], (keep - 1).min(mtp));
+        self.control.observe_residency(delta_misses, union);
         #[cfg(feature = "npu-prefill")]
         if let Some(edges) = &mut self.pending_edges {
             for ((edge, &seed), row) in edges.iter_mut().zip(&t[..keep]).zip(&rows) {
@@ -2463,5 +2465,40 @@ fn coarse2_greedy_and_seeded_sampled_match_plain() {
             assert!(spec.bank == plain.bank);
         }
         assert!(!sampled || rewinds > 0);
+    }
+}
+
+#[cfg(all(test, feature = "testkit"))]
+#[test]
+fn resident_m2_floor_matches_plain_losslessly() {
+    let bits = |row: &Row| row.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+    let mut plain = mini::mini_engine();
+    let mut spec = mini::mini_engine();
+    let prompt = [1, 3, 4, 6];
+    let target = plain.prefill(&prompt).unwrap();
+    assert_eq!(bits(&target), bits(&spec.prefill(&prompt).unwrap()));
+    let mut token = winner(&target);
+
+    // Prime the controller so resident M=2 floor stays active during hard-prose streaks.
+    spec.control.observe(1, 50., &[], 0);
+    spec.control.observe_residency(0, 400);
+    for i in 0..20 {
+        spec.control.attempt(0, 4., i == 0);
+        spec.control.observe(2, 56., &[0.6], usize::from(i < 11));
+    }
+    spec.draft_conf = Some(0.);
+    assert!(spec.control.keep_m2_floor());
+    assert_eq!(spec.control.next(3, 3), 1);
+
+    for _ in 0..6 {
+        let (extra, rows) = spec.burst(token, &[], 3).unwrap();
+        assert!(!rows.is_empty() && extra.len() <= 3);
+        for row in &rows {
+            let reference = plain.decode(token).unwrap();
+            assert_eq!(bits(row), bits(&reference));
+            token = winner(&reference);
+        }
+        assert_eq!(spec.tokens(), plain.tokens());
+        assert!(spec.bank == plain.bank);
     }
 }

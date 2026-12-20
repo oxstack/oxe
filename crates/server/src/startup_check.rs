@@ -328,6 +328,7 @@ const KNOWN: &[(&str, Kind)] = &[
         "OXE_QWEN4_ATTN_PREFETCH",
         Kind::Word(&["auto", "on", "off"]),
     ),
+    ("OXE_QWEN4_VERIFY_HMX", Kind::Word(&["off", "auto", "on"])),
     (
         "OXE_NEMO_EXPERT_OVERLAP",
         Kind::Word(&["0", "1", "auto", "true", "false", "on", "off"]),

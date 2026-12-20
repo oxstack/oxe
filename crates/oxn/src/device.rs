@@ -71,6 +71,32 @@ extern "C" {
         out: *mut f64,
     ) -> c_int;
     fn oxn_host_prefill(h: *mut Opaque, active: c_int);
+    fn oxn_host_stream_ready(h: *const Opaque, session: c_int) -> c_int;
+    fn oxn_host_stream_submit(
+        h: *mut Opaque,
+        session: c_int,
+        op: u32,
+        a: *const u32,
+        na: c_int,
+        err: *mut c_char,
+        errlen: usize,
+    ) -> c_int;
+    fn oxn_host_stream_poll(
+        h: *mut Opaque,
+        session: c_int,
+        rsp: *mut OxnRsp,
+        wall_s: *mut f64,
+        err: *mut c_char,
+        errlen: usize,
+    ) -> c_int;
+    fn oxn_host_stream_wait(
+        h: *mut Opaque,
+        session: c_int,
+        rsp: *mut OxnRsp,
+        wall_s: *mut f64,
+        err: *mut c_char,
+        errlen: usize,
+    ) -> c_int;
     fn oxn_host_open(
         out: *mut *mut Opaque,
         n_sessions: c_int,
@@ -1082,6 +1108,155 @@ impl Device {
         })
     }
 
+    fn stream_submit_raw(
+        &mut self,
+        session: usize,
+        op: u32,
+        a: &[u32],
+        out_slot: Option<u32>,
+    ) -> Result<(), String> {
+        if self.failed() {
+            return Err("device failed or closed".into());
+        }
+        if session >= self.sessions() {
+            return Err(format!("stream_submit: session {session} out of range"));
+        }
+        if let Some(y_slot) = out_slot {
+            if self.imports.is_readonly(session as u32, y_slot) {
+                return Err("stream_submit output is read-only weight slot".into());
+            }
+        }
+        let mut err = [0 as c_char; ERR_LEN];
+        let rc = unsafe {
+            oxn_host_stream_submit(
+                self.h,
+                session as c_int,
+                op,
+                a.as_ptr(),
+                a.len() as c_int,
+                err.as_mut_ptr(),
+                ERR_LEN,
+            )
+        };
+        if rc != 0 {
+            return Err(format!("oxn stream_submit op {op}: {}", err_text(&err)));
+        }
+        Ok(())
+    }
+
+    fn stream_poll_raw(&mut self, session: usize) -> Result<Option<(u32, [u32; 12], f64)>, String> {
+        if self.h.is_null() {
+            return Err("device closed".into());
+        }
+        if session >= self.sessions() {
+            return Err(format!("stream_poll: session {session} out of range"));
+        }
+        let mut rsp = OxnRsp {
+            status: 0,
+            op: 0,
+            v: [0; 12],
+            magic: 0,
+            pad: 0,
+        };
+        let mut wall = 0f64;
+        let mut err = [0 as c_char; ERR_LEN];
+        let rc = unsafe {
+            oxn_host_stream_poll(
+                self.h,
+                session as c_int,
+                &mut rsp,
+                &mut wall,
+                err.as_mut_ptr(),
+                ERR_LEN,
+            )
+        };
+        if rc == 0 {
+            return Ok(None);
+        }
+        if rc < 0 {
+            return Err(format!("oxn stream_poll: {}", err_text(&err)));
+        }
+        Ok(Some((rsp.op, rsp.v, wall)))
+    }
+
+    fn stream_wait_raw(&mut self, session: usize) -> Result<(u32, [u32; 12], f64), String> {
+        if self.h.is_null() {
+            return Err("device closed".into());
+        }
+        if session >= self.sessions() {
+            return Err(format!("stream_wait: session {session} out of range"));
+        }
+        let mut rsp = OxnRsp {
+            status: 0,
+            op: 0,
+            v: [0; 12],
+            magic: 0,
+            pad: 0,
+        };
+        let mut wall = 0f64;
+        let mut err = [0 as c_char; ERR_LEN];
+        let rc = unsafe {
+            oxn_host_stream_wait(
+                self.h,
+                session as c_int,
+                &mut rsp,
+                &mut wall,
+                err.as_mut_ptr(),
+                ERR_LEN,
+            )
+        };
+        if rc != 0 {
+            return Err(format!("oxn stream_wait: {}", err_text(&err)));
+        }
+        Ok((rsp.op, rsp.v, wall))
+    }
+
+    fn decode_stats_rsp(op: u32, v: &[u32; 12], wall_s: f64) -> Result<GemmStats, String> {
+        if !matches!(op, OP_GEMM | OP_GEMM_W8A8 | OP_BATCH | 16 | 19 | 25 | 15) {
+            return Err(format!("oxn stream: unexpected stats op {op}"));
+        }
+        let q = |lo: usize| v[lo] as u64 | ((v[lo + 1] as u64) << 32);
+        Ok(GemmStats {
+            wall_s,
+            dsp_us: v[GV_QTIMER_US],
+            pcycles: q(0),
+            wait_pcycles: q(2),
+            hmx_pcycles: q(9),
+            deq_pcycles: v[GV_DEQ] as u64,
+            steps: v[GV_STEPS],
+            r: v[GV_ROWBLK],
+            c: v[GV_COLBLK],
+        })
+    }
+
+    fn decode_vdraft_step_rsp(
+        op: u32,
+        steps: u32,
+        v: &[u32; 12],
+        wall_s: f64,
+    ) -> Result<VtcmDraftStepStats, String> {
+        if op != OP_VTCM_DRAFT {
+            return Err(format!(
+                "oxn stream: expected VTCM_DRAFT ({OP_VTCM_DRAFT}), got op {op}"
+            ));
+        }
+        Ok(VtcmDraftStepStats {
+            steps,
+            tokens: [v[0], v[1], v[2], v[3]],
+            logits: [
+                f32::from_bits(v[4]),
+                f32::from_bits(v[5]),
+                f32::from_bits(v[6]),
+                f32::from_bits(v[7]),
+            ],
+            kv_pos: v[8],
+            dsp_us: v[9],
+            wall_s,
+            crc: v[10],
+            magic: v[11],
+        })
+    }
+
     /// Execute Wave 10 Hexagon v73 HMX FlashAttention-2 (`OXN_OP_ATTN = 19`).
     pub fn attn(&mut self, session: usize, p: &AttnParams) -> Result<GemmStats, String> {
         if self.failed() {
@@ -1145,6 +1320,134 @@ impl Backend for Device {
     fn prefill_stream(&mut self, active: bool) {
         // SAFETY: exclusive access to the live host serializes entry and stream teardown.
         unsafe { oxn_host_prefill(self.h, active.into()) }
+    }
+
+    fn supports_stream(&mut self) -> bool {
+        (self.query_info_caps() & crate::CAP_STREAM) != 0
+    }
+
+    fn stream_ready(&self, session: usize) -> bool {
+        if self.h.is_null() {
+            return false;
+        }
+        unsafe { oxn_host_stream_ready(self.h, session as c_int) != 0 }
+    }
+
+    fn stream_submit_gemm(&mut self, session: usize, g: &GemmArgs) -> Result<(), String> {
+        let a = [
+            g.x_slot, g.x_off, g.w_slot, g.w_off, g.y_slot, g.y_off, g.t, g.k, g.o, 0, g.flags,
+            g.r, g.c,
+        ];
+        self.stream_submit_raw(session, OP_GEMM, &a, Some(g.y_slot))
+    }
+
+    fn stream_submit_gemm_w8a8(&mut self, session: usize, w: &GemmW8a8Args) -> Result<(), String> {
+        let a = [
+            w.x_slot,
+            w.x_off,
+            w.w_slot,
+            w.w_off,
+            w.y_slot,
+            w.y_off,
+            w.t,
+            w.k,
+            w.o,
+            w.k_blk,
+            w.flags,
+            w.shift_plus_1,
+            w.vtcm_cap,
+            0,
+        ];
+        self.stream_submit_raw(session, OP_GEMM_W8A8, &a, Some(w.y_slot))
+    }
+
+    fn stream_submit_hc_chain(&mut self, session: usize, h: &HcChainArgs) -> Result<(), String> {
+        let a = [
+            h.x_slot,
+            h.x_off,
+            h.wd_slot,
+            h.wd_off,
+            h.wu_slot,
+            h.wu_off,
+            h.y_slot,
+            h.y_off,
+            h.r_tot,
+            h.k,
+            h.m,
+            h.o,
+            h.scale_f32_bits,
+            h.flags,
+        ];
+        self.stream_submit_raw(session, 16, &a, Some(h.y_slot))
+    }
+
+    fn stream_submit_batch(&mut self, session: usize, b: &BatchArgs) -> Result<(), String> {
+        if b.flags & crate::BATCH_F_MULTI_FFN != 0 && !self.supports_multi_ffn() {
+            return Err("device lacks multi-FFN support".into());
+        }
+        if b.flags & crate::BATCH_F_VTCM_FFN != 0 && !self.supports_vtcm_ffn() {
+            return Err("device lacks VTCM FFN support".into());
+        }
+        if b.flags & crate::BATCH_F_FULL_PASS != 0 && !self.supports_full_pass() {
+            return Err("device lacks full-pass support".into());
+        }
+        let a = [b.cmd_slot, b.cmd_off, b.count, b.flags];
+        self.stream_submit_raw(session, OP_BATCH, &a, None)
+    }
+
+    fn stream_submit_vtcm_draft_step(
+        &mut self,
+        session: usize,
+        target_h_slot: u32,
+        target_h_off: u32,
+        target_h_bytes: u32,
+        steps: u32,
+        seed_tok: u32,
+    ) -> Result<(), String> {
+        let a = [
+            VDRAFT_SUB_STEP,
+            target_h_slot,
+            target_h_off,
+            target_h_bytes,
+            steps,
+            seed_tok,
+            0,
+            0,
+            0,
+        ];
+        self.stream_submit_raw(session, OP_VTCM_DRAFT, &a, None)
+    }
+
+    fn stream_poll_stats(&mut self, session: usize) -> Result<Option<GemmStats>, String> {
+        let Some((op, v, wall_s)) = self.stream_poll_raw(session)? else {
+            return Ok(None);
+        };
+        Self::decode_stats_rsp(op, &v, wall_s).map(Some)
+    }
+
+    fn stream_wait_stats(&mut self, session: usize) -> Result<GemmStats, String> {
+        let (op, v, wall_s) = self.stream_wait_raw(session)?;
+        Self::decode_stats_rsp(op, &v, wall_s)
+    }
+
+    fn stream_poll_vtcm_draft_step(
+        &mut self,
+        session: usize,
+        steps: u32,
+    ) -> Result<Option<VtcmDraftStepStats>, String> {
+        let Some((op, v, wall_s)) = self.stream_poll_raw(session)? else {
+            return Ok(None);
+        };
+        Self::decode_vdraft_step_rsp(op, steps, &v, wall_s).map(Some)
+    }
+
+    fn stream_wait_vtcm_draft_step(
+        &mut self,
+        session: usize,
+        steps: u32,
+    ) -> Result<VtcmDraftStepStats, String> {
+        let (op, v, wall_s) = self.stream_wait_raw(session)?;
+        Self::decode_vdraft_step_rsp(op, steps, &v, wall_s)
     }
 
     fn name(&self) -> &'static str {
