@@ -60,16 +60,19 @@ fn unpack(record: &Record) {
     // SAFETY: private full Nano image and exactly one raw output image.
     assert!(unsafe {
         nemo_metal_run(
-            2,
-            [768, 4096, 1, 1].as_ptr(),
-            &image,
-            ptr::null(),
-            0,
-            gpu.as_mut_ptr().cast(),
-            gpu.len(),
-            TABLE.as_ptr().cast(),
-            512,
-            ptr::null_mut(),
+            &Run {
+                op: 2,
+                shape: [768, 4096, 1, 1],
+                images: &image,
+                x: ptr::null(),
+                nx: 0,
+                y: gpu.as_mut_ptr().cast(),
+                ny: gpu.len(),
+                aux: TABLE.as_ptr().cast(),
+                na: 512,
+                ids: ptr::null_mut(),
+            },
+            1,
         )
     });
     assert!(
@@ -156,6 +159,7 @@ fn wave_n1() {
                 );
             }
         }
+        let regs: Vec<Registration> = (0..10).map(|_| Default::default()).collect();
         let bytes = seed.len() * 10;
         let zbytes = zip
             .iter()
@@ -165,12 +169,13 @@ fn wave_n1() {
             "threads={} raw={bytes} zip={zbytes}",
             rayon::current_num_threads()
         );
-        for m in [1, 4, 8, 16, 32] {
+        for m in [1, 2, 4, 8, 16, 32] {
             let x = inputs(m, d);
             let weights: Vec<_> = (0..10 * m).map(|i| ((i % 10 + 1) as f32) / 55.).collect();
             let images: Vec<_> = raw
                 .iter()
-                .map(|v| Expert::Raw(v))
+                .zip(&regs)
+                .map(|(v, reg)| Expert::Resident(v, reg))
                 .cycle()
                 .take(m * 10)
                 .collect();
@@ -206,17 +211,35 @@ fn wave_n1() {
                 out
             });
             let (gpu, tg) = timed(|| moe(&images, &weights, &x, h).unwrap());
+            if uniform && m == 1 {
+                assert!(regs.iter().all(|reg| reg.0.get().unwrap().0 != 0));
+                let mut layers = [Layer {
+                    experts: &images,
+                    weights: &weights,
+                    x: &x,
+                    h,
+                }; 28];
+                let reversed: Vec<_> = weights.iter().copied().rev().collect();
+                layers[1].weights = &reversed;
+                let other = moe(&images, &reversed, &x, h).unwrap();
+                assert_ne!(other, gpu);
+                let (sweep, ts) = timed(|| moe_sweep(&layers).unwrap());
+                for (i, row) in sweep.iter().enumerate() {
+                    assert_eq!(row, if i == 1 { &other } else { &gpu });
+                }
+                println!("28 independent sweeps {ts:.6} ms");
+            }
             if uniform {
                 let routes: Vec<_> = ggml.iter().map(|v| &v[..]).cycle().take(m * 10).collect();
                 let (direct, td) = timed(|| mxfp4::metal_moe(&routes, &weights, &x).unwrap());
                 println!("M={m} cpu={tc:.6} raw={tg:.6} direct={td:.6}");
-                assert!(metrics("cpu/raw", &cpu, &gpu).0 < 0.0001);
+                assert!(metrics("cpu/raw", &cpu, &gpu).0 < 1e-5);
                 assert_eq!(metrics("raw/direct", &gpu, &direct).1, 0);
                 continue;
             }
             let (compressed, tz) = timed(|| moe(&records, &weights, &x, h).unwrap());
             println!("M={m} cpu={tc:.6} raw={tg:.6} zip={tz:.6}");
-            assert!(metrics("cpu/raw", &cpu, &gpu).0 < 0.0001);
+            assert!(metrics("cpu/raw", &cpu, &gpu).0 < 1e-5);
             assert_eq!(metrics("raw/zip", &gpu, &compressed).1, 0);
         }
     }

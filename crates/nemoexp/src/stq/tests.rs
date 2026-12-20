@@ -533,14 +533,17 @@ fn projection_preserves_block_rounding_and_lane_order() {
 
 #[cfg(all(
     target_arch = "aarch64",
-    target_os = "linux",
+    any(target_os = "linux", target_os = "macos"),
     target_endian = "little",
     not(feature = "portable-stq")
 ))]
 #[test]
 fn zero_fallback_on_aarch64_for_all_m() {
     const {
-        assert!(cfg!(nemo_asm), "nemo_asm must be enabled on Linux aarch64");
+        assert!(
+            cfg!(nemo_stq_asm),
+            "nemo_stq_asm must be enabled on Linux/macOS aarch64"
+        );
     }
     assert!(
         std::arch::is_aarch64_feature_detected!("dotprod"),
@@ -579,7 +582,7 @@ fn zero_fallback_on_aarch64_for_all_m() {
     }
 }
 
-#[cfg(all(nemo_asm, not(feature = "portable-stq")))]
+#[cfg(all(nemo_stq_asm, not(feature = "portable-stq")))]
 #[test]
 fn verify_mat_and_sparse_batch_0ulp_parity() {
     fn check_mat<const M: usize>(rate: Rate, cols: usize, ngroups: usize, row_stride: usize) {
@@ -846,7 +849,7 @@ fn verify_mat_and_sparse_batch_0ulp_parity() {
     }
 }
 
-#[cfg(all(nemo_asm, not(feature = "portable-stq")))]
+#[cfg(all(nemo_stq_asm, not(feature = "portable-stq")))]
 #[test]
 #[ignore = "native Oryon OXSTQ2 M=1..8 microbenchmark"]
 fn bench_oxstq2_verify() {
@@ -1313,7 +1316,7 @@ fn sparse_timings() {
             }
             (store, arena, block)
         });
-        for m in [1, 4, 8] {
+        for m in 1..=8 {
             let mut sums = [
                 vec![vec![0.; NANO.latent]; m],
                 vec![vec![0.; NANO.latent]; m],
@@ -1360,6 +1363,7 @@ fn sparse_timings() {
                         assert_eq!(COUNT.load(Relaxed), 0);
                     }
                     assert_eq!(stats.misses, 0);
+                    assert_eq!(stats.stq_misses, 0);
                     if round >= 2 {
                         times[k][round - 2] = elapsed;
                     }
@@ -1371,6 +1375,8 @@ fn sparse_timings() {
                 t[3]
             });
             let pct = zeros.map(|v| 100. * v as f64 / (m * 10 * NANO.hidden) as f64);
+            let hash = blake3::hash(bytemuck::cast_slice(&sums[1].concat()));
+            println!("{rate:?} M{m} STQ2 bits={hash}");
             println!(
                 "{rate:?} M{m} STQ1/STQ2/MX us={us:?} zeros={pct:.2?} cosine={:.5}/{:.5}/{:.5}",
                 cosine(&sums[0]),
