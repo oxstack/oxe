@@ -87,7 +87,7 @@ kernel void lab_four(device const uchar *w,device const float4 *x,device float *
 LAB(0) LAB(1)
 #define PROJECTION(W,Q) template [[host_name("lab" #Q "_" #W)]] kernel void step_mm<W,Q>(device const uchar *,device const float4 *,device float *,constant uint3 &,uint2,uint);
 PROJECTION(1,4) PROJECTION(4,4) PROJECTION(8,4)
-PROJECTION(1,5) PROJECTION(4,5) PROJECTION(8,5)
+PROJECTION(8,5)
 #undef PROJECTION
 #undef LAB
 
@@ -183,6 +183,10 @@ kernel void integer8(device const uchar *w,device const Activation *x,device flo
                 if(!wide && rows>4 && [kind isEqual:@"mm8"]) name=@"step_q8_wide";
                 bool packed=lab && ![kind isEqual:@"lab0"] && ![kind isEqual:@"lab1"];
                 if(packed) name=[NSString stringWithFormat:@"%@_%u",[kind isEqual:@"lab6"] ? @"step_mm6" : kind,tile];
+                // Production already instantiates the short Q5 K tiles.
+                if([kind isEqual:@"lab5"] && tile<=4)
+                    name=[NSString stringWithFormat:@"step_mm5_%u",tile];
+                if(down && rows<=4) name=@"step_down_small";
                 if(panels) name=[NSString stringWithFormat:@"panel%u_%u",head ? 6 : 8,(rows+7)/8];
                 auto pipe=[dev newComputePipelineStateWithFunction:[lib newFunctionWithName:name] error:&err];
                 if(!pipe) { NSLog(@"%@",err); return 1; }
@@ -229,7 +233,7 @@ kernel void integer8(device const uchar *w,device const Activation *x,device flo
                             [enc setBytes:&gate length:4 atIndex:j];
                         } else if(shared) [enc setBytes:&rows length:4 atIndex:j];
                         else [enc setBytes:dims length:16 atIndex:j];
-                        unsigned groups=routed && rows>=8 ? 4 : 1;
+                        unsigned groups=routed && rows>=8 ? 4 : down && rows==4 ? 2 : 1;
                         MTLSize grid=routed ? MTLSizeMake((down ? 1024 : 256)/groups,8,1) : MTLSizeMake(n/channels,1,1);
                         if(!routed && !split && (!lab || packed))
                             grid=MTLSizeMake((rows+tile-1)/tile,n/channels,1);
