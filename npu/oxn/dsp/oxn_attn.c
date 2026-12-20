@@ -160,11 +160,13 @@ static inline HVX_VectorPair attn_sigmoid_hf_pair(HVX_Vector g0, HVX_Vector g1) 
     const HVX_Vector c2        = Q6_Vh_vsplat_R(7616);
     const HVX_Vector c1        = Q6_Vh_vsplat_R(22777);
     /* Chebyshev Q15 deg-4 for 0.5 / (1 + e) on e in [0, 1] -> r_q14 in [8192, 16384] */
-    const HVX_Vector r4        = Q6_Vh_vsplat_R(2554);
-    const HVX_Vector r3        = Q6_Vh_vsplat_R(-8885);
-    const HVX_Vector r2        = Q6_Vh_vsplat_R(14286);
-    const HVX_Vector r1        = Q6_Vh_vsplat_R(-16156);
-    const HVX_Vector r0        = Q6_Vh_vsplat_R(16384);
+    int32_t k_r4 = 2554, k_r3 = -8885, k_r2 = 14286, k_r1 = -16156, k_r0 = 16384;
+    asm volatile("" : "+r"(k_r4), "+r"(k_r3), "+r"(k_r2), "+r"(k_r1), "+r"(k_r0));
+    const HVX_Vector r4        = Q6_Vh_vsplat_R(k_r4);
+    const HVX_Vector r3        = Q6_Vh_vsplat_R(k_r3);
+    const HVX_Vector r2        = Q6_Vh_vsplat_R(k_r2);
+    const HVX_Vector r1        = Q6_Vh_vsplat_R(k_r1);
+    const HVX_Vector r0        = Q6_Vh_vsplat_R(k_r0);
 
     /* y = max(-|g| * log2(e), -16.0) in [-16.0, 0.0] */
     HVX_Vector y0  = Q6_Vhf_vmax_VhfVhf(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_V_vor_VV(g0, sign_mask), log2e_hf)), c_lo);
@@ -215,28 +217,29 @@ static inline HVX_VectorPair attn_sigmoid_hf_pair(HVX_Vector g0, HVX_Vector g1) 
 static inline HVX_VectorPair attn_exp2_neg_pair_f32(HVX_Vector y0, HVX_Vector y1, int32_t bias_exp) {
     const HVX_Vector c_lo    = hvx_vec_splat_f32(-126.0f);
     const HVX_Vector zero    = Q6_V_vzero();
+    const HVX_Vector one     = Q6_V_vsplat_R(bias_exp << 23);
+    const HVX_VectorPred neg0 = Q6_Q_vcmp_gt_VsfVsf(zero, y0);
+    const HVX_VectorPred neg1 = Q6_Q_vcmp_gt_VsfVsf(zero, y1);
     const HVX_VectorPred ok0 = Q6_Q_vcmp_gt_VsfVsf(y0, c_lo);
     const HVX_VectorPred ok1 = Q6_Q_vcmp_gt_VsfVsf(y1, c_lo);
     y0 = Q6_V_vmux_QVV(ok0, y0, c_lo);
     y1 = Q6_V_vmux_QVV(ok1, y1, c_lo);
 
-    const HVX_Vector magic   = hvx_vec_splat_f32(12582912.0f);
-    const HVX_Vector magic_i = Q6_V_vsplat_R(0x4b400000);
-
-    HVX_Vector t0  = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(y0, magic));
-    HVX_Vector t1  = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(y1, magic));
-    HVX_Vector nf0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(t0, magic));
-    HVX_Vector nf1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(t1, magic));
-    HVX_Vector ni0 = Q6_Vw_vsub_VwVw(t0, magic_i);
-    HVX_Vector ni1 = Q6_Vw_vsub_VwVw(t1, magic_i);
+    /* Native Hexagon v73 int32<->float32 (CVI_VS, 1 cycle): eliminates magic-add
+     * rounding and the v73 Vsf=Vqf32 bit-0 quirk (0x4b400000->+1 and 0x4abffffc->-1.5). */
+    HVX_Vector ni0 = Q6_Vw_equals_Vsf(y0);
+    HVX_Vector ni1 = Q6_Vw_equals_Vsf(y1);
+    HVX_Vector nf0 = Q6_Vsf_equals_Vw(ni0);
+    HVX_Vector nf1 = Q6_Vsf_equals_Vw(ni1);
     HVX_Vector f0  = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(y0, nf0));
     HVX_Vector f1  = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(y1, nf1));
 
-    const HVX_Vector c5 = hvx_vec_splat_f32(0.0013333558f);
-    const HVX_Vector c4 = hvx_vec_splat_f32(0.0096181291f);
-    const HVX_Vector c3 = hvx_vec_splat_f32(0.0555041087f);
-    const HVX_Vector c2 = hvx_vec_splat_f32(0.2402265070f);
-    const HVX_Vector c1 = hvx_vec_splat_f32(0.6931471806f);
+    /* Relative-minimax degree-5 fit for 2^f on [-1, 0] (worst rel err 3.07e-7, exact 1.0 at f=0). */
+    const HVX_Vector c5 = hvx_vec_splat_f32(0.0009944173f);
+    const HVX_Vector c4 = hvx_vec_splat_f32(0.0093253793f);
+    const HVX_Vector c3 = hvx_vec_splat_f32(0.0553963927f);
+    const HVX_Vector c2 = hvx_vec_splat_f32(0.2402121348f);
+    const HVX_Vector c1 = hvx_vec_splat_f32(0.6931468577f);
     const HVX_Vector c0 = hvx_vec_splat_f32(1.0f);
 
     HVX_Vector p0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(c5, f0), c4));
@@ -253,8 +256,8 @@ static inline HVX_VectorPair attn_exp2_neg_pair_f32(HVX_Vector y0, HVX_Vector y1
     const HVX_Vector vbias = Q6_V_vsplat_R(bias_exp);
     HVX_Vector e0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(p0, Q6_Vw_vasl_VwR(Q6_Vw_vadd_VwVw(ni0, vbias), 23)));
     HVX_Vector e1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(p1, Q6_Vw_vasl_VwR(Q6_Vw_vadd_VwVw(ni1, vbias), 23)));
-    e0 = Q6_V_vmux_QVV(ok0, e0, zero);
-    e1 = Q6_V_vmux_QVV(ok1, e1, zero);
+    e0 = Q6_V_vmux_QVV(neg0, Q6_V_vmux_QVV(ok0, e0, zero), one);
+    e1 = Q6_V_vmux_QVV(neg1, Q6_V_vmux_QVV(ok1, e1, zero), one);
     return Q6_W_vcombine_VV(e1, e0);
 }
 
@@ -303,6 +306,7 @@ struct attn_pack_kv_job {
     uint32_t     Bk;    /* 128 or 256 */
     uint32_t     D;     /* 128 or 256 */
     int          kv_q8; /* 0 = FP16, 1 = Q8_0 */
+    atomic_uint  next_pair;
 };
 
 static __attribute__((noinline)) void attn_pack_kv_f16_worker(const struct attn_pack_kv_job * j,
@@ -317,7 +321,6 @@ static __attribute__((noinline)) void attn_pack_kv_f16_worker(const struct attn_
 
     hmx_interleave_rows_to_tiles((__fp16 *)j->k_wt, (const __fp16 *)k_raw,
                                  bk, D, D, start_row, end_row);
-    hvx_gather_sync(j->k_wt);
 
     const HVX_Vector vzero = Q6_V_vzero();
     const size_t dt_stride = (size_t)Ck * OXN_TILE_ELMS;
@@ -373,7 +376,6 @@ static __attribute__((noinline)) void attn_pack_kv_q8_worker(const struct attn_p
             tile_base += 2u * OXN_TILE_ELMS;
         }
     }
-    hvx_gather_sync(j->k_wt);
 
     /* 2. Dequantize & interleave V[bk, D] -> V_wt[nd][Ck]. */
     const size_t dt_stride = (size_t)Ck * OXN_TILE_ELMS;
@@ -395,17 +397,23 @@ static __attribute__((noinline)) void attn_pack_kv_q8_worker(const struct attn_p
 }
 
 static __attribute__((noinline)) void attn_pack_kv_worker(void * arg, uint32_t tid, uint32_t nw) {
-    const struct attn_pack_kv_job * j = (const struct attn_pack_kv_job *)arg;
+    (void)tid; (void)nw;
+    struct attn_pack_kv_job * j = (struct attn_pack_kv_job *)arg;
     const uint32_t total_pairs = j->Bk >> 1;
-    const uint32_t p0 = (total_pairs * tid) / nw;
-    const uint32_t p1 = (total_pairs * (tid + 1u)) / nw;
-    if (p1 <= p0) return;
-
-    if (j->kv_q8) {
-        attn_pack_kv_q8_worker(j, p0 * 2u, p1 * 2u);
-    } else {
-        attn_pack_kv_f16_worker(j, p0 * 2u, p1 * 2u);
+    const uint32_t chunk = 8u; /* 16 rows per claim (half a K_wt tile) */
+    int did = 0;
+    for (;;) {
+        const uint32_t p0 = atomic_fetch_add_explicit(&j->next_pair, chunk, memory_order_relaxed);
+        if (p0 >= total_pairs) break;
+        const uint32_t p1 = (p0 + chunk < total_pairs) ? (p0 + chunk) : total_pairs;
+        if (j->kv_q8) {
+            attn_pack_kv_q8_worker(j, p0 * 2u, p1 * 2u);
+        } else {
+            attn_pack_kv_f16_worker(j, p0 * 2u, p1 * 2u);
+        }
+        did = 1;
     }
+    if (did) hvx_gather_sync(j->k_wt);
 }
 
 /* =========================================================================
@@ -420,22 +428,23 @@ struct attn_prep_q_job {
     uint32_t         m_valid; /* bq * gqa */
     uint32_t         r_qb;    /* (m_valid + 31) / 32 */
     uint32_t         D;       /* 128 or 256 */
+    atomic_uint      next_rt;
 };
 
 static __attribute__((noinline)) void attn_prep_q_worker(void * arg, uint32_t tid, uint32_t nw) {
-    const struct attn_prep_q_job * j = (const struct attn_prep_q_job *)arg;
-    const uint32_t r0 = (j->r_qb * tid) / nw;
-    const uint32_t r1 = (j->r_qb * (tid + 1u)) / nw;
-    if (r1 <= r0) return;
-
+    (void)tid; (void)nw;
+    struct attn_prep_q_job * j = (struct attn_prep_q_job *)arg;
     const HVX_Vector vzero    = Q6_V_vzero();
     const HVX_Vector v_neginf = hvx_vec_splat_f32(ATTN_NEGINF);
     const uint32_t m_valid    = j->m_valid;
+    const uint32_t r_qb       = j->r_qb;
     const uint32_t D          = j->D;
     const uint32_t nd         = D >> 5;
     const uint32_t n_pairs    = nd >> 1; /* 2 for D=128, 4 for D=256 */
 
-    for (uint32_t rt = r0; rt < r1; ++rt) {
+    for (;;) {
+        const uint32_t rt = atomic_fetch_add_explicit(&j->next_rt, 1u, memory_order_relaxed);
+        if (rt >= r_qb) break;
         j->m_run_v[rt] = v_neginf;
         j->l_run_v[rt] = vzero;
         for (uint32_t v_idx = 0u; v_idx < 16u; ++v_idx) {
@@ -472,6 +481,7 @@ struct attn_sm_job {
     float            eff_scale_log2e; /* only used when qk_folded == 0 */
     int              full_valid;      /* 1 => all Bk keys valid & no pad rows */
     int              qk_folded;       /* 1 => scale*log2(e) already folded in HMX scales_qk */
+    atomic_uint      next_rt;
 };
 
 /* Helper: apply 64-wide FP16 causal/tail mask to tile vector (even=row m0, odd=row m1). */
@@ -529,7 +539,7 @@ static __attribute__((noinline)) void attn_sm_full_hf(
     uint16_t * restrict sp_tiles,
     HVX_Vector * restrict m_blk_v,
     HVX_Vector * restrict l_blk_v,
-    uint32_t r0, uint32_t r1, uint32_t Ck)
+    atomic_uint * next_rt, uint32_t r_qb, uint32_t Ck)
 {
     const HVX_Vector c_lo      = Q6_Vh_vsplat_R(0xcd00u); /* -20.0 in IEEE FP16 (eh + m < 0 -> exact 0x0000!) */
     const HVX_Vector v_exp10   = Q6_Vh_vsplat_R(0x2800u);
@@ -543,7 +553,9 @@ static __attribute__((noinline)) void attn_sm_full_hf(
     const HVX_Vector vzero     = Q6_V_vzero();
     const uint32_t n_pairs     = Ck >> 1; /* 2 (Bk=128) or 4 (Bk=256) */
 
-    for (uint32_t rt = r0; rt < r1; ++rt) {
+    for (;;) {
+        const uint32_t rt = atomic_fetch_add_explicit(next_rt, 1u, memory_order_relaxed);
+        if (rt >= r_qb) break;
         HVX_Vector m_tile  = vzero;
         HVX_Vector l_tile  = vzero;
         uint16_t * rt_base = sp_tiles + (size_t)rt * Ck * OXN_TILE_ELMS;
@@ -669,7 +681,7 @@ static __attribute__((noinline)) void attn_sm_masked_hf(
     HVX_Vector * restrict m_blk_v,
     HVX_Vector * restrict l_blk_v,
     const uint32_t * restrict row_valid_end,
-    uint32_t r0, uint32_t r1, uint32_t k0, uint32_t Ck, uint32_t c_eff)
+    atomic_uint * next_rt, uint32_t r_qb, uint32_t k0, uint32_t Ck, uint32_t c_eff)
 {
     const HVX_Vector c_lo        = Q6_Vh_vsplat_R(0xcd00u); /* -20.0 (exact 0x0000 flush below -19.0) */
     const HVX_Vector v_exp10     = Q6_Vh_vsplat_R(0x2800u);
@@ -687,7 +699,9 @@ static __attribute__((noinline)) void attn_sm_masked_hf(
     const HVX_VectorPred q_true  = Q6_Q_vcmp_eq_VbVb(vzero, vzero);
     const HVX_VectorPred q_false = Q6_Q_not_Q(q_true);
 
-    for (uint32_t rt = r0; rt < r1; ++rt) {
+    for (;;) {
+        const uint32_t rt = atomic_fetch_add_explicit(next_rt, 1u, memory_order_relaxed);
+        if (rt >= r_qb) break;
         HVX_Vector m_tile  = vzero;
         HVX_Vector l_tile  = vzero;
         uint16_t * rt_base = sp_tiles + (size_t)rt * Ck * OXN_TILE_ELMS;
@@ -805,14 +819,16 @@ static __attribute__((noinline)) void attn_sm_fallback_f32(
     HVX_Vector * restrict m_blk_v,
     HVX_Vector * restrict l_blk_v,
     const uint32_t * restrict row_valid_end,
-    uint32_t r0, uint32_t r1, uint32_t k0, uint32_t Ck, float eff_scale_log2e)
+    atomic_uint * next_rt, uint32_t r_qb, uint32_t k0, uint32_t Ck, float eff_scale_log2e)
 {
     const HVX_Vector v_scale  = hvx_vec_splat_f32(eff_scale_log2e);
     const HVX_Vector v_neginf = hvx_vec_splat_f32(ATTN_NEGINF);
     const HVX_Vector v_1_16   = hvx_vec_splat_f32(0.0625f);
     const HVX_Vector vzero    = Q6_V_vzero();
 
-    for (uint32_t rt = r0; rt < r1; ++rt) {
+    for (;;) {
+        const uint32_t rt = atomic_fetch_add_explicit(next_rt, 1u, memory_order_relaxed);
+        if (rt >= r_qb) break;
         HVX_Vector m_tile  = vzero;
         HVX_Vector l_tile  = vzero;
         uint16_t * rt_base = sp_tiles + (size_t)rt * Ck * OXN_TILE_ELMS;
@@ -893,21 +909,18 @@ static __attribute__((noinline)) void attn_sm_fallback_f32(
 }
 
 static __attribute__((noinline)) void attn_softmax_worker(void * arg, uint32_t tid, uint32_t nw) {
-    const struct attn_sm_job * j = (const struct attn_sm_job *)arg;
-    const uint32_t r0 = (j->r_qb * tid) / nw;
-    const uint32_t r1 = (j->r_qb * (tid + 1u)) / nw;
-    if (r1 <= r0) return;
-
+    (void)tid; (void)nw;
+    struct attn_sm_job * j = (struct attn_sm_job *)arg;
     if (j->qk_folded) {
         if (j->full_valid) {
-            attn_sm_full_hf(j->sp_tiles, j->m_blk_v, j->l_blk_v, r0, r1, j->Ck);
+            attn_sm_full_hf(j->sp_tiles, j->m_blk_v, j->l_blk_v, &j->next_rt, j->r_qb, j->Ck);
         } else {
             attn_sm_masked_hf(j->sp_tiles, j->m_blk_v, j->l_blk_v, j->row_valid_end,
-                              r0, r1, j->k0, j->Ck, j->c_eff);
+                              &j->next_rt, j->r_qb, j->k0, j->Ck, j->c_eff);
         }
     } else {
         attn_sm_fallback_f32(j->sp_tiles, j->m_blk_v, j->l_blk_v, j->row_valid_end,
-                             r0, r1, j->k0, j->Ck, j->eff_scale_log2e);
+                             &j->next_rt, j->r_qb, j->k0, j->Ck, j->eff_scale_log2e);
     }
 }
 
@@ -931,21 +944,22 @@ struct attn_merge_job {
     int                do_merge; /* 0 allows running pack_kv alone during streaming kb==0 */
     int                also_pack_kv;
     int                also_prep_q;
+    atomic_uint        next_rt;
     struct attn_pack_kv_job kv_job;
     struct attn_prep_q_job  pq_job;
 };
 
-static __attribute__((noinline)) void attn_merge_body(const struct attn_merge_job * j, uint32_t tid, uint32_t nw) {
-    const uint32_t r0 = (j->r_qb * tid) / nw;
-    const uint32_t r1 = (j->r_qb * (tid + 1u)) / nw;
-    if (r1 <= r0) return;
-
+static __attribute__((noinline)) void attn_merge_body(struct attn_merge_job * j, uint32_t tid, uint32_t nw) {
+    (void)tid; (void)nw;
     const HVX_Vector zero = Q6_V_vzero();
     const HVX_Vector one  = hvx_vec_splat_f32(1.0f);
     const uint32_t nd     = j->nd;
+    const uint32_t r_qb   = j->r_qb;
 
     if (j->first_kb) {
-        for (uint32_t rt = r0; rt < r1; ++rt) {
+        for (;;) {
+            const uint32_t rt = atomic_fetch_add_explicit(&j->next_rt, 1u, memory_order_relaxed);
+            if (rt >= r_qb) break;
             HVX_Vector vm_b = j->m_blk_v[rt];
             HVX_Vector vl_b = j->l_blk_v[rt];
             HVX_VectorPred hb = Q6_Q_vcmp_gt_VsfVsf(vl_b, zero);
@@ -956,10 +970,8 @@ static __attribute__((noinline)) void attn_merge_body(const struct attn_merge_jo
                 j->inv_l_v[rt] = attn_rcp_pos_f32(vl_b);
             }
             j->ab_vtcm[2u * rt + 1u] = hvx_vec_f32_to_f16(vb, vb);
-        }
-        asm volatile("syncht" ::: "memory");
+            asm volatile("syncht" ::: "memory");
 
-        for (uint32_t rt = r0; rt < r1; ++rt) {
             const uint32_t * b_hf_ptr = (const uint32_t *)&j->ab_vtcm[2u * rt + 1u];
             const uint16_t * rt_pv    = j->pv_tiles + (size_t)rt * nd * OXN_TILE_ELMS;
             HVX_Vector * rt_oa        = j->o_acc + (size_t)rt * 32u * nd;
@@ -993,7 +1005,9 @@ static __attribute__((noinline)) void attn_merge_body(const struct attn_merge_jo
         return;
     }
 
-    for (uint32_t rt = r0; rt < r1; ++rt) {
+    for (;;) {
+        const uint32_t rt = atomic_fetch_add_explicit(&j->next_rt, 1u, memory_order_relaxed);
+        if (rt >= r_qb) break;
         HVX_Vector vm_r = j->m_run_v[rt];
         HVX_Vector vm_b = j->m_blk_v[rt];
         HVX_Vector vl_r = j->l_run_v[rt];
@@ -1019,10 +1033,8 @@ static __attribute__((noinline)) void attn_merge_body(const struct attn_merge_jo
         }
         j->ab_vtcm[2u * rt + 0u] = va;
         j->ab_vtcm[2u * rt + 1u] = hvx_vec_f32_to_f16(vb, vb);
-    }
-    asm volatile("syncht" ::: "memory");
+        asm volatile("syncht" ::: "memory");
 
-    for (uint32_t rt = r0; rt < r1; ++rt) {
         const uint32_t * a_ptr    = (const uint32_t *)&j->ab_vtcm[2u * rt + 0u];
         const uint32_t * b_hf_ptr = (const uint32_t *)&j->ab_vtcm[2u * rt + 1u];
         const uint16_t * rt_pv    = j->pv_tiles + (size_t)rt * nd * OXN_TILE_ELMS;
@@ -1084,7 +1096,7 @@ static __attribute__((noinline)) void attn_merge_body(const struct attn_merge_jo
 }
 
 static __attribute__((noinline)) void attn_merge_worker(void * arg, uint32_t tid, uint32_t nw) {
-    const struct attn_merge_job * j = (const struct attn_merge_job *)arg;
+    struct attn_merge_job * j = (struct attn_merge_job *)arg;
     if (j->do_merge) {
         attn_merge_body(j, tid, nw);
     }
@@ -1113,6 +1125,7 @@ struct attn_epilogue_job {
     int                out_tiles;
     uint32_t           item_begin; /* optional subrange for splitting gated epilogue across QK^T[0] & PV[0] */
     uint32_t           item_end;   /* 0 => full range [0, total) */
+    atomic_uint        next_item;
 };
 
 static __attribute__((noinline)) void attn_epilogue_row_ungated(
@@ -1303,32 +1316,39 @@ static __attribute__((noinline)) void attn_epilogue_tiles_gated(
 }
 
 static __attribute__((noinline)) void attn_epilogue_worker(void * arg, uint32_t tid, uint32_t nw) {
-    const struct attn_epilogue_job * j = (const struct attn_epilogue_job *)arg;
+    (void)tid; (void)nw;
+    struct attn_epilogue_job * j = (struct attn_epilogue_job *)arg;
     const uint32_t total = j->out_tiles ? ((j->write_rows >> 1) * j->gqa) : (j->bq * j->gqa);
     const uint32_t base  = j->item_begin;
     const uint32_t lim   = (j->item_end > 0u) ? j->item_end : total;
     const uint32_t span  = (lim > base) ? (lim - base) : 0u;
-    const uint32_t start = base + (span * tid) / nw;
-    const uint32_t end   = base + (span * (tid + 1u)) / nw;
-    if (end <= start) return;
-    if (!j->out_tiles) {
-        if (j->gate_raw) {
-            attn_epilogue_row_gated(j, start, end);
+    const uint32_t chunk = (span >= 64u) ? 8u : 4u;
+    for (;;) {
+        const uint32_t off = atomic_fetch_add_explicit(&j->next_item, chunk, memory_order_relaxed);
+        if (off >= span) break;
+        const uint32_t start = base + off;
+        const uint32_t end   = (off + chunk < span) ? (base + off + chunk) : lim;
+        if (!j->out_tiles) {
+            if (j->gate_raw) {
+                attn_epilogue_row_gated(j, start, end);
+            } else {
+                attn_epilogue_row_ungated(j, start, end);
+            }
+        } else if (j->gate_raw) {
+            attn_epilogue_tiles_gated(j, start, end);
         } else {
-            attn_epilogue_row_ungated(j, start, end);
+            attn_epilogue_tiles_ungated(j, start, end);
         }
-        return;
-    }
-    if (j->gate_raw) {
-        attn_epilogue_tiles_gated(j, start, end);
-    } else {
-        attn_epilogue_tiles_ungated(j, start, end);
     }
 }
 
-static inline void attn_run_sync(struct oxn_hvx_pool * pool, uint32_t nw, oxn_pool_fn fn, void * ctx) {
+static inline void attn_run_sync(struct oxn_hvx_pool * pool, uint32_t nw, int t0_hvx, oxn_pool_fn fn, void * ctx) {
     if (nw > 0u) {
         oxn_hvx_pool_submit(pool, fn, ctx);
+        if (t0_hvx) {
+            fn(ctx, nw, nw + 1u);
+            asm volatile("syncht" ::: "memory");
+        }
         oxn_hvx_pool_wait(pool);
     } else {
         fn(ctx, 0u, 1u);
@@ -1562,11 +1582,8 @@ int oxn_attn_run(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
     }
 
     uint32_t nw = (pool && pool->n_workers > 0u) ? oxn_hvx_pool_enter(pool) : 0u;
-    int t0_hvx  = 0;
-    if (nw == 0u) {
-        t0_hvx = oxn_hvx_t0_lock(pool);
-        if (!t0_hvx) return OXN_GEMM_EDIM;
-    }
+    int t0_hvx  = oxn_hvx_t0_lock(pool);
+    if (nw == 0u && !t0_hvx) return OXN_GEMM_EDIM;
 
     uint32_t pushed = 0u, popped = 0u;
     uint64_t wait_cyc = 0u, hmx_cyc = 0u, slot1_cyc = 0u;
@@ -1617,7 +1634,7 @@ int oxn_attn_run(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
                     v_wt_base + (size_t)kb * kv_wt_blk_elms,
                     bk, Bk, D, kv_q8
                 };
-                attn_run_sync(pool, nw, attn_pack_kv_worker, &kvj);
+                attn_run_sync(pool, nw, t0_hvx, attn_pack_kv_worker, &kvj);
             }
         }
 
@@ -1660,8 +1677,9 @@ int oxn_attn_run(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
                 }
             }
             {
-                struct attn_prep_q_job pqj = { q_raw[0], q_tiles, o_acc[0], m_run_v[0], l_run_v[0], m_val0, r_qb0, D };
-                attn_run_sync(pool, nw, attn_prep_q_worker, &pqj);
+                struct attn_prep_q_job pqj = { q_raw[0], q_tiles, o_acc[0], m_run_v[0], l_run_v[0], m_val0, r_qb0, D, 0 };
+                atomic_init(&pqj.next_rt, 0u);
+                attn_run_sync(pool, nw, t0_hvx, attn_prep_q_worker, &pqj);
             }
             {
                 const uint32_t max_ve0 = causal ? ((q_pos0 + bq0 < nkv) ? (q_pos0 + bq0) : nkv) : nkv;
@@ -1710,6 +1728,7 @@ int oxn_attn_run(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
                     smj.eff_scale_log2e = eff_scale_fb;
                     smj.full_valid      = (!has_pad_rows && (k0 + Bk <= min_ve)) ? 1 : 0;
                     smj.qk_folded       = qk_folded;
+                        atomic_init(&smj.next_rt, 0u);
 
                     uint64_t s1_t0 = attn_cycles();
                     if (nw > 0u) {
@@ -1722,6 +1741,8 @@ int oxn_attn_run(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
                                                  scales_qk, r_qb, c_nxt, nd, nd, nd, Ck);
                             hmx_cyc += attn_cycles() - ht0;
                         }
+                        
+                                            if (t0_hvx) { attn_softmax_worker(&smj, nw, nw + 1u); asm volatile("syncht" ::: "memory"); }
                         oxn_hvx_pool_wait(pool);
                     } else {
                         attn_softmax_worker(&smj, 0u, 1u);
@@ -1754,6 +1775,9 @@ int oxn_attn_run(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
                         mgj.do_merge      = 1;
                         mgj.also_pack_kv  = 0;
                         mgj.also_prep_q   = 0;
+                        atomic_init(&mgj.next_rt, 0u);
+                        atomic_init(&mgj.kv_job.next_pair, 0u);
+                        atomic_init(&mgj.pq_job.next_rt, 0u);
                         if (nw > 0u) {
                             oxn_hvx_pool_submit(pool, attn_merge_worker, &mgj);
                             uint64_t ht0 = attn_cycles();
@@ -1761,6 +1785,7 @@ int oxn_attn_run(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
                                                  v_wt_base + (size_t)kb * kv_wt_blk_elms,
                                                  scales_pv, r_qb, nd, c_cur, Ck, Ck, nd);
                             hmx_cyc += attn_cycles() - ht0;
+                            if (t0_hvx) { attn_merge_worker(&mgj, nw, nw + 1u); asm volatile("syncht" ::: "memory"); }
                             oxn_hvx_pool_wait(pool);
                         } else {
                             attn_merge_worker(&mgj, 0u, 1u);
@@ -1773,12 +1798,14 @@ int oxn_attn_run(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
                     } else if (pending_ep2) {
                         /* Overlap 2nd half of gated epilogue[qb-1] with idle PV[qb, 0] HMX shadow! */
                         if (nw > 0u) {
+                            atomic_init(&ep2_job.next_item, 0u);
                             oxn_hvx_pool_submit(pool, attn_epilogue_worker, &ep2_job);
                             uint64_t ht0 = attn_cycles();
                             attn_hmx_dot_strided(pv_tiles[cur], sp_tiles[cur],
                                                  v_wt_base + (size_t)kb * kv_wt_blk_elms,
                                                  scales_pv, r_qb, nd, c_cur, Ck, Ck, nd);
                             hmx_cyc += attn_cycles() - ht0;
+                            if (t0_hvx) { attn_epilogue_worker(&ep2_job, nw, nw + 1u); asm volatile("syncht" ::: "memory"); }
                             oxn_hvx_pool_wait(pool);
                         } else {
                             attn_epilogue_worker(&ep2_job, 0u, 1u);
@@ -1830,6 +1857,9 @@ int oxn_attn_run(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
                 mgj.do_merge      = (n_kblk_qb > 0u) ? 1 : 0;
                 mgj.also_pack_kv  = 0;
                 mgj.also_prep_q   = 0;
+                        atomic_init(&mgj.next_rt, 0u);
+                        atomic_init(&mgj.kv_job.next_pair, 0u);
+                        atomic_init(&mgj.pq_job.next_rt, 0u);
 
                 uint32_t r_qb_next = 0u;
                 if (qb + 1u < n_qb) {
@@ -1851,8 +1881,9 @@ int oxn_attn_run(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
                     mgj.pq_job.m_valid = m_val_n;
                     mgj.pq_job.r_qb    = r_qb_next;
                     mgj.pq_job.D       = D;
+                    atomic_init(&mgj.pq_job.next_rt, 0u);
                 }
-                attn_run_sync(pool, nw, attn_merge_worker, &mgj);
+                attn_run_sync(pool, nw, t0_hvx, attn_merge_worker, &mgj);
 
                 /* Prefetch Q[qb+2] now that q_raw[qs] was consumed at qb and q_raw[qsn] was just packed! */
                 if (qb + 2u < n_qb) {
@@ -1881,7 +1912,7 @@ int oxn_attn_run(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
                     gated ? gate_raw[qs] : NULL,
                     o_out[qs],
                     bq, gqa, bq_tok, write_rows, D, out_tiles,
-                    0u, 0u
+                    0u, 0u, 0
                 };
 
                 /* Overlap epilogue[qb] (4xHVX) with QK^T[qb+1, 0] (HMX) — and for gated, split 2nd half into PV[qb+1, 0]! */
@@ -1898,6 +1929,7 @@ int oxn_attn_run(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
                             ej.item_begin = 0u;
                             ej.item_end   = mid_ep;
                             ep2_job       = ej;
+                            atomic_init(&ep2_job.next_item, 0u);
                             ep2_job.item_begin = mid_ep;
                             ep2_job.item_end   = total_ep;
                             ep2_qs        = qs;
@@ -1909,10 +1941,12 @@ int oxn_attn_run(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
                         }
                     }
                     if (nw > 0u) {
+                        atomic_init(&ej.next_item, 0u);
                         oxn_hvx_pool_submit(pool, attn_epilogue_worker, &ej);
                         uint64_t ht0 = attn_cycles();
                         attn_hmx_dot_strided(sp_tiles[0], q_tiles, k_wt_base, scales_qk, r_qb_next, c0_next, nd, nd, nd, Ck);
                         hmx_cyc += attn_cycles() - ht0;
+                        if (t0_hvx) { attn_epilogue_worker(&ej, nw, nw + 1u); asm volatile("syncht" ::: "memory"); }
                         oxn_hvx_pool_wait(pool);
                     } else {
                         attn_epilogue_worker(&ej, 0u, 1u);
@@ -1936,7 +1970,8 @@ int oxn_attn_run(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
                         }
                     }
                 } else {
-                    attn_run_sync(pool, nw, attn_epilogue_worker, &ej);
+                    atomic_init(&ej.next_item, 0u);
+                    attn_run_sync(pool, nw, t0_hvx, attn_epilogue_worker, &ej);
                     if (!attn_push_out_dma(dq, &pushed, &out_seq[qs], &out_inflight[qs],
                                            o_ddr, o_out[qs], hkv_i, t0, bq, write_rows,
                                            gqa, hq, D, bq_tok, out_tiles)) {
@@ -1982,8 +2017,9 @@ int oxn_attn_run(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
                 attn_fill_row_valid_end(row_valid_end, t0, bq, r_qb, gqa, q_pos0, nkv, causal);
 
                 {
-                    struct attn_prep_q_job pqj = { q_raw[qs], q_tiles, o_acc[0], m_run_v[0], l_run_v[0], m_val, r_qb, D };
-                    attn_run_sync(pool, nw, attn_prep_q_worker, &pqj);
+                    struct attn_prep_q_job pqj = { q_raw[qs], q_tiles, o_acc[0], m_run_v[0], l_run_v[0], m_val, r_qb, D, 0 };
+                    atomic_init(&pqj.next_rt, 0u);
+                    attn_run_sync(pool, nw, t0_hvx, attn_prep_q_worker, &pqj);
                 }
 
                 const uint32_t q_pos_max = q_pos0 + t0 + bq - 1u;
@@ -2015,6 +2051,7 @@ int oxn_attn_run(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
                         smj.eff_scale_log2e = eff_scale_fb;
                         smj.full_valid      = (!has_pad_rows && (k0 + Bk <= min_ve)) ? 1 : 0;
                         smj.qk_folded       = qk_folded;
+                        atomic_init(&smj.next_rt, 0u);
 
                         uint64_t s1_t0 = attn_cycles();
                         if (nw > 0u) {
@@ -2027,8 +2064,10 @@ int oxn_attn_run(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
                                                      scales_qk, r_qb, c_nxt, nd, nd, nd, Ck);
                                 hmx_cyc += attn_cycles() - ht0;
                             }
-                            oxn_hvx_pool_wait(pool);
-                        } else {
+                            
+                                                if (t0_hvx) { attn_softmax_worker(&smj, nw, nw + 1u); asm volatile("syncht" ::: "memory"); }
+                        oxn_hvx_pool_wait(pool);
+                    } else {
                             attn_softmax_worker(&smj, 0u, 1u);
                             if (kb + 1u < n_kblk_qb) {
                                 const uint32_t c_nxt = attn_c_eff((kb + 1u) * Bk, max_ve, Ck, qk_folded);
@@ -2059,6 +2098,9 @@ int oxn_attn_run(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
                             mgj.do_merge      = 1;
                             mgj.also_pack_kv  = 0;
                             mgj.also_prep_q   = 0;
+                        atomic_init(&mgj.next_rt, 0u);
+                        atomic_init(&mgj.kv_job.next_pair, 0u);
+                        atomic_init(&mgj.pq_job.next_rt, 0u);
                             if (nw > 0u) {
                                 oxn_hvx_pool_submit(pool, attn_merge_worker, &mgj);
                                 uint64_t ht0 = attn_cycles();
@@ -2066,7 +2108,8 @@ int oxn_attn_run(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
                                                      v_wt_base + (size_t)kb * kv_wt_blk_elms,
                                                      scales_pv, r_qb, nd, c_cur, Ck, Ck, nd);
                                 hmx_cyc += attn_cycles() - ht0;
-                                oxn_hvx_pool_wait(pool);
+                                if (t0_hvx) { attn_merge_worker(&mgj, nw, nw + 1u); asm volatile("syncht" ::: "memory"); }
+                            oxn_hvx_pool_wait(pool);
                             } else {
                                 attn_merge_worker(&mgj, 0u, 1u);
                                 uint64_t ht0 = attn_cycles();
@@ -2105,8 +2148,9 @@ int oxn_attn_run(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
                         }
 
                         wait_cyc += attn_wait_seq(dq, &popped, kv_seq[0]);
-                        struct attn_pack_kv_job kvj0 = { k_raw[0], v_raw[0], k_wt_base, v_wt_base, bk0, Bk, D, kv_q8 };
-                        attn_run_sync(pool, nw, attn_pack_kv_worker, &kvj0);
+                        struct attn_pack_kv_job kvj0 = { k_raw[0], v_raw[0], k_wt_base, v_wt_base, bk0, Bk, D, kv_q8, 0 };
+                        atomic_init(&kvj0.next_pair, 0u);
+                        attn_run_sync(pool, nw, t0_hvx, attn_pack_kv_worker, &kvj0);
 
                         /* raw[0] is now free: prefetch kb=2 into raw[0]! */
                         if (n_kblk_qb > 2u) {
@@ -2128,13 +2172,15 @@ int oxn_attn_run(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
                                 k_raw[1], v_raw[1],
                                 k_wt_base + kv_wt_blk_elms,
                                 v_wt_base + kv_wt_blk_elms,
-                                bk1, Bk, D, kv_q8
+                                bk1, Bk, D, kv_q8, 0
                             };
+                            atomic_init(&kvj1.next_pair, 0u);
                             if (nw > 0u) {
                                 oxn_hvx_pool_submit(pool, attn_pack_kv_worker, &kvj1);
                                 uint64_t ht0 = attn_cycles();
                                 attn_hmx_dot_strided(sp_tiles[0], q_tiles, k_wt_base, scales_qk, r_qb, c0_st, nd, nd, nd, Ck);
                                 hmx_cyc += attn_cycles() - ht0;
+                                if (t0_hvx) { attn_pack_kv_worker(&kvj1, nw, nw + 1u); asm volatile("syncht" ::: "memory"); }
                                 oxn_hvx_pool_wait(pool);
                             } else {
                                 attn_pack_kv_worker(&kvj1, 0u, 1u);
@@ -2181,6 +2227,7 @@ int oxn_attn_run(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
                         smj.eff_scale_log2e = eff_scale_fb;
                         smj.full_valid      = (!has_pad_rows && (k0 + Bk <= min_ve)) ? 1 : 0;
                         smj.qk_folded       = qk_folded;
+                        atomic_init(&smj.next_rt, 0u);
 
                         uint64_t s1_t0 = attn_cycles();
                         if (nw > 0u) {
@@ -2193,8 +2240,10 @@ int oxn_attn_run(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
                                                      scales_qk, r_qb, c_nxt, nd, nd, nd, Ck);
                                 hmx_cyc += attn_cycles() - ht0;
                             }
-                            oxn_hvx_pool_wait(pool);
-                        } else {
+                            
+                                                if (t0_hvx) { attn_softmax_worker(&smj, nw, nw + 1u); asm volatile("syncht" ::: "memory"); }
+                        oxn_hvx_pool_wait(pool);
+                    } else {
                             attn_softmax_worker(&smj, 0u, 1u);
                             if (kb + 1u < n_kblk_qb) {
                                 const uint32_t c_nxt = attn_c_eff((kb + 1u) * Bk, max_ve, Ck, qk_folded);
@@ -2228,6 +2277,9 @@ int oxn_attn_run(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
                             mgj.do_merge      = do_mg;
                             mgj.also_pack_kv  = do_pk;
                             mgj.also_prep_q   = 0;
+                        atomic_init(&mgj.next_rt, 0u);
+                        atomic_init(&mgj.kv_job.next_pair, 0u);
+                        atomic_init(&mgj.pq_job.next_rt, 0u);
                             if (do_pk) {
                                 const uint32_t r_next2 = (kb + 2u) & 1u;
                                 wait_cyc += attn_wait_seq(dq, &popped, kv_seq[r_next2]);
@@ -2241,6 +2293,7 @@ int oxn_attn_run(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
                                 mgj.kv_job.Bk    = Bk;
                                 mgj.kv_job.D     = D;
                                 mgj.kv_job.kv_q8 = kv_q8;
+                                atomic_init(&mgj.kv_job.next_pair, 0u);
                             }
                             if (nw > 0u) {
                                 oxn_hvx_pool_submit(pool, attn_merge_worker, &mgj);
@@ -2249,7 +2302,8 @@ int oxn_attn_run(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
                                                      v_wt_base + (size_t)w0 * kv_wt_blk_elms,
                                                      scales_pv, r_qb, nd, c_cur, Ck, Ck, nd);
                                 hmx_cyc += attn_cycles() - ht0;
-                                oxn_hvx_pool_wait(pool);
+                                if (t0_hvx) { attn_merge_worker(&mgj, nw, nw + 1u); asm volatile("syncht" ::: "memory"); }
+                            oxn_hvx_pool_wait(pool);
                             } else {
                                 attn_merge_worker(&mgj, 0u, 1u);
                                 uint64_t ht0 = attn_cycles();
@@ -2290,7 +2344,10 @@ int oxn_attn_run(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
                     mgj.do_merge      = 1;
                     mgj.also_pack_kv  = 0;
                     mgj.also_prep_q   = 0;
-                    attn_run_sync(pool, nw, attn_merge_worker, &mgj);
+                        atomic_init(&mgj.next_rt, 0u);
+                        atomic_init(&mgj.kv_job.next_pair, 0u);
+                        atomic_init(&mgj.pq_job.next_rt, 0u);
+                    attn_run_sync(pool, nw, t0_hvx, attn_merge_worker, &mgj);
                 }
 
                 if (gated) {
@@ -2311,9 +2368,10 @@ int oxn_attn_run(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
                         gated ? gate_raw[qs] : NULL,
                         o_out[qs],
                         bq, gqa, bq_tok, write_rows, D, out_tiles,
-                        0u, 0u
+                        0u, 0u, 0
                     };
-                    attn_run_sync(pool, nw, attn_epilogue_worker, &ej);
+                    atomic_init(&ej.next_item, 0u);
+                    attn_run_sync(pool, nw, t0_hvx, attn_epilogue_worker, &ej);
                 }
 
                 if (!attn_push_out_dma(dq, &pushed, &out_seq[qs], &out_inflight[qs],
