@@ -9,11 +9,42 @@ use std::time::Instant;
 mod ring;
 
 use std::{collections::HashMap, fs::File, os::unix::fs::FileExt, path::Path, sync::Arc};
+// Cache hints are best effort. Only issue whole-file hints at bulk load
+// boundaries or teardown, never once per routed expert.
+pub(crate) fn discard_file_cache(file: &File) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: the borrowed descriptor remains open for this pointer-free call.
+        unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = file;
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn discard_shards<'a>(spans: impl Iterator<Item = &'a Span>) {
+    use std::os::fd::AsRawFd;
+    let mut seen = std::collections::HashSet::new();
+    for span in spans {
+        let file = &span.src.file;
+        if seen.insert(file.as_raw_fd()) {
+            discard_file_cache(file);
+        }
+    }
+}
+
 pub struct Source {
     pub file: File,
     direct: Option<File>,
     size: u64,
 }
+impl Drop for Source {
+    fn drop(&mut self) {
+        discard_file_cache(&self.file);
+    }
+}
+
 impl Source {
     pub fn open(path: &Path) -> Result<Arc<Self>> {
         let file = File::open(path).map_err(|e| e.to_string())?;
@@ -41,6 +72,10 @@ impl Source {
         };
         #[cfg(not(target_os = "linux"))]
         let direct = None;
+        // Publish freshly written checkpoint data before bypassing the page
+        // cache. If the filesystem cannot establish that boundary, keep the
+        // buffered descriptor. Never flush on the per-expert read path.
+        let direct = direct.filter(|_| file.sync_data().is_ok());
         Ok(Arc::new(Self { file, direct, size }))
     }
 }
@@ -69,8 +104,13 @@ impl Span {
             len,
         }
     }
+    // Reading a sub-page tensor through O_DIRECT fetches at least a full
+    // page and can race writeback of adjacent tensors on a fresh shard.
+    fn direct(&self) -> Option<&File> {
+        self.src.direct.as_ref().filter(|_| self.len >= 4096)
+    }
     pub fn read(&self, cold: bool) -> Result<Vec<u8>> {
-        if let (true, Some(f)) = (cold, &self.src.direct) {
+        if let (true, Some(f)) = (cold, self.direct()) {
             let skip = (self.off % 4096) as usize;
             let n = (skip + self.len).next_multiple_of(4096);
             let mut buf = MmapMut::map_anon(n).map_err(|e| e.to_string())?;
@@ -395,7 +435,7 @@ impl Span {
             .checked_next_multiple_of(4096)
             .ok_or("Nano staging overflow")?;
         let dst = dst.get_mut(..padded).ok_or("Nano staging overflow")?;
-        if !self.src.direct.as_ref().is_some_and(|f| {
+        if !self.direct().is_some_and(|f| {
             f.read_at(dst, self.off - skip as u64)
                 .is_ok_and(|n| n >= end)
         }) {
@@ -1089,6 +1129,17 @@ impl Cache {
                 self.age[*k] = age[part];
                 age[part] -= 1;
                 self.admit_image(*k, bytes)?;
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            discard_shards(
+                jobs.iter()
+                    .flat_map(|(_, _, e)| e.0.iter())
+                    .flat_map(|(data, scale)| std::iter::once(data).chain(scale)),
+            );
+            if let Some(pack) = &self.sidecar {
+                pack.discard_cache();
             }
         }
         Ok(())

@@ -139,11 +139,14 @@ impl Flight {
         let mut counts = vec![Parts::default(); reads.len()];
         for (index, job) in reads.iter_mut().enumerate() {
             for r in &mut job.0 {
-                let file = r.span.src.direct.as_ref().unwrap_or(&r.span.src.file);
+                let file = r.span.direct().unwrap_or(&r.span.src.file);
                 let n = parts(r.span.len, limit);
                 let step = r.span.len / PAGE / n * PAGE;
                 let mut start = 0;
-                let fixed = files.iter().position(|src| Arc::ptr_eq(src, &r.span.src));
+                let fixed = r
+                    .span
+                    .direct()
+                    .and_then(|_| files.iter().position(|src| Arc::ptr_eq(src, &r.span.src)));
                 let buffer = match &r.data {
                     Slot::Fixed(l) => pool.iter().position(|h| Arc::ptr_eq(h, &l.home)),
                     Slot::Plain(_) => None,
@@ -402,7 +405,7 @@ impl Issuer {
         for r in reads.iter().flat_map(|j| &j.0) {
             let src = &r.span.src;
             if files.len() < 128
-                && src.direct.is_some()
+                && r.span.direct().is_some()
                 && !files.iter().any(|s| Arc::ptr_eq(s, src))
             {
                 files.push(src.clone());
@@ -841,4 +844,42 @@ fn interleaved_parts_publish_only_complete_experts() {
     assert_eq!(parts[0].complete(17, 4096), None);
     assert_eq!(parts[1].complete(1024, 1024), Some(true));
     assert_eq!(parts[0].complete(4096, 4096), Some(false));
+}
+
+// Scale tensors may share a page with a larger direct-I/O tensor. Both
+// descriptors must still see the original bytes after releasing cached pages.
+#[test]
+fn fresh_unlinked_shard_preserves_small_scales() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let bytes: Vec<_> = (0..3 * PAGE).map(|i| (i % 251 + 1) as u8).collect();
+    std::fs::write(file.path(), &bytes).unwrap();
+    let source = Source::open(file.path()).unwrap();
+    drop(file);
+    let scale = Span::new(&source, (PAGE - 11) as u64, 32).unwrap();
+    let codes = Span::new(&source, (PAGE + 21) as u64, PAGE).unwrap();
+    assert!(scale.direct().is_none());
+    let mut scratch = MmapMut::map_anon(2 * PAGE).unwrap();
+    let mut ring = IoUring::new(512).ok();
+    for _ in 0..4 {
+        super::discard_shards([&scale, &codes].into_iter());
+        for span in [&scale, &codes] {
+            let range = span.read_into(&mut scratch).unwrap();
+            assert_eq!(&scratch[range], &bytes[span.off as usize..][..span.len]);
+        }
+        if ring.is_some() {
+            let expert = Expert([(codes.clone(), None), (scale.clone(), None)]);
+            let mut flight = Flight::start(&mut ring, &[(0, expert)]).unwrap();
+            let (id, data) = flight.wait_one().unwrap();
+            assert_eq!(id, 0);
+            let data = data.unwrap();
+            for span in [&scale, &codes] {
+                assert_eq!(
+                    data.get(span).unwrap(),
+                    &bytes[span.off as usize..][..span.len]
+                );
+            }
+            ring = flight.release();
+            assert!(ring.is_some());
+        }
+    }
 }

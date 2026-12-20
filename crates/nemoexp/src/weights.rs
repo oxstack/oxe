@@ -1730,6 +1730,12 @@ impl Files {
                 plan.hmx = Some(crate::hmx::Slot::new(rt, expert_config, s)?);
             }
         }
+        // Dense matrices now own their bytes. Expert and embedding spans can
+        // keep the checkpoint open for the lifetime of the engine.
+        #[cfg(target_os = "linux")]
+        if load {
+            crate::cache::discard_shards(self.map.values().map(|t| &t.span));
+        }
         Ok(plan)
     }
 }
