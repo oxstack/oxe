@@ -470,8 +470,22 @@ pub fn convert_xray(
     format: Format,
     profile: &Path,
 ) -> Result<()> {
+    convert_xray_budgeted(checkpoint, output, format, profile, None)
+}
+
+/// Optional whole-file limit in decimal GB, including the authenticated index.
+pub fn convert_xray_budgeted(
+    checkpoint: &Path,
+    output: &Path,
+    format: Format,
+    profile: &Path,
+    target_gb: Option<f64>,
+) -> Result<()> {
+    if target_gb.is_some_and(|gb| !gb.is_finite() || gb <= 0.) {
+        return Err("--target-gb requires a positive finite number of decimal GB".into());
+    }
     let plan = Files::stq_source(checkpoint)?;
-    write_profile(&plan, output, format, profile, |k| {
+    write_profile(&plan, output, format, profile, target_gb, |k| {
         plan.blocks[k / NANO.experts].1.experts[k % NANO.experts].raw()
     })
 }
@@ -481,13 +495,14 @@ fn write_profile(
     output: &Path,
     format: Format,
     profile: &Path,
+    target_gb: Option<f64>,
     source: impl Fn(usize) -> Result<Vec<u8>>,
 ) -> Result<()> {
-    let rates = profile_rates(plan, profile)?;
+    let rates = profile_rates(plan, profile, target_gb)?;
     write_records(plan, output, format, |k| Ok(rates[k]), source)
 }
 
-fn profile_rates(plan: &Plan, path: &Path) -> Result<Vec<Rate>> {
+fn profile_rates(plan: &Plan, path: &Path, target_gb: Option<f64>) -> Result<Vec<Rate>> {
     use serde::Deserialize;
     #[derive(Deserialize)]
     struct Profile {
@@ -505,6 +520,9 @@ fn profile_rates(plan: &Plan, path: &Path) -> Result<Vec<Rate>> {
         expert_id: usize,
         bucket: String,
         bpw: f64,
+        keep_mass: Option<f64>,
+        hits: Option<u64>,
+        prompts: Option<u64>,
     }
     let bytes = crate::weights::json(path, 16 << 20)?;
     let mut profile: Profile = serde_json::from_slice(&bytes)
@@ -529,6 +547,9 @@ fn profile_rates(plan: &Plan, path: &Path) -> Result<Vec<Rate>> {
     }
     profile.layers.sort_unstable_by_key(|l| l.layer);
     let mut rates = vec![Rate::TwoAndHalf; KEYS];
+    let mut high = Vec::new();
+    let mut counts = [0usize; 3];
+    let mut bytes = index_bytes(keys(plan).count());
     for ((block, (_, w)), mut layer) in layers.zip(profile.layers) {
         if block != layer.layer || layer.experts.len() != w.experts.len() {
             return Err(format!(
@@ -542,7 +563,8 @@ fn profile_rates(plan: &Plan, path: &Path) -> Result<Vec<Rate>> {
                     "missing or duplicate xray expert at block {block}, ID {id}"
                 ));
             }
-            rates[block * NANO.experts + id] = match (expert.bucket.as_str(), expert.bpw) {
+            let k = block * NANO.experts + id;
+            let rate = match (expert.bucket.as_str(), expert.bpw) {
                 ("High", 3.0) => Rate::Three,
                 ("SafeUnknown", 2.5) => Rate::TwoAndHalf,
                 ("ForeignSpecialist", 2.0) => Rate::Two,
@@ -552,9 +574,61 @@ fn profile_rates(plan: &Plan, path: &Path) -> Result<Vec<Rate>> {
                     ))
                 }
             };
+            if rate == Rate::Three && target_gb.is_some() {
+                let (Some(mass), Some(hits), Some(prompts)) =
+                    (expert.keep_mass, expert.hits, expert.prompts)
+                else {
+                    return Err(
+                        "--target-gb requires xray keep_mass, hits and prompts for High experts"
+                            .into(),
+                    );
+                };
+                if !mass.is_finite() || mass < 0. {
+                    return Err("invalid xray keep_mass".into());
+                }
+                high.push((mass, hits, prompts, k));
+            }
+            counts[rate as usize - 4] += 1;
+            bytes += length(rate);
+            rates[k] = rate;
         }
     }
+    // Compare in decimal GB to avoid rounding an exact byte threshold
+    // down by one when multiplying a parsed decimal by 1e9.
+    let gb = |n: usize| n as f64 / 1e9;
+    if let Some(limit) = target_gb.filter(|&limit| gb(bytes) > limit) {
+        let saving = length(Rate::Three) - length(Rate::TwoAndHalf);
+        let floor = bytes - high.len() * saving;
+        if gb(floor) > limit {
+            return Err(format!(
+                "--target-gb below minimum {:.9} GB ({floor} bytes) at the 2.5 bpw protected floor",
+                gb(floor)
+            ));
+        }
+        // Flattened key breaks ties in (layer, expert_id) order.
+        high.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap());
+        for (_, _, _, k) in high {
+            rates[k] = Rate::TwoAndHalf;
+            counts[2] -= 1;
+            counts[1] += 1;
+            bytes -= saving;
+            if gb(bytes) <= limit {
+                break;
+            }
+        }
+    }
+    eprintln!(
+        "XRAY experts by bpw: 3.0={} 2.5={} 2.0={} pack={:.9} GB ({bytes} bytes)",
+        counts[2],
+        counts[1],
+        counts[0],
+        gb(bytes)
+    );
     Ok(rates)
+}
+
+fn index_bytes(count: usize) -> usize {
+    40 + 33 * count + 32
 }
 
 /// Supply rates by (block, expert) from an external sensitivity profile.
@@ -605,10 +679,8 @@ fn write_records(
     }
     let mut tmp = tempfile::NamedTempFile::new_in(output.parent().unwrap_or(Path::new(".")))
         .map_err(io_error)?;
-    tmp.seek(SeekFrom::Start(
-        (h.len() + 33 * keys(plan).count() + 32) as u64,
-    ))
-    .map_err(io_error)?;
+    tmp.seek(SeekFrom::Start(index_bytes(keys(plan).count()) as u64))
+        .map_err(io_error)?;
     for k in keys(plan) {
         let rate = rate(k)?;
         let raw = source(k)?;
@@ -700,7 +772,8 @@ pub(crate) struct Store {
     sparse: bool,
     workers: Vec<Worker>,
     order: Vec<usize>,
-    fifo: std::collections::VecDeque<(usize, usize)>,
+    ring: std::collections::VecDeque<(usize, usize)>,
+    refs: Vec<u8>,
     cursor: usize,
     used: usize,
     // Successful reads write a contiguous prefix before wrapping to zero.
@@ -738,7 +811,7 @@ impl Store {
     ) -> Result<(Self, [u8; 32])> {
         let mut file = File::open(path).map_err(io_error)?;
         let count = keys(plan).count();
-        let mut h = vec![0; 40 + 33 * count];
+        let mut h = vec![0; index_bytes(count) - 32];
         let mut checksum = [0; 32];
         file.read_exact(&mut h).map_err(io_error)?;
         file.read_exact(&mut checksum).map_err(io_error)?;
@@ -796,7 +869,8 @@ impl Store {
                         Worker { panel, zeros: 0 }
                     })
                     .collect(),
-                fifo: std::collections::VecDeque::with_capacity(count),
+                ring: std::collections::VecDeque::with_capacity(count),
+                refs: vec![0; KEYS],
                 cursor: 0,
                 used: 0,
                 written: 0,
@@ -824,50 +898,66 @@ impl Store {
     }
     pub(crate) fn stats(&self, bytes: usize) -> String {
         format!(" stq_format={} stq_arena_bytes={bytes} stq_capacity_estimate={} stq_resident={} stq_used_bytes={} stq_written_bytes={}",
-            if self.sparse {"oxstq2"} else {"oxstq1"}, self.capacity(bytes), self.fifo.len(), self.used, self.written)
+            if self.sparse {"oxstq2"} else {"oxstq1"}, self.capacity(bytes), self.ring.len(), self.used, self.written)
     }
     fn clear(&mut self) {
-        for (k, _) in self.fifo.drain(..) {
+        for (k, _) in self.ring.drain(..) {
+            self.refs[k] = 0;
             self.entries[k].as_mut().unwrap().resident = None;
         }
         self.cursor = 0;
         self.used = 0;
     }
-    // Both admission and scheduling must use exactly the same wrap boundary.
-    fn write_cursor(&self, capacity: usize, size: usize) -> usize {
-        let remaining = capacity - self.cursor % capacity;
-        if remaining < size {
-            self.cursor + remaining
-        } else {
-            self.cursor
+    // Physical offsets in circular order from cursor. Rotate only metadata,
+    // preserving even the cold prefix of a span blocked by a hot record.
+    // Each skip consumes one of at most three credits per resident. No
+    // credits accrue during a scan, so even a full, hot ring terminates.
+    fn prepare_span(&mut self, capacity: usize, size: usize) -> usize {
+        'scan: loop {
+            if capacity - self.cursor < size {
+                let suffix = self
+                    .ring
+                    .iter()
+                    .take_while(|&&(_, at)| at >= self.cursor)
+                    .count();
+                self.ring.rotate_left(suffix);
+                self.cursor = 0;
+            }
+            let mut victims = 0;
+            for &(key, at) in &self.ring {
+                if at < self.cursor || at >= self.cursor + size {
+                    break;
+                }
+                victims += 1;
+                if self.refs[key] != 0 {
+                    self.refs[key] -= 1;
+                    self.cursor = at + length(self.entries[key].as_ref().unwrap().rate);
+                    self.ring.rotate_left(victims);
+                    continue 'scan;
+                }
+            }
+            return victims;
         }
     }
 
-    // FIFO byte ring. A wrap can leave a short unused suffix. Evict all
-    // overlapping records before reading so a failed read cannot publish data.
     fn fetch(&mut self, k: usize, arena: &mut [u8]) -> Result<(Rate, usize)> {
         let entry = self.entries[k].as_ref().ok_or("missing STQ expert")?;
         let rate = entry.rate;
         if let Some(pos) = entry.resident {
+            self.refs[k] = (self.refs[k] + 1).min(3);
             return Ok((rate, pos));
         }
         let size = length(rate);
         if size > arena.len() {
             return Err("short STQ arena".into());
         }
-        if self.cursor > usize::MAX - 2 * arena.len() {
-            self.clear();
-        }
-        self.cursor = self.write_cursor(arena.len(), size);
-        let pos = self.cursor % arena.len();
-        while let Some(&(old, at)) = self.fifo.front() {
-            if self.cursor + size - at <= arena.len() {
-                break;
-            }
+        let victims = self.prepare_span(arena.len(), size);
+        let pos = self.cursor;
+        // Unpublish before reading, including on a failed or corrupt read.
+        for (old, _) in self.ring.drain(..victims) {
             let e = self.entries[old].as_mut().unwrap();
             self.used -= length(e.rate);
             e.resident = None;
-            self.fifo.pop_front();
         }
         let e = self.entries[k].as_mut().unwrap();
         let dst = &mut arena[pos..pos + size];
@@ -889,7 +979,7 @@ impl Store {
         }
         debug_assert!(pos <= self.written);
         self.written = self.written.max(pos + size);
-        self.fifo.push_back((k, self.cursor));
+        self.ring.push_back((k, self.cursor));
         self.cursor += size;
         self.used += size;
         e.resident = Some(pos);
@@ -958,18 +1048,21 @@ impl Store {
 
     // A miss writes one contiguous range, possibly after wrapping. Complete
     // any overlapping borrows before fetch can evict and overwrite them.
-    fn overlaps(&self, key: usize, capacity: usize, jobs: &[Job<'_>]) -> bool {
+    fn overlaps(&mut self, key: usize, capacity: usize, jobs: &[Job<'_>]) -> bool {
         let Some(entry) = &self.entries[key] else {
             return false;
         };
         if entry.resident.is_some() || jobs.is_empty() {
             return false;
         }
-        if self.cursor > usize::MAX - 2 * capacity {
+        let size = length(entry.rate);
+        if size > capacity {
             return true;
         }
-        let size = length(entry.rate);
-        let pos = self.write_cursor(capacity, size) % capacity;
+        // Leave the hand at the selected cold span. Dispatch cannot change
+        // the ring, so fetch will find that span without aging another key.
+        self.prepare_span(capacity, size);
+        let pos = self.cursor;
         jobs.iter()
             .any(|&(rate, at, _)| pos < at + length(rate) && at < pos + size)
     }
@@ -1086,7 +1179,7 @@ impl Store {
             s.rows[..NANO.latent].copy_from_slice(&latent[0]);
             s.prepare::<1>(NANO.latent);
             // Finish all borrowed records before a miss can wrap the
-            // ring and overwrite one. Hits never move the FIFO cursor.
+            // ring and overwrite one. Hits never move the CLOCK hand.
             let mut jobs = [(Rate::Two, 0); 10];
             let mut first = 0;
             for (i, &id) in group.iter().enumerate() {
