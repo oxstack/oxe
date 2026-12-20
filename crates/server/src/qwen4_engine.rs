@@ -305,6 +305,51 @@ impl Qwen4SpecCost {
         self.draft_calibrated = true;
     }
 
+    /// A graft can change both the committed path and the verify cost.
+    /// Keep mixed rounds out of both neural estimators, even on an early miss.
+    #[allow(clippy::too_many_arguments)]
+    fn observe_neural_round(
+        &mut self,
+        guard: &mut model::dflash::DsparkGuard,
+        used_neural: bool,
+        used_hybrid: bool,
+        step_ms: f64,
+        parents: &[i32],
+        raw: &[f32],
+        survivals: &[f32],
+        path: &[i32],
+        active: usize,
+    ) -> bool {
+        if !used_neural {
+            return false;
+        }
+        if used_hybrid {
+            guard.observe_horizon_miss(path.len() == 1);
+            return false;
+        }
+        if parents.len() >= 2 {
+            let mut indices = [0usize; qwen4exp::mtp_graph::MAX_VERIFY];
+            for (dst, &node) in indices.iter_mut().zip(path) {
+                *dst = node as usize;
+            }
+            self.observe_tree_acceptance_raw(
+                parents,
+                raw,
+                survivals,
+                &indices[..path.len()],
+                active,
+                true,
+            );
+        }
+        guard.observe_neural_step_with_plain_obs(
+            path.len(),
+            step_ms,
+            1000. / self.inner().plain_verify_ms(),
+            self.inner().has_plain_obs(),
+        );
+        true
+    }
+
     fn observe_tree_acceptance_raw(
         &mut self,
         parents: &[i32],
@@ -3432,7 +3477,7 @@ impl Qwen4Engine {
         } else {
             None
         };
-        let dflash2 = if use_dflash2 {
+        let mut dflash2 = if use_dflash2 {
             let draft_path = draft_model.unwrap();
             let t_ld = std::time::Instant::now();
             // DFlash2 reopens a single GGUF to build its draft vocabulary.
@@ -3608,7 +3653,11 @@ impl Qwen4Engine {
             None
         };
         // Residency is known only after admitting expert slabs.
-        if spec_tree::LINUX_ARM && !experts.as_ref().is_some_and(|e| e.is_fully_resident()) {
+        let resident = experts.as_ref().is_some_and(|e| e.is_fully_resident());
+        if let Some(df) = &mut dflash2 {
+            df.guard.set_resident(resident);
+        }
+        if spec_tree::LINUX_ARM && !resident {
             if let Some(m) = &mut mtp {
                 m.budget = None;
                 m.max_depth = m.max_depth.min(3);
@@ -5492,21 +5541,6 @@ impl Qwen4Engine {
                 verify_s * 1e3,
             );
         }
-        if used_neural && n >= 2 {
-            let mut path_u = [0usize; qwen4exp::mtp_graph::MAX_VERIFY];
-            for r in 0..commit_m {
-                path_u[r] = path[r] as usize;
-            }
-            self.spec_cost.observe_tree_acceptance_raw(
-                &parents[..n],
-                &raw_surv_arr[..n],
-                &surv_arr[..n],
-                &path_u[..commit_m],
-                n_active,
-                true,
-            );
-        }
-
         let accepted = commit_m - 1;
         if is_tree {
             self.ctx
@@ -5542,21 +5576,22 @@ impl Qwen4Engine {
         self.spec_drafted += n_draft as u64;
         self.spec_accepted += accepted as u64;
 
-        let plain_tps = 1000.0 / self.spec_cost.inner().plain_verify_ms();
-        let has_plain_obs = self.spec_cost.inner().has_plain_obs();
         {
             let df = self.dflash2.as_mut().unwrap();
             if let Some(src) = copy_source {
                 df.copy_survivals.observe(src, n_draft, accepted);
             }
-            if used_neural {
-                df.guard.observe_neural_step_with_plain_obs(
-                    commit_m,
-                    neural_draft_ms + verify_s * 1e3,
-                    plain_tps,
-                    has_plain_obs,
-                );
-            }
+            let pure_neural = self.spec_cost.observe_neural_round(
+                &mut df.guard,
+                used_neural,
+                used_hybrid,
+                neural_draft_ms + verify_s * 1e3,
+                &parents[..n],
+                &raw_surv_arr[..n],
+                &surv_arr[..n],
+                &path[..commit_m],
+                n_active,
+            );
             let tap_dim = df.model.tap_dim();
             let taps = self.ctx.dflash_taps_slice();
             let max_node_idx = path[..commit_m]
@@ -5636,7 +5671,7 @@ impl Qwen4Engine {
             }
             df.model.observe_tokens(&argmaxes);
             df.hot_vocab.observe(&argmaxes);
-            if used_neural && df.tree_enabled && n >= 2 && self.fast_relax_delta == 0.0 {
+            if pure_neural && df.tree_enabled && n >= 2 && self.fast_relax_delta == 0.0 {
                 df.model.observe_tree_calibration(surv_arr[1], commit_m > 1);
             }
             df.steps += 1;
@@ -7061,6 +7096,13 @@ impl Engine for Qwen4Engine {
                 return Err(EngineError(
                     "Qwen4 resident arithmetic changed during wake".into(),
                 ));
+            }
+            if let Some(df) = &mut self.dflash2 {
+                let resident = self
+                    ._experts
+                    .as_ref()
+                    .is_some_and(|e| e.is_fully_resident());
+                df.guard.set_resident(resident);
             }
             Ok(dense_ms)
         })();
@@ -10384,6 +10426,78 @@ mod tests {
                 .should_chain_second_block_cost(true, true, false, 16, 0.92, 7.4, 8, false),
             "cost gate should permit strong S_7=0.92 Block 2 on Qwen4"
         );
+    }
+
+    #[test]
+    fn qwen4_grafted_hybrid_skips_neural_feedback() {
+        use model::dflash::GuardDecision;
+
+        let mut cost = Qwen4SpecCost::new();
+        let mut guard = model::dflash::DsparkGuard::for_load(true, true);
+        let parents = [-1, 0, 1, 2, 3];
+        let surv = [1., 0.5, 0.25, 0.125, 0.0625];
+        let path = [0, 1, 2, 3, 4];
+        let initial = cost.calibration_factor(true);
+
+        // Two anchor-only hybrid rounds followed by a productive hybrid round
+        // must reset the horizon miss streak instead of triggering bypass.
+        for committed in [1, 1, 5, 1, 1] {
+            assert!(!cost.observe_neural_round(
+                &mut guard,
+                true,
+                true,
+                500.,
+                &parents,
+                &surv,
+                &surv,
+                &path[..committed],
+                5,
+            ));
+            assert_eq!(guard.decide_horizon(), GuardDecision::RunNeural);
+        }
+        // A third consecutive anchor-only hybrid round triggers the 3-round
+        // horizon bypass while still excluding timing and acceptance feedback.
+        assert!(!cost.observe_neural_round(
+            &mut guard,
+            true,
+            true,
+            500.,
+            &parents,
+            &surv,
+            &surv,
+            &path[..1],
+            5,
+        ));
+        for _ in 0..3 {
+            assert_eq!(guard.decide_horizon(), GuardDecision::Cooldown);
+        }
+        assert_eq!(guard.decide_horizon(), GuardDecision::RunNeural);
+
+        for committed in [1, 5] {
+            for _ in 0..16 {
+                cost.observe_neural_round(
+                    &mut guard,
+                    true,
+                    true,
+                    500.,
+                    &parents,
+                    &surv,
+                    &surv,
+                    &path[..committed],
+                    5,
+                );
+            }
+            assert_eq!(guard.spec_tps_ewma(), 0.);
+            assert_eq!(guard.cooldown_remaining(), 0);
+            assert_eq!(cost.calibration_factor(true), initial);
+        }
+        for _ in 0..8 {
+            cost.observe_neural_round(
+                &mut guard, true, false, 500., &parents, &surv, &surv, &path, 5,
+            );
+        }
+        assert_eq!(guard.cooldown_remaining(), 3);
+        assert!(cost.calibration_factor(true) > initial);
     }
 
     #[test]

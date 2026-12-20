@@ -9912,21 +9912,12 @@ pub fn cheap_tree_beats_neural(
     }
 }
 
-/// Skip-draft hysteresis guard for [`DsparkDriver::step_tree`]:
-/// tracks rolling EWMA of neural speculative throughput (`spec_tps`) against plain decode
-/// throughput (`plain_tps = 1000.0 / V(1)`).
-///
-/// If rolling `spec_tps < 0.985 * plain_tps` for `6` consecutive non-SAM neural steps, bypasses
-/// neural drafting for an exponentially backed-off cooldown (`4 -> 8 -> 16` steps, while O(1)
-/// SAM is still checked on every step!), then probes `1` neural draft step to re-engage
-/// immediately as soon as entropy drops (`step_tps >= 0.985 * plain_tps`).
-///
-/// When `verify_obs[1] == 0` (no live plain `V(1)` observation yet) and early neural spec
-/// throughput is borderline (`< 1.08 * prior_plain_tps` after `3` steps), schedules `1`
-/// lightweight calibration plain step so subsequent steps compare against ground-truth live
-/// `V(1)` rather than a stale cold-start prior.
+/// Streamed loads use EWMA hysteresis and escalating probes. Resident loads
+/// compare elapsed time against equivalent plain work over eight neural rounds.
+/// Both can request a live plain calibration when the prior is borderline.
 #[derive(Clone, Debug)]
 pub struct DsparkGuard {
+    resident_window: Option<[f64; 8]>,
     misses: u8,
     skip: u8,
     spec_tps_ewma: f64,
@@ -9967,6 +9958,7 @@ impl DsparkGuard {
 
     pub fn new_for_model(is_moe: bool) -> Self {
         Self {
+            resident_window: None,
             misses: 0,
             skip: 0,
             spec_tps_ewma: 0.0,
@@ -9992,16 +9984,31 @@ impl DsparkGuard {
         }
     }
 
-    /// Favor single-token target steps when measured neural throughput
-    /// falls below plain decode. The exact SAM arm still runs first.
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub fn for_load(is_moe: bool, resident: bool) -> Self {
+        let mut guard = Self::new_for_model(is_moe);
+        guard.set_resident(resident);
+        guard
+    }
+
+    /// Re-evaluate after expert admission or wake, retaining lifetime counters.
+    pub fn set_resident(&mut self, resident: bool) {
+        if resident != self.resident_window.is_some() {
+            self.reset();
+            self.resident_window = resident.then_some([0.; 8]);
+        }
+    }
+
+    /// Keep SAM first and use plain steps during a resident cooldown.
+    #[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
     pub fn prefer_plain_cooldown(&mut self) {
-        self.low_streak_trigger = 1;
-        self.cooldown_tiers = [64, 96, 128];
+        self.set_resident(true);
         self.plain_cooldown = true;
     }
 
     pub fn reset(&mut self) {
+        if let Some(window) = &mut self.resident_window {
+            window.fill(0.);
+        }
         self.misses = 0;
         self.skip = 0;
         self.spec_tps_ewma = 0.0;
@@ -10013,7 +10020,9 @@ impl DsparkGuard {
         self.cal_plain_pending = false;
     }
 
-    fn observe_horizon_miss(&mut self, missed: bool) {
+    /// Track consecutive anchor-only neural/hybrid rounds for the independent
+    /// horizon bypass controller without touching timing or EWMA calibration.
+    pub fn observe_horizon_miss(&mut self, missed: bool) {
         self.misses = if missed { self.misses + 1 } else { 0 };
         if self.misses == 3 {
             self.skip = 3;
@@ -10047,7 +10056,7 @@ impl DsparkGuard {
         if self.cooldown_remaining > 0 {
             self.cooldown_remaining -= 1;
             self.bypass_steps = self.bypass_steps.saturating_add(1);
-            if self.cooldown_remaining == 0 {
+            if self.cooldown_remaining == 0 && self.resident_window.is_none() {
                 self.probing = true;
             }
             GuardDecision::Cooldown
@@ -10113,7 +10122,21 @@ impl DsparkGuard {
         }
         self.obs = self.obs.saturating_add(1);
 
-        if self.spec_tps_ewma < thresh {
+        if let Some(window) = &mut self.resident_window {
+            // Sum time saved at the threshold, so long productive bursts count
+            // in proportion to work done. Require multiple losses to reject jitter.
+            window.rotate_left(1);
+            window[7] = tokens_out.max(1) as f64 * 1000. / plain_tps - Self::RATIO_THRESH * step_ms;
+            if self.obs >= window.len() as u32
+                && window.iter().filter(|&&saving| saving < 0.).count() >= 4
+                && window.iter().sum::<f64>() < 0.
+            {
+                self.cooldown_remaining = 3;
+                // Start a fresh episode after cooldown, never escalate on one probe.
+                self.obs = 0;
+                window.fill(0.);
+            }
+        } else if self.spec_tps_ewma < thresh {
             self.low_streak = self.low_streak.saturating_add(1);
             if self.low_streak >= self.low_streak_trigger {
                 self.cooldown_tier = 0;
@@ -10252,7 +10275,7 @@ impl DsparkDriver {
             two_block_enabled: spec_2block_enabled_from_env(),
             two_block_explicit: spec_2block_explicit_from_env(),
             cost_model: SpecCostModel::for_desc(&eng.plan.desc),
-            guard: DsparkGuard::new_for_model(eng.plan.desc.n_expert > 0),
+            guard: DsparkGuard::for_load(eng.plan.desc.n_expert > 0, !eng.streams_experts()),
             copy_survivals: CopySurvivalEstimator::new(),
             indent_table: IndentReanchorTable::default(),
             sam: SuffixAutomaton::new(),
@@ -19128,7 +19151,7 @@ impl DFlash2Driver {
                 eng.plan.desc.n_embd,
                 eng.plan.desc.ff_dense,
             ),
-            guard: DsparkGuard::new_for_model(eng.plan.desc.n_expert > 0),
+            guard: DsparkGuard::for_load(eng.plan.desc.n_expert > 0, !eng.streams_experts()),
             copy_survivals: CopySurvivalEstimator::new(),
             indent_table: IndentReanchorTable::default(),
             sam: SuffixAutomaton::new(),
@@ -24543,21 +24566,45 @@ mod tests {
         );
     }
 
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     #[test]
-    fn resident_dspark_restores_neural_drafting_after_a_cooldown() {
-        let mut guard = DsparkGuard::new();
-        guard.prefer_plain_cooldown();
-        assert!(!guard.should_bypass_neural());
-        guard.observe_neural_step(1, 30.0, 80.0);
-        for _ in 0..64 {
-            assert!(guard.should_bypass_neural());
+    fn resident_dspark_bimodal_prose_and_sliding_backoff() {
+        let mut guard = DsparkGuard::for_load(true, true);
+        // Three misses then two full hits on five-token drafts (40% acceptance).
+        for n in [1, 1, 1, 6, 6].into_iter().cycle().take(40) {
+            guard.observe_neural_step(n, 20., 100.);
+            assert!(!guard.should_bypass_neural());
+        }
+        // The rolling window becomes negative as the hits age out.
+        for _ in 0..7 {
+            guard.observe_neural_step(1, 20., 100.);
+        }
+        assert_eq!(guard.cooldown_remaining(), 3);
+        guard.reset();
+        for _ in 0..3 {
+            for _ in 0..8 {
+                assert!(!guard.should_bypass_neural());
+                guard.observe_neural_step(1, 20., 100.);
+            }
+            for _ in 0..3 {
+                assert!(guard.should_bypass_neural());
+            }
         }
         assert!(!guard.should_bypass_neural());
-        guard.observe_neural_step(4, 25.0, 80.0);
-        assert!(!guard.should_bypass_neural());
+    }
+
+    #[test]
+    fn resident_dspark_plain_cooldown_ignores_single_blip() {
+        let mut guard = DsparkGuard::new();
+        guard.prefer_plain_cooldown();
+        for i in 0..16 {
+            guard.observe_neural_step(2, if i == 7 { 500. } else { 19. }, 100.);
+            assert!(!guard.should_bypass_neural());
+        }
+        for _ in 0..4 {
+            guard.observe_neural_step(1, 30., 100.);
+        }
+        assert_eq!(guard.cooldown_remaining(), 3);
         guard.reset();
-        assert_eq!(guard.cooldown_remaining(), 0);
         assert!(!guard.should_bypass_neural());
     }
 
@@ -25632,7 +25679,7 @@ mod tests {
         // 2. Drive guard into `Cooldown`: weak 1-token hint (`cheap_cand.len == 2 < 3`) must fall
         //    back to `Plain` (`plain_steps` increments) rather than firing uncalibrated CheapTree!
         driver.guard.reset();
-        for _ in 0..DsparkGuard::LOW_STREAK_TRIGGER {
+        for _ in 0..8 {
             driver
                 .guard
                 .observe_neural_step_with_plain_obs(1, 50.0, 30.0, true);
