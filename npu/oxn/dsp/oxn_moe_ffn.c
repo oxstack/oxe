@@ -590,7 +590,7 @@ static int moe_run_proj(dma_queue *dq, uint32_t *pushed, uint32_t *popped,
             job.swiglu      = NULL;
             job.repack      = NULL;
             if (use_pool && repack_opt && !repack_launched &&
-                (!repack_opt->has_raw_seq || *popped > repack_opt->raw_seq)) {
+                (!repack_opt->has_raw_seq || moe_dma_ready(dq, popped, repack_opt->raw_seq))) {
                 job.repack      = repack_opt->job;
                 repack_launched = 1;
             }
@@ -622,7 +622,7 @@ static int moe_run_proj(dma_queue *dq, uint32_t *pushed, uint32_t *popped,
             job.repack      = NULL;
             if (tail_swiglu) swiglu_launched = 1;
             if (repack_opt && !repack_launched &&
-                (!repack_opt->has_raw_seq || *popped > repack_opt->raw_seq)) {
+                (!repack_opt->has_raw_seq || moe_dma_ready(dq, popped, repack_opt->raw_seq))) {
                 job.repack      = repack_opt->job;
                 repack_launched = 1;
             }
@@ -2789,6 +2789,7 @@ int oxn_moe_ffn_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
     uint8_t  *vtcm_luts    = p + 256u;               p += 2048u;
     uint16_t *idx_buf[2]   = { (uint16_t *)p, (uint16_t *)(p + 1024u) }; p += 2048u;
     struct oxn_moe_desc *descs = (struct oxn_moe_desc *)p;               p += 4096u;
+    uint16_t idx_l1_buf[2][OXN_MOE_MAX_R_SLICE * 32u] __attribute__((aligned(8)));
 
     /* UDMA descriptor array from DDR into VTCM (100% cache-coherent with ARM64 host!) */
     uint32_t pushed = 0, popped = 0;
@@ -3041,9 +3042,10 @@ int oxn_moe_ffn_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
                         }
                         const uint32_t iseq = pushed++;
                         st->wait_pcycles += moe_wait(dq, &popped, iseq);
-                        rc = moe_push_gather_rows(dq, &pushed, &popped, raw_buf, x_base, x_cap,
-                                                  idx_buf[cur_idx_slot], R * 32u, row_bytes,
-                                                  &cur_raw_seq, &has_cur_raw_seq, st);
+                        rc = moe_push_gather_rows_ex(dq, &pushed, &popped, raw_buf, x_base, x_cap,
+                                                     idx_buf[cur_idx_slot], idx_l1_buf[cur_idx_slot],
+                                                     R * 32u, row_bytes, row_bytes, 0u, 0u,
+                                                     &cur_raw_seq, &has_cur_raw_seq, st);
                         if (rc) break;
                     }
                     if (has_cur_raw_seq) {
@@ -3055,7 +3057,7 @@ int oxn_moe_ffn_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
                         struct moe_repack_job rj;
                         rj.dst     = abuf[cur_a];
                         rj.src     = raw_buf;
-                        rj.tok_idx = idx_buf[cur_idx_slot];
+                        rj.tok_idx = idx_l1_buf[cur_idx_slot];
                         rj.R       = R;
                         rj.K       = K;
                         rj.nkt     = nkt_k;
@@ -3097,6 +3099,7 @@ int oxn_moe_ffn_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
                         next_item_pref.gather_x_cap     = x_cap;
                         next_item_pref.gather_row_bytes = row_bytes;
                         next_item_pref.next_idx_vtcm    = idx_buf[next_idx_slot];
+                        next_item_pref.next_idx_l1      = idx_l1_buf[next_idx_slot];
                         next_item_pref.next_idx_seq     = next_idx_seq;
                         next_item_pref.has_next_idx_seq = 1;
                         next_item_pref.next_n_rows      = next_nR * 32u;
@@ -3187,6 +3190,7 @@ int oxn_moe_ffn_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
                 dn_next.gather_x_cap     = x_cap;
                 dn_next.gather_row_bytes = row_bytes;
                 dn_next.next_idx_vtcm    = idx_buf[next_idx_slot];
+                dn_next.next_idx_l1      = idx_l1_buf[next_idx_slot];
                 dn_next.next_idx_seq     = next_idx_seq;
                 dn_next.has_next_idx_seq = 1;
                 dn_next.next_n_rows      = next_nR * 32u;
@@ -3263,7 +3267,7 @@ int oxn_moe_ffn_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
             if (want_repack) {
                 next_rj.dst     = abuf[next_a];
                 next_rj.src     = raw_buf;
-                next_rj.tok_idx = idx_buf[next_idx_slot];
+                next_rj.tok_idx = idx_l1_buf[next_idx_slot];
                 next_rj.R       = next_nR;
                 next_rj.K       = K;
                 next_rj.nkt     = nkt_k;
