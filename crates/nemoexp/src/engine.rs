@@ -1,4 +1,5 @@
 mod depth;
+mod logits;
 pub(crate) mod overlap;
 #[cfg(feature = "vdraft")]
 pub(crate) mod vtcm;
@@ -6,6 +7,7 @@ pub(crate) mod vtcm;
 pub mod xray;
 #[cfg(feature = "npu-prefill")]
 use crate::vdraft_train::{online, Edge};
+use logits::{draft_winner, finite_logits, winner};
 use overlap::Mode;
 mod shortlist;
 use shortlist::AdaptiveDraftShortlist;
@@ -327,22 +329,6 @@ fn cumulative_gate_and_legacy_floor() {
     assert!(confident(&mut 1., 2.5, 0.4));
 }
 
-fn winner(row: &[f32]) -> u32 {
-    let mut best = 0;
-    for i in 1..row.len() {
-        if row[i] > row[best] {
-            best = i
-        }
-    }
-    best as u32
-}
-fn draft_winner(row: &[f32]) -> (u32, f32) {
-    let best = winner(row);
-    (
-        best,
-        row.iter().map(|x| (*x - row[best as usize]).exp()).sum(),
-    )
-}
 struct DraftProposal {
     tokens: Vec<u32>,
     mtp: usize,
@@ -1048,7 +1034,7 @@ impl NemoSession {
             }
             let mut y = head.project(&input, count.next_multiple_of(4), buffers);
             for row in &mut y {
-                if row[..count].iter().any(|v| !v.is_finite()) {
+                if !finite_logits(&row[..count]) {
                     return Err("nonfinite Nano logits".into());
                 }
                 map.scatter(row, rows);
@@ -1062,7 +1048,7 @@ impl NemoSession {
             head.verify(&input, proposals, buffers)
         };
         self.graph.stats.head += start.elapsed();
-        if y.iter().flatten().any(|v| !v.is_finite()) {
+        if !y.iter().all(|row| finite_logits(row)) {
             return Err("nonfinite Nano logits".into());
         }
         Ok(y)
@@ -1728,17 +1714,12 @@ impl NemoSession {
                         self.graph.stats.draft += start.elapsed();
                     }
                     let subset = self.adaptive.is_some() || self.graph.shared.screen.is_some();
-                    let (best, passed) = if subset {
-                        // Probe the first edge even after a losing streak. Tail
-                        // decisions use measured survival, never subset softmax.
-                        *prob = 0.5;
-                        let edge = self.control.calibrated(i, *prob);
-                        survival *= edge;
-                        chain *= edge as f32;
+                    let (best, mass) = if subset {
                         let start = std::time::Instant::now();
                         let head = &self.graph.shared.plan.root.m["output"];
-                        let (id, rows) = if let Some(list) = &mut self.adaptive {
-                            (list.argmax_subset(head, &h[0])?, list.rows())
+                        let result = if let Some(list) = &mut self.adaptive {
+                            self.graph.stats.mtp_draft_vocab_rows += list.rows() as u64;
+                            list.argmax_subset(head, &h[0])?
                         } else {
                             let mut screen = self
                                 .graph
@@ -1748,28 +1729,16 @@ impl NemoSession {
                                 .unwrap()
                                 .lock()
                                 .map_err(|_| "poisoned MTP screen")?;
-                            let id = screen.winner(head, &h[0])?;
-                            (
-                                self.graph
-                                    .shared
-                                    .plan
-                                    .latin
-                                    .as_ref()
-                                    .map_or(id, |m| m.ids()[id as usize]),
-                                screen.len(),
-                            )
+                            let (id, mass) = screen.winner(head, &h[0])?;
+                            self.graph.stats.mtp_draft_vocab_rows += screen.len() as u64;
+                            let map = self.graph.shared.plan.latin.as_ref();
+                            (map.map_or(id, |m| m.ids()[id as usize]), mass)
                         };
-                        self.graph.stats.mtp_draft_vocab_rows += rows as u64;
                         self.graph.stats.head += start.elapsed();
-                        let passed = i == 0
-                            || self.draft_conf.map_or_else(
-                                || self.control.worth_verifying(i, survival),
-                                |threshold| chain >= threshold,
-                            );
-                        (id, passed)
+                        result
                     } else {
                         let row = self.head(&h, true)?.pop().unwrap();
-                        let (best, mass) = draft_winner(&row);
+                        let result = draft_winner(&row);
                         self.draft_logits.recycle(row);
                         self.graph.stats.mtp_draft_vocab_rows += self
                             .graph
@@ -1779,15 +1748,22 @@ impl NemoSession {
                             .as_ref()
                             .map_or(self.draft_vocab, |m| m.prefix(self.draft_vocab).len())
                             as u64;
-                        *prob = f64::from(1. / mass);
-                        survival *= self.control.calibrated(i, *prob);
-                        let passed = if let Some(threshold) = self.draft_conf {
-                            confident(&mut chain, mass, threshold)
-                        } else {
-                            chain *= *prob as f32;
-                            self.control.worth_verifying(i, survival)
-                        };
-                        (best, passed)
+                        result
+                    };
+                    let p = 1. / mass;
+                    *prob = f64::from(p);
+                    survival *= self.control.calibrated(i, *prob);
+                    let passed = match (self.draft_conf, subset) {
+                        (Some(threshold), false) => confident(&mut chain, mass, threshold),
+                        (Some(threshold), true) => {
+                            chain *= p;
+                            i == 0 || chain >= threshold
+                        }
+                        (None, _) => {
+                            chain *= p;
+                            (!subset || (chain >= 0.20 && (i == 0 || p >= 0.30)))
+                                && self.control.worth_verifying(i, survival)
+                        }
                     };
                     self.control
                         .attempt(i, paid.elapsed().as_secs_f64() * 1000., passed);
@@ -1949,7 +1925,9 @@ impl NemoSession {
             let start = std::time::Instant::now();
             self.truncate(base + keep);
             self.select_prefix(&journal, keep);
-            self.control.replay(start.elapsed().as_secs_f64() * 1000.);
+            if keep <= mtp {
+                self.control.replay(start.elapsed().as_secs_f64() * 1000.);
+            }
         }
         // A full accept only swaps bank ownership. Keep the original available
         // until the server has checked stop strings, EOS and its output limit.

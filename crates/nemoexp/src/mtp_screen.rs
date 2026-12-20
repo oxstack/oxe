@@ -390,7 +390,7 @@ impl Screen {
             scratch: crate::weights::SubsetScratch::new(D, k * 4),
         }
     }
-    pub(crate) fn winner(&mut self, m: &Matrix, x: &Row) -> Result<u32> {
+    pub(crate) fn winner(&mut self, m: &Matrix, x: &Row) -> Result<(u32, f32)> {
         let mut v = [0.; D];
         v.copy_from_slice(x);
         if matches!(m.policy, MatrixPolicy::Rotated | MatrixPolicy::Q5Had) {
@@ -442,7 +442,14 @@ impl Screen {
                 best = (s, id);
             }
         }
-        Ok(best.1 as u32)
+        // Only the reranked survivors are candidates. Adjacent tile lanes
+        // may be duplicated or absent from the screen entirely.
+        let mass = self.ids[..k]
+            .iter()
+            .enumerate()
+            .map(|(i, &id)| (self.scratch.scores[4 * i + id % 4] - best.0).exp())
+            .sum();
+        Ok((best.1 as u32, mass))
     }
 }
 #[cfg(test)]
@@ -618,12 +625,17 @@ mod tests {
             );
             for k in [8, 128, 256] {
                 let mut screen = Screen::new(&m, n, k);
-                let id = screen.winner(&m, &x).unwrap();
+                let (id, mass) = screen.winner(&m, &x).unwrap();
+                let expected: f32 = screen.ids[..k]
+                    .iter()
+                    .map(|&j| (full[0][j] - full[0][id as usize]).exp())
+                    .sum();
+                assert_eq!(mass.to_bits(), expected.to_bits());
                 if probe {
                     COUNT.store(0, Relaxed);
                     ACTIVE.store(true, Relaxed);
                     for _ in 0..64 {
-                        assert_eq!(screen.winner(&m, &x).unwrap(), id);
+                        assert_eq!(screen.winner(&m, &x).unwrap(), (id, mass));
                     }
                     ACTIVE.store(false, Relaxed);
                     assert_eq!(COUNT.load(Relaxed), 0);
@@ -632,7 +644,7 @@ mod tests {
                 if k >= 128 {
                     assert!(hit);
                 }
-                assert_eq!(screen.winner(&m, &vec![0.; D]).unwrap(), 0);
+                assert_eq!(screen.winner(&m, &vec![0.; D]).unwrap(), (0, k as f32));
                 assert!(screen.ids[..k].iter().copied().eq(0..k));
             }
         }
@@ -704,7 +716,7 @@ mod tests {
                     exact += start.elapsed().as_secs_f64();
                     let start = Instant::now();
                     ACTIVE.store(true, Relaxed);
-                    let id = screen.winner(&m, &x).unwrap();
+                    let (id, _) = screen.winner(&m, &x).unwrap();
                     ACTIVE.store(false, Relaxed);
                     proxy += start.elapsed().as_secs_f64();
                     hits += usize::from(check(&screen, &full[0], id));
