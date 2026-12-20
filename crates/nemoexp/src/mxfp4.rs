@@ -845,6 +845,25 @@ fn lane_chunks<'a, T: 'a, const N: usize>(
     })
 }
 
+#[cfg(nemo_block_asm)]
+fn shared_asm(row: &[u8], inputs: &[&Input<'_>], sums: &mut [f32; 8]) -> bool {
+    unsafe extern "C" {
+        fn nemo_mxfp4_up4(w: *const u8, x: *const *const f32, blocks: usize, y: *mut f32);
+    }
+    let [a, b, c, d] = inputs else {
+        return false;
+    };
+    let blocks = row.len() / 17;
+    if blocks == 0 || inputs.iter().any(|v| v.x.len() / 32 < blocks) {
+        return false;
+    }
+    let ptrs = [a, b, c, d].map(|v| v.x.as_ptr());
+    // SAFETY: all four lanes cover 32 floats per complete 17-byte block.
+    // The kernel writes the first four sums and leaves the rest untouched.
+    unsafe { nemo_mxfp4_up4(row.as_ptr(), ptrs.as_ptr(), blocks, sums.as_mut_ptr()) };
+    true
+}
+
 pub(crate) fn up_rows(up: &[u8], stride: usize, inputs: &[&Input<'_>], a: &mut [&mut [f32]]) {
     #[cfg(target_arch = "aarch64")]
     let dotprod = std::arch::is_aarch64_feature_detected!("dotprod");
@@ -914,7 +933,15 @@ pub(crate) fn up_rows(up: &[u8], stride: usize, inputs: &[&Input<'_>], a: &mut [
             let mut sums = [0.; 8];
             {
                 #[cfg(target_arch = "aarch64")]
-                neon::shared_row(row, inputs, &mut sums);
+                {
+                    #[cfg(nemo_block_asm)]
+                    let done = shared_asm(row, inputs, &mut sums);
+                    #[cfg(not(nemo_block_asm))]
+                    let done = false;
+                    if !done {
+                        neon::shared_row(row, inputs, &mut sums);
+                    }
+                }
                 #[cfg(not(target_arch = "aarch64"))]
                 for (dst, v) in sums.iter_mut().zip(inputs) {
                     *dst = scalar(row, v.x)
@@ -1909,6 +1936,53 @@ impl Rotated {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(nemo_block_asm)]
+    #[test]
+    fn shared_up_bits() {
+        let mut seed = 7351u32;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        for i in 0..1200 {
+            let blocks = i % 33;
+            let w: Vec<_> = (0..1 + blocks * 17 + i % 17)
+                .map(|_| next() as u8)
+                .collect();
+            let x: Vec<Vec<_>> = (0..4)
+                .map(|_| {
+                    (0..1 + blocks * 32 + i % 32)
+                        .map(|_| {
+                            let r = next();
+                            f32::from_bits(match r & 15 {
+                                0 => 0,
+                                1 => 0x80000000,
+                                2 => 1,
+                                3 => 0x80000001,
+                                _ => (r & 0x807fffff) | 0x3e800000,
+                            })
+                        })
+                        .collect()
+                })
+                .collect();
+            let inputs: Vec<_> = x.iter().map(|a| Input::new(&a[1..], false)).collect();
+            let refs: Vec<_> = inputs.iter().collect();
+
+            let mut expected = [0.; 8];
+            let mut actual = [0.; 8];
+            neon::shared_row(&w[1..], &refs, &mut expected);
+            assert_eq!(shared_asm(&w[1..], &refs, &mut actual), blocks != 0);
+            assert_eq!(
+                actual.map(f32::to_bits),
+                expected.map(f32::to_bits),
+                "case {i}"
+            );
+        }
+    }
+
     fn weights(k: usize, m: usize) -> Vec<u8> {
         let mut seed = 715u32;
         (0..k.div_ceil(32) * 17 * m)
