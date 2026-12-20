@@ -506,7 +506,7 @@ fn scatter_heads(heads: &[f32], s: Shape, rows: &mut [Row]) {
 }
 
 #[cfg(test)]
-mod mixer_tests;
+pub(crate) mod mixer_tests;
 #[cfg(target_arch = "aarch64")]
 mod neon;
 
@@ -586,7 +586,7 @@ fn static_heads<const N: usize>(
     });
 }
 
-fn scan(
+pub(crate) fn scan(
     s: Shape,
     state: &mut [f32],
     heads: &mut [f32],
@@ -762,6 +762,14 @@ impl Gdp {
                 false,
                 stats,
             )?;
+            return Ok(());
+        }
+        #[cfg(target_os = "macos")]
+        if matches!(rows, 1024 | 4096)
+            && (s.heads, s.dk, s.dv) == (24, 128, 64)
+            && crate::metal::gdp_wy(&mut self.state, &mut buf.heads, &buf.mixed, alpha, beta)
+        {
+            stats.gdp_scan_ns += start.elapsed().as_nanos();
             return Ok(());
         }
         scan(s, &mut self.state, &mut buf.heads, &buf.mixed, alpha, beta);

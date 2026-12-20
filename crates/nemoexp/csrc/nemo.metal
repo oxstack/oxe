@@ -341,3 +341,76 @@ kernel void nemo_lm_head(device const float *y [[buffer(2)]], constant uint4 &s 
         if (!lane) ids[t]=index;
     }
 }
+
+// One group owns one [128,64] state. Eight tokens give 24 rank-one
+// reflections interleaved with eight read-only queries. Within the chunk,
+// project the incoming state once and solve for the WY updates by forward
+// substitution. Products of intervening decays avoid dividing by alpha.
+kernel void nemo_gdp_wy_prefill(device const float *mixed, device const float *ab,
+                                device float4 *state, device float4 *out, constant uint &rows,
+                                uint h [[threadgroup_position_in_grid]],
+                                uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float key[32][128];
+    threadgroup float gram[32][32];
+    threadgroup float4 y[32][16];
+    threadgroup float scale[32];
+    state+=h*128*16;
+    const uint col=tid%16, r=tid/16;
+    for(uint first=0;first<rows;first+=8) {
+        uint n=min(8u,rows-first)*4;
+        for(uint i=tid;i<n*128;i+=512) {
+            uint j=i/128;
+            key[j][i%128]=mixed[(first+j/4)*16896+(((j+1)%4)*24+h)*128+i%128];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if(tid<n) {
+            float sum=-0.f;
+            for(uint i=0;i<128;++i) sum+=key[tid][i]*key[tid][i];
+            scale[tid]=1.f/sqrt(sum+1e-6f);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for(uint i=tid;i<n*128;i+=512) key[i/128][i%128]*=scale[i/128];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float4 p=0;
+        if(r<n) {
+            for(uint i=0;i<128;++i) p+=key[r][i]*state[i*16+col];
+        }
+        for(uint i=tid;i<n*32;i+=512) {
+            uint a=i/32,b=i%32;
+            if(b>=a || b%4==3) continue;
+            float dot=0;
+            for(uint j=0;j<128;++j) dot+=key[a][j]*key[b][j];
+            gram[a][b]=dot;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        // Each projection lane maintains its own pending residual.
+        // Broadcast each completed rank-one coefficient to all later rows.
+        for(uint j=0;j<n;++j) {
+            uint t=first+j/4;
+            if(j%4==0) p*=ab[t*96+h];
+            if(r==j) {
+                if(j%4==3) {
+                    out[(h*rows+t)*16+col]=p/sqrt(128.f);
+                } else {
+                    uint v=(j%4)*24+h;
+                    float4 value=((device const float4 *)mixed)[t*4224+3072+v*16+col];
+                    y[j][col]=(value-p)*ab[t*96+24+v];
+                }
+            }
+            if(j%4!=3) {
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if(r>j && r<n) p+=gram[r][j]*y[j][col];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for(uint i=tid;i<2048;i+=512) {
+            float4 s=state[i];
+            for(uint j=0;j<n;j+=4) {
+                s*=ab[(first+j/4)*96+h];
+                for(uint b=j;b<j+3;++b) s+=key[b][i/16]*y[b][col];
+            }
+            state[i]=s;
+        }
+        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+    }
+}

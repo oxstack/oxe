@@ -761,3 +761,56 @@ SCREEN(5)
 SCREEN(6)
 SCREEN(8)
 #undef SCREEN
+
+// Rank FP32 bits exactly like Rust total_cmp. A nonfinite input wins the
+// sentinel rank so the host can fall back to the original exhaustive row.
+inline uint step_rank(uint bits) {
+    return (bits&0x7fffffffu)>=0x7f800000u ? UINT_MAX :
+           (bits&0x80000000u ? ~bits : bits^0x80000000u);
+}
+
+// Each SIMD group emits a sorted list. No global top-k member can be
+// below rank k within its own stripe. 31 * 8192 covers the 248320 head.
+kernel void step_topk_stripe(device const uint *x, device uint2 *lists, constant uint &k,
+                             uint2 p [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    x+=p.y*248320;
+    uint ranks[31];
+    uint base=p.x*32+lane;
+    for(uint j=0;j<31;++j) {
+        uint i=base+j*8192;
+        ranks[j]=i<248320 ? step_rank(x[i]) : 0;
+    }
+    for(uint r=0;r<k;++r) {
+        uint best=0,idx=0;
+        for(uint j=0;j<31;++j) if(ranks[j]>best) { best=ranks[j]; idx=j; }
+        uint high=simd_max(best);
+        uint winner=simd_min(best==high ? base+idx*8192 : UINT_MAX);
+        if(!lane) lists[(p.y*256+p.x)*k+r]=uint2(high,winner);
+        if((winner&31)==lane) ranks[idx]=0;
+    }
+}
+
+// Merge 256 sorted lists. Advance just the list that supplied the winner.
+kernel void step_topk_merge(device const uint2 *lists, device uint2 *hits, constant uint &k,
+                            uint t [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    uint cursor[8];
+    uint2 head[8];
+    for(uint j=0;j<8;++j) {
+        cursor[j]=(t*256+lane+j*32)*k;
+        head[j]=lists[cursor[j]];
+    }
+    for(uint r=0;r<k;++r) {
+        uint2 best=head[0];
+        uint idx=0;
+        for(uint j=1;j<8;++j) {
+            if(head[j].x>best.x || (head[j].x==best.x && head[j].y<best.y)) {
+                best=head[j]; idx=j;
+            }
+        }
+        uint high=simd_max(best.x);
+        uint winner=simd_min(best.x==high ? best.y : UINT_MAX);
+        if(!lane) hits[t*k+r]=uint2(high==UINT_MAX ? 0x7fc00000u :
+            (high&0x80000000u ? high^0x80000000u : ~high),winner);
+        if(best.y==winner && r+1<k) head[idx]=lists[++cursor[idx]];
+    }
+}

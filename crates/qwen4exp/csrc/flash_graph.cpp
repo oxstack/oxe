@@ -762,6 +762,7 @@ struct fg_ctx {
         // Nonzero only inside fg_verify_topk. Each worker owns one partition.
         int sample_k = 0;
         int saved_k = 0;
+        bool metal_hits = false;
         std::vector<OxeHit> sample_hits[64];
         bool    witness = false;
         std::atomic<int> live_lanes{0};
