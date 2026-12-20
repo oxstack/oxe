@@ -276,6 +276,8 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_NEMO_MTP_MAX_DEPTH", Kind::Uint(1, 7)),
     ("OXE_NEMO_SAM_MAX_DRAFT", Kind::Uint(0, u64::MAX)),
     ("OXE_NEMO_LAST_LAYER_TAIL", Kind::Bool01),
+    // Off unless requested. Auto defers to explicit draft settings and memory admission.
+    ("OXE_NEMO_MTP_COARSE2", Kind::Word(&["auto", "on", "off"])),
     ("OXE_NEMO_MTP_2BIT_SCREEN", Kind::Bool01),
     ("OXE_NEMO_MTP_2BIT_K", Kind::Uint(8, 256)),
     ("OXE_NEMO_MTP_Q4", Kind::Bool01),
@@ -674,6 +676,7 @@ fn check_one(name: &str, kind: Kind, v: &str) -> Result<serde_json::Value, Strin
         && !matches!(
             name,
             "OXE_NEMO_VTCM_DRAFTER"
+                | "OXE_NEMO_MTP_COARSE2"
                 | "OXE_QWEN4_VTCM_DRAFTER"
                 | "OXE_NEMO_ONLINE_DISTILL"
                 | "OXE_QWEN4_ONLINE_DISTILL"
@@ -929,5 +932,22 @@ fn stq_path_is_syntax_checked_without_opening_weights() {
         for path in ["model.gguf", "model.bin", "model.OXQSTQ"] {
             assert!(check(path).errors[0].contains("expected a .oxqstq or .oxstq path"));
         }
+    }
+}
+
+#[test]
+fn nano_coarse2_mode() {
+    let key = "OXE_NEMO_MTP_COARSE2";
+    let check = |v: &str| check_env(&[(key.into(), v.into())]);
+    for mode in ["auto", "on", "off", " ON "] {
+        let report = check(mode);
+        assert!(report.errors.is_empty() && report.warnings.is_empty());
+        assert_eq!(
+            report.effective[key]["effective"],
+            mode.trim().to_ascii_lowercase()
+        );
+    }
+    for mode in ["", "1", "true", "yes"] {
+        assert_eq!(check(mode).errors.len(), 1);
     }
 }

@@ -47,6 +47,7 @@ pub struct NemoShared {
     shape: Shape,
     mtp_enabled: bool,
     mtp_max: usize,
+    draft_vocab: usize,
     prefix_enabled: bool,
     ctx: usize,
     grow: bool,
@@ -549,6 +550,7 @@ impl NemoSession {
         } else {
             None
         };
+        let coarse = screen.as_ref().is_some_and(|s| s.coarse());
         let shared = Arc::new(NemoShared {
             screen: screen.map(Mutex::new),
             #[cfg(feature = "npu-prefill")]
@@ -562,8 +564,13 @@ impl NemoSession {
             prefill_pool: pool.prefill,
             shape: s,
             mtp_enabled: max_depth > 0,
-            mtp_max: depth::parse_max(std::env::var("OXE_NEMO_MTP_MAX_DEPTH").ok().as_deref())?
-                .min(max_depth.max(1)),
+            // Rejection diagnostics must use the same ID range as the screen.
+            draft_vocab: if coarse { s.vocab } else { draft_vocab(s)? },
+            mtp_max: depth::parse_max(
+                std::env::var("OXE_NEMO_MTP_MAX_DEPTH").ok().as_deref(),
+                coarse,
+            )?
+            .min(max_depth.max(1)),
             prefix_enabled: std::env::var("OXE_NEMO_GDP_PREFIX").as_deref() == Ok("1"),
             ctx,
             grow,
@@ -579,6 +586,7 @@ impl NemoSession {
     }
     fn empty(shared: Arc<NemoShared>) -> Result<Self> {
         let mtp_max = shared.mtp_max;
+        let draft_vocab = shared.draft_vocab;
         let s = shared.shape;
         let ctx = shared.ctx;
         let reserved = weights::initial(ctx, shared.grow);
@@ -663,7 +671,7 @@ impl NemoSession {
                         .ok_or("expected MTP confidence in 0..1")
                 })
                 .transpose()?,
-            draft_vocab: draft_vocab(s)?,
+            draft_vocab,
             window: None,
             depth: mtp_max,
             control: Default::default(),
@@ -2073,3 +2081,81 @@ pub mod mesh_fleet;
 #[cfg(any(test, feature = "testkit"))]
 #[path = "mini.rs"]
 pub(crate) mod mini;
+
+#[cfg(all(test, feature = "testkit"))]
+#[test]
+fn coarse2_greedy_and_seeded_sampled_match_plain() {
+    let bits = |row: &Row| row.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+    for sampled in [false, true] {
+        let mut plain = mini::mini_engine();
+        let mut spec = mini::mini_engine();
+        // Soften the fixture's otherwise near-certain token zero so that
+        // sampling exercises real disagreements and the default gate vetoes.
+        for engine in [&mut plain, &mut spec] {
+            let shared = Arc::get_mut(&mut engine.graph.shared).unwrap();
+            let head = shared.plan.root.m.get_mut("output").unwrap();
+            head.data.fill(0);
+            for value in head.data[..2 * head.cols].as_chunks_mut::<2>().0 {
+                value.copy_from_slice(&half::bf16::from_f32(0.01).to_le_bytes());
+            }
+        }
+        let shared = Arc::get_mut(&mut spec.graph.shared).unwrap();
+        // The miniature head is 16 x 32. Zero-pad only the proxy and
+        // shortlist half the vocabulary. Exact dots keep the native width.
+        let screen = crate::mtp_screen::Screen::new_coarse(&shared.plan.root.m["output"], 8);
+        shared.mtp_max = depth::parse_max(None, screen.coarse()).unwrap();
+        shared.screen = Some(Mutex::new(screen));
+        spec.depth = shared.mtp_max;
+        let prompt = [1, 3, 4, 6];
+        let target = plain.prefill(&prompt).unwrap();
+        assert_eq!(bits(&target), bits(&spec.prefill(&prompt).unwrap()));
+        let mut token = winner(&target);
+        let mut seed = 37u32;
+        let mut rewinds = 0;
+        for burst in 0..4 {
+            // Exercise the default confidence veto, then force full probes
+            // independently of measured latency to cover depth seven.
+            spec.draft_conf = (burst != 0).then_some(0.);
+            spec.control = Default::default();
+            let (extra, rows) = spec.burst(token, &[], 7).unwrap();
+            if burst == 0 {
+                assert_eq!(spec.graph.stats.vetoed[0], 1);
+            } else {
+                assert!(spec.graph.stats.attempted[6] > 0);
+                assert_eq!(extra.len(), 7);
+            }
+            for (i, row) in rows.iter().enumerate() {
+                let reference = plain.decode(token).unwrap();
+                assert_eq!(bits(row), bits(&reference));
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let choose = |logits: &Row| {
+                    let best = winner(logits);
+                    if !sampled {
+                        return best;
+                    }
+                    let mass = |&v: &f32| (f64::from(v - logits[best as usize]) / 0.8).exp();
+                    let mut left =
+                        f64::from(seed) / 4294967296. * logits.iter().map(mass).sum::<f64>();
+                    logits
+                        .iter()
+                        .position(|v| {
+                            left -= mass(v);
+                            left <= 0.
+                        })
+                        .unwrap() as u32
+                };
+                token = choose(&reference);
+                assert_eq!(choose(row), token);
+                if extra.get(i).is_some_and(|&id| id != token) {
+                    assert!(sampled);
+                    spec.rewind(i + 1).unwrap();
+                    rewinds += 1;
+                    break;
+                }
+            }
+            assert_eq!(spec.tokens(), plain.tokens());
+            assert!(spec.bank == plain.bank);
+        }
+        assert!(!sampled || rewinds > 0);
+    }
+}

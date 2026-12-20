@@ -2298,6 +2298,8 @@ impl Host {
             "OXE_FAIR_QUANTUM_MS",
             "OXE_NEMO_DENSE_QUANT",
             "OXE_NEMO_LAST_LAYER_TAIL",
+            // Leave coarse-2 off unless the parent requests on or auto.
+            "OXE_NEMO_MTP_COARSE2",
             "OXE_NEMO_MTP_2BIT_SCREEN",
             "OXE_NEMO_MTP_2BIT_K",
             "OXE_NEMO_MTP_Q4",
@@ -3987,6 +3989,7 @@ margin_bytes = 1
             ("OXE_NEMO_DECODE_CORES", "0,2-4"),
             ("OXE_NEMO_FLEET_SPEC_AHEAD", "1"),
             ("OXE_NEMO_DRAFT_VOCAB", "0"),
+            ("OXE_NEMO_MTP_COARSE2", "auto"),
             ("OXE_NEMO_LATIN_VOCAB_ONLY", "1"),
             ("OXE_QWEN4_LATIN_VOCAB_ONLY", "1"),
             ("OXE_QWEN4_ATTN_PREFETCH", "on"),

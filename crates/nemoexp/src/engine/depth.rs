@@ -265,9 +265,9 @@ fn copy_backoff_and_recovery() {
     assert_eq!(c.copy_cap(), 23);
     assert_eq!(c.next(3, 3), 3);
 }
-pub(super) fn parse_max(value: Option<&str>) -> crate::Result<usize> {
+pub(super) fn parse_max(value: Option<&str>, coarse: bool) -> crate::Result<usize> {
     match value {
-        None => Ok(super::INITIAL_DEPTH),
+        None => Ok(if coarse { 7 } else { super::INITIAL_DEPTH }),
         Some(v) => v
             .parse()
             .ok()
@@ -278,15 +278,16 @@ pub(super) fn parse_max(value: Option<&str>) -> crate::Result<usize> {
 
 #[test]
 fn depth_bounds() {
-    assert_eq!(parse_max(None).unwrap(), 3);
+    assert_eq!(parse_max(None, false).unwrap(), 3);
+    assert_eq!(parse_max(None, true).unwrap(), 7);
     for d in 1..=7 {
-        assert_eq!(parse_max(Some(&d.to_string())).unwrap(), d);
+        assert_eq!(parse_max(Some(&d.to_string()), true).unwrap(), d);
         let mut c = Controller::default();
         assert_eq!(c.next(d, d), d);
         c.observe(d + 1, 20., &vec![1.; d], d);
         assert_eq!(c.next(d, d), 0);
     }
     for invalid in ["0", "8", "bad"] {
-        assert!(parse_max(Some(invalid)).is_err());
+        assert!(parse_max(Some(invalid), true).is_err());
     }
 }
