@@ -336,6 +336,7 @@ static int raw_cmd(struct oxn_host * h, int si, uint32_t op, const uint32_t * a,
              (op == OXN_OP_BATCH && e == OXN_E_BATCH_ARGS) ||
              ((op == OXN_OP_ATTN || op == OXN_OP_BATCH) && e == OXN_E_ATTN_ARGS) ||
              ((op == OXN_OP_DSA || op == OXN_OP_BATCH) && e == OXN_E_DSA_ARGS) ||
+             (op == OXN_OP_NEMO_MXFP4_MOE && (e == OXN_E_NEMO_MOE_ARGS || e == OXN_E_GEMM_VTCM_CAP)) ||
              ((op == OXN_OP_BATCH || op == OXN_OP_GEMM || op == OXN_OP_GEMM_W8A8 ||
                op == OXN_OP_NATIVE_BATCH || op == OXN_OP_MOE_FFN || op == OXN_OP_HC_CHAIN) &&
               e >= OXN_E_GEMM_DIMS && e <= OXN_E_GEMM_FLAGS)))
