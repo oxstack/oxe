@@ -557,6 +557,10 @@ pub trait Engine: Send + 'static {
     fn spec_times(&self) -> (f64, f64) {
         (0., 0.)
     }
+    /// Smallest useful adaptive proposal width, still subject to request and engine limits.
+    fn adaptive_min_width(&self) -> usize {
+        1
+    }
     fn adaptive_limit(&mut self, _limit: usize) {}
     /// Copy rounds for a neural proposer, or None for other engines.
     fn neural_copy_rounds(&self) -> Option<u64> {

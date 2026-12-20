@@ -532,6 +532,16 @@ struct PromptLookup {
     cooldown: u8,
 }
 
+// Copy-only rounds need room for native copies (four tokens) or n-grams
+// (two). A smaller ceiling can leave the controller without any observations.
+fn adaptive_min_width(has_neural: bool, has_vtcm: bool) -> usize {
+    if has_neural || has_vtcm {
+        1
+    } else {
+        4
+    }
+}
+
 impl PromptLookup {
     fn new() -> Self {
         Self {
@@ -7819,6 +7829,12 @@ impl Engine for Qwen4Engine {
     fn neural_copy_rounds(&self) -> Option<u64> {
         self.dflash2.as_ref().map(|d| d.sam_steps)
     }
+    fn adaptive_min_width(&self) -> usize {
+        adaptive_min_width(
+            self.dflash2.is_some() || self.mtp.is_some(),
+            self.vdraft.is_some(),
+        )
+    }
     fn adaptive_limit(&mut self, limit: usize) {
         self.adaptive_limit = limit;
     }
@@ -8709,6 +8725,40 @@ mod tests {
         .unwrap();
         assert_eq!(&path[..len], &[0, 2]);
         assert_eq!(draws, [12, 13]);
+    }
+
+    #[test]
+    fn adaptive_copy_only_proposes_widens_and_recovers() {
+        use crate::adaptive_drafter::Controller;
+
+        let cost = Qwen4SpecCost::new();
+        for (mode, rounds) in [("on", 2), ("auto", 3)] {
+            let mut lookup = PromptLookup::new();
+            lookup.extend(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 1, 2, 3, 4]);
+            let mut controller = Controller::new(mode, adaptive_min_width(false, false));
+            assert_eq!(controller.cap(1), 1);
+            for _ in 0..rounds {
+                let width = controller.cap(PL_MAX_DEPTH);
+                assert_eq!(width, 4);
+                let draft = lookup.propose(5, width);
+                assert_eq!(draft, [6, 7, 8, 9]);
+                let chosen = cost.best_pl(draft.len(), lookup.hit_ewma).unwrap();
+                lookup.observe(chosen, chosen);
+                controller.observe(chosen as u64, chosen, PL_MAX_DEPTH);
+            }
+            assert_eq!(controller.cap(PL_MAX_DEPTH), PL_MAX_DEPTH);
+            let wide = lookup.propose(5, controller.cap(PL_MAX_DEPTH));
+            assert_eq!(wide, [6, 7, 8, 9, 10, 11, 12]);
+            lookup.observe(wide.len(), 1);
+            controller.observe(wide.len() as u64, 1, PL_MAX_DEPTH);
+            let width = controller.cap(PL_MAX_DEPTH);
+            assert_eq!(width, 4);
+            assert_eq!(lookup.propose(5, width), [6, 7, 8, 9]);
+            assert_eq!(
+                (controller.report.escalations, controller.report.throttles),
+                (1, 1)
+            );
+        }
     }
 
     #[test]

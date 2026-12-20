@@ -1262,7 +1262,10 @@ fn start_slot<E: Engine>(
     let sampler = Sampler::new(req.gp.sampling.clone());
     let fast_taint_pos = req.gp.fast_mode.is_fast().then_some(n);
     ActiveSlot {
-        adaptive: crate::adaptive_drafter::Controller::new(w.adaptive_mode),
+        adaptive: crate::adaptive_drafter::Controller::new(
+            w.adaptive_mode,
+            w.engine.adaptive_min_width(),
+        ),
         ev: crate::ev_depth::Controller::for_request(&w.engine, &req.gp, w.spec_table.is_some()),
         extra: None,
         primary_draft: OxeBatchDraft::new(),
@@ -1736,7 +1739,10 @@ fn admit_extra_slot<E: Engine>(
     let sampler = Sampler::new(req.gp.sampling.clone());
     let fast_taint_pos = req.gp.fast_mode.is_fast().then_some(n);
     let mut slot = ActiveSlot {
-        adaptive: crate::adaptive_drafter::Controller::new(w.adaptive_mode),
+        adaptive: crate::adaptive_drafter::Controller::new(
+            w.adaptive_mode,
+            w.engine.adaptive_min_width(),
+        ),
         ev: crate::ev_depth::Controller::for_request(&w.engine, &req.gp, w.spec_table.is_some()),
         extra: Some(extra),
         primary_draft: OxeBatchDraft::new(),
@@ -4425,7 +4431,7 @@ mod tests {
             ..Default::default()
         };
         ActiveSlot {
-            adaptive: crate::adaptive_drafter::Controller::new("off"),
+            adaptive: crate::adaptive_drafter::Controller::new("off", 1),
             ev: None,
             affinity: Affinity::default(),
             extra: None,

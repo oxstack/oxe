@@ -44,6 +44,7 @@ impl Report {
 pub(crate) struct Controller {
     pub report: Report,
     width: usize,
+    min_width: usize,
     acceptance: Option<f64>,
     ratio: Option<f64>,
     streak: usize,
@@ -51,13 +52,14 @@ pub(crate) struct Controller {
 }
 
 impl Controller {
-    pub fn new(mode: &'static str) -> Self {
+    pub fn new(mode: &'static str, min_width: usize) -> Self {
         Self {
             report: Report {
                 mode,
                 ..Default::default()
             },
-            width: if mode == "off" { usize::MAX } else { 1 },
+            width: if mode == "off" { usize::MAX } else { min_width },
+            min_width,
             acceptance: None,
             ratio: None,
             streak: 0,
@@ -88,8 +90,8 @@ impl Controller {
         let costly = self.ratio.is_some_and(|r| r > 4.);
         if sample < 0.25 || ewma < 0.5 {
             self.streak = 0;
-            self.report.throttles += u64::from(self.width > 1);
-            self.width = 1;
+            self.report.throttles += u64::from(self.width > self.min_width);
+            self.width = self.min_width;
         } else if ewma > 0.75 && sample >= 0.75 {
             self.streak += 1;
             let required = if self.report.mode == "auto" { 3 } else { 2 };
@@ -106,7 +108,7 @@ impl Controller {
 
 #[test]
 fn adaptive_spans() {
-    let mut c = Controller::new("on");
+    let mut c = Controller::new("on", 1);
     let mut widths = Vec::new();
     let mut output = Vec::new();
     for i in 0..24 {
@@ -137,7 +139,7 @@ fn adaptive_spans() {
     assert_eq!(&widths[..5], &[1, 1, 4, 4, 8]);
     assert_eq!(&widths[9..15], &[1; 6]);
     assert_eq!((c.report.escalations, c.report.throttles), (4, 1));
-    let mut costly = Controller::new("auto");
+    let mut costly = Controller::new("auto", 1);
     for _ in 0..4 {
         costly.cost = Some((1., 10.));
         costly.observe(1, 1, 8);
@@ -145,5 +147,5 @@ fn adaptive_spans() {
     assert_eq!(costly.cap(8), 1);
     costly.observe(1, 1, 8);
     assert_eq!(costly.cap(3), 3);
-    assert_eq!(Controller::new("off").cap(23), 23);
+    assert_eq!(Controller::new("off", 1).cap(23), 23);
 }

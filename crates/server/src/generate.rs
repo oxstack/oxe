@@ -4553,7 +4553,10 @@ impl<E: Engine> Worker<E> {
             restore_ms: self.req_restore_ms,
             ckpt_ms: self.req_ckpt_ms,
             cache_src: self.cache.last_src,
-            adaptive: crate::adaptive_drafter::Controller::new(self.adaptive_mode),
+            adaptive: crate::adaptive_drafter::Controller::new(
+                self.adaptive_mode,
+                self.engine.adaptive_min_width(),
+            ),
             last_drafted: 0,
             guard: self.mtp_guard.clone(),
             draft_acc: (0, 0),
