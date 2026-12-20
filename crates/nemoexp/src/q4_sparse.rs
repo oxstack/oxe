@@ -167,11 +167,218 @@ impl Q4SparseCols {
         }
     }
 
+    #[inline]
+    fn accum_cols_fhm_b4(&self, col_ptrs: &[*const u8], h_vals: &[[f32; 4]], accs: [*mut f32; 4]) {
+        #[cfg(nemo_block_asm)]
+        if !col_ptrs.is_empty() && self.rows >= 32 && std::arch::is_aarch64_feature_detected!("fhm")
+        {
+            unsafe extern "C" {
+                fn nemo_q4_sparse_cols_fhm_b4(
+                    col_ptrs: *const *const u8,
+                    h_vals: *const [f32; 4],
+                    count: usize,
+                    accs: *const *mut f32,
+                    groups: usize,
+                );
+            }
+            let groups = self.rows / 32;
+            // SAFETY: fhm detected, col_ptrs reference valid columns, accs point to 4 disjoint
+            // `self.rows`-float buffers.
+            unsafe {
+                nemo_q4_sparse_cols_fhm_b4(
+                    col_ptrs.as_ptr(),
+                    h_vals.as_ptr(),
+                    col_ptrs.len(),
+                    accs.as_ptr(),
+                    groups,
+                );
+            }
+            return;
+        }
+        self.accum_cols_f32_b4(col_ptrs, h_vals, accs);
+    }
+
+    #[inline]
+    fn accum_cols_f32_b4(&self, col_ptrs: &[*const u8], h_vals: &[[f32; 4]], accs: [*mut f32; 4]) {
+        #[cfg(nemo_block_asm)]
+        if !col_ptrs.is_empty() && self.rows >= 32 {
+            unsafe extern "C" {
+                fn nemo_q4_sparse_cols_f32_b4(
+                    col_ptrs: *const *const u8,
+                    h_vals: *const [f32; 4],
+                    count: usize,
+                    accs: *const *mut f32,
+                    groups: usize,
+                );
+            }
+            let groups = self.rows / 32;
+            // SAFETY: col_ptrs reference valid columns, accs point to 4 disjoint `self.rows`-float
+            // buffers.
+            unsafe {
+                nemo_q4_sparse_cols_f32_b4(
+                    col_ptrs.as_ptr(),
+                    h_vals.as_ptr(),
+                    col_ptrs.len(),
+                    accs.as_ptr(),
+                    groups,
+                );
+            }
+            return;
+        }
+        let groups = self.rows / 32;
+        for (lane, &acc_ptr) in accs.iter().enumerate() {
+            let acc = unsafe { std::slice::from_raw_parts_mut(acc_ptr, self.rows) };
+            for b in 0..groups {
+                let dst: &mut [f32; 32] = (&mut acc[b * 32..][..32]).try_into().unwrap();
+                for (&ptr, hv4) in col_ptrs.iter().zip(h_vals) {
+                    let hv = hv4[lane];
+                    if hv == 0.0 {
+                        continue;
+                    }
+                    self.accum_chunk32_scalar(&[ptr], &[hv], dst, b);
+                }
+            }
+        }
+    }
+
     /// Exact `0-ULP` sparse matvec/matbatch skipping every column with `h[c] == 0.0`.
-    /// Uses `FMLAL`/`FMLAL2` (`fp16×fp16→f32`) for normal activations `|h| ∈ [1e-2, 1e3]`
-    /// and exact `f32` `FMLA` otherwise. Deterministic across worker counts (`SHARDS = 8`).
+    /// For `x.len() >= 2`, dispatches ALL `SHARDS = 8` shards ONCE per batch and processes
+    /// 4-token tiles via union-active multi-lane kernels (`nemo_q4_sparse_cols_{fhm,f32}_b4`)
+    /// so each active Q4 column is loaded and unpacked once across all 4 tokens while keeping
+    /// exact bit-identical arithmetic to 1-token evaluation.
     pub(crate) fn apply(&self, x: &[Row]) -> Batch {
-        self.apply_fhm(x)
+        if x.len() == 1 {
+            self.apply_fhm(x)
+        } else {
+            self.apply_batched_fhm(x)
+        }
+    }
+
+    fn apply_batched_fhm(&self, x: &[Row]) -> Batch {
+        use std::cell::RefCell;
+        #[derive(Default)]
+        struct BatchScratch {
+            fhm_ptrs: Vec<*const u8>,
+            fhm_vals: Vec<[f32; 4]>,
+            f32_ptrs: Vec<*const u8>,
+            f32_vals: Vec<[f32; 4]>,
+            dummy: Vec<f32>,
+        }
+        thread_local! {
+            static BS: RefCell<BatchScratch> = RefCell::new(BatchScratch::default());
+            static BPARTIALS: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
+        }
+        if x.is_empty() {
+            return Vec::new();
+        }
+        let rows = self.rows;
+        let cols = self.cols;
+        let n_tok = x.len();
+        for h in x {
+            assert_eq!(h.len(), cols);
+        }
+        let stride = Self::col_stride(rows);
+        let shard_cols = cols.div_ceil(SHARDS);
+        let mut out = Vec::with_capacity(n_tok);
+        BPARTIALS.with(|cell| {
+            let mut partials = cell.borrow_mut();
+            // Chunk at 16 tokens so thread-local `BPARTIALS` stays bounded (<= 1.5 MiB at D=3072)
+            // while still issuing a single 8-shard dispatch for M=2..8 verification and M=16 tiles.
+            for chunk in x.chunks(16) {
+                let cn = chunk.len();
+                let shard_stride = cn * rows;
+                partials.resize(SHARDS * shard_stride, 0.0);
+                partials[..SHARDS * shard_stride].fill(0.0);
+                let data = &self.data;
+                crate::dispatch::chunks(
+                    &mut partials[..SHARDS * shard_stride],
+                    shard_stride,
+                    1,
+                    |s, shard_acc| {
+                        let start = s * shard_cols;
+                        let end = (start + shard_cols).min(cols);
+                        if start >= end {
+                            return;
+                        }
+                        BS.with(|bc| {
+                            let mut ws = bc.borrow_mut();
+                            let mut base_tok = 0;
+                            while base_tok < cn {
+                                let t_len = (cn - base_tok).min(4);
+                                ws.fhm_ptrs.clear();
+                                ws.fhm_vals.clear();
+                                ws.f32_ptrs.clear();
+                                ws.f32_vals.clear();
+                                let rows_x = &chunk[base_tok..base_tok + t_len];
+                                for c in start..end {
+                                    let mut fhm_v = [0.0f32; 4];
+                                    let mut f32_v = [0.0f32; 4];
+                                    let mut any_fhm = false;
+                                    let mut any_f32 = false;
+                                    for (lane, h) in rows_x.iter().enumerate() {
+                                        let hv = h[c];
+                                        if hv == 0.0 {
+                                            continue;
+                                        }
+                                        if (1e-2..=1e3).contains(&hv.abs()) {
+                                            fhm_v[lane] = hv;
+                                            any_fhm = true;
+                                        } else {
+                                            f32_v[lane] = hv;
+                                            any_f32 = true;
+                                        }
+                                    }
+                                    if any_fhm || any_f32 {
+                                        // SAFETY: `c < cols`, stride matches `self.data.len() / cols`.
+                                        let ptr = unsafe { data.as_ptr().add(c * stride) };
+                                        if any_fhm {
+                                            ws.fhm_ptrs.push(ptr);
+                                            ws.fhm_vals.push(fhm_v);
+                                        }
+                                        if any_f32 {
+                                            ws.f32_ptrs.push(ptr);
+                                            ws.f32_vals.push(f32_v);
+                                        }
+                                    }
+                                }
+                                let mut accs = [std::ptr::null_mut(); 4];
+                                // SAFETY: `shard_acc[base_tok * rows .. (base_tok + t_len) * rows]`
+                                // holds `t_len` disjoint `rows`-float slices.
+                                for (lane, slot) in accs.iter_mut().enumerate().take(t_len) {
+                                    *slot = unsafe {
+                                        shard_acc.as_mut_ptr().add((base_tok + lane) * rows)
+                                    };
+                                }
+                                if t_len < 4 {
+                                    // Keep dummy pointers distinct even though zero lanes are skipped.
+                                    ws.dummy.resize((4 - t_len) * rows, 0.0);
+                                    for (i, slot) in accs.iter_mut().enumerate().skip(t_len) {
+                                        *slot = unsafe {
+                                            ws.dummy.as_mut_ptr().add((i - t_len) * rows)
+                                        };
+                                    }
+                                }
+                                self.accum_cols_fhm_b4(&ws.fhm_ptrs, &ws.fhm_vals, accs);
+                                self.accum_cols_f32_b4(&ws.f32_ptrs, &ws.f32_vals, accs);
+                                base_tok += t_len;
+                            }
+                        });
+                    },
+                );
+                for t in 0..cn {
+                    let mut y = vec![0.0f32; rows];
+                    for s in 0..SHARDS {
+                        let part = &partials[s * shard_stride + t * rows..][..rows];
+                        for (dst, &v) in y.iter_mut().zip(part) {
+                            *dst += v;
+                        }
+                    }
+                    crate::rotation::inverse(&mut y);
+                    out.push(y);
+                }
+            }
+        });
+        out
     }
 
     fn apply_fhm(&self, x: &[Row]) -> Batch {
@@ -440,6 +647,49 @@ mod tests {
                 );
             }
         }
+        // Verify multi-lane batched `apply_batched_fhm` is 0-ULP bit-identical to 1-token
+        // `apply_fhm` across every batch width 1..=9 and 16 (including mixed fhm/f32/-0.0/all-zero).
+        let multi: Vec<Row> = (0..16)
+            .map(|t| {
+                if t == 3 {
+                    return vec![0.0f32; cols];
+                }
+                (0..cols)
+                    .map(|c| {
+                        if (c + t * 17) % 10 == 0 {
+                            1e-4 * (t + 1) as f32
+                        } else if (c + t * 23) % 37 == 0 {
+                            5000.0 + t as f32
+                        } else if (c + t * 7) % 10 < 3 {
+                            (((c * 3 + t * 11) as f32 * 0.21).sin() * 2.0).powi(2)
+                        } else if (c + t) % 2 == 0 {
+                            -0.0
+                        } else {
+                            0.0
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        let ref_1t: Batch = multi
+            .iter()
+            .map(|r| w.apply_fhm(std::slice::from_ref(r)).pop().unwrap())
+            .collect();
+        for width in [1usize, 2, 3, 4, 5, 6, 7, 8, 9, 16] {
+            let got = w.apply(&multi[..width]);
+            assert_eq!(got.len(), width);
+            for t in 0..width {
+                for r in 0..rows {
+                    assert_eq!(
+                        got[t][r].to_bits(),
+                        ref_1t[t][r].to_bits(),
+                        "batch w={width} t={t} r={r} got={} want={}",
+                        got[t][r],
+                        ref_1t[t][r]
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -547,6 +797,54 @@ mod tests {
                     s1[4], d1[4] / s1[4],
                     f1[4], active_mb / f1[4], d1[4] / f1[4],
                 );
+                // Multi-lane batched W2 benchmark (M=4, M=8): dense q4 vs 1T loop vs multi-lane b4
+                // for both staggered (disjoint) and correlated (overlapping) active columns.
+                for (pat, stagger) in [("staggered", 1usize), ("correlated", 0usize)] {
+                    for width in [4usize, 8usize] {
+                        let mbatch: Batch = (0..width)
+                            .map(|t| {
+                                (0..cols)
+                                    .map(|i| {
+                                        if (i + t * stagger) % 10 < active_tenths {
+                                            (((i + t * 13) as f32 * 0.13).sin() + 1.5).powi(2)
+                                        } else {
+                                            0.0
+                                        }
+                                    })
+                                    .collect()
+                            })
+                            .collect();
+                        for _ in 0..3 {
+                            black_box(crate::q4::project::<false>(
+                                &crate::q8::Shared::new(&mbatch),
+                                &dense_w,
+                                rows,
+                                &mut buffers,
+                            ));
+                            black_box(w.apply_fhm(&mbatch));
+                            black_box(w.apply_batched_fhm(&mbatch));
+                        }
+                        let d_ms = measure(|| {
+                            black_box(crate::q4::project::<false>(
+                                &crate::q8::Shared::new(&mbatch),
+                                &dense_w,
+                                rows,
+                                &mut buffers,
+                            ));
+                        });
+                        let loop_ms = measure(|| {
+                            black_box(w.apply_fhm(&mbatch));
+                        });
+                        let b4_ms = measure(|| {
+                            black_box(w.apply_batched_fhm(&mbatch));
+                        });
+                        println!(
+                            "  M={width} 8T ({sparsity}% sparse, {pat}): dense={d_ms:.3} ms | 1T_loop={loop_ms:.3} ms | b4_shared={b4_ms:.3} ms ({:.2}x vs dense, {:.2}x vs 1T_loop)",
+                            d_ms / b4_ms,
+                            loop_ms / b4_ms
+                        );
+                    }
+                }
             }
         }
     }
