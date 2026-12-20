@@ -831,8 +831,8 @@ impl Layer<'_> {
         )?;
         Ok(rows)
     }
-    pub fn for_gdp(self, s: Shape, rows: usize) -> Option<Self> {
-        (self.0.gdp_hvx.use_hvx(rows)
+    pub fn for_gdp(self, s: Shape, rows: usize, prefilling: bool) -> Option<Self> {
+        (self.0.gdp_hvx.use_hvx(rows, prefilling)
             && s.heads > 0
             && s.heads <= oxn::NEMO_GDP_MAX_H as usize
             && s.dk.is_multiple_of(32)

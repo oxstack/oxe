@@ -683,7 +683,15 @@ impl Gdp {
                 }
             });
         stats.gdp_glue_ns += start.elapsed().as_nanos();
-        self.flat_scan(w, s, scratch, &alpha, &beta, layer.for_gdp(s, rows), stats)?;
+        self.flat_scan(
+            w,
+            s,
+            scratch,
+            &alpha,
+            &beta,
+            layer.for_gdp(s, rows, true),
+            stats,
+        )?;
         let start = Instant::now();
         let scales = &w.v["ssm_norm"];
         scratch
@@ -1225,9 +1233,10 @@ pub(crate) fn replay(
         #[cfg(not(feature = "npu-prefill"))]
         let _ = b;
         #[cfg(feature = "npu-prefill")]
-        // Replay with the original verification backend even when only
-        // a short prefix of a wide CPU window was accepted.
-        if let Some(layer) = hmx.and_then(|rt| crate::hmx::Layer(rt, b).for_gdp(s, deltas.len())) {
+        // Keep replay on the exact same decode/verification recurrence backend.
+        if let Some(layer) =
+            hmx.and_then(|rt| crate::hmx::Layer(rt, b).for_gdp(s, deltas.len(), false))
+        {
             state.decode_hvx(
                 w,
                 s,
@@ -3250,7 +3259,7 @@ impl Graph {
                 .shared
                 .hmx
                 .as_ref()
-                .and_then(|rt| crate::hmx::Layer(rt, b).for_gdp(s, streams.len()));
+                .and_then(|rt| crate::hmx::Layer(rt, b).for_gdp(s, streams.len(), false));
             #[cfg(feature = "npu-prefill")]
             let accelerated = hmx.is_some();
             #[cfg(not(feature = "npu-prefill"))]

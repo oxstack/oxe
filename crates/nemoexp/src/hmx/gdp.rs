@@ -31,10 +31,13 @@ impl Mode {
     }
 
     // Gate the whole window before staging or splitting it into DSP calls.
-    pub fn use_hvx(self, rows: usize) -> bool {
+    // Keep decode and speculative verification (including 17..=24 copy windows)
+    // on the same recurrence backend as plain 1-token decode; only fall back
+    // to parallel CPU for wide prefill chunks (> 16 rows).
+    pub fn use_hvx(self, rows: usize, prefilling: bool) -> bool {
         match self {
             Self::Off => false,
-            Self::Auto => (1..=16).contains(&rows),
+            Self::Auto => rows > 0 && (!prefilling || rows <= 16),
             Self::On => rows > 0,
         }
     }
@@ -82,7 +85,7 @@ impl HmxRuntime {
         stats: &mut Stats,
     ) -> Result<()> {
         let vtcm = self.ctx.vtcm_bytes()?;
-        if !self.gdp_hvx.use_hvx(rows) || !supported_shape(s, vtcm) {
+        if self.gdp_hvx == Mode::Off || rows == 0 || !supported_shape(s, vtcm) {
             return Err("invalid Nano GDP HVX geometry or disabled".into());
         }
         let h = s.heads;
@@ -236,12 +239,20 @@ mod tests {
     #[test]
     fn hvx_dispatch_by_window_width() {
         for rows in 1..=4096 {
-            assert_eq!(Mode::Auto.use_hvx(rows), rows <= 16, "rows={rows}");
-            assert!(Mode::On.use_hvx(rows));
-            assert!(!Mode::Off.use_hvx(rows));
+            assert_eq!(
+                Mode::Auto.use_hvx(rows, true),
+                rows <= 16,
+                "prefill rows={rows}"
+            );
+            assert!(Mode::Auto.use_hvx(rows, false), "decode/verify rows={rows}");
+            assert!(Mode::On.use_hvx(rows, true));
+            assert!(Mode::On.use_hvx(rows, false));
+            assert!(!Mode::Off.use_hvx(rows, true));
+            assert!(!Mode::Off.use_hvx(rows, false));
         }
         for mode in [Mode::Off, Mode::Auto, Mode::On] {
-            assert!(!mode.use_hvx(0));
+            assert!(!mode.use_hvx(0, true));
+            assert!(!mode.use_hvx(0, false));
         }
     }
 

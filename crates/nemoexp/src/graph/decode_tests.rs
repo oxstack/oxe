@@ -256,10 +256,11 @@ fn decode_hvx_empty_base_and_speculative_path_consistency() {
     rt.gdp_hvx = crate::hmx::gdp::Mode::Auto;
     let slot = crate::hmx::Slot::new(rt, None, s).unwrap();
     let layer = crate::hmx::Layer(&slot, 0);
-    for rows in [1, 4, 8, 16, 17, 64, 512] {
-        assert_eq!(layer.for_gdp(s, rows).is_some(), rows <= 16);
+    for rows in [1, 4, 8, 16, 17, 24, 64, 512] {
+        assert_eq!(layer.for_gdp(s, rows, true).is_some(), rows <= 16);
+        assert!(layer.for_gdp(s, rows, false).is_some());
     }
-    let layer = layer.for_gdp(s, 8).unwrap();
+    let layer = layer.for_gdp(s, 8, false).unwrap();
     let mut stats = Stats::default();
     let mut heads = Row::new();
 
