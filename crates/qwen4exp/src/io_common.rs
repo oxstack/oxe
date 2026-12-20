@@ -7,18 +7,17 @@ pub const DIRECT_FLAG: i32 = 0;
 /// active decode/verify step (inter-layer gap < 3 ms) and sleeps to 0% CPU within ~20 ms of idle.
 pub const ROCKET_SQPOLL_IDLE_MS: u32 = 20;
 
-/// Parse `OXE_URING_SQPOLL` (`0`/`false`/`off`/`no` disables; `1`/`auto`/unset enables auto-probe).
+/// Require an explicit opt-in to avoid competing with I/O workers on spare CPUs.
 pub(crate) fn parse_sqpoll_env(val: Option<&str>) -> bool {
-    match val {
-        Some(v) => !matches!(
+    val.is_some_and(|v| {
+        matches!(
             v.trim().to_ascii_lowercase().as_str(),
-            "0" | "false" | "off" | "no"
-        ),
-        None => true,
-    }
+            "1" | "true" | "on" | "yes" | "auto"
+        )
+    })
 }
 
-/// Whether `OXE_URING_SQPOLL` allows auto-probing `IORING_SETUP_SQPOLL` (`0` disables; `1`/`auto`/unset enables).
+/// Whether `OXE_URING_SQPOLL` allows probing `IORING_SETUP_SQPOLL`.
 pub fn sqpoll_env_enabled() -> bool {
     let val = std::env::var("OXE_URING_SQPOLL").ok();
     parse_sqpoll_env(val.as_deref())
