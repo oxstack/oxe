@@ -8,6 +8,11 @@ pub mod xray;
 #[cfg(feature = "npu-prefill")]
 use crate::vdraft_train::{online, Edge};
 use logits::{draft_winner, finite_logits, winner};
+
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn head_winners(rows: &[crate::Row]) -> Vec<u32> {
+    rows.iter().map(|r| winner(r)).collect()
+}
 use overlap::Mode;
 mod shortlist;
 use shortlist::AdaptiveDraftShortlist;
@@ -2255,6 +2260,11 @@ impl NemoSession {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn system_available() -> Option<u64> {
+    sched::available_memory().ok()
+}
+#[cfg(not(target_os = "macos"))]
 fn system_available() -> Option<u64> {
     let text = std::fs::read_to_string("/proc/meminfo").ok()?;
     text.lines()

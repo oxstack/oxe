@@ -2221,6 +2221,81 @@ fn moe(
         assert_eq!(r.len(), 1);
     }
     let input = crate::q8::Shared::new(&r);
+    // Borrow the whole resident route before submit can promote cold
+    // records or evict hot slots. On misses, drain reads before borrowing
+    // any image. submit pins at most eight rows at a time.
+    #[cfg(target_os = "macos")]
+    if !compact
+        && !stq
+        && remote.is_none()
+        && r.len() <= 32
+        && cache.sigma == 0.
+        && crate::metal::enabled()
+    {
+        check_cancel(cancel)?;
+        let (ids, weights) = route(w, &input, cache, b, resident_only)?;
+        if !ids.is_empty() && chunk >= 10 {
+            let trace = if stats.prefilling && stats.trace.is_some() {
+                Some(
+                    ids.iter()
+                        .zip(&weights)
+                        .map(|(&id, &weight)| {
+                            (b as u8, id as u16, 1, weight, cache.resident(b, id))
+                        })
+                        .collect::<Vec<_>>(),
+                )
+            } else {
+                None
+            };
+            let latent = w.m["ffn_latent_down"].shared(&input);
+            let start = Instant::now();
+            let sum = if cache.metal_ready(b, &ids) {
+                cache.metal_experts(b, &ids, &weights, &latent, Some(stats))
+            } else {
+                let size = chunk.min(80);
+                let mut result = Vec::with_capacity(r.len());
+                for (i, group) in ids.chunks(size).enumerate() {
+                    check_cancel(cancel)?;
+                    if let Some(pending) = cache.submit(b, &w.experts, group, stats)? {
+                        finish(cache, pending, stats)?;
+                    }
+                    let offset = i * size;
+                    let rows = &latent[offset / 10..(offset + group.len()).div_ceil(10)];
+                    let Some(y) = cache.metal_experts(
+                        b,
+                        group,
+                        &weights[offset..][..group.len()],
+                        rows,
+                        None,
+                    ) else {
+                        break;
+                    };
+                    result.extend(y);
+                }
+                (result.len() == r.len()).then_some(result)
+            };
+            if let Some(sum) = sum {
+                if let (Some(dst), Some(entries)) = (&mut stats.trace, trace) {
+                    dst.extend(entries);
+                }
+                stats.expert += start.elapsed();
+                stats.activations += (ids.len() * cache.shape().hidden) as u64;
+                if let Some(total) = &mut stats.verify_union {
+                    *total += ids
+                        .iter()
+                        .copied()
+                        .collect::<std::collections::HashSet<_>>()
+                        .len() as u64;
+                }
+                let mut shared = ffn(w, &mixer(stats)?, true, stats);
+                add(
+                    &mut shared,
+                    w.m["ffn_latent_up"].apply(&normalized(sum, &w.v["ffn_routed_norm"])),
+                );
+                return Ok(shared);
+            }
+        }
+    }
     if let Some(peer) = remote.as_mut().filter(|_| !streaming) {
         let (routes, latent) = rayon::join(
             || route(w, &input, cache, b, false),

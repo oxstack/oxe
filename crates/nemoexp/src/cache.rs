@@ -1924,14 +1924,62 @@ impl Cache {
     pub fn shape(&self) -> Shape {
         self.s
     }
+    #[cfg(target_os = "macos")]
+    pub(crate) fn metal_ready(&self, b: usize, ids: &[usize]) -> bool {
+        ids.iter().all(|&id| {
+            self.resident(b, id)
+                || self
+                    .zip
+                    .records
+                    .get(&(b * self.s.experts + id))
+                    .is_some_and(|r| r.indexed().is_some())
+        })
+    }
+    #[cfg(target_os = "macos")]
+    pub(crate) fn metal_experts(
+        &mut self,
+        b: usize,
+        ids: &[usize],
+        weights: &[f32],
+        latent: &[crate::Row],
+        resident_stats: Option<&mut crate::stats::Stats>,
+    ) -> Option<crate::Batch> {
+        use crate::metal::Expert;
+        let base = b * self.s.experts;
+        let images = ids
+            .iter()
+            .map(|&id| {
+                if self.resident(b, id) {
+                    Some(Expert::Raw(self.image(b, id)))
+                } else {
+                    self.zip.records.get(&(base + id)).map(Expert::Zip)
+                }
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let result = crate::metal::moe(&images, weights, latent, self.s.hidden)?;
+        let Some(stats) = resident_stats else {
+            return Some(result);
+        };
+        let tick = self.next_tick(self.partition(base));
+        for &id in ids {
+            self.count[base + id] = self.count[base + id].saturating_add(1);
+            self.age[base + id] = tick;
+        }
+        stats.routes += ids.len() as u64;
+        stats.hits += ids.len() as u64;
+        Some(result)
+    }
+
     pub fn weights(&self, b: usize, id: usize) -> (&[u8], &[u8]) {
+        self.image(b, id).split_at(self.stride / 2)
+    }
+    fn image(&self, b: usize, id: usize) -> &[u8] {
         let k = b * self.s.experts + id;
         let slot = self.slots[self.partition(k)][&k];
         let off = self.base + slot * self.stride;
-        let data = self.images[slot]
+        self.images[slot]
             .as_deref()
-            .unwrap_or_else(|| &self.arena.as_ref().unwrap()[off..][..self.stride]);
-        data.split_at(self.stride / 2)
+            .unwrap_or_else(|| &self.arena.as_ref().unwrap()[off..][..self.stride])
     }
 }
 

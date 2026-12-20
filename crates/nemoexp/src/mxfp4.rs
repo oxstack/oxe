@@ -111,6 +111,22 @@ fn integer_ref(block: &[u8], v: &[i8]) -> i32 {
         .sum()
 }
 
+/// Run up to 32 Nano inputs with 1..=10 token-major routes each.
+/// Each image concatenates W1 and W2 in GGML row order (17 bytes per
+/// 32 weights). Returns None for disabled or unsupported Metal calls.
+#[cfg(target_os = "macos")]
+pub fn metal_moe(images: &[&[u8]], weights: &[f32], x: &[Vec<f32>]) -> Option<Vec<Vec<f32>>> {
+    if images.len() > 320 {
+        return None;
+    }
+    let routes: Vec<_> = images
+        .iter()
+        .copied()
+        .map(crate::metal::Expert::RowMajor)
+        .collect();
+    crate::metal::moe(&routes, weights, x, crate::NANO.hidden)
+}
+
 pub fn squared_relu(x: f32) -> f32 {
     if x <= 0. {
         return 0.;
