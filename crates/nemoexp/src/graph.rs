@@ -1286,7 +1286,7 @@ pub(crate) struct SharedPrefixKv {
 pub(crate) struct Kv {
     pub prefix: Option<std::sync::Arc<SharedPrefixKv>>,
     pub shared: usize,
-    pub(crate) fp8: bool,
+    pub(crate) mode: crate::KvMode,
     pub(crate) rows: Vec<f16>,
     pub(crate) index: Vec<f16>,
 }
@@ -1294,7 +1294,7 @@ pub(crate) struct Kv {
 impl PartialEq for Kv {
     fn eq(&self, other: &Self) -> bool {
         let bits = |v: &Vec<f16>| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
-        self.fp8 == other.fp8
+        self.mode == other.mode
             && bits(&self.rows) == bits(&other.rows)
             && bits(&self.index) == bits(&other.index)
     }
@@ -1615,27 +1615,27 @@ impl Kv {
         })
     }
     pub(crate) fn index_words(&self, width: usize) -> usize {
-        if self.fp8 {
-            width * 3 / 4 + 2
-        } else {
-            width
+        match self.mode {
+            crate::KvMode::F16 => width,
+            crate::KvMode::Fp8 => width * 3 / 4 + 2,
+            crate::KvMode::Tq4 => crate::tq4::words_for_dim(width),
         }
     }
-    pub(crate) fn new(fp8: bool) -> Self {
+    pub(crate) fn new(mode: crate::KvMode) -> Self {
         Self {
-            fp8,
+            mode,
             ..Self::default()
         }
     }
     pub(crate) fn words(&self, width: usize) -> usize {
-        if self.fp8 {
-            width / 2 + 2
-        } else {
-            width
+        match self.mode {
+            crate::KvMode::F16 => width,
+            crate::KvMode::Fp8 => width / 2 + 2,
+            crate::KvMode::Tq4 => crate::tq4::words_for_dim(width),
         }
     }
     fn stage_keys(&self, keys: &mut [f32], src: &[f16], stride: usize, width: usize, old: usize) {
-        if !self.fp8 {
+        if self.mode == crate::KvMode::F16 {
             return append_keys(keys, src, stride, width, old);
         }
         let base = old / LANES * LANES;
@@ -1651,10 +1651,18 @@ impl Kv {
                     } else {
                         0
                     }) {
-                        if stride == self.index_words(width) {
-                            unpack_index(row, tmp)
-                        } else {
-                            unpack_head(&row[..self.words(width)], tmp);
+                        match self.mode {
+                            crate::KvMode::Fp8 => {
+                                if stride == self.index_words(width) {
+                                    unpack_index(row, tmp)
+                                } else {
+                                    unpack_head(&row[..self.words(width)], tmp);
+                                }
+                            }
+                            crate::KvMode::Tq4 => {
+                                crate::tq4::unpack_vec_words(&row[..self.words(width)], tmp);
+                            }
+                            crate::KvMode::F16 => unreachable!(),
                         }
                         for (c, &v) in tmp.iter().enumerate() {
                             dst[c * LANES + i] = v;
@@ -1679,7 +1687,7 @@ impl Kv {
         let end = self.rows.len() / stored;
         #[cfg(feature = "npu-prefill")]
         if let Some(layer) = hmx
-            .filter(|_| !self.fp8)
+            .filter(|_| self.mode == crate::KvMode::F16)
             .and_then(|l| l.for_dsa(s, end, q.len()))
         {
             return layer.dsa(self, q, iq, proj, stats);
@@ -1740,12 +1748,10 @@ impl Kv {
                 values[old * s.att..]
                     .par_chunks_mut(s.att)
                     .zip(self.rows[old * stored..].par_chunks_exact(stored))
-                    .for_each(|(dst, row)| {
-                        if self.fp8 {
-                            unpack_head(&row[stored / 2..], dst)
-                        } else {
-                            widen(&row[s.att..], dst);
-                        }
+                    .for_each(|(dst, row)| match self.mode {
+                        crate::KvMode::Fp8 => unpack_head(&row[stored / 2..], dst),
+                        crate::KvMode::Tq4 => crate::tq4::unpack_vec_words(&row[stored / 2..], dst),
+                        crate::KvMode::F16 => widen(&row[s.att..], dst),
                     });
             },
         );
@@ -1791,14 +1797,22 @@ impl Kv {
             .zip(w.m["attn_v"].shared(input))
             .zip(idx)
         {
-            if self.fp8 {
-                pack_head(&mut self.rows, &k);
-                pack_head(&mut self.rows, &v);
-                pack_index(&mut self.index, &i);
-                continue;
+            match self.mode {
+                crate::KvMode::Tq4 => {
+                    crate::tq4::pack_vec_words(&mut self.rows, &k);
+                    crate::tq4::pack_vec_words(&mut self.rows, &v);
+                    crate::tq4::pack_vec_words(&mut self.index, &i);
+                }
+                crate::KvMode::Fp8 => {
+                    pack_head(&mut self.rows, &k);
+                    pack_head(&mut self.rows, &v);
+                    pack_index(&mut self.index, &i);
+                }
+                crate::KvMode::F16 => {
+                    self.rows.extend(k.into_iter().chain(v).map(f16::from_f32));
+                    self.index.extend(i.into_iter().map(f16::from_f32));
+                }
             }
-            self.rows.extend(k.into_iter().chain(v).map(f16::from_f32));
-            self.index.extend(i.into_iter().map(f16::from_f32));
         }
     }
     fn run(
@@ -1833,7 +1847,7 @@ impl Kv {
             self.append(w, input);
             return;
         }
-        let mut packed = Kv::new(self.fp8);
+        let mut packed = Kv::new(self.mode);
         packed.append(w, input);
         packed.distribute(
             s,
@@ -1915,7 +1929,7 @@ impl Kv {
         let index_words = self.index_words(s.idx);
         let end = self.len(s);
         #[cfg(nemo_graph_asm)]
-        let packed_index = !self.fp8
+        let packed_index = self.mode == crate::KvMode::F16
             && s.idx == 128
             && s.ih == 4
             && iq.iter().all(|r| r.len() == 512)
@@ -1931,6 +1945,10 @@ impl Kv {
             } else {
                 src.len(s)
             };
+            if src.mode == crate::KvMode::Tq4 {
+                src.decode_attention_tq4(s, row, iq.get(t), proj.get(t), n, stats);
+                continue;
+            }
             let (head, tail) = src.parts(false, stored);
             let kv = |i: usize| {
                 if i < src.shared {
@@ -1952,7 +1970,7 @@ impl Kv {
                         .map_init(
                             || vec![0.; s.idx],
                             |key, (i, half)| {
-                                if src.fp8 {
+                                if src.mode == crate::KvMode::Fp8 {
                                     unpack_index(half, key)
                                 } else {
                                     widen(half, key);
@@ -1998,7 +2016,7 @@ impl Kv {
                 .par_chunks_mut(stride)
                 .zip(&ids)
                 .for_each(|(dst, &i)| {
-                    if src.fp8 {
+                    if src.mode == crate::KvMode::Fp8 {
                         let row = kv(i);
                         unpack_head(&row[..stored / 2], &mut dst[..s.att]);
                         unpack_head(&row[stored / 2..], &mut dst[s.att..]);
@@ -2029,6 +2047,240 @@ impl Kv {
             });
             stats.dsa_score_ns += start.elapsed().as_nanos();
         }
+    }
+
+    fn decode_attention_tq4(
+        &self,
+        s: Shape,
+        row: &mut [f32],
+        iq: Option<&Row>,
+        proj: Option<&Row>,
+        n: usize,
+        stats: &mut Stats,
+    ) {
+        let stored = 2 * self.words(s.att);
+        let row_stride = stored * 2;
+        let k_bytes = self.words(s.att) * 2;
+        let n_blocks = crate::tq4::blocks_for_dim(s.att);
+        let shared = self.shared.min(n);
+        let start = Instant::now();
+        let ids = if n > s.top {
+            let iq = iq.expect("TQ4 indexer query");
+            let proj = proj.expect("TQ4 indexer proj");
+            let idx_words = self.index_words(s.idx);
+            let idx_stride = idx_words * 2;
+            let idx_blocks = crate::tq4::blocks_for_dim(s.idx);
+            let idx_rot_dim = idx_blocks * crate::tq4::BLOCK_DIM;
+            let (idx_head, idx_tail) = self.parts(true, idx_words);
+            let idx_head_raw = crate::tq4::words_as_bytes(&idx_head[..shared * idx_words]);
+            let idx_tail_raw = crate::tq4::words_as_bytes(&idx_tail[..(n - shared) * idx_words]);
+            let mut iq_rot = vec![0.0f32; s.ih * idx_rot_dim];
+            for (src, dst) in iq
+                .chunks_exact(s.idx)
+                .zip(iq_rot.chunks_exact_mut(idx_rot_dim))
+            {
+                crate::tq4::rotate_query(src, dst);
+            }
+            let norm_scale = 1.0 / ((s.idx * s.ih) as f32).sqrt();
+            let mut ranked = vec![(0.0f32, 0usize); n];
+            ranked
+                .par_chunks_mut(256)
+                .enumerate()
+                .for_each(|(chunk_idx, out)| {
+                    let base = chunk_idx * 256;
+                    let len = out.len();
+                    let head_len = shared.saturating_sub(base).min(len);
+                    let tail_len = len - head_len;
+                    let tail_base = base.saturating_sub(shared);
+                    let mut dots = [0.0f32; 256];
+                    let mut acc = [0.0f32; 256];
+                    for (h, q_rot) in iq_rot.chunks_exact(idx_rot_dim).enumerate() {
+                        let p_scale = proj[h] * norm_scale;
+                        if head_len > 0 {
+                            crate::tq4::qk_dots(
+                                q_rot,
+                                &idx_head_raw[base * idx_stride..],
+                                head_len,
+                                idx_blocks,
+                                idx_stride,
+                                &mut dots[..head_len],
+                            );
+                            for j in 0..head_len {
+                                acc[j] += dots[j].max(0.0) * p_scale;
+                            }
+                        }
+                        if tail_len > 0 {
+                            crate::tq4::qk_dots(
+                                q_rot,
+                                &idx_tail_raw[tail_base * idx_stride..],
+                                tail_len,
+                                idx_blocks,
+                                idx_stride,
+                                &mut dots[..tail_len],
+                            );
+                            for j in 0..tail_len {
+                                acc[head_len + j] += dots[j].max(0.0) * p_scale;
+                            }
+                        }
+                    }
+                    for (j, slot) in out.iter_mut().enumerate() {
+                        *slot = (acc[j], base + j);
+                    }
+                });
+            top_ids(ranked, s.top)
+        } else {
+            (0..n).collect()
+        };
+        stats.dsa_index_ns += start.elapsed().as_nanos();
+
+        let start = Instant::now();
+        let (rows_head, rows_tail) = self.parts(false, stored);
+        let rows_head_raw = crate::tq4::words_as_bytes(&rows_head[..shared * stored]);
+        let rows_tail_raw = crate::tq4::words_as_bytes(&rows_tail[..(n - shared) * stored]);
+        let gathered: Vec<u8>;
+        let kv_bytes: &[u8] = if n <= s.top && shared == 0 {
+            rows_tail_raw
+        } else {
+            let mut buf = vec![0u8; ids.len() * row_stride];
+            buf.par_chunks_mut(row_stride)
+                .zip(&ids)
+                .for_each(|(dst, &i)| {
+                    let src_row = if i < shared {
+                        &rows_head_raw[i * row_stride..][..row_stride]
+                    } else {
+                        &rows_tail_raw[(i - shared) * row_stride..][..row_stride]
+                    };
+                    dst.copy_from_slice(src_row);
+                });
+            gathered = buf;
+            &gathered
+        };
+        stats.dsa_convert_ns += start.elapsed().as_nanos();
+
+        let start = Instant::now();
+        let masks: Vec<u64> = (0..n_blocks)
+            .map(|b| crate::tq4::sign_mask(b as u64))
+            .collect();
+        let att_scale = 1.0 / (s.att as f32).sqrt();
+        let n_sel = ids.len();
+        let rot_dim = n_blocks * crate::tq4::BLOCK_DIM;
+        row.par_chunks_mut(s.att).for_each(|head| {
+            let mut q_rot = vec![0.0f32; rot_dim];
+            crate::tq4::rotate_query(head, &mut q_rot);
+            let mut scores = vec![0.0f32; n_sel];
+            crate::tq4::qk_dots(&q_rot, kv_bytes, n_sel, n_blocks, row_stride, &mut scores);
+            for v in &mut scores {
+                *v *= att_scale;
+            }
+            softmax(&mut scores);
+            if rot_dim == s.att {
+                crate::tq4::pv_accum(
+                    &scores,
+                    &kv_bytes[k_bytes..],
+                    n_sel,
+                    n_blocks,
+                    row_stride,
+                    &masks,
+                    head,
+                );
+            } else {
+                let mut out_pad = vec![0.0f32; rot_dim];
+                crate::tq4::pv_accum(
+                    &scores,
+                    &kv_bytes[k_bytes..],
+                    n_sel,
+                    n_blocks,
+                    row_stride,
+                    &masks,
+                    &mut out_pad,
+                );
+                head.copy_from_slice(&out_pad[..s.att]);
+            }
+        });
+        stats.dsa_score_ns += start.elapsed().as_nanos();
+    }
+
+    /// Full-context TQ4 attention for a single head using 2-stage Quest page-bounds
+    /// pruning with an evaluated-max cutoff when `n >= 8192` tokens.
+    #[cfg(test)]
+    fn tq4_quest_head(
+        &self,
+        s: Shape,
+        quest: &crate::tq4::QuestIndex,
+        q: &[f32],
+        n: usize,
+        margin: f32,
+    ) -> (Vec<f32>, usize, usize) {
+        let stored = 2 * self.words(s.att);
+        let row_stride = stored * 2;
+        let k_bytes = self.words(s.att) * 2;
+        let n_blocks = crate::tq4::blocks_for_dim(s.att);
+        let masks: Vec<u64> = (0..n_blocks)
+            .map(|b| crate::tq4::sign_mask(b as u64))
+            .collect();
+        let att_scale = 1.0 / (s.att as f32).sqrt();
+        let mut q_rot = vec![0.0f32; n_blocks * crate::tq4::BLOCK_DIM];
+        crate::tq4::rotate_query(q, &mut q_rot);
+        let all_raw = crate::tq4::words_as_bytes(&self.rows[..n * stored]);
+        let n_pages = n.div_ceil(crate::tq4::PAGE_TOKENS);
+        let kept = quest.prune_softmax_pages(&q_rot, n, att_scale, margin, |p, out| {
+            let start = p * crate::tq4::PAGE_TOKENS;
+            crate::tq4::qk_dots(
+                &q_rot,
+                &all_raw[start * row_stride..],
+                out.len(),
+                n_blocks,
+                row_stride,
+                out,
+            );
+            for v in out.iter_mut() {
+                *v *= att_scale;
+            }
+        });
+        let kept_pages = kept.len();
+        let mut scores = Vec::with_capacity(kept_pages * crate::tq4::PAGE_TOKENS);
+        let mut out = vec![0.0f32; n_blocks * crate::tq4::BLOCK_DIM];
+        if kept_pages == n_pages {
+            for (p, page_scores) in &kept {
+                let len = (n - p * crate::tq4::PAGE_TOKENS).min(crate::tq4::PAGE_TOKENS);
+                scores.extend_from_slice(&page_scores[..len]);
+            }
+            softmax(&mut scores);
+            crate::tq4::pv_accum(
+                &scores,
+                &all_raw[k_bytes..],
+                n,
+                n_blocks,
+                row_stride,
+                &masks,
+                &mut out,
+            );
+            out.truncate(s.att);
+            return (out, n_pages, n_pages);
+        }
+        // Gather surviving pages into contiguous L2 scratch, reusing evaluated scores.
+        let page_bytes = crate::tq4::PAGE_TOKENS * row_stride;
+        let mut buf = Vec::with_capacity(kept_pages * page_bytes);
+        for (p, page_scores) in &kept {
+            let start = p * crate::tq4::PAGE_TOKENS;
+            let len = (n - start).min(crate::tq4::PAGE_TOKENS);
+            let off = start * row_stride;
+            buf.extend_from_slice(&all_raw[off..off + len * row_stride]);
+            scores.extend_from_slice(&page_scores[..len]);
+        }
+        let kept_tokens = scores.len();
+        softmax(&mut scores);
+        crate::tq4::pv_accum(
+            &scores,
+            &buf[k_bytes..],
+            kept_tokens,
+            n_blocks,
+            row_stride,
+            &masks,
+            &mut out,
+        );
+        out.truncate(s.att);
+        (out, kept_pages, n_pages)
     }
 }
 
@@ -3827,7 +4079,7 @@ impl Graph {
         let x = self.mtp_input(tokens, prev, None)?;
         let w = &self.shared.plan.blocks[40].1;
         let a = normalized(x, &w.v["attn_norm"]);
-        let mut packed = Kv::new(self.kv[40].fp8);
+        let mut packed = Kv::new(self.kv[40].mode);
         packed.append(w, &crate::q8::Shared::new(&a));
         Ok(packed)
     }
@@ -4741,6 +4993,311 @@ fn resident_draft_preserves_rank_and_filters_before_capping() {
 }
 
 #[test]
+fn kv_tq4_attention() {
+    let s = crate::NANO;
+    let mut seed = 1337u64;
+    let mut sample = |n: usize, outlier: f32| {
+        let mut out: Vec<f32> = (0..n)
+            .map(|i| {
+                let mut sum = 0.0f32;
+                for _ in 0..12 {
+                    seed = seed
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    sum += (seed >> 40) as f32 / (1u64 << 24) as f32;
+                }
+                let v = sum - 6.0;
+                if i % 37 == 0 {
+                    v * outlier
+                } else {
+                    v
+                }
+            })
+            .collect();
+        let r = (out.iter().map(|x| x * x).sum::<f32>() / out.len() as f32).sqrt();
+        for x in &mut out {
+            *x /= r;
+        }
+        out
+    };
+    let mut full = Kv::default();
+    let mut tq4_kv = Kv::new(crate::KvMode::Tq4);
+    let q = vec![sample(s.q * s.att, 1.0)];
+    let iq = vec![sample(s.idx * s.ih, 1.0)];
+    let proj = vec![vec![1.0; s.ih]];
+    for n in [1024usize, 4096] {
+        while full.index.len() < n * s.idx {
+            for _ in 0..2 {
+                let row = sample(s.att, 15.0);
+                crate::tq4::pack_vec_words(&mut tq4_kv.rows, &row);
+                full.rows.extend(row.into_iter().map(f16::from_f32));
+            }
+            let idx = sample(s.idx, 10.0);
+            crate::tq4::pack_vec_words(&mut tq4_kv.index, &idx);
+            full.index.extend(idx.into_iter().map(f16::from_f32));
+        }
+        let mut out_full = q.clone();
+        let mut out_tq4 = q.clone();
+        full.decode_attention(s, &mut out_full, &iq, &proj, &mut Stats::default(), &[]);
+        tq4_kv.decode_attention(s, &mut out_tq4, &iq, &proj, &mut Stats::default(), &[]);
+        let a = &out_full[0];
+        let b = &out_tq4[0];
+        let cos = dot(a, b) / (dot(a, a) * dot(b, b)).sqrt();
+        let full_bytes = 2 * (full.rows.len() + full.index.len());
+        let tq4_bytes = 2 * (tq4_kv.rows.len() + tq4_kv.index.len());
+        eprintln!(
+            "TQ4 DSA n={n}: bytes={full_bytes}/{tq4_bytes} ({:.2}x smaller) cos={cos:.6}",
+            full_bytes as f64 / tq4_bytes as f64
+        );
+        assert_eq!((full_bytes, tq4_bytes), (1280 * n, 340 * n));
+        // For n <= top (no sparse index cutoff) cosine matches the 4.25-bit Lloyd-Max
+        // i.i.d. ceiling (~0.992). Above top, ~2.6% borderline median flips on pure i.i.d.
+        // white noise reduce white-noise cosine to ~0.95 (97.4% top-2048 recall).
+        let floor = if n <= s.top { 0.99 } else { 0.94 };
+        assert!(cos >= floor, "TQ4 DSA n={n} cos={cos} < {floor}");
+    }
+}
+
+#[test]
+#[ignore = "TQ4 + Quest 4K-128K benchmark on physical oscar-mini"]
+fn kv_tq4_benchmark() {
+    let s = crate::NANO;
+    let mut seed = 424242u64;
+    let mut sample = |n: usize, outlier: f32| {
+        let mut out: Vec<f32> = (0..n)
+            .map(|i| {
+                let mut sum = 0.0f32;
+                for _ in 0..12 {
+                    seed = seed
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    sum += (seed >> 40) as f32 / (1u64 << 24) as f32;
+                }
+                let v = sum - 6.0;
+                if i % 37 == 0 {
+                    v * outlier
+                } else {
+                    v
+                }
+            })
+            .collect();
+        let r = (out.iter().map(|x| x * x).sum::<f32>() / out.len() as f32).sqrt();
+        for x in &mut out {
+            *x /= r;
+        }
+        out
+    };
+    let q_head = sample(s.att, 2.0);
+    let mut q_rot = vec![0.0f32; s.att];
+    crate::tq4::rotate_query(&q_head, &mut q_rot);
+    let att_scale = 1.0 / (s.att as f32).sqrt();
+    let n_blocks = s.att / crate::tq4::BLOCK_DIM;
+    let masks: [u64; 4] = crate::tq4::sign_masks();
+    let tq4_stride = 2 * n_blocks * crate::tq4::BLOCK_BYTES; // 272 B (K+V)
+    let tq4_k_off = n_blocks * crate::tq4::BLOCK_BYTES; // 136 B
+
+    let mut f16_kv = Vec::<f16>::new();
+    let mut fp8_kv = Vec::<f16>::new();
+    let mut tq4_kv = Kv::new(crate::KvMode::Tq4);
+    let mut f16_k_f32 = Vec::<f32>::new();
+    let mut f16_v_f32 = Vec::<f32>::new();
+    let mut built = 0usize;
+
+    for &n in &[4096usize, 16384, 65536, 131072] {
+        while built < n {
+            // Mix low-norm and high-norm pages to mimic RoPE/sink/bursty LLM KV caches.
+            let norm_boost = if (built / 16).is_multiple_of(8) {
+                2.5
+            } else {
+                0.45
+            };
+            let k: Vec<f32> = sample(s.att, 12.0)
+                .into_iter()
+                .map(|x| x * norm_boost)
+                .collect();
+            let v: Vec<f32> = sample(s.att, 12.0)
+                .into_iter()
+                .map(|x| x * norm_boost)
+                .collect();
+            f16_kv.extend(k.iter().chain(v.iter()).map(|&x| f16::from_f32(x)));
+            pack_head(&mut fp8_kv, &k);
+            pack_head(&mut fp8_kv, &v);
+            crate::tq4::pack_vec_words(&mut tq4_kv.rows, &k);
+            crate::tq4::pack_vec_words(&mut tq4_kv.rows, &v);
+            f16_k_f32.extend(k.iter().map(|&x| f16::from_f32(x).to_f32()));
+            f16_v_f32.extend(v.iter().map(|&x| f16::from_f32(x).to_f32()));
+            built += 1;
+        }
+        let quest = crate::tq4::QuestIndex::from_tq4_rows(
+            crate::tq4::words_as_bytes(&tq4_kv.rows),
+            tq4_stride,
+            n,
+            n_blocks,
+        );
+
+        let repeats = if n <= 16384 { 21 } else { 9 };
+        fn median_us(repeats: usize, mut f: impl FnMut() -> Vec<f32>) -> (f64, Vec<f32>) {
+            let mut times = Vec::with_capacity(repeats);
+            let mut last = Vec::new();
+            for _ in 0..repeats {
+                let t0 = Instant::now();
+                last = f();
+                times.push(t0.elapsed().as_secs_f64() * 1e6);
+            }
+            times.sort_by(f64::total_cmp);
+            (times[times.len() / 2], last)
+        }
+
+        // FP16 reference (single head full attention QK^T + softmax + PV)
+        let (f16_us, o_f16) = median_us(repeats, || {
+            let mut scores = vec![0.0f32; n];
+            let mut kbuf = vec![0.0f32; s.att];
+            let mut vbuf = vec![0.0f32; s.att];
+            for (i, row) in f16_kv.chunks_exact(2 * s.att).enumerate() {
+                widen(&row[..s.att], &mut kbuf);
+                scores[i] = dot(&q_head, &kbuf) * att_scale;
+            }
+            softmax(&mut scores);
+            let mut out = vec![0.0f32; s.att];
+            for (&p, row) in scores.iter().zip(f16_kv.chunks_exact(2 * s.att)) {
+                widen(&row[s.att..], &mut vbuf);
+                add_value(&mut out, p, &vbuf);
+            }
+            out
+        });
+
+        // FP8 Q8 baseline
+        let fp8_stride = 2 * (s.att / 2 + 2);
+        let (fp8_us, o_fp8) = median_us(repeats, || {
+            let mut scores = vec![0.0f32; n];
+            let mut kbuf = vec![0.0f32; s.att];
+            let mut vbuf = vec![0.0f32; s.att];
+            for (i, row) in fp8_kv.chunks_exact(fp8_stride).enumerate() {
+                unpack_head(&row[..fp8_stride / 2], &mut kbuf);
+                scores[i] = dot(&q_head, &kbuf) * att_scale;
+            }
+            softmax(&mut scores);
+            let mut out = vec![0.0f32; s.att];
+            for (&p, row) in scores.iter().zip(fp8_kv.chunks_exact(fp8_stride)) {
+                unpack_head(&row[fp8_stride / 2..], &mut vbuf);
+                add_value(&mut out, p, &vbuf);
+            }
+            out
+        });
+
+        // TQ4 bare-metal ARM64 .S (full scan, zero FWHT on K/V)
+        let raw_tq4 = crate::tq4::words_as_bytes(&tq4_kv.rows);
+        let (tq4_us, o_tq4) = median_us(repeats, || {
+            let mut scores = vec![0.0f32; n];
+            crate::tq4::qk_dots(&q_rot, raw_tq4, n, n_blocks, tq4_stride, &mut scores);
+            for v in &mut scores {
+                *v *= att_scale;
+            }
+            softmax(&mut scores);
+            let mut out = vec![0.0f32; s.att];
+            crate::tq4::pv_accum(
+                &scores,
+                &raw_tq4[tq4_k_off..],
+                n,
+                n_blocks,
+                tq4_stride,
+                &masks,
+                &mut out,
+            );
+            out
+        });
+
+        // TQ4 + 2-stage Quest page-bounds pruning (margin = 14.0 -> exp(-14) < 8.3e-7 tail)
+        let mut kept_p = 0usize;
+        let mut total_p = 0usize;
+        let (quest_us, o_quest) = median_us(repeats, || {
+            let (out, k, tot) = tq4_kv.tq4_quest_head(s, &quest, &q_head, n, 14.0);
+            kept_p = k;
+            total_p = tot;
+            out
+        });
+
+        // Also compute raw QK^T SNR/cos for TQ4 vs FP16 reference
+        let mut qk_ref = vec![0.0f32; n];
+        for (i, k) in f16_k_f32.chunks_exact(s.att).enumerate() {
+            qk_ref[i] = dot(&q_head, k) * att_scale;
+        }
+        let mut qk_tq4 = vec![0.0f32; n];
+        crate::tq4::qk_dots(&q_rot, raw_tq4, n, n_blocks, tq4_stride, &mut qk_tq4);
+        for v in &mut qk_tq4 {
+            *v *= att_scale;
+        }
+        let qk_sig: f64 = qk_ref.iter().map(|&x| (x as f64) * (x as f64)).sum();
+        let qk_err: f64 = qk_ref
+            .iter()
+            .zip(&qk_tq4)
+            .map(|(&a, &b)| ((a - b) as f64).powi(2))
+            .sum();
+        let qk_snr = 10.0 * (qk_sig / qk_err.max(1e-30)).log10();
+        let cos = |a: &[f32], b: &[f32]| dot(a, b) / (dot(a, a) * dot(b, b)).sqrt();
+        let tq4_bytes = n * tq4_stride;
+        let f16_bytes = n * 2 * s.att * 2;
+        let fp8_bytes = n * fp8_stride * 2;
+        let tq4_gbs = tq4_bytes as f64 / (tq4_us * 1e3);
+        let f16_gbs = f16_bytes as f64 / (f16_us * 1e3);
+        let fp8_gbs = fp8_bytes as f64 / (fp8_us * 1e3);
+        let quest_gbs = tq4_bytes as f64 / (quest_us * 1e3);
+        eprintln!(
+            "BENCH N={n:6}: f16={f16_us:9.1}us ({f16_gbs:5.2}GB/s, {f16_b}B/t) fp8={fp8_us:9.1}us ({fp8_gbs:5.2}GB/s, {fp8_b}B/t, cos={:.5}) tq4={tq4_us:9.1}us ({tq4_gbs:5.2}GB/s, {tq4_b}B/t, snr={qk_snr:.2}dB, cos={:.5}) quest={quest_us:9.1}us ({quest_gbs:5.2}GB/s, kept={kept_p}/{total_p}, cos={:.5})",
+            cos(&o_f16, &o_fp8),
+            cos(&o_f16, &o_tq4),
+            cos(&o_f16, &o_quest),
+            f16_b = 2 * s.att * 2,
+            fp8_b = fp8_stride * 2,
+            tq4_b = tq4_stride,
+        );
+        // Parallel 16-head MQA scan (all 16 query heads share the same packed KV).
+        let q16: Vec<Vec<f32>> = (0..s.q).map(|_| sample(s.att, 1.0)).collect();
+        let (mqa_tq4_us, _) = median_us(repeats, || {
+            let out: Vec<Vec<f32>> = q16
+                .par_iter()
+                .map(|qh| {
+                    let mut qr = vec![0.0f32; s.att];
+                    crate::tq4::rotate_query(qh, &mut qr);
+                    let mut sc = vec![0.0f32; n];
+                    crate::tq4::qk_dots(&qr, raw_tq4, n, n_blocks, tq4_stride, &mut sc);
+                    for v in &mut sc {
+                        *v *= att_scale;
+                    }
+                    softmax(&mut sc);
+                    let mut o = vec![0.0f32; s.att];
+                    crate::tq4::pv_accum(
+                        &sc,
+                        &raw_tq4[tq4_k_off..],
+                        n,
+                        n_blocks,
+                        tq4_stride,
+                        &masks,
+                        &mut o,
+                    );
+                    o
+                })
+                .collect();
+            out.into_iter().next().unwrap()
+        });
+        let (mqa_quest_us, _) = median_us(repeats, || {
+            let out: Vec<Vec<f32>> = q16
+                .par_iter()
+                .map(|qh| tq4_kv.tq4_quest_head(s, &quest, qh, n, 14.0).0)
+                .collect();
+            out.into_iter().next().unwrap()
+        });
+        eprintln!(
+            "  MQA16 N={n:6} threads={}: tq4={mqa_tq4_us:9.1}us ({:.2}GB/s) quest={mqa_quest_us:9.1}us ({:.2}GB/s)",
+            rayon::current_num_threads(),
+            tq4_bytes as f64 / (mqa_tq4_us * 1e3),
+            tq4_bytes as f64 / (mqa_quest_us * 1e3),
+        );
+    }
+    let _ = f16_v_f32.len();
+}
+
+#[test]
 fn kv_fp8_attention() {
     compare_kv(1);
 }
@@ -4768,7 +5325,7 @@ fn compare_kv(repeats: usize) {
             .collect::<Vec<_>>()
     };
     let mut full = Kv::default();
-    let mut small = Kv::new(true);
+    let mut small = Kv::new(crate::KvMode::Fp8);
     let q = vec![sample(s.q * s.att)];
     let iq = vec![sample(s.idx * s.ih)];
     let proj = vec![vec![1.; s.ih]];

@@ -2397,6 +2397,7 @@ impl Host {
             "OXE_NEMO_FLEET_SPEC_AHEAD",
             "OXE_NEMO_STQ_PATH",
             "OXE_NEMO_KV_FP8",
+            "OXE_KV_TQ4",
             "OXE_ADAPTIVE_DRAFTER",
             "OXE_HOT_REWIND_RING",
             "OXE_HOT_REWIND_RING_MB",
@@ -4061,6 +4062,7 @@ margin_bytes = 1
         let settings = [
             ("OXE_HYPIC_STITCH", "on"),
             ("OXE_NEMO_KV_FP8", "1"),
+            ("OXE_KV_TQ4", "on"),
             ("OXE_ADAPTIVE_DRAFTER", "auto"),
             ("OXE_HOT_REWIND_RING", "auto"),
             ("OXE_HOT_REWIND_RING_MB", "32"),

@@ -549,7 +549,9 @@ impl Engine for Nano {
         Ok(())
     }
     fn arith_id(&self) -> String {
-        if self.inner.kv_fp8_enabled() {
+        if self.inner.kv_tq4_enabled() {
+            "kv_tq4=v1".into()
+        } else if self.inner.kv_fp8_enabled() {
             "kv_fp8=q8-v2".into()
         } else {
             String::new()
