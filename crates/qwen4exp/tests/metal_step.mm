@@ -578,6 +578,20 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
             for(unsigned j=0;j<n%4;++j) { ++count; assert(ids[count]==4*pools+j); }
             assert(ids[0]==count);
         }
+        // Exhaust the tie budget one lane before a SIMD boundary.
+        // A late winner in a partial group must displace the 512th zero,
+        // and the masked lanes must not participate in the zero tie.
+        {
+            constexpr unsigned pools=545;
+            memset(pk.contents,0,pk.length);
+            keys[(pools-1)*128]=1;
+            run(@"step_indices",{q,pk,mask,scores,paths,pk},4*pools-1);
+            auto ids=static_cast<unsigned *>(mask.contents);
+            assert(ids[0]==2048);
+            for(unsigned i=0;i<2044;++i) assert(ids[1+i]==i);
+            for(unsigned j=0;j<4;++j) assert(ids[2045+j]==(pools-1)*4+j);
+            for(unsigned i=0;i<16384;++i) keys[128*i]=i%3==1 ? 2 : 1;
+        }
         // A new high-scoring pool straddles the prefix and a fork.
         // Feed just the leaf's path to the selector. It must skip row 1
         // and use row 2 for both the pool score and the final KV index.
@@ -980,6 +994,6 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
         }
         puts("Q4_K, R4 and Q5_K routed tiles matched singleton execution");
         puts("11 hyperconnection and shared expert widths matched the unfused path");
-        puts("25 GDN replay widths, 7 QSA contexts and 15 indirect grids passed");
+        puts("25 GDN replay widths, 8 QSA contexts and 15 indirect grids passed");
     }
 }
