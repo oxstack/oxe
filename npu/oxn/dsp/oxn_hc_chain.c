@@ -12,7 +12,6 @@
 #include <qurt_hvx.h>
 
 #include "oxn_hc_chain.h"
-#include "oxn_moe_hvx.h"
 #include "oxn_w8_hvx.h"
 #include "hvx-base.h"
 #include "../common/oxn_tiles.h"
@@ -164,45 +163,6 @@ static inline HVX_Vector oxn_hc_scale_silu_f32(HVX_Vector x, HVX_Vector v_scale)
 }
 
 static inline void oxn_hc_scale_silu_vecs(uint16_t * restrict buf, uint32_t n_vecs, uint32_t scale_bits) {
-    union { uint32_t u; float f; } sc = { scale_bits };
-    const uint32_t abs_sb = scale_bits & 0x7fffffffu;
-    const float abs_sc = (union { uint32_t u; float f; }){ abs_sb }.f;
-    const uint16_t sc_h = oxn_f2h(sc.f);
-    const float sc_round = oxn_h2f(sc_h);
-    const int use_hf = (sc.f == sc_round) || (abs_sc >= 0.001f && abs_sc <= 256.0f);
-    if (use_hf) {
-        const HVX_Vector v_sc     = Q6_Vh_vsplat_R((int32_t)sc_h);
-        const HVX_Vector v_neg9p5 = Q6_Vh_vsplat_R(0xc8c0u); /* -9.5f: keeps |g|*log2(e) < 14 (no Q15 flush) */
-        const HVX_Vector vzero    = Q6_V_vzero();
-        const HVX_Vector vones    = Q6_V_vsplat_R(1);
-        HVX_VectorPred q_ok       = Q6_Q_vcmp_eq_VbVb(vzero, vzero);
-        for (uint32_t i = 0u; i < n_vecs; i++) {
-            HVX_Vector g = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(hvx_vmem(buf + (size_t)i * 64u), v_sc));
-            q_ok = Q6_Q_and_QQ(q_ok, Q6_Q_vcmp_gt_VhfVhf(g, v_neg9p5));
-        }
-        uint64_t tail_buf[16] __attribute__((aligned(128)));
-        hvx_vmem(tail_buf) = Q6_V_vmux_QVV(q_ok, vzero, vones);
-        uint64_t any_tail = 0u;
-        for (uint32_t k = 0u; k < 16u; k++) any_tail |= tail_buf[k];
-        if (__builtin_expect(any_tail == 0u, 1)) {
-            uint32_t i = 0u;
-            #pragma clang loop unroll(disable)
-            for (; i + 1u < n_vecs; i += 2u) {
-                HVX_Vector g0 = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(hvx_vmem(buf + (size_t)i * 64u), v_sc));
-                HVX_Vector g1 = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(hvx_vmem(buf + (size_t)(i + 1u) * 64u), v_sc));
-                HVX_VectorPair s = oxn_moe_sigmoid_hf_pair(g0, g1);
-                hvx_vmem(buf + (size_t)i * 64u)        = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(g0, Q6_V_lo_W(s)));
-                hvx_vmem(buf + (size_t)(i + 1u) * 64u) = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(g1, Q6_V_hi_W(s)));
-                asm volatile("" ::: "memory");
-            }
-            if (i < n_vecs) {
-                HVX_Vector g0 = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(hvx_vmem(buf + (size_t)i * 64u), v_sc));
-                HVX_VectorPair s = oxn_moe_sigmoid_hf_pair(g0, g0);
-                hvx_vmem(buf + (size_t)i * 64u) = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(g0, Q6_V_lo_W(s)));
-            }
-            return;
-        }
-    }
     const HVX_Vector v_scale = Q6_V_vsplat_R((int32_t)scale_bits);
     for (uint32_t i = 0; i < n_vecs; i++) {
         HVX_Vector v     = hvx_vmem(buf + (size_t)i * 64u);
@@ -237,84 +197,33 @@ static inline void oxn_hc_swiglu_inplace_vecs(uint16_t * restrict gate_io,
 
 /* Lane-aligned 4-stream HC pre-gated mix for one 32x32 tile (16 HVX vectors):
  *   dst = f16(0.25 * sum_{s=0..3} f32(x_s) * sigmoid(f32(g_s)))
- * Uses pure Q10->Q15 integer exp2 + Chebyshev deg-4 sigmoid on stream pairs (0,1) and (2,3)
- * with exact Wqf32 accumulation (ZERO shuffles, ZERO V_FP Newton-Raphson, ZERO spills!). */
+ * oxn_act_idx(m, k) == oxn_out_idx(m, n) aligns all 16 HVX vectors lane-for-lane (zero shuffle).
+ * Lockstep lo/hi sigmoid + Vqf32 accumulation keeps HVX register pressure <= 28 (zero spills!). */
 static __attribute__((noinline)) void oxn_hc_pre_gated_tile(uint16_t * restrict dst,
                                                             const uint16_t * restrict x0,
                                                             size_t x_stride,
                                                             const uint16_t * restrict g0,
                                                             size_t g_stride) {
-    const uint16_t *x1 = x0 + x_stride;
-    const uint16_t *x2 = x1 + x_stride;
-    const uint16_t *x3 = x2 + x_stride;
-    const uint16_t *g1 = g0 + g_stride;
-    const uint16_t *g2 = g1 + g_stride;
-    const uint16_t *g3 = g2 + g_stride;
-
-    /* Preserve amplified negative sigmoid tails (g <= -9.5f or NaN) via exact FP32 fallback:
-     * for g > -9.5f, |g|*log2(e) < 13.71 stays strictly above FP16 normal floor with zero flush. */
-    const HVX_Vector v_neg9p5 = Q6_Vh_vsplat_R(0xc8c0u); /* -9.5f */
-    const HVX_Vector vzero    = Q6_V_vzero();
-    const HVX_Vector vones    = Q6_V_vsplat_R(1);
-    HVX_VectorPred q_ok       = Q6_Q_vcmp_eq_VbVb(vzero, vzero);
-    for (uint32_t v = 0u; v < 16u; v++) {
-        const size_t off = (size_t)v * 64u;
-        HVX_VectorPred q01 = Q6_Q_and_QQ(Q6_Q_vcmp_gt_VhfVhf(hvx_vmem(g0 + off), v_neg9p5),
-                                         Q6_Q_vcmp_gt_VhfVhf(hvx_vmem(g1 + off), v_neg9p5));
-        HVX_VectorPred q23 = Q6_Q_and_QQ(Q6_Q_vcmp_gt_VhfVhf(hvx_vmem(g2 + off), v_neg9p5),
-                                         Q6_Q_vcmp_gt_VhfVhf(hvx_vmem(g3 + off), v_neg9p5));
-        q_ok = Q6_Q_and_QQ(q_ok, Q6_Q_and_QQ(q01, q23));
-    }
-    uint64_t tail_buf[16] __attribute__((aligned(128)));
-    hvx_vmem(tail_buf) = Q6_V_vmux_QVV(q_ok, vzero, vones);
-    uint64_t any_tail = 0u;
-    for (uint32_t k = 0u; k < 16u; k++) any_tail |= tail_buf[k];
-
-    if (__builtin_expect(any_tail != 0u, 0)) {
-        const HVX_Vector c_qtr = hvx_vec_splat_f32(0.25f);
-        for (uint32_t v = 0u; v < 16u; v++) {
-            const size_t off  = (size_t)v * 64u;
-            HVX_Vector acc_lo = Q6_V_vzero();
-            HVX_Vector acc_hi = Q6_V_vzero();
-            const uint16_t *xp = x0 + off;
-            const uint16_t *gp = g0 + off;
-            #pragma clang loop unroll(disable)
-            for (uint32_t s = 0u; s < 4u; s++) {
-                HVX_VectorPair px = hvx_vec_f16_to_f32_shuff(hvx_vmem(xp));
-                HVX_VectorPair pg = hvx_vec_f16_to_f32_shuff(hvx_vmem(gp));
-                HVX_VectorPair sg = oxn_hc_sigmoid_pair_f32(Q6_V_lo_W(pg), Q6_V_hi_W(pg));
-                acc_lo = Q6_Vqf32_vadd_Vqf32Vqf32(acc_lo, Q6_Vqf32_vmpy_VsfVsf(Q6_V_lo_W(px), Q6_V_lo_W(sg)));
-                acc_hi = Q6_Vqf32_vadd_Vqf32Vqf32(acc_hi, Q6_Vqf32_vmpy_VsfVsf(Q6_V_hi_W(px), Q6_V_hi_W(sg)));
-                xp += x_stride;
-                gp += g_stride;
-            }
-            HVX_Vector out_lo = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(acc_lo), c_qtr));
-            HVX_Vector out_hi = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(acc_hi), c_qtr));
-            hvx_vmem(dst + off) = hvx_vec_f32_to_f16_shuff(out_lo, out_hi);
+    const HVX_Vector c_qtr = hvx_vec_splat_f32(0.25f);
+    for (uint32_t v = 0; v < 16u; v++) {
+        const size_t off  = (size_t)v * 64u;
+        HVX_Vector acc_lo = Q6_V_vzero();
+        HVX_Vector acc_hi = Q6_V_vzero();
+        const uint16_t *xp = x0 + off;
+        const uint16_t *gp = g0 + off;
+        #pragma clang loop unroll(disable)
+        for (uint32_t s = 0; s < 4u; s++) {
+            HVX_VectorPair px = hvx_vec_f16_to_f32_shuff(hvx_vmem(xp));
+            HVX_VectorPair pg = hvx_vec_f16_to_f32_shuff(hvx_vmem(gp));
+            HVX_VectorPair sg = oxn_hc_sigmoid_pair_f32(Q6_V_lo_W(pg), Q6_V_hi_W(pg));
+            acc_lo = Q6_Vqf32_vadd_Vqf32Vqf32(acc_lo, Q6_Vqf32_vmpy_VsfVsf(Q6_V_lo_W(px), Q6_V_lo_W(sg)));
+            acc_hi = Q6_Vqf32_vadd_Vqf32Vqf32(acc_hi, Q6_Vqf32_vmpy_VsfVsf(Q6_V_hi_W(px), Q6_V_hi_W(sg)));
+            xp += x_stride;
+            gp += g_stride;
         }
-        return;
-    }
-
-    const HVX_Vector c_qtr_q = Q6_Vqf32_vadd_VsfVsf(hvx_vec_splat_f32(0.25f), Q6_V_vzero());
-    #pragma clang loop unroll(disable)
-    for (uint32_t v = 0u; v < 16u; v++) {
-        const size_t off = (size_t)v * 64u;
-        HVX_VectorPair s01 = oxn_moe_sigmoid_hf_pair(hvx_vmem(g0 + off), hvx_vmem(g1 + off));
-        HVX_VectorPair p0  = Q6_Wqf32_vmpy_VhfVhf(hvx_vmem(x0 + off), Q6_V_lo_W(s01));
-        HVX_VectorPair p1  = Q6_Wqf32_vmpy_VhfVhf(hvx_vmem(x1 + off), Q6_V_hi_W(s01));
-        HVX_Vector acc_lo  = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_lo_W(p0), Q6_V_lo_W(p1));
-        HVX_Vector acc_hi  = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_hi_W(p0), Q6_V_hi_W(p1));
-        asm volatile("" ::: "memory");
-
-        HVX_VectorPair s23 = oxn_moe_sigmoid_hf_pair(hvx_vmem(g2 + off), hvx_vmem(g3 + off));
-        HVX_VectorPair p2  = Q6_Wqf32_vmpy_VhfVhf(hvx_vmem(x2 + off), Q6_V_lo_W(s23));
-        HVX_VectorPair p3  = Q6_Wqf32_vmpy_VhfVhf(hvx_vmem(x3 + off), Q6_V_hi_W(s23));
-        acc_lo = Q6_Vqf32_vadd_Vqf32Vqf32(acc_lo, Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_lo_W(p2), Q6_V_lo_W(p3)));
-        acc_hi = Q6_Vqf32_vadd_Vqf32Vqf32(acc_hi, Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_hi_W(p2), Q6_V_hi_W(p3)));
-
-        acc_lo = Q6_Vqf32_vmpy_Vqf32Vqf32(acc_lo, c_qtr_q);
-        acc_hi = Q6_Vqf32_vmpy_Vqf32Vqf32(acc_hi, c_qtr_q);
-        hvx_vmem(dst + off) = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(acc_hi, acc_lo));
+        HVX_Vector out_lo = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(acc_lo), c_qtr));
+        HVX_Vector out_hi = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(acc_hi), c_qtr));
+        hvx_vmem(dst + off) = hvx_vec_f32_to_f16_shuff(out_lo, out_hi);
     }
 }
 
