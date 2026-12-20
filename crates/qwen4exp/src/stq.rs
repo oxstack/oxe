@@ -367,4 +367,6 @@ impl Scratch {
 }
 
 #[cfg(test)]
+pub(crate) use store::expand;
+#[cfg(test)]
 mod tests;
