@@ -1,5 +1,5 @@
 {
-  "host": "Apple-M4-Pro",
+  "host": "Apple M4 Pro",
   "hardware": "M4 Pro 48 GiB",
   "model": "Qwen4-35B-A3B-UD-Q4_K_S",
   "llama_cpp": "7b923e60af99239b876f33c192b736623ab573cf",

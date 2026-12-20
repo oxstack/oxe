@@ -69,9 +69,9 @@
         "--alias",
         "agent",
         "--state-cache",
-        "/home/user/tmpmlye3ui1/state",
+        "$HOME/tmpmlye3ui1/state",
         "--prefix-cache",
-        "/home/user/tmpmlye3ui1/prefix",
+        "$HOME/tmpmlye3ui1/prefix",
         "--no-idle-reprefill",
         "--reasoning",
         "off"
@@ -142,9 +142,9 @@
         "--alias",
         "agent",
         "--state-cache",
-        "/home/user/tmpmlye3ui1/state",
+        "$HOME/tmpmlye3ui1/state",
         "--prefix-cache",
-        "/home/user/tmpmlye3ui1/prefix",
+        "$HOME/tmpmlye3ui1/prefix",
         "--no-idle-reprefill",
         "--reasoning",
         "off"
@@ -218,9 +218,9 @@
         "--alias",
         "agent",
         "--state-cache",
-        "/home/user/tmpmlye3ui1/state",
+        "$HOME/tmpmlye3ui1/state",
         "--prefix-cache",
-        "/home/user/tmpmlye3ui1/prefix",
+        "$HOME/tmpmlye3ui1/prefix",
         "--no-idle-reprefill",
         "--reasoning",
         "off"
@@ -345,9 +345,9 @@
         "--alias",
         "agent",
         "--state-cache",
-        "/home/user/tmpmlye3ui1/state",
+        "$HOME/tmpmlye3ui1/state",
         "--prefix-cache",
-        "/home/user/tmpmlye3ui1/prefix",
+        "$HOME/tmpmlye3ui1/prefix",
         "--no-idle-reprefill",
         "--reasoning",
         "off"
@@ -405,7 +405,7 @@
         "--parallel",
         "1",
         "--slot-save-path",
-        "/home/user/tmpnkkdgu4b/"
+        "$HOME/tmpnkkdgu4b/"
       ],
       "build_info": "b1-7b923e6",
       "peak_rss_mib": 28044.109375,
@@ -455,7 +455,7 @@
         "--parallel",
         "1",
         "--slot-save-path",
-        "/home/user/tmpnkkdgu4b/"
+        "$HOME/tmpnkkdgu4b/"
       ],
       "build_info": "b1-7b923e6",
       "peak_rss_mib": 28044.109375,
@@ -508,7 +508,7 @@
         "--parallel",
         "1",
         "--slot-save-path",
-        "/home/user/tmpnkkdgu4b/"
+        "$HOME/tmpnkkdgu4b/"
       ],
       "build_info": "b1-7b923e6",
       "peak_rss_mib": 28044.109375,
@@ -602,7 +602,7 @@
         "--parallel",
         "1",
         "--slot-save-path",
-        "/home/user/tmpnkkdgu4b/"
+        "$HOME/tmpnkkdgu4b/"
       ],
       "build_info": "b1-7b923e6",
       "peak_rss_mib": 28541.1875,
@@ -670,9 +670,9 @@
         "--alias",
         "agent",
         "--state-cache",
-        "/home/user/tmpuo173uee/state",
+        "$HOME/tmpuo173uee/state",
         "--prefix-cache",
-        "/home/user/tmpuo173uee/prefix",
+        "$HOME/tmpuo173uee/prefix",
         "--no-idle-reprefill",
         "--reasoning",
         "off"
@@ -738,9 +738,9 @@
         "--alias",
         "agent",
         "--state-cache",
-        "/home/user/tmpuo173uee/state",
+        "$HOME/tmpuo173uee/state",
         "--prefix-cache",
-        "/home/user/tmpuo173uee/prefix",
+        "$HOME/tmpuo173uee/prefix",
         "--no-idle-reprefill",
         "--reasoning",
         "off"
@@ -809,9 +809,9 @@
         "--alias",
         "agent",
         "--state-cache",
-        "/home/user/tmpuo173uee/state",
+        "$HOME/tmpuo173uee/state",
         "--prefix-cache",
-        "/home/user/tmpuo173uee/prefix",
+        "$HOME/tmpuo173uee/prefix",
         "--no-idle-reprefill",
         "--reasoning",
         "off"
@@ -936,9 +936,9 @@
         "--alias",
         "agent",
         "--state-cache",
-        "/home/user/tmpuo173uee/state",
+        "$HOME/tmpuo173uee/state",
         "--prefix-cache",
-        "/home/user/tmpuo173uee/prefix",
+        "$HOME/tmpuo173uee/prefix",
         "--no-idle-reprefill",
         "--reasoning",
         "off"
@@ -996,7 +996,7 @@
         "--parallel",
         "1",
         "--slot-save-path",
-        "/home/user/tmpkjlgo5ro/"
+        "$HOME/tmpkjlgo5ro/"
       ],
       "build_info": "b1-7b923e6",
       "peak_rss_mib": 28472.859375,
@@ -1046,7 +1046,7 @@
         "--parallel",
         "1",
         "--slot-save-path",
-        "/home/user/tmpkjlgo5ro/"
+        "$HOME/tmpkjlgo5ro/"
       ],
       "build_info": "b1-7b923e6",
       "peak_rss_mib": 28472.859375,
@@ -1104,7 +1104,7 @@
         "--parallel",
         "1",
         "--slot-save-path",
-        "/home/user/tmpkjlgo5ro/"
+        "$HOME/tmpkjlgo5ro/"
       ],
       "build_info": "b1-7b923e6",
       "peak_rss_mib": 28472.859375,
@@ -1198,7 +1198,7 @@
         "--parallel",
         "1",
         "--slot-save-path",
-        "/home/user/tmpkjlgo5ro/"
+        "$HOME/tmpkjlgo5ro/"
       ],
       "build_info": "b1-7b923e6",
       "peak_rss_mib": 28074.9140625,

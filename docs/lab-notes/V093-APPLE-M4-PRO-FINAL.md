@@ -1,6 +1,6 @@
 # v0.9.3 preview · Apple M4 Pro
 
-On Apple-M4-Pro (48 GiB, macOS 27.3, Metal), three interleaved passes compared Qwen4-35B-A3B UD-Q4_K_S on [ca898e22](https://github.com/oxstack/oxe/commit/ca898e22f4547e9e91ea87db0c475762f2eef013) and the v0.9.1 reference [8f76eb43](https://github.com/oxstack/oxe/commit/8f76eb438b2f25e3846583c85bf917a7427e8146) on the same day. Rates are tokens per second.
+On Apple M4 Pro (48 GiB, macOS 27.3, Metal), three interleaved passes compared Qwen4-35B-A3B UD-Q4_K_S on [ca898e22](https://github.com/oxstack/oxe/commit/ca898e22f4547e9e91ea87db0c475762f2eef013) and the v0.9.1 reference [8f76eb43](https://github.com/oxstack/oxe/commit/8f76eb438b2f25e3846583c85bf917a7427e8146) on the same day. Rates are tokens per second.
 
 | Workload | v0.9.3 preview | v0.9.1 same day | Reported change |
 |---|---:|---:|---:|

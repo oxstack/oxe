@@ -1,5 +1,5 @@
 {
-  "host": "Apple-M4-Pro",
+  "host": "Apple M4 Pro",
   "platform": "macOS-27.3-arm64-arm-64bit",
   "max_tokens": 64,
   "files": {

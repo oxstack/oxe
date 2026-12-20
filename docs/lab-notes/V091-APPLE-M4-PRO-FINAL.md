@@ -1,6 +1,6 @@
 # v0.9.1 release benchmark on Apple M4 Pro
 
-18 December 2026 · Apple-M4-Pro · 48 GiB unified memory · macOS 27.3 (26C62) · Metal · [oxe main at 8f76eb43](https://github.com/oxstack/oxe/commit/8f76eb438b2f25e3846583c85bf917a7427e8146) · [llama.cpp v1.2.0 at 7b923e60](https://github.com/ggml-org/llama.cpp/commit/7b923e60af99239b876f33c192b736623ab573cf) · [per-request results, hashes and replay evidence](V091-APPLE-M4-PRO-FINAL.json)
+18 December 2026 · Apple M4 Pro · 48 GiB unified memory · macOS 27.3 (26C62) · Metal · [oxe main at 8f76eb43](https://github.com/oxstack/oxe/commit/8f76eb438b2f25e3846583c85bf917a7427e8146) · [llama.cpp v1.2.0 at 7b923e60](https://github.com/ggml-org/llama.cpp/commit/7b923e60af99239b876f33c192b736623ab573cf) · [per-request results, hashes and replay evidence](V091-APPLE-M4-PRO-FINAL.json)
 
 Default oxe led llama.cpp on all seven Qwen4-35B-A3B UD-Q4_K_S throughput medians. It processed the 16,320-token prompt at **655.86 vs 506.49 tok/s** and decoded the repeated edit at **152.11 vs 43.54 tok/s**. Both oxe quantizations matched plain decoding on **21/21** requests each.
 
