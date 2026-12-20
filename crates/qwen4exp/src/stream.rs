@@ -60,6 +60,7 @@ pub struct FgExpertCall {
 }
 
 kernel_decls! {
+    pub(crate) fn fg_raw_expert_cols(t: i32, k: i64, weights: *const u8, stride: usize, rows: usize, acts: *const *const u8, outs: *const *mut f32, n: usize) -> c_int;
     pub(crate) fn fg_vec_dot_type(t: i32) -> i32;
     pub(crate) fn fg_row_size(t: i32, n: i64) -> usize;
     pub(crate) fn fg_from_float(vdt: i32, x: *const f32, y: *mut c_void, n: i64);
