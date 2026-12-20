@@ -2257,7 +2257,7 @@ fn moe(
                 for (i, group) in ids.chunks(size).enumerate() {
                     check_cancel(cancel)?;
                     if let Some(pending) = cache.submit(b, &w.experts, group, stats)? {
-                        cache.finish(pending, stats)?;
+                        cache.finish_each(pending, stats, |_, _, _| {})?;
                     }
                     let offset = i * size;
                     let rows = &latent[offset / 10..(offset + group.len()).div_ceil(10)];
