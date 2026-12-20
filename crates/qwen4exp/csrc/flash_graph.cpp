@@ -113,6 +113,7 @@ static inline void fg_gdn_delta_replay(
 #include <fcntl.h>
 #include <sched.h>
 #include <sys/mman.h>
+#include "cohort_pages.h"
 #include <unistd.h>
 #endif
 
@@ -385,6 +386,9 @@ static_assert(sizeof(FgQsaEnvelope) == 1028);
 extern "C" bool fg_qsa_exact_enabled();
 
 struct fg_ctx {
+#if defined(__linux__)
+    CohortPages cohort;
+#endif
     int test_last_query = -1;
     int test_last_query_count = 0;
 #ifdef __APPLE__
@@ -15532,7 +15536,22 @@ fg_ctx * fg_ctx_new_kv_paged(fg_model * m, uint32_t n_ctx, int kv_v_q4, const fg
         }
     }
     c->backend = ggml_backend_cpu_init();
-    c->sbuf = ggml_backend_alloc_ctx_tensors(c->sctx, c->backend);
+#if defined(__linux__)
+    const char * hybrid = std::getenv("OXE_QWEN4_HYBRID_COHORT");
+    if (!hybrid) hybrid = std::getenv("OXE_COHORT_KV_HYBRID");
+    if (compact_idx && !c->kv_paged && hybrid && !std::strcmp(hybrid, "1") &&
+        c->cohort.allocate(ggml_backend_alloc_ctx_tensors_from_buft_size(
+            c->sctx, ggml_backend_get_default_buffer_type(c->backend)))) {
+        c->sbuf = ggml_backend_cpu_buffer_from_ptr(c->cohort.base, c->cohort.size);
+        auto allocator = ggml_tallocr_new(c->sbuf);
+        for (auto * t = ggml_get_first_tensor(c->sctx); t; t = ggml_get_next_tensor(c->sctx, t)) {
+            GGML_ASSERT(ggml_tallocr_alloc(&allocator, t) == GGML_STATUS_SUCCESS);
+        }
+    } else
+#endif
+    {
+        c->sbuf = ggml_backend_alloc_ctx_tensors(c->sctx, c->backend);
+    }
     // Legacy non-fast path: separate contiguous pooled-key mirror outside c->sbuf
     // so fg_ctx_state_bytes / compact_walk binary layout stays 100% unchanged for Flash.
     if (!compact_idx) {
@@ -15652,6 +15671,10 @@ void fg_ctx_clear(fg_ctx * c) {
         fg_madvise_dontneed(ggml_backend_buffer_get_base(c->pk_sbuf), ggml_backend_buffer_get_size(c->pk_sbuf));
     }
     c->restore_failed = false;
+#if defined(__linux__)
+    // Clear file-backed pages after DONTNEED, which restores the sealed image.
+    c->restore_failed = !c->cohort.clear();
+#endif
     if (c->kv_paged && c->kv_pager.truncate_to) {
         c->restore_failed = c->kv_pager.truncate_to(0, c->kv_pager.userdata) != 0;
     }
@@ -15792,6 +15815,24 @@ void fg_ctx_set_dual_microbatch(fg_ctx * c, int on) {
     if (c) c->dual_microbatch = (on != 0);
 }
 
+void fg_ctx_before_kv_write(fg_ctx * c, size_t first_token) {
+#if defined(__linux__)
+    c->cohort.before_write(first_token);
+#else
+    (void) c;
+    (void) first_token;
+#endif
+}
+
+size_t fg_ctx_cohort_credit(const fg_ctx * c) {
+#if defined(__linux__)
+    return c->cohort.credit();
+#else
+    (void) c;
+    return 0;
+#endif
+}
+
 size_t fg_ctx_state_bytes(const fg_ctx * c) { return ggml_backend_buffer_get_size(c->sbuf); }
 
 int fg_ctx_copy_state(fg_ctx * dst, const fg_ctx * src) {
@@ -15803,6 +15844,7 @@ int fg_ctx_copy_state(fg_ctx * dst, const fg_ctx * src) {
     if (dst->kv_sbuf_off != src->kv_sbuf_off) return -2;
     src->finish_recurrent();
     dst->finish_recurrent();
+    fg_ctx_before_kv_write(dst, 0);
     dst->restore_failed = true;
     dst->pend.rewind_ok = false;
     const uint32_t pos = (uint32_t) src->toks.size();
@@ -15919,6 +15961,7 @@ void * fg_ctx_state_data(fg_ctx * c) {
 void fg_ctx_get_tokens(const fg_ctx * c, int32_t * out) { std::copy(c->toks.begin(), c->toks.end(), out); }
 void fg_ctx_set_tokens(fg_ctx * c, const int32_t * toks, uint32_t n) {
     c->finish_recurrent();
+    fg_ctx_before_kv_write(c, n);
     c->pend.rewind_ok = false;
     c->invalidate_bounds();
     c->toks.assign(toks, toks + n);
@@ -15962,6 +16005,7 @@ int fg_ctx_restore_recurrent(fg_ctx * c, const void * buf, uint32_t pos) {
     if (c->restore_failed) return -7;
     c->finish_recurrent();
     if (pos > c->toks.size()) return -1;
+    fg_ctx_before_kv_write(c, pos);
     if (c->kv_paged && c->kv_pager.truncate_to) {
         if (c->kv_pager.truncate_to(pos, c->kv_pager.userdata) != 0) { c->restore_failed = true; return -2; }
     }
@@ -16543,6 +16587,7 @@ int fg_ctx_load_compact(fg_ctx * c, const void * buf, uint32_t pos) {
     if (c->restore_failed) return -7;
     if (pos > c->n_ctx || !buf) return -1;
     c->finish_recurrent();
+    fg_ctx_before_kv_write(c, 0);
     c->restore_failed = true;
     c->pend.active = false;
     c->invalidate_bounds();
@@ -18507,6 +18552,68 @@ static void fg_multi_inputs(G & g) {
         tail[k] = k < (pos + 1) % KPOOL ? pos - k : sentinel;
 }
 
+#if defined(__linux__)
+// Called only after the strict multi-chat checks, under the engine lock.
+// The recurrent bank, raw index ring and partial four-token pool stay private.
+static void fg_share_pages(fg_ctx & a, fg_ctx & b) {
+    auto & x = a.cohort;
+    auto & y = b.cohort;
+    if (!x.base || !y.base || y.prefix || y.attempted || x.size != y.size ||
+        a.n_ctx != b.n_ctx || a.kv_k_type != b.kv_k_type || a.kv_v_type != b.kv_v_type) return;
+    const size_t limit = std::min(a.toks.size(), b.toks.size());
+    size_t n = 0;
+    while (n < limit && a.toks[n] == b.toks[n]) ++n;
+    n -= n % KPOOL;
+    if (n < 4) return;
+    size_t saved = 0;
+    if (x.prefix) {
+        if (n < x.prefix->tokens) return;
+        n = x.prefix->tokens;
+        saved = y.join(x.prefix);
+    } else {
+        const long page = sysconf(_SC_PAGESIZE);
+        if (page <= 0) return;
+        auto p = std::make_shared<CohortPages::Prefix>();
+        if (p->fd < 0) return;
+        std::vector<CohortPages::Span> ranges;
+        for (int l = 0; l < a.m->shape.layers; ++l) {
+            if (is_recr(l)) continue;
+            ggml_tensor * left[] = {a.k_l[l], a.v_l[l], a.pk_l[l]};
+            ggml_tensor * right[] = {b.k_l[l], b.v_l[l], b.pk_l[l]};
+            for (int i = 0; i < 3; ++i) {
+                auto * t = left[i];
+                auto * u = right[i];
+                const size_t rows = i == 2 ? n / KPOOL : n;
+                if (!t || !u || t->nb[1] != u->nb[1] || rows > size_t(t->ne[1]) ||
+                    rows > size_t(u->ne[1]) || t->nb[1] > x.size / rows) return;
+                const size_t off = uintptr_t(t->data) - uintptr_t(x.base);
+                const size_t len = rows * t->nb[1];
+                if (off > x.size - len || off != uintptr_t(u->data) - uintptr_t(y.base) ||
+                    std::memcmp(t->data, u->data, len)) return;
+                ranges.push_back({off, len});
+            }
+        }
+        p->tokens = n;
+        for (auto r : ranges) {
+            if (!CohortPages::append(*p, x, y, r.offset, r.size, page)) break;
+        }
+        if (p->spans.empty()) return;
+        p->common.store(p->bytes);
+        x.prefix = y.prefix = p;
+        if (fcntl(p->fd, F_ADD_SEALS, F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL) < 0) {
+            // No writable mappings exist and the descriptor never escapes.
+            // Close it to prevent future joins while preserving both views.
+            close(p->fd);
+            p->fd = -1;
+            return;
+        }
+        saved = p->bytes;
+    }
+    if (saved) std::fprintf(stderr, "qwen4: cohort_hybrid_sessions=%ld cohort_hybrid_shared_tokens=%zu cohort_hybrid_kv_bytes_saved=%zu\n",
+                            x.prefix.use_count(), n, saved);
+}
+#endif
+
 int fg_step_multi(fg_ctx ** ctxs, const int32_t * tokens, int count, int nth, float ** logits) {
     if (!ctxs || !tokens || !logits || count < 1 || count > 8 || nth < 1) return -1;
     for (int i = 0; i < count; ++i) {
@@ -18522,6 +18629,12 @@ int fg_step_multi(fg_ctx ** ctxs, const int32_t * tokens, int count, int nth, fl
             fg_cancelled(c->abort_flag)) return -5;
         for (int j = 0; j < i; ++j) if (ctxs[j] == c) return -1;
     }
+#if defined(__linux__)
+    for (int i = 0; i < count; ++i) {
+        if (!ctxs[i]->cohort.base) continue;
+        for (int j = i + 1; j < count; ++j) fg_share_pages(*ctxs[i], *ctxs[j]);
+    }
+#endif
     auto & base = *ctxs[0];
     auto & m = *base.m;
     // The single-token graph cache must never retain pointers to temporary peers.

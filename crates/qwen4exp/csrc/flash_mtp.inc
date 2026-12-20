@@ -875,9 +875,10 @@ int fg_rewind(fg_ctx * c, int keep) {
     c->deferred.finish();
     auto & p = c->pend;
     if (p.active || !p.rewind_ok || keep < 1 || keep >= p.committed) return -1;
+    if (p.tree_mode && !p.two_bank) return -1;
+    fg_ctx_before_kv_write(c, p.p0 + keep);
     fg_reset_mtp_tail(c);
     if (p.tree_mode) {
-        if (!p.two_bank) return -1;
 #if defined(__ARM_NEON)
         fg_gdn_replay_two_bank_path(c, p.commit_path, keep, c->gdn_bank ^ 1, c->gdn_bank);
 #endif
