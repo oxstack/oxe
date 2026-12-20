@@ -1056,24 +1056,39 @@ impl Matrix {
         }
         a.iter().sum()
     }
-    pub fn project(&self, input: &q8::Shared<'_>, rows: usize, buffers: &mut Buffers) -> Batch {
+    pub(crate) fn project_metal(&self, input: &q8::Shared<'_>, rows: usize) -> Option<Batch> {
         let rows = rows.min(self.rows);
         #[cfg(target_os = "macos")]
-        if rows >= 4096 && input.rows.len() <= 32 && crate::metal::enabled() {
-            use crate::metal::Dense;
-            let w = match self.policy {
-                MatrixPolicy::Rotated => Some(Dense::Q4(&self.data)),
-                MatrixPolicy::Q5Had => None,
-                _ if !self.packed.codes.is_empty() => Some(Dense::Q8(&self.packed)),
-                _ if self.kind == Kind::Half => Some(Dense::F16(&self.data)),
-                _ if self.kind == Kind::Bfloat => Some(Dense::Bf16(&self.data)),
-                _ => None,
-            };
-            if let Some((out, _)) =
-                w.and_then(|w| crate::metal::dense(&self.registration, w, input, self.cols, rows))
-            {
-                return out;
+        {
+            if rows >= 4096 && input.rows.len() <= 32 && crate::metal::enabled() {
+                use crate::metal::Dense;
+                let w = match self.policy {
+                    MatrixPolicy::Rotated => Some(Dense::Q4(&self.data)),
+                    MatrixPolicy::Q5Had => None,
+                    _ if !self.packed.codes.is_empty() => Some(Dense::Q8(&self.packed)),
+                    _ if self.kind == Kind::Half => Some(Dense::F16(&self.data)),
+                    _ if self.kind == Kind::Bfloat => Some(Dense::Bf16(&self.data)),
+                    _ => None,
+                };
+                if let Some((out, _)) = w.and_then(|w| {
+                    crate::metal::dense(&self.registration, w, input, self.cols, rows)
+                }) {
+                    return Some(out);
+                }
             }
+            None
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (input, rows);
+            None
+        }
+    }
+
+    pub fn project(&self, input: &q8::Shared<'_>, rows: usize, buffers: &mut Buffers) -> Batch {
+        let rows = rows.min(self.rows);
+        if let Some(out) = self.project_metal(input, rows) {
+            return out;
         }
         self.project_cpu(input, rows, buffers)
     }
@@ -1324,12 +1339,19 @@ impl Files {
         #[cfg(feature = "npu-prefill")]
         let expert_config = if fleet { None } else { expert_config };
         #[cfg(feature = "npu-prefill")]
+        let mxfp4_mode = if fleet {
+            crate::hmx::mxfp4_hmx::Mode::Off
+        } else {
+            crate::hmx::mxfp4_hmx::Mode::from_env()?
+        };
+        #[cfg(feature = "npu-prefill")]
         if let Some(mode) = active {
             placements = crate::hmx::matrices(desc, s);
             placements.retain(|(b, ..)| layers.contains(b));
             if let Some(c) = expert_config {
                 c.hash(&mut hash);
             }
+            mxfp4_mode.hash(&mut hash);
             if load {
                 let rt = match mode {
                     #[cfg(test)]
@@ -1344,6 +1366,9 @@ impl Files {
                 };
                 if expert_config.is_some() && !rt.fused {
                     hash.update(b":cpu-expert-fallback");
+                }
+                if mxfp4_mode.enabled() && !rt.mxfp4_moe {
+                    hash.update(b":cpu-mxfp4-fallback");
                 }
                 runtime = Some(rt);
                 if runtime.as_ref().is_some_and(|rt| rt.dsa) {
@@ -1460,10 +1485,9 @@ impl Files {
                     None
                 };
                 let vector = r == 0 || key.contains("conv");
-                // Preserve the existing load-time conversion for FP16 and FP8
-                // checkpoints. BF16 and FP32 routers use their native storage.
-                let expand_router =
-                    key == "ffn_gate_inp" && matches!(t.kind, Kind::Half | Kind::Fp8);
+                // Keep scaled FP8 native. Its row kernel expands to the same
+                // FP32 values and uses the original eight-lane reduction.
+                let expand_router = key == "ffn_gate_inp" && t.kind == Kind::Half;
                 let policy = if vector {
                     MatrixPolicy::Native
                 } else if draft
@@ -1770,6 +1794,12 @@ impl Files {
                     .checked_add(crate::hmx::experts::planned(s)? as u64)
                     .ok_or("HMX expert budget overflow")?;
             }
+            if mxfp4_mode.enabled() {
+                plan.bytes = plan
+                    .bytes
+                    .checked_add(crate::hmx::mxfp4_hmx::planned(s)? as u64)
+                    .ok_or("MXFP4 HMX expert budget overflow")?;
+            }
             plan.bytes = plan
                 .bytes
                 .checked_add(hmx_bytes)
@@ -1779,8 +1809,15 @@ impl Files {
                 // Only a loaded plan can resolve weight- and VTCM-dependent fallbacks.
                 rt.hash_readouts(&mut hash, &placements);
                 plan.fingerprint = *hash.finalize().as_bytes();
-                plan.hmx = Some(crate::hmx::Slot::new(rt, expert_config, s)?);
+                plan.hmx =
+                    Some(crate::hmx::Slot::new(rt, expert_config, s)?.with_mxfp4(mxfp4_mode, s)?);
             }
+        }
+        // Dense matrices now own their bytes. Expert and embedding spans can
+        // keep the checkpoint open for the lifetime of the engine.
+        #[cfg(target_os = "linux")]
+        if load {
+            crate::cache::discard_shards(self.map.values().map(|t| &t.span));
         }
         Ok(plan)
     }
@@ -2295,6 +2332,52 @@ fn native_fp8_projection_bits() {
                     assert_eq!(got.to_bits(), Matrix::native_dot(&w, v).to_bits());
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn compact_router_bits_across_verify_widths() {
+    for kind in [Kind::Bfloat, Kind::Fp8] {
+        let mut m = bench_decay(16, 3072);
+        m.kind = kind;
+        let n = m.rows * m.cols;
+        if kind == Kind::Fp8 {
+            m.data = (0..n)
+                .map(|j| ((j * 37) % 127) as u8 | ((j % 2) as u8) << 7)
+                .collect();
+            m.scales = (0..n / 32).map(|j| 119 + (j % 16) as u8).collect();
+        } else {
+            m.data = (0..n)
+                .flat_map(|j| bf16::from_f32(((j * 37) % 311) as f32 / 31. - 5.).to_le_bytes())
+                .collect();
+        }
+        let mut expanded = bench_decay(m.rows, m.cols);
+        expanded.kind = Kind::Float;
+        expanded.data.clear();
+        let mut row = vec![0.; m.cols];
+        for i in 0..m.rows {
+            m.row(i, &mut row);
+            expanded
+                .data
+                .extend(row.iter().flat_map(|v| v.to_le_bytes()));
+        }
+        assert!(m.data.len() + m.scales.len() <= expanded.data.len() / 2);
+        let x: Batch = (0..24)
+            .map(|i| {
+                (0..m.cols)
+                    .map(|j| ((j * 19 + i) % 73) as f32 / 7. - 4.)
+                    .collect()
+            })
+            .collect();
+        for width in [1, 3, 4, 8, 16, 24] {
+            let input = q8::Shared::new(&x[..width]);
+            let project = |matrix: &Matrix| {
+                let mut flat = vec![];
+                matrix.router_flat(&input, &mut flat);
+                flat.into_iter().map(f32::to_bits).collect::<Vec<_>>()
+            };
+            assert_eq!(project(&m), project(&expanded));
         }
     }
 }

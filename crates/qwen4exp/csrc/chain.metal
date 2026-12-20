@@ -1,3 +1,4 @@
+#include <metal_simdgroup_matrix>
 // Qwen4-35B. Every group is one SIMD unless stated otherwise.
 inline float logistic(float z) { return 1.f/(1.f+exp(-z)); }
 inline float square_sum(float4 x) { return simd_sum(dot(x,x)); }
@@ -375,6 +376,28 @@ kernel void ple_history(device const float *last,device float *hist,uint i [[thr
     hist[i]=last[i%9*8192+i/9];
 }
 
+// Compact in pool order. One SIMD group ranks ties and accepted
+// entries in parallel. Keep scores immutable while gathering winners.
+inline void select_pools(device const uint *scores,uint n,uint threshold,
+                         threadgroup const uint *above,threadgroup uint *selected,uint tid) {
+    if(tid<32) {
+        uint ties=512;
+        for(uint j=0;j<8;++j) ties-=above[j];
+        uint count=0;
+        for(uint i=0;i<n && count<512;i+=32) {
+            uint score=i+tid<n ? scores[i+tid] : 0;
+            uint equal=i+tid<n && score==threshold;
+            uint rank=simd_prefix_exclusive_sum(equal);
+            uint take=score>threshold || (equal && rank<ties);
+            uint slot=count+simd_prefix_exclusive_sum(take);
+            if(take && slot<512) selected[slot]=i+tid;
+            count+=simd_sum(take);
+            ties-=min(ties,simd_sum(equal));
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
 // Select the 512 highest-scoring complete pools. Positive FP32 score bits
 // have the same order as unsigned integers. Count ties in pool order.
 template<uint Slots>
@@ -422,19 +445,9 @@ kernel void qsa_indices(device const float4 *q,device const half4 *k,device uint
     above=simd_sum(above);
     if(tid%32==0) totals[tid/32]=above;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if(!tid) {
-        uint ties=512;
-        for(uint j=0;j<8;++j) ties-=totals[j];
-        uint count=0;
-        for(uint i=0;i<n && count<512;++i) {
-            if(scores[i]>threshold || (scores[i]==threshold && ties)) {
-                if(scores[i]==threshold) --ties;
-                scores[count++]=i;
-            }
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
-    for(uint i=tid;i<2048;i+=256) mask[i]=scores[i/4]*4+i%4;
+    threadgroup uint selected[512];
+    select_pools(scores,n,threshold,totals,selected,tid);
+    for(uint i=tid;i<2048;i+=256) mask[i]=selected[i/4]*4+i%4;
     if(tid<ntail) mask[2048+tid]=n*4+tid;
 }
 
@@ -514,4 +527,39 @@ kernel void qwen_short8(device const uchar *w,device const float *x,device float
     }
     for(uint i=0;i<U;i++) for(uint j=0;j<V;j++)
         simdgroup_store(acc[i][j],y+(m+i*8)*p.z+n+j*8,p.z);
+}
+
+// expand{5,6,8} already writes 64 contiguous rows of 32 halfs per
+// K slab. Load B fragments in place, without a second staging copy.
+// Four SIMD groups share the activation slab and visit K in panel16 order.
+kernel void slab16(device const half *packed, device const float4 *x, device float *y,
+                   constant uint4 &p, uint2 tile [[threadgroup_position_in_grid]],
+                   uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup half a[64*32];
+    uint m=tile.y*64, n=tile.x*64, i=tid/64*32, j=tid/32%2*32;
+    simdgroup_float8x8 acc[4][4];
+    for(uint u=0;u<4;++u) for(uint v=0;v<4;++v)
+        acc[u][v]=make_filled_simdgroup_matrix<float,8,8>(0.f);
+    for(uint k=0;k<p.y;k+=32) {
+        uint row=m+tid/2;
+        half4 values[4];
+        for(uint h=0;h<4;++h)
+            values[h]=row<p.w ? half4(x[(row*p.y+k)/4+tid%2*4+h]) : half4(0);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for(uint h=0;h<4;++h)
+            *(threadgroup half4 *)(a+(tid%2*2+h/2)*512+tid/2*8+h%2*4)=values[h];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma clang loop unroll(full)
+        for(uint t=0;t<32;t+=8) {
+            simdgroup_half8x8 l[4],r[4];
+            for(uint u=0;u<4;++u) {
+                simdgroup_load(l[u],a+(i+u*8)*8+t*64,8);
+                simdgroup_load(r[u],packed+n*p.y+k*64+(j+u*8)*32+t,32,ulong2(0),true);
+            }
+            for(uint u=0;u<4;++u) for(uint v=0;v<4;++v)
+                simdgroup_multiply_accumulate(acc[u][v],l[u],r[v],acc[u][v]);
+        }
+    }
+    for(uint u=0;u<4;++u) for(uint v=0;v<4;++v)
+        simdgroup_store(acc[u][v],y+(m+i+u*8)*p.z+n+j+v*8,p.z);
 }

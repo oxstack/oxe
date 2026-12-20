@@ -867,6 +867,7 @@ fn write_records(
     tmp.rewind().map_err(io_error)?;
     tmp.write_all(&h).map_err(io_error)?;
     tmp.as_file().sync_all().map_err(io_error)?;
+    crate::cache::discard_file_cache(tmp.as_file());
     tmp.persist_noclobber(output).map_err(|e| e.to_string())?;
     Ok(())
 }
@@ -933,14 +934,22 @@ impl Worker {
 
 type Job<'a> = (Rate, usize, &'a [usize]);
 
-// Includes the index, FIFO, single-token scratch and router buffers.
+// The unaligned STQ2 index requires up to two extra pages for direct I/O.
+fn staging_bytes() -> usize {
+    length(Rate::Three) + 8192
+}
+
+// Includes the index, FIFO, aligned read buffer, single-token scratch and router buffers.
 // Each additional panel is at most 188 KiB plus its vector headers.
 pub(crate) fn reserve(workers: usize, tokens: usize) -> u64 {
-    (4 << 20) + (workers * (192 << 10) + tokens * 10 * (4 * NANO.latent + 8)) as u64
+    staging_bytes() as u64
+        + (4 << 20)
+        + (workers * (192 << 10) + tokens * 10 * (4 * NANO.latent + 8)) as u64
 }
 
 pub(crate) struct Store {
     file: File,
+    direct: Option<(std::sync::Arc<crate::cache::Source>, memmap2::MmapMut)>,
     entries: Vec<Option<Entry>>,
     scratch: Scratch,
     sparse: bool,
@@ -955,6 +964,14 @@ pub(crate) struct Store {
     written: usize,
     mean: usize,
     count: usize,
+}
+impl Drop for Store {
+    fn drop(&mut self) {
+        // Direct stores share the inode with Source, which advises on drop.
+        if self.direct.is_none() {
+            crate::cache::discard_file_cache(&self.file);
+        }
+    }
 }
 impl Store {
     #[cfg(test)]
@@ -1027,9 +1044,20 @@ impl Store {
             Scratch::new()
         };
         scratch.outputs.resize(tokens * 10 * NANO.latent, 0.);
+        crate::cache::discard_file_cache(&file);
+        let direct = sparse
+            .then(|| {
+                let src = crate::cache::Source::from_file(path, file.try_clone().ok()?).ok()?;
+                if !src.has_direct() {
+                    return None;
+                }
+                Some((src, memmap2::MmapMut::map_anon(staging_bytes()).ok()?))
+            })
+            .flatten();
         Ok((
             Self {
                 file,
+                direct,
                 entries,
                 scratch,
                 sparse,
@@ -1121,11 +1149,19 @@ impl Store {
             .is_some_and(|e| e.resident.is_some())
     }
 
+    #[cfg(all(test, target_os = "linux", feature = "testkit"))]
+    pub(crate) fn has_direct(&self) -> bool {
+        self.direct.is_some()
+    }
+
     // Advisory only. Never advance CLOCK or publish unverified records.
     pub(crate) fn advise(&self, block: usize, ids: &[usize]) -> u64 {
         #[cfg(target_os = "linux")]
         {
             use std::os::fd::AsRawFd;
+            if self.direct.is_some() {
+                return 0;
+            }
             let mut submitted = 0;
             for &id in ids {
                 let Some(e) = &self.entries[block * NANO.experts + id] else {
@@ -1178,7 +1214,23 @@ impl Store {
         }
         let e = self.entries[k].as_mut().unwrap();
         let dst = &mut arena[pos..pos + size];
-        self.file.read_exact_at(dst, e.offset).map_err(io_error)?;
+        if let Some((source, staging)) = &mut self.direct {
+            let span = crate::cache::Span::new(source, e.offset, size)?;
+            let range = span.read_into(staging)?;
+            dst.copy_from_slice(&staging[range]);
+        } else {
+            self.file.read_exact_at(dst, e.offset).map_err(io_error)?;
+            #[cfg(target_os = "linux")]
+            if let (Ok(off), Ok(len)) =
+                (libc::off_t::try_from(e.offset), libc::off_t::try_from(size))
+            {
+                use std::os::fd::AsRawFd;
+                // SAFETY: the open file and validated range cover this copied record.
+                unsafe {
+                    libc::posix_fadvise(self.file.as_raw_fd(), off, len, libc::POSIX_FADV_DONTNEED)
+                };
+            }
+        }
         let (rows, columns) = dst.split_at(if !self.sparse { size } else { size / 2 });
         if blake3::hash(dst).as_bytes() != &e.hash
             || columns

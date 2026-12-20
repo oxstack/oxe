@@ -273,10 +273,8 @@ kernel void step_route(device const float *scores,device Pick *picks,
     uint slot=simd_prefix_exclusive_sum(first);
     uint count=simd_sum(first);
     if(!lane) {
-        // The down projection has four times as many channel pairs.
-        // At T=4 group two adjacent pairs there, keeping the gate/up
-        // dispatch at one SIMD group per threadgroup.
-        grid[0]=256; grid[3]=routes==32 ? 512 : 1024;
+        uint groups=routes>=16 ? 4 : 1;
+        grid[0]=256/groups; grid[3]=routes==32 ? 512 : 1024/groups;
         grid[1]=grid[4]=count;
         grid[2]=grid[5]=1;
     }
@@ -304,9 +302,9 @@ kernel void step_tiles(device Pick *picks,device const uint *counts,
     // MTLDispatchThreadgroupsIndirectArguments is three tightly packed
     // uints. The last prefix plus its own flag counts all live experts.
     if(tid==255) {
-        // At eight or more tokens, bundle four adjacent channel pairs.
-        uint groups=routes>=64 ? 4 : 1;
-        grid[0]=256/groups; grid[3]=1024/groups;
+        // The general selector always launches 128 threads, including
+        // short prefill windows. Only step_route varies the SIMD count.
+        grid[0]=64; grid[3]=256;
         grid[1]=grid[4]=n+live;
         grid[2]=grid[5]=1;
     }
@@ -325,7 +323,8 @@ kernel void step_tiles(device Pick *picks,device const uint *counts,
 // One aligned load covers eight K values in both R4 rows. Each 2048-wide
 // gate/up row has eight 256-value blocks. Keep unpack4's final half rounding.
 inline void step_r4_pair(device const uchar *w,uint n,uint k,thread half4 (&v)[2][2]) {
-    constexpr char lut[]={-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113};
+    // Each lane owns eight adjacent K values in a 256-value block.
+    float level=iq4_level(k/8);
     w+=(n/4*8+k/256)*560;
     uint sub=k%256/32;
     uint2 bits=*(device const uint2 *)(w+48+sub*64+k%32/8*16+n%2*8);
@@ -334,7 +333,7 @@ inline void step_r4_pair(device const uchar *w,uint n,uint k,thread half4 (&v)[2
         float d=((device const float *)w)[i]*char(w[16+sub*4+i]);
         for(uint h=0;h<2;++h) {
             uchar4 c=as_type<uchar4>((bits[h]>>(r*4))&0x0f0f0f0fu);
-            v[r][h]=half4(d*float4(lut[c.x],lut[c.y],lut[c.z],lut[c.w]));
+            v[r][h]=half4(d*iq4_lookup(level,c));
         }
     }
 }
@@ -372,8 +371,24 @@ inline void step_pair(device const uchar *w,uint n,uint k,uint width,thread half
     uint r=n%8,j=k%256/8;
     w+=(n/8*(width/256)+k/256)*(Q==4 ? 1152 : 1408);
     uint4 code=step_codes<Q,uint4>(w+128+j%4*64+r*8,j);
-    step_unpack(w,r,j,code.xy,v[0]);
-    step_unpack(w,r+1,j,code.zw,v[1]);
+    // Each stripe starts at an even channel. Fetch both channels'
+    // scale and minimum together, sharing the packed high bits.
+    auto a=w+32+j/4*12+r%4;
+    uint2 sc=uint2(*(device const uchar2 *)a);
+    uint2 bias=uint2(*(device const uchar2 *)(a+4));
+    if(r<4) {
+        sc&=63;
+        bias&=63;
+    } else {
+        uint2 hi=uint2(*(device const uchar2 *)(a+8));
+        sc=(hi&15)|((sc>>6)<<4);
+        bias=(hi>>4)|((bias>>6)<<4);
+    }
+    auto scales=(device const half2 *)w;
+    float2 d=float2(scales[r/2])*float2(sc);
+    float2 m=float2(scales[4+r/2])*float2(bias);
+    for(uint i=0;i<2;++i) for(uint h=0;h<2;++h)
+        v[i][h]=half4(d[i]*float4(as_type<uchar4>(code[2*i+h]))-m[i]);
 }
 
 // Specialize common route counts so the K loop has no per-token
@@ -397,7 +412,7 @@ inline void step_routes(device const uchar *w,device const float4 *x,device floa
         if(paired && Q==23) {
             step_r4_pair(w,row,j*4,va);
             step_r4_pair(w+bytes,row,j*4,vb);
-        } else if(paired && W<=2) {
+        } else if(paired && W<=4) {
             step_pair<Q>(w,row,j*4,width,va);
             if(!down) step_pair<Q>(w+bytes,row,j*4,width,vb);
         } else if(paired) for(uint r=0;r<2;++r) {
@@ -592,19 +607,9 @@ kernel void step_indices(device const float4 *q,device const half4 *k,device uin
     above=simd_sum(above);
     if(tid%32==0) totals[tid/32]=above;
     threadgroup_barrier(mem_flags::mem_device|mem_flags::mem_threadgroup);
-    if(!tid) {
-        uint ties=512;
-        for(uint j=0;j<8;++j) ties-=totals[j];
-        uint count=0;
-        for(uint i=0;i<n && count<512;++i) {
-            if(scores[i]>threshold || (scores[i]==threshold && ties)) {
-                if(scores[i]==threshold) --ties;
-                scores[count++]=i;
-            }
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_device|mem_flags::mem_threadgroup);
-    for(uint i=tid;i<2048;i+=256) mask[i]=path->physical(base,scores[i/4]*4+i%4);
+    threadgroup uint selected[512];
+    select_pools(scores,n,threshold,totals,selected,tid);
+    for(uint i=tid;i<2048;i+=256) mask[i]=path->physical(base,selected[i/4]*4+i%4);
     if(tid<ntail) mask[2048+tid]=path->physical(base,n*4+tid);
 }
 

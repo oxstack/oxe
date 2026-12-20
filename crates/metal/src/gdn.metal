@@ -150,19 +150,21 @@ kernel void gdn_wy(device const float *q, device const float *k, device const fl
         simdgroup_barrier(mem_flags::mem_threadgroup);
         for (uint j=lane; j<count*8; j+=32)
             out[((base+j/8)*32+h)*128+col+j%8]=(a[j]+b[j]*block.prefix[j/8])*0.08838834764831845f;
-        simdgroup_barrier(mem_flags::mem_threadgroup);
+        // Each lane owns two adjacent columns of the transposed key.
+        // Scale them directly, avoiding 16 threadgroup round trips.
+        uint r=lane/16*4+lane/2%4, c=lane/8%2*4+lane%2*2;
+        uint src=((base+min(c,count-1))*16+h%16)*128+r;
+        uint next=((base+min(c+1,count-1))*16+h%16)*128+r;
+        float2 suffix=float2(block.suffix[c],block.suffix[c+1]);
+        float decay=block.prefix[count-1];
         for (uint i=0; i<16; ++i) {
-            for (uint j=lane; j<64; j+=32) {
-                uint src=((base+min(j/8,count-1))*16+h%16)*128+i*8+j%8;
-                a[j]=k[src]*block.suffix[j/8];
-            }
-            simdgroup_barrier(mem_flags::mem_threadgroup);
             simdgroup_float8x8 kt;
-            simdgroup_load(kt,a,8,ulong2(0),true);
-            for (uint e=0;e<2;++e) s[i].thread_elements()[e]*=block.prefix[count-1];
+            kt.thread_elements()[0]=k[src+i*8]*suffix.x;
+            kt.thread_elements()[1]=k[next+i*8]*suffix.y;
+            for (uint e=0;e<2;++e) s[i].thread_elements()[e]*=decay;
             simdgroup_multiply_accumulate(s[i],kt,change,s[i]);
-            simdgroup_barrier(mem_flags::mem_threadgroup);
         }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
     }
     for (uint i=0; i<16; ++i) simdgroup_store(s[i],state+i*8,128,ulong2(0),true);
 }

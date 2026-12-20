@@ -40,6 +40,7 @@
 #include "oxn_attn.h"
 #include "oxn_hmx_dsa.h"
 #include "oxn_vtcm_draft.h"
+#include "oxn_nemo_mxfp4.h"
 #include "oxn_nemo_gdp.h"
 #include "../common/oxn_native_check.h"
 #include "../common/oxn_moe_check.h"
@@ -48,6 +49,7 @@
 #include "../common/oxn_attn_check.h"
 #include "../common/oxn_dsa_check.h"
 #include "../common/oxn_vtcm_draft_check.h"
+#include "../common/oxn_nemo_mxfp4_check.h"
 #include "../common/oxn_nemo_gdp_check.h"
 
 #define EXPORT __attribute__((visibility("default")))
@@ -876,6 +878,68 @@ static int op_gemm(const struct oxn_cmd * c, struct oxn_rsp * r) {
     return 0;
 }
 
+static int op_nemo_mxfp4_moe(const struct oxn_cmd *c, struct oxn_rsp *r) {
+    if (!g.started) return fail(r, OXN_E_NOT_STARTED, 0);
+    if (!g.res.rctx || !g.res.vtcm || !g.dq) return fail(r, OXN_E_RES_NOT_HELD, 0);
+    struct oxn_slot_view sv[OXN_MAX_SLOTS];
+    for (unsigned i = 0; i < OXN_MAX_SLOTS; i++) sv[i].bytes = g.slot[i].bytes;
+    uint32_t detail = 0;
+    int rc = oxn_nemo_mxfp4_check(c->a, sv, g.res.vtcm_bytes, &detail);
+    if (rc) return fail(r, rc, detail);
+
+    struct oxn_moe_slot mslots[OXN_MAX_SLOTS];
+    for (unsigned i = 0; i < OXN_MAX_SLOTS; i++) {
+        mslots[i].va = g.slot[i].bytes ? (const uint8_t *)(uintptr_t)g.slot[i].va : NULL;
+        mslots[i].bytes = g.slot[i].bytes;
+    }
+    const uint8_t *x_base = (const uint8_t *)(uintptr_t)(g.slot[c->a[OXN_NEMO_MOE_X_SLOT]].va + c->a[OXN_NEMO_MOE_X_OFF]);
+    uint8_t       *y_base = (uint8_t *)(uintptr_t)(g.slot[c->a[OXN_NEMO_MOE_Y_SLOT]].va + c->a[OXN_NEMO_MOE_Y_OFF]);
+    const struct oxn_nemo_mxfp4_desc  *descs  = (const struct oxn_nemo_mxfp4_desc *)(uintptr_t)(g.slot[c->a[OXN_NEMO_MOE_D_SLOT]].va + c->a[OXN_NEMO_MOE_D_OFF]);
+    const struct oxn_nemo_mxfp4_route *routes = (const struct oxn_nemo_mxfp4_route *)(uintptr_t)(g.slot[c->a[OXN_NEMO_MOE_R_SLOT]].va + c->a[OXN_NEMO_MOE_R_OFF]);
+    const uint32_t n_x = c->a[OXN_NEMO_MOE_N_XY] & 0xffffu;
+    const uint32_t n_y = c->a[OXN_NEMO_MOE_N_XY] >> 16;
+
+    uint64_t q0 = HAP_perf_get_qtimer_count();
+    if (g.perop) {
+        rc = oxn_res_op_begin(&g.res, &detail);
+        if (rc) return fail(r, rc, detail);
+    }
+    rc = HAP_compute_res_hmx_lock(g.res.rctx);
+    if (rc) {
+        if (g.perop) oxn_res_op_end(&g.res);
+        return fail(r, OXN_E_HMX_LOCK, (uint32_t)rc);
+    }
+    g.vdraft_loaded = 0; g.vdraft_crc = 0;
+    struct oxn_gemm_stats st;
+    rc = oxn_nemo_mxfp4_run(g.res.vtcm, g.res.vtcm_bytes, g.dq, &g.pool,
+                            mslots, OXN_MAX_SLOTS,
+                            x_base, n_x, y_base, n_y,
+                            descs, c->a[OXN_NEMO_MOE_E],
+                            routes, c->a[OXN_NEMO_MOE_TOTAL_R],
+                            c->a[OXN_NEMO_MOE_X_SLOT], c->a[OXN_NEMO_MOE_X_OFF],
+                            c->a[OXN_NEMO_MOE_Y_SLOT], c->a[OXN_NEMO_MOE_Y_OFF],
+                            c->a[OXN_NEMO_MOE_K], c->a[OXN_NEMO_MOE_FF],
+                            c->a[OXN_NEMO_MOE_FLAGS], &st);
+    HAP_compute_res_hmx_unlock(g.res.rctx);
+    if (g.perop) oxn_res_op_end(&g.res);
+    if (rc) return fail(r, OXN_E_NEMO_MOE_KERNEL, (uint32_t)rc);
+
+    uint64_t us = HAP_perf_qtimer_count_to_us(HAP_perf_get_qtimer_count() - q0);
+    r->v[0]  = (uint32_t)st.pcycles;
+    r->v[1]  = (uint32_t)(st.pcycles >> 32);
+    r->v[2]  = (uint32_t)st.wait_pcycles;
+    r->v[3]  = (uint32_t)(st.wait_pcycles >> 32);
+    r->v[4]  = (uint32_t)us;
+    r->v[5]  = st.steps;
+    r->v[6]  = st.rblk;
+    r->v[7]  = st.cblk;
+    r->v[8]  = st.vtcm_used;
+    r->v[9]  = (uint32_t)st.hmx_pcycles;
+    r->v[10] = (uint32_t)(st.hmx_pcycles >> 32);
+    r->v[11] = (uint32_t)st.deq_pcycles;
+    return 0;
+}
+
 static int op_moe_ffn(const struct oxn_cmd *c, struct oxn_rsp *r) {
     if (!g.started) return fail(r, OXN_E_NOT_STARTED, 0);
     if (!g.res.rctx || !g.res.vtcm || !g.dq) return fail(r, OXN_E_RES_NOT_HELD, 0);
@@ -911,6 +975,7 @@ static int op_moe_ffn(const struct oxn_cmd *c, struct oxn_rsp *r) {
         if (g.perop) oxn_res_op_end(&g.res);
         return fail(r, OXN_E_HMX_LOCK, (uint32_t)rc);
     }
+    g.vdraft_loaded = 0; g.vdraft_crc = 0;
     struct oxn_gemm_stats st;
     g.vdraft_loaded = 0; g.vdraft_crc = 0;
     rc = oxn_moe_ffn_run(g.res.vtcm, g.res.vtcm_bytes, g.dq, &g.pool,
@@ -960,6 +1025,7 @@ static int op_hc_chain(const struct oxn_cmd *c, struct oxn_rsp *r) {
         if (g.perop) oxn_res_op_end(&g.res);
         return fail(r, OXN_E_HMX_LOCK, (uint32_t)rc);
     }
+    g.vdraft_loaded = 0; g.vdraft_crc = 0;
     struct oxn_gemm_stats st;
     g.vdraft_loaded = 0; g.vdraft_crc = 0;
     rc = oxn_hc_chain_run(g.res.vtcm, g.res.vtcm_bytes, g.dq, &g.pool,
@@ -1236,6 +1302,7 @@ static __attribute__((noinline)) int op_stream(const struct oxn_cmd *c, struct o
             case OXN_OP_ATTN: rsp.status = op_attn(&cmd, &rsp); break;
             case OXN_OP_DSA: rsp.status = op_dsa(&cmd, &rsp); break;
             case OXN_OP_VTCM_DRAFT: { int dummy_dma = 0; rsp.status = op_vtcm_draft(&cmd, &rsp, &dummy_dma); break; }
+            case OXN_OP_NEMO_MXFP4_MOE: rsp.status = op_nemo_mxfp4_moe(&cmd, &rsp); break;
             case OXN_OP_NEMO_GDP: rsp.status = op_nemo_gdp(&cmd, &rsp); break;
             default: rsp.status = OXN_E_BAD_OP;
         }
@@ -1293,6 +1360,7 @@ static int do_cmd(oxn_remote_arg * pra) {
         case OXN_OP_ATTN:         rc = op_attn(c, r); used_dma = 1; break;
         case OXN_OP_DSA:          rc = op_dsa(c, r); used_dma = 1; break;
         case OXN_OP_VTCM_DRAFT:   rc = op_vtcm_draft(c, r, &used_dma); break;
+        case OXN_OP_NEMO_MXFP4_MOE: rc = op_nemo_mxfp4_moe(c, r); used_dma = 1; break;
         case OXN_OP_NEMO_GDP:     rc = op_nemo_gdp(c, r); used_dma = 1; break;
         case OXN_OP_DMATEST: rc = op_dmatest(c, r); used_dma = 1; break;
         case OXN_OP_POWER:  rc = op_power(c, r); break;

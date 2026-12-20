@@ -1,6 +1,7 @@
 //! Set A and B prefill with a single dedicated FastRPC submitter.
 pub(crate) mod experts;
 pub(crate) mod gdp;
+pub(crate) mod mxfp4_hmx;
 use crate::stats::Stats;
 use crate::{
     descriptor::{Descriptor, Ffn, Mixer},
@@ -122,6 +123,7 @@ pub(crate) struct HmxRuntime {
     ctx: NpuCtx,
     pub(crate) dsa: bool,
     pub(crate) dsa_stream: bool,
+    pub(crate) mxfp4_moe: bool,
     pub(crate) gdp_hvx: bool,
     submit: Arc<Submit>,
     pub fused: bool,
@@ -139,6 +141,7 @@ impl HmxRuntime {
                 | oxn::CAP_DSA
                 | oxn::CAP_DSA_STREAM
                 | oxn::CAP_VTCM_DRAFT
+                | oxn::CAP_NEMO_MXFP4_MOE
                 | oxn::CAP_NEMO_GDP,
         )
     }
@@ -167,6 +170,9 @@ impl HmxRuntime {
         };
         let dsa = std::env::var("OXE_NEMO_HMX_DSA").as_deref() == Ok("1") && backend.supports_dsa();
         let dsa_stream = dsa && backend.supports_dsa_stream();
+        let mxfp4_moe = backend.supports_nemo_mxfp4_moe()
+            && (backend.vtcm_bytes() as u64)
+                >= oxn::nemo_mxfp4_vtcm_min(crate::NANO.latent as u32, crate::NANO.hidden as u32);
         let gdp_mode = gdp::Mode::read(|k| std::env::var(k).ok())?;
         let gdp_hvx = gdp_mode.enabled() && backend.supports_nemo_gdp();
         if matches!(gdp_mode, gdp::Mode::On) && !gdp_hvx {
@@ -222,6 +228,7 @@ impl HmxRuntime {
             fused,
             dsa,
             dsa_stream,
+            mxfp4_moe,
             gdp_hvx,
             submit: Arc::new(Submit::new()?),
             layers: vec![HashMap::new(); 40],
@@ -696,6 +703,7 @@ impl Drop for Submit {
 
 pub(crate) struct Slot {
     pub experts: Option<experts::Experts>,
+    pub mxfp4_experts: Option<mxfp4_hmx::Mxfp4Experts>,
     pub(crate) dsa: bool,
     pub(crate) dsa_stream: bool,
     pub(crate) gdp_hvx: bool,
@@ -720,12 +728,26 @@ impl Slot {
             .transpose()?;
         Ok(Self {
             experts,
+            mxfp4_experts: None,
             submit: rt.submit.clone(),
             dsa: rt.dsa,
             dsa_stream: rt.dsa_stream,
             gdp_hvx: rt.gdp_hvx,
             runtime: Mutex::new(rt),
         })
+    }
+
+    pub fn with_mxfp4(mut self, mode: mxfp4_hmx::Mode, s: Shape) -> Result<Self> {
+        if mode.enabled() {
+            let attach = {
+                let rt = self.runtime.lock().map_err(|_| "HMX mutex poisoned")?;
+                rt.mxfp4_moe
+                    .then(|| mxfp4_hmx::Mxfp4Experts::new(&rt.ctx, mode, s))
+                    .transpose()?
+            };
+            self.mxfp4_experts = attach;
+        }
+        Ok(self)
     }
 }
 #[derive(Clone, Copy)]

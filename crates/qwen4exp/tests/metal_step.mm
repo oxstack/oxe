@@ -73,6 +73,7 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
         auto dev=MTLCreateSystemDefaultDevice();
         auto queue=[dev newCommandQueue];
         auto opt=[MTLCompileOptions new];
+        opt.preprocessorMacros=@{@"QWEN_SLAB_PREFILL": @1};
         opt.mathMode=MTLMathModeSafe;
         opt.mathFloatingPointFunctions=MTLMathFloatingPointFunctionsPrecise;
         NSError *err=nil;
@@ -193,11 +194,14 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
             launch(@"expand5",{w,packed},k/32);
             launch(@"panel16",{packed,x,ref},1);
             launch(@"panel5",{w,x,out},1);
+            Buffer direct=buffer(rows*n);
+            launch(@"slab16",{packed,x,direct},1);
             [enc endEncoding];
             [cmd commit];
             [cmd waitUntilCompleted];
             assert(cmd.status==MTLCommandBufferStatusCompleted);
             assert(!memcmp(ref.contents,out.contents,out.length));
+            assert(!memcmp(ref.contents,direct.contents,direct.length));
         }
         // Short Q8 projection must agree bitwise with the padded panel,
         // including the final partial tile of the restart suffix.
@@ -574,6 +578,20 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
             for(unsigned j=0;j<n%4;++j) { ++count; assert(ids[count]==4*pools+j); }
             assert(ids[0]==count);
         }
+        // Exhaust the tie budget one lane before a SIMD boundary.
+        // A late winner in a partial group must displace the 512th zero,
+        // and the masked lanes must not participate in the zero tie.
+        {
+            constexpr unsigned pools=545;
+            memset(pk.contents,0,pk.length);
+            keys[(pools-1)*128]=1;
+            run(@"step_indices",{q,pk,mask,scores,paths,pk},4*pools-1);
+            auto ids=static_cast<unsigned *>(mask.contents);
+            assert(ids[0]==2048);
+            for(unsigned i=0;i<2044;++i) assert(ids[1+i]==i);
+            for(unsigned j=0;j<4;++j) assert(ids[2045+j]==(pools-1)*4+j);
+            for(unsigned i=0;i<16384;++i) keys[128*i]=i%3==1 ? 2 : 1;
+        }
         // A new high-scoring pool straddles the prefix and a fork.
         // Feed just the leaf's path to the selector. It must skip row 1
         // and use row 2 for both the pool score and the final KV index.
@@ -594,7 +612,7 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
         auto fn=[lib newFunctionWithName:@"step_tiles"];
         auto pipe=[dev newComputePipelineStateWithFunction:fn error:nil];
         assert(pipe && pipe.threadExecutionWidth==32);
-        for(unsigned routes:{200u,432u,1016u}) for(unsigned distinct:{200u,37u,8u}) {
+        for(unsigned routes:{8u,32u,200u,432u,1016u}) for(unsigned distinct:{200u,37u,8u}) {
             memset(counts.contents,0,counts.length);
             auto freq=static_cast<unsigned *>(counts.contents);
             auto pick=static_cast<unsigned *>(picks.contents);
@@ -663,7 +681,8 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
             [cmd waitUntilCompleted];
             assert(cmd.status==MTLCommandBufferStatusCompleted);
             unsigned distinct=8+(rows-1)*spacing;
-            unsigned expectedGrid[]={256,distinct,1,rows==4 ? 512u : 1024u,distinct,1};
+            unsigned groups=rows>=2 ? 4 : 1;
+            unsigned expectedGrid[]={256/groups,distinct,1,rows==4 ? 512u : 1024/groups,distinct,1};
             assert(!memcmp(grid.contents,expectedGrid,sizeof(expectedGrid)));
             auto refPick=static_cast<unsigned *>(oracle.contents);
             auto pick=static_cast<unsigned *>(picks.contents);
@@ -956,7 +975,8 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
                 for(auto b:{arena,down ? selected : q,result,tiles})
                     [enc setBuffer:b offset:0 atIndex:index++];
                 [enc setBytes:&bytes length:4 atIndex:index];
-                unsigned groups=width>=8 ? 4 : down && width==4 ? 2 : 1;
+                // Exercise the same SIMD widths as the indirect step dispatch.
+                unsigned groups=down && width==4 ? 2 : width>=2 ? 4 : 1;
                 [enc dispatchThreadgroups:MTLSizeMake(stride/2/groups,count,1)
                      threadsPerThreadgroup:MTLSizeMake(32*groups,1,1)];
                 [enc endEncoding];
@@ -974,6 +994,6 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
         }
         puts("Q4_K, R4 and Q5_K routed tiles matched singleton execution");
         puts("11 hyperconnection and shared expert widths matched the unfused path");
-        puts("25 GDN replay widths, 7 QSA contexts and 9 indirect grids passed");
+        puts("25 GDN replay widths, 8 QSA contexts and 15 indirect grids passed");
     }
 }
