@@ -190,7 +190,7 @@ pub struct IoQueue {
 
 impl IoQueue {
     pub fn new() -> IoQueue {
-        IoQueue {
+        let queue = IoQueue {
             q: Mutex::new(
                 (0..MAX_WORKERS)
                     .map(|_| {
@@ -215,7 +215,13 @@ impl IoQueue {
             stop: AtomicBool::new(false),
             error: Mutex::new(None),
             counters: IoCounters::default(),
+        };
+        // Pre-warm lazy OS mutex/condvar boxes (macOS) so hot-path try_hints allocates zero times.
+        drop(queue.q.lock());
+        for w in &queue.w {
+            w.cv.notify_one();
         }
+        queue
     }
 
     /// Set by `spawn_tuned` before the workers start.
