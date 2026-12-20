@@ -91,6 +91,10 @@ fn main() {
             .file("csrc/oxe_lowrank_asm.S");
     }
     if use_asm {
+        println!("cargo:rerun-if-changed=csrc/stq_rotate.S");
+        cc::Build::new()
+            .file("csrc/stq_rotate.S")
+            .compile("oxe_qwen4_rotate");
         println!("cargo:rerun-if-changed=../kernels-sys/csrc/oxe_asm_macros.h");
         pf.define("QWEN4_LUT4_ASM", None)
             .define("FG_WAVE4", None)
