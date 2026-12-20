@@ -2,7 +2,7 @@
   "commit": "961776f6827b56183cbbd3203580b0fd2b56c052",
   "host": "Yoga Linux 7.3.6-47-omarchy aarch64 Snapdragon X Elite 12 cores 32 GiB Hexagon v73",
   "date": "2026-12-18",
-  "build": "oscar-mini OX_BUILD_VERSION=0.9.1 FASTRPC_INC=/usr/include/fastrpc cargo build -j8 --locked --release -p server --bin oxe-server --features flash,flash-npu-device",
+  "build": "Snapdragon X Plus OX_BUILD_VERSION=0.9.1 FASTRPC_INC=/usr/include/fastrpc cargo build -j8 --locked --release -p server --bin oxe-server --features flash,flash-npu-device",
   "llama_cpp": "7b923e60af99239b876f33c192b736623ab573cf",
   "references": [
     "6d09d53ef9e952e95dee2e8b54281a08486249b5",

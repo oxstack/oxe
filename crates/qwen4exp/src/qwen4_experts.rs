@@ -2748,6 +2748,8 @@ struct RouteRows {
 
 #[derive(Default)]
 struct RouteCapture {
+    rendezvous: std::sync::atomic::AtomicBool,
+    totals: [AtomicU64; 5],
     enabled: std::sync::atomic::AtomicBool,
     rows: std::sync::Mutex<RouteRows>,
 }
@@ -2765,6 +2767,35 @@ impl RouteGuard<'_> {
     pub fn finish(self) -> VerifyRoutes {
         let rows = self.0.rows.lock().unwrap();
         std::array::from_fn(|i| (rows.masks[i] == [255; 4]).then_some(rows.ids[i]))
+    }
+}
+
+/// Scope expert ordering to a packed strict multi-chat call. The scheduler
+/// serializes calls sharing this expert arena, including early error exits.
+pub struct RendezvousGuard<'a>(&'a RouteCapture);
+impl Drop for RendezvousGuard<'_> {
+    fn drop(&mut self) {
+        self.0.rendezvous.store(false, Release);
+    }
+}
+
+impl RouteCapture {
+    fn rendezvous(&self, ids: &mut [u32], rows: usize, bytes: usize, single_wave: bool) {
+        if !self.rendezvous.load(Acquire) {
+            return;
+        }
+        // Preserve the resident/cold boundary for oversized streaming waves.
+        if single_wave {
+            ids.sort_unstable();
+        }
+        let reused = (rows * TOP_K).saturating_sub(ids.len());
+        for (counter, value) in self
+            .totals
+            .iter()
+            .zip([1, rows, ids.len(), reused, reused * bytes])
+        {
+            counter.fetch_add(value as u64, Relaxed);
+        }
     }
 }
 
@@ -2830,6 +2861,9 @@ impl Drop for Qwen4Experts {
         residency::finish();
         if let Some(h) = self.io_thread.take() {
             let _ = h.join();
+        }
+        if self.routes.totals[0].load(Relaxed) != 0 {
+            eprintln!("qwen4-r4: {}", self.rendezvous_stats());
         }
         let stats = self.attn_prefetch_stats();
         if stats.attn_prefetch_layers != 0 {
@@ -4117,6 +4151,16 @@ impl Qwen4Experts {
             .map(|g| 2 * g.gate_bytes + g.down_bytes)
             .sum();
         sum / self.geom.len()
+    }
+
+    pub fn rendezvous(&self) -> RendezvousGuard<'_> {
+        self.routes.rendezvous.store(true, Release);
+        RendezvousGuard(&self.routes)
+    }
+
+    pub fn rendezvous_stats(&self) -> String {
+        let [b, t, u, r, w] = self.routes.totals.each_ref().map(|a| a.load(Relaxed));
+        format!("rendezvous_batches={b} rendezvous_tokens={t} rendezvous_unique_experts={u} rendezvous_expert_reuses={r} rendezvous_weight_bytes_saved={w}")
     }
 
     pub fn begin_routes(&self) -> RouteGuard<'_> {
@@ -7806,6 +7850,12 @@ impl Qwen4Experts {
                                     .then_with(|| a.cmp(&b))
                             });
                         }
+                        self.routes.rendezvous(
+                            &mut sh.b_experts,
+                            nt_eff,
+                            2 * g.gate_bytes + g.down_bytes,
+                            true,
+                        );
                         self.routes.observe(
                             l,
                             sh.b_experts.iter().flat_map(|&id| {
@@ -8460,6 +8510,14 @@ impl Qwen4Experts {
                             }
                             sh.b_experts.extend_from_slice(&sh.b_resident);
                             sh.b_experts.extend_from_slice(&sh.b_missing);
+                        }
+                        if !is_launch_only {
+                            self.routes.rendezvous(
+                                &mut sh.b_experts,
+                                nt_eff,
+                                2 * g.gate_bytes + g.down_bytes,
+                                single_io_wave,
+                            );
                         }
                         self.routes.observe(
                             l,
@@ -17305,4 +17363,25 @@ mod tests {
         }
         assert_eq!(TURBO_SKIP_KEEP_PCT.load(Acquire), 0);
     }
+}
+
+#[test]
+fn rendezvous_scope_orders_the_pinned_union_only() {
+    let capture = RouteCapture::default();
+    let mut ids = [9, 1, 4];
+    capture.rendezvous(&mut ids, 2, 17, true);
+    assert_eq!(ids, [9, 1, 4]);
+    capture.rendezvous.store(true, Release);
+    let scope = RendezvousGuard(&capture);
+    capture.rendezvous(&mut ids, 2, 17, false);
+    assert_eq!(ids, [9, 1, 4]);
+    capture.rendezvous(&mut ids, 2, 17, true);
+    assert_eq!(ids, [1, 4, 9]);
+    drop(scope);
+    assert!(!capture.rendezvous.load(Acquire));
+    let reused = 2 * (2 * TOP_K - 3) as u64;
+    assert_eq!(
+        capture.totals.each_ref().map(|a| a.load(Relaxed)),
+        [2, 4, 6, reused, reused * 17]
+    );
 }

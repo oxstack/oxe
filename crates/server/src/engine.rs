@@ -486,6 +486,15 @@ pub trait Engine: Send + 'static {
     ) -> Result<Option<(Vec<u32>, Vec<Vec<f32>>, Vec<Vec<f32>>)>> {
         Ok(None)
     }
+    /// Optionally consume a single token and sample its successor without
+    /// exporting a dense row. None leaves the engine and sampler untouched.
+    fn decode_sample_compact(
+        &mut self,
+        _token: u32,
+        _sampler: &mut crate::sampling::Sampler,
+    ) -> Result<Option<u32>> {
+        Ok(None)
+    }
     /// [`Engine::decode`] for greedy requests that do not need the row: returns the argmax
     /// of the logits after `token` with the tie-break of [`crate::sampling::argmax`] (lowest
     /// id among equal maxima; NaN never wins). Engines whose forward already computes it

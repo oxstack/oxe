@@ -5439,6 +5439,23 @@ impl<E: Engine> Worker<E> {
                                     run.dg.engine(lap(&mut run.tk), run.n_decoded);
                                 }
                             }
+                            None if !run.greedy
+                                && run.json_state.is_none()
+                                && run.thinking_budget.is_none()
+                                && run.audit.is_none()
+                                && p.n_probs == 0
+                                && self.trace_logits.is_none()
+                                && {
+                                    run.next_tok =
+                                        self.engine.decode_sample_compact(t, &mut run.sampler)?;
+                                    run.next_tok.is_some()
+                                } =>
+                            {
+                                run.logits.clear();
+                                if diag {
+                                    run.dg.engine(lap(&mut run.tk), run.n_decoded);
+                                }
+                            }
                             None if self.engine.decode_reusing(t, &mut run.logits)? => {
                                 if diag {
                                     run.dg.engine(lap(&mut run.tk), run.n_decoded);

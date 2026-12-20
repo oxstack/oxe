@@ -506,7 +506,7 @@ fn scatter_heads(heads: &[f32], s: Shape, rows: &mut [Row]) {
 }
 
 #[cfg(test)]
-mod mixer_tests;
+pub(crate) mod mixer_tests;
 #[cfg(target_arch = "aarch64")]
 mod neon;
 
@@ -586,7 +586,7 @@ fn static_heads<const N: usize>(
     });
 }
 
-fn scan(
+pub(crate) fn scan(
     s: Shape,
     state: &mut [f32],
     heads: &mut [f32],
@@ -762,6 +762,14 @@ impl Gdp {
                 false,
                 stats,
             )?;
+            return Ok(());
+        }
+        #[cfg(target_os = "macos")]
+        if matches!(rows, 1024 | 4096)
+            && (s.heads, s.dk, s.dv) == (24, 128, 64)
+            && crate::metal::gdp_wy(&mut self.state, &mut buf.heads, &buf.mixed, alpha, beta)
+        {
+            stats.gdp_scan_ns += start.elapsed().as_nanos();
             return Ok(());
         }
         scan(s, &mut self.state, &mut buf.heads, &buf.mixed, alpha, beta);
@@ -1250,8 +1258,15 @@ pub(crate) fn replay(
     Ok(())
 }
 
+pub(crate) struct SharedPrefixKv {
+    pub rows: Box<[f16]>,
+    pub index: Box<[f16]>,
+}
+
 #[derive(Default)]
 pub(crate) struct Kv {
+    pub prefix: Option<std::sync::Arc<SharedPrefixKv>>,
+    pub shared: usize,
     pub(crate) fp8: bool,
     pub(crate) rows: Vec<f16>,
     pub(crate) index: Vec<f16>,
@@ -1560,6 +1575,26 @@ fn unpack_index(src: &[f16], dst: &mut [f32]) {
     }
 }
 impl Kv {
+    pub fn len(&self, s: Shape) -> usize {
+        self.shared + self.rows.len() / (2 * self.words(s.att))
+    }
+    pub fn parts(&self, index: bool, stride: usize) -> (&[f16], &[f16]) {
+        let head = self.prefix.as_ref().map_or(&[][..], |p| {
+            let data = if index { &p.index } else { &p.rows };
+            &data[..self.shared * stride]
+        });
+        (head, if index { &self.index } else { &self.rows })
+    }
+
+    pub fn credit(&self) -> u64 {
+        self.prefix.as_ref().map_or(0, |p| {
+            if std::sync::Arc::strong_count(p) > 1 {
+                ((p.rows.len() + p.index.len()) * 2) as u64
+            } else {
+                0
+            }
+        })
+    }
     pub(crate) fn index_words(&self, width: usize) -> usize {
         if self.fp8 {
             width * 3 / 4 + 2
@@ -1711,6 +1746,7 @@ impl Kv {
         self.rows.is_empty() && self.index.is_empty()
     }
     pub fn reserve(&mut self, s: Shape, n: usize) -> Result<()> {
+        let n = n.saturating_sub(self.shared);
         self.rows
             .try_reserve_exact((n * self.words(s.att) * 2).saturating_sub(self.rows.len()))
             .map_err(|e| e.to_string())?;
@@ -1720,6 +1756,8 @@ impl Kv {
     }
 
     pub fn truncate(&mut self, s: Shape, n: usize) {
+        self.shared = self.shared.min(n);
+        let n = n - self.shared;
         self.rows.truncate(n * 2 * self.words(s.att));
         self.index.truncate(n * self.index_words(s.idx));
     }
@@ -1807,13 +1845,12 @@ impl Kv {
         let input = crate::q8::Shared::new(x);
         self.append_rows(w, s, &input, others);
         let stride = 2 * s.att;
-        let stored = 2 * self.words(s.att);
-        let end = self.rows.len() / stored;
+        let end = self.len(s);
         let mut q = w.m["attn_q"].shared(&input);
         let mut iq = vec![];
         let mut proj = vec![];
         let start = Instant::now();
-        if end > s.top || others.iter().any(|kv| kv.rows.len() / stored > s.top) {
+        if end > s.top || others.iter().any(|kv| kv.len(s) > s.top) {
             let mut nq = x.clone();
             for a in &mut nq {
                 norm(a, &w.v["indexer.q_norm"], Some(&w.v["indexer.q_norm.bias"]))
@@ -1823,6 +1860,7 @@ impl Kv {
         }
         stats.dsa_index_ns += start.elapsed().as_nanos();
         if others.is_empty()
+            && self.prefix.is_none()
             && (x.len() > 8 || stage.positions != 0)
             && DsaStage::fits(end, stride.max(s.idx))
         {
@@ -1856,7 +1894,7 @@ impl Kv {
         let stride = 2 * s.att;
         let stored = 2 * self.words(s.att);
         let index_words = self.index_words(s.idx);
-        let end = self.rows.len() / stored;
+        let end = self.len(s);
         #[cfg(nemo_graph_asm)]
         let packed_index = !self.fp8
             && s.idx == 128
@@ -1872,15 +1910,25 @@ impl Kv {
             let n = if others.is_empty() {
                 end - count + t + 1
             } else {
-                src.rows.len() / stored
+                src.len(s)
             };
-            let kv = |i: usize| &src.rows[i * stored..][..stored];
+            let (head, tail) = src.parts(false, stored);
+            let kv = |i: usize| {
+                if i < src.shared {
+                    &head[i * stored..][..stored]
+                } else {
+                    &tail[(i - src.shared) * stored..][..stored]
+                }
+            };
+            let (index_head, index_tail) = src.parts(true, index_words);
+            let index_tail = &index_tail[..(n - src.shared) * index_words];
             let start = Instant::now();
             let ids = if n > s.top {
                 let reference = || {
-                    src.index[..n * index_words]
+                    index_head
                         .par_chunks_exact(index_words)
                         .with_min_len(128)
+                        .chain(index_tail.par_chunks_exact(index_words).with_min_len(128))
                         .enumerate()
                         .map_init(
                             || vec![0.; s.idx],
@@ -1904,7 +1952,17 @@ impl Kv {
                 };
                 #[cfg(nemo_graph_asm)]
                 let ranked = if packed_index {
-                    neon::rank(&iq[t], &proj[t], &src.index[..n * s.idx])
+                    let mut scores = neon::rank(&iq[t], &proj[t], index_head);
+                    let mut tail = neon::rank(&iq[t], &proj[t], index_tail);
+                    if scores.is_empty() {
+                        tail
+                    } else {
+                        for (_, i) in &mut tail {
+                            *i += src.shared;
+                        }
+                        scores.extend(tail);
+                        scores
+                    }
                 } else {
                     reference()
                 };
@@ -2197,38 +2255,70 @@ pub(crate) fn stream_outputs(
     #[cfg(not(feature = "npu-prefill"))]
     let cpu_ends = &ends;
     #[cfg(feature = "npu-prefill")]
-    let offload = hmx
-        .filter(|_| latent.len() >= crate::hmx::MIN_ROWS)
-        .and_then(|layer| {
-            let experts = layer.0.experts.as_ref()?;
-            let selected = experts.config.select(&ends[..=s.experts]);
-            if selected.is_empty() {
-                return None;
-            }
-            let jobs: Vec<_> = selected
-                .into_iter()
-                .map(|id| {
-                    let routes = bin(id).to_vec();
-                    cpu_ends[id + 1] = ends[id];
-                    stats.routes += routes.len() as u64;
-                    if cache.resident(b, id) {
-                        stats.hits += routes.len() as u64;
-                    } else {
-                        stats.distinct_cold_experts += 1;
-                        stats.prefill_misses += 1;
-                        stats.misses += 1;
+    enum ExpertOffload<'a> {
+        W8a8(&'a crate::hmx::experts::Experts, Vec<(usize, Vec<usize>)>),
+        Mxfp4(
+            &'a crate::hmx::mxfp4_hmx::Mxfp4Experts,
+            Vec<(usize, Vec<usize>)>,
+        ),
+    }
+    #[cfg(feature = "npu-prefill")]
+    let offload = hmx.and_then(|layer| {
+        if let Some(mxfp4) = layer.0.mxfp4_experts.as_ref() {
+            if latent.len() >= mxfp4.mode.min_rows() {
+                let selected = mxfp4.select(b, cache, &ends[..=s.experts]);
+                if !selected.is_empty() {
+                    let jobs: Vec<_> = selected
+                        .into_iter()
+                        .map(|id| {
+                            let routes = bin(id).to_vec();
+                            cpu_ends[id + 1] = ends[id];
+                            stats.routes += routes.len() as u64;
+                            stats.hits += routes.len() as u64;
+                            (id, routes)
+                        })
+                        .collect();
+                    let mut removed = 0;
+                    for i in 1..=s.experts {
+                        removed += ends[i] - cpu_ends[i];
+                        cpu_ends[i] = ends[i] - removed;
                     }
-                    (id, routes)
-                })
-                .collect();
-            // Rebuild CPU counts without moving the route indices used by bin().
-            let mut removed = 0;
-            for i in 1..=s.experts {
-                removed += ends[i] - cpu_ends[i];
-                cpu_ends[i] = ends[i] - removed;
+                    return Some((layer, ExpertOffload::Mxfp4(mxfp4, jobs)));
+                }
             }
-            Some((layer, experts, jobs))
-        });
+        }
+        if latent.len() < crate::hmx::MIN_ROWS {
+            return None;
+        }
+        let experts = layer.0.experts.as_ref()?;
+        let selected = experts.config.select(&ends[..=s.experts]);
+        if selected.is_empty() {
+            return None;
+        }
+        let jobs: Vec<_> = selected
+            .into_iter()
+            .map(|id| {
+                let routes = bin(id).to_vec();
+                cpu_ends[id + 1] = ends[id];
+                stats.routes += routes.len() as u64;
+                if cache.resident(b, id) {
+                    stats.hits += routes.len() as u64;
+                } else {
+                    stats.distinct_cold_experts += 1;
+                    stats.prefill_misses += 1;
+                    stats.misses += 1;
+                }
+                (id, routes)
+            })
+            .collect();
+        // Rebuild CPU counts without moving the route indices used by bin().
+        let mut removed = 0;
+        for i in 1..=s.experts {
+            removed += ends[i] - cpu_ends[i];
+            cpu_ends[i] = ends[i] - removed;
+        }
+        Some((layer, ExpertOffload::W8a8(experts, jobs)))
+    });
     let results_by_route = std::sync::Mutex::new((
         vec![vec![]; ids.len()],
         Stats::default(),
@@ -2275,35 +2365,66 @@ pub(crate) fn stream_outputs(
         )
     };
     #[cfg(feature = "npu-prefill")]
-    if let Some((layer, experts, jobs)) = offload {
-        let sweep = crate::hmx::experts::Sweep {
-            layer,
-            cache: cache_ref,
-            weights: &w.experts,
-            latent,
-            cancel,
+    if let Some((layer, kind)) = offload {
+        let jobs = match kind {
+            ExpertOffload::W8a8(experts, jobs) => {
+                let sweep = crate::hmx::experts::Sweep {
+                    layer,
+                    cache: cache_ref,
+                    weights: &w.experts,
+                    latent,
+                    cancel,
+                };
+                // Start the reader pipeline even with a single CPU compute worker.
+                let count = jobs.iter().map(|(_, r)| r.len()).sum();
+                let mut rows = vec![vec![0.; s.latent]; count];
+                let mut result = None;
+                cache_ref.io.readers.in_place_scope(|scope| {
+                    scope.spawn(|_| {
+                        let start = Instant::now();
+                        result = Some(
+                            sweep
+                                .run(experts, &jobs, &mut rows)
+                                .map(|_| start.elapsed()),
+                        );
+                    });
+                    cpu()
+                })?;
+                let elapsed = result.expect("reader scope joined")?;
+                stats.hmx_experts += jobs.len() as u64;
+                stats.hmx_expert += elapsed;
+                for (&route, row) in jobs.iter().flat_map(|(_, r)| r).zip(rows) {
+                    results_by_route.lock().unwrap().0[route] = row;
+                }
+                jobs
+            }
+            ExpertOffload::Mxfp4(mxfp4, jobs) => {
+                let sweep = crate::hmx::mxfp4_hmx::Mxfp4Sweep {
+                    layer,
+                    cache: cache_ref,
+                    latent,
+                    cancel,
+                };
+                let count = jobs.iter().map(|(_, r)| r.len()).sum();
+                let mut rows = vec![vec![0.; s.latent]; count];
+                let mut result = None;
+                rayon::in_place_scope(|scope| {
+                    scope.spawn(|_| {
+                        let start = Instant::now();
+                        result = Some(sweep.run(mxfp4, &jobs, &mut rows).map(|_| start.elapsed()));
+                    });
+                    cpu()
+                })?;
+                let elapsed = result.expect("mxfp4 scope joined")?;
+                stats.hmx_experts += jobs.len() as u64;
+                stats.hmx_expert += elapsed;
+                for (&route, row) in jobs.iter().flat_map(|(_, r)| r).zip(rows) {
+                    results_by_route.lock().unwrap().0[route] = row;
+                }
+                jobs
+            }
         };
-        // Start the reader pipeline even with a single CPU compute worker.
-        let count = jobs.iter().map(|(_, r)| r.len()).sum();
-        let mut rows = vec![vec![0.; s.latent]; count];
-        let mut result = None;
-        cache_ref.io.readers.in_place_scope(|scope| {
-            scope.spawn(|_| {
-                let start = Instant::now();
-                result = Some(
-                    sweep
-                        .run(experts, &jobs, &mut rows)
-                        .map(|_| start.elapsed()),
-                );
-            });
-            cpu()
-        })?;
-        let elapsed = result.expect("reader scope joined")?;
-        stats.hmx_experts += jobs.len() as u64;
-        stats.hmx_expert += elapsed;
-        for (&route, row) in jobs.iter().flat_map(|(_, r)| r).zip(rows) {
-            results_by_route.lock().unwrap().0[route] = row;
-        }
+        let _ = jobs;
     } else {
         cpu()?;
     }
@@ -2396,6 +2517,7 @@ fn moe(
     let [trunk, mtp] = cache.limits();
     let streaming = remote.as_ref().is_some_and(|peer| peer.streams(b));
     let stq = cache.stq.is_some() || (stats.fast_stq && !stats.prefilling);
+    let rendezvous = stats.rendezvous && b < 40 && !stq;
     let reuse_routes = r.len() <= 8 || (stq && r.len() <= crate::MAX_VERIFY_ROWS + 1);
     if stq && remote.is_some() {
         return Err("STQ requires local experts".into());
@@ -2559,7 +2681,29 @@ fn moe(
                 .map(|word| u64::from(word.count_ones()))
                 .sum::<u64>();
         }
-        let pending = if stq || resident_only || r.len() > 8 {
+        let pending = if rendezvous {
+            // Pin the first union chunk while the mixer runs. Keep rank order separately for the final FP32 fold.
+            let mut keys = [0; 80];
+            keys[..ids.len()].copy_from_slice(&ids);
+            let keys = &mut keys[..ids.len()];
+            keys.sort_unstable();
+            let mut n = 0;
+            for i in 0..keys.len() {
+                if n == 0 || keys[i] != keys[n - 1] {
+                    keys[n] = keys[i];
+                    n += 1;
+                }
+            }
+            let reused = (ids.len() - n) as u64;
+            let s = cache.shape();
+            stats.rendezvous_batches += 1;
+            stats.rendezvous_tokens += r.len() as u64;
+            stats.rendezvous_unique_experts += n as u64;
+            stats.rendezvous_expert_reuses += reused;
+            stats.rendezvous_weight_bytes_saved +=
+                reused * (2 * s.hidden * s.latent / 32 * 17) as u64;
+            cache.submit(b, &w.experts, &keys[..n.min(trunk)], stats)?
+        } else if stq || resident_only || r.len() > 8 {
             None
         } else {
             cache.submit(b, &w.experts, &ids[..chunk.min(ids.len())], stats)?
@@ -2677,6 +2821,41 @@ fn moe(
                 cache.decode.routes = (ids, weights);
             }
             sum?
+        } else if rendezvous {
+            let x = expert_inputs(&latent, compact, stats);
+            let mut order = [0; 80];
+            let n = mxfp4::scatter(&ids, |_| true, &mut order);
+            let mut outputs = vec![vec![]; n];
+            if let Some(reads) = pending {
+                cache.finish_each(reads, stats, |_, _, _| {})?;
+            }
+            let start = Instant::now();
+            stats.activations += (n * cache.shape().hidden) as u64;
+            let mut ranks = &order[..n];
+            let mut first = true;
+            while !ranks.is_empty() {
+                let mut keys = [0; 80];
+                let mut len = 0;
+                let mut count = 0;
+                for group in ranks.chunk_by(|&i, &j| ids[i] == ids[j]).take(trunk) {
+                    keys[count] = ids[group[0]];
+                    count += 1;
+                    len += group.len();
+                }
+                if let Some(reads) = if first {
+                    None
+                } else {
+                    cache.submit(b, &w.experts, &keys[..count], stats)?
+                } {
+                    cache.finish_each(reads, stats, |_, _, _| {})?;
+                }
+                evaluate_order(cache, b, &ids, &x, stats, &ranks[..len], &mut outputs);
+                ranks = &ranks[len..];
+                first = false;
+            }
+            stats.expert += start.elapsed();
+            cache.decode.routes = (ids, weights);
+            weighted_routed_sum(outputs, &cache.decode.routes.1)
         } else if wide {
             let outputs = prepare_wide(cache, &ids, &latent, stats)?;
             weighted_routed_sum(outputs, &weights)
@@ -3122,7 +3301,11 @@ impl Graph {
         self.stats.prefilling = false;
         let mut streams = self.embed(tokens)?;
         cache.oracle_begin_step(tokens, &self.shared.plan.blocks, &mut self.stats);
-        self.layers_inner(
+        self.stats.rendezvous = self.shared.rendezvous
+            && tokens.len() > 1
+            && cache.stq.is_none()
+            && !self.stats.fast_stq;
+        let result = self.layers_inner(
             cache,
             0..40,
             &mut streams,
@@ -3131,7 +3314,9 @@ impl Graph {
             Some(bank),
             Some(peers),
             false,
-        )?;
+        );
+        self.stats.rendezvous = false;
+        result?;
         Ok(self.readout(&streams))
     }
 
@@ -3177,12 +3362,9 @@ impl Graph {
             let compact = self.shared.plan.dense != crate::weights::DenseQuantMode::Bf16;
             let mut stage = DsaStage::default();
             #[cfg(feature = "npu-prefill")]
-            let hmx = self
-                .shared
-                .hmx
-                .as_ref()
-                .filter(|_| prefilling && streams.len() >= crate::hmx::MIN_ROWS)
-                .map(|rt| crate::hmx::Layer(rt, b));
+            let hmx = self.shared.hmx.as_ref().and_then(|rt| {
+                prefill_hmx(rt, b, prefilling, block.ffn == Ffn::Moe, streams.len())
+            });
             #[cfg(feature = "npu-prefill")]
             let gdp_hvx = self
                 .shared
@@ -3198,7 +3380,7 @@ impl Graph {
             let tiled = prefilling && (streams.len() > self.tile || accelerated || fleet_wide);
             let tile_ffn = |x: &Batch, shared: bool, stats: &mut Stats| -> Result<Batch> {
                 #[cfg(feature = "npu-prefill")]
-                if let Some(layer) = hmx.filter(|_| x.len() >= crate::hmx::MIN_ROWS) {
+                if let Some(layer) = dense_hmx_layer(hmx, x.len()) {
                     let (up, down) = if shared {
                         ("ffn_up_shexp", "ffn_down_shexp")
                     } else {
@@ -3213,7 +3395,7 @@ impl Graph {
             let latent_projection =
                 |name: &str, input: &crate::q8::Shared<'_>, _stats: &mut Stats| -> Result<Batch> {
                     #[cfg(feature = "npu-prefill")]
-                    if let Some(layer) = hmx.filter(|_| input.rows.len() >= crate::hmx::MIN_ROWS) {
+                    if let Some(layer) = dense_hmx_layer(hmx, input.rows.len()) {
                         return layer.project_one(name, input.rows, _stats);
                     }
                     Ok(w.m[name].shared(input))
@@ -3250,7 +3432,7 @@ impl Graph {
                     let begin = Instant::now();
                     #[cfg(feature = "npu-prefill")]
                     if let Some(layer) =
-                        hmx.filter(|_| block.mixer == Mixer::Gdp && x.len() >= crate::hmx::MIN_ROWS)
+                        dense_hmx_layer(hmx, x.len()).filter(|_| block.mixer == Mixer::Gdp)
                     {
                         gdp[b].run_hmx(w, s, &x, &mut self.gdp_buffers, layer, stats)?;
                         stats.gdp += begin.elapsed();
@@ -3299,7 +3481,7 @@ impl Graph {
                                 &mut stage,
                                 &mut others,
                                 #[cfg(feature = "npu-prefill")]
-                                hmx,
+                                dense_hmx_layer(hmx, x.len()),
                             )?
                         }
                     };
@@ -4609,5 +4791,99 @@ fn compare_kv(repeats: usize) {
         eprintln!("{n} bytes/layer={b}/{d} median_ms={t:.4}/{u:.4} speedup={:.3} cos={cos:.7} max_abs={err:.6}",t/u);
         assert_eq!((b, d), (1280 * n, 716 * n));
         assert!(cos > 0.999);
+    }
+}
+
+#[cfg(feature = "npu-prefill")]
+fn prefill_hmx<'a>(
+    slot: &'a crate::hmx::Slot,
+    b: usize,
+    prefilling: bool,
+    is_moe: bool,
+    rows: usize,
+) -> Option<crate::hmx::Layer<'a>> {
+    if !prefilling {
+        return None;
+    }
+    let mxfp4_ok = is_moe
+        && slot
+            .mxfp4_experts
+            .as_ref()
+            .is_some_and(|e| rows >= e.mode.min_rows());
+    (rows >= crate::hmx::MIN_ROWS || mxfp4_ok).then_some(crate::hmx::Layer(slot, b))
+}
+
+#[cfg(feature = "npu-prefill")]
+fn dense_hmx_layer<'a>(
+    hmx: Option<crate::hmx::Layer<'a>>,
+    rows: usize,
+) -> Option<crate::hmx::Layer<'a>> {
+    hmx.filter(|_| rows >= crate::hmx::MIN_ROWS)
+}
+
+#[cfg(all(test, feature = "npu-prefill"))]
+mod mxfp4_gate_tests {
+    use super::*;
+    use crate::{
+        hmx::{mxfp4_hmx::Mode, HmxRuntime, Slot, TEST_LOCK},
+        NANO,
+    };
+
+    #[test]
+    fn mxfp4_passes_below_dense_min_rows_while_dense_stays_gated() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let policy = crate::weights::HmxPolicy::configured();
+        let list = &[(0, "attn_q", 64, 64)];
+        let make_slot = |mode: Mode| {
+            let rt =
+                HmxRuntime::open_with_caps(true, policy, list, oxn::CAP_NEMO_MXFP4_MOE).unwrap();
+            Slot::new(rt, None, NANO)
+                .unwrap()
+                .with_mxfp4(mode, NANO)
+                .unwrap()
+        };
+
+        let on = make_slot(Mode::On);
+        assert!(on.mxfp4_experts.is_some());
+        assert!(prefill_hmx(&on, 0, false, true, 64).is_none());
+        assert!(prefill_hmx(&on, 0, true, true, 15).is_none());
+        for rows in [16, 32, 63] {
+            let layer = prefill_hmx(&on, 0, true, true, rows);
+            assert!(layer.is_some(), "on mode should pass {rows} rows to MoE");
+            assert!(
+                dense_hmx_layer(layer, rows).is_none(),
+                "dense/W8A8/GDP/DSA must stay gated at MIN_ROWS for {rows} rows"
+            );
+            assert!(
+                prefill_hmx(&on, 0, true, false, rows).is_none(),
+                "non-MoE layer must stay gated at MIN_ROWS for {rows} rows"
+            );
+        }
+        let layer64 = prefill_hmx(&on, 0, true, true, 64);
+        assert!(dense_hmx_layer(layer64, 64).is_some());
+        assert!(prefill_hmx(&on, 0, true, false, 64).is_some());
+
+        let auto = make_slot(Mode::Auto);
+        assert!(auto.mxfp4_experts.is_some());
+        assert!(prefill_hmx(&auto, 0, true, true, 16).is_none());
+        assert!(prefill_hmx(&auto, 0, true, true, 31).is_none());
+        for rows in [32, 48, 63] {
+            let layer = prefill_hmx(&auto, 0, true, true, rows);
+            assert!(layer.is_some(), "auto mode should pass {rows} rows to MoE");
+            assert!(
+                dense_hmx_layer(layer, rows).is_none(),
+                "dense/W8A8/GDP/DSA must stay gated at MIN_ROWS for {rows} rows"
+            );
+            assert!(
+                prefill_hmx(&auto, 0, true, false, rows).is_none(),
+                "non-MoE layer must stay gated at MIN_ROWS for {rows} rows"
+            );
+        }
+        assert!(dense_hmx_layer(prefill_hmx(&auto, 0, true, true, 64), 64).is_some());
+
+        let off = make_slot(Mode::Off);
+        assert!(off.mxfp4_experts.is_none());
+        assert!(prefill_hmx(&off, 0, true, true, 63).is_none());
+        assert!(dense_hmx_layer(prefill_hmx(&off, 0, true, true, 64), 64).is_some());
     }
 }

@@ -37,6 +37,6 @@ E67A reached 371.77 tok/s for 4K HMX prefill and 40.34 tok/s for Rust at 21.45 G
 
 ## Snapdragon X tuning
 
-- Qwen4 defaults to (8,8,8) on the 12-core X Elite (#470). On the 8-core X Plus (`oscar-mini`), (6,6,6) raised 4K HMX prefill from 139.62 to 202.58 tok/s (+45.1%) and cut wall time by 17.5% across five workloads (#472).
+- Qwen4 defaults to (8,8,8) on the 12-core X Elite (#470). On the 8-core X Plus, (6,6,6) raised 4K HMX prefill from 139.62 to 202.58 tok/s (+45.1%) and cut wall time by 17.5% across five workloads (#472).
 - Qwen4 `:fast` keeps fully resident experts in auto mode. Use `OXE_QWEN4_STQ=auto|on|off` to select the policy (#476).
 - Hexagon v73 DSP inspection found zero HVX instructions across 118 T0 symbols (#467, #468, #471).

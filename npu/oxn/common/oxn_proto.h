@@ -59,6 +59,7 @@ enum oxn_op {
     OXN_OP_ROOF   = 20, /* a[0] = bitmask 1 HMX, 2 HVX. Returns elapsed us, workers, tiles, vectors/worker. */
     OXN_OP_DSA    = 25, /* FP16 HMX DeepSeek Sparse Attention (resident <=4096, streaming <=65535); see common/oxn_dsa_check.h */
     OXN_OP_VTCM_DRAFT = 26, /* 100%-VTCM-resident INT8 2-layer Transformer micro-drafter; see common/oxn_vtcm_draft_check.h */
+    OXN_OP_NEMO_MXFP4_MOE = 27, /* Exact in-VTCM HVX E2M1->FP16 + FP16 HMX ReLU^2 MoE; see common/oxn_nemo_mxfp4_check.h */
     OXN_OP_NEMO_GDP = 28, /* In-VTCM HVX FP32/qf32 NemoChonk-Nano-95B Gated Delta Product recurrence; see common/oxn_nemo_gdp_check.h */
 };
 
@@ -89,9 +90,9 @@ enum oxn_op {
 #define OXN_CAP_VTCM_DRAFT           (1u << 23) /* OXN_OP_VTCM_DRAFT 100%-VTCM INT8 micro-drafter */
 #define OXN_CAP_MULTI_FFN            (1u << 24)
 #define OXN_CAP_DSA_STREAM           (1u << 25) /* Tiled streaming OXN_OP_DSA for nkv > 4096 (up to 65535) */
-/* Bit 26 (1u << 26) is reserved by Strike #11 (OXN_OP_NEMO_MXFP4_MOE = 27). */
+#define OXN_CAP_NEMO_MXFP4_MOE       (1u << 26) /* OXN_OP_NEMO_MXFP4_MOE exact E2M1->FP16 HMX ReLU^2 MoE */
 #define OXN_CAP_NEMO_GDP             (1u << 27) /* OXN_OP_NEMO_GDP in-VTCM HVX Gated Delta Product recurrence */
-#define OXN_CAPS_ALL                 0x0bffffffu
+#define OXN_CAPS_ALL                 0x0fffffffu
 
 /* OXN_OP_BATCH arguments */
 enum {
@@ -217,7 +218,8 @@ enum oxn_err {
     OXN_E_DSA_KERNEL      = OXN_E_BASE + 0x83, /* DSA DSP kernel returned an error */
     OXN_E_VDRAFT_ARGS     = OXN_E_BASE + 0x84, /* bad VTCM micro-drafter sub-op/slot/bounds/align/args */
     OXN_E_VDRAFT_KERNEL   = OXN_E_BASE + 0x85, /* micro-drafter not loaded, CRC/magic mismatch, PEROP, or kernel error */
-    /* 0x86..0x87 reserved by Strike #11 (OXN_OP_NEMO_MXFP4_MOE = 27). */
+    OXN_E_NEMO_MOE_ARGS   = OXN_E_BASE + 0x86, /* bad Nemo MXFP4 MoE dims/slots/bounds/align/flags/desc/routes */
+    OXN_E_NEMO_MOE_KERNEL = OXN_E_BASE + 0x87, /* Nemo MXFP4 MoE DSP kernel returned an error */
     OXN_E_NEMO_GDP_ARGS   = OXN_E_BASE + 0x88, /* bad Nemo GDP dims/slots/bounds/align/overlap/flags/vtcm */
     OXN_E_NEMO_GDP_KERNEL = OXN_E_BASE + 0x89, /* Nemo GDP DSP kernel returned an error */
 };

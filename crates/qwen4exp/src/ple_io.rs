@@ -388,6 +388,7 @@ struct PleShared {
     packed_ptr_atomic: AtomicUsize,
     packed_len_atomic: AtomicUsize,
     la_cancel_atomic: AtomicBool,
+    packed_dirty: AtomicBool,
     worker_tid: std::sync::atomic::AtomicI32,
     packed_mode: std::sync::atomic::AtomicU8,
     mu: Mutex<BatchState>,
@@ -1245,6 +1246,7 @@ impl PleIo {
             packed_ptr_atomic: AtomicUsize::new(0),
             packed_len_atomic: AtomicUsize::new(0),
             la_cancel_atomic: AtomicBool::new(false),
+            packed_dirty: AtomicBool::new(false),
             worker_tid: std::sync::atomic::AtomicI32::new(0),
             packed_mode: std::sync::atomic::AtomicU8::new(packed_mode as u8),
             mu: Mutex::new(BatchState {
@@ -1734,6 +1736,7 @@ impl PleIo {
             rows_hash: h,
         });
         st.la_queued_wake = wake_now;
+        self.shared.packed_dirty.store(true, Release);
         if wake_now && !st.worker_busy {
             self.shared.la_cancel_atomic.store(false, Release);
             self.shared.worker_wakeups.fetch_add(1, Relaxed);
@@ -1760,9 +1763,27 @@ impl PleIo {
         }
     }
 
+    /// True if any lookahead state or packed FP32 / miss-staging buffer may be allocated.
+    pub fn packed_dirty(&self) -> bool {
+        self.shared.packed_dirty.load(Acquire)
+    }
+
+    #[cfg(test)]
+    fn packed_buffer_capacities(&self) -> (usize, usize, usize) {
+        let st = self.shared.mu.lock().unwrap();
+        (
+            st.fg_buf.packed.capacity() * std::mem::size_of::<f32>(),
+            st.la_buf.packed.capacity() * std::mem::size_of::<f32>(),
+            st.miss_raw.capacity(),
+        )
+    }
+
     /// Cancel pending lookahead, wait for any active batch to drain, and release temporary packed
     /// FP32 and miss-staging buffers back to the OS (`MemorySwapMax=0` friendly).
     pub fn release_packed(&self) {
+        if !self.shared.packed_dirty.load(Acquire) {
+            return;
+        }
         self.cancel_lookahead();
         let mut st = self.shared.mu.lock().unwrap();
         while st.worker_busy {
@@ -1780,6 +1801,9 @@ impl PleIo {
         self.shared.packed_flag_atomic.store(false, Relaxed);
         self.shared.packed_ptr_atomic.store(0, Relaxed);
         self.shared.packed_len_atomic.store(0, Relaxed);
+        if st.la_queued.is_none() && st.la_ready.is_none() && st.la_inflight.is_none() {
+            self.shared.packed_dirty.store(false, Release);
+        }
     }
 
     /// Submit `rows` for async prefetch (called by `ith == 0` before Layer 0).
@@ -1946,6 +1970,7 @@ impl PleIo {
             }
             bs.fg_buf.packed_valid_elems = need_elems;
             bs.fg_buf.is_packed = false;
+            self.shared.packed_dirty.store(true, Release);
             true
         } else {
             if bs.fg_buf.raw.len() < need_bytes {
@@ -2669,6 +2694,86 @@ mod tests {
 
         // 6. Test set_io_cpus empty/valid path does not panic or fail unexpectedly.
         assert!(!ple.set_io_cpus(&[]));
+
+        drop(ple);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ple_io_mode_on_single_chunk_marks_dirty_and_releases_packed_buffers() {
+        unsafe extern "C" fn test_f32_dequant(
+            ggml_ty: c_int,
+            ne0: i64,
+            src: *const u8,
+            dst: *mut f32,
+            n_rows: i64,
+        ) -> c_int {
+            if ggml_ty != 0 || ne0 <= 0 || n_rows < 0 || src.is_null() || dst.is_null() {
+                return -1;
+            }
+            let bytes = (ne0 as usize) * (n_rows as usize) * std::mem::size_of::<f32>();
+            std::ptr::copy_nonoverlapping(src, dst.cast::<u8>(), bytes);
+            0
+        }
+
+        let dir = direct_scratch_dir("single-chunk-release");
+        let path = dir.join("ple_f32.bin");
+        let ne0 = 32i64;
+        let row_bytes = (ne0 as usize) * 4;
+        let n_rows_total = 1024u64;
+        let total_len = (n_rows_total as usize) * row_bytes;
+        let mut file_data = vec![0u8; total_len];
+        for r in 0..n_rows_total as usize {
+            for k in 0..ne0 as usize {
+                let v = (r as f32) * 0.5 + (k as f32) * 0.01;
+                let off = r * row_bytes + k * 4;
+                file_data[off..off + 4].copy_from_slice(&v.to_le_bytes());
+            }
+        }
+        std::fs::File::create(&path)
+            .unwrap()
+            .write_all(&file_data)
+            .unwrap();
+
+        let ple = match PleIo::open(&path, 0, total_len as u64, row_bytes, n_rows_total, 4096) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("O_DIRECT/io_uring unsupported here ({e}); skipping");
+                let _ = std::fs::remove_dir_all(&dir);
+                return;
+            }
+        };
+        ple.set_pack_format(PlePackFormat {
+            ggml_ty: 0,
+            ne0,
+            dequant_fn: test_f32_dequant,
+        });
+
+        // Auto single-chunk keeps packed_dirty false and allocates zero packed buffers.
+        ple.set_packed_mode(PlePackedMode::Auto);
+        let batch: Vec<i32> = (0..(INLINE_HIT_MAX_ROWS + 64) as i32).collect();
+        assert_eq!(ple.launch(&batch), 0);
+        let mut rp: *const u8 = std::ptr::null();
+        assert_eq!(unsafe { ple.wait_ready(batch.len(), &mut rp) }, 0);
+        assert!(!ple.packed_dirty());
+        assert_eq!(ple.packed_buffer_capacities(), (0, 0, 0));
+
+        // On single-chunk (NO arm_lookahead call!) allocates foreground packed + miss_raw
+        // buffers and MUST mark packed_dirty so release_packed frees them cleanly.
+        ple.set_packed_mode(PlePackedMode::On);
+        let cold_batch: Vec<i32> = (500..(500 + INLINE_HIT_MAX_ROWS + 64) as i32).collect();
+        assert_eq!(ple.launch(&cold_batch), 0);
+        let mut pp: *const f32 = std::ptr::null();
+        assert_eq!(unsafe { ple.wait_packed(cold_batch.len(), &mut pp) }, 0);
+        assert!(!pp.is_null());
+        assert!(ple.packed_dirty());
+        let (fg_cap, _la_cap, miss_cap) = ple.packed_buffer_capacities();
+        assert!(fg_cap >= cold_batch.len() * row_bytes);
+        assert!(miss_cap > 0);
+
+        ple.release_packed();
+        assert!(!ple.packed_dirty());
+        assert_eq!(ple.packed_buffer_capacities(), (0, 0, 0));
 
         drop(ple);
         let _ = std::fs::remove_dir_all(&dir);

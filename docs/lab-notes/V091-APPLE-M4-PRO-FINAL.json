@@ -1,7 +1,7 @@
 {
   "protocol": "V091-APPLE-M4-PRO-FINAL.md",
   "date": "2026-12-18",
-  "host": "J2GDHHGP9T Apple M4 Pro 48 GiB macOS 27.3 (26C62)",
+  "host": "Apple M4 Pro 48 GiB macOS 27.3 (26C62)",
   "oxe": "8f76eb438b2f25e3846583c85bf917a7427e8146",
   "rust": "1.99.0",
   "llama_cpp": "7b923e60af99239b876f33c192b736623ab573cf",
@@ -2717,7 +2717,7 @@
   },
   "agents": {
     "default": {
-      "host": "J2GDHHGP9T",
+      "host": "Apple M4 Pro",
       "platform": "macOS-27.3-arm64-arm-64bit-Mach-O",
       "max_tokens": 64,
       "files": {
@@ -4242,7 +4242,7 @@
       ]
     },
     "preview": {
-      "host": "J2GDHHGP9T",
+      "host": "Apple M4 Pro",
       "platform": "macOS-27.3-arm64-arm-64bit-Mach-O",
       "max_tokens": 64,
       "files": {
