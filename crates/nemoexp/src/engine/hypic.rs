@@ -1,4 +1,4 @@
-//! Exact, zero-displacement Nano stitch. Never edit live state before the guard succeeds.
+//! Exact Nano stitch with suffix alignment. Never edit live state before the guard succeeds.
 use super::*;
 
 fn identical(a: &[f32], b: &[f32]) -> bool {
@@ -20,7 +20,12 @@ impl NemoSession {
         end: Option<&Snapshot>,
     ) -> Option<usize> {
         let n = prompt.len();
-        let cut = seam.tokens.len();
+        // A checkpoint may precede generated tokens in the live session.
+        // Align from the prompt ends, never from the end of that decode tail.
+        let old_n = end.map_or(self.tokens.len(), |s| s.tokens.len());
+        let old_cut = seam.tokens.len();
+        let body = old_n.checked_sub(old_cut)?;
+        let cut = n.checked_sub(body)?;
         let start = anchor.map_or(0, |s| s.tokens.len());
         let shared = self.shared();
         if self.graph.remote.is_some()
@@ -28,13 +33,19 @@ impl NemoSession {
             || start >= cut
             || cut >= n
             || !self.tokens.starts_with(&seam.tokens)
-            || prompt.get(cut..) != self.tokens.get(cut..n)
+            || prompt.get(cut..) != self.tokens.get(old_cut..old_n)
             || seam.fingerprint != shared.plan.fingerprint
             || seam.kv_fp8 != shared.kv_fp8
-            || (end.is_none() && (self.tokens.len() != n || self.window.is_some()))
-            || end.is_some_and(|s| s.tokens.len() != n || !self.tokens.starts_with(&s.tokens))
-            || !shared.session_fits(0)
+            || (end.is_none() && self.window.is_some())
+            || end.is_some_and(|s| !self.tokens.starts_with(&s.tokens))
         {
+            return None;
+        }
+        // DriftGuard first checks DSA history cardinality. Nano has global
+        // attention without RoPE. Even one extra identical key changes the
+        // softmax denominator and potentially the index selection. Reject
+        // before allocating a probe so normal prefill can reuse the anchor.
+        if cut != old_cut || !shared.session_fits(0) {
             return None;
         }
         #[cfg(feature = "npu-prefill")]
@@ -79,7 +90,13 @@ impl NemoSession {
         // DSA has no rotary pairs. A future global query can still select
         // ANY edited row, even if the hidden seam and GDP have converged.
         let s = self.graph.s;
+        if probe.graph.kv.len() != self.graph.kv.len() {
+            return None;
+        }
         for (new, old) in probe.graph.kv.iter().zip(&self.graph.kv) {
+            if new.shared != 0 || new.len(s) > old.len(s) {
+                return None;
+            }
             for (a, index, stride) in [
                 (&new.rows, false, 2 * old.words(s.att)),
                 (&new.index, true, old.index_words(s.idx)),

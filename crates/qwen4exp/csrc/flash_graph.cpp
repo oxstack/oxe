@@ -1070,6 +1070,53 @@ static inline double fg_neon_sum_sq_f64(const float * x, int64_t n) {
 }
 #endif
 
+#ifdef FG_WAVE3
+#include "mtp_raw.h"
+
+static bool mtp_raw_try(ggml_type type, int64_t k, const void *weights, size_t stride,
+                        size_t rows, const void *const *acts, float *const *out, size_t n,
+                        bool expert) {
+    if (n < 2 || n > 8 || !fg_wave3_enabled()) return false;
+    const bool iq = type == GGML_TYPE_IQ4_XS;
+    if (!iq && type != GGML_TYPE_Q8_0 && type != GGML_TYPE_Q4_0) return false;
+    const int block = iq ? 256 : 32;
+    if (k <= 0 || k % block) return false;
+    const auto *tr = ggml_get_type_traits_cpu(type);
+    if (tr->vec_dot_type != (iq ? GGML_TYPE_Q8_K : GGML_TYPE_Q8_0) || !tr->vec_dot) return false;
+    const int bytes = iq ? 136 : type == GGML_TYPE_Q8_0 ? 34 : 18;
+    if (ggml_type_size(type) != (size_t)bytes || stride < ggml_row_size(type, k)) return false;
+    int mode;
+    if (iq) {
+        static const int iq_mode = mtp_raw_probe(tr->vec_dot, 136);
+        mode = iq_mode;
+        // pf_expert_iq4xs_vl explicitly uses fmaf even in non-contracting builds.
+        if (expert && mode != 1) return false;
+    } else if (type == GGML_TYPE_Q8_0) {
+        static const int q8_mode = mtp_raw_probe(tr->vec_dot, 34);
+        mode = q8_mode;
+    } else {
+        static const int q4_mode = mtp_raw_probe(tr->vec_dot, 18);
+        mode = q4_mode;
+    }
+    if (mode < 0) return false;
+    mtp_raw_rows(weights, stride, acts, out, rows, k / block, n, mode, bytes);
+    return true;
+}
+
+static bool mtp_raw_dense(const ggml_tensor *w, const char *cols, size_t stride, int64_t n,
+                          float *dst, size_t dst_stride, int64_t first, int64_t count) {
+    if (n < 2 || n > 8 || count <= 0 || fg_is_repacked(w)) return false;
+    const void *acts[8];
+    float *out[8];
+    for (int i = 0; i < n; ++i) {
+        acts[i] = cols + i * stride;
+        out[i] = (float *)((char *)dst + i * dst_stride);
+    }
+    return mtp_raw_try(w->type, w->ne[0], (const char *)w->data + first * w->nb[1],
+                       w->nb[1], count, acts, out, n, false);
+}
+#endif
+
 // S-c fused decode phases (model-free bitwise tests in flash-m3 selftest; wired behind fg_options.fuse)
 #include "flash_fuse_hc.inc"
 #include "flash_fuse_ffn.inc"
@@ -16921,6 +16968,15 @@ void fg_q2_rows(int type, size_t k, const uint8_t * weights, size_t rows, const 
     fg_q2_grouped(type, k, weights, rows, acts, outs, lanes);
 #else
     fg_q2_tile(type, k, weights, rows, acts, outs, lanes);
+#endif
+}
+
+int fg_raw_expert_cols(int32_t type, int64_t k, const void *weights, size_t stride, size_t rows,
+                       const void *const *acts, float *const *out, size_t n) {
+#ifdef FG_WAVE3
+    return mtp_raw_try((ggml_type)type, k, weights, stride, rows, acts, out, n, true);
+#else
+    return 0;
 #endif
 }
 

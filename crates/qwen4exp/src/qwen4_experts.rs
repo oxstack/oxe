@@ -5656,6 +5656,25 @@ impl Qwen4Experts {
         outs: &[*mut f32],
     ) {
         let rb = layout.row_bytes(w, k);
+        // Each lane owns a complete activation and a disjoint output slice
+        // already offset to this worker's first row. Only raw weights use rb.
+        if matches!(layout, ExpertLayout::Raw)
+            && matches!(w, W::Iq4Xs | W::Q8_0)
+            && (2..=8).contains(&acts.len())
+            && outs.len() >= acts.len()
+            && crate::stream::fg_raw_expert_cols(
+                w.ggml_type(),
+                k as i64,
+                w_ptr.add(r0 * rb),
+                rb,
+                nrows,
+                acts.as_ptr(),
+                outs.as_ptr(),
+                acts.len(),
+            ) != 0
+        {
+            return;
+        }
         match layout {
             ExpertLayout::Raw if matches!(w, W::Q2K | W::Q2_0) => {
                 Self::q2_rows(w, k, w_ptr.add(r0 * rb), nrows, acts, outs);

@@ -37,6 +37,18 @@ _\name:
 .endif
 .endm
 
+// Load the 80-byte bitmask table into \reg using proper Mach-O PAGE/PAGEOFF
+// relocations on Darwin (safe under .subsections_via_symbols / -dead_strip)
+// and single-instruction PC-relative adr on Linux ELF.
+.macro vq_load_bm reg
+.ifdef OXE_DARWIN
+    adrp \reg, Lvq_bm@PAGE
+    add \reg, \reg, Lvq_bm@PAGEOFF
+.else
+    adr \reg, .Lvq_bm
+.endif
+.endm
+
 .macro vq_save_d
     stp d8, d9, [sp, #-64]!
     stp d10, d11, [sp, #16]
@@ -477,7 +489,7 @@ vq_sym oxe_vq_w1_4_m1
     ldp q16, q17, [x3]
     ldp q18, q19, [x3, #32]
     ldp q20, q21, [x3, #64]
-    adr x9, .Lvq_bm
+    vq_load_bm x9
     ldr q14, [x9]               // bitmask
     ldr q25, [x9, #16]          // [0*8, 1*8]
     movi v26.16b, #2
@@ -569,7 +581,7 @@ vq_sym oxe_vq_w1_4_m\m
     ldp q16, q17, [x3]
     ldp q18, q19, [x3, #32]
     ldp q20, q21, [x3, #64]
-    adr x9, .Lvq_bm
+    vq_load_bm x9
     movi v29.16b, #0x10
     .if \m <= 4
         .set xp_step, 48
@@ -992,7 +1004,7 @@ vq_sym oxe_vq_w1_1_m1
     ldp q26, q27, [x3, #160]
     ldp q28, q29, [x3, #192]
     ldp q30, q31, [x3, #224]
-    adr x9, .Lvq_bm
+    vq_load_bm x9
     ldr q7, [x9]                // bitmask
     movi v15.16b, #0x0f
 1:
@@ -1067,7 +1079,7 @@ vq_sym oxe_vq_w1_1_m\m
     ldp q26, q27, [x3, #160]
     ldp q28, q29, [x3, #192]
     ldp q30, q31, [x3, #224]
-    adr x9, .Lvq_bm
+    vq_load_bm x9
     .if \m <= 4
         .set xp_step, 64
         .set xd_off, 16
@@ -1397,7 +1409,7 @@ vq_sym oxe_vq_w2_m1_\rate
     cbz x6, 9f
     vq_save_d
     vq_w2_load_cb \rate
-    adr x9, .Lvq_bm
+    vq_load_bm x9
     mov x7, #0                  // blk index
 1:
     mov x16, #\blk_sz
@@ -1524,7 +1536,7 @@ vq_sym \name
     cbz x5, 9f
     vq_save_d
     vq_w2_load_cb_x3 \rate
-    adr x9, .Lvq_bm
+    vq_load_bm x9
     mov x13, #\p768
 1:
     ldr w15, [x1]               // col_idx
@@ -1906,14 +1918,25 @@ vq_end \name
 q4h_w2_batch_def oxe_q4h_w2_batch, 0
 q4h_w2_batch_def oxe_q4h_w2_batch8, 1
 
-// Keep bitmask table in .text so `adr` works identically on Linux ELF and macOS Mach-O.
+// Bitmask table: Mach-O local Lvq_bm in __TEXT,__const (with PAGE21/PAGEOFF12
+// relocations so .subsections_via_symbols and -dead_strip are safe); .Lvq_bm in
+// .text on Linux ELF for single-instruction PC-relative adr.
+.ifdef OXE_DARWIN
+.section __TEXT,__const
+.p2align 4
+Lvq_bm:
+.else
 .p2align 4
 .Lvq_bm:
+.endif
     .byte 1,2,4,8,16,32,64,128, 1,2,4,8,16,32,64,128
     .byte 0,0,0,0,0,0,0,0, 1,1,1,1,1,1,1,1
     .byte 2,2,2,2,2,2,2,2, 3,3,3,3,3,3,3,3
     .byte 4,4,4,4,4,4,4,4, 5,5,5,5,5,5,5,5
     .byte 6,6,6,6,6,6,6,6, 7,7,7,7,7,7,7,7
+.ifdef OXE_DARWIN
+.text
+.endif
 
 .ifndef OXE_DARWIN
 .section .note.GNU-stack,"",%progbits
