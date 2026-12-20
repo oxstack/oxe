@@ -1113,6 +1113,32 @@ impl LayerPool {
         }
     }
 
+    // Called after is_warm_complete. Coalesce adjacent expert IDs in file
+    // order, excluding rpcmem, absent experts and the speculative window.
+    #[cfg(target_os = "linux")]
+    fn cpu_records(&self, base: u64, records: &mut Vec<(u64, usize)>) {
+        let mut ids = self
+            .map
+            .iter()
+            .enumerate()
+            .filter_map(|(e, &s)| {
+                (self.hot_n..self.main_n)
+                    .contains(&(s as usize))
+                    .then_some(e)
+            })
+            .peekable();
+        while let Some(first) = ids.next() {
+            let mut last = first;
+            while ids.next_if_eq(&(last + 1)).is_some() {
+                last += 1;
+            }
+            records.push((
+                base + (first * self.slot) as u64,
+                (last + 1 - first) * self.slot,
+            ));
+        }
+    }
+
     #[cfg(test)]
     fn new(slot: usize, n: usize, base: *mut u8) -> Self {
         Self::new_tiered(slot, n, base, 0, None)
@@ -2599,6 +2625,8 @@ pub enum WarmStepStatus {
 }
 
 pub(crate) struct PrewarmCtl {
+    #[cfg(target_os = "linux")]
+    collapse: Mutex<Option<sched::thp::Worker>>,
     pauses: AtomicUsize,
     stop: AtomicBool,
     in_step: AtomicBool,
@@ -2615,6 +2643,8 @@ pub(crate) struct PrewarmCtl {
 impl PrewarmCtl {
     fn new() -> Self {
         Self {
+            #[cfg(target_os = "linux")]
+            collapse: Mutex::new(None),
             pauses: AtomicUsize::new(0),
             stop: AtomicBool::new(false),
             in_step: AtomicBool::new(false),
@@ -4000,6 +4030,8 @@ impl Qwen4Experts {
         if let Some(h) = self.prewarm_thread.take() {
             let _ = h.join();
         }
+        #[cfg(target_os = "linux")]
+        drop(self.prewarm.collapse.lock().unwrap().take());
     }
 
     /// Spawn the low-priority preemptible background pre-warm thread for a heap-pinned
@@ -4141,6 +4173,66 @@ impl Qwen4Experts {
                 WarmStepStatus::Yielded => unreachable!(),
             }
         }
+    }
+
+    // Snapshot only READY CPU slots while prewarm owns the pools. The
+    // advisory worker never borrows mutable routing or residency metadata.
+    #[cfg(target_os = "linux")]
+    fn collapse_preloaded(&self, pools: &[LayerPool]) {
+        let Some(arena) = &self._arena else { return };
+        let mut worker = self.prewarm.collapse.lock().unwrap();
+        let bytes = pools.iter().map(|p| (p.main_n - p.hot_n) * p.slot).sum();
+        if worker.is_some() || !sched::thp::enabled(bytes) {
+            return;
+        }
+
+        // build_sidecar already advises each copied GGUF gate/up/down range.
+        // Prewarm reads the expert-only R4 file, never dense or MTP shards.
+        let fd = self.sidecar_fd;
+        let mut records = Vec::new();
+        let mut spans: Vec<std::ops::Range<usize>> = Vec::new();
+        for (p, g) in pools.iter().zip(&self.geom) {
+            if p.main_n == p.hot_n {
+                continue;
+            }
+            let start = p.cpu_base.addr();
+            let end = start + (p.main_n - p.hot_n) * p.slot;
+            if start < arena.ptr.addr() || end > arena.ptr.addr() + arena.len {
+                return;
+            }
+            if let Some(last) = spans.last_mut().filter(|r| r.end == start) {
+                last.end = end;
+            } else {
+                spans.push(start..end);
+            }
+            p.cpu_records(g.base_off, &mut records);
+        }
+        *worker = sched::thp::Worker::start("qwen4", move |pass| {
+            for (mut off, mut len) in records {
+                while len > 0 && !pass.stopped() {
+                    let n = len.min(64 << 20);
+                    // SAFETY: validated sidecar geometry. Drop joins this
+                    // worker before closing the read-only descriptor.
+                    if let Ok(offset) = libc::off_t::try_from(off) {
+                        unsafe {
+                            libc::posix_fadvise(
+                                fd,
+                                offset,
+                                n as libc::off_t,
+                                libc::POSIX_FADV_DONTNEED,
+                            )
+                        };
+                    }
+                    off += n as u64;
+                    len -= n;
+                }
+            }
+            for span in spans {
+                // SAFETY: the spans are inside the live anonymous arena.
+                // Release and Drop both join before discarding pages.
+                unsafe { pass.collapse(span.start as *mut u8, span.len()) };
+            }
+        });
     }
 
     // Caller holds prewarm.lock and owns the pools, either as the background
@@ -4299,6 +4391,8 @@ impl Qwen4Experts {
                     pools[0].metal_set = MetalResidency(set);
                 }
             }
+            #[cfg(target_os = "linux")]
+            self.collapse_preloaded(pools);
             self.prewarm
                 .resident_ready
                 .store(self.is_fully_resident(), Release);
@@ -4905,6 +4999,8 @@ impl Qwen4Experts {
 
     fn release_cpu_arena(&self, for_stq: bool) -> Result<(), String> {
         let _pause = self.pause_prewarm();
+        #[cfg(target_os = "linux")]
+        drop(self.prewarm.collapse.lock().unwrap().take());
         self.prewarm.resident_ready.store(false, Release);
         // Keep background pre-warm parked after explicit idle memory release so pages stay freed
         // until a new request or warm-hint restore runs.
@@ -4950,6 +5046,8 @@ impl Qwen4Experts {
                 {
                     return Ok(());
                 }
+                // Linux keeps the VMA and its MADV_HUGEPAGE policy across
+                // MADV_DONTNEED. Only Darwin replaces the mapping above.
                 if libc::madvise(arena.ptr.cast(), arena.len, libc::MADV_DONTNEED) != 0 {
                     return Err(format!(
                         "discard strict expert pages: {}",
@@ -10765,6 +10863,19 @@ mod mid_verify_tests {
             &io,
         );
         assert_eq!(pool.cnt[0], 6);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn collapse_advises_only_cpu_sidecar_records() {
+        let mut pool = LayerPool::new(4096, 5, std::ptr::null_mut());
+        pool.hot_n = 1;
+        pool.main_n = 4;
+        // Expert 0 in rpcmem, 1+2 contiguous in file, 3 absent, 4 in window.
+        pool.map[..6].copy_from_slice(&[0, 3, 1, -1, 4, 2]);
+        let mut records = Vec::new();
+        pool.cpu_records(8192, &mut records);
+        assert_eq!(records, [(12288, 8192), (28672, 4096)]);
     }
 
     #[test]
