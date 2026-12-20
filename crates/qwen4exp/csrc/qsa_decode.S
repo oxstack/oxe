@@ -30,6 +30,12 @@
 .macro scan half
     fmov w6, s0
 1:
+.if \half
+    prfm pldl1keep, [x0, #1024]
+    prfm pldl1keep, [x0, #1280]
+    prfm pldl1keep, [x0, #1536]
+    prfm pldl1keep, [x0, #1792]
+.endif
     mov x4, x1
     mov x5, x0
     movi v16.4s, #0
@@ -48,31 +54,47 @@
     movi v29.4s, #0
     movi v30.4s, #0
     movi v31.4s, #0
-    mov w7, #(32 >> \half)
+.if \half
+    mov w7, #8
+2:
+    .irp st,0,1
+    ldr q0, [x4, #(\st * 16)]
+    ldr q1, [x4, #(256 + \st * 16)]
+    ldr q2, [x4, #(512 + \st * 16)]
+    ldr q3, [x4, #(768 + \st * 16)]
+    ldr q4, [x5, #(\st * 16)]
+    ldr q5, [x5, #(256 + \st * 16)]
+    ldr q6, [x5, #(512 + \st * 16)]
+    ldr q7, [x5, #(768 + \st * 16)]
+    score v4,v16,v17,v18,v19,1
+    score v5,v20,v21,v22,v23,1
+    score v6,v24,v25,v26,v27,1
+    score v7,v28,v29,v30,v31,1
+    .endr
+    add x4, x4, #32
+    add x5, x5, #32
+    subs w7, w7, #1
+    b.ne 2b
+.else
+    mov w7, #32
 2:
     ldr q0, [x4]
-    ldr q1, [x4, #(512 >> \half)]
-    ldr q2, [x4, #(1024 >> \half)]
-    ldr q3, [x4, #(1536 >> \half)]
-.if \half
-    ldr q4, [x5]
-    ldr q5, [x5, #256]
-    ldr q6, [x5, #512]
-    ldr q7, [x5, #768]
-.else
+    ldr q1, [x4, #512]
+    ldr q2, [x4, #1024]
+    ldr q3, [x4, #1536]
     ldr d4, [x5]
     ldr d5, [x5, #256]
     ldr d6, [x5, #512]
     ldr d7, [x5, #768]
-.endif
-    score v4,v16,v17,v18,v19,\half
-    score v5,v20,v21,v22,v23,\half
-    score v6,v24,v25,v26,v27,\half
-    score v7,v28,v29,v30,v31,\half
+    score v4,v16,v17,v18,v19,0
+    score v5,v20,v21,v22,v23,0
+    score v6,v24,v25,v26,v27,0
+    score v7,v28,v29,v30,v31,0
     add x4, x4, #16
-    add x5, x5, #(8 << \half)
+    add x5, x5, #8
     subs w7, w7, #1
     b.ne 2b
+.endif
     fmov s0, w6
     movi v1.4s, #0
     finish_key v16,v17,v18,v19

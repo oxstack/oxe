@@ -84,18 +84,65 @@ void pf_expert_iq4xs_rows(int64_t ne00, const void * vx, int64_t nrows, const in
                           float * const * s, void * scratch) {
     const int64_t nb = ne00 / QK_K, ng = nrows / 4;
 #if defined(QWEN4_LUT4_ASM) && defined(__ARM_FEATURE_MATMUL_INT8)
-    // With a single group there is no reuse of the unpacked scratch.
-    if (ngroups == 1 && nb > 0) {
+    // Skip the unpacked weight scratch when only 1 or 2 token groups (M <= 16) run.
+    if ((ngroups == 1 || ngroups == 2) && nb > 0 && (ng * 4) > 0) {
+        extern void oxe_iq4xs_six(const block_iq4_xs *, const block_iq4_xs *, const int8_t *,
+                                  const float *, int64_t, const int8_t *, float *);
         extern void oxe_iq4xs_eight(const block_iq4_xs *, const block_iq4_xs *, const int8_t *,
                                     const float *, int64_t, const int8_t *, float *);
+        extern void oxe_iq4xs_twelve(const block_iq4_xs *, const block_iq4_xs *,
+                                     const int8_t *, const float *, const int8_t *, const float *,
+                                     int64_t, const int8_t *, float *);
+        extern void oxe_iq4xs_sixteen(const block_iq4_xs *, const block_iq4_xs *,
+                                      const int8_t *, const float *, const int8_t *, const float *,
+                                      int64_t, const int8_t *, float *);
         const block_iq4_xs * rows = vx;
-        for (int64_t r = 0; r < ng * 4; r += 2) {
-            float tile[16];
-            oxe_iq4xs_eight(rows, rows + nb, xc, xd, nb, kvalues_iq4nl, tile);
-            for (int t = 0; t < 8; ++t) {
-                if (s[t]) vst1_f32(s[t] + r, vld1_f32(tile + 2 * t));
+        int nmax = 0;
+        for (int t = 0; t < ngroups * 8; ++t) {
+            if (s[t]) nmax = t + 1;
+        }
+        if (ngroups == 1) {
+            if (nmax <= 6) {
+                for (int64_t r = 0; r < ng * 4; r += 2) {
+                    float tile[12];
+                    oxe_iq4xs_six(rows, rows + nb, xc, xd, nb, kvalues_iq4nl, tile);
+                    for (int t = 0; t < nmax; ++t) {
+                        if (s[t]) vst1_f32(s[t] + r, vld1_f32(tile + 2 * t));
+                    }
+                    rows += 2 * nb;
+                }
+            } else {
+                for (int64_t r = 0; r < ng * 4; r += 2) {
+                    float tile[16];
+                    oxe_iq4xs_eight(rows, rows + nb, xc, xd, nb, kvalues_iq4nl, tile);
+                    for (int t = 0; t < nmax; ++t) {
+                        if (s[t]) vst1_f32(s[t] + r, vld1_f32(tile + 2 * t));
+                    }
+                    rows += 2 * nb;
+                }
             }
-            rows += 2 * nb;
+            return;
+        }
+        const int8_t * xc1 = xc + (size_t) ne00 * 8;
+        const float * xd1 = xd + (size_t) nb * 8;
+        if (nmax <= 12) {
+            for (int64_t r = 0; r < ng * 4; r += 2) {
+                float tile[24];
+                oxe_iq4xs_twelve(rows, rows + nb, xc, xd, xc1, xd1, nb, kvalues_iq4nl, tile);
+                for (int t = 0; t < nmax; ++t) {
+                    if (s[t]) vst1_f32(s[t] + r, vld1_f32(tile + 2 * t));
+                }
+                rows += 2 * nb;
+            }
+        } else {
+            for (int64_t r = 0; r < ng * 4; r += 2) {
+                float tile[32];
+                oxe_iq4xs_sixteen(rows, rows + nb, xc, xd, xc1, xd1, nb, kvalues_iq4nl, tile);
+                for (int t = 0; t < nmax; ++t) {
+                    if (s[t]) vst1_f32(s[t] + r, vld1_f32(tile + 2 * t));
+                }
+                rows += 2 * nb;
+            }
         }
         return;
     }
@@ -139,6 +186,92 @@ void pf_expert_iq4xs_vl(int64_t ne00, const void * vx, int64_t nrows, const void
     const int8x16_t lut = vld1q_s8(kvalues_iq4nl);
     const uint8x16_t m4 = vdupq_n_u8(0x0f);
 
+#if defined(QWEN4_LUT4_ASM) && defined(__ARM_FEATURE_MATMUL_INT8)
+    if (nl >= 2 && nl <= 4 && nb > 0 && nb <= 16 && nrows >= 4) {
+        extern void oxe_iq4xs_pack_x2(const void *, const void *, int64_t, int8_t *, float *);
+        extern void oxe_iq4xs_pack_x4(const void * const *, int64_t, int8_t *, float *);
+        extern void oxe_iq4xs_two(const block_iq4_xs *, const block_iq4_xs *,
+                                  const block_iq4_xs *, const block_iq4_xs *,
+                                  const int8_t *, const float *, int64_t, const int8_t *,
+                                  float *, float *);
+        extern void oxe_iq4xs_four_i8mm(const block_iq4_xs *, const block_iq4_xs *,
+                                        const block_iq4_xs *, const block_iq4_xs *,
+                                        const int8_t *, const float *, int64_t, const int8_t *,
+                                        float * const *);
+        int64_t r = 0;
+        if (nl == 2) {
+            _Alignas(64) int8_t xc[16 * 512];
+            _Alignas(16) float xd[16 * 2];
+            oxe_iq4xs_pack_x2(vy[0], vy[1], nb, xc, xd);
+            for (; r + 4 <= nrows; r += 4) {
+                const block_iq4_xs * b = bx + r * nb;
+                oxe_iq4xs_two(b, b + nb, b + 2 * nb, b + 3 * nb, xc, xd, nb, kvalues_iq4nl,
+                              s[0] + r, s[1] + r);
+            }
+        } else {
+            _Alignas(64) int8_t xc[16 * 1024];
+            _Alignas(16) float xd[16 * 4];
+            const void * vy4[4] = { vy[0], vy[1], vy[2], (nl == 4) ? vy[3] : vy[2] };
+            float sink[4];
+            oxe_iq4xs_pack_x4(vy4, nb, xc, xd);
+            for (; r + 4 <= nrows; r += 4) {
+                const block_iq4_xs * b = bx + r * nb;
+                float * ps[4] = { s[0] + r, s[1] + r, s[2] + r, (nl == 4) ? (s[3] + r) : sink };
+                oxe_iq4xs_four_i8mm(b, b + nb, b + 2 * nb, b + 3 * nb, xc, xd, nb,
+                                    kvalues_iq4nl, ps);
+            }
+        }
+        if (r == nrows) return;
+        const block_q8_K * y[4];
+        for (int l = 0; l < nl; ++l) y[l] = (const block_q8_K *) vy[l];
+        const int32x4_t vz = vdupq_n_s32(0);
+        for (; r < nrows; ++r) {
+            const block_iq4_xs * row = bx + r * nb;
+            float sumf[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            for (int64_t ibl = 0; ibl < nb; ++ibl) {
+                const uint8_t * q4 = row[ibl].qs;
+                uint16_t h = row[ibl].scales_h;
+                int32x4_t acc0 = vz, acc1 = vz, acc2 = vz, acc3 = vz;
+                for (int ib = 0; ib < 4; ++ib) {
+                    const uint8x16_t b0 = vld1q_u8(q4);
+                    const uint8x16_t b1 = vld1q_u8(q4 + 16);
+                    q4 += 32;
+                    const int8x16_t w0 = vqtbl1q_s8(lut, vandq_u8(b0, m4));
+                    const int8x16_t w1 = vqtbl1q_s8(lut, vshrq_n_u8(b0, 4));
+                    const int8x16_t w2 = vqtbl1q_s8(lut, vandq_u8(b1, m4));
+                    const int8x16_t w3 = vqtbl1q_s8(lut, vshrq_n_u8(b1, 4));
+                    const int ls1 = ((row[ibl].scales_l[ib] & 0x0f) | ((h << 4) & 0x30)) - 32;
+                    const int ls2 = ((row[ibl].scales_l[ib] >> 4) | ((h << 2) & 0x30)) - 32;
+                    h >>= 4;
+                    const int8_t * q8_0 = y[0][ibl].qs + ib * 64;
+                    acc0 = vmlaq_n_s32(acc0, vdotq_s32(vdotq_s32(vz, w0, vld1q_s8(q8_0 + 0)), w1, vld1q_s8(q8_0 + 16)), ls1);
+                    acc0 = vmlaq_n_s32(acc0, vdotq_s32(vdotq_s32(vz, w2, vld1q_s8(q8_0 + 32)), w3, vld1q_s8(q8_0 + 48)), ls2);
+                    const int8_t * q8_1 = y[1][ibl].qs + ib * 64;
+                    acc1 = vmlaq_n_s32(acc1, vdotq_s32(vdotq_s32(vz, w0, vld1q_s8(q8_1 + 0)), w1, vld1q_s8(q8_1 + 16)), ls1);
+                    acc1 = vmlaq_n_s32(acc1, vdotq_s32(vdotq_s32(vz, w2, vld1q_s8(q8_1 + 32)), w3, vld1q_s8(q8_1 + 48)), ls2);
+                    if (nl >= 3) {
+                        const int8_t * q8_2 = y[2][ibl].qs + ib * 64;
+                        acc2 = vmlaq_n_s32(acc2, vdotq_s32(vdotq_s32(vz, w0, vld1q_s8(q8_2 + 0)), w1, vld1q_s8(q8_2 + 16)), ls1);
+                        acc2 = vmlaq_n_s32(acc2, vdotq_s32(vdotq_s32(vz, w2, vld1q_s8(q8_2 + 32)), w3, vld1q_s8(q8_2 + 48)), ls2);
+                    }
+                    if (nl == 4) {
+                        const int8_t * q8_3 = y[3][ibl].qs + ib * 64;
+                        acc3 = vmlaq_n_s32(acc3, vdotq_s32(vdotq_s32(vz, w0, vld1q_s8(q8_3 + 0)), w1, vld1q_s8(q8_3 + 16)), ls1);
+                        acc3 = vmlaq_n_s32(acc3, vdotq_s32(vdotq_s32(vz, w2, vld1q_s8(q8_3 + 32)), w3, vld1q_s8(q8_3 + 48)), ls2);
+                    }
+                }
+                const int32x4_t sum4 = vpaddq_s32(vpaddq_s32(acc0, acc1), vpaddq_s32(acc2, acc3));
+                const float dw = iq4xs_f16_to_f32(row[ibl].d);
+                sumf[0] = fmaf(dw * y[0][ibl].d, (float) vgetq_lane_s32(sum4, 0), sumf[0]);
+                sumf[1] = fmaf(dw * y[1][ibl].d, (float) vgetq_lane_s32(sum4, 1), sumf[1]);
+                if (nl >= 3) sumf[2] = fmaf(dw * y[2][ibl].d, (float) vgetq_lane_s32(sum4, 2), sumf[2]);
+                if (nl == 4) sumf[3] = fmaf(dw * y[3][ibl].d, (float) vgetq_lane_s32(sum4, 3), sumf[3]);
+            }
+            for (int l = 0; l < nl; ++l) s[l][r] = sumf[l];
+        }
+        return;
+    }
+#endif
 #ifdef FG_WAVE4
     // Same dotprod requirement as the single-token decode below.
     if (nl == 4 && nb > 0 && nrows > 0) {
