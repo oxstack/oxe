@@ -13,7 +13,7 @@ On J2GDHHGP9T (48 GiB, macOS 27.3, Metal), three interleaved passes compared Qwe
 | Sampled | 75.27 | 75.79 | −0.70% |
 | Peak RSS | **16.51 GiB** | 17.37 GiB | −0.85 GiB (−4.92%) |
 
-All seven rates were lower. The run summary reports a same-day saving of 0.85 GiB (0.86 GiB using the displayed peaks). The [historical v0.9.1 report](V091-APPLE-M4-PRO-FINAL.md) lists 19.56 GiB, **3.05 GiB** above 16.51 GiB. The supplied historical delta of −2.83 GiB cannot be reconciled with these peaks.
+All seven rates were lower. The run summary reports a same-day saving of 0.85 GiB (0.86 GiB using the displayed peaks). The [historical v0.9.1 report](V091-APPLE-M4-PRO-FINAL.md) lists 19.56 GiB, **3.05 GiB** above the 16.51 GiB same-day peak.
 
 Spotlight (`mds_stores`) and Defender (`wdavdaemon_enterprise`) ran during the session. They may help explain why the same-day v0.9.1 4K rate was 623.69 versus 651.56 historically. The run did not isolate their impact.
 
