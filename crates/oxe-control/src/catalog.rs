@@ -198,19 +198,29 @@ fn relaxed_text_aliases_are_not_choices() {
 
 /// File presence only. The engine checks compatibility when loading a sidecar.
 pub fn stq_sidecar_bytes(model: &std::path::Path) -> Option<u64> {
-    let stem = if model.is_dir() {
+    stq_sidecar(model, false).map(|(_, bytes)| bytes)
+}
+
+pub fn stq_sidecar(model: &std::path::Path, nemo: bool) -> Option<(&'static str, u64)> {
+    let directory = model.is_dir();
+    let stem = if directory {
         model.join("model")
     } else {
         model.to_owned()
     };
-    ["oxstq", "oxqstq"].into_iter().find_map(|ext| {
+    let extensions: &[&str] = if directory || nemo {
+        &["oxstq"]
+    } else {
+        &["oxqstq", "oxstq"]
+    };
+    extensions.iter().find_map(|&ext| {
         let meta = stem.with_extension(ext).metadata().ok()?;
-        meta.is_file().then_some(meta.len())
+        meta.is_file().then_some((ext, meta.len()))
     })
 }
 
 #[test]
-fn sidecar_metadata_prefers_standard_file_and_skips_directories() {
+fn sidecar_metadata_prefers_qwen_file_and_skips_directories() {
     let dir = tempfile::tempdir().unwrap();
     let model = dir.path().join("model.gguf");
     std::fs::write(&model, []).unwrap();
@@ -222,6 +232,10 @@ fn sidecar_metadata_prefers_standard_file_and_skips_directories() {
     assert_eq!(stq_sidecar_bytes(&model), Some(2));
     std::fs::remove_dir(&standard).unwrap();
     std::fs::write(standard, [1]).unwrap();
+    assert_eq!(stq_sidecar(&model, true), Some(("oxstq", 1)));
+    assert_eq!(stq_sidecar(&model, false), Some(("oxqstq", 2)));
+    assert_eq!(stq_sidecar_bytes(dir.path()), Some(1));
+    std::fs::remove_file(model.with_extension("oxqstq")).unwrap();
     assert_eq!(stq_sidecar_bytes(&model), Some(1));
     assert_eq!(stq_sidecar_bytes(dir.path()), Some(1));
 }

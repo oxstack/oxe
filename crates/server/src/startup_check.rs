@@ -178,6 +178,16 @@ const VTCM_PACK: Kind = Kind::Check(|v| {
     oxn::vdraft::OxvdPack::from_file(path)?;
     Ok(())
 });
+const QWEN4_STQ: Kind = Kind::Check(|v| {
+    if std::path::Path::new(v)
+        .extension()
+        .is_some_and(|s| s == "oxqstq" || s == "oxstq")
+    {
+        Ok(())
+    } else {
+        Err("expected a .oxqstq or .oxstq path".into())
+    }
+});
 const ONLINE_SAVE: Kind = Kind::Check(|v| {
     let path = std::path::Path::new(v);
     if !path.is_absolute()
@@ -230,7 +240,19 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_NEMO_LAN_QUICKACK", Kind::Bool01),
     ("OXE_NEMO_LAN_BUSY_POLL_US", Kind::Uint(0, 100)),
     ("OXE_NEMO_FLEET_SPEC_AHEAD", Kind::Bool01),
-    ("OXE_NEMO_STQ_PATH", Kind::Any),
+    (
+        "OXE_NEMO_STQ_PATH",
+        Kind::Check(|v| {
+            if std::path::Path::new(v)
+                .extension()
+                .is_some_and(|s| s == "oxstq")
+            {
+                Ok(())
+            } else {
+                Err("expected a .oxstq path".into())
+            }
+        }),
+    ),
     ("OXE_NEMO_STATS", Kind::Bool01),
     ("OXE_NEMO_ONLINE_DISTILL", ONLINE_MODE),
     ("OXE_QWEN4_ONLINE_DISTILL", ONLINE_MODE),
@@ -348,19 +370,8 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_GDN_WY_CHUNK", Kind::Word(&["32", "64"])),
     ("OXE_GDN_PAIRED_GRAM", Kind::Bool01),
     ("OXE_NPU_RESIDENT_MOE", Kind::Bool01),
-    (
-        "OXE_QWEN4_STQ_SIDECAR",
-        Kind::Check(|v| {
-            if std::path::Path::new(v)
-                .extension()
-                .is_some_and(|s| s == "oxstq")
-            {
-                Ok(())
-            } else {
-                Err("expected a .oxstq path".into())
-            }
-        }),
-    ),
+    ("OXE_QWEN4_STQ_PATH", QWEN4_STQ),
+    ("OXE_QWEN4_STQ_SIDECAR", QWEN4_STQ),
     ("OXE_QWEN4_PROFILE", Kind::Bool01),
     ("OXE_SPIRV_RESIDENT", Kind::Bool01),
     ("OXE_EV_DEPTH", Kind::Bool01),
@@ -631,7 +642,10 @@ fn check_one(name: &str, kind: Kind, v: &str) -> Result<serde_json::Value, Strin
     }
     // Match metal_option in flash_graph.cpp, including vertical tabs.
     let t = match name {
-        "OXE_QWEN4_VTCM_DRAFTER"
+        "OXE_QWEN4_STQ_PATH"
+        | "OXE_QWEN4_STQ_SIDECAR"
+        | "OXE_NEMO_STQ_PATH"
+        | "OXE_QWEN4_VTCM_DRAFTER"
         | "OXE_QWEN4_ONLINE_DISTILL_SAVE"
         | "OXE_QWEN4_ONLINE_DISTILL"
         | "OXE_NEMO_ONLINE_DISTILL"
@@ -844,6 +858,7 @@ fn nano_accelerator_settings() {
         assert_eq!(check("OXE_NEMO_ONLINE_DISTILL_INTERVAL", v), 0);
     }
     assert_eq!(check("OXE_NEMO_STQ_PATH", ""), 1);
+    assert_eq!(check("OXE_NEMO_STQ_PATH", "model.oxqstq"), 1);
     assert_eq!(check("OXE_NEMO_STQ_PATH", "/models/custom.oxstq"), 0);
     assert_eq!(check("OXE_NEMO_ONLINE_DISTILL_SAVE", "relative"), 1);
     assert_eq!(check("OXE_NEMO_ONLINE_DISTILL", "true"), 1);
@@ -873,7 +888,13 @@ fn nano_spec_ahead_switch() {
 
 #[test]
 fn stq_path_is_syntax_checked_without_opening_weights() {
-    let check = |s: &str| check_env(&[("OXE_QWEN4_STQ_SIDECAR".to_owned(), s.to_owned())]);
-    assert!(check("/missing/model.oxstq").errors.is_empty());
-    assert!(!check("model.gguf").errors.is_empty());
+    for key in ["OXE_QWEN4_STQ_PATH", "OXE_QWEN4_STQ_SIDECAR"] {
+        let check = |s: &str| check_env(&[(key.to_owned(), s.to_owned())]);
+        for path in ["", "/missing/model.oxstq", "/missing/model.oxqstq"] {
+            assert!(check(path).errors.is_empty());
+        }
+        for path in ["model.gguf", "model.bin", "model.OXQSTQ"] {
+            assert!(check(path).errors[0].contains("expected a .oxqstq or .oxstq path"));
+        }
+    }
 }

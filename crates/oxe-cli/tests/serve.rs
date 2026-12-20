@@ -1281,6 +1281,7 @@ fn local_control_and_use_match_ready_text_model() {
         assert_eq!(row["mode"], mode);
         assert_eq!(row["base_id"], "tiny");
         assert_eq!(row["stq_sidecar_bytes"], 7);
+        assert_eq!(row["stq_sidecar_extension"], "oxstq");
         assert_eq!(row["kind"], "text");
     }
     assert_eq!(chat(fixture.listen, "tiny").0, 200);
@@ -1291,6 +1292,37 @@ fn local_control_and_use_match_ready_text_model() {
         status["hardware"]["hexagon_v73"],
         json!({"hmx_w4a8":true,"dsa":false,"vtcm_draft":true})
     );
+    let cli_status = |args: &[&str]| {
+        let out = Command::new(OXE)
+            .env_clear()
+            .env("HOME", &fixture.root)
+            .args(["status", "--endpoint", &base])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let text = cli_status(&[]);
+    assert!(
+        text.contains("latin_vocab_only  Qwen4=false  Nemo=false"),
+        "{text}"
+    );
+    assert!(text.contains("Hexagon v73  HMX W4A8=true  DSA=false  VTCM Draft=true"));
+    assert!(text.contains("tiny  [.oxstq sibling, 7 bytes]"));
+    std::fs::write(fixture.root.join("synthetic.oxqstq"), b"qwen").unwrap();
+    let text = cli_status(&[]);
+    assert!(text.contains("tiny  [.oxqstq sibling, 4 bytes]"), "{text}");
+    assert!(!text.contains("accelerated"));
+    let live: Value = serde_json::from_str(&cli_status(&["--json"])).unwrap();
+    assert_eq!(
+        live["hardware"]["hexagon_v73"],
+        status["hardware"]["hexagon_v73"]
+    );
+    for row in live["installed"].as_array().unwrap() {
+        assert_eq!(row["stq_sidecar_extension"], "oxqstq");
+        assert_eq!(row["stq_sidecar_bytes"], 4);
+    }
     let integrations = get("integrations");
     let launch = |tool: &str| {
         let mut cmd = Command::new(OXE);
