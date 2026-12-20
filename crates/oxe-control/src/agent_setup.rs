@@ -112,14 +112,20 @@ struct Spec {
     add: Value,
 }
 fn specs(agent: Agent, o: &Options) -> Result<Vec<Spec>> {
+    specs_with_fast(agent, o, true)
+}
+
+fn specs_with_fast(agent: Agent, o: &Options, include_fast: bool) -> Result<Vec<Spec>> {
     let base = format!("http://{}", endpoint(&o.url)?);
     let api = format!("{base}/v1");
     let model = select(&[&o.model], Some(&o.model), None)?;
     let command = o.mcp_command.as_deref().unwrap_or("oxe");
     let mut server = json!({"command":command,"args":["mcp","--endpoint",base]});
-    let fast_model =
-        (!model.ends_with(":fast") && !model.ends_with(":turbo") && !model.ends_with(":strict"))
-            .then(|| format!("{model}:fast"));
+    let fast_model = (include_fast
+        && !model.ends_with(":fast")
+        && !model.ends_with(":turbo")
+        && !model.ends_with(":strict"))
+    .then(|| format!("{model}:fast"));
     let mut add = match agent {
         Agent::ClaudeCode => {
             json!({"env":{"ANTHROPIC_BASE_URL":base,"ANTHROPIC_API_KEY":"oxe-local","ANTHROPIC_MODEL":model}})
@@ -559,6 +565,36 @@ impl Transaction {
         Ok(self.report)
     }
 }
+fn normalize_spec(a: Agent, options: &Options, before: &str, spec: &mut Spec) -> Result<()> {
+    if a == Agent::Continue && empty_yaml(before) {
+        spec.add["name"] = json!("Local Config");
+        spec.add["version"] = json!("1.0.0");
+        spec.add["schema"] = json!("v1");
+    }
+    // Keep existing V1 providers in their native schema. New files use V2.
+    if a == Agent::Opencode {
+        let original = parse(before, false)?;
+        if original.get("provider").is_none()
+            && !original["mcp"]
+                .as_object()
+                .is_some_and(|m| !m.is_empty() && !m.contains_key("servers"))
+        {
+            let legacy = spec
+                .add
+                .as_object_mut()
+                .unwrap()
+                .remove("provider")
+                .unwrap();
+            let provider = &legacy["oxe"];
+            spec.add["providers"] = json!({"oxe":{"package":"aisdk:@ai-sdk/openai-compatible","name":"OXE","settings":provider["options"],"models":provider["models"]}});
+            if options.mcp {
+                spec.add["mcp"] = json!({"servers":spec.add["mcp"]});
+            }
+        }
+    }
+    Ok(())
+}
+
 fn prepare(dir: &Path, a: Agent, requested: Option<&Options>, remove: bool) -> Result<Transaction> {
     let path = marker(dir, a);
     let raw = read(&path)?;
@@ -601,29 +637,50 @@ fn prepare(dir: &Path, a: Agent, requested: Option<&Options>, remove: bool) -> R
         let before = snapshot
             .as_ref()
             .map_or(current, |s| s.originals[i].as_deref().unwrap_or_default());
-        if a == Agent::Continue && empty_yaml(before) {
-            spec.add["name"] = json!("Local Config");
-            spec.add["version"] = json!("1.0.0");
-            spec.add["schema"] = json!("v1");
-        }
-        // Keep existing V1 providers in their native schema. New files use V2.
-        if a == Agent::Opencode {
-            let original = parse(before, false)?;
-            if original.get("provider").is_none()
-                && !original["mcp"]
-                    .as_object()
-                    .is_some_and(|m| !m.is_empty() && !m.contains_key("servers"))
-            {
-                let legacy = spec
-                    .add
-                    .as_object_mut()
-                    .unwrap()
-                    .remove("provider")
-                    .unwrap();
-                let provider = &legacy["oxe"];
-                spec.add["providers"] = json!({"oxe":{"package":"aisdk:@ai-sdk/openai-compatible","name":"OXE","settings":provider["options"],"models":provider["models"]}});
-                if options.mcp {
-                    spec.add["mcp"] = json!({"servers":spec.add["mcp"]});
+        normalize_spec(a, &options, before, &mut spec)?;
+        if snapshot.is_some()
+            && matches!(a, Agent::Opencode | Agent::Continue)
+            && !current.is_empty()
+            && current != before
+        {
+            let matches_current = render(&spec, current, before, Action::Check).is_ok()
+                || (a == Agent::Continue
+                    && !current.contains('#')
+                    && parse(before, true)
+                        .ok()
+                        .and_then(|mut root| {
+                            edit(&mut root, &spec.add, &Value::Null, Action::Install).ok()?;
+                            serde_yaml_ng::to_string(&root).ok()
+                        })
+                        .as_deref()
+                        == Some(current));
+            if !matches_current {
+                if let Ok(mut legacy_files) = specs_with_fast(a, &options, false) {
+                    if let Some(mut legacy_spec) = legacy_files.drain(..).nth(i) {
+                        if normalize_spec(a, &options, before, &mut legacy_spec).is_ok() {
+                            let matches_legacy =
+                                render(&legacy_spec, current, before, Action::Check).is_ok()
+                                    || (a == Agent::Continue
+                                        && !current.contains('#')
+                                        && parse(before, true)
+                                            .ok()
+                                            .and_then(|mut root| {
+                                                edit(
+                                                    &mut root,
+                                                    &legacy_spec.add,
+                                                    &Value::Null,
+                                                    Action::Install,
+                                                )
+                                                .ok()?;
+                                                serde_yaml_ng::to_string(&root).ok()
+                                            })
+                                            .as_deref()
+                                            == Some(current));
+                            if matches_legacy {
+                                spec = legacy_spec;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1141,6 +1198,40 @@ mod tests {
             );
             let cont_s = specs(Agent::Continue, &suff_opts).unwrap().remove(0);
             assert_eq!(cont_s.add["models"].as_array().unwrap().len(), 1);
+        }
+    }
+
+    #[test]
+    fn legacy_single_model_opencode_and_continue_snapshots_check_and_uninstall_cleanly() {
+        for agent in [Agent::Opencode, Agent::Continue] {
+            let dir = tempfile::tempdir().unwrap();
+            let opts = Options {
+                model: "qwen4".into(),
+                ..Default::default()
+            };
+            let mut legacy = specs_with_fast(agent, &opts, false).unwrap().remove(0);
+            normalize_spec(agent, &opts, "", &mut legacy).unwrap();
+            let installed = render(&legacy, "", "", Action::Install).unwrap();
+            let target = dir.path().join(agent.path());
+            fs::create_dir_all(target.parent().unwrap()).unwrap();
+            fs::write(&target, &installed).unwrap();
+            let snap = Snapshot {
+                options: opts.clone(),
+                originals: vec![None],
+            };
+            let snap_path = marker(dir.path(), agent);
+            fs::create_dir_all(snap_path.parent().unwrap()).unwrap();
+            fs::write(&snap_path, serde_json::to_string(&snap).unwrap()).unwrap();
+
+            // Check succeeds without reporting a conflict.
+            let check_tx = prepare(dir.path(), agent, None, false).unwrap();
+            assert!(check_tx.updates.is_empty());
+
+            // Uninstall cleanly removes the legacy installation and snapshot.
+            let rm_tx = prepare(dir.path(), agent, None, true).unwrap();
+            rm_tx.commit().unwrap();
+            assert!(!target.exists());
+            assert!(!snap_path.exists());
         }
     }
 }

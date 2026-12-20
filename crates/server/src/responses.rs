@@ -58,6 +58,8 @@ pub fn codex_model_info(
         "description": description,
         "default_reasoning_level": "medium",
         "supported_reasoning_levels": [],
+        "default_reasoning_summary": "none",
+        "support_verbosity": false,
         "shell_type": "unified_exec",
         "visibility": "list",
         "supported_in_api": true,
@@ -66,6 +68,7 @@ pub fn codex_model_info(
         "service_tiers": service_tiers,
         "context_window": context_window,
         "effective_context_window_percent": 95,
+        "experimental_supported_tools": [],
         "input_modalities": ["text"],
         "truncation_policy": {"mode": "tokens", "limit": 10000},
     })
@@ -1763,5 +1766,39 @@ mod tests {
         assert_eq!(prep.chat_body["service_tier"], "priority");
         assert_eq!(prep.chat_body["oxe_fast"], false);
         assert_eq!(prep.chat_body["oxe_mode"], "strict");
+    }
+
+    #[test]
+    fn codex_model_info_satisfies_strict_codex_0177_schema() {
+        for (slug, mode, has_fast) in [
+            ("nemochonk-nano-95b", "strict", true),
+            ("nemochonk-nano-95b:fast", "fast", false),
+        ] {
+            let entry = codex_model_info(slug, mode, 65536, 0, has_fast);
+            let obj = entry.as_object().expect("ModelInfo must be a JSON object");
+            assert_eq!(obj["slug"].as_str(), Some(slug));
+            assert!(obj["display_name"].as_str().is_some());
+            assert!(obj["description"].as_str().is_some());
+            assert!(obj["default_reasoning_level"].as_str().is_some());
+            assert!(obj["supported_reasoning_levels"].is_array());
+            assert!(obj["default_reasoning_summary"].as_str().is_some());
+            assert_eq!(obj["support_verbosity"].as_bool(), Some(false));
+            assert_eq!(obj["shell_type"].as_str(), Some("unified_exec"));
+            assert_eq!(obj["visibility"].as_str(), Some("list"));
+            assert_eq!(obj["supported_in_api"].as_bool(), Some(true));
+            assert!(obj["priority"].as_i64().is_some());
+            assert_eq!(obj["context_window"].as_u64(), Some(65536));
+            assert_eq!(obj["effective_context_window_percent"].as_u64(), Some(95));
+            assert_eq!(
+                obj["experimental_supported_tools"].as_array().map(Vec::len),
+                Some(0)
+            );
+            assert!(obj["input_modalities"].is_array());
+            let trunc = obj["truncation_policy"]
+                .as_object()
+                .expect("truncation_policy object");
+            assert_eq!(trunc["mode"].as_str(), Some("tokens"));
+            assert!(trunc["limit"].as_u64().is_some());
+        }
     }
 }
