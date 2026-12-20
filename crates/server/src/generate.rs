@@ -3697,6 +3697,90 @@ impl<E: Engine> Worker<E> {
         Ok(g - n_cached)
     }
 
+    /// All choices are transient. No branch can become the next session's
+    /// continuation, including on cancellation or a partially completed batch.
+    pub(crate) fn generate_choices(
+        &mut self,
+        tok: &Tokenizer,
+        prompt: &[Token],
+        p: &GenParams,
+        n: usize,
+        enabled: bool,
+        counters: &crate::batch::quantum::Counters,
+    ) -> Result<Vec<GenResult>, GenError> {
+        use crate::batch::quantum;
+        use std::sync::atomic::Ordering;
+        quantum::admit(&self.engine, prompt.len(), p, n)?;
+        let params = quantum::params(p, n);
+        if !enabled || p.fast_mode != FastMode::Strict || p.verify {
+            return params
+                .iter()
+                .map(|p| self.generate(tok, prompt, p, &mut |_| true))
+                .collect();
+        }
+        let _qos = sched::CpuDmaLatencyGuard::acquire(sched::CpuDmaLatencyGuard::DEFAULT_US);
+        self.engine.prepare_request_mode(FastMode::Strict)?;
+        self.engine.admit_request(prompt.len(), p.n_predict)?;
+        self.engine.set_cancel(p.cancel.clone());
+        self.engine.set_fast_mode(FastMode::Strict);
+        self.engine.set_sam_scope(None);
+        let local = self.enter_ephemeral();
+        let result = (|| {
+            let first = self.gen_begin(prompt, &params[0])?;
+            if let Some(results) = quantum::try_batch(
+                self,
+                tok,
+                prompt,
+                &params,
+                &first.logits,
+                first.prompt_ms,
+                counters,
+            )? {
+                self.engine.finish_decode();
+                return Ok(results);
+            }
+            // Recurrent snapshots rewind in place, while attention KV for
+            // the prompt remains untouched by every appended suffix.
+            let snapshot = self.engine.snapshot()?;
+            let logits = first.logits.clone();
+            let mut first = Some(first);
+            let mut results = Vec::with_capacity(n);
+            for p in &params {
+                if p.cancelled() {
+                    return Err(GenError::Cancelled);
+                }
+                let mut run = if let Some(run) = first.take() {
+                    run
+                } else {
+                    self.engine.restore(&snapshot)?;
+                    self.cache.adopt(prompt, false);
+                    self.begin_decode(
+                        prompt,
+                        p,
+                        (Instant::now(), 0.),
+                        self.cache.stats.clone(),
+                        prompt.len(),
+                        Some(logits.clone()),
+                    )?
+                };
+                self.gen_steps(tok, p, &mut run, &mut |_| true, &mut || false)?;
+                results.push(self.gen_end(prompt, p, run)?);
+            }
+            Ok(results)
+        })();
+        self.engine.set_fast_mode(FastMode::Strict);
+        self.engine.set_cancel(None);
+        self.leave_ephemeral(local);
+        if result.is_ok() {
+            counters.requests.fetch_add(1, Ordering::Relaxed);
+            counters.branches.fetch_add(n, Ordering::Relaxed);
+            counters
+                .saved
+                .fetch_add((n - 1) * prompt.len(), Ordering::Relaxed);
+        }
+        result
+    }
+
     /// Run one generation. `on_partial` returns false to cancel (client went away).
     ///
     /// An engine error (a failed prefill, decode, checkpoint or state load) can leave the engine

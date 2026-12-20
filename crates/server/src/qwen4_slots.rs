@@ -668,6 +668,16 @@ mod continuous {
             .is_ok()
         }
 
+        fn fork_chats(&self, count: usize, _limit: usize) -> Result<Vec<Chat>> {
+            (0..count)
+                .map(|_| {
+                    let mut peer = self.new_chat()?;
+                    peer.ctx.copy_state_from(&self.ctx).map_err(EngineError)?;
+                    Ok(peer)
+                })
+                .collect()
+        }
+
         fn new_chat(&self) -> Result<Chat> {
             let experts = self
                 ._experts

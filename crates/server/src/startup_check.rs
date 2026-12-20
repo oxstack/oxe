@@ -467,6 +467,7 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_BATCH_CPU_QKV", Kind::Bool01),
     ("OXE_NPU_VERIFY_TILES", Kind::Bool01),
     ("OXE_HTTP_BATCH", Kind::Word(&["auto", "on", "off"])),
+    ("OXE_QUANTUM_FORK", Kind::Word(&["auto", "on", "off"])),
     ("OXE_BATCH_SPEC", Kind::Word(&["auto", "on", "off"])),
     ("OXE_HTTP_BATCH_US", Kind::Uint(0, 250)),
     ("OXE_BATCH_MAX_SEQS", Kind::Check(check_batch_max_seqs)),
@@ -718,6 +719,7 @@ fn check_one(name: &str, kind: Kind, v: &str) -> Result<serde_json::Value, Strin
             name,
             "OXE_NEMO_VTCM_DRAFTER"
                 | "OXE_NEMO_MTP_COARSE2"
+                | "OXE_QUANTUM_FORK"
                 | "OXE_QWEN4_VTCM_DRAFTER"
                 | "OXE_NEMO_ONLINE_DISTILL"
                 | "OXE_QWEN4_ONLINE_DISTILL"
@@ -1016,19 +1018,20 @@ fn stq_path_is_syntax_checked_without_opening_weights() {
 }
 
 #[test]
-fn nano_coarse2_mode() {
-    let key = "OXE_NEMO_MTP_COARSE2";
-    let check = |v: &str| check_env(&[(key.into(), v.into())]);
-    for mode in ["auto", "on", "off", " ON "] {
-        let report = check(mode);
-        assert!(report.errors.is_empty() && report.warnings.is_empty());
-        assert_eq!(
-            report.effective[key]["effective"],
-            mode.trim().to_ascii_lowercase()
-        );
-    }
-    for mode in ["", "1", "true", "yes"] {
-        assert_eq!(check(mode).errors.len(), 1);
+fn nano_coarse2_and_quantum_fork_modes() {
+    for key in ["OXE_NEMO_MTP_COARSE2", "OXE_QUANTUM_FORK"] {
+        let check = |v: &str| check_env(&[(key.into(), v.into())]);
+        for mode in ["auto", "on", "off", " ON "] {
+            let report = check(mode);
+            assert!(report.errors.is_empty() && report.warnings.is_empty());
+            assert_eq!(
+                report.effective[key]["effective"],
+                mode.trim().to_ascii_lowercase()
+            );
+        }
+        for mode in ["", "1", "true", "yes"] {
+            assert_eq!(check(mode).errors.len(), 1);
+        }
     }
 }
 
