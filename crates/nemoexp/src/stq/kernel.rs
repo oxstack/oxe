@@ -31,14 +31,16 @@ impl Rate {
 }
 
 #[cfg(all(
-    nemo_asm,
+    nemo_stq_asm,
     not(feature = "portable-stq"),
     target_arch = "aarch64",
-    target_os = "linux",
+    any(target_os = "linux", target_os = "macos"),
     target_endian = "little"
 ))]
 mod arm {
     // The projection uses the same block macro as the standalone tile.
+    #[cfg(target_os = "macos")]
+    std::arch::global_asm!(".set OXE_DARWIN, 1");
     std::arch::global_asm!(
         include_str!("../../csrc/oxe_stq_arm64.S"),
         include_str!("../../csrc/oxe_stq_rows_arm64.S"),
@@ -169,24 +171,24 @@ mod arm {
 #[cfg(all(
     test,
     target_arch = "aarch64",
-    target_os = "linux",
+    any(target_os = "linux", target_os = "macos"),
     target_endian = "little",
     not(feature = "portable-stq")
 ))]
 pub(super) fn uses_native_asm(m: usize) -> bool {
-    #[cfg(nemo_asm)]
+    #[cfg(nemo_stq_asm)]
     {
         (1..=8).contains(&m) && std::arch::is_aarch64_feature_detected!("dotprod")
     }
-    #[cfg(not(nemo_asm))]
+    #[cfg(not(nemo_stq_asm))]
     {
         let _ = m;
         false
     }
 }
 
-#[cfg(all(nemo_asm, not(feature = "portable-stq")))]
-pub(super) fn multiply<const M: usize>(
+#[cfg(all(nemo_stq_asm, not(feature = "portable-stq")))]
+pub(crate) fn multiply<const M: usize>(
     rate: Rate,
     w: &[u8],
     cols: usize,
@@ -197,7 +199,7 @@ pub(super) fn multiply<const M: usize>(
     multiply_with_stride::<M>(rate, w, cols, q, factors, dst, dst.len() / M)
 }
 
-#[cfg(all(nemo_asm, not(feature = "portable-stq")))]
+#[cfg(all(nemo_stq_asm, not(feature = "portable-stq")))]
 #[inline(always)]
 pub(super) fn multiply_with_stride<const M: usize>(
     rate: Rate,
@@ -240,7 +242,7 @@ pub(super) fn multiply_with_stride<const M: usize>(
     }
 }
 
-#[cfg(all(test, nemo_asm, not(feature = "portable-stq")))]
+#[cfg(all(test, nemo_stq_asm, not(feature = "portable-stq")))]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn test_mat_variant<const M: usize>(
     variant: usize,
@@ -275,7 +277,7 @@ pub(super) fn test_mat_variant<const M: usize>(
     }
 }
 
-#[cfg(all(test, nemo_asm, not(feature = "portable-stq")))]
+#[cfg(all(test, nemo_stq_asm, not(feature = "portable-stq")))]
 pub(super) fn test_rows_orig<const M: usize>(
     rate: Rate,
     w: &[u8],
@@ -343,10 +345,10 @@ pub fn dot(rate: Rate, w: &[u8], x: &[[i8; 32]], out: &mut [[i32; 4]]) {
     assert_eq!(x.len(), out.len());
     assert!((1..=8).contains(&x.len()));
     #[cfg(all(
-        nemo_asm,
+        nemo_stq_asm,
         not(feature = "portable-stq"),
         target_arch = "aarch64",
-        target_os = "linux",
+        any(target_os = "linux", target_os = "macos"),
         target_endian = "little"
     ))]
     if std::arch::is_aarch64_feature_detected!("dotprod") {
