@@ -329,6 +329,11 @@ pub trait Engine: Send + 'static {
     fn prefill_quiet(&mut self, tokens: &[u32]) -> Result<()> {
         self.prefill(tokens).map(|_| ())
     }
+    /// Hint the next contiguous prompt chunk (`next_tokens`) that will follow `current_tokens`
+    /// so engines with offloaded PLE tables can prefetch and pre-pack it across all layers.
+    fn hint_next_prefill_chunk(&mut self, _current_tokens: &[u32], _next_tokens: &[u32]) {}
+    /// Cancel any pending chunk lookahead and release temporary packed prefill buffers.
+    fn clear_prefill_lookahead(&mut self) {}
     /// F4: the request's cancel flag (None = no request running). An engine that can stop inside one prefill call
     /// (Flash) aborts it when the flag rises, rolls its state back to the call's start and returns an error whose
     /// text starts with [`CANCELLED_MARK`]; generate() then reports a cancel with engine and cache in step.

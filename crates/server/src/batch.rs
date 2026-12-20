@@ -1443,15 +1443,32 @@ fn admit_primary_slot<E: Engine>(
         // The queued cohort may share more messages beyond that image.
         let can_plan = untainted && (cache_n == 0 || cow.is_some()) && w.engine.n_past() == cache_n;
         let mut pos = cache_n;
-        for (end, last) in prefill_plan(cache_n, splits, n, step) {
+        let plan_steps: Vec<(usize, bool)> = prefill_plan(cache_n, splits, n, step).collect();
+        for (idx, &(end, last)) in plan_steps.iter().enumerate() {
             if req.gp.cancelled() {
+                w.engine.clear_prefill_lookahead();
                 return Err(GenError::Cancelled);
             }
             let seg = &req.prompt[pos..end];
+            if !last {
+                if let Some(&(next_end, _)) = plan_steps.get(idx + 1) {
+                    w.engine
+                        .hint_next_prefill_chunk(seg, &req.prompt[end..next_end]);
+                }
+            }
             let lg = if last {
-                Some(w.engine.prefill(seg)?.to_vec())
+                match w.engine.prefill(seg) {
+                    Ok(l) => Some(l.to_vec()),
+                    Err(e) => {
+                        w.engine.clear_prefill_lookahead();
+                        return Err(e.into());
+                    }
+                }
             } else {
-                w.engine.prefill_quiet(seg)?;
+                if let Err(e) = w.engine.prefill_quiet(seg) {
+                    w.engine.clear_prefill_lookahead();
+                    return Err(e.into());
+                }
                 None
             };
             w.cache.appended(seg);

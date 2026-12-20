@@ -3364,6 +3364,10 @@ pub(crate) unsafe fn stq_baseline(
 
 /// Empty means a single unpinned, blocking worker. Without a configured
 /// executor (e.g. OpenMP) there is no safe dedicated CPU to claim.
+pub fn spare_io_cpus(allowed: &[usize], compute: &[usize]) -> Vec<usize> {
+    expert_io_cpus(allowed, compute)
+}
+
 fn expert_io_cpus(allowed: &[usize], compute: &[usize]) -> Vec<usize> {
     if compute.is_empty() {
         return Vec::new();

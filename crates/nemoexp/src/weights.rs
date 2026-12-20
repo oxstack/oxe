@@ -66,6 +66,12 @@ fn identify(hash: &mut blake3::Hasher, path: &Path, file: &File) -> Result<()> {
     hash.update(&meta.mtime_nsec().to_le_bytes());
     Ok(())
 }
+pub(crate) fn sparse_w2_revision(dense: DenseQuantMode, s: Shape) -> bool {
+    !matches!(dense, DenseQuantMode::Bf16 | DenseQuantMode::Q8)
+        && s.d.is_multiple_of(128)
+        && (s.dense > 0 || s.hidden > 0)
+}
+
 pub(crate) struct Files {
     pub(crate) latin: Option<std::sync::Arc<tokenizer::latin::CompactVocab>>,
     mtp_q4: bool,
@@ -314,10 +320,13 @@ impl DenseQuantMode {
         match self {
             Self::Bf16 => Native,
             Self::Q8 => protected,
-            Self::AllQ4HeadQ5 => match key {
-                "output" => Q5Had,
-                _ => Rotated,
-            },
+            Self::AllQ4HeadQ5 => {
+                if key == "output" {
+                    Q5Had
+                } else {
+                    Rotated
+                }
+            }
             Self::Q4Had
             | Self::Q4HadAgg
             | Self::Q45Had
@@ -384,6 +393,8 @@ fn repack<T: Send>(
                     rows: n,
                     disk: None,
                     packed: Default::default(),
+                    q5_planes: None,
+                    q4_sparse: None,
                     policy: MatrixPolicy::Native,
                     data: read(t, source, n)?,
                     scales: scale
@@ -411,6 +422,8 @@ pub(crate) struct Matrix {
     pub(crate) policy: MatrixPolicy,
     disk: Option<Span>,
     pub(crate) packed: q8::Packed,
+    pub(crate) q5_planes: Option<crate::q5_planes::Q5Planes>,
+    pub(crate) q4_sparse: Option<crate::q4_sparse::Q4SparseCols>,
     kind: Kind,
     pub(crate) data: Vec<u8>,
     scales: Vec<u8>,
@@ -435,6 +448,9 @@ impl SubsetScratch {
 
 impl Matrix {
     pub fn supports_subset(&self) -> bool {
+        if self.q4_sparse.is_some() {
+            return false;
+        }
         matches!(self.policy, MatrixPolicy::Rotated | MatrixPolicy::Q5Had)
             || !self.packed.codes.is_empty()
     }
@@ -465,7 +481,11 @@ impl Matrix {
                 let offset = 4 * group;
                 match self.policy {
                     MatrixPolicy::Q5Had => {
-                        crate::q4::Inputs(input).tile::<true>(&self.data, offset, dst, &[])
+                        if let Some(planes) = &self.q5_planes {
+                            planes.tile_exact(input, offset, dst)
+                        } else {
+                            crate::q4::Inputs(input).tile::<true>(&self.data, offset, dst, &[])
+                        }
                     }
                     MatrixPolicy::Rotated => {
                         crate::q4::Inputs(input).tile::<false>(&self.data, offset, dst, &[])
@@ -901,7 +921,16 @@ impl Matrix {
                                 crate::q4::Inputs(lanes).tile::<false>(&self.data, row, target, &[])
                             }
                             MatrixPolicy::Q5Had => {
-                                crate::q4::Inputs(lanes).tile::<true>(&self.data, row, target, &[])
+                                if let Some(planes) = &self.q5_planes {
+                                    planes.tile_exact(lanes, row, target)
+                                } else {
+                                    crate::q4::Inputs(lanes).tile::<true>(
+                                        &self.data,
+                                        row,
+                                        target,
+                                        &[],
+                                    )
+                                }
                             }
                             _ => q8::QuantizedBatch(lanes).tile(&self.packed, row, target),
                         }
@@ -1069,7 +1098,9 @@ impl Matrix {
             if rows >= 4096 && input.rows.len() <= 32 && crate::metal::enabled() {
                 use crate::metal::Dense;
                 let w = match self.policy {
-                    MatrixPolicy::Rotated => Some(Dense::Q4(&self.data)),
+                    MatrixPolicy::Rotated if self.q4_sparse.is_none() => {
+                        Some(Dense::Q4(&self.data))
+                    }
                     MatrixPolicy::Q5Had => None,
                     _ if !self.packed.codes.is_empty() => Some(Dense::Q8(&self.packed)),
                     _ if self.kind == Kind::Half => Some(Dense::F16(&self.data)),
@@ -1099,6 +1130,35 @@ impl Matrix {
         self.project_cpu(input, rows, buffers)
     }
 
+    /// Exact `0-ULP` argmax for single-token greedy decode (uses `Q5Planes` `4+1` screen
+    /// when available on CPU; falls back to full `project` + `winner_row` otherwise).
+    pub(crate) fn argmax(
+        &self,
+        input: &q8::Shared<'_>,
+        rows: usize,
+        buffers: &mut Buffers,
+    ) -> Result<(u32, f32)> {
+        let rows = rows.min(self.rows);
+        if input.rows.len() == 1 {
+            if let Some(planes) = &self.q5_planes {
+                let ((id, score), _) = planes.argmax_m1(input.rotated(), rows, 64);
+                if !score.is_finite() {
+                    return Err("nonfinite Nano logits".into());
+                }
+                return Ok((id, score));
+            }
+        }
+        let mut y = self.project(input, rows, buffers);
+        let row = y.pop().unwrap_or_default();
+        if !crate::engine::finite_row(&row) {
+            return Err("nonfinite Nano logits".into());
+        }
+        let id = crate::engine::winner_row(&row);
+        let score = row.get(id as usize).copied().unwrap_or(0.0);
+        buffers.recycle(row);
+        Ok((id, score))
+    }
+
     pub(crate) fn project_cpu(
         &self,
         input: &q8::Shared<'_>,
@@ -1106,7 +1166,19 @@ impl Matrix {
         buffers: &mut Buffers,
     ) -> Batch {
         let x = input.rows;
+        if let Some(sparse) = &self.q4_sparse {
+            let mut out = sparse.apply(x);
+            if rows < self.rows {
+                for r in &mut out {
+                    r.truncate(rows);
+                }
+            }
+            return out;
+        }
         if self.policy == MatrixPolicy::Q5Had {
+            if let Some(planes) = &self.q5_planes {
+                return planes.project_exact(input.rotated(), rows, buffers);
+            }
             return crate::q4::project::<true>(input, &self.data, rows, buffers);
         }
         if self.policy == MatrixPolicy::Rotated {
@@ -1317,6 +1389,9 @@ impl Files {
             hash.update(&[crate::metal::compressed() as u8]);
         }
         hash.update(dense.name().as_bytes());
+        if sparse_w2_revision(dense, s) {
+            hash.update(b":w2-col-q4-v1");
+        }
         let policy = HmxPolicy::configured();
         let hmx_policy = policy.fingerprint(mixer_tile);
         #[cfg(feature = "npu-prefill")]
@@ -1545,6 +1620,8 @@ impl Files {
                     registration: Default::default(),
                     kind: t.kind,
                     packed: Default::default(),
+                    q5_planes: None,
+                    q4_sparse: None,
                     policy,
                     disk: disk.then(|| t.span.clone()),
                     data: if disk || matches!(policy, MatrixPolicy::Rotated | MatrixPolicy::Q5Had) {
@@ -1583,11 +1660,74 @@ impl Files {
                         m.scales = vec![];
                     }
                 }
+                let sparse_w2 = policy == MatrixPolicy::Rotated
+                    && matches!(key, "ffn_down" | "ffn_down_shexp")
+                    && r.is_multiple_of(128)
+                    && c > 0;
                 if policy == MatrixPolicy::Q5Had {
                     let stride = c / 32 * crate::q5::BYTES;
                     let mut data = vec![0; bytes];
                     repack(t, scale, rank, &m, &mut data, stride, crate::q5::pack_row)?;
                     m.data = data;
+                } else if sparse_w2 {
+                    let stride = crate::q4_sparse::Q4SparseCols::col_stride(r);
+                    let mut raw_bytes = t.span.read(false)?;
+                    let raw_scales = scale
+                        .map(|q| q.span.read(false))
+                        .transpose()?
+                        .unwrap_or_default();
+                    let src = Matrix {
+                        #[cfg(target_os = "macos")]
+                        registration: Default::default(),
+                        kind: t.kind,
+                        cols: c,
+                        rows: r,
+                        disk: None,
+                        packed: Default::default(),
+                        q5_planes: None,
+                        q4_sparse: None,
+                        policy: MatrixPolicy::Native,
+                        data: std::mem::take(&mut raw_bytes),
+                        scales: raw_scales,
+                    };
+                    let mut col_data = vec![0u8; c * stride];
+                    col_data
+                        .par_chunks_exact_mut(stride)
+                        .enumerate()
+                        .try_for_each_init(
+                            || vec![0.0f32; r],
+                            |col, (ci, dst)| {
+                                for (ri, slot) in col.iter_mut().enumerate().take(r) {
+                                    let base = ri * c + ci;
+                                    *slot = match src.kind {
+                                        Kind::Bfloat => bf16::from_le_bytes([
+                                            src.data[base * 2],
+                                            src.data[base * 2 + 1],
+                                        ])
+                                        .to_f32(),
+                                        Kind::Half => f16::from_le_bytes([
+                                            src.data[base * 2],
+                                            src.data[base * 2 + 1],
+                                        ])
+                                        .to_f32(),
+                                        Kind::Float => f32::from_le_bytes(
+                                            src.data[base * 4..][..4].try_into().unwrap(),
+                                        ),
+                                        Kind::Fp8 => crate::fp8_e4m3::dequant(
+                                            src.data[base],
+                                            src.scales[base / 32],
+                                        ),
+                                        _ => unreachable!(),
+                                    };
+                                }
+                                crate::q4_sparse::Q4SparseCols::pack_column(col, dst)
+                            },
+                        )?;
+                    m.q4_sparse = Some(crate::q4_sparse::Q4SparseCols {
+                        rows: r,
+                        cols: c,
+                        data: col_data,
+                    });
                 } else if policy == MatrixPolicy::Rotated {
                     let stride = c / 32 * crate::q4::BYTES;
                     let mut data = vec![0; bytes];
@@ -1617,8 +1757,18 @@ impl Files {
                     m.rows = map.ids().len().next_multiple_of(4);
                 }
                 match policy {
-                    MatrixPolicy::Rotated => crate::q4::interleave(&mut m.data, c),
-                    MatrixPolicy::Q5Had => crate::q5::interleave(&mut m.data, c),
+                    MatrixPolicy::Rotated if m.q4_sparse.is_none() => {
+                        crate::q4::interleave(&mut m.data, c)
+                    }
+                    MatrixPolicy::Q5Had => {
+                        crate::q5::interleave(&mut m.data, c);
+                        if key == "output" && m.rows.is_multiple_of(4) && c.is_multiple_of(32) {
+                            m.q5_planes = Some(crate::q5_planes::Q5Planes::from_interleaved_q5(
+                                &m.data, m.rows, c,
+                            ));
+                            m.data = vec![];
+                        }
+                    }
                     _ => {}
                 }
                 if vector {
@@ -1995,6 +2145,8 @@ pub(crate) fn bench_matrix(rows: usize, cols: usize) -> Matrix {
         policy: MatrixPolicy::Native,
         disk: None,
         packed,
+        q5_planes: None,
+        q4_sparse: None,
         kind: Kind::Bfloat,
         data: vec![],
         scales: vec![],
@@ -2010,6 +2162,8 @@ pub(crate) fn bench_decay(rows: usize, cols: usize) -> Matrix {
         policy: MatrixPolicy::Native,
         disk: None,
         packed: Default::default(),
+        q5_planes: None,
+        q4_sparse: None,
         kind: Kind::Bfloat,
         data: vec![0x3a; rows * cols * 2],
         scales: vec![],
@@ -2420,4 +2574,17 @@ fn compact_router_bits_across_verify_widths() {
             assert_eq!(project(&m), project(&expanded));
         }
     }
+}
+
+#[test]
+fn sparse_w2_revision_versions_plan_fingerprint() {
+    let mut s = NANO;
+    s.d = 3072;
+    assert!(sparse_w2_revision(DenseQuantMode::Q4Had, s));
+    assert!(sparse_w2_revision(DenseQuantMode::Q45HadV, s));
+    assert!(sparse_w2_revision(DenseQuantMode::AllQ4HeadQ5, s));
+    assert!(!sparse_w2_revision(DenseQuantMode::Bf16, s));
+    assert!(!sparse_w2_revision(DenseQuantMode::Q8, s));
+    s.d = 32;
+    assert!(!sparse_w2_revision(DenseQuantMode::Q4Had, s));
 }
