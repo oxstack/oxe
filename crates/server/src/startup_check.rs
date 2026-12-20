@@ -439,6 +439,7 @@ const KNOWN: &[(&str, Kind)] = &[
         "OXE_QWEN4_PLE_PERSIST_CACHE_MB",
         Kind::Uint(0, u32::MAX as u64),
     ),
+    ("OXE_QWEN4_PLE_PACKED", Kind::Word(&["auto", "on", "off"])),
     ("OXE_METAL_QWEN_PLE", Kind::Bool01),
     ("OXE_METAL_STEP_PROFILE", Kind::Bool01),
     ("OXE_METAL_HEAD_AUDIT", Kind::Bool01),

@@ -3138,6 +3138,8 @@ pub struct Qwen4Engine {
     // After a RAM rewind the context owns the authoritative token rows.
     // Index them only on the first verifier call, after prompt logits.
     pending_history: bool,
+    pending_next_prefill: Option<Vec<u32>>,
+    ple_lookahead_used: bool,
     lookup: PromptLookup,
     spec_lbuf: Vec<f32>,
     spec_hbuf: Vec<f32>,
@@ -3738,6 +3740,22 @@ impl Qwen4Engine {
         };
         eprintln!("qwen4: threads(dec,verify,prefill)=({threads},{threads_batch},{threads_batch}) compute_cpus={:?} dflash2_cpus={:?}",
             ctx.executor_cpus(), dflash2.as_ref().map_or(&[][..], |df| df.pool.cpus()));
+        #[cfg(target_os = "linux")]
+        {
+            let mut reserved = ctx.executor_cpus().to_vec();
+            if let Some(df) = &dflash2 {
+                for &c in df.pool.cpus() {
+                    if !reserved.contains(&c) {
+                        reserved.push(c);
+                    }
+                }
+            }
+            let spare =
+                qwen4exp::qwen4_experts::spare_io_cpus(&sched::online_allowed_cpus(), &reserved);
+            if !spare.is_empty() && model.set_ple_io_cpus(&spare) {
+                eprintln!("qwen4-ple: pinned oxe-ple-io worker to spare io_cpus={spare:?}");
+            }
+        }
         let experts = if cfg!(target_arch = "aarch64") {
             match Self::open_experts(
                 &mut ctx,
@@ -3933,6 +3951,8 @@ impl Qwen4Engine {
             _npu: npu,
             _gpu: gpu,
             _model: model,
+            pending_next_prefill: None,
+            ple_lookahead_used: false,
             context,
             threads,
             threads_verify: threads_batch,
@@ -4306,16 +4326,47 @@ impl Qwen4Engine {
                 ..options
             });
         }
-        let passes = graph_passes(tokens, self.npu_active());
+        let next_hint = self.pending_next_prefill.take();
+        let npu = self.npu_active();
+        let passes: Vec<&[u32]> = graph_passes(tokens, npu).collect();
         let count = passes.len();
-        let result = passes.enumerate().try_for_each(|(index, pass)| {
-            let last = index + 1 == count;
-            self.prefill_pass(
-                pass,
-                quiet || !last,
-                if last { winner.take() } else { None },
-            )
-        });
+        let ple_on = self._model.ple_lookahead_enabled();
+        let result = passes
+            .iter()
+            .copied()
+            .enumerate()
+            .try_for_each(|(index, pass)| {
+                let last = index + 1 == count;
+                if ple_on {
+                    let next_slice = if !last {
+                        Some(passes[index + 1])
+                    } else {
+                        next_hint
+                            .as_deref()
+                            .and_then(|s| graph_passes(s, npu).next())
+                    };
+                    if let Some(next_toks) = next_slice {
+                        if !next_toks.is_empty()
+                            && next_toks.iter().all(|&t| (t as usize) < self.n_vocab())
+                        {
+                            let cur_i32: Vec<i32> = pass.iter().map(|&t| t as i32).collect();
+                            let next_i32: Vec<i32> = next_toks.iter().map(|&t| t as i32).collect();
+                            if self.ctx.arm_ple_lookahead(&cur_i32, &next_i32) == 0 {
+                                self.ple_lookahead_used = true;
+                            }
+                        }
+                    }
+                }
+                self.prefill_pass(
+                    pass,
+                    quiet || !last,
+                    if last { winner.take() } else { None },
+                )
+            });
+        if (result.is_err() || (!quiet && next_hint.is_none())) && self.ple_lookahead_used {
+            self.ctx.release_ple_packed();
+            self.ple_lookahead_used = false;
+        }
         if let Some(options) = profile {
             self.ctx.set_options(&options);
             eprintln!(
@@ -7372,6 +7423,11 @@ impl Engine for Qwen4Engine {
         }
     }
     fn reset(&mut self) {
+        self.pending_next_prefill = None;
+        if self.ple_lookahead_used {
+            self.ctx.release_ple_packed();
+            self.ple_lookahead_used = false;
+        }
         self.ladder.truncate(0);
         if let Some(d) = &mut self.vdraft {
             d.reset();
@@ -7541,7 +7597,32 @@ impl Engine for Qwen4Engine {
         self.extent = None;
         self.prefill_inner(tokens, true, None)
     }
+    fn hint_next_prefill_chunk(&mut self, _current_tokens: &[u32], next_tokens: &[u32]) {
+        if !self._model.ple_lookahead_enabled()
+            || next_tokens.is_empty()
+            || next_tokens.iter().any(|&t| t as usize >= self.n_vocab())
+        {
+            self.pending_next_prefill = None;
+            return;
+        }
+        let first_pass = graph_passes(next_tokens, self.npu_active())
+            .next()
+            .unwrap_or(next_tokens);
+        self.pending_next_prefill = Some(first_pass.to_vec());
+    }
+    fn clear_prefill_lookahead(&mut self) {
+        self.pending_next_prefill = None;
+        if self.ple_lookahead_used {
+            self.ctx.release_ple_packed();
+            self.ple_lookahead_used = false;
+        }
+    }
     fn on_idle(&mut self) {
+        self.pending_next_prefill = None;
+        if self.ple_lookahead_used {
+            self.ctx.release_ple_packed();
+            self.ple_lookahead_used = false;
+        }
         if let Err(err) = self.materialize_logits() {
             eprintln!("qwen4: skipping idle eviction, could not copy logits: {err}");
             return;

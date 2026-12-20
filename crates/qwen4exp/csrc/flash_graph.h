@@ -304,11 +304,31 @@ void fg_ctx_set_gpu_mm_fn(fg_ctx * c, fg_npu_mm_fn fn, void * userdata, int min_
 // FG_PLE_LAUNCH: called before Layer 0 on all graph threads (acts on ith == 0) to submit async reads.
 // FG_PLE_WAIT: called at Layer 1 on all graph threads before parallel dequant; sets *raw_out to
 //   contiguous raw quantized rows [n_rows * row_bytes], valid until the next FG_PLE_LAUNCH.
-// Non-zero return from either phase falls back to reading per_layer_token_embd via mmap.
-enum { FG_PLE_LAUNCH = 0, FG_PLE_WAIT = 1 };
+// FG_PLE_WAIT_PACKED: called at Layer 1 before FG_PLE_WAIT; returns 0 with *raw_out pointing to
+//   contiguous pre-dequantized FP32 [n_rows * ne0] rows, 1 if valid but not packed (call FG_PLE_WAIT),
+//   or <0 on error (fallback to mmap).
+// FG_PLE_ARM_LOOKAHEAD: stage chunk N+1 rows to prefetch and pack while chunk N runs all 40 layers.
+// FG_PLE_CANCEL_LOOKAHEAD: cancel any queued or in-flight lookahead batch.
+// FG_PLE_RELEASE_PACKED: cancel lookahead and release temporary packed FP32 buffers.
+// Non-zero return from launch/wait falls back to reading per_layer_token_embd via mmap.
+enum {
+    FG_PLE_LAUNCH = 0,
+    FG_PLE_WAIT = 1,
+    FG_PLE_WAIT_PACKED = 2,
+    FG_PLE_ARM_LOOKAHEAD = 3,
+    FG_PLE_CANCEL_LOOKAHEAD = 4,
+    FG_PLE_RELEASE_PACKED = 5,
+};
 typedef int (*fg_ple_io_fn)(int phase, const int32_t * rows, int64_t n_rows,
                             const uint8_t ** raw_out, int ith, int nth, void * userdata);
 void fg_model_set_ple_fn(fg_model * m, fg_ple_io_fn fn, void * userdata);
+int fg_ple_dequant_rows(int32_t ggml_ty, int64_t ne0, const uint8_t * src, float * dst, int64_t n_rows);
+int fg_compute_ple_rows_seq(const fg_model * m, const int32_t * hist, int n_hist,
+                            const int32_t * tokens, int n_tokens, int32_t * rows_out);
+int fg_ctx_arm_ple_lookahead(fg_ctx * c, const int32_t * cur_tokens, int n_cur,
+                             const int32_t * next_tokens, int n_next);
+void fg_ctx_cancel_ple_lookahead(fg_ctx * c);
+void fg_ctx_release_ple_packed(fg_ctx * c);
 
 // Model-free parity tests for PLE dilated conv1d + SiLU and async PLE gather vs ggml_get_rows.
 int fg_selftest_ple_conv(int nth);
