@@ -205,7 +205,20 @@ static inline void oxn_hc_scale_silu_vecs(uint16_t * restrict buf, uint32_t n_ve
 static inline void oxn_hc_swiglu_inplace_vecs(uint16_t * restrict gate_io,
                                               const uint16_t * restrict up,
                                               uint32_t n_vecs) {
-    oxn_moe_swiglu_vecs(gate_io, gate_io, up, n_vecs);
+    for (uint32_t i = 0; i < n_vecs; i++) {
+        HVX_Vector vg     = hvx_vmem(gate_io + (size_t)i * 64u);
+        HVX_Vector vu     = hvx_vmem(up      + (size_t)i * 64u);
+        HVX_VectorPair pg = hvx_vec_f16_to_f32_shuff(vg);
+        HVX_VectorPair pu = hvx_vec_f16_to_f32_shuff(vu);
+        HVX_Vector g_lo   = Q6_V_lo_W(pg);
+        HVX_Vector g_hi   = Q6_V_hi_W(pg);
+        HVX_VectorPair s  = oxn_hc_sigmoid_pair_f32(g_lo, g_hi);
+        HVX_Vector sl_lo  = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(g_lo, Q6_V_lo_W(s)));
+        HVX_Vector sl_hi  = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(g_hi, Q6_V_hi_W(s)));
+        HVX_Vector lo     = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(sl_lo, Q6_V_lo_W(pu)));
+        HVX_Vector hi     = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(sl_hi, Q6_V_hi_W(pu)));
+        hvx_vmem(gate_io + (size_t)i * 64u) = hvx_vec_f32_to_f16_shuff(lo, hi);
+    }
 }
 
 /* Lane-aligned 4-stream HC pre-gated mix for one 32x32 tile (16 HVX vectors):
