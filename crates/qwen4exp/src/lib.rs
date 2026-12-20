@@ -76,3 +76,4 @@ pub fn ggml_prod_cpu_sha256() -> &'static str {
         cli::die("the production Flash ggml archive is only available on aarch64")
     }
 }
+pub mod xray;
