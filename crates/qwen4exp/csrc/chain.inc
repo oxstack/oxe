@@ -260,11 +260,13 @@ static int run_step(fg_ctx *c,const int32_t *tokens,unsigned rows,unsigned base,
     // Sampled top-k also uses argmax_out. Greedy replay can still
     // materialize any row, so the sparse head is a shadow check only.
     static const bool audit=metal_option(std::getenv("OXE_METAL_HEAD_AUDIT"))=="1";
+    static const bool early=metal_option(std::getenv("OXE_METAL_HEAD_EARLY_STOP"))=="1";
+    bool greedy=c->strictGreedy && !c->fused_am.sample_k && ext &&
+                ext->argmax_out && !ext->logits_all && ext->vmode==1;
     StepIn in={base,rows,tokens,input.data(),
                m.hc_head_norm,m.hc_head_down,m.hc_head_up,m.output,profile ? (ggml_time_us()-before)*.001 : -1.,
                ext ? ext->tree_parent : nullptr,gpu,pleRows,c->forceOwnedKv,
-               audit && c->strictGreedy && !c->fused_am.sample_k && ext &&
-               ext->argmax_out && !ext->logits_all && ext->vmode==1};
+               audit && greedy,early && greedy && !audit && !profile && rows>=4};
     StepOut out{};
     // Before submission the CPU graph can resume from the last accepted
     // bank. A failed command may have written KV, so fail closed after commit.
@@ -281,9 +283,17 @@ static int run_step(fg_ctx *c,const int32_t *tokens,unsigned rows,unsigned base,
     c->fused_am.logits_skipped=c->fused_am.active=c->fused_am.done=false;
     c->last_verify_logits=out.logits;
     c->last_verify_n=rows;
+    c->skipped_head=((1u<<rows)-1) & ~out.evaluated;
+    if(early && greedy)
+        fprintf(stderr,"metal_verify rows=%u skipped=%d\n",rows,__builtin_popcount(c->skipped_head));
     if(ext && ext->h_all) memcpy(ext->h_all,out.hidden,rows*8192*4);
     if(ext && ext->argmax_out) {
         for(unsigned t=0;t<rows;++t) {
+            if(c->skipped_head & (1u<<t)) {
+                ext->argmax_out[t]=-1;
+                c->fused_am.max_val[t]=c->fused_am.cand_val[t]=c->fused_am.second_val[t]=-INFINITY;
+                continue;
+            }
             int id=out.winners[t];
             if(id<0 || id>=N_VOCAB) return -3;
             ext->argmax_out[t]=id;

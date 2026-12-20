@@ -1092,6 +1092,18 @@ impl GraphModel {
         }
     }
 
+    pub fn save_ple_cache(&self) {
+        if let Some(ple) = &self._ple_io {
+            ple.save_snapshot();
+        }
+    }
+
+    pub fn report_ple_cache(&self) {
+        if let Some(ple) = &self._ple_io {
+            ple.report_cache();
+        }
+    }
+
     pub fn ple_stats(&self) -> Option<crate::ple_io::PleStats> {
         self._ple_io.as_ref().map(|p| p.stats())
     }

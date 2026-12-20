@@ -716,6 +716,7 @@ struct fg_ctx {
     double mtp_stats[4] = {};  // verify calls, verify rows, per-column matmul fallbacks, head passes
     const float * last_verify_logits = nullptr;
     int last_verify_n = 0;
+    uint32_t skipped_head = 0;
     Qwen4AttnShared * qwen4_attn = nullptr;
     fg_npu_mm_fn npu_mm_fn = nullptr;
     void * npu_mm_ud = nullptr;
@@ -17722,6 +17723,7 @@ static int fg_decode_impl(fg_ctx * c, const int32_t * tokens, int n_tokens, int 
         ple_heap.resize(n_ple_rows);
         ple_pre_rows = ple_heap.data();
     }
+    c->skipped_head=0;
     fg_compute_ple_rows(m, *c, tokens, n_tokens, p0, is_tree, ple_pre_rows);
 #ifdef __APPLE__
     c->stepVerify=false;
