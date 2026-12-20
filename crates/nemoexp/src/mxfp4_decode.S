@@ -189,8 +189,8 @@ OXE_FUNC_END(nemo_mx_down)
 // up1 tables. Other blocks take the full FP32 scale path before joining
 // the same ordered multiply/add sequence.
 .macro weights8 table
-    and v25.16b, v24.16b, v31.16b
-    ushr v24.16b, v24.16b, #4
+    and v25.16b, v27.16b, v31.16b
+    ushr v24.16b, v27.16b, #4
     tbl v25.16b, {\table\().16b}, v25.16b
     tbl v24.16b, {\table\().16b}, v24.16b
     expand_half v25, shll, 8b, v16, v17, v26
@@ -238,20 +238,26 @@ OXE_SYM(nemo_mxfp4_up8):
     movi v6.4s, #0
     movi v7.4s, #0
     mov w14, #0x200000
-2:
     ldrb w12, [x0], #1
-    ldr q24, [x0], #16
+    ldr q27, [x0], #16
+2:
     sub w13, w12, #114
     cmp w13, #14
     b.hi 3f
     ldr q28, [x16, x13, lsl #4]
     weights8 v28
 4:
+    // Stage the next exponent and codes while v16-v23 hold this block.
+    // tokens8 leaves NZCV intact for the back edge. Never read past K.
+    subs x2, x2, #1
+    b.eq 5f
+    ldrb w12, [x0], #1
+    ldr q27, [x0], #16
+5:
     tokens8 v16, v17
     tokens8 v18, v19
     tokens8 v20, v21
     tokens8 v22, v23
-    subs x2, x2, #1
     b.ne 2b
     faddp v0.4s, v0.4s, v1.4s
     faddp v2.4s, v2.4s, v3.4s
