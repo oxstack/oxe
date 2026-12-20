@@ -1222,6 +1222,8 @@ pub(crate) fn replay(
         if deltas.is_empty() {
             continue;
         }
+        #[cfg(not(feature = "npu-prefill"))]
+        let _ = b;
         #[cfg(feature = "npu-prefill")]
         if let Some(layer) = hmx.and_then(|rt| crate::hmx::Layer(rt, b).for_gdp(s)) {
             state.decode_hvx(
