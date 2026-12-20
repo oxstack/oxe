@@ -53,6 +53,17 @@ pub(crate) struct Stats {
     pub prefill_misses: u64,
     pub distinct_cold_experts: u64,
     pub decode_misses: u64,
+    pub draft_resident: Option<usize>,
+    pub draft_raw: bool,
+    pub miss_budget: Option<usize>,
+    pub verify_time: Duration,
+    pub draft_time: Duration,
+    pub mtp_draft_resident_hits: u64,
+    pub mtp_draft_cold_skipped: u64,
+    pub miss_gate_checks: u64,
+    pub miss_gate_truncations: u64,
+    pub miss_gate_lanes_dropped: u64,
+    pub miss_gate_cold_reads_saved: u64,
     pub mtp_misses: u64,
     pub zeros: u64,
     pub activations: u64,
@@ -103,6 +114,7 @@ impl Stats {
 }
 impl std::fmt::Display for Stats {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "mtp_draft_resident_hits={} mtp_draft_cold_skipped={} miss_gate_checks={} miss_gate_truncations={} miss_gate_lanes_dropped={} miss_gate_cold_reads_saved={} draft_ms={:.3} verify_ms={:.3} ", self.mtp_draft_resident_hits,self.mtp_draft_cold_skipped,self.miss_gate_checks,self.miss_gate_truncations,self.miss_gate_lanes_dropped,self.miss_gate_cold_reads_saved, self.draft_time.as_secs_f64()*1000., self.verify_time.as_secs_f64()*1000.)?;
         write!(f, "verify_bursts={} verify_rows_total={} verify_unique_experts_total={} verify_cold_misses_total={} mtp_draft_vocab_rows={} ",
             self.verify_bursts,self.verify_rows_total,self.verify_unique_experts_total,self.verify_cold_misses_total,self.mtp_draft_vocab_rows)?;
         for (i, [n, u, m]) in self.verify_by_width.iter().enumerate() {

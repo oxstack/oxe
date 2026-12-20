@@ -640,6 +640,20 @@ impl NemoSession {
                 moe_outputs: None,
                 gdp_buffers: Default::default(),
                 stats: crate::stats::Stats {
+                    draft_resident: std::env::var("OXE_NEMO_DRAFT_RESIDENT_K")
+                        .ok()
+                        .and_then(|v| v.parse().ok())
+                        .filter(|&k| k <= 10),
+                    draft_raw: std::env::var("OXE_NEMO_DRAFT_RAW").as_deref() == Ok("1"),
+                    miss_budget: match std::env::var("OXE_NEMO_MISS_GATE").as_deref() {
+                        Ok("on" | "auto") => Some(
+                            std::env::var("OXE_NEMO_MISS_GATE_MAX_COLD")
+                                .ok()
+                                .and_then(|v| v.parse().ok())
+                                .unwrap_or(2),
+                        ),
+                        _ => None,
+                    },
                     trace: route_path.as_ref().map(|_| Vec::new()),
                     detail: std::env::var("OXE_NEMO_STATS").as_deref() != Ok("0"),
                     ..Default::default()
@@ -961,6 +975,9 @@ impl NemoSession {
         self.graph.stats = crate::stats::Stats {
             trace: self.route_path.as_ref().map(|_| Vec::new()),
             detail: self.graph.stats.detail,
+            draft_resident: self.graph.stats.draft_resident,
+            draft_raw: self.graph.stats.draft_raw,
+            miss_budget: self.graph.stats.miss_budget,
             ..Default::default()
         }
     }
@@ -1784,8 +1801,10 @@ impl NemoSession {
                                 && self.control.worth_verifying(i, survival)
                         }
                     };
+                    let elapsed = paid.elapsed();
+                    self.graph.stats.draft_time += elapsed;
                     self.control
-                        .attempt(i, paid.elapsed().as_secs_f64() * 1000., passed);
+                        .attempt(i, elapsed.as_secs_f64() * 1000., passed);
                     self.graph.stats.attempted[i] += 1;
                     self.graph.stats.vetoed[i] += u64::from(!passed);
                     if !passed {
@@ -1876,6 +1895,22 @@ impl NemoSession {
                 TrunkMode::Decode,
             )
             .and_then(|h| {
+                // The first MoE runs before the first DSA append. Only blocks
+                // 0..3 have advanced beyond the gated prefix. Replay those GDP
+                // journals from the immutable bank even on full acceptance.
+                if h.len() < t.len() {
+                    t.truncate(h.len());
+                    self.truncate(base + t.len());
+                    replay(
+                        &self.graph.shared.plan,
+                        self.graph.s,
+                        &mut self.scratch[..3],
+                        &self.bank,
+                        &journal,
+                        &mut self.graph.gdp_buffers,
+                        0..t.len(),
+                    );
+                }
                 let rows =
                     self.project_head(&h, false, if self.early_drop { &t[1..] } else { &[] })?;
                 crate::graph::check_cancel(self.graph.cancel.as_deref())?;
@@ -1894,6 +1929,7 @@ impl NemoSession {
             trace.extend_from_slice(&h);
         }
         let stats = &mut self.graph.stats;
+        let mtp = mtp.min(t.len() - 1);
         stats.record_verify(t.len(), union, stats.decode_misses - misses);
         let mut rejected = None;
         let keep = 1 + t[1..]
@@ -1909,7 +1945,9 @@ impl NemoSession {
                 }
             })
             .count();
-        let verify_ms = verify_start.elapsed().as_secs_f64() * 1000.;
+        let elapsed = verify_start.elapsed();
+        self.graph.stats.verify_time += elapsed;
+        let verify_ms = elapsed.as_secs_f64() * 1000.;
         self.counts.0 += (t.len() - 1) as u64;
         self.counts.1 += (keep - 1) as u64;
         if copy.is_empty() {
