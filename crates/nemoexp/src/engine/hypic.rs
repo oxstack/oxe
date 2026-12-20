@@ -30,7 +30,7 @@ impl NemoSession {
             || !self.tokens.starts_with(&seam.tokens)
             || prompt.get(cut..) != self.tokens.get(cut..n)
             || seam.fingerprint != shared.plan.fingerprint
-            || seam.kv_fp8 != shared.kv_fp8
+            || seam.kv_mode != shared.kv_mode
             || (end.is_none() && (self.tokens.len() != n || self.window.is_some()))
             || end.is_some_and(|s| s.tokens.len() != n || !self.tokens.starts_with(&s.tokens))
             || !shared.session_fits(0)
