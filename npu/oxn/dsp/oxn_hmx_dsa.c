@@ -629,7 +629,7 @@ static __attribute__((noinline)) void dsa_topk_search_hi16(
                 : "+r"(kp), "=&v"(k0), "=&v"(k1), "+v"(vc1), "+v"(vc2), "+v"(vc3)
                 : "r"(cnt), "v"(vp1), "v"(vp2), "v"(vp3), "v"(v_one)
                 : "v10", "v11", "v12", "v13", "v14", "v15",
-                  "q0", "q1", "q2", "q3", "lc0", "sa0");
+                  "q0", "q1", "q2", "q3", "lc0", "sa0", "memory");
             vc1 = Q6_Vh_vadd_VhVh(vc1, Q6_V_vand_QV(Q6_Q_vcmp_gt_VhVh(k0, vp1), v_one));
             vc2 = Q6_Vh_vadd_VhVh(vc2, Q6_V_vand_QV(Q6_Q_vcmp_gt_VhVh(k0, vp2), v_one));
             vc3 = Q6_Vh_vadd_VhVh(vc3, Q6_V_vand_QV(Q6_Q_vcmp_gt_VhVh(k0, vp3), v_one));
@@ -857,7 +857,7 @@ static __attribute__((noinline)) void dsa_topk_resolve_bucket(
             : "+v"(vc1), "+v"(vc2), "+v"(vc3), "+r"(hq),
               "=&r"(qi_h), "=&r"(hm), "=&r"(ptr)
             : "r"(eb), "v"(vp1), "v"(vp2), "v"(vp3), "v"(v_one_h)
-            : "v8", "v9", "v12", "v13", "v14", "v15", "q0", "q1", "q2", "q3", "p0");
+            : "v8", "v9", "v12", "v13", "v14", "v15", "q0", "q1", "q2", "q3", "p0", "memory");
         const uint32_t c1 = n_gt_hi + dsa_hsum_u16_64(vc1);
         const uint32_t c2 = n_gt_hi + dsa_hsum_u16_64(vc2);
         const uint32_t c3 = n_gt_hi + dsa_hsum_u16_64(vc3);
