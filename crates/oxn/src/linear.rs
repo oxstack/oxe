@@ -585,6 +585,18 @@ impl NpuCtx {
             .dsa(0, params)
     }
 
+    /// Execute `OXN_OP_NEMO_MXFP4_MOE = 27` on session 0.
+    pub fn nemo_mxfp4_moe(
+        &mut self,
+        args: &crate::NemoMxfp4Args,
+    ) -> Result<crate::GemmStats, String> {
+        self.backend
+            .get_mut()
+            .map_err(|_| "npu: poisoned backend")?
+            .be
+            .nemo_mxfp4_moe(0, args)
+    }
+
     /// Acquired VTCM capacity reported by the backend.
     pub fn vtcm_bytes(&mut self) -> Result<u32, String> {
         Ok(self

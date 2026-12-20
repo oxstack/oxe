@@ -681,7 +681,7 @@ impl NemoSession {
                 coarse,
             )?
             .min(max_depth.max(1)),
-            prefix_enabled: std::env::var("OXE_NEMO_GDP_PREFIX").as_deref() == Ok("1"),
+            prefix_enabled: std::env::var("OXE_NEMO_GDP_PREFIX").as_deref() != Ok("0"),
             ctx,
             grow,
             batch: prefill_batch(),
@@ -781,10 +781,11 @@ impl NemoSession {
                 moe_outputs: None,
                 gdp_buffers: Default::default(),
                 stats: crate::stats::Stats {
-                    draft_resident: std::env::var("OXE_NEMO_DRAFT_RESIDENT_K")
-                        .ok()
-                        .and_then(|v| v.parse().ok())
-                        .filter(|&k| k <= 10),
+                    draft_resident: match std::env::var("OXE_NEMO_DRAFT_RESIDENT_K") {
+                        Err(std::env::VarError::NotPresent) => Some(4),
+                        Ok(v) => v.parse().ok().filter(|k| (1..=10).contains(k)),
+                        _ => None,
+                    },
                     draft_raw: std::env::var("OXE_NEMO_DRAFT_RAW").as_deref() == Ok("1"),
                     miss_budget: match std::env::var("OXE_NEMO_MISS_GATE").as_deref() {
                         Ok("on" | "auto") => Some(
@@ -816,7 +817,7 @@ impl NemoSession {
             scratch: vec![Gdp::default(); 40],
             logits: Default::default(),
             draft_logits: Default::default(),
-            early_drop: std::env::var("OXE_NEMO_LMHEAD_EARLY_DROP").as_deref() == Ok("1"),
+            early_drop: std::env::var("OXE_NEMO_LMHEAD_EARLY_DROP").as_deref() != Ok("0"),
             draft_conf: std::env::var_os("OXE_NEMO_MTP_CONFIDENCE")
                 .or_else(|| std::env::var_os("OXE_NEMO_DRAFT_CONF"))
                 .map(|v| {
@@ -1254,6 +1255,8 @@ impl NemoSession {
         }
         let y = if proposals.is_empty() || draft {
             head.project(&input, rows, buffers)
+        } else if let Some(out) = head.project_metal(&input, rows) {
+            out
         } else {
             head.verify(&input, proposals, buffers)
         };

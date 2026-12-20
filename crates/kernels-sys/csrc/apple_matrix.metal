@@ -9,6 +9,17 @@ using PanelMatrix = simdgroup_half8x8;
 #endif
 
 #ifdef QWEN_GROUPED
+// Call with a complete SIMD group. Lanes 0..15 hold the IQ4_XS
+// codebook so each nibble selects a register without a table read.
+inline float iq4_level(uint lane) {
+    constexpr char lut[]={-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113};
+    return lut[lane%16];
+}
+inline float4 iq4_lookup(float level,uchar4 c) {
+    return float4(simd_shuffle(level,ushort(c.x)),simd_shuffle(level,ushort(c.y)),
+                  simd_shuffle(level,ushort(c.z)),simd_shuffle(level,ushort(c.w)));
+}
+
 // Dense Q3_K and Q4_0 stay in GGUF order. Neither 110 nor 18 is a
 // multiple of four, so load two aligned byte pairs per vector.
 inline uchar4 dense_bytes(device const uchar *p) {
@@ -161,11 +172,18 @@ inline void matrix_tile(device const uchar *w, device const float *x, device flo
         // Packed Q4_K and Q5_K panels share a scale and minimum across
         // both eight-code stripes. Q5_K stores the high bits in the first
         // four stripes, before the 256-byte nibble planes.
+#ifdef QWEN_GROUPED
 #ifdef QWEN_SLAB_PREFILL
-        if(p.x==23) {
+        constexpr bool pairIQ=true;
+#else
+        // Up to 32 routes, unpack paired IQ4 rows once. Larger tiles
+        // amortize the original layout across more matrix products.
+        constexpr bool pairIQ=U<=2;
+#endif
+        if(p.x==23 && pairIQ) {
             // One load supplies channels (0,2) or (1,3) of an R4
             // quartet. Split the nibbles into separate MMA rows.
-            constexpr char lut[]={-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113};
+            float level=iq4_level(tid);
             uint sub=k/32%8, r=tid/4%2;
             auto block=w+((n/4+tid/8)*(p.y/256)+k/256)*560;
             uint2 bits=*(device const uint2 *)(block+48+sub*64+tid%4*16+r*8);
@@ -174,7 +192,7 @@ inline void matrix_tile(device const uchar *w, device const float *x, device flo
                 float d=((device const float *)block)[channel]*char(block[16+sub*4+channel]);
                 for(uint v=0;v<2;++v) {
                     uchar4 c=as_type<uchar4>((bits[v]>>(h*4))&0x0f0f0f0fu);
-                    weights[h*2+v]=Panel4(d*float4(lut[c.x],lut[c.y],lut[c.z],lut[c.w]));
+                    weights[h*2+v]=Panel4(d*iq4_lookup(level,c));
                 }
             }
         } else
@@ -235,8 +253,10 @@ inline void matrix_tile(device const uchar *w, device const float *x, device flo
             // Four 64x8 slabs make each 8x8 fragment contiguous.
             uint offset = (col+h*4)/8*512+tid/2*8+h%2*4;
             *(threadgroup Panel4 *)(a+offset) = acts[h];
+#if defined(QWEN_GROUPED) && defined(RESIDENT_PANEL)
+            if(p.x==23 && pairIQ) offset=tid%4*512+(tid/8*4+tid/4%2+h/2*2)*8+h%2*4;
+#endif
 #if defined(QWEN_SLAB_PREFILL) && defined(RESIDENT_PANEL)
-            if(p.x==23) offset=tid%4*512+(tid/8*4+tid/4%2+h/2*2)*8+h%2*4;
             if(p.x==4 || p.x==5) offset=tid%4*512+tid/4*16+h*4;
 #endif
             *(threadgroup Panel4 *)(b+offset) = weights[h];
