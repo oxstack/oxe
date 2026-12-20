@@ -2955,11 +2955,18 @@ fn metal_step_enabled() -> bool {
     })
 }
 
-fn qwen4_metal_tag(kv_v_q4: bool, profile: bool, native: bool, window: bool) -> String {
+fn qwen4_metal_tag(
+    kv_v_q4: bool,
+    profile: bool,
+    native: bool,
+    window: bool,
+    q8_self: bool,
+) -> String {
     let layout = if kv_v_q4 { "q80k_q40v" } else { "q80k_q80v" };
     // Earlier native servers tagged CPU prefill as Metal despite bypassing the chain.
     let capture = if native { ":mtp-all-rows" } else { "" };
-    format!(" prefill=metal-qsa-wy-grouped-v12:{layout}:profile={profile}:window={window}{capture}")
+    let operands = if q8_self { ":kv-q8-self-v1" } else { "" };
+    format!(" prefill=metal-qsa-wy-grouped-v12:{layout}:profile={profile}:window={window}{capture}{operands}")
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -2980,7 +2987,9 @@ impl MetalAdmission {
         let window = qwen4exp::qwen4_experts::metal_window_enabled();
         #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
         let window = false;
-        let mut tag = qwen4_metal_tag(kv_v_q4, profile, native, window);
+        let q8_self =
+            cfg!(feature = "m3-lab") && std::env::var("OXE_METAL_KV_Q8_SELF").as_deref() == Ok("1");
+        let mut tag = qwen4_metal_tag(kv_v_q4, profile, native, window, q8_self);
         // Continuation chunks can use individual panels even on fallback.
         if self.low_dense {
             tag.push_str(":dense-low-v1");
@@ -3076,12 +3085,13 @@ fn greedy_verify_budget_accounts_for_prefill_and_context() {
 
 #[test]
 fn qwen4_metal_identity_separates_layout_and_profile() {
-    let tag = qwen4_metal_tag(false, false, false, false);
+    let tag = qwen4_metal_tag(false, false, false, false, false);
     assert!(tag.contains("grouped-v12:"));
-    assert_ne!(tag, qwen4_metal_tag(false, false, false, true));
-    assert_ne!(tag, qwen4_metal_tag(false, false, true, false));
-    assert_ne!(tag, qwen4_metal_tag(true, false, false, false));
-    assert_ne!(tag, qwen4_metal_tag(false, true, false, false));
+    assert_ne!(tag, qwen4_metal_tag(false, false, false, false, true));
+    assert_ne!(tag, qwen4_metal_tag(false, false, false, true, false));
+    assert_ne!(tag, qwen4_metal_tag(false, false, true, false, false));
+    assert_ne!(tag, qwen4_metal_tag(true, false, false, false, false));
+    assert_ne!(tag, qwen4_metal_tag(false, true, false, false, false));
 }
 
 fn format_qwen4_state_id_prefix(

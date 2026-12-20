@@ -59,6 +59,41 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
             assert(b);
             return b;
         };
+        // Compare fused current-row reconstruction against a second
+        // dispatch reading the actual Q8 blocks, including a zero block.
+        {
+            constexpr unsigned blocks=128, n=32*blocks;
+            Buffer x=buffer(n), cache=buffer(blocks*34/4), baseline=buffer(blocks*34/4);
+            Buffer original=buffer(n/2), current=buffer(n/2), prior=buffer(n/2);
+            std::mt19937 rng(42);
+            for(unsigned i=0;i<n;++i)
+                ((float *)x.contents)[i]=i<32 ? 0.f : float(int(rng()%65536)-32768)/997.f;
+            auto cmd=[queue commandBuffer];
+            auto enc=[cmd computeCommandEncoder];
+            for(NSString *name in @[@"qsa_cache",@"qsa_cache_self",@"qsa_prefix"]) {
+                auto fn=[lib newFunctionWithName:name];
+                auto pipe=[dev newComputePipelineStateWithFunction:fn error:nil];
+                assert(pipe);
+                [enc setComputePipelineState:pipe];
+                if([name isEqualToString:@"qsa_prefix"]) {
+                    [enc setBuffer:cache offset:0 atIndex:0];
+                    [enc setBuffer:prior offset:0 atIndex:1];
+                } else {
+                    bool fused=[name isEqualToString:@"qsa_cache_self"];
+                    [enc setBuffer:x offset:0 atIndex:0];
+                    [enc setBuffer:fused ? cache : baseline offset:0 atIndex:1];
+                    [enc setBuffer:fused ? current : original offset:0 atIndex:2];
+                }
+                [enc dispatchThreadgroups:MTLSizeMake(blocks,1,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+            }
+            [enc endEncoding];
+            [cmd commit];
+            [cmd waitUntilCompleted];
+            assert(cmd.status==MTLCommandBufferStatusCompleted);
+            assert(!memcmp(cache.contents,baseline.contents,cache.length));
+            assert(!memcmp(current.contents,prior.contents,current.length));
+            assert(memcmp(current.contents,original.contents,current.length));
+        }
         // Prefill must preserve all 256 router scores, including partial
         // four-token tiles. Guard the first row beyond the logical extent.
         {
