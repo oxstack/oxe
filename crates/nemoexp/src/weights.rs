@@ -1056,24 +1056,39 @@ impl Matrix {
         }
         a.iter().sum()
     }
-    pub fn project(&self, input: &q8::Shared<'_>, rows: usize, buffers: &mut Buffers) -> Batch {
+    pub(crate) fn project_metal(&self, input: &q8::Shared<'_>, rows: usize) -> Option<Batch> {
         let rows = rows.min(self.rows);
         #[cfg(target_os = "macos")]
-        if rows >= 4096 && input.rows.len() <= 32 && crate::metal::enabled() {
-            use crate::metal::Dense;
-            let w = match self.policy {
-                MatrixPolicy::Rotated => Some(Dense::Q4(&self.data)),
-                MatrixPolicy::Q5Had => None,
-                _ if !self.packed.codes.is_empty() => Some(Dense::Q8(&self.packed)),
-                _ if self.kind == Kind::Half => Some(Dense::F16(&self.data)),
-                _ if self.kind == Kind::Bfloat => Some(Dense::Bf16(&self.data)),
-                _ => None,
-            };
-            if let Some((out, _)) =
-                w.and_then(|w| crate::metal::dense(&self.registration, w, input, self.cols, rows))
-            {
-                return out;
+        {
+            if rows >= 4096 && input.rows.len() <= 32 && crate::metal::enabled() {
+                use crate::metal::Dense;
+                let w = match self.policy {
+                    MatrixPolicy::Rotated => Some(Dense::Q4(&self.data)),
+                    MatrixPolicy::Q5Had => None,
+                    _ if !self.packed.codes.is_empty() => Some(Dense::Q8(&self.packed)),
+                    _ if self.kind == Kind::Half => Some(Dense::F16(&self.data)),
+                    _ if self.kind == Kind::Bfloat => Some(Dense::Bf16(&self.data)),
+                    _ => None,
+                };
+                if let Some((out, _)) = w.and_then(|w| {
+                    crate::metal::dense(&self.registration, w, input, self.cols, rows)
+                }) {
+                    return Some(out);
+                }
             }
+            None
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (input, rows);
+            None
+        }
+    }
+
+    pub fn project(&self, input: &q8::Shared<'_>, rows: usize, buffers: &mut Buffers) -> Batch {
+        let rows = rows.min(self.rows);
+        if let Some(out) = self.project_metal(input, rows) {
+            return out;
         }
         self.project_cpu(input, rows, buffers)
     }

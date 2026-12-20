@@ -1245,6 +1245,8 @@ impl NemoSession {
         }
         let y = if proposals.is_empty() || draft {
             head.project(&input, rows, buffers)
+        } else if let Some(out) = head.project_metal(&input, rows) {
+            out
         } else {
             head.verify(&input, proposals, buffers)
         };
