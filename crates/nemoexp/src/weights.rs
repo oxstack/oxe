@@ -1360,13 +1360,19 @@ impl Files {
                 if expert_config.is_some() && !rt.fused {
                     hash.update(b":cpu-expert-fallback");
                 }
-                runtime = Some(rt);
-                if runtime.as_ref().is_some_and(|rt| rt.dsa) {
+                if rt.dsa {
                     hash.update(b":dsa25-f16-v1");
                 }
-                if runtime.as_ref().is_some_and(|rt| rt.gdp_hvx) {
-                    hash.update(b":gdp28-hvx-qf32-v1");
+                match rt.gdp_hvx {
+                    crate::hmx::gdp::Mode::Off => {}
+                    crate::hmx::gdp::Mode::Auto => {
+                        hash.update(b":gdp28-hvx-qf32-auto16-v1");
+                    }
+                    crate::hmx::gdp::Mode::On => {
+                        hash.update(b":gdp28-hvx-qf32-v1");
+                    }
                 }
+                runtime = Some(rt);
                 for &(b, name, _, _) in &placements {
                     selected.entry(b).or_insert_with(Vec::new).push(name);
                 }

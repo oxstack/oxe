@@ -30,8 +30,13 @@ impl Mode {
         }
     }
 
-    pub fn enabled(self) -> bool {
-        !matches!(self, Self::Off)
+    // Gate the whole window before staging or splitting it into DSP calls.
+    pub fn use_hvx(self, rows: usize) -> bool {
+        match self {
+            Self::Off => false,
+            Self::Auto => (1..=16).contains(&rows),
+            Self::On => rows > 0,
+        }
     }
 }
 
@@ -77,7 +82,7 @@ impl HmxRuntime {
         stats: &mut Stats,
     ) -> Result<()> {
         let vtcm = self.ctx.vtcm_bytes()?;
-        if !self.gdp_hvx || rows == 0 || !supported_shape(s, vtcm) {
+        if !self.gdp_hvx.use_hvx(rows) || !supported_shape(s, vtcm) {
             return Err("invalid Nano GDP HVX geometry or disabled".into());
         }
         let h = s.heads;
@@ -227,6 +232,18 @@ impl HmxRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hvx_dispatch_by_window_width() {
+        for rows in 1..=4096 {
+            assert_eq!(Mode::Auto.use_hvx(rows), rows <= 16, "rows={rows}");
+            assert!(Mode::On.use_hvx(rows));
+            assert!(!Mode::Off.use_hvx(rows));
+        }
+        for mode in [Mode::Off, Mode::Auto, Mode::On] {
+            assert!(!mode.use_hvx(0));
+        }
+    }
 
     #[test]
     fn mode_parses_off_auto_on_and_rejects_invalid() {
