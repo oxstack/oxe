@@ -776,7 +776,7 @@ impl Gdp {
         w: &Weights,
         s: Shape,
         deltas: &[Delta],
-        base: Option<&Gdp>,
+        source: Option<(&Gdp, Option<&mut Gdp>)>,
         gate: Option<&[Row]>,
         heads: &mut Row,
         layer: crate::hmx::Layer<'_>,
@@ -786,61 +786,80 @@ impl Gdp {
             return Ok(());
         }
         let n = deltas[0].raw.len();
-        let base = base.filter(|g| !g.state.is_empty());
-        if base.is_none() && self.state.is_empty() {
+        let (base, mut prefix) = match source {
+            Some((g, p)) => (Some(g), p),
+            None => (None, None),
+        };
+        // Mirror CPU decode(): clear stale scratch before filtering an empty base.
+        if base.is_some_and(|g| g.state.is_empty()) {
             self.conv.clear();
             self.oldest = 0;
+            self.state.clear();
         }
+        let base = base.filter(|g| !g.state.is_empty());
         self.conv.resize(3 * n, 0.);
         self.state.resize(s.heads * s.dk * s.dv, 0.);
         let kernel = &w.v["ssm_conv1d"];
-        let oldest = base.map_or(self.oldest, |g| g.oldest);
+        let mut oldest = if let Some(g) = base {
+            self.conv.clone_from(&g.conv);
+            g.oldest
+        } else {
+            self.oldest
+        };
         let rows = deltas.len();
-        let mut mixed = vec![0f32; rows * n];
-        for (t, row) in mixed.chunks_exact_mut(n).enumerate() {
-            let input = [t, t + 1, t + 2, t + 3].map(|i| {
-                if i < 3 {
-                    let slot = (oldest + i) % 3;
-                    match base {
-                        Some(g) => &g.conv[slot * n..][..n],
-                        None => &self.conv[slot * n..][..n],
-                    }
-                } else {
-                    &deltas[i - 3].raw[..n]
-                }
-            });
-            conv_row(input, kernel, row);
-        }
-        // Commit last three raw rows matching decode().
-        for slot in 0..3 {
-            let age = (oldest + rows + 2 - slot) % 3;
-            let src = if age < rows {
-                &deltas[rows - 1 - age].raw[..n]
-            } else if let Some(g) = base {
-                &g.conv[slot * n..][..n]
+        let head_stride = s.heads * s.dv;
+        heads.resize(head_stride * rows, 0.);
+        let mut mixed = vec![0f32; n];
+        let mut row_heads = if rows > 1 {
+            vec![0f32; head_stride]
+        } else {
+            Vec::new()
+        };
+        // Step one token per HVX call so plain decode, multi-token verify,
+        // prefix1 capture, and rejected-prefix replay execute identical ops.
+        for (t, delta) in deltas.iter().enumerate() {
+            let input = [
+                &self.conv[oldest * n..][..n],
+                &self.conv[((oldest + 1) % 3) * n..][..n],
+                &self.conv[((oldest + 2) % 3) * n..][..n],
+                &delta.raw[..n],
+            ];
+            conv_row(input, kernel, &mut mixed);
+            self.conv[oldest * n..][..n].copy_from_slice(&delta.raw[..n]);
+            oldest = (oldest + 1) % 3;
+            self.oldest = oldest;
+            let state_in = if t == 0 {
+                base.map(|g| g.state.as_slice())
             } else {
-                continue;
+                None
             };
-            self.conv[slot * n..][..n].copy_from_slice(src);
+            let out_buf: &mut [f32] = if rows == 1 { heads } else { &mut row_heads };
+            layer.gdp_scan(
+                s,
+                1,
+                &mixed,
+                &[delta.decay.as_slice()],
+                &[delta.beta.as_slice()],
+                state_in,
+                &mut self.state,
+                out_buf,
+                false,
+                stats,
+            )?;
+            if rows > 1 {
+                for h in 0..s.heads {
+                    heads[(h * rows + t) * s.dv..][..s.dv]
+                        .copy_from_slice(&row_heads[h * s.dv..][..s.dv]);
+                }
+            }
+            if t == 0 {
+                if let Some(p) = prefix.take() {
+                    p.conv.clone_from(&self.conv);
+                    p.oldest = self.oldest;
+                    p.state.clone_from(&self.state);
+                }
+            }
         }
-        self.oldest = (oldest + rows) % 3;
-
-        let a_refs: Vec<&[f32]> = deltas.iter().map(|d| d.decay.as_slice()).collect();
-        let b_refs: Vec<&[f32]> = deltas.iter().map(|d| d.beta.as_slice()).collect();
-        heads.resize(s.heads * s.dv * rows, 0.);
-        let state_in = base.map(|g| g.state.as_slice());
-        layer.gdp_scan(
-            s,
-            rows,
-            &mixed,
-            &a_refs,
-            &b_refs,
-            state_in,
-            &mut self.state,
-            heads,
-            false,
-            stats,
-        )?;
         if let Some(gate) = gate {
             let scales = &w.v["ssm_norm"];
             for h in 0..s.heads {
@@ -1114,6 +1133,21 @@ impl Gdp {
             let states = std::iter::once((self, first))
                 .chain(peers.iter_mut().map(|p| (&mut p.scratch[b], &p.bank[b])));
             for ((state, source), (delta, row)) in states.zip(journal[start..].iter().zip(&mut y)) {
+                #[cfg(feature = "npu-prefill")]
+                if let Some(layer) = gdp_hvx {
+                    state.decode_hvx(
+                        w,
+                        s,
+                        std::slice::from_ref(delta),
+                        Some((source, None)),
+                        Some(std::slice::from_ref(row)),
+                        &mut scratch.heads,
+                        layer,
+                        stats,
+                    )?;
+                    scatter_heads(&scratch.heads, s, std::slice::from_mut(row));
+                    continue;
+                }
                 state.decode(
                     w,
                     s,
@@ -1126,29 +1160,18 @@ impl Gdp {
             }
         } else {
             #[cfg(feature = "npu-prefill")]
-            let mut ran_hvx = false;
-            #[cfg(feature = "npu-prefill")]
             if let Some(layer) = gdp_hvx {
-                let (b_ref, has_prefix) = match base {
-                    Some((g, ref p)) => (Some(g), p.is_some()),
-                    None => (None, false),
-                };
-                if !has_prefix {
-                    self.decode_hvx(
-                        w,
-                        s,
-                        &journal[start..],
-                        b_ref,
-                        Some(&y),
-                        &mut scratch.heads,
-                        layer,
-                        stats,
-                    )?;
-                    ran_hvx = true;
-                }
-            }
-            #[cfg(feature = "npu-prefill")]
-            if !ran_hvx {
+                self.decode_hvx(
+                    w,
+                    s,
+                    &journal[start..],
+                    base,
+                    Some(&y),
+                    &mut scratch.heads,
+                    layer,
+                    stats,
+                )?;
+            } else {
                 self.decode(w, s, &journal[start..], base, Some(&y), &mut scratch.heads);
             }
             #[cfg(not(feature = "npu-prefill"))]
@@ -1177,6 +1200,7 @@ impl Gdp {
     }
 }
 pub(crate) type Journal = Vec<Vec<Delta>>;
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn replay(
     plan: &Plan,
     s: Shape,
@@ -1185,10 +1209,31 @@ pub(crate) fn replay(
     journal: &Journal,
     scratch: &mut GdpScratch,
     rows: std::ops::Range<usize>,
-) {
-    for (((state, (_, w)), deltas), old) in gdp.iter_mut().zip(&plan.blocks).zip(journal).zip(base)
+    #[cfg(feature = "npu-prefill")] hmx: Option<&crate::hmx::Slot>,
+    #[cfg(feature = "npu-prefill")] stats: &mut Stats,
+) -> Result<()> {
+    for (b, (((state, (_, w)), deltas), old)) in gdp
+        .iter_mut()
+        .zip(&plan.blocks)
+        .zip(journal)
+        .zip(base)
+        .enumerate()
     {
         if deltas.is_empty() {
+            continue;
+        }
+        #[cfg(feature = "npu-prefill")]
+        if let Some(layer) = hmx.and_then(|rt| crate::hmx::Layer(rt, b).for_gdp(s)) {
+            state.decode_hvx(
+                w,
+                s,
+                &deltas[rows.clone()],
+                Some((old, None)),
+                None,
+                &mut scratch.heads,
+                layer,
+                stats,
+            )?;
             continue;
         }
         state.decode(
@@ -1200,6 +1245,7 @@ pub(crate) fn replay(
             &mut scratch.heads,
         );
     }
+    Ok(())
 }
 
 #[derive(Default)]
