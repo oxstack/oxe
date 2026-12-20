@@ -4,7 +4,7 @@ Use this experimental sidecar to reduce routed weight size. It changes model out
 
 ## Pack and serve
 
-Run the packer once using the same first shard the server opens. Choose `2.0`, `2.25`, `2.5` or `3.0`. Supported routed source blocks are IQ4_XS, Q4_K, Q5_K and Q6_K. The packer reads one matrix at a time, writes a temporary file beside the destination and refuses to overwrite an existing file.
+Run the packer once using the same first shard the server opens. Choose `2.0`, `2.25`, `2.5` or `3.0`. Supported routed source blocks are IQ4_XS, Q4_K, Q5_K and Q6_K. The CLI defaults to OXQSTQ2. Pass `--format oxqstq1` for older readers. The packer buffers at most two expanded matrices, writes a temporary file beside the destination and refuses to overwrite an existing file.
 
 ```sh
 cargo run --release --locked -p qwen4exp --bin qwen4-stq-pack -- \
@@ -15,7 +15,7 @@ Serve the original GGUF using the Qwen4 engine with a fast alias enabled. For ex
 
 * Strict requests, prompt prefill, strict copy verification and turbo never activate STQ. Generation resets the selector when leaving the decode loop. Existing fast KV taint limits still apply to reuse and persistence.
 * The first fast decode validates the file. A missing automatic sibling keeps the existing GGUF path. An explicit missing file, invalid sidecar or unavailable unified expert graph fails the fast request. The server keeps the validated read-only mapping until it releases the expert cache. Keep the GGUF and sidecar immutable while in use. Restart to change files.
-* The CPU callback gathers up to eight rows that selected the same expert, applies gate, up, SwiGLU and down, then writes separate router slots. The graph retains its original routing, combination, shared FFN, attention, GDN, embeddings and LM head. This path covers the unified generation callback at widths 1–25. Accelerator prefill remains separate.
+* The CPU callback assigns each active expert to one worker and gathers its hits in token order. Each four-row weight group serves all hits before the worker advances. Portable Rust decodes each block once across the batch. ARM DOTPROD processes panels of 8, 4 or 1 from the same group. Each worker reserves 656 KiB of projection scratch at sidecar load. The graph retains its original routing, combination, shared FFN, attention, GDN, embeddings and LM head. The STQ callback accepts widths 1–64. The generation graph still schedules widths 1–25. Accelerator prefill remains separate.
 * Linux AArch64 and Apple Silicon use DOTPROD when available. Set `OXE_ASM_KERNELS=off` at build time for portable Rust. The portable codec also works on x86-64. The existing full Flash graph requires AArch64.
 
 ## OXQSTQ1 layout
@@ -23,6 +23,14 @@ Serve the original GGUF using the Qwen4 engine with a fast alias enabled. For ex
 The 48-byte header contains eight bytes `OXQSTQ1\0` (a final NUL), version byte 1, rate byte 4/9/5/6 respectively, six reserved zero bytes and a SHA-256 fingerprint. Hash the four dimensions (40, 256, 2048, 512) as little-endian u64s followed by each shard's little-endian u64 length and full contents in loader order. The final 32 bytes are SHA-256 over the header and all records. Cold validation reads all source shards and the sidecar once.
 
 Records are in layer, expert, gate/up/down order. In mixed files even expert IDs use 2 bits and odd IDs use 2.5 bits. The signed normalized Walsh-Hadamard transform rotates each weight row and activation with the same signs. Each four-row by 128-column tile stores four little-endian FP16 scales then four 32-column blocks. Four independent two-state Viterbi paths per row start at state zero per block. At 2.5 bits the branch width alternates between two and three. The dot kernels reconstruct signed levels with TBL, accumulate Q8 products with SDOT and apply both scales before FP32 addition.
+
+## OXQSTQ2 layout
+
+The header uses `OXQSTQ2\0` and version 2. The model fingerprint stays SHA-256. The final 32 bytes contain BLAKE3 over the header and all records. Rates, record offsets, tile sizes and total bytes match v1.
+
+Gate and up alternate by row within the first two matrices of each record, starting with gate. A four-row dot produces two gate/up pairs. The callback writes `silu(gate) * up` directly into 512 FP32 values per token. Down retains the v1 input rotation and dense layout. SwiGLU has no hard negative cutoff, so every channel contributes.
+
+All three matrices use finite nonzero signed FP16 scales. The packer alternates signs by output channel within each matrix. It starts with RMS / 42, clamped to a minimum magnitude of the least positive FP16 subnormal. After trellis search it fits the magnitude to each 128-value segment using the dot product of the weights and selected levels divided by the sum of squared levels. It keeps the starting scale if the fit is undefined, nonfinite, zero or changes sign. This adds work only during packing.
 
 ## Routed weight footprint
 

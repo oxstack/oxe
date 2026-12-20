@@ -95,7 +95,7 @@ fn measure() {
             .collect();
         let mut mixed = [0f64; 4];
         for rate in RATES {
-            let w = pack_matrix(rate, &mut weights.clone(), cols).unwrap();
+            let w = pack_matrix(Format::V1, rate, &mut weights.clone(), cols, None).unwrap();
             for m in [1, 4, 8] {
                 let mut run = |reference| {
                     s.rows[..m * cols].copy_from_slice(&x[..m * cols]);
@@ -211,4 +211,80 @@ fn optimal_survivor() {
         score(path),
         (0..65536).map(score).fold(f32::INFINITY, f32::min)
     );
+}
+
+// Compare the full routed SwiGLU output against unquantized FP32,
+// including activation quantization and both rotations.
+#[test]
+fn expert_cosine() {
+    let mut seed = 2026;
+    let mut draw = || (random(&mut seed) as f32 - 127.5) / 128.;
+    let [gate, up, down]: [Vec<f32>; 3] =
+        std::array::from_fn(|_| (0..MATRIX).map(|_| draw() * 0.05).collect());
+    let x: Vec<_> = (0..MAX_BATCH * N_EMBD).map(|_| draw()).collect();
+    let project = |w: &[f32], x: &[f32]| -> Vec<f32> {
+        w.chunks_exact(x.len())
+            .map(|row| row.iter().zip(x).map(|(w, x)| w * x).sum())
+            .collect()
+    };
+    let mut exact = Vec::new();
+    for row in x.as_chunks::<N_EMBD>().0 {
+        let mut h = project(&up, row);
+        for (u, g) in h.iter_mut().zip(project(&gate, row)) {
+            *u *= g / (1. + (-g).exp());
+        }
+        exact.extend(project(&down, &h));
+    }
+    let mut scratch = Scratch::new();
+    for rate in RATES {
+        let [v1, v2] = [Format::V1, Format::V2].map(|format| {
+            let mut w = match format {
+                Format::V1 => {
+                    let mut w = pack_matrix(format, rate, &mut gate.clone(), N_EMBD, None).unwrap();
+                    w.extend(pack_matrix(format, rate, &mut up.clone(), N_EMBD, None).unwrap());
+                    w
+                }
+                Format::V2 => pack_matrix(
+                    format,
+                    rate,
+                    &mut gate.clone(),
+                    N_EMBD,
+                    Some(&mut up.clone()),
+                )
+                .unwrap(),
+            };
+            w.extend(pack_matrix(format, rate, &mut down.clone(), FF_EXP, None).unwrap());
+            assert_eq!(w.len(), 3 * MATRIX / 512 * rate.tile());
+            scratch.rows.copy_from_slice(&x);
+            scratch.expert(format, rate, &w, MAX_BATCH);
+            let mut aa = 0.;
+            let mut ab = 0.;
+            let mut bb = 0.;
+            for (&a, &b) in exact.iter().zip(&scratch.rows) {
+                let (a, b) = (a as f64, b as f64);
+                aa += a * a;
+                ab += a * b;
+                bb += b * b;
+            }
+            ab / (aa * bb).sqrt()
+        });
+        println!("{rate:?} v1={v1:.8} v2={v2:.8}");
+        assert!(v2 > v1);
+    }
+}
+
+#[test]
+fn signed_zero_rows() {
+    for rate in RATES {
+        let mut zeros = vec![0.; 4 * FF_EXP];
+        let v1 = pack_matrix(Format::V1, rate, &mut zeros, FF_EXP, None).unwrap();
+        let v2 = pack_matrix(Format::V2, rate, &mut zeros, FF_EXP, None).unwrap();
+        assert_eq!(v1.len(), v2.len());
+        for tile in v1.chunks_exact(rate.tile()) {
+            assert_eq!(&tile[..8], &[0; 8]);
+        }
+        for tile in v2.chunks_exact(rate.tile()) {
+            assert_eq!(&tile[..8], &[1, 0, 1, 128, 1, 0, 1, 128]);
+        }
+    }
 }

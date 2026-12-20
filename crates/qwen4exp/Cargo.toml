@@ -19,6 +19,7 @@ libc.workspace = true
 rustix = { version = "1", features = ["fs"] }
 serde_json.workspace = true
 sha2.workspace = true
+blake3 = "1.8"
 half = "2.7"
 memmap2.workspace = true
 tempfile = "3"
