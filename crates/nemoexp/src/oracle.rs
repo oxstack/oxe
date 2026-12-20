@@ -694,12 +694,44 @@ struct PrefetchState {
     queue: VecDeque<PrefetchJob>,
     active: Option<usize>,
     ready: VecDeque<(usize, Image)>,
+    // Consumer-held images retrieved via `take_or_wait` that are awaiting
+    // admission into the LFU cache. `ready.len() + held <= max_ready` holds
+    // at every instant so speculative residency never exceeds the charge.
+    held: usize,
 }
 
 struct PrefetchShared {
     state: Mutex<PrefetchState>,
     cv: Condvar,
     evicted_unused: AtomicU64,
+    #[cfg(test)]
+    peak_live: std::sync::atomic::AtomicUsize,
+}
+
+/// RAII permit wrapping a speculative image taken from `PrefetchWorker::ready`.
+/// Releases the image memory before returning its slot permit to the worker.
+pub(crate) struct HeldImage {
+    shared: Arc<PrefetchShared>,
+    image: Option<Image>,
+}
+
+impl HeldImage {
+    pub(crate) fn consume<T>(mut self, f: impl FnOnce(Image) -> T) -> T {
+        let img = self.image.take().expect("HeldImage consumed once");
+        f(img)
+    }
+}
+
+impl Drop for HeldImage {
+    fn drop(&mut self) {
+        // Release the image buffer before returning the permit so another
+        // speculative completion cannot overlap this allocation.
+        drop(self.image.take());
+        if let Ok(mut guard) = self.shared.state.lock() {
+            guard.held = guard.held.saturating_sub(1);
+            self.shared.cv.notify_all();
+        }
+    }
 }
 
 /// Dedicated background async `io_uring` prefetch worker owning a bounded
@@ -726,9 +758,12 @@ impl PrefetchWorker {
                 queue: VecDeque::with_capacity(MAX_QUEUE),
                 active: None,
                 ready: VecDeque::with_capacity(max_ready),
+                held: 0,
             }),
             cv: Condvar::new(),
             evicted_unused: AtomicU64::new(0),
+            #[cfg(test)]
+            peak_live: std::sync::atomic::AtomicUsize::new(0),
         });
         let worker_shared = shared.clone();
         let thread = std::thread::Builder::new()
@@ -781,11 +816,23 @@ impl PrefetchWorker {
                     if !guard.stop && guard.generation == gen {
                         if let Ok(image) = loaded {
                             if !guard.ready.iter().any(|(k, _)| *k == job.key) {
-                                if guard.ready.len() >= max_ready {
+                                let cap = max_ready.saturating_sub(guard.held);
+                                while guard.ready.len() >= cap && !guard.ready.is_empty() {
                                     guard.ready.pop_front();
                                     worker_shared.evicted_unused.fetch_add(1, Ordering::Relaxed);
                                 }
-                                guard.ready.push_back((job.key, image));
+                                if cap > 0 {
+                                    guard.ready.push_back((job.key, image));
+                                    #[cfg(test)]
+                                    worker_shared.peak_live.fetch_max(
+                                        guard.ready.len() + guard.held,
+                                        Ordering::Relaxed,
+                                    );
+                                } else {
+                                    // All permits are held by the consumer awaiting admission;
+                                    // drop this speculative image rather than exceeding max_ready.
+                                    worker_shared.evicted_unused.fetch_add(1, Ordering::Relaxed);
+                                }
                             }
                         }
                     }
@@ -844,13 +891,34 @@ impl PrefetchWorker {
         pushed
     }
 
+    #[cfg(test)]
+    pub(crate) fn peak_live(&self) -> usize {
+        self.shared.peak_live.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn live_counts(&self) -> (usize, usize) {
+        let guard = self.shared.state.lock().unwrap();
+        (guard.ready.len(), guard.held)
+    }
+
     /// Retrieve a ready speculative image for `key`, or wait if `key` is the
     /// single expert currently in-flight on the worker (avoiding duplicate SSD
     /// reads). Cancels `key` if it is merely queued and not yet started.
-    pub(crate) fn take_or_wait(&self, key: usize) -> Option<Image> {
+    /// Holds the `max_ready` permit until the returned `HeldImage` drops.
+    pub(crate) fn take_or_wait(&self, key: usize) -> Option<HeldImage> {
         let mut guard = self.shared.state.lock().ok()?;
         if let Some(pos) = guard.ready.iter().position(|(k, _)| *k == key) {
-            return guard.ready.remove(pos).map(|(_, img)| img);
+            let (_, img) = guard.ready.remove(pos)?;
+            guard.held += 1;
+            #[cfg(test)]
+            self.shared
+                .peak_live
+                .fetch_max(guard.ready.len() + guard.held, Ordering::Relaxed);
+            return Some(HeldImage {
+                shared: self.shared.clone(),
+                image: Some(img),
+            });
         }
         if let Some(pos) = guard.queue.iter().position(|j| j.key == key) {
             guard.queue.remove(pos);
@@ -863,7 +931,16 @@ impl PrefetchWorker {
                 .wait_while(guard, |s| !s.stop && s.active == Some(key))
                 .ok()?;
             if let Some(pos) = guard.ready.iter().position(|(k, _)| *k == key) {
-                return guard.ready.remove(pos).map(|(_, img)| img);
+                let (_, img) = guard.ready.remove(pos)?;
+                guard.held += 1;
+                #[cfg(test)]
+                self.shared
+                    .peak_live
+                    .fetch_max(guard.ready.len() + guard.held, Ordering::Relaxed);
+                return Some(HeldImage {
+                    shared: self.shared.clone(),
+                    image: Some(img),
+                });
             }
         }
         None
@@ -1163,9 +1240,109 @@ mod tests {
         );
         worker.wait_idle();
         match worker.take_or_wait(5) {
-            Some(Image::Converted(bytes)) => assert_eq!(bytes, make_expert(5).load(shape).unwrap()),
-            _ => panic!("expected prefetched image for key 5"),
+            Some(held) => held.consume(|img| match img {
+                Image::Converted(bytes) => assert_eq!(bytes, make_expert(5).load(shape).unwrap()),
+                _ => panic!("expected converted image for key 5"),
+            }),
+            None => panic!("expected prefetched image for key 5"),
         }
+        assert_eq!(worker.live_counts().1, 0);
+        assert!(worker.peak_live() <= 2);
         worker.clear();
+        assert_eq!(worker.live_counts(), (0, 0));
+    }
+
+    #[test]
+    fn max_ready_one_bounds_ready_plus_held_across_many_experts() {
+        let shape = Shape {
+            latent: 32,
+            hidden: 32,
+            experts: 16,
+            ..crate::NANO
+        };
+        let stride = shape.latent * shape.hidden / 32 * 34;
+        let half = stride / 2;
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        for i in 0..8usize {
+            let mut bytes = vec![0u8; stride];
+            for block in bytes.as_chunks_mut::<17>().0 {
+                block[0] = 120;
+                block[1..].fill(0x11 * (1 + i as u8));
+            }
+            file.write_all(&bytes).unwrap();
+        }
+        file.as_file().sync_data().unwrap();
+        let src = Source::open(file.path()).unwrap();
+        let make_expert = |i: usize| {
+            Expert([
+                (Span::new(&src, (i * stride) as u64, half).unwrap(), None),
+                (
+                    Span::new(&src, (i * stride + half) as u64, half).unwrap(),
+                    None,
+                ),
+            ])
+        };
+        let worker = PrefetchWorker::new(
+            shape,
+            None,
+            1,
+            #[cfg(target_os = "linux")]
+            None,
+        )
+        .unwrap();
+        assert_eq!(worker.max_ready(), 1);
+
+        // First fill the sole slot with key 0 and hold it across 5 more speculative completions.
+        assert_eq!(
+            worker.enqueue([PrefetchJob {
+                key: 0,
+                expert: make_expert(0),
+            }]),
+            1
+        );
+        worker.wait_idle();
+        assert_eq!(worker.live_counts(), (1, 0));
+        let held = worker.take_or_wait(0).expect("key 0 ready");
+        assert_eq!(worker.live_counts(), (0, 1));
+
+        // While key 0 is held awaiting admission, enqueue 5 more experts.
+        // The worker must drop them instead of exceeding `max_ready == 1`.
+        assert_eq!(
+            worker.enqueue((1..6).map(|i| PrefetchJob {
+                key: i,
+                expert: make_expert(i),
+            })),
+            5
+        );
+        worker.wait_idle();
+        assert_eq!(worker.live_counts(), (0, 1));
+        assert_eq!(worker.peak_live(), 1);
+        assert_eq!(worker.take_evicted_unused(), 5);
+
+        // Verify the held image is bit-exact and releases the permit cleanly.
+        held.consume(|img| match img {
+            Image::Converted(bytes) => assert_eq!(bytes, make_expert(0).load(shape).unwrap()),
+            _ => panic!("expected converted image for key 0"),
+        });
+        assert_eq!(worker.live_counts(), (0, 0));
+
+        // After release, the worker can buffer another demanded expert normally.
+        assert_eq!(
+            worker.enqueue([PrefetchJob {
+                key: 6,
+                expert: make_expert(6),
+            }]),
+            1
+        );
+        worker.wait_idle();
+        assert_eq!(worker.live_counts(), (1, 0));
+        assert_eq!(worker.peak_live(), 1);
+        let held6 = worker.take_or_wait(6).expect("key 6 ready");
+        held6.consume(|img| match img {
+            Image::Converted(bytes) => assert_eq!(bytes, make_expert(6).load(shape).unwrap()),
+            _ => panic!("expected converted image for key 6"),
+        });
+        assert_eq!(worker.live_counts(), (0, 0));
+        assert_eq!(worker.peak_live(), 1);
     }
 }

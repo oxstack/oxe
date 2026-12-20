@@ -1564,26 +1564,27 @@ impl Cache {
             && self.oracle.as_ref().is_some_and(|r| r.worker.is_some())
         {
             let mut remaining = Vec::with_capacity(missing.len());
-            let mut oracle_promoted = Vec::new();
-            if let Some(worker) = self.oracle.as_ref().and_then(|r| r.worker.as_ref()) {
-                for k in missing {
-                    if let Some(image) = worker.take_or_wait(k) {
-                        oracle_promoted.push((k, image));
-                    } else {
-                        remaining.push(k);
+            for k in missing {
+                let held = self
+                    .oracle
+                    .as_ref()
+                    .and_then(|r| r.worker.as_ref())
+                    .and_then(|worker| worker.take_or_wait(k));
+                if let Some(held) = held {
+                    held.consume(|image| self.admit_image(k, image))?;
+                    for (rank, &id) in ids.iter().enumerate() {
+                        if start + id == k {
+                            cold &= !(1u128 << rank);
+                            stats.hits += 1;
+                        }
                     }
+                    stats.oracle_hits += 1;
+                } else {
+                    remaining.push(k);
                 }
-                stats.oracle_evicted_unused += worker.take_evicted_unused();
             }
-            for (k, image) in oracle_promoted {
-                self.admit_image(k, image)?;
-                for (rank, &id) in ids.iter().enumerate() {
-                    if start + id == k {
-                        cold &= !(1u128 << rank);
-                        stats.hits += 1;
-                    }
-                }
-                stats.oracle_hits += 1;
+            if let Some(worker) = self.oracle.as_ref().and_then(|r| r.worker.as_ref()) {
+                stats.oracle_evicted_unused += worker.take_evicted_unused();
             }
             missing = remaining;
             if missing.is_empty() {
