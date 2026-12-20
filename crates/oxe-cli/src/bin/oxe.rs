@@ -94,6 +94,8 @@ mod settings_cmd;
 mod setup_cmd;
 #[path = "../start_cmd.rs"]
 mod start_cmd;
+#[path = "../status_cmd.rs"]
+mod status_cmd;
 #[path = "../update_cmd.rs"]
 mod update_cmd;
 #[path = "../use_cmd.rs"]
@@ -451,7 +453,7 @@ fn cmd_npu_f32_check(_a: &Args) {
 fn usage_line() -> String {
     let names: Vec<&str> = COMMANDS.iter().map(|(name, _)| *name).collect();
     format!(
-        "usage: oxe {} [options]  (see the source header or docs/lab-notes/M2.md)\n       oxe cluster id|probe|plan <model>|status|serve|join [--config PATH] [--nodes URL,...]\n       oxe mcp [--endpoint URL] [--fleet] | print-config --client claude|codex\n       oxe compile --help\n       oxe setup --help\n       oxe settings --help\n       oxe update --help\n       oxe doctor [--json]\n       oxe start [--check] [--model ID] [--config PATH] [--listen ADDR]\n       oxe use claude|codex [--model ID] [--endpoint URL] [--print-command]\n       oxe pull --list | <auto|qwen4|minicpm5|nanbeige|flux|hf:owner/repo[:quant_or_file]> [--dry-run]\n       oxe run <model> [prompt] [--endpoint URL]  (chat interactively without a prompt)",
+        "usage: oxe {} [options]  (see the source header or docs/lab-notes/M2.md)\n       oxe cluster id|probe|plan <model>|status|serve|join [--config PATH] [--nodes URL,...]\n       oxe mcp [--endpoint URL] [--fleet] | print-config --client claude|codex\n       oxe compile --help\n       oxe setup --help\n       oxe status [--endpoint URL] [--json]\n       oxe settings --help\n       oxe update --help\n       oxe doctor [--json]\n       oxe start [--check] [--model ID] [--config PATH] [--listen ADDR]\n       oxe use claude|codex [--model ID] [--endpoint URL] [--print-command]\n       oxe pull --list | <auto|qwen4|minicpm5|nanbeige|flux|hf:owner/repo[:quant_or_file]> [--dry-run]\n       oxe run <model> [prompt] [--endpoint URL]  (chat interactively without a prompt)",
         names.join("|")
     )
 }
@@ -3601,6 +3603,7 @@ fn main() {
             Some("admission") => admission_cmd::run(&raw[1..]),
             Some("image") => return serve_cmd::image(&raw[1..]).unwrap_or_else(|e| die(&e)),
             Some("setup") => return setup_cmd::run(&raw[1..]),
+            Some("status") => return status_cmd::run(&raw[1..]).unwrap_or_else(|e| die(&e)),
             Some("settings") => return settings_cmd::run(&raw[1..]).unwrap_or_else(|e| die(&e)),
             Some("update") => {
                 return update_cmd::run(&raw[1..]).unwrap_or_else(|e| die(&format!("update: {e}")))

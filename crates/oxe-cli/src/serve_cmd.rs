@@ -1957,6 +1957,7 @@ enum ServeError {
 
 #[derive(Clone)]
 struct Endpoint {
+    nemo: bool,
     port: u16,
     token: String,
 }
@@ -2349,6 +2350,7 @@ impl Host {
             "OXE_NEMO_FLEET_SPEC_AHEAD",
             "OXE_NEMO_STQ_PATH",
             "OXE_NEMO_STATS",
+            "OXE_QWEN4_STQ_PATH",
             "OXE_QWEN4_STQ_SIDECAR",
             "OXE_QWEN4_LAST_LAYER_TAIL",
             "OXE_QWEN4_MTP_2BIT_SCREEN",
@@ -3432,15 +3434,16 @@ fn prepare_model(
         || (engine == "oxe"
             && weights.is_file()
             && gguf::Gguf::open(&model.model).is_ok_and(|g| gguf::qwen4::is_35b(&g.header)));
+    let nemo = image_bytes.is_none()
+        && (engine == "nemochonk"
+            || (engine == "oxe"
+                && (nemoexp::is_directory(&model.model)
+                    || (weights.is_file()
+                        && gguf::Gguf::open(&model.model)
+                            .is_ok_and(|g| g.header.architecture() == Some("nemochonk"))))));
     let resident_bytes = if let Some(bytes) = image_bytes {
         bytes
-    } else if engine == "nemochonk"
-        || (engine == "oxe"
-            && (nemoexp::is_directory(&model.model)
-                || (weights.is_file()
-                    && gguf::Gguf::open(&model.model)
-                        .is_ok_and(|g| g.header.architecture() == Some("nemochonk")))))
-    {
+    } else if nemo {
         nemoexp::inspect_with_env(&model.model, environment)?
     } else if qwen4 {
         gguf::qwen4::Weights::open(&model.model)
@@ -3562,6 +3565,7 @@ fn prepare_model(
             config,
         },
         Endpoint {
+            nemo,
             port,
             token: auth.token().to_string(),
         },
@@ -3973,6 +3977,8 @@ margin_bytes = 1
     fn supervised_child_inherits_nano_overrides() {
         let settings = [
             ("OXE_NEMO_STQ_PATH", "/models/custom.oxstq"),
+            ("OXE_QWEN4_STQ_PATH", "/models/custom.oxqstq"),
+            ("OXE_QWEN4_STQ_SIDECAR", "/models/legacy.oxstq"),
             ("OXE_NEMO_THREADS", "8"),
             ("OXE_NEMO_DECODE_THREADS", "4"),
             ("OXE_NEMO_DECODE_CORES", "0,2-4"),
