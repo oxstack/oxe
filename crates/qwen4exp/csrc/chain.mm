@@ -499,7 +499,8 @@ extern "C" bool fg_metal_chain(RecurrentLayer *layers,unsigned count,unsigned ro
                 auto x=slice(mixed,2048);
                 start("expert_reset",{counts,tiles}); [enc setBytes:&groups length:4 atIndex:2];
                 send((groups+127)/128,1,128);
-                start("expert_scores",{x,weight(a.router),low}); send(32,nrows);
+                start("expert_scores4",{x,weight(a.router),low});
+                [enc setBytes:&nrows length:4 atIndex:3]; send(64,(nrows+3)/4);
                 start("expert_choose",{low,picks,counts}); send(nrows);
                 unsigned routes=nrows*8;
                 if(window) {

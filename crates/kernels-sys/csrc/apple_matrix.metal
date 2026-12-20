@@ -158,22 +158,25 @@ inline void matrix_tile(device const uchar *w, device const float *x, device flo
             acts[h] = tid<U*32 && input < p.w ? Panel4(*(device const float4 *)(x+input*p.y+k+col+h*4)) : Panel4(0);
         }
 #ifdef RESIDENT_PANEL
-        // The packed Q4_K panel shares a scale and minimum across
-        // both eight-code stripes. Load each stripe as one aligned pair.
-        if (p.x == 4) {
+        // Packed Q4_K and Q5_K panels share a scale and minimum across
+        // both eight-code stripes. Q5_K stores the high bits in the first
+        // four stripes, before the 256-byte nibble planes.
+        if (p.x == 4 || p.x == 5) {
             uint row = n + tid/2;
             uint r = row%8;
             uint section = k/32%8;
-            device const uchar *block = w+(row/8*(p.y/256)+k/256)*1152;
+            device const uchar *block = w+(row/8*(p.y/256)+k/256)*(p.x==5 ? 1408 : 1152);
             device const uchar *scales = block+32+section*12+r%4;
             uint scale = r<4 ? scales[0]&63 : (scales[8]&15) | ((scales[0]>>6)<<4);
             uint bias = r<4 ? scales[4]&63 : (scales[8]>>4) | ((scales[4]>>6)<<4);
             float d = float(((device const half *)block)[r])*scale;
             float m = float(((device const half *)block)[8+r])*bias;
-            device const uchar *stripe = block+128+section/2*256+r*8+tid%2*128;
+            device const uchar *stripe = block+128+r*8+tid%2*128;
             for(uint j=0;j<2;++j) {
-                uint2 bits = *(device const uint2 *)(stripe+j*64);
+                auto pair = stripe+j*64;
+                uint2 bits = *(device const uint2 *)(pair+(p.x==5 ? 256 : 0)+section/2*256);
                 bits = (bits >> (section%2*4)) & 0x0f0f0f0f;
+                if (p.x==5) bits |= ((*(device const uint2 *)pair >> section) & 0x01010101u) << 4;
                 weights[j*2] = Panel4(float4(as_type<uchar4>(bits.x))*d-m);
                 weights[j*2+1] = Panel4(float4(as_type<uchar4>(bits.y))*d-m);
             }

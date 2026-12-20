@@ -59,6 +59,73 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
             assert(b);
             return b;
         };
+        // Prefill must preserve all 256 router scores, including partial
+        // four-token tiles. Guard the first row beyond the logical extent.
+        {
+            constexpr unsigned k=2048,n=256;
+            Buffer w=buffer(k*n), x=buffer(k*8), ref=buffer(n*9), out=buffer(n*9);
+            std::mt19937 random(147);
+            for(Buffer b:{w,x}) for(unsigned i=0;i<b.length/4;++i)
+                ((float *)b.contents)[i]=float(int(random()%2001)-1000)/997.f;
+            for(unsigned rows=5;rows<=8;++rows) {
+                auto cmd=[queue commandBuffer];
+                auto enc=[cmd computeCommandEncoder];
+                for(bool tiled:{false,true}) {
+                    auto fn=[lib newFunctionWithName:tiled ? @"expert_scores4" : @"expert_scores"];
+                    auto pipe=[dev newComputePipelineStateWithFunction:fn error:nil];
+                    assert(pipe);
+                    [enc setComputePipelineState:pipe];
+                    [enc setBuffer:x offset:0 atIndex:0];
+                    [enc setBuffer:w offset:0 atIndex:1];
+                    [enc setBuffer:tiled ? out : ref offset:0 atIndex:2];
+                    if(tiled) [enc setBytes:&rows length:4 atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake(tiled ? 64 : 32,tiled ? (rows+3)/4 : rows,1)
+                         threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+                }
+                [enc endEncoding];
+                memset(ref.contents,0xa5,ref.length);
+                memset(out.contents,0xa5,out.length);
+                [cmd commit];
+                [cmd waitUntilCompleted];
+                assert(cmd.status==MTLCommandBufferStatusCompleted);
+                assert(!memcmp(ref.contents,out.contents,out.length));
+            }
+        }
+        // Compare packed Q5_K panels with expand5's scalar unpack4 path.
+        // Randomize every code bit and use finite, nonuniform block scales.
+        {
+            constexpr unsigned k=512,n=128,rows=64;
+            Buffer w=buffer(k*n/256*176/4), x=buffer(k*rows), packed=buffer(n*k/2);
+            Buffer ref=buffer(rows*n), out=buffer(rows*n);
+            std::mt19937 random(831);
+            auto bytes=static_cast<uint8_t *>(w.contents);
+            for(unsigned i=0;i<w.length;++i) bytes[i]=random();
+            for(unsigned i=0;i<w.length;i+=1408) for(unsigned j=0;j<16;++j)
+                ((__fp16 *)(bytes+i))[j]=float(random()%100+1)/8192.f;
+            for(unsigned i=0;i<rows*k;++i) ((float *)x.contents)[i]=float(int(random()%201)-100)/89.f;
+            auto cmd=[queue commandBuffer];
+            auto enc=[cmd computeCommandEncoder];
+            unsigned shape[]={5,k,n,rows};
+            auto launch=[&](NSString *name,std::initializer_list<Buffer> args,unsigned height) {
+                auto fn=[lib newFunctionWithName:name];
+                auto pipe=[dev newComputePipelineStateWithFunction:fn error:nil];
+                assert(pipe);
+                [enc setComputePipelineState:pipe];
+                unsigned i=0;
+                for(auto b:args) [enc setBuffer:b offset:0 atIndex:i++];
+                [enc setBytes:shape length:sizeof(shape) atIndex:i];
+                [enc dispatchThreadgroups:MTLSizeMake(n/64,height,1)
+                     threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+            };
+            launch(@"expand5",{w,packed},k/32);
+            launch(@"panel16",{packed,x,ref},1);
+            launch(@"panel5",{w,x,out},1);
+            [enc endEncoding];
+            [cmd commit];
+            [cmd waitUntilCompleted];
+            assert(cmd.status==MTLCommandBufferStatusCompleted);
+            assert(!memcmp(ref.contents,out.contents,out.length));
+        }
         // Short Q8 projection must agree bitwise with the padded panel,
         // including the final partial tile of the restart suffix.
         for(unsigned rows : {24u,25u,31u,32u}) {
