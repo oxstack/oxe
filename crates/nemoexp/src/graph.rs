@@ -2024,6 +2024,7 @@ fn moe(
     schedule: Schedule,
     w: &Weights,
     b: usize,
+    blocks: &[(crate::descriptor::Block, Weights)],
     cache: &mut Cache,
     remote: &mut Option<crate::mesh_fleet::Remote>,
     r: Batch,
@@ -2130,6 +2131,9 @@ fn moe(
         } else {
             cache.submit(b, &w.experts, &ids[..chunk.min(ids.len())], stats)?
         };
+        if b < 40 && !stats.prefilling && !streaming {
+            cache.oracle_after_route(b, &ids, blocks, stats);
+        }
         Ok((ids, weights, pending))
     };
     let latent_down = || {
@@ -2329,6 +2333,7 @@ fn moe(
     let single = b < 40 && r.len() == 1 && !stats.prefilling && !streaming;
     let early = single && cache.early_route(stq, stats.attn_hit_streak);
     let before = stats.decode_misses;
+    let before_stq = stats.stq_misses;
     let mut submitted = 0;
     let ready_routes = if early {
         let routes = route(cache, stats)?;
@@ -2410,6 +2415,13 @@ fn moe(
             } else {
                 0
             };
+            if stq {
+                stats.oracle_hit_streak = if stats.stq_misses == before_stq {
+                    stats.oracle_hit_streak.saturating_add(1)
+                } else {
+                    0
+                };
+            }
         }
         schedule.observe(prep + body);
     }
@@ -2676,6 +2688,9 @@ impl Graph {
         let start = Instant::now();
         let mut streams = self.embed(tokens)?;
         self.stats.backbone += start.elapsed();
+        if !prefilling {
+            cache.oracle_begin_step(tokens, &self.shared.plan.blocks, &mut self.stats);
+        }
         let tail = matches!(mode, TrunkMode::PrefillLast);
         self.layers_inner(cache, 0..40, &mut streams, gdp, journal, base, None, tail)?;
         Ok(self.readout(&streams))
@@ -2712,6 +2727,7 @@ impl Graph {
     ) -> Result<Batch> {
         self.stats.prefilling = false;
         let mut streams = self.embed(tokens)?;
+        cache.oracle_begin_step(tokens, &self.shared.plan.blocks, &mut self.stats);
         self.layers_inner(
             cache,
             0..40,
@@ -3151,6 +3167,7 @@ impl Graph {
                         .schedule(&self.shared, r.len(), block.mixer, base.is_some()),
                     w,
                     b,
+                    &self.shared.plan.blocks,
                     cache,
                     &mut self.remote,
                     r,
@@ -3165,6 +3182,7 @@ impl Graph {
             };
             write(streams, y, &v["hc_ffn_mix"], &v["hc_ffn_write"]);
         }
+        cache.oracle_sync_stats(&mut self.stats);
         self.stats.backbone += start.elapsed();
         Ok(())
     }
@@ -3248,6 +3266,7 @@ impl Graph {
                 .schedule(&self.shared, r.len(), Mixer::Dsa, false),
             w,
             40,
+            &self.shared.plan.blocks,
             cache,
             &mut self.remote,
             r,
@@ -4051,6 +4070,7 @@ fn attn_prefetch_drains_on_mixer_error() {
             control.schedule(&shared, 1, block.mixer, false),
             w,
             b,
+            &shared.plan.blocks,
             &mut cache,
             &mut None,
             vec![vec![1.; s.d]],

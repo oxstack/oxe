@@ -11,6 +11,7 @@ mod graph;
 mod hmx;
 pub mod mtp_screen;
 pub mod mxfp4;
+mod oracle;
 mod oxmx4z;
 mod pack_cache;
 mod q4;
