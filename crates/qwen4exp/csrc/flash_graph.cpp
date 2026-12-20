@@ -729,6 +729,7 @@ struct fg_ctx {
     fg_npu_direct_act_fn npu_direct_act_fn = nullptr;
     void * npu_direct_act_ud = nullptr;
     int npu_min_tokens = 64;
+    int npu_verify_min_tokens = 0;
     int64_t npu_max_act_bytes = 32LL << 20;
     int64_t npu_max_out_bytes = 64LL << 20;
     bool npu_failed = false;
@@ -11247,6 +11248,17 @@ struct G {
                t_pad * O * 2 <= c.npu_max_out_bytes;
     }
 
+    // Opt-in concurrent verify split (`OXE_QWEN4_VERIFY_HMX=auto|on`): allows `M=4..31`
+    // ONLY on async-overlapped dense ops (`hc_chain`, `qkv_gate`, `shexp_chain`, `shexp_gate_up`).
+    bool npu_verify_fits(int64_t T, int64_t K, int64_t O) const {
+        if (c.npu_verify_min_tokens <= 0 || T < c.npu_verify_min_tokens || T >= c.npu_min_tokens) {
+            return false;
+        }
+        const int64_t t_pad = (T + 31) & ~31LL;
+        return t_pad * K * 2 <= c.npu_max_act_bytes &&
+               t_pad * O * 2 <= c.npu_max_out_bytes;
+    }
+
     // Synchronous chunked NPU eligibility: true whenever at least one 32-row tile fits in
     // staging (`eval_mt` / `eval_hc_mix_mt` / `eval_hc_chain_mix_mt` sub-tile `T` by `max_rows`
     // so Layers 0-1 at `T = 2048` on multi-session `ns > 1` NEVER silently fall back to CPU!).
@@ -11575,7 +11587,8 @@ struct G {
             xn = ggml_reshape_2d(ctx0, xn, hc_dim, nt);
             cb(xn, "hc_norm", il);
         }
-        if (can_npu_hc_chain(w_down, w_up, xn)) {
+        if (can_npu_hc_chain(w_down, w_up, xn) ||
+            (w_inject && !inject && can_npu_hc_chain_verify(w_down, w_up, xn))) {
             if (w_inject && !inject) {
                 // Single-RPC in-VTCM `hc_down -> scale*SiLU -> hc_up` overlapped with CPU `w_inject`!
                 ggml_tensor * la[3] = {w_down, w_up, xn};
@@ -12700,7 +12713,8 @@ struct G {
         ggml_tensor * gate = nullptr;
         if (!cols_exact && c.npu_mm_fn && !c.npu_failed && m.npu_fused_qkv_gate.count(L.wqkv) &&
             cur->type == GGML_TYPE_F32 && ggml_is_contiguous(cur) &&
-            npu_fits(n_seq_tokens, L.wqkv->ne[0], L.wqkv->ne[1] + L.wqkv_gate->ne[1])) {
+            (npu_fits(n_seq_tokens, L.wqkv->ne[0], L.wqkv->ne[1] + L.wqkv_gate->ne[1]) ||
+             npu_verify_fits(n_seq_tokens, L.wqkv->ne[0], L.wqkv->ne[1] + L.wqkv_gate->ne[1]))) {
             // Overlap Hexagon HMX fused `qkv_gate` with CPU `ssm_beta` + `ssm_alpha` + `sigmoid/softplus/gate`.
             ggml_tensor * la[3] = {L.wqkv, L.wqkv_gate, cur};
             ggml_tensor * qg_tok = ggml_custom_4d(ctx0, GGML_TYPE_F32, 1, 1, 1, 1, la, 3, npu_qkv_gate_launch_op, GGML_N_TASKS_MAX, &c);
@@ -13173,8 +13187,10 @@ struct G {
         const bool npu_shexp = !cols_exact && c.npu_mm_fn && !c.npu_failed &&
                                m.npu_fused_shexp.count(L.ffn_gate_shexp) &&
                                cur->type == GGML_TYPE_F32 && ggml_is_contiguous(cur) &&
-                               npu_fits(n_tokens, L.ffn_gate_shexp->ne[0],
-                                        L.ffn_gate_shexp->ne[1] + L.ffn_up_shexp->ne[1]);
+                               (npu_fits(n_tokens, L.ffn_gate_shexp->ne[0],
+                                         L.ffn_gate_shexp->ne[1] + L.ffn_up_shexp->ne[1]) ||
+                                npu_verify_fits(n_tokens, L.ffn_gate_shexp->ne[0],
+                                                L.ffn_gate_shexp->ne[1] + L.ffn_up_shexp->ne[1]));
         ggml_tensor * shexp_tok = nullptr;
         if (npu_shexp) {
             ggml_tensor * la[3] = {L.ffn_gate_shexp, L.ffn_up_shexp, cur};
@@ -13414,6 +13430,21 @@ struct G {
         return can_npu_hc_chain_weights(w_down, w_up, xn->ne[1]);
     }
 
+    bool can_npu_hc_chain_verify(ggml_tensor * w_down, ggml_tensor * w_up, ggml_tensor * xn) const {
+        const int64_t hc_dim = HC * m.shape.embedding;
+        if (cols_exact || !c.npu_hc_chain_fn || c.npu_failed ||
+            !w_down || !w_up || !xn || xn->type != GGML_TYPE_F32 || !ggml_is_contiguous(xn) ||
+            !m.npu_tensors.count(w_down) || !m.npu_tensors.count(w_up) ||
+            w_down->ne[2] != 1 || w_down->ne[3] != 1 ||
+            w_up->ne[2] != 1 || w_up->ne[3] != 1 ||
+            w_down->ne[0] != hc_dim || w_up->ne[0] != w_down->ne[1] || w_up->ne[1] != hc_dim ||
+            w_down->ne[1] <= 0 || w_down->ne[1] > 512 || (w_down->ne[1] % 32) != 0 ||
+            (m.shape.embedding % 32) != 0) {
+            return false;
+        }
+        return npu_verify_fits(xn->ne[1], hc_dim, hc_dim);
+    }
+
     bool can_npu_hc_chain_sync(ggml_tensor * w_down, ggml_tensor * w_up, ggml_tensor * xn) const {
         const int64_t hc_dim = HC * m.shape.embedding;
         if (cols_exact || !c.npu_hc_chain_fn || c.npu_failed ||
@@ -13535,7 +13566,8 @@ struct G {
         const int64_t K = L.wqkv->ne[0], O = L.wqkv->ne[1] + L.wqkv_gate->ne[1];
         const int64_t nt = cur->ne[1];
         if (!cols_exact && c.npu_mm_fn && !c.npu_failed && m.npu_fused_qkv_gate.count(L.wqkv) &&
-            cur->type == GGML_TYPE_F32 && ggml_is_contiguous(cur) && npu_fits(nt, K, O)) {
+            cur->type == GGML_TYPE_F32 && ggml_is_contiguous(cur) &&
+            (npu_fits(nt, K, O) || npu_verify_fits(nt, K, O))) {
             ggml_tensor * la[3] = {L.wqkv, L.wqkv_gate, cur};
             ggml_tensor * tok = ggml_custom_4d(ctx0, GGML_TYPE_F32, 1, 1, 1, 1, la, 3,
                                                npu_qkv_gate_launch_op, GGML_N_TASKS_MAX, &c);
@@ -13606,7 +13638,7 @@ struct G {
             M <= 0 || M > 512 || (M % 32) != 0 || (K % 32) != 0 || (O % 32) != 0) {
             return false;
         }
-        return npu_fits(cur->ne[1], K, O);
+        return npu_fits(cur->ne[1], K, O) || npu_verify_fits(cur->ne[1], K, O);
     }
 
     NpuShexpChainOp launch_shexp_chain_full(const Layer & L, ggml_tensor * cur, int il) {
@@ -18664,6 +18696,11 @@ void fg_ctx_set_npu_mm_fn(fg_ctx * c, fg_npu_mm_fn fn, void * userdata, int min_
     c->npu_mm_ud = userdata;
     c->npu_min_tokens = min_tokens > 0 ? min_tokens : 64;
     c->npu_failed = false;
+}
+
+void fg_ctx_set_npu_verify_min_tokens(fg_ctx * c, int min_tokens) {
+    if (!c) return;
+    c->npu_verify_min_tokens = min_tokens > 0 ? min_tokens : 0;
 }
 
 void fg_ctx_set_npu_limits(fg_ctx * c, size_t max_act_bytes, size_t max_out_bytes) {

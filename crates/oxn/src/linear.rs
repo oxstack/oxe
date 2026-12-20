@@ -669,6 +669,114 @@ impl NpuCtx {
             .prefill_stream(active);
     }
 
+    /// True when the loaded accelerator skeleton advertises `OXN_CAP_STREAM`.
+    pub fn supports_stream(&self) -> bool {
+        self.backend
+            .lock()
+            .map(|mut st| st.be.supports_stream())
+            .unwrap_or(false)
+    }
+
+    /// True when `session` has an active `OXN_OP_STREAM` doorbell ring ready for non-blocking submit.
+    pub fn stream_ready(&self, session: usize) -> bool {
+        self.backend
+            .lock()
+            .map(|st| st.be.stream_ready(session))
+            .unwrap_or(false)
+    }
+
+    /// Non-blocking single-flight `OXN_OP_HC_CHAIN` doorbell submit when stream-ready.
+    /// Returns `Ok(None)` when the stream ring is not active or arguments require fallback.
+    pub fn try_stream_submit_hc_chain(
+        &self,
+        down: &NpuLinear,
+        up: &NpuLinear,
+        x: &NpuAct,
+        scale: f32,
+        pre_gated: bool,
+    ) -> Result<Option<(usize, NpuOut)>, String> {
+        if down.session != up.session || down.blobs.len() != 1 || up.blobs.len() != 1 {
+            return Ok(None);
+        }
+        let out = self.sess[down.session].out;
+        let flags = if pre_gated { crate::HC_F_PRE_GATED } else { 0 };
+        let (args, lay) =
+            self.build_hc_chain_args(down, up, x, scale, flags, out.slot, 0, out.len)?;
+        let mut st = self
+            .backend
+            .lock()
+            .map_err(|_| "npu: backend mutex poisoned")?;
+        if !st.be.stream_ready(down.session) {
+            return Ok(None);
+        }
+        st.ensure_hold_session(down.session)?;
+        st.be.stream_submit_hc_chain(down.session, &args)?;
+        Ok(Some((
+            down.session,
+            NpuOut {
+                ptr: out.ptr as *const u16,
+                lay,
+            },
+        )))
+    }
+
+    /// Wait for the in-flight async doorbell op on `session` and record GEMM stats.
+    pub fn stream_wait_and_record(&self, session: usize) -> Result<crate::GemmStats, String> {
+        let s = {
+            let mut st = self
+                .backend
+                .lock()
+                .map_err(|_| "npu: backend mutex poisoned")?;
+            st.be.stream_wait_stats(session)?
+        };
+        self.record_gemm_stats(1, &s);
+        Ok(s)
+    }
+
+    /// Non-blocking single-flight `OXN_OP_HC_CHAIN` doorbell submit (requires `stream_ready(lin.session)`).
+    pub fn stream_submit_hc_chain(
+        &self,
+        session: usize,
+        args: &crate::HcChainArgs,
+    ) -> Result<(), String> {
+        let mut st = self
+            .backend
+            .lock()
+            .map_err(|_| "npu: backend mutex poisoned")?;
+        st.be.stream_submit_hc_chain(session, args)
+    }
+
+    /// Non-blocking single-flight `OXN_OP_GEMM` doorbell submit.
+    pub fn stream_submit_gemm(&self, session: usize, args: &crate::GemmArgs) -> Result<(), String> {
+        let mut st = self
+            .backend
+            .lock()
+            .map_err(|_| "npu: backend mutex poisoned")?;
+        st.be.stream_submit_gemm(session, args)
+    }
+
+    /// Non-blocking single-flight `OXN_OP_GEMM_W8A8` doorbell submit.
+    pub fn stream_submit_gemm_w8a8(
+        &self,
+        session: usize,
+        args: &crate::GemmW8a8Args,
+    ) -> Result<(), String> {
+        let mut st = self
+            .backend
+            .lock()
+            .map_err(|_| "npu: backend mutex poisoned")?;
+        st.be.stream_submit_gemm_w8a8(session, args)
+    }
+
+    /// Wait for the in-flight async doorbell op on `session`.
+    pub fn stream_wait_stats(&self, session: usize) -> Result<crate::GemmStats, String> {
+        let mut st = self
+            .backend
+            .lock()
+            .map_err(|_| "npu: backend mutex poisoned")?;
+        st.be.stream_wait_stats(session)
+    }
+
     /// Explicitly release any multi-session `OXN_RES_HOLD` lock back to `OXN_RES_PEROP`.
     /// No-op for single-session contexts (which hold VTCM+HMX for the lifetime of the session).
     pub fn release_resmode(&self) -> Result<(), String> {

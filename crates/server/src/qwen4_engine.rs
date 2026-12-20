@@ -3250,6 +3250,7 @@ impl Qwen4Engine {
                     ud,
                     npu.min_tokens,
                 );
+                ctx.set_npu_verify_min_tokens(npu.verify_hmx_min_tokens());
                 ctx.set_npu_limits(npu.max_act_bytes(), npu.max_out_bytes());
                 ctx.set_npu_hc_mix_fn(
                     Some(qwen4exp::npu_prefill::Qwen4NpuPrefill::hc_mix_callback()),
@@ -5613,6 +5614,12 @@ impl Qwen4Engine {
             self.logits_dirty_row = None;
             (na, cm)
         } else {
+            #[cfg(feature = "flash-npu")]
+            let _npu_lease = self
+                ._npu
+                .as_deref()
+                .filter(|npu| npu.verify_hmx_enabled() && n >= 4)
+                .map(|npu| npu.begin_prefill_lease(n));
             let mut am = [0i32; qwen4exp::mtp_graph::MAX_VERIFY];
             let verified = {
                 if is_tree {
@@ -6890,6 +6897,12 @@ impl Qwen4Engine {
                 .copy_from_slice(&self.spec_lbuf[last_node * n_vocab..(last_node + 1) * n_vocab]);
             self.logits_dirty_row = None;
         } else {
+            #[cfg(feature = "flash-npu")]
+            let _npu_lease = self
+                ._npu
+                .as_deref()
+                .filter(|npu| npu.verify_hmx_enabled() && n >= 4)
+                .map(|npu| npu.begin_prefill_lease(n));
             let mut am = [0i32; qwen4exp::mtp_graph::MAX_VERIFY];
             // Arm only head witnesses. Hidden and recurrent rows stay complete.
             self.ctx.arm_verify(&[], !self.is_fast_mode_active());
