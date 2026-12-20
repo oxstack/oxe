@@ -721,7 +721,7 @@ impl NemoSession {
         }
         let mut jobs = vec![];
         let mut seen = vec![false; keys];
-        let mut remaining = arena.cache.limits();
+        let mut remaining = arena.cache.hint_limits();
         for record in data.chunks_exact(stride) {
             let k = u32::from_le_bytes(record[..4].try_into().unwrap()) as usize;
             let expert = self
@@ -782,7 +782,7 @@ impl NemoSession {
             if arena.cache.stq.is_some() {
                 return Err("MXFP4 hints cannot warm STQ".into());
             }
-            let mut remaining = arena.cache.limits();
+            let mut remaining = arena.cache.hint_limits();
             let mut seen = vec![false; 41 * s.experts];
             for bytes in hint.as_chunks::<4>().0.iter().take(41 * s.experts) {
                 let k = u32::from_le_bytes(*bytes) as usize;
@@ -951,6 +951,9 @@ impl NemoSession {
         self.graph.shared.lock()?.cache.release_ring();
         Ok(())
     }
+    pub fn set_fast_sigma_decode(&mut self, active: bool) {
+        self.graph.stats.fast_sigma = active;
+    }
     pub fn set_fast_stq_decode(&mut self, active: bool) {
         self.graph.stats.fast_stq = active;
     }
@@ -996,8 +999,16 @@ impl NemoSession {
             self.graph.stats.attn_prefetch_hits,
             self.graph.shared.expert_overlap
         );
+        let s = &self.graph.stats;
+        if s.w1_sigma_rows_total > 0 {
+            stats.push_str(&format!(
+                " w1_sigma_rows_total={} w1_sigma_rows_pruned={} w1_sigma_exact_cs_pruned={}",
+                s.w1_sigma_rows_total, s.w1_sigma_rows_pruned, s.w1_sigma_exact_cs_pruned
+            ));
+        }
         // Never wait on a concurrent forward just to report diagnostics.
         if let Ok(arena) = self.graph.shared.arena.try_lock() {
+            stats.push_str(&arena.cache.zip_stats());
             if let Some(store) = &arena.cache.stq {
                 stats.push_str(&store.stats(arena.cache.capacity() * SLOT as usize));
             } else if let Some(info) = arena.cache.fast_stats() {

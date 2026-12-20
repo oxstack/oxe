@@ -1,6 +1,8 @@
 //! GGML MXFP4 rows. A partial final block still occupies 17 bytes.
+pub(crate) mod sigma;
 use int8_gemm::{Order, Packed};
 use rayon::prelude::*;
+pub(crate) use sigma::tail_norms;
 pub(crate) const LUT: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
 
 #[inline]
@@ -1172,6 +1174,12 @@ impl DecodeScratch {
             self.slots[rank] = base + i;
         }
         let stride = s.latent / 32 * 17;
+        let prune = sigma::enabled(cache.sigma, b, latent.len(), stats);
+        let rem: [f64; 8] = if prune {
+            std::array::from_fn(|i| sigma::tail(&inputs[i]))
+        } else {
+            [0.; 8]
+        };
         for (wave, ranks) in order[..len].chunks(WAVE).enumerate() {
             let begin = std::time::Instant::now();
             let n = ranks.len();
@@ -1185,8 +1193,29 @@ impl DecodeScratch {
             // Lay repeated experts out tile-first so a worker loads the
             // weight tile once for up to eight inputs. The usual single
             // token uses contiguous rows with independent work per expert.
-            let shared = ranks.windows(2).any(|r| ids[r[0]] == ids[r[1]]);
-            if shared {
+            let shared = !prune && ranks.windows(2).any(|r| ids[r[0]] == ids[r[1]]);
+            if prune {
+                let mut counts = [sigma::Counts::default(); WAVE];
+                hidden
+                    .par_chunks_mut(s.hidden)
+                    .zip(counts[..n].par_iter_mut())
+                    .enumerate()
+                    .for_each(|(i, (out, c))| {
+                        let rank = ranks[i];
+                        let token = rank / 10;
+                        *c = sigma::run(
+                            weights[i].0,
+                            cache.tail_norms(b, ids[rank]),
+                            &inputs[token],
+                            rem[token],
+                            cache.sigma,
+                            out,
+                        )
+                    });
+                for c in &counts[..n] {
+                    c.record(stats, s.hidden)
+                }
+            } else if shared {
                 crate::dispatch::chunks(hidden, n * 32, 1, |i, dst| {
                     let mut rows = dst.as_chunks_mut::<32>().0.iter_mut();
                     let mut first = 0;

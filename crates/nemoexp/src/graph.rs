@@ -2420,6 +2420,37 @@ fn evaluate_order(
     if order.is_empty() {
         return;
     }
+    if mxfp4::sigma::enabled(cache.sigma, b, x.len(), stats) {
+        let s = cache.shape();
+        let rem: Vec<_> = x.iter().map(mxfp4::sigma::tail).collect();
+        let results: Vec<_> = order
+            .par_iter()
+            .map(|&rank| {
+                let id = ids[rank];
+                let t = rank / 10;
+                let (up, down) = cache.weights(b, id);
+                let mut a = vec![0.; s.hidden];
+                let mut y = vec![0.; s.latent];
+                let counts = mxfp4::sigma::run(
+                    up,
+                    cache.tail_norms(b, id),
+                    &x[t],
+                    rem[t],
+                    cache.sigma,
+                    &mut a,
+                );
+                let (scales, codes) = down.split_at(s.hidden * s.latent / 32);
+                let zeros = mxfp4::apply(s.hidden, s.latent, scales, codes, &a, &mut y).unwrap();
+                (rank, y, counts, zeros)
+            })
+            .collect();
+        for (rank, y, counts, zeros) in results {
+            outputs[rank] = y;
+            counts.record(stats, s.hidden);
+            stats.zeros += zeros as u64;
+        }
+        return;
+    }
     let groups: Vec<_> = order
         .chunk_by(|&i, &j| ids[i] == ids[j])
         .flat_map(|g| g.chunks(mxfp4::GROUP))

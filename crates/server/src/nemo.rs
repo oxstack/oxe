@@ -300,9 +300,12 @@ impl Engine for Nano {
         Ok(())
     }
     fn set_fast_mode(&mut self, _mode: FastMode) {
+        self.inner.set_fast_sigma_decode(false);
         self.inner.set_fast_stq_decode(false);
     }
     fn set_decode_mode(&mut self, mode: FastMode) {
+        self.inner
+            .set_fast_sigma_decode(mode.is_fast() && !mode.is_turbo() && !self.stq_loaded);
         self.inner
             .set_fast_stq_decode(self.stq_loaded && mode.is_fast() && !mode.is_turbo());
     }
