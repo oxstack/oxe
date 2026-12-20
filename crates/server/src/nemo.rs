@@ -601,14 +601,10 @@ impl Engine for Nano {
         }))
     }
     fn decode_top1(&mut self, token: u32) -> Result<Top1> {
-        let timed = self.time_sampling();
-        let row = self.decode(token)?;
-        let start = timed.then(std::time::Instant::now);
-        let top = Top1::from_row(row);
-        if let Some(start) = start {
-            self.record_sampling(start.elapsed());
-        }
-        Ok(top)
+        let (tok, score) = self.inner.decode_top1(token).map_err(EngineError)?;
+        self.sam.extend(token);
+        self.episodes.commit(self.inner.tokens(), self.n_past() - 1);
+        Ok(Top1 { token: tok, score })
     }
     fn decode_argmax(&mut self, token: u32) -> Result<u32> {
         Ok(self.decode_top1(token)?.token)

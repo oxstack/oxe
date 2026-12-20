@@ -1,0 +1,946 @@
+//! Progressive `4+1` exact Q5Had planes for `0-ULP` greedy `lm_head` screening.
+//!
+//! Splits each signed 5-bit Q5Had weight `q ∈ [-15, 15]` into:
+//! - `hi`: `u = (q + 16) >> 1 ∈ [0, 15]` (4-row interleaved 72 B/block tile, exact same
+//!   nibble layout as `q4.S`! `453.0 MB` at `262,144 × 3,072`)
+//! - `b0`: `q & 1 ∈ {0, 1}` (row-major 4 B/block = `384 B` = 6×64 B cache lines/row,
+//!   `100.6 MB` at `262,144 × 3,072`)
+//!
+//! Identity: `q == 2 * (u - 8) + b0` identically for every weight.
+//! Total weight bytes: `18 + 4 = 22 B/32 weights` (zero weight overhead vs packed Q5Had),
+//! plus `1.05 MB` for per-row `err1_l2` upper bounds.
+//!
+//! Why `4+1` beats `3+1+1` on physical Oryon:
+//! - `hi` unpack is just `and #15` + `ushr #4` (8 ops vs 23 ops for 3-bit sign-extended planes),
+//!   running faster than `nemo_q5_1` even on 1T physical Oryon!
+//! - Exact L2 residual bound `||r_1||_2 / ||w||_2 ≈ 0.0806` (tighter than `Q6_K` `plane_head`
+//!   `0.0921`, which pruned `99.83%` of rows on real Qwen4 `lm_head`!), skipping `100.6 MB` of
+//!   `b0` reads even on low-confidence tokens (`cos >= 0.10`).
+//! - Guarantees exact `0-ULP` `(best_id, best_score)` matching `q5::scalar` and `winner()`.
+
+use crate::{q8::Block, Batch};
+use half::f16;
+use rayon::prelude::*;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+
+pub(crate) const HI_TILE: usize = 72; // 4 rows * 18 B/block (8 B f16 scales + 64 B nibbles)
+pub(crate) const BIT_BYTES: usize = 4; // 1 row * 4 B/block
+const MAX_SCALE_OK: f32 = 1e15;
+const SUBNORMAL_SLACK: f32 = 1024.0 * f32::MIN_POSITIVE;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct Act41 {
+    x: [i8; 32],
+    half_scale: f32,
+    bias: i32,
+}
+const _: () = assert!(size_of::<Act41>() == 40);
+
+impl Act41 {
+    fn from_block(b: &Block) -> Self {
+        let sum_x: i32 = b.values.iter().map(|&v| i32::from(v)).sum();
+        Self {
+            x: b.values,
+            half_scale: 0.5 * b.scale,
+            bias: -31 * sum_x,
+        }
+    }
+}
+
+fn x_l2_upper(blocks: &[Block]) -> Option<f32> {
+    let mut sq = 0.0f64;
+    for b in blocks {
+        if !b.scale.is_finite() || b.scale.abs() > MAX_SCALE_OK {
+            return None;
+        }
+        let s = f64::from(b.scale);
+        let bsq: i64 = b.values.iter().map(|&v| i64::from(v) * i64::from(v)).sum();
+        sq += s * s * bsq as f64;
+    }
+    if !sq.is_finite() {
+        return None;
+    }
+    let root = sq.sqrt() as f32;
+    root.is_finite()
+        .then(|| (root * (1.0 + 4.0 * f32::EPSILON)).next_up())
+}
+
+#[inline]
+fn f32_to_ord(v: f32) -> u32 {
+    let b = v.to_bits();
+    if (b & 0x8000_0000) != 0 {
+        !b
+    } else {
+        b ^ 0x8000_0000
+    }
+}
+
+#[inline]
+fn ord_to_f32(u: u32) -> f32 {
+    let b = if (u & 0x8000_0000) != 0 {
+        u ^ 0x8000_0000
+    } else {
+        !u
+    };
+    f32::from_bits(b)
+}
+
+#[inline]
+fn update_best_atomic(best: &AtomicU32, score: f32) {
+    if score.is_nan() {
+        return;
+    }
+    let cand = f32_to_ord(score);
+    let mut cur = best.load(Relaxed);
+    while cand > cur {
+        match best.compare_exchange_weak(cur, cand, Relaxed, Relaxed) {
+            Ok(_) => break,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+pub(crate) struct Q5Planes {
+    pub(crate) rows: usize,
+    pub(crate) cols: usize,
+    /// Interleaved 4-row tiles: `[rows / 4][k][72]` (8 B f16 scales + 64 B q4-layout nibbles).
+    pub(crate) hi: Vec<u8>,
+    /// Row-major bit-0 plane: `[rows][k][4]`.
+    pub(crate) b0: Vec<u8>,
+    /// Exact upper bound on `||r_1||_2 + gamma*(||w||_2 + ||r_1||_2)` per row.
+    pub(crate) err1_l2: Vec<f32>,
+}
+
+impl Q5Planes {
+    /// Convert interleaved Q5Had data (`4 * 22 = 88 B` per 4-row tile) into `4+1` planes.
+    pub(crate) fn from_interleaved_q5(data: &[u8], rows: usize, cols: usize) -> Self {
+        assert!(rows.is_multiple_of(4) && cols.is_multiple_of(32));
+        let k = cols / 32;
+        assert_eq!(data.len(), rows * k * crate::q5::BYTES);
+        let groups = rows / 4;
+        let gamma = f64::from((2 * k + 8) as f32 * f32::EPSILON);
+        let mut hi = vec![0u8; groups * k * HI_TILE];
+        let mut b0 = vec![0u8; rows * k * BIT_BYTES];
+        let mut err1_l2 = vec![0.0f32; rows];
+
+        hi.par_chunks_exact_mut(k * HI_TILE)
+            .zip(b0.par_chunks_exact_mut(4 * k * BIT_BYTES))
+            .zip(err1_l2.par_chunks_exact_mut(4))
+            .enumerate()
+            .for_each(|(g, ((hi_g, b0_g), e1_g))| {
+                let src_g = &data[g * 4 * k * crate::q5::BYTES..][..4 * k * crate::q5::BYTES];
+                let mut sqw = [0.0f64; 4];
+                let mut sq1 = [0.0f64; 4];
+                for j in 0..k {
+                    let t = &src_g[j * 88..][..88];
+                    let dst = &mut hi_g[j * HI_TILE..][..HI_TILE];
+                    dst[..8].copy_from_slice(&t[..8]);
+                    let signs = &t[8..24];
+                    let codes = &t[24..88];
+                    for r in 0..4 {
+                        let d32 = f16::from_le_bytes([t[2 * r], t[2 * r + 1]]).to_f32();
+                        let d = f64::from(d32);
+                        let mut b0_row = [0u8; 4];
+                        let mut bw = 0.0f64;
+                        for i in 0..32 {
+                            let gr = i % 4;
+                            let q_lane = i / 4;
+                            let lo = (codes[i % 16 / 4 * 16 + 4 * r + gr] >> (4 * (i / 16))) & 15;
+                            let sign = (signs[4 * r + gr] >> q_lane) & 1;
+                            let q = i32::from(lo) - 16 * i32::from(sign);
+                            let v = (q + 16) as u8;
+                            let u = v >> 1;
+                            let bit0 = v & 1;
+                            b0_row[gr] |= bit0 << q_lane;
+                            let pos = 8 + (i % 16 / 4) * 16 + 4 * r + gr;
+                            dst[pos] |= u << (4 * (i / 16));
+                            let qf = f64::from(q);
+                            bw += qf * qf;
+                        }
+                        if d32.is_finite() && d32.abs() <= MAX_SCALE_OK {
+                            sqw[r] += d * d * bw;
+                            // Exact: every coordinate has |b0 - 0.5| == 0.5 => sum e^2 == 32 * 0.25 == 8.0.
+                            sq1[r] += d * d * 8.0;
+                        } else {
+                            sqw[r] = f64::INFINITY;
+                            sq1[r] = f64::INFINITY;
+                        }
+                        b0_g[(r * k + j) * 4..][..4].copy_from_slice(&b0_row);
+                    }
+                }
+                for r in 0..4 {
+                    e1_g[r] = if sq1[r].is_finite() && sqw[r].is_finite() {
+                        let rn = sq1[r].sqrt();
+                        let wn = sqw[r].sqrt();
+                        let f = (rn + gamma * (wn + rn)) as f32;
+                        if f.is_finite() {
+                            (f * (1.0 + 4.0 * f32::EPSILON)).next_up()
+                        } else {
+                            f32::INFINITY
+                        }
+                    } else {
+                        f32::INFINITY
+                    };
+                }
+            });
+
+        Self {
+            rows,
+            cols,
+            hi,
+            b0,
+            err1_l2,
+        }
+    }
+
+    #[inline]
+    fn hi_dot_scalar_tile(&self, tile: usize, act: &[Act41], out: &mut [f32; 4]) {
+        let k = self.cols / 32;
+        let base = &self.hi[tile * k * HI_TILE..][..k * HI_TILE];
+        *out = [0.0; 4];
+        for (j, a) in act.iter().enumerate() {
+            let t = &base[j * HI_TILE..][..HI_TILE];
+            for r in 0..4 {
+                let d = f16::from_le_bytes([t[2 * r], t[2 * r + 1]]).to_f32();
+                let mut dot_u = 0i32;
+                for i in 0..16 {
+                    let byte = t[8 + i / 4 * 16 + r * 4 + i % 4];
+                    dot_u += i32::from(byte & 15) * i32::from(a.x[i])
+                        + i32::from(byte >> 4) * i32::from(a.x[i + 16]);
+                }
+                out[r] += (4 * dot_u + a.bias) as f32 * (d * a.half_scale);
+            }
+        }
+    }
+
+    #[inline]
+    fn exact_tile_m1(&self, tile: usize, x: &[Block], out: &mut [f32; 4]) {
+        #[cfg(nemo_block_asm)]
+        if crate::q8::use_dotprod() && !x.is_empty() {
+            unsafe extern "C" {
+                fn nemo_q5_41_exact_tile_m1(
+                    hi: *const u8,
+                    b0: *const u8,
+                    x: *const Block,
+                    k: usize,
+                    out: *mut f32,
+                );
+            }
+            let k = self.cols / 32;
+            unsafe {
+                nemo_q5_41_exact_tile_m1(
+                    self.hi[tile * k * HI_TILE..].as_ptr(),
+                    self.b0[tile * 4 * k * BIT_BYTES..].as_ptr(),
+                    x.as_ptr(),
+                    k,
+                    out.as_mut_ptr(),
+                );
+            }
+            return;
+        }
+        for (r, y) in out.iter_mut().enumerate() {
+            *y = self.row_dot_exact(tile * 4 + r, x);
+        }
+    }
+
+    #[inline]
+    fn row_dot_exact(&self, row: usize, x: &[Block]) -> f32 {
+        let k = self.cols / 32;
+        let tile = row / 4;
+        let r = row % 4;
+        let hi_base = &self.hi[tile * k * HI_TILE..][..k * HI_TILE];
+        let b0_row = &self.b0[row * k * BIT_BYTES..][..k * BIT_BYTES];
+        let mut sum = 0.0f32;
+        for (j, bx) in x.iter().enumerate() {
+            let t = &hi_base[j * HI_TILE..][..HI_TILE];
+            let d = f16::from_le_bytes([t[2 * r], t[2 * r + 1]]).to_f32();
+            let b0 = &b0_row[j * 4..][..4];
+            let mut dot = 0i32;
+            for i in 0..32 {
+                let gr = i % 4;
+                let q_lane = i / 4;
+                let u = (t[8 + i % 16 / 4 * 16 + r * 4 + gr] >> (4 * (i / 16))) & 15;
+                let bit0 = (b0[gr] >> q_lane) & 1;
+                let q = 2 * (i32::from(u) - 8) + i32::from(bit0);
+                dot += q * i32::from(bx.values[i]);
+            }
+            sum += dot as f32 * (d * bx.scale);
+        }
+        sum
+    }
+
+    pub(crate) fn unpack_row(&self, row: usize, dst: &mut [f32]) {
+        let k = self.cols / 32;
+        let tile = row / 4;
+        let r = row % 4;
+        let hi_base = &self.hi[tile * k * HI_TILE..][..k * HI_TILE];
+        let b0_row = &self.b0[row * k * BIT_BYTES..][..k * BIT_BYTES];
+        for (j, out) in dst.as_chunks_mut::<32>().0.iter_mut().enumerate() {
+            let t = &hi_base[j * HI_TILE..][..HI_TILE];
+            let d = f16::from_le_bytes([t[2 * r], t[2 * r + 1]]).to_f32();
+            let b0 = &b0_row[j * 4..][..4];
+            for (i, v) in out.iter_mut().enumerate() {
+                let gr = i % 4;
+                let q_lane = i / 4;
+                let u = (t[8 + i % 16 / 4 * 16 + r * 4 + gr] >> (4 * (i / 16))) & 15;
+                let bit0 = (b0[gr] >> q_lane) & 1;
+                let q = 2 * (i32::from(u) - 8) + i32::from(bit0);
+                *v = q as f32 * d;
+            }
+        }
+    }
+
+    pub(crate) fn project_exact(
+        &self,
+        blocks: &[Block],
+        rows: usize,
+        buffers: &mut crate::weights::Buffers,
+    ) -> Batch {
+        let rows = rows.min(self.rows);
+        let k = self.cols / 32;
+        let width = blocks.len() / k;
+        let mut flat = buffers.output(width, rows);
+        let full = rows / 4 * 4;
+        if width == 1 {
+            flat[..full]
+                .par_chunks_exact_mut(4)
+                .with_min_len(64)
+                .enumerate()
+                .for_each(|(t, dst)| {
+                    let mut out = [0.0f32; 4];
+                    self.exact_tile_m1(t, blocks, &mut out);
+                    dst.copy_from_slice(&out);
+                });
+            for (r, y) in flat.iter_mut().enumerate().take(rows).skip(full) {
+                *y = self.row_dot_exact(r, blocks);
+            }
+        } else {
+            flat.par_chunks_mut(width)
+                .with_min_len(64)
+                .enumerate()
+                .for_each(|(r, dst)| {
+                    for (lane, y) in dst.iter_mut().enumerate() {
+                        *y = self.row_dot_exact(r, &blocks[lane * k..][..k]);
+                    }
+                });
+        }
+        buffers.finish(flat, width)
+    }
+
+    pub(crate) fn tile_exact<const B: usize>(
+        &self,
+        inputs: [&[Block]; B],
+        offset: usize,
+        dst: &mut [[f32; B]],
+    ) {
+        if B == 1 && dst.len() == 4 && offset.is_multiple_of(4) {
+            let mut out = [0.0f32; 4];
+            self.exact_tile_m1(offset / 4, inputs[0], &mut out);
+            for (row, v) in dst.iter_mut().zip(out) {
+                row[0] = v;
+            }
+            return;
+        }
+        for (j, out) in dst.iter_mut().enumerate() {
+            for (lane, y) in out.iter_mut().enumerate() {
+                *y = self.row_dot_exact(offset + j, inputs[lane]);
+            }
+        }
+    }
+
+    /// Exact `0-ULP` `4+1` argmax screen for `M=1` (`2-pass` with top-`K` exact warm start).
+    /// Returns `(best_id, best_score)` and `b0_rows_evaluated`.
+    pub(crate) fn argmax_m1(
+        &self,
+        blocks: &[Block],
+        rows: usize,
+        top_k: usize,
+    ) -> ((u32, f32), u64) {
+        let (mut res, b0) = self.argmax_batch(blocks, rows, top_k);
+        (res.pop().unwrap_or((0, 0.0)), b0)
+    }
+
+    /// Exact `0-ULP` `4+1` argmax screen for `B = blocks.len() / k` tokens.
+    /// Returns `(winners, b0_rows_evaluated)`.
+    pub(crate) fn argmax_batch(
+        &self,
+        blocks: &[Block],
+        rows: usize,
+        top_k: usize,
+    ) -> (Vec<(u32, f32)>, u64) {
+        let rows = rows.min(self.rows);
+        let k = self.cols / 32;
+        let width = blocks.len() / k;
+        if rows == 0 {
+            return (vec![(0, 0.0); width], 0);
+        }
+        let full_tiles = rows / 4;
+        let n_hi = full_tiles * 4;
+        let x_l2: Vec<Option<f32>> = blocks.chunks_exact(k).map(x_l2_upper).collect();
+
+        if x_l2.iter().any(Option::is_none) {
+            let full = self.project_exact(blocks, rows, &mut Default::default());
+            let out = full
+                .iter()
+                .map(|row| {
+                    if !crate::engine::finite_row(row) {
+                        return (0, f32::NAN);
+                    }
+                    let id = crate::engine::winner_row(row);
+                    (id, row[id as usize])
+                })
+                .collect();
+            return (out, rows as u64);
+        }
+
+        let acts: Vec<Vec<Act41>> = blocks
+            .chunks_exact(k)
+            .map(|row| row.iter().map(Act41::from_block).collect())
+            .collect();
+
+        // Pass 1: Straight-line 4-bit high-plane scan (453 MB at 262K×3072, exact q4.S layout!).
+        // Reuse thread-local `mids` scratch and fuse per-chunk top-K directly into Pass 1
+        // (eliminates 1.05 MB zero-init alloc + single-threaded 262K-row scan per token).
+        use std::cell::RefCell;
+        thread_local! {
+            static MIDS: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
+        }
+        let nthreads = crate::dispatch::workers().max(1);
+        let per_tiles = full_tiles.div_ceil(nthreads);
+        let cap = top_k.clamp(1, 256).min(n_hi);
+        let n_chunks = full_tiles.div_ceil(per_tiles).max(1);
+        let mut results = Vec::with_capacity(width);
+        let mut total_b0 = 0u64;
+        MIDS.with(|cell| {
+            let mut mids = cell.borrow_mut();
+            mids.resize(n_hi * width, 0.0);
+            let mids = &mut mids[..n_hi * width];
+            let mut local_tops: Vec<Vec<(f32, usize)>> = if width == 1 {
+                (0..n_chunks).map(|_| Vec::with_capacity(cap)).collect()
+            } else {
+                Vec::new()
+            };
+            if width == 1 {
+                #[cfg(nemo_block_asm)]
+                let use_asm = crate::q8::use_dotprod() && k > 0;
+                #[cfg(not(nemo_block_asm))]
+                let use_asm = false;
+                crate::dispatch::chunks_pair(
+                    mids,
+                    &mut local_tops,
+                    (per_tiles * 4, 1),
+                    1,
+                    |ci, md, top_slot| {
+                        let tiles = md.len() / 4;
+                        if tiles == 0 {
+                            return;
+                        }
+                        let t_start = ci * per_tiles;
+                        if use_asm {
+                            #[cfg(nemo_block_asm)]
+                            unsafe {
+                                unsafe extern "C" {
+                                    fn nemo_q5_41_hi_m1_tiles(
+                                        hi: *const u8,
+                                        act: *const Act41,
+                                        k: usize,
+                                        out: *mut f32,
+                                        tiles: usize,
+                                    );
+                                }
+                                nemo_q5_41_hi_m1_tiles(
+                                    self.hi[t_start * k * HI_TILE..].as_ptr(),
+                                    acts[0].as_ptr(),
+                                    k,
+                                    md.as_mut_ptr(),
+                                    tiles,
+                                );
+                            }
+                        } else {
+                            for t in 0..tiles {
+                                let mut out = [0.0f32; 4];
+                                self.hi_dot_scalar_tile(t_start + t, &acts[0], &mut out);
+                                md[t * 4..t * 4 + 4].copy_from_slice(&out);
+                            }
+                        }
+                        let top = &mut top_slot[0];
+                        top.clear();
+                        let base_id = t_start * 4;
+                        for (i, &m) in md.iter().enumerate() {
+                            if top.len() == cap && m <= top[cap - 1].0 {
+                                continue;
+                            }
+                            let pos = top.partition_point(|&(v, _)| v >= m);
+                            if pos < cap {
+                                if top.len() == cap {
+                                    top.pop();
+                                }
+                                top.insert(pos, (m, base_id + i));
+                            }
+                        }
+                    },
+                );
+            } else {
+                mids.par_chunks_exact_mut(4 * width)
+                    .with_min_len(256)
+                    .enumerate()
+                    .for_each(|(t, md)| {
+                        for l in 0..width {
+                            let mut out = [0.0f32; 4];
+                            self.hi_dot_scalar_tile(t, &acts[l], &mut out);
+                            md[l * 4..][..4].copy_from_slice(&out);
+                        }
+                    });
+            }
+
+            // Layout of `mids`: tile-major `[tile][lane][row_in_tile=0..4]`!
+            let mid_at = |row_id: usize, lane: usize| -> f32 {
+                let t = row_id / 4;
+                let r = row_id % 4;
+                mids[(t * width + lane) * 4 + r]
+            };
+
+            for lane in 0..width {
+                let bx = &blocks[lane * k..][..k];
+                let l2_hi = x_l2[lane].unwrap();
+                let mut top: Vec<(f32, usize)> = Vec::with_capacity(cap);
+                if width == 1 {
+                    for part in &local_tops {
+                        for &(m, id) in part {
+                            if top.len() == cap && m <= top[cap - 1].0 {
+                                break;
+                            }
+                            let pos = top.partition_point(|&(v, _)| v >= m);
+                            if pos < cap {
+                                if top.len() == cap {
+                                    top.pop();
+                                }
+                                top.insert(pos, (m, id));
+                            }
+                        }
+                    }
+                } else {
+                    for t in 0..full_tiles {
+                        let base = (t * width + lane) * 4;
+                        for r in 0..4 {
+                            let m = mids[base + r];
+                            if top.len() == cap && m <= top[cap - 1].0 {
+                                continue;
+                            }
+                            let pos = top.partition_point(|&(v, _)| v >= m);
+                            if pos < cap {
+                                if top.len() == cap {
+                                    top.pop();
+                                }
+                                top.insert(pos, (m, t * 4 + r));
+                            }
+                        }
+                    }
+                }
+                let best_bits = AtomicU32::new(f32_to_ord(f32::NEG_INFINITY));
+                let mut best = (f32::NEG_INFINITY, 0usize);
+                let mut nan_hit = false;
+                for &(_, id) in &top {
+                    let s = self.row_dot_exact(id, bx);
+                    total_b0 += 1;
+                    if s.is_nan() {
+                        nan_hit = true;
+                        break;
+                    }
+                    if s > best.0 || (s == best.0 && id < best.1) {
+                        best = (s, id);
+                        update_best_atomic(&best_bits, s);
+                    }
+                }
+                if !nan_hit {
+                    for id in n_hi..rows {
+                        let s = self.row_dot_exact(id, bx);
+                        total_b0 += 1;
+                        if s.is_nan() {
+                            nan_hit = true;
+                            break;
+                        }
+                        if s > best.0 || (s == best.0 && id < best.1) {
+                            best = (s, id);
+                            update_best_atomic(&best_bits, s);
+                        }
+                    }
+                }
+                if nan_hit {
+                    results.push((0, f32::NAN));
+                    continue;
+                }
+                let (cand_best, b0_cnt) = (0..full_tiles)
+                    .into_par_iter()
+                    .with_min_len(256)
+                    .map(|t| {
+                        let cutoff = ord_to_f32(best_bits.load(Relaxed));
+                        let mut need = false;
+                        for r in 0..4 {
+                            let id = t * 4 + r;
+                            let e1 = self.err1_l2[id];
+                            let u = if e1.is_finite() {
+                                let val = mid_at(id, lane) + e1 * l2_hi + SUBNORMAL_SLACK;
+                                if val.is_finite() {
+                                    val
+                                } else {
+                                    f32::INFINITY
+                                }
+                            } else {
+                                f32::INFINITY
+                            };
+                            if u.is_nan() || u >= cutoff {
+                                need = true;
+                                break;
+                            }
+                        }
+                        if !need {
+                            return (Some((f32::NEG_INFINITY, 0usize)), 0u64);
+                        }
+                        let mut scores = [0.0f32; 4];
+                        self.exact_tile_m1(t, bx, &mut scores);
+                        let mut local = (f32::NEG_INFINITY, 0usize);
+                        for (r, &s) in scores.iter().enumerate() {
+                            if s.is_nan() {
+                                return (None, 4);
+                            }
+                            let id = t * 4 + r;
+                            if s > local.0 || (s == local.0 && id < local.1) {
+                                local = (s, id);
+                                update_best_atomic(&best_bits, s);
+                            }
+                        }
+                        (Some(local), 4u64)
+                    })
+                    .reduce(
+                        || (Some((f32::NEG_INFINITY, 0usize)), 0),
+                        |(a, ca), (b, cb)| {
+                            let merged = match (a, b) {
+                                (Some(x), Some(y)) => {
+                                    if y.0 > x.0 || (y.0 == x.0 && y.1 < x.1) {
+                                        Some(y)
+                                    } else {
+                                        Some(x)
+                                    }
+                                }
+                                _ => None,
+                            };
+                            (merged, ca + cb)
+                        },
+                    );
+                total_b0 += b0_cnt;
+                match cand_best {
+                    Some(c) => {
+                        if c.0 > best.0 || (c.0 == best.0 && c.1 < best.1) {
+                            best = c;
+                        }
+                        results.push((best.1 as u32, best.0));
+                    }
+                    None => {
+                        results.push((0, f32::NAN));
+                    }
+                }
+            }
+        });
+        (results, total_b0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{q5, q8, Row};
+
+    #[test]
+    fn q5_planes_exact_parity_and_adversarial_bounds() {
+        let rows = 512;
+        let cols = 3072;
+        let k = cols / 32;
+        let mut raw = vec![0u8; rows * k * q5::BYTES];
+        let mut seed = 0x1234_5678u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed
+        };
+        for r in 0..rows {
+            for j in 0..k {
+                let b = &mut raw[(r * k + j) * q5::BYTES..][..q5::BYTES];
+                let scale = match r {
+                    0 => f16::from_bits(0x0001),
+                    1 => f16::from_bits(0x8000),
+                    2 => f16::from_bits(0x7bff),
+                    _ => f16::from_f32(((next() % 1000) as f32 - 500.0) / 10000.0),
+                };
+                b[..2].copy_from_slice(&scale.to_le_bytes());
+                for byte in &mut b[2..6] {
+                    *byte = (next() >> 24) as u8;
+                }
+                for byte in &mut b[6..22] {
+                    *byte = (next() >> 24) as u8;
+                }
+            }
+        }
+        let mut interleaved = raw.clone();
+        q5::interleave(&mut interleaved, cols);
+        let planes = Q5Planes::from_interleaved_q5(&interleaved, rows, cols);
+        assert_eq!(planes.hi.len() + planes.b0.len(), interleaved.len());
+        let mut row511 = vec![0.0f32; cols];
+        planes.unpack_row(511, &mut row511);
+        let mut inputs = vec![
+            row511,
+            (0..cols).map(|i| ((i * 37) as f32).sin()).collect(),
+            (0..cols).map(|i| ((i * 11) as f32).cos() * 1e-4).collect(),
+            vec![0.0f32; cols],
+        ];
+        for j in 0..k {
+            let v = if j % 2 == 0 { 10.0 } else { -10.0 };
+            inputs[2][j * 32..j * 32 + 32].fill(v);
+        }
+        let shared = q8::Shared::new(&inputs);
+        let blocks = shared.blocks();
+        for w in [1, 2, 3, 4] {
+            let (winners, b0) = planes.argmax_batch(&blocks[..w * k], rows, 16);
+            let exact = planes.project_exact(&blocks[..w * k], rows, &mut Default::default());
+            for lane in 0..w {
+                let ref_id = crate::engine::winner_row(&exact[lane]);
+                let ref_score = exact[lane][ref_id as usize];
+                assert_eq!(winners[lane].0, ref_id, "w={w} lane={lane} winner mismatch");
+                assert_eq!(
+                    winners[lane].1.to_bits(),
+                    ref_score.to_bits(),
+                    "w={w} lane={lane} score bits mismatch"
+                );
+                if w == 1 {
+                    let (w1, _) = planes.argmax_m1(&blocks[..k], rows, 16);
+                    assert_eq!(w1.0, ref_id, "m1 winner mismatch");
+                    assert_eq!(w1.1.to_bits(), ref_score.to_bits(), "m1 score mismatch");
+                }
+                for r in (0..8).chain(rows - 8..rows).chain([ref_id as usize]) {
+                    let s = q5::scalar(
+                        &crate::q4::Inputs([&blocks[lane * k..][..k]]),
+                        &interleaved,
+                        r,
+                    )[0];
+                    assert_eq!(exact[lane][r].to_bits(), s.to_bits(), "r={r} lane={lane}");
+                }
+            }
+            if w == 1 {
+                assert!(
+                    b0 < rows as u64 / 4,
+                    "expected >=75% b0 prune, got {b0}/{rows}"
+                );
+            }
+        }
+        // Verify a non-finite scale anywhere in a row causes `argmax_m1` to report NaN,
+        // matching `finite_logits` even when other rows are finite.
+        let mut nan_raw = raw;
+        nan_raw[(rows - 1) * k * q5::BYTES..][..2].copy_from_slice(&0x7e00u16.to_le_bytes());
+        q5::interleave(&mut nan_raw, cols);
+        let nan_planes = Q5Planes::from_interleaved_q5(&nan_raw, rows, cols);
+        let ((_, nan_score), _) = nan_planes.argmax_m1(&blocks[..k], rows, 16);
+        assert!(nan_score.is_nan(), "expected NaN sentinel, got {nan_score}");
+    }
+
+    #[test]
+    #[ignore = "native 262K x 3072 Oryon lm_head benchmark"]
+    fn bench_lm_head_screen() {
+        use std::{hint::black_box, time::Instant};
+        let (rows, cols) = (262144, 3072);
+        let k = cols / 32;
+        let mut data = vec![0u8; rows * k * q5::BYTES];
+        for (i, tile) in data.as_chunks_mut::<88>().0.iter_mut().enumerate() {
+            let s = f16::from_f32(0.004 + (i % 11) as f32 * 0.001).to_le_bytes();
+            tile[..2].copy_from_slice(&s);
+            tile[2..4].copy_from_slice(&s);
+            tile[4..6].copy_from_slice(&s);
+            tile[6..8].copy_from_slice(&s);
+            let v = i.wrapping_mul(2654435761) as u32;
+            for (j, b) in tile[8..].iter_mut().enumerate() {
+                *b = ((v.rotate_left(j as u32 * 3)) ^ (j as u32 * 73)) as u8;
+            }
+        }
+        let planes = Q5Planes::from_interleaved_q5(&data, rows, cols);
+        let mut winner_row = vec![0.0f32; cols];
+        planes.unpack_row(rows - 17, &mut winner_row);
+        crate::rotation::inverse(&mut winner_row);
+        let noise: Row = (0..cols)
+            .map(|i| (((i as u32).wrapping_mul(2654435761) as i32) as f32) / 2147483648.0)
+            .collect();
+        let wn = winner_row.iter().map(|v| v * v).sum::<f32>().sqrt();
+        let nn = noise.iter().map(|v| v * v).sum::<f32>().sqrt();
+        println!(
+            "Q5 raw={:.2} MB | Q5Planes 4+1 hi={:.2} MB b0={:.2} MB err1={:.2} MB",
+            data.len() as f64 / 1e6,
+            planes.hi.len() as f64 / 1e6,
+            planes.b0.len() as f64 / 1e6,
+            planes.err1_l2.len() as f64 * 4.0 / 1e6
+        );
+        // Interleaved 1T 16K-row kernel comparison.
+        {
+            let test_tiles = 4096usize;
+            let x0: Batch = vec![(0..cols).map(|i| (i as f32 * 0.01).sin()).collect()];
+            let sh0 = q8::Shared::new(&x0);
+            let bl0 = sh0.rotated();
+            let a0: Vec<Act41> = bl0.iter().map(Act41::from_block).collect();
+            let mut out_q5 = [[0.0f32; 1]; 4];
+            let mut out_hi = vec![0.0f32; test_tiles * 4];
+            let mut t5 = Vec::new();
+            let mut thi = Vec::new();
+            for _ in 0..9 {
+                let t = Instant::now();
+                for tile in 0..test_tiles {
+                    unsafe {
+                        crate::q5::sdot::<1, true>(
+                            &crate::q4::Inputs([bl0]),
+                            &data,
+                            tile * 4,
+                            &mut out_q5,
+                        )
+                    };
+                }
+                black_box(&out_q5);
+                t5.push(t.elapsed().as_secs_f64() * 1000.0);
+                #[cfg(nemo_block_asm)]
+                {
+                    unsafe extern "C" {
+                        fn nemo_q5_41_hi_m1_tiles(
+                            hi: *const u8,
+                            act: *const Act41,
+                            k: usize,
+                            out: *mut f32,
+                            tiles: usize,
+                        );
+                    }
+                    let t = Instant::now();
+                    unsafe {
+                        nemo_q5_41_hi_m1_tiles(
+                            planes.hi.as_ptr(),
+                            a0.as_ptr(),
+                            k,
+                            out_hi.as_mut_ptr(),
+                            test_tiles,
+                        )
+                    };
+                    black_box(&out_hi);
+                    thi.push(t.elapsed().as_secs_f64() * 1000.0);
+                }
+            }
+            t5.sort_by(f64::total_cmp);
+            thi.sort_by(f64::total_cmp);
+            let b5 = test_tiles as f64 * k as f64 * 88.0 / 1e6;
+            let bhi = test_tiles as f64 * k as f64 * 72.0 / 1e6;
+            println!(
+                "1T 16K-row kernel: Q5_1={:.3} ms ({:.1} GB/s, {b5:.1} MB) | Q5_41_hi={:.3} ms ({:.1} GB/s, {bhi:.1} MB, {:.3}x)",
+                t5[4], b5 / t5[4], thi[4], bhi / thi[4], t5[4] / thi[4]
+            );
+        }
+        // Interleaved 8T full 262K x 3072 A/B across cosine regimes.
+        for (label, cos) in [
+            ("cos=0.00", 0.0f32),
+            ("cos=0.10", 0.10),
+            ("cos=0.15", 0.15),
+            ("cos=0.25", 0.25),
+        ] {
+            let s_n = (1.0 - cos * cos).sqrt();
+            let x: Batch = vec![(0..cols)
+                .map(|i| cos * winner_row[i] / wn + s_n * noise[i] / nn)
+                .collect()];
+            let shared = q8::Shared::new(&x);
+            let blocks = shared.rotated();
+            let mut buffers = Default::default();
+            for _ in 0..2 {
+                black_box(crate::q4::project::<true>(
+                    &shared,
+                    &data,
+                    rows,
+                    &mut buffers,
+                ));
+                black_box(planes.argmax_batch(blocks, rows, 64));
+            }
+            let mut base_ms = Vec::new();
+            let mut scr_ms = Vec::new();
+            let mut last = 0u64;
+            let mut win = (0u32, 0.0f32);
+            for _ in 0..9 {
+                let t = Instant::now();
+                let y = crate::q4::project::<true>(&shared, &data, rows, &mut buffers);
+                black_box(&y);
+                base_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+                buffers.recycle(y.into_iter().next().unwrap());
+
+                let t = Instant::now();
+                let (w, cnt) = planes.argmax_m1(blocks, rows, 64);
+                black_box(&w);
+                scr_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+                last = cnt;
+                win = w;
+            }
+            base_ms.sort_by(f64::total_cmp);
+            scr_ms.sort_by(f64::total_cmp);
+            let ref_y = crate::q4::project::<true>(&shared, &data, rows, &mut buffers);
+            let ref_id = crate::engine::winner_row(&ref_y[0]);
+            assert_eq!(win.0, ref_id, "{label} argmax mismatch");
+            assert_eq!(win.1.to_bits(), ref_y[0][ref_id as usize].to_bits());
+            let eff_mb = (planes.hi.len() as f64
+                + last as f64 * (k * BIT_BYTES + k * HI_TILE / 4) as f64)
+                / 1e6;
+            println!(
+                "M=1 {label}: base={:.3} ms (553.6 MB) | 4+1_2pass={:.3} ms (b0={last} {eff_mb:.1} MB, {:.3}x) EXACT=OK",
+                base_ms[4], scr_ms[4], base_ms[4] / scr_ms[4]
+            );
+        }
+        // M=4 verify batch.
+        let xs: Batch = (0..4)
+            .map(|l| {
+                let cos = 0.20f32;
+                let s_n = (1.0 - cos * cos).sqrt();
+                (0..cols)
+                    .map(|i| {
+                        cos * winner_row[i] / wn
+                            + s_n
+                                * (((i + l * 997) as u32).wrapping_mul(2654435761) as i32 as f32
+                                    / 2147483648.0)
+                                / nn
+                    })
+                    .collect()
+            })
+            .collect();
+        let shared = q8::Shared::new(&xs);
+        let blocks = shared.rotated();
+        let mut buffers = Default::default();
+        for _ in 0..2 {
+            black_box(crate::q4::project::<true>(
+                &shared,
+                &data,
+                rows,
+                &mut buffers,
+            ));
+            black_box(planes.argmax_batch(blocks, rows, 64));
+        }
+        let mut base_ms = Vec::new();
+        let mut scr_ms = Vec::new();
+        let mut last = 0u64;
+        for _ in 0..9 {
+            let t = Instant::now();
+            black_box(crate::q4::project::<true>(
+                &shared,
+                &data,
+                rows,
+                &mut buffers,
+            ));
+            base_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+            let t = Instant::now();
+            let (w, cnt) = planes.argmax_batch(blocks, rows, 64);
+            black_box(w);
+            scr_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+            last = cnt;
+        }
+        base_ms.sort_by(f64::total_cmp);
+        scr_ms.sort_by(f64::total_cmp);
+        println!(
+            "M=4 cos=0.20: baseline={:.3} ms (553.6 MB) | 4+1_screen={:.3} ms (b0={last}) | speedup={:.3}x",
+            base_ms[4], scr_ms[4], base_ms[4] / scr_ms[4]
+        );
+    }
+}

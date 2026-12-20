@@ -10,6 +10,14 @@ pub mod xray;
 use crate::vdraft_train::{online, Edge};
 use logits::{draft_winner, finite_logits, winner};
 
+pub(crate) fn finite_row(row: &[f32]) -> bool {
+    finite_logits(row)
+}
+
+pub(crate) fn winner_row(row: &[f32]) -> u32 {
+    winner(row)
+}
+
 #[cfg(all(test, target_os = "macos"))]
 pub(crate) fn head_winners(rows: &[crate::Row]) -> Vec<u32> {
     rows.iter().map(|r| winner(r)).collect()
@@ -1362,6 +1370,31 @@ impl NemoSession {
     }
     pub fn decode(&mut self, token: u32) -> Result<Row> {
         self.timed(|this| this.forward_checked(&[token], false))
+    }
+    /// Exact `0-ULP` greedy single-token decode. Uses the `4+1` Q5Had `lm_head` screen when
+    /// no consumer needs full logits (`latin`, `adaptive`, or `online` distill).
+    pub fn decode_top1(&mut self, token: u32) -> Result<(u32, f32)> {
+        let needs_full = self.graph.shared.plan.latin.is_some() || self.adaptive.is_some();
+        #[cfg(feature = "npu-prefill")]
+        let needs_full = needs_full || self.pending_edges.is_some();
+        if needs_full {
+            let row = self.decode(token)?;
+            let id = winner(&row);
+            let score = row.get(id as usize).copied().unwrap_or(0.0);
+            self.recycle_logits(row);
+            return Ok((id, score));
+        }
+        self.timed(|this| {
+            this.forward_projected(&[token], false, false)?;
+            let start = std::time::Instant::now();
+            let last = std::mem::take(&mut this.last);
+            let head = &this.graph.shared.plan.root.m["output"];
+            let input = crate::q8::Shared::new(std::slice::from_ref(&last));
+            let res = head.argmax(&input, this.graph.s.vocab, &mut this.logits);
+            this.last = last;
+            this.graph.stats.head += start.elapsed();
+            res
+        })
     }
     /// Advance one to four independent sessions in input order. All rows
     /// must share one model arena. Commit only after the complete head and

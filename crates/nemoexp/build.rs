@@ -25,6 +25,9 @@ fn main() {
     println!("cargo:rerun-if-changed=src/quant32.S");
     println!("cargo:rerun-if-changed=src/native16.S");
     println!("cargo:rerun-if-changed=src/q5_batch.S");
+    println!("cargo:rerun-if-changed=src/q5_planes.S");
+    println!("cargo:rerun-if-changed=src/q4_sparse.S");
+    println!("cargo:rerun-if-changed=src/q4_i8mm.S");
     println!("cargo:rustc-check-cfg=cfg(nemo_asm)");
     println!("cargo:rustc-check-cfg=cfg(nemo_stq_asm)");
     println!("cargo:rustc-check-cfg=cfg(nemo_graph_asm)");
@@ -59,9 +62,14 @@ fn main() {
                     "src/e4m3.S",
                     "src/quant32.S",
                     "src/q5_batch.S",
+                    "src/q5_planes.S",
                     "src/native16.S",
                 ])
                 .compile("nemo_blocks");
+            cc::Build::new()
+                .file("src/q4_sparse.S")
+                .flag("-march=armv8.2-a+fp16+fp16fml")
+                .compile("nemo_q4_sparse");
             println!("cargo:rustc-cfg=nemo_block_asm");
             cc::Build::new()
                 .file("src/mxfp4_fp16.S")
@@ -72,6 +80,10 @@ fn main() {
                 .flag("-march=armv8.2-a+dotprod")
                 .compile("nemo_mxfp4_sdot");
             cc::Build::new().file("src/q4.S").compile("nemo_q4");
+            cc::Build::new()
+                .file("src/q4_i8mm.S")
+                .flag("-march=armv8.2-a+i8mm")
+                .compile("nemo_q4_i8mm");
             println!("cargo:rustc-cfg=nemo_q4_asm");
             cc::Build::new().file("src/router.S").compile("nemo_router");
             println!("cargo:rustc-cfg=nemo_router_asm");
