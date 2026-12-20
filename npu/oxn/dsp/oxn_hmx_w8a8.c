@@ -11,6 +11,7 @@
 #include <string.h>
 
 #include "hvx-base.h"
+#include "hmx-utils.h"
 #include "oxn_hmx_w8a8.h"
 #include "oxn_hvx_pool.h"
 #include "oxn_moe_hvx.h"
@@ -4201,6 +4202,520 @@ static int w8a8_push_x_kblk(dma_queue *dq, uint32_t *pushed, uint32_t *popped,
     return 0;
 }
 
+/* =========================================================================
+ * Wave E45: Combine-free FP16 HMX fast path for W4 (and K_blk <= 128).
+ *
+ * Unpacks W4 (or W8 K_blk <= 128) records directly into FP16 HMX weight.hf
+ * tiles (q_w * ws_f32 * boost_col, per-column power-of-2 guard in [-14..14])
+ * and runs activation.hf x weight.hf -> after.hf across all K in one shot:
+ *   - 0 activation quantization error (uses raw FP16 X tiles directly)
+ *   - 0 K_blk combine loop (eliminates the 75-79% combine wall completely!)
+ *   - 0-diff parity between W4 and expanded W8 records (identical math)
+ *   - Supports ycol=0/1, local_x, local_y, swiglu, small T, odd nrt.
+ * ========================================================================= */
+static __attribute__((noinline)) void oxn_hvx_w8a8_hf_unpack_col(
+        uint16_t * restrict dst_col,
+        uint32_t * restrict bias_col,
+        const uint8_t * restrict src_col,
+        uint32_t nkb, uint32_t nkt_blk, uint32_t kb_stride, uint32_t sc_off, int do_w4) {
+    const HVX_Vector v_abs_mask = Q6_V_vsplat_R(0x7fffffff);
+    const HVX_Vector v_zero     = Q6_V_vzero();
+    const HVX_Vector v_pos_inf  = Q6_V_vsplat_R(0x7f800000);
+    const HVX_Vector v_one_f    = hvx_vec_splat_f32(1.0f);
+
+    /* Scan per-column max(|ws|) and min_nz(|ws|) across all nkb K-blocks. */
+    HVX_Vector vmax = v_zero;
+    HVX_Vector vmin = v_pos_inf;
+    for (uint32_t kb = 0u; kb < nkb; ++kb) {
+        const HVX_Vector s = Q6_V_vand_VV(hvx_vmem(src_col + (size_t)kb * kb_stride + sc_off), v_abs_mask);
+        vmax = Q6_Vsf_vmax_VsfVsf(vmax, s);
+        const HVX_VectorPred nz = Q6_Q_vcmp_gt_VsfVsf(s, v_zero);
+        vmin = Q6_Vsf_vmin_VsfVsf(vmin, Q6_V_vmux_QVV(nz, s, v_pos_inf));
+    }
+
+    float boost_arr[32] __attribute__((aligned(128)));
+    uint32_t bias_arr[32] __attribute__((aligned(128)));
+    float max_arr[32] __attribute__((aligned(128)));
+    float min_arr[32] __attribute__((aligned(128)));
+    hvx_vmem(max_arr) = vmax;
+    hvx_vmem(min_arr) = vmin;
+
+    int any_scaled = 0;
+    const float max_ok = do_w4 ? 4096.0f : 256.0f;
+    for (uint32_t nl = 0u; nl < 32u; ++nl) {
+        float mx = max_arr[nl];
+        float mn = min_arr[nl];
+        uint32_t mb; memcpy(&mb, &mx, 4);
+        if ((mb & 0x7f800000u) == 0x7f800000u || mx == 0.0f || (mx <= max_ok && mn >= 2.0e-4f)) {
+            boost_arr[nl] = 1.0f;
+            bias_arr[nl]  = 0x3c00u;
+        } else {
+            int32_t exp_b = (int32_t)((mb >> 23) & 0xffu) - 127;
+            int32_t target = do_w4 ? 7 : 3;
+            int32_t e = target - exp_b;
+            if (e > 14) e = 14;
+            if (e < -14) e = -14;
+            uint32_t bf_bits = (uint32_t)(127 + e) << 23;
+            float bf; memcpy(&bf, &bf_bits, 4);
+            boost_arr[nl] = bf;
+            bias_arr[nl]  = fp16_pow2_bits(-e);
+            any_scaled = 1;
+        }
+    }
+    hvx_vmem(bias_col)      = hvx_vmem(bias_arr);
+    hvx_vmem(bias_col + 32) = v_zero;
+
+    const HVX_Vector v_boost_f = any_scaled ? hvx_vmem(boost_arr) : v_one_f;
+    const HVX_Vector mask15    = Q6_Vb_vsplat_R(15);
+    const HVX_Vector eight     = Q6_Vb_vsplat_R(8);
+    const uint32_t half_vecs   = nkt_blk * 4u; /* packed 128B vectors per W4 K_blk */
+    uint16_t *dst_p = dst_col;
+
+    for (uint32_t kb = 0u; kb < nkb; ++kb) {
+        const uint8_t *rec = src_col + (size_t)kb * kb_stride;
+        HVX_Vector v_sc_q = any_scaled
+            ? Q6_Vqf32_vmpy_VsfVsf(hvx_vmem(rec + sc_off), v_boost_f)
+            : Q6_Vqf32_vadd_VsfVsf(hvx_vmem(rec + sc_off), v_zero);
+        /* v_sc_q has 32 fp32 scales [s0..s31]; pack to fp16 [s0..s31, s0..s31] then dup -> [s0,s0,s1,s1..s31,s31]. */
+        HVX_Vector v_sc   = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(v_sc_q, v_sc_q));
+
+        const HVX_Vector *vp_in = (const HVX_Vector *)rec;
+        if (do_w4) {
+            for (uint32_t j = 0u; j < half_vecs; ++j) {
+                const HVX_Vector x  = vp_in[j];
+                const HVX_Vector b0 = Q6_Vb_vsub_VbVb(Q6_V_vand_VV(x, mask15), eight);
+                const HVX_Vector b1 = Q6_Vb_vsub_VbVb(Q6_Vub_vlsr_VubR(x, 4), eight);
+                const HVX_VectorPair u0 = Q6_Wh_vunpack_Vb(Q6_Vh_vdeal_Vh(b0));
+                const HVX_VectorPair u1 = Q6_Wh_vunpack_Vb(Q6_Vh_vdeal_Vh(b1));
+                hvx_vmem(dst_p +   0u) = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_lo_W(u0)), v_sc));
+                hvx_vmem(dst_p +  64u) = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_hi_W(u0)), v_sc));
+                hvx_vmem(dst_p + 128u) = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_lo_W(u1)), v_sc));
+                hvx_vmem(dst_p + 192u) = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_hi_W(u1)), v_sc));
+                dst_p += 256u;
+            }
+        } else {
+            for (uint32_t j = 0u; j < half_vecs * 2u; ++j) {
+                const HVX_VectorPair u0 = Q6_Wh_vunpack_Vb(Q6_Vh_vdeal_Vh(vp_in[j]));
+                hvx_vmem(dst_p +  0u) = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_lo_W(u0)), v_sc));
+                hvx_vmem(dst_p + 64u) = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_equals_Vh(Q6_V_hi_W(u0)), v_sc));
+                dst_p += 128u;
+            }
+        }
+    }
+}
+
+struct w8a8_hf_aux_job {
+    /* Optional unpack of next cb weights */
+    uint16_t      *dst_hf;
+    uint32_t      *bias_hf;
+    const uint8_t *src_w;
+    uint32_t       Cb_u;
+    uint32_t       nkb;
+    uint32_t       nkt_blk;
+    uint32_t       wire;
+    uint32_t       sc_off;
+    int            do_w4;
+    /* Optional SwiGLU of previous cb gate+up FP16 tiles */
+    const uint16_t *gu_src;
+    uint16_t       *y_dst;
+    uint32_t        R_sw;
+    uint32_t        Cb_sw;
+    uint32_t        h_stride_tiles;
+    int             ycol;
+};
+
+static __attribute__((noinline)) void oxn_hvx_w8a8_hf_aux_worker(void *arg, uint32_t tid, uint32_t nw) {
+    const struct w8a8_hf_aux_job *j = (const struct w8a8_hf_aux_job *)arg;
+    if (j->gu_src) {
+        const uint32_t Ch = j->Cb_sw >> 1;
+        const uint32_t R  = j->R_sw;
+        const uint32_t total = Ch * R;
+        for (uint32_t idx = tid; idx < total; idx += nw) {
+            const uint32_t p = idx / R;
+            const uint32_t r = idx - p * R;
+            const uint16_t *g_src = j->gu_src + ((size_t)(2u * p) * R + r) * OXN_TILE_ELMS;
+            const uint16_t *u_src = j->gu_src + ((size_t)(2u * p + 1u) * R + r) * OXN_TILE_ELMS;
+            uint16_t *dst = j->y_dst + (j->ycol
+                ? ((size_t)p * R + r) * OXN_TILE_ELMS
+                : ((size_t)r * j->h_stride_tiles + p) * OXN_TILE_ELMS);
+            HVX_Vector *d = (HVX_Vector *)dst;
+            const HVX_Vector *g = (const HVX_Vector *)g_src;
+            for (uint32_t i = 0u; i < 16u; ++i) d[i] = g[i];
+            oxn_hvx_w8a8_swiglu_2tiles_fast(dst, NULL, u_src, NULL);
+        }
+    }
+    if (j->dst_hf) {
+        const size_t col_hf_elms = (size_t)j->nkb * j->nkt_blk * OXN_TILE_ELMS;
+        const uint32_t kb_stride = j->Cb_u * j->wire;
+        for (uint32_t c = tid; c < j->Cb_u; c += nw) {
+            oxn_hvx_w8a8_hf_unpack_col(
+                j->dst_hf + (size_t)c * col_hf_elms,
+                j->bias_hf + (size_t)c * 64u,
+                j->src_w + (size_t)c * j->wire,
+                j->nkb, j->nkt_blk, kb_stride, j->sc_off, j->do_w4);
+        }
+    }
+}
+
+/* Pure T0 HMX FP16 dot block (ZERO HVX!): out is [R, C] (ycol=0) or [C, R] (ycol=1). */
+static void oxn_hmx_w8a8_dot_block_hf(uint16_t * restrict out,
+                                      uint32_t out_stride_r, uint32_t out_stride_c,
+                                      const uint16_t * restrict act,
+                                      const uint16_t * restrict wt,
+                                      const uint32_t * restrict bias_cols,
+                                      uint32_t R, uint32_t C, uint32_t nkt) {
+    const size_t dot_stride = (size_t)nkt * OXN_TILE_ELMS;
+    const uint32_t n_loops  = nkt / 32u;
+    const uint32_t rem      = nkt % 32u;
+    const uint32_t rem_rng  = 2048u * rem - 1u;
+    for (uint32_t c = 0u; c < C; ++c) {
+        asm volatile(HMX_SET_BIAS("%0") :: "r"((unsigned int)(bias_cols + (size_t)c * 64u)));
+        const uint16_t *col_base = wt + (size_t)c * dot_stride;
+        const uint16_t *row_base = act;
+        uint16_t *out_tile = out + (size_t)c * out_stride_c * OXN_TILE_ELMS;
+        for (uint32_t r = 0u; r < R; ++r) {
+            const uint16_t *rt = row_base;
+            const uint16_t *ct = col_base;
+            asm volatile(HMX_CLRACC_F16());
+            for (uint32_t l = 0u; l < n_loops; ++l) {
+                asm volatile(HMX_LOAD_MPY_DEEP_F16("%1", "%2", "%0")
+                             :: "r"(65535u), "r"(rt), "r"(ct));
+                rt += 32u * OXN_TILE_ELMS;
+                ct += 32u * OXN_TILE_ELMS;
+            }
+            if (rem) {
+                asm volatile(HMX_LOAD_MPY_DEEP_F16("%1", "%2", "%0")
+                             :: "r"(rem_rng), "r"(rt), "r"(ct));
+            }
+            asm volatile(HMX_STORE_AFTER_F16("%0", "%1")
+                         :: "r"(out_tile), "r"(0) : "memory");
+            row_base += dot_stride;
+            out_tile += out_stride_r * OXN_TILE_ELMS;
+        }
+    }
+}
+
+/* Returns 1 if handled via FP16 HMX, 0 to fall through to INT8 path (e.g. tiny vtcm_cap). */
+static int oxn_hmx_w8a8_dot_block_fp16(
+        uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
+        struct oxn_hvx_pool * pool, int use_pool, int t0_hvx, uint32_t prep_slots,
+        const uint16_t * x_ddr, const uint8_t * w_ddr, uint16_t * y_ddr,
+        uint32_t T, uint32_t K, uint32_t O, uint32_t K_blk,
+        int ycol, int swiglu, int w4, int local_x, int local_y,
+        struct oxn_gemm_stats * st) {
+    const uint32_t nrt     = T / 32u;
+    const uint32_t nkt     = K / 32u;
+    const uint32_t nkb     = K / K_blk;
+    const uint32_t nkt_blk = K_blk / 32u;
+    const uint32_t not_    = O / 32u;
+    const uint32_t not_out = swiglu ? (not_ >> 1) : not_;
+    const uint32_t wire    = w4 ? (16u * K_blk + 256u) : (uint32_t)oxn_w8a8_kblk_col_bytes(K_blk);
+    const uint32_t sc_off  = w4 ? (16u * K_blk) : (nkt_blk * OXN_W8A8_WT_BYTES);
+    const uint32_t c_min   = swiglu ? 2u : 1u;
+
+    /* Pick largest R (<= 16) and C in {8, 4, 2, 1} (or 16 for small K) with depth >= 2. */
+    static const uint32_t c_cands[] = { 8u, 4u, 2u, 1u };
+    const uint32_t r_lim = (nrt < 16u) ? nrt : 16u;
+    uint32_t R = 0u, C = 0u, depth = 0u, best_passes = 0xffffffffu;
+    for (uint32_t rc = r_lim; rc >= 1u; --rc) {
+        const uint32_t passes = (nrt + rc - 1u) / rc;
+        if (passes > best_passes) break;
+        const uint64_t act_sz = local_x ? 0ull : w8a8_au2048((uint64_t)rc * nkt * OXN_TILE_BYTES);
+        if (act_sz >= vtcm_bytes) continue;
+        const uint64_t avail = vtcm_bytes - act_sz;
+        for (size_t ci = 0; ci < sizeof(c_cands) / sizeof(c_cands[0]); ++ci) {
+            const uint32_t cc = c_cands[ci] < not_ ? c_cands[ci] : not_;
+            if (swiglu && (cc < c_min || (cc & 1u))) continue;
+            const uint32_t n_cb = (not_ + cc - 1u) / cc;
+            const uint32_t dmin = (n_cb >= 3u && cc != 4u) ? 3u : (n_cb > 1u ? 2u : 1u);
+            const uint32_t cc_out = swiglu ? (cc >> 1) : cc;
+            const uint64_t wraw_sz = w8a8_au2048((uint64_t)cc * nkb * wire);
+            const uint64_t whf_sz  = w8a8_au2048((uint64_t)cc * nkt * OXN_TILE_BYTES);
+            const uint64_t bi_sz   = w8a8_au2048((uint64_t)cc * 256u);
+            const uint64_t gu_sz   = swiglu ? w8a8_au2048((uint64_t)rc * cc * OXN_TILE_BYTES) : 0ull;
+            const uint64_t y_sz    = local_y ? 0ull : w8a8_au2048((uint64_t)rc * cc_out * OXN_TILE_BYTES);
+            const uint64_t n_ybuf  = (n_cb > 1u) ? 2ull : 1ull;
+            const uint64_t n_gu    = (swiglu && n_cb > 1u) ? 2ull : (swiglu ? 1ull : 0ull);
+            const uint64_t need    = (uint64_t)dmin * (wraw_sz + whf_sz + bi_sz) + n_gu * gu_sz + n_ybuf * y_sz;
+            if (need <= avail) {
+                R = (nrt + passes - 1u) / passes;
+                C = cc;
+                depth = dmin;
+                if (depth < 3u && n_cb >= 3u && (uint64_t)(depth + 1u) * (wraw_sz + whf_sz + bi_sz) + n_gu * gu_sz + n_ybuf * y_sz <= avail) {
+                    depth = 3u;
+                }
+                best_passes = passes;
+                goto found_plan;
+            }
+        }
+    }
+    return 0;
+
+found_plan:;
+    const uint32_t n_cb    = (not_ + C - 1u) / C;
+    const uint32_t C_out   = swiglu ? (C >> 1) : C;
+    const uint32_t n_ybuf  = (n_cb > 1u) ? 2u : 1u;
+    const uint32_t n_gu    = (swiglu && n_cb > 1u) ? 2u : (swiglu ? 1u : 0u);
+    const uint32_t act_sz  = local_x ? 0u : w8a8_au2048(R * nkt * OXN_TILE_BYTES);
+    const uint32_t wraw_sz = w8a8_au2048(C * nkb * wire);
+    const uint32_t whf_sz  = w8a8_au2048(C * nkt * OXN_TILE_BYTES);
+    const uint32_t bi_sz   = w8a8_au2048(C * 256u);
+    const uint32_t gu_sz   = swiglu ? w8a8_au2048(R * C * OXN_TILE_BYTES) : 0u;
+    const uint32_t y_sz    = local_y ? 0u : w8a8_au2048(R * C_out * OXN_TILE_BYTES);
+
+    uint8_t *p = vtcm;
+    uint16_t *act_vtcm = local_x ? NULL : (uint16_t *)p;
+    p += act_sz;
+    uint8_t *wraw_buf[3] = { NULL, NULL, NULL };
+    uint16_t *whf_buf[3] = { NULL, NULL, NULL };
+    uint32_t *bi_buf[3]  = { NULL, NULL, NULL };
+    for (uint32_t i = 0u; i < depth; ++i) {
+        wraw_buf[i] = p; p += wraw_sz;
+        whf_buf[i]  = (uint16_t *)p; p += whf_sz;
+        bi_buf[i]   = (uint32_t *)p; p += bi_sz;
+    }
+    uint16_t *gu_buf[2] = { NULL, NULL };
+    if (swiglu) {
+        gu_buf[0] = (uint16_t *)p; p += gu_sz;
+        gu_buf[1] = (n_gu > 1u) ? (uint16_t *)p : gu_buf[0];
+        if (n_gu > 1u) p += gu_sz;
+    }
+    uint16_t *y_buf[2] = { NULL, NULL };
+    if (!local_y) {
+        y_buf[0] = (uint16_t *)p; p += y_sz;
+        y_buf[1] = (n_ybuf > 1u) ? (uint16_t *)p : y_buf[0];
+        if (n_ybuf > 1u) p += y_sz;
+    }
+    st->vtcm_used = (uint32_t)(p - vtcm);
+    if (st->vtcm_used > vtcm_bytes) return 0;
+    st->rblk = R;
+    st->cblk = C;
+
+    uint32_t pushed = 0u, popped = 0u;
+    const uint32_t n_rb = (nrt + R - 1u) / R;
+    for (uint32_t rb = 0u; rb < n_rb; ++rb) {
+        const uint32_t r0 = rb * R;
+        const uint32_t Rb = (nrt - r0) < R ? (nrt - r0) : R;
+        const uint16_t *x_act = local_x ? (x_ddr + (size_t)r0 * nkt * OXN_TILE_ELMS) : act_vtcm;
+        if (!local_x) {
+            const uint32_t xb = Rb * nkt * OXN_TILE_BYTES;
+            if (!dma_queue_push(dq, dma_make_data(act_vtcm, x_ddr + (size_t)r0 * nkt * OXN_TILE_ELMS), xb, xb, xb, 1)) {
+                return OXN_GEMM_EDMA;
+            }
+            const uint32_t xseq = pushed++;
+            st->wait_pcycles += w8a8_wait(dq, &popped, xseq);
+        }
+
+        uint32_t w_seq[3] = { 0u, 0u, 0u };
+        uint8_t  w_unp[3] = { 0u, 0u, 0u };
+        uint32_t y_seq[2] = { 0u, 0u };
+        int      y_val[2] = { 0, 0 };
+
+        for (uint32_t i = 0u; i < depth && i < n_cb; ++i) {
+            const uint32_t c0 = i * C;
+            const uint32_t Cb = (not_ - c0) < C ? (not_ - c0) : C;
+            const uint32_t row_b = Cb * wire;
+            /* Contiguous [kb][c] strips: only nkb 1D DMAs, zero 16-bit stride limit! */
+            for (uint32_t kb = 0u; kb < nkb; ++kb) {
+                if (pushed - popped >= 48u) st->wait_pcycles += w8a8_wait(dq, &popped, popped);
+                const uint8_t *wsrc = w_ddr + ((size_t)kb * not_ + c0) * wire;
+                uint8_t *wdst = wraw_buf[i] + (size_t)kb * row_b;
+                if (!dma_queue_push(dq, dma_make_data(wdst, wsrc), row_b, row_b, row_b, 1)) {
+                    return OXN_GEMM_EDMA;
+                }
+                pushed++;
+            }
+            w_seq[i] = pushed - 1u;
+        }
+
+        struct w8a8_hf_aux_job aj = {0};
+        int aux_pending = 0;
+        uint32_t pend_c0 = 0u, pend_Cb = 0u, pend_yb = 0u;
+        int pend_has_y = 0;
+
+        for (uint32_t cb = 0u; cb < n_cb; ++cb) {
+            const uint32_t c0 = cb * C;
+            const uint32_t Cb = (not_ - c0) < C ? (not_ - c0) : C;
+            const uint32_t wb = cb % depth;
+            const uint32_t yb = cb & 1u;
+            const uint32_t Cb_out = swiglu ? (Cb >> 1) : Cb;
+
+            if (!w_unp[wb]) {
+                if (aux_pending) {
+                    const uint64_t d0 = w8a8_cycles();
+                    oxn_hvx_pool_wait(pool);
+                    aux_pending = 0;
+                    st->deq_pcycles += w8a8_cycles() - d0;
+                    if (pend_has_y && !local_y) {
+                        const int rc = w8a8_push_y_block(dq, &pushed, &popped, y_ddr, y_buf[pend_yb],
+                                                         r0, Rb, pend_c0, pend_Cb, nrt, not_out, ycol, &st->wait_pcycles);
+                        if (rc) return rc;
+                        y_seq[pend_yb] = pushed - 1u;
+                        y_val[pend_yb] = 1;
+                        pend_has_y = 0;
+                    }
+                }
+                st->wait_pcycles += w8a8_wait(dq, &popped, w_seq[wb]);
+                aj.dst_hf = whf_buf[wb];
+                aj.bias_hf = bi_buf[wb];
+                aj.src_w = wraw_buf[wb];
+                aj.Cb_u = Cb; aj.nkb = nkb; aj.nkt_blk = nkt_blk; aj.wire = wire; aj.sc_off = sc_off; aj.do_w4 = w4;
+                aj.gu_src = NULL;
+                const uint64_t d0 = w8a8_cycles();
+                if (use_pool) {
+                    oxn_hvx_pool_submit(pool, oxn_hvx_w8a8_hf_aux_worker, &aj);
+                    if (t0_hvx) oxn_hvx_w8a8_hf_aux_worker(&aj, pool->active_workers, prep_slots);
+                    oxn_hvx_pool_wait(pool);
+                } else {
+                    oxn_hvx_w8a8_hf_aux_worker(&aj, 0u, 1u);
+                }
+                st->deq_pcycles += w8a8_cycles() - d0;
+                w_unp[wb] = 1u;
+            }
+
+            if (!swiglu && !local_y && y_val[yb]) {
+                st->wait_pcycles += w8a8_wait(dq, &popped, y_seq[yb]);
+                y_val[yb] = 0;
+            }
+
+            /* Launch async unpack of cb+1 (and swiglu of cb-1) overlapped with HMX(cb)! */
+            uint16_t *hmx_out = swiglu
+                ? gu_buf[yb]
+                : (local_y
+                    ? (y_ddr + (ycol ? ((size_t)c0 * nrt + r0) : ((size_t)r0 * not_out + c0)) * OXN_TILE_ELMS)
+                    : y_buf[yb]);
+            const uint32_t os_r = swiglu ? 1u : (ycol ? 1u : (local_y ? not_out : Cb));
+            const uint32_t os_c = swiglu ? Rb : (ycol ? Rb : 1u);
+
+            int submitted = 0;
+            const int need_prev_sw = (swiglu && cb > 0u);
+            const uint32_t ncb = cb + 1u;
+            const int can_unp_next = (use_pool && !t0_hvx && depth >= 2u && ncb < n_cb && !w_unp[ncb % depth]);
+            if (use_pool && !t0_hvx && (need_prev_sw || can_unp_next)) {
+                memset(&aj, 0, sizeof(aj));
+                if (can_unp_next) {
+                    const uint32_t nwb = ncb % depth;
+                    const uint32_t nc0 = ncb * C;
+                    const uint32_t nCb = (not_ - nc0) < C ? (not_ - nc0) : C;
+                    if (w8a8_wait_ready(dq, &popped, w_seq[nwb]) || !need_prev_sw) {
+                        st->wait_pcycles += w8a8_wait(dq, &popped, w_seq[nwb]);
+                        aj.dst_hf = whf_buf[nwb]; aj.bias_hf = bi_buf[nwb]; aj.src_w = wraw_buf[nwb];
+                        aj.Cb_u = nCb; aj.nkb = nkb; aj.nkt_blk = nkt_blk; aj.wire = wire; aj.sc_off = sc_off; aj.do_w4 = w4;
+                        w_unp[nwb] = 1u;
+                    }
+                }
+                if (need_prev_sw) {
+                    const uint32_t pyb = (cb - 1u) & 1u;
+                    const uint32_t pc0 = (cb - 1u) * C;
+                    const uint32_t pCb = (not_ - pc0) < C ? (not_ - pc0) : C;
+                    if (!local_y && y_val[pyb]) {
+                        st->wait_pcycles += w8a8_wait(dq, &popped, y_seq[pyb]);
+                        y_val[pyb] = 0;
+                    }
+                    aj.gu_src = gu_buf[pyb];
+                    aj.y_dst  = local_y
+                        ? (y_ddr + (ycol ? ((size_t)(pc0 >> 1) * nrt + r0) : ((size_t)r0 * not_out + (pc0 >> 1))) * OXN_TILE_ELMS)
+                        : y_buf[pyb];
+                    aj.R_sw = Rb; aj.Cb_sw = pCb;
+                    aj.h_stride_tiles = local_y ? not_out : (pCb >> 1);
+                    aj.ycol = ycol;
+                    pend_yb = pyb; pend_c0 = pc0 >> 1; pend_Cb = pCb >> 1; pend_has_y = 1;
+                }
+                if (aj.dst_hf || aj.gu_src) {
+                    oxn_hvx_pool_submit(pool, oxn_hvx_w8a8_hf_aux_worker, &aj);
+                    aux_pending = 1;
+                    submitted = 1;
+                }
+            }
+
+            const uint64_t h0 = w8a8_cycles();
+            oxn_hmx_w8a8_dot_block_hf(hmx_out, os_r, os_c, x_act, whf_buf[wb], bi_buf[wb], Rb, Cb, nkt);
+            asm volatile("syncht" ::: "memory");
+            st->hmx_pcycles += w8a8_cycles() - h0;
+            st->steps += Rb * Cb;
+
+            if (submitted && aux_pending) {
+                const uint64_t d0 = w8a8_cycles();
+                oxn_hvx_pool_wait(pool);
+                aux_pending = 0;
+                st->deq_pcycles += w8a8_cycles() - d0;
+                if (pend_has_y && !local_y) {
+                    const int rc = w8a8_push_y_block(dq, &pushed, &popped, y_ddr, y_buf[pend_yb],
+                                                     r0, Rb, pend_c0, pend_Cb, nrt, not_out, ycol, &st->wait_pcycles);
+                    if (rc) return rc;
+                    y_seq[pend_yb] = pushed - 1u;
+                    y_val[pend_yb] = 1;
+                    pend_has_y = 0;
+                }
+            }
+
+            /* Refill weight slot just consumed by cb into cb + depth */
+            const uint32_t ref_cb = cb + depth;
+            if (ref_cb < n_cb) {
+                const uint32_t rc0 = ref_cb * C;
+                const uint32_t rCb = (not_ - rc0) < C ? (not_ - rc0) : C;
+                const uint32_t row_b = rCb * wire;
+                for (uint32_t kb = 0u; kb < nkb; ++kb) {
+                    if (pushed - popped >= 48u) st->wait_pcycles += w8a8_wait(dq, &popped, popped);
+                    const uint8_t *wsrc = w_ddr + ((size_t)kb * not_ + rc0) * wire;
+                    uint8_t *wdst = wraw_buf[wb] + (size_t)kb * row_b;
+                    if (!dma_queue_push(dq, dma_make_data(wdst, wsrc), row_b, row_b, row_b, 1)) {
+                        return OXN_GEMM_EDMA;
+                    }
+                    pushed++;
+                }
+                w_seq[wb] = pushed - 1u;
+                w_unp[wb] = 0u;
+            }
+
+            if (!swiglu && !local_y) {
+                const int rc = w8a8_push_y_block(dq, &pushed, &popped, y_ddr, y_buf[yb],
+                                                 r0, Rb, c0, Cb_out, nrt, not_out, ycol, &st->wait_pcycles);
+                if (rc) return rc;
+                y_seq[yb] = pushed - 1u;
+                y_val[yb] = 1;
+            }
+        }
+
+        if (swiglu) {
+            const uint32_t lcb = n_cb - 1u;
+            const uint32_t lyb = lcb & 1u;
+            const uint32_t lc0 = lcb * C;
+            const uint32_t lCb = (not_ - lc0) < C ? (not_ - lc0) : C;
+            if (!local_y && y_val[lyb]) {
+                st->wait_pcycles += w8a8_wait(dq, &popped, y_seq[lyb]);
+                y_val[lyb] = 0;
+            }
+            memset(&aj, 0, sizeof(aj));
+            aj.gu_src = gu_buf[lyb];
+            aj.y_dst  = local_y
+                ? (y_ddr + (ycol ? ((size_t)(lc0 >> 1) * nrt + r0) : ((size_t)r0 * not_out + (lc0 >> 1))) * OXN_TILE_ELMS)
+                : y_buf[lyb];
+            aj.R_sw = Rb; aj.Cb_sw = lCb;
+            aj.h_stride_tiles = local_y ? not_out : (lCb >> 1);
+            aj.ycol = ycol;
+            const uint64_t d0 = w8a8_cycles();
+            if (use_pool) {
+                oxn_hvx_pool_submit(pool, oxn_hvx_w8a8_hf_aux_worker, &aj);
+                if (t0_hvx) oxn_hvx_w8a8_hf_aux_worker(&aj, pool->active_workers, prep_slots);
+                oxn_hvx_pool_wait(pool);
+            } else {
+                oxn_hvx_w8a8_hf_aux_worker(&aj, 0u, 1u);
+            }
+            st->deq_pcycles += w8a8_cycles() - d0;
+            if (!local_y) {
+                const int rc = w8a8_push_y_block(dq, &pushed, &popped, y_ddr, y_buf[lyb],
+                                                 r0, Rb, lc0 >> 1, lCb >> 1, nrt, not_out, ycol, &st->wait_pcycles);
+                if (rc) return rc;
+                y_seq[lyb] = pushed - 1u;
+                y_val[lyb] = 1;
+            }
+        }
+        if (popped < pushed) st->wait_pcycles += w8a8_wait(dq, &popped, pushed - 1u);
+    }
+    return 1;
+}
+
 int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
                       struct oxn_hvx_pool * pool,
                       const uint16_t * x_ddr, const uint8_t * w_ddr, uint16_t * y_ddr,
@@ -4280,6 +4795,19 @@ int oxn_gemm_w8a8_hmx(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
     const uint32_t prep_slots = (use_pool ? pool->active_workers : 0u) + (t0_hvx ? 1u : 0u);
     const uint32_t t0_tid     = use_pool ? pool->active_workers : 0u;
     const uint32_t x_f32_sz   = w8a8_au2048(prep_slots * 4u * K_blk * 4u);
+
+    if (x_tiles && !use_fwht && !nonneg && !relu2 && (w4 || K_blk <= 128u)) {
+        const int hf_rc = oxn_hmx_w8a8_dot_block_fp16(
+            vtcm, vtcm_bytes, dq, pool, use_pool, t0_hvx, prep_slots,
+            x_ddr, w_ddr, y_ddr, T, K, O, K_blk,
+            ycol, swiglu, w4, local_x, local_y, st);
+        if (hf_rc != 0) {
+            if (t0_hvx) oxn_hvx_t0_unlock(pool);
+            if (use_pool) oxn_hvx_pool_leave(pool);
+            st->pcycles = w8a8_cycles() - t_start;
+            return (hf_rc > 0) ? 0 : hf_rc;
+        }
+    }
 
     /* ---- Plan Path A: rb64-outer (single-pass activation prep + cross-cb 4-way pipeline) ----
      * With per-thread x_f32 scratch, R_prep chunking, and acc_sz = 0 when nkb == 1,
