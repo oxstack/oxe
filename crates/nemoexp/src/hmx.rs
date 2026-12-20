@@ -124,7 +124,7 @@ pub(crate) struct HmxRuntime {
     pub(crate) dsa: bool,
     pub(crate) dsa_stream: bool,
     pub(crate) mxfp4_moe: bool,
-    pub(crate) gdp_hvx: bool,
+    pub(crate) gdp_hvx: gdp::Mode,
     submit: Arc<Submit>,
     pub fused: bool,
 }
@@ -174,8 +174,12 @@ impl HmxRuntime {
             && (backend.vtcm_bytes() as u64)
                 >= oxn::nemo_mxfp4_vtcm_min(crate::NANO.latent as u32, crate::NANO.hidden as u32);
         let gdp_mode = gdp::Mode::read(|k| std::env::var(k).ok())?;
-        let gdp_hvx = gdp_mode.enabled() && backend.supports_nemo_gdp();
-        if matches!(gdp_mode, gdp::Mode::On) && !gdp_hvx {
+        let gdp_hvx = if backend.supports_nemo_gdp() {
+            gdp_mode
+        } else {
+            gdp::Mode::Off
+        };
+        if gdp_mode == gdp::Mode::On && gdp_hvx == gdp::Mode::Off {
             eprintln!("nemoexp: OXN_NEMO_GDP_HVX=on requested but backend lacks OXN_CAP_NEMO_GDP; falling back to CPU");
         }
         let fused = backend.supports_w8a8_relu2()
@@ -694,7 +698,7 @@ pub(crate) struct Slot {
     pub mxfp4_experts: Option<mxfp4_hmx::Mxfp4Experts>,
     pub(crate) dsa: bool,
     pub(crate) dsa_stream: bool,
-    pub(crate) gdp_hvx: bool,
+    pub(crate) gdp_hvx: gdp::Mode,
     submit: Arc<Submit>,
     pub(crate) runtime: Mutex<HmxRuntime>,
 }
@@ -827,8 +831,8 @@ impl Layer<'_> {
         )?;
         Ok(rows)
     }
-    pub fn for_gdp(self, s: Shape) -> Option<Self> {
-        (self.0.gdp_hvx
+    pub fn for_gdp(self, s: Shape, rows: usize, prefilling: bool) -> Option<Self> {
+        (self.0.gdp_hvx.use_hvx(rows, prefilling)
             && s.heads > 0
             && s.heads <= oxn::NEMO_GDP_MAX_H as usize
             && s.dk.is_multiple_of(32)

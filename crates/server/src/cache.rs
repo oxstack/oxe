@@ -1602,7 +1602,7 @@ impl<S> PrefixCache<S> {
             return Ok(Some(logits));
         }
         if live_ok && self.tokens.len() > n && self.tokens[..n] == prompt[..] {
-            if self.has_snapshot_at(n) {
+            if self.has_snapshot_at(n) || eng.hot_position(prompt) == n {
                 self.clock += 1;
                 self.restore_live(eng, n)?;
                 self.last_src = "checkpoint";
@@ -2224,16 +2224,19 @@ impl<S> PrefixCache<S> {
             return Ok(0);
         }
         let clock = self.clock;
-        if let Some(s) = self.snaps.iter_mut().find(|s| s.pos == pos) {
+        let prefix = self
+            .tokens
+            .get(..pos)
+            .ok_or_else(|| crate::engine::EngineError("invalid turn position".into()))?;
+        if eng.hot_position(prefix) == pos {
+            eng.restore_turn(prefix, deepest(&self.snaps, pos))?;
+            self.clean = self.snaps.iter().any(|s| s.pos == pos && s.clean);
+        } else if let Some(s) = self.snaps.iter_mut().find(|s| s.pos == pos) {
             s.used = clock;
             eng.restore(&s.s)?;
             self.stats.snapshot_zstd_restores += u64::from(s.compressed);
             self.clean = s.clean;
         } else {
-            let prefix = self
-                .tokens
-                .get(..pos)
-                .ok_or_else(|| crate::engine::EngineError("invalid turn position".into()))?;
             eng.restore_turn(prefix, deepest(&self.snaps, pos))?;
             self.clean = false;
         }

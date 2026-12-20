@@ -229,14 +229,23 @@ pub trait Engine: Send + 'static {
     }
     fn checkpoint_prefix(&mut self, _final_prompt: bool) {}
     /// Live recurrent rungs borrow the immutable KV prefix of this engine.
+    fn hot_enabled(&self) -> bool {
+        false
+    }
+    fn capture_hot(&mut self) -> Result<()> {
+        Ok(())
+    }
+    fn hot_position(&self, _prefix: &[u32]) -> usize {
+        0
+    }
     fn turn_ladder_enabled(&self) -> bool {
         false
     }
     fn capture_turn(&mut self) -> Result<()> {
         Ok(())
     }
-    fn turn_position(&self, _prefix: &[u32]) -> usize {
-        0
+    fn turn_position(&self, prefix: &[u32]) -> usize {
+        self.hot_position(prefix)
     }
     fn restore_turn(&mut self, _prefix: &[u32], _ordinary: usize) -> Result<()> {
         Err(EngineError("missing turn checkpoint".into()))
@@ -558,6 +567,15 @@ pub trait Engine: Send + 'static {
     /// caller's business: it simply does not call `decode_spec` (the MTP state stays in sync
     /// through `decode`).
     fn spec_set_depth(&mut self, _depth: usize) {}
+    /// Cumulative seconds in draft and target verification.
+    fn spec_times(&self) -> (f64, f64) {
+        (0., 0.)
+    }
+    /// Smallest useful adaptive proposal width, still subject to request and engine limits.
+    fn adaptive_min_width(&self) -> usize {
+        1
+    }
+    fn adaptive_limit(&mut self, _limit: usize) {}
     /// Copy rounds for a neural proposer, or None for other engines.
     fn neural_copy_rounds(&self) -> Option<u64> {
         None

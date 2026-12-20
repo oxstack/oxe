@@ -532,6 +532,16 @@ struct PromptLookup {
     cooldown: u8,
 }
 
+// Copy-only rounds need room for native copies (four tokens) or n-grams
+// (two). A smaller ceiling can leave the controller without any observations.
+fn adaptive_min_width(has_neural: bool, has_vtcm: bool) -> usize {
+    if has_neural || has_vtcm {
+        1
+    } else {
+        4
+    }
+}
+
 impl PromptLookup {
     fn new() -> Self {
         Self {
@@ -2835,6 +2845,15 @@ impl TurnLadder {
     }
 }
 
+impl crate::hot_session::Point for Qwen4Snapshot {
+    fn prefix(&self) -> &[u32] {
+        &self.toks
+    }
+    fn bytes(&self) -> usize {
+        self.allocation()
+    }
+}
+
 impl Qwen4Snapshot {
     fn allocation(&self) -> usize {
         size_of::<Self>()
@@ -3126,6 +3145,7 @@ pub struct Qwen4Engine {
     kv_v_q4: bool,
     admission: MetalAdmission,
     segmented: bool,
+    hot: crate::hot_session::HotSessionPool<Qwen4Snapshot>,
     ladder: TurnLadder,
     _experts: Option<Box<qwen4exp::qwen4_experts::Qwen4Experts>>,
     #[cfg(feature = "flash-npu")]
@@ -3159,6 +3179,8 @@ pub struct Qwen4Engine {
     spec_lbuf: Vec<f32>,
     spec_hbuf: Vec<f32>,
     spec_win: SpecRewindWindow,
+    adaptive_limit: usize,
+    spec_times: (f64, f64),
     spec_drafted: u64,
     spec_accepted: u64,
     spec_cost: ModeSpecCost,
@@ -3957,6 +3979,7 @@ impl Qwen4Engine {
             }),
             admission,
             segmented,
+            hot: crate::hot_session::HotSessionPool::configured(),
             ladder: TurnLadder {
                 budget,
                 ..Default::default()
@@ -4000,6 +4023,8 @@ impl Qwen4Engine {
             spec_lbuf: Vec::new(),
             spec_hbuf: Vec::new(),
             spec_win: SpecRewindWindow::new(),
+            adaptive_limit: usize::MAX,
+            spec_times: (0., 0.),
             spec_drafted: 0,
             spec_accepted: 0,
             spec_cost,
@@ -4647,6 +4672,7 @@ impl Qwen4Engine {
         rank: i32,
     ) -> Result<Option<(Vec<u32>, usize, Vec<u32>)>> {
         let pos = self.ctx.pos();
+        let drafting = (self.adaptive_limit != usize::MAX).then(std::time::Instant::now);
         // The first output is supplied by prefill. Avoid building a wide
         // tree just to discard and rewind its suffix at the output limit.
         let end = if !need_all_logits && triple.is_none() && self.extent.is_none() {
@@ -4677,6 +4703,7 @@ impl Qwen4Engine {
                 .is_some_and(|df| df.tree_enabled && df.conf_thresh == 0.);
         let verify_max_nodes = self
             .verify_cap()
+            .min(self.adaptive_limit.saturating_add(1))
             // The sampled walker imports linear SAM bursts too. Its child
             // masks fit 16 lanes, while greedy copy graphs can use 25.
             .min(if fusion || choose.is_some() {
@@ -5741,6 +5768,10 @@ impl Qwen4Engine {
             self.tree_budget.observe(&tree, &lanes[..commit_m]);
         }
         let verify_s = tv.elapsed().as_secs_f64();
+        if let Some(start) = drafting {
+            self.spec_times.0 += (tv - start).as_secs_f64();
+            self.spec_times.1 += verify_s;
+        }
         let planned_sibs = Qwen4SpecCost::count_tree_siblings(&parents[..n]);
         let active_sibs = Qwen4SpecCost::count_tree_siblings(&parents[..n_active]);
         let total_layers = qwen4exp::qwen4_experts::LAYERS;
@@ -6089,6 +6120,7 @@ impl Qwen4Engine {
             return self.run_dflash2_cycle(triple, token, need_all_logits, choose, rank);
         }
         let pos = self.ctx.pos();
+        let drafting = (self.adaptive_limit != usize::MAX).then(std::time::Instant::now);
         // As in DFlash2, avoid verifying and rewinding an unused greedy SAM suffix.
         let end =
             if !need_all_logits && choose.is_none() && triple.is_none() && self.extent.is_none() {
@@ -6097,7 +6129,11 @@ impl Qwen4Engine {
                 self.context
             };
         let avail = end.saturating_sub(pos + 1);
-        let max_draft = self.verify_cap().saturating_sub(1).min(avail);
+        let max_draft = self
+            .verify_cap()
+            .saturating_sub(1)
+            .min(avail)
+            .min(self.adaptive_limit);
         if max_draft == 0 {
             return Ok(None);
         }
@@ -7085,6 +7121,10 @@ impl Qwen4Engine {
             &argmaxes,
         );
 
+        if let Some(start) = drafting {
+            self.spec_times.0 += (tv - start).as_secs_f64();
+            self.spec_times.1 += tv.elapsed().as_secs_f64();
+        }
         self.spec_drafted += n_drafts as u64;
         self.spec_accepted += accepted as u64;
         self.spec_win.record_commit(commit_m, &path);
@@ -7474,6 +7514,7 @@ impl Engine for Qwen4Engine {
         if self._model.ple_packed_dirty() {
             self.ctx.release_ple_packed();
         }
+        self.hot.truncate(0);
         self.ladder.truncate(0);
         if let Some(d) = &mut self.vdraft {
             d.reset();
@@ -7949,6 +7990,18 @@ impl Engine for Qwen4Engine {
     fn neural_copy_rounds(&self) -> Option<u64> {
         self.dflash2.as_ref().map(|d| d.sam_steps)
     }
+    fn adaptive_min_width(&self) -> usize {
+        adaptive_min_width(
+            self.dflash2.is_some() || self.mtp.is_some(),
+            self.vdraft.is_some(),
+        )
+    }
+    fn adaptive_limit(&mut self, limit: usize) {
+        self.adaptive_limit = limit;
+    }
+    fn spec_times(&self) -> (f64, f64) {
+        self.spec_times
+    }
     fn spec_counters(&self) -> (u64, u64) {
         (self.spec_drafted, self.spec_accepted)
     }
@@ -7983,6 +8036,22 @@ impl Engine for Qwen4Engine {
             .then(|| segment_rows(remaining))
     }
 
+    fn hot_enabled(&self) -> bool {
+        self.hot.enabled()
+    }
+    fn capture_hot(&mut self) -> Result<()> {
+        let bytes = self
+            .snapshot_size_hint()
+            .saturating_add(size_of::<Qwen4Snapshot>());
+        if self.hot.prepare(self.n_past(), bytes) {
+            let snap = self.snapshot()?;
+            self.hot.put(snap);
+        }
+        Ok(())
+    }
+    fn hot_position(&self, prefix: &[u32]) -> usize {
+        self.hot.nearest(prefix)
+    }
     fn turn_ladder_enabled(&self) -> bool {
         self.ladder.budget > 0
             && self.ctx.pos() < 32768
@@ -8006,10 +8075,15 @@ impl Engine for Qwen4Engine {
     }
 
     fn turn_position(&self, prefix: &[u32]) -> usize {
-        self.ladder.nearest(prefix)
+        self.ladder.nearest(prefix).max(self.hot.nearest(prefix))
     }
 
     fn restore_turn(&mut self, prefix: &[u32], ordinary: usize) -> Result<()> {
+        if let Some(point) = self.hot.take(prefix) {
+            self.restore(&point)?;
+            self.hot.put(point);
+            return Ok(());
+        }
         let pos = prefix.len();
         self.ladder.truncate(pos);
         let Some(s) = self.ladder.rungs.pop_back() else {
@@ -8050,6 +8124,7 @@ impl Engine for Qwen4Engine {
         self.snapshot_into(old.rec)
     }
     fn restore(&mut self, s: &Self::Snapshot) -> Result<()> {
+        self.hot.truncate(s.pos);
         self.ladder.truncate(s.pos);
         if let Some(d) = &mut self.vdraft {
             d.reset();
@@ -8136,6 +8211,7 @@ impl Engine for Qwen4Engine {
         self.ctx.kv_rows_save(a, b, w).map_err(state_io_error)
     }
     fn kv_rows_load(&mut self, a: usize, b: usize, r: &mut dyn Read) -> Result<()> {
+        self.hot.truncate(0);
         self.ladder.truncate(0);
         self.ctx.kv_rows_load(a, b, r).map_err(state_io_error)
     }
@@ -8184,6 +8260,7 @@ impl Engine for Qwen4Engine {
         write_qwen4_snap(w, pos, &rec, &toks, Qwen4SnapMtp::None)
     }
     fn snap_load(&mut self, r: &mut dyn Read, n_pos: usize) -> Result<()> {
+        self.hot.truncate(0);
         self.ladder.truncate(0);
         if let Some(d) = &mut self.vdraft {
             d.reset();
@@ -8308,6 +8385,7 @@ impl Engine for Qwen4Engine {
     }
     #[expect(clippy::chunks_exact_to_as_chunks)]
     fn load_state(&mut self, r: &mut dyn Read, n_pos: usize) -> Result<()> {
+        self.hot.truncate(0);
         self.ladder.truncate(0);
         if let Some(d) = &mut self.vdraft {
             d.reset();
@@ -8808,6 +8886,40 @@ mod tests {
         .unwrap();
         assert_eq!(&path[..len], &[0, 2]);
         assert_eq!(draws, [12, 13]);
+    }
+
+    #[test]
+    fn adaptive_copy_only_proposes_widens_and_recovers() {
+        use crate::adaptive_drafter::Controller;
+
+        let cost = Qwen4SpecCost::new();
+        for (mode, rounds) in [("on", 2), ("auto", 3)] {
+            let mut lookup = PromptLookup::new();
+            lookup.extend(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 1, 2, 3, 4]);
+            let mut controller = Controller::new(mode, adaptive_min_width(false, false));
+            assert_eq!(controller.cap(1), 1);
+            for _ in 0..rounds {
+                let width = controller.cap(PL_MAX_DEPTH);
+                assert_eq!(width, 4);
+                let draft = lookup.propose(5, width);
+                assert_eq!(draft, [6, 7, 8, 9]);
+                let chosen = cost.best_pl(draft.len(), lookup.hit_ewma).unwrap();
+                lookup.observe(chosen, chosen);
+                controller.observe(chosen as u64, chosen, PL_MAX_DEPTH);
+            }
+            assert_eq!(controller.cap(PL_MAX_DEPTH), PL_MAX_DEPTH);
+            let wide = lookup.propose(5, controller.cap(PL_MAX_DEPTH));
+            assert_eq!(wide, [6, 7, 8, 9, 10, 11, 12]);
+            lookup.observe(wide.len(), 1);
+            controller.observe(wide.len() as u64, 1, PL_MAX_DEPTH);
+            let width = controller.cap(PL_MAX_DEPTH);
+            assert_eq!(width, 4);
+            assert_eq!(lookup.propose(5, width), [6, 7, 8, 9]);
+            assert_eq!(
+                (controller.report.escalations, controller.report.throttles),
+                (1, 1)
+            );
+        }
     }
 
     #[test]

@@ -155,7 +155,7 @@ impl Ring {
 
     /// Open a "Rocket Mode" `io_uring` ring optimized for low-latency NVMe streaming on 16 GiB
     /// laptops:
-    /// 1. When `OXE_URING_SQPOLL` is unset, `"auto"`, or `"1"` (i.e. not `"0"`), auto-probes
+    /// 1. When explicitly enabled via `OXE_URING_SQPOLL` (off by default), probes
     ///    `SQPOLL` (`sqpoll_idle_ms = 20`, pinned to `spare_cpu` if `Some`), cleanly falling back
     ///    on `EPERM`/`EINVAL`/`EACCES`/`ENOMEM` to `DEFER_TASKRUN` (and to a plain ring if the
     ///    kernel rejects `DEFER_TASKRUN` as well).
@@ -851,17 +851,14 @@ mod tests {
     }
 
     #[test]
-    fn parse_sqpoll_env_respects_zero_one_auto_and_unset() {
-        assert!(parse_sqpoll_env(None));
-        assert!(parse_sqpoll_env(Some("1")));
-        assert!(parse_sqpoll_env(Some("auto")));
-        assert!(parse_sqpoll_env(Some("AUTO")));
-        assert!(parse_sqpoll_env(Some("true")));
-        assert!(!parse_sqpoll_env(Some("0")));
-        assert!(!parse_sqpoll_env(Some(" 0 ")));
-        assert!(!parse_sqpoll_env(Some("false")));
-        assert!(!parse_sqpoll_env(Some("off")));
-        assert!(!parse_sqpoll_env(Some("no")));
+    fn sqpoll_requires_explicit_opt_in() {
+        assert!(!parse_sqpoll_env(None));
+        for value in ["1", "true", "on", "yes", "auto", " AUTO "] {
+            assert!(parse_sqpoll_env(Some(value)), "{value:?}");
+        }
+        for value in ["0", " 0 ", "false", "off", "no", "", "unknown"] {
+            assert!(!parse_sqpoll_env(Some(value)), "{value:?}");
+        }
     }
 
     #[test]
