@@ -2310,6 +2310,8 @@ impl Host {
             "DSP_LIBRARY_PATH",
             "OXE_FAIR_QUANTUM_MS",
             "OXE_NEMO_DENSE_QUANT",
+            "OXE_NEMO_DFLASH_QUANT",
+            "OXE_NEMO_DFLASH_VOCAB",
             "OXE_NEMO_LAST_LAYER_TAIL",
             "OXE_NEMO_MTP_2BIT_SCREEN",
             "OXE_NEMO_MTP_2BIT_K",
@@ -4021,6 +4023,21 @@ margin_bytes = 1
         let environment = &host.models["demo"].config.environment;
         for (key, value) in settings {
             assert_eq!(environment[std::ffi::OsStr::new(key)], value, "{key}");
+        }
+    }
+
+    #[test]
+    fn forwards_nano_dflash_overrides_to_supervised_children() {
+        let host = super::Host::with_child_env(long_context_config(), None, |key| match key {
+            "OXE_NEMO_DFLASH_QUANT" => Some("q4_had".into()),
+            "OXE_NEMO_DFLASH_VOCAB" => Some("65536".into()),
+            _ => None,
+        })
+        .unwrap();
+        for id in ["demo", "demo:1m"] {
+            let env = &host.models[id].config.environment;
+            assert_eq!(env[std::ffi::OsStr::new("OXE_NEMO_DFLASH_QUANT")], "q4_had");
+            assert_eq!(env[std::ffi::OsStr::new("OXE_NEMO_DFLASH_VOCAB")], "65536");
         }
     }
 
