@@ -199,7 +199,7 @@ static unsigned denseLowFormat(ggml_tensor *t) {
 #define STEP_KERNELS(X) \
     X(expert_choose) X(expert_post) X(expert_scores) X(hc_init) X(hc_inject) X(hc_inject3)\
     X(hc_inject4) X(hc_inject40) X(hc_inject_bf16) X(hc_mix) X(hc_norm) X(hc_silu)\
-    X(head_bound5) X(head_bound6) X(head_bound8) X(head_cut) X(head_norm5) X(head_norm6)\
+    X(head_bound5) X(head_bound6) X(head_bound8) X(head_input) X(head_second) X(head_cut) X(head_norm5) X(head_norm6)\
     X(head_norm8) X(head_refine5) X(head_refine6) X(head_refine8) X(ple_mix) X(qsa)\
     X(qsa_gate) X(qsa_pool_store) X(qsa_rope) X(recurrent3) X(recurrent4) X(recurrent40)\
     X(recurrent_bf16) X(recurrent_conv) X(recurrent_f32) X(recurrent_gates) X(recurrent_norm)\

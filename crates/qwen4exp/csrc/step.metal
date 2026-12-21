@@ -858,65 +858,105 @@ kernel void step_qkv(device const float *query,device const float *key,device co
     }
 }
 
-// Diagnostic head screen. Keep the same 32-lane order as step_mm, including
-// the two consecutive float4s per lane in the K formats. The last 256
-// weights are represented by their L2 norm, computed once per model.
+// One cached L2 norm per remaining 256 weights. Use exactly the half
+// values consumed by step_mm, including any unpack rounding.
 template<uint Q>
 kernel void head_norm(device const uchar *w,device float *norms,
                       uint r [[threadgroup_position_in_grid]],uint lane [[thread_index_in_simdgroup]]) {
-    float s=0;
-    for(uint j=448+lane;j<512;j+=32) {
-        float4 a=float4(unpack4(w,Q,r,j*4,2048));
-        s+=dot(a,a);
+    for(uint g=0;g<5;++g) {
+        float4 a=float4(unpack4(w,Q,r,(192+64*g+lane)*4,2048));
+        float4 b=float4(unpack4(w,Q,r,(224+64*g+lane)*4,2048));
+        float n=precise::sqrt(simd_sum(dot(a,a)+dot(b,b)));
+        if(!lane) norms[5*r+g]=n;
     }
-    float n=sqrt(simd_sum(s));
-    if(!lane) norms[r]=n;
+}
+
+// A conservative input cap prevents even the sum of 2048 absolute
+// products from overflowing (finite unpacked weights are <=65504).
+kernel void head_input(device const float4 *x,device float *norms,
+                       uint t [[threadgroup_position_in_grid]],uint lane [[thread_index_in_simdgroup]]) {
+    x+=512*t;
+    bool valid=true;
+    for(uint j=lane;j<512;j+=32) valid &= all(abs(x[j])<=0x1p55f);
+    valid=simd_all(valid);
+    for(uint g=0;g<5;++g) {
+        float4 a=x[192+64*g+lane],b=x[224+64*g+lane];
+        float n=precise::sqrt(simd_sum(dot(a,a)+dot(b,b)));
+        if(!lane) norms[5*t+g]=valid ? n : INFINITY;
+    }
 }
 
 template<uint Q>
 kernel void head_bound(device const uchar *w,device const float4 *x,device const float *norms,
-                       device float2 *bounds,constant uint &width,
+                       device float2 *bounds,device const float *xn,constant uint &width,
                        uint2 p [[threadgroup_position_in_grid]],uint lane [[thread_index_in_simdgroup]]) {
     x+=p.y*512;
     constexpr uint V=Q==8 ? 1 : 2;
-    float sum=0,mag=0,tail=0;
-    for(uint j=lane*V;j<448;j+=32*V) for(uint h=0;h<V;++h) {
+    float sum=0,mag=0;
+    for(uint j=lane*V;j<192;j+=32*V) for(uint h=0;h<V;++h) {
         float4 a=float4(unpack4(w,Q,p.x,(j+h)*4,2048));
         sum+=dot(a,x[j+h]);
         mag+=dot(abs(a),abs(x[j+h]));
     }
-    for(uint j=448+lane;j<512;j+=32) tail+=dot(x[j],x[j]);
-    float mid=simd_sum(sum);
-    // Cauchy-Schwarz bounds the omitted dot. Inflate both terms by
-    // 2^-12, over 30x gamma(128) for FP32 dot, sum and norm rounding.
-    // The absolute floor covers a flushed squared activation times the
-    // maximum finite half norm (16 * 65504). Never prune on overflow.
-    float radius=sqrt(simd_sum(tail))*norms[p.x];
-    radius+=(simd_sum(mag)+radius)*0x1p-12f+1.e-10f;
+    float mid=simd_sum(sum),mass=simd_sum(mag);
+    if(lane) return;
+    float radius=0;
+    for(uint g=0;g<5;++g) radius+=norms[5*p.x+g]*xn[5*p.y+g];
+    // Both dots, grouped Cauchy bounds and endpoint rounding together
+    // cost < 8 gamma(128) times absolute mass. Include a floor for FTZ
+    // squared inputs (5 * sqrt(256 * FLT_MIN) * 16 * 65504 < 1e-10).
+    radius+=(mass+radius)*0x1p-12f+1.e-10f;
     float2 b=float2(mid-radius,mid+radius);
-    if(!lane) bounds[p.y*width+p.x]=all(isfinite(b)) ? b : float2(-INFINITY,INFINITY);
+    bounds[p.y*width+p.x]=all(isfinite(b)) ? b : float2(-INFINITY,INFINITY);
 }
 
-kernel void head_cut(device const float2 *bounds,device float *cut,constant uint &width,
+inline float2 head_insert(float2 pair,float v) {
+    return float2(max(pair.x,v),max(pair.y,min(pair.x,v)));
+}
+
+// Keep duplicate maxima. A single invalid interval disables all pruning
+// for its token, so even nonfinite rows follow exhaustive evaluation.
+kernel void head_cut(device const float2 *bounds,device float *cut,constant uint2 &dims,
                      uint t [[threadgroup_position_in_grid]],uint tid [[thread_index_in_threadgroup]]) {
-    threadgroup float stripe[8];
-    float best=-INFINITY;
-    for(uint i=tid;i<width;i+=256) best=max(best,bounds[t*width+i].x);
-    best=simd_max(best);
-    if(tid%32==0) stripe[tid/32]=best;
+    threadgroup float2 stripe[256];
+    float2 best=float2(-INFINITY);
+    bool valid=true;
+    for(uint i=tid;i<dims.x;i+=256) {
+        float2 b=bounds[t*dims.x+i];
+        valid &= isfinite(b.y);
+        best=head_insert(best,b.x);
+    }
+    stripe[tid]=valid ? best : float2(INFINITY);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if(!tid) {
-        for(uint j=0;j<8;++j) best=max(best,stripe[j]);
-        cut[t]=best;
+        best=stripe[0];
+        for(uint j=1;j<256;++j) best=head_insert(head_insert(best,stripe[j].x),stripe[j].y);
+        cut[t]=isfinite(best.x) ? (dims.y>1 ? best.y : best.x) : -INFINITY;
+    }
+}
+
+kernel void head_second(device const float *x,device const uint *ids,device float *second,
+                        constant uint &width,uint t [[threadgroup_position_in_grid]],
+                        uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float stripe[8];
+    float v=-INFINITY;
+    for(uint i=tid;i<width;i+=256) if(i!=ids[t]) v=max(v,x[t*width+i]);
+    v=simd_max(v);
+    if(tid%32==0) stripe[tid/32]=v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if(!tid) {
+        for(uint j=1;j<8;++j) v=max(v,stripe[j]);
+        second[t]=v;
     }
 }
 
 template<uint Q>
 kernel void head_refine(device const uchar *w,device const float4 *x,device const float2 *bounds,
-                        device const float *cut,device float *result,constant uint &width,
+                        device const float *cut,device float *result,device const uint *tokens,constant uint2 &dims,
                         uint2 p [[threadgroup_position_in_grid]],uint lane [[thread_index_in_simdgroup]]) {
-    uint i=p.y*width+p.x;
-    if(bounds[i].y<cut[p.y]) {
+    uint i=p.y*dims.x+p.x;
+    bool watched=p.y+1<dims.y && tokens[p.y+1]==p.x;
+    if(!watched && bounds[i].y<cut[p.y]) {
         if(!lane) result[i]=-INFINITY;
         return;
     }
@@ -929,8 +969,8 @@ kernel void head_refine(device const uchar *w,device const float4 *x,device cons
 }
 #define SCREEN(Q) \
 template [[host_name("head_norm" #Q)]] kernel void head_norm<Q>(device const uchar *,device float *,uint,uint); \
-template [[host_name("head_bound" #Q)]] kernel void head_bound<Q>(device const uchar *,device const float4 *,device const float *,device float2 *,constant uint &,uint2,uint); \
-template [[host_name("head_refine" #Q)]] kernel void head_refine<Q>(device const uchar *,device const float4 *,device const float2 *,device const float *,device float *,constant uint &,uint2,uint);
+template [[host_name("head_bound" #Q)]] kernel void head_bound<Q>(device const uchar *,device const float4 *,device const float *,device float2 *,device const float *,constant uint &,uint2,uint); \
+template [[host_name("head_refine" #Q)]] kernel void head_refine<Q>(device const uchar *,device const float4 *,device const float2 *,device const float *,device float *,device const uint *,constant uint2 &,uint2,uint);
 SCREEN(5)
 SCREEN(6)
 SCREEN(8)

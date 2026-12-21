@@ -393,6 +393,7 @@ struct fg_ctx {
     int test_last_query_count = 0;
 #ifdef __APPLE__
     MetalStep *step=nullptr;
+    bool metal_sparse=false;
     bool stepVerify=false;
     bool strictGreedy=false;
     bool forceOwnedKv=false;
@@ -17956,6 +17957,7 @@ static int fg_decode_impl(fg_ctx * c, const int32_t * tokens, int n_tokens, int 
     fg_compute_ple_rows(m, *c, tokens, n_tokens, p0, is_tree, ple_pre_rows);
 #ifdef __APPLE__
     c->stepVerify=false;
+    c->metal_sparse=false;
     if(fg_metal_step_enabled() && !c->fresh && !dump && !c->opts.profile &&
        !c->dflash_taps.active && c->head_rows.empty() && c->expert_fn &&
        !c->kv_paged && m.shape.layers==40 && c->n_ctx<=65536 &&

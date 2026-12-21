@@ -616,6 +616,9 @@ int fg_verify_copy_row(const fg_ctx * c, int row_idx, float * dst) {
         repack_gemv(wty, (int) K, dst, wp, qrow.data(), (int) R);
         return 0;
     }
+#ifdef __APPLE__
+    if (c->metal_sparse) return fg_step_copy_head(c->step, row_idx, dst) ? 0 : -1;
+#endif
     if (!c->last_verify_logits) return -1;
     std::memcpy(dst, c->last_verify_logits + (size_t) row_idx * N_VOCAB, sizeof(float) * N_VOCAB);
     return 0;

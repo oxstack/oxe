@@ -96,3 +96,45 @@ executed 26.33% fewer instructions than C++ planes and 22.23% more than
 GEMV. Survival depends on the weights, hidden state, partitioning and lane
 count. These guest counts establish neither Oryon latency nor physical
 memory-controller traffic.
+
+## Experimental resident Metal screen
+
+On Apple Silicon, `OXE_METAL_CERT_HEAD=on` enables a separate Qwen4 step
+path for strict argmax calls with Q5_K, Q6_K or Q8_0 output weights. The
+default is off. Sampling, logprobs, explicit full rows and unsupported
+layouts retain dense projection. `OXE_METAL_HEAD_AUDIT=1` runs both paths
+and checks the winner, winning bits, runner-up value and watched bits.
+Screening and auditing both take precedence over early head stopping.
+
+The screen reads 768 weights per output and caches five independent
+256-element L2 norms of the remaining weights. It computes activation
+norms once per token. All inputs use the same half unpack as the dense
+kernel. For each output let M be the absolute product sum of the prefix
+and R the sum of the five products of norms. Cauchy-Schwarz bounds the
+absolute tail by R. The interval is centered on the rounded prefix with
+radius R plus (M + R) times 2^-12 plus 1e-10.
+
+The shader uses safe math. Each FP32 term passes through a float4 dot,
+at most 16 lane additions and a 32-lane reduction. A path of 128 rounded
+operations covers even a serial reduction. With unit roundoff 2^-24,
+gamma(128) is below 7.7e-6. Allowing eight such errors covers the prefix
+and full dots, the absolute sum, both squared norms and square roots,
+group additions and endpoint rounding. The 2^-12 margin exceeds this
+allowance including conversion from computed to exact mass. Nonzero
+half weights have normal FP32 squares. Flushed activation squares cost
+at most 5 × sqrt(256 × FLT_MIN) × 16 × 65504, below the absolute floor
+even including flushed dot products. Activations above 2^55 in magnitude
+disable elimination for the entire token before squared sums or products
+could overflow. Any nonfinite interval also forces exhaustive evaluation.
+
+One token uses the largest lower endpoint. Multiple tokens use the
+second largest, counting equal maxima separately. Only strict inequality
+can discard a row. The next speculative ID is always evaluated. Survivors
+repeat the full lane sequence and the existing lowest-ID reduction.
+A later full-row export reruns the single-row Metal projection from
+the retained mixed activation without advancing recurrent state.
+
+Run `bash crates/qwen4exp/tests/metal_step.sh --full-head` for packed
+weights and adversarial inputs. With the local model configured, run
+`OXE_METAL_CERT_HEAD=on cargo test -p server --features flash --lib native_metal_progressive_head_bits -- --ignored`
+for dense replay after single-token, linear and tree calls.
