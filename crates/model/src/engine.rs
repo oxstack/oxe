@@ -3741,6 +3741,11 @@ impl<'a> Engine<'a> {
         self.pf_attn
     }
 
+    #[cfg(all(test, feature = "npu-prefill", target_arch = "aarch64"))]
+    pub(crate) fn set_test_triple_moe(&mut self, enabled: bool) {
+        self.npu_prefill.as_mut().unwrap().triple_moe = enabled;
+    }
+
     /// Override `OXE_DUAL_MICROBATCH` for this engine instance (`None` reads env).
     #[cfg(feature = "npu-prefill")]
     pub fn set_dual_microbatch(&mut self, on: Option<bool>) {
@@ -4270,6 +4275,12 @@ impl<'a> Engine<'a> {
     /// are never weighted (the same invariant `restore_recurrent` relies on), so they are
     /// left as they are. A cold request no longer writes (and makes resident) the whole arena.
     pub fn reset(&self) {
+        #[cfg(feature = "npu-device")]
+        if let Some(d) = &self.cpm5_draft {
+            if let Ok(mut ready) = d.ready.lock() {
+                ready.take();
+            }
+        }
         if self.pld {
             *self.peaks.lock().unwrap() = None;
         }
@@ -6898,6 +6909,12 @@ impl<'a> Engine<'a> {
     /// pos0 + m and the recurrent state is the one after lane m-1 (slot index change). May be
     /// called again with a smaller `m` until the next run (to drop tokens a caller did not use).
     pub fn commit(&self, m: usize) {
+        #[cfg(feature = "npu-device")]
+        if let Some(d) = &self.cpm5_draft {
+            if let Ok(mut ready) = d.ready.lock() {
+                ready.take();
+            }
+        }
         let (pos0, cur0, n, prev) = (
             self.pend[0].load(Relaxed),
             self.pend[1].load(Relaxed),
@@ -7481,12 +7498,14 @@ impl<'a> Engine<'a> {
                     && l == 26
                     && !SHARD
                     && run.multi_slot.is_none()
-                    && run.toks.len() == 1
+                    && !tss.is_empty()
                     && !run.mtp
                 {
                     if let Some(d) = &self.cpm5_draft {
                         if let Ok(mut port) = d.port.lock() {
-                            port.submit(&tss[0].xin[..self.plan.desc.n_embd]);
+                            port.submit_vtcm_draft_async(
+                                &tss[tss.len() - 1].xin[..self.plan.desc.n_embd],
+                            );
                         }
                     }
                 }

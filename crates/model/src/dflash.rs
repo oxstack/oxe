@@ -2443,6 +2443,10 @@ impl DsparkModel {
                     crate::dflash_npu::DFlashNpuMode::Force => true,
                     crate::dflash_npu::DFlashNpuMode::Auto => {
                         crate::dflash_npu::should_auto_enable(&shape)
+                            || crate::dflash_npu::stream_candidate(
+                                &shape,
+                                std::env::var("OXN_DOORBELL").as_deref() == Ok("on"),
+                            )
                     }
                     crate::dflash_npu::DFlashNpuMode::Off => false,
                 };
@@ -3526,6 +3530,8 @@ impl DsparkModel {
                 .filter(|dh| !dh.is_widened_to_full());
             #[cfg(feature = "npu-prefill")]
             let npu = self.npu.as_ref().filter(|e| e.is_active());
+            #[cfg(feature = "npu-prefill")]
+            let _stream = npu.and_then(|e| e.begin_stream());
             #[cfg(feature = "npu-prefill")]
             let npu_step_ok = std::sync::atomic::AtomicBool::new(false);
             #[cfg(feature = "npu-prefill")]
@@ -16024,6 +16030,10 @@ impl DFlash2Model {
                     crate::dflash_npu::DFlashNpuMode::Force => true,
                     crate::dflash_npu::DFlashNpuMode::Auto => {
                         crate::dflash_npu::should_auto_enable(&shape)
+                            || crate::dflash_npu::stream_candidate(
+                                &shape,
+                                std::env::var("OXN_DOORBELL").as_deref() == Ok("on"),
+                            )
                     }
                     crate::dflash_npu::DFlashNpuMode::Off => false,
                 };
@@ -17088,6 +17098,8 @@ impl DFlash2Model {
             };
             #[cfg(feature = "npu-prefill")]
             let npu = self.npu.as_ref().filter(|e| e.is_active());
+            #[cfg(feature = "npu-prefill")]
+            let _stream = npu.and_then(|e| e.begin_stream());
             #[cfg(feature = "npu-prefill")]
             let npu_step_ok = std::sync::atomic::AtomicBool::new(false);
             #[cfg(feature = "npu-prefill")]
