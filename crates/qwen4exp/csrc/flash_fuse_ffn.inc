@@ -690,6 +690,7 @@ void fuse_router_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     float prune_tau = 0.0f;
     float prune_tau_solo = 0.0f;
     int prune_min_k = 0;
+    const fg_ctx * adaptive = nullptr;
     if (nt_full <= FG_GRAPH_SLOTS && bar && bar->tap_ctx && ((const fg_ctx *) bar->tap_ctx)->allow_fast_decode) {
         const fg_ctx * pctx = (const fg_ctx *) bar->tap_ctx;
         const int il = bar->layer_idx;
@@ -697,7 +698,11 @@ void fuse_router_op(ggml_tensor * dst, int ith, int nth, void * ud) {
         const bool is_edge = (il >= 0) &&
             ((pctx->moe_prune_edge_first > 0 && il < pctx->moe_prune_edge_first) ||
              (pctx->moe_prune_edge_last > 0 && il >= n_layers - pctx->moe_prune_edge_last));
-        if (!is_edge) {
+        // Replace both threshold passes, including at the protected edges.
+        if (pctx->union_budget && pctx->union_run && n_exp == 256 && n_used == 8 && nt_full <= 16) {
+            if (!is_edge && il >= 4 && il < n_layers - 4 && nt * n_used > pctx->union_budget)
+                adaptive = pctx;
+        } else if (!is_edge) {
             prune_tau = pctx->moe_prune_tau;
             prune_tau_solo = pctx->moe_prune_tau_solo;
             prune_min_k = pctx->moe_prune_min_k;
@@ -705,6 +710,12 @@ void fuse_router_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     }
 
     auto apply_batch_singleton_prune = [&]() {
+        if (adaptive) {
+            bar->wait(ith, nth);
+            if (ith == 0 && adaptive->union_run(ids, wout, (int)nt, bar->layer_idx, adaptive->union_budget))
+                adaptive->union_used = true;
+            return;
+        }
         if (!(nt >= 2 && prune_tau_solo > 0.0f)) return;
         bar->wait(ith, nth);
         if (ith != 0) return;

@@ -864,7 +864,7 @@ mod continuous {
                 None,
             )
             .map_err(EngineError)?;
-            ctx.set_executor_capacity(self.threads.max(self.threads_batch));
+            ctx.set_executor_cpus(self.ctx.executor_cpus());
             ctx.set_options(&self.graph_options);
             // SAFETY: the boxed expert arena is stable and the driver drops all
             // peers before releasing the worker. Calls are strictly serialized.

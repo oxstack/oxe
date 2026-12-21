@@ -10,6 +10,7 @@
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub use int8_gemm::{sme_enabled, sme_router};
 
+pub mod adaptive;
 pub mod exact_delta;
 pub mod forest;
 pub mod glue;
@@ -18,6 +19,7 @@ pub mod metal;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod ordered;
 pub mod packed_router;
+pub mod router;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod sme;
 pub mod witness;
@@ -134,7 +136,7 @@ fn plane_head_default_and_opt_out() {
 ///
 /// # Safety
 /// `packed` must point to `bytes` of immutable Q6_K 8x8 data. The caller owns
-/// the returned mapping and must close it after all workers have finished.
+/// the returned mapping and must keep the source alive until closing it after all workers finish.
 pub unsafe extern "C" fn open_plane_head(
     packed: *const u8,
     bytes: usize,
@@ -151,6 +153,9 @@ pub mod ffi {
     use std::os::raw::c_int;
     ffi_decls! {
         pub fn oxe_plane_open(packed: *const u8, bytes: usize, rows: i32) -> *mut std::ffi::c_void;
+        pub fn oxe_plane_top2_seeded(head: *const std::ffi::c_void, begin: i32, end: i32,
+            acts: *const *const u8, hits: *mut super::PlaneHit, watch: *mut super::PlaneHit,
+            parents: *const i32, nw: i32, seed: i32) -> bool;
         pub fn oxe_plane_close(head: *mut std::ffi::c_void);
         pub fn oxe_plane_topk(head: *const std::ffi::c_void, begin: i32, end: i32,
             acts: *const *const u8, nl: i32, k: i32, hits: *mut super::PlaneHit,
@@ -1013,6 +1018,44 @@ pub unsafe fn try_q_gate_q4(
             oxe_q_gate_q4_base
         };
         unsafe { kernel(q, gate, act, out, (rows / 8) as i32, 8, gout) };
+        return true;
+    }
+    false
+}
+
+/// Paired short MiniCPM5 projections on mixed Q4_K/Q6_K layers.
+///
+/// # Safety
+/// Provide complete 8x8 interleaved K and V panels of width 2048, a packed
+/// Q8_K activation and two disjoint writable outputs of at least rows floats.
+#[cfg_attr(not(all(draft_asm, target_os = "linux")), allow(unused_variables))]
+pub unsafe fn try_k4_v6(
+    k: *const u8,
+    v: *const u8,
+    x: *const u8,
+    ko: *mut f32,
+    vo: *mut f32,
+    rows: usize,
+) -> bool {
+    #[cfg(all(draft_asm, target_os = "linux"))]
+    if (8..=256).contains(&rows)
+        && rows.is_multiple_of(8)
+        && fused::enabled()
+        && wave14_range()
+        && split_quant_supported()
+    {
+        unsafe extern "C" {
+            fn oxe_k4_v6(
+                k: *const u8,
+                v: *const u8,
+                x: *const u8,
+                ko: *mut f32,
+                vo: *mut f32,
+                rows: i32,
+            );
+        }
+        // SAFETY: panel sizes checked above, storage guaranteed by caller.
+        unsafe { oxe_k4_v6(k, v, x, ko, vo, rows as i32) };
         return true;
     }
     false

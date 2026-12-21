@@ -125,6 +125,8 @@ fn main() {
         cpp.define("KERNELS_SYS_WAVE11", None)
             .file(csrc.join("oxe_wave11_prefill.S"));
         cpp.define("KERNELS_SYS_PLANE_ASM", None)
+            .define("KERNELS_SYS_PLANE3", None)
+            .file(csrc.join("oxe_plane_head3_arm64.S"))
             .file(csrc.join("oxe_plane_head_asm.S"));
     } else {
         cpp.define("NO_ASM_KERNELS", None);

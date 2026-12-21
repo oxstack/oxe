@@ -1,6 +1,9 @@
 use std::time::Duration;
 #[derive(Default)]
 pub(crate) struct Stats {
+    pub governor: kernels_sys::adaptive::Governor,
+    pub union_budget: usize,
+    pub pruned: bool,
     pub rendezvous: bool,
     pub rendezvous_batches: u64,
     pub rendezvous_tokens: u64,

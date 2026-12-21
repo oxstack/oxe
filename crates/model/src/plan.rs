@@ -508,7 +508,7 @@ impl Plan {
                                 qheads: qh_split[t].clone(),
                                 q_rows: qs[t].clone(),
                                 k_rows: ks[t].clone(),
-                                v_rows: vs[n - 1 - t].clone(),
+                                v_rows: vs[t].clone(),
                             })
                             .collect()
                     } else {
@@ -516,7 +516,7 @@ impl Plan {
                             .map(|t| Work::AttnQkv {
                                 qheads: qh_split[t].clone(),
                                 k_rows: ks[t].clone(),
-                                v_rows: vs[n - 1 - t].clone(),
+                                v_rows: vs[t].clone(),
                             })
                             .collect()
                     };
