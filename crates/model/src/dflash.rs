@@ -96,26 +96,25 @@ pub const DEFAULT_SAM_TREE_MIN_MATCH: usize = 2;
 const SAM_QUERY_WINDOW: usize = 64;
 
 /// Quantization format for DSpark dense backbone matrices (`fc` + 5 layers).
-/// Selected via `OXE_DSPARK_QUANT=q8_0|q4_k|bf16` (default `q8_0`: full precision DSpark
-/// backbone for maximum strict & warm-edit acceptance; `q4_k` opts into half-DRAM mixed MSE-`Q4_K`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Defaults to mixed `Q4_K` with `Q8_0` for context and KV projections.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DsparkQuant {
     Q8_0,
+    #[default]
     Q4K,
     Bf16,
 }
 
 impl DsparkQuant {
     pub fn from_env() -> Self {
-        match std::env::var("OXE_DSPARK_QUANT")
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            "bf16" | "f32" => DsparkQuant::Bf16,
-            "q4_k" | "q4k" => DsparkQuant::Q4K,
-            _ => DsparkQuant::Q8_0,
+        Self::parse(std::env::var("OXE_DSPARK_QUANT").ok().as_deref())
+    }
+
+    fn parse(raw: Option<&str>) -> Self {
+        match raw.unwrap_or_default().trim().to_ascii_lowercase().as_str() {
+            "bf16" | "f32" => Self::Bf16,
+            "q8_0" | "q8" => Self::Q8_0,
+            _ => Self::default(),
         }
     }
 
@@ -249,7 +248,7 @@ pub fn sam_tree_min_match_from_env() -> usize {
 /// (`OXE_DSPARK_MAX_CTX`, default `2048`; set `0` for unlimited) so DSpark sees full 2K prompts.
 pub const DEFAULT_DSPARK_MAX_CTX: usize = 2048;
 
-/// Read `OXE_DSPARK_MAX_CTX` (default `512`; `"0"` or `"unlimited"` disables the cap).
+/// Read `OXE_DSPARK_MAX_CTX` (default `2048`; `"0"` or `"unlimited"` disables the cap).
 pub fn dspark_max_ctx_from_env() -> usize {
     match std::env::var("OXE_DSPARK_MAX_CTX") {
         Ok(s) => {
@@ -2093,6 +2092,7 @@ pub struct DsparkModel {
     /// Optional 2-slice `Q4_K_8x8` hot-vocabulary draft head
     draft_head: Option<DraftVocabHead>,
     kv: DraftKvCache,
+    attention_window: usize,
     /// Deferred target tapped hidden states waiting to be injected lazily before next neural draft.
     pending_taps: Vec<f32>,
     pending_count: usize,
@@ -2486,6 +2486,13 @@ impl DsparkModel {
             }
         };
 
+        let attention_window = h
+            .get("dflash.attention.sliding_window")
+            .and_then(Value::as_u64)
+            .and_then(|v| usize::try_from(v).ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(usize::MAX)
+            .min(dspark_max_ctx_from_env());
         let model = Self {
             cfg,
             quant,
@@ -2502,6 +2509,7 @@ impl DsparkModel {
             conf_proj_b,
             draft_head: None,
             kv,
+            attention_window,
             pending_taps: Vec::with_capacity(MAX_LANES * expect_fc_k),
             pending_count: 0,
             scratch,
@@ -2670,22 +2678,15 @@ impl DsparkModel {
         self.draft_head.as_ref().map(|dh| dh.head_quant)
     }
 
-    /// Apply `OXE_DSPARK_DRAFT_VOCAB`:
-    /// - Unset / empty / `2slice` / `auto` (default): auto-enable adaptive 2-slice `Q4_K_8x8`
-    ///   ASCII-first hot vocab (`24,576` static core + `2,048` dynamic ring) with automatic
-    ///   fallback to full vocab if high-ID miss EWMA exceeds `10%`.
-    /// - `q2k` / `q2_k` (or `<N>:q2k`): adaptive 2-slice `Q2_K` hot vocab (`2.625 bpw`, 100% lossless).
-    /// - `full` / `0`: use full target `output.weight` (zero extra RAM).
-    /// - Integer `N`: pinned `N` ASCII-first static core + `2,048` dynamic session slice.
-    /// - Path to token-ID ranking file: pinned static IDs from file + `2,048` dynamic session slice.
-    #[expect(clippy::manual_is_multiple_of)]
-    pub fn apply_draft_vocab_from_env(
-        &mut self,
-        target_gguf: &Path,
-    ) -> Result<Option<usize>, String> {
-        let env_val = std::env::var("OXE_DSPARK_DRAFT_VOCAB").ok();
-        let raw_trimmed = env_val.as_deref().map(str::trim);
-        let (spec, head_quant) = match raw_trimmed {
+    fn default_draft_vocab(arch: &str) -> Option<&'static str> {
+        (arch == "minicpm5_moe").then_some("16384:q2k")
+    }
+
+    fn draft_vocab_spec<'a>(raw: Option<&'a str>, arch: &str) -> (Option<&'a str>, DraftHeadQuant) {
+        match raw
+            .map(str::trim)
+            .or_else(|| Self::default_draft_vocab(arch))
+        {
             Some(s) if s.eq_ignore_ascii_case("q2k") || s.eq_ignore_ascii_case("q2_k") => {
                 (Some("auto"), DraftHeadQuant::Q2K)
             }
@@ -2701,23 +2702,47 @@ impl DsparkModel {
                 }
             }
             None => (None, DraftHeadQuant::Q4K),
+        }
+    }
+
+    /// Apply the target-specific shortlist default or the explicit vocabulary override.
+    pub fn apply_draft_vocab_from_env(
+        &mut self,
+        target_gguf: &Path,
+    ) -> Result<Option<usize>, String> {
+        self.apply_draft_vocab(
+            target_gguf,
+            std::env::var("OXE_DSPARK_DRAFT_VOCAB").ok().as_deref(),
+        )
+    }
+
+    #[expect(clippy::manual_is_multiple_of)]
+    fn apply_draft_vocab(
+        &mut self,
+        target_gguf: &Path,
+        raw: Option<&str>,
+    ) -> Result<Option<usize>, String> {
+        let target = if raw.is_none() {
+            Some(Gguf::open(target_gguf).map_err(|e| format!("{}: {e}", target_gguf.display()))?)
+        } else {
+            None
+        };
+        let arch = target
+            .as_ref()
+            .and_then(|g| g.header.architecture())
+            .unwrap_or_default();
+        let (spec, head_quant) = Self::draft_vocab_spec(raw, arch);
+        let Some(spec) =
+            spec.filter(|s| !s.is_empty() && *s != "0" && !s.eq_ignore_ascii_case("full"))
+        else {
+            self.draft_head = None;
+            self.scratch
+                .logits
+                .resize(self.scratch.max_m_pad * self.cfg.n_vocab, 0.0);
+            return Ok(None);
         };
         let (ids, auto_widen): (Vec<u32>, bool) = match spec {
-            Some(s) if s == "0" || s.eq_ignore_ascii_case("full") => {
-                self.draft_head = None;
-                self.scratch
-                    .logits
-                    .resize(self.scratch.max_m_pad * self.cfg.n_vocab, 0.0);
-                return Ok(None);
-            }
-            None | Some("") => {
-                self.draft_head = None;
-                self.scratch
-                    .logits
-                    .resize(self.scratch.max_m_pad * self.cfg.n_vocab, 0.0);
-                return Ok(None);
-            }
-            Some(s) if s.eq_ignore_ascii_case("2slice") || s.eq_ignore_ascii_case("auto") => {
+            s if s.eq_ignore_ascii_case("2slice") || s.eq_ignore_ascii_case("auto") => {
                 if self.cfg.n_vocab <= DEFAULT_STATIC_DRAFT_VOCAB
                     || self.cfg.n_embd % QType::Q4K.qk() != 0
                 {
@@ -2730,14 +2755,17 @@ impl DsparkModel {
                     true,
                 )
             }
-            Some(s) => {
+            s => {
                 let parsed = if let Ok(n) = s.parse::<usize>() {
                     let n = n.min(self.cfg.n_vocab);
                     if n >= self.cfg.n_vocab {
                         return Ok(None);
                     }
-                    let g = Gguf::open(target_gguf)
-                        .map_err(|e| format!("{}: {e}", target_gguf.display()))?;
+                    let g = match target {
+                        Some(g) => g,
+                        None => Gguf::open(target_gguf)
+                            .map_err(|e| format!("{}: {e}", target_gguf.display()))?,
+                    };
                     select_ascii_first_vocab_ids(&g, self.cfg.n_vocab, n)
                 } else {
                     let text = std::fs::read_to_string(s).map_err(|e| format!("{s}: {e}"))?;
@@ -2911,6 +2939,51 @@ impl DsparkModel {
         );
         self.pending_taps.extend_from_slice(tapped_x2);
         self.pending_count += count;
+    }
+
+    /// Retain only the prompt window across prefill chunks. Rows that fall out of
+    /// the window while still queued never go through the draft KV projections.
+    pub fn queue_prefill_features<P: Team + ?Sized>(
+        &mut self,
+        pool: &P,
+        taps: &[f32],
+        pos: usize,
+        count: usize,
+    ) {
+        if count == 0 {
+            return;
+        }
+        let dim = self.fc.k();
+        assert_eq!(taps.len(), count * dim);
+        let end = pos + count;
+        let start = end.saturating_sub(self.attention_window);
+        let append = pos.max(start);
+        if self.kv_len() != pos || start >= pos {
+            self.pending_taps.clear();
+            self.pending_count = 0;
+            self.kv.start = append;
+            self.kv.len = append;
+        } else if start > self.kv.start {
+            let skip = start.saturating_sub(self.kv.len);
+            self.pending_count -= skip;
+            self.pending_taps.drain(..skip * dim);
+            self.kv.len = self.kv.len.max(start);
+            self.kv.start = start;
+        }
+
+        // An explicitly unbounded or large window can keep materialized rows
+        // without retaining the corresponding FP32 tap buffer in RAM.
+        const MAX_DEFERRED_ROWS: usize = DEFAULT_DSPARK_MAX_CTX;
+        let mut append = append;
+        while append < end {
+            if self.pending_count >= MAX_DEFERRED_ROWS {
+                self.flush_pending(pool);
+            }
+            let take = (end - append).min(MAX_DEFERRED_ROWS.saturating_sub(self.pending_count));
+            let off = (append - pos) * dim;
+            self.queue_target_features(&taps[off..off + take * dim], append, take);
+            append += take;
+        }
     }
 
     /// Materialize all deferred `pending_taps` into `DraftKvCache` immediately.
@@ -3266,13 +3339,31 @@ impl DsparkModel {
         seed_toks: &[u32],
         episodic: Option<(&crate::episodic::EpisodicDraftMemory, &[u32])>,
     ) -> CandidateTree {
+        self.draft_candidate_tree_priced(
+            pool, target, x_anchor, pos, max_nodes, tau_stop, seed_toks, episodic, None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draft_candidate_tree_priced<P: Team + ?Sized>(
+        &mut self,
+        pool: &P,
+        target: &Engine,
+        x_anchor: u32,
+        pos: usize,
+        max_nodes: usize,
+        tau_stop: f32,
+        seed_toks: &[u32],
+        episodic: Option<(&crate::episodic::EpisodicDraftMemory, &[u32])>,
+        route_price: Option<RoutePrice<'_>>,
+    ) -> CandidateTree {
         let max_nodes = max_nodes.clamp(1, TREE_DP_MAX_CAND);
         let max_d = max_nodes.saturating_sub(1).min(self.cfg.max_draft_tokens());
         let mut cand = CandidateTree::root_only(x_anchor);
         if max_d == 0 {
             return cand;
         }
-        let _ = self.draft_block_impl(
+        let _ = self.draft_block_priced(
             pool,
             target,
             x_anchor,
@@ -3283,6 +3374,7 @@ impl DsparkModel {
             seed_toks,
             Some((&mut cand, max_nodes, tau_stop)),
             episodic,
+            route_price,
         );
         cand
     }
@@ -3300,6 +3392,36 @@ impl DsparkModel {
         seed_toks: &[u32],
         tree_req: Option<(&mut CandidateTree, usize, f32)>,
         episodic: Option<(&crate::episodic::EpisodicDraftMemory, &[u32])>,
+    ) -> (Vec<u32>, Vec<f32>) {
+        self.draft_block_priced(
+            pool,
+            target,
+            x_anchor,
+            pos,
+            max_drafts,
+            conf_thresh,
+            conf_mode,
+            seed_toks,
+            tree_req,
+            episodic,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draft_block_priced<P: Team + ?Sized>(
+        &mut self,
+        pool: &P,
+        target: &Engine,
+        x_anchor: u32,
+        pos: usize,
+        max_drafts: usize,
+        conf_thresh: f32,
+        conf_mode: ConfMode,
+        seed_toks: &[u32],
+        tree_req: Option<(&mut CandidateTree, usize, f32)>,
+        episodic: Option<(&crate::episodic::EpisodicDraftMemory, &[u32])>,
+        route_price: Option<RoutePrice<'_>>,
     ) -> (Vec<u32>, Vec<f32>) {
         let max_d = max_drafts.min(self.cfg.max_draft_tokens());
         if max_d == 0 {
@@ -3413,7 +3535,11 @@ impl DsparkModel {
             let kv_vt_ptr = self.kv.vt.as_u16_mut_ptr() as usize;
             let kv_n_ctx = self.kv.n_ctx;
             let kv_v_stride = self.kv.v_stride;
-            let kv_start = self.kv.start.min(kv_end_after_pend);
+            let kv_start = self
+                .kv
+                .start
+                .min(kv_end_after_pend)
+                .max(kv_end_after_pend.saturating_sub(self.attention_window));
 
             let h_ptr = self.scratch.h.as_mut_ptr() as usize;
             let norm_ptr = self.scratch.norm.as_mut_ptr() as usize;
@@ -4512,6 +4638,7 @@ impl DsparkModel {
                                     tree_tau_stop,
                                     w1_f32,
                                     episodic,
+                                    route_price,
                                 );
                                 *(out_len_ptr as *mut usize) = cand.len.saturating_sub(1);
                                 *(tree_out_ptr as *mut CandidateTree) = cand;
@@ -4843,6 +4970,7 @@ fn dspark_select_candidate_tree(
     tau_stop: f32,
     w1_f32: &mut [f32],
     episodic: Option<(&crate::episodic::EpisodicDraftMemory, &[u32])>,
+    route_price: Option<RoutePrice<'_>>,
 ) -> (CandidateTree, u64) {
     const ROOT_BRANCH_K: usize = 4;
     const CHILD_BRANCH_K: usize = 3;
@@ -5048,13 +5176,32 @@ fn dspark_select_candidate_tree(
         out.dspark_head = Some((frontier[0].tok, frontier[0].raw_s));
     }
 
+    let mut parent_mask = 0u32;
+    let mut siblings = 0;
+    let mut expected_tokens = 1.0;
+    let mut route_ms = route_price.map_or(0.0, |price| price.base_ms());
     while out.len < max_nodes && f_len > 0 {
+        let marginal = route_price.map(|price| {
+            [false, true].map(|sibling| price.marginal_ms(out.len, siblings, sibling))
+        });
+        let score = |node: FrontierNode| match (route_price, marginal) {
+            (Some(price), Some(costs)) => {
+                let sibling = usize::from(parent_mask & (1 << node.parent) != 0);
+                let local =
+                    price.recent.contains(&node.tok) || out.tokens[..out.len].contains(&node.tok);
+                let cost_ms = costs[sibling][usize::from(local)];
+                (f64::from(node.raw_s) / cost_ms, cost_ms)
+            }
+            _ => (f64::from(node.prio), 0.0),
+        };
         let mut best_i = 0usize;
+        let (mut best_score, mut best_cost) = score(frontier[0]);
         for i in 1..f_len {
             let a = frontier[i];
             let b = frontier[best_i];
-            let better = if a.prio != b.prio {
-                a.prio > b.prio
+            let (priority, cost) = score(a);
+            let better = if priority != best_score {
+                priority > best_score
             } else if a.depth != b.depth {
                 a.depth < b.depth
             } else if a.parent != b.parent {
@@ -5064,6 +5211,8 @@ fn dspark_select_candidate_tree(
             };
             if better {
                 best_i = i;
+                best_score = priority;
+                best_cost = cost;
             }
         }
         let v = frontier[best_i];
@@ -5071,12 +5220,27 @@ fn dspark_select_candidate_tree(
         frontier[best_i] = frontier[f_len];
 
         if out.len > 1 && v.prio < tau_stop {
+            if route_price.is_some() {
+                continue;
+            }
+            break;
+        }
+        if route_price.is_some()
+            && out.len >= 4
+            && v.raw_s < 0.25
+            && best_score < expected_tokens / route_ms
+        {
             break;
         }
         // Deduplicate under the same parent.
         if (1..out.len).any(|j| out.parents[j] == v.parent && out.tokens[j] == v.tok) {
             continue;
         }
+        let parent_bit = 1 << v.parent;
+        siblings += usize::from(parent_mask & parent_bit != 0);
+        parent_mask |= parent_bit;
+        expected_tokens += f64::from(v.raw_s);
+        route_ms += best_cost;
         let idx = out.len;
         out.tokens[idx] = v.tok;
         out.parents[idx] = v.parent;
@@ -5141,6 +5305,7 @@ fn dspark_select_tree(
         conf_proj_b,
         tau_stop,
         w1_f32,
+        None,
         None,
     );
     let mut out = DsparkTreeDraft::root_only(x_anchor);
@@ -5579,6 +5744,7 @@ pub struct SpecCostModel {
     branch_novel_ratio: f64,
     /// Total count of `observe_unique_experts` updates in the current session.
     novel_ratio_obs: u32,
+    route_price_scale: [[f64; SPEC_TREE_MAX_VERIFY + 1]; 2],
     /// Online-calibrated concave verify model parameters `(V_fixed, c_exp, c_tok, sibling_alpha)`.
     v_fixed: f64,
     c_exp: f64,
@@ -5600,6 +5766,31 @@ pub struct SpecCostModel {
     cal_acc_sum_fast: f64,
     slot_succ_fast: [f64; SPEC_TREE_MAX_VERIFY],
     slot_tries_fast: [f64; SPEC_TREE_MAX_VERIFY],
+}
+
+/// Prices candidate proposals using the target's calibrated expert union curve.
+#[derive(Clone, Copy)]
+struct RoutePrice<'a> {
+    cost: &'a SpecCostModel,
+    recent: &'a [u32],
+}
+
+impl RoutePrice<'_> {
+    fn base_ms(self) -> f64 {
+        self.cost.draft_ms + self.cost.plain_verify_ms()
+    }
+
+    fn marginal_ms(self, width: usize, siblings: usize, sibling: bool) -> [f64; 2] {
+        let cost = self.cost;
+        let width = width.min(SPEC_TREE_MAX_VERIFY - 1);
+        let bytes = cost.marginal_expert_dram_bytes(width, siblings, sibling);
+        // c_exp is aggregate milliseconds per extra expert per MoE layer.
+        let expert_ms = bytes * (cost.c_exp / cost.expert_bytes as f64);
+        [1.0, 0.75].map(|novelty| {
+            let local = usize::from(novelty < 1.0);
+            (cost.c_tok + expert_ms * novelty * cost.route_price_scale[local][width + 1]).max(0.05)
+        })
+    }
 }
 
 /// Fixed-capacity stack candidate tree (`<= TREE_DP_MAX_CAND = 32` nodes, zero heap allocations)
@@ -5940,6 +6131,7 @@ impl SpecCostModel {
             chain_novel_ratio: 1.0,
             branch_novel_ratio: 1.0,
             novel_ratio_obs: 0,
+            route_price_scale: [[1.0; SPEC_TREE_MAX_VERIFY + 1]; 2],
             v_fixed: prior_v_fixed,
             c_exp: 0.0,
             c_tok: prior_c_tok,
@@ -5991,6 +6183,7 @@ impl SpecCostModel {
             chain_novel_ratio: 1.0,
             branch_novel_ratio: 1.0,
             novel_ratio_obs: 0,
+            route_price_scale: [[1.0; SPEC_TREE_MAX_VERIFY + 1]; 2],
             v_fixed: prior_v_fixed,
             c_exp: 0.0,
             c_tok: prior_c_tok,
@@ -6057,6 +6250,7 @@ impl SpecCostModel {
             chain_novel_ratio: 1.0,
             branch_novel_ratio: 1.0,
             novel_ratio_obs: 0,
+            route_price_scale: [[1.0; SPEC_TREE_MAX_VERIFY + 1]; 2],
             v_fixed: prior_v_fixed,
             c_exp: prior_c_exp,
             c_tok: prior_c_tok,
@@ -6098,6 +6292,7 @@ impl SpecCostModel {
         self.chain_novel_ratio = 1.0;
         self.branch_novel_ratio = 1.0;
         self.novel_ratio_obs = 0;
+        self.route_price_scale = [[1.0; SPEC_TREE_MAX_VERIFY + 1]; 2];
         if reset_verify_for_ctx_drop {
             self.verify_ms = [0.0; SPEC_TREE_MAX_VERIFY + 1];
             self.verify_obs = [0; SPEC_TREE_MAX_VERIFY + 1];
@@ -6247,6 +6442,31 @@ impl SpecCostModel {
     #[inline]
     pub fn sibling_alpha(&self) -> f64 {
         self.sibling_alpha
+    }
+
+    fn observe_route_price(&mut self, tokens: &[u32], siblings: usize, recent: &[u32], ms: f64) {
+        let width = tokens.len();
+        if self.expert_bytes == 0
+            || !(2..=SPEC_TREE_MAX_VERIFY).contains(&width)
+            || !self.has_plain_obs()
+            || !ms.is_finite()
+        {
+            return;
+        }
+        // Infer incremental route traffic from measured verify time. Token reuse
+        // is a locality feature, not a claim that two tokens take identical routes.
+        let mut local = 0;
+        for (i, token) in tokens.iter().enumerate().skip(1) {
+            local += usize::from(recent.contains(token) || tokens[..i].contains(token));
+        }
+        let shared = local * 2 >= width - 1;
+        let compute_ms = self.c_tok * (width - 1) as f64;
+        let expert_ms = self.c_exp * self.expected_novel_experts(width, siblings);
+        if expert_ms > 0.0 {
+            let ratio = ((ms - self.plain_verify_ms() - compute_ms) / expert_ms).clamp(0.5, 1.5);
+            let scale = &mut self.route_price_scale[usize::from(shared)][width];
+            *scale += 0.125 * (ratio - *scale);
+        }
     }
 
     /// Configure the average DRAM footprint (bytes) of one routed expert (`gate + up + down`).
@@ -9517,7 +9737,8 @@ pub fn query_copyro_seed(
 // Snapshot & Persistence Metadata for DSparkDriver
 // ---------------------------------------------------------------------------
 
-const DSPARK_KV_MAGIC: &[u8; 8] = b"DSPKKV01";
+const DSPARK_KV_MAGIC_V1: &[u8; 8] = b"DSPKKV01";
+const DSPARK_KV_MAGIC: &[u8; 8] = b"DSPKKV02";
 
 /// Compact RAM/disk snapshot descriptor for [`DsparkDriver`] (live KV stays in place for RAM
 /// restore; segmented disk store saves KV rows via `write_kv_rows`/`read_kv_rows`).
@@ -10317,6 +10538,23 @@ impl DsparkDriver {
         let tap_dim = model.cfg.tap_layers.len() * model.cfg.n_embd;
         let use_optimal_stop = optimal_stop_from_env();
         let conf_thresh = conf_thresh_from_env().unwrap_or(0.65);
+        let mut cost_model = SpecCostModel::for_desc(&eng.plan.desc);
+        if eng.plan.desc.arch == "minicpm5_moe" && cost_model.is_moe() {
+            let mut total_bytes = 0;
+            let mut layers = 0;
+            for layer in &eng.plan.layers {
+                if let crate::plan::Ffn::Moe(moe) = &layer.ffn {
+                    total_bytes += [moe.gate_exps, moe.up_exps, moe.down_exps]
+                        .iter()
+                        .map(|&id| eng.weights().get(id).expert_bytes())
+                        .sum::<usize>();
+                    layers += 1;
+                }
+            }
+            if let Some(bytes) = total_bytes.checked_div(layers) {
+                cost_model.set_expert_bytes(bytes);
+            }
+        }
         Ok(Self {
             model,
             depth,
@@ -10331,7 +10569,7 @@ impl DsparkDriver {
             tree_budget: Default::default(),
             two_block_enabled: spec_2block_enabled_from_env(),
             two_block_explicit: spec_2block_explicit_from_env(),
-            cost_model: SpecCostModel::for_desc(&eng.plan.desc),
+            cost_model,
             guard: DsparkGuard::for_load(eng.plan.desc.n_expert > 0, !eng.streams_experts()),
             copy_survivals: CopySurvivalEstimator::new(),
             indent_table: IndentReanchorTable::default(),
@@ -10502,7 +10740,7 @@ impl DsparkDriver {
         self.last = None;
     }
 
-    /// Serialize complete DSpark KV cache (`0..kv_len`) + SAM token history for `save_state`.
+    /// Serialize the valid DSpark KV range and SAM token history for `save_state`.
     /// Call `flush_pending` beforehand so `kv_len == materialized_kv_len`.
     pub fn save_kv(&self, w: &mut dyn Write) -> std::io::Result<()> {
         let kv_len = self.model.kv.len;
@@ -10513,7 +10751,9 @@ impl DsparkDriver {
         w.write_all(&(self.model.cfg.head_dim as u32).to_le_bytes())?;
         let sam_toks = self.sam.tokens();
         w.write_all(&(sam_toks.len() as u64).to_le_bytes())?;
-        self.model.kv.write_rows(0, kv_len, w)?;
+        let kv_start = self.model.kv.start;
+        w.write_all(&(kv_start as u64).to_le_bytes())?;
+        self.model.kv.write_rows(kv_start, kv_len, w)?;
         for &t in sam_toks {
             w.write_all(&t.to_le_bytes())?;
         }
@@ -10525,7 +10765,7 @@ impl DsparkDriver {
     pub fn load_kv(&mut self, r: &mut dyn Read, expected_pos: usize) -> std::io::Result<()> {
         let mut magic = [0u8; 8];
         r.read_exact(&mut magic)?;
-        if &magic != DSPARK_KV_MAGIC {
+        if &magic != DSPARK_KV_MAGIC && &magic != DSPARK_KV_MAGIC_V1 {
             return Err(std::io::Error::other("DSpark KV state bad magic"));
         }
         let mut u8b = [0u8; 8];
@@ -10541,7 +10781,15 @@ impl DsparkDriver {
         r.read_exact(&mut u8b)?;
         let sam_len = u64::from_le_bytes(u8b) as usize;
 
-        if kv_len != expected_pos
+        let kv_start = if &magic == DSPARK_KV_MAGIC {
+            r.read_exact(&mut u8b)?;
+            usize::try_from(u64::from_le_bytes(u8b))
+                .map_err(|_| std::io::Error::other("DSpark KV start overflows usize"))?
+        } else {
+            0
+        };
+        if kv_start > kv_len
+            || kv_len != expected_pos
             || kv_len > self.model.kv.n_ctx
             || n_layer != self.model.cfg.n_layer
             || n_head_kv != self.model.cfg.n_head_kv
@@ -10553,7 +10801,7 @@ impl DsparkDriver {
             ));
         }
 
-        self.model.kv.read_rows(0, kv_len, r)?;
+        self.model.kv.read_rows(kv_start, kv_len, r)?;
         let mut raw_sam = vec![0u8; sam_len * 4];
         r.read_exact(&mut raw_sam)?;
         let sam_tokens: Vec<u32> = raw_sam
@@ -10565,7 +10813,7 @@ impl DsparkDriver {
         self.model.pending_taps.clear();
         self.model.pending_count = 0;
         self.model.kv.len = kv_len;
-        self.model.kv.start = 0;
+        self.model.kv.start = kv_start;
         self.sam.rebuild_from(&sam_tokens);
         self.recycler.reset();
         self.ouroboros.reset();
@@ -10608,16 +10856,8 @@ impl DsparkDriver {
             .expect("non-empty DSpark prefill");
         let t1 = Instant::now();
         let tapped = eng.tapped_prefill();
-        let max_ctx = dspark_max_ctx_from_env();
-        if toks.len() > max_ctx {
-            let skip = toks.len() - max_ctx;
-            let tap_dim = self.model.fc.k();
-            self.model
-                .push_target_features(team, &tapped[skip * tap_dim..], p0 + skip, max_ctx);
-        } else {
-            self.model
-                .push_target_features(team, tapped, p0, toks.len());
-        }
+        self.model
+            .queue_prefill_features(team, tapped, p0, toks.len());
         self.sam.extend_slice(toks);
         self.episodic.observe_prefill(p0, toks);
         self.model.observe_tokens(toks);
@@ -11251,7 +11491,16 @@ impl DsparkDriver {
             .is_enabled()
             .then_some((&self.episodic, ep_hist_tail));
         let t0 = Instant::now();
-        let mut cand = self.model.draft_block_candidate_tree_seeded_with_episodic(
+        let history = self.sam.tokens();
+        let recent = &history[history.len().saturating_sub(16)..];
+        // Horizon and fusion use timing-independent proposal schedules.
+        let use_route_price =
+            !adaptive && !fusion && self.cost_model.expert_bytes() != 0 && eng.relax_delta() == 0.0;
+        let route_price = use_route_price.then_some(RoutePrice {
+            cost: &self.cost_model,
+            recent,
+        });
+        let mut cand = self.model.draft_candidate_tree_priced(
             pool,
             eng,
             x,
@@ -11260,6 +11509,7 @@ impl DsparkDriver {
             DEFAULT_DSPARK_TREE_TAU_STOP,
             seed_slice,
             if fusion { None } else { ep_ctx },
+            route_price,
         );
         // Read the neural root before any SAM or workspace branches are merged.
         if let Some((src, matched)) =
@@ -11428,6 +11678,7 @@ impl DsparkDriver {
             Some(&tree.parents[..n]),
             &tree.survivals[..n],
         );
+        let verify_done = Instant::now();
         self.recycler
             .observe_verify(&tree.tokens[..active], &g[..active]);
         self.ouroboros.harvest_verify_tree(
@@ -11451,6 +11702,14 @@ impl DsparkDriver {
         let planned_sibs = SpecCostModel::count_tree_siblings(&tree.parents[..n]);
         let active_sibs = SpecCostModel::count_tree_siblings(&tree.parents[..active]);
         let drop_layer = eng.last_verify_drop_layer();
+        if use_route_price && n == active && !eng.streams_experts() {
+            self.cost_model.observe_route_price(
+                &tree.tokens[..n],
+                planned_sibs,
+                recent,
+                (verify_done - t1).as_secs_f64() * 1e3,
+            );
+        }
         self.cost_model.observe_verify_tree_with_drop(
             n,
             active,
@@ -21245,6 +21504,10 @@ mod tests {
     }
 
     fn write_synthetic_dspark(path: &Path) {
+        write_synthetic_dspark_vocab(path, 64);
+    }
+
+    fn write_synthetic_dspark_vocab(path: &Path, n_vocab: usize) {
         let n_layer = 2usize;
         let n_embd = 256usize;
         let n_ff = 512usize;
@@ -21253,7 +21516,6 @@ mod tests {
         let head_dim = 64usize;
         let block_size = 7usize;
         let rank = 32usize;
-        let n_vocab = 64usize;
         let target_layers = [1i32, 3i32];
 
         let mut b = GgufWriter {
@@ -22756,6 +23018,133 @@ mod tests {
     }
 
     #[test]
+    fn dspark_wave_two_default_quant_and_vocab() {
+        assert_eq!(DsparkQuant::default(), DsparkQuant::Q4K);
+        for (input, expected) in [
+            (None, DsparkQuant::Q4K),
+            (Some("q4_k"), DsparkQuant::Q4K),
+            (Some(" Q8_0 "), DsparkQuant::Q8_0),
+            (Some("bf16"), DsparkQuant::Bf16),
+        ] {
+            assert_eq!(DsparkQuant::parse(input), expected);
+        }
+        assert_eq!(
+            DsparkModel::draft_vocab_spec(None, "minicpm5_moe"),
+            (Some("16384"), DraftHeadQuant::Q2K),
+        );
+        assert_eq!(
+            DsparkModel::draft_vocab_spec(Some("0"), "minicpm5_moe"),
+            (Some("0"), DraftHeadQuant::Q4K),
+        );
+        assert_eq!(DsparkModel::draft_vocab_spec(None, "qwen3").0, None);
+    }
+
+    #[test]
+    fn dspark_minicpm_shortlist_and_full_override() {
+        let dir = std::env::temp_dir().join(format!("oxe-dspark-shortlist-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let draft = dir.join("draft.gguf");
+        let target = dir.join("target.gguf");
+        let n_vocab = 16_392;
+        write_synthetic_dspark_vocab(&draft, n_vocab);
+        let mut gguf = GgufWriter {
+            kv: Vec::new(),
+            n_kv: 0,
+            tensors: Vec::new(),
+        };
+        gguf.str("general.architecture", "minicpm5_moe");
+        gguf.tensors.push((
+            "output.weight".into(),
+            vec![256, n_vocab as u64],
+            GgmlType::F32,
+            vec![0; n_vocab * 256 * 4],
+        ));
+        gguf.write(&target);
+
+        let mut model =
+            DsparkModel::load_with_quant(&draft, 4, 256, n_vocab, 128, 2, DsparkQuant::Q4K)
+                .unwrap();
+        assert_eq!(
+            model.apply_draft_vocab(&target, None).unwrap(),
+            Some(16_384)
+        );
+        assert_eq!(model.draft_head_quant(), Some(DraftHeadQuant::Q2K));
+        assert_eq!(model.observe_tokens(&[16_384]), 1);
+        assert_eq!(model.apply_draft_vocab(&target, Some("0")).unwrap(), None);
+        assert_eq!(model.draft_head_quant(), None);
+        assert_eq!(
+            model.scratch.logits.len(),
+            model.scratch.max_m_pad * n_vocab
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn dspark_route_price_prefers_local_branches_and_drops_expensive_tail() {
+        let mut cost = SpecCostModel::new();
+        cost.set_expert_bytes(1_900_000);
+        let recent = [2];
+        let price = RoutePrice {
+            cost: &cost,
+            recent: &recent,
+        };
+        let [novel_ms, local_ms] = price.marginal_ms(4, 1, true);
+        assert!(local_ms < novel_ms);
+        // The unpriced head prefers token 1. RoutePrice can pick the cheaper
+        // near-tie first while retaining the original top-1 copy gate.
+        let mut top = [(0, f32::NEG_INFINITY); 4 * MARKOV_TOP_K];
+        top[..3].copy_from_slice(&[(1, 0.17), (2, 0.0), (3, -3.0)]);
+        for depth in 1..4 {
+            top[depth * MARKOV_TOP_K..depth * MARKOV_TOP_K + 3].copy_from_slice(&[
+                (4, 0.0),
+                (5, -0.5),
+                (6, -5.0),
+            ]);
+        }
+        let select = |price| {
+            dspark_select_candidate_tree(
+                0,
+                12,
+                0,
+                4,
+                1,
+                1,
+                &top,
+                &[3; 4],
+                &[0.0; 4],
+                &[0; 7],
+                &[0; 7],
+                None,
+                None,
+                0.0,
+                0.0,
+                &mut [0.0],
+                None,
+                price,
+            )
+            .0
+        };
+        let plain = select(None);
+        let priced = select(Some(price));
+        assert_eq!(plain.tokens[1], 1);
+        assert_eq!(priced.tokens[1], 2);
+        assert_eq!(plain.dspark_head, priced.dspark_head);
+        assert!(priced.len < plain.len);
+        for (i, &parent) in priced.parents[..priced.len].iter().enumerate().skip(1) {
+            assert!((0..i as i32).contains(&parent));
+        }
+
+        cost.observe_verify(1, 17.5);
+        for _ in 0..8 {
+            cost.observe_route_price(&[0, 2, 2, 2], 0, &recent, 21.0);
+            cost.observe_route_price(&[0, 3, 4, 5], 0, &recent, 50.0);
+        }
+        assert!(cost.route_price_scale[1][4] < 1.0);
+        assert!(cost.route_price_scale[0][4] > 1.0);
+        assert_eq!(cost.route_price_scale[0][3], 1.0);
+    }
+
+    #[test]
     fn dspark_tree_selector_invariants_and_branching() {
         let de = 16usize;
         let rank = 16usize;
@@ -22809,6 +23198,7 @@ mod tests {
             2.0,
             DEFAULT_DSPARK_TREE_TAU_STOP,
             &mut w1_f32,
+            None,
             None,
         );
         assert_eq!(pruned.tokens[1], 11);
@@ -24355,6 +24745,36 @@ mod tests {
     }
 
     #[test]
+    fn dspark_contiguous_prefill_flushes_taps_above_deferred_cap() {
+        let dir = std::env::temp_dir().join(format!("oxe-dspark-defer-cap-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let draft = dir.join("draft.gguf");
+        write_synthetic_dspark(&draft);
+        let cap = DEFAULT_DSPARK_MAX_CTX;
+        let mut model =
+            DsparkModel::load_with_quant(&draft, 4, 256, 64, cap + 2, 2, DsparkQuant::Q8_0)
+                .unwrap();
+        model.attention_window = usize::MAX;
+        let pool = Pool::new(&[0, 1], std::time::Duration::from_micros(50)).unwrap();
+        let tap_dim = model.fc.k();
+        model.queue_prefill_features(&pool, &vec![0.02; cap * tap_dim], 0, cap);
+        assert_eq!(model.pending_count, cap);
+
+        let decode_tap = vec![0.03; tap_dim];
+        model.queue_target_features(&decode_tap, cap, 1);
+        assert_eq!(model.pending_count, cap + 1);
+
+        let next_prompt_tap = vec![0.04; tap_dim];
+        model.queue_prefill_features(&pool, &next_prompt_tap, cap + 1, 1);
+        assert_eq!(model.materialized_kv_len(), cap + 1);
+        assert_eq!(model.kv.start, 0);
+        assert_eq!(model.kv_len(), cap + 2);
+        assert_eq!(model.pending_count, 1);
+        assert_eq!(model.pending_taps, next_prompt_tap);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn dspark_restore_snapshot_preserves_bos_kv_start_and_resets_cost_model() {
         let dir =
             std::env::temp_dir().join(format!("oxe-dspark-bos-kvstart-{}", std::process::id()));
@@ -24420,6 +24840,36 @@ mod tests {
             .push_target_features(&pool, &long_taps, 1605, 512);
         assert_eq!(driver.model.kv.start, 1605);
         assert_eq!(driver.model.kv.len, 2117);
+
+        // With chunked prefill, discarded taps never materialize. Flushing
+        // the remaining window produces exactly the same rows as direct injection.
+        let mut eager = Vec::new();
+        driver.write_kv_rows(1605, 2117, &mut eager).unwrap();
+        driver.restore_snapshot(&snap_bos);
+        driver.model.attention_window = 512;
+        driver.model.queue_prefill_features(&pool, &one_tap, 1, 1);
+        assert_eq!(driver.model.materialized_kv_len(), 1);
+        assert_eq!(driver.model.kv_len(), 2);
+        driver.model.rewind(1);
+        let chunk = vec![0.02f32; 529 * tap_dim];
+        for start in [1, 530, 1059, 1588] {
+            driver
+                .model
+                .queue_prefill_features(&pool, &chunk, start, 529);
+            assert_eq!(driver.model.pending_count, 512);
+            assert_eq!(driver.model.kv_len(), start + 529);
+            assert_eq!(driver.model.materialized_kv_len(), start + 17);
+        }
+        driver.flush_pending(&pool);
+        let mut deferred = Vec::new();
+        driver.write_kv_rows(1605, 2117, &mut deferred).unwrap();
+        assert_eq!(eager, deferred);
+        let mut state = Vec::new();
+        driver.save_kv(&mut state).unwrap();
+        driver.reset();
+        driver.load_kv(&mut state.as_slice(), 2117).unwrap();
+        assert_eq!(driver.model.kv.start, 1605);
+        assert_eq!(driver.model.kv_len(), 2117);
 
         // Poison cost_model with slow 2K-context verify timings (ms).
         let base_v8 =
