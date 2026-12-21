@@ -10553,6 +10553,21 @@ pub mod horizon;
 mod sampled_tree;
 
 impl DsparkDriver {
+    // Wide neural bursts often load many new experts for rejected lanes.
+    // Keep exact copy opportunities independent of the last neural result.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn neural_width(&self, eng: &Engine, limit: usize) -> usize {
+        if eng.mini_metal_active() {
+            limit.min(if matches!(self.last, Some((_, 1))) {
+                4
+            } else {
+                8
+            })
+        } else {
+            limit
+        }
+    }
+
     pub fn new(eng: &mut Engine, model: DsparkModel, depth: usize) -> Result<Self, String> {
         let max_d = model.cfg.max_draft_tokens();
         let depth = if depth == 0 { max_d } else { depth.min(max_d) };
@@ -11438,6 +11453,10 @@ impl DsparkDriver {
             return;
         }
 
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let max_verify = self.neural_width(eng, max_verify);
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let k_max = k_max.min(max_verify - 1);
         let tree_max_verify = max_verify.min(SPEC_TREE_MAX_VERIFY);
         let budget = if self.depth >= single_cap {
             tree_max_verify
@@ -11957,6 +11976,9 @@ impl DsparkDriver {
             self.execute_linear_copy(eng, pool, verify_pool, x, p, src, match_len, out);
             return;
         }
+
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let k_max = self.neural_width(eng, k_max + 1) - 1;
 
         // Guard decision + linear Arm 2 (`CheapTree`) vs Arm 4 (`Plain`).
         let allow_branching = eng.plan.desc.n_recurrent() == 0;

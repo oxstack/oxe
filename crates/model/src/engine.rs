@@ -1571,7 +1571,11 @@ impl ScratchShape {
 /// Positions before `base` are committed. Lane i owns provisional row base+i.
 /// The engine retains the only commit, compact, rollback and snapshot logic.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[non_exhaustive]
 pub struct MiniBurst<'b> {
+    /// In strict greedy scope, return winner and runner-up IDs followed by
+    /// their FP32 score bits. Outside that scope fill every logit instead.
+    pub top: Option<&'b mut [[u32; 4]]>,
     pub tokens: &'b [u32],
     pub masks: &'b [u32],
     pub pos_ids: &'b [u32],
@@ -1585,6 +1589,8 @@ pub struct MiniBurst<'b> {
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub trait MiniBackend: Send {
+    /// Release the no-copy view before moving or replacing its mapping.
+    fn unbind(&mut self);
     fn run(&mut self, burst: MiniBurst<'_>) -> Result<(), String>;
 }
 
@@ -4576,6 +4582,10 @@ impl<'a> Engine<'a> {
         self.check_slot_compat(slot);
         std::mem::swap(&mut self.fork_range, &mut slot.fork_range);
         std::mem::swap(&mut self.shared_prefix, &mut slot.shared_prefix);
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if let Some(backend) = &mut self.mini {
+            backend.get_mut().unwrap().unbind();
+        }
         std::mem::swap(&mut self._kv_arena, &mut slot._arena);
         std::mem::swap(&mut self.kcache, &mut slot.kcache);
         std::mem::swap(&mut self.vcache, &mut slot.vcache);
@@ -5015,6 +5025,11 @@ impl<'a> Engine<'a> {
     }
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) fn mini_metal_active(&self) -> bool {
+        self.mini.is_some()
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     pub fn install_mini_backend(
         &mut self,
         backend: Box<dyn MiniBackend + 'a>,
@@ -5077,8 +5092,11 @@ impl<'a> Engine<'a> {
                 self.scratch.hout.raw.at(0..n * 2048),
             )
         };
+        let greedy = self.argmax_scopes.load(Relaxed) != 0 && !self.is_fast_mode();
+        let mut top = [[0; 4]; MAX_LANES];
         backend
             .run(MiniBurst {
+                top: greedy.then_some(&mut top[..n]),
                 tokens,
                 masks: &masks[..n],
                 pos_ids: &pos_ids[..n],
@@ -5094,10 +5112,17 @@ impl<'a> Engine<'a> {
         self.last_verify_drop_layer.store(28, Relaxed);
         let mut out = [u32::MAX; MAX_LANES];
         for (ln, row) in logits.as_chunks::<130560>().0.iter().enumerate() {
-            assert!(row.iter().all(|v| v.is_finite()));
-            let mut best = (f32::NEG_INFINITY, u32::MAX);
-            let mut second = best;
-            head_top2(row, 0, &mut best, &mut second);
+            let (best, second) = if greedy {
+                let [first, next, a, b] = top[ln];
+                assert!(first < 130560 && next < 130560, "non-finite Metal logits");
+                ((f32::from_bits(a), first), (f32::from_bits(b), next))
+            } else {
+                assert!(row.iter().all(|v| v.is_finite()));
+                let mut best = (f32::NEG_INFINITY, u32::MAX);
+                let mut second = best;
+                head_top2(row, 0, &mut best, &mut second);
+                (best, second)
+            };
             out[ln] = best.1;
             // SAFETY: publish a single worker's top two after completion.
             unsafe {
@@ -5281,6 +5306,10 @@ impl<'a> Engine<'a> {
         self.vcache8 = Raw::new(&mapped, plane, self.vcache8.len);
         self.conv_state = Raw::new(&mapped, 0, 0);
         self.ssm_state = Raw::new(&mapped, 0, 0);
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if let Some(backend) = &mut self.mini {
+            backend.get_mut().unwrap().unbind();
+        }
         self._kv_arena = mapped;
     }
 

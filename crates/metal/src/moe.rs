@@ -50,6 +50,7 @@ unsafe extern "C" {
         angles: *const f32,
         context: u32,
     ) -> *mut c_void;
+    fn oxe_mini_unbind(session: *mut c_void);
     fn oxe_mini_free(session: *mut c_void);
     fn oxe_mini_prepare(source: *const u8);
     fn oxe_moe_probe(
@@ -300,6 +301,7 @@ struct Mini {
     embedding: usize,
     ids: *const u32,
     hidden: *mut f32,
+    top: *mut [u32; 4],
     path: MiniPath,
 }
 
@@ -381,6 +383,7 @@ fn layout(plan: &model::plan::Plan, ws: &model::weights::WeightStore) -> Option<
         embedding: 0,
         ids: std::ptr::null(),
         hidden: std::ptr::null_mut(),
+        top: std::ptr::null_mut(),
         path: MiniPath::default(),
     };
     let q4 = Some(QType::Q4K);
@@ -616,7 +619,12 @@ impl Drop for MiniMetalSession<'_> {
 }
 
 impl model::engine::MiniBackend for MiniMetalSession<'_> {
-    fn run(&mut self, b: model::engine::MiniBurst<'_>) -> Result<(), String> {
+    fn unbind(&mut self) {
+        // SAFETY: synchronous queue is idle and the old mapping is still live.
+        unsafe { oxe_mini_unbind(self.model.session) };
+    }
+
+    fn run(&mut self, mut b: model::engine::MiniBurst<'_>) -> Result<(), String> {
         let n = b.tokens.len();
         let m = &mut self.model;
         let ctx = m.context as usize;
@@ -626,6 +634,7 @@ impl model::engine::MiniBackend for MiniMetalSession<'_> {
             || n > ctx - b.base
             || !(ctx..=65536).contains(&b.stride)
             || b.kv.len() != 28 * 256 * 2 * (ctx + b.stride)
+            || b.top.as_ref().is_some_and(|t| t.len() != n)
             || b.logits.len() != n * 130560
             || b.hidden.len() != n * 2048
             || !b.taps.is_empty() && b.taps.len() != n * 10240
@@ -652,6 +661,10 @@ impl model::engine::MiniBackend for MiniMetalSession<'_> {
             m.path.masks[..rows].copy_from_slice(&b.masks[first..first + rows]);
             m.path.positions[..rows].copy_from_slice(&b.pos_ids[first..first + rows]);
             m.ids = b.tokens[first..].as_ptr();
+            m.top = b
+                .top
+                .as_deref_mut()
+                .map_or(std::ptr::null_mut(), |t| t[first..].as_mut_ptr());
             m.hidden = b.hidden[first * 2048..].as_mut_ptr();
             m.taps = if b.taps.is_empty() {
                 std::ptr::null_mut()
