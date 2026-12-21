@@ -21,16 +21,29 @@ struct MiniProgram {
         options.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsPrecise;
         NSError *error = nil;
         auto lib = [device newLibraryWithSource:[NSString stringWithUTF8String:source] options:options error:&error];
+#ifdef MINI_EXPERIMENTAL
+        if (!lib) NSLog(@"MiniCPM5 shader compilation failed: %@", error.localizedDescription);
+#endif
         names = @[@"router", @"choose", @"buckets", @"bucket_rows",
                            @"grouped_pair", @"grouped_down4", @"combine", @"mini_norm", @"panel4",
                            @"mini_rotate", @"flash_prefill", @"residual", @"swiglu", @"mini_finish", @"panel6", @"grouped_down6", @"expand4", @"panel16", @"mini_gate_rows", @"mini_attention_gate"];
+#ifdef MINI_EXPERIMENTAL
+        names = [names arrayByAddingObjectsFromArray:@[@"mini_compact", @"mini_pair", @"mini_down4",
+                                                       @"mini_down6", @"mini_head", @"mini_q_gate"]];
+#endif
         NSMutableArray *result = [NSMutableArray array];
-        for (unsigned i = 0; i < 20; ++i) {
+        for (unsigned i = 0; i < names.count; ++i) {
             auto fn = [lib newFunctionWithName:names[i]];
             if (!fn) return;
             auto op = [device newComputePipelineStateWithFunction:fn error:&error];
             if (op.threadExecutionWidth != 32 || op.maxTotalThreadsPerThreadgroup < 128)
                 return;
+#ifdef MINI_EXPERIMENTAL
+            if (i==20 && op.maxTotalThreadsPerThreadgroup<256) return;
+#endif
+#ifdef MINI_SHARED_GQA
+            if (i==10 && op.maxTotalThreadsPerThreadgroup<512) return;
+#endif
             [result addObject:op];
         }
         ops = [result copy];
@@ -115,7 +128,9 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
         }
         memcpy(x.contents, input, rows*2048*4);
         memset(tokens.contents, 0xff, tokens.length);
-        for (unsigned run = 0; run < (model ? 1u : 3u); ++run) {
+        // Short isolated probes otherwise mostly measure the GPU frequency ramp.
+        const unsigned warmup = !model && rows<=8 ? 12 : 0;
+        for (unsigned run = 0; run < warmup + (model ? 1u : 3u); ++run) {
             memset(counts.contents, 0, counts.length);
             auto cmd = [queue commandBuffer];
             auto enc = [cmd computeCommandEncoder];
@@ -124,7 +139,7 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
             id<MTLSharedEvent> ready = nil;
             if (model && model->ready && model->taps && !timer.enabled)
                 ready = [device newSharedEvent];
-            static_assert(20 <= 32);
+            if (names.count > 32) return false;
             Buffer gateWeights=nil;
             id<MTLSharedEvent> gateReady=nil, gateDone=nil;
             if (@available(macOS 12.0, *)) {
@@ -153,6 +168,31 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
                 [enc setBufferOffset:off[0] atIndex:1];
                 [enc setBytes:&rows length:4 atIndex:3];
                 send(40, (rows+7)/8);
+#ifdef MINI_EXPERIMENTAL
+                if (rows<=8) {
+                    bind(20,{prob,arena,routes,counts,starts,experts,tokens});
+                    [enc setBufferOffset:off[1] atIndex:1];
+                    [enc setBufferOffset:layer*160*4 atIndex:3];
+                    [enc setBytes:&scale length:4 atIndex:7];
+                    [enc setBytes:&rows length:4 atIndex:8];
+                    send(1,1,256);
+                    unsigned slots=rows*16;
+                    bind(21,{arena,arena,inputRows,hidden,starts,experts,tokens});
+                    [enc setBufferOffset:off[2] atIndex:0];
+                    [enc setBufferOffset:off[3] atIndex:1];
+                    [enc setBytes:&rows length:4 atIndex:7];
+                    [enc setBuffer:projected offset:0 atIndex:8];
+                    send(32,slots);
+                    bind(12,{hidden,projected});
+                    send(slots*8*512/32);
+                    bind(kind==4 ? 22 : 23,{arena,hidden,projected,starts,experts});
+                    [enc setBufferOffset:off[4] atIndex:0];
+                    send(64,slots);
+                    bind(6,{routes,projected,y});
+                    send(64,rows);
+                    return;
+                }
+#endif
                 bind(1, {prob, arena, routes, counts});
                 [enc setBufferOffset:off[1] atIndex:1];
                 [enc setBytes:&scale length:4 atIndex:4];
@@ -218,10 +258,22 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
                         enc=[cmd computeCommandEncoder];
                         if (!enc) return false;
                     }
-                    project(w[1],4,2048,4096,norm,a);
+#ifdef MINI_EXPERIMENTAL
+                    bool paired=l>=parallelLayers && rows<768;
+                    if (paired) {
+                        bind(25,{arena,arena,norm,a,b});
+                        [enc setBufferOffset:w[1] atIndex:0];
+                        [enc setBufferOffset:w[4] atIndex:1];
+                        [enc setBytes:&rows length:4 atIndex:5];
+                        send(128,(rows+63)/64,128);
+                    }
+#else
+                    constexpr bool paired=false;
+#endif
+                    if (!paired) project(w[1],4,2048,4096,norm,a);
                     project(w[2],4,2048,256,norm,k);
                     project(w[3],model->types[l][0],2048,256,norm,v);
-                    if (l>=parallelLayers) project(w[4],4,2048,4096,norm,b);
+                    if (!paired && l>=parallelLayers) project(w[4],4,2048,4096,norm,b);
                     uint32_t args[] = {model->stride,l,model->context,rows};
                     bind(9,{a,k,v,query,kv,rope});
                     [enc setBytes:args length:16 atIndex:6];
@@ -229,7 +281,11 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
                     send(64,(rows+31)&~31u);
                     bind(10,{query,hidden,context,a});
                     [enc setBytes:args length:16 atIndex:4];
+#ifdef MINI_SHARED_GQA
+                    send(2,(rows+7)/8,512);
+#else
                     send(32,(rows+7)/8);
+#endif
                     if (l<parallelLayers) {
                         [enc endEncoding];
                         [cmd encodeWaitForEvent:gateDone value:l+1];
@@ -274,7 +330,13 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
                 rms(model->norm);
                 // Last row only. Reuse the routed workspace for the 64-row
                 // padded head, which fits even at the minimum tile count.
+#ifdef MINI_EXPERIMENTAL
+                bind(24,{arena,norm,projected});
+                [enc setBufferOffset:model->head atIndex:0];
+                send(130560/32);
+#else
                 project(model->head,6,2048,130560,norm,projected,true);
+#endif
                 rows = promptRows; // CPU gate overlap below still covers all rows.
             }
             [enc endEncoding];
@@ -303,12 +365,15 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
             [cmd waitUntilCompleted];
             if (!timer.ok || cmd.status != MTLCommandBufferStatusCompleted) return false;
             timer.report(cmd, names, promptRows);
-            seconds[run] = cmd.GPUEndTime - cmd.GPUStartTime;
+            if (run>=warmup) seconds[run-warmup] = cmd.GPUEndTime - cmd.GPUStartTime;
         }
         if (model) {
             memcpy(output, projected.contents, 130560*4);
             if (model->taps) memcpy(model->taps,taps.contents,taps.length);
         } else {
+            // For up to eight rows every active expert owns exactly one tile.
+            if (rows<=8)
+                fprintf(stderr,"Metal probe unique_experts=%u\n",((const uint32_t *)starts.contents)[160]);
             memcpy(output,y.contents,rows*2048*4);
         }
         return true;
