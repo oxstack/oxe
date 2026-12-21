@@ -1256,6 +1256,7 @@ fn try_workspace_sam_bypass_reanchored(
     live_pos: usize,
     live_min_match: usize,
     live_min_avail: usize,
+    allow_tiny: bool,
     scope: Option<&crate::workspace_sam::WorkspaceSamScope>,
     indent_table: &model::dflash::IndentReanchorTable,
     anchor: u32,
@@ -1277,10 +1278,14 @@ fn try_workspace_sam_bypass_reanchored(
     let mut tail_buf = [0u32; crate::workspace_sam::SAM_QUERY_WINDOW];
     let tail_len = build_workspace_sam_tail(live_sam.tokens(), anchor, &mut tail_buf);
     let tail_slice = &tail_buf[..tail_len];
-    let branches = scope.query_tree_branches(tail_slice, 6, 2, max_draft);
-    if let Some((ml, branch)) = branches.into_iter().find(|(_, b)| b.len() >= 4) {
-        out.extend_from_slice(&branch);
-        return Some((model::dflash::LinearCopySource::WorkspaceSam, ml));
+    let branches =
+        scope.query_tree_branches(tail_slice, if allow_tiny { 3 } else { 6 }, 2, max_draft);
+    let exact = branches.into_iter().find(|(_, b)| b.len() >= 4);
+    if let Some((ml, branch)) = &exact {
+        if *ml >= 6 {
+            out.extend_from_slice(branch);
+            return Some((model::dflash::LinearCopySource::WorkspaceSam, *ml));
+        }
     }
     if scope.try_draft_min_avail(tail_slice, 6, 4, max_draft, out) {
         return Some((model::dflash::LinearCopySource::WorkspaceSam, 6));
@@ -1306,7 +1311,12 @@ fn try_workspace_sam_bypass_reanchored(
             return Some((model::dflash::LinearCopySource::ReanchoredSam, ml));
         }
     }
-    None
+    // Tiny probes are a fallback only when a neural head can check them.
+    exact.map(|(ml, branch)| {
+        out.clear();
+        out.extend_from_slice(&branch);
+        (model::dflash::LinearCopySource::WorkspaceSam, ml)
+    })
 }
 
 /// Try a cross-turn `WorkspaceSam` verbatim continuation (`SAM-15`, `min_match >= 6`,
@@ -1358,18 +1368,27 @@ impl OxeEngine {
     /// live SAM misses and `self.sam_scope` has a verbatim continuation (`min_match >= 6`,
     /// `min_avail >= 4`). Returns `true` if handled (populating `out` with `accepted + 1` tokens
     /// matching `DsparkDriver::step` / `DFlash2Driver::step` / `NanbeigeSpecDriver::step`).
-    fn try_ws_sam_step(&mut self, token: u32, out: &mut Vec<u32>, triple: Option<&[u32]>) -> bool {
+    fn try_ws_sam_step(
+        &mut self,
+        token: u32,
+        out: &mut Vec<u32>,
+        triple: Option<&[u32]>,
+        deferred: &mut Option<(model::dflash::LinearCopySource, usize)>,
+    ) -> bool {
         if triple.is_none() && self.sam_scope.is_none() {
             return false;
         }
         let p = self.eng.pos();
         let adaptive = self.dspark.as_ref().is_some_and(|d| d.horizon)
             || self.dflash2.as_ref().is_some_and(|d| d.horizon);
-        let max_verify = self.eng.speculative_lanes().min(if adaptive {
-            model::dflash::SPEC_TREE_MAX_VERIFY
-        } else {
-            model::engine::MAX_LANES
-        });
+        let max_verify = self
+            .eng
+            .speculative_lanes()
+            .min(if adaptive && self.dspark.is_none() {
+                model::dflash::SPEC_TREE_MAX_VERIFY
+            } else {
+                model::engine::MAX_LANES
+            });
         if max_verify < 5 {
             return false;
         }
@@ -1397,6 +1416,7 @@ impl OxeEngine {
                     p,
                     live_min_match,
                     4,
+                    d.neural_round(),
                     self.sam_scope.as_ref(),
                     &self.indent_table,
                     token,
@@ -1406,6 +1426,17 @@ impl OxeEngine {
             }) else {
                 return false;
             };
+            if match_len < 8 && d.neural_round() {
+                // Keep the buffer alive through this round's neural forward.
+                *deferred = Some((copy_src, match_len));
+                return false;
+            }
+            let limit = d.copy_survivals.dspark_copy_limit(
+                copy_src,
+                match_len,
+                self.ws_sam_draft_buf.len(),
+            );
+            self.ws_sam_draft_buf.truncate(limit);
             if adaptive {
                 d.episodic
                     .filter_copy(d.sam.tokens(), token, &mut self.ws_sam_draft_buf);
@@ -1536,6 +1567,7 @@ impl OxeEngine {
                     p,
                     live_min_match,
                     4,
+                    false,
                     self.sam_scope.as_ref(),
                     &self.indent_table,
                     token,
@@ -1662,6 +1694,7 @@ impl OxeEngine {
                 p,
                 local_sam_min_match(self.eng.streams_experts()),
                 1,
+                false,
                 self.sam_scope.as_ref(),
                 &self.indent_table,
                 token,
@@ -2773,7 +2806,8 @@ impl OxeEngine {
         }
         self.ensure_verify()?;
         let mut out = Vec::new();
-        if self.try_ws_sam_step(token, &mut out, None) {
+        let mut deferred = None;
+        if self.try_ws_sam_step(token, &mut out, None, &mut deferred) {
             let rows: Vec<T> = (0..out.len())
                 .map(|i| project(self.eng.logits_lane(i), out[i]))
                 .collect();
@@ -2812,12 +2846,13 @@ impl OxeEngine {
                 .map(|(ml, v)| (*ml, v.as_slice()))
                 .collect();
             d.episodic.clear_rejected_edges();
-            d.step_with_hints_and_verify_pool(
+            d.step_with_workspace(
                 &self.eng,
                 &self.pool,
                 verify_pool(&self.prefill_pool),
                 token,
                 &hint_refs,
+                deferred.map(|(src, len)| (src, len, self.ws_sam_draft_buf.as_slice())),
                 &mut out,
             );
             if d.horizon {
@@ -3916,7 +3951,7 @@ impl Engine for OxeEngine {
         self.ensure_verify()?;
         let mut out = Vec::new();
         let block = &block[..block.len().min(self.eng.verify_lanes()).min(16)];
-        if !self.try_ws_sam_step(block[0], &mut out, Some(block)) {
+        if !self.try_ws_sam_step(block[0], &mut out, Some(block), &mut None) {
             return Ok(None);
         }
         let g = out.clone();
@@ -3951,7 +3986,8 @@ impl Engine for OxeEngine {
         self.ensure_verify()?;
         let _head = self.eng.argmax_head_scope();
         let mut out = Vec::new();
-        if self.try_ws_sam_step(token, &mut out, None) {
+        let mut deferred = None;
+        if self.try_ws_sam_step(token, &mut out, None, &mut deferred) {
             let g = out.clone();
             out.pop(); // the bonus token is not in the state yet
             return Ok(Some((out, g)));
@@ -3989,12 +4025,13 @@ impl Engine for OxeEngine {
                 .map(|(ml, v)| (*ml, v.as_slice()))
                 .collect();
             d.episodic.clear_rejected_edges();
-            d.step_with_hints_and_verify_pool(
+            d.step_with_workspace(
                 &self.eng,
                 &self.pool,
                 verify_pool(&self.prefill_pool),
                 token,
                 &hint_refs,
+                deferred.map(|(src, len)| (src, len, self.ws_sam_draft_buf.as_slice())),
                 &mut out,
             );
             if d.horizon {
@@ -4480,6 +4517,41 @@ HugePages_Total:       0
     }
 
     #[test]
+    fn dspark_workspace_tiny_requires_a_neural_round_and_long_copy_keeps_width() {
+        use crate::workspace_sam::{WorkspaceSamKey, WorkspaceSamScope, WorkspaceSamStore};
+        let store = std::sync::Arc::new(WorkspaceSamStore::with_limits(true, 8, 4096));
+        let scope = WorkspaceSamScope::new(WorkspaceSamKey::new(42, "copy"), store);
+        let prior: Vec<u32> = (100..180).collect();
+        scope.observe_tokens(&prior);
+        for (matched, neural) in [(3, false), (3, true), (5, true), (7, true), (32, false)] {
+            let mut live = model::dflash::SuffixAutomaton::new();
+            live.extend_slice(&prior[..matched - 1]);
+            let mut out = Vec::new();
+            let hit = try_workspace_sam_bypass_reanchored(
+                &live,
+                live.len(),
+                6,
+                4,
+                neural,
+                Some(&scope),
+                &Default::default(),
+                prior[matched - 1],
+                31,
+                &mut out,
+            );
+            if !neural && matched < 6 {
+                assert!(hit.is_none());
+            } else {
+                assert_eq!(
+                    hit,
+                    Some((model::dflash::LinearCopySource::WorkspaceSam, matched))
+                );
+                assert_eq!(out, prior[matched..matched + 31]);
+            }
+        }
+    }
+
+    #[test]
     fn workspace_sam_bypass_recovers_after_live_sam_reset_and_respects_ephemeral() {
         use crate::workspace_sam::{WorkspaceSamKey, WorkspaceSamScope, WorkspaceSamStore};
 
@@ -4623,6 +4695,7 @@ HugePages_Total:       0
                 live.len(),
                 local_sam_min_match(streaming),
                 1,
+                false,
                 scope,
                 &indent,
                 106,
@@ -4661,6 +4734,7 @@ HugePages_Total:       0
             live.len(),
             5,
             4,
+            false,
             Some(&scope),
             &indent_tbl,
             503,

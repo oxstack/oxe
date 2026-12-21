@@ -5042,6 +5042,12 @@ fn dspark_select_candidate_tree(
         &mut evals,
     );
 
+    // Expansion emits the highest probability token first. A sibling
+    // bonus can reorder the frontier or prune that winner entirely.
+    if f_len > 0 {
+        out.dspark_head = Some((frontier[0].tok, frontier[0].raw_s));
+    }
+
     while out.len < max_nodes && f_len > 0 {
         let mut best_i = 0usize;
         for i in 1..f_len {
@@ -5604,6 +5610,8 @@ pub struct SpecCostModel {
 /// survival probabilities `raw_survivals[i] = prod_{e on root->i} p(e)`.
 #[derive(Clone, Copy, Debug)]
 pub struct CandidateTree {
+    /// Original DSpark root winner and raw survival before frontier pruning.
+    dspark_head: Option<(u32, f32)>,
     pub tokens: [u32; TREE_DP_MAX_CAND],
     pub parents: [i32; TREE_DP_MAX_CAND],
     pub depth: [u8; TREE_DP_MAX_CAND],
@@ -5618,6 +5626,7 @@ pub struct CandidateTree {
 impl Default for CandidateTree {
     fn default() -> Self {
         Self {
+            dspark_head: None,
             tokens: [0; TREE_DP_MAX_CAND],
             parents: [-1; TREE_DP_MAX_CAND],
             depth: [0; TREE_DP_MAX_CAND],
@@ -10202,6 +10211,54 @@ impl DsparkGuard {
     }
 }
 
+/// A workspace lookup borrowed for this greedy round only.
+pub type WorkspaceCopy<'a> = (LinearCopySource, usize, &'a [u32]);
+
+fn dspark_copy_len(matched: usize, tokens: &[u32], head: Option<(u32, f32)>) -> Option<usize> {
+    let first = *tokens.first()?;
+    match head {
+        Some((id, _)) if matched < 8 && first != id => None,
+        Some((_, p)) if (3..=5).contains(&matched) && p >= 0.50 => Some(tokens.len().min(7)),
+        _ if matched < SAM_MIN_MATCH => None,
+        _ => Some(tokens.len()),
+    }
+}
+
+impl CopySurvivalEstimator {
+    /// An exact 32-token suffix can start wide while evidence is cold. Keep
+    /// the measured survival gate for shorter matches and after calibration.
+    pub fn dspark_copy_limit(
+        &self,
+        source: LinearCopySource,
+        matched: usize,
+        available: usize,
+    ) -> usize {
+        let wide = self.allow_burst31(source, matched, available)
+            || (matches!(
+                source,
+                LinearCopySource::LiveSam | LinearCopySource::WorkspaceSam
+            ) && matched >= 32
+                && self.is_high_confidence_exact(source, matched));
+        available.min(if wide {
+            MAX_LANES - 1
+        } else {
+            SPEC_TREE_MAX_VERIFY - 1
+        })
+    }
+
+    fn observe_dspark_copy(
+        &mut self,
+        source: LinearCopySource,
+        matched: usize,
+        k: usize,
+        accepted: usize,
+    ) {
+        if matched >= SAM_MIN_MATCH {
+            self.observe(source, k, accepted);
+        }
+    }
+}
+
 /// 100% lossless speculative decoding driver pairing a target [`Engine`] with a [`DsparkModel`],
 /// online [`SpecCostModel`] optimal stopping, lazy deferred KV injection, and O(1) SAM bypass.
 pub struct DsparkDriver {
@@ -10619,6 +10676,53 @@ impl DsparkDriver {
         out.push(g);
     }
 
+    /// Peek without consuming a cooldown or a pending plain calibration.
+    pub fn neural_round(&self) -> bool {
+        if self.horizon {
+            self.guard.skip == 0
+        } else {
+            !self.guard.cal_plain_pending && self.guard.cooldown_remaining() == 0
+        }
+    }
+
+    fn prepare_copy(
+        &mut self,
+        x: u32,
+        p: usize,
+        max: usize,
+        workspace: Option<WorkspaceCopy<'_>>,
+    ) -> Option<(LinearCopySource, usize)> {
+        if !self.sam_enabled || max < SAM_MIN_AVAIL {
+            return None;
+        }
+        let (source, matched) = if let Some((source, matched, tokens)) = workspace {
+            let limit =
+                self.copy_survivals
+                    .dspark_copy_limit(source, matched, tokens.len().min(max));
+            self.sam_draft_buf.clear();
+            self.sam_draft_buf.extend_from_slice(&tokens[..limit]);
+            (source, matched)
+        } else {
+            self.try_linear_copy_sam(x, p, SAM_MIN_MATCH, max, self.horizon)?
+        };
+        if self.horizon {
+            self.episodic
+                .filter_copy(self.sam.tokens(), x, &mut self.sam_draft_buf);
+        }
+        (!self.sam_draft_buf.is_empty()).then_some((source, matched))
+    }
+
+    fn agree_copy(
+        tokens: &mut Vec<u32>,
+        pending: Option<(LinearCopySource, usize)>,
+        head: Option<(u32, f32)>,
+    ) -> Option<(LinearCopySource, usize)> {
+        let (source, matched) = pending?;
+        let len = dspark_copy_len(matched, tokens, head)?;
+        tokens.truncate(len);
+        Some((source, matched))
+    }
+
     /// Try Arm 1 (`DraftArm::LinearCopy`) against live `SuffixAutomaton`:
     /// 1) exact suffix match (`LiveSam`),
     /// 2) indentation-normalized suffix re-anchor (`ReanchoredSam`),
@@ -10635,22 +10739,33 @@ impl DsparkDriver {
             return None;
         }
         let base_k_max = sam_k_max.min(SPEC_TREE_MAX_VERIFY - 1);
+        // Preserve the established periodic and reanchored copy priority
+        // without walking the suffix automaton twice on every miss.
+        let mut tiny = [0; 7];
+        let mut fallback = None;
         if let Some(ml) = self.sam.try_draft_with_match_len(
             x,
-            sam_min_match,
+            if self.neural_round() {
+                3
+            } else {
+                sam_min_match
+            },
             SAM_MIN_AVAIL,
             sam_k_max,
             &mut self.sam_draft_buf,
         ) {
-            let avail = self.sam_draft_buf.len();
-            if !self.cost_model.is_moe()
-                || !self
-                    .copy_survivals
-                    .allow_burst31(LinearCopySource::LiveSam, ml, avail)
-            {
-                self.sam_draft_buf.truncate(base_k_max);
+            if ml >= sam_min_match {
+                let limit = self.copy_survivals.dspark_copy_limit(
+                    LinearCopySource::LiveSam,
+                    ml,
+                    self.sam_draft_buf.len(),
+                );
+                self.sam_draft_buf.truncate(limit);
+                return Some((LinearCopySource::LiveSam, ml));
             }
-            return Some((LinearCopySource::LiveSam, ml));
+            let n = self.sam_draft_buf.len().min(tiny.len());
+            tiny[..n].copy_from_slice(&self.sam_draft_buf[..n]);
+            fallback = Some((ml, n));
         }
         if adaptive {
             if let Some(ml) =
@@ -10699,7 +10814,11 @@ impl DsparkDriver {
                 return Some((LinearCopySource::ReanchoredSam, ml));
             }
         }
-        None
+        fallback.map(|(ml, n)| {
+            self.sam_draft_buf.clear();
+            self.sam_draft_buf.extend_from_slice(&tiny[..n]);
+            (LinearCopySource::LiveSam, ml)
+        })
     }
 
     /// Build a zero-neural `CandidateTree` (`DraftArm::CheapTree`) from short SAM (`min>=2`),
@@ -10783,7 +10902,8 @@ impl DsparkDriver {
         eng.commit(a + 1);
         let t2 = Instant::now();
         let verify_ms = (t2 - t1).as_secs_f64() * 1e3;
-        self.copy_survivals.observe(source, k, a);
+        self.copy_survivals
+            .observe_dspark_copy(source, match_len, k, a);
         let drop_layer = eng.last_verify_drop_layer();
         self.cost_model.observe_verify_tree_with_drop(
             n,
@@ -10966,7 +11086,6 @@ impl DsparkDriver {
 
     /// Like [`Self::step_tree_with_hints`], automatically unclamping `T >= 4` speculative verify
     /// onto `verify_pool` (e.g. `prefill_pool`, 12c Yoga / 8c Mini) when wider than `pool`.
-    #[expect(clippy::needless_range_loop)]
     pub fn step_tree_with_hints_and_verify_pool<P: Team + ?Sized>(
         &mut self,
         eng: &Engine,
@@ -10974,6 +11093,22 @@ impl DsparkDriver {
         verify_pool: Option<&P>,
         x: u32,
         extra_hints: &[(usize, &[u32])],
+        out: &mut Vec<u32>,
+    ) {
+        self.step_tree_with_workspace(eng, pool, verify_pool, x, extra_hints, None, out);
+    }
+
+    /// Pass a short workspace proposal through the same neural gate as live SAM.
+    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::needless_range_loop)]
+    fn step_tree_with_workspace<P: Team + ?Sized>(
+        &mut self,
+        eng: &Engine,
+        pool: &P,
+        verify_pool: Option<&P>,
+        x: u32,
+        extra_hints: &[(usize, &[u32])],
+        workspace: Option<WorkspaceCopy<'_>>,
         out: &mut Vec<u32>,
     ) {
         out.clear();
@@ -10998,21 +11133,11 @@ impl DsparkDriver {
         self.model.observe_tokens(&[x]);
 
         // Arm 1: `LinearCopy` (0.00 ms SAM / indent-aware / skip-anchor copy with empirical survivals!).
-        let sam_min_match = SAM_MIN_MATCH;
         let fusion = self.tree_enabled
             && eng.plan.desc.n_recurrent() == 0
             && self.spec_tree.enabled(self.horizon);
-        let sam_k_max = if fusion || self.horizon {
-            sam_k_max.min(SPEC_TREE_MAX_VERIFY - 1)
-        } else {
-            sam_k_max
-        };
-        let copy = self.try_linear_copy_sam(x, p, sam_min_match, sam_k_max, self.horizon);
-        if copy.is_some() && self.horizon {
-            self.episodic
-                .filter_copy(self.sam.tokens(), x, &mut self.sam_draft_buf);
-        }
-        if let Some((src, match_len)) = copy.filter(|_| !self.sam_draft_buf.is_empty()) {
+        let copy = self.prepare_copy(x, p, sam_k_max, workspace);
+        if let Some((src, match_len)) = copy.filter(|&(_, ml)| ml >= 8 || !self.neural_round()) {
             // During a plain cooldown, probe an unproven copy with at most
             // four lanes. Exact, high-confidence edit bursts stay uncapped.
             if self.guard.plain_cooldown
@@ -11136,6 +11261,14 @@ impl DsparkDriver {
             seed_slice,
             if fusion { None } else { ep_ctx },
         );
+        // Read the neural root before any SAM or workspace branches are merged.
+        if let Some((src, matched)) =
+            Self::agree_copy(&mut self.sam_draft_buf, copy, cand.dspark_head)
+        {
+            self.stats.draft_s += t0.elapsed().as_secs_f64();
+            self.execute_linear_copy(eng, pool, verify_pool, x, p, src, matched, out);
+            return;
+        }
         if fusion {
             sources = horizon::FusionSources::neural(&cand);
             sources.workspace(&mut cand, extra_hints);
@@ -11442,7 +11575,6 @@ impl DsparkDriver {
 
     /// Like [`Self::step_with_hints`], automatically unclamping `T >= 4` speculative verify onto
     /// `verify_pool` (e.g. `prefill_pool`, 12c Yoga / 8c Mini) when wider than `pool`.
-    #[expect(clippy::needless_range_loop)]
     pub fn step_with_hints_and_verify_pool<P: Team + ?Sized>(
         &mut self,
         eng: &Engine,
@@ -11452,11 +11584,27 @@ impl DsparkDriver {
         extra_hints: &[(usize, &[u32])],
         out: &mut Vec<u32>,
     ) {
+        self.step_with_workspace(eng, pool, verify_pool, x, extra_hints, None, out);
+    }
+
+    /// Pass a short workspace proposal through the same neural gate as live SAM.
+    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::needless_range_loop)]
+    pub fn step_with_workspace<P: Team + ?Sized>(
+        &mut self,
+        eng: &Engine,
+        pool: &P,
+        verify_pool: Option<&P>,
+        x: u32,
+        extra_hints: &[(usize, &[u32])],
+        workspace: Option<WorkspaceCopy<'_>>,
+        out: &mut Vec<u32>,
+    ) {
         if self.tree_enabled
             && eng.plan.desc.n_recurrent() == 0
             && self.model.markov_mode == MarkovMode::Top64
         {
-            self.step_tree_with_hints_and_verify_pool(eng, pool, verify_pool, x, extra_hints, out);
+            self.step_tree_with_workspace(eng, pool, verify_pool, x, extra_hints, workspace, out);
             return;
         }
         out.clear();
@@ -11479,13 +11627,13 @@ impl DsparkDriver {
         self.model.observe_tokens(&[x]);
 
         // Arm 1: `LinearCopy` (SAM / indent re-anchor / 1-token skip-anchor with empirical survivals!).
-        let sam_min_match = SAM_MIN_MATCH;
-        let copy = self.try_linear_copy_sam(x, p, sam_min_match, k_max, adaptive);
-        if adaptive && copy.is_some() {
-            self.episodic
-                .filter_copy(self.sam.tokens(), x, &mut self.sam_draft_buf);
-        }
-        if let Some((src, match_len)) = copy.filter(|_| !self.sam_draft_buf.is_empty()) {
+        let sam_max = if self.depth >= self.model.cfg.max_draft_tokens() {
+            eng.speculative_lanes().saturating_sub(1)
+        } else {
+            k_max
+        };
+        let copy = self.prepare_copy(x, p, sam_max, workspace);
+        if let Some((src, match_len)) = copy.filter(|&(_, ml)| ml >= 8 || !self.neural_round()) {
             self.execute_linear_copy(eng, pool, verify_pool, x, p, src, match_len, out);
             return;
         }
@@ -11556,6 +11704,23 @@ impl DsparkDriver {
         let t1 = Instant::now();
         let draft_ms = (t1 - t0).as_secs_f64() * 1e3;
         self.cost_model.observe_draft(draft_ms);
+
+        // Without a confidence projection the linear draft returns a placeholder 1.0.
+        let head = drafts.first().map(|&id| {
+            (
+                id,
+                if self.model.conf_proj_w.is_some() {
+                    confs[0]
+                } else {
+                    0.0
+                },
+            )
+        });
+        if let Some((src, matched)) = Self::agree_copy(&mut self.sam_draft_buf, copy, head) {
+            self.stats.draft_s += draft_ms * 1e-3;
+            self.execute_linear_copy(eng, pool, verify_pool, x, p, src, matched, out);
+            return;
+        }
 
         // Apply online SpecCostModel optimal stopping when enabled.
         let fast = eng.relax_delta() > 0.0;
@@ -20962,6 +21127,75 @@ mod tests {
     }
 
     #[test]
+    fn dspark_short_copy_requires_the_neural_winner() {
+        let tokens = [17; 15];
+        for matched in 3..8 {
+            assert_eq!(dspark_copy_len(matched, &tokens, Some((18, 1.0))), None);
+            let expected = if matched < 6 { 7 } else { 15 };
+            assert_eq!(
+                dspark_copy_len(matched, &tokens, Some((17, 0.50))),
+                Some(expected)
+            );
+        }
+        for matched in 3..6 {
+            for p in [0.499, f32::NAN] {
+                assert_eq!(dspark_copy_len(matched, &tokens, Some((17, p))), None);
+            }
+            assert_eq!(
+                dspark_copy_len(matched, &tokens[..4], Some((17, 0.8))),
+                Some(4)
+            );
+        }
+        assert_eq!(dspark_copy_len(6, &tokens, Some((17, 0.1))), Some(15));
+        assert_eq!(dspark_copy_len(6, &[], None), None);
+    }
+
+    #[test]
+    fn dspark_copy_only_keeps_the_original_threshold() {
+        for matched in 3..=8 {
+            assert_eq!(
+                dspark_copy_len(matched, &[1; 12], None),
+                (matched >= SAM_MIN_MATCH).then_some(12)
+            );
+        }
+    }
+
+    #[test]
+    fn dspark_tiny_probes_do_not_train_wide_copy_survival() {
+        for source in [LinearCopySource::LiveSam, LinearCopySource::WorkspaceSam] {
+            let mut est = CopySurvivalEstimator::new();
+            let prior = est.empirical_rate(source);
+            for matched in 3..6 {
+                est.observe_dspark_copy(source, matched, 7, 7);
+                est.observe_dspark_copy(source, matched, 7, 0);
+            }
+            assert_eq!(est.observations(source), 0);
+            assert_eq!(est.empirical_rate(source), prior);
+            assert_eq!(est.dspark_copy_limit(source, 8, 31), 15);
+            for available in [15, 23, 31, 42] {
+                let k = est.dspark_copy_limit(source, 32, available);
+                assert_eq!(k, available.min(MAX_LANES - 1));
+                assert_eq!(
+                    dspark_copy_len(32, &[1; MAX_LANES][..k], Some((2, 1.0))),
+                    Some(k)
+                );
+            }
+            for _ in 0..2 {
+                est.observe_dspark_copy(source, 8, 15, 15);
+            }
+            assert_eq!(est.dspark_copy_limit(source, 8, 31), 31);
+            assert_eq!(dspark_copy_len(8, &[1; 31], Some((2, 1.0))), Some(31));
+            assert_eq!(est.dspark_copy_limit(source, 7, 31), 15);
+            est.observe_dspark_copy(source, 32, 31, 0);
+            assert_eq!(est.dspark_copy_limit(source, 32, 31), 15);
+        }
+        assert_eq!(
+            CopySurvivalEstimator::new().dspark_copy_limit(LinearCopySource::ReanchoredSam, 32, 31),
+            15
+        );
+    }
+
+    #[test]
     fn copy_streak_stops_at_rejection_or_dropped_lane() {
         let block = [10, 20, 30, 40];
         assert_eq!(exact_copy_prefix(&block, &[20, 30, 40, 50]), 3);
@@ -22556,6 +22790,32 @@ mod tests {
         let conf_w = vec![0.0f32; de + rank];
         let mut w1_f32 = vec![0.0f32; rank];
 
+        // The sibling bonus selects token 11 with room for just one child.
+        // The copy gate must still compare against the unpruned winner.
+        let (pruned, _) = dspark_select_candidate_tree(
+            7,
+            2,
+            0,
+            n_draft,
+            de,
+            rank,
+            &top64_glob,
+            &top64_cnts,
+            &u_norm,
+            &markov_w1,
+            &markov_w2,
+            None,
+            Some(&conf_w),
+            2.0,
+            DEFAULT_DSPARK_TREE_TAU_STOP,
+            &mut w1_f32,
+            None,
+        );
+        assert_eq!(pruned.tokens[1], 11);
+        let (winner, p) = pruned.dspark_head.unwrap();
+        assert_eq!(winner, 10);
+        assert!(p > pruned.raw_survivals[1] && p < 0.5);
+
         // High confidence (sigmoid(2.0) ~= 0.88): should build branching tree up to max_nodes = 8!
         let (tree, evals) = dspark_select_tree(
             7,
@@ -22951,6 +23211,94 @@ mod tests {
                 tree_logits[i], plain_logits[i],
                 "Hybrid SAM(min>=2)+Tree-DSpark logits diverged at step {i}"
             );
+        }
+
+        // Exercise both greedy drivers with a known neural first token.
+        // The anchor is supplied by the caller, so it can also replay an
+        // exact suffix independently of the prefill winner.
+        driver.horizon = true;
+        driver.conf_thresh = 0.0;
+        for tree in [true, false] {
+            driver.tree_enabled = tree;
+            for (matched, agree) in [(6, false), (7, true), (32, false)] {
+                driver.reset();
+                eng.reset();
+                plain_eng.reset();
+                let mut context: Vec<u32> = (1..=63).collect();
+                if matched == 32 {
+                    context.extend(1..32);
+                }
+                let anchor = if matched == 32 { 32 } else { 0 };
+                driver.prefill_batched(&eng, &pool, &pool, &context, 12);
+                plain_eng.prefill(&pool, &context, 12).unwrap();
+                let mut proposal = [0; 15];
+                if matched < 8 {
+                    let head = if tree {
+                        driver
+                            .model
+                            .draft_block_candidate_tree(
+                                &pool,
+                                &eng,
+                                anchor,
+                                eng.pos(),
+                                16,
+                                DEFAULT_DSPARK_TREE_TAU_STOP,
+                            )
+                            .dspark_head
+                            .unwrap()
+                            .0
+                    } else {
+                        driver
+                            .model
+                            .draft_block(
+                                &pool,
+                                &eng,
+                                anchor,
+                                eng.pos(),
+                                driver.depth,
+                                0.0,
+                                ConfMode::PerToken,
+                            )
+                            .0[0]
+                    };
+                    proposal[0] = if agree { head } else { head ^ 1 };
+                }
+                let workspace = (matched < 8).then_some((
+                    LinearCopySource::WorkspaceSam,
+                    matched,
+                    proposal.as_slice(),
+                ));
+                let before = driver.stats.sam_drafted;
+                driver.step_with_workspace(
+                    &eng,
+                    &pool,
+                    None,
+                    anchor,
+                    &[],
+                    workspace,
+                    &mut step_out,
+                );
+                let expected = if matched == 32 {
+                    31
+                } else if agree {
+                    15
+                } else {
+                    0
+                };
+                assert_eq!(
+                    driver.stats.sam_drafted - before,
+                    expected,
+                    "tree={tree} matched={matched}"
+                );
+                let mut input = anchor;
+                for (&token, &lane) in step_out.iter().zip(driver.last_path()) {
+                    assert_eq!(plain_eng.step(&pool, input), token);
+                    assert_eq!(eng.logits_lane(lane), plain_eng.logits());
+                    input = token;
+                }
+                assert_eq!(eng.pos(), plain_eng.pos());
+                assert_eq!(driver.model.kv_len(), eng.pos());
+            }
         }
 
         // 3. Verify Q8_0 2-slice prompt-union hot-vocab head (`DFlash2VocabHead`)
