@@ -42,12 +42,17 @@
     str q5,[x3],16
 .endm
 
-.macro gu_end bytes,pack
+.macro gu_end bytes,pack,raw=0
     add x0,x0,\bytes
     add x1,x1,\bytes
     add x7,x7,292
     subs w8,w8,1
     bne 2b
+.if \raw
+    // Preserve both projections for RoPE and the later attention gate.
+    stp q24,q25,[x3],32
+    stp q26,q27,[x6],32
+.else
     poly_init
     movi v31.4s,0
     silu_pair 24,26
@@ -92,6 +97,7 @@
     mov w4,w12
 .Lnext\@:
 .endif
+.endif
     subs w4,w4,1
     bne 1b
 .if \pack
@@ -127,9 +133,15 @@
 .endif
 .endm
 
-.macro gu4_step ptr,lo,hi
+.macro gu4_step ptr,lo,hi,stream
+.if \stream
+    ldnp q16,q17,[\ptr]
+    ldnp q18,q19,[\ptr,32]
+    add \ptr,\ptr,64
+.else
     ldp q16,q17,[\ptr],32
     ldp q18,q19,[\ptr],32
+.endif
     and v20.16b,v16.16b,v23.16b
     and v21.16b,v17.16b,v23.16b
     and v22.16b,v18.16b,v23.16b
@@ -159,7 +171,7 @@
     fmla v\a\().4s,v16.4s,v18.4s
     fmla v\b\().4s,v17.4s,v19.4s
 .endm
-.macro gu4_panel w,ptr,sc,a,b,c,d,pack,slot
+.macro gu4_panel w,ptr,sc,a,b,c,d,pack,slot,stream
     movi v0.4s,0
     movi v1.4s,0
     movi v2.4s,0
@@ -168,10 +180,10 @@
     movi v5.4s,0
     movi v6.4s,0
     movi v7.4s,0
-    gu4_step \ptr,8,12
-    gu4_step \ptr,9,13
-    gu4_step \ptr,10,14
-    gu4_step \ptr,11,15
+    gu4_step \ptr,8,12,\stream
+    gu4_step \ptr,9,13,\stream
+    gu4_step \ptr,10,14,\stream
+    gu4_step \ptr,11,15,\stream
     addp v0.4s,v0.4s,v1.4s
     addp v2.4s,v2.4s,v3.4s
     addp v4.4s,v4.4s,v5.4s
@@ -209,7 +221,7 @@
     .byte 8,9,10,11,8,9,10,11,20,21,22,23,20,21,22,23
     .byte 0,0,0,0,-4,-4,-4,-4,0,0,0,0,-4,-4,-4,-4
     .fill 16,1,63
-.macro gu4_kernel name,pack
+.macro gu4_kernel name,pack,stream=0,raw=0
 entry \name
     adr x17,.Lgu4_table
     gu_start \pack
@@ -237,8 +249,8 @@ entry \name
     ld1r {v13.2d},[x9],8
     ld1r {v14.2d},[x9],8
     ld1r {v15.2d},[x9],8
-    gu4_panel x0,x10,x12,24,25,28,29,\pack,48
-    gu4_panel x1,x11,x13,26,27,30,31,\pack,80
+    gu4_panel x0,x10,x12,24,25,28,29,\pack,48,\stream
+    gu4_panel x1,x11,x13,26,27,30,31,\pack,80,\stream
     add x14,x14,8
     .endr
 .if !\pack
@@ -247,11 +259,17 @@ entry \name
 .endif
     gu_block x0,24,25,28,29,1
     gu_block x1,26,27,30,31,1
-    gu_end 1152,\pack
+    gu_end 1152,\pack,\raw
 finish \name
 .endm
 gu4_kernel oxe_w9_gu4,0
 gu4_kernel oxe_w10_gu4,1
+#ifdef __linux__
+gu4_kernel oxe_w13_gu4,1,1
+// x0 Q, x1 gate, x2 activation, x3 Q output, w4 panels, w5 blocks,
+// x6 gate output. Both panels consume the same v8..v15 activation stripe.
+gu4_kernel oxe_q_gate_q4,0,0,1
+#endif
 
 // Q6 high planes cover two subgroups, separated by 32 input codes.
 // Re-read the small plane from L1 to keep both activation halves live.

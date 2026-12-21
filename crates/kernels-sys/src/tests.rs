@@ -3408,13 +3408,56 @@ fn wave2_fused_head_and_rms() {
     }
 }
 
+#[cfg(all(draft_asm, target_os = "linux"))]
+#[test]
+fn minicpm5_paired_q_gate_bitwise() {
+    let (k, n, ty) = (2048, 4096, QType::Q4K);
+    let mut rng = Rng::new(0x2048_4096);
+    let act = random_act(ty.act(), k, &mut rng);
+    let mut pack = || {
+        let source = random_rows(ty, n, k, &mut rng);
+        let mut packed = vec![0; source.len()];
+        repack(ty, &source, &mut packed, n, k);
+        packed
+    };
+    let (q, gate) = (pack(), pack());
+    let mut a = vec![f32::NAN; n];
+    let mut b = a.clone();
+    // Exercise nonuniform row partitions as well as the final panel.
+    for r in [0..584, 584..4088, 4088..4096] {
+        let offset = r.start * ty.row_bytes(k);
+        // SAFETY: disjoint whole panels, full input row and separate outputs.
+        let used = unsafe {
+            try_q_gate_q4(
+                q[offset..].as_ptr(),
+                gate[offset..].as_ptr(),
+                act.as_ptr(),
+                a[r.clone()].as_mut_ptr(),
+                b[r.clone()].as_mut_ptr(),
+                r.len(),
+            )
+        };
+        assert_eq!(used, fused::enabled() && split_quant_supported());
+        if !used {
+            return;
+        }
+    }
+    for (packed, actual) in [(q, a), (gate, b)] {
+        let mut expected = vec![0.; n];
+        gemv(ty, k, &mut expected, &packed, &act);
+        for (x, y) in actual.iter().zip(expected) {
+            assert_eq!(x.to_bits(), y.to_bits());
+        }
+    }
+}
+
 #[test]
 fn wave13_expert_dispatch_matches_ggml() {
     let mut rng = Rng::new(0x13_1d);
     for ty in [QType::Q4K, QType::Q5K, QType::Q6K] {
         for k in [512, 2048, 2560, 3072, 4096] {
             let act = random_act(ActType::Q8K, k, &mut rng);
-            for n in [8, 64, 256, 2048] {
+            for n in [8, 64, 256, 512, 2048] {
                 let rows = random_rows(ty, n, k, &mut rng);
                 let mut packed = vec![0; rows.len()];
                 repack(ty, &rows, &mut packed, n, k);

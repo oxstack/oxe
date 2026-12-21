@@ -2625,6 +2625,18 @@ impl<'a> Engine<'a> {
             }
         });
         let default_tiled_min_kv = ATTN_TILED_MIN_KV;
+        // F16 scores use a 256-token padded length. Keep the shortest bucket
+        // per-head and share K/V across the 16 queries from the next bucket.
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let default_tiled_min_kv = if kv == KvType::F16
+            && d.arch == "minicpm5_moe"
+            && d.n_head_kv != 0
+            && d.n_head_kv.checked_mul(16) == Some(d.n_head)
+        {
+            512
+        } else {
+            default_tiled_min_kv
+        };
         // The per-head single-token path rereads K/V for all 16 query
         // heads after speculative cooldown. Use the exact grouped kernel.
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -8437,6 +8449,66 @@ impl<'a> Engine<'a> {
         }
     }
 
+    fn attn_q_gate(
+        &self,
+        tss: &mut [ThreadState],
+        q: &WeightRef,
+        gate: &WeightRef,
+        rows: Range<usize>,
+        split: bool,
+    ) {
+        let q_out = |ln, ts: &mut ThreadState| {
+            if split {
+                self.scratch.qraw.ptr_at(ln, rows.start)
+            } else {
+                ts.q[rows.start..].as_mut_ptr()
+            }
+        };
+        let gate_out = |ln, ts: &mut ThreadState| {
+            if split {
+                self.scratch.graw.ptr_at(ln, rows.start)
+            } else {
+                ts.qg[rows.start..].as_mut_ptr()
+            }
+        };
+        if tss.len() == 1
+            && self.dec_vl & VL_Q6K_ONE != 0
+            && self.plan.desc.arch == "minicpm5_moe"
+            && self.ws.sidecar.is_none()
+            && !rows.is_empty()
+            && rows.start.is_multiple_of(8)
+            && rows.end <= 4096
+            && [q, gate].iter().all(|w| {
+                w.layout == crate::weights::Layout::Packed(QType::Q4K)
+                    && w.k == 2048
+                    && w.rows == 4096
+                    && w.n_expert == 1
+                    && self.only_q8k(w)
+            })
+        {
+            let ts = &mut tss[0];
+            let act = ts.acts.get(QType::Q4K, &ts.xn);
+            // SAFETY: complete packed panels, one cached Q8_K row, and two
+            // disjoint output ranges owned by this worker until the barrier.
+            if unsafe {
+                kernels_sys::try_q_gate_q4(
+                    q.rows_ptr(0, rows.start),
+                    gate.rows_ptr(0, rows.start),
+                    act,
+                    q_out(0, ts),
+                    gate_out(0, ts),
+                    rows.len(),
+                )
+            } {
+                self.prof_w(q, rows.len());
+                self.prof_w(gate, rows.len());
+                return;
+            }
+        }
+        self.mv_xn_lanes(tss, q, 0, rows.clone(), q_out);
+        self.mv_xn_lanes(tss, gate, 0, rows.clone(), gate_out);
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn attn_qkv(
         &self,
@@ -8466,11 +8538,7 @@ impl<'a> Engine<'a> {
         let wq = *self.w(q);
         if let Some(gate_tid) = gate {
             let r = qheads.start * hd..qheads.end * hd;
-            self.mv_xn_lanes(tss, &wq, 0, r.clone(), |_, ts| ts.q[r.start..].as_mut_ptr());
-            let wg = *self.w(gate_tid);
-            self.mv_xn_lanes(tss, &wg, 0, r.clone(), |_, ts| {
-                ts.qg[r.start..].as_mut_ptr()
-            });
+            self.attn_q_gate(tss, &wq, self.w(gate_tid), r, false);
         } else if !d.has_attn_gate {
             let r = qheads.start * hd..qheads.end * hd;
             self.mv_xn_lanes(tss, &wq, 0, r.clone(), |_, ts| ts.q[r.start..].as_mut_ptr());
@@ -8597,14 +8665,7 @@ impl<'a> Engine<'a> {
             self.tr("attn_norm", Some(l), d.n_embd, 0, &tss[0].xn.clone());
         }
         if !q_rows.is_empty() {
-            let wq = *self.w(q);
-            self.mv_xn_lanes(tss, &wq, 0, q_rows.clone(), |ln, _| {
-                self.scratch.qraw.ptr_at(ln, q_rows.start)
-            });
-            let wg = *self.w(gate_tid);
-            self.mv_xn_lanes(tss, &wg, 0, q_rows.clone(), |ln, _| {
-                self.scratch.graw.ptr_at(ln, q_rows.start)
-            });
+            self.attn_q_gate(tss, self.w(q), self.w(gate_tid), q_rows, true);
         }
         self.attn_kv(tss, l, pos0, k_rows, v_rows, multi_slot);
     }
@@ -13656,7 +13717,8 @@ impl<'a> Engine<'a> {
             return;
         }
         let mut selected = false;
-        if !linear_drop && !alternate
+        if !linear_drop
+            && !alternate
             && d.arch == "minicpm5_moe"
             && (!self.cfg.logits || self.argmax_scopes.load(Relaxed) != 0)
             && self.trace.is_none()
@@ -13670,8 +13732,8 @@ impl<'a> Engine<'a> {
             && rows.end <= w.rows
             && rows.len() >= 2
             && (1..=16).contains(&mask.count_ones())
-            // The wide Q6_K kernel shares each unpack across verify lanes.
-            && (mask.is_power_of_two() || self.dec_vl & VL_HEAD == 0)
+            // Wide Q6_K won the DSpark sweep. The joint scan is opt-in.
+            && (mask.is_power_of_two() || self.dec_vl & VL_HEAD == 0 || kernels_sys::plane_head_joint())
         {
             let head = self.planes.get_or_init(|| {
                 // SAFETY: validated packed output spans w.bytes for the lifetime of self.
@@ -13697,10 +13759,17 @@ impl<'a> Engine<'a> {
                     watch[j].id = tok as i32;
                     parents[j] = dense[par as usize] as i32;
                 }
+                // Shared thresholds scan each lane separately. Use local top-two
+                // lists for the joint assembly scan and merge them at gather.
+                let select = if nl == 1 {
+                    ffi::oxe_plane_topk_global
+                } else {
+                    ffi::oxe_plane_topk
+                };
                 // SAFETY: nl <= 16 distinct Q8_K activations, two hits per lane,
                 // and one watch per child at most. No pointers retained.
                 selected = unsafe {
-                    ffi::oxe_plane_topk_global(
+                    select(
                         head.0 as *const _,
                         rows.start as i32,
                         rows.end as i32,
