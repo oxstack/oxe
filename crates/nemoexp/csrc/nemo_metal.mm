@@ -3,6 +3,7 @@
 #include <unistd.h>
 #include <unordered_map>
 #include <mutex>
+#include <memory>
 #include <algorithm>
 
 static const char source[] =
@@ -268,21 +269,34 @@ static bool encode(id<MTLCommandBuffer> cb, const Run &run, Result &result, size
     return false;
 }
 
-// Independent sweeps share a submission. No borrowed resource escapes the join.
-extern "C" bool nemo_metal_run(const Run *runs, size_t count) {
-    @autoreleasepool {
+// The caller owns exactly one ticket per sweep and joins before releasing
+// the Run array or any no-copy mapping. Metal retains encoded resources.
+struct Submission {
+    id<MTLCommandBuffer> cb;
+    Result results[28];
+
+    bool submit(const Run *runs, size_t count) {
         if (!count || count > 28)
             return false;
-        id<MTLCommandBuffer> cb = [gpu.queue commandBuffer];
-        Result results[28];
+        cb = [gpu.queue commandBuffer];
+        if (!cb)
+            return false;
         size_t staging = 0;
         for (size_t i = 0; i < count; ++i)
             if (!encode(cb, runs[i], results[i], staging))
                 return false;
         [cb commit];
+        return true;
+    }
+
+    bool complete(const Run *runs, size_t count, double *interval) {
         [cb waitUntilCompleted];
         if (cb.status != MTLCommandBufferStatusCompleted)
             return false;
+        if (interval) {
+            interval[0] = cb.GPUStartTime;
+            interval[1] = cb.GPUEndTime;
+        }
         if (results[0].scratch) {
             std::lock_guard<std::mutex> lock(poolLock);
             if (spare.length < results[0].scratch.length)
@@ -302,6 +316,28 @@ extern "C" bool nemo_metal_run(const Run *runs, size_t count) {
                 memcpy(runs[i].ids, results[i].winners.contents, runs[i].shape[3] * 4);
         }
         return true;
+    }
+};
+
+// Synchronous dense and expert calls retain their stack allocation.
+extern "C" bool nemo_metal_run(const Run *runs, size_t count) {
+    @autoreleasepool {
+        Submission job{};
+        return job.submit(runs, count) && job.complete(runs, count, nullptr);
+    }
+}
+
+extern "C" Submission *nemo_metal_submit(const Run *runs, size_t count) {
+    @autoreleasepool {
+        std::unique_ptr<Submission> job(new (std::nothrow) Submission{});
+        return job && job->submit(runs, count) ? job.release() : nullptr;
+    }
+}
+
+extern "C" bool nemo_metal_complete(Submission *ticket, const Run *runs, size_t count, double *interval) {
+    @autoreleasepool {
+        std::unique_ptr<Submission> job(ticket);
+        return job->complete(runs, count, interval);
     }
 }
 

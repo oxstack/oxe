@@ -314,7 +314,10 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
             unsigned n=full ? 248320 : 1024;
             unsigned block=fmt==5 ? 1408 : fmt==6 ? 1680 : 136;
             auto w=buffer(n*(fmt==8 ? 16 : 1)*block/4),x=buffer(25*k);
-            auto norms=buffer(n),bounds=buffer(25*n*2),cut=buffer(25);
+            auto norms=buffer(5*n),bounds=buffer(25*n*2),cut=buffer(25);
+            auto xn=buffer(125),tokens=buffer(25);
+            auto watched=static_cast<unsigned *>(tokens.contents);
+            for(unsigned t=0;t<25;++t) watched[t]=t;
             auto ref=buffer(25*n),actual=buffer(25*n);
             auto raw=static_cast<unsigned char *>(w.contents);
             std::mt19937 random(17);
@@ -328,11 +331,28 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
             }
             auto input=static_cast<float *>(x.contents);
             for(unsigned i=0;i<25*k;++i)
-                input[i]=i<k ? 0 : float(int(random()%127)-63)/64;
+                input[i]=i>=k && i<2*k ? 0 : float(int(random()%127)-63)/64;
             // Force a nonempty pruned set while also testing nonzero tails.
-            memset(input+k+1792,0,256*4);
+            memset(input+768,0,1280*4);
+            // Repeat the first block so equal and opposite products cancel
+            // before the one-ULP activation difference.
+            auto span=fmt==8 ? 32u : 256u;
+            memcpy(raw+block,raw,block);
+            // Ties, subnormals, near cancellation and one-ULP perturbations.
+            for(unsigned j=0;j<k;++j) {
+                input[2*k+j]=0x1p-149f;
+                input[3*k+j]=j<span ? -1.f : j<2*span ? nextafterf(1.f,2.f) : 0.f;
+            }
+            input[4*k]=0x1p100f; // finite but unsafe for norm squaring
+            input[5*k]=INFINITY;
+            input[6*k]=NAN;
             size_t skipped=0;
-            for(unsigned rows=1;rows<=25;++rows) {
+            for(unsigned pass=1;pass<=26;++pass) {
+                // One invalid weight in an omitted group invalidates the
+                // entire cut, including otherwise prunable finite outputs.
+                bool invalid=pass==26;
+                unsigned rows=invalid ? 2 : pass;
+                if(invalid) *reinterpret_cast<__fp16 *>(raw+block*(768/span))=NAN;
                 auto cmd=[queue commandBuffer];
                 auto enc=[cmd computeCommandEncoder];
                 auto launch=[&](NSString *name,std::initializer_list<Buffer> args,
@@ -345,7 +365,7 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
                     for(auto buf:args) [enc setBuffer:buf offset:0 atIndex:i++];
                     unsigned dims[]={k,n,rows,0};
                     if(dense) [enc setBytes:dims length:16 atIndex:i];
-                    else if(i>2 || threads==256) [enc setBytes:&n length:4 atIndex:i];
+                    else if(i>2 || threads==256) [enc setBytes:dims+1 length:i==5 ? 4 : 8 atIndex:i];
                     [enc dispatchThreadgroups:MTLSizeMake(a,b,1) threadsPerThreadgroup:MTLSizeMake(threads,1,1)];
                 };
                 unsigned tile=fmt==6 && rows==6 ? 6 : std::min(rows,4u);
@@ -355,10 +375,11 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
                 NSString *name=grouped ? @"step_q6_wide" : fmt==8 && rows>4 ? @"step_q8_wide" :
                     [NSString stringWithFormat:@"step_mm%u_%u",fmt,tile];
                 launch(name,{w,x,ref},grouped ? 1 : tiles,n/channels,grouped ? 32*tiles : 32,true);
-                if(rows==1) launch([NSString stringWithFormat:@"head_norm%u",fmt],{w,norms},n,1,32);
-                launch([NSString stringWithFormat:@"head_bound%u",fmt],{w,x,norms,bounds},n,rows,32);
+                if(rows==1 || invalid) launch([NSString stringWithFormat:@"head_norm%u",fmt],{w,norms},n,1,32);
+                launch(@"head_input",{x,xn},rows,1,32);
+                launch([NSString stringWithFormat:@"head_bound%u",fmt],{w,x,norms,bounds,xn},n,rows,32);
                 launch(@"head_cut",{bounds,cut},rows,1,256);
-                launch([NSString stringWithFormat:@"head_refine%u",fmt],{w,x,bounds,cut,actual},n,rows,32);
+                launch([NSString stringWithFormat:@"head_refine%u",fmt],{w,x,bounds,cut,actual,tokens},n,rows,32);
                 [enc endEncoding];
                 [cmd commit];
                 [cmd waitUntilCompleted];
@@ -367,14 +388,25 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
                     auto a=static_cast<float *>(actual.contents)+t*n;
                     auto r=static_cast<float *>(ref.contents)+t*n;
                     auto interval=static_cast<float *>(bounds.contents)+2*t*n;
+                    if(invalid || t==5 || t==6) {
+                        assert(static_cast<float *>(cut.contents)[t]==-INFINITY);
+                        for(unsigned i=0;i<n;++i)
+                            assert((std::isnan(r[i]) && std::isnan(a[i])) || a[i]==r[i]);
+                        continue;
+                    }
                     auto id=std::max_element(r,r+n)-r;
                     assert(std::max_element(a,a+n)-a==id && !memcmp(r+id,a+id,4));
+                    if(t+1<rows) assert(!memcmp(a+watched[t+1],r+watched[t+1],4));
+                    float second=-INFINITY;
+                    for(unsigned i=0;i<n;++i) if(i!=id) second=std::max(second,r[i]);
                     for(unsigned i=0;i<n;++i) {
+                        if((rows>1 && r[i]>=second) || t==4) assert(!memcmp(r+i,a+i,4));
                         assert(interval[2*i]<=r[i] && r[i]<=interval[2*i+1]);
                         if(a[i]==-INFINITY) ++skipped;
                         else assert(!memcmp(r+i,a+i,4));
                     }
                 }
+                if(rows==1) assert(skipped);
             }
             assert(skipped);
             printf("screen Q%u widths 1..25 vocab=%u exact IDs, scores and bounds, %zu skipped\n",fmt,n,skipped);

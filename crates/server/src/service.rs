@@ -3160,6 +3160,19 @@ async fn chat_completion<E: Engine>(
     if prompt.len() >= st.n_ctx {
         return Reply::Json(400, api::exceed_context_json(prompt.len(), st.n_ctx));
     }
+    if let Some(scope) = gp
+        .sam_scope
+        .as_ref()
+        .filter(|_| std::env::var("OXE_REPOSAM").as_deref() == Ok("on"))
+    {
+        repo_spans(&pc.inputs.messages, |text| {
+            if !text.is_empty() {
+                scope
+                    .store
+                    .observe_repo(&scope.key, &st.tok.encode(text, false, false));
+            }
+        });
+    }
     gp.first_user = rendered.first_user.map(|c| echo.map_pos(c));
     gp.msg_starts = rendered
         .msg_starts
@@ -4273,4 +4286,46 @@ mod v055_idle_tool_call_tests {
             .iter()
             .all(|m| *m == FastMode::Strict));
     }
+}
+
+fn repo_spans(messages: &Json, mut ingest: impl FnMut(&str)) {
+    for msg in messages.as_array().into_iter().flatten() {
+        let tool =
+            matches!(msg["role"].as_str(), Some("tool" | "function")) || msg["name"] == "read_file";
+        let mut content = |text: &str, is_tool: bool| {
+            if is_tool {
+                ingest(text)
+            } else {
+                for block in text.split("```").skip(1).step_by(2) {
+                    ingest(block.split_once('\n').map_or(block, |(_, body)| body));
+                }
+            }
+        };
+        if let Some(text) = msg["content"].as_str() {
+            content(text, tool)
+        }
+        if let Some(parts) = msg["content"].as_array() {
+            for part in parts {
+                if let Some(text) = part["text"].as_str().or_else(|| part["content"].as_str()) {
+                    content(text, tool || part["type"] == "tool_result");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn repo_spans_respect_tools_and_fences() {
+    let mut spans = Vec::new();
+    repo_spans(
+        &json!([
+        {"role":"user","content":"prose"},
+        {"role":"tool","content":"first"},
+        {"name":"read_file","content":"second"},
+        {"role":"user","content":[{"type":"tool_result","content":"third"}]},
+        {"role":"assistant","content":"before ```rust\ncode\n``` after"}
+        ]),
+        |text| spans.push(text.to_owned()),
+    );
+    assert_eq!(spans, ["first", "second", "third", "code\n"]);
 }

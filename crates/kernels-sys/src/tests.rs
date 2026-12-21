@@ -4112,3 +4112,38 @@ fn minicpm5_norm_bench() {
         assert_eq!(q, dst);
     }
 }
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn pld_peaks_preserve_probability_bits() {
+    let scores = [1., 4., 2., 3., 5., 8., 0., 0.];
+    let (mut wp, mut dp) = ([0.; 8], [0.; 8]);
+    let (mut plain, mut tapped) = ([0; 8], [0; 8]);
+    let mut peaks = [-1; 3];
+    // SAFETY: both rows and scratch buffers contain eight elements, peaks holds three indices.
+    unsafe {
+        ffi::oxe_attn_softmax_row_f16(
+            scores.as_ptr(),
+            5,
+            8,
+            0.5,
+            wp.as_mut_ptr(),
+            dp.as_mut_ptr(),
+            plain.as_mut_ptr(),
+            8,
+        );
+        ffi::oxe_attn_softmax_row_f16_peaks(
+            scores.as_ptr(),
+            5,
+            8,
+            0.5,
+            wp.as_mut_ptr(),
+            dp.as_mut_ptr(),
+            tapped.as_mut_ptr(),
+            8,
+            peaks.as_mut_ptr(),
+        );
+    }
+    assert_eq!(peaks, [4, 1, 3]);
+    assert_eq!(plain, tapped);
+}

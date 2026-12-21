@@ -1,4 +1,4 @@
-//! Synchronous, borrowed Metal views with per-matrix no-copy registrations.
+//! Scoped, borrowed Metal views with per-matrix no-copy registrations.
 pub(crate) mod dsa;
 use crate::{
     oxmx4z::{Record, TABLE},
@@ -61,6 +61,13 @@ unsafe extern "C" {
     fn nemo_metal_map(ptr: *const u8, n: usize) -> usize;
     fn nemo_metal_unmap(handle: usize);
     fn nemo_metal_init(verbose: bool, trellis: bool, sparse_w2: bool) -> bool;
+    fn nemo_metal_submit(runs: *const Run, count: usize) -> *mut c_void;
+    fn nemo_metal_complete(
+        ticket: *mut c_void,
+        runs: *const Run,
+        count: usize,
+        interval: *mut f64,
+    ) -> bool;
     fn nemo_metal_run(runs: *const Run, count: usize) -> bool;
 }
 
@@ -168,6 +175,13 @@ pub(crate) struct Layer<'a> {
 // All inputs must be available before submission. Autoregressive graph
 // layers with intervening CPU dependencies still use the single-layer call.
 pub(crate) fn moe_sweep(layers: &[Layer<'_>]) -> Option<Vec<Batch>> {
+    scoped_sweep(layers, None)
+}
+
+pub(crate) fn scoped_sweep(
+    layers: &[Layer<'_>],
+    overlap: Option<&mut dyn FnMut()>,
+) -> Option<Vec<Batch>> {
     backend()?;
     if !(1..=28).contains(&layers.len()) {
         return None;
@@ -223,7 +237,48 @@ pub(crate) fn moe_sweep(layers: &[Layer<'_>]) -> Option<Vec<Batch>> {
     }
     // SAFETY: validated each shape and kept all backing allocations alive
     // through the synchronized submission, with distinct writable outputs.
-    if !unsafe { nemo_metal_run(runs.as_ptr(), runs.len()) } {
+    let ok = if let Some(work) = overlap {
+        // Private guard cannot escape this scope. Join even on panic, before
+        // storage, runs, or the caller's borrowed expert images can drop.
+        struct Join<'a>(
+            ptr::NonNull<c_void>,
+            &'a [Run],
+            &'a mut bool,
+            Option<&'a mut [f64; 2]>,
+        );
+        impl Drop for Join<'_> {
+            fn drop(&mut self) {
+                let times = self.3.as_mut().map_or(ptr::null_mut(), |p| p.as_mut_ptr());
+                // SAFETY: unique ticket, still-live runs and optional pair of timestamps.
+                *self.2 = unsafe {
+                    nemo_metal_complete(self.0.as_ptr(), self.1.as_ptr(), self.1.len(), times)
+                };
+            }
+        }
+        // SAFETY: all validated buffers remain borrowed until guard drop.
+        let ticket = ptr::NonNull::new(unsafe { nemo_metal_submit(runs.as_ptr(), runs.len()) })?;
+        let mut completed = false;
+        #[cfg(test)]
+        let mut gpu = [0.; 2];
+        #[cfg(test)]
+        let times = Some(&mut gpu);
+        #[cfg(not(test))]
+        let times = None;
+        let guard = Join(ticket, &runs, &mut completed, times);
+        #[cfg(test)]
+        let start = tests::uptime();
+        work();
+        #[cfg(test)]
+        let end = tests::uptime();
+        drop(guard);
+        #[cfg(test)]
+        tests::record_overlap(start, end, gpu);
+        completed
+    } else {
+        // SAFETY: same lifetimes, with the join inside the native call.
+        unsafe { nemo_metal_run(runs.as_ptr(), runs.len()) }
+    };
+    if !ok {
         return None;
     }
     #[cfg(test)]

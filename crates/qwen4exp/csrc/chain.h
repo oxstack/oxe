@@ -53,7 +53,7 @@ struct StepIn {
     const int32_t *parents;
     MetalPle *table;
     const int32_t *pleRows;
-    bool forceOwnedKv, auditHead, earlyHead;
+    bool forceOwnedKv, auditHead, certHead, earlyHead;
     unsigned sampleK;
     bool isolate;
     ChatHead *chats;
@@ -63,8 +63,10 @@ struct StepOut {
     const int32_t *winners;
     uint32_t evaluated;
     const uint32_t *hits;
+    const float *second;
 };
 bool fg_metal_step(MetalStep *&,RecurrentLayer *,const PleView &,const StepIn &,StepOut &,bool &submitted);
+bool fg_step_copy_head(MetalStep *, unsigned, float *);
 void fg_step_free(MetalStep *);
 void fg_step_compact(MetalStep *,const int32_t *,unsigned);
 void fg_step_accept(MetalStep *,unsigned);

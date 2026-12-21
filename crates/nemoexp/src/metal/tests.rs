@@ -1,6 +1,29 @@
 use super::*;
 use crate::{mxfp4, oxmx4z::tests::fixture};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Instant;
+
+pub(crate) static OVERLAP_NS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static OVERLAP_CALLS: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn uptime() -> f64 {
+    let mut t = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: writable timespec on the Metal GPU timestamp timebase.
+    assert_eq!(
+        unsafe { libc::clock_gettime(libc::CLOCK_UPTIME_RAW, &mut t) },
+        0
+    );
+    t.tv_sec as f64 + t.tv_nsec as f64 * 1e-9
+}
+
+pub(super) fn record_overlap(start: f64, end: f64, gpu: [f64; 2]) {
+    let seconds = (end.min(gpu[1]) - start.max(gpu[0])).max(0.);
+    OVERLAP_NS.fetch_add((seconds * 1e9) as u64, Relaxed);
+    OVERLAP_CALLS.fetch_add(1, Relaxed);
+}
 
 pub(crate) fn metrics(label: &str, a: &[Row], b: &[Row]) -> (f32, u32, f64) {
     assert_eq!(a.len(), b.len());

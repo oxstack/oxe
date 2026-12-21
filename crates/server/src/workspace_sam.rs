@@ -804,6 +804,7 @@ struct ScopeEntry {
     hint_hash: String,
     last_used: u64,
     sam: CompactSam,
+    repo: Option<Box<CompactSam>>,
 }
 
 struct WorkspaceSamInner {
@@ -873,6 +874,27 @@ impl WorkspaceSamStore {
 
     /// Append tokens to `key`'s [`CompactSam`], inserting [`TURN_SENTINEL`] iff `new_turn` is true.
     pub fn observe_stream(&self, key: &WorkspaceSamKey, tokens: &[u32], new_turn: bool) {
+        self.observe_index(key, tokens, new_turn, false);
+    }
+
+    pub fn observe_repo(&self, key: &WorkspaceSamKey, tokens: &[u32]) {
+        self.observe_index(key, tokens, true, true);
+    }
+
+    fn observe_index(&self, key: &WorkspaceSamKey, tokens: &[u32], new_turn: bool, repo: bool) {
+        fn append(entry: &mut ScopeEntry, tokens: &[u32], new_turn: bool, repo: bool) {
+            if repo {
+                let index = entry
+                    .repo
+                    .get_or_insert_with(|| Box::new(CompactSam::new(256 * 1024)));
+                // A replayed chat often ends with the same tool result.
+                if !index.tokens.ends_with(tokens) {
+                    index.observe_tokens(tokens)
+                }
+            } else {
+                entry.sam.observe_stream(tokens, new_turn)
+            }
+        }
         if !self.enabled || tokens.is_empty() {
             return;
         }
@@ -881,7 +903,7 @@ impl WorkspaceSamStore {
         let tick = inner.tick;
         if let Some(entry) = inner.entries.iter_mut().find(|e| &e.key == key) {
             entry.last_used = tick;
-            entry.sam.observe_stream(tokens, new_turn);
+            append(entry, tokens, new_turn, repo);
             return;
         }
         if inner.entries.len() >= self.max_scopes {
@@ -894,16 +916,18 @@ impl WorkspaceSamStore {
                 inner.entries.swap_remove(evict_idx);
             }
         }
-        let mut sam = CompactSam::new(self.max_tokens_per_scope);
-        sam.observe_stream(tokens, new_turn);
+        let sam = CompactSam::new(self.max_tokens_per_scope);
         let hint_hash = crate::state_store::hint_hash(&key.scope_key);
-        inner.entries.push(ScopeEntry {
+        let mut entry = ScopeEntry {
+            repo: None,
             prior: None,
             key: key.clone(),
             hint_hash,
             last_used: tick,
             sam,
-        });
+        };
+        append(&mut entry, tokens, new_turn, repo);
+        inner.entries.push(entry);
     }
 
     /// Query `key`'s [`CompactSam`] for a verbatim continuation (`min_avail = 1`).
@@ -943,6 +967,9 @@ impl WorkspaceSamStore {
         entry
             .sam
             .try_draft_min_avail(anchor, min_match, min_avail, max_len, out)
+            || entry.repo.as_ref().is_some_and(|r| {
+                r.try_draft_min_avail(anchor, min_match.max(4), min_avail, max_len, out)
+            })
     }
 
     /// Query up to `max_branches` distinct cross-turn continuation chains for hybrid tree grafting.
@@ -964,9 +991,30 @@ impl WorkspaceSamStore {
             return Vec::new();
         };
         entry.last_used = tick;
-        entry
-            .sam
-            .query_tree_branches(tail_tokens, min_match, max_branches, max_depth)
+        let mut branches =
+            entry
+                .sam
+                .query_tree_branches(tail_tokens, min_match, max_branches, max_depth);
+        if let Some(repo) = &entry.repo {
+            branches.extend(repo.query_tree_branches(
+                tail_tokens,
+                min_match.max(4),
+                max_branches,
+                max_depth,
+            ));
+            branches.sort_by_key(|b| std::cmp::Reverse(b.0));
+            let mut seen = Vec::new();
+            branches.retain(|(_, b)| {
+                if seen.contains(&b[0]) {
+                    false
+                } else {
+                    seen.push(b[0]);
+                    true
+                }
+            });
+            branches.truncate(max_branches);
+        }
+        branches
     }
 
     /// Purge all entries matching an exact `scope_key` (across all API keys).
@@ -1012,7 +1060,11 @@ impl WorkspaceSamStore {
             .unwrap_or_else(|p| p.into_inner())
             .entries
             .iter()
-            .map(|e| e.sam.estimated_bytes() + e.prior.as_ref().map_or(0, |s| s.len() * 4))
+            .map(|e| {
+                e.sam.estimated_bytes()
+                    + e.repo.as_ref().map_or(0, |r| r.estimated_bytes())
+                    + e.prior.as_ref().map_or(0, |s| s.len() * 4)
+            })
             .sum()
     }
 }
@@ -1558,4 +1610,26 @@ mod tests {
         assert_eq!(srv.workspace_sam.scope_count(), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+#[test]
+fn repo_multi_file_and_purge() {
+    let store = WorkspaceSamStore::new();
+    let key = WorkspaceSamKey::new(0, "edit");
+    for base in [10, 100] {
+        store.observe_repo(&key, &(base..base + 16).collect::<Vec<_>>());
+    }
+    for base in [10, 100] {
+        let tail = (base..base + 6).collect::<Vec<_>>();
+        let expected = (base + 6..base + 16).collect::<Vec<_>>();
+        assert_eq!(
+            store.query_tree_branches(&key, &tail, 6, 1, 32),
+            vec![(6, expected)]
+        );
+        assert!(store
+            .query_tree_branches(&WorkspaceSamKey::new(1, "edit"), &tail, 6, 1, 32)
+            .is_empty());
+    }
+    assert_eq!(store.purge_scope_key("edit"), 1);
+    assert_eq!(store.scope_count(), 0);
 }
