@@ -578,6 +578,8 @@ pub struct EngineConfig {
 /// `FastModeV2Config::strict()` (default) sets every lever to zero/false (100% bit-exact strict).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct FastModeV2Config {
+    /// Permit the optional planar sidecar only in the fast preset.
+    pub allow_oxq3p: bool,
     /// Base logit margin delta for Gap12-adaptive relaxed speculative acceptance (`0.0` = strict).
     pub relax_delta: f32,
     /// Logit gap threshold (`pred_val - second_val >= gap_lock`) above which target tokens lock
@@ -616,6 +618,7 @@ impl FastModeV2Config {
     /// 100% strictly-lossless configuration (every fast lever disabled).
     pub const fn strict() -> Self {
         Self {
+            allow_oxq3p: false,
             relax_delta: 0.0,
             gap_lock: 0.0,
             moe_prune_tau: 0.0,
@@ -637,6 +640,7 @@ impl FastModeV2Config {
     /// Near-lossless `:fast` preset (2x-4x decode speedup, 0 B extra model RAM).
     pub const fn fast() -> Self {
         Self {
+            allow_oxq3p: true,
             relax_delta: 0.25,
             gap_lock: 2.0,
             moe_prune_tau: 0.035,
@@ -658,6 +662,7 @@ impl FastModeV2Config {
     /// Aggressive `:turbo` preset (4x-10x decode speedup, 0 B extra model RAM).
     pub const fn turbo() -> Self {
         Self {
+            allow_oxq3p: false,
             relax_delta: 0.45,
             gap_lock: 2.5,
             moe_prune_tau: 0.045,
@@ -1601,6 +1606,9 @@ pub struct Engine<'a> {
     cluster_local: bool,
     cluster_steal: Option<bool>,
     cpm5_expert: bool,
+    planar: Option<crate::weights::expert_arena::Planar>,
+    planar_active: bool,
+    expert_arena: Option<crate::weights::expert_arena::ExpertArena>,
     #[cfg(test)]
     cpm5_dispatch: [AtomicUsize; 2],
     cpm5_norm: bool,
@@ -2322,6 +2330,9 @@ impl<'a> Engine<'a> {
         if self.f32_reference.is_some() {
             return Err("f32 reference cannot offload to NPU".into());
         }
+        if self.expert_arena.is_some() || self.planar.is_some() {
+            return Err("NPU prefill is incompatible with alternate CPU expert layouts".into());
+        }
         if self.npu_prefill.is_some() {
             return Err("npu prefill: already prepared".into());
         }
@@ -2339,6 +2350,8 @@ impl<'a> Engine<'a> {
     #[cfg(feature = "f32-reference")]
     pub fn enable_f32_reference(&mut self, g: gguf::Gguf, source_sha: &str) -> Result<(), String> {
         if self.f32_reference.is_some()
+            || self.expert_arena.is_some()
+            || self.planar.is_some()
             || self.pos.load(Relaxed) != 0
             || self.mtp.is_some()
             || self.kv.any8()
@@ -2481,6 +2494,9 @@ impl<'a> Engine<'a> {
             && d.ff_exp == 512
             && d.n_expert_used == 16
             && d.n_expert == 160;
+        let cpm5_expert = cpm5
+            && kernels_sys::minicpm5::expert_supported()
+            && std::env::var("OXE_CPM5_MEGAKERNEL").as_deref() != Ok("off");
         let dec_nt = plan.nthreads;
         let n_ctx = validate_n_ctx(cfg.n_ctx, d.n_ctx_train)?;
         let hd = d.head_dim;
@@ -2762,9 +2778,25 @@ impl<'a> Engine<'a> {
             },
             #[cfg(test)]
             cpm5_dispatch: Default::default(),
-            cpm5_expert: cpm5
-                && kernels_sys::minicpm5::expert_supported()
-                && std::env::var("OXE_CPM5_MEGAKERNEL").as_deref() != Ok("off"),
+            planar: None,
+            planar_active: false,
+            expert_arena: if cfg!(target_os = "linux")
+                && cpm5
+                && std::env::var("OXE_EXPERT_THP_ARENA").as_deref() == Ok("on")
+            {
+                if !cpm5_expert
+                    || !moe_fused_default()
+                    || cfg.trace
+                    || dec_vl_default() & VL_MV == 0
+                    || std::env::var("OXE_EXACT_DELTA").as_deref() == Ok("1")
+                {
+                    return Err("THP arena requires native fused experts".into());
+                }
+                Some(crate::weights::expert_arena::ExpertArena::load(plan, ws)?)
+            } else {
+                None
+            },
+            cpm5_expert,
             cpm5_norm: cpm5
                 && kernels_sys::minicpm5::supported()
                 && std::env::var("OXE_CPM5_FUSED_NORM").as_deref() != Ok("off"),
@@ -2987,6 +3019,50 @@ impl<'a> Engine<'a> {
             };
         self.fast_max_mid_chunks = cfg.fast_max_mid_chunks;
         self.fast_vocab_cap = cfg.fast_vocab_cap;
+        // Mode changes happen outside worker runs. Keep the read-only mapping
+        // across requests but detach it before strict prompt or replay work.
+        self.planar_active = false;
+        if cfg.allow_oxq3p && self.is_fast_mode() && self.plan.desc.arch == "minicpm5_moe" {
+            if self.planar.is_none() {
+                if let Some(path) = std::env::var_os("OXE_CPM5_OXQ3P_PATH") {
+                    if !self.cpm5_expert
+                        || !self.moe_fused
+                        || self.trace.is_some()
+                        || self.exact_delta
+                        || self.dec_vl & VL_MV == 0
+                        || !self.native_cpu_experts()
+                    {
+                        eprintln!("OXQ3P disabled: native MiniCPM5 experts unavailable");
+                        return;
+                    }
+                    match crate::weights::expert_arena::Planar::open(
+                        path.as_ref(),
+                        self.plan,
+                        self.ws,
+                    ) {
+                        Ok(store) => self.planar = Some(store),
+                        Err(e) => eprintln!("OXQ3P disabled: {e}"),
+                    }
+                }
+            }
+            self.planar_active = self.planar.is_some();
+        }
+    }
+
+    fn native_cpu_experts(&self) -> bool {
+        #[cfg(feature = "npu-prefill")]
+        if self.npu_prefill.is_some() {
+            return false;
+        }
+        #[cfg(feature = "f32-reference")]
+        if self.f32_reference.is_some() {
+            return false;
+        }
+        true
+    }
+
+    pub fn oxq3p_active(&self) -> bool {
+        self.planar_active
     }
 
     /// Attach or clear a calibrated [`long_ctx::DuoAttentionMask`] (active ONLY in `:fast` /
@@ -12103,20 +12179,21 @@ impl<'a> Engine<'a> {
             && wu.layout == wg.layout
             && ag[..nu] == au[..nu];
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        let projected = panels && nu > 1 && kernels_sys::metal::forced() && {
-            // SAFETY: panel checks establish packed 512x2048 matrices.
-            // Each routed lane owns distinct gate/up scratch.
-            unsafe {
-                kernels_sys::metal::expert_pair(
-                    wg.qtype(),
-                    wg.rows_ptr(e, 0),
-                    wu.rows_ptr(e, 0),
-                    &ag[..nu],
-                    &og[..nu],
-                    &ou[..nu],
-                )
-            }
-        };
+        let projected =
+            !self.planar_active && panels && nu > 1 && kernels_sys::metal::forced() && {
+                // SAFETY: panel checks establish packed 512x2048 matrices.
+                // Each routed lane owns distinct gate/up scratch.
+                unsafe {
+                    kernels_sys::metal::expert_pair(
+                        wg.qtype(),
+                        wg.rows_ptr(e, 0),
+                        wu.rows_ptr(e, 0),
+                        &ag[..nu],
+                        &og[..nu],
+                        &ou[..nu],
+                    )
+                }
+            };
         #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
         let projected = false;
         let native = self.cpm5_expert
@@ -12134,6 +12211,75 @@ impl<'a> Engine<'a> {
         let mut od = [std::ptr::null_mut(); WIDTH];
         for (i, &(ln, j)) in users.iter().enumerate() {
             od[i] = self.scratch.epart.ptr_at(ln, j * ne);
+        }
+        if self.planar_active && tss.len() <= 16 {
+            if self.cfg.profile {
+                prof_add(&PROF_BYTES, (3 * kernels_sys::oxq3p::MATRIX) as u64);
+            }
+            assert!(native && self.is_fast_mode());
+            let [gate, up, down] = self.planar.as_ref().unwrap().expert(l, e);
+            // SAFETY: fixed-size projections, native Q8_K inputs, distinct
+            // worker-owned 512-float gate and up rows.
+            unsafe {
+                kernels_sys::oxq3p::project(gate, ne, &ag[..nu], &og[..nu]);
+                kernels_sys::oxq3p::project(up, ne, &au[..nu], &ou[..nu]);
+            }
+            let mut ad = [std::ptr::null(); 16];
+            for (i, &(ln, _)) in users.iter().enumerate() {
+                let ts = &mut tss[ln];
+                assert!(kernels_sys::wave5::gate(
+                    &ts.g[..ff_exp],
+                    &ts.u[..ff_exp],
+                    &mut ts.moe_hq[..hq_bytes],
+                    &mut ts.moe_h
+                ));
+                ad[i] = ts.moe_hq.as_ptr();
+            }
+            // SAFETY: freshly packed pairs of Q8_K blocks, separate output slots.
+            unsafe {
+                kernels_sys::oxq3p::project(down, ff_exp, &ad[..nu], &od[..nu]);
+            }
+            return;
+        }
+        if let Some(arena) = self.expert_arena.as_ref().filter(|_| tss.len() <= 16) {
+            use crate::weights::expert_arena::PANEL;
+            assert!(native && wg.qtype() == QType::Q4K);
+            let slot = arena.slot(l, e);
+            let mut dst = [std::ptr::null_mut(); 16];
+            for p in 0..2 {
+                for (i, &(ln, _)) in users.iter().enumerate() {
+                    dst[i] = tss[ln].moe_hq[p * 292..(p + 1) * 292].as_mut_ptr();
+                }
+                // SAFETY: validated paired panels, distinct per-user tiles and Q8_K blocks.
+                assert!(unsafe {
+                    kernels_sys::wave10::packed::<256>(
+                        QType::Q4K,
+                        slot[2 * p * PANEL..].as_ptr(),
+                        slot[(2 * p + 1) * PANEL..].as_ptr(),
+                        &ag[..nu],
+                        &og[..nu],
+                        &ou[..nu],
+                        &dst[..nu],
+                    )
+                });
+            }
+            let mut ad = [std::ptr::null(); 16];
+            for (i, &(ln, _)) in users.iter().enumerate() {
+                ad[i] = tss[ln].moe_hq.as_ptr();
+            }
+            // SAFETY: both blocks initialized above, complete down panel, distinct output slots.
+            assert!(unsafe {
+                kernels_sys::minicpm5::down(
+                    wd.qtype(),
+                    slot[4 * PANEL..].as_ptr(),
+                    &ad[..nu],
+                    &od[..nu],
+                )
+            });
+            self.prof_w(&wg, ff_exp);
+            self.prof_w(&wu, ff_exp);
+            self.prof_w(&wd, ne);
+            return;
         }
         if native && wg.qtype() == QType::Q4K && nu <= 2 {
             // SAFETY: complete packed matrices and distinct routed slots above.
@@ -14978,12 +15124,22 @@ mod w4c_oryon_tests {
                 engine.logits().to_vec()
             })
             .collect();
-        for (expert, norm, cluster) in [
-            (true, false, false),
-            (false, true, false),
-            (false, false, true),
-            (true, true, true),
+        for (expert, norm, cluster, arena) in [
+            (true, false, false, false),
+            (false, true, false, false),
+            (false, false, true, false),
+            (true, true, true, false),
+            (true, true, true, true),
         ] {
+            if arena {
+                let slots = crate::weights::expert_arena::ExpertArena::load(&plan, &ws).unwrap();
+                for layer in [1, 2] {
+                    for e in 0..160 {
+                        assert_eq!(slots.slot(layer, e).as_ptr().align_offset(2 << 20), 0);
+                    }
+                }
+                engine.expert_arena = Some(slots);
+            }
             engine.cpm5_expert = expert;
             engine.cpm5_norm = norm;
             engine.cluster_local = cluster;

@@ -59,6 +59,28 @@ pub unsafe fn expert<const ROWS: usize>(
     u: &[*mut f32],
     dst: &[*mut u8],
 ) -> bool {
+    if matches!(
+        (ty, ROWS, acts.len()),
+        (QType::Q4K, 256, 1) | (QType::Q6K, 512, 8)
+    ) {
+        return false;
+    }
+    // SAFETY: same panel contract.
+    unsafe { packed::<ROWS>(ty, gate, up, acts, g, u, dst) }
+}
+
+/// Force the native leaf even for a single 256-row Q4 panel.
+/// # Safety
+/// See [expert].
+pub unsafe fn packed<const ROWS: usize>(
+    ty: QType,
+    gate: *const u8,
+    up: *const u8,
+    acts: &[*const u8],
+    g: &[*mut f32],
+    u: &[*mut f32],
+    dst: &[*mut u8],
+) -> bool {
     #[cfg(draft_asm)]
     {
         let m = acts.len();
@@ -70,12 +92,6 @@ pub unsafe fn expert<const ROWS: usize>(
             || !crate::fused::enabled()
             || !crate::split_quant_supported()
         {
-            return false;
-        }
-        // The Rust lane baseline won one regime for each of these
-        // shapes. Resident graph batches compare against repeated Wave 9
-        // singletons instead. See ARM64-WAVE10-FUSED-QUANT.md.
-        if matches!((ty, ROWS, m), (QType::Q4K, 256, 1) | (QType::Q6K, 512, 8)) {
             return false;
         }
         let code = match ty {
