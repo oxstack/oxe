@@ -32,6 +32,7 @@ for obj in "$tmp"/old*.o; do
     nm -g --defined-only "$obj" | awk 'NF==3 {print $3,"ref_"$3}' >"$tmp/symbols"
     objcopy --redefine-syms="$tmp/symbols" "$obj"
 done
+gcc "${flags[@]}" -c "$k/oxe_wide_q5k.S" -o "$tmp/q5.o"
 gcc "${flags[@]}" -c "$k/oxe_wave11_prefill.S" -o "$tmp/tiles.o"
 gcc "${flags[@]}" -c "$q/wave11_prefill.S" -o "$tmp/expert.o"
 gcc "${flags[@]}" -DFG_WAVE8 -c "$q/wave11_prefill.S" -o "$tmp/value.o"

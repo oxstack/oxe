@@ -24,10 +24,11 @@ build_shim() {
 }
 build_shim "$d/$src" ref "${defs[@]}"
 build_shim "$src" new "${asm[@]}" -DKERNELS_SYS_WAVE12
+gcc "$arch" -c "$src/oxe_wide_q5k.S" -o "$d/q5.o"
 gcc "$arch" -c "$src/oxe_wave12_decode.S" -o "$d/decode.o"
 # Bind each shim to its own assembly before hiding the new copy's other
 # symbols. Both timed calls include the real activation setup and tails.
-ld -r "$d/new.o" "$d/new-asm.o" "$d/decode.o" -o "$d/combined.o"
+ld -r "$d/new.o" "$d/new-asm.o" "$d/decode.o" "$d/q5.o" -o "$d/combined.o"
 objcopy --redefine-sym oxe_vl_q4k_1lane=trial_q4 --keep-global-symbol=trial_q4 \
         --redefine-sym oxe_vl_q6k_1lane=trial_q6 --keep-global-symbol=trial_q6 \
         --redefine-sym oxe_vl_q80_1lane=trial_q8 --keep-global-symbol=trial_q8 \

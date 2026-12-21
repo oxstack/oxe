@@ -1411,7 +1411,10 @@ pub unsafe fn gemv_q4k_lanes_raw(
     acts: &[*const u8],
     nc: usize,
 ) -> bool {
-    debug_assert!(outs.len() == acts.len() && nc % QType::Q4K.nr() == 0 && k % QK_K == 0);
+    if nc % 8 != 0 {
+        return gemv_lanes_raw(QType::Q4K, k, outs, w, acts, nc);
+    }
+    debug_assert!(outs.len() == acts.len() && k % QK_K == 0);
     let nl = outs.len();
     #[cfg(draft_asm)]
     if nl == 1 && wave6_decode(QType::Q4K, k, outs[0], w, acts[0], nc) {
@@ -1445,7 +1448,10 @@ pub unsafe fn gemv_q5k_lanes_raw(
     acts: &[*const u8],
     nc: usize,
 ) -> bool {
-    debug_assert!(outs.len() == acts.len() && nc % QType::Q5K.nr() == 0 && k % QK_K == 0);
+    if nc % 8 != 0 {
+        return gemv_lanes_raw(QType::Q5K, k, outs, w, acts, nc);
+    }
+    debug_assert!(outs.len() == acts.len() && k % QK_K == 0);
     let nl = outs.len();
     if !(1..=VL_Q5K_MAX_LANES).contains(&nl) || nc == 0 {
         return false;
@@ -1475,7 +1481,10 @@ pub unsafe fn gemv_q6k_lanes_raw(
     acts: &[*const u8],
     nc: usize,
 ) -> bool {
-    debug_assert!(outs.len() == acts.len() && nc % QType::Q6K.nr() == 0 && k % QK_K == 0);
+    if nc % 8 != 0 {
+        return gemv_lanes_raw(QType::Q6K, k, outs, w, acts, nc);
+    }
+    debug_assert!(outs.len() == acts.len() && k % QK_K == 0);
     let nl = outs.len();
     if !(1..=VL_Q6K_MAX_LANES).contains(&nl) || nc == 0 {
         return false;
@@ -1524,6 +1533,42 @@ pub unsafe fn gemv_q80_lanes_raw(
     ) != 0
 }
 
+// The packed matrix includes a complete last group, while callers can
+// request any number of output rows. Keep scratch out of the aligned path.
+#[inline(never)]
+unsafe fn gemv_partial_group(
+    ty: QType,
+    k: usize,
+    outs: &[*mut f32],
+    w: *const u8,
+    acts: &[*const u8],
+    nc: usize,
+) -> bool {
+    let rows = nc / 8 * 8;
+    let mut scratch = [[0.0; 8]; 16];
+    let mut dst = [std::ptr::null_mut(); 16];
+    for (slot, row) in dst.iter_mut().zip(&mut scratch) {
+        *slot = row.as_mut_ptr();
+    }
+    // SAFETY: the caller provides ceil(nc/8) packed groups. The offset
+    // selects the last one, and only its live rows reach the outputs.
+    unsafe {
+        if rows != 0 && !gemv_lanes_raw(ty, k, outs, w, acts, rows) {
+            return false;
+        }
+        let last = w.add(rows * ty.row_bytes(k));
+        for (o, a) in outs.chunks(16).zip(acts.chunks(16)) {
+            if !gemv_lanes_raw(ty, k, &dst[..o.len()], last, a, 8) {
+                return false;
+            }
+            for (&out, src) in o.iter().zip(&scratch) {
+                std::ptr::copy_nonoverlapping(src.as_ptr(), out.add(rows), nc - rows);
+            }
+        }
+    }
+    true
+}
+
 /// Verify-lane GEMV (csrc/oxe_vl.inc, OD-6b): `outs[l][0..nc) = W . acts[l]` for `1..=128` lanes
 /// over the same weight rows. The rows are read and unpacked once per tile and dotted with the lanes in
 /// pairs (SMMLA). Bitwise equal to [`gemv_raw`] called once per lane (unit test `vl_gemv_bitwise`).
@@ -1533,7 +1578,8 @@ pub unsafe fn gemv_q80_lanes_raw(
 /// # Safety
 /// As [`gemv_raw`] for every lane: `w` at `nc` rows of `k` weights, every `acts[l]` at
 /// `ty.act().bytes(k)` readable bytes, every `outs[l]` at `nc` writable floats (lanes must not
-/// overlap); `outs.len() == acts.len()`.
+/// overlap); `outs.len() == acts.len()`. For Q4_K, Q5_K and Q6_K, partial
+/// output groups require weights padded to the next multiple of eight rows.
 #[inline]
 #[expect(clippy::manual_is_multiple_of)]
 pub unsafe fn gemv_lanes_raw(
@@ -1544,8 +1590,20 @@ pub unsafe fn gemv_lanes_raw(
     acts: &[*const u8],
     nc: usize,
 ) -> bool {
-    debug_assert!(outs.len() == acts.len() && nc % ty.nr() == 0 && k % ty.qk() == 0);
     let nl = outs.len();
+    if !matches!(nl, 1..=VL_PANEL_MAX_LANES)
+        || nl != acts.len()
+        || nc == 0
+        || nc > c_int::MAX as usize
+        || k > c_int::MAX as usize
+        || k % ty.qk() != 0
+    {
+        return false;
+    }
+    if nc % 8 != 0 && matches!(ty, QType::Q4K | QType::Q5K | QType::Q6K) {
+        return gemv_partial_group(ty, k, outs, w, acts, nc);
+    }
+    debug_assert!(nc % ty.nr() == 0 && k % ty.qk() == 0);
     #[cfg(draft_asm)]
     if nl == 1 && wave6_decode(ty, k, outs[0], w, acts[0], nc) {
         return true;

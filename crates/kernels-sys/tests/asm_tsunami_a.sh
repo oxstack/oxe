@@ -26,6 +26,7 @@ case ${1:-} in
     *) echo "usage: $0 native|cross" >&2; exit 2 ;;
 esac
 
+"${gcc[@]}" "${flags[@]}" -c "$k/csrc/oxe_wide_q5k.S" -o "$d/q5.o"
 "${gcc[@]}" "${flags[@]}" -c "$k/tests/asm_tsunami_a.cpp" -o "$d/test.o"
 for cc in "${compilers[@]}"; do
     cxx=("${gcc[@]}")
@@ -35,7 +36,7 @@ for cc in "${compilers[@]}"; do
         if [[ $mode == on ]]; then defs=(-DKERNELS_SYS_Q4K_ASM -DKERNELS_SYS_Q6K_ASM); fi
         b=$d/$cc-$mode
         "${cxx[@]}" "${flags[@]}" "${defs[@]}" -c "$k/csrc/oxe_shim.cpp" -o "$b.o"
-        "${gcc[@]}" -static "$d/test.o" "$b.o" -o "$b"
+        "${gcc[@]}" -static "$d/test.o" "$b.o" "$d/q5.o" -o "$b"
         for t in 3 5 80; do
             "${runner[@]}" "$b" "$t" >"$b.$t"
             bytes=835584

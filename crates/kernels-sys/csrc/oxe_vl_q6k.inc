@@ -46,6 +46,9 @@ static const bool apple_q6 = [] {
 #endif
 OXE_VL_INLINE void oxe_vl_q6k_1lane_impl(int n, float * s, const void * w, const void * x, int nc) {
 #ifdef KERNELS_SYS_WAVE14
+#ifdef KERNELS_SYS_REQUIRE_WIDE
+    if (!oxe_w6_split_quant()) __builtin_trap();
+#endif
     if (!oxe_w6_split_quant()) return ggml_gemv_q6_K_8x8_q8_K(n, s, 0, w, x, 1, nc);
     if (oxe_w14_slice(6, n, s, w, x, nc)) return;
     if (oxe_w14_dense(n, nc) || (n == 2048 && (nc == 151936 || nc == 248320)))
@@ -554,6 +557,18 @@ OXE_VL_INLINE void oxe_vl_q6k_run_wide_body(
             }
         }
     }
+#ifdef KERNELS_SYS_WIDE
+    if constexpr (USE_PRE) {
+        if (nb > 0 && nc >= 8 && oxe_w6_split_quant()) {
+            return oxe_wide_panel<block_q6_Kx8>(oxe_wide6[nl-2], vx, pre.x, pre.xd,
+                                                nullptr, nb, nc, s, nl, gu);
+        }
+    }
+#ifdef KERNELS_SYS_REQUIRE_WIDE
+    // Differential builds must reach the native leaf for every lane tile.
+    __builtin_trap();
+#endif
+#endif
     const int ng = nc / 8;
     const block_q6_Kx8 * w_base = (const block_q6_Kx8 *) vx;
     const size_t total_blocks = (size_t) ng * nb;

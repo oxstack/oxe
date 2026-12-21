@@ -134,6 +134,38 @@ OXE_VL_INLINE bool oxe_w14_dense(int k, int nc) {
 #endif
 
 #define OXE_VL_HAVE 1
+#if defined(KERNELS_SYS_REQUIRE_WIDE) && (!defined(KERNELS_SYS_WIDE) || !defined(KERNELS_SYS_Q4K_PAIR) || !defined(KERNELS_SYS_WAVE12) || !defined(KERNELS_SYS_Q4K_ASM) || !defined(KERNELS_SYS_Q6K_ASM))
+#error Missing native lane kernels
+#endif
+#ifdef KERNELS_SYS_WIDE
+using OxeWide = void(const void *, const void *, const void *, const void *, int, int, float *const *, int);
+extern "C" OxeWide oxe_wide4_2, oxe_wide4_3, oxe_wide4_4, oxe_wide4_5, oxe_wide4_6,
+    oxe_wide4_7, oxe_wide4_8;
+static constexpr OxeWide *oxe_wide4[] = {oxe_wide4_2, oxe_wide4_3, oxe_wide4_4, oxe_wide4_5, oxe_wide4_6,
+    oxe_wide4_7, oxe_wide4_8};
+extern "C" OxeWide oxe_wide6_2, oxe_wide6_3, oxe_wide6_4, oxe_wide6_5, oxe_wide6_6,
+    oxe_wide6_7, oxe_wide6_8, oxe_wide6_9, oxe_wide6_10, oxe_wide6_11,
+    oxe_wide6_12, oxe_wide6_13, oxe_wide6_14, oxe_wide6_15, oxe_wide6_16;
+static constexpr OxeWide *oxe_wide6[] = {oxe_wide6_2, oxe_wide6_3, oxe_wide6_4, oxe_wide6_5, oxe_wide6_6,
+    oxe_wide6_7, oxe_wide6_8, oxe_wide6_9, oxe_wide6_10, oxe_wide6_11,
+    oxe_wide6_12, oxe_wide6_13, oxe_wide6_14, oxe_wide6_15, oxe_wide6_16};
+
+// Reuse the same activation tile for both gate and up. The caller
+// provides two 256-row scratch panels per lane, reused after each fold.
+template<class Block>
+OXE_VL_INLINE void oxe_wide_panel(OxeWide *leaf, const void *vx, const void *x,
+                                  const void *d, const void *sums, int nb, int nc,
+                                  float *const *out, int nl, const OxeGateUp *gu) {
+    if (!gu) return leaf(vx, x, d, sums, nb, nc/8, out, nl);
+    for (int half = 0; half < gu->blocks; ++half) {
+        const size_t offset = size_t(half) * 32 * nb;
+        leaf(static_cast<const Block *>(vx) + offset, x, d, sums, nb, 32, out, nl);
+        leaf(static_cast<const Block *>(gu->up) + offset, x, d, sums, nb, 32, gu->tmp, nl);
+        oxe_gu_finish(*gu, half, out, nl);
+    }
+}
+#endif
+
 #if !defined(OXE_VL_ONLY) || OXE_VL_ONLY == 4
 #include "oxe_vl_q4k.inc"
 #define OXE_VL_HAVE_Q4K 1
@@ -160,10 +192,33 @@ extern "C" void oxe_cpm5_pair(const void *gate, const void *up, const void *cons
 #endif
 extern "C" void oxe_w10_lanes(int type, const void *gate, const void *up, const void *const *a,
                                float *const *g, float *const *u, void *const *dst, int m, int blocks) {
+    if (m < 1 || m > OXE_VL_TILE) return;
+#ifdef KERNELS_SYS_WIDE
+    if (m == 1) {
+        const OxeGateUp gu{blocks, up, u, dst};
+        const auto project = type == 4 ? oxe_vl_q4k_1lane_impl : oxe_vl_q6k_1lane_impl;
+        const size_t stride = 32 * 8 * (type == 4 ? sizeof(block_q4_Kx8) : sizeof(block_q6_Kx8));
+        for (int i = 0; i < blocks; ++i) {
+            project(2048, g[0], static_cast<const uint8_t *>(gate) + i * stride, a[0], 256);
+            project(2048, u[0], static_cast<const uint8_t *>(up) + i * stride, a[0], 256);
+            oxe_gu_finish(gu, i, g, m);
+        }
+        return;
+    }
+#endif
     static constexpr decltype(&oxe_gu_panel<1>) panels[] = {
         oxe_gu_panel<1>, oxe_gu_panel<2>, oxe_gu_panel<3>, oxe_gu_panel<4>,
         oxe_gu_panel<5>, oxe_gu_panel<6>, oxe_gu_panel<7>, oxe_gu_panel<8>
     };
+#if defined(KERNELS_SYS_WIDE) && defined(KERNELS_SYS_Q4K_PAIR)
+    if (type == 4 && m > 8) {
+        const int first = m == 9 ? 6 : 8;
+        panels[first/2-1](type, gate, a, g, first, {blocks, up, u, dst});
+        panels[(m-first-1)/2](type, gate, a+first, g+first, m-first,
+                              {blocks, up, u+first, dst+first});
+        return;
+    }
+#endif
     panels[(m-1)/2](type, gate, a, g, m, {blocks, up, u, dst});
 }
 #endif

@@ -11,6 +11,7 @@ flags=(-O3 -DNDEBUG -fno-fast-math -std=gnu++17 -ffunction-sections -fdata-secti
        "-march=${ARCH:-armv8.4-a+i8mm+dotprod+fp16}" -DKERNELS_SYS_Q4K_ASM -DKERNELS_SYS_Q6K_ASM)
 read -ra compiler <<< "${CXX:-g++}"
 read -ra runner <<< "${RUNNER:-}"
+"${compiler[@]}" "${flags[@]}" -c ../csrc/oxe_wide_q5k.S -o "$dir/q5.o"
 for variant in ref asm; do
     opts=()
     if [[ $variant == ref ]]; then opts=(-DNO_ASM_KERNELS); fi
@@ -23,7 +24,7 @@ for variant in ref asm; do
         "${compiler[@]}" "${flags[@]}" "${opts[@]}" -I"$u/src" -I"$u/src/ggml-cpu" -I"$u/include" \
             -c "$src" -o "$exe.$(basename "$src" .cpp).o"
     done
-    "${LINK:-${compiler[0]}}" -static -no-pie -Wl,--gc-sections "$exe.test.o" "$exe.shim.o" "$exe.oxe_ops.o" "$exe.vec.o" -o "$exe"
+    "${LINK:-${compiler[0]}}" -static -no-pie -Wl,--gc-sections "$exe.test.o" "$exe.shim.o" "$exe.oxe_ops.o" "$exe.vec.o" "$dir/q5.o" -o "$exe"
     "${OBJDUMP:-objdump}" -Cd "$exe" > "$exe.dump"
     "${runner[@]}" "$exe" > "$exe.bin"
 done

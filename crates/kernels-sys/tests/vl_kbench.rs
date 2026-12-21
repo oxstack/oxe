@@ -330,3 +330,78 @@ fn kbench_verify_lanes() {
         }
     }
 }
+
+// Compare the binary snapshots produced by separate off/on release builds.
+// Include a partial 256-row tile (the packed ABI requires groups of eight).
+#[test]
+#[ignore]
+fn wide_snapshot() {
+    use std::io::Write;
+    let mut file = std::io::BufWriter::new(
+        std::fs::File::create(std::env::var_os("WIDE_SNAPSHOT").expect("run tests/tsunami_p.sh"))
+            .unwrap(),
+    );
+    let mut r = Lcg(891);
+    for ty in [QType::Q4K, QType::Q5K, QType::Q6K] {
+        for k in [512, 2048, 4096, 8192, 10240] {
+            let mut w = weights(ty, 8192, k, &mut r);
+            // Each packed group starts with eight FP16 deltas and,
+            // for Q4/Q5, eight minima. Vary exponents and mantissas so
+            // a row shuffle or a contracted correction changes the bits.
+            let bytes = if ty == QType::Q6K { 16 } else { 32 };
+            for block in w.chunks_exact_mut(8 * ty.block_bytes()) {
+                for d in block[..bytes].as_chunks_mut::<2>().0 {
+                    let bits = 0x1400 + (r.next() % 4096) as u16;
+                    d.copy_from_slice(&bits.to_le_bytes());
+                }
+            }
+            let a = acts(ty, k, 16, &mut r);
+            let inputs: Vec<_> = a.iter().map(|b| b.as_ptr()).collect();
+            for m in [259, 264, 256, 512, 2048, 4096, 8192] {
+                for t in 1..=16 {
+                    let mut y = vec![f32::NAN; m * t];
+                    let out: Vec<_> = y.chunks_mut(m).map(|b| b.as_mut_ptr()).collect();
+                    // SAFETY: the packed matrix covers m rows, each activation
+                    // spans k elements and each lane owns m distinct outputs.
+                    assert!(unsafe { gemv_lanes_raw(ty, k, &out, w.as_ptr(), &inputs[..t], m) });
+                    for v in y {
+                        assert!(v.is_finite(), "{ty:?} {k} {m} {t}");
+                        file.write_all(&v.to_le_bytes()).unwrap();
+                    }
+                }
+            }
+        }
+    }
+    file.flush().unwrap();
+}
+
+#[test]
+#[cfg(target_arch = "aarch64")]
+fn padded_lane_outputs() {
+    let mut r = Lcg(819);
+    for ty in [QType::Q4K, QType::Q5K, QType::Q6K] {
+        let w = weights(ty, 24, 512, &mut r);
+        let a = acts(ty, 512, 16, &mut r);
+        let inputs: Vec<_> = a.iter().map(|b| b.as_ptr()).collect();
+        for t in 1..=16 {
+            let run = |rows| {
+                let mut y = vec![[f32::NAN; 25]; t];
+                let out: Vec<_> = y.iter_mut().map(|b| b.as_mut_ptr()).collect();
+                // SAFETY: all three packed groups and 16 activations are present.
+                assert!(unsafe { gemv_lanes_raw(ty, 512, &out, w.as_ptr(), &inputs[..t], rows) });
+                for lane in &y {
+                    assert!(lane[rows..].iter().all(|x| x.is_nan()));
+                }
+                y
+            };
+            let full = run(24);
+            for rows in 1..24 {
+                for (got, want) in run(rows).iter().zip(&full) {
+                    for row in 0..rows {
+                        assert_eq!(got[row].to_bits(), want[row].to_bits());
+                    }
+                }
+            }
+        }
+    }
+}

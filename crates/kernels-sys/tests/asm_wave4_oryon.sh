@@ -48,6 +48,7 @@ build() {
         if grep -E '\b(w?sp|x29|bl|blr)\b' "$p.leaves"; then exit 1; fi
     fi
 }
+"${triple}gcc" "${flags[@]}" -c csrc/oxe_wide_q5k.S -o "$d/q5.o"
 build off & off=$!
 build on & on=$!
 "${cpp[@]}" -c "$v/generated/upstream/src/ggml-cpu/vec.cpp" -o "$d/vec.o"
@@ -57,7 +58,7 @@ wait "$off"
 wait "$on"
 for mode in off on; do
     for test in gemv attn; do
-        "${triple}g++" -static -Wl,--gc-sections "$d/$test.o" "$d/$mode".{asm,ops,shim}.o "$d/vec.o" -o "$d/$mode-$test"
+        "${triple}g++" -static -Wl,--gc-sections "$d/$test.o" "$d/$mode".{asm,ops,shim}.o "$d/vec.o" "$d/q5.o" -o "$d/$mode-$test"
     done
     {
         for t in 4 6 80; do "${run[@]}" "$d/$mode-gemv" "$t"; done
