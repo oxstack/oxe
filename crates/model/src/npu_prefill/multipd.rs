@@ -1,0 +1,249 @@
+use super::HOT_TIER_PD_CAP;
+
+const HOST_RESERVE: usize = 4 << 30;
+const CMA_RESERVE: usize = 64 << 20;
+
+pub(super) fn dma_budget(meminfo: &str) -> Option<usize> {
+    let bytes = |key: &str| {
+        let value = meminfo.lines().find_map(|line| line.strip_prefix(key))?;
+        let mut fields = value.split_whitespace();
+        let kib = fields.next()?.parse::<usize>().ok()?;
+        (fields.next()? == "kB").then_some(kib.saturating_mul(1024))
+    };
+    let host = bytes("MemAvailable:")?.saturating_sub(HOST_RESERVE);
+    match bytes("CmaTotal:") {
+        // Some kernels allocate rpcmem from a system DMA heap without a global CMA pool.
+        None | Some(0) => Some(host),
+        Some(_) => Some(host.min(bytes("CmaFree:")?.saturating_sub(CMA_RESERVE))),
+    }
+}
+
+#[cfg(feature = "npu-device")]
+pub(super) fn live_dma_budget() -> Option<usize> {
+    dma_budget(&std::fs::read_to_string("/proc/meminfo").ok()?)
+}
+
+// Budget the full per-PD tier, including staging, dense weights and slab rounding.
+fn session_attempts(budget: Option<usize>) -> impl Iterator<Item = usize> {
+    let sessions = (budget.unwrap_or_default() / HOT_TIER_PD_CAP).clamp(1, 3);
+    (1..=sessions).rev()
+}
+
+pub(super) fn prepare<T, R>(
+    budget: Option<usize>,
+    initial: T,
+    session_count: impl Fn(&T) -> usize,
+    open: impl Fn(usize) -> Result<T, String>,
+    build: impl Fn(T) -> Result<R, String>,
+) -> Result<R, String> {
+    let mut initial = Some(initial);
+    for sessions in session_attempts(budget) {
+        let backend = match initial.take() {
+            Some(backend) if session_count(&backend) == sessions => Ok(backend),
+            previous => {
+                // Close the old PDs before opening any new ones.
+                drop(previous);
+                open(sessions)
+            }
+        };
+        match backend.and_then(&build) {
+            Ok(ready) => return Ok(ready),
+            Err(error) if sessions == 1 => return Err(error),
+            Err(error) => {
+                eprintln!(
+                    "oxe: MiniCPM5 {sessions}-PD setup failed ({error}); trying {} PD(s)",
+                    sessions - 1
+                );
+            }
+        }
+    }
+    unreachable!("at least one PD is attempted");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::npu_prefill::{
+        contiguous_session_for_block, pack_hot_slabs_multi_slice, MAX_HOT_SLAB_BYTES,
+    };
+
+    #[test]
+    fn clamps_host_and_cma_budgets_before_falling_back() {
+        let budget = |host_gib, cma_total_gib, cma_free_gib| {
+            dma_budget(&format!(
+                "MemAvailable: {} kB\nCmaTotal: {} kB\nCmaFree: {} kB\n",
+                host_gib << 20,
+                cma_total_gib << 20,
+                cma_free_gib << 20,
+            ))
+        };
+        assert_eq!(
+            session_attempts(budget(16, 0, 0)).collect::<Vec<_>>(),
+            [3, 2, 1]
+        );
+        assert_eq!(
+            session_attempts(budget(12, 0, 0)).collect::<Vec<_>>(),
+            [2, 1]
+        );
+        assert_eq!(
+            session_attempts(budget(32, 12, 7)).collect::<Vec<_>>(),
+            [2, 1]
+        );
+        assert_eq!(session_attempts(budget(32, 12, 1)).collect::<Vec<_>>(), [1]);
+        assert_eq!(session_attempts(budget(3, 12, 12)).collect::<Vec<_>>(), [1]);
+        assert_eq!(session_attempts(None).collect::<Vec<_>>(), [1]);
+        assert_eq!(budget(32, 12, 0), Some(0));
+    }
+
+    #[test]
+    fn releases_failed_pd_configuration_before_single_pd_fallback() {
+        use std::cell::Cell;
+
+        struct Backend<'a> {
+            count: usize,
+            live: &'a Cell<usize>,
+        }
+        impl Drop for Backend<'_> {
+            fn drop(&mut self) {
+                self.live.set(0);
+            }
+        }
+        let live = Cell::new(0);
+        let open = |count| {
+            assert_eq!(live.get(), 0);
+            live.set(count);
+            Ok(Backend { count, live: &live })
+        };
+        let attempts = std::cell::RefCell::new(Vec::new());
+        let backend = prepare(
+            Some(3 * HOT_TIER_PD_CAP),
+            open(1).unwrap(),
+            |b| b.count,
+            open,
+            |b| {
+                attempts.borrow_mut().push(b.count);
+                if b.count == 1 {
+                    Ok(b)
+                } else {
+                    Err("allocation refused".into())
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(*attempts.borrow(), [3, 2, 1]);
+        assert_eq!(live.get(), 1);
+        drop(backend);
+        assert_eq!(live.get(), 0);
+    }
+
+    #[test]
+    fn native_minicpm5_geometry_fits_three_pd_windows() {
+        let gate = oxn::moe_matrix_bytes(oxn::MOE_KIND_Q4K_8X8, 512, 2048);
+        let down = oxn::moe_matrix_bytes(oxn::MOE_KIND_Q6K_8X8, 2048, 512);
+        let expert_bytes = (2 * gate + down).next_multiple_of(4096);
+
+        let mut layers = [0; 3];
+        for layer in 1..28 {
+            layers[contiguous_session_for_block(layer, 28, 3)] += 1;
+        }
+        assert_eq!(layers, [9, 9, 9]);
+        let mut two_pd_layers = [0; 2];
+        for layer in 1..28 {
+            two_pd_layers[contiguous_session_for_block(layer, 28, 2)] += 1;
+        }
+        assert!(two_pd_layers
+            .iter()
+            .all(|&n| n * 161 * expert_bytes > HOT_TIER_PD_CAP));
+
+        // Each PD has 23 hot slots after eight staging/weight mappings and one spare.
+        let slabs = [MAX_HOT_SLAB_BYTES; oxn::MAX_SLOTS - 1 - 8];
+        assert!(slabs.iter().sum::<usize>() + (512 << 20) <= HOT_TIER_PD_CAP);
+        for n in layers {
+            let (resident, slices) =
+                pack_hot_slabs_multi_slice(&vec![expert_bytes; n], 161, &slabs);
+            assert_eq!(resident, 161);
+            assert_eq!(slices.len(), n);
+            for layer in slices {
+                assert_eq!(layer.iter().map(|&(_, _, count)| count).sum::<usize>(), 161);
+                for (slab, offset, count) in layer {
+                    assert_eq!(offset % 4096, 0);
+                    assert!(offset + count * expert_bytes <= slabs[slab]);
+                }
+            }
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn native_mixed_quant_prefill_has_bitwise_parity_across_sessions() {
+        use super::super::{Config, TEST_W4A8_MOE_MODE};
+        use crate::engine::{Engine, EngineConfig};
+        use crate::weights::{Backing, LoadOptions, Verify};
+
+        let dir = std::env::temp_dir().join(format!("oxe-native-multipd-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("minicpm5.gguf");
+        crate::testkit::mini_minicpm5_mixed_model(&path);
+        let opts = LoadOptions {
+            cache_dir: Some(dir.clone()),
+            backing: Backing::Anon,
+            verify: Verify::None,
+            threads: 2,
+            ..Default::default()
+        };
+        let loaded = crate::load::open(&path, 2, 512, &opts).unwrap();
+        let gguf = gguf::Gguf::open(&path).unwrap();
+        let cpus = sched::online_allowed_cpus();
+        let pool = sched::Pool::new(&cpus[..2], std::time::Duration::from_micros(50)).unwrap();
+        let tokens: Vec<u32> = (0..128).map(|i| (i * 17 + 3) % 64).collect();
+
+        let run = |sessions| {
+            let mut engine = Engine::new(
+                &loaded.plan,
+                &loaded.ws,
+                EngineConfig {
+                    n_ctx: 512,
+                    logits: true,
+                    trace: false,
+                    profile: false,
+                },
+            )
+            .unwrap();
+            engine.set_dual_microbatch(Some(true));
+            TEST_W4A8_MOE_MODE.with(|mode| mode.set(Some(oxn::wfmt::W4a8MoeMode::Off)));
+            let stats = engine.enable_npu_prefill(
+                &gguf,
+                &loaded.ws.info.model_sha256,
+                Box::new(oxn::emu::Emu::with_moe_caps(
+                    8 << 20,
+                    sessions,
+                    oxn::CAPS_ALL,
+                )),
+                Config {
+                    pack_threads: 2,
+                    ..Default::default()
+                },
+                pool.cpus(),
+            );
+            TEST_W4A8_MOE_MODE.with(|mode| mode.set(None));
+            let stats = stats.unwrap();
+            assert_eq!(stats.moe_w4a8_layers, 0);
+            assert_eq!(stats.moe_hot_slots_per_layer, loaded.plan.desc.n_expert + 1);
+
+            let token = engine.prefill(&pool, &tokens, 128).unwrap();
+            let logits = engine
+                .logits()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>();
+            let stats = engine.release_npu_prefill().unwrap();
+            assert!(stats.moe_experts > 0);
+            assert!(stats.first_error.is_none());
+            (token, logits)
+        };
+        let reference = run(1);
+        assert_eq!(run(2), reference);
+        assert_eq!(run(3), reference);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
