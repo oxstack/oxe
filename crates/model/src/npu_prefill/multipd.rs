@@ -3,7 +3,15 @@ use super::HOT_TIER_PD_CAP;
 const HOST_RESERVE: usize = 4 << 30;
 const CMA_RESERVE: usize = 64 << 20;
 
+#[cfg(test)]
 pub(super) fn dma_budget(meminfo: &str) -> Option<usize> {
+    dma_budget_with_system_heap(meminfo, false)
+}
+
+pub(super) fn dma_budget_with_system_heap(
+    meminfo: &str,
+    has_system_dma_heap: bool,
+) -> Option<usize> {
     let bytes = |key: &str| {
         let value = meminfo.lines().find_map(|line| line.strip_prefix(key))?;
         let mut fields = value.split_whitespace();
@@ -11,16 +19,30 @@ pub(super) fn dma_budget(meminfo: &str) -> Option<usize> {
         (fields.next()? == "kB").then_some(kib.saturating_mul(1024))
     };
     let host = bytes("MemAvailable:")?.saturating_sub(HOST_RESERVE);
+    // oxn_host allocates rpcmem buffers from RPCMEM_HEAP_ID_SYSTEM (/dev/dma_heap/system)
+    // backed by scatter-gather IOMMU system RAM rather than contiguous CMA. On kernels with
+    // a system DMA heap, CmaFree frequently drops near zero whenever Linux places movable
+    // model file page cache in the CMA zone, which must not falsely block NPU prefill.
+    if has_system_dma_heap {
+        return Some(host);
+    }
     match bytes("CmaTotal:") {
         // Some kernels allocate rpcmem from a system DMA heap without a global CMA pool.
         None | Some(0) => Some(host),
-        Some(_) => Some(host.min(bytes("CmaFree:")?.saturating_sub(CMA_RESERVE))),
+        // On CMA-backed kernels without /dev/dma_heap/system, movable page cache inside CMA is
+        // reclaimed on demand by dma_alloc_coherent; cap by CmaTotal (minus reserve) and let
+        // rpcmem_alloc fall back cleanly to fewer PDs if pinned CMA is exhausted.
+        Some(total) => Some(host.min(total.saturating_sub(CMA_RESERVE))),
     }
 }
 
 #[cfg(feature = "npu-device")]
 pub(super) fn live_dma_budget() -> Option<usize> {
-    dma_budget(&std::fs::read_to_string("/proc/meminfo").ok()?)
+    let has_system_dma_heap = std::path::Path::new("/dev/dma_heap/system").exists();
+    dma_budget_with_system_heap(
+        &std::fs::read_to_string("/proc/meminfo").ok()?,
+        has_system_dma_heap,
+    )
 }
 
 // Budget the full per-PD tier, including staging, dense weights and slab rounding.
@@ -77,6 +99,17 @@ mod tests {
                 cma_free_gib << 20,
             ))
         };
+        let sys_heap_budget = |host_gib, cma_total_gib, cma_free_gib| {
+            dma_budget_with_system_heap(
+                &format!(
+                    "MemAvailable: {} kB\nCmaTotal: {} kB\nCmaFree: {} kB\n",
+                    host_gib << 20,
+                    cma_total_gib << 20,
+                    cma_free_gib << 20,
+                ),
+                true,
+            )
+        };
         assert_eq!(
             session_attempts(budget(16, 0, 0)).collect::<Vec<_>>(),
             [3, 2, 1]
@@ -86,13 +119,18 @@ mod tests {
             [2, 1]
         );
         assert_eq!(
-            session_attempts(budget(32, 12, 7)).collect::<Vec<_>>(),
+            session_attempts(budget(32, 7, 0)).collect::<Vec<_>>(),
             [2, 1]
         );
-        assert_eq!(session_attempts(budget(32, 12, 1)).collect::<Vec<_>>(), [1]);
+        assert_eq!(session_attempts(budget(32, 1, 0)).collect::<Vec<_>>(), [1]);
         assert_eq!(session_attempts(budget(3, 12, 12)).collect::<Vec<_>>(), [1]);
         assert_eq!(session_attempts(None).collect::<Vec<_>>(), [1]);
-        assert_eq!(budget(32, 12, 0), Some(0));
+        // System DMA heap ignores low CmaFree (movable page cache in CMA) and budgets by MemAvailable.
+        assert_eq!(
+            session_attempts(sys_heap_budget(21, 2, 0)).collect::<Vec<_>>(),
+            [3, 2, 1]
+        );
+        assert_eq!(sys_heap_budget(21, 2, 0), Some(17 << 30));
     }
 
     #[test]
