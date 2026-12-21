@@ -338,7 +338,7 @@ fn pool(cpus: &[usize]) -> Result<Pools> {
         && !pinned
         && std::env::var_os("OXE_NEMO_DECODE_THREADS").is_none()
     {
-        sched::placement::quiet_decode_pool(wide)
+        sched::placement::quiet_decode_team(wide)
     } else {
         None
     };

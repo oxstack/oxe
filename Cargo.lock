@@ -2212,11 +2212,15 @@ dependencies = [
  "gguf",
  "kernels-sys",
  "libc",
+ "memmap2",
  "oxe-ane",
  "oxe-gpu",
  "oxe-safetensors",
+ "oxe-tq4",
  "oxn",
+ "oxq2h",
  "sched",
+ "self_cell",
  "serde_json",
  "sha2 0.10.9",
  "tokenizer",
@@ -2369,6 +2373,7 @@ dependencies = [
  "memmap2",
  "model",
  "oxe-mesh",
+ "oxe-tq4",
  "oxn",
  "rayon",
  "rustix",
@@ -2730,6 +2735,7 @@ dependencies = [
  "oxe-ane",
  "oxe-control",
  "oxe-mesh",
+ "oxe-metal",
  "oxe-supervisor",
  "oxn",
  "sched",
@@ -2824,6 +2830,15 @@ dependencies = [
  "tokio",
  "ureq",
  "zbus",
+]
+
+[[package]]
+name = "oxe-tq4"
+version = "0.9.5"
+dependencies = [
+ "bytemuck",
+ "cc",
+ "half",
 ]
 
 [[package]]

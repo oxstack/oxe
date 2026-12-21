@@ -16,7 +16,7 @@ const USAGE: &str = "usage: oxe-server --model PATH [--alias NAME] [--image-stri
   [--oxe-kv-quant f16|q8_0|q4_0 (f16 only on oxe, q4_0 uses Q8_0 K + Q4_0 V, lossy)]
   [--oxe-idle-release-secs N (drop anonymous Qwen4 expert arena pages via MADV_DONTNEED after N idle seconds; 0 = off)]
   [--spec-type mtp|draft-mtp|draft-dspark|draft-dflash2|none] [--spec-draft-n-max N (1-3 mtp, up to 5 Qwen4 MTP, 1-7 dspark/dflash2)] [--draft-model|-md|--oxe-dspark PATH] [--mtp] [--draft N] [--mtp-guard off|RATIO[:WINDOW:COOLDOWN] (MTP acceptance guard, default off)]
-  [--threads N] [--threads-batch N] (qwen4 decode and verification/prefill, 1–64)
+  [--threads N] [--threads-batch N] (oxe or qwen4 decode, qwen4 verification/prefill, 1–64)
   [--flash-threads 4] [--flash-threads-batch 6] [--flash-cache-gib 16|auto (auto: 20 / 18 / 16 / 14 GiB, the largest tier MemAvailable covers, else refuse = exit 74; W5-C, F122, O-27)] [--flash-cache-pref auto|20|18|16|14 (preferred tier; falls back to the largest that fits with a NOTE; implies auto; 20 / 18 use the swap-tolerant MemTotal rule)] [--flash-desktop-floor-gib 3.0] [--flash-psi-some 10 --flash-psi-full 2 (percent avg10; default 0 = off on release main, 064 proposes 10 / 2)] [--flash-admit-harness-gib 0.80 (F118 growth)] [--flash-admit-dry-run] [--flash-pf-admit 0|1 (long-prompt guard, default 1)] [--flash-fuse N (S-c fused phases, 63 = all, default 0)] [--flash-pf-order 0|1|2 (default 1; 2 = F123 residents then misses, each by last use in the prompt)] [--flash-pf-readahead N|auto (default 0)] [--flash-pf-max-pass N|auto (default 0)] [--flash-io-cpu-prefill LIST] [--flash-io-cpu N] [--flash-sidecar PATH] [--flash-lookahead TABLE.lat [--flash-la-max 2] [--flash-la-pending 2]] [--flash-cache-policy lfu|clock] [--flash-quota-weights builtin|equal|FILE] [--flash-exact] (--engine flash: needs the `flash` feature)
   [--prompt-cache on|off (off disables prompt reuse and disk stores)]
   [--prefix-cache DIR|default (off unless given; default = ~/.cache/local-ai/snapdragon-engine/prefix)]
@@ -1509,16 +1509,29 @@ fn main() {
                 }
                 kept
             };
-            let (cpus, default_pcpus) = match oxe_cpus.as_deref() {
-                Some(spec) => {
-                    let parsed = sched::parse_cpu_list(spec).unwrap_or_else(|e| {
-                        eprintln!("--oxe-cpus: {e}");
-                        std::process::exit(2)
-                    });
-                    (clamp("--oxe-cpus", parsed), None)
-                }
-                None => server::cpu_pools::default_oxe_cpu_pools(),
-            };
+            let env_cpus = std::env::var("OXE_DECODE_CPUS").ok();
+            let (cpus, default_pcpus) =
+                match (oxe_cpus.as_deref().or(env_cpus.as_deref()), qwen4_decode) {
+                    (Some(spec), _) => {
+                        let flag = if oxe_cpus.is_some() {
+                            "--oxe-cpus"
+                        } else {
+                            "OXE_DECODE_CPUS"
+                        };
+                        let parsed = sched::parse_cpu_list(spec).unwrap_or_else(|e| {
+                            eprintln!("{flag}: {e}");
+                            std::process::exit(2)
+                        });
+                        (clamp(flag, parsed), None)
+                    }
+                    (None, Some(threads)) => {
+                        let all = sched::online_allowed_cpus();
+                        let mut cpus = sched::placement::cluster_strided_cpus(&all);
+                        cpus.truncate(threads);
+                        (cpus, None)
+                    }
+                    (None, None) => server::cpu_pools::default_oxe_cpu_pools(),
+                };
             let pcpus = match oxe_prefill_cpus.as_deref() {
                 Some(l) => {
                     let parsed = sched::parse_cpu_list(l).unwrap_or_else(|e| {
@@ -1961,7 +1974,7 @@ fn main() {
                 });
                 Some(sched::clamp_to_allowed(&mask).0)
             } else if !explicit {
-                sched::placement::quiet_decode_pool(cpus)
+                sched::placement::quiet_decode_team(cpus)
             } else {
                 None
             };

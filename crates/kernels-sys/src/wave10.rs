@@ -29,6 +29,15 @@ unsafe extern "C" {
         dst: *mut u8,
         groups: i32,
     );
+    #[cfg(target_os = "linux")]
+    fn oxe_w10_gu6_base(
+        g: *const u8,
+        u: *const u8,
+        a: *const u8,
+        tile: *mut f32,
+        dst: *mut u8,
+        groups: i32,
+    );
     fn oxe_w10_lanes(
         ty: i32,
         gate: *const u8,
@@ -59,6 +68,28 @@ pub unsafe fn expert<const ROWS: usize>(
     u: &[*mut f32],
     dst: &[*mut u8],
 ) -> bool {
+    if matches!(
+        (ty, ROWS, acts.len()),
+        (QType::Q4K, 256, 1) | (QType::Q6K, 512, 8)
+    ) {
+        return false;
+    }
+    // SAFETY: same panel contract.
+    unsafe { packed::<ROWS>(ty, gate, up, acts, g, u, dst) }
+}
+
+/// Force the native leaf even for a single 256-row Q4 panel.
+/// # Safety
+/// See [expert].
+pub unsafe fn packed<const ROWS: usize>(
+    ty: QType,
+    gate: *const u8,
+    up: *const u8,
+    acts: &[*const u8],
+    g: &[*mut f32],
+    u: &[*mut f32],
+    dst: &[*mut u8],
+) -> bool {
     #[cfg(draft_asm)]
     {
         let m = acts.len();
@@ -72,12 +103,6 @@ pub unsafe fn expert<const ROWS: usize>(
         {
             return false;
         }
-        // The Rust lane baseline won one regime for each of these
-        // shapes. Resident graph batches compare against repeated Wave 9
-        // singletons instead. See ARM64-WAVE10-FUSED-QUANT.md.
-        if matches!((ty, ROWS, m), (QType::Q4K, 256, 1) | (QType::Q6K, 512, 8)) {
-            return false;
-        }
         let code = match ty {
             QType::Q4K => 4,
             QType::Q6K => 6,
@@ -88,6 +113,12 @@ pub unsafe fn expert<const ROWS: usize>(
         unsafe {
             if m == 1 {
                 let single = if code == 4 { oxe_w10_gu4 } else { oxe_w10_gu6 };
+                #[cfg(target_os = "linux")]
+                let single = if code == 6 && !crate::wave14_range() {
+                    oxe_w10_gu6_base
+                } else {
+                    single
+                };
                 #[cfg(target_os = "linux")]
                 let single = if code == 4 && ROWS == 512 {
                     oxe_w13_gu4

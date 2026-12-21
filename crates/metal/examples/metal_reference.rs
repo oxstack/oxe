@@ -53,6 +53,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
     };
     let mut gpu = engine(None)?;
+    oxe_metal::moe::attach(&mut gpu)?;
     let mut id = oxe_metal::resident_prompt(&mut gpu, &tokens).ok_or("Metal unavailable")?;
     let mut ids = Vec::with_capacity(64);
     let mut trace = BufWriter::new(File::create(dir.join("tokens"))?);

@@ -102,6 +102,7 @@ pub(crate) const ARITH_KNOBS: &[&str] = &[
     "OXE_VL",
     "OXE_KV",
     "OXE_KV_TYPE",
+    "OXE_KV_TQ4",
     // P2 review: the knobs the first list missed (`--pf-group-t1/-t2` set the first two)
     "OXE_PF_GROUP_T1",
     "OXE_PF_GROUP_T2",
@@ -116,6 +117,7 @@ pub(crate) const ARITH_KNOBS: &[&str] = &[
     "OXE_NPU_ATTN_HYBRID_CPU_PERMILLE",
     // v0.5.16 Wave 12 coarse-scale W4A8 MoE HMX & v0.5.17 Wave 11B W8A8 dense HMX
     // (also encoded in `npu_prefill_identity` / `arith_id` / `state_id`).
+    "OXE_NPU_TRIPLE_MOE",
     "OXN_W4A8_MOE",
     "OXN_W8A8",
     // v0.1.3 (lane A, PREFILL-LONG): the prefill attention path and the fused-attention cutoffs.

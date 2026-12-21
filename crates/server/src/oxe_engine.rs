@@ -397,6 +397,15 @@ impl OxeEngine {
             profile: std::env::var("OXE_BATCH_PROFILE").as_deref() == Ok("1"),
         };
         let mut mtp_id = None;
+        // Fit neural trees and high-confidence copies in one resident
+        // submission, including the root lane.
+        let lane_limit = model::engine::MAX_LANES;
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let lane_limit = if plan.desc.arch == "minicpm5_moe" && oxe_metal::moe::decode_enabled() {
+            lane_limit.min(16)
+        } else {
+            lane_limit
+        };
         let mut spec_fallback = None;
         let mut depth = depth;
 
@@ -462,9 +471,9 @@ impl OxeEngine {
                 let max_d = dmodel.cfg.max_draft_tokens();
                 depth = if depth == 0 { max_d } else { depth.min(max_d) };
                 let verify_lanes = if model::dflash::spec_2block_enabled_from_env() {
-                    model::engine::MAX_LANES
+                    lane_limit
                 } else {
-                    (depth + 1).clamp(2, model::engine::MAX_LANES)
+                    (depth + 1).clamp(2, lane_limit)
                 };
                 let fname = src
                     .file_name()
@@ -526,9 +535,9 @@ impl OxeEngine {
                 let max_d = dmodel.cfg.max_draft_tokens();
                 depth = if depth == 0 { max_d } else { depth.min(max_d) };
                 let verify_lanes = if model::dflash::spec_2block_enabled_from_env() {
-                    model::engine::MAX_LANES
+                    lane_limit
                 } else {
-                    (depth + 1).clamp(2, model::engine::MAX_LANES)
+                    (depth + 1).clamp(2, lane_limit)
                 };
                 let fname = src
                     .file_name()
@@ -584,9 +593,9 @@ impl OxeEngine {
                 || (plan.desc.transformer.is_some() && model::dflash::sam_enabled_from_env()))
         {
             let max_sam = if pressure_sam || plan.desc.transformer.is_some() {
-                depth.min(model::engine::MAX_LANES - 1)
+                depth.min(lane_limit - 1)
             } else {
-                model::engine::MAX_LANES - 1
+                lane_limit - 1
             };
             let loop1_d = depth.clamp(1, max_sam);
             depth = loop1_d;
@@ -683,7 +692,7 @@ impl OxeEngine {
                         // Keep solo and recurrent depth bounded separately so non-speculative
                         // servers also unlock zero-RAM per-slot SAM drafting on warm code edits.
                         (batch_max * 4).min(if plan.desc.n_recurrent() == 0 {
-                            model::engine::MAX_LANES
+                            lane_limit
                         } else {
                             16
                         })
@@ -715,6 +724,12 @@ impl OxeEngine {
                 }
             }
         };
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let eng = {
+            let mut core = eng;
+            oxe_metal::moe::attach(&mut core)?;
+            core
+        };
         #[cfg(feature = "npu-device")]
         let eng = {
             let mut core = eng;
@@ -726,7 +741,10 @@ impl OxeEngine {
             {
                 if let Some(path) = cpm5_pack {
                     match core.enable_cpm5_draft(path) {
-                        Ok(()) => depth = 4,
+                        Ok(()) => {
+                            depth = 4;
+                            eprintln!("oxe: OXVD02 enabled");
+                        }
                         Err(_) => eprintln!("OXVD02 unavailable, continuing with target decoding"),
                     }
                 }
@@ -3036,6 +3054,17 @@ impl Engine for OxeEngine {
         self.sam_scope_new_turn = scope.is_some();
         self.sam_scope = scope;
     }
+    fn select_decode_mode(&mut self, request: FastMode, copy: bool) -> Result<()> {
+        let mode = if copy { FastMode::Strict } else { request };
+        self.set_decode_mode(mode);
+        if mode.is_fast() && !mode.is_turbo() {
+            if let Err(e) = self.eng.start_cpm_decode() {
+                self.set_fast_mode(FastMode::Strict);
+                return Err(EngineError(e));
+            }
+        }
+        Ok(())
+    }
     fn set_decode_mode(&mut self, mode: FastMode) {
         // This dense model gains nothing from router pruning. Substitutions
         // broke both short imports and long workspace copies. Bound only the
@@ -3056,6 +3085,14 @@ impl Engine for OxeEngine {
         self.set_fast_mode(mode);
     }
     fn set_fast_mode(&mut self, mode: FastMode) {
+        if !mode.is_fast() && std::env::var_os("OXE_DSPARK_LOG").is_some() {
+            if let Some(d) = &self.dspark {
+                eprintln!(
+                    "DSpark totals: passes={} drafted={} accepted={}",
+                    d.stats.steps, d.stats.drafted, d.stats.accepted
+                );
+            }
+        }
         if let Some(driver) = &mut self.dflash2 {
             driver.loop1_deferred = mode.config().is_some_and(|cfg| cfg.loop1_deferred);
         }
@@ -3250,6 +3287,12 @@ impl Engine for OxeEngine {
         Ok(self.eng.logits())
     }
     fn prefill(&mut self, tokens: &[u32]) -> Result<&[f32]> {
+        if tokens.len() > 1 && self.eng.kv_type() == model::engine::KvType::Tq4 {
+            for token in tokens {
+                self.prefill(std::slice::from_ref(token))?;
+            }
+            return Ok(self.eng.logits());
+        }
         if tokens.is_empty() {
             return Err(EngineError("empty prefill".into()));
         }
@@ -3311,7 +3354,11 @@ impl Engine for OxeEngine {
     /// `OXE_PREFILL_QUIET=0`). DSpark stays on `prefill_state_only` (capturing hidden taps without
     /// computing discarded intermediate logits) and queues taps lazily; MTP keeps the normal path.
     fn prefill_quiet(&mut self, tokens: &[u32]) -> Result<()> {
-        if self.mtp.is_some() || tokens.len() < 2 || !quiet_prefill() {
+        if self.eng.kv_type() == model::engine::KvType::Tq4
+            || self.mtp.is_some()
+            || tokens.len() < 2
+            || !quiet_prefill()
+        {
             return self.prefill(tokens).map(|_| ());
         }
         if self.eng.pos() + tokens.len() > self.eng.n_ctx {

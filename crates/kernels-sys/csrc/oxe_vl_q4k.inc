@@ -101,9 +101,15 @@ static_assert(sizeof(block_q4_Kx8) == 1152 && sizeof(block_q8_K) == 292);
 extern "C" void oxe_w12_q4(int, float *, const void *, const void *, int);
 OXE_VL_INLINE void oxe_vl_q4k_1lane_impl(int n, float * s, const void * w, const void * x, int nc) {
 #ifdef KERNELS_SYS_WAVE14
+    if (!oxe_w6_split_quant()) return ggml_gemv_q4_K_8x8_q8_K(n, s, 0, w, x, 1, nc);
+    if (oxe_w14_slice(4, n, s, w, x, nc)) return;
     if ((oxe_w14_dense(n, nc) && !(n == 4096 && nc == 2048)) ||
         (n == 2048 && nc == 151936))
+#ifdef __linux__
+        return oxe_w14_q4_base(n, s, w, x, nc);
+#else
         return oxe_w14_q4(n, s, w, x, nc);
+#endif
 #endif
     oxe_w12_q4(n, s, w, x, nc);
 }
@@ -691,6 +697,10 @@ OXE_VL_INLINE void oxe_vl_q4k_run_wide_body(int n, float * const * s, const void
                 min_pairs[3] = vuzp2q_s8(m.val[2], m.val[3]);
             }
 
+#ifdef KERNELS_SYS_Q4K_PAIR
+            if constexpr (NP <= 4)
+                oxe_q4k_dot_narrow<NP>(w[b].qs, xp_blk, sc_q, accf_mem, wdq, xd);
+#endif
             for (int q = 0; q < 4; q++) {
                 float32x4_t acc_q[NP];
                 alignas(64) float sbs_mem[NP][4];
@@ -700,10 +710,12 @@ OXE_VL_INLINE void oxe_vl_q4k_run_wide_body(int n, float * const * s, const void
                     vst1q_f32(sbs_mem[p], vmulq_f32(wdq_q, xd[p]));
                 }
 #ifdef KERNELS_SYS_Q4K_ASM
-                if constexpr (NP <= 4)
-                    oxe_q4k_dot_narrow(w[b].qs + 16 * q, xp_blk[0][0], sc_q[q][0], acc_q, sbs_mem);
-                else
+                if constexpr (NP > 4)
                     oxe_q4k_dot_wide(w[b].qs + 16 * q, xp_blk[0][0], sc_q[q][0], acc_q, sbs_mem);
+#ifndef KERNELS_SYS_Q4K_PAIR
+                else
+                    oxe_q4k_dot_narrow(w[b].qs + 16 * q, xp_blk[0][0], sc_q[q][0], acc_q, sbs_mem);
+#endif
 #else
                 for (int sb = 0; sb < 4; sb++) {
                     const uint8_t *  q4 = w[b].qs + sb * QK_K + 16 * q;
