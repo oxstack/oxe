@@ -4,6 +4,9 @@ fn main() {
         if cfg!(feature = "mini-experimental") {
             build.define("MINI_EXPERIMENTAL", None);
         }
+        if cfg!(feature = "mini-shared-gqa") {
+            build.define("MINI_SHARED_GQA", None);
+        }
         build
             .define(
                 "PROFILE_ENV",

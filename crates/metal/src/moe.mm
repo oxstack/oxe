@@ -39,8 +39,10 @@ struct MiniProgram {
             if (op.threadExecutionWidth != 32 || op.maxTotalThreadsPerThreadgroup < 128)
                 return;
 #ifdef MINI_EXPERIMENTAL
-            if ((i==10 && op.maxTotalThreadsPerThreadgroup<512) ||
-                (i==20 && op.maxTotalThreadsPerThreadgroup<256)) return;
+            if (i==20 && op.maxTotalThreadsPerThreadgroup<256) return;
+#endif
+#ifdef MINI_SHARED_GQA
+            if (i==10 && op.maxTotalThreadsPerThreadgroup<512) return;
 #endif
             [result addObject:op];
         }
@@ -279,7 +281,7 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
                     send(64,(rows+31)&~31u);
                     bind(10,{query,hidden,context,a});
                     [enc setBytes:args length:16 atIndex:4];
-#ifdef MINI_EXPERIMENTAL
+#ifdef MINI_SHARED_GQA
                     send(2,(rows+7)/8,512);
 #else
                     send(32,(rows+7)/8);

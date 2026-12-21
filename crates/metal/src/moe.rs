@@ -5,8 +5,8 @@ use model::{desc::ExpertGating, weights::WeightRef};
 fn source() -> String {
     format!(
         "{}#define MINI_GRAPH 1\n{}{}{}\0",
-        if cfg!(feature = "mini-experimental") {
-            "#define MINI_EXPERIMENTAL 1\n"
+        if cfg!(feature = "mini-shared-gqa") {
+            "#define MINI_SHARED_GQA 1\n"
         } else {
             ""
         },

@@ -374,7 +374,7 @@ kernel void flash_prefill(device const Block *q, device const half *kv, device f
 #elif defined(MINI_GRAPH)
 kernel void flash_prefill(device const half *q, device const half *kv, device float *out,
                           device float *masses,
-#ifdef MINI_EXPERIMENTAL
+#ifdef MINI_SHARED_GQA
                           uint tid [[thread_index_in_threadgroup]],
 #endif
 #else
@@ -385,7 +385,7 @@ kernel void flash_prefill(device const Block *q, device const Block *kv, device 
     uint r = lane/16*4 + lane/2%4, c = lane/8%2*4 + lane%2*2;
     uint start = tile.y*8, row = start+r;
 #ifdef MINI_GRAPH
-#ifdef MINI_EXPERIMENTAL
+#ifdef MINI_SHARED_GQA
     // Sixteen SIMD groups own the same eight positions for one KV head.
     // Load each packed K and V fragment once per threadgroup.
     threadgroup half2 keys[2048], values[2048];
@@ -424,7 +424,7 @@ kernel void flash_prefill(device const Block *q, device const Block *kv, device 
     }
     float peak = -INFINITY, mass = 0;
     for (uint base=0; base<end; base+=32) {
-#ifdef MINI_EXPERIMENTAL
+#ifdef MINI_SHARED_GQA
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint i=tid;i<2048;i+=512) {
             keys[i]=((device const half2 *)(kv+base*128))[i];
@@ -444,7 +444,7 @@ kernel void flash_prefill(device const Block *q, device const Block *kv, device 
             for (uint k=0; k<16; ++k) {
                 simdgroup_half8x8 transposed;
 #if defined(EXPAND_KV) || defined(MINI_GRAPH)
-#ifdef MINI_EXPERIMENTAL
+#ifdef MINI_SHARED_GQA
                 half2 frag = keys[j*512+k*32+lane];
 #else
                 half2 frag = *(device const half2 *)(kv+(base+j*8)*128+k*64+lane*2);
@@ -482,7 +482,7 @@ kernel void flash_prefill(device const Block *q, device const Block *kv, device 
             for (uint j=0; j<4; ++j) {
                 simdgroup_half8x8 value;
 #if defined(EXPAND_KV) || defined(MINI_GRAPH)
-#ifdef MINI_EXPERIMENTAL
+#ifdef MINI_SHARED_GQA
                 half2 frag = values[j*512+k*32+lane];
 #else
                 half2 frag = *(device const half2 *)(kv+valueOffset+(base+j*8)*128+k*64+lane*2);
