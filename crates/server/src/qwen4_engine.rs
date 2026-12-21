@@ -45,7 +45,7 @@ const QWEN4_SNAP_MTP_UNSYNCED: u8 = 1;
 const QWEN4_SNAP_MTP_COMPACT: u8 = 2;
 const QWEN4_WARM_MAGIC: &[u8; 4] = b"QW4H";
 const PL_MAX_DEPTH: usize = 7; // n-grams and short SAM matches
-/// Runtime verify-graph slot cap supported by `qwen4exp::GraphCtx` (`FG_GRAPH_SLOTS = 16`).
+/// Runtime verify-graph slot cap supported by `qwen4exp::GraphCtx` (`FG_GRAPH_SLOTS = 25`).
 const DEFAULT_GRAPH_VERIFY_SLOTS: usize = qwen4exp::mtp_graph::MAX_VERIFY;
 const PL_HISTORY_CAP: usize = 32_768;
 const PL_HISTORY_COMPACT: usize = 49_152;
@@ -590,7 +590,7 @@ impl PromptLookup {
         slots: &[u32; 4],
         gram: usize,
         cap: usize,
-    ) -> Option<(usize, usize)> {
+    ) -> Option<(usize, usize, usize)> {
         let cn = cur_toks.len();
         let mut best: Option<(usize, usize, usize)> = None; // (left_ctx_len, take, end)
         for &end_u32 in slots {
@@ -638,7 +638,7 @@ impl PromptLookup {
                 best = Some(score);
             }
         }
-        best.map(|(_, take, end)| (end, take))
+        best.map(|(matched, take, end)| (end, take, matched))
     }
 
     #[inline]
@@ -846,8 +846,7 @@ impl PromptLookup {
             .or_else(|| sam.try_draft_with_match_len(anchor, 4, 4, cap, &mut out))
             .map(|len| {
                 out.truncate(match len {
-                    4 => 4,
-                    5..=7 => PL_MAX_DEPTH,
+                    4..=7 => PL_MAX_DEPTH,
                     _ if self.hit_ewma < 0.8 => 15,
                     _ => 24,
                 });
@@ -881,21 +880,28 @@ impl PromptLookup {
         cap: usize,
         scope: Option<&crate::workspace_sam::WorkspaceSamScope>,
     ) -> Option<Vec<i32>> {
-        self.native_copies(pos, anchor, cap, scope, &Default::default(), false)
+        let mut copies = self.native_copies(pos, anchor, cap, scope, &Default::default(), false);
+        native_sam::Race::gate(&mut copies, None);
+        copies
             .into_iter()
             .flatten()
             .next()
             .map(|c| c.tokens.into_iter().map(|t| t as i32).collect())
     }
 
+    #[cfg(test)]
     fn propose(&mut self, cur_tok: u32, max_k: usize) -> Vec<i32> {
+        self.propose_matched(cur_tok, max_k).0
+    }
+
+    fn propose_matched(&mut self, cur_tok: u32, max_k: usize) -> (Vec<i32>, usize) {
         if self.cooldown > 0 {
             self.cooldown -= 1;
-            return Vec::new();
+            return (Vec::new(), 0);
         }
         let n = self.toks.len();
         if max_k < 2 || n < 4 {
-            return Vec::new();
+            return (Vec::new(), 0);
         }
         // Always try 5-gram first (virtually zero false positives in fresh prose/code).
         let cap5 = if self.hit_ewma >= 0.35 {
@@ -911,13 +917,16 @@ impl PromptLookup {
             cur_tok,
         );
         if let Some(slots) = self.idx5.get(&key5) {
-            if let Some((end, take)) =
+            if let Some((end, take, matched)) =
                 Self::best_match(&self.toks, n, &self.toks, cur_tok, slots, 5, cap5)
             {
-                return self.toks[end..end + take]
-                    .iter()
-                    .map(|&t| t as i32)
-                    .collect();
+                return (
+                    self.toks[end..end + take]
+                        .iter()
+                        .map(|&t| t as i32)
+                        .collect(),
+                    matched,
+                );
             }
         }
         // Unlock 4-gram and 3-gram once inside an active copy/edit/RAG region.
@@ -929,32 +938,38 @@ impl PromptLookup {
                 cur_tok,
             );
             if let Some(slots) = self.idx4.get(&key4) {
-                if let Some((end, take)) =
+                if let Some((end, take, matched)) =
                     Self::best_match(&self.toks, n, &self.toks, cur_tok, slots, 4, max_k)
                 {
-                    return self.toks[end..end + take]
-                        .iter()
-                        .map(|&t| t as i32)
-                        .collect();
+                    return (
+                        self.toks[end..end + take]
+                            .iter()
+                            .map(|&t| t as i32)
+                            .collect(),
+                        matched,
+                    );
                 }
             }
         }
         if self.hit_ewma >= 0.55 {
             let key3 = Self::pack3(self.toks[n - 2], self.toks[n - 1], cur_tok);
             if let Some(slots) = self.idx3.get(&key3) {
-                if let Some((end, take)) =
+                if let Some((end, take, matched)) =
                     Self::best_match(&self.toks, n, &self.toks, cur_tok, slots, 3, max_k)
                 {
-                    return self.toks[end..end + take]
-                        .iter()
-                        .map(|&t| t as i32)
-                        .collect();
+                    return (
+                        self.toks[end..end + take]
+                            .iter()
+                            .map(|&t| t as i32)
+                            .collect(),
+                        matched,
+                    );
                 }
             }
         }
         // Cross-turn fallback: strict 5-gram match against recent archived session turns.
         if let Some(slots) = self.hist_idx5.get(&key5) {
-            if let Some((end, take)) = Self::best_match(
+            if let Some((end, take, matched)) = Self::best_match(
                 &self.hist_toks,
                 self.hist_toks.len(),
                 &self.toks,
@@ -963,13 +978,42 @@ impl PromptLookup {
                 5,
                 cap5,
             ) {
-                return self.hist_toks[end..end + take]
-                    .iter()
-                    .map(|&t| t as i32)
-                    .collect();
+                return (
+                    self.hist_toks[end..end + take]
+                        .iter()
+                        .map(|&t| t as i32)
+                        .collect(),
+                    matched,
+                );
             }
         }
-        Vec::new()
+        (Vec::new(), 0)
+    }
+
+    // Cold 3-grams are eligible only with a confident neural head. Check
+    // them last so they cannot displace a longer cross-turn match.
+    fn cold_tiny(&self, token: u32, cap: usize) -> Option<Vec<i32>> {
+        let n = self.toks.len();
+        if n < 2 || self.hit_ewma >= 0.55 {
+            return None;
+        }
+        let key = Self::pack3(self.toks[n - 2], self.toks[n - 1], token);
+        let slots = self.idx3.get(&key)?;
+        let (end, take, matched) = Self::best_match(
+            &self.toks,
+            n,
+            &self.toks,
+            token,
+            slots,
+            3,
+            cap.min(PL_MAX_DEPTH),
+        )?;
+        (matched <= 5).then(|| {
+            self.toks[end..end + take]
+                .iter()
+                .map(|&id| id as i32)
+                .collect()
+        })
     }
 
     /// Non-mutating N-gram probe for Hybrid `SAM + N-gram + DFlash2` tree merging.
@@ -991,7 +1035,7 @@ impl PromptLookup {
                 cur_tok,
             );
             if let Some(slots) = self.idx5.get(&key5) {
-                if let Some((end, take)) =
+                if let Some((end, take, _)) =
                     Self::best_match(&self.toks, n, &self.toks, cur_tok, slots, 5, max_k)
                 {
                     out.extend_from_slice(&self.toks[end..end + take]);
@@ -999,7 +1043,7 @@ impl PromptLookup {
                 }
             }
             if let Some(slots) = self.hist_idx5.get(&key5) {
-                if let Some((end, take)) = Self::best_match(
+                if let Some((end, take, _)) = Self::best_match(
                     &self.hist_toks,
                     self.hist_toks.len(),
                     &self.toks,
@@ -1021,7 +1065,7 @@ impl PromptLookup {
                 cur_tok,
             );
             if let Some(slots) = self.idx4.get(&key4) {
-                if let Some((end, take)) =
+                if let Some((end, take, _)) =
                     Self::best_match(&self.toks, n, &self.toks, cur_tok, slots, 4, max_k)
                 {
                     out.extend_from_slice(&self.toks[end..end + take]);
@@ -1031,7 +1075,7 @@ impl PromptLookup {
         }
         let key3 = Self::pack3(self.toks[n - 2], self.toks[n - 1], cur_tok);
         if let Some(slots) = self.idx3.get(&key3) {
-            if let Some((end, take)) =
+            if let Some((end, take, _)) =
                 Self::best_match(&self.toks, n, &self.toks, cur_tok, slots, 3, max_k)
             {
                 out.extend_from_slice(&self.toks[end..end + take]);
@@ -3072,8 +3116,17 @@ fn admitted_namespaces_separate_streamed_resident_and_step() {
     assert_eq!(a.tag(false, true), resident + ":step-v2");
 }
 
-fn wide_copy_eligible(strict_greedy: bool, metal_steps: bool, special_verifier: bool) -> bool {
-    strict_greedy && metal_steps && !special_verifier
+// Tree expansion can prioritize a sibling for scheduling. Compare the
+// unmodified depth-one probabilities before grafting any external hints.
+fn dflash_head(tree: &model::dflash::CandidateTree) -> Option<(u32, f32)> {
+    (1..tree.len)
+        .filter(|&i| tree.parents[i] == 0)
+        .map(|i| (tree.tokens[i], tree.raw_survivals[i]))
+        .reduce(|a, b| if b.1 > a.1 { b } else { a })
+}
+
+fn wide_copy_eligible(strict_greedy: bool, resident_backend: bool, special_verifier: bool) -> bool {
+    strict_greedy && resident_backend && !special_verifier
 }
 
 #[test]
@@ -4830,6 +4883,7 @@ impl Qwen4Engine {
         let mut n_ep_edges = 0usize;
         let mut block2_ran = false;
         let mut neural_ran = false;
+        let mut tiny_copy = false;
         let mut fused_tree = None;
         let mut tail_buf = [0u32; crate::workspace_sam::SAM_QUERY_WINDOW];
         let (
@@ -4945,8 +4999,22 @@ impl Qwen4Engine {
                 df.episodic
                     .filter_copy(df.sam.tokens(), token, &mut df.sam_draft_buf);
             }
+            // Preserve the zero-draft bypass for long copies and rounds without
+            // a neural head. Peek without spending a cooldown or calibration step.
+            let pending = linear_copy_hit.filter(|&(_, matched, _)| {
+                if matched >= 8 || df.sam_draft_buf.is_empty() {
+                    return false;
+                }
+                let mut guard = df.guard.clone();
+                let decision = if adaptive {
+                    guard.decide_horizon()
+                } else {
+                    guard.decide()
+                };
+                decision == model::dflash::GuardDecision::RunNeural
+            });
             if let Some((copy_src, match_len, ws_sam_hit)) =
-                linear_copy_hit.filter(|_| !df.sam_draft_buf.is_empty())
+                linear_copy_hit.filter(|_| pending.is_none() && !df.sam_draft_buf.is_empty())
             {
                 // Arm 1: `LinearCopy` (`0.00 ms` draft).
                 // - Cap `ReanchoredSam` to 8 tokens until empirically proven (>= 2 obs & rate >= 0.80).
@@ -5153,7 +5221,7 @@ impl Qwen4Engine {
                             )
                         }
                     }
-                    model::dflash::GuardDecision::RunNeural => {
+                    model::dflash::GuardDecision::RunNeural => 'neural: {
                         neural_ran = true;
                         // Arm 3: `NeuralPlusHints` (DFlash2 + cheap hints + exact Sequoia 2D Tree-DP).
                         // Cheap hints are grafted alongside DFlash2; never bypass neural drafting
@@ -5244,7 +5312,7 @@ impl Qwen4Engine {
                                     .is_enabled()
                                     .then_some((&df.episodic, ep_hist_tail));
                                 let td = std::time::Instant::now();
-                                let mut c = {
+                                let c = {
                                     let _pin =
                                         qwen4exp::graph::PinCpuGuard::enter(df.pool.cpus()[0]);
                                     df.model.draft_candidate_tree_seeded_with_episodic(
@@ -5269,71 +5337,6 @@ impl Qwen4Engine {
                                 b1_draft_ms = dt_s * 1e3;
                                 self.spec_cost.observe_draft(b1_draft_ms);
 
-                                if fusion {
-                                    sources = horizon::FusionSources::neural(&c);
-                                    if df.hybrid_tree_enabled && df.sam_enabled {
-                                        if let Some(scope) = self.sam_scope.as_ref() {
-                                            for (matched, chain) in scope.fusion_hints(
-                                                &self.lexicon,
-                                                tail_slice,
-                                                sam_max_draft,
-                                            ) {
-                                                sources.workspace(&mut c, &[(matched, &chain)]);
-                                                grafted_hybrid = true;
-                                            }
-                                        }
-                                    }
-                                }
-                                if self.extent.is_some() {
-                                    neural = Some(c);
-                                }
-                                if df.hybrid_tree_enabled && budget >= 2 {
-                                    grafted_hybrid |= graft_cheap_hints_into_candidate_tree(
-                                        &df.sam,
-                                        df.sam_enabled,
-                                        sam_len_matches,
-                                        if fusion {
-                                            None
-                                        } else {
-                                            self.sam_scope.as_ref()
-                                        },
-                                        &self.lookup,
-                                        &df.ouroboros,
-                                        &df.recycler,
-                                        prev_tok,
-                                        token,
-                                        tail_slice,
-                                        sam_max_draft,
-                                        b1_cand_cap,
-                                        &mut df.sam_draft_buf,
-                                        &mut c,
-                                    );
-                                }
-                                if df.episodic.is_enabled() && budget >= 2 {
-                                    let ep_merge =
-                                        model::episodic::merge_episodic_into_candidate_tree(
-                                            &df.episodic,
-                                            ep_hist_tail,
-                                            df.model.last_draft_hidden(0),
-                                            if fusion {
-                                                model::dflash::TREE_DP_MAX_CAND
-                                            } else {
-                                                b1_cand_cap
-                                            },
-                                            &mut c,
-                                        );
-                                    if ep_merge.injected + ep_merge.replaced + ep_merge.boosted > 0
-                                    {
-                                        grafted_hybrid = true;
-                                        let (e, ne) = model::episodic::collect_episodic_edges(
-                                            &c,
-                                            ep_merge.touched_mask,
-                                        );
-                                        episodic_mask = ep_merge.touched_mask;
-                                        ep_edges = e;
-                                        n_ep_edges = ne;
-                                    }
-                                }
                                 c
                             } else {
                                 let td = std::time::Instant::now();
@@ -5366,6 +5369,130 @@ impl Qwen4Engine {
                                 c
                             };
 
+                            // Probe the extra 3/4-token suffixes only after normal
+                            // bypasses miss. These require the high-probability boost.
+                            let head = dflash_head(&cand);
+                            let short = pending.or_else(|| {
+                                if !df.sam_enabled
+                                    || !sam_len_matches
+                                    || linear_copy_hit.is_some()
+                                    || !head.is_some_and(|(_, p)| p >= 0.50)
+                                {
+                                    return None;
+                                }
+                                let matched = df.sam.try_draft_with_match_len(
+                                    token,
+                                    3,
+                                    4,
+                                    sam_max_draft.min(PL_MAX_DEPTH),
+                                    &mut df.sam_draft_buf,
+                                )?;
+                                (matched < sam_min_match).then_some((
+                                    model::dflash::LinearCopySource::LiveSam,
+                                    matched,
+                                    false,
+                                ))
+                            });
+                            if let Some((src, matched, workspace)) = short {
+                                let decision =
+                                    native_sam::agreement(matched, df.sam_draft_buf[0], head);
+                                tiny_copy = decision == native_sam::Agreement::Tiny;
+                                if tiny_copy
+                                    || (pending.is_some()
+                                        && decision == native_sam::Agreement::Normal)
+                                {
+                                    let k =
+                                        df.sam_draft_buf.len().min(budget - 1).min(PL_MAX_DEPTH);
+                                    for i in 0..k {
+                                        vtoks[i + 1] = df.sam_draft_buf[i] as i32;
+                                        parents[i + 1] = i as i32;
+                                    }
+                                    let mut surv = [1.; qwen4exp::mtp_graph::MAX_VERIFY];
+                                    let len = df
+                                        .copy_survivals
+                                        .fill_survivals(src, matched, k, &mut surv);
+                                    break 'neural (
+                                        model::dflash::DraftArm::LinearCopy,
+                                        k,
+                                        Some(src),
+                                        workspace,
+                                        false,
+                                        None,
+                                        len,
+                                        surv,
+                                        surv,
+                                        b1_draft_ms,
+                                    );
+                                }
+                            }
+
+                            if df.tree_enabled && neural_max_draft > 0 {
+                                if fusion {
+                                    sources = horizon::FusionSources::neural(&cand);
+                                    if df.hybrid_tree_enabled && df.sam_enabled {
+                                        if let Some(scope) = self.sam_scope.as_ref() {
+                                            for (matched, chain) in scope.fusion_hints(
+                                                &self.lexicon,
+                                                tail_slice,
+                                                sam_max_draft,
+                                            ) {
+                                                sources.workspace(&mut cand, &[(matched, &chain)]);
+                                                grafted_hybrid = true;
+                                            }
+                                        }
+                                    }
+                                }
+                                if self.extent.is_some() {
+                                    neural = Some(cand);
+                                }
+                                if df.hybrid_tree_enabled && budget >= 2 {
+                                    grafted_hybrid |= graft_cheap_hints_into_candidate_tree(
+                                        &df.sam,
+                                        df.sam_enabled,
+                                        sam_len_matches,
+                                        if fusion {
+                                            None
+                                        } else {
+                                            self.sam_scope.as_ref()
+                                        },
+                                        &self.lookup,
+                                        &df.ouroboros,
+                                        &df.recycler,
+                                        prev_tok,
+                                        token,
+                                        tail_slice,
+                                        sam_max_draft,
+                                        b1_cand_cap,
+                                        &mut df.sam_draft_buf,
+                                        &mut cand,
+                                    );
+                                }
+                                if df.episodic.is_enabled() && budget >= 2 {
+                                    let ep_merge =
+                                        model::episodic::merge_episodic_into_candidate_tree(
+                                            &df.episodic,
+                                            ep_hist_tail,
+                                            df.model.last_draft_hidden(0),
+                                            if fusion {
+                                                model::dflash::TREE_DP_MAX_CAND
+                                            } else {
+                                                b1_cand_cap
+                                            },
+                                            &mut cand,
+                                        );
+                                    if ep_merge.injected + ep_merge.replaced + ep_merge.boosted > 0
+                                    {
+                                        grafted_hybrid = true;
+                                        let (e, ne) = model::episodic::collect_episodic_edges(
+                                            &cand,
+                                            ep_merge.touched_mask,
+                                        );
+                                        episodic_mask = ep_merge.touched_mask;
+                                        ep_edges = e;
+                                        n_ep_edges = ne;
+                                    }
+                                }
+                            }
                             if let Some(repair) = &mut self.repair {
                                 repair.augment(
                                     &mut cand,
@@ -5908,7 +6035,7 @@ impl Qwen4Engine {
 
         {
             let df = self.dflash2.as_mut().unwrap();
-            if let Some(src) = copy_source {
+            if let Some(src) = copy_source.filter(|_| !tiny_copy) {
                 df.copy_survivals.observe(src, n_draft, accepted);
             }
             let pure_neural = self.spec_cost.observe_neural_round(
@@ -6239,86 +6366,7 @@ impl Qwen4Engine {
             max_draft
         };
         let pl_max = max_draft.min(PL_MAX_DEPTH);
-        let wide_greedy = wide_copy_eligible(
-            self.strict_greedy,
-            metal_steps,
-            sampler.is_some() || choose.is_some() || triple.is_some(),
-        );
-        let copies = self.lookup.native_copies(
-            pos,
-            token,
-            copy_cap,
-            self.sam_scope.as_ref(),
-            &self.lexicon,
-            wide_greedy,
-        );
-        let ready = self.lookup.sources.ready.take();
-        let hint = if wide_greedy && copy_cap >= 4 && self.lookup.toks.len() == pos {
-            ready
-                .filter(|(winner, _)| *winner == token)
-                .map(|(_, h)| h)
-                .or_else(|| self.lookup.sources.query(&self.lookup.toks, &[token]))
-                .filter(|h| {
-                    h.source != sources::Source::Local
-                        && copies.iter().flatten().all(|c| c.matched < h.matched)
-                })
-        } else {
-            None
-        };
-        let wide_copy = if wide_greedy {
-            native_sam::Race::confident_copy(&copies)
-        } else {
-            None
-        };
-        let selected = if hint.is_some() {
-            None
-        } else {
-            wide_copy.or_else(|| native_sam::Race::select(&copies, &self.spec_cost, mtp_best))
-        };
-        let hit = self.lookup.hit_ewma;
-        let (pl_drafts, pl_chosen) = if let Some(h) = hint {
-            let limit = match h.matched {
-                0..=7 => 4,
-                8..=11 => 8,
-                12..=15 => 12,
-                _ => 24,
-            };
-            let ids = h.tokens(copy_cap.min(limit));
-            (ids.iter().map(|&t| t as i32).collect(), Some(ids.len()))
-        } else if let Some((source, k)) = selected {
-            let draft = copies[source].as_ref().unwrap().tokens[..k]
-                .iter()
-                .map(|&t| t as i32)
-                .collect();
-            (draft, Some(k))
-        } else if copies.iter().any(Option::is_some) {
-            (Vec::new(), None)
-        } else {
-            let draft = self.lookup.propose(token, pl_max);
-            let k = self.spec_cost.best_pl(draft.len(), hit);
-            (draft, k)
-        };
-
-        let mut vtoks = [0i32; qwen4exp::mtp_graph::MAX_VERIFY];
-        let mut parents = [-1i32; qwen4exp::mtp_graph::MAX_VERIFY];
-        let mut cum_ps = [0.0f32; qwen4exp::mtp_graph::MAX_VERIFY];
-        vtoks[0] = token as i32;
-        parents[0] = -1;
-        cum_ps[0] = 1.0;
-
-        let mut n_nodes = 1usize;
-        // One stochastic child per parent. Never reorder, prune, or switch
-        // sources after drawing it. Only earlier draws influence the next depth.
-        let mut laws = Vec::new();
-        let mut used_pl = false;
-        let mut used_vtcm = false;
-        let mut ran_mtp_root = false;
-        let mut greedy_bins = [0; 4];
-        let mut greedy_len = 0;
-        let mut pl_branch_len = 0usize;
-        let mut max_tree_depth = 0usize;
-
-        // Helper closure-free inline step 0 (fused catch-up + top-K root draft in blk.40).
+        // Fused catch-up and top-k root draft in blk.40.
         let run_mtp_root = |this: &mut Self,
                             root_tok: i32,
                             toks_out: &mut [i32],
@@ -6376,6 +6424,163 @@ impl Qwen4Engine {
             res.map_err(EngineError)
         };
 
+        // Both resident backends support linear graphs up to verify_cap().
+        // Wide GDN replay is optional and does not set the graph width.
+        let resident_cpu = spec_tree::LINUX_ARM
+            && self
+                ._experts
+                .as_ref()
+                .is_some_and(|e| e.is_fully_resident());
+        let wide_greedy = wide_copy_eligible(
+            self.strict_greedy && !self.is_fast_mode_active(),
+            metal_steps || resident_cpu,
+            sampler.is_some() || choose.is_some() || triple.is_some(),
+        );
+        let mut copies = self.lookup.native_copies(
+            pos,
+            token,
+            copy_cap,
+            self.sam_scope.as_ref(),
+            &self.lexicon,
+            wide_greedy,
+        );
+        let ready = self.lookup.sources.ready.take();
+        let mut hint = if wide_greedy && copy_cap >= 4 && self.lookup.toks.len() == pos {
+            ready
+                .filter(|(winner, _)| *winner == token)
+                .map(|(_, h)| h)
+                .or_else(|| self.lookup.sources.query(&self.lookup.toks, &[token]))
+                .filter(|h| {
+                    h.source != sources::Source::Local
+                        && copies.iter().flatten().all(|c| c.matched < h.matched)
+                })
+        } else {
+            None
+        };
+        let vdraft = if triple.is_none() {
+            self.vdraft
+                .as_mut()
+                .and_then(|d| d.propose(pos, token, max_draft))
+        } else {
+            None
+        };
+        let mut rtoks = [0i32; MTP_SPARSE_SUPPORT];
+        let mut rprobs = [0.0f32; MTP_SPARSE_SUPPORT];
+        let support = if sampler.is_some() {
+            MTP_SPARSE_SUPPORT
+        } else {
+            MTP_TREE_TOPK
+        };
+        let mut ran_mtp_root = false;
+        let can_probe = mtp_best.is_some() && triple.is_none() && vdraft.is_none();
+        let mut cold_tiny = false;
+        let mut fallback = if hint.is_none() && copies.iter().all(Option::is_none) {
+            let ready = self.lookup.cooldown == 0;
+            let mut proposal = self.lookup.propose_matched(token, pl_max);
+            if ready && can_probe && proposal.0.is_empty() {
+                if let Some(ids) = self.lookup.cold_tiny(token, pl_max) {
+                    proposal = (ids, 3);
+                    cold_tiny = true;
+                }
+            }
+            proposal
+        } else {
+            (Vec::new(), 0)
+        };
+        // Probe once. Keep the root KV and top-k for the normal tree/chain on disagreement.
+        let short = hint.map_or_else(
+            || {
+                copies.iter().flatten().any(|c| c.matched < 8)
+                    || (!fallback.0.is_empty() && fallback.1 < 8)
+            },
+            |h| h.matched < 8,
+        );
+        // A confident long winner needs no neural probe even when another
+        // source offers a short suffix. Gating can only remove its competitor.
+        let long_winner = wide_greedy
+            && native_sam::Race::confident_copy(&copies)
+                .is_some_and(|(i, _)| copies[i].as_ref().unwrap().matched >= 8);
+        let head = if short && can_probe && !long_winner {
+            run_mtp_root(
+                self,
+                token as i32,
+                &mut rtoks[..support],
+                &mut rprobs[..support],
+            )?;
+            ran_mtp_root = true;
+            Some((rtoks[0] as u32, rprobs[0]))
+        } else {
+            None
+        };
+        native_sam::Race::gate(&mut copies, head);
+        let mut tiny_copy = false;
+        if let Some(h) = hint {
+            match native_sam::agreement(h.matched, h.tokens(1)[0], head) {
+                native_sam::Agreement::Reject => hint = None,
+                native_sam::Agreement::Tiny => tiny_copy = true,
+                native_sam::Agreement::Normal => {}
+            }
+        }
+        if let Some(&first) = fallback.0.first() {
+            match native_sam::agreement(fallback.1, first as u32, head) {
+                native_sam::Agreement::Reject => fallback.0.clear(),
+                native_sam::Agreement::Normal if cold_tiny => fallback.0.clear(),
+                native_sam::Agreement::Tiny => tiny_copy = true,
+                native_sam::Agreement::Normal => {}
+            }
+        }
+        let wide_copy = if wide_greedy {
+            native_sam::Race::confident_copy(&copies)
+        } else {
+            None
+        };
+        let selected = if hint.is_some() {
+            None
+        } else {
+            wide_copy.or_else(|| native_sam::Race::select(&copies, &self.spec_cost, mtp_best))
+        };
+        let hit = self.lookup.hit_ewma;
+        let (pl_drafts, pl_chosen) = if let Some(h) = hint {
+            let limit = match h.matched {
+                _ if tiny_copy => PL_MAX_DEPTH,
+                0..=7 => 4,
+                8..=11 => 8,
+                12..=15 => 12,
+                _ => 24,
+            };
+            let ids = h.tokens(copy_cap.min(limit));
+            (ids.iter().map(|&t| t as i32).collect(), Some(ids.len()))
+        } else if let Some((source, k)) = selected {
+            let copy = copies[source].as_ref().unwrap();
+            tiny_copy = copy.tiny;
+            let draft = copy.tokens[..k].iter().map(|&t| t as i32).collect();
+            (draft, Some(k))
+        } else if copies.iter().any(Option::is_some) {
+            (Vec::new(), None)
+        } else {
+            let draft = fallback.0;
+            let k = self.spec_cost.best_pl(draft.len(), hit);
+            (draft, k)
+        };
+
+        let mut vtoks = [0i32; qwen4exp::mtp_graph::MAX_VERIFY];
+        let mut parents = [-1i32; qwen4exp::mtp_graph::MAX_VERIFY];
+        let mut cum_ps = [0.0f32; qwen4exp::mtp_graph::MAX_VERIFY];
+        vtoks[0] = token as i32;
+        parents[0] = -1;
+        cum_ps[0] = 1.0;
+
+        let mut n_nodes = 1usize;
+        // One stochastic child per parent. Never reorder, prune, or switch
+        // sources after drawing it. Only earlier draws influence the next depth.
+        let mut laws = Vec::new();
+        let mut used_pl = false;
+        let mut used_vtcm = false;
+        let mut greedy_bins = [0; 4];
+        let mut greedy_len = 0;
+        let mut pl_branch_len = 0usize;
+        let mut max_tree_depth = 0usize;
+
         let experiment = mtp_info.and_then(|(_, depth)| {
             let mtp = self.mtp.as_ref()?;
             let mut width = mtp.budget?;
@@ -6408,11 +6613,7 @@ impl Qwen4Engine {
                 parents[i] = (i - 1) as i32;
             }
             n_nodes = block.len();
-        } else if let Some(ids) = self
-            .vdraft
-            .as_mut()
-            .and_then(|d| d.propose(pos, token, max_draft))
-        {
+        } else if let Some(ids) = vdraft {
             for (i, &id) in ids.iter().enumerate() {
                 vtoks[i + 1] = id as i32;
                 parents[i + 1] = i as i32;
@@ -6421,10 +6622,10 @@ impl Qwen4Engine {
             used_vtcm = true;
         } else if let Some((width, depth)) = experiment {
             let started = std::time::Instant::now();
-            let mut ids = [0; 3];
-            let mut probs = [0.; 3];
-            run_mtp_root(self, token as i32, &mut ids, &mut probs)?;
-            ran_mtp_root = true;
+            if !ran_mtp_root {
+                run_mtp_root(self, token as i32, &mut rtoks[..3], &mut rprobs[..3])?;
+                ran_mtp_root = true;
+            }
             let m = self.mtp.as_mut().unwrap();
             let h = m.h_dim;
             let mut plan = spec_tree::Plan::new(token, choose.is_some() || sampler.is_some());
@@ -6434,7 +6635,7 @@ impl Qwen4Engine {
                     self.spec_cost.predict_verify_ms(1) as f32,
                 );
             }
-            plan.expand(&m.calibration, 0, &ids, &probs);
+            plan.expand(&m.calibration, 0, &rtoks[..3], &rprobs[..3]);
             // Scratch KV cells are distinct even when two siblings share a position.
             // Slot zero is the committed root. At most 3+2+2+2 temporary slots.
             let mut slot = [0usize; model::dflash::TREE_DP_MAX_CAND];
@@ -6521,113 +6722,38 @@ impl Qwen4Engine {
             }
             planned = Some(plan);
         } else if let Some(pl_n) = pl_chosen {
-            // Fast path: high-confidence verbatim copy streak -> pure zero-cost PromptLookup chain.
-            if hint.is_some()
-                || selected.is_some()
-                || sampler.is_some()
-                || mtp_best.is_none()
-                || hit >= 0.80
-                || max_nodes < 4
+            used_pl = true;
+            pl_branch_len = pl_n;
+            for i in 0..pl_n {
+                vtoks[1 + i] = pl_drafts[i];
+                parents[1 + i] = i as i32;
+            }
+            n_nodes = 1 + pl_n;
+            // Preserve the optional runner-up on an agreeing prompt lookup.
+            if ran_mtp_root
+                && selected.is_none()
+                && hint.is_none()
+                && sampler.is_none()
+                && hit < 0.80
+                && max_nodes >= 4
+                && n_nodes < max_nodes
+                && rprobs[1] >= MTP_SIBLING_PROB_FLOOR
             {
-                used_pl = true;
-                pl_branch_len = pl_n;
-                for i in 0..pl_n {
-                    vtoks[1 + i] = pl_drafts[i];
-                    parents[1 + i] = i as i32;
-                }
-                n_nodes = 1 + pl_n;
-            } else {
-                // Hybrid PromptLookup + MTP Tree: run 1 fused blk.40 root check; if PL & MTP disagree,
-                // verify BOTH the PL branch and the MTP branch in the same tree!
-                used_pl = true;
-                let mut rtoks = [0i32; MTP_TREE_TOPK];
-                let mut rprobs = [0.0f32; MTP_TREE_TOPK];
-                run_mtp_root(self, token as i32, &mut rtoks, &mut rprobs)?;
-                ran_mtp_root = true;
-
-                if rtoks[0] == pl_drafts[0] {
-                    // PL and MTP agree on depth-1 token -> keep full PL chain + optional free backup branch!
-                    let pl_take = pl_n.min(max_nodes - 1);
-                    pl_branch_len = pl_take;
-                    for i in 0..pl_take {
-                        vtoks[1 + i] = pl_drafts[i];
-                        parents[1 + i] = i as i32;
-                    }
-                    n_nodes = 1 + pl_take;
-                    if n_nodes < max_nodes && rprobs[1] >= MTP_SIBLING_PROB_FLOOR {
-                        let exp_pl_toks =
-                            1.0 + (pl_take as f32) * self.lookup.hit_ewma.clamp(0.70, 0.98);
-                        let base_ms = self.spec_cost.predict_verify_ms(n_nodes) as f32;
-                        if self.spec_cost.marginal_value_gain(
-                            exp_pl_toks,
-                            base_ms,
-                            n_nodes,
-                            n_nodes as f32,
-                            rprobs[1],
-                            true,
-                            false,
-                        ) > 0.0
-                        {
-                            vtoks[n_nodes] = rtoks[1];
-                            parents[n_nodes] = 0;
-                            n_nodes += 1;
-                        }
-                    }
-                } else {
-                    // Disagree: if MTP is strongly confident (>= 0.65), split 3 PL + up to 2 MTP;
-                    // otherwise keep 4 PL + 1 free MTP backup (zero extra blk.40 call!).
-                    let want_mtp2 = rprobs[0] >= 0.65;
-                    let pl_cap = if want_mtp2 { 3 } else { 4 };
-                    let pl_take = pl_n.min(pl_cap).min(max_nodes - 2);
-                    pl_branch_len = pl_take;
-                    for i in 0..pl_take {
-                        vtoks[1 + i] = pl_drafts[i];
-                        parents[1 + i] = i as i32;
-                    }
-                    n_nodes = 1 + pl_take;
-                    if n_nodes < max_nodes && rprobs[0] >= MTP_PROB_FLOOR {
-                        let mtp_idx = n_nodes;
-                        vtoks[mtp_idx] = rtoks[0];
-                        parents[mtp_idx] = 0;
-                        n_nodes += 1;
-                        // Extend MTP backup branch to depth 2 only when MTP is strongly confident.
-                        if want_mtp2 && n_nodes < max_nodes {
-                            let h_dim = self.mtp.as_ref().unwrap().h_dim;
-                            let mut btoks = [0i32; MTP_TREE_TOPK];
-                            let mut bprobs = [0.0f32; MTP_TREE_TOPK];
-                            let cell = (pos + mtp_idx) as u32;
-                            let td = std::time::Instant::now();
-                            let res = {
-                                let m = self.mtp.as_mut().unwrap();
-                                m.h_batch_in[..h_dim].copy_from_slice(&m.h_tree[..h_dim]);
-                                self.ctx.mtp_step_batch_topk(
-                                    &[rtoks[0]],
-                                    &m.h_batch_in[..h_dim],
-                                    pos,
-                                    pos + 1,
-                                    &[cell],
-                                    &[],
-                                    &[0],
-                                    0,
-                                    self.threads,
-                                    MTP_TREE_TOPK,
-                                    &mut btoks,
-                                    &mut bprobs,
-                                    &mut m.h_batch_out[..h_dim],
-                                )
-                            };
-                            self.spec_cost
-                                .observe_draft(td.elapsed().as_secs_f64() * 1e3);
-                            res.map_err(EngineError)?;
-                            if bprobs[0] >= MTP_PROB_FLOOR
-                                && rprobs[0] * bprobs[0] >= MTP_CUM_PROB_FLOOR
-                            {
-                                vtoks[n_nodes] = btoks[0];
-                                parents[n_nodes] = mtp_idx as i32;
-                                n_nodes += 1;
-                            }
-                        }
-                    }
+                let expected = 1.0 + pl_n as f32 * hit.clamp(0.70, 0.98);
+                let base_ms = self.spec_cost.predict_verify_ms(n_nodes) as f32;
+                if self.spec_cost.marginal_value_gain(
+                    expected,
+                    base_ms,
+                    n_nodes,
+                    n_nodes as f32,
+                    rprobs[1],
+                    true,
+                    false,
+                ) > 0.0
+                {
+                    vtoks[n_nodes] = rtoks[1];
+                    parents[n_nodes] = 0;
+                    n_nodes += 1;
                 }
             }
         } else {
@@ -6635,20 +6761,15 @@ impl Qwen4Engine {
                 return Ok(None);
             };
             let h_dim = self.mtp.as_ref().unwrap().h_dim;
-            let mut rtoks = [0i32; MTP_SPARSE_SUPPORT];
-            let mut rprobs = [0.0f32; MTP_SPARSE_SUPPORT];
-            let support = if sampler.is_some() {
-                MTP_SPARSE_SUPPORT
-            } else {
-                MTP_TREE_TOPK
-            };
-            run_mtp_root(
-                self,
-                token as i32,
-                &mut rtoks[..support],
-                &mut rprobs[..support],
-            )?;
-            ran_mtp_root = true;
+            if !ran_mtp_root {
+                run_mtp_root(
+                    self,
+                    token as i32,
+                    &mut rtoks[..support],
+                    &mut rprobs[..support],
+                )?;
+                ran_mtp_root = true;
+            }
 
             let (k_chain, split) = if metal_steps {
                 metal_mtp_plan(
@@ -7195,11 +7316,9 @@ impl Qwen4Engine {
         }
         // The generation queue stages the suffix until consume_spec_token.
         self.observe_workspace_sam(&[token]);
-        self.lookup.race.observe(
-            &copies,
-            selected.filter(|_| triple.is_none() && !used_vtcm),
-            &argmaxes,
-        );
+        self.lookup
+            .race
+            .observe(&copies, selected.filter(|_| used_pl), &argmaxes);
 
         if let Some(start) = drafting {
             self.spec_times.0 += (tv - start).as_secs_f64();
@@ -7210,7 +7329,7 @@ impl Qwen4Engine {
         self.spec_win.record_commit(commit_m, &path);
         self.spec_win.full_rows = need_all_logits && rank == 0;
 
-        if used_pl {
+        if used_pl && !tiny_copy {
             let pl_acc = if commit_m > 1 && path[1] == 1 {
                 accepted.min(pl_branch_len)
             } else {
@@ -9038,6 +9157,66 @@ mod tests {
     }
 
     #[test]
+    fn head_agreement_uses_neural_root_probabilities() {
+        use native_sam::{agreement, Agreement::*};
+        let mut tree = model::dflash::CandidateTree::root_only(1);
+        assert_eq!(agreement(3, 7, dflash_head(&tree)), Normal);
+        let sibling = tree.push(0, 7, 0.45).unwrap();
+        tree.push(sibling, 8, 0.40).unwrap();
+        tree.push(0, 9, 0.50).unwrap();
+        let head = dflash_head(&tree);
+        assert_eq!(head, Some((9, 0.50)));
+        for n in 3..=7 {
+            assert_eq!(agreement(n, 7, head), Reject);
+            assert_eq!(agreement(n, 9, head), if n <= 5 { Tiny } else { Normal });
+        }
+        assert_eq!(agreement(8, 7, head), Normal);
+    }
+
+    #[test]
+    fn prompt_lookup_preserves_extended_matches_and_bounds_tiny_copies() {
+        let mut lookup = PromptLookup::new();
+        lookup.extend(&(1..=32).collect::<Vec<_>>());
+        lookup.extend(&[1, 2]);
+        assert!(lookup.propose(3, 7).is_empty());
+        assert_eq!(lookup.cold_tiny(3, 24).unwrap(), [4, 5, 6, 7, 8, 9, 10]);
+        assert_eq!(lookup.cold_tiny(3, 2).unwrap(), [4, 5]);
+        lookup.extend(&[3, 4, 5, 6, 7]);
+        let (tokens, matched) = lookup.propose_matched(8, 7);
+        assert_eq!((tokens[0], matched), (9, 8));
+        assert_eq!(
+            native_sam::agreement(matched, 9, Some((10, 1.))),
+            native_sam::Agreement::Normal
+        );
+    }
+
+    #[test]
+    fn wide_copy_respects_residency_and_verify_rows() {
+        assert!(!wide_copy_eligible(true, false, false));
+        let mut lookup = PromptLookup::new();
+        lookup.native_sam = Some(model::dflash::SuffixAutomaton::new());
+        lookup.extend(&(1..=100).collect::<Vec<_>>());
+        lookup.extend(&(1..64).collect::<Vec<_>>());
+        lookup.hit_ewma = 1.;
+        for cap in [5, 16, 25, 50] {
+            let rows =
+                Qwen4Engine::verify_cap_with_graph_slots(Some(cap), DEFAULT_GRAPH_VERIFY_SLOTS);
+            let copies = lookup.native_copies(
+                lookup.toks.len(),
+                64,
+                rows - 1,
+                None,
+                &Default::default(),
+                true,
+            );
+            assert_eq!(
+                native_sam::Race::confident_copy(&copies),
+                Some((0, cap.min(25) - 1))
+            );
+        }
+    }
+
+    #[test]
     fn native_sam_follows_committed_history() {
         let mut lookup = PromptLookup::new();
         let prompt = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 1, 2, 3];
@@ -9069,6 +9248,9 @@ mod tests {
         lookup.extend(&(1..=40).collect::<Vec<_>>());
         lookup.extend(&[1, 2, 3]);
         assert_eq!(lookup.native_copy(43, 4, 24, None).unwrap(), [5, 6, 7, 8]);
+        let mut copies = lookup.native_copies(43, 4, 24, None, &Default::default(), false);
+        native_sam::Race::gate(&mut copies, Some((5, 0.50)));
+        assert_eq!(copies[0].as_ref().unwrap().tokens, [5, 6, 7, 8, 9, 10, 11]);
         lookup.extend(&[4, 5, 6, 7]);
         assert_eq!(lookup.native_copy(47, 8, 24, None).unwrap().len(), 15);
         for _ in 0..4 {
