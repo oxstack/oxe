@@ -1905,7 +1905,16 @@ impl Kv {
         if stage.positions != 0 {
             *stage = DsaStage::default();
         }
+        #[cfg(target_os = "macos")]
+        let candidate = others
+            .is_empty()
+            .then(|| crate::metal::dsa::shadow(self, s, &q, &iq, &proj))
+            .flatten();
         self.decode_attention(s, &mut q, &iq, &proj, stats, others);
+        #[cfg(target_os = "macos")]
+        if let Some(output) = candidate {
+            crate::metal::dsa::verify(output, &mut q);
+        }
         Ok(w.m["attn_output"].apply(&q))
     }
     fn decode_attention(
@@ -5483,3 +5492,7 @@ mod mxfp4_gate_tests {
         assert!(dense_hmx_layer(prefill_hmx(&off, 0, true, true, 64), 64).is_some());
     }
 }
+
+#[cfg(all(test, target_os = "macos"))]
+#[path = "metal/dsa_tests.rs"]
+mod metal_dsa_tests;
