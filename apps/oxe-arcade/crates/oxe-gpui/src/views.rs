@@ -172,6 +172,82 @@ fn hexagon_status(local: &Json) -> Option<String> {
     ))
 }
 
+fn throughput(local: &Json) -> &Json {
+    let hardware = &local["hardware"]["throughput"];
+    if hardware.is_object() {
+        hardware
+    } else {
+        &local["throughput"]
+    }
+}
+
+fn throughput_status(local: &Json) -> Option<String> {
+    let live = throughput(local);
+    let rate = |rate: &Json| {
+        rate.as_f64()
+            .map_or_else(|| "—".into(), |value| format!("{value:.1} tok/s"))
+    };
+    Some(match live["phase"].as_str()? {
+        "prefill" => {
+            let done = live["prompt_tokens"].as_u64()?;
+            let total = live["prompt_total"].as_u64()?;
+            let cached = match live["cached_tokens"].as_u64() {
+                Some(n) if n > 0 => format!("  ·  {n} cached"),
+                _ => String::new(),
+            };
+            format!(
+                "PREFILL {}  ·  {done}/{total} tok{cached}",
+                rate(&live["prefill_tok_s"])
+            )
+        }
+        "decode" => {
+            let generated = live["generated_tokens"].as_u64()?;
+            let prefill = live["prefill_tok_s"]
+                .as_f64()
+                .map_or_else(String::new, |value| {
+                    format!("  ·  prefill {value:.1} tok/s")
+                });
+            format!(
+                "DECODE {}  ·  {generated} tok{prefill}",
+                rate(&live["decode_tok_s"])
+            )
+        }
+        "idle" if live["last"].is_object() => format!(
+            "Last turn  ·  prefill {}  ·  decode {}",
+            rate(&live["last"]["prefill_tok_s"]),
+            rate(&live["last"]["decode_tok_s"]),
+        ),
+        _ => return None,
+    })
+}
+
+fn throughput_nav_badge(local: &Json) -> Option<String> {
+    let live = throughput(local);
+    match live["phase"].as_str()? {
+        "prefill" => Some(
+            live["prefill_tok_s"]
+                .as_f64()
+                .map_or_else(|| "PF —".into(), |rate| format!("PF {rate:.0} t/s")),
+        ),
+        "decode" => Some(
+            live["decode_tok_s"]
+                .as_f64()
+                .map_or_else(|| "— t/s".into(), |rate| format!("{rate:.1} t/s")),
+        ),
+        _ => None,
+    }
+}
+
+fn prefill_progress(local: &Json) -> Option<f32> {
+    let live = throughput(local);
+    if live["phase"] != "prefill" {
+        return None;
+    }
+    let total = live["prompt_total"].as_u64()?;
+    let done = live["prompt_tokens"].as_u64()?;
+    (total > 0).then(|| done.min(total) as f32 / total as f32)
+}
+
 fn stq_badge(row: &Json) -> Option<String> {
     let bytes = row["stq_sidecar_bytes"].as_u64()?;
     Some(format!("STQ :fast file · {:.2} GB", bytes as f64 / 1e9))
@@ -487,7 +563,20 @@ impl OxeArcadeView {
                     v.overlay = Some(Overlay::Settings)
                 },
             ))
-            .child(row().p_2().child(led(color)).child(label(state, p.muted)))
+            .child(
+                col()
+                    .gap_1()
+                    .p_2()
+                    .child(row().child(led(color)).child(label(state, p.muted)))
+                    .children(throughput_nav_badge(self.local()).map(|text| {
+                        let color = if throughput(self.local())["phase"] == "prefill" {
+                            CYAN
+                        } else {
+                            AMBER
+                        };
+                        label(text, color)
+                    })),
+            )
     }
     fn selector(&self, cx: &Cx) -> Stateful<Div> {
         let text = if self.model.is_empty() {
@@ -687,7 +776,16 @@ impl OxeArcadeView {
                     .child(meter(ratio, p.phosphor))
                     .child(label(ram, NIGHT.secondary))
                     .child(label(residency(local), NIGHT.secondary))
-                    .children(hexagon_status(local).map(|s| label(s, NIGHT.secondary))),
+                    .children(hexagon_status(local).map(|s| label(s, NIGHT.secondary)))
+                    .children(throughput_status(local).map(|text| {
+                        let color = match throughput(local)["phase"].as_str() {
+                            Some("prefill") => CYAN,
+                            Some("decode") => AMBER,
+                            _ => NIGHT.secondary,
+                        };
+                        label(text, color)
+                    }))
+                    .children(prefill_progress(local).map(|progress| meter(progress, CYAN))),
             ),
         )
         .child(keys)
@@ -2099,6 +2197,77 @@ mod tests {
             hexagon_status(&local).unwrap(),
             "Hexagon v73 · HMX W4A8 yes · DSA no · VTCM draft yes"
         );
+    }
+
+    #[test]
+    fn live_prefill_shows_fresh_and_cached_tokens() {
+        let mut local = json!({"hardware":{"throughput":{
+            "phase":"prefill","prompt_tokens":2048,"prompt_total":4096,
+            "cached_tokens":256,"prefill_tok_s":391.4
+        }}});
+        assert_eq!(
+            throughput_status(&local).as_deref(),
+            Some("PREFILL 391.4 tok/s  ·  2048/4096 tok  ·  256 cached")
+        );
+        assert_eq!(throughput_nav_badge(&local).as_deref(), Some("PF 391 t/s"));
+        assert_eq!(prefill_progress(&local), Some(0.5));
+
+        let live = &mut local["hardware"]["throughput"];
+        live["prompt_tokens"] = json!(0);
+        live["prompt_total"] = json!(0);
+        live["cached_tokens"] = json!(4096);
+        live["prefill_tok_s"] = Json::Null;
+        assert_eq!(
+            throughput_status(&local).as_deref(),
+            Some("PREFILL —  ·  0/0 tok  ·  4096 cached")
+        );
+        assert_eq!(throughput_nav_badge(&local).as_deref(), Some("PF —"));
+        assert_eq!(prefill_progress(&local), None);
+    }
+
+    #[test]
+    fn live_decode_uses_flat_fallback_and_optional_prefill_rate() {
+        let mut local = json!({"hardware": {}, "throughput":{
+            "phase":"decode","generated_tokens":128,"decode_tok_s":42.3,"prefill_tok_s":391.4
+        }});
+        assert_eq!(
+            throughput_status(&local).as_deref(),
+            Some("DECODE 42.3 tok/s  ·  128 tok  ·  prefill 391.4 tok/s")
+        );
+        assert_eq!(throughput_nav_badge(&local).as_deref(), Some("42.3 t/s"));
+        assert_eq!(prefill_progress(&local), None);
+        local["throughput"]["prefill_tok_s"] = Json::Null;
+        assert_eq!(
+            throughput_status(&local).as_deref(),
+            Some("DECODE 42.3 tok/s  ·  128 tok")
+        );
+    }
+
+    #[test]
+    fn idle_shows_last_turn_only_on_home() {
+        let local = json!({"hardware":{"throughput":{"phase":"idle","last":{
+            "prompt_tokens":4096,"cached_tokens":256,"generated_tokens":128,
+            "prefill_tok_s":391.4,"decode_tok_s":42.3
+        }}}});
+        assert_eq!(
+            throughput_status(&local).as_deref(),
+            Some("Last turn  ·  prefill 391.4 tok/s  ·  decode 42.3 tok/s")
+        );
+        assert_eq!(throughput_nav_badge(&local), None);
+        assert_eq!(prefill_progress(&local), None);
+    }
+
+    #[test]
+    fn throughput_fields_are_optional_for_legacy_status() {
+        for local in [
+            Json::Null,
+            json!({"hardware":{"active_backend":"CPU"},"state":"Busy"}),
+            json!({"throughput":{"phase":"idle"}}),
+        ] {
+            assert_eq!(throughput_status(&local), None);
+            assert_eq!(throughput_nav_badge(&local), None);
+            assert_eq!(prefill_progress(&local), None);
+        }
     }
 
     #[test]

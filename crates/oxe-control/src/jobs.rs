@@ -74,6 +74,11 @@ impl Jobs {
             .get_or_init(|| broadcast::channel(32).0)
             .subscribe()
     }
+    pub fn subscriber_count(&self) -> usize {
+        self.events
+            .get()
+            .map_or(0, broadcast::Sender::receiver_count)
+    }
     pub fn notify(&self, event: Event) {
         if let Some(tx) = self.events.get().filter(|tx| tx.receiver_count() != 0) {
             let _ = tx.send(event);

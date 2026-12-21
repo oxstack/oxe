@@ -2170,6 +2170,7 @@ impl OxeEngine {
         splits: &[usize],
         logits: &[f32],
         gp: &crate::generate::GenParams,
+        mut progress: impl FnMut(usize),
     ) -> std::result::Result<Vec<f32>, crate::generate::GenError> {
         let start = slot.pos();
         slot.draft.sam.extend_slice(prompt);
@@ -2191,6 +2192,7 @@ impl OxeEngine {
                     return Err(crate::generate::GenError::Cancelled);
                 }
                 self.prefill_target_only(&prompt[pos..end], last)?;
+                progress(end);
                 if last {
                     return Ok(self.eng.logits().to_vec());
                 }
@@ -2282,14 +2284,14 @@ impl OxeEngine {
     /// Prefill `prompt` into an isolated `slot` using the EXACT same split boundaries, ubatch
     /// chunking, and `FastMode::Strict` math as `B=1` (`Worker::prefill_prompt`), returning the
     /// exact last-token logits (0-ULP bit-identical).
-    pub fn prefill_batch_slot(
+    pub(crate) fn prefill_batch_slot(
         &mut self,
         slot: &mut OxeBatchSlot,
         prompt: &[u32],
         splits: &[usize],
         strict_t1_tail: bool,
         capture_dspark_kv: bool,
-        cancel: Option<&std::sync::atomic::AtomicBool>,
+        (cancel, mut progress): (Option<&std::sync::atomic::AtomicBool>, impl FnMut(usize)),
     ) -> std::result::Result<Vec<f32>, crate::generate::GenError> {
         if prompt.is_empty() {
             return Err(crate::generate::GenError::Engine(EngineError(
@@ -2370,6 +2372,7 @@ impl OxeEngine {
                     }
                     let end = (pos + step_toks).min(split_pos);
                     run_quiet(self, capture_dspark_kv, &prompt[pos..end])?;
+                    progress(end);
                     pos = end;
                 }
             }
@@ -2381,9 +2384,12 @@ impl OxeEngine {
                     }
                     let end = (pos + step_toks).min(n);
                     if end == n {
-                        return run_final(self, capture_dspark_kv, &prompt[pos..end]);
+                        let row = run_final(self, capture_dspark_kv, &prompt[pos..end])?;
+                        progress(end);
+                        return Ok(row);
                     } else {
                         run_quiet(self, capture_dspark_kv, &prompt[pos..end])?;
+                        progress(end);
                         pos = end;
                     }
                 }
@@ -2395,12 +2401,15 @@ impl OxeEngine {
                     }
                     let end = (pos + step_toks).min(n - 1);
                     run_quiet(self, capture_dspark_kv, &prompt[pos..end])?;
+                    progress(end);
                     pos = end;
                 }
                 if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
                     return Err(crate::generate::GenError::Cancelled);
                 }
-                run_final(self, capture_dspark_kv, &prompt[n - 1..n])?
+                let row = run_final(self, capture_dspark_kv, &prompt[n - 1..n])?;
+                progress(n);
+                row
             };
             Ok(logits)
         })();

@@ -412,8 +412,15 @@ async fn completion_n_probs_and_limits() {
 #[ignore = "needs the Ornith GGUF (tokenizer/template) in ~/.local/share/ai-stack/models/llm; run with --include-ignored where it exists"]
 async fn helper_endpoints() {
     let Some(st) = state(&[], 4096) else { return };
+    let (_, mut health, _) = call(&st, "GET", "/health", Json::Null).await;
+    let throughput = health
+        .as_object_mut()
+        .unwrap()
+        .remove("throughput")
+        .unwrap();
+    assert_eq!(throughput["phase"], "idle");
     assert_eq!(
-        call(&st, "GET", "/health", Json::Null).await.1,
+        health,
         json!({"status":"ok","multi_stream":true,"fair_quantum_ms":250})
     );
     let (_, m, _) = call(&st, "GET", "/v1/models", Json::Null).await;

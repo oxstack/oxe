@@ -1,19 +1,24 @@
 //! Read the local supervisor without starting or switching models.
-use oxe_control::status::ControlStatus;
+use oxe_control::status::{ControlStatus, ThroughputPhase, ThroughputTelemetry};
 use serde_json::Value;
+use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
+use std::net::SocketAddr;
 use std::time::Duration;
 
-const HELP: &str = "usage: oxe status [--endpoint http://127.0.0.1:8090] [--json]
-Show effective vocabulary settings, live Hexagon v73 capabilities and sibling STQ files.";
+const HELP: &str = "usage: oxe status [--endpoint http://127.0.0.1:8090] [--json] [--watch|-w]
+Show live throughput, effective vocabulary settings, Hexagon v73 capabilities and sibling STQ files.
+Watch streams status updates and uses newline-delimited JSON with --json.";
 
 pub fn run(args: &[String]) -> Result<(), String> {
     let mut endpoint = None;
     let mut json = false;
+    let mut watch = false;
     let mut args = args.iter().map(String::as_str);
     while let Some(arg) = args.next() {
         match arg {
             "--endpoint" => endpoint = Some(args.next().ok_or(HELP)?),
             "--json" => json = true,
+            "--watch" | "-w" => watch = true,
             "-h" | "--help" => {
                 println!("{HELP}");
                 return Ok(());
@@ -25,6 +30,9 @@ pub fn run(args: &[String]) -> Result<(), String> {
         .unwrap_or_default()
         .local_endpoint();
     let addr = oxe_control::launch::endpoint(endpoint.unwrap_or(&default))?;
+    if watch {
+        return watch_status(addr, json);
+    }
     let agent = ureq::Agent::config_builder()
         .proxy(None)
         .max_redirects(0)
@@ -57,11 +65,16 @@ pub fn run(args: &[String]) -> Result<(), String> {
         println!("{status:#}");
         return Ok(());
     }
-    println!(
-        "{:?}  {}",
-        snapshot.state,
-        snapshot.model.as_deref().unwrap_or("—")
-    );
+    println!("{}", status_line(&snapshot));
+    if let Some(line) = snapshot
+        .hardware
+        .engine
+        .throughput
+        .as_ref()
+        .and_then(throughput_line)
+    {
+        println!("{line}");
+    }
     if let Some(latin) = snapshot.latin_vocab_only {
         println!(
             "latin_vocab_only  Qwen4={}  Nemo={}",
@@ -93,4 +106,160 @@ pub fn run(args: &[String]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn status_line(snapshot: &ControlStatus) -> String {
+    format!(
+        "{:?}  {}",
+        snapshot.state,
+        snapshot.model.as_deref().unwrap_or("—")
+    )
+}
+
+fn rate(value: Option<f64>) -> String {
+    value.map_or_else(|| "—".into(), |rate| format!("{rate:.1} tok/s"))
+}
+
+fn throughput_line(throughput: &ThroughputTelemetry) -> Option<String> {
+    Some(match throughput.phase {
+        ThroughputPhase::Prefill => format!(
+            "Throughput  PREFILL {}  ({}/{} tok, {} cached)",
+            rate(throughput.prefill_tok_s),
+            throughput.prompt_tokens,
+            throughput.prompt_total,
+            throughput.cached_tokens,
+        ),
+        ThroughputPhase::Decode => {
+            let prefill = throughput
+                .prefill_tok_s
+                .map_or_else(String::new, |value| format!(" · prefill {value:.1} tok/s"));
+            format!(
+                "Throughput  DECODE {}  ({} tok{prefill})",
+                rate(throughput.decode_tok_s),
+                throughput.generated_tokens,
+            )
+        }
+        ThroughputPhase::Idle => {
+            let last = throughput.last.as_ref()?;
+            format!(
+                "Last turn   prefill {} ({} tok) · decode {} ({} tok)",
+                rate(last.prefill_tok_s),
+                last.prompt_tokens,
+                rate(last.decode_tok_s),
+                last.generated_tokens,
+            )
+        }
+    })
+}
+
+fn watch_status(addr: SocketAddr, json: bool) -> Result<(), String> {
+    let agent = ureq::Agent::config_builder()
+        .proxy(None)
+        .max_redirects(0)
+        .timeout_connect(Some(Duration::from_secs(3)))
+        .timeout_recv_response(Some(Duration::from_secs(3)))
+        .build()
+        .new_agent();
+    let mut response = agent
+        .get(format!("http://{addr}/_control/v1/events"))
+        .header("Accept", "text/event-stream")
+        .call()
+        .map_err(|e| format!("cannot watch local oxe serve at {addr}: {e}"))?;
+    oxe_control::check_response(&mut response)?;
+    let mut reader = BufReader::new(response.body_mut().as_reader());
+    let stdout = io::stdout();
+    let tty = !json && stdout.is_terminal();
+    let mut out = stdout.lock();
+    while let Some(status) = read_status_event(&mut reader)? {
+        let write = if json {
+            writeln!(out, "{status}")
+        } else {
+            let snapshot: ControlStatus =
+                serde_json::from_value(status).map_err(|e| format!("invalid status: {e}"))?;
+            let line = status_line(&snapshot);
+            let throughput = snapshot
+                .hardware
+                .engine
+                .throughput
+                .as_ref()
+                .and_then(throughput_line);
+            match (tty, throughput) {
+                (true, Some(throughput)) => writeln!(out, "\x1b[2J\x1b[H{line}\n{throughput}"),
+                (true, None) => writeln!(out, "\x1b[2J\x1b[H{line}"),
+                (false, Some(throughput)) => writeln!(out, "{line}  ·  {throughput}"),
+                (false, None) => writeln!(out, "{line}"),
+            }
+        };
+        if let Err(e) = write.and_then(|()| out.flush()) {
+            return if e.kind() == io::ErrorKind::BrokenPipe {
+                Ok(())
+            } else {
+                Err(e.to_string())
+            };
+        }
+    }
+    Ok(())
+}
+
+fn read_status_event(reader: &mut impl BufRead) -> Result<Option<Value>, String> {
+    const LIMIT: usize = 4 << 20;
+    let mut line = String::new();
+    let mut event = String::new();
+    let mut data = String::new();
+    loop {
+        line.clear();
+        if Read::take(&mut *reader, LIMIT as u64 + 1)
+            .read_line(&mut line)
+            .map_err(|e| e.to_string())?
+            == 0
+        {
+            return Ok(None);
+        }
+        if line.len() > LIMIT {
+            return Err("oversized control event".into());
+        }
+        let field = line.trim_end_matches(['\r', '\n']);
+        if field.is_empty() {
+            if !data.is_empty() && matches!(event.as_str(), "snapshot" | "status") {
+                let mut value: Value = serde_json::from_str(&data)
+                    .map_err(|e| format!("invalid {event} event: {e}"))?;
+                if event == "snapshot" {
+                    value = value
+                        .get_mut("status")
+                        .ok_or("snapshot missing status")?
+                        .take();
+                }
+                return Ok(Some(value));
+            }
+            event.clear();
+            data.clear();
+        } else if let Some(name) = field.strip_prefix("event:") {
+            event = name.trim().to_owned();
+        } else if let Some(part) = field.strip_prefix("data:") {
+            if data.len() + part.len() >= LIMIT {
+                return Err("oversized control event".into());
+            }
+            data.push_str(part.strip_prefix(' ').unwrap_or(part));
+            data.push('\n');
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn watch_reads_complete_sse_status_frames() {
+        let mut stream = &b": keep-alive\r\nevent: snapshot\r\ndata: {\r\ndata: \"status\": {\"state\":\"Ready\"}, \"jobs\":[] }\r\n\r\nevent: jobs\ndata: []\n\nevent: status\ndata: {\"state\":\"Busy\"}\n\n"[..];
+        assert_eq!(
+            read_status_event(&mut stream).unwrap().unwrap()["state"],
+            "Ready"
+        );
+        assert_eq!(
+            read_status_event(&mut stream).unwrap().unwrap()["state"],
+            "Busy"
+        );
+        assert_eq!(read_status_event(&mut stream).unwrap(), None);
+    }
 }

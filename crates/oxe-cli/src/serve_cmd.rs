@@ -4,11 +4,12 @@
 //! SSE bytes pass through unchanged, including `:` comments and in-stream error events.
 use crate::models_cmd::{self, Config, ModelConfig};
 use bytes::Bytes;
-use http_body_util::{combinators::BoxBody, BodyExt, Full, StreamBody};
+use http_body_util::{combinators::BoxBody, BodyExt, Empty, Full, Limited, StreamBody};
 use hyper::body::{Frame, Incoming};
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
+use oxe_control::status::ThroughputTelemetry;
 use oxe_supervisor::child_auth::ChildAuth;
 use oxe_supervisor::lifecycle::{Lifecycle, MemorySample, Model, Policy, RequestLease};
 use oxe_supervisor::memory::MemorySource;
@@ -43,6 +44,8 @@ const UPSTREAM_SILENCE_TIMEOUT: Duration = Duration::from_secs(600);
 const POOL_IDLE_TTL: Duration = Duration::from_secs(55);
 const POOL_MAX_IDLE: usize = 4;
 const HEALTH_FRESHNESS: Duration = Duration::from_millis(1000);
+const HEALTH_BODY_LIMIT: usize = 16 * 1024;
+const THROUGHPUT_TICK_INTERVAL: Duration = Duration::from_millis(500);
 const IDLE_TICK_INTERVAL: Duration = Duration::from_millis(1000);
 const TRANSITION_TICK_INTERVAL: Duration = Duration::from_millis(100);
 pub(crate) const FORWARD_HEADERS: &[(&str, &str)] = &[
@@ -535,6 +538,7 @@ async fn handle(
             json_response(StatusCode::OK, host.health_body())
         }
         (&Method::GET, "/props" | "/_local/status") => {
+            host.refresh_child_throughput().await;
             json_response(StatusCode::OK, host.discovery())
         }
         (&Method::GET, "/v1/realtime")
@@ -1994,7 +1998,18 @@ impl Activity {
 
 impl Drop for Activity {
     fn drop(&mut self) {
-        self.0.active_requests.fetch_sub(1, Ordering::AcqRel);
+        if self.0.active_requests.fetch_sub(1, Ordering::AcqRel) == 1 {
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                let host = Arc::downgrade(&self.0);
+                let jobs = self.0.jobs.clone();
+                runtime.spawn(async move {
+                    if !Host::poll_child_throughput(&host, true).await {
+                        jobs.notify(Event::Status);
+                    }
+                });
+                return;
+            }
+        }
         self.0.jobs.notify(Event::Status);
     }
 }
@@ -2168,6 +2183,7 @@ struct Host {
     auths: BTreeMap<String, ChildAuth>,
     lifecycle: Mutex<Lifecycle>,
     last_status: Mutex<oxe_control::status::ControlStatus>,
+    throughput_probe: Arc<tokio::sync::Mutex<()>>,
     child_telemetry: Mutex<Option<(u32, oxe_control::status::EngineTelemetry)>>,
     gate: oxe_supervisor::lifecycle::RequestGate,
     probe: Box<dyn Probe>,
@@ -2561,6 +2577,7 @@ impl Host {
             auths,
             lifecycle: Mutex::new(lifecycle),
             last_status: Mutex::new(Self::empty_status()),
+            throughput_probe: Arc::default(),
             child_telemetry: Mutex::default(),
             gate,
             probe,
@@ -2682,6 +2699,17 @@ impl Host {
         let guard = self.lifecycle.try_lock().ok();
         let status = guard.as_ref().map(|l| self.observe_lifecycle(l));
         let resident = status.as_ref().and_then(|s| s.model);
+        let throughput = status.as_ref().and_then(|status| {
+            if status.state != oxe_supervisor::State::Ready {
+                return None;
+            }
+            self.child_telemetry
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .filter(|(pid, _)| Some(*pid) == status.pid)
+                .and_then(|(_, engine)| engine.throughput.clone())
+        });
         let sleeping = self
             .sleeping
             .lock()
@@ -2735,7 +2763,7 @@ impl Host {
         json!({"mesh_decoding":self.mesh_worker.get().is_some_and(|w|w.decoding.load(Ordering::Acquire)),"mesh_gguf":self.mesh_worker.get().and_then(|w|w.capability()),"prefix":prefix,"cache_epoch":epoch,"state":state,"model":model,"model_alias":model,"n_ctx":context,
             "platform":std::env::consts::OS,"silicon":silicon(),"available_memory_bytes":server::cache::meminfo().1,
             "active_model":audio_active.as_deref().or_else(||resident.filter(|_|sleeping.is_none())),"audio_active":audio_active,"hibernated_models":hibernated,
-            "active_requests":active,"max_concurrent":limit,
+            "active_requests":active,"max_concurrent":limit,"throughput":throughput,
             "busy":active>0 || self.gate.active()>0 || server::http::admissions()>0,
             "model_limits":limits,"queued_requests":self.cfg.max_waiters - self.waiters.available_permits(),
             "oxe_hints":{"protocol_version":1,"prefill_only":!text.is_empty(),"cache_warming":!text.is_empty(),"hint_clear":!text.is_empty(),
@@ -3204,33 +3232,170 @@ impl Host {
         }
         let weak = Arc::downgrade(self);
         tokio::spawn(async move {
-            let mut interval = IDLE_TICK_INTERVAL;
+            let mut idle_tick = tokio::time::Instant::now() + IDLE_TICK_INTERVAL;
+            let mut live_ticks = tokio::time::interval(THROUGHPUT_TICK_INTERVAL);
+            live_ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
-                tokio::time::sleep(interval).await;
-                let Some(host) = weak.upgrade() else { break };
-                // Skip blocking procfs/HTTP probes while a request is actively streaming so we
-                // never perturb decode or occupy Tokio worker threads.
-                if host.active_requests.load(Ordering::Acquire) > 0 {
-                    interval = IDLE_TICK_INTERVAL;
-                    continue;
-                }
-                let tick_host = host.clone();
-                match tokio::task::spawn_blocking(move || tick_host.tick()).await {
-                    Ok(TickOutcome::Stop) => break,
-                    Ok(TickOutcome::Ready) => interval = IDLE_TICK_INTERVAL,
-                    Ok(TickOutcome::Transitioning) => interval = TRANSITION_TICK_INTERVAL,
-                    Err(_) => {
-                        host.ticker.store(false, Ordering::SeqCst);
-                        break;
+                tokio::select! {
+                    _ = live_ticks.tick() => {
+                        if weak.strong_count() == 0 {
+                            break;
+                        }
+                        Self::poll_child_throughput(&weak, false).await;
+                    }
+                    _ = tokio::time::sleep_until(idle_tick) => {
+                        idle_tick = tokio::time::Instant::now() + IDLE_TICK_INTERVAL;
+                        let Some(host) = weak.upgrade() else { break };
+                        // Skip the idle procfs and health probes during inference.
+                        if host.active_requests.load(Ordering::Acquire) > 0 {
+                            continue;
+                        }
+                        let tick_host = host.clone();
+                        match tokio::task::spawn_blocking(move || tick_host.tick()).await {
+                            Ok(TickOutcome::Stop) => break,
+                            Ok(TickOutcome::Ready) => {
+                                idle_tick = tokio::time::Instant::now() + IDLE_TICK_INTERVAL;
+                            }
+                            Ok(TickOutcome::Transitioning) => {
+                                idle_tick = tokio::time::Instant::now() + TRANSITION_TICK_INTERVAL;
+                            }
+                            Err(_) => {
+                                host.ticker.store(false, Ordering::SeqCst);
+                                break;
+                            }
+                        }
                     }
                 }
             }
         });
     }
 
+    async fn refresh_child_throughput(&self) -> bool {
+        tokio::time::timeout(Duration::from_millis(300), async {
+            let _probe = self.throughput_probe.lock().await;
+            let (pid, endpoint) = self.throughput_endpoint()?;
+            let throughput = Self::read_child_throughput(&endpoint).await?;
+            self.publish_child_throughput(pid, throughput)
+        })
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or(false)
+    }
+
+    async fn poll_child_throughput(weak: &Weak<Self>, on_completion: bool) -> bool {
+        tokio::time::timeout(Duration::from_millis(300), async {
+            let probe = weak.upgrade()?.throughput_probe.clone();
+            // Serialize samples without pinning the supervisor while a catalog reload can run.
+            let _probe = probe.lock().await;
+            let (pid, endpoint) = {
+                let host = weak.upgrade()?;
+                let active = host.active_requests.load(Ordering::Acquire) > 0;
+                let watched = host.jobs.subscriber_count() > 0;
+                if !(active && watched || on_completion && !active) {
+                    return None;
+                }
+                host.throughput_endpoint()?
+            };
+            let throughput = Self::read_child_throughput(&endpoint).await?;
+            weak.upgrade()?.publish_child_throughput(pid, throughput)
+        })
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or(false)
+    }
+
+    fn throughput_endpoint(&self) -> Option<(u32, Endpoint)> {
+        let lifecycle = self.lifecycle.try_lock().ok()?;
+        let status = lifecycle.status();
+        if status.state != oxe_supervisor::State::Ready {
+            return None;
+        }
+        Some((status.pid?, self.endpoints.get(status.model?)?.clone()))
+    }
+
+    async fn read_child_throughput(endpoint: &Endpoint) -> Option<Option<ThroughputTelemetry>> {
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, endpoint.port));
+        let socket = tokio::net::TcpStream::connect(addr).await.ok()?;
+        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(socket))
+            .await
+            .ok()?;
+        let request = Request::builder()
+            .uri("/health")
+            .header("Host", addr.to_string())
+            .header("Authorization", format!("Bearer {}", endpoint.token))
+            .header("Connection", "close")
+            .body(Empty::<Bytes>::new())
+            .ok()?;
+        let response = async {
+            let response = sender.send_request(request).await.ok()?;
+            if !response.status().is_success() {
+                return None;
+            }
+            Limited::new(response.into_body(), HEALTH_BODY_LIMIT)
+                .collect()
+                .await
+                .ok()
+                .map(|body| body.to_bytes())
+        };
+        tokio::pin!(connection, response);
+        let body = tokio::select! {
+            biased;
+            body = &mut response => body?,
+            _ = &mut connection => response.await?,
+        };
+        #[derive(serde::Deserialize)]
+        struct Sample {
+            throughput: Option<ThroughputTelemetry>,
+        }
+        Some(serde_json::from_slice::<Sample>(&body).ok()?.throughput)
+    }
+
+    fn publish_child_throughput(
+        &self,
+        pid: u32,
+        throughput: Option<ThroughputTelemetry>,
+    ) -> Option<bool> {
+        let changed = {
+            let lifecycle = self.lifecycle.try_lock().ok()?;
+            let status = lifecycle.status();
+            if status.state != oxe_supervisor::State::Ready || status.pid != Some(pid) {
+                return None;
+            }
+            let mut cache = self
+                .child_telemetry
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some((_, engine)) = cache.as_mut().filter(|(child, _)| *child == pid) {
+                let changed = engine.throughput != throughput;
+                engine.throughput = throughput;
+                changed
+            } else if throughput.is_some() {
+                *cache = Some((
+                    pid,
+                    oxe_control::status::EngineTelemetry {
+                        throughput,
+                        ..Default::default()
+                    },
+                ));
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.jobs.notify(Event::Status);
+        }
+        Some(changed)
+    }
+
     /// One memory/health poll while a child exists. Runs on `spawn_blocking`, never on a Tokio
     /// worker thread. Clears `ticker` under the lifecycle lock before returning `Stop`.
     fn tick(&self) -> TickOutcome {
+        if self.active_requests.load(Ordering::Acquire) > 0 {
+            return TickOutcome::Ready;
+        }
         let mut idle = self.idle_image.lock().unwrap_or_else(|e| e.into_inner());
         if idle
             .as_mut()
@@ -3341,7 +3506,7 @@ impl Host {
         let text = response
             .body_mut()
             .with_config()
-            .limit(4096)
+            .limit(HEALTH_BODY_LIMIT as u64)
             .read_to_string()
             .map_err(|_| io::Error::other("invalid local health reply"))?;
         let reply = serde_json::from_str::<Value>(&text).unwrap_or_default();

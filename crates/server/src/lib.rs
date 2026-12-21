@@ -35,6 +35,7 @@ pub mod qwen4_engine;
 pub mod responses;
 pub mod sampling;
 pub mod service;
+mod telemetry;
 // Exercise the pure Rust planner even when native graph kernels are unavailable.
 #[cfg(all(test, not(feature = "flash")))]
 #[allow(dead_code)]
