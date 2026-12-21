@@ -111,7 +111,15 @@ pub(crate) static BOOK: [[i8; 4]; 64] = [
 /// Orthonormal signed FWHT. Split non-power-of-two padded rows into
 /// descending powers of two so that padding never exceeds 15 floats.
 pub fn rotate(row: &[f32]) -> Vec<f32> {
-    let mut v = row.to_vec();
+    let mut v = Vec::new();
+    rotate_into(row, &mut v);
+    v
+}
+
+fn rotate_into(row: &[f32], v: &mut Vec<f32>) {
+    v.clear();
+    v.reserve(row.len().next_multiple_of(16));
+    v.extend_from_slice(row);
     v.resize(row.len().next_multiple_of(16), 0.);
     let mut state = 0x3ab17219u32;
     for block in v.as_chunks_mut::<16>().0 {
@@ -145,18 +153,17 @@ pub fn rotate(row: &[f32]) -> Vec<f32> {
         }
         tail = rest;
     }
-    v
 }
 
-pub(crate) fn batch(input: &[f32], m: usize) -> Vec<Block> {
+pub(crate) fn batch(input: &[f32], m: usize, x: &mut Vec<Block>, temp: &mut Vec<f32>) {
     let width = input.len() / m;
-    let mut x = vec![[0.; 16]; width.div_ceil(16) * m];
+    x.resize(width.div_ceil(16) * m, [0.; 16]);
     for (t, row) in input.chunks_exact(width).enumerate() {
-        for (i, b) in rotate(row).as_chunks::<16>().0.iter().enumerate() {
+        rotate_into(row, temp);
+        for (i, b) in temp.as_chunks::<16>().0.iter().enumerate() {
             x[i * m + t] = *b;
         }
     }
-    x
 }
 
 // For a fixed suffix, project the target once per transition group.
@@ -284,7 +291,8 @@ fn orthogonal_and_interleaved() {
         };
         let (u, v) = (rotate(a), rotate(b));
         assert!((dot(a, b) - dot(&u, &v)).abs() < 1e-6 * width as f64);
-        let packed = batch(&x, 2);
+        let mut packed = Vec::new();
+        batch(&x, 2, &mut packed, &mut Vec::new());
         for (i, pair) in packed.as_chunks::<2>().0.iter().enumerate() {
             assert_eq!(pair[0], u.as_chunks::<16>().0[i]);
             assert_eq!(pair[1], v.as_chunks::<16>().0[i]);
