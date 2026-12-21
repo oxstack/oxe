@@ -5,33 +5,49 @@ use kernels_sys::QType;
 // The arena is additional anonymous memory. Check ancestor limits too,
 // since MemAvailable can substantially exceed a service's remaining budget.
 fn headroom() -> Option<u64> {
-    let mut free = mem_available_bytes()?;
-    if cfg!(target_os = "linux") {
-        let membership = std::fs::read_to_string("/proc/self/cgroup").ok()?;
-        if let Some(group) = membership
-            .lines()
-            .find_map(|line| line.strip_prefix("0::/"))
-        {
-            let root = std::path::Path::new("/sys/fs/cgroup");
-            let dir = root.join(group);
-            for path in dir.ancestors().take_while(|p| *p != root) {
-                for name in ["memory.max", "memory.high"] {
-                    let Ok(limit) = std::fs::read_to_string(path.join(name)) else {
-                        continue;
-                    };
-                    if limit.trim() == "max" {
-                        continue;
-                    }
-                    let used = std::fs::read_to_string(path.join("memory.current")).ok()?;
-                    free = free.min(
-                        limit
-                            .trim()
-                            .parse::<u64>()
-                            .ok()?
-                            .saturating_sub(used.trim().parse().ok()?),
-                    );
-                }
+    let free = mem_available_bytes()?;
+    if !cfg!(target_os = "linux") {
+        return Some(free);
+    }
+    let membership = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    cgroup_headroom(
+        free,
+        &membership,
+        std::path::Path::new("/sys/fs/cgroup"),
+        |path| std::fs::read_to_string(path).ok(),
+    )
+}
+
+fn cgroup_headroom(
+    mut free: u64,
+    membership: &str,
+    root: &std::path::Path,
+    read: impl Fn(&std::path::Path) -> Option<String>,
+) -> Option<u64> {
+    let Some(group) = membership
+        .lines()
+        .find_map(|line| line.strip_prefix("0::/"))
+    else {
+        return Some(free);
+    };
+    let dir = root.join(group);
+    // A namespaced process can see its own limited cgroup as the mount root.
+    for path in dir.ancestors().take_while(|p| p.starts_with(root)) {
+        for name in ["memory.max", "memory.high"] {
+            let Some(limit) = read(&path.join(name)) else {
+                continue;
+            };
+            if limit.trim() == "max" {
+                continue;
             }
+            let used = read(&path.join("memory.current"))?;
+            free = free.min(
+                limit
+                    .trim()
+                    .parse::<u64>()
+                    .ok()?
+                    .saturating_sub(used.trim().parse().ok()?),
+            );
         }
     }
     Some(free)
@@ -173,5 +189,33 @@ impl Planar {
             self.mapping
                 .slice(self.offsets[l].unwrap() + (3 * e + i) * MATRIX, MATRIX)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cgroup_headroom;
+    use std::path::Path;
+
+    #[test]
+    fn mount_root_limits_namespaced_and_nested_processes() {
+        let root = Path::new("/sys/fs/cgroup");
+        for membership in ["0::/\n", "0::/service/worker\n"] {
+            let free = cgroup_headroom(16384, membership, root, |path| {
+                match path
+                    .strip_prefix(root)
+                    .expect("walk escaped the mount")
+                    .to_str()?
+                {
+                    "memory.max" => Some("4096\n".into()),
+                    "memory.current" => Some("3072\n".into()),
+                    "memory.high" => Some("max\n".into()),
+                    "service/memory.high" => Some("8192\n".into()),
+                    "service/memory.current" => Some("2048\n".into()),
+                    _ => None,
+                }
+            });
+            assert_eq!(free, Some(1024));
+        }
     }
 }
