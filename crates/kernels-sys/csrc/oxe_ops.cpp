@@ -336,6 +336,18 @@ int oxe_argmax_first(const float * x, int n) {
     return best;
 }
 
+static void exact_top_order(const float *x, int n, int k, int32_t *out, int32_t *scratch) {
+    // Preserve upstream tie order. NaNs sort last so the comparator
+    // remains a strict weak ordering even on non-finite input.
+    for (int j = 0; j < n; j++) scratch[j] = j;
+    std::sort(scratch, scratch + n, [x](int32_t a, int32_t b) {
+        return x[a] > x[b] || (std::isnan(x[b]) && !std::isnan(x[a]));
+    });
+    for (int j = 0; j < k; j++) {
+        out[j] = scratch[j];
+    }
+}
+
 // ggml_argsort_top_k(x, k) on one row: std::sort of all indices by x descending, first k.
 // Fast path: if the k+1 largest values are pairwise distinct and distinct from every other
 // value, std::sort's order of the first k is the strict descending order, so a selection
@@ -385,15 +397,52 @@ void oxe_argsort_top_k_f32(const float * x, int n, int k, int32_t * out, int32_t
         }
         return;
     }
-    // exact upstream path (ggml_compute_forward_argsort_f32, GGML_SORT_ORDER_DESC)
-    for (int j = 0; j < n; j++) {
-        scratch[j] = j;
+    exact_top_order(x, n, k, out, scratch);
+}
+
+#if defined(KERNELS_SYS_WAVE2_ENABLED) && defined(__linux__)
+// Preserve libm expf rounding even at saturation. Each of ten 16-expert
+// groups keeps a maximum. Only the winning group needs updating.
+void oxe_sigmoid_top16(const float *x, const float *bias, float *prob, int32_t *ids) {
+    float scores[160], work[160], peaks[12];
+    const auto one = vdupq_n_f32(1.f);
+    const auto peak = [](const float *v) {
+        return vmaxvq_f32(vmaxq_f32(vmaxq_f32(vld1q_f32(v), vld1q_f32(v+4)),
+                                     vmaxq_f32(vld1q_f32(v+8), vld1q_f32(v+12))));
+    };
+    for (int i = 0; i < 160; i += 4) {
+        const float32x4_t e = {expf(-x[i]), expf(-x[i+1]), expf(-x[i+2]), expf(-x[i+3])};
+        const auto p = vdivq_f32(one, vaddq_f32(one, e));
+        const auto s = bias ? vaddq_f32(p, vld1q_f32(bias+i)) : p;
+        vst1q_f32(prob+i, p);
+        vst1q_f32(scores+i, s);
+        vst1q_f32(work+i, s);
     }
-    std::sort(scratch, scratch + n, [x](int32_t a, int32_t b) { return x[a] > x[b]; });
-    for (int j = 0; j < k; j++) {
-        out[j] = scratch[j];
+    for (int i = 0; i < 10; ++i) peaks[i] = peak(work + 16*i);
+    peaks[10] = peaks[11] = -INFINITY;
+    float previous = INFINITY;
+    for (int j = 0; j <= 16; ++j) {
+        const float best = vmaxvq_f32(vmaxq_f32(vld1q_f32(peaks),
+            vmaxq_f32(vld1q_f32(peaks+4), vld1q_f32(peaks+8))));
+        if (!(best < previous) || best == -INFINITY) {
+            // Equal winners (including the cutoff) need the same permutation
+            // as the full reference sort. Never rescore the logits.
+            int32_t order[160];
+            exact_top_order(scores, 160, 16, ids, order);
+            return;
+        }
+        if (j == 16) break;
+        int group = 0;
+        while (peaks[group] != best) ++group;
+        int index = group * 16;
+        while (work[index] != best) ++index;
+        ids[j] = index;
+        work[index] = -INFINITY;
+        peaks[group] = peak(work + 16*group);
+        previous = best;
     }
 }
+#endif
 
 // ggml_compute_forward_ssm_conv_f32 for one token and channels [0, nr): conv state rows are
 // (nc - 1) floats per channel (the conv window minus the new column), x_new the new column.

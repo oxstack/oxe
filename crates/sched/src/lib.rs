@@ -118,11 +118,11 @@ impl Barrier {
     /// starts at 0 and must only be used with this barrier.
     #[inline]
     pub fn wait(&self, local_sense: &mut u32) {
-        self.wait_with_spins::<ACTIVE_SPINS>(local_sense);
+        self.wait_with_spins(local_sense, ACTIVE_SPINS, 1024);
     }
 
     #[inline]
-    fn wait_with_spins<const SPINS: u32>(&self, local_sense: &mut u32) {
+    fn wait_with_spins(&self, local_sense: &mut u32, spins: u32, polling: u32) {
         let s = *local_sense ^ 1;
         *local_sense = s;
         if self.n == 1 {
@@ -140,9 +140,9 @@ impl Barrier {
         } else {
             let events = has_events();
             let attempts = if events {
-                SPINS + 2
+                spins + 2
             } else if cfg!(all(target_arch = "aarch64", target_os = "linux")) {
-                SPINS.max(1024)
+                polling
             } else {
                 1024
             };
@@ -150,7 +150,7 @@ impl Barrier {
                 if self.sense.load(Acquire) & 1 == s {
                     return;
                 }
-                if events && i >= SPINS {
+                if events && i >= spins {
                     event_wait(&self.sense, s ^ 1);
                 } else {
                     spin_loop();
@@ -211,7 +211,15 @@ impl Ctx<'_> {
     /// before monitored waits on Linux AArch64. Delayed participants still park.
     #[inline]
     pub fn short_phase_barrier(&mut self) {
-        self.barrier.wait_with_spins::<16_384>(self.sense);
+        static CAP: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        let spins = *CAP.get_or_init(|| {
+            std::env::var("OXE_SPIN_CAP")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .filter(|&v| v <= 1_000_000)
+                .unwrap_or(16_384)
+        });
+        self.barrier.wait_with_spins(self.sense, spins, spins);
     }
 }
 

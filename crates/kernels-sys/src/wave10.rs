@@ -29,6 +29,15 @@ unsafe extern "C" {
         dst: *mut u8,
         groups: i32,
     );
+    #[cfg(target_os = "linux")]
+    fn oxe_w10_gu6_base(
+        g: *const u8,
+        u: *const u8,
+        a: *const u8,
+        tile: *mut f32,
+        dst: *mut u8,
+        groups: i32,
+    );
     fn oxe_w10_lanes(
         ty: i32,
         gate: *const u8,
@@ -88,6 +97,12 @@ pub unsafe fn expert<const ROWS: usize>(
         unsafe {
             if m == 1 {
                 let single = if code == 4 { oxe_w10_gu4 } else { oxe_w10_gu6 };
+                #[cfg(target_os = "linux")]
+                let single = if code == 6 && !crate::wave14_range() {
+                    oxe_w10_gu6_base
+                } else {
+                    single
+                };
                 #[cfg(target_os = "linux")]
                 let single = if code == 4 && ROWS == 512 {
                     oxe_w13_gu4
