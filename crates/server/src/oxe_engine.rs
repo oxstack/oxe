@@ -315,6 +315,7 @@ impl OxeEngine {
             cache_dir,
             tight_mini,
             None,
+            None,
         )
     }
 
@@ -331,6 +332,7 @@ impl OxeEngine {
         cache_dir: Option<std::path::PathBuf>,
         tight_mini: Option<model::weights::TightMiniCpm5>,
         cpm5_pack: Option<&Path>,
+        prefill: Option<&str>,
     ) -> std::result::Result<OxeEngine, String> {
         #[cfg(not(feature = "npu-device"))]
         let _ = cpm5_pack;
@@ -347,10 +349,17 @@ impl OxeEngine {
         let tight_mini =
             tight_mini.filter(|policy| gguf::Gguf::open(model).is_ok_and(|g| policy.matches(&g)));
         let pressure_sam = tight_mini.is_some();
-        let backing = if pressure_sam
-            && std::env::var_os("OXE_WEIGHTS").is_none()
-            && std::env::var_os("OXE_WEIGHTS_BACKING").is_none()
-        {
+        // An anonymous copy of the CPU expert bank competes with the three
+        // rpcmem pools. Keep the CPU mapping reclaimable before PD admission.
+        let automatic = std::env::var_os("OXE_WEIGHTS").is_none()
+            && std::env::var_os("OXE_WEIGHTS_BACKING").is_none();
+        let triple_device = cfg!(feature = "npu-device")
+            && automatic
+            && reserves_fastrpc(prefill)
+            && std::env::var("OXE_NPU_TRIPLE_MOE").as_deref() == Ok("1")
+            && gguf::Gguf::open(model)
+                .is_ok_and(|g| g.header.architecture() == Some("minicpm5_moe"));
+        let backing = if automatic && (pressure_sam || triple_device) {
             model::weights::Backing::File
         } else {
             backing
@@ -911,9 +920,10 @@ impl OxeEngine {
                         pack_cpus,
                     ) {
                         Ok(s) => {
-                            if nsess > 1 {
+                            if s.pd_sessions > 1 || s.pd_sessions != nsess {
                                 eprintln!(
-                                    "oxe-server: npu-prefill active across {nsess} CDSP sessions (no reboot needed)"
+                                    "oxe-server: npu-prefill active across {} CDSP sessions (initial probe {nsess})",
+                                    s.pd_sessions
                                 );
                             }
                             ok_stats = Some(s);
@@ -1009,6 +1019,8 @@ impl OxeEngine {
                     "moe_hot_slabs": s.moe_hot_slabs,
                     "reserved_dma_bytes": s.reserved_dma_bytes,
                     "pd_used_slots": s.pd_used_slots,
+                    "pd_sessions": s.pd_sessions,
+                    "attn_calls": s.attn_calls,
                     "first_error": s.first_error
                 })
             );
@@ -3018,6 +3030,13 @@ impl Engine for OxeEngine {
         if let Some(s) = self.eng.npu_prefill_stats() {
             self.cow_pool.clear();
             self.eng.release_npu_prefill();
+            #[cfg(target_os = "linux")]
+            if std::env::var("OXE_TRIPLE_AUDIT").as_deref() == Ok("1") {
+                eprintln!(
+                    "oxe-server: post-release DMA-BUF fd bytes {:?}",
+                    dma_fd_bytes()
+                );
+            }
             eprintln!(
                 "oxe-server: npu-prefill released reserved_dma_bytes={}",
                 s.reserved_dma_bytes
@@ -4304,17 +4323,36 @@ pub fn read_proc_cma_meminfo() -> Option<CmaMemInfo> {
     parse_cma_meminfo(&text)
 }
 
+/// Process-owned descriptors after shutdown, including any other accelerators.
+/// Duplicate descriptors count separately. Missing telemetry must not read as zero.
+#[cfg(all(feature = "npu-prefill", target_os = "linux"))]
+fn dma_fd_bytes() -> Option<u64> {
+    let mut bytes = 0u64;
+    for fd in std::fs::read_dir("/proc/self/fdinfo").ok()? {
+        let info = std::fs::read_to_string(fd.ok()?.path()).ok()?;
+        if info.lines().any(|line| line.starts_with("exp_name:")) {
+            let size = info.lines().find_map(|line| line.strip_prefix("size:"))?;
+            bytes = bytes.checked_add(size.trim().parse::<u64>().ok()?)?;
+        }
+    }
+    Some(bytes)
+}
+
+fn reserves_fastrpc(prefill: Option<&str>) -> bool {
+    prefill.is_some_and(|mode| {
+        let backend = mode.split(':').next().unwrap_or_default().trim();
+        backend.eq_ignore_ascii_case("auto") || backend.eq_ignore_ascii_case("device")
+    })
+}
+
 /// A private drafter would take the process-wide FastRPC owner before
 /// prefill can open it. Reserve that owner even for an unresolved auto probe.
 /// Decide before allocating verify lanes and independently of strict fallback.
 pub fn cpm5_draft_pack<'a>(prefill: Option<&str>, pack: Option<&'a Path>) -> Option<&'a Path> {
     let pack = pack?;
-    if let Some(mode) = prefill {
-        let backend = mode.split(':').next().unwrap_or_default().trim();
-        if backend.eq_ignore_ascii_case("auto") || backend.eq_ignore_ascii_case("device") {
-            eprintln!("oxe-server: reserving FastRPC for NPU prefill, skipping OXVD02");
-            return None;
-        }
+    if reserves_fastrpc(prefill) {
+        eprintln!("oxe-server: reserving FastRPC for NPU prefill, skipping OXVD02");
+        return None;
     }
     Some(pack)
 }
