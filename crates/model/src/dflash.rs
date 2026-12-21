@@ -2976,10 +2976,10 @@ impl DsparkModel {
         const MAX_DEFERRED_ROWS: usize = DEFAULT_DSPARK_MAX_CTX;
         let mut append = append;
         while append < end {
-            if self.pending_count == MAX_DEFERRED_ROWS {
+            if self.pending_count >= MAX_DEFERRED_ROWS {
                 self.flush_pending(pool);
             }
-            let take = (end - append).min(MAX_DEFERRED_ROWS - self.pending_count);
+            let take = (end - append).min(MAX_DEFERRED_ROWS.saturating_sub(self.pending_count));
             let off = (append - pos) * dim;
             self.queue_target_features(&taps[off..off + take * dim], append, take);
             append += take;
@@ -10740,7 +10740,7 @@ impl DsparkDriver {
         self.last = None;
     }
 
-    /// Serialize complete DSpark KV cache (`0..kv_len`) + SAM token history for `save_state`.
+    /// Serialize the valid DSpark KV range and SAM token history for `save_state`.
     /// Call `flush_pending` beforehand so `kv_len == materialized_kv_len`.
     pub fn save_kv(&self, w: &mut dyn Write) -> std::io::Result<()> {
         let kv_len = self.model.kv.len;
@@ -24740,6 +24740,36 @@ mod tests {
             &mut seed_buf
         ));
         assert_eq!(seed_buf, vec![9, 10, 11, 12]); // capped at COPYRO_MAX_SEED_SLOTS = 4
+    }
+
+    #[test]
+    fn dspark_contiguous_prefill_flushes_taps_above_deferred_cap() {
+        let dir = std::env::temp_dir().join(format!("oxe-dspark-defer-cap-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let draft = dir.join("draft.gguf");
+        write_synthetic_dspark(&draft);
+        let cap = DEFAULT_DSPARK_MAX_CTX;
+        let mut model =
+            DsparkModel::load_with_quant(&draft, 4, 256, 64, cap + 2, 2, DsparkQuant::Q8_0)
+                .unwrap();
+        model.attention_window = usize::MAX;
+        let pool = Pool::new(&[0, 1], std::time::Duration::from_micros(50)).unwrap();
+        let tap_dim = model.fc.k();
+        model.queue_prefill_features(&pool, &vec![0.02; cap * tap_dim], 0, cap);
+        assert_eq!(model.pending_count, cap);
+
+        let decode_tap = vec![0.03; tap_dim];
+        model.queue_target_features(&decode_tap, cap, 1);
+        assert_eq!(model.pending_count, cap + 1);
+
+        let next_prompt_tap = vec![0.04; tap_dim];
+        model.queue_prefill_features(&pool, &next_prompt_tap, cap + 1, 1);
+        assert_eq!(model.materialized_kv_len(), cap + 1);
+        assert_eq!(model.kv.start, 0);
+        assert_eq!(model.kv_len(), cap + 2);
+        assert_eq!(model.pending_count, 1);
+        assert_eq!(model.pending_taps, next_prompt_tap);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
