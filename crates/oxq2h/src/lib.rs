@@ -136,7 +136,23 @@ impl Weights<'_> {
         rank: Rank,
         fingerprint: [u8; 32],
         coding: Coding,
+        metric: impl FnMut(Projection, &[usize], &[f32], usize) -> Option<Hessian>,
+    ) -> Result<Vec<u8>> {
+        self.pack_impl(profile, rank, fingerprint, coding, metric, |_, _, _, _| {
+            Ok(false)
+        })
+    }
+
+    // A backend can emit an entire rate group and return true, or leave
+    // it to the scalar encoder. Both use the same header, gains and CRC.
+    fn pack_impl(
+        &self,
+        profile: Profile,
+        rank: Rank,
+        fingerprint: [u8; 32],
+        coding: Coding,
         mut metric: impl FnMut(Projection, &[usize], &[f32], usize) -> Option<Hessian>,
+        mut encode_group: impl FnMut(&[usize], &[f32], bool, &mut Vec<u8>) -> Result<bool>,
     ) -> Result<Vec<u8>> {
         let ids = self.rank(rank)?;
         let k = self.k;
@@ -158,6 +174,9 @@ impl Weights<'_> {
                 continue;
             }
             let gains = trellis::gains(self, group, coding);
+            if encode_group(group, &gains, q4, &mut out)? {
+                continue;
+            }
             let mut metrics = |kind, width: usize| {
                 (0..width.div_ceil(16))
                     .map(|b| Metric::new(metric(kind, group, &gains, b)))
@@ -173,16 +192,7 @@ impl Weights<'_> {
                         let at = out.len();
                         encode_row(&w[i * k..][..k], &h, q4, coding, &mut out)?;
                         if coding != Coding::Legacy && matches!(kind, Projection::Up) {
-                            let s = scale(&out[at..])
-                                * if self.gate.is_some() {
-                                    gain
-                                } else {
-                                    gain.sqrt()
-                                };
-                            if !s.is_finite() {
-                                return Err("invalid balanced scale");
-                            }
-                            out[at..at + 4].copy_from_slice(&s.to_le_bytes());
+                            balance_up(&mut out[at..], gain, self.gate.is_some())?;
                         }
                     }
                 }
@@ -222,6 +232,15 @@ pub struct Expert<'a> {
     gate: bool,
     coding: Coding,
 }
+fn balance_up(row: &mut [u8], gain: f32, gated: bool) -> Result<()> {
+    let s = scale(row) * if gated { gain } else { gain.sqrt() };
+    if !s.is_finite() {
+        return Err("invalid balanced scale");
+    }
+    row[..4].copy_from_slice(&s.to_le_bytes());
+    Ok(())
+}
+
 fn scale(row: &[u8]) -> f32 {
     f32::from_le_bytes(row[..4].try_into().unwrap())
 }
