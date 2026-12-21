@@ -275,13 +275,15 @@ kernel void step_scores4(device const float4 *x,device const float4 *w,device fl
 // One compact descriptor per active expert. Lanes for each expert are
 // contiguous. A token visits an expert at most once, hence <=25 entries.
 struct StepTile { uint offset, count, route[25]; };
-// Up to four tokens fit all routes in one SIMD group. Each token's
-// SIMD group selects eight experts. Group zero then compacts the first
-// occurrences and writes the complete tile for each distinct expert.
+// One SIMD group per token selects the experts in ranked order.
 kernel void step_route(device const float *scores,device Pick *picks,
                        device StepTile *tiles,constant uint *map,constant uint &routes,device uint *grid,
                        uint row [[simdgroup_index_in_threadgroup]],uint lane [[thread_index_in_simdgroup]]) {
+#ifdef QWEN_MOE_TILES
+    threadgroup uint ids[64];
+#else
     threadgroup uint ids[32];
+#endif
     Pick best8[8];
     expert_top8(scores,row,lane,best8);
     if(!lane) for(uint i=0;i<8;++i) {
@@ -291,6 +293,39 @@ kernel void step_route(device const float *scores,device Pick *picks,
         picks[r]=best8[i];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+#ifdef QWEN_MOE_TILES
+    // Compare all 64 route IDs in parallel. Each of the first eight
+    // lanes keeps the two masks for one of its token's experts.
+    threadgroup uint sizes[8];
+    uint lo=ids[min(lane,routes-1)],hi=ids[min(lane+32,routes-1)];
+    uint2 hits=0;
+    uint bit=1u<<lane;
+    for(uint i=0;i<8;++i) {
+        uint e=ids[row*8+i];
+        uint2 mask=simd_sum(uint2(lane<routes && lo==e ? bit : 0,
+                                  lane+32<routes && hi==e ? bit : 0));
+        if(lane==i) hits=mask;
+    }
+    uint first=lane<8 && (hits.x ? ctz(hits.x) : 32+ctz(hits.y))==row*8+lane;
+    uint slot=simd_prefix_exclusive_sum(first);
+    uint count=simd_sum(first);
+    if(!lane) sizes[row]=count;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for(uint i=0;i<row;++i) slot+=sizes[i];
+    if(!lane && (row+1)*8==routes) {
+        uint groups=routes>=16 ? 4 : 1;
+        grid[0]=256/groups; grid[3]=1024/groups;
+        grid[1]=grid[4]=slot+count;
+        grid[2]=grid[5]=1;
+    }
+    if(first) {
+        uint n=0;
+        for(uint h=0;h<2;++h) for(uint mask=hits[h];mask;mask&=mask-1)
+            tiles[slot].route[n++]=32*h+ctz(mask);
+        tiles[slot].offset=map[ids[row*8+lane]];
+        tiles[slot].count=n;
+    }
+#else
     if(row) return;
     uint expert=ids[min(lane,routes-1)];
     uint first=lane<routes;
@@ -309,6 +344,7 @@ kernel void step_route(device const float *scores,device Pick *picks,
         tiles[slot].offset=map[expert];
         tiles[slot].count=n;
     }
+#endif
 }
 kernel void step_tiles(device Pick *picks,device const uint *counts,
                        device StepTile *tiles,constant uint *map,constant uint &routes,device uint *grid,
@@ -489,7 +525,7 @@ inline void step_routes(device const uchar *w,device const float4 *x,device floa
     }
 }
 
-// For at most six routes, use both channel pairs of a Q5_K half
+// For short windows, use both channel pairs of a Q5_K half
 // block. Reuse each activation across four output channels and retain
 // the original two float4 dots per lane in each 256-value K block.
 template<uint W>
@@ -533,8 +569,83 @@ kernel void step_down_small(device const uchar *arena,device const float4 *x,dev
     if(tile->count==1) step_down_quad<1>(w,x,out,tile,row,lane);
     else if(tile->count==2) step_down_quad<2>(w,x,out,tile,row,lane);
     else if(tile->count<=4) step_down_quad<4>(w,x,out,tile,row,lane);
+#ifdef QWEN_MOE_TILES
+    else if(tile->count>6) step_down_quad<8>(w,x,out,tile,row,lane);
+#endif
     else step_down_quad<6>(w,x,out,tile,row,lane);
 }
+
+#ifdef QWEN_MOE_TILES
+// One SIMD group handles a complete quartet. IQ4_XS packs (0,2)
+// and (1,3) together. Q4_K packs adjacent channel pairs.
+template<uint Q,uint W>
+inline void step_gate_quad(device const uchar *w,device const float4 *x,device float *out,
+                           device const StepTile *tile,uint bytes,uint row,uint lane) {
+    float2 gate[W][2]={},up[W][2]={};
+    uint routes[W];
+    for(uint t=0;t<W;++t) routes[t]=tile->route[min(t,tile->count-1)];
+    constexpr uint stride=Q==23 ? 1 : 2;
+    for(uint j=lane*2;j<512;j+=64) {
+        float4 v[W][2];
+        for(uint t=0;t<W;++t) for(uint h=0;h<2;++h)
+            v[t][h]=x[(routes[t]/8)*512+j+h];
+        for(uint r=0;r<2;++r) {
+            half4 a[2][2],b[2][2];
+            if(Q==23) {
+                step_r4_pair(w,row+r,j*4,a);
+                step_r4_pair(w+bytes,row+r,j*4,b);
+            } else {
+                step_pair<4>(w,row+2*r,j*4,2048,a);
+                step_pair<4>(w+bytes,row+2*r,j*4,2048,b);
+            }
+            for(uint h=0;h<2;++h) for(uint t=0;t<W;++t) {
+                float4 val=v[t][h];
+                gate[t][r]+=float2(dot(float4(a[0][h]),val),dot(float4(a[1][h]),val));
+                up[t][r]+=float2(dot(float4(b[0][h]),val),dot(float4(b[1][h]),val));
+            }
+        }
+    }
+    for(uint t=0;t<W;++t) if(t<tile->count) for(uint r=0;r<2;++r) {
+        float2 g=simd_sum(gate[t][r]),u=simd_sum(up[t][r]);
+        if(!lane) for(uint h=0;h<2;++h)
+            out[routes[t]*512+row+r*stride+h*(3-stride)]=g[h]*logistic(g[h])*u[h];
+    }
+}
+
+template<uint Q>
+kernel void step_quad(device const uchar *arena,device const float4 *x,device float *out,
+                      device const StepTile *tiles,constant uint &bytes,
+                      uint2 p [[thread_position_in_grid]],uint lane [[thread_index_in_simdgroup]]) {
+    auto tile=tiles+p.y;
+    auto w=arena+tile->offset;
+    uint row=p.x/32*4;
+    if(tile->count==1) step_gate_quad<Q,1>(w,x,out,tile,bytes,row,lane);
+    else step_gate_quad<Q,2>(w,x,out,tile,bytes,row,lane);
+}
+#define QUAD(Q) template [[host_name("step_quad" #Q)]] kernel void step_quad<Q>(device const uchar *,device const float4 *,device float *,device const StepTile *,constant uint &,uint2,uint);
+QUAD(4)
+QUAD(23)
+#undef QUAD
+
+// Three and four tokens benefit from a smaller live accumulator set.
+// Omit the general eight-route loop and avoid padding three hits to four.
+template<uint Q>
+kernel void step_short(device const uchar *arena,device const float4 *x,device float *out,
+                       device const StepTile *tiles,constant uint &bytes,
+                       uint2 p [[thread_position_in_grid]],uint lane [[thread_index_in_simdgroup]]) {
+    auto tile=tiles+p.y;
+    auto w=arena+tile->offset;
+    uint row=p.x/32*2, n=tile->count;
+    if(n==1) step_routes<Q,1,false>(w,x,out,tile->route,n,bytes,row,lane);
+    else if(n==2) step_routes<Q,2,false>(w,x,out,tile->route,n,bytes,row,lane);
+    else if(n==3) step_routes<Q,3,false>(w,x,out,tile->route,n,bytes,row,lane);
+    else step_routes<Q,4,false>(w,x,out,tile->route,n,bytes,row,lane);
+}
+#define SHORT(Q) template [[host_name("step_short" #Q)]] kernel void step_short<Q>(device const uchar *,device const float4 *,device float *,device const StepTile *,constant uint &,uint2,uint);
+SHORT(4)
+SHORT(23)
+#undef SHORT
+#endif
 
 template<uint Q,bool down=(Q==5)>
 kernel void step_expert(device const uchar *arena, device const float4 *x,device float *out,

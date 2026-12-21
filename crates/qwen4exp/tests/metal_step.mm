@@ -40,8 +40,8 @@ static void check_step_policy() {
 int main(int argc,char **argv) {
     check_step_policy();
     bool full=argc==2 && !strcmp(argv[1],"--full-head");
-    for(unsigned mode:{0u,1u,2u}) @autoreleasepool {
-        bool routed=mode==1, tilesEnabled=mode==2;
+    for(unsigned mode:{0u,1u,2u,3u}) @autoreleasepool {
+        bool moe=mode==3, routed=mode==1, tilesEnabled=mode==2;
         const char *src=
 #include "step_source.h"
         R"metal(
@@ -74,7 +74,7 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
         auto dev=MTLCreateSystemDefaultDevice();
         auto queue=[dev newCommandQueue];
         auto opt=[MTLCompileOptions new];
-        opt.preprocessorMacros=routed ? @{@"QWEN_ROUTED": @1} :
+        opt.preprocessorMacros=moe ? @{@"QWEN_MOE_TILES": @1} : routed ? @{@"QWEN_ROUTED": @1} :
             tilesEnabled ? @{@"QWEN_STEP_TILES": @1} : @{@"QWEN_SLAB_PREFILL": @1};
         opt.mathMode=MTLMathModeSafe;
         opt.mathFloatingPointFunctions=MTLMathFloatingPointFunctionsPrecise;
@@ -725,10 +725,10 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
         }
         // Cross-check compact routes against the full-width selector.
         // Include tied winners, disjoint tokens and partial overlap.
-        auto oracle=buffer(32*3);
+        auto oracle=buffer(64*3);
         auto offsets=static_cast<unsigned *>(map.contents);
         for(unsigned e=0;e<256;++e) offsets[e]=4096*e;
-        for(unsigned rows:{4,3,2,1}) for(unsigned spacing:{8,3,0}) {
+        for(unsigned rows=1;rows<=(moe ? 8 : 4);++rows) for(unsigned spacing:{8,3,0}) {
             unsigned routes=rows*8;
             auto values=static_cast<float *>(scores.contents);
             for(unsigned t=0;t<rows;++t) for(unsigned e=0;e<256;++e)
@@ -759,7 +759,7 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
             assert(!memcmp(grid.contents,expectedGrid,sizeof(expectedGrid)));
             auto refPick=static_cast<unsigned *>(oracle.contents);
             auto pick=static_cast<unsigned *>(picks.contents);
-            bool seen[32]={};
+            bool seen[64]={};
             for(unsigned i=0;i<distinct;++i) {
                 auto tile=static_cast<unsigned *>(tiles.contents)+27*i;
                 assert(tile[1]>0 && tile[1]<=rows);
@@ -1138,15 +1138,21 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
                 memset(result.contents,0xff,result.length);
                 auto cmd=[queue commandBuffer];
                 auto enc=[cmd computeCommandEncoder];
-                bool quad=down && width>=2 && width<=6;
+                bool shortGate=moe && !down && (format==4 || format==23) && width>=2 && width<=4;
+                bool gateQuad=shortGate && width==2;
+                bool quad=down && width>=2 && width<=(moe ? 8 : 6);
                 [enc setComputePipelineState:quad ? small : pipe];
+                if(shortGate) {
+                    auto fn=[lib newFunctionWithName:[NSString stringWithFormat:gateQuad ? @"step_quad%u" : @"step_short%u",format]];
+                    [enc setComputePipelineState:[dev newComputePipelineStateWithFunction:fn error:nil]];
+                }
                 unsigned index=0;
                 for(auto b:{arena,down ? selected : q,result,tiles})
                     [enc setBuffer:b offset:0 atIndex:index++];
                 [enc setBytes:&bytes length:4 atIndex:index];
                 // Exercise the same SIMD widths as the indirect step dispatch.
-                unsigned groups=quad ? 2 : width>=2 ? 4 : 1;
-                unsigned channels=quad ? 4 : 2;
+                unsigned groups=quad || gateQuad ? 2 : width>=2 ? 4 : 1;
+                unsigned channels=quad || gateQuad ? 4 : 2;
                 [enc dispatchThreadgroups:MTLSizeMake(stride/channels/groups,count,1)
                      threadsPerThreadgroup:MTLSizeMake(32*groups,1,1)];
                 [enc endEncoding];
