@@ -4,7 +4,7 @@ use model::{desc::ExpertGating, weights::WeightRef};
 
 fn source() -> String {
     format!(
-        "{}#define MINI_GRAPH 1\n{}{}{}\0",
+        "{}#define MINI_GRAPH 1\n{}{}{}{}\0",
         if cfg!(feature = "mini-shared-gqa") {
             "#define MINI_SHARED_GQA 1\n"
         } else {
@@ -12,6 +12,11 @@ fn source() -> String {
         },
         &SOURCE[..SOURCE.len() - 1],
         include_str!("moe.metal"),
+        if cfg!(feature = "mini-gemv") {
+            include_str!("mini_gemv.metal")
+        } else {
+            ""
+        },
         if cfg!(feature = "mini-experimental") {
             include_str!("mini_small.metal")
         } else {
@@ -27,6 +32,17 @@ pub fn prepare() {
 }
 
 unsafe extern "C" {
+    #[cfg(feature = "mini-gemv")]
+    fn oxe_mini_linear_probe(
+        source: *const u8,
+        weights: *const u8,
+        bytes: usize,
+        q: u32,
+        k: u32,
+        n: u32,
+        input: *const f32,
+        output: *mut f32,
+    ) -> bool;
     fn oxe_mini_prepare(source: *const u8);
     fn oxe_moe_probe(
         source: *const u8,
@@ -54,8 +70,43 @@ fn projection(w: &WeightRef, expert: usize, x: &[f32]) -> Vec<f32> {
     y
 }
 
+#[cfg(feature = "mini-gemv")]
+fn check_replay(row: usize, single: &[f32], batch: &[f32]) -> Result<(), String> {
+    assert_eq!(single.len(), batch.len());
+    for (i, (&a, &b)) in single.iter().zip(batch).enumerate() {
+        if !a.is_finite() || a.to_bits() != b.to_bits() {
+            return Err(format!(
+                "replay mismatch at row {row}, channel {i}: {a:?} vs {b:?}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn activations(len: usize) -> Vec<f32> {
+    let mut seed = 12345u32;
+    (0..len)
+        .map(|_| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed as i32) as f32 / 2147483648.
+        })
+        .collect()
+}
+
+fn cosine(reference: &[f32], y: &[f32]) -> f64 {
+    let (mut xx, mut xy, mut yy) = (0., 0., 0.);
+    for (&a, &b) in reference.iter().zip(y) {
+        let (a, b) = (a as f64, b as f64);
+        xx += a * a;
+        xy += a * b;
+        yy += b * b;
+    }
+    xy / (xx * yy).sqrt()
+}
+
 /// Time three submissions with deterministic activations and real weights.
-/// Warm up 12 times for up to eight rows. Compare sampled rows to CPU GEMVs.
+/// With mini-gemv, warm up 128 times for up to 16 rows and replay each
+/// row independently. Compare sampled rows to CPU GEMVs in both modes.
 pub fn probe(path: &Path, layer: usize, rows: usize) -> Result<(), String> {
     if !(1..=4096).contains(&rows) {
         return Err("expected 1..4096 rows".into());
@@ -105,6 +156,7 @@ pub fn probe(path: &Path, layer: usize, rows: usize) -> Result<(), String> {
         if w.layout != ty.map_or(Layout::F32, Layout::Packed)
             || (w.k, w.rows, w.n_expert, w.bytes) != (k, n, count, len)
             || *slot % 4 != 0
+            || (cfg!(feature = "mini-gemv") && ty.is_some() && *slot % 8 != 0)
             || *slot > arena.len()
             || len > arena.len() - *slot
         {
@@ -115,33 +167,52 @@ pub fn probe(path: &Path, layer: usize, rows: usize) -> Result<(), String> {
         }
     }
     let source = source();
-    let mut seed = 12345u32;
-    let x: Vec<_> = (0..rows * 2048)
-        .map(|_| {
-            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-            (seed as i32) as f32 / 2147483648.
-        })
-        .collect();
+    let x = activations(rows * 2048);
     let mut y = vec![0.; x.len()];
     let mut seconds = [0.; 3];
-    // SAFETY: all five weight spans were checked against the mapping.
-    // Both row buffers and all three timings live until synchronous return.
-    if !unsafe {
-        oxe_moe_probe(
-            source.as_ptr(),
-            arena.base(),
-            arena.len(),
-            offsets.as_ptr(),
-            kind,
-            d.expert_weights_scale,
-            x.as_ptr(),
-            y.as_mut_ptr(),
-            rows as u32,
-            seconds.as_mut_ptr(),
-            std::ptr::null(),
-        )
-    } {
-        return Err("Metal MoE execution failed".into());
+    let run = |input: &[f32], output: &mut [f32], timing: Option<&mut [f64; 3]>| {
+        assert_eq!(input.len(), output.len());
+        assert!(input.len().is_multiple_of(2048) && input.len() <= x.len());
+        // SAFETY: all five weight spans were checked against the mapping.
+        // Both row buffers and optional three timings live until synchronous
+        // return. A null timing pointer requests one untimed replay.
+        if !unsafe {
+            oxe_moe_probe(
+                source.as_ptr(),
+                arena.base(),
+                arena.len(),
+                offsets.as_ptr(),
+                kind,
+                d.expert_weights_scale,
+                input.as_ptr(),
+                output.as_mut_ptr(),
+                (input.len() / 2048) as u32,
+                timing.map_or(std::ptr::null_mut(), |t| t.as_mut_ptr()),
+                std::ptr::null(),
+            )
+        } {
+            return Err(String::from("Metal MoE execution failed"));
+        }
+        Ok(())
+    };
+    run(&x, &mut y, Some(&mut seconds))?;
+    #[cfg(feature = "mini-gemv")]
+    if rows <= 16 {
+        let mut single = vec![0.; 2048];
+        for (t, input) in x.chunks_exact(2048).enumerate() {
+            run(input, &mut single, None)?;
+            check_replay(t, &single, &y[t * 2048..][..2048])?;
+        }
+        if rows > 8 {
+            // Force every selected expert into both panels, regardless of
+            // the routing distribution for the random inputs.
+            let mut skew = vec![0.; x.len()];
+            run(&x[..2048].repeat(rows), &mut skew, None)?;
+            for (t, row) in skew.chunks_exact(2048).enumerate() {
+                check_replay(t, &y[..2048], row)?;
+            }
+        }
+        println!("replay_rows={rows} bitwise_match=true");
     }
     if !y.iter().all(|v| v.is_finite()) {
         return Err("nonfinite projection".into());
@@ -175,14 +246,7 @@ pub fn probe(path: &Path, layer: usize, rows: usize) -> Result<(), String> {
                 *r += weight * v;
             }
         }
-        let (mut xx, mut xy, mut yy) = (0., 0., 0.);
-        for (&a, &b) in reference.iter().zip(&y[t * 2048..]) {
-            let (a, b) = (a as f64, b as f64);
-            xx += a * a;
-            xy += a * b;
-            yy += b * b;
-        }
-        let cosine = xy / (xx * yy).sqrt();
+        let cosine = cosine(&reference, &y[t * 2048..][..2048]);
         if !cosine.is_finite() || cosine < 0.98 {
             return Err(format!("row {t} cosine {cosine}"));
         }
@@ -415,4 +479,153 @@ pub(super) fn prompt(
         .enumerate()
         .max_by(|a, b| a.1.total_cmp(b.1).then(b.0.cmp(&a.0)))
         .map(|(i, _)| i as u32)
+}
+
+/// Check the contiguous narrow projections at every verification width.
+#[cfg(feature = "mini-gemv")]
+pub fn probe_linear(path: &Path) -> Result<(), String> {
+    let model = model::load::open(path, 8, 512, &Default::default())?;
+    let plan = &model.plan;
+    if plan.desc.arch != "minicpm5_moe" || plan.layers.len() != 28 {
+        return Err("expected MiniCPM5".into());
+    }
+    let Mixer::Attention {
+        q,
+        k,
+        v,
+        gate: Some(gate),
+        out,
+        ..
+    } = plan.layers[0].mixer
+    else {
+        return Err("missing gated attention".into());
+    };
+    let Ffn::Dense(dense) = &plan.layers[0].ffn else {
+        return Err("missing dense layer".into());
+    };
+    let Ffn::Moe(shared) = &plan.layers[1].ffn else {
+        return Err("missing shared expert".into());
+    };
+    let arena = &model.ws.arena;
+    let source = source();
+    for (name, id, width, n) in [
+        ("query", q, 2048, 4096),
+        ("key", k, 2048, 256),
+        ("value", v, 2048, 256),
+        ("attention_gate", gate, 2048, 4096),
+        ("attention_out", out, 4096, 2048),
+        ("dense_gate", dense.gate, 2048, 8192),
+        ("dense_up", dense.up, 2048, 8192),
+        ("dense_down", dense.down, 8192, 2048),
+        ("shared_gate", shared.gate_shexp, 2048, 512),
+        ("shared_up", shared.up_shexp, 2048, 512),
+        ("shared_down", shared.down_shexp, 512, 2048),
+        ("head", plan.output, 2048, 130560),
+    ] {
+        let w = model.ws.get(id);
+        let (ty, kind) = match w.layout {
+            Layout::Packed(QType::Q4K) => (QType::Q4K, 4),
+            Layout::Packed(QType::Q6K) => (QType::Q6K, 6),
+            _ => return Err(format!("unsupported {name} layout")),
+        };
+        let offset = w
+            .ptr
+            .checked_sub(arena.base() as usize)
+            .ok_or("unmapped projection")?;
+        let bytes = ty.row_bytes(width) * n;
+        if (w.k, w.rows, w.n_expert, w.bytes) != (width, n, 1, bytes)
+            || offset % 4 != 0
+            || offset > arena.len()
+            || bytes > arena.len() - offset
+        {
+            return Err(format!("invalid {name} span"));
+        }
+        let x = activations(16 * width);
+        let mut y = vec![0f32; 16 * n];
+        // SAFETY: fixed dimensions fit u32, the checked packed tensor and
+        // both full-width arrays remain live during this synchronous probe.
+        if !unsafe {
+            oxe_mini_linear_probe(
+                source.as_ptr(),
+                w.ptr as *const u8,
+                bytes,
+                kind,
+                width as u32,
+                n as u32,
+                x.as_ptr(),
+                y.as_mut_ptr(),
+            )
+        } || !y.iter().all(|v| v.is_finite())
+        {
+            return Err(format!("{name} execution or replay failed"));
+        }
+        let reference = projection(w, 0, &x[..width]);
+        let cosine = cosine(&reference, &y[..n]);
+        if !cosine.is_finite() || cosine < 0.98 {
+            return Err(format!("{name} cosine {cosine}"));
+        }
+        println!("{name} {ty:?} widths=1..16 bitwise_match=true first_row_cosine={cosine}");
+    }
+    Ok(())
+}
+
+#[cfg(all(test, feature = "mini-gemv"))]
+mod narrow_tests {
+    use super::*;
+
+    #[test]
+    fn replay_rejects_one_ulp_and_nonfinite() {
+        assert!(check_replay(0, &[1.], &[1.]).is_ok());
+        assert!(check_replay(0, &[1.], &[1. + f32::EPSILON]).is_err());
+        assert!(check_replay(0, &[f32::INFINITY], &[f32::INFINITY]).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires a Metal device with a 16 GiB recommended working set"]
+    fn packed_stripes_and_panels() {
+        // Two K blocks, eight output channels. Unit codes and integral
+        // activations give an exactly representable independent oracle.
+        let x: Vec<_> = (1..=16)
+            .flat_map(|t| std::iter::repeat_n(t as f32, 512))
+            .collect();
+        for (q, block) in [(4, 1152), (6, 1680)] {
+            let mut w = vec![0u8; 2 * block];
+            for b in w.chunks_exact_mut(block) {
+                for r in 0..8 {
+                    b[2 * r..2 * r + 2].copy_from_slice(&0x3c00u16.to_le_bytes());
+                }
+                if q == 4 {
+                    for group in b[32..128].chunks_exact_mut(12) {
+                        group[..4].copy_from_slice(&[1, 2, 3, 4]);
+                        group[8..].copy_from_slice(&[5, 6, 7, 8]);
+                    }
+                    b[128..].fill(0x11);
+                } else {
+                    for group in b[16..144].chunks_exact_mut(8) {
+                        group.copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+                    }
+                    b[144..1168].fill(0x11);
+                    b[1168..].fill(0xaa);
+                }
+            }
+            let mut y = [0f32; 16 * 8];
+            // SAFETY: the packed 8x512 matrix and both 16-row arrays have
+            // the exact sizes required by the synchronous projection probe.
+            assert!(unsafe {
+                oxe_mini_linear_probe(
+                    source().as_ptr(),
+                    w.as_ptr(),
+                    w.len(),
+                    q,
+                    512,
+                    8,
+                    x.as_ptr(),
+                    y.as_mut_ptr(),
+                )
+            });
+            for (i, &v) in y.iter().enumerate() {
+                assert_eq!(v, (512 * (i / 8 + 1) * (i % 8 + 1)) as f32);
+            }
+        }
+    }
 }

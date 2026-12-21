@@ -1,6 +1,9 @@
 fn main() {
     if std::env::var("TARGET").as_deref() == Ok("aarch64-apple-darwin") {
         let mut build = cc::Build::new();
+        if cfg!(feature = "mini-gemv") {
+            build.define("MINI_GEMV", None);
+        }
         if cfg!(feature = "mini-experimental") {
             build.define("MINI_EXPERIMENTAL", None);
         }
