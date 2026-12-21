@@ -199,6 +199,17 @@ impl Weights<'_> {
     }
 }
 
+/// Reusable activation buffers for one worker. Capacity grows only to the
+/// largest panel and expert dimensions passed to `forward_with`.
+#[derive(Default)]
+pub struct Workspace {
+    result: Vec<f32>,
+    rotated: Vec<codec::Block>,
+    projected: Vec<codec::Block>,
+    hidden: Vec<f32>,
+    temp: Vec<f32>,
+}
+
 /// Zero-copy validated view over a single expert record.
 pub struct Expert<'a> {
     bytes: &'a [u8],
@@ -266,6 +277,19 @@ impl<'a> Expert<'a> {
     pub fn shape(&self) -> (usize, usize) {
         (self.k, self.n)
     }
+    pub fn is_swiglu(&self) -> bool {
+        self.gate
+    }
+    pub fn coding(&self) -> Coding {
+        self.coding
+    }
+    pub fn profile(&self) -> Profile {
+        if self.bytes[7] == 0 {
+            Profile::Titan32
+        } else {
+            Profile::Titan48
+        }
+    }
     pub fn live_neurons(&self) -> usize {
         self.live
     }
@@ -289,26 +313,40 @@ impl<'a> Expert<'a> {
     }
     /// Token-major inputs and outputs, one to eight tokens.
     pub fn forward(&self, input: &[f32]) -> Result<Vec<f32>> {
+        let mut work = Workspace::default();
+        self.forward_with(input, &mut work)?;
+        Ok(work.result)
+    }
+    /// Like `forward`, borrowing the output until the next workspace use.
+    pub fn forward_with<'w>(&self, input: &[f32], work: &'w mut Workspace) -> Result<&'w [f32]> {
         if input.is_empty() || !input.len().is_multiple_of(self.k) || input.len() / self.k > 8 {
             return Err("expected M x K with M=1..8");
         }
         let m = input.len() / self.k;
-        let mut result = vec![0.; input.len()];
-        let rotate = if self.coding == Coding::Legacy {
-            kernel::rotate
-        } else {
-            trellis::batch
+        let Workspace {
+            result,
+            rotated,
+            projected,
+            hidden,
+            temp,
+        } = work;
+        result.clear();
+        result.resize(input.len(), 0.);
+        let mut rotate = |x: &[f32], out: &mut Vec<codec::Block>| {
+            if self.coding == Coding::Legacy {
+                kernel::rotate(x, m, out)
+            } else {
+                trellis::batch(x, m, out, temp)
+            }
         };
-        let rotated = rotate(input, m);
-        let mut hidden = Vec::new();
+        rotate(input, rotated);
         self.visit(|data, width, rows, q4, kind| {
             let down = matches!(kind, Projection::Down);
-            let temp;
             let x = if down {
-                temp = rotate(&hidden, m);
-                &temp
+                rotate(hidden, projected);
+                &*projected
             } else {
-                &rotated
+                &*rotated
             };
             if !down {
                 hidden.resize(m * rows, 0.);

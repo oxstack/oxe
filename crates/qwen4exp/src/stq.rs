@@ -12,6 +12,9 @@ mod store {
     impl Sidecar {
         pub(crate) fn advise_expert(&self, layer: usize, expert: usize) -> bool {
             use std::os::fd::AsRawFd;
+            if let Some(store) = self.ox.get() {
+                return store.advise_expert(layer, expert);
+            }
             let Some(bank) = self.bank.get() else {
                 return false;
             };
@@ -479,8 +482,7 @@ impl Scratch {
     }
 }
 
-#[cfg(test)]
-pub(crate) use store::expand;
+pub(crate) use store::{expand, fingerprint};
 #[cfg(test)]
 mod tests;
 

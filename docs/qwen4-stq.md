@@ -116,3 +116,16 @@ Run the measurement on Linux after building the test binary.
 cargo test --release --locked -p qwen4exp --lib --no-run
 taskset -c 7 cargo test --release --locked -p qwen4exp --lib stq::tests::measure -- --ignored --nocapture
 ```
+
+## OXQ2H SwiGLU
+
+For an alternative lossy `:fast` expert pack, run this command on the first GGUF shard. Choose `titan32` or `titan48`. Both rank gate, up and down weights together by product without calibration. The default `vq` coding uses OXVQ4-6 and Q4_HAD. Use `--coding legacy` for the older codec.
+
+```sh
+cargo run --release --locked -p qwen4exp --bin qwen4-oxq2h-pack -- \
+  model.gguf model.qwen4.oxq2h --profile titan32 --coding vq
+```
+
+Set `OXE_QWEN4_OXQ2H=auto` when serving the original GGUF, or set it to the sidecar path. The default is `off`. Auto replaces the first shard’s extension with `.qwen4.oxq2h`. A selected pack takes precedence over STQ even at full residency. An absent automatic sibling leaves STQ discovery unchanged. Restart to change packs and keep both files immutable during use.
+
+The first fast request validates the whole-shard SHA-256 fingerprint, index, file CRC and every expert record before activation. A missing explicit file, invalid selected pack or unavailable unified callback fails the fast request. Strict decode, prompt prefill, strict copy verification and turbo retain native weights. The callback groups routed rows by expert in panels of up to eight and uses the shared OXQ2H kernels, including ARM64 assembly on supported builds. Full-model RSS and throughput need device measurements.
