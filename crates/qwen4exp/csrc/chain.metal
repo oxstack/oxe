@@ -56,6 +56,21 @@ kernel void hc_mix(device const float *xn,device const float *gate,device float 
     mixed[i]=s*.25f;
 }
 
+kernel void step_post_norm(device float4 *res, device const float4 *out,
+                           device const float *inject, device const float4 *gamma,
+                           device float4 *norm, uint row [[threadgroup_position_in_grid]],
+                           uint lane [[thread_index_in_simdgroup]]) {
+    float ss=0;
+    float4 cached[16];
+    for(uint j=lane;j<512;j+=32) {
+        float4 v=res[row*512+j]+out[row/4*512+j]*inject[row];
+        res[row*512+j]=cached[j/32]=v;
+        ss+=dot(v,v);
+    }
+    float s=rsqrt(simd_sum(ss)/2048.f+1.e-6f);
+    for(uint j=lane;j<512;j+=32) norm[row*512+j]=cached[j/32]*s*gamma[row%4*512+j];
+}
+
 kernel void hc_post(device float4 *res,device const float4 *y,device const float *inject,
                     uint i [[thread_position_in_grid]]) {
     res[i]+=y[i/2048*512+i%512]*inject[i/512];

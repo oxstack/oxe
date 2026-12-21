@@ -449,7 +449,9 @@ extern "C" bool fg_metal_chain(RecurrentLayer *layers,unsigned count,unsigned ro
                 flat((rows-skip)*512);
             };
             auto mix=[&](unsigned i) {
-                start("hc_norm",{res,weight(a.norm[i]),norm}); send(rows*4);
+                if(i) start("step_post_norm",{res,out,inj,weight(a.norm[i]),norm});
+                else start("hc_norm",{res,weight(a.norm[i]),norm});
+                send(rows*4);
                 start(stepName(injectKernel(a.inject[i])),{weight(a.inject[i]),norm,inj}); send(4,rows);
                 dense(a.down[i],norm,low);
                 start("hc_silu",{low}); flat(rows*256);
@@ -572,7 +574,6 @@ extern "C" bool fg_metal_chain(RecurrentLayer *layers,unsigned count,unsigned ro
                 start("recurrent_norm",{y,weight(a.g_norm),weights ? proj : wide}); send(rows*32);
             }
             dense(a.proj,y,out);
-            start("hc_post",{res,out,inj}); flat(rows*2048);
             mix(1);
             auto &e=a.experts;
             auto arena=expertBuffer(dev,e);
@@ -622,12 +623,15 @@ extern "C" bool fg_metal_chain(RecurrentLayer *layers,unsigned count,unsigned ro
                     [enc setBytes:e.offsets length:sizeof(e.offsets) atIndex:3]; flat(256);
                     start("expert_assign",{picks,starts,tiles});
                     [enc setBytes:&routes length:4 atIndex:3]; send((routes+127)/128,1,128);
-                    auto gateName=e.gate_format==23 ? "qwen_pair_iq4" : "qwen_pair"+std::to_string(e.gate_format);
+                    bool fused=e.gate_format==4 || e.gate_format==23;
+                    auto gateName=fused ? "qwen_swiglu"+std::to_string(e.gate_format) : "qwen_pair"+std::to_string(e.gate_format);
                     start(gateName.c_str(),{arena,x,act,proj,tiles});
                     [enc setBytes:&nrows length:4 atIndex:5]; send(16,groups,128);
-                    if(preview) start("qwen_swish_active",{act,proj,tiles});
-                    else start("qwen_swish",{act,proj});
-                    send(256,groups,128);
+                    if(!fused) {
+                        if(preview) start("qwen_swish_active",{act,proj,tiles});
+                        else start("qwen_swish",{act,proj});
+                        send(256,groups,128);
+                    }
                     auto downName=e.down_format==5 ? "qwen_down" : "qwen_down"+std::to_string(e.down_format);
                     start(downName.c_str(),{arena,act,proj,tiles});
                     [enc setBytes:&e.gate length:4 atIndex:4]; send(32,groups,128);

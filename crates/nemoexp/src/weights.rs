@@ -2303,6 +2303,33 @@ fn q4_policy() {
             Native
         );
     }
+    assert_eq!(dense_mode(Some("all_q4_head_q5")).unwrap(), AllQ4HeadQ5);
+    assert_eq!(
+        AllQ4HeadQ5.policy("output", Mixer::Gdp, Kind::Bfloat, 3072),
+        Q5Had
+    );
+    for key in [
+        "attn_q",
+        "attn_k",
+        "attn_v",
+        "ffn_latent_down",
+        "ffn_up_shexp",
+    ] {
+        assert_eq!(
+            AllQ4HeadQ5.policy(key, Mixer::Dsa, Kind::Bfloat, 3072),
+            Rotated
+        );
+        assert_eq!(
+            AllQ4HeadQ5.policy(key, Mixer::Gdp, Kind::Bfloat, 3072),
+            Rotated
+        );
+    }
+    for key in ["token_embd", "ffn_gate_inp", "ssm_alpha", "ssm_beta"] {
+        assert_eq!(
+            AllQ4HeadQ5.policy(key, Mixer::Gdp, Kind::Bfloat, 3072),
+            Native
+        );
+    }
 }
 
 #[test]

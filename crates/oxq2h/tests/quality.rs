@@ -1,6 +1,6 @@
 //! Deterministic full expert comparison. Baselines use scalar packed rows.
 use half::f16;
-use oxq2h::{Expert, Profile, Rank, Weights};
+use oxq2h::{Coding, Expert, Profile, Rank, Weights};
 use std::{hint::black_box, time::Instant};
 
 const LEVEL: [f32; 16] = [
@@ -82,7 +82,7 @@ fn report(
     inputs: &[f32],
     reference: &[f32],
     run: impl Fn(&[f32]) -> Vec<f32>,
-) {
+) -> f64 {
     let y = run(inputs);
     assert_eq!(reference.len(), y.len());
     let energy: f64 = reference.iter().map(|&v| f64::from(v).powi(2)).sum();
@@ -101,6 +101,7 @@ fn report(
         "{label} {bpw:.3} bpw {db:.2} dB {:.1} expert tokens/s",
         24. / start.elapsed().as_secs_f64()
     );
+    db
 }
 fn compare(k: usize, n: usize, swiglu: bool) {
     let mut seed = 13213u32;
@@ -190,16 +191,49 @@ fn compare(k: usize, n: usize, swiglu: bool) {
             if !swiglu && matches!(rank, Rank::Product) {
                 continue;
             }
-            let bytes = w.pack(profile, rank, [1; 32]).unwrap();
-            let e = Expert::open(&bytes, [1; 32]).unwrap();
-            for (case, x, r) in &cases {
-                report(
-                    &format!("{profile:?} {rank:?} {case}"),
-                    8. * bytes.len() as f64 / count as f64,
-                    x,
-                    r,
-                    |batch| e.forward(batch).unwrap(),
-                );
+            let mut before = [0.; 2];
+            for (coding, prior) in [
+                (Coding::Legacy, false),
+                (Coding::Vq, false),
+                (Coding::Vq, true),
+                (Coding::Trellis, false),
+                (Coding::Trellis, true),
+            ] {
+                if swiglu && matches!(rank, Rank::Sum) && coding != Coding::Legacy {
+                    continue;
+                }
+                let bytes = w
+                    .pack_coded(profile, rank, [1; 32], coding, |kind, _, _, _| {
+                        if prior && !matches!(kind, oxq2h::Projection::Down) {
+                            // Population covariance, independent of evaluation
+                            // samples. The outer FWHT mixes independent blocks
+                            // with equal covariance and preserves this moment.
+                            let v = oxq2h::rotate(&[1.; 16]);
+                            Some(std::array::from_fn(|i| {
+                                std::array::from_fn(|j| {
+                                    0.64 * v[i] * v[j] + if i == j { 0.36 } else { 0. }
+                                })
+                            }))
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap();
+                let e = Expert::open(&bytes, [1; 32]).unwrap();
+                for (index, (case, x, r)) in cases.iter().enumerate() {
+                    let db = report(
+                        &format!("{profile:?} {rank:?} {coding:?} prior={prior} {case}"),
+                        8. * bytes.len() as f64 / count as f64,
+                        x,
+                        r,
+                        |batch| e.forward(batch).unwrap(),
+                    );
+                    if coding == Coding::Legacy {
+                        before[index] = db;
+                    } else if k >= 2048 && coding == Coding::Vq && prior == (*case == "corr") {
+                        assert!(db > before[index] + 1., "{profile:?} {case} VQ regression");
+                    }
+                }
             }
         }
     }
@@ -210,7 +244,7 @@ fn smoke() {
     compare(128, 96, false);
 }
 #[test]
-#[ignore = "full-shape release benchmark"]
+#[cfg_attr(debug_assertions, ignore = "full-shape release benchmark")]
 fn full_shapes() {
     compare(2048, 512, true);
     compare(4096, 768, false);

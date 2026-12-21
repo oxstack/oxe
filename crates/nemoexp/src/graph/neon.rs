@@ -312,11 +312,11 @@ fn index_tile(q: &[f32], tile: &[f32; 2048], scale: &[f32; 4], dst: &mut [f32; 1
 // Decode reads the rounded FP16 cache directly. Each Rayon job reuses
 // a single 8 KiB tile, independent of the context length.
 #[cfg(nemo_graph_asm)]
-pub(super) fn rank(q: &[f32], proj: &[f32], keys: &[half::f16]) -> Vec<(f32, usize)> {
+pub(super) fn rank(q: &[f32], proj: &[f32], keys: &[half::f16]) -> Vec<f32> {
     use rayon::prelude::*;
     let proj: &[f32; 4] = proj.try_into().unwrap();
     let scale = proj.map(|p| p / 512f32.sqrt());
-    let mut ranked = vec![(0., 0); keys.len() / 128];
+    let mut ranked = vec![0.; keys.len() / 128];
     ranked
         .par_chunks_mut(16)
         .with_min_len(8)
@@ -338,9 +338,7 @@ pub(super) fn rank(q: &[f32], proj: &[f32], keys: &[half::f16]) -> Vec<(f32, usi
                 }
                 let mut scores = [0.; 16];
                 index_tile(q, tile.as_slice().try_into().unwrap(), &scale, &mut scores);
-                for (j, (pair, v)) in dst.iter_mut().zip(scores).enumerate() {
-                    *pair = (v, i * 16 + j);
-                }
+                dst.copy_from_slice(&scores[..dst.len()]);
             },
         );
     ranked
@@ -370,10 +368,7 @@ fn packed_index_matches_cached_keys() {
             .zip(p)
             .map(|(h, w)| super::dot(h, &key).max(0.) * (w / 512f32.sqrt()))
             .sum();
-        assert_eq!(
-            (actual[i].0.to_bits(), actual[i].1),
-            (expected.to_bits(), i)
-        );
+        assert_eq!(actual[i].to_bits(), expected.to_bits());
         assert_eq!(wide[i].to_bits(), expected.to_bits());
     }
 }

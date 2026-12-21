@@ -1,5 +1,5 @@
 //! Resident macOS backend for prompt-free OXQ2H2 records.
-use super::{high, size, stride, Expert, Profile, Rank, Result, Weights, HEADER};
+use super::{high, size, stride, Coding, Expert, Profile, Rank, Result, Weights, HEADER};
 use std::{ffi::c_void, ptr::NonNull};
 
 #[repr(C)]
@@ -129,6 +129,9 @@ impl Metal {
     /// 128 MiB of records and 256 MiB of resident buffers. All experts receive the same tokens.
     pub fn load_batch(&self, experts: &[&Expert<'_>]) -> Result<Resident> {
         let e = *experts.first().ok_or("empty batch")?;
+        if experts.iter().any(|v| v.coding != Coding::Legacy) {
+            return Err("Metal supports OXQ2H2 legacy records only");
+        }
         if experts.len() > 256
             || experts.len() * e.bytes.len() > 128 << 20
             || experts

@@ -194,7 +194,8 @@ kernel void integer8(device const uchar *w,device const Activation *x,device flo
                 unsigned dims[]={2048,n,rows,0};
                 unsigned headChannels=tile<=2 ? 8 : tile==4 ? 4 : 2;
                 unsigned channels=head ? headChannels : small || shared ? 1 : tile==8 ? 2 : 4;
-                unsigned gate=4096*([kind isEqual:@"expert23"] ? 140 : 144);
+                // The down-only fixture starts at the down matrix.
+                unsigned gate=down ? 0 : 4096*([kind isEqual:@"expert23"] ? 140 : 144);
                 unsigned stride=routed ? (down ? 4096*176 : gate*2) : 0;
                 // Eight experts, each selected once by every input row.
                 for(unsigned i=0;i<8;++i) {
@@ -233,8 +234,10 @@ kernel void integer8(device const uchar *w,device const Activation *x,device flo
                             [enc setBytes:&gate length:4 atIndex:j];
                         } else if(shared) [enc setBytes:&rows length:4 atIndex:j];
                         else [enc setBytes:dims length:16 atIndex:j];
-                        unsigned groups=routed && rows>=8 ? 4 : down && rows==4 ? 2 : 1;
-                        MTLSize grid=routed ? MTLSizeMake((down ? 1024 : 256)/groups,8,1) : MTLSizeMake(n/channels,1,1);
+                        bool quad=down && rows<=4;
+                        unsigned groups=quad ? 2 : routed && rows>=8 ? 4 : 1;
+                        unsigned simds=quad ? 512 : down ? 1024 : 256;
+                        MTLSize grid=routed ? MTLSizeMake(simds/groups,8,1) : MTLSizeMake(n/channels,1,1);
                         if(!routed && !split && (!lab || packed))
                             grid=MTLSizeMake((rows+tile-1)/tile,n/channels,1);
                         if(panels) grid=MTLSizeMake(n/32,1,1);

@@ -246,10 +246,9 @@ static int run_step(fg_ctx *c,const int32_t *tokens,unsigned rows,unsigned base,
             convert(src,dst+i*t->ne[0],t->ne[0]);
         }
     };
-    static const bool profile=[] {
-        auto v=std::getenv("OXE_METAL_STEP_PROFILE");
-        return v && !strcmp(v,"1");
-    }();
+    static const auto profiling=metal_option(std::getenv("OXE_METAL_STEP_PROFILE"));
+    const bool isolate=profiling=="isolated";
+    const bool profile=isolate || profiling=="1";
     auto before=profile ? ggml_time_us() : 0;
     // Use the same bounded row cache and worker as prefill. A launch
     // copies the IDs and drains any abandoned batch before buffer reuse.
@@ -283,7 +282,8 @@ static int run_step(fg_ctx *c,const int32_t *tokens,unsigned rows,unsigned base,
     StepIn in={base,rows,tokens,input.data(),
                m.hc_head_norm,m.hc_head_down,m.hc_head_up,m.output,profile ? (ggml_time_us()-before)*.001 : -1.,
                ext ? ext->tree_parent : nullptr,gpu,pleRows,c->forceOwnedKv,
-               audit && greedy,early && greedy && !audit && !profile && rows>=4, topk ? unsigned(c->fused_am.sample_k) : 0};
+               audit && greedy,early && greedy && !audit && !profile && rows>=4, topk ? unsigned(c->fused_am.sample_k) : 0,
+               isolate};
     StepOut out{};
     // Before submission the CPU graph can resume from the last accepted
     // bank. A failed command may have written KV, so fail closed after commit.

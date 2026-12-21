@@ -248,7 +248,7 @@ pub fn stq_sidecar(model: &std::path::Path, nemo: bool) -> Option<(&'static str,
         model.to_owned()
     };
     let extensions: &[&str] = if directory || nemo {
-        &["oxstq"]
+        &["oxq2h", "oxstq"]
     } else {
         &["oxqstq", "oxstq"]
     };
@@ -274,6 +274,9 @@ fn sidecar_metadata_prefers_qwen_file_and_skips_directories() {
     assert_eq!(stq_sidecar(&model, true), Some(("oxstq", 1)));
     assert_eq!(stq_sidecar(&model, false), Some(("oxqstq", 2)));
     assert_eq!(stq_sidecar_bytes(dir.path()), Some(1));
+    std::fs::write(model.with_extension("oxq2h"), [1, 2, 3]).unwrap();
+    assert_eq!(stq_sidecar(&model, true), Some(("oxq2h", 3)));
+    std::fs::remove_file(model.with_extension("oxq2h")).unwrap();
     std::fs::remove_file(model.with_extension("oxqstq")).unwrap();
     assert_eq!(stq_sidecar_bytes(&model), Some(1));
     assert_eq!(stq_sidecar_bytes(dir.path()), Some(1));
