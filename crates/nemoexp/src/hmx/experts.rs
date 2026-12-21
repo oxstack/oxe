@@ -208,7 +208,7 @@ fn try_pack(
                 if !amax.is_finite() || !scale.is_finite() || (scale == 0. && amax != 0.) {
                     return Err("invalid MXFP4 expert scale".into());
                 }
-                let mut abs = 0i32;
+                let mut bounds = oxn::hmx_cert::Bounds::default();
                 let mut sum = 0i32;
                 for (j, block) in codes[..block / 32].iter().enumerate() {
                     let mut table = [0i8; 16];
@@ -233,12 +233,12 @@ fn try_pack(
                     for (col, &c) in block.iter().enumerate() {
                         let q = table[c as usize];
                         sum += i32::from(q);
-                        abs += i32::from(q).abs();
+                        bounds.add(q);
                         rec[j * 1024 + oxn::wfmt::w8a8_wt_byte_idx(col, lane)] = q as u8;
                     }
                 }
                 // The raw unsigned dot must fit before zero-point correction.
-                if block > BLOCK && abs * 255 > limit {
+                if block > BLOCK && !bounds.admits_peak(255, limit as u64) {
                     rejected.store(true, Ordering::Relaxed);
                     return Ok(());
                 }

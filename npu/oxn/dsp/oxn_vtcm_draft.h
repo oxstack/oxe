@@ -36,4 +36,7 @@ int oxn_vdraft_step(uint8_t * vtcm, uint32_t vtcm_bytes, dma_queue * dq,
                     uint32_t out_toks[4], float out_logits[4],
                     uint32_t * out_kv_pos, uint32_t * out_pcycles);
 
+int oxn_vdraft_v2(uint8_t *p, dma_queue *dq, struct oxn_hvx_pool *pool, const uint8_t *src,
+                  const uint32_t *a, uint32_t crc, uint32_t *v);
+
 #endif /* OXN_VTCM_DRAFT_H */

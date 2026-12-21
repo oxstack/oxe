@@ -2122,3 +2122,4 @@ __attribute__((noinline)) int oxn_vdraft_step(
     if (out_pcycles) *out_pcycles = (uint32_t)(vdraft_cycles() - t0);
     return 0;
 }
+#include "oxn_vtcm_draft_v2.inc"
