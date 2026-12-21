@@ -2841,6 +2841,8 @@ fn moe(
         assert_eq!(r.len(), 1);
     }
     let input = crate::q8::Shared::new(&r);
+    #[cfg(target_os = "macos")]
+    let mut mixer_slot = Some(mixer);
     // Borrow the whole resident route before submit can promote cold
     // records or evict hot slots. On misses, drain reads before borrowing
     // any image. submit pins at most eight rows at a time.
@@ -2869,8 +2871,26 @@ fn moe(
             };
             let latent = w.m["ffn_latent_down"].shared(&input);
             let start = Instant::now();
+            let mut shared_result = None;
+            let mut shared_time = std::time::Duration::ZERO;
             let sum = if cache.metal_ready(b, &ids) {
-                cache.metal_experts(b, &ids, &weights, &latent, Some(stats))
+                static ASYNC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                let enabled = *ASYNC
+                    .get_or_init(|| std::env::var("OXE_NEMO_METAL_ASYNC").as_deref() == Ok("on"));
+                let mut work = |stats: &mut Stats| {
+                    let begin = Instant::now();
+                    shared_result =
+                        Some(mixer_slot.take().unwrap()(stats).map(|x| ffn(w, &x, true, stats)));
+                    shared_time = begin.elapsed();
+                };
+                cache.metal_experts(
+                    b,
+                    &ids,
+                    &weights,
+                    &latent,
+                    Some(stats),
+                    enabled.then_some(&mut work),
+                )
             } else {
                 let size = chunk.min(80);
                 let mut result = Vec::with_capacity(r.len());
@@ -2887,6 +2907,7 @@ fn moe(
                         &weights[offset..][..group.len()],
                         rows,
                         None,
+                        None,
                     ) else {
                         break;
                     };
@@ -2894,11 +2915,16 @@ fn moe(
                 }
                 (result.len() == r.len()).then_some(result)
             };
+            // The recurrent mixer mutates state. Never replay it on a failed join.
+            let shared = shared_result.transpose()?;
+            if shared.is_some() && sum.is_none() {
+                return Err("Metal experts failed after mixer execution".into());
+            }
             if let Some(sum) = sum {
                 if let (Some(dst), Some(entries)) = (&mut stats.trace, trace) {
                     dst.extend(entries);
                 }
-                stats.expert += start.elapsed();
+                stats.expert += start.elapsed().saturating_sub(shared_time);
                 stats.activations += (ids.len() * cache.shape().hidden) as u64;
                 if let Some(total) = &mut stats.verify_union {
                     *total += ids
@@ -2907,7 +2933,10 @@ fn moe(
                         .collect::<std::collections::HashSet<_>>()
                         .len() as u64;
                 }
-                let mut shared = ffn(w, &mixer(stats)?, true, stats);
+                let mut shared = match shared {
+                    Some(y) => y,
+                    None => ffn(w, &mixer_slot.take().unwrap()(stats)?, true, stats),
+                };
                 add(
                     &mut shared,
                     w.m["ffn_latent_up"].apply(&normalized(sum, &w.v["ffn_routed_norm"])),
@@ -2916,6 +2945,8 @@ fn moe(
             }
         }
     }
+    #[cfg(target_os = "macos")]
+    let mixer = mixer_slot.unwrap();
     if let Some(peer) = remote.as_mut().filter(|_| !streaming) {
         let (routes, latent) = rayon::join(
             || route(w, &input, cache, b, false),
