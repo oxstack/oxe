@@ -1,4 +1,5 @@
 use crate::codec::{had, Block};
+use crate::Coding;
 
 pub fn rotate(input: &[f32], m: usize) -> Vec<Block> {
     let width = input.len() / m;
@@ -15,13 +16,17 @@ pub fn rotate(input: &[f32], m: usize) -> Vec<Block> {
 }
 
 #[cfg(any(test, not(oxq2h_asm)))]
-fn scalar(data: &[u8], x: &[Block], m: usize, q4: bool) -> [f32; 8] {
+fn scalar(data: &[u8], x: &[Block], m: usize, q4: bool, coding: Coding) -> [f32; 8] {
     let mut acc = [[0f32; 4]; 8];
     for (block, tokens) in data
         .chunks_exact(if q4 { 8 } else { 3 })
         .zip(x.chunks_exact(m))
     {
-        let w = crate::codec::decode(block);
+        let w = if q4 {
+            crate::codec::decode_q4(block)
+        } else {
+            crate::trellis::decode(block, coding)
+        };
         for (a, t) in acc.iter_mut().zip(tokens) {
             for i in 0..16 {
                 a[i % 4] = w[i].mul_add(t[i], a[i % 4]);
@@ -32,12 +37,20 @@ fn scalar(data: &[u8], x: &[Block], m: usize, q4: bool) -> [f32; 8] {
 }
 
 #[cfg(not(oxq2h_asm))]
-pub fn dot(data: &[u8], x: &[Block], m: usize, q4: bool) -> [f32; 8] {
-    scalar(data, x, m, q4)
+pub fn dot(data: &[u8], x: &[Block], m: usize, q4: bool, coding: Coding) -> [f32; 8] {
+    scalar(data, x, m, q4, coding)
 }
 #[cfg(oxq2h_asm)]
-pub fn dot(data: &[u8], x: &[Block], m: usize, q4: bool) -> [f32; 8] {
+pub fn dot(data: &[u8], x: &[Block], m: usize, q4: bool, coding: Coding) -> [f32; 8] {
     unsafe extern "C" {
+        fn oxq2h_trellis(
+            data: *const u8,
+            x: *const Block,
+            blocks: usize,
+            m: usize,
+            y: *mut f32,
+            book: *const [i8; 4],
+        );
         fn oxq2h_syav(data: *const u8, x: *const Block, blocks: usize, m: usize, y: *mut f32);
         fn oxq2h_q4(data: *const u8, x: *const Block, blocks: usize, m: usize, y: *mut f32);
     }
@@ -47,6 +60,17 @@ pub fn dot(data: &[u8], x: &[Block], m: usize, q4: bool) -> [f32; 8] {
         (1..=8).contains(&m) && blocks > 0 && data.len() == blocks * bytes && x.len() == blocks * m
     );
     let mut out = [0.; 8];
+    if !q4 && coding != Coding::Legacy {
+        let book = if coding == Coding::Vq {
+            crate::trellis::BOOK.as_ptr()
+        } else {
+            std::ptr::null()
+        };
+        // SAFETY: lengths checked above. Each block reads exactly three bytes.
+        // Non-null book indices are six bits and BOOK has 64 entries.
+        unsafe { oxq2h_trellis(data.as_ptr(), x.as_ptr(), blocks, m, out.as_mut_ptr(), book) };
+        return out;
+    }
     let f = if q4 { oxq2h_q4 } else { oxq2h_syav };
     // SAFETY: checked complete blocks, M contiguous activation blocks per
     // weight block, and room for M results. Both kernels allow unaligned data.
@@ -64,13 +88,18 @@ fn parity() {
                     .collect::<Vec<_>>(),
                 m,
             );
-            for q4 in [true, false] {
+            for (q4, coding) in [
+                (true, Coding::Legacy),
+                (false, Coding::Legacy),
+                (false, Coding::Vq),
+                (false, Coding::Trellis),
+            ] {
                 let data = (0..blocks * if q4 { 8 } else { 3 })
                     .map(|i| (i * 139 + 79) as u8)
                     .collect::<Vec<_>>();
                 assert_eq!(
-                    dot(&data, &x, m, q4).map(f32::to_bits),
-                    scalar(&data, &x, m, q4).map(f32::to_bits)
+                    dot(&data, &x, m, q4, coding).map(f32::to_bits),
+                    scalar(&data, &x, m, q4, coding).map(f32::to_bits)
                 );
             }
         }
