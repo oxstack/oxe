@@ -657,6 +657,7 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_TURBO_SKIP_MOE", Kind::Check(check_turbo_skip_moe)),
     ("OXE_URING_SQPOLL", Kind::Any),
     ("OXE_VK_ATTN", Kind::Any),
+    ("OXE_VK_ATTN_F16", Kind::Word(&["0", "1"])),
     ("OXE_VK_VERIFY", Kind::Any),
     ("OXE_VK_DUAL_UA_PERMILLE", Kind::Any),
     ("OXE_VK_DUAL_UB_PERMILLE", Kind::Any),
@@ -1242,5 +1243,13 @@ fn nano_cohort_flags() {
             assert!(report.errors.is_empty() && report.warnings.is_empty());
         }
         assert_eq!(check_env(&[(key.into(), "auto".into())]).errors.len(), 1);
+    }
+}
+
+#[test]
+fn vk_attn_f16_opt_in() {
+    for value in ["0", "1"] {
+        let report = check_env(&[("OXE_VK_ATTN_F16".into(), value.into())]);
+        assert!(report.errors.is_empty() && report.warnings.is_empty());
     }
 }
