@@ -28,6 +28,8 @@ fn layer(inner: Box<dyn Backend>, routed: bool) {
         Box::new(BoundedBackend {
             inner,
             usage: usage.clone(),
+            #[cfg(feature = "npu-device")]
+            guarded_dma: false,
         }),
         NpuConfig {
             budget_bytes: 128 << 20,
