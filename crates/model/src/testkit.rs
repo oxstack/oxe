@@ -497,6 +497,10 @@ pub fn mini_dspark_model(path: &std::path::Path) {
 /// - Layer 1: MoE with `Q4_K` gate/up/down experts and `Q4_K` shared expert (`MOE_KIND_Q4K_8X8`)
 /// - Layer 2: MoE with `Q4_K` gate/up + `Q6_K` down experts and `Q6_K` shared expert (`MOE_KIND_Q6K_8X8`)
 pub fn mini_minicpm5_mixed_model(path: &std::path::Path) {
+    mixed_moe_fixture(path, 256);
+}
+
+pub(crate) fn mixed_moe_fixture(path: &std::path::Path, width: u32) {
     let vocab = 64u64;
     let mut w = GgufWriter {
         kv: vec![],
@@ -509,7 +513,7 @@ pub fn mini_minicpm5_mixed_model(path: &std::path::Path) {
     for (k, v) in [
         ("block_count", 3),
         ("leading_dense_block_count", 1),
-        ("embedding_length", 256),
+        ("embedding_length", width),
         ("feed_forward_length", MINI_DENSE_FF as u32),
         ("attention.head_count", 4),
         ("attention.head_count_kv", 2),
@@ -520,7 +524,7 @@ pub fn mini_minicpm5_mixed_model(path: &std::path::Path) {
         ("expert_count", 8),
         ("expert_used_count", 2),
         ("expert_shared_count", 1),
-        ("expert_feed_forward_length", 256),
+        ("expert_feed_forward_length", width),
         ("expert_gating_func", 2),
     ] {
         w.u32(&format!("{a}.{k}"), v);
@@ -530,7 +534,7 @@ pub fn mini_minicpm5_mixed_model(path: &std::path::Path) {
     w.bool(&format!("{a}.expert_weights_norm"), true);
     w.f32(&format!("{a}.expert_weights_scale"), 3.66);
 
-    let (e, aw, kvw) = (256u64, 4 * 128u64, 2 * 128u64);
+    let (e, aw, kvw) = (u64::from(width), 4 * 128u64, 2 * 128u64);
     let (q4, q6, f32_) = (GgmlType::Q4_K, GgmlType::Q6_K, GgmlType::F32);
     w.tensor("token_embd.weight", &[e, vocab], q4, 1);
     w.tensor("output_norm.weight", &[e], f32_, 2);
@@ -554,12 +558,12 @@ pub fn mini_minicpm5_mixed_model(path: &std::path::Path) {
             let down_ty = if il == 1 { q4 } else { q6 };
             w.tensor(&p("ffn_gate_inp.weight"), &[e, 8], f32_, s + 10);
             w.tensor(&p("exp_probs_b.bias"), &[8], f32_, s + 11);
-            w.tensor(&p("ffn_gate_exps.weight"), &[e, 256, 8], q4, s + 12);
-            w.tensor(&p("ffn_up_exps.weight"), &[e, 256, 8], q4, s + 13);
-            w.tensor(&p("ffn_down_exps.weight"), &[256, e, 8], down_ty, s + 14);
-            w.tensor(&p("ffn_gate_shexp.weight"), &[e, 256], q4, s + 15);
-            w.tensor(&p("ffn_up_shexp.weight"), &[e, 256], q4, s + 16);
-            w.tensor(&p("ffn_down_shexp.weight"), &[256, e], down_ty, s + 17);
+            w.tensor(&p("ffn_gate_exps.weight"), &[e, e, 8], q4, s + 12);
+            w.tensor(&p("ffn_up_exps.weight"), &[e, e, 8], q4, s + 13);
+            w.tensor(&p("ffn_down_exps.weight"), &[e, e, 8], down_ty, s + 14);
+            w.tensor(&p("ffn_gate_shexp.weight"), &[e, e], q4, s + 15);
+            w.tensor(&p("ffn_up_shexp.weight"), &[e, e], q4, s + 16);
+            w.tensor(&p("ffn_down_shexp.weight"), &[e, e], down_ty, s + 17);
         }
     }
     w.write(path);

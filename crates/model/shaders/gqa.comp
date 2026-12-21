@@ -1,0 +1,141 @@
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#ifdef MIXED
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define Tile f16vec4
+#else
+#define Tile vec4
+#endif
+
+// 16 lanes per head, two keys and eight output channels per lane.
+// GQA8 has four rows per lane group. GQA6 and GQA16 have six.
+layout(local_size_x=256) in;
+layout(binding=0, std430) readonly buffer Queries { vec4 q[]; };
+layout(binding=1, std430) readonly buffer Keys { f16vec4 k[]; };
+layout(binding=2, std430) readonly buffer Values { f16vec4 vt[]; };
+layout(binding=3, std430) writeonly buffer Output { vec4 o[]; };
+layout(binding=4, std430) readonly buffer Gate { vec4 gate[]; };
+layout(push_constant) uniform Params {
+    uint t, h, nk, pos;
+    float scale;
+    uint vs, ks, groups;
+} pc;
+const uint rows = GQA == 8 ? 4 : 6;
+const uint bq = rows * 16 / GQA;
+// K and transposed V have disjoint lifetimes. Mixed precision uses
+// 1024 * 8 + 96 * 8 * 8 = 14336 bytes of workgroup storage.
+shared Tile kv[1024];
+shared Tile prob[rows * 16][8];
+
+void main() {
+    uint id = gl_SubgroupID * gl_SubgroupSize + gl_SubgroupInvocationID;
+    uint lane = id % 16, team = id / 16;
+    uint g = gl_WorkGroupID.y / pc.groups;
+    uint start = gl_WorkGroupID.x * bq;
+    uint end = min(pc.nk, pc.pos + min(pc.t, start + bq));
+    uint ks = pc.ks & 0x7fffffffu;
+    float m[rows], l[rows];
+    vec4 lo[rows], hi[rows];
+    uint offset[rows], limit[rows];
+    for (uint r=0; r<rows; ++r) {
+        uint row = r*16 + team;
+        uint t = start + row/GQA;
+        limit[r] = min(pc.nk, pc.pos + min(pc.t, t+1));
+        offset[r] = ((min(t,pc.t-1)*pc.h + gl_WorkGroupID.y*GQA + row%GQA)*32);
+        m[r] = -3.402823e38;
+        l[r] = 0;
+        lo[r] = hi[r] = vec4(0);
+    }
+    for (uint base=0; base<end; base+=32) {
+        for (uint i=id; i<1024; i+=256) {
+            uint key = base + i/32;
+            kv[i ^ (i/32)] = key < end ? Tile(k[(g*ks+key)*32+i%32]) : Tile(0);
+        }
+        barrier();
+        vec2 score[rows];
+        for (uint r=0; r<rows; ++r) score[r] = vec2(0);
+        for (uint d=0; d<32; ++d) {
+            Tile a = kv[(lane*32+d)^lane], b = kv[((lane+16)*32+d)^(lane+16)];
+            for (uint r=0; r<rows; ++r) {
+                Tile query = Tile(q[offset[r]+d]);
+                // Widen each vector product before the dimension reduction.
+                vec4 x = vec4(query*a), y = vec4(query*b);
+                score[r] += vec2(dot(x,vec4(1)),dot(y,vec4(1)));
+            }
+        }
+#ifdef MIXED
+        // Unnormalized Q/K can overflow half products. Recompute only
+        // affected score pairs while the original half keys are still live.
+        for (uint r=0; r<rows; ++r) {
+            if (any(isinf(score[r])) || any(isnan(score[r]))) {
+                score[r] = vec2(0);
+                for (uint d=0; d<32; ++d) {
+                    vec4 query = q[offset[r]+d];
+                    vec4 a = vec4(kv[(lane*32+d)^lane]);
+                    vec4 b = vec4(kv[((lane+16)*32+d)^(lane+16)]);
+                    score[r] += vec2(dot(query,a),dot(query,b));
+                }
+            }
+        }
+#endif
+        barrier();
+        // Each V vector holds four adjacent keys for one channel.
+        for (uint i=id; i<1024; i+=256) {
+            uint key = base + (i%8)*4;
+            Tile value = key < end ? Tile(vt[(g*128+i/8)*pc.vs+key/4]) : Tile(0);
+            // Imported rows may contain uninitialized padding in the last vector.
+            if (key+1 >= end) value.y = Tile(0).x;
+            if (key+2 >= end) value.z = Tile(0).x;
+            if (key+3 >= end) value.w = Tile(0).x;
+            kv[i ^ (i/32)] = value;
+        }
+        for (uint r=0; r<rows; ++r) {
+            vec2 s = score[r]*pc.scale;
+            if (base+lane >= limit[r]) s.x = -3.402823e38;
+            if (base+lane+16 >= limit[r]) s.y = -3.402823e38;
+            float next = max(m[r],max(s.x,s.y));
+            for (uint i=8; i>0; i>>=1) next = max(next,subgroupShuffleXor(next,i));
+            float alpha = exp(m[r]-next);
+            m[r] = next;
+            vec2 p = exp(s-next);
+            float sum = p.x+p.y;
+            for (uint i=8; i>0; i>>=1) sum += subgroupShuffleXor(sum,i);
+            l[r] = l[r]*alpha+sum;
+            lo[r] *= alpha;
+            hi[r] *= alpha;
+            // Disjoint vector stores, no subword read/modify/write races.
+            vec2 p1 = subgroupShuffleXor(p,1);
+            vec2 p2 = subgroupShuffleXor(p,2);
+            vec2 p3 = subgroupShuffleXor(p,3);
+            if (lane%4 == 0) {
+                prob[r*16+team][lane/4] = Tile(p.x,p1.x,p2.x,p3.x);
+                prob[r*16+team][lane/4+4] = Tile(p.y,p1.y,p2.y,p3.y);
+            }
+        }
+        barrier();
+        for (uint j=0; j<8; ++j) {
+            for (uint c=0; c<4; ++c) {
+                Tile a = kv[((lane*4+c)*8+j)^lane], b = kv[((lane*4+c+64)*8+j)^(lane+16)];
+                for (uint r=0; r<rows; ++r) {
+                    Tile p = prob[r*16+team][j];
+                    lo[r][c] += dot(vec4(p*a),vec4(1));
+                    hi[r][c] += dot(vec4(p*b),vec4(1));
+                }
+            }
+        }
+        barrier();
+    }
+    for (uint r=0; r<rows; ++r) {
+        if (start+(r*16+team)/GQA >= pc.t) continue;
+        uint i = offset[r]+lane;
+        vec4 a = lo[r]/l[r], b = hi[r]/l[r];
+        if ((pc.ks>>31)!=0) {
+            a /= 1.0 + exp(-gate[i]);
+            b /= 1.0 + exp(-gate[i+16]);
+        }
+        o[i] = a;
+        o[i+16] = b;
+    }
+}
