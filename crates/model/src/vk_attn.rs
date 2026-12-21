@@ -5,10 +5,11 @@
 //!
 //! Dynamically loads `libvulkan.so.1` via `dlopen` (zero compile-time Vulkan SDK or `glslc`
 //! dependency) and uses unified zero-copy coherent cached memory (`DEVICE_LOCAL | HOST_VISIBLE |
-//! HOST_COHERENT | HOST_CACHED`). All `QK^T`, online softmax, and `PV` accumulations execute in
+//! HOST_COHERENT | HOST_CACHED`). By default `QK^T`, online softmax, and `PV` accumulations execute in
 //! exact FP32 so architectures without QK-norm (such as MiniCPM5-15B-A2.5B) never overflow FP16
 //! and match CPU `pfg_kq_f32` to `cos_sim >= 0.99999`, `max_abs < 2e-4`.
 //!
+//! Opt-in OXE_VK_ATTN_F16=1 uses mixed precision products for F16 GQA16 prefill.
 //! Controlled via `OXE_VK_ATTN=1|auto|0` (auto-falls back to CPU `pfg_kq_f32` if Vulkan is
 //! unavailable or `n_kv < 1024`) and `OXE_VK_ZEROCOPY=1|0` (default ON: enables zero-copy
 //! `VK_EXT_external_memory_host` import whenever the Vulkan ICD advertises the extension and
@@ -5940,6 +5941,15 @@ mod imp {
         raw: [u8; 1024],
     }
     #[repr(C)]
+    struct VkPhysicalDeviceSubgroupProperties {
+        s_type: u32,
+        p_next: *mut c_void,
+        size: u32,
+        stages: u32,
+        operations: u32,
+        quad_all_stages: VkBool32,
+    }
+    #[repr(C)]
     struct VkPhysicalDeviceFloat16Int8Features {
         s_type: u32,
         p_next: *const c_void,
@@ -6953,6 +6963,7 @@ mod imp {
         pipe_f16_gqa6: VkPipeline,
         shader_f16_gqa16: VkShaderModule,
         pipe_f16_gqa16: VkPipeline,
+        mixed_gqa16: bool,
         shader_verify_f16: VkShaderModule,
         pipe_verify_f16: VkPipeline,
         shader_q14_quant: VkShaderModule,
@@ -7066,7 +7077,8 @@ mod imp {
 
     impl VkGqaAttn {
         pub fn open() -> Result<Box<Self>, String> {
-            unsafe { Self::init_device() }.map(Box::new)
+            let mixed = std::env::var("OXE_VK_ATTN_F16").as_deref() == Ok("1");
+            unsafe { Self::init_device(mixed, false) }.map(Box::new)
         }
 
         unsafe fn make_pipeline(
@@ -7201,7 +7213,7 @@ mod imp {
         }
 
         #[expect(clippy::missing_transmute_annotations, clippy::needless_range_loop)]
-        unsafe fn init_device() -> Result<Self, String> {
+        unsafe fn init_device(mixed: bool, storage_only: bool) -> Result<Self, String> {
             let f = VkFns::load()?;
             let app_name = CString::new("oxe-vk-attn").unwrap();
             let mut app = VkApplicationInfo {
@@ -7250,6 +7262,33 @@ mod imp {
                 (f.vkDestroyInstance)(inst, null());
                 libc::dlclose(f.lib);
                 return Err("vk-attn: no Vulkan physical device".into());
+            }
+            // Each logical reduction spans 16 lanes. A shuffle across a subgroup
+            // boundary is undefined, even when the ICD accepts the pipeline.
+            let mut subgroup = VkPhysicalDeviceSubgroupProperties {
+                s_type: 1000094000,
+                p_next: null_mut(),
+                size: 0,
+                stages: 0,
+                operations: 0,
+                quad_all_stages: 0,
+            };
+            if let Some(query) = f.vkGetPhysicalDeviceProperties2 {
+                let mut props = VkPhysicalDeviceProperties2 {
+                    s_type: 1000059001,
+                    p_next: std::ptr::addr_of_mut!(subgroup).cast(),
+                    raw: [0; 1024],
+                };
+                query(pdev, &mut props);
+            }
+            if subgroup.size < 16 || subgroup.stages & 0x20 == 0 || subgroup.operations & 0x10 == 0
+            {
+                (f.vkDestroyInstance)(inst, null());
+                libc::dlclose(f.lib);
+                return Err(format!(
+                    "vk-attn: need compute shuffles across 16 lanes (subgroup {})",
+                    subgroup.size
+                ));
             }
             let mut nqf = 8u32;
             let mut qfp = [VkQueueFamilyProperties::default(); 8];
@@ -7345,6 +7384,24 @@ mod imp {
                 }
             }
 
+            // VK_KHR_shader_float16_int8 is core in Vulkan 1.2. The original
+            // FP32 kernels also use half variables in Workgroup storage.
+            let mut half = VkPhysicalDeviceFloat16Int8Features {
+                s_type: 1000082000,
+                p_next: null(),
+                shader_float16: 0,
+                shader_int8: 0,
+            };
+            if let Some(query) = f.vkGetPhysicalDeviceFeatures2 {
+                let mut features = VkPhysicalDeviceFeatures2 {
+                    s_type: 1000059000,
+                    p_next: std::ptr::addr_of_mut!(half).cast(),
+                    raw: [0; 55],
+                };
+                query(pdev, &mut features);
+            }
+            let has_half = half.shader_float16 != 0 && !storage_only;
+            use_q8_dp4a &= has_half;
             let idp_enable = VkPhysicalDeviceShaderIntegerDotProductFeatures {
                 s_type: 1000280000,
                 p_next: null_mut(),
@@ -7357,7 +7414,7 @@ mod imp {
                 } else {
                     null()
                 },
-                shader_float16: 1,
+                shader_float16: u32::from(has_half),
                 shader_int8: 0,
             };
             let f16s = VkPhysicalDevice16BitStorageFeatures {
@@ -7483,14 +7540,44 @@ mod imp {
             let mut queue: VkQueue = null_mut();
             (f.vkGetDeviceQueue)(dev, qfi, 0, &mut queue);
 
-            let (shader_f16, dsl_f16, pl_f16, pipe_f16) =
-                Self::make_pipeline(&f, dev, VK_ATTN_F16_SPV, 5)?;
-            let (shader_f16_gqa6, pipe_f16_gqa6) =
-                Self::make_pipeline_with_layout(&f, dev, VK_ATTN_F16_GQA6_SPV, pl_f16)?;
-            let (shader_f16_gqa16, pipe_f16_gqa16) =
-                Self::make_pipeline_with_layout(&f, dev, VK_ATTN_F16_GQA16_SPV, pl_f16)?;
-            let (shader_verify_f16, pipe_verify_f16) =
-                Self::make_pipeline_with_layout(&f, dev, VK_ATTN_VERIFY_F16_SPV, pl_f16)?;
+            // Decode the checked-in little-endian modules into aligned words.
+            fn words(bytes: &[u8]) -> Vec<u32> {
+                bytes
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(u32::from_le_bytes)
+                    .collect()
+            }
+            let (shader_f16, dsl_f16, pl_f16, pipe_f16) = if has_half {
+                Self::make_pipeline(&f, dev, VK_ATTN_F16_SPV, 5)?
+            } else {
+                Self::make_pipeline(&f, dev, &words(include_bytes!("../shaders/gqa8.spv")), 5)?
+            };
+            let make = |spv: &[u32]| Self::make_pipeline_with_layout(&f, dev, spv, pl_f16);
+            let (shader_f16_gqa6, pipe_f16_gqa6) = if has_half {
+                make(VK_ATTN_F16_GQA6_SPV)?
+            } else {
+                make(&words(include_bytes!("../shaders/gqa6.spv")))?
+            };
+            let mixed_pipe = if has_half && mixed {
+                make(&words(include_bytes!("../shaders/gqa16_half.spv"))).ok()
+            } else {
+                None
+            };
+            let (shader_f16_gqa16, pipe_f16_gqa16) = if let Some(pair) = mixed_pipe {
+                pair
+            } else if has_half {
+                make(VK_ATTN_F16_GQA16_SPV)?
+            } else {
+                make(&words(include_bytes!("../shaders/gqa16.spv")))?
+            };
+            let (shader_verify_f16, pipe_verify_f16) = if has_half {
+                make(VK_ATTN_VERIFY_F16_SPV)?
+            } else {
+                (0, 0)
+            };
             let (shader_q14_quant, dsl_q14, pl_q14, pipe_q14_quant) =
                 Self::make_pipeline(&f, dev, VK_ATTN_Q8_Q14_QUANT_SPV, 2)?;
             let q8_spv = if use_q8_dp4a {
@@ -7585,7 +7672,7 @@ mod imp {
                 dsets[15], dsets[16], dsets[17], cbs[1], fences[1], 1,
             )?;
 
-            let eng = Self {
+            let mut eng = Self {
                 f,
                 inst,
                 dev,
@@ -7600,6 +7687,7 @@ mod imp {
                 pipe_f16_gqa6,
                 shader_f16_gqa16,
                 pipe_f16_gqa16,
+                mixed_gqa16: mixed_pipe.is_some(),
                 shader_verify_f16,
                 pipe_verify_f16,
                 shader_q14_quant,
@@ -7629,6 +7717,33 @@ mod imp {
             eng.update_slot_descriptors(0);
             eng.update_slot_descriptors(1);
             eng.update_shared_descriptors();
+            // A device may accept the pipelines yet return corrupt attention.
+            // With one visible key every head must return V exactly. Exercise
+            // both KV heads and all channels before accepting the backend.
+            let q = vec![0.25f32; 32 * VK_ATTN_HD];
+            let k = [0x3800u16; 2 * VK_ATTN_HD];
+            let v: Vec<_> = (0..2 * VK_ATTN_HD).map(|i| 0x3800 + i as u16).collect();
+            let mut out = vec![f32::NAN; q.len()];
+            eng.run_gqa_f16_vt(
+                1,
+                32,
+                2,
+                1,
+                0,
+                1.0,
+                q.as_ptr(),
+                k.as_ptr(),
+                VK_ATTN_HD,
+                v.as_ptr(),
+                1,
+                out.as_mut_ptr(),
+            )?;
+            if out.iter().enumerate().any(|(i, &x)| {
+                let d = i / (16 * VK_ATTN_HD) * VK_ATTN_HD + i % VK_ATTN_HD;
+                x != oxn::tiles::half_to_f32(v[d])
+            }) {
+                return Err("vk-attn: failed one-key GQA16 device check".into());
+            }
             Ok(eng)
         }
 
@@ -10465,6 +10580,9 @@ mod imp {
             scale: f32,
             kv_hints: Option<(*const u16, usize, *const u16, usize)>,
         ) -> Result<(), String> {
+            if !is_q8 && self.pipe_verify_f16 == 0 {
+                return Err("vk-attn verify: shaderFloat16 unavailable".into());
+            }
             if t == 0 || t > 16 || h_kv == 0 || h == 0 || h % h_kv != 0 || pos0 == 0 {
                 return Err("vk-attn verify: unsupported shape".into());
             }
@@ -11195,6 +11313,7 @@ mod imp {
     }
 
     struct GlobalVkState {
+        mixed_gqa16: bool,
         eng: UnsafeCell<Option<Box<VkGqaAttn>>>,
         sync_lock: Mutex<()>,
         slot_ok: [AtomicBool; 2],
@@ -11207,11 +11326,22 @@ mod imp {
     static GLOBAL_VK_ATTN: OnceLock<GlobalVkState> = OnceLock::new();
 
     fn global_state() -> &'static GlobalVkState {
-        GLOBAL_VK_ATTN.get_or_init(|| GlobalVkState {
-            eng: UnsafeCell::new(VkGqaAttn::open().ok()),
-            sync_lock: Mutex::new(()),
-            slot_ok: [AtomicBool::new(false), AtomicBool::new(false)],
+        GLOBAL_VK_ATTN.get_or_init(|| {
+            let eng = VkGqaAttn::open().ok();
+            GlobalVkState {
+                mixed_gqa16: eng.as_ref().is_some_and(|e| e.mixed_gqa16),
+                eng: UnsafeCell::new(eng),
+                sync_lock: Mutex::new(()),
+                slot_ok: [AtomicBool::new(false), AtomicBool::new(false)],
+            }
         })
+    }
+
+    /// Resolve the actual pipeline for cache identity only when explicitly requested.
+    pub fn mixed_gqa16_active() -> bool {
+        std::env::var("OXE_VK_ATTN_F16").as_deref() == Ok("1")
+            && super::VkAttnMode::from_env() != super::VkAttnMode::Off
+            && global_state().mixed_gqa16
     }
 
     /// Evict cached host zero-copy imports and persistent split-Q8 KV staging buffers overlapping
@@ -12611,6 +12741,79 @@ mod imp {
                 eng.use_q8_dp4a,
                 best_vk_q8_e2e_ms * 28.0
             );
+        }
+
+        #[test]
+        fn gqa16_mixed_and_storage_only_match_fp32() {
+            let mut reference = match unsafe { VkGqaAttn::init_device(false, false) } {
+                Ok(device) => device,
+                Err(err) => {
+                    eprintln!("Skipping GQA parity: {err}");
+                    return;
+                }
+            };
+            let mut fallback = unsafe { VkGqaAttn::init_device(false, true) }.unwrap();
+            let mut mixed = unsafe { VkGqaAttn::init_device(true, false) }.unwrap();
+            if reference.pipe_verify_f16 != 0 {
+                assert!(mixed.mixed_gqa16);
+            }
+            let mut seed = 734_u64;
+            for (h, t, pos, gated) in [
+                (12, 17, 22, true),
+                (16, 9, 68, false),
+                (32, 1, 0, false),
+                (32, 7, 28, true),
+                (32, 41, 471, false),
+                (32, 13, 4083, true),
+            ] {
+                let stride = (pos + t + 7) & !3;
+                let mut floats = |len| (0..len).map(|_| lcg_f32(&mut seed)).collect::<Vec<_>>();
+                let mut q = floats(t * h * 128);
+                let gate = floats(q.len());
+                let mut halves = || {
+                    floats(2 * stride * 128)
+                        .into_iter()
+                        .map(oxn::tiles::f32_to_half)
+                        .collect::<Vec<_>>()
+                };
+                let mut k = halves();
+                let v = halves();
+                if pos == 28 {
+                    // An unnormalized query-key product exceeds half range.
+                    q[0] = 512.0;
+                    k[0] = oxn::tiles::f32_to_half(256.0);
+                }
+                let run = |eng: &mut VkGqaAttn| {
+                    let mut out = vec![0.0; q.len()];
+                    unsafe {
+                        eng.run_gqa_f16_vt_gated(
+                            t,
+                            h,
+                            2,
+                            pos + t,
+                            pos,
+                            128f32.sqrt().recip(),
+                            q.as_ptr(),
+                            k.as_ptr(),
+                            stride * 128,
+                            v.as_ptr(),
+                            stride,
+                            gated.then_some(VkGateInput::contiguous(gate.as_ptr(), h)),
+                            out.as_mut_ptr(),
+                        )
+                        .unwrap();
+                    }
+                    out
+                };
+                let expected = run(&mut reference);
+                for (name, engine) in [("storage", &mut fallback), ("mixed", &mut mixed)] {
+                    let result = run(engine);
+                    assert!(result.iter().all(|v| v.is_finite()));
+                    let (max, cos) = compare_f32(&expected, &result);
+                    eprintln!("{name} H={h} T={t} pos={pos} max={max} cos={cos:.10}");
+                    assert!(cos >= 0.99999);
+                }
+            }
         }
 
         #[test]
@@ -15538,6 +15741,10 @@ mod imp {
     /// This backend is unavailable and never dereferences the supplied pointers.
     pub unsafe fn evict_host_range(_start_addr: usize, _end_addr: usize) {}
 
+    pub fn mixed_gqa16_active() -> bool {
+        false
+    }
+
     pub fn verify_zerocopy_active() -> bool {
         false
     }
@@ -15847,9 +16054,10 @@ mod imp {
 }
 
 pub use imp::{
-    evict_host_range, mt_copy_out, mt_copy_out_heads, mt_prepare, mt_prepare_head_range,
-    mt_slot_ok, mt_stage_f16_vt, mt_stage_f16_vt_heads, mt_stage_q8, mt_stage_q8_heads, mt_submit,
-    mt_verify_merge_f16_vt, mt_verify_merge_q8, mt_verify_prepare, mt_verify_stage_kv_f16_vt,
-    mt_verify_stage_kv_q8, mt_verify_stage_q_head, mt_verify_submit_and_wait, mt_wait,
-    try_run_f16_vt, try_run_q8, verify_zerocopy_active, VkAttnPending, VkGqaAttn,
+    evict_host_range, mixed_gqa16_active, mt_copy_out, mt_copy_out_heads, mt_prepare,
+    mt_prepare_head_range, mt_slot_ok, mt_stage_f16_vt, mt_stage_f16_vt_heads, mt_stage_q8,
+    mt_stage_q8_heads, mt_submit, mt_verify_merge_f16_vt, mt_verify_merge_q8, mt_verify_prepare,
+    mt_verify_stage_kv_f16_vt, mt_verify_stage_kv_q8, mt_verify_stage_q_head,
+    mt_verify_submit_and_wait, mt_wait, try_run_f16_vt, try_run_q8, verify_zerocopy_active,
+    VkAttnPending, VkGqaAttn,
 };

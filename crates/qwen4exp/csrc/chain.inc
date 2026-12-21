@@ -224,7 +224,7 @@ extern "C" void fg_metal_strict_greedy(fg_ctx *c,bool enabled) {
 // Gather token embeddings on the host. The optional PLE view consumes
 // the same checked n-gram IDs as the bounded host worker.
 static int run_step(fg_ctx *c,const int32_t *tokens,unsigned rows,unsigned base,
-                    const int32_t *pleRows,const fg_ext *ext,float *logits) {
+                    const int32_t *pleRows,const fg_ext *ext,float *logits,ChatHead *chats) {
     auto &m=*c->m;
     auto &a=m.layers[1];
     if(!step_layout(c)) return 1;
@@ -282,12 +282,12 @@ static int run_step(fg_ctx *c,const int32_t *tokens,unsigned rows,unsigned base,
     static const bool topk=metal_option(std::getenv("OXE_METAL_TOPK"))=="1";
     bool supported=m.output->type==GGML_TYPE_Q6_K || m.output->type==GGML_TYPE_Q5_K ||
                    m.output->type==GGML_TYPE_Q8_0;
-    bool screen=greedy && supported && cert && !audit;
+    bool screen=greedy && supported && cert && !audit && !chats;
     StepIn in={base,rows,tokens,input.data(),
                m.hc_head_norm,m.hc_head_down,m.hc_head_up,m.output,profile ? (ggml_time_us()-before)*.001 : -1.,
                ext ? ext->tree_parent : nullptr,gpu,pleRows,c->forceOwnedKv,
-               audit && greedy && supported,screen,early && greedy && !screen && !audit && !profile && rows>=4, topk ? unsigned(c->fused_am.sample_k) : 0,
-               isolate};
+               audit && greedy && supported && !chats,screen,early && greedy && !screen && !audit && !profile && rows>=4, topk ? unsigned(c->fused_am.sample_k) : 0,
+               isolate,chats};
     StepOut out{};
     // Before submission the CPU graph can resume from the last accepted
     // bank. A failed command may have written KV, so fail closed after commit.
@@ -322,6 +322,20 @@ static int run_step(fg_ctx *c,const int32_t *tokens,unsigned rows,unsigned base,
             fprintf(stderr,"Qwen4 Metal sampled top-k k=%u rows=%u\n",in.sampleK,rows);
         });
         if(profile) fprintf(stderr,"metal_topk rows=%u k=%u valid=%d\n",rows,in.sampleK,valid);
+    }
+    if(chats) {
+        // The last slot has row zero. Rows 1..B-1 belong to preceding slots.
+        auto &batch=*chats;
+        if(batch.index+1==batch.count) {
+            memcpy(logits,out.logits,N_VOCAB*4);
+            for(unsigned i=0;i<batch.index;++i)
+                memcpy(batch.outputs[i],out.logits+(i+1)*N_VOCAB,N_VOCAB*4);
+        }
+        fg_step_accept(c->step,1);
+        c->metal_sparse=false;
+        c->last_verify_logits=nullptr;
+        c->last_verify_n=0;
+        return 0;
     }
     c->metal_sparse=screen;
     c->last_verify_logits=screen ? nullptr : out.logits;

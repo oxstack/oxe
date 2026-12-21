@@ -196,7 +196,26 @@ entry oxe_w2_q8k
     subs w4, w4, #1
     b.ne 2b
 .Lreduce:
-.macro pack_q8k extrema=0,table=0
+// Pair output interleaves 8-byte stripes. Each 32 codes contribute one
+// signed halfword per lane. x1 is 64-byte aligned plus 8 * lane.
+.macro store_codes paired
+    saddlv h1, v0.16b
+.if \paired
+    str d0,[x4],#16
+    st1 {v0.d}[1],[x4]
+    add x4,x4,#16
+    tbnz x4,#5,.Lfirst_sum\@
+    add v1.4h,v1.4h,v24.4h
+    str h1,[x5],#4
+.Lfirst_sum\@:
+    mov v24.8b,v1.8b
+.else
+    str q0, [x4], #16
+    str h1, [x5], #2
+.endif
+.endm
+
+.macro pack_q8k extrema=0,table=0,paired=0
 .if \extrema
     // Negative and positive extrema already reduced. Scan for
     // opposite-sign ties, where the first occurrence selects the sign.
@@ -253,10 +272,16 @@ entry oxe_w2_q8k
     ldr s0, [x4, x5, lsl #2]
 4:
     fdiv s28, s30, s0
+    fdiv s0, s31, s28
+.if \paired
+    mov x4,x1
+    str s0,[x17]
+    mov x5,x8
+.else
     add x4, x1, #4
     add x5, x1, #260
-    fdiv s0, s31, s28
     str s0, [x1]
+.endif
 .if \extrema
     // For finite reciprocal scales the largest magnitude rounds to 127.
     // The magic bias is a multiple of 256, so each low byte is the code.
@@ -289,9 +314,7 @@ entry oxe_w2_q8k
     uzp1 v1.8h, v6.8h, v7.8h
     uzp1 v0.16b, v0.16b, v1.16b
 .endif
-    saddlv h1, v0.16b
-    str q0, [x4], #16
-    str h1, [x5], #2
+    store_codes \paired
     cmp x0, x3
     b.ne .Lbytes\@
     b 8f
@@ -323,15 +346,26 @@ entry oxe_w2_q8k
     sqxtn2 v1.8h, v7.4s
     sqxtn v0.8b, v0.8h
     sqxtn2 v0.16b, v1.8h
-    saddlv h1, v0.16b
-    str q0, [x4], #16
-    str h1, [x5], #2
+    store_codes \paired
     cmp x0, x3
     b.ne 5b
     b 8f
 7:
     mov x0, x3
     movi v0.4s, #0
+.if \paired
+    str wzr,[x17]
+    mov x4,x1
+    mov w6,#8
+.Lpair_zero\@:
+    str d0,[x4],#16
+    str d0,[x4],#16
+    str d0,[x4],#16
+    str d0,[x4],#16
+    str h0,[x8],#4
+    subs w6,w6,#1
+    b.ne .Lpair_zero\@
+.else
     str wzr, [x1]
     add x4, x1, #4
     stp q0, q0, [x4, #0]
@@ -343,6 +377,7 @@ entry oxe_w2_q8k
     stp q0, q0, [x4, #192]
     stp q0, q0, [x4, #224]
     stp q0, q0, [x4, #256]
+.endif
 .endm
 
     pack_q8k
@@ -818,8 +853,10 @@ finish oxe_w2_top1
     dup v22.4s, v18.s[3]
 .endm
 // v0 input, v5 output. v23..31 preserved.
-.macro exp4 cached=0,normal=0
+.macro exp4 cached=0,normal=0,prepared=0
+.if !\prepared
     mov v1.16b, v19.16b
+.endif
 .if \cached
     mov v2.16b, v25.16b
     mov v3.16b, v31.16b
@@ -827,8 +864,14 @@ finish oxe_w2_top1
     dup v2.4s, v17.s[1]
     dup v3.4s, v17.s[3]
 .endif
+.if \prepared
+    mov v0.16b,v10.16b
+    mov v1.16b,v11.16b
+    mov v4.16b,v14.16b
+.else
     fmla v1.4s, v0.4s, v16.s[1]
     fsub v4.4s, v1.4s, v19.4s
+.endif
     shl v1.4s, v1.4s, #23
     fmls v0.4s, v4.4s, v16.s[2]
     facgt v6.4s, v4.4s, v20.4s

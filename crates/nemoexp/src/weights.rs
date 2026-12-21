@@ -1162,6 +1162,34 @@ impl Matrix {
         }
         a.iter().sum()
     }
+    #[cfg(target_os = "macos")]
+    pub(crate) fn sparse_w2(&self, h: &Batch) -> Option<Batch> {
+        use crate::metal::{self, Dense};
+        if h.len() != 1
+            || self.rows != crate::NANO.d
+            || self.policy != MatrixPolicy::Native
+            || !self.packed.codes.is_empty()
+            || !metal::enabled()
+            || !self.registration.sparse_w2()
+        {
+            return None;
+        }
+        let w = match self.kind {
+            Kind::Half => Dense::F16(&self.data),
+            Kind::Bfloat => Dense::Bf16(&self.data),
+            _ => return None,
+        };
+        metal::project(
+            &self.registration,
+            w,
+            &q8::Shared::new(h),
+            self.cols,
+            self.rows,
+            true,
+        )
+        .map(|v| v.0)
+    }
+
     pub(crate) fn project_metal(&self, input: &q8::Shared<'_>, rows: usize) -> Option<Batch> {
         let rows = rows.min(self.rows);
         #[cfg(target_os = "macos")]
@@ -1886,6 +1914,16 @@ impl Files {
                     if policy == MatrixPolicy::PeakQ8 {
                         m.packed = q8::pack(&m.data, m.cols)?;
                         m.data = vec![];
+                    }
+                    // Validate immutable, native W2 data before any Metal
+                    // dispatch can omit a product with a zero activation.
+                    #[cfg(target_os = "macos")]
+                    if matches!(key, "ffn_down" | "ffn_down_shexp")
+                        && policy == MatrixPolicy::Native
+                        && matches!(m.kind, Kind::Half | Kind::Bfloat)
+                        && std::env::var("OXE_NEMO_METAL_SPARSE_W2").as_deref() == Ok("1")
+                    {
+                        m.registration.prepare_w2(&m.data, m.kind == Kind::Bfloat);
                     }
                     w.m.insert(key.into(), m);
                 }

@@ -3874,6 +3874,17 @@ fn minicpm5_down_expert_strict() {
             for (i, (v, w)) in got.iter().flatten().zip(want.iter().flatten()).enumerate() {
                 assert_eq!(v.to_bits(), w.to_bits(), "{ty:?} T={m} i={i} {v} {w}");
             }
+            if m == 2 {
+                // A zero block must clear only its own interleaved stripes and sums.
+                let zero = [0u8; 2336];
+                for inputs in [[zero.as_ptr(), a[1]], [a[0], zero.as_ptr()]] {
+                    reference(&inputs);
+                    native(&inputs);
+                    for (v, w) in got.iter().flatten().zip(want.iter().flatten()) {
+                        assert_eq!(v.to_bits(), w.to_bits());
+                    }
+                }
+            }
             if !cfg!(debug_assertions) && m.is_power_of_two() {
                 cpm5_times(
                     &format!("{ty:?} T={m}"),
@@ -3988,6 +3999,8 @@ fn minicpm5_norm_strict() {
         let mut native = || {
             assert!(minicpm5::reduce(
                 &ep,
+                2048,
+                false,
                 Some(&x),
                 &p[..k],
                 0.37,
@@ -4000,6 +4013,30 @@ fn minicpm5_norm_strict() {
         };
         reference();
         native();
+        assert!(out.iter().zip(&y).all(|(a, b)| a.to_bits() == b.to_bits()));
+        assert_eq!(got, want);
+        let mut padded = vec![f32::NAN; 17 * 2064];
+        for (src, dst) in ep
+            .as_chunks::<2048>()
+            .0
+            .iter()
+            .zip(padded.as_chunks_mut::<2064>().0)
+        {
+            dst[..2048].copy_from_slice(src);
+        }
+        assert!(minicpm5::reduce(
+            &padded,
+            2064,
+            true,
+            Some(&x),
+            &p[..k],
+            0.37,
+            &w,
+            &mut got,
+            &mut out,
+            &mut tile,
+            eps
+        ));
         assert!(out.iter().zip(&y).all(|(a, b)| a.to_bits() == b.to_bits()));
         assert_eq!(got, want);
     }
@@ -4030,6 +4067,8 @@ fn minicpm5_norm_strict() {
         got.fill(0x55);
         assert!(minicpm5::reduce(
             &slots,
+            2048,
+            true,
             None,
             &[1.; 16],
             1.,
@@ -4039,6 +4078,10 @@ fn minicpm5_norm_strict() {
             &mut tile,
             eps
         ));
+        assert!(tile
+            .iter()
+            .zip(&norm)
+            .all(|(a, b)| a.to_bits() == b.to_bits()));
         assert!(reduced
             .iter()
             .zip(&y)
@@ -4083,6 +4126,52 @@ fn minicpm5_norm_bench() {
     let mut q = [0; 2336];
     let mut dst = q;
     let mut out = x.clone();
+    let ep = random(17 * 2048);
+    let p = random(16);
+    let mut padded = vec![0.; 17 * 2064];
+    for (src, dst) in ep
+        .as_chunks::<2048>()
+        .0
+        .iter()
+        .zip(padded.as_chunks_mut::<2064>().0)
+    {
+        dst[..2048].copy_from_slice(src);
+    }
+    cpm5_times(
+        "reduce 8192 B vs 8256 B",
+        || {
+            assert!(minicpm5::reduce(
+                &ep,
+                2048,
+                false,
+                Some(&x),
+                &p,
+                1.,
+                &w,
+                &mut q,
+                &mut y,
+                &mut norm,
+                1e-5
+            ))
+        },
+        || {
+            assert!(minicpm5::reduce(
+                &padded,
+                2064,
+                false,
+                Some(&x),
+                &p,
+                1.,
+                &w,
+                &mut dst,
+                &mut out,
+                &mut tile,
+                1e-5
+            ))
+        },
+        512,
+    );
+    assert_eq!(q, dst);
     for m in [1, 2, 4, 8, 16] {
         cpm5_times(
             &format!("norm T={m}"),
@@ -4162,6 +4251,42 @@ mod tsunami {
                 "bits {:?}",
                 values.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
             );
+        }
+        // Compare complete paired projections against the assembly-off
+        // reference, including short K/V partitions and mixed V weights.
+        for (n, vty) in [
+            (16, QType::Q4K),
+            (24, QType::Q6K),
+            (256, QType::Q6K),
+            (4096, QType::Q4K),
+        ] {
+            let (k, x) = weights(QType::Q4K, 2048, n);
+            let (v, _) = weights(vty, 2048, n);
+            let mut ko = vec![0.; n];
+            let mut vo = vec![0.; n];
+            if cfg!(draft_asm) && split_quant_supported() && fused::enabled() && wave14_range() {
+                let kernel = if vty == QType::Q4K {
+                    try_q_gate_q4
+                } else {
+                    try_k4_v6
+                };
+                // SAFETY: whole panels, one packed activation, disjoint destinations.
+                assert!(unsafe {
+                    kernel(
+                        k.as_ptr(),
+                        v.as_ptr(),
+                        x.as_ptr(),
+                        ko.as_mut_ptr(),
+                        vo.as_mut_ptr(),
+                        n,
+                    )
+                });
+            } else {
+                gemv(QType::Q4K, 2048, &mut ko, &k, &x);
+                gemv(vty, 2048, &mut vo, &v, &x);
+            }
+            emit(&ko);
+            emit(&vo);
         }
         for ty in [QType::Q4K, QType::Q6K] {
             let widths = slice_widths(2048);

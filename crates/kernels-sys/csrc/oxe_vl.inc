@@ -64,6 +64,7 @@ struct OxeGateUp {
     const void *up;
     float *const *tmp;
     void *const *dst;
+    bool paired = false;
 };
 extern "C" void oxe_w5_gate(const float *, const float *, void *, size_t, float *);
 
@@ -75,8 +76,21 @@ OXE_VL_INLINE const W *oxe_gu_group(const W *gate, const OxeGateUp &gu, int grou
     return panel + ((group >> 6)*32 + group%32)*8;
 }
 
+#ifdef __linux__
+extern "C" void oxe_cpm5_gate_pair(const float *, const float *, void *, size_t, float *, void *, void *);
+#endif
 static inline void oxe_gu_finish(const OxeGateUp &gu, int half, float *const *g, int m) {
     alignas(64) float tile[256];
+#ifdef __linux__
+    if (gu.paired) {
+        auto *base = static_cast<uint8_t *>(gu.dst[0]);
+        auto *meta = base + 1024 + half * 40;
+        for (int i = 0; i < 2; ++i)
+            oxe_cpm5_gate_pair(g[i], gu.tmp[i], base + half * 512 + i * 8, 256, tile,
+                               meta + i * 4, meta + 8 + i * 2);
+        return;
+    }
+#endif
     for (int i = 0; i < m; ++i)
         oxe_w5_gate(g[i], gu.tmp[i], (uint8_t *)gu.dst[i] + half * 292, 256, tile);
 }
@@ -137,6 +151,13 @@ static __attribute__((noinline)) void oxe_gu_panel(int type, const void *gate, c
     else
         oxe_vl_q6k_run_wide_body<Pairs, 8, true, true>(2048, g, gate, a, m, 256, &gu);
 }
+#ifdef __linux__
+// Two Q4_K inputs, two 256-row halves and one aligned 1104-byte pair.
+extern "C" void oxe_cpm5_pair(const void *gate, const void *up, const void *const *a,
+                               float *const *g, float *const *u, void *const *dst) {
+    oxe_gu_panel<1>(4, gate, a, g, 2, {2, up, u, dst, true});
+}
+#endif
 extern "C" void oxe_w10_lanes(int type, const void *gate, const void *up, const void *const *a,
                                float *const *g, float *const *u, void *const *dst, int m, int blocks) {
     static constexpr decltype(&oxe_gu_panel<1>) panels[] = {

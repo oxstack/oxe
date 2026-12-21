@@ -394,6 +394,8 @@ float fg_ctx_verify_max_val(const fg_ctx * c, int lane);
 float fg_ctx_verify_second_val(const fg_ctx * c, int lane);
 float fg_ctx_verify_cand_val(const fg_ctx * c, int lane);
 void fg_ctx_set_moe_prune(fg_ctx * c, float tau, int min_k);
+typedef bool (*fg_union_fn)(int32_t *, float *, int, int, int);
+bool fg_ctx_set_union(fg_ctx * c, int budget, fg_union_fn run);
 void fg_ctx_set_moe_prune_v2(fg_ctx * c, float tau, float tau_solo, int min_k, int edge_first, int edge_last);
 void fg_ctx_set_qsa_topk(fg_ctx * c, int top_k);
 int fg_selftest_verify_relax(int nth);

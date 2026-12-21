@@ -2310,6 +2310,10 @@ fn ffn(w: &Weights, x: &Batch, shared: bool, stats: &mut Stats) -> Batch {
     };
     let mut h = w.m[up].apply(x);
     activate(&mut h, shared, stats);
+    #[cfg(target_os = "macos")]
+    if let Some(out) = w.m[down].sparse_w2(&h) {
+        return out;
+    }
     w.m[down].apply(&h)
 }
 fn activate(h: &mut Batch, shared: bool, stats: &mut Stats) {
@@ -2379,20 +2383,13 @@ fn route_into(
     ids.clear();
     weights.clear();
     w.m["ffn_gate_inp"].router_flat(input, flat);
-    for v in flat.iter_mut() {
-        *v = sig(*v);
-    }
+    kernels_sys::router::sigmoid_in_place(flat);
     for lane in 0..width {
         let p = |i: usize| flat[i * width + lane];
         rank.clear();
-        rank.extend(0..bias.len());
-        let score = |i: usize| p(i) + bias[i];
-        if rank.iter().any(|&i| !score(i).is_finite()) {
-            return Err("nonfinite router".into());
-        }
-        rank.select_nth_unstable_by(9, |&i, &j| score(j).total_cmp(&score(i)).then(i.cmp(&j)));
-        rank.truncate(10);
-        rank.sort_unstable_by(|&i, &j| score(j).total_cmp(&score(i)).then(i.cmp(&j)));
+        rank.extend(
+            kernels_sys::router::biased_top10(flat, bias, width, lane).ok_or("nonfinite router")?,
+        );
         if resident_only {
             rank.retain(|&id| cache.resident(b, id));
         }
@@ -2992,6 +2989,20 @@ fn moe(
         } else {
             route(w, &input, cache, b, legacy)?
         };
+        if stats.union_budget != 0
+            && !stats.prefilling
+            && stats.verify_union.is_some()
+            && !streaming
+            && ids.len() == r.len() * 10
+        {
+            stats.pruned |= kernels_sys::adaptive::prune::<512, 10>(
+                &mut ids,
+                &mut weights,
+                b,
+                stats.union_budget,
+                |id| stq && cache.stq_resident(stats.fast_stq, b, id),
+            );
+        }
         if let Some(k) = limit {
             let fast = stats.fast_stq;
             resident_draft(
@@ -3240,7 +3251,9 @@ fn moe(
                 }
                 for i in 0..group.len() {
                     let route = offset + i;
-                    cache.decode.accumulate(route / 10, i, weights[route]);
+                    if weights[route] != 0. {
+                        cache.decode.accumulate(route / 10, i, weights[route]);
+                    }
                 }
             }
             cache.decode.routes = (ids, weights);
@@ -3350,6 +3363,9 @@ pub(crate) fn weighted_routed_sum(outputs: Batch, weights: &[f32]) -> Batch {
     assert_eq!(outputs.len(), weights.len());
     let mut sum = vec![vec![0.; outputs[0].len()]; weights.len().div_ceil(10)];
     for (i, (y, &p)) in outputs.into_iter().zip(weights).enumerate() {
+        if p == 0. {
+            continue;
+        }
         for (a, v) in sum[i / 10].iter_mut().zip(y) {
             *a += v * p
         }

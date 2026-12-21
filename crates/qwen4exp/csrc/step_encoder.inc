@@ -1,4 +1,7 @@
+#include <cmath>
+#include <vector>
 #include "step_policy.h"
+#include "planes.inc"
 #include <chrono>
 #include <memory>
 #include <sys/mman.h>
@@ -199,6 +202,8 @@ struct MetalStep {
     LayerBuffers layers[40];
     std::map<ggml_tensor *,Arg> weights;
     Buffer headNorm=nil, bounds=nil, sparse=nil;
+    bool normReady=false;
+    std::vector<unsigned> hot;
     ggml_tensor *normHead=nullptr;
     Buffer replayInput=nil;
     Arg replayWeight;
@@ -440,6 +445,12 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
         if(!s.live) import_history(current,ple.hist,9);
         if(profile) history_ms+=elapsed(stamp);
         memcpy(mixed.contents,in.embedding,rows*2048*4);
+        if(auto *batch=in.chats) {
+            if(rows!=1 || batch->count>8 || batch->index>=batch->count || in.sampleK) return false;
+            if(batch->index+1==batch->count)
+                for(unsigned i=0;i<batch->index;++i)
+                    memcpy(fp(mixed)+(i+1)*2048,batch->mixed[i],2048*4);
+        }
         memcpy(tokens.contents,in.tokens,rows*4);
         // Queue residency must not extend a borrowed arena's lifetime
         // through another context's command buffers.
@@ -897,7 +908,12 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             if(ok) [enc setBuffer:scores offset:0 atIndex:5];
             send(n,1,256);
         };
-        if(!in.certHead) head(0,in.earlyHead ? 2 : rows);
+        if(auto *batch=in.chats) {
+            if(batch->index+1==batch->count) {
+                stage(Head);
+                dense(in.head,mixed,logits,false,batch->count);
+            }
+        } else if(!in.certHead) head(0,in.earlyHead ? 2 : rows);
         if(in.sampleK) {
             // Reuse the projection scratch for final (logit, ID) pairs.
             start(StepOp::step_topk_stripe,{logits,lists});
@@ -984,6 +1000,32 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             if(!probe.report(rows,wall,gpu,in.gather_ms))
                 fprintf(stderr,"Metal step invalid timestamp samples\n");
         }
+        static const bool planes=[] {
+            auto v=std::getenv("OXE_METAL_Q6_PLANES_AUDIT");
+            return v && !strcmp(v,"1");
+        }();
+        // Run once under the chain lock. Never substitute pruned logits
+        // for the complete row used by sampling, recovery or replay.
+        static bool audited=false;
+        if(planes && !audited && !in.chats && !in.certHead && in.head->type==GGML_TYPE_Q6_K &&
+           dev.recommendedMaxWorkingSetSize>dev.currentAllocatedSize+(768ull<<20)) {
+            if(s.hot.empty()) {
+                auto scores=fp(logits);
+                std::vector<unsigned> order(248320);
+                for(unsigned i=0;i<order.size();++i) {
+                    if(!std::isfinite(scores[i])) return false;
+                    order[i]=i;
+                }
+                std::partial_sort(order.begin(),order.begin()+1024,order.end(),
+                                  [&](unsigned a,unsigned b) { return scores[a]>scores[b]; });
+                s.hot.assign(order.begin(),order.begin()+1024);
+            } else {
+                auto w=weight(in.head);
+                if(!audit_planes(dev,chain.lib,s.queue,w.b,w.offset,mixed,
+                                 rows>1 ? in.tokens[1] : in.tokens[0],fp(logits),s.hot.data())) return false;
+                audited=true;
+            }
+        }
         if(screening) {
             s.normHead=in.head;
             if(in.certHead) {
@@ -1050,6 +1092,7 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             if(ready) s.advance=pipes[StepOp::step_advance];
             if(!s.advance) for(auto &l:s.layers) l.advanced=nil;
         }
+        if(in.chats) in.chats->mixed[in.chats->index]=fp(mixed);
         result={fp(logits),fp(res),fp(watch),static_cast<const int32_t *>(ids.contents),evaluated,static_cast<const uint32_t *>(proj.contents),in.certHead && rows>1 ? fp(low) : nullptr};
         return true;
     }

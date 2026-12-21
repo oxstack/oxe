@@ -1,8 +1,8 @@
-//! MiniCPM5 prompt graph and isolated routed-branch probe.
+//! MiniCPM5 prompt graph, resident decode session and projection probes.
 use super::*;
 use model::{desc::ExpertGating, weights::WeightRef};
 
-fn source() -> String {
+fn source(narrow: bool) -> String {
     format!(
         "{}#define MINI_GRAPH 1\n{}{}{}{}\0",
         if cfg!(feature = "mini-shared-gqa") {
@@ -12,8 +12,12 @@ fn source() -> String {
         },
         &SOURCE[..SOURCE.len() - 1],
         include_str!("moe.metal"),
-        if cfg!(feature = "mini-gemv") {
-            include_str!("mini_gemv.metal")
+        if cfg!(feature = "mini-gemv") && (narrow || cfg!(feature = "mini-experimental")) {
+            concat!(
+                include_str!("mini_gemv.metal"),
+                "\n",
+                include_str!("mini_dspark.metal")
+            )
         } else {
             ""
         },
@@ -28,7 +32,7 @@ fn source() -> String {
 /// Compile model-independent kernels at engine startup.
 pub fn prepare() {
     // SAFETY: preparation consumes the NUL-terminated source synchronously.
-    unsafe { oxe_mini_prepare(source().as_ptr()) }
+    unsafe { oxe_mini_prepare(source(false).as_ptr()) }
 }
 
 unsafe extern "C" {
@@ -43,6 +47,29 @@ unsafe extern "C" {
         input: *const f32,
         output: *mut f32,
     ) -> bool;
+    fn oxe_mini_new(
+        source: *const u8,
+        mapping: *mut u8,
+        bytes: usize,
+        angles: *const f32,
+        context: u32,
+        flash: bool,
+    ) -> *mut c_void;
+    fn oxe_mini_draft(
+        session: *mut c_void,
+        embedding: usize,
+        matrices: *const *const u8,
+        norms: *const *const f32,
+        ids: *const u32,
+        taps: *const f32,
+        k: *mut u16,
+        v: *mut u16,
+        shape: *const u32,
+        hidden: *mut f32,
+        top: *mut u32,
+    ) -> bool;
+    fn oxe_mini_unbind(session: *mut c_void);
+    fn oxe_mini_free(session: *mut c_void);
     fn oxe_mini_prepare(source: *const u8);
     fn oxe_moe_probe(
         source: *const u8,
@@ -156,7 +183,7 @@ pub fn probe(path: &Path, layer: usize, rows: usize) -> Result<(), String> {
         if w.layout != ty.map_or(Layout::F32, Layout::Packed)
             || (w.k, w.rows, w.n_expert, w.bytes) != (k, n, count, len)
             || *slot % 4 != 0
-            || (cfg!(feature = "mini-gemv") && ty.is_some() && *slot % 8 != 0)
+            || (cfg!(feature = "mini-gemv") && ty.is_some() && *slot % 16 != 0)
             || *slot > arena.len()
             || len > arena.len() - *slot
         {
@@ -166,7 +193,7 @@ pub fn probe(path: &Path, layer: usize, rows: usize) -> Result<(), String> {
             ));
         }
     }
-    let source = source();
+    let source = source(true);
     let x = activations(rows * 2048);
     let mut y = vec![0.; x.len()];
     let mut seconds = [0.; 3];
@@ -204,7 +231,7 @@ pub fn probe(path: &Path, layer: usize, rows: usize) -> Result<(), String> {
             check_replay(t, &single, &y[t * 2048..][..2048])?;
         }
         if rows > 8 {
-            // Force every selected expert into both panels, regardless of
+            // Force every selected expert into the wide panel, regardless of
             // the routing distribution for the random inputs.
             let mut skew = vec![0.; x.len()];
             run(&x[..2048].repeat(rows), &mut skew, None)?;
@@ -264,6 +291,18 @@ pub fn probe(path: &Path, layer: usize, rows: usize) -> Result<(), String> {
 }
 
 #[repr(C)]
+#[derive(Default)]
+struct MiniPath {
+    base: u32,
+    first: u32,
+    context: u32,
+    stride: u32,
+    layer: u32,
+    masks: [u32; 16],
+    positions: [u32; 16],
+}
+
+#[repr(C)]
 struct Mini {
     offsets: [[usize; 15]; 28],
     norm: usize,
@@ -276,6 +315,12 @@ struct Mini {
     rope: *const f32,
     ready: Option<unsafe extern "C" fn(*mut std::ffi::c_void, *const f32, usize)>,
     context_ptr: *mut std::ffi::c_void,
+    session: *mut c_void,
+    embedding: usize,
+    ids: *const u32,
+    hidden: *mut f32,
+    top: *mut [u32; 4],
+    path: MiniPath,
 }
 
 pub(super) type Inject<'a> = &'a mut dyn FnMut(&[f32]);
@@ -302,17 +347,7 @@ unsafe extern "C" fn ready(ctx: *mut std::ffi::c_void, ptr: *const f32, len: usi
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn prompt(
-    plan: &model::plan::Plan,
-    ws: &model::weights::WeightStore,
-    tokens: &[u32],
-    kv: &mut [u8],
-    logits: &mut [f32],
-    taps: &mut [f32],
-    (ctx, stride): (usize, usize),
-    inject: Option<Inject<'_>>,
-) -> Option<u32> {
+fn layout(plan: &model::plan::Plan, ws: &model::weights::WeightStore) -> Option<Mini> {
     let d = &plan.desc;
     if plan.layers.len() != 28
         || d.n_head != 32
@@ -330,9 +365,6 @@ pub(super) fn prompt(
         || !matches!(d.expert_gating, ExpertGating::Sigmoid)
         || !d.expert_weights_scale.is_finite()
         || d.expert_weights_scale <= 0.
-        || logits.len() != 130560
-        || kv.len() != 28 * 256 * 2 * (ctx + stride)
-        || (!taps.is_empty() && taps.len() != tokens.len() * 5 * 2048)
     {
         return None;
     }
@@ -343,7 +375,7 @@ pub(super) fn prompt(
         let len = q.map_or(4 * k, |q| q.row_bytes(k)) * n * e;
         (w.layout == q.map_or(Layout::F32, Layout::Packed)
             && (w.k, w.rows, w.n_expert, w.bytes) == (k, n, e, len)
-            && off % 4 == 0
+            && off % (if q.is_some() { 16 } else { 4 }) == 0
             && off <= arena.len()
             && len <= arena.len() - off)
             .then_some(off)
@@ -353,49 +385,24 @@ pub(super) fn prompt(
         Layout::Packed(QType::Q6K) => Some((Some(QType::Q6K), 6)),
         _ => None,
     };
-    let mut angles = vec![0.; tokens.len() * 128];
-    for (pos, row) in angles.as_chunks_mut::<128>().0.iter_mut().enumerate() {
-        // SAFETY: four sections, 128 rotary dimensions, 128 outputs.
-        unsafe {
-            kernels_sys::ffi::oxe_mrope_cache_init(
-                pos as i64,
-                d.rope_sections.as_ptr(),
-                0,
-                128,
-                128,
-                d.rope_freq_base,
-                1.,
-                0.,
-                d.rope_attn_factor,
-                32.,
-                1.,
-                d.n_ctx_train as i32,
-                0,
-                row.as_mut_ptr(),
-            );
-        }
-    }
-    let mut cb = Callback {
-        inject,
-        len: taps.len(),
-        panic: None,
-    };
     let mut m = Mini {
-        ready: cb.inject.is_some().then_some(ready),
-        context_ptr: std::ptr::from_mut(&mut cb).cast(),
         offsets: [[0; 15]; 28],
         types: [[0; 2]; 28],
-        context: ctx as u32,
-        stride: stride as u32,
         norm: check(plan.out_norm, 2048, 1, 1, None)?,
         head: check(plan.output, 2048, 130560, 1, Some(QType::Q6K))?,
-        kv: kv.as_mut_ptr(),
-        taps: if taps.is_empty() {
-            std::ptr::null_mut()
-        } else {
-            taps.as_mut_ptr()
-        },
-        rope: angles.as_ptr(),
+        ready: None,
+        context_ptr: std::ptr::null_mut(),
+        context: 0,
+        stride: 0,
+        kv: std::ptr::null_mut(),
+        taps: std::ptr::null_mut(),
+        rope: std::ptr::null(),
+        session: std::ptr::null_mut(),
+        embedding: 0,
+        ids: std::ptr::null(),
+        hidden: std::ptr::null_mut(),
+        top: std::ptr::null_mut(),
+        path: MiniPath::default(),
     };
     let q4 = Some(QType::Q4K);
     for (l, layer) in plan.layers.iter().enumerate() {
@@ -444,11 +451,76 @@ pub(super) fn prompt(
         ]);
         m.types[l] = [vt, dt];
     }
+    Some(m)
+}
+
+fn rotary(plan: &model::plan::Plan, rows: usize) -> Vec<f32> {
+    let d = &plan.desc;
+    let mut angles = vec![0.; rows * 128];
+    for (pos, row) in angles.as_chunks_mut::<128>().0.iter_mut().enumerate() {
+        // SAFETY: four sections, 128 rotary dimensions, 128 outputs.
+        unsafe {
+            kernels_sys::ffi::oxe_mrope_cache_init(
+                pos as i64,
+                d.rope_sections.as_ptr(),
+                0,
+                128,
+                128,
+                d.rope_freq_base,
+                1.,
+                0.,
+                d.rope_attn_factor,
+                32.,
+                1.,
+                d.n_ctx_train as i32,
+                0,
+                row.as_mut_ptr(),
+            );
+        }
+    }
+    angles
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn prompt(
+    plan: &model::plan::Plan,
+    ws: &model::weights::WeightStore,
+    tokens: &[u32],
+    kv: &mut [u8],
+    logits: &mut [f32],
+    taps: &mut [f32],
+    (ctx, stride): (usize, usize),
+    inject: Option<Inject<'_>>,
+) -> Option<u32> {
+    let d = &plan.desc;
+    let arena = &ws.arena;
+    if logits.len() != 130560
+        || kv.len() != 28 * 256 * 2 * (ctx + stride)
+        || (!taps.is_empty() && taps.len() != tokens.len() * 5 * 2048)
+    {
+        return None;
+    }
+    let angles = rotary(plan, tokens.len());
+    let mut cb = Callback {
+        inject,
+        len: taps.len(),
+        panic: None,
+    };
+    let mut m = layout(plan, ws)?;
+    m.ready = cb.inject.is_some().then_some(ready);
+    m.context_ptr = std::ptr::from_mut(&mut cb).cast();
+    m.context = ctx as u32;
+    m.stride = stride as u32;
+    m.kv = kv.as_mut_ptr();
+    if !taps.is_empty() {
+        m.taps = taps.as_mut_ptr();
+    }
+    m.rope = angles.as_ptr();
     let mut x = vec![0.; tokens.len() * 2048];
     for (&token, row) in tokens.iter().zip(x.as_chunks_mut::<2048>().0) {
         model::dflash::embed_token_from_weights(plan, ws, token, row).ok()?;
     }
-    let source = source();
+    let source = source(false);
     let mut seconds = [0.; 3];
     // SAFETY: all tensor extents, cache strides and output spans checked.
     // The caller exclusively owns the engine until this command finishes.
@@ -481,6 +553,244 @@ pub(super) fn prompt(
         .map(|(i, _)| i as u32)
 }
 
+/// Verification is a batching choice within the same numerical backend.
+/// With batching disabled each lane gets its own submission and ancestor list.
+pub fn decode_enabled() -> bool {
+    std::env::var("OXE_MINI_METAL_DECODE").as_deref() == Ok("on")
+}
+
+pub fn attach(engine: &mut Engine<'_>) -> Result<(), String> {
+    if !decode_enabled() || engine.plan.desc.arch != "minicpm5_moe" {
+        return Ok(());
+    }
+    let batch = std::env::var("OXE_MINI_METAL_VERIFY").as_deref() == Ok("on");
+    install(engine, batch)
+}
+
+fn install(engine: &mut Engine<'_>, batch: bool) -> Result<(), String> {
+    if !cfg!(feature = "mini-gemv") || !(1..=32768).contains(&engine.n_ctx) {
+        return Err("MiniCPM5 requires mini-gemv and context <=32768".into());
+    }
+    let plan = engine.plan;
+    let ws = engine.weights();
+    let mut model = layout(plan, ws).ok_or("unsupported MiniCPM5 weights")?;
+    let emb = ws.get(plan.embd);
+    let offset = emb
+        .ptr
+        .checked_sub(ws.arena.base() as usize)
+        .ok_or("unmapped embedding")?;
+    if emb.layout != Layout::Raw(QType::Q4K)
+        || (emb.k, emb.rows, emb.n_expert, emb.bytes) != (2048, 130560, 1, 130560 * 8 * 144)
+        || offset % 4 != 0
+        || offset > ws.arena.len()
+        || emb.bytes > ws.arena.len() - offset
+    {
+        return Err(format!(
+            "unexpected MiniCPM5 embedding {:?} {} {} {} {}",
+            emb.layout, emb.k, emb.rows, emb.n_expert, emb.bytes
+        ));
+    }
+    model.embedding = offset;
+    model.context = engine.n_ctx as u32;
+    let source = source(true);
+    let angles = rotary(plan, engine.n_ctx);
+    let flash = std::env::var("OXE_MINI_METAL_FLASH").as_deref() == Ok("on");
+    // SAFETY: source and one rotary row per context position are consumed
+    // synchronously. The session borrows the mapped weights through Drop.
+    model.session = unsafe {
+        oxe_mini_new(
+            source.as_ptr(),
+            ws.arena.base(),
+            ws.arena.len(),
+            angles.as_ptr(),
+            model.context,
+            flash,
+        )
+    };
+    if model.session.is_null() {
+        return Err("MiniCPM5 Metal initialization failed".into());
+    }
+    let session = MiniMetalSession {
+        model,
+        _weights: ws,
+        flash,
+        scale: plan.desc.expert_weights_scale,
+        batch,
+    };
+    engine.install_mini_backend(Box::new(session))
+}
+
+struct MiniMetalSession<'a> {
+    flash: bool,
+    model: Mini,
+    _weights: &'a model::weights::WeightStore,
+    scale: f32,
+    batch: bool,
+}
+
+// SAFETY: the native queue is thread independent. One exclusive owner
+// submits synchronously, and the weight mapping outlives its buffer.
+unsafe impl Send for MiniMetalSession<'_> {}
+impl Drop for MiniMetalSession<'_> {
+    fn drop(&mut self) {
+        // SAFETY: sole owner, no outstanding commands.
+        unsafe {
+            oxe_mini_free(self.model.session);
+        }
+    }
+}
+
+impl model::engine::MiniBackend for MiniMetalSession<'_> {
+    fn split_attention(&self) -> bool {
+        self.flash
+    }
+
+    fn draft(&mut self, b: model::dflash::MiniDraft<'_>) -> bool {
+        let n = b.ids.len();
+        let pending = b.taps.len() / 10240;
+        if !(1..=7).contains(&n)
+            || b.ids.iter().any(|&i| i >= 130560)
+            || pending > 9
+            || b.taps.len() != pending * 10240
+            || b.start > b.end
+            || pending > b.end
+            || b.end > b.context
+            || b.position < b.end
+            || b.position > 32768
+            || !(128..=32768).contains(&b.context)
+            || !(b.context..=65536).contains(&b.stride)
+            || b.end - b.start > 4352
+            || b.k.len() != (b.context * 1280).next_multiple_of(8192)
+            || b.v.len() != (b.stride * 1280).next_multiple_of(8192)
+            || b.hidden.len() != n * 2048
+            || b.top.len() != n * 64
+            || b.matrices.len() != 37
+            || b.norms.len() != 22
+        {
+            return false;
+        }
+        // Q4_K x8 stripes have 144 bytes per 256 weights. Each
+        // projection has a 2048 dimension, including transposed O and down.
+        let widths = std::iter::once(10240)
+            .chain(
+                [4096, 256, 256, 4096, 8192, 8192, 8192]
+                    .into_iter()
+                    .cycle()
+                    .take(35),
+            )
+            .chain([16384]);
+        let norms = std::iter::once(2048)
+            .chain([2048, 128, 128, 2048].into_iter().cycle().take(20))
+            .chain([2048]);
+        if b.matrices
+            .iter()
+            .zip(widths)
+            .any(|(m, w)| m.len() != w * 1152)
+            || b.norms.iter().zip(norms).any(|(m, w)| m.len() != w)
+        {
+            return false;
+        }
+        let matrices = b.matrices.iter().map(|x| x.as_ptr()).collect::<Vec<_>>();
+        let norms = b.norms.iter().map(|x| x.as_ptr()).collect::<Vec<_>>();
+        let shape = [
+            n, pending, b.context, b.stride, b.start, b.end, b.position, 0,
+        ]
+        .map(|x| x as u32);
+        // SAFETY: bounds checked above. The synchronous encoder retains no
+        // borrowed buffers beyond command completion. Embedding was validated at install.
+        unsafe {
+            oxe_mini_draft(
+                self.model.session,
+                self.model.embedding,
+                matrices.as_ptr(),
+                norms.as_ptr(),
+                b.ids.as_ptr(),
+                b.taps.as_ptr(),
+                b.k.as_mut_ptr(),
+                b.v.as_mut_ptr(),
+                shape.as_ptr(),
+                b.hidden.as_mut_ptr(),
+                b.top.as_mut_ptr().cast(),
+            )
+        }
+    }
+
+    fn unbind(&mut self) {
+        // SAFETY: synchronous queue is idle and the old mapping is still live.
+        unsafe { oxe_mini_unbind(self.model.session) };
+    }
+
+    fn run(&mut self, mut b: model::engine::MiniBurst<'_>) -> Result<(), String> {
+        let n = b.tokens.len();
+        let m = &mut self.model;
+        let ctx = m.context as usize;
+        if n == 0
+            || n > 32
+            || b.base > ctx
+            || n > ctx - b.base
+            || !(ctx..=65536).contains(&b.stride)
+            || b.kv.len() != 28 * 256 * 2 * (ctx + b.stride)
+            || b.top.as_ref().is_some_and(|t| t.len() != n)
+            || b.logits.len() != n * 130560
+            || b.hidden.len() != n * 2048
+            || !b.taps.is_empty() && b.taps.len() != n * 10240
+            || b.tokens.iter().any(|&id| id >= 130560)
+            || b.pos_ids.len() != n
+            || b.pos_ids.iter().any(|&p| p >= m.context)
+            || b.masks.len() != n
+            || b.masks
+                .iter()
+                .enumerate()
+                .any(|(i, &mask)| mask.leading_zeros() != 31 - i as u32)
+        {
+            return Err("invalid MiniCPM5 Metal burst".into());
+        }
+        m.stride = b.stride as u32;
+        m.kv = b.kv.as_mut_ptr();
+        let width = if self.batch { 16 } else { 1 };
+        for first in (0..n).step_by(width) {
+            let rows = width.min(n - first);
+            m.path.base = b.base as u32;
+            m.path.first = first as u32;
+            m.path.context = m.context;
+            m.path.stride = m.stride;
+            m.path.masks[..rows].copy_from_slice(&b.masks[first..first + rows]);
+            m.path.positions[..rows].copy_from_slice(&b.pos_ids[first..first + rows]);
+            m.ids = b.tokens[first..].as_ptr();
+            m.top = b
+                .top
+                .as_deref_mut()
+                .map_or(std::ptr::null_mut(), |t| t[first..].as_mut_ptr());
+            m.hidden = b.hidden[first * 2048..].as_mut_ptr();
+            m.taps = if b.taps.is_empty() {
+                std::ptr::null_mut()
+            } else {
+                b.taps[first * 10240..].as_mut_ptr()
+            };
+            // SAFETY: layout validated all weight spans. All lane and KV
+            // ranges above remain borrowed through synchronous completion.
+            if !unsafe {
+                oxe_moe_probe(
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null(),
+                    4,
+                    self.scale,
+                    std::ptr::null(),
+                    b.logits[first * 130560..].as_mut_ptr(),
+                    rows as u32,
+                    std::ptr::null_mut(),
+                    m,
+                )
+            } {
+                return Err("MiniCPM5 Metal dispatch failed".into());
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Check the contiguous narrow projections at every verification width.
 #[cfg(feature = "mini-gemv")]
 pub fn probe_linear(path: &Path) -> Result<(), String> {
@@ -507,7 +817,7 @@ pub fn probe_linear(path: &Path) -> Result<(), String> {
         return Err("missing shared expert".into());
     };
     let arena = &model.ws.arena;
-    let source = source();
+    let source = source(true);
     for (name, id, width, n) in [
         ("query", q, 2048, 4096),
         ("key", k, 2048, 256),
@@ -581,6 +891,35 @@ mod narrow_tests {
     }
 
     #[test]
+    #[ignore = "requires an Apple Silicon GPU"]
+    fn draft_top64_ties_and_stripes() {
+        unsafe extern "C" {
+            fn oxe_mini_top_probe(source: *const u8, input: *const f32, top: *mut u32) -> bool;
+        }
+        for stride in [1, 256, 997] {
+            let mut input = vec![-12.0f32; 16384];
+            for i in 0..64 {
+                input[(i * stride + 255) % 16384] = (i / 3) as f32;
+            }
+            let mut sorted: Vec<_> = (0..16384usize).collect();
+            sorted.sort_by(|&a, &b| input[b].total_cmp(&input[a]));
+            let mut output = [[0u32; 2]; 64];
+            // SAFETY: the synchronous probe reads 16384 scores and writes 64 pairs.
+            assert!(unsafe {
+                oxe_mini_top_probe(
+                    source(true).as_ptr(),
+                    input.as_ptr(),
+                    output.as_mut_ptr().cast(),
+                )
+            });
+            for ([index, bits], expected) in output.into_iter().zip(sorted) {
+                assert_eq!(index as usize, expected);
+                assert_eq!(bits, input[expected].to_bits());
+            }
+        }
+    }
+
+    #[test]
     #[ignore = "requires a Metal device with a 16 GiB recommended working set"]
     fn packed_stripes_and_panels() {
         // Two K blocks, eight output channels. Unit codes and integral
@@ -613,7 +952,7 @@ mod narrow_tests {
             // the exact sizes required by the synchronous projection probe.
             assert!(unsafe {
                 oxe_mini_linear_probe(
-                    source().as_ptr(),
+                    source(true).as_ptr(),
                     w.as_ptr(),
                     w.len(),
                     q,

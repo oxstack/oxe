@@ -789,10 +789,30 @@ mod continuous {
         }
     }
 
+    impl Qwen4Engine {
+        fn pause_chat(
+            experts: &qwen4exp::qwen4_experts::Qwen4Experts,
+            _metal: bool,
+        ) -> Result<impl Drop + '_> {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            if _metal {
+                return experts.pause_for_resident_prefill().map_err(EngineError);
+            }
+            Ok(experts.pause_prewarm())
+        }
+    }
+
     impl BatchEngine for Qwen4Engine {
         type Chat = Chat;
         fn continuous_cpu(&self) -> bool {
-            cfg!(all(target_os = "linux", target_arch = "aarch64"))
+            cfg!(all(target_os = "linux", target_arch = "aarch64")) && self.continuous_http()
+        }
+
+        fn continuous_http(&self) -> bool {
+            (cfg!(all(target_os = "linux", target_arch = "aarch64"))
+                || (cfg!(all(target_os = "macos", target_arch = "aarch64"))
+                    && self.use_metal_steps()
+                    && std::env::var("OXE_QWEN4_METAL_SWARM").as_deref() == Ok("1")))
                 && self.mtp.is_none()
                 && self.dflash2.is_none()
                 && !self.npu_active()
@@ -805,7 +825,8 @@ mod continuous {
         fn chat_fits(&self, count: usize, history: usize, shared: usize) -> bool {
             // Account for untouched KV in every context, the optional 32 MiB
             // index directory, graph workspaces, and one joining prefill.
-            let bytes = self.ctx.state_bytes().saturating_add(192 << 20);
+            let overhead = if self.use_metal_steps() { 768 } else { 192 };
+            let bytes = self.ctx.state_bytes().saturating_add(overhead << 20);
             cow_pool::require(
                 cow_pool::headroom(),
                 &[
@@ -843,7 +864,7 @@ mod continuous {
                 None,
             )
             .map_err(EngineError)?;
-            ctx.set_executor_capacity(self.threads.max(self.threads_batch));
+            ctx.set_executor_cpus(self.ctx.executor_cpus());
             ctx.set_options(&self.graph_options);
             // SAFETY: the boxed expert arena is stable and the driver drops all
             // peers before releasing the worker. Calls are strictly serialized.
@@ -861,7 +882,10 @@ mod continuous {
         }
 
         fn chat_prefill(&self, chat: &mut Chat, tokens: &[u32], last: bool) -> Result<()> {
-            let _pause = self._experts.as_ref().map(|e| e.pause_prewarm());
+            let _pause = Self::pause_chat(
+                self._experts.as_deref().expect("chat admission"),
+                self.use_metal_steps(),
+            )?;
             let ids: Vec<_> = tokens.iter().map(|&t| t as i32).collect();
             let threads =
                 qwen4exp::graph::active_threads(ids.len(), self.threads, self.threads_batch);
@@ -881,7 +905,10 @@ mod continuous {
             primary: Option<u32>,
             peers: impl Iterator<Item = (&'a mut Chat, u32)>,
         ) -> Result<&[f32]> {
-            let pause = self._experts.as_ref().map(|e| e.pause_prewarm());
+            let pause = Self::pause_chat(
+                self._experts.as_deref().expect("chat admission"),
+                self.use_metal_steps(),
+            )?;
             let mut rows = SmallVec::<[_; 8]>::new();
             if let Some(token) = primary {
                 rows.push((&mut self.ctx, token, self.logits.as_mut_slice()));
@@ -911,6 +938,78 @@ mod continuous {
                 self.observe_workspace_sam(&[t]);
             }
             Ok(&self.logits)
+        }
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    #[ignore = "resident Qwen4, OXE_MODEL_QWEN4 and OXE_QWEN4_METAL_SWARM=1"]
+    fn metal_swarm_greedy() {
+        use crate::{engine::FastMode, sampling::argmax};
+        let path = std::env::var("OXE_MODEL_QWEN4").unwrap();
+        let mut e = Qwen4Engine::open(std::path::Path::new(&path), 512, 8, 8).unwrap();
+        assert!(e.continuous_http() && e.use_metal_steps());
+        e.set_decode_mode(FastMode::Strict);
+        let prompts: Vec<Vec<_>> = (0..8)
+            .map(|i| (1..=16 + i).map(|t| t + 100 * i).collect())
+            .collect();
+        let mut reference = Vec::new();
+        for prompt in &prompts {
+            e.reset();
+            let mut rows = vec![e.prefill(prompt).unwrap().to_vec()];
+            for _ in 0..8 {
+                rows.push(e.decode(argmax(rows.last().unwrap())).unwrap().to_vec());
+            }
+            assert!(rows.iter().flatten().all(|v| v.is_finite()));
+            reference.push(rows);
+        }
+        assert_ne!(e.ctx.metal_step_widths() & 2, 0);
+        let check = |row: &[f32], i: usize, t: usize| {
+            let expected = &reference[i][t];
+            assert_eq!(row.len(), expected.len());
+            assert!(
+                row.iter()
+                    .zip(expected)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "slot {i} step {t}"
+            );
+            argmax(row)
+        };
+        for width in [1, 4, 8] {
+            e.reset();
+            assert!(
+                e.chat_fits(width, 0, 0),
+                "insufficient headroom for {width}"
+            );
+            let mut next = vec![check(e.prefill(&prompts[0]).unwrap(), 0, 0)];
+            let mut peers = Vec::new();
+            for (i, prompt) in prompts.iter().enumerate().take(width).skip(1) {
+                let mut c = e.new_chat().unwrap();
+                e.chat_prefill(&mut c, prompt, true).unwrap();
+                next.push(check(c.logits(), i, 0));
+                peers.push(c);
+            }
+            let mut elapsed = std::time::Duration::ZERO;
+            for tick in 1..=8 {
+                let start = std::time::Instant::now();
+                let primary = e
+                    .chat_step(
+                        Some(next[0]),
+                        peers.iter_mut().zip(next[1..].iter().copied()),
+                    )
+                    .unwrap();
+                elapsed += start.elapsed();
+                for (i, row) in std::iter::once(primary)
+                    .chain(peers.iter().map(ChatState::logits))
+                    .enumerate()
+                {
+                    next[i] = check(row, i, tick);
+                }
+            }
+            println!(
+                "B={width} full logits exact, 8 ticks {:.3} aggregate tok/s",
+                (8 * width) as f64 / elapsed.as_secs_f64()
+            );
         }
     }
 

@@ -787,3 +787,29 @@ stream_q80 oxe_w14_q80_\n\()lane,\n
 
 #endif
 OXE_STACK_NOTE
+
+#if !defined(WAVE14_VERIFY) && !defined(WAVE14_TRIAL)
+// K4/V6 on mixed MiniCPM5 layers. Use the same packed activation for
+// both short runs, bypassing the dense slice threshold for each.
+// x0 K, x1 V, x2 Q8_K, x3 K dst, x4 V dst, w5 rows.
+.text
+.p2align 4
+OXE_FUNC_BEGIN(oxe_k4_v6)
+OXE_SYM(oxe_k4_v6):
+    stp x29,x30,[sp,#-48]!
+    mov x29,sp
+    stp x1,x2,[sp,#16]
+    stp x4,x5,[sp,#32]
+    mov x1,x3
+    mov x3,x2
+    mov x2,x0
+    mov w0,#2048
+    mov w4,w5
+    bl OXE_SYM(oxe_w14_q4)
+    ldp x2,x3,[sp,#16]
+    ldp x1,x4,[sp,#32]
+    mov w0,#2048
+    ldp x29,x30,[sp],#48
+    b OXE_SYM(oxe_w14_q6)
+OXE_FUNC_END(oxe_k4_v6)
+#endif

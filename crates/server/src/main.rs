@@ -1403,6 +1403,12 @@ fn main() {
                     std::process::exit(2)
                 }
             }
+            if let Some(width) = qwen4_decode {
+                if cpus.is_empty() {
+                    cpus = sched::online_allowed_cpus();
+                }
+                cpus.truncate(width);
+            }
             let eng =
                 server::nemo::Nano::open_with_cpus(model.as_ref(), n_ctx, depth, kv_grow, &cpus)
                     .unwrap_or_else(|e| {
@@ -1733,6 +1739,7 @@ fn main() {
                 None,
                 pressure,
                 cpm5_pack,
+                oxe_npu_prefill.as_deref(),
             )
             .unwrap_or_else(|e| {
                 eprintln!("oxe engine: {e}");
@@ -1950,7 +1957,36 @@ fn main() {
                 extra_vocab_ids.push(eos as i32);
             }
             let npu_strict = server::oxe_engine::npu_strict_enabled();
-            let eng = match server::qwen4_engine::Qwen4Engine::open_with_dflash(
+            let explicit = flash_threads_set
+                || flash_threads_batch_set
+                || qwen4_decode.is_some()
+                || qwen4_batch.is_some()
+                || [
+                    "OXE_THREADS",
+                    "OXE_QWEN4_THREADS",
+                    "OXE_QWEN4_DECODE_THREADS",
+                ]
+                .iter()
+                .any(|k| std::env::var_os(k).is_some());
+            let team = if let Some(spec) = oxe_cpus.as_deref() {
+                let mask = sched::parse_cpu_list(spec).unwrap_or_else(|e| {
+                    eprintln!("--oxe-cpus: {e}");
+                    std::process::exit(2)
+                });
+                Some(sched::clamp_to_allowed(&mask).0)
+            } else if !explicit {
+                sched::placement::quiet_decode_team(cpus)
+            } else {
+                None
+            };
+            let (qwen4_threads, qwen4_threads_batch) =
+                if let Some(t) = team.as_ref().filter(|_| !explicit && oxe_cpus.is_none()) {
+                    let n = t.len().min(9);
+                    (n, n)
+                } else {
+                    (qwen4_threads, qwen4_threads_batch)
+                };
+            let eng = match server::qwen4_engine::Qwen4Engine::open_placed(
                 std::path::Path::new(&model),
                 n_ctx,
                 qwen4_threads,
@@ -1961,6 +1997,7 @@ fn main() {
                 oxe_gpu_prefill.as_deref(),
                 kv_quant.as_deref() == Some("q4_0"),
                 qwen4_draft_path,
+                team.as_deref(),
             ) {
                 Ok(eng) => eng,
                 Err(e) if qwen4_npu_mode.is_some() && npu_strict => {

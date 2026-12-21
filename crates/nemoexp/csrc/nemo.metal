@@ -572,3 +572,38 @@ kernel void nemo_gdp_wy_prefill(device const float *mixed, device const float *a
         threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
     }
 }
+
+// One SIMD group per dense accumulator lane. Stable prefix ranks retain
+// the j = lane, lane+8, ... order even when an entire stripe is empty.
+kernel void nemo_w2_compact(device const float *x [[buffer(1)]],
+    constant uint4 &s [[buffer(3)]], device ushort *indices [[buffer(5)]],
+    uint group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_simdgroup]]) {
+    device ushort *dst=indices+group*(1+s.x/8);
+    uint count=0;
+    for(uint base=0;base<s.x;base+=256) {
+        uint i=base+tid*8+group;
+        uint live=i<s.x && (as_type<uint>(x[i])&0x7fffffffu)!=0;
+        uint rank=simd_prefix_exclusive_sum(live);
+        if(live) dst[1+count+rank]=ushort(i);
+        count+=simd_sum(live);
+    }
+    if(!tid) dst[0]=ushort(count);
+}
+
+kernel void nemo_w2_sparse(device const ushort *w [[buffer(0)]],
+    device const float *x [[buffer(1)]], device float *y [[buffer(2)]],
+    constant uint4 &s [[buffer(3)]], device const ushort *indices [[buffer(5)]],
+    uint id [[thread_position_in_grid]]) {
+    uint row=id/8, lane=id%8;
+    device const ushort *src=indices+lane*(1+s.x/8);
+    float sum=0;
+    for(uint i=1;i<=src[0];++i) {
+        uint j=src[i];
+        ushort v=w[row*s.x+j];
+        float a=s.z==5 ? as_type<float>(uint(v)<<16) : float(as_type<half>(v));
+        sum+=a*x[j];
+    }
+    float total=0;
+    for(uint i=0;i<8;++i) total+=simd_shuffle(sum,ushort((id&24)+i));
+    if(!lane) y[row]=total;
+}

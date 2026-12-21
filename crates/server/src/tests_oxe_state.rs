@@ -1173,3 +1173,72 @@ fn exactness_mini_mtp_matches_plain_rows() {
         rows.timings.exactness_sha256
     );
 }
+
+/// Exercise both live snapshot rollback and a disk restore over dirty target
+/// and draft state. The prefix includes Metal prefill and a decode tail.
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#[test]
+#[ignore = "requires real MiniCPM5 and DSpark weights and Metal decode"]
+fn mini_metal_state_store_replay() {
+    let target = PathBuf::from(std::env::var_os("OXE_TEST_MODEL").unwrap());
+    let draft = PathBuf::from(std::env::var_os("OXE_TEST_DRAFT").unwrap());
+    let mut e = OxeEngine::open_head(
+        &target,
+        Some(&draft),
+        &(0..8).collect::<Vec<_>>(),
+        None,
+        256,
+        2048,
+        7,
+    )
+    .unwrap();
+    let layout = e.state_id().unwrap();
+    assert!(layout.contains("decode=mini-metal-f16"));
+    let dir = tempfile::tempdir().unwrap();
+    let id = Identity::new("sha256:mini", &layout, 256, &e.arith_id(), "b", false);
+    let mut store = StateStore::open(dir.path(), id, 1 << 30, 3600, true).unwrap();
+    store.min_free_bytes = 0;
+    store.min_mem_bytes = 0;
+    let mut ids: Vec<_> = (1..=BLOCK as u32).collect();
+    e.prefill(&ids).unwrap();
+    for token in 501..509 {
+        e.decode_argmax(token).unwrap();
+        ids.push(token);
+    }
+    let pos = ids.len();
+    let ram = e.snapshot().unwrap();
+    let hashes = chain(&store.ident.hash, &ids);
+    let block = store
+        .write_block(&mut e, &hashes[0], 0, &mut Vec::new())
+        .unwrap();
+    let key = snap_key(&store.ident.hash, &hashes, &ids, pos);
+    let (c, bytes) = store.write_snap(&mut e, &key, pos, None).unwrap();
+    let plan = Plan {
+        sid: "0".repeat(32),
+        blocks: vec![(hashes[0].clone(), block)],
+        snap: SnapRef {
+            pos,
+            class: "turn".into(),
+            key,
+            c,
+            bytes,
+            clean: false,
+        },
+    };
+    let edit = |engine: &mut OxeEngine| {
+        let logits = engine.prefill(&[801, 802, 803]).unwrap().to_vec();
+        let mut token = 901;
+        let mut output = Vec::new();
+        for _ in 0..8 {
+            token = engine.decode_argmax(token).unwrap();
+            output.push(token);
+        }
+        (logits, output, state(engine))
+    };
+    let want = edit(&mut e);
+    e.restore(&ram).unwrap();
+    assert!(edit(&mut e) == want, "RAM replay");
+    store.load(&mut e, &plan).unwrap();
+    assert_eq!(e.n_past(), pos);
+    assert!(edit(&mut e) == want, "disk replay");
+}
