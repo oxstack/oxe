@@ -4734,7 +4734,7 @@ pub fn mini_stq_engine(path: &Path, format: crate::stq::Format) -> Engine {
     .unwrap()
 }
 
-#[cfg(feature = "testkit")]
+#[cfg(any(test, feature = "testkit"))]
 pub fn mini_vq_engine(path: &Path) -> Engine {
     let dir = tempfile::tempdir().unwrap();
     write_st(dir.path(), fixtures().0);
@@ -5281,6 +5281,44 @@ pub(crate) fn attn_prefetch_fixture() -> (Arc<NemoShared>, Shape) {
     let dir = tempfile::tempdir().unwrap();
     write_st(dir.path(), fixtures().0);
     (overlap_model(dir.path(), Q8, 100, 2, false).shared(), S)
+}
+
+#[cfg(test)]
+fn check_resident_vq_draft(e: &mut Engine) {
+    e.graph.stats.draft_resident = Some(4);
+    let shared = e.shared();
+    let mut arena = shared.lock().unwrap();
+    let cache = &mut arena.cache;
+    let before = e.graph.stats.stq_routes;
+    shared
+        .pool
+        .install(|| {
+            e.graph
+                .mtp(cache, &[3], std::slice::from_ref(&e.last), true)
+        })
+        .unwrap();
+    assert_eq!(e.graph.stats.mtp_draft_resident_hits, 4);
+    assert_eq!(e.graph.stats.mtp_draft_cold_skipped, 0);
+    assert_eq!(e.graph.stats.stq_routes - before, 4);
+    assert_eq!(e.graph.stats.stq_misses, 0);
+}
+
+#[test]
+fn resident_vq_draft_uses_only_active_sidecar() {
+    let dir = tempfile::tempdir().unwrap();
+    let pack = dir.path().join("model.oxq2h");
+    let mut e = mini_vq_engine(&pack);
+    e.attach_fast_stq(&pack).unwrap();
+    e.prefill(&[1, 2]).unwrap();
+    assert_eq!(e.graph.stats.stq_routes, 0);
+    e.set_fast_stq_decode(true);
+    e.decode(3).unwrap();
+    check_resident_vq_draft(&mut e);
+    let shared = e.shared();
+    let mut arena = shared.lock().unwrap();
+    assert!(!arena.cache.stq_draft_resident(false, 0));
+    arena.cache.release_ring();
+    assert!(!arena.cache.stq_draft_resident(true, 0));
 }
 
 #[test]
@@ -5833,6 +5871,8 @@ fn check_thin_bundle_roundtrip(filename: &str) {
         assert!(e.graph.stats.stq_routes > 0);
         if filename == "model.oxstq" {
             assert!(e.graph.stats.stq_misses > 0);
+        } else {
+            check_resident_vq_draft(&mut e);
         }
         rows
     };

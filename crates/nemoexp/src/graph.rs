@@ -2948,11 +2948,18 @@ fn moe(
             route(w, &input, cache, b, legacy)?
         };
         if let Some(k) = limit {
+            let fast = stats.fast_stq;
             resident_draft(
                 &mut ids,
                 &mut weights,
                 k,
-                |id| !stq && cache.resident(b, id),
+                |id| {
+                    if stq {
+                        cache.stq_draft_resident(fast, id)
+                    } else {
+                        cache.resident(b, id)
+                    }
+                },
                 stats,
             );
         }

@@ -2955,6 +2955,10 @@ impl VqStore {
         Ok(())
     }
 
+    pub(crate) fn fully_resident(&self) -> bool {
+        self.full_resident
+    }
+
     pub(crate) fn is_resident(&self, block: usize, id: usize) -> bool {
         if self.full_resident {
             return self
@@ -3167,7 +3171,20 @@ impl VqStore {
     ) -> Result<()> {
         crate::graph::check_cancel(cancel)?;
         self.ensure_full_resident(arena)?;
-        let count = latent.len() * 10;
+        // Only the single proposal row can be shortened by the resident filter.
+        // Rank / 10 in dispatch still maps every retained expert to row zero.
+        let routes = if block == 40 && latent.len() == 1 && (1..=10).contains(&ids.len()) {
+            ids.len()
+        } else {
+            10
+        };
+        let count = ids.len();
+        if latent.len().checked_mul(routes) != Some(count)
+            || weights.len() != count
+            || sum.len() != latent.len()
+        {
+            return Err("invalid OXQ2H route dimensions".into());
+        }
         if count > self.outputs.len() / NANO.latent {
             return Err("OXQ2H batch exceeds reserved workspace".into());
         }
@@ -3236,8 +3253,8 @@ impl VqStore {
             crate::graph::check_cancel(cancel)?;
             for (token, dst) in sum[batch * 8..][..rows.len()].iter_mut().enumerate() {
                 let mut rotated = [0.0f32; NANO.latent];
-                let first = (batch * 8 + token) * 10;
-                for (rank, &weight) in weights[first..][..10].iter().enumerate() {
+                let first = (batch * 8 + token) * routes;
+                for (rank, &weight) in weights[first..][..routes].iter().enumerate() {
                     let row = &self.outputs[(first + rank) * NANO.latent..][..NANO.latent];
                     for (a, v) in rotated.iter_mut().zip(row) {
                         *a += weight * v;
