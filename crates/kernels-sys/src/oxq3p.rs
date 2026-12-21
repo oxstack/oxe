@@ -99,8 +99,8 @@ mod tests {
                 (seed >> 24) as u8
             };
             let mut w: Vec<_> = (0..MATRIX).map(|_| random()).collect();
-            for p in w.chunks_exact_mut(816) {
-                for h in p[..16].chunks_exact_mut(2) {
+            for p in w.as_chunks_mut::<816>().0 {
+                for h in p[..16].as_chunks_mut::<2>().0 {
                     h.copy_from_slice(&0x3c00u16.to_le_bytes());
                 }
             }
@@ -108,7 +108,7 @@ mod tests {
                 .map(|_| (0..k / 256 * 292).map(|_| random()).collect())
                 .collect();
             for lane in &mut a {
-                for b in lane.chunks_exact_mut(292) {
+                for b in lane.as_chunks_mut::<292>().0 {
                     b[..4].copy_from_slice(&1f32.to_le_bytes());
                 }
             }
@@ -118,7 +118,7 @@ mod tests {
             let mut expected = y.clone();
             for (lane, reference) in a.iter().zip(&mut expected) {
                 for (row, out) in reference.iter_mut().enumerate() {
-                    for (b, x) in lane.chunks_exact(292).enumerate() {
+                    for (b, x) in lane.as_chunks::<292>().0.iter().enumerate() {
                         let p = &w[(row / 8 * (k / 256) + b) * 816..];
                         let r = row % 8;
                         let mut sum = 0i32;

@@ -107,7 +107,7 @@ impl ExpertArena {
                     if i == 2 {
                         slot[4 * PANEL..4 * PANEL + expert.len()].copy_from_slice(expert);
                     } else {
-                        for (p, part) in expert.chunks_exact(PANEL).enumerate() {
+                        for (p, part) in expert.as_chunks::<PANEL>().0.iter().enumerate() {
                             let pos = (2 * p + i) * PANEL;
                             slot[pos..pos + PANEL].copy_from_slice(part);
                         }
