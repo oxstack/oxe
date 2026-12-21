@@ -3941,7 +3941,7 @@ fn pick_w8a8_k_blk(
     let cands: &[u32] = if cfg.two_pass && cfg.fwht64 {
         &[1536, 1024, 768, 512, 256]
     } else if !cfg.two_pass {
-        &[cfg.k_blk.min(512)]
+        &[cfg.k_blk.min(oxn::hmx_cert::SIGNED_K_MAX)]
     } else {
         &[cfg.k_blk.min(1536)]
     };

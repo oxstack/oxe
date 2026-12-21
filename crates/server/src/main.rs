@@ -1705,8 +1705,11 @@ fn main() {
                 eprintln!("oxe engine: {e}");
                 std::process::exit(1)
             });
+            let draft = std::env::var_os("OXE_CPM5_VTCM_DRAFT").map(std::path::PathBuf::from);
+            let cpm5_pack =
+                server::oxe_engine::cpm5_draft_pack(oxe_npu_prefill.as_deref(), draft.as_deref());
             #[allow(unused_mut)]
-            let mut eng = server::oxe_engine::OxeEngine::open_with_policy(
+            let mut eng = server::oxe_engine::OxeEngine::open_for_server(
                 std::path::Path::new(&requested_model),
                 head.as_deref(),
                 &cpus,
@@ -1716,6 +1719,7 @@ fn main() {
                 depth,
                 None,
                 pressure,
+                cpm5_pack,
             )
             .unwrap_or_else(|e| {
                 eprintln!("oxe engine: {e}");

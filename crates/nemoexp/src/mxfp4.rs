@@ -871,14 +871,27 @@ fn pack_inputs(inputs: &[&Input<'_>]) -> Packed {
 }
 
 fn dense_up(up: &[u8], stride: usize, x: &Packed, a: &mut [&mut [f32]]) {
-    wide_up(up, stride, x, |i, first, data| {
-        for (dst, row) in a[first..].iter_mut().zip(data.as_chunks::<32>().0) {
-            dst[i * 32..][..32].copy_from_slice(&row.map(squared_relu));
-        }
-    });
+    wide_up(
+        up,
+        stride,
+        x,
+        #[cfg(feature = "npu-prefill")]
+        None,
+        |i, first, data| {
+            for (dst, row) in a[first..].iter_mut().zip(data.as_chunks::<32>().0) {
+                dst[i * 32..][..32].copy_from_slice(&row.map(squared_relu));
+            }
+        },
+    );
 }
 
-fn wide_up(up: &[u8], stride: usize, x: &Packed, mut emit: impl FnMut(usize, usize, &[f32])) {
+fn wide_up(
+    up: &[u8],
+    stride: usize,
+    x: &Packed,
+    #[cfg(feature = "npu-prefill")] cert: Option<crate::hmx::Layer<'_>>,
+    mut emit: impl FnMut(usize, usize, &[f32]),
+) {
     const PANEL: usize = 32;
     thread_local! {
         static PANEL_BUF: std::cell::RefCell<Option<(Packed,Vec<f32>)>> = const { std::cell::RefCell::new(None) };
@@ -903,6 +916,13 @@ fn wide_up(up: &[u8], stride: usize, x: &Packed, mut emit: impl FnMut(usize, usi
                         let codes = std::array::from_fn::<_, 32, _>(|k| LUT[nibble(b, k) as usize]);
                         w.set_codes(row, j * 32, &codes, &[scale(b[0])]);
                     }
+                }
+            }
+            #[cfg(feature = "npu-prefill")]
+            if let Some(layer) = cert {
+                if certified_panel(x, w, scratch, |input, out| layer.integer_tiles(input, out)) {
+                    emit(i, 0, scratch);
+                    continue;
                 }
             }
             let sink = |first: usize, _: usize, data: &[f32]| emit(i, first, data);
@@ -2189,6 +2209,23 @@ pub(crate) fn evaluate(
     s: crate::Shape,
     timing: &mut crate::stats::Stats,
 ) -> (Vec<crate::Batch>, usize) {
+    evaluate_inner(
+        ws,
+        jobs,
+        s,
+        timing,
+        #[cfg(feature = "npu-prefill")]
+        None,
+    )
+}
+
+pub(crate) fn evaluate_inner(
+    ws: &mut Wide,
+    jobs: &[Expert<'_>],
+    s: crate::Shape,
+    timing: &mut crate::stats::Stats,
+    #[cfg(feature = "npu-prefill")] cert: Option<crate::hmx::Layer<'_>>,
+) -> (Vec<crate::Batch>, usize) {
     let start = std::time::Instant::now();
 
     #[cfg(target_arch = "aarch64")]
@@ -2205,7 +2242,15 @@ pub(crate) fn evaluate(
             .iter()
             .all(|job| std::ptr::eq(job.up, jobs[0].up) && std::ptr::eq(job.down, jobs[0].down));
     if together {
-        return evaluate_wide(jobs, s, timing, start, ws);
+        return evaluate_wide(
+            jobs,
+            s,
+            timing,
+            start,
+            ws,
+            #[cfg(feature = "npu-prefill")]
+            cert,
+        );
     }
     evaluate_grouped(jobs, s, timing, start, native, &mut ws.masks)
 }
@@ -2216,6 +2261,7 @@ fn evaluate_wide(
     timing: &mut crate::stats::Stats,
     start: std::time::Instant,
     ws: &mut Wide,
+    #[cfg(feature = "npu-prefill")] cert: Option<crate::hmx::Layer<'_>>,
 ) -> (Vec<crate::Batch>, usize) {
     let stride = s.latent / 32 * 17;
 
@@ -2239,27 +2285,34 @@ fn evaluate_wide(
     )
         .into_par_iter()
         .for_each(|(cnt, idx, val, up)| {
-            wide_up(up, stride, &packed, |i, first, data| {
-                for (t, (count, row)) in cnt[first..]
-                    .iter_mut()
-                    .zip(data.as_chunks::<32>().0)
-                    .enumerate()
-                {
-                    let base = (first + t) * SEG;
-                    let mut c = *count as usize;
-                    for (k, &x) in row.iter().enumerate() {
-                        // NaNs must go through the same tanh/max as dense_up.
-                        if x <= 0. {
-                            continue;
+            wide_up(
+                up,
+                stride,
+                &packed,
+                #[cfg(feature = "npu-prefill")]
+                cert,
+                |i, first, data| {
+                    for (t, (count, row)) in cnt[first..]
+                        .iter_mut()
+                        .zip(data.as_chunks::<32>().0)
+                        .enumerate()
+                    {
+                        let base = (first + t) * SEG;
+                        let mut c = *count as usize;
+                        for (k, &x) in row.iter().enumerate() {
+                            // NaNs must go through the same tanh/max as dense_up.
+                            if x <= 0. {
+                                continue;
+                            }
+                            let a = squared_relu(x);
+                            idx[base + c].write((i * 32 + k) as u8);
+                            val[base + c].write(a);
+                            c += usize::from(a != 0.);
                         }
-                        let a = squared_relu(x);
-                        idx[base + c].write((i * 32 + k) as u8);
-                        val[base + c].write(a);
-                        c += usize::from(a != 0.);
+                        *count = c as u16;
                     }
-                    *count = c as u16;
-                }
-            });
+                },
+            );
         });
     let entries = ws.cnt.iter().map(|&c| c as usize).sum::<usize>();
     let zeros = n * s.hidden - entries;
@@ -3117,7 +3170,15 @@ mod tests {
                 })
                 .collect();
             let mut stats = Default::default();
-            let (wide, z) = evaluate_wide(&jobs, s, &mut stats, std::time::Instant::now(), &mut ws);
+            let (wide, z) = evaluate_wide(
+                &jobs,
+                s,
+                &mut stats,
+                std::time::Instant::now(),
+                &mut ws,
+                #[cfg(feature = "npu-prefill")]
+                None,
+            );
             let (grouped, gz) = evaluate_grouped(
                 &jobs,
                 s,
@@ -4884,4 +4945,99 @@ mod tests {
             th.join().unwrap();
         }
     }
+}
+
+/// Offload only complete 64-row panels of the existing compact W1 GEMM.
+/// No partial output reaches the sparse activation sink on refusal.
+#[cfg(feature = "npu-prefill")]
+fn certified_panel(
+    x: &Packed,
+    w: &Packed,
+    result: &mut Vec<f32>,
+    mut execute: impl FnMut(&[u8], &mut [i32]) -> bool,
+) -> bool {
+    use oxn::hmx_cert::*;
+    let groups = x.nchunks();
+    if x.n() < 64
+        || !x.n().is_multiple_of(64)
+        || x.n() > 4096
+        || w.n() != 32
+        || x.chunk() != 32
+        || w.chunk() != 32
+        || w.k() != x.k()
+        || !(1..=MAX_BLOCKS).contains(&groups)
+        || !x.scales().iter().chain(w.scales()).all(|s| s.is_finite())
+    {
+        return false;
+    }
+    // The compile-time K32 proof covers both signed and biased physical dots.
+    let mut records = vec![0; groups * RECORD];
+    let mut dots = vec![0; groups * DOTS];
+    result.clear();
+    result.resize(x.n() * 32, 0.);
+    for base in (0..x.n()).step_by(64) {
+        for (g, dst) in records.as_chunks_mut::<RECORD>().0.iter_mut().enumerate() {
+            pack_tile(
+                dst,
+                |r, k| x.code(base + r, g * 32 + k),
+                |c, k| w.code(c, g * 32 + k),
+            );
+        }
+        if !execute(&records, &mut dots) {
+            return false;
+        }
+        for (g, partial) in dots.as_chunks::<DOTS>().0.iter().enumerate() {
+            for (i, &dot) in partial.iter().enumerate() {
+                let (r, c) = (base + i / 32, i % 32);
+                // int8_gemm::Order::WeightFirst. Do not contract or reorder.
+                result[r * 32 + c] += (dot as f32 * w.scale(c, g)) * x.scale(r, g);
+            }
+        }
+    }
+    true
+}
+
+#[cfg(all(test, feature = "npu-prefill"))]
+#[test]
+fn certified_w1_matches_integer_cpu_bits() {
+    use crate::{
+        hmx::{HmxRuntime, Layer, Slot},
+        weights::HmxPolicy,
+    };
+    let rt = HmxRuntime::open(true, HmxPolicy::default(), &[]).unwrap();
+    let slot = Slot::new(rt, None, crate::NANO).unwrap();
+    let layer = Layer(&slot, 0);
+    let mut x = Packed::zeroed(128, 96, 32);
+    let mut w = Packed::zeroed(32, 96, 32);
+    for r in 0..128 {
+        let a = std::array::from_fn::<_, 96, _>(|k| (k * 97 + r * 137 + 128) as i8);
+        x.set_codes(r, 0, &a, &[0.00713, 0.012347, 0.03571]);
+    }
+    for c in 0..32 {
+        let b = std::array::from_fn::<_, 96, _>(|k| LUT[(k * 3 + c) % 16]);
+        w.set_codes(c, 0, &b, &[0.00137, 0.0000127, 0.0098]);
+    }
+    let mut reference = vec![0.; 128 * 32];
+    int8_gemm::gemm_ref(
+        &x,
+        &w,
+        0..x.groups(),
+        0..w.groups(),
+        &mut reference,
+        32,
+        Order::WeightFirst,
+        false,
+    );
+    let mut got = Vec::new();
+    assert!(certified_panel(&x, &w, &mut got, |input, out| layer
+        .integer_tiles(input, out)));
+    assert_eq!(reference.len(), got.len());
+    for (a, b) in reference.iter().zip(&got) {
+        assert_eq!(a.to_bits(), b.to_bits())
+    }
+    assert!(!certified_panel(&x, &w, &mut got, |_, _| false));
+    x.set_codes(0, 0, &[1; 32], &[f32::NAN]);
+    assert!(!certified_panel(&x, &w, &mut got, |_, _| panic!(
+        "nonfinite input submitted"
+    )));
 }
