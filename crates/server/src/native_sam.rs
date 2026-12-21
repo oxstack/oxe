@@ -1,5 +1,20 @@
 //! Request-local calibration. No history tokens survive a round here.
-use super::Qwen4SpecCost;
+use super::{Qwen4SpecCost, PL_MAX_DEPTH};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Agreement {
+    Reject,
+    Normal,
+    Tiny,
+}
+
+pub(super) fn agreement(matched: usize, first: u32, head: Option<(u32, f32)>) -> Agreement {
+    match head {
+        Some((id, _)) if matched < 8 && first != id => Agreement::Reject,
+        Some((_, p)) if (3..=5).contains(&matched) && p >= 0.50 => Agreement::Tiny,
+        _ => Agreement::Normal,
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Race {
@@ -12,6 +27,7 @@ pub(super) struct Copy {
     pub matched: usize,
     pub tokens: Vec<u32>,
     pub confidence: f32,
+    pub tiny: bool,
 }
 
 impl Race {
@@ -47,9 +63,8 @@ impl Race {
             } else {
                 24
             };
-            // A full query-window match can skip the short ramp on greedy
-            // Metal. Every row still goes through target verification. After
-            // a disagreement, resume the usual confirmation schedule.
+            // A full greedy match can skip the ramp until the first miss.
+            // The target still verifies every row.
             let full_match =
                 wide_greedy && matched == crate::workspace_sam::SAM_QUERY_WINDOW && m == 0;
             let confirmed = if full_match {
@@ -63,11 +78,33 @@ impl Race {
             matched,
             tokens,
             confidence,
+            tiny: false,
+        }
+    }
+
+    // Apply before either price comparison. A rejected copy must also stay
+    // out of shadow feedback when the neural path wins.
+    pub fn gate(copies: &mut [Option<Copy>; 2], head: Option<(u32, f32)>) {
+        for (source, slot) in copies.iter_mut().enumerate() {
+            let Some(copy) = slot else { continue };
+            let Some(&first) = copy.tokens.first() else {
+                continue;
+            };
+            match agreement(copy.matched, first, head) {
+                Agreement::Reject => *slot = None,
+                Agreement::Tiny => {
+                    copy.tokens.truncate(PL_MAX_DEPTH);
+                    copy.tiny = true;
+                }
+                // Keep the original local 4-gram cap without the boost.
+                Agreement::Normal if source == 0 && copy.matched == 4 => copy.tokens.truncate(4),
+                Agreement::Normal => {}
+            }
         }
     }
 
     // A cold cost model sees only short MTP windows. Let confident
-    // greedy copies exercise wider Metal windows, subject to the source's
+    // greedy copies exercise wider windows, subject to the source's
     // existing streak, match length and context limits.
     pub fn confident_copy(copies: &[Option<Copy>; 2]) -> Option<(usize, usize)> {
         copies
@@ -114,7 +151,16 @@ impl Race {
                 }
             }
         }
-        choice
+        choice.or_else(|| {
+            copies
+                .iter()
+                .enumerate()
+                .filter_map(|(source, c)| {
+                    let c = c.as_ref()?;
+                    (c.tiny && c.tokens.len() >= 2).then_some((source, c.tokens.len()))
+                })
+                .max_by_key(|&(_, k)| k)
+        })
     }
 
     pub fn observe(
@@ -127,6 +173,9 @@ impl Race {
         // the first disagreement, never the unobserved tail.
         for (i, c) in copies.iter().enumerate() {
             let Some(c) = c else { continue };
+            if c.tiny {
+                continue;
+            }
             let (h, m) = &mut self.evidence[i];
             for (a, b) in c.tokens.iter().zip(output) {
                 if *h + *m >= 256 {
@@ -139,6 +188,9 @@ impl Race {
                 }
                 *h += 1;
             }
+        }
+        if selected.is_some_and(|(i, _)| copies[i].as_ref().is_some_and(|c| c.tiny)) {
+            return;
         }
         let full =
             selected.filter(|&(s, k)| output.starts_with(&copies[s].as_ref().unwrap().tokens[..k]));
@@ -309,4 +361,61 @@ fn full_workspace_match_widens_only_until_a_miss() {
     assert_eq!(selected, Some((1, 24)));
     race.observe(&copies, selected, &[1, 0]);
     assert_eq!(draft(&race, n, true).tokens.len(), 4);
+}
+
+#[test]
+fn short_gate_precedes_both_copy_selectors() {
+    let race = Race {
+        evidence: [(100, 0); 2],
+        ..Default::default()
+    };
+    let cost = Qwen4SpecCost::new();
+    for matched in 3..=8 {
+        for head in [None, Some((9, 0.49)), Some((10, 0.99))] {
+            let mut copies = [Some(race.candidate(0, matched, vec![9; 7])), None];
+            Race::gate(&mut copies, head);
+            let allowed = matched == 8 || head.is_none_or(|(id, _)| id == 9);
+            assert_eq!(Race::confident_copy(&copies).is_some(), allowed);
+            assert_eq!(
+                Race::select(&copies, &cost, Some((1, 0.001))).is_some(),
+                allowed
+            );
+            assert!(copies[0].as_ref().is_none_or(|c| !c.tiny));
+        }
+    }
+}
+
+#[test]
+fn tiny_agreement_beats_rate_floor_without_training_long_copies() {
+    let cost = Qwen4SpecCost::new();
+    for matched in 3..=5 {
+        let mut race = Race {
+            evidence: [(10, 1), (20, 0)],
+            last: Some(1),
+            streak: 2,
+        };
+        for p in [0.499, 0.50, 1.] {
+            let mut copies = [Some(race.candidate(0, matched, vec![9; 24])), None];
+            Race::gate(&mut copies, Some((9, p)));
+            let pick = Race::select(&copies, &cost, Some((1, 1e6)));
+            assert_eq!(pick, (p >= 0.50).then_some((0, PL_MAX_DEPTH)));
+            if pick.is_some() {
+                race.observe(&copies, pick, &[9, 8]);
+                assert_eq!(race.evidence, [(10, 1), (20, 0)]);
+                assert_eq!((race.last, race.streak), (Some(1), 2));
+            }
+        }
+    }
+}
+
+#[test]
+fn short_disagreement_keeps_long_workspace_candidate() {
+    let race = Race::default();
+    let mut copies = [
+        Some(race.candidate(0, 7, vec![4; 7])),
+        Some(race.workspace(crate::workspace_sam::SAM_QUERY_WINDOW, vec![5; 25], true)),
+    ];
+    Race::gate(&mut copies, Some((6, 0.8)));
+    assert!(copies[0].is_none());
+    assert_eq!(Race::confident_copy(&copies), Some((1, 24)));
 }
