@@ -6963,7 +6963,6 @@ mod imp {
         pipe_f16_gqa6: VkPipeline,
         shader_f16_gqa16: VkShaderModule,
         pipe_f16_gqa16: VkPipeline,
-        #[cfg(test)]
         mixed_gqa16: bool,
         shader_verify_f16: VkShaderModule,
         pipe_verify_f16: VkPipeline,
@@ -7688,7 +7687,6 @@ mod imp {
                 pipe_f16_gqa6,
                 shader_f16_gqa16,
                 pipe_f16_gqa16,
-                #[cfg(test)]
                 mixed_gqa16: mixed_pipe.is_some(),
                 shader_verify_f16,
                 pipe_verify_f16,
@@ -11315,6 +11313,7 @@ mod imp {
     }
 
     struct GlobalVkState {
+        mixed_gqa16: bool,
         eng: UnsafeCell<Option<Box<VkGqaAttn>>>,
         sync_lock: Mutex<()>,
         slot_ok: [AtomicBool; 2],
@@ -11327,11 +11326,22 @@ mod imp {
     static GLOBAL_VK_ATTN: OnceLock<GlobalVkState> = OnceLock::new();
 
     fn global_state() -> &'static GlobalVkState {
-        GLOBAL_VK_ATTN.get_or_init(|| GlobalVkState {
-            eng: UnsafeCell::new(VkGqaAttn::open().ok()),
-            sync_lock: Mutex::new(()),
-            slot_ok: [AtomicBool::new(false), AtomicBool::new(false)],
+        GLOBAL_VK_ATTN.get_or_init(|| {
+            let eng = VkGqaAttn::open().ok();
+            GlobalVkState {
+                mixed_gqa16: eng.as_ref().is_some_and(|e| e.mixed_gqa16),
+                eng: UnsafeCell::new(eng),
+                sync_lock: Mutex::new(()),
+                slot_ok: [AtomicBool::new(false), AtomicBool::new(false)],
+            }
         })
+    }
+
+    /// Resolve the actual pipeline for cache identity only when explicitly requested.
+    pub fn mixed_gqa16_active() -> bool {
+        std::env::var("OXE_VK_ATTN_F16").as_deref() == Ok("1")
+            && super::VkAttnMode::from_env() != super::VkAttnMode::Off
+            && global_state().mixed_gqa16
     }
 
     /// Evict cached host zero-copy imports and persistent split-Q8 KV staging buffers overlapping
@@ -15731,6 +15741,10 @@ mod imp {
     /// This backend is unavailable and never dereferences the supplied pointers.
     pub unsafe fn evict_host_range(_start_addr: usize, _end_addr: usize) {}
 
+    pub fn mixed_gqa16_active() -> bool {
+        false
+    }
+
     pub fn verify_zerocopy_active() -> bool {
         false
     }
@@ -16040,9 +16054,10 @@ mod imp {
 }
 
 pub use imp::{
-    evict_host_range, mt_copy_out, mt_copy_out_heads, mt_prepare, mt_prepare_head_range,
-    mt_slot_ok, mt_stage_f16_vt, mt_stage_f16_vt_heads, mt_stage_q8, mt_stage_q8_heads, mt_submit,
-    mt_verify_merge_f16_vt, mt_verify_merge_q8, mt_verify_prepare, mt_verify_stage_kv_f16_vt,
-    mt_verify_stage_kv_q8, mt_verify_stage_q_head, mt_verify_submit_and_wait, mt_wait,
-    try_run_f16_vt, try_run_q8, verify_zerocopy_active, VkAttnPending, VkGqaAttn,
+    evict_host_range, mixed_gqa16_active, mt_copy_out, mt_copy_out_heads, mt_prepare,
+    mt_prepare_head_range, mt_slot_ok, mt_stage_f16_vt, mt_stage_f16_vt_heads, mt_stage_q8,
+    mt_stage_q8_heads, mt_submit, mt_verify_merge_f16_vt, mt_verify_merge_q8, mt_verify_prepare,
+    mt_verify_stage_kv_f16_vt, mt_verify_stage_kv_q8, mt_verify_stage_q_head,
+    mt_verify_submit_and_wait, mt_wait, try_run_f16_vt, try_run_q8, verify_zerocopy_active,
+    VkAttnPending, VkGqaAttn,
 };
