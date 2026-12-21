@@ -3193,7 +3193,7 @@ impl VqStore {
 
         let mut order = std::mem::take(&mut self.order);
         order.clear();
-        order.extend(0..count);
+        order.extend((0..count).filter(|&i| weights[i] != 0.));
         order.sort_unstable_by_key(|&i| group[i]);
         let res = (|| -> Result<()> {
             let mut jobs = [VqJob::EMPTY; 64];
@@ -3255,6 +3255,9 @@ impl VqStore {
                 let mut rotated = [0.0f32; NANO.latent];
                 let first = (batch * 8 + token) * routes;
                 for (rank, &weight) in weights[first..][..routes].iter().enumerate() {
+                    if weight == 0. {
+                        continue;
+                    }
                     let row = &self.outputs[(first + rank) * NANO.latent..][..NANO.latent];
                     for (a, v) in rotated.iter_mut().zip(row) {
                         *a += weight * v;

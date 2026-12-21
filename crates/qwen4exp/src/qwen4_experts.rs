@@ -10839,7 +10839,50 @@ unsafe extern "C" fn expert_cb(call: *const FgExpertCall, ud: *mut c_void) {
     }
 }
 
+pub use kernels_sys::adaptive::Governor;
+
+unsafe extern "C" fn prune_union(
+    ids: *mut i32,
+    weights: *mut f32,
+    lanes: c_int,
+    layer: c_int,
+    budget: c_int,
+) -> bool {
+    if !(1..=16).contains(&lanes) || !(24..=36).contains(&budget) {
+        return false;
+    }
+    let n = lanes as usize * 8;
+    // SAFETY: worker zero has joined all router writers. The two disjoint
+    // contiguous views contain eight entries per active Qwen4 lane.
+    let (ids, weights) = unsafe {
+        (
+            std::slice::from_raw_parts_mut(ids, n),
+            std::slice::from_raw_parts_mut(weights, n),
+        )
+    };
+    let mut tmp = [0usize; 128];
+    for (dst, &id) in tmp.iter_mut().zip(ids.iter()) {
+        *dst = id as usize;
+    }
+    if !kernels_sys::adaptive::prune::<256, 8>(
+        &mut tmp[..n],
+        weights,
+        layer as usize,
+        budget as usize,
+        |_| false,
+    ) {
+        return false;
+    }
+    for (id, &w) in ids.iter_mut().zip(weights.iter()).skip(8) {
+        if w == 0. {
+            *id = -1;
+        }
+    }
+    true
+}
+
 kernel_decls! {
+    fn fg_ctx_set_union(c:*mut crate::graph::FgCtx,budget:c_int,run:unsafe extern "C" fn(*mut i32,*mut f32,c_int,c_int,c_int)->bool)->bool;
     fn fg_ctx_set_verify_relax(
         c: *mut crate::graph::FgCtx,
         delta: f32,
@@ -10941,6 +10984,12 @@ impl crate::graph::GraphCtx {
     pub fn verify_cand_val(&self, lane: usize) -> f32 {
         // SAFETY: `self.c` is valid for the lifetime of `GraphCtx`.
         unsafe { fg_ctx_verify_cand_val(self.c, lane as c_int) }
+    }
+
+    /// Set the next greedy verification budget and report whether the previous round pruned.
+    pub fn set_union_budget(&mut self, budget: usize) -> bool {
+        // SAFETY: exclusive access between graph calls, static callback.
+        unsafe { fg_ctx_set_union(self.c, budget.min(36) as c_int, prune_union) }
     }
 
     /// Configure Lever B dynamic MoE expert weight-threshold pruning for decode/verify (`nt <= 16` ONLY).

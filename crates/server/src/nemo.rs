@@ -148,6 +148,7 @@ pub struct Nano {
     max_depth: usize,
     depth: usize,
     inner: nemoexp::Engine,
+    scope: Option<crate::workspace_sam::WorkspaceSamScope>,
     sam: SuffixAutomaton,
     logits: Vec<f32>,
 }
@@ -184,6 +185,7 @@ impl Nano {
             max_depth: 3,
             depth: 3,
             inner,
+            scope: None,
             sam: SuffixAutomaton::new(),
             episodes: Episodes::new(true),
             logits: vec![],
@@ -249,6 +251,7 @@ impl Nano {
                 cpus,
             )
             .map_err(EngineError)?,
+            scope: None,
             sam: SuffixAutomaton::new(),
             episodes: Episodes::new(
                 max_depth > 0 && episodic_draft_mode_from_env() != EpisodicDraftMode::Off,
@@ -264,6 +267,25 @@ impl Nano {
             || copy_proposal(&self.sam, token, self.depth),
             <[u32]>::to_vec,
         );
+        // Only propose IDs. The burst verifier still owns every committed row.
+        if proposal.is_none() && draft.is_empty() && self.depth >= 3 {
+            if let Some(scope) = &self.scope {
+                let mut tail = [0; crate::workspace_sam::SAM_QUERY_WINDOW];
+                let history = self.sam.tokens();
+                let suffix = &history[history.len().saturating_sub(tail.len() - 1)..];
+                tail[..suffix.len()].copy_from_slice(suffix);
+                tail[suffix.len()] = token;
+                if !scope.try_draft_min_avail(
+                    &tail[..=suffix.len()],
+                    6,
+                    3,
+                    self.depth.min(nemoexp::MAX_VERIFY_ROWS - 1),
+                    &mut draft,
+                ) {
+                    draft.clear();
+                }
+            }
+        }
         let episodic = draft.is_empty() && self.episodes.memory.is_enabled();
         if episodic {
             draft = self.episodes.chain(
@@ -318,6 +340,10 @@ enum Point {
     Packed(crate::cache::Frame, usize, bool),
 }
 impl Engine for Nano {
+    fn set_sam_scope(&mut self, scope: Option<crate::workspace_sam::WorkspaceSamScope>) {
+        self.scope = scope;
+    }
+
     type Snapshot = NanoPoint;
     #[cfg(feature = "npu-prefill")]
     fn set_distill_mode(&mut self, mode: crate::engine::FastMode) {
@@ -334,10 +360,13 @@ impl Engine for Nano {
         Ok(())
     }
     fn set_fast_mode(&mut self, _mode: FastMode) {
+        self.inner.set_adaptive_verify(false);
         self.inner.set_fast_sigma_decode(false);
         self.inner.set_fast_stq_decode(false);
     }
     fn set_decode_mode(&mut self, mode: FastMode) {
+        self.inner
+            .set_adaptive_verify(mode.is_fast() && !mode.is_turbo());
         self.inner
             .set_fast_sigma_decode(mode.is_fast() && !mode.is_turbo() && !self.stq_loaded);
         self.inner
@@ -879,6 +908,34 @@ fn compiler_oracle_linear_rows_are_bit_exact_on_rejection() {
     nano.spec_rewind(1).unwrap();
     assert_eq!(nano.inner.tokens(), [1, 2, 3, 7]);
     assert_eq!(nano.sam.tokens(), nano.inner.tokens());
+}
+
+#[test]
+fn repo_copy_is_scoped_and_verified() {
+    use crate::workspace_sam::*;
+    let store = std::sync::Arc::new(WorkspaceSamStore::new());
+    let key = WorkspaceSamKey::new(1, "edit");
+    store.observe_repo(&key, &[1, 2, 3, 4, 5, 6, 0, 0, 9, 8, 7, 6, 5, 4, 3, 2]);
+    let mut nano = Nano::fixture(nemoexp::mini_engine());
+    nano.max_depth = 7;
+    nano.spec_set_depth(7);
+    nano.prefill(&[1, 2, 3, 4, 5]).unwrap();
+    let other = WorkspaceSamScope::new(WorkspaceSamKey::new(2, "edit"), store.clone());
+    assert!(!other.try_draft(&[1, 2, 3, 4, 5, 6], 6, 7, &mut Vec::new()));
+    nano.set_sam_scope(Some(WorkspaceSamScope::new(key, store)));
+    let (extra, rows) = nano.decode_spec(6).unwrap().unwrap();
+    assert_eq!(extra, [0, 0]);
+    assert_eq!(nano.spec_counters(), (7, 2));
+    let mut plain = nemoexp::mini_engine();
+    plain.prefill(&[1, 2, 3, 4, 5]).unwrap();
+    assert_eq!(rows.len(), 3);
+    for (row, t) in rows.iter().zip([6, 0, 0]) {
+        let expected = plain.decode(t).unwrap();
+        assert!(row
+            .iter()
+            .map(|x| x.to_bits())
+            .eq(expected.iter().map(|x| x.to_bits())));
+    }
 }
 
 #[test]

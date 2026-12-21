@@ -21,6 +21,7 @@ tempfile = "3"
 oxe-mesh = { path = "../oxe-mesh" }
 gguf = { path = "../gguf" }
 int8-gemm = { path = "../int8-gemm" }
+kernels-sys = { path = "../kernels-sys" }
 sched = { path = "../sched" }
 serde = { version = "1", features = ["derive"] }
 serde_json.workspace = true

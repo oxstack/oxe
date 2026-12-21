@@ -497,6 +497,52 @@ pub fn read_cpu_tree(root: &Path) -> std::io::Result<Vec<CpuData>> {
     Ok(out)
 }
 
+/// Only change automatic teams on full homogeneous Linux masks.
+pub fn quiet_decode_pool(width: usize) -> Option<Vec<usize>> {
+    if !cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+        return None;
+    }
+    let allowed = crate::online_allowed_cpus();
+    let data = read_cpu_tree(Path::new("/sys/devices/system/cpu")).ok()?;
+    let placed = select_with_stride(
+        &data,
+        None,
+        Some(&allowed),
+        allowed.len(),
+        cluster_stride_enabled(),
+    )
+    .ok()?;
+    if data.iter().filter(|c| c.online).count() != allowed.len()
+        || placed.cpus.len() != allowed.len()
+    {
+        return None;
+    }
+    quiet_team(
+        placed.cpus,
+        width,
+        std::env::var("OXE_CPU_AVOID_IRQ0").ok().as_deref(),
+        std::env::var("OXE_ALLOW_CPU0").ok().as_deref(),
+    )
+}
+
+fn quiet_team(
+    mut cpus: Vec<usize>,
+    width: usize,
+    avoid: Option<&str>,
+    allow: Option<&str>,
+) -> Option<Vec<usize>> {
+    if !matches!(cpus.len(), 8 | 12)
+        || !cpus.contains(&0)
+        || avoid == Some("off")
+        || allow == Some("1")
+    {
+        return None;
+    }
+    cpus.retain(|&cpu| cpu != 0);
+    cpus.truncate(width);
+    Some(cpus)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -664,5 +710,24 @@ mod tests {
         assert_eq!(cluster_strided_cpus_from(&root, &all12, false), all12);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+    #[test]
+    fn quiet_cluster_teams() {
+        for (n, width) in [(8, 7), (12, 9), (12, 11)] {
+            let order: Vec<_> = (0..4).flat_map(|i| (i..n).step_by(4)).collect();
+            let data: Vec<_> = (0..n)
+                .map(|id| CpuData {
+                    id,
+                    online: true,
+                    capacity: Some(1024),
+                    l2_cluster: Some(id / 4 * 4),
+                })
+                .collect();
+            let placed = select_with_stride(&data, None, None, n, true).unwrap();
+            let team = quiet_team(placed.cpus, width, None, None).unwrap();
+            assert_eq!(team, order[1..=width]);
+            assert!(quiet_team(order.clone(), width, Some("off"), None).is_none());
+            assert!(quiet_team(order, width, None, Some("1")).is_none());
+        }
     }
 }

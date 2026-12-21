@@ -1881,6 +1881,13 @@ impl GraphCtx {
         }
     }
 
+    /// Use the server's validated compute mask, including on peer contexts.
+    pub fn set_executor_cpus(&mut self, cpus: &[usize]) {
+        if let Some(cache) = &mut self._ex_pool {
+            cache.cpus = cpus.to_vec();
+        }
+    }
+
     /// Configured persistent team, including the calling thread.
     pub fn executor_cpus(&self) -> &[usize] {
         self._ex_pool.as_ref().map_or(&[], |cache| &cache.cpus)
