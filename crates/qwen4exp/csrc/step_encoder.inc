@@ -554,8 +554,11 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             unsigned cols=rows==6 ? 6 : std::min(group,4u);
             static constexpr StepOp hc[]={StepOp::step_hc_1,StepOp::step_hc_2,StepOp::step_hc_3,StepOp::step_hc_4,StepOp::step_hc_6};
             stage(HyperDown);
-            start(hc[cols==6 ? 4 : cols-1],{weight(down),weight(inject ? inject : down),norm,low,inj});
-            bytes(5,&rows,4); send(inject ? 130 : 128,(rows+cols-1)/cols,64);
+            // For wide batches, one row per SIMD group trades repeated
+            // cached weights for more groups and fewer live accumulators.
+            unsigned downCols=stepTilesEnabled() && (rows==5 || rows>=9) ? 1 : cols;
+            start(hc[downCols==6 ? 4 : downCols-1],{weight(down),weight(inject ? inject : down),norm,low,inj});
+            bytes(5,&rows,4); send(inject ? 130 : 128,(rows+downCols-1)/downCols,64);
             static constexpr StepOp upMix[]={StepOp::step_raise_1,StepOp::step_raise_2,StepOp::step_raise_3,StepOp::step_raise_4,StepOp::step_raise_6};
             stage(HyperRaise);
             start(upMix[cols==6 ? 4 : cols-1],{weight(raise),low,norm,mixed});
@@ -742,10 +745,18 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
                 unsigned indexing[]={base,unsigned(in.parents!=nullptr)};
                 start(StepOp::step_indices,{out,pk,proj,scores,paths,in.parents ? Arg(l.pools) : pk});
                 bytes(6,indexing,8); send(rows,1,256);
-                unsigned shape[]={2052,16,8,0};
                 stage(Attention);
-                start(StepOp::qsa,{v,kc,vc,proj,norm}); bytes(5,shape,16); send(2,rows);
-                start(StepOp::qsa_gate,{norm,wide}); flat(rows*4096);
+                if(stepTilesEnabled()) {
+                    // The head runs after all layers. Borrow its scratch for
+                    // 2 KV heads x 260 fragments x 64 floats per token.
+                    start(StepOp::step_qk,{v,kc,proj,logits});
+                    send(4*((std::min(base+rows,2051u)+31)/32),2*rows);
+                    start(StepOp::step_pv,{logits,vc,proj,wide,norm}); send(8,2*rows);
+                } else {
+                    unsigned shape[]={2052,16,8,0};
+                    start(StepOp::qsa,{v,kc,vc,proj,norm}); bytes(5,shape,16); send(2,rows);
+                    start(StepOp::qsa_gate,{norm,wide}); flat(rows*4096);
+                }
             }
             stage(Output);
             dense(a.proj,norm,out);

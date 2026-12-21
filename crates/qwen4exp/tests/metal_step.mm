@@ -40,7 +40,8 @@ static void check_step_policy() {
 int main(int argc,char **argv) {
     check_step_policy();
     bool full=argc==2 && !strcmp(argv[1],"--full-head");
-    for(bool routed:{false,true}) @autoreleasepool {
+    for(unsigned mode:{0u,1u,2u}) @autoreleasepool {
+        bool routed=mode==1, tilesEnabled=mode==2;
         const char *src=
 #include "step_source.h"
         R"metal(
@@ -73,7 +74,8 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
         auto dev=MTLCreateSystemDefaultDevice();
         auto queue=[dev newCommandQueue];
         auto opt=[MTLCompileOptions new];
-        opt.preprocessorMacros=routed ? @{@"QWEN_ROUTED": @1} : @{@"QWEN_SLAB_PREFILL": @1};
+        opt.preprocessorMacros=routed ? @{@"QWEN_ROUTED": @1} :
+            tilesEnabled ? @{@"QWEN_STEP_TILES": @1} : @{@"QWEN_SLAB_PREFILL": @1};
         opt.mathMode=MTLMathModeSafe;
         opt.mathFloatingPointFunctions=MTLMathFloatingPointFunctionsPrecise;
         NSError *err=nil;
@@ -86,6 +88,52 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
             assert(b);
             return b;
         };
+        // Compare the split and original online softmax, including the
+        // last partially populated key tile and non-contiguous tree masks.
+        {
+            constexpr unsigned counts[]={1,31,32,33,129,160,511,1024,2048,2051};
+            constexpr unsigned rows=std::size(counts), n=rows*4096;
+            auto query=buffer(n), mask=buffer(rows*2052), ref=buffer(n), out=buffer(n);
+            auto gate=buffer(n*2);
+            auto k=buffer(2051*16*34/4), v=buffer(2051*16*34/4), tiles=buffer(rows*2*260*64);
+            std::mt19937 random(701);
+            for(unsigned i=0;i<n;++i)
+                static_cast<float *>(query.contents)[i]=float(int(random()%201)-100)/57.f;
+            for(unsigned i=0;i<2*n;++i)
+                static_cast<float *>(gate.contents)[i]=float(int(random()%201)-100)/17.f;
+            for(Buffer b:{k,v}) for(unsigned i=0;i<2051*16;++i) {
+                auto block=static_cast<int8_t *>(b.contents)+34*i;
+                __fp16 scale=float(random()%100)/4096.f;
+                memcpy(block,&scale,2);
+                for(unsigned j=2;j<34;++j) block[j]=int(random()%255)-127;
+            }
+            for(unsigned t=0;t<rows;++t) {
+                auto m=static_cast<unsigned *>(mask.contents)+t*2052;
+                m[0]=counts[t];
+                for(unsigned j=0;j<counts[t];++j) m[1+j]=(j*17+t)%2051;
+            }
+            auto cmd=[queue commandBuffer];
+            auto enc=[cmd computeCommandEncoder];
+            auto launch=[&](NSString *name,std::initializer_list<Buffer> args,unsigned x,unsigned y) {
+                auto pipe=[dev newComputePipelineStateWithFunction:[lib newFunctionWithName:name] error:nil];
+                assert(pipe);
+                [enc setComputePipelineState:pipe];
+                unsigned i=0;
+                for(auto b:args) [enc setBuffer:b offset:0 atIndex:i++];
+                unsigned shape[]={2052,16,8,0};
+                if([name isEqualToString:@"qsa"]) [enc setBytes:shape length:16 atIndex:i];
+                [enc dispatchThreadgroups:MTLSizeMake(x,y,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+            };
+            launch(@"qsa",{query,k,v,mask,ref},2,rows);
+            launch(@"qsa_gate",{ref,gate},n/32,1);
+            launch(@"step_qk",{query,k,mask,tiles},260,2*rows);
+            launch(@"step_pv",{tiles,v,mask,gate,out},8,2*rows);
+            [enc endEncoding];
+            [cmd commit];
+            [cmd waitUntilCompleted];
+            assert(cmd.status==MTLCommandBufferStatusCompleted);
+            assert(!memcmp(ref.contents,out.contents,n*4));
+        }
         // Compare fused current-row reconstruction against a second
         // dispatch reading the actual Q8 blocks, including a zero block.
         {
@@ -867,9 +915,10 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
             [enc dispatchThreadgroups:MTLSizeMake(2*rows,1,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
             bind(@"hc_inject",{gate,streams,injRef});
             [enc dispatchThreadgroups:MTLSizeMake(4,rows,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
-            bind([NSString stringWithFormat:@"step_hc_%u",fusedWidth],{hc,gate,streams,expected,inject});
+            unsigned downWidth=tilesEnabled && (rows==5 || rows>=9) ? 1 : fusedWidth;
+            bind([NSString stringWithFormat:@"step_hc_%u",downWidth],{hc,gate,streams,expected,inject});
             [enc setBytes:&rows length:4 atIndex:5];
-            [enc dispatchThreadgroups:MTLSizeMake(130,fusedTiles,1) threadsPerThreadgroup:MTLSizeMake(64,1,1)];
+            [enc dispatchThreadgroups:MTLSizeMake(130,(rows+downWidth-1)/downWidth,1) threadsPerThreadgroup:MTLSizeMake(64,1,1)];
             unsigned upShape[]={256,8192,rows,0};
             bind([NSString stringWithFormat:@"step_mm8_%u",width],{hc,y,wide});
             [enc setBytes:upShape length:16 atIndex:3];
