@@ -3,7 +3,7 @@
 struct StageTimer {
     bool enabled, ok = true, started = false;
     unsigned last = 0;
-    static constexpr unsigned capacity = 40;
+    static constexpr unsigned capacity = 52;
     double ms[capacity] = {};
     unsigned calls[capacity] = {};
 

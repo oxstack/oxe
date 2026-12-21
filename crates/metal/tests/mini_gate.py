@@ -28,6 +28,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("checkpoint")
     parser.add_argument("binary")
+    parser.add_argument("--minimum", type=float, default=185,
+                        help="required effective GB/s at every timed point")
     args = parser.parse_args()
     print("layer down T unique ms GB/s")
     passed = True
@@ -35,7 +37,7 @@ if __name__ == "__main__":
         for rows in range(1, 17):
             timed = rows in (1, 2, 4, 8, 16)
             speed = measure(args.binary, args.checkpoint, layer, rows, 3 if timed else 1)
-            if timed and speed < 140:
+            if timed and speed < args.minimum:
                 passed = False
     if not passed:
-        raise SystemExit("NO-GO: routed bandwidth below 140 GB/s")
+        raise SystemExit(f"NO-GO: routed bandwidth below {args.minimum:g} GB/s")

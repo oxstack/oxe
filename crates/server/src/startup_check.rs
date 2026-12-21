@@ -430,6 +430,7 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_GDN_WY_CHUNK", Kind::Word(&["32", "64"])),
     ("OXE_GDN_PAIRED_GRAM", Kind::Bool01),
     ("OXE_NPU_RESIDENT_MOE", Kind::Bool01),
+    ("OXE_NPU_TRIPLE_MOE", Kind::Bool01),
     ("OXE_QWEN4_OXQ2H_SKIP_R4", Kind::Word(&["auto", "0", "1"])),
     (
         "OXE_QWEN4_OXQ2H",

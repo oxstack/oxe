@@ -182,8 +182,12 @@ entry oxe_w4_rms4
 finish oxe_w4_rms4
 
 // gate, up, packed output, width, tile. Pipeline two exp4 groups.
-.macro gate_pack name,mat,table=0
+.macro gate_pack name,mat,table=0,paired=0
 entry \name
+.if \paired
+    mov x17,x5
+    mov x8,x6
+.endif
     poly_init
     mov x10,x0
     mov x11,x1
@@ -255,7 +259,7 @@ entry \name
     movi v27.4s,#0x40,lsl #16
     movi v29.4s,#0x4b,lsl #24
     orr v29.4s,#0x40,lsl #16
-    pack_q8k 1,\table
+    pack_q8k 1,\table,\paired
 8:
     add x1,x1,#292
 .endif
@@ -270,6 +274,9 @@ finish \name
 .endm
 gate_pack oxe_w4_gate,0
 gate_pack oxe_w4_gate4,1
+#ifdef __linux__
+gate_pack oxe_cpm5_gate_pair,0,0,1
+#endif
 
 // x0 input, x1 destination, x2 cos/sin, x3 rotated width,
 // x4 optional f32 mirror (Q). NeoX contracts the second product only.

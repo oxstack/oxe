@@ -88,23 +88,21 @@ kernel void bucket_rows(device Route *routes, device const uint *starts, device 
 
 kernel void grouped_pair(device const uchar *gate, device const uchar *up, device const float *x,
                            device float *y, device const uint *starts, device const uint *tiles,
-                           device const uint *tokens, constant uint &rows, device float *other,
+                           device const uint *tokens, constant uint &rows,
                            uint2 tile [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
     if (tile.y>=starts[160]) return;
     uint offset = (tiles[tile.y]&255)*512*8*144;
-    // Pair gate and up projections in one dispatch.
+    // Each half loads 32 channels from a separate expert matrix.
     threadgroup PanelScalar a[2048], b[2048];
-    bool second = tile.x>=8;
-    device const uchar *w = (second ? up : gate)+offset;
-    device float *dest = second ? other : y;
+    device const uchar *w = (tid>=64 ? up : gate)+offset;
     uint input = tokens[tile.y*64+tid/2];
     uint4 shape(4,2048,512,rows);
-    uint2 pos(tile.x%8,tile.y);
+    constexpr uint bytes=512*8*144;
     switch (tiles[tile.y]>>8) {
-        case 1: matrix_tile<1>(w,x,dest,shape,pos,tid,input,a,b); break;
-        case 2: matrix_tile<2>(w,x,dest,shape,pos,tid,input,a,b); break;
-        case 3: matrix_tile<3>(w,x,dest,shape,pos,tid,input,a,b); break;
-        default: matrix_tile(w,x,dest,shape,pos,tid,input,a,b);
+        case 1: matrix_tile<1,bytes>(w,x,y,shape,tile,tid,input,a,b); break;
+        case 2: matrix_tile<2,bytes>(w,x,y,shape,tile,tid,input,a,b); break;
+        case 3: matrix_tile<3,bytes>(w,x,y,shape,tile,tid,input,a,b); break;
+        default: matrix_tile<4,bytes>(w,x,y,shape,tile,tid,input,a,b);
     }
 }
 

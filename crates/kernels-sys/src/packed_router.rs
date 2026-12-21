@@ -18,7 +18,7 @@ fn reference(w: &[f32], x: &[f32]) -> f32 {
 }
 
 pub struct PackedF32Router {
-    high: Box<[u16]>,
+    high: std::sync::Arc<Vec<u16>>,
     escapes: Vec<(usize, Box<[f32]>)>,
     k: usize,
 }
@@ -47,7 +47,7 @@ impl PackedF32Router {
             }
         }
         let packed = Self {
-            high: w.iter().map(|v| (v.to_bits() >> 16) as u16).collect(),
+            high: std::sync::Arc::new(w.iter().map(|v| (v.to_bits() >> 16) as u16).collect()),
             escapes,
             k,
         };
@@ -66,6 +66,11 @@ impl PackedF32Router {
             }
         }
         Some(packed)
+    }
+
+    /// Share with ordered prefill only if high words alone reconstruct every row.
+    pub fn exact_high_words(&self) -> Option<std::sync::Arc<Vec<u16>>> {
+        self.escapes.is_empty().then(|| self.high.clone())
     }
 
     pub fn bytes(&self) -> usize {
@@ -145,8 +150,13 @@ mod tests {
             .map(|i| f32::from_bits(((i as f32 - 4000.) / 137.).to_bits() & 0xffff0000))
             .collect();
         w[0] = -0.;
+        let exact = PackedF32Router::pack(&w, 256).unwrap();
+        let high = exact.exact_high_words().unwrap();
+        assert!(std::sync::Arc::ptr_eq(&high, &exact.high));
+        assert_eq!(high[0], 0x8000);
         w[258] = f32::from_bits(1);
         let packed = PackedF32Router::pack(&w, 256).unwrap();
+        assert!(packed.exact_high_words().is_none());
         for (i, row) in w.as_chunks::<256>().0.iter().enumerate() {
             assert!(packed
                 .decode(i)
