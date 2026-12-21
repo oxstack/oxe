@@ -6336,3 +6336,18 @@ void oxn_q4k_worker(void *ctx, uint32_t tid, uint32_t nw) {
         }
     }
 }
+
+/* One signed 24-bit partial per row and column, no scale or half conversion. */
+void oxn_hvx_w8a8_cert_worker(void *ctx, uint32_t tid, uint32_t nw) {
+    uint8_t *v = ctx;
+    HVX_Vector *p = (HVX_Vector *)(v + 4096);
+    HVX_Vector *y = (HVX_Vector *)(v + 10240);
+    for (uint32_t i = tid; i < 16; i += nw) {
+        HVX_Vector a, b, c, d;
+        hvx_w8a8_unpack_3pass_4rows(p[i], p[16+i], p[32+i], &a, &b, &c, &d);
+        y[i*4] = a;
+        y[i*4+1] = b;
+        y[i*4+2] = c;
+        y[i*4+3] = d;
+    }
+}

@@ -141,6 +141,7 @@ impl HmxRuntime {
                 | oxn::CAP_DSA
                 | oxn::CAP_DSA_STREAM
                 | oxn::CAP_VTCM_DRAFT
+                | oxn::CAP_CERT_INT
                 | oxn::CAP_NEMO_MXFP4_MOE
                 | oxn::CAP_NEMO_GDP,
         )
@@ -757,6 +758,18 @@ impl Slot {
 #[derive(Clone, Copy)]
 pub(crate) struct Layer<'a>(pub &'a Slot, pub usize);
 impl Layer<'_> {
+    pub(crate) fn integer_tiles(self, input: &[u8], out: &mut [i32]) -> bool {
+        self.0.submit.project(Priority::Normal, move || {
+            let Ok(mut rt) = self.0.runtime.lock() else {
+                return false;
+            };
+            let ctx = &mut rt.ctx;
+            self.0
+                .submit
+                .install(move || ctx.certified_tiles(input, out).is_ok())
+        })
+    }
+
     pub fn for_dsa(self, s: Shape, end: usize, m: usize) -> Option<Self> {
         let fits = end <= oxn::DSA_MAX_N as usize
             || (self.0.dsa_stream

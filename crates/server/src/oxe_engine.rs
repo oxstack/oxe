@@ -660,6 +660,14 @@ impl OxeEngine {
                     } else {
                         1
                     };
+                #[cfg(feature = "npu-device")]
+                let batch_lanes = if plan.desc.arch == "minicpm5_moe"
+                    && std::env::var_os("OXE_CPM5_VTCM_DRAFT").is_some()
+                {
+                    batch_lanes.max(5)
+                } else {
+                    batch_lanes
+                };
                 if batch_lanes > 1 {
                     let eng = Core::with_batch_rows(
                         plan,
@@ -678,6 +686,24 @@ impl OxeEngine {
                     (Core::new(plan, ws, cfg)?, None, None, None, None)
                 }
             }
+        };
+        #[cfg(feature = "npu-device")]
+        let eng = {
+            let mut core = eng;
+            if mtp.is_none()
+                && dspark.is_none()
+                && dflash2.is_none()
+                && nanbeige_spec.is_none()
+                && plan.desc.arch == "minicpm5_moe"
+            {
+                if let Some(path) = std::env::var_os("OXE_CPM5_VTCM_DRAFT") {
+                    match core.enable_cpm5_draft(Path::new(&path)) {
+                        Ok(()) => depth = 4,
+                        Err(_) => eprintln!("OXVD02 unavailable, continuing with target decoding"),
+                    }
+                }
+            }
+            core
         };
         if let Some(d) = &mut dspark {
             d.set_indent_table(indent_table.clone());
@@ -3948,6 +3974,22 @@ impl Engine for OxeEngine {
             && self.dflash2.is_none()
             && self.nanbeige_spec.is_none()
         {
+            #[cfg(feature = "npu-device")]
+            if self.mtp_max_depth > 0
+                && (token as usize) < self.n_vocab
+                && self.eng.pos() < self.eng.n_ctx
+            {
+                self.ensure_verify()?;
+                let _head = self.eng.argmax_head_scope();
+                let pos = self.eng.pos();
+                if let Some(g) = self.eng.cpm5_greedy(&self.pool, token) {
+                    self.ws_last_step = Some((pos, g.len()));
+                    let accepted = g[..g.len() - 1].to_vec();
+                    self.observe_sam_scope(&[token]);
+                    self.observe_sam_scope(&accepted);
+                    return Ok(Some((accepted, g)));
+                }
+            }
             return Ok(None);
         }
         if token as usize >= self.n_vocab {
@@ -4100,6 +4142,8 @@ impl Engine for OxeEngine {
         self.spec_fallback.clone()
     }
     fn spec_set_depth(&mut self, depth: usize) {
+        #[cfg(feature = "npu-device")]
+        self.eng.set_cpm5_depth(depth);
         if let Some(d) = &mut self.dspark {
             d.depth = depth.clamp(1, self.mtp_max_depth.max(1));
         } else if let Some(d) = &mut self.dflash2 {

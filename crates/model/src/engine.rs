@@ -1770,6 +1770,8 @@ pub struct Engine<'a> {
     /// Lever A L1-captured candidate logits `logits[parent(ln)][toks[ln]]` (bit-packed f32, 64 B).
     cand_val: [AtomicU32; MAX_LANES],
     mtp: Option<MtpRt<'a>>,
+    #[cfg(feature = "npu-device")]
+    cpm5_draft: Option<cpm5_vdraft::Draft>,
     hidden_tap: HiddenTap,
     conv_len_all: usize,
     ssm_len_all: usize,
@@ -2843,6 +2845,8 @@ impl<'a> Engine<'a> {
             quest_dirty_from: AtomicUsize::new(usize::MAX),
             cand_val: std::array::from_fn(|_| AtomicU32::new(f32::NEG_INFINITY.to_bits())),
             mtp,
+            #[cfg(feature = "npu-device")]
+            cpm5_draft: None,
             hidden_tap: HiddenTap::empty(d.n_layer, d.n_embd),
             conv_len_all: n_rec * conv_len,
             ssm_len_all: n_rec * ssm_len,
@@ -7073,6 +7077,22 @@ impl<'a> Engine<'a> {
                 } else {
                     for (ln, ts) in tss.iter_mut().enumerate() {
                         self.layer_entry(ts, l, run.toks[ln], ln);
+                    }
+                }
+                // Same residual as hidden_tap.slot(25), already complete in
+                // worker zero's private input. Avoid a prompt-sized tap buffer.
+                #[cfg(feature = "npu-device")]
+                if tid == 0
+                    && l == 26
+                    && !SHARD
+                    && run.multi_slot.is_none()
+                    && run.toks.len() == 1
+                    && !run.mtp
+                {
+                    if let Some(d) = &self.cpm5_draft {
+                        if let Ok(mut port) = d.port.lock() {
+                            port.submit(&tss[0].xin[..self.plan.desc.n_embd]);
+                        }
                     }
                 }
             };
@@ -20167,3 +20187,6 @@ mod w5c_tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 }
+
+#[cfg(any(test, feature = "npu-device"))]
+mod cpm5_vdraft;
