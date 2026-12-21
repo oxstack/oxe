@@ -304,6 +304,36 @@ impl OxeEngine {
         cache_dir: Option<std::path::PathBuf>,
         tight_mini: Option<model::weights::TightMiniCpm5>,
     ) -> std::result::Result<OxeEngine, String> {
+        Self::open_for_server(
+            model,
+            head,
+            cpus,
+            prefill_cpus,
+            ubatch,
+            n_ctx,
+            depth,
+            cache_dir,
+            tight_mini,
+            None,
+        )
+    }
+
+    /// Only the server knows which accelerator will own FastRPC at startup.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_for_server(
+        model: &Path,
+        head: Option<&Path>,
+        cpus: &[usize],
+        prefill_cpus: Option<&[usize]>,
+        ubatch: usize,
+        n_ctx: usize,
+        depth: usize,
+        cache_dir: Option<std::path::PathBuf>,
+        tight_mini: Option<model::weights::TightMiniCpm5>,
+        cpm5_pack: Option<&Path>,
+    ) -> std::result::Result<OxeEngine, String> {
+        #[cfg(not(feature = "npu-device"))]
+        let _ = cpm5_pack;
         // OXE_WEIGHTS / OXE_WEIGHTS_BACKING=file|anon override; otherwise when OXE_THP != 0 and
         // MemAvailable has >= 2 GiB headroom over the weight file, promote to Backing::Anon
         // (chunked copy + MADV_HUGEPAGE -> 2 MiB AnonHugePages); else Backing::File + thp_collapse.
@@ -661,9 +691,7 @@ impl OxeEngine {
                         1
                     };
                 #[cfg(feature = "npu-device")]
-                let batch_lanes = if plan.desc.arch == "minicpm5_moe"
-                    && std::env::var_os("OXE_CPM5_VTCM_DRAFT").is_some()
-                {
+                let batch_lanes = if plan.desc.arch == "minicpm5_moe" && cpm5_pack.is_some() {
                     batch_lanes.max(5)
                 } else {
                     batch_lanes
@@ -696,8 +724,8 @@ impl OxeEngine {
                 && nanbeige_spec.is_none()
                 && plan.desc.arch == "minicpm5_moe"
             {
-                if let Some(path) = std::env::var_os("OXE_CPM5_VTCM_DRAFT") {
-                    match core.enable_cpm5_draft(Path::new(&path)) {
+                if let Some(path) = cpm5_pack {
+                    match core.enable_cpm5_draft(path) {
                         Ok(()) => depth = 4,
                         Err(_) => eprintln!("OXVD02 unavailable, continuing with target decoding"),
                     }
@@ -4229,6 +4257,21 @@ pub fn read_proc_cma_meminfo() -> Option<CmaMemInfo> {
     parse_cma_meminfo(&text)
 }
 
+/// A private drafter would take the process-wide FastRPC owner before
+/// prefill can open it. Reserve that owner even for an unresolved auto probe.
+/// Decide before allocating verify lanes and independently of strict fallback.
+pub fn cpm5_draft_pack<'a>(prefill: Option<&str>, pack: Option<&'a Path>) -> Option<&'a Path> {
+    let pack = pack?;
+    if let Some(mode) = prefill {
+        let backend = mode.split(':').next().unwrap_or_default().trim();
+        if backend.eq_ignore_ascii_case("auto") || backend.eq_ignore_ascii_case("device") {
+            eprintln!("oxe-server: reserving FastRPC for NPU prefill, skipping OXVD02");
+            return None;
+        }
+    }
+    Some(pack)
+}
+
 /// Parse an `OXE_NPU_STRICT`-style boolean value (`1|true|yes|on` -> `true`).
 pub fn parse_npu_strict_val(val: Option<&str>) -> bool {
     matches!(
@@ -4416,6 +4459,19 @@ fn scratch_admission_tracks_writes() {
 #[cfg(test)]
 mod npu_fallback_tests {
     use super::*;
+
+    #[test]
+    fn cpm5_draft_reserves_fastrpc_for_prefill_before_strict_startup() {
+        let pack = Some(Path::new("draft.oxvd"));
+        for mode in ["device", "device:w8", "device:fp16", "auto", "AUTO"] {
+            // A second owner would make strict prefill startup fatal.
+            assert_eq!(cpm5_draft_pack(Some(mode), pack), None, "{mode}");
+        }
+        for mode in [None, Some("emu"), Some("emu:w8"), Some("emu:fp16")] {
+            assert_eq!(cpm5_draft_pack(mode, pack), pack);
+        }
+        assert_eq!(cpm5_draft_pack(None, None), None);
+    }
 
     #[test]
     fn parses_proc_meminfo_cma_exhausted_and_healthy() {
