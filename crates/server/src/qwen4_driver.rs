@@ -15,6 +15,9 @@ pub(crate) trait ChatState {
 pub(crate) trait BatchEngine: Engine {
     type Chat: ChatState + 'static;
     fn continuous_cpu(&self) -> bool;
+    fn continuous_http(&self) -> bool {
+        self.continuous_cpu()
+    }
     fn chat_fits(&self, count: usize, history: usize, shared: usize) -> bool;
     fn fork_chats(&self, count: usize, _limit: usize) -> EngineResult<Vec<Self::Chat>>;
     fn new_chat(&self) -> EngineResult<Self::Chat>;
@@ -95,7 +98,7 @@ pub(super) fn drive<E: BatchEngine>(st: &State<E>, w: &mut Worker<E>) {
         || w.ledger.is_some()
         || (model::engine::pf_group() == 0 && model::engine::pf_group_thresholds().1 != 0);
     while let Some(mut first) = st.batch.pop_pending() {
-        if serial || !supported(&first, ctx) || !w.engine.continuous_cpu() {
+        if serial || !supported(&first, ctx) || !w.engine.continuous_http() {
             first.gp.queue_ms = ms_since(first.queued);
             let result = w.generate(&st.tok, &first.prompt, &first.gp, &mut *first.on_partial);
             let _ = first.done_tx.send(result);
@@ -358,6 +361,71 @@ mod tests {
             h.update(v.to_le_bytes());
         }
         h.finalize().into()
+    }
+
+    #[cfg(all(feature = "flash", target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    #[ignore = "resident Qwen4 with Metal swarm, multi batch and OXE_BATCH_MAX_SEQS=8"]
+    fn metal_swarm_queue() {
+        let model = std::env::var("OXE_MODEL_QWEN4").unwrap();
+        let engine =
+            crate::qwen4_engine::Qwen4Engine::open(std::path::Path::new(&model), 512, 8, 8)
+                .unwrap();
+        assert!(engine.continuous_http());
+        let cfg = Config {
+            model_name: "qwen4".into(),
+            fast_alias: None,
+            model_path: String::new(),
+            chat_opts: Default::default(),
+            fingerprint: "qwen4".into(),
+            slots: false,
+            idle_reprefill: false,
+            engine_status: None,
+        };
+        let tok = Tokenizer::from_gguf(&model).unwrap();
+        let st = Arc::new(State::new(cfg, tok, Worker::new(engine, 64)).unwrap());
+        assert!(st.uses_native_batch() && st.batch.max_seqs() == 8);
+        let mut gp = crate::tests::greedy();
+        gp.n_predict = 16;
+        gp.cache_prompt = false;
+        gp.ignore_eos = true;
+        gp.sampling.repetition_penalty = 1.;
+        gp.spec_depth = Some(0);
+        let request = |st: &Arc<State<_>>, i: usize, gp| {
+            let prompt = (1..=16 + i).map(|t| (t + 100 * i) as u32).collect();
+            run_batched(st, prompt, gp, Instant::now(), |_| true)
+                .unwrap()
+                .tokens
+        };
+        let solo: Vec<_> = (0..8).map(|i| request(&st, i, gp.clone())).collect();
+        assert!(solo.iter().all(|row| row.len() == 16));
+        for width in [1, 4, 8] {
+            st.batch.peak_active.store(0, Ordering::Relaxed);
+            let guard = st.lock_worker();
+            let jobs: Vec<_> = (0..width)
+                .map(|i| {
+                    let st = st.clone();
+                    let gp = gp.clone();
+                    std::thread::spawn(move || request(&st, i, gp))
+                })
+                .collect();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while st.batch.pending_len() != width {
+                assert!(Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+            let start = Instant::now();
+            drop(guard);
+            for (job, expected) in jobs.into_iter().zip(&solo) {
+                assert_eq!(&job.join().unwrap(), expected);
+            }
+            let elapsed = start.elapsed();
+            assert_eq!(st.batch.peak_active.load(Ordering::Relaxed).max(1), width);
+            println!(
+                "queued B={width} exact {:.3} aggregate tok/s including prefill",
+                (16 * width) as f64 / elapsed.as_secs_f64()
+            );
+        }
     }
 
     #[test]

@@ -1655,12 +1655,35 @@ impl ScratchShape {
     }
 }
 
+/// A synchronous target executor borrows the current slot only for one burst.
+/// Positions before `base` are committed. Lane i owns provisional row base+i.
+/// The engine retains the only commit, compact, rollback and snapshot logic.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub struct MiniBurst<'b> {
+    pub tokens: &'b [u32],
+    pub masks: &'b [u32],
+    pub pos_ids: &'b [u32],
+    pub base: usize,
+    pub stride: usize,
+    pub kv: &'b mut [u8],
+    pub logits: &'b mut [f32],
+    pub taps: &'b mut [f32],
+    pub hidden: &'b mut [f32],
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub trait MiniBackend: Send {
+    fn run(&mut self, burst: MiniBurst<'_>) -> Result<(), String>;
+}
+
 #[expect(clippy::vec_box)]
 pub struct Engine<'a> {
     pld: bool,
     peaks: std::sync::Mutex<Option<(usize, [i32; 3])>>,
     governor: adaptive::Governor,
     union_core: usize,
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    mini: Option<std::sync::Mutex<Box<dyn MiniBackend + 'a>>>,
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     ordered_routers: Vec<Option<kernels_sys::ordered::Router>>,
     #[cfg(all(
@@ -2769,6 +2792,8 @@ impl<'a> Engine<'a> {
         };
         let e = Engine {
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            mini: None,
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             ordered_routers: if d.arch != "minicpm5_moe" || !kernels_sys::ordered::routers_enabled()
             {
                 Vec::new()
@@ -3741,6 +3766,11 @@ impl<'a> Engine<'a> {
         self.pf_attn
     }
 
+    #[cfg(all(test, feature = "npu-prefill", target_arch = "aarch64"))]
+    pub(crate) fn set_test_triple_moe(&mut self, enabled: bool) {
+        self.npu_prefill.as_mut().unwrap().triple_moe = enabled;
+    }
+
     /// Override `OXE_DUAL_MICROBATCH` for this engine instance (`None` reads env).
     #[cfg(feature = "npu-prefill")]
     pub fn set_dual_microbatch(&mut self, on: Option<bool>) {
@@ -4270,6 +4300,12 @@ impl<'a> Engine<'a> {
     /// are never weighted (the same invariant `restore_recurrent` relies on), so they are
     /// left as they are. A cold request no longer writes (and makes resident) the whole arena.
     pub fn reset(&self) {
+        #[cfg(feature = "npu-device")]
+        if let Some(d) = &self.cpm5_draft {
+            if let Ok(mut ready) = d.ready.lock() {
+                ready.take();
+            }
+        }
         if self.pld {
             *self.peaks.lock().unwrap() = None;
         }
@@ -4883,6 +4919,10 @@ impl<'a> Engine<'a> {
         // f16: the string of every earlier build (existing prefix stores and session files stay
         // valid); int8 types name themselves (kv=k8|v8|kv8), so no file is read across types
         let mut kv = self.kv_type().state_tag();
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if self.mini.is_some() {
+            kv.push_str(" decode=mini-metal-f16-kt-vt-v1");
+        }
         if d.rope_attn_factor != 1. {
             kv.push_str(&format!(" rope_attn={}", d.rope_attn_factor));
         }
@@ -5234,6 +5274,102 @@ impl<'a> Engine<'a> {
         }
         self.argmax_scopes.fetch_add(1, Relaxed);
         Scope(self.argmax_scopes.clone())
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub fn install_mini_backend(
+        &mut self,
+        backend: Box<dyn MiniBackend + 'a>,
+    ) -> Result<(), String> {
+        let d = &self.plan.desc;
+        let k = 28 * 256 * self.n_ctx;
+        let v = 28 * 256 * self.v_stride;
+        let base = self._kv_arena.base();
+        if self.pos() != 0
+            || self.shared_prefix
+            || self.mtp.is_some()
+            || self.trace.is_some()
+            || d.arch != "minicpm5_moe"
+            || self.kv != KvType::F16
+            || self.n_att != 28
+            || d.n_embd != 2048
+            || d.n_vocab != 130560
+            || !(1..=32768).contains(&self.n_ctx)
+            || !(self.n_ctx..=65536).contains(&self.v_stride)
+            || self.kcache.ptr.cast::<u8>() != base
+            || self.vcache.ptr.cast::<u8>() != base.wrapping_add(k * 2)
+            || !(2 * (k + v)).is_multiple_of(16384)
+            || self.kcache.len != k
+            || self.vcache.len != v
+            || self._kv_arena.len() < 2 * (k + v)
+            || !self.cfg.logits
+            || self.scratch.logits.stride != 130560
+            || self.scratch.hout.stride != 2048
+            || !self.hidden_tap_layers().is_empty()
+                && self.hidden_tap_layers() != [1, 7, 13, 19, 25]
+        {
+            return Err("unsupported MiniCPM5 resident decode layout".into());
+        }
+        self.mini = Some(std::sync::Mutex::new(backend));
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn mini_verify(&self, tokens: &[u32], tree: Option<&fattn::TreeSpec>) -> [u32; MAX_LANES] {
+        let mut backend = self.mini.as_ref().unwrap().lock().unwrap();
+        let n = tokens.len();
+        let mut masks = [0; MAX_LANES];
+        let mut pos_ids = [0; MAX_LANES];
+        let base = self.pos();
+        for (i, m) in masks[..n].iter_mut().enumerate() {
+            pos_ids[i] = (base + tree.map_or(i, |t| t.depth[i] as usize)) as u32;
+            *m = tree.map_or_else(|| u32::MAX >> (31 - i), |t| t.mask32[i]);
+        }
+        let bytes = 2 * (self.kcache.len + self.vcache.len);
+        assert!(self._kv_arena.len() >= bytes && !self.shared_prefix);
+        let stride = self.hidden_tap.stride();
+        assert!(stride == 0 || self.hidden_tap_layers() == [1, 7, 13, 19, 25]);
+        // SAFETY: as for CPU dispatch, no run overlaps this call. Slot swaps
+        // preserve the checked plane layout. All outputs occupy disjoint lanes.
+        let (kv, logits, taps, hidden) = unsafe {
+            (
+                std::slice::from_raw_parts_mut(self._kv_arena.base(), bytes),
+                self.scratch.logits.raw.at(0..n * 130560),
+                &mut (&mut *self.hidden_tap.lane_buf.get())[..n * stride],
+                self.scratch.hout.raw.at(0..n * 2048),
+            )
+        };
+        backend
+            .run(MiniBurst {
+                tokens,
+                masks: &masks[..n],
+                pos_ids: &pos_ids[..n],
+                base,
+                stride: self.v_stride,
+                kv,
+                logits,
+                taps,
+                hidden,
+            })
+            .expect("resident MiniCPM5 command failed");
+        self.last_run_nthreads.store(1, Relaxed);
+        self.last_verify_drop_layer.store(28, Relaxed);
+        let mut out = [u32::MAX; MAX_LANES];
+        for (ln, row) in logits.as_chunks::<130560>().0.iter().enumerate() {
+            assert!(row.iter().all(|v| v.is_finite()));
+            let mut best = (f32::NEG_INFINITY, u32::MAX);
+            let mut second = best;
+            head_top2(row, 0, &mut best, &mut second);
+            out[ln] = best.1;
+            // SAFETY: publish a single worker's top two after completion.
+            unsafe {
+                self.scratch
+                    .argmax
+                    .at(ln, 0..2)
+                    .copy_from_slice(&[best, second]);
+            }
+        }
+        out
     }
 
     /// Lend a fresh KV arena to a synchronous prompt executor.
@@ -6529,6 +6665,10 @@ impl<'a> Engine<'a> {
             self.f32_reference.is_none(),
             "f32 reference uses sequential prefill/step, not quantized verify"
         );
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if self.mini.is_some() {
+            return self.verify_impl(pool, tokens, None, None, false).0;
+        }
         self.verify_rows::<false, _>(pool, tokens, &[], None, true)
     }
 
@@ -6720,16 +6860,11 @@ impl<'a> Engine<'a> {
             self.n_ctx
         );
         self.note_kv(pos + n);
-        if let Some(ref s) = spec {
-            for ln in 0..n {
-                self.rope_init(ln, pos + s.depth[ln] as usize);
-                self.pend_parents[ln].store(s.parents[ln], Relaxed);
-            }
-        } else {
-            for ln in 0..n {
-                self.rope_init(ln, pos + ln);
-                self.pend_parents[ln].store(if ln == 0 { -1 } else { (ln - 1) as i32 }, Relaxed);
-            }
+        for ln in 0..n {
+            self.pend_parents[ln].store(
+                spec.as_ref().map_or(ln as i32 - 1, |s| s.parents[ln]),
+                Relaxed,
+            );
         }
         self.pend[0].store(pos, Relaxed);
         self.pend[1].store(self.cur_slot.load(Relaxed), Relaxed);
@@ -6738,6 +6873,14 @@ impl<'a> Engine<'a> {
         self.reset_cand_vals();
         self.sync_quest_index_if_fast(pos);
         self.head_live.store(u32::MAX, Relaxed);
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if self.mini.is_some() {
+            self.governor.pending.store(false, Relaxed);
+            return (self.mini_verify(tokens, spec.as_ref()), n);
+        }
+        for ln in 0..n {
+            self.rope_init(ln, pos + spec.as_ref().map_or(ln, |s| s.depth[ln] as usize));
+        }
         let union_budget = if !exact_copy && (2..=16).contains(&n) {
             self.governor.budget.load(Relaxed)
         } else {
@@ -6898,6 +7041,12 @@ impl<'a> Engine<'a> {
     /// pos0 + m and the recurrent state is the one after lane m-1 (slot index change). May be
     /// called again with a smaller `m` until the next run (to drop tokens a caller did not use).
     pub fn commit(&self, m: usize) {
+        #[cfg(feature = "npu-device")]
+        if let Some(d) = &self.cpm5_draft {
+            if let Ok(mut ready) = d.ready.lock() {
+                ready.take();
+            }
+        }
         let (pos0, cur0, n, prev) = (
             self.pend[0].load(Relaxed),
             self.pend[1].load(Relaxed),
@@ -7351,7 +7500,6 @@ impl<'a> Engine<'a> {
         if self.plan.desc.arch == "minicpm5_moe"
             && (1..=16).contains(&run.toks.len())
             && !run.mtp
-            && run.multi_slot.is_none()
             && !self.streams_experts()
         {
             // The phase and in-phase barriers share the same wait policy.
@@ -7481,12 +7629,14 @@ impl<'a> Engine<'a> {
                     && l == 26
                     && !SHARD
                     && run.multi_slot.is_none()
-                    && run.toks.len() == 1
+                    && !tss.is_empty()
                     && !run.mtp
                 {
                     if let Some(d) = &self.cpm5_draft {
                         if let Ok(mut port) = d.port.lock() {
-                            port.submit(&tss[0].xin[..self.plan.desc.n_embd]);
+                            port.submit_vtcm_draft_async(
+                                &tss[tss.len() - 1].xin[..self.plan.desc.n_embd],
+                            );
                         }
                     }
                 }
@@ -8834,17 +8984,32 @@ impl<'a> Engine<'a> {
                 ts.qg[rows.start..].as_mut_ptr()
             }
         };
+        self.mv_xn_pair(tss, q, gate, rows.clone(), q_out, gate_out);
+    }
+
+    // Attention Q/gate and dense FFN gate/up share one normalized input.
+    // Keep the two destinations separate until their usual consumers run.
+    fn mv_xn_pair(
+        &self,
+        tss: &mut [ThreadState],
+        q: &WeightRef,
+        gate: &WeightRef,
+        rows: Range<usize>,
+        q_out: impl Fn(usize, &mut ThreadState) -> *mut f32,
+        gate_out: impl Fn(usize, &mut ThreadState) -> *mut f32,
+    ) {
         if tss.len() == 1
             && self.dec_vl & VL_Q6K_ONE != 0
             && self.plan.desc.arch == "minicpm5_moe"
             && self.ws.sidecar.is_none()
             && !rows.is_empty()
             && rows.start.is_multiple_of(8)
-            && rows.end <= 4096
+            && rows.end <= q.rows
+            && (q.rows == 4096 || (q.rows == 8192 && kernels_sys::wave14_range()))
             && [q, gate].iter().all(|w| {
                 w.layout == crate::weights::Layout::Packed(QType::Q4K)
                     && w.k == 2048
-                    && w.rows == 4096
+                    && w.rows == q.rows
                     && w.n_expert == 1
                     && self.only_q8k(w)
             })
@@ -12128,25 +12293,30 @@ impl<'a> Engine<'a> {
         {
             return 1.0;
         }
-        match d.expert_gating {
-            ExpertGating::Softmax => {
-                ops::soft_max(lg, &mut ts.probs, &mut ts.pwp);
-            }
-            ExpertGating::Sigmoid => {
-                ops::sigmoid(lg, &mut ts.probs);
-            }
-        }
-        let sel: &[f32] = if let Some(b_tid) = lt.exp_probs_b {
-            let bias = self.w(b_tid).f32_slice();
-            for i in 0..d.n_expert {
-                ts.pwp[i] = ts.probs[i] + bias[i];
-            }
-            &ts.pwp[..d.n_expert]
-        } else {
-            &ts.probs[..d.n_expert]
-        };
         let k = d.n_expert_used;
-        ops::argsort_top_k(sel, k, &mut ts.ids, &mut ts.iscr);
+        let bias = lt.exp_probs_b.map(|tid| self.w(tid).f32_slice());
+        if !(self.trace.is_none()
+            && matches!(d.expert_gating, ExpertGating::Sigmoid)
+            && kernels_sys::fused::sigmoid_top16(lg, bias, &mut ts.probs, &mut ts.ids[..k]))
+        {
+            match d.expert_gating {
+                ExpertGating::Softmax => {
+                    ops::soft_max(lg, &mut ts.probs, &mut ts.pwp);
+                }
+                ExpertGating::Sigmoid => {
+                    ops::sigmoid(lg, &mut ts.probs);
+                }
+            }
+            let sel: &[f32] = if let Some(bias) = bias {
+                for (i, &b) in bias[..d.n_expert].iter().enumerate() {
+                    ts.pwp[i] = ts.probs[i] + b;
+                }
+                &ts.pwp[..d.n_expert]
+            } else {
+                &ts.probs[..d.n_expert]
+            };
+            ops::argsort_top_k(sel, k, &mut ts.ids, &mut ts.iscr);
+        }
         for j in 0..k {
             ts.w[j] = ts.probs[ts.ids[j] as usize];
         }
@@ -12601,17 +12771,29 @@ impl<'a> Engine<'a> {
         for (i, &(ln, j)) in users.iter().enumerate() {
             od[i] = self.scratch.epart.ptr_at(ln, j * ne);
         }
-        if self.planar_active && tss.len() <= 16 {
+        if let Some((format, gate, up, down)) = self
+            .planar
+            .as_ref()
+            .filter(|_| self.planar_active && tss.len() <= 16)
+            .and_then(|p| p.expert(l, e))
+        {
             if self.cfg.profile {
-                prof_add(&PROF_BYTES, (3 * kernels_sys::oxq3p::MATRIX) as u64);
+                prof_add(
+                    &PROF_BYTES,
+                    (up.len() + down.len() + gate.map_or(0, <[u8]>::len)) as u64,
+                );
             }
             assert!(native && self.is_fast_mode());
-            let [gate, up, down] = self.planar.as_ref().unwrap().expert(l, e);
+            if gate.is_none() {
+                self.mv_lanes(&wg, e, 0..ff_exp, nu, &og[..nu], &xs[..nu], &ag[..nu]);
+            }
             // SAFETY: fixed-size projections, native Q8_K inputs, distinct
             // worker-owned 512-float gate and up rows.
             unsafe {
-                kernels_sys::oxq3p::project(gate, ne, &ag[..nu], &og[..nu]);
-                kernels_sys::oxq3p::project(up, ne, &au[..nu], &ou[..nu]);
+                if let Some(gate) = gate {
+                    kernels_sys::oxq3p::project_format(format, gate, ne, &ag[..nu], &og[..nu]);
+                }
+                kernels_sys::oxq3p::project_format(format, up, ne, &au[..nu], &ou[..nu]);
             }
             let mut ad = [std::ptr::null(); 16];
             for (i, &(ln, _)) in users.iter().enumerate() {
@@ -12626,7 +12808,7 @@ impl<'a> Engine<'a> {
             }
             // SAFETY: freshly packed pairs of Q8_K blocks, separate output slots.
             unsafe {
-                kernels_sys::oxq3p::project(down, ff_exp, &ad[..nu], &od[..nu]);
+                kernels_sys::oxq3p::project_format(format, down, ff_exp, &ad[..nu], &od[..nu]);
             }
             return;
         }
@@ -13781,8 +13963,14 @@ impl<'a> Engine<'a> {
                 }
             }
         }
-        self.mv_xn_lanes(tss, &wg, 0, rows.clone(), |_, ts| ts.g.as_mut_ptr());
-        self.mv_xn_lanes(tss, &wu, 0, rows.clone(), |_, ts| ts.u.as_mut_ptr());
+        self.mv_xn_pair(
+            tss,
+            &wg,
+            &wu,
+            rows.clone(),
+            |_, ts| ts.g.as_mut_ptr(),
+            |_, ts| ts.u.as_mut_ptr(),
+        );
         let at = self.w(f.down).qtype().act();
         let blk = at.bytes(QK_K);
         for (ln, ts) in tss.iter_mut().enumerate() {

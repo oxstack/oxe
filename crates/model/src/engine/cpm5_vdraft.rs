@@ -9,6 +9,38 @@ use oxn::vdraft_v2::Doorbell;
 pub(super) struct Draft {
     pub(super) port: Mutex<Doorbell>,
     pub(super) depth: usize,
+    lookahead: bool,
+    pub(super) ready: Mutex<Option<Prediction>>,
+}
+
+pub(super) struct Prediction {
+    pos: usize,
+    anchor: u32,
+    tokens: [u32; 4],
+}
+
+impl Prediction {
+    fn take_at(slot: &mut Option<Self>, pos: usize, anchor: u32) -> Option<[u32; 4]> {
+        slot.take()
+            .filter(|p| (p.pos, p.anchor) == (pos, anchor))
+            .map(|p| p.tokens)
+    }
+}
+
+#[test]
+fn prediction_is_single_use_even_on_miss() {
+    for (pos, anchor, hit) in [(7, 9, true), (6, 9, false), (7, 8, false)] {
+        let mut slot = Some(Prediction {
+            pos: 7,
+            anchor: 9,
+            tokens: [3; 4],
+        });
+        assert_eq!(
+            Prediction::take_at(&mut slot, pos, anchor),
+            hit.then_some([3; 4])
+        );
+        assert!(Prediction::take_at(&mut slot, 7, 9).is_none());
+    }
 }
 
 #[cfg(feature = "npu-device")]
@@ -59,6 +91,8 @@ impl Engine<'_> {
         self.cpm5_draft = Some(Draft {
             port: Mutex::new(port),
             depth: 4,
+            lookahead: std::env::var("OXE_VDRAFT_ASYNC").as_deref() == Ok("1"),
+            ready: Mutex::new(None),
         });
         Ok(())
     }
@@ -73,12 +107,20 @@ impl Engine<'_> {
         let d = self.cpm5_draft.as_ref()?;
         let pos = self.pos();
         let n = self.speculative_lanes_at(pos + 1, d.depth);
+        let cached = Prediction::take_at(&mut *d.ready.lock().ok()?, pos, token);
         if n == 0 {
             return Some(vec![self.step(pool, token)]);
         }
-        d.port.lock().ok()?.arm(token);
+        if cached.is_none() {
+            d.port.lock().ok()?.arm(token);
+        }
         let first = self.step(pool, token);
-        let proposal = d.port.lock().ok().and_then(|mut p| p.finish());
+        let proposal = cached.or_else(|| {
+            d.port
+                .lock()
+                .ok()
+                .and_then(|mut p| p.collect_vtcm_draft_async())
+        });
         Some(self.verify_cpm5_suffix(pool, pos, first, proposal, n))
     }
 }
@@ -97,7 +139,33 @@ impl Engine<'_> {
         if first != proposal[0] {
             return out;
         }
+        // Reserve one proposal as the predicted bonus. The final verify lane
+        // supplies its predecessor's L25 residual. Always drain before commit.
+        #[cfg(feature = "npu-device")]
+        let lookahead = self.cpm5_draft.as_ref().filter(|d| d.lookahead && n >= 2);
+        #[cfg(feature = "npu-device")]
+        let n = if let Some(d) = lookahead {
+            let lanes = n.min(3);
+            if let Ok(mut port) = d.port.lock() {
+                port.arm(proposal[lanes]);
+            }
+            lanes
+        } else {
+            n
+        };
         let target = self.verify(pool, &proposal[..n]);
+        #[cfg(feature = "npu-device")]
+        let next = lookahead.and_then(|d| {
+            let tokens = d.port.lock().ok()?.collect_vtcm_draft_async()?;
+            Some((
+                d,
+                Prediction {
+                    pos: pos + 1 + n,
+                    anchor: proposal[n],
+                    tokens,
+                },
+            ))
+        });
         let keep = 1 + proposal[1..n]
             .iter()
             .zip(target.iter())
@@ -105,6 +173,14 @@ impl Engine<'_> {
             .count();
         self.commit(keep);
         self.finalize_split_loop_pend(pos, n + 1, keep + 1);
+        #[cfg(feature = "npu-device")]
+        if let Some((d, prediction)) = next {
+            if keep == n && target[n - 1] == prediction.anchor {
+                if let Ok(mut ready) = d.ready.lock() {
+                    *ready = Some(prediction);
+                }
+            }
+        }
         out.extend_from_slice(&target[..keep]);
         out
     }

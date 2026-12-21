@@ -1,7 +1,7 @@
 //! Pair gate/up at the 256-row Q8_K quantization boundary.
 use super::{mem_available_bytes, Layout, Mapping, WeightStore};
 use crate::plan::{Ffn, Plan};
-use kernels_sys::QType;
+use kernels_sys::{oxq3p::Format, QType};
 // The arena is additional anonymous memory. Check ancestor limits too,
 // since MemAvailable can substantially exceed a service's remaining budget.
 fn headroom() -> Option<u64> {
@@ -141,8 +141,35 @@ impl ExpertArena {
     }
 }
 
-use kernels_sys::oxq3p::MATRIX;
+// V2 follows the 64 ASCII digest bytes with a little-endian layer mask
+// (bit 0 = blk.1), gate/up/down bits and group size. Folded up and down
+// must be present together. Payload order is layer, expert, projection.
+fn layout(header: &[u8; 128]) -> Result<(Format, u32, usize), String> {
+    let layers = u32::from_le_bytes(header[72..76].try_into().unwrap());
+    let all = (1 << 27) - 1;
+    match &header[..8] {
+        b"OXQ3P001" => Ok((Format::V1, all, 3)),
+        b"OXQ3P002"
+            if layers != 0
+                && layers & !all == 0
+                && matches!(header[76], 6 | 7)
+                && header[78..].iter().all(|&v| v == 0) =>
+        {
+            let format = match header[77] {
+                32 => Format::G32,
+                64 => Format::G64,
+                _ => return Err("invalid OXQ3P group".into()),
+            };
+            Ok((format, layers, header[76].count_ones() as usize))
+        }
+        _ => Err("invalid OXQ3P header".into()),
+    }
+}
+
+type Expert<'a> = (Format, Option<&'a [u8]>, &'a [u8], &'a [u8]);
 pub(crate) struct Planar {
+    format: Format,
+    count: usize,
     mapping: Mapping,
     offsets: Vec<Option<usize>>,
 }
@@ -157,45 +184,89 @@ impl Planar {
         let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
         let mut header = [0; 128];
         file.read_exact(&mut header).map_err(|e| e.to_string())?;
-        let len = 128 + 27 * 160 * 3 * MATRIX;
-        if &header[..8] != b"OXQ3P001"
-            || &header[8..72] != ws.info.model_sha256.as_bytes()
+        let (format, layers, count) = layout(&header)?;
+        let stride = 160 * count * format.matrix();
+        let len = 128 + layers.count_ones() as usize * stride;
+        if &header[8..72] != ws.info.model_sha256.as_bytes()
             || file.metadata().map_err(|e| e.to_string())?.len() != len as u64
         {
-            return Err("invalid OXQ3P version, model digest or length".into());
+            return Err("invalid OXQ3P model digest or length".into());
         }
-        let mut off = 128;
-        let mut offsets = Vec::with_capacity(plan.layers.len());
-        for layer in &plan.layers {
-            if matches!(layer.ffn, Ffn::Moe(_)) {
-                offsets.push(Some(off));
-                off += 160 * 3 * MATRIX;
-            } else {
-                offsets.push(None)
-            }
-        }
-        if off != len || ws.sidecar.is_some() {
+        if plan.layers.len() != 28
+            || ws.sidecar.is_some()
+            || matches!(plan.layers[0].ffn, Ffn::Moe(_))
+        {
             return Err("expected native 27-layer MiniCPM5 MoE".into());
         }
+        let mut off = 128;
+        let mut offsets = vec![None; 28];
+        for (l, layer) in plan.layers.iter().enumerate().skip(1) {
+            if !matches!(layer.ffn, Ffn::Moe(_)) {
+                return Err("invalid OXQ3P layer".into());
+            }
+            if layers & (1 << (l - 1)) != 0 {
+                offsets[l] = Some(off);
+                off += stride;
+            }
+        }
         Ok(Self {
+            format,
+            count,
             mapping: Mapping::file(&file, len, false).map_err(|e| e.to_string())?,
             offsets,
         })
     }
 
-    pub(crate) fn expert(&self, l: usize, e: usize) -> [&[u8]; 3] {
+    pub(crate) fn expert(&self, l: usize, e: usize) -> Option<Expert<'_>> {
         assert!(e < 160);
-        std::array::from_fn(|i| {
-            self.mapping
-                .slice(self.offsets[l].unwrap() + (3 * e + i) * MATRIX, MATRIX)
-        })
+        let size = self.format.matrix();
+        let base = self.offsets[l]? + e * self.count * size;
+        let get = |i| self.mapping.slice(base + i * size, size);
+        Some((
+            self.format,
+            (self.count == 3).then(|| get(0)),
+            get(self.count - 2),
+            get(self.count - 1),
+        ))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::cgroup_headroom;
+    use super::{cgroup_headroom, layout, Format};
     use std::path::Path;
+
+    #[test]
+    fn oxq3p_masks_require_both_folded_projections() {
+        let mut h = [0u8; 128];
+        h[..8].copy_from_slice(b"OXQ3P001");
+        assert_eq!(layout(&h).unwrap(), (Format::V1, (1 << 27) - 1, 3));
+        h[7] = b'2';
+        let layers = ((1u32 << 22) - 1) << 2;
+        h[72..76].copy_from_slice(&layers.to_le_bytes());
+        for (size, format) in [(32, Format::G32), (64, Format::G64)] {
+            h[77] = size;
+            for mask in 0u8..=8 {
+                h[76] = mask;
+                if matches!(mask, 6 | 7) {
+                    assert_eq!(
+                        layout(&h).unwrap(),
+                        (format, layers, mask.count_ones() as usize)
+                    );
+                } else {
+                    assert!(layout(&h).is_err());
+                }
+            }
+        }
+        h[76] = 7;
+        for (byte, bad) in [(75, 8), (77, 16), (78, 1)] {
+            let mut invalid = h;
+            invalid[byte] = bad;
+            assert!(layout(&invalid).is_err());
+        }
+        h[72..76].fill(0);
+        assert!(layout(&h).is_err());
+    }
 
     #[test]
     fn mount_root_limits_namespaced_and_nested_processes() {

@@ -415,6 +415,15 @@ impl OxeEngine {
             profile: std::env::var("OXE_BATCH_PROFILE").as_deref() == Ok("1"),
         };
         let mut mtp_id = None;
+        // Fit neural trees and high-confidence copies in one resident
+        // submission, including the root lane.
+        let lane_limit = model::engine::MAX_LANES;
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let lane_limit = if plan.desc.arch == "minicpm5_moe" && oxe_metal::moe::decode_enabled() {
+            lane_limit.min(16)
+        } else {
+            lane_limit
+        };
         let mut spec_fallback = None;
         let mut depth = depth;
 
@@ -480,9 +489,9 @@ impl OxeEngine {
                 let max_d = dmodel.cfg.max_draft_tokens();
                 depth = if depth == 0 { max_d } else { depth.min(max_d) };
                 let verify_lanes = if model::dflash::spec_2block_enabled_from_env() {
-                    model::engine::MAX_LANES
+                    lane_limit
                 } else {
-                    (depth + 1).clamp(2, model::engine::MAX_LANES)
+                    (depth + 1).clamp(2, lane_limit)
                 };
                 let fname = src
                     .file_name()
@@ -544,9 +553,9 @@ impl OxeEngine {
                 let max_d = dmodel.cfg.max_draft_tokens();
                 depth = if depth == 0 { max_d } else { depth.min(max_d) };
                 let verify_lanes = if model::dflash::spec_2block_enabled_from_env() {
-                    model::engine::MAX_LANES
+                    lane_limit
                 } else {
-                    (depth + 1).clamp(2, model::engine::MAX_LANES)
+                    (depth + 1).clamp(2, lane_limit)
                 };
                 let fname = src
                     .file_name()
@@ -602,9 +611,9 @@ impl OxeEngine {
                 || (plan.desc.transformer.is_some() && model::dflash::sam_enabled_from_env()))
         {
             let max_sam = if pressure_sam || plan.desc.transformer.is_some() {
-                depth.min(model::engine::MAX_LANES - 1)
+                depth.min(lane_limit - 1)
             } else {
-                model::engine::MAX_LANES - 1
+                lane_limit - 1
             };
             let loop1_d = depth.clamp(1, max_sam);
             depth = loop1_d;
@@ -701,7 +710,7 @@ impl OxeEngine {
                         // Keep solo and recurrent depth bounded separately so non-speculative
                         // servers also unlock zero-RAM per-slot SAM drafting on warm code edits.
                         (batch_max * 4).min(if plan.desc.n_recurrent() == 0 {
-                            model::engine::MAX_LANES
+                            lane_limit
                         } else {
                             16
                         })
@@ -732,6 +741,12 @@ impl OxeEngine {
                     (Core::new(plan, ws, cfg)?, None, None, None, None)
                 }
             }
+        };
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let eng = {
+            let mut core = eng;
+            oxe_metal::moe::attach(&mut core)?;
+            core
         };
         #[cfg(feature = "npu-device")]
         let handoff = {

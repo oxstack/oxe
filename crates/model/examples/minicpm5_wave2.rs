@@ -333,6 +333,21 @@ fn main() -> Result<(), String> {
                 assert_eq!(ids, out[..65]);
             }
         }
+        if mode == "fast" && label == "edit" {
+            // Charge only the 64 plain steps, as in the initial decode.
+            // Replay after both DSpark samples to preserve their ordering.
+            e.restore_recurrent(&snap);
+            let mut next = seed;
+            let now = Instant::now();
+            for _ in 0..64 {
+                next = e.step(&pool, next);
+            }
+            println!(
+                "plain {nt} warm-edit {} {:.3} final {next}",
+                p.len(),
+                64. / now.elapsed().as_secs_f64()
+            );
+        }
     }
     if tsunami {
         println!("memory {:?}", model::load::memory_report());

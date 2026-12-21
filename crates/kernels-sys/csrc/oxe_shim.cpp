@@ -3,6 +3,7 @@
 // ggml's repack_<t>_to_<t>_8_bl (minus the ggml_tensor plumbing), and adds small helpers
 // used by the M0 timing runner.
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <cstdint>
 #ifdef M1_PACKED_TILES

@@ -8,6 +8,7 @@
 #include <random>
 #include <vector>
 #include "metal_dense.mm"
+#include "planes.mm"
 #include "../csrc/step_policy.h"
 
 static void check_step_policy() {
@@ -81,6 +82,7 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
         NSError *err=nil;
         auto lib=[dev newLibraryWithSource:[NSString stringWithUTF8String:src] options:opt error:&err];
         if(!lib) { NSLog(@"%@",err); return 1; }
+        if(argc==2 && !strcmp(argv[1],"--planes")) { check_planes(dev,lib,queue); return 0; }
         check_dense(dev,lib,false);
         using Buffer=id<MTLBuffer>;
         auto buffer=[&](size_t words) {

@@ -525,3 +525,73 @@ fn gdp_wy_bench() {
         println!("T={t} CPU={cpu:.4} GPU={gpu:.4} speedup={:.3}x", cpu / gpu);
     }
 }
+
+#[test]
+fn w2_nonfinite() {
+    for bf in [true, false] {
+        let inf: u16 = if bf { 0x7f80 } else { 0x7c00 };
+        for bits in [inf, inf | 0x8000, inf + 1, 0xffff] {
+            assert!(!finite_weights(&bits.to_le_bytes(), bf));
+        }
+        assert!(finite_weights(&(inf - 1).to_le_bytes(), bf));
+    }
+}
+
+#[test]
+#[ignore = "physical Apple GPU, OXE_NEMO_METAL=on"]
+fn sparse_w2() {
+    for (cols, zero) in [(4096, 5227), (12288, 7055)] {
+        let rows = 3072;
+        let bits: Vec<u16> = (0..rows * cols)
+            .map(|i| ((i * 337) % 65536) as u16 & 0x9fff | 0x2000)
+            .collect();
+        for bf in [true, false] {
+            let mut reg = Registration::default();
+            reg.prepare_w2(bytemuck::cast_slice(&bits), bf);
+            assert!(reg.sparse_w2());
+            let weights = || {
+                if bf {
+                    Dense::Bf16(bytemuck::cast_slice(&bits))
+                } else {
+                    Dense::F16(bytemuck::cast_slice(&bits))
+                }
+            };
+            for threshold in [0, zero, 10000] {
+                let mut x = inputs(1, cols);
+                for (i, v) in x[0].iter_mut().enumerate() {
+                    *v = if (i * 7919) % 10000 < threshold {
+                        0.
+                    } else {
+                        v.abs() + 0.01
+                    };
+                }
+                let input = q8::Shared::new(&x);
+                let run = |sparse| {
+                    project(&reg, weights(), &input, cols, rows, sparse)
+                        .unwrap()
+                        .0
+                };
+                let (a, ms) = timed(|| run(false));
+                let (b, nz) = timed(|| run(true));
+                assert_eq!(metrics("W2", &a, &b).1, 0);
+                // Independent CPU reference for the native eight-lane fold.
+                for (row, &score) in bits.chunks_exact(cols).zip(&b[0]).take(32) {
+                    let mut sums = [0f32; 8];
+                    for (j, &v) in row.iter().enumerate() {
+                        let w = if bf {
+                            half::bf16::from_bits(v).to_f32()
+                        } else {
+                            half::f16::from_bits(v).to_f32()
+                        };
+                        sums[j % 8] += w * x[0][j];
+                    }
+                    assert_eq!(score.to_bits(), sums.into_iter().sum::<f32>().to_bits());
+                }
+                println!(
+                    "cols={cols} bf16={bf} zeros={} dense_ms={ms:.4} sparse_ms={nz:.4}",
+                    x[0].iter().filter(|&&v| v == 0.).count()
+                );
+            }
+        }
+    }
+}

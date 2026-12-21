@@ -43,3 +43,69 @@ struct StageTimer {
                         rows, [names[i] UTF8String], calls[i], ms[i]);
     }
 };
+
+// MiniCPM5 diagnostic mode. Stage timestamps use one command buffer.
+// GPU events serialize diagnostic passes so sibling work cannot overlap.
+struct MiniProfile {
+    enum Stage { Other, QkvGate, Attention, Output, Dense, Shared, Routed, Head, Count };
+    static constexpr unsigned capacity=256;
+    id<MTLCounterSampleBuffer> samples=nil;
+    id<MTLEvent> fence=nil;
+    Stage stages[capacity];
+    unsigned count=0;
+    bool wall=false;
+
+    void prepare(id<MTLDevice> device) {
+        const char *mode=getenv(PROFILE_ENV);
+        wall=mode && (!strcmp(mode,"wall") || !strcmp(mode,"decode"));
+        count=0;
+        if (!wall || strcmp(mode,"decode") || samples ||
+            ![device supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary]) return;
+        for (id<MTLCounterSet> set in device.counterSets) {
+            if (![set.name isEqualToString:MTLCommonCounterSetTimestamp]) continue;
+            auto desc=[MTLCounterSampleBufferDescriptor new];
+            desc.counterSet=set;
+            desc.storageMode=MTLStorageModeShared;
+            desc.sampleCount=2*capacity;
+            samples=[device newCounterSampleBufferWithDescriptor:desc error:nil];
+            break;
+        }
+    }
+    bool begin(id<MTLCommandBuffer> cmd,id<MTLComputeCommandEncoder> __strong &enc,Stage stage) {
+        if (!samples || !wall) return true;
+        if (count>=capacity) return false;
+        if (count) {
+            [enc endEncoding];
+            [cmd encodeSignalEvent:fence value:count];
+            [cmd encodeWaitForEvent:fence value:count];
+        } else {
+            fence=[cmd.device newEvent];
+            if (!fence) return false;
+        }
+        auto desc=[MTLComputePassDescriptor computePassDescriptor];
+        auto attachment=desc.sampleBufferAttachments[0];
+        attachment.sampleBuffer=samples;
+        attachment.startOfEncoderSampleIndex=2*count;
+        attachment.endOfEncoderSampleIndex=2*count+1;
+        stages[count++]=stage;
+        enc=[cmd computeCommandEncoderWithDescriptor:desc];
+        return enc!=nil;
+    }
+    void report(id<MTLCommandBuffer> cmd,unsigned pos,double encode,double commit,double wait) {
+        if (!wall) return;
+        double ms[Count]={};
+        if (count) {
+            auto data=[samples resolveCounterRange:NSMakeRange(0,2*count)];
+            if (data.length!=2*count*sizeof(MTLCounterResultTimestamp)) return;
+            auto p=static_cast<const MTLCounterResultTimestamp *>(data.bytes);
+            for (unsigned i=0;i<count;++i) {
+                auto lo=p[2*i].timestamp,hi=p[2*i+1].timestamp;
+                if (!lo || hi==MTLCounterErrorValue || hi<lo) return;
+                ms[stages[i]]+=double(hi-lo)*1e-6;
+            }
+        }
+        fprintf(stderr,"mini_ms pos=%u passes=%u encode=%.5f commit=%.5f wait=%.5f gpu=%.5f other=%.5f qkv_gate=%.5f attn=%.5f out=%.5f dense=%.5f shared=%.5f routed=%.5f head=%.5f\n",
+                pos,count,encode,commit,wait,(cmd.GPUEndTime-cmd.GPUStartTime)*1000,
+                ms[Other],ms[QkvGate],ms[Attention],ms[Output],ms[Dense],ms[Shared],ms[Routed],ms[Head]);
+    }
+};

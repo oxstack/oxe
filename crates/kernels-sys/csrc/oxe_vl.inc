@@ -87,6 +87,32 @@ static inline void oxe_gu_finish(const OxeGateUp &gu, int half, float *const *g,
 extern "C" void oxe_w14_q4(int, float *, const void *, const void *, int);
 extern "C" void oxe_w14_q5(int, float *, const void *, const void *, int);
 extern "C" void oxe_w14_q6(int, float *, const void *, const void *, int);
+#ifdef __linux__
+extern "C" void oxe_w14_q4_base(int, float *, const void *, const void *, int);
+extern "C" void oxe_w14_q6_base(int, float *, const void *, const void *, int);
+#endif
+extern "C" bool oxe_w6_split_quant();
+extern "C" bool oxe_w14_range() {
+#ifdef __APPLE__
+    // Preserve the tuned Apple decode and resident head selection.
+    return false;
+#else
+    static const bool enabled = [] {
+        const char *value = std::getenv("OXE_W14_RANGE");
+        return !value || std::strcmp(value, "off") != 0;
+    }();
+    return enabled;
+#endif
+}
+// Shared by production dispatch and the slice coverage test. Leave Q5 unchanged.
+extern "C" bool oxe_w14_slice(int type, int k, float *out, const void *w, const void *x, int nc) {
+    if (nc < 64 || nc % 8 || (k != 2048 && k != 2560 && k != 3072 && k != 4096) ||
+        !oxe_w14_range() || !oxe_w6_split_quant()) return false;
+    if (type == 4) oxe_w14_q4(k, out, w, x, nc);
+    else if (type == 6) oxe_w14_q6(k, out, w, x, nc);
+    else return false;
+    return true;
+}
 OXE_VL_INLINE bool oxe_w14_dense(int k, int nc) {
     return (k == 2048 || k == 2560 || k == 3072 || k == 4096) &&
            (nc == 256 || nc == 512 || nc == 2048 || nc == 4096 || nc == 6144);

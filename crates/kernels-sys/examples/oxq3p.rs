@@ -12,6 +12,8 @@ fn main() {
             ("Q4_K", Some(QType::Q4K), 144 * 4096),
             ("Q6_K", Some(QType::Q6K), 210 * 4096),
             ("OXQ3P", None, oxq3p::MATRIX),
+            ("G32", None, oxq3p::Format::G32.matrix()),
+            ("G64", None, oxq3p::Format::G64.matrix()),
         ] {
             let weights = vec![1; bytes * 64];
             let mut times = vec![];
@@ -25,7 +27,17 @@ fn main() {
                             Some(q) => {
                                 assert!(minicpm5::down(q, w.as_ptr(), &acts[..t], &out[..t]))
                             }
-                            None => oxq3p::project(w, 512, &acts[..t], &out[..t]),
+                            None => oxq3p::project_format(
+                                match name {
+                                    "G32" => oxq3p::Format::G32,
+                                    "G64" => oxq3p::Format::G64,
+                                    _ => oxq3p::Format::V1,
+                                },
+                                w,
+                                512,
+                                &acts[..t],
+                                &out[..t],
+                            ),
                         }
                     }
                 }

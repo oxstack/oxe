@@ -111,6 +111,11 @@ fn main() {
         cpp.define("KERNELS_SYS_WAVE4_KV", None);
         cpp.define("KERNELS_SYS_WAVE2", None);
         cpp.define("KERNELS_SYS_Q4K_ASM", None);
+        println!("cargo:rerun-if-env-changed=OXE_Q4K_PAIR");
+        if std::env::var("OXE_Q4K_PAIR").as_deref() != Ok("off") {
+            cpp.define("KERNELS_SYS_Q4K_PAIR", None)
+                .file(csrc.join("oxe_q4k_narrow.S"));
+        }
         cpp.define("KERNELS_SYS_WAVE8_DOWN", None)
             .file(csrc.join("oxe_wave8_down.S"));
         cpp.define("KERNELS_SYS_Q6K_ASM", None);
