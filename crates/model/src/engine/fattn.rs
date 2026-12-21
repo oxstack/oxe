@@ -407,7 +407,6 @@ impl Fa {
     ///
     /// # Safety
     /// As [`Self::chunks`].
-    #[expect(clippy::chunks_exact_to_as_chunks)]
     pub unsafe fn chunks_stats_kq_f32_tree(
         &self,
         tid: usize,
@@ -416,6 +415,22 @@ impl Fa {
         stats: Option<&[AtomicU64; 3]>,
         kq_f32: bool,
         tree: Option<&TreeSpec>,
+    ) {
+        self.chunks_with_quest(tid, nth, scr, stats, kq_f32, tree, None);
+    }
+
+    /// Same buffer contract as chunks_stats_kq_f32_tree. Drafts use only 43
+    /// partials per head, within the 64 allocated at the 8192-token cutoff.
+    #[expect(clippy::chunks_exact_to_as_chunks, clippy::too_many_arguments)]
+    pub(super) unsafe fn chunks_with_quest(
+        &self,
+        tid: usize,
+        nth: usize,
+        scr: &mut FaScratch,
+        stats: Option<&[AtomicU64; 3]>,
+        kq_f32: bool,
+        tree: Option<&TreeSpec>,
+        quest: Option<&QuestSubPageIndex>,
     ) {
         let (hd, group, nl, pos0) = (self.hd, self.group, self.nl, self.pos0);
         let ncol = self.ncol();
@@ -452,7 +467,26 @@ impl Fa {
             let (kvh, slot) = (it / nch, it % nch);
             let ch = if sparse {
                 if scr.sparse_kvh != kvh {
-                    self.select_sparse_chunks(kvh, nch_full, kq_f32, scr);
+                    if let Some(index) = quest {
+                        let q = std::slice::from_raw_parts(
+                            self.q16.add(kvh * self.cpk * hd),
+                            group * hd,
+                        );
+                        let queries: Vec<_> = q
+                            .chunks_exact(hd)
+                            .map(|head| {
+                                scr.quest_q_deq.clear();
+                                scr.quest_q_deq
+                                    .extend(head.iter().copied().map(super::kv8::h2f));
+                                PreparedQuestQuery::from_f32(&scr.quest_q_deq)
+                            })
+                            .collect();
+                        index.draft_pages(kvh, pos0, &queries, &mut scr.sparse_chunks);
+                        assert_eq!(scr.sparse_chunks.len(), nch);
+                        scr.sparse_kvh = kvh;
+                    } else {
+                        self.select_sparse_chunks(kvh, nch_full, kq_f32, scr);
+                    }
                 }
                 scr.sparse_chunks[slot]
             } else {
@@ -478,6 +512,13 @@ impl Fa {
                     ss as i64,
                     std::ptr::null(),
                 );
+            }
+            // Mask the leading fragment so exactly 512 previous tokens are recent.
+            if quest.is_some() && slot == super::long_ctx::DRAFT_RECENT_START {
+                for c in 0..ncol {
+                    std::slice::from_raw_parts_mut(s.add(c * ss), pos0 % ss)
+                        .fill(f32::NEG_INFINITY);
+                }
             }
             let idx = kvh * nch + slot;
             if let Some(tr) = tree.filter(|_| e > pos0) {

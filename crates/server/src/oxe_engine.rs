@@ -54,6 +54,7 @@ pub struct OxeEngine {
     mtp_id: Option<String>,
     /// MTP depth the engine was built for (verify lanes - 1); per-request depths are <= this
     mtp_max_depth: usize,
+    triforce_depth: usize,
     #[cfg(feature = "npu-prefill")]
     npu_prefill_identity: Option<String>,
     /// MTP speculation was asked for (depth > 0) but the model has no usable MTP block: why. The
@@ -398,6 +399,10 @@ impl OxeEngine {
         };
         let mut mtp_id = None;
         let mut spec_fallback = None;
+        let triforce = std::env::var("OXE_TRIFORCE_QUEST").as_deref() == Ok("1")
+            && plan.desc.arch == "minicpm5_moe"
+            && n_ctx >= 8197
+            && model::engine::KvType::for_model(&plan.desc)? == model::engine::KvType::F16;
         let mut depth = depth;
 
         // Auto-detect DFlash/DSpark/DFlash2 draft GGUF (`general.architecture == "dflash"`) from
@@ -611,7 +616,7 @@ impl OxeEngine {
         } else {
             // CI-TRUTH: draft-mtp on a model without an MTP block (and no usable sidecar head) is not a
             // load failure: warn and run without speculation (the output is the same, only slower)
-            let mtp_weights = if depth > 0 {
+            let mtp_weights = if depth > 0 && !triforce {
                 // OXE_MTP_FROM=<gguf> (experiment, WP-D5): the MTP block from another GGUF of the same
                 // shape; output is unchanged (exact verify), only acceptance can differ
                 let src = std::env::var_os("OXE_MTP_FROM")
@@ -696,6 +701,12 @@ impl OxeEngine {
                 } else {
                     batch_lanes
                 };
+                let batch_lanes = if triforce {
+                    depth = if depth == 0 { 6 } else { depth.min(6) };
+                    batch_lanes.max(depth + 1)
+                } else {
+                    batch_lanes
+                };
                 if batch_lanes > 1 {
                     let eng = Core::with_batch_rows(
                         plan,
@@ -765,6 +776,7 @@ impl OxeEngine {
             nanbeige_spec,
             mtp_id,
             mtp_max_depth: depth,
+            triforce_depth: if triforce { depth.min(6) } else { 0 },
             spec_fallback,
             #[cfg(feature = "npu-prefill")]
             npu_prefill_identity: None,
@@ -1806,6 +1818,58 @@ impl OxeEngine {
         Ok(())
     }
 
+    fn try_triforce(&mut self, token: u32, argmax: bool) -> Result<Option<Vec<u32>>> {
+        let pos = self.eng.pos();
+        if self.triforce_depth < 4
+            || pos < 8192
+            || self.dflash2.is_some()
+            || self
+                .dspark
+                .as_ref()
+                .is_some_and(|d| d.model.kv_len() != pos)
+        {
+            return Ok(None);
+        }
+        self.ensure_verify()?;
+        let _head = argmax.then(|| self.eng.argmax_head_scope());
+        let depth = self
+            .triforce_depth
+            .min(self.eng.speculative_lanes().saturating_sub(1));
+        let Some(g) = self.eng.triforce_greedy(&self.pool, token, depth) else {
+            return Ok(None);
+        };
+        let accepted = &g[..g.len() - 1];
+        if let Some(d) = &mut self.dspark {
+            // Only verified hidden states reach the sidecar, including on a miss.
+            if pos.saturating_sub(d.model.materialized_kv_len()) > 8 {
+                d.flush_pending(&self.pool);
+            }
+            self.ws_commit_taps.clear();
+            for lane in 0..g.len() {
+                self.ws_commit_taps
+                    .extend_from_slice(self.eng.tapped_lane(lane));
+            }
+            d.model
+                .queue_target_features(&self.ws_commit_taps, pos, g.len());
+            if d.sam.len() == pos {
+                d.sam.extend(token);
+                for &id in accepted {
+                    d.sam.extend(id);
+                }
+            }
+            d.model.observe_tokens(&[token]);
+            d.model.observe_tokens(&g);
+            d.stats.steps += 1;
+            d.stats.drafted += depth as u64;
+            d.stats.accepted += accepted.len() as u64;
+            d.stats.tokens_out += g.len() as u64;
+        }
+        self.ws_last_step = Some((pos, g.len()));
+        self.observe_sam_scope(&[token]);
+        self.observe_sam_scope(accepted);
+        Ok(Some(g))
+    }
+
     #[inline]
     fn ensure_kv(&mut self, end: usize) -> Result<()> {
         if let Some(mut growth) = self.kv_growth {
@@ -2818,6 +2882,15 @@ impl OxeEngine {
         token: u32,
         project: impl Fn(&[f32], u32) -> T,
     ) -> Result<Option<(Vec<u32>, Vec<T>)>> {
+        if let Some(mut g) = self.try_triforce(token, false)? {
+            let rows = g
+                .iter()
+                .enumerate()
+                .map(|(i, &winner)| project(self.eng.logits_lane(i), winner))
+                .collect();
+            g.pop();
+            return Ok(Some((g, rows)));
+        }
         if self.mtp.is_none()
             && self.dspark.is_none()
             && self.dflash2.is_none()
@@ -3997,6 +4070,9 @@ impl Engine for OxeEngine {
         }))
     }
     fn decode_spec_argmax(&mut self, token: u32) -> Result<Option<(Vec<u32>, Vec<u32>)>> {
+        if let Some(g) = self.try_triforce(token, true)? {
+            return Ok(Some((g[..g.len() - 1].to_vec(), g)));
+        }
         if self.mtp.is_none()
             && self.dspark.is_none()
             && self.dflash2.is_none()
@@ -4170,6 +4246,9 @@ impl Engine for OxeEngine {
         self.spec_fallback.clone()
     }
     fn spec_set_depth(&mut self, depth: usize) {
+        if self.triforce_depth != 0 {
+            self.triforce_depth = depth.clamp(1, self.mtp_max_depth.clamp(1, 6));
+        }
         #[cfg(feature = "npu-device")]
         self.eng.set_cpm5_depth(depth);
         if let Some(d) = &mut self.dspark {
@@ -4454,6 +4533,56 @@ fn scratch_admission_tracks_writes() {
         server.per_lane_scratch_bytes(1)
     );
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(all(test, target_arch = "aarch64"))]
+#[test]
+fn triforce_dspark_rewind_matches_plain() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("target.gguf");
+    let sidecar = dir.path().join("draft.gguf");
+    model::testkit::mini_minicpm5_context(&target, 64, 8448);
+    model::testkit::mini_dspark_context(&sidecar, 8448);
+    let open = |head: Option<&Path>, depth| {
+        OxeEngine::open_cache(
+            &target,
+            head,
+            &[0, 1, 2, 3],
+            None,
+            256,
+            8448,
+            depth,
+            Some(dir.path().join("cache")),
+        )
+        .unwrap()
+    };
+    let mut plain = open(None, 0);
+    let mut spec = open(Some(&sidecar), 6);
+    spec.triforce_depth = 6;
+    let prompt: Vec<_> = (0..8192).map(|i| i % 60 + 1).collect();
+    let token = crate::sampling::argmax(plain.prefill(&prompt).unwrap());
+    assert_eq!(
+        token,
+        crate::sampling::argmax(spec.prefill(&prompt).unwrap())
+    );
+    let (_, winners) = spec.decode_spec_argmax(token).unwrap().unwrap();
+    assert_eq!(spec.ws_last_step, Some((8192, winners.len())));
+    let next = plain.decode_argmax(token).unwrap();
+    assert_eq!(next, winners[0]);
+    spec.spec_rewind(1).unwrap();
+    assert_eq!(spec.dspark_kv_lens().unwrap().1, 8193);
+    let (_, rows) = spec.decode_spec(next).unwrap().unwrap();
+    let mut input = next;
+    for row in rows {
+        let reference = plain.decode(input).unwrap();
+        assert!(reference
+            .iter()
+            .zip(&row)
+            .all(|(a, b)| a.to_bits() == b.to_bits()));
+        input = crate::sampling::argmax(&row);
+    }
+    assert_eq!(spec.n_past(), plain.n_past());
+    assert_eq!(spec.dspark_kv_lens().unwrap().1, plain.n_past());
 }
 
 #[cfg(test)]

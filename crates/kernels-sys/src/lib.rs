@@ -16,6 +16,7 @@ pub mod forest;
 pub mod metal;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod ordered;
+pub mod packed_router;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod sme;
 pub mod witness;

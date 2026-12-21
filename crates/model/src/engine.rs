@@ -1567,12 +1567,41 @@ impl ScratchShape {
     }
 }
 
+fn pack_routers(
+    plan: &Plan,
+    ws: &WeightStore,
+) -> Vec<Option<kernels_sys::packed_router::PackedF32Router>> {
+    let d = &plan.desc;
+    let mut budget = 64 * 1024 * 1024usize;
+    plan.layers
+        .iter()
+        .map(|layer| {
+            let Ffn::Moe(m) = &layer.ffn else { return None };
+            let w = ws.refs.get(m.router)?.as_ref()?;
+            if !w.is_f32()
+                || w.n_expert != 1
+                || w.k != d.n_embd
+                || w.rows != d.n_expert
+                || w.bytes != w.k.checked_mul(w.rows)?.checked_mul(4)?
+                || w.bytes.div_ceil(2) > budget
+            {
+                return None;
+            }
+            let packed = kernels_sys::packed_router::PackedF32Router::pack(w.f32_slice(), w.k)?;
+            budget = budget.checked_sub(packed.bytes())?;
+            Some(packed)
+        })
+        .collect()
+}
+
 #[expect(clippy::vec_box)]
 pub struct Engine<'a> {
     pld: bool,
     peaks: std::sync::Mutex<Option<(usize, [i32; 3])>>,
     governor: adaptive::Governor,
     union_core: usize,
+    packed_routers: Vec<Option<kernels_sys::packed_router::PackedF32Router>>,
+    drafting_quest: bool,
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     ordered_routers: Vec<Option<kernels_sys::ordered::Router>>,
     #[cfg(all(
@@ -1786,8 +1815,7 @@ pub struct Engine<'a> {
     /// v0.5.15 Rank #6 DuoAttention per-(layer, kv_head) Retrieval vs Streaming head mask
     /// (opt-in via `OXE_DUO_ATTN` or [`Engine::set_duo_mask`]; strictly ignored in `:strict`).
     duo_mask: Option<long_ctx::DuoAttentionMask>,
-    /// v0.5.15 Rank #6 Quest `4×64` sub-page bounding-box index (lazily allocated ONLY when
-    /// `:fast` / `:turbo` runs at `pos0 >= 4096` with `KvType::KV8`; `0 B` in `:strict`).
+    /// Lazy page bounds for sparse fast KV8 attention or opt-in F16 self-drafts.
     quest_index: RwLock<Option<long_ctx::QuestEngineIndex>>,
     quest_synced_pos: AtomicUsize,
     quest_dirty_from: AtomicUsize,
@@ -2661,6 +2689,12 @@ impl<'a> Engine<'a> {
             default_tiled_min_kv
         };
         let e = Engine {
+            drafting_quest: false,
+            packed_routers: if std::env::var("OXE_ROUTER_PACKED_F32").as_deref() == Ok("1") {
+                pack_routers(plan, ws)
+            } else {
+                Vec::new()
+            },
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             ordered_routers: if d.arch != "minicpm5_moe" || !kernels_sys::ordered::routers_enabled()
             {
@@ -3473,6 +3507,9 @@ impl<'a> Engine<'a> {
     /// attention (the same decision on every thread of the run).
     #[inline]
     fn fused_at(&self, last: usize, nl: usize) -> bool {
+        if self.drafting_quest {
+            return true;
+        }
         if self.plan.desc.custom_attention() {
             return false;
         }
@@ -6253,6 +6290,94 @@ impl<'a> Engine<'a> {
             }
         }
         out
+    }
+
+    /// Greedy self-draft on F16 KV. Only full-target rows survive this call.
+    /// The returned final winner is the correction or bonus, outside committed KV.
+    pub fn triforce_greedy<P: Team + ?Sized>(
+        &mut self,
+        pool: &P,
+        root: u32,
+        depth: usize,
+    ) -> Option<Vec<u32>> {
+        let pos = self.pos();
+        let d = &self.plan.desc;
+        let count = depth.min(6).min(self.speculative_lanes().saturating_sub(1));
+        if pos < 8192
+            || count < 4
+            || root as usize >= d.n_vocab
+            || self.is_fast_mode()
+            || self.kv != KvType::F16
+            || self.n_att == 0
+            || d.n_recurrent() != 0
+            || d.custom_attention()
+            || !self.attn_tiled
+            || self.trace.is_some()
+            || self.mtp.is_some()
+        {
+            return None;
+        }
+        #[cfg(feature = "f32-reference")]
+        if self.f32_reference.is_some() {
+            return None;
+        }
+        let (heads, hd) = (d.n_head_kv, d.head_dim);
+        // Bound the extra index, including staging and per-page metadata.
+        let bytes = self.n_att.checked_mul(heads)?.checked_mul(
+            self.n_ctx
+                .div_ceil(64)
+                .checked_mul(hd.checked_mul(2)?.checked_add(6)?)?
+                .checked_add(hd.checked_mul(8)?.checked_add(256)?)?,
+        )?;
+        if bytes > 128 * 1024 * 1024 {
+            return None;
+        }
+        {
+            let mut guard = self.quest_index.write().expect("quest_index lock");
+            let index = guard.get_or_insert_with(|| {
+                long_ctx::QuestEngineIndex::new(self.n_att, heads, hd, self.n_ctx)
+            });
+            index.sync_f16(
+                pos,
+                self.quest_dirty_from.swap(usize::MAX, AcqRel),
+                |ai, h, p, lo, hi| {
+                    let off = ((ai * heads + h) * self.n_ctx + p) * hd;
+                    // SAFETY: the owner synchronizes only complete pages below pos, between jobs.
+                    let page =
+                        unsafe { std::slice::from_raw_parts(self.kcache.ptr_at(off), 64 * hd) };
+                    for row in page.chunks_exact(hd) {
+                        for (i, &bits) in row.iter().enumerate() {
+                            let v = kv8::h2f(bits);
+                            lo[i] = lo[i].min(v);
+                            hi[i] = hi[i].max(v);
+                        }
+                    }
+                },
+            );
+            self.quest_synced_pos.store(index.synced_pos(), Release);
+        }
+        let mut block = [root; 7];
+        let slot = self.cur_slot.load(Relaxed);
+        self.drafting_quest = true;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            for i in 0..count {
+                block[i + 1] = self.step(pool, block[i]);
+            }
+        }));
+        self.drafting_quest = false;
+        // K is overwritten by verify before use. Clear even masked V padding.
+        self.zero_v(pos, pos + count);
+        self.pos.store(pos, Relaxed);
+        self.cur_slot.store(slot, Relaxed);
+        self.pend[2].store(0, Relaxed);
+        if let Err(e) = result {
+            std::panic::resume_unwind(e);
+        }
+        let tokens = &block[..=count];
+        let winners = self.verify(pool, tokens);
+        let n = 1 + crate::dflash::exact_copy_prefix(tokens, &winners[..tokens.len()]);
+        self.commit(n);
+        Some(winners[..n].to_vec())
     }
 
     /// Run one token at the current position on all workers; returns the greedy argmax
@@ -10448,7 +10573,7 @@ impl<'a> Engine<'a> {
         }
         if self.fused_at(last, nl) {
             if qkv_row_split {
-                if self.fast_max_mid_chunks > 0 && pos0 >= 4096 {
+                if self.drafting_quest || (self.fast_max_mid_chunks > 0 && pos0 >= 4096) {
                     for kvh in 0..nkv {
                         self.pack_q_local_kvh(tss, l, kvh, &qheads);
                     }
@@ -11328,7 +11453,11 @@ impl<'a> Engine<'a> {
             group,
             nl,
             pos0,
-            ch: self.attn_fused_ch,
+            ch: if self.drafting_quest {
+                long_ctx::QUEST_SUBPAGE_TOKENS
+            } else {
+                self.attn_fused_ch
+            },
             scale: 1.0 / (hd as f32).sqrt(),
             k: self.kcache.ptr_at(ai * nkv * self.n_ctx * hd),
             n_ctx: self.n_ctx,
@@ -11342,21 +11471,30 @@ impl<'a> Engine<'a> {
             ml: self.scratch.fml.ptr_at(0),
             out: self.scratch.o.ptr_at(0, 0),
             out_ls: self.scratch.o.stride,
-            fast_max_mid_chunks: self.fast_max_mid_chunks,
+            fast_max_mid_chunks: if self.drafting_quest {
+                // Fa reserves four fixed slots in its sparse merge stride.
+                long_ctx::DRAFT_PAGES - 4
+            } else {
+                self.fast_max_mid_chunks
+            },
         };
         // SAFETY: cache rows < pos0 complete and read-only; the local K rows are this thread's
         // (k16 is not written in this phase); V^T rows of this run written before the AttnQkv
         // barrier, rows beyond finite; q16 / gates complete (AttnQkv barrier); partial slots of an
         // item are written only by its thread; after the barrier each O element of (kvh, dim) rows
         // is written only by the owner of the row.
+        let index = self
+            .drafting_quest
+            .then(|| self.quest_index.read().expect("quest_index read"));
         unsafe {
-            fa.chunks_stats_kq_f32_tree(
+            fa.chunks_with_quest(
                 tid,
                 nth,
                 &mut ts0.fa,
                 self.att_stats.as_ref(),
                 !d.has_qk_norm,
                 tree,
+                index.as_ref().map(|g| g.as_ref().unwrap().layer(ai)),
             );
         }
         self.ibar(ctx);
@@ -11765,7 +11903,17 @@ impl<'a> Engine<'a> {
         };
         #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
         let projected = false;
-        if !projected {
+        // Keep the packed projection in the same post-norm phase as shared gate/up.
+        // Both consume this worker's xn before the single MoeRouter barrier.
+        if let Some(Some(packed)) = self
+            .packed_routers
+            .get(l)
+            .filter(|_| !projected && tss.len() == 1)
+        {
+            // SAFETY: the plan partitions router output into disjoint worker rows.
+            let dst = unsafe { self.scratch.router.at(0, rows.clone()) };
+            packed.project(rows.start, &tss[0].xn, dst);
+        } else if !projected {
             // this thread owns router logits `rows`
             self.mv_xn_lanes(tss, &wr, 0, rows.clone(), |ln, _| {
                 self.scratch.router.ptr_at(ln, rows.start)
@@ -16094,6 +16242,10 @@ mod w5c_tests {
     }
 
     fn write_minicpm5_6layer_model(path: &Path) {
+        write_router_fixture(path, false);
+    }
+
+    fn write_router_fixture(path: &Path, packed: bool) {
         let mut w = GgufWriter {
             kv: vec![],
             n_kv: 0,
@@ -16124,7 +16276,7 @@ mod w5c_tests {
             ("attention.key_length", hd as u32),
             ("attention.value_length", hd as u32),
             ("rope.dimension_count", hd as u32),
-            ("context_length", 4096),
+            ("context_length", if packed { 32768 } else { 4096 }),
             ("expert_count", n_exp as u32),
             ("expert_used_count", k_used as u32),
             ("expert_shared_count", 1),
@@ -16190,6 +16342,11 @@ mod w5c_tests {
                         .wrapping_mul(6364136223846793005)
                         .wrapping_add(1442695040888963407);
                     let v = (((st >> 40) as f32) * (2.0 / 16_777_216.0) - 1.0) * 0.5;
+                    let v = if packed {
+                        f32::from_bits(v.to_bits() & 0xffff0000)
+                    } else {
+                        v
+                    };
                     r_bytes.extend_from_slice(&v.to_le_bytes());
                 }
                 w.tensors
@@ -16298,6 +16455,88 @@ mod w5c_tests {
         let cpus: Vec<usize> = (0..nth).map(|i| avail - 1 - (i % avail)).collect();
         let pool = Pool::new(&cpus, Duration::from_micros(50)).unwrap();
         (plan, ws, pool)
+    }
+
+    #[test]
+    fn triforce_and_packed_router_match_full_kv_decode() {
+        let dir = std::env::temp_dir().join(format!("oxe-triforce-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("fixture.gguf");
+        write_router_fixture(&path, true);
+        let g = Gguf::open(&path).unwrap();
+        let desc = ModelDesc::from_header(&g.header).unwrap();
+        let n_ctx = 16640;
+        let plan = Plan::build(&g.header, &desc, 4, n_ctx).unwrap();
+        let ws = WeightStore::load(
+            g,
+            &plan,
+            &LoadOptions {
+                cache_dir: Some(dir.join("cache")),
+                progress: false,
+                threads: 4,
+                backing: Backing::Anon,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let pool = Pool::new(&[0, 1, 2, 3], Duration::from_micros(50)).unwrap();
+        let make = || {
+            Engine::with_options(
+                &plan,
+                &ws,
+                EngineConfig { n_ctx, ..cfg512() },
+                EngineOptions {
+                    verify_lanes: 7,
+                    mtp: None,
+                    kv_type: Some(KvType::F16),
+                },
+            )
+            .unwrap()
+        };
+        let mut draft = make();
+        let mut plain = make();
+        plain.packed_routers.clear();
+        draft.packed_routers = pack_routers(&plan, &ws);
+        assert_eq!(draft.packed_routers.iter().flatten().count(), 5);
+        assert!(draft.triforce_greedy(&pool, 7, 6).is_none());
+        // Identical finite, synthetic F16 history, without quadratic prefill.
+        let pos = 16381;
+        let pattern: Vec<_> = (0..4093u16)
+            .flat_map(|i| ((i.wrapping_mul(37) & 0x8fff) | 0x3000).to_le_bytes())
+            .collect();
+        for eng in [&draft, &plain] {
+            let mut data = std::io::Cursor::new(
+                pattern
+                    .iter()
+                    .copied()
+                    .cycle()
+                    .take(pos * eng.kv_row_bytes())
+                    .collect::<Vec<_>>(),
+            );
+            eng.read_kv_rows(0, pos, &mut data).unwrap();
+            eng.pos.store(pos, Relaxed);
+        }
+        let mut token = 7;
+        for depth in [4, 6, 5] {
+            let winners = draft.triforce_greedy(&pool, token, depth).unwrap();
+            assert!(!draft.drafting_quest);
+            assert!(draft.quest_synced_pos.load(Relaxed) >= 16320);
+            for (i, g) in winners.into_iter().enumerate() {
+                token = plain.step(&pool, token);
+                assert_eq!(token, g);
+                assert!(same_bits(plain.logits(), draft.logits_lane(i)));
+            }
+            assert_eq!(draft.pos(), plain.pos());
+            let committed = |e: &Engine| {
+                let mut rows = Vec::new();
+                e.write_kv_rows(pos, e.pos(), &mut rows).unwrap();
+                rows
+            };
+            assert_eq!(committed(&draft), committed(&plain));
+        }
+        assert_eq!(draft.step(&pool, token), plain.step(&pool, token));
+        assert!(same_bits(draft.logits(), plain.logits()));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn cfg512() -> EngineConfig {

@@ -42,6 +42,7 @@ struct FuseBarrier {
     alignas(128) std::atomic<int> count{0};
     alignas(128) std::atomic<uint32_t> gen{0};
     alignas(128) std::atomic<int64_t> work_next{0}; // dynamic work-stealing counter (reset after barrier)
+    const void * packed_router = nullptr; // borrowed from the model for T=1
     int64_t param = 0; // optional per-node geometry parameter (e.g. active experts for P5 router)
     const bool * tree_active = nullptr;           // non-null on P3 GDN verify nodes; true iff tree verify is running
     const int32_t (*tree_conv_tap)[4] = nullptr;  // [t][0..3] indices into [st0, st1, st2, qkv_0..qkv_{nt-1}]

@@ -14,6 +14,11 @@ use super::kv8;
 pub const QUEST_BLOCK_TOKENS: usize = 256;
 /// Tokens per Quest/ArkVale sub-page bounding box (`4 × 64` sub-pages per 256-token block).
 pub const QUEST_SUBPAGE_TOKENS: usize = 64;
+const DRAFT_SINK: usize = 128 / QUEST_SUBPAGE_TOKENS;
+const DRAFT_TOP: usize = 32;
+const DRAFT_TAIL: usize = 512 / QUEST_SUBPAGE_TOKENS + 1;
+pub(super) const DRAFT_RECENT_START: usize = DRAFT_SINK + DRAFT_TOP;
+pub(super) const DRAFT_PAGES: usize = DRAFT_RECENT_START + DRAFT_TAIL;
 /// Number of sub-pages per 256-token block (`256 / 64 = 4`).
 pub const QUEST_SUBPAGES_PER_BLOCK: usize = QUEST_BLOCK_TOKENS / QUEST_SUBPAGE_TOKENS;
 
@@ -473,11 +478,55 @@ impl QuestSubPageIndex {
         out: &mut Vec<usize>,
     ) {
         debug_assert!(nch_full >= 4);
-        let mid_end = nch_full - 3;
-        let mut best: [(f32, usize); 32] = [(f32::NEG_INFINITY, usize::MAX); 32];
-        let k_cap = k_top.min(best.len()).min(mid_end.saturating_sub(1));
+        self.select_pages(
+            kvh,
+            ch,
+            pos0,
+            1..nch_full - 3,
+            nch_full,
+            k_top,
+            queries,
+            out,
+        );
+    }
 
-        for c in 1..mid_end {
+    /// Two sink pages, 32 ranked pages and eight cached pages plus the open page.
+    pub(super) fn draft_pages(
+        &self,
+        kvh: usize,
+        pos: usize,
+        queries: &[PreparedQuestQuery],
+        out: &mut Vec<usize>,
+    ) {
+        let full = pos / QUEST_SUBPAGE_TOKENS + 1;
+        self.select_pages(
+            kvh,
+            QUEST_SUBPAGE_TOKENS,
+            pos,
+            DRAFT_SINK..full - DRAFT_TAIL,
+            full,
+            DRAFT_TOP,
+            queries,
+            out,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn select_pages(
+        &self,
+        kvh: usize,
+        ch: usize,
+        pos0: usize,
+        mid: std::ops::Range<usize>,
+        nch_full: usize,
+        k_top: usize,
+        queries: &[PreparedQuestQuery],
+        out: &mut Vec<usize>,
+    ) {
+        let mut best: [(f32, usize); 32] = [(f32::NEG_INFINITY, usize::MAX); 32];
+        let k_cap = k_top.min(best.len()).min(mid.len());
+
+        for c in mid.clone() {
             let s0 = c * ch;
             let e = (s0 + ch).min(pos0);
             let score = self.score_chunk_max(kvh, s0, e, queries);
@@ -499,16 +548,14 @@ impl QuestSubPageIndex {
         }
 
         out.clear();
-        out.push(0);
+        out.extend(0..mid.start);
         for &(_, c) in best.iter().take(k_cap) {
             if c != usize::MAX {
                 out.push(c);
             }
         }
-        out[1..].sort_unstable();
-        out.push(nch_full - 3);
-        out.push(nch_full - 2);
-        out.push(nch_full - 1);
+        out[mid.start..].sort_unstable();
+        out.extend(mid.end..nch_full);
     }
 
     /// Serialize the `4 × 64` sub-page bounding boxes of `256`-token block `block_idx` into the
@@ -665,6 +712,45 @@ impl QuestEngineIndex {
         }
         self.synced_pos = pos;
         scanned
+    }
+
+    /// Seal complete F16 pages only. The unsealed tail is always attended.
+    pub(super) fn sync_f16(
+        &mut self,
+        pos: usize,
+        dirty: usize,
+        keys: impl Fn(usize, usize, usize, &mut [f32], &mut [f32]),
+    ) {
+        let end = pos / QUEST_SUBPAGE_TOKENS * QUEST_SUBPAGE_TOKENS;
+        let from =
+            end.min(self.synced_pos).min(dirty) / QUEST_SUBPAGE_TOKENS * QUEST_SUBPAGE_TOKENS;
+        if from == end && end == self.synced_pos {
+            return;
+        }
+        for (ai, layer) in self.layers.iter_mut().enumerate() {
+            if from < self.synced_pos {
+                layer.truncate_to(from);
+            }
+            let mut lo = vec![0.; layer.hd];
+            let mut hi = lo.clone();
+            for h in 0..layer.nkv {
+                for p in (from..end).step_by(QUEST_SUBPAGE_TOKENS) {
+                    lo.fill(f32::INFINITY);
+                    hi.fill(f32::NEG_INFINITY);
+                    keys(ai, h, p, &mut lo, &mut hi);
+                    let b = h * layer.max_subpages + p / QUEST_SUBPAGE_TOKENS;
+                    let r = b * layer.hd..(b + 1) * layer.hd;
+                    layer.scales[b] = quantize_box_outward(
+                        &lo,
+                        &hi,
+                        &mut layer.k_min[r.clone()],
+                        &mut layer.k_max[r],
+                    );
+                    layer.counts[b] = QUEST_SUBPAGE_TOKENS as u16;
+                }
+            }
+        }
+        self.synced_pos = end;
     }
 
     pub fn total_box_bytes(&self) -> usize {
@@ -1267,6 +1353,39 @@ impl DuoHeadProfiler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn draft_finds_signed_needles_and_reindexes_dirty_pages() {
+        for pos in [16384, 32768] {
+            let mut index = QuestEngineIndex::new(1, 2, 64, pos + 64);
+            for needle in [183, 127] {
+                index.sync_f16(pos, 0, |_, h, p, lo, hi| {
+                    lo.fill(0.);
+                    hi.fill(0.);
+                    if p / 64 == needle + h {
+                        lo[0] = -10.;
+                        hi[1] = 10.;
+                    }
+                });
+                for h in 0..2 {
+                    let mut q = [0.; 64];
+                    q[h] = if h == 0 { -1. } else { 1. };
+                    let mut pages = Vec::new();
+                    index.layer(0).draft_pages(
+                        h,
+                        pos,
+                        &[PreparedQuestQuery::from_f32(&q)],
+                        &mut pages,
+                    );
+                    assert_eq!(pages.len(), 43);
+                    assert_eq!(pages[0..2], [0, 1]);
+                    assert!(pages.contains(&(needle + h)));
+                    assert_eq!(pages[34], pos / 64 - 8);
+                    assert!(pages.windows(2).all(|p| p[0] < p[1]));
+                }
+            }
+        }
+    }
 
     #[test]
     #[expect(clippy::needless_range_loop)]

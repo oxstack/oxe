@@ -585,6 +585,8 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_KV_V_THP", Kind::Any),
     ("OXE_LOOKUP_LANES", Kind::Any),
     ("OXE_REJECT_WITNESS", Kind::Word(&["auto", "on", "off"])),
+    ("OXE_ROUTER_PACKED_F32", Kind::Bool01),
+    ("OXE_ROUTER_SHARED", Kind::Bool01),
     ("OXE_ROUTE_FOREST", Kind::Word(&["auto", "on", "off"])),
     ("OXE_MID_VERIFY_DROP", Kind::Any),
     ("OXE_MODEL_QWEN4", Kind::Any),
@@ -655,6 +657,7 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_TIMING_DIAG", Kind::Any),
     // Shared by the suffix helper and Hyperdrive (including Qwen4 gate and head tiles).
     // Only attended "on" dispatches target tiles. Audit checks every tile.
+    ("OXE_TRIFORCE_QUEST", Kind::Bool01),
     ("OXE_TRIPLE_AUDIT", Kind::Bool01),
     ("OXE_TRIPLE_SILICON", Kind::Word(&["auto", "on", "off"])),
     ("OXE_MTP_TRACE", Kind::Any),

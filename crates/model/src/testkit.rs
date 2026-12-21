@@ -354,6 +354,10 @@ pub fn mini_minicpm5_model(path: &std::path::Path) {
 
 /// [`mini_minicpm5_model`] with a vocabulary of `vocab` tokens (a multiple of 8).
 pub fn mini_minicpm5_model_vocab(path: &std::path::Path, vocab: u64) {
+    mini_minicpm5_context(path, vocab, 4096)
+}
+
+pub fn mini_minicpm5_context(path: &std::path::Path, vocab: u64, ctx: u32) {
     let mut w = GgufWriter {
         kv: vec![],
         n_kv: 0,
@@ -372,7 +376,7 @@ pub fn mini_minicpm5_model_vocab(path: &std::path::Path, vocab: u64) {
         ("attention.key_length", 128),
         ("attention.value_length", 128),
         ("rope.dimension_count", 128),
-        ("context_length", 4096),
+        ("context_length", ctx),
         ("expert_count", 8),
         ("expert_used_count", 2),
         ("expert_shared_count", 1),
@@ -424,6 +428,10 @@ pub fn mini_minicpm5_model_vocab(path: &std::path::Path, vocab: u64) {
 /// (2 layers, `n_embd=256`, `block_size=7`, `target_layers=[1, 3]`, `markov_rank=32`, `vocab=64`,
 /// confidence head included).
 pub fn mini_dspark_model(path: &std::path::Path) {
+    mini_dspark_context(path, 4096)
+}
+
+pub fn mini_dspark_context(path: &std::path::Path, ctx: u32) {
     let mut w = GgufWriter {
         kv: vec![],
         n_kv: 0,
@@ -442,7 +450,7 @@ pub fn mini_dspark_model(path: &std::path::Path) {
     w.str("general.architecture", "dflash");
     w.u32("general.alignment", 32);
     w.u32("dflash.block_count", n_layer as u32);
-    w.u32("dflash.context_length", 4096);
+    w.u32("dflash.context_length", ctx);
     w.u32("dflash.embedding_length", e as u32);
     w.u32("dflash.feed_forward_length", ff as u32);
     w.u32("dflash.attention.head_count", nh as u32);

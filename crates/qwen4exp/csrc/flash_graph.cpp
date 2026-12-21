@@ -257,7 +257,15 @@ extern "C" void oxe_router_free(void *);
 extern "C" bool oxe_router_run(const void *, const float *, float *, size_t);
 #endif
 
+extern "C" void *fg_pack_router(const float *);
+extern "C" void fg_drop_router(void *);
+extern "C" void fg_router_rows(const void *, const float *, float *, size_t, size_t);
+struct PackedRouterDrop { void operator()(void *p) const { fg_drop_router(p); } };
+using PackedRouter = std::unique_ptr<void, PackedRouterDrop>;
+
 struct fg_model {
+    PackedRouter packed[N_LAYER];
+    bool joint_router = false;
     std::vector<uint32_t> kept_ids;
 #if defined(__APPLE__) && defined(__aarch64__)
     // Owned by this model, shared by its graphs. No cross-model pointer cache.
@@ -13168,7 +13176,12 @@ struct G {
             const bool allow_fast_decode = (vmode == 1) || (vmode == 0 && n_tokens == 1);
             if (c.expert_fn && allow_fast_decode && n_tokens <= FG_GRAPH_SLOTS) rbar->tap_ctx = &c;
         }
-        ggml_tensor * fr = rbar ? fuse_build_router(ctx0, rbar, cur, L.ffn_gate_inp, m.shape.active, cols_exact) : nullptr;
+        if (rbar && n_tokens == 1 && il >= 0 && il < N_LAYER)
+            rbar->packed_router = m.packed[il].get();
+        const bool joint = m.joint_router && !skip_fuse_comb && !c.opts.shexp_first &&
+                           (c.opts.fuse & FG_FUSE_COMB) && n_tokens == 1;
+        ggml_tensor * fr = rbar ? fuse_build_router(ctx0, rbar, cur, L.ffn_gate_inp, m.shape.active, cols_exact,
+            joint ? L.ffn_gate_shexp : nullptr, L.ffn_up_shexp, L.ffn_gate_inp_shexp) : nullptr;
         ggml_tensor * selected_experts;
         ggml_tensor * weights;
         if ((c.opts.fuse & FG_FUSE_ROUTER) && !fr) c.fuse_fallback[3]++;
@@ -13271,7 +13284,7 @@ struct G {
             // S-c P6: shared expert + the weighted sum of the routed experts + the final add in one node
             // (bitwise = the nodes below and build_shexp + build_layer_ffn's add); build_layer_ffn returns it as ffn_out
             ggml_tensor * fc = fuse_build_shexp_combine(ctx0, c.fuse_barrier(), cur_in, experts, weights, L.ffn_gate_shexp,
-                                                        L.ffn_up_shexp, L.ffn_down_shexp, L.ffn_gate_inp_shexp, cols_exact);
+                                                        L.ffn_up_shexp, L.ffn_down_shexp, L.ffn_gate_inp_shexp, cols_exact, fr);
             if (!fc) c.fuse_fallback[4]++;
             if (fc) {
                 c.fuse_built[4]++;
@@ -15465,13 +15478,19 @@ fg_model * fg_model_new(const fg_tensor_ref * refs, int n, const fg_region * reg
             L.ple_conv1d = get(n("ple_conv1d.weight"));
         }
         L.ffn_gate_inp = get(n("ffn_gate_inp.weight"));
-#if defined(__APPLE__) && defined(__aarch64__)
         const auto *router = L.ffn_gate_inp;
         if (ple->qwen4_35b && il < N_LAYER && router && router->type == GGML_TYPE_F32 &&
             ggml_is_contiguous(router) && router->ne[0] == 2048 && router->ne[1] == 256 &&
-            ggml_nbytes(router) == 2048 * 256 * sizeof(float))
-            m->ordered[il].reset(oxe_router_pack(static_cast<const float *>(router->data)));
+            ggml_nbytes(router) == 2048 * 256 * sizeof(float) && router->data &&
+            reinterpret_cast<uintptr_t>(router->data) % alignof(float) == 0) {
+            const char *pack = std::getenv("OXE_ROUTER_PACKED_F32");
+            if (pack && !strcmp(pack, "1"))
+                m->packed[il].reset(fg_pack_router(static_cast<const float *>(router->data)));
+#if defined(__APPLE__) && defined(__aarch64__)
+            if (!m->packed[il])
+                m->ordered[il].reset(oxe_router_pack(static_cast<const float *>(router->data)));
 #endif
+        }
         L.ffn_up_exps = get(n("ffn_up_exps.weight"), false);
         L.ffn_gate_exps = get(n("ffn_gate_exps.weight"), false);
         L.ffn_down_exps = get(n("ffn_down_exps.weight"), false);
@@ -15480,6 +15499,8 @@ fg_model * fg_model_new(const fg_tensor_ref * refs, int n, const fg_region * reg
         L.ffn_up_shexp = get(n("ffn_up_shexp.weight"));
         L.ffn_down_shexp = get(n("ffn_down_shexp.weight"));
     }
+    const char *joint = std::getenv("OXE_ROUTER_SHARED");
+    m->joint_router = joint && !strcmp(joint, "1");
     for (int i = 0; i < PLE_NGRAM; ++i) m->ple_mult[i] = ple->mult[i];
     for (int i = 0; i < PLE_HEADS; ++i) {
         m->ple_off[i] = ple->head_offsets[i];
