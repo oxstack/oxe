@@ -73,9 +73,9 @@ struct MiniPair4 {
 inline MiniPair4 mini_gemv_q4k_x8(device const uchar *block,uint r,uint j,
                                  float2 d,float2 m,uint4 packed) {
     auto sc=(device const ushort *)(block+32+j*12+r%4);
-    uint a=sc[0],b=sc[2],c=sc[4];
-    uint scale=r<4 ? a&0x3f3f : (c&0x0f0f)|((a&0xc0c0)>>2);
-    uint bias=r<4 ? b&0x3f3f : ((c&0xf0f0)>>4)|((b&0xc0c0)>>2);
+    ushort a=sc[0],b=sc[2],c=sc[4];
+    ushort scale=r<4 ? a&0x3f3f : (c&0x0f0f)|((a&0xc0c0)>>2);
+    ushort bias=r<4 ? b&0x3f3f : ((c&0xf0f0)>>4)|((b&0xc0c0)>>2);
     return MiniPair4{(packed>>(j%2*4))&0x0f0f0f0fu,
                      d*float2(scale&255,scale>>8),m*float2(bias&255,bias>>8)};
 }
@@ -200,6 +200,7 @@ kernel void narrow(device const uchar *w, device const uchar *up,
     #define TILE(W) dual_dot<Q,W,Pair>(w,up,x,y,slot,live,desc&255,p.x/32,lane,Pair ? 2048 : 512,Pair ? 512 : 2048)
     if (live==1) TILE(1);
     else if (live==2) TILE(2);
+    else if (live==3) TILE(3);
     else TILE(4);
     #undef TILE
 }
@@ -242,7 +243,8 @@ kernel void mini_linear(device const uchar *w, device const float4 *x, device fl
     #define LINEAR(W) dual_dot<Q,W,false>(w,w,x,y,slot,live,0,p.x/32,lane,shape[0],shape[1])
     if (live==1) LINEAR(1);
     else if (live==2) LINEAR(2);
-    else if (live<=4) LINEAR(4);
+    else if (live==3) LINEAR(3);
+    else if (live==4) LINEAR(4);
     else if (live<=8) LINEAR(8);
     else LINEAR(16);
     #undef LINEAR

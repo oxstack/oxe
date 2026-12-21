@@ -99,7 +99,7 @@ struct MiniMetalSession {
     bool flash=false;
     Buffer lastTaps;
     unsigned tapRows=0;
-    struct MiniDsparkSession { Buffer buffers[12]; } draft;
+    struct MiniDsparkSession { Buffer buffers[12], scales[22]; } draft;
 };
 
 static Buffer mini_weights(id<MTLDevice> device,void *mapping,size_t bytes) {
@@ -212,6 +212,7 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
         if (!arena || !queue || !x || !y || !prob || !routes || !counts || !starts ||
             !experts || !tokens || !hidden || !projected)
             return false;
+        bool borrowedTaps=false;
         Buffer kv, rope, norm, a, b, k, v, query, context, shared, taps, scores;
         if (model) {
             if (model->context < rows || model->context > 32768 || model->stride < model->context ||
@@ -243,6 +244,17 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
             context = alloc(padded*4096);
             shared = alloc(padded*2048);
             taps = alloc(session ? 16*5*2048 : model->taps ? rows*5*2048 : 1);
+            // Only wrap complete pages inside the current mutable slice.
+            // The borrowed view must not escape the synchronous submission.
+            size_t tapBytes=rows*5*2048*sizeof(float);
+            if (session && model->taps && !((uintptr_t(model->taps)|tapBytes)&mask)) {
+                auto view=[device newBufferWithBytesNoCopy:model->taps length:tapBytes
+                                                   options:MTLResourceStorageModeShared deallocator:nil];
+                if (view) {
+                    taps=view;
+                    borrowedTaps=true;
+                }
+            }
             if (!kv || !rope || !norm || !a || !b || !k || !v || !query || !context || !shared || !taps)
                 return false;
         }
@@ -648,10 +660,12 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
             else memcpy(output, projected.contents, (session ? rows : 1)*130560*4);
             if (session) memcpy(model->hidden,norm.contents,rows*2048*4);
             if (session) {
-                session->lastTaps=model->taps ? taps : nil;
-                session->tapRows=model->taps ? rows : 0;
+                if (session->profile.wall && model->taps)
+                    fprintf(stderr,"mini_taps rows=%u direct=%d\n",rows,borrowedTaps);
+                session->lastTaps=model->taps && !borrowedTaps ? taps : nil;
+                session->tapRows=session->lastTaps ? rows : 0;
             }
-            if (model->taps) memcpy(model->taps,taps.contents,rows*5*2048*4);
+            if (model->taps && !borrowedTaps) memcpy(model->taps,taps.contents,rows*5*2048*4);
         } else {
             if (seconds && rows<=16) {
                 unsigned unique=0;
@@ -740,7 +754,8 @@ extern "C" bool oxe_mini_draft(MiniMetalSession *s, size_t embedding,
         auto keys=view(k,(size_t(shape[2])*2560+16383)&~size_t(16383));
         auto values=view(v,(size_t(shape[3])*2560+16383)&~size_t(16383));
         if (!keys || !values) return false;
-        Buffer weights[37], scales[22];
+        Buffer weights[37];
+        auto &scales=s->draft.scales;
         const unsigned widths[]={4096,256,256,4096,8192,8192,8192};
         for (unsigned i=0;i<37;++i) {
             unsigned width=i==0 ? 10240 : i==36 ? 16384 : widths[(i-1)%7];
@@ -749,8 +764,12 @@ extern "C" bool oxe_mini_draft(MiniMetalSession *s, size_t embedding,
         }
         for (unsigned i=0;i<22;++i) {
             unsigned width=i==21 || i%4<2 ? 2048 : 128;
-            scales[i]=[device newBufferWithBytes:norms[i] length:width*4 options:MTLResourceStorageModeShared];
-            if (!scales[i]) return false;
+            // Reuse storage only. A new sidecar may supply different norms.
+            if (!scales[i]) {
+                scales[i]=[device newBufferWithLength:width*4 options:MTLResourceStorageModeShared];
+                if (!scales[i]) return false;
+            }
+            memcpy(scales[i].contents,norms[i],width*4);
         }
         auto &draft=s->draft;
         unsigned next=0;
@@ -793,6 +812,7 @@ extern "C" bool oxe_mini_draft(MiniMetalSession *s, size_t embedding,
             // features can come from CPU prefill. Reuse only an exact prefix.
             size_t bytes=pending*10240*4;
             if (s->lastTaps && pending<=s->tapRows && !memcmp(s->lastTaps.contents,features,bytes)) input=s->lastTaps;
+            else if (auto borrowed=view(features,bytes)) input=borrowed;
             else memcpy(input.contents,features,bytes);
             linear(0,input,fc,10240,2048,pending);
             bind(7,{fc,scales[0],norm});

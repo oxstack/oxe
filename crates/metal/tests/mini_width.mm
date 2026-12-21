@@ -6,6 +6,8 @@
 
 // Standalone scheduling diagnostic. Keep synthetic uniform panels separate
 // from mini_gate.py, which measures the real route histogram and combine.
+static constexpr int widths[] = {1, 2, 3, 4, 8, 16};
+
 static NSString *shader() {
     auto source = [NSMutableString stringWithString:@"#define MINI_GRAPH 1\n"];
     for (NSString *file in @[
@@ -23,7 +25,7 @@ static NSString *shader() {
     }
     for (NSString *kind in @[ @"pair", @"down4", @"down6" ]) {
         bool pair = [kind isEqualToString:@"pair"];
-        for (int w = 1; w <= 16; w *= 2) {
+        for (int w : widths) {
             [source appendFormat:
                         @"kernel void test_%@_%d(device const uchar *g, device const uchar *u,"
                          " device const float4 *x, device float *y, uint2 p [[thread_position_in_grid]],"
@@ -72,7 +74,7 @@ int main(int argc, char **argv) {
             auto ref = buf(64 * n * 4, 0);
             if (!ref)
                 return 1;
-            for (int w = 1; w <= 16; w *= 2) {
+            for (int w : widths) {
                 @autoreleasepool {
                     auto key = [NSString stringWithFormat:@"test_%@_%d", kind, w];
                     auto op = [device newComputePipelineStateWithFunction:[lib newFunctionWithName:key]
@@ -114,8 +116,11 @@ int main(int argc, char **argv) {
                                 return 4;
                     }
                     std::sort(times, times + 9);
-                    printf("%s %lu %.6f %g\n", key.UTF8String, op.maxTotalThreadsPerThreadgroup, times[4],
-                           *(float *)ref.contents);
+                    // One packed weight pass per expert, independent of W.
+                    unsigned bytes = 64 * 2048 * 512 / 256 *
+                                     (n == 512 ? 2 * 144 : [kind isEqualToString:@"down6"] ? 210 : 144);
+                    printf("%s %lu %.6f %g %.1f GB/s\n", key.UTF8String, op.maxTotalThreadsPerThreadgroup,
+                           times[4], *(float *)ref.contents, bytes / (times[4] * 1e6));
                     fflush(stdout);
                 }
             }

@@ -128,33 +128,37 @@ kernel void draft_tile(device const uchar *w, device const float *x, device floa
     auto block=w+(group*2+row/4)*(k/256)*1152;
     simdgroup_float8x8 c[2];
     for (uint i=0;i<2;++i) c[i]=make_filled_simdgroup_matrix<float,8,8>(0.f);
-    for (uint base=0;base<k;base+=32) {
-        uint j=base/32%8;
+    for (uint base=0;base<k;base+=256) {
+        // Adjacent sub-blocks share the packed codes. Expose both
+        // nibbles and the constant scale offsets to the compiler.
         auto g=block+base/256*1152;
-        auto scales=(device const half2 *)g;
-        auto packed=*(device const uint4 *)(g+128+j/2*256+stripe*64+r*8);
-        auto pair=mini_gemv_q4k_x8(g,r,j,float2(scales[r/2]),float2(scales[4+r/2]),packed);
-        auto input=(device const float4 *)(x+min(row,rows-1)*k+base+stripe*8);
-        half4 lo=half4(input[0]), hi=half4(input[1]);
-        simdgroup_barrier(mem_flags::mem_threadgroup);
-        auto src=(threadgroup half4 *)(a+stripe*64+row*8);
-        src[0]=lo;
-        src[1]=hi;
         #pragma unroll
-        for (uint i=0;i<2;++i) {
-            Stripe s=pair.get(i);
-            auto dst=(threadgroup half4 *)(b+stripe*128+(row*2+i)*8);
-            dst[0]=half4(s.lo*s.d-s.m);
-            dst[1]=half4(s.hi*s.d-s.m);
-        }
-        simdgroup_barrier(mem_flags::mem_threadgroup);
-        #pragma unroll
-        for (uint t=0;t<4;++t) {
-            simdgroup_half8x8 l,right;
-            simdgroup_load(l,a+t*64,8);
+        for (uint j=0;j<8;++j) {
+            auto scales=(device const half2 *)g;
+            auto packed=*(device const uint4 *)(g+128+j/2*256+stripe*64+r*8);
+            auto pair=mini_gemv_q4k_x8(g,r,j,float2(scales[r/2]),float2(scales[4+r/2]),packed);
+            auto input=(device const float4 *)(x+min(row,rows-1)*k+base+j*32+stripe*8);
+            half4 lo=half4(input[0]), hi=half4(input[1]);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            auto src=(threadgroup half4 *)(a+stripe*64+row*8);
+            src[0]=lo;
+            src[1]=hi;
+            #pragma unroll
             for (uint i=0;i<2;++i) {
-                simdgroup_load(right,b+t*128+i*64,8,ulong2(0),true);
-                simdgroup_multiply_accumulate(c[i],l,right,c[i]);
+                Stripe s=pair.get(i);
+                auto dst=(threadgroup half4 *)(b+stripe*128+(row*2+i)*8);
+                dst[0]=half4(s.lo*s.d-s.m);
+                dst[1]=half4(s.hi*s.d-s.m);
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            #pragma unroll
+            for (uint t=0;t<4;++t) {
+                simdgroup_half8x8 l,right;
+                simdgroup_load(l,a+t*64,8);
+                for (uint i=0;i<2;++i) {
+                    simdgroup_load(right,b+t*128+i*64,8,ulong2(0),true);
+                    simdgroup_multiply_accumulate(c[i],l,right,c[i]);
+                }
             }
         }
     }

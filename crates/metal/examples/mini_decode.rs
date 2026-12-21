@@ -186,20 +186,31 @@ fn main() -> Result<(), String> {
         }
         return Ok(());
     }
-    let mut plain = [Vec::new(), Vec::new()];
-    for case in ["prose", "rust", "warm", "linear", "tree", "cold"] {
+    let mut plain = std::collections::HashMap::new();
+    for (case, workload) in [
+        ("prose", "prose"),
+        ("rust", "rust"),
+        ("warm", "warm"),
+        ("linear", "rust"),
+        ("tree", "rust"),
+        ("tree_prose", "prose"),
+        ("tree_warm", "warm"),
+        ("cold", "cold"),
+    ] {
+        let tree = case.starts_with("tree");
+        let speculative = tree || case == "linear";
         let mut cpu = Vec::new();
         let mut metal = Vec::new();
         for gpu in [false, true, true, false] {
             let mut e = make()?;
-            let mut draft = if matches!(case, "linear" | "tree") {
+            let mut draft = if speculative {
                 let mut d = DsparkModel::load(&sidecar, 28, 2048, 130560, 4352, 8)?;
                 if std::env::var("OXE_MINI_METAL_DSPARK").as_deref() == Ok("on") {
                     d.apply_draft_vocab_from_env(&target)?;
                 }
                 let mut driver = DsparkDriver::new(&mut e, d, 0)?;
                 driver.sam_enabled = false;
-                driver.tree_enabled = case == "tree";
+                driver.tree_enabled = tree;
                 driver.horizon = driver.tree_enabled;
                 Some(driver)
             } else {
@@ -208,13 +219,18 @@ fn main() -> Result<(), String> {
             if gpu {
                 oxe_metal::moe::attach(&mut e)?;
             }
-            let prompt = match case {
+            let prompt = match workload {
                 "prose" => &prose,
                 "cold" => &long,
                 _ => &code,
             };
-            if case == "warm" {
+            if workload == "warm" {
                 oxe_metal::resident_prompt(&mut e, &long[..512]).ok_or("resident warm prefix")?;
+                // The discarded edit must never enter the draft prefix.
+                if let Some(d) = &mut draft {
+                    d.model
+                        .queue_prefill_features(&pool, e.tapped_prefill(), 0, 512);
+                }
                 let saved = e.save_recurrent();
                 e.prefill(&pool, &prose, 256);
                 e.restore_recurrent(&saved);
@@ -234,7 +250,7 @@ fn main() -> Result<(), String> {
             let start = Instant::now();
             while ids.len() < 64 {
                 if let Some(d) = &mut draft {
-                    if case == "tree" {
+                    if tree {
                         d.step_tree(&e, &pool, next, &mut block);
                     } else {
                         d.step(&e, &pool, next, &mut block);
@@ -255,11 +271,10 @@ fn main() -> Result<(), String> {
                 }
             }
             let (accepted, drafted) = draft.map_or((0, 0), |d| (d.stats.accepted, d.stats.drafted));
-            if matches!(case, "linear" | "tree") {
-                assert_eq!(plain[gpu as usize], ids[..64], "{case} gpu={gpu}");
-            }
-            if case == "rust" {
-                plain[gpu as usize] = ids[..64].to_vec();
+            if speculative {
+                assert_eq!(plain[&(workload, gpu)], ids[..64], "{case} gpu={gpu}");
+            } else {
+                plain.insert((workload, gpu), ids[..64].to_vec());
             }
             let reference = if gpu { &mut metal } else { &mut cpu };
             if reference.is_empty() {
