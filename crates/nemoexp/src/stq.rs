@@ -1655,7 +1655,7 @@ impl Store {
         } else {
             let mut order = std::mem::take(&mut self.order);
             order.clear();
-            order.extend(0..count);
+            order.extend((0..count).filter(|&i| weights[i] != 0.));
             order.sort_unstable_by_key(|&i| group[i]);
             let result = self.wide(arena, block, group, &order, latent, stats, cancel);
             self.order = order;
@@ -1671,6 +1671,9 @@ impl Store {
                 };
                 let first = (batch * 8 + token) * 10;
                 for (rank, &weight) in weights[first..][..10].iter().enumerate() {
+                    if weight == 0. {
+                        continue;
+                    }
                     let row = &self.scratch.outputs[(first + rank) * NANO.latent..][..NANO.latent];
                     for (a, v) in acc.iter_mut().zip(row) {
                         *a += weight * v;

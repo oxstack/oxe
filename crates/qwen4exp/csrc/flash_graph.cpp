@@ -791,6 +791,9 @@ struct fg_ctx {
 
     // Lever B: Layer-adaptive + batch-aware MoE expert pruning (decode/verify only; 0.0f = strict disabled!)
     bool  allow_fast_decode = true;
+    fg_union_fn union_run = nullptr;
+    int union_budget = 0;
+    mutable bool union_used = false; // written only by router worker zero
     float moe_prune_tau = 0.0f;
     float moe_prune_tau_solo = 0.0f;
     int   moe_prune_min_k = 0;
@@ -22487,6 +22490,14 @@ float fg_ctx_verify_cand_val(const fg_ctx * c, int lane) {
 
 void fg_ctx_set_moe_prune(fg_ctx * c, float tau, int min_k) {
     fg_ctx_set_moe_prune_v2(c, tau, 0.0f, min_k, 0, 0);
+}
+
+bool fg_ctx_set_union(fg_ctx * c, int budget, fg_union_fn run) {
+    const bool used = c->union_used;
+    c->union_used = false;
+    c->union_run = run;
+    c->union_budget = budget;
+    return used;
 }
 
 void fg_ctx_set_moe_prune_v2(fg_ctx * c, float tau, float tau_solo, int min_k, int edge_first, int edge_last) {

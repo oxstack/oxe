@@ -3251,6 +3251,7 @@ pub struct Qwen4Engine {
     extent_identity: Option<(u64, u64)>,
     fast_relax_delta: f32,
     fast_gap_lock: f32,
+    governor: qwen4exp::qwen4_experts::Governor,
     fast_moe_prune_tau: f32,
     fast_moe_prune_tau_solo: f32,
     fast_moe_min_k: usize,
@@ -3562,11 +3563,48 @@ impl Qwen4Engine {
         kv_v_q4: bool,
         draft_model: Option<&Path>,
     ) -> Result<Self> {
+        Self::open_placed(
+            path,
+            context,
+            threads,
+            threads_batch,
+            spec_depth,
+            extra_vocab_ids,
+            npu_mode,
+            gpu_mode,
+            kv_v_q4,
+            draft_model,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_placed(
+        path: &Path,
+        context: usize,
+        threads: usize,
+        threads_batch: usize,
+        spec_depth: usize,
+        extra_vocab_ids: &[i32],
+        npu_mode: Option<&str>,
+        gpu_mode: Option<&str>,
+        kv_v_q4: bool,
+        draft_model: Option<&Path>,
+        team: Option<&[usize]>,
+    ) -> Result<Self> {
         if !(1..=1_048_576).contains(&context) || threads == 0 || threads_batch == 0 {
             return Err(EngineError(
                 "invalid Qwen4 context size or thread count".into(),
             ));
         }
+        let (threads, threads_batch) = if let Some(team) = team {
+            if team.is_empty() {
+                return Err(EngineError("empty compute mask".into()));
+            }
+            (threads.min(team.len()), threads_batch.min(team.len()))
+        } else {
+            (threads, threads_batch)
+        };
         // Keep explicit widths larger than a restricted mask from triggering
         // the oversubscribed OpenMP fallback on every graph dispatch.
         #[cfg(target_os = "linux")]
@@ -3684,7 +3722,11 @@ impl Qwen4Engine {
         // The graph pads visible attention cells to 256 positions.
         let padded_ctx = context.next_multiple_of(256) as u32;
         let mut ctx = GraphCtx::try_new_kv(&model, padded_ctx, kv_v_q4).map_err(EngineError)?;
-        ctx.set_executor_capacity(threads.max(threads_batch));
+        if let Some(team) = team {
+            ctx.set_executor_cpus(&team[..threads.max(threads_batch)]);
+        } else {
+            ctx.set_executor_capacity(threads.max(threads_batch));
+        }
         if kv_v_q4 {
             eprintln!("qwen4-kv: enabled opt-in Q4_0 V-cache (K=Q8_0, V=Q4_0)");
         }
@@ -4135,6 +4177,7 @@ impl Qwen4Engine {
             extent_identity,
             fast_relax_delta: 0.0,
             fast_gap_lock: 0.0,
+            governor: Default::default(),
             fast_moe_prune_tau: 0.0,
             fast_moe_prune_tau_solo: 0.0,
             fast_moe_min_k: 0,
@@ -5784,6 +5827,7 @@ impl Qwen4Engine {
 
         // Use the same rule for the C++ wave decision and the Rust commit.
         // Copy verification needs neither candidate logits nor a relaxed wave B.
+        let mut pruned = false;
         let exact_copy = used_sam || used_hybrid || used_cheap_tree;
         let protect_copy = !need_all_logits && exact_copy && self.is_fast_mode_active();
         if protect_copy {
@@ -5899,6 +5943,10 @@ impl Qwen4Engine {
                     .map(|npu| npu.begin_prefill_lease(n))
             };
             let mut am = [0i32; qwen4exp::mtp_graph::MAX_VERIFY];
+            let adaptive = !exact_copy && n <= 16 && self.governor.budget() > 0;
+            if adaptive {
+                self.ctx.set_union_budget(self.governor.budget());
+            }
             let verified = {
                 if is_tree {
                     self.ctx.verify_tree_argmax(
@@ -5913,6 +5961,9 @@ impl Qwen4Engine {
                         .verify_argmax(vslice, v_threads, &mut am[..n], &mut self.spec_hbuf)
                 }
             };
+            if adaptive {
+                pruned = self.ctx.set_union_budget(0);
+            }
             if protect_copy {
                 self.ctx.set_verify_relax_v2(
                     self.fast_relax_delta,
@@ -6013,6 +6064,9 @@ impl Qwen4Engine {
             let tok_r = vtoks[idx] as u32;
             committed_toks[r] = tok_r;
             self.lookup.push(tok_r);
+        }
+        if pruned {
+            self.governor.commit(commit_m);
         }
         self.spec_win.record_commit(commit_m, &path);
         self.spec_win.full_rows = need_all_logits && rank == 0;
@@ -7085,6 +7139,7 @@ impl Qwen4Engine {
         let path_len;
         let mut argmaxes = Vec::<u32>::with_capacity(n);
         let mut prepared = None;
+        let mut pruned = false;
 
         let v_threads = active_threads(n, self.threads, self.threads_verify);
         if let Some(ref exp) = self._experts {
@@ -7202,6 +7257,11 @@ impl Qwen4Engine {
             let mut am = [0i32; qwen4exp::mtp_graph::MAX_VERIFY];
             // Arm only head witnesses. Hidden and recurrent rows stay complete.
             self.ctx.arm_verify(&[], !self.is_fast_mode_active());
+            let adaptive =
+                !used_pl && triple.is_none() && !used_vtcm && n <= 16 && self.governor.budget() > 0;
+            if adaptive {
+                self.ctx.set_union_budget(self.governor.budget());
+            }
             let mut verify = || {
                 if is_tree {
                     self.ctx.verify_tree_argmax(
@@ -7226,6 +7286,9 @@ impl Qwen4Engine {
             } else {
                 verify()
             };
+            if adaptive {
+                pruned = self.ctx.set_union_budget(0);
+            }
             self.ctx.set_verify_survival(&[]);
             verified.map_err(EngineError)?;
             if let Some(mean_unique) = self
@@ -7326,6 +7389,9 @@ impl Qwen4Engine {
         }
         self.spec_drafted += n_drafts as u64;
         self.spec_accepted += accepted as u64;
+        if pruned {
+            self.governor.commit(commit_m);
+        }
         self.spec_win.record_commit(commit_m, &path);
         self.spec_win.full_rows = need_all_logits && rank == 0;
 
@@ -7532,6 +7598,8 @@ impl Engine for Qwen4Engine {
             // Keep the validated mapping active across prefill, copy probes
             // and verification. Switching it off discards its resident pages.
             self.configure_request_controls(controls);
+            self.governor
+                .configure(controls.is_fast() && !controls.is_turbo(), 8);
         } else {
             self.set_decode_mode(controls);
         }
@@ -7539,12 +7607,15 @@ impl Engine for Qwen4Engine {
     }
     fn set_decode_mode(&mut self, mode: FastMode) {
         self.set_fast_mode(mode);
+        self.governor
+            .configure(mode.is_fast() && !mode.is_turbo(), 8);
         if let Some(exp) = &self._experts {
             exp.set_stq_decode(sidecar_decode_mode(mode));
             exp.set_lowrank_decode(mode.is_fast().then_some(mode.is_turbo()));
         }
     }
     fn set_fast_mode(&mut self, mode: FastMode) {
+        self.governor.configure(false, 8);
         if let Some(exp) = &self._experts {
             exp.set_stq_decode(false);
             exp.set_lowrank_decode(None);
@@ -11026,7 +11097,12 @@ mod tests {
         //    SAM-15 (`0.00 ms` bypass) on non-ephemeral scope, while `None` (ephemeral) skips it!
         let ws_store = std::sync::Arc::new(crate::workspace_sam::WorkspaceSamStore::new());
         let ws_key = crate::workspace_sam::WorkspaceSamKey::new(42, "coding-sess");
-        ws_store.observe_tokens(&ws_key, &span);
+        ws_store.observe_repo(&ws_key, &span);
+        let other = crate::workspace_sam::WorkspaceSamScope::new(
+            crate::workspace_sam::WorkspaceSamKey::new(43, "coding-sess"),
+            ws_store.clone(),
+        );
+        assert!(!other.try_draft(&span[..6], 6, 15, &mut Vec::new()));
         let ws_scope = crate::workspace_sam::WorkspaceSamScope::new(ws_key, ws_store);
 
         live_sam.reset();
@@ -11080,6 +11156,17 @@ mod tests {
         assert_eq!(cm, 16);
         assert_eq!(argmaxes.len(), 16);
         assert_eq!(path[15], 15);
+        argmaxes.clear();
+        let kept = walk_verified_tree_path(
+            &vtoks,
+            &parents,
+            16,
+            |cur| if cur == 2 { 42 } else { (106 + cur) as u32 },
+            &mut path,
+            &mut argmaxes,
+        );
+        assert_eq!(kept, 3);
+        assert_eq!(argmaxes, [106, 107, 42]);
     }
 
     #[test]

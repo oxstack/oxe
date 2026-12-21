@@ -2368,6 +2368,7 @@ dependencies = [
  "half",
  "int8-gemm",
  "io-uring",
+ "kernels-sys",
  "libc",
  "memmap2",
  "model",
