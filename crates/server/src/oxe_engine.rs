@@ -3036,6 +3036,17 @@ impl Engine for OxeEngine {
         self.sam_scope_new_turn = scope.is_some();
         self.sam_scope = scope;
     }
+    fn select_decode_mode(&mut self, request: FastMode, copy: bool) -> Result<()> {
+        let mode = if copy { FastMode::Strict } else { request };
+        self.set_decode_mode(mode);
+        if mode.is_fast() && !mode.is_turbo() {
+            if let Err(e) = self.eng.start_cpm_decode() {
+                self.set_fast_mode(FastMode::Strict);
+                return Err(EngineError(e));
+            }
+        }
+        Ok(())
+    }
     fn set_decode_mode(&mut self, mode: FastMode) {
         // This dense model gains nothing from router pruning. Substitutions
         // broke both short imports and long workspace copies. Bound only the
@@ -3056,6 +3067,14 @@ impl Engine for OxeEngine {
         self.set_fast_mode(mode);
     }
     fn set_fast_mode(&mut self, mode: FastMode) {
+        if !mode.is_fast() && std::env::var_os("OXE_DSPARK_LOG").is_some() {
+            if let Some(d) = &self.dspark {
+                eprintln!(
+                    "DSpark totals: passes={} drafted={} accepted={}",
+                    d.stats.steps, d.stats.drafted, d.stats.accepted
+                );
+            }
+        }
         if let Some(driver) = &mut self.dflash2 {
             driver.loop1_deferred = mode.config().is_some_and(|cfg| cfg.loop1_deferred);
         }
@@ -3250,6 +3269,12 @@ impl Engine for OxeEngine {
         Ok(self.eng.logits())
     }
     fn prefill(&mut self, tokens: &[u32]) -> Result<&[f32]> {
+        if tokens.len() > 1 && self.eng.kv_type() == model::engine::KvType::Tq4 {
+            for token in tokens {
+                self.prefill(std::slice::from_ref(token))?;
+            }
+            return Ok(self.eng.logits());
+        }
         if tokens.is_empty() {
             return Err(EngineError("empty prefill".into()));
         }
@@ -3311,7 +3336,11 @@ impl Engine for OxeEngine {
     /// `OXE_PREFILL_QUIET=0`). DSpark stays on `prefill_state_only` (capturing hidden taps without
     /// computing discarded intermediate logits) and queues taps lazily; MTP keeps the normal path.
     fn prefill_quiet(&mut self, tokens: &[u32]) -> Result<()> {
-        if self.mtp.is_some() || tokens.len() < 2 || !quiet_prefill() {
+        if self.eng.kv_type() == model::engine::KvType::Tq4
+            || self.mtp.is_some()
+            || tokens.len() < 2
+            || !quiet_prefill()
+        {
             return self.prefill(tokens).map(|_| ());
         }
         if self.eng.pos() + tokens.len() > self.eng.n_ctx {

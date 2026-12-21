@@ -202,6 +202,32 @@ fn distance(t: [f32; 4], v: [f32; 4], start: usize, s: f32, h: &Metric) -> f32 {
 pub(crate) fn vq(w: Block, s: f32, h: &Metric, out: &mut Vec<u8>) -> Block {
     let mut q = [0.; 16];
     let mut bits = 0u32;
+    // Without feedback the four codes are independent. Keep the same
+    // operation order per code and let LLVM vectorize across sub-vectors.
+    if h.0.is_none() {
+        let mut best = [f32::INFINITY; 4];
+        let mut indices = [0usize; 4];
+        for (code, entry) in BOOK.iter().enumerate() {
+            let scaled = entry.map(|x| s * f32::from(x));
+            for lane in 0..4 {
+                let mut cost = 0.;
+                for j in 0..4 {
+                    let delta = w[lane * 4 + j] - scaled[j];
+                    cost += delta * delta;
+                }
+                if cost < best[lane] {
+                    best[lane] = cost;
+                    indices[lane] = code;
+                }
+            }
+        }
+        for (lane, index) in indices.into_iter().enumerate() {
+            bits |= (index as u32) << (lane * 6);
+            q[lane * 4..lane * 4 + 4].copy_from_slice(&BOOK[index].map(f32::from));
+        }
+        out.extend_from_slice(&bits.to_le_bytes()[..3]);
+        return q;
+    }
     for start in [12, 8, 4, 0] {
         let t = target(w, q, start, s, h);
         let mut best = f32::INFINITY;

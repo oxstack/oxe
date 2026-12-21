@@ -30,12 +30,15 @@ pub enum KvType {
     KV8,
     /// Q8_0 keys and Q4_0 values (explicit lossy configuration).
     K8V4,
+    /// Request-local MiniCPM5 fast KV over a strict F16 prompt.
+    Tq4,
 }
 
 impl KvType {
     pub fn parse(s: &str) -> Option<KvType> {
         match s.trim().to_ascii_lowercase().as_str() {
             "f16" | "" => Some(KvType::F16),
+            "tq4" => Some(KvType::Tq4),
             "k8" => Some(KvType::K8),
             "v8" => Some(KvType::V8),
             "q4_0" | "k8v4" => Some(KvType::K8V4),
@@ -48,7 +51,7 @@ impl KvType {
         match std::env::var("OXE_KV_TYPE") {
             Err(_) => Ok(KvType::F16),
             Ok(v) => KvType::parse(&v)
-                .ok_or_else(|| format!("OXE_KV_TYPE={v}: expected f16, k8, v8, kv8 or k8v4")),
+                .ok_or_else(|| format!("OXE_KV_TYPE={v}: expected f16, k8, v8, kv8, k8v4 or tq4")),
         }
     }
     pub fn for_model(d: &crate::desc::ModelDesc) -> Result<Self, String> {
@@ -58,7 +61,12 @@ impl KvType {
         {
             Ok(Self::KV8)
         } else {
-            Self::from_env()
+            // The model is always constructed for strict prefill. TQ4 is
+            // activated separately after entering fast generation.
+            match Self::from_env()? {
+                Self::Tq4 => Ok(Self::F16),
+                kv => Ok(kv),
+            }
         }
     }
     /// Persist the original F16 ABI verbatim.
@@ -71,6 +79,7 @@ impl KvType {
     }
     pub fn name(self) -> &'static str {
         match self {
+            KvType::Tq4 => "tq4",
             KvType::F16 => "f16",
             KvType::K8 => "k8",
             KvType::V8 => "v8",
