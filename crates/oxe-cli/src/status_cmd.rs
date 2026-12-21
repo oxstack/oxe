@@ -84,6 +84,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         }
         if let (Some(id), Some(bytes)) = (row["id"].as_str(), row["stq_sidecar_bytes"].as_u64()) {
             let badge = match row["stq_sidecar_extension"].as_str() {
+                Some("oxq2h") => ".oxq2h",
                 Some("oxqstq") => ".oxqstq",
                 Some("oxstq") => ".oxstq",
                 _ => "STQ",

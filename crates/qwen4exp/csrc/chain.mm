@@ -45,6 +45,13 @@ struct Arg {
     size_t offset;
     Arg(Buffer buf=nil,size_t off=0):b(buf),offset(off){}
 };
+static bool routedEnabled() {
+    static const bool enabled=[] {
+        const char *v=std::getenv("OXE_METAL_ROUTED");
+        return v && !strcmp(v,"1");
+    }();
+    return enabled;
+}
 struct Chain {
     std::mutex lock;
     id<MTLDevice> dev=MTLCreateSystemDefaultDevice();
@@ -65,7 +72,10 @@ struct Chain {
         // prefill library. Decode has a separate, unchanged numerical path.
         const char *mma=std::getenv("OXE_METAL_MMA_PREFILL");
         slabPrefill=!step && mma && !strcmp(mma,"on");
-        if(slabPrefill) opt.preprocessorMacros=@{@"QWEN_SLAB_PREFILL": @1};
+        auto macros=[NSMutableDictionary dictionary];
+        if(slabPrefill) macros[@"QWEN_SLAB_PREFILL"]=@1;
+        if(routedEnabled()) macros[@"QWEN_ROUTED"]=@1;
+        opt.preprocessorMacros=macros;
         opt.mathMode=MTLMathModeSafe;
         opt.mathFloatingPointFunctions=MTLMathFloatingPointFunctionsPrecise;
         NSError *err=nil;
@@ -190,7 +200,7 @@ static unsigned denseLowFormat(ggml_tensor *t) {
     X(step_mm6_1) X(step_mm6_2) X(step_mm6_3) X(step_mm6_4) X(step_mm6_6) X(step_mm8_1)\
     X(step_mm8_2) X(step_mm8_3) X(step_mm8_4) X(step_ple) X(step_ple_bf16) X(step_pool)\
     X(step_post_norm) X(step_q6_wide) X(step_q8_wide) X(step_qkv) X(step_raise_1)\
-    X(step_raise_2) X(step_raise_3) X(step_raise_4) X(step_raise_6) X(step_reset) X(step_route)\
+    X(step_raise_2) X(step_raise_3) X(step_raise_4) X(step_raise_6) X(step_reset) X(step_route) X(step_scores4)\
     X(step_shared_1) X(step_shared_2) X(step_shared_3) X(step_shared_4) X(step_shared_6)\
     X(step_small_1) X(step_small_2) X(step_small_3) X(step_small_4) X(step_tail) X(step_tiles)\
     X(step_tree_pool)
@@ -209,6 +219,7 @@ struct StepPipelines {
     bool ready=false;
     explicit StepPipelines(id<MTLLibrary> lib) {
         for(size_t i=0;i<std::size(stepNames);++i) {
+            if(i==size_t(StepOp::step_scores4) && !routedEnabled()) continue;
             NSString *name=[NSString stringWithUTF8String:stepNames[i]];
             auto fn=[lib newFunctionWithName:name];
             if(!fn || ![fn.name isEqualToString:name]) {
@@ -438,7 +449,9 @@ extern "C" bool fg_metal_chain(RecurrentLayer *layers,unsigned count,unsigned ro
                 flat((rows-skip)*512);
             };
             auto mix=[&](unsigned i) {
-                start("hc_norm",{res,weight(a.norm[i]),norm}); send(rows*4);
+                if(i) start("step_post_norm",{res,out,inj,weight(a.norm[i]),norm});
+                else start("hc_norm",{res,weight(a.norm[i]),norm});
+                send(rows*4);
                 start(stepName(injectKernel(a.inject[i])),{weight(a.inject[i]),norm,inj}); send(4,rows);
                 dense(a.down[i],norm,low);
                 start("hc_silu",{low}); flat(rows*256);
@@ -561,7 +574,6 @@ extern "C" bool fg_metal_chain(RecurrentLayer *layers,unsigned count,unsigned ro
                 start("recurrent_norm",{y,weight(a.g_norm),weights ? proj : wide}); send(rows*32);
             }
             dense(a.proj,y,out);
-            start("hc_post",{res,out,inj}); flat(rows*2048);
             mix(1);
             auto &e=a.experts;
             auto arena=expertBuffer(dev,e);
@@ -611,12 +623,15 @@ extern "C" bool fg_metal_chain(RecurrentLayer *layers,unsigned count,unsigned ro
                     [enc setBytes:e.offsets length:sizeof(e.offsets) atIndex:3]; flat(256);
                     start("expert_assign",{picks,starts,tiles});
                     [enc setBytes:&routes length:4 atIndex:3]; send((routes+127)/128,1,128);
-                    auto gateName=e.gate_format==23 ? "qwen_pair_iq4" : "qwen_pair"+std::to_string(e.gate_format);
+                    bool fused=e.gate_format==4 || e.gate_format==23;
+                    auto gateName=fused ? "qwen_swiglu"+std::to_string(e.gate_format) : "qwen_pair"+std::to_string(e.gate_format);
                     start(gateName.c_str(),{arena,x,act,proj,tiles});
                     [enc setBytes:&nrows length:4 atIndex:5]; send(16,groups,128);
-                    if(preview) start("qwen_swish_active",{act,proj,tiles});
-                    else start("qwen_swish",{act,proj});
-                    send(256,groups,128);
+                    if(!fused) {
+                        if(preview) start("qwen_swish_active",{act,proj,tiles});
+                        else start("qwen_swish",{act,proj});
+                        send(256,groups,128);
+                    }
                     auto downName=e.down_format==5 ? "qwen_down" : "qwen_down"+std::to_string(e.down_format);
                     start(downName.c_str(),{arena,act,proj,tiles});
                     [enc setBytes:&e.gate length:4 atIndex:4]; send(32,groups,128);

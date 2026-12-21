@@ -35,7 +35,7 @@ impl NemoSession {
             || !self.tokens.starts_with(&seam.tokens)
             || prompt.get(cut..) != self.tokens.get(old_cut..old_n)
             || seam.fingerprint != shared.plan.fingerprint
-            || seam.kv_fp8 != shared.kv_fp8
+            || seam.kv_mode != shared.kv_mode
             || (end.is_none() && self.window.is_some())
             || end.is_some_and(|s| !self.tokens.starts_with(&s.tokens))
         {

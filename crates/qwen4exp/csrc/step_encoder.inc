@@ -420,10 +420,21 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
                 profile=false;
             }
         }
+        // Stage-boundary timestamps alone can include work from a sibling
+        // encoder. A GPU event orders the passes without a host round trip.
+        auto boundary=profile && in.isolate ? [dev newEvent] : nil;
+        if(profile && in.isolate && !boundary) {
+            fprintf(stderr,"Metal step isolation unavailable\n");
+            profile=false;
+        }
         auto enc=profile ? probe.begin(cmd,Norm) : [cmd computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
         auto stage=[&](Stage nextStage) {
             if(!profile || !ok) return;
             [enc endEncoding];
+            if(boundary) {
+                [cmd encodeSignalEvent:boundary value:probe.count];
+                [cmd encodeWaitForEvent:boundary value:probe.count];
+            }
             enc=probe.begin(cmd,nextStage);
             if(!enc) ok=false;
         };
@@ -742,7 +753,11 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             mix(a.norm[1],a.down[1],a.up[1],a.inject[1],true);
             stage(Router);
             unsigned routes=rows*8, expertThreads=rows>=2 ? 128 : 32;
-            start(StepOp::expert_scores,{mixed,weight(a.router),low}); send(32,rows);
+            if(rows==4 && routedEnabled()) {
+                start(StepOp::step_scores4,{mixed,weight(a.router),low}); send(256);
+            } else {
+                start(StepOp::expert_scores,{mixed,weight(a.router),low}); send(32,rows);
+            }
             // Shared gate/up and router scores only read mixed. The
             // route selection barrier joins them before shared down
             // runs alongside expert gate/up (disjoint out and norm).
@@ -796,7 +811,7 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
                 start(downName,{l.arena,norm,proj,tiles});
                 bytes(4,&e.gate,4);
                 if(ok) [enc dispatchThreadgroupsWithIndirectBuffer:grid indirectBufferOffset:gridOffset+12
-                           threadsPerThreadgroup:MTLSizeMake(rows==4 ? 64 : expertThreads,1,1)];
+                           threadsPerThreadgroup:MTLSizeMake(downName==StepOp::step_down_small ? 64 : expertThreads,1,1)];
             }
             if(fusedDown) {
                 stage(Down);
@@ -895,7 +910,7 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
         if(profile) {
             // Count the concurrent schedule. Counter collection itself
             // uses serial passes and does not issue these barriers.
-            fprintf(stderr,"metal_step_schedule rows=%u barriers=%u\n",rows,barriers);
+            fprintf(stderr,"metal_step_schedule rows=%u barriers=%u isolated=%u\n",rows,barriers,unsigned(in.isolate));
             double first=prefix ? prefix.GPUStartTime : cmd.GPUStartTime;
             double wall=elapsed(before),gpu=(cmd.GPUEndTime-first)*1000;
             // Buffer timestamps can overlap even on the same queue.

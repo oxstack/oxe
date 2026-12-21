@@ -289,6 +289,9 @@ fn unpack(m: &Matrix, row: usize, w: &mut [f32; D]) {
                 };
                 *v = scale * f32::from(a);
             }
+        } else if let Some(planes) = &m.q5_planes {
+            planes.unpack_row(row, &mut w[..m.cols]);
+            return;
         } else {
             let five = m.policy == MatrixPolicy::Q5Had;
             let bytes = if five {

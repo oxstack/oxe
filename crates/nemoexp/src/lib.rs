@@ -18,24 +18,29 @@ mod oracle;
 mod oxmx4z;
 mod pack_cache;
 mod q4;
+mod q4_sparse;
 mod q5;
+mod q5_planes;
 mod q8;
 mod rotation;
 mod stats;
 pub mod stq;
 #[cfg(test)]
 mod test_alloc;
+pub mod tq4;
+pub mod vq;
 mod weights;
 #[cfg(feature = "testkit")]
 pub use engine::mini::{
     mini_batch_engine, mini_copy_engine, mini_engine, mini_stitch_engine, mini_stq_engine,
+    mini_vq_engine,
 };
 pub use engine::{
     prefill_batch, Engine, NemoSession, NemoShared, PrefixStore, Snapshot, MAX_VERIFY_ROWS,
 };
 pub use weights::{
-    inspect, inspect_with_env, is_directory, kv_budget, kv_fp8, write_thin_bundle, KV_BYTES,
-    RESERVE,
+    inspect, inspect_with_env, is_directory, kv_budget, kv_budget_mode, kv_fp8, kv_mode, kv_tq4,
+    write_thin_bundle, KvMode, KV_BYTES, RESERVE,
 };
 
 /// Check a Linux CPU list with the same bounds and range rules as Nano affinity.

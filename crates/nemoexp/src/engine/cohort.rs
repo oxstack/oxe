@@ -10,13 +10,13 @@ impl NemoSession {
         } else {
             0
         };
-        self.reserved as u64 * weights::kv_budget(self.graph.shared.kv_fp8) - credit
+        self.reserved as u64 * weights::kv_budget_mode(self.graph.shared.kv_mode) - credit
     }
 
     // A write inside the old prefix (state load, reset, deep rewind) needs
     // a fresh reservation. A failed charge leaves all logical rows intact.
     pub(super) fn detach(&mut self, arena: &mut Arena) -> Result<()> {
-        let credit = self.reserved as u64 * weights::kv_budget(self.graph.shared.kv_fp8)
+        let credit = self.reserved as u64 * weights::kv_budget_mode(self.graph.shared.kv_mode)
             - self.private_bytes();
         let available = self.graph.shared.available;
         if credit != 0 {

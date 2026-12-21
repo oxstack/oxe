@@ -128,6 +128,21 @@ kernel void step_hc(device const uchar *down,device const uchar *inject,
     bool scale=p.x>=256;
     auto w=scale ? inject : down;
     float sum[W]={};
+#ifdef QWEN_ROUTED
+    // Each eight-lane subgroup reads its common scale directly from
+    // the same R4 block as the codes. Keep the 32-float4 lane stride.
+    w+=(p.x%256)/4*256*136;
+    uint row=p.x%4;
+    for(uint j=lane;j<2048;j+=32) {
+        auto block=w+j/8*136;
+        half d=((device const half *)block)[row];
+        auto codes=*(device const char4 *)(block+8+j%8/2*32+row*8+j%2*4);
+        half4 a=d*half4(codes);
+        #pragma unroll
+        for(uint t=0;t<W;++t)
+            sum[t]+=dot(float4(a),x[min(first+t,rows-1)*2048+j]);
+    }
+#else
     // R4 stores four half scales and four interleaved rows per block.
     // Load one scale per lane for 32 blocks, then broadcast within
     // each eight-lane subgroup. Preserve the original per-lane dot order.
@@ -146,6 +161,7 @@ kernel void step_hc(device const uchar *down,device const uchar *inject,
                 sum[t]+=dot(float4(a),x[min(first+t,rows-1)*2048+(base+k)*8+lane]);
         }
     }
+#endif
     for(uint t=0;t<W;++t) if(first+t<rows) {
         float v=simd_sum(sum[t])*.25f;
         if(!lane) {
@@ -232,19 +248,20 @@ kernel void step_shared(device const uchar *gate,device const uchar *up,
 SHARED(1) SHARED(2) SHARED(3) SHARED(4) SHARED(6) SHARED(8) SHARED(13)
 #undef SHARED
 
-kernel void step_post_norm(device float4 *res, device const float4 *out,
-                           device const float *inject, device const float4 *gamma,
-                           device float4 *norm, uint row [[threadgroup_position_in_grid]],
-                           uint lane [[thread_index_in_simdgroup]]) {
-    float ss=0;
-    float4 cached[16];
+// One SIMD group per expert on four-row verification. Reuse each
+// FP32 router weight four times without changing the lane reduction.
+kernel void step_scores4(device const float4 *x,device const float4 *w,device float *scores,
+                         uint expert [[threadgroup_position_in_grid]],
+                         uint lane [[thread_index_in_simdgroup]]) {
+    float sums[4]={};
     for(uint j=lane;j<512;j+=32) {
-        float4 v=res[row*512+j]+out[row/4*512+j]*inject[row];
-        res[row*512+j]=cached[j/32]=v;
-        ss+=dot(v,v);
+        float4 b=w[expert*512+j];
+        for(uint t=0;t<4;++t) sums[t]+=dot(x[t*512+j],b);
     }
-    float s=rsqrt(simd_sum(ss)/2048.f+1.e-6f);
-    for(uint j=lane;j<512;j+=32) norm[row*512+j]=cached[j/32]*s*gamma[row%4*512+j];
+    for(uint t=0;t<4;++t) {
+        float score=simd_sum(sums[t]);
+        if(!lane) scores[t*256+expert]=score;
+    }
 }
 
 // One compact descriptor per active expert. Lanes for each expert are
@@ -274,7 +291,7 @@ kernel void step_route(device const float *scores,device Pick *picks,
     uint count=simd_sum(first);
     if(!lane) {
         uint groups=routes>=16 ? 4 : 1;
-        grid[0]=256/groups; grid[3]=routes==32 ? 512 : 1024/groups;
+        grid[0]=256/groups; grid[3]=1024/groups;
         grid[1]=grid[4]=count;
         grid[2]=grid[5]=1;
     }
@@ -324,7 +341,6 @@ kernel void step_tiles(device Pick *picks,device const uint *counts,
 // gate/up row has eight 256-value blocks. Keep unpack4's final half rounding.
 inline void step_r4_pair(device const uchar *w,uint n,uint k,thread half4 (&v)[2][2]) {
     // Each lane owns eight adjacent K values in a 256-value block.
-    float level=iq4_level(k/8);
     w+=(n/4*8+k/256)*560;
     uint sub=k%256/32;
     uint2 bits=*(device const uint2 *)(w+48+sub*64+k%32/8*16+n%2*8);
@@ -333,7 +349,7 @@ inline void step_r4_pair(device const uchar *w,uint n,uint k,thread half4 (&v)[2
         float d=((device const float *)w)[i]*char(w[16+sub*4+i]);
         for(uint h=0;h<2;++h) {
             uchar4 c=as_type<uchar4>((bits[h]>>(r*4))&0x0f0f0f0fu);
-            v[r][h]=half4(d*iq4_lookup(level,c));
+            v[r][h]=half4(d*iq4_lookup(c));
         }
     }
 }
@@ -387,8 +403,14 @@ inline void step_pair(device const uchar *w,uint n,uint k,uint width,thread half
     auto scales=(device const half2 *)w;
     float2 d=float2(scales[r/2])*float2(sc);
     float2 m=float2(scales[4+r/2])*float2(bias);
-    for(uint i=0;i<2;++i) for(uint h=0;h<2;++h)
-        v[i][h]=half4(d[i]*float4(as_type<uchar4>(code[2*i+h]))-m[i]);
+    // Each unsigned code fits in five bits. The FP32 spacing at 2^23
+    // is one, so inserting the code in the significand and subtracting
+    // the bias gives the exact integer before scaling.
+    for(uint i=0;i<2;++i) for(uint h=0;h<2;++h) {
+        uint4 bits=uint4(as_type<uchar4>(code[2*i+h]));
+        float4 value=as_type<float4>(bits|0x4b000000u)-8388608.f;
+        v[i][h]=half4(d[i]*value-m[i]);
+    }
 }
 
 // Specialize common route counts so the K loop has no per-token
@@ -400,10 +422,11 @@ inline void step_routes(device const uchar *w,device const float4 *x,device floa
     // R4 stores channel pairs (0,2) and (1,3) in the same bytes.
     constexpr uint delta=Q==23 ? 2 : 1;
     if(Q==23) row=row/4*4+row%4/2;
-    // At eight routes the gate/up kernel already holds 32 accumulators.
-    // Decode four values at a time there to limit register pressure.
+    // Reuse both channels even at eight routes for Q4_K and IQ4_XS.
+    // Keep the narrower Q5_K loads for the eight-route projection.
     constexpr bool low=Q==2 || Q==3 || Q==42;
-    constexpr bool paired=!low && (down || W<=4);
+    constexpr bool widePair=routedPairs() && (Q==4 || Q==23);
+    constexpr bool paired=!low && (down || W<=4 || widePair);
     uint routes[W];
     float2 g[W]={},u[W]={};
     for(uint t=0;t<W;++t) routes[t]=ids[min(t,n-1)];
@@ -412,7 +435,7 @@ inline void step_routes(device const uchar *w,device const float4 *x,device floa
         if(paired && Q==23) {
             step_r4_pair(w,row,j*4,va);
             step_r4_pair(w+bytes,row,j*4,vb);
-        } else if(paired && W<=4) {
+        } else if(paired && (W<=4 || widePair)) {
             step_pair<Q>(w,row,j*4,width,va);
             if(!down) step_pair<Q>(w+bytes,row,j*4,width,vb);
         } else if(paired) for(uint r=0;r<2;++r) {
@@ -459,7 +482,46 @@ inline void step_routes(device const uchar *w,device const float4 *x,device floa
     }
 }
 
-template<uint Q,uint Tile=8,bool down=(Q==5)>
+// For at most four routes, use both channel pairs of a Q5_K half
+// block. Reuse each activation across four output channels and retain
+// the original two float4 dots per lane in each 256-value K block.
+template<uint W>
+inline void step_down_quad(device const uchar *w,device const float4 *x,device float *out,
+                           device const StepTile *tile,uint row,uint lane) {
+    float2 sums[W][2]={};
+    uint routes[W];
+    for(uint t=0;t<W;++t) routes[t]=tile->route[min(t,tile->count-1)];
+    for(uint j=lane*2;j<128;j+=64) {
+        for(uint r=0;r<2;++r) {
+            half4 v[2][2];
+            step_pair<5>(w,row+2*r,j*4,512,v);
+            for(uint h=0;h<2;++h) {
+                float4 a=float4(v[0][h]),b=float4(v[1][h]);
+                for(uint t=0;t<W;++t) {
+                    float4 val=x[routes[t]*128+j+h];
+                    sums[t][r]+=float2(dot(a,val),dot(b,val));
+                }
+            }
+        }
+    }
+    for(uint t=0;t<W;++t) if(t<tile->count) for(uint r=0;r<2;++r) {
+        float2 val=simd_sum(sums[t][r]);
+        if(!lane) *(device float2 *)(out+routes[t]*2048+row+2*r)=val;
+    }
+}
+
+kernel void step_down_small(device const uchar *arena,device const float4 *x,device float *out,
+                            device const StepTile *tiles,constant uint &bytes,
+                            uint2 p [[thread_position_in_grid]],uint lane [[thread_index_in_simdgroup]]) {
+    auto tile=tiles+p.y;
+    auto w=arena+tile->offset+2*bytes;
+    uint row=p.x/32*4;
+    if(tile->count==1) step_down_quad<1>(w,x,out,tile,row,lane);
+    else if(tile->count==2) step_down_quad<2>(w,x,out,tile,row,lane);
+    else if(tile->count) step_down_quad<4>(w,x,out,tile,row,lane);
+}
+
+template<uint Q,bool down=(Q==5)>
 kernel void step_expert(device const uchar *arena, device const float4 *x,device float *out,
                         device const StepTile *tiles,constant uint &bytes,
                         uint2 p [[thread_position_in_grid]],uint lane [[thread_index_in_simdgroup]]) {
@@ -469,12 +531,13 @@ kernel void step_expert(device const uchar *arena, device const float4 *x,device
     uint count=tile->count;
     if(!count) return;
     auto w=arena+tile->offset+(down ? 2*bytes : 0);
+    constexpr uint Tile=8;
     for(uint first=0;first<count;first+=Tile) {
         uint n=min(Tile,count-first);
         auto ids=tile->route+first;
         if(n==1) step_routes<Q,1,down>(w,x,out,ids,n,bytes,2*p.x,lane);
         else if(n==2) step_routes<Q,2,down>(w,x,out,ids,n,bytes,2*p.x,lane);
-        else if(Tile==4 || n<=4) step_routes<Q,4,down>(w,x,out,ids,n,bytes,2*p.x,lane);
+        else if(n<=4) step_routes<Q,4,down>(w,x,out,ids,n,bytes,2*p.x,lane);
         else step_routes<Q,8,down>(w,x,out,ids,n,bytes,2*p.x,lane);
     }
 }
@@ -486,18 +549,13 @@ EXPERT(4)
 EXPERT(23)
 EXPERT(5)
 #undef EXPERT
-#define PROJECT(Q,D,NAME) template [[host_name(NAME)]] kernel void step_expert<Q,8,D>(device const uchar *,device const float4 *,device float *,device const StepTile *,constant uint &,uint2,uint);
+#define PROJECT(Q,D,NAME) template [[host_name(NAME)]] kernel void step_expert<Q,D>(device const uchar *,device const float4 *,device float *,device const StepTile *,constant uint &,uint2,uint);
 PROJECT(5,false,"step_gate5")
 PROJECT(2,true,"step_down2")
 PROJECT(3,true,"step_down3")
 PROJECT(4,true,"step_down4")
 PROJECT(42,true,"step_down42")
 #undef PROJECT
-// An expert appears at most once per token. Keep the eight-route
-// accumulator path out of the common one-to-four-row down projection.
-template [[host_name("step_down_small")]] kernel void step_expert<5,4>(
-    device const uchar *,device const float4 *,device float *,device const StepTile *,constant uint &,uint2,uint);
-
 // Histories are token-major in the record banks, channel-major in ggml.
 kernel void step_history(device const float *prev,device float *next,constant uint &accepted,
                          uint i [[thread_position_in_grid]]) {

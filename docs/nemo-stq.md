@@ -51,7 +51,7 @@ On the machine holding the full safetensors checkpoint, export the dense tensors
 nemo_stq_pack --write-thin-bundle CHECKPOINT OUT_DIR
 ```
 
-Transfer the exported directory and the matching pack together. The exporter leaves the pack in place so you can reuse it without making another copy. The directory contains `dense.safetensors`, `thin_manifest.json`, `params.json`, `tekken.json` and available tokenizer and generation metadata. Shared experts stay in the dense file. The destination needs no original shards.
+Transfer the exported directory and the matching pack together. Both `model.oxstq` and `model.oxq2h` (including OXQ2H-TITAN) use the same dense export. The exporter leaves the pack in place so you can reuse it without making another copy. The directory contains `dense.safetensors`, `thin_manifest.json`, `params.json`, `tekken.json` and available tokenizer and generation metadata. Shared experts stay in the dense file. The destination needs no original shards.
 
 Pass the exported directory and pack to `Engine::open_stq`. Opening reads the dense file to verify the bundle checksum and checks the original checkpoint fingerprint against the pack. The checksum detects corruption. Use a trusted source for both artifacts. This standalone session uses packed experts throughout, including prefill. Strict inference and the server's decode-only `:fast` mode still require the full checkpoint.
 

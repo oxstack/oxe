@@ -1,4 +1,5 @@
 //! Synchronous, borrowed Metal views with per-matrix no-copy registrations.
+pub(crate) mod dsa;
 use crate::{
     oxmx4z::{Record, TABLE},
     q8, Batch, Row, NANO,
