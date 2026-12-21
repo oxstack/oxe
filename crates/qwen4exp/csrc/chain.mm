@@ -55,7 +55,7 @@ static bool stepTilesEnabled() {
 static bool moeTilesEnabled() {
     static const bool enabled=[] {
         const char *v=std::getenv("OXE_METAL_MOE_TILES");
-        return !v || !strcmp(v,"1");
+        return v && !strcmp(v,"1");
     }();
     return enabled;
 }
