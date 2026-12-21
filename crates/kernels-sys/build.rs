@@ -194,6 +194,9 @@ fn main() {
     if use_asm {
         println!("cargo:rustc-cfg=draft_asm");
         cc::Build::new()
+            .file(csrc.join("prefill_glue.S"))
+            .compile("oxe_prefill_glue");
+        cc::Build::new()
             .flag(CPU_ARCH)
             .define("KERNELS_SYS_WAVE2", None)
             .define("KERNELS_SYS_WAVE4", None)
