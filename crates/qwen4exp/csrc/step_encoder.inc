@@ -1,4 +1,7 @@
+#include <cmath>
+#include <vector>
 #include "step_policy.h"
+#include "planes.inc"
 #include <chrono>
 #include <memory>
 #include <sys/mman.h>
@@ -200,6 +203,11 @@ struct MetalStep {
     std::map<ggml_tensor *,Arg> weights;
     Buffer headNorm=nil, bounds=nil, sparse=nil;
     bool normReady=false;
+    std::vector<unsigned> hot;
+    ggml_tensor *normHead=nullptr;
+    Buffer replayInput=nil;
+    Arg replayWeight;
+    unsigned replayRows=0;
     Buffer scratch[24]={}, ple[2]={};
     ggml_tensor *pleHist=nullptr;
     unsigned bank=0,accepted=0,pos=0;
@@ -235,6 +243,36 @@ struct MetalStep {
         detach();
     }
 };
+// Replay only the projection. The final mixed inputs remain intact until
+// the next step, including across accept/rewind. No KV mutation here.
+bool fg_step_copy_head(MetalStep *s,unsigned row,float *dst) {
+    @autoreleasepool {
+        if(!s || row>=s->replayRows || !s->normHead) return false;
+        std::lock_guard guard(step_chain().lock);
+        auto cmd=[s->queue commandBuffer];
+        auto enc=[cmd computeCommandEncoder];
+        auto output=[s->queue.device newBufferWithLength:248320*4 options:MTLResourceStorageModeShared];
+        if(!enc || !output) return false;
+        auto q=s->normHead->type;
+        auto op=q==GGML_TYPE_Q6_K ? StepOp::step_mm6_1 :
+                q==GGML_TYPE_Q5_K ? StepOp::step_mm5_1 : StepOp::step_mm8_1;
+        [enc setComputePipelineState:stepPipelines()[op]];
+        [enc setBuffer:s->replayWeight.b offset:s->replayWeight.offset atIndex:0];
+        [enc setBuffer:s->replayInput offset:row*2048*4 atIndex:1];
+        [enc setBuffer:output offset:0 atIndex:2];
+        unsigned dims[]={2048,248320,1,0};
+        [enc setBytes:dims length:16 atIndex:3];
+        [enc dispatchThreadgroups:MTLSizeMake(1,248320/(q==GGML_TYPE_Q8_0 ? 4 : 8),1)
+            threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+        [enc endEncoding];
+        [cmd commit];
+        [cmd waitUntilCompleted];
+        if(cmd.status!=MTLCommandBufferStatusCompleted) return false;
+        memcpy(dst,output.contents,248320*4);
+        return true;
+    }
+}
+
 void fg_step_free(MetalStep *s) { delete s; }
 void fg_step_accept(MetalStep *s,unsigned n) {
     s->drain(); // A shorter re-commit supersedes any previous advance.
@@ -384,10 +422,12 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
         // bounds and topological order were checked in fg_decode_impl.
         auto paths=tmp(MaxRows*(MaxRows+1));
         auto lists=in.sampleK ? tmp(25*256*64*2) : nil;
-        if(in.auditHead) {
-            alloc(s.headNorm,248320);
+        bool screening=in.auditHead || in.certHead;
+        s.replayRows=0;
+        if(screening) {
+            alloc(s.headNorm,5*248320);
             alloc(s.bounds,2*MaxRows*248320);
-            alloc(s.sparse,MaxRows*248320);
+            if(in.auditHead) alloc(s.sparse,MaxRows*248320);
         }
         if(!ok) return false;
         auto path=static_cast<unsigned *>(paths.contents);
@@ -405,6 +445,12 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
         if(!s.live) import_history(current,ple.hist,9);
         if(profile) history_ms+=elapsed(stamp);
         memcpy(mixed.contents,in.embedding,rows*2048*4);
+        if(auto *batch=in.chats) {
+            if(rows!=1 || batch->count>8 || batch->index>=batch->count || in.sampleK) return false;
+            if(batch->index+1==batch->count)
+                for(unsigned i=0;i<batch->index;++i)
+                    memcpy(fp(mixed)+(i+1)*2048,batch->mixed[i],2048*4);
+        }
         memcpy(tokens.contents,in.tokens,rows*4);
         // Queue residency must not extend a borrowed arena's lifetime
         // through another context's command buffers.
@@ -862,7 +908,12 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             if(ok) [enc setBuffer:scores offset:0 atIndex:5];
             send(n,1,256);
         };
-        head(0,in.earlyHead ? 2 : rows);
+        if(auto *batch=in.chats) {
+            if(batch->index+1==batch->count) {
+                stage(Head);
+                dense(in.head,mixed,logits,false,batch->count);
+            }
+        } else if(!in.certHead) head(0,in.earlyHead ? 2 : rows);
         if(in.sampleK) {
             // Reuse the projection scratch for final (logit, ID) pairs.
             start(StepOp::step_topk_stripe,{logits,lists});
@@ -871,26 +922,34 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             bytes(2,&in.sampleK,4); send(rows);
         }
         unsigned dims[]={248320,rows};
-        if(in.auditHead) {
+        if(screening) {
+            auto sparse=in.auditHead ? s.sparse : logits;
+            auto winners=in.auditHead ? counts : ids;
+            auto watched=in.auditHead ? inj : watch;
             stage(Screen);
             unsigned fmt=in.head->type==GGML_TYPE_Q6_K ? 1 : in.head->type==GGML_TYPE_Q5_K ? 0 : 2;
             static constexpr StepOp headNorm[]={StepOp::head_norm5,StepOp::head_norm6,StepOp::head_norm8};
             static constexpr StepOp bound[]={StepOp::head_bound5,StepOp::head_bound6,StepOp::head_bound8};
             static constexpr StepOp refine[]={StepOp::head_refine5,StepOp::head_refine6,StepOp::head_refine8};
             auto w=weight(in.head);
-            if(!s.normReady) {
+            if(s.normHead!=in.head) {
                 start(headNorm[fmt],{w,s.headNorm});
                 send(dims[0]);
             }
-            start(bound[fmt],{w,mixed,s.headNorm,s.bounds});
-            bytes(4,dims,4); send(dims[0],rows);
-            start(StepOp::head_cut,{s.bounds,scale}); bytes(2,dims,4); send(rows,1,256);
-            start(refine[fmt],{w,mixed,s.bounds,scale,s.sparse});
+            start(StepOp::head_input,{mixed,low}); send(rows);
+            start(bound[fmt],{w,mixed,s.headNorm,s.bounds,low});
             bytes(5,dims,4); send(dims[0],rows);
-            start(StepOp::step_max_stripe,{s.sparse,scores}); bytes(2,dims,4); send(256,rows);
-            start(StepOp::step_argmax,{s.sparse,counts,tokens,inj}); bytes(4,dims,8);
+            start(StepOp::head_cut,{s.bounds,scale}); bytes(2,dims,8); send(rows,1,256);
+            start(refine[fmt],{w,mixed,s.bounds,scale,sparse,tokens});
+            bytes(6,dims,8); send(dims[0],rows);
+            start(StepOp::step_max_stripe,{sparse,scores}); bytes(2,dims,4); send(256,rows);
+            start(StepOp::step_argmax,{sparse,winners,tokens,watched}); bytes(4,dims,8);
             if(ok) [enc setBuffer:scores offset:0 atIndex:5];
             send(rows,1,256);
+            if(rows>1) {
+                start(StepOp::head_second,{sparse,winners,low});
+                bytes(3,dims,4); send(rows,1,256);
+            }
         }
         [enc endEncoding];
         if(!ok) {
@@ -941,11 +1000,54 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             if(!probe.report(rows,wall,gpu,in.gather_ms))
                 fprintf(stderr,"Metal step invalid timestamp samples\n");
         }
+        static const bool planes=[] {
+            auto v=std::getenv("OXE_METAL_Q6_PLANES_AUDIT");
+            return v && !strcmp(v,"1");
+        }();
+        // Run once under the chain lock. Never substitute pruned logits
+        // for the complete row used by sampling, recovery or replay.
+        static bool audited=false;
+        if(planes && !audited && !in.chats && !in.certHead && in.head->type==GGML_TYPE_Q6_K &&
+           dev.recommendedMaxWorkingSetSize>dev.currentAllocatedSize+(768ull<<20)) {
+            if(s.hot.empty()) {
+                auto scores=fp(logits);
+                std::vector<unsigned> order(248320);
+                for(unsigned i=0;i<order.size();++i) {
+                    if(!std::isfinite(scores[i])) return false;
+                    order[i]=i;
+                }
+                std::partial_sort(order.begin(),order.begin()+1024,order.end(),
+                                  [&](unsigned a,unsigned b) { return scores[a]>scores[b]; });
+                s.hot.assign(order.begin(),order.begin()+1024);
+            } else {
+                auto w=weight(in.head);
+                if(!audit_planes(dev,chain.lib,s.queue,w.b,w.offset,mixed,
+                                 rows>1 ? in.tokens[1] : in.tokens[0],fp(logits),s.hot.data())) return false;
+                audited=true;
+            }
+        }
+        if(screening) {
+            s.normHead=in.head;
+            if(in.certHead) {
+                s.replayInput=mixed;
+                s.replayWeight=weight(in.head);
+                s.replayRows=rows;
+            }
+            if(profile) {
+                auto a=fp(in.auditHead ? s.sparse : logits);
+                auto n=rows*248320;
+                fprintf(stderr,"metal_survivors rows=%u kept=%zu total=%u\n",rows,
+                        size_t(std::count_if(a,a+n,[](float v){return v!=-INFINITY;})),n);
+            }
+        }
         if(in.auditHead) {
-            s.normReady=true;
             for(unsigned t=0;t<rows;++t) {
                 auto id=static_cast<unsigned *>(ids.contents)[t];
-                if(id>=248320 || id!=static_cast<unsigned *>(counts.contents)[t] ||
+                float second=-INFINITY;
+                if(rows>1) for(unsigned j=0;j<248320;++j)
+                    if(j!=id) second=std::max(second,fp(logits)[t*248320+j]);
+                if((rows>1 && second!=fp(low)[t]) || memcmp(fp(watch)+t,fp(inj)+t,4) ||
+                   id>=248320 || id!=static_cast<unsigned *>(counts.contents)[t] ||
                    memcmp(fp(logits)+t*248320+id,fp(s.sparse)+t*248320+id,4)) {
                     fprintf(stderr,"Metal head mismatch rows=%u row=%u\n",rows,t);
                     return false;
@@ -990,7 +1092,8 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
             if(ready) s.advance=pipes[StepOp::step_advance];
             if(!s.advance) for(auto &l:s.layers) l.advanced=nil;
         }
-        result={fp(logits),fp(res),fp(watch),static_cast<const int32_t *>(ids.contents),evaluated,static_cast<const uint32_t *>(proj.contents)};
+        if(in.chats) in.chats->mixed[in.chats->index]=fp(mixed);
+        result={fp(logits),fp(res),fp(watch),static_cast<const int32_t *>(ids.contents),evaluated,static_cast<const uint32_t *>(proj.contents),in.certHead && rows>1 ? fp(low) : nullptr};
         return true;
     }
 }

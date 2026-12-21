@@ -12,6 +12,7 @@ using namespace metal;
 #define QWEN_STEP 1'
     cat crates/kernels-sys/csrc/apple_matrix.metal crates/qwen4exp/csrc/grouped.metal \
         crates/metal/src/gdn.metal crates/qwen4exp/csrc/{qsa,chain,step}.metal
+    cat crates/qwen4exp/csrc/planes.metal
     echo ')metal"'
 } >"$tmp/step_source.h"
 subset=vendor/ggml-subset

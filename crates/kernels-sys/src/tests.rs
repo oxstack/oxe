@@ -3411,7 +3411,7 @@ fn wave2_fused_head_and_rms() {
 #[cfg(all(draft_asm, target_os = "linux"))]
 #[test]
 fn minicpm5_paired_q_gate_bitwise() {
-    let (k, n, ty) = (2048, 4096, QType::Q4K);
+    let (k, n, ty) = (2048, if wave14_range() { 8192 } else { 4096 }, QType::Q4K);
     let mut rng = Rng::new(0x2048_4096);
     let act = random_act(ty.act(), k, &mut rng);
     let mut pack = || {
@@ -3424,7 +3424,7 @@ fn minicpm5_paired_q_gate_bitwise() {
     let mut a = vec![f32::NAN; n];
     let mut b = a.clone();
     // Exercise nonuniform row partitions as well as the final panel.
-    for r in [0..584, 584..4088, 4088..4096] {
+    for r in [0..584, 584..n - 8, n - 8..n, 0..n] {
         let offset = r.start * ty.row_bytes(k);
         // SAFETY: disjoint whole panels, full input row and separate outputs.
         let used = unsafe {
@@ -4110,6 +4110,226 @@ fn minicpm5_norm_bench() {
             100,
         );
         assert_eq!(q, dst);
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod tsunami {
+    use super::*;
+
+    #[cfg(draft_asm)]
+    unsafe extern "C" {
+        fn oxe_w14_slice(
+            ty: i32,
+            k: i32,
+            out: *mut f32,
+            w: *const u8,
+            x: *const u8,
+            n: i32,
+        ) -> bool;
+    }
+
+    fn weights(ty: QType, k: usize, n: usize) -> (Vec<u8>, Vec<u8>) {
+        let mut rng = Rng::new(321);
+        let act = random_act(ty.act(), k, &mut rng);
+        let rows = random_rows(ty, 64, k, &mut rng);
+        let mut tile = vec![0; rows.len()];
+        repack(ty, &rows, &mut tile, 64, k);
+        (tile.repeat(n.div_ceil(64)), act)
+    }
+
+    fn slice_widths(k: usize) -> std::collections::BTreeSet<usize> {
+        let mut widths = std::collections::BTreeSet::from([64, 8192, 296, 584, 592, 1168, 1176]);
+        for workers in [6, 7, 8, 9, 10, 12] {
+            for rows in [2048usize, 4096, 6144, 8192, 130560, 151936, 248320] {
+                if rows > 8192 && k != 2048 {
+                    continue;
+                }
+                widths.insert(rows / 8 / workers * 8);
+                widths.insert((rows / 8).div_ceil(workers) * 8);
+            }
+        }
+        widths
+    }
+
+    // Run twice in separate builds. Emit raw FP32 bits, including signed zero.
+    #[test]
+    #[ignore = "see tests/tsunami.sh"]
+    fn portable_snapshot() {
+        fn emit(values: &[f32]) {
+            println!(
+                "bits {:?}",
+                values.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+            );
+        }
+        for ty in [QType::Q4K, QType::Q6K] {
+            let widths = slice_widths(2048);
+            let (w, x) = weights(ty, 2048, *widths.last().unwrap());
+            for n in widths {
+                let mut out = vec![0.; n];
+                // SAFETY: allocation covers the largest rounded panel count.
+                unsafe {
+                    gemv_1lane_raw(ty, 2048, out.as_mut_ptr(), w.as_ptr(), x.as_ptr(), n);
+                }
+                emit(&out);
+            }
+            if ty == QType::Q4K {
+                let mut rng = Rng::new(1);
+                let xs: Vec<_> = (0..16)
+                    .map(|_| random_act(ty.act(), 2048, &mut rng))
+                    .collect();
+                let acts: Vec<_> = xs.iter().map(|x| x.as_ptr()).collect();
+                for t in 1..=16 {
+                    let mut out = vec![0.; 584 * t];
+                    let outs: Vec<_> = out
+                        .as_chunks_mut::<584>()
+                        .0
+                        .iter_mut()
+                        .map(|y| y.as_mut_ptr())
+                        .collect();
+                    // SAFETY: independent 584-row outputs and full activation rows.
+                    assert!(unsafe {
+                        gemv_lanes_raw(ty, 2048, &outs, w.as_ptr(), &acts[..t], 584)
+                    });
+                    emit(&out);
+                }
+            }
+        }
+    }
+
+    #[cfg(draft_asm)]
+    #[test]
+    fn wave14_slices() {
+        if !wave14_range() || !split_quant_supported() {
+            return;
+        }
+        for (ty, code) in [(QType::Q4K, 4), (QType::Q6K, 6)] {
+            for k in [2048, 2560, 3072, 4096] {
+                let widths = slice_widths(k);
+                let n = *widths.last().unwrap();
+                let (w, x) = weights(ty, k, n);
+                let mut expected = vec![0.; n];
+                gemv(ty, k, &mut expected, &w, &x);
+                for nc in widths {
+                    let mut out = vec![f32::NAN; nc];
+                    // SAFETY: whole panels, bounded by the largest tested span.
+                    assert!(
+                        unsafe {
+                            oxe_w14_slice(
+                                code,
+                                k as i32,
+                                out.as_mut_ptr(),
+                                w.as_ptr(),
+                                x.as_ptr(),
+                                nc as i32,
+                            )
+                        },
+                        "{ty:?} K={k} rows={nc}"
+                    );
+                    assert!(
+                        out.iter()
+                            .zip(&expected)
+                            .all(|(a, b)| a.to_bits() == b.to_bits()),
+                        "{ty:?} K={k} rows={nc}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(draft_asm)]
+    #[test]
+    fn sigmoid_top16_bits() {
+        let mut rng = Rng::new(160);
+        for trial in 0..128 {
+            let mut x = std::array::from_fn::<_, 160, _>(|_| rng.f32() * 20. - 10.);
+            match trial {
+                0 => x.fill(0.),
+                1 => x[..24].fill(1000.),
+                2 => x[..5].copy_from_slice(&[
+                    f32::NAN,
+                    f32::INFINITY,
+                    f32::NEG_INFINITY,
+                    -1000.,
+                    -0.,
+                ]),
+                3 => x.fill(f32::NEG_INFINITY),
+                _ => {}
+            }
+            let bias = std::array::from_fn::<_, 160, _>(|_| rng.f32() - 0.5);
+            for b in [None, Some(bias.as_slice())] {
+                let mut p = [0.; 160];
+                let mut ids = [-1; 16];
+                assert!(fused::sigmoid_top16(&x, b, &mut p, &mut ids));
+                let mut reference = [0.; 160];
+                ops::sigmoid(&x, &mut reference);
+                assert_eq!(p.map(f32::to_bits), reference.map(f32::to_bits));
+                if let Some(b) = b {
+                    for i in 0..160 {
+                        reference[i] += b[i];
+                    }
+                }
+                let mut expected = [-1; 16];
+                ops::argsort_top_k(&reference, 16, &mut expected, &mut [0; 160]);
+                assert_eq!(ids, expected);
+            }
+        }
+    }
+
+    #[cfg(draft_asm)]
+    #[test]
+    #[ignore = "pin to one core and run with OXE_W14_RANGE=off and on"]
+    fn bench_slices() {
+        fn time(name: &str, n: u32, mut f: impl FnMut()) {
+            let mut times = [0.; 11];
+            for sample in &mut times {
+                let start = std::time::Instant::now();
+                for _ in 0..n {
+                    f();
+                }
+                *sample = start.elapsed().as_secs_f64() * 1e6 / f64::from(n);
+            }
+            times.sort_by(f64::total_cmp);
+            eprintln!("{name} {:.3} us", times[5]);
+        }
+        for (ty, n) in [(QType::Q4K, 584), (QType::Q6K, 18656), (QType::Q4K, 4096)] {
+            let (w, x) = weights(ty, 2048, n);
+            let gate = w.clone();
+            let mut out = vec![0.; n];
+            let mut g = out.clone();
+            // SAFETY: fixed K and complete panels in separate allocations.
+            time(
+                &format!("{ty:?} {n}"),
+                if n > 4096 { 12 } else { 100 },
+                || unsafe {
+                    if n == 4096 {
+                        assert!(try_q_gate_q4(
+                            w.as_ptr(),
+                            gate.as_ptr(),
+                            x.as_ptr(),
+                            out.as_mut_ptr(),
+                            g.as_mut_ptr(),
+                            n
+                        ));
+                    } else {
+                        gemv_1lane_raw(ty, 2048, out.as_mut_ptr(), w.as_ptr(), x.as_ptr(), n);
+                    }
+                },
+            );
+        }
+        let mut rng = Rng::new(123);
+        let x = std::array::from_fn::<_, 160, _>(|_| rng.f32() * 10. - 5.);
+        let b = std::array::from_fn::<_, 160, _>(|_| rng.f32());
+        let mut p = [0.; 160];
+        let mut ids = [0; 16];
+        time("router reference", 10000, || {
+            ops::sigmoid(&x, &mut p);
+            let scores = std::array::from_fn::<_, 160, _>(|i| p[i] + b[i]);
+            ops::argsort_top_k(&scores, 16, &mut ids, &mut [0; 160]);
+        });
+        time("router native", 10000, || {
+            assert!(fused::sigmoid_top16(&x, Some(&b), &mut p, &mut ids))
+        });
     }
 }
 

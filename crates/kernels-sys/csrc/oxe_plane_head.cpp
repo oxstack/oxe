@@ -1,6 +1,8 @@
 #include "oxe_plane_head.h"
 #include "../../qwen4exp/csrc/plane_head.inc"
 #include <cstdlib>
+#include <cstdio>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -53,9 +55,9 @@ class Batch {
 
 #if defined(__linux__) && defined(O_TMPFILE)
 // Invert make_block_q6_Kx8 in bounded tiles. Write both streams directly
-// to an unnamed disk file. The kernel can evict clean pages even when the
-// engine has no swap. No writable mmap (ENOSPC must never deliver SIGBUS).
-static bool convert(int fd, const uint8_t *src, int rows) {
+// to anonymous memory or an unnamed disk file. Never write through a
+// file mapping (ENOSPC must not deliver SIGBUS).
+static bool convert(int fd, void *memory, const uint8_t *src, int rows) {
     constexpr int tile = 64;
     struct Tile { High hi[tile * 8]; Low lo[tile * 8]; };
     std::unique_ptr<Tile> t(new (std::nothrow) Tile);
@@ -73,11 +75,96 @@ static bool convert(int fd, const uint8_t *src, int rows) {
                 transpose<false>(raw, t->hi[r * 8 + b], t->lo[r * 8 + b], nullptr);
             }
         }
-        if (pwrite(fd, t->hi, sizeof(t->hi), row * 8 * sizeof(High)) != sizeof(t->hi) ||
+        if (memory) {
+            auto *hi = static_cast<High *>(memory);
+            auto *lo = reinterpret_cast<Low *>(hi + rows * 8);
+            std::memcpy(hi + row * 8, t->hi, sizeof(t->hi));
+            std::memcpy(lo + row * 8, t->lo, sizeof(t->lo));
+        } else if (pwrite(fd, t->hi, sizeof(t->hi), row * 8 * sizeof(High)) != sizeof(t->hi) ||
             pwrite(fd, t->lo, sizeof(t->lo), rows * 8 * sizeof(High) + row * 8 * sizeof(Low)) != sizeof(t->lo))
             return false;
     }
     return true;
+}
+
+static void *file_plane(const void *packed, size_t bytes, int rows) {
+    const char *home = std::getenv("HOME");
+    if (!home) return MAP_FAILED;
+    int fd = open(home, O_TMPFILE | O_RDWR | O_CLOEXEC, 0600);
+    if (fd < 0) return MAP_FAILED;
+    struct statfs fs{};
+    void *data = MAP_FAILED;
+    if (!fstatfs(fd, &fs) && fs.f_type != 0x01021994 /* tmpfs */ &&
+        convert(fd, nullptr, static_cast<const uint8_t *>(packed), rows) && !fdatasync(fd))
+        data = mmap(nullptr, bytes, PROT_READ, MAP_SHARED, fd, 0);
+    close(fd);
+    return data;
+}
+
+// Anonymous pages cannot be evicted without swap. Reserve headroom for
+// decode and respect the process's cgroup v2 limit when present.
+static bool room_for_plane(size_t bytes) {
+    const size_t need = bytes + (512u << 20);
+    auto *mem = std::fopen("/proc/meminfo", "r");
+    if (!mem) return false;
+    char line[4096];
+    size_t available = 0;
+    while (std::fgets(line, sizeof line, mem))
+        if (std::sscanf(line, "MemAvailable: %zu", &available) == 1) break;
+    std::fclose(mem);
+    if (available < need / 1024) return false;
+    auto *cg = std::fopen("/proc/self/cgroup", "r");
+    if (!cg) return false;
+    bool room = true;
+    while (std::fgets(line, sizeof line, cg)) {
+        if (std::strncmp(line, "0::/", 4)) continue;
+        line[std::strcspn(line, "\n")] = 0;
+        char path[4200];
+        for (;;) {
+            auto read_count = [&](const char *name, size_t &value) {
+                std::snprintf(path, sizeof path, "/sys/fs/cgroup%s/%s", line+3, name);
+                auto *f = std::fopen(path, "r");
+                if (!f) return false;
+                const bool ok = std::fscanf(f, "%zu", &value) == 1;
+                std::fclose(f);
+                return ok;
+            };
+            size_t limit, used;
+            if (read_count("memory.max", limit) &&
+                (!read_count("memory.current", used) || limit < need || used > limit - need)) {
+                room = false;
+                break;
+            }
+            auto *slash = std::strrchr(line+3, '/');
+            if (!slash) break;
+            *slash = 0;
+        }
+        break;
+    }
+    std::fclose(cg);
+    return room;
+}
+
+static void *anonymous_plane(const uint8_t *packed, size_t bytes, int rows, int advice = MADV_HUGEPAGE) {
+    // The two whitelisted sizes are page multiples even on 64 KiB kernels
+    // after rounding. Keep only the aligned subrange, read-only after fill.
+    constexpr size_t align = 2u << 20;
+    const long page = sysconf(_SC_PAGESIZE);
+    if (page <= 0 || align % page || !room_for_plane(bytes)) return MAP_FAILED;
+    const size_t len = (bytes + page - 1) / page * page;
+    void *raw = mmap(nullptr, len + align, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (raw == MAP_FAILED) return MAP_FAILED;
+    const size_t prefix = -reinterpret_cast<uintptr_t>(raw) & (align - 1);
+    auto *data = static_cast<uint8_t *>(raw) + prefix;
+    if (prefix) munmap(raw, prefix);
+    munmap(data + len, align - prefix);
+    if (madvise(data, len, advice) || !convert(-1, data, packed, rows) ||
+        mprotect(data, len, PROT_READ)) {
+        munmap(data, len);
+        return MAP_FAILED;
+    }
+    return data;
 }
 #endif
 
@@ -85,16 +172,11 @@ OxePlane *oxe_plane_open(const void *packed, size_t bytes, int rows) {
 #if defined(__linux__) && defined(O_TMPFILE)
     if (!packed || (rows != 130560 && rows != 248320) || bytes != size_t(rows) * 1680 || !supported())
         return nullptr;
-    const char *home = std::getenv("HOME");
-    if (!home) return nullptr;
-    int fd = open(home, O_TMPFILE | O_RDWR | O_CLOEXEC, 0600);
-    if (fd < 0) return nullptr;
-    struct statfs fs{};
+    const char *mode = std::getenv("OXE_PLANE_HEAD_THP");
     void *data = MAP_FAILED;
-    if (!fstatfs(fd, &fs) && fs.f_type != 0x01021994 /* tmpfs */ &&
-        convert(fd, static_cast<const uint8_t *>(packed), rows) && !fdatasync(fd))
-        data = mmap(nullptr, bytes, PROT_READ, MAP_SHARED, fd, 0);
-    close(fd);
+    if (!mode || std::strcmp(mode, "off") != 0)
+        data = anonymous_plane(static_cast<const uint8_t *>(packed), bytes, rows);
+    if (data == MAP_FAILED) data = file_plane(packed, bytes, rows);
     if (data == MAP_FAILED) return nullptr;
     auto *hi = static_cast<const High *>(data);
     auto *lo = reinterpret_cast<const Low *>(hi + rows * 8);

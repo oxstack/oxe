@@ -905,6 +905,22 @@ pub fn split_quant_supported() -> bool {
     }
 }
 
+/// Whether Linux packed projections use the extended Wave 14 shape range.
+pub fn wave14_range() -> bool {
+    #[cfg(all(draft_asm, target_os = "linux"))]
+    {
+        unsafe extern "C" {
+            fn oxe_w14_range() -> bool;
+        }
+        // SAFETY: immutable process setting with no arguments.
+        unsafe { oxe_w14_range() }
+    }
+    #[cfg(not(all(draft_asm, target_os = "linux")))]
+    {
+        false
+    }
+}
+
 // Only these shapes showed a repeatable gain over the existing assembly.
 // Keep the original C entries available for direct A/B measurements.
 #[cfg(draft_asm)]
@@ -936,6 +952,8 @@ unsafe fn wave6_decode(
         ) -> bool;
     }
     let kernel = match (ty, k, nc) {
+        #[cfg(target_os = "linux")]
+        (QType::Q4K, 2048, 8192 | 32768) if wave14_range() => return false,
         (QType::Q4K, 2048, 8192 | 32768) => oxe_w6_q4k,
         (QType::Q8_0, 512, 256) | (QType::Q8_0, 2048, 64) => oxe_w6_q80,
         _ => return false,
@@ -961,7 +979,8 @@ pub unsafe fn try_q_gate_q4(
     rows: usize,
 ) -> bool {
     #[cfg(all(draft_asm, target_os = "linux"))]
-    if (8..=4096).contains(&rows)
+    if (8..=8192).contains(&rows)
+        && (rows <= 4096 || wave14_range())
         && rows.is_multiple_of(8)
         && fused::enabled()
         && split_quant_supported()
@@ -976,9 +995,23 @@ pub unsafe fn try_q_gate_q4(
                 blocks: i32,
                 gout: *mut f32,
             );
+            fn oxe_q_gate_q4_base(
+                q: *const u8,
+                gate: *const u8,
+                act: *const u8,
+                out: *mut f32,
+                panels: i32,
+                blocks: i32,
+                gout: *mut f32,
+            );
         }
         // SAFETY: complete eight-row panels, fixed eight blocks per row.
-        unsafe { oxe_q_gate_q4(q, gate, act, out, (rows / 8) as i32, 8, gout) };
+        let kernel = if wave14_range() {
+            oxe_q_gate_q4
+        } else {
+            oxe_q_gate_q4_base
+        };
+        unsafe { kernel(q, gate, act, out, (rows / 8) as i32, 8, gout) };
         return true;
     }
     false
@@ -1657,6 +1690,7 @@ pub fn f32_to_f16(x: &[f32], y: &mut [u16]) {
 pub mod draft;
 pub mod fused;
 pub mod minicpm5;
+pub mod oxq3p;
 pub mod wave10;
 pub mod wave5;
 pub mod wave9;

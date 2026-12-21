@@ -10,9 +10,13 @@ pub use trellis::{rotate, Coding};
 pub type Result<T> = std::result::Result<T, &'static str>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
 pub enum Profile {
     Titan32,
     Titan48,
+    Cpm15,
+    Cpm25,
+    Cpm31,
 }
 #[derive(Clone, Copy, Debug)]
 pub enum Rank {
@@ -44,14 +48,21 @@ fn shape(k: usize, n: usize) -> Result<()> {
     }
     Ok(())
 }
+const PROFILES: [Profile; 5] = [
+    Profile::Titan32,
+    Profile::Titan48,
+    Profile::Cpm15,
+    Profile::Cpm25,
+    Profile::Cpm31,
+];
 fn high(profile: Profile, live: usize) -> usize {
-    (live
-        * match profile {
-            Profile::Titan32 => 14,
-            Profile::Titan48 => 36,
-        }
-        + 50)
-        / 100
+    match profile {
+        Profile::Titan32 => (live * 14 + 50) / 100,
+        Profile::Titan48 => (live * 36 + 50) / 100,
+        Profile::Cpm15 => 80.min(live),
+        Profile::Cpm25 => 128.min(live),
+        Profile::Cpm31 => 160.min(live),
+    }
 }
 fn stride(width: usize, q4: bool) -> usize {
     4 + width.div_ceil(16) * if q4 { 8 } else { 3 }
@@ -164,7 +175,7 @@ impl Weights<'_> {
             Coding::Trellis => b"OXQ2HT",
         });
         out.push(self.gate.is_some() as u8);
-        out.push((profile == Profile::Titan48) as u8);
+        out.push(profile as u8);
         for v in [k, self.up.len() / k, ids.len(), hi] {
             out.extend((v as u32).to_le_bytes())
         }
@@ -250,7 +261,7 @@ impl<'a> Expert<'a> {
     pub fn open(bytes: &'a [u8], fingerprint: [u8; 32]) -> Result<Self> {
         if bytes.len() < HEADER + 4
             || bytes[6] > 1
-            || bytes[7] > 1
+            || bytes[7] as usize >= PROFILES.len()
             || bytes[24..HEADER] != fingerprint
         {
             return Err("header or fingerprint mismatch");
@@ -265,11 +276,7 @@ impl<'a> Expert<'a> {
         let (k, n, live, hi) = (field(8), field(12), field(16), field(20));
         shape(k, n)?;
         let gate = bytes[6] != 0;
-        let profile = if bytes[7] == 0 {
-            Profile::Titan32
-        } else {
-            Profile::Titan48
-        };
+        let profile = PROFILES[bytes[7] as usize];
         if live > n
             || hi != high(profile, live)
             || bytes.len() != size(k, live, hi, gate)
@@ -307,11 +314,7 @@ impl<'a> Expert<'a> {
         self.coding
     }
     pub fn profile(&self) -> Profile {
-        if self.bytes[7] == 0 {
-            Profile::Titan32
-        } else {
-            Profile::Titan48
-        }
+        PROFILES[self.bytes[7] as usize]
     }
     pub fn live_neurons(&self) -> usize {
         self.live
@@ -343,18 +346,24 @@ impl<'a> Expert<'a> {
     /// Reference path with FP32 activations for comparison with ordered Metal.
     pub fn forward_fp32(&self, input: &[f32]) -> Result<Vec<f32>> {
         let mut work = Workspace::default();
-        self.forward_impl(input, &mut work, None)?;
+        self.forward_impl(input, &mut work, None, false)?;
         Ok(work.result)
     }
     /// Like `forward`, borrowing the output until the next workspace use.
     pub fn forward_with<'w>(&self, input: &[f32], work: &'w mut Workspace) -> Result<&'w [f32]> {
-        self.forward_impl(input, work, kernel::sdot())
+        self.forward_impl(input, work, kernel::sdot(), false)
+    }
+    /// MiniCPM5 only. Require the native panel for VQ, including partial down groups.
+    pub fn forward_panel<'w>(&self, input: &[f32], work: &'w mut Workspace) -> Result<&'w [f32]> {
+        let dot = kernel::panel().ok_or("native dotprod panel unavailable")?;
+        self.forward_impl(input, work, Some(dot), true)
     }
     fn forward_impl<'w>(
         &self,
         input: &[f32],
         work: &'w mut Workspace,
         panel_dot: Option<kernel::PanelDot>,
+        panel: bool,
     ) -> Result<&'w [f32]> {
         if input.is_empty() || !input.len().is_multiple_of(self.k) || input.len() / self.k > 8 {
             return Err("expected M x K with M=1..8");
@@ -381,7 +390,11 @@ impl<'a> Expert<'a> {
         rotate(input, rotated);
         let vq = panel_dot.filter(|_| self.coding == Coding::Vq && self.live > self.hi);
         if vq.is_some() {
-            kernel::quantize(rotated, q_input);
+            if panel {
+                kernel::quantize_panel(rotated, q_input, m)
+            } else {
+                kernel::quantize(rotated, q_input);
+            }
         }
         self.visit(|data, width, rows, q4, kind| {
             let down = matches!(kind, Projection::Down);
@@ -389,7 +402,11 @@ impl<'a> Expert<'a> {
             let x = if down {
                 rotate(hidden, projected);
                 if vq.is_some() {
-                    kernel::quantize(projected, q_hidden);
+                    if panel {
+                        kernel::quantize_panel(projected, q_hidden, m)
+                    } else {
+                        kernel::quantize(projected, q_hidden);
+                    }
                 }
                 &*projected
             } else {
@@ -473,7 +490,12 @@ fn vq_panels() {
         for m in 1..=8 {
             let input = &x[..m * k];
             let reference = expert
-                .forward_impl(input, &mut Workspace::default(), Some(kernel::vq_reference))
+                .forward_impl(
+                    input,
+                    &mut Workspace::default(),
+                    Some(kernel::vq_reference),
+                    false,
+                )
                 .unwrap()
                 .to_vec();
             let fp = expert.forward_fp32(input).unwrap();
@@ -491,6 +513,36 @@ fn vq_panels() {
             let delta = 10. * (noise(&fp) / noise(&reference)).log10();
             eprintln!("SwiGLU={} M={m} delta={delta:.5} dB", gate.is_some());
             assert!(delta.abs() < 0.05);
+        }
+    }
+}
+pub fn native_panel_available() -> bool {
+    kernel::panel().is_some()
+}
+
+#[test]
+fn profile_tags_and_splits() {
+    let data = vec![1.; 512 * 16];
+    let w = Weights {
+        k: 16,
+        gate: Some(&data),
+        up: &data,
+        down: &data,
+    };
+    for (tag, (profile, hi)) in PROFILES
+        .into_iter()
+        .zip([72, 184, 80, 128, 160])
+        .enumerate()
+    {
+        let bytes = w.pack(profile, Rank::Sum, [1; 32]).unwrap();
+        assert_eq!(bytes[7], tag as u8);
+        let e = Expert::open(&bytes, [1; 32]).unwrap();
+        assert_eq!((e.profile(), e.hi), (profile, hi));
+        if tag >= 2 {
+            assert_eq!(
+                stride(hi, true) + stride(512 - hi, false),
+                8 + hi / 16 * 8 + (512 - hi) / 16 * 3
+            );
         }
     }
 }

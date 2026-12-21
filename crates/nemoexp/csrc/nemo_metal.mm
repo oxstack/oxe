@@ -3,6 +3,7 @@
 #include <unistd.h>
 #include <unordered_map>
 #include <mutex>
+#include <memory>
 #include <algorithm>
 
 static const char source[] =
@@ -12,12 +13,12 @@ static const char source[] =
 struct Backend {
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
-    id<MTLComputePipelineState> pipeline[17];
+    id<MTLComputePipelineState> pipeline[19];
 };
 static Backend gpu;
 
 // Called exactly once through Rust OnceLock. All dispatch state is call-local.
-extern "C" bool nemo_metal_init(bool verbose, bool trellis) {
+extern "C" bool nemo_metal_init(bool verbose, bool trellis, bool sparseW2) {
     @autoreleasepool {
         gpu.device = MTLCreateSystemDefaultDevice();
         if (@available(macOS 15.0, *)) {
@@ -46,13 +47,15 @@ extern "C" bool nemo_metal_init(bool verbose, bool trellis) {
                              @"nemo_stq_project1", @"nemo_stq_sparse1",
                              @"nemo_stq_project2", @"nemo_stq_sparse2",
                              @"nemo_stq_project4", @"nemo_stq_sparse4",
-                             @"nemo_stq_project8", @"nemo_stq_sparse8"};
-        for (unsigned i = 0; i < (trellis ? 17u : 9u); ++i) {
+                             @"nemo_stq_project8", @"nemo_stq_sparse8",
+                             @"nemo_w2_compact", @"nemo_w2_sparse"};
+        for (unsigned i = 0; i < (sparseW2 ? 19u : 17u); ++i) {
+            if (!trellis && i >= 9 && i < 17) continue;
             id<MTLFunction> fn = [lib newFunctionWithName:names[i]];
             if (fn)
                 gpu.pipeline[i] = [gpu.device newComputePipelineStateWithFunction:fn error:&error];
             unsigned threads = i == 1 || i == 4 ? 1024u : 128u;
-            if (i >= 10 && i % 2 == 0)
+            if (i >= 10 && i < 17 && i % 2 == 0)
                 threads = 512;
             if (!gpu.pipeline[i] || gpu.pipeline[i].threadExecutionWidth != 32 ||
                 gpu.pipeline[i].maxTotalThreadsPerThreadgroup < threads) {
@@ -216,7 +219,20 @@ static bool encode(id<MTLCommandBuffer> cb, const Run &run, Result &result, size
         [enc setBuffer:out offset:0 atIndex:2];
         [enc setBytes:shape length:16 atIndex:3];
         [enc setBuffer:extra offset:0 atIndex:4];
-        if (op < 2) {
+        if (op == 3 && (k == 4 || k == 5)) {
+            Buffer nz = [gpu.device newBufferWithLength:(shape[0] + 8) * sizeof(uint16_t)
+                                                options:MTLResourceStorageModePrivate];
+            if (!nz || !gpu.pipeline[17] || !gpu.pipeline[18]) {
+                [enc endEncoding];
+                return false;
+            }
+            [enc setBuffer:nz offset:0 atIndex:5];
+            [enc setComputePipelineState:gpu.pipeline[17]];
+            [enc dispatchThreadgroups:MTLSizeMake(8, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            [enc setComputePipelineState:gpu.pipeline[18]];
+            [enc dispatchThreads:MTLSizeMake(rows * 8, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else if (op < 2) {
             [enc setBuffer:scratch offset:0 atIndex:5];
             MTLSize group = MTLSizeMake(128, 1, 1);
             if (op == 0) {
@@ -253,21 +269,34 @@ static bool encode(id<MTLCommandBuffer> cb, const Run &run, Result &result, size
     return false;
 }
 
-// Independent sweeps share a submission. No borrowed resource escapes the join.
-extern "C" bool nemo_metal_run(const Run *runs, size_t count) {
-    @autoreleasepool {
+// The caller owns exactly one ticket per sweep and joins before releasing
+// the Run array or any no-copy mapping. Metal retains encoded resources.
+struct Submission {
+    id<MTLCommandBuffer> cb;
+    Result results[28];
+
+    bool submit(const Run *runs, size_t count) {
         if (!count || count > 28)
             return false;
-        id<MTLCommandBuffer> cb = [gpu.queue commandBuffer];
-        Result results[28];
+        cb = [gpu.queue commandBuffer];
+        if (!cb)
+            return false;
         size_t staging = 0;
         for (size_t i = 0; i < count; ++i)
             if (!encode(cb, runs[i], results[i], staging))
                 return false;
         [cb commit];
+        return true;
+    }
+
+    bool complete(const Run *runs, size_t count, double *interval) {
         [cb waitUntilCompleted];
         if (cb.status != MTLCommandBufferStatusCompleted)
             return false;
+        if (interval) {
+            interval[0] = cb.GPUStartTime;
+            interval[1] = cb.GPUEndTime;
+        }
         if (results[0].scratch) {
             std::lock_guard<std::mutex> lock(poolLock);
             if (spare.length < results[0].scratch.length)
@@ -287,6 +316,28 @@ extern "C" bool nemo_metal_run(const Run *runs, size_t count) {
                 memcpy(runs[i].ids, results[i].winners.contents, runs[i].shape[3] * 4);
         }
         return true;
+    }
+};
+
+// Synchronous dense and expert calls retain their stack allocation.
+extern "C" bool nemo_metal_run(const Run *runs, size_t count) {
+    @autoreleasepool {
+        Submission job{};
+        return job.submit(runs, count) && job.complete(runs, count, nullptr);
+    }
+}
+
+extern "C" Submission *nemo_metal_submit(const Run *runs, size_t count) {
+    @autoreleasepool {
+        std::unique_ptr<Submission> job(new (std::nothrow) Submission{});
+        return job && job->submit(runs, count) ? job.release() : nullptr;
+    }
+}
+
+extern "C" bool nemo_metal_complete(Submission *ticket, const Run *runs, size_t count, double *interval) {
+    @autoreleasepool {
+        std::unique_ptr<Submission> job(ticket);
+        return job->complete(runs, count, interval);
     }
 }
 

@@ -292,6 +292,9 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_NEMO_SPIN_POOL", Kind::Bool01),
     ("OXE_NEMO_METAL", Kind::Word(&["off", "auto", "on"])),
     ("OXE_NEMO_METAL_OXMX4Z", Kind::Bool01),
+    ("OXE_NEMO_METAL_SPARSE_W2", Kind::Bool01),
+    ("OXE_QWEN4_METAL_SWARM", Kind::Bool01),
+    ("OXE_METAL_Q6_PLANES_AUDIT", Kind::Bool01),
     ("OXE_NEMO_MXFP4_ZIP", Kind::Bool01),
     (
         "OXE_NEMO_MXFP4_HOT_UNPACKED_SLOTS",
@@ -400,7 +403,7 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_SMALL_PREFILL", Kind::Uint(0, u64::MAX)),
     (
         "OXE_KV_TYPE",
-        Kind::Word(&["f16", "k8", "v8", "kv8", "q8_0", "k8v4", "q4_0"]),
+        Kind::Word(&["f16", "k8", "v8", "kv8", "q8_0", "k8v4", "q4_0", "tq4"]),
     ),
     (
         "OXE_KV8_PV",
@@ -414,6 +417,12 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_DEC_ATTN_PAD", Kind::Bool01),
     ("OXE_DEC_FUSED_DN", Kind::Bool01),
     ("OXE_MOE_FUSED", Kind::Bool01),
+    (
+        "OXE_MOE_UNION_BUDGET",
+        Kind::Word(&["off", "on", "0", "1", "16", "17", "18", "19", "20"]),
+    ),
+    ("OXE_CPM5_OXQ2H_PATH", Kind::Any),
+    ("OXE_CPM5_OXQ2H_PANEL", Kind::Word(&["on", "off", "1", "0"])),
     ("OXE_VERIFY_PANELS", Kind::Bool01),
     ("OXE_PLANE_V2", Kind::Bool01),
     ("OXE_SINGLETON_GEMV", Kind::Bool01),
@@ -533,6 +542,11 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_ATTN_OUT", Kind::Word(&["legacy", "pb"])),
     ("OXE_ATTN_OUT_FUSED", Kind::Any),
     ("OXE_CLUSTER_STRIDE", Kind::Any),
+    ("OXE_CPU_AVOID_IRQ0", Kind::Word(&["on", "off"])),
+    ("OXE_DECODE_CPUS", Kind::Any),
+    ("OXE_PLANE_HEAD_THP", Kind::Word(&["on", "off"])),
+    ("OXE_SPIN_CAP", Kind::Uint(0, 1_000_000)),
+    ("OXE_W14_RANGE", Kind::Word(&["on", "off"])),
     ("OXE_DFLASH2_CAUSAL", Kind::Any),
     ("OXE_DFLASH2_CONF_THRESH", Kind::Any),
     ("OXE_DFLASH2_HOT_PREFIX", Kind::Any),

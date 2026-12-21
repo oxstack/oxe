@@ -7837,7 +7837,20 @@ impl Engine for Qwen4Engine {
         Ok(Some(ids[index]))
     }
     fn decode_argmax(&mut self, token: u32) -> Result<u32> {
-        if self.vdraft.as_ref().is_some_and(|d| d.enabled()) || !self._model.plane_head_eligible() {
+        // A resident Metal head reads its original packed weights even when
+        // the CPU plane repack is unavailable. Draft observers need full rows.
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let metal_head = {
+            static CERT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            self.strict_greedy
+                && *CERT.get_or_init(|| std::env::var("OXE_METAL_CERT_HEAD").as_deref() == Ok("on"))
+                && self.use_metal_steps()
+        };
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        let metal_head = false;
+        if self.vdraft.as_ref().is_some_and(|d| d.enabled())
+            || !(metal_head || self._model.plane_head_eligible())
+        {
             return self.decode(token).map(crate::sampling::argmax);
         }
         let mut winner = 0;
@@ -9928,8 +9941,25 @@ mod tests {
         let mut logits = vec![0.; 8 * vocab];
         let mut hidden = vec![0.; 8 * engine.ctx.h_dim()];
         let mut copied = vec![0.; vocab];
-        let early = std::env::var("OXE_METAL_HEAD_EARLY_STOP").as_deref() == Ok("1");
+        let cert = std::env::var("OXE_METAL_CERT_HEAD").as_deref() == Ok("on");
+        let early = !cert && std::env::var("OXE_METAL_HEAD_EARLY_STOP").as_deref() == Ok("1");
         engine.set_strict_greedy(true);
+        if cert {
+            engine.ctx.load_compact(&prefix, &checkpoint).unwrap();
+            let winner = engine
+                .ctx
+                .decode_head_argmax(ids[0], 8, &mut copied)
+                .unwrap()
+                .unwrap();
+            assert_eq!(winner, ids[1] as u32);
+            engine.ctx.verify_copy_logits_row(0, &mut copied).unwrap();
+            engine.ctx.load_compact(&prefix, &checkpoint).unwrap();
+            let dense = engine.prefill(&[ids[0] as u32]).unwrap();
+            assert!(copied
+                .iter()
+                .zip(dense)
+                .all(|(a, b)| a.to_bits() == b.to_bits()));
+        }
         for case in 0..4 {
             let mut tokens = ids.clone();
             let mut parents = [-1, 0, 1, 2, 3, 4, 5, 6];

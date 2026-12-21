@@ -2694,7 +2694,7 @@ impl GraphCtx {
     pub unsafe fn set_gpu_mm_fn(&mut self, f: Option<NpuMmFn>, ud: *mut c_void, min_tokens: usize) {
         fg_ctx_set_gpu_mm_fn(self.c, f, ud, min_tokens as c_int)
     }
-    /// Commit one independent strict CPU row per context, in caller order.
+    /// Commit one independent strict row per context, in caller order.
     pub fn step_multi(
         rows: &mut [(&mut GraphCtx, u32, &mut [f32])],
         threads: usize,

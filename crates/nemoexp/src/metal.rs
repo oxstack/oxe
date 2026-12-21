@@ -1,4 +1,4 @@
-//! Synchronous, borrowed Metal views with per-matrix no-copy registrations.
+//! Scoped, borrowed Metal views with per-matrix no-copy registrations.
 pub(crate) mod dsa;
 use crate::{
     oxmx4z::{Record, TABLE},
@@ -18,8 +18,16 @@ struct Image {
 }
 
 #[derive(Default)]
-pub(crate) struct Registration(OnceLock<Mapping>, OnceLock<Mapping>);
+pub(crate) struct Registration(OnceLock<Mapping>, OnceLock<Mapping>, bool);
 impl Registration {
+    pub(crate) fn prepare_w2(&mut self, data: &[u8], bf16: bool) {
+        self.2 = finite_weights(data, bf16);
+    }
+
+    pub(crate) fn sparse_w2(&self) -> bool {
+        self.2
+    }
+
     fn map(slot: &OnceLock<Mapping>, data: &[u8]) -> usize {
         // SAFETY: resident owners drop the registration before releasing
         // or replacing the mapping. The GPU reads only during a joined run.
@@ -52,7 +60,14 @@ impl Drop for Mapping {
 unsafe extern "C" {
     fn nemo_metal_map(ptr: *const u8, n: usize) -> usize;
     fn nemo_metal_unmap(handle: usize);
-    fn nemo_metal_init(verbose: bool, trellis: bool) -> bool;
+    fn nemo_metal_init(verbose: bool, trellis: bool, sparse_w2: bool) -> bool;
+    fn nemo_metal_submit(runs: *const Run, count: usize) -> *mut c_void;
+    fn nemo_metal_complete(
+        ticket: *mut c_void,
+        runs: *const Run,
+        count: usize,
+        interval: *mut f64,
+    ) -> bool;
     fn nemo_metal_run(runs: *const Run, count: usize) -> bool;
 }
 
@@ -72,11 +87,13 @@ fn backend() -> Option<&'static MetalBackend> {
                 return None;
             }
             let trellis = std::env::var("OXE_NEMO_METAL_STQ").as_deref() == Ok("1");
+            let sparse_w2 = std::env::var("OXE_NEMO_METAL_SPARSE_W2").as_deref() == Ok("1");
             // SAFETY: OnceLock publishes the immutable pipeline set after successful init.
-            unsafe { nemo_metal_init(mode == "on", trellis || cfg!(test)) }.then(|| MetalBackend {
-                trellis,
-                zip: std::env::var("OXE_NEMO_METAL_OXMX4Z").as_deref() == Ok("1"),
-            })
+            unsafe { nemo_metal_init(mode == "on", trellis || cfg!(test), sparse_w2 || cfg!(test)) }
+                .then(|| MetalBackend {
+                    trellis,
+                    zip: std::env::var("OXE_NEMO_METAL_OXMX4Z").as_deref() == Ok("1"),
+                })
         })
         .as_ref()
 }
@@ -158,6 +175,13 @@ pub(crate) struct Layer<'a> {
 // All inputs must be available before submission. Autoregressive graph
 // layers with intervening CPU dependencies still use the single-layer call.
 pub(crate) fn moe_sweep(layers: &[Layer<'_>]) -> Option<Vec<Batch>> {
+    scoped_sweep(layers, None)
+}
+
+pub(crate) fn scoped_sweep(
+    layers: &[Layer<'_>],
+    overlap: Option<&mut dyn FnMut()>,
+) -> Option<Vec<Batch>> {
     backend()?;
     if !(1..=28).contains(&layers.len()) {
         return None;
@@ -213,7 +237,48 @@ pub(crate) fn moe_sweep(layers: &[Layer<'_>]) -> Option<Vec<Batch>> {
     }
     // SAFETY: validated each shape and kept all backing allocations alive
     // through the synchronized submission, with distinct writable outputs.
-    if !unsafe { nemo_metal_run(runs.as_ptr(), runs.len()) } {
+    let ok = if let Some(work) = overlap {
+        // Private guard cannot escape this scope. Join even on panic, before
+        // storage, runs, or the caller's borrowed expert images can drop.
+        struct Join<'a>(
+            ptr::NonNull<c_void>,
+            &'a [Run],
+            &'a mut bool,
+            Option<&'a mut [f64; 2]>,
+        );
+        impl Drop for Join<'_> {
+            fn drop(&mut self) {
+                let times = self.3.as_mut().map_or(ptr::null_mut(), |p| p.as_mut_ptr());
+                // SAFETY: unique ticket, still-live runs and optional pair of timestamps.
+                *self.2 = unsafe {
+                    nemo_metal_complete(self.0.as_ptr(), self.1.as_ptr(), self.1.len(), times)
+                };
+            }
+        }
+        // SAFETY: all validated buffers remain borrowed until guard drop.
+        let ticket = ptr::NonNull::new(unsafe { nemo_metal_submit(runs.as_ptr(), runs.len()) })?;
+        let mut completed = false;
+        #[cfg(test)]
+        let mut gpu = [0.; 2];
+        #[cfg(test)]
+        let times = Some(&mut gpu);
+        #[cfg(not(test))]
+        let times = None;
+        let guard = Join(ticket, &runs, &mut completed, times);
+        #[cfg(test)]
+        let start = tests::uptime();
+        work();
+        #[cfg(test)]
+        let end = tests::uptime();
+        drop(guard);
+        #[cfg(test)]
+        tests::record_overlap(start, end, gpu);
+        completed
+    } else {
+        // SAFETY: same lifetimes, with the join inside the native call.
+        unsafe { nemo_metal_run(runs.as_ptr(), runs.len()) }
+    };
+    if !ok {
         return None;
     }
     #[cfg(test)]
@@ -236,6 +301,25 @@ pub(crate) fn dense(
     x: &q8::Shared<'_>,
     cols: usize,
     rows: usize,
+) -> Option<(Batch, Vec<u32>)> {
+    project(registration, w, x, cols, rows, false)
+}
+
+fn finite_weights(data: &[u8], bf16: bool) -> bool {
+    let exponent = if bf16 { 0x7f80 } else { 0x7c00 };
+    data.as_chunks::<2>()
+        .0
+        .iter()
+        .all(|&bytes| u16::from_le_bytes(bytes) & exponent != exponent)
+}
+
+pub(crate) fn project(
+    registration: &Registration,
+    w: Dense<'_>,
+    x: &q8::Shared<'_>,
+    cols: usize,
+    rows: usize,
+    sparse: bool,
 ) -> Option<(Batch, Vec<u32>)> {
     backend()?;
     let m = x.rows.len();
@@ -280,6 +364,11 @@ pub(crate) fn dense(
     if kind >= 2 && nx != m * cols / 32 * 36 {
         return None;
     }
+    let kind = if sparse && kind < 2 && m == 1 && registration.sparse_w2() {
+        kind + 4
+    } else {
+        kind
+    };
     let shape = [cols as u32, rows as u32, kind, m as u32];
     let image = Image {
         data: data.as_ptr(),

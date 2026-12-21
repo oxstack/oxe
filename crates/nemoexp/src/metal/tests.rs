@@ -1,6 +1,29 @@
 use super::*;
 use crate::{mxfp4, oxmx4z::tests::fixture};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Instant;
+
+pub(crate) static OVERLAP_NS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static OVERLAP_CALLS: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn uptime() -> f64 {
+    let mut t = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: writable timespec on the Metal GPU timestamp timebase.
+    assert_eq!(
+        unsafe { libc::clock_gettime(libc::CLOCK_UPTIME_RAW, &mut t) },
+        0
+    );
+    t.tv_sec as f64 + t.tv_nsec as f64 * 1e-9
+}
+
+pub(super) fn record_overlap(start: f64, end: f64, gpu: [f64; 2]) {
+    let seconds = (end.min(gpu[1]) - start.max(gpu[0])).max(0.);
+    OVERLAP_NS.fetch_add((seconds * 1e9) as u64, Relaxed);
+    OVERLAP_CALLS.fetch_add(1, Relaxed);
+}
 
 pub(crate) fn metrics(label: &str, a: &[Row], b: &[Row]) -> (f32, u32, f64) {
     assert_eq!(a.len(), b.len());
@@ -500,5 +523,75 @@ fn gdp_wy_bench() {
         }
         let [cpu, gpu] = times.map(|arm| arm[3]);
         println!("T={t} CPU={cpu:.4} GPU={gpu:.4} speedup={:.3}x", cpu / gpu);
+    }
+}
+
+#[test]
+fn w2_nonfinite() {
+    for bf in [true, false] {
+        let inf: u16 = if bf { 0x7f80 } else { 0x7c00 };
+        for bits in [inf, inf | 0x8000, inf + 1, 0xffff] {
+            assert!(!finite_weights(&bits.to_le_bytes(), bf));
+        }
+        assert!(finite_weights(&(inf - 1).to_le_bytes(), bf));
+    }
+}
+
+#[test]
+#[ignore = "physical Apple GPU, OXE_NEMO_METAL=on"]
+fn sparse_w2() {
+    for (cols, zero) in [(4096, 5227), (12288, 7055)] {
+        let rows = 3072;
+        let bits: Vec<u16> = (0..rows * cols)
+            .map(|i| ((i * 337) % 65536) as u16 & 0x9fff | 0x2000)
+            .collect();
+        for bf in [true, false] {
+            let mut reg = Registration::default();
+            reg.prepare_w2(bytemuck::cast_slice(&bits), bf);
+            assert!(reg.sparse_w2());
+            let weights = || {
+                if bf {
+                    Dense::Bf16(bytemuck::cast_slice(&bits))
+                } else {
+                    Dense::F16(bytemuck::cast_slice(&bits))
+                }
+            };
+            for threshold in [0, zero, 10000] {
+                let mut x = inputs(1, cols);
+                for (i, v) in x[0].iter_mut().enumerate() {
+                    *v = if (i * 7919) % 10000 < threshold {
+                        0.
+                    } else {
+                        v.abs() + 0.01
+                    };
+                }
+                let input = q8::Shared::new(&x);
+                let run = |sparse| {
+                    project(&reg, weights(), &input, cols, rows, sparse)
+                        .unwrap()
+                        .0
+                };
+                let (a, ms) = timed(|| run(false));
+                let (b, nz) = timed(|| run(true));
+                assert_eq!(metrics("W2", &a, &b).1, 0);
+                // Independent CPU reference for the native eight-lane fold.
+                for (row, &score) in bits.chunks_exact(cols).zip(&b[0]).take(32) {
+                    let mut sums = [0f32; 8];
+                    for (j, &v) in row.iter().enumerate() {
+                        let w = if bf {
+                            half::bf16::from_bits(v).to_f32()
+                        } else {
+                            half::f16::from_bits(v).to_f32()
+                        };
+                        sums[j % 8] += w * x[0][j];
+                    }
+                    assert_eq!(score.to_bits(), sums.into_iter().sum::<f32>().to_bits());
+                }
+                println!(
+                    "cols={cols} bf16={bf} zeros={} dense_ms={ms:.4} sparse_ms={nz:.4}",
+                    x[0].iter().filter(|&&v| v == 0.).count()
+                );
+            }
+        }
     }
 }

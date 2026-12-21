@@ -1093,7 +1093,7 @@ mod v055_prefix_sam_tests {
         let tokens = vec![9; 256];
         let replacement = vec![8; 256];
         let mut keys = std::collections::HashSet::new();
-        for flag in ["f16", "q8_0", "q4_0"] {
+        for flag in ["f16", "q8_0", "q4_0", "tq4"] {
             let id = KvType::parse(flag).unwrap().state_tag();
             let state = Identity::new("model", &id, 256, "", "", false);
             assert!(keys.insert(chain(&state.hash, &tokens).pop().unwrap()));
@@ -1111,7 +1111,7 @@ mod v055_prefix_sam_tests {
         let restarted = PrefixStore::open(&dir, id, 3000, 16).unwrap();
         assert!(restarted.contains(&replacement));
         assert!(!restarted.contains(&tokens));
-        for kv in [KvType::F16, KvType::KV8] {
+        for kv in [KvType::F16, KvType::KV8, KvType::Tq4] {
             assert!(PrefixStore::open(&dir, kv.state_tag(), 3000, 16)
                 .unwrap()
                 .contains(&tokens));

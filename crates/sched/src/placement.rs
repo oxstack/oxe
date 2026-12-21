@@ -1,12 +1,7 @@
 //! Hybrid-aware CPU placement selector (engine N2, issue #913).
 //!
-//! **Contract, not a default.** Nothing on the serving path calls this yet: `oxe-server` still
-//! builds its pools from `--oxe-cpus` (default `0-7`), `--oxe-prefill-cpus` and
-//! [`crate::clamp_to_allowed`] exactly as before, and `engine/.cargo/config.toml` still generates
-//! Oryon-1 code for `aarch64-unknown-linux-gnu`. This module is the isolated, pure selector the N2
-//! contract in `engine/docs/CPU-TARGET-AND-PLACEMENT.md` specifies, so the placement policy can be
-//! reviewed and fixture-tested before any owner-qualified default change. The doc is the contract;
-//! this file is its implementation and [`crate::tests_placement`] its fixture goldens.
+//! The server uses the capacity selector and applies the optional IRQ
+//! policy only to automatic homogeneous Oryon pools.
 //!
 //! Rules (the reasons are in the doc):
 //!
@@ -497,6 +492,74 @@ pub fn read_cpu_tree(root: &Path) -> std::io::Result<Vec<CpuData>> {
     Ok(out)
 }
 
+/// Linux IRQ totals since boot, keyed by the actual (possibly sparse) CPU IDs.
+/// Ignore summary lines without a complete per-CPU count vector.
+fn irq_totals(input: &str) -> Option<BTreeMap<usize, u64>> {
+    let mut lines = input.lines();
+    let ids = lines
+        .next()?
+        .split_whitespace()
+        .map(|s| s.strip_prefix("CPU")?.parse().ok())
+        .collect::<Option<Vec<usize>>>()?;
+    let mut totals: BTreeMap<_, _> = ids.iter().map(|&id| (id, 0u64)).collect();
+    if ids.is_empty() || ids.len() != totals.len() {
+        return None;
+    }
+    let mut found = false;
+    for line in lines {
+        let Some((_, counts)) = line.split_once(':') else {
+            continue;
+        };
+        let Ok(row) = counts
+            .split_whitespace()
+            .take(ids.len())
+            .map(str::parse::<u64>)
+            .collect::<Result<Vec<_>, _>>()
+        else {
+            continue;
+        };
+        if row.len() != ids.len() {
+            continue;
+        }
+        for (&id, v) in ids.iter().zip(row) {
+            totals.insert(id, totals[&id].saturating_add(v));
+        }
+        found = true;
+    }
+    found.then_some(totals)
+}
+
+/// Called only for an automatic homogeneous Oryon pool. Keep the order of
+/// cluster slots by exchanging the leader with a peer in its cluster where possible.
+pub fn quiet_decode_pool(
+    data: &[CpuData],
+    allowed: &[usize],
+    interrupts: &str,
+) -> Option<Vec<usize>> {
+    if allowed.len() < 8 || !allowed.contains(&0) {
+        return None;
+    }
+    let cluster = |id| data.iter().find(|c| c.id == id && c.online)?.l2_cluster;
+    let mut groups = BTreeMap::new();
+    for &id in allowed {
+        *groups.entry(cluster(id)?).or_insert(0) += 1;
+    }
+    if groups.len() < 2 || groups.values().any(|&n| n != 4) {
+        return None;
+    }
+    let mut cpus = stride_by_cluster(allowed, cluster);
+    cpus.retain(|&c| c != 0);
+    if let Some(totals) = irq_totals(interrupts).filter(|t| cpus.iter().all(|c| t.contains_key(c)))
+    {
+        let leader = *cpus.iter().min_by_key(|c| totals[c])?;
+        let first = cpus.iter().position(|&c| cluster(c) == cluster(leader))?;
+        let pos = cpus.iter().position(|&c| c == leader)?;
+        cpus.swap(first, pos);
+        cpus.rotate_left(first);
+    }
+    Some(cpus)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -664,5 +727,35 @@ mod tests {
         assert_eq!(cluster_strided_cpus_from(&root, &all12, false), all12);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn irq_leader_and_sparse_columns() {
+        let counts = irq_totals("CPU1 CPU4\n 9: 20 7 timer\nIPI0: 1 2\nErr: 4\n bad: 3 x").unwrap();
+        assert_eq!((counts[&1], counts[&4]), (21, 9));
+        assert!(irq_totals("CPU0 CPU0\n1: 2 3").is_none());
+        assert!(irq_totals("CPU0 CPU4\nErr: 1").is_none());
+        let data: Vec<_> = (0..12)
+            .map(|id| CpuData {
+                id,
+                online: true,
+                capacity: Some(1),
+                l2_cluster: Some(id / 4),
+            })
+            .collect();
+        let all: Vec<_> = (0..12).collect();
+        assert_eq!(
+            quiet_decode_pool(&data, &all[..8], "").unwrap(),
+            [4, 1, 5, 2, 6, 3, 7]
+        );
+        assert_eq!(
+            quiet_decode_pool(&data, &all, "").unwrap(),
+            [4, 8, 1, 5, 9, 2, 6, 10, 3, 7, 11]
+        );
+        let irq = "CPU0 CPU1 CPU2 CPU3 CPU4 CPU5 CPU6 CPU7\n 7: 0 5 2 7 8 4 4 9";
+        assert_eq!(
+            quiet_decode_pool(&data, &all[..8], irq).unwrap(),
+            [2, 5, 1, 6, 3, 7, 4]
+        );
     }
 }

@@ -401,6 +401,7 @@ struct fg_ctx {
     int test_last_query_count = 0;
 #ifdef __APPLE__
     MetalStep *step=nullptr;
+    bool metal_sparse=false;
     bool stepVerify=false;
     bool strictGreedy=false;
     bool forceOwnedKv=false;
@@ -17860,7 +17861,11 @@ struct fg_ext { int vmode; float * logits_all; float * h_all; int32_t * argmax_o
 #if defined(__APPLE__)
 #include "chain.inc"
 #endif
-static int fg_decode_impl(fg_ctx * c, const int32_t * tokens, int n_tokens, int n_threads, float * logits, const fg_dump * dump, const fg_ext * ext) {
+static int fg_decode_impl(fg_ctx * c, const int32_t * tokens, int n_tokens, int n_threads, float * logits, const fg_dump * dump, const fg_ext * ext
+#ifdef __APPLE__
+                          , ChatHead * chats = nullptr
+#endif
+                          ) {
     fg_model & m = *c->m;
     const uint32_t p0 = (uint32_t) c->toks.size();
     if (n_tokens <= 0 || p0 + n_tokens > c->n_ctx) return -1;
@@ -17977,11 +17982,12 @@ static int fg_decode_impl(fg_ctx * c, const int32_t * tokens, int n_tokens, int 
     fg_compute_ple_rows(m, *c, tokens, n_tokens, p0, is_tree, ple_pre_rows);
 #ifdef __APPLE__
     c->stepVerify=false;
+    c->metal_sparse=false;
     if(fg_metal_step_enabled() && !c->fresh && !dump && !c->opts.profile &&
        !c->dflash_taps.active && c->head_rows.empty() && c->expert_fn &&
        !c->kv_paged && m.shape.layers==40 && c->n_ctx<=65536 &&
        (vmode==1 || (vmode==0 && n_tokens==1)) && c->fused_am.relax_delta<=0) {
-        int rc=run_step(c,tokens,n_tokens,p0,ple_pre_rows,ext,logits);
+        int rc=run_step(c,tokens,n_tokens,p0,ple_pre_rows,ext,logits,chats);
         if(rc<=0) {
             if(rc<0) { c->toks.resize(p0); c->rs_dirty=true; }
             return rc;
@@ -18838,6 +18844,26 @@ int fg_step_multi(fg_ctx ** ctxs, const int32_t * tokens, int count, int nth, fl
             fg_cancelled(c->abort_flag)) return -5;
         for (int j = 0; j < i; ++j) if (ctxs[j] == c) return -1;
     }
+#ifdef __APPLE__
+    // A verifier tree shares one KV prefix and cannot represent independent
+    // chats. Advance private banks separately, sharing only the read-only head.
+    if (metal_option(std::getenv("OXE_QWEN4_METAL_SWARM"))=="1" &&
+        fg_metal_step_enabled() && step_layout(ctxs[0]) && ctxs[0]->expert_fn) {
+        ChatHead batch{};
+        batch.count = unsigned(count);
+        for (int i = 0; i < count; ++i) {
+            auto *c = ctxs[i];
+            batch.index = unsigned(i);
+            int rc = fg_decode_impl(c, tokens+i, 1, nth, logits[i], nullptr, nullptr, &batch);
+            if (rc || !batch.mixed[i]) {
+                for (int j = 0; j <= i; ++j) ctxs[j]->rs_dirty = true;
+                return rc ? rc : -3;
+            }
+            batch.outputs[i] = logits[i];
+        }
+        return 0;
+    }
+#endif
 #if defined(__linux__)
     for (int i = 0; i < count; ++i) {
         if (!ctxs[i]->cohort.base) continue;

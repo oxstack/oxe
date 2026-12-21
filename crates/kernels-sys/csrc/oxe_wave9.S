@@ -268,14 +268,25 @@ gu4_kernel oxe_w10_gu4,1
 gu4_kernel oxe_w13_gu4,1,1
 // x0 Q, x1 gate, x2 activation, x3 Q output, w4 panels, w5 blocks,
 // x6 gate output. Both panels consume the same v8..v15 activation stripe.
-gu4_kernel oxe_q_gate_q4,0,0,1
+gu4_kernel oxe_q_gate_q4,0,1,1
+gu4_kernel oxe_q_gate_q4_base,0,0,1
 #endif
 
 // Q6 high planes cover two subgroups, separated by 32 input codes.
 // Re-read the small plane from L1 to keep both activation halves live.
 .macro gu6_dot l,h,off,a,b,x,y,shift
+.if gu6_stream
+    .if (\off & 16) == 0
+    ldnp q16,q12,[\l,#\off]
+    ldnp q17,q13,[\h,#\off]
+    .else
+    mov v16.16b,v12.16b
+    mov v17.16b,v13.16b
+    .endif
+.else
     ldr q16,[\l,#\off]
     ldr q17,[\h,#\off]
+.endif
 .if \shift
     ushr v17.16b,v17.16b,2
     // The right shift already clears bits 7:6 before SRI.
@@ -337,9 +348,18 @@ gu4_kernel oxe_q_gate_q4,0,0,1
     add x12,x12,128
     add x13,x13,128
 .endm
-.macro gu6_kernel name,pack
+.macro gu6_kernel name,pack,stream=0
+.set gu6_stream,\stream
 entry \name
     gu_start \pack
+.if \stream
+    .set hint,1680
+    .rept 14
+    prfm pldl1strm,[x0,#hint]
+    prfm pldl1strm,[x1,#hint]
+    .set hint,hint+128
+    .endr
+.endif
     add x10,x0,144
     add x11,x1,144
     add x12,x0,1168
@@ -376,7 +396,12 @@ entry \name
 finish \name
 .endm
 gu6_kernel oxe_w9_gu6,0
+#ifdef __linux__
+gu6_kernel oxe_w10_gu6,1,1
+gu6_kernel oxe_w10_gu6_base,1
+#else
 gu6_kernel oxe_w10_gu6,1
+#endif
 
 // .oxe2 v2 four-row panels. v24/v25 carry the two accumulators.
 // x0,x1 advance together through a gate/up panel pair.

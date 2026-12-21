@@ -1,0 +1,13 @@
+[package]
+name = "oxe-tq4"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+half = "2.7"
+bytemuck = "1"
+
+[build-dependencies]
+cc.workspace = true

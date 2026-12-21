@@ -532,6 +532,11 @@ impl Doorbell {
     }
 
     pub fn submit(&mut self, hidden: &[f32]) {
+        self.submit_vtcm_draft_async(hidden);
+    }
+
+    /// Submit the armed seed once. Drain before arming a new anchor.
+    pub fn submit_vtcm_draft_async(&mut self, hidden: &[f32]) {
         let Some(seed) = self.seed.take() else { return };
         if hidden.len() != VDRAFT_H || !hidden.iter().all(|v| v.is_finite() && v.abs() <= 65504.) {
             return;
@@ -557,6 +562,11 @@ impl Doorbell {
     }
 
     pub fn finish(&mut self) -> Option<[u32; 4]> {
+        self.collect_vtcm_draft_async()
+    }
+
+    /// Wait for the outstanding command and validate its identity and KV extent.
+    pub fn collect_vtcm_draft_async(&mut self) -> Option<[u32; 4]> {
         self.seed = None;
         if !std::mem::take(&mut self.pending) {
             return None;
