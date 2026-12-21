@@ -6,7 +6,7 @@ Run Qwen4 locally on **Snapdragon X Elite Linux with 32 GiB**. In a v0.9.1 previ
 
 ## oxe v0.9.4 vs llama.cpp v1.2.0
 
-**tok/s** · Higher is faster. Qwen4 rows on **Apple M4 Pro** ([Strike #6 lab note](https://github.com/oxstack/oxe/blob/v0.9.4/docs/lab-notes/QWEN4-M4-STRIKE6.md), 4-block ABBA means, 0-ULP; 16K prefill **727.23 tok/s**) and **Snapdragon X Elite** ([v0.9.4 X Elite report](docs/lab-notes/V094-SNAPDRAGON-X-ELITE.md), 4-pair AC medians, 40/40 strict parity) reflect **v0.9.4**; MiniCPM5, Nanbeige, and Apple M2 rows retain their **v0.9.1** baselines until re-measured. Speedups compare against the `llama.cpp v1.2.0` row below. LLMs default to lossless `:strict` decoding; supported MoE models also offer opt-in `:fast` quantization. Image models offer `:fast` (default), `:turbo` and `:strict`.
+**tok/s** · Higher is faster. Qwen4 rows on **Apple M4 Pro** ([Strike #6 lab note](https://github.com/oxstack/oxe/blob/v0.9.4/docs/lab-notes/QWEN4-M4-STRIKE6.md), 4-block ABBA means, 0-ULP; 16K prefill **727.23 tok/s**) and **Snapdragon X Elite** ([v0.9.4 X Elite report](https://github.com/oxstack/oxe/blob/a4fc9d89fa1e7841c9af5f4c2d5e2c5cecfa0de6/docs/lab-notes/V094-SNAPDRAGON-X-ELITE.md), 4-pair AC medians, 40/40 strict parity) reflect **v0.9.4**; MiniCPM5, Nanbeige, and Apple M2 rows retain their **v0.9.1** baselines until re-measured. Speedups compare against the `llama.cpp v1.2.0` row below. LLMs default to lossless `:strict` decoding; supported MoE models also offer opt-in `:fast` quantization. Image models offer `:fast` (default), `:turbo` and `:strict`.
 
 | Hardware and model | Engine | 4K prefill | Prose | Code | Cold edit | Warm edit | Sampled |
 |---|---|---:|---:|---:|---:|---:|---:|
@@ -39,7 +39,7 @@ On the [Linux Yoga preview build](https://github.com/oxstack/oxe/blob/v0.9.3/doc
 |---|---:|---:|---:|---:|---:|---:|
 | `:strict` · q45_had + MXFP4 | 146.47 | 21.57 | 13.46 | 17.98 | 35.31 | **19.74 GiB** |
 | `:fast` · q45_had + OXSTQ2-2.5 STQ-Trellis | — | 20.88 | **21.00 (+56.0%)** | — | **47.23 (+33.8%)** | **15.02 GiB** |
-| `:fast` (v0.9.4 opt-in) · q45_had + OXQ2H-TITAN (14,848/14,848 resident) | — | **24.49** (10c) | **31.30** (9c) | — | **66.24** (10c) | **22.95 GiB** |
+| `:fast` (v0.9.4 opt-in) · `all_q4_head_q5` + OXQ2H-TITAN (14,848/14,848 resident) | — | **24.49** (10c) | **31.30** (9c) | — | **66.24** (10c) | **23.53 GiB** (22.95 decode) |
 | `:strict` · checkpoint-exact bf16 dense control | 77.65 | 7.60 | — | — | 12.08 | 19.66 GiB |
 
 Workloads ran greedy decoding at an 8,192-token context with `cache_prompt` disabled (**0 reused KV tokens**, one warmup pass excluded per process): 4K HMX `4,096 → 16`, Prose `35 → 128`, Rust `75 → 128`, and Warm edit SAM-24 `260 → 128` (three passes; one pass for bf16). All nine fast requests recorded **zero warm SSD expert misses** with 0 kB swap, and speculation matched plain decoding within each tested mode (`3/3` MTP-3, `3/3` compact SAM-24, `3/3` fast SAM-24). Changing quantization can change outputs.

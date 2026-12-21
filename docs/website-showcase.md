@@ -17,7 +17,7 @@ On Snapdragon X Elite Linux with 32 GiB, Qwen4 on the oxe v0.9.1 preview answere
 ## Benchmarks
 ### oxe v0.9.4 vs llama.cpp v1.2.0
 
-**tok/s** · Higher is faster. Qwen4 rows on **Apple M4 Pro** ([Strike #6 lab note](https://github.com/oxstack/oxe/blob/v0.9.4/docs/lab-notes/QWEN4-M4-STRIKE6.md), 4-block ABBA means, 0-ULP; 16K prefill **727.23 tok/s**) and **Snapdragon X Elite** ([v0.9.4 X Elite report](lab-notes/V094-SNAPDRAGON-X-ELITE.md), 4-pair AC medians, 40/40 strict parity) reflect **v0.9.4**; MiniCPM5, Nanbeige, and Apple M2 rows retain their **v0.9.1** baselines until re-measured. Speedups compare against the `llama.cpp v1.2.0` row below. LLMs default to lossless `:strict` decoding; supported MoE models also offer opt-in `:fast` quantization. Image models offer `:fast` (default), `:turbo` and `:strict`.
+**tok/s** · Higher is faster. Qwen4 rows on **Apple M4 Pro** ([Strike #6 lab note](https://github.com/oxstack/oxe/blob/v0.9.4/docs/lab-notes/QWEN4-M4-STRIKE6.md), 4-block ABBA means, 0-ULP; 16K prefill **727.23 tok/s**) and **Snapdragon X Elite** ([v0.9.4 X Elite report](https://github.com/oxstack/oxe/blob/a4fc9d89fa1e7841c9af5f4c2d5e2c5cecfa0de6/docs/lab-notes/V094-SNAPDRAGON-X-ELITE.md), 4-pair AC medians, 40/40 strict parity) reflect **v0.9.4**; MiniCPM5, Nanbeige, and Apple M2 rows retain their **v0.9.1** baselines until re-measured. Speedups compare against the `llama.cpp v1.2.0` row below. LLMs default to lossless `:strict` decoding; supported MoE models also offer opt-in `:fast` quantization. Image models offer `:fast` (default), `:turbo` and `:strict`.
 
 | Hardware and model | Engine | 4K prefill | Prose | Code | Cold edit | Warm edit | Sampled |
 |---|---|---:|---:|---:|---:|---:|---:|
@@ -50,7 +50,7 @@ On the [Linux Yoga preview build](https://github.com/oxstack/oxe/blob/v0.9.3/doc
 |---|---:|---:|---:|---:|---:|---:|
 | `:strict` · q45_had + MXFP4 | 146.47 | 21.57 | 13.46 | 17.98 | 35.31 | **19.74 GiB** |
 | `:fast` · q45_had + OXSTQ2-2.5 STQ-Trellis | — | 20.88 | **21.00 (+56.0%)** | — | **47.23 (+33.8%)** | **15.02 GiB** |
-| `:fast` (v0.9.4 opt-in) · q45_had + OXQ2H-TITAN (14,848/14,848 resident) | — | **24.49** (10c) | **31.30** (9c) | — | **66.24** (10c) | **22.95 GiB** |
+| `:fast` (v0.9.4 opt-in) · `all_q4_head_q5` + OXQ2H-TITAN (14,848/14,848 resident) | — | **24.49** (10c) | **31.30** (9c) | — | **66.24** (10c) | **23.53 GiB** (22.95 decode) |
 | `:strict` · checkpoint-exact bf16 dense control | 77.65 | 7.60 | — | — | 12.08 | 19.66 GiB |
 
 Workloads ran greedy decoding at an 8,192-token context with `cache_prompt` disabled (**0 reused KV tokens**, one warmup pass excluded per process): 4K HMX `4,096 → 16`, Prose `35 → 128`, Rust `75 → 128`, and Warm edit SAM-24 `260 → 128` (three passes; one pass for bf16). All nine fast requests recorded **zero warm SSD expert misses** with 0 kB swap, and speculation matched plain decoding within each tested mode (`3/3` MTP-3, `3/3` compact SAM-24, `3/3` fast SAM-24). Changing quantization can change outputs.
@@ -99,13 +99,13 @@ Compare oxe v0.9.4 (Qwen4 and Mistral 5) and v0.9.1 baselines (MiniCPM5, Nanbeig
             "name": "Mistral NemoChonk-Nano-95B",
             "ram": {
               "minGiB": 15.02,
-              "maxGiB": 22.95,
-              "basis": "Peak RSS across 8K-context greedy runs on Snapdragon X Elite: :fast STQ-Trellis (15.02 GiB, v0.9.3), :strict (19.74 GiB, v0.9.3), and opt-in :fast OXQ2H-TITAN 14,848/14,848 fully resident decode (22.95 GiB, v0.9.4)."
+              "maxGiB": 23.53,
+              "basis": "Measured overall engine peak RSS across loading, prefill, and 8K-context greedy generation on Snapdragon X Elite: :fast STQ-Trellis (15.02 GiB, v0.9.3), :strict (19.74 GiB, v0.9.3), and opt-in :fast OXQ2H-TITAN with all_q4_head_q5 dense (23.53 GiB overall peak, 22.95 GiB resident decode, v0.9.4)."
             },
-            "detail": ":strict default (19.74 GiB) · :fast STQ (15.02 GiB) · :fast OXQ2H-TITAN 100% resident (22.95 GiB)",
+            "detail": ":strict default (19.74 GiB) · :fast STQ (15.02 GiB) · :fast OXQ2H-TITAN 100% resident (23.53 GiB peak / 22.95 GiB decode)",
             "evidence": {
-              "label": "Preview · 3de2443f",
-              "url": "https://github.com/oxstack/oxe/blob/v0.9.3/docs/lab-notes/V093-SNAPDRAGON-X-ELITE-FINAL.md"
+              "label": "v0.9.4 · a4fc9d89",
+              "url": "https://github.com/oxstack/oxe/blob/a4fc9d89fa1e7841c9af5f4c2d5e2c5cecfa0de6/docs/lab-notes/V094-SNAPDRAGON-X-ELITE.md"
             }
           },
           {
@@ -276,54 +276,54 @@ Compare oxe v0.9.4 (Qwen4 and Mistral 5) and v0.9.1 baselines (MiniCPM5, Nanbeig
       "buyerGroup": "elite",
       "ramBadge": "32 GiB · Linux",
       "title": "NemoChonk-Nano-95B · Rust code",
-      "context": "128 output · 0 KV reuse · q45_had · v0.9.4 OXQ2H-TITAN (9c, 14,848/14,848 resident) vs v0.9.3 STQ & strict",
+      "context": "128 output · 0 KV reuse · v0.9.4 OXQ2H-TITAN (all_q4_head_q5, 9c, 14,848/14,848 resident) vs v0.9.3 STQ & strict (q45_had)",
       "metric": "decode",
       "unit": "tok/s",
       "series": [
         {
-          "label": "oxe v0.9.4 :fast TITAN (9c)",
+          "label": "oxe v0.9.4 :fast TITAN (all_q4_head_q5, 9c)",
           "value": 31.3,
           "highlight": true
         },
         {
-          "label": "oxe v0.9.3 :fast STQ",
+          "label": "oxe v0.9.3 :fast STQ (q45_had)",
           "value": 21.0
         },
         {
-          "label": "oxe v0.9.3 :strict",
+          "label": "oxe v0.9.3 :strict (q45_had)",
           "value": 13.46
         }
       ],
       "evidence": {
-        "label": "v0.9.4 · PR #524 / #553",
-        "url": "https://github.com/oxstack/oxe/pull/524"
+        "label": "v0.9.4 · a4fc9d89",
+        "url": "https://github.com/oxstack/oxe/blob/a4fc9d89fa1e7841c9af5f4c2d5e2c5cecfa0de6/docs/lab-notes/V094-SNAPDRAGON-X-ELITE.md"
       }
     },
     {
       "buyerGroup": "elite",
       "ramBadge": "32 GiB · Linux",
       "title": "NemoChonk-Nano-95B · Warm edit (SAM-24)",
-      "context": "260 → 128 · 0 KV reuse · q45_had · v0.9.4 OXQ2H-TITAN (10c, 0 misses) vs v0.9.3 STQ & strict",
+      "context": "260 → 128 · 0 KV reuse · v0.9.4 OXQ2H-TITAN (all_q4_head_q5, 10c, 0 misses) vs v0.9.3 STQ & strict (q45_had)",
       "metric": "decode",
       "unit": "tok/s",
       "series": [
         {
-          "label": "oxe v0.9.4 :fast TITAN (10c)",
+          "label": "oxe v0.9.4 :fast TITAN (all_q4_head_q5, 10c)",
           "value": 66.24,
           "highlight": true
         },
         {
-          "label": "oxe v0.9.3 :fast STQ",
+          "label": "oxe v0.9.3 :fast STQ (q45_had)",
           "value": 47.23
         },
         {
-          "label": "oxe v0.9.3 :strict",
+          "label": "oxe v0.9.3 :strict (q45_had)",
           "value": 35.31
         }
       ],
       "evidence": {
-        "label": "v0.9.4 · PR #524 / #553",
-        "url": "https://github.com/oxstack/oxe/pull/524"
+        "label": "v0.9.4 · a4fc9d89",
+        "url": "https://github.com/oxstack/oxe/blob/a4fc9d89fa1e7841c9af5f4c2d5e2c5cecfa0de6/docs/lab-notes/V094-SNAPDRAGON-X-ELITE.md"
       }
     },
     {
@@ -345,8 +345,8 @@ Compare oxe v0.9.4 (Qwen4 and Mistral 5) and v0.9.1 baselines (MiniCPM5, Nanbeig
         }
       ],
       "evidence": {
-        "label": "v0.9.4 · PR #553",
-        "url": "https://github.com/oxstack/oxe/pull/553"
+        "label": "v0.9.4 · a4fc9d89",
+        "url": "https://github.com/oxstack/oxe/blob/a4fc9d89fa1e7841c9af5f4c2d5e2c5cecfa0de6/docs/lab-notes/V094-SNAPDRAGON-X-ELITE.md"
       }
     },
     {
@@ -368,8 +368,8 @@ Compare oxe v0.9.4 (Qwen4 and Mistral 5) and v0.9.1 baselines (MiniCPM5, Nanbeig
         }
       ],
       "evidence": {
-        "label": "v0.9.4 · PR #553",
-        "url": "https://github.com/oxstack/oxe/pull/553"
+        "label": "v0.9.4 · a4fc9d89",
+        "url": "https://github.com/oxstack/oxe/blob/a4fc9d89fa1e7841c9af5f4c2d5e2c5cecfa0de6/docs/lab-notes/V094-SNAPDRAGON-X-ELITE.md"
       }
     },
     {
@@ -391,8 +391,8 @@ Compare oxe v0.9.4 (Qwen4 and Mistral 5) and v0.9.1 baselines (MiniCPM5, Nanbeig
         }
       ],
       "evidence": {
-        "label": "v0.9.4 · PR #553",
-        "url": "https://github.com/oxstack/oxe/pull/553"
+        "label": "v0.9.4 · a4fc9d89",
+        "url": "https://github.com/oxstack/oxe/blob/a4fc9d89fa1e7841c9af5f4c2d5e2c5cecfa0de6/docs/lab-notes/V094-SNAPDRAGON-X-ELITE.md"
       }
     },
     {
@@ -414,8 +414,8 @@ Compare oxe v0.9.4 (Qwen4 and Mistral 5) and v0.9.1 baselines (MiniCPM5, Nanbeig
         }
       ],
       "evidence": {
-        "label": "v0.9.4 · PR #553",
-        "url": "https://github.com/oxstack/oxe/pull/553"
+        "label": "v0.9.4 · a4fc9d89",
+        "url": "https://github.com/oxstack/oxe/blob/a4fc9d89fa1e7841c9af5f4c2d5e2c5cecfa0de6/docs/lab-notes/V094-SNAPDRAGON-X-ELITE.md"
       }
     },
     {
