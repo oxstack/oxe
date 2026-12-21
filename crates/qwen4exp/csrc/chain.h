@@ -37,6 +37,13 @@ struct MetalPle;
 MetalPle *fg_prepare_metal_ple(ggml_tensor *,uint64_t);
 void fg_free_metal_ple(MetalPle *);
 bool fg_ple_ready(MetalPle *,const int32_t *,unsigned);
+// Borrowed only for one synchronous fg_step_multi. Earlier slots retain
+// their mixed activation until the final slot projects all rows together.
+struct ChatHead {
+    unsigned count, index;
+    const float *mixed[8];
+    float *outputs[8];
+};
 struct StepIn {
     unsigned pos, rows;
     const int32_t *tokens;
@@ -49,6 +56,7 @@ struct StepIn {
     bool forceOwnedKv, auditHead, earlyHead;
     unsigned sampleK;
     bool isolate;
+    ChatHead *chats;
 };
 struct StepOut {
     const float *logits, *hidden, *watched;
