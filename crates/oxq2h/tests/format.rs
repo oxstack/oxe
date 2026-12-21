@@ -82,3 +82,45 @@ fn odd_sizes_and_hessian() {
             .is_err());
     }
 }
+
+#[test]
+fn rotated_records() {
+    use oxq2h::Coding;
+    let data: Vec<_> = (0..37 * 19).map(|i| (i as f32).sin()).collect();
+    for gate in [None, Some(data.as_slice())] {
+        let w = Weights {
+            k: 37,
+            up: &data,
+            gate,
+            down: &data,
+        };
+        let legacy = w.pack(Titan32, Product, [9; 32]).unwrap();
+        for coding in [Coding::Legacy, Coding::Vq, Coding::Trellis] {
+            let bytes = w
+                .pack_coded(Titan32, Product, [9; 32], coding, |_, ids, gains, _| {
+                    assert_eq!(ids.len(), gains.len());
+                    assert!(gains.iter().all(|&g| g.is_finite() && g > 0.));
+                    None
+                })
+                .unwrap();
+            assert_eq!(bytes.len(), legacy.len());
+            assert_eq!(bytes == legacy, coding == Coding::Legacy);
+            let expert = Expert::open(&bytes, [9; 32]).unwrap();
+            let input = &data[..8 * 37];
+            let batch = expert.forward(input).unwrap();
+            for (x, y) in input
+                .as_chunks::<37>()
+                .0
+                .iter()
+                .zip(batch.as_chunks::<37>().0)
+            {
+                assert_eq!(expert.forward(x).unwrap(), y.as_slice());
+            }
+            let mut invalid = bytes;
+            invalid.truncate(invalid.len() - 4);
+            invalid[5] = b'?';
+            invalid.extend(crc32fast::hash(&invalid).to_le_bytes());
+            assert!(Expert::open(&invalid, [9; 32]).is_err());
+        }
+    }
+}

@@ -1,8 +1,10 @@
 //! Standalone, lossy expert codec for bias-free feed-forward layers.
 mod codec;
 mod kernel;
+mod trellis;
 pub use codec::Hessian;
 use codec::{encode_row, Metric};
+pub use trellis::{rotate, Coding};
 pub type Result<T> = std::result::Result<T, &'static str>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -113,11 +115,36 @@ impl Weights<'_> {
         fingerprint: [u8; 32],
         mut metric: impl FnMut(Projection, &[usize], usize) -> Option<Hessian>,
     ) -> Result<Vec<u8>> {
+        self.pack_coded(
+            profile,
+            rank,
+            fingerprint,
+            Coding::Legacy,
+            |kind, group, _, b| metric(kind, group, b),
+        )
+    }
+    /// Select a record format. Supply block second moments in the basis
+    /// returned by [rotate] for Vq and Trellis, or return None for identity.
+    /// The callback receives projection, original neuron indices, hidden gains,
+    /// and block number. Multiply hidden activations by the matching gains
+    /// before rotating to calculate Down moments.
+    pub fn pack_coded(
+        &self,
+        profile: Profile,
+        rank: Rank,
+        fingerprint: [u8; 32],
+        coding: Coding,
+        mut metric: impl FnMut(Projection, &[usize], &[f32], usize) -> Option<Hessian>,
+    ) -> Result<Vec<u8>> {
         let ids = self.rank(rank)?;
         let k = self.k;
         let hi = high(profile, ids.len());
         let mut out = Vec::with_capacity(size(k, ids.len(), hi, self.gate.is_some()));
-        out.extend(b"OXQ2H2");
+        out.extend(match coding {
+            Coding::Legacy => b"OXQ2H2",
+            Coding::Vq => b"OXQ2HV",
+            Coding::Trellis => b"OXQ2HT",
+        });
         out.push(self.gate.is_some() as u8);
         out.push((profile == Profile::Titan48) as u8);
         for v in [k, self.up.len() / k, ids.len(), hi] {
@@ -128,9 +155,10 @@ impl Weights<'_> {
             if group.is_empty() {
                 continue;
             }
+            let gains = trellis::gains(self, group, coding);
             let mut metrics = |kind, width: usize| {
                 (0..width.div_ceil(16))
-                    .map(|b| Metric::new(metric(kind, group, b)))
+                    .map(|b| Metric::new(metric(kind, group, &gains, b)))
                     .collect::<Result<Vec<_>>>()
             };
             for (kind, data) in [
@@ -139,18 +167,31 @@ impl Weights<'_> {
             ] {
                 if let Some(w) = data {
                     let h = metrics(kind, k)?;
-                    for &i in group {
-                        encode_row(&w[i * k..][..k], &h, q4, &mut out)?;
+                    for (&i, &gain) in group.iter().zip(&gains) {
+                        let at = out.len();
+                        encode_row(&w[i * k..][..k], &h, q4, coding, &mut out)?;
+                        if coding != Coding::Legacy && matches!(kind, Projection::Up) {
+                            let s = scale(&out[at..])
+                                * if self.gate.is_some() {
+                                    gain
+                                } else {
+                                    gain.sqrt()
+                                };
+                            if !s.is_finite() {
+                                return Err("invalid balanced scale");
+                            }
+                            out[at..at + 4].copy_from_slice(&s.to_le_bytes());
+                        }
                     }
                 }
             }
             let h = metrics(Projection::Down, group.len())?;
             let mut row = vec![0.; group.len()];
             for j in 0..k {
-                for (a, &i) in row.iter_mut().zip(group) {
-                    *a = self.down[i * k + j]
+                for ((a, &i), &gain) in row.iter_mut().zip(group).zip(&gains) {
+                    *a = self.down[i * k + j] / gain
                 }
-                encode_row(&row, &h, q4, &mut out)?;
+                encode_row(&row, &h, q4, coding, &mut out)?;
             }
         }
         out.extend(crc32fast::hash(&out).to_le_bytes());
@@ -166,6 +207,7 @@ pub struct Expert<'a> {
     live: usize,
     hi: usize,
     gate: bool,
+    coding: Coding,
 }
 fn scale(row: &[u8]) -> f32 {
     f32::from_le_bytes(row[..4].try_into().unwrap())
@@ -173,13 +215,18 @@ fn scale(row: &[u8]) -> f32 {
 impl<'a> Expert<'a> {
     pub fn open(bytes: &'a [u8], fingerprint: [u8; 32]) -> Result<Self> {
         if bytes.len() < HEADER + 4
-            || &bytes[..6] != b"OXQ2H2"
             || bytes[6] > 1
             || bytes[7] > 1
             || bytes[24..HEADER] != fingerprint
         {
             return Err("header or fingerprint mismatch");
         }
+        let coding = match &bytes[..6] {
+            b"OXQ2H2" => Coding::Legacy,
+            b"OXQ2HV" => Coding::Vq,
+            b"OXQ2HT" => Coding::Trellis,
+            _ => return Err("unknown coding"),
+        };
         let field = |i: usize| u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap()) as usize;
         let (k, n, live, hi) = (field(8), field(12), field(16), field(20));
         shape(k, n)?;
@@ -203,6 +250,7 @@ impl<'a> Expert<'a> {
             live,
             hi,
             gate,
+            coding,
         };
         let mut valid = true;
         e.visit(|data, width, _, q4, _| {
@@ -246,13 +294,18 @@ impl<'a> Expert<'a> {
         }
         let m = input.len() / self.k;
         let mut result = vec![0.; input.len()];
-        let rotated = kernel::rotate(input, m);
+        let rotate = if self.coding == Coding::Legacy {
+            kernel::rotate
+        } else {
+            trellis::batch
+        };
+        let rotated = rotate(input, m);
         let mut hidden = Vec::new();
         self.visit(|data, width, rows, q4, kind| {
             let down = matches!(kind, Projection::Down);
             let temp;
             let x = if down {
-                temp = kernel::rotate(&hidden, m);
+                temp = rotate(&hidden, m);
                 &temp
             } else {
                 &rotated
@@ -261,7 +314,7 @@ impl<'a> Expert<'a> {
                 hidden.resize(m * rows, 0.);
             }
             for (i, r) in data.chunks_exact(stride(width, q4)).enumerate() {
-                let dots = kernel::dot(&r[4..], x, m, q4);
+                let dots = kernel::dot(&r[4..], x, m, q4, self.coding);
                 for (t, dot) in dots[..m].iter().enumerate() {
                     let j = t * rows + i;
                     let v = dot * scale(r);

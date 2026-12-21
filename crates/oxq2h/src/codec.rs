@@ -1,4 +1,4 @@
-use crate::Result;
+use crate::{trellis, Coding, Result};
 pub type Hessian = [[f32; 16]; 16];
 pub(crate) type Block = [f32; 16];
 
@@ -16,7 +16,7 @@ pub(crate) fn had(mut x: Block) -> Block {
     x
 }
 
-fn syav(win: u32) -> [i8; 4] {
+pub(crate) fn syav(win: u32) -> [i8; 4] {
     let r = win.wrapping_mul(0x8754c449);
     let y = r & 0x87878787;
     y.wrapping_add(y << 4)
@@ -26,21 +26,12 @@ fn syav(win: u32) -> [i8; 4] {
 }
 
 #[cfg(any(test, not(oxq2h_asm)))]
-pub(crate) fn decode(data: &[u8]) -> Block {
-    if data.len() == 8 {
-        std::array::from_fn(|i| ((data[i / 2] >> (4 * (i % 2)) & 15) as i8 - 8) as f32)
-    } else {
-        let bits = u32::from_le_bytes([data[0], data[1], data[2], 0]);
-        let mut q = [0.; 16];
-        for (i, p) in q.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-            p.copy_from_slice(&syav((bits >> (6 * i)) & 63).map(f32::from));
-        }
-        q
-    }
+pub(crate) fn decode_q4(data: &[u8]) -> Block {
+    std::array::from_fn(|i| ((data[i / 2] >> (4 * (i % 2)) & 15) as i8 - 8) as f32)
 }
 
 /// H = LLᵀ. Identity is implicit for the prompt-free path.
-pub(crate) struct Metric(Option<Hessian>);
+pub(crate) struct Metric(pub(crate) Option<Hessian>);
 impl Metric {
     pub fn new(h: Option<Hessian>) -> Result<Self> {
         let Some(h) = h else { return Ok(Self(None)) };
@@ -74,7 +65,13 @@ impl Metric {
         }
     }
     // Solve from right to left. Later residuals shift each conditional target.
-    fn quant(&self, w: Block, s: f32, q4: bool, out: &mut Vec<u8>) -> Block {
+    fn quant(&self, w: Block, s: f32, q4: bool, coding: Coding, out: &mut Vec<u8>) -> Block {
+        if !q4 && coding == Coding::Vq {
+            return trellis::vq(w, s, self, out);
+        }
+        if !q4 && coding == Coding::Trellis {
+            return trellis::beam(w, s, self, out);
+        }
         let mut q = [0.; 16];
         let mut bits = 0u64;
         if q4 {
@@ -127,31 +124,72 @@ pub(crate) fn encode_row(
     row: &[f32],
     metrics: &[Metric],
     q4: bool,
+    coding: Coding,
     out: &mut Vec<u8>,
 ) -> Result<()> {
+    let rotated;
+    let row = if coding == Coding::Legacy {
+        row
+    } else {
+        rotated = trellis::rotate(row);
+        &rotated
+    };
     let at = out.len();
     out.extend([0; 4]);
     let rms = (row.iter().map(|v| v * v).sum::<f32>() / row.len() as f32).sqrt();
     if !rms.is_finite() {
         return Err("invalid weight energy");
     }
-    let s = (rms / if q4 { 2.8 } else { 85. }).max(f32::MIN_POSITIVE);
-    let (mut num, mut den) = (0., 0.);
-    for (w, h) in row.chunks(16).zip(metrics) {
-        let mut x = [0.; 16];
-        x[..w.len()].copy_from_slice(w);
-        let x = had(x);
-        let q = h.quant(x, s, q4, out);
-        for (a, b) in h.project(x).into_iter().zip(h.project(q)) {
-            num += a * b;
-            den += b * b;
+    let s = (rms
+        / if q4 {
+            2.8
+        } else {
+            match coding {
+                Coding::Legacy => 85.,
+                Coding::Vq => 48.,
+                Coding::Trellis => 84.,
+            }
+        })
+    .max(f32::MIN_POSITIVE);
+    // Try both signs because offset binary has one extra negative level.
+    let trials: &[f32] = if q4 && coding != Coding::Legacy {
+        &[0.9, 1., 1.1, 1.2, -0.9, -1., -1.1, -1.2]
+    } else {
+        &[1.]
+    };
+    let mut best = f64::NEG_INFINITY;
+    let mut scratch = Vec::new();
+    let single = trials.len() == 1;
+    for &factor in trials {
+        scratch.clear();
+        let dst = if single { &mut *out } else { &mut scratch };
+        let s = s * factor;
+        let (mut num, mut den) = (0., 0.);
+        for (w, h) in row.chunks(16).zip(metrics) {
+            let mut x = [0.; 16];
+            x[..w.len()].copy_from_slice(w);
+            let x = if coding == Coding::Legacy { had(x) } else { x };
+            let q = h.quant(x, s, q4, coding, dst);
+            for (a, b) in h.project(x).into_iter().zip(h.project(q)) {
+                num += a * b;
+                den += b * b;
+            }
+        }
+        let scale = if den == 0. { 0. } else { num / den };
+        if !scale.is_finite() || !den.is_finite() {
+            return Err("invalid scale");
+        }
+        // Optimized loss = wHwᵀ - (wHqᵀ)² / (qHqᵀ).
+        let score = f64::from(num) * f64::from(scale);
+        if score > best {
+            best = score;
+            out[at..at + 4].copy_from_slice(&scale.to_le_bytes());
+            if !single {
+                out.truncate(at + 4);
+                out.extend_from_slice(&scratch);
+            }
         }
     }
-    let scale = if den == 0. { 0. } else { num / den };
-    if !scale.is_finite() || !den.is_finite() {
-        return Err("invalid scale");
-    }
-    out[at..at + 4].copy_from_slice(&scale.to_le_bytes());
     Ok(())
 }
 
@@ -163,18 +201,32 @@ fn weighted_fit_and_feedback() {
         std::array::from_fn(|i| std::array::from_fn(|j| if i == j { 1. } else { 0.95 }));
     let metric = Metric::new(Some(h)).unwrap();
     let mut seed = 43u32;
-    for q4 in [true, false] {
+    for (q4, coding) in [
+        (true, Coding::Legacy),
+        (false, Coding::Legacy),
+        (true, Coding::Vq),
+        (false, Coding::Vq),
+        (false, Coding::Trellis),
+    ] {
         let (mut plain, mut weighted) = (0., 0.);
         for _ in 0..128 {
             let row: Block = std::array::from_fn(|_| {
                 seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
                 seed as i32 as f32 / 2147483648.
             });
-            let x = had(row);
+            let x = if coding == Coding::Legacy {
+                had(row)
+            } else {
+                trellis::rotate(&row).try_into().unwrap()
+            };
             let fit = |m: &Metric| {
                 let mut bytes = Vec::new();
-                encode_row(&row, std::slice::from_ref(m), q4, &mut bytes).unwrap();
-                let q = decode(&bytes[4..]);
+                encode_row(&row, std::slice::from_ref(m), q4, coding, &mut bytes).unwrap();
+                let q = if q4 {
+                    decode_q4(&bytes[4..])
+                } else {
+                    trellis::decode(&bytes[4..], coding)
+                };
                 let s = crate::scale(&bytes);
                 let loss = |scale: f32| {
                     let e: Block = std::array::from_fn(|i| x[i] - scale * q[i]);
@@ -190,7 +242,7 @@ fn weighted_fit_and_feedback() {
         }
         assert!(weighted < plain);
         println!(
-            "Q4={q4} weighted error gain {:.2} dB",
+            "{coding:?} Q4={q4} weighted error gain {:.2} dB",
             10. * (plain / weighted).log10()
         );
     }
