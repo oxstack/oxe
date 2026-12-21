@@ -216,3 +216,131 @@ fn bench_vq() {
         }
     }
 }
+
+pub(crate) fn panel() -> Option<PanelDot> {
+    #[cfg(oxq2h_asm)]
+    if sdot().is_some() {
+        return Some(vq_panel);
+    }
+    None
+}
+
+pub(crate) fn quantize_panel(x: &[Block], out: &mut Vec<Q8>, m: usize) {
+    out.clear();
+    for group in x.chunks(16 * m) {
+        let mut scales = [0f32; 8];
+        for (i, b) in group.iter().enumerate() {
+            scales[i % m] = b.iter().fold(scales[i % m], |a, v| a.max(v.abs()));
+        }
+        for (i, b) in group.iter().enumerate() {
+            let scale = scales[i % m] / 127.;
+            let values = if scale == 0. {
+                [0; 16]
+            } else {
+                b.map(|v| (v / scale).round() as i8)
+            };
+            out.push(Q8 { values, scale });
+        }
+    }
+}
+#[cfg(oxq2h_asm)]
+fn vq_panel(data: &[u8], x: &[Q8], m: usize) -> [f32; 8] {
+    let blocks = data.len() / 3;
+    assert!(
+        (1..=8).contains(&m) && blocks > 0 && data.len() == blocks * 3 && x.len() == blocks * m
+    );
+    let mut out = [0.; 8];
+    unsafe extern "C" {
+        fn oxq2h_vq_sdot_t8_panel(
+            data: *const u8,
+            x: *const Q8,
+            blocks: usize,
+            m: usize,
+            y: *mut f32,
+            book: *const [i8; 4],
+        );
+    }
+    // SAFETY: caller selected dotprod. Each three-byte block consumes
+    // M repr(C) panels and the kernel updates M zero-initialized results.
+    unsafe {
+        oxq2h_vq_sdot_t8_panel(
+            data.as_ptr(),
+            x.as_ptr(),
+            blocks,
+            m,
+            out.as_mut_ptr(),
+            crate::trellis::BOOK.as_ptr(),
+        )
+    }
+    out
+}
+
+#[cfg(oxq2h_asm)]
+#[test]
+fn native_panel_integer_parity() {
+    if !std::arch::is_aarch64_feature_detected!("dotprod") {
+        return;
+    }
+    let dot = panel().unwrap();
+    for m in 1..=8 {
+        for blocks in [1, 15, 16, 17, 22, 24, 27, 128] {
+            let row: Vec<_> = (0..blocks * 3).map(|i| (i * 173 + 43) as u8).collect();
+            let x: Vec<_> = (0..m * blocks)
+                .map(|i| std::array::from_fn(|j| ((i * 37 + j * 19) % 257) as f32 - 128.))
+                .collect();
+            let mut q = Vec::new();
+            quantize_panel(&x, &mut q, m);
+            let mut reference = [0f32; 8];
+            for (g, bytes) in row.chunks(48).enumerate() {
+                let mut sums = [0i32; 8];
+                for (b, triple) in bytes.as_chunks::<3>().0.iter().enumerate() {
+                    let bits = u32::from_le_bytes([triple[0], triple[1], triple[2], 0]);
+                    for (lane, sum) in sums[..m].iter_mut().enumerate() {
+                        let activation = &q[(16 * g + b) * m + lane];
+                        for (j, &v) in activation.values.iter().enumerate() {
+                            let code = (bits >> (6 * (j / 4))) & 63;
+                            *sum += i32::from(v)
+                                * i32::from(crate::trellis::BOOK[code as usize][j % 4]);
+                        }
+                    }
+                }
+                for lane in 0..m {
+                    reference[lane] =
+                        (sums[lane] as f32).mul_add(q[16 * g * m + lane].scale, reference[lane]);
+                }
+            }
+            assert_eq!(
+                dot(&row, &q, m).map(f32::to_bits),
+                reference.map(f32::to_bits)
+            );
+        }
+    }
+}
+
+#[cfg(oxq2h_asm)]
+#[test]
+#[ignore = "physical dotprod CPU benchmark, run with an idle core"]
+fn bench_cpm_panel() {
+    use std::{hint::black_box, time::Instant};
+    let row: Vec<_> = (0..384).map(|i| (i * 139 + 79) as u8).collect();
+    let old = sdot().expect("native SDOT required");
+    let new = panel().expect("native SDOT panel required");
+    for m in 1..=8 {
+        let x = vec![[0.25; 16]; 128 * m];
+        let mut q = Vec::new();
+        quantize_panel(&x, &mut q, m);
+        let bench = |f: PanelDot| {
+            let t = Instant::now();
+            for _ in 0..8192 {
+                black_box(f(black_box(&row), black_box(&q), m));
+            }
+            t.elapsed().as_secs_f64()
+        };
+        let mut ratios = std::array::from_fn::<_, 7, _>(|_| bench(old) / bench(new));
+        ratios.sort_by(f64::total_cmp);
+        eprintln!("M={m} K=2048 median {:.3}x", ratios[3]);
+        if m == 8 {
+            assert!(ratios[3] > 1.);
+        }
+    }
+}
