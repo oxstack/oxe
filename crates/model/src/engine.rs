@@ -12110,7 +12110,7 @@ impl<'a> Engine<'a> {
                     expert.forward_with(&input, work)
                 }
                 .expect("validated native expert");
-                for (&(ln, j), row) in group.iter().zip(out.chunks_exact(2048)) {
+                for (&(ln, j), row) in group.iter().zip(out.as_chunks::<2048>().0) {
                     // SAFETY: one worker owns each dispatched (lane, routed slot).
                     unsafe {
                         self.scratch

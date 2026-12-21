@@ -56,7 +56,7 @@ impl Cache {
                     .map_err(|_| "cannot reserve packed KV")?;
                 data.resize(start * PAIR, 0);
                 let (k, v) = eng.kv_head_f32(ai, h, start);
-                for (p, row) in data.chunks_exact_mut(PAIR).enumerate() {
+                for (p, row) in data.as_chunks_mut::<PAIR>().0.iter_mut().enumerate() {
                     pack(&k[p * HD..(p + 1) * HD], &mut row[..ROW]);
                     pack(&v[p * HD..(p + 1) * HD], &mut row[ROW..]);
                 }
@@ -203,7 +203,7 @@ fn gqa16_native_attention() {
         return;
     }
     let mut v = vec![0; PAIR * 5];
-    for (i, row) in v.chunks_exact_mut(PAIR).enumerate() {
+    for (i, row) in v.as_chunks_mut::<PAIR>().0.iter_mut().enumerate() {
         let x = std::array::from_fn::<_, HD, _>(|j| ((j + 17 * i) as f32).sin());
         pack(&x, &mut row[..ROW]);
         pack(&x, &mut row[ROW..]);
