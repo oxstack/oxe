@@ -374,6 +374,9 @@ kernel void flash_prefill(device const Block *q, device const half *kv, device f
 #elif defined(MINI_GRAPH)
 kernel void flash_prefill(device const half *q, device const half *kv, device float *out,
                           device float *masses,
+#ifdef MINI_EXPERIMENTAL
+                          uint tid [[thread_index_in_threadgroup]],
+#endif
 #else
 kernel void flash_prefill(device const Block *q, device const Block *kv, device float *out,
 #endif
@@ -382,6 +385,12 @@ kernel void flash_prefill(device const Block *q, device const Block *kv, device 
     uint r = lane/16*4 + lane/2%4, c = lane/8%2*4 + lane%2*2;
     uint start = tile.y*8, row = start+r;
 #ifdef MINI_GRAPH
+#ifdef MINI_EXPERIMENTAL
+    // Sixteen SIMD groups own the same eight positions for one KV head.
+    // Load each packed K and V fragment once per threadgroup.
+    threadgroup half2 keys[2048], values[2048];
+    tile.x=tile.x*16+tid/32;
+#endif
     // b = {padded V stride, layer, context, rows}
     constexpr uint heads = 32;
     uint end = min(start+8,b.w), visible = min(row+1,b.w);
@@ -415,6 +424,14 @@ kernel void flash_prefill(device const Block *q, device const Block *kv, device 
     }
     float peak = -INFINITY, mass = 0;
     for (uint base=0; base<end; base+=32) {
+#ifdef MINI_EXPERIMENTAL
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i=tid;i<2048;i+=512) {
+            keys[i]=((device const half2 *)(kv+base*128))[i];
+            values[i]=((device const half2 *)(kv+valueOffset+base*128))[i];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+#endif
         float2 scores[4];
         float highest = peak;
         for (uint j=0; j<4; ++j) {
@@ -427,7 +444,11 @@ kernel void flash_prefill(device const Block *q, device const Block *kv, device 
             for (uint k=0; k<16; ++k) {
                 simdgroup_half8x8 transposed;
 #if defined(EXPAND_KV) || defined(MINI_GRAPH)
+#ifdef MINI_EXPERIMENTAL
+                half2 frag = keys[j*512+k*32+lane];
+#else
                 half2 frag = *(device const half2 *)(kv+(base+j*8)*128+k*64+lane*2);
+#endif
                 transposed.thread_elements()[0] = frag.x;
                 transposed.thread_elements()[1] = frag.y;
 #else
@@ -461,7 +482,11 @@ kernel void flash_prefill(device const Block *q, device const Block *kv, device 
             for (uint j=0; j<4; ++j) {
                 simdgroup_half8x8 value;
 #if defined(EXPAND_KV) || defined(MINI_GRAPH)
+#ifdef MINI_EXPERIMENTAL
+                half2 frag = values[j*512+k*32+lane];
+#else
                 half2 frag = *(device const half2 *)(kv+valueOffset+(base+j*8)*128+k*64+lane*2);
+#endif
                 value.thread_elements()[0] = frag.x;
                 value.thread_elements()[1] = frag.y;
 #else

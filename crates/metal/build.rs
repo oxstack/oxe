@@ -1,6 +1,10 @@
 fn main() {
     if std::env::var("TARGET").as_deref() == Ok("aarch64-apple-darwin") {
-        cc::Build::new()
+        let mut build = cc::Build::new();
+        if cfg!(feature = "mini-experimental") {
+            build.define("MINI_EXPERIMENTAL", None);
+        }
+        build
             .define(
                 "PROFILE_ENV",
                 Some(format!("\"{}\"", "OXE_METAL_RESIDENT_PROFILE").as_str()),

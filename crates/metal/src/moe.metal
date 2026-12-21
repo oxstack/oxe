@@ -25,9 +25,8 @@ kernel void router(device const float *x, device const float *w, device float *l
     }
 }
 
-kernel void choose(device const float *prob, device const float *bias, device Route *routes,
-                   device atomic_uint *counts, constant float &scale,
-                   uint t [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+inline void select_routes(device const float *prob, device const float *bias, device Route *routes,
+                          device atomic_uint *counts, float scale, uint t, uint lane) {
     prob += t*160;
     float scores[5];
     for (uint i=0; i<5; ++i) {
@@ -51,6 +50,12 @@ kernel void choose(device const float *prob, device const float *bias, device Ro
     if (lane==0)
         for (uint j=0; j<16; ++j)
             routes[t*16+j].weight = routes[t*16+j].weight/max(total,0.00006103515625f)*scale;
+}
+
+kernel void choose(device const float *prob, device const float *bias, device Route *routes,
+                   device atomic_uint *counts, constant float &scale,
+                   uint t [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    select_routes(prob,bias,routes,counts,scale,t,lane);
 }
 
 // Round each bucket to 64 rows. At most 160 extra tiles, independent

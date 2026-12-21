@@ -4,9 +4,19 @@ use model::{desc::ExpertGating, weights::WeightRef};
 
 fn source() -> String {
     format!(
-        "#define MINI_GRAPH 1\n{}{}\0",
+        "{}#define MINI_GRAPH 1\n{}{}{}\0",
+        if cfg!(feature = "mini-experimental") {
+            "#define MINI_EXPERIMENTAL 1\n"
+        } else {
+            ""
+        },
         &SOURCE[..SOURCE.len() - 1],
-        include_str!("moe.metal")
+        include_str!("moe.metal"),
+        if cfg!(feature = "mini-experimental") {
+            include_str!("mini_small.metal")
+        } else {
+            ""
+        }
     )
 }
 
@@ -44,8 +54,8 @@ fn projection(w: &WeightRef, expert: usize, x: &[f32]) -> Vec<f32> {
     y
 }
 
-/// Run three submissions with deterministic synthetic activations and real
-/// expert weights. Compare sampled rows to independently routed CPU GEMVs.
+/// Time three submissions with deterministic activations and real weights.
+/// Warm up 12 times for up to eight rows. Compare sampled rows to CPU GEMVs.
 pub fn probe(path: &Path, layer: usize, rows: usize) -> Result<(), String> {
     if !(1..=4096).contains(&rows) {
         return Err("expected 1..4096 rows".into());
@@ -178,8 +188,13 @@ pub fn probe(path: &Path, layer: usize, rows: usize) -> Result<(), String> {
         }
         worst = worst.min(cosine);
     }
+    let mut digest = Sha256::new();
+    for value in y {
+        digest.update(value.to_le_bytes());
+    }
+    let hash = digest.finalize();
     println!(
-        "layer={layer} rows={rows} down={qd:?} GPU seconds={seconds:?} sampled min cosine={worst}"
+        "layer={layer} rows={rows} down={qd:?} GPU seconds={seconds:?} sampled min cosine={worst} output_sha256={hash:x}"
     );
     Ok(())
 }
