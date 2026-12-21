@@ -1,0 +1,198 @@
+//! Real-weight replay and ABBA driver for the opt-in MiniCPM5 target.
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+fn main() {}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn main() -> Result<(), String> {
+    use model::engine::{Engine, EngineConfig, EngineOptions, KvType};
+    use std::{path::PathBuf, time::Duration};
+    let mut args = std::env::args_os().skip(1);
+    let target = PathBuf::from(args.next().ok_or("expected GGUF")?);
+    let pool = sched::Pool::new(&[7, 6, 5, 4, 3, 2, 1, 0], Duration::from_micros(50))
+        .map_err(|e| e.to_string())?;
+    let model = model::load::open(&target, 8, 4352, &Default::default())?;
+    let make = || {
+        Engine::with_options(
+            &model.plan,
+            &model.ws,
+            EngineConfig {
+                n_ctx: 4352,
+                logits: true,
+                trace: false,
+                profile: false,
+            },
+            EngineOptions {
+                verify_lanes: 16,
+                kv_type: Some(KvType::F16),
+                ..Default::default()
+            },
+        )
+    };
+    let mut eng = make()?;
+    eng.set_hidden_tap(&[1, 7, 13, 19, 25]);
+    oxe_metal::moe::attach(&mut eng)?;
+    assert_ne!(
+        eng.state_layout(),
+        make()?.state_layout(),
+        "enable Metal decode"
+    );
+    let ids: Vec<_> = (1..=16).map(|i| i * 731).collect();
+    let mut reference = Vec::new();
+    let state = |engine: &Engine| {
+        let mut bytes = Vec::new();
+        engine.write_state(&mut bytes).unwrap();
+        bytes
+    };
+    for &id in &ids {
+        let g = eng.step(&pool, id);
+        reference.push((
+            g,
+            eng.logits().to_vec(),
+            eng.tapped_lane(0).to_vec(),
+            state(&eng),
+        ));
+    }
+    eng.reset();
+    let check = |lane: usize, i: usize, g: u32| {
+        let (winner, row, taps, _) = &reference[i];
+        assert_eq!(g, *winner);
+        for (a, b) in [
+            (row.as_slice(), eng.logits_lane(lane)),
+            (taps.as_slice(), eng.tapped_lane(lane)),
+        ] {
+            assert!(
+                a.iter()
+                    .zip(b)
+                    .all(|(x, y)| x.to_bits() == y.to_bits() && y.is_finite()),
+                "lane {lane} vs {i}"
+            );
+        }
+    };
+    for n in 1..=16 {
+        let out = eng.verify(&pool, &ids[..n]);
+        for (i, &g) in out[..n].iter().enumerate() {
+            check(i, i, g);
+        }
+        eng.commit(n);
+        assert!(state(&eng) == reference[n - 1].3);
+        eng.reset();
+        println!("width={n} bitwise logits, taps and KV passed");
+    }
+    eng.read_state(&mut reference[2].3.as_slice(), 3).unwrap();
+    let snap = eng.save_recurrent();
+    let tree = eng.verify_tree(
+        &pool,
+        &[ids[3], 123, ids[4], 456, ids[5]],
+        &[-1, 0, 0, 1, 2],
+    );
+    for (i, lane) in [0, 2, 4].into_iter().enumerate() {
+        check(lane, i + 3, tree[lane]);
+    }
+    eng.commit_tree(&[0, 2, 4]);
+    assert!(state(&eng) == reference[5].3);
+    eng.restore_recurrent(&snap);
+    let (copy, n) = eng.verify_copy(&pool, &ids[3..], &[1.; 13]);
+    assert_eq!(n, 13);
+    for (i, &g) in copy[..n].iter().enumerate() {
+        check(i, i + 3, g);
+    }
+    eng.commit(2);
+    assert!(state(&eng) == reference[4].3);
+    println!("tree, restore, copy and partial commit passed");
+    let Some(sidecar) = args.next().map(PathBuf::from) else {
+        return Ok(());
+    };
+    use model::dflash::{DsparkDriver, DsparkModel};
+    use std::time::Instant;
+    drop(eng);
+    let tokenizer = tokenizer::Tokenizer::from_gguf(&target).map_err(|e| e.to_string())?;
+    let encode = |text: &str| tokenizer.encode(text, true, true);
+    let prose = encode("A small boat drifted through the morning fog. At the far end of the lake,");
+    let code=encode("/// Return the index of the first duplicate value.\npub fn first_duplicate(values: &[u32]) -> Option<usize> {\n    ");
+    let mut long = Vec::new();
+    for i in 0..256 {
+        long.extend(encode(&format!(
+            "pub fn offset_{i}(x: i32) -> i32 {{ x + {i} }}\n"
+        )));
+    }
+    long.truncate(4096);
+    assert_eq!(long.len(), 4096);
+    let mut plain = [Vec::new(), Vec::new()];
+    for case in ["prose", "rust", "warm", "linear", "tree", "cold"] {
+        let mut cpu = Vec::new();
+        let mut metal = Vec::new();
+        for gpu in [false, true, true, false] {
+            let mut e = make()?;
+            let mut draft = if matches!(case, "linear" | "tree") {
+                let d = DsparkModel::load(&sidecar, 28, 2048, 130560, 4352, 8)?;
+                let mut driver = DsparkDriver::new(&mut e, d, 0)?;
+                driver.sam_enabled = false;
+                driver.tree_enabled = case == "tree";
+                Some(driver)
+            } else {
+                None
+            };
+            if gpu {
+                oxe_metal::moe::attach(&mut e)?;
+            }
+            let prompt = match case {
+                "prose" => &prose,
+                "cold" => &long,
+                _ => &code,
+            };
+            if case == "warm" {
+                oxe_metal::resident_prompt(&mut e, &long[..512]).ok_or("resident warm prefix")?;
+                let saved = e.save_recurrent();
+                e.prefill(&pool, &prose, 256);
+                e.restore_recurrent(&saved);
+            }
+            let start = Instant::now();
+            let mut next = if case == "cold" && gpu {
+                oxe_metal::resident_prompt(&mut e, prompt).ok_or("resident 4096")?
+            } else if let Some(d) = &mut draft {
+                d.prefill_batched(&e, &pool, &pool, prompt, 256)
+            } else {
+                e.prefill(&pool, prompt, 256).unwrap()
+            };
+            let pp = start.elapsed().as_secs_f64();
+            let mut ids = Vec::with_capacity(80);
+            let mut block = Vec::new();
+            let start = Instant::now();
+            while ids.len() < 64 {
+                if let Some(d) = &mut draft {
+                    if case == "tree" {
+                        d.step_tree(&e, &pool, next, &mut block);
+                    } else {
+                        d.step(&e, &pool, next, &mut block);
+                    }
+                    ids.extend_from_slice(&block);
+                    next = *block.last().unwrap();
+                } else {
+                    next = e.step(&pool, next);
+                    ids.push(next);
+                }
+            }
+            let sec = start.elapsed().as_secs_f64();
+            let (accepted, drafted) = draft.map_or((0, 0), |d| (d.stats.accepted, d.stats.drafted));
+            if matches!(case, "linear" | "tree") {
+                assert_eq!(plain[gpu as usize], ids[..64], "{case} gpu={gpu}");
+            }
+            if case == "rust" {
+                plain[gpu as usize] = ids[..64].to_vec();
+            }
+            let reference = if gpu { &mut metal } else { &mut cpu };
+            if reference.is_empty() {
+                reference.extend_from_slice(&ids[..64]);
+            } else {
+                assert_eq!(reference.as_slice(), &ids[..64]);
+            }
+            println!("{case} gpu={gpu} input={} pp={pp:.6} n={} sec={sec:.6} tps={:.2} accepted={accepted} drafted={drafted}",prompt.len(),ids.len(),ids.len() as f64/sec);
+        }
+        println!(
+            "{case} CPU vs Metal equal IDs={} first_difference={:?}",
+            cpu.iter().zip(&metal).filter(|(a, b)| a == b).count(),
+            cpu.iter().zip(&metal).position(|(a, b)| a != b)
+        );
+    }
+    Ok(())
+}

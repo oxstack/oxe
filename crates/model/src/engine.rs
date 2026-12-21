@@ -1555,8 +1555,30 @@ impl ScratchShape {
     }
 }
 
+/// A synchronous target executor borrows the current slot only for one burst.
+/// Positions before `base` are committed. Lane i owns provisional row base+i.
+/// The engine retains the only commit, compact, rollback and snapshot logic.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub struct MiniBurst<'b> {
+    pub tokens: &'b [u32],
+    pub masks: &'b [u32],
+    pub base: usize,
+    pub stride: usize,
+    pub kv: &'b mut [u8],
+    pub logits: &'b mut [f32],
+    pub taps: &'b mut [f32],
+    pub hidden: &'b mut [f32],
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub trait MiniBackend: Send {
+    fn run(&mut self, burst: MiniBurst<'_>) -> Result<(), String>;
+}
+
 #[expect(clippy::vec_box)]
 pub struct Engine<'a> {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    mini: Option<std::sync::Mutex<Box<dyn MiniBackend + 'a>>>,
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     ordered_routers: Vec<Option<kernels_sys::ordered::Router>>,
     #[cfg(all(
@@ -2618,6 +2640,8 @@ impl<'a> Engine<'a> {
             default_tiled_min_kv
         };
         let e = Engine {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            mini: None,
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             ordered_routers: if d.arch != "minicpm5_moe" || !kernels_sys::ordered::routers_enabled()
             {
@@ -4541,6 +4565,10 @@ impl<'a> Engine<'a> {
         // f16: the string of every earlier build (existing prefix stores and session files stay
         // valid); int8 types name themselves (kv=k8|v8|kv8), so no file is read across types
         let mut kv = self.kv.state_tag();
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if self.mini.is_some() {
+            kv.push_str(" decode=mini-metal-f16-kt-vt-v1");
+        }
         if d.rope_attn_factor != 1. {
             kv.push_str(&format!(" rope_attn={}", d.rope_attn_factor));
         }
@@ -4882,6 +4910,98 @@ impl<'a> Engine<'a> {
         }
         self.argmax_scopes.fetch_add(1, Relaxed);
         Scope(self.argmax_scopes.clone())
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub fn install_mini_backend(
+        &mut self,
+        backend: Box<dyn MiniBackend + 'a>,
+    ) -> Result<(), String> {
+        let d = &self.plan.desc;
+        let k = 28 * 256 * self.n_ctx;
+        let v = 28 * 256 * self.v_stride;
+        let base = self._kv_arena.base();
+        if self.pos() != 0
+            || self.shared_prefix
+            || self.mtp.is_some()
+            || self.trace.is_some()
+            || d.arch != "minicpm5_moe"
+            || self.kv != KvType::F16
+            || self.n_att != 28
+            || d.n_embd != 2048
+            || d.n_vocab != 130560
+            || !(1..=32768).contains(&self.n_ctx)
+            || !(self.n_ctx..=65536).contains(&self.v_stride)
+            || self.kcache.ptr.cast::<u8>() != base
+            || self.vcache.ptr.cast::<u8>() != base.wrapping_add(k * 2)
+            || !(2 * (k + v)).is_multiple_of(16384)
+            || self.kcache.len != k
+            || self.vcache.len != v
+            || self._kv_arena.len() < 2 * (k + v)
+            || !self.cfg.logits
+            || self.scratch.logits.stride != 130560
+            || self.scratch.hout.stride != 2048
+            || !self.hidden_tap_layers().is_empty()
+                && self.hidden_tap_layers() != [1, 7, 13, 19, 25]
+        {
+            return Err("unsupported MiniCPM5 resident decode layout".into());
+        }
+        self.mini = Some(std::sync::Mutex::new(backend));
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn mini_verify(&self, tokens: &[u32], tree: Option<&fattn::TreeSpec>) -> [u32; MAX_LANES] {
+        let mut backend = self.mini.as_ref().unwrap().lock().unwrap();
+        let n = tokens.len();
+        let mut masks = [0; MAX_LANES];
+        for (i, m) in masks[..n].iter_mut().enumerate() {
+            *m = tree.map_or_else(|| u32::MAX >> (31 - i), |t| t.mask32[i]);
+        }
+        let bytes = 2 * (self.kcache.len + self.vcache.len);
+        assert!(self._kv_arena.len() >= bytes && !self.shared_prefix);
+        let stride = self.hidden_tap.stride();
+        assert!(stride == 0 || self.hidden_tap_layers() == [1, 7, 13, 19, 25]);
+        // SAFETY: as for CPU dispatch, no run overlaps this call. Slot swaps
+        // preserve the checked plane layout. All outputs occupy disjoint lanes.
+        let (kv, logits, taps, hidden) = unsafe {
+            (
+                std::slice::from_raw_parts_mut(self._kv_arena.base(), bytes),
+                self.scratch.logits.raw.at(0..n * 130560),
+                &mut (&mut *self.hidden_tap.lane_buf.get())[..n * stride],
+                self.scratch.hout.raw.at(0..n * 2048),
+            )
+        };
+        backend
+            .run(MiniBurst {
+                tokens,
+                masks: &masks[..n],
+                base: self.pos(),
+                stride: self.v_stride,
+                kv,
+                logits,
+                taps,
+                hidden,
+            })
+            .expect("resident MiniCPM5 command failed");
+        self.last_run_nthreads.store(1, Relaxed);
+        self.last_verify_drop_layer.store(28, Relaxed);
+        let mut out = [u32::MAX; MAX_LANES];
+        for (ln, row) in logits.as_chunks::<130560>().0.iter().enumerate() {
+            assert!(row.iter().all(|v| v.is_finite()));
+            let mut best = (f32::NEG_INFINITY, u32::MAX);
+            let mut second = best;
+            head_top2(row, 0, &mut best, &mut second);
+            out[ln] = best.1;
+            // SAFETY: publish a single worker's top two after completion.
+            unsafe {
+                self.scratch
+                    .argmax
+                    .at(ln, 0..2)
+                    .copy_from_slice(&[best, second]);
+            }
+        }
+        out
     }
 
     /// Lend a fresh KV arena to a synchronous prompt executor.
@@ -6173,6 +6293,10 @@ impl<'a> Engine<'a> {
             self.f32_reference.is_none(),
             "f32 reference uses sequential prefill/step, not quantized verify"
         );
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if self.mini.is_some() {
+            return self.verify_impl(pool, tokens, None, None, false).0;
+        }
         self.verify_rows::<false, _>(pool, tokens, &[], None, true)
     }
 
@@ -6369,6 +6493,10 @@ impl<'a> Engine<'a> {
         self.reset_cand_vals();
         self.sync_quest_index_if_fast(pos);
         self.head_live.store(u32::MAX, Relaxed);
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if self.mini.is_some() {
+            return (self.mini_verify(tokens, spec.as_ref()), n);
+        }
         let tree = spec.filter(|s| !s.is_all_linear());
         let run = Run {
             phases,

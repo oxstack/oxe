@@ -679,6 +679,12 @@ impl OxeEngine {
                 }
             }
         };
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let eng = {
+            let mut core = eng;
+            oxe_metal::moe::attach(&mut core)?;
+            core
+        };
         if let Some(d) = &mut dspark {
             d.set_indent_table(indent_table.clone());
         }

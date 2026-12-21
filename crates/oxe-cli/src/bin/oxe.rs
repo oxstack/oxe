@@ -928,22 +928,36 @@ fn cmd_gen(a: &Args) {
         return;
     }
     let s = setup(a, a.num("ctx", 4096).max(p.len() + n + 1));
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    let resident = s.loaded.plan.desc.arch == "minicpm5_moe" && oxe_metal::moe::decode_enabled();
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    let resident = false;
     let eng = Engine::new(
         &s.loaded.plan,
         &s.loaded.ws,
         EngineConfig {
             n_ctx: a.num("ctx", 4096).max(p.len() + n + 1),
-            logits: false,
+            logits: resident,
             trace: false,
             profile: false,
         },
     )
     .unwrap_or_else(|e| die(&e));
     let t0 = Instant::now();
-    let mut next = 0;
-    for &t in &p {
-        next = eng.step(&s.pool, t);
-    }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    let (eng, anchor) = {
+        let mut eng = eng;
+        oxe_metal::moe::attach(&mut eng).unwrap_or_else(|e| die(&e));
+        let anchor = if resident {
+            oxe_metal::resident_prompt(&mut eng, &p)
+        } else {
+            None
+        };
+        (eng, anchor)
+    };
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    let anchor = None;
+    let mut next = anchor.unwrap_or_else(|| p.iter().fold(0, |_, &t| eng.step(&s.pool, t)));
     let tp = t0.elapsed();
     let mut out = Vec::new();
     let t1 = Instant::now();
@@ -955,7 +969,7 @@ fn cmd_gen(a: &Args) {
     }
     let td = t1.elapsed();
     eprintln!(
-        "gen: prompt {} tokens in {:.2} s (token-by-token), {} generated in {:.2} s ({:.2} ms/token)",
+        "gen: prompt {} tokens in {:.2} s, {} generated in {:.2} s ({:.2} ms/token)",
         p.len(),
         tp.as_secs_f64(),
         n,
